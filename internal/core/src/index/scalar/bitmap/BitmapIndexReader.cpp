@@ -378,6 +378,11 @@ class BitmapIndexReaderImplCommon : public BitmapIndexReader<T> {
         return StoredT(*value);
     }
 
+    bool
+    HasValueLookup() const override {
+        return GetStorage()->options.value_lookup;
+    }
+
     void
     Gather(const int64_t* offsets,
            int64_t count,

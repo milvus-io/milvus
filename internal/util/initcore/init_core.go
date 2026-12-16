@@ -147,12 +147,6 @@ func callWithTimeout(fn func(), timeoutHandler func(), timeout time.Duration) {
 	}
 }
 
-// InitS3CrtQueueSizes publishes node-local tuning for per-job storage configurations.
-func InitS3CrtQueueSizes(params *paramtable.ComponentParam) error {
-	status := C.InitS3CrtQueueSizes(C.uint32_t(params.MinioCfg.CRTQueueSizes.GetAsUint32()))
-	return HandleCStatus(&status, "InitS3CrtQueueSizes failed")
-}
-
 // InitStorageV2FileSystem preserves QueryNode's Talon mode and stage mask for
 // reader-open metadata. The native filesystem routes ordinary IO separately.
 func InitStorageV2FileSystem(params *paramtable.ComponentParam) error {
@@ -199,7 +193,6 @@ func initLocalArrowFileSystem(path string, params *paramtable.ComponentParam) er
 		talon_block_size:                C.uint32_t(params.CommonCfg.StorageTalonBlockSize.GetAsUint32()),
 		talon_max_idle_per_addr:         C.uint32_t(params.CommonCfg.StorageTalonMaxIdlePerAddr.GetAsUint32()),
 		talon_enable_for_external_table: C.bool(params.CommonCfg.StorageTalonEnableForExternalTable.GetAsBool()),
-		crt_queue_sizes:                 C.uint32_t(params.MinioCfg.CRTQueueSizes.GetAsUint32()),
 	}
 	status := C.InitArrowFileSystem(storageConfig)
 	return HandleCStatus(&status, "InitArrowFileSystem failed")
@@ -265,7 +258,6 @@ func InitRemoteArrowFileSystem(params *paramtable.ComponentParam) error {
 		talon_block_size:                C.uint32_t(params.CommonCfg.StorageTalonBlockSize.GetAsUint32()),
 		talon_max_idle_per_addr:         C.uint32_t(params.CommonCfg.StorageTalonMaxIdlePerAddr.GetAsUint32()),
 		talon_enable_for_external_table: C.bool(params.CommonCfg.StorageTalonEnableForExternalTable.GetAsBool()),
-		crt_queue_sizes:                 C.uint32_t(params.MinioCfg.CRTQueueSizes.GetAsUint32()),
 	}
 
 	status := C.InitArrowFileSystem(storageConfig)
@@ -337,7 +329,6 @@ func InitRemoteChunkManager(params *paramtable.ComponentParam) error {
 		talon_block_size:                C.uint32_t(params.CommonCfg.StorageTalonBlockSize.GetAsUint32()),
 		talon_max_idle_per_addr:         C.uint32_t(params.CommonCfg.StorageTalonMaxIdlePerAddr.GetAsUint32()),
 		talon_enable_for_external_table: C.bool(params.CommonCfg.StorageTalonEnableForExternalTable.GetAsBool()),
-		crt_queue_sizes:                 C.uint32_t(params.MinioCfg.CRTQueueSizes.GetAsUint32()),
 	}
 
 	status := C.InitRemoteChunkManagerSingleton(storageConfig)
@@ -693,6 +684,22 @@ func externalVectorPartialNullAsRowNullEnabled() bool {
 	return bool(C.GetExternalVectorPartialNullAsRowNull())
 }
 
+func watchKnowhereFetchThreadPoolSize(pt *paramtable.ComponentParam, apply func(uint32)) {
+	cfg := &pt.QueryNodeCfg
+	var mu sync.Mutex
+	handler := config.NewHandler("querynode.knowhere.fetchThreadPoolSize", func(event *config.Event) {
+		if !event.HasUpdated {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		// Both keys affect the effective size, including when an override is removed.
+		apply(cfg.KnowhereFetchThreadPoolSize.GetAsUint32())
+	})
+	pt.Watch(cfg.KnowhereFetchThreadPoolSize.Key, handler)
+	pt.Watch(cfg.KnowhereFetchThreadPoolMaxSize.Key, handler)
+}
+
 var coreParamCallbackInitOnce sync.Once
 
 func SetupCoreConfigChangelCallback() {
@@ -724,20 +731,9 @@ func SetupCoreConfigChangelCallback() {
 			return nil
 		})
 
-		paramtable.Get().QueryNodeCfg.KnowhereFetchThreadPoolSize.RegisterCallback(func(ctx context.Context, key, oldValue, newValue string) error {
-			factor, err := strconv.ParseFloat(newValue, 64)
-			if err != nil {
-				return err
-			}
-			if factor <= 0 {
-				factor = 1
-			} else if factor > 32 {
-				factor = 32
-			}
-			knowhereFetchThreadPoolSize := uint32(float64(hardware.GetCPUNum()) * factor)
-			mlog.Info(context.TODO(), "UpdateKnowhereFetchThreadPoolSize", mlog.Uint32("knowhereFetchThreadPoolSize", knowhereFetchThreadPoolSize))
-			C.SegcoreSetKnowhereFetchThreadPoolNum(C.uint32_t(knowhereFetchThreadPoolSize))
-			return nil
+		watchKnowhereFetchThreadPoolSize(paramtable.Get(), func(size uint32) {
+			mlog.Info(context.TODO(), "UpdateKnowhereFetchThreadPoolSize", mlog.Uint32("knowhereFetchThreadPoolSize", size))
+			C.SegcoreSetKnowhereFetchThreadPoolNum(C.uint32_t(size))
 		})
 
 		paramtable.Get().CommonCfg.HighPriorityThreadCoreCoefficient.RegisterCallback(func(ctx context.Context, key, oldValue, newValue string) error {

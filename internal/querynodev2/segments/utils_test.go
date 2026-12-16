@@ -76,7 +76,7 @@ func TestGetSegmentRelatedDataSize(t *testing.T) {
 		segment := &LocalSegment{
 			baseSegment: baseSegment{
 				segmentType: SegmentTypeSealed,
-				loadInfo:    atomic.NewPointer[querypb.SegmentLoadInfo](compactSegmentLoadInfoForRuntime(loadInfo)),
+				loadInfo:    atomic.NewPointer[querypb.SegmentLoadInfo](compactSegmentLoadInfoForRuntime(loadInfo, nil)),
 			},
 			binlogSize:      atomic.NewInt64(calculateSegmentMemorySize(loadInfo)),
 			relatedDataSize: atomic.NewInt64(calculateSegmentLogSize(loadInfo)),
@@ -100,7 +100,7 @@ func TestGetSegmentRelatedDataSize(t *testing.T) {
 		segment := &LocalSegment{
 			baseSegment: baseSegment{
 				segmentType: SegmentTypeSealed,
-				loadInfo:    atomic.NewPointer[querypb.SegmentLoadInfo](compactSegmentLoadInfoForRuntime(loadInfo)),
+				loadInfo:    atomic.NewPointer[querypb.SegmentLoadInfo](compactSegmentLoadInfoForRuntime(loadInfo, nil)),
 			},
 			relatedDataSize: atomic.NewInt64(0),
 		}

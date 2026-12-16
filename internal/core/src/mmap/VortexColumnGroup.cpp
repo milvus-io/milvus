@@ -328,6 +328,7 @@ VortexColumnGroup::VortexColumnGroup(
 
         row_prefix = file.end_index;
         num_rows_until_chunk_.push_back(row_prefix);
+        file_bytes_ += state.footer_reader->file_size();
         files_.emplace_back(std::move(state));
     }
     num_rows_ = row_prefix;
@@ -415,11 +416,7 @@ VortexColumnGroup::num_rows() const {
 
 size_t
 VortexColumnGroup::file_size() const {
-    size_t bytes = 0;
-    for (const auto& file : files_) {
-        bytes += file.footer_reader->file_size();
-    }
-    return bytes;
+    return file_bytes_;
 }
 
 size_t

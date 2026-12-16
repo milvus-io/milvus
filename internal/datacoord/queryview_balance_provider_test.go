@@ -10,6 +10,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/dataview"
+	"github.com/milvus-io/milvus/internal/metastore"
 	catalogkv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/views/coord/balancer/api"
 	"github.com/milvus-io/milvus/internal/views/qviews"
@@ -19,10 +20,8 @@ import (
 
 func TestQueryViewBalanceProviderUsesPublishedStats(t *testing.T) {
 	mockey.PatchConvey("balance snapshots preserve published membership and stats", t, func() {
-		mockey.Mock((*catalogkv.Catalog).ListAllDataViews).Return(nil, nil).Build()
-		mockey.Mock((*catalogkv.Catalog).SaveDataView).Return(nil).Build()
-		mockey.Mock((*catalogkv.Catalog).DropDataView).Return(nil).Build()
-		mockey.Mock((*catalogkv.Catalog).DropDataViews).Return(nil).Build()
+		mockey.Mock(metastore.ListDataViews).Return(nil, nil).Build()
+		mockey.Mock((*catalogkv.Catalog).Update).Return(nil).Build()
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		manager, err := dataview.RecoverManager(ctx, &catalogkv.Catalog{}, func(context.Context, int64) (bool, error) { return true, nil }, nil, nil, nil)
@@ -66,10 +65,8 @@ func TestQueryViewBalanceProviderUsesPublishedStats(t *testing.T) {
 
 func TestRefreshDataViewPublishesBeforeReturning(t *testing.T) {
 	mockey.PatchConvey("refresh fences committed segment mutations, not a queued recompute", t, func() {
-		mockey.Mock((*catalogkv.Catalog).ListAllDataViews).Return(nil, nil).Build()
-		mockey.Mock((*catalogkv.Catalog).SaveDataView).Return(nil).Build()
-		mockey.Mock((*catalogkv.Catalog).DropDataView).Return(nil).Build()
-		mockey.Mock((*catalogkv.Catalog).DropDataViews).Return(nil).Build()
+		mockey.Mock(metastore.ListDataViews).Return(nil, nil).Build()
+		mockey.Mock((*catalogkv.Catalog).Update).Return(nil).Build()
 		manager, err := dataview.RecoverManager(t.Context(), &catalogkv.Catalog{}, func(context.Context, int64) (bool, error) { return true, nil }, nil, nil, nil)
 		require.NoError(t, err)
 		_, err = manager.OnCreateCollection(t.Context(), dataview.CreateCollectionDataViewEvent{CollectionID: 1, VChannels: []string{"v1"}})
@@ -140,7 +137,7 @@ func TestRefreshDataViewChecksCollectionMetaWithoutSnapshot(t *testing.T) {
 				require.Nil(t, version)
 				require.ErrorIs(t, err, tc.want)
 				require.Equal(t, 1, lookups)
-				views, err := catalog.ListAllDataViews(t.Context())
+				views, err := metastore.ListDataViews(t.Context(), catalog)
 				require.NoError(t, err)
 				require.Empty(t, views, "late refresh must not recreate a deleted collection")
 			})

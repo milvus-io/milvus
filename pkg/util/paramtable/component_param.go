@@ -56,7 +56,7 @@ const (
 	// Load admission defaults apply only when async loading is enabled and the
 	// corresponding parameter is absent. Explicit values, including 0, win.
 	DefaultLoadTransientBudgetBytes       = 2 * 1024 * 1024 * 1024
-	DefaultLoadAdmissionSlotsPerCPU       = 10
+	DefaultLoadAdmissionSlotsPerCPU       = 20
 	DefaultJSONStatsBuildMaxInflightBytes = 512 * 1024 * 1024
 	// DefaultLoadFieldDataReadWindowSizeBytes is the default threshold
 	// for a Storage V3 field-data async read window.
@@ -72,6 +72,7 @@ const (
 	DefaultStorageIopsInitialRate              = uint32(2000)
 	DefaultStorageIopsMaxRate                  = uint32(5000)
 	DefaultSearchFanoutPoolSizeRatio           = 2
+	DefaultKnowhereFetchThreadPoolMaxSize      = 100
 
 	DefaultSessionTTL        = 15 // s
 	DefaultSessionRetryTimes = 30
@@ -4831,6 +4832,7 @@ type queryNodeConfig struct {
 	StatsPublishInterval ParamItem `refreshable:"true"`
 
 	// segcore
+	KnowhereFetchThreadPoolMaxSize     ParamItem `refreshable:"true"`
 	KnowhereFetchThreadPoolSize        ParamItem `refreshable:"true"`
 	KnowhereThreadPoolSize             ParamItem `refreshable:"true"`
 	SearchFanoutPoolSizeRatio          ParamItem `refreshable:"true"`
@@ -4918,18 +4920,19 @@ type queryNodeConfig struct {
 	ReadAheadPolicy     ParamItem `refreshable:"false"`
 	ChunkCacheWarmingUp ParamItem `refreshable:"true"`
 
-	MaxUnsolvedQueueSize  ParamItem `refreshable:"true"`
-	MaxQueueWaitRatio     ParamItem `refreshable:"true"`
-	MaxQueueWait          ParamItem `refreshable:"true"`
-	MaxReadConcurrency    ParamItem `refreshable:"true"`
-	MaxGpuReadConcurrency ParamItem `refreshable:"false"`
-	MaxGroupNQ            ParamItem `refreshable:"true"`
-	NQMergeRatio          ParamItem `refreshable:"true"`
-	MaxDeadlineMergeGap   ParamItem `refreshable:"true"`
-	TopKMergeRatio        ParamItem `refreshable:"true"`
-	CPURatio              ParamItem `refreshable:"true"`
-	GracefulStopTimeout   ParamItem `refreshable:"false"`
-	MigrateDataTimeout    ParamItem `refreshable:"false"`
+	MaxUnsolvedQueueSize   ParamItem `refreshable:"true"`
+	MaxQueueWaitRatio      ParamItem `refreshable:"true"`
+	MaxQueueWait           ParamItem `refreshable:"true"`
+	QueueWaitSustainWindow ParamItem `refreshable:"true"`
+	MaxReadConcurrency     ParamItem `refreshable:"true"`
+	MaxGpuReadConcurrency  ParamItem `refreshable:"false"`
+	MaxGroupNQ             ParamItem `refreshable:"true"`
+	NQMergeRatio           ParamItem `refreshable:"true"`
+	MaxDeadlineMergeGap    ParamItem `refreshable:"true"`
+	TopKMergeRatio         ParamItem `refreshable:"true"`
+	CPURatio               ParamItem `refreshable:"true"`
+	GracefulStopTimeout    ParamItem `refreshable:"false"`
+	MigrateDataTimeout     ParamItem `refreshable:"false"`
 
 	EnableResultZeroCopy ParamItem `refreshable:"true"`
 
@@ -5055,6 +5058,7 @@ type queryNodeConfig struct {
 	TakeForOutputResultCountLimit      ParamItem `refreshable:"true"`
 	ExternalCollectionSamplePerSegment ParamItem `refreshable:"true"`
 	ExternalCollectionSampleRows       ParamItem `refreshable:"true"`
+	StringJSONMemoryFactor             ParamItem `refreshable:"true"`
 	ExternalCollectionRawDataFactor    ParamItem `refreshable:"true"`
 
 	// query view recovery
@@ -5564,26 +5568,37 @@ If set to 0, time based eviction is disabled.`,
 	}
 	p.SearchFanoutPoolSizeRatio.Init(base.mgr)
 
+	p.KnowhereFetchThreadPoolMaxSize = ParamItem{
+		Key:          "queryNode.segcore.knowhereFetchThreadPoolMaxSize",
+		Version:      "3.1.0",
+		DefaultValue: strconv.Itoa(DefaultKnowhereFetchThreadPoolMaxSize),
+		Formatter: func(v string) string {
+			if limit, err := strconv.ParseUint(v, 10, 32); err != nil || limit == 0 {
+				return strconv.Itoa(DefaultKnowhereFetchThreadPoolMaxSize)
+			}
+			return v
+		},
+		Doc:    "Maximum number of threads in the Knowhere object storage fetch pool. Invalid or non-positive values use the default of 100.",
+		Export: true,
+	}
+	p.KnowhereFetchThreadPoolMaxSize.Init(base.mgr)
+
 	p.KnowhereFetchThreadPoolSize = ParamItem{
 		Key:          "queryNode.segcore.knowhereFetchThreadPoolNumRatio",
 		Version:      "2.6.0",
 		DefaultValue: "16",
 		Formatter: func(v string) string {
 			factor := getAsFloat(v)
-			if factor <= 0 {
+			if factor <= 0 || math.IsNaN(factor) || math.IsInf(factor, 0) {
 				factor = 1
-			} else if factor > 32 {
-				factor = 32
 			}
-			knowhereFetchThreadPoolSize := uint32(float64(hardware.GetCPUNum()) * factor)
-			// avoid too many threads
-			if knowhereFetchThreadPoolSize > 100 {
-				knowhereFetchThreadPoolSize = 100
-			}
-			return strconv.FormatUint(uint64(knowhereFetchThreadPoolSize), 10)
+			// Apply the limit before converting large products to an integer.
+			limit := p.KnowhereFetchThreadPoolMaxSize.GetAsUint32()
+			threads := min(float64(hardware.GetCPUNum())*factor, float64(limit))
+			return strconv.FormatUint(uint64(max(1, threads)), 10)
 		},
-		Doc:    "The number of threads in knowhere's fetch thread pool for object storage. The pool size will multiply with knowhereThreadPoolNumRatio([1, 32])",
-		Export: false,
+		Doc:    "Fetch threads per CPU core, limited by knowhereFetchThreadPoolMaxSize. Invalid or non-positive ratios use 1. The pool has at least one thread.",
+		Export: true,
 	}
 	p.KnowhereFetchThreadPoolSize.Init(base.mgr)
 
@@ -6102,11 +6117,9 @@ However, this optimization may come at the cost of a slight decrease in query la
 		Key:          "queryNode.scheduler.maxQueueWaitRatio",
 		Version:      "3.0.0",
 		DefaultValue: "0.15",
-		Doc: `The share of the time a read task has left when it is queued that it may wait in the queue.
-A task that would wait longer is refused as too many requests when it is queued, so that the Proxy can turn to another replica.
-Once let in, a task runs even if it waits past this limit; it is dropped only after waiting four times the limit.
-Without another eligible replica, the refusal reaches the caller. Tasks labeled DeleteQueryLabel are exempt from this wait limit; queue capacity and deadlines still apply.
-0 disables the limit: a task waits until it is executed or its deadline passes.`,
+		Doc: `Share of the remaining RPC deadline allocated to initial QueryView queueing.
+A sustained wait above half this budget rejects new submissions. The first primary claim ends the budget.
+A nonpositive ratio disables both queue wait checks. RPC deadlines and capacity limits still apply.`,
 		Export: true,
 	}
 	p.MaxQueueWaitRatio.Init(base.mgr)
@@ -6120,6 +6133,16 @@ Without another eligible replica, the refusal reaches the caller. Tasks labeled 
 		Export:       true,
 	}
 	p.MaxQueueWait.Init(base.mgr)
+
+	p.QueueWaitSustainWindow = ParamItem{
+		Key:          "queryNode.scheduler.queueWaitSustainWindow",
+		Version:      "3.1.0",
+		DefaultValue: "100ms",
+		Doc:          "Window for the minimum time to first dispatch per resource class. Zero checks only the current queue head. Bare numbers are milliseconds.",
+		Formatter:    formatDurationWithMillisecondFallback,
+		Export:       true,
+	}
+	p.QueueWaitSustainWindow.Init(base.mgr)
 
 	p.MaxGroupNQ = ParamItem{
 		Key:          "queryNode.grouping.maxNQ",
@@ -6521,7 +6544,7 @@ user-task-polling:
 			`field-data and index loaders. Each ` +
 			`window, batch, or stream slice reserves one slot together with its ` +
 			`transient bytes until its temporary data is released after consumption ` +
-			`or finalization. When unset, defaults to ten times the CPU count reported ` +
+			`or finalization. When unset, defaults to 20 times the CPU count reported ` +
 			`by Milvus at initialization with queryNode.segcore.load.asyncReadEnabled ` +
 			`enabled, otherwise 0. Explicit values apply regardless of that switch; ` +
 			`0 disables the slot limit. Async metadata operations also reserve one slot.`,
@@ -6945,6 +6968,15 @@ user-task-polling:
 		Export:       false,
 	}
 	p.ExternalCollectionSampleRows.Init(base.mgr)
+
+	p.StringJSONMemoryFactor = ParamItem{
+		Key:          "queryNode.stringJSONMemoryFactor",
+		Version:      "3.1.0",
+		DefaultValue: "1",
+		Doc:          "Memory multiplier for non-mmap column groups containing String, VarChar or JSON in regular collections. Applies to QueryCoord autoscaling and QueryNode loading. Set to 2 for the legacy estimate.",
+		Export:       false,
+	}
+	p.StringJSONMemoryFactor.Init(base.mgr)
 
 	p.ExternalCollectionRawDataFactor = ParamItem{
 		Key:          "queryNode.externalCollection.rawDataFactor",

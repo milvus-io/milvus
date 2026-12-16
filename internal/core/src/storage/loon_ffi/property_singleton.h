@@ -145,7 +145,7 @@ class LoonFFIPropertiesSingleton {
     // while mutex_ is held; see ApplyArrowReaderConfig.
     mutable std::shared_mutex config_mutex_;
     ArrowReaderLimits arrow_reader_limits_{};
-    uint32_t s3_crt_queue_sizes_ = 125;
+    uint32_t s3_crt_queue_sizes_ = 250;
     bool azure_force_flat_namespace_ = false;
     ExternalIopsConfig external_iops_config_{};
     std::atomic<int64_t> index_build_read_window_bytes_{0};

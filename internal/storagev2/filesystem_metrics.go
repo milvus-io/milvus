@@ -30,6 +30,7 @@ import (
 	"strconv"
 	"unsafe"
 
+	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -132,6 +133,9 @@ var (
 	propAzureForceFlatNamespace = C.GoString(C.loon_properties_fs_azure_force_flat_namespace)
 )
 
+// PropertyFSS3CRTQueueSizes matches PROPERTY_FS_S3_CRT_QUEUE_SIZES in milvus-storage.
+const PropertyFSS3CRTQueueSizes = "fs.s3.crt_queue_sizes"
+
 // makePropertiesFromConfig builds C.LoonProperties from a StorageConfig.
 // Mirrors packed.MakePropertiesFromStorageConfig (cgo types not shareable across packages).
 func makePropertiesFromConfig(storageConfig *indexpb.StorageConfig) (C.LoonProperties, error) {
@@ -204,6 +208,10 @@ func makePropertiesFromConfig(storageConfig *indexpb.StorageConfig) (C.LoonPrope
 	if maxConns := storageConfig.GetMaxConnections(); maxConns > 0 {
 		keys = append(keys, propMaxConnections)
 		values = append(values, strconv.FormatUint(uint64(maxConns), 10))
+	}
+	if queueSizes := initcore.S3CRTQueueSizes(); queueSizes > 0 {
+		keys = append(keys, PropertyFSS3CRTQueueSizes)
+		values = append(values, strconv.FormatUint(uint64(queueSizes), 10))
 	}
 
 	if v := storageConfig.GetSslTlsMinVersion(); v != "" && v != "default" {
