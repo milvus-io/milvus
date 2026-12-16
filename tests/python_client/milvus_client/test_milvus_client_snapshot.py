@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import posixpath
 import re
 import subprocess
 import threading
@@ -66,6 +67,158 @@ class TestMilvusClientSnapshotBase(TestMilvusClientV2Base):
         super().setup_method(method)
         self.tear_down_collection_names = []
         self.resource_group_list = []
+
+    @staticmethod
+    def _snapshot_uri_object_key(s3_location, bucket):
+        """Normalize a snapshot s3_location URI or relative key to its object key inside bucket."""
+        loc = (s3_location or "").strip()
+        if "://" in loc:
+            path = unquote(urlparse(loc).path).lstrip("/")
+            bucket_prefix = f"{bucket}/"
+            if path.startswith(bucket_prefix):
+                return path[len(bucket_prefix) :]
+            return path
+        return loc.lstrip("/")
+
+    @classmethod
+    def _snapshot_root_path(cls, s3_location, bucket):
+        """Derive Milvus MinIO root_path from a snapshot s3_location."""
+        key = cls._snapshot_uri_object_key(s3_location, bucket)
+        if "/snapshots/" in key:
+            return key.split("/snapshots/", 1)[0].strip("/")
+        if key.startswith("snapshots/"):
+            return ""
+        return os.getenv("MILVUS_MINIO_ROOT_PATH", "files").strip("/")
+
+    @staticmethod
+    def _read_minio_bytes(store, bucket, key):
+        resp = store.get_object(bucket, key)
+        try:
+            return resp.read()
+        finally:
+            resp.close()
+            resp.release_conn()
+
+    @classmethod
+    def _verify_restored_index_ownership(
+        cls,
+        store,
+        bucket,
+        s3_location,
+        source_collection_id,
+        restored_collection_id,
+        expected_physical_indexes,
+        expected_total_rows,
+    ):
+        """Verify captured target snapshot manifests and nonempty physical index objects belong to the target."""
+        import fastavro
+
+        metadata_key = cls._snapshot_uri_object_key(s3_location, bucket)
+        anchor = re.fullmatch(r"(?:(.*)/)?snapshots/[0-9]+/metadata/[0-9]+\.json", metadata_key)
+        assert anchor, f"Unexpected snapshot metadata key format: {metadata_key}"
+        root = anchor.group(1) or ""
+        metadata = json.loads(cls._read_minio_bytes(store, bucket, metadata_key))
+        manifest_list = metadata.get("manifest_list") or []
+        assert manifest_list, f"Target snapshot {metadata_key} has no segment manifests: {metadata}"
+
+        packed_manifests = {}
+        for item in metadata.get("storagev2_manifest_list") or []:
+            manifest_ref = json.loads(item["manifest"])
+            base_path = cls._snapshot_uri_object_key(manifest_ref["base_path"], bucket).rstrip("/")
+            ver = int(manifest_ref["ver"])
+            assert base_path and ver > 0, manifest_ref
+            packed_manifests[int(item["segment_id"])] = (base_path, ver)
+
+        data_segments = []
+        for raw_path in manifest_list:
+            seg_key = cls._snapshot_uri_object_key(raw_path, bucket)
+            records = list(fastavro.reader(io.BytesIO(cls._read_minio_bytes(store, bucket, seg_key))))
+            assert len(records) == 1, f"Expected 1 record in {seg_key}, got {len(records)}"
+            rec = records[0]
+            if int(rec.get("segment_level", 0)) == 1 or int(rec.get("num_of_rows", 0)) <= 0:
+                continue
+            data_segments.append(rec)
+        assert data_segments, f"No L1 data segments in target snapshot {metadata_key}"
+        assert sum(int(seg["num_of_rows"]) for seg in data_segments) == expected_total_rows, (
+            f"Target snapshot row count mismatch: expected {expected_total_rows}, got {data_segments}"
+        )
+
+        source_marker = f"/{source_collection_id}/"
+        verified_indexes = {}
+        for seg in data_segments:
+            seg_id = int(seg["segment_id"])
+            part_id = int(seg["partition_id"])
+            assert seg_id in packed_manifests, f"Segment {seg_id} missing from storagev2_manifest_list"
+            base_path, ver = packed_manifests[seg_id]
+            expected_base = posixpath.join(root, f"insert_log/{restored_collection_id}/{part_id}/{seg_id}")
+            assert base_path == expected_base, (
+                f"Restored segment {seg_id} manifest base_path {base_path!r} != expected {expected_base!r}"
+            )
+            manifest_key = f"{base_path}/_metadata/manifest-{ver}.avro"
+            assert store.stat_object(bucket, manifest_key).size > 0, f"Empty packed manifest {manifest_key}"
+            manifest_records = list(fastavro.reader(io.BytesIO(cls._read_minio_bytes(store, bucket, manifest_key))))
+            assert len(manifest_records) == 1, f"Expected 1 record in {manifest_key}, got {len(manifest_records)}"
+            packed_manifest = manifest_records[0]
+
+            entries = [(entry, None) for entry in packed_manifest.get("indexes") or []]
+            for legacy in seg.get("index_files") or []:
+                assert int(legacy["segment_id"]) == seg_id, legacy
+                direct_paths = [
+                    cls._snapshot_uri_object_key(path, bucket) for path in legacy.get("index_file_paths") or []
+                ]
+                entries.append((legacy, direct_paths))
+
+            for entry, direct_paths in entries:
+                idx_name = entry.get("index_name")
+                if idx_name not in expected_physical_indexes:
+                    continue
+                assert int(entry["num_rows"]) == int(seg["num_of_rows"]), entry
+                paths = entry.get("index_file_keys") if direct_paths is None else direct_paths
+                if not paths and int(entry.get("serialized_size", 0)) == 0:
+                    continue
+                assert int(entry.get("serialized_size", 0)) > 0, entry
+                build, version = int(entry["build_id"]), int(entry["index_version"])
+                assert build > 0 and version >= 0, entry
+                if direct_paths is None:
+                    rel_path = entry["path"]
+                    assert rel_path and "://" not in rel_path and not rel_path.startswith("/"), entry
+                    directory = posixpath.normpath(posixpath.join(base_path, "_index", rel_path))
+                    names = entry["index_file_keys"]
+                    files = [f"{directory}/{name}" for name in names]
+                else:
+                    files = direct_paths
+                    assert files, entry
+                    directory = posixpath.dirname(files[0])
+                    assert all(posixpath.dirname(path) == directory for path in files), files
+                    names = [posixpath.basename(path) for path in files]
+                path_version = int(entry["index_store_path_version"])
+                if path_version == 2:
+                    expected_dir = posixpath.join(base_path, "_index", str(build), str(version))
+                elif path_version == 1:
+                    expected_dir = posixpath.join(
+                        root, f"index_v1/{restored_collection_id}/{part_id}/{seg_id}/{build}/{version}"
+                    )
+                else:
+                    assert path_version == 0, f"Unsupported index path version: {path_version}"
+                    expected_dir = posixpath.join(root, f"index_files/{build}/{version}/{part_id}/{seg_id}")
+                assert directory == expected_dir, (
+                    f"Index {idx_name} path version {path_version}: expected {expected_dir!r}, got {directory!r}"
+                )
+                assert names and len(names) == len(set(names)), entry
+                assert all(name and "/" not in name and name not in (".", "..") for name in names), names
+                for key in files:
+                    assert source_marker not in f"/{key}", (
+                        f"Restored index {idx_name} object {key!r} references source collection {source_collection_id}"
+                    )
+                    assert store.stat_object(bucket, key).size > 0, f"Restored index object {key!r} is empty"
+                verified_indexes.setdefault(idx_name, set()).update(files)
+
+        missing = set(expected_physical_indexes) - set(verified_indexes)
+        assert not missing, (
+            f"Target snapshot {metadata_key} missing nonempty physical index objects for {sorted(missing)}; "
+            f"verified={sorted(verified_indexes)}"
+        )
+        return {name: sorted(keys) for name, keys in verified_indexes.items()}
 
 
 class TestMilvusClientSnapshotDefault(TestMilvusClientSnapshotBase):
@@ -1326,6 +1479,17 @@ class TestMilvusClientSnapshotDataOperations(TestMilvusClientSnapshotBase):
                 "part_b": {pk: 1 for pk in range(250, 300)},
             }
             for part_name, expected in expected_by_partition.items():
+                count_res, _ = self.query(
+                    client,
+                    restored_collection_name,
+                    filter="",
+                    output_fields=["count(*)"],
+                    partition_names=[part_name],
+                )
+                assert count_res == [{"count(*)": len(expected)}], (
+                    f"Partition {part_name} count(*) mismatch after L0 delete snapshot restore: "
+                    f"expected {len(expected)}, got {count_res}"
+                )
                 rows, _ = self.query(
                     client,
                     restored_collection_name,
@@ -1334,11 +1498,27 @@ class TestMilvusClientSnapshotDataOperations(TestMilvusClientSnapshotBase):
                     partition_names=[part_name],
                     limit=500,
                 )
+                assert len(rows) == len(expected), (
+                    f"Partition {part_name} row count mismatch (possible duplicate PKs): "
+                    f"expected {len(expected)} rows, got {len(rows)} rows"
+                )
                 actual = {row["id"]: row["version"] for row in rows}
                 assert actual == expected, (
                     f"Partition {part_name} mismatch after L0 delete snapshot restore: "
                     f"expected {len(expected)} rows, got {len(actual)} rows"
                 )
+
+            stale_v1_rows, _ = self.query(
+                client,
+                restored_collection_name,
+                filter="id >= 100 and id < 115 and version == 1",
+                output_fields=["id", "version"],
+                partition_names=["part_a"],
+                limit=100,
+            )
+            assert stale_v1_rows == [], (
+                f"Expected old version=1 rows for reinserted PKs 100..114 to be deleted in part_a, got {stale_v1_rows}"
+            )
         finally:
             if snapshot_created:
                 self.drop_snapshot(client, snapshot_name, collection_name, check_task=CheckTasks.check_nothing)
@@ -1404,16 +1584,18 @@ class TestMilvusClientSnapshotIndex(TestMilvusClientSnapshotBase):
         self.drop_collection(client, restored_collection_name)
 
     @pytest.mark.tags(CaseLabel.L2)
-    def test_snapshot_restore_text_and_json_indexes_after_source_drop(self):
+    def test_snapshot_restore_text_and_json_indexes_after_source_drop(self, minio_host, minio_bucket):
         """
         target: verify snapshot restore copies and rewrites Text Match, BM25, JSON Path, and JSON Flat indexes
         method: create collection with >1024 rows, enable_match VARCHAR + BM25 function, JSON Path (VARCHAR/DOUBLE)
-                and JSON Flat (JSON) indexes -> flush -> snapshot -> restore -> drop source -> query and search
-        expected: all indexes survive restore and text_match, BM25 search, and JSON path/flat filters match oracle
+                and JSON Flat (JSON) indexes -> flush -> snapshot -> restore -> drop source ->
+                verify target snapshot manifest and physical index file ownership -> query and search
+        expected: all indexes survive restore with target-owned physical index objects and queries match oracle
         """
         client = self._client()
         collection_name = cf.gen_collection_name_by_testcase_name()
         snapshot_name = cf.gen_unique_str(prefix)
+        verify_snapshot_name = cf.gen_unique_str(prefix + "_verify_idx")
         restored_collection_name = cf.gen_unique_str(prefix + "_restored")
 
         nb = 1500
@@ -1457,6 +1639,7 @@ class TestMilvusClientSnapshotIndex(TestMilvusClientSnapshotBase):
         self.create_collection(client, collection_name, schema=schema, index_params=index_params, num_shards=1)
 
         snapshot_created = False
+        verify_snapshot_created = False
         restored_created = False
         try:
             rng = np.random.default_rng(seed=56345)
@@ -1513,6 +1696,9 @@ class TestMilvusClientSnapshotIndex(TestMilvusClientSnapshotBase):
                         f"(expected_rows={expected_rows}): {last_info}"
                     )
 
+            source_desc, _ = self.describe_collection(client, collection_name)
+            source_collection_id = source_desc["collection_id"]
+
             self.create_snapshot(client, snapshot_name, collection_name)
             snapshot_created = True
 
@@ -1525,11 +1711,33 @@ class TestMilvusClientSnapshotIndex(TestMilvusClientSnapshotBase):
             snapshot_created = False
             self.drop_collection(client, collection_name)
 
+            restored_desc, _ = self.describe_collection(client, restored_collection_name)
+            restored_collection_id = restored_desc["collection_id"]
+
             restored_indexes, _ = self.list_indexes(client, restored_collection_name)
             for expected_idx in ("idx_meta_category", "idx_meta_score", "idx_meta_nested_flat"):
                 assert expected_idx in restored_indexes, (
                     f"Expected JSON index {expected_idx} in restored indexes {restored_indexes}"
                 )
+
+            # Capture a verification snapshot of the restored collection and verify its target manifest
+            # and nonempty physical index objects belong to restored_collection_id rather than source.
+            self.create_snapshot(client, verify_snapshot_name, restored_collection_name)
+            verify_snapshot_created = True
+            verify_snap_info, _ = self.describe_snapshot(client, verify_snapshot_name, restored_collection_name)
+            minio_cfg = etc.get_minio_config(minio_host, minio_bucket)
+            store = etc.new_minio_client(minio_cfg)
+            self._verify_restored_index_ownership(
+                store=store,
+                bucket=minio_cfg["bucket"],
+                s3_location=verify_snap_info.s3_location,
+                source_collection_id=source_collection_id,
+                restored_collection_id=restored_collection_id,
+                expected_physical_indexes=("vector", "sparse_bm25", "idx_meta_category", "idx_meta_score"),
+                expected_total_rows=nb,
+            )
+            self.drop_snapshot(client, verify_snapshot_name, restored_collection_name)
+            verify_snapshot_created = False
 
             self.load_collection(client, restored_collection_name)
 
@@ -1578,6 +1786,10 @@ class TestMilvusClientSnapshotIndex(TestMilvusClientSnapshotBase):
             )
             assert {r["id"] for r in flat_res} == expected_flat_ids
         finally:
+            if verify_snapshot_created:
+                self.drop_snapshot(
+                    client, verify_snapshot_name, restored_collection_name, check_task=CheckTasks.check_nothing
+                )
             if snapshot_created:
                 self.drop_snapshot(client, snapshot_name, collection_name, check_task=CheckTasks.check_nothing)
             if restored_created:
@@ -1862,37 +2074,6 @@ class TestMilvusClientSnapshotDataIntegrity(TestMilvusClientSnapshotBase):
         ]
 
     @staticmethod
-    def _snapshot_uri_object_key(s3_location, bucket):
-        """Normalize a snapshot s3_location URI or relative key to its object key inside bucket."""
-        loc = (s3_location or "").strip()
-        if "://" in loc:
-            path = unquote(urlparse(loc).path).lstrip("/")
-            bucket_prefix = f"{bucket}/"
-            if path.startswith(bucket_prefix):
-                return path[len(bucket_prefix) :]
-            return path
-        return loc.lstrip("/")
-
-    @classmethod
-    def _snapshot_root_path(cls, s3_location, bucket):
-        """Derive Milvus MinIO root_path from a snapshot s3_location."""
-        key = cls._snapshot_uri_object_key(s3_location, bucket)
-        if "/snapshots/" in key:
-            return key.split("/snapshots/", 1)[0].strip("/")
-        if key.startswith("snapshots/"):
-            return ""
-        return os.getenv("MILVUS_MINIO_ROOT_PATH", "files").strip("/")
-
-    @staticmethod
-    def _read_minio_bytes(store, bucket, key):
-        resp = store.get_object(bucket, key)
-        try:
-            return resp.read()
-        finally:
-            resp.close()
-            resp.release_conn()
-
-    @staticmethod
     def _decode_segment_statistics_proto(data):
         """Decode insert_binlog_size (field 1) and null_counts (field 13) from datapb.Statistics wire bytes."""
 
@@ -1960,13 +2141,19 @@ class TestMilvusClientSnapshotDataIntegrity(TestMilvusClientSnapshotBase):
 
     @classmethod
     def _read_snapshot_segment_statistics(cls, store, bucket, s3_location):
-        """Read persisted datapb.Statistics from each L1 segment manifest in a snapshot bundle."""
+        """Read persisted datapb.Statistics and storage metadata from each L1 segment manifest in a snapshot bundle."""
         import fastavro
 
         metadata_key = cls._snapshot_uri_object_key(s3_location, bucket)
         metadata = json.loads(cls._read_minio_bytes(store, bucket, metadata_key))
         manifest_list = metadata.get("manifest_list") or []
         assert manifest_list, f"Snapshot metadata {metadata_key} has no segment manifests: {metadata}"
+        packed_manifests = {}
+        for item in metadata.get("storagev2_manifest_list") or []:
+            manifest_ref = json.loads(item["manifest"])
+            if manifest_ref.get("base_path") and int(manifest_ref.get("ver", 0)) > 0:
+                packed_manifests[int(item["segment_id"])] = manifest_ref
+
         stats_records = []
         for raw_path in manifest_list:
             manifest_key = cls._snapshot_uri_object_key(raw_path, bucket)
@@ -1977,11 +2164,15 @@ class TestMilvusClientSnapshotDataIntegrity(TestMilvusClientSnapshotBase):
             if int(rec.get("segment_level", 0)) == 1 or int(rec.get("num_of_rows", 0)) <= 0:
                 continue
             stats_bytes = rec.get("stats")
-            assert stats_bytes, f"Restored segment {rec.get('segment_id')} snapshot manifest has empty stats: {rec}"
+            assert stats_bytes, f"Segment {rec.get('segment_id')} snapshot manifest has empty stats: {rec}"
+            seg_id = int(rec["segment_id"])
             stats_records.append(
                 {
-                    "segment_id": rec["segment_id"],
-                    "num_of_rows": rec["num_of_rows"],
+                    "segment_id": seg_id,
+                    "num_of_rows": int(rec["num_of_rows"]),
+                    "storage_version": int(rec.get("storage_version", 0)),
+                    "binlog_files": rec.get("binlog_files") or [],
+                    "has_packed_manifest": seg_id in packed_manifests,
                     **cls._decode_segment_statistics_proto(stats_bytes),
                 }
             )
@@ -2167,6 +2358,40 @@ class TestMilvusClientSnapshotDataIntegrity(TestMilvusClientSnapshotBase):
             self.create_snapshot(client, snapshot_name, collection_name)
             snapshot_created = True
 
+            # Verify the source snapshot's persisted datapb.Statistics (and for the restart case, confirm
+            # the #56343 manifest-only precondition: storage_version == 3, packed manifest, empty binlog_files).
+            source_nullable_field_id = next(
+                int(f["field_id"]) for f in source_desc["fields"] if f["name"] == "nullable_vector"
+            )
+            source_snap_info, _ = self.describe_snapshot(client, snapshot_name, collection_name)
+            minio_cfg = etc.get_minio_config(minio_host, minio_bucket)
+            store = etc.new_minio_client(minio_cfg)
+            source_stats = self._read_snapshot_segment_statistics(
+                store, minio_cfg["bucket"], source_snap_info.s3_location
+            )
+            assert sum(item["insert_binlog_size"] for item in source_stats) >= expected_min_bytes, (
+                f"Source snapshot Statistics.insert_binlog_size below floor: {source_stats}"
+            )
+            assert all(source_nullable_field_id in item["null_counts"] for item in source_stats), (
+                f"Source snapshot missing NullCounts for nullable_vector field_id={source_nullable_field_id}: "
+                f"{source_stats}"
+            )
+            source_null_count = sum(item["null_counts"][source_nullable_field_id] for item in source_stats)
+            assert source_null_count == expected_null_count, (
+                f"Source snapshot NullCounts mismatch for nullable_vector field_id={source_nullable_field_id}: "
+                f"expected {expected_null_count}, got {source_null_count}, stats={source_stats}"
+            )
+            if restart_before_snapshot:
+                assert all(item["storage_version"] == 3 for item in source_stats), (
+                    f"Expected Storage V3 segments after restart for #56343 precondition: {source_stats}"
+                )
+                assert all(item["has_packed_manifest"] for item in source_stats), (
+                    f"Expected packed manifest reference after restart for #56343 precondition: {source_stats}"
+                )
+                assert all(not item["binlog_files"] for item in source_stats), (
+                    f"Expected empty binlog_files (manifest-only segment) after restart for #56343: {source_stats}"
+                )
+
             job_id, _ = self.restore_snapshot(client, snapshot_name, collection_name, restored_collection_name)
             restored_created = True
             wait_for_restore_complete(self, client, job_id)
@@ -2202,8 +2427,6 @@ class TestMilvusClientSnapshotDataIntegrity(TestMilvusClientSnapshotBase):
             self.create_snapshot(client, verify_snapshot_name, restored_collection_name)
             verify_snapshot_created = True
             verify_snap_info, _ = self.describe_snapshot(client, verify_snapshot_name, restored_collection_name)
-            minio_cfg = etc.get_minio_config(minio_host, minio_bucket)
-            store = etc.new_minio_client(minio_cfg)
             restored_stats = self._read_snapshot_segment_statistics(
                 store, minio_cfg["bucket"], verify_snap_info.s3_location
             )
@@ -6624,11 +6847,11 @@ class TestMilvusClientSnapshotPin(TestMilvusClientSnapshotBase):
     @pytest.mark.tags(CaseLabel.L2)
     def test_pin_snapshot_ttl_expiration_allows_drop(self):
         """
-        target: verify expired snapshot pins are cleaned automatically so drop_snapshot succeeds after TTL
-        method: create short-TTL (3s) and long-TTL (120s) pins on one snapshot -> verify drop is blocked ->
+        target: verify expired snapshot pins no longer block drop_snapshot while active pins still do
+        method: create short-TTL (5s) pin -> verify drop is blocked -> add long-TTL (120s) pin ->
                 wait for short TTL to expire -> verify long pin still blocks drop -> unpin only the long pin ->
                 verify drop_snapshot succeeds without manually unpinning the expired short pin
-        expected: cleanExpiredPinsForSnapshot purges the expired pin while keeping active pins enforced
+        expected: expired pins no longer block drop while active pins still do
         """
         client = self._client()
         collection_name, snapshot_name = self._prepare(client, nb=200)

@@ -1,6 +1,7 @@
 import json
 import re
 import time
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import pytest
@@ -563,6 +564,16 @@ class TestSnapshotOperations(TestBase):
         restore_rsp = self._wait_restore_terminal(rsp["data"]["jobId"])
         assert restore_rsp["data"]["state"] == "RestoreSnapshotCompleted", restore_rsp
 
+        # Remove this test's unique export bundle before first load to prove the restored collection
+        # and its indexes do not reference objects inside the export prefix.
+        storage = self.storage_client
+        for obj in storage.client.list_objects(storage.bucket_name, prefix=export_prefix + "/", recursive=True):
+            storage.client.remove_object(storage.bucket_name, obj.object_name)
+        assert not list(storage.client.list_objects(storage.bucket_name, prefix=export_prefix + "/", recursive=True)), (
+            f"Expected export bundle under {export_prefix}/ to be deleted before first load"
+        )
+        self._export_prefixes_to_cleanup.remove(export_prefix)
+
         self._wait_collection_loaded(external_target_collection)
 
         expected_text_ids = {i for i in range(nb) if i % 40 == 5}
@@ -859,6 +870,20 @@ class TestSnapshotOperations(TestBase):
         # Before teardown, verify partial data is inaccessible on the target collection.
         desc_rsp = self.collection_client.collection_describe(corrupt_target_collection)
         load_rsp = self.collection_client.collection_load(collection_name=corrupt_target_collection)
+        if desc_rsp["code"] != 0:
+            assert load_rsp["code"] != 0, f"Unfinalized restoring collection should not load: {load_rsp}"
+        elif load_rsp["code"] == 0:
+            load_deadline = time.monotonic() + 120
+            load_state_rsp = None
+            while time.monotonic() < load_deadline:
+                load_state_rsp = self.collection_client.collection_load_state(collection_name=corrupt_target_collection)
+                assert load_state_rsp["code"] == 0, load_state_rsp
+                if load_state_rsp["data"]["loadState"] == "LoadStateLoaded":
+                    break
+                time.sleep(1)
+            else:
+                pytest.fail(f"corrupt target collection did not finish loading: {load_state_rsp}")
+
         query_rsp = self.vector_client.vector_query(
             {
                 "collectionName": corrupt_target_collection,
@@ -868,28 +893,62 @@ class TestSnapshotOperations(TestBase):
             }
         )
         if desc_rsp["code"] != 0:
-            assert load_rsp["code"] != 0, f"Unfinalized restoring collection should not load: {load_rsp}"
             assert query_rsp["code"] != 0, f"Unfinalized restoring collection should not query: {query_rsp}"
         else:
-            assert load_rsp["code"] != 0 or (query_rsp["code"] == 0 and query_rsp["data"] == [{"count(*)": 0}]), (
+            # Check query independently of load_rsp so a failed load can never mask readable partial rows.
+            assert query_rsp["code"] != 0 or query_rsp["data"] == [{"count(*)": 0}], (
                 f"Partial data became accessible after failed restore: load={load_rsp}, query={query_rsp}"
             )
 
         # Before teardown, verify any partially copied objects under the target collection prefix are reclaimed.
+        source_desc_rsp = self.collection_client.collection_describe(source_collection)
+        assert source_desc_rsp["code"] == 0 and source_desc_rsp.get("data", {}).get("collectionID"), source_desc_rsp
+        source_coll_id = str(source_desc_rsp["data"]["collectionID"])
+
         target_coll_id = None
-        dst_match = re.search(r"\bto\s+[^\s]*?insert_log/(\d+)/", reason)
+        target_root = None
+        dst_match = re.search(r"\bto\s+([^\s]+)", reason)
         if dst_match:
-            target_coll_id = dst_match.group(1)
-        elif desc_rsp["code"] == 0 and desc_rsp.get("data", {}).get("collectionID"):
+            dst_path = dst_match.group(1).rstrip(".,;:\"'")
+            if "://" in dst_path:
+                parsed_dst = urlsplit(dst_path).path.lstrip("/")
+                if "/" in parsed_dst:
+                    _, dst_path = parsed_dst.split("/", 1)
+                else:
+                    dst_path = parsed_dst
+            path_match = re.match(r"^(?:(.*?)/)?insert_log/(\d+)/", dst_path.lstrip("/"))
+            if path_match:
+                target_root = (path_match.group(1) or "").strip("/")
+                target_coll_id = path_match.group(2)
+        if not target_coll_id and desc_rsp["code"] == 0 and desc_rsp.get("data", {}).get("collectionID"):
             target_coll_id = str(desc_rsp["data"]["collectionID"])
         assert target_coll_id, (
             f"Could not determine target collection ID from failure reason or describe: {restore_rsp}"
         )
 
-        root_prefix = storage.root_path.strip("/")
+        # Validate the storage root prefix against known live source objects before trusting an empty listing
+        # (REST fixture defaults to 'file' while Milvus defaults to 'files').
+        candidate_roots = []
+        if target_root is not None:
+            candidate_roots.append(target_root)
+        for fallback_root in (storage.root_path.strip("/"), "files", ""):
+            if fallback_root not in candidate_roots:
+                candidate_roots.append(fallback_root)
+
+        root_prefix = None
+        for cand in candidate_roots:
+            source_insert_prefix = f"{cand}/insert_log/{source_coll_id}/" if cand else f"insert_log/{source_coll_id}/"
+            if any(storage.client.list_objects(storage.bucket_name, prefix=source_insert_prefix, recursive=True)):
+                root_prefix = cand
+                break
+        assert root_prefix is not None, (
+            f"Could not validate storage root prefix against live source collection {source_coll_id} "
+            f"in bucket {storage.bucket_name}; tried {candidate_roots}"
+        )
+
         target_prefixes = [
             f"{root_prefix}/{subdir}/{target_coll_id}/" if root_prefix else f"{subdir}/{target_coll_id}/"
-            for subdir in ("insert_log", "stats_log", "delta_log", "index_files")
+            for subdir in ("insert_log", "stats_log", "delta_log")
         ]
         cleanup_deadline = time.monotonic() + 60
         remaining_objects = []
