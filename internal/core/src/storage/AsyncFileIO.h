@@ -62,7 +62,7 @@ class AsyncFileIO {
     // submitted I/O even after cancellation. Borrows fd/data until completion.
     // Pre-submission cancellation throws FollyCancel or OperationCancelled;
     // submitted requests always report their actual CQE result.
-    // Linux SQEs use BE 2/4 for HIGH/MIDDLE and IDLE (or zero when disabled) for LOW.
+    // Only LOW writes can override the default SQE priority with IDLE.
     folly::coro::Task<int>
     Write(int fd,
           const void* data,

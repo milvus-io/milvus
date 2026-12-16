@@ -125,13 +125,9 @@ AsyncFileIO::Write(int fd,
     if (ring_) {
         io_uring_sqe sqe{};
         io_uring_prep_write(&sqe, fd, data, bytes, offset);
-        if (priority == io::Priority::LOW) {
-            sqe.ioprio = low_priority_idle.load(std::memory_order_relaxed)
-                             ? IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0)
-                             : 0;
-        } else {
-            const int level = priority == io::Priority::HIGH ? 2 : 4;
-            sqe.ioprio = IOPRIO_PRIO_VALUE(IOPRIO_CLASS_BE, level);
+        if (priority == io::Priority::LOW &&
+            low_priority_idle.load(std::memory_order_relaxed)) {
+            sqe.ioprio = IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0);
         }
         co_return co_await ring_->Submit(sqe, token);
     }

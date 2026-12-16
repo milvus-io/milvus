@@ -37,10 +37,10 @@ one CQE each, including read, write, fsync and nop; it does not support linked,
 multishot or completion-suppressed requests. Callers retain referenced buffers
 and fds until Submit completes. Business priority mapping belongs to AsyncFileIO.
 
-HIGH and MIDDLE write SQEs use best-effort levels 2 and 4. Urgent loads
-continue to use HIGH. LOW write SQEs use IDLE by default. Setting
-`common.diskWriteLowPriorityIdle` to false leaves `sqe.ioprio` at zero so the
-kernel uses the submitting thread’s I/O priority.
+Only LOW writes set an explicit SQE priority (IDLE), controlled by
+`common.diskWriteLowPriorityIdle` (default true). All other writes, including
+URGENT, HIGH and MIDDLE, leave `sqe.ioprio` at zero. Disabling the setting
+also leaves LOW at zero, using the submitting thread's I/O priority.
 Changes apply when preparing each SQE, including writes on open files.
 The kernel scheduler may ignore this hint and buffered writeback may lose it.
 Pool scheduling and final LOW fdatasync priority remain unchanged.
@@ -158,7 +158,7 @@ Full Milvus build, translator integration and throughput remain unverified.
 
 The native backend replaces Folly IoUringBackend; Folly still supplies coroutine
 waiting and the pool executor. Focused production-source tests cover actual
-writes beyond the 64-request window, direct and buffered writes, BE 2/4/6 SQEs,
+writes beyond the 64-request window, direct and buffered writes, SQE priorities,
 EINTR and genuinely partial submissions, submission failure without replay,
 partial failure with accepted requests drained, cancellation while submission
 is held, invalid-fd CQEs followed by a successful write, and destruction after

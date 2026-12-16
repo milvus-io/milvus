@@ -306,11 +306,9 @@ InspectNativeSubmit(io_uring* ring) {
         const auto& sqe = ring->sq.sqes[i & ring->sq.ring_mask];
         EXPECT_EQ(sqe.opcode, IORING_OP_WRITE);
         // The test assigns HIGH, MIDDLE, LOW in file offset order.
-        const std::array expected = {
-            IOPRIO_PRIO_VALUE(IOPRIO_CLASS_BE, 2),
-            IOPRIO_PRIO_VALUE(IOPRIO_CLASS_BE, 4),
-            expect_idle.load() ? IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0) : 0};
-        EXPECT_EQ(sqe.ioprio, expected[sqe.off % 3]);
+        const bool idle = sqe.off % 3 == 2 && expect_idle.load();
+        EXPECT_EQ(sqe.ioprio,
+                  idle ? IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0) : 0);
     }
     if (native_submit_calls++ == 0) {
         return -EINTR;
