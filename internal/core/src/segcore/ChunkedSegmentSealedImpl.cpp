@@ -9479,33 +9479,6 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
     };
     prepare_binlogs(diff.binlogs_to_load, false);
     prepare_binlogs(diff.binlogs_to_replace, true);
-    // Text builds run before drops. A retained column or a surviving binlog
-    // projection takes precedence over the scalar index, even when mmap'd.
-    if (!diff.text_indexes_to_create.empty()) {
-        for (auto& [id, build] : diff.text_indexes_to_create) {
-            if (const auto it = existing.proxy_mmap.find(id);
-                it != existing.proxy_mmap.end()) {
-                build.retained_source_mmap = it->second;
-            } else if (const auto source = existing.vortex_sources.find(id);
-                       source != existing.vortex_sources.end()) {
-                build.retained_vortex = source->second;
-            } else if (!segment_load_info.HasManifestPath()) {
-                build.reads_scalar_index =
-                    !existing.stored_fields.contains(id) &&
-                    target_index(id).has_raw;
-            }
-        }
-        for (const auto& [ids, policy] : diff.binlog_policies) {
-            for (const auto id : ids) {
-                auto it = diff.text_indexes_to_create.find(id);
-                if (it != diff.text_indexes_to_create.end()) {
-                    it->second.reads_scalar_index = false;
-                    it->second.retained_source_mmap.reset();
-                    it->second.retained_vortex.reset();
-                }
-            }
-        }
-    }
     if (!ShouldBuildInterimIndexes()) {
         diff.interim_indexes_to_build.clear();
     }
@@ -9583,15 +9556,6 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
         config,
         diff.load_external_manifest ? &external_warmups : nullptr);
     diff.ForEachColumnGroup([&](const auto& action) {
-        if (!diff.text_indexes_to_create.empty()) {
-            for (const auto id : action.field_ids) {
-                if (auto it = diff.text_indexes_to_create.find(id);
-                    it != diff.text_indexes_to_create.end()) {
-                    it->second.retained_source_mmap.reset();
-                    it->second.retained_vortex.reset();
-                }
-            }
-        }
         if (!action.policy.lazy_materialization) {
             capture_pk(action.field_ids);
         }
@@ -9613,9 +9577,6 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
             build.element_count = counts->second.elements;
         }
     }
-    if (diff.fields_to_fill_default.empty()) {
-        return;
-    }
     std::erase_if(diff.fields_to_fill_default, [&](FieldId field) {
         if (existing.raw_ready_fields.contains(field) ||
             projected.contains(field) || target_index(field).has_raw ||
@@ -9629,6 +9590,44 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
                 {field}, segment_load_info, schema_snapshot, config, false));
         return false;
     });
+    // Validate the actual producers, not loaded_column_fields: it includes
+    // logical binlogs that were skipped in favor of an index.
+    if (!diff.text_indexes_to_create.empty()) {
+        const auto& builds = diff.text_indexes_to_create;
+        std::unordered_set<FieldId> produced;
+        produced.reserve(builds.size());
+        auto record = [&](const auto& ids) {
+            for (auto id : ids) {
+                if (builds.contains(id)) {
+                    produced.insert(id);
+                }
+            }
+        };
+        for (const auto& [ids, policy] : diff.binlog_policies) {
+            record(ids);
+        }
+        diff.ForEachColumnGroup(
+            [&](const auto& group) { record(group.field_ids); });
+        for (auto& [id, build] : diff.text_indexes_to_create) {
+            if (!produced.contains(id)) {
+                if (auto it = existing.proxy_mmap.find(id);
+                    it != existing.proxy_mmap.end()) {
+                    build.retained_source_mmap = it->second;
+                } else if (auto it = existing.vortex_sources.find(id);
+                           it != existing.vortex_sources.end()) {
+                    build.retained_vortex = it->second;
+                }
+            }
+            const bool column = produced.contains(id) ||
+                                diff.default_field_policies.contains(id) ||
+                                existing.stored_fields.contains(id);
+            build.reads_scalar_index = !column && target_index(id).has_raw;
+            AssertInfo(column || build.reads_scalar_index,
+                       "text index build for field {} requires a column or "
+                       "a scalar index with raw data",
+                       id.get());
+        }
+    }
     if (diff.text_indexes_to_create.empty() ||
         diff.default_field_policies.empty()) {
         return;
