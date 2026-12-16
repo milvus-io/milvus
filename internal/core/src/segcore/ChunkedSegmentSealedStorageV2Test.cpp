@@ -5527,6 +5527,7 @@ struct LegacyStructSegmentFiles {
     std::string root;
     std::string path;
     int64_t rows = 4;
+    int64_t buffer_bytes = 0;
     std::vector<std::vector<int32_t>> source_values;
 
     proto::segcore::SegmentLoadInfo
@@ -5542,7 +5543,7 @@ struct LegacyStructSegmentFiles {
         auto* log = group->add_binlogs();
         log->set_log_path(path);
         log->set_entries_num(rows);
-        log->set_memory_size(1024);
+        log->set_memory_size(buffer_bytes);
         return info;
     }
 };
@@ -5581,8 +5582,9 @@ MakeLegacyStructSchema(FieldId pk,
 }
 
 LegacyStructSegmentFiles
-WriteLegacyStructSegment(const std::string& name) {
+WriteLegacyStructSegment(const std::string& name, int64_t rows = 4) {
     LegacyStructSegmentFiles files;
+    files.rows = rows;
     files.pk = FieldId(START_USER_FIELDID);
     files.source = FieldId(START_USER_FIELDID + 1);
     files.added = FieldId(START_USER_FIELDID + 2);
@@ -5615,12 +5617,13 @@ WriteLegacyStructSegment(const std::string& name) {
         // 2.6.0/2.6.1 store an Array as a serialized ScalarField per row.
         arrow::BinaryBuilder builder;
         for (int64_t row = 0; row < files.rows; ++row) {
-            if (row == 1) {
+            if (row % files.source_values.size() == 1) {
                 EXPECT_TRUE(builder.AppendNull().ok());
                 continue;
             }
             proto::schema::ScalarField value;
-            for (auto element : files.source_values[row]) {
+            for (auto element :
+                 files.source_values[row % files.source_values.size()]) {
                 value.mutable_int_data()->add_data(element);
             }
             EXPECT_TRUE(builder.Append(value.SerializeAsString()).ok());
@@ -5628,6 +5631,13 @@ WriteLegacyStructSegment(const std::string& name) {
         arrays.push_back(builder.Finish().ValueOrDie());
     }
 
+    for (const auto& column : arrays) {
+        for (const auto& buffer : column->data()->buffers) {
+            if (buffer) {
+                files.buffer_bytes += buffer->size();
+            }
+        }
+    }
     std::vector<std::string> paths{files.path};
     std::vector<std::vector<int>> column_groups{{0, 1, 2, 3}};
     auto storage_config = milvus_storage::StorageConfig();
@@ -6589,7 +6599,7 @@ using namespace milvus::segcore::test_budget;
 
 void
 LegacyBudget(LoadHandler target, bool measure) {
-    auto files = WriteLegacyStructSegment("budget");
+    auto files = WriteLegacyStructSegment("budget", 65536);
     auto fs = GetDefaultArrowFileSystem();
     auto cleanup = folly::makeGuard([&] { (void)fs->DeleteDir(files.root); });
     auto segment = CreateSealedSegment(files.new_schema, nullptr, 1);
@@ -6714,7 +6724,7 @@ ExternalBudget(LoadHandler target, bool measure) {
     auto policies =
         cachinglayer::TieredStorageConfig::GetInstance().warmup_policies();
     policies.scalarFieldCacheWarmupPolicy =
-        CacheWarmupPolicy::CacheWarmupPolicy_Disable;
+        CacheWarmupPolicy::CacheWarmupPolicy_Sync;
     CacheWarmupPolicyGuard guard(policies);
     auto source = std::make_shared<Schema>();
     source->AddField(FieldMeta(FieldName("value"),
@@ -6728,7 +6738,7 @@ ExternalBudget(LoadHandler target, bool measure) {
     auto path = UniqueManifestTestPath("external_budget");
     StorageV2TempDirGuard cleanup(GetDefaultArrowFileSystem(), path);
     milvus::test::V3SegmentTestData data(
-        source, 1, 4096, 1, TestLocalPath, path, "source_value");
+        source, 1, 131072, 1, TestLocalPath, path, "source_value");
     auto schema = std::make_shared<Schema>(*source);
     schema->AddField(FieldMeta(FieldName("virtual_pk"),
                                FieldId(101),
@@ -6845,7 +6855,11 @@ TEST_P(LoadActionRss, Peak) {
     ASSERT_EXIT(
         {
             const auto fixture = GetParam();
-            fixture.run(fixture.prepare, false);
+            // Exercise the worker pool and allocator before opening the
+            // measurement window. Never discard a measured observation.
+            for (int n = 0; n < 3; ++n) {
+                fixture.run(fixture.prepare, false);
+            }
             fixture.run(fixture.prepare, true);
             const auto* result = ::testing::UnitTest::GetInstance()
                                      ->current_test_info()
