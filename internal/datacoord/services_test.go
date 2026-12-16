@@ -4528,13 +4528,13 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		jsonStr := `{
           "success": true,
           "collectionId": 100,
-          "schemaVersion": 5,
+          "schemaVersion": 0,
           "segments": {
             "504": {"version": 10, "rowCount": 1, "outputPath": "x", "manifestPaths": []}
           }
         }`
-		// First read (fast-fail) sees version 5; the second read (immediately
-		// before the batch commit) sees version 6, as if an alter/drop-function
+		// First read (fast-fail) sees version 0; the second read (immediately
+		// before the batch commit) sees version 1, as if an alter/drop-function
 		// committed between the two.
 		mockBroker := broker.NewMockBroker(t)
 		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).
@@ -4542,14 +4542,14 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 				Status:         merr.Success(),
 				DbName:         "default",
 				CollectionName: "c",
-				Schema:         &schemapb.CollectionSchema{Version: 5},
+				Schema:         &schemapb.CollectionSchema{Version: 0},
 			}, nil).Once()
 		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).
 			Return(&milvuspb.DescribeCollectionResponse{
 				Status:         merr.Success(),
 				DbName:         "default",
 				CollectionName: "c",
-				Schema:         &schemapb.CollectionSchema{Version: 6},
+				Schema:         &schemapb.CollectionSchema{Version: 1},
 			}, nil).Once()
 		server := newServerForCommit(t, m, mockBroker, []byte(jsonStr))
 
@@ -4566,9 +4566,8 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		assert.Contains(t, resp.GetSegmentStatuses()[0].GetReason(), "schema version")
 	})
 
-	// Schema-version fence: a result that carries no schema version (0 — legacy
-	// producer that does not stamp it) is exempt from the fence.
-	t.Run("schema_version_zero_exempt", func(t *testing.T) {
+	// A legacy producer may omit the schema version entirely.
+	t.Run("schema_version_omitted_exempt", func(t *testing.T) {
 		ctx := context.Background()
 		m, _, err := index.NewMemoryMetaWithIndex(t)
 		require.NoError(t, err)
@@ -4577,8 +4576,6 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 			StorageVersion: storage.StorageV3,
 			ManifestPath:   packed.MarshalManifestPath("/seg/503", 1),
 		}})
-		// No schemaVersion field in JSON -> 0, which must pass even though the
-		// collection is now at version 9.
 		jsonStr := `{
           "success": true,
           "collectionId": 100,
@@ -5105,7 +5102,7 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		m, dm, err := index.NewMemoryMetaWithIndex(t)
 		require.NoError(t, err)
 		mockBroker := broker.NewMockBroker(t)
-		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, int64(100)).Return(&milvuspb.DescribeCollectionResponse{Status: merr.Success(), Schema: &schemapb.CollectionSchema{Version: 7, Fields: []*schemapb.FieldSchema{{FieldID: 105, Name: "v", DataType: schemapb.DataType_FloatVector, Nullable: true}}}}, nil)
+		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, int64(100)).Return(&milvuspb.DescribeCollectionResponse{Status: merr.Success(), Schema: &schemapb.CollectionSchema{Version: 0, Fields: []*schemapb.FieldSchema{{FieldID: 105, Name: "v", DataType: schemapb.DataType_FloatVector, Nullable: true}}}}, nil)
 		require.NoError(t, m.AddSegment(ctx, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
 			ID: 803, CollectionID: 100, State: commonpb.SegmentState_Flushed, StorageVersion: storage.StorageV3,
 			NumOfRows: 100000, ManifestPath: manifest, Stats: &datapb.Statistics{InsertBinlogCount: 1, InsertBinlogSize: 4000000, LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{{GroupId: 7, FieldIds: []int64{101}, MemorySize: 4000000}}}},
@@ -5113,7 +5110,7 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		require.NoError(t, dm.IndexMeta.CreateIndex(ctx, &model.Index{CollectionID: 100, FieldID: 105, IndexID: 10, IndexName: "vec"}))
 		require.NoError(t, dm.IndexMeta.AddSegmentIndex(ctx, &model.SegmentIndex{CollectionID: 100, SegmentID: 803, IndexID: 10, BuildID: 500, IndexState: commonpb.IndexState_Finished}))
 		dataFile := path.Join(base, "_data", "vec.parquet")
-		result := fmt.Sprintf(`{"success":true,"collectionId":100,"schemaVersion":7,"statsContractVersion":1,"segments":{"803":{"rowCount":100000,
+		result := fmt.Sprintf(`{"success":true,"collectionId":100,"schemaVersion":0,"statsContractVersion":1,"segments":{"803":{"rowCount":100000,
             "ops":[{"type":"add","columns":["105"],"format":"parquet","files":[{"path":%[1]q,"endIndex":100000}]}],
             "writeStats":{"baseVersion":1,"groups":[{"fieldIds":[105],"format":"parquet","files":[{"path":%[1]q,"endIndex":100000,"memorySize":51200000,"fields":{"105":{"nullCount":0}}}]}]}}}}`, dataFile)
 		server := newServerForCommit(t, m, mockBroker, []byte(result))

@@ -70,10 +70,10 @@ func (s *Server) CommitBackfillResult(ctx context.Context, req *datapb.CommitBac
 	// while the Spark job was in flight) must not be committed against the
 	// current segments. The fence is re-checked before each commit batch below
 	// to narrow the window between this read and the catalog writes.
-	if err := checkBackfillSchemaVersion(result.CollectionID, result.SchemaVersion, coll); err != nil {
+	if err := result.checkSchemaVersion(coll.GetSchema()); err != nil {
 		log.Warn(ctx, "CommitBackfillResult rejected by schema version fence",
 			mlog.Err(err),
-			mlog.Int32("resultSchemaVersion", result.SchemaVersion),
+			mlog.Int32p("resultSchemaVersion", result.SchemaVersion),
 			mlog.Int32("collectionSchemaVersion", coll.GetSchema().GetVersion()))
 		return &datapb.CommitBackfillResultResponse{
 			Status:          merr.Status(err),
@@ -503,8 +503,8 @@ func (s *Server) classifyOneBackfillSegment(ctx context.Context, bucket string, 
 	}
 
 	if result.StatsContractVersion != 0 || entry.WriteStats != nil {
-		if result.StatsContractVersion != 1 || entry.WriteStats == nil || !entry.IsV3Delta() || entry.Version > 0 || result.SchemaVersion <= 0 {
-			return classifySegmentResult{status: &datapb.CommitBackfillResultSegmentStatus{SegmentId: segID, Kind: inferKind(&entry), Reason: "stats contract version 1 requires schemaVersion, a V3 delta and writeStats"}}
+		if result.StatsContractVersion != 1 || entry.WriteStats == nil || !entry.IsV3Delta() || entry.Version > 0 {
+			return classifySegmentResult{status: &datapb.CommitBackfillResultSegmentStatus{SegmentId: segID, Kind: inferKind(&entry), Reason: "stats contract version 1 requires a V3 delta and writeStats"}}
 		}
 	}
 	segInfo := s.meta.GetSegment(ctx, segID)
@@ -1055,24 +1055,22 @@ func checkBackfillV2GroupFields(validFields map[int64]struct{}, entry *BackfillS
 	return nil
 }
 
-// checkBackfillSchemaVersion enforces the schema-version fence on a backfill
-// result. A result computed against a schema that is no longer live (e.g. the
-// function was dropped/changed while the Spark job was in flight) must not be
-// committed against the current segments. Results that carry no version (0 —
-// produced before Spark stamped the schema version it read) are exempt from
-// the fence for backward compatibility.
-func checkBackfillSchemaVersion(collectionID int64, expectedSchemaVersion int32, coll *milvuspb.DescribeCollectionResponse) error {
-	if expectedSchemaVersion == 0 {
+// checkSchemaVersion fences every explicit version, including zero.
+func (r *BackfillResult) checkSchemaVersion(schema *schemapb.CollectionSchema) error {
+	if r.SchemaVersion == nil && r.StatsContractVersion == 0 {
 		return nil
 	}
-	currentVersion := int32(0)
-	if coll.GetSchema() != nil {
-		currentVersion = coll.GetSchema().GetVersion()
+	if r.SchemaVersion == nil || *r.SchemaVersion < 0 {
+		return merr.WrapErrParameterInvalidMsg("backfill result requires a non-negative schemaVersion")
 	}
-	if expectedSchemaVersion != currentVersion {
+	if schema == nil {
+		return merr.WrapErrCollectionSchemaMisMatch(r.CollectionID, "collection schema is unavailable")
+	}
+	currentVersion := schema.GetVersion()
+	if *r.SchemaVersion != currentVersion {
 		return merr.WrapErrCollectionSchemaMisMatch(
-			collectionID,
-			"backfill result schema version "+strconv.FormatInt(int64(expectedSchemaVersion), 10)+
+			r.CollectionID,
+			"backfill result schema version "+strconv.FormatInt(int64(*r.SchemaVersion), 10)+
 				" does not match collection's current schema version "+strconv.FormatInt(int64(currentVersion), 10)+
 				"; re-run the backfill against the current schema")
 	}
@@ -1082,17 +1080,16 @@ func checkBackfillSchemaVersion(collectionID int64, expectedSchemaVersion int32,
 // recheckBackfillSchemaVersion re-reads the collection and re-applies the
 // schema fence immediately before a commit batch, so a drop/alter-function
 // committing between the handler's fast-fail and the catalog writes is still
-// caught. Results without a schema version (0) are exempt. Applies to both the
-// V2 and V3 dispatch paths (see CommitBackfillResult).
+// caught. Only legacy results without a version are exempt.
 func (s *Server) recheckBackfillSchemaVersion(ctx context.Context, result *BackfillResult) error {
-	if result.SchemaVersion == 0 {
+	if result.SchemaVersion == nil {
 		return nil
 	}
 	freshColl, err := s.broker.DescribeCollectionInternal(ctx, result.CollectionID)
 	if err != nil {
 		return err
 	}
-	return checkBackfillSchemaVersion(result.CollectionID, result.SchemaVersion, freshColl)
+	return result.checkSchemaVersion(freshColl.GetSchema())
 }
 
 // allSegmentsFailed builds a per-segment failure status for every segment in
