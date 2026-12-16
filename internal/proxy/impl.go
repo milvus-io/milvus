@@ -3217,8 +3217,8 @@ func (node *Proxy) transformSearchByPK(ctx context.Context, request *milvuspb.Se
 	}
 
 	// Get anns_field from search params, or infer from schema if only one vector field exists
-	annsFieldName, err := funcutil.GetAttrByKeyFromRepeatedKV(AnnsFieldKey, request.SearchParams)
-	if err != nil || annsFieldName == "" {
+	annsFieldName, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(AnnsFieldKey, request.SearchParams)
+	if !ok || annsFieldName == "" {
 		vecFields := typeutil.GetVectorFieldSchemas(collectionInfo.Schema.CollectionSchema)
 		if len(vecFields) == 0 {
 			return nil, merr.WrapErrParameterInvalid("valid anns_field in search_params", "missing",
