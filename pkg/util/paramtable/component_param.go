@@ -4429,7 +4429,7 @@ Set to 0 to disable the penalty period.`,
 		Key:          "queryCoord.autoscale.precheckEnabled",
 		Version:      "3.0.0",
 		DefaultValue: "false",
-		Doc:          "Whether QueryCoord performs load resource precheck before committing load configuration changes and publishes demand counters after successful broadcasts. With tiered eviction enabled, only demand estimation is performed; capacity checks are skipped.",
+		Doc:          "Whether QueryCoord performs load resource precheck before committing load configuration changes and publishes demand counters after successful load broadcasts and completed bulk imports. With tiered eviction enabled, only demand estimation is performed; capacity checks are skipped.",
 		Export:       true,
 	}
 	p.AutoscalePrecheckEnabled.Init(base.mgr)

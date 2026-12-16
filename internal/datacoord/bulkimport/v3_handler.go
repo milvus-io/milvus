@@ -97,6 +97,7 @@ func (h committingHandler) Handle(jc *importV3JobContext) error {
 	jc.metrics.observeTotal(totalDuration)
 	jc.log.Info(jc.ctx, "import job Committing done, all vchannels committed",
 		mlog.Duration("jobTimeCost/total", totalDuration))
+	jc.hooks.recordLoadDemand(jc.ctx, jc.importMeta, jc.job)
 	return nil
 }
 
