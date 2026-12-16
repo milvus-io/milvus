@@ -56,10 +56,8 @@ class LoadJsonStatsAction final : public ILoadAction {
                            id.get());
                 scratch = SaturatingAdd(scratch, static_cast<uint64_t>(bytes));
             }
-            ctx.plan.ops.emplace_back(
-                load_resource::LoadJsonStatsOp{std::max<int64_t>(0, memory),
-                                               load->stats_size(),
-                                               load->enable_mmap()});
+            ctx.plan.ops.emplace_back(load_resource::LoadJsonStatsOp{
+                memory, load->stats_size(), load->enable_mmap()});
         }
         ctx.plan.json_scratch = std::max(ctx.plan.json_scratch, scratch);
     }

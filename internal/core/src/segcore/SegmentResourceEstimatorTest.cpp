@@ -643,6 +643,10 @@ TEST_F(SegmentResourceEstimatorTest, JsonBatchWidthBoundsScratch) {
     EXPECT_EQ(cold.profile.added_usage.memory_bytes, 128 * mib);
     EXPECT_EQ(PrivatePeak(cold.profile).memory_bytes, 128 * mib);
     diff.json_stats_to_replace.at(FieldId(101))->set_warmup_policy("sync");
+    (*info.mutable_jsonkeystatslogs())[101].set_memory_size(-1);
+    EXPECT_THROW(
+        EstimateLoadDiffResources(SegmentLoadInfo(info, layout), diff, layout),
+        SegcoreError);
     auto& file = diff.json_stats_to_replace.at(FieldId(101));
     file->set_stats_size(0);
     SegmentLoadInfo missing(proto::segcore::SegmentLoadInfo{}, layout);
