@@ -76,7 +76,10 @@ func (m *Meta) LoadableProjection(ctx context.Context, collectionID int64, previ
 		indexes = m.IndexCatalog.GetIndexesForCollection(collectionID, "")
 	}
 	collection := m.GetCollection(collectionID)
-	requireSorted := EnableSortCompaction() && (collection == nil || !collection.IsExternal())
+	// PK-lookup term: the same collection-level PK-ready policy as segment
+	// change staging (design §5.3) — not the raw sort-compaction switch. A nil
+	// predicate (unknown or schema-less collection) leaves the gate off.
+	readiness := m.PrepareReadiness(collection)
 	ready := make(map[int64]bool)
 	isReady := func(id int64) bool {
 		if complete, ok := ready[id]; ok {
@@ -90,7 +93,7 @@ func (m *Meta) LoadableProjection(ctx context.Context, collectionID int64, previ
 			ready[id] = true // Ordinary Flush keeps its existing publication contract.
 			return true
 		}
-		if requireSorted && !segment.GetIsSorted() {
+		if readiness != nil && !readiness.PKLookupReady(segment) {
 			ready[id] = false
 			return false
 		}

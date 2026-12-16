@@ -290,6 +290,44 @@ func (t *mixCompactionTask) mergeSplit(
 	return res, nil
 }
 
+// rebuildPKLookupIndex reads the pk_indexed strategy from the plan-level
+// directive CompactionPlan.build_pk_index (design R3: DataNode has no catalog
+// access and cannot infer the collection's PK index type from segment index
+// meta, so DataCoord issues one directive per plan) and rebuilds the PK lookup
+// index artifact for pk_indexed outputs (design §Compaction). The
+// implementation is fixed to STL_SORT (fixed-type decision 2026-12-08); false
+// (the zero value) means "do not build": the plan's outputs are data_sorted or
+// carry no lookup index, and the legacy path stays untouched. A nil builder
+// leaves the output with no artifact; the pk_indexed fact is the Finished
+// system SegmentIndex row DataCoord registers from the artifact identity the
+// builder returns (design R1/R3 — the DataNode -> DataCoord direction carries
+// no handshake bit). The artifact build integration is a follow-up (design
+// Open question 1).
+func (t *mixCompactionTask) rebuildPKLookupIndex(
+	ctx context.Context,
+	res []*datapb.CompactionSegment,
+) error {
+	if !t.plan.GetBuildPkIndex() {
+		return nil
+	}
+	for _, seg := range res {
+		builder := compaction.NewPKIndexBuilder()
+		if builder == nil {
+			continue
+		}
+		artifact, err := builder.Build(ctx, seg)
+		if err != nil {
+			return err
+		}
+		// The artifact identity (PKIndexArtifact.FileKeys) is carried back to
+		// DataCoord by the follow-up wire field, which registers the Finished
+		// system SegmentIndex row the readiness gate reads (design R1/R3).
+		// Until that wire lands the build is a no-op seam.
+		_ = artifact
+	}
+	return nil
+}
+
 func (t *mixCompactionTask) writeSegment(ctx context.Context,
 	seg *datapb.CompactionSegmentBinlogs,
 	mWriter *MultiSegmentWriter, pkField *schemapb.FieldSchema,
@@ -534,6 +572,17 @@ func (t *mixCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 			mlog.Warn(context.TODO(), "compact wrong, failed to mergeSplit", mlog.Err(err))
 			return nil, err
 		}
+	}
+
+	// Carry the pk_indexed strategy from the plan-level directive onto the
+	// outputs and rebuild the PK lookup index artifact for pk_indexed outputs.
+	// data_sorted outputs (merge sort path, and the default plan) need no
+	// artifact — the PK column is the access path. The build integration lands
+	// with the in-repo indexbuild scalar channel (design Open question 1); until
+	// then a pk_indexed output carries no artifact (and no Finished system
+	// SegmentIndex row) and never satisfies the readiness gate.
+	if err := t.rebuildPKLookupIndex(ctx, res); err != nil {
+		return nil, err
 	}
 
 	mlog.Info(context.TODO(), "compact done", mlog.Duration("compact elapse", time.Since(compactStart)), mlog.Any("res", res))
