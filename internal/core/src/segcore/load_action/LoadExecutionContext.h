@@ -36,5 +36,7 @@ struct LoadExecutionContext {
     InstallTextIndexes();
     void
     InstallStructOffsets();
+    void
+    InstallDefaultFields();
 };
 }  // namespace milvus::segcore

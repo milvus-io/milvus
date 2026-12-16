@@ -115,44 +115,6 @@ AddTextIndexes(PreparedResourcePlan& plan,
     }
 }
 
-// Default payloads also contribute to the input size of interim indexes.
-void
-AddDefaults(PreparedResourcePlan& plan,
-            const LoadDiff& diff,
-            const Backings& retained,
-            BuildInterimIndexOp& interim) {
-    const auto& fields = plan.fields;
-    for (const auto id : diff.fields_to_fill_default) {
-        const auto& field = (*fields)[id];
-
-        const auto rows = Nonnegative(plan.rows);
-        std::optional<uint64_t> struct_text_elements;
-        if (const auto it = diff.text_indexes_to_create.find(id);
-            it != diff.text_indexes_to_create.end()) {
-            const auto& count = it->second.element_count;
-            struct_text_elements =
-                count ? *count : TextDocumentCount(field, rows);
-        }
-        const auto cost =
-            storagev1translator::DefaultValueChunkTranslator::EstimateLoadCost(
-                field, rows, struct_text_elements);
-
-        const auto [has_mmap, mmap] = fields->MmapEnabled(id);
-        const auto old = retained.find(id);
-        const auto [scalar_mmap, vector_mmap] = diff.field_mmap_defaults;
-        const bool default_mmap =
-            IsVectorDataType(field.get_data_type()) ? vector_mmap : scalar_mmap;
-        const bool mapped = old != retained.end()
-                                ? old->second
-                                : (has_mmap ? mmap : default_mmap);
-        const FillDefaultFieldOp op{id, cost, mapped};
-        plan.ops.emplace_back(op);
-        if (interim.fields.contains(id.get())) {
-            interim.default_bytes =
-                SaturatingAdd(interim.default_bytes, op.ResidentBytes());
-        }
-    }
-}
 }  // namespace
 
 PreparedResourcePlan
@@ -211,7 +173,6 @@ BuildPreparedResourcePlan(const SegmentLoadInfo& target,
     for (const auto& action : actions) {
         action->Estimate(ctx);
     }
-    AddDefaults(plan, diff, retained, interim);
     auto add_retained_vortex = [&](const RetainedVortexSource& source) {
         plan.ops.emplace_back(LoadRetainedVortexOp{source});
     };
