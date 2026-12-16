@@ -73,18 +73,18 @@ class LoadLocalTextIndexesAction final : public ILoadAction {
             const bool file_backed = build.enable_mmap;
             // The retained column may predate current mmap settings. Reserve its
             // materialization independently of the destination index's mmap mode.
-            const bool gather = build.reads_scalar_index &&
-                                (diff.indexes_to_load.contains(id) ||
-                                 diff.indexes_to_replace.contains(id));
+            const bool charged_index = build.reads_scalar_index &&
+                                       (diff.indexes_to_load.contains(id) ||
+                                        diff.indexes_to_replace.contains(id));
             const bool retained_source =
-                !defaulted && !gather && !build.retained_vortex &&
+                !defaulted && !charged_index && !build.retained_vortex &&
                 !build.retained_source_mmap && !planned_raw_heap.contains(id);
 
             plan.ops.emplace_back(BuildTextIndexOp{id,
                                                    docs,
                                                    defaulted,
                                                    file_backed,
-                                                   gather,
+                                                   build.reads_scalar_index,
                                                    retained_source,
                                                    std::move(sources[id])});
         }

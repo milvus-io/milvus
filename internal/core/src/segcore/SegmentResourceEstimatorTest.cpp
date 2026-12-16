@@ -1038,6 +1038,14 @@ TEST_F(SegmentResourceEstimatorTest,
     EXPECT_EQ(PrivatePeak(estimate.profile).memory_bytes,
               resident + payload + scratch + 2000);
 
+    auto retained = both_mapped;
+    retained.text_indexes_to_create.at(FieldId(101)).reads_scalar_index = true;
+    const auto retained_estimate =
+        EstimateFixtureDiff(request, target, retained, layout);
+    EXPECT_GT(retained_estimate.non_evictable.memory_bytes,
+              sequential.non_evictable.memory_bytes);
+    EXPECT_GT(retained_estimate.profile.private_overhead.memory_bytes,
+              sequential.profile.private_overhead.memory_bytes);
     // The retained column is mapped even though its new index is on heap.
     auto cold = diff;
     cold.text_indexes_to_create.erase(FieldId(101));
