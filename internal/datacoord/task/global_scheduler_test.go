@@ -19,6 +19,7 @@ package task
 import (
 	"context"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1558,11 +1559,15 @@ type publicationTestTask struct {
 	*MockTask
 	state   taskcommon.State
 	queries int
+	onQuery func()
 	publish func()
 }
 
 func (p *publicationTestTask) QueryTaskForPublication(session.Cluster) func() {
 	p.queries++
+	if p.onQuery != nil {
+		p.onQuery()
+	}
 	return p.publish
 }
 
@@ -1768,6 +1773,102 @@ func TestGlobalScheduler_PublicationLifecycle(t *testing.T) {
 			s.checkTasks([]Task{old})
 			require.Equal(t, 1, p.queries)
 			require.True(t, s.runningTasks.Contain(1))
+		})
+	}
+}
+
+func TestGlobalScheduler_StopJoinsInFlightQueryBeforePublication(t *testing.T) {
+	t.Run("shared concurrency bound", func(t *testing.T) {
+		s := NewGlobalTaskScheduler(t.Context(), session.NewMockCluster(t)).(*globalTaskScheduler)
+		defer s.Stop()
+		require.Equal(t, schedulerConcurrency, s.execPool.Cap())
+		require.Equal(t, schedulerConcurrency, s.checkPool.Cap())
+		require.Equal(t, schedulerConcurrency, cap(s.publishSlots))
+	})
+
+	for _, tc := range []struct {
+		name      string
+		useTicker bool
+		returnPub bool
+	}{
+		{name: "direct check returning publish", useTicker: false, returnPub: true},
+		{name: "started ticker returning publish", useTicker: true, returnPub: true},
+		{name: "direct check returning nil", useTicker: false, returnPub: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.useTicker {
+				pt := paramtable.Get()
+				pt.Save(pt.DataCoordCfg.TaskScheduleInterval.Key, "5")
+				defer pt.Reset(pt.DataCoordCfg.TaskScheduleInterval.Key)
+			}
+
+			s := NewGlobalTaskScheduler(t.Context(), session.NewMockCluster(t)).(*globalTaskScheduler)
+			defer s.Stop()
+
+			inQuery := make(chan struct{})
+			releaseQuery := make(chan struct{})
+			var queryOnce sync.Once
+			var published atomic.Bool
+
+			p := newPublicationTestTask(t, 1)
+			p.onQuery = func() {
+				queryOnce.Do(func() {
+					close(inQuery)
+					<-releaseQuery
+					if !tc.returnPub {
+						p.state = taskcommon.Finished
+					}
+				})
+			}
+			if tc.returnPub {
+				p.publish = func() {
+					published.Store(true)
+					p.state = taskcommon.Finished
+				}
+			}
+
+			s.Enqueue(p)
+
+			checkDone := make(chan struct{})
+			if tc.useTicker {
+				s.Start()
+				close(checkDone)
+			} else {
+				go func() {
+					defer close(checkDone)
+					s.check()
+				}()
+			}
+
+			// Worker has passed the pre-RPC ctx check and is now blocked inside QueryIndex.
+			awaitSchedulerSignal(t, inQuery)
+
+			stopDone := make(chan struct{})
+			go func() {
+				defer close(stopDone)
+				s.Stop()
+			}()
+
+			// Wait until Stop() has canceled ctx and entered its shutdown sequence.
+			awaitSchedulerSignal(t, s.ctx.Done())
+
+			// Stop() must not return while the checkPool worker is still in QueryTaskForPublication.
+			select {
+			case <-stopDone:
+				t.Fatal("Stop returned while QueryTaskForPublication was still in flight")
+			case <-time.After(20 * time.Millisecond):
+			}
+
+			// Release the in-flight query; publication and post-stop DropTaskOnWorker must not run.
+			close(releaseQuery)
+			awaitSchedulerSignal(t, stopDone)
+			awaitSchedulerSignal(t, checkDone)
+
+			require.False(t, published.Load(), "publication must not start after Stop cancels scheduler")
+			p.AssertNotCalled(t, "DropTaskOnWorker", mock.Anything)
+			require.Empty(t, s.publishSlots)
+			require.True(t, s.mu.TryLock(1), "per-task lock must be released after aborted publication")
+			s.mu.Unlock(1)
 		})
 	}
 }

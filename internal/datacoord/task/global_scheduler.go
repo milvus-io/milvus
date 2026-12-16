@@ -41,9 +41,10 @@ const (
 	// that remain InProgress, while newly dispatched tasks are still checked on
 	// the first scheduler tick.
 	taskQueryPollInterval = time.Second
-	// Preserve the former maximum number of simultaneous index checks, including
-	// their publications. Manifest I/O still has its own shared executor limit.
-	maxConcurrentPublications = 128
+	// schedulerConcurrency bounds execPool workers, checkPool workers, and
+	// concurrent async publications (publishSlots). Each bound is enforced
+	// independently; manifest I/O still has its own shared executor limit.
+	schedulerConcurrency = 128
 )
 
 type GlobalScheduler interface {
@@ -70,9 +71,12 @@ type GlobalScheduler interface {
 var _ GlobalScheduler = (*globalTaskScheduler)(nil)
 
 type globalTaskScheduler struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	ctx     context.Context
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
+	stopMu  sync.RWMutex
+	stopped bool
+	checkWG sync.WaitGroup
 
 	mu           *lock.KeyLock[int64]
 	pendingTasks PriorityQueue
@@ -271,10 +275,46 @@ func (s *globalTaskScheduler) Start() {
 
 func (s *globalTaskScheduler) Stop() {
 	s.cancel()
+	s.stopMu.Lock()
+	s.stopped = true
+	s.stopMu.Unlock()
 	s.wg.Wait()
-	// The check loop has joined all query callbacks. No new publications can start.
+	s.checkWG.Wait()
+	// All check callbacks have exited and stopped prevents new publications
+	// from starting.
 	s.publishWG.Wait()
 	s.localWG.Wait()
+}
+
+func (s *globalTaskScheduler) isStopped() bool {
+	s.stopMu.RLock()
+	stopped := s.stopped
+	s.stopMu.RUnlock()
+	return stopped || s.ctx.Err() != nil
+}
+
+func (s *globalTaskScheduler) enterCheck() bool {
+	s.stopMu.RLock()
+	defer s.stopMu.RUnlock()
+	if s.stopped || s.ctx.Err() != nil {
+		return false
+	}
+	s.checkWG.Add(1)
+	return true
+}
+
+func (s *globalTaskScheduler) startPublication(task Task, publish func(), release func()) bool {
+	s.stopMu.RLock()
+	defer s.stopMu.RUnlock()
+	if s.stopped || s.ctx.Err() != nil {
+		return false
+	}
+	s.publishWG.Go(func() {
+		defer release()
+		publish()
+		s.finishCheck(task)
+	})
+	return true
 }
 
 type nodeSlotEntry struct {
@@ -537,6 +577,11 @@ func (s *globalTaskScheduler) check() {
 }
 
 func (s *globalTaskScheduler) checkTasks(tasks []Task) {
+	if !s.enterCheck() {
+		return
+	}
+	defer s.checkWG.Done()
+
 	now := time.Now()
 	start := 0
 	due := tasks[:0]
@@ -582,9 +627,11 @@ func (s *globalTaskScheduler) checkTasks(tasks []Task) {
 			}
 			s.mu.RLock(task.GetTaskID())
 			defer s.mu.RUnlock(task.GetTaskID())
-			if s.registered(task) {
+			if s.registered(task) && !s.isStopped() {
 				task.QueryTaskOnWorker(s.cluster)
-				s.finishCheck(task)
+				if !s.isStopped() {
+					s.finishCheck(task)
+				}
 			}
 			return struct{}{}, nil
 		})
@@ -607,24 +654,24 @@ func (s *globalTaskScheduler) checkPublishingTask(task Task, publisher Publishin
 	}
 	current, running := s.runningTasks.Get(id)
 	next, _ := s.nextChecks.Get(id)
-	if s.ctx.Err() != nil || !running || current != task || !s.registered(task) || time.Now().Before(next) {
+	if s.isStopped() || !running || current != task || !s.registered(task) || time.Now().Before(next) {
 		release()
 		return
 	}
 	publish := publisher.QueryTaskForPublication(s.cluster)
 	if publish == nil {
 		defer release()
-		s.finishCheck(task)
+		if !s.isStopped() {
+			s.finishCheck(task)
+		}
 		return
 	}
 
 	// Transfer the lock with the result. Removal and replacement must drain
 	// publication and worker cleanup just as they drain an in-flight query.
-	s.publishWG.Go(func() {
-		defer release()
-		publish()
-		s.finishCheck(task)
-	})
+	if !s.startPublication(task, publish, release) {
+		release()
+	}
 }
 
 func (s *globalTaskScheduler) finishCheck(task Task) {
@@ -734,8 +781,8 @@ func (s *globalTaskScheduler) updateTaskTimeMetrics() {
 }
 
 func NewGlobalTaskScheduler(ctx context.Context, cluster session.Cluster) GlobalScheduler {
-	execPool := conc.NewPool[struct{}](128)
-	checkPool := conc.NewPool[struct{}](128)
+	execPool := conc.NewPool[struct{}](schedulerConcurrency)
+	checkPool := conc.NewPool[struct{}](schedulerConcurrency)
 	ctx1, cancel := context.WithCancel(ctx)
 	return &globalTaskScheduler{
 		ctx:               ctx1,
@@ -748,7 +795,7 @@ func NewGlobalTaskScheduler(ctx context.Context, cluster session.Cluster) Global
 		localTasks:        typeutil.NewConcurrentMap[int64, Task](),
 		execPool:          execPool,
 		checkPool:         checkPool,
-		publishSlots:      make(chan struct{}, maxConcurrentPublications),
+		publishSlots:      make(chan struct{}, schedulerConcurrency),
 		cluster:           cluster,
 		backoffs:          typeutil.NewConcurrentMap[int64, *taskBackoff](),
 		nextChecks:        typeutil.NewConcurrentMap[int64, time.Time](),

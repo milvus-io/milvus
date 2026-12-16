@@ -1013,7 +1013,7 @@ func (m *IndexMeta) AddSegmentIndex(ctx context.Context, segIndex *model.Segment
 	case indexLogicalOnlyJSONFlat:
 		return nil
 	case indexUnknown:
-		return merr.Wrap(merr.ErrServiceUnavailable, "index field schema is not visible yet")
+		return errIndexSchemaNotVisible()
 	}
 	buildID := segIndex.BuildID
 
@@ -1219,6 +1219,15 @@ func (m *IndexMeta) SetCollectionSchemaGetter(getter func(UniqueID) *schemapb.Co
 // establish that a field was dropped. Retained deleted definitions can still
 // describe artifacts pinned by an older query view.
 type indexKind int
+
+// errIndexFieldSchemaUnknown marks schema-visibility errors from indexUnknown
+// so same-package callers can distinguish them from transient storage/catalog
+// ErrServiceUnavailable failures without changing the merr code.
+var errIndexFieldSchemaUnknown = errors.New("index field schema is not visible yet")
+
+func errIndexSchemaNotVisible() error {
+	return merr.Mark(merr.Wrap(merr.ErrServiceUnavailable, "index field schema is not visible yet"), errIndexFieldSchemaUnknown)
+}
 
 const (
 	indexUnknown indexKind = iota
@@ -1784,7 +1793,7 @@ func (m *IndexMeta) FinishTask(taskInfo *workerpb.IndexTaskInfo) error {
 	case indexLogicalOnlyJSONFlat:
 		return nil
 	case indexUnknown:
-		return merr.Wrap(merr.ErrServiceUnavailable, "index field schema is not visible yet")
+		return errIndexSchemaNotVisible()
 	}
 
 	updated, err := m.buildFinishedSegmentIndex(segIdx, taskInfo)

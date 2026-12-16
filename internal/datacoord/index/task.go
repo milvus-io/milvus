@@ -43,10 +43,12 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
+	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
 	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
+	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -286,7 +288,7 @@ func (it *indexBuildTask) publishIndexToManifest(result *workerpb.IndexTaskInfo)
 	case indexLogicalOnlyJSONFlat:
 		return false, nil
 	case indexUnknown:
-		return false, merr.Wrap(merr.ErrServiceUnavailable, "index field schema is not visible yet")
+		return false, errIndexSchemaNotVisible()
 	}
 	ctx := it.meta.Ctx
 	if result.GetState() != commonpb.IndexState_Finished {
@@ -1056,9 +1058,11 @@ func (it *indexBuildTask) QueryTaskForPublication(cluster session.Cluster) func(
 					mlog.String("failReason", info.GetFailReason()))
 				return func() {
 					if err := it.SetJobInfo(info); err != nil {
-						// Keep the worker result for the next poll. In particular, a
-						// recovered Retry task must not be sent back to dispatch.
-						if it.GetTaskState() == taskcommon.Retry {
+						// Keep the worker result for the next poll on transient failures.
+						// In particular, a recovered Retry task must not be sent back to
+						// dispatch for transient publication errors, while permanent or
+						// unrecoverable failures preserve Retry re-dispatch semantics.
+						if it.GetTaskState() == taskcommon.Retry && isTransientPublishError(err) {
 							it.SetState(taskcommon.InProgress, it.FailReason)
 						}
 						log.Warn(ctx, "failed to record index task result", mlog.Err(err))
@@ -1076,6 +1080,23 @@ func (it *indexBuildTask) QueryTaskForPublication(cluster session.Cluster) func(
 	}
 	it.UpdateStateWithMeta(indexpb.JobState_JobStateInit, "index is not in info response")
 	return nil
+}
+
+// isTransientPublishError reports whether a failed SetJobInfo should keep a
+// recovered Retry task InProgress so the next poll retries publication instead
+// of re-dispatching. Unrecoverable errors, InputError, non-retryable codes, and
+// unresolved schema visibility (indexUnknown) preserve Retry re-dispatch
+// semantics so permanent failures do not poll QueryIndex indefinitely.
+func isTransientPublishError(err error) bool {
+	if err == nil || !retry.IsRecoverable(err) || errors.Is(err, errIndexFieldSchemaUnknown) {
+		return false
+	}
+	if merr.GetErrorType(err) == merr.InputError || merr.IsNonRetryableErr(err) {
+		return false
+	}
+	return merr.IsRetryableErr(err) ||
+		etcd.IsRetriableEtcdErr(err) ||
+		errors.Is(err, context.DeadlineExceeded)
 }
 
 const (
