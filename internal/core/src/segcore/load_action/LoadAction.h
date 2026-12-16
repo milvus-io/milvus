@@ -29,7 +29,7 @@ struct LoadExecutionContext;
 // One immutable batch per plan. Handlers can emit separate batches for
 // additions and replacements, sharing one admission and publication.
 struct ILoadAction {
-    using Phase = monitor::SegmentLoadPhase;
+    using Phase = milvus::monitor::SegmentLoadPhase;
 
     explicit ILoadAction(Phase phase) : phase(phase) {
     }
