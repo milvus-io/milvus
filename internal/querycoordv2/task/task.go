@@ -126,9 +126,10 @@ type Task interface {
 
 type baseTask struct {
 	// ctxMu is a leaf mutex guarding context/deadline fields (rootCtx, ctx,
-	// stepCancel, baseTimeout, timeout, armedStep) and serializing lifecycle
-	// transitions (SetStatus, StepUp, Cancel, Fail, Err) so that once a task
-	// leaves TaskStatusStarted, its status, step, and err are permanently frozen.
+	// stepCancel, baseTimeout, timeout, armedStep, canceled) and serializing
+	// lifecycle transitions (SetStatus, StepUp, Cancel, Fail, Err) so that once
+	// a task leaves TaskStatusStarted, its status, step, and err are permanently
+	// frozen.
 	ctxMu sync.Mutex
 	// rootCtx/rootCancel are deadline-free (only canceled by Cancel/Fail/
 	// parent cancellation) and never replaced; every per-step deadline in ctx
@@ -149,7 +150,7 @@ type baseTask struct {
 	armedStep int
 
 	doneCh   chan struct{}
-	canceled *atomic.Bool
+	canceled bool
 
 	id           typeutil.UniqueID // Set by scheduler
 	collectionID typeutil.UniqueID
@@ -202,7 +203,6 @@ func newBaseTask(ctx context.Context, timeout time.Duration, source Source, coll
 		baseTimeout: timeout,
 		timeout:     timeout,
 		doneCh:      make(chan struct{}),
-		canceled:    atomic.NewBool(false),
 		span:        span,
 		startTs:     startTs,
 	}
@@ -238,7 +238,7 @@ func (task *baseTask) ActivateDeadline(step int) {
 	if step >= 0 && step < len(task.actions) && task.actions[step].Type() == ActionTypeReduce {
 		stepTimeout = task.baseTimeout
 	}
-	if stepTimeout <= 0 || task.canceled.Load() || task.armedStep == step {
+	if stepTimeout <= 0 || task.canceled || task.armedStep == step {
 		return
 	}
 	if task.stepCancel != nil {
@@ -351,13 +351,14 @@ func (task *baseTask) Err() error {
 
 func (task *baseTask) Cancel(err error) {
 	task.ctxMu.Lock()
-	if !task.canceled.CompareAndSwap(false, true) {
+	if task.canceled {
 		task.ctxMu.Unlock()
 		return
 	}
+	task.canceled = true
 	rootCancel := task.rootCancel
-	task.err = err
 	if task.status.Load() != TaskStatusSucceeded {
+		task.err = err
 		task.status.Store(TaskStatusCanceled)
 	}
 	task.ctxMu.Unlock()
@@ -370,13 +371,14 @@ func (task *baseTask) Cancel(err error) {
 
 func (task *baseTask) Fail(err error) {
 	task.ctxMu.Lock()
-	if !task.canceled.CompareAndSwap(false, true) {
+	if task.canceled {
 		task.ctxMu.Unlock()
 		return
 	}
+	task.canceled = true
 	rootCancel := task.rootCancel
-	task.err = err
 	if task.status.Load() != TaskStatusSucceeded {
+		task.err = err
 		task.status.Store(TaskStatusFailed)
 	}
 	task.ctxMu.Unlock()
