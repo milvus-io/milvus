@@ -13,6 +13,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
+	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/lifetime"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
@@ -516,34 +517,51 @@ func finishUnrunTask(task *queuedTask, err error) {
 // when the two differ.
 func refusedError(task *queuedTask, sustained, window, headWait time.Duration) error {
 	cfg := &paramtable.Get().QueryNodeCfg
-	return merr.WrapErrTooManyRequests(
-		int32(task.maxWait.Milliseconds()),
-		fmt.Sprintf("read tasks have waited at least %s in the queue over the last %s (head task waited %s), more than %g of the %s queue wait limit, limit by %s, %s and %s",
+	if contextutil.IsSingleReplica(task.Context()) {
+		return merr.WrapErrTooManyRequestsMsg(
+			"read tasks have waited at least %s in the queue over the last %s (head task waited %s), more than %g of the %s single-replica queue wait limit, limit by %s and %s",
 			sustained,
 			window,
 			headWait,
 			queueWaitAdmitShare,
 			task.maxWait,
-			cfg.MaxQueueWaitRatio.Key,
-			cfg.MaxQueueWait.Key,
-			cfg.QueueWaitSustainWindow.Key),
+			cfg.SingleReplicaMaxQueueWaitRatio.Key,
+			cfg.QueueWaitSustainWindow.Key,
+		)
+	}
+	return merr.WrapErrTooManyRequestsMsg(
+		"read tasks have waited at least %s in the queue over the last %s (head task waited %s), more than %g of the %s queue wait limit, limit by %s, %s and %s",
+		sustained,
+		window,
+		headWait,
+		queueWaitAdmitShare,
+		task.maxWait,
+		cfg.MaxQueueWaitRatio.Key,
+		cfg.MaxQueueWait.Key,
+		cfg.QueueWaitSustainWindow.Key,
 	)
 }
 
 // droppedError is what an admitted task fails with that has waited in the
-// queue for longer than an admitted task may, see admittedWaitFactor and
-// singleReplicaAdmittedWaitFactor.
+// queue for longer than an admitted task may, see admittedWaitFactor.
 func droppedError(task *queuedTask, now time.Time) error {
-	return queueOverloadedError(task.effectiveAdmittedWait(), task.queueDuration(now))
+	return queueOverloadedError(task.queueDuration(now), contextutil.IsSingleReplica(task.Context()))
 }
 
-func queueOverloadedError(maxWait, waited time.Duration) error {
-	return merr.WrapErrTooManyRequests(
-		int32(maxWait.Milliseconds()),
-		fmt.Sprintf("read tasks wait %s in the queue, limit by %s and %s",
+func queueOverloadedError(waited time.Duration, singleReplica bool) error {
+	cfg := &paramtable.Get().QueryNodeCfg
+	if singleReplica {
+		return merr.WrapErrTooManyRequestsMsg(
+			"read tasks wait %s in the queue, limit by %s",
 			waited,
-			paramtable.Get().QueryNodeCfg.MaxQueueWaitRatio.Key,
-			paramtable.Get().QueryNodeCfg.MaxQueueWait.Key),
+			cfg.SingleReplicaMaxQueueWaitRatio.Key,
+		)
+	}
+	return merr.WrapErrTooManyRequestsMsg(
+		"read tasks wait %s in the queue, limit by %s and %s",
+		waited,
+		cfg.MaxQueueWaitRatio.Key,
+		cfg.MaxQueueWait.Key,
 	)
 }
 

@@ -106,9 +106,6 @@ type queuedTask struct {
 	// maxWait is how long the task may wait in the queue before the node
 	// counts as overloaded for it. Zero means no limit.
 	maxWait time.Duration
-	// admittedWait is how long an already-admitted task may wait in the queue
-	// before it is dropped as a backstop. Zero falls back to admittedWaitLimit(maxWait).
-	admittedWait time.Duration
 }
 
 // countedNQ returns the NQ to debit from the waiting counters for this task.
@@ -123,56 +120,39 @@ func (t *queuedTask) countedNQ() int64 {
 }
 
 func newQueuedTask(task Task, enqueueTime time.Time) *queuedTask {
-	maxWait, admittedWait := queueWaitLimits(task, enqueueTime)
 	queued := &queuedTask{
-		Task:         task,
-		enqueueTime:  enqueueTime,
-		maxWait:      maxWait,
-		admittedWait: admittedWait,
+		Task:        task,
+		enqueueTime: enqueueTime,
+		maxWait:     maxQueueWait(task, enqueueTime),
 	}
 	if member, ok := task.(QueueBudgetTask); ok {
-		member.SetQueueBudget(QueueBudget{
-			EnqueueTime:  enqueueTime,
-			MaxWait:      queued.maxWait,
-			AdmittedWait: queued.admittedWait,
-		})
+		member.SetQueueBudget(QueueBudget{EnqueueTime: enqueueTime, MaxWait: queued.maxWait})
 	}
 	return queued
 }
 
 const (
 	// Single-live-replica requests have no alternative replica to fail over to,
-	// so they replace the tight multi-replica maxQueueWait ceiling with a share
-	// of the request's remaining timeout (defaulting to 60s when no deadline is
-	// set), capped at 30s. Their admitted dequeue backstop uses 2x maxWait
-	// (up to half the timeout / 60s) rather than 4x, which would equal 100% of
-	// the request timeout.
+	// so they use singleReplicaMaxQueueWaitRatio of their remaining timeout
+	// (defaulting to 60s when no deadline is set), capped at 15s, while keeping
+	// the same admittedWaitFactor backstop (up to 60s, or the deadline if earlier).
 	defaultSingleReplicaQueueWaitTimeout = time.Minute
-	singleReplicaQueueWaitDivisor        = 4
-	maxSingleReplicaQueueWait            = 30 * time.Second
-	singleReplicaAdmittedWaitFactor      = 2
+	maxSingleReplicaQueueWait            = 15 * time.Second
 )
 
-// maxQueueWait returns how long task may wait in the queue before the node
-// counts as overloaded for it.
-func maxQueueWait(task Task, now time.Time) time.Duration {
-	maxWait, _ := queueWaitLimits(task, now)
-	return maxWait
-}
-
-// queueWaitLimits returns (maxWait, admittedWait) for task.
+// maxQueueWait returns how long task may wait in the queue.
 //
 // Multi-replica tasks may wait maxQueueWaitRatio of their remaining time, at
-// most maxQueueWait (or maxQueueWait without a deadline), with an admitted
-// backstop of admittedWaitFactor * maxWait.
+// most maxQueueWait (or maxQueueWait without a deadline).
 //
 // Single-live-replica tasks (marked by Proxy via contextutil.WithSingleReplica)
-// may wait 1/4 of their remaining time (or 1/4 of 60s without a deadline), at
-// most 30s, with an admitted backstop of 2 * maxWait.
+// may wait singleReplicaMaxQueueWaitRatio of their remaining time (or 60s
+// without a deadline), capped at 15s.
 //
 // Zero means no limit, which is the case for tasks labeled DeleteQueryLabel or
-// ReQueryLabel and when maxQueueWaitRatio is not positive.
-func queueWaitLimits(task Task, now time.Time) (time.Duration, time.Duration) {
+// ReQueryLabel, when maxQueueWaitRatio is not positive, or (for single-replica
+// tasks) when singleReplicaMaxQueueWaitRatio is not positive.
+func maxQueueWait(task Task, now time.Time) time.Duration {
 	// Delete-by-expression publishes writes while receiving QueryStream results.
 	// Another worker may already have produced deletes before this task is
 	// refused, so preserve its existing queue wait and deadline semantics.
@@ -182,20 +162,27 @@ func queueWaitLimits(task Task, now time.Time) (time.Duration, time.Duration) {
 	ctx := task.Context()
 	switch contextutil.GetQueryLabel(ctx) {
 	case metrics.DeleteQueryLabel, metrics.ReQueryLabel:
-		return 0, 0
+		return 0
 	}
 	cfg := &paramtable.Get().QueryNodeCfg
 	ratio := cfg.MaxQueueWaitRatio.GetAsFloat()
 	if ratio <= 0 {
-		return 0, 0
+		return 0
 	}
 	if contextutil.IsSingleReplica(ctx) {
+		singleRatio := cfg.SingleReplicaMaxQueueWaitRatio.GetAsFloat()
+		if singleRatio <= 0 {
+			return 0
+		}
 		effectiveTimeout := defaultSingleReplicaQueueWaitTimeout
 		if deadline, ok := ctx.Deadline(); ok {
 			effectiveTimeout = deadline.Sub(now)
 		}
-		maxWait := max(min(effectiveTimeout/singleReplicaQueueWaitDivisor, maxSingleReplicaQueueWait), time.Nanosecond)
-		return maxWait, maxWait * singleReplicaAdmittedWaitFactor
+		byDeadline := float64(effectiveTimeout) * singleRatio
+		if byDeadline >= float64(maxSingleReplicaQueueWait) {
+			return maxSingleReplicaQueueWait
+		}
+		return max(time.Duration(byDeadline), time.Nanosecond)
 	}
 	limit := cfg.MaxQueueWait.GetAsDurationByParse()
 	if deadline, ok := ctx.Deadline(); ok {
@@ -207,8 +194,7 @@ func queueWaitLimits(task Task, now time.Time) (time.Duration, time.Duration) {
 			limit = byDeadline
 		}
 	}
-	maxWait := max(limit, 0)
-	return maxWait, admittedWaitLimit(maxWait)
+	return max(limit, 0)
 }
 
 // queueWaitAdmitShare is the share of its queue wait limit that the task at
@@ -243,20 +229,10 @@ func admittedWaitLimit(maxWait time.Duration) time.Duration {
 	return maxWait * admittedWaitFactor
 }
 
-func (t *queuedTask) effectiveAdmittedWait() time.Duration {
-	if t.maxWait <= 0 {
-		return 0
-	}
-	if t.admittedWait > 0 {
-		return t.admittedWait
-	}
-	return admittedWaitLimit(t.maxWait)
-}
-
 // overloaded reports whether the task has waited in the queue for longer than
-// an admitted task may, see admittedWaitFactor and singleReplicaAdmittedWaitFactor.
+// an admitted task may, see admittedWaitFactor.
 func (t *queuedTask) overloaded(now time.Time) bool {
-	return t.valid() && t.maxWait > 0 && t.queueDuration(now) > t.effectiveAdmittedWait()
+	return t.valid() && t.maxWait > 0 && t.queueDuration(now) > admittedWaitLimit(t.maxWait)
 }
 
 func (t *queuedTask) queueDuration(now time.Time) time.Duration {

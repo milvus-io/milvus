@@ -486,10 +486,12 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 			return true, err
 		}
 		start := time.Now()
+		blacklistSet := typeutil.NewUniqueSet(blacklist...)
+		execCtx := contextutil.WithSingleReplica(ctx, isSingleLiveReplica(attemptLeaders, &blacklistSet, balancer, nil))
 		canHedge := hasAlternativeLeader(attemptLeaders, targetNode.NodeID, &excludeNodes, balancer, nil, workload.PreferredNodeID)
 		if workload.Hedgeable && !extraUsed && canHedge {
 			if delay, enabled := lb.hedging.HedgeDelay(hedgeStatsKey(workload)); enabled {
-				again, hedged, err := lb.executeHedged(ctx, workload, balancer, nil, targetNode, selectedByBalancer, start, delay, &requestExcludedNodes, &excludeNodes)
+				again, hedged, err := lb.executeHedged(execCtx, workload, balancer, nil, targetNode, selectedByBalancer, start, delay, &requestExcludedNodes, &excludeNodes)
 				if hedged {
 					extraUsed = true
 				}
@@ -522,7 +524,6 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 			return true, lastErr
 		}
 
-		execCtx := contextutil.WithSingleReplica(ctx, isSingleLiveReplica(attemptLeaders, balancer, nil))
 		err = workload.Exec(execCtx, targetNode.NodeID, client, workload.Channel)
 		if err != nil {
 			log.Warn(ctx, "search/query channel failed",

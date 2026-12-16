@@ -22,11 +22,13 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/metadata"
 
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/types"
+	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -56,6 +58,20 @@ func newSingleReplicaTestPolicy(t *testing.T, policyName string, leaders []NodeI
 	return policy, balancer
 }
 
+func seedHedgeDelay(t *testing.T, policy *LBPolicyImpl, workload ChannelWorkload) {
+	t.Helper()
+	paramtable.Get().Save(paramtable.Get().ProxyCfg.HedgingEnabled.Key, "true")
+	t.Cleanup(func() {
+		paramtable.Get().Reset(paramtable.Get().ProxyCfg.HedgingEnabled.Key)
+	})
+	key := hedgeStatsKey(workload)
+	for i := 0; i < 128; i++ {
+		policy.hedging.ObserveRequest(key, 50*time.Millisecond)
+	}
+	_, enabled := policy.hedging.HedgeDelay(key)
+	require.True(t, enabled, "hedging must be armed so ExecuteWithRetry enters executeHedged")
+}
+
 func TestExecuteWithRetrySingleReplicaMarking(t *testing.T) {
 	for _, policyName := range []string{LatencyWeighted, LookAside, RoundRobin} {
 		t.Run(policyName, func(t *testing.T) {
@@ -79,21 +95,37 @@ func TestExecuteWithRetrySingleReplicaMarking(t *testing.T) {
 				assert.Equal(t, []string{"1"}, gotHeader)
 			})
 
-			t.Run("two replicas with one unserviceable counts as single live replica", func(t *testing.T) {
-				policy, _ := newSingleReplicaTestPolicy(t, policyName, []NodeInfo{
-					{NodeID: 1, Address: "n1", Serviceable: true},
-					{NodeID: 2, Address: "n2", Serviceable: false},
-				})
-				var gotSingle bool
-				err := policy.ExecuteWithRetry(context.Background(), ChannelWorkload{
-					CollectionID: 100, Channel: "ch", Nq: 1,
-					Exec: func(ctx context.Context, _ int64, _ types.QueryNodeClient, _ string) error {
-						gotSingle = contextutil.IsSingleReplica(ctx)
-						return nil
-					},
-				})
-				require.NoError(t, err)
-				assert.True(t, gotSingle)
+			t.Run("two replicas with one unserviceable counts as single live replica including hedged path", func(t *testing.T) {
+				for _, hedgeable := range []bool{false, true} {
+					name := "serial"
+					if hedgeable {
+						name = "hedged"
+					}
+					t.Run(name, func(t *testing.T) {
+						policy, _ := newSingleReplicaTestPolicy(t, policyName, []NodeInfo{
+							{NodeID: 1, Address: "n1", Serviceable: true},
+							{NodeID: 2, Address: "n2", Serviceable: false},
+						})
+						workload := ChannelWorkload{
+							CollectionID: 100, Channel: "ch", Nq: 1, Hedgeable: hedgeable,
+						}
+						if hedgeable {
+							seedHedgeDelay(t, policy, workload)
+						}
+						var gotSingle bool
+						var gotHeader []string
+						workload.Exec = func(ctx context.Context, _ int64, _ types.QueryNodeClient, _ string) error {
+							gotSingle = contextutil.IsSingleReplica(ctx)
+							md, _ := metadata.FromOutgoingContext(ctx)
+							gotHeader = md.Get("milvus-single-replica")
+							return nil
+						}
+						err := policy.ExecuteWithRetry(context.Background(), workload)
+						require.NoError(t, err)
+						assert.True(t, gotSingle)
+						assert.Equal(t, []string{"1"}, gotHeader)
+					})
+				}
 			})
 
 			t.Run("two healthy replicas keep single-replica false on both first and final retry attempt", func(t *testing.T) {
@@ -127,6 +159,29 @@ func TestExecuteWithRetrySingleReplicaMarking(t *testing.T) {
 				assert.Equal(t, []bool{false, false}, attempts)
 				assert.Empty(t, headers[0])
 				assert.Empty(t, headers[1])
+			})
+
+			t.Run("two healthy replicas on hedged path clear spoofed single-replica marker", func(t *testing.T) {
+				policy, _ := newSingleReplicaTestPolicy(t, policyName, []NodeInfo{
+					{NodeID: 1, Address: "n1", Serviceable: true},
+					{NodeID: 2, Address: "n2", Serviceable: true},
+				})
+				workload := ChannelWorkload{
+					CollectionID: 100, Channel: "ch", Nq: 1, Hedgeable: true,
+				}
+				seedHedgeDelay(t, policy, workload)
+				spoofedCtx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("milvus-single-replica", "1"))
+				var gotSingle bool
+				var gotHeader []string
+				workload.Exec = func(ctx context.Context, _ int64, _ types.QueryNodeClient, _ string) error {
+					gotSingle = contextutil.IsSingleReplica(ctx)
+					md, _ := metadata.FromOutgoingContext(ctx)
+					gotHeader = md.Get("milvus-single-replica")
+					return nil
+				}
+				require.NoError(t, policy.ExecuteWithRetry(spoofedCtx, workload))
+				assert.False(t, gotSingle)
+				assert.Empty(t, gotHeader)
 			})
 
 			t.Run("resource group scoping counts only leaders in the target group", func(t *testing.T) {
@@ -191,22 +246,73 @@ func TestExecuteWithRetrySingleLiveReplicaWhenPeerUnavailable(t *testing.T) {
 	}
 }
 
-func TestExecuteHedgedClearsSpoofedSingleReplica(t *testing.T) {
-	policy, balancer := newSingleReplicaTestPolicy(t, LatencyWeighted, []NodeInfo{
-		{NodeID: 1, Address: "n1", Serviceable: true},
-		{NodeID: 2, Address: "n2", Serviceable: true},
-	})
-	lw := balancer.(*LatencyWeightedBalancer)
-	spoofedCtx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("milvus-single-replica", "1"))
-	var gotSingle bool
-	again, _, err := policy.executeHedged(spoofedCtx, ChannelWorkload{
-		CollectionID: 100, Channel: "ch", Nq: 1, Hedgeable: true,
-		Exec: func(ctx context.Context, _ int64, _ types.QueryNodeClient, _ string) error {
-			gotSingle = contextutil.IsSingleReplica(ctx)
-			return nil
-		},
-	}, balancer, lw, NodeInfo{NodeID: 1, Address: "n1", Serviceable: true}, false, time.Now(), time.Second, nil, nil)
-	require.NoError(t, err)
-	assert.True(t, again)
-	assert.False(t, gotSingle)
+func TestExecuteWithRetryChannelBlacklistSingleLiveReplica(t *testing.T) {
+	for _, policyName := range []string{LookAside, RoundRobin} {
+		t.Run(policyName, func(t *testing.T) {
+			t.Run("one of two replicas blacklisted counts as single live replica", func(t *testing.T) {
+				policy, _ := newSingleReplicaTestPolicy(t, policyName, []NodeInfo{
+					{NodeID: 1, Address: "n1", Serviceable: true},
+					{NodeID: 2, Address: "n2", Serviceable: true},
+				})
+				policy.blacklist.Add("ch", 2)
+
+				var gotSingle bool
+				var gotNode int64
+				err := policy.ExecuteWithRetry(context.Background(), ChannelWorkload{
+					CollectionID: 100, Channel: "ch", Nq: 1,
+					Exec: func(ctx context.Context, node int64, _ types.QueryNodeClient, _ string) error {
+						gotNode = node
+						gotSingle = contextutil.IsSingleReplica(ctx)
+						return nil
+					},
+				})
+				require.NoError(t, err)
+				assert.Equal(t, int64(1), gotNode)
+				assert.True(t, gotSingle)
+			})
+
+			t.Run("all replicas blacklisted falls back to multi-replica", func(t *testing.T) {
+				paramtable.Init()
+				coord := mocks.NewMockMixCoordClient(t)
+				coord.EXPECT().GetShardLeaders(mock.Anything, mock.Anything).Return(&querypb.GetShardLeadersResponse{
+					Status: merr.Success(),
+					Shards: []*querypb.ShardLeadersList{{
+						ChannelName: "ch",
+						NodeIds:     []int64{1, 2},
+						NodeAddrs:   []string{"n1", "n2"},
+						Serviceable: []bool{true, true},
+					}},
+				}, nil)
+				mgr := NewShardClientMgr(coord)
+				mgr.collLeader[100] = &shardLeaders{shardLeaders: map[string][]NodeInfo{
+					"ch": {
+						{NodeID: 1, Address: "n1", Serviceable: true},
+						{NodeID: 2, Address: "n2", Serviceable: true},
+					},
+				}}
+				mgr.SetClientCreatorFunc(func(context.Context, string, int64) (types.QueryNodeClient, error) {
+					return mocks.NewMockQueryNodeClient(t), nil
+				})
+				policy := NewLBPolicyImpl(mgr)
+				var balancer LBBalancer = NewRoundRobinBalancer()
+				if policyName == LookAside {
+					balancer = NewLookAsideBalancer(mgr)
+				}
+				policy.getBalancer = func() LBBalancer { return balancer }
+				policy.blacklist.Add("ch", 1)
+				policy.blacklist.Add("ch", 2)
+
+				var gotSingle bool
+				err := policy.ExecuteWithRetry(context.Background(), ChannelWorkload{
+					CollectionID: 100, Channel: "ch", Nq: 1,
+					Exec: func(ctx context.Context, _ int64, _ types.QueryNodeClient, _ string) error {
+						gotSingle = contextutil.IsSingleReplica(ctx)
+						return nil
+					},
+				})
+				require.NoError(t, err)
+				assert.False(t, gotSingle)
+			})
+		})
+	}
 }

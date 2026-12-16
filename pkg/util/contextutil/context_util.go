@@ -222,9 +222,6 @@ const singleReplicaMetadataKey = "milvus-single-replica"
 // any spoofed incoming metadata); cross-process gRPC calls propagate the flag
 // via outgoing metadata.
 func WithSingleReplica(ctx context.Context, single bool) context.Context {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	ctx = context.WithValue(ctx, singleReplicaKey{}, single)
 	if single {
 		return appendSingleReplicaOutgoing(ctx)
@@ -236,9 +233,6 @@ func WithSingleReplica(ctx context.Context, single bool) context.Context {
 // replica. An explicit in-process context value takes precedence over incoming
 // gRPC metadata.
 func IsSingleReplica(ctx context.Context) bool {
-	if ctx == nil {
-		return false
-	}
 	if single, ok := ctx.Value(singleReplicaKey{}).(bool); ok {
 		return single
 	}
