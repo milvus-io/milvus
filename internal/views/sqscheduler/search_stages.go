@@ -106,7 +106,7 @@ func (h *SQHandle) searchRequest(in SearchSegmentsInput) *stageRequest {
 	r := newStageRequest(h.ctx, "search", len(reads.Segments))
 	r.gpu = !req.GetFilterOnly() && reads.Collection.IsGpuIndex()
 	r.search = &scheduledSearch{reads: reads, req: req}
-	r.search.prepare()
+	r.search.prepare(in.Prepared.Schedule)
 	b := &searchState{prepared: in.Prepared, reads: reads.Retain(), deferRefine: r.search.deferRefine, parts: make([]*execution.ViewSearchPart, len(reads.Segments))}
 	b.refs.Store(2) // scan stage and handle
 	for i := range b.parts {

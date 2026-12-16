@@ -3,9 +3,7 @@ package sqscheduler
 import (
 	"context"
 
-	"google.golang.org/protobuf/proto"
-
-	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
+	"github.com/milvus-io/milvus/internal/views/execution"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -27,24 +25,13 @@ func newStageRequest(ctx context.Context, op string, count int) *stageRequest {
 	return r
 }
 
-// The input has already passed native plan preparation. FilterOnly skips refine
-// and reranking, so it needs no Go plan decode here.
-func (s *scheduledSearch) prepare() {
+// Plan preparation already extracted the scheduling constraints. FilterOnly
+// requests carry the zero value and can share scans without refinement.
+func (s *scheduledSearch) prepare(schedule execution.SearchSchedule) {
 	req := s.req
-	if !req.GetFilterOnly() {
-		var plan planpb.PlanNode
-		if err := proto.Unmarshal(req.Req.SerializedExprPlan, &plan); err != nil {
-			return
-		}
-		info := plan.GetVectorAnns().GetQueryInfo()
-		s.deferRefine = len(s.reads.Segments) > 1 && info.GetSearchTopkRatio() > 0 && info.GetRefineTopkRatio() > 0
-		// Iterator V2 requires NQ=1. Strict grouping uses different controls at NQ=1.
-		if info.GetSearchIteratorV2Info() != nil || (req.Req.Nq == 1 && info.GetStrictGroupSize() && info.GetGroupSize() > 1) {
-			return
-		}
-		if len(plan.GetQuerynodeFunctionChains()) > 0 {
-			return
-		}
+	s.deferRefine = len(s.reads.Segments) > 1 && schedule.Refine
+	if schedule.Separate {
+		return
 	}
 	if req.Req.Nq >= paramtable.Get().QueryNodeCfg.MaxGroupNQ.GetAsInt64() {
 		return

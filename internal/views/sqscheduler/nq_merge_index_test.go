@@ -15,6 +15,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/internal/views/execution"
 	"github.com/milvus-io/milvus/internal/views/sqscheduler/schedulertest"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -40,7 +41,7 @@ func indexedSearch(t *testing.T, ids ...int64) *stageRequest {
 	}
 	r := newStageRequest(t.Context(), "search", len(ids))
 	r.search = &scheduledSearch{req: plan, reads: reads}
-	r.search.prepare()
+	r.search.prepare(execution.SearchSchedule{})
 	return r
 }
 

@@ -29,8 +29,11 @@ import (
 	"github.com/apache/arrow/go/v17/arrow/memory"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/util/function/chain"
 	"github.com/milvus-io/milvus/internal/util/function/chain/expr"
@@ -828,4 +831,113 @@ func TestBuildBoostScoreChainPropagatesBuilderErrors(t *testing.T) {
 	err = appendFinalBoostScore(chainWithBadBoostMode, boostScoreColumn(0), "bad-mode")
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "invalid mode")
+}
+
+func largeSearchPlan(tb testing.TB) []byte {
+	tb.Helper()
+	term := &planpb.TermExpr{}
+	for i := int64(0); i < 2000; i++ {
+		term.Values = append(term.Values, &planpb.GenericValue{Val: &planpb.GenericValue_Int64Val{Int64Val: i}})
+	}
+	plan := &planpb.PlanNode{Node: &planpb.PlanNode_VectorAnns{VectorAnns: &planpb.VectorANNS{
+		Predicates: &planpb.Expr{Expr: &planpb.Expr_TermExpr{TermExpr: term}},
+	}}}
+	blob, err := proto.Marshal(plan)
+	require.NoError(tb, err)
+	return blob
+}
+
+func TestScanSearchPlan(t *testing.T) {
+	fields := (&planpb.PlanNode{}).ProtoReflect().Descriptor().Fields()
+	for name, num := range map[protoreflect.Name]protoreflect.FieldNumber{
+		"vector_anns": planNodeFieldVectorAnns, "predicates": planNodeFieldPredicates, "query": planNodeFieldQuery,
+		"scorers": planNodeFieldScorers, "score_option": planNodeFieldScoreOption, "querynode_function_chains": planNodeFieldQuerynodeFunctionChains,
+	} {
+		require.Equal(t, num, fields.ByName(name).Number())
+	}
+	require.EqualValues(t, vectorAnnsFieldQueryInfo, (&planpb.VectorANNS{}).ProtoReflect().Descriptor().Fields().ByName("query_info").Number())
+	wrongType := protowire.AppendVarint(protowire.AppendTag(nil, planNodeFieldQuerynodeFunctionChains, protowire.VarintType), 1)
+	for _, blob := range [][]byte{nil, {}, largeSearchPlan(t), wrongType} {
+		allocations := testing.AllocsPerRun(100, func() {
+			plan, err := extractPlanWithScorers(blob)
+			scorers, info, scanErr := scanSearchPlan(blob, true)
+			if plan != nil || err != nil || scorers != nil || info != nil || scanErr != nil {
+				t.Fatal("unexpected search plan fields", plan, err, scorers, info, scanErr)
+			}
+		})
+		require.Zero(t, allocations)
+	}
+	first := &planpb.PlanNode{Scorers: []*planpb.ScoreFunction{{}}, ScoreOption: &planpb.ScoreOption{BoostMode: planpb.BoostMode_BoostModeSum}, QuerynodeFunctionChains: []*schemapb.FunctionChain{{}}}
+	blob, err := proto.Marshal(first)
+	require.NoError(t, err)
+	second := &planpb.PlanNode{ScoreOption: &planpb.ScoreOption{FunctionMode: planpb.FunctionMode_FunctionModeSum}}
+	tail, err := proto.Marshal(second)
+	require.NoError(t, err)
+	blob = append(blob, tail...)
+	actual, err := extractPlanWithScorers(blob)
+	require.NoError(t, err)
+	proto.Merge(first, second)
+	require.True(t, proto.Equal(first, actual))
+	require.True(t, searchSchedule(1, actual, nil).Separate)
+	oversized := protowire.AppendTag(nil, protowire.MaxValidNumber+1, protowire.VarintType)
+	oversized = protowire.AppendVarint(oversized, 0)
+	for _, bad := range [][]byte{{0x80}, {0x0a, 2, 1}, {0x32, 2}, {0x0c}, oversized} {
+		require.Error(t, proto.Unmarshal(bad, &planpb.PlanNode{}))
+		_, err = extractPlanWithScorers(bad)
+		require.Error(t, err)
+		_, _, err = scanSearchPlan(bad, true)
+		require.Error(t, err)
+	}
+	_, err = extractPlanWithScorers([]byte{0x32, 1, 0xff})
+	require.Error(t, err)
+}
+
+func TestSearchScheduleFromWire(t *testing.T) {
+	encode := func(info *planpb.QueryInfo) []byte {
+		t.Helper()
+		blob, err := proto.Marshal(&planpb.PlanNode{Node: &planpb.PlanNode_VectorAnns{VectorAnns: &planpb.VectorANNS{QueryInfo: info}}})
+		require.NoError(t, err)
+		return blob
+	}
+	blob := append(largeSearchPlan(t), encode(&planpb.QueryInfo{SearchTopkRatio: 2, StrictGroupSize: true})...)
+	blob = append(blob, encode(&planpb.QueryInfo{RefineTopkRatio: 3, GroupSize: 2})...)
+	plan, info, err := scanSearchPlan(blob, true)
+	require.NoError(t, err)
+	require.Nil(t, plan)
+	require.Equal(t, SearchSchedule{Refine: true, Separate: true}, searchSchedule(1, plan, info))
+	require.Equal(t, SearchSchedule{Refine: true}, searchSchedule(2, plan, info))
+	info.GroupSize = 1
+	require.False(t, searchSchedule(1, plan, info).Separate)
+	info.SearchIteratorV2Info = &planpb.SearchIteratorV2Info{}
+	require.True(t, searchSchedule(1, plan, info).Separate)
+
+	replacement, err := proto.Marshal(&planpb.PlanNode{Node: &planpb.PlanNode_Query{Query: &planpb.QueryPlanNode{}}})
+	require.NoError(t, err)
+	_, info, err = scanSearchPlan(append(blob, replacement...), true)
+	require.NoError(t, err)
+	require.Nil(t, info)
+	for _, bad := range [][]byte{{0x0a, 1, 0xff}, {0x0a, 3, 0x22, 1, 0xff}} {
+		_, _, err = scanSearchPlan(bad, true)
+		require.Error(t, err)
+	}
+}
+
+func BenchmarkExtractPlanWithScorers(b *testing.B) {
+	blob := largeSearchPlan(b)
+	b.Run("wire", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			if _, err := extractPlanWithScorers(blob); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("unmarshal", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			if err := proto.Unmarshal(blob, &planpb.PlanNode{}); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }
