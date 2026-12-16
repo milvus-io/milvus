@@ -79,6 +79,7 @@ class ParallelDegreeSplitStrategy : public RowGroupSplitStrategy {
  * @param schema: schema of the data, if not provided, storage v2 will read all columns of the files.
  * @param prepared_files: contexts from metadata discovery, in remote_files order.
  * If omitted, prepare each file once before splitting it into reader tasks.
+ * @param op_ctx: optional operation context for cooperative cancellation.
  */
 void
 LoadWithStrategy(const std::vector<std::string>& remote_files,
@@ -90,7 +91,8 @@ LoadWithStrategy(const std::vector<std::string>& remote_files,
                  const std::shared_ptr<arrow::Schema> schema = nullptr,
                  milvus::proto::common::LoadPriority priority =
                      milvus::proto::common::LoadPriority::HIGH,
-                 const PreparedParquetFiles& prepared_files = {});
+                 const PreparedParquetFiles& prepared_files = {},
+                 milvus::OpContext* op_ctx = nullptr);
 
 // ---- Cell-batch loading ----
 

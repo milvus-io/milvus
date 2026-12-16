@@ -5,10 +5,12 @@ import (
 	"path"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/apache/arrow/go/v17/arrow/memory"
+	"github.com/cockroachdb/errors"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
@@ -29,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -657,6 +660,165 @@ func TestSealedLoadAndReopenUsePreparedManifest(t *testing.T) {
 			require.NoError(t, read.Reopen(tc.ctx, &segcore.ReopenRequest{Collection: collection, LoadInfo: info, LoadFields: []int64{100}}))
 			require.Equal(t, before+tc.reads, readCount(t, "manifest_reopen"))
 			assertEqualCount(t, collection, read, 5)
+		})
+	}
+}
+
+func TestGrowingSegmentLoadCanceled(t *testing.T) {
+	paramtable.Init()
+	initcore.InitExecExpressionFunctionFactory()
+	dir := t.TempDir()
+	localDataRootPath := filepath.Join(dir, typeutil.QueryNodeRole)
+	initcore.InitLocalChunkManager(localDataRootPath)
+	require.NoError(t, initcore.InitMmapManager(paramtable.Get(), 1))
+	require.NoError(t, initcore.InitTieredStorage(paramtable.Get()))
+
+	// Prepare a real local StorageV3 manifest so CreateCSegment succeeds and
+	// cancellation is exercised inside SegmentGrowingImpl::Load.
+	storageCfg := &indexpb.StorageConfig{StorageType: "local", RootPath: dir}
+	base := filepath.Join(dir, "insert_log/200/1/2002")
+	arrowSchema := arrow.NewSchema([]arrow.Field{
+		{Name: "0", Type: arrow.PrimitiveTypes.Int64},
+		{Name: "1", Type: arrow.PrimitiveTypes.Int64},
+		{Name: "100", Type: arrow.PrimitiveTypes.Int64},
+	}, nil)
+	writer, err := packed.NewFFIPackedWriter(base, arrowSchema,
+		[]storagecommon.ColumnGroup{{Columns: []int{0, 1, 2}, GroupID: storagecommon.DefaultShortColumnGroupID}}, storageCfg, nil)
+	require.NoError(t, err)
+	builder := array.NewRecordBuilder(memory.DefaultAllocator, arrowSchema)
+	defer builder.Release()
+	for _, field := range builder.Fields() {
+		field.(*array.Int64Builder).AppendValues([]int64{1, 2, 3, 4, 5}, nil)
+	}
+	record := builder.NewRecord()
+	defer record.Release()
+	require.NoError(t, writer.WriteRecordBatch(record))
+	out, err := writer.Close()
+	require.NoError(t, err)
+	defer out.Destroy()
+	manifestPath, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(base, packed.ManifestEarliest), storageCfg,
+		&packed.ManifestUpdates{NewFiles: out})
+	require.NoError(t, err)
+	manifest, err := packed.OpenLoadManifest(t.Context(), manifestPath, storageCfg)
+	require.NoError(t, err)
+	defer manifest.Close()
+
+	params := paramtable.Get()
+	oldType := params.CommonCfg.StorageType.SwapTempValue("local")
+	defer params.CommonCfg.StorageType.SwapTempValue(oldType)
+	oldPath := params.LocalStorageCfg.Path.SwapTempValue(dir)
+	defer params.LocalStorageCfg.Path.SwapTempValue(oldPath)
+
+	const collectionID int64 = 200
+	v2Schema := mock_segcore.GenTestCollectionSchema("test-growing-cancel-v2", schemapb.DataType_Int64, true)
+	v2Collection, err := segcore.CreateCCollection(&segcore.CreateCCollectionRequest{
+		CollectionID: collectionID,
+		Schema:       v2Schema,
+		IndexMeta:    mock_segcore.GenTestIndexMeta(collectionID, v2Schema),
+	})
+	require.NoError(t, err)
+	defer v2Collection.Release()
+
+	v3Schema := &schemapb.CollectionSchema{Name: "test-growing-cancel-v3", Fields: []*schemapb.FieldSchema{
+		{FieldID: 0, Name: "RowID", DataType: schemapb.DataType_Int64},
+		{FieldID: 1, Name: "Timestamp", DataType: schemapb.DataType_Int64},
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+	}}
+	v3Collection, err := segcore.CreateCCollection(&segcore.CreateCCollectionRequest{
+		CollectionID: collectionID + 1,
+		Schema:       v3Schema,
+	})
+	require.NoError(t, err)
+	defer v3Collection.Release()
+
+	testCases := []struct {
+		name           string
+		collection     *segcore.CCollection
+		collectionID   int64
+		storageVersion int64
+		numRows        int64
+		binlogPaths    []*datapb.FieldBinlog
+		manifestPath   string
+		loadManifest   *packed.LoadManifest
+		makeCtx        func() (context.Context, context.CancelFunc)
+		wantErr        error
+	}{
+		{
+			name:           "storage_v2_canceled",
+			collection:     v2Collection,
+			collectionID:   collectionID,
+			storageVersion: storage.StorageV2,
+			numRows:        10,
+			binlogPaths: []*datapb.FieldBinlog{{
+				FieldID: 0,
+				Binlogs: []*datapb.Binlog{{EntriesNum: 10, LogPath: "/nonexistent_v2.parquet"}},
+			}},
+			makeCtx: func() (context.Context, context.CancelFunc) {
+				ctx, cancel := context.WithCancel(t.Context())
+				cancel()
+				return ctx, cancel
+			},
+			wantErr: context.Canceled,
+		},
+		{
+			name:           "storage_v2_deadline_exceeded",
+			collection:     v2Collection,
+			collectionID:   collectionID,
+			storageVersion: storage.StorageV2,
+			numRows:        10,
+			binlogPaths: []*datapb.FieldBinlog{{
+				FieldID: 0,
+				Binlogs: []*datapb.Binlog{{EntriesNum: 10, LogPath: "/nonexistent_v2.parquet"}},
+			}},
+			makeCtx: func() (context.Context, context.CancelFunc) {
+				return context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+			},
+			wantErr: context.DeadlineExceeded,
+		},
+		{
+			name:           "storage_v3_canceled",
+			collection:     v3Collection,
+			collectionID:   collectionID + 1,
+			storageVersion: storage.StorageV3,
+			numRows:        5,
+			manifestPath:   manifestPath,
+			loadManifest:   manifest,
+			makeCtx: func() (context.Context, context.CancelFunc) {
+				ctx, cancel := context.WithCancel(t.Context())
+				cancel()
+				return ctx, cancel
+			},
+			wantErr: context.Canceled,
+		},
+	}
+
+	for i, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			segment, err := segcore.CreateCSegment(&segcore.CreateCSegmentRequest{
+				Collection:   tc.collection,
+				SegmentID:    int64(2000 + i),
+				SegmentType:  segcore.SegmentTypeGrowing,
+				LoadManifest: tc.loadManifest,
+				LoadInfo: &querypb.SegmentLoadInfo{
+					CollectionID:   tc.collectionID,
+					PartitionID:    1,
+					SegmentID:      int64(2000 + i),
+					NumOfRows:      tc.numRows,
+					StorageVersion: tc.storageVersion,
+					BinlogPaths:    tc.binlogPaths,
+					ManifestPath:   tc.manifestPath,
+				},
+			})
+			require.NoError(t, err)
+			defer segment.Release()
+
+			ctx, cancel := tc.makeCtx()
+			defer cancel()
+
+			err = segment.Load(ctx)
+			require.ErrorIs(t, err, merr.ErrSegcoreFollyCancel)
+			require.True(t, errors.Is(err, tc.wantErr), "expected %v, got %v", tc.wantErr, err)
+			require.Equal(t, int64(0), segment.RowNum())
 		})
 	}
 }
