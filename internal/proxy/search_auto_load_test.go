@@ -253,6 +253,12 @@ func newAutoLoadSchedulingProxy(t *testing.T) (*Proxy, *mocks.MockMixCoordClient
 	})
 	require.NoError(t, err)
 	cache := NewMockCache(t)
+	var nextID atomic.Int64
+	allocID := mockey.Mock((*MockCache).AllocID).
+		When(func(c *MockCache, _ context.Context) bool { return c == cache }).
+		To(func(*MockCache, context.Context) (int64, error) { return nextID.Add(1), nil }).
+		Build()
+	t.Cleanup(func() { allocID.UnPatch() })
 	remove := mockey.Mock((*MockCache).RemoveCollection).Return().Build()
 	t.Cleanup(func() { remove.UnPatch() })
 	cache.EXPECT().GetCollectionID(mock.Anything, "db", "collection").Return(int64(100), nil).Maybe()

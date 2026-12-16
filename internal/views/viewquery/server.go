@@ -27,6 +27,7 @@ type Framework struct {
 	// Background reads can be long-lived. Bound them independently so they
 	// cannot exhaust the admission slots for foreground queries.
 	activePrewarms rpcAdmission
+	onFull         func()
 }
 type nodeExecution interface {
 	prewarm(context.Context, *viewpb.PrewarmOnViewRequest) error
@@ -37,12 +38,23 @@ type nodeExecution interface {
 
 type rpcAdmission struct{ atomic.Int64 }
 
+func (s *Framework) enterRPC() error {
+	return s.activeRPCs.enter(s.onFull)
+}
+
 // enter counts each Phase 2 RPC through its final response, including stream sends.
-func (a *rpcAdmission) enter() error {
+func (a *rpcAdmission) enter(onFull func()) error {
 	limit := paramtable.Get().QueryNodeCfg.MaxUnsolvedQueueSize.GetAsInt64()
 	for {
 		active := a.Load()
 		if limit > 0 && active >= limit {
+			if onFull != nil {
+				onFull()
+				// Cleanup wakes waiters. Only returning RPCs free capacity.
+				if a.Load() < limit {
+					continue
+				}
+			}
 			return merr.WrapErrTooManyRequests(int32(limit), "QueryView RPC concurrency limit reached")
 		}
 		if a.CompareAndSwap(active, active+1) {
@@ -52,7 +64,7 @@ func (a *rpcAdmission) enter() error {
 }
 
 func (s *Framework) StatisticsOnView(ctx context.Context, req *viewpb.StatisticsOnViewRequest) (*viewpb.StatisticsOnViewResponse, error) {
-	if err := s.activeRPCs.enter(); err != nil {
+	if err := s.enterRPC(); err != nil {
 		return nil, err
 	}
 	defer s.activeRPCs.Add(-1)
@@ -67,7 +79,7 @@ func (s *Framework) StatisticsOnView(ctx context.Context, req *viewpb.Statistics
 }
 
 func (s *Framework) SearchOnView(ctx context.Context, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
-	if err := s.activeRPCs.enter(); err != nil {
+	if err := s.enterRPC(); err != nil {
 		return nil, err
 	}
 	defer s.activeRPCs.Add(-1)
@@ -86,7 +98,7 @@ func (s *Framework) searchOnView(ctx context.Context, req *viewpb.SearchOnViewRe
 }
 
 func (s *Framework) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnViewStreamServer) error {
-	if err := s.activeRPCs.enter(); err != nil {
+	if err := s.enterRPC(); err != nil {
 		return err
 	}
 	defer s.activeRPCs.Add(-1)
@@ -131,7 +143,7 @@ func (s *Framework) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnVi
 }
 
 func (s *Framework) QueryOnView(ctx context.Context, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
-	if err := s.activeRPCs.enter(); err != nil {
+	if err := s.enterRPC(); err != nil {
 		return nil, err
 	}
 	defer s.activeRPCs.Add(-1)
@@ -158,7 +170,7 @@ func subSelection(req *viewpb.SearchOnViewRequest, index int) *viewpb.SegmentSel
 
 // PrewarmOnView is a read operation: it does not publish or mutate a View.
 func (s *Framework) PrewarmOnView(ctx context.Context, req *viewpb.PrewarmOnViewRequest) (*viewpb.PrewarmOnViewResponse, error) {
-	if err := s.activePrewarms.enter(); err != nil {
+	if err := s.activePrewarms.enter(nil); err != nil {
 		return nil, err
 	}
 	defer s.activePrewarms.Add(-1)
@@ -179,7 +191,7 @@ var (
 )
 
 func (s *Framework) QueryOnViewStream(stream viewpb.ViewQueryService_QueryOnViewStreamServer) error {
-	if err := s.activeRPCs.enter(); err != nil {
+	if err := s.enterRPC(); err != nil {
 		return err
 	}
 	defer s.activeRPCs.Add(-1)

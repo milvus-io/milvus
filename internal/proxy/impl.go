@@ -2808,7 +2808,7 @@ func (node *Proxy) search(ctx context.Context, request *milvuspb.SearchRequest, 
 				traceID = sp.SpanContext().TraceID().String()
 			}
 			if node.slowQueries != nil {
-				node.slowQueries.Add(qt.BeginTs(), metricsinfo.NewSlowQueryWithSearchRequest(request, user, span, traceID))
+				node.slowQueries.Add(qt.ID(), metricsinfo.NewSlowQueryWithSearchRequest(request, user, span, traceID))
 			}
 			metrics.ProxySlowQueryCount.WithLabelValues(
 				strconv.FormatInt(paramtable.GetNodeID(), 10),
@@ -3043,7 +3043,7 @@ func (node *Proxy) hybridSearch(ctx context.Context, request *milvuspb.HybridSea
 				traceID = sp.SpanContext().TraceID().String()
 			}
 			if node.slowQueries != nil {
-				node.slowQueries.Add(qt.BeginTs(), metricsinfo.NewSlowQueryWithSearchRequest(newSearchReq, user, span, traceID))
+				node.slowQueries.Add(qt.ID(), metricsinfo.NewSlowQueryWithSearchRequest(newSearchReq, user, span, traceID))
 			}
 			metrics.ProxySlowQueryCount.WithLabelValues(
 				strconv.FormatInt(paramtable.GetNodeID(), 10),
@@ -3612,7 +3612,7 @@ func (node *Proxy) query(ctx context.Context, qt *queryTask, sp trace.Span) (*mi
 				traceID = sp.SpanContext().TraceID().String()
 			}
 			if node.slowQueries != nil && queryLabel == metrics.QueryLabel {
-				node.slowQueries.Add(qt.BeginTs(), metricsinfo.NewSlowQueryWithQueryRequest(request, user, span, traceID))
+				node.slowQueries.Add(qt.ID(), metricsinfo.NewSlowQueryWithQueryRequest(request, user, span, traceID))
 			}
 			if queryLabel == metrics.QueryLabel {
 				metrics.ProxySlowQueryCount.WithLabelValues(
