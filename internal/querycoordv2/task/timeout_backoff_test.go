@@ -33,6 +33,13 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
+func initTestFailedLoadCache(t *testing.T) {
+	t.Helper()
+	old := meta.GlobalFailedLoadCache
+	meta.GlobalFailedLoadCache = meta.NewFailedLoadCache()
+	t.Cleanup(func() { meta.GlobalFailedLoadCache = old })
+}
+
 func TestDeadlineExceededClassification(t *testing.T) {
 	require.False(t, deadlineExceeded(nil))
 	require.False(t, deadlineExceeded(context.Canceled))
@@ -64,26 +71,18 @@ func TestTimeoutLadderTTLAndRules(t *testing.T) {
 	ladder := newTimeoutLadder()
 	ladder.now = func() time.Time { return now }
 
-	const key = "ch-0/30"
+	const key = "871/ch-0"
 	base := 2 * time.Minute
 	retry := 10 * time.Minute
 
 	require.Equal(t, base, ladder.timeout(key, base, retry))
 	require.Equal(t, time.Duration(0), ladder.timeout(key, 0, retry), "disabled base timeout stays 0")
 
-	// Non-deadline failure does not escalate.
-	ladder.note(key, TaskStatusFailed, false)
-	require.Equal(t, base, ladder.timeout(key, base, retry))
-
 	// Deadline failure escalates to max(base, retry).
-	ladder.note(key, TaskStatusFailed, true)
+	ladder.recordTimeout(key)
 	require.Equal(t, retry, ladder.timeout(key, base, retry))
 	require.Equal(t, 15*time.Minute, ladder.timeout(key, 15*time.Minute, retry), "never shrinks below base")
 	require.Equal(t, base, ladder.timeout(key, base, 0), "retry=0 disables escalation")
-
-	// Non-deadline failure while escalated keeps escalation intact.
-	ladder.note(key, TaskStatusFailed, false)
-	require.Equal(t, retry, ladder.timeout(key, base, retry))
 
 	// Just before TTL: still escalated.
 	now = now.Add(timeoutBackoffTTL)
@@ -93,25 +92,33 @@ func TestTimeoutLadderTTLAndRules(t *testing.T) {
 	now = now.Add(time.Second)
 	require.Equal(t, base, ladder.timeout(key, base, retry))
 
-	// Cancel on deadline also escalates; success immediately resets.
-	ladder.note(key, TaskStatusCanceled, true)
+	// Clear immediately resets back to base.
+	ladder.recordTimeout(key)
 	require.Equal(t, retry, ladder.timeout(key, base, retry))
-	ladder.note(key, TaskStatusSucceeded, false)
+	ladder.clear(key)
 	require.Equal(t, base, ladder.timeout(key, base, retry))
 }
 
 func TestSchedulerChannelTimeoutLadderLifecycle(t *testing.T) {
+	initTestFailedLoadCache(t)
 	paramtable.Init()
 	retryKey := paramtable.Get().QueryCoordCfg.ChannelTaskRetryTimeout.Key
 	paramtable.Get().Save(retryKey, "600000")
 	t.Cleanup(func() { paramtable.Get().Reset(retryKey) })
 
-	replica := membershipReplica(nil, nil, []int64{7, 8}, nil)
-	scheduler := newChannelMembershipScheduler(t, replica)
+	replicaA := membershipReplica(nil, nil, []int64{7, 8}, nil)
+	replicaB := meta.NewReplica(&querypb.Replica{
+		ID:            membershipReplicaID + 1,
+		CollectionID:  membershipCollectionID,
+		ResourceGroup: meta.DefaultResourceGroupName,
+		RwSqNodes:     []int64{9},
+	})
+	scheduler := newChannelMembershipScheduler(t, replicaA)
+	require.NoError(t, scheduler.meta.Put(context.Background(), replicaB))
 	base := 2 * time.Minute
 	retry := 10 * time.Minute
 
-	newWatchTask := func(node int64) *ChannelTask {
+	newWatchTask := func(replica *meta.Replica, node int64) *ChannelTask {
 		ct, err := NewChannelTask(context.Background(), base, WrapIDSource(1), replica.GetCollectionID(),
 			replica, NewChannelAction(node, ActionTypeGrow, "ch-1"))
 		require.NoError(t, err)
@@ -119,8 +126,8 @@ func TestSchedulerChannelTimeoutLadderLifecycle(t *testing.T) {
 		return ct
 	}
 
-	// Attempt 1 on node 7 uses base timeout.
-	t1 := newWatchTask(7)
+	// Attempt 1 on replica A / node 7 uses base timeout.
+	t1 := newWatchTask(replicaA, 7)
 	require.NoError(t, scheduler.Add(t1))
 	require.Equal(t, base, t1.Timeout())
 
@@ -128,52 +135,103 @@ func TestSchedulerChannelTimeoutLadderLifecycle(t *testing.T) {
 	t1.Fail(merr.Error(merr.Status(context.DeadlineExceeded)))
 	scheduler.remove(t1)
 
-	// Attempt 2 on node 7 escalates to ChannelTaskRetryTimeout; node 8 is unaffected.
-	t2 := newWatchTask(7)
+	// Attempt 2 on replica A escalates even when retried on a different node (node 8);
+	// replica B is unaffected.
+	t2 := newWatchTask(replicaA, 8)
 	require.NoError(t, scheduler.Add(t2))
 	require.Equal(t, retry, t2.Timeout())
 
-	// A non-deadline failure leaves node 7 escalated.
+	// A non-deadline failure leaves replica A escalated.
 	t2.Fail(merr.WrapErrServiceUnavailable("transient"))
 	scheduler.remove(t2)
 
-	tOther := newWatchTask(8)
-	require.NoError(t, scheduler.Add(tOther))
-	require.Equal(t, base, tOther.Timeout())
-	scheduler.remove(tOther)
+	tOtherReplica := newWatchTask(replicaB, 9)
+	require.NoError(t, scheduler.Add(tOtherReplica))
+	require.Equal(t, base, tOtherReplica.Timeout())
+	tOtherReplica.SetStatus(TaskStatusSucceeded)
+	scheduler.remove(tOtherReplica)
 
-	t3 := newWatchTask(7)
+	// Replica B succeeding must not clear replica A's escalation.
+	t3 := newWatchTask(replicaA, 7)
 	require.NoError(t, scheduler.Add(t3))
 	require.Equal(t, retry, t3.Timeout())
 
-	// Success immediately resets node 7 back to base timeout.
+	// Success on replica A immediately resets replica A back to base timeout.
 	t3.SetStatus(TaskStatusSucceeded)
 	scheduler.remove(t3)
 
-	t4 := newWatchTask(7)
+	t4 := newWatchTask(replicaA, 7)
 	require.NoError(t, scheduler.Add(t4))
 	require.Equal(t, base, t4.Timeout())
+	t4.Fail(status.Error(codes.DeadlineExceeded, "watch timed out"))
 	scheduler.remove(t4)
+
+	// Escalated move task: grow step gets retry timeout, reduce step stays on base timeout,
+	// and a failure on step 1 (Reduce) still clears the escalation because step 0 (Grow) succeeded.
+	scheduler.distMgr.ChannelDistManager.Update(8, &meta.DmChannel{
+		VchannelInfo: &datapb.VchannelInfo{
+			CollectionID: replicaA.GetCollectionID(),
+			ChannelName:  "ch-1",
+		},
+		Node: 8,
+	})
+	moveTask, err := NewChannelTask(context.Background(), base, WrapIDSource(1), replicaA.GetCollectionID(),
+		replicaA,
+		NewChannelAction(7, ActionTypeGrow, "ch-1"),
+		NewChannelAction(8, ActionTypeReduce, "ch-1"),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { moveTask.Cancel(nil) })
+	require.NoError(t, scheduler.Add(moveTask))
+	require.Equal(t, retry, moveTask.Timeout())
+
+	moveTask.ActivateDeadline(0)
+	d0, ok := moveTask.Context().Deadline()
+	require.True(t, ok)
+	require.Greater(t, time.Until(d0), base+time.Minute, "grow step should use escalated retry timeout")
+
+	moveTask.StepUp() // step 0 (Grow) completed; now on step 1 (Reduce)
+	moveTask.ActivateDeadline(1)
+	d1, ok := moveTask.Context().Deadline()
+	require.True(t, ok)
+	require.LessOrEqual(t, time.Until(d1), base+time.Second, "reduce step must keep base timeout")
+
+	moveTask.Fail(status.Error(codes.DeadlineExceeded, "reduce timed out"))
+	scheduler.remove(moveTask)
+
+	scheduler.distMgr.ChannelDistManager.Update(8)
+	tAfterMoveReduceFail := newWatchTask(replicaA, 7)
+	require.NoError(t, scheduler.Add(tAfterMoveReduceFail))
+	require.Equal(t, base, tAfterMoveReduceFail.Timeout(), "completed grow step must clear escalation even if reduce failed")
+	scheduler.remove(tAfterMoveReduceFail)
 }
 
 func TestSchedulerSegmentTimeoutLadderAndMoveActions(t *testing.T) {
+	initTestFailedLoadCache(t)
 	paramtable.Init()
 	retryKey := paramtable.Get().QueryCoordCfg.SegmentTaskRetryTimeout.Key
 	paramtable.Get().Save(retryKey, "600000")
 	t.Cleanup(func() { paramtable.Get().Reset(retryKey) })
 
 	const segID int64 = 4242
-	replica := membershipReplica(nil, nil, []int64{7, 8}, nil)
-	scheduler := newChannelMembershipScheduler(t, replica)
+	replicaA := membershipReplica(nil, nil, []int64{7, 8}, nil)
+	replicaB := meta.NewReplica(&querypb.Replica{
+		ID:            membershipReplicaID + 1,
+		CollectionID:  membershipCollectionID,
+		ResourceGroup: meta.DefaultResourceGroupName,
+		RwSqNodes:     []int64{9},
+	})
+	scheduler := newChannelMembershipScheduler(t, replicaA)
+	require.NoError(t, scheduler.meta.Put(context.Background(), replicaB))
 	scheduler.distMgr.ChannelDistManager.Update(7, &meta.DmChannel{
 		VchannelInfo: &datapb.VchannelInfo{
-			CollectionID: replica.GetCollectionID(),
+			CollectionID: replicaA.GetCollectionID(),
 			ChannelName:  "ch-1",
 		},
 		Node: 7,
 		View: &meta.LeaderView{
 			ID:           7,
-			CollectionID: replica.GetCollectionID(),
+			CollectionID: replicaA.GetCollectionID(),
 			Channel:      "ch-1",
 			Segments: map[int64]*querypb.SegmentDist{
 				segID: {NodeID: 8},
@@ -183,7 +241,7 @@ func TestSchedulerSegmentTimeoutLadderAndMoveActions(t *testing.T) {
 	scheduler.distMgr.SegmentDistManager.Update(8, &meta.Segment{
 		SegmentInfo: &datapb.SegmentInfo{
 			ID:            segID,
-			CollectionID:  replica.GetCollectionID(),
+			CollectionID:  replicaA.GetCollectionID(),
 			InsertChannel: "ch-1",
 		},
 		Node: 8,
@@ -191,7 +249,7 @@ func TestSchedulerSegmentTimeoutLadderAndMoveActions(t *testing.T) {
 	base := 5 * time.Minute
 	retry := 10 * time.Minute
 
-	newGrowTask := func(node int64) *SegmentTask {
+	newGrowTask := func(replica *meta.Replica, node int64) *SegmentTask {
 		st, err := NewSegmentTask(context.Background(), base, WrapIDSource(1), replica.GetCollectionID(),
 			replica, 0, NewSegmentAction(node, ActionTypeGrow, "ch-1", segID))
 		require.NoError(t, err)
@@ -201,8 +259,8 @@ func TestSchedulerSegmentTimeoutLadderAndMoveActions(t *testing.T) {
 
 	// Move task whose step 0 (Grow) succeeded and step 1 (Reduce) timed out
 	// must NOT escalate the segment load timeout.
-	moveReduceTimeout, err := NewSegmentTask(context.Background(), base, WrapIDSource(1), replica.GetCollectionID(),
-		replica, 0,
+	moveReduceTimeout, err := NewSegmentTask(context.Background(), base, WrapIDSource(1), replicaA.GetCollectionID(),
+		replicaA, 0,
 		NewSegmentAction(7, ActionTypeGrow, "ch-1", segID),
 		NewSegmentAction(8, ActionTypeReduce, "ch-1", segID),
 	)
@@ -213,28 +271,36 @@ func TestSchedulerSegmentTimeoutLadderAndMoveActions(t *testing.T) {
 	moveReduceTimeout.Fail(status.Error(codes.DeadlineExceeded, "reduce timed out"))
 	scheduler.remove(moveReduceTimeout)
 
-	tAfterReduce := newGrowTask(7)
+	tAfterReduce := newGrowTask(replicaA, 7)
 	require.NoError(t, scheduler.Add(tAfterReduce))
 	require.Equal(t, base, tAfterReduce.Timeout(), "reduce step timeout must not escalate load timeout")
 
-	// Cancel on step 0 with wrapped gRPC DeadlineExceeded escalates next attempt.
+	// Cancel on step 0 with wrapped gRPC DeadlineExceeded escalates next attempt
+	// on replica A (even on another node) without affecting replica B.
 	tAfterReduce.Cancel(merr.Wrap(status.Error(codes.DeadlineExceeded, "deadline exceeded"), "load segment"))
 	scheduler.remove(tAfterReduce)
 
-	tEscalated := newGrowTask(8)
+	tReplicaBFirst := newGrowTask(replicaB, 9)
+	require.NoError(t, scheduler.Add(tReplicaBFirst))
+	require.Equal(t, base, tReplicaBFirst.Timeout(), "replica A timeout must not escalate replica B")
+	tReplicaBFirst.Fail(status.Error(codes.DeadlineExceeded, "replica B timed out"))
+	scheduler.remove(tReplicaBFirst)
+
+	// Replica A retries on node 8 and gets escalated timeout.
+	tEscalated := newGrowTask(replicaA, 8)
 	require.NoError(t, scheduler.Add(tEscalated))
 	require.Equal(t, retry, tEscalated.Timeout())
 
 	// A task dropped while still Started (e.g., RemoveByNode / Stop) must not clear or corrupt state.
 	scheduler.remove(tEscalated)
-	tStillEscalated := newGrowTask(7)
+	tStillEscalated := newGrowTask(replicaA, 7)
 	require.NoError(t, scheduler.Add(tStillEscalated))
 	require.Equal(t, retry, tStillEscalated.Timeout())
 
 	// Pure reduce task succeeding must NOT clear the load timeout escalation.
 	scheduler.remove(tStillEscalated)
-	reduceOnly, err := NewSegmentTask(context.Background(), base, WrapIDSource(1), replica.GetCollectionID(),
-		replica, 0, NewSegmentAction(7, ActionTypeReduce, "ch-1", segID))
+	reduceOnly, err := NewSegmentTask(context.Background(), base, WrapIDSource(1), replicaA.GetCollectionID(),
+		replicaA, 0, NewSegmentAction(7, ActionTypeReduce, "ch-1", segID))
 	require.NoError(t, err)
 	t.Cleanup(func() { reduceOnly.Cancel(nil) })
 	require.NoError(t, scheduler.Add(reduceOnly))
@@ -242,21 +308,64 @@ func TestSchedulerSegmentTimeoutLadderAndMoveActions(t *testing.T) {
 	reduceOnly.SetStatus(TaskStatusSucceeded)
 	scheduler.remove(reduceOnly)
 
-	tAfterPureReduce := newGrowTask(7)
+	tAfterPureReduce := newGrowTask(replicaA, 7)
 	require.NoError(t, scheduler.Add(tAfterPureReduce))
 	require.Equal(t, retry, tAfterPureReduce.Timeout(), "reduce-only success must not reset load timeout")
 
-	// Reopen/grow success resets the segment load timeout.
+	// Reopen/grow success resets replica A, leaving replica B still escalated.
 	tAfterPureReduce.SetStatus(TaskStatusSucceeded)
 	scheduler.remove(tAfterPureReduce)
 
-	tReset := newGrowTask(7)
-	require.NoError(t, scheduler.Add(tReset))
-	require.Equal(t, base, tReset.Timeout())
-	scheduler.remove(tReset)
+	tResetA := newGrowTask(replicaA, 7)
+	require.NoError(t, scheduler.Add(tResetA))
+	require.Equal(t, base, tResetA.Timeout())
+	scheduler.remove(tResetA)
+
+	tReplicaBRetry := newGrowTask(replicaB, 9)
+	require.NoError(t, scheduler.Add(tReplicaBRetry))
+	require.Equal(t, retry, tReplicaBRetry.Timeout(), "replica A success must not clear replica B escalation")
+	tReplicaBRetry.SetStatus(TaskStatusSucceeded)
+	scheduler.remove(tReplicaBRetry)
+
+	// Escalated segment Move task: Grow step uses retry timeout, Reduce step keeps base timeout,
+	// and a Reduce failure clears the prior escalation because Grow already succeeded.
+	tTimeoutAgain := newGrowTask(replicaA, 7)
+	require.NoError(t, scheduler.Add(tTimeoutAgain))
+	tTimeoutAgain.Fail(status.Error(codes.DeadlineExceeded, "grow timed out"))
+	scheduler.remove(tTimeoutAgain)
+
+	escalatedMove, err := NewSegmentTask(context.Background(), base, WrapIDSource(1), replicaA.GetCollectionID(),
+		replicaA, 0,
+		NewSegmentAction(7, ActionTypeGrow, "ch-1", segID),
+		NewSegmentAction(8, ActionTypeReduce, "ch-1", segID),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { escalatedMove.Cancel(nil) })
+	require.NoError(t, scheduler.Add(escalatedMove))
+	require.Equal(t, retry, escalatedMove.Timeout())
+
+	escalatedMove.ActivateDeadline(0)
+	d0, ok := escalatedMove.Context().Deadline()
+	require.True(t, ok)
+	require.Greater(t, time.Until(d0), base+time.Minute, "grow step should use escalated retry timeout")
+
+	escalatedMove.StepUp()
+	escalatedMove.ActivateDeadline(1)
+	d1, ok := escalatedMove.Context().Deadline()
+	require.True(t, ok)
+	require.LessOrEqual(t, time.Until(d1), base+time.Second, "reduce step must keep base timeout")
+
+	escalatedMove.Cancel(merr.WrapErrServiceUnavailable("reduce canceled"))
+	scheduler.remove(escalatedMove)
+
+	tClearedAfterMove := newGrowTask(replicaA, 7)
+	require.NoError(t, scheduler.Add(tClearedAfterMove))
+	require.Equal(t, base, tClearedAfterMove.Timeout(), "completed grow step must clear escalation even if reduce failed")
+	scheduler.remove(tClearedAfterMove)
 }
 
 func TestSchedulerEscalatesWhenStepContextDeadlineFired(t *testing.T) {
+	initTestFailedLoadCache(t)
 	paramtable.Init()
 	retryKey := paramtable.Get().QueryCoordCfg.ChannelTaskRetryTimeout.Key
 	paramtable.Get().Save(retryKey, "600000")

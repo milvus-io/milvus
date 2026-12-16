@@ -591,9 +591,9 @@ queryCoord:
   autoBalanceInterval: 3000 # the interval for triggerauto balance
   checkIndexInterval: 10000
   channelTaskTimeout: 120000 # 2 minutes
-  channelTaskRetryTimeout: 600000 # 10 minutes, timeout for retrying a channel watch after DeadlineExceeded (0 disables escalation)
+  channelTaskRetryTimeout: 600000 # 10 minutes, timeout for retrying a channel watch after DeadlineExceeded (0 disables escalation; for initial Load, ensure loadTimeoutSeconds covers base + retry if needed)
   segmentTaskTimeout: 300000 # 5 minutes
-  segmentTaskRetryTimeout: 600000 # 10 minutes, timeout for retrying a segment load after DeadlineExceeded (0 disables escalation)
+  segmentTaskRetryTimeout: 600000 # 10 minutes, timeout for retrying a segment load after DeadlineExceeded (0 disables escalation; for initial Load, ensure loadTimeoutSeconds covers base + retry if needed)
   distPullInterval: 500
   dispatchInterval: 500
   heartbeatAvailableInterval: 10000 # 10s, Only QueryNodes which fetched heartbeats within the duration are available

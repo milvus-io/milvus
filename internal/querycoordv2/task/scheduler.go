@@ -1372,7 +1372,7 @@ func (scheduler *taskScheduler) recordSegmentTaskError(task *SegmentTask) {
 		mlog.Int64("replicaID", task.ReplicaID()),
 		mlog.Int64("segmentID", task.SegmentID()),
 		mlog.String("status", task.Status()),
-		mlog.Err(task.err),
+		mlog.Err(task.Err()),
 	)
 	meta.GlobalFailedLoadCache.Put(task.collectionID, task.Err())
 }
