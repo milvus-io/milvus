@@ -78,8 +78,9 @@ type Inspector struct {
 	LookupRestoreJob func(context.Context, int64) *datapb.CopySegmentJob
 	queueTasks       *CompactionQueue
 
-	executingGuard lock.RWMutex
-	executingTasks map[int64]ctask.CompactionTask // planID -> task
+	executingGuard          lock.RWMutex
+	executingTasks          map[int64]ctask.CompactionTask // planID -> task
+	executingTasksByChannel map[string]map[int64]struct{}  // channel -> set of planIDs
 
 	cleaningGuard lock.RWMutex
 	cleaningTasks map[int64]ctask.CompactionTask // planID -> task
@@ -181,22 +182,23 @@ func NewCompactionInspector(mt meta.CompactionMeta,
 ) *Inspector {
 	capacity := paramtable.Get().DataCoordCfg.CompactionTaskQueueCapacity.GetAsInt()
 	return &Inspector{
-		queueTasks:            NewCompactionQueue(capacity, getPrioritizer()),
-		meta:                  mt,
-		compactionTaskMeta:    compactionTaskMeta,
-		indexMeta:             indexMeta,
-		analyzeMeta:           analyzeMeta,
-		partitionStatsMeta:    partitionStatsMeta,
-		compactionTargetMeta:  compactionTargetMeta,
-		partitionStatsCleaner: partitionStatsCleaner,
-		allocator:             allocator,
-		stopCh:                make(chan struct{}),
-		executingTasks:        make(map[int64]ctask.CompactionTask),
-		cleaningTasks:         make(map[int64]ctask.CompactionTask),
-		handler:               handler,
-		scheduler:             scheduler,
-		analyzeScheduler:      analyzeScheduler,
-		ievm:                  ievm,
+		queueTasks:              NewCompactionQueue(capacity, getPrioritizer()),
+		meta:                    mt,
+		compactionTaskMeta:      compactionTaskMeta,
+		indexMeta:               indexMeta,
+		analyzeMeta:             analyzeMeta,
+		partitionStatsMeta:      partitionStatsMeta,
+		compactionTargetMeta:    compactionTargetMeta,
+		partitionStatsCleaner:   partitionStatsCleaner,
+		allocator:               allocator,
+		stopCh:                  make(chan struct{}),
+		executingTasks:          make(map[int64]ctask.CompactionTask),
+		executingTasksByChannel: make(map[string]map[int64]struct{}),
+		cleaningTasks:           make(map[int64]ctask.CompactionTask),
+		handler:                 handler,
+		scheduler:               scheduler,
+		analyzeScheduler:        analyzeScheduler,
+		ievm:                    ievm,
 	}
 }
 
@@ -313,7 +315,7 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 		}
 
 		c.executingGuard.Lock()
-		c.executingTasks[t.GetTaskProto().GetPlanID()] = t
+		c.addExecutingTaskLocked(t)
 		c.scheduler.Enqueue(t)
 		mlog.Info(context.TODO(), "compaction task enqueued",
 			mlog.Int64("planID", t.GetTaskProto().GetPlanID()),
@@ -465,36 +467,130 @@ func (c *Inspector) Stop() {
 	c.stopWg.Wait()
 }
 
-func (c *Inspector) RemoveTasksByChannel(channel string) {
-	mlog.Info(context.TODO(), "removing tasks by channel", mlog.String("channel", channel))
-	c.queueTasks.RemoveAll(func(task ctask.CompactionTask) bool {
-		if task.GetTaskProto().GetChannel() == channel {
-			mlog.Info(context.TODO(), "Compaction inspector removing tasks by channel",
-				mlog.String("channel", channel),
-				mlog.Int64("planID", task.GetTaskProto().GetPlanID()),
-				mlog.Int64("node", task.GetTaskProto().GetNodeID()),
-			)
-			metrics.DataCoordCompactionTaskNum.WithLabelValues(fmt.Sprintf("%d", task.GetTaskProto().GetNodeID()), task.GetTaskProto().GetType().String(), metrics.Pending).Dec()
-			return true
+func (c *Inspector) rebuildExecutingTasksByChannelLocked() {
+	c.executingTasksByChannel = make(map[string]map[int64]struct{})
+	for planID, t := range c.executingTasks {
+		ch := t.GetTaskProto().GetChannel()
+		ids, ok := c.executingTasksByChannel[ch]
+		if !ok {
+			ids = make(map[int64]struct{})
+			c.executingTasksByChannel[ch] = ids
 		}
-		return false
-	})
+		ids[planID] = struct{}{}
+	}
+}
 
-	c.executingGuard.Lock()
-	for id, task := range c.executingTasks {
-		mlog.Info(context.TODO(), "Compaction inspector removing tasks by channel",
-			mlog.String("channel", channel), mlog.Int64("planID", id), mlog.Any("task_channel", task.GetTaskProto().GetChannel()))
-		if task.GetTaskProto().GetChannel() == channel {
-			mlog.Info(context.TODO(), "Compaction inspector removing tasks by channel",
-				mlog.String("channel", channel),
-				mlog.Int64("planID", task.GetTaskProto().GetPlanID()),
-				mlog.Int64("node", task.GetTaskProto().GetNodeID()),
-			)
-			delete(c.executingTasks, id)
-			metrics.DataCoordCompactionTaskNum.WithLabelValues(fmt.Sprintf("%d", task.GetTaskProto().GetNodeID()), task.GetTaskProto().GetType().String(), metrics.Executing).Dec()
+func (c *Inspector) addExecutingTaskLocked(t ctask.CompactionTask) {
+	planID := t.GetTaskProto().GetPlanID()
+	ch := t.GetTaskProto().GetChannel()
+	if c.executingTasks == nil {
+		c.executingTasks = make(map[int64]ctask.CompactionTask)
+	}
+	if c.executingTasksByChannel == nil {
+		c.rebuildExecutingTasksByChannelLocked()
+	}
+	if old, exists := c.executingTasks[planID]; exists {
+		oldCh := old.GetTaskProto().GetChannel()
+		if oldCh != ch {
+			if ids, ok := c.executingTasksByChannel[oldCh]; ok {
+				delete(ids, planID)
+				if len(ids) == 0 {
+					delete(c.executingTasksByChannel, oldCh)
+				}
+			}
 		}
 	}
-	c.executingGuard.Unlock()
+	c.executingTasks[planID] = t
+	ids, ok := c.executingTasksByChannel[ch]
+	if !ok {
+		ids = make(map[int64]struct{})
+		c.executingTasksByChannel[ch] = ids
+	}
+	ids[planID] = struct{}{}
+}
+
+func (c *Inspector) removeExecutingTaskLocked(planID int64) (ctask.CompactionTask, bool) {
+	t, exists := c.executingTasks[planID]
+	if !exists {
+		return nil, false
+	}
+	delete(c.executingTasks, planID)
+	ch := t.GetTaskProto().GetChannel()
+	if ids, ok := c.executingTasksByChannel[ch]; ok {
+		delete(ids, planID)
+		if len(ids) == 0 {
+			delete(c.executingTasksByChannel, ch)
+		}
+	}
+	return t, true
+}
+
+func (c *Inspector) removeExecutingTasksByChannelLocked(channel string) []ctask.CompactionTask {
+	if c.executingTasksByChannel == nil {
+		if len(c.executingTasks) == 0 {
+			return nil
+		}
+		c.rebuildExecutingTasksByChannelLocked()
+	}
+	ids, ok := c.executingTasksByChannel[channel]
+	if !ok || len(ids) == 0 {
+		return nil
+	}
+	delete(c.executingTasksByChannel, channel)
+	removed := make([]ctask.CompactionTask, 0, len(ids))
+	for planID := range ids {
+		if t, exists := c.executingTasks[planID]; exists {
+			delete(c.executingTasks, planID)
+			removed = append(removed, t)
+		}
+	}
+	return removed
+}
+
+func (c *Inspector) RemoveTasksByChannel(channel string) {
+	var removedQueued []ctask.CompactionTask
+	if c.queueTasks != nil {
+		removedQueued = c.queueTasks.removeByChannel(channel)
+		for _, t := range removedQueued {
+			metrics.DataCoordCompactionTaskNum.WithLabelValues(
+				fmt.Sprintf("%d", t.GetTaskProto().GetNodeID()),
+				t.GetTaskProto().GetType().String(),
+				metrics.Pending,
+			).Dec()
+		}
+	}
+
+	var removedExecuting []ctask.CompactionTask
+	c.executingGuard.RLock()
+	needWriteLock := (c.executingTasksByChannel == nil && len(c.executingTasks) > 0) ||
+		len(c.executingTasksByChannel[channel]) > 0
+	c.executingGuard.RUnlock()
+	if needWriteLock {
+		c.executingGuard.Lock()
+		removedExecuting = c.removeExecutingTasksByChannelLocked(channel)
+		c.executingGuard.Unlock()
+	}
+
+	// Cancel detached executing tasks in globalTaskScheduler outside executingGuard
+	// so any wait on a single task's in-flight callback never blocks Inspector locks.
+	for _, t := range removedExecuting {
+		if c.scheduler != nil {
+			c.scheduler.RemoveTask(t.GetTaskProto().GetPlanID())
+		}
+		metrics.DataCoordCompactionTaskNum.WithLabelValues(
+			fmt.Sprintf("%d", t.GetTaskProto().GetNodeID()),
+			t.GetTaskProto().GetType().String(),
+			metrics.Executing,
+		).Dec()
+	}
+
+	if len(removedQueued) > 0 || len(removedExecuting) > 0 {
+		mlog.Info(context.TODO(), "compaction inspector removed tasks by channel",
+			mlog.FieldVChannel(channel),
+			mlog.Int("queuedRemoved", len(removedQueued)),
+			mlog.Int("executingRemoved", len(removedExecuting)),
+		)
+	}
 }
 
 func (c *Inspector) submitTask(t ctask.CompactionTask) error {
@@ -508,7 +604,7 @@ func (c *Inspector) submitTask(t ctask.CompactionTask) error {
 // restoreTask used to restore Task from etcd
 func (c *Inspector) restoreTask(t ctask.CompactionTask) {
 	c.executingGuard.Lock()
-	c.executingTasks[t.GetTaskProto().GetPlanID()] = t
+	c.addExecutingTaskLocked(t)
 	c.scheduler.Enqueue(t)
 	c.executingGuard.Unlock()
 	metrics.DataCoordCompactionTaskNum.WithLabelValues(fmt.Sprintf("%d", t.GetTaskProto().GetNodeID()), t.GetTaskProto().GetType().String(), metrics.Executing).Inc()
@@ -689,7 +785,9 @@ func (c *Inspector) checkCompaction() error {
 	// delete all finished
 	c.executingGuard.Lock()
 	for _, t := range finishedTasks {
-		delete(c.executingTasks, t.GetTaskProto().GetPlanID())
+		if _, ok := c.removeExecutingTaskLocked(t.GetTaskProto().GetPlanID()); !ok {
+			continue
+		}
 		mlog.Info(context.TODO(), "compaction task finished",
 			mlog.Int64("planID", t.GetTaskProto().GetPlanID()),
 			mlog.String("type", t.GetTaskProto().GetType().String()),
