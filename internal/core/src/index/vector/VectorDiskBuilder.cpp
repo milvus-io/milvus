@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include "index/vector/VectorDiskBuilder.h"
+#include "index/vector/ClusterData.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -371,6 +372,11 @@ VectorDiskBuilder<T>::Build(const PreparedVectorBuildFiles<T>& input) && {
         }
 
         auto validity = ReadValidity(input.validity_path.value_or(""));
+        ValidateClusterData<T>(
+            input.cluster_data,
+            raw.rows,
+            validity.present && validity.valid_count != validity.total_count,
+            input.embedding_offsets_path.has_value());
 
         const bool all_null = validity.present && validity.total_count > 0 &&
                               validity.valid_count == 0;
@@ -472,6 +478,12 @@ VectorDiskBuilder<T>::Build(const PreparedVectorBuildFiles<T>& input) && {
             auto dataset = input.tensor ? knowhere::GenDataSet(
                                               raw.rows, raw.dim, input.tensor)
                                         : knowhere::DataSetPtr{};
+            if (input.cluster_data && !embedding_list) {
+                if (!dataset) {
+                    dataset = knowhere::GenDataSet(raw.rows, raw.dim, nullptr);
+                }
+                dataset->SetClusterData(*input.cluster_data);
+            }
             if (validity.present) {
                 // Pass the original row/list validity to Knowhere, which builds
                 // its own ID mapping. Keep any resident vector tensor.

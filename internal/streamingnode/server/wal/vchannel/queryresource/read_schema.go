@@ -3,6 +3,7 @@ package queryresource
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -10,12 +11,17 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
+	"github.com/milvus-io/milvus/internal/util/clusterquery"
 	"github.com/milvus-io/milvus/internal/util/function"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/optimizer"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 // Read bindings are process-local and isolate index metadata by load version.
@@ -123,6 +129,7 @@ func (b *readSchemaBinding) Release() {
 type readSchema struct {
 	mu          sync.Mutex
 	collection  *segcore.CCollection
+	indexInfos  []*indexpb.IndexInfo
 	functionKey string
 	refs        int // pool base reference plus native execution handles
 	owners      int // View guards, protected by pool.mu
@@ -138,7 +145,9 @@ func (p *readSchemaPool) acquire(ctx context.Context, view walview.VChannelWALVi
 		return schema, nil
 	}
 	req := &segcore.CreateCCollectionRequest{CollectionID: view.CollectionID, Schema: view.Schema, ShareSchema: true}
+	var physicalIndexes []*indexpb.IndexInfo
 	if len(view.IndexInfos) > 0 {
+		physicalIndexes = segcore.PhysicalIndexInfos(view.IndexInfos, view.Schema)
 		index := segcore.ComposeCollectionIndexMeta(ctx, view.IndexInfos, view.Schema)
 		if len(index.GetIndexMetas()) > 0 && index.GetMaxIndexRowCount() > 0 {
 			req.IndexMeta = index
@@ -148,7 +157,14 @@ func (p *readSchemaPool) acquire(ctx context.Context, view walview.VChannelWALVi
 	if err != nil {
 		return nil, err
 	}
-	schema := &readSchema{collection: collection, refs: 1, owners: 1, key: key, functionKey: fmt.Sprintf("query-read/%d/%d/%d", key.collectionID, key.schemaVersion, readSchemaGeneration.Add(1))}
+	schema := &readSchema{
+		collection:  collection,
+		indexInfos:  physicalIndexes,
+		refs:        1,
+		owners:      1,
+		key:         key,
+		functionKey: fmt.Sprintf("query-read/%d/%d/%d", key.collectionID, key.schemaVersion, readSchemaGeneration.Add(1)),
+	}
 	if err := function.GetManager().Alloc(view.CollectionID, schema.functionKey, view.Schema); err != nil {
 		collection.Release()
 		return nil, err
@@ -197,6 +213,7 @@ func (v *viewResources) readRuntime() (*ReadRuntime, bool) {
 	}
 	var schema *readSchema
 	var idf idfOracle
+	var clusterView *clusterquery.PinnedClusterView
 	for _, resource := range v.modules {
 		if binding, ok := resource.(*readSchemaBinding); ok {
 			schema = binding.schema
@@ -204,11 +221,20 @@ func (v *viewResources) readRuntime() (*ReadRuntime, bool) {
 		if oracle, ok := resource.(idfOracle); ok {
 			idf = oracle
 		}
+		if cb, ok := resource.(*clusterViewBinding); ok {
+			clusterView = cb.pinnedView()
+		}
 	}
 	if schema == nil {
 		return nil, false
 	}
-	return &ReadRuntime{QueryRuntime: v.runtime, schema: schema, resources: v, idf: idf}, true
+	return &ReadRuntime{
+		QueryRuntime: v.runtime,
+		schema:       schema,
+		resources:    v,
+		idf:          idf,
+		clusterView:  clusterView,
+	}, true
 }
 
 // ReadRuntime binds query planning and handles to one immutable read schema.
@@ -216,9 +242,10 @@ func (v *viewResources) readRuntime() (*ReadRuntime, bool) {
 type ReadRuntime struct {
 	partitionStats map[int64]*storage.PartitionStatsSnapshot
 	*QueryRuntime
-	schema    *readSchema
-	resources *viewResources
-	idf       idfOracle
+	schema      *readSchema
+	resources   *viewResources
+	idf         idfOracle
+	clusterView *clusterquery.PinnedClusterView
 }
 
 func (r *ReadRuntime) AcquireGrowingSegmentHandles(ctx context.Context, version qviews.DataVersion, partitions []int64) ([]snview.GrowingSegmentHandle, error) {
@@ -291,7 +318,130 @@ func (h *readSchemaHandle) dropRef() {
 }
 
 func (r *ReadRuntime) GlobalOptimizer() optimizer.GlobalOptimizer {
-	return globalOptimizer{resources: r.resources, schema: r.Schema(), partitionStats: r.partitionStats, idf: r.idf, functionRunnerKey: r.schema.functionKey}
+	return globalOptimizer{
+		resources:         r.resources,
+		schema:            r.Schema(),
+		readSchema:        r.schema,
+		indexInfos:        r.schema.indexInfos,
+		partitionStats:    r.partitionStats,
+		clusterView:       r.clusterView,
+		idf:               r.idf,
+		functionRunnerKey: r.schema.functionKey,
+	}
+}
+
+func resolveSingleFieldIndexType(indexes []*indexpb.IndexInfo, fieldID int64) string {
+	if fieldID <= 0 || len(indexes) == 0 {
+		return ""
+	}
+	resolved := ""
+	for _, index := range indexes {
+		if index == nil || index.GetFieldID() != fieldID {
+			continue
+		}
+		idxType := strings.TrimSpace(common.GetIndexType(index.GetIndexParams()))
+		if idxType == "" {
+			idxType = strings.TrimSpace(common.GetIndexType(index.GetTypeParams()))
+		}
+		if idxType == "" {
+			return ""
+		}
+		if resolved != "" && !strings.EqualFold(resolved, idxType) {
+			return ""
+		}
+		resolved = idxType
+	}
+	return resolved
+}
+
+func (s *readSchema) fieldIndexType(fieldID int64) string {
+	if s == nil || fieldID <= 0 {
+		return ""
+	}
+	if len(s.indexInfos) > 0 {
+		return resolveSingleFieldIndexType(s.indexInfos, fieldID)
+	}
+	if s.collection == nil || s.collection.IndexMeta() == nil {
+		return ""
+	}
+	resolved := ""
+	for _, index := range s.collection.IndexMeta().GetIndexMetas() {
+		if index == nil || index.GetFieldID() != fieldID {
+			continue
+		}
+		idxType := strings.TrimSpace(common.GetIndexType(index.GetIndexParams()))
+		if idxType == "" {
+			idxType = strings.TrimSpace(common.GetIndexType(index.GetTypeParams()))
+		}
+		if idxType == "" {
+			return ""
+		}
+		if resolved != "" && !strings.EqualFold(resolved, idxType) {
+			return ""
+		}
+		resolved = idxType
+	}
+	return resolved
+}
+
+func (r *ReadRuntime) supportsVectorClusterRouting(fieldID int64) bool {
+	if r == nil || r.schema == nil {
+		return false
+	}
+	foundSupported := false
+	if len(r.schema.indexInfos) > 0 {
+		for _, index := range r.schema.indexInfos {
+			if index == nil || index.GetFieldID() != fieldID {
+				continue
+			}
+			idxType := strings.TrimSpace(common.GetIndexType(index.GetIndexParams()))
+			if idxType == "" {
+				idxType = strings.TrimSpace(common.GetIndexType(index.GetTypeParams()))
+			}
+			if !clusterquery.IsClusterSupportedVectorIndexType(idxType) {
+				return false
+			}
+			foundSupported = true
+		}
+		return foundSupported
+	}
+	if r.schema.collection == nil || r.schema.collection.IndexMeta() == nil {
+		return false
+	}
+	for _, index := range r.schema.collection.IndexMeta().GetIndexMetas() {
+		if index == nil || index.GetFieldID() != fieldID {
+			continue
+		}
+		idxType := strings.TrimSpace(common.GetIndexType(index.GetIndexParams()))
+		if idxType == "" {
+			idxType = strings.TrimSpace(common.GetIndexType(index.GetTypeParams()))
+		}
+		if !clusterquery.IsClusterSupportedVectorIndexType(idxType) {
+			return false
+		}
+		foundSupported = true
+	}
+	return foundSupported
+}
+
+// RouteClusterSearch executes lock-free in-memory Phase-1 Vector Cluster Index routing on the Up ReadRuntime.
+// Returns true if any QueryWorkNode SegmentSelection was pruned because all segments on that node were PRUNED_EMPTY.
+func (r *ReadRuntime) RouteClusterSearch(ctx context.Context, plan *viewpb.QueryPlan, view *viewpb.QueryViewOfShard) bool {
+	if r == nil || r.clusterView == nil || plan == nil || plan.GetLegacySearchRequest() == nil {
+		return false
+	}
+	if !r.supportsVectorClusterRouting(plan.GetLegacySearchRequest().GetFieldId()) {
+		return false
+	}
+	routed, fallback, pruned := clusterquery.RoutePinnedView(ctx, plan, view, r.clusterView)
+	nodeID := paramtable.GetStringNodeID()
+	if routed > 0 {
+		metrics.StreamingNodeClusterHeadScopes.WithLabelValues(nodeID, "routed").Add(float64(routed))
+	}
+	if fallback > 0 {
+		metrics.StreamingNodeClusterHeadScopes.WithLabelValues(nodeID, "fallback").Add(float64(fallback))
+	}
+	return pruned
 }
 
 func (r *ReadRuntime) Schema() *schemapb.CollectionSchema { return r.schema.collection.Schema() }

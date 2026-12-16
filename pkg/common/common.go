@@ -186,6 +186,11 @@ const (
 	// SegmentBm25LogPath storage path const for bm25 statistic
 	SegmentBm25LogPath = `bm25_stats`
 
+	// Cluster Index storage path roots
+	SegmentClusterStatsLogPath = `cluster_stats`
+	ClusterStatsSnapshotPath   = `cluster_snapshot`
+	ClusterDeltaPath           = `cluster_delta`
+
 	// PartitionStatsPath storage path const for partition stats files
 	PartitionStatsPath = `part_stats`
 
@@ -283,6 +288,9 @@ var InternalStorageRootSegments = []string{
 	SegmentIndexV0Path,
 	SegmentIndexV1Path,
 	SegmentBm25LogPath,
+	SegmentClusterStatsLogPath,
+	ClusterStatsSnapshotPath,
+	ClusterDeltaPath,
 	PartitionStatsPath,
 	AnalyzeStatsPath,
 	TextIndexPath,

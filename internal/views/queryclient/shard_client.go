@@ -27,6 +27,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
@@ -220,14 +221,16 @@ func (s *shardViewQueryClient) Search(ctx context.Context, req *ShardSearchReque
 			return s.prepareTwoStageSearch(ctx, response, shardID, req.TotalChannelNum, &stage)
 		},
 		dispatchNode: func(ctx context.Context, node qviews.WorkNode, plan *viewpb.QueryPlan, shardID qviews.ShardID) error {
+			selection := qviews.WorkNodeSelection(plan, node)
 			resp, err := s.queryServiceClient.SearchOnView(ctx, node, &viewpb.SearchOnViewRequest{
-				ExecutionOptions: stage.options,
-				LegacyReq:        legacySearchRequestForNode(plan, node),
-				SegmentSelection: qviews.WorkNodeSelection(plan, node).GetSegmentSelection(),
-				SubSelections:    qviews.WorkNodeSelection(plan, node).GetSubSelections(),
-				ShardId:          shardID.IntoProto(),
-				Version:          plan.Version,
-				Mvcc:             plan.GetMvcc(),
+				ExecutionOptions:   stage.options,
+				LegacyReq:          legacySearchRequestForNode(plan, node),
+				SegmentSelection:   selection.GetSegmentSelection(),
+				SubSelections:      selection.GetSubSelections(),
+				VectorClusterHints: selection.GetVectorClusterHints(),
+				ShardId:            shardID.IntoProto(),
+				Version:            plan.Version,
+				Mvcc:               plan.GetMvcc(),
 			})
 			if err != nil {
 				return err
@@ -352,9 +355,14 @@ func (s *shardViewQueryClient) SearchStreams(
 					}
 					workerRequest := proto.Clone(plannedRequest).(*internalpb.SearchRequest)
 					workerRequest.MvccTimestamp = legacyMVCCForNode(plan.GetMvcc(), node)
+					var hints map[int64]*clusteringpb.VectorSegmentSearchHints
+					if !req.Req.GetIsAdvanced() {
+						hints = selection.GetVectorClusterHints()
+					}
 					stream, err := s.queryServiceClient.SearchOnViewStream(workerContexts[index], node, &viewpb.SearchOnViewRequest{
 						LegacyReq: workerRequest, SegmentSelection: segmentSelection, ShardId: shardID.IntoProto(),
 						Version: plan.Version, Mvcc: plan.GetMvcc(), StreamChunkBytes: int64(chunkBytes), ExecutionOptions: stage.options,
+						VectorClusterHints: hints,
 					})
 					if err != nil {
 						return err

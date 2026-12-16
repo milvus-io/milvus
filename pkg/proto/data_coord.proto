@@ -5,6 +5,7 @@ package milvus.proto.data;
 option go_package = "github.com/milvus-io/milvus/pkg/v3/proto/datapb";
 
 import "common.proto";
+import "clustering.proto";
 import "internal.proto";
 import "milvus.proto";
 import "schema.proto";
@@ -512,6 +513,11 @@ message SegmentInfo {
   // Persisted atomically with manifest_path so crash recovery recognizes an applied
   // refresh patch even if a subsequent index or stats commit advances manifest_path.
   int64 last_external_refresh_job_id = 45;
+  // One physical cluster owner per segment. Group zero denotes an ordinary segment.
+  int64 cluster_group_id = 46;
+  // Vector-only per-segment MCLV row-to-cluster logs (empty for Scalar Cluster Index).
+  repeated FieldBinlog vector_cluster_logs = 47;
+  int64 cluster_snapshot_version = 48;
 }
 
 // Completed index inventory. File ownership remains in the pinned manifest.
@@ -840,6 +846,8 @@ enum CompactionType {
   BumpSchemaVersionCompaction = 12;
   // Coordinator restore task; workers execute the ordinary L0 delete plan.
   RestoreLevel0DeleteCompaction = 13;
+  // Single-stage incremental cluster shuffle & degraded-group defragmentation (segment_ids only).
+  ClusterShuffleCompaction = 14;
 }
 
 message CompactionStateRequest {
@@ -899,6 +907,11 @@ message CompactionSegmentBinlogs {
   // plan-level directive CompactionPlan.pk_index_type (the input itself
   // carries no index meta; DataCoord reads the strategy from segment index
   // meta and issues one directive per plan).
+  // One physical cluster owner per segment. Group zero denotes an ordinary segment.
+  int64 cluster_group_id = 45;
+  // Vector-only per-segment MCLV row-to-cluster logs (empty for Scalar Cluster Index).
+  repeated FieldBinlog vector_cluster_logs = 46;
+  int64 cluster_snapshot_version = 47;
 }
 
 message CompactionPlan {
@@ -942,6 +955,10 @@ message CompactionPlan {
   // The requesting DataCoord can commit schema-bump manifest deltas. Absent
   // or false preserves the legacy worker-produced complete manifest response.
   bool enable_manifest_delta = 32;
+  clustering.ClusterSnapshotRef route_snapshot = 33;
+  string vector_cluster_metric_type = 34;
+  int64 special_cluster_group_id = 35;
+  bool use_two_tier_shuffle = 36;
 }
 
 // ManifestColumnGroupFile is one loon/parquet file belonging to a column
@@ -1031,6 +1048,11 @@ message CompactionSegment {
   SegmentManifestDelta manifest_delta = 17;
   // All fields materialized in place. Clear the old size for each ID without a new entry.
   repeated int64 field_logical_size_update_ids = 18;
+  // One physical cluster owner per segment. Group zero denotes an ordinary segment.
+  int64 cluster_group_id = 45;
+  // Vector-only per-segment MCLV row-to-cluster logs (empty for Scalar Cluster Index).
+  repeated FieldBinlog vector_cluster_logs = 46;
+  int64 cluster_snapshot_version = 47;
 }
 
 message CompactionPlanResult {
@@ -1043,6 +1065,10 @@ message CompactionPlanResult {
   // classifies the original error (merr.Status), so DataCoord can persist the
   // code/reason and decide retryability instead of seeing a bare `failed`.
   common.Status fail_status = 6;
+  int64 cluster_delta_log_id = 7;
+  map<int64, int64> group_row_deltas = 8;
+  map<int64, int64> null_row_deltas = 9;
+  int64 changed_rows = 10;
 }
 
 message CompactionStateResponse {
@@ -1959,6 +1985,9 @@ message CompactionTask{
   // Preserve the task outcome after state advances to cleaned. Older cleaned
   // tasks leave this as unknown and are treated as successfully completed.
   CompactionTaskState terminal_state = 31;
+  clustering.ClusterSnapshotRef route_snapshot = 32;
+  repeated int64 target_cluster_group_ids = 33;
+  string vector_cluster_metric_type = 34;
 }
 
 message PartitionStatsInfo {
@@ -2520,6 +2549,8 @@ message GetStreamingNodeQueryViewResourcesResponse {
   string vchannel = 3;
   view.DataVersion data_version = 4;
   repeated StreamingNodeBM25Resource bm25_resources = 5;
+  repeated StreamingNodeClusterResource cluster_resources = 6;
+  repeated clustering.ClusterSnapshotRef cluster_stats = 7;
 }
 
 message StreamingNodeBM25Resource {
@@ -2528,6 +2559,17 @@ message StreamingNodeBM25Resource {
   repeated FieldBinlog bm25_binlogs = 3;
   int64 storage_version = 4;
   string manifest_path = 5;
+}
+
+message StreamingNodeClusterResource {
+  int64 segment_id = 1;
+  int64 partition_id = 2;
+  int64 cluster_group_id = 3;
+  int64 cluster_snapshot_version = 4;
+  int64 num_rows = 5;
+  int64 mclv_log_id = 6;
+  int64 mclv_file_size = 7;
+  string manifest_path = 8;
 }
 
 // SnapshotSummary contains list metadata without loading snapshot files.

@@ -19,12 +19,17 @@ package datacoord
 import (
 	"context"
 	"fmt"
+	"net/url"
+	"strconv"
+	"strings"
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/segmentutil"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -246,6 +251,11 @@ func marshalSegmentInfo(segment *datapb.SegmentInfo) (string, error) {
 	// Keep etcd metadata compact and format-stable. Runtime paths are rebuilt after loading.
 	metautil.ExtractTextLogFilenames(segment.GetTextStatsLogs())
 	metautil.ExtractJSONKeyStatsRelativePaths(segment.GetJsonKeyStats())
+	if isV3Segment(segment) {
+		segment.VectorClusterLogs = nil
+	} else if err := binlog.CompressFieldBinlogs(segment.VectorClusterLogs); err != nil {
+		return "", err
+	}
 
 	segBytes, err := proto.Marshal(segment)
 	if err != nil {
@@ -430,4 +440,76 @@ func buildDataViewVersionPrefix(collectionID int64) string {
 
 func buildDataViewVersionKey(collectionID, streamingVersion, compactVersion int64) string {
 	return fmt.Sprintf("%s/%d/versions/%d/%d", DataViewPrefix, collectionID, streamingVersion, compactVersion)
+}
+
+func escapeClusterLedgerChannel(channel string) string {
+	ch := url.PathEscape(channel)
+	if ch == "." || ch == ".." {
+		ch = strings.ReplaceAll(ch, ".", "%2E")
+	}
+	return ch
+}
+
+func buildClusterDeltaLedgerKey(scope *clusteringpb.ClusterScope) (string, error) {
+	if scope == nil || scope.GetCollectionId() <= 0 || scope.GetPartitionId() <= 0 || scope.GetChannel() == "" || scope.GetFieldId() <= 0 {
+		return "", merr.WrapErrServiceInternalMsg("datacoord catalog: invalid cluster delta ledger scope %v", scope)
+	}
+	return fmt.Sprintf("%s/%d/%d/%s/%d",
+		ClusterDeltaLedgerPrefix,
+		scope.GetCollectionId(),
+		scope.GetPartitionId(),
+		escapeClusterLedgerChannel(scope.GetChannel()),
+		scope.GetFieldId(),
+	), nil
+}
+
+func buildClusterDeltaLedgerCollectionPrefix(collectionID int64) (string, error) {
+	if collectionID <= 0 {
+		return "", merr.WrapErrServiceInternalMsg("datacoord catalog: invalid collectionID %d for cluster delta ledger prefix", collectionID)
+	}
+	return fmt.Sprintf("%s/%d/", ClusterDeltaLedgerPrefix, collectionID), nil
+}
+
+func buildClusterDeltaLedgerPartitionPrefix(collectionID, partitionID int64) (string, error) {
+	if collectionID <= 0 || partitionID <= 0 {
+		return "", merr.WrapErrServiceInternalMsg("datacoord catalog: invalid collection/partition %d/%d for cluster delta ledger prefix", collectionID, partitionID)
+	}
+	return fmt.Sprintf("%s/%d/%d/", ClusterDeltaLedgerPrefix, collectionID, partitionID), nil
+}
+
+func parseClusterDeltaLedgerKey(metaRootpath, rawKey string) (*clusteringpb.ClusterScope, error) {
+	trimmed := strings.TrimPrefix(rawKey, rootPrefix(metaRootpath))
+	trimmed = strings.TrimPrefix(trimmed, "/")
+	prefix := ClusterDeltaLedgerPrefix + "/"
+	idx := strings.Index(trimmed, prefix)
+	if idx < 0 {
+		return nil, merr.WrapErrDataIntegrityMsg("invalid cluster delta ledger key %q", rawKey)
+	}
+	rest := trimmed[idx+len(prefix):]
+	parts := strings.Split(rest, "/")
+	if len(parts) != 4 {
+		return nil, merr.WrapErrDataIntegrityMsg("invalid cluster delta ledger key %q", rawKey)
+	}
+	collID, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil || collID <= 0 {
+		return nil, merr.WrapErrDataIntegrityMsg("invalid collectionID in cluster delta ledger key %q", rawKey)
+	}
+	partID, err := strconv.ParseInt(parts[1], 10, 64)
+	if err != nil || partID <= 0 {
+		return nil, merr.WrapErrDataIntegrityMsg("invalid partitionID in cluster delta ledger key %q", rawKey)
+	}
+	channel, err := url.PathUnescape(parts[2])
+	if err != nil || channel == "" {
+		return nil, merr.WrapErrDataIntegrityMsg("invalid channel in cluster delta ledger key %q", rawKey)
+	}
+	fieldID, err := strconv.ParseInt(parts[3], 10, 64)
+	if err != nil || fieldID <= 0 {
+		return nil, merr.WrapErrDataIntegrityMsg("invalid fieldID in cluster delta ledger key %q", rawKey)
+	}
+	return &clusteringpb.ClusterScope{
+		CollectionId: collID,
+		PartitionId:  partID,
+		Channel:      channel,
+		FieldId:      fieldID,
+	}, nil
 }

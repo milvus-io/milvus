@@ -160,3 +160,73 @@ func TestSegmentChangeCompactionUsesHeldWriterLocks(t *testing.T) {
 		require.Equal(t, commonpb.SegmentState_Dropped, m.GetSegment(ctx, id).GetState())
 	}
 }
+
+type lockOrderCheckingIndexCatalog struct {
+	SegmentIndexCatalog
+	t          *testing.T
+	m          *Meta
+	segmentIDs []int64
+	calls      int
+}
+
+func (c *lockOrderCheckingIndexCatalog) assertNoLowerLocksHeld(op string) {
+	c.calls++
+	require.True(c.t, c.m.groupMu.TryLock(), "%s must not be called while holding groupMu", op)
+	c.m.groupMu.Unlock()
+	locks := c.m.GetSegmentManifestLocks()
+	for _, id := range c.segmentIDs {
+		require.True(c.t, locks.TryLock(id), "%s must not be called while holding segment manifest lock %d", op, id)
+		locks.Unlock(id)
+	}
+}
+
+func (c *lockOrderCheckingIndexCatalog) HasIndex(collectionID int64) bool {
+	c.assertNoLowerLocksHeld("HasIndex")
+	return true
+}
+
+func (c *lockOrderCheckingIndexCatalog) GetIndexesForCollection(collID UniqueID, indexName string) []*model.Index {
+	c.assertNoLowerLocksHeld("GetIndexesForCollection")
+	return []*model.Index{{CollectionID: collID, FieldID: 101, IndexID: 1}}
+}
+
+func (c *lockOrderCheckingIndexCatalog) GetIndexedSegments(collectionID int64, segmentIDs, fieldIDs []UniqueID) []int64 {
+	c.assertNoLowerLocksHeld("GetIndexedSegments")
+	return append([]int64(nil), segmentIDs...)
+}
+
+func TestPublishGroupNeverCallsIndexCatalogUnderGroupOrManifestLocks(t *testing.T) {
+	ctx := context.Background()
+	parent := flushedTestSegment(1, 10)
+	child := flushedTestSegment(2, 10)
+	child.IsInvisible = true
+	child.IsSorted = true
+	m, _ := newSegmentLockTestMeta(t, parent, child)
+	m.AddCollection(&CollectionInfo{ID: 100, Schema: NewTestSchema()})
+
+	previous := Params.DataCoordCfg.MinSegmentNumRowsToEnableIndex.SwapTempValue("0")
+	defer Params.DataCoordCfg.MinSegmentNumRowsToEnableIndex.SwapTempValue(previous)
+
+	g := &model.SegmentChangeGroup{
+		GroupID:              100,
+		SourceJobID:          100,
+		CollectionID:         100,
+		Source:               model.SegmentChangeSourceMixCompaction,
+		State:                model.SegmentChangeStateReady,
+		NewSegmentIDs:        []int64{2},
+		SupersededSegmentIDs: []int64{1},
+	}
+	require.NoError(t, m.AddSegmentChangeGroup(ctx, g))
+
+	checker := &lockOrderCheckingIndexCatalog{
+		t:          t,
+		m:          m,
+		segmentIDs: []int64{2},
+	}
+	m.IndexCatalog = checker
+
+	require.NoError(t, m.PublishGroup(ctx, g, NewMockAllocator(t)))
+	require.GreaterOrEqual(t, checker.calls, 2, "expected IndexCatalog to be queried before lock acquisition")
+	require.False(t, m.GetSegment(ctx, 2).GetIsInvisible())
+	require.Equal(t, commonpb.SegmentState_Dropped, m.GetSegment(ctx, 1).GetState())
+}

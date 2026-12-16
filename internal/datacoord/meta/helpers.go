@@ -325,6 +325,8 @@ func WrapPluginContext(collectionID int64, properties []*commonpb.KeyValuePair, 
 		msg.PluginContext = append(msg.PluginContext, pluginContext...)
 	case *workerpb.AnalyzeRequest:
 		msg.PluginContext = append(msg.PluginContext, pluginContext...)
+	case *workerpb.ClusterRefreshRequest:
+		msg.PluginContext = append(msg.PluginContext, pluginContext...)
 	case *workerpb.CreateStatsRequest:
 		msg.PluginContext = append(msg.PluginContext, pluginContext...)
 	case *datapb.ImportTaskV3Request:

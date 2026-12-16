@@ -14,8 +14,18 @@ import (
 )
 
 type knowhereConfig struct {
-	Enable     ParamItem  `refreshable:"true"`
-	IndexParam ParamGroup `refreshable:"true"`
+	Enable                       ParamItem  `refreshable:"true"`
+	IndexParam                   ParamGroup `refreshable:"true"`
+	ClusterType                  ParamItem  `refreshable:"true"`
+	ClusterEnableRouting         ParamItem  `refreshable:"true"`
+	ClusterQueryHeadTopK         ParamItem  `refreshable:"true"`
+	ClusterQuerySegmentBudget    ParamItem  `refreshable:"true"`
+	ClusterQuerySegmentMinimalK  ParamItem  `refreshable:"true"`
+	ClusterQuerySearchOnGroupHit ParamItem  `refreshable:"true"`
+	AnalyzeParam                 ParamGroup `refreshable:"true"`
+	CompactionPlanParam          ParamGroup `refreshable:"true"`
+	ClusterIndexType             ParamItem  `refreshable:"true"`
+	ClusterIndexParam            ParamGroup `refreshable:"true"`
 }
 
 const (
@@ -71,6 +81,128 @@ func (p *knowhereConfig) init(base *BaseTable) {
 		Doc:          "When enable this configuration, the index parameters defined following will be automatically populated as index parameters, without requiring user input.",
 	}
 	p.Enable.Init(base.mgr)
+
+	p.ClusterType = ParamItem{
+		Key:          "knowhere.cluster.type",
+		Version:      "3.1.0",
+		DefaultValue: "KMEANS",
+		Export:       true,
+		Doc:          "clustering implementation registered in Knowhere",
+	}
+	p.ClusterType.Init(base.mgr)
+
+	p.ClusterEnableRouting = ParamItem{
+		Key:          "knowhere.cluster.enableRouting",
+		Version:      "3.1.0",
+		DefaultValue: "true",
+		Export:       true,
+		Doc:          "Control whether vector queries use Cluster Index routing and per-segment candidate budget.",
+	}
+	p.ClusterEnableRouting.Init(base.mgr)
+
+	p.ClusterQueryHeadTopK = ParamItem{
+		Key:          "knowhere.cluster.queryHeadTopK",
+		Version:      "3.1.0",
+		DefaultValue: "16",
+		Export:       true,
+		Doc:          "Default number of non-empty centroids probed in HeadIndex.",
+	}
+	p.ClusterQueryHeadTopK.Init(base.mgr)
+
+	p.ClusterQuerySegmentBudget = ParamItem{
+		Key:          "knowhere.cluster.querySegmentBudget",
+		Version:      "3.1.0",
+		DefaultValue: "5.0",
+		Export:       true,
+		Doc:          "Total segment candidate budget multiplier c for budget_k = ceil(c * topK).",
+	}
+	p.ClusterQuerySegmentBudget.Init(base.mgr)
+
+	p.ClusterQuerySegmentMinimalK = ParamItem{
+		Key:          "knowhere.cluster.querySegmentMinimalK",
+		Version:      "3.1.0",
+		DefaultValue: "20",
+		Export:       true,
+		Doc:          "Minimum per-segment search candidate floor minimal_k.",
+	}
+	p.ClusterQuerySegmentMinimalK.Init(base.mgr)
+
+	p.ClusterQuerySearchOnGroupHit = ParamItem{
+		Key:          "knowhere.cluster.querySearchOnGroupHit",
+		Version:      "3.1.0",
+		DefaultValue: "true",
+		Export:       true,
+		Doc:          "Search segments in a hit Group with minimal scope even when the segment lacks the specific probed centroids.",
+	}
+	p.ClusterQuerySearchOnGroupHit.Init(base.mgr)
+
+	p.AnalyzeParam = ParamGroup{
+		KeyPrefix: "knowhere.cluster.analyze.",
+		Version:   "3.1.0",
+		Export:    true,
+		Doc:       "parameters passed through to the Knowhere clustering analyze implementation",
+		GetFunc: func() map[string]string {
+			return p.getClusterSubgroup("cluster.analyze.")
+		},
+	}
+	p.AnalyzeParam.Init(base.mgr)
+
+	p.CompactionPlanParam = ParamGroup{
+		KeyPrefix: "knowhere.cluster.compactionPlan.",
+		Version:   "3.1.0",
+		Export:    true,
+		Doc:       "parameters passed through to the Knowhere clustering compaction plan implementation",
+		GetFunc: func() map[string]string {
+			return p.getClusterSubgroup("cluster.compactionPlan.")
+		},
+	}
+	p.CompactionPlanParam.Init(base.mgr)
+
+	p.ClusterIndexType = ParamItem{
+		Key:          "knowhere.cluster.index.index_type",
+		Version:      "3.1.0",
+		DefaultValue: "HNSW",
+		Export:       true,
+		Doc:          "Index type for the snapshot cluster head index (automatically falls back to FLAT when num_centroids == 1).",
+	}
+	p.ClusterIndexType.Init(base.mgr)
+
+	p.ClusterIndexParam = ParamGroup{
+		KeyPrefix: "knowhere.cluster.index.",
+		Version:   "3.1.0",
+		Export:    true,
+		Doc:       "Snapshot cluster head index parameters",
+		GetFunc: func() map[string]string {
+			return p.getClusterSubgroup("cluster.index.")
+		},
+	}
+	p.ClusterIndexParam.Init(base.mgr)
+}
+
+func (p *knowhereConfig) getClusterSubgroup(subPrefix string) map[string]string {
+	matched := make(map[string]string)
+	for k, v := range p.IndexParam.GetValue() {
+		if len(k) > len(subPrefix) && strings.EqualFold(k[:len(subPrefix)], subPrefix) {
+			matched[k[len(subPrefix):]] = v
+		}
+	}
+	return matched
+}
+
+func (p *knowhereConfig) GetClusterIndexParams() map[string]string {
+	params := p.ClusterIndexParam.GetValue()
+	delete(params, common.MetricTypeKey)
+	delete(params, common.DimKey)
+	params[common.IndexTypeKey] = p.ClusterIndexType.GetValue()
+	return params
+}
+
+func (p *knowhereConfig) GetAnalyzeParams() map[string]string {
+	return p.AnalyzeParam.GetValue()
+}
+
+func (p *knowhereConfig) GetCompactionPlanParams() map[string]string {
+	return p.CompactionPlanParam.GetValue()
 }
 
 func (p *knowhereConfig) getIndexParam(indexType string, stage string) map[string]string {

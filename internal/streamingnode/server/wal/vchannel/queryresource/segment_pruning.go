@@ -14,8 +14,14 @@ import (
 // OptimizePlan makes one global decision per subrequest before grouping work by
 // QN. Statistics and topology belong to the leased View, never a latest lookup.
 func (o globalOptimizer) OptimizePlan(ctx context.Context, plan *viewpb.QueryPlan, view *viewpb.QueryViewOfShard) (*viewpb.GlobalOptimizerExecutionSummary, error) {
-	pruneByStats := paramtable.Get().QueryNodeCfg.EnableSegmentPrune.GetAsBool() && len(o.partitionStats) != 0
-	if !pruneByStats {
+	cfg := &paramtable.Get().QueryNodeCfg
+	hasPartitionStats := cfg.EnableSegmentPrune.GetAsBool() && len(o.partitionStats) != 0
+	isTimeTravel := plan.GetMvcc() != nil && view.GetMeta() != nil &&
+		plan.GetMvcc().GetTransformingTimetick() > 0 &&
+		view.GetMeta().GetTransformStartAfterTimetick() > 0 &&
+		plan.GetMvcc().GetTransformingTimetick() < view.GetMeta().GetTransformStartAfterTimetick()
+	hasClusterSnapshots := !isTimeTravel && cfg.EnableClusterIndexPrune.GetAsBool() && o.clusterView != nil && len(o.clusterView.Partitions) != 0
+	if !hasPartitionStats && !hasClusterSnapshots {
 		return nil, nil
 	}
 	flags := pruning.NoPruningFlags
@@ -52,7 +58,37 @@ func (o globalOptimizer) OptimizePlan(ctx context.Context, plan *viewpb.QueryPla
 				}
 			}
 		}
-		excluded, pruningFlags := pruning.Exclude(ctx, o.schema, o.partitionStats, candidates, search, plan.GetLegacyRetrieveRequest(), paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat())
+		excluded := make(map[int64]struct{})
+		var pruningFlags uint32
+		if hasPartitionStats {
+			var idxType string
+			if search != nil {
+				idxType = o.fieldIndexType(search.GetFieldId())
+			}
+			excluded, pruningFlags = pruning.Exclude(ctx, o.schema, o.partitionStats, candidates, search, plan.GetLegacyRetrieveRequest(), paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat(), idxType)
+		}
+		if hasClusterSnapshots {
+			for partID, ids := range candidates {
+				binding := o.clusterView.Partitions[partID]
+				if binding == nil || binding.Snapshot == nil {
+					continue
+				}
+				prunedGroups := pruning.PruneScalarClusterGroups(o.schema, binding.Snapshot, search, plan.GetLegacyRetrieveRequest())
+				if len(prunedGroups) == 0 {
+					continue
+				}
+				for _, segID := range ids {
+					seg, isClustered := o.clusterView.Segments[segID]
+					if !isClustered || seg.Group <= 0 {
+						continue
+					}
+					if prunedGroups[seg.Group] {
+						excluded[segID] = struct{}{}
+						pruningFlags |= 1 << viewpb.GlobalOptimizerExecutionSummary_PrunedByScalarFiltering
+					}
+				}
+			}
+		}
 		for _, ids := range candidates {
 			for _, id := range ids {
 				if _, removed := excluded[id]; !removed {

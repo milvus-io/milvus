@@ -634,7 +634,14 @@ func (suite *AnalyzeTaskSuite) TestMaxConnectionsReachesAnalyze() {
 			TalonMaxIdlePerAddr:         32,
 			TalonEnableForExternalTable: true,
 		},
+		MetricType:  "L2",
+		NumClusters: 1,
+		Field:       &schemapb.FieldSchema{FieldID: suite.fieldID, DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: "dim", Value: "128"}}},
+		SegmentStats: map[int64]*indexpb.SegmentStats{
+			4: {ID: 4, NumRows: 1, ManifestPath: "manifest"},
+		},
 	}
+
 	for _, tc := range []struct {
 		name        string
 		localStages string

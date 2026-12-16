@@ -87,7 +87,9 @@ set(MILVUS_TEST_FILES
         test_storage_error_code.cpp
         test_loon_ffi_error_passthrough.cpp
         test_cabi_exception_containment.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/query/ClusterQueryBatchTest.cpp
         )
+list(REMOVE_DUPLICATES MILVUS_TEST_FILES)
 
 set(INDEX_TEST_FILES
         ${CMAKE_HOME_DIRECTORY}/src/grep/SegmentGrepTest.cpp
@@ -98,6 +100,7 @@ set(INDEX_TEST_FILES
         ${CMAKE_HOME_DIRECTORY}/src/segcore/indexing/TextMatchIndexLoaderTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/LegacyIndexLoadTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/indexbuilder/BuildInputMaterializerTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/indexbuilder/ClusterStatsInputTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/indexbuilder/MaterializerArrayTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/LoadResourceTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/PackedIndexLoadTest.cpp

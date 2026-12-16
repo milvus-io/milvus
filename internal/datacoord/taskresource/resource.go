@@ -256,6 +256,61 @@ func Analyze(rawDataSize int64) taskcommon.Resource {
 	}
 }
 
+// ClusterStatsInit prices Cluster Index V=1 initialization at the sampled fraction
+// (trainSampleRatio, default 10%) of the single target clustering-key column.
+func ClusterStatsInit(fieldSize int64, sampleRatio float64) taskcommon.Resource {
+	if sampleRatio <= 0 || sampleRatio > 1 || math.IsNaN(sampleRatio) {
+		sampleRatio = paramtable.Get().DataCoordCfg.ClusterIndexVectorTrainSampleRatio.GetAsFloat()
+	}
+	if sampleRatio <= 0 || sampleRatio > 1 || math.IsNaN(sampleRatio) {
+		sampleRatio = 0.10
+	}
+	return Analyze(scaled(fieldSize, sampleRatio))
+}
+
+const (
+	// clusterRefreshMinTransientBytes bounds the 16-way range-backed delta readers (~64 MiB),
+	// the bounded split sample reservoir (64 MiB), and projected segment batch decode buffers.
+	clusterRefreshMinTransientBytes = 128 * 1024 * 1024
+	// clusterRefreshCentroidScalarOverheadBytes covers CentroidRow struct/slice headers (~96 B)
+	// plus Knowhere HNSW (M=16) HeadIndex graph link & neighbor lists (~288 B) per centroid.
+	clusterRefreshCentroidScalarOverheadBytes = 384
+)
+
+// ClusterStatsRefresh prices the standalone 4-step ClusterStatsRefresh task from both
+// transient reader/split/decode buffers (segBytes) and snapshot centroid workspace geometry
+// (FP32 centroids [4B] + FP64 accumulator [8B] + flat/HeadIndex copy [4B] = 16*dim + 384 B per centroid).
+func ClusterStatsRefresh(segBytes, numCentroids, dim int64) taskcommon.Resource {
+	if segBytes <= 0 {
+		segBytes = paramtable.Get().DataCoordCfg.SegmentMaxSize.GetAsInt64() * 1024 * 1024
+	}
+	transientBytes := max(segBytes, int64(clusterRefreshMinTransientBytes))
+	var centroidWorkspaceBytes int64
+	if numCentroids > 0 && dim > 0 {
+		perCentroid := int64(clusterRefreshCentroidScalarOverheadBytes)
+		if dim <= (math.MaxInt64-perCentroid)/16 {
+			perCentroid += 16 * dim
+		} else {
+			perCentroid = math.MaxInt64
+		}
+		if numCentroids <= math.MaxInt64/perCentroid {
+			centroidWorkspaceBytes = numCentroids * perCentroid
+		} else {
+			centroidWorkspaceBytes = math.MaxInt64
+		}
+	}
+	totalBytes := transientBytes
+	if centroidWorkspaceBytes > math.MaxInt64-totalBytes {
+		totalBytes = math.MaxInt64
+	} else {
+		totalBytes += centroidWorkspaceBytes
+	}
+	return taskcommon.Resource{
+		CPU:    max(paramtable.Get().DataCoordCfg.TaskResourceAnalyzeCPU.GetAsInt64(), 1),
+		Memory: ClampMemory(totalBytes),
+	}
+}
+
 // Import: the worker (importv2/task_import.go) submits every file
 // of the task to its exec pool at once and each file allocates one read buffer,
 // so the task holds the buffers of all its files (ImportBufferedBytes); the

@@ -44,6 +44,7 @@ struct BuildInputShape {
     int64_t dim;
     // Valid lists, including empty lists; zero for non-array input.
     int64_t embedding_list_count = 0;
+    bool has_cluster_data = false;
 };
 
 template <typename Input>

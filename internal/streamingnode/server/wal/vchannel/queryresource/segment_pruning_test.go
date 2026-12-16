@@ -12,6 +12,8 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -184,15 +186,67 @@ func TestGlobalOptimizerSummaryVectorPruning(t *testing.T) {
 	}
 	holder, err := proto.Marshal(&commonpb.PlaceholderGroup{Placeholders: []*commonpb.PlaceholderValue{{Type: commonpb.PlaceholderType_FloatVector, Values: [][]byte{make([]byte, 8)}}}})
 	require.NoError(t, err)
-	plan := &viewpb.QueryPlan{WorkNodes: pruningWorkers(), Request: &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: &internalpb.SearchRequest{FieldId: 101, MetricType: "L2", Topk: 1, PlaceholderGroup: holder}}}
+	makePlan := func(fieldID int64) *viewpb.QueryPlan {
+		return &viewpb.QueryPlan{
+			WorkNodes: pruningWorkers(),
+			Request:   &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: &internalpb.SearchRequest{FieldId: fieldID, MetricType: "L2", Topk: 1, PlaceholderGroup: holder}},
+		}
+	}
+
+	// 1. Unindexed, exact FLAT, and ambiguous conflicting index definitions must skip legacy vector centroid pruning.
+	for _, tc := range []struct {
+		name    string
+		indexes []*indexpb.IndexInfo
+	}{
+		{name: "unindexed", indexes: nil},
+		{
+			name: "flat",
+			indexes: []*indexpb.IndexInfo{{
+				FieldID:     101,
+				IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "FLAT"}},
+			}},
+		},
+		{
+			name: "ambiguous_conflicting",
+			indexes: []*indexpb.IndexInfo{
+				{FieldID: 101, IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "HNSW"}}},
+				{FieldID: 101, IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "FLAT"}}},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o.indexInfos = tc.indexes
+			plan := makePlan(101)
+			summary, err := o.OptimizePlan(t.Context(), plan, view)
+			require.NoError(t, err)
+			require.Nil(t, summary)
+			require.Len(t, plan.WorkNodes, 3)
+		})
+	}
+
+	// 2. Verified approximate vector indexes (HNSW, IVF_FLAT) enable legacy vector centroid pruning.
+	for _, idxType := range []string{"HNSW", "IVF_FLAT"} {
+		t.Run(idxType, func(t *testing.T) {
+			o.indexInfos = []*indexpb.IndexInfo{{
+				FieldID:     101,
+				IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: idxType}},
+			}}
+			require.Equal(t, idxType, o.fieldIndexType(101))
+			plan := makePlan(101)
+			summary, err := o.OptimizePlan(t.Context(), plan, view)
+			require.NoError(t, err)
+			require.Equal(t, uint32(1<<viewpb.GlobalOptimizerExecutionSummary_PrunedByVectorFiltering), summary.GetFlags())
+			require.Len(t, plan.WorkNodes, 2)
+			require.Equal(t, int64(1), plan.WorkNodes[0].GetQueryNode().GetNodeId())
+		})
+	}
+
+	o.indexInfos = []*indexpb.IndexInfo{{
+		FieldID:     101,
+		IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "HNSW"}},
+	}}
+	plan := makePlan(102)
 	summary, err := o.OptimizePlan(t.Context(), plan, view)
-	require.NoError(t, err)
-	require.Equal(t, uint32(1<<viewpb.GlobalOptimizerExecutionSummary_PrunedByVectorFiltering), summary.GetFlags())
-	require.Len(t, plan.WorkNodes, 2)
-	require.Equal(t, int64(1), plan.WorkNodes[0].GetQueryNode().GetNodeId())
-	plan.GetLegacySearchRequest().FieldId = 102
-	plan.WorkNodes = pruningWorkers()
-	summary, err = o.OptimizePlan(t.Context(), plan, view)
 	require.NoError(t, err)
 	require.Nil(t, summary)
 	require.Len(t, plan.WorkNodes, 3)

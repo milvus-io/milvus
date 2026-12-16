@@ -617,10 +617,45 @@ func (t *compactionTrigger) generatePlans(segments []*meta.SegmentInfo, signal *
 			return s.ShadowClone(meta.WithMinRowSize(minRowSize))
 		})
 	}
+	var buckets []*compactionBucket
 	if Params.DataCoordCfg.TwoTierCompaction.GetAsBool() {
-		return t.generatePlansTwoTier(segments, signal, compactTime, expectedSize)
+		buckets = t.generatePlansTwoTier(segments, signal, compactTime, expectedSize)
+	} else {
+		buckets = t.generatePlansLegacy(segments, signal, compactTime, expectedSize)
 	}
-	return t.generatePlansLegacy(segments, signal, compactTime, expectedSize)
+	return capDirectClusteredMixBuckets(buckets)
+}
+
+func capDirectClusteredMixBuckets(buckets []*compactionBucket) []*compactionBucket {
+	if len(buckets) == 0 {
+		return buckets
+	}
+	out := make([]*compactionBucket, 0, len(buckets))
+	for _, b := range buckets {
+		if b == nil || len(b.segments) <= 2 {
+			out = append(out, b)
+			continue
+		}
+		capSegs := int(view.DirectClusteredCompactionMaxInputSegments(b.segments, int64(len(b.segments))))
+		if capSegs <= 0 || len(b.segments) <= capSegs {
+			out = append(out, b)
+			continue
+		}
+		for start := 0; start < len(b.segments); start += capSegs {
+			end := min(start+capSegs, len(b.segments))
+			chunk := b.segments[start:end]
+			var rows int64
+			for _, s := range chunk {
+				rows += s.GetNumOfRows()
+			}
+			out = append(out, &compactionBucket{
+				segments:  chunk,
+				totalRows: rows,
+				maxSize:   b.maxSize,
+			})
+		}
+	}
+	return out
 }
 
 func (t *compactionTrigger) generatePlansTwoTier(segments []*meta.SegmentInfo, signal *CompactionSignal, compactTime *view.CompactTime, expectedSize int64) []*compactionBucket {
@@ -771,7 +806,7 @@ func (t *compactionTrigger) generatePlansLegacy(segments []*meta.SegmentInfo, si
 	toUpdate := view.NewSegmentPacker("update", prioritizedCandidates, compactTime)
 	toMerge := view.NewSegmentPacker("merge", smallCandidates, compactTime)
 
-	maxSegs := int64(4096)
+	maxSegs := view.DirectClusteredCompactionMaxInputSegments(segments, 4096)
 	minSegs := Params.DataCoordCfg.MinSegmentToMerge.GetAsInt64()
 	compactableProportion := Params.DataCoordCfg.SegmentCompactableProportion.GetAsFloat()
 	satisfiedSize := int64(float64(expectedSize) * compactableProportion)
@@ -908,24 +943,24 @@ func (t *compactionTrigger) getCandidates(signal *CompactionSignal) ([]meta.Chan
 		return nil, merr.WrapErrServiceInternalMsg("not all segment ids provided could be compacted")
 	}
 
-	type category struct {
-		collectionID int64
-		partitionID  int64
-		channelName  string
-	}
-	groups := lo.GroupBy(segments, func(segment *meta.SegmentInfo) category {
-		return category{
-			collectionID: segment.CollectionID,
-			partitionID:  segment.PartitionID,
-			channelName:  segment.InsertChannel,
+	repairMap := policy.LoadPartitionRepairGroupSnapshot(context.TODO(), t.meta, segments)
+	isAuto := !signal.IsForce && len(signal.segmentIDs) == 0
+	groups := make(map[policy.MixGroupKey][]*meta.SegmentInfo)
+	for _, segment := range segments {
+		key, isStaleRepairSeg := policy.SegmentMixGroupWithRepairState(segment, repairMap)
+		if isAuto && isStaleRepairSeg {
+			// Skip < V segments in active repair groups during automatic MixCompaction so L2 Shuffle
+			// rewrites them in one step and small old fragments never downgrade >= V main segments.
+			continue
 		}
-	})
+		groups[key] = append(groups[key], segment)
+	}
 
-	return lo.MapToSlice(groups, func(c category, segments []*meta.SegmentInfo) meta.ChanPartSegments {
+	return lo.MapToSlice(groups, func(c policy.MixGroupKey, segments []*meta.SegmentInfo) meta.ChanPartSegments {
 		return meta.ChanPartSegments{
-			CollectionID: c.collectionID,
-			PartitionID:  c.partitionID,
-			ChannelName:  c.channelName,
+			CollectionID: c.CollectionID,
+			PartitionID:  c.PartitionID,
+			ChannelName:  c.Channel,
 			Segments:     segments,
 		}
 	}), nil

@@ -729,6 +729,7 @@ func (s *CompactionPlanHandlerSuite) TestRemoveTasksByChannel() {
 	ch := "ch1"
 
 	s.handler.scheduler.(*task.MockGlobalScheduler).EXPECT().Enqueue(mock.Anything).Return()
+	s.handler.scheduler.(*task.MockGlobalScheduler).EXPECT().AbortAndRemoveTask(int64(19531)).Return().Once()
 
 	t1 := ctask.NewMixCompactionTask(&datapb.CompactionTask{
 		PlanID:  19530,

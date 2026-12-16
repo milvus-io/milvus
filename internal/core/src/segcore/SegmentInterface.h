@@ -161,7 +161,8 @@ class SegmentInterface {
            bool filter_only = false,
            bool enable_expr_cache = false,
            milvus::tracer::SpanPtr trace_span = nullptr,
-           const tracer::TraceContext* trace_ctx = nullptr) const = 0;
+           const tracer::TraceContext* trace_ctx = nullptr,
+           ClusterSearchHintsPtr cluster_hints = nullptr) const = 0;
 
     // Only used for test
     std::unique_ptr<SearchResult>
@@ -604,7 +605,8 @@ class SegmentInternalInterface : public SegmentInterface {
            bool filter_only = false,
            bool enable_expr_cache = false,
            milvus::tracer::SpanPtr trace_span = nullptr,
-           const tracer::TraceContext* trace_ctx = nullptr) const override;
+           const tracer::TraceContext* trace_ctx = nullptr,
+           ClusterSearchHintsPtr cluster_hints = nullptr) const override;
 
     void
     FillPrimaryKeys(const query::Plan* plan,

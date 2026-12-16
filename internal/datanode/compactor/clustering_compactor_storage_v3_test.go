@@ -804,7 +804,6 @@ func newClusteringTextTask(fixture *bumpFixture) *clusteringCompactionTask {
 	plan.Type = datapb.CompactionType_ClusteringCompaction
 	plan.ClusteringKeyField = bumpFxPKField
 	plan.PreferSegmentRows, plan.MaxSegmentRows = 128, 128
-	plan.AnalyzeResultPath = fixture.cfg.RootPath + "/analyze_stats/999"
 	return NewClusteringCompactionTask(context.Background(), binlogio.NewBinlogIO(fixture.task.chunkManager), plan, fixture.task.compactionParams)
 }
 

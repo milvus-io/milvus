@@ -17,6 +17,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -33,6 +34,8 @@ func mergeSortMultipleSegments(ctx context.Context,
 	writerOpts []storage.RwOption,
 	lobContext *compaction.LOBCompactionContext,
 	sortByFields []int64,
+	sharedLogAlloc allocator.Interface,
+	deltaTracker *compactionL2DeleteDeltaTracker,
 ) ([]*datapb.CompactionSegment, error) {
 	_ = tr.RecordSpan()
 
@@ -44,7 +47,10 @@ func mergeSortMultipleSegments(ctx context.Context,
 	writerSchema := plan.GetSchema()
 
 	segIDAlloc := allocator.NewLocalAllocator(plan.GetPreAllocatedSegmentIDs().GetBegin(), plan.GetPreAllocatedSegmentIDs().GetEnd())
-	logIDAlloc := allocator.NewLocalAllocator(plan.GetPreAllocatedLogIDs().GetBegin(), plan.GetPreAllocatedLogIDs().GetEnd())
+	logIDAlloc := sharedLogAlloc
+	if logIDAlloc == nil {
+		logIDAlloc = allocator.NewLocalAllocator(plan.GetPreAllocatedLogIDs().GetBegin(), plan.GetPreAllocatedLogIDs().GetEnd())
+	}
 	compAlloc := NewCompactionAllocator(segIDAlloc, logIDAlloc)
 	writer, err := NewMultiSegmentWriter(ctx, binlogIO, compAlloc, plan.GetMaxSize(), writerSchema, compactionParams, maxRows, partitionID, collectionID, plan.GetChannel(), 4096,
 		writerOpts...)
@@ -52,6 +58,11 @@ func mergeSortMultipleSegments(ctx context.Context,
 		return nil, err
 	}
 	writer.SetSegmentMaxRows(plan.GetMaxSegmentRows())
+	if len(binlogs) > 0 && clusterutil.HasClusterOwnership(binlogs[0]) {
+		writer.SetClusterOwnership(binlogs[0].GetClusterGroupId(), clusterutil.MinClusterSnapshotVersion(binlogs))
+	} else {
+		writer.SetClusterSnapshotVersion(clusterutil.MinClusterSnapshotVersion(binlogs))
+	}
 
 	pkField, err := typeutil.GetPrimaryFieldSchema(plan.GetSchema())
 	if err != nil {
@@ -73,12 +84,13 @@ func mergeSortMultipleSegments(ctx context.Context,
 
 	lineage := newTextSizeLineage(writerSchema, lobContext, binlogs)
 	segmentFilters := make([]compaction.EntityFilter, len(binlogs))
+	readCtx := withSpecialClusterGroupID(ctx, plan.GetSpecialClusterGroupId())
 	for i, s := range binlogs {
 		textDecodeConfigs, err := lobContext.GetSourceTextColumnConfigs(s.GetManifest())
 		if err != nil {
 			return nil, err
 		}
-		reader, existingFields, err := newTextDecodedCompactionSegmentRecordReader(ctx, s, plan.GetSchema(), compactionParams.StorageConfig, textDecodeConfigs,
+		reader, existingFields, err := newTextDecodedCompactionSegmentRecordReader(readCtx, s, plan.GetSchema(), compactionParams.StorageConfig, textDecodeConfigs,
 			storage.WithCollectionID(collectionID),
 			storage.WithDownloader(binlogIO.Download),
 			storage.WithVersion(s.StorageVersion),
@@ -106,6 +118,14 @@ func mergeSortMultipleSegments(ctx context.Context,
 		segmentFilters[i] = compaction.NewEntityFilter(delta, collectionTTL, currentTime, s.GetCommitTimestamp())
 	}
 
+	var deltaErr error
+	recordFilteredDelta := func(r storage.Record, ri, i int) {
+		if deltaTracker == nil || deltaErr != nil || binlogs[ri].GetClusterGroupId() <= 0 {
+			return
+		}
+		deltaErr = deltaTracker.RecordFilteredRow(binlogs[ri], r, i)
+	}
+
 	var predicate func(r storage.Record, ri, i int) bool
 	segmentTotalRows := make([]int64, len(binlogs))
 	switch pkField.DataType {
@@ -121,7 +141,11 @@ func mergeSortMultipleSegments(ctx context.Context,
 					expireTs = col.Value(i)
 				}
 			}
-			return !segmentFilters[ri].Filtered(pk, uint64(ts), expireTs)
+			if segmentFilters[ri].Filtered(pk, uint64(ts), expireTs) {
+				recordFilteredDelta(r, ri, i)
+				return false
+			}
+			return true
 		}
 	case schemapb.DataType_VarChar:
 		predicate = func(r storage.Record, ri, i int) bool {
@@ -135,7 +159,11 @@ func mergeSortMultipleSegments(ctx context.Context,
 					expireTs = col.Value(i)
 				}
 			}
-			return !segmentFilters[ri].Filtered(pk, uint64(ts), expireTs)
+			if segmentFilters[ri].Filtered(pk, uint64(ts), expireTs) {
+				recordFilteredDelta(r, ri, i)
+				return false
+			}
+			return true
 		}
 	default:
 		log.Warn(ctx, "compaction only support int64 and varchar pk field")
@@ -161,6 +189,10 @@ func mergeSortMultipleSegments(ctx context.Context,
 			log.Warn(ctx, "failed to close writer after merge sort error", mlog.Err(closeErr))
 		}
 		return nil, err
+	}
+	if deltaErr != nil {
+		_ = writer.Close()
+		return nil, deltaErr
 	}
 
 	if lobContext != nil && lobContext.HasReuseAllFields() {

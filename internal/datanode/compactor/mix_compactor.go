@@ -39,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -78,6 +79,10 @@ type mixCompactionTask struct {
 	// estimatedOutputSegmentCount is the estimated number of output segments
 	// computed during preCompact, used for LOB compaction strategy decision
 	estimatedOutputSegmentCount int64
+
+	// Delta RFC: plan-level delete/TTL (-Δ) tracker for L2 Vector, G_special, and Scalar MixCompaction.
+	deltaTracker   *compactionL2DeleteDeltaTracker
+	sharedLogAlloc allocator.Interface
 }
 
 var _ Compactor = (*mixCompactionTask)(nil)
@@ -121,6 +126,11 @@ func (t *mixCompactionTask) preCompact() error {
 		return merr.WrapErrServiceInternalMsg("compaction plan is illegal, empty maxSize, planID = %d", t.GetPlanID())
 	}
 
+	if t.plan.GetType() == datapb.CompactionType_MixCompaction {
+		if _, err := clusterutil.MixOutputLevel(t.plan.GetSegmentBinlogs()); err != nil {
+			return err
+		}
+	}
 	t.collectionID = t.plan.GetSegmentBinlogs()[0].GetCollectionID()
 	t.partitionID = t.plan.GetSegmentBinlogs()[0].GetPartitionID()
 	t.targetSize = t.plan.GetMaxSize()
@@ -206,6 +216,9 @@ func (t *mixCompactionTask) buildWriterOptions(ctx context.Context) []storage.Rw
 		writerOpts = append(writerOpts, storage.WithTextRefsAsBinary())
 	}
 
+	if hasNormalVectorClusterOwnership(t.plan.GetSchema(), t.plan.GetSegmentBinlogs()[0], t.plan.GetSpecialClusterGroupId()) {
+		writerOpts = append(writerOpts, storage.WithVectorClusterRows())
+	}
 	return writerOpts
 }
 
@@ -222,7 +235,10 @@ func (t *mixCompactionTask) mergeSplit(
 	}
 
 	segIDAlloc := allocator.NewLocalAllocator(t.plan.GetPreAllocatedSegmentIDs().GetBegin(), t.plan.GetPreAllocatedSegmentIDs().GetEnd())
-	logIDAlloc := allocator.NewLocalAllocator(t.plan.GetPreAllocatedLogIDs().GetBegin(), t.plan.GetPreAllocatedLogIDs().GetEnd())
+	logIDAlloc := t.sharedLogAlloc
+	if logIDAlloc == nil {
+		logIDAlloc = allocator.NewLocalAllocator(t.plan.GetPreAllocatedLogIDs().GetBegin(), t.plan.GetPreAllocatedLogIDs().GetEnd())
+	}
 	compAlloc := NewCompactionAllocator(segIDAlloc, logIDAlloc)
 
 	writerSchema := t.plan.GetSchema()
@@ -238,6 +254,11 @@ func (t *mixCompactionTask) mergeSplit(
 		return nil, err
 	}
 	mWriter.SetSegmentMaxRows(t.plan.GetMaxSegmentRows())
+	if first := t.plan.GetSegmentBinlogs()[0]; clusterutil.HasClusterOwnership(first) {
+		mWriter.SetClusterOwnership(first.GetClusterGroupId(), clusterutil.MinClusterSnapshotVersion(t.plan.GetSegmentBinlogs()))
+	} else {
+		mWriter.SetClusterSnapshotVersion(clusterutil.MinClusterSnapshotVersion(t.plan.GetSegmentBinlogs()))
+	}
 
 	deletedRowCount := int64(0)
 	expiredRowCount := int64(0)
@@ -308,7 +329,8 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 	if err != nil {
 		return 0, 0, err
 	}
-	reader, existingFields, err := newTextDecodedCompactionSegmentRecordReader(ctx, seg, t.plan.GetSchema(), t.compactionParams.StorageConfig, textDecodeConfigs,
+	readCtx := withSpecialClusterGroupID(ctx, t.plan.GetSpecialClusterGroupId())
+	reader, existingFields, err := newTextDecodedCompactionSegmentRecordReader(readCtx, seg, t.plan.GetSchema(), t.compactionParams.StorageConfig, textDecodeConfigs,
 		storage.WithCollectionID(t.collectionID),
 		storage.WithDownloader(t.binlogIO.Download),
 		storage.WithVersion(seg.GetStorageVersion()),
@@ -339,6 +361,7 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 		}
 	}
 	hasTTLField := t.ttlFieldID >= common.StartOfUserFieldID
+	trackDelta := t.deltaTracker != nil && seg.GetClusterGroupId() > 0 && (len(delta) > 0 || t.plan.GetCollectionTtl() > 0 || hasTTLField)
 	var totalRowsRead int64
 
 	for {
@@ -395,6 +418,15 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 				}
 			}
 			if entityFilter.Filtered(pk, ts, expireTs) {
+				if trackDelta {
+					if dErr := t.deltaTracker.RecordFilteredRow(seg, r, i); dErr != nil {
+						if rb != nil {
+							rb.Release()
+						}
+						cleanupMaterializedRecord(r)
+						return 0, 0, dErr
+					}
+				}
 				if rb == nil {
 					rb = storage.NewRecordBuilder(writerSchema)
 				}
@@ -507,16 +539,22 @@ func (t *mixCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 		return nil, err
 	}
 
+	t.sharedLogAlloc = allocator.NewLocalAllocator(t.plan.GetPreAllocatedLogIDs().GetBegin(), t.plan.GetPreAllocatedLogIDs().GetEnd())
+	var err error
+	t.deltaTracker, err = newCompactionL2DeleteDeltaTracker(t.plan, t.collectionID, t.partitionID)
+	if err != nil {
+		return nil, err
+	}
+
 	useMergeSort := compaction.CanMergeSort(t.plan, t.compactionParams)
 
 	var res []*datapb.CompactionSegment
-	var err error
 	if useMergeSort {
 		mlog.Info(context.TODO(), "compact by merge sort")
 		writerOpts := t.buildWriterOptions(ctx)
 		res, err = mergeSortMultipleSegments(ctxTimeout, t.plan, t.collectionID, t.partitionID, t.maxRows, t.binlogIO,
 			t.plan.GetSegmentBinlogs(), t.tr, t.currentTime, t.plan.GetCollectionTtl(), t.compactionParams,
-			writerOpts, t.lobContext, t.sortByFieldIDs)
+			writerOpts, t.lobContext, t.sortByFieldIDs, t.sharedLogAlloc, t.deltaTracker)
 		if err != nil {
 			// Compactor-boundary catch-all: mergeSortMultipleSegments can fail
 			// before it ever reaches the merge sort step (reader/writer
@@ -600,6 +638,17 @@ func (t *mixCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 		Channel:  t.GetChannelName(),
 		Segments: res,
 		Type:     t.plan.GetType(),
+	}
+	if t.deltaTracker != nil {
+		if err := t.deltaTracker.FinalizeWithBinlogIO(
+			ctx,
+			t.binlogIO,
+			t.sharedLogAlloc,
+			t.compactionParams.StorageConfig.GetRootPath(),
+			planResult,
+		); err != nil {
+			return nil, err
+		}
 	}
 	return planResult, nil
 }
