@@ -57,6 +57,7 @@ import (
 	_ "github.com/milvus-io/milvus/internal/util/cgo"
 	"github.com/milvus-io/milvus/internal/util/dependency"
 	"github.com/milvus-io/milvus/internal/util/fileresource"
+	"github.com/milvus-io/milvus/internal/util/grpcclient"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/pathutil"
@@ -416,7 +417,22 @@ func (node *QueryNode) Init() error {
 			}
 
 			return cluster.NewPoolingRemoteWorker(func() (types.QueryNodeClient, error) {
-				return grpcquerynodeclient.NewClient(node.ctx, sess.Address, nodeID)
+				cli, err := grpcquerynodeclient.NewClient(node.ctx, sess.Address, nodeID)
+				if err != nil {
+					return nil, err
+				}
+				if setter, ok := cli.(grpcclient.ConnectErrorSetter); ok {
+					setter.SetOnConnectError(func(connectErr error) {
+						mlog.Debug(node.ctx, "remote querynode background dial failed, probing session",
+							mlog.Int64("nodeID", nodeID),
+							mlog.Err(connectErr),
+						)
+						if notifier, ok := node.clusterManager.(cluster.WorkerOfflineNotifier); ok {
+							notifier.ProbeWorkerOffline(nodeID, nil, nil)
+						}
+					})
+				}
+				return cli, nil
 			})
 		},
 			cluster.WithLocalNodeID(node.GetNodeID()),

@@ -51,6 +51,16 @@ func TestWrapDecodeErr(t *testing.T) {
 		assert.Equal(t, merr.Code(merr.ErrIoTooManyRequests), merr.Code(got))
 	})
 
+	t.Run("keeps ErrServiceUnavailable for transient 5xx or STS faults", func(t *testing.T) {
+		cause := errors.Wrap(merr.WrapErrServiceUnavailableMsg("aliyun STS network error: timeout"), "parquet: could not read footer")
+		got := WrapDecodeErr(cause, "read parquet footer failed")
+
+		assert.Equal(t, merr.Code(merr.ErrServiceUnavailable), merr.Code(got))
+		assert.NotEqual(t, merr.Code(merr.ErrImportFailed), merr.Code(got))
+		assert.True(t, merr.IsRetryableErr(got))
+		assert.False(t, IsTerminalImportV3Err(got))
+	})
+
 	t.Run("a real decode failure stays input", func(t *testing.T) {
 		got := WrapDecodeErr(errors.New("parquet: invalid magic"), "read parquet footer failed")
 

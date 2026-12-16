@@ -621,6 +621,47 @@ func (m *Meta) GetQuotaInfo() *metricsinfo.DataCoordQuotaMetrics {
 	return info
 }
 
+// DiskQuotaUsage holds cluster-wide and single-collection quota binlog bytes
+// (excluding unhealthy and importing segments).
+type DiskQuotaUsage struct {
+	TotalBytes      int64
+	CollectionBytes int64
+}
+
+// GetDiskQuotaUsage returns cluster-wide and single-collection quota binlog
+// bytes (excluding unhealthy and importing segments) without allocating
+// per-collection maps or resetting Prometheus gauges.
+func (m *Meta) GetDiskQuotaUsage(collectionID int64) DiskQuotaUsage {
+	m.SegMu.RLock()
+	defer m.SegMu.RUnlock()
+	var usage DiskQuotaUsage
+	for _, segment := range m.Segments.Segments {
+		if IsSegmentHealthy(segment) && !segment.GetIsImporting() {
+			size := segment.GetSegmentSize()
+			usage.TotalBytes += size
+			if segment.GetCollectionID() == collectionID {
+				usage.CollectionBytes += size
+			}
+		}
+	}
+	return usage
+}
+
+// GetCollectionDiskQuotaUsage returns a single collection's quota binlog bytes
+// (excluding unhealthy and importing segments) by scanning only that
+// collection's secondary index.
+func (m *Meta) GetCollectionDiskQuotaUsage(collectionID int64) int64 {
+	m.SegMu.RLock()
+	defer m.SegMu.RUnlock()
+	var collectionBytes int64
+	for _, segment := range m.Segments.SecondaryIndexes.Coll2Segments[collectionID] {
+		if IsSegmentHealthy(segment) && !segment.GetIsImporting() {
+			collectionBytes += segment.GetSegmentSize()
+		}
+	}
+	return collectionBytes
+}
+
 func (m *Meta) GetAllCollectionNumRows() map[int64]int64 {
 	m.SegMu.RLock()
 	defer m.SegMu.RUnlock()
@@ -3396,7 +3437,7 @@ func (m *Meta) CompleteBumpSchemaVersionCompactionMutation(
 	//
 	// runSchemaVersionBumpOnly ships nil, which preserves oldSegment.Stats.
 	if resultManifest != currentManifest {
-		if delta := resultSegment.GetStats(); delta != nil {
+		if delta := materializationDelta(resultSegment); delta != nil {
 			cloned.Stats = addStatsDelta(m.Ctx, segmentID, cloned.GetStats(), delta)
 			mlog.Info(m.Ctx, "meta update: applied schema bump stats increment",
 				mlog.Int64("segmentID", segmentID),

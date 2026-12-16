@@ -47,7 +47,7 @@ PriorityForLoad(const std::string& priority_str) {
     return milvus::proto::common::LoadPriority::HIGH;
 }
 
-// A query override applies only to this load; warmup retains its configured priority.
+// Query and async warmup overrides apply only to the current load.
 inline milvus::proto::common::LoadPriority
 ResolveLoadPriority(const milvus::OpContext* ctx,
                     milvus::proto::common::LoadPriority configured_priority) {

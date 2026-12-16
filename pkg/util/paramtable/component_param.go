@@ -64,6 +64,7 @@ const (
 	DefaultStorageIopsInitialRate              = uint32(2000)
 	DefaultStorageIopsMaxRate                  = uint32(5000)
 	DefaultSearchFanoutPoolSizeRatio           = 2
+	DefaultKnowhereFetchThreadPoolMaxSize      = 100
 
 	DefaultSessionTTL        = 15 // s
 	DefaultSessionRetryTimes = 30
@@ -2744,6 +2745,8 @@ type proxyConfig struct {
 	MaxTaskNum                        ParamItem `refreshable:"false"`
 	DDLConcurrency                    ParamItem `refreshable:"true"`
 	DCLConcurrency                    ParamItem `refreshable:"true"`
+	ExecuteDQLMaxTaskNum              ParamItem `refreshable:"false"`
+	ExecuteDQLMaxConcurrencyPerTask   ParamItem `refreshable:"true"`
 	ShardLeaderCacheInterval          ParamItem `refreshable:"false"`
 	ReplicaSelectionPolicy            ParamItem `refreshable:"true"`
 	LatencyWeightedDecay              ParamItem `refreshable:"true"`
@@ -3069,6 +3072,25 @@ func (p *proxyConfig) init(base *BaseTable) {
 		Export:       true,
 	}
 	p.DCLConcurrency.Init(base.mgr)
+
+	p.ExecuteDQLMaxTaskNum = ParamItem{
+		Key:          "proxy.executeDQL.maxTaskNum",
+		Version:      "3.1.0",
+		DefaultValue: "64",
+		Formatter:    positiveProxyLimitFormatter("64"),
+		Doc:          "The maximum number of concurrent workers and waiting batches in the ExecuteDQL scheduler queue.",
+		Export:       true,
+	}
+	p.ExecuteDQLMaxTaskNum.Init(base.mgr)
+
+	p.ExecuteDQLMaxConcurrencyPerTask = ParamItem{
+		Key:          "proxy.executeDQL.maxConcurrencyPerTask",
+		Version:      "3.1.0",
+		DefaultValue: "16",
+		Doc:          "Maximum number of active Search items per ExecuteDQL batch, capped by proxy.executeDQL.maxTaskNum. Values below 1 use 1.",
+		Export:       true,
+	}
+	p.ExecuteDQLMaxConcurrencyPerTask.Init(base.mgr)
 
 	p.GinLogging = ParamItem{
 		Key:          "proxy.ginLogging",
@@ -4472,6 +4494,7 @@ type queryNodeConfig struct {
 	StatsPublishInterval ParamItem `refreshable:"true"`
 
 	// segcore
+	KnowhereFetchThreadPoolMaxSize     ParamItem `refreshable:"true"`
 	KnowhereFetchThreadPoolSize        ParamItem `refreshable:"true"`
 	KnowhereThreadPoolSize             ParamItem `refreshable:"true"`
 	SearchFanoutPoolSizeRatio          ParamItem `refreshable:"true"`
@@ -5131,26 +5154,37 @@ If set to 0, time based eviction is disabled.`,
 	}
 	p.SearchFanoutPoolSizeRatio.Init(base.mgr)
 
+	p.KnowhereFetchThreadPoolMaxSize = ParamItem{
+		Key:          "queryNode.segcore.knowhereFetchThreadPoolMaxSize",
+		Version:      "3.0.8",
+		DefaultValue: strconv.Itoa(DefaultKnowhereFetchThreadPoolMaxSize),
+		Formatter: func(v string) string {
+			if limit, err := strconv.ParseUint(v, 10, 32); err != nil || limit == 0 {
+				return strconv.Itoa(DefaultKnowhereFetchThreadPoolMaxSize)
+			}
+			return v
+		},
+		Doc:    "Maximum number of threads in the Knowhere object storage fetch pool. Invalid or non-positive values use the default of 100.",
+		Export: true,
+	}
+	p.KnowhereFetchThreadPoolMaxSize.Init(base.mgr)
+
 	p.KnowhereFetchThreadPoolSize = ParamItem{
 		Key:          "queryNode.segcore.knowhereFetchThreadPoolNumRatio",
 		Version:      "2.6.0",
 		DefaultValue: "16",
 		Formatter: func(v string) string {
 			factor := getAsFloat(v)
-			if factor <= 0 {
+			if factor <= 0 || math.IsNaN(factor) || math.IsInf(factor, 0) {
 				factor = 1
-			} else if factor > 32 {
-				factor = 32
 			}
-			knowhereFetchThreadPoolSize := uint32(float64(hardware.GetCPUNum()) * factor)
-			// avoid too many threads
-			if knowhereFetchThreadPoolSize > 100 {
-				knowhereFetchThreadPoolSize = 100
-			}
-			return strconv.FormatUint(uint64(knowhereFetchThreadPoolSize), 10)
+			// Apply the limit before converting large products to an integer.
+			limit := p.KnowhereFetchThreadPoolMaxSize.GetAsUint32()
+			threads := min(float64(hardware.GetCPUNum())*factor, float64(limit))
+			return strconv.FormatUint(uint64(max(1, threads)), 10)
 		},
-		Doc:    "The number of threads in knowhere's fetch thread pool for object storage. The pool size will multiply with knowhereThreadPoolNumRatio([1, 32])",
-		Export: false,
+		Doc:    "Fetch threads per CPU core, limited by knowhereFetchThreadPoolMaxSize. Invalid or non-positive ratios use 1. The pool has at least one thread.",
+		Export: true,
 	}
 	p.KnowhereFetchThreadPoolSize.Init(base.mgr)
 

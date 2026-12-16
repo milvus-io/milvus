@@ -1385,6 +1385,16 @@ func (t *bumpSchemaVersionCompactionTask) runAdditivePhysicalReconciliation(ctx 
 		return nil, err
 	}
 
+	var columnGroupEntries []packed.ColumnGroupEntry
+	if describer, ok := writerOutput.(interface {
+		ColumnGroupEntries() ([]packed.ColumnGroupEntry, error)
+	}); ok {
+		columnGroupEntries, err = describer.ColumnGroupEntries()
+		if err != nil {
+			return nil, merr.Wrap(err, "read schema bump column group descriptors")
+		}
+	}
+
 	manifestPath, err := packed.CommitManifestUpdates(
 		writerResult.basePath,
 		writerResult.baseVersion,
@@ -1404,6 +1414,22 @@ func (t *bumpSchemaVersionCompactionTask) runAdditivePhysicalReconciliation(ctx 
 		mlog.Int("v3StatsCount", len(writerResult.v3Stats)),
 	)
 
+	stats := buildMaterializationStatsDelta(
+		writerResult.columnGroups,
+		fieldMemorySizeByField,
+		fieldNullCountByField,
+		fieldValidElementsByField,
+		writerResult.statsBlobSize,
+	)
+	// InsertLogs uses a single synthetic binlog per group. The closed writer
+	// also describes each physical file, including files created by rollover.
+	if len(columnGroupEntries) != 0 {
+		stats.InsertBinlogCount = 0
+		for _, group := range columnGroupEntries {
+			stats.InsertBinlogCount += int64(len(group.Files))
+		}
+	}
+
 	ret := &datapb.CompactionPlanResult{
 		PlanID: t.plan.GetPlanID(),
 		State:  datapb.CompactionTaskState_completed,
@@ -1422,13 +1448,7 @@ func (t *bumpSchemaVersionCompactionTask) runAdditivePhysicalReconciliation(ctx 
 				// absent — they were echoes of the plan that the in-place
 				// receiver never reads, and the plan's arrays are empty for a
 				// recovered StorageV3 segment anyway.
-				Stats: buildMaterializationStatsDelta(
-					writerResult.columnGroups,
-					fieldMemorySizeByField,
-					fieldNullCountByField,
-					fieldValidElementsByField,
-					writerResult.statsBlobSize,
-				),
+				Stats: stats,
 			},
 		},
 		Type: t.plan.GetType(),

@@ -385,9 +385,8 @@ func TestDeleteWaitsForSiblingFailures(t *testing.T) {
 				}
 
 				worker := cluster.NewMockWorker(t)
-				want := []int64{102}
+				want := []int64{101, 102}
 				if policy == StreamingForwardPolicyBF {
-					want = []int64{101, 102}
 					worker.EXPECT().Delete(mock.Anything, mock.Anything).RunAndReturn(func(rpcCtx context.Context, req *querypb.DeleteRequest) error {
 						waitForTurn(rpcCtx, req.GetSegmentId() == 101)
 						return merr.ErrNodeNotFound
@@ -408,6 +407,7 @@ func TestDeleteWaitsForSiblingFailures(t *testing.T) {
 				case <-ctx.Done():
 				}
 				synctest.Wait()
+				require.Empty(t, done, "delete must wait for sibling RPC before returning")
 				close(releaseSibling)
 				require.NoError(t, ctx.Err(), "the missing worker must cancel sibling RPCs before the parent deadline")
 				select {
@@ -474,6 +474,8 @@ func TestDeleteKeepsSiblingAfterIsolatedFailure(t *testing.T) {
 				require.NoError(t, <-siblingResult, "the sibling must be able to finish its delete")
 				if policy == StreamingForwardPolicyBF {
 					require.ElementsMatch(t, []int64{101}, failed)
+				} else {
+					require.ElementsMatch(t, []int64{101, 102}, failed)
 				}
 			})
 		})
