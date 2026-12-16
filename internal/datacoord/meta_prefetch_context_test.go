@@ -18,6 +18,7 @@ package datacoord
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,7 +28,9 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 func TestMetaPrefetchIndexWriteContext(t *testing.T) {
@@ -124,4 +127,56 @@ func TestMetaPrefetchCloseCancelsIndexRecovery(t *testing.T) {
 	indexMeta, err := prefetched.index.Await()
 	require.ErrorIs(t, err, context.Canceled)
 	require.Nil(t, indexMeta, "failed recovery must not publish partial metadata")
+}
+
+func TestMetaPrefetchCloseUnblocksBoundedSegmentBackpressure(t *testing.T) {
+	paramtable.Init()
+	old := paramtable.Get().MetaStoreCfg.ReadConcurrency.SwapTempValue("2")
+	t.Cleanup(func() {
+		paramtable.Get().MetaStoreCfg.ReadConcurrency.SwapTempValue(old)
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	listed := make(chan int64, 5)
+	var listCount atomic.Int32
+	catalog := catalogmocks.NewDataCoordCatalog(t)
+	catalog.EXPECT().ListIndexes(mock.Anything).Return(nil, nil).Maybe()
+	catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.AnythingOfType("int64")).Return(nil, nil).Maybe()
+	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil).Maybe()
+	catalog.EXPECT().ListSegments(mock.Anything, mock.AnythingOfType("int64")).RunAndReturn(
+		func(_ context.Context, collID int64) ([]*datapb.SegmentInfo, error) {
+			listCount.Add(1)
+			listed <- collID
+			return nil, nil
+		},
+	).Times(2)
+
+	s := &Server{ctx: ctx, catalog: catalog}
+	s.StartMetaPrefetch([]int64{1, 2, 3, 4, 5})
+	t.Cleanup(func() {
+		cancel()
+		s.CloseMetaPrefetch()
+	})
+
+	for range 2 {
+		select {
+		case <-listed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("bounded segment prefetch did not fill")
+		}
+	}
+
+	closed := conc.Go(func() (struct{}, error) {
+		s.CloseMetaPrefetch()
+		return struct{}{}, nil
+	})
+	select {
+	case <-closed.Inner():
+	case <-time.After(5 * time.Second):
+		t.Fatal("CloseMetaPrefetch deadlocked while segment producer was paused by backpressure")
+	}
+	require.NoError(t, ctx.Err())
+	require.Equal(t, int32(2), listCount.Load())
 }

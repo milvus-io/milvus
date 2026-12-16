@@ -660,6 +660,9 @@ func (s *metaStore) LoadFromRecovery(ctx context.Context, normalize SegmentNorma
 
 func (s *metaStore) loadFromCatalog(ctx context.Context, collectionIDs []int64, normalize SegmentNormalizer, read *RecoveryRead) error {
 	record := timerecord.NewTimeRecorder("metaStore")
+	if read != nil {
+		defer read.abort()
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -670,72 +673,24 @@ func (s *metaStore) loadFromCatalog(ctx context.Context, collectionIDs []int64, 
 	s.checkpoints = make(map[string]*msgpb.MsgPosition)
 	s.mu.Unlock()
 
-	var collections []collectionSegmentRecords
+	var (
+		normalizedSegments [][]*datapb.SegmentInfo
+		err                error
+	)
 	if read == nil {
-		collections = make([]collectionSegmentRecords, len(collectionIDs))
-		for i, id := range collectionIDs {
-			collections[i].id = id
-		}
+		normalizedSegments, err = s.loadCatalogSegments(ctx, collectionIDs, normalize)
 	} else {
-		var err error
-		collections, err = read.segments.Await()
-		if err != nil {
-			return err
-		}
+		normalizedSegments, err = s.consumeRecoverySegments(ctx, normalize, read)
 	}
-
-	pool := conc.NewPool[any](paramtable.Get().MetaStoreCfg.ReadConcurrency.GetAsInt())
-	defer pool.Release()
-	futures := make([]*conc.Future[any], 0, len(collections))
-	for i := range collections {
-		if ctx.Err() != nil {
-			break
-		}
-		futures = append(futures, pool.Submit(func() (any, error) {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			entry := &collections[i]
-			if read == nil {
-				segments, err := s.catalog.ListSegments(ctx, entry.id)
-				if err != nil {
-					return nil, err
-				}
-				entry.segments = segments
-			}
-			coll, _ := s.GetCollection(entry.id)
-			vchannels := vchannelsOf(coll)
-			var prunable map[int64]struct{}
-			prunableLoaded := false
-			for j, segment := range entry.segments {
-				if normalize != nil {
-					normalized, err := normalize(segment)
-					if err != nil {
-						return nil, err
-					}
-					segment = normalized
-					entry.segments[j] = normalized
-				}
-				if !prunableLoaded && len(segment.GetStats().GetNullCounts()) > 0 {
-					prunable, prunableLoaded = s.prunableFieldsOf(entry.id, coll), true
-				}
-				normalizeWith(segment, vchannels, prunable, false)
-			}
-			return nil, nil
-		}))
-	}
-	if err := conc.BlockOnAll(futures...); err != nil {
+	if err != nil {
 		return err
 	}
 
-	var (
-		channelCPs map[string]*msgpb.MsgPosition
-		err        error
-	)
+	var channelCPs map[string]*msgpb.MsgPosition
 	if read == nil {
 		channelCPs, err = s.catalog.ListChannelCheckpoint(ctx)
 	} else {
-		channelCPs, err = read.checkpoints.Await()
+		channelCPs, err = read.awaitCheckpoints(ctx)
 	}
 	if err != nil {
 		return err
@@ -744,8 +699,10 @@ func (s *metaStore) loadFromCatalog(ctx context.Context, collectionIDs []int64, 
 		return err
 	}
 
-	for _, entry := range collections {
-		s.segments.Load().apply(entry.segments, nil, nil, false)
+	for _, segments := range normalizedSegments {
+		if len(segments) > 0 {
+			s.segments.Load().apply(segments, nil, nil, false)
+		}
 	}
 	s.emitSegmentMetrics()
 
@@ -762,6 +719,147 @@ func (s *metaStore) loadFromCatalog(ctx context.Context, collectionIDs []int64, 
 		mlog.Int("numCheckpoints", len(channelCPs)),
 		mlog.Duration("duration", record.ElapseSpan()))
 	return nil
+}
+
+func (s *metaStore) loadCatalogSegments(ctx context.Context, collectionIDs []int64, normalize SegmentNormalizer) ([][]*datapb.SegmentInfo, error) {
+	normalizedSegments := make([][]*datapb.SegmentInfo, len(collectionIDs))
+	if len(collectionIDs) == 0 {
+		return normalizedSegments, nil
+	}
+
+	pool := conc.NewPool[any](max(1, paramtable.Get().MetaStoreCfg.ReadConcurrency.GetAsInt()))
+	defer pool.Release()
+	futures := make([]*conc.Future[any], 0, len(collectionIDs))
+	for i, id := range collectionIDs {
+		if ctx.Err() != nil {
+			break
+		}
+		futures = append(futures, pool.Submit(func() (any, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			segments, err := s.catalog.ListSegments(ctx, id)
+			if err != nil {
+				return nil, err
+			}
+			normalized, err := s.normalizeCollectionSegments(ctx, id, segments, normalize)
+			if err != nil {
+				return nil, err
+			}
+			normalizedSegments[i] = normalized
+			return nil, nil
+		}))
+	}
+	if err := conc.BlockOnAll(futures...); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return normalizedSegments, nil
+}
+
+func (s *metaStore) consumeRecoverySegments(ctx context.Context, normalize SegmentNormalizer, read *RecoveryRead) ([][]*datapb.SegmentInfo, error) {
+	normalizedSegments := make([][]*datapb.SegmentInfo, read.numCollections)
+	if read.numCollections > 0 {
+		consumeCtx, cancelConsume := context.WithCancel(ctx)
+		defer cancelConsume()
+
+		var (
+			errOnce     sync.Once
+			consumerErr error
+			wg          sync.WaitGroup
+		)
+		setErr := func(err error) {
+			if err == nil {
+				return
+			}
+			errOnce.Do(func() {
+				consumerErr = err
+				cancelConsume()
+				read.abort()
+			})
+		}
+
+		workers := min(max(1, paramtable.Get().MetaStoreCfg.ReadConcurrency.GetAsInt()), read.numCollections)
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for {
+					var (
+						entry collectionSegmentRecords
+						ok    bool
+					)
+					select {
+					case entry, ok = <-read.records:
+						if !ok {
+							return
+						}
+					case <-consumeCtx.Done():
+						read.abort()
+						return
+					case <-read.done():
+						return
+					}
+
+					normalized, err := s.normalizeCollectionSegments(consumeCtx, entry.id, entry.segments, normalize)
+					if err != nil {
+						setErr(err)
+						return
+					}
+					if consumeCtx.Err() != nil {
+						read.abort()
+						return
+					}
+					normalizedSegments[entry.index] = normalized
+					read.releasePermit()
+				}
+			}()
+		}
+		wg.Wait()
+
+		if consumerErr != nil {
+			return nil, consumerErr
+		}
+		if err := ctx.Err(); err != nil {
+			read.abort()
+			return nil, err
+		}
+	}
+
+	if err := read.awaitSegmentsErr(ctx); err != nil {
+		return nil, err
+	}
+	if err := read.err(); err != nil {
+		return nil, err
+	}
+	return normalizedSegments, nil
+}
+
+func (s *metaStore) normalizeCollectionSegments(ctx context.Context, collectionID int64, segments []*datapb.SegmentInfo, normalize SegmentNormalizer) ([]*datapb.SegmentInfo, error) {
+	coll, _ := s.GetCollection(collectionID)
+	vchannels := vchannelsOf(coll)
+	var prunable map[int64]struct{}
+	prunableLoaded := false
+	for j, segment := range segments {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if normalize != nil {
+			normalized, err := normalize(segment)
+			if err != nil {
+				return nil, err
+			}
+			segment = normalized
+			segments[j] = normalized
+		}
+		if !prunableLoaded && len(segment.GetStats().GetNullCounts()) > 0 {
+			prunable, prunableLoaded = s.prunableFieldsOf(collectionID, coll), true
+		}
+		normalizeWith(segment, vchannels, prunable, false)
+	}
+	return segments, nil
 }
 
 func (s *metaStore) emitSegmentMetrics() {

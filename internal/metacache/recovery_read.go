@@ -18,6 +18,9 @@ package metacache
 
 import (
 	"context"
+	"slices"
+	"sync"
+	"sync/atomic"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/metastore"
@@ -27,50 +30,162 @@ import (
 )
 
 type collectionSegmentRecords struct {
+	index    int
 	id       int64
 	segments []*datapb.SegmentInfo
 }
 
-// RecoveryRead contains catalog records that have yet to be normalized and installed.
+// RecoveryRead streams catalog segment records with bounded speculative
+// retention and reads channel checkpoints concurrently.
 type RecoveryRead struct {
-	segments    *conc.Future[[]collectionSegmentRecords]
-	checkpoints *conc.Future[map[string]*msgpb.MsgPosition]
+	readCtx        context.Context
+	cancel         context.CancelFunc
+	numCollections int
+	permits        chan struct{}
+	records        chan collectionSegmentRecords
+	segments       *conc.Future[struct{}]
+	checkpoints    *conc.Future[map[string]*msgpb.MsgPosition]
 }
 
 // StartRecoveryRead starts the independent segment and checkpoint reads.
+// Segment reads are bounded to MetaStoreCfg.ReadConcurrency in-flight and
+// buffered unnormalized collections; backpressure pauses further reads until
+// LoadFromRecovery consumes and normalizes earlier collections.
 func StartRecoveryRead(ctx context.Context, catalog metastore.DataCoordCatalog, collectionIDs []int64) *RecoveryRead {
-	return &RecoveryRead{
-		segments: conc.Go(func() ([]collectionSegmentRecords, error) {
-			result := make([]collectionSegmentRecords, len(collectionIDs))
-			pool := conc.NewPool[any](paramtable.Get().MetaStoreCfg.ReadConcurrency.GetAsInt())
-			defer pool.Release()
-			futures := make([]*conc.Future[any], 0, len(collectionIDs))
-			for i, id := range collectionIDs {
-				if ctx.Err() != nil {
-					break
-				}
-				futures = append(futures, pool.Submit(func() (any, error) {
-					if err := ctx.Err(); err != nil {
-						return nil, err
+	readCtx, cancel := context.WithCancel(ctx)
+	concurrency := max(1, paramtable.Get().MetaStoreCfg.ReadConcurrency.GetAsInt())
+	ids := slices.Clone(collectionIDs)
+	permits := make(chan struct{}, concurrency)
+	records := make(chan collectionSegmentRecords, concurrency)
+
+	r := &RecoveryRead{
+		readCtx:        readCtx,
+		cancel:         cancel,
+		numCollections: len(ids),
+		permits:        permits,
+		records:        records,
+	}
+	r.segments = conc.Go(func() (struct{}, error) {
+		defer close(records)
+		if len(ids) == 0 || readCtx.Err() != nil {
+			return struct{}{}, readCtx.Err()
+		}
+
+		var (
+			nextIdx  atomic.Int64
+			errOnce  sync.Once
+			firstErr error
+			wg       sync.WaitGroup
+		)
+		setErr := func(err error) {
+			if err == nil {
+				return
+			}
+			errOnce.Do(func() {
+				firstErr = err
+				cancel()
+			})
+		}
+
+		workers := min(concurrency, len(ids))
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for {
+					select {
+					case permits <- struct{}{}:
+					case <-readCtx.Done():
+						return
 					}
-					segments, err := catalog.ListSegments(ctx, id)
-					result[i] = collectionSegmentRecords{id: id, segments: segments}
-					return nil, err
-				}))
-			}
-			if err := conc.BlockOnAll(futures...); err != nil {
-				return nil, err
-			}
-			return result, ctx.Err()
-		}),
-		checkpoints: conc.Go(func() (map[string]*msgpb.MsgPosition, error) {
-			return catalog.ListChannelCheckpoint(ctx)
-		}),
+
+					idx := int(nextIdx.Add(1) - 1)
+					if idx >= len(ids) {
+						<-permits
+						return
+					}
+					if readCtx.Err() != nil {
+						<-permits
+						return
+					}
+
+					id := ids[idx]
+					segments, err := catalog.ListSegments(readCtx, id)
+					if err != nil {
+						<-permits
+						setErr(err)
+						return
+					}
+					if readCtx.Err() != nil {
+						<-permits
+						return
+					}
+
+					select {
+					case records <- collectionSegmentRecords{index: idx, id: id, segments: segments}:
+					case <-readCtx.Done():
+						<-permits
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		if firstErr != nil {
+			return struct{}{}, firstErr
+		}
+		return struct{}{}, readCtx.Err()
+	})
+	r.checkpoints = conc.Go(func() (map[string]*msgpb.MsgPosition, error) {
+		return catalog.ListChannelCheckpoint(readCtx)
+	})
+	return r
+}
+
+func (r *RecoveryRead) abort() {
+	if r != nil {
+		r.cancel()
+	}
+}
+
+func (r *RecoveryRead) done() <-chan struct{} {
+	return r.readCtx.Done()
+}
+
+func (r *RecoveryRead) err() error {
+	return r.readCtx.Err()
+}
+
+func (r *RecoveryRead) releasePermit() {
+	<-r.permits
+}
+
+func (r *RecoveryRead) awaitSegmentsErr(ctx context.Context) error {
+	select {
+	case <-r.segments.Inner():
+		return r.segments.Err()
+	case <-ctx.Done():
+		r.abort()
+		return ctx.Err()
+	}
+}
+
+func (r *RecoveryRead) awaitCheckpoints(ctx context.Context) (map[string]*msgpb.MsgPosition, error) {
+	select {
+	case <-r.checkpoints.Inner():
+		return r.checkpoints.Await()
+	case <-ctx.Done():
+		r.abort()
+		return nil, ctx.Err()
 	}
 }
 
 // Wait joins both reads. Their owner can cancel the context before waiting.
 func (r *RecoveryRead) Wait() {
+	if r == nil {
+		return
+	}
+	defer r.cancel()
 	_, _ = r.segments.Await()
 	_, _ = r.checkpoints.Await()
 }
