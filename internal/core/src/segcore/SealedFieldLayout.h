@@ -35,10 +35,12 @@ class SealedFieldLayout {
         std::shared_ptr<const Schema> schema,
         LoadScope scope,
         IndexMetaPtr indexes = nullptr,
-        std::shared_ptr<const MilvusTableFieldIdMapping> mapping = nullptr)
+        std::shared_ptr<const MilvusTableFieldIdMapping> mapping = nullptr,
+        std::shared_ptr<const ExternalStructBindings> struct_bindings = nullptr)
         : schema_(std::move(schema)),
           index_meta_(std::move(indexes)),
           mapping_(std::move(mapping)),
+          struct_bindings_(std::move(struct_bindings)),
           scope_(scope.WithDependencies(*schema_)) {
         std::unordered_set<std::string> external_columns;
         external_columns_ = std::make_shared<std::vector<std::string>>();
@@ -77,13 +79,19 @@ class SealedFieldLayout {
     std::shared_ptr<const SealedFieldLayout>
     WithIndexMeta(IndexMetaPtr indexes) const {
         return std::make_shared<const SealedFieldLayout>(
-            schema_, scope_, std::move(indexes), mapping_);
+            schema_, scope_, std::move(indexes), mapping_, struct_bindings_);
     }
     std::shared_ptr<const SealedFieldLayout>
     WithManifestMapping(
-        std::shared_ptr<const MilvusTableFieldIdMapping> mapping) const {
+        std::shared_ptr<const MilvusTableFieldIdMapping> mapping,
+        std::shared_ptr<const ExternalStructBindings> struct_bindings =
+            nullptr) const {
         return std::make_shared<const SealedFieldLayout>(
-            schema_, scope_, index_meta_, std::move(mapping));
+            schema_,
+            scope_,
+            index_meta_,
+            std::move(mapping),
+            std::move(struct_bindings));
     }
     bool
     Matches(const SchemaPtr& schema,
@@ -152,8 +160,17 @@ class SealedFieldLayout {
     }
     bool
     HasManifestBinding(FieldId id) const {
-        return !mapping_ || !schema_->IsExternalDataField(id) ||
-               mapping_->physical_columns.count(id.get()) != 0;
+        if (!schema_->IsExternalDataField(id)) {
+            return true;
+        }
+        if (mapping_) {
+            return mapping_->physical_columns.count(id.get()) != 0;
+        }
+        return IsOrdinaryExternalStructChildBound(
+            (*schema_)[id],
+            schema_->IsOrdinaryExternalStruct(
+                schema_->GetPhysicalColumnName(id)),
+            struct_bindings_.get());
     }
     bool
     has_field(FieldId id) const {
@@ -325,6 +342,7 @@ class SealedFieldLayout {
     std::shared_ptr<const Schema> schema_;
     IndexMetaPtr index_meta_;
     std::shared_ptr<const MilvusTableFieldIdMapping> mapping_;
+    std::shared_ptr<const ExternalStructBindings> struct_bindings_;
     LoadScope scope_;
     std::vector<FieldId> field_ids_;
     std::unordered_map<std::string, bool> vortex_columns_;

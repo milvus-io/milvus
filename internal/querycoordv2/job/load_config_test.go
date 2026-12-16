@@ -14,6 +14,7 @@ import (
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
 	ext "github.com/milvus-io/milvus/pkg/v3/extension"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -33,7 +34,7 @@ func TestGenerateAlterLoadConfigMessageUsesControlChannelWithoutAckSyncUp(t *tes
 	require.NoError(t, err)
 	require.NotNil(t, msg)
 	assert.Empty(t, msg.BroadcastHeader().VChannels)
-	assert.False(t, msg.BroadcastHeader().AckSyncUp)
+	assert.Equal(t, message.BroadcastAckModeNone, msg.BroadcastHeader().AckMode)
 }
 
 // These two tests pin the reconciliation the load-placement seam upstream of

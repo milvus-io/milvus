@@ -45,7 +45,7 @@ func TestQVExternalMilvusTableUsesRealPKCandidate(t *testing.T) {
 			patch := mockey.Mock(mockey.GetMethod(loader, "LoadBloomFilterSetWithSchema")).Return([]*pkoracle.BloomFilterSet{bfs}, nil).Build()
 			t.Cleanup(func() { patch.UnPatch() })
 			realLoader := realQVSegmentLoader{loader: loader}
-			require.NoError(t, realLoader.LoadPKCandidate(ctx, local, &querypb.SegmentLoadInfo{CollectionID: 1, SegmentID: 10}))
+			require.NoError(t, realLoader.LoadPKCandidate(ctx, local, &querypb.SegmentLoadInfo{CollectionID: 1, SegmentID: 10}, false))
 			require.Equal(t, 1, patch.Times(), "real-PK stats are required even with global BF disabled")
 			var pk storage.PrimaryKey = storage.NewInt64PrimaryKey(123)
 			if pkType == schemapb.DataType_VarChar {
@@ -66,7 +66,7 @@ func TestQVExternalVirtualPKKeepsEncodedRouting(t *testing.T) {
 		},
 	}
 	local := &qvLocalSegment{segment: &segments.LocalSegment{}, collectionID: 1, collection: segments.NewCollectionWithoutSegcoreForTest(1, schema)}
-	require.NoError(t, (realQVSegmentLoader{}).LoadPKCandidate(context.Background(), local, &querypb.SegmentLoadInfo{SegmentID: 10}))
+	require.NoError(t, (realQVSegmentLoader{}).LoadPKCandidate(context.Background(), local, &querypb.SegmentLoadInfo{SegmentID: 10}, false))
 	pks := []storage.PrimaryKey{storage.NewInt64PrimaryKey(10<<32 | 1), storage.NewInt64PrimaryKey(11<<32 | 1)}
 	require.Equal(t, []bool{true, false}, local.BatchPkExist(storage.NewBatchLocationsCache(pks)))
 }
@@ -97,7 +97,7 @@ func TestQVFinalizeRunsAfterAllMetadataConsumers(t *testing.T) {
 		return nil
 	}).Build()
 	defer patch.UnPatch()
-	_, err := newQueryViewPhysicalSegmentLoader(nil, loader).Load(context.Background(), &querypb.SegmentLoadInfo{SegmentID: 10}, fakeQVCollectionRuntime{})
+	_, _, err := newQueryViewPhysicalSegmentLoader(nil, loader).LoadBase(context.Background(), &querypb.SegmentLoadInfo{SegmentID: 10}, fakeQVCollectionRuntime{})
 	require.NoError(t, err)
 	require.Equal(t, 1, patch.Times())
 }

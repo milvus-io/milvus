@@ -191,6 +191,18 @@ LoonFFIPropertiesSingleton::GetS3CrtQueueSizes() const {
 }
 
 void
+LoonFFIPropertiesSingleton::SetAzureForceFlatNamespace(bool enabled) {
+    std::unique_lock cfg_lck(config_mutex_);
+    azure_force_flat_namespace_ = enabled;
+}
+
+bool
+LoonFFIPropertiesSingleton::GetAzureForceFlatNamespace() const {
+    std::shared_lock cfg_lck(config_mutex_);
+    return azure_force_flat_namespace_;
+}
+
+void
 LoonFFIPropertiesSingleton::SetExternalIopsConfig(uint32_t initial_rate,
                                                   uint32_t max_rate) {
     std::unique_lock cfg_lck(config_mutex_);

@@ -51,6 +51,11 @@ type readSchemas struct {
 func (r *readSchemas) Prepare(_ context.Context, view walview.VChannelWALView) error {
 	r.capture = view.CaptureQueryView
 	r.captureWithContext = view.CaptureQueryViewWithContext
+	if view.CaptureReadSchema != nil {
+		r.captureWithContext = view.CaptureReadSchema
+	} else if view.CaptureQueryMetadata != nil {
+		r.captureWithContext = view.CaptureQueryMetadata
+	}
 	return nil
 }
 

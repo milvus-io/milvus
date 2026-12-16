@@ -145,35 +145,3 @@ func searchSegmentsAttempt(ctx context.Context, mgr *Manager, segments []Segment
 
 	return searchResults, nil
 }
-
-// search will search on the historical segments the target segments in historical.
-// if segIDs is not specified, it will search on all the historical segments speficied by partIDs.
-// if segIDs is specified, it will only search on the segments specified by the segIDs.
-// if partIDs is empty, it means all the partitions of the loaded collection or all the partitions loaded.
-func SearchHistorical(ctx context.Context, manager *Manager, searchReq *SearchRequest, collID int64, partIDs []int64, segIDs []int64) ([]*SearchResult, []Segment, error) {
-	if ctx.Err() != nil {
-		return nil, nil, ctx.Err()
-	}
-
-	segments, err := validateOnHistorical(ctx, manager, collID, partIDs, segIDs)
-	if err != nil {
-		return nil, nil, err
-	}
-	searchResults, err := searchSegments(ctx, manager, segments, SegmentTypeSealed, searchReq)
-	return searchResults, segments, err
-}
-
-// searchStreaming will search all the target segments in streaming
-// if partIDs is empty, it means all the partitions of the loaded collection or all the partitions loaded.
-func SearchStreaming(ctx context.Context, manager *Manager, searchReq *SearchRequest, collID int64, partIDs []int64, segIDs []int64) ([]*SearchResult, []Segment, error) {
-	if ctx.Err() != nil {
-		return nil, nil, ctx.Err()
-	}
-
-	segments, err := validateOnStream(ctx, manager, collID, partIDs, segIDs)
-	if err != nil {
-		return nil, nil, err
-	}
-	searchResults, err := searchSegments(ctx, manager, segments, SegmentTypeGrowing, searchReq)
-	return searchResults, segments, err
-}

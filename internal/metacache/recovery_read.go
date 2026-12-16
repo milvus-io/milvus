@@ -51,7 +51,9 @@ type RecoveryRead struct {
 // Segment reads are bounded to MetaStoreCfg.ReadConcurrency in-flight and
 // buffered unnormalized collections; backpressure pauses further reads until
 // LoadFromRecovery consumes and normalizes earlier collections.
-func StartRecoveryRead(ctx context.Context, catalog metastore.DataCoordCatalog, collectionIDs []int64) *RecoveryRead {
+// Text index log paths are rebuilt under chunkManagerRootPath, matching
+// LoadFromCatalog.
+func StartRecoveryRead(ctx context.Context, catalog metastore.GenericCatalog, chunkManagerRootPath string, collectionIDs []int64) *RecoveryRead {
 	readCtx, cancel := context.WithCancel(ctx)
 	concurrency := max(1, paramtable.Get().MetaStoreCfg.ReadConcurrency.GetAsInt())
 	ids := slices.Clone(collectionIDs)
@@ -110,7 +112,7 @@ func StartRecoveryRead(ctx context.Context, catalog metastore.DataCoordCatalog, 
 					}
 
 					id := ids[idx]
-					segments, err := catalog.ListSegments(readCtx, id)
+					segments, err := metastore.ListSegments(readCtx, catalog, id, chunkManagerRootPath)
 					if err != nil {
 						<-permits
 						setErr(err)
@@ -137,7 +139,7 @@ func StartRecoveryRead(ctx context.Context, catalog metastore.DataCoordCatalog, 
 		return struct{}{}, readCtx.Err()
 	})
 	r.checkpoints = conc.Go(func() (map[string]*msgpb.MsgPosition, error) {
-		return catalog.ListChannelCheckpoint(readCtx)
+		return metastore.ListChannelCheckpoints(readCtx, catalog)
 	})
 	return r
 }

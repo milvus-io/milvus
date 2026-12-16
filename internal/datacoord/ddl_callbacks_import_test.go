@@ -39,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/ddl"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
+	"github.com/milvus-io/milvus/internal/metastore"
 	datacoordkv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	mocks2 "github.com/milvus-io/milvus/internal/mocks"
@@ -1011,17 +1012,17 @@ func (m *mockBalancerImpl) GetLatestChannelAssignment() (*channel.WatchChannelAs
 	return result, nil
 }
 
-func newTestImportMeta(t *testing.T) (bulkimport.ImportMeta, *mocks.DataCoordCatalog) {
+func newTestImportMeta(t *testing.T) (bulkimport.ImportMeta, *mocks.GenericCatalog) {
 	publication := mockey.Mock((*Server).refreshImportDataView).Return(nil, nil).Build()
 	t.Cleanup(func() { publication.UnPatch() })
-	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListImportJobs(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListPreImportTasks(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListPreImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListImportTasks(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog := mocks.NewGenericCatalog(t)
+	catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil).Maybe()
 
 	alloc := allocator.NewMockAllocator(t)
 	importMeta, err := bulkimport.NewImportMeta(context.Background(), catalog, alloc, nil)
@@ -1407,7 +1408,7 @@ func testBroadcastTargetsDataVchannels(t *testing.T, broadcastFn func(*Server, c
 	require.NotNil(t, capture.Captured, "Broadcast must have been called")
 	assert.ElementsMatch(t, wantVchannels, capture.Captured.BroadcastHeader().VChannels,
 		"broadcast must target the job's data vchannels; the broadcaster adds the control channel")
-	assert.False(t, capture.Captured.BroadcastHeader().AckSyncUp)
+	assert.Equal(t, message.BroadcastAckModeNone, capture.Captured.BroadcastHeader().AckMode)
 }
 
 // CommitImport targets business channels and CChannel for the unified callback.
@@ -1438,7 +1439,11 @@ func TestBroadcastCommitImportMessagePreservesJobProtocol(t *testing.T) {
 				require.NotNil(t, capture.Captured)
 				msg := message.MustAsSpecializedBroadcastMessage[*message.CommitImportMessageHeader, *message.CommitImportMessageBody](capture.Captured)
 				assert.Equal(t, coordinator, msg.Header().GetCommitByCoordinator())
-				assert.Equal(t, coordinator, msg.BroadcastHeader().AckSyncUp,
+				expectedMode := message.BroadcastAckModeNone
+				if coordinator {
+					expectedMode = message.BroadcastAckModeSyncUp
+				}
+				assert.Equal(t, expectedMode, msg.BroadcastHeader().AckMode,
 					"coordinator commits wait for query MVCC publication; legacy commits retain FastAck")
 			}
 		})

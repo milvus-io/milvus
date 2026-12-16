@@ -56,7 +56,7 @@ const (
 	// Load admission defaults apply only when async loading is enabled and the
 	// corresponding parameter is absent. Explicit values, including 0, win.
 	DefaultLoadTransientBudgetBytes       = 2 * 1024 * 1024 * 1024
-	DefaultLoadAdmissionSlotsPerCPU       = 10
+	DefaultLoadAdmissionSlotsPerCPU       = 20
 	DefaultJSONStatsBuildMaxInflightBytes = 512 * 1024 * 1024
 	// DefaultLoadFieldDataReadWindowSizeBytes is the default threshold
 	// for a Storage V3 field-data async read window.
@@ -72,6 +72,7 @@ const (
 	DefaultStorageIopsInitialRate              = uint32(2000)
 	DefaultStorageIopsMaxRate                  = uint32(5000)
 	DefaultSearchFanoutPoolSizeRatio           = 2
+	DefaultKnowhereFetchThreadPoolMaxSize      = 100
 
 	DefaultSessionTTL        = 15 // s
 	DefaultSessionRetryTimes = 30
@@ -521,7 +522,8 @@ type commonConfig struct {
 	FileResourceCacheTTL        ParamItem `refreshable:"false"`
 
 	// group by
-	GroupByMaxGroups ParamItem `refreshable:"false"`
+	PercentileBuckets ParamItem `refreshable:"true"`
+	GroupByMaxGroups  ParamItem `refreshable:"false"`
 }
 
 // TalonNamespace returns the cloud namespace shared by Talon reads and prewarming.
@@ -2114,8 +2116,8 @@ If enabled, IPv6 ULA/global addresses will be prioritized ahead of IPv4.`,
 	p.FileResourceMaxFileSize = ParamItem{
 		Key:          "common.fileResource.maxFileSize",
 		Version:      "3.0",
-		DefaultValue: "64m",
-		Doc:          "Maximum bytes accepted by a new AddFileResource registration, including actual reads. Existing registrations are not rechecked; must be positive.",
+		DefaultValue: "256m",
+		Doc:          "Maximum bytes accepted per new file resource, checked against both the reported size and actual reads. Set to 0 for unlimited size.",
 		Export:       true,
 		Formatter: func(v string) string {
 			value := strings.ToLower(v)
@@ -2141,8 +2143,8 @@ If enabled, IPv6 ULA/global addresses will be prioritized ahead of IPv4.`,
 				multiplier = 1024
 			}
 			size, err := strconv.ParseInt(value, 10, 64)
-			if err != nil || size <= 0 || size > math.MaxInt64/multiplier {
-				return "64m"
+			if err != nil || size < 0 || size > math.MaxInt64/multiplier {
+				return p.FileResourceMaxFileSize.DefaultValue
 			}
 			return v
 		},
@@ -2195,6 +2197,8 @@ If enabled, IPv6 ULA/global addresses will be prioritized ahead of IPv4.`,
 		},
 	}
 	p.GroupByMaxGroups.Init(base.mgr)
+	p.PercentileBuckets = ParamItem{Key: "common.percentile.defaultBuckets", Version: "3.1.0", DefaultValue: "1024", Doc: "Equal-depth summary buckets per segment, group and input field.", Export: true}
+	p.PercentileBuckets.Init(base.mgr)
 }
 
 type gpuConfig struct {
@@ -2876,6 +2880,8 @@ type proxyConfig struct {
 	EnableAutoLoad                    ParamItem `refreshable:"true"`
 	DDLConcurrency                    ParamItem `refreshable:"true"`
 	DCLConcurrency                    ParamItem `refreshable:"true"`
+	ExecuteDQLMaxTaskNum              ParamItem `refreshable:"false"`
+	ExecuteDQLMaxConcurrencyPerTask   ParamItem `refreshable:"true"`
 	ShardLeaderCacheInterval          ParamItem `refreshable:"false"`
 	ReplicaSelectionPolicy            ParamItem `refreshable:"true"`
 	LatencyWeightedDecay              ParamItem `refreshable:"true"`
@@ -2898,6 +2904,8 @@ type proxyConfig struct {
 	ResolveAliasForPrivilege          ParamItem `refreshable:"true"`
 	MaxVarCharLength                  ParamItem `refreshable:"false"`
 	MaxTextLength                     ParamItem `refreshable:"false"`
+	EnableBlobType                    ParamItem `refreshable:"false"`
+	MaxBlobLength                     ParamItem `refreshable:"false"`
 	MaxArrayCapacity                  ParamItem `refreshable:"true"`
 	MaxIndexParamsSize                ParamItem `refreshable:"true"`
 	MaxResultEntries                  ParamItem `refreshable:"true"`
@@ -3215,6 +3223,25 @@ func (p *proxyConfig) init(base *BaseTable) {
 		Export:       true,
 	}
 	p.DCLConcurrency.Init(base.mgr)
+
+	p.ExecuteDQLMaxTaskNum = ParamItem{
+		Key:          "proxy.executeDQL.maxTaskNum",
+		Version:      "3.1.0",
+		DefaultValue: "64",
+		Formatter:    positiveProxyLimitFormatter("64"),
+		Doc:          "The maximum number of concurrent workers and waiting batches in the ExecuteDQL scheduler queue.",
+		Export:       true,
+	}
+	p.ExecuteDQLMaxTaskNum.Init(base.mgr)
+
+	p.ExecuteDQLMaxConcurrencyPerTask = ParamItem{
+		Key:          "proxy.executeDQL.maxConcurrencyPerTask",
+		Version:      "3.1.0",
+		DefaultValue: "16",
+		Doc:          "Maximum number of active Search items per ExecuteDQL batch, capped by proxy.executeDQL.maxTaskNum. Values below 1 use 1.",
+		Export:       true,
+	}
+	p.ExecuteDQLMaxConcurrencyPerTask.Init(base.mgr)
 
 	p.GinLogging = ParamItem{
 		Key:          "proxy.ginLogging",
@@ -3561,6 +3588,24 @@ please adjust in embedded Milvus: false`,
 		Doc:          "maximum number of characters for a row of the text field",
 	}
 	p.MaxTextLength.Init(base.mgr)
+
+	p.EnableBlobType = ParamItem{
+		Key:          "proxy.enableBlobType",
+		Version:      "3.1.0",
+		DefaultValue: "false",
+		Doc:          "Experimental: allow BLOB fields in collection schemas",
+		Export:       false,
+	}
+	p.EnableBlobType.Init(base.mgr)
+
+	p.MaxBlobLength = ParamItem{
+		Key:          "proxy.maxBlobLength",
+		Version:      "3.1.0",
+		DefaultValue: strconv.Itoa(65535), // 64K
+		Doc:          "Experimental: upper bound in bytes for the max_length of a BLOB field",
+		Export:       false,
+	}
+	p.MaxBlobLength.Init(base.mgr)
 
 	p.MaxArrayCapacity = ParamItem{
 		Key:          "proxy.maxArrayCapacity",
@@ -4787,6 +4832,7 @@ type queryNodeConfig struct {
 	StatsPublishInterval ParamItem `refreshable:"true"`
 
 	// segcore
+	KnowhereFetchThreadPoolMaxSize     ParamItem `refreshable:"true"`
 	KnowhereFetchThreadPoolSize        ParamItem `refreshable:"true"`
 	KnowhereThreadPoolSize             ParamItem `refreshable:"true"`
 	SearchFanoutPoolSizeRatio          ParamItem `refreshable:"true"`
@@ -4798,6 +4844,9 @@ type queryNodeConfig struct {
 	InterimIndexSubDim                 ParamItem `refreshable:"false"`
 	InterimIndexRefineRatio            ParamItem `refreshable:"false"`
 	InterimIndexBuildRatio             ParamItem `refreshable:"false"`
+	InterimIndexAsyncBuild             ParamItem `refreshable:"true"`
+	InterimIndexAsyncFinalizeBudgetMs  ParamItem `refreshable:"true"`
+	InterimIndexAsyncCatchupDeadlineMs ParamItem `refreshable:"true"`
 	InterimIndexRefineQuantType        ParamItem `refreshable:"false"`
 	InterimIndexRefineWithQuant        ParamItem `refreshable:"false"`
 	DenseVectorInterminIndexType       ParamItem `refreshable:"false"`
@@ -4871,18 +4920,19 @@ type queryNodeConfig struct {
 	ReadAheadPolicy     ParamItem `refreshable:"false"`
 	ChunkCacheWarmingUp ParamItem `refreshable:"true"`
 
-	MaxUnsolvedQueueSize  ParamItem `refreshable:"true"`
-	MaxQueueWaitRatio     ParamItem `refreshable:"true"`
-	MaxQueueWait          ParamItem `refreshable:"true"`
-	MaxReadConcurrency    ParamItem `refreshable:"true"`
-	MaxGpuReadConcurrency ParamItem `refreshable:"false"`
-	MaxGroupNQ            ParamItem `refreshable:"true"`
-	NQMergeRatio          ParamItem `refreshable:"true"`
-	MaxDeadlineMergeGap   ParamItem `refreshable:"true"`
-	TopKMergeRatio        ParamItem `refreshable:"true"`
-	CPURatio              ParamItem `refreshable:"true"`
-	GracefulStopTimeout   ParamItem `refreshable:"false"`
-	MigrateDataTimeout    ParamItem `refreshable:"false"`
+	MaxUnsolvedQueueSize   ParamItem `refreshable:"true"`
+	MaxQueueWaitRatio      ParamItem `refreshable:"true"`
+	MaxQueueWait           ParamItem `refreshable:"true"`
+	QueueWaitSustainWindow ParamItem `refreshable:"true"`
+	MaxReadConcurrency     ParamItem `refreshable:"true"`
+	MaxGpuReadConcurrency  ParamItem `refreshable:"false"`
+	MaxGroupNQ             ParamItem `refreshable:"true"`
+	NQMergeRatio           ParamItem `refreshable:"true"`
+	MaxDeadlineMergeGap    ParamItem `refreshable:"true"`
+	TopKMergeRatio         ParamItem `refreshable:"true"`
+	CPURatio               ParamItem `refreshable:"true"`
+	GracefulStopTimeout    ParamItem `refreshable:"false"`
+	MigrateDataTimeout     ParamItem `refreshable:"false"`
 
 	EnableResultZeroCopy ParamItem `refreshable:"true"`
 
@@ -4912,6 +4962,7 @@ type queryNodeConfig struct {
 	SchedulePolicyName                    ParamItem `refreshable:"false"`
 	SchedulePolicyTaskQueueExpire         ParamItem `refreshable:"true"`
 	SchedulePolicyTaskDeadlineAdvance     ParamItem `refreshable:"true"`
+	SchedulePolicyTaskCleanupInterval     ParamItem `refreshable:"true"`
 	SchedulePolicyEnableCrossUserGrouping ParamItem `refreshable:"true"`
 	SchedulePolicyMaxPendingTaskPerUser   ParamItem `refreshable:"true"`
 
@@ -5007,6 +5058,7 @@ type queryNodeConfig struct {
 	TakeForOutputResultCountLimit      ParamItem `refreshable:"true"`
 	ExternalCollectionSamplePerSegment ParamItem `refreshable:"true"`
 	ExternalCollectionSampleRows       ParamItem `refreshable:"true"`
+	StringJSONMemoryFactor             ParamItem `refreshable:"true"`
 	ExternalCollectionRawDataFactor    ParamItem `refreshable:"true"`
 
 	// query view recovery
@@ -5516,26 +5568,37 @@ If set to 0, time based eviction is disabled.`,
 	}
 	p.SearchFanoutPoolSizeRatio.Init(base.mgr)
 
+	p.KnowhereFetchThreadPoolMaxSize = ParamItem{
+		Key:          "queryNode.segcore.knowhereFetchThreadPoolMaxSize",
+		Version:      "3.1.0",
+		DefaultValue: strconv.Itoa(DefaultKnowhereFetchThreadPoolMaxSize),
+		Formatter: func(v string) string {
+			if limit, err := strconv.ParseUint(v, 10, 32); err != nil || limit == 0 {
+				return strconv.Itoa(DefaultKnowhereFetchThreadPoolMaxSize)
+			}
+			return v
+		},
+		Doc:    "Maximum number of threads in the Knowhere object storage fetch pool. Invalid or non-positive values use the default of 100.",
+		Export: true,
+	}
+	p.KnowhereFetchThreadPoolMaxSize.Init(base.mgr)
+
 	p.KnowhereFetchThreadPoolSize = ParamItem{
 		Key:          "queryNode.segcore.knowhereFetchThreadPoolNumRatio",
 		Version:      "2.6.0",
 		DefaultValue: "16",
 		Formatter: func(v string) string {
 			factor := getAsFloat(v)
-			if factor <= 0 {
+			if factor <= 0 || math.IsNaN(factor) || math.IsInf(factor, 0) {
 				factor = 1
-			} else if factor > 32 {
-				factor = 32
 			}
-			knowhereFetchThreadPoolSize := uint32(float64(hardware.GetCPUNum()) * factor)
-			// avoid too many threads
-			if knowhereFetchThreadPoolSize > 100 {
-				knowhereFetchThreadPoolSize = 100
-			}
-			return strconv.FormatUint(uint64(knowhereFetchThreadPoolSize), 10)
+			// Apply the limit before converting large products to an integer.
+			limit := p.KnowhereFetchThreadPoolMaxSize.GetAsUint32()
+			threads := min(float64(hardware.GetCPUNum())*factor, float64(limit))
+			return strconv.FormatUint(uint64(max(1, threads)), 10)
 		},
-		Doc:    "The number of threads in knowhere's fetch thread pool for object storage. The pool size will multiply with knowhereThreadPoolNumRatio([1, 32])",
-		Export: false,
+		Doc:    "Fetch threads per CPU core, limited by knowhereFetchThreadPoolMaxSize. Invalid or non-positive ratios use 1. The pool has at least one thread.",
+		Export: true,
 	}
 	p.KnowhereFetchThreadPoolSize.Init(base.mgr)
 
@@ -5778,6 +5841,50 @@ This defaults to true, indicating that Milvus creates temporary index for growin
 	}
 	p.InterimIndexBuildRatio.Init(base.mgr)
 
+	p.InterimIndexAsyncBuild = ParamItem{
+		Key:          "queryNode.segcore.interimIndex.asyncGrowingBuild",
+		Version:      "3.0.8",
+		DefaultValue: "false",
+		Doc: `build the first growing interim index in a background pool instead of on the insert path.
+Hot-updatable; a change only affects growing segments created afterwards.
+Set true to enable the asynchronous build; false keeps the legacy synchronous build.`,
+		Export: true,
+	}
+	p.InterimIndexAsyncBuild.Init(base.mgr)
+
+	p.InterimIndexAsyncFinalizeBudgetMs = ParamItem{
+		Key:          "queryNode.segcore.interimIndex.asyncGrowingFinalizeBudgetMs",
+		Version:      "3.0.8",
+		DefaultValue: "20",
+		Formatter: func(v string) string {
+			if getAsInt(v) <= 0 {
+				return "20"
+			}
+			return v
+		},
+		Doc: `maximum estimated time in milliseconds allowed for the final locked catch-up of an async growing interim index.
+Hot-updatable; a change only affects growing segments created afterwards.`,
+		Export: true,
+	}
+	p.InterimIndexAsyncFinalizeBudgetMs.Init(base.mgr)
+
+	p.InterimIndexAsyncCatchupDeadlineMs = ParamItem{
+		Key:          "queryNode.segcore.interimIndex.asyncGrowingCatchupDeadlineMs",
+		Version:      "3.0.8",
+		DefaultValue: "30000",
+		Formatter: func(v string) string {
+			if getAsInt(v) <= 0 {
+				return "30000"
+			}
+			return v
+		},
+		Doc: `maximum total time in milliseconds for async growing interim-index catch-up after the first build.
+When the deadline expires before the final gap fits the finalize budget, the unpublished index is discarded and the segment permanently falls back to raw search.
+Hot-updatable; a change only affects growing segments created afterwards.`,
+		Export: true,
+	}
+	p.InterimIndexAsyncCatchupDeadlineMs.Init(base.mgr)
+
 	p.LoadMemoryUsageFactor = ParamItem{
 		Key:          "queryNode.loadMemoryUsageFactor",
 		Version:      "2.0.0",
@@ -6010,11 +6117,9 @@ However, this optimization may come at the cost of a slight decrease in query la
 		Key:          "queryNode.scheduler.maxQueueWaitRatio",
 		Version:      "3.0.0",
 		DefaultValue: "0.15",
-		Doc: `The share of the time a read task has left when it is queued that it may wait in the queue.
-A task that would wait longer is refused as too many requests when it is queued, so that the Proxy can turn to another replica.
-Once let in, a task runs even if it waits past this limit; it is dropped only after waiting four times the limit.
-Without another eligible replica, the refusal reaches the caller. Tasks labeled DeleteQueryLabel are exempt from this wait limit; queue capacity and deadlines still apply.
-0 disables the limit: a task waits until it is executed or its deadline passes.`,
+		Doc: `Share of the remaining RPC deadline allocated to initial QueryView queueing.
+A sustained wait above half this budget rejects new submissions. The first primary claim ends the budget.
+A nonpositive ratio disables both queue wait checks. RPC deadlines and capacity limits still apply.`,
 		Export: true,
 	}
 	p.MaxQueueWaitRatio.Init(base.mgr)
@@ -6028,6 +6133,16 @@ Without another eligible replica, the refusal reaches the caller. Tasks labeled 
 		Export:       true,
 	}
 	p.MaxQueueWait.Init(base.mgr)
+
+	p.QueueWaitSustainWindow = ParamItem{
+		Key:          "queryNode.scheduler.queueWaitSustainWindow",
+		Version:      "3.1.0",
+		DefaultValue: "100ms",
+		Doc:          "Window for the minimum time to first dispatch per resource class. Zero checks only the current queue head. Bare numbers are milliseconds.",
+		Formatter:    formatDurationWithMillisecondFallback,
+		Export:       true,
+	}
+	p.QueueWaitSustainWindow.Init(base.mgr)
 
 	p.MaxGroupNQ = ParamItem{
 		Key:          "queryNode.grouping.maxNQ",
@@ -6327,6 +6442,15 @@ user-task-polling:
 		Export:       true,
 	}
 	p.SchedulePolicyTaskDeadlineAdvance.Init(base.mgr)
+	p.SchedulePolicyTaskCleanupInterval = ParamItem{
+		Key:          "queryNode.scheduler.scheduleReadPolicy.taskCleanupInterval",
+		Version:      "3.1.0",
+		DefaultValue: "1ms",
+		Doc:          "Minimum interval between two scans for expired queued query node read tasks when the queue is full. It supports duration strings such as 1ms and 500us. A bare number is interpreted as milliseconds for compatibility. Set 0 to scan on every incoming request.",
+		Formatter:    formatDurationWithMillisecondFallback,
+		Export:       true,
+	}
+	p.SchedulePolicyTaskCleanupInterval.Init(base.mgr)
 	p.SchedulePolicyEnableCrossUserGrouping = ParamItem{
 		Key:          "queryNode.scheduler.scheduleReadPolicy.enableCrossUserGrouping",
 		Version:      "2.3.0",
@@ -6420,7 +6544,7 @@ user-task-polling:
 			`field-data and index loaders. Each ` +
 			`window, batch, or stream slice reserves one slot together with its ` +
 			`transient bytes until its temporary data is released after consumption ` +
-			`or finalization. When unset, defaults to ten times the CPU count reported ` +
+			`or finalization. When unset, defaults to 20 times the CPU count reported ` +
 			`by Milvus at initialization with queryNode.segcore.load.asyncReadEnabled ` +
 			`enabled, otherwise 0. Explicit values apply regardless of that switch; ` +
 			`0 disables the slot limit. Async metadata operations also reserve one slot.`,
@@ -6845,6 +6969,15 @@ user-task-polling:
 	}
 	p.ExternalCollectionSampleRows.Init(base.mgr)
 
+	p.StringJSONMemoryFactor = ParamItem{
+		Key:          "queryNode.stringJSONMemoryFactor",
+		Version:      "3.1.0",
+		DefaultValue: "1",
+		Doc:          "Memory multiplier for non-mmap column groups containing String, VarChar or JSON in regular collections. Applies to QueryCoord autoscaling and QueryNode loading. Set to 2 for the legacy estimate.",
+		Export:       false,
+	}
+	p.StringJSONMemoryFactor.Init(base.mgr)
+
 	p.ExternalCollectionRawDataFactor = ParamItem{
 		Key:          "queryNode.externalCollection.rawDataFactor",
 		Version:      "3.0.0",
@@ -6991,12 +7124,21 @@ type dataCoordConfig struct {
 	LevelZeroCompactionForceSelectAll        ParamItem `refreshable:"true"`
 
 	// Garbage Collection
-	EnableGarbageCollection                ParamItem `refreshable:"false"`
-	GCInterval                             ParamItem `refreshable:"false"`
-	PKIndexGCInterval                      ParamItem `refreshable:"false"`
-	PKIndexGCGrace                         ParamItem `refreshable:"false"`
-	PKIndexManifestRetainVersions          ParamItem `refreshable:"false"`
-	PKIndexManifestRetainDuration          ParamItem `refreshable:"false"`
+	EnableGarbageCollection       ParamItem `refreshable:"false"`
+	GCInterval                    ParamItem `refreshable:"false"`
+	PKIndexGCInterval             ParamItem `refreshable:"false"`
+	PKIndexGCGrace                ParamItem `refreshable:"false"`
+	PKIndexManifestRetainVersions ParamItem `refreshable:"false"`
+	PKIndexManifestRetainDuration ParamItem `refreshable:"false"`
+
+	PKIndexCompactionL0Trigger             ParamItem `refreshable:"true"`
+	PKIndexCompactionMinMergeRuns          ParamItem `refreshable:"true"`
+	PKIndexCompactionSizeRatio             ParamItem `refreshable:"true"`
+	PKIndexCompactionSpaceAmpRatio         ParamItem `refreshable:"true"`
+	PKIndexCompactionMaxInputBytes         ParamItem `refreshable:"true"`
+	PKIndexCompactionMaxInputTables        ParamItem `refreshable:"true"`
+	PKIndexCompactionMaxConcurrent         ParamItem `refreshable:"true"`
+	PKIndexCompactionTargetFileSize        ParamItem `refreshable:"true"`
 	GCMissingTolerance                     ParamItem `refreshable:"false"`
 	GCDropTolerance                        ParamItem `refreshable:"false"`
 	GCRemoveConcurrent                     ParamItem `refreshable:"false"`
@@ -7034,6 +7176,7 @@ type dataCoordConfig struct {
 
 	// segment change staging
 	SegmentChangeEnabled         ParamItem `refreshable:"true"`
+	SegmentChangeCheckInterval   ParamItem `refreshable:"false"`
 	SegmentChangeStagingTimeout  ParamItem `refreshable:"true"`
 	SegmentChangeGroupMaxMembers ParamItem `refreshable:"true"`
 
@@ -7081,6 +7224,7 @@ type dataCoordConfig struct {
 
 	ClusteringCompactionSlotUsage        ParamItem `refreshable:"true"`
 	MixCompactionSlotUsage               ParamItem `refreshable:"true"`
+	PKIndexCompactionSlotUsage           ParamItem `refreshable:"false"`
 	L0DeleteCompactionSlotUsage          ParamItem `refreshable:"true"`
 	BumpSchemaVersionCompactionSlotUsage ParamItem `refreshable:"true"`
 	IndexTaskSlotUsage                   ParamItem `refreshable:"true"`
@@ -7103,7 +7247,8 @@ type dataCoordConfig struct {
 	TaskResourceCopySegmentMemory        ParamItem `refreshable:"true"`
 	TaskResourceExternalRefreshMemory    ParamItem `refreshable:"true"`
 
-	EnableSortCompaction       ParamItem `refreshable:"true"`
+	EnableSortCompaction       ParamItem `refreshable:"true"` // deprecated: PK-lookup readiness is governed by SegmentPKReadyPolicy
+	SegmentPKReadyPolicy       ParamItem `refreshable:"true"`
 	TaskCheckInterval          ParamItem `refreshable:"true"`
 	SortCompactionTriggerCount ParamItem `refreshable:"true"`
 	StatsTaskPendingLimit      ParamItem `refreshable:"true"`
@@ -8105,6 +8250,78 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 	}
 	p.PKIndexManifestRetainDuration.Init(base.mgr)
 
+	p.PKIndexCompactionL0Trigger = ParamItem{
+		Key:          "dataCoord.pkindex.compaction.l0Trigger",
+		Version:      "3.1.0-beta",
+		DefaultValue: "4",
+		Doc:          "Number of flushed (L0) tables of a vchannel that triggers their merge into a run.",
+		Export:       true,
+	}
+	p.PKIndexCompactionL0Trigger.Init(base.mgr)
+
+	p.PKIndexCompactionMinMergeRuns = ParamItem{
+		Key:          "dataCoord.pkindex.compaction.minMergeRuns",
+		Version:      "3.1.0-beta",
+		DefaultValue: "4",
+		Doc:          "Minimum number of consecutive runs of similar size that merge into one run.",
+		Export:       true,
+	}
+	p.PKIndexCompactionMinMergeRuns.Init(base.mgr)
+
+	p.PKIndexCompactionSizeRatio = ParamItem{
+		Key:          "dataCoord.pkindex.compaction.sizeRatio",
+		Version:      "3.1.0-beta",
+		DefaultValue: "4.0",
+		Doc:          "Runs merge together only when the largest is at most this many times the smallest.",
+		Export:       true,
+	}
+	p.PKIndexCompactionSizeRatio.Init(base.mgr)
+
+	p.PKIndexCompactionSpaceAmpRatio = ParamItem{
+		Key:          "dataCoord.pkindex.compaction.spaceAmpRatio",
+		Version:      "3.1.0-beta",
+		DefaultValue: "1.0",
+		Doc:          "All tables merge into one run when the bytes outside the oldest run reach this many times the oldest run.",
+		Export:       true,
+	}
+	p.PKIndexCompactionSpaceAmpRatio.Init(base.mgr)
+
+	p.PKIndexCompactionMaxInputBytes = ParamItem{
+		Key:          "dataCoord.pkindex.compaction.maxInputBytes",
+		Version:      "3.1.0-beta",
+		DefaultValue: "8589934592",
+		Doc:          "Maximum input bytes of one compaction of a flushed-table merge or a size-tiered merge, unit: byte.",
+		Export:       true,
+	}
+	p.PKIndexCompactionMaxInputBytes.Init(base.mgr)
+
+	p.PKIndexCompactionMaxInputTables = ParamItem{
+		Key:          "dataCoord.pkindex.compaction.maxInputTables",
+		Version:      "3.1.0-beta",
+		DefaultValue: "64",
+		Doc:          "Maximum number of flushed tables in one compaction.",
+		Export:       true,
+	}
+	p.PKIndexCompactionMaxInputTables.Init(base.mgr)
+
+	p.PKIndexCompactionMaxConcurrent = ParamItem{
+		Key:          "dataCoord.pkindex.compaction.maxConcurrent",
+		Version:      "3.1.0-beta",
+		DefaultValue: "16",
+		Doc:          "Maximum number of compaction tasks in flight across all vchannels.",
+		Export:       true,
+	}
+	p.PKIndexCompactionMaxConcurrent.Init(base.mgr)
+
+	p.PKIndexCompactionTargetFileSize = ParamItem{
+		Key:          "dataCoord.pkindex.compaction.targetFileSize",
+		Version:      "3.1.0-beta",
+		DefaultValue: "134217728",
+		Doc:          "An output table is closed when its entries reach this many bytes, unit: byte. Positive values below 1 MiB are raised to 1 MiB.",
+		Export:       true,
+	}
+	p.PKIndexCompactionTargetFileSize.Init(base.mgr)
+
 	p.GCScanIntervalInHour = ParamItem{
 		Key:          "dataCoord.gc.scanInterval",
 		Version:      "2.4.0",
@@ -8359,10 +8576,25 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 		Key:          "dataCoord.segmentChange.enabled",
 		Version:      "3.0.4",
 		DefaultValue: "false",
-		Doc:          "Experimental opt-in for staged segment membership publication. Do not enable in production until L0 and clustering fairness is implemented: continuous Flush-to-Sort groups can starve L0 delete and clustering compaction. Existing groups finish after disabling this switch. Flush keeps its synchronous version handshake; content-only updates retain their existing protocol.",
+		Doc:          "Stage segment membership changes until outputs are ready for queries. Leave disabled in production until L0 and clustering compaction have bounded admission. Existing groups finish after this switch is disabled.",
 		Export:       true,
 	}
 	p.SegmentChangeEnabled.Init(base.mgr)
+
+	p.SegmentChangeCheckInterval = ParamItem{
+		Key:          "dataCoord.segmentChange.checkInterval",
+		Version:      "3.0.0",
+		DefaultValue: "1",
+		Export:       true,
+		Doc:          "Retry interval in seconds for pending segment change publication. Notifications drive immediate checks; dataCoord.taskCheckInterval controls full reconciliation and cleanup. Requires restart.",
+		Formatter: func(value string) string {
+			if getAsInt64(value) < 1 {
+				return "1"
+			}
+			return value
+		},
+	}
+	p.SegmentChangeCheckInterval.Init(base.mgr)
 
 	p.SegmentChangeStagingTimeout = ParamItem{
 		Key:          "dataCoord.segmentChange.stagingTimeout",
@@ -9031,6 +9263,15 @@ re-ingesting. A job that timed out before applying carries 0 and left the collec
 	}
 	p.MixCompactionSlotUsage.Init(base.mgr)
 
+	p.PKIndexCompactionSlotUsage = ParamItem{
+		Key:          "dataCoord.slot.pkindexCompactionUsage",
+		Version:      "3.1.0-beta",
+		DefaultValue: "4",
+		Doc:          "The slot usage of a primary key index compaction task.",
+		Export:       true,
+	}
+	p.PKIndexCompactionSlotUsage.Init(base.mgr)
+
 	p.L0DeleteCompactionSlotUsage = ParamItem{
 		Key:          "dataCoord.slot.l0DeleteCompactionUsage",
 		Version:      "2.4.6",
@@ -9216,7 +9457,7 @@ re-ingesting. A job that timed out before applying carries 0 and left the collec
 	p.EnableSortCompaction = ParamItem{
 		Key:          "dataCoord.sortCompaction.enable",
 		Version:      "2.5.0",
-		Doc:          "enable sort compaction",
+		Doc:          "enable sort compaction (deprecated: PK-lookup readiness is governed by dataCoord.segmentPKReadyPolicy; this switch now only feeds the auto fallback and sort-compaction scheduling)",
 		FallbackKeys: []string{"dataCoord.statsTask.enable"},
 		DefaultValue: "true",
 		PanicIfEmpty: false,
@@ -9224,6 +9465,23 @@ re-ingesting. A job that timed out before applying carries 0 and left the collec
 		Forbidden:    true,
 	}
 	p.EnableSortCompaction.Init(base.mgr)
+
+	p.SegmentPKReadyPolicy = ParamItem{
+		Key:     "dataCoord.segmentPKReadyPolicy",
+		Version: "3.1.0",
+		Doc: `Explicit PK-lookup readiness policy for segments (design: segment-local PK lookup index).
+Valid values: [auto, sorted, pk_indexed, either, none].
+auto (default): pk_indexed-preferred (decision 2026-12-03) — sortCompaction.enable=true -> either (a persisted pk_indexed artifact is accepted; legacy sorted segments still tolerated through the migration window), false -> none.
+sorted: a segment is PK-ready only when physically PK-ordered (data_sorted); a pk_indexed artifact does not exempt.
+pk_indexed: a segment is PK-ready only when a PK lookup index artifact is persisted; data_sorted alone does not exempt.
+either: a segment is PK-ready when physically PK-ordered OR a persisted PK lookup index exists (accepts segments upgraded from the legacy sorted layout).
+none: no PK-lookup readiness gate — every segment is ready.
+Only the PK-lookup readiness gate (segmentReadiness.PKLookupReady) is governed by this policy; sort-compaction scheduling keeps following dataCoord.sortCompaction.enable.`,
+		DefaultValue: "auto",
+		PanicIfEmpty: false,
+		Export:       true,
+	}
+	p.SegmentPKReadyPolicy.Init(base.mgr)
 
 	p.TaskCheckInterval = ParamItem{
 		Key:          "dataCoord.taskCheckInterval",
@@ -9337,6 +9595,10 @@ re-ingesting. A job that timed out before applying carries 0 and left the collec
 // /////////////////////////////////////////////////////////////////////////////
 // --- datanode ---
 type dataNodeConfig struct {
+	PKIndexCompactionTerminalTaskTTL ParamItem `refreshable:"false"`
+	PKIndexCompactionParallelism     ParamItem `refreshable:"false"`
+	PKIndexCompactionDiskMargin      ParamItem `refreshable:"false"`
+
 	FlowGraphMaxQueueLength           ParamItem `refreshable:"false"`
 	FlowGraphMaxParallelism           ParamItem `refreshable:"false"`
 	MaxParallelSyncTaskNum            ParamItem `refreshable:"false"`
@@ -9435,6 +9697,33 @@ type dataNodeConfig struct {
 }
 
 func (p *dataNodeConfig) init(base *BaseTable) {
+	p.PKIndexCompactionTerminalTaskTTL = ParamItem{
+		Key:          "dataNode.pkindex.compaction.terminalTaskTTL",
+		Version:      "3.1.0-beta",
+		DefaultValue: "600",
+		Doc:          "A finished or failed compaction task that no coordinator queried for this time is deleted, unit: second.",
+		Export:       true,
+	}
+	p.PKIndexCompactionTerminalTaskTTL.Init(base.mgr)
+
+	p.PKIndexCompactionParallelism = ParamItem{
+		Key:          "dataNode.pkindex.compaction.parallelism",
+		Version:      "3.1.0-beta",
+		DefaultValue: "4",
+		Doc:          "Maximum number of compaction tasks that run at once on one node.",
+		Export:       true,
+	}
+	p.PKIndexCompactionParallelism.Init(base.mgr)
+
+	p.PKIndexCompactionDiskMargin = ParamItem{
+		Key:          "dataNode.pkindex.compaction.diskMargin",
+		Version:      "3.1.0-beta",
+		DefaultValue: "1073741824",
+		Doc:          "A task is accepted only when the free local disk covers twice its input bytes plus this margin, unit: byte.",
+		Export:       true,
+	}
+	p.PKIndexCompactionDiskMargin.Init(base.mgr)
+
 	p.FlowGraphMaxQueueLength = ParamItem{
 		Key:          "dataNode.dataSync.flowGraph.maxQueueLength",
 		Version:      "2.0.0",
@@ -10151,6 +10440,15 @@ type streamingConfig struct {
 	PartialUpdateVersionIndexMaxBytes  ParamItem `refreshable:"false"`
 	PartialUpdateRecoveryDecodeTimeout ParamItem `refreshable:"true"`
 
+	// primary key index
+	PKIndexEnabled             ParamItem `refreshable:"false"`
+	PKIndexBlockCacheSize      ParamItem `refreshable:"false"`
+	PKIndexMaxOpenFiles        ParamItem `refreshable:"false"`
+	PKIndexMemTableSize        ParamItem `refreshable:"false"`
+	PKIndexHandoverActiveBytes ParamItem `refreshable:"true"`
+	PKIndexHandoverTailBytes   ParamItem `refreshable:"true"`
+	PKIndexHandoverMaxBackoff  ParamItem `refreshable:"true"`
+
 	// memory usage control
 	FlushMemoryThreshold                 ParamItem `refreshable:"true"`
 	FlushGrowingSegmentBytesHwmThreshold ParamItem `refreshable:"true"`
@@ -10576,6 +10874,73 @@ If the wal implementation is woodpecker, the minimum threshold is 3s`,
 		Doc:          "Total time budget, per WAL open, for rebuilding the write sets of pending transactions. A transaction whose bodies are not decoded within the budget is marked incomplete, and its commit is rejected and replayed. The budget is checked before each body decode, so 0 or a negative value marks every pending transaction with an insert or delete body incomplete. Larger values can delay WAL open when decoding stalls. Applies to WALs opened afterwards.",
 	}
 	p.PartialUpdateRecoveryDecodeTimeout.Init(base.mgr)
+
+	p.PKIndexEnabled = ParamItem{
+		Key:       "streaming.pkindex.enabled",
+		Version:   "3.0.0",
+		Forbidden: true,
+		Doc: `Experimental. Whether the streaming node maintains a primary key index on the write path,
+so that a row write of an existing primary key carries an all-partitions delete effect for the old row. Off by default.`,
+		DefaultValue: "false",
+		Export:       false,
+	}
+	p.PKIndexEnabled.Init(base.mgr)
+
+	p.PKIndexBlockCacheSize = ParamItem{
+		Key:          "streaming.pkindex.blockCacheSize",
+		Version:      "3.0.0",
+		Forbidden:    true,
+		Doc:          "The size of the block cache that all primary key indexes on one streaming node share.",
+		DefaultValue: "512m",
+		Export:       true,
+	}
+	p.PKIndexBlockCacheSize.Init(base.mgr)
+
+	p.PKIndexMaxOpenFiles = ParamItem{
+		Key:          "streaming.pkindex.maxOpenFiles",
+		Version:      "3.0.0",
+		Forbidden:    true,
+		Doc:          "The maximum number of open files in the table cache that all primary key indexes on one streaming node share.",
+		DefaultValue: "4096",
+		Export:       true,
+	}
+	p.PKIndexMaxOpenFiles.Init(base.mgr)
+
+	p.PKIndexMemTableSize = ParamItem{
+		Key:          "streaming.pkindex.memTableSize",
+		Version:      "3.0.0",
+		Doc:          "The memtable size of the primary key index of one vchannel.",
+		DefaultValue: "4m",
+		Export:       true,
+	}
+	p.PKIndexMemTableSize.Init(base.mgr)
+
+	p.PKIndexHandoverActiveBytes = ParamItem{
+		Key:          "streaming.pkindex.handover.activeBytes",
+		Version:      "3.0.0",
+		Doc:          "A vchannel hands over its primary key index writes to object storage after this many bytes of writes.",
+		DefaultValue: "64m",
+		Export:       true,
+	}
+	p.PKIndexHandoverActiveBytes.Init(base.mgr)
+
+	p.PKIndexHandoverTailBytes = ParamItem{
+		Key:          "streaming.pkindex.handover.tailBytes",
+		Version:      "3.0.0",
+		Doc:          "When the unpublished WAL tail reaches this size, the vchannel with the oldest committed primary key index hands over. Keep it below streaming.walRecovery.tail.lowWatermark.",
+		DefaultValue: "2g",
+		Export:       true,
+	}
+	p.PKIndexHandoverTailBytes.Init(base.mgr)
+
+	p.PKIndexHandoverMaxBackoff = ParamItem{
+		Key:          "streaming.pkindex.handover.maxBackoff",
+		Version:      "3.0.0",
+		Doc:          "The maximum wait between two attempts of a failed primary key index handover.",
+		DefaultValue: "60s",
+		Export:       true,
+	}
+	p.PKIndexHandoverMaxBackoff.Init(base.mgr)
 
 	p.FlushMemoryThreshold = ParamItem{
 		Key:     "streaming.flush.memoryThreshold",

@@ -252,8 +252,14 @@ func (m *CompactionTriggerManager) handleTicker(ctx context.Context, tickerType 
 		return
 	}
 
+	trigger := pol.Trigger
 	if !pol.Enable() {
-		return
+		bump, ok := pol.(*policy.BumpSchemaVersionPolicy)
+		if !ok {
+			return
+		}
+		// Materializing DDL must make progress even when optional cleanup is off.
+		trigger = bump.TriggerRequired
 	}
 
 	if m.inspector.isFull() {
@@ -262,7 +268,7 @@ func (m *CompactionTriggerManager) handleTicker(ctx context.Context, tickerType 
 		return
 	}
 
-	events, err := pol.Trigger(ctx)
+	events, err := trigger(ctx)
 	if err != nil {
 		mlog.Warn(ctx, "Fail to trigger policy", mlog.String("policy", pol.Name()), mlog.Err(err))
 		return

@@ -18,6 +18,7 @@ package datacoord
 
 import (
 	"context"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -26,22 +27,23 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/datacoord/index"
+	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
-	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 func TestMetaPrefetchIndexWriteContext(t *testing.T) {
-	newCatalog := func(t *testing.T) *catalogmocks.DataCoordCatalog {
-		catalog := catalogmocks.NewDataCoordCatalog(t)
-		catalog.EXPECT().ListIndexes(mock.Anything).Return(nil, nil).Once()
-		catalog.EXPECT().ListSegmentIndexes(mock.Anything, int64(1)).Return([]*model.SegmentIndex{{
+	newCatalog := func(t *testing.T) *catalogmocks.GenericCatalog {
+		catalog := catalogmocks.NewGenericCatalog(t)
+		catalog.EXPECT().List(mock.Anything, metastore.IndexType, []string(nil), metastore.ListOptions{}).Return(metastore.ListResult{}, nil).Once()
+		catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, []string{"1"}, metastore.ListOptions{}).Return(catalogmocks.ListResultOf([]*model.SegmentIndex{{
 			CollectionID: 1, PartitionID: 2, SegmentID: 10, IndexID: 100, BuildID: 1000,
-		}}, nil).Once()
-		catalog.EXPECT().AlterSegmentIndexes(mock.Anything, mock.Anything).
-			RunAndReturn(func(ctx context.Context, _ []*model.SegmentIndex) error {
+		}}), nil).Once()
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).
+			RunAndReturn(func(ctx context.Context, _ ...metastore.UpdateAction) error {
 				t.Logf("catalog write: context error = %v", ctx.Err())
 				return ctx.Err()
 			})
@@ -52,9 +54,10 @@ func TestMetaPrefetchIndexWriteContext(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		catalog := newCatalog(t)
-		catalog.EXPECT().ListSegments(mock.Anything, int64(1)).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil).Once()
-		prefetched := startMetaPrefetch(ctx, catalog, []int64{1})
+		catalogmocks.ExpectListSegments(catalog, int64(1), nil, nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, []string(nil), metastore.ListOptions{}).Return(metastore.ListResult{}, nil).Once()
+		store := metacache.NewMetaStore(catalog)
+		prefetched := startMetaPrefetch(ctx, catalog, store, []int64{1})
 		defer prefetched.close()
 		indexMeta, err := prefetched.index.Await()
 		require.NoError(t, err)
@@ -89,20 +92,21 @@ func TestMetaPrefetchCloseCancelsIndexRecovery(t *testing.T) {
 	defer cancel()
 	fieldReadStarted := make(chan struct{})
 	segmentReadStarted := make(chan struct{})
-	catalog := catalogmocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().ListIndexes(mock.Anything).RunAndReturn(func(ctx context.Context) ([]*model.Index, error) {
+	catalog := catalogmocks.NewGenericCatalog(t)
+	catalog.EXPECT().List(mock.Anything, metastore.IndexType, []string(nil), metastore.ListOptions{}).RunAndReturn(func(ctx context.Context, _ *metastore.ModelType, _ []string, _ metastore.ListOptions) (metastore.ListResult, error) {
 		close(fieldReadStarted)
 		<-ctx.Done()
-		return nil, ctx.Err()
+		return metastore.ListResult{}, ctx.Err()
 	}).Once()
-	catalog.EXPECT().ListSegmentIndexes(mock.Anything, int64(1)).RunAndReturn(func(ctx context.Context, _ int64) ([]*model.SegmentIndex, error) {
+	catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, []string{"1"}, metastore.ListOptions{}).RunAndReturn(func(ctx context.Context, _ *metastore.ModelType, _ []string, _ metastore.ListOptions) (metastore.ListResult, error) {
 		close(segmentReadStarted)
 		<-ctx.Done()
-		return nil, ctx.Err()
+		return metastore.ListResult{}, ctx.Err()
 	}).Once()
-	catalog.EXPECT().ListSegments(mock.Anything, int64(1)).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil).Once()
-	prefetched := startMetaPrefetch(ctx, catalog, []int64{1})
+	catalogmocks.ExpectListSegments(catalog, int64(1), nil, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, []string(nil), metastore.ListOptions{}).Return(metastore.ListResult{}, nil).Once()
+	store := metacache.NewMetaStore(catalog)
+	prefetched := startMetaPrefetch(ctx, catalog, store, []int64{1})
 	t.Cleanup(func() {
 		cancel()
 		prefetched.close()
@@ -141,19 +145,27 @@ func TestMetaPrefetchCloseUnblocksBoundedSegmentBackpressure(t *testing.T) {
 
 	listed := make(chan int64, 5)
 	var listCount atomic.Int32
-	catalog := catalogmocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().ListIndexes(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.AnythingOfType("int64")).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListSegments(mock.Anything, mock.AnythingOfType("int64")).RunAndReturn(
-		func(_ context.Context, collID int64) ([]*datapb.SegmentInfo, error) {
+	catalog := catalogmocks.NewGenericCatalog(t)
+	catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, catalogmocks.TypeIn(
+		metastore.InsertBinlogType, metastore.DeltaBinlogType,
+		metastore.StatsBinlogType, metastore.BM25BinlogType,
+	), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.SegmentType, mock.Anything, mock.Anything).RunAndReturn(
+		func(_ context.Context, _ *metastore.ModelType, prefix []string, _ metastore.ListOptions) (metastore.ListResult, error) {
+			collID, err := strconv.ParseInt(prefix[0], 10, 64)
+			if err != nil {
+				return metastore.ListResult{}, err
+			}
 			listCount.Add(1)
 			listed <- collID
-			return nil, nil
+			return metastore.ListResult{}, nil
 		},
 	).Times(2)
 
-	s := &Server{ctx: ctx, catalog: catalog}
+	s := &Server{ctx: ctx, catalog: catalog, metaStore: metacache.NewMetaStore(catalog)}
 	s.StartMetaPrefetch([]int64{1, 2, 3, 4, 5})
 	t.Cleanup(func() {
 		cancel()

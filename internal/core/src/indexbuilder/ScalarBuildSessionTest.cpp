@@ -16,6 +16,8 @@
 
 #include <array>
 #include <filesystem>
+#include <functional>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -38,6 +40,7 @@
 #include "index/contracts/query/INullReader.h"
 #include "index/contracts/query/IPatternMatchReader.h"
 #include "index/contracts/query/IScalarPredicateReader.h"
+#include "index/scalar/ScalarIndexUtils.h"
 #include "index/scalar/json/JsonProjectedIndexLoad.h"
 #include "indexbuilder/BuildSession.h"
 #include "indexbuilder/IndexBuildCapiAdapter.h"
@@ -165,6 +168,107 @@ TEST_F(ScalarBuildSessionTest, LowVersionFmPublishesPackedArtifact) {
     ASSERT_EQ(is_null.size(), values.size());
     EXPECT_EQ(is_null.count(), 1);
     EXPECT_TRUE(is_null[2]);
+}
+
+template <typename T>
+class BsiBuildSessionTest : public ScalarBuildSessionTest {};
+using BsiTypes = ::testing::Types<int8_t, int16_t, int32_t, int64_t>;
+TYPED_TEST_SUITE(BsiBuildSessionTest, BsiTypes);
+
+// A BSI index goes through the same build session, published file and packed
+// loader as the other scalar indexes. The reloaded index answers like a scan
+// of the source rows, including the extrema of the type and NULL rows.
+TYPED_TEST(BsiBuildSessionTest, ReloadedIndexAnswersLikeAScan) {
+    using T = TypeParam;
+    constexpr T lowest = std::numeric_limits<T>::min();
+    constexpr T highest = std::numeric_limits<T>::max();
+    // Rows 3 and 6 are NULL; 7 is held by a NULL row only.
+    const std::vector<T> values{
+        lowest, -1, 0, 7, 1, highest, 0, highest, lowest, 42};
+    const std::array<uint8_t, 2> validity{0b10110111, 0b00000011};
+    const auto is_valid = [](size_t row) { return row != 3 && row != 6; };
+    const DataType type = index::CppDataType<T>();
+
+    auto info = this->Info(type, index::BSI_INDEX_TYPE);
+    // The artifact is packed V3 for every scalar index engine version.
+    info.set_current_scalar_index_version(0);
+    info.set_num_rows(values.size());
+    info.mutable_field_schema()->set_nullable(true);
+    auto prepared = AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex);
+    ASSERT_EQ(prepared.request.family, index::families::kBsi);
+    ASSERT_EQ(prepared.request.output.generation, storage::Generation::V3);
+    auto data =
+        storage::CreateFieldData(type, DataType::NONE, true, 1, values.size());
+    data->FillFieldData(values.data(), validity.data(), values.size(), 0);
+    info.add_insert_files(
+        this->WriteBinlog(prepared.file_manager_context, data));
+    auto reader = this->BuildAndLoad(
+        AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex));
+    ASSERT_NE(reader, nullptr);
+    ASSERT_EQ(reader->Count(), values.size());
+    EXPECT_EQ(reader->ValueType(), type);
+    const auto* predicate =
+        dynamic_cast<const index::IScalarPredicateReader<T>*>(reader.get());
+    const auto* nulls = dynamic_cast<const index::INullReader*>(reader.get());
+    ASSERT_NE(predicate, nullptr);
+    ASSERT_NE(nulls, nullptr);
+
+    const auto expect_rows = [&](const TargetBitmap& hits,
+                                 const std::function<bool(T)>& matches,
+                                 const std::string& what) {
+        ASSERT_EQ(hits.size(), values.size()) << what;
+        for (size_t row = 0; row < values.size(); ++row) {
+            EXPECT_EQ(hits[row], is_valid(row) && matches(values[row]))
+                << what << ", row " << row;
+        }
+    };
+    for (const T key : {lowest, T{-1}, T{0}, T{7}, T{42}, highest}) {
+        const auto at = " at " + std::to_string(key);
+        expect_rows(
+            predicate->In(1, &key), [&](T v) { return v == key; }, "In" + at);
+        expect_rows(
+            predicate->NotIn(1, &key),
+            [&](T v) { return v != key; },
+            "NotIn" + at);
+        expect_rows(
+            predicate->Range(key, index::CompareOp::LessThan),
+            [&](T v) { return v < key; },
+            "LessThan" + at);
+        expect_rows(
+            predicate->Range(key, index::CompareOp::LessEqual),
+            [&](T v) { return v <= key; },
+            "LessEqual" + at);
+        expect_rows(
+            predicate->Range(key, index::CompareOp::GreaterThan),
+            [&](T v) { return v > key; },
+            "GreaterThan" + at);
+        expect_rows(
+            predicate->Range(key, index::CompareOp::GreaterEqual),
+            [&](T v) { return v >= key; },
+            "GreaterEqual" + at);
+    }
+    expect_rows(
+        predicate->Range(lowest, true, highest, true),
+        [](T) { return true; },
+        "the whole type");
+    expect_rows(
+        predicate->Range(lowest, false, highest, false),
+        [&](T v) { return v > lowest && v < highest; },
+        "between the extrema");
+    const std::array<T, 3> keys{lowest, highest, T{7}};
+    expect_rows(
+        predicate->In(keys.size(), keys.data()),
+        [&](T v) { return v == lowest || v == highest; },
+        "In of the extrema");
+
+    const auto is_null = nulls->IsNull();
+    const auto is_not_null = nulls->IsNotNull();
+    ASSERT_EQ(is_null.size(), values.size());
+    ASSERT_EQ(is_not_null.size(), values.size());
+    for (size_t row = 0; row < values.size(); ++row) {
+        EXPECT_EQ(is_null[row], !is_valid(row)) << "row " << row;
+        EXPECT_EQ(is_not_null[row], is_valid(row)) << "row " << row;
+    }
 }
 
 template <typename T>

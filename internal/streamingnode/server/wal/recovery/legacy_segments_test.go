@@ -3,6 +3,7 @@ package recovery
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
@@ -503,4 +504,70 @@ type retentionProbe struct{ seen []string }
 func (r *retentionProbe) OldestDataVersion(vc string) (qviews.DataVersion, bool) {
 	r.seen = append(r.seen, vc)
 	return qviews.DataVersion{}, true
+}
+
+func TestFrozenSnapshotStagedBroadcastAck(t *testing.T) {
+	for _, activate := range []bool{false, true} {
+		t.Run(map[bool]string{false: "discard", true: "activate"}[activate], func(t *testing.T) {
+			ctx := t.Context()
+			cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+			resource.InitForTest(t, resource.OptChunkManager(cm))
+			t.Cleanup(resource.Resource().TimeTickInspector().Close)
+			builder := &recordingRecoveryStreamBuilder{}
+			cp := &utility.WALCheckpoint{MessageID: walimplstest.NewTestMessageID(1), TimeTick: 10, Magic: utility.RecoveryMagicRecoveryStorageV2}
+			channel := builder.Channel()
+			summary, err := walsummary.ReadSnapshot(ctx, walsummary.NewStore(cm, channel.Name, channel.Term), channel.Term)
+			require.NoError(t, err)
+			snapshot := &FrozenSnapshot{Checkpoint: cp.IntoProto(), summary: summary}
+			defer snapshot.Close()
+			buffer := replica.NewBuffer(0)
+			defer buffer.Close()
+			cursor, _, err := buffer.Pin(true)
+			require.NoError(t, err)
+			defer cursor.Close()
+
+			events := make(chan uint64, 2)
+			var newModule func(moduleapi.Runtime) *broadcastAckModule
+			defer mockey.Mock(newBroadcastAckModule).Origin(&newModule).To(func(runtime moduleapi.Runtime) *broadcastAckModule {
+				m := newModule(runtime)
+				m.ack = func(_ context.Context, msg message.ImmutableMessage) error { events <- msg.TimeTick(); return nil }
+				return m
+			}).Build().UnPatch()
+			defer mockey.Mock(commitLegacyImportVChannel).To(func(_ context.Context, req *datapb.HandleCommitVchannelRequest) error {
+				events <- req.CommitTimestamp
+				return nil
+			}).Build().UnPatch()
+			msg := newBroadcastAckMessageWith(t, message.NewCommitImportMessageBuilderV2().
+				WithHeader(&message.CommitImportMessageHeader{JobId: 42}).WithBody(&message.CommitImportMessageBody{}).
+				WithBroadcast([]string{"v1"}, message.OptBuildBroadcastAckBarrier()), 1, 20)
+			buffer.Observe([]message.ImmutableMessage{msg}, 20)
+			require.NoError(t, snapshot.Prepare(ctx, channel, cursor, nil))
+			staged := snapshot.staged
+			staged.broadcastAck.dispatchReadyTasks()
+			require.False(t, staged.flushBarrier.Allows("v1", 21))
+			require.Empty(t, events)
+			if !activate {
+				snapshot.Close()
+				require.Empty(t, events)
+				require.False(t, staged.flushBarrier.Allows("v1", 21))
+				return
+			}
+
+			probe := recoveryProbe(30, walimplstest.NewTestMessageID(11))
+			builder.stream = recoveryLeg(t, probe)
+			admission := replica.NewPersistenceAdmission(ctx)
+			defer mockey.Mock(testRecoveryWriter.SaveRecoverySnapshot).Return(nil).Build().UnPatch()
+			writer, _, err := snapshot.Recover(ctx, builder, cp, probe, WithWriterCatalog(testRecoveryWriter{}), WithWriterPersistence(admission),
+				WithRecoveryComplete(func(*RecoverySnapshot) {
+					require.True(t, staged.broadcastAck.staging.Load())
+					require.Same(t, admission, staged.broadcastAck.admission.Load())
+					require.Empty(t, events)
+				}))
+			require.NoError(t, err)
+			defer writer.Close()
+			require.EqualValues(t, 20, awaitAckEvent(t, events)) // Legacy commit.
+			require.EqualValues(t, 20, awaitAckEvent(t, events)) // Broadcast ACK.
+			require.Eventually(t, func() bool { return staged.flushBarrier.Allows("v1", 21) }, time.Second, time.Millisecond)
+		})
+	}
 }

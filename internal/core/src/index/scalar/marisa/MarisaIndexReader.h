@@ -201,6 +201,9 @@ class MarisaIndexReader final : public IIndexReaderBase,
     std::optional<std::string>
     Lookup(int64_t offset) const override;
 
+    bool
+    HasValueLookup() const override;
+
     // Gather may supply views while its agent stays alive through the callback.
     void
     Gather(const int64_t* offsets,

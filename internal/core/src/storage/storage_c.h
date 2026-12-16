@@ -37,6 +37,12 @@ InitRemoteChunkManagerSingleton(CStorageConfig c_storage_config);
 CStatus
 InitS3CrtQueueSizes(uint32_t crt_queue_sizes);
 
+uint32_t
+GetS3CrtQueueSizes();
+
+CStatus
+InitAzureForceFlatNamespace(bool enabled);
+
 CStatus
 InitMmapManager(CMmapConfig c_mmap_config);
 

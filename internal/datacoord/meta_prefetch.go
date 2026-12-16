@@ -33,7 +33,7 @@ type metaPrefetch struct {
 	index         *conc.Future[*index.IndexMeta]
 }
 
-func startMetaPrefetch(ctx context.Context, catalog metastore.DataCoordCatalog, collectionIDs []int64) *metaPrefetch {
+func startMetaPrefetch(ctx context.Context, catalog metastore.GenericCatalog, metaStore metacache.MetaStore, collectionIDs []int64) *metaPrefetch {
 	ids := slices.Clone(collectionIDs)
 	slices.Sort(ids)
 	ids = slices.Compact(ids)
@@ -41,7 +41,7 @@ func startMetaPrefetch(ctx context.Context, catalog metastore.DataCoordCatalog, 
 	return &metaPrefetch{
 		cancel:        cancel,
 		collectionIDs: ids,
-		segments:      metacache.StartRecoveryRead(recoveryCtx, catalog, ids),
+		segments:      metaStore.StartRecoveryRead(recoveryCtx, ids),
 		index: conc.Go(func() (*index.IndexMeta, error) {
 			return index.NewIndexMetaWithRecoveryContext(ctx, recoveryCtx, catalog, ids)
 		}),
@@ -65,9 +65,9 @@ func (p *metaPrefetch) close() {
 // StartMetaPrefetch starts the reads once RootCoord has decoded collection IDs.
 // A RootCoord retry replaces the reads from its previous attempt.
 func (s *Server) StartMetaPrefetch(collectionIDs []int64) {
-	if s.catalog != nil {
+	if s.catalog != nil && s.metaStore != nil {
 		s.CloseMetaPrefetch()
-		s.metaPrefetch.Store(startMetaPrefetch(s.ctx, s.catalog, collectionIDs))
+		s.metaPrefetch.Store(startMetaPrefetch(s.ctx, s.catalog, s.metaStore, collectionIDs))
 	}
 }
 

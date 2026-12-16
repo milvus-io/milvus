@@ -291,6 +291,22 @@ var (
 			Help:      "report value about the request",
 		}, []string{nodeIDLabelName, msgTypeLabelName, databaseLabelName, usernameLabelName})
 
+	ProxyReadUsageBytes = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.ProxyRole,
+			Name:      "read_usage_bytes_total",
+			Help:      "Total queried or client-returned bytes for successful metered requests.",
+		}, []string{nodeIDLabelName, msgTypeLabelName, databaseLabelName, "read_type"})
+
+	ProxyWriteUsageBytes = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.ProxyRole,
+			Name:      "write_usage_bytes_total",
+			Help:      "Total write bytes for successful metered mutations.",
+		}, []string{nodeIDLabelName, msgTypeLabelName, databaseLabelName})
+
 	// ProxyLimiterRate records rates of rateLimiter in Proxy.
 	ProxyLimiterRate = newCollectionGaugeVec(
 		prometheus.GaugeOpts{
@@ -443,6 +459,38 @@ var (
 			Help:      "counter of retry search which does not have enough results",
 		}, []string{nodeIDLabelName, queryTypeLabelName, databaseLabelName, collectionName})
 
+	ProxyExecuteDQLBatchesTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.ProxyRole,
+			Name:      "execute_dql_batches_total",
+			Help:      "number of ExecuteDQL batches by result",
+		}, []string{nodeIDLabelName, "result"})
+
+	ProxyExecuteDQLSubrequestsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.ProxyRole,
+			Name:      "execute_dql_subrequests_total",
+			Help:      "number of ExecuteDQL subrequests by terminal result",
+		}, []string{nodeIDLabelName, "result"})
+
+	ProxyExecuteDQLAttemptsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.ProxyRole,
+			Name:      "execute_dql_attempts_total",
+			Help:      "number of ExecuteDQL subrequest attempts started",
+		}, []string{nodeIDLabelName})
+
+	ProxyExecuteDQLRetriesTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.ProxyRole,
+			Name:      "execute_dql_retries_total",
+			Help:      "number of additional ExecuteDQL attempts by retry reason",
+		}, []string{nodeIDLabelName, "reason"})
+
 	// ProxyRecallSearchCount records the counter that users issue recall evaluation requests, which are cpu-intensive
 	ProxyRecallSearchCount = newCollectionCounterVec(
 		prometheus.CounterOpts{
@@ -569,10 +617,16 @@ func RegisterProxy(registry *prometheus.Registry) {
 
 	registry.MustRegister(ProxySlowQueryCount)
 	registry.MustRegister(ProxyReportValue)
+	registry.MustRegister(ProxyReadUsageBytes)
+	registry.MustRegister(ProxyWriteUsageBytes)
 	registry.MustRegister(ProxyReqInQueueLatency)
 
 	registry.MustRegister(MaxInsertRate)
 	registry.MustRegister(ProxyRetrySearchCount)
+	registry.MustRegister(ProxyExecuteDQLBatchesTotal)
+	registry.MustRegister(ProxyExecuteDQLSubrequestsTotal)
+	registry.MustRegister(ProxyExecuteDQLAttemptsTotal)
+	registry.MustRegister(ProxyExecuteDQLRetriesTotal)
 	registry.MustRegister(ProxyReplicaHedgeCount)
 	registry.MustRegister(ProxyMaterializeFallbackTotal)
 	registry.MustRegister(ProxyMaterializeShardTotal)
@@ -642,11 +696,10 @@ func CleanupProxyDBMetrics(nodeID int64, dbName string) {
 	for _, m := range proxyCollectionScopedMetrics() {
 		m.DeletePartialMatch(labels)
 	}
-	// ProxyReportValue is the only proxy metric carrying db_name without a
-	// collection_name label, so it cannot join proxyCollectionScopedMetrics():
-	// CleanupProxyCollectionMetrics passes collection_name too and would then
-	// match nothing for it. Delete it here, db-scoped only.
+	// Usage report series are scoped to the database.
 	ProxyReportValue.DeletePartialMatch(labels)
+	ProxyReadUsageBytes.DeletePartialMatch(labels)
+	ProxyWriteUsageBytes.DeletePartialMatch(labels)
 }
 
 func CleanupProxyCollectionMetrics(nodeID int64, dbName string, collection string) {

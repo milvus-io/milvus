@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/metastore"
 	metastorekv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -39,7 +40,7 @@ func TestManifestIndexMigrationAsyncProgress(t *testing.T) {
 		meta.WithSegmentIndexManifestWrites(t, false)
 
 		meta.NewFakeManifestStore(t)
-		catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+		catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "")
 		m := BootMigrationMeta(t, catalog, meta.RestartCollID)
 		backfill := NewMigrationBackfillInspector(ctx, m)
 		for offset := int64(0); offset < 3; offset++ {
@@ -97,7 +98,7 @@ func TestManifestIndexMigrationAsyncProgress(t *testing.T) {
 		}
 		assert.Zero(t, syncRead.Times())
 		assert.Zero(t, syncCommit.Times())
-		rows, err := catalog.ListSegmentIndexes(ctx, meta.RestartCollID)
+		rows, err := metastore.ListSegmentIndexes(ctx, catalog, meta.RestartCollID)
 		require.NoError(t, err)
 		assert.Empty(t, rows)
 		assert.Empty(t, reads, "backfill needs no preliminary manifest read")
@@ -109,7 +110,7 @@ func TestManifestIndexMigrationPreservesCommitOutcome(t *testing.T) {
 		t.Run(map[packed.ManifestCommitOutcome]string{packed.ManifestNotCommitted: "not committed", packed.ManifestCommitUnknown: "unknown"}[outcome], func(t *testing.T) {
 			ctx := context.Background()
 			store := meta.NewFakeManifestStore(t)
-			catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+			catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "")
 			m := BootMigrationMeta(t, catalog, meta.RestartCollID)
 			SeedLegacyBackfillRecord(t, m, meta.RestartSegID, meta.RestartBuildID)
 			before := m.GetSegment(ctx, meta.RestartSegID).GetManifestPath()
@@ -127,7 +128,7 @@ func TestManifestIndexMigrationPreservesCommitOutcome(t *testing.T) {
 			assert.ErrorIs(t, err, merr.ErrIoTooManyRequests)
 			assert.Equal(t, before, m.GetSegment(ctx, meta.RestartSegID).GetManifestPath())
 			assert.False(t, IndexManifestPublished(t, m.IndexCatalog.(*IndexMeta), meta.RestartBuildID))
-			rows, err := catalog.ListSegmentIndexes(ctx, meta.RestartCollID)
+			rows, err := metastore.ListSegmentIndexes(ctx, catalog, meta.RestartCollID)
 			require.NoError(t, err)
 			assert.Len(t, rows, 1)
 			assert.Equal(t, commits, store.CommitCount)

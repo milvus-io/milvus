@@ -203,12 +203,12 @@ func (w *walAdaptorImpl) GetSalvageCheckpoint() []*utility.ReplicateCheckpoint {
 // Append writes a record to the log.
 func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage) (_ *wal.AppendResult, err error) {
 	if !w.lifetime.Add(typeutil.LifetimeStateWorking) {
-		return nil, status.NewOnShutdownError("wal is on shutdown")
+		return nil, status.MarkAppendNotSubmitted(status.NewOnShutdownError("wal is on shutdown"))
 	}
 	defer w.lifetime.Done()
 
 	if !w.writeAdmission.Enter() {
-		return nil, status.NewChannelFenced(w.Channel().Name)
+		return nil, status.MarkAppendNotSubmitted(status.NewChannelFenced(w.Channel().Name))
 	}
 	defer w.writeAdmission.Leave()
 	ctx, span := message.StartSpanForMessage(ctx, msg, message.SpanNameWALAppend)
@@ -222,7 +222,7 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 
 	if w.isFenced.Load() {
 		// if the wal is fenced, we should reject all append operations.
-		return nil, status.NewChannelFenced(w.Channel().String())
+		return nil, status.MarkAppendNotSubmitted(status.NewChannelFenced(w.Channel().String()))
 	}
 
 	if msg.MessageType().IsDMLMessageType() && w.IsRejected() {
@@ -233,13 +233,17 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 	// Check if interceptor is ready.
 	select {
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, status.MarkAppendNotSubmitted(ctx.Err())
 	case <-w.availableCtx.Done():
 	case <-w.interceptorBuildResult.Interceptor.Ready():
 	}
-	// Ready can remain closed after the writer stops.
+	// Ready is closed in steady state, so select can pick it even when ctx or
+	// availableCtx is already done.
+	if err := ctx.Err(); err != nil {
+		return nil, status.MarkAppendNotSubmitted(err)
+	}
 	if w.availableCtx.Err() != nil {
-		return nil, status.NewOnShutdownError("wal is on shutdown")
+		return nil, status.MarkAppendNotSubmitted(status.NewOnShutdownError("wal is on shutdown"))
 	}
 
 	// Setup the term of wal.

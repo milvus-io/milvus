@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/dataview"
+	"github.com/milvus-io/milvus/internal/metastore"
 	datacatalog "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/kv/queryview"
 	"github.com/milvus-io/milvus/internal/views/coord/balancer/api"
@@ -28,14 +29,14 @@ func TestBalancerConsumesRealDataViewManager(t *testing.T) {
 	ctx := t.Context()
 	shardID := qviews.ShardID{ReplicaID: 10, VChannel: "by-dev-rootcoord-dml_0_1v0"}
 	for _, patch := range []*mockey.Mocker{
-		mockey.Mock((*datacatalog.Catalog).ListAllDataViews).Return(nil, nil).Build(),
-		mockey.Mock((*datacatalog.Catalog).SaveDataView).Return(nil).Build(),
+		mockey.Mock(metastore.ListDataViews).Return(nil, nil).Build(),
+		mockey.Mock((*datacatalog.Catalog).Update).Return(nil).Build(),
 
 		mockey.Mock((*stubSyncer).SyncViews).Return(nil).Build(),
 	} {
 		t.Cleanup(func() { patch.UnPatch() })
 	}
-	m, err := dataview.RecoverManager(ctx, datacatalog.NewCatalog(nil, "", ""),
+	m, err := dataview.RecoverManager(ctx, datacatalog.NewCatalog(nil, ""),
 		func(context.Context, int64) (bool, error) { return true, nil }, nil, nil, nil)
 	require.NoError(t, err)
 	version, err := m.OnBootstrapCollection(ctx, dataview.BootstrapCollectionDataViewEvent{
@@ -58,12 +59,12 @@ func TestBalancerConsumesRealDataViewManager(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, store.Put(ctx, &loadmgr.LoadConfig{
 		CollectionID: 1, PartitionIDs: []int64{100},
-		Replicas: []*loadmgr.ReplicaAssignment{{ReplicaID: 10}},
+		Replicas: []*loadmgr.ReplicaAssignment{{ReplicaID: 10, ResourceGroup: "rg1"}},
 	}))
 	// Use real replaying source hooks; mock only the node source boundary.
 	nodes := &testNodePublisher{}
 	nodePatch := mockey.Mock((*testNodePublisher).RegisterNodeListener).To(func(_ *testNodePublisher, listener balancercache.NodeListener) func() {
-		listener(1, &NodeInfo{NodeID: 1, Alive: true})
+		listener(1, &NodeInfo{NodeID: 1, Alive: true, ResourceGroup: "rg1"})
 		return func() {}
 	}).Build()
 	t.Cleanup(func() { nodePatch.UnPatch() })

@@ -42,11 +42,13 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/pkoracle"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments/state"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -189,7 +191,7 @@ func cloneMsgPosition(position *msgpb.MsgPosition) *msgpb.MsgPosition {
 // compactSegmentLoadInfoForRuntime retains runtime identity/version metadata,
 // positions, deltalogs, and manifest/resource estimate fields; callers must
 // consume binlog, index, and stats metadata before compaction.
-func compactSegmentLoadInfoForRuntime(loadInfo *querypb.SegmentLoadInfo) *querypb.SegmentLoadInfo {
+func compactSegmentLoadInfoForRuntime(loadInfo *querypb.SegmentLoadInfo, schema *schemapb.CollectionSchema) *querypb.SegmentLoadInfo {
 	if loadInfo == nil {
 		return nil
 	}
@@ -215,7 +217,7 @@ func compactSegmentLoadInfoForRuntime(loadInfo *querypb.SegmentLoadInfo) *queryp
 		DataVersion:          loadInfo.GetDataVersion(),
 		UseTakeForOutput:     loadInfo.GetUseTakeForOutput(),
 		CommitTimestamp:      loadInfo.GetCommitTimestamp(),
-		EstimatedBytesPerRow: loadInfo.GetEstimatedBytesPerRow(),
+		EstimatedBytesPerRow: loadresource.EstimateBytesPerRow(schema, loadInfo),
 	}
 }
 
@@ -232,7 +234,8 @@ func (s *baseSegment) compactLoadInfoForRuntime() {
 		return
 	}
 	loadInfo := s.LoadInfo()
-	usage, err := estimateLogicalResourceUsageOfSegment(s.collection.Schema(), loadInfo, resourceEstimateFactor{
+	schema := s.collection.Schema()
+	usage, err := estimateLogicalResourceUsageOfSegment(schema, loadInfo, resourceEstimateFactor{
 		deltaDataExpansionFactor:        paramtable.Get().QueryNodeCfg.DeltaDataExpansionRate.GetAsFloat(),
 		jsonKeyStatsExpansionFactor:     paramtable.Get().QueryNodeCfg.JSONKeyStatsExpansionFactor.GetAsFloat(),
 		textIndexExpansionFactor:        paramtable.Get().QueryNodeCfg.TextIndexExpansionFactor.GetAsFloat(),
@@ -246,7 +249,7 @@ func (s *baseSegment) compactLoadInfoForRuntime() {
 		return
 	}
 	s.resourceUsageCache.Store(usage)
-	s.loadInfo.Store(compactSegmentLoadInfoForRuntime(loadInfo))
+	s.loadInfo.Store(compactSegmentLoadInfoForRuntime(loadInfo, schema))
 }
 
 func (s *baseSegment) SetPKCandidate(candidate pkoracle.Candidate) {
@@ -256,16 +259,6 @@ func (s *baseSegment) SetPKCandidate(candidate pkoracle.Candidate) {
 // PkCandidateExist implements pkoracle.Candidate — reports whether PK data has been loaded.
 func (s *baseSegment) PkCandidateExist() bool {
 	return s.pkCandidate != nil && s.pkCandidate.PkCandidateExist()
-}
-
-// UpdatePkCandidate feeds new primary keys into the PK candidate.
-func (s *baseSegment) UpdatePkCandidate(pks []storage.PrimaryKey) {
-	if s.skipGrowingBF {
-		return
-	}
-	if s.pkCandidate != nil {
-		s.pkCandidate.UpdatePkCandidate(pks)
-	}
 }
 
 // Stats implements pkoracle.Candidate — returns PK statistics (min/max PK).
@@ -288,78 +281,6 @@ func (s *baseSegment) Refund() {
 	if s.pkCandidate != nil {
 		s.pkCandidate.Refund()
 	}
-}
-
-type bm25StatsHolder struct {
-	mu    sync.RWMutex
-	stats map[int64]*storage.BM25Stats
-}
-
-func newBM25StatsHolder() *bm25StatsHolder {
-	return &bm25StatsHolder{
-		stats: make(map[int64]*storage.BM25Stats),
-	}
-}
-
-func (h *bm25StatsHolder) UpdateBM25Stats(stats map[int64]*storage.BM25Stats) {
-	if h == nil {
-		return
-	}
-
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
-	for fieldID, new := range stats {
-		if new == nil {
-			continue
-		}
-		if current, ok := h.stats[fieldID]; ok {
-			current.Merge(new)
-		} else {
-			h.stats[fieldID] = new.Clone()
-		}
-	}
-}
-
-func (h *bm25StatsHolder) GetBM25Stats() map[int64]*storage.BM25Stats {
-	if h == nil {
-		return map[int64]*storage.BM25Stats{}
-	}
-
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-
-	stats := cloneBM25StatsMap(h.stats)
-	if stats == nil {
-		return map[int64]*storage.BM25Stats{}
-	}
-	return stats
-}
-
-func cloneBM25StatsMap(stats map[int64]*storage.BM25Stats) map[int64]*storage.BM25Stats {
-	if len(stats) == 0 {
-		return nil
-	}
-	cloned := make(map[int64]*storage.BM25Stats, len(stats))
-	for fieldID, stat := range stats {
-		if stat != nil {
-			cloned[fieldID] = stat.Clone()
-		}
-	}
-	return cloned
-}
-
-// MayPkExist returns true if the given PK exists in the PK range and being positive through the bloom filter,
-// false otherwise,
-// may returns true even the PK doesn't exist actually
-func (s *baseSegment) MayPkExist(pk *storage.LocationsCache) bool {
-	if s.skipGrowingBF {
-		return true
-	}
-	if s.pkCandidate == nil {
-		return true // No candidate, assume PK might exist
-	}
-	return s.pkCandidate.MayPkExist(pk)
 }
 
 func (s *baseSegment) GetMinPk() *storage.PrimaryKey {
@@ -440,7 +361,6 @@ var _ Segment = (*LocalSegment)(nil)
 // Segment is a wrapper of the underlying C-structure segment.
 type LocalSegment struct {
 	baseSegment
-	*bm25StatsHolder
 
 	manager SegmentManager
 	ptrLock *state.LoadStateLock
@@ -463,6 +383,7 @@ type LocalSegment struct {
 	fieldJSONStatsMu   sync.RWMutex
 }
 
+// NewSegment expects sealed load metadata from PrepareSegmentLoadInfo.
 func NewSegment(ctx context.Context,
 	collection *Collection,
 	manager SegmentManager,
@@ -470,15 +391,6 @@ func NewSegment(ctx context.Context,
 	version int64,
 	loadInfo *querypb.SegmentLoadInfo,
 ) (Segment, error) {
-	loadInfo = withoutJSONFlatIndexes(loadInfo, collection.Schema())
-	/*
-		CStatus
-		NewSegment(CCollection collection, uint64_t segment_id, SegmentType seg_type, CSegmentInterface* newSegment);
-	*/
-	if loadInfo.GetLevel() == datapb.SegmentLevel_L0 {
-		return NewL0Segment(collection, segmentType, version, loadInfo)
-	}
-
 	base, err := newBaseSegment(collection, segmentType, version, loadInfo)
 	if err != nil {
 		return nil, err
@@ -502,20 +414,15 @@ func NewSegment(ctx context.Context,
 		mlog.String("level", loadInfo.GetLevel().String()),
 	)
 
-	var csegment segcore.CSegment
-	submitTime := time.Now()
-	if _, err := GetDynamicPool().Submit(func() (any, error) {
-		createPoolWait.Observe(time.Since(submitTime), stage.Success)
-		var err error
-		csegment, err = collection.CreateCSegment(ctx, &segcore.CreateCSegmentRequest{
-			SegmentID:    loadInfo.GetSegmentID(),
-			SegmentType:  segmentType,
-			IsSorted:     loadInfo.GetIsSorted(),
-			LoadInfo:     loadInfo,
-			LoadManifest: packed.LoadManifestFromContext(ctx, loadInfo.GetManifestPath()),
-		})
-		return nil, err
-	}).Await(); err != nil {
+	// Creation is synchronous; the caller owns preparation concurrency.
+	csegment, err := collection.CreateCSegment(ctx, &segcore.CreateCSegmentRequest{
+		SegmentID:    loadInfo.GetSegmentID(),
+		SegmentType:  segmentType,
+		IsSorted:     loadInfo.GetIsSorted(),
+		LoadInfo:     loadInfo,
+		LoadManifest: packed.LoadManifestFromContext(ctx, loadInfo.GetManifestPath()),
+	})
+	if err != nil {
 		logger.Warn(ctx, "create segment failed", mlog.Err(err))
 		return nil, err
 	}
@@ -523,7 +430,6 @@ func NewSegment(ctx context.Context,
 
 	segment := &LocalSegment{
 		baseSegment:        base,
-		bm25StatsHolder:    newBM25StatsHolder(),
 		manager:            manager,
 		ptrLock:            locker,
 		ptr:                C.CSegmentInterface(csegment.RawPointer()),
@@ -647,9 +553,8 @@ func (s *LocalSegment) LastDeltaTimestamp() uint64 {
 }
 
 // advanceLastDeltaTimestamp moves lastDeltaTimestamp forward to max(current, max(tss)).
-// Consumers (file-level skip in segment_loader.LoadDeltaLogs, dist_handler reporting to
-// QueryCoord) treat this field as a high-water-mark. Using tss[last] on unsorted batches
-// underestimates the watermark, so we scan for the true max.
+// Historical delete loading uses this watermark to skip files already applied.
+// Timestamps in a batch can arrive out of order.
 func (s *LocalSegment) advanceLastDeltaTimestamp(tss []typeutil.Timestamp) {
 	if len(tss) == 0 {
 		return
@@ -669,19 +574,6 @@ func (s *LocalSegment) advanceLastDeltaTimestamp(tss []typeutil.Timestamp) {
 			return
 		}
 	}
-}
-
-// UpdatePkCandidate updates the PK candidate with provided pks and charges resource.
-// Overrides baseSegment.UpdatePkCandidate to handle resource charging for growing segments.
-func (s *LocalSegment) UpdatePkCandidate(pks []storage.PrimaryKey) {
-	if s.skipGrowingBF || s.pkCandidate == nil {
-		return
-	}
-
-	s.pkCandidate.UpdatePkCandidate(pks)
-
-	// Charge resource (safe to call multiple times - only charges once)
-	s.pkCandidate.Charge()
 }
 
 func (s *LocalSegment) GetIndexByID(indexID int64) *IndexedFieldInfo {
@@ -751,40 +643,6 @@ func (s *LocalSegment) ResetIndexesLazyLoad(lazyState bool) {
 	for _, indexInfo := range s.Indexes() {
 		indexInfo.IsLoaded = lazyState
 	}
-}
-
-func (s *LocalSegment) syncFieldIndexes(indexInfos []*querypb.FieldIndexInfo) {
-	isLoadedByIndexID := make(map[int64]bool)
-	loadedForNewIndex := !s.IsLazyLoad()
-	for _, index := range s.Indexes() {
-		isLoadedByIndexID[index.IndexInfo.GetIndexID()] = index.IsLoaded
-	}
-
-	indexIDs := typeutil.NewSet[int64]()
-	for _, indexInfo := range indexInfos {
-		indexID := indexInfo.GetIndexID()
-		indexIDs.Insert(indexID)
-		isLoaded, ok := isLoadedByIndexID[indexID]
-		if !ok {
-			isLoaded = loadedForNewIndex
-		}
-		s.fieldIndexes.Insert(indexID, &IndexedFieldInfo{
-			FieldBinlog: &datapb.FieldBinlog{
-				FieldID: indexInfo.GetFieldID(),
-			},
-			IndexInfo: indexInfo,
-			IsLoaded:  isLoaded,
-		})
-	}
-
-	// QueryCoord builds reopen LoadInfo from DataCoord's full finished-index list for this segment.
-	// Treat absent index IDs as stale local metadata.
-	s.fieldIndexes.Range(func(indexID int64, _ *IndexedFieldInfo) bool {
-		if !indexIDs.Contain(indexID) {
-			s.fieldIndexes.Remove(indexID)
-		}
-		return true
-	})
 }
 
 // Search executes a search on the segment.
@@ -1018,44 +876,6 @@ func (s *LocalSegment) retrieveByOffsetsWithSegment(ctx context.Context, plan *s
 	return retrieveResult, nil
 }
 
-func (s *LocalSegment) Insert(ctx context.Context, rowIDs []int64, timestamps []typeutil.Timestamp, record *segcorepb.InsertRecord) error {
-	if s.Type() != SegmentTypeGrowing {
-		return merr.WrapErrServiceInternalMsg("unexpected segmentType when segmentInsert, segmentType = %s", s.segmentType.String())
-	}
-	if !s.ptrLock.PinIf(state.IsNotReleased) {
-		return merr.WrapErrSegmentNotLoaded(s.ID(), "segment released")
-	}
-	defer s.ptrLock.Unpin()
-
-	var result *segcore.InsertResult
-	var err error
-	GetMutatePool().Submit(func() (any, error) {
-		start := time.Now()
-		defer func() {
-			metrics.QueryNodeCGOCallLatency.WithLabelValues(
-				paramtable.GetStringNodeID(),
-				"Insert",
-				"Sync",
-			).Observe(float64(time.Since(start).Milliseconds()))
-		}()
-
-		result, err = s.csegment.Insert(ctx, &segcore.InsertRequest{
-			RowIDs:     rowIDs,
-			Timestamps: timestamps,
-			Record:     record,
-		})
-		return nil, nil
-	}).Await()
-
-	if err != nil {
-		return err
-	}
-	s.insertCount.Add(result.InsertedRows)
-	s.rowNum.Store(-1)
-	s.memSize.Store(-1)
-	return nil
-}
-
 func (s *LocalSegment) Delete(ctx context.Context, primaryKeys storage.PrimaryKeys, timestamps []typeutil.Timestamp) error {
 	/*
 		CStatus
@@ -1105,9 +925,7 @@ func (s *LocalSegment) Delete(ctx context.Context, primaryKeys storage.PrimaryKe
 	}
 
 	s.rowNum.Store(-1)
-	// Track max ts as a high-water-mark (consumed by file-level skip in
-	// LoadDeltaLogs and by dist_handler for QueryCoord reporting). Using
-	// tss[last] on unsorted batches underestimates the watermark.
+	// Track the greatest applied timestamp, including out-of-order deletes.
 	s.advanceLastDeltaTimestamp(timestamps)
 	return nil
 }
@@ -1302,10 +1120,10 @@ func (s *LocalSegment) syncFieldJSONStatsFromLoadInfo(ctx context.Context, loadI
 	s.fieldJSONStatsMu.Unlock()
 }
 
-func (s *LocalSegment) Load(ctx context.Context) error {
+func (s *LocalSegment) load(ctx context.Context, info *querypb.SegmentLoadInfo, execute func(context.Context) error) error {
 	physicalLoadTiming := PhysicalLoadTimingFromContext(ctx)
 	startedAt := time.Now()
-	err := s.csegment.Load(ctx)
+	err := execute(ctx)
 	if physicalLoadTiming != nil {
 		physicalLoadTiming.CSegmentLoad = time.Since(startedAt)
 	}
@@ -1313,57 +1131,10 @@ func (s *LocalSegment) Load(ctx context.Context) error {
 		return err
 	}
 	startedAt = time.Now()
-	s.syncFieldJSONStatsFromLoadInfo(ctx, s.LoadInfo())
+	s.syncFieldJSONStatsFromLoadInfo(ctx, info)
 	if physicalLoadTiming != nil {
 		physicalLoadTiming.SyncJSONStats = time.Since(startedAt)
 	}
-	return nil
-}
-
-func (s *LocalSegment) Reopen(ctx context.Context, newLoadInfo *querypb.SegmentLoadInfo) error {
-	return s.reopen(ctx, newLoadInfo, nil)
-}
-
-// reopen runs the optional delete replay before publishing newLoadInfo. If the
-// replay fails, the old load info stays reported so the QueryCoord checker can
-// schedule another reopen, independently of the RPC error retry classification.
-// Segcore has already switched views; rows pending deletion can remain visible
-// until a later replay succeeds (permanent source errors require repair).
-func (s *LocalSegment) reopen(ctx context.Context, newLoadInfo *querypb.SegmentLoadInfo, replayDeletes func() error) error {
-	newLoadInfo = withoutJSONFlatIndexes(newLoadInfo, s.collection.Schema())
-	if !s.ptrLock.PinIfNotReleased() {
-		return merr.WrapErrSegmentNotLoaded(s.ID(), "segment released during reopen")
-	}
-	defer s.ptrLock.Unpin()
-
-	// Reopen forwards the SegmentLoadInfo straight to segcore, so it must inject
-	// the QueryNode-local index load params (e.g. DISKANN num_load_thread) that
-	// the full-load path injects; otherwise segcore asserts on load. See #51249.
-	if err := prepareIndexLoadParams(newLoadInfo.GetIndexInfos()); err != nil {
-		return err
-	}
-
-	schema, schemaVersion := s.collection.SchemaAndSegcoreVersion()
-	err := s.csegment.Reopen(ctx, &segcore.ReopenRequest{
-		LoadInfo:      newLoadInfo,
-		Schema:        schema,
-		SchemaVersion: schemaVersion,
-	})
-	if err != nil {
-		return err
-	}
-	if replayDeletes != nil {
-		if err := replayDeletes(); err != nil {
-			return merr.Wrap(err, "replay deltalogs after reopen")
-		}
-	}
-	s.syncFieldIndexes(newLoadInfo.GetIndexInfos())
-	if s.relatedDataSize != nil {
-		s.relatedDataSize.Store(calculateSegmentLogSize(newLoadInfo))
-	}
-	s.loadInfo.Store(newLoadInfo)
-	s.syncFieldJSONStatsFromLoadInfo(ctx, newLoadInfo)
-	s.compactLoadInfoForRuntime()
 	return nil
 }
 

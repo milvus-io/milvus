@@ -20,6 +20,7 @@ extern "C" {
 
 #include "common/common_type_c.h"
 #include "common/type_c.h"
+#include "segcore/segment_resource_c.h"
 #include "futures/future_c_types.h"
 #include "segcore/collection_c.h"
 #include "segcore/load_field_data_c.h"
@@ -110,6 +111,46 @@ NewSealedSegmentWithManifest(CCollection collection,
  * @brief Opaque handle to a cancellation source for load operations
  */
 typedef void* CLoadCancellationSource;
+
+typedef void* CSegmentLoadPlan;
+
+typedef struct {
+    uint64_t timestamp_memory_bytes;
+    uint64_t interim_index_bytes;
+    uint64_t mmap_field_count;
+    CLoadResourceUsage non_evictable;
+    CLoadResourceProfile profile;
+    bool has_index_loads;
+} CSegmentLoadEstimate;
+
+// The caller pins segment until all futures finish and releases the plan.
+// Null load_blob prepares initial Load; otherwise collection supplies the reopen layout.
+// manifest is borrowed only during this call to import its column groups.
+// Keep the collection alive through execution. Field lists are copied here.
+CFuture*
+AsyncPrepareSegmentLoadPlan(CSegmentInterface segment,
+                            const uint8_t* load_blob,
+                            int64_t load_length,
+                            const void* manifest,
+                            CCollection collection,
+                            const int64_t* load_fields,
+                            int64_t field_count);
+
+// Finish estimates before executing the plan once. Execution consumes the
+// actions even on failure or a stale result. Release only after all estimates
+// and the execution future have completed. The estimate owns no plan buffers.
+CStatus
+EstimatePreparedSegmentLoad(CSegmentLoadPlan plan,
+                            CSegmentLoadEstimateOptions options,
+                            CSegmentLoadEstimate* result);
+
+// Future returns a bool: false means stale, with no payload load started.
+CFuture*
+AsyncExecuteSegmentLoadPlan(CSegmentLoadPlan plan);
+void
+ReleaseSegmentLoadPlanResult(void* result);
+void
+ReleaseSegmentLoadPlan(CSegmentLoadPlan plan);
 
 /**
  * @brief Create a new cancellation source for load operations

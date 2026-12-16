@@ -108,6 +108,7 @@ func TestRecoverySelectionUsesAvailableView(t *testing.T) {
 			meta := buildHandlerTestMeta(version)
 			meta.State = viewpb.QueryViewState_QueryViewStateUp
 			meta.ReplicaId = replica
+			meta.MinimumHandoffDataVersion = &viewpb.DataVersion{StreamingVersion: 1}
 			meta.SchemaVersion = 7
 			views = append(views, &viewpb.QueryViewOfShard{Meta: meta, StreamingNode: &viewpb.QueryViewOfStreamingNode{}})
 		}

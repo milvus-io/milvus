@@ -37,7 +37,7 @@
 // available right after the file is opened, without payload I/O:
 //   bsi_version      kVersion.
 //   bsi_value_kind   kSignedInteger.
-//   bsi_value_bits   Width in bits of the value type: 8, 16 or 32.
+//   bsi_value_bits   Width in bits of the value type: 8, 16, 32 or 64.
 //   bsi_slice_count  bit_width(max - min): 0 when there are no valid rows or
 //                    every valid row holds one value.
 //   bsi_num_rows     Rows, including NULL rows.
@@ -67,9 +67,9 @@
 // each entry's CRC; a stream that ends before an entry is complete fails
 // there with FileReadFailed. Last, BitSlicedIndex<T>::FromState rejects a
 // state that breaks the encoding invariants, bits past the last row
-// included. An unknown version, or a value kind or width this instantiation
-// does not hold, fails with Unsupported; every other defect fails with
-// DataFormatBroken.
+// included. An unknown version, value kind or width fails with Unsupported;
+// every other defect fails with DataFormatBroken, a file whose width is not
+// the field's included.
 
 namespace milvus::index {
 
@@ -95,7 +95,7 @@ constexpr std::string_view kEntryPrefix = "bsi_";
 constexpr std::string_view kExistenceEntry = "bsi_existence";
 constexpr std::string_view kSlicePrefix = "bsi_slice_";
 
-// "bsi_slice_NN" for slice `index` (< BitSlicedIndex<T>::kMaxSlices <= 32).
+// "bsi_slice_NN" for slice `index` (< BitSlicedIndex<T>::kMaxSlices <= 64).
 std::string
 SliceEntryName(size_t index);
 
@@ -142,12 +142,43 @@ LoadBitSlicedIndex(PackedIndexSource& source,
                    storage::LoadOptions options,
                    milvus::OpContext* context);
 
-// Instantiated in BitSlicedIndexArtifact.cpp.
+// The checks of that plan step alone: validates the metadata and the
+// directory of `source` without reading payload or allocating bitmaps, and
+// returns the row count the metadata declares.
+template <BitSlicedIndexValue T>
+size_t
+ValidateBitSlicedIndexSource(const PackedIndexSource& source);
+
+// Instantiated in BitSlicedIndexArtifact.cpp for the widths the kernel
+// supports.
+extern template class BitSlicedIndexArtifact<int8_t>;
+extern template folly::coro::Task<std::unique_ptr<BitSlicedIndex<int8_t>>>
+LoadBitSlicedIndex<int8_t>(PackedIndexSource& source,
+                           storage::LoadOptions options,
+                           milvus::OpContext* context);
+extern template size_t
+ValidateBitSlicedIndexSource<int8_t>(const PackedIndexSource& source);
+extern template class BitSlicedIndexArtifact<int16_t>;
+extern template folly::coro::Task<std::unique_ptr<BitSlicedIndex<int16_t>>>
+LoadBitSlicedIndex<int16_t>(PackedIndexSource& source,
+                            storage::LoadOptions options,
+                            milvus::OpContext* context);
+extern template size_t
+ValidateBitSlicedIndexSource<int16_t>(const PackedIndexSource& source);
 extern template class BitSlicedIndexArtifact<int32_t>;
 extern template folly::coro::Task<std::unique_ptr<BitSlicedIndex<int32_t>>>
 LoadBitSlicedIndex<int32_t>(PackedIndexSource& source,
                             storage::LoadOptions options,
                             milvus::OpContext* context);
+extern template size_t
+ValidateBitSlicedIndexSource<int32_t>(const PackedIndexSource& source);
+extern template class BitSlicedIndexArtifact<int64_t>;
+extern template folly::coro::Task<std::unique_ptr<BitSlicedIndex<int64_t>>>
+LoadBitSlicedIndex<int64_t>(PackedIndexSource& source,
+                            storage::LoadOptions options,
+                            milvus::OpContext* context);
+extern template size_t
+ValidateBitSlicedIndexSource<int64_t>(const PackedIndexSource& source);
 
 using BitSlicedIndexArtifactInt32 = BitSlicedIndexArtifact<int32_t>;
 

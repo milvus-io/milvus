@@ -29,6 +29,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/views/coord/balancer/api"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -38,14 +39,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
-
-type Catalog interface {
-	SaveDataView(ctx context.Context, dataView *viewpb.DataViewOfCollection) error
-	// ListAllDataViews returns snapshots owned by the caller.
-	ListAllDataViews(ctx context.Context) ([]*viewpb.DataViewOfCollection, error)
-	DropDataView(ctx context.Context, collectionID int64, dataVersion *viewpb.DataVersion) error
-	DropDataViews(ctx context.Context, collectionID int64) error
-}
 
 type CollectionRecoveryValidator func(ctx context.Context, collectionID int64) (recover bool, err error)
 
@@ -261,7 +254,7 @@ type dataViewManager struct {
 	listeners       map[uint64]api.DataViewListener
 	nextListener    uint64
 	mu              sync.RWMutex
-	catalog         Catalog
+	catalog         metastore.GenericCatalog
 	states          map[int64]*collectionState
 	// dropped records Collections whose DataViews were removed by
 	// OnDropCollection. Late mutations (in-flight flush, queued recompute)
@@ -294,18 +287,18 @@ type dataViewRef struct {
 // immediately (bounded by the process lifetime). Pass nil as project when the
 // manager only serves synchronous operations (PrepareFlush, RecomputeNow,
 // bootstrap); Recompute requests then return an error.
-func NewManager(catalog Catalog, project Projector, options ...Option) Manager {
+func NewManager(catalog metastore.GenericCatalog, project Projector, options ...Option) Manager {
 	m := newManager(context.Background(), catalog, project, options...)
 	m.startWorker()
 	return m
 }
 
-func newManager(ctx context.Context, catalog Catalog, project Projector, options ...Option) *dataViewManager {
+func newManager(ctx context.Context, catalog metastore.GenericCatalog, project Projector, options ...Option) *dataViewManager {
 	return newSizedManager(ctx, catalog, project, 0, collectOptions(options))
 }
 
 // newSizedManager sizes the Collection state map for collections entries.
-func newSizedManager(ctx context.Context, catalog Catalog, project Projector, collections int, opts managerOptions) *dataViewManager {
+func newSizedManager(ctx context.Context, catalog metastore.GenericCatalog, project Projector, collections int, opts managerOptions) *dataViewManager {
 	cfg := &paramtable.Get().QueryViewCfg
 	unit := cfg.LogicalSizeBytesPerUnit.GetAsSize()
 	if unit <= 0 {
@@ -387,7 +380,7 @@ func (m *dataViewManager) Recompute(ctx context.Context, collectionID int64) err
 // read-only validator and projections.
 func RecoverManager(
 	ctx context.Context,
-	catalog Catalog,
+	catalog metastore.GenericCatalog,
 	validator CollectionRecoveryValidator,
 	project Projector,
 	liveCollectionIDs []int64,
@@ -405,7 +398,7 @@ func RecoverManager(
 	views := opts.listedViews
 	if !opts.hasListedViews {
 		var err error
-		if views, err = catalog.ListAllDataViews(ctx); err != nil {
+		if views, err = metastore.ListDataViews(ctx, catalog); err != nil {
 			return nil, err
 		}
 	}
@@ -478,7 +471,7 @@ func RecoverManager(
 		views := collection.views
 		collection.views = nil
 		if !collection.recover {
-			return catalog.DropDataViews(ctx, collection.id)
+			return catalog.Update(ctx, metastore.DropDataViews(collection.id))
 		}
 		loadRecoveredCollection(ctx, collection.state, views)
 		if err := manager.restoreTransformFrontiers(ctx, collection.state); err != nil {
@@ -649,6 +642,7 @@ func (m *dataViewManager) OnCreateCollection(ctx context.Context, event CreateCo
 		shard.CompactedTransformStartAfterTimetick = event.TransformStarts[shard.Vchannel]
 	}
 	view.DataVersion = &viewpb.DataVersion{StreamingVersion: 1}
+	view.MinimumHandoffDataVersion = cloneDataVersion(view.DataVersion)
 	if err := m.persistLocked(ctx, state, view); err != nil {
 		return nil, err
 	}
@@ -667,6 +661,7 @@ func (m *dataViewManager) OnBootstrapCollection(ctx context.Context, event Boots
 
 	view := buildEmptyDataView(event.CollectionID, event.VChannels)
 	view.DataVersion = &viewpb.DataVersion{StreamingVersion: 1}
+	view.MinimumHandoffDataVersion = cloneDataVersion(view.DataVersion)
 	if err := addSegments(view, event.Segments, 0); err != nil {
 		return nil, err
 	}
@@ -754,6 +749,7 @@ func (m *dataViewManager) recompute(ctx context.Context, collectionID int64, pro
 		m.publishDataViewLocked(state)
 	} else {
 		next.DataVersion = nextDataVersion(base, dataViewAdvanceCompact)
+		next.MinimumHandoffDataVersion = cloneDataVersion(next.DataVersion)
 		if err := m.persistLockedWithStats(ctx, state, next, buildSegmentStats(segments)); err != nil {
 			return nil, nil, err
 		}
@@ -788,7 +784,7 @@ func (m *dataViewManager) OnDropCollection(ctx context.Context, collectionID int
 	// The catalog prefix delete must run under the per-collection state lock
 	// only: holding the manager-global mutex across the etcd round trip would
 	// block every membership event of every other collection for its duration.
-	if err := m.catalog.DropDataViews(ctx, collectionID); err != nil {
+	if err := m.catalog.Update(ctx, metastore.DropDataViews(collectionID)); err != nil {
 		return nil, err
 	}
 	return nil, nil
@@ -847,6 +843,23 @@ func (m *dataViewManager) ReferencedSegments() map[int64]struct{} {
 	return ids
 }
 
+// RetainsBefore also protects growing sources: they are absent from sealed
+// membership, but an older retained view can still query their persisted data.
+func (m *dataViewManager) RetainsBefore(collectionID int64, version *viewpb.DataVersion) bool {
+	state := m.getState(collectionID)
+	if state == nil {
+		return false
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	for _, entry := range state.versions {
+		if !entry.isTombstone && compareDataVersion(entry.view.GetDataVersion(), version) < 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *dataViewManager) GarbageCollect(ctx context.Context, collectionID int64, retainLatest int) error {
 	state := m.getState(collectionID)
 	if state == nil {
@@ -892,7 +905,7 @@ func (m *dataViewManager) GarbageCollect(ctx context.Context, collectionID int64
 	state.mu.Unlock()
 
 	for i, candidate := range collectable {
-		if err := m.catalog.DropDataView(ctx, collectionID, candidate.version); err != nil {
+		if err := m.catalog.Update(ctx, metastore.DropDataView(collectionID, candidate.version)); err != nil {
 			// The drop failed. Candidates up to i already lost their etcd key
 			// and stay tombstoned (refused by Get, reclaimed on a later GC
 			// retry by the cleanup loop); the remaining candidates kept their
@@ -941,10 +954,11 @@ func (m *dataViewManager) collectionDataViewLocked(state *collectionState) *api.
 	view := entry.view
 
 	coll := &api.CollectionDataView{
-		SchemaVersion: view.GetSchemaVersion(),
-		CollectionID:  view.GetCollectionId(),
-		DataVersion:   qviews.FromProtoDataVersion(view.GetDataVersion()),
-		Shards:        make([]*api.ShardDataView, 0, len(view.GetShards())),
+		SchemaVersion:             view.GetSchemaVersion(),
+		CollectionID:              view.GetCollectionId(),
+		DataVersion:               qviews.FromProtoDataVersion(view.GetDataVersion()),
+		MinimumHandoffDataVersion: effectiveHandoffMinimumDataVersion(view),
+		Shards:                    make([]*api.ShardDataView, 0, len(view.GetShards())),
 	}
 	for _, shard := range view.GetShards() {
 		if shard == nil {
@@ -1016,7 +1030,7 @@ func (m *dataViewManager) persistLockedWithStats(ctx context.Context, state *col
 		return nil
 	}
 	m.prepareLogicalSizes(stats)
-	if err := m.catalog.SaveDataView(ctx, persisted); err != nil {
+	if err := m.catalog.Update(ctx, metastore.SaveDataView(persisted)); err != nil {
 		return err
 	}
 	return m.persistMemoryLockedWithStats(state, persisted, stats)
@@ -1112,6 +1126,7 @@ func (m *dataViewManager) PrepareFlush(ctx context.Context, event FlushDataViewE
 		return view, commit, abort, nil
 	}
 	next.DataVersion = version
+	next.MinimumHandoffDataVersion = inheritHandoffMinimumDataVersion(base, version)
 
 	// The flushed snapshot is incremental: next carries the base version's
 	// segments plus the flushed ones, so its stats index must merge the base
@@ -1257,6 +1272,17 @@ func latestView(state *collectionState) *viewpb.DataViewOfCollection {
 		return nil
 	}
 	return state.latest.view
+}
+
+func effectiveHandoffMinimumDataVersion(view *viewpb.DataViewOfCollection) qviews.DataVersion {
+	return qviews.EffectiveHandoffMinimum(qviews.FromProtoDataVersion(view.GetDataVersion()), qviews.FromProtoDataVersion(view.GetMinimumHandoffDataVersion()))
+}
+
+func inheritHandoffMinimumDataVersion(base *viewpb.DataViewOfCollection, next *viewpb.DataVersion) *viewpb.DataVersion {
+	if base == nil || qviews.FromProtoDataVersion(base.GetDataVersion()) == (qviews.DataVersion{}) {
+		return cloneDataVersion(next)
+	}
+	return effectiveHandoffMinimumDataVersion(base).IntoProto()
 }
 
 func nextDataVersion(base *viewpb.DataViewOfCollection, advance dataViewAdvance) *viewpb.DataVersion {
@@ -1564,7 +1590,7 @@ func canonicalizePartitionSegments(partition *viewpb.DataViewOfPartition) {
 }
 
 // dataViewMembershipEqual reports whether two snapshots are equal ignoring
-// their DataVersion. Every stored snapshot is canonical, so the common case
+// their DataVersion and derived handoff bound. Every stored snapshot is canonical, so the common case
 // compares the snapshots as they are instead of canonical deep clones.
 func dataViewMembershipEqual(left, right *viewpb.DataViewOfCollection) bool {
 	if !isCanonicalDataView(left) || !isCanonicalDataView(right) {
@@ -1604,7 +1630,7 @@ func isCanonicalDataView(view *viewpb.DataViewOfCollection) bool {
 }
 
 // withoutDataVersion returns a read-only copy of view without its
-// DataVersion; the copy shares the shards of view.
+// DataVersion and derived handoff bound; the copy shares the shards of view.
 func withoutDataVersion(view *viewpb.DataViewOfCollection) *viewpb.DataViewOfCollection {
 	if view == nil {
 		return nil

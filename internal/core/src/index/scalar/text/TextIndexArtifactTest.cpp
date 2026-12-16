@@ -355,6 +355,27 @@ TEST(TextIndexArtifactTest, PackedStorageAccountsNullableHeapAndMmap) {
     }
 }
 
+TEST(TextIndexArtifactTest, WhitespaceDistinguishesNulFromPrefixAndEscape) {
+    using namespace std::string_literals;
+    milvus::tantivy::TantivyIndexWrapper index("text",
+                                               true,
+                                               "",
+                                               TANTIVY_INDEX_LATEST_VERSION,
+                                               "milvus_tokenizer",
+                                               R"({"tokenizer":"whitespace"})");
+    const std::vector<std::string> docs = {
+        "alpha\0gamma"s, "alpha", R"(alpha\0gamma)"};
+    index.add_data(docs.data(), docs.size(), 0);
+    index.commit();
+    const auto reader = index.create_snapshot_reader(SetBitsetSealed);
+    for (size_t i = 0; i < docs.size(); ++i) {
+        TargetBitmap hits(docs.size());
+        reader->match_query(docs[i], 1, &hits);
+        ASSERT_EQ(hits.count(), 1);
+        EXPECT_TRUE(hits[i]);
+    }
+}
+
 TEST(TextIndexArtifactTest, LegacyV5DirectoryAndValidityRoundTrip) {
     const auto& backend =
         ScalarReaderBackends().Get<std::string_view>("TextVarcharV5Heap");

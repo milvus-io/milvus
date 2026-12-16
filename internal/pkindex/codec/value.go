@@ -36,7 +36,7 @@ import (
 // SegmentID at a fixed offset, with no allocation and no protobuf.
 //
 // Deletes are stored as valueKindTombstone values rather than as engine-native
-// tombstones, so that a recent delete in the increment layer masks an older
+// tombstones, so that a recent delete in the generation layer masks an older
 // entry in the read-only baseline layer, and survives a memtable flush into
 // an SST. Merge (LWW) physically drops tombstoned keys.
 //
