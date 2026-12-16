@@ -122,7 +122,9 @@ while the initial planner is pending, in which case each replica runs its
 primary plan. Sending a hedge spends the one sequential overload failover.
 If both Views of one replica refuse admission, the client can still try one
 unvisited replica with handoff bypassed after both branches finish.
-Streaming Search, streaming Query and Statistics use only the primary plan.
+Streaming Search and Query set `primary_only` on every planning attempt.
+SN keeps the handoff primary route and skips the mirror lease and plan.
+Statistics continues to bypass handoff.
 
 After mirroring, the linear shift moves single-plan traffic toward
 the target over `mirroringLinear.linearDuration`, starting at `mirroringLinear.linearInitialRatio`. A zero

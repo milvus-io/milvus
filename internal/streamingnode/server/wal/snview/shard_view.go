@@ -500,7 +500,7 @@ func (s *snShardView) acquireLatestUpView(ctx context.Context) (*QueryViewLease,
 // tryAcquireUpViewForSchema returns a notification only when a matching view
 // is recovering and no matching Up view can serve. Inspecting state and taking
 // the notification under the same mutex prevents a lost recovery wakeup.
-func (s *snShardView) tryAcquireUpViewForSchema(ctx context.Context, schema *int32, bypassHandoff bool) (*QueryViewLease, <-chan struct{}, error) {
+func (s *snShardView) tryAcquireUpViewForSchema(ctx context.Context, schema *int32, opts PlanningOptions) (*QueryViewLease, <-chan struct{}, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
@@ -556,11 +556,11 @@ func (s *snShardView) tryAcquireUpViewForSchema(ctx context.Context, schema *int
 	if selected != nil {
 		var mirrorVersion qviews.QueryViewVersion
 		var mirror *snViewEntry
-		if !bypassHandoff {
+		if !opts.BypassHandoff {
 			selectedVersion, selected, mirrorVersion, mirror = s.selectHandoffLocked(selectedVersion, selected)
 		}
 		lease := s.newQueryViewLeaseLocked(selectedVersion, selected, true)
-		if mirror != nil {
+		if mirror != nil && !opts.PrimaryOnly {
 			shadow := s.newQueryViewLeaseLocked(mirrorVersion, mirror, true)
 			lease.Mirror = shadow
 			release := lease.Release
@@ -579,7 +579,7 @@ func (s *snShardView) tryAcquireUpViewForSchema(ctx context.Context, schema *int
 
 func (s *snShardView) acquireUpViewForSchema(ctx context.Context, schema *int32) (*QueryViewLease, error) {
 	for {
-		lease, changed, err := s.tryAcquireUpViewForSchema(ctx, schema, false)
+		lease, changed, err := s.tryAcquireUpViewForSchema(ctx, schema, PlanningOptions{})
 		if changed == nil {
 			return lease, err
 		}

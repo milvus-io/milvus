@@ -354,6 +354,8 @@ message GetQueryPlanRequest {
     // Retry planning on the newest eligible View rather than sampling a handoff
     // source. Exact schema, load configuration and MVCC constraints still apply.
     bool bypass_handoff = 10;
+    // Keep the primary handoff route and omit any mirror plan.
+    bool primary_only = 11;
 }
 
 message GetMVCCTimestampRequest {

@@ -259,18 +259,23 @@ type QueryViewLease struct {
 }
 
 func (h *SNQueryViewHandler) AcquireLatestUpView(ctx context.Context, shardID qviews.ShardID) (*QueryViewLease, error) {
-	return h.AcquireUpViewForPlanning(ctx, shardID, nil, false)
+	return h.AcquireUpViewForPlanning(ctx, shardID, nil, PlanningOptions{})
 }
 
 // AcquireUpViewAtSchema selects the newest Up view of one exact read schema.
 // Version zero is an exact version, not a latest selector.
 func (h *SNQueryViewHandler) AcquireUpViewAtSchema(ctx context.Context, shardID qviews.ShardID, schema int32) (*QueryViewLease, error) {
-	return h.AcquireUpViewForPlanning(ctx, shardID, &schema, false)
+	return h.AcquireUpViewForPlanning(ctx, shardID, &schema, PlanningOptions{})
 }
 
-// AcquireUpViewForPlanning keeps schema/load eligibility on retries while
-// bypassing traffic sampling. It does not terminate the shard's handoff window.
-func (h *SNQueryViewHandler) AcquireUpViewForPlanning(ctx context.Context, shardID qviews.ShardID, schema *int32, bypassHandoff bool) (*QueryViewLease, error) {
+// PlanningOptions controls one plan without changing the shard's handoff window.
+type PlanningOptions struct {
+	BypassHandoff bool // Use the newest eligible View.
+	PrimaryOnly   bool // Keep the selected primary but skip the mirror lease.
+}
+
+// AcquireUpViewForPlanning applies handoff routing within the eligible schema and load generation.
+func (h *SNQueryViewHandler) AcquireUpViewForPlanning(ctx context.Context, shardID qviews.ShardID, schema *int32, opts PlanningOptions) (*QueryViewLease, error) {
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -295,7 +300,7 @@ func (h *SNQueryViewHandler) AcquireUpViewForPlanning(ctx context.Context, shard
 		// hide an already servable one. Never nest shard locks under h.mu.
 		waits := []reflect.SelectCase{{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(ctx.Done())}}
 		for _, candidate := range candidates {
-			lease, changed, err := candidate.tryAcquireUpViewForSchema(ctx, schema, bypassHandoff)
+			lease, changed, err := candidate.tryAcquireUpViewForSchema(ctx, schema, opts)
 			if lease != nil {
 				return lease, nil
 			}

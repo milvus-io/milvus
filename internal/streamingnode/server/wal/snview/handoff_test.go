@@ -59,7 +59,7 @@ func TestHandoffRetrySelectsTargetWithinEligibility(t *testing.T) {
 	patch := mockey.Mock(rand.Float64).Return(.99).Build()
 	defer patch.UnPatch()
 	for _, bypass := range []bool{false, true, false} {
-		lease, err := h.AcquireUpViewForPlanning(t.Context(), shard.shardID, &schema, bypass)
+		lease, err := h.AcquireUpViewForPlanning(t.Context(), shard.shardID, &schema, PlanningOptions{BypassHandoff: bypass})
 		require.NoError(t, err)
 		want := old.View.QueryViewKey().QueryViewVersion
 		if bypass {
@@ -70,12 +70,12 @@ func TestHandoffRetrySelectsTargetWithinEligibility(t *testing.T) {
 		require.NotNil(t, target.handoff, "retry must not change the policy for other requests")
 	}
 	addHandoffView(t, h, 3, schema+1, load)
-	lease, err := h.AcquireUpViewForPlanning(t.Context(), shard.shardID, &schema, true)
+	lease, err := h.AcquireUpViewForPlanning(t.Context(), shard.shardID, &schema, PlanningOptions{BypassHandoff: true})
 	require.NoError(t, err)
 	require.EqualValues(t, 2, lease.Version.QueryVersion, "retry preserves exact schema")
 	lease.Release()
 	addHandoffView(t, h, 4, schema, load+1)
-	lease, err = h.AcquireUpViewForPlanning(t.Context(), shard.shardID, &schema, true)
+	lease, err = h.AcquireUpViewForPlanning(t.Context(), shard.shardID, &schema, PlanningOptions{BypassHandoff: true})
 	require.NoError(t, err)
 	require.EqualValues(t, 4, lease.Version.QueryVersion, "retry respects the greatest Up LoadInfoVersion")
 	lease.Release()
@@ -240,14 +240,14 @@ func TestHandoffRecoveryNeverFallsBackToOlderLoadInfo(t *testing.T) {
 	old, ok := resources.getAcquired(qviews.NewQueryViewAtWorkNodeFromProto(views[0]).QueryViewKey())
 	require.True(t, ok)
 	old.OnReady()
-	lease, changed, err := shard.tryAcquireUpViewForSchema(t.Context(), nil, false)
+	lease, changed, err := shard.tryAcquireUpViewForSchema(t.Context(), nil, PlanningOptions{})
 	require.NoError(t, err)
 	require.Nil(t, lease)
 	require.NotNil(t, changed, "newer load config recovery must block older admission")
 	newest, ok := resources.getAcquired(qviews.NewQueryViewAtWorkNodeFromProto(views[1]).QueryViewKey())
 	require.True(t, ok)
 	newest.OnUnrecoverable()
-	lease, changed, err = shard.tryAcquireUpViewForSchema(t.Context(), nil, false)
+	lease, changed, err = shard.tryAcquireUpViewForSchema(t.Context(), nil, PlanningOptions{})
 	require.Error(t, err)
 	require.Nil(t, lease)
 	require.Nil(t, changed, "failed recovery cannot roll back the load boundary")
@@ -475,7 +475,7 @@ func checkHandoffDataVisibility(t *testing.T) {
 			patch := mockey.Mock(rand.Float64).Return(.99).Build()
 			defer patch.UnPatch()
 			for _, bypass := range []bool{false, true} {
-				lease, err := h.AcquireUpViewForPlanning(t.Context(), shard, nil, bypass)
+				lease, err := h.AcquireUpViewForPlanning(t.Context(), shard, nil, PlanningOptions{BypassHandoff: bypass})
 				require.NoError(t, err)
 				want := current
 				if tc.eligible && !bypass {
@@ -520,7 +520,7 @@ func TestHandoffRecoveryDataVisibility(t *testing.T) {
 			require.True(t, ok)
 			oldResource.OnReady()
 			for _, bypass := range []bool{false, true} {
-				lease, wait, err := shard.tryAcquireUpViewForSchema(t.Context(), nil, bypass)
+				lease, wait, err := shard.tryAcquireUpViewForSchema(t.Context(), nil, PlanningOptions{BypassHandoff: bypass})
 				require.NoError(t, err)
 				if tc.allowOld {
 					require.Nil(t, wait)
@@ -553,10 +553,20 @@ func TestMirroringLinearPlanning(t *testing.T) {
 	patch := mockey.Mock(rand.Float64).To(func() float64 { return sample }).Build()
 	defer patch.UnPatch()
 	acquire := func(bypass bool) *QueryViewLease {
-		lease, err := h.AcquireUpViewForPlanning(t.Context(), shard.shardID, &schema, bypass)
+		lease, err := h.AcquireUpViewForPlanning(t.Context(), shard.shardID, &schema, PlanningOptions{BypassHandoff: bypass})
 		require.NoError(t, err)
 		return lease
 	}
+	t.Run("primary only", func(t *testing.T) {
+		lease, err := h.AcquireUpViewForPlanning(t.Context(), shard.shardID, &schema, PlanningOptions{PrimaryOnly: true})
+		require.NoError(t, err)
+		defer lease.Release()
+		require.EqualValues(t, 1, lease.Version.QueryVersion)
+		require.Nil(t, lease.Mirror)
+		require.EqualValues(t, 1, old.queryRefs)
+		require.Zero(t, target.queryRefs)
+		require.True(t, target.leaseExpireAt.IsZero())
+	})
 	lease := acquire(false)
 	require.EqualValues(t, 1, lease.Version.QueryVersion)
 	require.EqualValues(t, 2, lease.Mirror.Version.QueryVersion)

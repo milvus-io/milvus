@@ -293,7 +293,9 @@ func TestStreamingShardRetryBudget(t *testing.T) {
 			t.Run(fmt.Sprintf("query_%t/%s", query, scenario), func(t *testing.T) {
 				var plans atomic.Int32
 				source := &legacyPlanClient{getQueryPlan: func(_ context.Context, shard qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
-					plans.Add(1)
+					attempt := plans.Add(1)
+					require.True(t, req.GetPrimaryOnly())
+					require.Equal(t, attempt > 1, req.GetBypassHandoff())
 					plan := legacySearchPlan(shard, qviews.NewQueryNode(11))
 					if query {
 						plan.Request = &viewpb.QueryPlan_LegacyRetrieveRequest{LegacyRetrieveRequest: req.GetLegacyRetrieveRequest()}

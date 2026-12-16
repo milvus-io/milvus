@@ -49,13 +49,13 @@ func TestQueryPlanForwardsHandoffRetryAndExactSchema(t *testing.T) {
 			req.ShardId = &viewpb.ShardID{Vchannel: "p_1v0", ReplicaId: 3}
 			req.BypassHandoff = bypass
 			unavailable := viewerror.NewViewNotFound("not ready")
-			patch := mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForPlanning).To(func(_ *snview.SNQueryViewHandler, _ context.Context, shard qviews.ShardID, schema *int32, actualBypass bool) (*snview.QueryViewLease, error) {
+			patch := mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForPlanning).To(func(_ *snview.SNQueryViewHandler, _ context.Context, shard qviews.ShardID, schema *int32, opts snview.PlanningOptions) (*snview.QueryViewLease, error) {
 				require.Equal(t, qviews.FromProtoShardID(req.ShardId), shard)
 				if req.GetStatisticsRequest() != nil {
 					require.Nil(t, schema)
-					require.True(t, actualBypass, "statistics always bypasses linear handoff")
+					require.True(t, opts.BypassHandoff, "statistics always bypasses linear handoff")
 				} else {
-					require.Equal(t, bypass, actualBypass)
+					require.Equal(t, bypass, opts.BypassHandoff)
 					require.NotNil(t, schema)
 					require.EqualValues(t, 7, *schema)
 				}
@@ -664,8 +664,8 @@ func TestQueryPlanBypassesHandoffForSealedOnlyRequests(t *testing.T) {
 			} else {
 				req.Request = &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: tc.search}
 			}
-			patch := mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForPlanning).To(func(_ *snview.SNQueryViewHandler, _ context.Context, _ qviews.ShardID, _ *int32, bypass bool) (*snview.QueryViewLease, error) {
-				require.Equal(t, tc.bypass, bypass)
+			patch := mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForPlanning).To(func(_ *snview.SNQueryViewHandler, _ context.Context, _ qviews.ShardID, _ *int32, opts snview.PlanningOptions) (*snview.QueryViewLease, error) {
+				require.Equal(t, tc.bypass, opts.BypassHandoff)
 				return nil, context.Canceled
 			}).Build()
 			defer patch.UnPatch()
@@ -687,7 +687,7 @@ func TestMirroredPlannedQuery(t *testing.T) {
 		return &viewpb.SearchOptimizationInfo{SealedSegmentCount: count}, nil
 	}).Build()
 	defer hints.UnPatch()
-	for _, op := range []string{"search", "hybrid", "retrieve", "sealed", "failed mirror", "writer sealed", "caller canceled", "incompatible schema", "incompatible collection"} {
+	for _, op := range []string{"search", "hybrid", "retrieve", "sealed", "primary only", "failed mirror", "writer sealed", "caller canceled", "incompatible schema", "incompatible collection"} {
 		t.Run(op, func(t *testing.T) {
 			leaseFor := func(version int64, renewed *bool) *snview.QueryViewLease {
 				meta := &viewpb.QueryViewMeta{CollectionId: 1, Vchannel: "p_1v0", ReplicaId: 1, Version: &viewpb.QueryViewVersion{QueryVersion: version}}
@@ -715,9 +715,10 @@ func TestMirroredPlannedQuery(t *testing.T) {
 			case "incompatible collection":
 				b.Meta.CollectionId = 2
 			}
-			patch := mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForPlanning).To(func(_ *snview.SNQueryViewHandler, _ context.Context, _ qviews.ShardID, _ *int32, bypass bool) (*snview.QueryViewLease, error) {
-				require.Equal(t, op == "sealed", bypass)
-				if !bypass {
+			patch := mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForPlanning).To(func(_ *snview.SNQueryViewHandler, _ context.Context, _ qviews.ShardID, _ *int32, opts snview.PlanningOptions) (*snview.QueryViewLease, error) {
+				require.Equal(t, op == "sealed", opts.BypassHandoff)
+				require.Equal(t, op == "primary only", opts.PrimaryOnly)
+				if !opts.BypassHandoff && !opts.PrimaryOnly {
 					refs++
 					a.Mirror = b
 				}
@@ -769,6 +770,7 @@ func TestMirroredPlannedQuery(t *testing.T) {
 			t.Cleanup(func() { paramtable.Get().Reset(key) })
 			mvcc := &viewpb.QueryPlanMVCC{GrowingTimetick: 42, TransformingTimetick: 41}
 			req := &viewpb.GetQueryPlanRequest{CollectionId: 1, ShardId: qviews.NewShardIDFromQVMeta(a.Meta).IntoProto(), Mvcc: &viewpb.GetQueryPlanRequest_QueryPlanMvcc{QueryPlanMvcc: mvcc}}
+			req.PrimaryOnly = op == "primary only"
 			if op == "search" || op == "hybrid" {
 				search := &internalpb.SearchRequest{SerializedExprPlan: []byte("expr")}
 				if op == "hybrid" {
@@ -801,6 +803,9 @@ func TestMirroredPlannedQuery(t *testing.T) {
 			dual := op == "search" || op == "hybrid" || op == "retrieve"
 			require.Equal(t, dual, renewedB)
 			require.Equal(t, dual, resp.Mirror != nil)
+			if req.PrimaryOnly {
+				require.Equal(t, 1, calls)
+			}
 			if dual {
 				require.Equal(t, 2, calls)
 				require.Equal(t, viewpb.MirrorExecution_RACE_FIRST_WIN, resp.Mirror.Mode)

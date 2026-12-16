@@ -338,7 +338,8 @@ func (s *shardViewQueryClient) SearchStreams(
 			buildPlanReq: func(shardID qviews.ShardID) *viewpb.GetQueryPlanRequest {
 				return &viewpb.GetQueryPlanRequest{
 					CollectionId: req.Req.GetCollectionID(), ShardId: shardID.IntoProto(), PartitionIds: req.Req.GetPartitionIDs(),
-					Request: &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: req.Req},
+					PrimaryOnly: true,
+					Request:     &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: req.Req},
 				}
 			},
 			consumeResponse: func(response *viewpb.GetQueryPlanResponse) error {
@@ -620,7 +621,8 @@ func (s *shardViewQueryClient) QueryStream(
 			buildPlanReq: func(shardID qviews.ShardID) *viewpb.GetQueryPlanRequest {
 				return &viewpb.GetQueryPlanRequest{
 					CollectionId: req.Req.GetCollectionID(), ShardId: shardID.IntoProto(), PartitionIds: req.Req.GetPartitionIDs(),
-					Request: &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: req.Req},
+					PrimaryOnly: true,
+					Request:     &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: req.Req},
 				}
 			},
 			beforeDispatch: func(planCtx context.Context, _ *viewpb.PlannedQuery, _ qviews.ShardID) error {
