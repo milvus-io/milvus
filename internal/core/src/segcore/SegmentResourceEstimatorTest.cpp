@@ -36,6 +36,7 @@
 #include "common/EasyAssert.h"
 #include "index/LoadResource.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
+#include "segcore/load_action/LoadJsonStatsAction.h"
 #include "segcore/load_resource/LoadResourceOpEstimators.h"
 #include "segcore/memory_planner.h"
 #include "segcore/segment_resource_c.h"
@@ -502,6 +503,40 @@ TEST_F(SegmentResourceEstimatorTest, EmptyDiffHasNoLoadingCost) {
     EXPECT_EQ(PrivatePeak(profile.profile).memory_bytes, 0);
     EXPECT_EQ(PrivatePeak(profile.profile).disk_bytes, 0);
     EXPECT_EQ(profile.profile.shared_overhead.memory_bytes, 0);
+}
+
+TEST_F(SegmentResourceEstimatorTest, JsonBatchWidthBoundsScratch) {
+    constexpr int64_t mib = 1 << 20;
+    auto schema = std::make_shared<Schema>();
+    schema->set_primary_field_id(schema->AddDebugField("pk", DataType::INT64));
+    auto layout = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
+    proto::segcore::SegmentLoadInfo info;
+    LoadDiff diff;
+    for (int64_t id : {101, 102}) {
+        (*info.mutable_jsonkeystatslogs())[id].set_memory_size(64 * mib);
+        auto& entry = diff.json_stats_to_replace[FieldId(id)];
+        entry = std::make_shared<proto::indexcgo::LoadJsonKeyIndexInfo>();
+        entry->add_files("meta.json");
+        entry->set_stats_size(96 * mib);
+    }
+    SegmentLoadInfo target(info, layout);
+    for (size_t width : {1, 2}) {
+        LoadActions actions;
+        AppendJsonStatsWaves(diff.json_stats_to_replace, width, actions);
+        ASSERT_EQ(actions.size(), 2 / width);
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            const auto estimate = EstimateSelectedLoadActions(
+                target, diff, layout, {1, 1, 1, 1}, actions);
+            EXPECT_EQ(estimate.profile.added_usage.memory_bytes, 128 * mib);
+            EXPECT_EQ(PrivatePeak(estimate.profile).memory_bytes,
+                      (128 + 96 * width) * mib);
+        }
+    }
+    auto& file = diff.json_stats_to_replace.at(FieldId(101));
+    file->set_stats_size(0);
+    SegmentLoadInfo missing(proto::segcore::SegmentLoadInfo{}, layout);
+    EXPECT_THROW(EstimateLoadDiffResources(missing, diff, layout), SegcoreError);
 }
 
 TEST_F(SegmentResourceEstimatorTest, JsonStatsDiffUsesCapturedMemoryMetadata) {
