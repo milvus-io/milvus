@@ -1387,8 +1387,8 @@ func (s *ChainTestSuite) TestCompareArrayValues_AllTypes() {
 	defer int64WithNullArr.Release()
 
 	s.Equal(0, compareArrayValues(int64WithNullArr, 0, 2))  // null == null
-	s.Equal(-1, compareArrayValues(int64WithNullArr, 0, 1)) // null < 10
-	s.Equal(1, compareArrayValues(int64WithNullArr, 1, 0))  // 10 > null
+	s.Equal(1, compareArrayValues(int64WithNullArr, 0, 1))  // null sorts after 10
+	s.Equal(-1, compareArrayValues(int64WithNullArr, 1, 0)) // 10 sorts before null
 }
 
 // =============================================================================
