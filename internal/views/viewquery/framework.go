@@ -14,6 +14,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -194,6 +195,7 @@ func closeHandle(h *sq.SQHandle, err *error) {
 
 func (f *coordinator) query(ctx context.Context, req *viewpb.QueryOnViewRequest) (_ *internalpb.RetrieveResults, err error) {
 	in := req.LegacyReq
+	ctx = contextutil.WithQueryLabel(ctx, in.GetQueryLabel())
 	begin, err := f.scheduler.BeginSQ(ctx, sq.SQInput[sq.SQMeta]{Payload: sq.SQMeta{Operation: "query", RequestID: in.ReqID, Username: in.Username}})
 	if err != nil {
 		return nil, err

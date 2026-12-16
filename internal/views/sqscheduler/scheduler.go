@@ -32,11 +32,14 @@ type SQScheduler struct {
 	wg            sync.WaitGroup
 	serverID      int64
 	metrics       *metrics.SQSchedulerMetrics
+	cpuWait       initialWaitTracker
+	gpuWait       initialWaitTracker
 }
 
 // A stageRequest tracks one submitted stage or one subscriber awaiting its result.
 type stageRequest struct {
 	queuePosition
+	initialWaitNode
 	ctx          context.Context
 	entries      []*stageTask // in stage input order
 	pending      int
@@ -126,15 +129,71 @@ func (s *SQScheduler) cancelLoop() {
 	}
 }
 
+func (s *SQScheduler) waitTracker(gpu bool) *initialWaitTracker {
+	if gpu {
+		return &s.gpuWait
+	}
+	return &s.cpuWait
+}
+
+func (s *SQScheduler) liveInitialHeadLocked(tracker *initialWaitTracker, now time.Time) *stageRequest {
+	for {
+		head := tracker.headRequest()
+		if head == nil {
+			return nil
+		}
+		s.checkExpired(head, now)
+		if head.err == nil && head.pending > 0 {
+			return head
+		}
+	}
+}
+
+func (s *SQScheduler) admitInitialBatchLocked(ctx context.Context, requests []*stageRequest, now time.Time) error {
+	maxWait := maxQueueWait(ctx, now)
+	if maxWait <= 0 {
+		return nil
+	}
+	var checkedCPU, checkedGPU bool
+	for _, r := range requests {
+		if r.continuation || len(r.entries) == 0 {
+			continue
+		}
+		if r.gpu {
+			if checkedGPU {
+				continue
+			}
+			checkedGPU = true
+		} else {
+			if checkedCPU {
+				continue
+			}
+			checkedCPU = true
+		}
+		tracker := s.waitTracker(r.gpu)
+		head := s.liveInitialHeadLocked(tracker, now)
+		if head == nil {
+			continue
+		}
+		headWait := now.Sub(head.enqueued)
+		window := queueWaitSustainWindow()
+		sustained := tracker.window.sustainedWaitFor(now, headWait, window)
+		if sustained > time.Duration(float64(maxWait)*queueWaitAdmitShare) {
+			return refusedError(maxWait, sustained, window, headWait)
+		}
+	}
+	return nil
+}
+
 // checkExpired runs under the scheduler lock.
 func (s *SQScheduler) checkExpired(r *stageRequest, now time.Time) {
 	if r.err != nil {
 		return
 	}
 	if err := context.Cause(r.ctx); err != nil {
-		s.abort(r, err)
+		s.abort(r, err, now)
 	} else if deadline, ok := r.ctx.Deadline(); ok && !now.Before(deadline) {
-		s.abort(r, context.DeadlineExceeded)
+		s.abort(r, context.DeadlineExceeded, now)
 	} else {
 		s.expireQueueBudget(r.owner, now)
 	}
@@ -153,7 +212,7 @@ func (s *SQScheduler) expireQueueBudget(h *SQHandle, now time.Time) {
 		}
 	}
 	for _, r := range h.initialReqs {
-		s.abort(r, err)
+		s.abort(r, err, now)
 	}
 }
 
@@ -162,23 +221,11 @@ func exhaustedBudget() error {
 }
 
 func queueDeadline(ctx context.Context, now time.Time) time.Time {
-	cfg := &paramtable.Get().QueryNodeCfg
-	ratio := cfg.MaxQueueWaitRatio.GetAsFloat()
-	if ratio <= 0 {
+	wait := maxQueueWait(ctx, now)
+	if wait <= 0 {
 		return time.Time{}
 	}
-	limit := cfg.MaxQueueWait.GetAsDurationByParse()
-	if deadline, ok := ctx.Deadline(); ok {
-		remaining := deadline.Sub(now)
-		byDeadline := time.Duration(float64(remaining) * min(ratio, 1))
-		if limit <= 0 || byDeadline < limit {
-			return now.Add(byDeadline)
-		}
-	}
-	if limit <= 0 {
-		return time.Time{}
-	}
-	return now.Add(limit)
+	return now.Add(wait)
 }
 
 // submitBatch atomically admits stages with one enqueue timestamp. Each stage
@@ -188,8 +235,17 @@ func (s *SQScheduler) submitBatch(h *SQHandle, requests []*stageRequest) ([]*sta
 	defer s.mu.Unlock()
 	now := time.Now()
 	err := context.Cause(h.ctx)
+	if err == nil {
+		if deadline, ok := h.ctx.Deadline(); ok && !now.Before(deadline) {
+			err = context.DeadlineExceeded
+		}
+	}
 	if err == nil && s.closed {
 		err = viewerror.NewOnShutdownError("QueryView scheduler is closing")
+	}
+	firstBatch := h.rank == 0
+	if err == nil && firstBatch && len(requests) > 0 && !requests[0].continuation {
+		err = s.admitInitialBatchLocked(h.ctx, requests, now)
 	}
 	if err != nil {
 		for _, r := range requests {
@@ -198,7 +254,6 @@ func (s *SQScheduler) submitBatch(h *SQHandle, requests []*stageRequest) ([]*sta
 		}
 		return nil, h.Fail(err)
 	}
-	firstBatch := h.rank == 0
 	if firstBatch {
 		h.rank = s.sequence + 1
 	}
@@ -211,8 +266,11 @@ func (s *SQScheduler) submitBatch(h *SQHandle, requests []*stageRequest) ([]*sta
 		r.result = &stageRequest{done: make(chan struct{})}
 		stages[i] = r.result
 		s.enqueueLocked(r)
+		if !r.continuation && r.pending > 0 {
+			s.waitTracker(r.gpu).push(r, now)
+		}
 	}
-	if firstBatch && !requests[0].continuation {
+	if firstBatch && len(requests) > 0 && !requests[0].continuation {
 		h.startQueueBudget(requests, now)
 	}
 	s.observeDepth()
@@ -238,7 +296,7 @@ func (s *SQScheduler) enqueueLocked(r *stageRequest) {
 	}
 }
 
-func (s *SQScheduler) removePending(r *stageRequest, outcome string) {
+func (s *SQScheduler) removePending(r *stageRequest, outcome string, now time.Time) {
 	count := 0
 	for _, task := range r.entries {
 		if s.queue.remove(task) {
@@ -246,6 +304,13 @@ func (s *SQScheduler) removePending(r *stageRequest, outcome string) {
 		}
 	}
 	r.pending -= count
+	if !r.continuation && r.waitQueued {
+		tracker := s.waitTracker(r.gpu)
+		tracker.remove(r)
+		if tracker.headRequest() == nil {
+			tracker.window.record(now, 0)
+		}
+	}
 	s.observeExit(r, count, outcome)
 	s.observeDepth()
 }
@@ -263,11 +328,11 @@ func (s *SQScheduler) finish(r *stageRequest) {
 	}
 }
 
-func (s *SQScheduler) abort(r *stageRequest, err error) {
-	s.failStage(r, err, queueOutcome(err))
+func (s *SQScheduler) abort(r *stageRequest, err error, now time.Time) {
+	s.failStage(r, err, queueOutcome(err), now)
 }
 
-func (s *SQScheduler) failStage(r *stageRequest, err error, outcome string) {
+func (s *SQScheduler) failStage(r *stageRequest, err error, outcome string, now time.Time) {
 	if _, ok := s.requests[r]; !ok || r.err != nil {
 		return
 	}
@@ -276,7 +341,7 @@ func (s *SQScheduler) failStage(r *stageRequest, err error, outcome string) {
 	if cause := context.Cause(r.ctx); cause != nil {
 		outcome = queueOutcome(cause)
 	}
-	s.removePending(r, outcome)
+	s.removePending(r, outcome, now)
 	s.changed.Broadcast()
 	r.publish()
 	for _, entry := range r.entries {
@@ -335,17 +400,40 @@ func (s *SQScheduler) dispatchLoop() {
 		}
 		ctx, cancel := context.WithCancelCause(context.WithoutCancel(r.ctx))
 		task := &physicalTask{members: members, ctx: ctx, cancel: cancel, live: len(members)}
+		primaryWait := now.Sub(r.enqueued)
+		isInitialPrimary := !r.continuation
+		primaryGPU := r.gpu
+		anyInitialDispatched := isInitialPrimary
 		r.owner.markDispatched()
 		for _, entry := range members {
 			s.queue.remove(entry)
 			entry.running = task
 			entry.request.active++
 			entry.request.pending--
+			if !entry.request.continuation {
+				anyInitialDispatched = true
+				if entry.request.pending == 0 {
+					s.waitTracker(entry.request.gpu).remove(entry.request)
+				}
+			}
 			owner := entry.request.owner
 			if owner.queueTimer != nil && !owner.hasPendingInitial() {
 				owner.clearQueueBudget()
 			}
 			s.observeExit(entry.request, 1, "dispatched")
+		}
+		if anyInitialDispatched {
+			// Record only the primary initial stage's head-of-line wait so
+			// NQ-batched followers jumping ahead do not reset sustained wait
+			// for unrelated requests; still record an empty-queue reset if a
+			// batched initial follower drained the last pending initial stage.
+			tracker := s.waitTracker(primaryGPU)
+			if isInitialPrimary {
+				tracker.window.record(now, primaryWait)
+			}
+			if tracker.headRequest() == nil {
+				tracker.window.record(now, 0)
+			}
 		}
 		s.observeDepth()
 		s.slots.acquire(r.gpu)
@@ -386,7 +474,7 @@ func (s *SQScheduler) executeTask(task *physicalTask) {
 		r.active--
 		r.observation.ExecutionDuration += end.Sub(start)
 		if memberErr != nil && r.err == nil {
-			s.failStage(r, memberErr, "sibling_failed")
+			s.failStage(r, memberErr, "sibling_failed", end)
 		} else if r.pending == 0 && r.active == 0 {
 			if r.err == nil {
 				r.err = context.Cause(r.ctx)
@@ -416,8 +504,9 @@ func (s *SQScheduler) Close() {
 			h.clearQueueBudget()
 			h.cancel(cause)
 		}
+		closeNow := time.Now()
 		for r := range s.requests {
-			s.abort(r, cause)
+			s.abort(r, cause, closeNow)
 		}
 		s.changed.Broadcast()
 	}

@@ -132,32 +132,28 @@ queue time and fail the excess fast:
 (default `0.15`; refreshable) bounds how long a read task may wait in the
 queue (`min(maxQueueWait, maxQueueWaitRatio * time left until the deadline)`,
 where `queryNode.scheduler.maxQueueWait` defaults to `1s` and also applies to
-tasks without a deadline). A new task is refused immediately with
-`ErrServiceTooManyRequests` when the next task at the head of the queue (`head`)
-has waited more than half of the new task's limit. Already-expired tasks fail
-as expired rather than overloaded.
+tasks without a deadline). To avoid refusing healthy traffic during transient
+bursts that drain quickly (such as a synchronized tsafe release), admission uses
+a CoDel-style trailing observation window (`queryNode.scheduler.queueWaitSustainWindow`,
+default `100ms`, refreshable; `0` judges by the head task wait alone): each
+resource class tracks the minimum primary initial-stage wait observed over the
+trailing window combined with the oldest queued initial stage's wait, and a new
+initial batch is refused immediately with `ErrServiceTooManyRequests` only when
+that sustained minimum wait exceeds half of its limit. Already-expired requests
+fail as `DeadlineExceeded` rather than overloaded.
 
-Load is shed only when a task is queued. A task that was let in runs even if it
-waits past its limit; it is dropped (`read_task_queue_duration{outcome="overloaded"}`)
-only after waiting four times its limit, a backstop for a node that became much
-slower after the task was admitted. Dropping an admitted task earlier wastes
-work: a search fans out one sub-request per shard and fails if any of them
-fails, so by the time a late sub-request is dropped (after about the limit),
-the sub-requests of the other shards have usually already run and their
-results are thrown away. In a QA run with two shards and three saturated
-replicas (#56486), 23% of the sub-tasks QueryNodes executed belonged to
-searches that failed this way. Cancellation and request deadlines are still
-checked when a task leaves the queue.
+Once admitted, the per-handle queue timer remains the `1x` backstop if no
+initial segment dispatches before the queue budget expires, while continuation
+stages (reduction, refinement, field fetch) remain exempt. Cancellation and
+request deadlines are still checked throughout.
 
-Tasks whose context carries `DeleteQueryLabel` are exempt from this queue wait
-limit. This protects legacy delete-by-expression QueryStream tasks: another
-worker may already have published deletes while this task is still queued.
-Queue capacity, cancellation, and request deadlines still apply; this exemption
-does not make deletion atomic.
-The QueryView delete path collects the complete read batch before publishing
-deletes, so it does not share this streaming partial-delete failure mode.
-For ordinary reads without another eligible replica, including single-replica
-collections, a queue-wait refusal is returned to the caller.
+Tasks whose context carries `DeleteQueryLabel` or `ReQueryLabel` are exempt from
+this queue wait limit. `ReQueryLabel` protects Stage-2 output-field fetches for
+searches that already passed Stage-1 admission and consumed vector search
+compute; `DeleteQueryLabel` preserves delete-by-expression wait semantics.
+Queue capacity (`unsolvedQueueSize`), cancellation, and request deadlines still
+apply. For ordinary reads without another eligible replica, including
+single-replica collections, a queue-wait refusal is returned to the caller.
 
 QueryNode always submits QueryView Search and Query tasks to its read
 scheduler (including when `maxQueueWaitRatio` is `0`, which disables only
