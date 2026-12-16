@@ -182,8 +182,7 @@ func TestSegmentChangeInspector_CollectionDroppedAborts(t *testing.T) {
 	require.NoError(t, err)
 	ctx := context.Background()
 
-	dataViewCatalog, ok := m.Catalog.(dataview.Catalog)
-	require.True(t, ok)
+	dataViewCatalog := m.Catalog
 	dv := dataview.NewManager(dataViewCatalog, nil)
 	m.DataViewManager = dv
 	_, err = dv.OnCreateCollection(ctx, dataview.CreateCollectionDataViewEvent{CollectionID: 10, VChannels: []string{"ch-1"}})

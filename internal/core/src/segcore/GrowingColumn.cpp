@@ -634,7 +634,7 @@ GrowingColumn::InitGetter(OpContext*,
                     return std::nullopt;
                 return reader.template Value<T>(row);
             };
-            if (policy == GetterPinPolicy::Cache) {
+            if (policy != GetterPinPolicy::Transient) {
                 *out = G(std::in_place_index<0>, std::move(get));
             } else {
                 *out = G(std::in_place_index<1>,

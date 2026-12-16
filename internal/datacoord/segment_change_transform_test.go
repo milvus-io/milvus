@@ -42,7 +42,7 @@ func TestSegmentChangeImportSiblingTransformFences(t *testing.T) {
 			require.NoError(t, err)
 			m.AddCollection(&meta.CollectionInfo{ID: 10, Schema: readinessVectorSchema(), VChannelNames: []string{"ch-1"}})
 			imports := &bulkimport.Meta{Jobs: map[int64]bulkimport.ImportJob{}}
-			manager := dataview.NewManager(m.Catalog.(dataview.Catalog), nil,
+			manager := dataview.NewManager(m.Catalog, nil,
 				dataview.WithPendingTransformProjector(func(ctx context.Context, view *viewpb.DataViewOfCollection) (map[string]uint64, error) {
 					return pendingTransformBounds(ctx, m, imports, view)
 				}))

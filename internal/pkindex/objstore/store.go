@@ -48,6 +48,8 @@ type Store struct {
 	cm storage.ChunkManager
 }
 
+var _ pkindex.Store = (*Store)(nil)
+
 // New returns a Store that uses cm.
 func New(cm storage.ChunkManager) *Store {
 	return &Store{cm: cm}

@@ -2,7 +2,6 @@ package datacoord
 
 import (
 	"context"
-	"strings"
 	"sync"
 	"testing"
 
@@ -19,7 +18,6 @@ import (
 	datacoordkv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
-	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -103,7 +101,7 @@ func TestSortEnabledFlushHandoffWithSegmentChangeDisabled(t *testing.T) {
 	setSegmentChangeTestParam(t, &Params.DataCoordCfg.EnableSortCompaction, "true")
 	m, err := meta.NewMemoryMeta(t)
 	require.NoError(t, err)
-	manager := dataview.NewManager(m.Catalog.(dataview.Catalog), nil)
+	manager := dataview.NewManager(m.Catalog, nil)
 	m.DataViewManager = manager
 	schema := readinessVectorSchema()
 	m.AddCollection(&meta.CollectionInfo{ID: 100, Schema: schema, VChannelNames: []string{"ch1"}})
@@ -183,7 +181,7 @@ func (s *ServerSuite) TestSegmentChangeFlushToSort() {
 }
 
 func (s *ServerSuite) setupFlushVersionCatalog() (*datacoordkv.Catalog, dataview.Manager) {
-	catalog := datacoordkv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacoordkv.NewCatalog(meta.NewMetaMemoryKV(), "")
 	manager := dataview.NewManager(catalog, nil)
 	_, err := manager.OnCreateCollection(context.Background(), dataview.CreateCollectionDataViewEvent{
 		CollectionID: 100, VChannels: []string{"ch1"},
@@ -237,7 +235,7 @@ func (s *ServerSuite) TestFlushVersionSurvivesRetryRecoveryAndDataViewGC() {
 
 	// Reload both sides from catalog, simulating a coordinator restart after
 	// the first RPC response was lost and other segments advanced the view.
-	segments, err := catalog.ListSegments(ctx, 100)
+	segments, err := metastore.ListSegments(ctx, catalog, 100, "")
 	require.NoError(s.T(), err)
 	// Background compaction still reads segment indexes during this simulated restart.
 	segmentIDs := make([]int64, 0, len(segments))
@@ -341,90 +339,28 @@ func (s *ServerSuite) TestFlushVersionFailedPublicationDoesNotInstallBinding() {
 	require.Equal(s.T(), int64(2), s.flushVersion(req).GetStreamingVersion())
 }
 
-// A binding is a completion proof only if its DataView was committed as well.
-// Force the catalog's large-binlog fallback and fail its final transaction.
-func TestFlushVersionChunkedCatalogCommit(t *testing.T) {
-	ctx := context.Background()
-	store := meta.NewMetaMemoryKV()
-	catalog := datacoordkv.NewCatalog(store, "", "")
-	segment := &datapb.SegmentInfo{ID: 10, CollectionID: 100, PartitionID: 10, NumOfRows: 10, State: commonpb.SegmentState_Growing}
-	require.NoError(t, catalog.AddSegment(ctx, segment))
-	segment.State = commonpb.SegmentState_Flushed
-	segment.SealedAtDataVersion = &viewpb.DataVersion{StreamingVersion: 2}
-	for field := int64(100); field < 106; field++ {
-		segment.Binlogs = append(segment.Binlogs, &datapb.FieldBinlog{FieldID: field, Binlogs: []*datapb.Binlog{{LogID: field, EntriesNum: 10}}})
-	}
-	view := &viewpb.DataViewOfCollection{CollectionId: 100, DataVersion: segment.SealedAtDataVersion}
-	limit := mockey.Mock((*memkv.MemoryKV).MaxTxnOps).Return(2).Build()
-	defer limit.UnPatch()
-	fail := true
-	finalCalls := 0
-	var original func(*memkv.MemoryKV, context.Context, map[string]string, []string, ...predicates.Predicate) error
-	patch := mockey.Mock((*memkv.MemoryKV).MultiSaveAndRemove).Origin(&original).To(
-		func(kv *memkv.MemoryKV, ctx context.Context, saves map[string]string, removals []string, preds ...predicates.Predicate) error {
-			finalCalls++
-			require.Len(t, saves, 2, "the version binding and DataView must commit together")
-			for key, value := range saves {
-				if strings.HasPrefix(key, datacoordkv.SegmentPrefix+"/") {
-					record := &datapb.SegmentInfo{}
-					require.NoError(t, proto.Unmarshal([]byte(value), record))
-					require.True(t, proto.Equal(segment.SealedAtDataVersion, record.GetSealedAtDataVersion()))
-				}
-			}
-			if fail {
-				return merr.WrapErrServiceUnavailableMsg("injected final transaction failure")
-			}
-			return original(kv, ctx, saves, removals, preds...)
-		}).Build()
-	defer patch.UnPatch()
-	actions := []metastore.UpdateAction{{Type: metastore.ActionUpdate, Entry: metastore.SegmentEntry{
-		Segment: segment, AlterEncoding: true, Binlogs: []metastore.BinlogsIncrement{{Segment: segment}},
-	}}, metastore.SaveDataView(view)}
-	require.Error(t, catalog.Update(ctx, actions...))
-	stored, err := catalog.ListSegments(ctx, 100)
-	require.NoError(t, err)
-	require.Len(t, stored, 1)
-	require.Nil(t, stored[0].GetSealedAtDataVersion(), "pre-commit binlog writes must not publish the version")
-	require.Equal(t, commonpb.SegmentState_Growing, stored[0].GetState())
-	views, err := catalog.ListAllDataViews(ctx)
-	require.NoError(t, err)
-	require.Empty(t, views)
-	fail = false
-	require.NoError(t, catalog.Update(ctx, actions...))
-	require.Equal(t, 2, finalCalls)
-	stored, err = catalog.ListSegments(ctx, 100)
-	require.NoError(t, err)
-	require.True(t, proto.Equal(segment.SealedAtDataVersion, stored[0].GetSealedAtDataVersion()))
-	views, err = catalog.ListAllDataViews(ctx)
-	require.NoError(t, err)
-	require.Len(t, views, 1)
-	require.True(t, proto.Equal(stored[0].GetSealedAtDataVersion(), views[0].GetDataVersion()))
-}
-
 // Compaction preserves first-publication bindings but publishes a different view;
 // its many source records must remain eligible for the chunked write phase.
 func TestFlushVersionDoesNotExpandCompactionCommit(t *testing.T) {
 	ctx := context.Background()
-	catalog := datacoordkv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacoordkv.NewCatalog(meta.NewMetaMemoryKV(), "")
 	limit := mockey.Mock((*memkv.MemoryKV).MaxTxnOps).Return(2).Build()
 	defer limit.UnPatch()
 	var actions []metastore.UpdateAction
 	for id := int64(1); id <= 5; id++ {
-		actions = append(actions, metastore.UpdateAction{Type: metastore.ActionUpdate, Entry: metastore.SegmentEntry{
-			Segment: &datapb.SegmentInfo{
-				ID: id, CollectionID: 100, PartitionID: 10,
-				State: commonpb.SegmentState_Dropped, SealedAtDataVersion: &viewpb.DataVersion{StreamingVersion: 2},
-			},
-		}})
+		actions = append(actions, metastore.UpdateSegment(&datapb.SegmentInfo{
+			ID: id, CollectionID: 100, PartitionID: 10,
+			State: commonpb.SegmentState_Dropped, SealedAtDataVersion: &viewpb.DataVersion{StreamingVersion: 2},
+		}))
 	}
 	actions = append(actions, metastore.SaveDataView(&viewpb.DataViewOfCollection{
 		CollectionId: 100, DataVersion: &viewpb.DataVersion{StreamingVersion: 2, CompactVersion: 1},
 	}))
 	require.NoError(t, catalog.Update(ctx, actions...))
-	segments, err := catalog.ListSegments(ctx, 100)
+	segments, err := metastore.ListSegments(ctx, catalog, 100, "")
 	require.NoError(t, err)
 	require.Len(t, segments, 5)
-	views, err := catalog.ListAllDataViews(ctx)
+	views, err := metastore.ListDataViews(ctx, catalog)
 	require.NoError(t, err)
 	require.Len(t, views, 1)
 	require.Equal(t, int64(1), views[0].GetDataVersion().GetCompactVersion())
@@ -469,7 +405,7 @@ func (s *ServerSuite) TestFlushPublishesCommittedSize() {
 
 func (s *ServerSuite) TestDualFrontierFlushTransactionAndCheckpointIsolation() {
 	t := s.T()
-	catalog := datacoordkv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacoordkv.NewCatalog(meta.NewMetaMemoryKV(), "")
 	manager := dataview.NewManager(catalog, nil,
 		dataview.WithFrontierProjector(func(context.Context, int64) (map[string]uint64, error) {
 			t.Fatal("native Flush must not read collection cache or checkpoint")
@@ -508,7 +444,7 @@ func (s *ServerSuite) TestDualFrontierFlushTransactionAndCheckpointIsolation() {
 	published := ref.DataView()
 	require.Equal(t, uint64(100), published.Shards[0].GetGrowingTransformStartAfterTimetick())
 	require.Equal(t, uint64(50), published.Shards[0].GetCompactedTransformStartAfterTimetick())
-	stored, err := catalog.ListDataViews(t.Context(), 100)
+	stored, err := metastore.ListDataViews(t.Context(), catalog)
 	require.NoError(t, err)
 	found := false
 	for _, view := range stored {

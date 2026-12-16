@@ -52,12 +52,13 @@ func TestQueryViewSegmentLoadInfoPreservesV3ResourceStatistics(t *testing.T) {
 	require.True(t, proto.Equal(original, segment))
 	require.Empty(t, info.GetBinlogPaths())
 	require.Empty(t, info.GetDeltalogs())
-	binlogs, deltalogs := loadresource.ResolveSegmentEstimateLogs(&schemapb.CollectionSchema{}, info)
+	binlogs := loadresource.ResolveSegmentEstimateFields(&schemapb.CollectionSchema{}, info)
+	deltaBytes := loadresource.EstimateDeltaLoadingBytes(&schemapb.CollectionSchema{}, info, 1)
 	require.Equal(t, []*datapb.FieldBinlog{{
 		FieldID: 100, ChildFields: []int64{100, 101},
 		Binlogs: []*datapb.Binlog{{EntriesNum: 100, MemorySize: 1600}},
 	}}, binlogs)
-	require.Equal(t, []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: 64}}}}, deltalogs)
+	require.EqualValues(t, 128, deltaBytes)
 }
 
 func mockLoadIndexSnapshot(definitions []*model.Index, tasks map[int64]map[int64]*model.SegmentIndex) *mockey.Mocker {

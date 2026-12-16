@@ -32,7 +32,16 @@ type GenericCatalog interface {
 	// An Update with an action that carries a Condition is always atomic,
 	// and fails with an error matching predicates.ErrNotMet, writing nothing,
 	// when a condition does not hold.
+	//
+	// The chunked fallback exists only for compatibility with the typed
+	// catalog methods, which wrote such batches in chunks. Every caller is
+	// to move to UpdateAtomic; Update then becomes it.
 	Update(ctx context.Context, actions ...UpdateAction) error
+
+	// UpdateAtomic is Update without the chunked fallback: it applies
+	// actions in one txn, or fails without writing when they do not fit the
+	// backend's txn limit.
+	UpdateAtomic(ctx context.Context, actions ...UpdateAction) error
 
 	// Get decodes the record of type t at coordinate, which has the type's
 	// Depth components, and returns the revision it was read at (0 when the

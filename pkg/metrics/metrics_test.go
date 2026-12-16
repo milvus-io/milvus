@@ -44,6 +44,39 @@ func TestRegisterMixCoordObjectCounts(t *testing.T) {
 	require.Equal(t, 2, count)
 }
 
+func TestCleanupRootCoordCollectionMetrics(t *testing.T) {
+	mode := CollectionLevelMetricsMode()
+	SetCollectionLevelMetricsMode(CollectionLevelMetricsModeFull)
+	t.Cleanup(func() { SetCollectionLevelMetricsMode(mode) })
+	t.Cleanup(RootCoordNumEntities.Reset)
+	t.Cleanup(RootCoordIndexedNumEntities.Reset)
+
+	RootCoordNumEntities.WithLabelValues("db", "target", LoadedLabel).Set(5)
+	RootCoordNumEntities.WithLabelValues("db", "target", TotalLabel).Set(10)
+	RootCoordIndexedNumEntities.WithLabelValues("db", "target", "scalar", "false").Set(10)
+	RootCoordIndexedNumEntities.WithLabelValues("db", "target", "vector", "true").Set(10)
+
+	RootCoordNumEntities.WithLabelValues("db", "other", TotalLabel).Set(20)
+	RootCoordIndexedNumEntities.WithLabelValues("db", "other", "vector", "true").Set(20)
+	RootCoordNumEntities.WithLabelValues("other_db", "target", TotalLabel).Set(30)
+	RootCoordIndexedNumEntities.WithLabelValues("other_db", "target", "vector", "true").Set(30)
+
+	registry := prometheus.NewRegistry()
+	registry.MustRegister(RootCoordNumEntities, RootCoordIndexedNumEntities)
+
+	CleanupRootCoordCollectionMetrics("db", "target")
+
+	require.NoError(t, testutil.GatherAndCompare(registry, strings.NewReader(`# HELP milvus_rootcoord_entity_num number of entities, clustered by collection and their status(loaded/total)
+# TYPE milvus_rootcoord_entity_num gauge
+milvus_rootcoord_entity_num{collection_name="other",db_name="db",status="total"} 20
+milvus_rootcoord_entity_num{collection_name="target",db_name="other_db",status="total"} 30
+# HELP milvus_rootcoord_indexed_entity_num indexed number of entities, clustered by collection, index name and whether it's a vector index
+# TYPE milvus_rootcoord_indexed_entity_num gauge
+milvus_rootcoord_indexed_entity_num{collection_name="other",db_name="db",index_name="vector",is_vector_index="true"} 20
+milvus_rootcoord_indexed_entity_num{collection_name="target",db_name="other_db",index_name="vector",is_vector_index="true"} 30
+`)))
+}
+
 func TestRegisterMetrics(t *testing.T) {
 	assert.NotPanics(t, func() {
 		r := prometheus.NewRegistry()

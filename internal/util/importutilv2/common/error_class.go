@@ -67,7 +67,7 @@ func IsTypedIOErr(err error) bool {
 // Re-verify both when either dependency is bumped; TestWrapDecodeErr covers the
 // wrapping semantics but cannot detect a dependency that stops wrapping.
 func WrapDecodeErr(err error, what string) error {
-	if IsTypedIOErr(err) {
+	if IsTypedIOErr(err) || errors.Is(err, merr.ErrServiceUnavailable) {
 		return merr.Wrap(err, what)
 	}
 	return merr.WrapErrImportFailedMsg("%s, err=%v", what, err)

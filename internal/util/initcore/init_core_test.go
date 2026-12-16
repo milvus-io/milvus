@@ -194,13 +194,19 @@ func TestInitStorageRuntime(t *testing.T) {
 		return
 	}
 
+	const queueSize = 375
+	require.NoError(t, pt.Save(pt.MinioCfg.CRTQueueSizes.Key, strconv.Itoa(queueSize)))
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() { assert.NoError(t, InitStorageRuntime()) })
 	}
 	wg.Wait()
+	require.EqualValues(t, queueSize, nativeS3CRTQueueSizes())
+	require.NoError(t, pt.Save(pt.MinioCfg.CRTQueueSizes.Key, "500"))
 	require.NoError(t, pt.Save(pt.CommonCfg.ArrowIOThreadPoolCoefficient.Key, "0"))
 	require.NoError(t, InitStorageRuntime())
+	require.EqualValues(t, queueSize, nativeS3CRTQueueSizes())
+	require.EqualValues(t, queueSize, S3CRTQueueSizes())
 	families, err := metrics.NewCRegistry().Gather()
 	require.NoError(t, err)
 	for _, mf := range families {
@@ -233,6 +239,30 @@ func TestOtlpHang(t *testing.T) {
 	assert.NotPanics(t, func() {
 		ResetTraceConfig(paramtable.Get())
 	})
+}
+
+func TestWatchKnowhereFetchThreadPoolSize(t *testing.T) {
+	patch := mockey.Mock(hardware.GetCPUNum).Return(2).Build()
+	defer patch.UnPatch()
+	base := paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files(nil))
+	t.Cleanup(base.Manager().Close)
+	pt := &paramtable.ComponentParam{}
+	pt.Init(base)
+	ratio := pt.QueryNodeCfg.KnowhereFetchThreadPoolSize.Key
+	limit := pt.QueryNodeCfg.KnowhereFetchThreadPoolMaxSize.Key
+	size := pt.QueryNodeCfg.KnowhereFetchThreadPoolSize.GetAsUint32()
+	watchKnowhereFetchThreadPoolSize(pt, func(n uint32) { size = n })
+
+	require.NoError(t, pt.Save(ratio, "64"))
+	assert.EqualValues(t, 100, size)
+	require.NoError(t, pt.Save(limit, "200"))
+	assert.EqualValues(t, 128, size)
+	require.NoError(t, pt.Save(limit, "8"))
+	assert.EqualValues(t, 8, size)
+	require.NoError(t, pt.Remove(limit))
+	assert.EqualValues(t, 100, size)
+	require.NoError(t, pt.Remove(ratio))
+	assert.EqualValues(t, 32, size)
 }
 
 func TestSetupCoreConfigChangeCallback(t *testing.T) {

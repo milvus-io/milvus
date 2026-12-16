@@ -17,6 +17,8 @@
 package compactor
 
 import (
+	"slices"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagecommon"
@@ -109,7 +111,17 @@ func buildMaterializationStatsDelta(
 		NullCounts:        make(map[int64]int64, len(columnGroups)),
 	}
 	for _, group := range columnGroups {
-		s.InsertBinlogSize += int64(memorySizes[group.GroupID])
+		if s.LoadResource == nil {
+			s.LoadResource = &datapb.LoadResourceStatistics{}
+		}
+		size := int64(memorySizes[group.GroupID])
+		s.LoadResource.ColumnGroups = append(s.LoadResource.ColumnGroups, &datapb.ColumnGroupStatistics{
+			GroupId: group.GroupID, FieldIds: slices.Clone(group.Fields), MemorySize: size,
+		})
+		if group.Format != "" && !slices.Contains(s.Formats, group.Format) {
+			s.Formats = append(s.Formats, group.Format)
+		}
+		s.InsertBinlogSize += size
 		s.InsertBinlogCount++
 		s.NullCounts[group.GroupID] = nullCounts[group.GroupID]
 		if n, ok := validElementCounts[group.GroupID]; ok {
@@ -119,5 +131,6 @@ func buildMaterializationStatsDelta(
 			s.ValidElementCounts[group.GroupID] = n
 		}
 	}
+	slices.Sort(s.Formats)
 	return s
 }
