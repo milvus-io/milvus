@@ -1046,7 +1046,21 @@ func TestCancelGoExternalSearchAndQuery(t *testing.T) {
 			require.InDelta(t, 0.0, results[0].Scores[0], 1e-5)
 			return virtualID
 		}
-		baselineID := verify()
+		mapping, err := app.Query(ctx, client.NewQueryOption(name).WithFilter("id == 0").WithLimit(1).
+			WithOutputFields("id", "__virtual_pk__"))
+		require.NoError(t, err)
+		require.Equal(t, 1, mapping.ResultCount)
+		mappedID := mapping.GetColumn("id")
+		require.NotNil(t, mappedID)
+		sourceID, err := mappedID.GetAsInt64(0)
+		require.NoError(t, err)
+		require.Zero(t, sourceID)
+		virtualPK := mapping.GetColumn("__virtual_pk__")
+		require.NotNil(t, virtualPK)
+		expectedID, err := virtualPK.GetAsInt64(0)
+		require.NoError(t, err)
+		require.Less(t, uint32(expectedID), uint32(rowsPerFile*files))
+		require.Equal(t, expectedID, verify())
 		targetBefore := calls.sent.Load()
 		cancelGoDQL(t, ctx, operator.Client, name, "Search", expr, nq, 1, func(ctx context.Context) error {
 			_, err := search(ctx, input)
@@ -1054,7 +1068,7 @@ func TestCancelGoExternalSearchAndQuery(t *testing.T) {
 		})
 		require.EqualValues(t, 1, calls.sent.Load()-targetBefore, "canceled external Search must use its original RPC")
 		before := calls.sent.Load()
-		require.Equal(t, baselineID, verify(), "virtual primary key changed after cancellation")
+		require.Equal(t, expectedID, verify(), "virtual primary key must match the Query mapping")
 		require.EqualValues(t, 1, calls.sent.Load()-before, "external recovery Search must use its original RPC")
 	})
 

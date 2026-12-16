@@ -364,13 +364,15 @@ def test_list_cancel_invalid_input(rest, method, payload, code, invalid_field):
 @pytest.mark.tags(CaseLabel.L0)
 @pytest.mark.xdist_group("test_running_requests_workload")
 @pytest.mark.parametrize(
-    "cross_user",
+    "cancel_user",
     [
-        pytest.param(False, id="own-request"),
-        pytest.param(True, id="cross-user-filter"),
+        pytest.param("own", id="own-request"),
+        pytest.param("explicit", id="cross-user-filter"),
+        pytest.param("omitted", id="cross-user-omitted"),
     ],
 )
-def test_rest_search_cancel_lifecycle(rest, rest_search_workload, running_requests_connection, cross_user):
+def test_rest_search_cancel_lifecycle(rest, rest_search_workload, running_requests_connection, cancel_user):
+    cross_user = cancel_user != "own"
     filters, node_id, vectors, expected = rest_search_workload
     collection = filters["collectionName"]
     expr = f"id >= -{int(uuid4().hex[:7], 16)}"
@@ -615,7 +617,12 @@ def test_rest_search_cancel_lifecycle(rest, rest_search_workload, running_reques
             assert single_node_id(visible) == node_id
             (last_seen,) = visible["requests"]
             check_live_snapshot(still_running, last_seen)
-            cancel_payload["user"] = row["user"]
+            if cancel_user == "explicit":
+                for optional in ({}, {"user": ""}, {"user": None}):
+                    (observed,) = records(operator, **optional)
+                    check_live_snapshot(last_seen, observed)
+                    last_seen = observed
+                cancel_payload["user"] = row["user"]
         assert not call.done(), "Search completed before Cancel"
         canceled = successful(operator, "requests/running/cancel", cancel_payload)
         assert single_node_id(canceled) == node_id

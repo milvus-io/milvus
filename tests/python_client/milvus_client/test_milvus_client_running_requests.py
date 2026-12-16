@@ -484,6 +484,7 @@ class TestRunningRequestsLifecycle:
                 call.result(timeout=60)
             assert error.value.code == 3002 and reason in error.value.message
             assert attempts == {expr: 1}, attempts
+            assert not management_records(operator, owning_proxy_id=target.proxy_id, collection_name=collection)
 
     @pytest.mark.tags(CaseLabel.L1)
     def test_cancel_batch_classifies_live_completed_and_unknown_ids(self, management_clients, clean_lifecycle_dataset):
@@ -1522,7 +1523,13 @@ class TestRunningRequestsExternalCollection:
 
         control_filter = f"id >= {control_ids.start} and id < {control_ids.stop}" if kind == "Query" else expr
         if kind == "Search":
-            expected_virtual_id = check_search_result(invoke(operator, 1, control_filter))
+            (mapping,) = operator.query(
+                collection, filter="id == 0", output_fields=["id", "__virtual_pk__"], limit=1, timeout=30
+            )
+            assert sdk_int64(mapping["id"]) == 0, mapping
+            expected_virtual_id = sdk_int64(mapping["__virtual_pk__"])
+            assert expected_virtual_id & 0xFFFFFFFF < len(vectors), mapping
+            assert check_search_result(invoke(operator, 1, control_filter)) == expected_virtual_id
         else:
             check_query_result(invoke(operator, 1, control_filter, query_limit=len(control_ids)))
 
@@ -1690,15 +1697,28 @@ class TestRunningRequestsIndexes:
                 assert_bm25_matches(queries[control_expr], control_hits)
             if path == "binary":
                 check_binary_slots(control_hits)
-            assert_ranked_control(
-                control_hits,
-                baseline,
-                queries[control_expr],
-                search,
-                app,
-                descending=path in ("sparse", "bm25"),
-                eligible=lambda pk: 0 <= pk < row_count and pk % 4 >= 2,
-            )
+                assert len(control_hits) == len(baseline)
+                for probe, expected, hits in zip(queries[control_expr], baseline, control_hits):
+                    assert len(expected) == len(hits) == TOPK
+                    scores = [hit["distance"] for hit in expected]
+                    assert scores == sorted(scores)
+                    for group in (expected, hits):
+                        ids = [hit["id"] for hit in group]
+                        assert len(set(ids)) == TOPK
+                        assert all(0 <= pk < row_count and pk % 4 >= 2 for pk in ids)
+                        actual_scores = popcount[stored[ids] ^ np.frombuffer(probe, dtype=np.uint8)].sum(axis=1)
+                        np.testing.assert_array_equal(actual_scores, scores)
+                        np.testing.assert_array_equal([hit["distance"] for hit in group], scores)
+            else:
+                assert_ranked_control(
+                    control_hits,
+                    baseline,
+                    queries[control_expr],
+                    search,
+                    app,
+                    descending=path in ("sparse", "bm25"),
+                    eligible=lambda pk: 0 <= pk < row_count and pk % 4 >= 2,
+                )
 
         remaining = operator.list_running_requests(collection_name=collection, timeout=10)
         assert remaining.complete, remaining
@@ -2096,7 +2116,7 @@ class TestRunningRequestsSchema:
             collection, vectors = prepare_running_request_schema_collection(request, app, variant)
             app.add_collection_field(collection, "extra", DataType.INT64, nullable=True, default_value=7, timeout=60)
             explicit_id = len(vectors)
-            explicit_expr = f"id == {explicit_id}"
+            explicit_expr = "extra == 9"
             explicit_probe = np.full((1, vectors.shape[1]), 8, dtype=np.float32)
             inserted = app.insert(
                 collection, [{"id": explicit_id, "vector": explicit_probe[0].tolist(), "extra": 9}], timeout=60
@@ -2164,7 +2184,7 @@ class TestRunningRequestsSchema:
                 timeout=90,
             )
 
-        def check_hit(result, expected_pk, distance):
+        def check_hit(result, expected_pk, distance, *, tolerance=distance_tolerance):
             if sdk_search:
                 assert len(result) == len(result[0]) == 1, result
                 hit = result[0][0]
@@ -2178,7 +2198,7 @@ class TestRunningRequestsSchema:
             assert (type(pk) is int and pk == expected_pk) or (
                 not sdk_search and type(pk) is str and pk == str(expected_pk)
             ), hit
-            assert hit["distance"] == pytest.approx(distance, abs=distance_tolerance), hit
+            assert hit["distance"] == pytest.approx(distance, abs=tolerance), hit
             return entity
 
         def check_control():
@@ -2186,7 +2206,12 @@ class TestRunningRequestsSchema:
             if variant == "nullable":
                 assert entity["extra"] is None
             if variant == "add-field":
-                explicit = check_hit(search(operator, explicit_probe, explicit_expr), explicit_id, 0)
+                difference = probe.astype(np.float64) - explicit_probe[0]
+                distance = np.dot(difference, difference)
+                assert distance > 0
+                explicit = check_hit(
+                    search(operator, probe[None, :], explicit_expr), explicit_id, distance, tolerance=1e-2
+                )
                 for row, expected in ((entity, 7), (explicit, 9)):
                     value = row["extra"]
                     assert (type(value) is int and value == expected) or (
