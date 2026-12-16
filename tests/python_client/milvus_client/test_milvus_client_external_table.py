@@ -6691,7 +6691,13 @@ class TestExternalNoRawData(ExternalTableTestBase):
         self._remove_source_and_cold_reload(client, coll, minio_env, v1, old)
 
         bad, _ = self._write_frozen_generation(minio_env, external_prefix, "v2", 1, 4097, wrong_dimension=True)
-        _, progress = self.refresh_and_poll_terminal(client, coll, timeout=REFRESH_TIMEOUT, external_source=bad["url"])
+        _, progress = self.refresh_and_poll_terminal(
+            client,
+            coll,
+            timeout=REFRESH_TIMEOUT,
+            external_source=bad["url"],
+            external_spec=build_external_spec(cfg),
+        )
         assert progress.state == "RefreshFailed", progress
         assert 90 <= progress.progress < 100, progress
         assert "ann index" in progress.reason.lower(), progress.reason
@@ -6701,7 +6707,7 @@ class TestExternalNoRawData(ExternalTableTestBase):
         self._assert_frozen_generation(client, coll, v1["url"], [old])
 
         v3, new = self._write_frozen_generation(minio_env, external_prefix, "v3", 1, 90)
-        self.refresh_and_wait(client, coll, external_source=v3["url"])
+        self.refresh_and_wait(client, coll, external_source=v3["url"], external_spec=build_external_spec(cfg))
         assert self.describe_collection(client, coll)[0].get("external_source") == v3["url"]
         self._remove_source_and_cold_reload(client, coll, minio_env, v3, new)
         self._assert_frozen_generation(client, coll, v3["url"], [new])
@@ -6715,7 +6721,12 @@ class TestExternalNoRawData(ExternalTableTestBase):
         self._create_frozen_indexed_collection(client, coll, v1["url"], cfg)
         self._assert_frozen_generation(client, coll, v1["url"], [old])
         v2, new = self._write_frozen_generation(minio_env, external_prefix, "v2", 4, 120)
-        job_id = self.refresh_external_collection(client, collection_name=coll, external_source=v2["url"])[0]
+        job_id = self.refresh_external_collection(
+            client,
+            collection_name=coll,
+            external_source=v2["url"],
+            external_spec=build_external_spec(cfg),
+        )[0]
         deadline = time.monotonic() + REFRESH_TIMEOUT
         attempts = 0
         observed_in_flight = []
