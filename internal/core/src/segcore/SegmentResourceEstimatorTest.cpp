@@ -126,7 +126,14 @@ class SegmentResourceEstimatorTest : public ::testing::Test {
             *info.mutable_binlog_paths() = input.fields();
         }
         for (auto id : diff.fields_to_fill_default) {
-            diff.default_field_policies.try_emplace(id);
+            // Mirror PrepareFieldLoadPolicy for fixtures built without a
+            // segment. An empty policy explicitly selects heap storage.
+            const auto [configured, mmap] = layout->MmapEnabled(id);
+            const bool vector = IsVectorDataType((*layout)[id].get_data_type());
+            diff.default_field_policies[id].enable_mmap =
+                configured ? mmap
+                           : (vector ? request.mmap_vector_field()
+                                     : request.mmap_scalar_field());
         }
         diff.field_mmap_defaults = {request.mmap_scalar_field(),
                                     request.mmap_vector_field()};
