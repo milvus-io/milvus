@@ -141,6 +141,12 @@ func UpdateJobCompleteTime(completeTime string) UpdateJobAction {
 	}
 }
 
+func UpdateJobLogicalWriteBytes(logicalWriteBytes int64) UpdateJobAction {
+	return func(job ImportJob) {
+		job.(*Job).LogicalWriteBytes = logicalWriteBytes
+	}
+}
+
 // UpdateJobIDRanges applies the per-file ID ranges allocated and broadcast after
 // preimport. The slice is keyed by position: the caller guarantees
 // len(ranges) == len(job.GetFiles()), so entry i belongs to Files[i]. Each range is
@@ -172,6 +178,7 @@ type ImportJob interface {
 	GetRequestedDiskSize() int64
 	GetCreateTime() string
 	GetCompleteTime() string
+	GetLogicalWriteBytes() int64
 	GetFiles() []*internalpb.ImportFile
 	GetSnapshotL0Sources() []*internalpb.SnapshotImportL0Source
 	GetOptions() []*commonpb.KeyValuePair

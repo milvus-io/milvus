@@ -2196,6 +2196,59 @@ func TestImportV2(t *testing.T) {
 		assert.Equal(t, int64(0), resp.GetProgress())
 		assert.Equal(t, internalpb.ImportJobState_Failed, resp.GetState())
 		assert.Equal(t, int64(42), resp.GetCollectionId())
+		assert.Equal(t, int64(0), resp.GetLogicalWriteBytes())
+
+		// Non-Completed states must always return 0 for LogicalWriteBytes even if persisted non-zero.
+		nonCompletedStates := []internalpb.ImportJobState{
+			internalpb.ImportJobState_Pending,
+			internalpb.ImportJobState_PreImporting,
+			internalpb.ImportJobState_AssigningIDRange,
+			internalpb.ImportJobState_Importing,
+			internalpb.ImportJobState_Sorting,
+			internalpb.ImportJobState_IndexBuilding,
+			internalpb.ImportJobState_Uncommitted,
+			internalpb.ImportJobState_Committing,
+			internalpb.ImportJobState_Failed,
+		}
+		metaStore := metacache.NewMetaStore(nil)
+		s.meta = &meta.Meta{Ctx: ctx, Segments: meta.NewSegmentsInfo(metaStore), MetaStore: metaStore}
+		catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil).Maybe()
+		for i, st := range nonCompletedStates {
+			jobID := int64(100 + i)
+			require.NoError(t, s.importMeta.AddJob(ctx, &bulkimport.Job{
+				ImportJob: &datapb.ImportJob{
+					JobID:             jobID,
+					CollectionID:      42,
+					Schema:            &schemapb.CollectionSchema{},
+					State:             st,
+					LogicalWriteBytes: 98765,
+				},
+			}))
+			resp, err = s.GetImportProgress(ctx, &internalpb.GetImportProgressRequest{
+				JobID: strconv.FormatInt(jobID, 10),
+			})
+			require.NoError(t, err)
+			assert.Equal(t, int32(0), resp.GetStatus().GetCode())
+			assert.Equal(t, int64(0), resp.GetLogicalWriteBytes(), "state %s must return 0 logical_write_bytes", st.String())
+		}
+
+		// Completed state returns persisted LogicalWriteBytes.
+		require.NoError(t, s.importMeta.AddJob(ctx, &bulkimport.Job{
+			ImportJob: &datapb.ImportJob{
+				JobID:             200,
+				CollectionID:      42,
+				Schema:            &schemapb.CollectionSchema{},
+				State:             internalpb.ImportJobState_Completed,
+				LogicalWriteBytes: 54321,
+			},
+		}))
+		resp, err = s.GetImportProgress(ctx, &internalpb.GetImportProgressRequest{
+			JobID: "200",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, int32(0), resp.GetStatus().GetCode())
+		assert.Equal(t, internalpb.ImportJobState_Completed, resp.GetState())
+		assert.Equal(t, int64(54321), resp.GetLogicalWriteBytes())
 	})
 
 	t.Run("ListImports", func(t *testing.T) {

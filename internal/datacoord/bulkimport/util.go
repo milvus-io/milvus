@@ -858,6 +858,15 @@ func GetJobProgress(ctx context.Context, jobID int64,
 	if job == nil {
 		return 0, internalpb.ImportJobState_Failed, 0, 0, fmt.Sprintf("import job does not exist, jobID=%d", jobID)
 	}
+	return GetJobProgressForJob(ctx, job, importMeta, mt, indexMeta)
+}
+
+// GetJobProgressForJob calculates the progress for an already-fetched job
+// snapshot so callers can pair state with job-level fields (such as
+// CompleteTime and LogicalWriteBytes) from the exact same snapshot.
+func GetJobProgressForJob(ctx context.Context, job ImportJob,
+	importMeta ImportMeta, mt *meta.Meta, indexMeta *index.IndexMeta,
+) (int64, internalpb.ImportJobState, int64, int64, string) {
 	if isV3Job(job) {
 		return getV3JobProgress(ctx, job, importMeta, mt, indexMeta)
 	}

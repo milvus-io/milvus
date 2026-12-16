@@ -89,13 +89,19 @@ func (h committingHandler) Handle(jc *importV3JobContext) error {
 	if len(jc.job.GetCommittedVchannels()) < len(jc.job.GetVchannels()) {
 		return nil // still waiting for remaining vchannels
 	}
+	logicalWriteBytes := ComputeJobLogicalWriteBytes(jc.ctx, jc.job, jc.importMeta, jc.meta)
 	completeTime := time.Now().Format(time.RFC3339)
-	if err := jc.transitionTo(internalpb.ImportJobState_Completed, UpdateJobCompleteTime(completeTime)); err != nil {
+	if err := jc.transitionTo(
+		internalpb.ImportJobState_Completed,
+		UpdateJobCompleteTime(completeTime),
+		UpdateJobLogicalWriteBytes(logicalWriteBytes),
+	); err != nil {
 		return nil
 	}
 	totalDuration := jc.job.GetTR().ElapseSpan()
 	jc.metrics.observeTotal(totalDuration)
 	jc.log.Info(jc.ctx, "import job Committing done, all vchannels committed",
+		mlog.Int64("logicalWriteBytes", logicalWriteBytes),
 		mlog.Duration("jobTimeCost/total", totalDuration))
 	return nil
 }

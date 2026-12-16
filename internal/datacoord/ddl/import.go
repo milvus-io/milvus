@@ -579,10 +579,12 @@ func (c *Callbacks) CommitImportV2AckCallback(ctx context.Context, result messag
 		}
 	}
 
+	logicalWriteBytes := bulkimport.ComputeJobLogicalWriteBytes(ctx, job, c.ImportMeta, c.Meta)
 	completeTime := time.Now().Format(time.RFC3339)
 	if err := c.ImportMeta.UpdateJob(ctx, jobID,
 		bulkimport.UpdateJobState(internalpb.ImportJobState_Completed),
 		bulkimport.UpdateJobCompleteTime(completeTime),
+		bulkimport.UpdateJobLogicalWriteBytes(logicalWriteBytes),
 	); err != nil {
 		return err
 	}
@@ -590,6 +592,7 @@ func (c *Callbacks) CommitImportV2AckCallback(ctx context.Context, result messag
 	metrics.ImportJobLatency.WithLabelValues(metrics.TotalLabel, job.GetVersion().String()).Observe(float64(totalDuration.Milliseconds()))
 	mlog.Info(ctx, "import job committed to Completed",
 		mlog.FieldJobID(jobID),
+		mlog.Int64("logicalWriteBytes", logicalWriteBytes),
 		mlog.Duration("jobTimeCost/total", totalDuration))
 	if len(loadDemandIDs) > 0 {
 		recordLoadDemand(loadDemandIDs)
