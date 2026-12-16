@@ -10031,21 +10031,7 @@ ChunkedSegmentSealedImpl::StageLoadDiff(
         CheckCancellation(op_ctx, id_, "ExecuteLoadAction");
         action->Execute(ctx);
     }
-    milvus::monitor::SegmentLoadTiming::SwitchTo(
-        timing, milvus::monitor::SegmentLoadPhase::CreateTextIndexes);
-    CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::ApplyLoadDiff()");
-    if (!diff.text_indexes_to_create.empty()) {
-        for (const auto& [field_id, build] : diff.text_indexes_to_create) {
-            CreateTextIndexWithSchema(
-                field_id, schema_snapshot, build, op_ctx, committer);
-            RecordTextIndexCreated(segment_load_info, field_id);
-            committer.Commit([&](RuntimeResourceState&,
-                                 PublishedSegmentState& staged_state) {
-                staged_state.load_info =
-                    std::make_shared<const SegmentLoadInfo>(segment_load_info);
-            });
-        }
-    }
+
 }
 
 void
