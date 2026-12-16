@@ -2801,6 +2801,12 @@ func TestDiskWriteBackendConfig(t *testing.T) {
 	t.Cleanup(base.mgr.Close)
 	params.Init(base)
 	assert.Equal(t, "pool", params.CommonCfg.DiskWriteBackend.GetValue())
+	idle := &params.CommonCfg.DiskWriteLowPriorityIdle
+	assert.True(t, idle.GetAsBool())
+	assert.NoError(t, params.Save(idle.Key, "false"))
+	assert.False(t, idle.GetAsBool())
+	assert.NoError(t, params.Reset(idle.Key))
+	assert.True(t, idle.GetAsBool())
 	assert.NoError(t, params.Save(params.CommonCfg.DiskWriteBackend.Key, "io_uring"))
 	assert.Equal(t, "io_uring", params.CommonCfg.DiskWriteBackend.GetValue())
 	assert.NoError(t, params.Save(params.CommonCfg.DiskWriteMode.Key, "direct"))

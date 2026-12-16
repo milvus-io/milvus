@@ -184,6 +184,8 @@ InitDiskFileWriterConfig(CDiskWriteConfig c_disk_write_config) {
             c_disk_write_config.rate_limiter_config.high_priority_ratio,
             c_disk_write_config.rate_limiter_config.middle_priority_ratio,
             c_disk_write_config.rate_limiter_config.low_priority_ratio);
+        milvus::storage::AsyncFileIO::SetLowPriorityIdle(
+            !c_disk_write_config.disable_io_uring_low_priority_idle);
         milvus::storage::AsyncFileIO::SetBackend(backend);
         return milvus::SuccessCStatus();
     }

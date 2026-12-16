@@ -563,11 +563,12 @@ func InitDiskFileWriterConfig(params *paramtable.ComponentParam) error {
 		low_priority_ratio:    C.int32_t(lowPriorityRatio),
 	}
 	diskWriteConfig := C.CDiskWriteConfig{
-		mode:                cMode,
-		buffer_size_kb:      cBufferSize,
-		nr_threads:          cNumThreads,
-		rate_limiter_config: diskWriteRateLimiterConfig,
-		backend:             cBackend,
+		mode:                               cMode,
+		buffer_size_kb:                     cBufferSize,
+		nr_threads:                         cNumThreads,
+		rate_limiter_config:                diskWriteRateLimiterConfig,
+		backend:                            cBackend,
+		disable_io_uring_low_priority_idle: C.bool(!params.CommonCfg.DiskWriteLowPriorityIdle.GetAsBool()),
 	}
 	status := C.InitDiskFileWriterConfig(diskWriteConfig)
 	return HandleCStatus(&status, "InitDiskFileWriterConfig failed")

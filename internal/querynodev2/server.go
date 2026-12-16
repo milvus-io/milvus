@@ -238,6 +238,8 @@ func (node *QueryNode) RegisterSegcoreConfigWatcher() {
 		config.NewHandler("common.diskWriteMode", node.ReconfigDiskFileWriterParams))
 	pt.Watch(pt.CommonCfg.DiskWriteBackend.Key,
 		config.NewHandler("common.diskWriteBackend", node.ReconfigDiskFileWriterParams))
+	pt.Watch(pt.CommonCfg.DiskWriteLowPriorityIdle.Key,
+		config.NewHandler("common.diskWriteLowPriorityIdle", node.ReconfigDiskFileWriterParams))
 	pt.Watch(pt.CommonCfg.DiskWriteBufferSizeKb.Key,
 		config.NewHandler("common.diskWriteBufferSizeKb", node.ReconfigDiskFileWriterParams))
 	pt.Watch(pt.CommonCfg.DiskWriteNumThreads.Key,

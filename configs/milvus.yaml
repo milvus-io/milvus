@@ -1456,6 +1456,9 @@ common:
   # Changes affect newly opened files. io_uring falls back to pool if initialization is unavailable.
   # Independent of diskWriteMode (buffered/direct).
   diskWriteBackend: pool
+  # Use the IDLE I/O class for LOW io_uring writes. Disable to leave ioprio at zero (thread default).
+  # Applies to newly prepared requests. The kernel scheduler may ignore this hint.
+  diskWriteLowPriorityIdle: true
   # Sequential FileWriter buffer size in KB, used for both 'direct' and 'buffered' modes, default is 64KB.
   # Current valid range is [4, 65536]. If the value is not aligned to 4KB, it will be rounded up to the nearest multiple of 4KB.
   # File-backed chunk plans use fixed 1 MiB staging blocks instead.

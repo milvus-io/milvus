@@ -396,10 +396,11 @@ type commonConfig struct {
 	ManifestFFIConcurrency        ParamItem `refreshable:"false"`
 	SimdType                      ParamItem `refreshable:"false"`
 
-	DiskWriteMode         ParamItem `refreshable:"true"`
-	DiskWriteBackend      ParamItem `refreshable:"true"`
-	DiskWriteBufferSizeKb ParamItem `refreshable:"true"`
-	DiskWriteNumThreads   ParamItem `refreshable:"true"`
+	DiskWriteMode            ParamItem `refreshable:"true"`
+	DiskWriteBackend         ParamItem `refreshable:"true"`
+	DiskWriteLowPriorityIdle ParamItem `refreshable:"true"`
+	DiskWriteBufferSizeKb    ParamItem `refreshable:"true"`
+	DiskWriteNumThreads      ParamItem `refreshable:"true"`
 
 	DiskWriteRateLimiterRefillPeriodUs      ParamItem `refreshable:"true"`
 	DiskWriteRateLimiterAvgKBps             ParamItem `refreshable:"true"`
@@ -1142,6 +1143,15 @@ This is independent of diskWriteMode (buffered/direct).`,
 		Export: true,
 	}
 	p.DiskWriteBackend.Init(base.mgr)
+
+	p.DiskWriteLowPriorityIdle = ParamItem{
+		Key:          "common.diskWriteLowPriorityIdle",
+		Version:      "2.6.0",
+		DefaultValue: "true",
+		Doc:          "Use the IDLE I/O class for LOW io_uring writes. Disable to leave ioprio at zero (thread default). Applies to newly prepared requests.",
+		Export:       true,
+	}
+	p.DiskWriteLowPriorityIdle.Init(base.mgr)
 
 	p.DiskWriteBufferSizeKb = ParamItem{
 		Key:          "common.diskWriteBufferSizeKb",
