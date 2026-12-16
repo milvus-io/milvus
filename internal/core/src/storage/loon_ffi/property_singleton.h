@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <memory>
 #include <shared_mutex>
+#include <string>
 
 #include "common/type_c.h"
 #include "milvus-storage/properties.h"
@@ -38,6 +39,16 @@ struct ArrowReaderLimits {
 struct ExternalIopsConfig {
     uint32_t initial_rate = 2000;
     uint32_t max_rate = 5000;
+};
+
+// Resolved concrete V3 Parquet reader backends ("cpp" or "rust").
+// Milvus resolves "auto" before publishing the startup configuration.
+struct ParquetReaderBackends {
+    std::string internal = "cpp";
+    std::string external = "cpp";
+
+    bool
+    operator==(const ParquetReaderBackends&) const = default;
 };
 
 struct PropertiesOptions {
@@ -63,6 +74,19 @@ class LoonFFIPropertiesSingleton {
     void
     SetArrowReaderConfig(int64_t hole_size_limit_bytes,
                          int64_t range_size_limit_bytes);
+
+    void
+    SetParquetReaderBackends(ParquetReaderBackends backends);
+
+    ParquetReaderBackends
+    GetParquetReaderBackends() const;
+
+    // Applies the configured V3 Parquet reader backend ("cpp" or "rust") to
+    // `properties`. Guarded by config_mutex_ so it stays callable while
+    // mutex_ is held; see ApplyArrowReaderConfig.
+    void
+    ApplyParquetReaderBackend(milvus_storage::api::Properties& properties,
+                              bool external = false) const;
 
     // Ordinary readers share the immutable configuration snapshot (nullptr
     // before Init). Callers that need to modify it must make a private copy.
@@ -145,6 +169,7 @@ class LoonFFIPropertiesSingleton {
     // while mutex_ is held; see ApplyArrowReaderConfig.
     mutable std::shared_mutex config_mutex_;
     ArrowReaderLimits arrow_reader_limits_{};
+    ParquetReaderBackends parquet_reader_backends_{};
     uint32_t s3_crt_queue_sizes_ = 250;
     bool azure_force_flat_namespace_ = false;
     ExternalIopsConfig external_iops_config_{};

@@ -135,6 +135,40 @@ LoonFFIPropertiesSingleton::SetArrowReaderConfig(
     }
 }
 
+void
+LoonFFIPropertiesSingleton::SetParquetReaderBackends(
+    ParquetReaderBackends backends) {
+    {
+        std::unique_lock cfg_lck(config_mutex_);
+        if (parquet_reader_backends_ == backends) {
+            return;
+        }
+        parquet_reader_backends_ = std::move(backends);
+    }
+    std::unique_lock lck(mutex_);
+    if (properties_ != nullptr) {
+        auto properties =
+            std::make_shared<milvus_storage::api::Properties>(*properties_);
+        ApplyParquetReaderBackend(*properties);
+        properties_ = std::move(properties);
+        properties_cache_->entries.clean();
+    }
+}
+
+ParquetReaderBackends
+LoonFFIPropertiesSingleton::GetParquetReaderBackends() const {
+    std::shared_lock cfg_lck(config_mutex_);
+    return parquet_reader_backends_;
+}
+
+void
+LoonFFIPropertiesSingleton::ApplyParquetReaderBackend(
+    milvus_storage::api::Properties& properties, bool external) const {
+    const auto backends = GetParquetReaderBackends();
+    properties[PROPERTY_READER_PARQUET_BACKEND] =
+        external ? backends.external : backends.internal;
+}
+
 std::shared_ptr<const milvus_storage::api::Properties>
 LoonFFIPropertiesSingleton::GetProperties() const {
     std::shared_lock lck(mutex_);

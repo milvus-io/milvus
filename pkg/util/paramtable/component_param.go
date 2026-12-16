@@ -40,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/fips"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -450,6 +451,7 @@ type commonConfig struct {
 	CredentialBrokerAllowedEndpoints    ParamItem `refreshable:"false"`
 	credentialBrokerPolicy              *specutil.BrokerPolicy
 	StoragePathPrefix                   ParamItem `refreshable:"false"`
+	StorageParquetReaderBackend         ParamItem `refreshable:"false"`
 	StorageZstdConcurrency              ParamItem `refreshable:"false"`
 	StorageReadRetryAttempts            ParamItem `refreshable:"true"`
 	StorageIopsInitialRate              ParamItem `refreshable:"false"`
@@ -558,6 +560,20 @@ func (pi *ParamItem) watchEstimateLength(set func(int)) {
 	}
 	pi.manager.Dispatcher.Register(pi.Key, config.NewHandler(pi.Key+".estimate", func(*config.Event) { publish() }))
 	pi.manager.OnStartupSnapshot(publish)
+}
+
+// ParquetReaderBackends validates the startup reader setting and resolves it
+// into concrete internal and external backends ("cpp" or "rust").
+func (p *commonConfig) ParquetReaderBackends() (internal, external string, err error) {
+	switch v := strings.ToLower(strings.TrimSpace(p.StorageParquetReaderBackend.GetValue())); v {
+	case "cpp", "rust":
+		return v, v, nil
+	case "auto":
+		return "cpp", "rust", nil
+	default:
+		return "", "", merr.WrapErrParameterInvalidMsg("%s must be one of [cpp, rust, auto], got %q",
+			p.StorageParquetReaderBackend.Key, v)
+	}
 }
 
 func (p *commonConfig) init(base *BaseTable) {
@@ -1579,6 +1595,16 @@ The default value is 1, which is enough for most cases.`,
 		Export:       false,
 	}
 	p.StorageReadRetryAttempts.Init(base.mgr)
+
+	p.StorageParquetReaderBackend = ParamItem{
+		Key:          "common.storage.parquetReaderBackend",
+		Version:      "3.1.0",
+		DefaultValue: "cpp",
+		Forbidden:    true,
+		Doc:          "V3 Parquet reader backend in milvus-storage format dispatch paths (excludes legacy V2 packed files such as _delta). Options: [cpp, rust, auto]. auto uses rust for external collections and cpp for internal collections. Rust supports 16/32-byte AES_GCM_V1 CMEK keys only (not 24-byte AES-192). Requires a restart.",
+		Export:       true,
+	}
+	p.StorageParquetReaderBackend.Init(base.mgr)
 
 	p.ExternalVectorPartialNullPolicy = ParamItem{
 		Key:          "common.storage.externalVector.partialNullPolicy",

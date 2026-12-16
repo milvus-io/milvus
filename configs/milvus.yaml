@@ -1420,6 +1420,10 @@ common:
         enabled: true # enable split by average size policy in storage v2
         threshold: 1024 # split by average size policy threshold(in bytes) in storage v2
     useLoonFFI: true
+    # V3 Parquet reader backend in milvus-storage format dispatch paths (excludes legacy V2 packed files such as _delta).
+    # Options: [cpp, rust, auto]. auto selects rust for external collections and cpp for internal collections.
+    # Rust supports 16/32-byte AES_GCM_V1 CMEK keys only (not 24-byte AES-192). Requires a restart.
+    parquetReaderBackend: cpp
     iops:
       # Initial ObjectStore request rate used by the Lance AIMD limiter for External Table reads.
       # The value must be greater than 0. Values above a positive maxRate are reduced to maxRate.

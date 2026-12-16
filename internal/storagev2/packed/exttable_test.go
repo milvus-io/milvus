@@ -1399,6 +1399,46 @@ func TestMakePropertiesFromStorageConfig_ExtraKVsOverrideStorageFormat(t *testin
 	assert.Equal(t, "parquet", loonPropertyString(props, PropertyWriterFormat))
 }
 
+func TestMakePropertiesFromStorageConfig_ParquetReaderBackend(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	readerKey := params.CommonCfg.StorageParquetReaderBackend.Key
+	t.Cleanup(func() {
+		_ = params.Reset(readerKey)
+	})
+	config := &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()}
+	ext := ExternalSpecContext{CollectionID: 42, Source: "s3://s3.amazonaws.com/bucket/data/"}
+	for _, tc := range []struct{ reader, internal, external string }{
+		{" AUTO ", "cpp", "rust"},
+		{"cpp", "cpp", "cpp"},
+		{"rust", "rust", "rust"},
+	} {
+		t.Run(tc.reader, func(t *testing.T) {
+			require.NoError(t, params.Save(readerKey, tc.reader))
+			internal, err := makeReadProperties(config, ExternalSpecContext{})
+			require.NoError(t, err)
+			defer FreeProperties(internal)
+			external, err := makeReadProperties(config, ext)
+			require.NoError(t, err)
+			defer FreeProperties(external)
+			assert.Equal(t, tc.internal, loonPropertyString(internal, PropertyReaderParquetBackend))
+			assert.Equal(t, tc.external, loonPropertyString(external, PropertyReaderParquetBackend))
+		})
+	}
+
+	// Reserved backend property cannot be overridden via extraKVs.
+	props, err := MakePropertiesFromStorageConfig(config, map[string]string{
+		PropertyReaderParquetBackend: "rust",
+	})
+	assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+	assert.Nil(t, props)
+
+	require.NoError(t, params.Save(readerKey, "invalid"))
+	props, err = MakePropertiesFromStorageConfig(config, nil)
+	assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+	assert.Nil(t, props)
+}
+
 func TestExternalFileReaders_DeclarePathForm(t *testing.T) {
 	config := &indexpb.StorageConfig{StorageType: "local"}
 	extfs := ExternalSpecContext{
