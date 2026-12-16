@@ -1190,6 +1190,22 @@ func (m *IndexMeta) GetIndexedSegments(collectionID int64, segmentIDs, fieldIDs 
 	return ret
 }
 
+// GetPKLookupIndexReady reports whether the segment's system PK lookup index
+// is Finished. The system index is addressed by the deterministic negative
+// IndexID -(pkFieldID) (design §System PK index identity): a Finished row at
+// that identity means a real implementation was built (DataCoord only
+// publishes Finished for a plan whose build_pk_index directive was set), so
+// readiness needs no IndexParams discriminator. This is the catalog query the
+// readiness predicate uses instead of a SegmentInfo mirror (design R1/R2).
+// The query reads the merged segment-index source — completed summaries plus
+// any retained tasks (segmentIndexSummaries) — so a build that completed and
+// retired under summary mode still reports Finished, matching GetIndexedSegments.
+func (m *IndexMeta) GetPKLookupIndexReady(collectionID, segmentID, pkFieldID UniqueID) bool {
+	summaries := m.segmentIndexSummaries(segmentID)
+	summary := summaries[-pkFieldID]
+	return summary != nil && !summary.IsDeleted && summary.IndexState == commonpb.IndexState_Finished
+}
+
 // GetIndexesForCollection returns the live indexes of the collection, all of
 // them when indexName is empty.
 func (m *IndexMeta) GetIndexesForCollection(collID UniqueID, indexName string) []*model.Index {
