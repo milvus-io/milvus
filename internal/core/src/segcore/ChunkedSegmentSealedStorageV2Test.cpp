@@ -7368,6 +7368,13 @@ TEST_F(SourceLocationOutputTest, EnabledLoadRequiresManifestGroups) {
     info.set_num_of_rows(4);
     info.set_storageversion(STORAGE_V3);
     missing.SetLoadInfo(std::move(info));
+    try {
+        (void)missing.PrepareLoadPlan(nullptr);
+        FAIL() << "expected PrepareLoadPlan to reject a missing locator "
+                  "manifest";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), DataFormatBroken);
+    }
     tracer::TraceContext trace;
     try {
         missing.Load(trace, nullptr);
@@ -7387,7 +7394,21 @@ TEST_F(SourceLocationOutputTest, EnabledLoadKeepsMissingSourceColdWithWarmup) {
 
     ChunkedSegmentSealedImpl segment(
         schema_, nullptr, SegcoreConfig::default_config(), kSegmentId);
-    segment.SetLoadInfo(WriteManifest(path_ + "/warmup", first_));
+    auto load_info = WriteManifest(path_ + "/warmup", first_);
+    auto* sample = load_info.add_binlog_paths();
+    sample->set_fieldid(101);
+    sample->add_binlogs()->set_memory_size(4096);
+    segment.SetLoadInfo(std::move(load_info));
+
+    auto plan = segment.PrepareLoadPlan(nullptr);
+    EXPECT_TRUE(plan->diff.column_groups_to_load.empty());
+    EXPECT_TRUE(plan->diff.column_groups_to_lazyload.empty());
+    const auto estimate = EstimateLoadDiffResources(
+        plan->load_info, plan->diff, plan->fields);
+    EXPECT_EQ(estimate.profile.added_usage.memory_bytes, 0);
+    EXPECT_EQ(estimate.profile.added_usage.disk_bytes, 0);
+    EXPECT_EQ(estimate.profile.private_overhead.memory_bytes, 0);
+
     tracer::TraceContext trace;
     ASSERT_NO_THROW(segment.Load(trace, nullptr));
     const auto state = segment.TestGetPublishedStateSnapshot();
