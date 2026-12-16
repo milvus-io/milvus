@@ -170,12 +170,9 @@ five suites. The six native ring cases also passed 100 repetitions (600 test
 executions), with no skips.
 
 The native backend passed a full `make build-cpp` and a final incremental
-build/install against the final source. The earlier `make verifiers` run failed
-at the segcore error-boundary script, and rerunning that script still fails
-because it rejects the existing explicit
-`folly::OperationCancelled` throws in write admission and PositionedFileWriter.
-Those internal exceptions are translated at WriteAtAsync; the static-check
-failure is not a passing verification result. Full QueryNode integration,
+build/install against the final source. At this point, `make verifiers` failed
+on explicit cancellation throws in the segcore error-boundary check.
+Full QueryNode integration,
 real device priority effects, peak memory and throughput remain unverified.
 
 
@@ -190,8 +187,19 @@ verify submissions run on an EventBase thread, generic write/fsync/read/nop
 operations, and eight concurrent callers sharing the bounded executor. Existing
 partial-submission, failure, cancellation and ownership checks also passed.
 
-The error-boundary script still rejects the same eight explicit cancellation
-throws in LocalFileIOPool and PositionedFileWriter. Full verifiers and QueryNode
+The error-boundary script also failed at this stage. Full verifiers and QueryNode
 integration are not established by this refactor. Initialization-failure
 injection, destruction racing live calls, and performance comparison remain
 unverified. The terminal submission-failure policy remains unchanged.
+
+
+## Cancellation handling after rebase
+
+The rate limiter uses Folly's `co_stopped_may_throw` for pre-cancelled requests.
+This preserves the same `folly::OperationCancelled` result as cancellation
+during a rate wait. `WriteAtAsync` translates that result and reports explicit
+cancellation checks as `ErrorCode::FollyCancel`. A backend `-ECANCELED` result
+requires a cancelled token to qualify as cancellation. Otherwise it is a write
+failure. Other I/O failures take precedence over concurrent cancellation.
+
+The standalone segcore error-boundary check now passes.
