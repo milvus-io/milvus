@@ -18,53 +18,50 @@
 #include "segcore/load_action/LoadEstimateContext.h"
 #include "segcore/load_action/LoadExecutionContext.h"
 #include "common/Utils.h"
-#include "segcore/Utils.h"
+
 namespace milvus::segcore {
 void
-LoadExecutionContext::InstallFieldData() {
-    if (!diff.binlogs_to_load.empty()) {
-        segment.LoadBatchFieldData(trace_ctx,
-                                   diff.binlogs_to_load,
-                                   segment_load_info,
-                                   schema_snapshot,
-                                   op_ctx,
-                                   false,
-                                   committer,
-                                   diff.binlog_policies);
-    }
-
-    CheckCancellation(op_ctx,
-                      segment.get_segment_id(),
-                      "ChunkedSegmentSealedImpl::ApplyLoadDiff()");
-    if (!diff.binlogs_to_replace.empty()) {
-        segment.LoadBatchFieldData(trace_ctx,
-                                   diff.binlogs_to_replace,
-                                   segment_load_info,
-                                   schema_snapshot,
-                                   op_ctx,
-                                   true,
-                                   committer,
-                                   diff.binlog_policies);
-    }
+LoadExecutionContext::InstallFieldData(
+    decltype(LoadDiff::binlogs_to_load)& batch, bool replace) {
+    segment.LoadBatchFieldData(trace_ctx,
+                               batch,
+                               segment_load_info,
+                               schema_snapshot,
+                               op_ctx,
+                               replace,
+                               committer,
+                               diff.binlog_policies);
 }
 
 namespace {
 using namespace load_resource;
 
 class LoadFieldDataAction final : public ILoadAction {
+    template <typename Diff>
+    auto&
+    Batch(Diff& diff) const {
+        return replace_ ? diff.binlogs_to_replace : diff.binlogs_to_load;
+    }
+
  public:
-    LoadFieldDataAction() : ILoadAction(Phase::FieldData) {
+    explicit LoadFieldDataAction(bool replace)
+        : ILoadAction(Phase::FieldData), replace_(replace) {
     }
 
     void
     Estimate(LoadEstimateContext& ctx) const override {
+        // V2 additions and replacements can share one physical binlog.
+        // Resolve and charge both projections together, once per plan.
         ctx.ResolveInputs();
     }
 
     void
     Execute(LoadExecutionContext& ctx) const override {
-        ctx.InstallFieldData();
+        ctx.InstallFieldData(Batch(ctx.diff), replace_);
     }
+
+ private:
+    const bool replace_;
 };
 }  // namespace
 
@@ -72,8 +69,11 @@ void
 PrepareFieldData(const SegmentLoadInfo& info,
                  const LoadDiff& diff,
                  LoadActions& out) {
-    if (!diff.binlogs_to_load.empty() || !diff.binlogs_to_replace.empty()) {
-        out.push_back(std::make_unique<LoadFieldDataAction>());
+    if (!diff.binlogs_to_load.empty()) {
+        out.push_back(std::make_unique<LoadFieldDataAction>(false));
+    }
+    if (!diff.binlogs_to_replace.empty()) {
+        out.push_back(std::make_unique<LoadFieldDataAction>(true));
     }
 }
 }  // namespace milvus::segcore

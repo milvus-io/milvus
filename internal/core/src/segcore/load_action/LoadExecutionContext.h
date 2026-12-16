@@ -41,7 +41,7 @@ struct LoadExecutionContext {
     void
     InstallLocalTextIndexes();
     void
-    InstallFieldData();
+    InstallFieldData(decltype(LoadDiff::binlogs_to_load)& batch, bool replace);
     void
     InstallTextLobPaths();
     void
@@ -49,7 +49,7 @@ struct LoadExecutionContext {
     void
     InstallExternalColumns();
     void
-    InstallIndexes();
+    InstallIndexes(decltype(LoadDiff::indexes_to_load)& batch, bool replace);
     void
     InstallInterimIndexes();
 };

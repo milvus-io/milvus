@@ -18,88 +18,74 @@
 #include "segcore/load_action/LoadEstimateContext.h"
 #include "segcore/load_action/LoadExecutionContext.h"
 #include "common/Utils.h"
-#include "segcore/Utils.h"
+
 namespace milvus::segcore {
 void
-LoadExecutionContext::InstallIndexes() {
-    if (!diff.indexes_to_load.empty()) {
-        segment.LoadBatchIndexes(trace_ctx,
-                                 diff.indexes_to_load,
-                                 schema_snapshot,
-                                 op_ctx,
-                                 false,
-                                 committer);
-    }
-
-    CheckCancellation(op_ctx,
-                      segment.get_segment_id(),
-                      "ChunkedSegmentSealedImpl::ApplyLoadDiff()");
-    if (!diff.indexes_to_replace.empty()) {
-        segment.LoadBatchIndexes(trace_ctx,
-                                 diff.indexes_to_replace,
-                                 schema_snapshot,
-                                 op_ctx,
-                                 true,
-                                 committer);
-    }
+LoadExecutionContext::InstallIndexes(decltype(LoadDiff::indexes_to_load)& batch,
+                                     bool replace) {
+    segment.LoadBatchIndexes(
+        trace_ctx, batch, schema_snapshot, op_ctx, replace, committer);
 }
 
 namespace {
 using namespace load_resource;
 
 class LoadIndexesAction final : public ILoadAction {
+    template <typename Diff>
+    auto&
+    Batch(Diff& diff) const {
+        return replace_ ? diff.indexes_to_replace : diff.indexes_to_load;
+    }
+
  public:
-    LoadIndexesAction() : ILoadAction(Phase::Indexes) {
+    explicit LoadIndexesAction(bool replace)
+        : ILoadAction(Phase::Indexes), replace_(replace) {
     }
 
     void
     Estimate(LoadEstimateContext& ctx) const override {
         auto& plan = ctx.plan;
         const auto& diff = ctx.diff;
-        auto add_indexes = [&](const auto& indexes) {
-            for (const auto& [id, entries] : indexes) {
-                for (const auto& index : entries) {
-                    if (index.use_lazy_slot) {
-                        const auto build = diff.text_indexes_to_create.find(id);
-                        if (build == diff.text_indexes_to_create.end() ||
-                            !build->second.reads_scalar_index) {
-                            continue;
-                        }
-                    }
-                    if (!plan.fields->has_field(
-                            FieldId(index.schema.fieldid()))) {
+        for (const auto& [id, entries] : Batch(diff)) {
+            for (const auto& index : entries) {
+                if (index.use_lazy_slot) {
+                    const auto build = diff.text_indexes_to_create.find(id);
+                    if (build == diff.text_indexes_to_create.end() ||
+                        !build->second.reads_scalar_index) {
                         continue;
                     }
-                    LoadIndexOp op;
-                    auto* info = &op.info;
-                    *info->mutable_field() = index.schema;
-                    info->set_enable_mmap(index.enable_mmap);
-                    info->set_index_engine_version(index.index_engine_version);
-                    info->set_index_file_size(index.index_size);
-                    info->set_num_rows(index.num_rows);
-                    if (index.encrypted.has_value()) {
-                        info->set_encryption_state(
-                            *index.encrypted
-                                ? proto::index::INDEX_ENCRYPTION_ENCRYPTED
-                                : proto::index::INDEX_ENCRYPTION_PLAIN);
-                    }
-                    for (const auto& [key, value] : index.index_params) {
-                        (*info->mutable_index_params())[key] = value;
-                    }
-                    plan.ops.emplace_back(std::move(op));
                 }
+                if (!plan.fields->has_field(FieldId(index.schema.fieldid()))) {
+                    continue;
+                }
+                LoadIndexOp op;
+                auto* info = &op.info;
+                *info->mutable_field() = index.schema;
+                info->set_enable_mmap(index.enable_mmap);
+                info->set_index_engine_version(index.index_engine_version);
+                info->set_index_file_size(index.index_size);
+                info->set_num_rows(index.num_rows);
+                if (index.encrypted.has_value()) {
+                    info->set_encryption_state(
+                        *index.encrypted
+                            ? proto::index::INDEX_ENCRYPTION_ENCRYPTED
+                            : proto::index::INDEX_ENCRYPTION_PLAIN);
+                }
+                for (const auto& [key, value] : index.index_params) {
+                    (*info->mutable_index_params())[key] = value;
+                }
+                plan.ops.emplace_back(std::move(op));
             }
-        };
-        // TODO(plan): Capture whether a retained scalar slot used for text
-        // construction still needs materialization. It has no load action here.
-        add_indexes(diff.indexes_to_load);
-        add_indexes(diff.indexes_to_replace);
+        }
     }
 
     void
     Execute(LoadExecutionContext& ctx) const override {
-        ctx.InstallIndexes();
+        ctx.InstallIndexes(Batch(ctx.diff), replace_);
     }
+
+ private:
+    const bool replace_;
 };
 }  // namespace
 
@@ -107,8 +93,11 @@ void
 PrepareIndexes(const SegmentLoadInfo& info,
                const LoadDiff& diff,
                LoadActions& out) {
-    if (!diff.indexes_to_load.empty() || !diff.indexes_to_replace.empty()) {
-        out.push_back(std::make_unique<LoadIndexesAction>());
+    if (!diff.indexes_to_load.empty()) {
+        out.push_back(std::make_unique<LoadIndexesAction>(false));
+    }
+    if (!diff.indexes_to_replace.empty()) {
+        out.push_back(std::make_unique<LoadIndexesAction>(true));
     }
 }
 }  // namespace milvus::segcore
