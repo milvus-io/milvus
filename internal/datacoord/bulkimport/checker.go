@@ -148,7 +148,9 @@ func (c *Checker) runStateMachineLoop() {
 			return
 		case <-ticker.C:
 			c.cancelInactiveSnapshotPreparations()
-			jobs := c.ImportMeta.GetJobBy(c.Ctx, WithJobVersions(internalpb.ImportVersion_ImportVersionV2))
+			jobs := c.ImportMeta.GetJobBy(c.Ctx,
+				WithJobVersions(internalpb.ImportVersion_ImportVersionV2),
+				WithoutJobStates(internalpb.ImportJobState_Completed))
 			for _, job := range jobs {
 				if !funcutil.SliceSetEqual[string](job.GetVchannels(), job.GetReadyVchannels()) {
 					// wait for all channels to send signals
@@ -323,7 +325,7 @@ func (c *Checker) CheckPendingJob(job ImportJob) {
 		log.Warn(c.Ctx, "failed to update job state to PreImporting", mlog.Err(err))
 		return
 	}
-	pendingDuration := job.GetTR().RecordSpan()
+	pendingDuration := job.StageElapsed()
 	metrics.ImportJobLatency.WithLabelValues(metrics.ImportStagePending, job.GetVersion().String()).Observe(float64(pendingDuration.Milliseconds()))
 	log.Info(c.Ctx, "import job start to execute", mlog.Duration("jobTimeCost/pending", pendingDuration))
 }
@@ -351,7 +353,7 @@ func (c *Checker) CheckPreImportingJob(job ImportJob) {
 			log.Warn(c.Ctx, "failed to update job state to Importing", mlog.Err(err))
 			return
 		}
-		preImportDuration := job.GetTR().RecordSpan()
+		preImportDuration := job.StageElapsed()
 		metrics.ImportJobLatency.WithLabelValues(metrics.ImportStagePreImport, job.GetVersion().String()).Observe(float64(preImportDuration.Milliseconds()))
 		log.Info(c.Ctx, "import job preimport done", mlog.String("state", state.String()), mlog.Duration("jobTimeCost/preimport", preImportDuration))
 	}
@@ -389,7 +391,7 @@ func (c *Checker) CheckAssigningIDRangeJob(job ImportJob) {
 			log.Warn(c.Ctx, "failed to update job state to Importing", mlog.Err(err))
 			return
 		}
-		waitDuration := job.GetTR().RecordSpan()
+		waitDuration := job.StageElapsed()
 		log.Info(c.Ctx, "import job id range assigned", mlog.String("state", state.String()), mlog.Duration("jobTimeCost/assigningIDRange", waitDuration))
 	}
 	c.createImportTasks(job, preimports, updateJobState)
@@ -691,7 +693,7 @@ func (c *Checker) CheckImportingJob(job ImportJob) {
 		return
 	}
 	snapshot.observe(c.Ctx, job)
-	importDuration := job.GetTR().RecordSpan()
+	importDuration := job.StageElapsed()
 	metrics.ImportJobLatency.WithLabelValues(metrics.ImportStageImport, job.GetVersion().String()).Observe(float64(importDuration.Milliseconds()))
 	log.Info(c.Ctx, "import job import done", mlog.Duration("jobTimeCost/import", importDuration))
 }
@@ -704,7 +706,7 @@ func (c *Checker) CheckSortingJob(job ImportJob) {
 			log.Warn(c.Ctx, "failed to update job state", mlog.Err(err))
 			return
 		}
-		statsDuration := job.GetTR().RecordSpan()
+		statsDuration := job.StageElapsed()
 		metrics.ImportJobLatency.WithLabelValues(metrics.ImportStageStats, job.GetVersion().String()).Observe(float64(statsDuration.Milliseconds()))
 		log.Info(c.Ctx, "import job stats done", mlog.String("state", state.String()), mlog.Duration("jobTimeCost/stats", statsDuration))
 	}
@@ -796,7 +798,7 @@ func (c *Checker) CheckIndexBuildingJob(job ImportJob) {
 		log.Debug(c.Ctx, "waiting for import segments building index...", mlog.Int64s("unindexed", unindexed))
 		return
 	}
-	buildIndexDuration := job.GetTR().RecordSpan()
+	buildIndexDuration := job.StageElapsed()
 	metrics.ImportJobLatency.WithLabelValues(metrics.ImportStageBuildIndex, job.GetVersion().String()).Observe(float64(buildIndexDuration.Milliseconds()))
 	log.Info(c.Ctx, "import job build index done", mlog.Duration("jobTimeCost/buildIndex", buildIndexDuration))
 
@@ -856,7 +858,7 @@ func (c *Checker) CheckCommittingJob(job ImportJob) {
 		log.Warn(c.Ctx, "failed to transition Committing to Completed", mlog.Err(err))
 		return
 	}
-	totalDuration := job.GetTR().ElapseSpan()
+	totalDuration := job.TotalElapsed()
 	metrics.ImportJobLatency.WithLabelValues(metrics.TotalLabel, job.GetVersion().String()).Observe(float64(totalDuration.Milliseconds()))
 	log.Info(c.Ctx, "import job Committing done, all vchannels committed",
 		mlog.Duration("jobTimeCost/total", totalDuration))

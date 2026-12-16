@@ -66,7 +66,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
-	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -1976,21 +1975,18 @@ func (s *Server) createImportJobFromAck(ctx context.Context, result message.Broa
 		// branch run instead of logging "waiting for channels" every 2s tick; the
 		// channels have by definition all just signaled. UpdateJobState(Failed)
 		// below sets the real cleanup ts (now + retention).
-		job := &bulkimport.Job{
-			ImportJob: &datapb.ImportJob{
-				JobID:          body.GetJobID(),
-				CollectionID:   body.GetCollectionID(),
-				CollectionName: body.GetCollectionName(),
-				Vchannels:      vchannels,
-				ReadyVchannels: vchannels,
-				TimeoutTs:      math.MaxUint64,
-				State:          internalpb.ImportJobState_Pending,
-				CreateTime:     time.Now().Format(time.RFC3339),
-				AutoCommit:     importutilv2.IsAutoCommit(options),
-				Version:        internalpb.ImportVersion_ImportVersionV2,
-			},
-			Tr: timerecord.NewTimeRecorder("import job"),
-		}
+		job := bulkimport.NewJob(&datapb.ImportJob{
+			JobID:          body.GetJobID(),
+			CollectionID:   body.GetCollectionID(),
+			CollectionName: body.GetCollectionName(),
+			Vchannels:      vchannels,
+			ReadyVchannels: vchannels,
+			TimeoutTs:      math.MaxUint64,
+			State:          internalpb.ImportJobState_Pending,
+			CreateTime:     time.Now().Format(time.RFC3339),
+			AutoCommit:     importutilv2.IsAutoCommit(options),
+			Version:        internalpb.ImportVersion_ImportVersionV2,
+		})
 		bulkimport.UpdateJobState(internalpb.ImportJobState_Failed)(job)
 		bulkimport.UpdateJobReason(merr.WrapErrServiceInternalMsg("unsupported import task version %d", msgVersion).Error())(job)
 		if err := s.importMeta.AddJob(ctx, job); err != nil {
@@ -2077,28 +2073,25 @@ func (s *Server) createImportJobFromAck(ctx context.Context, result message.Broa
 		jobID = idStart
 	}
 	createTime := time.Now()
-	job := &bulkimport.Job{
-		ImportJob: &datapb.ImportJob{
-			JobID:               jobID,
-			CollectionID:        body.GetCollectionID(),
-			CollectionName:      body.GetCollectionName(),
-			PartitionIDs:        body.GetPartitionIDs(),
-			Vchannels:           importCollectionInfo.VChannelNames,
-			Schema:              body.GetSchema(),
-			TimeoutTs:           timeoutTs,
-			CleanupTs:           math.MaxUint64,
-			State:               internalpb.ImportJobState_Pending,
-			Files:               files,
-			Options:             options,
-			CreateTime:          createTime.Format(time.RFC3339),
-			ReadyVchannels:      vchannels,
-			DataTs:              result.GetMaxTimeTick(), // TODO: use per-vchannel TimeTick in future, must be supported for CDC.
-			AutoCommit:          importutilv2.IsAutoCommit(options),
-			CommitByCoordinator: result.Message.Header().GetCommitByCoordinator(),
-			Version:             jobVersion,
-		},
-		Tr: timerecord.NewTimeRecorder("import job"),
-	}
+	job := bulkimport.NewJob(&datapb.ImportJob{
+		JobID:               jobID,
+		CollectionID:        body.GetCollectionID(),
+		CollectionName:      body.GetCollectionName(),
+		PartitionIDs:        body.GetPartitionIDs(),
+		Vchannels:           importCollectionInfo.VChannelNames,
+		Schema:              body.GetSchema(),
+		TimeoutTs:           timeoutTs,
+		CleanupTs:           math.MaxUint64,
+		State:               internalpb.ImportJobState_Pending,
+		Files:               files,
+		Options:             options,
+		CreateTime:          createTime.Format(time.RFC3339),
+		ReadyVchannels:      vchannels,
+		DataTs:              result.GetMaxTimeTick(), // TODO: use per-vchannel TimeTick in future, must be supported for CDC.
+		AutoCommit:          importutilv2.IsAutoCommit(options),
+		CommitByCoordinator: result.Message.Header().GetCommitByCoordinator(),
+		Version:             jobVersion,
+	})
 	if l0ImportDisabled {
 		mlog.Warn(ctx, "l0 import is disabled, creating the job in Failed state",
 			mlog.Int64("jobID", jobID), mlog.Int64("collectionID", body.GetCollectionID()))
