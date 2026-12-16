@@ -225,6 +225,19 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 
 	l0ChannelExcludes := typeutil.NewSet[string]()
 	prefixEnabled := paramtable.Get().ProxyCfg.PKUpdateEnabled.GetAsBool()
+	// Queue priorities and recovery order need not follow WAL time. The
+	// policy gives every prefix in a manual chain the same scope label.
+	firstPrefix := make(map[string]uint64)
+	if prefixEnabled {
+		c.queueTasks.ForEach(func(t ctask.CompactionTask) {
+			if through := t.GetTaskProto().GetL0DispatchThrough(); through != 0 {
+				label := t.GetLabel()
+				if firstPrefix[label] == 0 || through < firstPrefix[label] {
+					firstPrefix[label] = through
+				}
+			}
+		})
+	}
 	l0Scopes := make(map[string]typeutil.Set[int64])
 	reserveL0 := func(t *datapb.CompactionTask) {
 		channel := t.GetChannel()
@@ -295,6 +308,10 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 				c.cleaningGuard.Unlock()
 				metrics.DataCoordCompactionTaskNum.WithLabelValues(fmt.Sprintf("%d", t.GetTaskProto().GetNodeID()), t.GetTaskProto().GetType().String(), metrics.Pending).Dec()
 				metrics.DataCoordCompactionTaskNum.WithLabelValues(fmt.Sprintf("%d", t.GetTaskProto().GetNodeID()), t.GetTaskProto().GetType().String(), metrics.Done).Inc()
+				continue
+			}
+			if through := t.GetTaskProto().GetL0DispatchThrough(); prefixEnabled && through != 0 && firstPrefix[t.GetLabel()] != through {
+				excluded = append(excluded, t)
 				continue
 			}
 			scopes := l0Scopes[t.GetTaskProto().GetChannel()]

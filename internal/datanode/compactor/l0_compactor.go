@@ -25,7 +25,6 @@ import (
 
 	"github.com/samber/lo"
 	"go.opentelemetry.io/otel"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
@@ -42,7 +41,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
@@ -401,11 +399,11 @@ func (t *LevelZeroCompactionTask) process(ctx context.Context, targetSegments []
 	return results, nil
 }
 
-func (t *LevelZeroCompactionTask) loadDeltas(ctx context.Context, l0Segments []*datapb.CompactionSegmentBinlogs, pkType schemapb.DataType, plugin *indexcgopb.StoragePluginContext) (map[int64]*storage.DeleteData, []storage.MutationDelta, error) {
+func (t *LevelZeroCompactionTask) loadDeltas(ctx context.Context, l0Segments []*datapb.CompactionSegmentBinlogs, pkType schemapb.DataType, plugin *indexcgopb.StoragePluginContext) (map[int64]*storage.DeleteData, []*l0UpdateBatch, error) {
 	// Read the selected prefix once. Keep UPDATE batches in plan order even
 	// when private and ALL_PARTITIONS files feed the same output buffer.
 	deleteSources := make(map[int64][]*datapb.CompactionSegmentBinlogs)
-	var updates []storage.MutationDelta
+	var updates []*l0UpdateBatch
 	for _, source := range l0Segments {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
@@ -422,8 +420,8 @@ func (t *LevelZeroCompactionTask) loadDeltas(ctx context.Context, l0Segments []*
 				}
 				hasUpdates = true
 				scope := deltacodec.Layout{CollectionID: source.GetCollectionID(), VChannel: t.plan.GetChannel(), PartitionID: part, PKType: pkType}
-				err := storage.ReadMutationDelta(ctx, file.GetLogPath(), scope, t.plan.GetSchema(), t.compactionParams.StorageConfig, plugin, func(d storage.MutationDelta) error {
-					updates = append(updates, d)
+				err := storage.ReadMutationDelta(ctx, file, scope, t.plan.GetSchema(), t.compactionParams.StorageConfig, plugin, func(d storage.MutationDelta) error {
+					updates = append(updates, prepareL0Updates(d))
 					return nil
 				})
 				if err != nil {
@@ -450,22 +448,40 @@ func (t *LevelZeroCompactionTask) loadDeltas(ctx context.Context, l0Segments []*
 	return deletes, updates, nil
 }
 
-func (t *LevelZeroCompactionTask) distributeUpdates(ctx context.Context, d storage.MutationDelta, bfs map[int64]*pkoracle.BloomFilterSet, outputs map[int64]*l0Output, plugin *indexcgopb.StoragePluginContext) error {
-	// A BF batch can cut through a shared-assignment row. Keep row boundaries
-	// so each target emits its matched keys with the assignments only once.
-	offsets := make([]int, len(d.Rows)+1)
-	var pks []storage.PrimaryKey
-	for i, row := range d.Rows {
-		pks = append(pks, storage.ParseIDs2PrimaryKeys(row.PrimaryKeys)...)
-		offsets[i+1] = len(pks)
+// An UPDATE batch is shared across all target BF batches. Keep the row
+// boundaries so fan-out only projects keys, never duplicates assignments.
+type l0UpdateBatch struct {
+	storage.MutationDelta
+	keys    []storage.PrimaryKey
+	offsets []int
+	fields  map[int64]deltacodec.Field
+}
+
+func prepareL0Updates(d storage.MutationDelta) *l0UpdateBatch {
+	b := &l0UpdateBatch{
+		MutationDelta: d,
+		offsets:       make([]int, len(d.Rows)+1),
+		fields:        make(map[int64]deltacodec.Field, len(d.Layout.Fields)),
 	}
-	hits, err := t.applyBFInParallel(ctx, pks, bfs)
+	for _, f := range d.Layout.Fields {
+		b.fields[f.ID] = f
+	}
+	for i, row := range d.Rows {
+		b.offsets[i+1] = b.offsets[i] + typeutil.GetSizeOfIDs(row.PrimaryKeys)
+	}
+	b.keys = make([]storage.PrimaryKey, 0, b.offsets[len(d.Rows)])
+	for i, row := range d.Rows {
+		b.keys = append(b.keys, storage.ParseIDs2PrimaryKeys(row.PrimaryKeys)...)
+		// The reader transferred ownership. Retain just the BF representation.
+		b.Rows[i].PrimaryKeys = nil
+	}
+	return b
+}
+
+func (t *LevelZeroCompactionTask) distributeUpdates(ctx context.Context, d *l0UpdateBatch, bfs map[int64]*pkoracle.BloomFilterSet, outputs map[int64]*l0Output, plugin *indexcgopb.StoragePluginContext) error {
+	hits, err := t.applyBFInParallel(ctx, d.keys, bfs)
 	if err != nil {
 		return err
-	}
-	fields := make(map[int64]deltacodec.Field, len(d.Layout.Fields))
-	for _, f := range d.Layout.Fields {
-		fields[f.ID] = f
 	}
 	var matched []storage.PrimaryKey
 	for id, matches := range hits {
@@ -475,9 +491,9 @@ func (t *LevelZeroCompactionTask) distributeUpdates(ctx context.Context, d stora
 		out := outputs[id]
 		for i, row := range d.Rows {
 			matched = matched[:0]
-			for j := offsets[i]; j < offsets[i+1]; j++ {
+			for j := d.offsets[i]; j < d.offsets[i+1]; j++ {
 				if matches[j] {
-					matched = append(matched, pks[j])
+					matched = append(matched, d.keys[j])
 				}
 			}
 			if len(matched) == 0 {
@@ -490,13 +506,11 @@ func (t *LevelZeroCompactionTask) distributeUpdates(ctx context.Context, d stora
 				out.fields = make(map[int64]deltacodec.Field)
 			}
 			for _, a := range row.Assignments {
-				out.fields[a.GetFieldId()] = fields[a.GetFieldId()]
+				out.fields[a.GetFieldId()] = d.fields[a.GetFieldId()]
 			}
 			row.PrimaryKeys = storage.ParsePrimaryKeys2IDs(matched)
 			out.updates.Rows = append(out.updates.Rows, row)
-			// Input MemorySize charges the protobuf UPDATE blocks, including
-			// the shared assignments. Charge only the matched body here.
-			out.updateBytes += int64(proto.Size(&messagespb.UpdateMessageBody{PrimaryKeys: row.PrimaryKeys, Assignments: row.Assignments}))
+			out.updateBytes += row.MemorySize()
 			if uint64(out.updateBytes) >= t.compactionParams.BinLogMaxSize {
 				if err := t.flushUpdates(ctx, out, plugin); err != nil {
 					return err

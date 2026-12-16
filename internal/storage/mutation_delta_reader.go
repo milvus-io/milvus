@@ -20,9 +20,12 @@ import (
 	"context"
 	"io"
 
+	"github.com/apache/arrow/go/v17/arrow/array"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage/deltacodec"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -30,7 +33,7 @@ import (
 
 // ReadMutationDelta visits owned UPDATE batches using the file's column layout.
 // The native window is a batching target; one oversized row group is indivisible.
-func ReadMutationDelta(ctx context.Context, path string, scope deltacodec.Layout, taskSchema *schemapb.CollectionSchema, cfg *indexpb.StorageConfig, plugin *indexcgopb.StoragePluginContext, visit func(MutationDelta) error) error {
+func ReadMutationDelta(ctx context.Context, file *datapb.Binlog, scope deltacodec.Layout, taskSchema *schemapb.CollectionSchema, cfg *indexpb.StorageConfig, plugin *indexcgopb.StoragePluginContext, visit func(MutationDelta) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -40,7 +43,7 @@ func ReadMutationDelta(ctx context.Context, path string, scope deltacodec.Layout
 	if taskSchema == nil || cfg == nil {
 		return merr.WrapErrServiceInternalMsg("UPDATE delta reader requires task schema and storage config")
 	}
-	r, err := packed.NewPackedReader([]string{path}, nil, deltaWriteBufferSize, cfg, plugin)
+	r, err := packed.NewPackedReader([]string{file.GetLogPath()}, nil, deltaWriteBufferSize, cfg, plugin)
 	if err != nil {
 		return err
 	}
@@ -49,12 +52,17 @@ func ReadMutationDelta(ctx context.Context, path string, scope deltacodec.Layout
 	if err != nil {
 		return err
 	}
+	var physicalRows, keys int64
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		rec, err := r.ReadNext()
 		if err == io.EOF {
+			if physicalRows != file.GetEntriesNum() || keys != file.GetUpdateKeys() {
+				return merr.WrapErrDataIntegrityMsg("UPDATE log %d has %d rows and %d keys, expected %d rows and %d keys",
+					file.GetLogID(), physicalRows, keys, file.GetEntriesNum(), file.GetUpdateKeys())
+			}
 			return nil
 		}
 		if err != nil {
@@ -63,6 +71,15 @@ func ReadMutationDelta(ctx context.Context, path string, scope deltacodec.Layout
 		rows, err := deltacodec.Decode(layout, rec)
 		if err != nil {
 			return err
+		}
+		// Decode validates the PK list but may project out dropped-field rows.
+		// Count the original list range, including when the record is sliced.
+		if n := rec.NumRows(); n > 0 {
+			pks := rec.Column(0).(*array.List)
+			start, _ := pks.ValueOffsets(0)
+			_, end := pks.ValueOffsets(int(n) - 1)
+			physicalRows += n
+			keys += end - start
 		}
 		if len(rows) == 0 {
 			continue

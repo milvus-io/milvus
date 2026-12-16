@@ -19,6 +19,7 @@ package compaction
 import (
 	"context"
 	"io"
+	"unsafe"
 
 	"github.com/apache/arrow/go/v17/arrow/array"
 
@@ -31,17 +32,18 @@ import (
 )
 
 // L0DeltaMemorySize estimates the resident input for scheduling and DN admission.
-// UPDATE MemorySize covers the encoded payload. Allow for the decoded row,
-// literal and PK backing storage as well. This is an estimate, not a heap cap.
 func L0DeltaMemorySize(deltalogs []*datapb.FieldBinlog) int64 {
-	const rowOverhead, keyOverhead = 384, 24
 	var size int64
 	for _, field := range deltalogs {
 		for _, file := range field.GetBinlogs() {
-			size += max(file.GetMemorySize(), file.GetLogSize())
-			if file.GetUpdateKeys() > 0 {
-				size += file.GetEntriesNum()*rowOverhead + file.GetUpdateKeys()*keyOverhead
+			if file.GetUpdateKeys() == 0 || file.GetMemorySize() == 0 {
+				size += max(file.GetMemorySize(), file.GetLogSize())
+			} else {
+				size += file.GetMemorySize()
 			}
+			// Preparing the decoded keys replaces the ID arrays with the
+			// same values plus an interface slice for repeated BF probes.
+			size += file.GetUpdateKeys() * int64(unsafe.Sizeof(storage.PrimaryKey(nil)))
 		}
 	}
 	return size

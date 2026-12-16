@@ -107,7 +107,7 @@ func (p Params) GetStorageFormat() string {
 	return paramtable.Get().DataNodeCfg.StorageFormat.GetValue()
 }
 
-func GenerateJSONParams(schema *schemapb.CollectionSchema) (string, error) {
+func ParamsForSchema(schema *schemapb.CollectionSchema) Params {
 	compactionParams := GenParams()
 	// TEXT fields require at least V3 manifest storage for LOB support.
 	// This is a safety net: even if UseLoonFFI is toggled off, collections
@@ -120,7 +120,15 @@ func GenerateJSONParams(schema *schemapb.CollectionSchema) (string, error) {
 			}
 		}
 	}
-	params, err := json.Marshal(compactionParams)
+	return compactionParams
+}
+
+func GenerateJSONParams(schema *schemapb.CollectionSchema) (string, error) {
+	return ParamsForSchema(schema).ToJSON()
+}
+
+func (p Params) ToJSON() (string, error) {
+	params, err := json.Marshal(p)
 	if err != nil {
 		return "", err
 	}

@@ -97,6 +97,39 @@ ReaderSchema(struct ArrowSchema* schema,
     return stored;
 }
 
+CStatus
+MakePackedReader(const milvus_storage::ArrowFileSystemPtr& fs,
+                 std::vector<std::string>& paths,
+                 struct ArrowSchema* schema,
+                 int64_t buffer_size,
+                 bool eager_prebuffer,
+                 CPackedReader* c_packed_reader,
+                 CPluginContext* c_plugin_context) {
+    auto reader_properties =
+        milvus::storage::GetReaderProperties(c_plugin_context);
+    auto schema_result = ReaderSchema(
+        schema, fs, paths, reader_properties, eager_prebuffer);
+    if (!schema_result.ok()) {
+        auto error = milvus_storage::ToSegcoreError(schema_result.status());
+        return milvus::FailureCStatus(&error);
+    }
+    auto trueSchema = schema_result.ValueUnsafe();
+
+    auto result = milvus_storage::PackedRecordBatchReader::Make(
+        fs,
+        paths,
+        trueSchema,
+        buffer_size,
+        reader_properties,
+        milvus::storage::GetArrowReaderProperties(eager_prebuffer));
+    if (!result.ok()) {
+        auto error = milvus_storage::ToSegcoreError(result.status());
+        return milvus::FailureCStatus(&error);
+    }
+    *c_packed_reader = result.MoveValueUnsafe().release();
+    return milvus::SuccessCStatus();
+}
+
 }  // namespace
 
 CStatus
@@ -119,29 +152,13 @@ NewPackedReaderWithStorageConfig(char** paths,
                 milvus::ErrorCode::FileReadFailed,
                 "[StorageV2] Failed to get filesystem");
         }
-        auto reader_properties =
-            milvus::storage::GetReaderProperties(c_plugin_context);
-        auto schema_result = ReaderSchema(
-            schema, trueFs, truePaths, reader_properties, eager_prebuffer);
-        if (!schema_result.ok()) {
-            auto error = milvus_storage::ToSegcoreError(schema_result.status());
-            return milvus::FailureCStatus(&error);
-        }
-        auto trueSchema = schema_result.ValueUnsafe();
-
-        auto result = milvus_storage::PackedRecordBatchReader::Make(
-            trueFs,
-            truePaths,
-            trueSchema,
-            buffer_size,
-            reader_properties,
-            milvus::storage::GetArrowReaderProperties(eager_prebuffer));
-        if (!result.ok()) {
-            auto error = milvus_storage::ToSegcoreError(result.status());
-            return milvus::FailureCStatus(&error);
-        }
-        *c_packed_reader = result.MoveValueUnsafe().release();
-        return milvus::SuccessCStatus();
+        return MakePackedReader(trueFs,
+                                truePaths,
+                                schema,
+                                buffer_size,
+                                eager_prebuffer,
+                                c_packed_reader,
+                                c_plugin_context);
     }
     CGO_CATCH_AND_RETURN_CSTATUS
 }
@@ -174,29 +191,13 @@ NewPackedReaderWithProperties(char** paths,
             return milvus::FailureCStatus(&error);
         }
         auto trueFs = fs_result.ValueOrDie();
-        auto reader_properties =
-            milvus::storage::GetReaderProperties(c_plugin_context);
-        auto schema_result = ReaderSchema(
-            schema, trueFs, truePaths, reader_properties, eager_prebuffer);
-        if (!schema_result.ok()) {
-            auto error = milvus_storage::ToSegcoreError(schema_result.status());
-            return milvus::FailureCStatus(&error);
-        }
-        auto trueSchema = schema_result.ValueUnsafe();
-
-        auto result = milvus_storage::PackedRecordBatchReader::Make(
-            trueFs,
-            truePaths,
-            trueSchema,
-            buffer_size,
-            reader_properties,
-            milvus::storage::GetArrowReaderProperties(eager_prebuffer));
-        if (!result.ok()) {
-            auto error = milvus_storage::ToSegcoreError(result.status());
-            return milvus::FailureCStatus(&error);
-        }
-        *c_packed_reader = result.MoveValueUnsafe().release();
-        return milvus::SuccessCStatus();
+        return MakePackedReader(trueFs,
+                                truePaths,
+                                schema,
+                                buffer_size,
+                                eager_prebuffer,
+                                c_packed_reader,
+                                c_plugin_context);
     }
     CGO_CATCH_AND_RETURN_CSTATUS
 }
@@ -219,29 +220,13 @@ NewPackedReader(char** paths,
                 milvus::ErrorCode::FileReadFailed,
                 "[StorageV2] Failed to get filesystem");
         }
-        auto reader_properties =
-            milvus::storage::GetReaderProperties(c_plugin_context);
-        auto schema_result = ReaderSchema(
-            schema, trueFs, truePaths, reader_properties, eager_prebuffer);
-        if (!schema_result.ok()) {
-            auto error = milvus_storage::ToSegcoreError(schema_result.status());
-            return milvus::FailureCStatus(&error);
-        }
-        auto trueSchema = schema_result.ValueUnsafe();
-
-        auto result = milvus_storage::PackedRecordBatchReader::Make(
-            trueFs,
-            truePaths,
-            trueSchema,
-            buffer_size,
-            reader_properties,
-            milvus::storage::GetArrowReaderProperties(eager_prebuffer));
-        if (!result.ok()) {
-            auto error = milvus_storage::ToSegcoreError(result.status());
-            return milvus::FailureCStatus(&error);
-        }
-        *c_packed_reader = result.MoveValueUnsafe().release();
-        return milvus::SuccessCStatus();
+        return MakePackedReader(trueFs,
+                                truePaths,
+                                schema,
+                                buffer_size,
+                                eager_prebuffer,
+                                c_packed_reader,
+                                c_plugin_context);
     }
     CGO_CATCH_AND_RETURN_CSTATUS
 }

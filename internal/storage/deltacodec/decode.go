@@ -76,7 +76,7 @@ func ReadLayout(scope Layout, stored *arrow.Schema, task *schemapb.CollectionSch
 			}
 			continue
 		}
-		field := Field{ID: id, Type: f.GetDataType(), Element: f.GetElementType(), ElementNullable: &f.ElementNullable}
+		field := Field{ID: id, Type: f.GetDataType(), Nullable: f.GetNullable(), Element: f.GetElementType(), ElementNullable: &f.ElementNullable}
 		expected, err := (Layout{PKType: scope.PKType, Fields: []Field{field}}).Schema()
 		if err != nil {
 			return Layout{}, err
@@ -197,6 +197,9 @@ func Decode(l Layout, record arrow.Record) ([]Row, error) {
 
 func readLiteral(values arrow.Array, i int, f Field) (*schemapb.UpdateLiteral, error) {
 	if values.IsNull(i) {
+		if !f.Nullable {
+			return nil, merr.WrapErrDataIntegrityMsg("NULL assignment to required UPDATE field %d", f.ID)
+		}
 		return &schemapb.UpdateLiteral{Value: &schemapb.UpdateLiteral_SetNull{SetNull: true}}, nil
 	}
 	if f.Type == schemapb.DataType_Array {

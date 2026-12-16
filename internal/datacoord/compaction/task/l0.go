@@ -40,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 var _ CompactionTask = (*L0CompactionTask)(nil)
@@ -100,8 +101,14 @@ func (t *L0CompactionTask) GetTaskResource() taskcommon.Resource {
 		// (SelectFlushedSegment). Price what is there now but do not cache
 		// it: a task that waits for capacity while the target flushes is then
 		// priced again, on the stats logs its final flush added.
-		exact := true
+		// Prefix retries can see newly published cursors. Reprice the
+		// remaining targets even when all segment stats are available.
+		through := t.GetTaskProto().GetL0DispatchThrough()
+		exact := through == 0
 		for _, segment := range targets {
+			if l0TargetCovered(segment, through) {
+				continue
+			}
 			statsSize += segment.EnsureStats().GetStatsBinlogSize()
 			if segment.GetState() == commonpb.SegmentState_Sealed {
 				exact = false
@@ -413,7 +420,7 @@ func (t *L0CompactionTask) targetSegments() ([]*meta.SegmentInfo, error) {
 		return t.restoreTargets()
 	}
 	boundary := taskProto.GetPos().GetTimestamp()
-	if taskProto.GetL0DispatchThrough() != 0 {
+	if boundary == 0 {
 		boundary = taskProto.GetL0DispatchThrough()
 	}
 	excluded := t.meta.UnpublishedSegmentMembers(t.context(), taskProto.GetCollectionID())
@@ -428,6 +435,10 @@ func (t *L0CompactionTask) targetSegments() ([]*meta.SegmentInfo, error) {
 	})), nil
 }
 
+func l0TargetCovered(info *meta.SegmentInfo, through uint64) bool {
+	return through != 0 && info.GetTransformStartAfterTimetick() >= through
+}
+
 func (t *L0CompactionTask) SelectFlushedSegment() ([]*meta.SegmentInfo, []*datapb.CompactionSegmentBinlogs, error) {
 	flushedSegments, err := t.targetSegments()
 	if err != nil {
@@ -438,7 +449,7 @@ func (t *L0CompactionTask) SelectFlushedSegment() ([]*meta.SegmentInfo, []*datap
 	through := t.GetTaskProto().GetL0DispatchThrough()
 	pending := flushedSegments[:0]
 	for _, info := range flushedSegments {
-		if through != 0 && info.GetTransformStartAfterTimetick() >= through {
+		if l0TargetCovered(info, through) {
 			continue
 		}
 		pending = append(pending, info)
@@ -472,11 +483,26 @@ func (t *L0CompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, err
 		if enabled != (taskProto.GetL0DispatchThrough() != 0) {
 			return nil, merr.WrapErrIllegalCompactionPlanMsg("L0 scheduling mode changed, replan task %d", taskProto.GetPlanID())
 		}
+		// A failed predecessor can leave the queue without retiring its
+		// inputs. Check live metadata before dispatch, including fast finish.
+		if enabled {
+			inputs := typeutil.NewUniqueSet(taskProto.GetInputSegments()...)
+			part := taskProto.GetPartitionID()
+			holes := t.meta.SelectSegments(t.context(), meta.WithCollection(taskProto.GetCollectionID()), meta.WithChannel(taskProto.GetChannel()), meta.SegmentFilterFunc(func(s *meta.SegmentInfo) bool {
+				return s.GetLevel() == datapb.SegmentLevel_L0 && meta.IsSegmentHealthy(s) && !inputs.Contain(s.GetID()) &&
+					(part == common.AllPartitionsID || s.GetPartitionID() == common.AllPartitionsID || part == s.GetPartitionID()) &&
+					(s.GetIsImporting() || meta.SegmentEffectiveTs(s.SegmentInfo) <= taskProto.GetL0DispatchThrough())
+			}))
+			if len(holes) > 0 {
+				return nil, merr.WrapErrIllegalCompactionPlanMsg("L0 plan %d has an undispatched input %d before its boundary", taskProto.GetPlanID(), holes[0].GetID())
+			}
+		}
 		if !enabled && meta.HasPendingL0Updates(t.context(), t.meta, taskProto.GetCollectionID(), taskProto.GetChannel()) {
 			return nil, merr.WrapErrIllegalCompactionPlanMsg("pending UPDATE L0 on %s while PK update is disabled", taskProto.GetChannel())
 		}
 	}
-	compactionParams, err := compaction.GenerateJSONParams(taskProto.GetSchema())
+	params := compaction.ParamsForSchema(taskProto.GetSchema())
+	compactionParams, err := params.ToJSON()
 	if err != nil {
 		return nil, err
 	}
@@ -529,10 +555,6 @@ func (t *L0CompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, err
 		return nil, err
 	}
 
-	params, err := compaction.ParseParamsFromJSON(plan.GetJsonParams())
-	if err != nil {
-		return nil, err
-	}
 	logIDRange, err := PreAllocateL0BinlogIDs(t.Allocator, segments, flushedSegments, params.BinLogMaxSize)
 	if err != nil {
 		return nil, err

@@ -95,8 +95,8 @@ func PreAllocateL0BinlogIDs(alloc allocator.Allocator, sources, targets []*meta.
 		}
 		for _, field := range source.GetDeltalogs() {
 			for _, file := range field.GetBinlogs() {
-				// The L0 writer records DeleteData.Size or the original UPDATE
-				// blocks' protobuf size. Older logs may only have a log size.
+				// Use the same DeleteData.Size or MutationDelta.MemorySize
+				// as the output buffers. Older logs may only have a log size.
 				n := file.GetMemorySize()
 				if n == 0 {
 					n = max(file.GetLogSize(), 1)

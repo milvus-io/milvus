@@ -99,10 +99,16 @@ func (v *LevelZeroCompactionView) GetCollectionTTL() time.Duration {
 	return 0
 }
 
+// Freeze the repair position in the task without widening its certified prefix.
+func (v LevelZeroCompactionView) prefixView() *LevelZeroCompactionView {
+	v.LatestDeletePos = resolveLatestDeletePos(v.LatestDeletePos)
+	return &v
+}
+
 // ForceTrigger triggers all qualified LevelZeroSegments according to views
 func (v *LevelZeroCompactionView) ForceTrigger() (CompactionView, string) {
 	if v.DispatchThrough != 0 {
-		return v, "complete L0 prefix"
+		return v.prefixView(), "complete L0 prefix"
 	}
 	sort.Slice(v.L0Segments, func(i, j int) bool {
 		return v.L0Segments[i].DmlPos.GetTimestamp() < v.L0Segments[j].DmlPos.GetTimestamp()
@@ -128,7 +134,7 @@ func (v *LevelZeroCompactionView) ForceTrigger() (CompactionView, string) {
 
 func (v *LevelZeroCompactionView) ForceTriggerAll() ([]CompactionView, string) {
 	if v.DispatchThrough != 0 {
-		return []CompactionView{v}, "complete L0 prefix"
+		return []CompactionView{v.prefixView()}, "complete L0 prefix"
 	}
 	sort.Slice(v.L0Segments, func(i, j int) bool {
 		return v.L0Segments[i].DmlPos.GetTimestamp() < v.L0Segments[j].DmlPos.GetTimestamp()
@@ -176,7 +182,7 @@ func (v *LevelZeroCompactionView) GetTriggerID() int64 {
 // Trigger triggers all qualified LevelZeroSegments according to views
 func (v *LevelZeroCompactionView) Trigger() (CompactionView, string) {
 	if v.DispatchThrough != 0 {
-		return v, "complete L0 prefix"
+		return v.prefixView(), "complete L0 prefix"
 	}
 	latestL0 := lo.MaxBy(v.L0Segments, func(view1, view2 *SegmentView) bool {
 		return view1.DmlPos.GetTimestamp() > view2.DmlPos.GetTimestamp()
