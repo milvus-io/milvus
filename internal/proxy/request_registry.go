@@ -153,7 +153,7 @@ func clientAddrFromContext(ctx context.Context) string {
 // kvInt64 returns the first of keys present in kvs as an int64, or 0.
 func kvInt64(kvs []*commonpb.KeyValuePair, keys ...string) int64 {
 	for _, key := range keys {
-		if raw, err := funcutil.GetAttrByKeyFromRepeatedKV(key, kvs); err == nil {
+		if raw, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(key, kvs); ok {
 			if v, err := strconv.ParseInt(raw, 10, 64); err == nil {
 				return v
 			}
