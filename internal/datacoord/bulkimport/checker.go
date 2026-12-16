@@ -56,6 +56,8 @@ type ImportChecker interface {
 // does not depend on *Server. A nil callback disables the corresponding behavior; tests
 // inject only the hooks they exercise.
 type ImportCheckerHooks struct {
+	// A nil recorder skips collecting task outputs for unloaded collections.
+	GetLoadDemandRecorder func(context.Context, int64) func([]int64)
 	// commitImport broadcasts a CommitImport WAL message. Required in production; a nil
 	// value is a programming error only when reached on the auto_commit=true path.
 	CommitImport func(ctx context.Context, job ImportJob) error
@@ -868,6 +870,26 @@ func (c *Checker) CheckCommittingJob(job ImportJob) {
 	metrics.ImportJobLatency.WithLabelValues(metrics.TotalLabel, job.GetVersion().String()).Observe(float64(totalDuration.Milliseconds()))
 	log.Info(c.ctx, "import job Committing done, all vchannels committed",
 		mlog.Duration("jobTimeCost/total", totalDuration))
+	c.Hooks.recordLoadDemand(c.ctx, c.importMeta, job)
+}
+
+// Both checkers call this only after every channel committed and Completed
+// was persisted. The WAL ack alone does not make the segments visible.
+func (h ImportCheckerHooks) recordLoadDemand(ctx context.Context, im ImportMeta, job ImportJob) {
+	if h.GetLoadDemandRecorder == nil {
+		return
+	}
+	record := h.GetLoadDemandRecorder(ctx, job.GetCollectionID())
+	if record == nil {
+		return
+	}
+	var ids []int64
+	for _, task := range im.GetTaskByJob(ctx, job.GetJobID()) {
+		ids = append(ids, importTaskSegmentIDs(task)...)
+	}
+	if len(ids) > 0 {
+		record(ids)
+	}
 }
 
 func (c *Checker) CheckFailedJob(job ImportJob) {

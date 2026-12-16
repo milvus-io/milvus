@@ -427,6 +427,23 @@ func (rm *ResourceManager) CheckIfResourceGroupDropable(ctx context.Context, rgN
 	return false, nil
 }
 
+// ImportDemandRecorder binds counters under the same lock as RG deletion.
+// A delayed estimate can only update the original counters, even if the
+// group is dropped and another group is created under the same name.
+func (rm *ResourceManager) ImportDemandRecorder(rgName string) func(memory, disk int64) {
+	rm.rwmutex.RLock()
+	defer rm.rwmutex.RUnlock()
+	if rm.groups[rgName] == nil {
+		return nil
+	}
+	memory := metrics.QueryCoordLoadDemandMemoryBytes.WithLabelValues(rgName, metrics.LoadDemandSourceImport)
+	disk := metrics.QueryCoordLoadDemandDiskBytes.WithLabelValues(rgName, metrics.LoadDemandSourceImport)
+	return func(memoryBytes, diskBytes int64) {
+		memory.Add(float64(memoryBytes))
+		disk.Add(float64(diskBytes))
+	}
+}
+
 // DropResourceGroup drop resource group.
 func (rm *ResourceManager) DropResourceGroup(ctx context.Context, rgName string) error {
 	rm.rwmutex.Lock()
@@ -454,8 +471,7 @@ func (rm *ResourceManager) DropResourceGroup(ctx context.Context, rgName string)
 	metrics.QueryCoordResourceGroupReplicaTotal.DeletePartialMatch(prometheus.Labels{
 		metrics.ResourceGroupLabelName: rgName,
 	})
-	metrics.QueryCoordLoadDemandMemoryBytes.DeleteLabelValues(rgName)
-	metrics.QueryCoordLoadDemandDiskBytes.DeleteLabelValues(rgName)
+	metrics.DeleteQueryCoordLoadDemand(rgName)
 
 	mlog.Info(context.TODO(), "remove resource group",
 		mlog.String("rgName", rgName),
@@ -1202,8 +1218,7 @@ func (rm *ResourceManager) validateResourceGroupIsDeletable(rgName string) error
 
 // setupInMemResourceGroup setup resource group in memory.
 func (rm *ResourceManager) setupInMemResourceGroup(r *ResourceGroup) {
-	metrics.QueryCoordLoadDemandMemoryBytes.WithLabelValues(r.GetName()).Add(0)
-	metrics.QueryCoordLoadDemandDiskBytes.WithLabelValues(r.GetName()).Add(0)
+	metrics.InitQueryCoordLoadDemand(r.GetName())
 
 	// clear old metrics and nodeIDMap entries.
 	// Use GetAllNodes (bypasses label filter) to ensure all physical nodes are cleaned up,
