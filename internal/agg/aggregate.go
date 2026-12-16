@@ -31,7 +31,7 @@ var (
 	// Define the regular expression pattern once to avoid repeated concatenation.
 	aggregationTypes = kSum + `|` + kCount + `|` + kAvg + `|` + kMin + `|` + kMax + `|` +
 		kVarPop + `|` + kVarSamp + `|` + kStddevPop + `|` + kStddevSamp
-	aggregationPattern = regexp.MustCompile(`(?i)^(` + aggregationTypes + `)\s*\(\s*(\*|\w+(?:\[\w+\])?)\s*\)$`)
+	aggregationPattern = regexp.MustCompile(`(?i)^(` + aggregationTypes + `)\s*\(\s*([\w*]*|\w+\[\w+\])\s*\)$`)
 )
 
 // MatchAggregationExpression return isAgg, operator name, operator parameter
