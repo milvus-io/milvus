@@ -32,7 +32,7 @@ func NewQueryViewSegmentManager(ctx context.Context, manager *segments.Manager, 
 	nodeScheduler := nodescheduler.Get()
 	collectionRuntime := newQueryViewCollectionRuntimeManager(meta, streaming.WAL().SchemaClient())
 	return qnview.NewSegmentResourceManager(ctx, nodeScheduler, physicalLoader,
-		newQueryViewSegmentResourceEstimator(loader), metadata,
+		metadata,
 		qvtransformlogbuffer.NewConfigured(ctx, streams), collectionRuntime, packed.OpenLoadManifest)
 }
 

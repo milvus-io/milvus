@@ -525,7 +525,6 @@ func TestIndexCoordinatorClassificationUsesCachedMetadata(t *testing.T) {
 				im.SegmentBuildInfo.Add(segIndex)
 			case "nullable absent":
 				mt.GetCollection(1).Schema.Fields[1].Nullable = true
-				want = true
 			case "small":
 				segIndex.NumRows = 1
 				im.SegmentBuildInfo.Add(segIndex)

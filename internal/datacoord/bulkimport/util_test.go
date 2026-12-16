@@ -714,6 +714,116 @@ func TestImportUtil_CheckDiskQuota(t *testing.T) {
 	assert.True(t, errors.Is(err, merr.ErrServiceQuotaExceeded))
 }
 
+func TestImportUtil_CheckImportV3DiskQuota(t *testing.T) {
+	ctx := t.Context()
+	mt, err := meta.NewMemoryMeta(t)
+	assert.NoError(t, err)
+
+	otherJob := &Job{
+		ImportJob: &datapb.ImportJob{
+			JobID:             1,
+			CollectionID:      200,
+			RequestedDiskSize: 2000 * 1024 * 1024,
+		},
+	}
+	sameColJob := &Job{
+		ImportJob: &datapb.ImportJob{
+			JobID:             2,
+			CollectionID:      100,
+			RequestedDiskSize: 1000 * 1024 * 1024,
+		},
+	}
+	job := &Job{
+		ImportJob: &datapb.ImportJob{
+			JobID:        3,
+			CollectionID: 100,
+		},
+	}
+
+	assert.NoError(t, mt.AddSegment(ctx, &meta.SegmentInfo{
+		SegmentInfo: &datapb.SegmentInfo{
+			ID: 10, CollectionID: 100, State: commonpb.SegmentState_Flushed,
+			Stats: &datapb.Statistics{InsertBinlogSize: 2500 * 1024 * 1024},
+		},
+	}))
+	assert.NoError(t, mt.AddSegment(ctx, &meta.SegmentInfo{
+		SegmentInfo: &datapb.SegmentInfo{
+			ID: 11, CollectionID: 200, State: commonpb.SegmentState_Flushed,
+			Stats: &datapb.Statistics{InsertBinlogSize: 1500 * 1024 * 1024},
+		},
+	}))
+
+	const fragmentBytes = int64(2000 * 1024 * 1024)
+
+	defer Params.Reset(Params.QuotaConfig.DiskProtectionEnabled.Key)
+	defer Params.Reset(Params.QuotaConfig.DiskQuota.Key)
+	defer Params.Reset(Params.QuotaConfig.DiskQuotaPerCollection.Key)
+	defer Params.Reset(Params.QuotaConfig.CollectionStatsCacheEnabled.Key)
+
+	// Disk protection disabled -> returns 0 without querying importMeta.
+	Params.Save(Params.QuotaConfig.DiskProtectionEnabled.Key, "false")
+	reserved, err := CheckImportV3DiskQuota(ctx, job, mt, NewMockImportMeta(t), fragmentBytes)
+	assert.NoError(t, err)
+	assert.Zero(t, reserved)
+
+	// SkipDiskQuotaCheck option -> returns 0 without querying importMeta.
+	Params.Save(Params.QuotaConfig.DiskProtectionEnabled.Key, "true")
+	job.Options = []*commonpb.KeyValuePair{
+		{Key: importutilv2.BackupFlag, Value: "true"},
+		{Key: importutilv2.SkipDQC, Value: "true"},
+	}
+	reserved, err = CheckImportV3DiskQuota(ctx, job, mt, NewMockImportMeta(t), fragmentBytes)
+	assert.NoError(t, err)
+	assert.Zero(t, reserved)
+
+	// Unlimited quotas (default -1) -> short-circuits without querying importMeta or meta,
+	// while still returning fragmentBytes to record RequestedDiskSize.
+	job.Options = nil
+	Params.Save(Params.QuotaConfig.DiskQuota.Key, "-1")
+	Params.Save(Params.QuotaConfig.DiskQuotaPerCollection.Key, "-1")
+	reserved, err = CheckImportV3DiskQuota(ctx, job, mt, NewMockImportMeta(t), fragmentBytes)
+	assert.NoError(t, err)
+	assert.Equal(t, fragmentBytes, reserved)
+
+	for _, cacheEnabled := range []string{"false", "true"} {
+		t.Run("cache="+cacheEnabled, func(t *testing.T) {
+			Params.Save(Params.QuotaConfig.CollectionStatsCacheEnabled.Key, cacheEnabled)
+			importMeta := NewMockImportMeta(t)
+			importMeta.EXPECT().GetJobBy(mock.Anything).Return([]ImportJob{otherJob, sameColJob, job})
+
+			// Total usage = 4000MB, total requested = 3000MB, request = 2000MB -> 9000MB.
+			// Col 100 usage = 2500MB, col 100 requested = 1000MB, request = 2000MB -> 5500MB.
+			Params.Save(Params.QuotaConfig.DiskQuota.Key, "10000")
+			Params.Save(Params.QuotaConfig.DiskQuotaPerCollection.Key, "6000")
+			reserved, err := CheckImportV3DiskQuota(ctx, job, mt, importMeta, fragmentBytes)
+			assert.NoError(t, err)
+			assert.Equal(t, fragmentBytes, reserved)
+
+			// Global quota exceeded (8500MB < 9000MB).
+			Params.Save(Params.QuotaConfig.DiskQuota.Key, "8500")
+			_, err = CheckImportV3DiskQuota(ctx, job, mt, importMeta, fragmentBytes)
+			assert.True(t, errors.Is(err, merr.ErrServiceQuotaExceeded))
+
+			// Global quota sufficient, per-collection quota exceeded (5000MB < 5500MB).
+			Params.Save(Params.QuotaConfig.DiskQuota.Key, "10000")
+			Params.Save(Params.QuotaConfig.DiskQuotaPerCollection.Key, "5000")
+			_, err = CheckImportV3DiskQuota(ctx, job, mt, importMeta, fragmentBytes)
+			assert.True(t, errors.Is(err, merr.ErrServiceQuotaExceeded))
+
+			// Per-collection quota only (global quota unlimited).
+			Params.Save(Params.QuotaConfig.DiskQuota.Key, "-1")
+			Params.Save(Params.QuotaConfig.DiskQuotaPerCollection.Key, "6000")
+			reserved, err = CheckImportV3DiskQuota(ctx, job, mt, importMeta, fragmentBytes)
+			assert.NoError(t, err)
+			assert.Equal(t, fragmentBytes, reserved)
+
+			Params.Save(Params.QuotaConfig.DiskQuotaPerCollection.Key, "5000")
+			_, err = CheckImportV3DiskQuota(ctx, job, mt, importMeta, fragmentBytes)
+			assert.True(t, errors.Is(err, merr.ErrServiceQuotaExceeded))
+		})
+	}
+}
+
 func TestImportUtil_DropImportTask(t *testing.T) {
 	cluster := session.NewMockCluster(t)
 	cluster.EXPECT().DropImport(mock.Anything, mock.Anything).Return(nil)

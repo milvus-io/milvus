@@ -2364,14 +2364,17 @@ Leave it empty if you want to use AWS default endpoint`,
 		Version:      "2.6.6",
 		DefaultValue: DefaultMinioMaxConnections,
 		Doc:          "Maximum concurrent HTTP connections to object storage",
+		Export:       true,
 	}
 	p.MaxConnections.Init(base.mgr)
 
 	p.CRTQueueSizes = ParamItem{
 		Key:          "minio.crt_queue_sizes",
+		FallbackKeys: []string{"minio.crt_queues_size"},
 		Version:      "3.0.0",
-		DefaultValue: "125",
+		DefaultValue: "250",
 		Doc:          "S3 CRT queue sizes, converted to the SDK throughput target as value * 0.4 Gbps. Requires restart.",
+		Forbidden:    true, // Keep Go filesystem cache keys aligned with the C++ startup value.
 		Export:       true,
 	}
 	p.CRTQueueSizes.Init(base.mgr)

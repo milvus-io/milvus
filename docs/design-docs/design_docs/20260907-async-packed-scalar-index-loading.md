@@ -244,14 +244,14 @@ admission, and target lifetime:
 Admission limits temporary bytes and task slots across field and index loads.
 `queryNode.segcore.load.admission.transientBudgetBytes` and `queryNode.segcore.load.admission.slots` are
 refreshable. With async enabled and no explicit overrides, the existing defaults
-are 2 GiB and ten times the initialized CPU count. Zero disables the respective limit.
+are 2 GiB and 20 times the initialized CPU count. Zero disables the respective limit.
 
 The effective `queryNode.segcore.load.admission.slots` value depends on whether it is explicitly
 configured:
 
 | Slot configuration | Synchronous loading | Asynchronous loading |
 | --- | --- | --- |
-| Unset | 0 (unlimited) | Ten times the CPU count reported by Milvus at initialization |
+| Unset | 0 (unlimited) | 20 times the CPU count reported by Milvus at initialization |
 | Explicit positive N | N | N |
 | Explicit 0 | Unlimited | Unlimited |
 

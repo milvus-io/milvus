@@ -55,6 +55,15 @@ class IScalarValueReader {
     virtual std::optional<owned_t<T>>
     Lookup(int64_t offset) const = 0;
 
+    // Whether Lookup/Gather can resolve row offsets to values on the current
+    // storage. The reader's static Caps() may be captured from cache metadata
+    // at load time, so a caller that branches on value lookup must check the
+    // live storage state — the same source Lookup gates on (review
+    // #4830549341). Per-row nullopts (null rows) can still occur on a reader
+    // that reports true.
+    virtual bool
+    HasValueLookup() const = 0;
+
     // Batch reverse lookup. Two reasons this is a callback rather than a
     // returned container: (1) the implementation may cluster the offsets by its
     // internal layout, and (2) unlike `Lookup`, a view IS fine here — the

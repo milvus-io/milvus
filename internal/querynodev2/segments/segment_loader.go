@@ -28,9 +28,9 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/apache/arrow/go/v17/arrow/array"
@@ -46,6 +46,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
+	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
 	"github.com/milvus-io/milvus/internal/util/vecindexmgr"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -60,24 +61,27 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 type Loader interface {
-	// ReserveLoadResourceWithSchema reserves memory and storage for segment loading. The
-	// returned reservation must be released after the load attempt finishes.
-	ReserveLoadResourceWithSchema(ctx context.Context, schema *schemapb.CollectionSchema, infos ...*querypb.SegmentLoadInfo) (LoadResourceReservation, error)
-
 	// LoadDeltaLogsWithoutResource loads deltalog into the provided segment
 	// when the caller has already reserved loading resources.
 	LoadDeltaLogsWithoutResource(ctx context.Context, segment Segment, loadInfo *querypb.SegmentLoadInfo) error
 
 	// LoadSegment loads base sealed segment data and blocking index files into
-	// the provided segment without putting it into SegmentManager.
-	LoadSegment(ctx context.Context, segment Segment, loadInfo *querypb.SegmentLoadInfo) error
+	// the provided segment without putting it into SegmentManager. startPK may
+	// launch companion work only after successful admission. The caller must
+	// release a non-nil reservation even on error, after joining companion work
+	// and destroying any failed segment.
+	LoadSegment(ctx context.Context, segment Segment, loadInfo *querypb.SegmentLoadInfo, startPK func(lazy bool)) (LoadResourceReservation, error)
 
-	LoadBloomFilterSetWithSchema(ctx context.Context, schema *schemapb.CollectionSchema, infos ...*querypb.SegmentLoadInfo) ([]*pkoracle.BloomFilterSet, error)
+	// PrepareReadState requires the private info returned by PrepareSegmentLoadInfo.
+	PrepareReadState(ctx context.Context, segment *LocalSegment, reuse ReadState, info *querypb.SegmentLoadInfo, collection *Collection, loadPK func(lazy bool) error) (ReadState, error)
+
+	LoadBloomFilterSetWithSchema(ctx context.Context, schema *schemapb.CollectionSchema, lazy bool, infos ...*querypb.SegmentLoadInfo) ([]*pkoracle.BloomFilterSet, error)
 
 	// GetChunkManager returns the chunk manager for remote storage access.
 	GetChunkManager() storage.ChunkManager
@@ -90,54 +94,15 @@ type LoadResourceReservation interface {
 	Release()
 }
 
-type loadResourceReservation struct {
-	loader *segmentLoader
-	result LoadResource
-	once   sync.Once
-}
-
-func (r *loadResourceReservation) Release() {
-	r.once.Do(func() {
-		r.loader.freeRequestResource(r.result)
-	})
-}
-
-type LoadResource struct {
-	MemorySize uint64
-	DiskSize   uint64
-}
-
-func (r *LoadResource) Add(resource LoadResource) {
-	r.MemorySize += resource.MemorySize
-	r.DiskSize += resource.DiskSize
-}
-
-func (r *LoadResource) Sub(resource LoadResource) {
-	r.MemorySize -= resource.MemorySize
-	r.DiskSize -= resource.DiskSize
-}
-
-func (r *LoadResource) IsZero() bool {
-	return r.MemorySize == 0 && r.DiskSize == 0
-}
+type LoadResource = loadresource.LoadResource
 
 type resourceEstimateFactor struct {
-	memoryUsageFactor               float64
-	EnableInterminSegmentIndex      bool
-	tempSegmentIndexFactor          float64
 	deltaDataExpansionFactor        float64
 	jsonKeyStatsExpansionFactor     float64
 	textIndexExpansionFactor        float64
 	TieredEvictionEnabled           bool
 	TieredEvictableMemoryCacheRatio float64
 	TieredEvictableDiskCacheRatio   float64
-	// externalRawDataFactor is the peak-memory safety factor for external
-	// segments when tiered eviction is disabled. With tiered eviction enabled,
-	// the caching layer reserves transient loading overhead from the sampled
-	// external row size, so applying this factor in Go would reserve the same
-	// raw-data memory twice. Defaults to 2.0 via paramtable
-	// queryNode.externalCollection.rawDataFactor.
-	externalRawDataFactor float64
 }
 
 func NewLoader(
@@ -162,8 +127,7 @@ type segmentLoader struct {
 	manager *Manager
 	cm      storage.ChunkManager
 
-	mut               sync.Mutex // guards committedResource
-	committedResource LoadResource
+	pacer segmentLoadPacer
 
 	duf *diskUsageFetcher
 }
@@ -178,28 +142,18 @@ func (loader *segmentLoader) GetLocalDiskUsage() (int64, error) {
 // Call it before constructing a native segment or reopening it; neither the
 // coordinator's metadata nor a shared watch snapshot may be modified in place.
 func PrepareSegmentLoadInfo(info *querypb.SegmentLoadInfo, schema *schemapb.CollectionSchema) (*querypb.SegmentLoadInfo, error) {
-	prepared := proto.Clone(withoutJSONFlatIndexes(info, schema)).(*querypb.SegmentLoadInfo)
+	prepared := proto.Clone(info).(*querypb.SegmentLoadInfo)
+	if len(prepared.GetIndexInfos()) > 0 {
+		// Historical JSON flat indexes are logical-only.
+		prepared.IndexInfos = slices.DeleteFunc(prepared.IndexInfos, func(index *querypb.FieldIndexInfo) bool {
+			return indexparams.IsJSONFlatIndex(typeutil.GetFieldByID(schema, index.GetFieldID()).GetDataType(), index.GetIndexParams())
+		})
+	}
 	configureUseTakeForOutput(prepared, schema)
 	if err := prepareIndexLoadParams(prepared.GetIndexInfos()); err != nil {
 		return nil, err
 	}
 	return prepared, nil
-}
-
-// withoutJSONFlatIndexes gives physical consumers a private view only when a
-// historical logical-only index needs removing; shared coordinator metadata stays intact.
-func withoutJSONFlatIndexes(info *querypb.SegmentLoadInfo, schema *schemapb.CollectionSchema) *querypb.SegmentLoadInfo {
-	for _, index := range info.GetIndexInfos() {
-		if !indexparams.IsJSONFlatIndex(typeutil.GetFieldByID(schema, index.GetFieldID()).GetDataType(), index.GetIndexParams()) {
-			continue
-		}
-		filtered := proto.Clone(info).(*querypb.SegmentLoadInfo)
-		filtered.IndexInfos = lo.Filter(filtered.IndexInfos, func(index *querypb.FieldIndexInfo, _ int) bool {
-			return !indexparams.IsJSONFlatIndex(typeutil.GetFieldByID(schema, index.GetFieldID()).GetDataType(), index.GetIndexParams())
-		})
-		return filtered
-	}
-	return info
 }
 
 func configureUseTakeForOutput(loadInfo *querypb.SegmentLoadInfo, schema *schemapb.CollectionSchema) {
@@ -213,123 +167,6 @@ func configureUseTakeForOutput(loadInfo *querypb.SegmentLoadInfo, schema *schema
 	loadInfo.UseTakeForOutput = paramtable.Get().QueryNodeCfg.InternalCollectionUseTakeForOutput.GetAsBool()
 }
 
-func (loader *segmentLoader) requestResourceWithSchema(ctx context.Context, schema *schemapb.CollectionSchema, infos ...*querypb.SegmentLoadInfo) (_ LoadResource, err error) {
-	schemas := make(map[int64]*schemapb.CollectionSchema)
-	infos = lo.Map(infos, func(info *querypb.SegmentLoadInfo, _ int) *querypb.SegmentLoadInfo {
-		if len(info.GetIndexInfos()) == 0 {
-			return info
-		}
-		current := schema
-		if current == nil {
-			if cached, ok := schemas[info.GetCollectionID()]; ok {
-				current = cached
-			} else {
-				if collection := loader.manager.Collection.Get(info.GetCollectionID()); collection != nil {
-					current = collection.Schema()
-				}
-				schemas[info.GetCollectionID()] = current
-			}
-		}
-		return withoutJSONFlatIndexes(info, current)
-	})
-	// we need to deal with empty infos case separately,
-	// because the following judgement for requested resources are based on current status and static config
-	// which may block empty-load operations by accident
-	if len(infos) == 0 {
-		return LoadResource{}, nil
-	}
-
-	segmentIDs := lo.Map(infos, func(info *querypb.SegmentLoadInfo, _ int) int64 {
-		return info.GetSegmentID()
-	})
-	logger := mlog.With(
-		mlog.Int64s("segmentIDs", segmentIDs),
-	)
-
-	loadingUsage, maxSegmentSize, err := loader.estimateSegmentLoadingResourceUsageWithSchema(ctx, schema, infos...)
-	if err != nil {
-		logger.Warn(ctx, "no sufficient physical resource to load segments", mlog.Err(err))
-		return LoadResource{}, err
-	}
-
-	resource := LoadResource{MemorySize: loadingUsage.MemorySize, DiskSize: loadingUsage.DiskSize}
-	tieredEvictionEnabled := paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.GetAsBool()
-	reservedLoadingResource := false
-	if tieredEvictionEnabled {
-		reservedLoadingResource = tryReserveLoadingResource(resource)
-	}
-	defer func() {
-		if reservedLoadingResource && err != nil {
-			releaseLoadingResource(resource)
-		}
-	}()
-
-	loader.mut.Lock()
-	defer loader.mut.Unlock()
-
-	physicalMemoryUsage := hardware.GetUsedMemoryCount()
-	totalMemory := hardware.GetMemoryCount()
-
-	physicalDiskUsage, err := loader.duf.GetDiskUsage()
-	if err != nil {
-		return LoadResource{}, merr.Wrap(err, "get local used size failed")
-	}
-	diskCap := paramtable.Get().QueryNodeCfg.DiskCapacityLimit.GetAsUint64()
-
-	if loader.committedResource.MemorySize+physicalMemoryUsage >= totalMemory {
-		return LoadResource{}, merr.WrapErrServiceMemoryLimitExceeded(float32(loader.committedResource.MemorySize+physicalMemoryUsage), float32(totalMemory))
-	} else if loader.committedResource.DiskSize+uint64(physicalDiskUsage) >= diskCap {
-		return LoadResource{}, merr.WrapErrServiceDiskLimitExceeded(float32(loader.committedResource.DiskSize+uint64(physicalDiskUsage)), float32(diskCap))
-	}
-
-	if tieredEvictionEnabled && !reservedLoadingResource {
-		memUsage := physicalMemoryUsage + loader.committedResource.MemorySize
-		diskUsage := uint64(physicalDiskUsage) + loader.committedResource.DiskSize
-		return LoadResource{}, merr.WrapErrSegmentRequestResourceFailed("memory/disk",
-			fmt.Sprintf("failed to reserve loading resource from caching layer, predictMemUsage = %v MB, predictDiskUsage = %v MB, memUsage = %v MB, diskUsage = %v MB, memoryThresholdFactor = %f, diskThresholdFactor = %f",
-				logutil.ToMB(float64(memUsage+loadingUsage.MemorySize)),
-				logutil.ToMB(float64(diskUsage+loadingUsage.DiskSize)),
-				logutil.ToMB(float64(memUsage)),
-				logutil.ToMB(float64(diskUsage)),
-				paramtable.Get().QueryNodeCfg.OverloadedMemoryThresholdPercentage.GetAsFloat(),
-				paramtable.Get().QueryNodeCfg.MaxDiskUsagePercentage.GetAsFloat(),
-			))
-	}
-
-	if err := loader.checkLoadingResource(ctx, logger, loadingUsage, maxSegmentSize, totalMemory, physicalMemoryUsage, physicalDiskUsage); err != nil {
-		return LoadResource{}, err
-	}
-
-	loader.committedResource.Add(resource)
-	mlog.Debug(ctx, "request resource for loading segments (unit in MiB)",
-		mlog.Float64("memory", logutil.ToMB(float64(resource.MemorySize))),
-		mlog.Float64("committedMemory", logutil.ToMB(float64(loader.committedResource.MemorySize))),
-		mlog.Float64("disk", logutil.ToMB(float64(resource.DiskSize))),
-		mlog.Float64("committedDisk", logutil.ToMB(float64(loader.committedResource.DiskSize))),
-	)
-
-	return resource, nil
-}
-
-func (loader *segmentLoader) ReserveLoadResourceWithSchema(ctx context.Context, schema *schemapb.CollectionSchema, infos ...*querypb.SegmentLoadInfo) (LoadResourceReservation, error) {
-	result, err := loader.requestResourceWithSchema(ctx, schema, infos...)
-	if err != nil {
-		return nil, err
-	}
-	return &loadResourceReservation{loader: loader, result: result}, nil
-}
-
-// freeRequestResource returns request memory & storage usage request.
-func (loader *segmentLoader) freeRequestResource(resource LoadResource) {
-	loader.mut.Lock()
-	loader.committedResource.Sub(resource)
-	loader.mut.Unlock()
-
-	if paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.GetAsBool() {
-		releaseLoadingResource(resource)
-	}
-}
-
 // CheckPinCapacity probes the full cache footprint before entering the
 // physical loader. Keep the real reservations with the cache cells themselves
 // so the same bytes are never held twice while they are materialized.
@@ -337,6 +174,9 @@ func CheckPinCapacity(ctx context.Context, schema *schemapb.CollectionSchema, in
 	options := loadresource.DefaultSegmentFinalEstimateOptions()
 	if !options.TieredEvictionEnabled {
 		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	options.CacheOnly = true
 	usage, err := loadresource.EstimateSegmentFinalResource(ctx, schema, info, options, nil)
@@ -347,26 +187,26 @@ func CheckPinCapacity(ctx context.Context, schema *schemapb.CollectionSchema, in
 		return err
 	}
 	resource := LoadResource{MemorySize: usage.MemoryBytes, DiskSize: usage.DiskBytes}
-	if !tryReserveLoadingResource(resource) {
-		return merr.WrapErrSegmentRequestResourceFailed("memory/disk",
-			fmt.Sprintf("cannot pin segment %d with %d memory bytes and %d disk bytes", info.GetSegmentID(), resource.MemorySize, resource.DiskSize))
+	if resource.IsZero() {
+		return nil
 	}
-	releaseLoadingResource(resource)
-	return nil
-}
-
-func tryReserveLoadingResource(resource LoadResource) bool {
-	return bool(C.TryReserveLoadingResourceWithTimeout(C.CResourceUsage{
-		memory_bytes: C.int64_t(resource.MemorySize),
-		disk_bytes:   C.int64_t(resource.DiskSize),
-	}, 1000))
-}
-
-func releaseLoadingResource(resource LoadResource) {
-	C.ReleaseLoadingResource(C.CResourceUsage{
-		memory_bytes: C.int64_t(resource.MemorySize),
-		disk_bytes:   C.int64_t(resource.DiskSize),
-	})
+	// DList scales both signed counters by a C float before converting back
+	// to int64. Even MaxInt64 rounds to 2^63 when converted to double.
+	largest := max(resource.MemorySize, resource.DiskSize)
+	factor := float32(paramtable.Get().QueryNodeCfg.TieredLoadingResourceFactor.GetAsFloat())
+	scaled := float64(largest) * float64(factor)
+	if largest > math.MaxInt64 || scaled >= 1<<63 || math.IsNaN(scaled) {
+		return merr.WrapErrSegmentRequestResourceFailed("memory/disk", "pin estimate exceeds signed cache resource range")
+	}
+	if tryReserveLoadingResource(resource) {
+		releaseLoadingResource(resource)
+		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return merr.WrapErrSegmentRequestResourceFailed("memory/disk",
+		fmt.Sprintf("cannot pin segment %d with %d memory bytes and %d disk bytes", info.GetSegmentID(), resource.MemorySize, resource.DiskSize))
 }
 
 func (loader *segmentLoader) GetChunkManager() storage.ChunkManager {
@@ -374,7 +214,7 @@ func (loader *segmentLoader) GetChunkManager() storage.ChunkManager {
 }
 
 // LoadBloomFilterSetWithSchema prepares QueryView PK candidates.
-func (loader *segmentLoader) LoadBloomFilterSetWithSchema(ctx context.Context, schema *schemapb.CollectionSchema, infos ...*querypb.SegmentLoadInfo) ([]*pkoracle.BloomFilterSet, error) {
+func (loader *segmentLoader) LoadBloomFilterSetWithSchema(ctx context.Context, schema *schemapb.CollectionSchema, lazy bool, infos ...*querypb.SegmentLoadInfo) ([]*pkoracle.BloomFilterSet, error) {
 	segmentNum := len(infos)
 	if segmentNum == 0 {
 		mlog.Info(context.TODO(), "no segment to load")
@@ -387,8 +227,7 @@ func (loader *segmentLoader) LoadBloomFilterSetWithSchema(ctx context.Context, s
 	bloomFilterEnabled := paramtable.Get().CommonCfg.BloomFilterEnabled.GetAsBool()
 
 	bfSets := make([]*pkoracle.BloomFilterSet, segmentNum)
-	if bloomFilterEnabled && !isExternalCollection && !isMilvusTableRealPK &&
-		paramtable.Get().QueryNodeCfg.TieredLazyBloomFilterEnabled.GetAsBool() {
+	if lazy && bloomFilterEnabled && !isExternalCollection && !isMilvusTableRealPK {
 		pkFieldID := GetPkField(schema).GetFieldID()
 		for i, info := range infos {
 			bfSets[i] = loader.newLazyBloomFilterSet(ctx, info, pkFieldID)
@@ -420,19 +259,7 @@ func (loader *segmentLoader) LoadBloomFilterSetWithSchema(ctx context.Context, s
 	pkField := GetPkField(schema)
 	pkFieldID := pkField.GetFieldID()
 
-	// Calculate total memory size needed for bloom filters (PK stats)
-	var totalMemorySize int64
-	for _, info := range infos {
-		memSize, _ := packed.NewStatsResolverFromLoadInfo(info).WithLoadManifest(ctx).BloomFilterMemorySize(ctx, pkFieldID)
-		totalMemorySize += memSize
-	}
-
-	release, err := reserveBloomFilterMemory(ctx, totalMemorySize, time.Second)
-	if err != nil {
-		return nil, err
-	}
-	defer release()
-
+	// The QV plan already reserved eager decoding. Lazy reads reserve at first use.
 	mlog.Debug(ctx, "start loading remote...", mlog.Int("segmentNum", segmentNum))
 
 	loadRemoteFunc := func(idx int) error {
@@ -459,7 +286,7 @@ func (loader *segmentLoader) LoadBloomFilterSetWithSchema(ctx context.Context, s
 		return nil
 	}
 
-	err = funcutil.ProcessFuncParallel(segmentNum, segmentNum, loadRemoteFunc, "loadRemoteFunc")
+	err := funcutil.ProcessFuncParallel(segmentNum, segmentNum, loadRemoteFunc, "loadRemoteFunc")
 	if err != nil {
 		// no partial success here
 		mlog.Warn(context.TODO(), "failed to load remote segment", mlog.Err(err))
@@ -687,7 +514,10 @@ func separateLoadInfoV2(ctx context.Context, loadInfo *querypb.SegmentLoadInfo, 
 	return indexedFieldInfos, fieldBinlogs, textIndexedInfo, unindexedTextFields, jsonKeyIndexInfo, textBasePaths, jsonBasePaths
 }
 
-func (loader *segmentLoader) loadSealedSegment(ctx context.Context, loadInfo *querypb.SegmentLoadInfo, segment *LocalSegment) (err error) {
+func (loader *segmentLoader) loadSealedSegment(ctx context.Context, loadInfo *querypb.SegmentLoadInfo, segment *LocalSegment, plan *segcore.SegmentLoadPlan) (err error) {
+	if plan == nil {
+		return merr.WrapErrServiceInternalMsg("missing load plan for sealed segment %d", segment.ID())
+	}
 	physicalLoadTiming := PhysicalLoadTimingFromContext(ctx)
 	startedAt := time.Now()
 	prepareFinished := false
@@ -699,24 +529,6 @@ func (loader *segmentLoader) loadSealedSegment(ctx context.Context, loadInfo *qu
 			}
 		}
 	}()
-	// TODO: we should create a transaction-like api to load segment for segment interface,
-	// but not do many things in segment loader.
-	stateLockGuard, err := segment.StartLoadData()
-	// segment can not do load now.
-	if err != nil {
-		return err
-	}
-	if stateLockGuard == nil {
-		return nil
-	}
-	defer func() {
-		if err != nil {
-			// Release partial loaded segment data if load failed.
-			segment.ReleaseSegmentData()
-		}
-		stateLockGuard.Done(err)
-	}()
-
 	tr := timerecord.NewTimeRecorder("segmentLoader.loadSealedSegment")
 	if mlog.LevelEnabled(mlog.DebugLevel) {
 		collection := segment.GetCollection()
@@ -744,10 +556,9 @@ func (loader *segmentLoader) loadSealedSegment(ctx context.Context, loadInfo *qu
 				physicalLoadTiming.LocalSegmentLoad = time.Since(workerStartedAt)
 			}
 		}()
-		if err = segment.Load(ctx); err != nil {
+		if err := segment.load(ctx, loadInfo, plan.Execute); err != nil {
 			return struct{}{}, merr.Wrap(err, "At Load")
 		}
-
 		return struct{}{}, nil
 	}).Await()
 	if err != nil {
@@ -786,32 +597,67 @@ func (loader *segmentLoader) loadSealedSegment(ctx context.Context, loadInfo *qu
 func (loader *segmentLoader) LoadSegment(ctx context.Context,
 	seg Segment,
 	loadInfo *querypb.SegmentLoadInfo,
-) (err error) {
-	segment, ok := seg.(*LocalSegment)
-	if !ok {
-		return merr.WrapErrParameterInvalid("LocalSegment", fmt.Sprintf("%T", seg))
+	startPK func(lazy bool),
+) (reservation LoadResourceReservation, err error) {
+	local, ok := seg.(*LocalSegment)
+	if !ok || local == nil {
+		return nil, merr.WrapErrParameterInvalid("LocalSegment", fmt.Sprintf("%T", seg))
 	}
-	mlog.Debug(ctx, "start loading segment files",
-		mlog.Int64("rowNum", loadInfo.GetNumOfRows()),
-		mlog.String("segmentType", segment.Type().String()),
-		mlog.Int32("priority", int32(loadInfo.GetPriority())))
-
-	if segment.GetCollection() == nil {
-		err := merr.WrapErrCollectionNotFound(segment.Collection())
-		mlog.Warn(context.TODO(), "failed to get collection while loading segment", mlog.Err(err))
-		return err
+	collection := local.GetCollection()
+	if collection == nil {
+		return nil, merr.WrapErrCollectionNotFound(local.Collection())
 	}
-	if err := loader.loadSealedSegment(ctx, loadInfo, segment); err != nil {
-		return err
+	if local.Type() != SegmentTypeSealed {
+		return nil, merr.WrapErrParameterInvalid(SegmentTypeSealed, local.Type())
+	}
+	if err := local.PinIfNotReleased(); err != nil {
+		return nil, err
+	}
+	defer local.Unpin()
+	// Claim the load before planning or reserving. A pin alone only prevents
+	// destruction, and a loaded segment must not be accounted for again.
+	guard, err := local.StartLoadData()
+	if err != nil || guard == nil {
+		return nil, err
+	}
+	defer func() {
+		if cause := recover(); cause != nil {
+			guard.Done(context.Canceled)
+			if reservation != nil {
+				reservation.Release()
+			}
+			panic(cause)
+		}
+		guard.Done(err)
+	}()
+
+	// NewSegment captured load info after PrepareSegmentLoadInfo injected local parameters.
+	schema := collection.Schema()
+	plan, err := segcore.PrepareSegmentLoadPlan(ctx, local.csegment)
+	if err != nil {
+		return nil, err
+	}
+	defer plan.Close()
+	pk := newBasePKMode(schema)
+	reservation, err = loader.admitNativePlan(ctx, schema, loadInfo, plan, pk, 0)
+	if err != nil {
+		return nil, err
+	}
+	if startPK != nil {
+		startPK(pk == lazyPK)
+	}
+	if err := loader.loadSealedSegment(ctx, loadInfo, local, plan); err != nil {
+		local.ReleaseSegmentData()
+		return reservation, err
 	}
 
-	relatedDataSize := calculateSegmentLogSize(segment.LoadInfo())
-	segment.relatedDataSize.Store(relatedDataSize)
-	binlogSize := calculateSegmentMemorySize(segment.LoadInfo())
-	segment.manager.AddLoadedBinlogSize(binlogSize)
-	segment.binlogSize.Store(binlogSize)
+	relatedDataSize := calculateSegmentLogSize(local.LoadInfo())
+	local.relatedDataSize.Store(relatedDataSize)
+	binlogSize := calculateSegmentMemorySize(local.LoadInfo())
+	local.manager.AddLoadedBinlogSize(binlogSize)
+	local.binlogSize.Store(binlogSize)
 
-	return nil
+	return reservation, nil
 }
 
 func (loader *segmentLoader) newLazyBloomFilterSet(ctx context.Context, info *querypb.SegmentLoadInfo, pkFieldID int64) *pkoracle.BloomFilterSet {
@@ -972,26 +818,27 @@ func readBloomFilter(
 	return pkStats, nil
 }
 
+func deltaWatermark(segment Segment, info *querypb.SegmentLoadInfo) uint64 {
+	if len(info.GetDeltalogs()) == 0 {
+		return 0
+	}
+	return segment.LastDeltaTimestamp()
+}
+
 // loadDeltalogs applies historical deletes under the caller’s resource reservation.
-func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment, loadInfo *querypb.SegmentLoadInfo) error {
+func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment, loadInfo *querypb.SegmentLoadInfo, watermark uint64) error {
 	deltaLogs := loadInfo.GetDeltalogs()
 	ctx, sp := otel.Tracer(typeutil.QueryNodeRole).Start(ctx, fmt.Sprintf("LoadDeltalogs-%d", segment.ID()))
 	defer sp.End()
 	mlog.Debug(ctx, "loading delta...")
 
 	var rowNums int64
-	valid := func(binlog *datapb.Binlog, _ int) bool {
-		// the segment has applied the delta logs, skip it
-		if binlog.GetTimestampTo() > 0 && // this field may be missed in legacy versions
-			binlog.GetTimestampTo() < segment.LastDeltaTimestamp() {
-			return false
+	for _, group := range deltaLogs {
+		for _, log := range group.GetBinlogs() {
+			if loadresource.DeltaLogPending(log, watermark) {
+				rowNums += log.GetEntriesNum()
+			}
 		}
-		return true
-	}
-	for _, deltaLog := range deltaLogs {
-		rowNums += lo.SumBy(lo.Filter(deltaLog.GetBinlogs(), valid), func(binlog *datapb.Binlog) int64 {
-			return binlog.GetEntriesNum()
-		})
 	}
 
 	var metadata deltaStorageMetadata
@@ -1081,8 +928,13 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 			if len(sourceDeltalogs) > 0 {
 				storageV3Paths := make([]string, 0)
 				legacyPaths := make([]string, 0)
+				// Manifest files are resolved separately, after admission.
+				sourceWatermark := segment.LastDeltaTimestamp()
 				for _, deltalog := range sourceDeltalogs {
-					for _, binlog := range lo.Filter(deltalog.GetBinlogs(), valid) {
+					for _, binlog := range deltalog.GetBinlogs() {
+						if !loadresource.DeltaLogPending(binlog, sourceWatermark) {
+							continue
+						}
 						if packed.IsMilvusTableStorageV3DeltalogPath(binlog.GetLogPath()) {
 							storageV3Paths = append(storageV3Paths, binlog.GetLogPath())
 						} else {
@@ -1154,7 +1006,10 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 		// V1: delta data referenced by Deltalogs entries
 		paths := make([]string, 0)
 		for _, deltalog := range deltaLogs {
-			for _, binlog := range lo.Filter(deltalog.Binlogs, valid) {
+			for _, binlog := range deltalog.GetBinlogs() {
+				if !loadresource.DeltaLogPending(binlog, watermark) {
+					continue
+				}
 				if p := binlog.GetLogPath(); p != "" {
 					paths = append(paths, p)
 				}
@@ -1245,7 +1100,7 @@ func readExternalFiles(
 }
 
 func (loader *segmentLoader) LoadDeltaLogsWithoutResource(ctx context.Context, segment Segment, loadInfo *querypb.SegmentLoadInfo) error {
-	return loader.loadDeltalogs(ctx, segment, loadInfo)
+	return loader.loadDeltalogs(ctx, segment, loadInfo, deltaWatermark(segment, loadInfo))
 }
 
 func createStorageConfig() *indexpb.StorageConfig {
@@ -1363,128 +1218,6 @@ func (loader *segmentLoader) patchEntryNumber(ctx context.Context, segment *Loca
 	return err
 }
 
-func (loader *segmentLoader) estimateSegmentLoadingResourceUsageWithSchema(ctx context.Context, schema *schemapb.CollectionSchema, segmentLoadInfos ...*querypb.SegmentLoadInfo) (*ResourceUsage, uint64, error) {
-	if len(segmentLoadInfos) == 0 {
-		return &ResourceUsage{}, 0, nil
-	}
-
-	logger := mlog.With(
-		mlog.Int64("collectionID", segmentLoadInfos[0].GetCollectionID()),
-	)
-
-	maxFactor := resourceEstimateFactor{
-		memoryUsageFactor:           paramtable.Get().QueryNodeCfg.LoadMemoryUsageFactor.GetAsFloat(),
-		EnableInterminSegmentIndex:  paramtable.Get().QueryNodeCfg.EnableInterminSegmentIndex.GetAsBool(),
-		tempSegmentIndexFactor:      paramtable.Get().QueryNodeCfg.InterimIndexMemExpandRate.GetAsFloat(),
-		deltaDataExpansionFactor:    paramtable.Get().QueryNodeCfg.DeltaDataExpansionRate.GetAsFloat(),
-		jsonKeyStatsExpansionFactor: paramtable.Get().QueryNodeCfg.JSONKeyStatsExpansionFactor.GetAsFloat(),
-		textIndexExpansionFactor:    paramtable.Get().QueryNodeCfg.TextIndexExpansionFactor.GetAsFloat(),
-		TieredEvictionEnabled:       paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.GetAsBool(),
-		externalRawDataFactor:       paramtable.Get().QueryNodeCfg.ExternalCollectionRawDataFactor.GetAsFloat(),
-	}
-	maxSegmentSize := uint64(0)
-	predictMemUsage := uint64(0)
-	predictDiskUsage := uint64(0)
-	var predictGpuMemUsage []uint64
-	mmapFieldCount := 0
-	for _, loadInfo := range segmentLoadInfos {
-		loadSchema := schema
-		if loadSchema == nil {
-			loadSchema = loader.manager.Collection.Get(loadInfo.GetCollectionID()).Schema()
-		}
-		loadingUsage, err := estimateLoadingResourceUsageOfSegment(loadSchema, loadInfo, maxFactor)
-		if err != nil {
-			logger.Warn(ctx, "failed to estimate max resource usage of segment",
-				mlog.Int64("collectionID", loadInfo.GetCollectionID()),
-				mlog.Int64("segmentID", loadInfo.GetSegmentID()),
-				mlog.Err(err))
-			return nil, 0, err
-		}
-
-		logger.Debug(ctx, "segment resource for loading",
-			mlog.Int64("segmentID", loadInfo.GetSegmentID()),
-			mlog.Float64("loadingMemoryUsage(MB)", logutil.ToMB(float64(loadingUsage.MemorySize))),
-			mlog.Float64("loadingDiskUsage(MB)", logutil.ToMB(float64(loadingUsage.DiskSize))),
-			mlog.Float64("memoryLoadFactor", maxFactor.memoryUsageFactor),
-		)
-		mmapFieldCount += loadingUsage.MmapFieldCount
-		predictDiskUsage += loadingUsage.DiskSize
-		predictMemUsage += loadingUsage.MemorySize
-		predictGpuMemUsage = append(predictGpuMemUsage, loadingUsage.FieldGpuMemorySize...)
-		if loadingUsage.MemorySize > maxSegmentSize {
-			maxSegmentSize = loadingUsage.MemorySize
-		}
-	}
-
-	return &ResourceUsage{
-		MemorySize:         predictMemUsage,
-		DiskSize:           predictDiskUsage,
-		MmapFieldCount:     mmapFieldCount,
-		FieldGpuMemorySize: predictGpuMemUsage,
-	}, maxSegmentSize, nil
-}
-
-// checkLoadingResource checks physical resource limits for an already-estimated loading usage.
-// Callers that race with load resource commits must hold loader.mut.
-func (loader *segmentLoader) checkLoadingResource(
-	ctx context.Context,
-	logger *mlog.Logger,
-	loadingUsage *ResourceUsage,
-	maxSegmentSize uint64,
-	totalMem uint64,
-	memUsage uint64,
-	localDiskUsage int64,
-) error {
-	memUsage += loader.committedResource.MemorySize
-	if memUsage == 0 || totalMem == 0 {
-		return merr.WrapErrServiceInternalMsg("get memory failed when checkLoadingResource")
-	}
-
-	diskUsage := uint64(localDiskUsage) + loader.committedResource.DiskSize
-	predictMemUsage := memUsage + loadingUsage.MemorySize
-	predictDiskUsage := diskUsage + loadingUsage.DiskSize
-
-	logger.Debug(ctx, "predict memory and disk usage while loading (in MiB)",
-		mlog.Float64("maxSegmentSize(MB)", logutil.ToMB(float64(maxSegmentSize))),
-		mlog.Float64("committedMemSize(MB)", logutil.ToMB(float64(loader.committedResource.MemorySize))),
-		mlog.Float64("memLimit(MB)", logutil.ToMB(float64(totalMem))),
-		mlog.Float64("memUsage(MB)", logutil.ToMB(float64(memUsage))),
-		mlog.Float64("committedDiskSize(MB)", logutil.ToMB(float64(loader.committedResource.DiskSize))),
-		mlog.Float64("diskUsage(MB)", logutil.ToMB(float64(diskUsage))),
-		mlog.Float64("predictMemUsage(MB)", logutil.ToMB(float64(predictMemUsage))),
-		mlog.Float64("predictDiskUsage(MB)", logutil.ToMB(float64(predictDiskUsage))),
-		mlog.Int("mmapFieldCount", loadingUsage.MmapFieldCount),
-	)
-
-	if !paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.GetAsBool() {
-		// fallback to original segment loading logic
-		if predictMemUsage > uint64(float64(totalMem)*paramtable.Get().QueryNodeCfg.OverloadedMemoryThresholdPercentage.GetAsFloat()) {
-			mlog.Warn(context.TODO(), "load segment failed, OOM if load",
-				mlog.String("resourceType", "Memory"),
-				mlog.Float64("maxSegmentSizeMB", logutil.ToMB(float64(maxSegmentSize))),
-				mlog.Float64("memUsageMB", logutil.ToMB(float64(memUsage))),
-				mlog.Float64("predictMemUsageMB", logutil.ToMB(float64(predictMemUsage))),
-				mlog.Float64("totalMemMB", logutil.ToMB(float64(totalMem))),
-				mlog.Float64("thresholdFactor", paramtable.Get().QueryNodeCfg.OverloadedMemoryThresholdPercentage.GetAsFloat()),
-			)
-			return merr.WrapErrSegmentRequestResourceFailed("Memory")
-		}
-
-		if predictDiskUsage > uint64(float64(paramtable.Get().QueryNodeCfg.DiskCapacityLimit.GetAsInt64())*paramtable.Get().QueryNodeCfg.MaxDiskUsagePercentage.GetAsFloat()) {
-			mlog.Warn(context.TODO(), "load segment failed, disk space is not enough",
-				mlog.String("resourceType", "Disk"),
-				mlog.Float64("diskUsageMB", logutil.ToMB(float64(diskUsage))),
-				mlog.Float64("predictDiskUsageMB", logutil.ToMB(float64(predictDiskUsage))),
-				mlog.Float64("totalDiskMB", logutil.ToMB(float64(uint64(paramtable.Get().QueryNodeCfg.DiskCapacityLimit.GetAsInt64())))),
-				mlog.Float64("thresholdFactor", paramtable.Get().QueryNodeCfg.MaxDiskUsagePercentage.GetAsFloat()),
-			)
-			return merr.WrapErrSegmentRequestResourceFailed("Disk")
-		}
-	}
-
-	return checkSegmentGpuMemSize(loadingUsage.FieldGpuMemorySize, float32(paramtable.Get().GpuConfig.OverloadedMemoryThresholdPercentage.GetAsFloat()))
-}
-
 // this function is used to estimate the logical resource usage of a segment, which should only be used when tiered eviction is enabled
 // the result is the final resource usage of the segment inevictable part plus the final usage of evictable part with cache ratio applied
 // TODO: the inevictable part is not correct, since we cannot know the final resource usage of interim index and default-value column before loading,
@@ -1519,46 +1252,11 @@ func estimateLogicalResourceUsageOfSegment(schema *schemapb.CollectionSchema, lo
 	}, nil
 }
 
-// estimateLoadingResourceUsageOfSegment estimates the resource usage of the segment when loading,
-// it will return two different results, depending on the value of tiered eviction parameter:
-//   - when tiered eviction is enabled, the result is the max resource usage of the segment that cannot be managed by caching layer,
-//     which should be a subset of the segment inevictable part
-//   - when tiered eviction is disabled, the result is the max resource usage of both the segment evictable and inevictable part
-func estimateLoadingResourceUsageOfSegment(schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, multiplyFactor resourceEstimateFactor) (usage *ResourceUsage, err error) {
-	options := loadresource.DefaultSegmentLoadingEstimateOptions()
-	options.DeltaDataExpansionFactor = multiplyFactor.deltaDataExpansionFactor
-	options.JSONKeyStatsExpansionFactor = multiplyFactor.jsonKeyStatsExpansionFactor
-	options.TextIndexExpansionFactor = multiplyFactor.textIndexExpansionFactor
-	options.TieredEvictionEnabled = multiplyFactor.TieredEvictionEnabled
-	options.EnableInterimSegmentIndex = multiplyFactor.EnableInterminSegmentIndex
-	options.TempSegmentIndexFactor = multiplyFactor.tempSegmentIndexFactor
-	options.ExternalRawDataFactor = multiplyFactor.externalRawDataFactor
-
-	estimate, err := loadresource.EstimateSegmentLoadingResource(context.Background(), schema, loadInfo, options, func(fn func() error) error {
-		_, err := GetDynamicPool().Submit(func() (any, error) {
-			return nil, fn()
-		}).Await()
-		return err
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	return &ResourceUsage{
-		MemorySize:         estimate.MemoryBytes,
-		DiskSize:           estimate.DiskBytes,
-		MmapFieldCount:     estimate.MmapFieldCount,
-		FieldGpuMemorySize: estimate.FieldGPUMemoryBytes,
-	}, nil
-}
-
 // prepareIndexLoadParams injects QueryNode-local index load parameters into each
 // index's IndexParams in place. These params (e.g. DISKANN num_load_thread) are
 // derived from local QueryNode resources/config and are never persisted in the
 // index metadata, so they must be re-injected on every load path before the load
-// info reaches segcore. Both full-load (Load) and Reopen call this; skipping it
-// on Reopen was the root cause of issue #51249 (segcore asserts
-// "param num_load_thread is empty" while loading a DISKANN index).
+// info reaches segcore, including QueryView read-state preparation (#51249).
 func prepareIndexLoadParams(indexInfos []*querypb.FieldIndexInfo) error {
 	for _, indexInfo := range indexInfos {
 		if indexInfo == nil {
@@ -1628,11 +1326,11 @@ func gpuIndexRequiresGpu(indexParams []*commonpb.KeyValuePair) bool {
 }
 
 func checkSegmentGpuMemSize(fieldGpuMemSizeList []uint64, OverloadedMemoryThresholdPercentage float32) error {
+	if len(fieldGpuMemSizeList) == 0 {
+		return nil
+	}
 	gpuInfos, err := hardware.GetAllGPUMemoryInfo()
 	if err != nil {
-		if len(fieldGpuMemSizeList) == 0 {
-			return nil
-		}
 		return err
 	}
 	var usedGpuMem []uint64
@@ -1664,4 +1362,192 @@ func checkSegmentGpuMemSize(fieldGpuMemSizeList []uint64, OverloadedMemoryThresh
 		currentGpuMem[minId] = minGpuMem
 	}
 	return nil
+}
+
+// TODO: Estimate GPU use from the plan's captured schema and changed indexes;
+// retained indexes can still be charged when a plan loads other indexes.
+// estimatePlanGPUResources preserves the existing Go GPU feasibility check.
+// It does not reserve devices or infer a placement for native execution.
+func estimatePlanGPUResources(ctx context.Context, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, hasIndexLoads bool) ([]uint64, error) {
+	if !hasIndexLoads {
+		return nil, nil
+	}
+	var helper *typeutil.SchemaHelper
+	var sizes []uint64
+	for _, index := range info.GetIndexInfos() {
+		if len(index.GetIndexFilePaths()) == 0 || !gpuIndexRequiresGpu(index.GetIndexParams()) {
+			continue
+		}
+		if helper == nil {
+			var err error
+			helper, err = typeutil.CreateSchemaHelper(schema)
+			if err != nil {
+				return nil, err
+			}
+		}
+		field, err := helper.GetFieldFromID(index.GetFieldID())
+		if err != nil {
+			continue
+		} // Dropped fields are not loaded.
+		usage, err := loadresource.EstimateIndexLoadResource(ctx, field, index)
+		if err != nil {
+			return nil, err
+		}
+		sizes = append(sizes, usage.MaxMemoryBytes)
+	}
+	return sizes, nil
+}
+
+type pkLoadMode int
+
+const (
+	reusePK pkLoadMode = iota
+	skipPK
+	lazyPK
+	eagerPK
+)
+
+// Capture the lazy switch once so admission and the PK worker agree.
+func newBasePKMode(schema *schemapb.CollectionSchema) pkLoadMode {
+	if typeutil.NewStorageColumnResolver(schema).IsMilvusTable() && HasExternalPrimaryKey(schema) {
+		return eagerPK
+	}
+	params := paramtable.Get()
+	if typeutil.IsExternalCollection(schema) || !params.CommonCfg.BloomFilterEnabled.GetAsBool() {
+		return skipPK
+	}
+	if params.QueryNodeCfg.TieredLazyBloomFilterEnabled.GetAsBool() {
+		return lazyPK
+	}
+	return eagerPK
+}
+
+// eagerBloomPeak includes both the downloaded and decoded PK stats.
+func eagerBloomPeak(ctx context.Context, info *querypb.SegmentLoadInfo, pkID int64) (uint64, error) {
+	resolver := packed.NewStatsResolverFromLoadInfo(info).WithLoadManifest(ctx)
+	size, err := resolver.BloomFilterMemorySize(ctx, pkID)
+	if err != nil {
+		return 0, err
+	}
+	if size > 0 || info.GetManifestPath() == "" {
+		return uint64(max(size, 0)) * 2, nil
+	}
+	// The same resolver reuses the pinned or already decoded manifest.
+	paths, err := resolver.BloomFilterPaths(ctx, pkID)
+	if err != nil || len(paths) == 0 {
+		return 0, err
+	}
+	if aggregate := info.GetStats().GetStatsBinlogSize(); aggregate > 0 {
+		return uint64(aggregate) * 2, nil
+	}
+	// At the default 0.1% false-positive rate a Bloom filter needs about
+	// 14.4 bits/key. Allow 4 bytes/key per copy for blocking and encoding.
+	const peakBytesPerRow = 2 * 4
+	rows := uint64(max(info.GetNumOfRows(), 1))
+	if rows > math.MaxUint64/peakBytesPerRow {
+		return math.MaxUint64, nil
+	}
+	return rows * peakBytesPerRow, nil
+}
+
+// admitNativePlan admits the native plan and companion work as a single peak.
+func (loader *segmentLoader) admitNativePlan(ctx context.Context, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, plan *segcore.SegmentLoadPlan, pk pkLoadMode, watermark uint64) (LoadResourceReservation, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	gpu, err := estimatePlanGPUResources(ctx, schema, info, plan.HasIndexLoads)
+	if err != nil {
+		return nil, err
+	}
+	var extra uint64
+	if pk == reusePK {
+		extra = loadresource.EstimateDeltaLoadingBytesSince(schema, info, plan.DeltaDataExpansionFactor, watermark)
+	} else {
+		var pkPeak *uint64
+		if pk == eagerPK {
+			peak, err := eagerBloomPeak(ctx, info, GetPkField(schema).GetFieldID())
+			if err != nil {
+				return nil, err
+			}
+			pkPeak = &peak
+		}
+		extra = loadresource.EstimateAncillaryLoadingResource(schema, info, pkPeak, plan.DeltaDataExpansionFactor).MemoryBytes
+	}
+	fixed := addLoadResources(
+		LoadResource{MemorySize: plan.NativeLoading.MemoryBytes, DiskSize: plan.NativeLoading.DiskBytes},
+		LoadResource{MemorySize: extra},
+	)
+	if fixed.IsZero() && plan.SharedOverhead.IsZero() && plan.AddedUsage.IsZero() && len(gpu) == 0 {
+		return nil, ctx.Err()
+	}
+	usage := &ResourceUsage{
+		MemorySize:         fixed.MemorySize,
+		DiskSize:           fixed.DiskSize,
+		MmapFieldCount:     plan.NativeLoading.MmapFieldCount,
+		FieldGpuMemorySize: gpu,
+		SharedOverhead:     plan.SharedOverhead,
+	}
+	start := time.Now()
+	admission, err := loader.pacer.Admit(ctx, loader.duf, info.GetSegmentID(), usage)
+	elapsed := time.Since(start)
+	segmentReserve.Observe(elapsed, stage.Outcome(err))
+	timing := PhysicalLoadTimingFromContext(ctx)
+	if timing != nil {
+		timing.ReserveResource = elapsed
+	}
+	if err != nil {
+		return nil, err
+	}
+	admission.timing = timing
+	return admission, nil
+}
+
+// PrepareReadState admits historical deletes with the private plan. Only a
+// new L0 base needs a PK candidate here, since it skips the sealed data load.
+func (loader *segmentLoader) PrepareReadState(ctx context.Context, segment *LocalSegment, reuse ReadState, info *querypb.SegmentLoadInfo, collection *Collection, loadPK func(lazy bool) error) (ReadState, error) {
+	var reservation LoadResourceReservation
+	defer func() {
+		if reservation != nil {
+			reservation.Release()
+		}
+	}()
+	return segment.prepareReadState(ctx, reuse, info, collection, func(native segcore.CSegment, prepared *querypb.SegmentLoadInfo) error {
+		plan, err := segcore.PrepareReadStateLoadPlan(ctx, native, &segcore.ReopenRequest{LoadInfo: prepared, Collection: collection.GetCCollection(), LoadFields: collection.loadFields.Collect(), FieldHints: collection.fieldHints})
+		if err != nil {
+			return err
+		}
+		defer plan.Close()
+		pk := reusePK
+		if loadPK != nil {
+			pk = newBasePKMode(collection.Schema())
+		}
+		// Reuse one watermark for admission, allocation and explicit downloads.
+		watermark := deltaWatermark(segment, prepared)
+		// Ordinary manifests read all paths even when explicit stats are present.
+		// Only real-PK Milvus tables prefer explicit files over their manifest.
+		explicitWatermark := watermark
+		if len(prepared.GetChildManifestPaths()) > 0 {
+			// Child manifests carry paths without sizes. Preserve the previous
+			// allowance for mixed overlays until their costs can be separated.
+			explicitWatermark = 0
+		} else if watermark != 0 && prepared.GetManifestPath() != "" {
+			metadata := segment.sealedMetadata
+			if metadata == nil || !metadata.delta.milvusTableRealPK {
+				explicitWatermark = 0
+			}
+		}
+		reservation, err = loader.admitNativePlan(ctx, collection.Schema(), prepared, plan, pk, explicitWatermark)
+		if err != nil {
+			return err
+		}
+		if loadPK != nil {
+			if err := loadPK(pk == lazyPK); err != nil {
+				return err
+			}
+		}
+		if err := loader.loadDeltalogs(ctx, segment, prepared, watermark); err != nil {
+			return err
+		}
+		return plan.Execute(ctx)
+	})
 }
