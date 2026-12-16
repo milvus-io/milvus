@@ -2031,3 +2031,32 @@ func TestQuotaCenterWatchQuotaAndLimitInitializesDiskQuotaScopes(t *testing.T) {
 		assert.Equal(t, want[scope], testutil.ToFloat64(metrics.DiskQuota.WithLabelValues(nodeID, scope)), scope)
 	}
 }
+
+func TestQuotaCenterWatchQueryNodeMemoryAvgHighWaterLevel(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	lowKey := params.QuotaConfig.QueryNodeMemoryAvgLowWaterLevel.Key
+	highKey := params.QuotaConfig.QueryNodeMemoryAvgHighWaterLevel.Key
+	defer params.Reset(lowKey)
+	defer params.Reset(highKey)
+
+	quotaCenter := &QuotaCenter{}
+	quotaCenter.watchQuotaAndLimit()
+	assert.Equal(t, 0.95, testutil.ToFloat64(metrics.QueryNodeMemoryAvgHighWaterLevel))
+
+	steps := []struct {
+		name     string
+		key      string
+		value    string
+		expected float64
+	}{
+		// 0.75 is below the default avg low (0.85), so it falls back to 0.95.
+		{"high below default low", highKey, "0.75", 0.95},
+		{"low lowered", lowKey, "0.7", 0.75},
+		{"high raised", highKey, "0.8", 0.8},
+	}
+	for _, step := range steps {
+		params.Save(step.key, step.value)
+		assert.Equal(t, step.expected, testutil.ToFloat64(metrics.QueryNodeMemoryAvgHighWaterLevel), step.name)
+	}
+}
