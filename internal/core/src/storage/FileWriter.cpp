@@ -31,6 +31,7 @@
 
 #include "common/FastMem.h"
 #include "folly/ScopeGuard.h"
+#include "folly/coro/Error.h"
 #include "folly/coro/Sleep.h"
 #include "folly/coro/WithCancellation.h"
 #include "storage/AsyncFileIO.h"
@@ -242,7 +243,7 @@ io::WriteRateLimiter::AcquireAsync(
         co_await folly::coro::co_current_cancellation_token);
     while (true) {
         if (token.isCancellationRequested()) {
-            throw folly::OperationCancelled{};
+            co_yield folly::coro::co_stopped_may_throw;
         }
         if (bytes == 0) {
             co_return 0;
@@ -666,9 +667,14 @@ PositionedFileWriter::WriteAtAsync(size_t file_offset,
                                    folly::CancellationToken token) {
     token = folly::cancellation_token_merge(
         token, co_await folly::coro::co_current_cancellation_token);
+    const auto report_cancelled = [this] {
+        ThrowInfo(ErrorCode::FollyCancel,
+                  "Positioned write to file '{}' cancelled",
+                  filename_);
+    };
     try {
         if (token.isCancellationRequested()) {
-            throw folly::OperationCancelled{};
+            report_cancelled();
         }
         ValidateWrite(file_offset, data, size);
         if (size == 0) {
@@ -688,7 +694,7 @@ PositionedFileWriter::WriteAtAsync(size_t file_offset,
                 remaining, wait_state, alignment, priority_, token);
             while (allowed != 0) {
                 if (token.isCancellationRequested()) {
-                    throw folly::OperationCancelled{};
+                    report_cancelled();
                 }
                 // CQE results are signed ints; bounded aligned chunks also
                 // avoid the kernel's per-write length truncation.
@@ -711,7 +717,7 @@ PositionedFileWriter::WriteAtAsync(size_t file_offset,
                     continue;
                 }
                 if (result == -ECANCELED && token.isCancellationRequested()) {
-                    throw folly::OperationCancelled{};
+                    report_cancelled();
                 }
                 if (result <= 0 || static_cast<size_t>(result) > bytes) {
                     const auto error = result < 0 ? -result : EIO;
@@ -722,7 +728,7 @@ PositionedFileWriter::WriteAtAsync(size_t file_offset,
                 }
                 // Preserve a real I/O failure even when cancellation races it.
                 if (token.isCancellationRequested()) {
-                    throw folly::OperationCancelled{};
+                    report_cancelled();
                 }
                 current += result;
                 file_offset += result;
@@ -731,9 +737,7 @@ PositionedFileWriter::WriteAtAsync(size_t file_offset,
             }
         }
     } catch (const folly::OperationCancelled&) {
-        ThrowInfo(ErrorCode::FollyCancel,
-                  "Positioned write to file '{}' cancelled",
-                  filename_);
+        report_cancelled();
     }
 }
 
