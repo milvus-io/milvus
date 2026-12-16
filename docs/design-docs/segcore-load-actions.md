@@ -48,7 +48,7 @@ next row. Fix any blocking finding in a separate small commit.
 
 Run one representative execution per registered action in a fresh Linux
 process. Warm the fixture before taking the baseline. Measure incremental
-private RSS plus file RSS from /proc/self/smaps_rollup during execution,
+total RSS (the Rss field) from /proc/self/smaps_rollup during execution,
 including the installed result. Compare against the memory reservation
 for the same fixture, including scratch and shared demand. Fail above twice
 the reservation. For a zero estimate, require an explicit metadata-only
