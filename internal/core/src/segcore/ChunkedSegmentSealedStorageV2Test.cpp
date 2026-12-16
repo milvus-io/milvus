@@ -6627,6 +6627,63 @@ JsonBudget(LoadHandler target, bool measure) {
             json));
 }
 
+void
+IndexBudget(LoadHandler target, bool measure) {
+    auto schema = CreateTextMatchManifestSchema(false);
+    const auto id = schema->get_field_id(FieldName("int64"));
+    const auto text = schema->get_field_id(FieldName("string1"));
+    ChunkedSegmentSealedImpl segment(
+        schema, nullptr, SegcoreConfig::default_config(), 503);
+    auto state = segment.TestGetPublishedStateSnapshot();
+    LoadDiff diff;
+    auto& index = diff.indexes_to_load[id].emplace_back();
+    index.field_id = id.get();
+    index.field_type = DataType::INT64;
+    index.schema = (*schema)[id].ToProto();
+    index.index_id = 7002;
+    index.num_rows = 3;
+    index.use_lazy_slot = true;
+    index.warmup_policy = "disable";
+    index.index_params = {{"index_type", "STL_SORT"}, {LOAD_PRIORITY, "HIGH"}};
+    auto metadata = std::make_shared<proto::indexcgo::LoadTextIndexInfo>();
+    metadata->set_fieldid(text.get());
+    metadata->set_buildid(97);
+    *metadata->mutable_schema() = (*schema)[text].ToProto();
+    diff.text_indexes_to_load.emplace(text,
+                                      PreparedTextIndexLoad{metadata, true});
+    proto::segcore::SegmentLoadInfo info;
+    info.set_num_of_rows(3);
+    Plan plan{&segment,
+              state,
+              SegmentLoadInfo(info, state->fields),
+              state->fields,
+              std::move(diff)};
+    CheckBatch(plan, target, measure);
+    const auto published = segment.TestGetPublishedStateSnapshot();
+    EXPECT_FALSE(published->runtime->indexes.Entries(id).empty());
+    EXPECT_FALSE(published->runtime->indexes.Entries(text).empty());
+}
+
+void
+LobBudget(LoadHandler target, bool measure) {
+    auto schema = std::make_shared<Schema>();
+    schema->set_primary_field_id(schema->AddDebugField("pk", DataType::INT64));
+    auto text = schema->AddDebugField("body", DataType::TEXT);
+    ChunkedSegmentSealedImpl segment(
+        schema, nullptr, SegcoreConfig::default_config(), 504);
+    auto state = segment.TestGetPublishedStateSnapshot();
+    proto::segcore::SegmentLoadInfo info;
+    info.set_manifest_path(R"({"base_path":"root/1/2/504"})");
+    Plan plan{&segment,
+              state,
+              SegmentLoadInfo(info, state->fields),
+              state->fields,
+              {}};
+    CheckBatch(plan, target, measure);
+    EXPECT_TRUE(segment.TestGetPublishedStateSnapshot()
+                    ->runtime->text_lob_paths.contains(text));
+}
+
 using ActionCase = void (*)(LoadHandler, bool);
 struct BudgetCase {
     const char* name;
@@ -6635,6 +6692,9 @@ struct BudgetCase {
 };
 
 constexpr BudgetCase cases[]{
+    {"LazyIndex", PrepareIndexes, IndexBudget},
+    {"LazyText", PrepareTextIndexes, IndexBudget},
+    {"TextLobPaths", PrepareTextLobPaths, LobBudget},
     {"JsonStats", PrepareJsonStats, JsonBudget},
     {"FieldData", PrepareFieldData, LegacyBudget},
     {"StructOffsets", PrepareStructOffsets, LegacyBudget},
