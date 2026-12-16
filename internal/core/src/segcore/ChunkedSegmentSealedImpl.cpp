@@ -9988,14 +9988,6 @@ ChunkedSegmentSealedImpl::StageLoadDiff(
         }
     }
 
-    milvus::monitor::SegmentLoadTiming::SwitchTo(
-        timing, milvus::monitor::SegmentLoadPhase::TextLob);
-    CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::ApplyLoadDiff()");
-    if (segment_load_info.HasManifestPath()) {
-        InitTextLobPaths(
-            segment_load_info.GetManifestPath(), schema_snapshot, committer);
-    }
-
     // Migrated batches run here in registration order. Expand this range
     // as adjacent phases move out of StageLoadDiff.
     LoadExecutionContext ctx{*this, op_ctx, segment_load_info, diff,

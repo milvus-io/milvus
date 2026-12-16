@@ -529,6 +529,7 @@ LoadDiffResourceEstimate
 EstimatePreparedResourcePlan(const PreparedResourcePlan& plan,
                              const RuntimeLimits& limits) {
     ResourceLedger ledger;
+    ledger.AddPinnedResident({plan.lob_path_bytes, 0});
     ledger.AddPrivateOverhead({plan.json_scratch, 0});
     ledger.AddNonEvictable({plan.json_scratch, 0});
     const EstimateOp estimate{plan, limits, ledger};
