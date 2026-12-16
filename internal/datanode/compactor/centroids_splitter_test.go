@@ -1,5 +1,6 @@
 // Copyright (c) KIOXIA Corporation. All rights reserved.
 // Licensed under the MIT license.
+
 package compactor
 
 import (

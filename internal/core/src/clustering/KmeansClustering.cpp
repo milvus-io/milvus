@@ -529,8 +529,18 @@ KmeansClustering::Run(const milvus::proto::clustering::AnalyzeInfo& config) {
     auto metric_type =
         config.metric_type().empty() ? std::string("L2") : config.metric_type();
 
-    auto cluster_node_obj =
-        knowhere::ClusterFactory::Instance().Create<float>(KMEANS_CLUSTER);
+    // The node caps clusters at balance_ratio times the average cluster size of the whole assignment (every input
+    // segment) from its first Assign() call on, after training and after RestoreCentroids alike. A cap from the
+    // vectors assigned so far is far too low for the first calls and, with segments already sorted by cluster (the
+    // output of an earlier clustering), pushed their vectors into farther clusters.
+    size_t total_assign_rows = 0;
+    for (const auto& [segment_id, segment_rows] : config.num_rows()) {
+        total_assign_rows += segment_rows;
+    }
+    auto cluster_node_obj = knowhere::ClusterFactory::Instance().Create<float>(
+        KMEANS_CLUSTER,
+        knowhere::Json{{MAX_RATIO, balance_ratio},
+                       {TOTAL_ROWS, total_assign_rows}});
     knowhere::Cluster<knowhere::ClusterNode> cluster_node;
     if (cluster_node_obj.has_value()) {
         cluster_node = std::move(cluster_node_obj.value());

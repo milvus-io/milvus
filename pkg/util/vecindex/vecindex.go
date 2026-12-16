@@ -4,6 +4,7 @@
 // Package vecindex provides index type constants and lightweight predicate
 // functions that can be used from both pkg/ and internal/ without pulling in
 // CGO dependencies.
+
 package vecindex
 
 // IndexType is a string alias for vector index type names.
