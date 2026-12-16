@@ -407,6 +407,7 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 
 	wal.viewResourceManager = rs.VChannelManager()
 	if readSide != nil {
+		roWAL.replicaPublisher.SetQueryMVCC(param.MVCCManager.QueryMVCC())
 		readSide.stopFollowing()
 		readSide.readQueries.SetWriter(true)
 		wal.queryViewHandler = readSide.readViews
@@ -495,6 +496,7 @@ func (o *openerAdaptorImpl) startReadReplica(ctx context.Context, l walimpls.WAL
 	r := adaptImplsToROWAL(l, func() { o.walInstances.Remove(id) })
 	r.replicaOpener = o
 	r.replicaBuffer = replica.NewBuffer(cp.TimeTick)
+	r.queryMVCC = r.replicaBuffer.QueryMVCC()
 	r.readQueries = vchannel.NewReplicaQueries(r.availableCtx, l.Channel().Name, r.replicaBuffer, cp.TimeTick)
 	if recoverViews {
 		persisted, err := resource.Resource().StreamingNodeCatalog().ListQueryViews(ctx, l.Channel().Name)

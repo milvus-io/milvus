@@ -31,3 +31,18 @@ func RecordQueryWALReplica(ctx context.Context, route *types.PChannelInfoAssigne
 		*out = route
 	}
 }
+
+type previousQueryReplicaKey struct{}
+
+// WithPreviousQueryWALReplica lets a retry or hedge prefer another WAL when possible.
+func WithPreviousQueryWALReplica(ctx context.Context, replica *types.PChannelInfoAssigned) context.Context {
+	if replica == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, previousQueryReplicaKey{}, replica)
+}
+
+func PreviousQueryWALReplica(ctx context.Context) *types.PChannelInfoAssigned {
+	replica, _ := ctx.Value(previousQueryReplicaKey{}).(*types.PChannelInfoAssigned)
+	return replica
+}

@@ -4,6 +4,7 @@ package replica
 import (
 	"sync"
 
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick/mvcc"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 )
 
@@ -11,6 +12,7 @@ import (
 // Only the scanner that owns this instance may publish batches. A batch ends at
 // a confirmation and contains all effects through that confirmation.
 type Buffer struct {
+	queryMVCC *mvcc.QueryMVCCManager
 	// The last durable cross-backend link survives suffix truncation. A future
 	// writer needs its native anchor even if the query buffer is already empty.
 	switchTick                 uint64
@@ -26,12 +28,21 @@ type Buffer struct {
 
 func NewBuffer(recoveredThrough uint64) *Buffer {
 	return &Buffer{
+		queryMVCC:  mvcc.NewReplicaQueryMVCCManager(recoveredThrough),
 		floor:      recoveredThrough,
 		through:    recoveredThrough,
 		checkpoint: recoveredThrough,
 		changed:    make(chan struct{}),
 		cursors:    make(map[*RecoveryCursor]struct{}),
 	}
+}
+
+func (b *Buffer) QueryMVCC() *mvcc.QueryMVCCManager { return b.queryMVCC }
+
+func (b *Buffer) Through() uint64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.through
 }
 
 // Observe accepts an ordered batch from the scanner. The caller transfers the
@@ -46,6 +57,7 @@ func (b *Buffer) Observe(batch []message.ImmutableMessage, through uint64) {
 	for len(batch) > 0 && batch[0].TimeTick() <= b.through {
 		batch = batch[1:]
 	}
+	b.queryMVCC.ObserveReplica(batch, through)
 	b.through = through
 	b.notifyLocked()
 	b.tail = append(b.tail, batch...)

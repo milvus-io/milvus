@@ -18,6 +18,7 @@ import (
 )
 
 var (
+	_ viewquery.SegmentHandleProvider = (*roWALAdaptorImpl)(nil)
 	_ snview.QueryViewHandlerProvider = (*walAdaptorImpl)(nil)
 	_ viewquery.SegmentHandleProvider = (*walAdaptorImpl)(nil)
 )
@@ -43,17 +44,30 @@ func (w *walAdaptorImpl) queryViewTaskHandler(shardID qviews.ShardID) (*snview.S
 }
 
 func (w *walAdaptorImpl) OpenScope(ctx context.Context, scope viewquery.ReadScope) (*viewquery.OpenedReadScope, error) {
-	if !w.lifetime.Add(typeutil.LifetimeStateWorking) {
-		return nil, viewerror.NewOnShutdownError("wal is on shutdown")
+	if w.readSide != nil {
+		return w.readSide.OpenScope(ctx, scope)
 	}
 	h, err := w.queryViewTaskHandler(scope.ShardID)
 	if err != nil {
-		w.lifetime.Done()
 		return nil, err
 	}
 	available := w.availableCtx
 	if w.writerCtx != nil {
 		available = w.writerCtx
+	}
+	return w.openScope(ctx, available, scope, h)
+}
+
+func (w *roWALAdaptorImpl) OpenScope(ctx context.Context, scope viewquery.ReadScope) (*viewquery.OpenedReadScope, error) {
+	if w.readViews == nil || funcutil.ToPhysicalChannel(scope.ShardID.VChannel) != w.Channel().Name {
+		return nil, viewerror.NewViewNotFound("query view shard %s is unavailable", scope.ShardID.String())
+	}
+	return w.openScope(ctx, w.availableCtx, scope, w.readViews)
+}
+
+func (w *roWALAdaptorImpl) openScope(ctx, available context.Context, scope viewquery.ReadScope, h *snview.SNQueryViewHandler) (*viewquery.OpenedReadScope, error) {
+	if !w.lifetime.Add(typeutil.LifetimeStateWorking) {
+		return nil, viewerror.NewOnShutdownError("wal is on shutdown")
 	}
 	opened, err := whileWALAvailable(ctx, available, func(ctx context.Context) (*viewquery.OpenedReadScope, error) {
 		return h.OpenScope(ctx, scope)

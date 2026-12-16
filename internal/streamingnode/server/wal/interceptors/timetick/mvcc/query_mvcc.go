@@ -28,6 +28,7 @@ func NewQueryMVCCManager(recoveryTimeTick uint64) *QueryMVCCManager {
 // publication because Acker.Ack precedes the callback.
 type QueryMVCCManager struct {
 	mu              sync.RWMutex
+	replica         *replicaBaseline
 	frontiers       map[string]QueryVChannelMVCC
 	pending         map[string]uint64
 	pendingAll      uint64
@@ -184,7 +185,7 @@ func (cm *QueryMVCCManager) applyLocked(msg message.ImmutableMessage, insertOnly
 		return
 	}
 	current, live := cm.frontiers[channel]
-	if !live && kind != message.MessageTypeCreateCollection && kind != message.MessageTypeRestoreSnapshot {
+	if !live && cm.replica == nil && kind != message.MessageTypeCreateCollection && kind != message.MessageTypeRestoreSnapshot {
 		return
 	}
 	if (kind == message.MessageTypeCommitTxn && insertOnly) || (kind == message.MessageTypeUpsert && !messageutil.AdvancesQueryTransformMVCC(msg)) {

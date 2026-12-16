@@ -9,9 +9,11 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/adaptor/rate"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick/mvcc"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/metricsutil"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview/lb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -26,6 +28,8 @@ import (
 var _ wal.WAL = (*roWALAdaptorImpl)(nil)
 
 type roWALAdaptorImpl struct {
+	queryViewLBOnce   sync.Once
+	queryViewLB       *lb.QueryViewLB
 	readQueries       *vchannel.ReplicaQueries
 	readViews         *snview.SNQueryViewHandler
 	follower          *replicaFollower
@@ -37,6 +41,7 @@ type roWALAdaptorImpl struct {
 	writerPersistence *replica.PersistenceAdmission
 	replicaPublisher  *replica.Publisher
 	replicaBuffer     *replica.Buffer
+	queryMVCC         *mvcc.QueryMVCCManager
 	replicaScanner    *scannerAdaptorImpl
 	replicaReaderDone chan struct{}
 	*rate.WALRateLimitComponent
@@ -256,6 +261,9 @@ func (w *roWALAdaptorImpl) startFollowing() {
 		// from the catalog to truncate the buffer. Test that a first Preparing
 		// after truncation recovers both inserted rows and deletes.
 		resource.Resource().ReplicaClient().Follow(ctx, w.Channel(), func(ctx context.Context, state *streamingpb.WALReplicaState, snapshot bool) error {
+			if snapshot || state.MvccThrough != 0 {
+				w.queryMVCC.SeedReplica(state.MvccThrough, state.VchannelMvcc)
+			}
 			if cp := state.Checkpoint; cp != nil {
 				w.replicaBuffer.Truncate(cp.TimeTick)
 			}

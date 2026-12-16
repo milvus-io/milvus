@@ -48,6 +48,8 @@ type StreamingNodeAssignment struct {
 	NodeInfo StreamingNodeInfo
 	// Channels contains only primary read-write WAL assignments.
 	Channels map[string]PChannelInfo
+	// ReadOnlyChannels contains advertised readers for replica-aware queries.
+	ReadOnlyChannels map[string]PChannelInfo
 }
 
 // NewStreamingNodeInfoFromProto creates a StreamingNodeInfo from proto.

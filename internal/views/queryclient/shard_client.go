@@ -233,6 +233,7 @@ func (p *plannedShard) executionContext(ctx context.Context) context.Context {
 }
 
 type shardRetryState struct {
+	lastWAL        *types.PChannelInfoAssigned
 	attempts       int
 	lastErr        error
 	overload       error
@@ -408,10 +409,11 @@ func retainShardPlan(response *viewpb.PlannedQuery, shardID qviews.ShardID, work
 // A non-nil result on failure distinguishes an executed View from a Phase 1
 // failure. Successful streams retain their workers until Close.
 func (s *shardViewQueryClient) executeRoutingAttempt(ctx context.Context, vchannel string, params *shardExecParams, routing *routingAttempt, retry *shardRetryState) (*ShardPlan, error) {
-	primary, err := s.planShard(ctx, vchannel, params, routing, retry.attempts > 0 || len(params.retryErrors) > 0, retry.refusedReplica)
+	primary, err := s.planShard(contextutil.WithPreviousQueryWALReplica(ctx, retry.lastWAL), vchannel, params, routing, retry.attempts > 0 || len(params.retryErrors) > 0, retry.refusedReplica)
 	if err != nil {
 		return nil, err
 	}
+	retry.lastWAL = primary.plan.walReplica
 	retry.lastReplica = primary.plan.ShardID.ReplicaID
 	retry.hasAlternative = primary.hasAlternative
 	// A mirror occupies the speculative execution slot. It leaves sequential
@@ -429,7 +431,7 @@ func (s *shardViewQueryClient) executeRoutingAttempt(ctx context.Context, vchann
 					unavailable, changed := s.queryServiceClient.UnavailableQueryNodes()
 					ctx, secondary := s.breaker.begin(ctx, vchannel, routing.failedNodes, routing.failedViews, unavailable, changed)
 					metrics.QueryStageItems.WithLabelValues("proxy", "shard_query", "attempt", "attempts").Inc()
-					return s.planShard(ctx, vchannel, params, secondary, true, primary.plan.ShardID.ReplicaID)
+					return s.planShard(contextutil.WithPreviousQueryWALReplica(ctx, primary.plan.walReplica), vchannel, params, secondary, true, primary.plan.ShardID.ReplicaID)
 				},
 			}
 		}

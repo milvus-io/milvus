@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick/mvcc"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -189,4 +190,45 @@ func TestPendingSealVersionAcrossSkippedVersions(t *testing.T) {
 	check(true)
 	p.PublishView(view, viewpb.QueryViewState_QueryViewStateDown)
 	check(false)
+}
+
+func TestReplicaQueryMVCCWatchWire(t *testing.T) {
+	publisher := NewPublisher(&streamingpb.WALCheckpoint{TimeTick: 50})
+	defer publisher.Close()
+	publisher.SetMembers(&streamingpb.WALReplicaTopology{WriterReplicaId: 1, Members: []*streamingpb.WALReplicaPlacement{{WalReplicaId: 2}}}, true)
+	reader := NewBuffer(50).QueryMVCC()
+	apply := func(frame *streamingpb.WALReplicaState) {
+		raw, err := proto.Marshal(frame)
+		require.NoError(t, err)
+		var decoded streamingpb.WALReplicaState
+		require.NoError(t, proto.Unmarshal(raw, &decoded))
+		reader.SeedReplica(decoded.GetMvccThrough(), decoded.GetVchannelMvcc())
+	}
+	_, legacy, err := publisher.Subscribe(2)
+	require.NoError(t, err)
+	require.Equal(t, (*streamingpb.WALReplicaState)(nil).GetMvccThrough(), legacy.GetMvccThrough())
+	require.Equal(t, (*streamingpb.WALReplicaState)(nil).GetVchannelMvcc(), legacy.GetVchannelMvcc())
+	apply(legacy)
+	_, ok := reader.ReplicaSnapshot("v", 0)
+	require.False(t, ok)
+	writer := mvcc.NewQueryMVCCManager(60)
+	writer.ApplyRecoveryBarrier("v", 60)
+	publisher.SetQueryMVCC(writer)
+	sub, frame, err := publisher.Subscribe(2)
+	require.NoError(t, err)
+	defer sub.Close()
+	apply(frame)
+	pair, ok := reader.ReplicaSnapshot("v", 0)
+	require.True(t, ok)
+	require.EqualValues(t, 50, pair.GrowingTimetick)
+	require.EqualValues(t, 50, pair.TransformingTimetick)
+	view := &viewpb.QueryViewOfShard{Meta: &viewpb.QueryViewMeta{Vchannel: "v", ReplicaId: 2, Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{StreamingVersion: 1}}}}
+	publisher.PublishView(view, viewpb.QueryViewState_QueryViewStateUp)
+	delta, err := sub.Next(t.Context())
+	require.NoError(t, err)
+	require.Zero(t, delta.GetMvccThrough())
+	require.Empty(t, delta.GetVchannelMvcc())
+	apply(legacy)
+	_, ok = reader.ReplicaSnapshot("v", 0)
+	require.False(t, ok)
 }

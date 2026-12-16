@@ -8,6 +8,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick/mvcc"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -17,6 +18,7 @@ import (
 // active View. A slow reader retains at most its preceding snapshot, including
 // keys it may need to retire, without retaining the intervening event history.
 type Publisher struct {
+	queryMVCC      *mvcc.QueryMVCCManager
 	topology       *streamingpb.WALReplicaTopology
 	members        map[int64]bool
 	confirmed      bool
@@ -42,6 +44,13 @@ func NewPublisher(checkpoint *streamingpb.WALCheckpoint) *Publisher {
 	}
 	p.PublishCheckpoint(checkpoint)
 	return p
+}
+
+// SetQueryMVCC binds the recovered writer before subscription admission.
+func (p *Publisher) SetQueryMVCC(manager *mvcc.QueryMVCCManager) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.queryMVCC = manager
 }
 
 func (p *Publisher) notifyLocked() { close(p.changed); p.changed = make(chan struct{}) }
@@ -114,6 +123,9 @@ type Subscription struct {
 func (s *Subscription) diffLocked() *streamingpb.WALReplicaState {
 	p := s.publisher
 	change := &streamingpb.WALReplicaState{}
+	if p.queryMVCC != nil && (s.previous == nil || p.checkpoint != s.checkpoint) {
+		change.MvccThrough, change.VchannelMvcc = p.queryMVCC.SnapshotAll()
+	}
 	if p.checkpoint != s.checkpoint {
 		change.Checkpoint = p.checkpoint
 		s.checkpoint = p.checkpoint

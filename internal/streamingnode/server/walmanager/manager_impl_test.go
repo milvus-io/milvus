@@ -210,3 +210,27 @@ func TestDemotedReplicaRejectsTermlessWriterRoute(t *testing.T) {
 	_, err = m.GetAvailableWAL(channel)
 	assertErrorChannelNotExist(t, err)
 }
+
+func TestRawReadDuringForcedWriterDrain(t *testing.T) {
+	resource.InitForTest(t)
+	m := newManager(nil)
+	defer m.cancelOpening()
+	reader := &handoffTestWAL{}
+	reader.channel = types.PChannelInfo{Name: "p", WALReplicaID: 1, AccessMode: types.AccessModeRO}
+	writer := &replicaTestWriter{}
+	writer.reader = reader
+	writer.channel = types.PChannelInfo{Name: "p", WALReplicaID: 1, AccessMode: types.AccessModeRW, Term: 3}
+	m.replicas = &ReplicaControl{locals: map[string]*localReplica{"p": {instance: writer}}}
+	raw, err := m.GetAvailableRawWALByPChannel("p")
+	require.NoError(t, err)
+	require.Same(t, writer, raw)
+	writer.closed.Store(true)
+	raw, err = m.GetAvailableRawWALByPChannel("p")
+	require.NoError(t, err)
+	require.Same(t, reader, raw)
+	_, err = m.GetAvailableWAL(writer.channel)
+	assertErrorChannelNotExist(t, err)
+	reader.closed.Store(true)
+	_, err = m.GetAvailableRawWALByPChannel("p")
+	assertErrorChannelNotExist(t, err)
+}

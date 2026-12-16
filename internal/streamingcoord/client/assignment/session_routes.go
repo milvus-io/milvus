@@ -16,8 +16,9 @@ func sessionAssignments(state resolver.VersionedState, highestTerm map[string]in
 	writers := make(discoverer.WALWriters)
 	for id, s := range state.Sessions() {
 		node := types.StreamingNodeAssignment{
-			NodeInfo: types.StreamingNodeInfo{ServerID: id, Address: s.Address},
-			Channels: make(map[string]types.PChannelInfo),
+			NodeInfo:         types.StreamingNodeInfo{ServerID: id, Address: s.Address},
+			Channels:         make(map[string]types.PChannelInfo),
+			ReadOnlyChannels: discoverer.ReadOnlyChannels(s),
 		}
 		result.Assignments[id] = node
 		writers.Observe(s)
@@ -32,7 +33,9 @@ func sessionAssignments(state resolver.VersionedState, highestTerm map[string]in
 			continue
 		}
 		route := w.Assignment()
-		result.Assignments[route.Node.ServerID].Channels[name] = route.Channel
+		node := result.Assignments[route.Node.ServerID]
+		node.Channels[name] = route.Channel
+		delete(node.ReadOnlyChannels, name)
 	}
 	return result
 }

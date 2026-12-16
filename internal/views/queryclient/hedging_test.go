@@ -16,13 +16,16 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -387,4 +390,53 @@ func TestBatchReducerFailureRollsBack(t *testing.T) {
 	require.ErrorIs(t, err, merr.ErrServiceInternal)
 	require.Equal(t, 1, patch.Times())
 	require.Empty(t, collector.results)
+}
+
+func TestQueryWALReplicaRetryAndHedge(t *testing.T) {
+	for _, scenario := range []string{"hedge", "replan"} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var calls atomic.Int64
+				planner := &legacyPlanClient{getQueryPlan: func(ctx context.Context, vc string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+					id := calls.Add(1)
+					assert.Equal(t, commonpb.ConsistencyLevel_Bounded, req.GetConsistencyLevel())
+					if id == 1 {
+						assert.Nil(t, contextutil.PreviousQueryWALReplica(ctx))
+					} else {
+						previous := contextutil.PreviousQueryWALReplica(ctx)
+						if assert.NotNil(t, previous) {
+							assert.EqualValues(t, 11, previous.Channel.WALReplicaID)
+						}
+					}
+					contextutil.RecordQueryWALReplica(ctx, &types.PChannelInfoAssigned{Node: types.StreamingNodeInfo{ServerID: id}, Channel: types.PChannelInfo{Name: "p", AccessMode: types.AccessModeRO, WALReplicaID: id + 10}})
+					plan := legacyQueryPlanWithoutWorkNodes(qviews.ShardID{VChannel: vc, ReplicaID: id})
+					plan.WorkNodes = []*viewpb.QueryPlanWorkNode{{Node: &viewpb.QueryPlanWorkNode_StreamingNode{StreamingNode: &viewpb.StreamingWorkNode{Pchannel: "p"}}}}
+					return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}, HasAlternativeReplica: true}, nil
+				}}
+				svc := &legacyServiceClient{queryOnView: func(ctx context.Context, _ qviews.WorkNode, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
+					id := req.ShardId.ReplicaId
+					source := contextutil.QueryWALReplica(ctx)
+					if assert.NotNil(t, source) {
+						assert.Equal(t, id+10, source.Channel.WALReplicaID)
+					}
+					if id == 1 {
+						if scenario == "hedge" {
+							<-ctx.Done()
+							return nil, ctx.Err()
+						}
+						return nil, viewerror.NewViewInvalidated("WAL replica replaced")
+					}
+					return &viewpb.QueryOnViewResponse{LegacyResults: newTestQueryChunk([]int64{id})}, nil
+				}}
+				client := newLegacyClient(ViewQueryClientConfig{HedgingConfig: testHedging}, planner, svc, nil).shardClient
+				defer client.Close()
+				plan, err := client.Query(t.Context(), &ShardQueryRequest{VChannel: "p_1v0", Req: &internalpb.RetrieveRequest{ConsistencyLevel: commonpb.ConsistencyLevel_Bounded}, Reducer: newLegacyQueryCollector()})
+				require.NoError(t, err)
+				require.EqualValues(t, 2, calls.Load())
+				require.EqualValues(t, 12, plan.walReplica.Channel.WALReplicaID)
+				require.Empty(t, client.breaker.nodes)
+				require.Empty(t, client.breaker.views)
+			})
+		})
+	}
 }
