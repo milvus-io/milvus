@@ -524,10 +524,10 @@ TEST_F(SegmentResourceEstimatorTest, BatchFailureDoesNotPublishPartialState) {
         void
         Execute(LoadExecutionContext& ctx) const override {
             ++calls;
-            ctx.committer.Commit([](RuntimeResourceState& runtime,
-                                    PublishedSegmentState&) {
-                runtime.row_count = 42;
-            });
+            ctx.committer.Commit(
+                [](RuntimeResourceState& runtime, PublishedSegmentState&) {
+                    runtime.row_count = 42;
+                });
             if (cancel) {
                 cancel->requestCancellation();
             } else if (calls == 2) {
@@ -552,9 +552,12 @@ TEST_F(SegmentResourceEstimatorTest, BatchFailureDoesNotPublishPartialState) {
         actions.push_back(
             std::make_unique<Probe>(calls, cancel ? &source : nullptr));
         actions.push_back(std::make_unique<Probe>(calls, nullptr));
-        ChunkedSegmentSealedImpl::PreparedLoadPlan plan{
-            &segment, before, *before->load_info, before->fields, {},
-            std::move(actions)};
+        ChunkedSegmentSealedImpl::PreparedLoadPlan plan{&segment,
+                                                        before,
+                                                        *before->load_info,
+                                                        before->fields,
+                                                        {},
+                                                        std::move(actions)};
         EXPECT_ANY_THROW(segment.ExecuteLoadPlan(&ctx, plan));
         EXPECT_EQ(calls, cancel ? 1 : 2);
         EXPECT_EQ(segment.TestGetPublishedStateSnapshot(), before);
@@ -581,7 +584,8 @@ TEST_F(SegmentResourceEstimatorTest, AddedAndReplacedInputsAreSeparateBatches) {
     EXPECT_EQ(fields.size(), 2);
 }
 
-TEST_F(SegmentResourceEstimatorTest, ExternalFallbackCountsOnlyPhysicalMappings) {
+TEST_F(SegmentResourceEstimatorTest,
+       ExternalFallbackCountsOnlyPhysicalMappings) {
     auto schema = std::make_shared<Schema>();
     schema->set_external_source("s3://bucket/data");
     schema->set_external_spec(R"({"format":"parquet"})");
@@ -635,7 +639,8 @@ TEST_F(SegmentResourceEstimatorTest, JsonBatchWidthBoundsScratch) {
     auto& file = diff.json_stats_to_replace.at(FieldId(101));
     file->set_stats_size(0);
     SegmentLoadInfo missing(proto::segcore::SegmentLoadInfo{}, layout);
-    EXPECT_THROW(EstimateLoadDiffResources(missing, diff, layout), SegcoreError);
+    EXPECT_THROW(EstimateLoadDiffResources(missing, diff, layout),
+                 SegcoreError);
 }
 
 TEST_F(SegmentResourceEstimatorTest, JsonStatsDiffUsesCapturedMemoryMetadata) {

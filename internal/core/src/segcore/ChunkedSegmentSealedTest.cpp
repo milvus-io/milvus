@@ -2395,8 +2395,9 @@ TEST(test_chunk_segment, PlanStructOffsetsOncePerChangedParent) {
     existing.struct_element_counts["items"] = {5, 12};
     diff.text_indexes_to_create[score] = {};
     // A sibling provides offsets, but cannot supply the text values.
-    EXPECT_THROW(sealed->TestPrepareLoadActions(retained, diff, schema, existing),
-                 SegcoreError);
+    EXPECT_THROW(
+        sealed->TestPrepareLoadActions(retained, diff, schema, existing),
+        SegcoreError);
     existing.stored_fields.insert(score);
     const auto text_only =
         sealed->TestPrepareLoadActions(retained, diff, schema, existing);

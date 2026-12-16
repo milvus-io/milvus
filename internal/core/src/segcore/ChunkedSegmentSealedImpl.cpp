@@ -9890,8 +9890,13 @@ ChunkedSegmentSealedImpl::StageLoadDiff(
 
     // All payload work must come from the same actions used by admission.
     // Adding a direct loader here silently bypasses its resource estimate.
-    LoadExecutionContext ctx{*this, op_ctx, segment_load_info, diff,
-                             schema_snapshot, committer, trace_ctx};
+    LoadExecutionContext ctx{*this,
+                             op_ctx,
+                             segment_load_info,
+                             diff,
+                             schema_snapshot,
+                             committer,
+                             trace_ctx};
     const auto run = [&](const auto& action) {
         milvus::monitor::SegmentLoadTiming::SwitchTo(timing, action->phase);
         CheckCancellation(op_ctx, id_, "ExecuteLoadAction");
@@ -9905,7 +9910,8 @@ ChunkedSegmentSealedImpl::StageLoadDiff(
     // Retire obsolete inputs even in a drop-only plan. Interim builders
     // consume the surviving columns after this transaction boundary.
     milvus::monitor::SegmentLoadTiming::SwitchTo(timing, Phase::Finalize);
-    FinalizeLoadDiff(op_ctx, segment_load_info, diff, schema_snapshot, committer);
+    FinalizeLoadDiff(
+        op_ctx, segment_load_info, diff, schema_snapshot, committer);
     for (; it != actions.end(); ++it) {
         AssertInfo((*it)->phase == Phase::Finalize,
                    "staging action registered after finalization");
@@ -10015,7 +10021,6 @@ ChunkedSegmentSealedImpl::FinalizeLoadDiff(
             committer.RetireCacheIndexingLocked(runtime.indexes.Drop(key));
         }
     });
-
 }
 
 void
@@ -10313,7 +10318,8 @@ ChunkedSegmentSealedImpl::ExecuteLoadPlan(milvus::OpContext* op_ctx,
         timing.End(true);
         return false;
     }
-    ApplyLoadDiff(op_ctx, plan.load_info, plan.diff, plan.fields, plan.actions, &timing);
+    ApplyLoadDiff(
+        op_ctx, plan.load_info, plan.diff, plan.fields, plan.actions, &timing);
     return true;
 }
 
@@ -10340,8 +10346,13 @@ ChunkedSegmentSealedImpl::ApplyLoadDiff(
     NormalizePublishedState(*staged);
     StagedStateCommitter committer(
         *this, next_runtime.get(), staged.get(), diff.pk_index_warmup);
-    StageLoadDiff(
-        op_ctx, segment_load_info, diff, schema_snapshot, committer, actions, timing);
+    StageLoadDiff(op_ctx,
+                  segment_load_info,
+                  diff,
+                  schema_snapshot,
+                  committer,
+                  actions,
+                  timing);
     milvus::monitor::SegmentLoadTiming::SwitchTo(
         timing, milvus::monitor::SegmentLoadPhase::Publish);
     segment_load_info.CompactRuntimeInfoForManifest();

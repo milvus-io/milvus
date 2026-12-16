@@ -82,8 +82,8 @@ EstimateSelectedLoadActions(const SegmentLoadInfo& target,
         return {};
     }
 
-    const auto plan =
-        load_resource::BuildPreparedResourcePlan(target, diff, fields, options, actions);
+    const auto plan = load_resource::BuildPreparedResourcePlan(
+        target, diff, fields, options, actions);
     return load_resource::EstimatePreparedResourcePlan(
         plan, load_resource::GetRuntimeLimits(plan.storage_version));
 }
