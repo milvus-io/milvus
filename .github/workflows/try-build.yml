@@ -104,7 +104,9 @@ jobs:
             # milvus C++ needs OpenMP (milvus-common), OpenBLAS, ninja, ccache, pkg-config.
             # llvm@17 is required for the macOS runner-native dispatch: setenv.sh's
             # Darwin auto-detect needs an installed Homebrew LLVM keg to build.
-            brew install libomp ninja openblas ccache pkg-config llvm@17
+            # go is required by make get-proto-deps (`go install protoc-gen-go`);
+            # the macos-26 image does not ship it.
+            brew install libomp ninja openblas ccache pkg-config llvm@17 go
             "$RUNNER_TEMP/conan-venv/bin/python" -m pip install conan==2.33.0 "cmake<4"
           fi
           echo "$RUNNER_TEMP/conan-venv/bin" >> "$GITHUB_PATH"
@@ -174,6 +176,10 @@ jobs:
               wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
               chmod +x /tmp/llvm.sh
               sudo /tmp/llvm.sh "$COMPILER_VERSION"
+              # llvm.sh installs clang/lld/etc but NOT the version-matched OpenMP
+              # runtime. Without it milvus-common's find_package(OpenMP) fails
+              # with "Could NOT find OpenMP_C (missing: OpenMP_C_FLAGS ...)".
+              sudo apt-get install -y "libomp-$COMPILER_VERSION-dev"
               CC="/usr/bin/clang-$COMPILER_VERSION"
               CXX="/usr/bin/clang++-$COMPILER_VERSION"
               ln -sf "$CC"  "$BIN_DIR/clang"
