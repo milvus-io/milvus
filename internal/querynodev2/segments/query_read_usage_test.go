@@ -85,7 +85,7 @@ func TestCollectSealedPredicateReadUsage(t *testing.T) {
 	}
 	prepare := func(manifest *packed.LoadManifest, reuse ReadState, info *querypb.SegmentLoadInfo) ReadState {
 		t.Helper()
-		read, err := physical.PrepareReadState(packed.WithLoadManifest(t.Context(), manifest), reuse, info, collection)
+		read, err := prepareReadStateForTest(packed.WithLoadManifest(t.Context(), manifest), physical, reuse, info, collection)
 		require.NoError(t, err)
 		t.Cleanup(read.ReleaseReadState)
 		return read

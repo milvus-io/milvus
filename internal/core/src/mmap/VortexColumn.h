@@ -65,6 +65,11 @@ class VortexColumn final : public ChunkStorage {
 
     ~VortexColumn() override;
 
+    const VortexColumnGroup&
+    column_group() const {
+        return *column_group_;
+    }
+
     void
     ManualEvictCache() const override;
 

@@ -218,7 +218,7 @@ build manifest load tasks and projected-column specs
 ```
 
 The outer preparation call still waits for the batch before dispatching its
-translator-construction tasks. `PrepareManifestLoadTasks` is shared by the
+translator-construction tasks. `StageManifestLoadTasks` is shared by the
 regular and external-collection batch paths. It fetches size estimates once per
 column group from a prepared reader, avoiding an additional synchronous reader
 open solely for estimates. The translator retains the mode selected during

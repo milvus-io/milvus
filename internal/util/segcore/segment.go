@@ -21,11 +21,13 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/cgo"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
+	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -97,16 +99,20 @@ func CreateCSegmentWithContext(ctx context.Context, req *CreateCSegmentRequest) 
 				defer manifest.Close()
 			}
 		}
+		schema := req.Collection.Schema()
 		convertTimer := segmentConvert.Begin()
-		segLoadInfo, err := convertToSegcoreSegmentLoadInfo(req.LoadInfo, manifest, packed.ManifestReadCreate)
+		segLoadInfo, err := convertToSegcoreSegmentLoadInfo(req.LoadInfo, schema, manifest, packed.ManifestReadCreate)
 		convertTimer.End(err)
 		if err != nil {
 			return nil, merr.Wrap(err, "failed to convert segment load info")
 		}
 		segLoadInfo.FieldHints = req.FieldHints
+		if req.SegmentType == SegmentTypeSealed {
+			setEstimateColumnGroups(segLoadInfo, schema, req.LoadInfo)
+		}
 		var manifestSizesComplete bool
 		if growingManifest {
-			segLoadInfo.FieldUncompressedSizes, manifestSizesComplete = manifest.FieldUncompressedSizes(req.Collection.Schema(), req.LoadInfo.GetNumOfRows())
+			segLoadInfo.FieldUncompressedSizes, manifestSizesComplete = manifest.FieldUncompressedSizes(schema, req.LoadInfo.GetNumOfRows())
 		}
 		marshalTimer := segmentMarshal.Begin()
 		loadInfoBlob, err := proto.Marshal(segLoadInfo)
@@ -456,8 +462,12 @@ func (s *cSegmentImpl) Reopen(ctx context.Context, req *ReopenRequest) error {
 	defer runtime.KeepAlive(traceCtx)
 	defer runtime.KeepAlive(req)
 
+	schema := req.Schema
+	if req.Collection != nil {
+		schema = req.Collection.Schema()
+	}
 	manifest := packed.LoadManifestFromContext(ctx, req.LoadInfo.GetManifestPath())
-	segLoadInfo, err := convertToSegcoreSegmentLoadInfo(req.LoadInfo, manifest, packed.ManifestReadReopen)
+	segLoadInfo, err := convertToSegcoreSegmentLoadInfo(req.LoadInfo, schema, manifest, packed.ManifestReadReopen)
 	if err != nil {
 		return merr.Wrap(err, "failed to convert reopen load info")
 	}
@@ -522,10 +532,10 @@ func (s *cSegmentImpl) SetCommitTimestamp(ts uint64) error {
 // This function is needed because segcorepb.SegmentLoadInfo is a simplified version that doesn't
 // depend on data_coord.proto and excludes fields like start_position, delta_position, and level.
 func ConvertToSegcoreSegmentLoadInfo(src *querypb.SegmentLoadInfo) (*segcorepb.SegmentLoadInfo, error) {
-	return convertToSegcoreSegmentLoadInfo(src, nil, packed.ManifestReadOther)
+	return convertToSegcoreSegmentLoadInfo(src, nil, nil, packed.ManifestReadOther)
 }
 
-func convertToSegcoreSegmentLoadInfo(src *querypb.SegmentLoadInfo, manifest *packed.LoadManifest, origin packed.ManifestReadOrigin) (*segcorepb.SegmentLoadInfo, error) {
+func convertToSegcoreSegmentLoadInfo(src *querypb.SegmentLoadInfo, schema *schemapb.CollectionSchema, manifest *packed.LoadManifest, origin packed.ManifestReadOrigin) (*segcorepb.SegmentLoadInfo, error) {
 	if src == nil {
 		return nil, nil
 	}
@@ -561,7 +571,7 @@ func convertToSegcoreSegmentLoadInfo(src *querypb.SegmentLoadInfo, manifest *pac
 		Priority:             src.GetPriority(),
 		ManifestPath:         src.GetManifestPath(),
 		UseTakeForOutput:     src.GetUseTakeForOutput(),
-		EstimatedBytesPerRow: src.GetEstimatedBytesPerRow(),
+		EstimatedBytesPerRow: loadresource.EstimateBytesPerRow(schema, src),
 		CommitTimestamp:      src.GetCommitTimestamp(),
 	}, nil
 }
@@ -616,6 +626,15 @@ func resolveStatsWithBasePaths(src *querypb.SegmentLoadInfo, manifest *packed.Lo
 	}
 
 	return textStats, jsonStats, textBasePaths, jsonBasePaths, nil
+}
+
+// Keep manifest statistics separate from the file descriptors used by LoadDiff.
+func setEstimateColumnGroups(dst *segcorepb.SegmentLoadInfo, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo) {
+	if len(info.GetBinlogPaths()) != 0 || info.GetStats().GetLoadResource() == nil {
+		return
+	}
+	groups := loadresource.ResolveSegmentEstimateFields(schema, info)
+	dst.EstimateColumnGroups = convertFieldBinlogs(groups)
 }
 
 // convertFieldBinlogs converts datapb.FieldBinlog to segcorepb.FieldBinlog.
@@ -690,6 +709,7 @@ func convertFieldIndexInfos(src []*querypb.FieldIndexInfo) []*segcorepb.FieldInd
 			CurrentIndexVersion:       fii.GetCurrentIndexVersion(),
 			CurrentScalarIndexVersion: fii.GetCurrentScalarIndexVersion(),
 			IndexStorePathVersion:     fii.GetIndexStorePathVersion(),
+			EncryptionState:           fii.GetEncryptionState(),
 		})
 	}
 	return result

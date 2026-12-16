@@ -5057,6 +5057,7 @@ type queryNodeConfig struct {
 	TakeForOutputResultCountLimit      ParamItem `refreshable:"true"`
 	ExternalCollectionSamplePerSegment ParamItem `refreshable:"true"`
 	ExternalCollectionSampleRows       ParamItem `refreshable:"true"`
+	StringJSONMemoryFactor             ParamItem `refreshable:"true"`
 	ExternalCollectionRawDataFactor    ParamItem `refreshable:"true"`
 
 	// query view recovery
@@ -6958,6 +6959,15 @@ user-task-polling:
 		Export:       false,
 	}
 	p.ExternalCollectionSampleRows.Init(base.mgr)
+
+	p.StringJSONMemoryFactor = ParamItem{
+		Key:          "queryNode.stringJSONMemoryFactor",
+		Version:      "3.1.0",
+		DefaultValue: "1",
+		Doc:          "Memory multiplier for non-mmap column groups containing String, VarChar or JSON in regular collections. Applies to QueryCoord autoscaling and QueryNode loading. Set to 2 for the legacy estimate.",
+		Export:       false,
+	}
+	p.StringJSONMemoryFactor.Init(base.mgr)
 
 	p.ExternalCollectionRawDataFactor = ParamItem{
 		Key:          "queryNode.externalCollection.rawDataFactor",

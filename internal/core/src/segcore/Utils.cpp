@@ -1430,6 +1430,20 @@ upper_bound(const ConcurrentVector<Timestamp>& timestamps,
     return first;
 }
 
+std::string
+WarmupPolicyToString(CacheWarmupPolicy policy) {
+    switch (policy) {
+        case CacheWarmupPolicy_Sync:
+            return "sync";
+        case CacheWarmupPolicy_Async:
+            return "async";
+        case CacheWarmupPolicy_Disable:
+            return "disable";
+        default:
+            return "";
+    }
+}
+
 // Get the cache warmup policy for the given content type.
 // If warmup_policy is not empty, parse it and return the corresponding policy.
 // If warmup_policy is empty, fall back to the global config.

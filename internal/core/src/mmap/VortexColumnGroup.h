@@ -144,6 +144,7 @@ class VortexColumnGroup {
     std::vector<int64_t> num_rows_until_chunk_;
     int64_t num_rows_ = 0;
     size_t num_fields_;
+    size_t file_bytes_ = 0;
 };
 
 }  // namespace milvus
