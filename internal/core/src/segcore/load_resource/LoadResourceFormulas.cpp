@@ -54,6 +54,13 @@ Nonnegative(int64_t value) {
 
 int64_t
 TextDocumentCount(const FieldMeta& field, int64_t rows) {
+    return TextDocumentCount(field, rows, rows);
+}
+
+int64_t
+TextDocumentCount(const FieldMeta& field,
+                  int64_t rows,
+                  int64_t missing_capacity_docs) {
     if (!field.uses_element_text_domain()) {
         return rows;
     }
@@ -61,7 +68,7 @@ TextDocumentCount(const FieldMeta& field, int64_t rows) {
     const auto param =
         GetStringFromRepeatedKVs(schema.type_params(), "max_capacity");
     if (!param || param->empty()) {
-        return rows;
+        return missing_capacity_docs;
     }
     std::string_view value = *param;
     if (value.starts_with('+')) {
@@ -71,7 +78,7 @@ TextDocumentCount(const FieldMeta& field, int64_t rows) {
     const auto* end = value.data() + value.size();
     const auto [ptr, ec] = std::from_chars(value.data(), end, capacity);
     if (ec != std::errc{} || ptr != end || capacity <= 0) {
-        return rows;
+        return missing_capacity_docs;
     }
     return rows > std::numeric_limits<int64_t>::max() / capacity
                ? std::numeric_limits<int64_t>::max()

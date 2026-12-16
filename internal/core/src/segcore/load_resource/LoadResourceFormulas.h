@@ -43,6 +43,12 @@ Nonnegative(int64_t value);
 int64_t
 TextDocumentCount(const FieldMeta& field, int64_t rows);
 
+// Use the known element count if no per-parent bound is available.
+int64_t
+TextDocumentCount(const FieldMeta& field,
+                  int64_t rows,
+                  int64_t missing_capacity_docs);
+
 // Round up and saturate. Invalid expansion factors leave the size unchanged.
 uint64_t
 ExpandBytes(uint64_t bytes, double expansion);

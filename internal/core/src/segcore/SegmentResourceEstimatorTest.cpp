@@ -852,6 +852,17 @@ TEST_F(SegmentResourceEstimatorTest, DefaultStructTextSourceOnlyWhenScanned) {
     EXPECT_GE(scan.non_evictable.memory_bytes,
               writer + views + 3000 * 2 * sizeof(size_t) +
                   index::kScalarIndexFixedResidentBytes);
+    auto legacy = input->schema();
+    legacy.mutable_struct_array_fields(0)
+        ->mutable_fields(0)
+        ->clear_type_params();
+    auto old_schema = Schema::ParseFrom(legacy);
+    plan.fields = std::make_shared<const SealedFieldLayout>(
+        old_schema, LoadScope::FromLegacySchema(*old_schema));
+    const auto unbounded =
+        load_resource::EstimatePreparedResourcePlan(plan, {});
+    EXPECT_EQ(unbounded.profile.private_overhead.memory_bytes,
+              scan.profile.private_overhead.memory_bytes);
     EXPECT_EQ(mapped.non_evictable.disk_bytes, bytes);
     EXPECT_GT(mapped.profile.private_overhead.memory_bytes,
               tantivy::DEFAULT_OVERALL_MEMORY_BUDGET_IN_BYTES);

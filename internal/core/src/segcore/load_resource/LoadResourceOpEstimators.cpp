@@ -209,7 +209,7 @@ AddTextBuildPeak(const FieldMeta& field,
         // The cursor limits parents, while StructTextValues grows per element.
         // Allow capacity growth for the views and optional validity vector.
         const auto elements =
-            std::min<uint64_t>(docs, TextDocumentCount(field, batch));
+            std::min<uint64_t>(docs, TextDocumentCount(field, batch, docs));
         const auto slot_bytes =
             sizeof(std::string_view) + (nullable ? sizeof(bool) : 0);
         batch_bytes = SaturatingMultiply(elements, 2 * slot_bytes);
