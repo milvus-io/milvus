@@ -54,6 +54,8 @@ func (s *BloomSizingReadbackSuite) SetupSuite() {
 	s.WithMilvusConfig(p.QuotaConfig.FlushLimitEnabled.Key, "false")
 	s.WithMilvusConfig(p.CommonCfg.BloomFilterType.Key, bloomfilter.BlockBFName)
 	s.WithMilvusConfig(p.CommonCfg.MaxBloomFalsePositive.Key, "0.001")
+	// Exercise deferred Bloom sizing on the merge-sort path with sorted inputs.
+	s.WithMilvusConfig(p.DataCoordCfg.SegmentPKReadyPolicy.Key, "sorted")
 	s.WithMilvusConfig(p.DataNodeCfg.UseMergeSort.Key, "true")
 	s.WithMilvusConfig(p.DataCoordCfg.EnableAutoCompaction.Key, "true")
 	s.WithMilvusConfig(p.DataCoordCfg.MixCompactionTriggerInterval.Key, "3600")

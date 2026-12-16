@@ -47,9 +47,10 @@ PK gate.
    recovery avoid waiting for a replacement segment. A missing schema uses
    the existing sort path. A flush already hidden for sorting finishes that
    replacement after upgrade.
-2. Post-flush notification and periodic index reconciliation both schedule
-   the implicit lookup, including on collections with no user indexes. User
-   index and text/JSON stats work can run on the same unsorted segment.
+2. When a flush skips sorting for a PK lookup, DataCoord notifies both the
+   index and stats inspectors directly. The implicit lookup, user indexes
+   and text/JSON stats can build on the same unsorted segment. Periodic
+   reconciliation also covers collections with no user indexes.
    Immediate and periodic sort selection skip the segment. Empty segments,
    L0 deletes, external data, namespace ordering and import or clustering
    intermediates retain their existing handling.
@@ -194,6 +195,11 @@ For each unsorted source verify visibility and PK readiness, and check any
 required user indexes separately. Backup tests only need stable flushed
 sources with the expected row count. Check handoff by observing placements
 of the plan targets, retirement of the sources and the subsequent search.
+
+For a collection with text matching and JSON shredding enabled, verify that
+one flush schedules both stats jobs without waiting for reconciliation.
+Fixtures that depend on physical sort outputs set
+`dataCoord.segmentPKReadyPolicy=sorted` explicitly.
 
 Exercise both PK types with shuffled keys, tiny segments and no user index.
 Check the manifest revision, negative summary ID, positive build ID, artifact
