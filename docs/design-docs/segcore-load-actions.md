@@ -43,3 +43,16 @@ next row. Fix any blocking finding in a separate small commit.
 15. Run focused estimator and sealed segment tests. Check stale plans,
     cancellation, failed staging, single publication and repeated estimation.
     Record any gaps, including noisy process-level memory measurements.
+
+## Per-action CI contract
+
+Run one representative execution per registered action in a fresh Linux
+process. Warm the fixture before taking the baseline. Measure incremental
+private RSS plus file RSS from /proc/self/smaps_rollup during execution,
+including the installed result. Compare against the memory reservation
+for the same fixture, including scratch and shared demand. Fail above twice
+the reservation. For a zero estimate, require an explicit metadata-only
+case and check that no payload is installed. Use large fixtures so process
+noise is small relative to the budget. Report sample counts and baseline
+alongside failures. Sampling can miss short peaks and cannot attribute
+shared allocator pages exactly. Check disk-backed bytes separately.
