@@ -283,6 +283,7 @@ func TestSegmentChangeMixProducerFailureAndReadiness(t *testing.T) {
 	}}
 	m.Catalog = catalog
 	m.GetCollection(10).Schema = readinessStatsSchema()
+	m.GetCollection(10).CacheSchemaFlags()
 	task.Schema = m.GetCollection(10).Schema
 	mt := ctask.NewMixCompactionTask(task, meta.NewMockAllocator(t), m, newSegmentChangeTaskMeta(t, m), index.NewTestVersionManager())
 	require.NoError(t, mt.SaveSegmentMeta(result))

@@ -446,6 +446,7 @@ func TestSegmentChangeExternalRefreshMembership(t *testing.T) {
 	const origin uint64 = 123
 	m, _, _ := seedMixProducerWithTransformStarts(t, map[string]uint64{"ch-1": origin})
 	m.GetCollection(10).Schema = readinessExternalSchema()
+	m.GetCollection(10).CacheSchemaFlags()
 	m.GetCollection(10).Partitions = []int64{100}
 	incoming := &datapb.SegmentInfo{
 		ID: 1001, CollectionID: 10, NumOfRows: 84, StorageVersion: 3, ManifestPath: packed.MarshalManifestPath("/private/tmp/external/10/100/1001", 1),
@@ -478,6 +479,7 @@ func TestSegmentChangeExternalRefreshMixedPatchKeepsLegacyApply(t *testing.T) {
 	const origin uint64 = 123
 	m, _, _ := seedMixProducerWithTransformStarts(t, map[string]uint64{"ch-1": origin})
 	m.GetCollection(10).Schema = readinessExternalSchema()
+	m.GetCollection(10).CacheSchemaFlags()
 	m.GetCollection(10).Partitions = []int64{100}
 	patch := &datapb.SegmentInfo{
 		ID: 2002, CollectionID: 10, NumOfRows: 42,

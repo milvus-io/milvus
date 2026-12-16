@@ -86,10 +86,8 @@ type CollectionInfo struct {
 	ShardsNum        int32
 	ConsistencyLevel commonpb.ConsistencyLevel
 	// schemaFlags caches immutable schema-derived booleans (external, text-match,
-	// JSON) validated against schemaFlagsSource pointer so even in-place Schema
-	// replacement in tests cannot observe stale cached flags.
-	schemaFlagsSource *schemapb.CollectionSchema
-	schemaFlags       uint8
+	// JSON) computed via CacheSchemaFlags on publication.
+	schemaFlags uint8
 }
 
 const (
@@ -130,7 +128,6 @@ func (c *CollectionInfo) CacheSchemaFlags() {
 			}
 		}
 	}
-	c.schemaFlagsSource = c.Schema
 	c.schemaFlags = flags
 }
 
@@ -162,7 +159,7 @@ func (c *CollectionInfo) IsExternal() bool {
 	if c == nil || c.Schema == nil {
 		return false
 	}
-	if c.schemaFlags&collectionSchemaFlagsCached != 0 && c.schemaFlagsSource == c.Schema {
+	if c.schemaFlags&collectionSchemaFlagsCached != 0 {
 		return c.schemaFlags&collectionSchemaFlagExternal != 0
 	}
 	return typeutil.IsExternalCollection(c.Schema)
@@ -173,7 +170,7 @@ func (c *CollectionInfo) HasTextMatchField() bool {
 	if c == nil || c.Schema == nil {
 		return false
 	}
-	if c.schemaFlags&collectionSchemaFlagsCached != 0 && c.schemaFlagsSource == c.Schema {
+	if c.schemaFlags&collectionSchemaFlagsCached != 0 {
 		return c.schemaFlags&collectionSchemaFlagHasTextMatch != 0
 	}
 	for _, field := range c.Schema.GetFields() {
@@ -196,7 +193,7 @@ func (c *CollectionInfo) HasJSONField() bool {
 	if c == nil || c.Schema == nil {
 		return false
 	}
-	if c.schemaFlags&collectionSchemaFlagsCached != 0 && c.schemaFlagsSource == c.Schema {
+	if c.schemaFlags&collectionSchemaFlagsCached != 0 {
 		return c.schemaFlags&collectionSchemaFlagHasJSON != 0
 	}
 	for _, field := range c.Schema.GetFields() {

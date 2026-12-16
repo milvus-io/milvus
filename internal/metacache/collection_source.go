@@ -141,7 +141,7 @@ func NewCollections() *Collections {
 
 // Put replaces the entry for info.ID.
 func (s *Collections) Put(info *CollectionInfo) {
-	if info != nil && (info.schemaFlags&collectionSchemaFlagsCached == 0 || info.schemaFlagsSource != info.Schema) {
+	if info != nil {
 		info.CacheSchemaFlags()
 	}
 	s.writeMu.Lock()

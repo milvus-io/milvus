@@ -822,4 +822,17 @@ func TestCollectionInfo_SchemaFlagsCache(t *testing.T) {
 	assert.False(t, got.IsExternal())
 	assert.False(t, got.HasTextMatchField())
 	assert.False(t, got.HasJSONField())
+
+	// Clearing Schema returns false even when schemaFlags were previously cached,
+	// and struct copies without Schema compare equal (no hidden schema pointer field).
+	cleared := updated
+	cleared.Schema = nil
+	assert.False(t, cleared.IsExternal())
+	assert.False(t, cleared.HasTextMatchField())
+	assert.False(t, cleared.HasJSONField())
+
+	other := CollectionInfo{ID: 1, Schema: richSchema}
+	other.CacheSchemaFlags()
+	other.Schema = nil
+	assert.Equal(t, cleared, other)
 }

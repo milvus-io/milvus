@@ -182,6 +182,7 @@ func TestPublishGroupRechecksAllReadinessTerms(t *testing.T) {
 			require.NoError(t, err)
 			g := seedPublishMeta(t, m, model.SegmentChangeSourceMixCompaction)
 			m.GetCollection(10).Schema = readinessStatsSchema()
+			m.GetCollection(10).CacheSchemaFlags()
 			makeReady := func(pack *meta.UpdateSegmentPack) bool {
 				seg := pack.Get(1001)
 				seg.State = commonpb.SegmentState_Flushed
