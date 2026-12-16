@@ -43,8 +43,8 @@ import (
 
 // estimateCoreResources supplies metadata and resolved local index options to
 // segcore. All field/index size calculations stay on the loading implementation's side.
-func estimateCoreResources(ctx context.Context, schemas []*schemapb.CollectionSchema, loadInfos []*querypb.SegmentLoadInfo, mmapVector, mmapScalar, preferFieldData bool, runner Runner) (*cgopb.BatchLoadResourceResponse, error) {
-	serialized, err := MarshalResourceEstimateRequest(ctx, schemas, loadInfos, mmapVector, mmapScalar, preferFieldData)
+func estimateCoreResources(ctx context.Context, estimator *SegmentFinalEstimator, schemas []*schemapb.CollectionSchema, loadInfos []*querypb.SegmentLoadInfo, mmapVector, mmapScalar, preferFieldData bool, runner Runner) (*cgopb.BatchLoadResourceResponse, error) {
+	serialized, err := marshalResourceEstimateRequest(ctx, estimator, schemas, loadInfos, mmapVector, mmapScalar, preferFieldData)
 	if err != nil {
 		return nil, err
 	}
@@ -78,6 +78,10 @@ func estimateCoreResources(ctx context.Context, schemas []*schemapb.CollectionSc
 
 // MarshalResourceEstimateRequest builds the stateless estimate input.
 func MarshalResourceEstimateRequest(ctx context.Context, schemas []*schemapb.CollectionSchema, loadInfos []*querypb.SegmentLoadInfo, mmapVector, mmapScalar, preferFieldData bool) ([]byte, error) {
+	return marshalResourceEstimateRequest(ctx, nil, schemas, loadInfos, mmapVector, mmapScalar, preferFieldData)
+}
+
+func marshalResourceEstimateRequest(ctx context.Context, estimator *SegmentFinalEstimator, schemas []*schemapb.CollectionSchema, loadInfos []*querypb.SegmentLoadInfo, mmapVector, mmapScalar, preferFieldData bool) ([]byte, error) {
 	if len(schemas) != len(loadInfos) {
 		return nil, merr.WrapErrServiceInternalMsg("schema and segment counts differ")
 	}
@@ -114,16 +118,21 @@ func MarshalResourceEstimateRequest(ctx context.Context, schemas []*schemapb.Col
 			segment.Fields = append(segment.Fields, group)
 		}
 
-		helper, err := typeutil.CreateSchemaHelper(schema)
-		if err != nil {
-			return nil, err
+		e := estimator
+		if e == nil {
+			var err error
+			e, err = NewSegmentFinalEstimator(schema, SegmentFinalEstimateOptions{TieredEvictionEnabled: true})
+			if err != nil {
+				return nil, err
+			}
 		}
+		segment.NonEvictableFieldIds = e.nonEvictable
 		segment.Indexes = make([]*cgopb.LoadIndexInfo, 0, len(loadInfo.GetIndexInfos()))
 		for _, index := range loadInfo.GetIndexInfos() {
 			if !hasIndexArtifact(index) {
 				continue
 			}
-			field, err := helper.GetFieldFromID(index.GetFieldID())
+			field, err := e.helper.GetFieldFromID(index.GetFieldID())
 			if err != nil {
 				mlog.Info(ctx, "skip index for dropped field", mlog.Int64("fieldID", index.GetFieldID()), mlog.String("name", schema.GetName()))
 				continue
@@ -132,6 +141,7 @@ func MarshalResourceEstimateRequest(ctx context.Context, schemas []*schemapb.Col
 			if err != nil {
 				return nil, merr.Wrapf(err, "prepare index resource estimate, collection %d, segment %d, indexBuildID %d", loadInfo.GetCollectionID(), loadInfo.GetSegmentID(), index.GetBuildID())
 			}
+			info.SupportEviction = IndexEvictionEnabled(field, index, schema.GetProperties()...)
 			segment.Indexes = append(segment.Indexes, info)
 		}
 		request.Segments = append(request.Segments, segment)
