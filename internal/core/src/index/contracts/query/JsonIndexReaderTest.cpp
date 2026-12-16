@@ -27,6 +27,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/JsonUtils.h"
 #include "index/Families.h"
 #include "index/Meta.h"
 #include "index/test_utils/ArtifactTestUtils.h"
@@ -1282,6 +1283,32 @@ TEST(JsonResolvedReaderTest, EmptyBorrowedAndMovePreserveParentLifetime) {
         EXPECT_EQ(borrowed_destroyed, 0);
     }
     EXPECT_EQ(borrowed_destroyed, 1);
+}
+
+TEST(JsonPointerValidationTest, ValidatesRfc6901Boundaries) {
+    for (const auto valid :
+         {"", "/", "/a/", "/a~1b/~0c", "/~01", "/events/0/msg"}) {
+        EXPECT_TRUE(milvus::IsValidJsonPointer(valid)) << valid;
+    }
+    for (const auto invalid : {std::string_view("message"),
+                               std::string_view("/a~2b"),
+                               std::string_view("/a~"),
+                               std::string_view("/a\0b", 4)}) {
+        EXPECT_FALSE(milvus::IsValidJsonPointer(invalid));
+    }
+
+    const auto cast = JsonCastType::FromString("VARCHAR");
+    for (const auto* valid : {"", "/", "/a/"}) {
+        EXPECT_EQ(JsonProjectedIndexSpec(valid, cast, 3).JsonPath(), valid);
+    }
+    for (const auto& invalid : {std::string("message"),
+                                std::string("/a~2b"),
+                                std::string("/a~"),
+                                std::string("/a\0b", 4)}) {
+        ExpectSegcoreError(ErrorCode::DataTypeInvalid, [&] {
+            static_cast<void>(JsonProjectedIndexSpec(invalid, cast, 3));
+        });
+    }
 }
 
 class JsonIndexReaderTest : public ::testing::TestWithParam<FilterParam> {};

@@ -371,10 +371,12 @@ class GrowingColumn::Result final : public TakeResult {
             return true;
         }
         auto stop = Size();
-        // Growing has no Cell pins. Only borrowed VARCHAR needs a short batch:
+        // Growing has no Cell pins. Split borrowed VARCHAR and JSON by block:
         // Grep can stop after this block without reading the rest of the input.
-        if (type_ == DataType::VARCHAR &&
-            options_.target_type == TargetType::StringView) {
+        if ((type_ == DataType::VARCHAR &&
+             options_.target_type == TargetType::StringView) ||
+            (type_ == DataType::JSON &&
+             options_.target_type == TargetType::Json)) {
             bool selected = false;
             for (int64_t i = begin; i < Size(); ++i) {
                 if (options_.candidate_mask && !(*options_.candidate_mask)[i])

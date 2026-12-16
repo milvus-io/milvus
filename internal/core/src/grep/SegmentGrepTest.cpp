@@ -19,7 +19,16 @@
 #include <arrow/filesystem/localfs.h>
 #include <arrow/c/bridge.h>
 #include <arrow/c/abi.h>
+#include "common/ChunkWriter.h"
+#include "mmap/ChunkedColumn.h"
+#include "mmap/VortexColumn.h"
+#include "mmap/VortexColumnGroup.h"
+#include "milvus-storage/format/vortex/vortex_writer.h"
+#include "milvus-storage/properties.h"
+#include "segcore/SegmentGrowingImpl.h"
+#include "test_utils/cachinglayer_test_utils.h"
 #include "grep/GrepBatchReader.h"
+#include "grep/GrepJson.h"
 #include "grep/segment_grep_c.h"
 #include "grep/SegmentGrepTestHooks.h"
 #include "index/contracts/query/INgramReader.h"
@@ -49,7 +58,8 @@ ScanGrepByOffsets(void* segment,
                   ArrowSchema* out_schema,
                   ArrowArray* out_array,
                   void* cancellation_source,
-                  const std::vector<int32_t>& element_counts = {}) {
+                  const std::vector<int32_t>& element_counts = {},
+                  std::string_view json_pointer = {}) {
     arrow::Int64Builder builder;
     auto status = builder.AppendValues(offsets, size);
     EXPECT_TRUE(status.ok());
@@ -79,7 +89,13 @@ ScanGrepByOffsets(void* segment,
     ArrowArray array{};
     EXPECT_TRUE(arrow::ExportRecordBatch(*batch, &array, &schema).ok());
     const CGrepScanRequest request{
-        *options, patterns, pattern_bytes, lengths, pattern_count};
+        *options,
+        patterns,
+        pattern_bytes,
+        lengths,
+        pattern_count,
+        reinterpret_cast<const uint8_t*>(json_pointer.data()),
+        json_pointer.size()};
     auto result = ScanGrep(segment,
                            &schema,
                            &array,
@@ -271,8 +287,7 @@ class ObservedNgramReader final : public index::IIndexReaderBase,
     std::shared_ptr<NgramProbe> probe_;
 };
 
-class GrepScanTest
-    : public ::testing::TestWithParam<std::tuple<bool, DataType>> {
+class GrepScanFixture {
  protected:
     SchemaPtr schema;
     SegcoreConfig config;
@@ -281,6 +296,96 @@ class GrepScanTest
     std::unique_ptr<SegmentInternalInterface> segment;
     CGrepScanOptions options{};
     std::vector<int32_t> element_counts;
+    void
+    LoadLegacySegment(const SchemaPtr& old_schema,
+                      std::unique_ptr<SegmentSealed> legacy = nullptr) {
+        auto directory = storage::LocalDirectory::CreateOwned(
+            TestLocalPath, "grep-legacy-v2-XXXXXX", "Grep legacy V2 test");
+        const auto path = directory->Path() + "/0/0";
+        auto fs = GetDefaultArrowFileSystem();
+        ASSERT_TRUE(fs->CreateDir(directory->Path() + "/0").ok());
+        auto arrow_schema = old_schema->ConvertToArrowSchema();
+        std::vector<std::shared_ptr<arrow::Array>> arrays;
+        std::vector<int> group;
+        for (int i = 0; i < arrow_schema->num_fields(); ++i) {
+            arrow::Int64Builder builder;
+            ASSERT_TRUE(builder.AppendValues({0, 1, 2, 3}).ok());
+            arrays.push_back(builder.Finish().ValueOrDie());
+            group.push_back(i);
+        }
+        std::vector<std::string> paths{path};
+        std::vector<std::vector<int>> groups{group};
+        milvus_storage::StorageConfig storage_config;
+        auto writer = milvus_storage::PackedRecordBatchWriter::Make(
+            fs,
+            paths,
+            arrow_schema,
+            storage_config,
+            groups,
+            16 * 1024 * 1024,
+            ::parquet::default_writer_properties());
+        ASSERT_TRUE(writer.ok()) << writer.status();
+        ASSERT_TRUE(
+            writer.ValueOrDie()
+                ->Write(arrow::RecordBatch::Make(arrow_schema, 4, arrays))
+                .ok());
+        ASSERT_TRUE(writer.ValueOrDie()->Close().ok());
+        LoadFieldDataInfo info;
+        info.storage_version = 2;
+        info.field_infos.emplace(
+            0, FieldBinlogInfo{0, 4, {4}, {96}, false, "", {path}});
+        segment.reset();
+        binlogs = std::move(directory);
+        segment = legacy ? std::move(legacy)
+                         : CreateSealedSegment(old_schema, empty_index_meta);
+        segment->LoadFieldData(info);
+    }
+    std::shared_ptr<arrow::RecordBatch>
+    Scan(const std::vector<int64_t>& offsets,
+         const std::string& pattern = "timeout",
+         int expected = Success,
+         folly::CancellationSource* cancel = nullptr,
+         const std::vector<std::string>& expected_messages = {},
+         std::string_view json_pointer = {}) {
+        ArrowSchema schema{};
+        ArrowArray array{};
+        uint64_t length = pattern.size();
+        auto status =
+            ScanGrepByOffsets(segment.get(),
+                              offsets.data(),
+                              offsets.size(),
+                              &options,
+                              reinterpret_cast<const uint8_t*>(pattern.data()),
+                              pattern.size(),
+                              &length,
+                              1,
+                              &schema,
+                              &array,
+                              cancel,
+                              element_counts,
+                              json_pointer);
+        EXPECT_EQ(status.error_code, expected) << status.error_msg;
+        if (status.error_code != Success) {
+            for (const auto& message : expected_messages) {
+                EXPECT_NE(std::string(status.error_msg).find(message),
+                          std::string::npos)
+                    << status.error_msg;
+            }
+            free(const_cast<char*>(status.error_msg));
+            EXPECT_EQ(schema.release, nullptr);
+            EXPECT_EQ(array.release, nullptr);
+            return nullptr;
+        }
+        auto imported = arrow::ImportRecordBatch(&array, &schema);
+        EXPECT_TRUE(imported.ok()) << imported.status();
+        return imported.ok() ? imported.ValueOrDie() : nullptr;
+    }
+};
+
+class GrepScanTest
+    : public ::testing::TestWithParam<std::tuple<bool, DataType>>,
+      public GrepScanFixture {
+ protected:
     void
     SetUp() override {
         schema = std::make_shared<Schema>();
@@ -454,44 +559,6 @@ class GrepScanTest
             type,
             std::move(opened));
         return probe;
-    }
-    std::shared_ptr<arrow::RecordBatch>
-    Scan(const std::vector<int64_t>& offsets,
-         const std::string& pattern = "timeout",
-         int expected = Success,
-         folly::CancellationSource* cancel = nullptr,
-         const std::vector<std::string>& expected_messages = {}) {
-        ArrowSchema schema{};
-        ArrowArray array{};
-        uint64_t length = pattern.size();
-        auto status =
-            ScanGrepByOffsets(segment.get(),
-                              offsets.data(),
-                              offsets.size(),
-                              &options,
-                              reinterpret_cast<const uint8_t*>(pattern.data()),
-                              pattern.size(),
-                              &length,
-                              1,
-                              &schema,
-                              &array,
-                              cancel,
-                              element_counts);
-        EXPECT_EQ(status.error_code, expected) << status.error_msg;
-        if (status.error_code != Success) {
-            for (const auto& message : expected_messages) {
-                EXPECT_NE(std::string(status.error_msg).find(message),
-                          std::string::npos)
-                    << status.error_msg;
-            }
-            free(const_cast<char*>(status.error_msg));
-            EXPECT_EQ(schema.release, nullptr);
-            EXPECT_EQ(array.release, nullptr);
-            return nullptr;
-        }
-        auto imported = arrow::ImportRecordBatch(&array, &schema);
-        EXPECT_TRUE(imported.ok()) << imported.status();
-        return imported.ok() ? imported.ValueOrDie() : nullptr;
     }
 };
 INSTANTIATE_TEST_SUITE_P(SealedAndGrowing,
@@ -2245,6 +2312,557 @@ TEST_P(GrepScanTest, TextLookaheadRunsBeforeFirstBatchWithLimitOrThreshold) {
     }
 }
 
+// Force the production bulk_subscript path even with populated growing fields.
+class OwnedJsonSegment : public SegmentGrowingImpl {
+ public:
+    using SegmentGrowingImpl::SegmentGrowingImpl;
+    std::shared_ptr<ColumnInterface>
+    GetColumn(FieldId) const override {
+        return nullptr;
+    }
+};
+
+class JsonGrepTest : public testing::Test, public GrepScanFixture {
+ protected:
+    using Rows = std::vector<std::string>;
+    static constexpr auto reference =
+        R"({"error_code":500,"message":"ok\nerror"})";
+    // Same decoded keys. Escape the first 'e' to avoid a raw key match.
+    static constexpr auto other = R"({"\u0065rror_code":200,"message":"ok"})";
+    SchemaPtr original = std::make_shared<Schema>();
+
+    void
+    SetUp() override {
+        original->AddField(FieldMeta(FieldName("pk"),
+                                     FieldId(100),
+                                     DataType::INT64,
+                                     false,
+                                     std::nullopt));
+        original->set_primary_field_id(FieldId(100));
+        schema = std::make_shared<Schema>();
+        schema->AddField(FieldMeta((*original)[FieldId(100)]));
+        schema->set_primary_field_id(FieldId(100));
+        schema->AddField(FieldMeta(FieldName("payload"),
+                                   FieldId(101),
+                                   DataType::JSON,
+                                   true,
+                                   std::nullopt));
+        DefaultValueType value;
+        value.set_bytes_data("{}");
+        schema->AddField(FieldMeta(FieldName("secondary"),
+                                   FieldId(102),
+                                   DataType::JSON,
+                                   false,
+                                   value));
+        options.field_id = 101;
+        options.limit = 100;
+        options.batch_size = 128;
+        options.max_regex_bytes = options.max_dfa_cache_bytes =
+            options.max_result_bytes = 1048576;
+    }
+
+    void
+    Growing(const Rows& rows,
+            int null_row = -1,
+            bool owned = false,
+            const Rows& secondary = {}) {
+        auto data = text_test::DataGen(original, rows.size());
+        for (int id : {101, 102}) {
+            auto* field = data.raw_->add_fields_data();
+            field->set_field_id(id);
+            field->set_type(
+                static_cast<proto::schema::DataType>(DataType::JSON));
+            auto* scalars = field->mutable_scalars();
+            for (int i = 0; i < rows.size(); ++i) {
+                scalars->mutable_json_data()->add_data(id == 101 ? rows[i]
+                                                       : secondary.empty()
+                                                           ? "{}"
+                                                           : secondary[i]);
+                if (id == 101)
+                    scalars->add_valid_data(i != null_row);
+            }
+        }
+        auto config = SegcoreConfig::default_config();
+        config.set_chunk_rows(64);
+        std::unique_ptr<SegmentGrowing> growing;
+        if (owned)
+            growing = std::make_unique<OwnedJsonSegment>(
+                schema, empty_index_meta, config, 0);
+        else
+            growing = CreateGrowingSegment(schema, empty_index_meta, 0, config);
+        auto start = growing->PreInsert(rows.size());
+        growing->Insert(start,
+                        rows.size(),
+                        data.row_ids_.data(),
+                        data.timestamps_.data(),
+                        data.owner);
+        segment = std::move(growing);
+    }
+
+    std::vector<int64_t>
+    Match(const std::vector<int64_t>& offsets,
+          std::string_view pointer,
+          const std::string& pattern = "hit",
+          int expected = Success,
+          folly::CancellationSource* cancel = nullptr) {
+        auto result = Scan(offsets, pattern, expected, cancel, {}, pointer);
+        details.clear();
+        std::vector<int64_t> positions;
+        if (result) {
+            auto indices =
+                std::static_pointer_cast<arrow::Int64Array>(result->column(0));
+            auto json =
+                std::static_pointer_cast<arrow::BinaryArray>(result->column(1));
+            for (int i = 0; i < result->num_rows(); ++i) {
+                positions.push_back(indices->Value(i));
+                details.push_back(nlohmann::json::parse(json->GetString(i)));
+            }
+        }
+        return positions;
+    }
+
+    std::vector<nlohmann::json> details;
+
+    void
+    CheckReference() {
+        for (int id : {101, 102}) {
+            options.field_id = id;
+            std::vector<int64_t> expected{id - 101};
+            ASSERT_EQ(Match({0, 1}, "", "error"), expected);
+            EXPECT_EQ(
+                details.at(0),
+                nlohmann::json::parse(
+                    R"({"items":[{"type":"match","line_number":1,"absolute_offset":0,"starts":[2,33],"ends":[7,38],"text":"{\"error_code\":500,\"message\":\"ok\\nerror\"}"}]})"));
+            options.result_mode = 1;
+            ASSERT_EQ(Match({0, 1}, "", "error"), expected);
+            EXPECT_EQ(details.at(0), nlohmann::json::parse(R"({"count":1})"));
+            options.result_mode = 0;
+            ASSERT_EQ(Match({0, 1}, "/message", "error"), expected);
+            EXPECT_EQ(
+                details.at(0),
+                nlohmann::json::parse(
+                    R"({"items":[{"type":"match","line_number":2,"absolute_offset":3,"starts":[0],"ends":[5],"text":"error"}]})"));
+            EXPECT_TRUE(Match({0, 1}, "/message", "error_code").empty());
+        }
+        options.field_id = 101;
+    }
+
+    void
+    Sealed(bool vortex) {
+        binlogs = storage::LocalDirectory::CreateOwned(
+            TestLocalPath, "grep-json-XXXXXX", "Grep JSON test");
+        auto sealed = std::make_unique<ChunkedSegmentSealedImpl>(
+            schema, nullptr, SegcoreConfig::default_config(), 710202);
+        for (int id : {101, 102}) {
+            FieldId field(id);
+            const auto& meta = (*schema)[field];
+            auto name = std::to_string(id);
+            auto props = std::make_shared<milvus_storage::api::Properties>();
+            (*props)[PROPERTY_FS_STORAGE_TYPE] = std::string("local");
+            (*props)[PROPERTY_FS_ROOT_PATH] = std::string("/");
+            auto arrow_schema = arrow::schema(
+                {arrow::field(name, arrow::binary(), meta.is_nullable())});
+            std::vector<std::unique_ptr<Chunk>> chunks;
+            std::vector<VortexColumn::FileInfo> files;
+            for (int start : {0, 2}) {
+                arrow::BinaryBuilder builder;
+                ASSERT_TRUE(builder.Append(id == 101 ? reference : other).ok());
+                ASSERT_TRUE(
+                    (start && id == 101
+                         ? builder.AppendNull()
+                         : builder.Append(id == 101 ? other : reference))
+                        .ok());
+                auto array = builder.Finish().ValueOrDie();
+                if (!vortex) {
+                    chunks.push_back(create_chunk(meta, {array}, false));
+                    continue;
+                }
+                const auto path = binlogs->Path() + "/" + name + "_" +
+                                  std::to_string(start) + ".vx";
+                auto writer =
+                    milvus_storage::vortex::VortexFileWriter::Open(
+                        std::make_shared<arrow::fs::LocalFileSystem>(),
+                        arrow_schema,
+                        path,
+                        props)
+                        .ValueOrDie();
+                ASSERT_TRUE(writer
+                                ->Write(arrow::RecordBatch::Make(
+                                    arrow_schema, 2, {array}))
+                                .ok());
+                ASSERT_TRUE(writer->Flush().ok());
+                files.push_back(writer->Close().ValueOrDie());
+            }
+            std::shared_ptr<ChunkStorage> column;
+            if (vortex) {
+                auto group = std::make_shared<VortexColumnGroup>(
+                    files,
+                    props,
+                    Rows{name},
+                    1,
+                    CacheWarmupPolicy::CacheWarmupPolicy_Disable,
+                    nullptr);
+                column = std::make_shared<VortexColumn>(
+                    field, meta, name, std::move(group));
+            } else {
+                auto slot =
+                    cachinglayer::Manager::GetInstance().CreateCacheSlot<Chunk>(
+                        std::make_unique<TestChunkTranslator>(
+                            std::vector<int64_t>{2, 2},
+                            "grep_json_" + name,
+                            std::move(chunks)),
+                        nullptr);
+                column = std::make_shared<ChunkedVariableColumn<Json>>(
+                    std::move(slot), meta);
+            }
+            auto current = sealed->TestGetPublishedStateSnapshot();
+            auto runtime = sealed->TestCloneMutableRuntimeResourceState();
+            ChunkedSegmentSealedImpl::StateDelta initial;
+            initial.runtime = sealed->TestFreezeRuntimeResourceState(runtime);
+            auto staged = sealed->TestBuildNextPublishedState(current, initial);
+            ChunkedSegmentSealedImpl::StateDelta delta;
+            sealed->TestStageLoadFieldDataThenPublish(field,
+                                                      column,
+                                                      4,
+                                                      DataType::JSON,
+                                                      schema,
+                                                      runtime,
+                                                      staged.get(),
+                                                      current,
+                                                      delta,
+                                                      [] {});
+        }
+        segment = std::move(sealed);
+    }
+};
+
+TEST_F(JsonGrepTest, InputContract) {
+    std::map<std::string, std::string> params;
+    schema->AddField(FieldMeta(FieldName("text"),
+                               FieldId(103),
+                               DataType::VARCHAR,
+                               65536,
+                               true,
+                               false,
+                               false,
+                               params,
+                               std::nullopt));
+    segment = CreateGrowingSegment(schema, empty_index_meta);
+    CGrepScanRequest request{};
+    request.options = options;
+    request.json_pointer_bytes = 1;
+    ArrowSchema out_schema{};
+    ArrowArray out_array{};
+    auto status = ScanGrep(segment.get(),
+                           nullptr,
+                           nullptr,
+                           &request,
+                           &out_schema,
+                           &out_array,
+                           nullptr);
+    ASSERT_EQ(status.error_code, UnexpectedError);
+    EXPECT_NE(std::string_view(status.error_msg).find("non-null json_pointer"),
+              std::string_view::npos);
+    free(const_cast<char*>(status.error_msg));
+
+    for (bool zero : {false, true}) {
+        options.has_max_count = zero;
+        options.max_count = 0;
+        options.field_id = 100;
+        Match({0}, "", "hit", UnexpectedError);
+        Match({0}, "/a", "hit", UnexpectedError);
+        options.field_id = 103;
+        Match({0}, "/message", "hit", UnexpectedError);
+        options.field_id = 101;
+        for (auto pointer : std::initializer_list<std::string_view>{
+                 "message", "/a~2b", "/a~", std::string_view("/a\0b", 4)}) {
+            Match({0}, pointer, "hit", UnexpectedError);
+        }
+    }
+}
+
+TEST(JsonPathProjectorTest, RawKeyEscapes) {
+    struct Case {
+        std::string_view json;
+        std::string_view pointer;
+        std::optional<std::string_view> expected;
+    };
+    const Case cases[] = {
+        {R"({"a":"hit"})", R"(/a":)", std::nullopt},
+        {R"({"a":"wrong","a\":":"right"})", R"(/a":)", "right"},
+        {R"({"a\"b":"quoted"})", R"(/a"b)", "quoted"},
+        {R"({"a\"b":"quoted"})", R"(/a\)", std::nullopt},
+        {R"({"a\\":"backslash"})", R"(/a\)", "backslash"},
+        {R"({"a\"b":"quoted","a\\\"b":"different"})", R"(/a\"b)", "different"},
+        {R"({"items":[{"a~/\"":"ok"}]})", R"(/items/0/a~0~1")", "ok"},
+        {R"({"m":"ok","a\"b":"quoted","x":184467440737095516160})",
+         R"(/a"b)",
+         "quoted"},
+    };
+    for (const auto& tc : cases) {
+        SCOPED_TRACE(std::string(tc.json));
+        milvus::grep::JsonPathProjector projector(tc.pointer);
+        ASSERT_EQ(projector.Append(tc.json, false), tc.expected.has_value());
+        std::vector<std::string_view> texts;
+        projector.Finish(texts);
+        if (tc.expected) {
+            ASSERT_EQ(texts.size(), 1);
+            EXPECT_EQ(texts.front(), *tc.expected);
+        } else {
+            EXPECT_TRUE(texts.empty());
+        }
+    }
+}
+
+TEST_F(JsonGrepTest, GrowingAndOwned) {
+    for (bool owned : {false, true}) {
+        Growing(
+            {reference, other, reference}, 2, owned, {other, reference, other});
+        CheckReference();
+        EXPECT_TRUE(Match({2}, "", "error").empty());
+        EXPECT_TRUE(Match({2}, "/message", "error").empty());
+    }
+}
+
+TEST_F(JsonGrepTest, ChunkedAndVortex) {
+    for (bool vortex : {false, true}) {
+        Sealed(vortex);
+        CheckReference();
+        for (auto pointer : {"", "/message"}) {
+            EXPECT_EQ(Match({3, 0, 2, 1, 0}, pointer, "error"),
+                      (std::vector<int64_t>{1, 2, 4}));
+        }
+        segment.reset();
+    }
+}
+
+TEST_F(JsonGrepTest, ScanIgnoresJsonNgram) {
+    Sealed(false);
+    uint8_t valid = 7;
+    auto opened = test::expr_index::BuildIndex(
+        FieldId(101),
+        DataType::JSON,
+        "NGRAM",
+        {test::expr_index::JsonField(
+            {reference, other, reference, "{}"}, true, &valid)},
+        Config{{"min_gram", 3},
+               {"max_gram", 4},
+               {"json_path", "/message"},
+               {"json_cast_type", "VARCHAR"}});
+    int opens = 0;
+    test::expr_index::DecorateIndex(opened,
+                                    [&](index::IIndexReaderBasePtr reader) {
+                                        ++opens;
+                                        return reader;
+                                    });
+    test::expr_index::InstallIndex(
+        *dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get()),
+        FieldId(101),
+        DataType::JSON,
+        std::move(opened));
+    opens = 0;
+    CheckReference();
+    EXPECT_EQ(opens, 0);
+}
+
+TEST_F(JsonGrepTest, PointerTokensAndObjectKeys) {
+    Growing({R"({"events":[{"msg":"hit"}]})",
+             R"({"0":"hit","01":"hit","-":"hit"})",
+             R"(["hit","hit"])",
+             R"({"a/b":{"~events":[{"msg":"hit"}]}})",
+             R"({"~1":"hit","/":"miss"})",
+             R"({"\u0061":"hit"})",
+             R"({"m":"first","m":"second"})",
+             R"({"":{"":"hit"}})",
+             R"({"a\/b":{"~events":[{"msg":"hit"}]}})"});
+    EXPECT_EQ(Match({0}, "/events/0/msg"), std::vector<int64_t>{0});
+    EXPECT_EQ(Match({1, 2}, "/0"), (std::vector<int64_t>{0, 1}));
+    for (auto pointer : {"/01", "/-"})
+        EXPECT_EQ(Match({1, 2}, pointer), std::vector<int64_t>{0});
+    for (auto pointer :
+         {"/+0", "/-1", "/0x", "/18446744073709551616", "/2", "/"})
+        EXPECT_TRUE(Match({2}, pointer).empty());
+    // Json::at() uses raw find_field() matching (aligned with Raw Filter),
+    // so escaped keys such as \/ or \u0061 are not unescaped during lookup.
+    EXPECT_EQ(Match({3, 8}, "/a~1b/~0events/0/msg"), std::vector<int64_t>{0});
+    EXPECT_EQ(Match({4}, "/~01"), std::vector<int64_t>{0});
+    EXPECT_TRUE(Match({5}, "/a").empty());
+    EXPECT_EQ(Match({6}, "/m", "first"), std::vector<int64_t>{0});
+    EXPECT_TRUE(Match({6}, "/m", "second").empty());
+    EXPECT_EQ(Match({7}, "//"), std::vector<int64_t>{0});
+}
+
+TEST_F(JsonGrepTest, NullEmptyAndWrongTypes) {
+    Growing({"null",
+             "",
+             R"({"m":""})",
+             R"({"m":null})",
+             R"({"m":123})",
+             R"({"m":true})",
+             R"({"m":{}})",
+             R"({"m":[]})",
+             "{}",
+             R"({"m":"hit"})",
+             R"("hit")",
+             "123",
+             "false"},
+            9);
+    EXPECT_EQ(Match({0, 1, 9}, "", "null"), std::vector<int64_t>{0});
+    EXPECT_TRUE(Match({0, 1, 9}, "", "^$").empty());
+    for (auto pattern : {"^$", "", "^.*$"})
+        EXPECT_TRUE(
+            Match({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, "/m", pattern)
+                .empty());
+    EXPECT_TRUE(Match({2, 3, 4, 5, 6, 7}, "/m/x", ".*").empty());
+
+    // Like empty VARCHAR, empty input has no lines but consumes one scan row.
+    Growing({"", R"({"m":""})", R"({"m":"hit"})"});
+    options.batch_size = 1;
+    options.max_scan_rows = 1;
+    EXPECT_TRUE(Match({0, 2}, "").empty());
+    EXPECT_TRUE(Match({1, 2}, "/m").empty());
+    EXPECT_EQ(Match({0, 2}, "/m"), std::vector<int64_t>{1});
+}
+
+TEST_F(JsonGrepTest, DecodedByteCoordinates) {
+    Growing({"{\r\n  \"m\": \"\\u4e2d文\\u0000hit\\r\\nhit\"\r\n}"});
+    ASSERT_EQ(Match({0}, "/m"), std::vector<int64_t>{0});
+    EXPECT_EQ(
+        details.at(0),
+        nlohmann::json::parse(
+            R"({"items":[{"type":"match","line_number":1,"absolute_offset":0,"starts":[7],"ends":[10],"text":"中文\u0000hit\r\n"},{"type":"match","line_number":2,"absolute_offset":12,"starts":[0],"ends":[3],"text":"hit"}]})"));
+    ASSERT_EQ(Match({0}, ""), std::vector<int64_t>{0});
+    EXPECT_EQ(details.at(0)["items"][0]["line_number"], 2);
+    EXPECT_EQ(details.at(0)["items"][0]["absolute_offset"], 3);
+}
+
+TEST_F(JsonGrepTest, SelectionAndScanThreshold) {
+    Growing({"{}",
+             R"({"m":"hit"})",
+             R"({"m":"hit"})",
+             R"({"m":"hit"})",
+             R"({"m":123})"},
+            2);
+    EXPECT_EQ(Match({3, 0, 3, 1}, "/m"), (std::vector<int64_t>{0, 2, 3}));
+    element_counts = {1, 10, 3, 1};
+    options.limit = 4;
+    EXPECT_EQ(Match({3, 0, 3, 1}, "/m"), (std::vector<int64_t>{0, 2}));
+    element_counts.clear();
+    options.batch_size = 1;
+    options.max_scan_rows = 1;
+    EXPECT_EQ(Match({2, 0, 4, 1, 3}, "/m"), std::vector<int64_t>{3});
+}
+
+TEST_F(JsonGrepTest, GrowingStopsAtBlockAndChecksLookahead) {
+    Growing(Rows(128, reference));
+    options.max_scan_rows = 1;
+    for (auto pointer : {"", "/message"}) {
+        EXPECT_EQ(Match({63, 64, 0}, pointer, "error"),
+                  std::vector<int64_t>{0});
+        Match({63, 128}, pointer, "error", UnexpectedError);
+        EXPECT_EQ(Match({63, 64, 128}, pointer, "error"),
+                  std::vector<int64_t>{0});
+    }
+}
+
+TEST_F(JsonGrepTest, ArenaGrowthAndOversizedRow) {
+    const auto large =
+        R"({"m":")" + std::string(4 * 1024 * 1024, 'x') + R"(hit"})";
+    Growing({R"({"m":"hit"})", large, R"({"m":"hit again"})"});
+    options.result_mode = 1;
+    options.max_scan_rows = 1;
+    EXPECT_EQ(Match({1, 0}, "/m"), std::vector<int64_t>{0});
+    EXPECT_EQ(Match({0, 1, 2}, "/m"), (std::vector<int64_t>{0, 1}));
+    options.max_scan_rows = 0;
+    EXPECT_EQ(Match({1, 0, 1, 2}, "/m"), (std::vector<int64_t>{0, 1, 2, 3}));
+}
+
+TEST_F(JsonGrepTest, TraversalErrorsAndUnvisitedSiblings) {
+    Growing({R"({"message":"\z"})",
+             R"({"message":"\uD800"})",
+             R"({"message":"a)",
+             R"({"message":"hit","bad":tru})",
+             R"({"\uD800":"hit"})",
+             R"({"\z":"hit"})",
+             R"({"message":[1 2]})",
+             std::string("{\"message\":\"") + char(0xff) + "\"}"});
+    options.batch_size = 1;
+    for (auto row : {0, 1, 2, 7})
+        Match({3, row}, "/message", "hit", DataFormatBroken);
+    Match({6}, "/message/1", "hit", DataFormatBroken);
+    // Skipped keys are compared raw by find_field(), so their escapes stay unparsed.
+    EXPECT_TRUE(Match({4, 5}, "/message", "hit").empty());
+    EXPECT_EQ(Match({3}, "/message"), std::vector<int64_t>{0});
+    EXPECT_EQ(Match({0}, "", "message"), std::vector<int64_t>{0});
+}
+
+TEST_F(JsonGrepTest, EscapedOutputBudget) {
+    Growing({R"({"m":"hit"})",
+             nlohmann::json{{"m", std::string(1024, '\\') + "hit"}}.dump()});
+    options.batch_size = 1;
+    options.max_result_bytes = 1800;
+    Match({0, 1}, "/m", "hit", InvalidParameter);
+}
+
+TEST_F(JsonGrepTest, SparseCancellation) {
+    Growing({"{}"});
+    folly::CancellationSource source;
+    options.batch_size = 65536;
+    int batches = 0;
+    auto previous = grep::SetSegmentGrepBatchObserverForTesting([&] {
+        if (++batches == 2)
+            source.requestCancellation();
+    });
+    auto restore = folly::makeGuard([&] {
+        grep::SetSegmentGrepBatchObserverForTesting(std::move(previous));
+    });
+    Match(std::vector<int64_t>(200000, 0),
+          "/missing",
+          "hit",
+          FollyCancel,
+          &source);
+    EXPECT_EQ(batches, 2);
+}
+
+// Expose an evolved read schema while the physical snapshot still contains
+// only the original PK. Reopen itself installs default-filled columns.
+class LegacyJsonSegment : public ChunkedSegmentSealedImpl {
+ public:
+    using ChunkedSegmentSealedImpl::ChunkedSegmentSealedImpl;
+    SchemaPtr read_schema;
+    SchemaPtr
+    get_schema_snapshot() const override {
+        return read_schema ? read_schema
+                           : ChunkedSegmentSealedImpl::get_schema_snapshot();
+    }
+};
+
+TEST_F(JsonGrepTest, SchemaEvolution) {
+    auto legacy = std::make_unique<LegacyJsonSegment>(
+        original, empty_index_meta, SegcoreConfig::default_config(), 710203);
+    auto* sealed = legacy.get();
+    ASSERT_NO_FATAL_FAILURE(LoadLegacySegment(original, std::move(legacy)));
+    sealed->read_schema = schema;
+    for (bool reopened : {false, true}) {
+        if (reopened) {
+            sealed->read_schema.reset();
+            sealed->Reopen(schema);
+        }
+        for (int id : {101, 102}) {
+            options.field_id = id;
+            EXPECT_EQ(sealed->CaptureReadSnapshot()->GetColumn(FieldId(id)) !=
+                          nullptr,
+                      reopened);
+            EXPECT_TRUE(Match({0, 1}, "/message", ".*").empty());
+            if (id == 101)
+                EXPECT_TRUE(Match({0, 1}, "", ".*").empty());
+            else
+                EXPECT_EQ(Match({0, 1}, "", R"(\{\})"),
+                          (std::vector<int64_t>{0, 1}));
+        }
+    }
+}
+
 TEST_P(GrepScanTest, DefaultFilledTextWithoutLobPath) {
     if (std::get<0>(GetParam()) || std::get<1>(GetParam()) != DataType::TEXT)
         GTEST_SKIP() << "sealed TEXT only";
@@ -2254,44 +2872,7 @@ TEST_P(GrepScanTest, DefaultFilledTextWithoutLobPath) {
     auto old_schema = std::make_shared<Schema>();
     old_schema->AddField(FieldMeta((*schema)[FieldId(100)]));
     old_schema->set_primary_field_id(FieldId(100));
-    auto directory = storage::LocalDirectory::CreateOwned(
-        TestLocalPath, "grep-legacy-v2-XXXXXX", "Grep legacy V2 test");
-    const auto path = directory->Path() + "/0/0";
-    auto fs = GetDefaultArrowFileSystem();
-    ASSERT_TRUE(fs->CreateDir(directory->Path() + "/0").ok());
-    auto arrow_schema = old_schema->ConvertToArrowSchema();
-    std::vector<std::shared_ptr<arrow::Array>> arrays;
-    std::vector<int> group;
-    for (int i = 0; i < arrow_schema->num_fields(); ++i) {
-        arrow::Int64Builder builder;
-        ASSERT_TRUE(builder.AppendValues({0, 1, 2, 3}).ok());
-        arrays.push_back(builder.Finish().ValueOrDie());
-        group.push_back(i);
-    }
-    std::vector<std::string> paths{path};
-    std::vector<std::vector<int>> groups{group};
-    milvus_storage::StorageConfig storage_config;
-    auto writer = milvus_storage::PackedRecordBatchWriter::Make(
-        fs,
-        paths,
-        arrow_schema,
-        storage_config,
-        groups,
-        16 * 1024 * 1024,
-        ::parquet::default_writer_properties());
-    ASSERT_TRUE(writer.ok()) << writer.status();
-    ASSERT_TRUE(writer.ValueOrDie()
-                    ->Write(arrow::RecordBatch::Make(arrow_schema, 4, arrays))
-                    .ok());
-    ASSERT_TRUE(writer.ValueOrDie()->Close().ok());
-    LoadFieldDataInfo info;
-    info.storage_version = 2;
-    info.field_infos.emplace(
-        0, FieldBinlogInfo{0, 4, {4}, {96}, false, "", {path}});
-    segment.reset();
-    binlogs = std::move(directory);
-    segment = CreateSealedSegment(old_schema, empty_index_meta);
-    segment->LoadFieldData(info);
+    ASSERT_NO_FATAL_FAILURE(LoadLegacySegment(old_schema));
     auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
     sealed->Reopen(schema);
     const auto state = sealed->ToPublishedState(sealed->CaptureReadSnapshot());
