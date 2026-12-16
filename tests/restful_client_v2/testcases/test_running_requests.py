@@ -4,12 +4,14 @@ import json
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+from fcntl import LOCK_EX, LOCK_NB, flock
 from secrets import token_urlsafe
 from time import monotonic, sleep, time
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+import grpc
 import numpy as np
 import pytest
 import requests
@@ -209,8 +211,41 @@ def check_live_snapshot(previous, current):
         assert current["state"] == "Running" and current["queuedMs"] == previous["queuedMs"], (previous, current)
 
 
+@contextmanager
+def rest_workload_slot(tmp_path_factory):
+    # Local xdist workers share a parent basetemp even under the default scheduler.
+    path = tmp_path_factory.getbasetemp().parent / "running-requests-rest-workload.lock"
+    with path.open("a") as slot:
+        deadline = monotonic() + 240
+        while monotonic() < deadline:
+            try:
+                flock(slot, LOCK_EX | LOCK_NB)
+            except BlockingIOError:
+                sleep(0.05)
+            else:
+                yield
+                return
+        pytest.fail("Timed out waiting for the REST running-request workload slot")
+
+
+@pytest.fixture(autouse=True)
+def isolate_rest_search_workload(request, tmp_path_factory):
+    if hasattr(request.config, "workerinput") and "rest_search_workload" in request.fixturenames:
+        with rest_workload_slot(tmp_path_factory):
+            yield
+    else:
+        yield
+
+
 @pytest.fixture(scope="module")
-def rest_search_workload(rest, request, single_proxy_id):
+def rest_search_workload(rest, request, single_proxy_id, tmp_path_factory):
+    if hasattr(request.config, "workerinput"):
+        with rest_workload_slot(tmp_path_factory):
+            return prepare_rest_search_workload(rest, request, single_proxy_id)
+    return prepare_rest_search_workload(rest, request, single_proxy_id)
+
+
+def prepare_rest_search_workload(rest, request, single_proxy_id):
     collection = f"running_requests_{uuid4().hex}"
     filters = {"collectionName": collection}
     node_id = single_proxy_id
@@ -368,6 +403,7 @@ def test_rest_search_cancel_lifecycle(rest, rest_search_workload, running_reques
         suffix = uuid4().hex[:12]
         user, role = f"rr_rest_op_{suffix}", f"rr_rest_role_{suffix}"
         password = f"Rr_{token_urlsafe(24)}!"
+        role_description = f"running requests E2E owner {uuid4().hex}"
         admin = MilvusClient(uri=sdk_endpoint_for_rest(endpoint), token=admin_token, dedicated=True)
         cleanup.callback(admin.close)
         state = {"role": False, "uncertain_role": False, "user": False, "uncertain_user": False, "binding": False}
@@ -411,7 +447,7 @@ def test_rest_search_cancel_lifecycle(rest, rest_search_workload, running_reques
             state["role"] = True
             state["uncertain_role"] = True
             cleanup.callback(cleanup_role)
-            admin.create_role(role, timeout=10)
+            admin.create_role(role, description=role_description, timeout=10)
             state["uncertain_role"] = False
 
             pending_resource = "user"
@@ -437,11 +473,21 @@ def test_rest_search_cancel_lifecycle(rest, rest_search_workload, running_reques
                 cleanup.callback(cleanup_privilege, privilege, obj, db_name)
                 admin.grant_privilege_v2(role, privilege, obj, db_name=db_name, timeout=10)
             current_privilege = None
-        except MilvusException as error:
-            if error.code == 1100 and pending_resource in ("role", "user"):
-                # Create was rejected, including for a duplicate name. Never drop the existing resource.
-                state[pending_resource] = False
-            if error.code == 1401:
+        except (MilvusException, grpc.RpcError) as error:
+            if isinstance(error, MilvusException) and error.code == 1100:
+                if pending_resource == "role":
+                    # A retry can report a duplicate after the original CreateRole committed.
+                    state["role"] = False
+                    if role in admin.list_roles(timeout=10):
+                        state["role"] = admin.describe_role(role, timeout=10)["description"] == role_description
+                elif pending_resource == "user":
+                    state["user"] = False
+            denied = (
+                error.code() == grpc.StatusCode.PERMISSION_DENIED
+                if isinstance(error, grpc.RpcError)
+                else error.code == 1401
+            )
+            if denied:
                 if pending_resource is not None:
                     state[pending_resource] = False
                     if pending_resource in ("role", "user"):

@@ -32,7 +32,6 @@ from common.running_requests import (
     dql_rpc_attempts,
     int64_value,
     load_running_request_schema_collection,
-    management_call,
     management_records,
     post_running_requests_rest,
     prepare_running_request_external_collection,
@@ -240,7 +239,7 @@ def assert_request_progress(row, snapshot):
 
 
 def management_snapshot(row):
-    """Project an SDK request onto the fields shared with management_call."""
+    """Project an SDK request onto the fields shared with REST management snapshots."""
     return {
         "id": row.request_id,
         "trace": row.trace_id,
@@ -254,11 +253,29 @@ def management_snapshot(row):
         "cancellable": row.cancellable,
         "expr": row.expr,
         "address": row.client_addr,
+        "nq": row.nq,
+        "topk": row.topk,
+        "startTimeMs": row.start_time_ms,
+        "queuedMs": row.queued_ms,
+        "elapsedMs": row.elapsed_ms,
     }
 
 
 def assert_management_progress(previous, current):
-    for key in ("id", "trace", "proxy", "kind", "user", "db", "collection", "expr", "address"):
+    for key in (
+        "id",
+        "trace",
+        "proxy",
+        "kind",
+        "user",
+        "db",
+        "collection",
+        "expr",
+        "address",
+        "nq",
+        "topk",
+        "startTimeMs",
+    ):
         assert current[key] == previous[key], (key, previous, current)
     for row in (previous, current):
         assert row["cancellable"] is True and row["state"] in {"Queued", "Running"}, row
@@ -268,8 +285,9 @@ def assert_management_progress(previous, current):
         if row["state"] == "Running":
             assert tasks, row
     assert set(previous["tasks"]) <= set(current["tasks"]), (previous, current)
+    assert current["elapsedMs"] >= previous["elapsedMs"], (previous, current)
     if previous["state"] == "Running":
-        assert current["state"] == "Running", current
+        assert current["state"] == "Running" and current["queuedMs"] == previous["queuedMs"], current
 
 
 def assert_complete_cancel_nodes(result, owners):
@@ -506,51 +524,56 @@ class TestRunningRequestsLifecycle:
         with ThreadPoolExecutor(max_workers=len(expressions)) as pool:
             completed_baseline = baselines(completed_expr)
             completed_vectors = probes[np.arange(512) % len(probes)]
-            completed_trace = uuid4().hex
-            with dql_rpc_attempts(app) as completed_attempts:
-                observation_ready = Event()
-                completed = None
+            for _ in range(3):
+                completed_trace = uuid4().hex
+                with dql_rpc_attempts(app) as completed_attempts:
+                    observation_ready = Event()
+                    completed = None
 
-                def observe_completed():
-                    deadline = monotonic() + 30
-                    observation_ready.set()
-                    while monotonic() < deadline:
-                        matches = [
-                            row
-                            for row in management_records(operator, collection_name=collection)
-                            if row.type == "Search" and row.trace_id == completed_trace
-                        ]
-                        if matches:
-                            assert len(matches) == 1, matches
-                            assert matches[0].collection_name == collection, (collection, matches[0])
-                            assert matches[0].expr == completed_expr, (completed_expr, matches[0])
-                            return matches[0]
-                        if completed is not None and completed.done():
-                            completed.result()
-                            pytest.fail("Search completed before List captured the expected trace")
-                        sleep(0.01)
-                    pytest.fail("List did not capture completed-probe Search within 30 seconds")
+                    def observe_completed():
+                        deadline = monotonic() + 30
+                        observation_ready.set()
+                        while monotonic() < deadline:
+                            matches = [
+                                row
+                                for row in management_records(operator, collection_name=collection)
+                                if row.type == "Search" and row.trace_id == completed_trace
+                            ]
+                            if matches:
+                                assert len(matches) == 1, matches
+                                assert matches[0].collection_name == collection, (collection, matches[0])
+                                assert matches[0].expr == completed_expr, (completed_expr, matches[0])
+                                return matches[0]
+                            if completed is not None and completed.done():
+                                completed.result()
+                                return None
+                            sleep(0.01)
+                        pytest.fail("List did not capture completed-probe Search within 30 seconds")
 
-                observer = pool.submit(observe_completed)
-                assert observation_ready.wait(timeout=5)
-                completed = pool.submit(
-                    search_for_management,
-                    app,
-                    collection,
-                    completed_vectors,
-                    completed_expr,
-                    client_request_id=completed_trace,
-                )
-                completed_row = observer.result(timeout=35)
-                assert_live_request(completed_row)
-                assert (completed_row.nq, completed_row.topk) == (len(completed_vectors), TOPK), completed_row
-                completed_id = completed_row.request_id
-                completed_results = completed.result(timeout=90)
-                assert completed_attempts == {completed_expr: 1}, (
-                    "The completed Search must return from the RPC observed in List",
-                    completed_attempts,
-                )
-            check_batch(completed_results, completed_baseline, 512)
+                    observer = pool.submit(observe_completed)
+                    assert observation_ready.wait(timeout=5)
+                    completed = pool.submit(
+                        search_for_management,
+                        app,
+                        collection,
+                        completed_vectors,
+                        completed_expr,
+                        client_request_id=completed_trace,
+                    )
+                    completed_row = observer.result(timeout=35)
+                    completed_results = completed.result(timeout=90)
+                    assert completed_attempts == {completed_expr: 1}, (
+                        "The completed Search must return from the RPC observed in List",
+                        completed_attempts,
+                    )
+                check_batch(completed_results, completed_baseline, 512)
+                if completed_row is not None:
+                    break
+            else:
+                pytest.fail("List did not capture any of three successful completed-ID probes")
+            assert_live_request(completed_row)
+            assert (completed_row.nq, completed_row.topk) == (len(completed_vectors), TOPK), completed_row
+            completed_id = completed_row.request_id
             assert not management_records(
                 operator, owning_proxy_id=completed_row.proxy_id, collection_name=collection
             ), "The completed Search left a request registered"
@@ -633,7 +656,7 @@ class TestRunningRequestsLifecycle:
                 result = operator.cancel_requests(ids, reason=reason, timeout=10)
                 assert_complete_cancel_nodes(result, {owner})
                 return result.canceled, result.not_found, result.undetermined
-            result = management_call("rest", running_requests_endpoint, token, "cancel", ids=ids, reason=reason)
+            result = rest_management_call(running_requests_endpoint, token, "cancel", ids=ids, reason=reason)
             assert result["code"] == 0 and owner in result["nodes"], result
             return result["rows"], result["not_found"], result["undetermined"]
 
@@ -898,6 +921,54 @@ def checked_rest_management_data(body, action, *, expected_owners=()):
         if row["state"] == "Running":
             assert task_ids, row
     return data
+
+
+def rest_management_call(uri, token, action, *, collection="", ids=(), reason="", db=""):
+    headers = {"Accept-Type-Allow-Int64": "true"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    payload = {"collectionName": collection} if action == "list" else {"requestIds": list(ids), "reason": reason}
+    if action == "list" and db:
+        payload["dbName"] = db
+    response = post_running_requests_rest(uri, f"requests/running/{action}", json=payload, headers=headers, timeout=10)
+    response.raise_for_status()
+    data = checked_rest_management_data(response.json(), action)
+    rows = []
+    for row in data["requests" if action == "list" else "canceled"]:
+        if action == "list":
+            assert not collection or row["collectionName"] == collection, row
+            assert not db or row["dbName"] == db, row
+        assert row["type"] in {"Search", "HybridSearch", "Query"}, row
+        assert all(type(task) is int for task in row["taskIds"]), row
+        rows.append(
+            dict(
+                id=row["requestId"],
+                trace=row["traceId"],
+                proxy=row["proxyId"],
+                tasks=row["taskIds"],
+                kind=row["type"],
+                user=row["user"],
+                db=row["dbName"],
+                state=row["state"],
+                collection=row["collectionName"],
+                cancellable=row["cancellable"],
+                expr=row["expr"],
+                address=row["clientAddr"],
+                **{field: row[field] for field in ("nq", "topk", "startTimeMs", "queuedMs", "elapsedMs")},
+            )
+        )
+    not_found, undetermined = [], []
+    if action == "cancel":
+        not_found, undetermined = data["notFound"], data["undetermined"]
+        for outcome in (not_found, undetermined):
+            assert isinstance(outcome, list) and all(isinstance(item, str) and item for item in outcome), data
+    return dict(
+        code=0,
+        rows=rows,
+        nodes={node["nodeId"] for node in data["nodeResults"]},
+        not_found=not_found,
+        undetermined=undetermined,
+    )
 
 
 def assert_rest_request_progress(row, snapshot):
@@ -1563,6 +1634,25 @@ class TestRunningRequestsIndexes:
         else:
             first_scores = [hit["distance"] for hit in baseline[0]]
             assert any([hit["distance"] for hit in hits] != first_scores for hits in baseline[1:]), path
+        if path == "binary":
+            # Reconstruct the seeded BIN_FLAT data and compute Hamming distances by query slot.
+            rng = np.random.default_rng(13)
+            stored = rng.integers(0, 256, (row_count, 16), dtype=np.uint8)
+            eligible_ids = np.arange(row_count)[np.arange(row_count) % 4 >= 2]
+            popcount = np.unpackbits(np.arange(256, dtype=np.uint8)[:, None], axis=1).sum(axis=1)
+
+            def check_binary_slots(results):
+                for probe, hits in zip(queries[control_expr][:2], results[:2]):
+                    distances = popcount[stored[eligible_ids] ^ np.frombuffer(probe, dtype=np.uint8)].sum(axis=1)
+                    scores = np.sort(distances)[:TOPK]
+                    ids = [hit["id"] for hit in hits]
+                    assert len(ids) == len(set(ids)) == TOPK
+                    assert all(0 <= pk < row_count and pk % 4 >= 2 for pk in ids)
+                    actual = popcount[stored[ids] ^ np.frombuffer(probe, dtype=np.uint8)].sum(axis=1)
+                    np.testing.assert_array_equal(actual, scores)
+                    np.testing.assert_array_equal([hit["distance"] for hit in hits], scores)
+
+            check_binary_slots(baseline)
         start = Barrier(2)
 
         def invoke(expr):
@@ -1598,6 +1688,8 @@ class TestRunningRequestsIndexes:
             assert attempts == dict.fromkeys(calls, 1), attempts
             if path == "bm25":
                 assert_bm25_matches(queries[control_expr], control_hits)
+            if path == "binary":
+                check_binary_slots(control_hits)
             assert_ranked_control(
                 control_hits,
                 baseline,
@@ -1631,7 +1723,7 @@ class TestRunningRequestsIndexes:
         reason = f"rest-indexed-cancel-{uuid4().hex}"
 
         def records(*, owning_proxy_id=None):
-            result = management_call("rest", uri, token, "list", collection=collection)
+            result = rest_management_call(uri, token, "list", collection=collection)
             assert result["code"] == 0, result
             if owning_proxy_id is not None:
                 assert owning_proxy_id in result["nodes"], result
@@ -1686,7 +1778,7 @@ class TestRunningRequestsIndexes:
             else:
                 pytest.fail("REST List did not capture indexed Search")
             assert not call.done(), "Indexed Search completed before REST Cancel"
-            canceled = management_call("rest", uri, token, "cancel", ids=[request_id], reason=reason)
+            canceled = rest_management_call(uri, token, "cancel", ids=[request_id], reason=reason)
             assert canceled["code"] == 0, canceled
             assert owning_proxy_id in canceled["nodes"], canceled
             assert [row["id"] for row in canceled["rows"]] == [request_id], canceled
@@ -1890,7 +1982,7 @@ class TestRunningRequestsIterators:
                         deadline = monotonic() + 30
                         observation_ready.set()
                         while monotonic() < deadline:
-                            listed = management_call(transport, uri, token, "list", collection=collection)
+                            listed = rest_management_call(uri, token, "list", collection=collection)
                             assert listed["code"] == 0, listed
                             matches = [
                                 record
@@ -1920,7 +2012,7 @@ class TestRunningRequestsIterators:
                         listed,
                     )
                     assert not call.done(), "Iterator completed before REST Cancel"
-                    result = management_call(transport, uri, token, "cancel", ids=[listed_row["id"]], reason=reason)
+                    result = rest_management_call(uri, token, "cancel", ids=[listed_row["id"]], reason=reason)
                     assert result["code"] == 0, result
                     assert [record["id"] for record in result["rows"]] == [listed_row["id"]], result
                     assert result["not_found"] == result["undetermined"] == [], result
@@ -2083,7 +2175,9 @@ class TestRunningRequestsSchema:
                 hit = entity = result["data"][0]
                 assert type(hit["distance"]) in (int, float), hit
             pk = hit["id"]
-            assert (type(pk) is int and pk == expected_pk) or (type(pk) is str and pk == str(expected_pk)), hit
+            assert (type(pk) is int and pk == expected_pk) or (
+                not sdk_search and type(pk) is str and pk == str(expected_pk)
+            ), hit
             assert hit["distance"] == pytest.approx(distance, abs=distance_tolerance), hit
             return entity
 
@@ -2096,7 +2190,7 @@ class TestRunningRequestsSchema:
                 for row, expected in ((entity, 7), (explicit, 9)):
                     value = row["extra"]
                     assert (type(value) is int and value == expected) or (
-                        type(value) is str and value == str(expected)
+                        not sdk_search and type(value) is str and value == str(expected)
                     ), row
 
         check_control()
@@ -2188,8 +2282,8 @@ class TestRunningRequestsSnapshots:
             assert row.expr == expected and row.trace_id == trace_id, row
             expected_db = running_requests_database(running_requests_endpoint)
             assert row.db_name == expected_db, row
-            listed = management_call(
-                "rest", running_requests_endpoint, token, "list", collection=collection, db=expected_db
+            listed = rest_management_call(
+                running_requests_endpoint, token, "list", collection=collection, db=expected_db
             )
             assert listed["code"] == 0, listed
             (record,) = [item for item in listed["rows"] if item["id"] == row.request_id]
@@ -2375,11 +2469,13 @@ class TestRunningRequestsStructArray:
         assert not management_records(operator, collection_name=collection)
         expr = "MATCH_ANY(chunks, $[value] == 0)"
         reason = f"struct-cancel-{uuid4().hex}"
+        database = running_requests_database(running_requests_endpoint)
+        trace_id = uuid4().hex
         query = EmbeddingList()
         probe = np.random.default_rng(14).random(STRUCT_DIM).tolist()
         query.add(probe)
 
-        def invoke(nq):
+        def invoke(nq, **options):
             if kind == "Search":
                 return app.search(
                     collection,
@@ -2389,9 +2485,10 @@ class TestRunningRequestsStructArray:
                     limit=10,
                     search_params={"metric_type": "MAX_SIM_COSINE", "params": {"ef": 64}},
                     timeout=90,
+                    **options,
                 )
             return app.query(
-                collection, filter=expr, output_fields=["id", "chunks"], limit=STRUCT_ROWS // 2, timeout=90
+                collection, filter=expr, output_fields=["id", "chunks"], limit=STRUCT_ROWS // 2, timeout=90, **options
             )
 
         baseline = invoke(1)
@@ -2402,16 +2499,17 @@ class TestRunningRequestsStructArray:
             assert_struct_query_rows(baseline, list(range(0, STRUCT_ROWS, 2)), embeddings)
 
         with dql_rpc_attempts(app) as attempts, ThreadPoolExecutor(max_workers=1) as pool:
-            call = pool.submit(invoke, 1536)
+            call = pool.submit(invoke, 1536, client_request_id=trace_id)
             row = wait_for_requests(operator, collection, {expr: call}, kind)[expr]
+            assert row.db_name == database and row.trace_id == trace_id, row
             if transport == "rest":
                 uri = f"{running_requests_endpoint}"
-                listed = management_call(transport, uri, token, "list", collection=collection)
+                listed = rest_management_call(uri, token, "list", collection=collection, db=database)
                 assert listed["code"] == 0 and row.proxy_id in listed["nodes"], listed
                 (listed_row,) = [record for record in listed["rows"] if record["id"] == row.request_id]
                 assert_management_progress(management_snapshot(row), listed_row)
                 assert not call.done(), "StructArray DQL completed before Cancel"
-                result = management_call(transport, uri, token, "cancel", ids=[listed_row["id"]], reason=reason)
+                result = rest_management_call(uri, token, "cancel", ids=[listed_row["id"]], reason=reason)
                 assert result["code"] == 0 and row.proxy_id in result["nodes"], result
                 assert result["not_found"] == result["undetermined"] == [], result
                 (canceled_row,) = result["rows"]
@@ -2450,6 +2548,8 @@ class TestRunningRequestsStructArray:
         assert not management_records(operator, collection_name=collection)
         uri = f"{running_requests_endpoint}"
         expr = "MATCH_ANY(chunks, $[value] == 0)"
+        database = running_requests_database(uri)
+        trace_id = uuid4().hex
         reason = f"rest-struct-cancel-{uuid4().hex}"
         vector = np.random.default_rng(14).random(STRUCT_DIM).tolist()
 
@@ -2467,10 +2567,13 @@ class TestRunningRequestsStructArray:
                 if control:
                     # Keep an ineligible row in the candidate set to exercise MATCH_ANY.
                     payload["filter"] = f"id in [0, 1, 2] and {expr}"
+            headers = {"Authorization": f"Bearer {token}"} if token else {}
+            if not control:
+                headers["traceparent"] = f"00-{trace_id}-{uuid4().hex[:16]}-00"
             response = post_running_requests_rest(
                 uri,
                 f"entities/{kind.lower()}",
-                headers={"Authorization": f"Bearer {token}"} if token else {},
+                headers=headers,
                 json=payload,
                 timeout=90,
             )
@@ -2478,7 +2581,7 @@ class TestRunningRequestsStructArray:
             return response.json()
 
         def records(*, owning_proxy_id=None):
-            result = management_call("rest", uri, token, "list", collection=collection)
+            result = rest_management_call(uri, token, "list", collection=collection, db=database)
             assert result["code"] == 0, result
             if owning_proxy_id is not None:
                 assert owning_proxy_id in result["nodes"], result
@@ -2503,6 +2606,11 @@ class TestRunningRequestsStructArray:
                 if matches:
                     assert len(matches) == 1, matches
                     (listed_row,) = matches
+                    assert (listed_row["db"], listed_row["collection"], listed_row["trace"]) == (
+                        database,
+                        collection,
+                        trace_id,
+                    ), listed_row
                     request_id = listed_row["id"]
                     owner = listed_row["proxy"]
                     break
@@ -2511,7 +2619,7 @@ class TestRunningRequestsStructArray:
             else:
                 pytest.fail("REST List did not capture StructArray DQL")
             assert not call.done(), "REST StructArray DQL completed before Cancel"
-            canceled = management_call("rest", uri, token, "cancel", ids=[request_id], reason=reason)
+            canceled = rest_management_call(uri, token, "cancel", ids=[request_id], reason=reason)
             assert canceled["code"] == 0 and [row["id"] for row in canceled["rows"]] == [request_id], canceled
             assert owner in canceled["nodes"], canceled
             (snapshot,) = canceled["rows"]

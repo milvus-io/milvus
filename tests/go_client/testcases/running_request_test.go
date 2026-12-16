@@ -249,13 +249,7 @@ func TestListAndCancelRunningSearch(t *testing.T) {
 	const mismatchReason = "go sdk nonmatching owner cancellation"
 	if operatorToken := os.Getenv("MILVUS_RUNNING_REQUEST_REST_OPERATOR_TOKEN"); operatorToken != "" {
 		operatorCfg := hp.GetDefaultClientConfig()
-		username, password, isPassword := strings.Cut(operatorToken, ":")
-		operatorCfg.Username, operatorCfg.Password, operatorCfg.APIKey = "", "", ""
-		if isPassword {
-			operatorCfg.Username, operatorCfg.Password = username, password
-		} else {
-			operatorCfg.APIKey = operatorToken
-		}
+		operatorCfg.Username, operatorCfg.Password, operatorCfg.APIKey = "", "", operatorToken
 		privileged := hp.CreateMilvusClient(ctx, t, operatorCfg)
 		assertRunningSearchWrongUserFilter(t, ctx, privileged.Client, running)
 		mismatch, err := privileged.CancelRequests(ctx, client.NewCancelRequestsOption(running.ID).
