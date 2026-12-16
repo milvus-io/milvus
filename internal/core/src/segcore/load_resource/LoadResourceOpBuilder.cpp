@@ -85,15 +85,6 @@ BuildPreparedResourcePlan(const SegmentLoadInfo& target,
     for (const auto& action : actions) {
         action->Estimate(ctx);
     }
-    const auto pk = fields->get_primary_field_id();
-    const bool builds_pk =
-        !diff.pk_index_warmup.empty() &&
-        (plan.storage_version < 2 || diff.pk_index_warmup == "sync");
-
-    if (builds_pk && pk) {
-        plan.ops.emplace_back(BuildSystemPkOp{(*fields)[*pk].get_data_type(),
-                                              diff.pk_index_sorted});
-    }
     return plan;
 }
 

@@ -39,6 +39,14 @@ struct LoadEstimateContext {
         if (!resolved) {
             Resolver(plan, target, diff, supplied, retained, planned_raw_heap)
                 .Resolve();
+            // Installing the primary column also installs the PK slot.
+            // Its warmup must be charged once across split projections.
+            const auto pk = plan.fields->get_primary_field_id();
+            if (pk && !diff.pk_index_warmup.empty() &&
+                (plan.storage_version < 2 || diff.pk_index_warmup == "sync")) {
+                plan.ops.emplace_back(load_resource::BuildSystemPkOp{
+                    (*plan.fields)[*pk].get_data_type(), diff.pk_index_sorted});
+            }
             resolved = true;
         }
     }
