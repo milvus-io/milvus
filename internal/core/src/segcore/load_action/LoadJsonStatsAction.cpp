@@ -14,7 +14,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "segcore/load_action/LoadAction.h"
+#include "segcore/load_action/LoadJsonStatsAction.h"
+#include "common/Utils.h"
+#include "storage/ThreadPools.h"
 #include "segcore/load_action/LoadEstimateContext.h"
 #include "segcore/load_action/LoadExecutionContext.h"
 
@@ -31,12 +33,13 @@ using JsonBatch = decltype(LoadDiff::json_stats_to_load);
 
 class LoadJsonStatsAction final : public ILoadAction {
  public:
-    explicit LoadJsonStatsAction(const JsonBatch& files)
-        : ILoadAction(Phase::JsonStats), files_(files) {
+    explicit LoadJsonStatsAction(JsonBatch files)
+        : ILoadAction(Phase::JsonStats), files_(std::move(files)) {
     }
 
     void
     Estimate(LoadEstimateContext& ctx) const override {
+        uint64_t scratch = 0;
         const auto& logs = ctx.target.GetJsonKeyStatsLogs();
         for (const auto& [id, load] : files_) {
             const auto it = logs.find(id.get());
@@ -45,11 +48,20 @@ class LoadJsonStatsAction final : public ILoadAction {
                 memory > 0 || load->stats_size() > 0 || load->files_size() == 0,
                 "missing JSON stats size for field {}",
                 id.get());
+            // The log covers all files. Until meta.json has its own size,
+            // reserve one encoded input per active field for the read buffer.
+            // This models staging only, not future lazy cache misses.
+            if (load->files_size() > 0) {
+                const auto bytes =
+                    load->stats_size() > 0 ? load->stats_size() : memory;
+                scratch = SaturatingAdd(scratch, static_cast<uint64_t>(bytes));
+            }
             ctx.plan.ops.emplace_back(
                 load_resource::LoadJsonStatsOp{std::max<int64_t>(0, memory),
                                                load->stats_size(),
                                                load->enable_mmap()});
         }
+        ctx.plan.json_scratch = std::max(ctx.plan.json_scratch, scratch);
     }
 
     void
@@ -63,6 +75,26 @@ class LoadJsonStatsAction final : public ILoadAction {
 };
 }  // namespace
 
+// A wave is one action. Waiting for each wave makes the planned bound
+// independent of executor resizing between preparation and execution.
+void
+AppendJsonStatsWaves(const decltype(LoadDiff::json_stats_to_load)& batch,
+                     size_t width,
+                     LoadActions& out) {
+    AssertInfo(width > 0, "JSON stats wave width must be positive");
+    auto it = batch.begin();
+    for (size_t remaining = batch.size(); remaining > 0;) {
+        const auto size = std::min(width, remaining);
+        JsonBatch wave;
+        wave.reserve(size);
+        for (size_t i = 0; i < size; ++i) {
+            wave.insert(*it++);
+        }
+        out.push_back(std::make_unique<LoadJsonStatsAction>(std::move(wave)));
+        remaining -= size;
+    }
+}
+
 void
 PrepareJsonStats(const SegmentLoadInfo&,
                  const LoadDiff& diff,
@@ -70,7 +102,9 @@ PrepareJsonStats(const SegmentLoadInfo&,
     for (const auto* batch :
          {&diff.json_stats_to_load, &diff.json_stats_to_replace}) {
         if (!batch->empty()) {
-            out.push_back(std::make_unique<LoadJsonStatsAction>(*batch));
+            const size_t width = ComputeThreadPoolMaxThreads(
+                MIDDLE_PRIORITY_THREAD_CORE_COEFFICIENT.load());
+            AppendJsonStatsWaves(*batch, width, out);
         }
     }
 }

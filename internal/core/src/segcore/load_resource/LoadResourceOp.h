@@ -180,6 +180,7 @@ struct PreparedResourcePlan {
     int64_t rows{};
     std::deque<Descriptor> descriptors;
     std::deque<ResolvedProjection> projections;
+    uint64_t json_scratch{0};
     std::vector<LoadResourceOp> ops;
 };
 

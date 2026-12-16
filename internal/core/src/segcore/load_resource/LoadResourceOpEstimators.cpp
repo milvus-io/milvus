@@ -529,6 +529,8 @@ LoadDiffResourceEstimate
 EstimatePreparedResourcePlan(const PreparedResourcePlan& plan,
                              const RuntimeLimits& limits) {
     ResourceLedger ledger;
+    ledger.AddPrivateOverhead({plan.json_scratch, 0});
+    ledger.AddNonEvictable({plan.json_scratch, 0});
     const EstimateOp estimate{plan, limits, ledger};
     for (const auto& op : plan.ops) {
         std::visit(estimate, op);
