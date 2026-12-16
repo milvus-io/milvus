@@ -125,10 +125,10 @@ type Task interface {
 }
 
 type baseTask struct {
-	// ctxMu guards rootCtx/ctx/stepCancel/armedStep, which are read
-	// concurrently by Context()/Cancel()/Fail() from the scheduler loop and
-	// the executor's per-action goroutines, and swapped on every call to
-	// ActivateDeadline.
+	// ctxMu is a leaf mutex guarding context/deadline fields (rootCtx, ctx,
+	// stepCancel, baseTimeout, timeout, armedStep) and serializing lifecycle
+	// transitions (SetStatus, StepUp, Cancel, Fail, Err) so that once a task
+	// leaves TaskStatusStarted, its status, step, and err are permanently frozen.
 	ctxMu sync.Mutex
 	// rootCtx/rootCancel are deadline-free (only canceled by Cancel/Fail/
 	// parent cancellation) and never replaced; every per-step deadline in ctx
@@ -315,6 +315,11 @@ func (task *baseTask) Status() Status {
 }
 
 func (task *baseTask) SetStatus(status Status) {
+	task.ctxMu.Lock()
+	defer task.ctxMu.Unlock()
+	if status == TaskStatusSucceeded && task.status.Load() != TaskStatusStarted {
+		return
+	}
 	task.status.Store(status)
 }
 
@@ -345,36 +350,40 @@ func (task *baseTask) Err() error {
 }
 
 func (task *baseTask) Cancel(err error) {
-	if task.canceled.CompareAndSwap(false, true) {
-		task.ctxMu.Lock()
-		rootCancel := task.rootCancel
-		task.err = err
+	task.ctxMu.Lock()
+	if !task.canceled.CompareAndSwap(false, true) {
 		task.ctxMu.Unlock()
-		rootCancel()
-		if task.Status() != TaskStatusSucceeded {
-			task.SetStatus(TaskStatusCanceled)
-		}
-		close(task.doneCh)
-		if task.span != nil {
-			task.span.End()
-		}
+		return
+	}
+	rootCancel := task.rootCancel
+	task.err = err
+	if task.status.Load() != TaskStatusSucceeded {
+		task.status.Store(TaskStatusCanceled)
+	}
+	task.ctxMu.Unlock()
+	rootCancel()
+	close(task.doneCh)
+	if task.span != nil {
+		task.span.End()
 	}
 }
 
 func (task *baseTask) Fail(err error) {
-	if task.canceled.CompareAndSwap(false, true) {
-		task.ctxMu.Lock()
-		rootCancel := task.rootCancel
-		task.err = err
+	task.ctxMu.Lock()
+	if !task.canceled.CompareAndSwap(false, true) {
 		task.ctxMu.Unlock()
-		rootCancel()
-		if task.Status() != TaskStatusSucceeded {
-			task.SetStatus(TaskStatusFailed)
-		}
-		close(task.doneCh)
-		if task.span != nil {
-			task.span.End()
-		}
+		return
+	}
+	rootCancel := task.rootCancel
+	task.err = err
+	if task.status.Load() != TaskStatusSucceeded {
+		task.status.Store(TaskStatusFailed)
+	}
+	task.ctxMu.Unlock()
+	rootCancel()
+	close(task.doneCh)
+	if task.span != nil {
+		task.span.End()
 	}
 }
 
@@ -413,6 +422,11 @@ func (task *baseTask) Step() int {
 }
 
 func (task *baseTask) StepUp() int {
+	task.ctxMu.Lock()
+	defer task.ctxMu.Unlock()
+	if task.status.Load() != TaskStatusStarted {
+		return int(task.step.Load())
+	}
 	return int(task.step.Inc())
 }
 

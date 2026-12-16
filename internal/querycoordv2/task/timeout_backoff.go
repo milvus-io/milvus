@@ -48,16 +48,18 @@ import (
 )
 
 const (
-	timeoutBackoffTTL         = 30 * time.Minute
-	timeoutBackoffPruneCutoff = 100_000
+	timeoutBackoffTTL           = 30 * time.Minute
+	timeoutBackoffPruneCutoff   = 100_000
+	timeoutBackoffPruneInterval = time.Minute
 )
 
 // timeoutLadder remembers which keys last failed or were canceled on their
 // execution deadline.
 type timeoutLadder struct {
-	mu  sync.Mutex
-	m   map[string]time.Time // key -> time of the last deadline failure
-	now func() time.Time
+	mu        sync.Mutex
+	m         map[string]time.Time // key -> time of the last deadline failure
+	lastPrune time.Time
+	now       func() time.Time
 }
 
 func newTimeoutLadder() *timeoutLadder {
@@ -114,12 +116,13 @@ func (l *timeoutLadder) recordTimeout(key string) {
 		l.m = make(map[string]time.Time)
 	}
 	l.m[key] = now
-	if len(l.m) > timeoutBackoffPruneCutoff {
+	if len(l.m) > timeoutBackoffPruneCutoff && (l.lastPrune.IsZero() || now.Sub(l.lastPrune) >= timeoutBackoffPruneInterval) {
 		for k, at := range l.m {
 			if now.Sub(at) > timeoutBackoffTTL {
 				delete(l.m, k)
 			}
 		}
+		l.lastPrune = now
 	}
 }
 

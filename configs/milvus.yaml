@@ -591,9 +591,18 @@ queryCoord:
   autoBalanceInterval: 3000 # the interval for triggerauto balance
   checkIndexInterval: 10000
   channelTaskTimeout: 120000 # 2 minutes
-  channelTaskRetryTimeout: 600000 # 10 minutes, timeout for retrying a channel watch after DeadlineExceeded (0 disables escalation; for initial Load, ensure loadTimeoutSeconds covers base + retry if needed)
+  # Timeout, in milliseconds, of a channel watch retried for the same (replica, channel) after its previous
+  # attempt ended on the deadline (10 minutes), including retries reassigned to another node in the same
+  # replica, so a delegator that needs longer to catch up converges instead of being killed and retried
+  # forever. Completing the watch step resets it; 0 disables escalation. For initial collection/partition
+  # Load, ensure queryCoord.loadTimeoutSeconds covers base + retry if needed.
+  channelTaskRetryTimeout: 600000
   segmentTaskTimeout: 300000 # 5 minutes
-  segmentTaskRetryTimeout: 600000 # 10 minutes, timeout for retrying a segment load after DeadlineExceeded (0 disables escalation; for initial Load, ensure loadTimeoutSeconds covers base + retry if needed)
+  # Timeout, in milliseconds, of a segment load retried for the same (replica, segment) after its previous
+  # attempt ended on the deadline (10 minutes), so an oversized segment is not canceled and retried forever.
+  # Completing the load step resets it; 0 disables escalation. For initial collection/partition Load, ensure
+  # queryCoord.loadTimeoutSeconds covers base + retry if needed.
+  segmentTaskRetryTimeout: 600000
   distPullInterval: 500
   dispatchInterval: 500
   heartbeatAvailableInterval: 10000 # 10s, Only QueryNodes which fetched heartbeats within the duration are available
