@@ -65,6 +65,16 @@
 #include "index/scalar/json/JsonProjectedIndexLoad.h"
 #include "nlohmann/json.hpp"
 
+#ifdef MILVUS_BITMAP_TEST_HOOKS
+#include "index/test_utils/BitmapLoadTestHooks.h"
+#include "storage/test_utils/FileWriterTestAccessor.h"
+
+namespace milvus::index::test {
+thread_local std::weak_ptr<BitmapTestSlot> last_bitmap_slot;
+std::atomic<size_t> last_frozen_writer_capacity{0};
+}  // namespace milvus::index::test
+#endif
+
 namespace milvus::index {
 namespace {
 
@@ -698,6 +708,10 @@ DecodeFrozenPostings(const uint8_t* data,
                 file->Path(),
                 storage::io::GetPriorityFromLoadPriority(priority),
                 opts.bitmap_writer_buffer_size);
+#ifdef MILVUS_BITMAP_TEST_HOOKS
+            test::last_frozen_writer_capacity =
+                storage::FileWriterTestAccessor::BufferSize(*writer);
+#endif
         };
         if (use_async) {
             co_await storage::RunLocalFileIOAsync(local_io, priority);
@@ -1199,6 +1213,12 @@ BitmapIndexLoader::LoadTyped(milvus::OpContext* context,
                             BitmapPostingStorage<T, Posting>>>(
                             cache, use_async, std::move(load)),
                         context);
+#ifdef MILVUS_BITMAP_TEST_HOOKS
+    if constexpr (std::is_same_v<T, int64_t> &&
+                  std::is_same_v<Posting, roaring::Roaring>) {
+        test::last_bitmap_slot = slot;
+    }
+#endif
     return CreateBitmapIndex<T, Posting>(
         std::move(slot),
         metadata,
