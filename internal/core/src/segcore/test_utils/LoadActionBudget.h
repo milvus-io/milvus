@@ -18,7 +18,6 @@
 
 #include <cstdio>
 #include <fstream>
-#include <thread>
 #include "gtest/gtest.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/SegmentResourceEstimator.h"
@@ -27,12 +26,12 @@ namespace milvus::segcore::test_budget {
 using Plan = ChunkedSegmentSealedImpl::PreparedLoadPlan;
 
 inline uint64_t
-ReadRss() {
+ReadRss(const char* format) {
     std::ifstream status("/proc/self/status");
     std::string line;
     while (std::getline(status, line)) {
         unsigned long long kib;
-        if (std::sscanf(line.c_str(), "VmRSS: %llu kB", &kib) == 1) {
+        if (std::sscanf(line.c_str(), format, &kib) == 1) {
             return kib * 1024;
         }
     }
@@ -65,41 +64,23 @@ struct Sample final : ILoadAction {
 
     void
     Execute(LoadExecutionContext& ctx) const override {
-        uint64_t peak = 0;
-        size_t samples = 0;
-        bool valid = true;
-        auto read = [&] {
-            const auto rss = ReadRss();
-            valid &= rss != 0;
-            peak = std::max(peak, rss);
-            ++samples;
-        };
-        std::atomic<bool> ready{false};
-        std::atomic<bool> start{false};
-        std::jthread watcher([&](std::stop_token stop) {
-            (void)ReadRss();
-            ready.store(true);
-            while (!stop.stop_requested()) {
-                if (start.load()) {
-                    read();
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            }
-        });
-        while (!ready.load()) {
-            std::this_thread::yield();
-        }
-        const auto baseline = ReadRss();
-        start.store(true);
+        // Each fixture owns a separate process. Reset only its RSS high
+        // water mark (Linux clear_refs mode 5). A polling thread perturbs
+        // sub-page budgets and misses allocations freed between samples.
+        (void)ReadRss("VmHWM: %llu kB");
+        std::ofstream reset("/proc/self/clear_refs");
+        reset << "5";
+        reset.close();
+        ASSERT_TRUE(reset.good());
+        const auto baseline = ReadRss("VmRSS: %llu kB");
         inner->Execute(ctx);
-        watcher.request_stop();
-        watcher.join();
-        read();
-        ASSERT_TRUE(valid && baseline > 0);
+        const auto peak = ReadRss("VmHWM: %llu kB");
+        ASSERT_GT(baseline, 0);
+        ASSERT_GE(peak, baseline);
         const auto delta = peak > baseline ? peak - baseline : 0;
         EXPECT_TRUE(WithinBudget(delta, budget))
             << "budget=" << budget << " baseline=" << baseline
-            << " peak=" << peak << " delta=" << delta << " samples=" << samples;
+            << " peak=" << peak << " delta=" << delta;
         ran = true;
     }
 };
