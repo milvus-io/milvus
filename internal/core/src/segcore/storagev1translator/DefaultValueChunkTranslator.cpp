@@ -14,6 +14,8 @@
 
 #include <assert.h>
 #include <algorithm>
+#include <bit>
+#include <string_view>
 #include <cstdint>
 #include <filesystem>
 
@@ -24,7 +26,11 @@
 #include "common/Array.h"
 #include "common/Chunk.h"
 #include "common/ChunkWriter.h"
+#include "common/ColumnarArrayChunk.h"
+#include "common/Consts.h"
 #include "common/EasyAssert.h"
+#include "common/Schema.h"
+#include "common/Utils.h"
 #include "common/Json.h"
 #include "common/Types.h"
 #include "common/protobuf_utils.h"
@@ -33,10 +39,142 @@
 #include "mmap/Types.h"
 #include "pb/schema.pb.h"
 #include "segcore/Utils.h"
+#include "segcore/load_resource/LoadResourceFormulas.h"
 #include "storage/Util.h"
 #include "storage/StatusToErrorCode.h"
 
 namespace milvus::segcore::storagev1translator {
+
+namespace {
+
+// Each default string element is null. ColumnarArrayChunk stores parent and
+// string offsets plus aligned validity bitmaps, with one sentinel per cell.
+DefaultLoadEstimate
+StructTextDefaultBuffers(const FieldMeta& field,
+                         uint64_t rows,
+                         uint64_t elements) {
+    constexpr auto per_cell =
+        DefaultValueChunkTranslator::kTargetCellBytes / sizeof(Array);
+    const auto cells = rows / per_cell + (rows % per_cell != 0);
+    const auto buffers =
+        [&](uint64_t parents, uint64_t strings, uint64_t count) {
+            const auto offsets = SaturatingAdd(
+                SaturatingMultiply(parents + count, sizeof(ArrayOffset)),
+                SaturatingMultiply(strings + count, sizeof(uint32_t)));
+            const auto validity = [&](uint64_t n) {
+                // Rounding each bitmap separately can cost another word per cell.
+                return SaturatingMultiply(n / 64 + count, sizeof(uint64_t));
+            };
+            const auto bits = SaturatingAdd(
+                field.is_nullable() ? validity(parents) : 0, validity(strings));
+            return SaturatingAdd(SaturatingAdd(offsets, bits),
+                                 SaturatingMultiply(count, MMAP_ARRAY_PADDING));
+        };
+    const auto cell_rows = std::min<uint64_t>(rows, per_cell);
+    const auto cell_elements = std::min<uint64_t>(
+        elements, load_resource::TextDocumentCount(field, cell_rows));
+    // The Arrow list and its encoded representation coexist during conversion.
+    return {SaturatingMultiply(buffers(cell_rows, cell_elements, 1), 2u),
+            buffers(rows, elements, cells)};
+}
+
+}  // namespace
+
+DefaultLoadEstimate
+DefaultValueChunkTranslator::EstimateLoadCost(
+    const FieldMeta& field,
+    uint64_t rows,
+    std::optional<uint64_t> struct_text_elements) {
+    uint64_t metadata_bytes = 0;
+    // Sparse defaults are empty; include a descriptor per row.
+    const auto width = IsSparseFloatVectorDataType(field.get_data_type())
+                           ? sizeof(std::string_view)
+                           : field.get_sizeof();
+    auto bytes = SaturatingMultiply(rows, width);
+    const bool struct_child =
+        field.is_element_nullable() && GetStructNameForArrayField(field);
+    if (field.get_data_type() == DataType::VECTOR_ARRAY &&
+        field.is_nullable() && !field.has_default_value() && !struct_child) {
+        // Null arrays use one cell with row offsets/lengths and no vectors.
+        // Match VectorArrayChunkWriter, including its terminal offset.
+        const uint64_t words_per_row = field.is_element_nullable() ? 3 : 2;
+        bytes = SaturatingAdd(
+            SaturatingMultiply(
+                SaturatingAdd(SaturatingMultiply(rows, words_per_row), 1u),
+                sizeof(uint32_t)),
+            SaturatingAdd((rows + 7) / 8, MMAP_ARRAY_PADDING));
+    }
+    constexpr uint64_t cell_target = kTargetCellBytes;
+    // Vector defaults use a single cell. Scalar cells target 64 KiB.
+    uint64_t cell_bytes = IsVectorDataType(field.get_data_type())
+                              ? bytes
+                              : std::min(bytes, cell_target);
+    // The translator reuses its primary buffer across cells. Only a
+    // different-sized tail with its own layout needs another buffer.
+    uint64_t retained = cell_bytes;
+    const bool geometry = field.get_data_type() == DataType::GEOMETRY;
+    if (IsOrdinaryVectorDataType(field.get_data_type()) &&
+        !IsSparseFloatVectorDataType(field.get_data_type()) &&
+        field.is_nullable() && !field.has_default_value()) {
+        // NullableVectorChunkWriter keeps only valid payloads. Arrow's
+        // temporary BinaryArray still needs offsets and a validity bitmap.
+        retained = (rows + 7) / 8;
+        cell_bytes = SaturatingAdd(
+            retained, SaturatingMultiply(rows + 1, sizeof(int32_t)));
+    } else if (field.is_string() || geometry) {
+        uint64_t value_bytes = 0;
+        if (field.has_default_value()) {
+            const auto& value = *field.default_value();
+            value_bytes = geometry ? value.bytes_data().size()
+                                   : value.string_data().size();
+        }
+        const auto padding =
+            geometry ? MMAP_GEOMETRY_PADDING : MMAP_STRING_PADDING;
+        const auto rows_per_cell =
+            std::max<uint64_t>(1, cell_target / SaturatingAdd(value_bytes, 1u));
+        const auto buffer_bytes = [&](uint64_t n) -> uint64_t {
+            if (!n) {
+                return 0;
+            }
+            return SaturatingAdd(SaturatingMultiply(n, value_bytes),
+                                 (n + 1) * sizeof(uint32_t) + padding +
+                                     (field.is_nullable() ? (n + 7) / 8 : 0));
+        };
+        const auto full_cells = rows / rows_per_cell;
+        const auto tail = buffer_bytes(rows % rows_per_cell);
+        const auto primary = full_cells ? buffer_bytes(rows_per_cell) : 0;
+        // Long defaults can create one cell per row. The translator keeps
+        // row boundaries and a virtual-to-physical map even with mmap.
+        if (rows > rows_per_cell) {
+            const auto cells = full_cells + (tail != 0);
+            const auto virtual_rows = std::bit_floor(rows / cells);
+            const auto virtual_cells = 1 + (rows - 1) / virtual_rows;
+            metadata_bytes = SaturatingMultiply(
+                SaturatingAdd(full_cells + 2, virtual_cells), sizeof(int64_t));
+        }
+        retained = SaturatingAdd(primary, tail);
+        cell_bytes = std::max(primary, tail);
+    } else if (struct_child) {
+        // Only a local text build scans the deferred child during load.
+        if (struct_text_elements) {
+            return StructTextDefaultBuffers(field, rows, *struct_text_elements);
+        }
+        return {};
+    } else if (!IsVectorDataType(field.get_data_type())) {
+        if (IsVariableDataType(field.get_data_type())) {
+            // shortcut: bound variable primary and tail until their exact
+            // encoded layouts are available during preparation.
+            retained = std::min(bytes, 2 * cell_target);
+        } else if (field.is_nullable() && width > 0) {
+            const auto per_cell = std::max<uint64_t>(1, cell_target / width);
+            const auto primary_rows = std::min(rows, per_cell);
+            const auto tail_rows = rows > per_cell ? rows % per_cell : 0;
+            cell_bytes = primary_rows * width + (primary_rows + 7) / 8;
+            retained = cell_bytes + tail_rows * width + (tail_rows + 7) / 8;
+        }
+    }
+    return {cell_bytes, retained, metadata_bytes};
+}
 
 DefaultValueChunkTranslator::DefaultValueChunkTranslator(
     int64_t segment_id,

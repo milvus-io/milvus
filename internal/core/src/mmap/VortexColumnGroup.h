@@ -31,6 +31,10 @@ namespace arrow::fs {
 class FileSystem;
 }  // namespace arrow::fs
 
+namespace milvus_storage::api {
+struct ColumnGroup;
+}  // namespace milvus_storage::api
+
 namespace milvus_storage::vortex {
 class VortexCellGuard;
 class VortexFooterReader;
@@ -57,9 +61,26 @@ struct VortexColumnFileInfo {
     uint64_t footer_size = 0;
 };
 
+/// @brief Physical file coverage and metadata allocated before payload warmup.
+struct VortexLoadEstimate {
+    uint64_t file_bytes{0};
+    uint64_t rows{0};
+    uint64_t unsized_rows{0};
+    uint64_t metadata_bytes{0};
+
+    // The fallback covers the entire projection, including files of known size.
+    uint64_t
+    EstimatePayloadBytes(uint64_t fallback) const;
+};
+
 class VortexColumnGroup {
  public:
     using FileInfo = VortexColumnFileInfo;
+
+    // A null group charges only the group and projected column objects.
+    static VortexLoadEstimate
+    EstimateLoadCost(const milvus_storage::api::ColumnGroup* group,
+                     size_t projected_field_count);
 
     struct Options {
         SparseVortexFileBacking sparse_file_backing =

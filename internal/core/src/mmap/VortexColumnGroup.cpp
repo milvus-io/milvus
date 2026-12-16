@@ -31,7 +31,11 @@
 #include "cachinglayer/Utils.h"
 #include "common/EasyAssert.h"
 #include "common/OpContext.h"
+#include "common/Utils.h"
 #include "mmap/SparseVortexFileSystem.h"
+#include "mmap/VortexColumn.h"
+#include "segcore/load_resource/LoadResourceFormulas.h"
+#include "milvus-storage/column_groups.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/format/vortex/vortex_footer_reader.h"
 #include "milvus-storage/format/vortex/vortex_planner.h"
@@ -79,6 +83,74 @@ ThrowVortexStatus(const arrow::Status& status,
 }
 
 }  // namespace
+
+uint64_t
+VortexLoadEstimate::EstimatePayloadBytes(uint64_t fallback) const {
+    if (rows == 0) {
+        return std::max(file_bytes, fallback);
+    }
+    if (unsized_rows == 0) {
+        return file_bytes;
+    }
+    // Only extrapolate the part of the projection with missing file sizes.
+    const auto missing = segcore::load_resource::ExpandBytes(
+        fallback, double(unsized_rows) / rows);
+    return std::max(fallback, SaturatingAdd(file_bytes, missing));
+}
+
+VortexLoadEstimate
+VortexColumnGroup::EstimateLoadCost(
+    const milvus_storage::api::ColumnGroup* group,
+    size_t projected_field_count) {
+    VortexLoadEstimate physical;
+    physical.metadata_bytes = SaturatingAdd(
+        sizeof(VortexColumnGroup),
+        SaturatingMultiply(projected_field_count, sizeof(VortexColumn)));
+    if (!group) {
+        return physical;
+    }
+    const auto& files = group->files;
+    // Each file owns a planner per distinct physical column. Variable
+    // cell metadata is approximated by the serialized footer size.
+    using Planner = milvus_storage::vortex::VortexPlanner;
+    using Entry =
+        decltype(VortexColumnGroup::FileState::field_planners)::value_type;
+    const auto columns = group->columns.size();
+    const auto planners = SaturatingMultiply(
+        files.size(), columns ? columns : projected_field_count);
+    physical.metadata_bytes = SaturatingAdd(
+        physical.metadata_bytes,
+        SaturatingMultiply(planners, sizeof(Planner) + sizeof(Entry)));
+    for (const auto& file : files) {
+        const auto size =
+            file.Get<uint64_t>(milvus_storage::api::kPropertyFileSize, 0);
+        const auto rows =
+            file.start_index >= 0 && file.end_index > file.start_index
+                ? static_cast<uint64_t>(file.end_index - file.start_index)
+                : 0;
+        physical.rows = SaturatingAdd(physical.rows, rows);
+        if (!size) {
+            physical.unsized_rows = SaturatingAdd(physical.unsized_rows, rows);
+        }
+        physical.file_bytes = SaturatingAdd(physical.file_bytes, size);
+        auto footer =
+            file.Get<uint64_t>(milvus_storage::api::kPropertyFooterSize, 0);
+        if (!footer) {
+            // Mirror VortexFooterReader's initial tail read. Retries
+            // can grow it if the manifest omits a larger footer.
+            constexpr uint64_t initial_tail = 256 * 1024;
+            footer = size ? std::min(size, initial_tail) : initial_tail;
+        }
+        physical.metadata_bytes = SaturatingAdd(
+            physical.metadata_bytes,
+            SaturatingAdd(
+                sizeof(VortexColumnGroup::FileState) +
+                    sizeof(milvus_storage::vortex::VortexFooterReader) +
+                    sizeof(milvus_storage::vortex::VortexPlanner),
+                footer));
+    }
+    return physical;
+}
 
 VortexColumnGroup::VortexColumnGroup(
     const std::vector<VortexColumnFileInfo>& files,

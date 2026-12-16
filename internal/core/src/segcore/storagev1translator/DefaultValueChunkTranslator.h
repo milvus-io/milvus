@@ -32,6 +32,13 @@
 
 namespace milvus::segcore::storagev1translator {
 
+/// @brief Peak cell construction, retained buffers and cell mapping costs.
+struct DefaultLoadEstimate {
+    uint64_t cell_bytes{0};
+    uint64_t retained_bytes{0};
+    uint64_t metadata_bytes{0};
+};
+
 // This is to support add field.
 class DefaultValueChunkTranslator
     : public milvus::cachinglayer::Translator<milvus::Chunk> {
@@ -39,6 +46,13 @@ class DefaultValueChunkTranslator
         std::pair<cachinglayer::cid_t, std::unique_ptr<value_type>>>;
 
  public:
+    // Supply the element count only when a local text build scans a struct child.
+    static DefaultLoadEstimate
+    EstimateLoadCost(
+        const FieldMeta& field,
+        uint64_t rows,
+        std::optional<uint64_t> struct_text_elements = std::nullopt);
+
     DefaultValueChunkTranslator(
         int64_t segment_id,
         FieldMeta field_meta,
