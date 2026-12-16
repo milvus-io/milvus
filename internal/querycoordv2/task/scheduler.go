@@ -586,6 +586,9 @@ type taskScheduler struct {
 	segmentTaskDelta *SegmentTaskDelta
 	channelTaskDelta *ChannelTaskDelta
 
+	segmentTimeouts timeoutLadder
+	channelTimeouts timeoutLadder
+
 	// Collections whose next target must be refreshed because a task failed
 	// on a segment the target no longer has. The refresh RPC runs after the
 	// scheduler locks are released.
@@ -707,6 +710,7 @@ func (scheduler *taskScheduler) Add(task Task) error {
 	}
 
 	task.SetID(scheduler.idAllocator())
+	scheduler.applyRetryTimeout(task)
 	scheduler.tasks.Insert(task.ID(), scheduledTask{task: task, stage: taskWaiting})
 	scheduler.incExecutingTaskDelta(task)
 	switch task := task.(type) {
@@ -1419,6 +1423,8 @@ func (scheduler *taskScheduler) remove(task Task) {
 			}
 		}
 	}
+
+	scheduler.noteTaskDone(task)
 
 	// A task that is still Started when removed did not finish on its own: it
 	// was dropped by RemoveByNode (a node went down) or Stop (shutdown). Cancel

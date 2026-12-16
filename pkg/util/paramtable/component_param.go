@@ -3652,7 +3652,9 @@ type queryCoordConfig struct {
 	AutoBalanceInterval        ParamItem `refreshable:"true"`
 	IndexCheckInterval         ParamItem `refreshable:"true"`
 	ChannelTaskTimeout         ParamItem `refreshable:"true"`
+	ChannelTaskRetryTimeout    ParamItem `refreshable:"true"`
 	SegmentTaskTimeout         ParamItem `refreshable:"true"`
+	SegmentTaskRetryTimeout    ParamItem `refreshable:"true"`
 	DistPullInterval           ParamItem `refreshable:"false"`
 	DispatchInterval           ParamItem `refreshable:"false"`
 	HeartbeatAvailableInterval ParamItem `refreshable:"true"`
@@ -4020,6 +4022,17 @@ If this parameter is set false, Milvus simply searches the growing segments with
 	}
 	p.ChannelTaskTimeout.Init(base.mgr)
 
+	p.ChannelTaskRetryTimeout = ParamItem{
+		Key:          "queryCoord.channelTaskRetryTimeout",
+		Version:      "3.0.9",
+		DefaultValue: "600000",
+		Doc: `Timeout, in milliseconds, of a channel watch retried on the same node after its previous attempt ended
+on the deadline (10 minutes), so a delegator that needs longer to catch up converges instead of being
+killed and retried forever. A successful watch resets it. 0 keeps channelTaskTimeout for every attempt.`,
+		Export: true,
+	}
+	p.ChannelTaskRetryTimeout.Init(base.mgr)
+
 	p.SegmentTaskTimeout = ParamItem{
 		Key:          "queryCoord.segmentTaskTimeout",
 		Version:      "2.0.0",
@@ -4029,6 +4042,17 @@ If this parameter is set false, Milvus simply searches the growing segments with
 		Export:       true,
 	}
 	p.SegmentTaskTimeout.Init(base.mgr)
+
+	p.SegmentTaskRetryTimeout = ParamItem{
+		Key:          "queryCoord.segmentTaskRetryTimeout",
+		Version:      "3.0.9",
+		DefaultValue: "600000",
+		Doc: `Timeout, in milliseconds, of a segment load retried after its previous attempt ended on the deadline
+(10 minutes), so an oversized segment is not canceled and retried forever. A successful load resets the
+segment to segmentTaskTimeout. 0 keeps segmentTaskTimeout for every attempt.`,
+		Export: true,
+	}
+	p.SegmentTaskRetryTimeout.Init(base.mgr)
 
 	p.DistPullInterval = ParamItem{
 		Key:          "queryCoord.distPullInterval",

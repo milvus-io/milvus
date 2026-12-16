@@ -224,19 +224,14 @@ func newBaseTask(ctx context.Context, timeout time.Duration, source Source, coll
 // isolating "wait for dist confirmation" from "RPC in flight" needs its own
 // design, in the same bucket as the no-backoff TODO below.
 //
-// TODO: this is still a flat wall-clock budget per step, on the assumption a
-// single action always finishes within its configured timeout
-// (segmentTaskTimeout defaults to 5min). A real operation that legitimately
-// runs longer never gets a chance to finish: the checker rebuilds it with the
-// same budget on every check tick, forever. See
-// SegmentChecker.createSegmentLoadTasks / ChannelChecker's equivalent.
+// The scheduler escalates task.timeout via the timeout ladder
+// (channelTaskRetryTimeout / segmentTaskRetryTimeout) when a prior attempt for
+// the same (channel, node) or segment ended on DeadlineExceeded, and resets it
+// on success.
 func (task *baseTask) ActivateDeadline(step int) {
-	if task.timeout <= 0 {
-		return
-	}
 	task.ctxMu.Lock()
 	defer task.ctxMu.Unlock()
-	if task.canceled.Load() || task.armedStep == step {
+	if task.timeout <= 0 || task.canceled.Load() || task.armedStep == step {
 		return
 	}
 	if task.stepCancel != nil {
@@ -249,6 +244,23 @@ func (task *baseTask) ActivateDeadline(step int) {
 	task.ctx = ctx
 	task.stepCancel = cancel
 	task.armedStep = step
+}
+
+func (task *baseTask) Timeout() time.Duration {
+	task.ctxMu.Lock()
+	defer task.ctxMu.Unlock()
+	return task.timeout
+}
+
+// SetTimeout updates the per-step execution timeout before the first step's
+// deadline is armed. It is a no-op once ActivateDeadline has run.
+func (task *baseTask) SetTimeout(timeout time.Duration) {
+	task.ctxMu.Lock()
+	defer task.ctxMu.Unlock()
+	if task.armedStep != -1 {
+		return
+	}
+	task.timeout = timeout
 }
 
 func (task *baseTask) Context() context.Context {
