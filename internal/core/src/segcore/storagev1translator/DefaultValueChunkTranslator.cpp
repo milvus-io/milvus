@@ -72,7 +72,7 @@ StructTextDefaultBuffers(const FieldMeta& field,
         };
     const auto cell_rows = std::min<uint64_t>(rows, per_cell);
     const auto cell_elements = std::min<uint64_t>(
-        elements, load_resource::TextDocumentCount(field, cell_rows));
+        elements, load_resource::TextDocumentCount(field, cell_rows, elements));
     // The Arrow list and its encoded representation coexist during conversion.
     return {SaturatingMultiply(buffers(cell_rows, cell_elements, 1), 2u),
             buffers(rows, elements, cells)};

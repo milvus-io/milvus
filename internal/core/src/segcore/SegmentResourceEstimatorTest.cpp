@@ -859,6 +859,13 @@ TEST_F(SegmentResourceEstimatorTest, DefaultStructTextSourceOnlyWhenScanned) {
     auto old_schema = Schema::ParseFrom(legacy);
     plan.fields = std::make_shared<const SealedFieldLayout>(
         old_schema, LoadScope::FromLegacySchema(*old_schema));
+    using storagev1translator::DefaultValueChunkTranslator;
+    EXPECT_EQ(
+        DefaultValueChunkTranslator::EstimateLoadCost(
+            (*plan.fields)[id], 1000, 3000)
+            .cell_bytes,
+        DefaultValueChunkTranslator::EstimateLoadCost((*layout)[id], 1000, 3000)
+            .cell_bytes);
     const auto unbounded =
         load_resource::EstimatePreparedResourcePlan(plan, {});
     EXPECT_EQ(unbounded.profile.private_overhead.memory_bytes,
