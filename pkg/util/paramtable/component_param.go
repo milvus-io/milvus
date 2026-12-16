@@ -4582,8 +4582,8 @@ type queryNodeConfig struct {
 
 	MaxUnsolvedQueueSize           ParamItem `refreshable:"true"`
 	MaxQueueWaitRatio              ParamItem `refreshable:"true"`
-	SingleReplicaMaxQueueWaitRatio ParamItem `refreshable:"true"`
 	MaxQueueWait                   ParamItem `refreshable:"true"`
+	SingleReplicaMaxQueueWaitRatio ParamItem `refreshable:"true"`
 	QueueWaitSustainWindow         ParamItem `refreshable:"true"`
 	MaxReadConcurrency             ParamItem `refreshable:"true"`
 	MaxGpuReadConcurrency          ParamItem `refreshable:"false"`
@@ -5717,6 +5717,15 @@ Without another eligible replica, a refusal is returned to the caller. Tasks lab
 	}
 	p.MaxQueueWaitRatio.Init(base.mgr)
 
+	p.MaxQueueWait = ParamItem{
+		Key:          "queryNode.scheduler.maxQueueWait",
+		Version:      "3.0.0",
+		DefaultValue: "1s",
+		Doc:          "The longest a multi-replica read task may wait in the queue when maxQueueWaitRatio is positive, whatever its deadline, and what a multi-replica task without a deadline may wait. It supports duration strings such as 500ms and 1s.",
+		Export:       true,
+	}
+	p.MaxQueueWait.Init(base.mgr)
+
 	p.SingleReplicaMaxQueueWaitRatio = ParamItem{
 		Key:          "queryNode.scheduler.singleReplicaMaxQueueWaitRatio",
 		Version:      "3.0.8",
@@ -5727,15 +5736,6 @@ Once let in, it keeps the same four-times dequeue backstop (up to 60s, or its de
 		Export: true,
 	}
 	p.SingleReplicaMaxQueueWaitRatio.Init(base.mgr)
-
-	p.MaxQueueWait = ParamItem{
-		Key:          "queryNode.scheduler.maxQueueWait",
-		Version:      "3.0.0",
-		DefaultValue: "1s",
-		Doc:          "The longest a multi-replica read task may wait in the queue when maxQueueWaitRatio is positive, whatever its deadline, and what a multi-replica task without a deadline may wait. It supports duration strings such as 500ms and 1s.",
-		Export:       true,
-	}
-	p.MaxQueueWait.Init(base.mgr)
 
 	p.QueueWaitSustainWindow = ParamItem{
 		Key:          "queryNode.scheduler.queueWaitSustainWindow",
