@@ -5206,7 +5206,7 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 			require.NoError(t, err)
 			require.EqualValues(t, 1, resp.GetCommittedSegments(), "%v", resp.GetSegmentStatuses())
 			seg := m.GetSegment(ctx, 805)
-			persisted, err := m.Catalog.ListSegments(ctx, 100)
+			persisted, err := metastore.ListSegments(ctx, m.Catalog, 100, "")
 			require.NoError(t, err)
 			require.Len(t, persisted, 1)
 			require.Equal(t, seg.GetManifestPath(), persisted[0].GetManifestPath())
