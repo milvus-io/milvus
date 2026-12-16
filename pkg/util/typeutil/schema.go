@@ -3071,6 +3071,27 @@ func GetAllFieldSchemas(schema *schemapb.CollectionSchema) []*schemapb.FieldSche
 	return all
 }
 
+// FindFieldSchemaByID returns the FieldSchema with the given fieldID from schema,
+// including sub-fields under StructArrayFields, without allocating.
+func FindFieldSchemaByID(schema *schemapb.CollectionSchema, fieldID int64) *schemapb.FieldSchema {
+	if schema == nil {
+		return nil
+	}
+	for _, field := range schema.GetFields() {
+		if field != nil && field.GetFieldID() == fieldID {
+			return field
+		}
+	}
+	for _, structField := range schema.GetStructArrayFields() {
+		for _, field := range structField.GetFields() {
+			if field != nil && field.GetFieldID() == fieldID {
+				return field
+			}
+		}
+	}
+	return nil
+}
+
 // IsExternalCollection reports whether any field or Struct parent declares an
 // external_field mapping.
 func IsExternalCollection(schema *schemapb.CollectionSchema) bool {
