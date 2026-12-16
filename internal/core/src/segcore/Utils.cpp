@@ -11,6 +11,7 @@
 
 #include "segcore/Utils.h"
 #include "segcore/default_fs.h"
+#include "storage/MmapManager.h"
 
 #include <cxxabi.h>
 #include <folly/ExceptionWrapper.h>
@@ -47,6 +48,7 @@
 #include "index/contracts/Registry.h"
 #include "index/ParamUtils.h"
 #include "index/Utils.h"
+#include "index/vector/VectorTypeUtils.h"
 #include "index/contracts/query/IScalarValueReader.h"
 #include "knowhere/sparse_utils.h"
 #include "log/Log.h"
@@ -1480,11 +1482,21 @@ getCellDataType(bool is_vector, bool is_index) {
 
 bool
 CanLazyCreateSealedIndexSlot(const LoadIndexInfo& load_index_info) {
+    const auto type = load_index_info.index_params.find(index::INDEX_TYPE);
+    // DAX candidates must inspect their artifact before publication. A file
+    // fallback retains its configured engine-cache warmup policy.
+    if (load_index_info.enable_mmap &&
+        type != load_index_info.index_params.end() &&
+        index::SupportsDaxVectorIndex(type->second,
+                                      load_index_info.field_type,
+                                      load_index_info.index_engine_version) &&
+        storage::MmapManager::GetInstance().GetDaxArena()) {
+        return false;
+    }
     if (!SegcoreConfig::default_config().get_lazy_index_slot_enabled() ||
         load_index_info.field_id < START_USER_FIELDID) {
         return false;
     }
-    const auto type = load_index_info.index_params.find(index::INDEX_TYPE);
     if (type == load_index_info.index_params.end()) {
         return false;
     }

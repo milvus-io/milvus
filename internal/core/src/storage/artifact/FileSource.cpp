@@ -378,6 +378,15 @@ FileSource::ReadEntryAsync(std::string_view name, bool use_async) {
     co_return bytes;
 }
 
+folly::coro::Task<std::vector<uint8_t>>
+FileSource::ReadEntryPrefixAsync(std::string_view name,
+                                 size_t max_bytes,
+                                 bool use_async) {
+    auto bytes = co_await ReadEntryAsync(name, use_async);
+    bytes.resize(std::min(bytes.size(), max_bytes));
+    co_return bytes;
+}
+
 folly::coro::Task<void>
 FileSource::ReadEntryToLocalFileAsync(std::string_view name,
                                       const std::string& path,
@@ -1078,6 +1087,98 @@ V1RemoteSource::ReadEntryAsync(std::string_view name, bool use_async) {
         co_return co_await impl_->Decode(name);
     }
     co_return co_await impl_->ReadPhysicalAsync(impl_->Paths(name), name);
+}
+
+folly::coro::Task<std::vector<uint8_t>>
+V1RemoteSource::ReadEntryPrefixAsync(std::string_view name,
+                                     size_t max_bytes,
+                                     bool use_async) {
+    const auto token = folly::cancellation_token_merge(
+        impl_->cancellation_token,
+        co_await folly::coro::co_current_cancellation_token);
+    ThrowIfCancelled(token, "V1/V2 artifact prefix");
+    std::vector<uint8_t> result;
+    for (const auto& path : impl_->Paths(name)) {
+        if (result.size() == max_bytes) {
+            break;
+        }
+        auto input =
+            co_await OpenLegacyIndexInputAsync(impl_->context.chunkManagerPtr,
+                                               impl_->context.fs,
+                                               path,
+                                               impl_->load_priority);
+        auto info = impl_->file_infos.find(path);
+        if (info == impl_->file_infos.end()) {
+            auto inspected = co_await InspectLegacyIndexFileAsync(
+                *input, impl_->load_priority, token);
+            info = impl_->file_infos.emplace(path, inspected).first;
+        }
+        auto prefix =
+            co_await ReadLegacyIndexPrefixAsync(*input,
+                                                info->second,
+                                                max_bytes - result.size(),
+                                                impl_->load_priority,
+                                                token,
+                                                use_async);
+        result.insert(result.end(), prefix.begin(), prefix.end());
+    }
+    ThrowIfCancelled(token, "V1/V2 artifact prefix");
+    co_return result;
+}
+
+folly::coro::Task<void>
+FileSource::ReadEntryToMemoryAsync(std::string_view name,
+                                   MemoryEntryTarget target,
+                                   bool use_async) {
+    ThrowInfo(Unsupported, "artifact source cannot stream to caller memory");
+    co_return;
+}
+
+folly::coro::Task<void>
+V1RemoteSource::ReadEntryToMemoryAsync(std::string_view name,
+                                       MemoryEntryTarget target,
+                                       bool use_async) {
+    const auto caller_token =
+        co_await folly::coro::co_current_cancellation_token;
+    const auto token = folly::cancellation_token_merge(
+        impl_->cancellation_token, caller_token);
+    ThrowIfCancelled(token, "V1/V2 artifact memory load");
+    AssertInfo(target.data != nullptr || target.bytes == 0,
+               "artifact memory target is null");
+    if (!use_async) {
+        const auto bytes = co_await impl_->ReadPayload(
+            name, [&](const uint8_t* data, size_t bytes, size_t offset) {
+                ThrowIfCancelled(token, "V1/V2 artifact memory load");
+                if (offset > target.bytes || bytes > target.bytes - offset) {
+                    ThrowInfo(DataFormatBroken,
+                              "artifact payload exceeds memory target");
+                }
+                if (bytes != 0) {
+                    std::memcpy(target.data + offset, data, bytes);
+                }
+            });
+        if (bytes != target.bytes) {
+            ThrowInfo(DataFormatBroken,
+                      "artifact payload does not fill memory target");
+        }
+    } else {
+        const auto files =
+            co_await impl_->InspectSourcesAsync(impl_->Paths(name));
+        const auto bytes = Impl::PayloadBytes(files);
+        impl_->RecordOrValidateEntrySize(name, static_cast<int64_t>(bytes));
+        if (bytes != target.bytes) {
+            ThrowInfo(DataFormatBroken,
+                      "artifact payload size disagrees with memory target");
+        }
+        const EntryTarget output = target;
+        co_await StreamLegacyIndexFilesAsync(files,
+                                             impl_->context.chunkManagerPtr,
+                                             impl_->context.fs,
+                                             output,
+                                             impl_->load_priority,
+                                             token);
+    }
+    ThrowIfCancelled(token, "V1/V2 artifact memory load");
 }
 
 folly::coro::Task<void>

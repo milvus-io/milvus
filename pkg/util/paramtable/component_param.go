@@ -4909,6 +4909,8 @@ type queryNodeConfig struct {
 	MmapScalarIndex                     ParamItem `refreshable:"false"`
 	MmapPopulate                        ParamItem `refreshable:"false"`
 	MmapWriteback                       ParamItem `refreshable:"false"`
+	MmapDaxEnabled                      ParamItem `refreshable:"false"`
+	MmapDaxDevicePath                   ParamItem `refreshable:"false"`
 	MmapJSONStats                       ParamItem `refreshable:"false"`
 	GrowingMmapEnabled                  ParamItem `refreshable:"false"`
 	FixedFileSizeForMmapManager         ParamItem `refreshable:"false"`
@@ -6016,6 +6018,26 @@ Hot-updatable; a change only affects growing segments created afterwards.`,
 		Export:       false,
 	}
 	p.MmapWriteback.Init(base.mgr)
+
+	p.MmapDaxEnabled = ParamItem{
+		Key:          "queryNode.mmap.dax.enabled",
+		Version:      "3.0.0",
+		DefaultValue: "false",
+		Doc:          "Use Device DAX for mmap-enabled Storage V3 sealed raw column groups and supported sealed vector indexes on QueryNode or standalone. Forces synchronous loading, disables lazy loading for DAX data, and requires eviction disabled.",
+		Export:       true,
+		Forbidden:    true,
+	}
+	p.MmapDaxEnabled.Init(base.mgr)
+
+	p.MmapDaxDevicePath = ParamItem{
+		Key:          "queryNode.mmap.dax.devicePath",
+		Version:      "3.0.0",
+		DefaultValue: "",
+		Doc:          "Absolute path to an exclusively assigned Device DAX character device, for example /dev/dax0.0. Uses the full device capacity; exhaustion fails the load attempt. Contents are disposable and are not recovered after restart. Ownership locks use /run/milvus/dax; provision permissions and bind-mount the same host directory into containers exposing the same device.",
+		Export:       true,
+		Forbidden:    true,
+	}
+	p.MmapDaxDevicePath.Init(base.mgr)
 
 	p.MmapJSONStats = ParamItem{
 		Key:          "queryNode.mmap.jsonShredding",

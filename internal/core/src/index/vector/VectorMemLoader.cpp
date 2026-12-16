@@ -21,6 +21,7 @@
 #include "index/SingleCellIndexStorageTranslator.h"
 #include "cachinglayer/Manager.h"
 #include "index/vector/VectorLoadUtils.h"
+#include "index/vector/VectorTypeUtils.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -43,6 +44,8 @@
 #include "nlohmann/json.hpp"
 #include "storage/ThreadPools.h"
 #include "storage/artifact/LocalDirectory.h"
+#include "storage/IndexEntryTarget.h"
+#include "storage/MmapManager.h"
 
 namespace milvus::index {
 namespace {
@@ -269,6 +272,97 @@ struct OpenedMemState {
     KnowhereEngine engine;
 };
 
+folly::coro::Task<bool>
+SelectDaxIndex(storage::FileSource& source,
+               const storage::LoadOptions& options,
+               const RuntimeParams& params,
+               const EntryPlan& plan,
+               bool use_async) {
+    const auto& type = params.index_type;
+    if (!options.enable_mmap ||
+        !storage::MmapManager::GetInstance().GetDaxArena() ||
+        !SupportsDaxVectorIndex(type, params.physical_type, params.version) ||
+        (params.metric_type != "L2" && params.metric_type != "IP" &&
+         params.metric_type != "COSINE") ||
+        params.elem_type != DataType::NONE || params.nullable.value_or(false) ||
+        plan.state != ArtifactState::Normal || plan.has_validity ||
+        plan.has_emb_meta || plan.has_emb_raw ||
+        plan.engine_names.size() != 1) {
+        co_return false;
+    }
+    // Decide before reserving arena space. Otherwise even a supported file
+    // format such as partitioned HNSW would fail when the DAX arena is full.
+    const auto prefix = co_await source.ReadEntryPrefixAsync(
+        plan.engine_names.front(), 4, use_async);
+    if (prefix.size() != 4) {
+        ThrowInfo(DataFormatBroken, "truncated vector index image header");
+    }
+    const std::string_view header(reinterpret_cast<const char*>(prefix.data()),
+                                  prefix.size());
+    if (header == "IxRF" || header == "IHMV" ||
+        (type == "IVF_FLAT" && (header == "IvFL" || header == "IvFl")) ||
+        (type == "IVF_SQ8" && (header == "IwSQ" || header == "IvSQ")) ||
+        (type == "IVF_PQ" && header == "IvPQ")) {
+        co_return false;
+    }
+    // Keep this list aligned with Knowhere's borrowed-input contract. Unknown
+    // or mismatched headers are corruption, not a reason to retry on a file.
+    const bool supported =
+        (type == "FLAT" && (header == "IxFl" || header == "IxFI" ||
+                            header == "IxF2" || header == "IxF9")) ||
+        (type == "HNSW" && (header == "IHNf" || header == "IHNs" ||
+                            header == "IHN9" || header == "IHN8")) ||
+        (type == "IVF_FLAT" && header == "IwFl") ||
+        (type == "IVF_SQ8" && header == "IwSq") ||
+        (type == "IVF_PQ" && header == "IwPQ");
+    if (!supported) {
+        ThrowInfo(DataFormatBroken, "invalid {} index image header", type);
+    }
+    co_return true;
+}
+
+folly::coro::Task<void>
+PopulateDaxIndex(bool use_async,
+                 OpenedMemState& state,
+                 storage::FileSource& source,
+                 const EntryPlan& plan,
+                 const Config& config,
+                 proto::common::LoadPriority priority,
+                 const std::shared_ptr<storage::DaxArena>& arena) {
+    const auto& name = plan.engine_names.front();
+    const auto size = co_await source.EntrySizeAsync(name, use_async);
+    if (size <= 0 ||
+        static_cast<uint64_t>(size) > std::numeric_limits<size_t>::max()) {
+        ThrowInfo(DataFormatBroken, "invalid DAX index image length: {}", size);
+    }
+    auto allocation = arena->Allocate(static_cast<size_t>(size));
+    auto* data = reinterpret_cast<uint8_t*>(allocation->Data());
+    // Destroy the native node before releasing its backing, including when a
+    // later dimension check or publication fails. Existing engine pins retain
+    // this owner through unload/replacement and deferred iterator consumption.
+    state.engine.backing_owner = allocation;
+    co_await source.ReadEntryToMemoryAsync(
+        name,
+        storage::MemoryEntryTarget{allocation, data, static_cast<size_t>(size)},
+        use_async);
+    knowhere::BinarySet entries;
+    entries.Append(name, std::shared_ptr<uint8_t[]>(allocation, data), size);
+    knowhere::LoadOptions input;
+    input.borrow_index_data = true;
+    auto deserialize = [&] {
+        const auto status =
+            state.engine.native_index.Deserialize(entries, config, input);
+        if (status != knowhere::Status::success) {
+            ThrowDeserializeError(status);
+        }
+    };
+    if (use_async) {
+        co_await storage::RunLocalFileIOAsync(deserialize, priority);
+    } else {
+        deserialize();
+    }
+}
+
 // Populate a per-load engine from legacy entries; native deserialization
 // stays synchronous.
 folly::coro::Task<void>
@@ -277,7 +371,8 @@ PopulateState(bool use_async,
               storage::FileSource& source,
               const storage::LoadOptions& opts,
               const RuntimeParams& params,
-              const EntryPlan& plan) {
+              const EntryPlan& plan,
+              bool use_dax) {
     const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
     auto config = params.knowhere_config;
     config.erase(MMAP_FILE_PATH);
@@ -370,7 +465,15 @@ PopulateState(bool use_async,
         const bool mmap =
             opts.enable_mmap &&
             KnowhereMmapSupported(state.engine.KnowhereIndexType());
-        if (mmap) {
+        auto dax_arena = use_dax
+                             ? storage::MmapManager::GetInstance().GetDaxArena()
+                             : nullptr;
+        AssertInfo(!use_dax || (mmap && dax_arena),
+                   "selected DAX index backing is unavailable");
+        if (dax_arena) {
+            co_await PopulateDaxIndex(
+                use_async, state, source, plan, config, priority, dax_arena);
+        } else if (mmap) {
             std::string directory;
             {
                 auto local_io = [&] {
@@ -479,8 +582,27 @@ VectorMemLoader::Create(OpenedIndexSource source,
     }
     auto loader = std::unique_ptr<VectorMemLoader>(new VectorMemLoader(
         std::get<LegacyIndexSource>(std::move(source)), std::move(options)));
-    (void)PlanEntries(*loader->source_->source,
-                      ParseRuntimeParams(loader->options_.params));
+    const auto params = ParseRuntimeParams(loader->options_.params);
+    const auto plan = PlanEntries(*loader->source_->source, params);
+    // LoaderEntry binds the source priority and cancellation for Create, then
+    // detaches them. The immutable backing decision survives cache reloads.
+    loader->use_dax_ = co_await SelectDaxIndex(*loader->source_->source,
+                                               loader->options_,
+                                               params,
+                                               plan,
+                                               loader->source_->use_async);
+    if (loader->options_.enable_mmap &&
+        storage::MmapManager::GetInstance().GetDaxArena()) {
+        LOG_INFO(
+            "vector index backing selected: index_type={}, backing={}, "
+            "reason={}",
+            params.index_type,
+            loader->use_dax_                           ? "dax"
+            : KnowhereMmapSupported(params.index_type) ? "file_mmap"
+                                                       : "default",
+            loader->use_dax_ ? "supported DAX format"
+                             : "type or structure unsupported by DAX");
+    }
     co_return loader;
 }
 
@@ -491,18 +613,34 @@ VectorMemLoader::Load(milvus::OpContext* context,
                "cached vector construction consumed this loader");
 
     const auto params = ParseRuntimeParams(options_.params);
+    auto effective_cache = cache;
+    if (use_dax_) {
+        // DAX supports synchronous sealed loads only; never defer allocation
+        // until the first query or evict a loaded engine in the background.
+        effective_cache.meta.cache_warmup_policy =
+            CacheWarmupPolicy::CacheWarmupPolicy_Sync;
+        effective_cache.meta.support_eviction = false;
+    }
     const bool use_async = source_->use_async;
     auto source = std::move(*source_);
     source_.reset();
     auto load = [source = std::move(source),
-                 options = options_](OpContext* ctx) mutable {
+                 options = options_,
+                 use_dax = use_dax_](OpContext* ctx) mutable {
         return RunLegacyLoad<std::unique_ptr<KnowhereEngine>>(
-            source, options, &LoadEngine, ctx);
+            source,
+            options,
+            [use_dax](storage::FileSource& input,
+                      const storage::LoadOptions& opts,
+                      bool async) {
+                return LoadEngine(input, opts, async, use_dax);
+            },
+            ctx);
     };
     auto slot =
         cachinglayer::Manager::GetInstance().CreateCacheSlot<KnowhereEngine>(
             std::make_unique<SingleCellIndexStorageTranslator<KnowhereEngine>>(
-                cache, use_async, std::move(load)),
+                effective_cache, use_async, std::move(load)),
             context);
     return std::make_shared<VectorIndex>(std::move(slot),
                                          params.physical_type,
@@ -521,7 +659,8 @@ VectorMemLoader::DeriveCaps(const Config& index_meta) {
 folly::coro::Task<std::unique_ptr<KnowhereEngine>>
 VectorMemLoader::LoadEngine(storage::FileSource& source,
                             const storage::LoadOptions& opts,
-                            bool use_async) {
+                            bool use_async,
+                            bool use_dax) {
     const auto params = ParseRuntimeParams(opts.params);
     if (source.Gen() != storage::Generation::V1V2) {
         ThrowInfo(Unsupported,
@@ -534,7 +673,8 @@ VectorMemLoader::LoadEngine(storage::FileSource& source,
                   "nullable vector mmap mapping requires a staging parent");
     }
     OpenedMemState state(params);
-    co_await PopulateState(use_async, state, source, opts, params, plan);
+    co_await PopulateState(
+        use_async, state, source, opts, params, plan, use_dax);
     co_return std::make_unique<KnowhereEngine>(std::move(state.engine));
 }
 

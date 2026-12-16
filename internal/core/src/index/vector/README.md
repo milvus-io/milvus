@@ -92,9 +92,16 @@ not enough to conclude that the lifetime is safe.
   A metadata failure stays recorded even if a later submission succeeds.
 - The in-memory artifact writes logical entries; slicing, assembly, and transport naming belong to
   the source/sink. The packed V3 vector format is not implemented at present.
-- An mmap load streams the ordered engine entries and concatenates them into a local file.
+- A file mmap load streams the ordered engine entries and concatenates them into a local file.
   Embedding-list sidecars stay separate files, and validity/empty-list metadata is parsed separately.
   The FileSource is borrowed only while opening; the engine must retain its backing files.
+- With Device DAX enabled, supported sealed vector mmap loads stream their single logical engine
+  entry into a `DaxArena` allocation instead. The existing `KnowhereEngine::backing_owner` and reader
+  pins retain that allocation. Loading forces synchronous warmup without lazy loading or eviction.
+  Unsupported types/structures select the existing file mmap or normal loader before any DAX
+  reservation. Capacity, corruption, I/O and cancellation errors never trigger file fallback. See the
+  [Device DAX design](../../../../../docs/design-docs/design_docs/20261215-dax-backed-mmap-implementation.md#vector-index-requirements)
+  for the supported types, borrowed native input contract, and verification limits.
 - Large DiskANN files are streamed by path; only a V1/V2 DiskFiles index source can create a
   disk-engine handle. The loader first probes capabilities with a LocalFiles handle, and a
   stream-load backend then switches to a RemoteStreams handle restricted to the engine inventory;

@@ -163,6 +163,125 @@ TEST_F(LegacyIndexFileIOTest, RawRangesAndEmptyPayload) {
     }
 }
 
+TEST_F(LegacyIndexFileIOTest, PrefixReadsOnlyRequestedRawRange) {
+    std::vector<uint8_t> payload(1024 * 1024, 42);
+    auto input = Open(Encode(payload));
+    const auto info = Run(InspectLegacyIndexFileAsync(*input, kPriority));
+    file_->ResetCounters();
+    EXPECT_EQ(Run(ReadLegacyIndexPrefixAsync(*input, info, 4, kPriority)),
+              std::vector<uint8_t>(4, 42));
+    const auto calls = file_->DirectReadCalls();
+    ASSERT_EQ(calls.size(), 1);
+    EXPECT_EQ(calls.front().nbytes, 4);
+    EXPECT_EQ(file_->ReadAtCalls(), 0);
+}
+
+TEST_F(LegacyIndexFileIOTest, SourceStreamsIntoCallerMemoryWithoutStaging) {
+    test::TmpPath directory;
+    auto manager =
+        std::make_shared<LocalChunkManager>(directory.get().string());
+    const std::vector<uint8_t> payload{0, 127, 128, 255, 0, 42};
+    for (const auto type : {DataType::NONE, DataType::INT8, DataType::STRING}) {
+        const auto path = (directory.get() / "memory_entry").string();
+        auto encoded = Encode(payload, type);
+        manager->Write(path, encoded.data(), encoded.size());
+        FileManagerContext context(
+            {1, 2, 3, 101}, {3, 101, 1000, 1}, manager, {});
+        for (bool async : {false, true}) {
+            V1RemoteSource source(context, {path});
+            EXPECT_EQ(
+                Run(source.ReadEntryPrefixAsync("memory_entry", 4, async)),
+                (std::vector<uint8_t>{0, 127, 128, 255}));
+            EXPECT_EQ(
+                Run(source.ReadEntryPrefixAsync("memory_entry", 99, async)),
+                payload);
+            ASSERT_EQ(Run(source.EntrySizeAsync("memory_entry", async)),
+                      payload.size());
+            auto output =
+                std::make_shared<std::vector<uint8_t>>(payload.size() + 2, 99);
+            Run(source.ReadEntryToMemoryAsync(
+                "memory_entry",
+                MemoryEntryTarget{output, output->data() + 1, payload.size()},
+                async));
+            EXPECT_EQ(
+                std::vector<uint8_t>(output->begin() + 1, output->end() - 1),
+                payload);
+            EXPECT_EQ(output->front(), 99);
+            EXPECT_EQ(output->back(), 99);
+            for (size_t size : {payload.size() - 1, payload.size() + 1}) {
+                EXPECT_THROW(
+                    Run(source.ReadEntryToMemoryAsync(
+                        "memory_entry",
+                        MemoryEntryTarget{output, output->data(), size},
+                        async)),
+                    SegcoreError);
+            }
+            folly::CancellationSource cancel;
+            cancel.requestCancellation();
+            EXPECT_THROW(
+                Run(folly::coro::co_withCancellation(
+                    cancel.getToken(),
+                    source.ReadEntryPrefixAsync("memory_entry", 4, async))),
+                SegcoreError);
+            EXPECT_THROW(Run(folly::coro::co_withCancellation(
+                             cancel.getToken(),
+                             source.ReadEntryToMemoryAsync(
+                                 "memory_entry",
+                                 MemoryEntryTarget{
+                                     output, output->data(), payload.size()},
+                                 async))),
+                         SegcoreError);
+        }
+    }
+}
+
+TEST_F(LegacyIndexFileIOTest, SourceAssemblesSlicesIntoCallerMemory) {
+    test::TmpPath directory;
+    auto manager =
+        std::make_shared<LocalChunkManager>(directory.get().string());
+    std::vector<std::string> paths;
+    std::vector<uint8_t> expected;
+    for (int i = 0; i < 3; ++i) {
+        const auto path =
+            (directory.get() / ("engine_" + std::to_string(i))).string();
+        const std::vector<uint8_t> payload(17 + i, static_cast<uint8_t>(i + 1));
+        auto encoded =
+            Encode(payload, i == 1 ? DataType::INT8 : DataType::NONE);
+        manager->Write(path, encoded.data(), encoded.size());
+        paths.insert(paths.begin(), path);
+        expected.insert(expected.end(), payload.begin(), payload.end());
+    }
+    const auto metadata =
+        Config{{META,
+                Config::array({Config{{NAME, "engine"},
+                                      {SLICE_NUM, paths.size()},
+                                      {TOTAL_LEN, expected.size()}}})}}
+            .dump();
+    auto encoded_meta =
+        Encode(std::vector<uint8_t>(metadata.begin(), metadata.end()));
+    const auto meta_path = (directory.get() / INDEX_FILE_SLICE_META).string();
+    manager->Write(meta_path, encoded_meta.data(), encoded_meta.size());
+    paths.push_back(meta_path);
+    FileManagerContext context({1, 2, 3, 101}, {3, 101, 1000, 1}, manager, {});
+    for (bool async : {false, true}) {
+        V1RemoteSource source(context, paths);
+        for (const size_t count :
+             {size_t{0}, size_t{4}, size_t{18}, expected.size() + 1}) {
+            const auto end =
+                expected.begin() + std::min(count, expected.size());
+            EXPECT_EQ(Run(source.ReadEntryPrefixAsync("engine", count, async)),
+                      std::vector<uint8_t>(expected.begin(), end));
+        }
+        ASSERT_EQ(Run(source.EntrySizeAsync("engine", async)), expected.size());
+        auto output = std::make_shared<std::vector<uint8_t>>(expected.size());
+        Run(source.ReadEntryToMemoryAsync(
+            "engine",
+            MemoryEntryTarget{output, output->data(), output->size()},
+            async));
+        EXPECT_EQ(*output, expected);
+    }
+}
+
 TEST_F(LegacyIndexFileIOTest, ParquetInt8AndOldString) {
     for (const auto& payload :
          std::vector<std::vector<uint8_t>>{{}, {0, 127, 128, 255, 0, 42}}) {
@@ -199,6 +318,13 @@ TEST_F(LegacyIndexFileIOTest,
                 manager.Write(path, encoded.data(), encoded.size());
                 auto codec = ReadLegacyIndexFile(manager, path, kPriority);
                 ASSERT_EQ(codec->PayloadSize(), payload.size());
+                auto input = Open(encoded);
+                auto info = Run(InspectLegacyIndexFileAsync(*input, kPriority));
+                EXPECT_EQ(
+                    Run(ReadLegacyIndexPrefixAsync(*input, info, 4, kPriority)),
+                    std::vector<uint8_t>(
+                        payload.begin(),
+                        payload.begin() + std::min(size_t{4}, payload.size())));
                 if (!payload.empty())
                     EXPECT_EQ(std::vector<uint8_t>(
                                   codec->PayloadData(),
@@ -559,6 +685,9 @@ TEST_F(LegacyIndexFileIOTest, CancellationDrainsIssuedRead) {
 TEST_F(LegacyIndexFileIOTest, ReadAndTargetFailuresReleaseAdmission) {
     auto input = Open(Encode({1, 2, 3}));
     auto info = Run(InspectLegacyIndexFileAsync(*input, kPriority));
+    file_->SetNextCompletion(arrow::Status::IOError("injected prefix failure"));
+    EXPECT_THROW(Run(ReadLegacyIndexPrefixAsync(*input, info, 2, kPriority)),
+                 SegcoreError);
     file_->SetNextCompletion(arrow::Status::IOError("injected read failure"));
     EXPECT_THROW(Read(*input, info), SegcoreError);
     std::vector<uint8_t> output(2);

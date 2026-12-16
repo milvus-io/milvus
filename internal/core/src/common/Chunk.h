@@ -37,6 +37,11 @@
 #include "sys/mman.h"
 
 namespace milvus {
+namespace storage {
+class DaxAllocation;
+class DaxArena;
+}  // namespace storage
+
 constexpr uint64_t MMAP_STRING_PADDING = 1;
 constexpr uint64_t MMAP_GEOMETRY_PADDING = 1;
 constexpr uint64_t MMAP_ARRAY_PADDING = 1;
@@ -48,8 +53,16 @@ class ChunkMmapGuard {
         : mmap_ptr_(mmap_ptr), mmap_size_(mmap_size), file_path_(file_path) {
     }
 
+    ChunkMmapGuard(char* mmap_ptr,
+                   size_t mmap_size,
+                   std::shared_ptr<storage::DaxAllocation> allocation)
+        : mmap_ptr_(mmap_ptr),
+          mmap_size_(mmap_size),
+          dax_allocation_(std::move(allocation)) {
+    }
+
     ~ChunkMmapGuard() {
-        if (mmap_ptr_ != nullptr) {
+        if (mmap_ptr_ != nullptr && !dax_allocation_) {
             munmap(mmap_ptr_, mmap_size_);
         }
         if (!file_path_.empty()) {
@@ -67,10 +80,16 @@ class ChunkMmapGuard {
         return !file_path_.empty();
     }
 
+    bool
+    is_dax_backed() const {
+        return dax_allocation_ != nullptr;
+    }
+
  private:
     char* mmap_ptr_;
     size_t mmap_size_;
     const std::string file_path_;
+    std::shared_ptr<storage::DaxAllocation> dax_allocation_;
 };
 
 class Chunk {
@@ -98,7 +117,11 @@ class Chunk {
 
     cachinglayer::ResourceUsage
     CellByteSize() const {
-        if (chunk_mmap_guard_ && chunk_mmap_guard_->is_file_backed()) {
+        // DAX uses the existing mmap quota category for compatibility. Its
+        // physical capacity (including padding/in-flight loads) is enforced
+        // independently by DaxArena, without changing milvus-common's API.
+        if (chunk_mmap_guard_ && (chunk_mmap_guard_->is_file_backed() ||
+                                  chunk_mmap_guard_->is_dax_backed())) {
             return cachinglayer::ResourceUsage(0, static_cast<int64_t>(size_));
         }
         return cachinglayer::ResourceUsage(static_cast<int64_t>(size_), 0);

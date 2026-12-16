@@ -2304,6 +2304,39 @@ func TestDataCoordForceMergeMemoryFactorConfig(t *testing.T) {
 	}
 }
 
+func TestDaxConfigurationIsFixedAtStartup(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprint(enabled), func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("MILVUSCONF", dir)
+			path := filepath.Join(dir, "milvus.yaml")
+			writeConfig := func(value bool, device string) {
+				t.Helper()
+				contents := fmt.Sprintf("queryNode:\n  mmap:\n    dax:\n      enabled: %t\n      devicePath: %s\n", value, device)
+				require.NoError(t, os.WriteFile(path+".tmp", []byte(contents), 0o600))
+				require.NoError(t, os.Rename(path+".tmp", path))
+			}
+			writeConfig(enabled, "/dev/dax0.0")
+			base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files([]string{"milvus.yaml"}), Interval(10*time.Millisecond))
+			t.Cleanup(base.mgr.Close)
+			params := &ComponentParam{}
+			params.Init(base)
+			cfg := &params.QueryNodeCfg
+			require.Equal(t, enabled, cfg.MmapDaxEnabled.GetAsBool())
+			require.Equal(t, "/dev/dax0.0", cfg.MmapDaxDevicePath.GetValue())
+
+			writeConfig(!enabled, "/dev/dax1.0")
+			// Observe both source values to prove a real reload has completed.
+			require.Eventually(t, func() bool {
+				return base.Get(cfg.MmapDaxEnabled.Key) == fmt.Sprint(!enabled) &&
+					base.Get(cfg.MmapDaxDevicePath.Key) == "/dev/dax1.0"
+			}, 5*time.Second, 10*time.Millisecond)
+			assert.Equal(t, enabled, cfg.MmapDaxEnabled.GetAsBool())
+			assert.Equal(t, "/dev/dax0.0", cfg.MmapDaxDevicePath.GetValue())
+		})
+	}
+}
+
 func TestForbiddenItem(t *testing.T) {
 	params := &ComponentParam{}
 	params.Init(NewBaseTable(SkipRemote(true), SkipEnv(true)))

@@ -410,7 +410,8 @@ create_group_chunk(
     const std::string& file_path = "",
     proto::common::LoadPriority load_priority =
         proto::common::LoadPriority::HIGH,
-    MmapChunkWritebackMode writeback_mode = MmapChunkWritebackMode::Disabled);
+    MmapChunkWritebackMode writeback_mode = MmapChunkWritebackMode::Disabled,
+    const std::shared_ptr<storage::DaxArena>& dax_arena = nullptr);
 
 arrow::ArrayVector
 read_single_column_batches(std::shared_ptr<arrow::RecordBatchReader> reader);

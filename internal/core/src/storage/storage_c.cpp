@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include "common/CGoCatch.h"
+#include "cachinglayer/Manager.h"
 #include "storage/storage_c.h"
 
 #include <exception>
@@ -135,6 +136,19 @@ InitMmapManager(CMmapConfig c_mmap_config) {
         mmap_config.json_stats_mmap_path =
             std::string(c_mmap_config.json_stats_mmap_path);
         milvus::storage::MmapManager::GetInstance().Init(mmap_config);
+        return milvus::SuccessCStatus();
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
+
+CStatus
+InitDaxMmap(const char* device_path) {
+    try {
+        if (milvus::cachinglayer::Manager::GetInstance().isEvictionEnabled()) {
+            ThrowInfo(milvus::ConfigInvalid,
+                      "Device DAX requires evictionEnabled=false");
+        }
+        milvus::storage::MmapManager::GetInstance().InitDax(device_path);
         return milvus::SuccessCStatus();
     }
     CGO_CATCH_AND_RETURN_CSTATUS

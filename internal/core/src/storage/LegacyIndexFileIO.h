@@ -22,6 +22,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "filemanager/InputStream.h"
 #include "folly/CancellationToken.h"
@@ -146,6 +147,17 @@ struct LegacyIndexFile {
 InspectLegacyIndexFileAsync(milvus::InputStream& input,
                             proto::common::LoadPriority priority,
                             folly::CancellationToken token = {});
+
+// Read at most max_bytes of the decoded payload. Raw objects use bounded
+// ranges; encoded objects require one admitted decode unit, never an assembled
+// logical index. A short payload returns a short prefix.
+folly::coro::Task<std::vector<uint8_t>>
+ReadLegacyIndexPrefixAsync(milvus::InputStream& input,
+                           const LegacyIndexFileInfo& info,
+                           size_t max_bytes,
+                           proto::common::LoadPriority priority,
+                           folly::CancellationToken token = {},
+                           bool use_async = true);
 
 // Streams raw payloads in bounded ranges; encoded/encrypted objects retain one
 // whole decode unit. Admission covers read, decode, and awaited consumption.

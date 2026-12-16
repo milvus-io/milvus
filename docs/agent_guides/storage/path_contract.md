@@ -47,6 +47,16 @@ Explore is a separate layout: local temporary manifests live under
 - Vortex local mmap files under `<mmap root>/vortex/` are ephemeral caches. The
   sparse filesystem unlinks its pathname on release; retained readers and
   buffers keep the open descriptor/mapping alive until their own release.
+- Opt-in Device DAX raw column groups and supported sealed vector indexes own
+  process-local allocation handles, not filesystem paths. Final reader release
+  returns the range to the arena; cleanup never unlinks the device or its
+  host-shared ownership lock file.
+  Ownership locks use the fixed `/run/milvus/dax/<major>:<minor>.lock` path;
+  containers exposing the same device must share that directory, with permissions
+  for the runtime UID. Failure to access or acquire the lock prevents startup;
+  there is no fallback directory.
+  DAX contents are disposable across restart. See the
+  [Device DAX design](../../design-docs/design_docs/20261215-dax-backed-mmap-implementation.md).
 
 ## Ordinary import source overrides
 

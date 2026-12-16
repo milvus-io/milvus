@@ -11112,7 +11112,13 @@ ChunkedSegmentSealedImpl::LoadColumnGroup(
     }
 
     const auto writeback_mode = CreateMmapChunkWritebackMode(mmap_config);
-    if (lazy_materialization) {
+    auto dax_arena =
+        use_mmap && segment_load_info.GetStorageVersion() == STORAGE_V3
+            ? storage::MmapManager::GetInstance().GetDaxArena()
+            : nullptr;
+    // Materialize DAX raw groups during load even when warmup settings or
+    // preload hints would otherwise select lazy materialization.
+    if (lazy_materialization && !dax_arena) {
         const std::shared_ptr<const std::vector<std::string>>
             column_group_columns(column_group, &column_group->columns);
         LoadLazyColumnGroup(committer.runtime()->reader,
@@ -11190,7 +11196,8 @@ ChunkedSegmentSealedImpl::LoadColumnGroup(
             /*column_size_estimate=*/std::move(column_size_estimate),
             /*writeback_mode=*/writeback_mode,
             /*enable_async_load=*/enable_async_load,
-            std::move(struct_projections));
+            std::move(struct_projections),
+            std::move(dax_arena));
     const auto chunked_column_group =
         std::make_shared<ChunkedColumnGroup>(std::move(translator), op_ctx);
 

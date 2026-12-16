@@ -141,6 +141,7 @@ set(INDEX_TEST_FILES
         ${CMAKE_HOME_DIRECTORY}/src/index/scalar/text/TextIndexArtifactTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/test_utils/CaseTestDriverTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/test_utils/IndexUtilsTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/index/vector/DaxVectorIndexTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/vector/VectorDiskFamilyTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/vector/VectorFamilyTest.cpp
         )

@@ -46,6 +46,9 @@ InitAzureForceFlatNamespace(bool enabled);
 CStatus
 InitMmapManager(CMmapConfig c_mmap_config);
 
+CStatus
+InitDaxMmap(const char* device_path);
+
 void
 CleanRemoteChunkManagerSingleton();
 

@@ -142,6 +142,8 @@ SealedIndexLoader::SealedIndexLoader(
           !lazy_load_,
           std::nullopt,
           milvus::segcore::MetricAttributionFromShard(load_index_info->shard)) {
+    // VectorMemLoader selects the backing after inspecting the artifact.
+    // Only an actual DAX load overrides warmup and eviction policy.
     // Resource estimation borrows these parameters only during construction.
     // Index creation and later reads use the normalized config_.
     const auto& index_params = load_index_info->index_params;

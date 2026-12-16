@@ -123,6 +123,10 @@ class TestArtifactSource final : public storage::FileSource {
     EntrySize(std::string_view name) const override;
     std::vector<uint8_t>
     ReadEntry(std::string_view name) override;
+    folly::coro::Task<void>
+    ReadEntryToMemoryAsync(std::string_view name,
+                           storage::MemoryEntryTarget target,
+                           bool use_async = true) override;
     void
     ReadEntryToLocalFile(std::string_view name,
                          const std::string& local_path) override;
