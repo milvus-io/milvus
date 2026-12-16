@@ -10062,8 +10062,8 @@ ChunkedSegmentSealedImpl::StageLoadDiff(
     // as adjacent phases move out of StageLoadDiff.
     LoadExecutionContext ctx{*this, op_ctx, segment_load_info, diff,
                              schema_snapshot, committer, trace_ctx};
-    for (const auto* action : actions) {
-        milvus::monitor::SegmentLoadTiming::SwitchTo(timing, action->TimingPhase());
+    for (const auto& action : actions) {
+        milvus::monitor::SegmentLoadTiming::SwitchTo(timing, action->phase);
         CheckCancellation(op_ctx, id_, "ExecuteLoadAction");
         action->Execute(ctx);
     }

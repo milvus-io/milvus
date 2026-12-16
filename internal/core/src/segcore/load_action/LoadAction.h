@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <memory>
 #include <vector>
 #include "monitor/SegmentLoadMetrics.h"
 
@@ -25,35 +26,36 @@ struct LoadDiff;
 struct LoadEstimateContext;
 struct LoadExecutionContext;
 
-// Stateless, process-lifetime batch handlers. All per-plan inputs (including
-// mmap and lazy policies) live in the owning plan, never in a handler.
+// One immutable batch per plan. Handlers can emit separate batches for
+// additions and replacements, sharing one admission and publication.
 struct ILoadAction {
     using Phase = monitor::SegmentLoadPhase;
 
+    explicit ILoadAction(Phase phase) : phase(phase) {
+    }
     virtual ~ILoadAction() = default;
-    virtual Phase
-    TimingPhase() const = 0;
-    virtual bool
-    Needed(const SegmentLoadInfo&, const LoadDiff&) const = 0;
     virtual void
     Estimate(LoadEstimateContext&) const = 0;
     virtual void
     Execute(LoadExecutionContext&) const = 0;
+
+    const Phase phase;
 };
 
-using LoadActions = std::vector<const ILoadAction*>;
+using LoadActions = std::vector<std::unique_ptr<const ILoadAction>>;
+using LoadHandler = void (*)(const SegmentLoadInfo&,
+                             const LoadDiff&,
+                             LoadActions&);
 
 // Registration order is execution order. Never register an execution-only
 // callback: an action must describe its demand before it can run.
 inline LoadActions
 SelectLoadActions(const SegmentLoadInfo& info, const LoadDiff& diff) {
-    static const LoadActions registry{};
+    static const std::vector<LoadHandler> registry{};
     LoadActions selected;
     selected.reserve(registry.size());
-    for (const auto* action : registry) {
-        if (action->Needed(info, diff)) {
-            selected.push_back(action);
-        }
+    for (const auto prepare : registry) {
+        prepare(info, diff, selected);
     }
     return selected;
 }

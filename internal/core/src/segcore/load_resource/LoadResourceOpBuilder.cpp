@@ -228,7 +228,7 @@ BuildPreparedResourcePlan(const SegmentLoadInfo& target,
 
     LoadEstimateContext ctx{target, diff, plan, supplied, retained,
                             planned_raw_heap, interim};
-    for (const auto* action : actions) {
+    for (const auto& action : actions) {
         action->Estimate(ctx);
     }
     AddDefaults(plan, diff, retained, interim);
