@@ -296,7 +296,7 @@ TEST_F(PositionedFileWriterAsyncTest, RealIoUringWritesManyDisjointRanges) {
 #ifdef __linux__
 namespace {
 std::atomic<int> native_submit_calls{0};
-std::array<std::atomic<int>, 8> native_priorities{};
+std::atomic<bool> expect_idle{true};
 
 int
 InspectNativeSubmit(io_uring* ring) {
@@ -305,8 +305,12 @@ InspectNativeSubmit(io_uring* ring) {
     for (auto i = ring->sq.sqe_head; i != ring->sq.sqe_tail; ++i) {
         const auto& sqe = ring->sq.sqes[i & ring->sq.ring_mask];
         EXPECT_EQ(sqe.opcode, IORING_OP_WRITE);
-        EXPECT_EQ(IOPRIO_PRIO_CLASS(sqe.ioprio), IOPRIO_CLASS_BE);
-        ++native_priorities[IOPRIO_PRIO_DATA(sqe.ioprio)];
+        // The test assigns HIGH, MIDDLE, LOW in file offset order.
+        const std::array expected = {
+            IOPRIO_PRIO_VALUE(IOPRIO_CLASS_BE, 2),
+            IOPRIO_PRIO_VALUE(IOPRIO_CLASS_BE, 4),
+            expect_idle.load() ? IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0) : 0};
+        EXPECT_EQ(sqe.ioprio, expected[sqe.off % 3]);
     }
     if (native_submit_calls++ == 0) {
         return -EINTR;
@@ -432,7 +436,7 @@ TEST_F(PositionedFileWriterAsyncTest, NativeExecutorConcurrentCallers) {
 
 TEST_F(PositionedFileWriterAsyncTest, NativePriorityAndPartialSubmission) {
     native_submit_calls = 0;
-    for (auto& count : native_priorities) count = 0;
+    expect_idle = true;
     auto backend = AsyncFileIOTestAccessor::NativeBackend(InspectNativeSubmit);
     if (!backend->UsingIoUring())
         GTEST_SKIP() << "io_uring unavailable";
@@ -452,7 +456,32 @@ TEST_F(PositionedFileWriterAsyncTest, NativePriorityAndPartialSubmission) {
         blockingWait(folly::coro::collectAllRange(std::move(writes)));
     for (int result : results) EXPECT_EQ(result, 1);
     EXPECT_GE(native_submit_calls.load(), 301);
-    for (int level : {2, 4, 6}) EXPECT_GT(native_priorities[level].load(), 0);
+    // Refresh the setting on the same ring and verify all three classes.
+    SCOPE_EXIT {
+        AsyncFileIO::SetLowPriorityIdle(true);
+        expect_idle = true;
+    };
+    CDiskWriteConfig config{
+        "buffered", 64, 0, {100000, 81920, 327680, -1, -1, -1}, "io_uring"};
+    const auto mode = FileWriter::GetMode();
+    SCOPE_EXIT {
+        FileWriter::SetMode(mode);
+    };
+    for (bool disable : {true, false}) {
+        config.disable_io_uring_low_priority_idle = disable;
+        auto status = InitDiskFileWriterConfig(config);
+        ASSERT_EQ(status.error_code, 0);
+        expect_idle = !disable;
+        for (int i = 0; i < 3; ++i) {
+            EXPECT_EQ(blockingWait(backend->Write(fd,
+                                                  bytes.data() + i,
+                                                  1,
+                                                  i,
+                                                  static_cast<io::Priority>(i),
+                                                  {})),
+                      1);
+        }
+    }
     backend.reset();
     EXPECT_EQ(Read(), bytes);
 }

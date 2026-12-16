@@ -47,6 +47,10 @@ class AsyncFileIO {
     static Backend
     GetBackend() noexcept;
 
+    // Applies to LOW SQEs prepared after the setting changes.
+    static void
+    SetLowPriorityIdle(bool enabled) noexcept;
+
     static AsyncFileIO&
     GetInstance(Backend backend);
 
@@ -58,7 +62,7 @@ class AsyncFileIO {
     // submitted I/O even after cancellation. Borrows fd/data until completion.
     // Pre-submission cancellation throws FollyCancel or OperationCancelled;
     // submitted requests always report their actual CQE result.
-    // Linux SQEs use BE priorities 2/4/6 for HIGH/MIDDLE/LOW.
+    // Linux SQEs use BE 2/4 for HIGH/MIDDLE and IDLE (or zero when disabled) for LOW.
     folly::coro::Task<int>
     Write(int fd,
           const void* data,

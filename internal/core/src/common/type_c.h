@@ -127,6 +127,8 @@ typedef struct CDiskWriteConfig {
     CDiskWriteRateLimiterConfig rate_limiter_config;
     // Null retains the pool default for existing C++ aggregate initializers.
     const char* backend;
+    // Zero-initialized callers get IDLE for LOW io_uring writes.
+    bool disable_io_uring_low_priority_idle;
 } CDiskWriteConfig;
 
 typedef struct CArrowReaderConfig {

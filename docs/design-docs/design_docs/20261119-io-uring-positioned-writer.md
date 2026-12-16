@@ -37,10 +37,13 @@ one CQE each, including read, write, fsync and nop; it does not support linked,
 multishot or completion-suppressed requests. Callers retain referenced buffers
 and fds until Submit completes. Business priority mapping belongs to AsyncFileIO.
 
-Each SQE carries BE-class ioprio 2/4/6 for HIGH/MIDDLE/LOW respectively. This is
-a kernel scheduling hint, not a throughput guarantee; buffered writeback does
-not promise per-request priority propagation. Pool executor priority and final
-LOW fdatasync priority remain unchanged.
+HIGH and MIDDLE write SQEs use best-effort levels 2 and 4. Urgent loads
+continue to use HIGH. LOW write SQEs use IDLE by default. Setting
+`common.diskWriteLowPriorityIdle` to false leaves `sqe.ioprio` at zero so the
+kernel uses the submitting thread’s I/O priority.
+Changes apply when preparing each SQE, including writes on open files.
+The kernel scheduler may ignore this hint and buffered writeback may lose it.
+Pool scheduling and final LOW fdatasync priority remain unchanged.
 
 Linux declares and links liburing 2.15 directly, independently of Folly's
 io_uring build option. Non-Linux builds use pool. ENOSYS, EPERM, EACCES and
