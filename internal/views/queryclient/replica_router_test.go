@@ -404,30 +404,44 @@ func TestMirrorWarmupReleasesForeground(t *testing.T) {
 					planner := &adaptiveTestPlanner{plan: func(_ context.Context, shard qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 						resp := mirroredTestPlan(shard, req)
 						resp.Mirror.WarmupTimeoutMs = 5000
+						target := resp.Mirror.Target.Plan
+						for _, id := range []int64{13, 14} {
+							worker := proto.CloneOf(target.WorkNodes[0])
+							worker.GetQueryNode().NodeId = id
+							target.WorkNodes = append(target.WorkNodes, worker)
+						}
 						return resp, nil
 					}}
-					started, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+					returnLate, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
 					defer close(release)
-					wait := func(ctx context.Context, version int64) {
-						if version == 1 {
-							<-started
-							return
+					var buffered, late func() bool
+					wait := func(ctx context.Context, node qviews.WorkNode, released func() bool) {
+						switch node.(qviews.QueryNode).ID {
+						case 11: // Let the first mirror response reach the buffer before the primary wins.
+							synctest.Wait()
+						case 12:
+							buffered = released
+						case 13:
+							<-returnLate
+							late = released
+						case 14: // Keep the mirror alive through the GC check.
+							select {
+							case <-ctx.Done():
+							case <-release:
+							}
+							close(finished)
 						}
-						close(started)
-						select {
-						case <-ctx.Done():
-						case <-release:
-						}
-						close(finished)
 					}
 					service := &adaptiveTestService{
-						search: func(ctx context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
-							wait(ctx, req.Version.QueryVersion)
-							return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success()}}, nil
+						search: func(ctx context.Context, node qviews.WorkNode, _ *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+							resp := &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success()}}
+							wait(ctx, node, collected(resp))
+							return resp, nil
 						},
-						query: func(ctx context.Context, _ qviews.WorkNode, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
-							wait(ctx, req.Version.QueryVersion)
-							return &viewpb.QueryOnViewResponse{LegacyResults: &internalpb.RetrieveResults{Status: merr.Success()}}, nil
+						query: func(ctx context.Context, node qviews.WorkNode, _ *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
+							resp := &viewpb.QueryOnViewResponse{LegacyResults: &internalpb.RetrieveResults{Status: merr.Success()}}
+							wait(ctx, node, collected(resp))
+							return resp, nil
 						},
 					}
 					client := adaptiveTestClient(planner, service)
@@ -457,8 +471,13 @@ func TestMirrorWarmupReleasesForeground(t *testing.T) {
 						require.Len(t, winner, 1, "metered empty results must reach the reducer")
 						return []func() bool{collected(req), collected(req.Req), collected(collector), collected(other), collected(winner[0])}
 					}()
+					close(returnLate)
 					synctest.Wait()
+					require.NotNil(t, buffered)
+					require.NotNil(t, late)
 					runtime.GC()
+					require.True(t, buffered(), "mirror retained a buffered response")
+					require.True(t, late(), "mirror retained a late response")
 					for i, name := range []string{"shard request", "input", "reducer", "other shard", "winner"} {
 						require.True(t, released[i](), "mirror retained %s", name)
 					}
@@ -881,6 +900,7 @@ func TestMirrorBackgroundFanoutDropsForegroundBudget(t *testing.T) {
 		ann := make(chan time.Time, 1)
 		params := &shardExecParams{newAttempt: func() *shardBranchAttempt {
 			return &shardBranchAttempt{
+				responses: &branchResponses{},
 				beforeDispatch: func(ctx context.Context, planned *viewpb.PlannedQuery, _ qviews.ShardID) error {
 					if planned.Plan.Version.QueryVersion == 2 {
 						close(filterStarted)

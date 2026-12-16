@@ -235,7 +235,9 @@ func (s *shardViewQueryClient) searchParams(req *ShardSearchRequest, adaptive bo
 					return err
 				}
 				buffer.mu.Lock()
-				buffer.search = append(buffer.search, resp)
+				if !buffer.discarded {
+					buffer.search = append(buffer.search, resp)
+				}
 				buffer.mu.Unlock()
 				return nil
 			}
@@ -536,7 +538,9 @@ func (s *shardViewQueryClient) queryParams(req *ShardQueryRequest, adaptive bool
 					return err
 				}
 				buffer.mu.Lock()
-				buffer.query = append(buffer.query, resp)
+				if !buffer.discarded {
+					buffer.query = append(buffer.query, resp)
+				}
 				buffer.mu.Unlock()
 				return nil
 			}
@@ -1016,9 +1020,18 @@ type shardBranchAttempt struct {
 // Only branch-local data crosses the completion channel. In particular a
 // background mirror cannot retain dispatch callbacks or the shared reducer.
 type branchResponses struct {
-	mu     sync.Mutex
-	search []*viewpb.SearchOnViewResponse
-	query  []*viewpb.QueryOnViewResponse
+	mu        sync.Mutex
+	discarded bool
+	search    []*viewpb.SearchOnViewResponse
+	query     []*viewpb.QueryOnViewResponse
+}
+
+// Once the primary wins, the mirror can finish warming up without retaining results.
+func (b *branchResponses) discard() {
+	b.mu.Lock()
+	b.discarded = true
+	b.search, b.query = nil, nil
+	b.mu.Unlock()
 }
 
 func commitResponses[T any](shard qviews.ShardID, responses []T, add func(qviews.ShardID, T) error, reset func(qviews.ShardID)) error {
@@ -1142,7 +1155,12 @@ func (s *shardViewQueryClient) executeDualPlan(ctx context.Context, source *type
 			if completed.result.err != nil {
 				continue
 			}
-			if !completed.mirror && remaining == 2 && timeout > 0 {
+			if completed.mirror {
+				cancelB()
+				return completed.result
+			}
+			b.responses.discard()
+			if remaining == 2 && timeout > 0 {
 				foreground.Store(nil)
 				deadline := time.AfterFunc(timeout, cancelB)
 				go func() {

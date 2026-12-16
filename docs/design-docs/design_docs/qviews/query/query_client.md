@@ -102,8 +102,9 @@ plan without callbacks or planning parameters. Only the foreground caller
 commits the first successful branch to the shared reducer and retains its
 plan for requery. A background target can therefore finish without holding
 the shard request, the reducer or results from other shards.
-A target win cancels the source. A source win lets the
-target finish in the background for the `mirror.warmup_timeout_ms` supplied by
+A target win cancels the source. A source win clears the target's buffered
+responses and discards later results. The target can finish in the
+background for the `mirror.warmup_timeout_ms` supplied by
 SN from `mirroringLinear.timeout` (default 5s, measured from the win). A non-positive timeout cancels the target at once.
 Caller cancellation during the race cancels both. A failed branch waits for
 its sibling, and existing shard retry rules apply when both fail. Retry
