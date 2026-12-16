@@ -221,21 +221,21 @@ func TestImportUtil_NewImportTasks(t *testing.T) {
 	})
 	alloc.EXPECT().AllocTimestamp(mock.Anything).Return(rand.Uint64(), nil)
 
-	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
-	catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListIndexes(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().AddSegment(mock.Anything, mock.Anything).Return(nil)
-	catalog.EXPECT().ListCompactionTask(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListCompactionTargets(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListPartitionStatsInfos(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListStatsTasks(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListSnapshots(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListExternalCollectionRefreshJobs(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListExternalCollectionRefreshTasks(mock.Anything).Return(nil, nil).Maybe()
+	catalog := mocks.NewGenericCatalog(t)
+	catalog.EXPECT().List(mock.Anything, mocks.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(mocks.ChannelCheckpointsResult(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	mocks.ExpectSegmentWrites(catalog, nil)
+	catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.CompactionTargetType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.PartitionStatsInfoType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.StatsTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.SnapshotType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.RefreshJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.RefreshTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 
 	broker := broker.NewMockBroker(t)
 	mt, err := meta.NewMeta(context.TODO(), catalog, nil, metacache.NewMetaStore(catalog), broker, meta.NoDomainMetas)
@@ -301,21 +301,21 @@ func TestImportUtil_NewImportTasksWithDataTt(t *testing.T) {
 	})
 	alloc.EXPECT().AllocID(mock.Anything).Return(rand.Int63(), nil)
 
-	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
-	catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListIndexes(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().AddSegment(mock.Anything, mock.Anything).Return(nil)
-	catalog.EXPECT().ListCompactionTask(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListCompactionTargets(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListPartitionStatsInfos(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListStatsTasks(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListSnapshots(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListExternalCollectionRefreshJobs(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListExternalCollectionRefreshTasks(mock.Anything).Return(nil, nil).Maybe()
+	catalog := mocks.NewGenericCatalog(t)
+	catalog.EXPECT().List(mock.Anything, mocks.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(mocks.ChannelCheckpointsResult(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	mocks.ExpectSegmentWrites(catalog, nil)
+	catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.CompactionTargetType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.PartitionStatsInfoType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.StatsTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.SnapshotType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.RefreshJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.RefreshTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 
 	broker := broker.NewMockBroker(t)
 	mt, err := meta.NewMeta(context.TODO(), catalog, nil, metacache.NewMetaStore(catalog), broker, meta.NoDomainMetas)
@@ -372,21 +372,21 @@ func TestImportUtil_AssembleRequest(t *testing.T) {
 	}
 	task.(*Task).Task.Store(importTaskProto)
 
-	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
-	catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListIndexes(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().AddSegment(mock.Anything, mock.Anything).Return(nil)
-	catalog.EXPECT().ListCompactionTask(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListCompactionTargets(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListPartitionStatsInfos(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListStatsTasks(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListSnapshots(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListExternalCollectionRefreshJobs(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListExternalCollectionRefreshTasks(mock.Anything).Return(nil, nil).Maybe()
+	catalog := mocks.NewGenericCatalog(t)
+	catalog.EXPECT().List(mock.Anything, mocks.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(mocks.ChannelCheckpointsResult(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	mocks.ExpectSegmentWrites(catalog, nil)
+	catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.CompactionTargetType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.PartitionStatsInfoType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.StatsTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.SnapshotType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.RefreshJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.RefreshTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 
 	alloc := allocator.NewMockAllocator(t)
 	alloc.EXPECT().AllocN(mock.Anything).RunAndReturn(func(n int64) (int64, int64, error) {
@@ -453,21 +453,21 @@ func TestImportUtil_AssembleRequestWithDataTt(t *testing.T) {
 	}
 	task.(*Task).Task.Store(importTaskProto)
 
-	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
-	catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListIndexes(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().AddSegment(mock.Anything, mock.Anything).Return(nil)
-	catalog.EXPECT().ListCompactionTask(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListCompactionTargets(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListPartitionStatsInfos(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListStatsTasks(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListSnapshots(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListExternalCollectionRefreshJobs(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListExternalCollectionRefreshTasks(mock.Anything).Return(nil, nil).Maybe()
+	catalog := mocks.NewGenericCatalog(t)
+	catalog.EXPECT().List(mock.Anything, mocks.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(mocks.ChannelCheckpointsResult(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	mocks.ExpectSegmentWrites(catalog, nil)
+	catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.CompactionTargetType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.PartitionStatsInfoType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.StatsTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.SnapshotType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.RefreshJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.RefreshTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 
 	alloc := allocator.NewMockAllocator(t)
 	alloc.EXPECT().AllocN(mock.Anything).RunAndReturn(func(n int64) (int64, int64, error) {
@@ -548,20 +548,20 @@ func TestImportUtil_L0ImportUsesStorageV2WhenLoonFFIEnabled(t *testing.T) {
 		return 1000, 1000 + n, nil
 	})
 
-	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
-	catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListIndexes(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().AddSegment(mock.Anything, mock.Anything).Return(nil)
-	catalog.EXPECT().ListCompactionTask(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListPartitionStatsInfos(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListStatsTasks(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListSnapshots(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListExternalCollectionRefreshJobs(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListExternalCollectionRefreshTasks(mock.Anything).Return(nil, nil).Maybe()
+	catalog := mocks.NewGenericCatalog(t)
+	catalog.EXPECT().List(mock.Anything, mocks.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(mocks.ChannelCheckpointsResult(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	mocks.ExpectSegmentWrites(catalog, nil)
+	catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.PartitionStatsInfoType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.StatsTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.SnapshotType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.RefreshJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.RefreshTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 
 	broker := broker.NewMockBroker(t)
 	mt, err := meta.NewMeta(context.TODO(), catalog, nil, metacache.NewMetaStore(catalog), broker, meta.NoDomainMetas)
@@ -622,27 +622,27 @@ func TestImportUtil_RegroupImportFiles(t *testing.T) {
 }
 
 func TestImportUtil_CheckDiskQuota(t *testing.T) {
-	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
-	catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListImportJobs(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListImportTasks(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListPreImportTasks(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListPreImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil)
-	catalog.EXPECT().SavePreImportTask(mock.Anything, mock.Anything).Return(nil)
-	catalog.EXPECT().ListIndexes(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().AddSegment(mock.Anything, mock.Anything).Return(nil)
-	catalog.EXPECT().ListCompactionTask(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListCompactionTargets(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListPartitionStatsInfos(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListStatsTasks(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListSnapshots(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListExternalCollectionRefreshJobs(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListExternalCollectionRefreshTasks(mock.Anything).Return(nil, nil).Maybe()
+	catalog := mocks.NewGenericCatalog(t)
+	catalog.EXPECT().List(mock.Anything, mocks.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.ImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.PreImportTaskType)).Return(nil)
+	catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(mocks.ChannelCheckpointsResult(nil), nil)
+	mocks.ExpectSegmentWrites(catalog, nil)
+	catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.CompactionTargetType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.PartitionStatsInfoType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.StatsTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.SnapshotType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.RefreshJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.RefreshTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 
 	importMeta, err := NewImportMeta(context.TODO(), catalog, nil, nil)
 	assert.NoError(t, err)
@@ -714,19 +714,129 @@ func TestImportUtil_CheckDiskQuota(t *testing.T) {
 	assert.True(t, errors.Is(err, merr.ErrServiceQuotaExceeded))
 }
 
+func TestImportUtil_CheckImportV3DiskQuota(t *testing.T) {
+	ctx := t.Context()
+	mt, err := meta.NewMemoryMeta(t)
+	assert.NoError(t, err)
+
+	otherJob := &Job{
+		ImportJob: &datapb.ImportJob{
+			JobID:             1,
+			CollectionID:      200,
+			RequestedDiskSize: 2000 * 1024 * 1024,
+		},
+	}
+	sameColJob := &Job{
+		ImportJob: &datapb.ImportJob{
+			JobID:             2,
+			CollectionID:      100,
+			RequestedDiskSize: 1000 * 1024 * 1024,
+		},
+	}
+	job := &Job{
+		ImportJob: &datapb.ImportJob{
+			JobID:        3,
+			CollectionID: 100,
+		},
+	}
+
+	assert.NoError(t, mt.AddSegment(ctx, &meta.SegmentInfo{
+		SegmentInfo: &datapb.SegmentInfo{
+			ID: 10, CollectionID: 100, State: commonpb.SegmentState_Flushed,
+			Stats: &datapb.Statistics{InsertBinlogSize: 2500 * 1024 * 1024},
+		},
+	}))
+	assert.NoError(t, mt.AddSegment(ctx, &meta.SegmentInfo{
+		SegmentInfo: &datapb.SegmentInfo{
+			ID: 11, CollectionID: 200, State: commonpb.SegmentState_Flushed,
+			Stats: &datapb.Statistics{InsertBinlogSize: 1500 * 1024 * 1024},
+		},
+	}))
+
+	const fragmentBytes = int64(2000 * 1024 * 1024)
+
+	defer Params.Reset(Params.QuotaConfig.DiskProtectionEnabled.Key)
+	defer Params.Reset(Params.QuotaConfig.DiskQuota.Key)
+	defer Params.Reset(Params.QuotaConfig.DiskQuotaPerCollection.Key)
+	defer Params.Reset(Params.QuotaConfig.CollectionStatsCacheEnabled.Key)
+
+	// Disk protection disabled -> returns 0 without querying importMeta.
+	Params.Save(Params.QuotaConfig.DiskProtectionEnabled.Key, "false")
+	reserved, err := CheckImportV3DiskQuota(ctx, job, mt, NewMockImportMeta(t), fragmentBytes)
+	assert.NoError(t, err)
+	assert.Zero(t, reserved)
+
+	// SkipDiskQuotaCheck option -> returns 0 without querying importMeta.
+	Params.Save(Params.QuotaConfig.DiskProtectionEnabled.Key, "true")
+	job.Options = []*commonpb.KeyValuePair{
+		{Key: importutilv2.BackupFlag, Value: "true"},
+		{Key: importutilv2.SkipDQC, Value: "true"},
+	}
+	reserved, err = CheckImportV3DiskQuota(ctx, job, mt, NewMockImportMeta(t), fragmentBytes)
+	assert.NoError(t, err)
+	assert.Zero(t, reserved)
+
+	// Unlimited quotas (default -1) -> short-circuits without querying importMeta or meta,
+	// while still returning fragmentBytes to record RequestedDiskSize.
+	job.Options = nil
+	Params.Save(Params.QuotaConfig.DiskQuota.Key, "-1")
+	Params.Save(Params.QuotaConfig.DiskQuotaPerCollection.Key, "-1")
+	reserved, err = CheckImportV3DiskQuota(ctx, job, mt, NewMockImportMeta(t), fragmentBytes)
+	assert.NoError(t, err)
+	assert.Equal(t, fragmentBytes, reserved)
+
+	for _, cacheEnabled := range []string{"false", "true"} {
+		t.Run("cache="+cacheEnabled, func(t *testing.T) {
+			Params.Save(Params.QuotaConfig.CollectionStatsCacheEnabled.Key, cacheEnabled)
+			importMeta := NewMockImportMeta(t)
+			importMeta.EXPECT().GetJobBy(mock.Anything).Return([]ImportJob{otherJob, sameColJob, job})
+
+			// Total usage = 4000MB, total requested = 3000MB, request = 2000MB -> 9000MB.
+			// Col 100 usage = 2500MB, col 100 requested = 1000MB, request = 2000MB -> 5500MB.
+			Params.Save(Params.QuotaConfig.DiskQuota.Key, "10000")
+			Params.Save(Params.QuotaConfig.DiskQuotaPerCollection.Key, "6000")
+			reserved, err := CheckImportV3DiskQuota(ctx, job, mt, importMeta, fragmentBytes)
+			assert.NoError(t, err)
+			assert.Equal(t, fragmentBytes, reserved)
+
+			// Global quota exceeded (8500MB < 9000MB).
+			Params.Save(Params.QuotaConfig.DiskQuota.Key, "8500")
+			_, err = CheckImportV3DiskQuota(ctx, job, mt, importMeta, fragmentBytes)
+			assert.True(t, errors.Is(err, merr.ErrServiceQuotaExceeded))
+
+			// Global quota sufficient, per-collection quota exceeded (5000MB < 5500MB).
+			Params.Save(Params.QuotaConfig.DiskQuota.Key, "10000")
+			Params.Save(Params.QuotaConfig.DiskQuotaPerCollection.Key, "5000")
+			_, err = CheckImportV3DiskQuota(ctx, job, mt, importMeta, fragmentBytes)
+			assert.True(t, errors.Is(err, merr.ErrServiceQuotaExceeded))
+
+			// Per-collection quota only (global quota unlimited).
+			Params.Save(Params.QuotaConfig.DiskQuota.Key, "-1")
+			Params.Save(Params.QuotaConfig.DiskQuotaPerCollection.Key, "6000")
+			reserved, err = CheckImportV3DiskQuota(ctx, job, mt, importMeta, fragmentBytes)
+			assert.NoError(t, err)
+			assert.Equal(t, fragmentBytes, reserved)
+
+			Params.Save(Params.QuotaConfig.DiskQuotaPerCollection.Key, "5000")
+			_, err = CheckImportV3DiskQuota(ctx, job, mt, importMeta, fragmentBytes)
+			assert.True(t, errors.Is(err, merr.ErrServiceQuotaExceeded))
+		})
+	}
+}
+
 func TestImportUtil_DropImportTask(t *testing.T) {
 	cluster := session.NewMockCluster(t)
 	cluster.EXPECT().DropImport(mock.Anything, mock.Anything).Return(nil)
 
-	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
-	catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListImportJobs(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListPreImportTasks(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListPreImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListImportTasks(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil)
+	catalog := mocks.NewGenericCatalog(t)
+	catalog.EXPECT().List(mock.Anything, mocks.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil)
 
 	importMeta, err := NewImportMeta(context.TODO(), catalog, nil, nil)
 	assert.NoError(t, err)
@@ -819,29 +929,29 @@ func TestImportUtil_GetImportProgress(t *testing.T) {
 	ctx := context.Background()
 	mockErr := "mock err"
 
-	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
-	catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListImportJobs(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListPreImportTasks(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListPreImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListImportTasks(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListIndexes(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil)
-	catalog.EXPECT().SavePreImportTask(mock.Anything, mock.Anything).Return(nil)
-	catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil)
-	catalog.EXPECT().AddSegment(mock.Anything, mock.Anything).Return(nil)
-	catalog.EXPECT().AlterSegments(mock.Anything, mock.Anything).Return(nil)
-	catalog.EXPECT().ListCompactionTask(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListCompactionTargets(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListPartitionStatsInfos(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListStatsTasks(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListSnapshots(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListExternalCollectionRefreshJobs(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListExternalCollectionRefreshTasks(mock.Anything).Return(nil, nil).Maybe()
+	catalog := mocks.NewGenericCatalog(t)
+	catalog.EXPECT().List(mock.Anything, mocks.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(mocks.ChannelCheckpointsResult(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.PreImportTaskType)).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil)
+	mocks.ExpectSegmentWrites(catalog, nil)
+	mocks.ExpectSegmentWrites(catalog, nil)
+	catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.CompactionTargetType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.PartitionStatsInfoType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.StatsTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.SnapshotType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.RefreshJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.RefreshTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 
 	importMeta, err := NewImportMeta(context.TODO(), catalog, nil, nil)
 	assert.NoError(t, err)
@@ -1143,27 +1253,27 @@ func TestImportUtil_GetImportProgress(t *testing.T) {
 func TestImportUtil_GetV3ImportProgress(t *testing.T) {
 	ctx := context.Background()
 
-	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
-	catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListImportJobs(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListPreImportTasks(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListPreImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListImportTasks(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListIndexes(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil)
-	catalog.EXPECT().AddSegment(mock.Anything, mock.Anything).Return(nil).Maybe()
-	catalog.EXPECT().AlterSegments(mock.Anything, mock.Anything).Return(nil).Maybe()
-	catalog.EXPECT().ListCompactionTask(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListCompactionTargets(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListPartitionStatsInfos(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListStatsTasks(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListSnapshots(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListExternalCollectionRefreshJobs(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListExternalCollectionRefreshTasks(mock.Anything).Return(nil, nil).Maybe()
+	catalog := mocks.NewGenericCatalog(t)
+	catalog.EXPECT().List(mock.Anything, mocks.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(mocks.ChannelCheckpointsResult(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil)
+	mocks.ExpectSegmentWrites(catalog, nil)
+	mocks.ExpectSegmentWrites(catalog, nil)
+	catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.CompactionTargetType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.PartitionStatsInfoType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.StatsTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.SnapshotType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.RefreshJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.RefreshTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 
 	importMeta, err := NewImportMeta(context.TODO(), catalog, nil, nil)
 	assert.NoError(t, err)
@@ -1288,8 +1398,8 @@ func TestImportTask_MarshalJSON(t *testing.T) {
 
 func TestLogResultSegmentsInfo(t *testing.T) {
 	// Create mock catalog and broker
-	mockCatalog := mocks.NewDataCoordCatalog(t)
-	mockCatalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
+	mockCatalog := mocks.NewGenericCatalog(t)
+	mockCatalog.EXPECT().List(mock.Anything, mocks.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 	mt := &meta.Meta{
 		Segments:  meta.NewSegmentsInfo(metacache.NewMetaStore(mockCatalog)),
 		MetaStore: metacache.NewMetaStore(mockCatalog),
@@ -1655,18 +1765,18 @@ func TestImportUtil_AssembleRequestCarriesIDRange(t *testing.T) {
 	var task ImportTask = &Task{ImportMeta: importMeta}
 	task.(*Task).Task.Store(importTaskProto)
 
-	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
-	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListIndexes(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().AddSegment(mock.Anything, mock.Anything).Return(nil)
-	catalog.EXPECT().ListCompactionTask(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListPartitionStatsInfos(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListStatsTasks(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListSnapshots(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListExternalCollectionRefreshJobs(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListExternalCollectionRefreshTasks(mock.Anything).Return(nil, nil).Maybe()
+	catalog := mocks.NewGenericCatalog(t)
+	catalog.EXPECT().List(mock.Anything, mocks.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(mocks.ChannelCheckpointsResult(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	mocks.ExpectSegmentWrites(catalog, nil)
+	catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.PartitionStatsInfoType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.StatsTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.SnapshotType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.RefreshJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.RefreshTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 
 	alloc := allocator.NewMockAllocator(t)
 	alloc.EXPECT().AllocN(mock.Anything).RunAndReturn(func(n int64) (int64, int64, error) {

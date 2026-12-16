@@ -31,12 +31,27 @@ import (
 )
 
 type segmentDropCatalog struct {
-	metastore.DataCoordCatalog
+	metastore.GenericCatalog
 	drop func(context.Context, []*datapb.SegmentInfo) error
 }
 
-func (c *segmentDropCatalog) DropSegments(ctx context.Context, segments []*datapb.SegmentInfo) error {
-	return c.drop(ctx, segments)
+func (c *segmentDropCatalog) Update(ctx context.Context, actions ...metastore.UpdateAction) error {
+	var records []*datapb.SegmentInfo
+	for _, action := range actions {
+		if action.Type != metastore.ActionDelete {
+			continue
+		}
+		if seg, ok := action.Entry.(*datapb.SegmentInfo); ok {
+			records = append(records, seg)
+		}
+	}
+	if len(records) > 0 {
+		return c.drop(ctx, records)
+	}
+	if c.GenericCatalog == nil {
+		return c.drop(ctx, nil)
+	}
+	return c.GenericCatalog.Update(ctx, actions...)
 }
 
 func TestDropSegmentsRevalidatesImmutableProto(t *testing.T) {
@@ -56,7 +71,7 @@ func TestDropSegmentsRevalidatesImmutableProto(t *testing.T) {
 	require.NotSame(t, current, m.GetSegment(ctx, 1))
 	require.Same(t, current.SegmentInfo, m.GetSegment(ctx, 1).SegmentInfo)
 	var deleted []*datapb.SegmentInfo
-	m.Catalog = &segmentDropCatalog{DataCoordCatalog: m.Catalog, drop: func(_ context.Context, records []*datapb.SegmentInfo) error {
+	m.Catalog = &segmentDropCatalog{GenericCatalog: m.Catalog, drop: func(_ context.Context, records []*datapb.SegmentInfo) error {
 		deleted = records
 		return nil
 	}}
@@ -81,7 +96,7 @@ func TestDropSegmentsFailureKeepsMemoryForRetry(t *testing.T) {
 	durable := map[int64]bool{1: true, 2: true}
 	failure := errors.New("partial durable delete")
 	calls := 0
-	m.Catalog = &segmentDropCatalog{DataCoordCatalog: m.Catalog, drop: func(_ context.Context, records []*datapb.SegmentInfo) error {
+	m.Catalog = &segmentDropCatalog{GenericCatalog: m.Catalog, drop: func(_ context.Context, records []*datapb.SegmentInfo) error {
 		calls++
 		delete(durable, records[0].ID)
 		if calls == 1 {
@@ -130,7 +145,7 @@ func TestDropSegmentsHoldsOnlyCandidateWriterLocks(t *testing.T) {
 	require.NoError(t, m.AddSegment(t.Context(), NewSegmentInfo(&datapb.SegmentInfo{ID: 1, CollectionID: 10, State: commonpb.SegmentState_Dropped})))
 	candidate := m.GetSegment(t.Context(), 1)
 	entered, release := make(chan struct{}), make(chan struct{})
-	m.Catalog = &segmentDropCatalog{DataCoordCatalog: m.Catalog, drop: func(context.Context, []*datapb.SegmentInfo) error {
+	m.Catalog = &segmentDropCatalog{GenericCatalog: m.Catalog, drop: func(context.Context, []*datapb.SegmentInfo) error {
 		close(entered)
 		<-release
 		return nil

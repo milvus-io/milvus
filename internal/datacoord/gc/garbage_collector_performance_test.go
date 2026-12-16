@@ -75,7 +75,7 @@ const (
 )
 
 type gcPerfDroppedSegmentCatalog struct {
-	metastore.DataCoordCatalog
+	metastore.GenericCatalog
 	indexLatency time.Duration
 	applyLatency bool
 
@@ -99,24 +99,38 @@ func (c *gcPerfCheckpointCatalog) GetConsumeCheckpoint(context.Context, string) 
 	if c.applyLatency && c.latency > 0 {
 		time.Sleep(c.latency)
 	}
-	return &streamingpb.WALCheckpoint{TimeTick: 2}, nil
+	return &streamingpb.WALCheckpoint{
+		TimeTick:      2,
+		RecoveryMagic: streamingpb.RecoveryMagicRecoveryStorageV2,
+	}, nil
 }
 
-// AlterSegmentIndexes persists the deletion marker of one index task per call.
-func (c *gcPerfDroppedSegmentCatalog) AlterSegmentIndexes(context.Context, []*model.SegmentIndex) error {
-	c.markSegmentIndexCalls.Add(1)
-	if c.applyLatency && c.indexLatency > 0 {
-		time.Sleep(c.indexLatency)
+// Update accounts for deletion-marker saves and batched segment-index removals.
+func (c *gcPerfDroppedSegmentCatalog) Update(_ context.Context, actions ...metastore.UpdateAction) error {
+	var saves, drops int
+	for _, action := range actions {
+		if _, ok := action.Entry.(*model.SegmentIndex); !ok {
+			continue
+		}
+		if action.Type == metastore.ActionDelete {
+			drops++
+		} else {
+			saves++
+		}
 	}
-	return nil
-}
-
-func (c *gcPerfDroppedSegmentCatalog) DropSegmentIndexes(_ context.Context, indexes []*model.SegmentIndex) error {
-	requests := gcPerfEtcdTxnRequests(len(indexes))
-	c.dropSegmentIndexCalls.Add(int64(len(indexes)))
-	c.dropSegmentIndexTxns.Add(requests)
-	if c.applyLatency && c.indexLatency > 0 {
-		time.Sleep(time.Duration(requests) * c.indexLatency)
+	if saves > 0 {
+		c.markSegmentIndexCalls.Add(1)
+		if c.applyLatency && c.indexLatency > 0 {
+			time.Sleep(c.indexLatency)
+		}
+	}
+	if drops > 0 {
+		requests := gcPerfEtcdTxnRequests(drops)
+		c.dropSegmentIndexCalls.Add(int64(drops))
+		c.dropSegmentIndexTxns.Add(requests)
+		if c.applyLatency && c.indexLatency > 0 {
+			time.Sleep(time.Duration(requests) * c.indexLatency)
+		}
 	}
 	return nil
 }
@@ -149,9 +163,9 @@ func (p *gcPerfSegmentDeleteKV) MultiSaveAndRemoveWithPrefix(_ context.Context, 
 	return nil
 }
 
-func (p *gcPerfSegmentDeleteKV) MultiRemove(_ context.Context, keys []string) error {
+func (p *gcPerfSegmentDeleteKV) MultiSaveAndRemove(_ context.Context, _ map[string]string, removals []string, _ ...predicates.Predicate) error {
 	p.wait()
-	p.deleteCalls.Add(int64(len(keys)))
+	p.deleteCalls.Add(int64(len(removals)))
 	return nil
 }
 
@@ -166,7 +180,7 @@ func gcPerfSegmentCatalogRequests(count int) int64 {
 }
 
 type gcPerfDropIndexCatalog struct {
-	metastore.DataCoordCatalog
+	metastore.GenericCatalog
 	deleteLatency time.Duration
 	applyLatency  bool
 
@@ -182,17 +196,31 @@ func (c *gcPerfDropIndexCatalog) waitForDelete(requests int64) {
 	}
 }
 
-func (c *gcPerfDropIndexCatalog) DropIndex(context.Context, int64, int64) error {
-	c.dropIndexCalls.Add(1)
-	c.dropIndexTxnRequests.Add(1)
-	c.waitForDelete(1)
-	return nil
-}
-
-func (c *gcPerfDropIndexCatalog) DropSegmentIndex(context.Context, int64, int64, int64, int64) error {
-	c.dropSegmentIndexCalls.Add(1)
-	c.dropSegmentIndexTxnRequests.Add(1)
-	c.waitForDelete(1)
+func (c *gcPerfDropIndexCatalog) Update(_ context.Context, actions ...metastore.UpdateAction) error {
+	var indexDrops, segIndexDrops int
+	for _, action := range actions {
+		if action.Type != metastore.ActionDelete {
+			continue
+		}
+		switch action.Entry.(type) {
+		case *model.Index:
+			indexDrops++
+		case *model.SegmentIndex:
+			segIndexDrops++
+		}
+	}
+	if indexDrops > 0 {
+		requests := gcPerfEtcdTxnRequests(indexDrops)
+		c.dropIndexCalls.Add(int64(indexDrops))
+		c.dropIndexTxnRequests.Add(requests)
+		c.waitForDelete(requests)
+	}
+	if segIndexDrops > 0 {
+		requests := gcPerfEtcdTxnRequests(segIndexDrops)
+		c.dropSegmentIndexCalls.Add(int64(segIndexDrops))
+		c.dropSegmentIndexTxnRequests.Add(requests)
+		c.waitForDelete(requests)
+	}
 	return nil
 }
 
@@ -253,22 +281,6 @@ func gcPerfModelDroppedSegmentBatches(
 		remaining -= count
 	}
 	return model
-}
-
-func (c *gcPerfDropIndexCatalog) DropIndexes(_ context.Context, indexes []*model.Index) error {
-	requests := gcPerfEtcdTxnRequests(len(indexes))
-	c.dropIndexCalls.Add(int64(len(indexes)))
-	c.dropIndexTxnRequests.Add(requests)
-	c.waitForDelete(requests)
-	return nil
-}
-
-func (c *gcPerfDropIndexCatalog) DropSegmentIndexes(_ context.Context, indexes []*model.SegmentIndex) error {
-	requests := gcPerfEtcdTxnRequests(len(indexes))
-	c.dropSegmentIndexCalls.Add(int64(len(indexes)))
-	c.dropSegmentIndexTxnRequests.Add(requests)
-	c.waitForDelete(requests)
-	return nil
 }
 
 type gcPerfDropIndexChunkManager struct {
@@ -527,7 +539,7 @@ func TestDataCoordGCLargeScalePerformance(t *testing.T) {
 // validate the projection against wall time.
 // MILVUS_GC_PERF_INDEX_NATIVE_FILE_BATCH controls whether the file mock
 // exposes native batch deletion. Metadata always uses bounded exact-key
-// transactions through DataCoordCatalog.
+// transactions through GenericCatalog.
 func TestDataCoordDropIndexGCLargeScalePerformance(t *testing.T) {
 	if os.Getenv(runDropIndexGCPerfTestEnv) != "1" {
 		t.Skipf("set %s=1 to run the DropIndex GC performance test", runDropIndexGCPerfTestEnv)
@@ -612,7 +624,7 @@ func TestDataCoordDropIndexGCLargeScalePerformance(t *testing.T) {
 		deleteLatency: kvDeleteLatency,
 		applyLatency:  applyLatency,
 	}
-	gcCatalog := metastore.DataCoordCatalog(catalog)
+	gcCatalog := metastore.GenericCatalog(catalog)
 	chunkManager := &gcPerfDropIndexChunkManager{
 		deleteLatency: fileDeleteLatency,
 		applyLatency:  applyLatency,
@@ -892,7 +904,7 @@ func TestDataCoordDroppedSegmentGCLargeScalePerformance(t *testing.T) {
 		Segments:    meta.NewSegmentsInfo(store),
 		ChannelSync: meta.NewChannelSync(),
 	}
-	m.Catalog = kvdatacoord.NewCatalog(segmentKV, "", "")
+	m.Catalog = kvdatacoord.NewCatalog(segmentKV, "")
 
 	fileKeys := make([]string, filesPerIndex)
 	for i := range fileKeys {

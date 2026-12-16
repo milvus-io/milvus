@@ -19,6 +19,7 @@ package datacoord
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"sync"
 	"testing"
 
@@ -40,7 +41,7 @@ import (
 // Embed the catalog interface so this fixture implements only the persistence
 // operations exercised here. Every persisted task is cloned, including reloads.
 type indexGCReadinessCatalog struct {
-	metastore.DataCoordCatalog
+	metastore.GenericCatalog
 	mu               sync.Mutex
 	indexes          []*model.Index
 	stored           map[int64]*model.SegmentIndex
@@ -110,6 +111,58 @@ func (c *indexGCReadinessCatalog) DropSegmentIndexes(_ context.Context, indexes 
 		delete(c.stored, index.BuildID)
 	}
 	return nil
+}
+
+// List serves indexes and segment indexes through ListIndexes and
+// ListSegmentIndexes.
+func (c *indexGCReadinessCatalog) List(ctx context.Context, t *metastore.ModelType, coordinate []string, _ metastore.ListOptions) (metastore.ListResult, error) {
+	var res metastore.ListResult
+	switch t {
+	case metastore.IndexType:
+		indexes, err := c.ListIndexes(ctx)
+		for _, idx := range indexes {
+			res.Values = append(res.Values, idx)
+		}
+		return res, err
+	case metastore.SegmentIndexType:
+		collectionID, err := strconv.ParseInt(coordinate[0], 10, 64)
+		if err != nil {
+			return res, err
+		}
+		indexes, err := c.ListSegmentIndexes(ctx, collectionID)
+		for _, idx := range indexes {
+			res.Values = append(res.Values, idx)
+		}
+		return res, err
+	}
+	return res, nil
+}
+
+// Update applies segment index saves through AlterSegmentIndexes and
+// segment index deletes through DropSegmentIndexes.
+func (c *indexGCReadinessCatalog) Update(ctx context.Context, actions ...metastore.UpdateAction) error {
+	var saves []*model.SegmentIndex
+	var drops []*model.SegmentIndex
+	for _, action := range actions {
+		segIdx, ok := action.Entry.(*model.SegmentIndex)
+		if !ok {
+			continue
+		}
+		if action.Type == metastore.ActionDelete {
+			drops = append(drops, segIdx)
+			continue
+		}
+		saves = append(saves, segIdx)
+	}
+	if len(drops) > 0 {
+		if err := c.DropSegmentIndexes(ctx, drops); err != nil {
+			return err
+		}
+	}
+	if len(saves) == 0 {
+		return nil
+	}
+	return c.AlterSegmentIndexes(ctx, saves)
 }
 
 func newIndexGCReadinessServer(t *testing.T, secondIndex bool) (*Server, *model.Index, *indexGCReadinessCatalog) {

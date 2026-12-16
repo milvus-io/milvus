@@ -24,13 +24,14 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus/internal/metastore"
 	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func TestRemoveSegmentIndexesRetainsFailedOrChangedRecords(t *testing.T) {
-	catalog := catalogmocks.NewDataCoordCatalog(t)
+	catalog := catalogmocks.NewGenericCatalog(t)
 	m := NewSegmentIndexMeta(catalog)
 	original := &model.SegmentIndex{CollectionID: 1, PartitionID: 2, SegmentID: 3, IndexID: 4, BuildID: 5, IndexState: commonpb.IndexState_Finished, IndexFileKeys: []string{"a"}}
 	m.updateSegmentIndex(original)
@@ -41,17 +42,17 @@ func TestRemoveSegmentIndexesRetainsFailedOrChangedRecords(t *testing.T) {
 	count, err := m.RemoveSegmentIndexes(t.Context(), []*model.SegmentIndex{candidate})
 	require.NoError(t, err)
 	require.Zero(t, count)
-	catalog.AssertNotCalled(t, "DropSegmentIndexes", mock.Anything, mock.Anything)
+	catalog.AssertNumberOfCalls(t, "Update", 0)
 
-	catalog.EXPECT().DropSegmentIndexes(mock.Anything, mock.Anything).Return(merr.ErrIoTooManyRequests).Once()
+	catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.SegmentIndexType)).Return(merr.ErrIoTooManyRequests).Once()
 	count, err = m.RemoveSegmentIndexes(t.Context(), []*model.SegmentIndex{newer, newer, nil})
 	require.ErrorIs(t, err, merr.ErrIoTooManyRequests)
 	require.Zero(t, count)
 	current, exists := m.SegmentBuildInfo.Get(newer.BuildID)
 	require.True(t, exists)
 	require.Same(t, newer, current)
-	catalog.EXPECT().DropSegmentIndexes(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, indexes []*model.SegmentIndex) error {
-		require.Len(t, indexes, 1)
+	catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.SegmentIndexType)).RunAndReturn(func(_ context.Context, actions ...metastore.UpdateAction) error {
+		require.Len(t, actions, 1)
 		return nil
 	}).Once()
 	count, err = m.RemoveSegmentIndexes(t.Context(), []*model.SegmentIndex{newer, newer, nil})
@@ -65,7 +66,7 @@ func TestRemoveSegmentIndexesRetainsFailedOrChangedRecords(t *testing.T) {
 }
 
 func TestRemoveIndexesRetainsLiveOrChangedDefinitions(t *testing.T) {
-	catalog := catalogmocks.NewDataCoordCatalog(t)
+	catalog := catalogmocks.NewGenericCatalog(t)
 	m := NewSegmentIndexMeta(catalog)
 	deleted := &model.Index{CollectionID: 1, IndexID: 1, IsDeleted: true}
 	live := &model.Index{CollectionID: 1, IndexID: 2}
@@ -74,13 +75,13 @@ func TestRemoveIndexesRetainsLiveOrChangedDefinitions(t *testing.T) {
 	count, err := m.RemoveIndexes(t.Context(), []*model.Index{live, stale})
 	require.NoError(t, err)
 	require.Zero(t, count)
-	catalog.AssertNotCalled(t, "DropIndexes", mock.Anything, mock.Anything)
-	catalog.EXPECT().DropIndexes(mock.Anything, mock.Anything).Return(merr.ErrIoTooManyRequests).Once()
+	catalog.AssertNumberOfCalls(t, "Update", 0)
+	catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.IndexType)).Return(merr.ErrIoTooManyRequests).Once()
 	count, err = m.RemoveIndexes(t.Context(), []*model.Index{deleted})
 	require.ErrorIs(t, err, merr.ErrIoTooManyRequests)
 	require.Zero(t, count)
 	require.Same(t, deleted, m.Indexes[1][1])
-	catalog.EXPECT().DropIndexes(mock.Anything, mock.Anything).Return(nil).Once()
+	catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.IndexType)).Return(nil).Once()
 	count, err = m.RemoveIndexes(t.Context(), []*model.Index{deleted, nil, deleted})
 	require.NoError(t, err)
 	require.Equal(t, 1, count)

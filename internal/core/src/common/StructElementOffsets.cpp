@@ -32,6 +32,7 @@
 #include "common/EasyAssert.h"
 #include "common/FieldMeta.h"
 #include "common/OpContext.h"
+#include "common/Utils.h"
 #include "common/VectorArray.h"
 #include "glog/logging.h"
 #include "log/Log.h"
@@ -440,6 +441,14 @@ StructElementOffsetsSealed::ElementBitsetToRowBitsetAny(
                            row_result);
 }
 
+uint64_t
+StructElementOffsetsSealed::EstimateBytes(uint64_t rows) {
+    const auto starts =
+        SaturatingMultiply(SaturatingAdd(rows, 1u), sizeof(int32_t));
+    return SaturatingAdd(starts,
+                         (rows / 64 + (rows % 64 != 0)) * sizeof(uint64_t));
+}
+
 std::shared_ptr<StructElementOffsetsSealed>
 StructElementOffsetsSealed::BuildFromColumn(const ColumnInterface& column,
                                             const FieldMeta& field_meta,
@@ -539,8 +548,7 @@ StructElementOffsetsSealed::BuildFromColumn(const ColumnInterface& column,
 
     auto result = std::make_shared<StructElementOffsetsSealed>(
         std::move(row_to_element_start), std::move(row_validity));
-    result->resource_size_ = sizeof(int32_t) * (row_count + 1) +
-                             sizeof(uint64_t) * ((row_count + 63) / 64);
+    result->resource_size_ = EstimateBytes(row_count);
     cachinglayer::Manager::GetInstance().ChargeLoadedResource(
         cachinglayer::ResourceUsage{result->resource_size_, 0});
     return result;

@@ -166,8 +166,8 @@ func TestQueryTaskPreExecuteUsesStrongVisibility(t *testing.T) {
 			require.NoError(t, task.PreExecute(ctx))
 			require.Equal(t, commonpb.ConsistencyLevel_Strong, task.GetConsistencyLevel())
 			require.Equal(t, tsoutil.ComposeTSByTime(tc.guaranteeTime), task.GetGuaranteeTimestamp())
-			// Strong Query uses its own timestamp plus the metadata fence, leaving
-			// MVCC selection to QueryNode. TTL clocks follow normal preprocessing.
+			// StreamingNode selects Strong MVCC. TTL uses the cluster clock
+			// and the schema fence during preprocessing.
 			require.Zero(t, task.GetMvccTimestamp())
 			require.Equal(t, uint64(tc.guaranteeTime.UnixMilli()*1000), task.GetEntityTtlPhysicalTime())
 			require.Equal(t, tsoutil.ComposeTSByTime(schedulerTime.Add(-collectionTTL)), task.GetCollectionTtlTimestamps())
@@ -532,8 +532,8 @@ func TestQueryTask_all(t *testing.T) {
 		qt.resultBuf.Insert(&internalpb.RetrieveResults{})
 		qtErr = qt.PostExecute(context.TODO())
 		assert.Nil(t, qtErr)
-		// after first page, sessionTs is set
-		assert.True(t, qt.result.GetSessionTs() > 0)
+		// The next page must reuse the original scalar barrier.
+		assert.Equal(t, enqueTs, qt.result.GetSessionTs())
 
 		// next page query task
 		qt = &QueryTask{
@@ -1995,151 +1995,113 @@ func TestQueryTask_IDs2Expr(t *testing.T) {
 	assert.Equal(t, expectStrExpr, strExpr)
 }
 
+func testDQLTimestampWithTTL(t *testing.T, canSkip func(Cache, commonpb.ConsistencyLevel, bool, uint64) bool) {
+	t.Helper()
+	const (
+		strong  = commonpb.ConsistencyLevel_Strong
+		bounded = commonpb.ConsistencyLevel_Bounded
+	)
+	for _, tc := range []struct {
+		name                string
+		level, defaultLevel commonpb.ConsistencyLevel
+		useDefault          bool
+		ttl, guarantee      uint64
+		key, value          string
+		infoErr             error
+		skip, noLookup      bool
+	}{
+		{name: "strong without TTL", level: strong, skip: true},
+		{name: "strong collection TTL", level: strong, ttl: 1},
+		{name: "strong schema TTL", level: strong, key: common.CollectionTTLConfigKey, value: "3600"},
+		{name: "strong entity TTL", level: strong, key: common.CollectionTTLFieldKey, value: "expires_at"},
+		{name: "empty entity TTL", level: strong, key: common.CollectionTTLFieldKey, skip: true},
+		{name: "explicit timestamp", level: strong, ttl: 1, guarantee: 123, skip: true, noLookup: true},
+		{name: "bounded with TTL", level: bounded, ttl: 1, skip: true, noLookup: true},
+		{name: "eventually with TTL", level: commonpb.ConsistencyLevel_Eventually, ttl: 1, skip: true, noLookup: true},
+		{name: "default strong with TTL", useDefault: true, level: bounded, defaultLevel: strong, ttl: 1},
+		{name: "default strong with TTL and nonzero guarantee", useDefault: true, level: bounded, defaultLevel: strong, ttl: 1, guarantee: 1},
+		{name: "default bounded with TTL", useDefault: true, level: strong, defaultLevel: bounded, ttl: 1, skip: true},
+		{name: "default bounded with TTL and nonzero guarantee", useDefault: true, level: strong, defaultLevel: bounded, ttl: 1, guarantee: 1, skip: true},
+		{name: "missing collection info", infoErr: merr.ErrCollectionNotFound, ttl: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			schema := createTestSchema()
+			if tc.key != "" {
+				schema.Properties = []*commonpb.KeyValuePair{{Key: tc.key, Value: tc.value}}
+			}
+			info := &collectionInfo{Schema: schema, CollectionTTL: tc.ttl, ConsistencyLevel: tc.defaultLevel}
+			infoLookup := mockTest(t, (*metacache.MetaCache).GetCollectionInfo, info, tc.infoErr)
+			require.Equal(t, tc.skip, canSkip(newTestCache(), tc.level, tc.useDefault, tc.guarantee))
+			if tc.noLookup {
+				require.Zero(t, infoLookup.Times())
+			}
+		})
+	}
+}
+
+func TestQueryTaskRequerySkipsTimestampWithTTL(t *testing.T) {
+	infoLookup := mockTest(t, (*metacache.MetaCache).GetCollectionInfo, &collectionInfo{CollectionTTL: 1}, nil)
+	task := &QueryTask{
+		baseTask: baseTask{MetaCache: newTestCache()},
+		request:  &milvuspb.QueryRequest{ConsistencyLevel: commonpb.ConsistencyLevel_Strong},
+		reQuery:  true,
+	}
+	require.True(t, task.CanSkipAllocTimestamp())
+	require.Zero(t, infoLookup.Times())
+}
+
 func TestQueryTask_CanSkipAllocTimestamp(t *testing.T) {
-	dbName := "test_query"
-	collName := "test_skip_alloc_timestamp"
-	collID := UniqueID(111)
-	mockMetaCache := newTestCache()
-
-	t.Run("default consistency level", func(t *testing.T) {
-		qt := &QueryTask{
-			baseTask: baseTask{MetaCache: mockMetaCache},
+	testDQLTimestampWithTTL(t, func(cache Cache, level commonpb.ConsistencyLevel, useDefault bool, guarantee uint64) bool {
+		task := &QueryTask{
+			baseTask: baseTask{MetaCache: cache},
 			request: &milvuspb.QueryRequest{
-				Base:                  nil,
-				DbName:                dbName,
-				CollectionName:        collName,
-				UseDefaultConsistency: true,
+				DbName:                "db",
+				CollectionName:        "collection",
+				ConsistencyLevel:      level,
+				UseDefaultConsistency: useDefault,
+				GuaranteeTimestamp:    guarantee,
 			},
 		}
-		mockTest(t, (*metacache.MetaCache).GetCollectionID, collID, nil)
-		// Sequential consistency-level responses: Eventually, Bounded, Strong.
-		levels := []commonpb.ConsistencyLevel{
-			commonpb.ConsistencyLevel_Eventually,
-			commonpb.ConsistencyLevel_Bounded,
-			commonpb.ConsistencyLevel_Strong,
-		}
-		idx := 0
-		mockTestTo(t, (*metacache.MetaCache).GetCollectionInfo, func(_ *metacache.MetaCache, _ context.Context, _, _ string, _ int64) (*collectionInfo, error) {
-			level := levels[idx]
-			idx++
-			return &collectionInfo{CollID: collID, ConsistencyLevel: level}, nil
+		return task.CanSkipAllocTimestamp()
+	})
+
+	task := &QueryTask{}
+	require.True(t, task.CanSkipAllocTimestamp(), "nil request")
+
+	for _, level := range []commonpb.ConsistencyLevel{
+		commonpb.ConsistencyLevel_Strong,
+		commonpb.ConsistencyLevel_Bounded,
+		commonpb.ConsistencyLevel_Session,
+		commonpb.ConsistencyLevel_Eventually,
+		commonpb.ConsistencyLevel_Customized,
+	} {
+		t.Run(level.String(), func(t *testing.T) {
+			req := &milvuspb.QueryRequest{ConsistencyLevel: level}
+			task := &QueryTask{request: req}
+			require.True(t, task.CanSkipAllocTimestamp())
+
+			req.GuaranteeTimestamp = 123
+			require.True(t, task.CanSkipAllocTimestamp())
+
+			req.QueryParams = []*commonpb.KeyValuePair{{Key: IteratorField, Value: "true"}}
+			require.True(t, task.CanSkipAllocTimestamp(), "iterator continuation")
+			req.GuaranteeTimestamp = 0
+			require.False(t, task.CanSkipAllocTimestamp(), "first iterator page")
 		})
+	}
 
-		skip := qt.CanSkipAllocTimestamp()
-		assert.True(t, skip)
-
-		skip = qt.CanSkipAllocTimestamp()
-		assert.True(t, skip)
-
-		skip = qt.CanSkipAllocTimestamp()
-		assert.False(t, skip)
-	})
-
-	t.Run("request consistency level", func(t *testing.T) {
-		mockTest(t, (*metacache.MetaCache).GetCollectionInfo,
-			&collectionInfo{
-				CollID:           collID,
-				ConsistencyLevel: commonpb.ConsistencyLevel_Eventually,
-			}, nil)
-
-		qt := &QueryTask{
-			baseTask: baseTask{MetaCache: mockMetaCache},
-			request: &milvuspb.QueryRequest{
-				Base:                  nil,
-				DbName:                dbName,
-				CollectionName:        collName,
-				UseDefaultConsistency: false,
-				ConsistencyLevel:      commonpb.ConsistencyLevel_Eventually,
-			},
-		}
-
-		skip := qt.CanSkipAllocTimestamp()
-		assert.True(t, skip)
-
-		qt.request.ConsistencyLevel = commonpb.ConsistencyLevel_Bounded
-		skip = qt.CanSkipAllocTimestamp()
-		assert.True(t, skip)
-
-		qt.request.ConsistencyLevel = commonpb.ConsistencyLevel_Strong
-		skip = qt.CanSkipAllocTimestamp()
-		assert.False(t, skip)
-	})
-
-	t.Run("legacy_guarantee_ts", func(t *testing.T) {
-		qt := &QueryTask{
-			baseTask: baseTask{MetaCache: mockMetaCache},
-			request: &milvuspb.QueryRequest{
-				Base:                  nil,
-				DbName:                dbName,
-				CollectionName:        collName,
-				UseDefaultConsistency: false,
-				ConsistencyLevel:      commonpb.ConsistencyLevel_Strong,
-			},
-		}
-
-		skip := qt.CanSkipAllocTimestamp()
-		assert.False(t, skip)
-
-		qt.request.GuaranteeTimestamp = 1 // eventually
-		skip = qt.CanSkipAllocTimestamp()
-		assert.True(t, skip)
-
-		qt.request.GuaranteeTimestamp = 2 // bounded
-		skip = qt.CanSkipAllocTimestamp()
-		assert.True(t, skip)
-	})
-
-	t.Run("failed", func(t *testing.T) {
-		// GetCollectionInfo returns an error on the first call, then succeeds;
-		// GetCollectionID errors on the second call.
-		infoCalls := 0
-		idCalls := 0
-		mockTestTo(t, (*metacache.MetaCache).GetCollectionID, func(_ *metacache.MetaCache, _ context.Context, _, _ string) (int64, error) {
-			idCalls++
-			if idCalls >= 2 {
-				return 0, errors.New("mock error")
-			}
-			return collID, nil
-		})
-		mockTestTo(t, (*metacache.MetaCache).GetCollectionInfo, func(_ *metacache.MetaCache, _ context.Context, _, _ string, _ int64) (*collectionInfo, error) {
-			infoCalls++
-			if infoCalls == 1 {
-				return nil, errors.New("mock error")
-			}
-			return &collectionInfo{CollID: collID, ConsistencyLevel: commonpb.ConsistencyLevel_Eventually}, nil
-		})
-
-		qt := &QueryTask{
-			baseTask: baseTask{MetaCache: mockMetaCache},
-			request: &milvuspb.QueryRequest{
-				Base:                  nil,
-				DbName:                dbName,
-				CollectionName:        collName,
-				UseDefaultConsistency: true,
-				ConsistencyLevel:      commonpb.ConsistencyLevel_Eventually,
-			},
-		}
-
-		skip := qt.CanSkipAllocTimestamp()
-		assert.False(t, skip)
-
-		skip = qt.CanSkipAllocTimestamp()
-		assert.False(t, skip)
-
-		qt2 := &QueryTask{
-			baseTask: baseTask{MetaCache: mockMetaCache},
-			request: &milvuspb.QueryRequest{
-				Base:                  nil,
-				DbName:                dbName,
-				CollectionName:        collName,
-				UseDefaultConsistency: false,
-				ConsistencyLevel:      commonpb.ConsistencyLevel_Eventually,
-			},
-		}
-
-		skip = qt2.CanSkipAllocTimestamp()
-		assert.True(t, skip)
-	})
+	// A missing cache cannot establish that the collection needs a TTL cutoff.
+	req := &milvuspb.QueryRequest{UseDefaultConsistency: true}
+	task.request = req
+	require.True(t, task.CanSkipAllocTimestamp())
+	for _, value := range []string{"1", "t", "TRUE", "True"} {
+		req.QueryParams = []*commonpb.KeyValuePair{{Key: IteratorField, Value: value}}
+		require.False(t, task.CanSkipAllocTimestamp(), value)
+	}
+	for _, value := range []string{"false", "invalid"} {
+		req.QueryParams = []*commonpb.KeyValuePair{{Key: IteratorField, Value: value}}
+		require.True(t, task.CanSkipAllocTimestamp(), value)
+	}
 }
 
 // executeLatencyCount is the number of ProxyQueryExecuteLatency

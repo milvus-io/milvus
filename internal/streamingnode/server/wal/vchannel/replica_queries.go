@@ -2,10 +2,11 @@ package vchannel
 
 import (
 	"context"
-	"math"
 	"sort"
 	"sync"
 	"sync/atomic"
+
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
@@ -14,13 +15,13 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/idf"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/queryresource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/segment"
-	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walsummary"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -46,6 +47,9 @@ type ReplicaQueries struct {
 	events  sync.Mutex
 	through uint64
 	changed chan struct{}
+
+	growingCaptures  captureQueue
+	metadataCaptures captureQueue
 }
 type queryChannel struct {
 	resources *queryresource.Manager
@@ -224,6 +228,8 @@ func (q *ReplicaQueries) notifySegmentCleanupLocked(vc string) {
 
 func (q *ReplicaQueries) Close() {
 	q.cancel()
+	q.growingCaptures.wait()
+	q.metadataCaptures.wait()
 	q.mu.Lock()
 	var active []*queryChannel
 	q.active.Range(func(name string, ch *queryChannel) bool {
@@ -278,46 +284,64 @@ func (q *ReplicaQueries) Observe(batch []message.ImmutableMessage, through uint6
 	q.changed = make(chan struct{})
 }
 
+type captureScope int
+
+const (
+	captureGrowing captureScope = iota
+	captureMetadata
+	captureSchema
+)
+
 func (q *ReplicaQueries) capture(ctx context.Context, meta *viewpb.QueryViewMeta, install func(walview.VChannelWALView)) error {
+	return q.captureView(ctx, meta, captureGrowing, install)
+}
+
+func (q *ReplicaQueries) captureReadSchema(ctx context.Context, meta *viewpb.QueryViewMeta, install func(walview.VChannelWALView)) error {
+	ctx, cancel := contextutil.MergeContext(ctx, q.ctx)
+	defer cancel()
+	return q.captureView(ctx, meta, captureSchema, install)
+}
+
+func (q *ReplicaQueries) captureView(ctx context.Context, meta *viewpb.QueryViewMeta, scope captureScope, install func(walview.VChannelWALView)) error {
+	// Each caller protects its own WAL suffix before joining a catalog read.
+	// No other request's cancellation or frontier can release this pin.
 	cursor, floor, err := q.buffer.Pin(false)
 	if err != nil {
 		return err
 	}
 	defer cursor.Close()
-	catalog := resource.Resource().StreamingNodeCatalog()
-	vcs, err := catalog.ListVChannel(ctx, q.channel)
+	var base captureBaseline
+	if scope == captureSchema {
+		base.meta, err = q.readSchemaMeta(ctx, meta.Vchannel)
+		base.frontier = base.meta.GetCheckpointTimeTick()
+	} else {
+		base, err = q.captureBaseline(ctx, meta.Vchannel, scope)
+	}
+	// A canceled waiter may have raced a result, including a shared read
+	// failure. Do not report that failure for a retired registration.
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if q.ctx.Err() != nil {
+		return q.ctx.Err()
+	}
 	if err != nil {
 		return err
 	}
 	var vc *VChannelView
-	frontier := floor
-	for _, m := range vcs {
-		if m.Vchannel == meta.Vchannel {
-			vc = NewVChannelViewFromMeta(m)
-			frontier = max(frontier, m.CheckpointTimeTick)
-			break
+	if base.meta != nil {
+		vc = NewVChannelViewFromMeta(base.meta)
+	}
+	var segments map[int64]*streamingpb.SegmentAssignmentMeta
+	if scope != captureSchema {
+		segments = make(map[int64]*streamingpb.SegmentAssignmentMeta, len(base.segments))
+		for _, s := range base.segments {
+			segments[s.SegmentId] = proto.CloneOf(s)
 		}
-	}
-	all, err := catalog.ListSegmentAssignment(ctx, q.channel)
-	if err != nil {
-		return err
-	}
-	segments := make(map[int64]*streamingpb.SegmentAssignmentMeta)
-	for _, s := range all {
-		if s.Vchannel != meta.Vchannel {
-			continue
-		}
-		frontier = max(frontier, s.CheckpointTimeTick)
-		segments[s.SegmentId] = s
-	}
-	store := walsummary.NewStore(resource.Resource().ChunkManager(), q.channel, 0)
-	manifest, err := walsummary.ReadSnapshot(ctx, store, math.MaxInt64)
-	if err != nil {
-		return err
 	}
 	q.events.Lock()
 	defer q.events.Unlock()
-	if err := q.waitForWALLocked(ctx, frontier); err != nil {
+	if err := q.waitForWALLocked(ctx, max(floor, base.frontier)); err != nil {
 		return err
 	}
 	tail, err := cursor.Window(q.through)
@@ -329,15 +353,34 @@ func (q *ReplicaQueries) capture(ctx context.Context, meta *viewpb.QueryViewMeta
 		return err
 	}
 	view.PChannel = q.channel
-	view.TransformLogStream = walsummary.NewQuerySnapshot(store, manifest, tail, q.through)
+	if scope == captureGrowing {
+		view.TransformLogStream = base.summary.NewStream(ctx, tail, q.through)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := q.ctx.Err(); err != nil {
+		return err
+	}
+	if scope == captureSchema {
+		install(view)
+		return nil
+	}
+	vchannel := meta.Vchannel
 	var covered atomic.Int64
 	covered.Store(meta.RequiredStreamingVersion)
 	view.SyncShardAssignments = func(ctx context.Context, required int64, enqueue func(walview.VChannelResourceEvent) bool) error {
-		return q.syncAssignments(ctx, meta.Vchannel, &covered, required, enqueue)
+		return q.syncAssignments(ctx, vchannel, &covered, required, enqueue)
 	}
 	view.WithResourceEventLock = func(work func()) { q.events.Lock(); defer q.events.Unlock(); work() }
 	view.CaptureQueryViewWithContext = func(ctx context.Context, m *viewpb.QueryViewMeta, cb func(walview.VChannelWALView)) bool {
 		return q.capture(ctx, m, cb) == nil
+	}
+	view.CaptureQueryMetadata = func(ctx context.Context, m *viewpb.QueryViewMeta, cb func(walview.VChannelWALView)) bool {
+		return q.captureView(ctx, m, captureMetadata, cb) == nil
+	}
+	view.CaptureReadSchema = func(ctx context.Context, m *viewpb.QueryViewMeta, cb func(walview.VChannelWALView)) bool {
+		return q.captureReadSchema(ctx, m, cb) == nil
 	}
 	install(view)
 	return nil
@@ -519,6 +562,8 @@ func (q *ReplicaQueries) WaitForAssignments(ctx context.Context, vc string, requ
 	return nil
 }
 
+// A nil segment map requests only schema history. Replay the same lifecycle
+// and schema DDL and enforce the same admission floor as a full capture.
 func buildReplicaView(ctx context.Context, meta *viewpb.QueryViewMeta, vc *VChannelView, segments map[int64]*streamingpb.SegmentAssignmentMeta, tail []message.ImmutableMessage, through uint64) (walview.VChannelWALView, error) {
 	var empty walview.VChannelWALView
 	version := qviews.FromProtoDataVersion(meta.Version.DataVersion)
@@ -562,11 +607,17 @@ func buildReplicaView(ctx context.Context, meta *viewpb.QueryViewMeta, vc *VChan
 				vc.ObserveDropPartitionMessageV1(message.MustAsImmutableDropPartitionMessageV1(msg))
 			}
 		case message.MessageTypeCreateSegment:
+			if segments == nil {
+				continue
+			}
 			create := message.MustAsImmutableCreateSegmentMessageV2(msg)
 			if id := create.Header().GetSegmentId(); segments[id] == nil {
 				segments[id] = segment.NewSegmentAssignmentMetaFromCreateSegmentMessage(create)
 			}
 		case message.MessageTypeInsert, message.MessageTypeUpsert, message.MessageTypeTxn:
+			if segments == nil {
+				continue
+			}
 			seen := make(map[int64]bool)
 			err := walview.ForEachSegmentInsertMessage(ctx, msg, 0, func(i walview.SegmentInsertMessage) error {
 				id := i.Assignment.GetSegmentAssignment().GetSegmentId()
@@ -591,6 +642,9 @@ func buildReplicaView(ctx context.Context, meta *viewpb.QueryViewMeta, vc *VChan
 	state, ok := vc.WritePathRecoveryState()
 	if !ok {
 		return empty, merr.WrapErrServiceNotReadyMsg("missing replica schema for %s", meta.Vchannel)
+	}
+	if segments == nil {
+		return walview.VChannelWALView{VChannel: meta.Vchannel, CollectionID: meta.CollectionId, LoadInfoVersion: meta.LoadInfoVersion, Schema: schema.Schema}, nil
 	}
 	snapshot := walview.VisibleSegmentSnapshot{VChannel: meta.Vchannel, CollectionID: meta.CollectionId, DataVersion: version, BaseGrowingTimeTick: through}
 	partitions := typeutil.NewSet(state.PartitionIDs...)

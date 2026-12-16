@@ -335,31 +335,25 @@ func (t *SearchTask) IsRecallEvaluation() bool {
 }
 
 func (t *SearchTask) CanSkipAllocTimestamp() bool {
-	var consistencyLevel commonpb.ConsistencyLevel
-	useDefaultConsistency := t.request.GetUseDefaultConsistency()
-	if !useDefaultConsistency {
-		// legacy SDK & restful behavior
-		if t.request.GetConsistencyLevel() == commonpb.ConsistencyLevel_Strong && t.request.GetGuaranteeTimestamp() > 0 {
-			return true
-		}
-		consistencyLevel = t.request.GetConsistencyLevel()
-	} else {
-		collID, err := t.GetMetaCache().GetCollectionID(context.Background(), t.request.GetDbName(), t.request.GetCollectionName())
-		if err != nil { // err is not nil if collection not exists
-			mlog.Warn(t.ctx, "search task get collectionID failed, can't skip alloc timestamp",
-				mlog.String("collectionName", t.request.GetCollectionName()), mlog.Err(err))
-			return false
-		}
-
-		collectionInfo, err2 := t.GetMetaCache().GetCollectionInfo(context.Background(), t.request.GetDbName(), t.request.GetCollectionName(), collID)
-		if err2 != nil {
-			mlog.Warn(t.ctx, "search task get collection info failed, can't skip alloc timestamp",
-				mlog.String("collectionName", t.request.GetCollectionName()), mlog.Err(err))
-			return false
-		}
-		consistencyLevel = collectionInfo.ConsistencyLevel
+	guarantee := t.request.GetGuaranteeTimestamp()
+	if isSearchIteratorRequest(t.request) {
+		// Only the first iterator page uses BeginTs as its fixed BarrierMVCC.
+		return guarantee != 0
 	}
-	return consistencyLevel != commonpb.ConsistencyLevel_Strong
+	if guarantee != 0 && !t.request.GetUseDefaultConsistency() {
+		return true
+	}
+	return canSkipTimestampForTTL(t.ctx, t.GetMetaCache(), t.request)
+}
+
+func isSearchIteratorRequest(req *milvuspb.SearchRequest) bool {
+	// Hybrid searches use the top-level parameters for ranking.
+	if len(req.GetSubReqs()) > 0 {
+		return false
+	}
+	value, _ := funcutil.TryGetAttrByKeyFromRepeatedKV(IteratorField, req.GetSearchParams())
+	// Match parseSearchInfo's accepted iterator values.
+	return value == "True" || value == "true"
 }
 
 func (t *SearchTask) PreExecute(ctx context.Context) (retErr error) {

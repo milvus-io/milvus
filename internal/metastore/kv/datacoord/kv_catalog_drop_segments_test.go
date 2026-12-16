@@ -25,10 +25,22 @@ import (
 	"github.com/stretchr/testify/require"
 
 	memkv "github.com/milvus-io/milvus/internal/kv/mem"
+	"github.com/milvus-io/milvus/internal/metastore"
 	basekv "github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 )
+
+var segmentBinlogRoots = []string{
+	metastore.InsertBinlogType.Root,
+	metastore.DeltaBinlogType.Root,
+	metastore.StatsBinlogType.Root,
+	metastore.BM25BinlogType.Root,
+}
+
+func testSegmentRecordKey(collID, partID, segID int64) string {
+	return fmt.Sprintf("%s/%d/%d/%d", metastore.SegmentType.Root, collID, partID, segID)
+}
 
 // Exercise real in-memory deletes while injecting bounded backend failures.
 type segmentDeleteKV struct {
@@ -63,7 +75,7 @@ func (s *segmentDeleteKV) MultiSaveAndRemoveWithPrefix(ctx context.Context, save
 	return nil
 }
 
-func (s *segmentDeleteKV) MultiRemove(ctx context.Context, keys []string) error {
+func (s *segmentDeleteKV) MultiSaveAndRemove(ctx context.Context, saves map[string]string, keys []string, preds ...predicates.Predicate) error {
 	s.recordCalls++
 	if s.beforeRecords != nil {
 		s.beforeRecords()
@@ -71,10 +83,10 @@ func (s *segmentDeleteKV) MultiRemove(ctx context.Context, keys []string) error 
 	if s.recordCalls == s.failRecord {
 		return s.failure
 	}
-	if len(keys) > s.limit {
+	if len(saves)+len(keys) > s.limit {
 		panic("record transaction exceeds limit")
 	}
-	return s.data.MultiRemove(ctx, keys)
+	return s.data.MultiSaveAndRemove(ctx, saves, keys, preds...)
 }
 
 func newSegmentDeleteFixture(t *testing.T, limit int) (*Catalog, *segmentDeleteKV, []*datapb.SegmentInfo, []string) {
@@ -89,8 +101,8 @@ func newSegmentDeleteFixture(t *testing.T, limit int) (*Catalog, *segmentDeleteK
 	all := append(append([]*datapb.SegmentInfo{}, segments...), &datapb.SegmentInfo{CollectionID: 1, PartitionID: 2, ID: 123})
 	var logs []string
 	for _, seg := range all {
-		require.NoError(t, store.data.Save(ctx, buildSegmentPath(1, 2, seg.ID), "segment"))
-		for _, namespace := range []string{SegmentBinlogPathPrefix, SegmentDeltalogPathPrefix, SegmentStatslogPathPrefix, SegmentBM25logPathPrefix} {
+		require.NoError(t, store.data.Save(ctx, testSegmentRecordKey(1, 2, seg.ID), "segment"))
+		for _, namespace := range segmentBinlogRoots {
 			key := fmt.Sprintf("%s/1/2/%d/100", namespace, seg.ID)
 			require.NoError(t, store.data.Save(ctx, key, "log"))
 			if seg.ID != 123 {
@@ -103,7 +115,7 @@ func newSegmentDeleteFixture(t *testing.T, limit int) (*Catalog, *segmentDeleteK
 
 func assertSegmentRecordExists(t *testing.T, store *segmentDeleteKV, id int64, expected bool) {
 	t.Helper()
-	exists, err := store.data.Has(context.Background(), buildSegmentPath(1, 2, id))
+	exists, err := store.data.Has(context.Background(), testSegmentRecordKey(1, 2, id))
 	require.NoError(t, err)
 	require.Equal(t, expected, exists, "segment %d", id)
 }
@@ -122,14 +134,14 @@ func TestCatalogDropSegmentsTwoPhases(t *testing.T) {
 			require.False(t, exists, "all binlog namespaces must be removed before any segment record")
 		}
 	}
-	require.NoError(t, catalog.DropSegments(context.Background(), append(segments, nil, segments[0])))
+	require.NoError(t, metastore.DropSegments(context.Background(), catalog, append(segments, nil, segments[0])))
 	require.Equal(t, 6, store.prefixCalls)
 	require.Equal(t, 2, store.recordCalls)
 	for _, seg := range segments {
 		assertSegmentRecordExists(t, store, seg.ID, false)
 	}
 	assertSegmentRecordExists(t, store, 123, true)
-	for _, namespace := range []string{SegmentBinlogPathPrefix, SegmentDeltalogPathPrefix, SegmentStatslogPathPrefix, SegmentBM25logPathPrefix} {
+	for _, namespace := range segmentBinlogRoots {
 		exists, err := store.data.Has(context.Background(), namespace+"/1/2/123/100")
 		require.NoError(t, err)
 		require.True(t, exists, "slash-terminated prefix must preserve sibling segment logs")
@@ -154,7 +166,7 @@ func TestCatalogDropSegmentsFailureAndRetry(t *testing.T) {
 					}
 				}
 			}
-			err := catalog.DropSegments(ctx, segments)
+			err := metastore.DropSegments(ctx, catalog, segments)
 			if phase == "cancel before records" {
 				require.ErrorIs(t, err, context.Canceled)
 			} else {
@@ -172,7 +184,7 @@ func TestCatalogDropSegmentsFailureAndRetry(t *testing.T) {
 			}
 			store.afterPrefixes = nil
 			store.failPrefix, store.failRecord = 0, 0
-			require.NoError(t, catalog.DropSegments(context.Background(), segments))
+			require.NoError(t, metastore.DropSegments(context.Background(), catalog, segments))
 			for _, seg := range segments {
 				assertSegmentRecordExists(t, store, seg.ID, false)
 			}
@@ -188,7 +200,7 @@ func TestCatalogDropSegmentsNoWritesForInvalidLimitOrCanceledContext(t *testing.
 		if limit > 0 {
 			cancel()
 		}
-		require.Error(t, catalog.DropSegments(ctx, segments))
+		require.Error(t, metastore.DropSegments(ctx, catalog, segments))
 		cancel()
 		require.Zero(t, store.prefixCalls)
 		require.Zero(t, store.recordCalls)
@@ -197,8 +209,8 @@ func TestCatalogDropSegmentsNoWritesForInvalidLimitOrCanceledContext(t *testing.
 		}
 	}
 	catalog, store, _, _ := newSegmentDeleteFixture(t, 2)
-	require.NoError(t, catalog.DropSegments(context.Background(), nil))
-	require.NoError(t, catalog.DropSegments(context.Background(), []*datapb.SegmentInfo{nil}))
+	require.NoError(t, metastore.DropSegments(context.Background(), catalog, nil))
+	require.NoError(t, metastore.DropSegments(context.Background(), catalog, []*datapb.SegmentInfo{nil}))
 	require.Zero(t, store.prefixCalls)
 	require.Zero(t, store.recordCalls)
 }

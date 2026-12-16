@@ -17,6 +17,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -33,13 +34,13 @@ type MixCompactionTaskSuite struct {
 	suite.Suite
 
 	mockMeta           *MockCompactionMeta
-	mockCatalog        *mocks.DataCoordCatalog
+	mockCatalog        *mocks.GenericCatalog
 	compactionTaskMeta *CompactionTaskMeta
 }
 
 func (s *MixCompactionTaskSuite) SetupTest() {
 	s.mockMeta = newTestCompactionMeta(s.T())
-	s.mockCatalog = mocks.NewDataCoordCatalog(s.T())
+	s.mockCatalog = mocks.NewGenericCatalog(s.T())
 	s.compactionTaskMeta = NewCompactionTaskMetaOverCatalog(s.mockCatalog)
 }
 
@@ -357,7 +358,7 @@ func (s *MixCompactionTaskSuite) TestQueryTaskOnWorker() {
 		NodeID:    111,
 	}, nil, s.mockMeta, s.compactionTaskMeta, index.NewTestVersionManager())
 
-	s.mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil)
+	s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil)
 	cluster.EXPECT().QueryCompaction(mock.Anything, mock.Anything).Return(
 		&datapb.CompactionPlanResult{PlanID: 1, State: datapb.CompactionTaskState_timeout}, nil).Once()
 

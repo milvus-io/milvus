@@ -19,13 +19,11 @@ package meta
 import (
 	"maps"
 
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 )
 
-// fullQuotaSnapshot reads a full snapshot of the statistics cache for a
-// diagnostic reader. It returns false when the cache is disabled and callers
-// use the full-scan reference.
-func (m *Meta) fullQuotaSnapshot() (*metricsinfo.QuotaSnapshot, bool) {
+func (m *Meta) disableQuotaCacheIfNeeded() bool {
 	if !Params.QuotaConfig.CollectionStatsCacheEnabled.GetAsBool() {
 		m.quotaMetricsMu.Lock()
 		if !Params.QuotaConfig.CollectionStatsCacheEnabled.GetAsBool() {
@@ -33,11 +31,64 @@ func (m *Meta) fullQuotaSnapshot() (*metricsinfo.QuotaSnapshot, bool) {
 			m.quotaDisplay = nil
 		}
 		m.quotaMetricsMu.Unlock()
+		return true
+	}
+	return false
+}
+
+// fullQuotaSnapshot reads a full snapshot of the statistics cache for a
+// diagnostic reader. It returns false when the cache is disabled and callers
+// use the full-scan reference.
+func (m *Meta) fullQuotaSnapshot() (*metricsinfo.QuotaSnapshot, bool) {
+	if m.disableQuotaCacheIfNeeded() {
 		return nil, false
 	}
 	snapshot := m.Segments.ReadQuotaSnapshot(true)
 	m.Segments.discardQuotaPendingWithoutConsumer()
 	return snapshot, true
+}
+
+// GetDiskQuotaUsage returns cluster-wide and single-collection quota binlog
+// bytes (excluding unhealthy and importing segments) without cloning the full
+// collection map.
+func (m *Meta) GetDiskQuotaUsage(collectionID int64) DiskQuotaUsage {
+	if m.disableQuotaCacheIfNeeded() {
+		return m.getDiskQuotaUsageByScan(collectionID)
+	}
+	return m.Segments.readCollectionQuotaUsage(collectionID, Params.QuotaConfig.LocalQuotaCalculationEnabled.GetAsBool())
+}
+
+// GetCollectionDiskQuotaUsage returns a single collection's quota binlog bytes
+// (excluding unhealthy and importing segments). When the stats cache is
+// disabled it scans only the target collection's segments.
+func (m *Meta) GetCollectionDiskQuotaUsage(collectionID int64) int64 {
+	if m.disableQuotaCacheIfNeeded() {
+		var collectionBytes int64
+		for _, info := range m.Segments.store.GetSegments(collectionID) {
+			segment := SegmentInfo{SegmentInfo: info}
+			if IsSegmentHealthy(&segment) && !segment.GetIsImporting() {
+				collectionBytes += segment.GetSegmentSize()
+			}
+		}
+		return collectionBytes
+	}
+	return m.Segments.readCollectionQuotaUsage(collectionID, Params.QuotaConfig.LocalQuotaCalculationEnabled.GetAsBool()).CollectionBytes
+}
+
+func (m *Meta) getDiskQuotaUsageByScan(collectionID int64) DiskQuotaUsage {
+	var usage DiskQuotaUsage
+	m.Segments.store.RangeAllSegments(func(info *datapb.SegmentInfo) bool {
+		segment := SegmentInfo{SegmentInfo: info}
+		if IsSegmentHealthy(&segment) && !segment.GetIsImporting() {
+			size := segment.GetSegmentSize()
+			usage.TotalBytes += size
+			if segment.GetCollectionID() == collectionID {
+				usage.CollectionBytes += size
+			}
+		}
+		return true
+	})
+	return usage
 }
 
 func (m *Meta) GetQuotaInfo() *metricsinfo.DataCoordQuotaMetrics {

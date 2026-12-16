@@ -28,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/broker"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/metastore"
 	metastorekv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -39,7 +40,7 @@ func TestManifestIndexBackfillGCRechecksLegacyObservation(t *testing.T) {
 	meta.WithSegmentIndexManifestWrites(t, false)
 	store := meta.NewFakeManifestStore(t)
 	ctx := context.TODO()
-	catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m := index.BootMigrationMeta(t, catalog, meta.RestartCollID)
 	index.SeedLegacyBackfillRecord(t, m, meta.RestartSegID, meta.RestartBuildID)
 	observed := m.GetSegment(ctx, meta.RestartSegID)
@@ -88,7 +89,7 @@ func TestManifestIndexBackfillRealManifestRestart(t *testing.T) {
 				Params.Save(item.Key, value)
 				t.Cleanup(func() { Params.Save(item.Key, previous) })
 			}
-			catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+			catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "")
 			boot := func() *meta.Meta {
 				b := broker.NewMockBroker(t)
 				m, err := meta.NewMeta(ctx, catalog, index.MigrationServerCopyFixture(t, root), meta.NewMetaStoreWithCollections(catalog, meta.RestartCollID), b, index.LoadIndexTestMetas(catalog, &index.IndexTestMetas{}))
@@ -154,7 +155,7 @@ func TestManifestIndexBackfillRealManifestRestart(t *testing.T) {
 			stats, err := packed.GetManifestStats(published, cfg)
 			require.NoError(t, err)
 			assert.Contains(t, stats, "bloom_filter.100", "migration must preserve unrelated manifest sections")
-			rows, err := catalog.ListSegmentIndexes(ctx, meta.RestartCollID)
+			rows, err := metastore.ListSegmentIndexes(ctx, catalog, meta.RestartCollID)
 			require.NoError(t, err)
 			require.Empty(t, rows)
 			inspector.RunOnceForTest(ctx)

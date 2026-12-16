@@ -11,6 +11,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/dataview"
+	"github.com/milvus-io/milvus/internal/metastore"
 	catalogkv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -30,7 +31,7 @@ func TestGetDataViewRetention(t *testing.T) {
 	require.NoError(t, err)
 	require.ErrorIs(t, merr.Error(resp.Status), merr.ErrServiceNotReady)
 	views := []*viewpb.DataViewOfCollection{{CollectionId: 1, DataVersion: &viewpb.DataVersion{StreamingVersion: 1}, Shards: []*viewpb.DataViewOfShard{{Vchannel: "p_1v0", GrowingTransformStartAfterTimetick: 30, CompactedTransformStartAfterTimetick: 30}}}}
-	patch := mockey.Mock((*catalogkv.Catalog).ListAllDataViews).Return(views, nil).Build()
+	patch := mockey.Mock(metastore.ListDataViews).Return(views, nil).Build()
 	defer patch.UnPatch()
 	s.dataViewManager, err = dataview.RecoverManager(t.Context(), &catalogkv.Catalog{}, func(context.Context, int64) (bool, error) { return true, nil }, nil, nil, nil)
 	require.NoError(t, err)
@@ -66,7 +67,7 @@ func TestGetDataViewRetentionPacked(t *testing.T) {
 		}
 		views = append(views, view)
 	}
-	patch := mockey.Mock((*catalogkv.Catalog).ListAllDataViews).Return(views, nil).Build()
+	patch := mockey.Mock(metastore.ListDataViews).Return(views, nil).Build()
 	defer patch.UnPatch()
 	manager, err := dataview.RecoverManager(t.Context(), &catalogkv.Catalog{}, func(context.Context, int64) (bool, error) { return true, nil }, nil, nil, nil)
 	require.NoError(t, err)
@@ -107,7 +108,7 @@ func TestGetDataViewRetentionInvalidChannel(t *testing.T) {
 	for _, channel := range []string{"p_invalidv0", "p_1v4294967296"} {
 		t.Run(channel, func(t *testing.T) {
 			views := []*viewpb.DataViewOfCollection{{CollectionId: 1, DataVersion: &viewpb.DataVersion{StreamingVersion: 1}, Shards: []*viewpb.DataViewOfShard{{Vchannel: channel}}}}
-			patch := mockey.Mock((*catalogkv.Catalog).ListAllDataViews).Return(views, nil).Build()
+			patch := mockey.Mock(metastore.ListDataViews).Return(views, nil).Build()
 			defer patch.UnPatch()
 			manager, err := dataview.RecoverManager(t.Context(), &catalogkv.Catalog{}, func(context.Context, int64) (bool, error) { return true, nil }, nil, nil, nil)
 			require.NoError(t, err)

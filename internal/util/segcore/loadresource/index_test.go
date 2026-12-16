@@ -39,12 +39,6 @@ func TestEstimateIndexLoadResourceDoesNotReadIndexFiles(t *testing.T) {
 			{Key: common.DimKey, Value: "128"},
 		},
 	}
-	segment := &querypb.SegmentLoadInfo{
-		CollectionID: 1,
-		PartitionID:  2,
-		SegmentID:    3,
-		NumOfRows:    1000,
-	}
 	index := &querypb.FieldIndexInfo{
 		FieldID:   100,
 		IndexID:   10,
@@ -58,7 +52,7 @@ func TestEstimateIndexLoadResourceDoesNotReadIndexFiles(t *testing.T) {
 		IndexFilePaths: []string{"/path/that/must/not/exist/index_file"},
 	}
 
-	usage, err := EstimateIndexLoadResource(context.Background(), field, segment, index)
+	usage, err := EstimateIndexLoadResource(context.Background(), field, index)
 
 	require.NoError(t, err)
 	require.NotZero(t, usage.FinalMemoryBytes)
@@ -73,12 +67,6 @@ func TestEstimateIndexLoadResourceWithRunner(t *testing.T) {
 		TypeParams: []*commonpb.KeyValuePair{
 			{Key: common.DimKey, Value: "128"},
 		},
-	}
-	segment := &querypb.SegmentLoadInfo{
-		CollectionID: 1,
-		PartitionID:  2,
-		SegmentID:    3,
-		NumOfRows:    1000,
 	}
 	index := &querypb.FieldIndexInfo{
 		FieldID:   100,
@@ -97,7 +85,7 @@ func TestEstimateIndexLoadResourceWithRunner(t *testing.T) {
 		return fn()
 	}
 
-	usage, err := EstimateIndexLoadResourceWithRunner(context.Background(), field, segment, index, runner)
+	usage, err := EstimateIndexLoadResourceWithRunner(context.Background(), field, index, runner)
 
 	require.NoError(t, err)
 	require.NotZero(t, usage.FinalMemoryBytes)
@@ -113,12 +101,6 @@ func TestBuildCLoadIndexInfoPreservesIndexNumRows(t *testing.T) {
 			{Key: common.DimKey, Value: "128"},
 		},
 	}
-	segment := &querypb.SegmentLoadInfo{
-		CollectionID: 1,
-		PartitionID:  2,
-		SegmentID:    3,
-		NumOfRows:    1000,
-	}
 	index := &querypb.FieldIndexInfo{
 		FieldID:   100,
 		IndexID:   10,
@@ -130,13 +112,13 @@ func TestBuildCLoadIndexInfoPreservesIndexNumRows(t *testing.T) {
 		},
 	}
 
-	info, err := buildCLoadIndexInfo(field, segment, index)
+	info, err := buildCLoadIndexInfo(field, index)
 
 	require.NoError(t, err)
 	require.Zero(t, info.GetNumRows())
 }
 
-func TestBuildCLoadIndexInfoPreservesIndexStorePathVersion(t *testing.T) {
+func TestBuildCLoadIndexInfoOmitsArtifactLocation(t *testing.T) {
 	field := &schemapb.FieldSchema{
 		FieldID:  100,
 		Name:     "vec",
@@ -145,17 +127,12 @@ func TestBuildCLoadIndexInfoPreservesIndexStorePathVersion(t *testing.T) {
 			{Key: common.DimKey, Value: "128"},
 		},
 	}
-	segment := &querypb.SegmentLoadInfo{
-		CollectionID: 1,
-		PartitionID:  2,
-		SegmentID:    3,
-		NumOfRows:    1000,
-	}
 	index := &querypb.FieldIndexInfo{
 		FieldID:               100,
 		IndexID:               10,
 		BuildID:               11,
 		IndexSize:             1024 * 1024,
+		IndexFilePaths:        []string{"a", "b"},
 		IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_COLLECTION_ROOTED,
 		IndexParams: []*commonpb.KeyValuePair{
 			{Key: common.IndexTypeKey, Value: "HNSW"},
@@ -163,10 +140,14 @@ func TestBuildCLoadIndexInfoPreservesIndexStorePathVersion(t *testing.T) {
 		},
 	}
 
-	info, err := buildCLoadIndexInfo(field, segment, index)
+	info, err := buildCLoadIndexInfo(field, index)
 
 	require.NoError(t, err)
-	require.Equal(t, indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_COLLECTION_ROOTED, info.GetIndexStorePathVersion())
+	require.Empty(t, info.GetIndexFiles())
+	require.Zero(t, info.GetIndexID())
+	require.Zero(t, info.GetIndexBuildID())
+	require.Zero(t, info.GetIndexStorePathVersion())
+	require.EqualValues(t, index.GetIndexSize(), info.GetIndexFileSize())
 }
 
 func TestBuildCLoadIndexInfoResolvesMmap(t *testing.T) {
@@ -178,7 +159,6 @@ func TestBuildCLoadIndexInfoResolvesMmap(t *testing.T) {
 
 		info, err := buildCLoadIndexInfo(
 			&schemapb.FieldSchema{DataType: schemapb.DataType_FloatVector},
-			&querypb.SegmentLoadInfo{},
 			&querypb.FieldIndexInfo{IndexParams: []*commonpb.KeyValuePair{
 				{Key: common.IndexTypeKey, Value: "IVF_FLAT"},
 				{Key: common.MmapEnabledKey, Value: "false"},
@@ -195,7 +175,6 @@ func TestBuildCLoadIndexInfoResolvesMmap(t *testing.T) {
 
 		info, err := buildCLoadIndexInfo(
 			&schemapb.FieldSchema{DataType: schemapb.DataType_String},
-			&querypb.SegmentLoadInfo{},
 			&querypb.FieldIndexInfo{IndexParams: []*commonpb.KeyValuePair{
 				{Key: common.IndexTypeKey, Value: "INVERTED"},
 			}},
@@ -214,7 +193,6 @@ func TestBuildCLoadIndexInfoResolvesWarmup(t *testing.T) {
 	t.Run("index setting takes precedence", func(t *testing.T) {
 		info, err := buildCLoadIndexInfo(
 			&schemapb.FieldSchema{DataType: schemapb.DataType_String},
-			&querypb.SegmentLoadInfo{},
 			&querypb.FieldIndexInfo{IndexParams: []*commonpb.KeyValuePair{
 				{Key: common.IndexTypeKey, Value: "INVERTED"},
 				{Key: common.WarmupKey, Value: common.WarmupDisable},
@@ -228,7 +206,6 @@ func TestBuildCLoadIndexInfoResolvesWarmup(t *testing.T) {
 	t.Run("global setting is the fallback", func(t *testing.T) {
 		info, err := buildCLoadIndexInfo(
 			&schemapb.FieldSchema{DataType: schemapb.DataType_String},
-			&querypb.SegmentLoadInfo{},
 			&querypb.FieldIndexInfo{IndexParams: []*commonpb.KeyValuePair{
 				{Key: common.IndexTypeKey, Value: "INVERTED"},
 			}},
@@ -248,12 +225,6 @@ func TestEstimateIndexLoadResourceReturnsErrorWithoutIndexType(t *testing.T) {
 			{Key: common.DimKey, Value: "128"},
 		},
 	}
-	segment := &querypb.SegmentLoadInfo{
-		CollectionID: 1,
-		PartitionID:  2,
-		SegmentID:    3,
-		NumOfRows:    1000,
-	}
 	index := &querypb.FieldIndexInfo{
 		FieldID:   100,
 		IndexID:   10,
@@ -262,7 +233,7 @@ func TestEstimateIndexLoadResourceReturnsErrorWithoutIndexType(t *testing.T) {
 		NumRows:   1000,
 	}
 
-	usage, err := EstimateIndexLoadResource(context.Background(), field, segment, index)
+	usage, err := EstimateIndexLoadResource(context.Background(), field, index)
 
 	require.Error(t, err)
 	require.Zero(t, usage)
@@ -290,10 +261,10 @@ func TestSTLSortMmapAdmission(t *testing.T) {
 					want = explicit == "true"
 				}
 				field := &schemapb.FieldSchema{FieldID: 100, Name: "value", DataType: schemapb.DataType_Int64}
-				info, err := buildCLoadIndexInfo(field, &querypb.SegmentLoadInfo{}, index)
+				info, err := buildCLoadIndexInfo(field, index)
 				require.NoError(t, err)
 				require.Equal(t, want, info.GetEnableMmap())
-				usage, err := EstimateIndexLoadResource(context.Background(), field, &querypb.SegmentLoadInfo{}, index)
+				usage, err := EstimateIndexLoadResource(context.Background(), field, index)
 				require.NoError(t, err)
 				if want {
 					require.EqualValues(t, index.IndexSize, usage.FinalDiskBytes)
@@ -310,7 +281,7 @@ func TestSTLSortMmapAdmission(t *testing.T) {
 func TestBuildCLoadIndexInfoPreservesEncryptionState(t *testing.T) {
 	paramtable.Init()
 	for _, state := range []indexpb.IndexEncryptionState{indexpb.IndexEncryptionState_INDEX_ENCRYPTION_UNKNOWN, indexpb.IndexEncryptionState_INDEX_ENCRYPTION_PLAIN, indexpb.IndexEncryptionState_INDEX_ENCRYPTION_ENCRYPTED} {
-		info, err := buildCLoadIndexInfo(&schemapb.FieldSchema{FieldID: 100, DataType: schemapb.DataType_Int64}, &querypb.SegmentLoadInfo{}, &querypb.FieldIndexInfo{EncryptionState: state, IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "STL_SORT"}}})
+		info, err := buildCLoadIndexInfo(&schemapb.FieldSchema{FieldID: 100, DataType: schemapb.DataType_Int64}, &querypb.FieldIndexInfo{EncryptionState: state, IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "STL_SORT"}}})
 		require.NoError(t, err)
 		require.Equal(t, state, info.GetEncryptionState())
 	}
