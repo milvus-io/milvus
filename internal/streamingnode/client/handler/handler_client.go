@@ -14,7 +14,9 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/client/handler/producer"
 	transformlogclient "github.com/milvus-io/milvus/internal/streamingnode/client/handler/transformlog"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/service/balancer"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/balancer/picker"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/service/discoverer"
 	streamingserviceinterceptor "github.com/milvus-io/milvus/internal/util/streamingutil/service/interceptor"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/lazygrpc"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/resolver"
@@ -122,7 +124,8 @@ type HandlerClient interface {
 
 // NewHandlerClient creates a new handler client.
 func NewHandlerClient(w types.AssignmentDiscoverWatcher) HandlerClient {
-	rb := resolver.NewChannelAssignmentBuilder(w)
+	availability := balancer.NewNodeAvailability()
+	rb := resolver.NewChannelAssignmentBuilder(w, discoverer.OptCADStateAttributes(availability.ResolverAttributes()))
 	dialTimeout := paramtable.Get().StreamingNodeGrpcClientCfg.DialTimeout.GetAsDuration(time.Millisecond)
 	dialOptions := getDialOptions(rb)
 	conn := lazygrpc.NewConn(func(ctx context.Context) (*grpc.ClientConn, error) {
@@ -136,6 +139,7 @@ func NewHandlerClient(w types.AssignmentDiscoverWatcher) HandlerClient {
 	})
 	watcher := assignment.NewWatcher(rb.Resolver())
 	hc := &handlerClientImpl{
+		availability:               availability,
 		lifetime:                   typeutil.NewLifetime(),
 		service:                    lazygrpc.WithServiceCreator(conn, streamingpb.NewStreamingNodeHandlerServiceClient),
 		rb:                         rb,

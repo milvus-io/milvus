@@ -22,9 +22,9 @@ const (
 var idAllocator = typeutil.NewIDAllocator()
 
 // NewChannelAssignmentBuilder creates a new resolver builder.
-func NewChannelAssignmentBuilder(w types.AssignmentDiscoverWatcher) Builder {
+func NewChannelAssignmentBuilder(w types.AssignmentDiscoverWatcher, opts ...discoverer.ChannelAssignmentOption) Builder {
 	b := newBuilder(ChannelAssignmentResolverScheme,
-		discoverer.NewChannelAssignmentDiscoverer(w),
+		discoverer.NewChannelAssignmentDiscoverer(w, opts...),
 		mlog.With(mlog.FieldComponent("grpc-resolver"), mlog.String("scheme", ChannelAssignmentResolverScheme)))
 	return b
 }

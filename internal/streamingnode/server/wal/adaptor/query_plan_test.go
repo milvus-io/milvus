@@ -790,7 +790,7 @@ func TestMirroredPlannedQuery(t *testing.T) {
 	wait := patchQueryReadRuntime(t)
 	wait.UnPatch()
 	paramtable.Init()
-	for _, op := range []string{"search", "hybrid", "retrieve", "sealed", "primary only", "failed mirror", "excluded mirror worker", "excluded mirror view", "writer sealed", "caller canceled", "incompatible schema", "incompatible collection"} {
+	for _, op := range []string{"search", "hybrid", "retrieve", "ro retrieve", "sealed", "primary only", "failed mirror", "excluded mirror worker", "excluded mirror view", "writer sealed", "caller canceled", "incompatible schema", "incompatible collection"} {
 		t.Run(op, func(t *testing.T) {
 			leaseFor := func(version int64, renewed *bool) *snview.QueryViewLease {
 				meta := &viewpb.QueryViewMeta{CollectionId: 1, Vchannel: "p_1v0", ReplicaId: 1, Version: &viewpb.QueryViewVersion{QueryVersion: version}}
@@ -866,7 +866,7 @@ func TestMirroredPlannedQuery(t *testing.T) {
 				timeout = "250us"
 				wantTimeout = 1
 			}
-			if op == "retrieve" {
+			if op == "retrieve" || op == "ro retrieve" {
 				timeout = "0s"
 				wantTimeout = 0
 			}
@@ -893,7 +893,13 @@ func TestMirroredPlannedQuery(t *testing.T) {
 				req.Request = &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: &internalpb.RetrieveRequest{IgnoreGrowing: op == "sealed", SerializedExprPlan: []byte("expr")}}
 			}
 			w := &walAdaptorImpl{writerCtx: writer, roWALAdaptorImpl: &roWALAdaptorImpl{availableCtx: t.Context(), lifetime: typeutil.NewLifetime()}, queryViewHandler: &snview.SNQueryViewHandler{}, viewResourceManager: &vchannel.PChannelRecoveryManager{}}
-			resp, err := w.GetQueryPlan(caller, req)
+			getPlan := w.GetQueryPlan
+			if op == "ro retrieve" {
+				runtime := &queryresource.ReadRuntime{QueryRuntime: queryresource.NewQueryRuntime()}
+				defer mockey.Mock((*vchannel.ReplicaQueries).GetQueryReadRuntime).Return(runtime, true).Build().UnPatch()
+				getPlan = newQueryReader(t, 100).GetQueryPlan
+			}
+			resp, err := getPlan(caller, req)
 			require.Zero(t, refs)
 			if op == "writer sealed" || op == "caller canceled" {
 				require.Nil(t, resp)
@@ -911,7 +917,7 @@ func TestMirroredPlannedQuery(t *testing.T) {
 			require.True(t, renewedA)
 			require.EqualValues(t, 1, resp.Primary.Plan.GetVersion().GetQueryVersion())
 			require.EqualValues(t, 1, resp.Primary.Plan.GetWorkNodes()[0].GetQueryNode().GetNodeId())
-			dual := op == "search" || op == "hybrid" || op == "retrieve"
+			dual := op == "search" || op == "hybrid" || op == "retrieve" || op == "ro retrieve"
 			require.Equal(t, dual, renewedB)
 			require.Equal(t, dual, resp.Mirror != nil)
 			if req.PrimaryOnly {
@@ -921,7 +927,7 @@ func TestMirroredPlannedQuery(t *testing.T) {
 				require.Equal(t, 2, calls)
 				require.Equal(t, viewpb.MirrorExecution_RACE_FIRST_WIN, resp.Mirror.Mode)
 				require.Equal(t, wantTimeout, resp.Mirror.WarmupTimeoutMs)
-				if op != "retrieve" {
+				if op != "retrieve" && op != "ro retrieve" {
 					require.Equal(t, 1, optimize.Times())
 					require.NotSame(t, resp.Primary.Plan.GetLegacySearchRequest(), resp.Mirror.Target.Plan.GetLegacySearchRequest())
 				} else {

@@ -21,9 +21,9 @@ type WALManager interface {
 	GetAvailableRawWALByPChannel(string) (wal.WAL, error)
 }
 
-// QueryWriter resolves both planning and execution against the advertised writer.
-// TODO: Enable RO queries once QueryView discovery can select a physical replica.
-func QueryWriter(ctx context.Context, manager WALManager, vchannel string, requireTerm bool) (wal.WAL, error) {
+// QueryTarget fences Strong reads by writer term. Other plans and all
+// execution scopes belong to a physical replica across role changes.
+func QueryTarget(ctx context.Context, manager WALManager, vchannel string, requireWriter bool) (wal.WAL, error) {
 	if vchannel == "" {
 		return nil, viewerror.NewUnknownError("empty vchannel")
 	}
@@ -34,23 +34,24 @@ func QueryWriter(ctx context.Context, manager WALManager, vchannel string, requi
 	if expected := funcutil.ToPhysicalChannel(vchannel); route.Name != expected {
 		return nil, viewerror.NewUnknownError("query view pchannel metadata mismatch, expected %s, got %s", expected, route.Name)
 	}
-	if route.AccessMode != types.AccessModeRW || (requireTerm && route.Term <= 0) {
+	if (requireWriter && route.Term <= 0) || ((requireWriter || route.WALReplicaID == 0) && route.AccessMode != types.AccessModeRW) {
 		return nil, viewerror.NewNotPrimaryError("query requires the serving writer for %s", route.Name)
 	}
-	var writer wal.WAL
-	if route.Term != 0 {
-		writer, err = manager.GetAvailableWAL(route)
+	var target wal.WAL
+	if requireWriter || (route.WALReplicaID == 0 && route.Term > 0) {
+		// Legacy deployments identify the writer by term alone.
+		target, err = manager.GetAvailableWAL(route)
 	} else {
-		writer, err = manager.GetAvailableRawWALByPChannel(route.Name)
+		target, err = manager.GetAvailableRawWALByPChannel(route.Name)
 		if err == nil {
-			owner := writer.Channel()
-			if owner.AccessMode != types.AccessModeRW || owner.WALReplicaID != route.WALReplicaID {
-				return nil, viewerror.NewNotPrimaryError("writer instance changed for %s", route.Name)
+			owner := target.Channel()
+			if owner.WALReplicaID != route.WALReplicaID || (route.WALReplicaID == 0 && owner.AccessMode != types.AccessModeRW) {
+				return nil, viewerror.NewNotPrimaryError("WAL replica changed for %s", route.Name)
 			}
 		}
 	}
 	if err != nil {
 		return nil, viewerror.NewOnShutdownError("local WAL for vchannel %s is unavailable: %s", vchannel, err.Error())
 	}
-	return wal.Unwrap(writer), nil
+	return wal.Unwrap(target), nil
 }

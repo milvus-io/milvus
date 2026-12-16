@@ -1,0 +1,78 @@
+package adaptor
+
+import (
+	"context"
+	"io"
+
+	"github.com/cockroachdb/errors"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/queryplan/provider"
+	"github.com/milvus-io/milvus/internal/views/viewerror"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
+)
+
+var _ provider.QueryPlanProvider = (*roWALAdaptorImpl)(nil)
+
+func (w *roWALAdaptorImpl) GetMVCCTimestamp(context.Context, *viewpb.GetMVCCTimestampRequest) (*viewpb.GetMVCCTimestampResponse, error) {
+	return nil, viewerror.NewNotPrimaryError("wal %s is not primary", w.Channel().String())
+}
+
+func (w *roWALAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryPlanRequest) (response *viewpb.GetQueryPlanResponse, err error) {
+	totalTimer := planTotal.Begin()
+	defer totalTimer.EndError(&err)
+	if level, ok := req.GetMvcc().(*viewpb.GetQueryPlanRequest_ConsistencyLevel); ok && level.ConsistencyLevel == commonpb.ConsistencyLevel_Strong {
+		return nil, viewerror.NewNotPrimaryError("wal %s is not primary", w.Channel().String())
+	}
+	if !w.lifetime.Add(typeutil.LifetimeStateWorking) {
+		return nil, viewerror.NewOnShutdownError("wal is on shutdown")
+	}
+	defer w.lifetime.Done()
+	return whileWALAvailable(ctx, w.availableCtx, func(ctx context.Context) (*viewpb.GetQueryPlanResponse, error) {
+		if w.readQueries == nil {
+			return nil, viewerror.NewViewNotFound("query view read resources are unavailable")
+		}
+		planner := queryPlanner{views: w.readViews, resources: w.readQueries, resolve: w.resolveQueryPlanMVCC}
+		return planner.plan(ctx, req, w)
+	})
+}
+
+func (w *roWALAdaptorImpl) Through() uint64 { return w.replicaBuffer.Through() }
+
+func (w *roWALAdaptorImpl) resolveQueryPlanMVCC(ctx context.Context, req *viewpb.GetQueryPlanRequest, vc string) (*viewpb.QueryPlanMVCC, error) {
+	var floor, barrier uint64
+	switch source := req.GetMvcc().(type) {
+	case *viewpb.GetQueryPlanRequest_QueryPlanMvcc:
+		return source.QueryPlanMvcc, nil
+	case *viewpb.GetQueryPlanRequest_BarrierMvcc:
+		barrier = source.BarrierMvcc
+		if barrier == 0 {
+			return nil, viewerror.NewUnknownError("query barrier timestamp is zero")
+		}
+		floor = barrier
+	case *viewpb.GetQueryPlanRequest_ConsistencyLevel:
+		if source.ConsistencyLevel == commonpb.ConsistencyLevel_Strong {
+			return nil, viewerror.NewNotPrimaryError("wal %s is not primary", w.Channel().String())
+		}
+		floor = max(req.GetLegacySearchRequest().GetGuaranteeTimestamp(), req.GetLegacyRetrieveRequest().GetGuaranteeTimestamp())
+	default:
+		return nil, viewerror.NewUnknownError("query plan request misses mvcc source")
+	}
+	if floor > 0 {
+		if err := w.WaitThrough(ctx, floor); err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil, viewerror.NewOnShutdownError("query replica WAL is unavailable")
+			}
+			return nil, err
+		}
+	}
+	if w.Through() == 0 {
+		return nil, viewerror.NewViewNotFound("query mvcc for vchannel %s is unavailable", vc)
+	}
+	current, ok := w.queryMVCC.ReplicaSnapshot(vc, barrier)
+	if !ok {
+		return nil, viewerror.NewNotPrimaryError("query replica has no MVCC baseline for %s", vc)
+	}
+	return current, nil
+}

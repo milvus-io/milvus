@@ -1,0 +1,124 @@
+package mvcc
+
+import (
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
+)
+
+// SnapshotAll exports an immutable writer baseline from one complete ACK prefix.
+func (cm *QueryMVCCManager) SnapshotAll() (uint64, map[string]*viewpb.QueryPlanMVCC) {
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
+	out := make(map[string]*viewpb.QueryPlanMVCC, len(cm.frontiers))
+	for vc, f := range cm.frontiers {
+		out[vc] = &viewpb.QueryPlanMVCC{GrowingTimetick: f.GrowingTimetick, TransformingTimetick: f.TransformingTimetick}
+	}
+	return cm.through, out
+}
+
+// A replica may start scanning after Create, or receive a writer snapshot
+// before it has scanned that far. Keep the seed separate from local observations.
+type replicaBaseline struct {
+	seedThrough         uint64
+	seed                map[string]*viewpb.QueryPlanMVCC
+	created             map[string]bool
+	dropped             map[string]uint64
+	recovery, transform uint64
+}
+
+func NewReplicaQueryMVCCManager(checkpoint uint64) *QueryMVCCManager {
+	cm := NewQueryMVCCManager(checkpoint)
+	cm.replica = &replicaBaseline{seedThrough: checkpoint, created: make(map[string]bool), dropped: make(map[string]uint64)}
+	return cm
+}
+
+// SeedReplica takes ownership of an immutable map. A legacy writer supplies
+// no proof for channels whose creation predates the local replay range.
+func (cm *QueryMVCCManager) SeedReplica(through uint64, seed map[string]*viewpb.QueryPlanMVCC) {
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+	r := cm.replica
+	if through == 0 {
+		// A new subscription to an older writer cannot refresh the baseline.
+		r.seed = nil
+		return
+	}
+	if through < r.seedThrough {
+		return
+	}
+	// Protobuf omits an empty map. Distinguish a proven empty snapshot
+	// from the absence of a seed on a legacy stream.
+	if seed == nil {
+		seed = make(map[string]*viewpb.QueryPlanMVCC)
+	}
+	r.seedThrough, r.seed = through, seed
+	for vc, tick := range r.dropped {
+		if through >= tick && seed[vc] == nil {
+			delete(r.dropped, vc)
+		}
+	}
+}
+
+// ObserveReplica consumes the scanner's transaction-assembled, confirmed
+// batch. Publish its frontiers before waking Buffer.WaitThrough callers.
+func (cm *QueryMVCCManager) ObserveReplica(batch []message.ImmutableMessage, through uint64) {
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+	r := cm.replica
+	for _, msg := range batch {
+		tick := msg.TimeTick()
+		if tick <= cm.through || !msg.IsPersisted() {
+			continue
+		}
+		insertOnly := false
+		switch msg.MessageType() {
+		case message.MessageTypeTxn:
+			insertOnly = messageutil.ClassifyTransformLogMessage(msg) == messageutil.TransformLogKindNone
+			msg = message.AsImmutableTxnMessage(msg).Commit()
+		case message.MessageTypeMVCCBarrier:
+			for _, vc := range message.MustAsImmutableMVCCBarrierMessageV2(msg).Header().GetVchannels() {
+				cm.frontiers[vc] = QueryVChannelMVCC{GrowingTimetick: tick, TransformingTimetick: tick}
+			}
+			continue
+		case message.MessageTypeRecoveryBarrier:
+			r.recovery = tick
+		case message.MessageTypeCreateCollection, message.MessageTypeRestoreSnapshot:
+			r.created[msg.VChannel()] = true
+			delete(r.dropped, msg.VChannel())
+		case message.MessageTypeDropCollection:
+			delete(r.created, msg.VChannel())
+			r.dropped[msg.VChannel()] = tick
+		}
+		// Global barriers also apply to historical channels not yet seen
+		// locally. The ordinary per-message classification is shared with RW.
+		if messageutil.IsPChannelTransformBarrier(msg.MessageType()) && (msg.VChannel() == "" || msg.IsPChannelLevel()) {
+			r.transform = tick
+		}
+		cm.applyLocked(msg, insertOnly)
+	}
+	cm.through = max(cm.through, through)
+}
+
+// ReplicaSnapshot combines a proven baseline with the scanned suffix. A
+// future seed can be clipped because both frontiers are reachable on consumers.
+func (cm *QueryMVCCManager) ReplicaSnapshot(vc string, barrier uint64) (*viewpb.QueryPlanMVCC, bool) {
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
+	r := cm.replica
+	seed := r.seed[vc]
+	// A newer complete writer snapshot also confirms which channels were dropped.
+	recovered := r.recovery > 0 && (r.seed == nil || r.recovery > r.seedThrough)
+	if r.dropped[vc] != 0 || (!r.created[vc] && !recovered && seed == nil) {
+		return nil, false
+	}
+	local := cm.frontiers[vc]
+	limit := cm.through
+	if barrier > 0 {
+		limit = min(limit, barrier)
+	}
+	return &viewpb.QueryPlanMVCC{
+		GrowingTimetick:      min(limit, max(seed.GetGrowingTimetick(), local.GrowingTimetick, r.recovery)),
+		TransformingTimetick: min(limit, max(seed.GetTransformingTimetick(), local.TransformingTimetick, r.transform, r.recovery)),
+	}, true
+}

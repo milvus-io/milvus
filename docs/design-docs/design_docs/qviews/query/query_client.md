@@ -59,18 +59,30 @@ marks the request cold. Proxy calls EnsureCollectionReady before its next attemp
 and rebuilds the plan. Hot requests go directly to planning.
 `Client.Close` cancels outstanding shard planning, execution and retry waits.
 
-Phase 1 resolves the current writer through StreamingNode session discovery.
-Strong, Bounded, Session and Eventually sample completed writes on that writer.
-Strong also validates the advertised writer term. Customized queries with an
-effective timestamp B use the same fixed `barrier_mvcc=B` input as iterator
-snapshots. The writer applies the handoff policy to eligible Up Views matching the request schema
-and returns its exact version. RO replicas prepare QueryView resources for
-promotion. Serving queries from RO is a TODO.
+For Strong planning and `GetMVCCTimestamp`, Proxy resolves the primary writer
+from StreamingNode sessions and includes its positive term. For Bounded,
+Session, Eventually, Customized, fixed barriers and explicit MVCC pairs, the
+handler rotates through the sorted healthy WAL replicas of each PChannel.
+With one RW and K ROs each receives 1/(K+1) of initial calls. Local picker
+readiness filters unavailable SNs when any are ready. During cold startup the
+handler can retry the full set under the normal assignment watch and backoff.
+
+An unavailable connection, shutdown, lost ownership or overload tries the next
+physical WAL in that snapshot. Exhausted overload returns to the shard retry
+budget. Only permanent writer failures can trigger an assignment error report.
+A retry or hedge prefers a different WAL from its previous attempt. Each WAL
+selects its own eligible QueryView with the same handoff policy and request
+exclusions. This selection is independent of the physical WAL rotation.
 
 Phase 2 sends `SearchOnView` or `QueryOnView` concurrently to every worker in the
 plan. The client retains the responding WAL replica with the shard plan. All SN
 work in this attempt and retained-plan requery returns to that node and WAL
-instance. Requests retain the plan's View version and `QueryPlanMVCC`. The legacy
+instance. Both client and server validate physical membership by PChannel,
+ServerID and WALReplicaID. Replica-mode execution omits the writer term even
+after Strong planning. A role change on the same instance preserves the lease
+and runtime. Removal or replacement invalidates the attempt and requires a
+fresh plan. SN failures stay outside the cross-request QN circuit breaker.
+Requests retain the plan's View version and `QueryPlanMVCC`. The legacy
 request timestamp is GrowingTimetick on SN and TransformingTimetick on QN.
 The request is cloned for each worker. Empty successful retrieve responses do
 not enter reduction, but the successful shard plan is retained even for an empty
@@ -212,7 +224,7 @@ See [circuit breaker](query_view_circuit_breaker.md).
 
 Retries clear partial results only after canceled workers have joined. Statistics
 also clears its inline SN count. Explicit paired MVCC and BarrierMVCC remain
-unchanged across replicas; ordinary consistency may resample on the same primary
+unchanged across replicas. Ordinary consistency may resample on another eligible
 WAL. Other successful shards are retained.
 
 For [segment pruning](segment_pruning.md), each worker receives its own selection

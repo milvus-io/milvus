@@ -1397,6 +1397,9 @@ message WALReplicaState {
     WALCheckpoint checkpoint = 1;
     // Complete shard definitions. Meta.state is the effective target published by the writer.
     repeated view.QueryViewOfShard query_views = 2;
+    // Atomic writer snapshot for readers whose checkpoint predates local channel history.
+    uint64 mvcc_through = 3;
+    map<string, view.QueryPlanMVCC> vchannel_mvcc = 4;
 }
 
 // Reports the current local state of this view. The active watch identifies

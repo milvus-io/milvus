@@ -2,7 +2,6 @@ package adaptor
 
 import (
 	"context"
-	"sync"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -18,7 +17,6 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/metricsutil"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
-	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview/lb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
@@ -105,8 +103,6 @@ type walAdaptorImpl struct {
 	cancelWriter        context.CancelFunc
 	writeAdmission      replica.Admission
 	queryViewHandler    *snview.SNQueryViewHandler
-	queryViewLBOnce     sync.Once
-	queryViewLB         *lb.QueryViewLB
 	viewResourceManager *vchannel.PChannelRecoveryManager
 	replicaViews        *writerViewControl
 	*roWALAdaptorImpl

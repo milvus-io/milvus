@@ -218,6 +218,12 @@ func TestQueryPlanReplicaTermAdmission(t *testing.T) {
 		req.Mvcc = &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: level}
 		_, err := server.GetQueryPlan(ctx, req)
 		require.True(t, viewerror.AsViewError(err).IsNotPrimary())
+		for _, mode := range []types.AccessMode{types.AccessModeRO, types.AccessModeRW} {
+			manager.wal = &fakeProviderWAL{channel: types.PChannelInfo{Name: route.Name, WALReplicaID: 42, AccessMode: mode}}
+			_, err = server.GetQueryPlan(ctx, req)
+			require.NoError(t, err)
+		}
+		manager.wal = &fakeProviderWAL{}
 	}
 	req.Mvcc = &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Strong}
 	_, err := server.GetQueryPlan(ctx, req)
@@ -244,6 +250,9 @@ func TestBarrierUsesAdvertisedWriterInstance(t *testing.T) {
 	require.True(t, viewerror.AsViewError(err).IsNotPrimary())
 	writer.channel = route
 	writer.channel.AccessMode = types.AccessModeRO
+	_, err = server.GetQueryPlan(ctx, req)
+	require.NoError(t, err)
+	req.Mvcc = &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Strong}
 	_, err = server.GetQueryPlan(ctx, req)
 	require.True(t, viewerror.AsViewError(err).IsNotPrimary())
 }

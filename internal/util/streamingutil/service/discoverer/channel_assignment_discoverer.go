@@ -11,16 +11,25 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+type ChannelAssignmentOption func(*channelAssignmentDiscoverer)
+
+// OptCADStateAttributes passes client-local metadata to the gRPC balancer.
+func OptCADStateAttributes(attrs *attributes.Attributes) ChannelAssignmentOption {
+	return func(d *channelAssignmentDiscoverer) { d.attrs = attrs }
+}
+
 // NewChannelAssignmentDiscoverer returns a new Discoverer for the channel assignment registration.
-func NewChannelAssignmentDiscoverer(logCoordManager types.AssignmentDiscoverWatcher) Discoverer {
-	return &channelAssignmentDiscoverer{
-		assignmentWatcher: logCoordManager,
-		lastDiscovery:     nil,
+func NewChannelAssignmentDiscoverer(logCoordManager types.AssignmentDiscoverWatcher, opts ...ChannelAssignmentOption) Discoverer {
+	d := &channelAssignmentDiscoverer{assignmentWatcher: logCoordManager}
+	for _, opt := range opts {
+		opt(d)
 	}
+	return d
 }
 
 // channelAssignmentDiscoverer is the discoverer for channel assignment.
 type channelAssignmentDiscoverer struct {
+	attrs             *attributes.Attributes
 	assignmentWatcher types.AssignmentDiscoverWatcher // last discovered state and last version discovery.
 	lastDiscovery     *types.VersionedStreamingNodeAssignments
 }
@@ -65,7 +74,7 @@ func (d *channelAssignmentDiscoverer) parseState() VersionedState {
 	// TODO: service config should be sent by resolver in future to achieve dynamic configuration for grpc.
 	return VersionedState{
 		Version: d.lastDiscovery.Version,
-		State:   resolver.State{Addresses: addrs},
+		State:   resolver.State{Addresses: addrs, Attributes: d.attrs},
 	}
 }
 
