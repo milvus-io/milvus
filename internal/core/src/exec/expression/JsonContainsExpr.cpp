@@ -745,8 +745,8 @@ PhyJsonContainsFilterExpr::ExecJsonContainsByStats() {
         CachePut(CacheElapsedUs(cache_compute_start));
     }
 
-    auto res = MoveOrSliceBitmap(*cached_index_chunk_res_,
-                                 *cached_index_chunk_valid_res_,
+    auto res = MoveOrSliceBitmap(cached_index_chunk_res_,
+                                 cached_index_chunk_valid_res_,
                                  current_data_global_pos_,
                                  real_batch_size);
     MoveCursor();
@@ -986,8 +986,8 @@ PhyJsonContainsFilterExpr::ExecJsonContainsArrayByStats() {
         CachePut(CacheElapsedUs(cache_compute_start));
     }
 
-    auto res = MoveOrSliceBitmap(*cached_index_chunk_res_,
-                                 *cached_index_chunk_valid_res_,
+    auto res = MoveOrSliceBitmap(cached_index_chunk_res_,
+                                 cached_index_chunk_valid_res_,
                                  current_data_global_pos_,
                                  real_batch_size);
     MoveCursor();
@@ -1513,8 +1513,8 @@ PhyJsonContainsFilterExpr::ExecJsonContainsAllByStats() {
         CachePut(CacheElapsedUs(cache_compute_start));
     }
 
-    auto res = MoveOrSliceBitmap(*cached_index_chunk_res_,
-                                 *cached_index_chunk_valid_res_,
+    auto res = MoveOrSliceBitmap(cached_index_chunk_res_,
+                                 cached_index_chunk_valid_res_,
                                  current_data_global_pos_,
                                  real_batch_size);
     MoveCursor();
@@ -1870,8 +1870,8 @@ PhyJsonContainsFilterExpr::ExecJsonContainsAllWithDiffTypeByStats() {
         CachePut(CacheElapsedUs(cache_compute_start));
     }
 
-    auto res = MoveOrSliceBitmap(*cached_index_chunk_res_,
-                                 *cached_index_chunk_valid_res_,
+    auto res = MoveOrSliceBitmap(cached_index_chunk_res_,
+                                 cached_index_chunk_valid_res_,
                                  current_data_global_pos_,
                                  real_batch_size);
     MoveCursor();
@@ -2117,8 +2117,8 @@ PhyJsonContainsFilterExpr::ExecJsonContainsAllArrayByStats() {
         CachePut(CacheElapsedUs(cache_compute_start));
     }
 
-    auto res = MoveOrSliceBitmap(*cached_index_chunk_res_,
-                                 *cached_index_chunk_valid_res_,
+    auto res = MoveOrSliceBitmap(cached_index_chunk_res_,
+                                 cached_index_chunk_valid_res_,
                                  current_data_global_pos_,
                                  real_batch_size);
     MoveCursor();
@@ -2447,8 +2447,8 @@ PhyJsonContainsFilterExpr::ExecJsonContainsWithDiffTypeByStats() {
         CachePut(CacheElapsedUs(cache_compute_start));
     }
 
-    auto res = MoveOrSliceBitmap(*cached_index_chunk_res_,
-                                 *cached_index_chunk_valid_res_,
+    auto res = MoveOrSliceBitmap(cached_index_chunk_res_,
+                                 cached_index_chunk_valid_res_,
                                  current_data_global_pos_,
                                  real_batch_size);
     MoveCursor();
