@@ -6684,6 +6684,78 @@ LobBudget(LoadHandler target, bool measure) {
                     ->runtime->text_lob_paths.contains(text));
 }
 
+void
+ManifestBudget(LoadHandler target, bool measure) {
+    const auto path = UniqueManifestTestPath("batch_rss");
+    StorageV2TempDirGuard cleanup(GetDefaultArrowFileSystem(), path);
+    auto schema = CreateTextMatchManifestSchema(false);
+    milvus::test::V3SegmentTestData data(schema,
+                                         1,
+                                         4096,
+                                         128,
+                                         TestLocalPath,
+                                         path,
+                                         LazyManifestTestGroupPattern(schema));
+    proto::segcore::SegmentLoadInfo info;
+    info.set_segmentid(505);
+    info.set_storageversion(STORAGE_V3);
+    info.set_num_of_rows(data.TotalRows());
+    info.set_manifest_path(data.ManifestPathJson());
+    ChunkedSegmentSealedImpl segment(
+        schema, nullptr, SegcoreConfig::default_config(), 505);
+    segment.SetLoadInfo(info);
+    auto plan = segment.PrepareLoadPlan(nullptr);
+    CheckBatch(*plan, target, measure);
+}
+
+void
+ExternalBudget(LoadHandler target, bool measure) {
+    LazyColumnGroupGuard lazy(true);
+    auto policies =
+        cachinglayer::TieredStorageConfig::GetInstance().warmup_policies();
+    policies.scalarFieldCacheWarmupPolicy =
+        CacheWarmupPolicy::CacheWarmupPolicy_Disable;
+    CacheWarmupPolicyGuard guard(policies);
+    auto source = std::make_shared<Schema>();
+    source->AddField(FieldMeta(FieldName("value"),
+                               FieldId(100),
+                               DataType::INT64,
+                               true,
+                               std::nullopt,
+                               "source_value"));
+    source->set_external_source("s3://test-bucket/data");
+    source->set_external_spec(R"({"format":"parquet"})");
+    auto path = UniqueManifestTestPath("external_budget");
+    StorageV2TempDirGuard cleanup(GetDefaultArrowFileSystem(), path);
+    milvus::test::V3SegmentTestData data(
+        source, 1, 4096, 1, TestLocalPath, path, "source_value");
+    auto schema = std::make_shared<Schema>(*source);
+    schema->AddField(FieldMeta(FieldName("virtual_pk"),
+                               FieldId(101),
+                               DataType::INT64,
+                               false,
+                               std::nullopt));
+    schema->set_primary_field_id(FieldId(101));
+    schema->AddField(
+        FieldName("RowID"), RowFieldID, DataType::INT64, false, std::nullopt);
+    schema->AddField(FieldName("Timestamp"),
+                     TimestampFieldID,
+                     DataType::INT64,
+                     false,
+                     std::nullopt);
+    proto::segcore::SegmentLoadInfo info;
+    info.set_segmentid(506);
+    info.set_storageversion(STORAGE_V3);
+    info.set_num_of_rows(data.TotalRows());
+    info.set_manifest_path(data.ManifestPathJson());
+    info.set_estimated_bytes_per_row(8);
+    ChunkedSegmentSealedImpl segment(
+        schema, nullptr, SegcoreConfig::default_config(), 506);
+    segment.SetLoadInfo(info);
+    auto plan = segment.PrepareLoadPlan(nullptr);
+    CheckBatch(*plan, target, measure);
+}
+
 using ActionCase = void (*)(LoadHandler, bool);
 struct BudgetCase {
     const char* name;
@@ -6692,6 +6764,9 @@ struct BudgetCase {
 };
 
 constexpr BudgetCase cases[]{
+    {"Manifest", PrepareColumnGroups, ManifestBudget},
+    {"External", PrepareExternalColumns, ExternalBudget},
+    {"LocalText", PrepareLocalTextIndexes, ManifestBudget},
     {"LazyIndex", PrepareIndexes, IndexBudget},
     {"LazyText", PrepareTextIndexes, IndexBudget},
     {"TextLobPaths", PrepareTextLobPaths, LobBudget},
