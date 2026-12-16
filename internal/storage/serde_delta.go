@@ -629,7 +629,25 @@ func NewLegacyDeltalogWriter(
 	}, nil
 }
 
+// Flush prior typed deletes before forwarding a JSON batch from the same log.
+func (w *LegacyDeltalogWriter) writeJSON(values *array.String, rows []int) error {
+	if err := w.writer.Flush(); err != nil {
+		return err
+	}
+	return w.jsonWriter.writeJSON(values, rows)
+}
+
 func (w *LegacyDeltalogWriter) Write(rec Record) error {
+	if r, ok := rec.(*simpleArrowRecord); ok && w.jsonWriter != nil {
+		if col, exists := r.field2Col[deleteJSONField]; exists && r.r.Column(col).NullN() == 0 {
+			raw := r.r.Column(col).(*array.String)
+			if err := w.writeJSON(raw, nil); err != nil {
+				return err
+			}
+			w.writtenUncompressed += rec.Column(0).Data().SizeInBytes() + rec.Column(1).Data().SizeInBytes()
+			return nil
+		}
+	}
 	newDeleteLog := func(i int) (*DeleteLog, error) {
 		ts := Timestamp(rec.Column(1).(*array.Int64).Value(i))
 		switch w.pkType {
@@ -788,10 +806,7 @@ func (b *DeleteBatch) WriteSelected(writer RecordWriter, rows []int) error {
 		return nil
 	}
 	if w, ok := writer.(*LegacyDeltalogWriter); ok && w.jsonWriter != nil && b.raw != nil {
-		if err := w.writer.Flush(); err != nil {
-			return err
-		}
-		if err := w.jsonWriter.writeJSON(b.raw, rows); err != nil {
+		if err := w.writeJSON(b.raw, rows); err != nil {
 			return err
 		}
 		w.writtenUncompressed += uint64(len(rows)) * 8
@@ -805,7 +820,7 @@ func (b *DeleteBatch) WriteSelected(writer RecordWriter, rows []int) error {
 		}
 		return nil
 	}
-	record, _, _, err := buildDeleteRecord(b.Pks, b.Tss, rows)
+	record, _, _, err := buildDeleteRecord(b.Pks, b.Tss, rows, nil)
 	if err != nil {
 		return err
 	}

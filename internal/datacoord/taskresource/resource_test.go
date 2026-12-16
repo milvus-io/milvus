@@ -140,15 +140,13 @@ func TestTaskResource_Formulas(t *testing.T) {
 	mixCPU := paramtable.Get().DataCoordCfg.TaskResourceMixCompactionCPU.GetAsInt64()
 	l0CPU := paramtable.Get().DataCoordCfg.TaskResourceL0CompactionCPU.GetAsInt64()
 	statsCPU := paramtable.Get().DataCoordCfg.TaskResourceStatsCPU.GetAsInt64()
-	importCPU := paramtable.Get().DataCoordCfg.TaskResourceImportCPU.GetAsInt64()
 	externalRefreshCPU := paramtable.Get().DataCoordCfg.TaskResourceExternalRefreshCPU.GetAsInt64()
 	minMem := paramtable.Get().DataCoordCfg.TaskResourceMinTaskMemory.GetAsSize()
 
 	assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 2 * testGiB}, Index(testGiB, true))
 	assert.Equal(t, taskcommon.Resource{CPU: scalarIndexCPU, Memory: 2 * testGiB}, Index(testGiB, false))
 	assert.Equal(t, taskcommon.Resource{CPU: statsCPU, Memory: 2 * testGiB}, Stats(testGiB))
-	// Sort and BM25 have the same default multiplier.
-	assert.Equal(t, Stats(testGiB), SortCompaction(testGiB, nil, false))
+	assert.Equal(t, taskcommon.Resource{CPU: 4, Memory: 2 * testGiB}, SortCompaction(testGiB, nil, false))
 	assert.Equal(t, taskcommon.Resource{CPU: l0CPU, Memory: 2 * testGiB}, L0Compaction(testGiB, 0))
 	// Both the deletes and the target filters count toward the basis.
 	assert.Equal(t, taskcommon.Resource{CPU: l0CPU, Memory: 2 * (testGiB + 100*testMiB)}, L0Compaction(testGiB, 100*testMiB))
@@ -163,9 +161,9 @@ func TestTaskResource_Formulas(t *testing.T) {
 	assert.Equal(t, taskcommon.Resource{CPU: mixCPU, Memory: 2 * maxSegment}, MixCompaction(5*testGiB, 0, 0, nil, false))
 	assert.Equal(t, taskcommon.Resource{CPU: mixCPU, Memory: 2 * maxSegment}, MixCompaction(0, 0, 0, nil, false))
 	assert.Equal(t, taskcommon.Resource{CPU: mixCPU, Memory: 4 * testGiB}, MixCompaction(5*testGiB, 0, 2*testGiB, nil, false))
-	assert.Equal(t, taskcommon.Resource{CPU: importCPU, Memory: 2 * 300 * testMiB}, ImportV3(300*testMiB, 0))
-	assert.Equal(t, taskcommon.Resource{CPU: importCPU, Memory: 2 * maxSegment}, ImportV3(5*testGiB, 0))
-	assert.Equal(t, taskcommon.Resource{CPU: importCPU, Memory: 2 * maxSegment}, ImportV3(0, 0))
+	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: 2 * 300 * testMiB}, ImportV3(300*testMiB, 0))
+	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: 2 * maxSegment}, ImportV3(5*testGiB, 0))
+	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: 2 * maxSegment}, ImportV3(0, 0))
 
 	scalar := &schemapb.FieldSchema{DataType: schemapb.DataType_Int64}
 	vector := &schemapb.FieldSchema{DataType: schemapb.DataType_FloatVector}
@@ -178,14 +176,14 @@ func TestTaskResource_Formulas(t *testing.T) {
 	assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 4 * testGiB}, ClusteringCompaction(0, 2*testGiB, vector))
 
 	// Analyze: raw vectors times the factor.
-	assert.Equal(t, taskcommon.Resource{CPU: 4, Memory: 2 * testGiB}, Analyze(testGiB))
+	assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 2 * testGiB}, Analyze(testGiB))
 
 	// Snapshot imports use the V2 factor for row data. Fixed reservations
 	// such as delete budgets are added once, not scaled.
-	assert.Equal(t, taskcommon.Resource{CPU: importCPU, Memory: 3 * 300 * testMiB}, ImportV2(300*testMiB, 0))
-	assert.Equal(t, taskcommon.Resource{CPU: importCPU, Memory: 3*300*testMiB + 128*testMiB}, ImportV2(300*testMiB, 128*testMiB))
+	assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 3 * 300 * testMiB}, ImportV2(300*testMiB, 0))
+	assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 3*300*testMiB + 128*testMiB}, ImportV2(300*testMiB, 128*testMiB))
 	// Parquet metadata uses the footer size before the task minimum.
-	assert.Equal(t, taskcommon.Resource{CPU: importCPU, Memory: 300 * testMiB}, PreImportV3Metadata(150*testMiB))
+	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: 300 * testMiB}, PreImportV3Metadata(150*testMiB))
 
 	// Metadata with no data buffers only needs the task minimum.
 	assert.Equal(t, minMem, PreImportV3Metadata(0).Memory)
@@ -257,7 +255,7 @@ func TestStatsTargetFields(t *testing.T) {
 	noMatch := &schemapb.CollectionSchema{Fields: schema.Fields[:2]}
 	assert.Nil(t, StatsTargetFields(noMatch, indexpb.StatsSubJob_TextIndexJob))
 
-	// statsInputSize: the targeted fields' bytes when known, else the segment.
+	// Use the selected fields when known and the segment otherwise.
 	segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
 		ID: 1, NumOfRows: 1000,
 		Binlogs: []*datapb.FieldBinlog{
@@ -268,11 +266,17 @@ func TestStatsTargetFields(t *testing.T) {
 		},
 		Stats: &datapb.Statistics{InsertBinlogSize: 100000},
 	}}
-	assert.Equal(t, int64(9000), StatsInputSize(segment, schema, indexpb.StatsSubJob_TextIndexJob))
-	assert.Equal(t, int64(10000), StatsInputSize(segment, schema, indexpb.StatsSubJob_JsonKeyIndexJob))
-	assert.Equal(t, int64(100000), StatsInputSize(segment, schema, indexpb.StatsSubJob_Sort))
-	assert.Equal(t, int64(100000), StatsInputSize(segment, nil, indexpb.StatsSubJob_TextIndexJob))
-	assert.Equal(t, int64(100000), StatsInputSize(segment, noMatch, indexpb.StatsSubJob_TextIndexJob))
+	check := func(schema *schemapb.CollectionSchema, job indexpb.StatsSubJob, want int64) {
+		t.Helper()
+		input, readBasis := StatsInputSizes(segment, schema, job)
+		assert.Equal(t, want, input)
+		assert.Equal(t, want, readBasis)
+	}
+	check(schema, indexpb.StatsSubJob_TextIndexJob, 9000)
+	check(schema, indexpb.StatsSubJob_JsonKeyIndexJob, 10000)
+	check(schema, indexpb.StatsSubJob_Sort, 100000)
+	check(nil, indexpb.StatsSubJob_TextIndexJob, 100000)
+	check(noMatch, indexpb.StatsSubJob_TextIndexJob, 100000)
 }
 
 func TestTaskResource_ConfigOverride(t *testing.T) {
@@ -285,6 +289,51 @@ func TestTaskResource_ConfigOverride(t *testing.T) {
 
 	assert.Equal(t, taskcommon.Resource{CPU: 4, Memory: 3 * testGiB}, Index(testGiB, true))
 	assert.Equal(t, 2*ClampMemory(0), Index(1, false).Memory)
+}
+
+func TestDictionaryBuildMemory(t *testing.T) {
+	paramtable.Init()
+	cfg := &paramtable.Get().DataCoordCfg
+	old := cfg.TaskResourceJSONKeyStatsMemoryFactor.SwapTempValue("3")
+	t.Cleanup(func() { cfg.TaskResourceJSONKeyStatsMemoryFactor.SwapTempValue(old) })
+
+	for _, size := range []int64{0, 128 * testMiB, 512 * testMiB, 768 * testMiB} {
+		basis := max(size, 512*testMiB)
+		assert.Equal(t, 2*basis, DictionaryBuild(indexpb.StatsSubJob_TextIndexJob, size).Memory)
+		assert.Equal(t, 3*basis, DictionaryBuild(indexpb.StatsSubJob_JsonKeyIndexJob, size).Memory)
+	}
+	assert.EqualValues(t, math.MaxInt64, DictionaryBuild(indexpb.StatsSubJob_TextIndexJob, math.MaxInt64).Memory)
+}
+
+func TestTaskCPURequestsAreIndependent(t *testing.T) {
+	paramtable.Init()
+	cfg := &paramtable.Get().DataCoordCfg
+	for item, value := range map[*paramtable.ParamItem]string{
+		&cfg.TaskResourceStatsCPU:               "2",
+		&cfg.TaskResourceTextStatsCPU:           "3",
+		&cfg.TaskResourceJSONKeyStatsCPU:        "4",
+		&cfg.TaskResourceSortCPU:                "5",
+		&cfg.TaskResourcePreImportV2CPU:         "6",
+		&cfg.TaskResourceImportV2CPU:            "7",
+		&cfg.TaskResourcePreImportV3CPU:         "8",
+		&cfg.TaskResourcePreImportV3MetadataCPU: "9",
+		&cfg.TaskResourceReshardCPU:             "10",
+		&cfg.TaskResourceImportV3CPU:            "11",
+	} {
+		old := item.SwapTempValue(value)
+		t.Cleanup(func() { item.SwapTempValue(old) })
+	}
+
+	assert.EqualValues(t, 2, Stats(testGiB).CPU)
+	assert.EqualValues(t, 3, DictionaryBuild(indexpb.StatsSubJob_TextIndexJob, testGiB).CPU)
+	assert.EqualValues(t, 4, DictionaryBuild(indexpb.StatsSubJob_JsonKeyIndexJob, testGiB).CPU)
+	assert.EqualValues(t, 5, SortCompaction(testGiB, nil, false).CPU)
+	assert.EqualValues(t, 6, PreImportV2(testGiB, 0).CPU)
+	assert.EqualValues(t, 7, ImportV2(testGiB, 0).CPU)
+	assert.EqualValues(t, 8, PreImportV3Scan(testGiB).CPU)
+	assert.EqualValues(t, 9, PreImportV3Metadata(0).CPU)
+	assert.EqualValues(t, 10, Reshard(testGiB, testGiB).CPU)
+	assert.EqualValues(t, 11, ImportV3(testGiB, testGiB).CPU)
 }
 
 func TestImportMemoryFactorsAreIndependent(t *testing.T) {
@@ -683,39 +732,41 @@ func TestStatsInputSizeUnknownTextSharedGroup(t *testing.T) {
 		}}
 		// TEXT bypasses the encoded cap; the two VARCHAR fields still share
 		// one group charge, even when binlogs and persistent stats both exist.
-		assert.EqualValues(t, 655_424, StatsInputSize(segment, schema, indexpb.StatsSubJob_TextIndexJob))
-		assert.EqualValues(t, 655_424, StatsReadBasis(segment, schema, indexpb.StatsSubJob_TextIndexJob))
+		input, readBasis := StatsInputSizes(segment, schema, indexpb.StatsSubJob_TextIndexJob)
+		assert.EqualValues(t, 655_424, input)
+		assert.EqualValues(t, 64, readBasis)
 		segment.NumOfRows = math.MaxInt64
 		// All selected TEXT fields are charged before group caps, saturating
 		// rather than wrapping the aggregate back to a small budget.
 		schema.Fields = schema.Fields[:1]
-		assert.EqualValues(t, math.MaxInt64, StatsInputSize(segment, schema, indexpb.StatsSubJob_TextIndexJob))
-		assert.EqualValues(t, 256*testMiB, StatsReadBasis(segment, schema, indexpb.StatsSubJob_TextIndexJob))
+		input, readBasis = StatsInputSizes(segment, schema, indexpb.StatsSubJob_TextIndexJob)
+		assert.EqualValues(t, math.MaxInt64, input)
+		assert.EqualValues(t, 64, readBasis)
 	}
 }
 
 func TestStatsInputSizeLogicalSizes(t *testing.T) {
 	paramtable.Init()
 	for _, tc := range []struct {
-		name   string
-		fields map[int64]*datapb.FieldLogicalSize
-		want   int64
+		name           string
+		fields         map[int64]*datapb.FieldLogicalSize
+		want, wantRead int64
 	}{
 		// Round the selected fields' validity bits after aggregation: six bits
 		// need one byte. Neither the group nor segment size caps known payloads.
 		{"known fields exceed reference group", map[int64]*datapb.FieldLogicalSize{
 			102: {PayloadBytes: 1000, ValidityBits: 3}, 103: {PayloadBytes: 2000, ValidityBits: 3},
-		}, 3001},
+		}, 3001, 3001},
 		{"known and unmeasured fields share a group", map[int64]*datapb.FieldLogicalSize{
 			102: {PayloadBytes: 1000, ValidityBits: 3},
-		}, 1001 + 3*64*1024},
+		}, 1001 + 3*64*1024, 1001 + 64},
 		{"known nulls", map[int64]*datapb.FieldLogicalSize{
 			102: {ValidityBits: 3}, 103: {ValidityBits: 3},
-		}, 1},
-		{"unmeasured TEXT fields charged independently", nil, 2 * 3 * 64 * 1024},
+		}, 1, 1},
+		{"unmeasured TEXT fields charged independently", nil, 2 * 3 * 64 * 1024, 64},
 		{"unsigned payload and unmeasured field saturate the resource budget", map[int64]*datapb.FieldLogicalSize{
 			102: {PayloadBytes: math.MaxUint64, ValidityBits: 3},
-		}, math.MaxInt64},
+		}, math.MaxInt64, math.MaxInt64},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			manifest := packed.MarshalManifestPath("files/insert_log/1/2/3", 1)
@@ -741,8 +792,9 @@ func TestStatsInputSizeLogicalSizes(t *testing.T) {
 					},
 				})
 			}
-			size := StatsInputSize(segment, schema, indexpb.StatsSubJob_TextIndexJob)
+			size, readBasis := StatsInputSizes(segment, schema, indexpb.StatsSubJob_TextIndexJob)
 			assert.Equal(t, tc.want, size)
+			assert.Equal(t, tc.wantRead, readBasis)
 			if tc.want == math.MaxInt64 {
 				assert.EqualValues(t, math.MaxInt64, Stats(size).Memory)
 			}
@@ -878,7 +930,13 @@ func TestStatsInputSizeDeduplicatesColumnGroups(t *testing.T) {
 			{FieldID: 1, ChildFields: []int64{102}, Binlogs: []*datapb.Binlog{{MemorySize: 2000}}},
 		},
 	}}
-	assert.EqualValues(t, 3000, StatsInputSize(segment, schema, indexpb.StatsSubJob_TextIndexJob))
+	check := func(want int64) {
+		t.Helper()
+		input, readBasis := StatsInputSizes(segment, schema, indexpb.StatsSubJob_TextIndexJob)
+		assert.Equal(t, want, input)
+		assert.Equal(t, want, readBasis)
+	}
+	check(3000)
 	// Catalog-reloaded V3 segments have only persistent group statistics.
 	segment.StorageVersion = storage.StorageV3
 	segment.ManifestPath = "manifest"
@@ -887,9 +945,9 @@ func TestStatsInputSizeDeduplicatesColumnGroups(t *testing.T) {
 		{GroupId: 0, FieldIds: []int64{100, 101}, MemorySize: 1000},
 		{GroupId: 102, MemorySize: 2000},
 	}}}
-	assert.EqualValues(t, 3000, StatsInputSize(segment, schema, indexpb.StatsSubJob_TextIndexJob))
+	check(3000)
 	// Unknown group sizes leave field-level estimation in charge.
 	segment.Stats.LoadResource.ColumnGroups[0].MemorySize = 0
 	segment.Stats.InsertBinlogSize = 5000
-	assert.EqualValues(t, 12000, StatsInputSize(segment, schema, indexpb.StatsSubJob_TextIndexJob))
+	check(12000)
 }

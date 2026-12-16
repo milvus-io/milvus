@@ -25,6 +25,7 @@ import (
 
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
+	"github.com/apache/arrow/go/v17/arrow/memory"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -357,4 +358,63 @@ func TestLegacyDeltalogWriter_PathUsedInUploader(t *testing.T) {
 	// Verify the uploader received the correct path (not empty)
 	assert.Equal(t, testPath, uploadedPath, "uploader should receive the configured path")
 	assert.NotEmpty(t, uploadedData, "uploader should receive non-empty data")
+}
+
+func TestJSONDeltalogReplay(t *testing.T) {
+	paramtable.Init()
+	path := &paramtable.Get().LocalStorageCfg.Path
+	old := path.SwapTempValue(t.TempDir())
+	defer path.SwapTempValue(old)
+
+	// The spaces distinguish the original bytes from re-encoded JSON.
+	const value = "{ \"pk\": 2, \"ts\": 42, \"pkType\": 5 }"
+	builder := array.NewStringBuilder(memory.DefaultAllocator)
+	defer builder.Release()
+	builder.Append(value)
+	raw := builder.NewStringArray()
+	spill := &OutputSpill{Share: 64}
+	defer spill.Close()
+	var buffer OutputBuffer
+	for i, values := range []*array.String{nil, raw} {
+		batch := DeleteBatch{Pks: []PrimaryKey{NewInt64PrimaryKey(int64(i + 1))}, Tss: []Timestamp{uint64(i + 41)}, raw: values}
+		require.NoError(t, buffer.Append(spill, 24, func() (Record, error) {
+			return batch.SelectRecord([]int{0}, true)
+		}, nil))
+	}
+	raw.Release()
+	require.NoError(t, buffer.Flush(spill, nil))
+	dst := newDeltalogStreamWriter(1, 2, 4)
+	writer, err := newDeltalogSerializeWriter(dst, 256)
+	require.NoError(t, err)
+	legacy := &LegacyDeltalogWriter{writer: writer, jsonWriter: dst, pkType: schemapb.DataType_Int64}
+	err = spill.ReplayWriters(t.Context(), 1, func(r *OutputReplay) error {
+		return r.ForEach(&buffer, func(input OutputBatch) error {
+			from, to, err := input.WriteDeletes(legacy)
+			require.EqualValues(t, 41, from)
+			require.EqualValues(t, 42, to)
+			return err
+		})
+	})
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+	blob, err := dst.Finalize()
+	require.NoError(t, err)
+	reader, err := newDeltalogOneFieldReader([]*Blob{blob})
+	require.NoError(t, err)
+	defer reader.Close()
+	var got []string
+	for {
+		rec, err := reader.rr.Next()
+		if err == io.EOF {
+			break
+		}
+		require.NoError(t, err)
+		values := rec.(*compositeRecord).recs[0].(*array.String)
+		for i := range values.Len() {
+			got = append(got, strings.Clone(values.Value(i)))
+		}
+	}
+	require.Len(t, got, 2)
+	require.Contains(t, got[0], "\"pk\":1")
+	require.Equal(t, value, got[1])
 }

@@ -58,9 +58,11 @@ func TestOrdinaryImportSharedBuffer(t *testing.T) {
 	req.PartitionIDs = []int64{1}
 	require.EqualValues(t, 4<<20, task.GetBufferSize())
 	req.ReadBasisBytes = 16 << 20
-	require.EqualValues(t, 1<<20, task.GetBufferSize())
+	require.EqualValues(t, 4<<20, task.GetBufferSize())
 	task.resource.Memory = 0
-	require.EqualValues(t, 1<<20, task.GetBufferSize())
+	require.EqualValues(t, 4<<20, task.GetBufferSize())
+	req.ReadBasisBytes = 128 << 20
+	require.EqualValues(t, 8<<20, task.GetBufferSize())
 }
 
 func TestPreImportScanBuffer(t *testing.T) {
@@ -72,8 +74,8 @@ func TestPreImportScanBuffer(t *testing.T) {
 	require.EqualValues(t, 128<<20, (&PreImportTask{req: req, resource: resource}).GetBufferSize())
 	require.EqualValues(t, 128<<20, (&L0PreImportTask{req: req, resource: resource}).GetBufferSize())
 	req.ReadBasisBytes = 16 << 20
-	require.EqualValues(t, 2<<20, (&PreImportTask{req: req, resource: resource}).GetBufferSize())
-	require.EqualValues(t, 2<<20, (&L0PreImportTask{req: req}).GetBufferSize())
+	require.EqualValues(t, 8<<20, (&PreImportTask{req: req, resource: resource}).GetBufferSize())
+	require.EqualValues(t, 8<<20, (&L0PreImportTask{req: req}).GetBufferSize())
 }
 
 func TestSnapshotDefaultDeleteBudgetAdmission(t *testing.T) {

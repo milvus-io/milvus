@@ -1106,8 +1106,8 @@ dataCoord:
     scalarIndexMemoryFactor: 2 # Scalar index field size memory multiplier for task admission.
     fmIndexMemoryFactor: 1 # FM index modeled peak memory multiplier for task admission.
     statsMemoryFactor: 2 # BM25 statistics input memory multiplier for task admission.
-    textStatsMemoryFactor: 1 # Standalone text statistics reservation (512 MiB minimum) memory multiplier for task admission.
-    jsonKeyStatsMemoryFactor: 1 # Standalone JSON key statistics reservation (512 MiB minimum) memory multiplier for task admission.
+    textStatsMemoryFactor: 2 # Standalone text statistics input (512 MiB minimum before scaling) memory multiplier for task admission.
+    jsonKeyStatsMemoryFactor: 2 # Standalone JSON key statistics input (512 MiB minimum before scaling) memory multiplier for task admission.
     sortMemoryFactor: 2 # Whole-segment sorting, including inline dictionaries memory multiplier for task admission.
     mergeSortMemoryFactor: 2 # Sorted merge memory multiplier for task admission.
     mergeSplitMemoryFactor: 2 # Merge split memory multiplier for task admission.
@@ -1363,6 +1363,7 @@ common:
     dataNodeReaderThreadPoolCoefficient: 4 # Reader threads per CPU on a dedicated DataNode when common.storage.readerThreadPoolSize is -1. Capped at 1024 threads. Requires restart.
     readBatchCount: 4 # Divisor of the task read basis for each round, shared across concurrent readers.
     writeBufferCoefficient: 4 # Divide the task's base memory budget by this positive integer and the number of output buffers. The default of 4 assigns a quarter to writes.
+    writerMemorySizeInMB: 32 # Estimated memory per open writer in MiB. Smaller output buffers and sorted outputs use local staging before parallel upload.
     manifestTransactionRetryLimit: 10 # Maximum number of retry attempts for V3 storage manifest transaction commits on optimistic concurrency conflicts
     stv2:
       splitSystemColumn:

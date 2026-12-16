@@ -418,8 +418,10 @@ KmeansClustering::Run(const milvus::proto::clustering::AnalyzeInfo& config) {
     }
 
     const auto train_size_final = train_num * row_bytes;
+    const auto read_basis =
+        std::max(train_size_final, config.min_task_memory());
     read_batch_bytes_ = std::max<int64_t>(
-        1, train_size_final / std::max<int64_t>(1, config.read_batch_count()));
+        1, read_basis / std::max<int64_t>(1, config.read_batch_count()));
     knowhere::TimeRecorder rc(msg_header_ + "kmeans clustering",
                               2 /* log level: info */);
     LOG_INFO(msg_header_ + "pull and sample {}GB data out of {}GB data",

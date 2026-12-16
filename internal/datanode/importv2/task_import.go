@@ -261,7 +261,7 @@ func (t *ImportTask) Execute() []*conc.Future[any] {
 }
 
 func (t *ImportTask) newOutputs() *importOutputs {
-	return newImportOutputs(t.ctx, t.req, taskcost.NewBudget(t.bufferBasis()), t.syncMgr, t.cm, t.insertTask)
+	return newImportOutputs(t.ctx, t.req, taskcost.NewBudget(t.bufferBasis()), t.syncMgr, t.cm, t.importCipher, t.insertTask)
 }
 
 func (t *ImportTask) importFile(reader importutilv2.Reader, cur *importid.FileIDRange, outputs *importOutputs) error {

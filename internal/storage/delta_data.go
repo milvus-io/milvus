@@ -324,10 +324,10 @@ func DeleteBatchSize(pks []PrimaryKey, selected []int, limit int64) (rows int, b
 
 // BuildDeleteRecord builds an Arrow Record from primary keys and timestamps
 func BuildDeleteRecord(pks []PrimaryKey, tss []Timestamp) (r Record, tsFrom uint64, tsTo uint64, err error) {
-	return buildDeleteRecord(pks, tss, nil)
+	return buildDeleteRecord(pks, tss, nil, nil)
 }
 
-func buildDeleteRecord(pks []PrimaryKey, tss []Timestamp, rows []int) (r Record, tsFrom uint64, tsTo uint64, err error) {
+func buildDeleteRecord(pks []PrimaryKey, tss []Timestamp, rows []int, raw *array.String) (r Record, tsFrom uint64, tsTo uint64, err error) {
 	n := len(pks)
 	if rows != nil {
 		n = len(rows)
@@ -397,27 +397,40 @@ func buildDeleteRecord(pks []PrimaryKey, tss []Timestamp, rows []int) (r Record,
 		{Name: "pk", Type: pkArrowType, Nullable: false},
 		{Name: "ts", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
 	}
-	schema := arrow.NewSchema(fields, nil)
-
-	// Create record
 	columns := []arrow.Array{pkArray, tsArray}
-	record := array.NewRecord(schema, columns, int64(n))
+	field2Col := map[FieldID]int{0: 0, 1: 1}
+	if raw != nil {
+		fields = append(fields, arrow.Field{Name: "json", Type: raw.DataType(), Nullable: true})
+		field2Col[deleteJSONField] = len(columns)
+		columns = append(columns, raw)
+	}
+	record := array.NewRecord(arrow.NewSchema(fields, nil), columns, int64(n))
 	pkArray.Release()
 	tsArray.Release()
-
-	// Create field to column mapping
-	field2Col := map[FieldID]int{
-		0: 0, // pk column
-		1: 1, // ts column
-	}
 
 	return NewSimpleArrowRecord(record, field2Col), tsFrom, tsTo, nil
 }
 
-// SelectRecord copies only the matches. The source can be reused as soon
-// as the scanner advances, including when one PK matched several segments.
-func (b *DeleteBatch) SelectRecord(rows []int) (Record, error) {
-	record, _, _, err := buildDeleteRecord(b.Pks, b.Tss, rows)
+// Private to the local IPC file. Only pk and ts are part of the packed schema.
+const deleteJSONField FieldID = -1
+
+// SelectRecord owns the matches after the scan advances. All staged deletes
+// share one IPC schema, including mixed packed and legacy targets. Only
+// legacy destinations need a copy of the original JSON for replay.
+func (b *DeleteBatch) SelectRecord(rows []int, legacy bool) (Record, error) {
+	builder := array.NewStringBuilder(mallocator.NewMallocator())
+	defer builder.Release()
+	builder.Reserve(len(rows))
+	if legacy && b.raw != nil {
+		for _, row := range rows {
+			builder.Append(b.raw.Value(row))
+		}
+	} else {
+		builder.AppendNulls(len(rows))
+	}
+	raw := builder.NewStringArray()
+	defer raw.Release()
+	record, _, _, err := buildDeleteRecord(b.Pks, b.Tss, rows, raw)
 	return record, err
 }
 

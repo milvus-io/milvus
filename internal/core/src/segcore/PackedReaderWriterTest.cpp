@@ -42,6 +42,7 @@
 #include "milvus-storage/common/constants.h"
 #include "milvus-storage/common/extend_status.h"
 #include "milvus-storage/reader.h"
+#include "parquet/exception.h"
 #include "segcore/column_groups_c.h"
 #include "segcore/packed_reader_c.h"
 #include "segcore/packed_writer_c.h"
@@ -244,7 +245,8 @@ CheckStatus(CStatus status) {
 arrow::Result<int64_t>
 ReadImportFFIFile(const std::string& path,
                   const std::shared_ptr<arrow::Schema>& schema,
-                  CPluginContext* source) {
+                  CPluginContext* source,
+                  int* open_error = nullptr) {
     const char* cols[] = {"int64"};
     char fmt[] = "parquet", col[] = "int64";
     char *paths[] = {const_cast<char*>(path.c_str())}, *needed[] = {col};
@@ -284,10 +286,11 @@ ReadImportFFIFile(const std::string& path,
     if (status.error_code == 0) {
         status = GetFFIReaderStream(reader, &stream);
     }
+    if (open_error) {
+        *open_error = status.error_code;
+    }
     if (status.error_code != 0) {
-        auto error = milvus_storage::MakeSegcoreStatus(
-            static_cast<milvus::ErrorCode>(status.error_code),
-            status.error_msg);
+        auto error = arrow::Status::Invalid(status.error_msg);
         free(const_cast<char*>(status.error_msg));
         return error;
     }
@@ -385,10 +388,11 @@ TEST_F(CPackedImportTest, ImportWriterAndReadersUseTaskKeysets) {
         VerifyPackedFileReadable(path, written_schema, &reader_context, 3));
 
     CPluginContext wrong_zone{29, 45, "b3RoZXI="};
-    auto other_rows = ReadImportFFIFile(path, written_schema, &wrong_zone);
+    int open_error = 0;
+    auto other_rows =
+        ReadImportFFIFile(path, written_schema, &wrong_zone, &open_error);
     ASSERT_FALSE(other_rows.ok());
-    EXPECT_EQ(milvus_storage::ToSegcoreErrorCode(other_rows.status()),
-              milvus::InvalidParameter);
+    EXPECT_EQ(open_error, milvus::InvalidParameter);
     EXPECT_THAT(other_rows.status().ToString(),
                 testing::HasSubstr("file encryption zone 17 does not match "
                                    "bound keyset zone 29"));
@@ -482,7 +486,7 @@ TEST(CPackedTest, PackedReaderEagerPrebuffer) {
     }
 }
 
-TEST_F(CPackedImportTest, AsyncEncryptedOpenReportsPluginFailure) {
+TEST_F(CPackedImportTest, EncryptedOpenReportsPluginFailure) {
     auto cipher = std::make_shared<testing::StrictMock<ImportCipher>>();
     milvus::storage::PluginLoader::GetInstance().registerPluginForTest(cipher);
     auto dek = std::make_shared<ParquetFileKey>();
@@ -491,7 +495,7 @@ TEST_F(CPackedImportTest, AsyncEncryptedOpenReportsPluginFailure) {
     EXPECT_CALL(*cipher, GetEncryptorForKeyset(17, 23, "dGFyZ2V0"))
         .WillOnce(
             testing::Return(ImportCipher::EncryptorResult{dek, "target-edek"}));
-    auto path = TestLocalPath + "async_key_failure";
+    auto path = TestLocalPath + "key_failure";
     std::shared_ptr<arrow::Schema> written_schema;
     ASSERT_NO_FATAL_FAILURE(
         WriteInt64File(path, 3, &written_schema, &writer_context));
@@ -499,10 +503,11 @@ TEST_F(CPackedImportTest, AsyncEncryptedOpenReportsPluginFailure) {
                 GetDecryptorForKeyset(17, 23, "c291cmNl", "target-edek"))
         .Times(testing::AtLeast(1))
         .WillRepeatedly(testing::Throw(std::runtime_error("KMS failure")));
-    auto result = ReadImportFFIFile(path, written_schema, &reader_context);
+    int open_error = 0;
+    auto result =
+        ReadImportFFIFile(path, written_schema, &reader_context, &open_error);
     ASSERT_FALSE(result.ok());
-    EXPECT_EQ(milvus_storage::ToSegcoreErrorCode(result.status()),
-              milvus::StorageError);
+    EXPECT_EQ(open_error, milvus::StorageError);
     EXPECT_THAT(result.status().ToString(),
                 testing::Not(testing::HasSubstr("KMS failure")));
 }
@@ -599,7 +604,7 @@ TEST_F(CPackedImportTest, ReportsReaderKeysetErrors) {
                          ->key_retriever();
     auto meta = milvus::storage::EncodeKeyMetadata(17, 23, "wrapped");
     for (auto code : {milvus::StorageError,
-                      milvus::Unsupported,
+                      milvus::StorageError,
                       milvus::StorageTransientError,
                       milvus::StorageTransientError,
                       milvus::MemAllocateFailed}) {
@@ -624,9 +629,17 @@ TEST_F(CPackedImportTest, WriterPreservesPluginErrorCodeWithoutKeyMaterial) {
         .WillOnce(testing::Throw(std::runtime_error("private detail")))
         .WillOnce(testing::Throw(milvus::SegcoreError(
             milvus::StorageTransientError, "private detail")))
+        .WillOnce(testing::Throw(
+            milvus::SegcoreError(milvus::Unsupported, "private detail")))
+        .WillOnce(testing::Throw(
+            ::parquet::ParquetStatusException(milvus_storage::MakeExtendError(
+                milvus_storage::ExtendStatusCode::PackedInvalidArgs,
+                "private detail"))))
         .WillOnce(testing::Throw(std::bad_alloc()));
     for (auto code : {milvus::StorageError,
                       milvus::StorageTransientError,
+                      milvus::Unsupported,
+                      milvus::InvalidParameter,
                       milvus::MemAllocateFailed}) {
         try {
             milvus::storage::GetWriterEncryptionParams(&target);

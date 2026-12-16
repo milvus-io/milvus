@@ -247,7 +247,7 @@ func (out *l0Output) finish() error {
 	return nil
 }
 
-func (target *l0Target) seal() error {
+func (target *l0Target) sealOutput() error {
 	out := target.out
 	if err := target.commits.Seal(func() (struct{}, error) {
 		return struct{}{}, out.finish()
@@ -267,9 +267,7 @@ func (t *LevelZeroCompactionTask) discardOutputs(ctx context.Context, outputs []
 		target := &outputs[i]
 		_, _ = target.commits.Wait()
 		target.buffer.Release()
-		if target.out != nil {
-			_ = target.out.writer.Close()
-		}
+		target.discardWriter()
 		if target.input.GetManifest() == "" {
 			continue
 		}
@@ -306,13 +304,13 @@ func (t *LevelZeroCompactionTask) splitAndWrite(
 	if err != nil {
 		return nil, err
 	}
-	spill := storage.OutputSpill{Share: budget.WriteBufferBytes(len(segmentBfs)), ReplayBatch: budget.ReadBatchBytes(1)}
+	plan := budget.Writers(len(segmentBfs), false)
+	encrypted := t.pluginContext != nil || encryptedCompaction(t.plan)
+	spill := storage.OutputSpill{Share: plan.Share, Encrypted: encrypted}
 	defer spill.Close()
 	outputs := make([]l0Target, len(targets))
-	buffers := make([]*storage.OutputBuffer, len(outputs))
 	for i, target := range targets {
 		outputs[i].input = target
-		buffers[i] = &outputs[i].buffer
 	}
 	completed := false
 	defer func() {
@@ -347,13 +345,10 @@ func (t *LevelZeroCompactionTask) splitAndWrite(
 					SegmentID: id, Channel: t.plan.GetChannel(), Deltalogs: []*datapb.FieldBinlog{{}},
 				}
 			}
-			// Packed deltalogs already span batches. Keep the streaming
-			// path (including raw JSON forwarding) whenever replay cannot
-			// combine more rows than a direct write.
-			if target.input.GetManifest() == "" && spill.CanCombine() {
-				err = t.bufferDeletes(ctx, target, pkField.GetDataType(), batch, rows, &spill)
+			if plan.Stage {
+				err = target.bufferDeletes(ctx, batch, rows, &spill)
 			} else {
-				err = t.writeDeletes(ctx, target, pkField.GetDataType(), batch, rows, spill.Share)
+				err = t.writeDirectDeletes(ctx, target, pkField.GetDataType(), batch, rows, plan.Share)
 			}
 			if err != nil {
 				return err
@@ -367,28 +362,44 @@ func (t *LevelZeroCompactionTask) splitAndWrite(
 	results := make([]*datapb.CompactionSegment, 0, len(targets))
 	for i := range outputs {
 		target := &outputs[i]
-		if err := target.buffer.Flush(&spill, t.deleteSender(ctx, target, pkField.GetDataType(), spill.Share)); err != nil {
+		if target.result == nil {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if target.out != nil {
-			if err := target.seal(); err != nil {
-				return nil, err
-			}
+		if plan.Stage {
+			err = target.buffer.Flush(&spill, nil)
+		} else if target.out != nil {
+			err = target.sealOutput()
 		}
-		if target.result != nil {
-			results = append(results, target.result)
+		if err != nil {
+			return nil, err
 		}
+		results = append(results, target.result)
 	}
 	for i := range outputs {
 		if _, err := outputs[i].commits.Wait(); err != nil {
 			return nil, err
 		}
 	}
-	replayBuffer := budget.WriteBufferBytes(1)
-	_, err = storage.ReplayOutputs(ctx, &spill, buffers,
-		func(commits *storage.OutputCommits[struct{}], i int, input storage.OutputBatch) error {
-			return t.submitDeletes(ctx, &outputs[i], pkField.GetDataType(), input, replayBuffer, commits)
-		})
+	err = spill.ReplayWriters(ctx, plan.ReplayConcurrency(0), func(replay *storage.OutputReplay) error {
+		for i := range outputs {
+			target := &outputs[i]
+			if target.result == nil {
+				continue
+			}
+			if err := replay.Submit(func(ctx context.Context) error {
+				defer target.discardWriter()
+				return replay.ForEach(&target.buffer, func(input storage.OutputBatch) error {
+					return t.writeDeleteBatch(ctx, target, pkField.GetDataType(), input, plan.Share)
+				})
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -399,18 +410,17 @@ func (t *LevelZeroCompactionTask) splitAndWrite(
 	return results, nil
 }
 
-func (t *LevelZeroCompactionTask) bufferDeletes(ctx context.Context, target *l0Target, pkType schemapb.DataType,
-	batch *storage.DeleteBatch, rows []int, spill *storage.OutputSpill,
+func (target *l0Target) bufferDeletes(ctx context.Context, batch *storage.DeleteBatch, rows []int,
+	spill *storage.OutputSpill,
 ) error {
-	send := t.deleteSender(ctx, target, pkType, spill.Share)
 	for len(rows) > 0 {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		n, size := storage.DeleteBatchSize(batch.Pks, rows, spill.Share-target.buffer.LogicalBytes)
 		if err := target.buffer.Append(spill, size, func() (storage.Record, error) {
-			return batch.SelectRecord(rows[:n])
-		}, send); err != nil {
+			return batch.SelectRecord(rows[:n], target.input.GetManifest() == "")
+		}, nil); err != nil {
 			return err
 		}
 		rows = rows[n:]
@@ -418,60 +428,62 @@ func (t *LevelZeroCompactionTask) bufferDeletes(ctx context.Context, target *l0T
 	return nil
 }
 
-func (t *LevelZeroCompactionTask) deleteSender(ctx context.Context, target *l0Target, pkType schemapb.DataType,
-	share int64,
-) func(storage.OutputBatch) error {
-	return func(input storage.OutputBatch) error {
-		return t.submitDeletes(ctx, target, pkType, input, share, &target.commits)
+func (target *l0Target) discardWriter() {
+	if target.out != nil {
+		_ = target.out.writer.Close()
+		target.out = nil
 	}
 }
 
-func (t *LevelZeroCompactionTask) submitDeletes(ctx context.Context, target *l0Target, pkType schemapb.DataType,
-	input storage.OutputBatch, bufferSize int64, commits *storage.OutputCommits[struct{}],
+func (t *LevelZeroCompactionTask) writeDeleteBatch(ctx context.Context, target *l0Target, pkType schemapb.DataType,
+	input storage.OutputBatch, bufferSize int64,
 ) error {
-	return commits.Seal(func() (struct{}, error) {
-		defer input.Release()
-		if err := ctx.Err(); err != nil {
-			return struct{}{}, err
-		}
-		out, err := t.openOutput(ctx, target.input, pkType, bufferSize)
-		if err != nil {
-			return struct{}{}, err
-		}
-		out.log.TimestampFrom, out.log.TimestampTo, err = input.WriteDeletes(out.writer)
-		if err != nil {
-			_ = out.writer.Close()
-			return struct{}{}, err
-		}
-		out.log.EntriesNum = input.Rows
-		if err := out.finish(); err != nil {
-			return struct{}{}, err
-		}
-		field := target.result.Deltalogs[0]
-		field.Binlogs = append(field.Binlogs, out.log)
-		target.result.NumOfRows += input.Rows
-		return struct{}{}, nil
-	})
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := t.ensureOutput(ctx, target, pkType, bufferSize); err != nil {
+		return err
+	}
+	out := target.out
+	from, to, err := input.WriteDeletes(out.writer)
+	if err != nil {
+		return err
+	}
+	out.log.TimestampFrom = min(out.log.TimestampFrom, from)
+	out.log.TimestampTo = max(out.log.TimestampTo, to)
+	out.log.EntriesNum += input.Rows
+	target.result.NumOfRows += input.Rows
+	if target.input.GetManifest() != "" && input.More {
+		return nil
+	}
+	target.out = nil
+	return out.finish()
 }
 
-// V1 materializes a whole log on Close. Packed writers can span batches.
-// A reader boundary alone never creates a new log.
-func (t *LevelZeroCompactionTask) writeDeletes(ctx context.Context, target *l0Target, pkType schemapb.DataType,
+func (t *LevelZeroCompactionTask) ensureOutput(ctx context.Context, target *l0Target, pkType schemapb.DataType, share int64) error {
+	if target.out != nil {
+		return nil
+	}
+	out, err := t.openOutput(ctx, target.input, pkType, share)
+	if err != nil {
+		return err
+	}
+	target.out = out
+	// Track the path before the first write so rollback also covers partial files.
+	field := target.result.Deltalogs[0]
+	field.Binlogs = append(field.Binlogs, out.log)
+	return nil
+}
+
+func (t *LevelZeroCompactionTask) writeDirectDeletes(ctx context.Context, target *l0Target, pkType schemapb.DataType,
 	batch *storage.DeleteBatch, rows []int, share int64,
 ) error {
 	for len(rows) > 0 {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if target.out == nil {
-			out, err := t.openOutput(ctx, target.input, pkType, share)
-			if err != nil {
-				return err
-			}
-			target.out = out
-			// Track the path before the first write so rollback also covers partial files.
-			field := target.result.Deltalogs[0]
-			field.Binlogs = append(field.Binlogs, out.log)
+		if err := t.ensureOutput(ctx, target, pkType, share); err != nil {
+			return err
 		}
 		log := target.out.log
 		n := 0
@@ -494,7 +506,7 @@ func (t *LevelZeroCompactionTask) writeDeletes(ctx context.Context, target *l0Ta
 		}
 		if len(rows) > 0 || target.written >= share {
 			if target.input.GetManifest() == "" {
-				if err := target.seal(); err != nil {
+				if err := target.sealOutput(); err != nil {
 					return err
 				}
 			}

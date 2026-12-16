@@ -22,12 +22,11 @@ import (
 	"io"
 	"testing"
 
-	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
-	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -56,29 +55,22 @@ func TestSourceReadErrClassifiesTruncation(t *testing.T) {
 	})
 }
 
-func TestReshardSourceEOFRetriesFragmentFailure(t *testing.T) {
-	reader := importutilv2.NewMockReader(t)
-	open := mockey.Mock(newReshardSourceReader).Return(reader, nil).Build()
-	defer open.UnPatch()
-	injected := merr.Wrapf(packed.ErrLoonTransient, "fragment write failed at source EOF")
-	write := mockey.Mock(writeFragment).Return(nil, injected).Build()
-	defer write.UnPatch()
-
+func TestReshardRetriesFragmentFailureAfterEOF(t *testing.T) {
+	initReshardPipelineParams(t)
+	fix := newReshardPipelineFixture()
+	plan := fix.plan([]*internalpb.ImportFile{fix.source(1)}, 128)
+	req := fix.request(plan, 1)
+	req.ReadBasisBytes = 1024
+	injected := merr.Wrapf(packed.ErrLoonTransient, "fragment write failed after source EOF")
+	recorder := &reshardCallRecorder{onWrite: func(int, fragmentInput) error { return injected }}
+	mockReshardBoundaries(t, map[int64]reshardReaderBuilder{
+		1: staticReshardReader(&scriptReader{batches: []*storage.InsertData{fix.batch(1)}, size: 100}),
+	}, recorder)
 	s := newTestScheduler(1)
 	submitAdmit(t, s, newFakeTask(10, 1, 1, func(ctx context.Context) (any, error) {
-		w := newFragmentWriter(ctx, nil, 1)
-		defer w.close()
-		// Finish the asynchronous write inside the last Read, so next observes
-		// a closed stage with the writer canceled and the task still live.
-		reader.EXPECT().Read().Run(func() {
-			w.buckets[0].Rows = 1
-			_ = w.buckets[0].flush(w, 0, 0)
-			_ = w.wait()
-		}).Return(nil, io.EOF).Once()
-		reader.EXPECT().Close().Return().Once()
-		stream := newReshardSourceStream(&sourceSpec{}, nil, w, &reshardStageTimings{})
-		return nil, stream.consumeFile(&internalpb.ImportFile{Id: 1}, nil)
+		return nil, executeReshardPlan(ctx, nil, req, plan, nil, nil, NewMetrics(1), nil, 0)
 	}))
 	snapshot := waitSnapshot(t, s, 10, 1, datapb.ImportTaskStateV2_Retry)
 	require.Equal(t, injected.Error(), snapshot.Reason)
+	require.Empty(t, recorder.published)
 }

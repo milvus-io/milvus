@@ -21,6 +21,7 @@ import (
 	"context"
 	"io"
 	"math"
+	"net"
 	"runtime"
 	"sync/atomic"
 	"testing"
@@ -34,6 +35,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/util/importutilv2/common"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 )
 
@@ -330,6 +332,23 @@ func TestOversizedGroupKeepsOneWindowPerColumn(t *testing.T) {
 		}
 	}
 	require.EqualValues(t, 4, reads.Load())
+}
+
+func TestRoundReaderRangeRetryPolicy(t *testing.T) {
+	ctx := retry.WithMaxAttemptsContext(t.Context(), 2)
+	cm := mocks.NewChunkManager(t)
+	cm.EXPECT().ReadAt(mock.Anything, "source.parquet", int64(0), int64(4)).Return(nil, net.ErrClosed).Once()
+	cm.EXPECT().ReadAt(mock.Anything, "source.parquet", int64(0), int64(4)).Return([]byte("abcd"), nil).Once()
+	data, err := newTestRanges(t, ctx, cm, 4).ReadRange(ctx, 0, 4)
+	require.NoError(t, err)
+	require.Equal(t, "abcd", string(data))
+
+	for _, cause := range []error{merr.ErrIoPermissionDenied, merr.ErrParameterInvalid, context.Canceled} {
+		cm := mocks.NewChunkManager(t)
+		cm.EXPECT().ReadAt(mock.Anything, "source.parquet", int64(0), int64(4)).Return(nil, cause).Once()
+		_, err := newTestRanges(t, ctx, cm, 4).ReadRange(ctx, 0, 4)
+		require.ErrorIs(t, err, cause)
+	}
 }
 
 func TestRoundReaderRetriesOnlyTruncatedRange(t *testing.T) {

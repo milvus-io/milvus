@@ -79,8 +79,12 @@ func (r *SizingReaderAt) ReadRange(ctx context.Context, off, length int64) ([]by
 			}
 			err = io.ErrUnexpectedEOF
 		}
+		if merr.IsCanceledOrTimeout(err) || merr.GetErrorType(err) == merr.InputError {
+			return false, err
+		}
+		// Unclassified transport failures still get the range retry budget.
 		err = objectstorage.ToMilvusIoError(r.path, err)
-		return merr.IsRetryableErr(err), err
+		return !merr.IsNonRetryableErr(err), err
 	}, retry.Attempts(r.attempts))
 	return data, err
 }

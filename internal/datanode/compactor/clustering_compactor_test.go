@@ -1837,3 +1837,34 @@ func TestClusteringCleanupClosesWriterWithoutFlushingPendingRows(t *testing.T) {
 	task.cleanUp(context.Background())
 	require.Equal(t, 1, writer.closes)
 }
+
+func TestClusterReplayAbortsFailedWriter(t *testing.T) {
+	paramtable.Init()
+	path := &paramtable.Get().LocalStorageCfg.Path
+	old := path.SwapTempValue(t.TempDir())
+	defer path.SwapTempValue(old)
+
+	schema := clusteringWideSchema()
+	schema.Properties = []*commonpb.KeyValuePair{{Key: common.EncryptionEzIDKey, Value: "37"}}
+	plan := taskcost.NewBudget(1<<20).Writers(1, false)
+	writer := &clusteringFailingWriter{writeErr: errors.New("injected replay failure")}
+	buffer := newClusteringFailureBuffer(t, schema, writer)
+	buffer.writer.ctx = t.Context()
+	buffer.writer.setWriteBudget(plan.Share)
+	task := &clusteringCompactionTask{
+		plan:           &datapb.CompactionPlan{Schema: schema},
+		clusterBuffers: []*ClusterBuffer{buffer},
+	}
+	spill := storage.OutputSpill{Share: plan.Share, Encrypted: encryptedCompaction(task.plan)}
+	defer spill.Close()
+	require.True(t, spill.Encrypted)
+	buffer.spill = &spill
+	record := clusteringTestRecord(t, schema, 1, 1)
+	defer record.Release()
+	require.NoError(t, buffer.writeClusterRows(record, &clusterRows{rows: []int{0}}))
+	require.Zero(t, writer.writes)
+	require.ErrorIs(t, task.flushAll(t.Context(), &spill, plan), writer.writeErr)
+	require.Nil(t, buffer.builder)
+	require.True(t, buffer.closed)
+	require.Equal(t, 1, writer.closes)
+}

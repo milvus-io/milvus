@@ -112,6 +112,8 @@ type ClusterBuffer struct {
 	id                      int
 	writer                  *MultiSegmentWriter
 	builder                 *storage.RecordBuilder
+	spill                   *storage.OutputSpill
+	staged                  storage.OutputBuffer
 	appendErr               error
 	closed                  bool
 	clusteringKeyFieldStats *storage.FieldStats
@@ -185,9 +187,15 @@ func (b *ClusterBuffer) writeRecord() error {
 	if b.builder == nil || b.builder.GetRowNum() == 0 {
 		return nil
 	}
+	size := b.builder.GetMemorySize()
 	record := b.builder.Build()
 	defer record.Release()
-	err := b.writer.Write(record)
+	var err error
+	if b.spill != nil {
+		err = b.staged.StageRecord(b.spill, record, int64(size))
+	} else {
+		err = b.writer.Write(record)
+	}
 	if err != nil {
 		// Another mapping worker may reach this bucket before cancellation.
 		// Keep the first write failure and reject every later row.
@@ -560,15 +568,20 @@ func (t *clusteringCompactionTask) mapping(ctx context.Context,
 	ctx, span := otel.Tracer(typeutil.DataNodeRole).Start(ctx, fmt.Sprintf("mapping-%d", t.GetPlanID()))
 	defer span.End()
 	// The completed plan includes scalar null buckets and grouped centroids.
-	share := taskcost.NewBudget(t.readBasis).WriteBufferBytes(len(t.clusterBuffers))
+	plan := taskcost.NewBudget(t.readBasis).Writers(len(t.clusterBuffers), false)
+	spill := storage.OutputSpill{Share: plan.Share, Encrypted: encryptedCompaction(t.plan)}
+	defer spill.Close()
 	for _, buffer := range t.clusterBuffers {
-		buffer.writer.setWriteBudget(share)
+		buffer.writer.setWriteBudget(plan.Share)
+		if plan.Stage {
+			buffer.spill = &spill
+		}
 	}
 	mapStart := time.Now()
 	if err := t.forEachSegment(ctx, t.mappingSegment); err != nil {
 		return nil, nil, err
 	}
-	if err := t.flushAll(); err != nil {
+	if err := t.flushAll(ctx, &spill, plan); err != nil {
 		return nil, nil, err
 	}
 
@@ -883,12 +896,61 @@ func (t *clusteringCompactionTask) getWorkerPoolSize() int {
 	return int(math.Max(float64(paramtable.Get().DataNodeCfg.ClusteringCompactionWorkerPoolSize.GetAsInt()), 1.0))
 }
 
-func (t *clusteringCompactionTask) flushAll() error {
+func (t *clusteringCompactionTask) flushAll(ctx context.Context, spill *storage.OutputSpill, plan taskcost.WriterPlan) error {
+	if plan.Stage {
+		// All mapping workers have joined. Release every builder before
+		// opening the first segment writer.
+		for _, buffer := range t.clusterBuffers {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := buffer.writeRecord(); err != nil {
+				return err
+			}
+			buffer.releaseBuilder()
+		}
+		return spill.ReplayWriters(ctx, plan.ReplayConcurrency(0), func(replay *storage.OutputReplay) error {
+			for _, buffer := range t.clusterBuffers {
+				if err := replay.Submit(func(ctx context.Context) error {
+					return buffer.replay(ctx, replay)
+				}); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	}
+
 	var group errgroup.Group
 	for _, buffer := range t.clusterBuffers {
 		group.Go(buffer.Close)
 	}
 	return group.Wait()
+}
+
+func (b *ClusterBuffer) replay(ctx context.Context, replay *storage.OutputReplay) error {
+	b.writer.ctx = ctx
+	b.writer.syncClose = true
+	defer func() {
+		if !b.closed {
+			_ = b.writer.Abort()
+			b.closed = true
+		}
+	}()
+	if err := replay.ForEach(&b.staged, func(input storage.OutputBatch) error {
+		for _, record := range input.Records {
+			if err := b.writer.Write(record); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return b.Close()
 }
 
 func (t *clusteringCompactionTask) uploadPartitionStats(ctx context.Context, collectionID, partitionID typeutil.UniqueID, partitionStats *storage.PartitionStatsSnapshot) error {

@@ -217,7 +217,7 @@ func (t *L0ImportTask) Execute() []*conc.Future[any] {
 }
 
 func (t *L0ImportTask) newOutputs() *importOutputs {
-	return newImportOutputs(t.ctx, t.req, t.budget(), t.syncMgr, t.cm, t.deleteTask)
+	return newImportOutputs(t.ctx, t.req, t.budget(), t.syncMgr, t.cm, t.importCipher, t.deleteTask)
 }
 
 func (t *L0ImportTask) importL0(reader binlog.L0Reader, outputs *importOutputs) error {

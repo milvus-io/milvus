@@ -232,7 +232,9 @@ func (s *L0ImportSuite) TestL0ImportForcesStorageV2ForSyncTask() {
 	task = NewL0ImportTask(req, s.manager, s.syncMgr, s.cm, taskcommon.Resource{}).(*L0ImportTask)
 	defer task.Cancel()
 	outputs := task.newOutputs()
-	// Each segment gets two 48-byte pieces, combined into one deltalog.
+	// Each segment replays its two 48-byte pieces as separate deltalogs.
+	s.True(outputs.plan.Stage)
+	s.EqualValues(48, outputs.plan.Share)
 	for file := range 2 {
 		data := storage.NewDeleteData(nil, nil)
 		for i := range 8 {
@@ -243,7 +245,10 @@ func (s *L0ImportSuite) TestL0ImportForcesStorageV2ForSyncTask() {
 	s.Require().DirExists(storage.OutputSpillRoot())
 	writes, err := outputs.drain(nil)
 	s.Require().NoError(err)
-	s.Len(writes, 4)
+	s.Require().Len(writes, 8)
+	for i, write := range writes {
+		s.Equal(s.segmentID+int64(i/2), write.SegmentID())
+	}
 }
 
 func TestL0Import(t *testing.T) {

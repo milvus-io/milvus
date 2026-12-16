@@ -225,9 +225,9 @@ func TestCompactionTaskResource_Sort(t *testing.T) {
 	})
 	task := NewMixCompactionTask(&datapb.CompactionTask{PlanID: 1, Type: datapb.CompactionType_SortCompaction, InputSegments: []int64{10}},
 		nil, mt, nil, index.NewTestVersionManager())
-	assert.Equal(t, taskresource.Stats(3*gib), task.GetTaskResource())
+	assert.Equal(t, taskresource.SortCompaction(3*gib, nil, false), task.GetTaskResource())
 	// Cached: the second call does not walk meta again.
-	assert.Equal(t, taskresource.Stats(3*gib), task.GetTaskResource())
+	assert.Equal(t, taskresource.SortCompaction(3*gib, nil, false), task.GetTaskResource())
 	assert.Equal(t, 1, calls)
 }
 
@@ -428,7 +428,7 @@ func TestCompactionTaskResource_RequestCarriesEstimate(t *testing.T) {
 			PlanID: 1, Type: datapb.CompactionType_SortCompaction, InputSegments: []int64{10},
 			Schema: &schemapb.CollectionSchema{Version: 1, Fields: taskresource.FixtureSchema().GetFields()},
 		}, newAlloc(t), mt, newTaskMeta(t), index.NewTestVersionManager())
-		assert.Equal(t, taskresource.Stats(2048), task.GetTaskResource())
+		assert.Equal(t, taskresource.SortCompaction(2048, task.GetTaskProto().GetSchema(), false), task.GetTaskResource())
 		assert.Equal(t, task.GetTaskResource(), dispatched(t, task))
 	})
 

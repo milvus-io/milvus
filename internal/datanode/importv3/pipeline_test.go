@@ -34,6 +34,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/datanode/taskcost"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -506,7 +507,7 @@ func TestWriteReshardFragmentReportsDecodedLogicalBytes(t *testing.T) {
 	// The sentinel must stay distinct from the decoded byte count, otherwise
 	// the two assertions below cannot tell the metrics apart.
 	require.NotEqual(t, int64(999), logicalBytes)
-	spec := &writeSpec{req: req, plan: plan, fragmentSchema: tempSchema, bufferSize: 16 * 1024 * 1024}
+	spec := &writeSpec{req: req, plan: plan, fragmentSchema: tempSchema, writers: taskcost.WriterPlan{Share: 16 << 20}}
 	outcome, err := writeFragment(spec, 0, 0, group, 7)
 	require.NoError(t, err)
 	require.Equal(t, logicalBytes, outcome.descriptor.GetLogicalBytes())
@@ -723,7 +724,7 @@ func TestReshardRetriesRowAfterFlushingPartialBucket(t *testing.T) {
 	initReshardPipelineParams(t)
 	fix := newReshardPipelineFixture()
 	file := fix.source(1)
-	plan := fix.plan([]*internalpb.ImportFile{file}, 1<<20)
+	plan := fix.plan([]*internalpb.ImportFile{file}, 100)
 	req := fix.request(plan, 1)
 	req.ReadBasisBytes = 100
 	batch := func(id int64, note string) *storage.InsertData {
@@ -765,8 +766,8 @@ func TestExecuteReshardPlanSplitsOversizedSourceBatch(t *testing.T) {
 		target, basis int64
 		split         bool
 	}{
-		{"write share", 128 << 20, 4 << 20, true},
-		{"smaller plan target", 4 << 20, 128 << 20, false},
+		{"write share", 128 << 20, 4 << 20, false},
+		{"smaller plan target", 4 << 20, 128 << 20, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			initReshardPipelineParams(t)
@@ -779,13 +780,14 @@ func TestExecuteReshardPlanSplitsOversizedSourceBatch(t *testing.T) {
 				1: staticReshardReader(&scriptReader{batches: []*storage.InsertData{fix.wideBatch(0)}, size: 6 << 20}),
 			}, recorder)
 			require.NoError(t, executeReshardPlan(context.Background(), nil, req, plan, nil, nil, NewMetrics(1), nil, 2<<30))
-			// Neither case can combine more data in a replay pass.
-			require.NoDirExists(t, storage.OutputSpillRoot())
+			files, err := os.ReadDir(storage.OutputSpillRoot())
+			require.NoError(t, err)
+			require.Empty(t, files)
 			require.Equal(t, tc.split, len(recorder.rows) > 1)
 			var rows int64
 			for i, n := range recorder.rows {
 				rows += n
-				require.LessOrEqual(t, recorder.logicalBytes[i], tc.basis)
+				require.LessOrEqual(t, recorder.logicalBytes[i], tc.target)
 			}
 			require.EqualValues(t, 2000, rows)
 		})
@@ -857,108 +859,43 @@ func TestExecuteReshardPlanKeepsManifestDeterministic(t *testing.T) {
 	require.Equal(t, routeBefore+1, histogramSampleCount(t, route))
 }
 
-// ctxBlockingReader blocks every Read after the first two batches until the ctx
-// it was constructed with is canceled, then fails with the ctx error — the same
-// contract a real reader has, since its IO is bound to its construction ctx. Two
-// batches clear the routing side so it can start its first flush (the crossing
-// batch flushes the accumulated one) before the next read is stuck.
-type ctxBlockingReader struct {
-	inner *scriptReader
-	ctx   context.Context
-}
-
-func (r *ctxBlockingReader) Size() (int64, error) { return r.inner.Size() }
-
-func (r *ctxBlockingReader) Read() (*storage.InsertData, error) {
-	if r.inner.pos > 1 {
-		<-r.ctx.Done()
-		return nil, r.ctx.Err()
-	}
-	return r.inner.Read()
-}
-
-func (r *ctxBlockingReader) Close() {}
-
-// TestExecuteReshardPlanFlushErrorFailsRun pins the failure contract: a
-// failing flush aborts the run with the flush error before any manifest is
-// published, and — because the deferred source-context cancel interrupts the
-// prepare stage's in-flight read — the run returns promptly even while that
-// read is blocked, instead of holding its slot until the read times out or
-// DataCoord drops the task.
 func TestExecuteReshardPlanFlushErrorFailsRun(t *testing.T) {
 	initReshardPipelineParams(t)
 	fix := newReshardPipelineFixture()
 	script := &scriptReader{batches: []*storage.InsertData{fix.batch(1, 2), fix.batch(3, 4)}, size: 100}
-	readers := map[int64]reshardReaderBuilder{
-		1: func(ctx context.Context) importutilv2.Reader {
-			return &ctxBlockingReader{inner: script, ctx: ctx}
-		},
-	}
 	plan := fix.plan([]*internalpb.ImportFile{fix.source(1)}, 1)
 	req := fix.request(plan, 3)
 	req.ReadBasisBytes = 1
-	recorder := &reshardCallRecorder{}
-	recorder.onWrite = func(_ int, _ fragmentInput) error {
-		return merr.WrapErrImportSysFailedMsg("injected flush failure")
-	}
-	mockReshardBoundaries(t, readers, recorder)
-
-	done := make(chan error, 1)
-	go func() {
-		done <- executeReshardPlan(context.Background(), nil, req, plan, nil, nil, NewMetrics(1), nil, 0)
-	}()
-	select {
-	case err := <-done:
-		require.Error(t, err)
-		require.ErrorContains(t, err, "injected flush failure")
-	case <-time.After(10 * time.Second):
-		t.Fatal("run did not return while a source read was blocked: a failing flush must cancel the source context")
-	}
-	require.Equal(t, int64(0), recorder.publishCalled.Load(), "a failed run must not publish a manifest")
-	// No goroutine-count assertion here on purpose: executeReshardPlan only
-	// returns after the deferred stopPrepare has joined the source prepare
-	// stage, so a leaked stage would hang the call above and fail the test by
-	// timeout. A global NumGoroutine check would instead catch unrelated
-	// background drift (for example paramtable's config refresher starting
-	// lazily).
+	recorder := &reshardCallRecorder{onWrite: func(_ int, _ fragmentInput) error {
+		if script.reads.Load() != 3 {
+			return merr.WrapErrImportSysFailedMsg("writer opened before EOF")
+		}
+		return merr.ErrIoTooManyRequests
+	}}
+	mockReshardBoundaries(t, map[int64]reshardReaderBuilder{1: staticReshardReader(script)}, recorder)
+	err := executeReshardPlan(t.Context(), nil, req, plan, nil, nil, NewMetrics(1), nil, 0)
+	require.ErrorIs(t, err, merr.ErrIoTooManyRequests)
+	require.Len(t, recorder.seqs, 1)
+	require.Empty(t, recorder.published)
 }
 
-func TestReshardWriteFailureCancelsFieldFunctions(t *testing.T) {
+func TestReshardCancellationDuringScanSkipsUpload(t *testing.T) {
 	initReshardPipelineParams(t)
 	fix := newReshardPipelineFixture()
-	second := fix.batch(2)
-	reader := &scriptReader{batches: []*storage.InsertData{fix.batch(1), second}, size: 100}
 	plan := fix.plan([]*internalpb.ImportFile{fix.source(1)}, 1)
-	req := fix.request(plan, 3)
+	req := fix.request(plan, 1)
 	req.ReadBasisBytes = 1
-
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	started := make(chan struct{})
-	functions := mockey.Mock(runFieldFunctions).To(func(ctx context.Context, _ *schemapb.CollectionSchema, data *storage.InsertData) error {
-		if data != second {
-			return nil
-		}
-		close(started)
-		<-ctx.Done()
-		return ctx.Err()
-	}).Build()
-	defer functions.UnPatch()
-	recorder := &reshardCallRecorder{
-		onWrite: func(_ int, _ fragmentInput) error {
-			select {
-			case <-started:
-				return merr.WrapErrImportSysFailedMsg("injected flush failure")
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		},
-	}
+	reader := importutilv2.NewMockReader(t)
+	reader.EXPECT().Read().Return(fix.batch(1), nil).Once()
+	reader.EXPECT().Read().Run(cancel).Return(nil, context.Canceled).Once()
+	reader.EXPECT().Close().Return().Once()
+	recorder := &reshardCallRecorder{}
 	mockReshardBoundaries(t, map[int64]reshardReaderBuilder{1: staticReshardReader(reader)}, recorder)
-	err := executeReshardPlan(ctx, nil, req, plan, nil, nil, NewMetrics(1), nil, 0)
-	require.ErrorContains(t, err, "injected flush failure")
-	require.NoError(t, ctx.Err())
-	require.Zero(t, recorder.publishCalled.Load())
+	require.ErrorIs(t, executeReshardPlan(ctx, nil, req, plan, nil, nil, NewMetrics(1), nil, 0), context.Canceled)
+	require.Empty(t, recorder.seqs)
+	require.Empty(t, recorder.published)
 }
 
 // TestStartReshardPrepareKeepsOrderAndSkipsEmpty pins the stage contract:
@@ -1124,9 +1061,7 @@ func TestExecuteReshardPlanRunsFunctionsInPrepareStage(t *testing.T) {
 	require.NoError(t, executeReshardPlan(context.Background(), nil, fix.request(plan, 3), plan, nil, nil, NewMetrics(1), nil, 0))
 	require.Equal(t, int64(1), recorder.publishCalled.Load())
 	require.Len(t, recorder.published, 1)
-	// The write share is large enough to keep both batches resident, so the
-	// run publishes a single fragment whose batches must already carry the BM25
-	// output column produced by the prepare stage.
+	// Both pieces fit one fragment and retain the prepared BM25 output.
 	require.Len(t, recorder.published[0].GetFragments(), 1)
 	mu.Lock()
 	defer mu.Unlock()

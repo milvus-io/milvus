@@ -49,7 +49,7 @@ namespace milvus::storage {
 // mapper.
 inline ErrorCode
 ArrowStatusToErrorCode(const arrow::Status& status) {
-    return milvus_storage::ToSegcoreErrorCode(status);
+    return milvus_storage::ToSegcoreError(status).get_error_code();
 }
 
 // Same mapping for an arrow::Result: call sites check `.ok()` on both types,

@@ -20,70 +20,55 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
-	"github.com/milvus-io/milvus/internal/storagev2/packed"
-	"github.com/milvus-io/milvus/pkg/v3/proto/importv3pb"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-func TestFragmentFailureStopsRouting(t *testing.T) {
-	w := newFragmentWriter(t.Context(), nil, 1)
-	defer w.close()
-	injected := merr.Wrapf(packed.ErrLoonTransient, "fragment write failed")
-	patch := mockey.Mock(writeFragment).To(
-		func(*writeSpec, int, int, fragmentInput, int64) (*fragmentOutcome, error) {
-			return nil, injected
-		}).Build()
-	defer patch.UnPatch()
-	b := &w.buckets[0]
-	b.Rows = 1
-	require.NoError(t, b.flush(w, 0, 0))
-	require.ErrorIs(t, w.wait(), injected)
-	b.Rows = 1
-	require.ErrorIs(t, b.flush(w, 0, 0), injected)
-	stream := &sourceStream{writer: w}
-	require.ErrorIs(t, stream.consumeFile(&internalpb.ImportFile{Id: 2}, nil), packed.ErrLoonTransient)
-}
-
 func TestSourcePreservesExternalCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
-	w := newFragmentWriter(ctx, nil, 1)
-	defer w.close()
 	cancel()
-	stream := &sourceStream{writer: w}
+	stream := &sourceStream{ctx: ctx}
 	require.ErrorIs(t, stream.consumeFile(&internalpb.ImportFile{Id: 1}, nil), context.Canceled)
 }
 
-func TestDifferentBucketsUploadConcurrentlyAndPublishInOrder(t *testing.T) {
-	w := newFragmentWriter(t.Context(), nil, 2)
-	defer w.close()
-	release := make(chan struct{})
-	patch := mockey.Mock(writeFragment).To(
-		func(_ *writeSpec, _, _ int, _ fragmentInput, seq int64) (*fragmentOutcome, error) {
-			if seq == 0 {
-				select {
-				case <-release:
-				case <-time.After(5 * time.Second):
-					return nil, merr.WrapErrImportSysFailedMsg("second upload did not start")
-				case <-w.ctx.Done():
-					return nil, w.ctx.Err()
-				}
-			} else {
-				close(release)
-			}
-			return &fragmentOutcome{descriptor: &importv3pb.FragmentDescriptor{Seq: seq}}, nil
-		}).Build()
-	defer patch.UnPatch()
-	for i := range w.buckets {
-		w.buckets[i].Rows = 1
-		require.NoError(t, w.buckets[i].flush(w, 0, i))
+func runTwoFragments(t *testing.T, onWrite func(int, fragmentInput) error) (*reshardCallRecorder, func() error) {
+	t.Helper()
+	initReshardPipelineParams(t)
+	fix := newReshardPipelineFixture()
+	plan := fix.plan([]*internalpb.ImportFile{fix.source(1)}, 1)
+	req := fix.request(plan, 1)
+	req.ReadBasisBytes = 64 << 20
+	recorder := &reshardCallRecorder{onWrite: onWrite}
+	mockReshardBoundaries(t, map[int64]reshardReaderBuilder{
+		1: staticReshardReader(&scriptReader{batches: []*storage.InsertData{fix.batch(1, 2)}, size: 100}),
+	}, recorder)
+	return recorder, func() error {
+		return executeReshardPlan(t.Context(), nil, req, plan, nil, nil, NewMetrics(1), nil, 0)
 	}
-	require.NoError(t, w.wait())
-	require.Len(t, w.outcomes(), 2)
-	for i, result := range w.outcomes() {
-		require.EqualValues(t, i, result.descriptor.GetSeq())
+}
+
+func TestFragmentsUploadConcurrentlyAndPublishInOrder(t *testing.T) {
+	release := make(chan struct{})
+	recorder, run := runTwoFragments(t, func(call int, _ fragmentInput) error {
+		if call == 0 {
+			select {
+			case <-release:
+			case <-time.After(5 * time.Second):
+				return merr.WrapErrImportSysFailedMsg("second upload did not start")
+			}
+		} else {
+			close(release)
+		}
+		return nil
+	})
+	require.NoError(t, run())
+	require.Len(t, recorder.published, 1)
+	fragments := recorder.published[0].GetFragments()
+	require.Len(t, fragments, 2)
+	for i, f := range fragments {
+		require.EqualValues(t, i, f.GetSeq())
 	}
 }

@@ -64,7 +64,8 @@ type MultiSegmentWriter struct {
 	binLogMaxSize uint64
 	batchBytes    uint64
 
-	// Only sorted outputs with resident text columns need a synchronous seal.
+	// Replay owns one live segment writer through Close, including rotations.
+	syncClose   bool
 	textIndexes *compactionTextIndexes
 
 	commits storage.OutputCommits[*datapb.CompactionSegment]
@@ -214,9 +215,9 @@ func (w *MultiSegmentWriter) sealWriter() error {
 		}
 		return result, err
 	}
-	// Resident text columns belong to this output. Finish the writer and build
-	// its indexes before the next segment starts collecting rows.
-	if w.textIndexes == nil {
+	// Replay reuses the current writer slot. Resident text indexes need
+	// the current segment's columns until the index build completes.
+	if w.textIndexes == nil && !w.syncClose {
 		if err := w.commits.Seal(finish); err != nil {
 			_ = w.Abort()
 			return err
@@ -233,8 +234,10 @@ func (w *MultiSegmentWriter) sealWriter() error {
 	if err != nil {
 		return err
 	}
-	if err := w.textIndexes.buildResident(ctx, result); err != nil {
-		return err
+	if w.textIndexes != nil {
+		if err := w.textIndexes.buildResident(ctx, result); err != nil {
+			return err
+		}
 	}
 	w.res = append(w.res, result)
 	return nil

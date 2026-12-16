@@ -65,16 +65,16 @@ func TestImportUsesPersistedSegmentTarget(t *testing.T) {
 	for _, target := range []int64{128 << 20, 2 * taskresource.SegmentMaxSizeBytes()} {
 		pre := &PreImportTask{ImportMeta: im}
 		pre.Task.Store(&datapb.PreImportTask{JobID: 1, SegmentTargetBytes: target})
-		assert.Equal(t, 2*target, pre.GetTaskResource().Memory)
+		assert.Equal(t, taskcommon.Resource{CPU: 4, Memory: 2 * target}, pre.GetTaskResource())
 		for _, source := range []int64{0, 48 << 20, 3 * target} {
 			v2 := &Task{ImportMeta: im}
 			v2.Task.Store(&datapb.ImportTaskV2{JobID: 1, SegmentTargetBytes: target, FileStats: []*datapb.ImportFileStats{{TotalMemorySize: source}}})
 			v3 := NewImportTaskV3(&datapb.ImportTaskV3{JobId: 1, SegmentTargetBytes: target, Fragments: []*importv3pb.FragmentRef{{LogicalBytes: source}}}, im, nil, nil)
 			reshard := newReshardTask(&datapb.ReshardTask{JobId: 1, SegmentTargetBytes: target, DecodedBytes: source}, im, nil, nil)
 			basis := taskresource.ClampMemory(taskresource.BoundedSegmentBasis(source, target))
-			assert.Equal(t, 3*basis, v2.GetTaskResource().Memory)
-			assert.Equal(t, 2*basis, v3.GetTaskResource().Memory)
-			assert.Equal(t, 3*basis, reshard.GetTaskResource().Memory)
+			assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 3 * basis}, v2.GetTaskResource())
+			assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: 2 * basis}, v3.GetTaskResource())
+			assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 3 * basis}, reshard.GetTaskResource())
 			assert.Equal(t, taskresource.MemorySlots(3*basis), v2.GetTaskSlot())
 			assert.Equal(t, taskresource.MemorySlots(2*basis), v3.GetTaskSlot())
 			assert.Equal(t, taskresource.MemorySlots(3*basis), reshard.GetTaskSlot())
@@ -98,7 +98,7 @@ func TestImportTaskResource(t *testing.T) {
 	}})
 	maxSeg := taskresource.SegmentMaxSizeBytes()
 	assert.Equal(t, taskresource.ImportV2(maxSeg, 0), imp.GetTaskResource())
-	assert.Equal(t, taskcommon.Resource{CPU: taskresource.ImportCPU(), Memory: 3 * maxSeg}, imp.GetTaskResource())
+	assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 3 * maxSeg}, imp.GetTaskResource())
 
 	// Small inputs use the working-set minimum before applying the V2 factor.
 	smallFiles := &Task{ImportMeta: importMeta}
@@ -247,13 +247,13 @@ func TestPreImportV3TaskResource(t *testing.T) {
 		name   string
 		paths  []string
 		backup bool
-		want   int64
+		want   taskcommon.Resource
 	}{
-		{"parquet", []string{"a.parquet", "b.parquet"}, false, footer},
-		{"numpy", []string{"a.npy"}, false, taskresource.ClampMemory(0)},
-		{"backup", []string{"prefix/"}, true, taskresource.ClampMemory(0)},
-		{"mixed", []string{"a.parquet", "b.csv"}, false, scan},
-		{"scan", []string{"a.json"}, false, scan},
+		{"parquet", []string{"a.parquet", "b.parquet"}, false, taskcommon.Resource{CPU: 1, Memory: footer}},
+		{"numpy", []string{"a.npy"}, false, taskcommon.Resource{CPU: 1, Memory: taskresource.ClampMemory(0)}},
+		{"backup", []string{"prefix/"}, true, taskcommon.Resource{CPU: 1, Memory: taskresource.ClampMemory(0)}},
+		{"mixed", []string{"a.parquet", "b.csv"}, false, taskcommon.Resource{CPU: 2, Memory: scan}},
+		{"scan", []string{"a.json"}, false, taskcommon.Resource{CPU: 2, Memory: scan}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			job := &Job{ImportJob: &datapb.ImportJob{JobID: 1}}
@@ -267,11 +267,11 @@ func TestPreImportV3TaskResource(t *testing.T) {
 			}
 			im := &Meta{Jobs: map[int64]ImportJob{1: job}}
 			task := newPreImportTaskV3(&datapb.PreImportTaskV3{JobId: 1, TaskId: 2, FileStats: stats, SegmentTargetBytes: target}, im)
-			assert.Equal(t, tc.want, task.GetTaskResource().Memory)
+			assert.Equal(t, tc.want, task.GetTaskResource())
 			for _, file := range stats {
 				file.DecodedBytes = 100 << 20
 			}
-			assert.Equal(t, tc.want, task.GetTaskResource().Memory, "retry")
+			assert.Equal(t, tc.want, task.GetTaskResource(), "retry")
 			assert.EqualValues(t, 1, task.GetTaskSlot())
 		})
 	}

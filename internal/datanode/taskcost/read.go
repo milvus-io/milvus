@@ -35,7 +35,7 @@ func SegmentBasis(basis int64) int64 {
 	return paramtable.Get().DataCoordCfg.SegmentMaxSize.GetAsInt64() << 20
 }
 
-// ImportReadBasis keeps the admission floor out of read and write buffers.
+// ImportReadBasis recovers the original basis for both reads and writes.
 // Older requests may carry only the memory budget, or neither value.
 func ImportReadBasis(basis, memoryBudget int64) int64 {
 	if basis <= 0 {
@@ -64,8 +64,12 @@ func NewBudget(basis int64) Budget {
 	return Budget{basis: SegmentBasis(basis)}
 }
 
-// ReadBatchCount is also used by native Analyze, which resolves its training
-// input size after sampling has been planned.
+// MinTaskMemory is shared with native Analyze, which determines its
+// training size after sampling has been planned.
+func MinTaskMemory() int64 {
+	return paramtable.Get().DataCoordCfg.TaskResourceMinTaskMemory.GetAsSize()
+}
+
 func ReadBatchCount() int64 {
 	return paramtable.Get().CommonCfg.ReadBatchCount.GetAsInt64()
 }
@@ -75,16 +79,11 @@ func ReadBatchCount() int64 {
 // A stream may prepare N+1 while processing N. Hand it off before starting
 // N+2. Storage may split a round into parallel requests, but must not add
 // another queue of rounds behind the caller's prefetch.
-// Pass t for a 2*t task and keep the result positive since zero can mean unlimited.
+// Apply the task minimum once before splitting the read budget. Dictionary
+// reservations and admission factors do not increase the read window.
 func (b Budget) ReadBatchBytes(readers int) int64 {
-	return max(int64(1), b.basis/ReadBatchCount()/int64(max(1, readers)))
-}
-
-// ImportReplayBatchBytes bounds how many spilled records can be combined
-// into one output. A destination that already holds a fragment can stream
-// directly. The fragment target never changes its write buffer.
-func (b Budget) ImportReplayBatchBytes(fragmentSize int64) int64 {
-	return min(b.ReadBatchBytes(1), fragmentSize)
+	basis := max(b.basis, MinTaskMemory())
+	return max(int64(1), basis/ReadBatchCount()/int64(max(1, readers)))
 }
 
 // WriteBufferBytes divides the base task budget (2t) once across all
@@ -94,6 +93,26 @@ func (b Budget) WriteBufferBytes(outputs int) int64 {
 	// A positive int64 basis can be doubled safely in uint64.
 	share := 2 * uint64(b.basis) / uint64(coefficient) / uint64(max(1, outputs))
 	return max(1, int64(min(share, math.MaxInt64)))
+}
+
+// WriterPlan keeps the original destination share for both routing and
+// replay. The writer estimate determines concurrency, never the batch size.
+type WriterPlan struct {
+	Share              int64
+	Stage              bool
+	basis, writerBytes int64
+}
+
+func (b Budget) Writers(outputs int, sorted bool) WriterPlan {
+	share := b.WriteBufferBytes(outputs)
+	writerBytes := paramtable.Get().CommonCfg.WriterMemorySizeInMB.GetAsInt64() << 20
+	return WriterPlan{Share: share, Stage: sorted || share < writerBytes, basis: b.basis, writerBytes: writerBytes}
+}
+
+// ReplayConcurrency counts writers through Close. A sort holds its entire
+// fragment even when the replay reader feeds it several smaller records.
+func (p WriterPlan) ReplayConcurrency(largestSort int64) int {
+	return int(max(1, p.basis/max(p.writerBytes, largestSort)))
 }
 
 // BinlogBytes sums decoded bytes, counting each physical column group once.

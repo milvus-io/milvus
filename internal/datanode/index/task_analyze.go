@@ -170,6 +170,7 @@ func buildAnalyzeInfo(req *workerpb.AnalyzeRequest) *clusteringpb.AnalyzeInfo {
 
 	return &clusteringpb.AnalyzeInfo{
 		ReadBatchCount:  taskcost.ReadBatchCount(),
+		MinTaskMemory:   taskcost.MinTaskMemory(),
 		ClusterID:       req.GetClusterID(),
 		BuildID:         req.GetTaskID(),
 		CollectionID:    req.GetCollectionID(),

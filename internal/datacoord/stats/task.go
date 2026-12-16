@@ -101,28 +101,27 @@ func (st *StatsTask) GetTaskState() taskcommon.State {
 	return st.GetState()
 }
 
-// GetTaskResource charges standalone dictionary jobs once. Sort and BM25
-// use the size of the data they process.
+// GetTaskResource prices the fields read by the sub-job, or the whole segment for sort.
 func (st *StatsTask) GetTaskResource() taskcommon.Resource {
 	// Liveness can change after the estimate was cached.
 	segment := st.Meta.GetHealthySegment(context.TODO(), st.GetSegmentID())
 	if segment == nil || st.shouldDropExternalJSONStatsTask(segment) {
 		return taskresource.Default()
 	}
-	switch st.GetSubJobType() {
-	case indexpb.StatsSubJob_TextIndexJob, indexpb.StatsSubJob_JsonKeyIndexJob:
-		return taskresource.DictionaryBuild(st.GetSubJobType())
-	}
 	return st.resource.Get(func() (taskcommon.Resource, bool) {
 		var schema *schemapb.CollectionSchema
 		if coll := st.Meta.GetCollection(segment.GetCollectionID()); coll != nil {
 			schema = coll.Schema
 		}
-		size := taskresource.StatsInputSize(segment, schema, st.GetSubJobType())
+		job := st.GetSubJobType()
+		size, _ := taskresource.StatsInputSizes(segment, schema, job)
+		if job == indexpb.StatsSubJob_TextIndexJob || job == indexpb.StatsSubJob_JsonKeyIndexJob {
+			return taskresource.DictionaryBuild(job, size), schema != nil
+		}
 		if size <= 0 {
 			return taskresource.Default(), false
 		}
-		if st.GetSubJobType() == indexpb.StatsSubJob_Sort {
+		if job == indexpb.StatsSubJob_Sort {
 			return taskresource.SortCompaction(size, schema, Params.CommonCfg.EnabledJSONKeyStats.GetAsBool()), schema != nil
 		}
 		return taskresource.Stats(size), schema != nil
@@ -661,7 +660,7 @@ func (st *StatsTask) prepareJobRequest(ctx context.Context, segment *meta.Segmen
 		return nil, merr.Wrap(err, "failed to allocate log IDs")
 	}
 
-	// Create the request
+	_, readBasis := taskresource.StatsInputSizes(segment, collInfo.Schema, st.GetSubJobType())
 	req := &workerpb.CreateStatsRequest{
 		ClusterID:       Params.CommonCfg.ClusterPrefix.GetValue(),
 		TaskID:          st.GetTaskID(),
@@ -674,7 +673,7 @@ func (st *StatsTask) prepareJobRequest(ctx context.Context, segment *meta.Segmen
 		SubJobType:      st.GetSubJobType(),
 		TargetSegmentID: st.GetTargetSegmentID(),
 		InsertLogs:      segment.GetBinlogs(),
-		ReadBasisBytes:  taskresource.StatsReadBasis(segment, collInfo.Schema, st.GetSubJobType()),
+		ReadBasisBytes:  readBasis,
 		StartLogID:      start,
 		EndLogID:        end,
 		NumRows:         segment.GetNumOfRows(),
