@@ -547,6 +547,8 @@ MakeStorageProperties(CStorageConfig config) {
         std::to_string(config.talon_enable_for_external_table ? data_mode : 0);
     milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
         .ApplyArrowReaderConfig(*properties);
+    milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
+        .ApplyParquetReaderBackend(*properties);
     return properties;
 }
 
@@ -616,6 +618,10 @@ MakeInternalProperties(
         (*result)[PROPERTY_FS_S3_CRT_QUEUE_SIZES] =
             milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
                 .GetS3CrtQueueSizes();
+    }
+    if (!result->contains(PROPERTY_READER_PARQUET_BACKEND)) {
+        milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
+            .ApplyParquetReaderBackend(*result);
     }
     return result;
 }
@@ -1510,16 +1516,20 @@ InjectExternalSpecProperties(milvus_storage::api::Properties& properties,
                              int64_t collection_id,
                              const std::string& external_source,
                              const std::string& external_spec) {
-    // Native C++ callers rely on the process policy initialized during
-    // component startup.
-    const auto iops_config =
-        milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
-            .GetExternalIopsConfig();
-    const auto status = InjectExternalSpecProperties(
-        properties, collection_id, external_source, external_spec, iops_config);
+    // Native callers bind the external source on a private reader snapshot.
+    // Go FFI callers already selected a concrete backend before injection.
+    const auto& config =
+        milvus::storage::LoonFFIPropertiesSingleton::GetInstance();
+    const auto status =
+        InjectExternalSpecProperties(properties,
+                                     collection_id,
+                                     external_source,
+                                     external_spec,
+                                     config.GetExternalIopsConfig());
     if (!status.ok()) {
         ThrowInfo(milvus::InvalidParameter, "{}", status.message());
     }
+    config.ApplyParquetReaderBackend(properties, /*external=*/true);
 }
 
 std::string

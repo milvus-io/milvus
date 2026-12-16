@@ -165,7 +165,7 @@ func TestInitStorageRuntime(t *testing.T) {
 	if os.Getenv("MILVUS_TEST_STORAGE_RUNTIME") == "" {
 		executable, err := os.Executable()
 		require.NoError(t, err)
-		for _, scenario := range []string{"success", "invalid_cpu", "invalid_io"} {
+		for _, scenario := range []string{"success", "invalid_cpu", "invalid_io", "invalid_parquet_reader"} {
 			t.Run(scenario, func(t *testing.T) {
 				cmd := exec.Command(executable, "-test.run=^TestInitStorageRuntime$") // #nosec G204 -- Re-exec the current test binary with a fixed test filter.
 				cmd.Env = append(os.Environ(), "MILVUS_TEST_STORAGE_RUNTIME="+scenario)
@@ -183,31 +183,44 @@ func TestInitStorageRuntime(t *testing.T) {
 	require.NoError(t, pt.Save(pt.CommonCfg.ArrowIOThreadPoolMaxCapacity.Key, "3"))
 	if scenario := os.Getenv("MILVUS_TEST_STORAGE_RUNTIME"); scenario != "success" {
 		key := pt.CommonCfg.ArrowCPUThreadPoolCoefficient.Key
-		if scenario == "invalid_io" {
+		badVal, goodVal := "-2", "1"
+		switch scenario {
+		case "invalid_io":
 			key = pt.CommonCfg.ArrowIOThreadPoolCoefficient.Key
+		case "invalid_parquet_reader":
+			key = pt.CommonCfg.StorageParquetReaderBackend.Key
+			badVal, goodVal = "invalid", "cpp"
 		}
-		require.NoError(t, pt.Save(key, "-2"))
+		require.NoError(t, pt.Save(key, badVal))
 		err := InitStorageRuntime()
 		require.ErrorIs(t, err, merr.ErrParameterInvalid)
 		// A subsequent component must see the original failure, not success.
-		require.NoError(t, pt.Save(key, "1"))
+		require.NoError(t, pt.Save(key, goodVal))
 		assert.Same(t, err, InitStorageRuntime())
 		return
 	}
 
 	const queueSize = 375
 	require.NoError(t, pt.Save(pt.MinioCfg.CRTQueueSizes.Key, strconv.Itoa(queueSize)))
+	require.NoError(t, pt.Save(pt.CommonCfg.StorageParquetReaderBackend.Key, "auto"))
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() { assert.NoError(t, InitStorageRuntime()) })
 	}
 	wg.Wait()
 	require.EqualValues(t, queueSize, nativeS3CRTQueueSizes())
+	internal, external := parquetReaderBackends()
+	require.Equal(t, "cpp", internal)
+	require.Equal(t, "rust", external)
 	require.NoError(t, pt.Save(pt.MinioCfg.CRTQueueSizes.Key, "500"))
 	require.NoError(t, pt.Save(pt.CommonCfg.ArrowIOThreadPoolCoefficient.Key, "0"))
+	require.NoError(t, pt.Save(pt.CommonCfg.StorageParquetReaderBackend.Key, "rust"))
 	require.NoError(t, InitStorageRuntime())
 	require.EqualValues(t, queueSize, nativeS3CRTQueueSizes())
 	require.EqualValues(t, queueSize, S3CRTQueueSizes())
+	internal, external = parquetReaderBackends()
+	require.Equal(t, "cpp", internal)
+	require.Equal(t, "rust", external)
 	families, err := metrics.NewCRegistry().Gather()
 	require.NoError(t, err)
 	for _, mf := range families {
@@ -582,6 +595,36 @@ func TestInitExternalVectorNullPolicy(t *testing.T) {
 	err := InitExternalVectorNullPolicy(pt)
 	assert.Error(t, err)
 	assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+}
+
+func TestInitParquetReaderBackend(t *testing.T) {
+	paramtable.Init()
+	pt := paramtable.Get()
+	key := pt.CommonCfg.StorageParquetReaderBackend.Key
+	t.Cleanup(func() {
+		require.NoError(t, pt.Reset(key))
+		require.NoError(t, initParquetReaderBackend(pt))
+	})
+
+	require.NoError(t, pt.Save(key, " AUTO "))
+	require.NoError(t, initParquetReaderBackend(pt))
+	internal, external := parquetReaderBackends()
+	assert.Equal(t, "cpp", internal)
+	assert.Equal(t, "rust", external)
+
+	for _, bad := range []string{"invalid", ""} {
+		require.NoError(t, pt.Save(key, bad))
+		require.ErrorIs(t, initParquetReaderBackend(pt), merr.ErrParameterInvalid)
+		internal, external := parquetReaderBackends()
+		assert.Equal(t, "cpp", internal)
+		assert.Equal(t, "rust", external)
+	}
+
+	require.NoError(t, pt.Save(key, " RuSt "))
+	require.NoError(t, initParquetReaderBackend(pt))
+	internal, external = parquetReaderBackends()
+	assert.Equal(t, "rust", internal)
+	assert.Equal(t, "rust", external)
 }
 
 func TestInitExternalSparseConversionConfig(t *testing.T) {

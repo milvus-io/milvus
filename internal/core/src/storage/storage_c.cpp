@@ -225,6 +225,38 @@ InitArrowReaderConfig(CArrowReaderConfig c_arrow_reader_config) {
     CGO_CATCH_AND_RETURN_CSTATUS
 }
 
+CStatus
+InitParquetReaderBackend(const char* reader, const char* external_reader) {
+    try {
+        if (reader == nullptr || external_reader == nullptr) {
+            return milvus::FailureCStatus(
+                milvus::ConfigInvalid,
+                "parquet reader backends must not be null");
+        }
+        const milvus::storage::ParquetReaderBackends backends{reader,
+                                                              external_reader};
+        if ((backends.internal != "cpp" && backends.internal != "rust") ||
+            (backends.external != "cpp" && backends.external != "rust")) {
+            return milvus::FailureCStatus(
+                milvus::ConfigInvalid,
+                "parquet reader backends must be one of [cpp, rust]");
+        }
+        milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
+            .SetParquetReaderBackends(backends);
+        return milvus::SuccessCStatus();
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
+
+const char*
+GetParquetReaderBackend(bool external) {
+    const auto backends =
+        milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
+            .GetParquetReaderBackends();
+    const auto& reader = external ? backends.external : backends.internal;
+    return reader == "rust" ? "rust" : "cpp";
+}
+
 void
 SetExternalVectorPartialNullAsRowNull(bool enabled) {
     milvus::storage::SetExternalVectorPartialNullAsRowNull(enabled);

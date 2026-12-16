@@ -111,14 +111,11 @@ func GetFileInfo(
 	cFormat := C.CString(format)
 	defer C.free(unsafe.Pointer(cFormat))
 
-	cProperties, err := MakePropertiesFromStorageConfig(storageConfig, nil)
+	cProperties, err := makeReadProperties(storageConfig, extfs)
 	if err != nil {
-		return nil, merr.Wrap(err, "failed to create properties")
+		return nil, err
 	}
 	defer C.loon_properties_free(cProperties)
-	if err := injectExternalSpecProperties(cProperties, extfs.CollectionID, extfs.Source, extfs.Spec); err != nil {
-		return nil, merr.Wrap(err, "inject extfs")
-	}
 
 	normalizedFilePath, err := normalizeExternalResolvedPath(filePath, cProperties, extfs)
 	if err != nil {

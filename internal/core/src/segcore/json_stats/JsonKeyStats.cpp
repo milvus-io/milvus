@@ -69,7 +69,9 @@
 #include "milvus-storage/column_groups.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/format/parquet/file_reader.h"
+#include "milvus-storage/format/parquet/parquet_format.h"
 #include "milvus-storage/format/parquet/parquet_format_reader.h"
+#include "milvus-storage/format/parquet/parquet_rust_format_reader.h"
 #include "milvus-storage/reader.h"
 #include "mmap/ChunkedColumnGroup.h"
 #include "mmap/Types.h"
@@ -339,12 +341,17 @@ BuildJsonStatsColumnFieldIds(const std::vector<std::string>& column_names,
 }
 
 std::shared_ptr<const milvus_storage::api::Properties>
-GetJsonStatsReadProperties() {
-    auto properties =
-        storage::LoonFFIPropertiesSingleton::GetInstance().GetProperties();
-    return properties
-               ? properties
-               : std::make_shared<const milvus_storage::api::Properties>();
+GetJsonStatsReadProperties(const storage::FileManagerContext& file_ctx) {
+    if (file_ctx.loon_ffi_properties != nullptr) {
+        return file_ctx.loon_ffi_properties;
+    }
+    auto& singleton = storage::LoonFFIPropertiesSingleton::GetInstance();
+    if (auto properties = singleton.GetProperties()) {
+        return properties;
+    }
+    auto properties = std::make_shared<milvus_storage::api::Properties>();
+    singleton.ApplyParquetReaderBackend(*properties);
+    return properties;
 }
 
 // Opens one JSON-stats projection synchronously and preserves its storage
@@ -395,13 +402,27 @@ ReadJsonStatsParquetMetadata(
             co_await storage::AcquireMetadataLoadSlotAsync(priority, token);
         storage::ThrowIfCancelled(token, "prepare JSON stats footer");
     }
-    auto reader =
-        std::make_shared<milvus_storage::parquet::ParquetFormatReader>(
+    auto backend_result = milvus_storage::parquet::GetReaderBackend(properties);
+    if (!backend_result.ok()) {
+        throw milvus_storage::ToSegcoreError(backend_result.status());
+    }
+    std::shared_ptr<milvus_storage::FormatReader> reader;
+    if (*backend_result == milvus_storage::parquet::Backend::Rust) {
+        reader =
+            std::make_shared<milvus_storage::parquet::ParquetRustFormatReader>(
+                fs,
+                file,
+                properties,
+                std::vector<std::string>{},
+                NoopParquetKeyRetriever);
+    } else {
+        reader = std::make_shared<milvus_storage::parquet::ParquetFormatReader>(
             fs,
             file,
             properties,
             std::vector<std::string>{},
             NoopParquetKeyRetriever);
+    }
     // The storage API cannot interrupt an issued open; keep the reader alive.
     arrow::Status status;
     if (use_async) {
@@ -2025,7 +2046,7 @@ JsonKeyStats::LoadShreddingMeta(
                 CreateColumnGroupParquetPath(prefix, group, ids[i]), i == 0);
         }
     }
-    const auto properties = GetJsonStatsReadProperties();
+    const auto properties = GetJsonStatsReadProperties(file_manager_context_);
     const auto& token = ctx->cancellation_token;
     const auto priority = milvus::ResolveLoadPriority(ctx);
     std::vector<JsonStatsParquetMetadata> metadata;
@@ -2234,7 +2255,7 @@ JsonKeyStats::LoadColumnGroup(
     }
     auto column_groups = std::make_shared<milvus_storage::api::ColumnGroups>();
     column_groups->push_back(std::move(column_group));
-    const auto properties = GetJsonStatsReadProperties();
+    const auto properties = GetJsonStatsReadProperties(file_manager_context_);
     const auto resolved_warmup_policy =
         milvus::segcore::getCacheWarmupPolicy(warmup_policy,
                                               /*is_vector=*/false,

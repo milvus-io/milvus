@@ -7472,7 +7472,8 @@ ChunkedSegmentSealedImpl::BuildJsonKeyStatsIndex(
     milvus::OpContext* op_ctx,
     const std::shared_ptr<milvus::proto::indexcgo::LoadJsonKeyIndexInfo>&
         info_proto,
-    const std::string& shard) {
+    const std::string& shard,
+    bool is_external_collection) {
     auto field_id = milvus::FieldId(info_proto->fieldid());
     CheckCancellation(op_ctx,
                       id_,
@@ -7510,7 +7511,7 @@ ChunkedSegmentSealedImpl::BuildJsonKeyStatsIndex(
     AssertInfo(fs != nullptr, "arrow file system is null");
 
     milvus::segcore::storagev2translator::JsonStatsLoadInfo load_info{
-        segment_instance_uid(), id_, shard};
+        segment_instance_uid(), id_, shard, is_external_collection};
     std::unique_ptr<
         milvus::cachinglayer::Translator<milvus::index::JsonKeyStats>>
         translator = std::make_unique<
@@ -7555,10 +7556,14 @@ ChunkedSegmentSealedImpl::LoadBatchJsonKeyIndexes(
                  op_ctx,
                  field_id = field_id,
                  info = info_proto,
+                 is_external = schema_snapshot->is_external_collection(),
                  &segment_load_info,
                  &committer]() {
                     auto slot = BuildJsonKeyStatsIndex(
-                        op_ctx, info, segment_load_info.GetInsertChannel());
+                        op_ctx,
+                        info,
+                        segment_load_info.GetInsertChannel(),
+                        is_external);
                     if (slot == nullptr) {
                         return;
                     }

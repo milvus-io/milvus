@@ -78,6 +78,7 @@
 #include "storage/ThreadPools.h"
 #include "storage/Types.h"
 #include "storage/Util.h"
+#include "storage/loon_ffi/property_singleton.h"
 #include "test_utils/AsyncLoadTestUtils.h"
 #include "test_utils/Constants.h"
 
@@ -1833,10 +1834,30 @@ class JsonStatsAsyncFileSystem : public arrow::fs::SubTreeFileSystem {
 
 class JsonStatsPreparationTest
     : public JsonKeyStatsUploadLoadTest,
-      public ::testing::WithParamInterface<std::tuple<bool, bool>> {};
+      public ::testing::WithParamInterface<
+          std::tuple<bool, bool, std::string>> {
+ protected:
+    void
+    SetUp() override {
+        JsonKeyStatsUploadLoadTest::SetUp();
+        auto& singleton = storage::LoonFFIPropertiesSingleton::GetInstance();
+        previous_backends_ = singleton.GetParquetReaderBackends();
+        const auto& backend = std::get<2>(GetParam());
+        singleton.SetParquetReaderBackends({backend, backend});
+    }
+
+    void
+    TearDown() override {
+        storage::LoonFFIPropertiesSingleton::GetInstance()
+            .SetParquetReaderBackends(previous_backends_);
+        JsonKeyStatsUploadLoadTest::TearDown();
+    }
+
+    storage::ParquetReaderBackends previous_backends_;
+};
 
 TEST_P(JsonStatsPreparationTest, PinsModeAndPreservesLegacyLayout) {
-    const auto [use_async, with_meta] = GetParam();
+    const auto [use_async, with_meta, reader_backend] = GetParam();
     InitContext();
     PrepareData({R"({"int": 1, "array": [1]})", R"({"int": 2, "array": [2]})"});
     BuildAndUpload();
@@ -1912,19 +1933,30 @@ TEST_P(JsonStatsPreparationTest, PinsModeAndPreservesLegacyLayout) {
     EXPECT_FALSE(load_index_->GetShreddingFields("/int").empty());
     EXPECT_EQ(fs->async_opens.load() > 0, use_async);
     EXPECT_EQ(fs->sync_footer_opens.load(), parquet_files);
+    const bool is_rust_backend = (reader_backend == "rust");
     for (const auto& [path, file] : fs->footer_files) {
-        EXPECT_EQ(
-            !file->DirectReadCalls().empty() || file->AsyncReadCalls() > 0,
-            use_async);
-        if (use_async)
+        if (use_async) {
+            EXPECT_TRUE(!file->DirectReadCalls().empty() ||
+                        file->AsyncReadCalls() > 0);
             EXPECT_EQ(file->ReadAtCalls(), 0);
+        } else if (is_rust_backend) {
+            // Rust Parquet shares its NonBlockingRandomAccessFile path across
+            // sync open() and open_async() (matching Vortex), so footer reads
+            // still issue ReadAtAsyncInto when the file supports it.
+            EXPECT_FALSE(file->DirectReadCalls().empty());
+            EXPECT_EQ(file->ReadAtCalls(), 0);
+        } else {
+            EXPECT_TRUE(file->DirectReadCalls().empty() &&
+                        file->AsyncReadCalls() == 0);
+        }
     }
     VerifyPathInShredding("/int");
     VerifyPathInShared("/array");
 }
 
 TEST_P(JsonStatsPreparationTest, FailedPreparationCanBeRetried) {
-    const auto [use_async, with_meta] = GetParam();
+    const auto [use_async, with_meta, reader_backend] = GetParam();
+    (void)reader_backend;
     InitContext();
     PrepareData({R"({"int": 1})", R"({"int": 2})"});
     BuildAndUpload();
@@ -1970,10 +2002,103 @@ TEST_P(JsonStatsPreparationTest, FailedPreparationCanBeRetried) {
     EXPECT_EQ(load_index_->Count(), data_.size());
 }
 
-INSTANTIATE_TEST_SUITE_P(JsonStatsPreparationModes,
-                         JsonStatsPreparationTest,
-                         ::testing::Combine(::testing::Bool(),
-                                            ::testing::Bool()));
+INSTANTIATE_TEST_SUITE_P(
+    JsonStatsPreparationModes,
+    JsonStatsPreparationTest,
+    ::testing::Combine(::testing::Bool(),
+                       ::testing::Bool(),
+                       ::testing::Values(std::string("cpp"),
+                                         std::string("rust"))));
+
+TEST_F(JsonKeyStatsUploadLoadTest, TranslatorRoutesExternalAutoToRustBackend) {
+    using milvus::segcore::storagev2translator::JsonStatsLoadInfo;
+    using milvus::segcore::storagev2translator::JsonStatsTranslator;
+
+    InitContext();
+    PrepareData({R"({"int": 1, "array": [1]})", R"({"int": 2, "array": [2]})"});
+    BuildAndUpload();
+    const auto prefix = storage::GenRemoteJsonStatsPathPrefix(chunk_manager_,
+                                                              index_build_id_,
+                                                              index_version_,
+                                                              collection_id_,
+                                                              partition_id_,
+                                                              segment_id_,
+                                                              field_id_);
+
+    auto info = std::make_shared<proto::indexcgo::LoadJsonKeyIndexInfo>();
+    info->set_collectionid(collection_id_);
+    info->set_partitionid(partition_id_);
+    info->set_fieldid(field_id_);
+    info->set_buildid(index_build_id_);
+    info->set_version(index_version_);
+    *info->mutable_schema() = field_meta_.field_schema;
+    for (const auto& file : index_files_) {
+        info->add_files(file);
+    }
+    info->set_load_priority(proto::common::LoadPriority::HIGH);
+    info->set_enable_mmap(true);
+    info->set_mmap_dir_path(TestLocalPath + "mmap-file");
+    info->set_warmup_policy("disable");
+    info->set_base_path(prefix);
+
+    auto make_tracking_fs = [&] {
+        auto tracked = std::make_shared<JsonStatsAsyncFileSystem>(fs_);
+        for (const auto& name : index_files_) {
+            if (name.find(JSON_STATS_SHREDDING_DATA_PATH) ==
+                std::string::npos) {
+                continue;
+            }
+            auto file = fs_->OpenInputFile(prefix + "/" + name).ValueOrDie();
+            auto bytes =
+                file->ReadAt(0, file->GetSize().ValueOrDie()).ValueOrDie();
+            tracked->footer_files.emplace(
+                prefix + "/" + name,
+                std::make_shared<test::ControlledDirectReadFile>(
+                    std::vector<uint8_t>(bytes->data(),
+                                         bytes->data() + bytes->size())));
+        }
+        return tracked;
+    };
+
+    auto& singleton = storage::LoonFFIPropertiesSingleton::GetInstance();
+    const auto prev_backends = singleton.GetParquetReaderBackends();
+    const bool prev_async = milvus::storage::LoadAsyncReadEnabled();
+    auto restore = folly::makeGuard([&] {
+        singleton.SetParquetReaderBackends(prev_backends);
+        milvus::storage::SetLoadAsyncReadEnabled(prev_async);
+    });
+    singleton.SetParquetReaderBackends({"cpp", "rust"});
+    milvus::storage::SetLoadAsyncReadEnabled(false);
+
+    for (const bool is_external : {false, true}) {
+        auto tracked_fs = make_tracking_fs();
+        ASSERT_FALSE(tracked_fs->footer_files.empty());
+        JsonStatsTranslator translator(
+            JsonStatsLoadInfo{is_external ? uint64_t{102} : uint64_t{101},
+                              segment_id_,
+                              "json-stats-auto-backend",
+                              is_external},
+            info,
+            chunk_manager_,
+            tracked_fs);
+        auto cells = translator.get_cells(nullptr, {0});
+        ASSERT_EQ(cells.size(), 1);
+        EXPECT_EQ(cells[0].second->Count(), data_.size());
+        for (const auto& [path, file] : tracked_fs->footer_files) {
+            if (is_external) {
+                EXPECT_FALSE(file->DirectReadCalls().empty()) << path;
+                EXPECT_EQ(file->ReadAtCalls(), 0) << path;
+            } else {
+                EXPECT_TRUE(file->DirectReadCalls().empty()) << path;
+            }
+        }
+    }
+    if (auto shared = singleton.GetProperties()) {
+        EXPECT_EQ(
+            std::get<std::string>(shared->at(PROPERTY_READER_PARQUET_BACKEND)),
+            "cpp");
+    }
+}
 
 TEST_F(JsonKeyStatsUploadLoadTest,
        MetadataWaitsForSharedSlotAndCancelsWithoutIO) {
