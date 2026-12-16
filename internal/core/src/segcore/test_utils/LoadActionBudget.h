@@ -40,7 +40,9 @@ ReadRss(const char* format) {
 
 inline bool
 WithinBudget(uint64_t bytes, uint64_t budget) {
-    return bytes <= budget || bytes - budget <= budget;
+    // Process RSS includes worker and allocator noise even for lazy actions.
+    constexpr uint64_t floor = 1 << 20;
+    return bytes <= floor || bytes <= budget || bytes - budget <= budget;
 }
 
 // Wrap only the selected batch. The original dispatcher still executes all

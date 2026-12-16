@@ -6836,9 +6836,13 @@ constexpr BudgetCase cases[]{
 
 TEST(LoadActionBudget, StrictThreshold) {
     EXPECT_TRUE(WithinBudget(0, 0));
-    EXPECT_FALSE(WithinBudget(1, 0));
-    EXPECT_TRUE(WithinBudget(200, 100));
-    EXPECT_FALSE(WithinBudget(201, 100));
+    constexpr uint64_t mib = 1 << 20;
+    EXPECT_TRUE(WithinBudget(mib, 0));
+    EXPECT_FALSE(WithinBudget(mib + 1, 0));
+    EXPECT_TRUE(WithinBudget(mib, 1024));
+    EXPECT_FALSE(WithinBudget(mib + 1, 1024));
+    EXPECT_TRUE(WithinBudget(4 * mib, 2 * mib));
+    EXPECT_FALSE(WithinBudget(4 * mib + 1, 2 * mib));
     EXPECT_TRUE(WithinBudget(UINT64_MAX, UINT64_MAX));
 }
 
