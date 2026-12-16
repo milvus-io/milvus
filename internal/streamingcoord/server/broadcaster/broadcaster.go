@@ -5,6 +5,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 
+	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 )
@@ -21,7 +22,15 @@ func IsBroadcastTaskNotCreated(err error) bool {
 	return errors.Is(err, ErrBroadcastTaskNotCreated)
 }
 
+// DataViewSource supplies local refs for business ACKs and exact recovery.
+type DataViewSource struct {
+	qviews.DataViewRefProvider
+	Refresh func(context.Context, int64) (qviews.DataViewRef, error)
+}
+
 type Broadcaster interface {
+	AttachDataViews(context.Context, DataViewSource) error
+
 	// WithResourceKeys sets the resource keys of the broadcast operation.
 	// It will acquire locks of the resource keys and return the broadcast api.
 	// Once the broadcast api is returned, the Close() method of the broadcast api should be called to release the resource safely.

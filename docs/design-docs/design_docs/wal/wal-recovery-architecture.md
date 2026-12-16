@@ -75,8 +75,10 @@ not PChannel shares. QueryView release uses priority 5, build/ready the immutabl
 (default 0; shared build uses the maximum pending dependency priority),
 and ordinary data work -5 (promoted to 5 under recovery-tail pressure).
 Broadcast ACKs run in independent retry goroutines. Each VChannel and the
-CChannel preserve FIFO order. A PChannel-wide task orders all lanes. BARRIER
-holds later in-scope L1/L0 persistence until the local consuming ACK succeeds.
+CChannel preserve FIFO order. A PChannel-wide task orders all lanes. ForcePromote
+can bypass earlier ACKs to enable broadcast repair and still gates later
+ordinary tasks on the PChannel. BARRIER holds later in-scope L1/L0
+persistence until the local consuming ACK succeeds.
 See [Broadcast ACK ordering modes](broadcast_ack_mode.md).
 Standalone QueryView notifications use independent goroutines.
 See the

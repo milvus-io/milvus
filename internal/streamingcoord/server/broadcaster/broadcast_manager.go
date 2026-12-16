@@ -165,8 +165,8 @@ func newBroadcastTaskManager(protos []*streamingpb.BroadcastTask) *broadcastTask
 				pendingAckCallbackTasks = append(pendingAckCallbackTasks, task)
 			}
 		case streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_REPLICATED:
-			// The task is recovered from the remote cluster, so it doesn't hold the resource lock.
-			// but the task execution order should be protected by the order of broadcastID (by ackCallbackScheduler)
+			// Replicated tasks bypass admission locks. The callback scheduler
+			// orders conflicting AckAll callbacks by CChannel TimeTick.
 			if task.isControlChannelAcked() || isAllDone(task.task) {
 				pendingAckCallbackTasks = append(pendingAckCallbackTasks, task)
 			}
@@ -215,6 +215,7 @@ type broadcastTaskManager struct {
 	// mu protects task membership and the idempotency index. Never acquire a
 	// published task's lock while holding mu; immutable task attributes are safe.
 	mu                 *sync.Mutex
+	dataViews          *DataViewSource
 	tasks              map[uint64]*broadcastTask // map the broadcastID to the broadcastTaskState
 	schemaTasks        *schemaTaskIndex
 	idempotencyIndex   *idempotencyIndex // map the idempotency key to the broadcastID that owns it
@@ -486,6 +487,9 @@ func (bm *broadcastTaskManager) Close() {
 	bm.broadcastScheduler.Close()
 	bm.lifetime.Wait()
 	bm.ackScheduler.Close()
+	for _, task := range bm.tasks {
+		task.releaseDataViewRefs()
+	}
 }
 
 // getOrAddBroadcastTask resolves the idempotency scope and registers the task in
@@ -536,6 +540,7 @@ func (bm *broadcastTaskManager) getOrAddBroadcastTask(
 	// process. It builds no shared state, but it is cheap enough to hold bm.mu across
 	// at DDL frequency.
 	newIncomingTask := newBroadcastTaskFromBroadcastMessage(msg, bm.metrics, bm.ackScheduler)
+	newIncomingTask.dataViews = bm.dataViews
 	newIncomingTask.SetLogger(bm.Logger())
 	newIncomingTask.WithResourceKeyLockGuards(guards)
 	bm.tasks[broadcastID] = newIncomingTask
@@ -563,6 +568,7 @@ func (bm *broadcastTaskManager) getOrCreateBroadcastTask(msg message.ImmutableMe
 	}
 
 	newBroadcastTask := newBroadcastTaskFromImmutableMessage(msg, bm.metrics, bm.ackScheduler)
+	newBroadcastTask.dataViews = bm.dataViews
 	newBroadcastTask.SetLogger(bm.Logger())
 	bm.tasks[bh.BroadcastID] = newBroadcastTask
 	newBroadcastTask.schemaTasks = bm.schemaTasks

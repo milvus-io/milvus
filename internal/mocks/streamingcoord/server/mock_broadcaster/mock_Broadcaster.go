@@ -70,6 +70,53 @@ func (_c *MockBroadcaster_Ack_Call) RunAndReturn(run func(context.Context, messa
 	return _c
 }
 
+// AttachDataViews provides a mock function with given fields: _a0, _a1
+func (_m *MockBroadcaster) AttachDataViews(_a0 context.Context, _a1 broadcaster.DataViewSource) error {
+	ret := _m.Called(_a0, _a1)
+
+	if len(ret) == 0 {
+		panic("no return value specified for AttachDataViews")
+	}
+
+	var r0 error
+	if rf, ok := ret.Get(0).(func(context.Context, broadcaster.DataViewSource) error); ok {
+		r0 = rf(_a0, _a1)
+	} else {
+		r0 = ret.Error(0)
+	}
+
+	return r0
+}
+
+// MockBroadcaster_AttachDataViews_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'AttachDataViews'
+type MockBroadcaster_AttachDataViews_Call struct {
+	*mock.Call
+}
+
+// AttachDataViews is a helper method to define mock.On call
+//   - _a0 context.Context
+//   - _a1 broadcaster.DataViewSource
+func (_e *MockBroadcaster_Expecter) AttachDataViews(_a0 interface{}, _a1 interface{}) *MockBroadcaster_AttachDataViews_Call {
+	return &MockBroadcaster_AttachDataViews_Call{Call: _e.mock.On("AttachDataViews", _a0, _a1)}
+}
+
+func (_c *MockBroadcaster_AttachDataViews_Call) Run(run func(_a0 context.Context, _a1 broadcaster.DataViewSource)) *MockBroadcaster_AttachDataViews_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(broadcaster.DataViewSource))
+	})
+	return _c
+}
+
+func (_c *MockBroadcaster_AttachDataViews_Call) Return(_a0 error) *MockBroadcaster_AttachDataViews_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockBroadcaster_AttachDataViews_Call) RunAndReturn(run func(context.Context, broadcaster.DataViewSource) error) *MockBroadcaster_AttachDataViews_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // Close provides a mock function with no fields
 func (_m *MockBroadcaster) Close() {
 	_m.Called()

@@ -91,3 +91,12 @@ func Release() {
 	}
 	singleton.Get().Close()
 }
+
+// AttachDataViews restores broadcast references before DataCoord starts GC.
+func AttachDataViews(ctx context.Context, source broadcaster.DataViewSource) error {
+	b, err := GetWithContext(ctx)
+	if err != nil {
+		return err
+	}
+	return b.AttachDataViews(ctx, source)
+}

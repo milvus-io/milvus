@@ -299,6 +299,55 @@ func TestPChannelAckOrdersControlAndBusinessLanes(t *testing.T) {
 	require.True(t, barrier.Allows("p_1v0", 30))
 }
 
+func TestForcePromoteBypassesRetryingBarrierAndOrdersLaterAcks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		barrier := &moduleapi.FlushBarrier{}
+		m := newBroadcastAckModule(moduleapi.Runtime{FlushBarrier: barrier})
+		defer m.Close()
+		m.retryDelay = time.Millisecond
+		tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
+		events := make(chan uint64, 2)
+		promoted := make(chan struct{})
+		var attempts int
+		m.ack = func(ctx context.Context, msg message.ImmutableMessage) error {
+			if msg.TimeTick() == 10 {
+				attempts++
+				return merr.ErrServiceNotReady
+			}
+			events <- msg.TimeTick()
+			if msg.TimeTick() == 20 {
+				select {
+				case <-promoted:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			return nil
+		}
+		barrier.BlockAfter("p_1v0", 10, 10)
+		m.Accept(tracker.Track(ackLaneMessage(t, "p_1v0", 10, message.OptBuildBroadcastAckBarrier())))
+		time.Sleep(time.Second)
+		synctest.Wait()
+		require.Greater(t, attempts, 1)
+
+		promote := newBroadcastAckMessageWith(t, message.NewAlterReplicateConfigMessageBuilderV2().
+			WithHeader(&message.AlterReplicateConfigMessageHeader{ForcePromote: true}).
+			WithBody(&message.AlterReplicateConfigMessageBody{}).
+			WithClusterLevelBroadcast(message.ClusterChannels{Channels: []string{"p"}, ControlChannel: funcutil.GetControlChannel("p")}, message.OptBuildBroadcastAckSyncUp()), 2, 20)
+		m.Accept(tracker.Track(promote))
+		m.Accept(tracker.Track(ackLaneMessage(t, "p_2v0", 30)))
+		synctest.Wait()
+		require.EqualValues(t, 20, awaitAckEvent(t, events))
+		require.Empty(t, events)
+
+		close(promoted)
+		synctest.Wait()
+		require.EqualValues(t, 30, awaitAckEvent(t, events))
+		require.False(t, barrier.Allows("p_1v0", 30))
+		require.Zero(t, tracker.CompletedPoint().TimeTick)
+	})
+}
+
 func TestBroadcastAckStagedRetryOrder(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		barrier := &moduleapi.FlushBarrier{}

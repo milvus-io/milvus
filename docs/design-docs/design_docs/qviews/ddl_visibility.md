@@ -94,6 +94,11 @@ GrowingRuntime does not implement their time-based visibility effects. The
 local Summary-backed adaptor supports SN Delete bootstrap; remote QN delivery
 is still outside this extraction.
 
+Both operations request [SYNC_UP](../wal/broadcast_ack_module.md#truncate-and-partition-drop).
+Business ACKs record the per-shard cuts after prefix flush. Truncate AckOnce
+sets the compaction guard. Both operations retire data in CChannel-ordered
+AckAll without a pre-cut DataView pin.
+
 Truncate's callback calls `resource.Resource().Refresh` directly. The package-level
 accessor in `internal/views/coord/resource` exposes the Coordinator's shared
 QueryView infrastructure without forwarding through QueryCoord RPCs. DataCoord

@@ -4,6 +4,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -105,6 +106,9 @@ func (br *BroadcastResult[H, B]) GetVChannelsWithoutControlChannel() []string {
 
 // AppendResult is the result of append operation.
 type AppendResult struct {
+	// DataView is borrowed for the duration of AckAll only.
+	DataView               func() *viewpb.DataViewOfCollection
+	AckDataVersion         *viewpb.DataVersion
 	MessageID              MessageID
 	LastConfirmedMessageID MessageID
 	TimeTick               uint64
