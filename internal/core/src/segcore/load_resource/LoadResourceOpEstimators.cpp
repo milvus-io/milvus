@@ -196,19 +196,27 @@ AddTextBuildPeak(const FieldMeta& field,
         nullable ? SaturatingMultiply(docs, 2 * sizeof(size_t)) : 0;
     // Scalar Gather reuses one batch of strings, even for a large binlog.
     constexpr auto batch = kTextLobIndexBuildBatchSize;
-    uint64_t gather_bytes = 0;
+    uint64_t batch_bytes = 0;
     if (gather) {
         constexpr auto slot_bytes = sizeof(int64_t) + sizeof(std::string) +
                                     sizeof(std::string_view) + sizeof(bool) +
                                     sizeof(uint8_t);
-        gather_bytes =
+        batch_bytes =
             SaturatingAdd(batch * slot_bytes,
                           SaturatingMultiply(std::min<uint64_t>(docs, batch),
                                              field.get_sizeof()));
+    } else if (field.uses_element_text_domain()) {
+        // The cursor limits parents, while StructTextValues grows per element.
+        // Allow capacity growth for the views and optional validity vector.
+        const auto elements =
+            std::min<uint64_t>(docs, TextDocumentCount(field, batch));
+        const auto slot_bytes =
+            sizeof(std::string_view) + (nullable ? sizeof(bool) : 0);
+        batch_bytes = SaturatingMultiply(elements, 2 * slot_bytes);
     }
     const auto scratch =
         SaturatingAdd(tantivy::DEFAULT_OVERALL_MEMORY_BUDGET_IN_BYTES,
-                      SaturatingAdd(null_offsets, gather_bytes));
+                      SaturatingAdd(null_offsets, batch_bytes));
     ledger.RecordSerialPeak(SerialPeakGroup::TextWriterScratch, {scratch});
     ledger.RecordSerialPeak(SerialPeakGroup::TextActiveBuildPeak,
                             {},

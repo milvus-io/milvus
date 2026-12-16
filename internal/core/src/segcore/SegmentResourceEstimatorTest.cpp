@@ -838,6 +838,20 @@ TEST_F(SegmentResourceEstimatorTest, DefaultStructTextSourceOnlyWhenScanned) {
     const auto bytes = mapped.profile.added_usage.disk_bytes;
     EXPECT_GE(bytes, 1000 * sizeof(uint64_t) + 3000 * sizeof(uint32_t));
     EXPECT_LT(bytes, fallback.profile.added_usage.disk_bytes);
+    // Isolate the struct scan from default column and writer overhead.
+    load_resource::PreparedResourcePlan plan;
+    plan.fields = layout;
+    plan.rows = 1000;
+    plan.ops.emplace_back(
+        load_resource::BuildTextIndexOp{id, 3000, true, true});
+    const auto scan = load_resource::EstimatePreparedResourcePlan(plan, {});
+    const auto writer = tantivy::DEFAULT_OVERALL_MEMORY_BUDGET_IN_BYTES;
+    const auto views = 3000 * sizeof(std::string_view);
+    EXPECT_GE(scan.profile.private_overhead.memory_bytes,
+              writer + views + 3000 * 2 * sizeof(size_t));
+    EXPECT_GE(scan.non_evictable.memory_bytes,
+              writer + views + 3000 * 2 * sizeof(size_t) +
+                  index::kScalarIndexFixedResidentBytes);
     EXPECT_EQ(mapped.non_evictable.disk_bytes, bytes);
     EXPECT_GT(mapped.profile.private_overhead.memory_bytes,
               tantivy::DEFAULT_OVERALL_MEMORY_BUDGET_IN_BYTES);
