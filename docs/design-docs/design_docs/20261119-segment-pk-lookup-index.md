@@ -150,6 +150,16 @@ operators, `Contain(const T&)` (O(log n) point membership, no row bitmap) and
 SORTED-segment order-by contract). The predicate surface is inherited, so
 consumers keep using the existing In/Range operators through the interface.
 
+`FindFirstN` dedups by PK value (review #4830548202): each value appears at
+most once in the result, as its **largest unfiltered row offset** — the
+latest-per-key semantics pk2offset already implements
+(`InsertRecord.h` `find_first_n_by_index` / `find_first_n_element_by_index`).
+STL_SORT sorts by value alone (`IndexStructure::operator<` compares only the
+value), so a value's rows are contiguous but their relative order is
+unspecified: `FindFirstN` scans the whole group and emits the maximum passing
+offset. `has_more` is true whenever a passing group exists beyond the filled
+`limit`; `limit <= 0` means "no limit" (all groups).
+
 Segcore dispatches against `IPkLookupReader`, not against the concrete
 STL_SORT reader: the interface is what keeps `STL_SORT` (and any future
 implementation) **operator-set equivalent to `data_sorted`** on the shared
@@ -342,8 +352,8 @@ Replace the 13 `if (is_sorted_by_pk_)` branch points with priority dispatch —
 | 3 | `search_batch_pks` | `cpp:5198` | sorted scan + ts | one `In(K)` over dedup'd keys + per-offset value lookup, then the same insert-ts filter (review #56179: no per-key N-bit bitmap) |
 | 4 | `pk_range` | `cpp:5491` | sorted range | `IPkLookupReader::Range` (single-sided) |
 | 5 | `pk_binary_range` | `cpp:5594` | sorted range | `IPkLookupReader::Range` (two-sided) |
-| 6 | `find_first_n` | `cpp:5705` | bitset order scan | `IPkLookupReader::FindFirstN` (PK-ordered offsets) |
-| 7 | `find_first_n_element` | `cpp:5769` | + cursor restore | lazy pk2offset (PK-ordered, equivalent) |
+| 6 | `find_first_n` | `cpp:5705` | sorted column scan, deduped (latest passing row per PK group) | `IPkLookupReader::FindFirstN` (PK-ordered, latest offset per PK) |
+| 7 | `find_first_n_element` | `cpp:5769` | + cursor restore, deduped (last doc of each PK group) | lazy pk2offset (PK-ordered, equivalent, latest doc per PK) |
 | 8 | Go PK-order merge | `schema.go:4203` | PK order | PK-ordered output via lazy pk2offset |
 
 **Fixed implementation (`STL_SORT`)**: the in-repo STL_SORT scalar index is the
@@ -361,7 +371,28 @@ above runs on the same in-repo reader.
 **Bonus**: the `LoadScalarIndex` skip (`cpp:1262`), today gated on
 `is_sorted_by_pk_`, generalizes to "skip user PK scalar index when the segment
 has any PK access path (`data_sorted` or `pk_indexed`)" — `pk_indexed`
-inherits a memory saving that only `data_sorted` had.
+inherits a memory saving that only `data_sorted` had. Loading the system PK
+lookup index itself is **replace-tolerant** (treated like `is_replace`): it
+erases only user (`pk_index_type == UNKNOWN`) registrations and never the
+coexisting PK lookup registration on the same field (review #4830548591).
+
+**Dedup is part of the PK-order contract** (review #4830548202): every PK's rows
+form one group, and both access paths emit one row per group — `pk_indexed`
+scans each value group and picks the largest unfiltered offset (`data_` has no
+timestamp, so the offset is the only monotonic quantity); `data_sorted` scans
+the sorted column, where a group's rows are adjacent, and picks the group's last
+passing row. `find_first_n_element` emits only the **last** document of each PK
+group, which is also the row the query-iterator cursor resolves back to on
+resumption (`find_sorted_pk_last_doc_offset`). This dedup is a **behavior
+correction on the `data_sorted` path**, which previously returned every passing
+row — order-by-PK queries and query iterators showed duplicate PKs. Caveat:
+`data_sorted` is produced by `MergeSort`, which breaks equal sort keys by reader
+index, not by timestamp, so a group's internal order is column order, not
+timestamp order. For the dominant paths (import rows sharing a commit timestamp,
+normal upserts) the two orders coincide and both access paths pick the same row;
+they can diverge only for a PK whose rows carry strictly decreasing timestamps
+across merge-sorted inputs — a pathological pattern where either representative
+remains a valid PK-deduped result.
 
 ### Compaction (DataNode)
 
