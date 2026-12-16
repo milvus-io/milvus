@@ -49,7 +49,7 @@ func TestQueryTaskReportsSchedulerPhases(t *testing.T) {
 	defer sched.Close()
 
 	// An empty collection name stops the task after dispatch, before it needs a backend.
-	mockTest(t, (*metacache.MetaCache).GetCollectionID, int64(0), context.Canceled)
+	mockTest(t, (*metacache.MetaCache).GetCollectionInfo, &collectionInfo{Schema: createTestSchema()}, nil)
 	mockTest(t, (*metacache.MetaCache).AllocID, int64(1), nil)
 	task := NewQueryTask(ctx, &namespaceRequeryMockNode{}, &milvuspb.QueryRequest{}, nil, &internalpb.RetrieveRequest{}, newTestCache(), false)
 	require.NoError(t, sched.DqQueue.Enqueue(task))
@@ -79,7 +79,6 @@ func TestDQLSchedulerTimestampAllocation(t *testing.T) {
 			require.NoError(t, err)
 			defer sched.Close()
 
-			mockTest(t, (*metacache.MetaCache).GetCollectionID, int64(100), nil)
 			mockTest(t, (*metacache.MetaCache).GetCollectionInfo, &collectionInfo{Schema: createTestSchema(), CollectionTTL: tc.ttl}, nil)
 			query := NewQueryTask(ctx, node, &milvuspb.QueryRequest{
 				ConsistencyLevel:   commonpb.ConsistencyLevel_Strong,
