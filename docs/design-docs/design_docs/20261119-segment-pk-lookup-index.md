@@ -181,6 +181,20 @@ and does not rewrite existing artifacts or make an older binary compatible.
 
 ## Verification
 
+The Proxy management endpoint
+`GET /api/v1/_dc/segments?in=dc&collection_id=<id>` reports
+`pk_lookup_ready` for flushed segments with a known schema. DataCoord
+evaluates the current policy on each request. This field describes the PK
+condition only. It can be false after flush while the lookup is building,
+and true with `is_sorted=false` after publication. An omitted value means
+readiness is unknown. The field is computed without persisting extra metadata.
+
+For Mix and ForceMerge tests, wait for the same source IDs across polls.
+For each unsorted source verify visibility and PK readiness, and check any
+required user indexes separately. Backup tests only need stable flushed
+sources with the expected row count. Check handoff by observing placements
+of the plan targets, retirement of the sources and the subsequent search.
+
 Exercise both PK types with shuffled keys, tiny segments and no user index.
 Check the manifest revision, negative summary ID, positive build ID, artifact
 files and task retirement. Repeat with a user scalar index on the PK.
@@ -199,7 +213,7 @@ against the object listing and count sort compactions separately. Exclude WAL
 and subsequent user-index writes. The ratio varies with vector dimension,
 compression, segment size and key distribution.
 
-## Appendix A:## Appendix A:## Appendix B: the SPARSE scheme (removed) — mechanism record and why not a full B+Tree
+## Appendix A. The retired SPARSE scheme and its relationship to B+ trees
 
 **Removal decision**: SPARSE (barrier + pages + leaf links) has been removed
 from the main scheme; the slot it would have occupied is closed — the
