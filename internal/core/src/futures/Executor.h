@@ -12,6 +12,7 @@
 #pragma once
 
 #include <memory>
+#include <folly/Executor.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
 #include <folly/executors/task_queue/PriorityLifoSemMPMCQueue.h>
 #include <folly/system/HardwareConcurrency.h>
@@ -19,9 +20,10 @@
 namespace milvus::futures {
 
 namespace ExecutePriority {
-const int LOW = 2;
-const int NORMAL = 1;
-const int HIGH = 0;
+// Folly priorities are relative to MID_PRI, not queue indices.
+inline constexpr auto LOW = folly::Executor::LO_PRI;
+inline constexpr auto NORMAL = folly::Executor::MID_PRI;
+inline constexpr auto HIGH = folly::Executor::HI_PRI;
 }  // namespace ExecutePriority
 
 folly::CPUThreadPoolExecutor*

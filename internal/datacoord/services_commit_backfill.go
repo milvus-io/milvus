@@ -683,6 +683,9 @@ func (s *Server) classifyOneBackfillSegment(ctx context.Context, bucket string, 
 					updates.DropColumns = append(updates.DropColumns, op.Columns...)
 				}
 			}
+		} else if len(updates.DropColumns) > 0 {
+			unit.commit.CatalogMutation.Operators = append(unit.commit.CatalogMutation.Operators,
+				meta.InvalidateReplacedFieldCounts(segID, updates.DropColumns))
 		}
 		if omitted || projection != nil {
 			unit.commit.InspectedManifest = segInfo.GetManifestPath()

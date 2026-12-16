@@ -387,7 +387,8 @@ func collectSearchParamKeyFeatures(params []*commonpb.KeyValuePair, scope search
 }
 
 // collectQueryParamKeyFeatures marks the query_params features: group_by_fields
-// and order_by_fields by presence, ignore_growing by its effective value.
+// and order_by_fields by presence, ignore_growing by its effective value, and
+// calc_distance by key presence.
 func collectQueryParamKeyFeatures(params []*commonpb.KeyValuePair, set *featureusage.FeatureSet) {
 	if set == nil {
 		return
@@ -402,6 +403,8 @@ func collectQueryParamKeyFeatures(params []*commonpb.KeyValuePair, set *featureu
 			if b, err := strconv.ParseBool(kv.GetValue()); err == nil && b {
 				set.Set(featureusage.FeatureIgnoreGrowing)
 			}
+		case CalcDistanceKey:
+			set.Set(featureusage.FeatureCalcDistance)
 		}
 	}
 }

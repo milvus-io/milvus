@@ -94,6 +94,12 @@ InitS3CrtQueueSizes(uint32_t crt_queue_sizes) {
     CGO_CATCH_AND_RETURN_CSTATUS
 }
 
+uint32_t
+GetS3CrtQueueSizes() {
+    return milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
+        .GetS3CrtQueueSizes();
+}
+
 CStatus
 InitAzureForceFlatNamespace(bool enabled) {
     try {

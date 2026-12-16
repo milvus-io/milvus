@@ -132,7 +132,7 @@ type Meta struct {
 	Mu      lock.RWMutex // guards jobs and tasks
 	Jobs    map[int64]ImportJob
 	tasks   *importTasks
-	Catalog metastore.DataCoordCatalog
+	Catalog metastore.GenericCatalog
 }
 
 func normalizeImportVersion(jobVersion internalpb.ImportVersion) (internalpb.ImportVersion, error) {
@@ -171,11 +171,11 @@ func normalizeImportJobAutoCommit(ctx context.Context, job *datapb.ImportJob) {
 		mlog.FieldJobID(job.GetJobID()), mlog.String("state", job.GetState().String()))
 }
 
-func NewImportMeta(ctx context.Context, catalog metastore.DataCoordCatalog, alloc allocator.Allocator, mt *meta.Meta) (ImportMeta, error) {
+func NewImportMeta(ctx context.Context, catalog metastore.GenericCatalog, alloc allocator.Allocator, mt *meta.Meta) (ImportMeta, error) {
 	tasks := newImportTasks()
 
 	importMeta := &Meta{}
-	restoredReshardTasks, err := catalog.ListReshardTasks(ctx)
+	restoredReshardTasks, err := metastore.ListValues[*datapb.ReshardTask](ctx, catalog, metastore.ReshardTaskType, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -183,7 +183,7 @@ func NewImportMeta(ctx context.Context, catalog metastore.DataCoordCatalog, allo
 		t := newReshardTask(task, importMeta, mt, alloc)
 		tasks.add(t)
 	}
-	restoredImportTasksV3, err := catalog.ListImportTasksV3(ctx)
+	restoredImportTasksV3, err := metastore.ListValues[*datapb.ImportTaskV3](ctx, catalog, metastore.ImportTaskV3Type, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -191,7 +191,7 @@ func NewImportMeta(ctx context.Context, catalog metastore.DataCoordCatalog, allo
 		t := NewImportTaskV3(task, importMeta, mt, alloc)
 		tasks.add(t)
 	}
-	restoredPreImportTaskV3s, err := catalog.ListPreImportTasksV3(ctx)
+	restoredPreImportTaskV3s, err := metastore.ListValues[*datapb.PreImportTaskV3](ctx, catalog, metastore.PreImportTaskV3Type, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -200,15 +200,15 @@ func NewImportMeta(ctx context.Context, catalog metastore.DataCoordCatalog, allo
 		tasks.add(t)
 	}
 
-	restoredPreImportTasks, err := catalog.ListPreImportTasks(ctx)
+	restoredPreImportTasks, err := metastore.ListValues[*datapb.PreImportTask](ctx, catalog, metastore.PreImportTaskType, nil)
 	if err != nil {
 		return nil, err
 	}
-	restoredImportTasks, err := catalog.ListImportTasks(ctx)
+	restoredImportTasks, err := metastore.ListValues[*datapb.ImportTaskV2](ctx, catalog, metastore.ImportTaskType, nil)
 	if err != nil {
 		return nil, err
 	}
-	restoredJobs, err := catalog.ListImportJobs(ctx)
+	restoredJobs, err := metastore.ListValues[*datapb.ImportJob](ctx, catalog, metastore.ImportJobType, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -267,7 +267,7 @@ func (m *Meta) AddJob(ctx context.Context, job ImportJob) error {
 		merged.(*Job).ReadyVchannels = lo.Union(originJob.GetReadyVchannels(), job.GetReadyVchannels())
 		job = merged
 	}
-	err = m.Catalog.SaveImportJob(ctx, job.(*Job).ImportJob)
+	err = m.Catalog.Update(ctx, metastore.SaveImportJob(job.(*Job).ImportJob))
 	if err != nil {
 		return err
 	}
@@ -288,7 +288,7 @@ func (m *Meta) UpdateJob(ctx context.Context, jobID int64, actions ...UpdateJobA
 		for _, action := range actions {
 			action(updatedJob)
 		}
-		err := m.Catalog.SaveImportJob(ctx, updatedJob.(*Job).ImportJob)
+		err := m.Catalog.Update(ctx, metastore.SaveImportJob(updatedJob.(*Job).ImportJob))
 		if err != nil {
 			return err
 		}
@@ -333,7 +333,7 @@ func (m *Meta) RemoveJob(ctx context.Context, jobID int64) error {
 	m.Mu.Lock()
 	defer m.Mu.Unlock()
 	if _, ok := m.Jobs[jobID]; ok {
-		err := m.Catalog.DropImportJob(ctx, jobID)
+		err := m.Catalog.Update(ctx, metastore.DropImportJob(jobID))
 		if err != nil {
 			return err
 		}
@@ -347,29 +347,29 @@ func (m *Meta) AddTask(ctx context.Context, task ImportTask) error {
 	defer m.Mu.Unlock()
 	switch task.GetType() {
 	case PreImportTaskType:
-		err := m.Catalog.SavePreImportTask(ctx, task.(*PreImportTask).Task.Load())
+		err := m.Catalog.Update(ctx, metastore.SavePreImportTask(task.(*PreImportTask).Task.Load()))
 		if err != nil {
 			return err
 		}
 		m.tasks.add(task)
 	case ImportTaskType:
-		err := m.Catalog.SaveImportTask(ctx, task.(*Task).Task.Load())
+		err := m.Catalog.Update(ctx, metastore.SaveImportTask(task.(*Task).Task.Load()))
 		if err != nil {
 			return err
 		}
 		m.tasks.add(task)
 	case ReshardTaskType:
-		if err := m.Catalog.SaveReshardTask(ctx, task.(*reshardTask).task.Load()); err != nil {
+		if err := m.Catalog.Update(ctx, metastore.SaveReshardTask(task.(*reshardTask).task.Load())); err != nil {
 			return err
 		}
 		m.tasks.add(task)
 	case ImportTaskV3Type:
-		if err := m.Catalog.SaveImportTaskV3(ctx, task.(*importTaskV3).task.Load()); err != nil {
+		if err := m.Catalog.Update(ctx, metastore.SaveImportTaskV3(task.(*importTaskV3).task.Load())); err != nil {
 			return err
 		}
 		m.tasks.add(task)
 	case PreImportTaskV3Type:
-		if err := m.Catalog.SavePreImportTaskV3(ctx, task.(*preImportV3Task).task.Load()); err != nil {
+		if err := m.Catalog.Update(ctx, metastore.SavePreImportTaskV3(task.(*preImportV3Task).task.Load())); err != nil {
 			return err
 		}
 		m.tasks.add(task)
@@ -387,31 +387,31 @@ func (m *Meta) UpdateTask(ctx context.Context, taskID int64, actions ...UpdateAc
 		}
 		switch updatedTask.GetType() {
 		case PreImportTaskType:
-			err := m.Catalog.SavePreImportTask(ctx, updatedTask.(*PreImportTask).Task.Load())
+			err := m.Catalog.Update(ctx, metastore.SavePreImportTask(updatedTask.(*PreImportTask).Task.Load()))
 			if err != nil {
 				return err
 			}
 			// update memory task
 			task.(*PreImportTask).Task.Store(updatedTask.(*PreImportTask).Task.Load())
 		case ImportTaskType:
-			err := m.Catalog.SaveImportTask(ctx, updatedTask.(*Task).Task.Load())
+			err := m.Catalog.Update(ctx, metastore.SaveImportTask(updatedTask.(*Task).Task.Load()))
 			if err != nil {
 				return err
 			}
 			// update memory task
 			task.(*Task).Task.Store(updatedTask.(*Task).Task.Load())
 		case ReshardTaskType:
-			if err := m.Catalog.SaveReshardTask(ctx, updatedTask.(*reshardTask).task.Load()); err != nil {
+			if err := m.Catalog.Update(ctx, metastore.SaveReshardTask(updatedTask.(*reshardTask).task.Load())); err != nil {
 				return err
 			}
 			task.(*reshardTask).task.Store(updatedTask.(*reshardTask).task.Load())
 		case ImportTaskV3Type:
-			if err := m.Catalog.SaveImportTaskV3(ctx, updatedTask.(*importTaskV3).task.Load()); err != nil {
+			if err := m.Catalog.Update(ctx, metastore.SaveImportTaskV3(updatedTask.(*importTaskV3).task.Load())); err != nil {
 				return err
 			}
 			task.(*importTaskV3).task.Store(updatedTask.(*importTaskV3).task.Load())
 		case PreImportTaskV3Type:
-			if err := m.Catalog.SavePreImportTaskV3(ctx, updatedTask.(*preImportV3Task).task.Load()); err != nil {
+			if err := m.Catalog.Update(ctx, metastore.SavePreImportTaskV3(updatedTask.(*preImportV3Task).task.Load())); err != nil {
 				return err
 			}
 			task.(*preImportV3Task).task.Store(updatedTask.(*preImportV3Task).task.Load())
@@ -459,25 +459,25 @@ func (m *Meta) RemoveTask(ctx context.Context, taskID int64) error {
 	if task := m.tasks.get(taskID); task != nil {
 		switch task.GetType() {
 		case PreImportTaskType:
-			err := m.Catalog.DropPreImportTask(ctx, taskID)
+			err := m.Catalog.Update(ctx, metastore.DropPreImportTask(taskID))
 			if err != nil {
 				return err
 			}
 		case ImportTaskType:
-			err := m.Catalog.DropImportTask(ctx, taskID)
+			err := m.Catalog.Update(ctx, metastore.DropImportTask(taskID))
 			if err != nil {
 				return err
 			}
 		case ReshardTaskType:
-			if err := m.Catalog.DropReshardTask(ctx, taskID); err != nil {
+			if err := m.Catalog.Update(ctx, metastore.DropReshardTask(taskID)); err != nil {
 				return err
 			}
 		case ImportTaskV3Type:
-			if err := m.Catalog.DropImportTaskV3(ctx, taskID); err != nil {
+			if err := m.Catalog.Update(ctx, metastore.DropImportTaskV3(taskID)); err != nil {
 				return err
 			}
 		case PreImportTaskV3Type:
-			if err := m.Catalog.DropPreImportTaskV3(ctx, taskID); err != nil {
+			if err := m.Catalog.Update(ctx, metastore.DropPreImportTaskV3(taskID)); err != nil {
 				return err
 			}
 		}
@@ -525,7 +525,7 @@ func (m *Meta) HandleCommitVchannel(ctx context.Context, jobID int64, vchannel s
 	if job.GetState() == internalpb.ImportJobState_Uncommitted {
 		updatedJob := job.Clone()
 		updatedJob.(*Job).State = internalpb.ImportJobState_Committing
-		if err := m.Catalog.SaveImportJob(ctx, updatedJob.(*Job).ImportJob); err != nil {
+		if err := m.Catalog.Update(ctx, metastore.SaveImportJob(updatedJob.(*Job).ImportJob)); err != nil {
 			return err
 		}
 		m.Jobs[jobID] = updatedJob
@@ -553,7 +553,7 @@ func (m *Meta) HandleCommitVchannel(ctx context.Context, jobID int64, vchannel s
 	}
 	updatedJob := job.Clone()
 	updatedJob.(*Job).CommittedVchannels = append(updatedJob.GetCommittedVchannels(), vchannel)
-	if err := m.Catalog.SaveImportJob(ctx, updatedJob.(*Job).ImportJob); err != nil {
+	if err := m.Catalog.Update(ctx, metastore.SaveImportJob(updatedJob.(*Job).ImportJob)); err != nil {
 		return err
 	}
 	m.Jobs[jobID] = updatedJob

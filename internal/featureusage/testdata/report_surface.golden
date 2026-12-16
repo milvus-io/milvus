@@ -205,3 +205,4 @@ counter	proxy	schema_change=add_field
 counter	proxy	schema_change=alter_schema
 counter	proxy	schema_change=alter_function
 counter	proxy	query_function_chains
+counter	proxy	calc_distance

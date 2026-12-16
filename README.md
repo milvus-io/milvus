@@ -207,6 +207,9 @@ $ ./scripts/install_deps.sh
 $ make
 ```
 
+To build with a specific (higher) compiler version — e.g. `gcc-16` or `clang-23` — or to
+compile only the C++ library (`make build-cpp`), see [Building with a specific compiler version](https://github.com/milvus-io/milvus/blob/master/DEVELOPMENT.md#building-with-a-specific-compiler-version-gcc-12-16--clang-17-23) in the developer's documentation.
+
 For full instructions, see [developer's documentation](https://github.com/milvus-io/milvus/blob/master/DEVELOPMENT.md).
 
 ## Community

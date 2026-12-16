@@ -353,6 +353,29 @@ func (s *StructArraySuite) TestAppendValue() {
 	s.Error(err)
 }
 
+func (s *StructArraySuite) TestAppendValueRejectsUnknownKeys() {
+	child := NewColumnInt32Array("a", [][]int32{{7}})
+	col := NewColumnStructArray("clips", []Column{child})
+	err := col.AppendValue(map[string]any{"a": []int32{1}, "z": nil, "typo": nil})
+	s.ErrorContains(err, `sub-field "typo" does not exist in struct field "clips"`)
+	s.Equal(1, child.Len())
+}
+
+func (s *StructArraySuite) TestFallbackElementCountAndQualifiedRetype() {
+	schema := entity.NewStructSchema().WithField(
+		entity.NewField().WithName("tags").WithDataType(entity.FieldTypeArray).WithElementType(entity.FieldTypeInt64).WithNullable(true),
+	)
+	_, err := NewColumnStructArrayWithFallbackElementCount("clips", schema, -1)
+	s.ErrorContains(err, "fallback element count must be non-negative")
+
+	untyped := &columnUntypedArrayArray{columnNestedArrayBase: newNestedArrayBase[any]("clips[tags]", nil, entity.FieldTypeNone)}
+	col := NewColumnStructArray("clips", []Column{untyped})
+	s.Require().NoError(ApplyStructSchema(col, schema))
+	fields := col.(StructArrayColumn).Fields()
+	s.Require().Len(fields, 1)
+	s.Equal("clips[tags]", fields[0].Name())
+}
+
 func (s *StructArraySuite) TestParseStructArrayData() {
 	int32FieldData := &schemapb.FieldData{
 		Type:      schemapb.DataType_Array,
