@@ -382,6 +382,10 @@ func TestJSONFlatClassificationVisibility(t *testing.T) {
 				assert.Equal(t, physical, len(im.GetSegmentIndexTasks(1, 100)) == 1)
 				assert.Equal(t, physical, len(im.GetSegmentsIndexTasks(1, []int64{100})[100]) == 1)
 				assert.Equal(t, physical, len(im.GetSegmentIndexSummaries(1, 100)) == 1)
+				stale := IndexVersionCondition{Mode: IndexVersionAtLeast, Version: 1}
+				matches, err := im.MatchMaterializedIndexVersions(t.Context(), 1, []int64{100}, stale, stale)
+				require.NoError(t, err)
+				assert.Equal(t, physical, len(matches) == 1)
 				defs, records := im.GetQueryViewIndexSnapshot(1, []int64{100}, nil)
 				if physical {
 					require.Len(t, defs, 1)

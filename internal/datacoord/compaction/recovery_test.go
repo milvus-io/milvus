@@ -114,7 +114,7 @@ func TestEnqueueCompactionRejectsDurableGroup(t *testing.T) {
 	// No allocator/catalog is installed: duplicate admission must stop before
 	// stamping a new create time, saving task state or releasing group parents.
 	inspector := &Inspector{meta: mt}
-	require.ErrorIs(t, inspector.EnqueueCompaction(plan), merr.ErrCompactionPlanConflict)
+	require.ErrorIs(t, inspector.EnqueueCompaction(t.Context(), plan, AdmissionOptions{Producer: ProducerLegacyTrigger}), merr.ErrCompactionPlanConflict)
 	require.True(t, proto.Equal(before, plan))
 }
 
