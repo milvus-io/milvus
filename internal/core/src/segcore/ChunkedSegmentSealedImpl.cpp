@@ -9892,10 +9892,24 @@ ChunkedSegmentSealedImpl::StageLoadDiff(
     // Adding a direct loader here silently bypasses its resource estimate.
     LoadExecutionContext ctx{*this, op_ctx, segment_load_info, diff,
                              schema_snapshot, committer, trace_ctx};
-    for (const auto& action : actions) {
+    const auto run = [&](const auto& action) {
         milvus::monitor::SegmentLoadTiming::SwitchTo(timing, action->phase);
         CheckCancellation(op_ctx, id_, "ExecuteLoadAction");
         action->Execute(ctx);
+    };
+    using Phase = milvus::monitor::SegmentLoadPhase;
+    auto it = actions.begin();
+    for (; it != actions.end() && (*it)->phase != Phase::Finalize; ++it) {
+        run(*it);
+    }
+    // Retire obsolete inputs even in a drop-only plan. Interim builders
+    // consume the surviving columns after this transaction boundary.
+    milvus::monitor::SegmentLoadTiming::SwitchTo(timing, Phase::Finalize);
+    FinalizeLoadDiff(op_ctx, segment_load_info, diff, schema_snapshot, committer);
+    for (; it != actions.end(); ++it) {
+        AssertInfo((*it)->phase == Phase::Finalize,
+                   "staging action registered after finalization");
+        run(*it);
     }
 }
 
@@ -10001,8 +10015,7 @@ ChunkedSegmentSealedImpl::FinalizeLoadDiff(
             committer.RetireCacheIndexingLocked(runtime.indexes.Drop(key));
         }
     });
-    BuildInterimIndexes(
-        diff.interim_indexes_to_build, schema_snapshot, op_ctx, committer);
+
 }
 
 void
@@ -10097,7 +10110,6 @@ ChunkedSegmentSealedImpl::ReopenSchemaLocked(milvus::OpContext* op_ctx,
         *this, next_runtime.get(), staged.get(), diff.pk_index_warmup);
     const auto actions = SelectLoadActions(new_local, diff);
     StageLoadDiff(op_ctx, new_local, diff, sch, committer, actions);
-    FinalizeLoadDiff(op_ctx, new_local, diff, sch, committer);
     new_local.CompactRuntimeInfoForManifest();
     auto published = std::make_shared<const SegmentLoadInfo>(new_local);
     auto delta = MakeStateDelta(sch,
@@ -10198,7 +10210,6 @@ ChunkedSegmentSealedImpl::Reopen(
         *this, next_runtime.get(), staged.get(), diff.pk_index_warmup);
     const auto actions = SelectLoadActions(new_local, diff);
     StageLoadDiff(op_ctx, new_local, diff, target_schema, committer, actions);
-    FinalizeLoadDiff(op_ctx, new_local, diff, target_schema, committer);
     new_local.CompactRuntimeInfoForManifest();
     auto published = std::make_shared<const SegmentLoadInfo>(new_local);
     auto delta = MakeStateDelta(target_schema,
@@ -10331,10 +10342,6 @@ ChunkedSegmentSealedImpl::ApplyLoadDiff(
         *this, next_runtime.get(), staged.get(), diff.pk_index_warmup);
     StageLoadDiff(
         op_ctx, segment_load_info, diff, schema_snapshot, committer, actions, timing);
-    milvus::monitor::SegmentLoadTiming::SwitchTo(
-        timing, milvus::monitor::SegmentLoadPhase::Finalize);
-    FinalizeLoadDiff(
-        op_ctx, segment_load_info, diff, schema_snapshot, committer);
     milvus::monitor::SegmentLoadTiming::SwitchTo(
         timing, milvus::monitor::SegmentLoadPhase::Publish);
     segment_load_info.CompactRuntimeInfoForManifest();

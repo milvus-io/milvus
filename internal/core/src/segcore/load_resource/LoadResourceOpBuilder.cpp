@@ -94,24 +94,6 @@ BuildPreparedResourcePlan(const SegmentLoadInfo& target,
         plan.ops.emplace_back(BuildSystemPkOp{(*fields)[*pk].get_data_type(),
                                               diff.pk_index_sorted});
     }
-    if (!interim.fields.empty()) {
-        interim.inputs.reserve(plan.projections.size());
-        for (const auto& input : plan.projections) {
-            const auto& group = input.group;
-            const bool builds_interim =
-                group.child_fields().empty()
-                    ? interim.fields.contains(group.fieldid())
-                    : std::any_of(group.child_fields().begin(),
-                                  group.child_fields().end(),
-                                  [&](int64_t id) {
-                                      return interim.fields.contains(id);
-                                  });
-            if (builds_interim) {
-                interim.inputs.push_back(&input);
-            }
-        }
-        plan.ops.emplace_back(std::move(interim));
-    }
     return plan;
 }
 
