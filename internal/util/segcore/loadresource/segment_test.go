@@ -178,8 +178,10 @@ func TestEstimateSegmentResourcesInheritEvictionPolicy(t *testing.T) {
 		Fields: []*schemapb.FieldSchema{
 			{FieldID: 101, Name: "json", DataType: schemapb.DataType_JSON},
 			{FieldID: 102, Name: "text", DataType: schemapb.DataType_VarChar},
-			{FieldID: 103, Name: "raw", DataType: schemapb.DataType_Int64, IsPrimaryKey: true,
-				TypeParams: []*commonpb.KeyValuePair{{Key: common.EvictableKey, Value: "true"}}},
+			{
+				FieldID: 103, Name: "raw", DataType: schemapb.DataType_Int64, IsPrimaryKey: true,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.EvictableKey, Value: "true"}},
+			},
 		},
 		StructArrayFields: []*schemapb.StructArrayFieldSchema{{
 			FieldID: 104, Name: "items",
