@@ -6121,8 +6121,9 @@ TEST_F(SegmentLoadInfoTest, NoRawDataSkipsInterimIndexPlanning) {
 
         auto load_proto = MakeManifestProto("/manifest/v1");
         load_proto.set_num_of_rows(1000);
-        const auto fields = std::make_shared<const SealedFieldLayout>(
-            schema, LoadScope({100, 101, 111}, {101, 111}));
+        const auto fields = WithInterimIndexDefinitions(
+            std::make_shared<const SealedFieldLayout>(
+                schema, LoadScope({100, 101, 111}, {101, 111})));
         SegmentLoadInfo info(load_proto, fields);
         info.SetColumnGroupsForTesting(groups);
         const auto plan = info.GetLoadDiff(fields);
