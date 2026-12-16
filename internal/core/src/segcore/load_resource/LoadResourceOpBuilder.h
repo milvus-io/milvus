@@ -25,6 +25,7 @@ PreparedResourcePlan
 BuildPreparedResourcePlan(const SegmentLoadInfo& target,
                           const LoadDiff& diff,
                           const SealedFieldLayoutPtr& fields,
-                          CSegmentLoadEstimateOptions options);
+                          CSegmentLoadEstimateOptions options,
+                          const LoadActions& actions);
 
 }  // namespace milvus::segcore::load_resource

@@ -21,6 +21,7 @@
 
 #include "pb/cgo_msg.pb.h"
 #include "segcore/SegmentLoadInfo.h"
+#include "segcore/load_action/LoadAction.h"
 #include "segcore/segment_resource_c.h"
 
 namespace milvus::segcore {
@@ -62,5 +63,12 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
                           const LoadDiff& diff,
                           const SealedFieldLayoutPtr& fields,
                           CSegmentLoadEstimateOptions options = {});
+
+LoadDiffResourceEstimate
+EstimateSelectedLoadActions(const SegmentLoadInfo& target,
+                            const LoadDiff& diff,
+                            const SealedFieldLayoutPtr& fields,
+                            CSegmentLoadEstimateOptions options,
+                            const LoadActions& actions);
 
 }  // namespace milvus::segcore

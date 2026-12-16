@@ -68,12 +68,22 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
                           const LoadDiff& diff,
                           const SealedFieldLayoutPtr& fields,
                           CSegmentLoadEstimateOptions options) {
+    return EstimateSelectedLoadActions(
+        target, diff, fields, options, SelectLoadActions(target, diff));
+}
+
+LoadDiffResourceEstimate
+EstimateSelectedLoadActions(const SegmentLoadInfo& target,
+                            const LoadDiff& diff,
+                            const SealedFieldLayoutPtr& fields,
+                            CSegmentLoadEstimateOptions options,
+                            const LoadActions& actions) {
     if (!diff.HasChanges()) {
         return {};
     }
 
     const auto plan =
-        load_resource::BuildPreparedResourcePlan(target, diff, fields, options);
+        load_resource::BuildPreparedResourcePlan(target, diff, fields, options, actions);
     return load_resource::EstimatePreparedResourcePlan(
         plan, load_resource::GetRuntimeLimits(plan.storage_version));
 }

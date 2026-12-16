@@ -16,6 +16,8 @@
 
 #include "segcore/load_resource/LoadResourceOpBuilder.h"
 
+#include "segcore/load_action/LoadEstimateContext.h"
+
 #include <algorithm>
 #include <optional>
 #include <utility>
@@ -177,7 +179,8 @@ PreparedResourcePlan
 BuildPreparedResourcePlan(const SegmentLoadInfo& target,
                           const LoadDiff& diff,
                           const SealedFieldLayoutPtr& fields,
-                          CSegmentLoadEstimateOptions options) {
+                          CSegmentLoadEstimateOptions options,
+                          const LoadActions& actions) {
     PreparedResourcePlan plan;
     if (!diff.HasChanges()) {
         return plan;
@@ -223,6 +226,11 @@ BuildPreparedResourcePlan(const SegmentLoadInfo& target,
         }
     }
 
+    LoadEstimateContext ctx{target, diff, plan, supplied, retained,
+                            planned_raw_heap, interim};
+    for (const auto* action : actions) {
+        action->Estimate(ctx);
+    }
     AddDefaults(plan, diff, retained, interim);
     auto add_retained_vortex = [&](const RetainedVortexSource& source) {
         plan.ops.emplace_back(LoadRetainedVortexOp{source});
@@ -266,9 +274,9 @@ BuildPreparedResourcePlan(const SegmentLoadInfo& target,
         plan.ops.emplace_back(std::move(interim));
     }
     AddTextIndexes(plan, target, diff, supplied, planned_raw_heap);
-    for (const auto* actions :
+    for (const auto* batch :
          {&diff.json_stats_to_load, &diff.json_stats_to_replace}) {
-        for (const auto& [id, load] : *actions) {
+        for (const auto& [id, load] : *batch) {
             const auto& stats = target.GetJsonKeyStatsLogs().at(id.get());
 
             plan.ops.emplace_back(LoadJsonStatsOp{

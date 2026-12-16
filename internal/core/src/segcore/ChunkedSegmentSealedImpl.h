@@ -84,6 +84,7 @@
 #include "segcore/SegmentReadLease.h"
 #include "segcore/SegmentInterface.h"
 #include "segcore/SegmentLoadInfo.h"
+#include "segcore/load_action/LoadAction.h"
 #include "segcore/Types.h"
 #include "segcore/storagev2translator/GroupCTMeta.h"
 #include "storage/MmapChunkManager.h"
@@ -428,6 +429,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         SegmentLoadInfo load_info;
         SealedFieldLayoutPtr fields;
         LoadDiff diff;
+        const LoadActions actions = SelectLoadActions(load_info, diff);
         // Estimates borrow the actions until execution takes ownership.
         std::mutex action_mutex{};
         bool consumed{false};
