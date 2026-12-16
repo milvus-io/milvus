@@ -22,10 +22,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cockroachdb/errors"
-	"github.com/samber/lo"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
@@ -139,12 +140,52 @@ type SchemaInfo = schemautil.SchemaInfo
 
 var NewSchemaInfo = schemautil.NewSchemaInfo
 
+const partitionLinearScanThreshold = 8
+
 // PartitionInfos contains the cached collection partition informations.
+// Entries are stored in a contiguous value slice to minimize heap pointers;
+// collections with <= 8 partitions skip allocating a name lookup map, and the
+// Name -> ID map required by GetPartitions() is built lazily on first demand.
 type PartitionInfos struct {
-	PartitionInfos        []*PartitionInfo
-	Name2Info             map[string]*PartitionInfo // map[int64]*PartitionInfo
-	Name2ID               map[string]int64          // map[int64]*PartitionInfo
+	PartitionInfos        []PartitionInfo
 	IndexedPartitionNames []string
+	name2Idx              map[string]int
+	name2ID               atomic.Pointer[map[string]int64]
+}
+
+func (p *PartitionInfos) getPartitionInfo(name string) (*PartitionInfo, bool) {
+	if p == nil || len(p.PartitionInfos) == 0 {
+		return nil, false
+	}
+	if len(p.PartitionInfos) <= partitionLinearScanThreshold {
+		for i := range p.PartitionInfos {
+			if p.PartitionInfos[i].Name == name {
+				return &p.PartitionInfos[i], true
+			}
+		}
+		return nil, false
+	}
+	if idx, ok := p.name2Idx[name]; ok && idx >= 0 && idx < len(p.PartitionInfos) {
+		return &p.PartitionInfos[idx], true
+	}
+	return nil, false
+}
+
+func (p *PartitionInfos) getName2ID() map[string]int64 {
+	if p == nil {
+		return nil
+	}
+	if cached := p.name2ID.Load(); cached != nil {
+		return *cached
+	}
+	m := make(map[string]int64, len(p.PartitionInfos))
+	for i := range p.PartitionInfos {
+		m[p.PartitionInfos[i].Name] = p.PartitionInfos[i].PartitionID
+	}
+	if p.name2ID.CompareAndSwap(nil, &m) {
+		return m
+	}
+	return *p.name2ID.Load()
 }
 
 // PartitionInfo single model for partition information.
@@ -163,34 +204,38 @@ func (info *CollectionInfo) isCollectionCached() bool {
 // make sure MetaCache implements Cache.
 var _ Cache = (*MetaCache)(nil)
 
-// MetaCache implements Cache, provides collection meta cache based on internal RootCoord
+// MetaCache implements Cache, provides collection meta cache based on internal RootCoord.
+//
+// Strict global lock order (deadlock-free):
+//
+//	fillMu -> idxMu -> shards[i].mu  (at most one shard lock held at any time)
+//
+// Read-hit paths never nest idxMu and shard.mu: by-name lookups read the hint
+// under idxMu.RLock(), release idxMu, and then validate identity under shard.mu.RLock().
 type MetaCache struct {
 	mixCoord types.MixCoordClient
 
-	dbInfo map[string]*DatabaseInfo // database -> db_info
+	// Global index layer (lightweight mappings only; no large schema/partition objects).
+	idxMu     sync.RWMutex
+	dbInfo    map[string]*DatabaseInfo                // normalized database -> db_info
+	nameIdx   map[string]map[string]typeutil.UniqueID // normalized database -> real collection name -> id
+	aliasInfo map[string]map[string]string            // normalized database -> alias -> target real name (positive entries only)
 
-	// collections is the PRIMARY store and the single source of truth: an entry
-	// is live if and only if its cluster-unique collection id is in this map --
-	// liveness IS presence; every invalidation deletes explicitly through
-	// evictCollectionEntryLocked, which removes the entry TOGETHER with
-	// everything it owns (its name hint, its declared alias hints, its
-	// partition list).
-	collections map[typeutil.UniqueID]*CollectionInfo // collection id -> entry
-	// nameIdx and aliasInfo are HINTS: they resolve a (db, name) or (db, alias)
-	// to the primary store and are validated against it on every read (the id
-	// must exist and the entry's identity -- name, database -- must still
-	// match). A stale hint is at worst one extra describe, never a stale read.
-	// Hints are written ONLY together with their entry (update(): the name, the
-	// entry's declared Aliases) and evictions clean exactly that set -- so every
-	// hint is discoverable from its target entry, nothing can dangle, and there
-	// is NO background GC over these maps.
-	nameIdx   map[string]map[string]typeutil.UniqueID // database -> real collection name -> id
-	aliasInfo map[string]map[string]string            // database -> alias -> target real name (positive entries only)
+	// Sharded primary store: 64 independent shards routed by CollectionID Fibonacci hash.
+	// Each shard owns its CollectionInfo entries, partitionCache entries, S3-FIFO queues,
+	// and optional shadow S3-FIFO state.
+	shards [metaCacheShardCount]metaCacheShard
 
-	mu sync.RWMutex
+	// Global observability totals (atomically maintained; lock-free reads).
+	totalEntries     atomic.Int64
+	totalUsedBytes   atomic.Int64
+	totalPartEntries atomic.Int64
+	totalPartBytes   atomic.Int64
 
-	sfGlobal conc.Singleflight[*CollectionInfo]
-	sfDB     conc.Singleflight[*DatabaseInfo]
+	sfGlobal         conc.Singleflight[*CollectionInfo]
+	sfDB             conc.Singleflight[*DatabaseInfo]
+	sfPartitionCache conc.Singleflight[*PartitionInfos]
+	fillSem          fillSemaphore
 
 	idStart      int64
 	idCount      int64
@@ -220,10 +265,7 @@ type MetaCache struct {
 	// Bound the coordinator and schema RPCs inside each flight so even callers
 	// without a deadline eventually release the read lock.
 	// Cache HITS never touch this lock; fills don't block each other.
-	// Lock order: fillMu before m.mu. Deadlock-free against rootcoord: ack
-	// callbacks release the meta lock before the expiration fan-out, so a fill's
-	// describe RPC is never blocked by the DDL whose invalidation is waiting on
-	// that fill.
+	// Lock order: fillMu -> idxMu -> shards[i].mu.
 	fillMu sync.RWMutex
 
 	// testHookBeforeSingleflightReturn, when non-nil (tests only), runs after a
@@ -234,103 +276,206 @@ type MetaCache struct {
 
 	// testHookInvalidateCollectionMetaMidMutation, when non-nil (tests only),
 	// runs after the batch has evicted every resolved collection but before it
-	// removes the explicit alias hint. Both fillMu and m.mu are still held.
+	// removes the explicit alias hint. Both fillMu and idxMu are still held.
 	testHookInvalidateCollectionMetaMidMutation func()
 
-	// partitionCache: collection id (as a string key) -> the collection's FULL
-	// partition list (plus name->info map and the partition-key routing order).
-	// One cache for both access shapes: by-name point lookups resolve through
-	// Name2Info, and list consumers (partition-key routing, ShowPartitions) take
-	// it whole -- the filler always fetched the full list anyway (ShowPartitions
-	// has no name filter), so a separate per-partition cache duplicated this data.
-	//
-	// A plain map guarded by m.mu and ordered against invalidations by fillMu,
-	// exactly like the primary store: a fill writes it back under fillMu.RLock,
-	// an invalidation deletes it under fillMu.Lock after draining in-flight
-	// fills. The list values are immutable once built and are handed out by
-	// pointer (Go's GC keeps a returned list alive independent of map
-	// membership), so no reference counting, stale-marker lifecycle, version
-	// floor, or background reclamation is needed -- an invalidation's plain
-	// delete is safe even while a request still routes over a list it already
-	// read.
-	partitionCache   map[string]*PartitionInfos
-	sfPartitionCache conc.Singleflight[*PartitionInfos]
+	nowFunc func() int64
 
-	stopCh    chan struct{}
-	closeOnce sync.Once
+	configHandler  config.EventHandler
+	stopCh         chan struct{}
+	cleanupWakeCh  chan struct{}
+	cleanupMu      sync.Mutex
+	cleanupStarted bool
+	closed         bool
+	cleanupWG      sync.WaitGroup
+	closeOnce      sync.Once
 }
 
 // NewMetaCache creates a MetaCache with provided RootCoord and QueryNode
 func NewMetaCache(mixCoord types.MixCoordClient) (*MetaCache, error) {
 	metaCache := &MetaCache{
-		mixCoord:       mixCoord,
-		dbInfo:         map[string]*DatabaseInfo{},
-		aliasInfo:      map[string]map[string]string{},
-		collections:    map[typeutil.UniqueID]*CollectionInfo{},
-		nameIdx:        map[string]map[string]typeutil.UniqueID{},
-		partitionCache: map[string]*PartitionInfos{},
-		stopCh:         make(chan struct{}),
-		closeOnce:      sync.Once{},
+		mixCoord:      mixCoord,
+		dbInfo:        map[string]*DatabaseInfo{},
+		aliasInfo:     map[string]map[string]string{},
+		nameIdx:       map[string]map[string]typeutil.UniqueID{},
+		stopCh:        make(chan struct{}),
+		cleanupWakeCh: make(chan struct{}, 1),
 	}
+	for i := range metaCache.shards {
+		metaCache.shards[i].collections = make(map[typeutil.UniqueID]*cacheNode)
+		metaCache.shards[i].partitionCache = make(map[typeutil.UniqueID]*partCacheNode)
+	}
+
+	params := paramtable.Get()
+	handlerID := fmt.Sprintf("metacache.cleanup.%p", metaCache)
+	metaCache.configHandler = config.NewHandler(handlerID, func(*config.Event) {
+		metaCache.ensureCleanupLoop()
+		select {
+		case metaCache.cleanupWakeCh <- struct{}{}:
+		default:
+		}
+	})
+	params.Watch(params.ProxyCfg.MetaCacheEvictionEnabled.Key, metaCache.configHandler)
+	params.Watch(params.ProxyCfg.MetaCacheIdleTTL.Key, metaCache.configHandler)
+
+	metaCache.ensureCleanupLoop()
+
 	return metaCache, nil
 }
 
-// liveLocked returns the primary entry for id. Liveness IS presence: every
-// invalidation (including RemoveDatabase) deletes primary entries explicitly.
-// Caller must hold m.mu (read or write).
-func (m *MetaCache) liveLocked(collectionID typeutil.UniqueID) (*CollectionInfo, bool) {
-	entry, ok := m.collections[collectionID]
-	return entry, ok
+// liveLocked returns the primary entry for id inside its shard.
+// Caller must hold shard.mu (read or write).
+func (m *MetaCache) liveLocked(shard *metaCacheShard, collectionID typeutil.UniqueID) (*CollectionInfo, bool) {
+	node, ok := shard.collections[collectionID]
+	if !ok {
+		return nil, false
+	}
+	return node.info, true
 }
 
 func (m *MetaCache) getCollection(database, collectionName string, collectionID typeutil.UniqueID) (*CollectionInfo, bool) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-
 	if collectionName == "" {
 		// By-id lookup: collection ids are cluster-unique and rootcoord ignores
-		// the db name when describing by id, so serve straight from the primary.
-		if entry, ok := m.liveLocked(collectionID); ok {
-			return entry, entry.isCollectionCached()
-		}
-		return nil, false
+		// the db name when describing by id, so serve straight from the shard.
+		return m.getCollectionByID(collectionID)
 	}
 
 	database = normalizeDBName(database)
-	// Name hint -> primary, validated: the entry must still carry this exact
-	// name in this database (after a rename the old-name hint still points at
-	// the live id but the name no longer matches -- it must miss; the hint is
-	// removed when its owner is evicted, or overwritten by a same-name refill).
-	// A failed validation is just a miss.
+
+	// Step 1: resolve candidate IDs under idxMu.RLock() and immediately release
+	// idxMu before touching any shard lock (no nested read locks).
+	var (
+		nameID      typeutil.UniqueID
+		hasNameID   bool
+		aliasTarget string
+		aliasID     typeutil.UniqueID
+		hasAliasID  bool
+	)
+	m.idxMu.RLock()
 	if ids, ok := m.nameIdx[database]; ok {
-		if id, ok := ids[collectionName]; ok {
-			if entry, ok := m.liveLocked(id); ok &&
-				entry.Schema.GetName() == collectionName && normalizeDBName(entry.DBName) == database {
-				return entry, entry.isCollectionCached()
-			}
-		}
+		nameID, hasNameID = ids[collectionName]
 	}
-	// Alias hint -> real name -> name hint -> primary, same validation chain.
 	if aliasDB, ok := m.aliasInfo[database]; ok {
 		if target, ok := aliasDB[collectionName]; ok && target != "" {
 			if ids, ok := m.nameIdx[database]; ok {
 				if id, ok := ids[target]; ok {
-					if entry, ok := m.liveLocked(id); ok &&
-						entry.Schema.GetName() == target && normalizeDBName(entry.DBName) == database {
-						return entry, entry.isCollectionCached()
-					}
+					aliasTarget = target
+					aliasID = id
+					hasAliasID = true
 				}
 			}
+		}
+	}
+	m.idxMu.RUnlock()
+
+	// Step 2: validate candidate against primary shard under shard.mu.RLock().
+	// Even if evicted or replaced between Step 1 and Step 2, identity validation
+	// fails cleanly and degrades to a miss (zero stale reads).
+	if hasNameID {
+		if info, ok := m.validateAndTouchShard(nameID, database, collectionName); ok {
+			return info, info.isCollectionCached()
+		}
+	}
+	if hasAliasID && (aliasID != nameID || aliasTarget != collectionName) {
+		if info, ok := m.validateAndTouchShard(aliasID, database, aliasTarget); ok {
+			return info, info.isCollectionCached()
 		}
 	}
 
 	return nil, false
 }
 
+func (m *MetaCache) getCollectionByID(collectionID typeutil.UniqueID) (*CollectionInfo, bool) {
+	shard := m.shardFor(collectionID)
+	now := m.nowUnix()
+
+	shard.mu.RLock()
+	node, ok := shard.collections[collectionID]
+	if !ok {
+		shard.mu.RUnlock()
+		return nil, false
+	}
+	node.touch(now)
+	info := node.info
+	shadowMiss := false
+	estBytes := node.estBytes
+	if shard.shadow != nil {
+		if sn, exists := shard.shadow.entries[collectionID]; exists {
+			sn.touch()
+		} else {
+			shadowMiss = true
+		}
+	}
+	shard.mu.RUnlock()
+
+	if shadowMiss {
+		m.onShadowReadMiss(shard, collectionID, estBytes)
+	}
+	return info, info.isCollectionCached()
+}
+
+func (m *MetaCache) validateAndTouchShard(collectionID typeutil.UniqueID, normalizedDB, expectedName string) (*CollectionInfo, bool) {
+	shard := m.shardFor(collectionID)
+	now := m.nowUnix()
+
+	shard.mu.RLock()
+	node, ok := shard.collections[collectionID]
+	if !ok || node.info == nil || node.info.Schema == nil ||
+		node.info.Schema.GetName() != expectedName || normalizeDBName(node.info.DBName) != normalizedDB {
+		shard.mu.RUnlock()
+		return nil, false
+	}
+	node.touch(now)
+	info := node.info
+	shadowMiss := false
+	estBytes := node.estBytes
+	if shard.shadow != nil {
+		if sn, exists := shard.shadow.entries[collectionID]; exists {
+			sn.touch()
+		} else {
+			shadowMiss = true
+		}
+	}
+	shard.mu.RUnlock()
+
+	if shadowMiss {
+		m.onShadowReadMiss(shard, collectionID, estBytes)
+	}
+	return info, true
+}
+
+func (m *MetaCache) onShadowReadMiss(shard *metaCacheShard, collectionID typeutil.UniqueID, estBytes int64) {
+	policy := loadMetaCachePolicy()
+	if policy.evictionEnabled || !policy.shadowMode {
+		shard.mu.Lock()
+		shard.shadow = nil
+		shard.mu.Unlock()
+		return
+	}
+	shard.mu.Lock()
+	if _, ok := shard.collections[collectionID]; ok {
+		if shard.shadow == nil {
+			shard.shadow = newShadowShard()
+		}
+		shard.shadow.putCollection(collectionID, estBytes, policy.shardMaxBytes, policy.shardMaxEntries, func(cacheType string) {
+			recordEvictionMetric(cacheType, metrics.MetaCacheEvictReasonShadow)
+		})
+	}
+	shard.mu.Unlock()
+}
+
 func (m *MetaCache) update(ctx context.Context, database, collectionName string, collectionID typeutil.UniqueID) (*CollectionInfo, error) {
 	if collInfo, ok := m.getCollection(database, collectionName, collectionID); ok {
 		return collInfo, nil
 	}
+
+	fillLimit := paramtable.Get().ProxyCfg.MetaCacheMaxConcurrentFills.GetAsInt64()
+	if err := m.fillSem.acquire(ctx, fillLimit); err != nil {
+		return nil, err
+	}
+	defer func() {
+		m.fillSem.release(paramtable.Get().ProxyCfg.MetaCacheMaxConcurrentFills.GetAsInt64())
+	}()
 
 	collection, err := m.describeCollection(ctx, database, collectionName, collectionID)
 	if err != nil {
@@ -367,6 +512,8 @@ func (m *MetaCache) update(ctx context.Context, database, collectionName string,
 		}
 		// By-name lookup: the request database is authoritative.
 		bucketDB = normalizeDBName(database)
+	} else {
+		bucketDB = normalizeDBName(bucketDB)
 	}
 
 	info := newCollectionInfo(collection, schemaInfo, isolation, queryMode)
@@ -374,25 +521,79 @@ func (m *MetaCache) update(ctx context.Context, database, collectionName string,
 		info.DBName = bucketDB // authoritative for by-name fills
 	}
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	collID := collection.GetCollectionID()
+	estBytes := estimateCollectionBytes(info)
+	now := m.nowUnix()
+	policy := loadMetaCachePolicy()
+
+	shard := m.shardFor(collID)
+	// Strict lock order: fillMu.RLock (held by caller) -> idxMu.Lock -> shard.mu.Lock.
+	m.idxMu.Lock()
+	shard.mu.Lock()
+	shard.ensureInitLocked()
+
 	// A fill can observe a rename before the rename broadcast arrives: the same
 	// id re-fills under a new canonical (database, name) location. Delete the
-	// previous name hint when either coordinate changed so nothing dangles (no
-	// background GC exists to catch it later).
-	if prev, ok := m.collections[collection.GetCollectionID()]; ok && prev.Schema != nil {
-		prevName := prev.Schema.GetName()
-		prevDB := normalizeDBName(prev.DBName)
-		if prevName != "" && (prevDB != bucketDB || prevName != collectionName) {
-			if ids, ok := m.nameIdx[prevDB]; ok && ids[prevName] == collection.GetCollectionID() {
-				delete(ids, prevName)
-				if len(ids) == 0 {
-					delete(m.nameIdx, prevDB)
+	// previous name hint when either coordinate changed so nothing dangles.
+	if prevNode, ok := shard.collections[collID]; ok {
+		prev := prevNode.info
+		if prev != nil && prev.Schema != nil {
+			prevName := prev.Schema.GetName()
+			prevDB := normalizeDBName(prev.DBName)
+			if prevName != "" && (prevDB != bucketDB || prevName != collectionName) {
+				if ids, ok := m.nameIdx[prevDB]; ok && ids[prevName] == collID {
+					delete(ids, prevName)
+					if len(ids) == 0 {
+						delete(m.nameIdx, prevDB)
+					}
+				}
+			}
+			if prevName != "" && len(prev.Aliases) > 0 {
+				if aliases, ok := m.aliasInfo[prevDB]; ok {
+					for _, alias := range prev.Aliases {
+						if aliases[alias] == prevName {
+							delete(aliases, alias)
+						}
+					}
+					if len(aliases) == 0 {
+						delete(m.aliasInfo, prevDB)
+					}
 				}
 			}
 		}
+		delta := estBytes - prevNode.estBytes
+		prevNode.info = info
+		prevNode.estBytes = estBytes
+		prevNode.lastAccessUnix.Store(now)
+		prevNode.touch(now)
+		shard.usedCollBytes += delta
+		if prevNode.queueKind == queueSmall {
+			shard.smallBytes += delta
+		}
+		m.totalUsedBytes.Add(delta)
+	} else {
+		node := &cacheNode{
+			info:     info,
+			estBytes: estBytes,
+		}
+		node.lastAccessUnix.Store(now)
+		if shard.ghost.contains(collID) {
+			shard.ghost.remove(collID)
+			node.queueKind = queueMain
+			node.elem = shard.mainQueue.PushBack(node)
+		} else {
+			node.queueKind = queueSmall
+			node.elem = shard.smallQueue.PushBack(node)
+			shard.smallBytes += estBytes
+		}
+		shard.collections[collID] = node
+		if len(shard.collections) > shard.peakCollLen {
+			shard.peakCollLen = len(shard.collections)
+		}
+		shard.usedCollBytes += estBytes
+		m.totalEntries.Add(1)
+		m.totalUsedBytes.Add(estBytes)
 	}
-	m.collections[collection.GetCollectionID()] = info
 
 	if bucketDB != "" {
 		// name hint; overwrites any stale hint for this name (rename, or a
@@ -402,15 +603,12 @@ func (m *MetaCache) update(ctx context.Context, database, collectionName string,
 			ids = make(map[string]typeutil.UniqueID)
 			m.nameIdx[bucketDB] = ids
 		}
-		ids[collectionName] = collection.GetCollectionID()
+		ids[collectionName] = collID
 
 		// Alias hints are written ONLY from the entry's own declared Aliases, so
 		// every hint is discoverable from its target entry and eviction can
 		// always clean them -- no stray hints can exist (a stray would validate
-		// again after a same-name recreate and resurrect a dead alias). This
-		// also covers the alias the caller used, and lets an alias DDL broadcast
-		// from an older rootcoord (alias name only, CollectionID=0) resolve the
-		// alias to the primary entry to evict it.
+		// again after a same-name recreate and resurrect a dead alias).
 		for _, alias := range collection.Aliases {
 			if alias != "" && alias != collectionName {
 				m.setAliasLocked(bucketDB, alias, collectionName)
@@ -418,6 +616,24 @@ func (m *MetaCache) update(ctx context.Context, database, collectionName string,
 		}
 	}
 
+	if policy.evictionEnabled {
+		shard.shadow = nil
+		m.evictShardLocked(shard, collID, policy)
+	} else if policy.shadowMode {
+		if shard.shadow == nil {
+			shard.shadow = newShadowShard()
+		}
+		shard.shadow.putCollection(collID, estBytes, policy.shardMaxBytes, policy.shardMaxEntries, func(cacheType string) {
+			recordEvictionMetric(cacheType, metrics.MetaCacheEvictReasonShadow)
+		})
+	} else if shard.shadow != nil {
+		shard.shadow = nil
+	}
+
+	shard.mu.Unlock()
+	m.idxMu.Unlock()
+
+	m.reportSizeMetrics()
 	return info, nil
 }
 
@@ -483,7 +699,7 @@ func buildSfKeyById(database string, collectionID typeutil.UniqueID) string {
 // never alias into old partition entries, and no name/alias expansion is ever
 // needed to invalidate them.
 func buildPartitionCacheKey(collectionID typeutil.UniqueID) string {
-	return fmt.Sprint(collectionID)
+	return strconv.FormatInt(collectionID, 10)
 }
 
 func BuildPartitionCacheKey(collectionID typeutil.UniqueID) string {
@@ -670,20 +886,27 @@ func (m *MetaCache) GetCollectionSchema(ctx context.Context, database, collectio
 	return collInfo.Schema, nil
 }
 
-// setAliasLocked sets an alias hint (alias -> real name). Caller must hold m.mu
-// write lock.
+// setAliasLocked sets an alias hint (alias -> real name). Caller must hold idxMu.Lock().
 func (m *MetaCache) setAliasLocked(database, alias, realName string) {
 	database = normalizeDBName(database)
+	if m.aliasInfo == nil {
+		m.aliasInfo = make(map[string]map[string]string)
+	}
 	if _, ok := m.aliasInfo[database]; !ok {
 		m.aliasInfo[database] = make(map[string]string)
 	}
 	m.aliasInfo[database][alias] = realName
 }
 
-// removeAliasLocked removes an alias hint. Caller must hold m.mu write lock.
+// removeAliasLocked removes an alias hint and cleans up empty database buckets.
+// Caller must hold idxMu.Lock().
 func (m *MetaCache) removeAliasLocked(database, alias string) {
-	if db, ok := m.aliasInfo[normalizeDBName(database)]; ok {
+	normalizedDB := normalizeDBName(database)
+	if db, ok := m.aliasInfo[normalizedDB]; ok {
 		delete(db, alias)
+		if len(db) == 0 {
+			delete(m.aliasInfo, normalizedDB)
+		}
 	}
 }
 
@@ -692,60 +915,65 @@ func (m *MetaCache) RemoveAlias(ctx context.Context, database, alias string) {
 	// this alias DDL) before removing, see fillMu.
 	m.fillMu.Lock()
 	defer m.fillMu.Unlock()
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.idxMu.Lock()
+	defer m.idxMu.Unlock()
 	m.removeAliasLocked(database, alias)
 	mlog.Debug(ctx, "remove alias from cache", mlog.String("db", database), mlog.String("alias", alias))
 }
 
 // RemoveAliasHolders evicts every cached entry of database whose declared
-// Aliases contain alias, by scanning the primary store. FALLBACK gated by the
+// Aliases contain alias, by scanning the primary shards. FALLBACK gated by the
 // caller to alias-DDL broadcasts that carry no target id (id==0) -- i.e. when
 // the old target could not be precisely located. This is a PERMANENT safety
 // net, not upgrade-window compat: id==0 arrives both from an old rootcoord that
 // predates old_collection_id AND from a new rootcoord that could not resolve
-// the pre-alter AlterAlias target (a meta inconsistency). It closes the
-// otherwise-unhealable window case: a concurrent describe re-points the alias
-// hint to the new target before the broadcast arrives, so name-based resolution
-// misses the OLD target, whose stale Aliases list would then persist until an
-// unrelated eviction (a stable, name-addressed collection might never get one).
-// O(cached collections), paid only when the old target id is absent.
+// the pre-alter AlterAlias target (a meta inconsistency).
 func (m *MetaCache) RemoveAliasHolders(ctx context.Context, database, alias string) {
 	// Invalidation: drain in-flight fills first, see fillMu.
 	m.fillMu.Lock()
 	defer m.fillMu.Unlock()
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.idxMu.Lock()
+	defer m.idxMu.Unlock()
 
 	db := normalizeDBName(database)
-	var ids []typeutil.UniqueID
-	for id, entry := range m.collections {
-		if normalizeDBName(entry.DBName) != db {
-			continue
-		}
-		for _, a := range entry.Aliases {
-			if a == alias {
-				ids = append(ids, id)
-				break
+	totalHolders := 0
+	for i := range m.shards {
+		shard := &m.shards[i]
+		var ids []typeutil.UniqueID
+		shard.mu.RLock()
+		for id, node := range shard.collections {
+			if node.info == nil || normalizeDBName(node.info.DBName) != db {
+				continue
+			}
+			for _, a := range node.info.Aliases {
+				if a == alias {
+					ids = append(ids, id)
+					break
+				}
 			}
 		}
+		shard.mu.RUnlock()
+
+		if len(ids) > 0 {
+			shard.mu.Lock()
+			for _, id := range ids {
+				if _, ok := m.evictCollectionEntryLocked(shard, id, metrics.MetaCacheEvictReasonDDL); ok {
+					totalHolders++
+				}
+			}
+			shard.maybeShrinkMapsLocked()
+			shard.mu.Unlock()
+		}
 	}
-	for _, id := range ids {
-		m.removeCollectionByID(ctx, id)
+	if totalHolders > 0 {
+		m.reportSizeMetrics()
 	}
 	mlog.Debug(ctx, "removed alias holders (old-rootcoord fallback)", mlog.String("db", database),
-		mlog.String("alias", alias), mlog.Int("holders", len(ids)))
+		mlog.String("alias", alias), mlog.Int("holders", totalHolders))
 }
 
 // ResolveCollectionAlias normalizes a caller-supplied name -- which may be an
-// alias -- to the collection's real name, for RBAC object resolution. It is
-// just the collection cache with a fill on miss: no dedicated alias RPC, no
-// separately-lifecycled alias state. The fill's describe resolves Aliases at
-// rootcoord and caches the entry under its real name plus its declared alias
-// hints, so the next request hits the cache (a resolve-and-forget RPC would
-// re-ask forever). A name that does not resolve to any collection (junk, or an
-// alias unknown to rootcoord) is returned unchanged: authorization proceeds
-// against the literal name and the task fails not-found later, as before.
+// alias -- to the collection's real name, for RBAC object resolution.
 func (m *MetaCache) ResolveCollectionAlias(ctx context.Context, database, nameOrAlias string) (string, error) {
 	if collInfo, ok := m.getCollection(database, nameOrAlias, 0); ok {
 		if collInfo.Schema != nil && collInfo.Schema.GetName() != "" {
@@ -781,9 +1009,9 @@ func (m *MetaCache) GetPartitionName(ctx context.Context, database, collectionNa
 		return "", err
 	}
 
-	for _, info := range partitions.PartitionInfos {
-		if info.PartitionID == PartitionID {
-			return info.Name, nil
+	for i := range partitions.PartitionInfos {
+		if partitions.PartitionInfos[i].PartitionID == PartitionID {
+			return partitions.PartitionInfos[i].Name, nil
 		}
 	}
 
@@ -796,17 +1024,12 @@ func (m *MetaCache) GetPartitions(ctx context.Context, database, collectionName 
 		return nil, err
 	}
 
-	return partitions.Name2ID, nil
+	return partitions.getName2ID(), nil
 }
 
 // resolvePartitionCollection resolves the caller-supplied (database, name) --
 // which may be an alias and/or an empty db -- to the collection entry, filling
-// the collection cache on a miss. Partition caches are keyed by the entry's
-// cluster-unique id, so every collection has exactly ONE partition-cache
-// location no matter how it is addressed, invalidation stales exact id-keys,
-// and a drop+recreate can never alias into old entries (new id). Return the
-// entry itself so the partition fill can reuse its already-parsed schema rather
-// than describing the same collection a second time.
+// the collection cache on a miss.
 func (m *MetaCache) resolvePartitionCollection(ctx context.Context, database, collectionName string) (*CollectionInfo, string, error) {
 	info, err := m.GetCollectionInfo(ctx, database, collectionName, 0)
 	if err != nil {
@@ -825,12 +1048,12 @@ func (m *MetaCache) GetPartitionInfo(ctx context.Context, database, collectionNa
 		partitionName = paramtable.Get().CommonCfg.DefaultPartitionName.GetValue()
 	}
 	// One partition cache for everything: resolve the full list (cached by
-	// collection id) and answer the point lookup from its name map.
+	// collection id) and answer the point lookup from its compact storage.
 	partitions, err := m.GetPartitionInfos(ctx, database, collectionName)
 	if err != nil {
 		return nil, err
 	}
-	if info, ok := partitions.Name2Info[partitionName]; ok {
+	if info, ok := partitions.getPartitionInfo(partitionName); ok {
 		return info, nil
 	}
 	// partitionName is caller-supplied; a failed name resolution is the user's
@@ -863,13 +1086,23 @@ func (m *MetaCache) GetPartitionInfos(ctx context.Context, database, collectionN
 		return nil, err
 	}
 	collectionID := collection.CollID
-	key := buildPartitionCacheKey(collectionID)
-	m.mu.RLock()
-	cached, ok := m.partitionCache[key]
-	m.mu.RUnlock()
-	if ok && cached != nil {
+	shard := m.shardFor(collectionID)
+	now := m.nowUnix()
+
+	shard.mu.RLock()
+	pnode, ok := shard.partitionCache[collectionID]
+	if ok && pnode != nil && pnode.infos != nil {
+		pnode.touch(now)
+		if cnode, exists := shard.collections[collectionID]; exists {
+			cnode.touch(now)
+		}
+		cached := pnode.infos
+		shard.mu.RUnlock()
+		metrics.ProxyCacheStatsCounter.WithLabelValues(paramtable.GetStringNodeID(), method, metrics.CacheHitLabel).Inc()
 		return cached, nil
 	}
+	shard.mu.RUnlock()
+
 	tr := timerecord.NewTimeRecorder("UpdateCache")
 	metrics.ProxyCacheStatsCounter.WithLabelValues(paramtable.GetStringNodeID(), method, metrics.CacheMissLabel).Inc()
 	// Keep the fill lock through singleflight cleanup, not only its callback.
@@ -877,50 +1110,110 @@ func (m *MetaCache) GetPartitionInfos(ctx context.Context, database, collectionN
 	// while a new caller still joins the completed pre-invalidation flight.
 	m.fillMu.RLock()
 	defer m.fillMu.RUnlock()
-	partitionsInfo, err, _ := m.sfPartitionCache.Do(key, func() (*PartitionInfos, error) {
+	sfKey := buildPartitionCacheKey(collectionID)
+	partitionsInfo, err, _ := m.sfPartitionCache.Do(sfKey, func() (*PartitionInfos, error) {
 		// Partition-key status is fixed at creation, so the resolved schema answers
 		// it; ShowPartitions stays ID-addressed so a same-name recreate cannot leak in.
 		isPartitionKey := collection.Schema.IsPartitionKeyCollection()
 		fillCtx, cancel := newFillContext(ctx)
 		defer cancel()
+
+		fillLimit := paramtable.Get().ProxyCfg.MetaCacheMaxConcurrentFills.GetAsInt64()
+		if err := m.fillSem.acquire(fillCtx, fillLimit); err != nil {
+			return nil, fillError(fillCtx, err)
+		}
+		defer func() {
+			m.fillSem.release(paramtable.Get().ProxyCfg.MetaCacheMaxConcurrentFills.GetAsInt64())
+		}()
+
 		resp, err := m.showPartitions(fillCtx, rpcDB, "", collectionID)
 		if err != nil {
 			return nil, fillError(fillCtx, err)
 		}
-		partitions := make([]*PartitionInfo, 0)
+		entries := make([]PartitionInfo, len(resp.PartitionNames))
 		for i, name := range resp.PartitionNames {
-			partitions = append(partitions, &PartitionInfo{
+			entries[i] = PartitionInfo{
 				Name:                name,
 				PartitionID:         resp.PartitionIDs[i],
 				CreatedTimestamp:    resp.CreatedTimestamps[i],
 				CreatedUtcTimestamp: resp.CreatedUtcTimestamps[i],
-			})
+			}
 		}
-		partitionsInfo := parsePartitionsInfo(partitions, isPartitionKey)
-		// Write-back under m.mu, ordered against invalidations by fillMu (held
-		// across this whole closure): an invalidation drains in-flight fills
-		// before deleting, so this insert either lands before the delete (and is
-		// cleaned by it) or the fill was issued after the DDL. No version floor.
-		//
-		// Only cache the list while the collection's PRIMARY entry is still live.
-		// The primary can be gone here in two ways: an invalidation in the
-		// resolve-to-lock gap (collectionID was resolved before fillMu.RLock was
-		// taken), or RemoveDatabase's batched primary-store walk, which runs after
-		// it releases fillMu and so can overlap this RPC. Either way the
-		// collection may still exist and ShowPartitions succeeds, but writing
-		// anyway would leave a partition entry with NO primary owner: a later
-		// Create/DropPartition invalidation routes through
-		// evictCollectionEntryLocked, which no-ops when the primary is absent, so
-		// the stale list would survive and be re-adopted when the primary
-		// re-fills. The check and the write share m.mu, so a primary present here
-		// owns the list and any later eviction of it drops the list too. Absent
-		// primary => skip the cache; the caller still gets the id-addressed
-		// result, just uncached (one extra fill next time).
-		m.mu.Lock()
-		if _, ok := m.collections[collectionID]; ok {
-			m.partitionCache[key] = partitionsInfo
+		partitionsInfo := parsePartitionsValueInfo(entries, isPartitionKey)
+		estBytes := estimatePartitionsBytes(partitionsInfo)
+		writeNow := m.nowUnix()
+		policy := loadMetaCachePolicy()
+
+		// Step 1: write partitionCache under shard.mu.Lock() only (never reverse-upgrade
+		// to idxMu). Only cache the list while the collection's primary entry is still live.
+		needWholeCollectionEvict := false
+		shard.mu.Lock()
+		shard.ensureInitLocked()
+		if _, ok := shard.collections[collectionID]; ok {
+			if prev, existed := shard.partitionCache[collectionID]; existed {
+				delta := estBytes - prev.estBytes
+				prev.infos = partitionsInfo
+				prev.estBytes = estBytes
+				prev.lastAccessUnix.Store(writeNow)
+				if prev.elem != nil {
+					shard.partQueue.MoveToBack(prev.elem)
+				} else {
+					prev.elem = shard.partQueue.PushBack(prev)
+				}
+				shard.usedPartBytes += delta
+				m.totalPartBytes.Add(delta)
+			} else {
+				pn := &partCacheNode{
+					collID:   collectionID,
+					infos:    partitionsInfo,
+					estBytes: estBytes,
+				}
+				pn.lastAccessUnix.Store(writeNow)
+				pn.elem = shard.partQueue.PushBack(pn)
+				shard.partitionCache[collectionID] = pn
+				if len(shard.partitionCache) > shard.peakPartLen {
+					shard.peakPartLen = len(shard.partitionCache)
+				}
+				shard.usedPartBytes += estBytes
+				m.totalPartEntries.Add(1)
+				m.totalPartBytes.Add(estBytes)
+			}
+
+			if policy.evictionEnabled {
+				shard.shadow = nil
+				if policy.shardMaxBytes > 0 && shard.usedBytes() > policy.shardMaxBytes {
+					targetBytes := lowWatermark(policy.shardMaxBytes)
+					m.evictColdPartitionsLocked(shard, collectionID, targetBytes)
+					if shard.usedBytes() > policy.shardMaxBytes {
+						needWholeCollectionEvict = true
+					}
+					shard.maybeShrinkMapsLocked()
+				}
+			} else if policy.shadowMode {
+				if shard.shadow == nil {
+					shard.shadow = newShadowShard()
+				}
+				shard.shadow.putPartition(collectionID, estBytes, policy.shardMaxBytes, policy.shardMaxEntries, func(cacheType string) {
+					recordEvictionMetric(cacheType, metrics.MetaCacheEvictReasonShadow)
+				})
+			} else if shard.shadow != nil {
+				shard.shadow = nil
+			}
 		}
-		m.mu.Unlock()
+		shard.mu.Unlock()
+
+		// Step 2: if priority partition eviction was not enough to get below byte budget,
+		// re-acquire locks in strict global order (idxMu.Lock -> shard.mu.Lock) to run
+		// S3-FIFO whole-collection eviction.
+		if needWholeCollectionEvict {
+			m.idxMu.Lock()
+			shard.mu.Lock()
+			m.evictShardLocked(shard, collectionID, loadMetaCachePolicy())
+			shard.mu.Unlock()
+			m.idxMu.Unlock()
+		}
+
+		m.reportSizeMetrics()
 		metrics.ProxyUpdateCacheLatency.WithLabelValues(paramtable.GetStringNodeID(), method).Observe(float64(tr.ElapseSpan().Milliseconds()))
 		return partitionsInfo, nil
 	})
@@ -1003,21 +1296,27 @@ func (m *MetaCache) describeDatabase(ctx context.Context, DBName string) (*rootc
 	return resp, nil
 }
 
-// parsePartitionsInfo parse PartitionInfo list to PartitionInfos struct.
-// prepare all name to id & info map
-// try parse partition names to partitionKey index.
+// parsePartitionsInfo parses a slice of *PartitionInfo into compact PartitionInfos.
 func parsePartitionsInfo(infos []*PartitionInfo, hasPartitionKey bool) *PartitionInfos {
-	Name2ID := lo.SliceToMap(infos, func(info *PartitionInfo) (string, int64) {
-		return info.Name, info.PartitionID
-	})
-	Name2Info := lo.SliceToMap(infos, func(info *PartitionInfo) (string, *PartitionInfo) {
-		return info.Name, info
-	})
+	entries := make([]PartitionInfo, 0, len(infos))
+	for _, info := range infos {
+		if info != nil {
+			entries = append(entries, *info)
+		}
+	}
+	return parsePartitionsValueInfo(entries, hasPartitionKey)
+}
 
+func parsePartitionsValueInfo(entries []PartitionInfo, hasPartitionKey bool) *PartitionInfos {
 	result := &PartitionInfos{
-		PartitionInfos: infos,
-		Name2ID:        Name2ID,
-		Name2Info:      Name2Info,
+		PartitionInfos: entries,
+	}
+	if len(entries) > partitionLinearScanThreshold {
+		name2Idx := make(map[string]int, len(entries))
+		for i := range entries {
+			name2Idx[entries[i].Name] = i
+		}
+		result.name2Idx = name2Idx
 	}
 
 	if !hasPartitionKey {
@@ -1025,9 +1324,9 @@ func parsePartitionsInfo(infos []*PartitionInfo, hasPartitionKey bool) *Partitio
 	}
 
 	// Make sure the order of the partition names got every time is the same
-	partitionNames := make([]string, len(infos))
-	for _, info := range infos {
-		partitionName := info.Name
+	partitionNames := make([]string, len(entries))
+	for i := range entries {
+		partitionName := entries[i].Name
 		splits := strings.Split(partitionName, "_")
 		if len(splits) < 2 {
 			mlog.Info(context.TODO(), "partition group not in partitionKey pattern", mlog.String("partitionName", partitionName))
@@ -1042,9 +1341,9 @@ func parsePartitionsInfo(infos []*PartitionInfo, hasPartitionKey bool) *Partitio
 		// with only two partitions): a raw index into partitionNames would panic.
 		// Degrade to the unindexed result, like the sibling
 		// typeutil.RearrangePartitionsForPartitionKey.
-		if index < 0 || index >= int64(len(infos)) {
+		if index < 0 || index >= int64(len(entries)) {
 			mlog.Info(context.TODO(), "partition group index out of range for partitionKey pattern",
-				mlog.String("partitionName", partitionName), mlog.Int64("index", index), mlog.Int("partitionCount", len(infos)))
+				mlog.String("partitionName", partitionName), mlog.Int64("index", index), mlog.Int("partitionCount", len(entries)))
 			return result
 		}
 		partitionNames[index] = partitionName
@@ -1059,32 +1358,28 @@ func ParsePartitionsInfo(infos []*PartitionInfo, hasPartitionKey bool) *Partitio
 }
 
 // removeCollectionByAliasLocked, when alias is a cached alias hint in database,
-// invalidates the collection it currently resolves to (by id) so an alias DDL
-// from an OLDER rootcoord (alias name only, CollectionID=0) still evicts the
-// target's primary entry. Newer rootcoords forward the target ids explicitly --
-// including both sides of an AlterAlias -- which does not depend on this hint.
-// Returns true if it found and invalidated (or cleaned up) a target. Caller
-// must hold m.mu write lock.
+// invalidates the collection it currently resolves to (by id).
+// Caller must hold fillMu.Lock() and idxMu.Lock() (and NO shard lock).
 func (m *MetaCache) removeCollectionByAliasLocked(ctx context.Context, database, alias string) bool {
-	Aliases, ok := m.aliasInfo[database]
+	aliases, ok := m.aliasInfo[database]
 	if !ok {
 		return false
 	}
-	target, ok := Aliases[alias]
+	target, ok := aliases[alias]
 	if !ok || target == "" {
 		return false
 	}
 	if ids, ok := m.nameIdx[database]; ok {
 		if id, ok := ids[target]; ok {
-			m.removeCollectionByID(ctx, id)
+			m.removeCollectionByIDIdxLocked(ctx, id)
 			return true
 		}
 	}
-	// Unreachable under the invariant "an alias hint exists only while its
-	// target entry lives and declares it" (hints are written solely from
-	// update()'s declared-Aliases loop and cleaned at eviction); kept as a
-	// one-line defense against future edits.
-	delete(Aliases, alias)
+	// Defense against stray alias hint whose target is missing from nameIdx.
+	delete(aliases, alias)
+	if len(aliases) == 0 {
+		delete(m.aliasInfo, database)
+	}
 	return true
 }
 
@@ -1092,33 +1387,35 @@ func (m *MetaCache) RemoveCollection(ctx context.Context, database, collectionNa
 	// Invalidation: drain in-flight fills first, see fillMu.
 	m.fillMu.Lock()
 	defer m.fillMu.Unlock()
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.idxMu.Lock()
 
 	// All hint buckets are keyed by the normalized database.
 	database = normalizeDBName(database)
+	evicted := false
 	if ids, ok := m.nameIdx[database]; ok {
 		if id, ok := ids[collectionName]; ok {
-			m.removeCollectionByID(ctx, id)
+			if len(m.removeCollectionByIDIdxLocked(ctx, id)) > 0 {
+				evicted = true
+			}
 		}
 	}
 	// The name may be an alias (alias DDL from an older rootcoord broadcasts
 	// only the alias name); resolve it to its target and evict that primary
-	// entry too. Either eviction runs the unified routine, which cleans the
-	// entry's hints synchronously.
-	m.removeCollectionByAliasLocked(ctx, database, collectionName)
+	// entry too.
+	if m.removeCollectionByAliasLocked(ctx, database, collectionName) {
+		evicted = true
+	}
+	m.idxMu.Unlock()
+
+	if evicted {
+		m.reportSizeMetrics()
+	}
 	mlog.Debug(ctx, "remove collection", mlog.String("db", database), mlog.String("collection", collectionName))
 }
 
 // InvalidateCollectionMeta applies every O(1) mutation carried by one cache
-// expiration request under one fillMu/m.mu critical section. Resolving all ids
-// before the first eviction is important: evictCollectionEntryLocked removes
-// the entry's name and alias hints, which may be needed to locate another target
-// named by the same request.
-//
-// The caller keeps O(N) policies separate. In particular, an alias DDL whose
-// old target id is unknown may follow this method with RemoveAliasHolders; that
-// scan is intentionally not hidden inside this O(1) batch.
+// expiration request under one fillMu/idxMu critical section, locking at most
+// one shard at a time (at most 3 IDs).
 func (m *MetaCache) InvalidateCollectionMeta(
 	ctx context.Context,
 	database string,
@@ -1128,8 +1425,7 @@ func (m *MetaCache) InvalidateCollectionMeta(
 ) []string {
 	m.fillMu.Lock()
 	defer m.fillMu.Unlock()
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.idxMu.Lock()
 
 	database = normalizeDBName(database)
 	ids := make([]typeutil.UniqueID, 0, 3)
@@ -1149,8 +1445,8 @@ func (m *MetaCache) InvalidateCollectionMeta(
 		if names, ok := m.nameIdx[database]; ok {
 			addID(names[collectionName])
 		}
-		if Aliases, ok := m.aliasInfo[database]; ok {
-			if target := Aliases[collectionName]; target != "" {
+		if aliases, ok := m.aliasInfo[database]; ok {
+			if target := aliases[collectionName]; target != "" {
 				if names, ok := m.nameIdx[database]; ok {
 					addID(names[target])
 				}
@@ -1160,10 +1456,17 @@ func (m *MetaCache) InvalidateCollectionMeta(
 	addID(collectionID)
 
 	removedNames := make([]string, 0, len(ids))
+	anyEvicted := false
 	for _, id := range ids {
-		if name, ok := m.evictCollectionEntryLocked(id); ok && name != "" {
-			removedNames = append(removedNames, name)
+		shard := m.shardFor(id)
+		shard.mu.Lock()
+		if name, ok := m.evictCollectionEntryLocked(shard, id, metrics.MetaCacheEvictReasonDDL); ok {
+			anyEvicted = true
+			if name != "" {
+				removedNames = append(removedNames, name)
+			}
 		}
+		shard.mu.Unlock()
 	}
 
 	if h := m.testHookInvalidateCollectionMetaMidMutation; h != nil {
@@ -1171,6 +1474,11 @@ func (m *MetaCache) InvalidateCollectionMeta(
 	}
 	if removeAlias && collectionName != "" {
 		m.removeAliasLocked(database, collectionName)
+	}
+	m.idxMu.Unlock()
+
+	if anyEvicted {
+		m.reportSizeMetrics()
 	}
 
 	mlog.Debug(ctx, "invalidated collection meta cache",
@@ -1186,135 +1494,144 @@ func (m *MetaCache) RemoveCollectionsByID(ctx context.Context, collectionID type
 	// Invalidation: drain in-flight fills first, see fillMu.
 	m.fillMu.Lock()
 	defer m.fillMu.Unlock()
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	return m.removeCollectionByID(ctx, collectionID)
+	m.idxMu.Lock()
+	names := m.removeCollectionByIDIdxLocked(ctx, collectionID)
+	m.idxMu.Unlock()
+	if len(names) > 0 {
+		m.reportSizeMetrics()
+	}
+	return names
 }
 
 // evictCollectionEntryLocked is THE single eviction routine: it removes the
 // primary entry and everything the entry owns, all O(1)-reachable from the
-// entry in hand (no background GC exists):
-//  1. its declared alias hints -- Aliases are cascade-dropped with their
-//     collection at rootcoord but the DropCollection broadcast carries no
-//     per-alias expiration, and a lazily-kept hint would VALIDATE again after
-//     a same-name recreate (alias -> name -> the NEW id), permanently
-//     resurrecting a deleted alias for RBAC and routing;
-//  2. its name hint, only while it still points at this id (a same-name
-//     recreate may have already overwritten it);
-//  3. its partition list -- Load/Release/Alter share the eviction path and pay
-//     one extra ShowPartitions on the next partition access.
+// entry in hand:
+//  1. its declared alias hints (and deletes empty aliasInfo[db]);
+//  2. its name hint, only while it still points at this id (and deletes empty nameIdx[db]);
+//  3. its partition list and S3-FIFO / shadow bookkeeping.
 //
-// EVERY deletion from m.collections must go through here: a raw delete leaves
-// the entry's hints behind with no owner, and a later drop + same-name
-// recreate turns them into resurrected Aliases. Returns the entry's real name
-// and whether an entry was evicted. Caller must hold m.mu write lock, with
-// fills either drained (fillMu held) or racing tolerably (RemoveDatabase's
-// post-drain walk: evicting a freshly re-filled entry removes it TOGETHER with
-// its hints -- one refetch, never a dangling hint).
-func (m *MetaCache) evictCollectionEntryLocked(collectionID typeutil.UniqueID) (string, bool) {
-	entry, ok := m.collections[collectionID]
+// EVERY deletion from shard.collections must go through here.
+// Caller must hold idxMu.Lock() and shard.mu.Lock() (in that exact order).
+func (m *MetaCache) evictCollectionEntryLocked(shard *metaCacheShard, collectionID typeutil.UniqueID, reason string) (string, bool) {
+	node, ok := shard.collections[collectionID]
 	if !ok {
 		return "", false
 	}
+	entry := node.info
 	name := ""
-	if entry.Schema != nil {
-		name = entry.Schema.GetName()
-	}
-	db := normalizeDBName(entry.DBName)
-	if Aliases, ok := m.aliasInfo[db]; ok {
-		for _, alias := range entry.Aliases {
-			if Aliases[alias] == name {
-				delete(Aliases, alias)
+	db := ""
+	if entry != nil {
+		if entry.Schema != nil {
+			name = entry.Schema.GetName()
+		}
+		db = normalizeDBName(entry.DBName)
+		if aliases, ok := m.aliasInfo[db]; ok {
+			for _, alias := range entry.Aliases {
+				if aliases[alias] == name {
+					delete(aliases, alias)
+				}
+			}
+			if len(aliases) == 0 {
+				delete(m.aliasInfo, db)
+			}
+		}
+		if ids, ok := m.nameIdx[db]; ok && ids[name] == collectionID {
+			delete(ids, name)
+			if len(ids) == 0 {
+				delete(m.nameIdx, db)
 			}
 		}
 	}
-	if ids, ok := m.nameIdx[db]; ok && ids[name] == collectionID {
-		delete(ids, name)
-		if len(ids) == 0 {
-			delete(m.nameIdx, db)
+
+	if node.elem != nil {
+		if node.queueKind == queueSmall {
+			shard.smallQueue.Remove(node.elem)
+			shard.smallBytes -= node.estBytes
+		} else {
+			shard.mainQueue.Remove(node.elem)
 		}
+		node.elem = nil
 	}
-	m.stalePartitionCacheLocked(collectionID)
-	delete(m.collections, collectionID)
+
+	m.stalePartitionCacheLocked(shard, collectionID, reason)
+	delete(shard.collections, collectionID)
+	shard.usedCollBytes -= node.estBytes
+	m.totalEntries.Add(-1)
+	m.totalUsedBytes.Add(-node.estBytes)
+	if shard.shadow != nil {
+		shard.shadow.remove(collectionID)
+	}
+	if reason != "" {
+		recordEvictionMetric(metrics.MetaCacheTypeCollection, reason)
+	}
 	return name, true
 }
 
-func (m *MetaCache) removeCollectionByID(ctx context.Context, collectionID typeutil.UniqueID) []string {
+func (m *MetaCache) removeCollectionByIDIdxLocked(ctx context.Context, collectionID typeutil.UniqueID) []string {
 	var collNames []string
-	if name, ok := m.evictCollectionEntryLocked(collectionID); ok && name != "" {
+	shard := m.shardFor(collectionID)
+	shard.mu.Lock()
+	if name, ok := m.evictCollectionEntryLocked(shard, collectionID, metrics.MetaCacheEvictReasonDDL); ok && name != "" {
 		collNames = append(collNames, name)
 	}
+	shard.mu.Unlock()
 	mlog.Debug(ctx, "remove collection by id", mlog.Int64("id", collectionID),
 		mlog.Strings("collection", collNames))
 	return collNames
 }
 
 func (m *MetaCache) RemoveDatabase(ctx context.Context, database string) {
+	database = normalizeDBName(database)
 	mlog.Debug(ctx, "remove database", mlog.String("name", database))
-	// Invalidation: drain in-flight fills first, so a describe issued before the
-	// DropDatabase broadcast cannot write its pre-DDL response back
-	// afterwards and resurrect an entry of this database. See fillMu.
-	// Hold the fill write lock ONLY for the drain plus the O(1) part (DETACH and
-	// drop the hint buckets by reference), then release it BEFORE both collecting
-	// the ids from the detached bucket and the O(N_db) primary walk -- a database
-	// DDL must not block the whole proxy's fills for longer than any other
-	// invalidation's drain. This stays safe without the
-	// lock: any pre-DDL snapshot was either drained (its id is in the collected
-	// list below and gets deleted) or its fill was blocked here and will issue
-	// its RPC only after we release -- reading post-DDL state, since rootcoord
-	// commits before broadcasting. A FRESH entry written by such a fill while
-	// the batched walk runs may get over-deleted by it -- harmless, one extra
-	// describe -- the "a wrong deletion only ever costs a refetch" principle.
-	//
-	// COMPLETENESS of the collected list: every live primary entry has a
-	// validating name hint in its database's nameIdx bucket -- update() writes
-	// both together, and a hint is only removed by the eviction that removes
-	// its entry -- so the bucket reaches every entry of this db.
+	// Invalidation: drain in-flight fills first, then O(1) detach the db's hint
+	// buckets under fillMu.Lock() -> idxMu.Lock(), release both locks, and walk
+	// primary shards in batches outside fillMu.
 	m.fillMu.Lock()
-	m.mu.Lock()
-	// O(1) under the lock: DETACH the db's hint bucket by reference and drop it
-	// from the maps -- do NOT iterate it here. Once detached, no fill or eviction
-	// touches this map (a new fill for this db creates a fresh bucket; evictions
-	// look up m.nameIdx[db], now absent), so it can be walked lock-free below.
-	// This keeps the lock hold O(1) instead of O(the db's collections); the
-	// earlier in-lock iteration was the scan the "O(1) hold" comment promised to
-	// avoid.
+	m.idxMu.Lock()
 	bucket := m.nameIdx[database]
 	delete(m.dbInfo, database)
 	delete(m.nameIdx, database)
 	delete(m.aliasInfo, database)
-	m.mu.Unlock()
+	m.idxMu.Unlock()
 	m.fillMu.Unlock()
 
-	// Collect the doomed ids from the detached bucket OUTSIDE the locks.
-	ids := make([]typeutil.UniqueID, 0, len(bucket))
+	// Collect and group the doomed ids by shard OUTSIDE all locks.
+	var byShard [metaCacheShardCount][]typeutil.UniqueID
 	for _, id := range bucket {
-		ids = append(ids, id)
+		idx := shardIndex(id)
+		byShard[idx] = append(byShard[idx], id)
 	}
 
 	if h := m.testHookRemoveDatabaseMidWindow; h != nil {
 		h()
 	}
 
-	// O(the db's cached collections), rare op, batched so m.mu is held O(batch)
-	// at a time; completes before returning, so the broadcast ack still implies
-	// "no stale reads afterwards".
+	// O(the db's cached collections), batched per shard so each critical section
+	// holds only idxMu + one shard lock for O(batch) work.
 	const removeBatch = 1024
 	evicted := 0
-	for start := 0; start < len(ids); start += removeBatch {
-		end := min(start+removeBatch, len(ids))
-		m.mu.Lock()
-		for _, id := range ids[start:end] {
-			// Unified eviction, not a raw delete: if a fill racing this walk has
-			// rebuilt the entry WITH fresh name/alias hints, deleting
-			// only the primary would leave those hints dangling, and a later
-			// drop + same-name recreate would resurrect a dead alias.
-			if _, ok := m.evictCollectionEntryLocked(id); ok {
-				evicted++
-			}
+	for s := range byShard {
+		ids := byShard[s]
+		if len(ids) == 0 {
+			continue
 		}
-		m.mu.Unlock()
+		shard := &m.shards[s]
+		for start := 0; start < len(ids); start += removeBatch {
+			end := min(start+removeBatch, len(ids))
+			m.idxMu.Lock()
+			shard.mu.Lock()
+			for _, id := range ids[start:end] {
+				if _, ok := m.evictCollectionEntryLocked(shard, id, metrics.MetaCacheEvictReasonDDL); ok {
+					evicted++
+				}
+			}
+			shard.maybeShrinkMapsLocked()
+			shard.mu.Unlock()
+			m.idxMu.Unlock()
+		}
+	}
+	if evicted > 0 {
+		m.reportSizeMetrics()
 	}
 	mlog.Debug(ctx, "removed database collections", mlog.String("db", database), mlog.Int("evicted", evicted))
 }
@@ -1325,24 +1642,30 @@ func (m *MetaCache) RemoveDatabase(ctx context.Context, database string) {
 // Properties after this method returns. Collection metadata is deliberately
 // left untouched: AlterDatabase changes database Properties only.
 func (m *MetaCache) RemoveDatabaseInfo(ctx context.Context, database string) {
+	database = normalizeDBName(database)
 	m.fillMu.Lock()
 	defer m.fillMu.Unlock()
 
-	m.mu.Lock()
+	m.idxMu.Lock()
 	delete(m.dbInfo, database)
-	m.mu.Unlock()
+	m.idxMu.Unlock()
 
 	mlog.Debug(ctx, "removed database info", mlog.String("db", database))
 }
 
 func (m *MetaCache) HasDatabase(ctx context.Context, database string) bool {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+	database = normalizeDBName(database)
+	m.idxMu.RLock()
+	defer m.idxMu.RUnlock()
+	if _, ok := m.dbInfo[database]; ok {
+		return true
+	}
 	_, ok := m.nameIdx[database]
 	return ok
 }
 
 func (m *MetaCache) GetDatabaseInfo(ctx context.Context, database string) (*DatabaseInfo, error) {
+	database = normalizeDBName(database)
 	dbInfo := m.safeGetDBInfo(database)
 	if dbInfo != nil {
 		return dbInfo, nil
@@ -1361,8 +1684,11 @@ func (m *MetaCache) GetDatabaseInfo(ctx context.Context, database string) (*Data
 			return nil, fillError(fillCtx, err)
 		}
 
-		m.mu.Lock()
-		defer m.mu.Unlock()
+		m.idxMu.Lock()
+		defer m.idxMu.Unlock()
+		if m.dbInfo == nil {
+			m.dbInfo = make(map[string]*DatabaseInfo)
+		}
 		dbInfo := &DatabaseInfo{
 			DBID:             resp.GetDbID(),
 			Properties:       resp.Properties,
@@ -1374,16 +1700,14 @@ func (m *MetaCache) GetDatabaseInfo(ctx context.Context, database string) (*Data
 
 	// Symmetric with UpdateByName: a failed database-name resolution means the
 	// caller named a database that does not exist — the user's input error, not a
-	// system fault. Mark it here, the single database-name chokepoint, so every
-	// caller (data-plane and control-plane proxy tasks) gets InputError without a
-	// per-callsite wrapper. The sentinel stays SystemError so internal id-based
-	// lookups and retry loops elsewhere are unaffected.
+	// system fault.
 	return dbInfo, merr.WrapErrAsInputErrorWhen(err, merr.ErrDatabaseNotFound)
 }
 
 func (m *MetaCache) safeGetDBInfo(database string) *DatabaseInfo {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+	database = normalizeDBName(database)
+	m.idxMu.RLock()
+	defer m.idxMu.RUnlock()
 	db, ok := m.dbInfo[database]
 	if !ok {
 		return nil
@@ -1452,18 +1776,8 @@ func (m *MetaCache) RemovePartition(ctx context.Context, database string, collec
 	// Invalidation: drain in-flight fills first, see fillMu.
 	m.fillMu.Lock()
 	defer m.fillMu.Unlock()
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.idxMu.Lock()
 
-	// Partition entries are keyed by the collection id. Resolve the id from the
-	// broadcast or the LOCAL hints only -- no RPC on the invalidation path.
-	// This is complete: a partition list exists only while its collection's
-	// primary entry lives (evictions clean both together), and a live entry
-	// always has its name and declared-alias hints. So if the hints cannot
-	// resolve the broadcast name, nothing of this collection is cached and
-	// there is nothing to invalidate. (This also removes the old failure mode
-	// where a name-only broadcast from an older rootcoord plus a transient
-	// describe error silently dropped the invalidation.)
 	id := collectionID
 	if id == 0 && collectionName != "" {
 		db := normalizeDBName(database)
@@ -1477,40 +1791,66 @@ func (m *MetaCache) RemovePartition(ctx context.Context, database string, collec
 			id = ids[resolved]
 		}
 	}
+	evicted := false
 	if id != 0 {
-		// Partition DDL changes collection-level fields such as NumPartitions,
-		// so evict the primary entry too (next lookup re-describes) -- through
-		// the unified eviction routine: a raw delete would leave the entry's
-		// alias hints behind, and a later drop + same-name recreate would
-		// resurrect a dead alias through them (the drop's cleanup no-ops when
-		// the entry is already gone).
-		m.removeCollectionByID(ctx, id)
-		// Drop the partition list unconditionally. evictCollectionEntryLocked
-		// (inside removeCollectionByID) cleans it only when the primary exists;
-		// if the primary is already gone but an owner-less partition entry
-		// somehow lingers, a partition DDL means it is stale regardless, so evict
-		// it directly. Idempotent when the primary path already cleaned it.
-		m.stalePartitionCacheLocked(id)
+		shard := m.shardFor(id)
+		shard.mu.Lock()
+		if _, ok := m.evictCollectionEntryLocked(shard, id, metrics.MetaCacheEvictReasonDDL); ok {
+			evicted = true
+		}
+		// Drop the partition list unconditionally. Idempotent when the primary path
+		// already cleaned it.
+		if m.stalePartitionCacheLocked(shard, id, metrics.MetaCacheEvictReasonDDL) {
+			evicted = true
+		}
+		shard.mu.Unlock()
+	}
+	m.idxMu.Unlock()
+
+	if evicted {
+		m.reportSizeMetrics()
 	}
 
 	mlog.Debug(ctx, "remove partition", mlog.String("db", database), mlog.Int64("collectionID", id), mlog.String("collection", collectionName), mlog.String("partition", partitionName))
 }
 
-// stalePartitionCacheLocked drops a collection's partition list. Called from
-// evictCollectionEntryLocked under m.mu (with fills drained via fillMu), so a
-// plain delete is safe: any in-flight fill has already written back and is
-// removed here, and any request still routing over a list it already read holds
-// it by pointer (Go's GC keeps it alive). Forget the singleflight key too, so a
-// fill issued after this invalidation starts fresh instead of joining a
-// pre-invalidation flight.
-func (m *MetaCache) stalePartitionCacheLocked(collectionID typeutil.UniqueID) {
-	key := buildPartitionCacheKey(collectionID)
-	m.sfPartitionCache.Forget(key)
-	delete(m.partitionCache, key)
+// stalePartitionCacheLocked drops a collection's partition list from its shard.
+// Caller must hold shard.mu.Lock(). Returns true if an entry existed.
+func (m *MetaCache) stalePartitionCacheLocked(shard *metaCacheShard, collectionID typeutil.UniqueID, reason string) bool {
+	m.sfPartitionCache.Forget(buildPartitionCacheKey(collectionID))
+	pn, ok := shard.partitionCache[collectionID]
+	if !ok {
+		return false
+	}
+	if pn != nil {
+		if pn.elem != nil {
+			shard.partQueue.Remove(pn.elem)
+			pn.elem = nil
+		}
+		shard.usedPartBytes -= pn.estBytes
+		m.totalPartEntries.Add(-1)
+		m.totalPartBytes.Add(-pn.estBytes)
+		if reason != "" {
+			recordEvictionMetric(metrics.MetaCacheTypePartition, reason)
+		}
+	}
+	delete(shard.partitionCache, collectionID)
+	return true
 }
 
 func (m *MetaCache) Close() {
 	m.closeOnce.Do(func() {
-		close(m.stopCh)
+		if m.configHandler != nil {
+			params := paramtable.Get()
+			params.Unwatch(params.ProxyCfg.MetaCacheEvictionEnabled.Key, m.configHandler)
+			params.Unwatch(params.ProxyCfg.MetaCacheIdleTTL.Key, m.configHandler)
+		}
+		m.cleanupMu.Lock()
+		m.closed = true
+		if m.stopCh != nil {
+			close(m.stopCh)
+		}
+		m.cleanupMu.Unlock()
+		m.cleanupWG.Wait()
 	})
 }

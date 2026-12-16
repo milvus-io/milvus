@@ -66,8 +66,16 @@ const (
 	ReQueryLabel     = "requery"
 	CacheHitLabel    = "hit"
 	CacheMissLabel   = "miss"
-	TimetickLabel    = "timetick"
-	AllLabel         = "all"
+
+	MetaCacheTypeCollection    = "collection"
+	MetaCacheTypePartition     = "partition"
+	MetaCacheEvictReasonMemory = "memory"
+	MetaCacheEvictReasonCap    = "capacity"
+	MetaCacheEvictReasonTTL    = "ttl"
+	MetaCacheEvictReasonDDL    = "ddl"
+	MetaCacheEvictReasonShadow = "shadow"
+	TimetickLabel              = "timetick"
+	AllLabel                   = "all"
 )
 
 const (
@@ -154,6 +162,7 @@ const (
 	roleNameLabelName              = "role_name"
 	cacheNameLabelName             = "cache_name"
 	cacheStateLabelName            = "cache_state"
+	cacheTypeLabelName             = "cache_type"
 	dataSourceLabelName            = "data_source"
 	dataTypeLabelName              = "data_type"
 	importStageLabelName           = "import_stage"
