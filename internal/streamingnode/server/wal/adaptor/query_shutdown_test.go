@@ -16,6 +16,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview/lb"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	worknodehandler "github.com/milvus-io/milvus/internal/views/worknode/handler"
@@ -161,11 +162,11 @@ func testWALCloseWakesRecoveryWaiters(t *testing.T, replicated bool) {
 
 		entered := make(chan struct{})
 		var enterOnce sync.Once
-		var orig func(*snview.SNQueryViewHandler, context.Context, string, *int32, snview.PlanningOptions, *qviews.QueryRoutingExclusions, map[int64]struct{}) (*snview.QueryViewLease, error)
-		mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForRouting).Origin(&orig).To(
-			func(h *snview.SNQueryViewHandler, ctx context.Context, vc string, schema *int32, opts snview.PlanningOptions, exclusions *qviews.QueryRoutingExclusions, skipped map[int64]struct{}) (*snview.QueryViewLease, error) {
+		var orig func(*lb.QueryViewLB, context.Context, lb.RouteRequest, map[int64]struct{}) (*snview.QueryViewLease, error)
+		mockey.Mock((*lb.QueryViewLB).Acquire).Origin(&orig).To(
+			func(b *lb.QueryViewLB, ctx context.Context, req lb.RouteRequest, skipped map[int64]struct{}) (*snview.QueryViewLease, error) {
 				enterOnce.Do(func() { close(entered) })
-				lease, err := orig(h, ctx, vc, schema, opts, exclusions, skipped)
+				lease, err := orig(b, ctx, req, skipped)
 				acquireExited.Store(true)
 				return lease, err
 			},
@@ -183,7 +184,7 @@ func testWALCloseWakesRecoveryWaiters(t *testing.T, replicated bool) {
 			planErr <- err
 		}()
 		waitFenceTestSignal(t, entered)
-		// Let AcquireUpViewForRouting park on the shard recovery channel.
+		// Let QueryViewLB.Acquire park on the shard recovery channel.
 		time.Sleep(20 * time.Millisecond)
 
 		start := time.Now()
@@ -256,11 +257,11 @@ func TestWALCloseArmsForceCancelBeforeWaitingForShardLocks(t *testing.T) {
 
 		entered := make(chan struct{})
 		var enterOnce sync.Once
-		var orig func(*snview.SNQueryViewHandler, context.Context, string, *int32, snview.PlanningOptions, *qviews.QueryRoutingExclusions, map[int64]struct{}) (*snview.QueryViewLease, error)
-		mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForRouting).Origin(&orig).To(
-			func(h *snview.SNQueryViewHandler, ctx context.Context, vc string, schema *int32, opts snview.PlanningOptions, exclusions *qviews.QueryRoutingExclusions, skipped map[int64]struct{}) (*snview.QueryViewLease, error) {
+		var orig func(*lb.QueryViewLB, context.Context, lb.RouteRequest, map[int64]struct{}) (*snview.QueryViewLease, error)
+		mockey.Mock((*lb.QueryViewLB).Acquire).Origin(&orig).To(
+			func(b *lb.QueryViewLB, ctx context.Context, req lb.RouteRequest, skipped map[int64]struct{}) (*snview.QueryViewLease, error) {
 				enterOnce.Do(func() { close(entered) })
-				return orig(h, ctx, vc, schema, opts, exclusions, skipped)
+				return orig(b, ctx, req, skipped)
 			},
 		).Build()
 

@@ -11,6 +11,7 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview/lb"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
@@ -205,9 +206,10 @@ func TestHandoffTermination(t *testing.T) {
 			case "source down":
 				old.sm.OnCoordStateDelivered(qviews.QueryViewStateDown)
 			}
-			version, selected, _, _ := shard.selectHandoffLocked(target.View.QueryViewKey().QueryViewVersion, target, PlanningOptions{}, nil)
-			require.Same(t, target, selected)
-			require.Equal(t, int64(2), version.QueryVersion)
+			candidate, err := h.InspectCandidate(t.Context(), shard.shardID, lb.RouteRequest{})
+			require.NoError(t, err)
+			require.Nil(t, candidate.HandoffSource)
+			require.Equal(t, int64(2), candidate.Target.QueryVersion)
 			require.Nil(t, target.handoff)
 		})
 	}
@@ -279,17 +281,21 @@ func TestHandoffRecoveryNeverFallsBackToOlderLoadInfo(t *testing.T) {
 	old, ok := resources.getAcquired(qviews.NewQueryViewAtWorkNodeFromProto(views[0]).QueryViewKey())
 	require.True(t, ok)
 	old.OnReady()
-	lease, changed, err := shard.tryAcquireUpViewForSchema(t.Context(), nil, PlanningOptions{})
+	candidate, err := h.InspectCandidate(t.Context(), shard.shardID, lb.RouteRequest{})
 	require.NoError(t, err)
-	require.Nil(t, lease)
-	require.NotNil(t, changed, "newer load config recovery must block older admission")
+	require.Nil(t, candidate.Target)
+	require.True(t, candidate.Recovering)
+	require.NotNil(t, candidate.Changed, "newer load config recovery must block older admission")
 	newest, ok := resources.getAcquired(qviews.NewQueryViewAtWorkNodeFromProto(views[1]).QueryViewKey())
 	require.True(t, ok)
 	newest.OnUnrecoverable()
-	lease, changed, err = shard.tryAcquireUpViewForSchema(t.Context(), nil, PlanningOptions{})
+	candidate, err = h.InspectCandidate(t.Context(), shard.shardID, lb.RouteRequest{})
+	require.NoError(t, err)
+	require.False(t, candidate.Recovering)
+	require.NotNil(t, candidate.Changed, "other replicas waiting on recovery must observe this shard too")
+	lease, err := h.AcquireLatestUpView(t.Context(), shard.shardID)
 	require.True(t, viewerror.AsViewError(err).IsViewNotFound(), "failed recovery cannot roll back the load boundary")
 	require.Nil(t, lease)
-	require.NotNil(t, changed, "other replicas waiting on recovery must observe this shard too")
 }
 
 // Tests that specifically require the latest version use immediate explicitly.
@@ -559,15 +565,18 @@ func TestHandoffRecoveryDataVisibility(t *testing.T) {
 			require.True(t, ok)
 			oldResource.OnReady()
 			for _, bypass := range []bool{false, true} {
-				lease, wait, err := shard.tryAcquireUpViewForSchema(t.Context(), nil, PlanningOptions{BypassHandoff: bypass})
+				candidate, err := h.InspectCandidate(t.Context(), shard.shardID, lb.RouteRequest{BypassHandoff: bypass})
 				require.NoError(t, err)
 				if tc.allowOld {
-					require.Nil(t, wait)
-					require.Equal(t, qviews.FromProtoQueryViewVersion(old.Version), lease.Version)
+					require.Equal(t, qviews.FromProtoQueryViewVersion(old.Version), *candidate.Target)
+					lease, err := h.AcquireUpViewForPlanning(t.Context(), shard.shardID, nil, PlanningOptions{BypassHandoff: bypass})
+					require.NoError(t, err)
+					require.Equal(t, *candidate.Target, lease.Version)
 					lease.Release()
 				} else {
-					require.NotNil(t, wait)
-					require.Nil(t, lease)
+					require.NotNil(t, candidate.Changed)
+					require.True(t, candidate.Recovering)
+					require.Nil(t, candidate.Target)
 				}
 			}
 			target, ok := resources.getAcquired(qviews.NewQueryViewAtWorkNodeFromProto(views[1]).QueryViewKey())

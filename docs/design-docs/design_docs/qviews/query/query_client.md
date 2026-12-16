@@ -143,7 +143,7 @@ Phase 1 can wait for WAL readiness. A failure at the MVCC source during Phase 2 
 to query orchestration. SN services retain WAL readiness handling. The injected QN transport is required to use
 an explicit fail-fast picker mode and disable hidden same-node gRPC retries;
 ordinary WAL RPCs keep their existing picker behavior.
-`UpRecovering` waits inside the SN handler for local state notifications, under
+`UpRecovering` waits inside the SN's `QueryViewLB` for local state notifications, under
 the same caller deadline, rather than repeatedly generating plans.
 
 QN transport Unavailable and retryable View errors trigger shard replanning.

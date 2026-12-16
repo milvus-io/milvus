@@ -27,13 +27,22 @@ final removal unregisters it only if the callback still refers to the same shard
 incarnation. Closing the handler clears both indexes. The index contains pointers,
 not duplicated View metadata or segment topology.
 
-UnknownReplicaID requests rotate the starting replica within this VChannel,
-then inspect candidates before waiting. A recovering replica must not hide a
+`QueryViewLB` lists shard identities and a membership notification through
+`CandidateStore`. Its default `RoundRobinPolicy` rotates the starting replica
+within the VChannel for UnknownReplicaID requests. An explicit shard lookup
+leaves the rotation unchanged. A recovering replica must not hide a
 servable replica. When a matching UpRecovering entry requires waiting, state
 notifications from every candidate are observed, including a preparing replica
 that becomes Up later. Membership notifications also wake requests when another
 replica joins or leaves. Waits use the caller context. Selection never scans unrelated collections
 and never acquires a shard mutex while holding the handler mutex.
+
+Under the shard mutex, `InspectCandidate` determines the eligible generation
+and snapshots the target, any active handoff source and its target weight.
+The LB samples the handoff window and applies exact View exclusions.
+`PinView` advances pending Down and takes a reference under the same shard
+mutex. If the selected View retired after inspection, the LB tries another
+replica or refreshes the candidates. Planning runs without either mutex.
 
 The rotation is shared across concurrent requests; it is not a per-request
 promise to visit every replica before the client's retry budget expires.
@@ -44,6 +53,11 @@ contributes at most one View per planning request. Exclusions
 never authorize a fallback to an older data/load generation. A candidate touching
 an excluded QN is skipped as a whole, never returned with missing workers.
 See [client circuit breaker](query_view_circuit_breaker.md).
+
+After successful admission, the LB checks for another eligible retry target
+without advancing rotation, sampling handoff or acquiring another lease.
+This internal hint excludes rejected replicas and exact View exclusions.
+Worker admission still requires the next optimized plan.
 
 ## Retry and load intent
 
@@ -79,7 +93,8 @@ client/server compatibility path is provided.
 ## Key packages and verification
 
 - `internal/views/queryclient`: owner-routed planning, retries and load checks.
-- `internal/streamingnode/server/wal/snview`: replica index and exact-schema selection.
+- `internal/streamingnode/server/wal/snview`: replica index, candidate snapshots and serving leases.
+- `internal/streamingnode/server/wal/snview/lb`: replica ordering, View selection, recovery waits and admission retries.
 - `internal/streamingnode/server/wal/adaptor/query_plan.go`: actual plan identity and MVCC.
 - `internal/distributed/streaming/query_view.go`: shared owner-routed client access.
 
