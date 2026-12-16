@@ -32,6 +32,26 @@ LoadExecutionContext::InstallDefaultFields() {
 namespace {
 using namespace load_resource;
 
+bool
+DefaultMmap(const LoadEstimateContext& ctx, FieldId id) {
+    const auto& policies = ctx.diff.default_field_policies;
+    if (auto it = policies.find(id); it != policies.end()) {
+        return it->second.enable_mmap;
+    }
+    // TODO(plan): Remove this fallback when estimate-only callers supply
+    // prepared policies too. Executable plans always provide a policy.
+    if (auto it = ctx.retained.find(id); it != ctx.retained.end()) {
+        return it->second;
+    }
+    const auto& fields = *ctx.plan.fields;
+    const auto [configured, mmap] = fields.MmapEnabled(id);
+    if (configured) {
+        return mmap;
+    }
+    const auto [scalar, vector] = ctx.diff.field_mmap_defaults;
+    return IsVectorDataType(fields[id].get_data_type()) ? vector : scalar;
+}
+
 class LoadDefaultFieldsAction final : public ILoadAction {
  public:
     LoadDefaultFieldsAction() : ILoadAction(Phase::DefaultFields) {
@@ -42,7 +62,6 @@ class LoadDefaultFieldsAction final : public ILoadAction {
         auto& plan = ctx.plan;
         const auto& fields = plan.fields;
         const auto& diff = ctx.diff;
-        const auto& retained = ctx.retained;
         auto& interim = ctx.interim;
         for (const auto id : diff.fields_to_fill_default) {
             const auto& field = (*fields)[id];
@@ -58,22 +77,7 @@ class LoadDefaultFieldsAction final : public ILoadAction {
             const auto cost = storagev1translator::DefaultValueChunkTranslator::
                 EstimateLoadCost(field, rows, struct_text_elements);
 
-            const auto [has_mmap, mmap] = fields->MmapEnabled(id);
-            const auto old = retained.find(id);
-            const auto [scalar_mmap, vector_mmap] = diff.field_mmap_defaults;
-            const bool default_mmap = IsVectorDataType(field.get_data_type())
-                                          ? vector_mmap
-                                          : scalar_mmap;
-            const bool mapped = old != retained.end()
-                                    ? old->second
-                                    : (has_mmap ? mmap : default_mmap);
-            const auto policy = diff.default_field_policies.find(id);
-            const FillDefaultFieldOp op{
-                id,
-                cost,
-                policy == diff.default_field_policies.end()
-                    ? mapped
-                    : policy->second.enable_mmap};
+            const FillDefaultFieldOp op{id, cost, DefaultMmap(ctx, id)};
             plan.ops.emplace_back(op);
             if (interim.fields.contains(id.get())) {
                 interim.default_bytes =
