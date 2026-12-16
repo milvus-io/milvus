@@ -78,7 +78,7 @@ EstimateSelectedLoadActions(const SegmentLoadInfo& target,
                             const SealedFieldLayoutPtr& fields,
                             CSegmentLoadEstimateOptions options,
                             const LoadActions& actions) {
-    if (!diff.HasChanges()) {
+    if (!diff.HasChanges() && actions.empty()) {
         return {};
     }
 

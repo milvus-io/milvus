@@ -82,7 +82,7 @@ BuildPreparedResourcePlan(const SegmentLoadInfo& target,
                           CSegmentLoadEstimateOptions options,
                           const LoadActions& actions) {
     PreparedResourcePlan plan;
-    if (!diff.HasChanges()) {
+    if (!diff.HasChanges() && actions.empty()) {
         return plan;
     }
     plan.fields = fields;
