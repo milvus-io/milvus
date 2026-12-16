@@ -47,12 +47,15 @@ next row. Fix any blocking finding in a separate small commit.
 ## Per-action CI contract
 
 Run one representative execution per registered action in a fresh Linux
-process. Warm the fixture before taking the baseline. Measure incremental
-total RSS (the Rss field) from /proc/self/smaps_rollup during execution,
-including the installed result. Compare against the memory reservation
-for the same fixture, including scratch and shared demand. Fail above twice
-the reservation. For a zero estimate, require an explicit metadata-only
-case and check that no payload is installed. Use large fixtures so process
-noise is small relative to the budget. Report sample counts and baseline
-alongside failures. Sampling can miss short peaks and cannot attribute
-shared allocator pages exactly. Check disk-backed bytes separately.
+process. Warm the fixture, reset its RSS high water mark via
+`/proc/self/clear_refs` mode 5, then read `VmRSS` before the action and
+`VmHWM` after it from `/proc/self/status`. Include worker completion and
+installation in the measurement. Fail if the increase exceeds
+`max(1 MiB, 2 × estimated peak memory)`, including scratch and shared demand.
+
+Worker and allocator activity can move RSS even for a lazy action with a
+zero payload estimate. The floor applies only to this process-level check.
+It can hide small omissions, and reused pages can hide larger allocations.
+Test each formula and its batch selection separately with exact assertions.
+For a change in accounting, reproduce the discrepancy in a failing test
+before fixing it. Check disk-backed bytes separately.
