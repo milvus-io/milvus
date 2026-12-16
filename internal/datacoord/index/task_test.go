@@ -896,7 +896,7 @@ func (s *indexTaskSuite) TestPrepareJobRequestUsesNullableStructArrayParentForSu
 }
 
 func (s *indexTaskSuite) TestPrepareJobRequestFiltersRuntimeOnlyBuildParams() {
-	catalog := catalogmocks.NewDataCoordCatalog(s.T())
+	catalog := catalogmocks.NewGenericCatalog(s.T())
 	mt := &meta.Meta{MetaStore: metacache.NewMetaStore(nil)}
 	im := createIndexMetaWithSegment(catalog, s.collID, s.partID, s.segID, s.indexID, s.fieldID, s.taskID)
 	mt.IndexCatalog = im

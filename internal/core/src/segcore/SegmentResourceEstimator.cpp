@@ -1094,8 +1094,10 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
         // projections. Reserve both when both modes actually read data.
         const bool planned =
             external && (options.external_heap || options.external_mmap);
-        // Stateless V3 metadata can combine independently projected fields.
-        const bool projections = !profile && input.storage_version() == 3;
+        // Only manifest readers can split a physical group into projections.
+        // Prepared actions already have their own resolved mmap policy.
+        const bool projections =
+            !profile && input.storage_version() == 3 && input.has_manifest();
         const bool disk = planned ? options.external_mmap
                                   : (mmap || (projections && any_field_mmap));
         const bool heap = planned ? options.external_heap

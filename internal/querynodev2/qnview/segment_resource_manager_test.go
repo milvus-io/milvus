@@ -664,8 +664,9 @@ func TestSegmentResourceClosesManifestOnRejectedReservation(t *testing.T) {
 		snapshot.LoadInfo.ManifestPath = path
 		snapshot.ManifestIndexes = &querypb.QueryViewManifestIndexes{}
 		collection := &fakeCollectionRuntimeGuard{schema: &schemapb.CollectionSchema{}}
+		binding := &segmentBinding{view: &viewResources{collection: collection}}
 		for attempt := 1; attempt <= 2; attempt++ {
-			read, err := resource.prepare(t.Context(), &segmentBinding{}, collection, snapshot)
+			read, err := resource.prepare(t.Context(), binding, collection, snapshot)
 			require.ErrorIs(t, err, merr.ErrServiceUnavailable)
 			require.Nil(t, read)
 			require.Len(t, opened, attempt)
@@ -717,8 +718,9 @@ func TestSegmentResourceLocalIndexesRequireLiveDefinitions(t *testing.T) {
 				{IndexID: 8, FieldID: 103},
 			},
 		}
+		binding := &segmentBinding{view: &viewResources{collection: collection}}
 		snapshot.LiveIndexIDs = typeutil.NewUniqueSet(6, 7)
-		_, err = resource.prepare(t.Context(), &segmentBinding{}, collection, snapshot)
+		_, err = resource.prepare(t.Context(), binding, collection, snapshot)
 		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
 		require.Len(t, indexes, 1)
 		require.EqualValues(t, 6, indexes[0].GetIndexID())
@@ -726,7 +728,7 @@ func TestSegmentResourceLocalIndexesRequireLiveDefinitions(t *testing.T) {
 		require.Contains(t, indexes[0].GetIndexParams(), viewParam)
 
 		snapshot.LiveIndexIDs = typeutil.NewUniqueSet()
-		_, err = resource.prepare(t.Context(), &segmentBinding{}, collection, snapshot)
+		_, err = resource.prepare(t.Context(), binding, collection, snapshot)
 		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
 		require.Empty(t, indexes)
 	})

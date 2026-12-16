@@ -2240,6 +2240,13 @@ TEST_F(SegmentResourceEstimatorTest, MixedColumnGroupUsesAnyExplicitMmap) {
     EXPECT_EQ(usage.final_memory_bytes, 0);
     EXPECT_EQ(usage.final_disk_bytes, 1024);
 
+    // With a manifest these fields may be read by separate projections.
+    segment->set_has_manifest(true);
+    usage = EstimateSegmentResources(request)[0];
+    EXPECT_EQ(usage.final_memory_bytes, 1024);
+    EXPECT_EQ(usage.final_disk_bytes, 1024);
+    segment->set_has_manifest(false);
+
     segment->mutable_schema()->mutable_fields(0)->clear_type_params();
     scalar->clear_type_params();
     request.set_mmap_vector_field(true);

@@ -2050,6 +2050,7 @@ func TestColumnGroupEstimateMatchesSegcoreMmapAggregation(t *testing.T) {
 		secondType      schemapb.DataType
 		secondFieldMmap string
 		storageVersion  int64
+		manifestPath    string
 		expectedMemory  uint64
 		expectedDisk    uint64
 	}{
@@ -2094,6 +2095,7 @@ func TestColumnGroupEstimateMatchesSegcoreMmapAggregation(t *testing.T) {
 		},
 		{
 			name:            "storage v3 mixed projections reserve both resource classes",
+			manifestPath:    "files/manifest",
 			scalarMmap:      "false",
 			vectorMmap:      "false",
 			firstType:       schemapb.DataType_Int32,
@@ -2134,6 +2136,7 @@ func TestColumnGroupEstimateMatchesSegcoreMmapAggregation(t *testing.T) {
 			}
 			loadInfo := &querypb.SegmentLoadInfo{
 				StorageVersion: test.storageVersion,
+				ManifestPath:   test.manifestPath,
 				NumOfRows:      100,
 				BinlogPaths: []*datapb.FieldBinlog{{
 					FieldID:     0,
