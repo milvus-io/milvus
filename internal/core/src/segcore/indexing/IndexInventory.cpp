@@ -43,6 +43,13 @@ IndexInventory::Entry::Entry(IndexRegistration registration, Factory factory)
                "cannot create a lazy index without a factory");
 }
 
+IndexInventory::Entry::~Entry() {
+    // Publishing a successor does not retire another read state's interim index.
+    if (registration_.IsInterimVector() && !retired_.load()) {
+        CancelWarmup();
+    }
+}
+
 const IndexInventory::ResolvedData&
 IndexInventory::Entry::Resolve(milvus::OpContext* op_ctx) const {
     if (!ready_.load(std::memory_order_acquire)) {
