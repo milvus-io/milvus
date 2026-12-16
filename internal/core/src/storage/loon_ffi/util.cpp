@@ -641,6 +641,26 @@ MakeInternalPropertiesFromStorageConfig(CStorageConfig c_storage_config) {
     return properties_map;
 }
 
+void
+SetReadBatchBytes(milvus_storage::api::Properties& properties, int64_t bytes) {
+    if (bytes > 0) {
+        // The storage property accepts at most 4 GiB.
+        milvus_storage::api::SetValue(
+            properties,
+            PROPERTY_READER_RECORD_BATCH_MAX_SIZE,
+            std::to_string(std::min<int64_t>(bytes, 4LL << 30)).c_str());
+    }
+}
+
+std::shared_ptr<milvus_storage::api::Properties>
+MakeScanProperties(const milvus_storage::api::Properties& properties) {
+    auto result = std::make_shared<milvus_storage::api::Properties>(properties);
+    result->try_emplace(PROPERTY_READER_PARQUET_PREBUFFER_LAZY, false);
+    result->try_emplace(PROPERTY_READER_ASYNC_TASK_SPLIT_STRATEGY,
+                        std::string("bytes"));
+    return result;
+}
+
 // kAllowedExtfsSpecKeys is the C++-side defense-in-depth allowlist for extfs
 // keys that a user-supplied external_spec.extfs JSON object is allowed to
 // override. This MUST stay in lock-step with allowedExtfsKeys in

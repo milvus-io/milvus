@@ -18,7 +18,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -27,7 +26,7 @@ import (
 // store: the doubled merge IO of a bounded-fan-in k-way merge then costs local
 // IO, and the object store sees each fragment exactly once.
 func importV3MergeLocalRunDir(jobID, taskID, runID int64) string {
-	return filepath.Join(paramtable.Get().LocalStorageCfg.Path.GetValue(), importV3SpillRootDir,
+	return filepath.Join(storage.OutputSpillRoot(),
 		strconv.FormatInt(jobID, 10), strconv.FormatInt(taskID, 10), strconv.FormatInt(runID, 10))
 }
 

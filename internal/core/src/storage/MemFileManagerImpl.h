@@ -65,6 +65,10 @@ class MemFileManagerImpl : public FileManagerImpl {
     std::vector<FieldDataPtr>
     CacheRawDataToMemory(const Config& config);
 
+    void
+    IterateRawData(const Config& config,
+                   const std::function<void(FieldDataPtr)>& consume);
+
     bool
     AddFile(const BinarySet& binary_set);
 
@@ -100,15 +104,15 @@ class MemFileManagerImpl : public FileManagerImpl {
     bool
     AddBinarySet(const BinarySet& binary_set, const std::string& prefix);
 
-    std::vector<FieldDataPtr>
-    cache_raw_data_to_memory_internal(
-        const Config& config,
-        const std::optional<proto::schema::TypeSchema>& array_type);
+    void
+    IterateBinlogs(const Config& config,
+                   const std::optional<proto::schema::TypeSchema>& array_type,
+                   const std::function<void(FieldDataPtr)>& consume);
 
-    std::vector<FieldDataPtr>
-    cache_raw_data_to_memory_storage_v2(
-        const Config& config,
-        const std::optional<proto::schema::TypeSchema>& array_type);
+    void
+    IteratePacked(const Config& config,
+                  const std::optional<proto::schema::TypeSchema>& array_type,
+                  const std::function<void(FieldDataPtr)>& consume);
 
     std::unordered_map<int64_t, std::vector<std::vector<uint32_t>>>
     cache_opt_field_memory(

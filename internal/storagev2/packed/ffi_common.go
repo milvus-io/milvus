@@ -71,6 +71,7 @@ var (
 
 	PropertyWriterPolicy             = C.GoString(C.loon_properties_writer_policy)
 	PropertyWriterFormat             = "writer.format"
+	PropertyWriterBufferSize         = C.GoString(C.loon_properties_writer_buffer_size)
 	PropertyWriterSchemaBasedPattern = C.GoString(C.loon_properties_writer_schema_base_patterns)
 	PropertyWriterSchemaBasedFormats = "writer.split.schema_based.formats"
 

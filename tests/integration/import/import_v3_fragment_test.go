@@ -50,11 +50,8 @@ type ImportV3FragmentSuite struct {
 
 func (s *ImportV3FragmentSuite) SetupSuite() {
 	configureImportV3(&s.MiniClusterSuite)
-	// Small read batches (< fragment target) so one bucket requires several
-	// batches to fill a fragment, and a 1 MiB fragment target (the smallest
-	// positive integer) so the plan owns many fragments.
-	s.WithMilvusConfig(paramtable.Get().DataNodeCfg.ImportBaseBufferSize.Key, "0.1")
-	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.ImportFragmentSizeInMB.Key, "1")
+	// Exercise hierarchical merge with multiple outputs from a single bucket.
+	s.WithMilvusConfig(paramtable.Get().CommonCfg.WriteBufferCoefficient.Key, "16")
 	// Direct merge fan-in 2: any plan with >2 fragments must merge hierarchically.
 	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.FragmentMergeFanIn.Key, "2")
 	s.MiniClusterSuite.SetupSuite()

@@ -1994,7 +1994,7 @@ func Test_ImportFlowFillsMissingStructSubFields(t *testing.T) {
 				{SegmentID: 14, PartitionID: 13, Vchannel: "v0"},
 			},
 		}, NewTaskManager(), syncMgr, nil, taskcommon.Resource{}).(*ImportTask)
-		require.NoError(t, task.importFile(newElementNullMockReader(t, data), nil))
+		require.NoError(t, runImportFile(task, newElementNullMockReader(t, data)))
 		assert.Equal(t, 3, data.Data[enTextID].RowNum())
 		assert.Equal(t, 3, data.Data[enNestedID].RowNum())
 		assert.Equal(t, 3, data.Data[enNullVecID].RowNum())

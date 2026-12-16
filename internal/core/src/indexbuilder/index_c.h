@@ -37,6 +37,11 @@ CreateIndexBuilder(CIndex* res_index,
 CStatus
 LoadIndexData(CIndex index);
 
+struct ArrowArrayStream;
+
+CStatus
+BuildTextIndexFromArrow(CIndex index, struct ArrowArrayStream* input);
+
 CStatus
 TryReserveIndexBuild(CIndex index, bool* admitted);
 

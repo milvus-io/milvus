@@ -643,6 +643,7 @@ func (st *statsTask) prepareJobRequest(ctx context.Context, segment *meta.Segmen
 		SubJobType:      st.GetSubJobType(),
 		TargetSegmentID: st.GetTargetSegmentID(),
 		InsertLogs:      segment.GetBinlogs(),
+		ReadBasisBytes:  taskresource.StatsReadBasis(segment, collInfo.Schema, st.GetSubJobType()),
 		StartLogID:      start,
 		EndLogID:        end,
 		NumRows:         segment.GetNumOfRows(),
@@ -796,11 +797,17 @@ func updateStatsResultIfManifestMatches(ctx context.Context, segmentID, taskID i
 	}
 }
 
+// GetTaskResource charges standalone dictionary jobs once. Sort and BM25
+// use the size of the data they process.
 func (st *statsTask) GetTaskResource() taskcommon.Resource {
 	// Liveness can change after the estimate was cached.
 	segment := st.meta.GetHealthySegment(context.TODO(), st.GetSegmentID())
 	if segment == nil || st.shouldDropExternalJSONStatsTask(segment) {
 		return taskresource.Default()
+	}
+	switch st.GetSubJobType() {
+	case indexpb.StatsSubJob_TextIndexJob, indexpb.StatsSubJob_JsonKeyIndexJob:
+		return taskresource.DictionaryBuild(st.GetSubJobType())
 	}
 	return st.resource.Get(func() (taskcommon.Resource, bool) {
 		var schema *schemapb.CollectionSchema
@@ -810,6 +817,9 @@ func (st *statsTask) GetTaskResource() taskcommon.Resource {
 		size := taskresource.StatsInputSize(segment, schema, st.GetSubJobType())
 		if size <= 0 {
 			return taskresource.Default(), false
+		}
+		if st.GetSubJobType() == indexpb.StatsSubJob_Sort {
+			return taskresource.SortCompaction(size, schema, Params.CommonCfg.EnabledJSONKeyStats.GetAsBool()), schema != nil
 		}
 		return taskresource.Stats(size), schema != nil
 	})

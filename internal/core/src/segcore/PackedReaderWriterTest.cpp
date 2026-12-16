@@ -267,7 +267,8 @@ ReadImportFFIFile(const std::string& path,
                                                      source,
                                                      0,
                                                      nullptr,
-                                                     nullptr);
+                                                     nullptr,
+                                                     1024);
     auto close = folly::makeGuard([&] {
         if (reader) {
             CloseFFIReader(reader);
@@ -275,7 +276,7 @@ ReadImportFFIFile(const std::string& path,
     });
     ArrowArrayStream stream{};
     if (status.error_code == 0) {
-        status = GetFFIReaderStream(reader, 1024, &stream);
+        status = GetFFIReaderStream(reader, &stream);
     }
     if (status.error_code != 0) {
         auto error = arrow::Status::Invalid(status.error_msg);

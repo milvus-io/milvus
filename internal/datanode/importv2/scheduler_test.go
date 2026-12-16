@@ -19,12 +19,14 @@ package importv2
 import (
 	"context"
 	"io"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bytedance/mockey"
@@ -37,6 +39,8 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/datanode/taskcost"
+	"github.com/milvus-io/milvus/internal/flushcommon/metacache"
 	"github.com/milvus-io/milvus/internal/flushcommon/syncmgr"
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/mocks"
@@ -185,13 +189,12 @@ func TestSnapshotCMEKTargetOnlyNullableTextBothPhases(t *testing.T) {
 	}).Build()
 	defer openPatch.UnPatch()
 	imported := 0
-	syncPatch := mockey.Mock((*ImportTask).sync).To(func(_ *ImportTask, data HashedData) ([]*conc.Future[struct{}], []syncmgr.Task, error) {
-		rows := data[0][0]
+	syncPatch := mockey.Mock((*ImportTask).submitRows).To(func(_ *ImportTask, rows *storage.InsertData, _ *importOutputs) error {
 		imported += rows.GetRowNum()
 		assert.Equal(t, int64(42), rows.Data[100].GetRow(0))
 		assert.Equal(t, []bool{false}, rows.Data[101].GetValidData())
 		assert.Nil(t, rows.Data[101].GetRow(0), "the target-only TEXT must be NULL at the write boundary")
-		return nil, nil, nil
+		return nil
 	}).Build()
 	defer syncPatch.UnPatch()
 	file := &internalpb.ImportFile{Id: 1, SnapshotSource: &internalpb.SnapshotImportSource{
@@ -239,7 +242,7 @@ func TestSnapshotSharedTaskLifecycle(t *testing.T) {
 			if mode == "cancel_wait_slot" {
 				old := paramtable.Get().DataNodeCfg.ImportMemoryLimitPercentage.SwapTempValue("100")
 				defer paramtable.Get().DataNodeCfg.ImportMemoryLimitPercentage.SwapTempValue(old)
-				ma.systemTotalMemory = paramtable.Get().DataNodeCfg.ImportBaseBufferSize.GetAsInt64() + 2*paramtable.Get().DataNodeCfg.ImportDeleteBufferSize.GetAsInt64()
+				ma.systemTotalMemory = (16 << 20) + 2*paramtable.Get().DataNodeCfg.ImportDeleteBufferSize.GetAsInt64()
 			}
 			if mode == "admission_error" {
 				ma.systemTotalMemory = 0
@@ -247,7 +250,10 @@ func TestSnapshotSharedTaskLifecycle(t *testing.T) {
 			memoryPatch := mockey.Mock(GetMemoryAllocator).Return(ma).Build()
 			defer memoryPatch.UnPatch()
 			manager := NewTaskManager()
-			task := NewPreImportTask(&datapb.PreImportRequest{TaskID: 1}, manager, nil, taskcommon.Resource{})
+			task := NewPreImportTask(&datapb.PreImportRequest{
+				ReadBasisBytes: 64 << 20,
+				TaskID:         1, SnapshotL0Source: &internalpb.SnapshotImportL0Source{},
+			}, manager, nil, taskcommon.Resource{})
 			defer task.Cancel()
 			manager.Add(task)
 			ctx, cancel := context.WithCancel(context.Background())
@@ -268,7 +274,7 @@ func TestSnapshotSharedTaskLifecycle(t *testing.T) {
 			}
 			done := make(chan error, 1)
 			go func() {
-				futures := executeSnapshotSharedRead(ctx, task, manager, 4,
+				futures := task.(*PreImportTask).executeSnapshotSharedRead(ctx, 4,
 					func(context.Context, int64, int64) (*binlog.SnapshotL0Deletes, error) {
 						loads.Add(1)
 						if mode == "load_error" {
@@ -493,17 +499,13 @@ func TestSnapshotL0BothImportPhases(t *testing.T) {
 			deltaPatch := mockey.Mock(packed.GetDeltaLogPathsFromManifest).Return(manifestDeletes, nil).Build()
 			defer deltaPatch.UnPatch()
 			var imported []int64
-			syncPatch := mockey.Mock((*ImportTask).sync).To(func(task *ImportTask, data HashedData) ([]*conc.Future[struct{}], []syncmgr.Task, error) {
+			syncPatch := mockey.Mock((*ImportTask).submitRows).To(func(task *ImportTask, rows *storage.InsertData, _ *importOutputs) error {
 				assert.Same(t, targetCM, task.cm, "source resolution must not replace the target writer client")
 				assert.Same(t, targetCfg, task.req.StorageConfig)
-				for _, partitions := range data {
-					for _, rows := range partitions {
-						for i := 0; i < rows.GetRowNum(); i++ {
-							imported = append(imported, rows.Data[100].GetRow(i).(int64))
-						}
-					}
+				for i := 0; i < rows.GetRowNum(); i++ {
+					imported = append(imported, rows.Data[100].GetRow(i).(int64))
 				}
-				return nil, nil, nil
+				return nil
 			}).Build()
 			defer syncPatch.UnPatch()
 			file := &internalpb.ImportFile{Id: 1, SnapshotSource: &internalpb.SnapshotImportSource{
@@ -633,8 +635,6 @@ func TestSnapshotReaderBudgetsAndCleanup(t *testing.T) {
 	type snapshotErrorReader struct{ importutilv2.Reader }
 	paramtable.Init()
 	const mib = int64(1024 * 1024)
-	oldRow := paramtable.Get().DataNodeCfg.ImportBaseBufferSize.SwapTempValue(strconv.FormatInt(16*mib, 10))
-	defer paramtable.Get().DataNodeCfg.ImportBaseBufferSize.SwapTempValue(oldRow)
 	oldDelete := paramtable.Get().DataNodeCfg.ImportDeleteBufferSize.SwapTempValue(strconv.FormatInt(16*mib, 10))
 	defer paramtable.Get().DataNodeCfg.ImportDeleteBufferSize.SwapTempValue(oldDelete)
 	oldPercentage := paramtable.Get().DataNodeCfg.ImportMemoryLimitPercentage.SwapTempValue("10")
@@ -672,14 +672,16 @@ func TestSnapshotReaderBudgetsAndCleanup(t *testing.T) {
 			file := &internalpb.ImportFile{Id: 1, SnapshotSource: &internalpb.SnapshotImportSource{
 				Version: 1, ManifestPath: packed.MarshalManifestPath("snapshot/segment/10", 7), SourceCommitTimestamp: 300,
 			}}
+			var basis int64
 			wantRow, wantDelete, wantReserved := 8*mib, 16*mib, 24*mib
 			if !tc.snapshot {
 				file.SnapshotSource = nil
 				file.Paths = []string{"rows.json"}
-				wantRow, wantDelete, wantReserved = 16*mib, 0, 16*mib
-				if tc.preimport {
-					wantReserved = 0 // Ordinary PreImport does not reserve memory.
-				}
+				// Ordinary readers use the task basis even when the snapshot
+				// allocator would clamp a 16 MiB row buffer to 8 MiB.
+				basis = 48 * mib
+				wantRow = basis / paramtable.Get().CommonCfg.ReadBatchCount.GetAsInt64()
+				wantDelete, wantReserved = 0, 0
 			}
 			if tc.pkRange {
 				file.IdRange = &commonpb.IDRange{Begin: 10, End: 20}
@@ -701,8 +703,6 @@ func TestSnapshotReaderBudgetsAndCleanup(t *testing.T) {
 				if gotFile != file {
 					return nil, merr.WrapErrServiceInternalMsg("task did not retain its import file")
 				}
-				// Check the real task-to-reader boundary, not only allocator
-				// arithmetic: only snapshot readers shrink from 16 to 8 MiB.
 				if int64(rowBuffer) != wantRow || deleteBudget != wantDelete || ma.usedMemory != wantReserved {
 					return nil, merr.WrapErrServiceInternalMsg("reader budgets do not match the clamped reservation")
 				}
@@ -727,12 +727,12 @@ func TestSnapshotReaderBudgetsAndCleanup(t *testing.T) {
 			var task Task
 			if tc.preimport {
 				task = NewPreImportTask(&datapb.PreImportRequest{
-					TaskID: 1, Schema: schema, Options: options,
+					TaskID: 1, Schema: schema, Options: options, ReadBasisBytes: basis,
 					ImportFiles: []*internalpb.ImportFile{file}, PartitionIDs: []int64{1}, Vchannels: []string{"v1"},
 				}, manager, nil, taskcommon.Resource{})
 			} else {
 				task = NewImportTask(&datapb.ImportRequest{
-					TaskID: 1, Schema: schema, Options: options,
+					TaskID: 1, Schema: schema, Options: options, ReadBasisBytes: basis,
 					Files: []*internalpb.ImportFile{file}, PartitionIDs: []int64{1}, Vchannels: []string{"v1"},
 				}, manager, nil, nil, taskcommon.Resource{})
 			}
@@ -1138,6 +1138,182 @@ func (s *SchedulerSuite) TestScheduler_ReadFileStat() {
 	s.NoError(err)
 }
 
+func TestImportOutputsReplayAcrossFiles(t *testing.T) {
+	paramtable.Init()
+	for _, tc := range []struct {
+		name    string
+		syncErr error
+	}{
+		{"success", nil},
+		{"sync failure", errors.New("sync failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key := paramtable.Get().LocalStorageCfg.Path.Key
+			paramtable.Get().Save(key, t.TempDir())
+			t.Cleanup(func() { paramtable.Get().Reset(key) })
+			req := &datapb.ImportRequest{
+				TaskID: 1, CollectionID: 2, PartitionIDs: []int64{3}, Vchannels: []string{"ch"},
+				ReadBasisBytes: 384, StorageVersion: storage.StorageV2,
+				Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+					{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+				}},
+			}
+			for id := range int64(4) {
+				req.RequestSegments = append(req.RequestSegments, &datapb.ImportRequestSegment{
+					SegmentID: id + 10, PartitionID: 3, Vchannel: "ch",
+				})
+			}
+			manager := NewTaskManager()
+			mgr := syncmgr.NewMockSyncManager(t)
+			task := NewImportTask(req, manager, mgr, nil, taskcommon.Resource{}).(*ImportTask)
+			defer task.Cancel()
+			manager.Add(task)
+			outputs := task.newOutputs()
+			require.EqualValues(t, 48, outputs.spill.Share)
+			require.EqualValues(t, 96, outputs.spill.ReplayBatch)
+			// Each file contributes two rows per segment. The first file
+			// fills every share exactly. The second starts local staging.
+			for file := range 2 {
+				data := &storage.InsertData{Data: map[int64]storage.FieldData{
+					common.RowIDField:     &storage.Int64FieldData{Data: make([]int64, 8)},
+					common.TimeStampField: &storage.Int64FieldData{Data: make([]int64, 8)},
+					100:                   &storage.Int64FieldData{Data: make([]int64, 8)},
+				}}
+				require.NoError(t, task.submitRows(data, outputs))
+				if file == 0 {
+					require.NoDirExists(t, storage.OutputSpillRoot())
+				}
+			}
+			require.DirExists(t, storage.OutputSpillRoot())
+			var rows []int64
+			build := outputs.build
+			outputs.build = func(segment *datapb.ImportRequestSegment, batch storage.OutputBatch) (*syncmgr.SyncTask, error) {
+				rows = append(rows, batch.Rows)
+				return build(segment, batch)
+			}
+			want := []int64{4, 4, 4, 4}
+			if tc.syncErr != nil {
+				want = want[:1]
+			}
+			mgr.EXPECT().SyncDataWithChunkManager(mock.Anything, mock.Anything, mock.Anything).
+				Return(conc.Go(func() (struct{}, error) { return struct{}{}, tc.syncErr }), nil).Times(len(want))
+			err := conc.BlockOnAll(outputs.finish(nil, manager, task.GetTaskID(), task.metaCaches)...)
+			require.ErrorIs(t, err, tc.syncErr)
+			require.Equal(t, want, rows)
+			entries, err := os.ReadDir(storage.OutputSpillRoot())
+			require.NoError(t, err)
+			require.Empty(t, entries)
+			if tc.syncErr != nil {
+				failed := manager.Get(task.GetTaskID()).(*ImportTask)
+				require.Equal(t, datapb.ImportTaskStateV2_Failed, failed.GetState())
+				require.Empty(t, failed.GetSegmentsInfo())
+			}
+		})
+	}
+}
+
+func TestImportFailureWaitsForSubmittedWrites(t *testing.T) {
+	paramtable.Init()
+	for _, first := range []string{"reader", "writer"} {
+		t.Run(first, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				manager := NewTaskManager()
+				mgr := syncmgr.NewMockSyncManager(t)
+				task := newFakeImportTask(1, manager, nil)
+				task.syncMgr = mgr
+				task.req.RequestSegments = []*datapb.ImportRequestSegment{{SegmentID: 10}}
+				manager.Add(task)
+				manager.Update(1, UpdateState(datapb.ImportTaskStateV2_InProgress))
+				outputs := task.newOutputs()
+				outputs.build = func(*datapb.ImportRequestSegment, storage.OutputBatch) (*syncmgr.SyncTask, error) {
+					return syncmgr.NewSyncTask(), nil
+				}
+				writeErr := errors.New("write failed")
+				release := make(chan struct{})
+				write := conc.Go(func() (struct{}, error) {
+					<-release
+					return struct{}{}, writeErr
+				})
+				mgr.EXPECT().SyncDataWithChunkManager(mock.Anything, mock.Anything, mock.Anything).Return(write, nil).Once()
+				require.NoError(t, outputs.sender(outputs.writers[10])(storage.OutputBatch{}))
+				synctest.Wait()
+
+				cause := writeErr
+				if first == "reader" {
+					cause = errors.New("read failed")
+					outputs.failFile(&internalpb.ImportFile{Paths: []string{"broken.json"}}, cause)
+				} else {
+					close(release)
+				}
+				synctest.Wait()
+				require.ErrorIs(t, context.Cause(outputs.ctx), cause)
+				peer := conc.Go(func() (any, error) { return nil, outputs.ctx.Err() })
+				done := outputs.finish([]*conc.Future[any]{peer}, manager, 1, nil)
+				if first == "reader" {
+					synctest.Wait()
+					require.False(t, done[0].Done())
+					require.Equal(t, datapb.ImportTaskStateV2_InProgress, manager.Get(1).GetState())
+					close(release)
+				}
+				require.ErrorIs(t, conc.BlockOnAll(done...), cause)
+				failed := manager.Get(1).(*ImportTask)
+				require.Equal(t, datapb.ImportTaskStateV2_Failed, failed.GetState())
+				require.Contains(t, failed.GetReason(), cause.Error())
+				require.Empty(t, failed.GetSegmentsInfo())
+			})
+		})
+	}
+}
+
+func TestImportWritesShareOnePendingSyncPerSegment(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mgr := syncmgr.NewMockSyncManager(t)
+		ctx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+		outputs := &importOutputs{
+			ctx: ctx, cancel: cancel, syncMgr: mgr,
+			build: func(*datapb.ImportRequestSegment, storage.OutputBatch) (*syncmgr.SyncTask, error) {
+				return syncmgr.NewSyncTask(), nil
+			},
+		}
+		var writers [2]segmentWriter
+		release := make(chan struct{})
+		first := conc.Go(func() (struct{}, error) {
+			<-release
+			return struct{}{}, nil
+		})
+		mgr.EXPECT().SyncDataWithChunkManager(mock.Anything, mock.Anything, mock.Anything).
+			Return(first, nil).Once()
+		completed := conc.Go(func() (struct{}, error) { return struct{}{}, nil })
+		mgr.EXPECT().SyncDataWithChunkManager(mock.Anything, mock.Anything, mock.Anything).
+			Return(completed, nil).Twice()
+		submit := func(i int) error {
+			return outputs.submit(&writers[i].commits, nil, storage.OutputBatch{}, 32)
+		}
+		require.NoError(t, submit(0))
+		synctest.Wait()
+		second := make(chan error, 1)
+		go func() { second <- submit(0) }()
+		synctest.Wait()
+		require.Empty(t, second)
+		require.NoError(t, submit(1))
+		close(release)
+		require.NoError(t, <-second)
+		for i := range writers {
+			_, err := writers[i].commits.Wait()
+			require.NoError(t, err)
+		}
+	})
+}
+
+func runImportFile(task *ImportTask, reader importutilv2.Reader) error {
+	outputs := task.newOutputs()
+	err := task.importFile(reader, nil, outputs)
+	return conc.BlockOnAll(outputs.finish([]*conc.Future[any]{conc.Go(func() (any, error) {
+		return nil, err
+	})}, task.manager, task.GetTaskID(), task.metaCaches)...)
+}
+
 func (s *SchedulerSuite) TestScheduler_ImportFile() {
 	s.syncMgr.EXPECT().SyncDataWithChunkManager(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, task syncmgr.Task, cm storage.ChunkManager, callbacks ...func(error) error) (*conc.Future[struct{}], error) {
 		future := conc.Go(func() (struct{}, error) {
@@ -1186,8 +1362,41 @@ func (s *SchedulerSuite) TestScheduler_ImportFile() {
 	}
 	importTask := NewImportTask(importReq, s.manager, s.syncMgr, s.cm, taskcommon.Resource{})
 	s.manager.Add(importTask)
-	err = importTask.(*ImportTask).importFile(s.reader, nil)
+	err = runImportFile(importTask.(*ImportTask), s.reader)
 	s.NoError(err)
+}
+
+func (s *SchedulerSuite) TestImportSingleRowWithGeneratedIDs() {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", IsPrimaryKey: true, AutoID: true, DataType: schemapb.DataType_Int64},
+		{
+			FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector,
+			TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "128"}},
+		},
+	}}
+	data := &storage.InsertData{Data: map[int64]storage.FieldData{
+		101: &storage.FloatVectorFieldData{Dim: 128, Data: make([]float32, 128)},
+	}}
+	req := &datapb.ImportRequest{
+		JobID: 10, TaskID: 11, CollectionID: 12, PartitionIDs: []int64{13}, Vchannels: []string{"v0"},
+		Schema: schema, Files: []*internalpb.ImportFile{{Paths: []string{"row.json"}}},
+		Ts: 1000, IDRange: &datapb.IDRange{Begin: 1, End: 100},
+		RequestSegments: []*datapb.ImportRequestSegment{{SegmentID: 14, PartitionID: 13, Vchannel: "v0"}},
+		ReadBasisBytes:  int64(data.GetMemorySize()),
+	}
+	task := NewImportTask(req, s.manager, s.syncMgr, s.cm, taskcommon.Resource{Memory: 64 << 20}).(*ImportTask)
+	defer task.Cancel()
+	s.manager.Add(task)
+	reader := importutilv2.NewMockReader(s.T())
+	reader.EXPECT().Read().Return(data, nil).Once()
+	reader.EXPECT().Read().Return(nil, io.EOF).Once()
+	s.syncMgr.EXPECT().SyncDataWithChunkManager(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
+		func(context.Context, syncmgr.Task, storage.ChunkManager, ...func(error) error) (*conc.Future[struct{}], error) {
+			return conc.Go(func() (struct{}, error) { return struct{}{}, nil }), nil
+		}).Once()
+	s.Require().NoError(runImportFile(task, reader))
+	s.Greater(int64(data.GetRowSize(0)), req.GetReadBasisBytes())
+	s.Equal(req.GetReadBasisBytes(), task.bufferBasis())
 }
 
 func (s *SchedulerSuite) TestScheduler_ImportFileWithFunction() {
@@ -1299,7 +1508,7 @@ func (s *SchedulerSuite) TestScheduler_ImportFileWithFunction() {
 	}
 	importTask := NewImportTask(importReq, s.manager, s.syncMgr, s.cm, taskcommon.Resource{})
 	s.manager.Add(importTask)
-	err = importTask.(*ImportTask).importFile(s.reader, nil)
+	err = runImportFile(importTask.(*ImportTask), s.reader)
 	s.NoError(err)
 }
 
@@ -1393,6 +1602,8 @@ func (s *SchedulerSuite) TestScheduler_ScheduleReturnsWhileExecuteBlocked() {
 		<-release
 		return nil
 	})
+	task.resource = taskcommon.Resource{CPU: 1, Memory: 256 << 20}
+	task.req.TaskSlot = 2
 	s.manager.Add(task)
 
 	// Release Execute even when an assertion fails, and let both calls exit.
@@ -1427,6 +1638,10 @@ func (s *SchedulerSuite) TestScheduler_ScheduleReturnsWhileExecuteBlocked() {
 	case <-time.After(5 * time.Second):
 		s.Fail("scheduleTasks must return while Execute is still blocked")
 	}
+	s.manager.Remove(5001)
+	s.scheduler.collectCompletedTasks()
+	s.Equal(task.resource, s.scheduler.Resource())
+	s.EqualValues(2, s.scheduler.Slots())
 }
 
 func (s *SchedulerSuite) TestScheduler_CollectCompletedTasksWhileExecuteBlocked() {
@@ -1502,56 +1717,55 @@ func (s *SchedulerSuite) TestScheduler_CollectCompletedTasks() {
 		<-release
 		return nil, nil
 	})
-	s.scheduler.futures[2001] = []*conc.Future[any]{doneFuture}
-	s.scheduler.futures[2002] = []*conc.Future[any]{blockedFuture}
+	s.scheduler.executions[2001] = &taskExecution{futures: []*conc.Future[any]{doneFuture}}
+	s.scheduler.executions[2002] = &taskExecution{futures: []*conc.Future[any]{blockedFuture}}
 
 	s.Eventually(func() bool { return doneFuture.Done() }, 5*time.Second, 10*time.Millisecond)
 
 	s.scheduler.collectCompletedTasks()
 
-	_, ok := s.scheduler.futures[2001]
+	_, ok := s.scheduler.executions[2001]
 	s.False(ok)
-	_, ok = s.scheduler.futures[2002]
+	_, ok = s.scheduler.executions[2002]
 	s.True(ok)
 	s.Equal(datapb.ImportTaskStateV2_Completed, s.manager.Get(2001).GetState())
 	s.Equal(datapb.ImportTaskStateV2_Pending, s.manager.Get(2002).GetState())
 }
 
-func (s *SchedulerSuite) TestScheduler_CollectDropsFailedAndRemovedTasks() {
-	failedTask := newFakeImportTask(3001, s.manager, nil)
-	removedTask := newFakeImportTask(3002, s.manager, nil)
-	s.manager.Add(failedTask)
-	s.manager.Add(removedTask)
-
-	// Both tasks still have an unfinished file future.
+func (s *SchedulerSuite) TestScheduler_KeepFailedAndRemovedTasksUntilCleanup() {
 	release := make(chan struct{})
-	blocked := func() *conc.Future[any] {
-		return conc.Go(func() (any, error) {
-			<-release
-			return nil, nil
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	booked := taskcommon.Resource{CPU: 1, Memory: 256 << 20}
+	for _, id := range []int64{3001, 3002} {
+		task := newFakeImportTask(id, s.manager, func() []*conc.Future[any] {
+			return []*conc.Future[any]{conc.Go(func() (any, error) {
+				<-release
+				return nil, context.Canceled
+			})}
 		})
+		task.resource = booked
+		task.req.TaskSlot = 2
+		s.manager.Add(task)
 	}
-	f1, f2 := blocked(), blocked()
-	s.scheduler.futures[3001] = []*conc.Future[any]{f1}
-	s.scheduler.futures[3002] = []*conc.Future[any]{f2}
-
-	// Mark one task Failed and remove the other.
+	s.scheduler.scheduleTasks()
+	s.scheduler.submitMu.Lock()
+	defer s.scheduler.submitMu.Unlock()
 	s.manager.Update(3001, UpdateState(datapb.ImportTaskStateV2_Failed), UpdateReason("mock failure"))
 	s.manager.Remove(3002)
-
-	// Failed and removed tasks are canceled and removed from the future registry.
 	s.scheduler.collectCompletedTasks()
-	s.NotContains(s.scheduler.futures, int64(3001))
-	s.NotContains(s.scheduler.futures, int64(3002))
-	s.Equal(datapb.ImportTaskStateV2_Failed, s.manager.Get(3001).GetState())
+	s.Equal(booked.Add(booked), s.scheduler.Resource())
+	s.EqualValues(4, s.scheduler.Slots())
+
+	unblock()
+	s.Eventually(func() bool {
+		s.scheduler.collectCompletedTasks()
+		return len(s.scheduler.executions) == 0
+	}, time.Second, time.Millisecond)
+	s.Equal(taskcommon.Resource{}, s.scheduler.Resource())
+	s.Zero(s.scheduler.Slots())
+	s.Equal("mock failure", s.manager.Get(3001).GetReason())
 	s.Nil(s.manager.Get(3002))
-
-	// Once their futures return, the next collection drops them.
-	close(release)
-	s.Eventually(func() bool { return f1.Done() && f2.Done() }, 5*time.Second, 10*time.Millisecond)
-	s.scheduler.collectCompletedTasks()
-	s.Empty(s.scheduler.futures)
-	s.Equal(datapb.ImportTaskStateV2_Failed, s.manager.Get(3001).GetState())
 }
 
 func (s *SchedulerSuite) TestScheduler_CanceledReadersRemainAccountedByAllocator() {
@@ -1563,7 +1777,7 @@ func (s *SchedulerSuite) TestScheduler_CanceledReadersRemainAccountedByAllocator
 			task := newFakeImportTask(3101, s.manager, nil)
 			task.resource = taskcommon.Resource{CPU: 1, Memory: 256 << 20}
 			s.manager.Add(task)
-			s.Require().NoError(ma.BlockingAllocate(task.ctx, 3101, 512<<20))
+			s.Require().NoError(reserveTestMemory(task.ctx, ma, 3101, 512<<20))
 			if removed {
 				s.manager.Remove(3101)
 			} else {
@@ -1595,12 +1809,12 @@ func (s *SchedulerSuite) TestScheduler_SubmitRegistersBooking() {
 
 	s.scheduler.scheduleTasks()
 	s.scheduler.submitMu.Lock()
-	s.Require().Contains(s.scheduler.futures, int64(3401))
+	s.Require().Contains(s.scheduler.executions, int64(3401))
 	s.scheduler.submitMu.Unlock()
 	s.Equal(booked, s.scheduler.Resource(), "in progress and submitted: counted once")
 
 	close(release)
-	s.Eventually(func() bool { return allDone(s.scheduler.futures[3401]) }, 5*time.Second, 10*time.Millisecond)
+	s.Eventually(func() bool { return allDone(s.scheduler.executions[3401].futures) }, 5*time.Second, 10*time.Millisecond)
 	s.scheduler.collectCompletedTasks()
 	s.Equal(datapb.ImportTaskStateV2_Completed, s.manager.Get(3401).GetState())
 	s.Equal(taskcommon.Resource{}, s.scheduler.Resource())
@@ -1614,11 +1828,11 @@ func (s *SchedulerSuite) TestScheduler_FailedTaskWithDoneFuturesBooksNothing() {
 	s.manager.Add(task)
 	done := conc.Go(func() (any, error) { return nil, errors.New("mock file failure") })
 	s.Eventually(done.Done, 5*time.Second, 10*time.Millisecond)
-	s.scheduler.futures[3102] = []*conc.Future[any]{done}
+	s.scheduler.executions[3102] = &taskExecution{futures: []*conc.Future[any]{done}}
 	s.manager.Update(3102, UpdateState(datapb.ImportTaskStateV2_Failed), UpdateReason("mock file failure"))
 
 	s.scheduler.collectCompletedTasks()
-	s.Empty(s.scheduler.futures)
+	s.Empty(s.scheduler.executions)
 	s.Equal(taskcommon.Resource{}, s.scheduler.Resource())
 }
 
@@ -1637,8 +1851,8 @@ func (s *SchedulerSuite) TestScheduler_ResourceCoversAllocatorReservations() {
 	s.Equal(priced, s.scheduler.Resource(), "nothing reserved yet: the priced booking")
 
 	// Two readers each reserve a 512MiB buffer for files priced far below it.
-	s.Require().NoError(ma.BlockingAllocate(context.Background(), 3201, 512<<20))
-	s.Require().NoError(ma.BlockingAllocate(context.Background(), 3201, 512<<20))
+	s.Require().NoError(reserveTestMemory(context.Background(), ma, 3201, 512<<20))
+	s.Require().NoError(reserveTestMemory(context.Background(), ma, 3201, 512<<20))
 	s.Equal(int64(1<<30), ma.Used())
 	s.Equal(taskcommon.Resource{CPU: 1, Memory: 1 << 30}, s.scheduler.Resource())
 
@@ -1650,7 +1864,7 @@ func (s *SchedulerSuite) TestScheduler_ResourceCoversAllocatorReservations() {
 	// A reservation with no booked task still counts: a node is never reported
 	// idle while import buffers are held.
 	s.manager.Update(3201, UpdateState(datapb.ImportTaskStateV2_Completed))
-	s.Require().NoError(ma.BlockingAllocate(context.Background(), 3202, 256<<20))
+	s.Require().NoError(reserveTestMemory(context.Background(), ma, 3202, 256<<20))
 	s.Equal(taskcommon.Resource{Memory: 256 << 20}, s.scheduler.Resource())
 	ma.Release(3202, 256<<20)
 }
@@ -1671,7 +1885,7 @@ func (s *SchedulerSuite) TestScheduler_FailedTaskWithNoFuturesStaysFailed() {
 	defer s.scheduler.submitMu.Unlock()
 	s.scheduler.collectCompletedTasks()
 
-	s.Empty(s.scheduler.futures)
+	s.Empty(s.scheduler.executions)
 	s.Equal(datapb.ImportTaskStateV2_Failed, s.manager.Get(3003).GetState())
 	s.Equal("validation failed", s.manager.Get(3003).GetReason())
 }
@@ -1683,36 +1897,182 @@ func TestScheduler(t *testing.T) {
 func (s *SchedulerSuite) TestScheduler_FailureCancelsSiblingsDuringSubmission() {
 	pool := conc.NewPool[any](2)
 	defer pool.Release()
-	allowFailure := make(chan struct{})
-	readerStarted := make(chan struct{})
-	var task *fakeTask
-	task = newFakeImportTask(3501, s.manager, func() []*conc.Future[any] {
-		fs := []*conc.Future[any]{pool.Submit(func() (any, error) {
-			<-allowFailure
-			s.manager.Update(3501, UpdateState(datapb.ImportTaskStateV2_Failed))
-			return nil, errors.New("reader failed")
-		})}
-		fs = append(fs, pool.Submit(func() (any, error) {
-			close(readerStarted)
-			<-task.ctx.Done()
-			return nil, task.ctx.Err()
-		}))
-		// Submit blocks until failure cancels the sibling occupying the pool.
-		fs = append(fs, pool.Submit(func() (any, error) {
-			<-task.ctx.Done()
-			return nil, task.ctx.Err()
-		}))
-		return fs
-	})
+	poolPatch := mockey.Mock(GetExecPool).Return(pool).Build()
+	defer poolPatch.UnPatch()
+
+	opened := make(chan struct{})
+	canceled := make(chan struct{})
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	cause := errors.New("reader failed")
+	reader := importutilv2.NewMockReader(s.T())
+	reader.EXPECT().Close().Run(func() {
+		close(canceled)
+		<-release
+	}).Once()
+	factory := mockey.Mock((*importutilv2.ReaderFactory).NewReader).To(func(_ *importutilv2.ReaderFactory, ctx context.Context,
+		_ *schemapb.CollectionSchema, file *internalpb.ImportFile, _ int, _ int64, _ *binlog.SnapshotL0Deletes,
+	) (importutilv2.Reader, error) {
+		if file.GetId() == 1 {
+			reader.EXPECT().Read().RunAndReturn(func() (*storage.InsertData, error) {
+				close(opened)
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}).Once()
+			return reader, nil
+		}
+		<-opened
+		return nil, cause
+	}).Build()
+	defer factory.UnPatch()
+
+	booked := taskcommon.Resource{CPU: 1, Memory: 256 << 20}
+	task := NewImportTask(&datapb.ImportRequest{
+		TaskID: 3501, Schema: s.schema, TaskSlot: 2,
+		Files: []*internalpb.ImportFile{
+			{Id: 1, Paths: []string{"slow.json"}},
+			{Id: 2, Paths: []string{"broken.json"}},
+			{Id: 3, Paths: []string{"queued.json"}},
+		},
+	}, s.manager, nil, nil, booked)
+	defer task.Cancel()
 	s.manager.Add(task)
 	s.scheduler.scheduleTasks()
-	<-readerStarted
-	close(allowFailure)
+	select {
+	case <-canceled:
+	case <-time.After(5 * time.Second):
+		s.FailNow("the first reader did not observe cancellation")
+	}
 	s.scheduler.submitMu.Lock()
 	defer s.scheduler.submitMu.Unlock()
-	s.Eventually(func() bool { return allDone(s.scheduler.futures[3501]) }, time.Second, time.Millisecond)
-	s.ErrorIs(task.ctx.Err(), context.Canceled)
 	s.scheduler.collectCompletedTasks()
-	s.Empty(s.scheduler.futures)
-	s.Equal(datapb.ImportTaskStateV2_Failed, s.manager.Get(3501).GetState())
+	s.Equal(datapb.ImportTaskStateV2_InProgress, s.manager.Get(3501).GetState())
+	s.Equal(booked, s.scheduler.Resource())
+	s.EqualValues(2, s.scheduler.Slots())
+
+	unblock()
+	s.ErrorIs(conc.BlockOnAll(s.scheduler.executions[3501].futures...), cause)
+	s.scheduler.collectCompletedTasks()
+	failed := s.manager.Get(3501)
+	s.Equal(datapb.ImportTaskStateV2_Failed, failed.GetState())
+	s.Contains(failed.GetReason(), "broken.json")
+	s.Contains(failed.GetReason(), cause.Error())
+	s.Equal(2, factory.Times(), "do not open queued files after cancellation")
+	s.Equal(taskcommon.Resource{}, s.scheduler.Resource())
+	s.Zero(s.scheduler.Slots())
+}
+
+func (s *SchedulerSuite) TestScheduler_L0ImportCancelsPrefixListing() {
+	pool := conc.NewPool[any](2)
+	defer pool.Release()
+	patch := mockey.Mock(GetExecPool).Return(pool).Build()
+	defer patch.UnPatch()
+
+	cm := mocks.NewChunkManager(s.T())
+	started := make(chan struct{})
+	cause := errors.New("listing failed")
+	cm.EXPECT().WalkWithPrefix(mock.Anything, mock.Anything, true, mock.Anything).RunAndReturn(
+		func(ctx context.Context, prefix string, _ bool, _ storage.ChunkObjectWalkFunc) error {
+			if prefix == "broken" {
+				<-started
+				return cause
+			}
+			close(started)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(5 * time.Second):
+				s.Fail("L0 listing did not observe cancellation")
+				return context.DeadlineExceeded
+			}
+		}).Twice()
+	task := NewL0ImportTask(&datapb.ImportRequest{
+		TaskID: 1, Schema: s.schema,
+		Files: []*internalpb.ImportFile{{Paths: []string{"slow"}}, {Paths: []string{"broken"}}},
+	}, s.manager, s.syncMgr, cm, taskcommon.Resource{})
+	defer task.Cancel()
+	s.manager.Add(task)
+	s.ErrorIs(conc.BlockOnAll(task.Execute()...), cause)
+	failed := s.manager.Get(1)
+	s.Equal(datapb.ImportTaskStateV2_Failed, failed.GetState())
+	s.Contains(failed.GetReason(), "broken")
+}
+
+func TestImportWriteBufferUsesOutputSegments(t *testing.T) {
+	paramtable.Init()
+	for _, tc := range []struct{ files, segments, outputs int }{
+		{1, 4, 4}, // one partition can span multiple segments
+		{4, 1, 1}, // files can share a segment
+		{2, 0, 6}, // legacy request without assignments
+	} {
+		req := &datapb.ImportRequest{
+			ReadBasisBytes: 1024,
+			Files:          make([]*internalpb.ImportFile, tc.files),
+			Vchannels:      []string{"a", "b"}, PartitionIDs: []int64{1, 2, 3},
+		}
+		for i := range tc.segments {
+			req.RequestSegments = append(req.RequestSegments, &datapb.ImportRequestSegment{SegmentID: int64(i + 1), Vchannel: "a", PartitionID: 1})
+		}
+		task := &ImportTask{ctx: t.Context(), req: req}
+		require.Equal(t, taskcost.NewBudget(req.ReadBasisBytes).WriteBufferBytes(tc.outputs), task.newOutputs().spill.Share)
+	}
+}
+
+func TestSnapshotWriteBufferIndependentOfReaderReservation(t *testing.T) {
+	paramtable.Init()
+	percentage := &paramtable.Get().DataNodeCfg.ImportMemoryLimitPercentage
+	defer percentage.SwapTempValue(percentage.SwapTempValue("100"))
+	req := &datapb.ImportRequest{
+		Files:           []*internalpb.ImportFile{{SnapshotSource: &internalpb.SnapshotImportSource{}}},
+		RequestSegments: []*datapb.ImportRequestSegment{{SegmentID: 1}, {SegmentID: 2}},
+	}
+	task := &ImportTask{ctx: t.Context(), req: req}
+	const preferred = int64(128) << 20
+	private, err := NewMemoryAllocator(preferred).Allocate(t.Context(), 1, preferred, 64<<20)
+	require.NoError(t, err)
+	shared, _, err := NewMemoryAllocator(preferred).AllocateSnapshotTask(t.Context(), 1, preferred, 32<<20, 2)
+	require.NoError(t, err)
+	for _, admitted := range []int64{private, shared} {
+		require.EqualValues(t, 64<<20, admitted)
+		require.Equal(t, taskcost.NewBudget(req.ReadBasisBytes).WriteBufferBytes(2), task.newOutputs().spill.Share)
+	}
+}
+
+func TestImportInitializesSharedSegmentBeforeSync(t *testing.T) {
+	paramtable.Init()
+	req := &datapb.ImportRequest{
+		Schema:       &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}}},
+		CollectionID: 1, PartitionIDs: []int64{2}, Vchannels: []string{"ch"},
+		Files:           []*internalpb.ImportFile{{Id: 1}, {Id: 2}},
+		RequestSegments: []*datapb.ImportRequestSegment{{SegmentID: 3, Vchannel: "ch", PartitionID: 2}},
+		StorageVersion:  storage.StorageV3, UseLoonFfi: true, StorageConfig: &indexpb.StorageConfig{RootPath: "root"},
+	}
+	task := NewImportTask(req, nil, nil, nil, taskcommon.Resource{}).(*ImportTask)
+	defer task.Cancel()
+	cache := task.metaCaches["ch"]
+	initial, ok := cache.GetSegmentByID(3)
+	require.True(t, ok)
+	base := storage.SegmentManifestBasePath("root", 1, 2, 3)
+	require.Equal(t, packed.MarshalManifestPath(base, packed.ManifestEarliest), initial.ManifestPath())
+	next := packed.MarshalManifestPath(base, 7)
+	for i := range req.Files {
+		_, err := NewSyncTask(task.allocator, task.metaCaches, req.RequestSegments[0], 1, &syncmgr.SyncPack{}, req.StorageConfig, nil)
+		require.NoError(t, err)
+		if i == 0 {
+			cache.UpdateSegments(metacache.MergeSegmentAction(metacache.UpdateNumOfRows(10), metacache.UpdateManifestPath(next)), metacache.WithSegmentIDs(3))
+		}
+	}
+	current, ok := cache.GetSegmentByID(3)
+	require.True(t, ok)
+	require.EqualValues(t, 10, current.FlushedRows())
+	require.Same(t, initial.GetBloomFilterSet(), current.GetBloomFilterSet())
+	require.Same(t, initial.Statistics(), current.Statistics())
+	require.Equal(t, next, current.ManifestPath())
+	l0 := NewL0ImportTask(req, nil, nil, nil, taskcommon.Resource{}).(*L0ImportTask)
+	defer l0.Cancel()
+	segment, ok := l0.metaCaches["ch"].GetSegmentByID(3)
+	require.True(t, ok)
+	require.EqualValues(t, storage.StorageV2, segment.GetStorageVersion())
+	require.Empty(t, segment.ManifestPath())
 }

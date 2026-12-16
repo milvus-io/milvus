@@ -12,7 +12,10 @@ package importv3
 import (
 	"context"
 	"io"
+	"runtime"
 	"runtime/debug"
+
+	"golang.org/x/sync/errgroup"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -127,15 +130,6 @@ func (e *MergeExecutor) Execute(
 	if len(inputs) == 0 {
 		return 0, nil
 	}
-	readers, err := openSources(ctx, inputs)
-	if err != nil {
-		return 0, err
-	}
-	defer closeReaders(readers)
-	predicate := e.Predicate
-	if predicate == nil {
-		predicate = func(storage.Record, int, int) bool { return true }
-	}
 	lazyWriter := &lazyRecordWriter{ctx: ctx, factory: finalWriterFactory}
 	var output storage.RecordWriter = lazyWriter
 	if e.FinalWriter != nil {
@@ -144,10 +138,13 @@ func (e *MergeExecutor) Execute(
 			return 0, merr.WrapErrImportSysFailedMsg("import merge final writer adapter returned nil")
 		}
 	}
-	rows, err := storage.MergeSort(e.BatchSize, e.Schema, readers, output,
-		predicate, e.SortFields)
+	rows, err := e.mergeGroup(ctx, inputs, output, e.Predicate)
 	if err != nil {
-		_ = output.Close()
+		if aborter, ok := output.(interface{ Abort() }); ok {
+			aborter.Abort()
+		} else {
+			_ = output.Close()
+		}
 		return 0, err
 	}
 	if err := output.Close(); err != nil {
@@ -190,6 +187,17 @@ func (w *lazyRecordWriter) Close() error {
 	return w.writer.Close()
 }
 
+func (w *lazyRecordWriter) Abort() {
+	if w.writer == nil {
+		return
+	}
+	if aborter, ok := w.writer.(interface{ Abort() }); ok {
+		aborter.Abort()
+		return
+	}
+	_ = w.writer.Close()
+}
+
 func (e *MergeExecutor) mergeIntermediate(
 	ctx context.Context,
 	round, group int,
@@ -206,17 +214,10 @@ func (e *MergeExecutor) mergeIntermediate(
 		return Source{}, merr.WrapErrImportSysFailedMsg(
 			"intermediate writer factory returned nil writer or commit callback")
 	}
-	readers, err := openSources(ctx, inputs)
+	rows, err := e.mergeGroup(ctx, inputs, writer, nil)
 	if err != nil {
 		_ = writer.Close()
 		return Source{}, err
-	}
-	defer closeReaders(readers)
-	rows, mergeErr := storage.MergeSort(e.BatchSize, e.Schema, readers, writer,
-		func(storage.Record, int, int) bool { return true }, e.SortFields)
-	if mergeErr != nil {
-		_ = writer.Close()
-		return Source{}, mergeErr
 	}
 	if int64(rows) != sumRows(inputs) {
 		_ = writer.Close()
@@ -244,6 +245,22 @@ func (e *MergeExecutor) mergeIntermediate(
 	return source, nil
 }
 
+// The writer owns the merged records. Release the input readers and their
+// Parquet buffers before closing the writer or committing the output.
+func (e *MergeExecutor) mergeGroup(
+	ctx context.Context,
+	inputs []Source,
+	writer storage.RecordWriter,
+	predicate func(storage.Record, int, int) bool,
+) (int, error) {
+	readers, err := openSources(ctx, inputs)
+	if err != nil {
+		return 0, err
+	}
+	defer closeReaders(readers)
+	return storage.MergeSort(e.BatchSize, e.Schema, readers, writer, predicate, e.SortFields)
+}
+
 func validateSources(sources []Source) error {
 	for _, source := range sources {
 		if err := validateSource(source); err != nil {
@@ -267,22 +284,28 @@ func validateSource(source Source) error {
 }
 
 func openSources(ctx context.Context, sources []Source) ([]storage.RecordReader, error) {
-	readers := make([]storage.RecordReader, 0, len(sources))
-	for _, source := range sources {
-		if err := ctx.Err(); err != nil {
-			closeReaders(readers)
-			return nil, err
-		}
-		reader, err := source.Open(ctx)
-		if err != nil {
-			closeReaders(readers)
-			return nil, merr.Wrapf(err, "open import merge source %q", source.ID)
-		}
-		if reader == nil {
-			closeReaders(readers)
-			return nil, merr.WrapErrDataIntegrityMsg("source %q returned nil reader", source.ID)
-		}
-		readers = append(readers, reader)
+	readers := make([]storage.RecordReader, len(sources))
+	var opens errgroup.Group
+	opens.SetLimit(runtime.GOMAXPROCS(0))
+	for i, source := range sources {
+		opens.Go(func() error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			reader, err := source.Open(ctx)
+			if err != nil {
+				return merr.Wrapf(err, "open import merge source %q", source.ID)
+			}
+			if reader == nil {
+				return merr.WrapErrDataIntegrityMsg("source %q returned nil reader", source.ID)
+			}
+			readers[i] = reader
+			return nil
+		})
+	}
+	if err := opens.Wait(); err != nil {
+		closeReaders(readers)
+		return nil, err
 	}
 	return readers, nil
 }

@@ -196,10 +196,13 @@ func (s *L0ImportSuite) TestL0Import() {
 }
 
 func (s *L0ImportSuite) TestL0ImportForcesStorageV2ForSyncTask() {
+	key := paramtable.Get().LocalStorageCfg.Path.Key
+	paramtable.Get().Save(key, s.T().TempDir())
+	s.T().Cleanup(func() { paramtable.Get().Reset(key) })
 	var task *L0ImportTask
 	s.syncMgr.EXPECT().SyncDataWithChunkManager(mock.Anything, mock.Anything, mock.Anything).
 		RunAndReturn(func(ctx context.Context, syncTask syncmgr.Task, cm storage.ChunkManager, callbacks ...func(error) error) (*conc.Future[struct{}], error) {
-			segment, ok := task.metaCaches[s.channel].GetSegmentByID(s.segmentID)
+			segment, ok := task.metaCaches[s.channel].GetSegmentByID(syncTask.SegmentID())
 			s.True(ok)
 			s.EqualValues(storage.StorageV2, segment.GetStorageVersion())
 			s.Empty(segment.ManifestPath())
@@ -219,24 +222,28 @@ func (s *L0ImportSuite) TestL0ImportForcesStorageV2ForSyncTask() {
 		Schema:         s.schema,
 		StorageVersion: storage.StorageV3,
 		UseLoonFfi:     true,
-		RequestSegments: []*datapb.ImportRequestSegment{
-			{
-				SegmentID:   s.segmentID,
-				PartitionID: s.partitionID,
-				Vchannel:    s.channel,
-			},
-		},
-		IDRange: &datapb.IDRange{
-			Begin: 0,
-			End:   int64(s.delCnt),
-		},
+		ReadBasisBytes: 384,
+	}
+	for i := range int64(4) {
+		req.RequestSegments = append(req.RequestSegments, &datapb.ImportRequestSegment{
+			SegmentID: s.segmentID + i, PartitionID: s.partitionID, Vchannel: s.channel,
+		})
 	}
 	task = NewL0ImportTask(req, s.manager, s.syncMgr, s.cm, taskcommon.Resource{}).(*L0ImportTask)
-
-	futures, syncTasks, err := task.syncDelete([]*storage.DeleteData{s.deleteData})
-	s.NoError(err)
-	s.Len(futures, 1)
-	s.Len(syncTasks, 1)
+	defer task.Cancel()
+	outputs := task.newOutputs()
+	// Each segment gets two 48-byte pieces, combined into one deltalog.
+	for file := range 2 {
+		data := storage.NewDeleteData(nil, nil)
+		for i := range 8 {
+			data.Append(storage.NewVarCharPrimaryKey(fmt.Sprintf("%08d", file*8+i)), uint64(i+1))
+		}
+		s.Require().NoError(task.syncDelete([]*storage.DeleteData{data}, outputs))
+	}
+	s.Require().DirExists(storage.OutputSpillRoot())
+	writes, err := outputs.drain(nil)
+	s.Require().NoError(err)
+	s.Len(writes, 4)
 }
 
 func TestL0Import(t *testing.T) {

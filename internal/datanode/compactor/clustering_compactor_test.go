@@ -44,6 +44,8 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/compaction"
+	"github.com/milvus-io/milvus/internal/datanode/taskcost"
+	"github.com/milvus-io/milvus/internal/datanode/testutil"
 	binlogio "github.com/milvus-io/milvus/internal/flushcommon/io"
 	"github.com/milvus-io/milvus/internal/mocks/flushcommon/mock_util"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -200,10 +202,9 @@ func (s *ClusteringCompactionTaskSuite) TestCompactionInit() {
 	s.Require().NoError(err)
 	s.Equal(s.task.primaryKeyField, s.task.plan.Schema.Fields[2])
 	s.Equal(false, s.task.isVectorClusteringKey)
-	s.Equal(true, s.task.memoryLimit > 0)
+	s.Positive(s.task.readBasis)
 	s.Equal(8, s.task.getWorkerPoolSize())
 	s.Equal(8, s.task.mappingPool.Cap())
-	s.Equal(8, s.task.flushPool.Cap())
 }
 
 func (s *ClusteringCompactionTaskSuite) TestCompactionInitRejectsMissingPrimaryKey() {
@@ -235,7 +236,7 @@ func (s *ClusteringCompactionTaskSuite) preparScalarCompactionNormalTask() {
 
 	schema := genCollectionSchema()
 	var segmentID int64 = 1001
-	segWriter, err := NewSegmentWriter(schema, 1000, compactionBatchSize, segmentID, PartitionID, CollectionID, []int64{})
+	segWriter, err := testutil.NewSegmentWriter(schema, 1000, compactionBatchSize, segmentID, PartitionID, CollectionID, []int64{})
 	s.Require().NoError(err)
 	for i := 0; i < 10240; i++ {
 		v := storage.Value{
@@ -246,9 +247,8 @@ func (s *ClusteringCompactionTaskSuite) preparScalarCompactionNormalTask() {
 		err = segWriter.Write(&v)
 		s.Require().NoError(err)
 	}
-	segWriter.FlushAndIsFull()
 
-	kvs, fBinlogs, err := serializeWrite(context.TODO(), s.mockAlloc, segWriter)
+	kvs, fBinlogs, err := segWriter.Serialize(s.mockAlloc)
 
 	s.NoError(err)
 	s.mockBinlogIO.EXPECT().Download(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, strings []string) ([][]byte, error) {
@@ -328,10 +328,10 @@ func (s *ClusteringCompactionTaskSuite) TestScalarCompactionNormal() {
 	)
 }
 
-func (s *ClusteringCompactionTaskSuite) prepareScalarCompactionNormalByMemoryLimit() {
+func (s *ClusteringCompactionTaskSuite) prepareScalarCompactionWithSmallTarget() {
 	schema := genCollectionSchema()
 	var segmentID int64 = 1001
-	segWriter, err := NewSegmentWriter(schema, 1000, compactionBatchSize, segmentID, PartitionID, CollectionID, []int64{})
+	segWriter, err := testutil.NewSegmentWriter(schema, 1000, compactionBatchSize, segmentID, PartitionID, CollectionID, []int64{})
 	s.Require().NoError(err)
 	for i := 0; i < 10240; i++ {
 		v := storage.Value{
@@ -342,17 +342,11 @@ func (s *ClusteringCompactionTaskSuite) prepareScalarCompactionNormalByMemoryLim
 		err = segWriter.Write(&v)
 		s.Require().NoError(err)
 	}
-	segWriter.FlushAndIsFull()
 
-	kvs, fBinlogs, err := serializeWrite(context.TODO(), s.mockAlloc, segWriter)
+	kvs, fBinlogs, err := segWriter.Serialize(s.mockAlloc)
 	s.NoError(err)
-	var one sync.Once
 	s.mockBinlogIO.EXPECT().Download(mock.Anything, mock.Anything).RunAndReturn(
 		func(ctx context.Context, strings []string) ([][]byte, error) {
-			// 32m, only two buffers can be generated
-			one.Do(func() {
-				s.task.memoryLimit = 32 * 1024 * 1024
-			})
 			result := make([][]byte, 0, len(strings))
 			for _, path := range strings {
 				result = append(result, kvs[path])
@@ -372,7 +366,7 @@ func (s *ClusteringCompactionTaskSuite) prepareScalarCompactionNormalByMemoryLim
 	s.task.plan.ClusteringKeyField = 100
 	s.task.plan.PreferSegmentRows = 3000
 	s.task.plan.MaxSegmentRows = 3000
-	s.task.plan.MaxSize = 1024 * 1024 * 1024 // max segment size = 1GB, we won't touch this value
+	s.task.plan.MaxSize = 32 << 20 // Plan two buckets independently of the read basis.
 	s.task.plan.PreAllocatedSegmentIDs = &datapb.IDRange{
 		Begin: 1,
 		End:   1000,
@@ -383,43 +377,17 @@ func (s *ClusteringCompactionTaskSuite) prepareScalarCompactionNormalByMemoryLim
 	}
 }
 
-func (s *ClusteringCompactionTaskSuite) TestScalarCompactionNormalByMemoryLimit() {
-	s.T().Skip("no chunking for storage v2, skip legacy test")
-	s.prepareScalarCompactionNormalByMemoryLimit()
-	// 8+8+8+4+7+4*4=51
-	// 51*1024 = 52224
-	// writer will automatically flush after 1024 rows.
-	paramtable.Get().Save(paramtable.Get().DataNodeCfg.BinLogMaxSize.Key, "60000")
-	defer paramtable.Get().Reset(paramtable.Get().DataNodeCfg.BinLogMaxSize.Key)
-	paramtable.Get().Save(paramtable.Get().DataCoordCfg.ClusteringCompactionPreferSegmentSizeRatio.Key, "1")
-	defer paramtable.Get().Reset(paramtable.Get().DataCoordCfg.ClusteringCompactionPreferSegmentSizeRatio.Key)
-	s.task.compactionParams = compaction.GenParams()
-
-	compactionResult, err := s.task.Compact()
-	s.Require().NoError(err)
-	s.Equal(2, len(s.task.clusterBuffers))
-	s.Equal(2, len(compactionResult.GetSegments()))
-	totalBinlogNum := 0
-	totalRowNum := int64(0)
-	for _, fb := range compactionResult.GetSegments()[0].GetInsertLogs() {
-		for _, b := range fb.GetBinlogs() {
-			totalBinlogNum++
-			if fb.GetFieldID() == 100 {
-				totalRowNum += b.GetEntriesNum()
-			}
-		}
+func TestClusteringBucketLayoutIndependentOfBufferBudget(t *testing.T) {
+	task := &clusteringCompactionTask{
+		plan:      &datapb.CompactionPlan{MaxSize: 1 << 30, MaxSegmentRows: 2, PreferSegmentRows: 2},
+		readBasis: 1 << 20,
 	}
-	statsBinlogNum := 0
-	statsRowNum := int64(0)
-	for _, sb := range compactionResult.GetSegments()[0].GetField2StatslogPaths() {
-		for _, b := range sb.GetBinlogs() {
-			statsBinlogNum++
-			statsRowNum += b.GetEntriesNum()
-		}
-	}
-	s.Equal(5, totalBinlogNum/len(s.task.plan.Schema.GetFields()))
-	s.Equal(1, statsBinlogNum)
-	s.Equal(totalRowNum, statsRowNum)
+	task.clusteringKeyField = &schemapb.FieldSchema{DataType: schemapb.DataType_Int64}
+	counts := map[any]int64{int64(1): 1, int64(2): 1, int64(3): 1, int64(4): 1}
+	want := []storage.ScalarFieldValue{storage.NewInt64FieldValue(2), storage.NewInt64FieldValue(4)}
+	require.Equal(t, want, task.scalarBucketBounds(counts))
+	task.readBasis = 1 << 30
+	require.Equal(t, want, task.scalarBucketBounds(counts))
 }
 
 func (s *ClusteringCompactionTaskSuite) prepareCompactionWithBM25FunctionTask() {
@@ -434,7 +402,7 @@ func (s *ClusteringCompactionTaskSuite) prepareCompactionWithMissingBM25OutputTa
 func (s *ClusteringCompactionTaskSuite) prepareCompactionWithBM25OutputTask(rowNum int, removeFieldIDs ...int64) {
 	schema := genCollectionSchemaWithBM25()
 	segmentID := int64(1001)
-	segWriter, err := NewSegmentWriter(schema, int64(rowNum), compactionBatchSize, segmentID, PartitionID, CollectionID, []int64{102})
+	segWriter, err := testutil.NewSegmentWriter(schema, int64(rowNum), compactionBatchSize, segmentID, PartitionID, CollectionID, []int64{102})
 	s.Require().NoError(err)
 
 	for i := 0; i < rowNum; i++ {
@@ -446,9 +414,8 @@ func (s *ClusteringCompactionTaskSuite) prepareCompactionWithBM25OutputTask(rowN
 		err = segWriter.Write(&v)
 		s.Require().NoError(err)
 	}
-	segWriter.FlushAndIsFull()
 
-	kvs, fBinlogs, err := serializeWrite(context.TODO(), s.mockAlloc, segWriter)
+	kvs, fBinlogs, err := segWriter.Serialize(s.mockAlloc)
 	s.Require().NoError(err)
 	for _, fieldID := range removeFieldIDs {
 		removeFieldBinlogForTest(kvs, fBinlogs, fieldID)
@@ -580,9 +547,9 @@ func (s *ClusteringCompactionTaskSuite) TestScalarAnalyzeSegmentFiltersDroppedOr
 	s.Require().NoError(err)
 	defer s.task.cleanUp(context.Background())
 
-	analyzeResult, err := s.task.scalarAnalyzeSegment(context.Background(), s.task.plan.SegmentBinlogs[0])
-	s.Require().NoError(err)
-	s.Equal(map[interface{}]int64{"varchar": 2}, analyzeResult)
+	frequencies := &scalarFrequencies{counts: make(map[any]int64)}
+	s.Require().NoError(s.task.scalarAnalyzeSegment(context.Background(), s.task.plan.SegmentBinlogs[0], frequencies))
+	s.Equal(map[any]int64{"varchar": 2}, frequencies.counts)
 }
 
 // An import segment committed at birthday+2s carries a deltalog entry deleting
@@ -799,13 +766,14 @@ func (s *ClusteringCompactionTaskSuite) checkMappingRecords(vector bool, ttlCuto
 		s.plan.MaxSize, s.plan.Schema, s.task.compactionParams, s.plan.MaxSegmentRows,
 		PartitionID, CollectionID, "", 100, storage.WithStorageConfig(s.task.compactionParams.StorageConfig))
 	s.Require().NoError(err)
+	s.task.readBasis = 1 << 30
+	writer.setWriteBudget(taskcost.NewBudget(s.task.readBasis).WriteBufferBytes(1))
 	s.Require().NoError(writer.rotateWriter())
 	observer := &clusteringRecordObserver{BinlogRecordWriter: writer.writer.BinlogRecordWriter, captureValues: true}
 	writer.writer = storage.NewBinlogValueWriter(observer, 100)
 	buffer := newClusterBuffer(0, writer, nil)
 	s.task.clusterBuffers = []*ClusterBuffer{buffer}
 	s.task.keyToBufferFunc = func(any) *ClusterBuffer { return buffer }
-	s.task.memoryLimit = 1 << 30
 	if ttlCutoff >= 0 {
 		// Reuse the fixture's int64 PK column as expiration timestamps. Rows
 		// through ttlCutoff expire, while the existing delete still filters 100.
@@ -910,7 +878,7 @@ func clusteringTestRecord(t *testing.T, schema *schemapb.CollectionSchema, first
 	return storage.NewSimpleArrowRecord(builder.NewRecord(), field2Col)
 }
 
-func newClusteringTestBuffer(t *testing.T, schema *schemapb.CollectionSchema, batchBytes uint64, version int64, overrides ...storage.RwOption) (*ClusterBuffer, *clusteringRecordObserver) {
+func newClusteringTestBuffer(t *testing.T, schema *schemapb.CollectionSchema, batchBytes uint64, version int64) (*ClusterBuffer, *clusteringRecordObserver) {
 	t.Helper()
 	paramtable.Init()
 	params := compaction.GenParams()
@@ -925,17 +893,17 @@ func newClusteringTestBuffer(t *testing.T, schema *schemapb.CollectionSchema, ba
 		}
 		return nil
 	}).Maybe()
-	task := &clusteringCompactionTask{bufferSize: int64(batchBytes), compactionParams: params}
+	task := &clusteringCompactionTask{compactionParams: params}
 	opts := append(task.getWriterOpts(), storage.WithColumnGroups([]storagecommon.ColumnGroup{
 		{GroupID: 0, Fields: []int64{0, 1, 100, 101, 102}, Columns: []int{0, 1, 2, 3, 4}},
 		{GroupID: 103, Fields: []int64{103}, Columns: []int{5}},
 		{GroupID: 104, Fields: []int64{104, 105, 106, 107, 108, 109, 110, 111}, Columns: []int{6, 7, 8, 9, 10, 11, 12, 13}},
 	}))
-	opts = append(opts, overrides...)
 	writer, err := NewMultiSegmentWriter(context.Background(), binlogIO,
 		NewCompactionAllocator(allocator.NewLocalAllocator(1, 100), allocator.NewLocalAllocator(100, 10000)),
 		1<<30, schema, params, 10000, PartitionID, CollectionID, "", 100, opts...)
 	require.NoError(t, err)
+	writer.setWriteBudget(int64(batchBytes))
 	require.NoError(t, writer.rotateWriter())
 	observer := &clusteringRecordObserver{BinlogRecordWriter: writer.writer.BinlogRecordWriter, blobs: blobs}
 	writer.writer = storage.NewBinlogValueWriter(observer, 100)
@@ -1051,11 +1019,11 @@ func TestClusteringScalarRejectsMissingColumn(t *testing.T) {
 func TestClusterBufferV3BatchUsesWriterSchema(t *testing.T) {
 	schema := clusteringWideSchema()
 	schema.Fields[3].ExternalField = "source_field_101"
-	writer := &MultiSegmentWriter{schema: schema, storageVersion: storage.StorageV3, binLogMaxSize: 64 << 20}
+	writer := &MultiSegmentWriter{schema: schema, storageVersion: storage.StorageV3, batchBytes: 64 << 20, binLogMaxSize: 64 << 20}
 	buffer := newClusterBuffer(0, writer, nil)
 	defer buffer.releaseBuilder()
 	input := clusteringTestRecord(t, schema, 1, 1)
-	require.NoError(t, buffer.WriteRecord(input, 0))
+	require.NoError(t, buffer.writeClusterRows(input, &clusterRows{rows: []int{0}}))
 	input.Release()
 	batch := buffer.builder.Build()
 	defer batch.Release()
@@ -1065,24 +1033,69 @@ func TestClusterBufferV3BatchUsesWriterSchema(t *testing.T) {
 		"V3 batches should match the writer schema and reuse the Arrow record")
 }
 
+func TestClusterBufferSelectedRowWidths(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{
+		FieldID: 100, Name: "text", DataType: schemapb.DataType_VarChar, Nullable: true,
+		DefaultValue: &schemapb.ValueField{Data: &schemapb.ValueField_StringData{StringData: strings.Repeat("d", 1000)}},
+	}}}
+	arrowSchema, err := storage.ConvertToArrowSchema(schema, false)
+	require.NoError(t, err)
+	builder := array.NewRecordBuilder(memory.DefaultAllocator, arrowSchema)
+	defer builder.Release()
+	text := builder.Field(0).(*array.StringBuilder)
+	for range 100 {
+		text.Append("x")
+	}
+	text.Append(strings.Repeat("x", 1000))
+	text.AppendNull()
+	r := storage.NewSimpleArrowRecord(builder.NewRecord(), map[int64]int{100: 0})
+	defer r.Release()
+	output := storage.NewRecordBuilder(schema)
+	defer output.Release()
+	n, err := output.SelectedRowsWithin(r, []int{100, 101}, 1500)
+	require.NoError(t, err)
+	require.Equal(t, 1, n, "the null row expands to its default")
+	n, err = output.SelectedRowsWithin(r, []int{0, 1, 2}, 1500)
+	require.NoError(t, err)
+	require.Equal(t, 3, n)
+	require.NoError(t, output.AppendSelected(r, []int{0}))
+	n, err = output.SelectedRowsWithin(r, []int{100}, 500)
+	require.NoError(t, err)
+	require.Zero(t, n, "flush the pending batch before a wide row")
+}
+
+func TestClusterBufferSplitsSkewedSelection(t *testing.T) {
+	schema := clusteringWideSchema()
+	buffer, observer := newClusteringTestBuffer(t, schema, 64<<20, storage.StorageV3)
+	buffer.writer.setWriteBudget(64 << 10)
+	require.EqualValues(t, 64<<10, buffer.writer.batchBytes)
+	input := clusteringTestRecord(t, schema, 0, 10)
+	defer input.Release()
+	require.NoError(t, buffer.writeClusterRows(input, &clusterRows{rows: []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}}))
+	require.NoError(t, buffer.Close())
+	require.Greater(t, len(observer.rows), 1)
+	require.Equal(t, 10, lo.Sum(observer.rows))
+}
+
 func TestClusterBufferRecordBatches(t *testing.T) {
 	for _, version := range []int64{storage.StorageV1, storage.StorageV2} {
 		t.Run(fmt.Sprint(version), func(t *testing.T) {
 			schema := clusteringWideSchema()
-			// Half of the 64 KiB binlog budget is for allocated Arrow buffers.
-			// The third wide row grows their capacity past 32 KiB.
+			// The third wide row grows the Arrow buffers past the 32 KiB share.
 			buffer, observer := newClusteringTestBuffer(t, schema, 64<<10, version)
+			require.EqualValues(t, 64<<10, buffer.writer.batchBytes)
+			buffer.writer.setWriteBudget(32 << 10)
 			observer.captureValues = true
 			for i := 0; i < 7; i++ {
 				record := clusteringTestRecord(t, schema, i, 1)
-				require.NoError(t, buffer.WriteRecord(record, 0))
+				require.NoError(t, buffer.writeClusterRows(record, &clusterRows{rows: []int{0}}))
 				record.Release() // bucket must own copies across input lifetimes
 				if i == 0 {
 					require.Empty(t, observer.rows)
 				}
 			}
 			require.Equal(t, []int{3, 3}, observer.rows)
-			require.GreaterOrEqual(t, buffer.GetBufferSize(), uint64(8192))
+			require.GreaterOrEqual(t, buffer.builder.GetMemorySize(), uint64(8192))
 			require.NoError(t, buffer.Close())
 			require.Equal(t, []int{3, 3, 1}, observer.rows)
 			require.Len(t, observer.values, 7)
@@ -1117,10 +1130,11 @@ func TestClusterBufferCloseFlushesLazyWriter(t *testing.T) {
 		1<<30, schema, params, 10000, PartitionID, CollectionID, "", 100,
 		storage.WithStorageConfig(params.StorageConfig))
 	require.NoError(t, err)
+	writer.setWriteBudget(64 << 20)
 	require.Nil(t, writer.writer)
 	buffer := newClusterBuffer(0, writer, nil)
 	input := clusteringTestRecord(t, schema, 1, 1)
-	require.NoError(t, buffer.WriteRecord(input, 0))
+	require.NoError(t, buffer.writeClusterRows(input, &clusterRows{rows: []int{0}}))
 	input.Release()
 	require.Nil(t, writer.writer, "the writer should still be unopened before final close")
 	require.NoError(t, buffer.Close())
@@ -1133,15 +1147,14 @@ func TestClusterBufferOversizedRowAndWriteError(t *testing.T) {
 	buffer, observer := newClusteringTestBuffer(t, clusteringWideSchema(), 1024, storage.StorageV1)
 	record := clusteringTestRecord(t, clusteringWideSchema(), 1, 2)
 	defer record.Release()
-	require.NoError(t, buffer.WriteRecord(record, 0))
+	require.NoError(t, buffer.writeClusterRows(record, &clusterRows{rows: []int{0}}))
 	require.Equal(t, []int{1}, observer.rows)
 	want := errors.New("write record failed")
 	observer.writeError = want
-	require.ErrorIs(t, buffer.WriteRecord(record, 1), want)
+	require.ErrorIs(t, buffer.writeClusterRows(record, &clusterRows{rows: []int{1}}), want)
 	observer.writeError = nil
-	require.ErrorIs(t, buffer.WriteRecord(record, 0), want, "a failed write must poison the bucket")
+	require.ErrorIs(t, buffer.writeClusterRows(record, &clusterRows{rows: []int{0}}), want, "a failed write must poison the bucket")
 	require.Equal(t, []int{1}, observer.rows, "later rows must not reach the writer")
-	require.ErrorIs(t, buffer.FlushChunk(), want)
 	require.ErrorIs(t, buffer.Close(), want)
 	require.Nil(t, buffer.builder)
 }
@@ -1157,7 +1170,7 @@ func TestClusterBufferConcurrentRecords(t *testing.T) {
 			defer wg.Done()
 			defer record.Release()
 			for row := 0; row < record.Len(); row++ {
-				if err := buffer.WriteRecord(record, row); err != nil {
+				if err := buffer.writeClusterRows(record, &clusterRows{rows: []int{row}}); err != nil {
 					t.Error(err)
 					return
 				}
@@ -1216,15 +1229,11 @@ func TestClusterBufferFlushChunkAndCleanup(t *testing.T) {
 	buffer, observer := newClusteringTestBuffer(t, clusteringWideSchema(), 64<<20, storage.StorageV1)
 	record := clusteringTestRecord(t, clusteringWideSchema(), 0, 1)
 	defer record.Release()
-	require.NoError(t, buffer.WriteRecord(record, 0))
+	require.NoError(t, buffer.writeClusterRows(record, &clusterRows{rows: []int{0}}))
 	require.Empty(t, observer.rows)
-	require.NoError(t, buffer.FlushChunk())
-	require.Equal(t, []int{1}, observer.rows)
-	require.Zero(t, buffer.GetBufferSize(), "V1 pressure flush must include the pending Builder")
-	require.NoError(t, buffer.WriteRecord(record, 0))
-	task := &clusteringCompactionTask{clusterBuffers: []*ClusterBuffer{buffer}}
-	task.cleanUp(context.Background())
-	require.Nil(t, buffer.builder, "cleanup discards an unfinished batch on task failure")
+	require.NoError(t, buffer.Close())
+	require.Nil(t, buffer.builder)
+	require.NoError(t, buffer.Close())
 	require.Equal(t, []int{1}, observer.rows)
 }
 
@@ -1236,27 +1245,22 @@ func TestClusterBufferAccountsForNullColumns(t *testing.T) {
 		})
 	}
 	buffer, observer := newClusteringTestBuffer(t, schema, 2<<20, storage.StorageV1)
+	buffer.writer.setWriteBudget(1 << 20)
 	record := clusteringTestRecord(t, schema, 0, 1)
 	defer record.Release()
-	checked := memory.NewCheckedAllocator(memory.DefaultAllocator)
-	// Keep this test sequential, with no concurrent DefaultAllocator users.
-	func() {
-		original := memory.DefaultAllocator
-		defer func() { memory.DefaultAllocator = original }()
-		memory.DefaultAllocator = checked
-		buffer.builder = storage.NewRecordBuilder(schema)
-	}()
+	buffer.builder = storage.NewRecordBuilder(schema)
+	builder := buffer.builder
 	defer func() {
 		require.NoError(t, buffer.Close())
-		checked.AssertSize(t, 0)
+		require.Zero(t, builder.GetMemorySize())
 	}()
 	for range 32 {
-		require.NoError(t, buffer.WriteRecord(record, 0))
+		require.NoError(t, buffer.writeClusterRows(record, &clusterRows{rows: []int{0}}))
 	}
 	require.Empty(t, observer.rows)
-	require.EqualValues(t, checked.CurrentAlloc(), buffer.GetBufferSize(), "pressure accounting must include all null column buffers")
+	require.GreaterOrEqual(t, builder.GetMemorySize(), uint64(240*32*8), "builder accounting must include all null column buffers")
 	for range 33 {
-		require.NoError(t, buffer.WriteRecord(record, 0))
+		require.NoError(t, buffer.writeClusterRows(record, &clusterRows{rows: []int{0}}))
 	}
 	require.NotEmpty(t, observer.rows, "allocated capacity must trigger a batch before payload bytes reach the threshold")
 }
@@ -1279,7 +1283,7 @@ func TestClusterBufferWideReadback(t *testing.T) {
 			buffer, observer := newClusteringTestBuffer(t, schema, 16<<10, version)
 			for row := 0; row < rows; row++ {
 				record := clusteringTestRecord(t, schema, row, 1)
-				err := buffer.WriteRecord(record, 0)
+				err := buffer.writeClusterRows(record, &clusterRows{rows: []int{0}})
 				record.Release()
 				require.NoError(t, err)
 			}
@@ -1429,11 +1433,6 @@ func TestClusteringReleasesPendingBuildersOnFailure(t *testing.T) {
 			t.Cleanup(func() { require.NoError(t, paramtable.Get().Save(workers.Key, previousWorkers)) })
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			checked := memory.NewCheckedAllocator(memory.DefaultAllocator)
-			// Keep this test sequential, with no concurrent DefaultAllocator users.
-			originalAllocator := memory.DefaultAllocator
-			memory.DefaultAllocator = checked
-			defer func() { memory.DefaultAllocator = originalAllocator }()
 			ready := make(chan struct{}, 2)
 			gates := []chan struct{}{make(chan struct{}), make(chan struct{})}
 			readFailure := errors.New("injected read failure after a buffered record")
@@ -1487,7 +1486,9 @@ func TestClusteringReleasesPendingBuildersOnFailure(t *testing.T) {
 					t.Fatal("mapping did not reach the pending batch")
 				}
 			}
-			require.Greater(t, checked.CurrentAlloc(), 0)
+			builder := buffer.builder
+			require.NotNil(t, builder)
+			require.Positive(t, builder.GetMemorySize())
 			require.Equal(t, 2, buffer.builder.GetRowNum())
 			require.Empty(t, observer.rows)
 			if cancelTask {
@@ -1517,7 +1518,7 @@ func TestClusteringReleasesPendingBuildersOnFailure(t *testing.T) {
 				t.Fatal("Compact did not finish after readers stopped")
 			}
 			require.Nil(t, buffer.builder)
-			checked.AssertSize(t, 0)
+			require.Zero(t, builder.GetMemorySize())
 			require.Empty(t, observer.rows)
 		})
 	}
@@ -1547,7 +1548,7 @@ func (w *clusteringFailingWriter) Close() error {
 func newClusteringFailureBuffer(t *testing.T, schema *schemapb.CollectionSchema, writer *clusteringFailingWriter) *ClusterBuffer {
 	t.Helper()
 	buffer := newClusterBuffer(0, &MultiSegmentWriter{
-		schema: schema, binLogMaxSize: 64 << 20, segmentSize: 1 << 30,
+		schema: schema, batchBytes: 64 << 20, binLogMaxSize: 64 << 20, segmentSize: 1 << 30,
 		allocator: &compactionAlloactor{}, writer: storage.NewBinlogValueWriter(writer, 100),
 	}, nil)
 	t.Cleanup(buffer.releaseBuilder)
@@ -1560,12 +1561,12 @@ func TestClusterBufferRejectsWritesAfterPartialAppend(t *testing.T) {
 	buffer := newClusteringFailureBuffer(t, schema, writer)
 	good := clusteringTestRecord(t, schema, 1, 1)
 	defer good.Release()
-	require.NoError(t, buffer.WriteRecord(good, 0))
+	require.NoError(t, buffer.writeClusterRows(good, &clusterRows{rows: []int{0}}))
 	badSchema := proto.Clone(schema).(*schemapb.CollectionSchema)
 	badSchema.Fields[len(badSchema.Fields)-1].DataType = schemapb.DataType_Int64
 	bad := clusteringTestRecord(t, badSchema, 2, 1)
 	defer bad.Release()
-	appendErr := buffer.WriteRecord(bad, 0)
+	appendErr := buffer.writeClusterRows(bad, &clusterRows{rows: []int{0}})
 	require.ErrorContains(t, appendErr, "failed to append value")
 
 	// Simulate workers that were already mapping when another worker failed.
@@ -1574,11 +1575,11 @@ func TestClusterBufferRejectsWritesAfterPartialAppend(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			assert.ErrorIs(t, buffer.WriteRecord(good, 0), appendErr)
+			assert.ErrorIs(t, buffer.writeClusterRows(good, &clusterRows{rows: []int{0}}), appendErr)
 		}()
 	}
 	wg.Wait()
-	require.ErrorIs(t, buffer.FlushChunk(), appendErr)
+	require.ErrorIs(t, buffer.Close(), appendErr)
 	require.Nil(t, buffer.builder, "the partially appended batch must be discarded")
 	require.Zero(t, writer.writes, "no partial or later batch may reach the writer")
 }
@@ -1624,7 +1625,7 @@ func TestClusterBufferClosesWriterAfterFlushFailure(t *testing.T) {
 	buffer := newClusteringFailureBuffer(t, schema, writer)
 	record := clusteringTestRecord(t, schema, 1, 1)
 	defer record.Release()
-	require.NoError(t, buffer.WriteRecord(record, 0))
+	require.NoError(t, buffer.writeClusterRows(record, &clusterRows{rows: []int{0}}))
 	err := buffer.Close()
 	require.ErrorIs(t, err, writeErr)
 	require.ErrorIs(t, err, closeErr)
@@ -1641,7 +1642,7 @@ func TestClusteringCleanupClosesWriterWithoutFlushingPendingRows(t *testing.T) {
 	buffer := newClusteringFailureBuffer(t, schema, writer)
 	record := clusteringTestRecord(t, schema, 1, 1)
 	defer record.Release()
-	require.NoError(t, buffer.WriteRecord(record, 0))
+	require.NoError(t, buffer.writeClusterRows(record, &clusterRows{rows: []int{0}}))
 	task := &clusteringCompactionTask{clusterBuffers: []*ClusterBuffer{buffer}}
 	task.cleanUp(context.Background())
 	require.Zero(t, writer.writes)

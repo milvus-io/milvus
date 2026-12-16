@@ -32,6 +32,10 @@ Explore is a separate layout: local temporary manifests live under
   TEXT stats results contain complete keys; JSON stats results contain names
   relative to their field's stats directory. Resolve those names once at the
   consuming boundary.
+- Reshard, Import V2, L0 import and L0 compaction share the scratch root
+  `localStorage.path/import_v3_spill/` with Import V3 merge runs. Each task
+  removes its own temporary files. Startup cleanup removes abandoned files
+  there and preserves durable `import_v3/` fragments and manifests.
 - Cleanup uses the same layout as the producer. Preserve remote keys exactly:
   `.`, `..`, and repeated separators are literal object-key components.
 

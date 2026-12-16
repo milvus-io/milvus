@@ -1399,7 +1399,7 @@ func TestSnapshotSharedL0PlanAndTasks(t *testing.T) {
 	defer getJob.UnPatch()
 	groups := groupPreImportFiles(reloaded.Files, 7)
 	require.Len(t, groups, 43)
-	preTasks, err := NewPreImportTasks(groups, job, alloc, tm)
+	preTasks, err := NewPreImportTasks(groups, job, alloc, tm, 128<<20)
 	require.NoError(t, err)
 	var stats []*datapb.ImportFileStats
 	check := func(taskFiles []*internalpb.ImportFile, shared *internalpb.SnapshotImportL0Source) {
@@ -1565,7 +1565,7 @@ func TestSnapshotPartitionMappingTasksAndRecovery(t *testing.T) {
 	tm := &mappingMeta{}
 	getJob := mockey.Mock((*mappingMeta).GetJob).Return(job).Build()
 	defer getJob.UnPatch()
-	preTasks, err := NewPreImportTasks([][]*internalpb.ImportFile{reloaded.Files}, job, alloc, tm)
+	preTasks, err := NewPreImportTasks([][]*internalpb.ImportFile{reloaded.Files}, job, alloc, tm, 128<<20)
 	require.NoError(t, err)
 	require.Len(t, preTasks, 3)
 	stats := make([]*datapb.ImportFileStats, 0, 3)

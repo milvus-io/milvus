@@ -174,6 +174,16 @@ MemFileManagerImpl::LoadIndexToMemory(
 
 std::vector<FieldDataPtr>
 MemFileManagerImpl::CacheRawDataToMemory(const Config& config) {
+    std::vector<FieldDataPtr> batches;
+    IterateRawData(config, [&](FieldDataPtr data) {
+        batches.emplace_back(std::move(data));
+    });
+    return batches;
+}
+
+void
+MemFileManagerImpl::IterateRawData(
+    const Config& config, const std::function<void(FieldDataPtr)>& consume) {
     // Native-list VarChar arrays need a typed Arrow list decoder to preserve
     // element validity. Ordinary array indexes use the existing row decoder.
     std::optional<proto::schema::TypeSchema> array_type;
@@ -190,8 +200,11 @@ MemFileManagerImpl::CacheRawDataToMemory(const Config& config) {
             .value_or(0);
     const bool packed =
         storage_version == STORAGE_V2 || storage_version == STORAGE_V3;
-    return packed ? cache_raw_data_to_memory_storage_v2(config, array_type)
-                  : cache_raw_data_to_memory_internal(config, array_type);
+    if (packed) {
+        IteratePacked(config, array_type, consume);
+    } else {
+        IterateBinlogs(config, array_type, consume);
+    }
 }
 
 int64_t
@@ -265,13 +278,9 @@ MemFileManagerImpl::CountMissingStructTextElements(const Config& config) {
         sibling_meta.is_native_list_array()) {
         sibling_array_type = sibling_meta.get_array_type_schema();
     }
-    auto batches = packed ? sibling.cache_raw_data_to_memory_storage_v2(
-                                sibling_config, sibling_array_type)
-                          : sibling.cache_raw_data_to_memory_internal(
-                                sibling_config, sibling_array_type);
     int64_t decoded_rows = 0;
     int64_t total_elements = 0;
-    for (const auto& batch : batches) {
+    auto count = [&](FieldDataPtr batch) {
         if (batch->Length() >
             static_cast<size_t>(expected_rows - decoded_rows)) {
             ThrowInfo(DataFormatBroken,
@@ -280,6 +289,11 @@ MemFileManagerImpl::CountMissingStructTextElements(const Config& config) {
         decoded_rows += batch->Length();
         total_elements +=
             storage::CountMissingStructTextElements(field_meta, batch);
+    };
+    if (packed) {
+        sibling.IteratePacked(sibling_config, sibling_array_type, count);
+    } else {
+        sibling.IterateBinlogs(sibling_config, sibling_array_type, count);
     }
     if (decoded_rows != expected_rows) {
         ThrowInfo(DataFormatBroken,
@@ -291,32 +305,33 @@ MemFileManagerImpl::CountMissingStructTextElements(const Config& config) {
     return total_elements;
 }
 
-std::vector<FieldDataPtr>
-MemFileManagerImpl::cache_raw_data_to_memory_internal(
+void
+MemFileManagerImpl::IterateBinlogs(
     const Config& config,
-    const std::optional<proto::schema::TypeSchema>& array_type) {
+    const std::optional<proto::schema::TypeSchema>& array_type,
+    const std::function<void(FieldDataPtr)>& consume) {
     auto insert_files = index::GetValueFromConfig<std::vector<std::string>>(
         config, INSERT_FILES_KEY);
     AssertInfo(insert_files.has_value(),
                "insert file paths is empty when build index");
     auto& remote_files = insert_files.value();
-    SortByPath(remote_files);
-
-    auto parallel_degree =
-        uint64_t(DEFAULT_FIELD_MAX_MEMORY_LIMIT / FILE_SLICE_SIZE);
+    SortBinlogPaths(remote_files);
+    const auto bytes = config.value(INDEX_READ_BATCH_BYTES_KEY,
+                                    int64_t{DEFAULT_FIELD_MAX_MEMORY_LIMIT});
+    const auto parallel_degree = std::max<int64_t>(1, bytes / FILE_SLICE_SIZE);
     std::vector<std::string> batch_files;
-    std::vector<FieldDataPtr> field_datas;
-
+    size_t count = 0;
     auto FetchRawData = [&]() {
         auto raw_datas = GetObjectData(rcm_.get(),
                                        batch_files,
                                        ThreadPoolPriority::HIGH,
                                        true,
                                        array_type);
-        storage::ProcessFuturesInOrder(
-            raw_datas, [&](std::unique_ptr<DataCodec> codec) {
-                field_datas.emplace_back(codec->GetFieldData());
-            });
+        storage::ProcessFuturesInOrder(raw_datas,
+                                       [&](std::unique_ptr<DataCodec> codec) {
+                                           consume(codec->GetFieldData());
+                                           ++count;
+                                       });
     };
 
     for (auto& file : remote_files) {
@@ -330,15 +345,15 @@ MemFileManagerImpl::cache_raw_data_to_memory_internal(
         FetchRawData();
     }
 
-    AssertInfo(field_datas.size() == remote_files.size(),
+    AssertInfo(count == remote_files.size(),
                "inconsistent file num and raw data num!");
-    return field_datas;
 }
 
-std::vector<FieldDataPtr>
-MemFileManagerImpl::cache_raw_data_to_memory_storage_v2(
+void
+MemFileManagerImpl::IteratePacked(
     const Config& config,
-    const std::optional<proto::schema::TypeSchema>& array_type) {
+    const std::optional<proto::schema::TypeSchema>& array_type,
+    const std::function<void(FieldDataPtr)>& consume) {
     auto data_type = index::GetValueFromConfig<DataType>(config, DATA_TYPE_KEY);
     AssertInfo(data_type.has_value(),
                "[StorageV2] data type is empty when build index");
@@ -372,32 +387,39 @@ MemFileManagerImpl::cache_raw_data_to_memory_storage_v2(
                 : !field_meta_.field_schema.external_field().empty();
         if (data_type.value() == DataType::TEXT && !is_external_field &&
             is_text_match) {
-            return GetTextFieldDatasFromManifest(
+            auto batches = GetTextFieldDatasFromManifest(
                 manifest_path_str, loon_ffi_properties_, field_meta_);
+            for (auto& batch : batches) {
+                consume(std::move(batch));
+            }
+            return;
         }
-        return GetFieldDatasFromManifest(manifest_path_str,
-                                         loon_ffi_properties_,
-                                         field_meta_,
-                                         data_type,
-                                         dim,
-                                         element_type,
-                                         storage_column_mapping,
-                                         array_type);
+        IterateFieldDataFromManifest(manifest_path_str,
+                                     loon_ffi_properties_,
+                                     field_meta_,
+                                     data_type,
+                                     dim,
+                                     element_type,
+                                     storage_column_mapping,
+                                     consume,
+                                     0,
+                                     0,
+                                     0,
+                                     array_type);
+        return;
     }
 
-    auto& remote_files = segment_insert_files.value();
-    for (auto& files : remote_files) {
-        SortByPath(files);
-    }
-    auto field_datas = GetFieldDatasFromStorageV2(remote_files,
-                                                  field_meta_.field_id,
-                                                  data_type.value(),
-                                                  element_type.value(),
-                                                  dim,
-                                                  fs_,
-                                                  array_type);
-    // field data list could differ for storage v2 group list
-    return field_datas;
+    IterateFieldDataFromStorageV2(
+        *segment_insert_files,
+        field_meta_.field_id,
+        *data_type,
+        *element_type,
+        dim,
+        fs_,
+        consume,
+        config.value(INDEX_READ_BATCH_BYTES_KEY,
+                     int64_t{DEFAULT_FIELD_MAX_MEMORY_LIMIT}),
+        array_type);
 }
 
 template <DataType T>

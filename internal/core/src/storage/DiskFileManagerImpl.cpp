@@ -1205,10 +1205,7 @@ DiskFileManagerImpl::cache_raw_data_to_disk_storage_v2(const Config& config) {
             config, SEGMENT_INSERT_FILES_KEY);
     AssertInfo(segment_insert_files.has_value(),
                "segment insert files is empty when build index");
-    auto& all_remote_files = segment_insert_files.value();
-    for (auto& remote_files : all_remote_files) {
-        SortByPath(remote_files);
-    }
+    const auto& all_remote_files = segment_insert_files.value();
 
     auto local_chunk_manager =
         LocalChunkManagerSingleton::GetInstance().GetChunkManager();
@@ -1308,16 +1305,16 @@ DiskFileManagerImpl::cache_raw_data_to_disk_storage_v2(const Config& config) {
             GetStorageColumnMapping(field_meta_.field_id),
             consume_field_data);
     } else {
-        auto field_datas =
-            GetFieldDatasFromStorageV2(all_remote_files,
-                                       GetFieldDataMeta().field_id,
-                                       data_type.value(),
-                                       element_type.value(),
-                                       dim,
-                                       fs_);
-        for (auto& field_data : field_datas) {
-            consume_field_data(field_data);
-        }
+        IterateFieldDataFromStorageV2(
+            all_remote_files,
+            GetFieldDataMeta().field_id,
+            *data_type,
+            *element_type,
+            dim,
+            fs_,
+            consume_field_data,
+            config.value(INDEX_READ_BATCH_BYTES_KEY,
+                         int64_t{DEFAULT_FIELD_MAX_MEMORY_LIMIT}));
     }
 
     if (!AdmitNullableVectorRows(

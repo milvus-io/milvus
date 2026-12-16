@@ -167,10 +167,11 @@ func TestPreImportTask_CreateTaskOnWorker(t *testing.T) {
 		assert.NoError(t, err)
 
 		taskProto := &datapb.PreImportTask{
-			JobID:        1,
-			TaskID:       2,
-			CollectionID: 3,
-			State:        datapb.ImportTaskStateV2_Pending,
+			SegmentTargetBytes: 16 << 20,
+			JobID:              1,
+			TaskID:             2,
+			CollectionID:       3,
+			State:              datapb.ImportTaskStateV2_Pending,
 		}
 		task := &PreImportTask{
 			ImportMeta: im,
@@ -184,7 +185,8 @@ func TestPreImportTask_CreateTaskOnWorker(t *testing.T) {
 		var placed taskcommon.Resource
 		cluster := session.NewMockCluster(t)
 		cluster.EXPECT().CreatePreImport(mock.Anything, mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
-			func(_ int64, _ *datapb.PreImportRequest, _ int64, resource taskcommon.Resource) error {
+			func(_ int64, req *datapb.PreImportRequest, _ int64, resource taskcommon.Resource) error {
+				assert.EqualValues(t, 16<<20, req.GetReadBasisBytes())
 				placed = resource
 				return nil
 			})

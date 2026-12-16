@@ -76,12 +76,11 @@ If no placement is possible,
 worker dispatch stops at that task. Later tasks that can finish on the coordinator
 may still complete locally. Tasks in failure backoff give way.
 
-Import tasks backed by the shared import allocator implement NodeMemoryBounded.
+Typed snapshot tasks backed by the snapshot allocator implement NodeMemoryBounded.
 Their selected price is min(estimate, machine memory x task share). Cluster
 workers expose the full machine capacity; standalone derives the machine size
 locally because coordinator and worker share a process. Plain preimport and L0
-import are not allocator-bounded. The bound includes importMemoryFactor for
-import's buffers and asynchronous copies; it remains an estimate.
+import are not allocator-bounded. Snapshot import accounts for both reader buffers and hashed copies.
 
 ## Coordinator-only completion
 
@@ -134,23 +133,12 @@ caching. Obsolete index/stats work can complete on the coordinator. When recorde
 segment size is absent, the existing average-row schema estimate is used;
 variable-width distributions are not a strict bound.
 
-| Task | Memory model |
-|---|---|
-| Vector/scalar index | Estimated field size x indexMemoryFactor; FM index uses its existing peak-memory model |
-| Text/JSON/BM25 stats | Distinct input column groups/fields x statsMemoryFactor |
-| Sort compaction | Whole segment x statsMemoryFactor; sorting retains its input |
-| Mix / schema-bump compaction | Streaming writer budget + concurrently live reader budgets + delete maps |
-| L0 compaction | Deltalog bytes x l0CompactionMemoryFactor + target bloom-filter stats |
-| Clustering / analyze | Input sizes, with analyzeMemoryFactor for analyze |
-| Import / preimport | File reader buffers and snapshot delete budgets; import includes importMemoryFactor |
-| Import V3 reshard / merge | Existing reshardmem working-set model |
-| Preimport V3 | Number of files x base buffer |
-| Snapshot export / restore copy | copySegmentMemory |
-| External refresh | externalRefreshMemory |
+See [DataNode I/O budgets](20261209-datanode-io-optimization.md#task-estimates)
+for task estimates, admission factors and worker buffer sizes.
 
-On 3.0, TEXT field input uses `max(recorded field/group bytes, rows * 64 KiB)`.
+On 3.0, index admission for TEXT uses `max(recorded field/group bytes, rows * 64 KiB)`.
 Recorded bytes can contain only LOB references, so the estimate is not capped
-by the encoded group or segment size. Index and stats memory factors apply
+by the encoded group or segment size. The index memory factor applies
 afterward. For 100,000 rows, the assumed input is about 6.1 GiB and the default
 2x factor reserves about 12.2 GiB. Larger recorded sizes are preserved. The
 64 KiB width is a fixed heuristic, not a schema limit or an RSS bound: longer
@@ -161,9 +149,7 @@ Estimation reads cached metadata only and adds no manifest, footer or LOB I/O.
 Unresolved schemas and index parameters retain the existing uncached segment
 fallback. Resolved estimates retain the existing per-task cache.
 
-Stats prices each requested TEXT field before applying column-group caps to
-other fields. Sums and memory scaling saturate rather than overflowing into a
-small reservation. A task larger than every worker waits for an idle worker and
+A task larger than every worker waits for an idle worker and
 runs exclusively on that worker. Until it can be placed, the queue head blocks
 later worker dispatch; running tasks continue and different idle workers can
 execute oversized tasks concurrently.
@@ -188,22 +174,11 @@ shared groups for non-TEXT inputs; parallel field readers and index-building
 allocations are additional overhead represented by the stats factor, not a
 proven upper bound on RSS.
 
-Coordinator and worker share CanMergeSort, including namespace sort order and
-fan-in limits. The worker uses parameters serialized into the plan by DataCoord.
-Merge sort keeps all input readers and delete maps alive; mergeSplit keeps only
-the current input's delete map. V1 reader budgets use the largest encoded plus
-decoded binlog chunk per field. Packed readers use the existing nominal read-buffer working-set estimate,
-bounded by the recorded input size. They no longer charge twice every entire
-segment. Backend row-group/chunk sizes are not a hard byte bound.
-Oversized row groups, retained FFI backing chunks, skewed variable-width rows
-and TEXT LOBs can exceed this estimate and require measurement-based tuning.
-
 ## Configuration and validation
 
-The existing refreshable `dataCoord.taskResource.*` settings remain: vectorIndexCPU
-8, analyzeCPU 8, clusteringCompactionCPU 8, defaultCPU 1; indexMemoryFactor,
-statsMemoryFactor, l0CompactionMemoryFactor, analyzeMemoryFactor and
-importMemoryFactor each 2; minTaskMemory 64MB; copySegmentMemory and externalRefreshMemory each 1GB.
+Under dataCoord.taskResource, vectorIndexCPU and clusteringCompactionCPU
+default to 8 cores, scalarIndexCPU and analyzeCPU to 4, and defaultCPU to 1.
+The default copy and external refresh reservations are 1 GiB each.
 
 Regression tests cover exact selected-price propagation, memory-only admission,
 task bookings across scheduling rounds, exclusive progress and FIFO blocking, local

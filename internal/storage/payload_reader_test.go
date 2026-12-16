@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/apache/arrow/go/v17/parquet/file"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -76,4 +77,31 @@ func (s *ReadDataFromAllRowGroupsSuite) TestNormalRun() {
 
 func TestReadDataFromAllRowGroupsSuite(t *testing.T) {
 	suite.Run(t, new(ReadDataFromAllRowGroupsSuite))
+}
+
+func TestDeletePayloadWithoutDictionaryOffset(t *testing.T) {
+	const value = `{"pk":7,"ts":123,"pkType":5}`
+	w, err := NewPayloadWriter(schemapb.DataType_String)
+	require.NoError(t, err)
+	defer w.Close()
+	require.NoError(t, w.AddOneStringToPayload(value, true))
+	require.NoError(t, w.FinishPayloadWriter())
+	payload, err := w.GetPayloadBufferFromWriter()
+	require.NoError(t, err)
+
+	r, err := NewPayloadReader(schemapb.DataType_String, payload, false)
+	require.NoError(t, err)
+	defer r.Close()
+	r.deletePayload = payload
+	// The first page of the chunk is the dictionary, with no separate offset.
+	column := r.reader.MetaData().RowGroups[0].Columns[0].MetaData
+	require.NotNil(t, column.DictionaryPageOffset)
+	column.DataPageOffset = *column.DictionaryPageOffset
+	column.DictionaryPageOffset = nil
+
+	rr, err := r.GetArrowRecordReader()
+	require.NoError(t, err)
+	defer rr.Release()
+	require.True(t, rr.Next())
+	require.Equal(t, value, rr.Record().Column(0).ValueStr(0))
 }
