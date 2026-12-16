@@ -38,6 +38,11 @@ set_source_files_properties(
     vector/VectorMemLoader.cpp
     PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 
+if (BUILD_UNIT_TEST)
+    set_property(SOURCE scalar/bitmap/BitmapIndexLoader.cpp APPEND
+        PROPERTY COMPILE_DEFINITIONS MILVUS_BITMAP_TEST_HOOKS)
+endif()
+
 add_library(milvus_index OBJECT ${SOURCE_FILES})
 # libsais (PUBLIC) propagates its include dir so the vendored FM-index sources
 # under fmindex/ can #include "libsais.h"; milvus_core links the objects (below).

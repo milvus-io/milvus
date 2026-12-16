@@ -19,10 +19,12 @@
 #include <initializer_list>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <sstream>
 #include <string_view>
 #include <vector>
 
+#include "folly/ScopeGuard.h"
 #include "index/Families.h"
 #include "index/IndexTypeAdapter.h"
 #include "index/LoadResource.h"
@@ -32,9 +34,11 @@
 #include "index/contracts/query/INullReader.h"
 #include "index/contracts/query/IScalarPredicateReader.h"
 #include "index/test_utils/ArtifactTestUtils.h"
+#include "index/test_utils/BitmapLoadTestHooks.h"
 #include "nlohmann/json.hpp"
 #include "segcore/Types.h"
 #include "segcore/indexing/SealedIndexLoader.h"
+#include "storage/FileWriter.h"
 #include "storage/MemFileManagerImpl.h"
 #include "storage/Util.h"
 #include "storage/artifact/Artifact.h"
@@ -339,6 +343,83 @@ TEST_F(SealedIndexLoaderTest, MarisaCreatesIndexBeforeLoadingRequestStorage) {
         EXPECT_EQ(hits.count(), 2);
         EXPECT_TRUE(hits[1]);
         EXPECT_TRUE(hits[2]);
+    }
+}
+
+TEST_F(SealedIndexLoaderTest, BitmapWriterKeepsReservationAcrossEviction) {
+    using index::test::last_bitmap_slot;
+    using index::test::last_frozen_writer_capacity;
+    using storage::FileWriter;
+    const auto original = FileWriter::GetBufferSize();
+    auto restore = folly::makeGuard([&] {
+        FileWriter::SetBufferSize(original);
+        last_bitmap_slot.reset();
+        last_frozen_writer_capacity = 0;
+    });
+    std::vector<int64_t> values(DEFAULT_BITMAP_INDEX_BUILD_MODE_BOUND + 1);
+    std::iota(values.begin(), values.end(), 0);
+    const index::ScalarBuildBatch<int64_t> batch{values, {}};
+    auto builder =
+        index::BuilderRegistry<index::ScalarBuildInput<int64_t>>::Instance()
+            .Create(index::families::kBitmap, Config::object());
+    auto artifact = std::move(*builder).Build({std::span(&batch, 1)});
+
+    for (const bool packed : {false, true}) {
+        auto info = Info();
+        info.field_type = DataType::INT64;
+        info.element_type = DataType::NONE;
+        info.num_rows = values.size();
+        info.enable_mmap = true;
+        info.mmap_dir_path = root_->Path();
+        info.index_params = {
+            {index::INDEX_TYPE, index::BITMAP_INDEX_TYPE},
+            {index::SCALAR_INDEX_ENGINE_VERSION, packed ? "3" : "2"}};
+        if (packed) {
+            storage::MemFileManagerImpl manager(context_);
+            const auto name = index::PackedScalarIndexFileName(
+                index::ScalarIndexType::BITMAP);
+            auto writer = manager.CreateIndexEntryWriterUnified(name);
+            artifact->Serialize(*writer);
+            writer->Finish();
+            info.index_files = {manager.GetRemoteIndexObjectPrefix() + "/" +
+                                name};
+            info.index_size = writer->GetTotalBytesWritten();
+        } else {
+            storage::V1DiskSink sink(context_);
+            artifact->Serialize(sink);
+            const auto stats = sink.Finish();
+            for (const auto& file : stats.Files()) {
+                info.index_files.push_back(file.file_name);
+                info.index_size += file.file_size;
+            }
+        }
+        for (const bool async : {true, false}) {
+            if (!packed && !async)
+                continue;
+            SCOPED_TRACE(::testing::Message()
+                         << "packed=" << packed << " async=" << async);
+            context_.use_async_load = async;
+            constexpr size_t reserved = 8192;
+            FileWriter::SetBufferSize(reserved);
+            SealedIndexLoader loader(&info,
+                                     tracer::TraceContext{},
+                                     context_,
+                                     Config(info.index_params));
+            FileWriter::SetBufferSize(16384);
+            last_frozen_writer_capacity = 0;
+            auto owner = loader.CreateIndex(nullptr);
+            auto slot = last_bitmap_slot.lock();
+            ASSERT_NE(slot, nullptr);
+            ASSERT_FALSE(slot->IsCached(0));
+            EXPECT_EQ(last_frozen_writer_capacity.load(), 0);
+
+            owner->CreateReader(nullptr)->Prefetch();
+            EXPECT_EQ(last_frozen_writer_capacity.exchange(0), reserved);
+            ASSERT_TRUE(slot->ManualEvictAll());
+            FileWriter::SetBufferSize(32768);
+            owner->CreateReader(nullptr)->Prefetch();
+            EXPECT_EQ(last_frozen_writer_capacity.load(), reserved);
+        }
     }
 }
 
