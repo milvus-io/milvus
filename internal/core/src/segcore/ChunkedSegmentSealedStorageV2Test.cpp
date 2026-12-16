@@ -6583,19 +6583,106 @@ TEST(LazyManifest, MilvusTableRefreshWithoutSchemaLoadsNewBinding) {
 }
 
 #ifdef __linux__
+#include "segcore/test_utils/LoadActionBudget.h"
 namespace {
+using namespace milvus::segcore::test_budget;
+
+void
+LegacyBudget(LoadHandler target, bool measure) {
+    auto files = WriteLegacyStructSegment("budget");
+    auto fs = GetDefaultArrowFileSystem();
+    auto cleanup = folly::makeGuard([&] { (void)fs->DeleteDir(files.root); });
+    auto segment = CreateSealedSegment(files.new_schema, nullptr, 1);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    sealed->SetLoadInfo(files.LoadInfo());
+    auto plan = sealed->PrepareLoadPlan(nullptr);
+    CheckBatch(*plan, target, measure);
+}
+
+void
+JsonBudget(LoadHandler target, bool measure) {
+    SetDefaultJSONKeyStatsEnable(true);
+    auto schema = std::make_shared<Schema>();
+    schema->set_primary_field_id(schema->AddDebugField("pk", DataType::INT64));
+    auto json = schema->AddDebugField("json", DataType::JSON);
+    ChunkedSegmentSealedImpl segment(
+        schema, nullptr, SegcoreConfig::default_config(), 987);
+    auto state = segment.TestGetPublishedStateSnapshot();
+    proto::segcore::SegmentLoadInfo info;
+    auto& stats = (*info.mutable_jsonkeystatslogs())[json.get()];
+    stats.set_fieldid(json.get());
+    stats.set_buildid(234);
+    stats.set_log_size(1024 * 1024);
+    stats.add_files("meta.json");
+    SegmentLoadInfo load(info, state->fields);
+    auto file = load.ConvertJsonKeyStatsToLoadJsonKeyIndexInfo(
+        stats, json, state->fields);
+    file->set_warmup_policy("disable");
+    LoadDiff diff;
+    diff.json_stats_to_load.emplace(json, file);
+    Plan plan{&segment, state, std::move(load), state->fields, std::move(diff)};
+    CheckBatch(plan, target, measure);
+    ASSERT_TRUE(
+        segment.TestGetPublishedStateSnapshot()->runtime->json_stats.contains(
+            json));
+}
+
 using ActionCase = void (*)(LoadHandler, bool);
 struct BudgetCase {
+    const char* name;
     LoadHandler prepare;
     ActionCase run;
 };
 
+constexpr BudgetCase cases[]{
+    {"JsonStats", PrepareJsonStats, JsonBudget},
+    {"FieldData", PrepareFieldData, LegacyBudget},
+    {"StructOffsets", PrepareStructOffsets, LegacyBudget},
+    {"DefaultFields", PrepareDefaultFields, LegacyBudget},
+};
+
+TEST(LoadActionBudget, StrictThreshold) {
+    EXPECT_TRUE(WithinBudget(0, 0));
+    EXPECT_FALSE(WithinBudget(1, 0));
+    EXPECT_TRUE(WithinBudget(200, 100));
+    EXPECT_FALSE(WithinBudget(201, 100));
+    EXPECT_TRUE(WithinBudget(UINT64_MAX, UINT64_MAX));
+}
+
+class LoadActionRss : public testing::TestWithParam<BudgetCase> {};
+INSTANTIATE_TEST_SUITE_P(Sealed,
+                         LoadActionRss,
+                         testing::ValuesIn(cases),
+                         [](const auto& info) {
+                             return std::string(info.param.name);
+                         });
+
+TEST_P(LoadActionRss, Peak) {
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    ASSERT_EXIT(
+        {
+            const auto fixture = GetParam();
+            fixture.run(fixture.prepare, false);
+            fixture.run(fixture.prepare, true);
+            const auto* result = ::testing::UnitTest::GetInstance()
+                                     ->current_test_info()
+                                     ->result();
+            for (int i = 0; i < result->total_part_count(); ++i) {
+                std::fprintf(
+                    stderr, "%s\n", result->GetTestPartResult(i).message());
+            }
+            std::_Exit(::testing::Test::HasFailure() ? 1 : 0);
+        },
+        ::testing::ExitedWithCode(0),
+        "");
+}
+
 // The registry drives coverage. Adding a handler without an executable
 // fixture must fail even if every existing estimate test still passes.
 TEST(LoadActionBudget, EveryHandlerHasAnExecutionFixture) {
-    const std::vector<BudgetCase> cases{};
     for (auto handler : BuiltinLoadHandlers()) {
-        EXPECT_EQ(std::count_if(cases.begin(), cases.end(),
+        EXPECT_EQ(std::count_if(std::begin(cases),
+                                std::end(cases),
                                 [handler](auto c) {
                                     return c.prepare == handler && c.run;
                                 }),
