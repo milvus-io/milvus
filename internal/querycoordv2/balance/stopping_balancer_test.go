@@ -20,6 +20,8 @@ import (
 	"context"
 	"testing"
 
+	"github.com/bytedance/mockey"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
 
@@ -317,4 +319,146 @@ func (suite *StoppingBalancerTestSuite) TestBalanceReplica_NoRWNodes() {
 
 func TestStoppingBalancerSuite(t *testing.T) {
 	suite.Run(t, new(StoppingBalancerTestSuite))
+}
+
+func TestStoppingBalancer_SkipsRedundantChannelAndFallsBackToSegments(t *testing.T) {
+	paramtable.Init()
+
+	type fakeStoppingTargetMgr struct{ meta.TargetManagerInterface }
+	type fakeStoppingAssignPolicy struct{ assign.AssignPolicy }
+
+	const (
+		collectionID = int64(1)
+		replicaID    = int64(101)
+		channelName  = "test-channel"
+	)
+
+	newFixture := func() (*StoppingBalancer, *meta.DistributionManager, *meta.Replica, *meta.Segment, *meta.DmChannel) {
+		nodeManager := session.NewNodeManager()
+		for _, nodeID := range []int64{1, 2, 3} {
+			nodeManager.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
+				NodeID:   nodeID,
+				Address:  "localhost",
+				Hostname: "localhost",
+			}))
+		}
+
+		dist := meta.NewDistributionManager(nodeManager)
+		fakeTargetMgr := &fakeStoppingTargetMgr{}
+		fakePolicy := &fakeStoppingAssignPolicy{}
+		balancer := NewStoppingBalancer(dist, fakeTargetMgr, fakePolicy, nodeManager)
+
+		replica := meta.NewReplica(&querypb.Replica{
+			ID:           replicaID,
+			CollectionID: collectionID,
+			Nodes:        []int64{1, 2},
+			RoNodes:      []int64{3},
+		})
+
+		seg := &meta.Segment{
+			SegmentInfo: &datapb.SegmentInfo{
+				ID:            1001,
+				CollectionID:  collectionID,
+				PartitionID:   10,
+				InsertChannel: channelName,
+				NumOfRows:     1000,
+			},
+			Node: 3,
+		}
+		dist.SegmentDistManager.Update(3, seg)
+
+		roChannel := &meta.DmChannel{
+			VchannelInfo: &datapb.VchannelInfo{
+				CollectionID: collectionID,
+				ChannelName:  channelName,
+			},
+			Node:    3,
+			Version: 1,
+			View: &meta.LeaderView{
+				ID:           3,
+				CollectionID: collectionID,
+				Channel:      channelName,
+				Version:      1,
+				Status:       &querypb.LeaderViewStatus{Serviceable: true},
+			},
+		}
+		dist.ChannelDistManager.Update(3, roChannel)
+
+		return balancer, dist, replica, seg, roChannel
+	}
+
+	t.Run("RedundantChannelSkipped_FallsBackToSegments", func(t *testing.T) {
+		balancer, dist, replica, seg, _ := newFixture()
+
+		// Simulate a stuck redundant delegator for the same channel on RW node 1.
+		dist.ChannelDistManager.Update(1, &meta.DmChannel{
+			VchannelInfo: &datapb.VchannelInfo{
+				CollectionID: collectionID,
+				ChannelName:  channelName,
+			},
+			Node:    1,
+			Version: 2,
+			View: &meta.LeaderView{
+				ID:           1,
+				CollectionID: collectionID,
+				Channel:      channelName,
+				Version:      2,
+				Status:       &querypb.LeaderViewStatus{Serviceable: false},
+			},
+		})
+
+		assignChannelCalled := false
+		mockCanMove := mockey.Mock((*fakeStoppingTargetMgr).CanSegmentBeMoved).Return(true).Build()
+		defer mockCanMove.UnPatch()
+		mockAssignChannel := mockey.Mock((*fakeStoppingAssignPolicy).AssignChannel).To(
+			func(_ *fakeStoppingAssignPolicy, _ context.Context, _ int64, channels []*meta.DmChannel, _ []int64, _ bool) []assign.ChannelAssignPlan {
+				assignChannelCalled = true
+				return []assign.ChannelAssignPlan{{Channel: channels[0], To: 1}}
+			}).Build()
+		defer mockAssignChannel.UnPatch()
+		mockAssignSegment := mockey.Mock((*fakeStoppingAssignPolicy).AssignSegment).To(
+			func(_ *fakeStoppingAssignPolicy, _ context.Context, _ int64, segments []*meta.Segment, _ []int64, _ bool) []assign.SegmentAssignPlan {
+				return []assign.SegmentAssignPlan{{Segment: segments[0], To: 1}}
+			}).Build()
+		defer mockAssignSegment.UnPatch()
+
+		segmentPlans, channelPlans := balancer.BalanceReplica(context.Background(), replica)
+
+		assert.False(t, assignChannelCalled)
+		assert.Empty(t, channelPlans)
+		assert.Len(t, segmentPlans, 1)
+		assert.Equal(t, seg.GetID(), segmentPlans[0].Segment.GetID())
+		assert.Equal(t, int64(3), segmentPlans[0].From)
+		assert.Equal(t, int64(1), segmentPlans[0].To)
+		assert.Equal(t, replicaID, segmentPlans[0].Replica.GetID())
+	})
+
+	t.Run("UniqueChannelOnRONodeStillPrioritized", func(t *testing.T) {
+		balancer, _, replica, _, roChannel := newFixture()
+
+		assignSegmentCalled := false
+		mockCanMove := mockey.Mock((*fakeStoppingTargetMgr).CanSegmentBeMoved).Return(true).Build()
+		defer mockCanMove.UnPatch()
+		mockAssignChannel := mockey.Mock((*fakeStoppingAssignPolicy).AssignChannel).To(
+			func(_ *fakeStoppingAssignPolicy, _ context.Context, _ int64, channels []*meta.DmChannel, _ []int64, _ bool) []assign.ChannelAssignPlan {
+				return []assign.ChannelAssignPlan{{Channel: channels[0], To: 1}}
+			}).Build()
+		defer mockAssignChannel.UnPatch()
+		mockAssignSegment := mockey.Mock((*fakeStoppingAssignPolicy).AssignSegment).To(
+			func(_ *fakeStoppingAssignPolicy, _ context.Context, _ int64, segments []*meta.Segment, _ []int64, _ bool) []assign.SegmentAssignPlan {
+				assignSegmentCalled = true
+				return []assign.SegmentAssignPlan{{Segment: segments[0], To: 1}}
+			}).Build()
+		defer mockAssignSegment.UnPatch()
+
+		segmentPlans, channelPlans := balancer.BalanceReplica(context.Background(), replica)
+
+		assert.False(t, assignSegmentCalled)
+		assert.Empty(t, segmentPlans)
+		assert.Len(t, channelPlans, 1)
+		assert.Equal(t, roChannel.GetChannelName(), channelPlans[0].Channel.GetChannelName())
+		assert.Equal(t, int64(3), channelPlans[0].From)
+		assert.Equal(t, int64(1), channelPlans[0].To)
+		assert.Equal(t, replicaID, channelPlans[0].Replica.GetID())
+	})
 }
