@@ -6581,3 +6581,26 @@ TEST(LazyManifest, MilvusTableRefreshWithoutSchemaLoadsNewBinding) {
     ASSERT_EQ(values->scalars().long_data().data_size(), 3);
     EXPECT_EQ(values->scalars().long_data().data(1), 2);
 }
+
+#ifdef __linux__
+namespace {
+using ActionCase = void (*)(LoadHandler, bool);
+struct BudgetCase {
+    LoadHandler prepare;
+    ActionCase run;
+};
+
+// The registry drives coverage. Adding a handler without an executable
+// fixture must fail even if every existing estimate test still passes.
+TEST(LoadActionBudget, EveryHandlerHasAnExecutionFixture) {
+    const std::vector<BudgetCase> cases{};
+    for (auto handler : BuiltinLoadHandlers()) {
+        EXPECT_EQ(std::count_if(cases.begin(), cases.end(),
+                                [handler](auto c) {
+                                    return c.prepare == handler && c.run;
+                                }),
+                  1);
+    }
+}
+}  // namespace
+#endif
