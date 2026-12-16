@@ -62,8 +62,9 @@ type SegmentsInfo struct {
 	// now segment could be compacted to multiple segments.
 	// It changes together with the segments, while their write holds the
 	// store (see PublishSegments), and is read under store.ViewCollection.
-	compactionTo *typeutil.ConcurrentMap[UniqueID, []UniqueID]
-	quota        collectionQuotaCache
+	compactionTo     *typeutil.ConcurrentMap[UniqueID, []UniqueID]
+	quota            collectionQuotaCache
+	secondaryIndexes segmentSecondaryIndexes
 }
 
 // SegmentInfo wraps datapb.SegmentInfo and patches some extra info on it
@@ -175,13 +176,15 @@ func (s *SegmentsInfo) watchCollectionQuotaChanges() {
 // empty until each segment happens to be written again.
 func (s *SegmentsInfo) RebuildFromStore() {
 	var compacted []*datapb.SegmentInfo
-	for id, segProto := range s.store.GetAllSegments() {
+	all := s.store.GetAllSegments()
+	for id, segProto := range all {
 		if len(segProto.GetCompactionFrom()) > 0 {
 			compacted = append(compacted, segProto)
 		}
 		s.dcState.Insert(id, newDCSegmentState(segProto))
 	}
 	s.updateCompactionTo(nil, compacted)
+	s.secondaryIndexes.rebuild(all)
 }
 
 // newDCSegmentState seeds the transient state of a segment read back from the
@@ -376,6 +379,7 @@ func (s *SegmentsInfo) DropSegment(segmentID UniqueID) {
 	s.store.ApplySegments(nil, []int64{segmentID}, func() {
 		s.deleteCompactFrom(seg.GetCompactionFrom())
 		s.invalidateQuota(seg, nil)
+		s.secondaryIndexes.update(seg, nil)
 	})
 	s.dcState.Remove(segmentID)
 }
@@ -416,6 +420,7 @@ func (s *SegmentsInfo) PublishSegments(segments []*SegmentInfo) {
 		for i, segment := range protos {
 			s.invalidateQuota(olds[i], segment)
 		}
+		s.secondaryIndexes.updateBatch(olds, protos)
 	})
 	for _, segment := range segments {
 		s.dcState.Insert(segment.GetID(), &dcSegmentState{
@@ -442,6 +447,7 @@ func (s *SegmentsInfo) ModifyProto(segmentID UniqueID, fn func(*datapb.SegmentIn
 			!proto.Equal(seg.GetStats(), cloned.GetStats()) {
 			s.invalidateQuota(seg, cloned)
 		}
+		s.secondaryIndexes.update(seg, cloned)
 	})
 }
 

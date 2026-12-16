@@ -207,20 +207,30 @@ func (s *StorageVersionUpgradePolicySuite) TestTriggerExhaustedBudgetSkipsCollec
 	}).Build()
 	defer collectionsMock.UnPatch()
 
+	secondaryLookups := 0
+	secondaryMock := mockey.Mock((*meta.SegmentsInfo).GetLegacyStorageVersionCollectionIDs).To(func(*meta.SegmentsInfo) []UniqueID {
+		secondaryLookups++
+		return nil
+	}).Build()
+	defer secondaryMock.UnPatch()
+
 	events, err := s.policy.Trigger(context.Background())
 	s.NoError(err)
 	s.Contains(events, TriggerTypeStorageVersionUpgrade)
 	s.Empty(events[TriggerTypeStorageVersionUpgrade])
 	s.Zero(enumerations)
+	s.Zero(secondaryLookups)
 	s.Equal(2, s.policy.currentCount)
 	s.mockAlloc.AssertNotCalled(s.T(), "AllocID", mock.Anything)
 	s.handler.AssertNotCalled(s.T(), "GetCollection", mock.Anything, mock.Anything)
 
-	// The existing rate window still replenishes the budget and resumes scans.
+	// The existing rate window still replenishes the budget and resumes scans
+	// via the legacy-storage-version secondary index without full collection enumeration.
 	s.policy.lastPeriod = time.Now().Add(-2 * time.Hour)
 	_, err = s.policy.Trigger(context.Background())
 	s.NoError(err)
-	s.Equal(1, enumerations)
+	s.Zero(enumerations)
+	s.Equal(1, secondaryLookups)
 	s.Zero(s.policy.currentCount)
 }
 

@@ -97,14 +97,34 @@ func (policy *BumpSchemaVersionPolicy) TriggerRequired(ctx context.Context) (map
 }
 
 func (policy *BumpSchemaVersionPolicy) trigger(ctx context.Context, requiredOnly bool) (map[CompactionTriggerType][]view.CompactionView, error) {
-	collections := policy.meta.CollectionsForPreparation(ctx)
+	collections := policy.meta.GetCollections()
 	events := make(map[CompactionTriggerType][]view.CompactionView)
 
-	for _, collection := range collections {
+	for _, rawColl := range collections {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if collection.Schema == nil {
+		if rawColl == nil {
+			continue
+		}
+		// Without pending schema target overlay, a collection at schema version 0
+		// cannot have any segment with a lagging schema version (< 0).
+		if policy.meta.PreparationSchema == nil && (rawColl.Schema == nil || rawColl.Schema.GetVersion() <= 0) {
+			continue
+		}
+		collection, err := policy.meta.CollectionForPreparation(ctx, rawColl)
+		if err != nil {
+			mlog.Debug(ctx, "collection schema target is not ready for compaction planning", mlog.FieldCollectionID(rawColl.ID), mlog.Err(err))
+			continue
+		}
+		if collection == nil || collection.Schema == nil {
+			continue
+		}
+		// The collection cache publishes replacements. Keep this schema reference
+		// so candidate selection and the task snapshot use the same version.
+		schema := collection.Schema
+		collectionSchemaVersion := schema.GetVersion()
+		if collectionSchemaVersion <= 0 {
 			continue
 		}
 		if collection.IsExternal() {
@@ -119,15 +139,11 @@ func (policy *BumpSchemaVersionPolicy) trigger(ctx context.Context, requiredOnly
 		collectionID := collection.ID
 		if requiredOnly {
 			published := policy.meta.GetCollection(collectionID)
-			if published == nil || collection.Schema.GetVersion() <= published.Schema.GetVersion() ||
-				!resource.SchemaRequiresMaterialization(published.Schema, collection.Schema) {
+			if published == nil || collectionSchemaVersion <= published.Schema.GetVersion() ||
+				!resource.SchemaRequiresMaterialization(published.Schema, schema) {
 				continue
 			}
 		}
-		// The collection cache publishes replacements. Keep this schema reference
-		// so candidate selection and the task snapshot use the same version.
-		schema := collection.Schema
-		collectionSchemaVersion := schema.GetVersion()
 		partSegments := policy.staleFlushedSegments(collectionID, collectionSchemaVersion)
 		if len(partSegments) == 0 {
 			continue
