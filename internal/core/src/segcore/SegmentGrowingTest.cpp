@@ -892,13 +892,18 @@ TEST_P(GrowingManifestLoadTest,
     admission.SetCapacitySlots(1);
     auto lease = folly::coro::blockingWait(
         admission.AcquireAsync({0, 1}, storage::LoadSchedulingPriority::High));
-    auto release_lease = folly::makeGuard([&] { lease.Release(); });
 
     folly::CancellationSource cancel_source;
     milvus::OpContext op_ctx(cancel_source.getToken());
     milvus::tracer::TraceContext trace_ctx;
     auto load = std::async(std::launch::async,
                            [&] { segment->Load(trace_ctx, &op_ctx); });
+    // Declared after load so stack unwinding on any early ASSERT_* failure
+    // cancels and releases the admission slot before ~std::future waits.
+    auto cleanup_load = folly::makeGuard([&] {
+        cancel_source.requestCancellation();
+        lease.Release();
+    });
 
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(10);

@@ -668,13 +668,17 @@ func TestGrowingSegmentLoadCanceled(t *testing.T) {
 	paramtable.Init()
 	initcore.InitExecExpressionFunctionFactory()
 	dir := t.TempDir()
+	require.NoError(t, initcore.InitLocalArrowFileSystem(dir))
 	localDataRootPath := filepath.Join(dir, typeutil.QueryNodeRole)
 	initcore.InitLocalChunkManager(localDataRootPath)
 	require.NoError(t, initcore.InitMmapManager(paramtable.Get(), 1))
 	require.NoError(t, initcore.InitTieredStorage(paramtable.Get()))
 
-	// Prepare a real local StorageV3 manifest so CreateCSegment succeeds and
-	// cancellation is exercised inside SegmentGrowingImpl::Load.
+	// Prepare a real local StorageV3 manifest to exercise Go context
+	// cancellation propagation across cgo.Async -> AsyncSegmentLoad.
+	// Deterministic cancellation inside SegmentGrowingImpl::Load (including
+	// blocking on admission) is covered by the C++ GTests in
+	// SegmentGrowingTest.cpp and SegmentGrowingStorageV2Test.cpp.
 	storageCfg := &indexpb.StorageConfig{StorageType: "local", RootPath: dir}
 	base := filepath.Join(dir, "insert_log/200/1/2002")
 	arrowSchema := arrow.NewSchema([]arrow.Field{
@@ -709,50 +713,27 @@ func TestGrowingSegmentLoadCanceled(t *testing.T) {
 	oldPath := params.LocalStorageCfg.Path.SwapTempValue(dir)
 	defer params.LocalStorageCfg.Path.SwapTempValue(oldPath)
 
-	const collectionID int64 = 200
-	v2Schema := mock_segcore.GenTestCollectionSchema("test-growing-cancel-v2", schemapb.DataType_Int64, true)
-	v2Collection, err := segcore.CreateCCollection(&segcore.CreateCCollectionRequest{
-		CollectionID: collectionID,
-		Schema:       v2Schema,
-		IndexMeta:    mock_segcore.GenTestIndexMeta(collectionID, v2Schema),
-	})
-	require.NoError(t, err)
-	defer v2Collection.Release()
-
+	const collectionID int64 = 201
 	v3Schema := &schemapb.CollectionSchema{Name: "test-growing-cancel-v3", Fields: []*schemapb.FieldSchema{
 		{FieldID: 0, Name: "RowID", DataType: schemapb.DataType_Int64},
 		{FieldID: 1, Name: "Timestamp", DataType: schemapb.DataType_Int64},
 		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
 	}}
 	v3Collection, err := segcore.CreateCCollection(&segcore.CreateCCollectionRequest{
-		CollectionID: collectionID + 1,
+		CollectionID: collectionID,
 		Schema:       v3Schema,
 	})
 	require.NoError(t, err)
 	defer v3Collection.Release()
 
+	const wantRows int64 = 5
 	testCases := []struct {
-		name           string
-		collection     *segcore.CCollection
-		collectionID   int64
-		storageVersion int64
-		numRows        int64
-		binlogPaths    []*datapb.FieldBinlog
-		manifestPath   string
-		loadManifest   *packed.LoadManifest
-		makeCtx        func() (context.Context, context.CancelFunc)
-		wantErr        error
+		name    string
+		makeCtx func() (context.Context, context.CancelFunc)
+		wantErr error
 	}{
 		{
-			name:           "storage_v2_canceled",
-			collection:     v2Collection,
-			collectionID:   collectionID,
-			storageVersion: storage.StorageV2,
-			numRows:        10,
-			binlogPaths: []*datapb.FieldBinlog{{
-				FieldID: 0,
-				Binlogs: []*datapb.Binlog{{EntriesNum: 10, LogPath: "/nonexistent_v2.parquet"}},
-			}},
+			name: "storage_v3_canceled",
 			makeCtx: func() (context.Context, context.CancelFunc) {
 				ctx, cancel := context.WithCancel(t.Context())
 				cancel()
@@ -761,52 +742,28 @@ func TestGrowingSegmentLoadCanceled(t *testing.T) {
 			wantErr: context.Canceled,
 		},
 		{
-			name:           "storage_v2_deadline_exceeded",
-			collection:     v2Collection,
-			collectionID:   collectionID,
-			storageVersion: storage.StorageV2,
-			numRows:        10,
-			binlogPaths: []*datapb.FieldBinlog{{
-				FieldID: 0,
-				Binlogs: []*datapb.Binlog{{EntriesNum: 10, LogPath: "/nonexistent_v2.parquet"}},
-			}},
+			name: "storage_v3_deadline_exceeded",
 			makeCtx: func() (context.Context, context.CancelFunc) {
 				return context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
 			},
 			wantErr: context.DeadlineExceeded,
-		},
-		{
-			name:           "storage_v3_canceled",
-			collection:     v3Collection,
-			collectionID:   collectionID + 1,
-			storageVersion: storage.StorageV3,
-			numRows:        5,
-			manifestPath:   manifestPath,
-			loadManifest:   manifest,
-			makeCtx: func() (context.Context, context.CancelFunc) {
-				ctx, cancel := context.WithCancel(t.Context())
-				cancel()
-				return ctx, cancel
-			},
-			wantErr: context.Canceled,
 		},
 	}
 
 	for i, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			segment, err := segcore.CreateCSegment(&segcore.CreateCSegmentRequest{
-				Collection:   tc.collection,
+				Collection:   v3Collection,
 				SegmentID:    int64(2000 + i),
 				SegmentType:  segcore.SegmentTypeGrowing,
-				LoadManifest: tc.loadManifest,
+				LoadManifest: manifest,
 				LoadInfo: &querypb.SegmentLoadInfo{
-					CollectionID:   tc.collectionID,
+					CollectionID:   collectionID,
 					PartitionID:    1,
 					SegmentID:      int64(2000 + i),
-					NumOfRows:      tc.numRows,
-					StorageVersion: tc.storageVersion,
-					BinlogPaths:    tc.binlogPaths,
-					ManifestPath:   tc.manifestPath,
+					NumOfRows:      wantRows,
+					StorageVersion: storage.StorageV3,
+					ManifestPath:   manifestPath,
 				},
 			})
 			require.NoError(t, err)
@@ -816,6 +773,14 @@ func TestGrowingSegmentLoadCanceled(t *testing.T) {
 			defer cancel()
 
 			err = segment.Load(ctx)
+			if err == nil {
+				// cgo.Async delivers C.future_cancel asynchronously from
+				// activeFutureManager, so the load executor may complete the
+				// tiny local manifest before cancellation arrives (same race
+				// documented in internal/util/cgo/futures_test.go).
+				require.Equal(t, wantRows, segment.RowNum())
+				return
+			}
 			require.ErrorIs(t, err, merr.ErrSegcoreFollyCancel)
 			require.True(t, errors.Is(err, tc.wantErr), "expected %v, got %v", tc.wantErr, err)
 			require.Equal(t, int64(0), segment.RowNum())
