@@ -3423,5 +3423,53 @@ TEST_F(AsyncLoadPipelineTest, PreservesTypedStorageErrors) {
         ErrorCode::StorageTransientError);
 }
 
+TEST_F(AsyncLoadPipelineTest,
+       PreservesRecordedWindowFailureWhenCancelledWhileDraining) {
+    folly::CancellationSource source;
+    OpContext ctx(source.getToken());
+    auto reader = std::make_shared<DeferredWindowReader>();
+    std::vector<CellSpec> cells{
+        {.cid = 0,
+         .file_idx = 0,
+         .local_rg_offset = 0,
+         .rg_count = 1,
+         .memory_size = 1},
+        {.cid = 1,
+         .file_idx = 0,
+         .local_rg_offset = 1,
+         .rg_count = 1,
+         .memory_size = 1},
+    };
+    auto options = Options();
+    options.read_window_bytes = 1;
+
+    auto future = Start(LoadCellsAsync(&ctx,
+                                       kTestSegmentId,
+                                       std::move(cells),
+                                       reader,
+                                       Finalizer(),
+                                       std::move(options)));
+    ASSERT_EQ(reader->promises.size(), 2);
+    EXPECT_FALSE(future.isReady());
+
+    // Record a real storage error on window 0 while window 1 is still in flight.
+    reader->promises[0].setValue(
+        arrow::Status::IOError("window 0 read failed"));
+    executor_.drain();
+    EXPECT_FALSE(future.isReady());
+
+    // Cancel the owner before window 1 finishes draining; the recorded storage
+    // error must take precedence over cancellation.
+    source.requestCancellation();
+    reader->Complete(1);
+
+    try {
+        Get(std::move(future));
+        FAIL() << "expected recorded storage error";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), ErrorCode::StorageError);
+    }
+}
+
 }  // namespace
 }  // namespace milvus::segcore::storagev2translator

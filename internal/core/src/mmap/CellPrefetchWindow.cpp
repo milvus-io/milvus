@@ -53,7 +53,8 @@ CellPrefetchWindow::~CellPrefetchWindow() {
         current_.task->Cancel();
     if (next_.task)
         next_.task->Cancel();
-    // The task destructors join running cache fills before ctx_ can expire.
+    // Detached tasks never reference ctx_; task destructors still join running
+    // cache fills before source_ is destroyed.
 }
 
 CellPrefetchWindow::Batch
@@ -91,7 +92,7 @@ CellPrefetchWindow::Submit(int64_t begin, int64_t previous_cell) {
         // candidate is consumed, skipping the already inspected suffix.
         batch.resume_at = last_candidate < 0 ? batch.end : last_candidate + 1;
     } else if (!cells.empty()) {
-        auto ctx = std::make_shared<ScopedPrefetchOpContext>(ctx_);
+        auto ctx = ScopedPrefetchOpContext::MakeDetached(ctx_);
         // A started cache fill can have waiters from another request.
         ctx->ctx.cancellation_token = {};
         batch.task = std::make_unique<exec::BestEffortPrefetchTask>();

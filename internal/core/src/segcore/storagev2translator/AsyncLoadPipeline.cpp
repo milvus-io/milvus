@@ -359,11 +359,11 @@ ReadCellsAsyncImpl(
     }
 
     co_await scope.joinAsync();
-    CheckCancellationToken(
-        cancellation_token, segment_id, "AsyncLoadPipeline::complete");
     if (const auto failure = window_failure_state->FirstFailure()) {
         std::rethrow_exception(failure);
     }
+    CheckCancellationToken(
+        cancellation_token, segment_id, "AsyncLoadPipeline::complete");
     if (deferred) {
         throw cachinglayer::PrefetchDeferred();
     }

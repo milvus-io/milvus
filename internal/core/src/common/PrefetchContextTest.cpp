@@ -170,5 +170,40 @@ TEST(PrefetchContext, DetachedVectorPublishesLateSubsetAfterRequestExit) {
     EXPECT_EQ(after.late, before.late + 23);
 }
 
+TEST(PrefetchContext, DetachedContextPublishesWithoutReferencingSource) {
+    const auto before = ReadPrefetchBytes();
+    folly::CancellationSource stop;
+    auto source = std::make_unique<OpContext>(stop.getToken());
+    source->speculative = true;
+    source->build_id = 99;
+    source->runtime_load_priority = 2;
+    source->coload_fields = {7, 8};
+    auto pinned = std::make_shared<int>(3);
+    source->pinned_segment_state = pinned;
+    source->pinned_state_owner = pinned.get();
+    const auto expected_seq = source->sequence_id;
+
+    auto detached = ScopedPrefetchOpContext::MakeDetached(source.get());
+    stop.requestCancellation();
+    source.reset();
+
+    ASSERT_NE(detached, nullptr);
+    EXPECT_EQ(detached->get()->sequence_id, expected_seq);
+    EXPECT_EQ(detached->get()->build_id, 99);
+    EXPECT_EQ(detached->get()->runtime_load_priority,
+              std::optional<int32_t>{2});
+    EXPECT_EQ(detached->get()->coload_fields, (std::vector<int64_t>{7, 8}));
+    EXPECT_EQ(detached->get()->pinned_segment_state, pinned);
+    EXPECT_EQ(detached->get()->pinned_state_owner, pinned.get());
+    EXPECT_TRUE(detached->get()->speculative);
+    EXPECT_FALSE(detached->get()->cancellation_token.canBeCancelled());
+
+    detached->get()->storage_usage.scanned_cold_bytes.store(
+        512, std::memory_order_relaxed);
+    detached.reset();
+
+    EXPECT_EQ(ReadPrefetchBytes().total, before.total + 512);
+}
+
 }  // namespace
 }  // namespace milvus

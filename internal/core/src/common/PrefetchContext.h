@@ -17,6 +17,7 @@
 #pragma once
 
 #include <atomic>
+#include <memory>
 #include <optional>
 
 #include <folly/CancellationToken.h>
@@ -48,6 +49,9 @@ TryPrefetch(Fn&& fn) {
 // The request's logical counters change on demand or a successful retained pin.
 class ScopedPrefetchOpContext {
  public:
+    struct DetachedTag {};
+    static constexpr DetachedTag kDetached{};
+
     ScopedPrefetchOpContext(milvus::OpContext* parent,
                             const folly::CancellationToken& prefetch_token = {})
         : ctx(prefetch_token,
@@ -62,14 +66,30 @@ class ScopedPrefetchOpContext {
             } else if (!prefetch_token.canBeCancelled()) {
                 ctx.cancellation_token = parent_->cancellation_token;
             }
-            ctx.build_id = parent_->build_id;
-            ctx.runtime_load_priority = parent_->runtime_load_priority;
-            ctx.coload_fields = parent_->coload_fields;
-            ctx.pinned_segment_state = parent_->pinned_segment_state;
-            ctx.pinned_state_owner = parent_->pinned_state_owner;
-            ctx.trace_context = parent_->trace_context;
-            ctx.trace_span = parent_->trace_span;
+            CopyMetadataFrom(*parent_);
         }
+    }
+
+    // Snapshot metadata from source without retaining a pointer to it, so
+    // background prefetch tasks that may outlive source publish physical cold
+    // bytes directly without dereferencing source after submission.
+    ScopedPrefetchOpContext(DetachedTag,
+                            const milvus::OpContext* source,
+                            const folly::CancellationToken& prefetch_token = {})
+        : ctx(prefetch_token,
+              source ? std::make_optional(source->sequence_id) : std::nullopt),
+          parent_(nullptr) {
+        ctx.speculative = true;
+        if (source != nullptr) {
+            CopyMetadataFrom(*source);
+        }
+    }
+
+    static std::shared_ptr<ScopedPrefetchOpContext>
+    MakeDetached(const milvus::OpContext* source,
+                 const folly::CancellationToken& prefetch_token = {}) {
+        return std::make_shared<ScopedPrefetchOpContext>(
+            kDetached, source, prefetch_token);
     }
 
     ScopedPrefetchOpContext(const ScopedPrefetchOpContext&) = delete;
@@ -125,6 +145,17 @@ class ScopedPrefetchOpContext {
     milvus::OpContext ctx;
 
  private:
+    void
+    CopyMetadataFrom(const milvus::OpContext& source) {
+        ctx.build_id = source.build_id;
+        ctx.runtime_load_priority = source.runtime_load_priority;
+        ctx.coload_fields = source.coload_fields;
+        ctx.pinned_segment_state = source.pinned_segment_state;
+        ctx.pinned_state_owner = source.pinned_state_owner;
+        ctx.trace_context = source.trace_context;
+        ctx.trace_span = source.trace_span;
+    }
+
     void
     PublishColdBytes(int64_t bytes) {
         if (bytes <= 0) {

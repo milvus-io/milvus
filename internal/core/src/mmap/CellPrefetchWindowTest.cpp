@@ -15,6 +15,8 @@
 // limitations under the License.
 #include <chrono>
 #include <future>
+#include <memory>
+#include <optional>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -22,6 +24,7 @@
 
 #include "cachinglayer/CacheSlot.h"
 #include "common/Chunk.h"
+#include "common/PrometheusClient.h"
 #include <folly/executors/ManualExecutor.h>
 #include "mmap/CellPrefetchWindow.h"
 #include "storage/PrefetchThreadPool.h"
@@ -282,6 +285,97 @@ TEST(CellPrefetchWindowTest, TakeJumpsPastQueuedRangeWithoutRepinning) {
     executor.Submit([] {}).get(5s);
     EXPECT_EQ(pins, (std::vector<int64_t>{0}));
     EXPECT_EQ(reads, (std::vector<int64_t>{2}));
+}
+
+double
+ReadPrefetchColdBytes() {
+    for (const auto& family :
+         monitor::getPrometheusClient().GetRegistry().Collect()) {
+        if (family.name == "internal_core_prefetch_cold_bytes_total") {
+            return family.metric.at(0).counter.value;
+        }
+    }
+    return 0;
+}
+
+TEST(CellPrefetchWindowTest, RollingLookaheadSurvivesExpiredOpContext) {
+    const auto before = ReadPrefetchColdBytes();
+    auto pool = std::make_shared<folly::CPUThreadPoolExecutor>(1);
+    PrefetchExecutor executor(pool);
+
+    folly::CancellationSource stop;
+    auto caller_ctx = std::make_unique<OpContext>(stop.getToken());
+    // Mark speculative so a stale parent_ dereference would both UAF and divert
+    // cold bytes away from ObservePrefetchColdBytes().
+    caller_ctx->speculative = true;
+    caller_ctx->build_id = 42;
+    caller_ctx->runtime_load_priority = 1;
+    caller_ctx->coload_fields = {101, 102};
+    auto pinned = std::make_shared<int>(7);
+    caller_ctx->pinned_segment_state = pinned;
+    caller_ctx->pinned_state_owner = pinned.get();
+    const auto expected_seq = caller_ctx->sequence_id;
+
+    std::promise<void> entered, release;
+    auto gate = release.get_future();
+    uint64_t observed_seq = 0;
+    int64_t observed_build_id = 0;
+    std::optional<int32_t> observed_priority;
+    std::vector<int64_t> observed_coload_fields;
+    std::shared_ptr<const void> observed_pinned_state;
+    const void* observed_pinned_owner = nullptr;
+    bool observed_speculative = false;
+    bool observed_cancellable = true;
+
+    detail::CellPrefetchSource source{
+        [](int64_t) { return 1; },
+        [&](OpContext* task_ctx, const auto&) {
+            ASSERT_NE(task_ctx, nullptr);
+            observed_seq = task_ctx->sequence_id;
+            observed_build_id = task_ctx->build_id;
+            observed_priority = task_ctx->runtime_load_priority;
+            observed_coload_fields = task_ctx->coload_fields;
+            observed_pinned_state = task_ctx->pinned_segment_state;
+            observed_pinned_owner = task_ctx->pinned_state_owner;
+            observed_speculative = task_ctx->speculative;
+            observed_cancellable =
+                task_ctx->cancellation_token.canBeCancelled();
+            entered.set_value();
+            gate.wait();
+            task_ctx->storage_usage.scanned_cold_bytes.fetch_add(
+                4096, std::memory_order_relaxed);
+        },
+        [](OpContext*, int64_t, bool*) { return PinWrapper<Chunk*>{}; }};
+
+    std::optional<detail::CellPrefetchWindow> window;
+    window.emplace(
+        std::move(source),
+        caller_ctx.get(),
+        executor,
+        8,
+        [](int64_t id) { return id; },
+        1);
+    window->Prime(0);
+    ASSERT_EQ(entered.get_future().wait_for(5s), std::future_status::ready);
+
+    // Destroy the caller's OpContext while the lookahead task is still running.
+    stop.requestCancellation();
+    caller_ctx.reset();
+
+    release.set_value();
+    // Window destructor joins the task so ScopedPrefetchOpContext destroys and
+    // publishes physical cold bytes before assertions run.
+    window.reset();
+
+    EXPECT_EQ(observed_seq, expected_seq);
+    EXPECT_EQ(observed_build_id, 42);
+    EXPECT_EQ(observed_priority, std::optional<int32_t>{1});
+    EXPECT_EQ(observed_coload_fields, (std::vector<int64_t>{101, 102}));
+    EXPECT_EQ(observed_pinned_state, pinned);
+    EXPECT_EQ(observed_pinned_owner, pinned.get());
+    EXPECT_TRUE(observed_speculative);
+    EXPECT_FALSE(observed_cancellable);
+    EXPECT_EQ(ReadPrefetchColdBytes(), before + 4096);
 }
 
 struct TestCell {

@@ -53,9 +53,10 @@ if(NOT common_source_dir)
     set(common_source_dir "${milvus-common-upstream_SOURCE_DIR}")
 endif()
 
-if(TARGET milvus-common OR NOT EXISTS "${common_source_dir}/CMakeLists.txt")
-    message(FATAL_ERROR "milvus-common requires patchable sources. Set "
-            "FETCHCONTENT_SOURCE_DIR_MILVUS-COMMON to a checkout of ${MILVUS-COMMON-VERSION}.")
+if(TARGET milvus-common OR TARGET milvus-common::milvus-common OR NOT EXISTS "${common_source_dir}/CMakeLists.txt")
+    message(FATAL_ERROR "milvus-common requires patchable sources and cannot mix with a pre-existing "
+            "milvus-common target. Set FETCHCONTENT_SOURCE_DIR_MILVUS-COMMON to a checkout of "
+            "${MILVUS-COMMON-VERSION} and remove any external milvus-common package.")
 endif()
 
 set(common_patched_dir "${CMAKE_CURRENT_BINARY_DIR}/milvus-common-patched")
@@ -94,15 +95,23 @@ set(MILVUS_COMMON_INCLUDE_DIR "${common_patched_dir}/include" CACHE INTERNAL "Pa
 # linkage, matching what the Conan config exposed via transitive_headers.
 target_include_directories(milvus-common INTERFACE ${MILVUS_COMMON_INCLUDE_DIR})
 
-# Route Knowhere's find_package(milvus-common) and milvus-common::milvus-common
-# lookups to the source-built target. This only takes effect when no real
-# milvus-common config (Conan CMakeDeps or a user-provided one) is already
-# visible: a project-level milvus-common_DIR must not be silently clobbered,
-# so we only write the cache entry when it is not already defined.
-set( MILVUS_COMMON_COMPAT_DIR ${CMAKE_CURRENT_BINARY_DIR}/milvus-common-compat )
-configure_file( milvus-commonConfig.cmake.in
-                "${MILVUS_COMMON_COMPAT_DIR}/milvus-commonConfig.cmake" @ONLY )
-if( NOT DEFINED CACHE{milvus-common_DIR} )
-    set( milvus-common_DIR "${MILVUS_COMMON_COMPAT_DIR}" CACHE PATH
-         "Compat config for the source-built milvus-common" )
+# Route Knowhere/milvus-storage find_package(milvus-common) and
+# milvus-common::milvus-common lookups to the patched source-built target.
+# Because this build patches OpContext and cache ABI, a pre-existing
+# milvus-common_DIR pointing at any other package would cause ABI corruption.
+set(MILVUS_COMMON_COMPAT_DIR "${CMAKE_CURRENT_BINARY_DIR}/milvus-common-compat"
+    CACHE INTERNAL "Compat config directory for the patched source-built milvus-common")
+configure_file(milvus-commonConfig.cmake.in
+               "${MILVUS_COMMON_COMPAT_DIR}/milvus-commonConfig.cmake" @ONLY)
+get_filename_component(_milvus_common_compat_real "${MILVUS_COMMON_COMPAT_DIR}" REALPATH)
+if(milvus-common_DIR)
+    get_filename_component(_milvus_common_dir_real "${milvus-common_DIR}" REALPATH)
+    if(NOT _milvus_common_dir_real STREQUAL "${_milvus_common_compat_real}")
+        message(FATAL_ERROR
+                "Conflicting milvus-common_DIR (${milvus-common_DIR}): this build patches "
+                "milvus-common from source (${MILVUS_COMMON_INCLUDE_DIR}) and cannot mix with "
+                "an external package. Unset milvus-common_DIR or point it to ${MILVUS_COMMON_COMPAT_DIR}.")
+    endif()
 endif()
+set(milvus-common_DIR "${MILVUS_COMMON_COMPAT_DIR}" CACHE PATH
+    "Compat config for the source-built milvus-common" FORCE)
