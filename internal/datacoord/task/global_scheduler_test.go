@@ -1553,3 +1553,221 @@ func TestGlobalScheduler_CheckPollInterval(t *testing.T) {
 	assert.False(t, scheduler.nextChecks.Contain(1))
 	assert.Zero(t, scheduler.tasks.Len())
 }
+
+type publicationTestTask struct {
+	*MockTask
+	state   taskcommon.State
+	queries int
+	publish func()
+}
+
+func (p *publicationTestTask) QueryTaskForPublication(session.Cluster) func() {
+	p.queries++
+	return p.publish
+}
+
+func newPublicationTestTask(t *testing.T, id int64) *publicationTestTask {
+	t.Helper()
+	p := &publicationTestTask{MockTask: NewMockTask(t), state: taskcommon.InProgress}
+	p.EXPECT().GetTaskID().Return(id)
+	p.EXPECT().GetTaskType().Return(taskcommon.Index)
+	p.EXPECT().GetTaskState().RunAndReturn(func() taskcommon.State { return p.state })
+	p.EXPECT().SetTaskTime(mock.Anything, mock.Anything).Return()
+	return p
+}
+
+func awaitSchedulerSignal(t *testing.T, done <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("scheduler did not make progress")
+	}
+}
+
+func checkPublicationRound(t *testing.T, check func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		check()
+	}()
+	awaitSchedulerSignal(t, done)
+}
+
+func TestGlobalScheduler_BlockedPublication(t *testing.T) {
+	for _, slots := range []int{1, 2} {
+		t.Run(fmt.Sprintf("slots=%d", slots), func(t *testing.T) {
+			s := NewGlobalTaskScheduler(t.Context(), session.NewMockCluster(t)).(*globalTaskScheduler)
+			s.checkPool.Release()
+			s.checkPool = conc.NewPool[struct{}](1)
+			defer s.checkPool.Release()
+			s.publishSlots = make(chan struct{}, slots)
+			defer s.Stop()
+			entered := make(chan struct{})
+			blocked, release := context.WithCancel(t.Context())
+			defer release()
+
+			first := newPublicationTestTask(t, 1)
+			first.publish = func() {
+				close(entered)
+				<-blocked.Done()
+				first.state = taskcommon.Finished
+			}
+			first.EXPECT().DropTaskOnWorker(s.cluster).Return().Once()
+			s.Enqueue(first)
+			checkPublicationRound(t, s.check)
+			awaitSchedulerSignal(t, entered)
+
+			compaction := NewMockTask(t)
+			compaction.EXPECT().GetTaskID().Return(3)
+			compaction.EXPECT().GetTaskType().Return(taskcommon.Compaction)
+			compaction.EXPECT().GetTaskState().Return(taskcommon.InProgress)
+			compaction.EXPECT().SetTaskTime(mock.Anything, mock.Anything).Return()
+			compaction.EXPECT().QueryTaskOnWorker(s.cluster).Return().Once()
+			s.Enqueue(compaction)
+			var second *publicationTestTask
+			if slots == 1 {
+				second = newPublicationTestTask(t, 2)
+				s.Enqueue(second)
+			}
+			// With room left the same ID must not wait behind its publication.
+			// Without room even a different index must defer polling.
+			checkPublicationRound(t, s.check)
+			require.Equal(t, 1, first.queries)
+			if second != nil {
+				require.Zero(t, second.queries)
+			}
+			require.True(t, s.nextChecks.Contain(3))
+			require.Len(t, s.publishSlots, 1)
+			first.AssertNotCalled(t, "DropTaskOnWorker", mock.Anything)
+
+			release()
+			s.publishWG.Wait()
+			require.False(t, s.tasks.Contain(1))
+			require.Empty(t, s.publishSlots)
+			if slots == 1 {
+				s.RemoveTask(3)
+				checkPublicationRound(t, s.check)
+				require.Equal(t, 1, second.queries)
+				require.True(t, s.nextChecks.Contain(2))
+			}
+		})
+	}
+}
+
+func TestGlobalScheduler_PublicationFairness(t *testing.T) {
+	s := NewGlobalTaskScheduler(t.Context(), session.NewMockCluster(t)).(*globalTaskScheduler)
+	defer s.Stop()
+	s.publishSlots = make(chan struct{}, 1)
+	s.queryPollInterval = 0 // even a failed publication is due again next round
+	var snapshot []Task
+	var builds []*publicationTestTask
+	for id := int64(1); id <= 4; id++ {
+		p := newPublicationTestTask(t, id)
+		// The first two builds repeatedly fail to persist. Only the third
+		// publishes successfully. The fourth retires during the poll.
+		p.publish = func() {}
+		if id == 3 {
+			p.publish = func() { p.state = taskcommon.Finished }
+			p.EXPECT().DropTaskOnWorker(s.cluster).Return().Once()
+		}
+		s.Enqueue(p)
+		if id == 4 {
+			p.publish = nil
+			p.state = taskcommon.None
+		}
+		registered, _ := s.runningTasks.Get(id)
+		snapshot = append(snapshot, registered)
+		builds = append(builds, p)
+	}
+	for _, build := range builds {
+		// Hold the sole slot until the scheduler has chosen its resume point.
+		func() {
+			blocked, release := context.WithCancel(t.Context())
+			defer release()
+			if publish := build.publish; publish != nil {
+				build.publish = func() {
+					<-blocked.Done()
+					publish()
+				}
+			}
+			checkPublicationRound(t, func() { s.checkTasks(snapshot) })
+		}()
+		s.publishWG.Wait()
+		require.Equal(t, 1, build.queries)
+	}
+	require.True(t, s.runningTasks.Contain(1))
+	require.True(t, s.runningTasks.Contain(2))
+	require.False(t, s.tasks.Contain(3))
+	require.False(t, s.tasks.Contain(4))
+}
+
+func TestGlobalScheduler_PublicationLifecycle(t *testing.T) {
+	for _, action := range []string{"abort", "remove", "finalize", "stop"} {
+		t.Run(action, func(t *testing.T) {
+			s := NewGlobalTaskScheduler(t.Context(), session.NewMockCluster(t)).(*globalTaskScheduler)
+			defer s.Stop()
+			entered, finished := make(chan struct{}), make(chan struct{})
+			blocked, release := context.WithCancel(t.Context())
+			defer release()
+			p := newPublicationTestTask(t, 1)
+			p.publish = func() {
+				close(entered)
+				<-blocked.Done()
+				close(finished) // failed publication leaves the task running
+			}
+			s.Enqueue(p)
+			old, _ := s.runningTasks.Get(1)
+			checkPublicationRound(t, s.check)
+			awaitSchedulerSignal(t, entered)
+			if s.mu.TryLock(1) {
+				s.mu.Unlock(1)
+				t.Fatal("removal must serialize with publication")
+			}
+			if action == "abort" {
+				p.EXPECT().DropTaskOnWorker(s.cluster).Return().Once()
+			}
+			started, done := make(chan struct{}), make(chan struct{})
+			go func() {
+				close(started)
+				switch action {
+				case "abort":
+					s.AbortAndRemoveTask(1)
+				case "remove":
+					s.RemoveTask(1)
+				case "finalize":
+					s.Finalize(1, func() { assert.False(t, s.tasks.Contain(1)) })
+				case "stop":
+					s.Stop()
+				}
+				select {
+				case <-finished:
+				default:
+					t.Error("lifecycle operation returned before publication")
+				}
+				close(done)
+			}()
+			awaitSchedulerSignal(t, started)
+			if action == "stop" {
+				awaitSchedulerSignal(t, s.ctx.Done())
+			}
+			release()
+			awaitSchedulerSignal(t, done)
+			s.publishWG.Wait()
+			require.Empty(t, s.publishSlots)
+			if action == "stop" {
+				require.True(t, s.runningTasks.Contain(1))
+				require.True(t, s.nextChecks.Contain(1))
+				return
+			}
+			require.False(t, s.nextChecks.Contain(1))
+			// The same object under a fresh registration cannot authorize an
+			// earlier snapshot, even after the old publisher has released its lock.
+			s.Enqueue(p)
+			s.checkTasks([]Task{old})
+			require.Equal(t, 1, p.queries)
+			require.True(t, s.runningTasks.Contain(1))
+		})
+	}
+}

@@ -1022,6 +1022,31 @@ func (s *indexTaskSuite) newInProgressTaskWithMeta(catalog *catalogmocks.DataCoo
 	return it, mt
 }
 
+func (s *indexTaskSuite) TestPublishFailedWorkerResultAfterRecovery() {
+	catalog := catalogmocks.NewDataCoordCatalog(s.T())
+	build, _ := s.newInProgressTaskWithMeta(catalog)
+	build.SetState(taskcommon.Retry, "")
+	cluster := session.NewMockCluster(s.T())
+	cluster.EXPECT().QueryIndex(build.NodeID, mock.Anything).Return(&workerpb.IndexJobResults{
+		Results: []*workerpb.IndexTaskInfo{{
+			BuildID: s.taskID, State: commonpb.IndexState_Failed, FailReason: "build failed",
+		}},
+	}, nil).Twice()
+	catalog.EXPECT().AlterSegmentIndexes(mock.Anything, mock.Anything).Return(merr.ErrServiceUnavailable).Once()
+	catalog.EXPECT().AlterSegmentIndexes(mock.Anything, mock.Anything).Return(nil).Once()
+
+	publish := build.QueryTaskForPublication(cluster)
+	s.Require().NotNil(publish)
+	catalog.AssertNotCalled(s.T(), "AlterSegmentIndexes", mock.Anything, mock.Anything)
+	publish()
+	s.Equal(taskcommon.InProgress, build.GetTaskState())
+	publish = build.QueryTaskForPublication(cluster)
+	s.Require().NotNil(publish)
+	publish()
+	s.Equal(taskcommon.Failed, build.GetTaskState())
+	s.Equal("build failed", build.FailReason)
+}
+
 func (s *indexTaskSuite) TestQueryTaskOnWorkerAbortsWhenTargetDropped() {
 	assertMetaState := func(im *IndexMeta, state commonpb.IndexState) *model.SegmentIndex {
 		job, ok := im.GetIndexJob(s.taskID)
