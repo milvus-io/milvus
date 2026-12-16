@@ -361,9 +361,10 @@ func (sd *shardDelegator) modifyQueryRequest(req *querypb.QueryRequest, scope qu
 
 // workerReadContext retries one transient RPC error on a pinned worker, but
 // returns immediately on a failed connection so Proxy can try another replica,
-// and on a worker that refuses the request as overloaded.
+// and on a worker that refuses the request as overloaded. It also forwards any
+// single-replica queue-wait marker onto outgoing gRPC metadata.
 func workerReadContext(ctx context.Context) context.Context {
-	return grpcclient.WithFailFastOnOverload(grpcclient.WithFailFastOnConnectionError(retry.WithMaxAttemptsContext(ctx, 2)))
+	return contextutil.PropagateSingleReplica(grpcclient.WithFailFastOnOverload(grpcclient.WithFailFastOnConnectionError(retry.WithMaxAttemptsContext(ctx, 2))))
 }
 
 // Search preforms search operation on shard.

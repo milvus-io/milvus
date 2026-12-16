@@ -33,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v2/log"
 	"github.com/milvus-io/milvus/pkg/v2/metrics"
 	"github.com/milvus-io/milvus/pkg/v2/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v2/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v2/util/merr"
 	"github.com/milvus-io/milvus/pkg/v2/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v2/util/retry"
@@ -342,6 +343,30 @@ func isCandidateAvailable(balancer LBBalancer, lw *LatencyWeightedBalancer, node
 	return true
 }
 
+// isSingleLiveReplica reports whether the channel's leader list has at most one
+// live candidate before applying per-request exclusions. Multi-replica channels
+// stay false even on the final retry attempt so overloaded replicas keep fast
+// shedding and do not attract traffic away from healthy peers.
+func isSingleLiveReplica(leaders []NodeInfo, balancer LBBalancer, lw *LatencyWeightedBalancer) bool {
+	serviceable := false
+	for _, node := range leaders {
+		if node.Serviceable {
+			serviceable = true
+			break
+		}
+	}
+	live := 0
+	for _, node := range leaders {
+		if (!serviceable || node.Serviceable) && isCandidateAvailable(balancer, lw, node.NodeID) {
+			live++
+			if live > 1 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // hasAlternativeLeader reports whether at least one non-primary, non-excluded
 // leader is selectable as a hedge target under balancer's availability and
 // serviceability preference rules.
@@ -468,9 +493,10 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 		}
 		attemptStart := time.Now()
 		multiReplica := len(shardLeaders) > 1
+		execCtx := contextutil.WithSingleReplica(ctx, isSingleLiveReplica(shardLeaders, balancer, lw))
 		if workload.Hedgeable && !extraUsed && hasAlternativeLeader(shardLeaders, targetNode.NodeID, &excludeNodes, balancer, lw, workload.PreferredNodeID) {
 			if delay, ok := lb.hedging.HedgeDelay(statsKey(workload)); ok {
-				shouldRetry, hedged, err := lb.executeHedged(ctx, workload, balancer, lw, targetNode, selectedByBalancer, attemptStart, delay, &excludeNodes)
+				shouldRetry, hedged, err := lb.executeHedged(execCtx, workload, balancer, lw, targetNode, selectedByBalancer, attemptStart, delay, &excludeNodes)
 				if hedged {
 					extraUsed = true
 				}
@@ -516,7 +542,7 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 			return true, lastErr
 		}
 
-		err = workload.Exec(ctx, targetNode.NodeID, client, workload.Channel)
+		err = workload.Exec(execCtx, targetNode.NodeID, client, workload.Channel)
 		observe(err)
 		if err != nil {
 			log.Warn("search/query channel failed",

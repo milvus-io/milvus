@@ -7,6 +7,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/metadata"
 
 	"github.com/milvus-io/milvus/pkg/v2/metrics"
 	"github.com/milvus-io/milvus/pkg/v2/util/conc"
@@ -633,4 +634,122 @@ func TestQueueWaitSustainWindowConfig(t *testing.T) {
 	assert.Zero(t, queueWaitSustainWindow())
 	s.waitWindow.record(at, 10*time.Millisecond)
 	require.ErrorIs(t, addAt(s, taskWithTimeout(t, at, 1213*time.Millisecond), at), merr.ErrServiceTooManyRequests)
+}
+
+func singleReplicaTaskWithTimeout(t *testing.T, now time.Time, timeout time.Duration) Task {
+	ctx := contextutil.WithSingleReplica(context.Background(), true)
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, now.Add(timeout))
+		t.Cleanup(cancel)
+	}
+	return newMockTask(mockTaskConfig{ctx: ctx, executeCost: time.Millisecond})
+}
+
+func TestSingleReplicaMaxQueueWait(t *testing.T) {
+	setQueueWait(t, "0.15", "1s")
+	cfg := &paramtable.Get().QueryNodeCfg
+	t.Cleanup(func() { paramtable.Get().Reset(cfg.SingleReplicaMaxQueueWaitRatio.Key) })
+	now := time.Now()
+
+	// Default singleReplicaMaxQueueWaitRatio=0.25, no deadline (default 60s): 15s.
+	assert.Equal(t, 15*time.Second, maxQueueWait(singleReplicaTaskWithTimeout(t, now, 0), now))
+	// Short deadline: 2s * 0.25 = 500ms (admitted backstop = 4x = 2s, never stricter than multi-replica 1.2s).
+	assert.Equal(t, 500*time.Millisecond, maxQueueWait(singleReplicaTaskWithTimeout(t, now, 2*time.Second), now))
+	// Medium deadline: 30s * 0.25 = 7.5s.
+	assert.Equal(t, 7500*time.Millisecond, maxQueueWait(singleReplicaTaskWithTimeout(t, now, 30*time.Second), now))
+	// Large deadline: capped at 15s.
+	assert.Equal(t, 15*time.Second, maxQueueWait(singleReplicaTaskWithTimeout(t, now, 10*time.Minute), now))
+	// Past deadline still keeps a positive limit (zero would disable shedding).
+	assert.Equal(t, time.Nanosecond, maxQueueWait(singleReplicaTaskWithTimeout(t, now, time.Second), now.Add(2*time.Second)))
+
+	// Incoming gRPC metadata triggers the same single-replica calculation.
+	mdCtx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("milvus-single-replica", "1"))
+	assert.Equal(t, 15*time.Second, maxQueueWait(newMockTask(mockTaskConfig{ctx: mdCtx}), now))
+
+	// Explicit false overrides spoofed incoming metadata and keeps multi-replica 1s cap.
+	multiCtx := contextutil.WithSingleReplica(mdCtx, false)
+	assert.Equal(t, time.Second, maxQueueWait(newMockTask(mockTaskConfig{ctx: multiCtx}), now))
+
+	// Runtime update of singleReplicaMaxQueueWaitRatio takes effect immediately.
+	paramtable.Get().Save(cfg.SingleReplicaMaxQueueWaitRatio.Key, "0.1")
+	assert.Equal(t, 6*time.Second, maxQueueWait(singleReplicaTaskWithTimeout(t, now, 0), now))
+	assert.Equal(t, 3*time.Second, maxQueueWait(singleReplicaTaskWithTimeout(t, now, 30*time.Second), now))
+	// Setting singleReplicaMaxQueueWaitRatio=0 disables only single-replica shedding.
+	paramtable.Get().Save(cfg.SingleReplicaMaxQueueWaitRatio.Key, "0")
+	assert.Zero(t, maxQueueWait(singleReplicaTaskWithTimeout(t, now, 30*time.Second), now))
+	assert.Equal(t, time.Second, maxQueueWait(taskWithTimeout(t, now, 30*time.Second), now))
+	paramtable.Get().Reset(cfg.SingleReplicaMaxQueueWaitRatio.Key)
+
+	// DeleteQuery and ReQuery exemptions still apply on single-replica.
+	for _, label := range []string{metrics.DeleteQueryLabel, metrics.ReQueryLabel} {
+		exemptCtx := contextutil.WithQueryLabel(contextutil.WithSingleReplica(context.Background(), true), label)
+		assert.Zero(t, maxQueueWait(newMockTask(mockTaskConfig{ctx: exemptCtx}), now))
+	}
+
+	// Global kill switch maxQueueWaitRatio=0 disables single-replica shedding too.
+	setQueueWait(t, "0", "1s")
+	assert.Zero(t, maxQueueWait(singleReplicaTaskWithTimeout(t, now, 30*time.Second), now))
+}
+
+func TestSingleReplicaSchedulerAdmissionAndBackstop(t *testing.T) {
+	setQueueWait(t, "0.15", "1s")
+	cfg := &paramtable.Get().QueryNodeCfg
+	now := time.Now()
+	s := newScheduler(newFIFOPolicy()).(*scheduler)
+	defer s.Stop()
+
+	// Seed a head task that has waited 5.4s (past multi-replica 500ms cutoff,
+	// within single-replica no-deadline 7.5s cutoff).
+	s.head = newQueuedTask(singleReplicaTaskWithTimeout(t, now.Add(-5400*time.Millisecond), 0), now.Add(-5400*time.Millisecond))
+
+	// Multi-replica request without deadline is refused (>500ms) without claiming queue is full.
+	multiRefused := addAt(s, taskWithTimeout(t, now, 0), now)
+	require.ErrorIs(t, multiRefused, merr.ErrServiceTooManyRequests)
+	assert.Contains(t, multiRefused.Error(), cfg.MaxQueueWaitRatio.Key)
+	assert.Contains(t, multiRefused.Error(), cfg.MaxQueueWait.Key)
+	assert.NotContains(t, multiRefused.Error(), "queue is full")
+
+	// Single-replica request without deadline is admitted (5.4s <= 7.5s).
+	require.NoError(t, addAt(s, singleReplicaTaskWithTimeout(t, now, 0), now))
+	// Single-replica request with 2s deadline (cutoff 250ms) is refused and points to single-replica config.
+	shortRefused := addAt(s, singleReplicaTaskWithTimeout(t, now, 2*time.Second), now)
+	require.ErrorIs(t, shortRefused, merr.ErrServiceTooManyRequests)
+	assert.Contains(t, shortRefused.Error(), cfg.SingleReplicaMaxQueueWaitRatio.Key)
+	assert.NotContains(t, shortRefused.Error(), cfg.MaxQueueWait.Key)
+	assert.NotContains(t, shortRefused.Error(), "queue is full")
+
+	// Once head has waited 8s (>7.5s), single-replica without deadline is also refused.
+	s.head = newQueuedTask(singleReplicaTaskWithTimeout(t, now.Add(-8*time.Second), 0), now.Add(-8*time.Second))
+	singleRefused := addAt(s, singleReplicaTaskWithTimeout(t, now, 0), now)
+	require.ErrorIs(t, singleRefused, merr.ErrServiceTooManyRequests)
+	assert.Contains(t, singleRefused.Error(), "single-replica queue wait limit")
+	assert.Contains(t, singleRefused.Error(), cfg.SingleReplicaMaxQueueWaitRatio.Key)
+	assert.NotContains(t, singleRefused.Error(), "queue is full")
+
+	// Admitted backstop uses the same 4x admittedWaitFactor (no deadline: 4 * 15s = 60s).
+	admitted := newQueuedTask(singleReplicaTaskWithTimeout(t, now, 0), now)
+	assert.False(t, admitted.overloaded(now.Add(59*time.Second)))
+	assert.True(t, admitted.overloaded(now.Add(61*time.Second)))
+
+	// Verify dequeue drop after 4x maxWait reports single-replica config without "queue is full".
+	s2 := newScheduler(newFIFOPolicy()).(*scheduler)
+	defer s2.Stop()
+	dropped := singleReplicaTaskWithTimeout(t, now, 0)
+	require.NoError(t, addAt(s2, dropped, now))
+	next, _, _ := s2.setupExecListener(nil, now.Add(61*time.Second), s2.policy, &s2.regularCounter, &s2.head, s2.execChan)
+	assert.False(t, next.valid())
+	dropErr := dropped.Wait()
+	require.ErrorIs(t, dropErr, merr.ErrServiceTooManyRequests)
+	assert.Contains(t, dropErr.Error(), cfg.SingleReplicaMaxQueueWaitRatio.Key)
+	assert.NotContains(t, dropErr.Error(), cfg.MaxQueueWait.Key)
+	assert.NotContains(t, dropErr.Error(), "queue is full")
+
+	// Merged QueueBudget.ExpiryError uses the same 4x limit and single-replica error format.
+	budget := QueueBudget{EnqueueTime: now, MaxWait: 15 * time.Second}
+	assert.NoError(t, budget.ExpiryError(dropped.Context(), now.Add(59*time.Second)))
+	expiryErr := budget.ExpiryError(dropped.Context(), now.Add(61*time.Second))
+	require.ErrorIs(t, expiryErr, merr.ErrServiceTooManyRequests)
+	assert.Contains(t, expiryErr.Error(), cfg.SingleReplicaMaxQueueWaitRatio.Key)
+	assert.NotContains(t, expiryErr.Error(), "queue is full")
 }

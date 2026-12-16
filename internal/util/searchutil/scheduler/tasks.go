@@ -118,11 +118,27 @@ func newQueuedTask(task Task, enqueueTime time.Time) *queuedTask {
 	return queued
 }
 
-// maxQueueWait returns how long task may wait in the queue: maxQueueWaitRatio
-// of the time it has left when it is queued, at most maxQueueWait. A task
-// without a deadline gets maxQueueWait. Zero means no limit, which is the case
-// for tasks labeled DeleteQueryLabel or ReQueryLabel and when maxQueueWaitRatio
-// is not positive.
+const (
+	// Single-live-replica requests have no alternative replica to fail over to,
+	// so they use singleReplicaMaxQueueWaitRatio of their remaining timeout
+	// (defaulting to 60s when no deadline is set), capped at 15s, while keeping
+	// the same admittedWaitFactor backstop (up to 60s, or the deadline if earlier).
+	defaultSingleReplicaQueueWaitTimeout = time.Minute
+	maxSingleReplicaQueueWait            = 15 * time.Second
+)
+
+// maxQueueWait returns how long task may wait in the queue.
+//
+// Multi-replica tasks may wait maxQueueWaitRatio of their remaining time, at
+// most maxQueueWait (or maxQueueWait without a deadline).
+//
+// Single-live-replica tasks (marked by Proxy via contextutil.WithSingleReplica)
+// may wait singleReplicaMaxQueueWaitRatio of their remaining time (or 60s
+// without a deadline), capped at 15s.
+//
+// Zero means no limit, which is the case for tasks labeled DeleteQueryLabel or
+// ReQueryLabel, when maxQueueWaitRatio is not positive, or (for single-replica
+// tasks) when singleReplicaMaxQueueWaitRatio is not positive.
 func maxQueueWait(task Task, now time.Time) time.Duration {
 	// Delete-by-expression publishes writes while receiving QueryStream results.
 	// Another worker may already have produced deletes before this task is
@@ -130,7 +146,8 @@ func maxQueueWait(task Task, now time.Time) time.Duration {
 	// Stage-2 ReQuery retrieves output fields for searches that already passed
 	// Stage-1 admission and consumed vector search compute; its volume is
 	// bounded by admitted searches, so shedding it wastes completed work.
-	switch contextutil.GetQueryLabel(task.Context()) {
+	ctx := task.Context()
+	switch contextutil.GetQueryLabel(ctx) {
 	case metrics.DeleteQueryLabel, metrics.ReQueryLabel:
 		return 0
 	}
@@ -139,8 +156,23 @@ func maxQueueWait(task Task, now time.Time) time.Duration {
 	if ratio <= 0 {
 		return 0
 	}
+	if contextutil.IsSingleReplica(ctx) {
+		singleRatio := cfg.SingleReplicaMaxQueueWaitRatio.GetAsFloat()
+		if singleRatio <= 0 {
+			return 0
+		}
+		effectiveTimeout := defaultSingleReplicaQueueWaitTimeout
+		if deadline, ok := ctx.Deadline(); ok {
+			effectiveTimeout = deadline.Sub(now)
+		}
+		byDeadline := float64(effectiveTimeout) * singleRatio
+		if byDeadline >= float64(maxSingleReplicaQueueWait) {
+			return maxSingleReplicaQueueWait
+		}
+		return max(time.Duration(byDeadline), time.Nanosecond)
+	}
 	limit := cfg.MaxQueueWait.GetAsDurationByParse()
-	if deadline, ok := task.Context().Deadline(); ok {
+	if deadline, ok := ctx.Deadline(); ok {
 		// A task about to expire still gets a positive limit: zero would mean
 		// no limit. One that has expired is not queued, see
 		// handleAddTaskRequest.
