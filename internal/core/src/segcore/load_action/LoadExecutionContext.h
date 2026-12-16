@@ -46,5 +46,7 @@ struct LoadExecutionContext {
     InstallTextLobPaths();
     void
     InstallColumnGroups();
+    void
+    InstallExternalColumns();
 };
 }  // namespace milvus::segcore

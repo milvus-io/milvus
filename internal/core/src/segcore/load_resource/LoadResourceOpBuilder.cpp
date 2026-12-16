@@ -125,9 +125,6 @@ BuildPreparedResourcePlan(const SegmentLoadInfo& target,
 
     LoadEstimateContext ctx{target, diff, plan, supplied, retained,
                             planned_raw_heap, interim};
-    if (diff.load_external_manifest || !retained.empty()) {
-        ctx.ResolveInputs();
-    }
     for (const auto& action : actions) {
         action->Estimate(ctx);
     }

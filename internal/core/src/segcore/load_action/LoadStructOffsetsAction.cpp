@@ -48,6 +48,9 @@ class LoadStructOffsetsAction final : public ILoadAction {
 
     void
     Estimate(LoadEstimateContext& ctx) const override {
+        if (!ctx.retained.empty()) {
+            ctx.ResolveInputs();
+        }
         for (const auto& [name, build] : ctx.diff.struct_offsets_to_build) {
             if (build.retained_vortex) {
                 ctx.plan.ops.emplace_back(

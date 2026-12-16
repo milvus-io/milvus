@@ -9910,18 +9910,6 @@ ChunkedSegmentSealedImpl::StageLoadDiff(
                          committer);
     }
 
-    milvus::monitor::SegmentLoadTiming::SwitchTo(
-        timing, milvus::monitor::SegmentLoadPhase::ColumnGroups);
-    CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::ApplyLoadDiff()");
-    if (diff.load_external_manifest) {
-        LoadColumnGroups(segment_load_info,
-                         schema_snapshot,
-                         op_ctx,
-                         /*is_replace=*/diff.manifest_updated,
-                         committer,
-                         diff);
-    }
-
     // Migrated batches run here in registration order. Expand this range
     // as adjacent phases move out of StageLoadDiff.
     LoadExecutionContext ctx{*this, op_ctx, segment_load_info, diff,

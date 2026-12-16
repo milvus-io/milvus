@@ -44,6 +44,9 @@ class LoadLocalTextIndexesAction final : public ILoadAction {
 
     void
     Estimate(LoadEstimateContext& ctx) const override {
+        if (!ctx.retained.empty()) {
+            ctx.ResolveInputs();
+        }
         auto& plan = ctx.plan;
         const auto& diff = ctx.diff;
         const auto& fields = *plan.fields;

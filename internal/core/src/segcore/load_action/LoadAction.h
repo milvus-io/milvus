@@ -71,11 +71,15 @@ PrepareTextLobPaths(const SegmentLoadInfo&, const LoadDiff&, LoadActions&);
 void
 PrepareColumnGroups(const SegmentLoadInfo&, const LoadDiff&, LoadActions&);
 
+void
+PrepareExternalColumns(const SegmentLoadInfo&, const LoadDiff&, LoadActions&);
+
 // Registration order is execution order. Never register an execution-only
 // callback: an action must describe its demand before it can run.
 inline LoadActions
 SelectLoadActions(const SegmentLoadInfo& info, const LoadDiff& diff) {
-    static const std::vector<LoadHandler> registry{PrepareColumnGroups,
+    static const std::vector<LoadHandler> registry{PrepareExternalColumns,
+                                                   PrepareColumnGroups,
                                                    PrepareTextLobPaths,
                                                    PrepareFieldData,
                                                    PrepareStructOffsets,
