@@ -22,16 +22,13 @@ import "C"
 
 import (
 	"context"
-	"strconv"
 	"sync"
 	"unsafe"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // LoadManifest owns the manifest and its Go projections for a physical load.
@@ -105,7 +102,8 @@ func (m *LoadManifest) Indexes() ([]ManifestIndexInfo, error) {
 	return m.indexes, m.indexErr
 }
 
-// FieldUncompressedSizes returns the covered Arrow buffer bytes by field ID.
+// FieldUncompressedSizes returns the covered Arrow buffer bytes by field ID,
+// including external LOB total_bytes for TEXT columns.
 // The second result is true when a managed manifest covers every physical
 // column. That coverage proves absent schema-synthesized fields have zero
 // stored bytes. The map remains valid after the manifest closes.
@@ -117,36 +115,39 @@ func (m *LoadManifest) FieldUncompressedSizes(schema *schemapb.CollectionSchema,
 	if err != nil {
 		return nil, false
 	}
-	sizes, complete := columnUncompressedSizes(groups, numRows)
-	if len(sizes) == 0 {
+	lobEntries, ok := lobFileSizeEntriesFromC(&m.native.lob_files)
+	if !ok {
 		return nil, false
 	}
-	resolver := typeutil.NewStorageColumnResolver(schema)
-	complete = complete && schema.GetExternalSource() == "" && !resolver.IsMilvusTable() && !typeutil.IsExternalCollection(schema)
-	if complete {
-		for column := range sizes {
-			id, err := strconv.ParseInt(column, 10, 64)
-			if err != nil || id < 0 || strconv.FormatInt(id, 10) != column {
-				complete = false
-				break
-			}
+	return fieldUncompressedSizes(schema, groups, lobEntries, numRows)
+}
+
+func lobFileSizeEntriesFromC(cLobFiles *C.LoonLobFiles) ([]lobFileSizeEntry, bool) {
+	if cLobFiles == nil || cLobFiles.num_files == 0 {
+		return nil, true
+	}
+	if cLobFiles.files == nil {
+		return nil, false
+	}
+	numFiles := int(cLobFiles.num_files)
+	cFiles := unsafe.Slice(cLobFiles.files, numFiles)
+	entries := make([]lobFileSizeEntry, numFiles)
+	for i := range cFiles {
+		cFile := &cFiles[i]
+		var filePath string
+		if cFile.path != nil {
+			filePath = C.GoString(cFile.path)
+		}
+		entries[i] = lobFileSizeEntry{
+			Path:          filePath,
+			FieldID:       int64(cFile.field_id),
+			TotalRows:     int64(cFile.total_rows),
+			ValidRows:     int64(cFile.valid_rows),
+			FileSizeBytes: int64(cFile.file_size_bytes),
+			TotalBytes:    int64(cFile.total_bytes),
 		}
 	}
-	fields := make(map[int64]uint64, len(sizes))
-	for _, field := range typeutil.GetAllFieldSchemas(schema) {
-		column, stored := resolver.ManifestStoredColumnName(field)
-		if !stored {
-			continue
-		}
-		id := field.GetFieldID()
-		if size, ok := sizes[column]; ok {
-			fields[id] = size
-		} else if complete && !common.IsSystemField(id) && !field.GetIsFunctionOutput() &&
-			(field.GetNullable() || field.GetDefaultValue() != nil || schemautil.IsAddedStructSubField(field)) {
-			fields[id] = 0
-		}
-	}
-	return fields, complete
+	return entries, true
 }
 
 func (m *LoadManifest) DeltaPaths() []string {

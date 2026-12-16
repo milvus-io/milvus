@@ -17,6 +17,7 @@
 package snapshotio
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -29,6 +30,7 @@ import (
 
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
+	"github.com/iskorotkov/avro/v2/ocf"
 	"github.com/minio/minio-go/v7"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -443,6 +445,115 @@ func TestDecodeManifest(t *testing.T) {
 			require.Nil(t, files)
 		})
 	}
+}
+
+func TestDecodeManifestLobTotalBytesAndProperties(t *testing.T) {
+	const manifestSchema = `{
+		"type": "record",
+		"name": "Manifest",
+		"namespace": "milvus_storage",
+		"fields": [
+			{"name": "column_groups", "type": {"type": "array", "items": {
+				"type": "record", "name": "ColumnGroup", "fields": [
+					{"name": "columns", "type": {"type": "array", "items": "string"}},
+					{"name": "files", "type": {"type": "array", "items": {
+						"type": "record", "name": "ColumnGroupFile", "fields": [
+							{"name": "path", "type": "string"},
+							{"name": "start_index", "type": "long", "default": 0},
+							{"name": "end_index", "type": "long", "default": 0},
+							{"name": "properties", "type": {"type": "map", "values": "string"}, "default": {}}
+						]
+					}}},
+					{"name": "format", "type": "string"}
+				]
+			}}},
+			{"name": "delta_logs", "type": {"type": "array", "items": {
+				"type": "record", "name": "DeltaLog", "fields": [
+					{"name": "path", "type": "string"},
+					{"name": "type", "type": "int"},
+					{"name": "num_entries", "type": "long"}
+				]
+			}}},
+			{"name": "stats", "type": {"type": "map", "values": {
+				"type": "record", "name": "Statistics", "fields": [
+					{"name": "paths", "type": {"type": "array", "items": "string"}},
+					{"name": "metadata", "type": {"type": "map", "values": "string"}, "default": {}}
+				]
+			}}, "default": {}},
+			{"name": "indexes", "type": {"type": "array", "items": {
+				"type": "record", "name": "Index", "fields": [
+					{"name": "column_name", "type": "string"},
+					{"name": "index_name", "type": "string", "default": ""},
+					{"name": "index_type", "type": "string"},
+					{"name": "path", "type": "string"}
+				]
+			}}, "default": []},
+			{"name": "lob_files", "type": {"type": "array", "items": {
+				"type": "record", "name": "LobFileInfo", "fields": [
+					{"name": "path", "type": "string"},
+					{"name": "field_id", "type": "long"},
+					{"name": "total_rows", "type": "long"},
+					{"name": "valid_rows", "type": "long"},
+					{"name": "file_size_bytes", "type": "long"},
+					{"name": "total_bytes", "type": "long", "default": 0},
+					{"name": "properties", "type": {"type": "map", "values": "string"}, "default": {}}
+				]
+			}}, "default": []}
+		]
+	}`
+
+	var buf bytes.Buffer
+	enc, err := ocf.NewEncoder(manifestSchema, &buf)
+	require.NoError(t, err)
+	require.NoError(t, enc.Encode(map[string]any{
+		"column_groups": []any{},
+		"delta_logs":    []any{},
+		"stats":         map[string]any{},
+		"indexes":       []any{},
+		"lob_files": []any{
+			map[string]any{
+				"path":            "101/_data/a.vortex",
+				"field_id":        int64(101),
+				"total_rows":      int64(10),
+				"valid_rows":      int64(7),
+				"file_size_bytes": int64(4096),
+				"total_bytes":     int64(131072),
+				"properties":      map[string]string{"codec": "zstd", "k": "v"},
+			},
+			map[string]any{
+				"path":            "101/_data/b.vortex",
+				"field_id":        int64(101),
+				"total_rows":      int64(2),
+				"valid_rows":      int64(2),
+				"file_size_bytes": int64(1024),
+				"total_bytes":     int64(65536),
+				"properties":      map[string]string{},
+			},
+		},
+	}))
+	require.NoError(t, enc.Close())
+
+	files, err := DecodeManifest(buf.Bytes(), "root/partition/segment")
+	require.NoError(t, err)
+	require.Equal(t, []format.LobFileInfo{
+		{
+			Path:          "root/partition/lobs/101/_data/a.vortex",
+			FieldID:       101,
+			TotalRows:     10,
+			ValidRows:     7,
+			FileSizeBytes: 4096,
+			TotalBytes:    131072,
+			Properties:    map[string]string{"codec": "zstd", "k": "v"},
+		},
+		{
+			Path:          "root/partition/lobs/101/_data/b.vortex",
+			FieldID:       101,
+			TotalRows:     2,
+			ValidRows:     2,
+			FileSizeBytes: 1024,
+			TotalBytes:    65536,
+		},
+	}, files.LobFiles)
 }
 
 func TestSnapshotTargetObjectURI(t *testing.T) {
