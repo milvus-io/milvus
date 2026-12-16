@@ -2036,7 +2036,10 @@ class GrepBase(TestMilvusClientV2Base):
         if coordinator:
             config = self._read_management("management/config/get", {"keys": key}, endpoint=coordinator)
             entry = config["configs"][0]
-            assert entry["key"] == key and "value" in entry, entry
+            assert entry["key"] == key, entry
+            if "value" not in entry and entry.get("error") == f"{key}: key not found":
+                raise KeyError(key.lower())
+            assert "error" not in entry and isinstance(entry.get("value"), str), entry
             return entry["value"]
 
         # Standard Cluster CI exposes the shared deployment configuration through Proxy.
@@ -3242,7 +3245,7 @@ class TestMilvusClientGrepFailureRecovery(GrepBase):
         try:
             configured = self._config_value(request, quota_key)
         except KeyError as missing:
-            # The Proxy configuration view can omit an undeclared quota at its default.
+            # Both configuration endpoints can report the quota as absent when it uses the default.
             if missing.args != (quota_key.lower(),):
                 raise
             pytest.skip(f"Dedicated profile {quota_key}={quota} is not configured")
@@ -4109,7 +4112,15 @@ class GrepNgramBase(GrepBase):
         return threshold
 
     def _wait_for_content_ngram(
-        self, client, indexed_name, row_count, threshold, *, raw_name=None, require_all_segments=True
+        self,
+        client,
+        indexed_name,
+        row_count,
+        threshold,
+        *,
+        raw_name=None,
+        require_all_segments=True,
+        warmup_args="-F -e grep_ngram_warmup_probe",
     ):
         """Check index progress and the content index actually loaded on each Sealed segment."""
         if raw_name is not None:
@@ -4180,7 +4191,7 @@ class GrepNgramBase(GrepBase):
                             client.grep(
                                 collection_name=indexed_name,
                                 text_field="content",
-                                args="-F -e grep_ngram_warmup_probe",
+                                args=warmup_args,
                                 filter="",
                                 output_fields=["id"],
                                 limit=1,
@@ -4782,19 +4793,6 @@ class TestMilvusClientGrepNgramSealedOnly(GrepNgramBase):
     def test_grep_complex_regex_with_and_without_ngram(self, grep_client, request, dtype):
         """TC-L2-02. Compare complex regex details against fixed truth with and without NGRAM."""
         client = grep_client
-        threshold = self._ngram_threshold(request)
-        row_count = max(2048, threshold)
-        prefix = f"grep_l2_02_{dtype.name.lower()}_{uuid4().hex[:12]}"
-        raw_name, indexed_name = f"{prefix}_raw", f"{prefix}_ngram"
-        names = (raw_name, indexed_name)
-
-        def drop_test_collections():
-            try:
-                client.drop_collection(collection_name=raw_name, timeout=60)
-            finally:
-                client.drop_collection(collection_name=indexed_name, timeout=60)
-
-        request.addfinalizer(drop_test_collections)
         texts = {
             101: "foo-timeout",
             102: "foo-error",
@@ -4821,46 +4819,6 @@ class TestMilvusClientGrepNgramSealedOnly(GrepNgramBase):
             506: "cache-read-retries-transaction-status-timeout",
             507: "prefix auth-read-transaction-status-failed",
         }
-        rows = [source_row(pk, texts.get(pk, "ordinary filler")) for pk in range(1, row_count + 1)]
-        sealed_ids = {row["id"] for row in rows}
-        schema = client.create_schema(auto_id=False, enable_dynamic_field=False)
-        schema.add_field("id", DataType.INT64, is_primary=True)
-        schema.add_field("vector", DataType.FLOAT_VECTOR, dim=4)
-        if dtype == DataType.VARCHAR:
-            schema.add_field("content", DataType.VARCHAR, max_length=65535)
-        else:
-            schema.add_field("content", DataType.TEXT)
-        for field in ("repo", "path", "revision"):
-            schema.add_field(field, DataType.VARCHAR, max_length=256)
-        vector_index = client.prepare_index_params()
-        vector_index.add_index(field_name="vector", index_type="FLAT", metric_type="L2")
-        for name in names:
-            client.create_collection(
-                collection_name=name, schema=schema, shards_num=1, consistency_level="Strong", timeout=60
-            )
-            inserted = client.insert(collection_name=name, data=rows, timeout=60)
-            assert inserted["insert_count"] == row_count
-            client.flush(collection_name=name, timeout=60)
-            client.create_index(collection_name=name, index_params=vector_index, timeout=180)
-
-        ngram = client.prepare_index_params()
-        ngram.add_index(
-            field_name="content",
-            index_type="NGRAM",
-            index_name="content_ngram",
-            params={"min_gram": 3, "max_gram": 3},
-        )
-        client.create_index(collection_name=indexed_name, index_params=ngram, sync=True, timeout=180)
-
-        for name in names:
-            client.load_collection(collection_name=name, replica_number=1, timeout=180)
-            assert client.get_load_state(collection_name=name, timeout=60)["state"] == LoadState.Loaded
-            confirm_state(client, name, rows, sealed_ids, wait=True)
-            ordinary = read_fixture_rows(client, name, expected_count=row_count, output_fields=FIELDS)
-            assert_results(ordinary, rows, {pk: [] for pk in sealed_ids}, FIELDS, match_field=None)
-        info = self._wait_for_content_ngram(client, indexed_name, row_count, threshold, raw_name=raw_name)
-        assert info["min_gram"] == info["max_gram"] == "3", info
-
         branch_args = '-e "(foo|bar).*(timeout|error)"'
         optional_args = '-e "prefix(foo|bar)?suffix"'
         branch_hits = {
@@ -4905,7 +4863,77 @@ class TestMilvusClientGrepNgramSealedOnly(GrepNgramBase):
             ),
             ('-e "(foo|bar).*(queued|ready)"', {}),
         ]
+        budget = self._grep_argument_budget(request)
+        fitting_cases = []
         for args, expected in cases:
+            size = len(args.encode("utf-8"))
+            if size > budget:
+                log.info(f"Skipping Grep pattern {args!r}: {size} bytes exceeds limit={budget}")
+                continue
+            fitting_cases.append((args, expected))
+        if not fitting_cases:
+            minimum = min(len(args.encode("utf-8")) for args, _ in cases)
+            pytest.skip(f"TC-L2-02 requires at least {minimum} argument bytes, function.grep.maxArgumentBytes={budget}")
+
+        # Reuse a pattern with known hits for lazy loading, padding and recovery.
+        recovery_args, recovery_hits = next((args, hits) for args, hits in fitting_cases if hits)
+
+        threshold = self._ngram_threshold(request)
+        row_count = max(2048, threshold)
+        prefix = f"grep_l2_02_{dtype.name.lower()}_{uuid4().hex[:12]}"
+        raw_name, indexed_name = f"{prefix}_raw", f"{prefix}_ngram"
+        names = (raw_name, indexed_name)
+
+        def drop_test_collections():
+            try:
+                client.drop_collection(collection_name=raw_name, timeout=60)
+            finally:
+                client.drop_collection(collection_name=indexed_name, timeout=60)
+
+        request.addfinalizer(drop_test_collections)
+        rows = [source_row(pk, texts.get(pk, "ordinary filler")) for pk in range(1, row_count + 1)]
+        sealed_ids = {row["id"] for row in rows}
+        schema = client.create_schema(auto_id=False, enable_dynamic_field=False)
+        schema.add_field("id", DataType.INT64, is_primary=True)
+        schema.add_field("vector", DataType.FLOAT_VECTOR, dim=4)
+        if dtype == DataType.VARCHAR:
+            schema.add_field("content", DataType.VARCHAR, max_length=65535)
+        else:
+            schema.add_field("content", DataType.TEXT)
+        for field in ("repo", "path", "revision"):
+            schema.add_field(field, DataType.VARCHAR, max_length=256)
+        vector_index = client.prepare_index_params()
+        vector_index.add_index(field_name="vector", index_type="FLAT", metric_type="L2")
+        for name in names:
+            client.create_collection(
+                collection_name=name, schema=schema, shards_num=1, consistency_level="Strong", timeout=60
+            )
+            inserted = client.insert(collection_name=name, data=rows, timeout=60)
+            assert inserted["insert_count"] == row_count
+            client.flush(collection_name=name, timeout=60)
+            client.create_index(collection_name=name, index_params=vector_index, timeout=180)
+
+        ngram = client.prepare_index_params()
+        ngram.add_index(
+            field_name="content",
+            index_type="NGRAM",
+            index_name="content_ngram",
+            params={"min_gram": 3, "max_gram": 3},
+        )
+        client.create_index(collection_name=indexed_name, index_params=ngram, sync=True, timeout=180)
+
+        for name in names:
+            client.load_collection(collection_name=name, replica_number=1, timeout=180)
+            assert client.get_load_state(collection_name=name, timeout=60)["state"] == LoadState.Loaded
+            confirm_state(client, name, rows, sealed_ids, wait=True)
+            ordinary = read_fixture_rows(client, name, expected_count=row_count, output_fields=FIELDS)
+            assert_results(ordinary, rows, {pk: [] for pk in sealed_ids}, FIELDS, match_field=None)
+        info = self._wait_for_content_ngram(
+            client, indexed_name, row_count, threshold, raw_name=raw_name, warmup_args=recovery_args
+        )
+        assert info["min_gram"] == info["max_gram"] == "3", info
+
+        for args, expected in fitting_cases:
             results = {}
             for name in names:
                 actual = client.grep(
@@ -4924,9 +4952,8 @@ class TestMilvusClientGrepNgramSealedOnly(GrepNgramBase):
                 results[name] = assert_results(actual, rows, expected, FIELDS)
             assert results[raw_name] == results[indexed_name], args
 
-        budget = self._grep_argument_budget(request)
         # Spaces count toward the UTF-8 argument budget without changing the successful expression.
-        oversized_args = branch_args + " " * (budget + 1 - len(branch_args.encode("utf-8")))
+        oversized_args = recovery_args + " " * (budget + 1 - len(recovery_args.encode("utf-8")))
         actual_bytes = len(oversized_args.encode("utf-8"))
         assert actual_bytes == budget + 1, (actual_bytes, budget)
         log.info(f"Grep argument limit={budget} request_bytes={actual_bytes}")
@@ -4953,7 +4980,7 @@ class TestMilvusClientGrepNgramSealedOnly(GrepNgramBase):
             recovered = client.grep(
                 collection_name=indexed_name,
                 text_field="content",
-                args=branch_args,
+                args=recovery_args,
                 filter="",
                 output_fields=FIELDS,
                 limit=2048,
@@ -4962,8 +4989,8 @@ class TestMilvusClientGrepNgramSealedOnly(GrepNgramBase):
                 consistency_level="Strong",
                 timeout=60,
             )
-            log.info(f"Complex Grep recovery collection={indexed_name} args={branch_args!r} rows={recovered!r}")
-            assert_results(recovered, rows, branch_hits, FIELDS)
+            log.info(f"Complex Grep recovery collection={indexed_name} args={recovery_args!r} rows={recovered!r}")
+            assert_results(recovered, rows, recovery_hits, FIELDS)
 
     @pytest.mark.tags(CaseLabel.L2)
     def test_grep_small_pages_with_and_without_ngram(self, grep_client, request):
@@ -5044,19 +5071,23 @@ class TestMilvusClientGrepNgramSealedOnly(GrepNgramBase):
         filler = "ordinary filler"
         rows = []
         cases = []
+        rng = random.Random(20261111)
         for repo, base, row_count, target_bytes in (
             ("size_192_kib", 1000, 682, 192 * 1024),
             ("size_256_kib", 2000, 683, 256 * 1024),
             ("size_320_kib", 3000, 683, 320 * 1024),
         ):
+            # Keep matching text at both ends in insertion order and in PK order.
+            late_pk = base + row_count
             samples = [
                 source_row(base + 1, short_text, repo=repo),
                 source_row(base + 2, single_line, repo=repo),
-                source_row(base + 3, multi_line, repo=repo),
+                source_row(base + 3, filler, repo=repo),
                 source_row(base + 4, None, repo=repo),
                 source_row(base + 5, "", repo=repo),
+                source_row(late_pk, multi_line, repo=repo),
             ]
-            short_fillers = [source_row(pk, filler, repo=repo) for pk in range(base + 10, base + row_count + 1)]
+            short_fillers = [source_row(pk, filler, repo=repo) for pk in range(base + 10, late_pk)]
             short_and_match_bytes = sum(
                 len(row["content"].encode("utf-8")) for row in samples + short_fillers if row["content"] is not None
             )
@@ -5065,14 +5096,16 @@ class TestMilvusClientGrepNgramSealedOnly(GrepNgramBase):
             long_fillers = [
                 source_row(base + 6 + i, "z" * (long_filler_size + (i < remainder)), repo=repo) for i in range(4)
             ]
-            group = samples + long_fillers + short_fillers
+            middle = samples[2:-1] + long_fillers + short_fillers
+            rng.shuffle(middle)
+            group = [*samples[:2], *middle, samples[-1]]
             total_bytes = sum(len(row["content"].encode("utf-8")) for row in group if row["content"] is not None)
             assert len(group) == row_count and total_bytes == target_bytes
             rows.extend(group)
             expected = {
                 base + 1: [detail(short_text, 1, 0, [(3, 14)])],
                 base + 2: [detail(single_line, 1, 0, [(0, 11), (32768, 32779), (65524, 65535)])],
-                base + 3: [
+                late_pk: [
                     detail(first_line + "\n", 1, 0, [(8, 19)]),
                     detail(middle_line + "\n", 5, 38, [(30724, 30735)]),
                     detail(last_line, 6, 61421, [(8, 19)]),
@@ -5084,7 +5117,6 @@ class TestMilvusClientGrepNgramSealedOnly(GrepNgramBase):
                 f"source_bytes={total_bytes} long_filler_bytes="
                 f"{[len(row['content']) for row in long_fillers]} null_id={base + 4} empty_id={base + 5}"
             )
-        random.Random(20261111).shuffle(rows)
         assert len(rows) == len({row["id"] for row in rows}) == 2048
         matched_ids = {pk for _, _, expected in cases for pk in expected}
         source_bytes = {row["id"]: row["content"].encode("utf-8") for row in rows if row["id"] in matched_ids}
@@ -5161,7 +5193,11 @@ class TestMilvusClientGrepIndexStateIndependent(GrepNgramBase):
             206: "end begin",
         }
         base_rows = [source_row(pk, text, repo="initial") for pk, text in old_texts.items()]
-        base_rows.extend(source_row(pk, "ordinary filler") for pk in range(1000, 1000 + row_count - len(old_texts)))
+        # Replace the final filler with a match for all four patterns.
+        late_pk = 1000 + row_count - len(old_texts) - 1
+        late_text = "begin error x 42 end"
+        base_rows.extend(source_row(pk, "ordinary filler") for pk in range(1000, late_pk))
+        base_rows.append(source_row(late_pk, late_text, repo="initial"))
         extra_rows = [source_row(pk, text, repo="appended") for pk, text in new_texts.items()]
         all_rows = base_rows + extra_rows
         base_ids = {row["id"] for row in base_rows}
@@ -5172,6 +5208,7 @@ class TestMilvusClientGrepIndexStateIndependent(GrepNgramBase):
                 {
                     101: [detail("error old", 2, 7, [(0, 5)])],
                     201: [detail("前 error 新", 2, 8, [(4, 9)])],
+                    late_pk: [detail(late_text, 1, 0, [(6, 11)])],
                 },
             ),
             (
@@ -5179,6 +5216,7 @@ class TestMilvusClientGrepIndexStateIndependent(GrepNgramBase):
                 {
                     102: [detail(old_texts[102], 1, 0, [(0, 1)])],
                     202: [detail(new_texts[202], 1, 0, [(2, 3)])],
+                    late_pk: [detail(late_text, 1, 0, [(12, 13)])],
                 },
             ),
             (
@@ -5186,6 +5224,7 @@ class TestMilvusClientGrepIndexStateIndependent(GrepNgramBase):
                 {
                     103: [detail(old_texts[103], 1, 0, [(3, 5)])],
                     203: [detail(new_texts[203], 1, 0, [(3, 6), (12, 13)])],
+                    late_pk: [detail(late_text, 1, 0, [(14, 16)])],
                 },
             ),
             (
@@ -5193,6 +5232,7 @@ class TestMilvusClientGrepIndexStateIndependent(GrepNgramBase):
                 {
                     104: [detail(old_texts[104], 1, 0, [(0, 13)])],
                     204: [detail("begin 新 end", 2, 7, [(0, 13)])],
+                    late_pk: [detail(late_text, 1, 0, [(0, 20)])],
                 },
             ),
         ]
@@ -6589,6 +6629,10 @@ class TestMilvusClientGrepDuplicatesSealedAndGrowing(GrepNgramBase):
         threshold = self._ngram_threshold(request)
         rows_per_partition = max(2048, threshold)
         prefix = f"grep_l2_06_{dtype.name.lower()}_{uuid4().hex[:12]}"
+        left_start = 10000
+        right_start = left_start + rows_per_partition
+        late_left = right_start - 1
+        late_right = right_start + rows_per_partition - 1
         samples = {
             "left": [
                 source_row(101, "error", path="src/a.py"),
@@ -6602,16 +6646,16 @@ class TestMilvusClientGrepDuplicatesSealedAndGrowing(GrepNgramBase):
                 source_row(602, "中文 error error", repo="controls"),
             ],
         }
-        matched = {pk: [detail("error", 1, 0, [(0, 5)])] for pk in (101, 205, 309, 410)}
+        matched = {pk: [detail("error", 1, 0, [(0, 5)])] for pk in (101, 205, 309, 410, late_left, late_right)}
         matched[601] = [detail("error", 2, 7, [(0, 5)])]
         matched[602] = [detail("中文 error error", 1, 0, [(7, 12), (13, 18)])]
         cases = (
-            ("all", "", 100, 0, {101, 205, 309, 410, 601, 602}),
+            ("all", "", 100, 0, set(matched)),
             ("duplicates", "id < 600", 100, 0, {101, 205, 309, 410}),
             ("repo_path", 'repo == "demo" and path like "src/%"', 100, 0, {101, 205}),
             ("ids", "id in [101,309,511]", 100, 0, {101, 309}),
             ("range", "id >= 200 and id < 400", 100, 0, {205, 309}),
-            ("page", "", 2, 1, {101, 205, 309, 410, 601, 602}),
+            ("page", "", 2, 1, set(matched)),
         )
 
         schema = client.create_schema(auto_id=False, enable_dynamic_field=False)
@@ -6644,13 +6688,18 @@ class TestMilvusClientGrepDuplicatesSealedAndGrowing(GrepNgramBase):
                 client.load_collection(collection_name=name, replica_number=1, timeout=180)
 
             rows = []
-            for partition, filler_start in (("left", 10000), ("right", 10000 + rows_per_partition)):
+            for partition, filler_start, late_pk in (
+                ("left", left_start, late_left),
+                ("right", right_start, late_right),
+            ):
                 fixed_rows = samples[partition]
-                filler_count = 250 if state == "growing" else rows_per_partition - len(fixed_rows)
-                batch = fixed_rows + [
-                    source_row(pk, "ordinary text") for pk in range(filler_start, filler_start + filler_count)
+                # Reserve one filler slot for the same late hit in every state of this partition.
+                slots = 250 if state == "growing" else rows_per_partition - len(fixed_rows)
+                middle = fixed_rows[1:] + [
+                    source_row(pk, "ordinary text") for pk in range(filler_start, filler_start + slots - 1)
                 ]
-                random.Random(20261111).shuffle(batch)
+                random.Random(20261111).shuffle(middle)
+                batch = [fixed_rows[0], *middle, source_row(late_pk, "error", repo="controls")]
                 inserted = client.insert(collection_name=name, partition_name=partition, data=batch, timeout=60)
                 assert inserted["insert_count"] == len(batch)
                 rows.extend(batch)
