@@ -32,5 +32,7 @@ struct LoadExecutionContext {
 
     void
     InstallJsonStats(const decltype(LoadDiff::json_stats_to_load)& files);
+    void
+    InstallTextIndexes();
 };
 }  // namespace milvus::segcore

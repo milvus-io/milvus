@@ -10040,20 +10040,6 @@ ChunkedSegmentSealedImpl::StageLoadDiff(
             });
     }
 
-    milvus::monitor::SegmentLoadTiming::SwitchTo(
-        timing, milvus::monitor::SegmentLoadPhase::TextIndexes);
-    CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::ApplyLoadDiff()");
-    if (!diff.text_indexes_to_load.empty()) {
-        LoadBatchTextIndexes(op_ctx,
-                             diff.text_indexes_to_load,
-                             schema_snapshot,
-                             segment_load_info,
-                             committer);
-        for (const auto& [field_id, _] : diff.text_indexes_to_load) {
-            segment_load_info.ClearTextIndexCreated(field_id);
-        }
-    }
-
     // Migrated batches run here in registration order. Expand this range
     // as adjacent phases move out of StageLoadDiff.
     LoadExecutionContext ctx{*this, op_ctx, segment_load_info, diff,

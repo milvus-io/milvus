@@ -82,30 +82,10 @@ AddTextIndexes(PreparedResourcePlan& plan,
                const Groups& sources_by_group,
                const Backings& planned_raw_heap) {
     const auto& fields = *plan.fields;
-    if (diff.text_indexes_to_load.empty() &&
-        diff.text_indexes_to_create.empty()) {
-        return;
-    }
-    const auto rows = plan.rows;
-    for (const auto& [id, action] : diff.text_indexes_to_load) {
-        if (action.lazy) {
-            continue;
-        }
-        const auto& info = action.info;
-        const auto* stats = target.GetTextStatsLog(id.get());
-        const bool packed =
-            info->files_size() == 1 && info->files(0).ends_with(".v3");
-
-        plan.ops.emplace_back(LoadTextIndexOp{id,
-                                              info->index_size(),
-                                              stats ? stats->log_size() : 0,
-                                              packed,
-                                              info->enable_mmap()});
-    }
     if (diff.text_indexes_to_create.empty()) {
         return;
     }
-
+    const auto rows = plan.rows;
     auto sources = LegacyMetadataResolver::ResolveTextSources(
         diff, sources_by_group, planned_raw_heap);
     for (const auto& [id, build] : diff.text_indexes_to_create) {
