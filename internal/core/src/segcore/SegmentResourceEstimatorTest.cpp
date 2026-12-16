@@ -1020,6 +1020,11 @@ TEST_F(SegmentResourceEstimatorTest,
     EXPECT_EQ(estimate.non_evictable.memory_bytes,
               scratch + resident / 2 + payload);
     EXPECT_EQ(estimate.non_evictable.disk_bytes, payload);
+    auto malformed = proto;
+    malformed.set_num_of_rows(-1);
+    EXPECT_THROW(EstimateLoadDiffResources(
+                     SegmentLoadInfo(malformed, layout), diff, layout),
+                 SegcoreError);
     auto both_mapped = diff;
     both_mapped.text_indexes_to_create.at(FieldId(102)).enable_mmap = true;
     const auto sequential =

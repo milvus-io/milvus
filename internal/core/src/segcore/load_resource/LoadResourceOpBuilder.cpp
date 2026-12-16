@@ -25,6 +25,7 @@
 #include "common/Types.h"
 #include "common/Utils.h"
 #include "segcore/load_resource/LegacyMetadataResolver.h"
+#include "segcore/load_resource/LoadResourceFormulas.h"
 
 namespace milvus::segcore::load_resource {
 
@@ -54,7 +55,7 @@ BuildPreparedResourcePlan(const SegmentLoadInfo& target,
         diff.fields_to_fill_default.size() + diff.text_indexes_to_load.size() +
         diff.text_indexes_to_create.size() + diff.indexes_to_load.size() +
         diff.indexes_to_replace.size());
-    plan.rows = target.GetNumOfRows();
+    plan.rows = Nonnegative(target.GetNumOfRows());
     plan.storage_version = target.GetStorageVersion();
     Backings planned_raw_heap, retained;
     const auto& metadata = target.GetProto();
