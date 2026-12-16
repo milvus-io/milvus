@@ -83,7 +83,7 @@ func (p *queryViewConfig) init(base *BaseTable) {
 	p.MirroringLinearMirrorDuration.Init(base.mgr)
 	p.MirroringLinearMirrorRatio = ParamItem{
 		Key: "queryView.handoffPolicy.mirroringLinear.mirrorRatio", Version: "3.1.0", DefaultValue: "0.01", Export: true,
-		Doc: "Fraction of plans sampled for background target warmup and a race with the source. Zero skips mirroring. Invalid values or values outside [0,1] use immediate handoff.",
+		Doc: "Fraction of eligible plans mirrored by weighted round robin for each shard and target, starting with the first plan. Zero skips mirroring. Invalid values or values outside [0,1] use immediate handoff.",
 	}
 	p.MirroringLinearMirrorRatio.Init(base.mgr)
 	p.MirroringLinearLinearDuration = ParamItem{

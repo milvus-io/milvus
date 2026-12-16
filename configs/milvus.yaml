@@ -1838,7 +1838,7 @@ queryView:
       initialRatio: 0.1 # Initial fraction of new plans routed to the target View, in [0,1). Sampled at transition; invalid values use immediate handoff for that transition.
     mirroringLinear:
       mirrorDuration: 30s # Duration of the initial mirror phase from local Ready-to-Up. Non-positive values skip mirroring.
-      mirrorRatio: 0.01 # Fraction of plans sampled for background target warmup and a race with the source. Zero skips mirroring. Invalid values or values outside [0,1] use immediate handoff.
+      mirrorRatio: 0.01 # Fraction of eligible plans mirrored by weighted round robin for each shard and target, starting with the first plan. Zero skips mirroring. Invalid values or values outside [0,1] use immediate handoff.
       linearDuration: 30s # Duration of the linear shift after mirroring in mirroringLinear policy. Non-positive values skip the linear shift.
       linearInitialRatio: 0.1 # Initial fraction of new plans routed to the target View when mirroringLinear enters its linear shift, in [0,1). Invalid values use immediate handoff.
       timeout: 5s # Time allowed for the target to finish warming after the source wins. Non-positive values cancel it immediately.

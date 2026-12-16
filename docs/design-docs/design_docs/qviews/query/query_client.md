@@ -83,8 +83,14 @@ worker set or an empty result. CAS consumers use the retained Strong snapshot to
 
 With `queryView.handoffPolicy.type=mirroringLinear`, the SN starts the
 mirror phase at the local Ready-to-Up transition. For `mirrorDuration`
-(default 30s) it plans on the source View. A fraction `mirrorRatio` (default
-0.01) also receives a target View plan. The Phase 1 response is
+(default 30s) it plans on the source View. SN selects target plans by
+weighted round robin per shard and target View. With a positive `mirrorRatio`,
+the first eligible plan always selects the target too. For subsequent
+zero-based ordinals `n`, SN selects the target when `floor(n * mirrorRatio)`
+increases. The default 0.01 selects plans 1, 101, 201 and so on.
+The shard lock orders these decisions before plan construction.
+Neither `primary_only` nor handoff bypass advances the rotation.
+The Phase 1 response is
 `GetQueryPlanResponse { PlannedQuery primary; MirrorExecution mirror; }`.
 StreamingNode and Proxy must use the same protocol version during deployment.
 SN resolves MVCC and optimizes the request once. Both plans use that snapshot
@@ -127,12 +133,14 @@ Streaming Search and Query set `primary_only` on every planning attempt.
 SN keeps the handoff primary route and skips the mirror lease and plan.
 Statistics continues to bypass handoff.
 
-After mirroring, the linear shift moves single-plan traffic toward
-the target over `mirroringLinear.linearDuration`, starting at `mirroringLinear.linearInitialRatio`. A zero
-mirror ratio or non-positive mirror duration starts the linear phase immediately.
+After mirroring, SN randomly selects one View per plan. The probability
+of choosing the target rises linearly from `mirroringLinear.linearInitialRatio`
+to 1 over `mirroringLinear.linearDuration`. A zero mirror ratio or
+non-positive mirror duration starts the linear phase immediately.
 A non-positive linear duration ends the transition at the end of mirroring.
 A compatible replacement target inherits the original start time while the
-source remains eligible. Switching to immediate ends the window. Switching
+source remains eligible. Its rotation starts fresh if mirror time remains.
+Switching to immediate ends the window. Switching
 to linear drops mirroring and evaluates the linear duration from the original
 start. An existing linear window continues through a switch to mirroringLinear.
 

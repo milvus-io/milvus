@@ -271,7 +271,7 @@ func (h *SNQueryViewHandler) AcquireUpViewAtSchema(ctx context.Context, shardID 
 // PlanningOptions controls one plan without changing the shard's handoff window.
 type PlanningOptions struct {
 	BypassHandoff bool // Use the newest eligible View.
-	PrimaryOnly   bool // Keep the selected primary but skip the mirror lease.
+	PrimaryOnly   bool // Keep the selected primary without advancing the mirror rotation.
 }
 
 // AcquireUpViewForPlanning applies handoff routing within the eligible schema and load generation.

@@ -554,13 +554,9 @@ func (s *snShardView) tryAcquireUpViewForSchema(ctx context.Context, schema *int
 		}
 	}
 	if selected != nil {
-		var mirrorVersion qviews.QueryViewVersion
-		var mirror *snViewEntry
-		if !opts.BypassHandoff {
-			selectedVersion, selected, mirrorVersion, mirror = s.selectHandoffLocked(selectedVersion, selected)
-		}
-		lease := s.newQueryViewLeaseLocked(selectedVersion, selected, true)
-		if mirror != nil && !opts.PrimaryOnly {
+		primaryVersion, primary, mirrorVersion, mirror := s.selectHandoffLocked(selectedVersion, selected, opts)
+		lease := s.newQueryViewLeaseLocked(primaryVersion, primary, true)
+		if mirror != nil {
 			shadow := s.newQueryViewLeaseLocked(mirrorVersion, mirror, true)
 			lease.Mirror = shadow
 			release := lease.Release

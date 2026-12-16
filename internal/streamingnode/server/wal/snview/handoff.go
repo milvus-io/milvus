@@ -1,6 +1,7 @@
 package snview
 
 import (
+	"math"
 	"math/rand/v2"
 	"time"
 
@@ -17,6 +18,7 @@ type linearHandoff struct {
 	policy         paramtable.HandoffPolicy
 	mirrorDuration time.Duration
 	mirrorRatio    float64
+	mirrorOrdinal  uint64
 	source         qviews.QueryViewVersion
 	started        time.Time
 	duration       time.Duration
@@ -25,6 +27,14 @@ type linearHandoff struct {
 
 func (w *linearHandoff) totalDuration() time.Duration {
 	return w.mirrorDuration + w.duration
+}
+
+// Under shard.mu, mirror the first eligible plan and each time n*ratio
+// crosses an integer. Using the ordinal avoids accumulating roundoff.
+func (w *linearHandoff) nextMirror() bool {
+	n := w.mirrorOrdinal
+	w.mirrorOrdinal++
+	return n == 0 || math.Floor(float64(n)*w.mirrorRatio) > math.Floor(float64(n-1)*w.mirrorRatio)
 }
 
 func (w *linearHandoff) targetWeight(now time.Time) float64 {
@@ -128,11 +138,11 @@ func (s *snShardView) startHandoffLocked(version qviews.QueryViewVersion, target
 	mlog.Info(s.ctx, "query view handoff started", mlog.String("shard", s.shardID.String()), mlog.String("source", target.handoff.source.String()), mlog.String("target", version.String()), mlog.Duration("duration", handoff.totalDuration()), mlog.Float64("initialRatio", initial))
 }
 
-// Caller has advanced all pending Down entries under shard.mu. Each planning
-// attempt samples once; explicit-version execution bypasses this selector.
-func (s *snShardView) selectHandoffLocked(version qviews.QueryViewVersion, target *snViewEntry) (qviews.QueryViewVersion, *snViewEntry, qviews.QueryViewVersion, *snViewEntry) {
+// Caller has advanced all pending Down entries under shard.mu.
+// Explicit-version execution bypasses this selector.
+func (s *snShardView) selectHandoffLocked(version qviews.QueryViewVersion, target *snViewEntry, opts PlanningOptions) (qviews.QueryViewVersion, *snViewEntry, qviews.QueryViewVersion, *snViewEntry) {
 	w := target.handoff
-	if w == nil {
+	if w == nil || opts.BypassHandoff {
 		return version, target, qviews.QueryViewVersion{}, nil
 	}
 	source := s.views[w.source]
@@ -159,7 +169,7 @@ func (s *snShardView) selectHandoffLocked(version qviews.QueryViewVersion, targe
 	}
 	if elapsed < w.mirrorDuration {
 		metrics.QVHandoffPlans.WithLabelValues("source").Inc()
-		if rand.Float64() < w.mirrorRatio {
+		if !opts.PrimaryOnly && w.nextMirror() {
 			return w.source, source, version, target
 		}
 		return w.source, source, qviews.QueryViewVersion{}, nil
