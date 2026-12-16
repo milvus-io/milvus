@@ -375,8 +375,9 @@ PhyExistsFilterExpr::EvalJsonExistsForDataSegmentByStats() {
 void
 PhyExistsFilterExpr::CompleteJsonStatsExistence(const std::string& pointer,
                                                 TargetBitmap& exists) {
-    // Shared BSON postings skip explicit nulls. Resolve remaining rows against
-    // the source column before caching the full result.
+    // Shared BSON postings skip explicit nulls and legacy shredded string
+    // columns drop empty strings. Resolve remaining rows against the source
+    // column before caching the full result.
     auto column = CaptureDataScanResources().first;
     AssertInfo(column != nullptr,
                "JSON path existence requires the data column");
@@ -385,6 +386,10 @@ PhyExistsFilterExpr::CompleteJsonStatsExistence(const std::string& pointer,
         std::min(static_cast<size_t>(raw_batch_size_), exists.size());
     offsets.reserve(limit);
     for (auto row = exists.find_first(false); row.has_value();) {
+        if (op_ctx_ != nullptr &&
+            op_ctx_->cancellation_token.isCancellationRequested()) {
+            throw folly::FutureCancellation();
+        }
         offsets.clear();
         while (row && offsets.size() < limit) {
             offsets.push_back(*row);
