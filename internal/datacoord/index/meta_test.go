@@ -2749,7 +2749,7 @@ func TestCheckParams(t *testing.T) {
 				{Key: common.IndexTypeKey, Value: "HNSW"},
 			},
 		}
-		assert.True(t, checkParams(fieldIndex, req))
+		assert.True(t, checkParams(t.Context(), fieldIndex, req))
 	})
 
 	t.Run("configurable user index params should be ignored symmetrically", func(t *testing.T) {
@@ -2788,7 +2788,7 @@ func TestCheckParams(t *testing.T) {
 
 						fieldIndex := &model.Index{UserIndexParams: storedParams}
 						req := &indexpb.CreateIndexRequest{UserIndexParams: requestedParams}
-						assert.True(t, checkParams(fieldIndex, req))
+						assert.True(t, checkParams(t.Context(), fieldIndex, req))
 					})
 				}
 			})
