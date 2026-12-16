@@ -563,6 +563,47 @@ TEST_F(SegmentResourceEstimatorTest, BatchFailureDoesNotPublishPartialState) {
     }
 }
 
+TEST_F(SegmentResourceEstimatorTest, AddedAndReplacedInputsAreSeparateBatches) {
+    auto schema = std::make_shared<Schema>();
+    schema->set_primary_field_id(schema->AddDebugField("pk", DataType::INT64));
+    auto layout = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
+    SegmentLoadInfo target(proto::segcore::SegmentLoadInfo{}, layout);
+    LoadDiff diff;
+    diff.binlogs_to_load.emplace_back();
+    diff.binlogs_to_replace.emplace_back();
+    diff.indexes_to_load[FieldId(101)].emplace_back();
+    diff.indexes_to_replace[FieldId(102)].emplace_back();
+    LoadActions indexes, fields;
+    PrepareIndexes(target, diff, indexes);
+    PrepareFieldData(target, diff, fields);
+    EXPECT_EQ(indexes.size(), 2);
+    EXPECT_EQ(fields.size(), 2);
+}
+
+TEST_F(SegmentResourceEstimatorTest, ExternalFallbackCountsOnlyPhysicalMappings) {
+    auto schema = std::make_shared<Schema>();
+    schema->set_external_source("s3://bucket/data");
+    schema->set_external_spec(R"({"format":"parquet"})");
+    schema->set_primary_field_id(schema->AddDebugField("pk", DataType::INT64));
+    const auto id = schema->AddDebugField("value", DataType::VARCHAR);
+    auto layout = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
+    proto::segcore::SegmentLoadInfo info;
+    info.set_storageversion(3);
+    info.set_num_of_rows(32);
+    auto* other = info.add_estimate_column_groups();
+    other->set_fieldid(55);
+    other->add_child_fields(999);
+    other->add_binlogs()->set_memory_size(1024);
+    SegmentLoadInfo target(info, layout);
+    LoadDiff diff;
+    diff.text_indexes_to_create[id].retained_source_mmap = true;
+    const auto estimate = EstimateLoadDiffResources(target, diff, layout);
+    EXPECT_EQ(estimate.resources.mmap_field_count, 1);
+    EXPECT_GT(estimate.profile.added_usage.disk_bytes, 0);
+}
+
 TEST_F(SegmentResourceEstimatorTest, JsonBatchWidthBoundsScratch) {
     constexpr int64_t mib = 1 << 20;
     auto schema = std::make_shared<Schema>();
