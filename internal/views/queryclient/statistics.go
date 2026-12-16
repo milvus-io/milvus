@@ -50,33 +50,34 @@ func (s *shardViewQueryClient) statistics(ctx context.Context, channel string, c
 				Request: &viewpb.GetQueryPlanRequest_StatisticsRequest{StatisticsRequest: req},
 			}
 		},
-		consumeResponse: func(response *viewpb.GetQueryPlanResponse) error {
-			plan := response.GetPrimary().GetPlan()
-			statistics := response.GetPrimary().GetGrowingInlineResponse().GetStatisticsResponse()
+		execute: func(ctx context.Context, a *plannedShard, _ *hedgeRound) (result *ShardPlan, err error) {
+			timer := clientFanout.Begin()
+			defer timer.EndError(&err)
+			plan := a.response.GetPlan()
+			statistics := a.response.GetGrowingInlineResponse().GetStatisticsResponse()
 			if statistics == nil || plan.GetStatisticsRequest() == nil {
-				return merr.WrapErrServiceInternalMsg("statistics response misses growing result or partition scope")
+				return a.plan, merr.WrapErrServiceInternalMsg("statistics response misses growing result or partition scope")
 			}
 			for _, node := range plan.GetWorkNodes() {
 				if node.GetQueryNode() == nil {
-					return merr.WrapErrServiceInternalMsg("statistics plan contains a non-QueryNode worker")
+					return a.plan, merr.WrapErrServiceInternalMsg("statistics plan contains a non-QueryNode worker")
 				}
 			}
+			// Each retry replaces both the growing count and any partial QN counts.
 			rows.Store(statistics.GetRowCount())
-			return nil
-		},
-		dispatchNode: func(ctx context.Context, node qviews.WorkNode, plan *viewpb.QueryPlan, shard qviews.ShardID) error {
-			result, err := s.queryServiceClient.StatisticsOnView(ctx, node, &viewpb.StatisticsOnViewRequest{
-				ShardId: shard.IntoProto(), Version: plan.GetVersion(), Mvcc: plan.GetMvcc(),
-				PartitionIds: plan.GetStatisticsRequest().GetPartitionIds(),
+			err = s.fanOutToWorkNodes(a.executionContext(ctx), a.plan.WorkNodes, plan, a.plan.ShardID, func(ctx context.Context, node qviews.WorkNode, plan *viewpb.QueryPlan, shard qviews.ShardID) error {
+				response, err := s.queryServiceClient.StatisticsOnView(ctx, node, &viewpb.StatisticsOnViewRequest{
+					ShardId: shard.IntoProto(), Version: plan.GetVersion(), Mvcc: plan.GetMvcc(),
+					PartitionIds: plan.GetStatisticsRequest().GetPartitionIds(),
+				})
+				if err != nil {
+					return err
+				}
+				rows.Add(response.GetRowCount())
+				return nil
 			})
-			if err != nil {
-				return err
-			}
-			rows.Add(result.GetRowCount())
-			return nil
+			return a.plan, err
 		},
-		// executeShard joins all workers before resetting and selecting a new View.
-		resetShard: func(qviews.ShardID) { rows.Store(0) },
 	})
 	if err != nil {
 		return 0, err

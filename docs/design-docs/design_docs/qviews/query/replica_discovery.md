@@ -54,10 +54,14 @@ never authorize a fallback to an older data/load generation. A candidate touchin
 an excluded QN is skipped as a whole, never returned with missing workers.
 See [client circuit breaker](query_view_circuit_breaker.md).
 
-After successful admission, the LB checks for another eligible retry target
-without advancing rotation, sampling handoff or acquiring another lease.
-This internal hint excludes rejected replicas and exact View exclusions.
-Worker admission still requires the next optimized plan.
+The LB skips `excluded_replica_ids` before inspecting a replica. Excluding
+all candidates yields `ALL_CANDIDATES_EXCLUDED`. After admission, the LB
+checks for another eligible retry target without advancing rotation, sampling
+handoff or acquiring another lease. It skips request exclusions, rejected
+replicas and excluded target Views. SN returns the result as
+`GetQueryPlanResponse.has_alternative_replica`. A false or absent hint
+suppresses hedges and overload replans for that replica. A true hint still
+requires fresh worker admission on the next optimized plan.
 
 ## Retry and load intent
 

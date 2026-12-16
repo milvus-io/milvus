@@ -33,6 +33,7 @@ func mirroredTestPlan(shard qviews.ShardID, req *viewpb.GetQueryPlanRequest) *vi
 	if req.GetLegacyRetrieveRequest() != nil {
 		resp.Primary.Plan.Request = &viewpb.QueryPlan_LegacyRetrieveRequest{LegacyRetrieveRequest: proto.CloneOf(req.GetLegacyRetrieveRequest())}
 	}
+	resp.HasAlternativeReplica = true
 	resp.Primary.Plan.Version.QueryVersion = 1
 	mirror := proto.CloneOf(resp.Primary.Plan)
 	mirror.Version.QueryVersion = 2
@@ -47,7 +48,7 @@ func collected[T any](obj *T) func() bool {
 }
 
 func TestMirrorWarmupReleasesForeground(t *testing.T) {
-	for _, adaptive := range []bool{false} {
+	for _, adaptive := range []bool{false, true} {
 		for _, op := range []string{"search", "query"} {
 			t.Run(fmt.Sprintf("adaptive=%t/%s", adaptive, op), func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
@@ -96,6 +97,9 @@ func TestMirrorWarmupReleasesForeground(t *testing.T) {
 						},
 					}
 					client := newShardViewQueryClient(2, planner, service)
+					if adaptive {
+						client.hedging.config = testHedging
+					}
 					// Drop every foreground reference while the mirror RPC is still blocked.
 					released := func() []func() bool {
 						if op == "search" {
@@ -142,7 +146,7 @@ func TestMirrorWarmupReleasesForeground(t *testing.T) {
 
 func TestMirrorBatchRace(t *testing.T) {
 	paramtable.Init()
-	for _, adaptive := range []bool{false} {
+	for _, adaptive := range []bool{false, true} {
 		for _, op := range []string{"search", "query"} {
 			for _, outcome := range []string{"source", "timeout", "no warmup", "unknown mode", "target", "source failure", "target failure", "both fail", "caller cancel"} {
 				t.Run(fmt.Sprintf("adaptive=%t/%s/%s", adaptive, op, outcome), func(t *testing.T) {
@@ -206,6 +210,9 @@ func TestMirrorBatchRace(t *testing.T) {
 							},
 						}
 						client := newShardViewQueryClient(2, planner, service)
+						if adaptive {
+							client.hedging.config = testHedging
+						}
 						search, query := newLegacySearchCollector(), newLegacyQueryCollector()
 						var retained *ShardPlan
 						var err error
@@ -318,6 +325,14 @@ func TestMirrorBatchRace(t *testing.T) {
 	}
 }
 
+func mirrorTestShard(resp *viewpb.GetQueryPlanResponse) *plannedShard {
+	plan := resp.Primary.Plan
+	return &plannedShard{
+		response: resp.Primary, mirror: resp.Mirror,
+		plan: retainShardPlan(resp.Primary, qviews.FromProtoShardID(plan.ShardId), workNodesFromPlan(plan), nil),
+	}
+}
+
 func TestDualPlanFailureAfterPrimaryOverload(t *testing.T) {
 	primaryErr := merr.WrapErrTooManyRequests(200, "primary queue")
 	for _, tc := range []struct {
@@ -330,19 +345,14 @@ func TestDualPlanFailureAfterPrimaryOverload(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resp := mirroredTestPlan(qviews.ShardID{ReplicaID: 1, VChannel: "channel"}, &viewpb.GetQueryPlanRequest{})
-			params := &shardExecParams{newAttempt: func() *shardBranchAttempt {
-				return &shardBranchAttempt{dispatchNode: func(_ context.Context, _ qviews.WorkNode, plan *viewpb.QueryPlan, _ qviews.ShardID) error {
-					if plan.Version.QueryVersion == 1 {
-						return primaryErr
-					}
-					return tc.targetErr
-				}}
-			}}
-			client := &shardViewQueryClient{}
-			result := client.executeDualPlan(t.Context(), nil, resp, params)
+			result := raceMirror(t.Context(), mirrorTestShard(resp), func(_ context.Context, branch *plannedShard, _ *batchResponses[int]) error {
+				if branch.plan.Version.QueryVersion == 1 {
+					return primaryErr
+				}
+				return tc.targetErr
+			})
 			require.Equal(t, tc.wantVersion, result.plan.Version.QueryVersion)
-			require.EqualValues(t, 3-tc.wantVersion, result.otherFailure.plan.Version.QueryVersion)
-			require.ErrorIs(t, result.otherFailure.err, map[int64]error{1: tc.targetErr, 2: primaryErr}[tc.wantVersion])
+			require.ErrorIs(t, result.err, map[int64]error{1: primaryErr, 2: tc.targetErr}[tc.wantVersion])
 			require.Equal(t, tc.wantVersion == 1, isOverloadErr(result.err))
 		})
 	}
@@ -366,7 +376,7 @@ func TestDeadMirrorWorkerRunsOnlyPrimary(t *testing.T) {
 
 func TestFailedMirrorAtMaximumWaitsForSessionRevision(t *testing.T) {
 	paramtable.Init()
-	for _, adaptive := range []bool{false} {
+	for _, adaptive := range []bool{false, true} {
 		t.Run(fmt.Sprintf("adaptive=%t", adaptive), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				changed := make(chan struct{})
@@ -396,6 +406,9 @@ func TestFailedMirrorAtMaximumWaitsForSessionRevision(t *testing.T) {
 					return nil, &viewerror.NodeSessionUnavailable{Cause: viewerror.ConvertViewError("SearchOnView", picker.ErrSubConnNotExist), Changed: changed}
 				}}
 				client := newShardViewQueryClient(2, planner, service)
+				if adaptive {
+					client.hedging.config = testHedging
+				}
 				result := make(chan error, 1)
 				go func() {
 					_, err := client.Search(t.Context(), &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{}, Reducer: newLegacySearchCollector()})
@@ -417,7 +430,7 @@ func TestFailedMirrorAtMaximumWaitsForSessionRevision(t *testing.T) {
 
 func TestMirrorMixedSessionFailures(t *testing.T) {
 	paramtable.Init()
-	for _, adaptive := range []bool{false} {
+	for _, adaptive := range []bool{false, true} {
 		for _, missing := range []int64{11, 12} {
 			for _, first := range []int64{11, 12} {
 				t.Run(fmt.Sprintf("adaptive=%t/missing=%d/first=%d", adaptive, missing, first), func(t *testing.T) {
@@ -456,6 +469,9 @@ func TestMirrorMixedSessionFailures(t *testing.T) {
 							}
 							return nil, status.Error(codes.Unavailable, "transient worker failure")
 						}})
+						if adaptive {
+							client.hedging.config = testHedging
+						}
 						done := make(chan error, 1)
 						go func() {
 							_, err := client.Search(t.Context(), &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{}, Reducer: newLegacySearchCollector()})
@@ -485,7 +501,7 @@ func TestMirrorMixedSessionFailures(t *testing.T) {
 
 func TestMirrorOverloadSequentialFailover(t *testing.T) {
 	paramtable.Init()
-	for _, mode := range []string{"ordinary"} {
+	for _, mode := range []string{"ordinary", "hedge"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var active atomic.Int32
@@ -494,6 +510,7 @@ func TestMirrorOverloadSequentialFailover(t *testing.T) {
 				planner := &legacyPlanClient{getQueryPlan: func(_ context.Context, vc string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 					shard := qviews.ShardID{VChannel: vc, ReplicaID: 1}
 					if req.BypassHandoff {
+						require.Equal(t, []int64{1}, req.GetRoutingConstraints().GetExcludedReplicaIds())
 						shard.ReplicaID = 2
 					}
 					if req.PrimaryOnly != (shard.ReplicaID == 2) || active.Load() != 0 {
@@ -515,6 +532,9 @@ func TestMirrorOverloadSequentialFailover(t *testing.T) {
 					}
 					return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success()}}, nil
 				}})
+				if mode == "hedge" {
+					client.hedging.config = testHedging
+				}
 				done := make(chan error, 1)
 				go func() {
 					_, err := client.Search(t.Context(), &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{}, Reducer: newLegacySearchCollector()})
@@ -544,27 +564,21 @@ func TestMirrorBackgroundFanoutDropsForegroundBudget(t *testing.T) {
 		resp.Mirror.WarmupTimeoutMs = 1000
 		filterStarted, finishFilter := make(chan struct{}), make(chan struct{})
 		ann := make(chan time.Time, 1)
-		params := &shardExecParams{newAttempt: func() *shardBranchAttempt {
-			return &shardBranchAttempt{
-				responses: &branchResponses{},
-				beforeDispatch: func(ctx context.Context, planned *viewpb.PlannedQuery, _ qviews.ShardID) error {
-					if planned.Plan.Version.QueryVersion == 2 {
-						close(filterStarted)
-						<-finishFilter
-					}
-					return ctx.Err()
-				},
-				dispatchNode: func(ctx context.Context, _ qviews.WorkNode, plan *viewpb.QueryPlan, _ qviews.ShardID) error {
-					if plan.Version.QueryVersion == 1 {
-						<-filterStarted
-					} else {
-						ann <- contextutil.QueryQueueDeadline(ctx)
-					}
-					return ctx.Err()
-				},
+		client := &shardViewQueryClient{}
+		result := raceMirror(ctx, mirrorTestShard(resp), func(ctx context.Context, branch *plannedShard, _ *batchResponses[int]) error {
+			if branch.plan.Version.QueryVersion == 2 {
+				close(filterStarted)
+				<-finishFilter
 			}
-		}}
-		result := (&shardViewQueryClient{}).executeDualPlan(ctx, nil, resp, params)
+			return client.fanOutToWorkNodes(ctx, branch.plan.WorkNodes, branch.response.Plan, branch.plan.ShardID, func(ctx context.Context, _ qviews.WorkNode, plan *viewpb.QueryPlan, _ qviews.ShardID) error {
+				if plan.Version.QueryVersion == 1 {
+					<-filterStarted
+				} else {
+					ann <- contextutil.QueryQueueDeadline(ctx)
+				}
+				return ctx.Err()
+			})
+		})
 		require.NoError(t, result.err)
 		<-ctx.Done()
 		close(finishFilter)
@@ -650,4 +664,66 @@ func TestMirrorSearchKeepsFilterResultsWithWinner(t *testing.T) {
 	require.EqualValues(t, 2, plan.Version.QueryVersion)
 	require.Len(t, collector.results[plan.ShardID.String()], 1)
 	require.EqualValues(t, 2, collector.results[plan.ShardID.String()][0].ScannedTotalBytes)
+}
+func TestMirrorAndHedgeCompeteForOneExtraAttempt(t *testing.T) {
+	paramtable.Init()
+	for _, hedgeFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("hedgeFirst=%t", hedgeFirst), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				release := make(chan struct{})
+				var planners atomic.Int32
+				planner := &legacyPlanClient{getQueryPlan: func(_ context.Context, vc string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+					n := planners.Add(1)
+					shard := qviews.ShardID{VChannel: vc, ReplicaID: int64(n)}
+					resp := mirroredTestPlan(shard, req)
+					// Phase 2 can only hedge once Phase 1 returns. A speculative
+					// replan must ignore an unexpected mirror in its response.
+					if n == 1 && hedgeFirst {
+						resp.Mirror = nil
+					}
+					if n > 1 && (!req.PrimaryOnly || !req.BypassHandoff) {
+						t.Error("hedge did not request primary only")
+					}
+					return resp, nil
+				}}
+				type call struct{ replica, version int64 }
+				started := make(chan call, 4)
+				service := &legacyServiceClient{searchOnView: func(ctx context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+					started <- call{req.ShardId.ReplicaId, req.Version.QueryVersion}
+					select {
+					case <-release:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+					return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success()}}, nil
+				}}
+				client := newShardViewQueryClient(2, planner, service)
+				client.hedging.config = testHedging
+				done := make(chan error, 1)
+				go func() {
+					_, err := client.Search(t.Context(), &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{}, Reducer: newLegacySearchCollector()})
+					done <- err
+				}()
+				synctest.Wait()
+				time.Sleep(time.Second)
+				synctest.Wait()
+				if hedgeFirst {
+					require.EqualValues(t, 2, planners.Load())
+
+					synctest.Wait()
+				} else {
+					require.EqualValues(t, 1, planners.Load())
+				}
+				require.Len(t, started, 2)
+				calls := []call{<-started, <-started}
+				if hedgeFirst {
+					require.ElementsMatch(t, []call{{1, 1}, {2, 1}}, calls)
+				} else {
+					require.ElementsMatch(t, []call{{1, 1}, {1, 2}}, calls)
+				}
+				close(release)
+				require.NoError(t, <-done)
+			})
+		})
+	}
 }

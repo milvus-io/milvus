@@ -6,8 +6,11 @@
 It may be injected through `ViewQueryClientConfig.CircuitBreaker` to share state
 across multiple clients. StreamingNode retains replica/View selection and stores
 no client health state. A planning attempt carries a fresh immutable
-`QueryRoutingConstraints`: excluded QN IDs and excluded `(replica_id, version)`
-identities scoped to the request's vchannel. Versions include DataVersion.
+`QueryRoutingConstraints` containing excluded QN IDs and excluded
+`(replica_id, version)` identities scoped to the request's vchannel.
+Versions include DataVersion. A hedge or overload failover adds the original
+replica to `excluded_replica_ids` for that attempt only. Overload and these
+replica exclusions never enter the shared tables.
 
 This unpublished protocol replaces GetQueryPlanRequest.shard_id with string
 vchannel at field 2. QueryPlan and execution RPCs retain actual ShardID.
@@ -69,7 +72,9 @@ evicts the oldest View or declines a new session record. Request-local exclusion
 continue to protect the request in either case. Reads do not renew TTLs. Late
 RPC observations beyond their exclusion lifetime are discarded.
 
-All-excluded admission waits poll at most once per second to notice newly
+An all-excluded hedge leaves the primary running. An all-excluded overload
+failover returns the original overload. Ordinary all-excluded admission
+waits poll at most once per second to notice newly
 published Views, and wake early on picker or breaker changes. A five-second per-call total
 wait budget and the caller context bound these waits; they do not consume the
 normal execution-attempt budget. No load-info request is issued for this error.

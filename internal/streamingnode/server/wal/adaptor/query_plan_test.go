@@ -73,6 +73,17 @@ func TestQueryPlanForwardsHandoffRetryAndExactSchema(t *testing.T) {
 	}
 }
 
+func TestQueryPlanReturnsAlternativeReplicaHint(t *testing.T) {
+	w := &walAdaptorImpl{roWALAdaptorImpl: &roWALAdaptorImpl{availableCtx: t.Context(), lifetime: typeutil.NewLifetime()}, queryViewHandler: &snview.SNQueryViewHandler{}}
+	for _, alternative := range []bool{true, false} {
+		patch := mockey.Mock((*lb.QueryViewLB).Select).Return(&viewpb.GetQueryPlanResponse{}, alternative, nil).Build()
+		resp, err := w.GetQueryPlan(t.Context(), &viewpb.GetQueryPlanRequest{Vchannel: "p_1v0"})
+		patch.UnPatch()
+		require.NoError(t, err)
+		require.Equal(t, alternative, resp.HasAlternativeReplica)
+	}
+}
+
 func TestPlanningAllExcludedDoesNotExecuteInlineStatistics(t *testing.T) {
 	patch := mockey.Mock((*lb.QueryViewLB).Acquire).To(func(_ *lb.QueryViewLB, _ context.Context, route lb.RouteRequest, _ map[int64]struct{}) (*snview.QueryViewLease, error) {
 		require.Equal(t, "p_1v0", route.VChannel)

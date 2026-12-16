@@ -106,6 +106,21 @@ func TestCircuitBreakerIgnoresNonAttributedFailuresAndBoundsMemory(t *testing.T)
 	require.NotContains(t, b.views, "a")
 }
 
+func TestOverloadDoesNotExcludeNodeOrView(t *testing.T) {
+	b := NewQueryViewCircuitBreaker(QueryViewCircuitBreakerConfig{})
+	ctx, a := beginBreakerTest(t, b, "a")
+	overload := viewerror.NewGRPCStatusFromError(merr.ErrServiceTooManyRequests).Err()
+	for _, err := range []error{merr.ErrServiceTooManyRequests, overload, &viewerror.NodeSessionUnavailable{Cause: overload, Gone: true}} {
+		b.observe(ctx, qviews.NewQueryNode(11), breakerTestKey("a", 1, 1, 1), time.Now(), err)
+	}
+	require.Empty(t, a.failedNodes)
+	require.Empty(t, a.failedViews)
+	_, next := beginBreakerTest(t, b, "a")
+	require.Empty(t, next.constraints.GetExcludedQueryNodeIds())
+	require.Empty(t, next.constraints.GetExcludedQueryViews())
+	require.Empty(t, next.constraints.GetExcludedReplicaIds())
+}
+
 func TestCircuitBreakerWaitCancellation(t *testing.T) {
 	b := NewQueryViewCircuitBreaker(QueryViewCircuitBreakerConfig{})
 	_, attempt := beginBreakerTest(t, b, "a")

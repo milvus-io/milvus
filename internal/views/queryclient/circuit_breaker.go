@@ -184,7 +184,8 @@ func (b *QueryViewCircuitBreaker) observe(ctx context.Context, qn qviews.QueryNo
 	}
 	var missing *viewerror.NodeSessionUnavailable
 	isViewFailure := viewUnavailable(err)
-	if !isViewFailure && !errors.As(err, &missing) {
+	// The structured overload status takes precedence over wrapper evidence.
+	if (!isViewFailure && !errors.As(err, &missing)) || isOverloadErr(err) {
 		return
 	}
 	b.mu.Lock()

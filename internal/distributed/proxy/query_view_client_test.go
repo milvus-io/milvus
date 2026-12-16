@@ -19,6 +19,7 @@ package grpcproxy
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
@@ -130,6 +131,7 @@ func TestDefaultProxyViewQueryClientHookInitFailure(t *testing.T) {
 		mockey.Mock(querynodehandler.NewClient).Return(&startupQueryNodeClient{viewClient: &startupQueryViewClient{}}).Build()
 		mockey.Mock(queryclient.NewLegacyViewQueryClient).To(func(cfg queryclient.ViewQueryClientConfig, _ queryclient.QueryPlanClient, service queryclient.ViewQueryServiceClient, _ resolver.ShardResolver) queryclient.Client {
 			require.Nil(t, cfg.QueryHook)
+			require.NotNil(t, cfg.HedgingConfig)
 			nodes, _ := service.UnavailableQueryNodes()
 			require.Equal(t, []int64{11}, nodes)
 			return &fakeViewQueryClient{}
@@ -146,4 +148,19 @@ func TestDefaultProxyViewQueryClientHookInitFailure(t *testing.T) {
 		require.ErrorIs(t, err, merr.ErrServiceInternal)
 		require.Zero(t, watch.Times())
 	})
+}
+
+func TestProxyHedgingConfigRefresh(t *testing.T) {
+	params := paramtable.Get()
+	enabled, delay := &params.ProxyCfg.HedgingEnabled, &params.ProxyCfg.HedgingMinDelay
+	oldEnabled, oldDelay := enabled.GetValue(), delay.GetValue()
+	t.Cleanup(func() {
+		require.NoError(t, params.Save(enabled.Key, oldEnabled))
+		require.NoError(t, params.Save(delay.Key, oldDelay))
+	})
+	require.NoError(t, params.Save(enabled.Key, "true"))
+	require.NoError(t, params.Save(delay.Key, "17ms"))
+	require.Equal(t, queryclient.HedgingConfig{Enabled: true, MinDelay: 17 * time.Millisecond}, proxyHedgingConfig())
+	require.NoError(t, params.Save(enabled.Key, "false"))
+	require.False(t, proxyHedgingConfig().Enabled)
 }

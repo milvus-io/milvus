@@ -53,7 +53,20 @@ func TestEmptyRoutingConstraintsExcludeNothing(t *testing.T) {
 		exclusions := NewQueryRoutingExclusions("a", constraints)
 		require.Nil(t, exclusions)
 		require.False(t, exclusions.ExcludesNode(1))
+		require.False(t, exclusions.ExcludesReplica(1))
 		require.False(t, exclusions.ExcludesView(QueryViewKey{}))
 		require.False(t, exclusions.ExcludesPlan(nil))
 	}
+}
+
+func TestReplicaExclusionsAreRequestLocal(t *testing.T) {
+	constraints := &viewpb.QueryRoutingConstraints{ExcludedReplicaIds: []int64{1, 2, 2}}
+	exclusions := NewQueryRoutingExclusions("a", constraints)
+	constraints.ExcludedReplicaIds[0] = 3
+	require.True(t, exclusions.ExcludesReplica(1))
+	require.True(t, exclusions.ExcludesReplica(2))
+	require.False(t, exclusions.ExcludesReplica(3))
+	require.False(t, exclusions.ExcludesNode(1))
+	require.True(t, exclusions.ExcludesPlan(&viewpb.QueryPlan{ShardId: &viewpb.ShardID{Vchannel: "a", ReplicaId: 1}}))
+	require.False(t, NewQueryRoutingExclusions("a", constraints).ExcludesReplica(1))
 }

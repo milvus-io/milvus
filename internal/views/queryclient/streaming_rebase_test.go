@@ -552,7 +552,7 @@ func TestHybridReceiveFailureDoesNotReplanShard(t *testing.T) {
 		plans.Add(1)
 		plan := legacySearchPlan(shard, qviews.NewQueryNode(11))
 		plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: request}
-		return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
+		return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}, HasAlternativeReplica: true}, nil
 	}}
 	var children []*fakeSearchStream
 	service := &legacyServiceClient{searchOnViewStream: func(context.Context, qviews.WorkNode, *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {
@@ -561,6 +561,8 @@ func TestHybridReceiveFailureDoesNotReplanShard(t *testing.T) {
 		return child, nil
 	}}
 	client := newShardViewQueryClient(3, source, service)
+	// Independent receive races could mix snapshots across sub-searches.
+	client.hedging.config = func() HedgingConfig { return HedgingConfig{Enabled: true} }
 	streams, _, err := client.SearchStreams(t.Context(), &ShardSearchRequest{VChannel: "p_1v0", Req: request}, 128)
 	require.NoError(t, err)
 	_, err = streams[0].Recv()

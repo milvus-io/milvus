@@ -18,6 +18,8 @@ const defaultMaxRetries = 3
 
 // ViewQueryClientConfig holds configuration for the ViewQueryClient.
 type ViewQueryClientConfig struct {
+	// HedgingConfig reads live settings. A nil callback disables hedging.
+	HedgingConfig func() HedgingConfig
 	// QueryHook is initialized and owned by the hosting process.
 	QueryHook optimizers.QueryHook
 	// LoadInfoClient confirms current load intent when no usable View exists.

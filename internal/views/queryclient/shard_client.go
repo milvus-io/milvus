@@ -16,15 +16,12 @@ import (
 	commonpb "github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/agg"
-	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
-	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/views/queryclient/reducer"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
-	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -43,6 +40,7 @@ import (
 // Search and Query use the existing batch executeShard path. SearchStreams
 // opens one request-scoped per-vchannel ReduceStream per Search sub-request.
 type shardViewQueryClient struct {
+	hedging            hedgeController
 	queryHook          optimizers.QueryHook
 	maxRetries         int
 	loadChecks         *collectionLoadChecks
@@ -105,6 +103,7 @@ func (s *shardReduceStream[T]) Recv() (T, error) {
 		chunk, err := s.stream.Recv()
 		if err == nil {
 			s.emitted = true
+			s.restart = nil // Release the request and retry state on the ownership boundary.
 			return chunk, nil
 		}
 		if errors.Is(err, io.EOF) || s.emitted || s.restart == nil || (!retryableQueryError(err) && !isOverloadErr(err)) {
@@ -200,501 +199,6 @@ type ShardQueryRequest struct {
 	registerCancel func(context.CancelFunc) // Registers worker cancellation during initial setup only.
 }
 
-// Search executes Phase 1 + Phase 2 for a single shard's search.
-// StreamingNode selects the replica. Results are fed into the provided reducer.
-// Returns the ShardPlan for potential requery.
-func (s *shardViewQueryClient) Search(ctx context.Context, req *ShardSearchRequest) (*ShardPlan, error) {
-	return s.executeShard(ctx, req.VChannel, s.searchParams(req))
-}
-
-func (s *shardViewQueryClient) searchParams(req *ShardSearchRequest) *shardExecParams {
-	input := req.Req
-	collectUsage := input.GetCollectSearchReadUsage()
-	params := &shardExecParams{
-		collectionID:     input.CollectionID,
-		consistencyLevel: input.ConsistencyLevel,
-		mvcc:             req.MVCC,
-		barrierMVCC:      req.BarrierMVCC,
-		retryErrors:      req.retryErrors,
-		buildPlanReq: func(vchannel string) *viewpb.GetQueryPlanRequest {
-			return &viewpb.GetQueryPlanRequest{
-				CollectionId: input.CollectionID,
-				Vchannel:     vchannel,
-				PartitionIds: input.PartitionIDs,
-				Request: &viewpb.GetQueryPlanRequest_LegacySearchRequest{
-					LegacySearchRequest: input,
-				},
-			}
-		},
-	}
-	channelCount := req.TotalChannelNum
-	newBranch := func(add func(qviews.ShardID, *viewpb.SearchOnViewResponse) error) *shardBranchAttempt {
-		var buffer *branchResponses
-		if add == nil {
-			buffer = &branchResponses{}
-			add = func(shard qviews.ShardID, resp *viewpb.SearchOnViewResponse) error {
-				if resp.GetLegacyResults() == nil {
-					return merr.WrapErrServiceInternalMsg("missing legacy search result for shard %s", shard.String())
-				}
-				if err := merr.Error(resp.GetLegacyResults().GetStatus()); err != nil {
-					return err
-				}
-				buffer.mu.Lock()
-				if !buffer.discarded {
-					buffer.search = append(buffer.search, resp)
-				}
-				buffer.mu.Unlock()
-				return nil
-			}
-		}
-		var stage twoStageSearch
-		return &shardBranchAttempt{
-			beforeDispatch: func(ctx context.Context, response *viewpb.PlannedQuery, shardID qviews.ShardID) error {
-				stage = twoStageSearch{}
-				return s.prepareTwoStageSearch(ctx, response, shardID, channelCount, &stage)
-			},
-			dispatchNode: func(ctx context.Context, node qviews.WorkNode, plan *viewpb.QueryPlan, shardID qviews.ShardID) error {
-				resp, err := s.queryServiceClient.SearchOnView(ctx, node, &viewpb.SearchOnViewRequest{
-					ExecutionOptions: stage.options,
-					LegacyReq:        legacySearchRequestForNode(plan, node),
-					SegmentSelection: qviews.WorkNodeSelection(plan, node).GetSegmentSelection(),
-					SubSelections:    qviews.WorkNodeSelection(plan, node).GetSubSelections(),
-					ShardId:          shardID.IntoProto(),
-					Version:          plan.Version,
-					Mvcc:             plan.GetMvcc(),
-				})
-				if err != nil {
-					return err
-				}
-				if collectUsage && merr.Ok(resp.GetLegacyResults().GetStatus()) {
-					if err := stage.mergeReadUsage(node, resp.GetLegacyResults()); err != nil {
-						return err
-					}
-				}
-				stage.mergeFeatures(node, resp)
-				return add(shardID, resp)
-			},
-			responses: buffer,
-		}
-	}
-	params.newAttempt = func() *shardBranchAttempt { return newBranch(nil) }
-
-	params.commit = req.commit
-	params.resetShard = req.Reducer.ResetShard
-	direct := newBranch(req.Reducer.Add)
-	params.beforeDispatch, params.dispatchNode = direct.beforeDispatch, direct.dispatchNode
-	return params
-}
-
-func (req *ShardSearchRequest) commit(result branchResult) error {
-	return commitResponses(result.plan.ShardID, result.responses.search, req.Reducer.Add, req.Reducer.ResetShard)
-}
-
-// SearchStreams returns one per-vchannel ReduceStream per sub-search, or one
-// stream for ordinary Search. All streams share the same optimized QueryPlan.
-func (s *shardViewQueryClient) SearchStreams(
-	ctx context.Context,
-	req *ShardSearchRequest,
-	chunkBytes int,
-) ([]searchreducestream.ReduceStream, *ShardPlan, error) {
-	if req == nil || req.Req == nil {
-		return nil, nil, merr.WrapErrServiceInternalMsg("SearchStreams requires a Search request")
-	}
-	if ctx.Err() != nil {
-		return nil, nil, ctx.Err()
-	}
-	// Copy the request without setup coordination so the retry closure cannot retain it.
-	setupCtx, registerCancel := req.setupCtx, req.registerCancel
-	request := *req
-	request.setupCtx, request.registerCancel = nil, nil
-	req = &request
-
-	requests := []*internalpb.SearchRequest{req.Req}
-	var err error
-	if req.Req.GetIsAdvanced() {
-		requests, err = viewquery.BuildSubSearchRequests(req.Req)
-		if err != nil {
-			return nil, nil, err
-		}
-	}
-	retry := &shardRetryState{}
-	open := func(planCtx context.Context, registerCancel func(context.CancelFunc)) ([]searchreducestream.ReduceStream, []context.CancelFunc, *ShardPlan, error) {
-		children := make([][]searchreducestream.ReduceStream, len(requests))
-		var mu sync.Mutex
-		var plannedRequests []*internalpb.SearchRequest
-		// Holds filter-stage results and ANN options for the current shard attempt.
-		var stage twoStageSearch
-		// Each sub-search owns its worker context; all its workers share it.
-		var workerContexts []context.Context
-		var workerCancels []context.CancelFunc
-		// A failed worker open cancels every sub-search in this vchannel attempt.
-		cancelWorkers := func() {
-			for _, cancel := range workerCancels {
-				cancel()
-			}
-		}
-		plan, err := s.executeShard(planCtx, req.VChannel, &shardExecParams{
-			collectionID:     req.Req.GetCollectionID(),
-			consistencyLevel: req.Req.GetConsistencyLevel(),
-			mvcc:             req.MVCC,
-			barrierMVCC:      req.BarrierMVCC,
-			retryErrors:      req.retryErrors,
-			retryState:       retry,
-			cancelStreams:    cancelWorkers,
-			buildPlanReq: func(vchannel string) *viewpb.GetQueryPlanRequest {
-				return &viewpb.GetQueryPlanRequest{
-					CollectionId: req.Req.GetCollectionID(), Vchannel: vchannel, PartitionIds: req.Req.GetPartitionIDs(),
-					Request: &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: req.Req},
-				}
-			},
-			consumeResponse: func(response *viewpb.GetQueryPlanResponse) error {
-				plannedRequests = []*internalpb.SearchRequest{response.GetPrimary().GetPlan().GetLegacySearchRequest()}
-				if req.Req.GetIsAdvanced() {
-					var err error
-					plannedRequests, err = viewquery.BuildSubSearchRequests(response.GetPrimary().GetPlan().GetLegacySearchRequest())
-					if err != nil {
-						return err
-					}
-				}
-				if len(requests) != len(plannedRequests) {
-					return merr.WrapErrServiceInternalMsg("Hybrid QueryPlan changed the sub-search count")
-				}
-				return nil
-			},
-			beforeDispatch: func(planCtx context.Context, response *viewpb.PlannedQuery, shardID qviews.ShardID) error {
-				// Retry with fresh filter results; eligible searches prepare ANN parameters before opening streams.
-				stage = twoStageSearch{}
-				if err := s.prepareTwoStageSearch(planCtx, response, shardID, req.TotalChannelNum, &stage); err != nil {
-					return err
-				}
-				if !req.Req.GetIsAdvanced() {
-					// Preparation may replace the plan request captured by consumeResponse.
-					plannedRequests[0] = response.GetPlan().GetLegacySearchRequest()
-				}
-				// Streams outlive plan setup but stay on the WAL replica that supplied this plan.
-				streamCtx := context.WithValue(contextutil.WithQueryWALReplica(ctx, contextutil.QueryWALReplica(planCtx)), routingAttemptKey{}, planCtx.Value(routingAttemptKey{}))
-				workerContexts = make([]context.Context, len(requests))
-				workerCancels = make([]context.CancelFunc, len(requests))
-				for i := range requests {
-					workerContexts[i], workerCancels[i] = context.WithCancel(streamCtx) //nolint:gosec // G118: the shard stream owns the cancel after setup; failures cancel it earlier.
-					if registerCancel != nil {
-						registerCancel(workerCancels[i])
-					}
-				}
-				return nil
-			},
-			dispatchNode: func(_ context.Context, node qviews.WorkNode, plan *viewpb.QueryPlan, shardID qviews.ShardID) error {
-				selection := qviews.WorkNodeSelection(plan, node)
-				for index, plannedRequest := range plannedRequests {
-					if req.Req.GetIsAdvanced() && plan.GetLegacySearchRequest().GetSubReqs()[index].GetSkip() {
-						continue
-					}
-					segmentSelection := selection.GetSegmentSelection()
-					if req.Req.GetIsAdvanced() && len(selection.GetSubSelections()) > 0 {
-						if len(selection.GetSubSelections()) != len(requests) {
-							return merr.WrapErrServiceInternalMsg("Hybrid QueryPlan changed the sub-selection count")
-						}
-						segmentSelection = selection.GetSubSelections()[index]
-					}
-					workerRequest := proto.Clone(plannedRequest).(*internalpb.SearchRequest)
-					workerRequest.MvccTimestamp = legacyMVCCForNode(plan.GetMvcc(), node)
-					stream, err := s.queryServiceClient.SearchOnViewStream(workerContexts[index], node, &viewpb.SearchOnViewRequest{
-						LegacyReq: workerRequest, SegmentSelection: segmentSelection, ShardId: shardID.IntoProto(),
-						Version: plan.Version, Mvcc: plan.GetMvcc(), StreamChunkBytes: int64(chunkBytes), ExecutionOptions: stage.options,
-					})
-					if err != nil {
-						return err
-					}
-					if stream == nil {
-						return merr.WrapErrServiceInternalMsg("SearchOnViewStream returned a nil stream for work node %s", node.String())
-					}
-					mu.Lock()
-					child := &workerReduceStream[*internalpb.SearchResults]{
-						ReduceStream: stream, node: node, shardID: shardID,
-					}
-					if stage.filters != nil {
-						// Include filter costs and feature bits once per worker, not once per Chunk.
-						child.onFirstChunk = func(chunk *internalpb.SearchResults) {
-							stage.mergeFeatures(node, &viewpb.SearchOnViewResponse{LegacyResults: chunk})
-						}
-					}
-					children[index] = append(children[index], child)
-					mu.Unlock()
-				}
-				return nil
-			},
-			resetShard: func(qviews.ShardID) {
-				for index, streams := range children {
-					for _, stream := range streams {
-						stream.Close()
-					}
-					children[index] = nil
-				}
-			},
-		})
-		streams := make([]searchreducestream.ReduceStream, 0, len(requests))
-		for index, request := range requests {
-			var reducedStream searchreducestream.ReduceStream
-			if err == nil {
-				reducedStream, err = searchreducestream.NewShardReduceStream(request, children[index], chunkBytes)
-			}
-			if err != nil {
-				cancelWorkers()
-				for _, childStreams := range children {
-					for _, childStream := range childStreams {
-						if closeErr := childStream.Close(); closeErr != nil {
-							mlog.Warn(ctx, "failed to close Search child stream after setup failure", mlog.Err(closeErr))
-						}
-					}
-				}
-				for _, stream := range streams {
-					if closeErr := stream.Close(); closeErr != nil {
-						mlog.Warn(ctx, "failed to close Search shard stream after setup failure", mlog.Err(closeErr))
-					}
-				}
-				return nil, nil, nil, err
-			}
-			streams = append(streams, reducedStream)
-			children[index] = nil // Ownership transferred; avoid closing workers twice if a later constructor fails.
-		}
-
-		return streams, workerCancels, plan, nil
-	}
-	// Only initial setup uses setupCtx; receive-time retries use the shard context.
-	planCtx := setupCtx
-	if planCtx == nil {
-		planCtx = ctx
-	}
-	if req.Req.GetIsAdvanced() {
-		streams, cancels, plan, err := open(planCtx, registerCancel)
-		if err != nil {
-			return nil, nil, err
-		}
-		for i := range streams {
-			streams[i] = &shardReduceStream[*internalpb.SearchResults]{
-				stream: streams[i], ctx: ctx, cancel: cancels[i], plan: plan,
-			}
-		}
-		return streams, plan, nil
-	}
-	ctx, cancel := context.WithCancel(ctx)
-	streams, workerCancels, plan, err := open(planCtx, registerCancel)
-	if err != nil {
-		cancel()
-		return nil, nil, err
-	}
-	streams[0] = &shardReduceStream[*internalpb.SearchResults]{
-		stream: streams[0], ctx: ctx, cancel: cancel, workerCancel: workerCancels[0], plan: plan,
-		restart: func(err error) (reduce.ReduceStream[*internalpb.SearchResults], context.CancelFunc, *ShardPlan, error) {
-			if err := retry.prepareStreamRetry(err); err != nil {
-				return nil, nil, nil, err
-			}
-			next, cancels, nextPlan, err := open(ctx, nil)
-			if err != nil {
-				return nil, nil, nil, err
-			}
-			return next[0], cancels[0], nextPlan, nil
-		},
-	}
-	return streams, plan, nil
-}
-
-// Query executes Phase 1 + Phase 2 for a single shard's query (retrieve).
-// StreamingNode selects the replica. Results are fed into the provided reducer.
-// Returns the ShardPlan for potential requery.
-func (s *shardViewQueryClient) Query(ctx context.Context, req *ShardQueryRequest) (*ShardPlan, error) {
-	return s.executeShard(ctx, req.VChannel, s.queryParams(req))
-}
-
-func (s *shardViewQueryClient) queryParams(req *ShardQueryRequest) *shardExecParams {
-	input := req.Req
-	collectUsage := input.GetCollectQueryReadUsage()
-	params := &shardExecParams{
-		collectionID:     input.CollectionID,
-		consistencyLevel: input.ConsistencyLevel,
-		mvcc:             req.MVCC,
-		barrierMVCC:      req.BarrierMVCC,
-		retryErrors:      req.retryErrors,
-		buildPlanReq: func(vchannel string) *viewpb.GetQueryPlanRequest {
-			return &viewpb.GetQueryPlanRequest{
-				CollectionId: input.CollectionID,
-				Vchannel:     vchannel,
-				PartitionIds: input.PartitionIDs,
-				Request: &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{
-					LegacyRetrieveRequest: input,
-				},
-			}
-		},
-	}
-	newBranch := func(add func(qviews.ShardID, *viewpb.QueryOnViewResponse) error) *shardBranchAttempt {
-		var buffer *branchResponses
-		if add == nil {
-			buffer = &branchResponses{}
-			add = func(shard qviews.ShardID, resp *viewpb.QueryOnViewResponse) error {
-				if resp.GetLegacyResults() == nil {
-					return merr.WrapErrServiceInternalMsg("missing legacy query result for shard %s", shard.String())
-				}
-				if err := merr.Error(resp.GetLegacyResults().GetStatus()); err != nil {
-					return err
-				}
-				buffer.mu.Lock()
-				if !buffer.discarded {
-					buffer.query = append(buffer.query, resp)
-				}
-				buffer.mu.Unlock()
-				return nil
-			}
-		}
-
-		return &shardBranchAttempt{
-			dispatchNode: func(ctx context.Context, node qviews.WorkNode, plan *viewpb.QueryPlan, shardID qviews.ShardID) error {
-				resp, err := s.queryServiceClient.QueryOnView(ctx, node, &viewpb.QueryOnViewRequest{
-					LegacyReq:        legacyRetrieveRequestForNode(plan, node),
-					SegmentSelection: qviews.WorkNodeSelection(plan, node).GetSegmentSelection(),
-					ShardId:          shardID.IntoProto(),
-					Version:          plan.Version,
-					Mvcc:             plan.GetMvcc(),
-				})
-				if err != nil {
-					return err
-				}
-
-				if !collectUsage && isEmptySuccessfulQueryResponse(resp) {
-					return nil
-				}
-				return add(shardID, resp)
-			},
-			responses: buffer,
-		}
-	}
-	params.newAttempt = func() *shardBranchAttempt { return newBranch(nil) }
-
-	params.commit = req.commit
-	params.resetShard = req.Reducer.ResetShard
-	direct := newBranch(req.Reducer.Add)
-	params.beforeDispatch, params.dispatchNode = direct.beforeDispatch, direct.dispatchNode
-	return params
-}
-
-func (req *ShardQueryRequest) commit(result branchResult) error {
-	return commitResponses(result.plan.ShardID, result.responses.query, req.Reducer.Add, req.Reducer.ResetShard)
-}
-
-// QueryStream opens the SN/QN child streams for one vchannel and returns its
-// request-scoped Query ReduceStream without consuming output.
-func (s *shardViewQueryClient) QueryStream(
-	ctx context.Context,
-	req *ShardQueryRequest,
-	chunkBytes int,
-) (queryreducestream.ReduceStream, *ShardPlan, error) {
-	if req == nil || req.Req == nil {
-		return nil, nil, merr.WrapErrServiceInternalMsg("QueryStream requires a Query request")
-	}
-
-	if ctx.Err() != nil {
-		return nil, nil, ctx.Err()
-	}
-	// Copy the request without setup coordination so the retry closure cannot retain it.
-	setupCtx, registerCancel := req.setupCtx, req.registerCancel
-	request := *req
-	request.setupCtx, request.registerCancel = nil, nil
-	req = &request
-	ctx, cancel := context.WithCancel(ctx)
-	retry := &shardRetryState{}
-	open := func(planCtx context.Context, registerCancel func(context.CancelFunc)) (queryreducestream.ReduceStream, context.CancelFunc, *ShardPlan, error) {
-		var children []queryreducestream.ReduceStream
-		var mu sync.Mutex
-		// The attempt's workers share this context, which the shard stream owns on success.
-		var workerCtx context.Context
-		var workerCancel context.CancelFunc
-		// The context is created only after planning succeeds.
-		cancelWorkers := func() {
-			if workerCancel != nil {
-				workerCancel()
-			}
-		}
-		plan, err := s.executeShard(planCtx, req.VChannel, &shardExecParams{
-			collectionID:     req.Req.GetCollectionID(),
-			consistencyLevel: req.Req.GetConsistencyLevel(),
-			mvcc:             req.MVCC,
-			barrierMVCC:      req.BarrierMVCC,
-			retryErrors:      req.retryErrors,
-			retryState:       retry,
-			cancelStreams:    cancelWorkers,
-			buildPlanReq: func(vchannel string) *viewpb.GetQueryPlanRequest {
-				return &viewpb.GetQueryPlanRequest{
-					CollectionId: req.Req.GetCollectionID(), Vchannel: vchannel, PartitionIds: req.Req.GetPartitionIDs(),
-					Request: &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: req.Req},
-				}
-			},
-			beforeDispatch: func(planCtx context.Context, _ *viewpb.PlannedQuery, _ qviews.ShardID) error {
-				workerCtx, workerCancel = context.WithCancel(context.WithValue(contextutil.WithQueryWALReplica(ctx, contextutil.QueryWALReplica(planCtx)), routingAttemptKey{}, planCtx.Value(routingAttemptKey{})))
-				if registerCancel != nil {
-					registerCancel(workerCancel)
-				}
-				return nil
-			},
-			dispatchNode: func(_ context.Context, node qviews.WorkNode, plan *viewpb.QueryPlan, shardID qviews.ShardID) error {
-				stream, err := s.queryServiceClient.QueryOnViewStream(workerCtx, node, &viewpb.QueryOnViewRequest{
-					LegacyReq: legacyRetrieveRequestForNode(plan, node), SegmentSelection: qviews.WorkNodeSelection(plan, node).GetSegmentSelection(),
-					ShardId: shardID.IntoProto(), Version: plan.Version, Mvcc: plan.GetMvcc(), StreamChunkBytes: int64(chunkBytes),
-				})
-				if err != nil {
-					return err
-				}
-				if stream == nil {
-					return merr.WrapErrServiceInternalMsg("QueryOnViewStream returned a nil stream for work node %s", node.String())
-				}
-				mu.Lock()
-				children = append(children, &workerReduceStream[*internalpb.RetrieveResults]{
-					ReduceStream: stream, node: node, shardID: shardID,
-				})
-				mu.Unlock()
-				return nil
-			},
-			resetShard: func(qviews.ShardID) {
-				for _, stream := range children {
-					stream.Close()
-				}
-				children = nil
-			},
-		})
-		var reducedStream queryreducestream.ReduceStream
-		if err == nil {
-			reducedStream, err = queryreducestream.NewShardReduceStream(req.Req, req.Schema, children, chunkBytes)
-		}
-		if err != nil {
-			cancelWorkers()
-			for _, childStream := range children {
-				if closeErr := childStream.Close(); closeErr != nil {
-					mlog.Warn(ctx, "failed to close Query child stream after setup failure", mlog.Err(closeErr))
-				}
-			}
-			return nil, nil, nil, err
-		}
-		return reducedStream, workerCancel, plan, nil
-	}
-	// Only initial setup uses setupCtx; receive-time retries use the shard context.
-	planCtx := setupCtx
-	if planCtx == nil {
-		planCtx = ctx
-	}
-	stream, workerCancel, plan, err := open(planCtx, registerCancel)
-	if err != nil {
-		cancel()
-		return nil, nil, err
-	}
-	return &shardReduceStream[*internalpb.RetrieveResults]{
-		stream: stream, ctx: ctx, cancel: cancel, workerCancel: workerCancel, plan: plan,
-		restart: func(err error) (reduce.ReduceStream[*internalpb.RetrieveResults], context.CancelFunc, *ShardPlan, error) {
-			if err := retry.prepareStreamRetry(err); err != nil {
-				return nil, nil, nil, err
-			}
-			return open(ctx, nil)
-		},
-	}, plan, nil
-}
-
 // ============================================================================
 // Shared shard execution framework
 // ============================================================================
@@ -702,26 +206,30 @@ func (s *shardViewQueryClient) QueryStream(
 // shardExecParams parameterizes the per-shard Phase 1 + Phase 2 execution.
 // Search and Query use executeShard with these callbacks.
 type shardExecParams struct {
-	newAttempt       func() *shardBranchAttempt
-	commit           func(branchResult) error
 	collectionID     int64                     // Collection used for load-state checks.
 	consistencyLevel commonpb.ConsistencyLevel // Consistency requested when MVCC is not supplied.
 	mvcc             *viewpb.QueryPlanMVCC     // Optional executor snapshot retained by the caller.
 	barrierMVCC      uint64                    // Optional consistency barrier, exclusive with mvcc.
 	retryErrors      []error                   // Worker failures from previous whole-Proxy attempts.
 	retryState       *shardRetryState          // Streaming keeps setup and receive retries in one budget.
-	cancelStreams    func()                    // Cancels worker opens in a failed streaming attempt.
-	// buildPlanReq creates the GetQueryPlanRequest for a target shard.
-	buildPlanReq func(vchannel string) *viewpb.GetQueryPlanRequest
-	// consumeResponse accepts inline SN results before worker dispatch.
-	consumeResponse func(*viewpb.GetQueryPlanResponse) error
-	// beforeDispatch runs attempt-local preparatory execution before ANN fanout.
-	beforeDispatch func(context.Context, *viewpb.PlannedQuery, qviews.ShardID) error
-	// dispatchNode executes a Phase 2 RPC on a single work node.
-	// Called concurrently for each work node in the plan.
-	dispatchNode func(ctx context.Context, node qviews.WorkNode, plan *viewpb.QueryPlan, shardID qviews.ShardID) error
-	// resetShard resets the reducer state for the given shard on retry.
-	resetShard func(shardID qviews.ShardID)
+
+	allowMirror  bool   // Only batch Search and Query can race a warmup plan.
+	hedgeOp      string // Empty for statistics and hybrid streams.
+	buildPlanReq func(string) *viewpb.GetQueryPlanRequest
+	execute      func(context.Context, *plannedShard, *hedgeRound) (*ShardPlan, error)
+}
+
+// Each Phase 1 result owns its worker plan, routing observations and WAL binding.
+type plannedShard struct {
+	response       *viewpb.PlannedQuery
+	mirror         *viewpb.MirrorExecution
+	hasAlternative bool
+	plan           *ShardPlan
+	routing        *routingAttempt
+}
+
+func (p *plannedShard) executionContext(ctx context.Context) context.Context {
+	return context.WithValue(contextutil.WithQueryWALReplica(ctx, p.plan.walReplica), routingAttemptKey{}, p.routing)
 }
 
 type shardRetryState struct {
@@ -730,6 +238,9 @@ type shardRetryState struct {
 	overload       error
 	refusedReplica int64
 	lastReplica    int64
+	hasAlternative bool
+	extraUsed      bool
+	mirrorUsed     bool
 	failedNodes    map[int64]localNodeExclusion
 	failedViews    map[qviews.QueryViewKey]time.Time
 }
@@ -738,13 +249,20 @@ func isOverloadErr(err error) bool {
 	return errors.Is(ToMilvusError(err), merr.ErrServiceTooManyRequests)
 }
 
-func (r *shardRetryState) prepareStreamRetry(err error) error {
+// An overload consumes the same extra slot as a hedge. A Phase 1 refusal
+// has no selected replica and can be retried once without an exclusion.
+func (r *shardRetryState) prepareRetry(err error, selected bool) error {
 	if isOverloadErr(err) {
-		if r.overload != nil {
+		if r.extraUsed || (selected && !r.hasAlternative) {
 			return err
 		}
+		r.extraUsed = true
 		r.overload = err
-		r.refusedReplica = r.lastReplica
+		if selected {
+			r.refusedReplica = r.lastReplica
+		}
+	} else if r.overload != nil && retryableQueryError(err) {
+		return r.overload
 	}
 	r.lastErr = err
 	return nil
@@ -819,29 +337,19 @@ func (s *shardViewQueryClient) executeShard(
 		immediate = false
 		metrics.QueryStageItems.WithLabelValues("proxy", "shard_query", "attempt", "attempts").Inc()
 		plan, err := s.executeRoutingAttempt(attemptCtx, vchannel, params, routing, r)
-		if isOverloadErr(err) {
-			if r.overload != nil {
-				return nil, err
-			}
-			r.overload = err
-			r.refusedReplica = qviews.UnknownReplicaID
-			if plan != nil {
-				r.refusedReplica = plan.ShardID.ReplicaID
-			}
-			immediate = true
-			lastErr = err
-			continue
-		}
 		if err == nil {
 			r.attempts++
-			r.lastReplica = plan.ShardID.ReplicaID
 			return plan, nil
 		}
-		lastErr = err
-		ve := viewerror.AsViewError(err)
-		if r.overload != nil && (ve.IsAllCandidatesExcluded() || ve.IsViewNotFound()) && plan == nil {
-			return nil, r.overload
+		if err := r.prepareRetry(err, plan != nil); err != nil {
+			return nil, err
 		}
+		lastErr = err
+		if isOverloadErr(err) {
+			immediate = true
+			continue
+		}
+		ve := viewerror.AsViewError(err)
 		if ve.IsAllCandidatesExcluded() {
 			if exclusionStarted.IsZero() {
 				exclusionStarted = time.Now()
@@ -898,12 +406,45 @@ func retainShardPlan(response *viewpb.PlannedQuery, shardID qviews.ShardID, work
 }
 
 // A non-nil result on failure distinguishes an executed View from a Phase 1
-// failure. All worker goroutines have joined before this function returns.
+// failure. Successful streams retain their workers until Close.
 func (s *shardViewQueryClient) executeRoutingAttempt(ctx context.Context, vchannel string, params *shardExecParams, routing *routingAttempt, retry *shardRetryState) (*ShardPlan, error) {
+	primary, err := s.planShard(ctx, vchannel, params, routing, retry.attempts > 0 || len(params.retryErrors) > 0, retry.refusedReplica)
+	if err != nil {
+		return nil, err
+	}
+	retry.lastReplica = primary.plan.ShardID.ReplicaID
+	retry.hasAlternative = primary.hasAlternative
+	// A mirror occupies the speculative execution slot. It leaves sequential
+	// overload failover available after both branches have finished.
+	if primary.mirror != nil {
+		retry.mirrorUsed = true
+	}
+	var hedge *hedgeRound
+	if !retry.mirrorUsed && params.hedgeOp != "" && retry.hasAlternative && !retry.extraUsed && s.hedging.config != nil {
+		if cfg := s.hedging.config(); cfg.Enabled {
+			key := hedgeKey{channel: vchannel, op: params.hedgeOp, consistency: params.consistencyLevel}
+			hedge = &hedgeRound{
+				key: key, controller: &s.hedging, delay: s.hedging.delay(key, cfg.MinDelay), retry: retry,
+				replan: func(ctx context.Context) (*plannedShard, error) {
+					unavailable, changed := s.queryServiceClient.UnavailableQueryNodes()
+					ctx, secondary := s.breaker.begin(ctx, vchannel, routing.failedNodes, routing.failedViews, unavailable, changed)
+					metrics.QueryStageItems.WithLabelValues("proxy", "shard_query", "attempt", "attempts").Inc()
+					return s.planShard(ctx, vchannel, params, secondary, true, primary.plan.ShardID.ReplicaID)
+				},
+			}
+		}
+	}
+	return params.execute(ctx, primary, hedge)
+}
+
+func (s *shardViewQueryClient) planShard(ctx context.Context, vchannel string, params *shardExecParams, routing *routingAttempt, bypass bool, exclude int64) (*plannedShard, error) {
 	planReq := params.buildPlanReq(vchannel)
+	if exclude != qviews.UnknownReplicaID {
+		routing.constraints.ExcludedReplicaIds = []int64{exclude}
+	}
 	planReq.RoutingConstraints = routing.constraints
-	planReq.BypassHandoff = retry.attempts > 0 || len(params.retryErrors) > 0
-	planReq.PrimaryOnly = planReq.BypassHandoff || params.newAttempt == nil
+	planReq.BypassHandoff = bypass
+	planReq.PrimaryOnly = bypass || !params.allowMirror
 	planTimer := clientPlan.Begin()
 	response, source, err := s.executeGetQueryPlan(ctx, vchannel, planReq, params)
 	planTimer.End(err)
@@ -911,9 +452,6 @@ func (s *shardViewQueryClient) executeRoutingAttempt(ctx context.Context, vchann
 		return nil, err
 	}
 	plan := response.GetPrimary().GetPlan()
-	if retry.overload != nil && retry.refusedReplica != qviews.UnknownReplicaID && plan.GetShardId().GetReplicaId() == retry.refusedReplica {
-		return nil, retry.overload
-	}
 	// Defensive against a stale/local provider: never dispatch a known excluded
 	// worker. SN itself filters before executing any inline growing work.
 	exclusions := qviews.NewQueryRoutingExclusions(vchannel, routing.constraints)
@@ -936,180 +474,12 @@ func (s *shardViewQueryClient) executeRoutingAttempt(ctx context.Context, vchann
 	if err := qviews.RestoreQueryPlanPayloads(response, planReq); err != nil {
 		return nil, err
 	}
-	if params.consumeResponse != nil {
-		if err := params.consumeResponse(response); err != nil {
-			return nil, err
-		}
-	}
-	result := s.executeDualPlan(ctx, source, response, params)
-	if retryableQueryError(result.err) || isOverloadErr(result.err) {
-		params.resetShard(result.plan.ShardID)
-	}
-	if result.err == nil && result.responses != nil {
-		result.err = params.commit(result)
-	}
-	return result.plan, result.err
-}
 
-type shardBranchAttempt struct {
-	beforeDispatch func(context.Context, *viewpb.PlannedQuery, qviews.ShardID) error
-	dispatchNode   func(context.Context, qviews.WorkNode, *viewpb.QueryPlan, qviews.ShardID) error
-	responses      *branchResponses
-}
-
-// Only branch-local data crosses the completion channel. In particular a
-// background mirror cannot retain dispatch callbacks or the shared reducer.
-type branchResponses struct {
-	mu        sync.Mutex
-	discarded bool
-	search    []*viewpb.SearchOnViewResponse
-	query     []*viewpb.QueryOnViewResponse
-}
-
-// Once the primary wins, the mirror can finish warming up without retaining results.
-func (b *branchResponses) discard() {
-	b.mu.Lock()
-	b.discarded = true
-	b.search, b.query = nil, nil
-	b.mu.Unlock()
-}
-
-func commitResponses[T any](shard qviews.ShardID, responses []T, add func(qviews.ShardID, T) error, reset func(qviews.ShardID)) error {
-	for _, response := range responses {
-		if err := add(shard, response); err != nil {
-			reset(shard)
-			return err
-		}
-	}
-	return nil
-}
-
-type branchResult struct {
-	plan         *ShardPlan
-	responses    *branchResponses
-	err          error
-	otherFailure *branchResult // Only set when both plans failed.
-}
-
-func (s *shardViewQueryClient) executeBranch(ctx context.Context, source *types.PChannelInfoAssigned, response *viewpb.PlannedQuery, attempt *shardBranchAttempt, cancelStreams func()) branchResult {
-	plan := response.Plan
 	shardID := qviews.FromProtoShardID(plan.ShardId)
-	workNodes := workNodesFromPlan(plan)
-	var err error
-	if attempt.beforeDispatch != nil {
-		err = attempt.beforeDispatch(ctx, response, shardID)
-	}
-	if err == nil {
-		dispatch := attempt.dispatchNode
-		var firstErr error  // Original worker failure, before sibling cancellation.
-		var first sync.Once // One worker records the failure and cancels its siblings.
-		if cancelStreams != nil {
-			dispatch = func(ctx context.Context, node qviews.WorkNode, plan *viewpb.QueryPlan, shardID qviews.ShardID) error {
-				err := attempt.dispatchNode(ctx, node, plan, shardID)
-				if err != nil {
-					// Keep the initiating error before canceling blocked siblings.
-					first.Do(func() {
-						firstErr = &workNodeFailure{node: node, shardID: shardID, err: err}
-						cancelStreams()
-					})
-				}
-				return err
-			}
-		}
-		err = s.fanOutToWorkNodes(ctx, workNodes, plan, shardID, dispatch)
-		if firstErr != nil {
-			err = firstErr
-		}
-	}
-
-	return branchResult{responses: attempt.responses, err: err, plan: retainShardPlan(response, shardID, workNodes, source)}
-}
-
-type mirrorDeadlineKey struct{}
-
-func (s *shardViewQueryClient) executeDualPlan(ctx context.Context, source *types.PChannelInfoAssigned, response *viewpb.GetQueryPlanResponse, params *shardExecParams) (winner branchResult) {
-	timer := clientFanout.Begin()
-	defer func() { timer.End(winner.err) }()
-	executionCtx := contextutil.WithQueryWALReplica(ctx, source)
-	mirror := response.GetMirror()
-	target := mirror.GetTarget()
-	if mirror.GetMode() != viewpb.MirrorExecution_RACE_FIRST_WIN || target.GetPlan() == nil || params.newAttempt == nil {
-		attempt := &shardBranchAttempt{beforeDispatch: params.beforeDispatch, dispatchNode: params.dispatchNode}
-		if attempt.dispatchNode == nil && params.newAttempt != nil {
-			attempt = params.newAttempt()
-		}
-		return s.executeBranch(executionCtx, source, response.GetPrimary(), attempt, params.cancelStreams)
-	}
-	timeout := time.Duration(mirror.GetWarmupTimeoutMs()) * time.Millisecond
-	aCtx, cancelA := context.WithCancel(executionCtx)
-	defer cancelA()
-	bCtx, cancelB := context.WithCancel(context.WithoutCancel(executionCtx))
-	// A filter RPC can still be in flight when the source wins. Subsequent
-	// fanouts then run as background work without the old admission budget.
-	var foreground atomic.Pointer[time.Time]
-	if deadline, ok := ctx.Deadline(); ok {
-		foreground.Store(&deadline)
-		bCtx = context.WithValue(bCtx, mirrorDeadlineKey{}, &foreground)
-	}
-	// Buffered results let a canceled loser exit independently after the winner returns.
-	type completion struct {
-		result branchResult
-		mirror bool
-	}
-	done := make(chan completion, 2)
-	a, b := params.newAttempt(), params.newAttempt()
-	go func() {
-		done <- completion{result: s.executeBranch(aCtx, source, response.GetPrimary(), a, nil)}
-	}()
-	go func() {
-		done <- completion{result: s.executeBranch(bCtx, source, target, b, nil), mirror: true}
-	}()
-	var primary, mirrorRes branchResult
-	for remaining := 2; remaining > 0; remaining-- {
-		select {
-		case <-ctx.Done():
-			cancelB()
-			return branchResult{plan: &ShardPlan{ShardID: qviews.FromProtoShardID(response.GetPrimary().GetPlan().GetShardId())}, err: ctx.Err()}
-		case completed := <-done:
-			if err := ctx.Err(); err != nil {
-				cancelB()
-				completed.result.err = err
-				return completed.result
-			}
-			if completed.mirror {
-				mirrorRes = completed.result
-			} else {
-				primary = completed.result
-			}
-			if completed.result.err != nil {
-				continue
-			}
-			if completed.mirror {
-				cancelB()
-				return completed.result
-			}
-			b.responses.discard()
-			if remaining == 2 && timeout > 0 {
-				foreground.Store(nil)
-				deadline := time.AfterFunc(timeout, cancelB)
-				go func() {
-					<-done
-					deadline.Stop()
-					cancelB()
-				}()
-			} else {
-				cancelB()
-			}
-			return completed.result
-		}
-	}
-	cancelB()
-	if isOverloadErr(primary.err) && !isOverloadErr(mirrorRes.err) && retryableQueryError(mirrorRes.err) {
-		mirrorRes.otherFailure = &primary
-		return mirrorRes
-	}
-	primary.otherFailure = &mirrorRes
-	return primary
+	return &plannedShard{
+		response: response.Primary, mirror: response.Mirror, hasAlternative: response.HasAlternativeReplica,
+		plan: retainShardPlan(response.Primary, shardID, workNodesFromPlan(plan), source), routing: routing,
+	}, nil
 }
 
 // executeGetQueryPlan preserves the requested snapshot or consistency level for Phase 1.
@@ -1234,8 +604,12 @@ type workNodeFailure struct {
 
 func (e *workNodeFailure) Error() string { return e.err.Error() }
 func (e *workNodeFailure) Unwrap() error { return e.err }
+func isQueryInputError(err error) bool {
+	return merr.GetErrorType(err) == merr.InputError || merr.GetErrorType(ToMilvusError(err)) == merr.InputError
+}
+
 func retryableQueryError(err error) bool {
-	if merr.GetErrorType(err) == merr.InputError {
+	if err == nil || isQueryInputError(err) {
 		return false
 	}
 	if ve := viewerror.AsViewError(err); ve != nil && ve.IsRetryable() {
