@@ -1,4 +1,5 @@
 import json
+import re
 import time
 from uuid import uuid4
 
@@ -377,6 +378,36 @@ class TestSnapshotOperations(TestBase):
             time.sleep(1)
         pytest.fail(f"collection {collection_name} did not reach LoadStateLoaded: {rsp}")
 
+    def _wait_index_ready(self, collection_name, index_name, expected_indexed_rows=None, timeout=120):
+        deadline = time.monotonic() + timeout
+        last_rsp = None
+        while time.monotonic() < deadline:
+            last_rsp = self.index_client.index_describe(collection_name, index_name)
+            if last_rsp["code"] == 0 and last_rsp.get("data"):
+                info = last_rsp["data"][0]
+                state = info.get("indexState")
+                if state == "Failed":
+                    pytest.fail(f"index {index_name} on {collection_name} failed to build: {last_rsp}")
+                if state == "Finished":
+                    pending_rows = int(info.get("pendingRows", 0))
+                    if expected_indexed_rows is None:
+                        if pending_rows == 0:
+                            return info
+                    else:
+                        indexed_rows = int(info.get("indexedRows", -1))
+                        total_rows = int(info.get("totalRows", -1))
+                        if (
+                            pending_rows == 0
+                            and indexed_rows == expected_indexed_rows
+                            and total_rows == expected_indexed_rows
+                        ):
+                            return info
+            time.sleep(1)
+        pytest.fail(
+            f"index {index_name} on {collection_name} did not become ready within {timeout}s "
+            f"(expected_indexed_rows={expected_indexed_rows}): {last_rsp}"
+        )
+
     @pytest.mark.tags(CaseLabel.L1)
     def test_snapshot_export_and_external_restore_text_and_json_indexes(self):
         """
@@ -484,13 +515,15 @@ class TestSnapshotOperations(TestBase):
         self._flush_collection(source_collection)
 
         # Wait for all indexes to finish building before snapshotting so index files are exported.
-        for idx_name in ("idx_vec", "idx_bm25", "idx_meta_cat", "idx_meta_score", "idx_meta_nested"):
-            deadline = time.time() + 120
-            while time.time() < deadline:
-                idx_rsp = self.index_client.index_describe(source_collection, idx_name)
-                if idx_rsp["code"] == 0 and idx_rsp["data"] and idx_rsp["data"][0].get("indexState") == "Finished":
-                    break
-                time.sleep(1)
+        # Physical indexes must report indexedRows == nb; JSON Flat (idx_meta_nested) is logical-only.
+        for idx_name, expected_rows in (
+            ("idx_vec", nb),
+            ("idx_bm25", nb),
+            ("idx_meta_cat", nb),
+            ("idx_meta_score", nb),
+            ("idx_meta_nested", None),
+        ):
+            self._wait_index_ready(source_collection, idx_name, expected_indexed_rows=expected_rows)
 
         rsp = self.snapshot_client.snapshot_create(snapshot_payload)
         assert rsp["code"] == 0, rsp
@@ -544,6 +577,20 @@ class TestSnapshotOperations(TestBase):
         )
         assert rsp["code"] == 0, rsp
         assert {row["id"] for row in rsp["data"]} == expected_text_ids, rsp
+
+        rsp = self.vector_client.vector_search(
+            {
+                "collectionName": external_target_collection,
+                "data": ["exporttextneedle"],
+                "annsField": "sparse_bm25",
+                "limit": 10,
+                "outputFields": ["id"],
+                "consistencyLevel": "Strong",
+            }
+        )
+        assert rsp["code"] == 0, rsp
+        assert len(rsp["data"]) == 10, rsp
+        assert all(hit["id"] in expected_text_ids for hit in rsp["data"]), rsp
 
         expected_path_ids = {i for i in range(nb) if categories[i % len(categories)] == "gamma" and (i % 100) >= 94}
         rsp = self.vector_client.vector_query(
@@ -639,29 +686,57 @@ class TestSnapshotOperations(TestBase):
         assert rsp["code"] != 0, f"Expected conflicting credential mode rejection, got {rsp}"
         assert "SECRET_CONFLICT_SENTINEL" not in json.dumps(rsp), rsp
 
-        # 4. Path traversal and unsupported scheme in snapshotMetadataURI must be rejected.
+        # 3b. Unsupported extfs key (e.g. extfs.address) must be rejected synchronously without leaking credentials.
+        unsupported_key_spec = json.dumps(
+            {
+                "extfs": {
+                    "address": self.storage_client.endpoint,
+                    "access_key_id": "AKIA_UNSUPPORTED_KEY_SENTINEL",
+                    "access_key_value": "SECRET_UNSUPPORTED_KEY_SENTINEL",
+                }
+            }
+        )
+        rsp = self.snapshot_client.snapshot_export(
+            {
+                **snapshot_payload,
+                "targetS3Path": f"s3://nonexistent-bucket-{uuid4().hex}/export_sync_reject",
+                "externalSpec": unsupported_key_spec,
+            }
+        )
+        assert rsp["code"] != 0, f"Expected unsupported extfs.address rejection, got {rsp}"
+        assert "not allowed" in rsp.get("message", "").lower() or "not supported" in rsp.get("message", "").lower(), rsp
+        assert "AKIA_UNSUPPORTED_KEY_SENTINEL" not in json.dumps(rsp), rsp
+        assert "SECRET_UNSUPPORTED_KEY_SENTINEL" not in json.dumps(rsp), rsp
+
+        # 4. Path traversal, unsupported scheme, and non-canonical metadata anchor in snapshotMetadataURI must be rejected.
         for bad_uri in (
             f"s3://{self.storage_client.bucket_name}/snapshots/../../escape/meta.json",
             "ftp://example.com/bucket/meta.json",
+            f"s3://{self.storage_client.bucket_name}/nonexistent_snapshot_{uuid4().hex}/_snapshot/metadata.json",
         ):
             rsp = self.snapshot_client.snapshot_restore_external(
                 {"targetCollectionName": target_collection, "snapshotMetadataURI": bad_uri}
             )
             assert rsp["code"] != 0, f"Expected rejection for bad URI {bad_uri}, got {rsp}"
 
-        # 5. Missing external snapshot metadata object must fail cleanly (sync error or failed job).
+        # 5. Missing external snapshot metadata object at a valid canonical URI must fail with a missing-object error.
         missing_uri = (
-            f"s3://{self.storage_client.bucket_name}/nonexistent_snapshot_{uuid4().hex}/_snapshot/metadata.json"
+            f"s3://{self.storage_client.bucket_name}/nonexistent_snapshot_{uuid4().hex}/snapshots/1/metadata/1.json"
         )
         rsp = self.snapshot_client.snapshot_restore_external(
             {"targetCollectionName": target_collection, "snapshotMetadataURI": missing_uri}
         )
+        missing_markers = ("not found", "nosuchkey", "no such key", "key not found", "does not exist")
         if rsp["code"] == 0:
             self.collection_client.name_list.append(("default", target_collection))
             restore_rsp = self._wait_restore_terminal(rsp["data"]["jobId"])
             assert restore_rsp["data"]["state"] == "RestoreSnapshotFailed", restore_rsp
+            err_text = (restore_rsp["data"].get("reason") or "").lower()
+            assert any(marker in err_text for marker in missing_markers), restore_rsp
         else:
-            assert rsp.get("message"), rsp
+            err_text = (rsp.get("message") or "").lower()
+            assert "must end with" not in err_text, f"URI failed anchor validation instead of object lookup: {rsp}"
+            assert "failed to read" in err_text and any(marker in err_text for marker in missing_markers), rsp
 
     @pytest.mark.tags(CaseLabel.L2)
     def test_snapshot_export_failure_sanitizes_credentials_and_corrupt_external_restore_cleans_up(self):
@@ -709,13 +784,11 @@ class TestSnapshotOperations(TestBase):
         assert rsp["code"] == 0, rsp
         self._snapshots_to_cleanup.append(snapshot_payload)
 
-        # Part A: Export targeting a non-existent bucket with sentinel credentials must fail without leaking secrets.
+        # Part A: Submit a valid export spec inheriting the instance endpoint with dummy sentinel credentials
+        # against a non-existent bucket; verify async job reaches ExportSnapshotFailed without leaking secrets.
         bad_spec = json.dumps(
             {
                 "extfs": {
-                    "cloud_provider": "minio",
-                    "address": self.storage_client.endpoint,
-                    "use_ssl": "false",
                     "access_key_id": "AKIA_EXPORT_LEAK_SENTINEL",
                     "access_key_value": "SECRET_EXPORT_LEAK_SENTINEL",
                 }
@@ -728,12 +801,13 @@ class TestSnapshotOperations(TestBase):
                 "externalSpec": bad_spec,
             }
         )
-        if rsp["code"] == 0:
-            export_fail_rsp = self._wait_export_terminal(rsp["data"]["jobId"])
-            assert export_fail_rsp["data"]["state"] == "ExportSnapshotFailed", export_fail_rsp
-            serialized = json.dumps(export_fail_rsp)
-        else:
-            serialized = json.dumps(rsp)
+        assert rsp["code"] == 0, f"Expected valid externalSpec export submission to allocate a job, got {rsp}"
+        export_fail_job_id = rsp["data"]["jobId"]
+        assert int(export_fail_job_id) > 0, rsp
+        export_fail_rsp = self._wait_export_terminal(export_fail_job_id)
+        assert export_fail_rsp["data"]["state"] == "ExportSnapshotFailed", export_fail_rsp
+        assert export_fail_rsp["data"].get("reason"), export_fail_rsp
+        serialized = json.dumps(export_fail_rsp)
         assert "AKIA_EXPORT_LEAK_SENTINEL" not in serialized, serialized
         assert "SECRET_EXPORT_LEAK_SENTINEL" not in serialized, serialized
 
@@ -758,7 +832,8 @@ class TestSnapshotOperations(TestBase):
             if "/insert_log/" in name and not name.endswith(".json") and not name.endswith(".avro")
         ]
         assert data_objects, f"Expected exported segment data objects under {export_prefix}, got {exported_objects}"
-        storage.client.remove_object(storage.bucket_name, data_objects[0])
+        removed_object = data_objects[0]
+        storage.client.remove_object(storage.bucket_name, removed_object)
 
         self.collection_client.name_list.append(("default", corrupt_target_collection))
         rsp = self.snapshot_client.snapshot_restore_external(
@@ -770,4 +845,64 @@ class TestSnapshotOperations(TestBase):
         assert rsp["code"] == 0, rsp
         restore_rsp = self._wait_restore_terminal(rsp["data"]["jobId"])
         assert restore_rsp["data"]["state"] == "RestoreSnapshotFailed", restore_rsp
-        assert restore_rsp["data"].get("reason"), restore_rsp
+        reason = restore_rsp["data"].get("reason") or ""
+        assert reason, restore_rsp
+
+        # Verify failure reason ties directly to the removed segment object.
+        reason_lower = reason.lower()
+        removed_basename = removed_object.rsplit("/", 1)[-1].lower()
+        missing_markers = ("not found", "nosuchkey", "no such key", "key not found", "does not exist")
+        assert removed_basename in reason_lower or any(marker in reason_lower for marker in missing_markers), (
+            f"Expected failure reason to relate to removed object {removed_object}, got {restore_rsp}"
+        )
+
+        # Before teardown, verify partial data is inaccessible on the target collection.
+        desc_rsp = self.collection_client.collection_describe(corrupt_target_collection)
+        load_rsp = self.collection_client.collection_load(collection_name=corrupt_target_collection)
+        query_rsp = self.vector_client.vector_query(
+            {
+                "collectionName": corrupt_target_collection,
+                "filter": "",
+                "outputFields": ["count(*)"],
+                "consistencyLevel": "Strong",
+            }
+        )
+        if desc_rsp["code"] != 0:
+            assert load_rsp["code"] != 0, f"Unfinalized restoring collection should not load: {load_rsp}"
+            assert query_rsp["code"] != 0, f"Unfinalized restoring collection should not query: {query_rsp}"
+        else:
+            assert load_rsp["code"] != 0 or (query_rsp["code"] == 0 and query_rsp["data"] == [{"count(*)": 0}]), (
+                f"Partial data became accessible after failed restore: load={load_rsp}, query={query_rsp}"
+            )
+
+        # Before teardown, verify any partially copied objects under the target collection prefix are reclaimed.
+        target_coll_id = None
+        dst_match = re.search(r"\bto\s+[^\s]*?insert_log/(\d+)/", reason)
+        if dst_match:
+            target_coll_id = dst_match.group(1)
+        elif desc_rsp["code"] == 0 and desc_rsp.get("data", {}).get("collectionID"):
+            target_coll_id = str(desc_rsp["data"]["collectionID"])
+        assert target_coll_id, (
+            f"Could not determine target collection ID from failure reason or describe: {restore_rsp}"
+        )
+
+        root_prefix = storage.root_path.strip("/")
+        target_prefixes = [
+            f"{root_prefix}/{subdir}/{target_coll_id}/" if root_prefix else f"{subdir}/{target_coll_id}/"
+            for subdir in ("insert_log", "stats_log", "delta_log", "index_files")
+        ]
+        cleanup_deadline = time.monotonic() + 60
+        remaining_objects = []
+        while time.monotonic() < cleanup_deadline:
+            remaining_objects = [
+                obj.object_name
+                for prefix in target_prefixes
+                for obj in storage.client.list_objects(storage.bucket_name, prefix=prefix, recursive=True)
+            ]
+            if not remaining_objects:
+                break
+            time.sleep(2)
+        assert not remaining_objects, (
+            f"Partially copied objects for failed restore target collection {target_coll_id} "
+            f"were not reclaimed before teardown: {remaining_objects}"
+        )
