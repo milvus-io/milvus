@@ -40,12 +40,12 @@ namespace {
 // V1 can queue completed reads. V2 and V3 bound concurrent scratch by workers.
 void
 AddReaderScratch(const ResolvedProjection& input,
+                 bool mmap,
                  int64_t version,
                  const RuntimeLimits& limits,
                  ResourceLedger& ledger) {
     const auto bytes = input.bytes;
     const auto rows = input.rows;
-    const auto mmap = input.mmap;
     const auto max_file_rows = input.max_file_rows;
     const auto max_file_bytes = input.max_file_bytes;
     const auto& layout = input.inspection;
@@ -142,11 +142,11 @@ AddReader(const ResolvedProjection& input,
           const RuntimeLimits& limits,
           ResourceLedger& ledger,
           const VortexLoadEstimate* vortex = nullptr,
-          bool count_mmap = true) {
+          const UnknownGroupFallbackOp* fallback = nullptr) {
     if (!input.inspection.has_live_field) {
         return;
     }
-    AddReaderMetadata(input, count_mmap && input.mmap, ledger);
+    AddReaderMetadata(input, !fallback && input.mmap, ledger);
     const auto factor = plan.options.string_json_memory_factor;
     const bool expand = input.inspection.has_string_or_json && factor > 1 &&
                         std::isfinite(factor);
@@ -173,7 +173,9 @@ AddReader(const ResolvedProjection& input,
              input.mmap ? input.bytes : 0},
             ResidentScope::SegmentInput);
     }
-    AddReaderScratch(input, plan.storage_version, limits, ledger);
+    // A heap aggregate can still contain individual mapped readers.
+    const bool writer = input.mmap || (fallback && fallback->mmap_groups);
+    AddReaderScratch(input, writer, plan.storage_version, limits, ledger);
 }
 
 // A serial writer can coexist with its entire output until cache admission.
@@ -336,7 +338,7 @@ struct EstimateOp {
                    "UnknownGroupFallbackOp requires an input projection");
         ledger.AddMmapFieldCount(op.mmap_groups);
         if (!plan.fields->is_external_collection()) {
-            AddReader(*op.input, plan, limits, ledger, nullptr, false);
+            AddReader(*op.input, plan, limits, ledger, nullptr, &op);
         }
         if (op.mixed_backing) {
             const auto factor = plan.options.string_json_memory_factor;

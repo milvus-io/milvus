@@ -271,6 +271,12 @@ TEST_F(SegmentResourceEstimatorTest, EveryLoadOpPreservesLedgerInvariants) {
     heap.rows = plan.rows;
     auto mapped = heap;
     mapped.mmap = true;
+    // An aggregate heap sample can represent a mix of mapped and heap groups.
+    plan.ops.emplace_back(UnknownGroupFallbackOp{&heap, 1, true, heap.bytes});
+    const auto mixed = EstimatePreparedResourcePlan(plan, limits);
+    EXPECT_EQ(mixed.profile.private_overhead.memory_bytes,
+              limits.workers * limits.writer_buffer);
+    plan.ops.clear();
     const auto ops = std::to_array<LoadResourceOp>({
         index,
         LoadBinlogOp{&heap},
