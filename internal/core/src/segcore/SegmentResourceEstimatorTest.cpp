@@ -611,6 +611,20 @@ TEST_F(SegmentResourceEstimatorTest,
     diff.text_indexes_to_create[id].retained_source_mmap = true;
     const auto estimate = EstimateLoadDiffResources(target, diff, layout);
     EXPECT_EQ(estimate.resources.mmap_field_count, 1);
+    using namespace load_resource;
+    PreparedResourcePlan mixed;
+    mixed.fields = layout;
+    mixed.options = {1, 1, 1, 1};
+    ResolvedProjection sample;
+    sample.mmap = true;
+    sample.inspection.has_string_or_json = true;
+    sample.bytes = 1024;
+    mixed.ops.emplace_back(
+        UnknownGroupFallbackOp{&sample, 1, true, sample.bytes});
+    mixed.ops.emplace_back(LoadExternalManifestOp{{&sample}});
+    const auto cost = EstimatePreparedResourcePlan(mixed, {});
+    EXPECT_EQ(cost.profile.added_usage.memory_bytes, 2 * sample.bytes);
+    EXPECT_EQ(cost.profile.added_usage.disk_bytes, sample.bytes);
     EXPECT_GT(estimate.profile.added_usage.disk_bytes, 0);
 }
 

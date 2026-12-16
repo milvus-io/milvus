@@ -37,6 +37,8 @@ namespace milvus::segcore::load_resource {
 
 namespace {
 
+constexpr double kExternalStringJsonFactor = 2.0;
+
 // V1 can queue completed reads. V2 and V3 bound concurrent scratch by workers.
 void
 AddReaderScratch(const ResolvedProjection& input,
@@ -345,11 +347,14 @@ struct EstimateOp {
         AssertInfo(op.input != nullptr,
                    "UnknownGroupFallbackOp requires an input projection");
         ledger.AddMmapFieldCount(op.mmap_groups);
-        if (!plan.fields->is_external_collection()) {
+        const bool external = plan.fields->is_external_collection();
+        if (!external) {
             AddReader(*op.input, plan, limits, ledger, nullptr, &op);
         }
         if (op.mixed_backing) {
-            const auto factor = plan.options.string_json_memory_factor;
+            const auto factor = external
+                                    ? kExternalStringJsonFactor
+                                    : plan.options.string_json_memory_factor;
             const auto bytes =
                 op.input->mmap && op.input->inspection.has_string_or_json &&
                         factor > 1
@@ -376,9 +381,10 @@ struct EstimateOp {
             if (op.deferred) {
                 continue;
             }
-            const auto memory = input->inspection.has_string_or_json
-                                    ? ExpandBytes(input->bytes, 2.0)
-                                    : input->bytes;
+            const auto memory =
+                input->inspection.has_string_or_json
+                    ? ExpandBytes(input->bytes, kExternalStringJsonFactor)
+                    : input->bytes;
             resident.Add({heap ? memory : 0, disk ? input->bytes : 0});
             bytes = SaturatingAdd(bytes, input->bytes);
         }
