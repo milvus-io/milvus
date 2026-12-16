@@ -10054,9 +10054,6 @@ ChunkedSegmentSealedImpl::StageLoadDiff(
         }
     }
 
-    milvus::monitor::SegmentLoadTiming::SwitchTo(
-        timing, milvus::monitor::SegmentLoadPhase::JsonStats);
-    CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::ApplyLoadDiff()");
     // Migrated batches run here in registration order. Expand this range
     // as adjacent phases move out of StageLoadDiff.
     LoadExecutionContext ctx{*this, op_ctx, segment_load_info, diff,
@@ -10066,21 +10063,6 @@ ChunkedSegmentSealedImpl::StageLoadDiff(
         CheckCancellation(op_ctx, id_, "ExecuteLoadAction");
         action->Execute(ctx);
     }
-    if (!diff.json_stats_to_load.empty()) {
-        LoadBatchJsonKeyIndexes(op_ctx,
-                                diff.json_stats_to_load,
-                                segment_load_info,
-                                schema_snapshot,
-                                committer);
-    }
-    if (!diff.json_stats_to_replace.empty()) {
-        LoadBatchJsonKeyIndexes(op_ctx,
-                                diff.json_stats_to_replace,
-                                segment_load_info,
-                                schema_snapshot,
-                                committer);
-    }
-
     milvus::monitor::SegmentLoadTiming::SwitchTo(
         timing, milvus::monitor::SegmentLoadPhase::DefaultFields);
     CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::ApplyLoadDiff()");

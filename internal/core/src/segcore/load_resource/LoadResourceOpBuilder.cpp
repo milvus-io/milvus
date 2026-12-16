@@ -274,15 +274,6 @@ BuildPreparedResourcePlan(const SegmentLoadInfo& target,
         plan.ops.emplace_back(std::move(interim));
     }
     AddTextIndexes(plan, target, diff, supplied, planned_raw_heap);
-    for (const auto* batch :
-         {&diff.json_stats_to_load, &diff.json_stats_to_replace}) {
-        for (const auto& [id, load] : *batch) {
-            const auto& stats = target.GetJsonKeyStatsLogs().at(id.get());
-
-            plan.ops.emplace_back(LoadJsonStatsOp{
-                stats.memory_size(), load->stats_size(), load->enable_mmap()});
-        }
-    }
     if (!diff.struct_offsets_to_build.empty()) {
         plan.ops.emplace_back(
             BuildStructOffsetsOp{diff.struct_offsets_to_build.size()});
