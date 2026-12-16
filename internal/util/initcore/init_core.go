@@ -719,6 +719,7 @@ func watchKnowhereFetchThreadPoolSize(pt *paramtable.ComponentParam, apply func(
 func setSegcoreMaxOutputSize(bytes int64) {
 	C.SegcoreSetMaxOutputSize(C.int64_t(bytes))
 }
+
 var coreParamCallbackInitOnce sync.Once
 
 func SetupCoreConfigChangelCallback() {
