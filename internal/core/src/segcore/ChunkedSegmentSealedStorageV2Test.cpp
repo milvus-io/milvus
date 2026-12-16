@@ -6756,6 +6756,53 @@ ExternalBudget(LoadHandler target, bool measure) {
     CheckBatch(*plan, target, measure);
 }
 
+void
+InterimBudget(LoadHandler target, bool measure) {
+    LazyColumnGroupGuard lazy(true);
+    auto schema = GenChunkedSegmentTestSchema(false);
+    auto vec = schema->AddDebugField(
+        "vec", DataType::VECTOR_FLOAT, 4, knowhere::metric::L2);
+    auto schema_proto = schema->ToProto();
+    for (auto& field : *schema_proto.mutable_fields()) {
+        if (field.fieldid() == TimestampFieldID.get()) {
+            field.set_name("Timestamp");
+        }
+    }
+    // Admit a lazy raw-vector Task independently of interim index warmup.
+    AddWarmupProperty(schema_proto, "warmup.vectorIndex", "disable");
+    schema = Schema::ParseFrom(schema_proto);
+
+    FieldIndexMeta field_index_meta(
+        vec,
+        {{"index_type", knowhere::IndexEnum::INDEX_FAISS_IVFFLAT},
+         {"metric_type", knowhere::metric::L2},
+         {"nlist", "64"}},
+        {{"dim", "4"}});
+    auto index_meta = std::make_shared<CollectionIndexMeta>(
+        100000, std::map<FieldId, FieldIndexMeta>{{vec, field_index_meta}});
+    auto& config = SegcoreConfig::default_config();
+    config.set_enable_interim_segment_index(true);
+    config.set_chunk_rows(1024);
+    config.set_dense_vector_intermin_index_type(
+        knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC);
+    config.set_nlist(16);
+    config.set_nprobe(16);
+
+    auto path = UniqueManifestTestPath("interim_budget");
+    StorageV2TempDirGuard cleanup(GetDefaultArrowFileSystem(), path);
+    milvus::test::V3SegmentTestData data(
+        schema, 1, 4096, 4, TestLocalPath, path);
+    proto::segcore::SegmentLoadInfo info;
+    info.set_segmentid(507);
+    info.set_storageversion(STORAGE_V3);
+    info.set_num_of_rows(data.TotalRows());
+    info.set_manifest_path(data.ManifestPathJson());
+    ChunkedSegmentSealedImpl segment(schema, index_meta, config, 507);
+    segment.SetLoadInfo(info);
+    auto plan = segment.PrepareLoadPlan(nullptr);
+    CheckBatch(*plan, target, measure);
+}
+
 using ActionCase = void (*)(LoadHandler, bool);
 struct BudgetCase {
     const char* name;
@@ -6764,6 +6811,7 @@ struct BudgetCase {
 };
 
 constexpr BudgetCase cases[]{
+    {"Interim", PrepareInterimIndexes, InterimBudget},
     {"Manifest", PrepareColumnGroups, ManifestBudget},
     {"External", PrepareExternalColumns, ExternalBudget},
     {"LocalText", PrepareLocalTextIndexes, ManifestBudget},
