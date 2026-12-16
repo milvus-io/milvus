@@ -125,11 +125,7 @@ BuildPreparedResourcePlan(const SegmentLoadInfo& target,
 
     LoadEstimateContext ctx{target, diff, plan, supplied, retained,
                             planned_raw_heap, interim};
-    // Column group selection moves into its handler in the next step.
-    if (diff.load_external_manifest || !diff.column_groups_to_load.empty() ||
-        !diff.column_groups_to_replace.empty() ||
-        !diff.column_groups_to_lazyload.empty() ||
-        !diff.column_groups_to_lazyreplace.empty() || !retained.empty()) {
+    if (diff.load_external_manifest || !retained.empty()) {
         ctx.ResolveInputs();
     }
     for (const auto& action : actions) {
