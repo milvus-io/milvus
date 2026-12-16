@@ -7,6 +7,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/metadata"
 
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
@@ -317,7 +318,11 @@ func TestQueueBudgetAfterCanceledOwnerPromotion(t *testing.T) {
 	survivor := &queueBudgetTestTask{Task: newMockTask(mockTaskConfig{nq: 2, executeCost: time.Millisecond})}
 	// Capture the survivor's own enqueue budget before it joins a group.
 	newQueuedTask(survivor, now.Add(200*time.Millisecond))
-	require.Equal(t, QueueBudget{EnqueueTime: now.Add(200 * time.Millisecond), MaxWait: time.Second}, survivor.QueueBudget())
+	require.Equal(t, QueueBudget{
+		EnqueueTime:  now.Add(200 * time.Millisecond),
+		MaxWait:      time.Second,
+		AdmittedWait: admittedWaitLimit(time.Second),
+	}, survivor.QueueBudget())
 	owner := &queueBudgetTestTask{Task: newMockTask(mockTaskConfig{nq: 5}), pruneQueued: func(time.Time) (Task, int, error) { return survivor, 1, context.Canceled }}
 	require.NoError(t, addAt(s, owner, now))
 	next, nq, _ := s.setupExecListener(nil, now.Add(500*time.Millisecond))
@@ -633,4 +638,147 @@ func TestQueueWaitSustainWindowConfig(t *testing.T) {
 	assert.Zero(t, queueWaitSustainWindow())
 	s.waitWindow.record(at, 10*time.Millisecond)
 	require.ErrorIs(t, addAt(s, taskWithTimeout(t, at, 1213*time.Millisecond), at), merr.ErrServiceTooManyRequests)
+}
+
+func singleReplicaTaskWithTimeout(t *testing.T, now time.Time, timeout time.Duration) Task {
+	ctx := contextutil.WithSingleReplica(context.Background(), true)
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, now.Add(timeout))
+		t.Cleanup(cancel)
+	}
+	return newMockTask(mockTaskConfig{ctx: ctx, executeCost: time.Millisecond})
+}
+
+func TestSingleReplicaQueueWaitLimits(t *testing.T) {
+	setQueueWait(t, "0.15", "1s")
+	now := time.Now()
+
+	// No deadline: default 60s / 4 = 15s, backstop = 2x = 30s.
+	maxWait, admittedWait := queueWaitLimits(singleReplicaTaskWithTimeout(t, now, 0), now)
+	assert.Equal(t, 15*time.Second, maxWait)
+	assert.Equal(t, 30*time.Second, admittedWait)
+
+	// Short deadline: 2s / 4 = 500ms, backstop = 1s.
+	maxWait, admittedWait = queueWaitLimits(singleReplicaTaskWithTimeout(t, now, 2*time.Second), now)
+	assert.Equal(t, 500*time.Millisecond, maxWait)
+	assert.Equal(t, time.Second, admittedWait)
+
+	// Medium deadline: 30s / 4 = 7.5s, backstop = 15s.
+	maxWait, admittedWait = queueWaitLimits(singleReplicaTaskWithTimeout(t, now, 30*time.Second), now)
+	assert.Equal(t, 7500*time.Millisecond, maxWait)
+	assert.Equal(t, 15*time.Second, admittedWait)
+
+	// Large deadline: capped at 30s, backstop = 60s.
+	maxWait, admittedWait = queueWaitLimits(singleReplicaTaskWithTimeout(t, now, 10*time.Minute), now)
+	assert.Equal(t, 30*time.Second, maxWait)
+	assert.Equal(t, 60*time.Second, admittedWait)
+
+	// Past deadline still keeps a positive limit (zero would disable shedding).
+	maxWait, admittedWait = queueWaitLimits(singleReplicaTaskWithTimeout(t, now, time.Second), now.Add(2*time.Second))
+	assert.Equal(t, time.Nanosecond, maxWait)
+	assert.Equal(t, 2*time.Nanosecond, admittedWait)
+
+	// Incoming gRPC metadata triggers the same single-replica calculation.
+	mdCtx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("milvus-single-replica", "1"))
+	maxWait, admittedWait = queueWaitLimits(newMockTask(mockTaskConfig{ctx: mdCtx}), now)
+	assert.Equal(t, 15*time.Second, maxWait)
+	assert.Equal(t, 30*time.Second, admittedWait)
+
+	// Multi-replica (unmarked or explicit false) keeps the 1s cap and 4x backstop.
+	multiCtx := contextutil.WithSingleReplica(mdCtx, false)
+	maxWait, admittedWait = queueWaitLimits(newMockTask(mockTaskConfig{ctx: multiCtx}), now)
+	assert.Equal(t, time.Second, maxWait)
+	assert.Equal(t, 4*time.Second, admittedWait)
+
+	// DeleteQuery and ReQuery exemptions still apply on single-replica.
+	for _, label := range []string{metrics.DeleteQueryLabel, metrics.ReQueryLabel} {
+		exemptCtx := contextutil.WithQueryLabel(contextutil.WithSingleReplica(context.Background(), true), label)
+		maxWait, admittedWait = queueWaitLimits(newMockTask(mockTaskConfig{ctx: exemptCtx}), now)
+		assert.Zero(t, maxWait)
+		assert.Zero(t, admittedWait)
+	}
+
+	// Kill switch maxQueueWaitRatio=0 disables single-replica shedding too.
+	setQueueWait(t, "0", "1s")
+	maxWait, admittedWait = queueWaitLimits(singleReplicaTaskWithTimeout(t, now, 30*time.Second), now)
+	assert.Zero(t, maxWait)
+	assert.Zero(t, admittedWait)
+}
+
+func TestSingleReplicaSchedulerAdmissionAndBackstop(t *testing.T) {
+	setQueueWait(t, "0.15", "1s")
+	now := time.Now()
+	s := newScheduler(newFIFOPolicy()).(*scheduler)
+	defer s.Stop()
+
+	// Seed a head task that has waited 5.4s (past multi-replica 500ms cutoff,
+	// within single-replica no-deadline 7.5s cutoff).
+	s.head = newQueuedTask(singleReplicaTaskWithTimeout(t, now.Add(-5400*time.Millisecond), 0), now.Add(-5400*time.Millisecond))
+
+	// Multi-replica request without deadline is refused (>500ms).
+	require.ErrorIs(t, addAt(s, taskWithTimeout(t, now, 0), now), merr.ErrServiceTooManyRequests)
+	// Single-replica request without deadline is admitted (5.4s <= 7.5s).
+	require.NoError(t, addAt(s, singleReplicaTaskWithTimeout(t, now, 0), now))
+	// Single-replica request with 2s deadline (cutoff 250ms) is refused.
+	require.ErrorIs(t, addAt(s, singleReplicaTaskWithTimeout(t, now, 2*time.Second), now), merr.ErrServiceTooManyRequests)
+
+	// Once head has waited 8s (>7.5s), single-replica without deadline is refused,
+	// while a 10min deadline (cutoff 15s) is still admitted.
+	s.head = newQueuedTask(singleReplicaTaskWithTimeout(t, now.Add(-8*time.Second), 0), now.Add(-8*time.Second))
+	require.ErrorIs(t, addAt(s, singleReplicaTaskWithTimeout(t, now, 0), now), merr.ErrServiceTooManyRequests)
+	require.NoError(t, addAt(s, singleReplicaTaskWithTimeout(t, now, 10*time.Minute), now))
+
+	// Dequeue backstop for single-replica uses 2x maxWait (not 4x):
+	// 30s deadline -> maxWait=7.5s, backstop=15s.
+	admitted := newQueuedTask(singleReplicaTaskWithTimeout(t, now, 30*time.Second), now)
+	assert.False(t, admitted.overloaded(now.Add(14*time.Second)))
+	assert.True(t, admitted.overloaded(now.Add(16*time.Second)))
+
+	// Verify dequeue drops the single-replica task after 2x maxWait and reports
+	// the 2x backstop limit.
+	s2 := newScheduler(newFIFOPolicy()).(*scheduler)
+	defer s2.Stop()
+	dropped := singleReplicaTaskWithTimeout(t, now, 30*time.Second)
+	require.NoError(t, addAt(s2, dropped, now))
+	next, _, _ := s2.setupExecListener(nil, now.Add(16*time.Second))
+	assert.False(t, next.valid())
+	assert.ErrorIs(t, dropped.Wait(), merr.ErrServiceTooManyRequests)
+}
+
+func TestSingleReplicaQueueBudgetPromotionAndExpiry(t *testing.T) {
+	setQueueWait(t, "0.15", "1s")
+	now := time.Now()
+
+	// Single-replica budget uses 2x maxWait in ExpiryError.
+	single := &queueBudgetTestTask{Task: singleReplicaTaskWithTimeout(t, now, 30*time.Second)}
+	newQueuedTask(single, now)
+	budget := single.QueueBudget()
+	require.Equal(t, QueueBudget{
+		EnqueueTime:  now,
+		MaxWait:      7500 * time.Millisecond,
+		AdmittedWait: 15 * time.Second,
+	}, budget)
+	assert.NoError(t, budget.ExpiryError(single.Context(), now.Add(14*time.Second)))
+	assert.ErrorIs(t, budget.ExpiryError(single.Context(), now.Add(16*time.Second)), merr.ErrServiceTooManyRequests)
+
+	// Legacy QueueBudget without AdmittedWait still falls back to 4x MaxWait.
+	legacy := QueueBudget{EnqueueTime: now, MaxWait: 200 * time.Millisecond}
+	assert.NoError(t, legacy.ExpiryError(context.Background(), now.Add(750*time.Millisecond)))
+	assert.ErrorIs(t, legacy.ExpiryError(context.Background(), now.Add(850*time.Millisecond)), merr.ErrServiceTooManyRequests)
+
+	// Promotion of a single-replica survivor preserves its 2x admittedWait on queuedTask.
+	s := newScheduler(newFIFOPolicy()).(*scheduler)
+	defer s.Stop()
+	owner := &queueBudgetTestTask{
+		Task:        newMockTask(mockTaskConfig{nq: 2}),
+		pruneQueued: func(time.Time) (Task, int, error) { return single, 1, context.Canceled },
+	}
+	require.NoError(t, addAt(s, owner, now))
+	next, _, _ := s.setupExecListener(nil, now.Add(500*time.Millisecond))
+	require.Same(t, single, next.Task)
+	assert.Equal(t, 7500*time.Millisecond, next.maxWait)
+	assert.Equal(t, 15*time.Second, next.admittedWait)
+	assert.False(t, next.overloaded(now.Add(14*time.Second)))
+	assert.True(t, next.overloaded(now.Add(16*time.Second)))
 }

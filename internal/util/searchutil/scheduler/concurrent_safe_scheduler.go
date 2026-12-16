@@ -531,9 +531,10 @@ func refusedError(task *queuedTask, sustained, window, headWait time.Duration) e
 }
 
 // droppedError is what an admitted task fails with that has waited in the
-// queue for longer than an admitted task may, see admittedWaitFactor.
+// queue for longer than an admitted task may, see admittedWaitFactor and
+// singleReplicaAdmittedWaitFactor.
 func droppedError(task *queuedTask, now time.Time) error {
-	return queueOverloadedError(admittedWaitLimit(task.maxWait), task.queueDuration(now))
+	return queueOverloadedError(task.effectiveAdmittedWait(), task.queueDuration(now))
 }
 
 func queueOverloadedError(maxWait, waited time.Duration) error {

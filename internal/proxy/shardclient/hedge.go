@@ -29,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/grpcclient"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -144,7 +145,8 @@ func (lb *LBPolicyImpl) executeHedged(ctx context.Context, workload ChannelWorkl
 	gate := &attemptGate{}
 	results := make(chan hedgeResult, 2)
 	launch := func(node NodeInfo, selected bool, start time.Time) *attemptFeedback {
-		attemptCtx := context.WithValue(ctx, attemptGateKey{}, gate)
+		// Hedged execution only runs when an alternative live replica exists.
+		attemptCtx := context.WithValue(contextutil.WithSingleReplica(ctx, false), attemptGateKey{}, gate)
 		feedback := &attemptFeedback{balancer: lw, ctx: attemptCtx, key: key, node: node.NodeID, selected: selected, start: start}
 		go func() {
 			if lw == nil && selected {

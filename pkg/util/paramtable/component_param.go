@@ -5709,6 +5709,7 @@ Max read concurrency must greater than or equal to 1, and less than or equal to 
 		Doc: `The share of the time a read task has left when it is queued that it may wait in the queue.
 A task that would wait longer is refused as too many requests when it is queued, so that the Proxy can turn to another replica.
 Once let in, a task runs even if it waits past this limit; it is dropped only after waiting four times the limit.
+When a channel has at most one live replica, the wait limit is instead 1/4 of the remaining timeout (defaulting to 60s without a deadline), capped at 30s, with an admitted dequeue backstop of 2x that limit.
 Without another eligible replica, a refusal is returned to the caller. Tasks labeled DeleteQueryLabel or ReQueryLabel are exempt from this wait limit; queue capacity and deadlines still apply.
 0 disables the limit: a task waits until it is executed or its deadline passes.`,
 		Export: true,
@@ -5719,7 +5720,7 @@ Without another eligible replica, a refusal is returned to the caller. Tasks lab
 		Key:          "queryNode.scheduler.maxQueueWait",
 		Version:      "3.0.0",
 		DefaultValue: "1s",
-		Doc:          "The longest a read task may wait in the queue when maxQueueWaitRatio is positive, whatever its deadline, and what a task without a deadline may wait. It supports duration strings such as 500ms and 1s.",
+		Doc:          "The longest a multi-replica read task may wait in the queue when maxQueueWaitRatio is positive, whatever its deadline, and what a multi-replica task without a deadline may wait. It supports duration strings such as 500ms and 1s.",
 		Export:       true,
 	}
 	p.MaxQueueWait.Init(base.mgr)

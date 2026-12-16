@@ -28,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/grpcclient"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -112,6 +113,30 @@ func isCandidateAvailable(balancer LBBalancer, lw *LatencyWeightedBalancer, node
 	if la, ok := balancer.(*LookAsideBalancer); ok {
 		m, exists := la.metricsMap.Get(nodeID)
 		return !exists || !m.unavailable.Load()
+	}
+	return true
+}
+
+// isSingleLiveReplica reports whether the channel's scoped leader list has at
+// most one live candidate before applying per-request exclusions. Multi-replica
+// channels stay false even on the final retry attempt so overloaded replicas
+// keep fast shedding and do not attract traffic away from healthy peers.
+func isSingleLiveReplica(leaders []NodeInfo, balancer LBBalancer, lw *LatencyWeightedBalancer) bool {
+	serviceable := false
+	for _, node := range leaders {
+		if node.Serviceable {
+			serviceable = true
+			break
+		}
+	}
+	live := 0
+	for _, node := range leaders {
+		if (!serviceable || node.Serviceable) && isCandidateAvailable(balancer, lw, node.NodeID) {
+			live++
+			if live > 1 {
+				return false
+			}
+		}
 	}
 	return true
 }
@@ -376,7 +401,8 @@ func (lb *LBPolicyImpl) executeWeightedWithRetry(ctx context.Context, workload C
 			return false, ctx.Err()
 		}
 		if err == nil {
-			err = workload.Exec(ctx, node.NodeID, client, workload.Channel)
+			execCtx := contextutil.WithSingleReplica(ctx, isSingleLiveReplica(scopedLeaders, balancer, lw))
+			err = workload.Exec(execCtx, node.NodeID, client, workload.Channel)
 		}
 		if errors.Is(err, merr.ErrServiceWriteOutcomeUnknown) {
 			// The write outcome says nothing about the read replica's health.
