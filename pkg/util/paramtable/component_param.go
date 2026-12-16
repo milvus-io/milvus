@@ -7252,6 +7252,8 @@ type dataCoordConfig struct {
 	EnableSortCompaction       ParamItem `refreshable:"true"` // deprecated: PK-lookup readiness is governed by SegmentPKReadyPolicy
 	SegmentPKReadyPolicy       ParamItem `refreshable:"true"`
 	TaskCheckInterval          ParamItem `refreshable:"true"`
+	IndexReconcileInterval     ParamItem `refreshable:"true"`
+	StatsReconcileInterval     ParamItem `refreshable:"true"`
 	SortCompactionTriggerCount ParamItem `refreshable:"true"`
 	StatsTaskPendingLimit      ParamItem `refreshable:"true"`
 	// Deprecated: JSON stats tasks are throttled by StatsTaskPendingLimit.
@@ -9512,6 +9514,26 @@ Only the PK-lookup readiness gate (segmentReadiness.PKLookupReady) is governed b
 		Export:       false,
 	}
 	p.TaskCheckInterval.Init(base.mgr)
+
+	p.IndexReconcileInterval = ParamItem{
+		Key:          "dataCoord.index.reconcileInterval",
+		Version:      "3.0.6",
+		Doc:          "Periodic full reconcile interval in seconds for IndexInspector. Set <= 0 to fall back to dataCoord.taskCheckInterval * 10.",
+		DefaultValue: "1800",
+		PanicIfEmpty: false,
+		Export:       true,
+	}
+	p.IndexReconcileInterval.Init(base.mgr)
+
+	p.StatsReconcileInterval = ParamItem{
+		Key:          "dataCoord.stats.reconcileInterval",
+		Version:      "3.0.6",
+		Doc:          "Periodic full reconcile interval in seconds for StatsInspector. Set <= 0 to fall back to dataCoord.taskCheckInterval * 10.",
+		DefaultValue: "1800",
+		PanicIfEmpty: false,
+		Export:       true,
+	}
+	p.StatsReconcileInterval.Init(base.mgr)
 
 	p.SortCompactionTriggerCount = ParamItem{
 		Key:          "dataCoord.sortCompactionTriggerCount",

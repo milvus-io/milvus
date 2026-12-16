@@ -18,6 +18,7 @@ package index
 
 import (
 	"context"
+	"runtime"
 	"sync"
 	"time"
 
@@ -156,8 +157,10 @@ func (i *IndexInspector) createIndexForSegmentLoop(ctx context.Context) {
 
 	ticker := time.NewTicker(Params.DataCoordCfg.TaskCheckInterval.GetAsDuration(time.Second))
 	defer ticker.Stop()
-	reconcileTicker := time.NewTicker(getIndexReconcileInterval())
+	reconcileInterval := getIndexReconcileInterval()
+	reconcileTicker := time.NewTicker(reconcileInterval)
 	defer reconcileTicker.Stop()
+	lastReconcileAt := time.Now()
 	for {
 		select {
 		case <-ctx.Done():
@@ -165,10 +168,23 @@ func (i *IndexInspector) createIndexForSegmentLoop(ctx context.Context) {
 			return
 		case <-ticker.C:
 			i.processIndexSegments(ctx, true)
+			if nextInterval := getIndexReconcileInterval(); nextInterval != reconcileInterval {
+				reconcileInterval = nextInterval
+				reconcileTicker.Reset(reconcileInterval)
+				if time.Since(lastReconcileAt) >= reconcileInterval {
+					i.notifyIndexSegments(i.getUnIndexTaskSegments(ctx)...)
+					lastReconcileAt = time.Now()
+				}
+			}
 		case <-i.notifiedIndexSegsCh:
 			i.processIndexSegments(ctx, false)
 		case <-reconcileTicker.C:
 			i.notifyIndexSegments(i.getUnIndexTaskSegments(ctx)...)
+			lastReconcileAt = time.Now()
+			if nextInterval := getIndexReconcileInterval(); nextInterval != reconcileInterval {
+				reconcileInterval = nextInterval
+				reconcileTicker.Reset(reconcileInterval)
+			}
 		case collectionID := <-i.notifyIndexChan:
 			mlog.Info(ctx, "receive create index notify", mlog.FieldCollectionID(collectionID))
 			i.notifyIndexSegments(i.getUnIndexTaskSegments(ctx, meta.WithCollection(collectionID))...)
@@ -205,14 +221,28 @@ func (i *IndexInspector) forwardBuildIndexCh(ctx context.Context) {
 	}
 }
 
+const (
+	indexReconcileSegmentYieldBatch       = 4096
+	indexReconcileCollectionYieldBatch    = 1024
+	defaultIndexReconcileFallbackInterval = 100 * time.Second
+)
+
 func getIndexReconcileInterval() time.Duration {
-	checkInterval := Params.DataCoordCfg.TaskCheckInterval.GetAsDuration(time.Second)
-	return checkInterval * 10
+	if interval := Params.DataCoordCfg.IndexReconcileInterval.GetAsDuration(time.Second); interval > 0 {
+		return interval
+	}
+	if checkInterval := Params.DataCoordCfg.TaskCheckInterval.GetAsDuration(time.Second); checkInterval > 0 {
+		return checkInterval * 10
+	}
+	return defaultIndexReconcileFallbackInterval
 }
 
 // getUnIndexTaskSegments returns the IDs of the segments that can build index
 // now but still miss an index task.
 func (i *IndexInspector) getUnIndexTaskSegments(ctx context.Context, filters ...meta.SegmentFilter) []UniqueID {
+	if i.meta == nil || i.meta.Segments == nil {
+		return nil
+	}
 	sortCompactionEnabled := meta.EnableSortCompaction()
 	externalCollections := make(map[UniqueID]bool)
 	segmentFilters := append([]meta.SegmentFilter{}, filters...)
@@ -234,12 +264,32 @@ func (i *IndexInspector) getUnIndexTaskSegments(ctx context.Context, filters ...
 		return true
 	}))
 	segmentIDsByCollection := make(map[UniqueID][]UniqueID)
-	for _, segment := range i.meta.SelectSegments(ctx, segmentFilters...) {
+	scanned := 0
+	i.meta.Segments.RangeReused(func(segment *meta.SegmentInfo) bool {
+		scanned++
+		if scanned%indexReconcileSegmentYieldBatch == 0 {
+			if ctx.Err() != nil {
+				return false
+			}
+			runtime.Gosched()
+		}
 		segmentIDsByCollection[segment.CollectionID] = append(segmentIDsByCollection[segment.CollectionID], segment.GetID())
+		return true
+	}, segmentFilters...)
+	if ctx.Err() != nil {
+		return nil
 	}
 
 	var unindexedIDs []UniqueID
+	collCount := 0
 	for collectionID, segIDs := range segmentIDsByCollection {
+		collCount++
+		if collCount%indexReconcileCollectionYieldBatch == 0 {
+			if ctx.Err() != nil {
+				return unindexedIDs
+			}
+			runtime.Gosched()
+		}
 		unindexedIDs = append(unindexedIDs, i.indexMeta.GetUnIndexedSegmentIDsForIndexTask(collectionID, segIDs).Collect()...)
 	}
 	return unindexedIDs

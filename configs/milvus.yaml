@@ -1000,6 +1000,9 @@ dataCoord:
     scheduleInterval: 500 # The time interval in milliseconds for scheduling compaction tasks. If the configuration setting is below 100ms, it will be adjusted upwards to 100ms
     mix:
       triggerInterval: 60 # The time interval in seconds to trigger mix compaction
+    fullFallback:
+      enabled: true # Whether the global compaction trigger performs batched full fallback scans over quiescent collections in addition to dirty and TTL collections.
+      interval: 1800 # Target full fallback sweep cycle in seconds for quiescent collections when dataCoord.compaction.fullFallback.enabled is true.
     levelzero:
       triggerInterval: 10 # The time interval in seconds for trigger L0 compaction
       forceTrigger:
@@ -1059,6 +1062,9 @@ dataCoord:
     multiScalarIndex:
       enable: auto # Whether one scalar field may carry several indexes. auto: enable once all registered online components reach 3.1.0 and the stability window elapses; false: disable outright; true: force enable and bypass the software-version gate (a QueryNode without multi-scalar load support asserts while loading a segment whose load config carries two indexes on one field).
       maxNumPerField: 10 # Maximum number of scalar indexes allowed on a single scalar field or on a single JSON path.
+    reconcileInterval: 1800 # Periodic full reconcile interval in seconds for IndexInspector. Set <= 0 to fall back to dataCoord.taskCheckInterval * 10.
+  stats:
+    reconcileInterval: 1800 # Periodic full reconcile interval in seconds for StatsInspector. Set <= 0 to fall back to dataCoord.taskCheckInterval * 10.
   enableGarbageCollection: true # Switch value to control if to enable garbage collection to clear the discarded data in MinIO or S3 service.
   gc:
     interval: 3600 # The interval at which data coord performs garbage collection, unit: second.

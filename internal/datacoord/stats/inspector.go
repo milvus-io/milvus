@@ -18,6 +18,7 @@ package stats
 
 import (
 	"context"
+	"runtime"
 	"sync"
 	"time"
 
@@ -235,8 +236,10 @@ func (si *Inspector) triggerStatsTaskLoop() {
 
 	ticker := time.NewTicker(Params.DataCoordCfg.TaskCheckInterval.GetAsDuration(time.Second))
 	defer ticker.Stop()
-	reconcileTicker := time.NewTicker(getStatsReconcileInterval())
+	reconcileInterval := getStatsReconcileInterval()
+	reconcileTicker := time.NewTicker(reconcileInterval)
 	defer reconcileTicker.Stop()
+	lastReconcileAt := time.Now()
 
 	for {
 		select {
@@ -245,10 +248,23 @@ func (si *Inspector) triggerStatsTaskLoop() {
 			return
 		case <-ticker.C:
 			si.processStatsSegments(si.ctx, true)
+			if nextInterval := getStatsReconcileInterval(); nextInterval != reconcileInterval {
+				reconcileInterval = nextInterval
+				reconcileTicker.Reset(reconcileInterval)
+				if time.Since(lastReconcileAt) >= reconcileInterval {
+					si.notifyStatsSegments(si.getStatsCandidateSegments(si.ctx, si.mt.GetCollections()...)...)
+					lastReconcileAt = time.Now()
+				}
+			}
 		case <-si.notifiedStatsSegsCh:
 			si.processStatsSegments(si.ctx, false)
 		case <-reconcileTicker.C:
 			si.notifyStatsSegments(si.getStatsCandidateSegments(si.ctx, si.mt.GetCollections()...)...)
+			lastReconcileAt = time.Now()
+			if nextInterval := getStatsReconcileInterval(); nextInterval != reconcileInterval {
+				reconcileInterval = nextInterval
+				reconcileTicker.Reset(reconcileInterval)
+			}
 		case collectionID := <-si.notifyStatsChan:
 			mlog.Info(si.ctx, "receive stats notify", mlog.FieldCollectionID(collectionID))
 			if collection := si.mt.GetCollection(collectionID); collection != nil {
@@ -287,9 +303,19 @@ func (si *Inspector) forwardStatsBuildCh(ctx context.Context) {
 	}
 }
 
+const (
+	statsReconcileCollectionYieldBatch    = 1024
+	defaultStatsReconcileFallbackInterval = 100 * time.Second
+)
+
 func getStatsReconcileInterval() time.Duration {
-	checkInterval := Params.DataCoordCfg.TaskCheckInterval.GetAsDuration(time.Second)
-	return checkInterval * 10
+	if interval := Params.DataCoordCfg.StatsReconcileInterval.GetAsDuration(time.Second); interval > 0 {
+		return interval
+	}
+	if checkInterval := Params.DataCoordCfg.TaskCheckInterval.GetAsDuration(time.Second); checkInterval > 0 {
+		return checkInterval * 10
+	}
+	return defaultStatsReconcileFallbackInterval
 }
 
 var statsSubJobs = []indexpb.StatsSubJob{indexpb.StatsSubJob_TextIndexJob, indexpb.StatsSubJob_JsonKeyIndexJob}
@@ -304,12 +330,26 @@ type statsFields struct {
 func getStatsFields(collection *meta.CollectionInfo) statsFields {
 	fields := statsFields{external: collection.IsExternal()}
 	jsonEnabled := Params.CommonCfg.EnabledJSONKeyStats.GetAsBool() && !jsonShreddingDisabledByDeprecatedConfig()
-	for _, field := range typeutil.GetAllFieldSchemas(collection.Schema) {
+	if collection == nil || collection.Schema == nil {
+		return fields
+	}
+	if !collection.HasTextMatchField() && (!jsonEnabled || !collection.HasJSONField()) {
+		return fields
+	}
+	collectField := func(field *schemapb.FieldSchema) {
 		switch {
 		case typeutil.IsTextMatchEnabled(field):
 			fields.text = append(fields.text, field.GetFieldID())
 		case jsonEnabled && typeutil.IsJSONType(field.GetDataType()):
 			fields.json = append(fields.json, field.GetFieldID())
+		}
+	}
+	for _, field := range collection.Schema.GetFields() {
+		collectField(field)
+	}
+	for _, structField := range collection.Schema.GetStructArrayFields() {
+		for _, field := range structField.GetFields() {
+			collectField(field)
 		}
 	}
 	return fields
@@ -340,15 +380,27 @@ func (si *Inspector) needStatsTask(segment *meta.SegmentInfo, fields statsFields
 // getStatsCandidateSegments returns the IDs of the segments of the given
 // collections that still miss a text or JSON key stats task.
 func (si *Inspector) getStatsCandidateSegments(ctx context.Context, collections ...*meta.CollectionInfo) []UniqueID {
+	jsonEnabled := Params.CommonCfg.EnabledJSONKeyStats.GetAsBool() && !jsonShreddingDisabledByDeprecatedConfig()
 	var segIDs []UniqueID
-	for _, collection := range collections {
+	for idx, collection := range collections {
+		if idx > 0 && idx%statsReconcileCollectionYieldBatch == 0 {
+			if ctx.Err() != nil {
+				return segIDs
+			}
+			runtime.Gosched()
+		}
+		// Fast O(1) skip using cached CollectionInfo schema flags before
+		// scanning fields, checking staged members, or calling SelectSegments.
+		if collection == nil || (!collection.HasTextMatchField() && (!jsonEnabled || !collection.HasJSONField())) {
+			continue
+		}
 		fields := getStatsFields(collection)
-		fields.staged = si.mt.StagedSegmentMembers(collection.ID)
 		// No field to build stats for means no candidate segment, so skip the
 		// collection before scanning all of its segments.
 		if len(fields.text) == 0 && len(fields.json) == 0 {
 			continue
 		}
+		fields.staged = si.mt.StagedSegmentMembers(collection.ID)
 		// Select by the segment-local checks; the task lookups follow.
 		segments := si.mt.SelectSegments(ctx, meta.WithCollection(collection.ID), meta.SegmentFilterFunc(func(segment *meta.SegmentInfo) bool {
 			return lo.SomeBy(statsSubJobs, func(subJobType indexpb.StatsSubJob) bool {

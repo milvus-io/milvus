@@ -2271,6 +2271,49 @@ func TestDataCoordCompactionTargetConfig(t *testing.T) {
 	assert.Equal(t, "true", field.Tag.Get("refreshable"))
 }
 
+func TestDataCoordCompactionFallbackAndReconcileConfig(t *testing.T) {
+	base := NewBaseTable(SkipRemote(true))
+	var params ComponentParam
+	params.Init(base)
+
+	cfg := &params.DataCoordCfg
+
+	assert.Equal(t, "dataCoord.compaction.fullFallback.enabled", cfg.CompactionFullFallbackEnabled.Key)
+	assert.Equal(t, "true", cfg.CompactionFullFallbackEnabled.DefaultValue)
+	assert.True(t, cfg.CompactionFullFallbackEnabled.GetAsBool())
+	base.Save(cfg.CompactionFullFallbackEnabled.Key, "false")
+	assert.False(t, cfg.CompactionFullFallbackEnabled.GetAsBool())
+
+	assert.Equal(t, "dataCoord.compaction.fullFallback.interval", cfg.CompactionFullFallbackInterval.Key)
+	assert.Equal(t, "1800", cfg.CompactionFullFallbackInterval.DefaultValue)
+	assert.Equal(t, 1800*time.Second, cfg.CompactionFullFallbackInterval.GetAsDuration(time.Second))
+	base.Save(cfg.CompactionFullFallbackInterval.Key, "3600")
+	assert.Equal(t, 3600*time.Second, cfg.CompactionFullFallbackInterval.GetAsDuration(time.Second))
+
+	assert.Equal(t, "dataCoord.index.reconcileInterval", cfg.IndexReconcileInterval.Key)
+	assert.Equal(t, "1800", cfg.IndexReconcileInterval.DefaultValue)
+	assert.Equal(t, 1800*time.Second, cfg.IndexReconcileInterval.GetAsDuration(time.Second))
+	base.Save(cfg.IndexReconcileInterval.Key, "600")
+	assert.Equal(t, 600*time.Second, cfg.IndexReconcileInterval.GetAsDuration(time.Second))
+
+	assert.Equal(t, "dataCoord.stats.reconcileInterval", cfg.StatsReconcileInterval.Key)
+	assert.Equal(t, "1800", cfg.StatsReconcileInterval.DefaultValue)
+	assert.Equal(t, 1800*time.Second, cfg.StatsReconcileInterval.GetAsDuration(time.Second))
+	base.Save(cfg.StatsReconcileInterval.Key, "900")
+	assert.Equal(t, 900*time.Second, cfg.StatsReconcileInterval.GetAsDuration(time.Second))
+
+	for _, fieldName := range []string{
+		"CompactionFullFallbackEnabled",
+		"CompactionFullFallbackInterval",
+		"IndexReconcileInterval",
+		"StatsReconcileInterval",
+	} {
+		field, ok := reflect.TypeOf(dataCoordConfig{}).FieldByName(fieldName)
+		assert.True(t, ok, fieldName)
+		assert.Equal(t, "true", field.Tag.Get("refreshable"), fieldName)
+	}
+}
+
 func TestDataCoordForceMergeMemoryFactorConfig(t *testing.T) {
 	base := NewBaseTable(SkipRemote(true))
 	var cfg dataCoordConfig
