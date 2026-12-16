@@ -56,6 +56,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func TestCreateStorageConfigTalonStages(t *testing.T) {
@@ -2031,6 +2032,8 @@ func (suite *SegmentLoaderTextIndexEstimateSuite) TestLogicalEstimate_StorageV2G
 
 func TestColumnGroupEstimateMatchesSegcoreMmapAggregation(t *testing.T) {
 	paramtable.Init()
+	oldFactor := paramtable.Get().QueryNodeCfg.StringJSONMemoryFactor.SwapTempValue("2")
+	defer paramtable.Get().QueryNodeCfg.StringJSONMemoryFactor.SwapTempValue(oldFactor)
 	fieldParams := func(mmapValue string) []*commonpb.KeyValuePair {
 		params := []*commonpb.KeyValuePair{{Key: common.EvictableKey, Value: "false"}}
 		if mmapValue == "" {
@@ -2144,58 +2147,15 @@ func TestColumnGroupEstimateMatchesSegcoreMmapAggregation(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, test.expectedMemory, logicalUsage.MemorySize)
 			assert.Equal(t, test.expectedDisk, logicalUsage.DiskSize)
-
-			loadingUsage, err := estimateLoadingResourceUsageOfSegment(schema, loadInfo, factor)
-			require.NoError(t, err)
-			assert.Zero(t, loadingUsage.MemorySize)
-			assert.Zero(t, loadingUsage.DiskSize)
-
-			factor.TieredEvictionEnabled = false
-			loadingUsage, err = estimateLoadingResourceUsageOfSegment(schema, loadInfo, factor)
-			require.NoError(t, err)
-			assert.Equal(t, test.expectedMemory, loadingUsage.MemorySize)
-			assert.Equal(t, test.expectedDisk, loadingUsage.DiskSize)
 		})
 	}
 }
 
-func (suite *SegmentLoaderTextIndexEstimateSuite) TestLoadingEstimate_TieredEvictionEnabled_NonEvictableRawFieldSkipped() {
-	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.MmapScalarField.Key, "false")
-	defer paramtable.Get().Reset(paramtable.Get().QueryNodeCfg.MmapScalarField.Key)
-
-	schema := &schemapb.CollectionSchema{
-		Name: "test_loading_raw_nonevictable",
-		Fields: []*schemapb.FieldSchema{
-			{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
-			{
-				FieldID:  101,
-				Name:     "scalar",
-				DataType: schemapb.DataType_Int64,
-				TypeParams: []*commonpb.KeyValuePair{
-					{Key: common.EvictableKey, Value: "false"},
-				},
-			},
-		},
-	}
-	loadInfo := &querypb.SegmentLoadInfo{
-		SegmentID:    1,
-		PartitionID:  2,
-		CollectionID: 3,
-		NumOfRows:    100,
-		BinlogPaths: []*datapb.FieldBinlog{
-			{
-				FieldID: 101,
-				Binlogs: []*datapb.Binlog{
-					{MemorySize: 1000, LogSize: 1000},
-				},
-			},
-		},
-	}
-	factor := resourceEstimateFactor{TieredEvictionEnabled: true}
-	usage, err := estimateLoadingResourceUsageOfSegment(schema, loadInfo, factor)
-	suite.NoError(err)
-	suite.Zero(usage.MemorySize, "the cache reserves loading memory for raw field data")
-	suite.Zero(usage.DiskSize)
+func TestTieredPreparedLoadExcludesCacheSlotReservations(t *testing.T) {
+	added := loadresource.LoadResource{MemorySize: 1000, DiskSize: 2000}
+	usage := loadresource.PreparedNativeLoadingResource(added, loadresource.LoadResource{}, 0, 0, loadresource.LoadResource{}, 0, loadresource.SegmentLoadingEstimateOptions{TieredEvictionEnabled: true})
+	require.Zero(t, usage.MemoryBytes)
+	require.Zero(t, usage.DiskBytes)
 }
 
 func (suite *SegmentLoaderTextIndexEstimateSuite) TestVectorRawEstimateUsesFieldMmapOverride() {
@@ -2239,16 +2199,13 @@ func (suite *SegmentLoaderTextIndexEstimateSuite) TestVectorRawEstimateUsesField
 			suite.NoError(err)
 			suite.Equal(test.expectedMem, logicalUsage.MemorySize)
 			suite.Equal(test.expectedDisk, logicalUsage.DiskSize)
-
-			loadingUsage, err := estimateLoadingResourceUsageOfSegment(schema, loadInfo, factor)
-			suite.NoError(err)
-			suite.Equal(test.expectedMem, loadingUsage.MemorySize)
-			suite.Equal(test.expectedDisk, loadingUsage.DiskSize)
 		})
 	}
 }
 
 func (suite *SegmentLoaderTextIndexEstimateSuite) TestLogicalEstimateIncludesJSONKeyStats() {
+	oldEnabled := paramtable.Get().CommonCfg.EnabledJSONKeyStats.SwapTempValue("true")
+	defer paramtable.Get().CommonCfg.EnabledJSONKeyStats.SwapTempValue(oldEnabled)
 	tests := []struct {
 		name         string
 		mmap         string
@@ -2276,7 +2233,7 @@ func (suite *SegmentLoaderTextIndexEstimateSuite) TestLogicalEstimateIncludesJSO
 			}
 			loadInfo := &querypb.SegmentLoadInfo{
 				JsonKeyStatsLogs: map[int64]*datapb.JsonKeyStats{
-					101: {FieldID: 101, MemorySize: 100},
+					101: {FieldID: 101, MemorySize: 100, JsonKeyStatsDataFormat: common.JSONStatsDataFormatVersion},
 				},
 			}
 			factor := resourceEstimateFactor{

@@ -21,6 +21,7 @@ import (
 	"math"
 	"strings"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
@@ -28,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -169,27 +171,69 @@ func artifactBytes(memory, encoded int64, expansion float64, mmap bool) uint64 {
 	return size
 }
 
+// SegmentFinalEstimator reuses one immutable schema for a batch of segments.
+type SegmentFinalEstimator struct {
+	schema       *schemapb.CollectionSchema
+	helper       *typeutil.SchemaHelper
+	options      SegmentFinalEstimateOptions
+	nonEvictable []int64
+}
+
+func NewSegmentFinalEstimator(schema *schemapb.CollectionSchema, options SegmentFinalEstimateOptions) (*SegmentFinalEstimator, error) {
+	if schema == nil {
+		return nil, merr.WrapErrServiceInternalMsg("collection schema is nil")
+	}
+	if options.TieredEvictionEnabled {
+		schema = schemautil.MaterializeFieldCachePolicy(schema)
+	}
+	helper, err := typeutil.CreateSchemaHelper(schema)
+	if err != nil {
+		return nil, err
+	}
+	e := &SegmentFinalEstimator{schema: schema, helper: helper, options: options.normalized()}
+	if options.TieredEvictionEnabled {
+		for _, field := range typeutil.GetAllFieldSchemas(schema) {
+			if !DataEvictionEnabled(field) {
+				e.nonEvictable = append(e.nonEvictable, field.GetFieldID())
+			}
+		}
+	}
+	return e, nil
+}
+
 func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, options SegmentFinalEstimateOptions, runner Runner) (SegmentResourceUsage, error) {
-	options = options.normalized()
-	core, err := estimateCoreResources(ctx, []*schemapb.CollectionSchema{schema}, []*querypb.SegmentLoadInfo{loadInfo}, options.MmapVectorField, options.MmapScalarField, options.PreferFieldDataWhenIndexHasRawData, runner)
+	estimator, err := NewSegmentFinalEstimator(schema, options)
+	if err != nil {
+		return SegmentResourceUsage{}, err
+	}
+	return estimator.Estimate(ctx, loadInfo, runner)
+}
+
+func (e *SegmentFinalEstimator) Estimate(ctx context.Context, loadInfo *querypb.SegmentLoadInfo, runner Runner) (SegmentResourceUsage, error) {
+	if loadInfo == nil {
+		return SegmentResourceUsage{}, merr.WrapErrServiceInternalMsg("segment load info is nil")
+	}
+	schema, options := e.schema, e.options
+	core, err := estimateCoreResources(ctx, e, []*schemapb.CollectionSchema{schema}, []*querypb.SegmentLoadInfo{loadInfo}, options.MmapVectorField, options.MmapScalarField, options.PreferFieldDataWhenIndexHasRawData, runner)
 	if err != nil {
 		return SegmentResourceUsage{}, err
 	}
 	estimate := core.GetSegments()[0]
-	inevictable := SegmentResourceUsage{MemoryBytes: estimate.GetTimestampMemoryBytes()}
-	evictable := SegmentResourceUsage{MemoryBytes: estimate.GetFinalMemoryBytes(), DiskBytes: estimate.GetFinalDiskBytes()}
+	fixedMemory, fixedDisk := estimate.GetNonEvictableMemoryBytes(), estimate.GetNonEvictableDiskBytes()
+	inevictable := SegmentResourceUsage{MemoryBytes: addPreparedLoadBytes(estimate.GetTimestampMemoryBytes(), fixedMemory), DiskBytes: fixedDisk}
+	evictable := SegmentResourceUsage{MemoryBytes: estimate.GetFinalMemoryBytes() - fixedMemory, DiskBytes: estimate.GetFinalDiskBytes() - fixedDisk}
 	inevictable.MemoryBytes = addPreparedLoadBytes(inevictable.MemoryBytes, estimateDeltaBytes(schema, loadInfo, options.DeltaDataExpansionFactor, 1, 0))
 	for _, fieldBinlog := range loadInfo.GetStatslogs() {
 		inevictable.MemoryBytes = addPreparedLoadBytes(inevictable.MemoryBytes, uint64(fieldBinlogMemorySize(fieldBinlog)))
 	}
-	addFinalArtifactCosts(&evictable, schema, loadInfo, options)
+	addFinalArtifactCosts(&evictable, &inevictable, schema, loadInfo, options)
 	return SegmentResourceUsage{
 		MemoryBytes: addPreparedLoadBytes(inevictable.MemoryBytes, applyTieredRatio(evictable.MemoryBytes, options.TieredEvictionEnabled, options.TieredEvictableMemoryCacheRatio)),
 		DiskBytes:   addPreparedLoadBytes(inevictable.DiskBytes, applyTieredRatio(evictable.DiskBytes, options.TieredEvictionEnabled, options.TieredEvictableDiskCacheRatio)),
 	}, nil
 }
 
-func addFinalArtifactCosts(usage *SegmentResourceUsage, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, options SegmentFinalEstimateOptions) {
+func addFinalArtifactCosts(evictable, fixed *SegmentResourceUsage, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, options SegmentFinalEstimateOptions) {
 	jsonStats, textStats := info.GetJsonKeyStatsLogs(), info.GetTextStatsLogs()
 	if !options.EnabledJSONKeyStats {
 		jsonStats = nil
@@ -201,7 +245,7 @@ func addFinalArtifactCosts(usage *SegmentResourceUsage, schema *schemapb.Collect
 	if value, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(common.MmapEnabledKey, schema.GetProperties()); ok {
 		defaultMmap = strings.EqualFold(value, "true")
 	}
-	add := func(size uint64, mmap bool) {
+	add := func(usage *SegmentResourceUsage, size uint64, mmap bool) {
 		if mmap {
 			usage.DiskBytes = addPreparedLoadBytes(usage.DiskBytes, size)
 		} else {
@@ -213,8 +257,12 @@ func addFinalArtifactCosts(usage *SegmentResourceUsage, schema *schemapb.Collect
 	// schema, including children of struct arrays.
 	for _, field := range typeutil.GetAllFieldSchemas(schema) {
 		id := field.GetFieldID()
+		usage := evictable
+		if options.TieredEvictionEnabled && !ScalarStatsEvictionEnabled(field) {
+			usage = fixed
+		}
 		if stats := jsonStats[id]; stats != nil && stats.GetJsonKeyStatsDataFormat() == common.JSONStatsDataFormatVersion {
-			add(artifactBytes(stats.GetMemorySize(), stats.GetLogSize(), options.JSONKeyStatsExpansionFactor, options.MmapJSONStats), options.MmapJSONStats)
+			add(usage, artifactBytes(stats.GetMemorySize(), stats.GetLogSize(), options.JSONKeyStatsExpansionFactor, options.MmapJSONStats), options.MmapJSONStats)
 		}
 		if stats := textStats[id]; stats != nil {
 			// Match SealedFieldLayout.MmapEnabled: field overrides collection.
@@ -223,7 +271,7 @@ func addFinalArtifactCosts(usage *SegmentResourceUsage, schema *schemapb.Collect
 				mmap = strings.EqualFold(value, "true")
 			}
 			usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, validity)
-			add(artifactBytes(stats.GetMemorySize(), stats.GetLogSize(), options.TextIndexExpansionFactor, mmap), mmap)
+			add(usage, artifactBytes(stats.GetMemorySize(), stats.GetLogSize(), options.TextIndexExpansionFactor, mmap), mmap)
 		}
 	}
 }
@@ -413,4 +461,42 @@ func clampLoadBytes(size float64) uint64 {
 		return math.MaxUint64
 	}
 	return uint64(size)
+}
+
+// DataEvictionEnabled reports whether this asset can be evicted.
+func DataEvictionEnabled(fieldSchema *schemapb.FieldSchema) bool {
+	enableEvictable, exist := common.IsEvictableEnabled(fieldSchema.GetTypeParams()...)
+	if exist {
+		return enableEvictable
+	}
+	if typeutil.IsVectorType(fieldSchema.GetDataType()) {
+		return paramtable.Get().QueryNodeCfg.TieredEvictableVectorField.GetAsBool()
+	}
+	return paramtable.Get().QueryNodeCfg.TieredEvictableScalarField.GetAsBool()
+}
+
+// IndexEvictionEnabled resolves an explicit index setting before collection and node defaults.
+func IndexEvictionEnabled(fieldSchema *schemapb.FieldSchema, indexInfo *querypb.FieldIndexInfo, properties ...*commonpb.KeyValuePair) bool {
+	if enabled, exists := common.IsEvictableEnabled(indexInfo.GetIndexParams()...); exists {
+		return enabled
+	}
+	if typeutil.IsVectorType(fieldSchema.GetDataType()) {
+		if enabled, exists := common.GetEvictableByKey(common.EvictableVectorIndexKey, properties...); exists {
+			return enabled
+		}
+		return paramtable.Get().QueryNodeCfg.TieredEvictableVectorIndex.GetAsBool()
+	}
+	if enabled, exists := common.GetEvictableByKey(common.EvictableScalarIndexKey, properties...); exists {
+		return enabled
+	}
+	return paramtable.Get().QueryNodeCfg.TieredEvictableScalarIndex.GetAsBool()
+}
+
+// ScalarStatsEvictionEnabled reports whether this asset can be evicted.
+func ScalarStatsEvictionEnabled(fieldSchema *schemapb.FieldSchema) bool {
+	enableEvictable, exist := common.IsEvictableEnabled(fieldSchema.GetTypeParams()...)
+	if exist {
+		return enableEvictable
+	}
+	return paramtable.Get().QueryNodeCfg.TieredEvictableScalarField.GetAsBool()
 }

@@ -632,6 +632,7 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 			return selected[index.GetIndexID()] == nil
 		})
 	}
+	applyQueryViewIndexCachePolicy(info.IndexInfos, b.view.indexPolicies)
 	ctx = segments.WithPhysicalLoadTiming(ctx, &timing.physicalDetail)
 	defer func() {
 		timing.reserveResource = timing.physicalDetail.ReserveResource

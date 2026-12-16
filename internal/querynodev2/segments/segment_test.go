@@ -257,7 +257,7 @@ func TestCompactLoadInfoForRuntimeCachesResourceUsage(t *testing.T) {
 	defer paramtable.Get().Reset(paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.Key)
 	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.TieredEvictableScalarField.Key, "false")
 	defer paramtable.Get().Reset(paramtable.Get().QueryNodeCfg.TieredEvictableScalarField.Key)
-	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.TieredEvictableMemoryCacheRatio.Key, "1.0")
+	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.TieredEvictableMemoryCacheRatio.Key, "0.1")
 	defer paramtable.Get().Reset(paramtable.Get().QueryNodeCfg.TieredEvictableMemoryCacheRatio.Key)
 	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.TextIndexExpansionFactor.Key, "2.0")
 	defer paramtable.Get().Reset(paramtable.Get().QueryNodeCfg.TextIndexExpansionFactor.Key)
@@ -293,11 +293,11 @@ func TestCompactLoadInfoForRuntimeCachesResourceUsage(t *testing.T) {
 		JsonKeyStatsLogs: map[int64]*datapb.JsonKeyStats{
 			101: {FieldID: 101, JsonKeyStatsDataFormat: common.JSONStatsDataFormatVersion, MemorySize: 100},
 		},
-		JsonKeyStatsLogs: map[int64]*datapb.JsonKeyStats{
-			101: {FieldID: 101, MemorySize: 50},
+		TextStatsLogs: map[int64]*datapb.TextIndexStats{
+			101: {FieldID: 101, MemorySize: 200},
 		},
 	}
-	expectedUsage := uint64(4096 + 100*2 + 50*3)
+	expectedUsage := uint64(4096 + 200*2 + 100*3)
 	expectedUsage += expectedTantivyValidityBitmapBytes(loadInfo.GetNumOfRows())
 
 	fallbackSegment := &baseSegment{

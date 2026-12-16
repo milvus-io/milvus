@@ -207,7 +207,6 @@ struct ManifestLoadTask {
     const ColumnGroupLoadAction& action;
     bool eager_load;
     bool use_vortex;
-    FieldDataCachePolicy policy;
     std::shared_ptr<ColumnSizeEstimateState> size_estimate_state;
     storagev2translator::ChunkReaderPtr preopened_chunk_reader;
     std::unordered_map<FieldId, FieldMeta> field_metas;
@@ -248,19 +247,11 @@ FieldDataCachePolicy
 ResolveFieldDataCachePolicy(const SealedFieldLayoutPtr& schema,
                             FieldId id,
                             const std::string& warmup_setting,
-                            bool in_load_list,
                             const FieldDataPolicyDefaults& defaults) {
     const bool is_vector = IsVectorDataType((*schema)[id].get_data_type());
-    auto warmup = CacheWarmupPolicy::CacheWarmupPolicy_Disable;
-    if (in_load_list) {
-        warmup =
-            warmup_setting.empty()
-                ? (is_vector ? defaults.vector_warmup : defaults.scalar_warmup)
-                : getCacheWarmupPolicy(warmup_setting,
-                                       is_vector,
-                                       /*is_index=*/false,
-                                       /*in_load_list=*/true);
-    }
+    const auto warmup = warmup_setting.empty()
+                            ? (is_vector ? defaults.vector_warmup : defaults.scalar_warmup)
+                            : getCacheWarmupPolicy(warmup_setting, is_vector, false, true);
     // Keep one projection for equally warmed fields when eviction is off.
     // The schema retains the overrides for subsequent planning passes.
     if (!defaults.eviction_enabled) {
@@ -274,36 +265,34 @@ ResolveFieldDataCachePolicy(const SealedFieldLayoutPtr& schema,
                                      : defaults.scalar_support_eviction)};
 }
 
-// Only the tasks for this physical group may share a projection.
-void
-AddFieldToPolicyTask(std::vector<ManifestLoadTask>& tasks,
-                     size_t group_start,
-                     int64_t group_index,
-                     FieldId field_id,
-                     bool eager_load,
-                     FieldDataCachePolicy policy) {
-    const auto matching = std::find_if(
-        tasks.begin() + group_start, tasks.end(), [&](const auto& task) {
-            return task.eager_load == eager_load && task.policy == policy;
+// Keep the original field vector for the common uniform-policy case.
+std::vector<std::vector<FieldId>>
+SplitEagerProjection(const std::vector<FieldId>& ids,
+                     const std::unordered_map<FieldId, FieldDataCachePolicy>& settings) {
+    if (ids.size() < 2) {
+        return {};
+    }
+    const auto& first = settings.at(ids.front());
+    auto different = std::find_if(ids.begin() + 1, ids.end(), [&](FieldId id) {
+        return settings.at(id) != first;
+    });
+    if (different == ids.end()) {
+        return {};
+    }
+    std::vector<std::vector<FieldId>> parts;
+    parts.emplace_back(ids.begin(), different);
+    for (auto it = different; it != ids.end(); ++it) {
+        const auto& policy = settings.at(*it);
+        auto part = std::find_if(parts.begin(), parts.end(), [&](const auto& fields) {
+            return settings.at(fields.front()) == policy;
         });
-    if (matching == tasks.end()) {
-        tasks.push_back(
-            {group_index, {field_id}, eager_load, false, policy, {}, {}});
-    } else {
-        matching->field_ids.push_back(field_id);
+        if (part == parts.end()) {
+            parts.push_back({*it});
+        } else {
+            part->push_back(*it);
+        }
     }
-}
-
-// Vortex fields share one physical group and its file-level cache slots.
-void
-CombinePhysicalGroupPolicy(FieldDataCachePolicy& group,
-                           const FieldDataCachePolicy& field) {
-    if (field.warmup == CacheWarmupPolicy::CacheWarmupPolicy_Sync ||
-        (field.warmup == CacheWarmupPolicy::CacheWarmupPolicy_Async &&
-         group.warmup == CacheWarmupPolicy::CacheWarmupPolicy_Disable)) {
-        group.warmup = field.warmup;
-    }
-    group.support_eviction = group.support_eviction && field.support_eviction;
+    return parts;
 }
 
 std::string
@@ -860,15 +849,6 @@ field_evictable_enabled(const SealedFieldLayoutPtr& schema,
                ? enabled
                : SegcoreConfig::default_config().get_evictable_default(
                      IsVectorDataType(field_meta.get_data_type()), is_index);
-}
-
-static inline bool
-all_fields_evictable_enabled(const SealedFieldLayoutPtr& schema,
-                             const std::vector<FieldId>& field_ids,
-                             bool is_index) {
-    return std::all_of(field_ids.begin(), field_ids.end(), [&](auto field_id) {
-        return field_evictable_enabled(schema, field_id, is_index);
-    });
 }
 
 static inline bool
@@ -3221,7 +3201,7 @@ ChunkedSegmentSealedImpl::AttachLazyColumnGroup(
         .physical_column_field_ids = std::move(physical_column_field_ids),
         .struct_projections = std::move(struct_projections),
         .use_mmap = use_mmap,
-        .support_eviction = support_eviction,
+        .support_eviction = policy.support_eviction,
         .enable_async_load = enable_async_load,
         .mmap_populate = policy.mmap_populate,
         .writeback_mode =
@@ -3852,9 +3832,7 @@ ChunkedSegmentSealedImpl::load_column_group_data_internal(
                                                merged_in_load_list,
                                                load_info.shard);
         column_group_info.support_eviction =
-            info.support_eviction &&
-            all_fields_evictable_enabled(
-                schema_snapshot, milvus_field_ids, /*is_index=*/false);
+            info.support_eviction && policy.support_eviction;
         LOG_INFO(
             "[StorageV2] segment {} loads column group {} with field ids "
             "{} "
@@ -3945,7 +3923,8 @@ ChunkedSegmentSealedImpl::load_field_data_internal(
                           mmap_dir_path,
                           schema_snapshot->ShouldLoadField(field_id),
                           load_info.shard);
-        field_data_info.support_eviction = info.support_eviction;
+        field_data_info.support_eviction =
+            info.support_eviction && policy.support_eviction;
         LOG_INFO("segment {} loads field {} with num_rows {}, sorted by pk {}",
                  this->get_segment_id(),
                  field_id.get(),
@@ -8660,7 +8639,9 @@ ChunkedSegmentSealedImpl::resolve_field_data_warmup_policy(
     FieldId field_id,
     const SegmentLoadInfo& segment_load_info,
     const SealedFieldLayoutPtr& schema_snapshot,
-    const std::string& explicit_warmup_policy) const {
+    const std::string& explicit_warmup_policy,
+    const BitsetType* interim_ready,
+    std::optional<CacheWarmupPolicy> vector_index_warmup) const {
     // System fields do not carry user-field warmup settings and are not
     // represented in user-field bitsets. They should not affect group warmup
     // aggregation.
@@ -9517,6 +9498,8 @@ ChunkedSegmentSealedImpl::PrepareExternalColumnGroups(
 
     diff.column_groups_to_load.reserve(column_groups->size());
     diff.column_groups_to_lazyload.reserve(column_groups->size());
+    const auto defaults = CaptureFieldDataPolicyDefaults();
+    const auto snapshot = CapturePublishedState();
     FieldWarmups resolved_fields;
     resolved_fields.reserve(stored.size());
     std::vector<FieldId> lazy_projection;
@@ -9582,13 +9565,17 @@ ChunkedSegmentSealedImpl::PrepareExternalColumnGroups(
         std::vector<FieldId> lazy_fields;
 
         for (const auto& field_id : all_fields) {
-            const auto& field_meta = (*schema_snapshot)[field_id];
-            const bool field_is_vector =
-                IsVectorDataType(field_meta.get_data_type());
             auto [it, inserted] = resolved_fields.try_emplace(field_id);
             if (inserted) {
-                it->second = resolve_field_data_warmup_policy(
-                    field_id, segment_load_info, schema_snapshot);
+                const auto setting = resolve_field_data_warmup_policy(
+                    field_id,
+                    segment_load_info,
+                    schema_snapshot,
+                    {},
+                    snapshot ? &snapshot->binlog_index_bitset : nullptr,
+                    defaults.vector_index_warmup);
+                it->second = ResolveFieldDataCachePolicy(
+                    schema_snapshot, field_id, setting, defaults);
             }
             const auto pk_field_id = schema_snapshot->get_primary_field_id();
             if (pk_field_id.has_value() &&
@@ -9597,11 +9584,7 @@ ChunkedSegmentSealedImpl::PrepareExternalColumnGroups(
                 eager_fields.push_back(field_id);
                 continue;
             }
-            const auto resolved = getCacheWarmupPolicy(it->second,
-                                                       field_is_vector,
-                                                       /*is_index=*/false,
-                                                       /*in_load_list=*/true);
-            if (resolved != CacheWarmupPolicy::CacheWarmupPolicy_Disable) {
+            if (it->second.warmup != CacheWarmupPolicy::CacheWarmupPolicy_Disable) {
                 eager_fields.push_back(field_id);
             } else {
                 lazy_fields.push_back(field_id);
@@ -9681,7 +9664,14 @@ ChunkedSegmentSealedImpl::PrepareExternalColumnGroups(
         if (is_vortex_group) {
             add(all_fields, !eager_fields.empty());
         } else {
-            add(eager_fields, true);
+            auto parts = SplitEagerProjection(eager_fields, resolved_fields);
+            if (parts.empty()) {
+                add(eager_fields, true);
+            } else {
+                for (auto& part : parts) {
+                    add(part, true);
+                }
+            }
             for (const auto id : lazy_fields) {
                 // Only scheduled actions take ownership of this buffer.
                 lazy_projection.assign(1, id);
@@ -9717,7 +9707,9 @@ ChunkedSegmentSealedImpl::PrepareFieldLoadPolicy(
     bool eager,
     bool vortex,
     const std::string& warmup_override,
-    const FieldWarmups* external_warmups) const {
+    const FieldWarmups* warmups) const {
+    bool support_eviction = true;
+    auto group_warmup = CacheWarmupPolicy::CacheWarmupPolicy_Disable;
     bool vector = false;
     bool has_setting = false;
     bool enabled = false;
@@ -9728,9 +9720,17 @@ ChunkedSegmentSealedImpl::PrepareFieldLoadPolicy(
         const auto [has, mmap] = fields->MmapEnabled(id);
         has_setting = has_setting || has;
         enabled = enabled || mmap;
-        if (external_warmups) {
-            AccumulateWarmupPolicyForGroup(external_warmups->at(id), warmup);
+        if (warmups) {
+            const auto& setting = warmups->at(id);
+            support_eviction &= setting.support_eviction;
+            if (setting.warmup == CacheWarmupPolicy::CacheWarmupPolicy_Sync ||
+                group_warmup == CacheWarmupPolicy::CacheWarmupPolicy_Disable) {
+                group_warmup = setting.warmup;
+            }
         } else {
+            if (fields->has_field(id)) {
+                support_eviction &= field_evictable_enabled(fields, id, false);
+            }
             AccumulateWarmupPolicyForGroup(
                 resolve_field_data_warmup_policy(
                     id, info, fields, warmup_override),
@@ -9743,8 +9743,9 @@ ChunkedSegmentSealedImpl::PrepareFieldLoadPolicy(
                              : (vector ? config.GetVectorFieldEnableMmap()
                                        : config.GetScalarFieldEnableMmap());
     policy.warmup_policy = WarmupPolicyToString(
-        getCacheWarmupPolicy(warmup, vector && !vortex, false, eager));
-    if (!external_warmups) {
+        warmups && eager ? group_warmup : getCacheWarmupPolicy(warmup, vector && !vortex, false, eager));
+    policy.support_eviction = support_eviction;
+    if (!warmups) {
         SetLoadStorageSettings(policy, config);
         policy.timestamp_warmup_policy =
             WarmupPolicyToString(getCacheWarmupPolicy(warmup, false, false));
@@ -10151,6 +10152,7 @@ VortexOptions(int64_t segment_id,
               int64_t index,
               const FieldLoadPolicy& policy) {
     VortexColumnGroup::Options vortex_options;
+    vortex_options.support_eviction = policy.support_eviction;
     vortex_options.segment_id = segment_id;
     vortex_options.column_group_index = index;
     if (policy.enable_mmap) {
@@ -10271,7 +10273,40 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupPolicies(
         }
         return std::nullopt;
     };
+    FieldWarmups settings;
+    if (!diff.load_external_manifest && diff.HasColumnGroupActions()) {
+        const auto defaults = CaptureFieldDataPolicyDefaults();
+        diff.ForEachColumnGroup([&](const auto& action) {
+            for (const auto id : action.field_ids) {
+                auto [it, inserted] = settings.try_emplace(id);
+                if (inserted) {
+                    const auto warmup = resolve_field_data_warmup_policy(
+                        id, segment_load_info, schema_snapshot, {}, nullptr,
+                        defaults.vector_index_warmup);
+                    it->second = ResolveFieldDataCachePolicy(schema_snapshot, id, warmup, defaults);
+                }
+            }
+        });
+    }
     auto prepare_policies = [&](auto& groups, bool eager, bool replace) {
+        // External actions are partitioned before retention. Native lazy
+        // actions already have one field, and Vortex shares physical slots.
+        if (eager && !diff.load_external_manifest) {
+            const auto count = groups.size();
+            for (size_t i = 0; i < count; ++i) {
+                const auto group = groups[i].group_id;
+                if (diff.column_group_formats.at(group) == VortexColumnGroupLocalFormat::Vortex) {
+                    continue;
+                }
+                auto parts = SplitEagerProjection(groups[i].field_ids, settings);
+                if (!parts.empty()) {
+                    groups[i].field_ids = std::move(parts.front());
+                    for (size_t j = 1; j < parts.size(); ++j) {
+                        groups.emplace_back(group, std::move(parts[j]));
+                    }
+                }
+            }
+        }
         for (auto& action : groups) {
             const auto group = action.group_id;
             const auto& ids = action.field_ids;
@@ -10284,7 +10319,10 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupPolicies(
                                                        schema_snapshot,
                                                        config,
                                                        eager,
-                                                       vortex);
+                                                       vortex, {}, &settings);
+            if (!diff.load_external_manifest) {
+                SetLoadStorageSettings(policy, config);
+            }
             policy.timestamp_warmup_policy =
                 WarmupPolicyToString(getCacheWarmupPolicy("", false, false));
             const bool allow_proxy =
@@ -11848,8 +11886,7 @@ ChunkedSegmentSealedImpl::LoadColumnGroup(
             mmap_dir_path,
             milvus_field_ids.size(),
             segment_load_info.GetPriority(),
-            task.eager_load,
-            policy.warmup_policy,
+            getCacheWarmupPolicy(policy.warmup_policy, false, false, task.eager_load),
             policy.support_eviction,
             cache_key_suffix,
             segment_load_info.GetEstimatedBytesPerRow(),

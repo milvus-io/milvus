@@ -857,6 +857,11 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
     SegmentEstimate result;
     auto& usage = result.usage;
 
+    // Only the stateless residency estimate applies cache ratios. Prepared
+    // admission leaves all cache-owned reservations to the native slots.
+    const std::unordered_set<int64_t> pinned(
+        input.non_evictable_field_ids().begin(),
+        input.non_evictable_field_ids().end());
     for (const auto& info : input.indexes()) {
         // The request includes only artifacts; manifest-backed indexes may omit paths.
         if (fields.find(info.field().fieldid()) == fields.end()) {
@@ -867,6 +872,12 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
             SaturatingAdd(usage.final_memory_bytes, resource.final_memory_cost);
         usage.final_disk_bytes =
             SaturatingAdd(usage.final_disk_bytes, resource.final_disk_cost);
+        if (!profile && !info.support_eviction()) {
+            usage.non_evictable_memory_bytes = SaturatingAdd(
+                usage.non_evictable_memory_bytes, resource.final_memory_cost);
+            usage.non_evictable_disk_bytes = SaturatingAdd(
+                usage.non_evictable_disk_bytes, resource.final_disk_cost);
+        }
         if (profile) {
             result.max_memory_bytes = SaturatingAdd(
                 result.max_memory_bytes,
@@ -887,6 +898,8 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
     }
 
     struct FieldInspection {
+        bool any_pinned = false;
+        bool any_heap = false;
         bool any_field_mmap = false;
         bool has_live_field = false;
         bool all_skipped = true;
@@ -941,7 +954,9 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
                                           group.child_fields().empty() &&
                                           group.fieldid() < START_USER_FIELDID;
         FieldInspection inspection;
-        auto& [any_field_mmap,
+        auto& [any_pinned,
+               any_heap,
+               any_field_mmap,
                has_live_field,
                all_skipped,
                has_mmap_setting,
@@ -972,11 +987,13 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
             } else if (!field_mmap.first) {
                 field_mmap = collection_mmap;
             }
-            any_field_mmap =
-                any_field_mmap ||
-                (field_mmap.first ? field_mmap.second
-                                  : (IsVector(field) ? options.mmap_vector
-                                                     : options.mmap_scalar));
+            const bool use_mmap = field_mmap.first
+                                      ? field_mmap.second
+                                      : (IsVector(field) ? options.mmap_vector
+                                                         : options.mmap_scalar);
+            any_field_mmap |= use_mmap;
+            any_heap |= !use_mmap;
+            any_pinned |= !pinned.empty() && pinned.contains(field_id);
             has_mmap_setting = has_mmap_setting || field_mmap.first;
             mmap_enabled = mmap_enabled || field_mmap.second;
             has_vector = has_vector || IsVector(field);
@@ -1077,9 +1094,13 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
         // projections. Reserve both when both modes actually read data.
         const bool planned =
             external && (options.external_heap || options.external_mmap);
-        const bool disk = planned ? options.external_mmap : mmap;
-        const bool heap =
-            planned ? options.external_heap : (!mmap || unknown_group_fields);
+        // Stateless V3 metadata can combine independently projected fields.
+        const bool projections = !profile && input.storage_version() == 3;
+        const bool disk = planned ? options.external_mmap
+                                  : (mmap || (projections && any_field_mmap));
+        const bool heap = planned ? options.external_heap
+                                  : (!mmap || unknown_group_fields ||
+                                     (projections && any_heap));
         if (disk) {
             usage.mmap_field_count = SaturatingAdd(usage.mmap_field_count, 1u);
         }
@@ -1105,6 +1126,12 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
                 usage.final_memory_bytes =
                     SaturatingAdd(usage.final_memory_bytes, resident);
             }
+        }
+        if (any_pinned && !deferred) {
+            usage.non_evictable_memory_bytes = SaturatingAdd(
+                usage.non_evictable_memory_bytes, heap ? resident : 0);
+            usage.non_evictable_disk_bytes = SaturatingAdd(
+                usage.non_evictable_disk_bytes, disk ? persistent_bytes : 0);
         }
         if (deferred || !profile) {
             continue;

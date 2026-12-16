@@ -115,6 +115,7 @@ class PkIndexCell;
 class TimestampData;
 class TimestampIndex;
 struct ManifestLoadTask;
+struct FieldDataCachePolicy;
 
 using namespace milvus::cachinglayer;
 
@@ -1729,7 +1730,10 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         FieldId field_id,
         const SegmentLoadInfo& segment_load_info,
         const SealedFieldLayoutPtr& schema_snapshot,
-        const std::string& explicit_warmup_policy = "") const;
+        const std::string& explicit_warmup_policy = "",
+        const BitsetType* interim_ready = nullptr,
+        std::optional<CacheWarmupPolicy> vector_index_warmup =
+            std::nullopt) const;
 
     SealedFieldLayoutPtr
     CaptureFieldLayout() const;
@@ -2391,7 +2395,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                   const SealedFieldLayoutPtr& schema_snapshot,
                   milvus::monitor::SegmentLoadTiming* timing = nullptr);
 
-    using FieldWarmups = std::unordered_map<FieldId, std::string>;
+    using FieldWarmups = std::unordered_map<FieldId, FieldDataCachePolicy>;
     void
     PrepareExternalColumnGroups(const SegmentLoadInfo& info,
                                 const SealedFieldLayoutPtr& fields,
@@ -2409,7 +2413,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         bool eager,
         bool vortex = false,
         const std::string& warmup_override = {},
-        const FieldWarmups* external_warmups = nullptr) const;
+        const FieldWarmups* warmups = nullptr) const;
 
     void
     PrepareLoadActions(const SegmentLoadInfo& info,

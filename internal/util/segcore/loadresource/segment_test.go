@@ -29,7 +29,6 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/cgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -179,7 +178,7 @@ func TestEstimateSegmentResourcesInheritEvictionPolicy(t *testing.T) {
 		Fields: []*schemapb.FieldSchema{
 			{FieldID: 101, Name: "json", DataType: schemapb.DataType_JSON},
 			{FieldID: 102, Name: "text", DataType: schemapb.DataType_VarChar},
-			{FieldID: 103, Name: "raw", DataType: schemapb.DataType_Int64,
+			{FieldID: 103, Name: "raw", DataType: schemapb.DataType_Int64, IsPrimaryKey: true,
 				TypeParams: []*commonpb.KeyValuePair{{Key: common.EvictableKey, Value: "true"}}},
 		},
 		StructArrayFields: []*schemapb.StructArrayFieldSchema{{
@@ -195,22 +194,20 @@ func TestEstimateSegmentResourcesInheritEvictionPolicy(t *testing.T) {
 			{FieldID: 103, Binlogs: []*datapb.Binlog{{MemorySize: 100}}},
 			{FieldID: 105, Binlogs: []*datapb.Binlog{{MemorySize: 200}}},
 		},
-		JsonKeyStatsLogs: map[int64]*datapb.JsonKeyStats{101: {MemorySize: 300}},
+		JsonKeyStatsLogs: map[int64]*datapb.JsonKeyStats{101: {JsonKeyStatsDataFormat: common.JSONStatsDataFormatVersion, MemorySize: 300}},
 		TextStatsLogs:    map[int64]*datapb.TextIndexStats{102: {MemorySize: 400}},
 	}
 
 	final, err := EstimateSegmentFinalResource(t.Context(), schema, info, SegmentFinalEstimateOptions{
-		TieredEvictionEnabled: true, TieredEvictableMemoryCacheRatio: 0.5,
+		EnabledJSONKeyStats: true, TieredEvictionEnabled: true, TieredEvictableMemoryCacheRatio: 0.5,
 	}, nil)
 	require.NoError(t, err)
 	require.EqualValues(t, 950, final.MemoryBytes)
 
-	info.Statslogs = []*datapb.FieldBinlog{{FieldID: 103, Binlogs: []*datapb.Binlog{{MemorySize: 64}}}}
-	loading, err := EstimateSegmentLoadingResource(t.Context(), schema, info, SegmentLoadingEstimateOptions{
-		TieredEvictionEnabled: true, JSONKeyStatsExpansionFactor: 1, TextIndexExpansionFactor: 1,
-	}, nil)
-	require.NoError(t, err)
-	require.EqualValues(t, 64, loading.MemoryBytes, "only the bloom filter stats are reserved by the Go loader")
+	info.Statslogs = []*datapb.FieldBinlog{{FieldID: 103, Binlogs: []*datapb.Binlog{{MemorySize: 64, LogSize: 32}}}}
+	peak := uint64(64)
+	loading := EstimateAncillaryLoadingResource(schema, info, &peak, 1)
+	require.EqualValues(t, 32+64, loading.MemoryBytes, "the Go loader reserves the encoded and decoded PK stats, without cache slots")
 	require.Zero(t, loading.DiskBytes)
 	require.Empty(t, schema.GetFields()[0].GetTypeParams())
 	require.Empty(t, schema.GetStructArrayFields()[0].GetFields()[0].GetTypeParams())
@@ -679,7 +676,7 @@ func TestEstimateCoreResourcesUsesOneCoreCall(t *testing.T) {
 		{SegmentID: 2, BinlogPaths: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{MemorySize: 160, LogSize: 160, EntriesNum: 20}}}}, Statslogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: 40}}}}},
 	}
 	calls := 0
-	core, err := estimateCoreResources(context.Background(), []*schemapb.CollectionSchema{schema, schema}, infos, false, false, false, func(fn func() error) error { calls++; return fn() })
+	core, err := estimateCoreResources(context.Background(), nil, []*schemapb.CollectionSchema{schema, schema}, infos, false, false, false, func(fn func() error) error { calls++; return fn() })
 	require.NoError(t, err)
 	require.Equal(t, 1, calls)
 	segments := core.GetSegments()
@@ -700,17 +697,17 @@ func TestEstimateCoreResourcesValidatesInput(t *testing.T) {
 		{name: "nil segment", schemas: []*schemapb.CollectionSchema{schema}, infos: []*querypb.SegmentLoadInfo{nil}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			_, err := estimateCoreResources(context.Background(), test.schemas, test.infos, false, false, false, func(fn func() error) error { t.Fatal("invalid metadata must not reach segcore"); return nil })
+			_, err := estimateCoreResources(context.Background(), nil, test.schemas, test.infos, false, false, false, func(fn func() error) error { t.Fatal("invalid metadata must not reach segcore"); return nil })
 			require.Error(t, err)
 		})
 	}
-	core, err := estimateCoreResources(context.Background(), nil, nil, false, false, false, func(fn func() error) error { t.Fatal("empty batch must not reach segcore"); return nil })
+	core, err := estimateCoreResources(context.Background(), nil, nil, nil, false, false, false, func(fn func() error) error { t.Fatal("empty batch must not reach segcore"); return nil })
 	require.NoError(t, err)
 	require.Empty(t, core.GetSegments())
 }
 
 func TestEstimateCoreResourcesPropagatesRunnerFailure(t *testing.T) {
-	_, err := estimateCoreResources(context.Background(), []*schemapb.CollectionSchema{{Name: "runner_failure"}}, []*querypb.SegmentLoadInfo{{}}, false, false, false, func(fn func() error) error { return context.Canceled })
+	_, err := estimateCoreResources(context.Background(), nil, []*schemapb.CollectionSchema{{Name: "runner_failure"}}, []*querypb.SegmentLoadInfo{{}}, false, false, false, func(fn func() error) error { return context.Canceled })
 	require.ErrorIs(t, err, context.Canceled)
 }
 
