@@ -4,8 +4,9 @@
 
 The WAL adaptor applies the [handoff policy](replica_discovery.md) to Up QueryViews whose SchemaVersion exactly
 matches the legacy request. Version zero is an exact schema identity too.
-It never substitutes the latest schema. The planning request supplies a vchannel; the handler selects a replica and
-returns its real identity in the plan. SN checks exact View exclusions before acquisition. For node exclusions it pins
+It never substitutes the latest schema. The planning request supplies a vchannel.
+`QueryViewLB` selects a replica and the adaptor returns its real identity in
+the plan. SN checks exact View exclusions before acquisition. For node exclusions it pins
 the View for planning and checks the final WorkNodes before inline statistics
 or timed lease renewal.
 Matching UpRecovering state waits for local recovery; missing or unusable views
@@ -213,7 +214,8 @@ peers must understand the primary and mirror envelopes before queries resume.
 ## Key packages
 
 - `internal/streamingnode/server/wal/adaptor/{query_plan,analyzer}.go`
-- `internal/streamingnode/server/wal/snview/{handler,query_lease,query_task_provider}.go`
+- `internal/streamingnode/server/wal/snview/{handler,shard_view,handoff,query_lease}.go`
+- `internal/streamingnode/server/wal/snview/lb/{policy,selection}.go`
 - `internal/streamingnode/server/wal/vchannel/queryresource/read_schema.go`
 - `internal/streamingnode/server/wal/vchannel/{schema,query_resource_module}.go`
 - `internal/streamingnode/server/wal/interceptors/timetick/mvcc/query_mvcc.go`

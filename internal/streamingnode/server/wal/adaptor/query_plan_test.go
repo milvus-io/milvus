@@ -14,6 +14,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick/mvcc"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview/lb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/queryresource"
 	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
@@ -41,23 +42,25 @@ func TestQueryMVCCShutdownPreservesViewError(t *testing.T) {
 
 func TestQueryPlanForwardsHandoffRetryAndExactSchema(t *testing.T) {
 	for _, req := range []*viewpb.GetQueryPlanRequest{
-		{Request: &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: &internalpb.SearchRequest{SchemaVersion: 7}}},
-		{Request: &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: &internalpb.RetrieveRequest{SchemaVersion: 7}}},
-		{Request: &viewpb.GetQueryPlanRequest_StatisticsRequest{StatisticsRequest: &viewpb.StatisticsRequest{}}},
+		{PartitionIds: []int64{20}, Request: &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: &internalpb.SearchRequest{SchemaVersion: 7}}},
+		{PartitionIds: []int64{10}, Request: &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: &internalpb.SearchRequest{SchemaVersion: 7, PartitionIDs: []int64{20}}}},
+		{PartitionIds: []int64{10}, Request: &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: &internalpb.RetrieveRequest{SchemaVersion: 7, PartitionIDs: []int64{20}}}},
+		{Request: &viewpb.GetQueryPlanRequest_StatisticsRequest{StatisticsRequest: &viewpb.StatisticsRequest{PartitionIds: []int64{20}}}},
 	} {
 		for _, bypass := range []bool{false, true} {
 			req.Vchannel = "p_1v0"
 			req.BypassHandoff = bypass
 			unavailable := viewerror.NewViewNotFound("not ready")
-			patch := mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForRouting).To(func(_ *snview.SNQueryViewHandler, _ context.Context, channel string, schema *int32, opts snview.PlanningOptions, _ *qviews.QueryRoutingExclusions, _ map[int64]struct{}) (*snview.QueryViewLease, error) {
-				require.Equal(t, req.GetVchannel(), channel)
+			patch := mockey.Mock((*lb.QueryViewLB).Acquire).To(func(_ *lb.QueryViewLB, _ context.Context, route lb.RouteRequest, _ map[int64]struct{}) (*snview.QueryViewLease, error) {
+				require.Equal(t, req.GetVchannel(), route.VChannel)
+				require.Equal(t, []int64{20}, route.PartitionIDs)
 				if req.GetStatisticsRequest() != nil {
-					require.Nil(t, schema)
-					require.True(t, opts.BypassHandoff, "statistics always bypasses linear handoff")
+					require.Nil(t, route.SchemaVersion)
+					require.True(t, route.BypassHandoff, "statistics always bypasses linear handoff")
 				} else {
-					require.Equal(t, bypass, opts.BypassHandoff)
-					require.NotNil(t, schema)
-					require.EqualValues(t, 7, *schema)
+					require.Equal(t, bypass, route.BypassHandoff)
+					require.NotNil(t, route.SchemaVersion)
+					require.EqualValues(t, 7, *route.SchemaVersion)
 				}
 				return nil, unavailable
 			}).Build()
@@ -71,10 +74,10 @@ func TestQueryPlanForwardsHandoffRetryAndExactSchema(t *testing.T) {
 }
 
 func TestPlanningAllExcludedDoesNotExecuteInlineStatistics(t *testing.T) {
-	patch := mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForRouting).To(func(_ *snview.SNQueryViewHandler, _ context.Context, channel string, schema *int32, opts snview.PlanningOptions, exclusions *qviews.QueryRoutingExclusions, skipped map[int64]struct{}) (*snview.QueryViewLease, error) {
-		require.Equal(t, "p_1v0", channel)
-		require.Nil(t, schema)
-		require.True(t, exclusions.ExcludesNode(11))
+	patch := mockey.Mock((*lb.QueryViewLB).Acquire).To(func(_ *lb.QueryViewLB, _ context.Context, route lb.RouteRequest, _ map[int64]struct{}) (*snview.QueryViewLease, error) {
+		require.Equal(t, "p_1v0", route.VChannel)
+		require.Nil(t, route.SchemaVersion)
+		require.True(t, route.Exclusions.ExcludesNode(11))
 		return nil, viewerror.NewAllCandidatesExcluded()
 	}).Build()
 	defer patch.UnPatch()
@@ -98,7 +101,7 @@ func TestStatisticsPlanCountsSNAndReturnsOnlySelectedQNs(t *testing.T) {
 		}
 		counted, released := false, false
 		lease := &snview.QueryViewLease{Meta: view.Meta, View: view, Version: qviews.FromProtoQueryViewVersion(view.Meta.Version), Renew: func() { require.True(t, counted); require.False(t, released) }, Release: func() { released = true }}
-		mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForRouting).Return(lease, nil).Build()
+		mockey.Mock((*lb.QueryViewLB).Acquire).Return(lease, nil).Build()
 		mockey.Mock((*queryresource.QueryRuntime).ResolvePartitions).Return([]int64{10}, nil).Build()
 		mockey.Mock((*snview.SNQueryViewHandler).Statistics).To(func(_ *snview.SNQueryViewHandler, _ context.Context, req *viewpb.StatisticsOnViewRequest) (int64, error) {
 			require.Equal(t, lease.Version.IntoProto(), req.GetVersion())
@@ -137,12 +140,12 @@ func TestQueryPlanTriesOtherReplicaBeforeInlineStatistics(t *testing.T) {
 	mockey.PatchConvey("only admitted replicas count growing rows", t, func() {
 		w := &walAdaptorImpl{roWALAdaptorImpl: &roWALAdaptorImpl{availableCtx: t.Context(), lifetime: typeutil.NewLifetime()}, queryViewHandler: &snview.SNQueryViewHandler{}, viewResourceManager: &vchannel.PChannelRecoveryManager{}}
 		var released, renewed, counted []int64
-		mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForRouting).To(func(_ *snview.SNQueryViewHandler, _ context.Context, vc string, _ *int32, _ snview.PlanningOptions, _ *qviews.QueryRoutingExclusions, skipped map[int64]struct{}) (*snview.QueryViewLease, error) {
+		mockey.Mock((*lb.QueryViewLB).Acquire).To(func(_ *lb.QueryViewLB, _ context.Context, route lb.RouteRequest, skipped map[int64]struct{}) (*snview.QueryViewLease, error) {
 			for _, replica := range []int64{1, 2} {
 				if _, ok := skipped[replica]; ok {
 					continue
 				}
-				meta := &viewpb.QueryViewMeta{Vchannel: vc, ReplicaId: replica, Version: &viewpb.QueryViewVersion{QueryVersion: 1}}
+				meta := &viewpb.QueryViewMeta{Vchannel: route.VChannel, ReplicaId: replica, Version: &viewpb.QueryViewVersion{QueryVersion: 1}}
 				view := &viewpb.QueryViewOfShard{Meta: meta, QueryNode: []*viewpb.QueryViewOfQueryNode{{NodeId: replica + 10, Partitions: []*viewpb.QueryViewOfPartition{{PartitionId: 20, SegmentIds: []int64{1}}}}}}
 				return &snview.QueryViewLease{Meta: meta, View: view, Version: qviews.FromProtoQueryViewVersion(meta.Version), Renew: func() { renewed = append(renewed, replica) }, Release: func() { released = append(released, replica) }}, nil
 			}
@@ -191,7 +194,7 @@ func TestQueryPlanRenewsLeaseOnlyOnSuccessfulReturn(t *testing.T) {
 	for _, valid := range []bool{false, true} {
 		renewed, released := false, false
 		lease := &snview.QueryViewLease{Meta: view.Meta, View: view, Version: qviews.FromProtoQueryViewVersion(view.Meta.Version), Renew: func() { require.False(t, released); renewed = true }, Release: func() { released = true }}
-		patch := mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForRouting).Return(lease, nil).Build()
+		patch := mockey.Mock((*lb.QueryViewLB).Acquire).Return(lease, nil).Build()
 		w := &walAdaptorImpl{roWALAdaptorImpl: &roWALAdaptorImpl{availableCtx: context.Background(), lifetime: typeutil.NewLifetime()}, queryViewHandler: &snview.SNQueryViewHandler{}, viewResourceManager: &vchannel.PChannelRecoveryManager{}}
 		req := &viewpb.GetQueryPlanRequest{Vchannel: qviews.NewShardIDFromQVMeta(view.Meta).VChannel, Mvcc: &viewpb.GetQueryPlanRequest_QueryPlanMvcc{QueryPlanMvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 1}}}
 		if valid {
@@ -214,7 +217,7 @@ func TestQueryPlanRenewsLeaseOnlyOnSuccessfulReturn(t *testing.T) {
 func TestQueryPlanCannotUseOldSchemaView(t *testing.T) {
 	view := &viewpb.QueryViewOfShard{Meta: &viewpb.QueryViewMeta{CollectionId: 1, Vchannel: "p_1v0", ReplicaId: 1, SchemaVersion: 1, Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{StreamingVersion: 1}, QueryVersion: 1}}}
 	lease := &snview.QueryViewLease{Meta: view.Meta, View: view, Version: qviews.FromProtoQueryViewVersion(view.Meta.Version), Renew: func() { t.Fatal("incompatible view must not renew a serving lease") }, Release: func() {}}
-	patch := mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForRouting).Return(lease, nil).Build()
+	patch := mockey.Mock((*lb.QueryViewLB).Acquire).Return(lease, nil).Build()
 	defer patch.UnPatch()
 	w := &walAdaptorImpl{roWALAdaptorImpl: &roWALAdaptorImpl{availableCtx: context.Background(), lifetime: typeutil.NewLifetime()}, queryViewHandler: &snview.SNQueryViewHandler{}, viewResourceManager: &vchannel.PChannelRecoveryManager{}}
 	req := &viewpb.GetQueryPlanRequest{Vchannel: qviews.NewShardIDFromQVMeta(view.Meta).VChannel, Mvcc: &viewpb.GetQueryPlanRequest_QueryPlanMvcc{QueryPlanMvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 1}}}
@@ -235,7 +238,7 @@ func TestQueryPlanRejectsUnloadedPartitionBeforePruning(t *testing.T) {
 	mockey.PatchConvey("even an empty shard must validate the leased scope", t, func() {
 		view := &viewpb.QueryViewOfShard{Meta: &viewpb.QueryViewMeta{CollectionId: 1, Vchannel: "p_1v0", ReplicaId: 1, LoadInfoVersion: 2, Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{StreamingVersion: 1}, QueryVersion: 1}}}
 		lease := &snview.QueryViewLease{Meta: view.Meta, View: view, Version: qviews.FromProtoQueryViewVersion(view.Meta.Version), Renew: func() { t.Fatal("invalid partition must not renew lease") }, Release: func() {}}
-		mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForRouting).Return(lease, nil).Build()
+		mockey.Mock((*lb.QueryViewLB).Acquire).Return(lease, nil).Build()
 		mockey.Mock((*queryresource.QueryRuntime).ResolvePartitions).To(func(_ *queryresource.QueryRuntime, version uint64, partitions []int64) ([]int64, error) {
 			require.Equal(t, uint64(2), version)
 			if len(partitions) == 0 {
@@ -296,7 +299,7 @@ func TestQueryPlanWaitsForFixedMVCCBeforePlanning(t *testing.T) {
 	view := &viewpb.QueryViewOfShard{Meta: &viewpb.QueryViewMeta{CollectionId: 1, Vchannel: "p_1v0", ReplicaId: 1, Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{StreamingVersion: 1}, QueryVersion: 1}}}
 	released := false
 	lease := &snview.QueryViewLease{Meta: view.Meta, View: view, Version: qviews.FromProtoQueryViewVersion(view.Meta.Version), Renew: func() { t.Fatal("waiting for WAL coverage cannot issue a plan") }, Release: func() { released = true }}
-	patch := mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForRouting).Return(lease, nil).Build()
+	patch := mockey.Mock((*lb.QueryViewLB).Acquire).Return(lease, nil).Build()
 	defer patch.UnPatch()
 	w := &walAdaptorImpl{roWALAdaptorImpl: &roWALAdaptorImpl{availableCtx: context.Background(), lifetime: typeutil.NewLifetime()}, queryViewHandler: &snview.SNQueryViewHandler{}, viewResourceManager: &vchannel.PChannelRecoveryManager{}}
 	request := &viewpb.GetQueryPlanRequest{
@@ -317,7 +320,7 @@ func TestQueryPlanRequiresServingViewBeforeResolvingMVCC(t *testing.T) {
 		viewerror.NewViewInvalidated("view is down"),
 	} {
 		mockey.PatchConvey("MVCC cannot grant access without a serving View", t, func() {
-			mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForRouting).Return(nil, unavailable).Build()
+			mockey.Mock((*lb.QueryViewLB).Acquire).Return(nil, unavailable).Build()
 			resolve := mockey.Mock((*walAdaptorImpl).resolveQueryPlanMVCC).Return(&viewpb.QueryPlanMVCC{GrowingTimetick: 120, TransformingTimetick: 120}, nil).Build()
 			w := &walAdaptorImpl{
 				roWALAdaptorImpl: &roWALAdaptorImpl{availableCtx: context.Background(), lifetime: typeutil.NewLifetime()},
@@ -350,7 +353,7 @@ func TestQueryPlanReturnsOptimizerSummarySeparately(t *testing.T) {
 		},
 	}
 	lease := &snview.QueryViewLease{Meta: view.Meta, View: view, Version: qviews.FromProtoQueryViewVersion(view.Meta.Version), Renew: func() {}, Release: func() {}}
-	patch := mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForRouting).Return(lease, nil).Build()
+	patch := mockey.Mock((*lb.QueryViewLB).Acquire).Return(lease, nil).Build()
 	defer patch.UnPatch()
 	partitions := mockey.Mock((*queryresource.QueryRuntime).ResolvePartitions).To(func(_ *queryresource.QueryRuntime, _ uint64, ids []int64) ([]int64, error) {
 		return ids, nil
@@ -456,7 +459,7 @@ func TestQueryPlanMergesOptimizerAndPartitionSummary(t *testing.T) {
 					},
 				}
 				lease := &snview.QueryViewLease{Meta: view.Meta, View: view, Version: qviews.FromProtoQueryViewVersion(view.Meta.Version), Renew: func() {}, Release: func() {}}
-				mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForRouting).Return(lease, nil).Build()
+				mockey.Mock((*lb.QueryViewLB).Acquire).Return(lease, nil).Build()
 				mockey.Mock((*queryresource.QueryRuntime).ResolvePartitions).To(func(_ *queryresource.QueryRuntime, _ uint64, ids []int64) ([]int64, error) { return ids, nil }).Build()
 				mockey.Mock(mockey.GetMethod(global, "OptimizePlan")).To(func(context.Context, *viewpb.QueryPlan, *viewpb.QueryViewOfShard) (*viewpb.GlobalOptimizerExecutionSummary, error) {
 					return &viewpb.GlobalOptimizerExecutionSummary{Flags: flags}, nil
@@ -495,7 +498,7 @@ func TestQueryPlanAllSubqueriesSkipped(t *testing.T) {
 		mirrorView := proto.CloneOf(view)
 		mirrorView.Meta.Version.QueryVersion++
 		lease.Mirror = &snview.QueryViewLease{Meta: mirrorView.Meta, View: mirrorView, Version: qviews.FromProtoQueryViewVersion(mirrorView.Meta.Version), Renew: func() {}}
-		mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForRouting).Return(lease, nil).Build()
+		mockey.Mock((*lb.QueryViewLB).Acquire).Return(lease, nil).Build()
 		mockey.Mock((*queryresource.QueryRuntime).ResolvePartitions).Return([]int64{10}, nil).Build()
 		mockey.Mock(mockey.GetMethod(optimizer.NewNoopGlobalOptimizer(), "OptimizeSearch")).To(func(_ context.Context, req *internalpb.SearchRequest) (optimizer.SearchOptimization, error) {
 			for _, sub := range req.SubReqs {
@@ -613,7 +616,7 @@ func TestQueryPlanFeedbackAdmissionBoundary(t *testing.T) {
 		w.queryViewHandler = h
 		meta := &viewpb.QueryViewMeta{CollectionId: 1, Vchannel: "p_1v0", ReplicaId: 7}
 		lease := &snview.QueryViewLease{Meta: meta, Release: func() {}}
-		mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForRouting).Return(lease, nil).Build()
+		mockey.Mock((*lb.QueryViewLB).Acquire).Return(lease, nil).Build()
 		req.CollectionId = 2
 		_, err = w.GetQueryPlan(t.Context(), req)
 		require.Error(t, err)
@@ -719,8 +722,8 @@ func TestQueryPlanBypassesHandoffForSealedOnlyRequests(t *testing.T) {
 			} else {
 				req.Request = &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: tc.search}
 			}
-			patch := mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForRouting).To(func(_ *snview.SNQueryViewHandler, _ context.Context, _ string, _ *int32, opts snview.PlanningOptions, _ *qviews.QueryRoutingExclusions, _ map[int64]struct{}) (*snview.QueryViewLease, error) {
-				require.Equal(t, tc.bypass, opts.BypassHandoff)
+			patch := mockey.Mock((*lb.QueryViewLB).Acquire).To(func(_ *lb.QueryViewLB, _ context.Context, route lb.RouteRequest, _ map[int64]struct{}) (*snview.QueryViewLease, error) {
+				require.Equal(t, tc.bypass, route.BypassHandoff)
 				return nil, context.Canceled
 			}).Build()
 			defer patch.UnPatch()
@@ -730,6 +733,39 @@ func TestQueryPlanBypassesHandoffForSealedOnlyRequests(t *testing.T) {
 			require.Equal(t, 1, patch.Times())
 		})
 	}
+}
+
+func TestInlineStatisticsFailureReleasesWithoutRenewal(t *testing.T) {
+	patchQueryReadRuntime(t)
+	mockey.PatchConvey("inline failure is final for the current admission", t, func() {
+		w := &walAdaptorImpl{
+			roWALAdaptorImpl: &roWALAdaptorImpl{availableCtx: t.Context(), lifetime: typeutil.NewLifetime()},
+			readSide:         &roWALAdaptorImpl{readQueries: &vchannel.ReplicaQueries{}},
+			queryViewHandler: &snview.SNQueryViewHandler{},
+		}
+		releases := 0
+		meta := &viewpb.QueryViewMeta{Vchannel: "p_1v0", ReplicaId: 1}
+		lease := &snview.QueryViewLease{
+			Meta: meta, View: &viewpb.QueryViewOfShard{Meta: meta},
+			Release: func() { releases++ },
+			Renew:   func() { t.Fatal("failed inline statistics must not renew") },
+		}
+		pins := mockey.Mock((*lb.QueryViewLB).Acquire).Return(lease, nil).Build()
+		mockey.Mock((*vchannel.ReplicaQueries).GetQueryReadRuntime).Return(&queryresource.ReadRuntime{QueryRuntime: queryresource.NewQueryRuntime()}, true).Build()
+		mockey.Mock((*queryresource.QueryRuntime).ResolvePartitions).Return([]int64{10}, nil).Build()
+		failure := viewerror.NewViewInvalidated("statistics could not acquire growing resources")
+		mockey.Mock((*snview.SNQueryViewHandler).Statistics).Return(int64(0), failure).Build()
+		resp, err := w.GetQueryPlan(t.Context(), &viewpb.GetQueryPlanRequest{
+			Vchannel:           meta.Vchannel,
+			Mvcc:               &viewpb.GetQueryPlanRequest_QueryPlanMvcc{QueryPlanMvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 1}},
+			RoutingConstraints: &viewpb.QueryRoutingConstraints{ExcludedQueryNodeIds: []int64{11}},
+			Request:            &viewpb.GetQueryPlanRequest_StatisticsRequest{StatisticsRequest: &viewpb.StatisticsRequest{}},
+		})
+		require.ErrorIs(t, err, failure)
+		require.Nil(t, resp)
+		require.Equal(t, 1, pins.Times())
+		require.Equal(t, 1, releases)
+	})
 }
 
 func TestMirroredPlannedQuery(t *testing.T) {
@@ -770,7 +806,7 @@ func TestMirroredPlannedQuery(t *testing.T) {
 			case "incompatible collection":
 				b.Meta.CollectionId = 2
 			}
-			patch := mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForRouting).To(func(_ *snview.SNQueryViewHandler, _ context.Context, _ string, _ *int32, opts snview.PlanningOptions, _ *qviews.QueryRoutingExclusions, _ map[int64]struct{}) (*snview.QueryViewLease, error) {
+			patch := mockey.Mock((*lb.QueryViewLB).Acquire).To(func(_ *lb.QueryViewLB, _ context.Context, opts lb.RouteRequest, _ map[int64]struct{}) (*snview.QueryViewLease, error) {
 				require.Equal(t, op == "sealed", opts.BypassHandoff)
 				require.Equal(t, op == "primary only", opts.PrimaryOnly)
 				if !opts.BypassHandoff && !opts.PrimaryOnly {

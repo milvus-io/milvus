@@ -8,6 +8,7 @@ import (
 	"github.com/cockroachdb/errors"
 
 	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview/lb"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	qvobserve "github.com/milvus-io/milvus/internal/views/qviews/observe"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
@@ -489,27 +490,18 @@ func (s *snShardView) startReleaseLocked(version qviews.QueryViewVersion, entry 
 	return entry.releaseDone
 }
 
-func (s *snShardView) acquireLatestUpView(ctx context.Context) (*QueryViewLease, error) {
-	return s.acquireUpViewForSchema(ctx, nil)
-}
-
-// tryAcquireUpViewForSchema returns a state notification when no matching Up
-// view can serve. A nil error means a matching view is recovering. Other
-// replicas may become ready while that recovery is pending, so callers waiting
-// across replicas must watch every candidate. Taking the notification under the
-// same mutex as the state inspection prevents lost wakeups.
-func (s *snShardView) tryAcquireUpViewForSchema(ctx context.Context, schema *int32, opts PlanningOptions) (*QueryViewLease, <-chan struct{}, error) {
-	return s.tryAcquireUpViewWithExclusions(ctx, schema, opts, nil)
-}
-
-func (s *snShardView) tryAcquireUpViewWithExclusions(ctx context.Context, schema *int32, opts PlanningOptions, exclusions *qviews.QueryRoutingExclusions) (*QueryViewLease, <-chan struct{}, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+// InspectCandidate takes a consistent planning snapshot. A shard removed
+// since ListCandidates no longer contributes a target or a recovery wait.
+func (h *SNQueryViewHandler) InspectCandidate(ctx context.Context, id qviews.ShardID, req lb.RouteRequest) (lb.Candidate, error) {
+	schema := req.SchemaVersion
+	s, err := h.queryShard(ctx, id)
+	if err != nil || s == nil {
+		return lb.Candidate{ShardID: id}, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.queriesStopped {
-		return nil, nil, viewerror.NewOnShutdownError("query view %s is shutting down", s.shardID.String())
+		return lb.Candidate{}, viewerror.NewOnShutdownError("query view %s is shutting down", id.String())
 	}
 
 	newerSchemaUp := false
@@ -559,45 +551,21 @@ func (s *snShardView) tryAcquireUpViewWithExclusions(ctx context.Context, schema
 			selectedVersion = version
 		}
 	}
-	if selected != nil {
-		primaryVersion, primary, mirrorVersion, mirror := s.selectHandoffLocked(selectedVersion, selected, opts, exclusions)
-		if exclusions.ExcludesView(primary.View.QueryViewKey()) {
-			return nil, nil, viewerror.NewAllCandidatesExcluded()
-		}
-		renew := !exclusions.HasExcludedNodes()
-		lease := s.newQueryViewLeaseLocked(primaryVersion, primary, true, renew)
-		if mirror != nil {
-			shadow := s.newQueryViewLeaseLocked(mirrorVersion, mirror, true, renew)
-			lease.Mirror = shadow
-			release := lease.Release
-			lease.Release = func() {
-				release()
-				shadow.Release()
-			}
-		}
-		return lease, nil, nil
+	// Capture the notification under the same lock as the state inspection.
+	c := lb.Candidate{
+		ShardID: id, Recovering: recovering, NewerSchemaUp: newerSchemaUp,
+		Changed: s.recoveryChangedLocked(),
 	}
-	if recovering {
-		return nil, s.recoveryChangedLocked(), nil
+	if selected == nil {
+		return c, nil
 	}
-	if newerSchemaUp {
-		return nil, s.recoveryChangedLocked(), viewerror.NewSchemaMismatch("no serving view for schema %d on %s; a newer schema is serving", *schema, s.shardID.String())
+	c.Target = &selectedVersion
+	c.SchemaVersion = planningMeta(selected).GetSchemaVersion()
+	c.LoadInfoVersion = planningMeta(selected).GetLoadInfoVersion()
+	if !req.BypassHandoff {
+		c.HandoffSource, c.TargetWeight, c.Mirror = s.activeHandoffLocked(ctx, selectedVersion, selected, req)
 	}
-	return nil, s.recoveryChangedLocked(), viewerror.NewViewNotFound("latest up query view %s is not found", s.shardID.String())
-}
-
-func (s *snShardView) acquireUpViewForSchema(ctx context.Context, schema *int32) (*QueryViewLease, error) {
-	for {
-		lease, changed, err := s.tryAcquireUpViewForSchema(ctx, schema, PlanningOptions{})
-		if lease != nil || err != nil {
-			return lease, err
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-changed:
-		}
-	}
+	return c, nil
 }
 
 // Caller holds the shard mutex. Notifications carry no references to resources.

@@ -9,6 +9,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview/lb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/queryresource"
 	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
@@ -145,44 +146,44 @@ func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryP
 		return nil, viewerror.NewViewNotFound("query view handler is unavailable")
 	}
 
+	w.queryViewLBOnce.Do(func() {
+		if w.queryViewLB == nil {
+			w.queryViewLB = lb.New(views, nil)
+		}
+	})
+	route := lb.RouteRequest{
+		VChannel:      req.GetVchannel(),
+		PartitionIDs:  req.GetPartitionIds(),
+		PrimaryOnly:   req.GetPrimaryOnly(),
+		BypassHandoff: req.GetBypassHandoff() || req.GetStatisticsRequest() != nil || requestIgnoresGrowing(req),
+		Exclusions:    qviews.NewQueryRoutingExclusions(req.GetVchannel(), req.GetRoutingConstraints()),
+	}
 	var schemaVersion int32
 	switch request := req.GetRequest().(type) {
 	case *viewpb.GetQueryPlanRequest_LegacySearchRequest:
 		schemaVersion = request.LegacySearchRequest.GetSchemaVersion()
+		if ids := request.LegacySearchRequest.GetPartitionIDs(); len(ids) > 0 {
+			route.PartitionIDs = ids
+		}
 	case *viewpb.GetQueryPlanRequest_LegacyRetrieveRequest:
 		schemaVersion = request.LegacyRetrieveRequest.GetSchemaVersion()
+		if ids := request.LegacyRetrieveRequest.GetPartitionIDs(); len(ids) > 0 {
+			route.PartitionIDs = ids
+		}
+	case *viewpb.GetQueryPlanRequest_StatisticsRequest:
+		route.PartitionIDs = request.StatisticsRequest.GetPartitionIds()
 	}
-	var schema *int32
 	if req.GetStatisticsRequest() == nil {
-		schema = &schemaVersion
+		route.SchemaVersion = &schemaVersion
 	}
-	opts := snview.PlanningOptions{
-		BypassHandoff: req.GetBypassHandoff() || req.GetStatisticsRequest() != nil || requestIgnoresGrowing(req),
-		PrimaryOnly:   req.GetPrimaryOnly(),
-	}
-	exclusions := qviews.NewQueryRoutingExclusions(req.GetVchannel(), req.GetRoutingConstraints())
-	var skipped map[int64]struct{}
-	for {
-		leaseTimer := planLease.Begin()
-		lease, err := views.AcquireUpViewForRouting(ctx, req.GetVchannel(), schema, opts, exclusions, skipped)
-		leaseTimer.End(err)
-		if err != nil {
-			return nil, err
-		}
-		response, err := w.buildQueryPlan(ctx, req, schema, lease, exclusions)
-		if err == nil || !viewerror.AsViewError(err).IsAllCandidatesExcluded() {
-			return response, err
-		}
-		// Each replica contributes at most one plan to this planning request.
-		if skipped == nil {
-			skipped = make(map[int64]struct{})
-		}
-		skipped[lease.Meta.GetReplicaId()] = struct{}{}
-	}
+
+	response, _, err = w.queryViewLB.Select(ctx, route, func(lease *snview.QueryViewLease) (*viewpb.GetQueryPlanResponse, error) {
+		return w.buildQueryPlan(ctx, req, route.SchemaVersion, lease, route.Exclusions)
+	})
+	return response, err
 }
 
 func (w *walAdaptorImpl) buildQueryPlan(ctx context.Context, req *viewpb.GetQueryPlanRequest, schema *int32, lease *snview.QueryViewLease, exclusions *qviews.QueryRoutingExclusions) (*viewpb.GetQueryPlanResponse, error) {
-	defer lease.Release()
 	if schema != nil && *schema != lease.Meta.GetSchemaVersion() {
 		return nil, viewerror.NewSchemaMismatch("requested schema %d, selected schema %d", *schema, lease.Meta.GetSchemaVersion())
 	}
@@ -406,7 +407,6 @@ func (w *walAdaptorImpl) buildPlannedQueryForLease(ctx context.Context, req *vie
 
 var (
 	planTotal    = stage.New("streamingNode", "query_plan", "total")
-	planLease    = stage.New("streamingNode", "query_plan", "lease")
 	planMVCC     = stage.New("streamingNode", "query_plan", "mvcc")
 	planOptimize = stage.New("streamingNode", "query_plan", "global_optimize")
 	planNodes    = stage.New("streamingNode", "query_plan", "build_nodes")

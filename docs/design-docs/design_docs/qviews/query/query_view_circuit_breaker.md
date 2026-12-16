@@ -88,7 +88,7 @@ fixed labels for transitions, expiration and capacity pressure.
 
 - `internal/views/queryclient/circuit_breaker*.go`: state, snapshots and RPC observations.
 - `internal/querynodev2/client/handler/session_changes.go`: confirmed session removal.
-- `internal/streamingnode/server/wal/snview`: exact View selection.
+- `internal/streamingnode/server/wal/snview/lb`: exact View selection and admission retries.
 - `internal/streamingnode/server/wal/adaptor/query_plan.go`: selected plan identity and inline boundary.
 - `internal/views/viewerror`: all-candidates-excluded planning status.
 

@@ -8,7 +8,9 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview/lb"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -284,7 +286,7 @@ func TestServingLeaseCancelledAndMissingAcquisitionDoesNotRenew(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	_, err = shard.acquireUpView(ctx, version, false)
 	require.ErrorIs(t, err, context.Canceled)
-	_, err = shard.acquireLatestUpView(ctx)
+	_, err = h.AcquireLatestUpView(ctx, shard.shardID)
 	require.ErrorIs(t, err, context.Canceled)
 	_, err = h.AcquireUpView(context.Background(), qviews.ShardID{}, version)
 	require.Error(t, err)
@@ -337,4 +339,38 @@ func TestControlledDownClearsFreshLeaseWithoutActiveCalls(t *testing.T) {
 	require.True(t, entry.leaseDisabled)
 	require.Equal(t, qviews.QueryViewStateDown, entry.sm.State())
 	require.Nil(t, entry.downTimer)
+}
+
+func TestPinViewRechecksPendingDownAndShutdown(t *testing.T) {
+	h, shard, entry, _, reports := leasedUpView(t, time.Hour)
+	ctx, id := t.Context(), shard.shardID
+	candidate, err := h.InspectCandidate(ctx, id, lb.RouteRequest{})
+	require.NoError(t, err)
+	require.NotNil(t, candidate.Target)
+	version := *candidate.Target
+	_, err = h.PinView(ctx, id, qviews.QueryViewVersion{}, true)
+	require.True(t, viewerror.AsViewError(err).IsViewNotFound())
+
+	lease, err := h.PinView(ctx, id, version, true)
+	require.NoError(t, err)
+	lease.Release()
+	pushLeaseDown(h, reports)
+	shard.mu.Lock()
+	entry.leaseExpireAt = time.Now().Add(-time.Second)
+	shard.mu.Unlock()
+	_, err = h.PinView(ctx, id, version, true)
+	require.True(t, viewerror.AsViewError(err).IsViewInvalidated())
+	require.Equal(t, qviews.QueryViewStateDown, reports.last().State())
+	require.Zero(t, entry.queryRefs)
+	select {
+	case <-candidate.Changed:
+	default:
+		t.Fatal("snapshot must observe the completed Down")
+	}
+
+	shard.stopQueryAcquisition()
+	_, err = h.PinView(ctx, id, version, false)
+	require.True(t, viewerror.AsViewError(err).IsOnShutdown())
+	_, err = h.AcquireLatestUpView(ctx, id)
+	require.True(t, viewerror.AsViewError(err).IsOnShutdown())
 }

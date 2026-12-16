@@ -1,0 +1,62 @@
+// Package lb routes Phase 1 queries using snapshots and call-scoped leases.
+package lb
+
+import (
+	"slices"
+	"sync/atomic"
+
+	"github.com/milvus-io/milvus/internal/views/qviews"
+)
+
+// RouteRequest selects one replica of VChannel unless ShardID names a specific one.
+type RouteRequest struct {
+	VChannel      string
+	ShardID       *qviews.ShardID
+	SchemaVersion *int32 // nil for physical statistics
+	PartitionIDs  []int64
+	BypassHandoff bool
+	PrimaryOnly   bool
+	Exclusions    *qviews.QueryRoutingExclusions
+}
+
+func (r RouteRequest) shard() qviews.ShardID {
+	if r.ShardID != nil {
+		return *r.ShardID
+	}
+	return qviews.ShardID{VChannel: r.VChannel, ReplicaID: qviews.UnknownReplicaID}
+}
+
+// Candidates contains a detached slice and the notification captured with it.
+type Candidates struct {
+	Shards   []qviews.ShardID
+	Changed  <-chan struct{}
+	Rotation *Rotation
+}
+
+// Rotation lives as long as the VChannel's replica group. Only the round-robin
+// policy advances it. Explicit shard lookups have no rotation.
+type Rotation struct {
+	next atomic.Uint64
+}
+
+// Policy orders one request's candidates. Implementations may reorder the
+// detached slice and must be safe for concurrent requests.
+type Policy interface {
+	Order(RouteRequest, Candidates) []qviews.ShardID
+}
+
+type RoundRobinPolicy struct{}
+
+func (RoundRobinPolicy) Order(_ RouteRequest, candidates Candidates) []qviews.ShardID {
+	ids := candidates.Shards
+	if candidates.Rotation == nil || len(ids) == 0 {
+		return ids
+	}
+	start := (candidates.Rotation.next.Add(1) - 1) % uint64(len(ids))
+	if start != 0 {
+		slices.Reverse(ids[:start])
+		slices.Reverse(ids[start:])
+		slices.Reverse(ids)
+	}
+	return ids
+}

@@ -2,12 +2,12 @@ package snview
 
 import (
 	"context"
-	"reflect"
 	"slices"
 	"sync"
 	"time"
 
 	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview/lb"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
@@ -15,7 +15,10 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-var _ handler.QueryViewHandler = (*SNQueryViewHandler)(nil)
+var (
+	_ handler.QueryViewHandler = (*SNQueryViewHandler)(nil)
+	_ lb.CandidateStore        = (*SNQueryViewHandler)(nil)
+)
 
 // SNQueryViewHandler implements QueryViewHandler for StreamingNode.
 //
@@ -80,11 +83,11 @@ type SNQueryViewHandler struct {
 }
 
 // replicaGroup bounds VChannel routing work to its own replicas. It owns no
-// View copies or resource references; h.mu protects membership and rotation.
+// View copies or resource references; h.mu protects membership.
 type replicaGroup struct {
-	shards  []*snShardView
-	next    uint64
-	changed chan struct{}
+	shards   []*snShardView
+	rotation lb.Rotation
+	changed  chan struct{}
 }
 
 // recoverSNQueryViewHandler reconstructs the handler from persisted views
@@ -268,15 +271,8 @@ func (h *SNQueryViewHandler) addReplicaLocked(shard *snShardView) {
 	group.changed = make(chan struct{})
 }
 
-type QueryViewLease struct {
-	Mirror  *QueryViewLease
-	Version qviews.QueryViewVersion
-	Meta    *viewpb.QueryViewMeta
-	View    *viewpb.QueryViewOfShard
-	// Renew extends timed Up retention while this call still owns its reference.
-	Renew   func()
-	Release func()
-}
+// QueryViewLease exposes the call-scoped reference created by the shard.
+type QueryViewLease = lb.QueryViewLease
 
 func (h *SNQueryViewHandler) AcquireLatestUpView(ctx context.Context, shardID qviews.ShardID) (*QueryViewLease, error) {
 	return h.AcquireUpViewForPlanning(ctx, shardID, nil, PlanningOptions{})
@@ -297,81 +293,36 @@ type PlanningOptions struct {
 // AcquireUpViewForPlanning keeps schema/load eligibility on retries while
 // bypassing traffic sampling. It does not terminate the shard's handoff window.
 func (h *SNQueryViewHandler) AcquireUpViewForPlanning(ctx context.Context, shardID qviews.ShardID, schema *int32, opts PlanningOptions) (*QueryViewLease, error) {
-	return h.acquireUpViewWithExclusions(ctx, shardID, schema, opts, nil, nil)
+	return lb.New(h, nil).Acquire(ctx, lb.RouteRequest{
+		VChannel: shardID.VChannel, ShardID: &shardID, SchemaVersion: schema, BypassHandoff: opts.BypassHandoff, PrimaryOnly: opts.PrimaryOnly,
+	}, nil)
 }
 
-// AcquireUpViewForRouting skips excluded Views and replicas whose plans already
-// selected an excluded worker. Node admission uses the resulting plan. A nil schema is used only for statistics.
+// AcquireUpViewForRouting delegates single-lease acquisition to the same policy as GetQueryPlan.
 func (h *SNQueryViewHandler) AcquireUpViewForRouting(ctx context.Context, vchannel string, schema *int32, opts PlanningOptions, exclusions *qviews.QueryRoutingExclusions, skipped map[int64]struct{}) (*QueryViewLease, error) {
-	return h.acquireUpViewWithExclusions(ctx, qviews.ShardID{VChannel: vchannel, ReplicaID: qviews.UnknownReplicaID}, schema, opts, exclusions, skipped)
+	return lb.New(h, nil).Acquire(ctx, lb.RouteRequest{
+		VChannel: vchannel, SchemaVersion: schema, BypassHandoff: opts.BypassHandoff, PrimaryOnly: opts.PrimaryOnly, Exclusions: exclusions,
+	}, skipped)
 }
 
-func (h *SNQueryViewHandler) acquireUpViewWithExclusions(ctx context.Context, shardID qviews.ShardID, schema *int32, opts PlanningOptions, exclusions *qviews.QueryRoutingExclusions, skipped map[int64]struct{}) (*QueryViewLease, error) {
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		h.mu.Lock()
-		if h.queriesStopped {
-			h.mu.Unlock()
-			return nil, viewerror.NewOnShutdownError("query view handler is shutting down")
-		}
-		var candidates []*snShardView
-		var membershipChanged <-chan struct{}
-		if shard := h.shards[shardID]; shard != nil {
-			candidates = append(candidates, shard)
-		} else if group := h.vchannels[shardID.VChannel]; shardID.ReplicaID == qviews.UnknownReplicaID && group != nil {
-			membershipChanged = group.changed
-			for i := range group.shards {
-				candidates = append(candidates, group.shards[(group.next+uint64(i))%uint64(len(group.shards))])
-			}
-			group.next++
-		}
-		h.mu.Unlock()
-		// Check every replica before waiting: a recovering replica must not
-		// hide an already servable one. Never nest shard locks under h.mu.
-		waits := []reflect.SelectCase{{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(ctx.Done())}}
-		recovering := false
-		excluded := false
-		var staleSchema error
-		for _, candidate := range candidates {
-			if _, rejected := skipped[candidate.shardID.ReplicaID]; rejected {
-				excluded = true
-				continue
-			}
-			lease, changed, err := candidate.tryAcquireUpViewWithExclusions(ctx, schema, opts, exclusions)
-			if lease != nil {
-				return lease, nil
-			}
-			switch ve := viewerror.AsViewError(err); {
-			case ve == nil:
-				recovering = true
-			case ve.IsAllCandidatesExcluded():
-				excluded = true
-			case ve.IsSchemaMismatch():
-				staleSchema = err
-			case !ve.IsViewNotFound():
-				return nil, err
-			}
-			if changed != nil {
-				waits = append(waits, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(changed)})
-			}
-		}
-		if excluded {
-			return nil, viewerror.NewAllCandidatesExcluded()
-		}
-		if !recovering {
-			if staleSchema != nil {
-				return nil, staleSchema
-			}
-			return nil, viewerror.NewViewNotFound("latest up query view %s is not found", shardID.String())
-		}
-		if membershipChanged != nil {
-			waits = append(waits, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(membershipChanged)})
-		}
-		// Wake on any replica's progress, without polling or waiter goroutines.
-		if chosen, _, _ := reflect.Select(waits); chosen == 0 {
-			return nil, ctx.Err()
-		}
+// ListCandidates copies only identities under h.mu. Shard locking always
+// happens after h.mu is released because onEmpty takes the locks in reverse.
+func (h *SNQueryViewHandler) ListCandidates(id qviews.ShardID) (lb.Candidates, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.queriesStopped {
+		return lb.Candidates{}, viewerror.NewOnShutdownError("query view handler is shutting down")
 	}
+	if h.shards[id] != nil {
+		return lb.Candidates{Shards: []qviews.ShardID{id}}, nil
+	}
+	group := h.vchannels[id.VChannel]
+	if id.ReplicaID != qviews.UnknownReplicaID || group == nil {
+		return lb.Candidates{}, nil
+	}
+	ids := make([]qviews.ShardID, len(group.shards))
+	for i, shard := range group.shards {
+		ids[i] = shard.shardID
+	}
+	return lb.Candidates{Shards: ids, Changed: group.changed, Rotation: &group.rotation}, nil
 }
