@@ -1409,6 +1409,11 @@ func projectIndexResourceInfo(collectionID int64, segments []*datapb.SegmentInfo
 }
 
 func indexFilePathInfo(segmentID int64, record *model.SegmentIndex, definition *indexpb.IndexInfo, params []*commonpb.KeyValuePair) *indexpb.IndexFilePathInfo {
+	// Derive the reserved load marker from the artifact, including for legacy loaders.
+	params = slices.DeleteFunc(params, func(p *commonpb.KeyValuePair) bool { return p.GetKey() == common.PKIndexTypeKey })
+	if indexparams.IsPKLookupArtifact(record.IndexID, definition.GetFieldID(), record.IndexType) {
+		params = append(params, &commonpb.KeyValuePair{Key: common.PKIndexTypeKey, Value: common.PKIndexTypeSTLSort})
+	}
 	// params may hold pairs shared with IndexMeta; replace, never write.
 	for i, param := range params {
 		if param.GetKey() == common.IndexTypeKey && record.IndexType != "" && record.IndexType != param.GetValue() {

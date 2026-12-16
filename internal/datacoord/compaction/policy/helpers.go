@@ -164,7 +164,7 @@ func PlanMaxSegmentRows(planMaxSize, expectedSize, maxRows int64) int64 {
 func IsNormalManualCompactionCandidate(mt *meta.Meta, segment *meta.SegmentInfo) bool {
 	return IsNormalManualCompactionSegment(segment) &&
 		IsSharedCompactionSelectable(mt, segment) &&
-		IsMixCompactionSelectable(segment)
+		IsMixCompactionSelectable(mt, segment)
 }
 
 func SummaryCompactionState(triggerID int64, tasks []*datapb.CompactionTask) *CompactionInfo {
@@ -324,7 +324,16 @@ func IsSharedCompactionSelectable(mt *meta.Meta, segment *meta.SegmentInfo) bool
 	return !segment.IsCompacting && !mt.IsSegmentCompactionProtected(segment.GetID())
 }
 
-func IsMixCompactionSelectable(segment *meta.SegmentInfo) bool {
-	return !segment.GetIsInvisible() &&
-		segment.GetIsSorted()
+func IsMixCompactionSelectable(mt *meta.Meta, segment *meta.SegmentInfo) bool {
+	if segment.GetIsInvisible() {
+		return false
+	}
+	if segment.GetIsSorted() {
+		return true
+	}
+	if mt == nil || mt.IndexCatalog == nil {
+		return false
+	}
+	pk := meta.NewPKLookupPolicy(mt.GetCollection(segment.GetCollectionID()))
+	return pk.Builds(segment) && mt.IndexCatalog.GetPKLookupIndexReady(segment.GetCollectionID(), segment.GetID(), pk.FieldID)
 }

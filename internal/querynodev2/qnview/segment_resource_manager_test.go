@@ -682,6 +682,10 @@ func TestSegmentResourceLocalIndexesRequireLiveDefinitions(t *testing.T) {
 		base := filepath.Join(root, "insert_log/1/2/3")
 		path, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(base, packed.ManifestEarliest), config, &packed.ManifestUpdates{
 			Indexes: []packed.ManifestIndexInfo{{
+				IndexID: -104, FieldID: 104, ColumnName: "104", IndexName: "__milvus_pk_lookup",
+				IndexType: "STL_SORT", BuildID: 35, IndexVersion: 1, Path: "35/1", IndexFileKeys: []string{"pk.bin"},
+				IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
+			}, {
 				IndexID: 5, FieldID: 100, ColumnName: "100", IndexName: "dropped",
 				IndexType: "HNSW", BuildID: 30, IndexVersion: 1, Path: "30/1", IndexFileKeys: []string{"removed.bin"},
 				IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
@@ -717,6 +721,7 @@ func TestSegmentResourceLocalIndexesRequireLiveDefinitions(t *testing.T) {
 				{IndexID: 8, FieldID: 103},
 			},
 		}
+		collection.schema.Fields = []*schemapb.FieldSchema{{FieldID: 104, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}}
 		snapshot.LiveIndexIDs = typeutil.NewUniqueSet(6, 7)
 		_, err = resource.prepare(t.Context(), &segmentBinding{}, collection, snapshot)
 		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
@@ -724,6 +729,14 @@ func TestSegmentResourceLocalIndexesRequireLiveDefinitions(t *testing.T) {
 		require.EqualValues(t, 6, indexes[0].GetIndexID())
 		require.Equal(t, []string{"live.bin"}, indexes[0].GetIndexFilePaths())
 		require.Contains(t, indexes[0].GetIndexParams(), viewParam)
+
+		// A live system index loads without a user index selection.
+		snapshot.LiveIndexIDs = typeutil.NewUniqueSet(-104)
+		_, err = resource.prepare(t.Context(), &segmentBinding{}, collection, snapshot)
+		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+		require.Len(t, indexes, 1)
+		require.EqualValues(t, -104, indexes[0].GetIndexID())
+		require.Contains(t, indexes[0].GetIndexParams(), &commonpb.KeyValuePair{Key: "pk_index_type", Value: "STL_SORT"})
 
 		snapshot.LiveIndexIDs = typeutil.NewUniqueSet()
 		_, err = resource.prepare(t.Context(), &segmentBinding{}, collection, snapshot)

@@ -220,9 +220,7 @@ func (r *segmentReadiness) smallExempt(segment *SegmentInfo) bool {
 // is the pk_indexed-preferred default (decision 2026-12-03): with sort
 // compaction enabled it resolves to either — a persisted pk_indexed artifact
 // is accepted while legacy sorted segments stay tolerated through the
-// migration window (today no artifact exists, so either == sorted
-// byte-for-byte for existing deployments); with sort compaction disabled it
-// resolves to none, preserving the legacy no-gate behavior verbatim. An
+// migration window. Disabling sort compaction resolves auto to none. An
 // unknown value degrades to the legacy fallback rather than guess: an operator
 // typo never over-permits readiness.
 func resolvePKReadyPolicy() string {
@@ -243,29 +241,8 @@ func resolvePKReadyPolicy() string {
 	}
 }
 
-// PKLookupReady is the policy dispatch over the old SortReady (design §5.3):
-// a segment can serve PK queries when the collection's PK-ready policy accepts
-// one of the access paths —
-//
-//   - sorted (data_sorted, the legacy default): physically PK-ordered, the PK
-//     column is the access path — the legacy
-//     `GetIsSorted() || GetIsSortedByNamespace()` logic, byte-identical for
-//     existing collections; a pk_indexed artifact does not exempt;
-//   - pk_indexed (STL_SORT): the system PK lookup index is Finished in
-//     segment index meta — a `SegmentIndex` row with IndexID = -(pkFieldID),
-//     State=Finished (design R1; the negative identity is the discriminator,
-//     DataCoord only publishes Finished for a plan whose build_pk_index
-//     directive was set, so a Finished row always carries a usable
-//     implementation). A missing or unfinished row grants nothing: a bug or
-//     legacy metadata must not earn the exemption; a data_sorted segment does
-//     not exempt;
-//   - either: sorted OR pk_indexed — accepts segments upgraded from the legacy
-//     sorted layout while the fleet migrates to the index strategy;
-//   - none: no PK-ready gate — every segment is ready (today's behavior when
-//     sort compaction is disabled).
-//
-// When the resolved policy leaves the gate off (none), or the collection is
-// external, every segment is ready.
+// PKLookupReady accepts a physical ordering or a completed system artifact
+// according to the resolved policy. A user scalar index cannot satisfy it.
 func (r *segmentReadiness) PKLookupReady(segment *SegmentInfo) bool {
 	if !r.RequireSorted {
 		return true

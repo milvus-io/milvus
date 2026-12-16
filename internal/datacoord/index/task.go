@@ -413,6 +413,9 @@ func (it *indexBuildTask) CanCompleteOnCoordinator() bool {
 		return false
 	}
 	indexType := meta.GetIndexType(it.indexMeta.GetIndexParams(segIndex.CollectionID, segIndex.IndexID))
+	if segIndex.IndexID < 0 {
+		return false
+	}
 	if isNoTrainIndex(indexType) {
 		return true
 	}
@@ -563,6 +566,10 @@ func (it *indexBuildTask) prepareForWorker(ctx context.Context) *indexBuildPrepa
 		}
 	}
 	minRowsToBuildIndex := Params.DataCoordCfg.MinSegmentNumRowsToEnableIndex.GetAsInt64()
+	// A system PK index is required even on a one-row segment.
+	if segIndex.IndexID < 0 {
+		minRowsToBuildIndex = 0
+	}
 	rowCountBelowThreshold := effectiveRows < minRowsToBuildIndex
 	vectorArrayVectorCountBelowThreshold := false
 	indexDataBelowThreshold := rowCountBelowThreshold
@@ -574,7 +581,7 @@ func (it *indexBuildTask) prepareForWorker(ctx context.Context) *indexBuildPrepa
 		indexDataBelowThreshold = vectorArrayVectorCountBelowThreshold ||
 			(isEmbeddingListIndex && rowCountBelowThreshold)
 	}
-	if isNoTrainIndex(indexType) || indexDataBelowThreshold {
+	if segIndex.IndexID >= 0 && (isNoTrainIndex(indexType) || indexDataBelowThreshold) {
 		log.Info(ctx, "segment does not need index really, marking as finished",
 			mlog.Int64("numRows", segIndex.NumRows),
 			mlog.Int64("effectiveRows", effectiveRows),
@@ -1050,6 +1057,10 @@ func (it *indexBuildTask) QueryTaskOnWorker(cluster session.Cluster) {
 				log.Info(ctx, "query task index info successfully",
 					mlog.Int64("taskID", it.BuildID), mlog.String("result state", info.GetState().String()),
 					mlog.String("failReason", info.GetFailReason()))
+				if it.IndexID < 0 && info.GetState() == commonpb.IndexState_Finished && len(info.GetIndexFileKeys()) == 0 {
+					it.dropAndResetTaskOnWorker(cluster, "PK lookup worker returned no artifact")
+					return
+				}
 				if err := it.SetJobInfo(info); err != nil {
 					// Leave the task InProgress: the worker keeps the result
 					// until it is dropped, so the next query retries publication.

@@ -23,9 +23,12 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/compaction/policy"
+	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
+	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 )
 
@@ -142,7 +145,26 @@ func TestCompactionCandidateAndSelectability(t *testing.T) {
 
 			require.Equal(t, test.wantCandidate, policy.IsNormalManualCompactionCandidate(mt, segment))
 			require.Equal(t, test.wantShared, policy.IsSharedCompactionSelectable(mt, segment))
-			require.Equal(t, test.wantMix, policy.IsMixCompactionSelectable(segment))
+			require.Equal(t, test.wantMix, policy.IsMixCompactionSelectable(mt, segment))
 		})
 	}
+}
+
+func TestPKLookupMixSelection(t *testing.T) {
+	mt, dm, err := index.NewMemoryMetaWithIndex(t)
+	require.NoError(t, err)
+	mt.AddCollection(&meta.CollectionInfo{ID: 1, Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "id", IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
+	}}})
+	seg := meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 3, CollectionID: 1, NumOfRows: 5, Level: datapb.SegmentLevel_L1, State: commonpb.SegmentState_Flushed,
+	})
+	require.False(t, policy.IsMixCompactionSelectable(mt, seg))
+	dm.IndexMeta.UpdateSegmentIndex(&model.SegmentIndex{
+		CollectionID: 1, SegmentID: 3, IndexID: -100, BuildID: 5,
+		IndexType: "STL_SORT", IndexState: commonpb.IndexState_Finished, IndexFileKeys: []string{"0"},
+	})
+	require.True(t, policy.IsMixCompactionSelectable(mt, seg))
+	seg.IsInvisible = true
+	require.False(t, policy.IsMixCompactionSelectable(mt, seg))
 }

@@ -9457,14 +9457,12 @@ re-ingesting. A job that timed out before applying carries 0 and left the collec
 	p.SegmentPKReadyPolicy = ParamItem{
 		Key:     "dataCoord.segmentPKReadyPolicy",
 		Version: "3.1.0",
-		Doc: `Explicit PK-lookup readiness policy for segments (design: segment-local PK lookup index).
-Valid values: [auto, sorted, pk_indexed, either, none].
-auto (default): pk_indexed-preferred (decision 2026-12-03) — sortCompaction.enable=true -> either (a persisted pk_indexed artifact is accepted; legacy sorted segments still tolerated through the migration window), false -> none.
-sorted: a segment is PK-ready only when physically PK-ordered (data_sorted); a pk_indexed artifact does not exempt.
-pk_indexed: a segment is PK-ready only when a PK lookup index artifact is persisted; data_sorted alone does not exempt.
-either: a segment is PK-ready when physically PK-ordered OR a persisted PK lookup index exists (accepts segments upgraded from the legacy sorted layout).
-none: no PK-lookup readiness gate — every segment is ready.
-Only the PK-lookup readiness gate (segmentReadiness.PKLookupReady) is governed by this policy; sort-compaction scheduling keeps following dataCoord.sortCompaction.enable.`,
+		Doc: `PK lookup scheduling and readiness for sealed segments.
+auto (default) uses either when sort compaction is enabled and none otherwise.
+either builds STL_SORT for eligible unsorted L1 segments and accepts existing sorted segments.
+pk_indexed requires a persisted lookup even on sorted segments.
+sorted requires physical ordering and uses the existing sort scheduler.
+none disables the PK readiness gate and keeps existing sort scheduling.`,
 		DefaultValue: "auto",
 		PanicIfEmpty: false,
 		Export:       true,

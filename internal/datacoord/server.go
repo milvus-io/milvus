@@ -1400,7 +1400,7 @@ func (s *Server) postFlush(ctx context.Context, segmentID UniqueID) error {
 	}
 
 	collection := s.meta.GetCollection(seg.GetCollectionID())
-	if meta.EnableSortCompaction() && (collection == nil || !collection.IsExternal()) {
+	if meta.EnableSortCompaction() && !collection.IsExternal() && !meta.NewPKLookupPolicy(collection).Builds(seg) {
 		select {
 		case meta.GetStatsTaskChSingleton() <- segmentID:
 		default:
@@ -1449,7 +1449,7 @@ func (s *Server) flushFlushingSegment(ctx context.Context, segmentID UniqueID) e
 	return retry.Do(ctx, func() error {
 		// set segment to SegmentState_Flushed
 		var operators []meta.UpdateOperator
-		if meta.EnableSortCompaction() {
+		if seg := s.meta.GetSegment(ctx, segmentID); seg != nil && meta.NeedsFlushSort(s.meta.GetCollection(seg.GetCollectionID()), seg.GetLevel()) {
 			operators = append(operators, meta.SetSegmentIsInvisible(segmentID, true))
 		}
 		operators = append(operators, meta.UpdateStatusOperator(segmentID, commonpb.SegmentState_Flushed))
