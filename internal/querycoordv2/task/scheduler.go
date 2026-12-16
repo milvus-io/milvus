@@ -590,6 +590,9 @@ type taskScheduler struct {
 
 	segmentTaskDelta *SegmentTaskDelta
 	channelTaskDelta *ChannelTaskDelta
+
+	segmentTimeouts timeoutLadder
+	channelTimeouts timeoutLadder
 }
 
 func NewScheduler(ctx context.Context,
@@ -679,6 +682,7 @@ func (scheduler *taskScheduler) Add(task Task) error {
 	}
 
 	task.SetID(scheduler.idAllocator())
+	scheduler.applyRetryTimeout(task)
 	scheduler.waitQueue.Add(task)
 	scheduler.tasks.Insert(task.ID(), struct{}{})
 	scheduler.incExecutingTaskDelta(task)
@@ -1305,6 +1309,8 @@ func (scheduler *taskScheduler) remove(task Task) {
 			}
 		}
 	}
+
+	scheduler.noteTaskDone(task)
 
 	// A task that is still Started when removed did not finish on its own: it
 	// was dropped by RemoveByNode (a node went down) or Stop (shutdown). Cancel
