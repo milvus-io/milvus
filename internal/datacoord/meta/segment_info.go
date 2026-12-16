@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"sync"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -65,6 +66,32 @@ type SegmentsInfo struct {
 	compactionTo     *typeutil.ConcurrentMap[UniqueID, []UniqueID]
 	quota            collectionQuotaCache
 	secondaryIndexes segmentSecondaryIndexes
+
+	changeCallbackMu sync.RWMutex
+	changeCallbacks  []func(collectionID UniqueID)
+}
+
+// RegisterSegmentChangeCallback registers fn to be called whenever a segment of
+// a collection is published, modified, dropped, or finishes compacting.
+func (s *SegmentsInfo) RegisterSegmentChangeCallback(fn func(collectionID UniqueID)) {
+	if s == nil || fn == nil {
+		return
+	}
+	s.changeCallbackMu.Lock()
+	s.changeCallbacks = append(s.changeCallbacks, fn)
+	s.changeCallbackMu.Unlock()
+}
+
+func (s *SegmentsInfo) notifyCollectionChanged(collectionID UniqueID) {
+	if s == nil || collectionID <= 0 {
+		return
+	}
+	s.changeCallbackMu.RLock()
+	cbs := s.changeCallbacks
+	s.changeCallbackMu.RUnlock()
+	for _, fn := range cbs {
+		fn(collectionID)
+	}
 }
 
 // SegmentInfo wraps datapb.SegmentInfo and patches some extra info on it
@@ -382,6 +409,7 @@ func (s *SegmentsInfo) DropSegment(segmentID UniqueID) {
 		s.secondaryIndexes.update(seg, nil)
 	})
 	s.dcState.Remove(segmentID)
+	s.notifyCollectionChanged(seg.GetCollectionID())
 }
 
 // normalizeSegmentRowCount reconciles a V1/V2 segment's NumOfRows with its
@@ -429,6 +457,31 @@ func (s *SegmentsInfo) PublishSegments(segments []*SegmentInfo) {
 			lastWrittenTime: segment.LastWrittenTime,
 		})
 	}
+	if len(protos) == 1 {
+		s.notifyCollectionChanged(protos[0].GetCollectionID())
+	} else if len(protos) > 1 {
+		var lastColl UniqueID
+		var notified map[UniqueID]struct{}
+		for i, seg := range protos {
+			collID := seg.GetCollectionID()
+			if i == 0 {
+				lastColl = collID
+				s.notifyCollectionChanged(collID)
+				continue
+			}
+			if collID == lastColl {
+				continue
+			}
+			if notified == nil {
+				notified = map[UniqueID]struct{}{lastColl: {}}
+			}
+			if _, ok := notified[collID]; ok {
+				continue
+			}
+			notified[collID] = struct{}{}
+			s.notifyCollectionChanged(collID)
+		}
+	}
 }
 
 // modifyProto clones the proto for segmentID, applies fn, and writes it back.
@@ -449,6 +502,7 @@ func (s *SegmentsInfo) ModifyProto(segmentID UniqueID, fn func(*datapb.SegmentIn
 		}
 		s.secondaryIndexes.update(seg, cloned)
 	})
+	s.notifyCollectionChanged(cloned.GetCollectionID())
 }
 
 func (s *SegmentsInfo) SetLastWrittenTime(segmentID UniqueID) {
@@ -473,6 +527,11 @@ func (s *SegmentsInfo) SetIsCompacting(segmentID UniqueID, isCompacting bool) {
 	s.updateDCState(segmentID, func(dc *dcSegmentState) {
 		dc.isCompacting = isCompacting
 	})
+	if !isCompacting {
+		if segProto, ok := s.store.GetSegment(segmentID); ok {
+			s.notifyCollectionChanged(segProto.GetCollectionID())
+		}
+	}
 }
 
 func (s *SegmentInfo) IsDeltaLogExists(logID int64) bool {

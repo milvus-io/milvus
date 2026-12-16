@@ -17,6 +17,7 @@
 package index
 
 import (
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -25,6 +26,21 @@ import (
 type segmentIndexRecords struct {
 	tasks   *typeutil.ConcurrentMap[int64, *model.SegmentIndex]
 	segment *datapb.SegmentInfo
+}
+
+func (r segmentIndexRecords) hasAnyRecord() bool {
+	if len(r.segment.GetIndexSummaries()) > 0 {
+		return true
+	}
+	return r.tasks != nil && r.tasks.Len() > 0
+}
+
+func (r segmentIndexRecords) isIndexFinished(indexID int64) bool {
+	task, completed := r.lookup(indexID)
+	if completed != nil {
+		return true
+	}
+	return task != nil && !task.IsDeleted && task.IndexState == commonpb.IndexState_Finished
 }
 
 func (r segmentIndexRecords) lookup(indexID int64) (*model.SegmentIndex, *datapb.SegmentIndexSummary) {
@@ -86,6 +102,39 @@ func (m *IndexMeta) readSegmentIndexRecords(segmentID int64, read func(segmentIn
 		records.segment, _ = m.summarySource.GetSegment(segmentID)
 	}
 	read(records)
+}
+
+func (m *IndexMeta) isSegmentIndexed(segmentID int64, targetIndexIDs []UniqueID) bool {
+	usesSummaries := m.UsesSegmentSummaries()
+	var records segmentIndexRecords
+	if m.SegmentIndexes != nil {
+		records.tasks, _ = m.SegmentIndexes.Get(segmentID)
+	}
+	if usesSummaries {
+		if records.tasks == nil {
+			// Completion publishes the summary to summarySource BEFORE retiring the
+			// task from SegmentIndexes. Observing tasks == nil before reading
+			// summarySource therefore guarantees any retired build is already visible
+			// in summarySource, avoiding per-segment KeyLock heap allocations on the
+			// steady-state path.
+			records.segment, _ = m.summarySource.GetSegment(segmentID)
+		} else {
+			locks := m.getSegmentIndexMapLocks()
+			locks.RLock(segmentID)
+			defer locks.RUnlock(segmentID)
+			records.tasks, _ = m.SegmentIndexes.Get(segmentID)
+			records.segment, _ = m.summarySource.GetSegment(segmentID)
+		}
+	}
+	if !records.hasAnyRecord() {
+		return false
+	}
+	for _, indexID := range targetIndexIDs {
+		if !records.isIndexFinished(indexID) {
+			return false
+		}
+	}
+	return true
 }
 
 // segmentIndexSummaries returns the newest build per index ID. A retained task
