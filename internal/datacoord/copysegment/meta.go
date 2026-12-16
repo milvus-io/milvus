@@ -264,13 +264,13 @@ func (t *copySegmentTasks) getByCollectionID(collectionID int64) []CopySegmentTa
 type Meta struct {
 	mu           lock.RWMutex // Protects jobs and tasks maps
 	ctx          context.Context
-	Jobs         map[int64]CopySegmentJob   // Job ID -> Job mapping (in-memory cache)
-	Tasks        *copySegmentTasks          // Task collection (in-memory cache)
-	Catalog      metastore.DataCoordCatalog // Persistent storage backend (etcd)
-	meta         *meta.Meta                 // Segment metadata for task execution
-	indexMeta    *index.IndexMeta           // Index metadata for task execution
-	SnapshotMeta SnapshotSource             // Snapshot metadata for reading source data
-	alloc        allocator.Allocator        // For allocating new build IDs in copy segment tasks
+	Jobs         map[int64]CopySegmentJob // Job ID -> Job mapping (in-memory cache)
+	Tasks        *copySegmentTasks        // Task collection (in-memory cache)
+	Catalog      metastore.GenericCatalog // Persistent storage backend (etcd)
+	meta         *meta.Meta               // Segment metadata for task execution
+	indexMeta    *index.IndexMeta         // Index metadata for task execution
+	SnapshotMeta SnapshotSource           // Snapshot metadata for reading source data
+	alloc        allocator.Allocator      // For allocating new build IDs in copy segment tasks
 }
 
 // ===========================================================================================
@@ -301,13 +301,13 @@ type Meta struct {
 // - Restoring state on startup enables crash recovery
 // - In-memory cache provides fast lookups without etcd round trips
 // - Metadata references enable tasks to access segment/snapshot data
-func NewCopySegmentMeta(ctx context.Context, catalog metastore.DataCoordCatalog, mt *meta.Meta, indexMeta *index.IndexMeta, snapshotMeta SnapshotSource, alloc allocator.Allocator) (CopySegmentMeta, error) {
+func NewCopySegmentMeta(ctx context.Context, catalog metastore.GenericCatalog, mt *meta.Meta, indexMeta *index.IndexMeta, snapshotMeta SnapshotSource, alloc allocator.Allocator) (CopySegmentMeta, error) {
 	// Load jobs and tasks from persistent storage
-	restoredJobs, err := catalog.ListCopySegmentJobs(ctx)
+	restoredJobs, err := metastore.ListValues[*datapb.CopySegmentJob](ctx, catalog, metastore.CopySegmentJobType, nil)
 	if err != nil {
 		return nil, err
 	}
-	restoredTasks, err := catalog.ListCopySegmentTasks(ctx)
+	restoredTasks, err := metastore.ListValues[*datapb.CopySegmentTask](ctx, catalog, metastore.CopySegmentTaskType, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -391,7 +391,7 @@ func NewCopySegmentMeta(ctx context.Context, catalog metastore.DataCoordCatalog,
 func (m *Meta) AddJob(ctx context.Context, job CopySegmentJob) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	err := m.Catalog.SaveCopySegmentJob(ctx, job.(*Job).CopySegmentJob)
+	err := m.Catalog.Update(ctx, metastore.SaveCopySegmentJob(job.(*Job).CopySegmentJob))
 	if err != nil {
 		return err
 	}
@@ -411,7 +411,7 @@ func (m *Meta) updateJob(ctx context.Context, jobID int64, actions ...UpdateCopy
 	for _, action := range actions {
 		action(updatedJob)
 	}
-	err := m.Catalog.SaveCopySegmentJob(ctx, updatedJob.(*Job).CopySegmentJob)
+	err := m.Catalog.Update(ctx, metastore.SaveCopySegmentJob(updatedJob.(*Job).CopySegmentJob))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -654,7 +654,7 @@ func (m *Meta) RemoveJob(ctx context.Context, jobID int64) error {
 	if ok {
 		// Remove from persistent storage first to maintain consistency
 		// If this fails, we return error without modifying in-memory state
-		err := m.Catalog.DropCopySegmentJob(ctx, jobID)
+		err := m.Catalog.Update(ctx, metastore.DropCopySegmentJob(jobID))
 		if err != nil {
 			return err
 		}
@@ -701,7 +701,7 @@ func (m *Meta) AddTask(ctx context.Context, task CopySegmentTask) error {
 	t.SnapshotMeta = m.SnapshotMeta
 	t.Alloc = m.alloc
 
-	err := m.Catalog.SaveCopySegmentTask(ctx, t.Task.Load())
+	err := m.Catalog.Update(ctx, metastore.SaveCopySegmentTask(t.Task.Load()))
 	if err != nil {
 		return err
 	}
@@ -737,7 +737,7 @@ func (m *Meta) UpdateTask(ctx context.Context, taskID int64, actions ...UpdateCo
 		if task.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskCompleted && updatedTask.GetState() != task.GetState() {
 			return nil // A late worker response cannot revoke installed copy data.
 		}
-		err := m.Catalog.SaveCopySegmentTask(ctx, updatedTask.(*Task).Task.Load())
+		err := m.Catalog.Update(ctx, metastore.SaveCopySegmentTask(updatedTask.(*Task).Task.Load()))
 		if err != nil {
 			return err
 		}
@@ -829,7 +829,7 @@ func (m *Meta) RemoveTask(ctx context.Context, taskID int64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if task := m.Tasks.get(taskID); task != nil {
-		err := m.Catalog.DropCopySegmentTask(ctx, taskID)
+		err := m.Catalog.Update(ctx, metastore.DropCopySegmentTask(taskID))
 		if err != nil {
 			return err
 		}

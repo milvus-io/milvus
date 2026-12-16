@@ -1,6 +1,7 @@
 package sqscheduler
 
 import (
+	"container/list"
 	"time"
 
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -17,20 +18,38 @@ type stageTask struct {
 	running *physicalTask
 }
 
-// Each stage is admitted atomically. Its entries share a rank and resource
-// class, so the ready heap only needs its first pending entry.
-type queuePosition struct {
-	rank, sequence   uint64
-	first, heapIndex int
+// One heap entry per handle with unclaimed work of this resource class.
+// The rank is immutable. Removing the front stage never changes its priority.
+type handleLane struct {
+	stages list.List
+	index  int
+	owner  *SQHandle
 }
 
-func earlierStage(a, b *stageRequest) bool {
-	return a.rank < b.rank || (a.rank == b.rank && a.sequence < b.sequence)
+func (l *handleLane) head() *stageTask {
+	r := l.stages.Front().Value.(*stageRequest)
+	return r.entries[r.first]
+}
+
+// The worker already owns this handle. Its unclaimed work remains visible to
+// the dispatcher until either path removes it under scheduler.mu.
+func (h *SQHandle) pendingLocked() *stageTask {
+	if h.cpu.stages.Len() > 0 && h.scheduler.slots.available(false) {
+		return h.cpu.head()
+	}
+	if h.gpu.stages.Len() > 0 && h.scheduler.slots.available(true) {
+		return h.gpu.head()
+	}
+	return nil
+}
+
+type queuePosition struct {
+	first   int
+	element *list.Element
 }
 
 type pendingQueue interface {
 	push(*stageRequest)
-	refresh(*stageRequest)
 	peek(gpuAvailable bool) *stageTask
 	remove(*stageTask) bool
 	visitMatches(*stageTask, int, func(*stageTask) bool) int
@@ -38,67 +57,58 @@ type pendingQueue interface {
 }
 
 type handlePendingQueue struct {
-	cpu, gpu typeutil.IndexedHeap[*stageRequest]
+	cpu, gpu typeutil.IndexedHeap[*handleLane]
 	nqMergeIndex
-	depth int // logical tasks still waiting for dispatch
+	depth int
 }
 
 func newHandlePendingQueue() *handlePendingQueue {
-	setIndex := func(r *stageRequest, i int) { r.heapIndex = i }
+	less := func(a, b *handleLane) bool { return a.owner.rank < b.owner.rank }
+	setIndex := func(l *handleLane, i int) { l.index = i }
 	return &handlePendingQueue{
-		cpu:          typeutil.NewIndexedHeap(earlierStage, setIndex),
-		gpu:          typeutil.NewIndexedHeap(earlierStage, setIndex),
+		cpu:          typeutil.NewIndexedHeap(less, setIndex),
+		gpu:          typeutil.NewIndexedHeap(less, setIndex),
 		nqMergeIndex: make(nqMergeIndex),
 	}
 }
 
-func (q *handlePendingQueue) heap(r *stageRequest) typeutil.IndexedHeap[*stageRequest] {
+func (q *handlePendingQueue) lane(r *stageRequest) (*handleLane, typeutil.IndexedHeap[*handleLane]) {
 	if r.gpu {
-		return q.gpu
+		return &r.owner.gpu, q.gpu
 	}
-	return q.cpu
+	return &r.owner.cpu, q.cpu
 }
 
 func (q *handlePendingQueue) len() int { return q.depth }
 
 func (q *handlePendingQueue) push(r *stageRequest) {
-	r.heapIndex = -1
-	q.depth += len(r.entries)
-	for _, task := range r.entries {
-		task.queued = true
+	if r.first == len(r.entries) {
+		return
 	}
+	l, heap := q.lane(r)
+	l.owner = r.owner
+	r.element = l.stages.PushBack(r)
+	if l.stages.Len() == 1 {
+		heap.Push(l)
+	}
+	q.depth += len(r.entries) - r.first
 	q.add(r)
-	q.refresh(r)
-}
-
-// Reconcile one stage after admission, a priority change or drain.
-func (q *handlePendingQueue) refresh(r *stageRequest) {
-	h := q.heap(r)
-	ready := r.first < len(r.entries)
-	switch {
-	case ready && r.heapIndex < 0:
-		h.Push(r)
-	case ready:
-		h.Fix(r.heapIndex)
-	case r.heapIndex >= 0:
-		h.Remove(r.heapIndex)
-	}
 }
 
 func (q *handlePendingQueue) peek(gpuAvailable bool) *stageTask {
-	var r *stageRequest
+	var lane *handleLane
 	if q.cpu.Len() > 0 {
-		r = q.cpu.Peek()
+		lane = q.cpu.Peek()
 	}
 	if gpuAvailable && q.gpu.Len() > 0 {
-		if gpu := q.gpu.Peek(); r == nil || earlierStage(gpu, r) {
-			r = gpu
+		if gpu := q.gpu.Peek(); lane == nil || gpu.owner.rank < lane.owner.rank {
+			lane = gpu
 		}
 	}
-	if r == nil {
+	if lane == nil {
 		return nil
 	}
-	return r.entries[r.first]
+	return lane.head()
 }
 
 func (q *handlePendingQueue) remove(task *stageTask) bool {
@@ -113,7 +123,12 @@ func (q *handlePendingQueue) remove(task *stageTask) bool {
 			r.first++
 		}
 		if r.first == len(r.entries) {
-			q.refresh(r)
+			l, heap := q.lane(r)
+			l.stages.Remove(r.element)
+			r.element = nil
+			if l.stages.Len() == 0 {
+				heap.Remove(l.index)
+			}
 		}
 	}
 	if s := r.search; s != nil && s.bucket != nil && s.reads.Segments[task.index].ReadIdentity != nil {

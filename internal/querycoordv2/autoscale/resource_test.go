@@ -198,18 +198,21 @@ func TestEstimateSegmentsLoadResourceKeepsFlatRawFieldWhenIndexSizeMissing(t *te
 }
 
 func TestEstimateSegmentsLoadResourceIncludesJSONKeyStats(t *testing.T) {
-	schema := &schemapb.CollectionSchema{}
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 101, Name: "field101", DataType: schemapb.DataType_JSON},
+	}}
 	segments := []*datapb.SegmentInfo{
 		{
 			ID:        1,
 			NumOfRows: 1000,
 			JsonKeyStats: map[int64]*datapb.JsonKeyStats{
-				101: {MemorySize: 1000, LogSize: 800},
+				101: {JsonKeyStatsDataFormat: common.JSONStatsDataFormatVersion, MemorySize: 1000, LogSize: 800},
 			},
 		},
 	}
 
 	usage, err := EstimateSegmentsLoadResource(context.Background(), schema, segments, nil, EstimateOptions{
+		EnabledJSONKeyStats:         true,
 		JSONKeyStatsExpansionFactor: 1.5,
 	})
 
@@ -218,6 +221,7 @@ func TestEstimateSegmentsLoadResourceIncludesJSONKeyStats(t *testing.T) {
 	assert.Zero(t, usage.DiskBytes)
 
 	usage, err = EstimateSegmentsLoadResource(context.Background(), schema, segments, nil, EstimateOptions{
+		EnabledJSONKeyStats:         true,
 		MmapJSONStats:               true,
 		JSONKeyStatsExpansionFactor: 1.5,
 	})
@@ -228,7 +232,9 @@ func TestEstimateSegmentsLoadResourceIncludesJSONKeyStats(t *testing.T) {
 }
 
 func TestEstimateSegmentsLoadResourceIncludesTextStats(t *testing.T) {
-	schema := &schemapb.CollectionSchema{}
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 101, Name: "field101", DataType: schemapb.DataType_VarChar},
+	}}
 	segments := []*datapb.SegmentInfo{
 		{
 			ID:        1,
@@ -286,13 +292,16 @@ func TestEstimateSegmentsLoadResourceUsesStorageV3Descriptor(t *testing.T) {
 }
 
 func TestEstimateSegmentsLoadResourceAppliesTieredRatioToStats(t *testing.T) {
-	schema := &schemapb.CollectionSchema{}
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 101, Name: "field101", DataType: schemapb.DataType_JSON},
+		{FieldID: 102, Name: "field102", DataType: schemapb.DataType_VarChar},
+	}}
 	segments := []*datapb.SegmentInfo{
 		{
 			ID:        1,
 			NumOfRows: 1000,
 			JsonKeyStats: map[int64]*datapb.JsonKeyStats{
-				101: {MemorySize: 101},
+				101: {JsonKeyStatsDataFormat: common.JSONStatsDataFormatVersion, MemorySize: 101},
 			},
 			TextStatsLogs: map[int64]*datapb.TextIndexStats{
 				102: {MemorySize: 201},
@@ -301,6 +310,7 @@ func TestEstimateSegmentsLoadResourceAppliesTieredRatioToStats(t *testing.T) {
 	}
 
 	usage, err := EstimateSegmentsLoadResource(context.Background(), schema, segments, nil, EstimateOptions{
+		EnabledJSONKeyStats:    true,
 		MmapScalarField:        true,
 		TieredEvictionEnabled:  true,
 		TieredMemoryCacheRatio: 0.3,

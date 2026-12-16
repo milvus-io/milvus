@@ -132,7 +132,7 @@ func TestReloadLocalManifestFieldLogicalSizes(t *testing.T) {
 	base := "files/insert_log/1/2/3"
 	legacy := packed.MarshalManifestPath(base, 17)
 	resolved := packed.MarshalManifestPath(filepath.ToSlash(filepath.Join(root, base)), 17)
-	mt := NewLocalManifestTestMeta(t, catalogmocks.NewDataCoordCatalog(t), storage.NewLocalChunkManager(objectstorage.RootPath(root)))
+	mt := NewLocalManifestTestMeta(t, catalogmocks.NewGenericCatalog(t), storage.NewLocalChunkManager(objectstorage.RootPath(root)))
 	for _, stamp := range []string{legacy, "", packed.MarshalManifestPath(base, 16)} {
 		raw := &datapb.SegmentInfo{
 			ID: 3, CollectionID: 1, PartitionID: 2, State: commonpb.SegmentState_Flushed, StorageVersion: storage.StorageV3, NumOfRows: 2,
@@ -175,11 +175,11 @@ func TestReloadLocalManifestPathsReadOnlyAndLazyPersistence(t *testing.T) {
 	}
 	original := proto.Clone(raw).(*datapb.SegmentInfo)
 	stored := raw
-	catalog := catalogmocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().ListSegments(mock.Anything, int64(1)).RunAndReturn(func(context.Context, int64) ([]*datapb.SegmentInfo, error) {
+	catalog := catalogmocks.NewGenericCatalog(t)
+	catalogmocks.ExpectListSegmentsFunc(catalog, int64(1), func() ([]*datapb.SegmentInfo, error) {
 		return []*datapb.SegmentInfo{stored}, nil
 	}).Times(3)
-	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil).Times(3)
+	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(catalogmocks.ChannelCheckpointsResult(nil), nil).Times(3)
 	mt := NewLocalManifestTestMeta(t, catalog, cm)
 	expected := packed.MarshalManifestPath(filepath.ToSlash(filepath.Join(root, legacyBase)), 17)
 
@@ -206,17 +206,18 @@ func TestReloadLocalManifestPathsReadOnlyAndLazyPersistence(t *testing.T) {
 
 	// A failed ordinary write does not undo the resolved in-memory view or
 	// commit the attempted state change.
-	catalog.EXPECT().AlterSegments(mock.Anything, mock.Anything).Return(merr.ErrIoTooManyRequests).Once()
+	failedWrites := catalogmocks.ExpectSegmentWrites(catalog, merr.ErrIoTooManyRequests)
 	require.ErrorIs(t, mt.UpdateSegmentsInfo(ctx, UpdateStatusOperator(3, commonpb.SegmentState_Dropped)), merr.ErrIoTooManyRequests)
+	failedWrites.Unset()
 	assert.Equal(t, expected, mt.Segments.GetSegment(3).GetManifestPath())
 	assert.Equal(t, commonpb.SegmentState_Flushed, mt.Segments.GetSegment(3).GetState())
 	assert.True(t, proto.Equal(original, raw))
 	assert.Same(t, raw, stored)
 
 	// A successful normal segment update, not startup, persists the resolved path.
-	catalog.EXPECT().AlterSegments(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, segments []*datapb.SegmentInfo, increments ...metastore.BinlogsIncrement) error {
+	catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentType)).RunAndReturn(func(_ context.Context, actions ...metastore.UpdateAction) error {
+		segments := catalogmocks.SegmentsOf(actions)
 		require.Len(t, segments, 1)
-		assert.Empty(t, increments)
 		assert.Equal(t, expected, segments[0].GetManifestPath())
 		assert.Equal(t, commonpb.SegmentState_Dropped, segments[0].GetState())
 		stored = proto.Clone(segments[0]).(*datapb.SegmentInfo)
@@ -227,7 +228,7 @@ func TestReloadLocalManifestPathsReadOnlyAndLazyPersistence(t *testing.T) {
 	assert.Equal(t, expected, stored.GetManifestPath())
 	require.NoError(t, LoadAndNormalize(ctx, mt, []int64{1}))
 	assert.Equal(t, expected, mt.Segments.GetSegment(3).GetManifestPath())
-	catalog.AssertNumberOfCalls(t, "AlterSegments", 2)
+	catalog.AssertNumberOfCalls(t, "Update", 2)
 	legacyContents, err := os.ReadFile(legacyFile)
 	require.NoError(t, err)
 	assert.Equal(t, "legacy-segment-data", string(legacyContents))
@@ -252,9 +253,9 @@ func TestReloadLocalManifestPathsRejectInvalid(t *testing.T) {
 				ManifestPath: tc.manifest,
 			}
 			original := proto.Clone(raw)
-			catalog := catalogmocks.NewDataCoordCatalog(t)
-			catalog.EXPECT().ListSegments(mock.Anything, int64(1)).Return([]*datapb.SegmentInfo{raw}, nil).Once()
-			catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil).Maybe()
+			catalog := catalogmocks.NewGenericCatalog(t)
+			catalogmocks.ExpectListSegments(catalog, int64(1), []*datapb.SegmentInfo{raw}, nil)
+			catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(catalogmocks.ChannelCheckpointsResult(nil), nil).Maybe()
 			mt := NewLocalManifestTestMeta(t, catalog, storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir())))
 			require.ErrorIs(t, LoadAndNormalize(context.Background(), mt, []int64{1}), merr.ErrDataIntegrity)
 			assert.Nil(t, mt.Segments.GetSegment(3), "invalid metadata must never enter the segment cache")
@@ -284,9 +285,9 @@ func TestReloadLocalManifestPathsBypass(t *testing.T) {
 				ManifestPath: tc.manifest, Stats: &datapb.Statistics{},
 			}
 			original := proto.Clone(raw)
-			catalog := catalogmocks.NewDataCoordCatalog(t)
-			catalog.EXPECT().ListSegments(mock.Anything, int64(1)).Return([]*datapb.SegmentInfo{raw}, nil).Once()
-			catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil).Once()
+			catalog := catalogmocks.NewGenericCatalog(t)
+			catalogmocks.ExpectListSegments(catalog, int64(1), []*datapb.SegmentInfo{raw}, nil)
+			catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(catalogmocks.ChannelCheckpointsResult(nil), nil).Once()
 			var cm storage.ChunkManager = storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
 			if tc.remote {
 				cm = mocks.NewChunkManager(t)

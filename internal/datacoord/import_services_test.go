@@ -724,7 +724,7 @@ func (s *ImportServicesSuite) TestCreateImportJobFromAck() {
 	paramtable.Init()
 	type ackAllocator struct{ allocator.Allocator }
 	type ackHandler struct{ meta.Handler }
-	type ackCatalog struct{ metastore.DataCoordCatalog }
+	type ackCatalog struct{ metastore.GenericCatalog }
 
 	for _, tc := range []struct {
 		name    string
@@ -816,7 +816,8 @@ func (s *ImportServicesSuite) TestCreateImportJobFromAck() {
 			}).Build()
 			defer get.UnPatch()
 			var saved *datapb.ImportJob
-			save := mockey.Mock((*ackCatalog).SaveImportJob).To(func(_ *ackCatalog, _ context.Context, job *datapb.ImportJob) error {
+			save := mockey.Mock((*ackCatalog).Update).To(func(_ *ackCatalog, _ context.Context, actions ...metastore.UpdateAction) error {
+				job := actions[0].Entry.(*datapb.ImportJob)
 				if saveErr == nil {
 					saved = job
 				}

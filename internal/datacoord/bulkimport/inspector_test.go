@@ -44,7 +44,7 @@ type ImportInspectorSuite struct {
 
 	collectionID int64
 
-	catalog    *mocks.DataCoordCatalog
+	catalog    *mocks.GenericCatalog
 	alloc      *allocator.MockAllocator
 	meta       *meta.Meta
 	importMeta ImportMeta
@@ -56,24 +56,24 @@ func (s *ImportInspectorSuite) SetupTest() {
 
 	s.collectionID = 1
 
-	s.catalog = mocks.NewDataCoordCatalog(s.T())
-	s.catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
-	s.catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
-	s.catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-	s.catalog.EXPECT().ListImportJobs(mock.Anything).Return(nil, nil)
-	s.catalog.EXPECT().ListPreImportTasks(mock.Anything).Return(nil, nil)
-	s.catalog.EXPECT().ListPreImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-	s.catalog.EXPECT().ListImportTasks(mock.Anything).Return(nil, nil)
-	s.catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil)
-	s.catalog.EXPECT().ListIndexes(mock.Anything).Return(nil, nil).Maybe()
-	s.catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
-	s.catalog.EXPECT().ListCompactionTask(mock.Anything).Return(nil, nil).Maybe()
-	s.catalog.EXPECT().ListCompactionTargets(mock.Anything).Return(nil, nil).Maybe()
-	s.catalog.EXPECT().ListPartitionStatsInfos(mock.Anything).Return(nil, nil).Maybe()
-	s.catalog.EXPECT().ListStatsTasks(mock.Anything).Return(nil, nil).Maybe()
-	s.catalog.EXPECT().ListSnapshots(mock.Anything).Return(nil, nil).Maybe()
-	s.catalog.EXPECT().ListExternalCollectionRefreshJobs(mock.Anything).Return(nil, nil).Maybe()
-	s.catalog.EXPECT().ListExternalCollectionRefreshTasks(mock.Anything).Return(nil, nil).Maybe()
+	s.catalog = mocks.NewGenericCatalog(s.T())
+	s.catalog.EXPECT().List(mock.Anything, mocks.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	s.catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	s.catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.ImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	s.catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(mocks.ChannelCheckpointsResult(nil), nil)
+	s.catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.CompactionTargetType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.PartitionStatsInfoType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.StatsTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.SnapshotType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.RefreshJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.RefreshTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 
 	s.alloc = allocator.NewMockAllocator(s.T())
 	brk := broker.NewMockBroker(s.T())
@@ -90,8 +90,8 @@ func (s *ImportInspectorSuite) SetupTest() {
 }
 
 func (s *ImportInspectorSuite) TestProcessPreImport() {
-	s.catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil)
-	s.catalog.EXPECT().SavePreImportTask(mock.Anything, mock.Anything).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.PreImportTaskType)).Return(nil)
 
 	taskProto := &datapb.PreImportTask{
 		JobID:        0,
@@ -139,8 +139,8 @@ func (s *ImportInspectorSuite) TestProcessPreImport() {
 }
 
 func (s *ImportInspectorSuite) TestProcessImport() {
-	s.catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil)
-	s.catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil)
 
 	taskProto := &datapb.ImportTaskV2{
 		JobID:        0,
@@ -209,8 +209,8 @@ func (s *ImportInspectorSuite) TestProcessImport() {
 }
 
 func (s *ImportInspectorSuite) TestProcessFailed() {
-	s.catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil)
-	s.catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil)
 
 	taskProto := &datapb.ImportTaskV2{
 		JobID:            0,
@@ -242,7 +242,7 @@ func (s *ImportInspectorSuite) TestProcessFailed() {
 	err = s.importMeta.AddJob(context.TODO(), job)
 	s.NoError(err)
 
-	s.catalog.EXPECT().AddSegment(mock.Anything, mock.Anything).Return(nil)
+	mocks.ExpectSegmentWrites(s.catalog, nil)
 	for _, id := range task.(*Task).GetSegmentIDs() {
 		segment := &meta.SegmentInfo{
 			SegmentInfo: &datapb.SegmentInfo{ID: id, State: commonpb.SegmentState_Importing, IsImporting: true},
@@ -255,7 +255,7 @@ func (s *ImportInspectorSuite) TestProcessFailed() {
 		s.NotNil(segment)
 	}
 
-	s.catalog.EXPECT().AlterSegments(mock.Anything, mock.Anything).Return(nil)
+	mocks.ExpectSegmentWrites(s.catalog, nil)
 	s.inspector.inspect()
 	for _, id := range task.(*Task).GetSegmentIDs() {
 		segment := s.meta.GetSegment(context.TODO(), id)
@@ -268,10 +268,10 @@ func (s *ImportInspectorSuite) TestProcessFailed() {
 
 func (s *ImportInspectorSuite) TestReloadFromMeta() {
 	// Test case 1: No jobs and tasks
-	s.catalog.EXPECT().ListImportJobs(mock.Anything).Return(nil, nil)
-	s.catalog.EXPECT().ListPreImportTasks(mock.Anything).Return(nil, nil)
-	s.catalog.EXPECT().ListPreImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-	s.catalog.EXPECT().ListImportTasks(mock.Anything).Return(nil, nil)
+	s.catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	s.catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	s.catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.ImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
 	s.inspector.Reload()
 
 	// Test case 2: Jobs with in-progress tasks
@@ -285,7 +285,7 @@ func (s *ImportInspectorSuite) TestReloadFromMeta() {
 		ImportJob: jobProto,
 		Tr:        timerecord.NewTimeRecorder("import job"),
 	}
-	s.catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil)
 	err := s.importMeta.AddJob(context.TODO(), job)
 	s.NoError(err)
 
@@ -300,7 +300,7 @@ func (s *ImportInspectorSuite) TestReloadFromMeta() {
 		CollectionID: s.collectionID,
 		State:        datapb.ImportTaskStateV2_InProgress,
 	})
-	s.catalog.EXPECT().SavePreImportTask(mock.Anything, mock.Anything).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.PreImportTaskType)).Return(nil)
 	err = s.importMeta.AddTask(context.TODO(), inprogressPreImportTask)
 	s.NoError(err)
 
@@ -315,7 +315,7 @@ func (s *ImportInspectorSuite) TestReloadFromMeta() {
 		CollectionID: s.collectionID,
 		State:        datapb.ImportTaskStateV2_InProgress,
 	})
-	s.catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil)
 	err = s.importMeta.AddTask(context.TODO(), inprogressImportTask)
 	s.NoError(err)
 
@@ -330,7 +330,7 @@ func (s *ImportInspectorSuite) TestReloadFromMeta() {
 		CollectionID: s.collectionID,
 		State:        datapb.ImportTaskStateV2_Pending,
 	})
-	s.catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil)
 	_ = s.importMeta.AddTask(context.TODO(), pendingImportTask)
 
 	// Mock scheduler expectations
@@ -354,12 +354,12 @@ func (s *ImportInspectorSuite) TestIgnoreOrphanTasks() {
 		return task
 	}
 
-	s.catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil).Times(3)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil).Times(3)
 	s.NoError(s.importMeta.AddTask(context.TODO(), newTask(1, datapb.ImportTaskStateV2_InProgress)))
 	s.NoError(s.importMeta.AddTask(context.TODO(), newTask(2, datapb.ImportTaskStateV2_Pending)))
 	s.NoError(s.importMeta.AddTask(context.TODO(), newTask(3, datapb.ImportTaskStateV2_Failed, 10)))
 
-	s.catalog.EXPECT().AddSegment(mock.Anything, mock.Anything).Return(nil)
+	mocks.ExpectSegmentWrites(s.catalog, nil)
 	s.NoError(s.meta.AddSegment(context.TODO(), &meta.SegmentInfo{
 		SegmentInfo: &datapb.SegmentInfo{
 			ID:          10,
@@ -385,7 +385,7 @@ func (s *ImportInspectorSuite) TestReloadEnqueuesInProgressTasks() {
 			},
 			Tr: timerecord.NewTimeRecorder("import job"),
 		}
-		s.catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil)
+		s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil)
 		s.NoError(s.importMeta.AddJob(context.TODO(), job))
 	}
 
@@ -400,7 +400,7 @@ func (s *ImportInspectorSuite) TestReloadEnqueuesInProgressTasks() {
 			CollectionID: s.collectionID,
 			State:        datapb.ImportTaskStateV2_InProgress,
 		})
-		s.catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil)
+		s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil)
 		s.NoError(s.importMeta.AddTask(context.TODO(), task))
 	}
 	addTask(2, 4)
