@@ -10,6 +10,28 @@
 
 namespace milvus {
 
+bool
+IsValidJsonPointer(std::string_view pointer) {
+    if (pointer.empty()) {
+        return true;
+    }
+    if (pointer.front() != '/' ||
+        pointer.find('\0') != std::string_view::npos) {
+        return false;
+    }
+    for (size_t i = 0; i < pointer.size(); ++i) {
+        if (pointer[i] != '~') {
+            continue;
+        }
+        if (i + 1 >= pointer.size() ||
+            (pointer[i + 1] != '0' && pointer[i + 1] != '1')) {
+            return false;
+        }
+        ++i;
+    }
+    return true;
+}
+
 // Parse a JSON Pointer into unescaped path segments
 std::vector<std::string>
 parse_json_pointer(const std::string& pointer) {

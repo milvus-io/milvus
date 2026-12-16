@@ -338,3 +338,34 @@ func TestQueryRejectsDuplicateExportingChainNames(t *testing.T) {
 		require.NoError(t, task.prepareQueryFunctionChains())
 	}
 }
+
+func TestQueryChainForwardsJSONGrepInputs(t *testing.T) {
+	paramtable.Init()
+	for _, input := range []string{"payload", `payload["message"]`, "$meta", `$meta["log"]["message"]`, `payload["a/b"]["~events"][0]["msg"]`} {
+		t.Run(input, func(t *testing.T) {
+			task := queryStageTestTask()
+			task.schema = mustNewSchemaInfo(&schemapb.CollectionSchema{EnableDynamicField: true, Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+				{FieldID: 102, Name: "payload", DataType: schemapb.DataType_JSON},
+				{FieldID: 105, Name: "$meta", DataType: schemapb.DataType_JSON, IsDynamic: true},
+			}})
+			pb := task.request.FunctionChains[0]
+			pb.Ops[0].Inputs[0] = input
+			before := proto.Clone(task.request)
+			require.NoError(t, task.createPlan(context.Background()))
+			require.True(t, proto.Equal(before, task.request))
+			require.Len(t, task.plan.GetQuerynodeFunctionChains(), 1)
+			forwarded := task.plan.GetQuerynodeFunctionChains()[0]
+			require.True(t, proto.Equal(pb, forwarded))
+			pb.Ops[0].Inputs[0] = "changed"
+			require.Equal(t, input, forwarded.Ops[0].Inputs[0])
+			require.NotContains(t, task.plan.GetOutputFieldIds(), int64(102))
+			require.NotContains(t, task.plan.GetOutputFieldIds(), int64(105))
+			data, err := proto.Marshal(task.plan)
+			require.NoError(t, err)
+			got := &planpb.PlanNode{}
+			require.NoError(t, proto.Unmarshal(data, got))
+			require.True(t, proto.Equal(task.plan, got))
+		})
+	}
+}

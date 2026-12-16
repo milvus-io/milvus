@@ -155,9 +155,10 @@ type SearchRuntimeInfo struct {
 // Query chain preparation; no native resource is stored here.
 type QueryScanBuildContext struct {
 	// QueryLimit is the worker Query limit (including offset); -1 means unlimited.
-	QueryLimit int64
-	Segment    native.Segment
-	FieldID    int64
+	QueryLimit  int64
+	Segment     native.Segment
+	FieldID     int64
+	JSONPointer string
 }
 
 // FunctionBuildContext contains runtime-only context used while constructing a

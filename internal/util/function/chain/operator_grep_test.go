@@ -563,3 +563,27 @@ func TestGrepJSONSelection(t *testing.T) {
 	defer expected.Release()
 	require.True(t, array.Equal(expected, selected.Chunk(0)))
 }
+
+func TestGrepInputBindingSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		input   string
+		pointer string
+	}{
+		{"$meta", ""},
+		{`$meta["log"]["message"]`, "/log/message"},
+		{"payload", ""},
+		{`payload["message"]`, "/message"},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			repr := grepTestRepr(t)
+			repr.Inputs[0] = tc.input
+			build := grepTestBinding(nil).Build
+			build.QueryScan.JSONPointer = tc.pointer
+			op, err := NewGrepOpFromReprWithContext(repr, build)
+			require.NoError(t, err)
+			build.QueryScan.JSONPointer = "/changed"
+			req := op.(*GrepOp).request
+			require.Equal(t, tc.pointer, req.JSONPointer)
+		})
+	}
+}
