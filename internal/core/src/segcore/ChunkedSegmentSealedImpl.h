@@ -1392,11 +1392,11 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         int64_t count,
         google::protobuf::RepeatedPtrField<std::string>* dst) const;
 
-    std::unique_ptr<DataArray>
-    fill_with_empty(FieldId field_id,
+    static std::unique_ptr<DataArray>
+    fill_with_empty(const FieldMeta& field_meta,
                     int64_t count,
                     int64_t valid_count = 0,
-                    const void* valid_data = nullptr) const;
+                    const void* valid_data = nullptr);
 
     std::unique_ptr<DataArray>
     get_raw_data(milvus::OpContext* op_ctx,
