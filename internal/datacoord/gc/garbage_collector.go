@@ -2030,51 +2030,6 @@ func (gc *GarbageCollector) buildDroppedSegmentFilePlan(cloned *meta.SegmentInfo
 	return droppedSegmentFilePlan{exactFiles: logs}, nil
 }
 
-func (gc *GarbageCollector) RemoveDroppedSegmentFiles(ctx context.Context, cloned *meta.SegmentInfo, indexFiles map[string]struct{}) error {
-	log := mlog.With(mlog.Int64("segmentID", cloned.GetID()))
-	plan, err := gc.buildDroppedSegmentFilePlan(cloned, indexFiles)
-	if err != nil {
-		log.Warn(ctx, "GC segment failed to plan file deletion", mlog.Err(err))
-		return err
-	}
-
-	// The manifest naming the index files lives inside the V3 segment
-	// directory: index files go first, so a partial deletion failure leaves
-	// the manifest for the next cycle to re-derive the survivors from
-	// (re-deleting removed keys is a no-op - removeObjectFiles swallows
-	// NotFound), and the directory goes last.
-	if plan.prefix != "" {
-		log.Info(ctx, "GC V3 segment start, removing basePath...",
-			mlog.String("basePath", plan.prefix),
-			mlog.Int("indexFiles", len(indexFiles)))
-		if err := gc.RemoveObjectFiles(ctx, plan.exactFiles); err != nil {
-			log.Warn(ctx, "GC V3 segment remove index files failed", mlog.Err(err))
-			return err
-		}
-		if err := gc.Option.Cli.RemoveWithPrefix(ctx, plan.prefix); err != nil && !copysegment.IsAbsentLocalPrefix(gc.Option.Cli, plan.prefix, err) {
-			log.Warn(ctx, "GC V3 segment remove basePath failed",
-				mlog.String("basePath", plan.prefix),
-				mlog.Err(err))
-			return err
-		}
-		log.Info(ctx, "GC V3 segment files done")
-		return nil
-	}
-
-	log.Info(ctx, "GC segment start...", mlog.Int("insert_logs", len(cloned.GetBinlogs())),
-		mlog.Int("delta_logs", len(cloned.GetDeltalogs())),
-		mlog.Int("stats_logs", len(cloned.GetStatslogs())),
-		mlog.Int("bm25_logs", len(cloned.GetBm25Statslogs())),
-		mlog.Int("text_logs", len(cloned.GetTextStatsLogs())),
-		mlog.Int("json_key_logs", len(cloned.GetJsonKeyStats())),
-		mlog.Int("index_files", len(indexFiles)))
-	if err := gc.RemoveObjectFiles(ctx, plan.exactFiles); err != nil {
-		log.Warn(ctx, "GC segment remove logs failed", mlog.Err(err))
-		return err
-	}
-	return nil
-}
-
 func (gc *GarbageCollector) RecycleChannelCPMeta(ctx context.Context, signal <-chan gcCmd) {
 	channelCPs, err := gc.Meta.Catalog.ListChannelCheckpoint(ctx)
 	if err != nil {
