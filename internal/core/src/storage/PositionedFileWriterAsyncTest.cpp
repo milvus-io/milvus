@@ -793,6 +793,29 @@ TEST_F(PositionedFileWriterAsyncTest,
         ErrorCode::FileWriteFailed);
 }
 
+TEST_F(PositionedFileWriterAsyncTest, ECanceledRequiresCancelledToken) {
+    PositionedFileWriter writer(Path(), 1, io::Priority::LOW, Mode::BUFFERED);
+    const char byte = 'x';
+    for (bool request_cancel : {false, true}) {
+        folly::CancellationSource cancel;
+        PositionedFileWriterTestAccessor::SetWriteHook(
+            writer,
+            [&](int, const void*, size_t, size_t) -> folly::coro::Task<int> {
+                if (request_cancel) {
+                    cancel.requestCancellation();
+                }
+                co_return -ECANCELED;
+            });
+        ExpectCode(
+            [&] {
+                blockingWait(
+                    writer.WriteAtAsync(0, &byte, 1, cancel.getToken()));
+            },
+            request_cancel ? ErrorCode::FollyCancel
+                           : ErrorCode::FileWriteFailed);
+    }
+}
+
 TEST_F(PositionedFileWriterAsyncTest, BackendSelectionIsPinnedPerWriter) {
     AsyncFileIO::SetBackend(AsyncFileIO::Backend::Pool);
     PositionedFileWriter pool(Path("pool"), 1);
