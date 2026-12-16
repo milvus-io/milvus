@@ -1588,6 +1588,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                const IdArray& id_array,
                milvus::OpContext* op_ctx = nullptr) const override;
 
+    friend struct LoadExecutionContext;
     class StagedStateCommitter;
 
     void
@@ -2367,6 +2368,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                   LoadDiff& load_diff,
                   const SealedFieldLayoutPtr& schema_snapshot,
                   StagedStateCommitter& committer,
+                  const LoadActions& actions,
                   milvus::monitor::SegmentLoadTiming* timing = nullptr);
 
     void
@@ -2381,6 +2383,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                   SegmentLoadInfo& segment_load_info,
                   LoadDiff& load_diff,
                   const SealedFieldLayoutPtr& schema_snapshot,
+                  const LoadActions& actions,
                   milvus::monitor::SegmentLoadTiming* timing = nullptr);
 
     using FieldWarmups = std::unordered_map<FieldId, std::string>;

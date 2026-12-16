@@ -51,6 +51,7 @@
 #include "NamedType/named_type_impl.hpp"
 #include "Types.h"
 #include "Utils.h"
+#include "segcore/load_action/LoadExecutionContext.h"
 #include "arrow/array.h"
 #include "arrow/result.h"
 #include "arrow/table.h"
@@ -9884,6 +9885,7 @@ ChunkedSegmentSealedImpl::StageLoadDiff(
     LoadDiff& diff,
     const SealedFieldLayoutPtr& schema_snapshot,
     StagedStateCommitter& committer,
+    const LoadActions& actions,
     milvus::monitor::SegmentLoadTiming* timing) {
     milvus::tracer::TraceContext trace_ctx;
 
@@ -10056,6 +10058,15 @@ ChunkedSegmentSealedImpl::StageLoadDiff(
     milvus::monitor::SegmentLoadTiming::SwitchTo(
         timing, milvus::monitor::SegmentLoadPhase::JsonStats);
     CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::ApplyLoadDiff()");
+    // Migrated batches run here in registration order. Expand this range
+    // as adjacent phases move out of StageLoadDiff.
+    LoadExecutionContext ctx{*this, op_ctx, segment_load_info, diff,
+                             schema_snapshot, committer, trace_ctx};
+    for (const auto* action : actions) {
+        milvus::monitor::SegmentLoadTiming::SwitchTo(timing, action->TimingPhase());
+        CheckCancellation(op_ctx, id_, "ExecuteLoadAction");
+        action->Execute(ctx);
+    }
     if (!diff.json_stats_to_load.empty()) {
         LoadBatchJsonKeyIndexes(op_ctx,
                                 diff.json_stats_to_load,
@@ -10295,7 +10306,8 @@ ChunkedSegmentSealedImpl::ReopenSchemaLocked(milvus::OpContext* op_ctx,
     PrepareLoadActions(new_local, diff, sch, existing);
     StagedStateCommitter committer(
         *this, next_runtime.get(), staged.get(), diff.pk_index_warmup);
-    StageLoadDiff(op_ctx, new_local, diff, sch, committer);
+    const auto actions = SelectLoadActions(new_local, diff);
+    StageLoadDiff(op_ctx, new_local, diff, sch, committer, actions);
     FinalizeLoadDiff(op_ctx, new_local, diff, sch, committer);
     new_local.CompactRuntimeInfoForManifest();
     auto published = std::make_shared<const SegmentLoadInfo>(new_local);
@@ -10395,7 +10407,8 @@ ChunkedSegmentSealedImpl::Reopen(
     PrepareLoadActions(new_local, diff, target_schema, existing);
     StagedStateCommitter committer(
         *this, next_runtime.get(), staged.get(), diff.pk_index_warmup);
-    StageLoadDiff(op_ctx, new_local, diff, target_schema, committer);
+    const auto actions = SelectLoadActions(new_local, diff);
+    StageLoadDiff(op_ctx, new_local, diff, target_schema, committer, actions);
     FinalizeLoadDiff(op_ctx, new_local, diff, target_schema, committer);
     new_local.CompactRuntimeInfoForManifest();
     auto published = std::make_shared<const SegmentLoadInfo>(new_local);
@@ -10500,7 +10513,7 @@ ChunkedSegmentSealedImpl::ExecuteLoadPlan(milvus::OpContext* op_ctx,
         timing.End(true);
         return false;
     }
-    ApplyLoadDiff(op_ctx, plan.load_info, plan.diff, plan.fields, &timing);
+    ApplyLoadDiff(op_ctx, plan.load_info, plan.diff, plan.fields, plan.actions, &timing);
     return true;
 }
 
@@ -10510,6 +10523,7 @@ ChunkedSegmentSealedImpl::ApplyLoadDiff(
     SegmentLoadInfo& segment_load_info,
     LoadDiff& diff,
     const SealedFieldLayoutPtr& schema_snapshot,
+    const LoadActions& actions,
     milvus::monitor::SegmentLoadTiming* timing) {
     milvus::monitor::SegmentLoadTiming::SwitchTo(
         timing, milvus::monitor::SegmentLoadPhase::CloneState);
@@ -10527,7 +10541,7 @@ ChunkedSegmentSealedImpl::ApplyLoadDiff(
     StagedStateCommitter committer(
         *this, next_runtime.get(), staged.get(), diff.pk_index_warmup);
     StageLoadDiff(
-        op_ctx, segment_load_info, diff, schema_snapshot, committer, timing);
+        op_ctx, segment_load_info, diff, schema_snapshot, committer, actions, timing);
     milvus::monitor::SegmentLoadTiming::SwitchTo(
         timing, milvus::monitor::SegmentLoadPhase::Finalize);
     FinalizeLoadDiff(
@@ -11885,7 +11899,8 @@ ChunkedSegmentSealedImpl::Load(milvus::tracer::TraceContext& trace_ctx,
     LOG_DEBUG("Load segment {} with diff {}", id_, diff.ToString());
 
     PrepareLoadActions(mutable_copy, diff, fields, existing);
-    ApplyLoadDiff(op_ctx, mutable_copy, diff, fields, &timing);
+    const auto actions = SelectLoadActions(mutable_copy, diff);
+    ApplyLoadDiff(op_ctx, mutable_copy, diff, fields, actions, &timing);
 
     LOG_DEBUG("Successfully loaded segment {} with {} rows", id_, num_rows);
 }
