@@ -593,10 +593,12 @@ func TestPartialLoadFieldsJSONKeyStats(t *testing.T) {
 	}}
 	segments := []*datapb.SegmentInfo{{
 		ID: 1, NumOfRows: 100, StorageVersion: storage.StorageV3, ManifestPath: "files/manifest",
-		Stats:        &datapb.Statistics{LoadResource: &datapb.LoadResourceStatistics{}},
-		JsonKeyStats: map[int64]*datapb.JsonKeyStats{102: {MemorySize: 1000}},
+		Stats: &datapb.Statistics{LoadResource: &datapb.LoadResourceStatistics{}},
+		JsonKeyStats: map[int64]*datapb.JsonKeyStats{
+			102: {JsonKeyStatsDataFormat: common.JSONStatsDataFormatVersion, MemorySize: 1000},
+		},
 	}}
-	opts := EstimateOptions{JSONKeyStatsExpansionFactor: 1.5}
+	opts := EstimateOptions{EnabledJSONKeyStats: true, JSONKeyStatsExpansionFactor: 1.5}
 	ordinary, err := EstimateSegmentsLoadResourceForLoadConfig(t.Context(), schema, segments, nil, []int64{100, 101}, opts)
 	require.NoError(t, err)
 	require.Zero(t, ordinary.MemoryBytes)
