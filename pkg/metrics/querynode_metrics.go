@@ -630,14 +630,6 @@ var (
 			Help:      "the number of channel which executing stopping balance",
 		}, []string{nodeIDLabelName})
 
-	StoppingBalanceSegmentNum = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Namespace: milvusNamespace,
-			Subsystem: typeutil.QueryNodeRole,
-			Name:      "stopping_balance_segment_num",
-			Help:      "the number of segment which executing stopping balance",
-		}, []string{nodeIDLabelName})
-
 	QueryNodeLoadSegmentConcurrency = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: milvusNamespace,
@@ -1009,7 +1001,6 @@ func RegisterQueryNode(registry *prometheus.Registry) {
 	registry.MustRegister(QueryNodeWaitProcessingMsgCount)
 	registry.MustRegister(StoppingBalanceNodeNum)
 	registry.MustRegister(StoppingBalanceChannelNum)
-	registry.MustRegister(StoppingBalanceSegmentNum)
 	registry.MustRegister(QueryNodeLoadSegmentConcurrency)
 	registry.MustRegister(QueryNodeLoadIndexLatency)
 	registry.MustRegister(QueryNodeSegmentAccessTotal)

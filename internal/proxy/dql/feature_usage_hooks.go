@@ -559,6 +559,10 @@ func collectQueryAggregationFeatures(aggs []agg.AggregateBase, set *featureusage
 		return
 	}
 	for _, a := range aggs {
+		if _, ok := a.(*agg.PercentileAggregate); ok {
+			set.Set(featureusage.FeatureQueryAggPercentile)
+			continue
+		}
 		if _, op, _ := agg.MatchAggregationExpression(a.OriginalName()); op != "" {
 			if f, ok := featureusage.QueryAggregationFeature(op); ok {
 				set.Set(f)

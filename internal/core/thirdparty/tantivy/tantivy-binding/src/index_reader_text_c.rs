@@ -4,26 +4,28 @@ use libc::{c_char, c_void};
 
 use crate::{
     analyzer::create_analyzer, array::RustResult, cstr_to_str, index_reader::IndexReaderWrapper,
-    log::init_log,
+    log::init_log, util::input_text,
 };
 
 #[no_mangle]
 pub extern "C" fn tantivy_match_query(
     ptr: *mut c_void,
     query: *const c_char,
+    query_len: usize,
     min_should_match: usize,
     bitset: *mut c_void,
 ) -> RustResult {
     let real = ptr as *mut IndexReaderWrapper;
-    let query = cstr_to_str!(query);
-    if min_should_match > 1 {
-        unsafe {
-            (*real)
-                .match_query_with_minimum(query, min_should_match, bitset)
-                .into()
-        }
-    } else {
-        unsafe { (*real).match_query(query, bitset).into() }
+    unsafe {
+        input_text(query, query_len)
+            .and_then(|query| {
+                if min_should_match > 1 {
+                    (*real).match_query_with_minimum(query, min_should_match, bitset)
+                } else {
+                    (*real).match_query(query, bitset)
+                }
+            })
+            .into()
     }
 }
 
@@ -31,26 +33,30 @@ pub extern "C" fn tantivy_match_query(
 pub extern "C" fn tantivy_phrase_match_query(
     ptr: *mut c_void,
     query: *const c_char,
+    query_len: usize,
     slop: u32,
     bitset: *mut c_void,
 ) -> RustResult {
     let real = ptr as *mut IndexReaderWrapper;
-    let query = cstr_to_str!(query);
-    unsafe { (*real).phrase_match_query(query, slop, bitset).into() }
+    unsafe {
+        input_text(query, query_len)
+            .and_then(|query| (*real).phrase_match_query(query, slop, bitset))
+            .into()
+    }
 }
 
 #[no_mangle]
 pub extern "C" fn tantivy_fuzzy_match_query(
     ptr: *mut c_void,
     query: *const c_char,
+    query_len: usize,
     max_edit_distance: u32,
     bitset: *mut c_void,
 ) -> RustResult {
     let real = ptr as *mut IndexReaderWrapper;
-    let query = cstr_to_str!(query);
     unsafe {
-        (*real)
-            .fuzzy_match_query(query, max_edit_distance, bitset)
+        input_text(query, query_len)
+            .and_then(|query| (*real).fuzzy_match_query(query, max_edit_distance, bitset))
             .into()
     }
 }

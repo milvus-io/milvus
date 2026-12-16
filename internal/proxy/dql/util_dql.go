@@ -203,6 +203,34 @@ func translateOutputFields(outputFields []string, schema *schemaInfo, removePkFi
 			}
 			useAllDyncamicFields = true
 		} else {
+			percentile, err := planparserv2.ParsePercentileExpression(outputFieldName)
+			if err != nil {
+				return nil, nil, nil, nil, false, err
+			}
+			if percentile != nil {
+				field, ok := allFieldNameMap[percentile.Field]
+				if !ok {
+					return nil, nil, nil, nil, false, merr.WrapErrParameterInvalidMsg("percentile field %s does not exist", percentile.Field)
+				}
+				direct := false
+				for _, schemaField := range schema.Fields {
+					if schemaField.GetFieldID() == field.GetFieldID() {
+						direct = true
+						break
+					}
+				}
+				if !direct {
+					return nil, nil, nil, nil, false, merr.WrapErrParameterInvalidMsg("percentile requires a direct schema field")
+				}
+				function, err := agg.NewPercentileAggregate(percentile.Name, field.GetFieldID(), outputFieldName, field.GetDataType(), percentile.Percentile)
+				if err != nil {
+					return nil, nil, nil, nil, false, err
+				}
+				function.Buckets = percentile.Buckets
+				aggregates = append(aggregates, function)
+				userOutputFieldsMap[outputFieldName] = true
+				continue
+			}
 			if isAgg, aggregateName, aggFieldName := agg.MatchAggregationExpression(outputFieldName); isAgg {
 				if userOutputFieldsMap[outputFieldName] {
 					// A repeated expression reuses the aggregates planned for its first occurrence.
@@ -346,6 +374,16 @@ func ValidateTextStorageV3Enabled(schema *schemapb.CollectionSchema) error {
 	return nil
 }
 
+// ValidateNoBlobField rejects requests on a collection with a BLOB field.
+// Storage and segcore cannot write or load BLOB yet (#53859), so writes,
+// loads, searches, queries and deletes fail here instead of further down.
+func ValidateNoBlobField(schema *schemapb.CollectionSchema) error {
+	if typeutil.HasBlobField(schema) {
+		return merr.WrapErrParameterInvalidMsg("collection %s has a BLOB field; BLOB is experimental and collections with it cannot be written, loaded, searched, queried or deleted from yet", schema.GetName())
+	}
+	return nil
+}
+
 func AssignPartitionKeys(ctx context.Context, metaCache Cache, dbName string, collName string, schema *schemapb.CollectionSchema, keys []*planpb.GenericValue) ([]string, error) {
 	partitionNames, err := metaCache.GetPartitionsIndex(ctx, dbName, collName)
 	if err != nil {
@@ -389,17 +427,6 @@ func parseGuaranteeTs(ts, tMax typeutil.Timestamp) typeutil.Timestamp {
 	return ts
 }
 
-func preferredNodeForChannel(preferredNodes map[string]int64, channel string) int64 {
-	if preferredNodes == nil {
-		return 0
-	}
-	preferredNodeID, ok := preferredNodes[channel]
-	if !ok {
-		return 0
-	}
-	return preferredNodeID
-}
-
 func reconstructStructFieldDataForQuery(results *milvuspb.QueryResults, schema *schemapb.CollectionSchema) {
 	fieldsData, outputFields := reconstructStructFieldData(
 		results.FieldsData,
@@ -408,22 +435,6 @@ func reconstructStructFieldDataForQuery(results *milvuspb.QueryResults, schema *
 	)
 	results.FieldsData = fieldsData
 	results.OutputFields = outputFields
-}
-
-func getMaxMvccTsFromChannels(channelsTs map[string]uint64, beginTs typeutil.Timestamp) typeutil.Timestamp {
-	maxTs := typeutil.Timestamp(0)
-	for _, ts := range channelsTs {
-		if ts > maxTs {
-			maxTs = ts
-		}
-	}
-
-	if maxTs == 0 {
-		mlog.Warn(context.TODO(), "no channel ts found, use beginTs instead")
-		return beginTs
-	}
-
-	return maxTs
 }
 
 func extractFieldsFromResults(results []*schemapb.FieldData, timezone string, fieldList []string) error {
@@ -680,17 +691,6 @@ func extractOriginalFieldName(transformedName string) (string, error) {
 	}
 
 	return fieldName, nil
-}
-
-func preferredNodeFromConcurrentMap(preferredNodes *typeutil.ConcurrentMap[string, int64], channel string) int64 {
-	if preferredNodes == nil {
-		return 0
-	}
-	preferredNodeID, ok := preferredNodes.Get(channel)
-	if !ok {
-		return 0
-	}
-	return preferredNodeID
 }
 
 func reconstructStructFieldDataForSearch(results *milvuspb.SearchResults, schema *schemapb.CollectionSchema) {

@@ -955,12 +955,6 @@ class SegmentExpr : public Expr {
         return data_scan_cursor_.get();
     }
 
-    static bool
-    UsesRawPrefetch(const ColumnInterface* column) {
-        return column == nullptr ||
-               column->GetLocalFormat() == ColumnInterface::LocalFormat::Raw;
-    }
-
     std::optional<uint64_t>
     PrefetchGroup() const {
         if (plan_options_.prefetch_group != 0 &&
@@ -1809,10 +1803,7 @@ class SegmentExpr : public Expr {
         FixedVector<bool> valid_buffer;
         const bool use_skip = CanSkipElements(skip_func);
 
-        if (!raw_prefetch_attempted_ &&
-            UsesRawPrefetch(CaptureDataScanResources().first.get())) {
-            EnsureRawDataPrefetched();
-        }
+        EnsureRawDataPrefetched();
 
         // A null row contributes no elements, matching StructElementOffsets.
         auto emit_rows =
@@ -3559,19 +3550,14 @@ class SegmentExpr : public Expr {
             prefetch.AccountRetainedPin();
         }
         if (exec_path_ == ExprExecPath::RawData) {
-            auto column = CaptureDataScanResources().first;
-            if (!UsesRawPrefetch(column.get())) {
-                // Non-raw formats own their cell selection and pinning.
-                // Legacy chunk prefetch would eagerly load the full column
-                // and defeat their cache policy.
-                return;
-            }
-            if (const auto* chunks =
-                    dynamic_cast<const ChunkStorage*>(column.get());
-                chunks && PrefetchGroup()) {
-                chunks->Prepare(ctx);
-                if (chunks->num_chunks() > 1) {
-                    return;
+            if (PrefetchGroup()) {
+                auto column = CaptureDataScanResources().first;
+                if (const auto* chunks =
+                        dynamic_cast<const ChunkStorage*>(column.get())) {
+                    chunks->Prepare(ctx);
+                    if (chunks->num_chunks() > 1) {
+                        return;
+                    }
                 }
             }
             if (ShouldPrefetchRawDataEagerly()) {

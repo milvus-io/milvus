@@ -301,6 +301,7 @@ func TestStopSupervisorBoundsBackgroundWait(t *testing.T) {
 }
 
 func TestSupervisorAndClientShareStartupConfig(t *testing.T) {
+	requirePyUDFRuntime(t)
 	isolateRuntimeConfig(t)
 	previous := processSupervisor
 	processSupervisor = &supervisor{}

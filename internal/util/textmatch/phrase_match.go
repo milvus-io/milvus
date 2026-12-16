@@ -32,7 +32,7 @@ func ComputePhraseMatchSlop(analyzerParams string, query string, data string) (i
 
 	var slop C.uint32_t
 
-	status := C.compute_phrase_match_slop_c(cParams, cQuery, cData, &slop)
+	status := C.compute_phrase_match_slop_with_len_c(cParams, cQuery, C.size_t(len(query)), cData, C.size_t(len(data)), &slop)
 	if err := handleCStatus(&status, "failed to compute phrase match slop"); err != nil {
 		return 0, err
 	}

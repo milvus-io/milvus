@@ -134,6 +134,9 @@ func (r *Runtime) Prepare(ctx context.Context, view walview.VChannelWALView) err
 		RuntimeContext:              view.RuntimeContext,
 		ResourceEventBarrier:        view.ResourceEventBarrier,
 	}
+	if view.CaptureQueryMetadata != nil {
+		r.view.CaptureQueryViewWithContext = view.CaptureQueryMetadata
+	}
 	r.minDataVersion = view.SegmentSnapshot.DataVersion
 	r.fields = make(map[fieldKey]*fieldResource)
 	return nil

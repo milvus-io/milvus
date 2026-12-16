@@ -113,7 +113,7 @@ Import → UpdateImport → (CommitImport | RollbackImport)
 
 DDL messages (CreateCollection, DropCollection, CreatePartition, DropPartition, TruncateCollection, ManualFlush, FlushAll) acquire exclusive locks. While held:
 - No DML (Insert/Delete) can append to locked VChannels.
-- Locally originated in-flight transactions on locked VChannels are failed. Local flushes drain the current replicated transaction before taking the exclusive lock and hold subsequent replication until their append completes.
+- Successfully appended exclusive operations abort in-flight transactions on locked VChannels, including replicated sessions. Local Flush holds replication admission through its durable abort boundary; CDC can then replay an incomplete source transaction from Begin. See [Local Flush Control](../wal/local-flush.md).
 
 DML (Insert/Delete) acquires **shared** locks — concurrent with each other, blocked by any exclusive lock.
 

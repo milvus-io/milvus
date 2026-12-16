@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
@@ -360,4 +361,62 @@ func TestPublishGroup_SchemaRegressionRejected(t *testing.T) {
 	i := newSegmentChangeInspector(ctx, m, meta.NewMockAllocator(t))
 	i.tryPublish(ctx, ready)
 	require.Equal(t, model.SegmentChangeStateStaged, m.GetSegmentChangeGroup(ctx, 10, 1).State)
+}
+
+func TestSegmentChangeHandoffMinimum(t *testing.T) {
+	for _, source := range []model.SegmentChangeSource{
+		model.SegmentChangeSourceSortCompaction, model.SegmentChangeSourceMixCompaction, model.SegmentChangeSourceClustering, model.SegmentChangeSourceForceMerge, model.SegmentChangeSourceStorageVersion,
+		model.SegmentChangeSourceImportJob, model.SegmentChangeSourceCopySegment, model.SegmentChangeSourceExternalRefresh, model.SegmentChangeSourceCDCReplicated, model.SegmentChangeSourceBumpSchema,
+	} {
+		t.Run(source.String(), func(t *testing.T) {
+			m, err := meta.NewMemoryMeta(t)
+			require.NoError(t, err)
+			dv := dataview.NewManager(m.Catalog.(dataview.Catalog), nil)
+			m.DataViewManager = dv
+			base, err := dv.OnCreateCollection(t.Context(), dataview.CreateCollectionDataViewEvent{CollectionID: 10, VChannels: []string{"ch-1"}})
+			require.NoError(t, err)
+			ready := seedPublishMeta(t, m, source)
+			require.NoError(t, m.PublishGroup(t.Context(), ready, meta.NewMockAllocator(t)))
+			ref, err := dv.Latest(t.Context(), 10)
+			require.NoError(t, err)
+			defer ref.Deref()
+			want := ref.Version()
+			require.False(t, proto.Equal(base, want))
+			if source.PreservesLogicalData() {
+				want = base
+			}
+			require.True(t, proto.Equal(want, ref.DataView().GetMinimumHandoffDataVersion()), "want %v, got %v", want, ref.DataView().GetMinimumHandoffDataVersion())
+		})
+	}
+}
+
+func TestSegmentChangeFailedPublicationKeepsHandoffMinimum(t *testing.T) {
+	ctx := t.Context()
+	m, err := meta.NewMemoryMeta(t)
+	require.NoError(t, err)
+	ready := seedPublishMeta(t, m, model.SegmentChangeSourceImportJob)
+	alloc := meta.NewMockAllocator(t)
+	manager := dataview.NewManager(m.Catalog.(dataview.Catalog), nil)
+	m.DataViewManager = manager
+	base, err := manager.OnCreateCollection(ctx, dataview.CreateCollectionDataViewEvent{CollectionID: 10, VChannels: []string{"ch-1"}})
+	require.NoError(t, err)
+	for name, mutate := range map[string]func(*model.SegmentChangeGroup){
+		"pending WAL fence":   func(g *model.SegmentChangeGroup) { g.AwaitCommitFence = true; g.CommitTS = 0 },
+		"missing member":      func(g *model.SegmentChangeGroup) { g.NewSegmentIDs = []int64{9000} },
+		"lost ownership":      func(g *model.SegmentChangeGroup) { g.GroupID++ },
+		"overlapping parents": func(g *model.SegmentChangeGroup) { g.SupersededSegmentIDs = g.NewSegmentIDs },
+		"changed parents":     func(g *model.SegmentChangeGroup) { g.SupersededSegmentIDs = nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			candidate := ready.Clone()
+			mutate(candidate)
+			require.Error(t, m.PublishGroup(ctx, candidate, alloc))
+			ref, err := manager.Latest(ctx, 10)
+			require.NoError(t, err)
+			defer ref.Deref()
+			require.True(t, proto.Equal(base, ref.Version()))
+			require.True(t, proto.Equal(base, ref.DataView().GetMinimumHandoffDataVersion()))
+		})
+	}
+	require.NoError(t, m.PublishGroup(ctx, ready, alloc), "failed publications must release the data lock for retry")
 }

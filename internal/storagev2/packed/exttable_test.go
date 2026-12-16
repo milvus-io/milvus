@@ -40,6 +40,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -406,33 +407,22 @@ func TestColumnsToAppend_DeduplicatesDuplicateRequestedMissingColumns(t *testing
 	assert.Equal(t, []string{"score", "id"}, columns)
 }
 
-func TestAppendSegmentManifestColumnsUsesCommitManifestUpdates(t *testing.T) {
-	ctx := context.Background()
-	config := &indexpb.StorageConfig{StorageType: "local"}
-	oldManifestPath := MarshalManifestPath("segment", 3)
-	fragments := []Fragment{{FilePath: "a.parquet", StartRow: 0, EndRow: 10, RowCount: 10}}
-
-	mockRead := mockey.Mock(readColumnGroupsFromManifest).Return(nil, nil).Build()
-	defer mockRead.UnPatch()
-
-	var gotBaseManifest string
-	var gotAddNewColumnGroups bool
-	mockCommit := mockey.Mock(CommitManifestUpdates).
-		To(func(baseManifest string, storageConfig *indexpb.StorageConfig, updates *ManifestUpdates) (string, error) {
-			gotBaseManifest = baseManifest
-			cgs, ok := updates.NewFiles.(*ColumnGroups)
-			require.True(t, ok)
-			require.NotNil(t, cgs.cColumnGroups)
-			gotAddNewColumnGroups = cgs.addNewColumnGroups
-			return MarshalManifestPath("segment", 4), nil
-		}).Build()
-	defer mockCommit.UnPatch()
-
-	got, err := AppendSegmentManifestColumns(ctx, oldManifestPath, "parquet", []string{"score"}, fragments, config)
+func TestAppendSegmentManifestColumnsPreservesExistingColumnGroup(t *testing.T) {
+	config := manifestTestStorageConfig(t)
+	base := filepath.Join(config.RootPath, "segment")
+	fragments := []Fragment{{FilePath: filepath.Join(config.RootPath, "a.parquet"), EndRow: 10, RowCount: 10}}
+	initial, err := CreateManifestForSegment(base, []string{"id"}, "parquet", fragments, config)
 	require.NoError(t, err)
-	assert.Equal(t, MarshalManifestPath("segment", 4), got)
-	assert.Equal(t, oldManifestPath, gotBaseManifest)
-	assert.True(t, gotAddNewColumnGroups)
+
+	next, err := AppendSegmentManifestColumns(t.Context(), initial, "parquet", []string{"score"}, fragments, config)
+	require.NoError(t, err)
+	require.Equal(t, MarshalManifestPath(base, 2), next)
+	groups, err := readColumnGroupsFromManifest(next, config)
+	require.NoError(t, err)
+	require.Len(t, groups, 2)
+	require.Equal(t, []string{"id"}, groups[0].Columns)
+	require.Equal(t, []string{"score"}, groups[1].Columns)
+	require.Equal(t, groups[0].Fragments, groups[1].Fragments)
 }
 
 func TestAppendSegmentManifestColumnsValidationPaths(t *testing.T) {
@@ -3135,6 +3125,8 @@ func TestMakePropertiesFromStorageConfig_LocalType(t *testing.T) {
 }
 
 func TestMakePropertiesFromStorageConfig_AllFields(t *testing.T) {
+	defer mockey.Mock(initcore.S3CRTQueueSizes).Return(uint32(250)).Build().UnPatch()
+
 	config := &indexpb.StorageConfig{
 		Address:           "localhost:9000",
 		BucketName:        "test-bucket",
@@ -3168,12 +3160,35 @@ func TestMakePropertiesFromStorageConfig_AllFields(t *testing.T) {
 		PropertyFSGCPCredentialJSON: `{"type":"service_account"}`,
 		PropertyFSUseSSL:            "true", PropertyFSUseIAM: "true", PropertyFSUseVirtualHost: "true",
 		PropertyFSRequestTimeoutMS: "5000", PropertyFSMaxConnections: "237",
+		"fs.s3.crt_queue_sizes": "250",
 		PropertyFSTLSMinVersion: "1.3", PropertyFSUseCRC32CChecksum: "true",
-		PropertyFSS3UseCRT:            "false",
+		PropertyFSS3UseCRT:            "",
 		PropertyFSUseCustomPartUpload: "true", PropertyFSLogLevel: "warn",
+		PropertyFSAzureForceFlatNamespace: "false",
 	} {
 		assert.Equal(t, want, loonPropertyString(props, key), key)
 	}
+
+	require.NoError(t, injectExternalSpecProperties(props, 42, "s3://bucket/data/", ""))
+	assert.Equal(t, "250", loonPropertyString(props, "extfs.42.s3.crt_queue_sizes"))
+}
+
+func TestMakePropertiesFromStorageConfig_AzureForceFlatNamespace(t *testing.T) {
+	params := paramtable.Get()
+	params.Save(params.MinioCfg.AzureForceFlatNamespace.Key, "true")
+	defer params.Reset(params.MinioCfg.AzureForceFlatNamespace.Key)
+
+	props, err := MakePropertiesFromStorageConfig(&indexpb.StorageConfig{
+		Address:       "core.windows.net",
+		AccessKeyID:   "account",
+		BucketName:    "container",
+		RootPath:      "files",
+		StorageType:   "remote",
+		CloudProvider: "azure",
+	}, nil)
+	require.NoError(t, err)
+	defer FreeProperties(props)
+	assert.Equal(t, "true", loonPropertyString(props, PropertyFSAzureForceFlatNamespace))
 }
 
 // An unset MaxConnections must leave the key absent, not emit "0".
@@ -3183,6 +3198,8 @@ func TestMakePropertiesFromStorageConfig_AllFields(t *testing.T) {
 // It also feeds ArrowFileSystemConfig's cache key, so a "0" producer and a
 // "100" producer would resolve to two different cached filesystems.
 func TestMakePropertiesFromStorageConfig_MaxConnectionsUnsetOmitsKey(t *testing.T) {
+	defer mockey.Mock(initcore.S3CRTQueueSizes).Return(uint32(0)).Build().UnPatch()
+
 	config := &indexpb.StorageConfig{
 		Address:          "localhost:9000",
 		BucketName:       "test-bucket",
@@ -3197,6 +3214,7 @@ func TestMakePropertiesFromStorageConfig_MaxConnectionsUnsetOmitsKey(t *testing.
 
 	assert.Empty(t, loonPropertyString(props, PropertyFSMaxConnections),
 		"unset MaxConnections must not be emitted as \"0\"")
+	assert.Empty(t, loonPropertyString(props, "fs.s3.crt_queue_sizes"))
 	// The neighboring integer field is still emitted, so this is a targeted
 	// guard rather than the whole block going missing.
 	assert.Equal(t, "5000", loonPropertyString(props, PropertyFSRequestTimeoutMS))

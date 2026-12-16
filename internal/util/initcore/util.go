@@ -34,6 +34,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/milvus-io/milvus/internal/util/pathutil"
@@ -173,7 +174,13 @@ func resolveArrowIOThreadPoolCapacity(params *paramtable.ComponentParam) (int, e
 var (
 	initStorageRuntimeOnce sync.Once
 	initStorageRuntimeErr  error
+	s3CRTQueueSizes        atomic.Uint32
 )
+
+// S3CRTQueueSizes returns the startup value for Go FFI filesystem properties.
+func S3CRTQueueSizes() uint32 {
+	return s3CRTQueueSizes.Load()
+}
 
 // InitStorageRuntime configures Arrow and Tokio before any component uses storage.
 // Standalone components share the runtime, including the first initialization error:
@@ -192,6 +199,23 @@ func InitStorageRuntime() error {
 		}
 		status := C.InitStorageRuntime(C.int(cpuThreads), C.int(ioThreads))
 		initStorageRuntimeErr = HandleCStatus(&status, "configure storage runtime failed")
+		if initStorageRuntimeErr != nil {
+			return
+		}
+		// Publish node-local settings once, including on coordinators that open
+		// manifests without initializing the QueryNode filesystem.
+		cfg := &paramtable.Get().MinioCfg
+		if size := cfg.CRTQueueSizes.GetAsUint32(); size > 0 {
+			status = C.InitS3CrtQueueSizes(C.uint32_t(size))
+			initStorageRuntimeErr = HandleCStatus(&status, "InitS3CrtQueueSizes failed")
+			if initStorageRuntimeErr != nil {
+				return
+			}
+			s3CRTQueueSizes.Store(size)
+		}
+		forceFlat := cfg.AzureForceFlatNamespace.GetAsBool()
+		status = C.InitAzureForceFlatNamespace(C.bool(forceFlat))
+		initStorageRuntimeErr = HandleCStatus(&status, "configure Azure flat namespace failed")
 		if initStorageRuntimeErr == nil {
 			mlog.Info(context.TODO(), "storage runtime configured",
 				mlog.Int("cpuThreads", cpuThreads), mlog.Int("ioThreads", ioThreads))

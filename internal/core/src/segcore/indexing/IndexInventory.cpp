@@ -149,6 +149,19 @@ IndexInventory::ResolveCapability(milvus::OpContext* op_ctx,
     return FieldIndexCapability(field_id, std::move(entries));
 }
 
+std::vector<IndexKey>
+IndexInventory::Keys(IndexKind kind) const {
+    std::vector<IndexKey> keys;
+    for (const auto& [_, fields] : entries_) {
+        for (const auto& [key, entry] : fields) {
+            if (entry->registration().kind == kind) {
+                keys.push_back(entry->registration().key);
+            }
+        }
+    }
+    return keys;
+}
+
 std::vector<IndexRegistration>
 IndexInventory::Entries() const {
     size_t count = 0;

@@ -474,6 +474,8 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
                 pin_cell_ids.push_back(cell_id);
             }
         }
+        // All offsets have been resolved into cell_indices / cell_offsets.
+        offsets_.data = nullptr;
         return pin_cell_ids;
     }
 
@@ -1100,11 +1102,11 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
 
 }  // namespace detail
 
-template <typename T>
-ColumnInterface::Getter<T>
-ChunkStorage::MakeGetter(OpContext* ctx, GetterPinPolicy policy) const {
-    constexpr bool borrowed =
-        std::is_same_v<T, Json> || std::is_same_v<T, std::string_view>;
+template <typename Factory>
+void
+ChunkStorage::DispatchGetter(OpContext* ctx,
+                             AnyGetter getter,
+                             Factory&& make) const {
     auto locate = [this, ctx, first = int64_t{0}, end = int64_t{-1}](
                       int64_t row) mutable {
         if (end < 0) {
@@ -1117,7 +1119,24 @@ ChunkStorage::MakeGetter(OpContext* ctx, GetterPinPolicy policy) const {
                    row);
         return GetChunkIDByOffset(row);
     };
-    if (GetLocalFormat() == LocalFormat::Vortex) {
+    std::visit(
+        [&](auto* typed) {
+            using T = typename std::remove_pointer_t<decltype(typed)>::Value;
+            constexpr auto target = TargetTypeOf<T>();
+            const auto type = GetDefaultScanDataType();
+            AssertInfo(type && CanReadAsTargetType(*type, target),
+                       "unsupported getter target {}",
+                       static_cast<int>(target));
+            *typed = make.template operator()<T>(locate);
+        },
+        getter);
+}
+
+void
+ChunkStorage::InitGetter(OpContext* ctx,
+                         GetterPinPolicy policy,
+                         AnyGetter getter) const {
+    DispatchGetter(ctx, getter, [this, ctx, policy]<typename T>(auto locate) {
         if (policy == GetterPinPolicy::Transient) {
             return Getter<T>(std::in_place_index<1>, [this, ctx](int64_t row) {
                 auto take =
@@ -1155,60 +1174,73 @@ ChunkStorage::MakeGetter(OpContext* ctx, GetterPinPolicy policy) const {
                           locate,
                           decode,
                           read,
-                          files = std::unordered_map<size_t, OwnedTakeData>{}](
+                          chunks = std::unordered_map<size_t, OwnedTakeData>{}](
                              int64_t row) mutable {
                              const auto [id, local] = locate(row);
-                             auto it = files.find(id);
-                             if (it == files.end()) {
+                             auto it = chunks.find(id);
+                             if (it == chunks.end()) {
                                  const auto start = GetNumRowsUntilChunk(id);
-                                 auto file = decode(start, chunk_row_nums(id));
-                                 it = files.emplace(id, std::move(file)).first;
+                                 auto data = decode(start, chunk_row_nums(id));
+                                 it = chunks.emplace(id, std::move(data)).first;
                              }
                              return read(it->second, local);
                          });
-    }
+    });
+}
 
-    using ReadChunk = std::conditional_t<borrowed, const StringChunk, Chunk>;
-    const auto pin_chunk = [this, ctx](size_t id) {
-        auto pin = GetChunk(ctx, id);
-        if constexpr (borrowed) {
-            // Keep the checked pointer and its original pin in one cache entry.
-            return std::move(pin).transform<ReadChunk*>([](const Chunk* chunk) {
-                const auto* strings = dynamic_cast<const StringChunk*>(chunk);
-                AssertInfo(strings, "getter expected a string chunk");
-                return strings;
-            });
-        } else {
-            return pin;
-        }
-    };
-    const auto read = [](const ReadChunk* chunk, size_t i) -> std::optional<T> {
-        AssertInfo(chunk && i < static_cast<size_t>(chunk->RowNums()),
-                   "getter row outside pinned data");
-        if (!chunk->isValid(i)) {
-            return std::nullopt;
-        }
-        if constexpr (borrowed) {
-            return T((*chunk)[i]);
-        } else {
-            T value;
-            std::memcpy(&value, chunk->ValueAt(i), sizeof(value));
-            return value;
-        }
-    };
-    if (policy == GetterPinPolicy::Transient) {
-        if constexpr (borrowed) {
-            return Getter<T>(
-                std::in_place_index<1>,
-                [locate, pin_chunk, read](int64_t row) mutable {
-                    const auto [id, local] = locate(row);
-                    auto pin = pin_chunk(id);
-                    return OwnGetterValue<T>(read(pin.get(), local));
-                });
-        } else {
-            return Getter<T>(
-                std::in_place_index<1>,
-                [this, ctx, locate](int64_t row) mutable -> std::optional<T> {
+void
+RawColumnBase::InitGetter(OpContext* ctx,
+                          GetterPinPolicy policy,
+                          AnyGetter getter) const {
+    DispatchGetter(ctx, getter, [this, ctx, policy]<typename T>(auto locate) {
+        constexpr bool borrowed =
+            std::is_same_v<T, Json> || std::is_same_v<T, std::string_view>;
+        using ReadChunk =
+            std::conditional_t<borrowed, const StringChunk, Chunk>;
+        const auto pin_chunk = [this, ctx](size_t id) {
+            auto pin = GetChunk(ctx, id);
+            if constexpr (borrowed) {
+                // Keep the checked pointer and its original pin in one cache entry.
+                return std::move(pin).transform<ReadChunk*>(
+                    [](const Chunk* chunk) {
+                        const auto* strings =
+                            dynamic_cast<const StringChunk*>(chunk);
+                        AssertInfo(strings, "getter expected a string chunk");
+                        return strings;
+                    });
+            } else {
+                return pin;
+            }
+        };
+        const auto read = [](const ReadChunk* chunk,
+                             size_t i) -> std::optional<T> {
+            AssertInfo(chunk && i < static_cast<size_t>(chunk->RowNums()),
+                       "getter row outside pinned data");
+            if (!chunk->isValid(i)) {
+                return std::nullopt;
+            }
+            if constexpr (borrowed) {
+                return T((*chunk)[i]);
+            } else {
+                T value;
+                std::memcpy(&value, chunk->ValueAt(i), sizeof(value));
+                return value;
+            }
+        };
+        if (policy == GetterPinPolicy::Transient ||
+            (policy == GetterPinPolicy::Auto && !borrowed)) {
+            if constexpr (borrowed) {
+                return Getter<T>(
+                    std::in_place_index<1>,
+                    [locate, pin_chunk, read](int64_t row) mutable {
+                        const auto [id, local] = locate(row);
+                        auto pin = pin_chunk(id);
+                        return OwnGetterValue<T>(read(pin.get(), local));
+                    });
+            } else {
+                auto read_scalar =
+                    [this, ctx, locate](
+                        int64_t row) mutable -> std::optional<T> {
                     const auto [id, local] = locate(row);
                     auto pin = Span(ctx, id);
                     const milvus::Span<T> span(pin.get());
@@ -1218,40 +1250,30 @@ ChunkStorage::MakeGetter(OpContext* ctx, GetterPinPolicy policy) const {
                         return std::nullopt;
                     }
                     return span[local];
-                });
-        }
-    }
-    return Getter<T>(
-        std::in_place_index<0>,
-        [locate,
-         pin_chunk,
-         read,
-         pins = std::unordered_map<size_t, PinWrapper<ReadChunk*>>{}](
-            int64_t row) mutable {
-            const auto [id, local] = locate(row);
-            auto it = pins.find(id);
-            if (it == pins.end()) {
-                it = pins.emplace(id, pin_chunk(id)).first;
+                };
+                // A scalar copy can outlive its temporary pin even for Get().
+                return policy == GetterPinPolicy::Transient
+                           ? Getter<T>(std::in_place_index<1>,
+                                       std::move(read_scalar))
+                           : Getter<T>(std::in_place_index<0>,
+                                       std::move(read_scalar));
             }
-            return read(it->second.get(), local);
-        });
-}
-
-void
-ChunkStorage::InitGetter(OpContext* ctx,
-                         GetterPinPolicy policy,
-                         AnyGetter getter) const {
-    std::visit(
-        [&](auto* typed) {
-            using T = typename std::remove_pointer_t<decltype(typed)>::Value;
-            constexpr auto target = TargetTypeOf<T>();
-            const auto type = GetDefaultScanDataType();
-            AssertInfo(type && CanReadAsTargetType(*type, target),
-                       "unsupported getter target {}",
-                       static_cast<int>(target));
-            *typed = MakeGetter<T>(ctx, policy);
-        },
-        getter);
+        }
+        return Getter<T>(
+            std::in_place_index<0>,
+            [locate,
+             pin_chunk,
+             read,
+             pins = std::unordered_map<size_t, PinWrapper<ReadChunk*>>{}](
+                int64_t row) mutable {
+                const auto [id, local] = locate(row);
+                auto it = pins.find(id);
+                if (it == pins.end()) {
+                    it = pins.emplace(id, pin_chunk(id)).first;
+                }
+                return read(it->second.get(), local);
+            });
+    });
 }
 
 RawColumnBase::TakeResultPtr

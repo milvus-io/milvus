@@ -19,7 +19,6 @@ import (
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/mocks"
-	"github.com/milvus-io/milvus/internal/proxy/channelmgr"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/util/function/embedding"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -376,35 +375,6 @@ func TestInsertTask_CheckAligned(t *testing.T) {
 }
 
 func TestInsertTask(t *testing.T) {
-	t.Run("test GetChannels", func(t *testing.T) {
-		collectionID := UniqueID(0)
-		collectionName := "col-0"
-		channels := []pChan{"mock-chan-0", "mock-chan-1"}
-		cache := NewMockCache(t)
-		cache.On(
-			"GetCollectionID",
-			mock.Anything, // context.Context
-			mock.AnythingOfType("string"),
-			mock.AnythingOfType("string"),
-		).Return(collectionID, nil)
-		chMgr := channelmgr.NewMockChannelsMgr(t)
-		chMgr.EXPECT().GetChannels(mock.Anything).Return(channels, nil)
-		it := InsertTask{
-			baseTask: baseTask{MetaCache: cache},
-			ctx:      context.Background(),
-			insertMsg: &msgstream.InsertMsg{
-				InsertRequest: &msgpb.InsertRequest{
-					CollectionName: collectionName,
-				},
-			},
-			chMgr: chMgr,
-		}
-		err := it.SetChannels()
-		assert.NoError(t, err)
-		resChannels := it.GetChannels()
-		assert.ElementsMatch(t, channels, resChannels)
-		assert.ElementsMatch(t, channels, it.pChannels)
-	})
 }
 
 func TestMaxInsertSize(t *testing.T) {

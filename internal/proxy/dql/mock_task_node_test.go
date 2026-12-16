@@ -24,18 +24,18 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/proxy/channelmgr"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
-	"github.com/milvus-io/milvus/internal/proxy/shardclient"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/internal/views/queryclient"
 )
 
-type namespaceRequeryMockNode struct{}
+type namespaceRequeryMockNode struct{ client queryclient.Client }
+
+func (n *namespaceRequeryMockNode) ViewQueryClient() queryclient.Client { return n.client }
 
 func (n *namespaceRequeryMockNode) GetMetaCache() metacache.Cache        { return newTestCache() }
 func (n *namespaceRequeryMockNode) MixCoord() types.MixCoordClient       { return nil }
-func (n *namespaceRequeryMockNode) LBPolicy() shardclient.LBPolicy       { return nil }
-func (n *namespaceRequeryMockNode) ShardMgr() shardclient.ShardClientMgr { return nil }
 func (n *namespaceRequeryMockNode) ChMgr() channelmgr.ChannelsMgr        { return nil }
 func (n *namespaceRequeryMockNode) TsoAllocator() taskmodel.TsoAllocator { return &mockTsoAllocator{} }
 

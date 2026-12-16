@@ -3899,6 +3899,31 @@ TEST(InjectExtfsInheritedFields, MaxConnectionsAbsentWhenUnset) {
     EXPECT_EQ(props.count("extfs.42.max_connections"), 0u);
 }
 
+// minio.azure.forceFlatNamespace reaches external sources too, in both variant
+// shapes: a string from the Go FFI path and a bool from MakeStorageProperties.
+TEST(InjectExtfsInheritedFields, AzureForceFlatNamespaceMirrored) {
+    {
+        milvus_storage::api::Properties props;
+        props[PROPERTY_FS_AZURE_FORCE_FLAT_NAMESPACE] = std::string("true");
+
+        ::InjectExternalSpecProperties(props, 42, "s3://my-bucket/key", "");
+
+        EXPECT_EQ(std::get<std::string>(
+                      props.at("extfs.42.azure_force_flat_namespace")),
+                  "true");
+    }
+    {
+        milvus_storage::api::Properties props;
+        props[PROPERTY_FS_AZURE_FORCE_FLAT_NAMESPACE] = true;
+
+        ::InjectExternalSpecProperties(props, 7, "s3://my-bucket/key", "");
+
+        EXPECT_EQ(std::get<std::string>(
+                      props.at("extfs.7.azure_force_flat_namespace")),
+                  "true");
+    }
+}
+
 // Present-but-zero must be treated as unset, in both variant shapes. A
 // producer that leaves MaxConnections at 0 -- a pre-upgrade DataCoord, or
 // common.storageType=local while the external data lives on S3 -- would
@@ -4835,6 +4860,7 @@ TEST(InjectExtfsAllowlist, BrokerIamPolicyAndLegacyAliases) {
             for (uint32_t mode : {0u, 1u, 2u}) {
                 milvus_storage::api::Properties props;
                 props["milvus.talon.external_mode"] = mode;
+                props[PROPERTY_FS_TLS_MIN_VERSION] = std::string("1.3");
                 props[PROPERTY_FS_TALON_MODE] = uint32_t{1};
                 props[PROPERTY_FS_TALON_COORDINATOR] =
                     std::string("talon:1234");
@@ -4867,7 +4893,8 @@ TEST(InjectExtfsAllowlist, BrokerIamPolicyAndLegacyAliases) {
                 EXPECT_EQ(config->use_iam, iam);
                 EXPECT_TRUE(config->IsAwsCredentialBrokerEnabled());
                 EXPECT_EQ(config->credential_endpoint, endpoint);
-                EXPECT_FALSE(config->s3_use_crt);
+                EXPECT_TRUE(config->s3_use_crt);
+                EXPECT_EQ(config->tls_min_version, "1.3");
                 EXPECT_EQ(static_cast<uint32_t>(config->talon_mode), mode);
                 EXPECT_EQ(config->talon_coordinator, "talon:1234");
                 spec["extfs"]["credential_endpoint"] = endpoint + "/other";
@@ -4920,8 +4947,7 @@ TEST(InjectExtfsAllowlist, NonBrokerRetainsTalonMode) {
         EXPECT_EQ(std::get<std::string>(props.at("extfs.42.talon.coordinator")),
                   "talon:1234");
         EXPECT_EQ(props.count("extfs.42.credential_endpoint"), 0u);
-        EXPECT_EQ(std::get<std::string>(props.at("extfs.42.s3.use_crt")),
-                  "false");
+        EXPECT_EQ(props.count("extfs.42.s3.use_crt"), 0u);
     }
 }
 

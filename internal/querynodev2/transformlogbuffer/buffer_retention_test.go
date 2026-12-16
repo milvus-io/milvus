@@ -51,7 +51,7 @@ func TestBufferRetentionAfterReplayPinRemoval(t *testing.T) {
 					require.NoError(t, err)
 				}
 			}
-			require.Eventually(t, func() bool { buf.mu.Lock(); defer buf.mu.Unlock(); return buf.retentionStart == 70 }, time.Second, time.Millisecond)
+			require.Eventually(t, func() bool { buf.mu.Lock(); defer buf.mu.Unlock(); return buf.retentionStart.Load() == 70 }, time.Second, time.Millisecond)
 			requireRetention(t, buf, 70, []uint64{80, 90, 120})
 			pending.Unregister()
 			requireRetention(t, buf, 80, []uint64{90, 120})
@@ -67,7 +67,7 @@ func requireRetention(t *testing.T, buf *vchannelBuffer, start uint64, ticks []u
 	t.Helper()
 	buf.mu.Lock()
 	defer buf.mu.Unlock()
-	require.Equal(t, start, buf.retentionStart)
+	require.Equal(t, start, buf.retentionStart.Load())
 	var retained []uint64
 	for _, entry := range buf.entries {
 		retained = append(retained, entry.GetTimeTick())

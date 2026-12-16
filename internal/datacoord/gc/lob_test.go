@@ -24,9 +24,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -407,4 +410,64 @@ func TestCollectUsedLOBFilesSnapshotProtection(t *testing.T) {
 		lobCtx.collectLOBFilesFromSegment(ctx, nil, segment, usedFiles)
 		assert.Equal(t, 0, len(usedFiles)) // should not collect anything
 	})
+}
+
+func TestCollectUsedLOBFilesRetainedViews(t *testing.T) {
+	ctx := t.Context()
+	m, err := meta.NewMemoryMeta(t)
+	require.NoError(t, err)
+	catalog := m.Catalog.(dataview.Catalog)
+	views := dataview.NewManager(catalog, nil)
+	m.DataViewManager = views
+	_, err = views.OnCreateCollection(ctx, dataview.CreateCollectionDataViewEvent{CollectionID: 1, VChannels: []string{"v0"}})
+	require.NoError(t, err)
+	beforeSeal, err := views.Latest(ctx, 1)
+	require.NoError(t, err)
+	seal, commit, abort, err := views.PrepareFlush(ctx, dataview.FlushDataViewEvent{
+		CollectionID: 1, Segments: []dataview.LoadableSegment{{VChannel: "v0", PartitionID: 1, SegmentID: 10}},
+	})
+	require.NoError(t, err)
+	defer abort()
+	require.NoError(t, catalog.SaveDataView(ctx, seal))
+	commit()
+	atSeal, err := views.Latest(ctx, 1)
+	require.NoError(t, err)
+	_, err = views.RecomputeNow(ctx, 1, func(context.Context, int64, *viewpb.DataViewOfCollection) ([]dataview.LoadableSegment, error) {
+		return []dataview.LoadableSegment{{VChannel: "v0", PartitionID: 1, SegmentID: 30}}, nil
+	})
+	require.NoError(t, err)
+
+	// Both dropped manifests have their own LOB. Only the source has a seal
+	// version. Its intermediate child depends on compaction-lineage protection.
+	const sourceLOB = "lobs/100/_data/source.vx"
+	const childLOB = "lobs/100/_data/child.vx"
+	for _, seg := range []*datapb.SegmentInfo{
+		{ID: 10, CollectionID: 1, ManifestPath: "source", State: commonpb.SegmentState_Dropped, SealedAtDataVersion: seal.GetDataVersion()},
+		{ID: 20, CollectionID: 1, ManifestPath: "child", State: commonpb.SegmentState_Dropped, CompactionFrom: []int64{10}},
+	} {
+		require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(seg)))
+	}
+	lob := newLOBGCContext(&GarbageCollector{Meta: m})
+	for manifest, file := range map[string]string{"source": sourceLOB, "child": childLOB} {
+		lob.cache.cache[manifest] = &lobManifestCacheEntry{cachedAt: time.Now(), lobFiles: []packed.LobFileInfo{{Path: file}}}
+	}
+	used, err := lob.collectUsedLOBFiles(ctx)
+	require.NoError(t, err)
+	require.Equal(t, typeutil.NewSet(sourceLOB, childLOB), used)
+
+	atSeal.Deref()
+	require.NoError(t, views.GarbageCollect(ctx, 1, 1))
+	used, err = lob.collectUsedLOBFiles(ctx)
+	require.NoError(t, err)
+	require.Equal(t, typeutil.NewSet(sourceLOB), used)
+	lob.cache.Invalidate("source")
+	used, err = lob.collectUsedLOBFiles(ctx)
+	require.Error(t, err, "an unreadable retained manifest must abort the sweep")
+	require.Nil(t, used)
+
+	beforeSeal.Deref()
+	require.NoError(t, views.GarbageCollect(ctx, 1, 1))
+	used, err = lob.collectUsedLOBFiles(ctx)
+	require.NoError(t, err)
+	require.Empty(t, used)
 }

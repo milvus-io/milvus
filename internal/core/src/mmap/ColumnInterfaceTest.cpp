@@ -764,13 +764,18 @@ TYPED_TEST(ColumnInterfaceTest, BuildValidRowIdsBuildsFullMapping) {
 
 TYPED_TEST(ColumnInterfaceTest, GetterPinPolicyPreservesScalarLifetime) {
     using Policy = ColumnInterface::GetterPinPolicy;
-    for (const auto policy : {Policy::Cache, Policy::Transient}) {
+    for (const auto policy : {Policy::Cache, Policy::Transient, Policy::Auto}) {
         auto fx = TypeParam::Create({{2, 2}, {}, false, DataType::INT32});
         const int64_t row = 3;
         {
             auto getter =
                 fx.column->template OpenGetter<int32_t>(nullptr, policy);
             EXPECT_TRUE(fx.fetched->Snapshot().empty());
+            if (policy == Policy::Transient) {
+                EXPECT_THROW(getter.Get(row), SegcoreError);
+            } else {
+                EXPECT_EQ(getter.Get(row), 3);
+            }
             EXPECT_EQ(getter.GetOwn(row), 3);
             if (fx.group) {
                 fx.group->ManualEvictCache();

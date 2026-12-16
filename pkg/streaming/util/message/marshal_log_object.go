@@ -32,7 +32,7 @@ func (m *messageImpl) MarshalLogObject(enc mlog.ObjectEncoder) error {
 	if broadcast := m.BroadcastHeader(); broadcast != nil {
 		enc.AddInt64("broadcastID", int64(broadcast.BroadcastID))
 		enc.AddString("broadcastVChannels", strings.Join(broadcast.VChannels, ","))
-		enc.AddBool("ackSyncUp", broadcast.AckSyncUp)
+		enc.AddString("ackMode", broadcast.AckMode.String())
 	}
 	if replicate := m.ReplicateHeader(); replicate != nil {
 		enc.AddString("rClusterID", replicate.ClusterID)

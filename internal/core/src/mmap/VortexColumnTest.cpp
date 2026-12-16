@@ -1457,6 +1457,15 @@ TEST(VortexColumnTest, MmapScanTakeReloadAndCleanup) {
 
         const std::vector<int64_t> offsets{15, 0, 15, 8};
         group->ManualEvictCache();
+        const ColumnInterface& logical = column;
+        logical.PrefetchFrom(nullptr, 0, nullptr);
+        EXPECT_FALSE(column.CellsLoaded(offsets.data(), 1));
+        auto getter = logical.OpenGetter<int32_t>(
+            nullptr, ColumnInterface::GetterPinPolicy::Auto);
+        EXPECT_EQ(getter.GetOwn(15), 150);
+        group->ManualEvictCache();
+        // Another row from the same file reuses the getter's decoded values.
+        EXPECT_EQ(getter.Get(0), 0);
         EXPECT_FALSE(column.CellsLoaded(offsets.data(), offsets.size()));
         auto take = column.Take(
             nullptr,

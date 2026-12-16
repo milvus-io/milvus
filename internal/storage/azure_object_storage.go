@@ -149,7 +149,7 @@ func (b *BlobReader) ReadAt(p []byte, off int64) (n int, err error) {
 		Offset: off,
 		Count:  int64(len(p)),
 	}
-	object, err := b.client.DownloadStream(context.Background(), &blob.DownloadStreamOptions{
+	object, err := b.client.DownloadStream(b.ctx, &blob.DownloadStreamOptions{
 		Range: httpRange,
 	})
 	if err != nil {
@@ -160,7 +160,7 @@ func (b *BlobReader) ReadAt(p []byte, off int64) (n int, err error) {
 }
 
 func (b *BlobReader) Seek(offset int64, whence int) (int64, error) {
-	props, err := b.client.GetProperties(context.Background(), &blob.GetPropertiesOptions{})
+	props, err := b.client.GetProperties(b.ctx, &blob.GetPropertiesOptions{})
 	if err != nil {
 		return 0, err
 	}

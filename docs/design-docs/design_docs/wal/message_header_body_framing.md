@@ -452,7 +452,8 @@ After moving `_h` into the body frame, the remaining `Properties` map contains:
   `ClusterID`, KMS `SafeKey`, and 256-byte client `_ik`), or ~3–4 KiB after
   Pulsar's 2× batch metadata encoding.
 - Optional `_bh` (`BroadcastHeader`) on broadcast messages: contains
-  `broadcast_id`, `vchannels`, `resource_keys`, `ack_sync_up`. Under normal
+  `broadcast_id`, `vchannels`, `resource_keys`, `ack_mode`, and the legacy
+  `ack_sync_up` flag. Under normal
   deployments (up to a few hundred shards/PChannels), `_bh` fits comfortably
   within the default 64 KiB `pulsar.messageReserveSize`.
 

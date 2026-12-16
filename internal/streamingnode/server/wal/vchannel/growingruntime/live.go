@@ -29,8 +29,7 @@ func (r *Runtime) ApplyLiveEvent(ctx context.Context, event walview.VChannelReso
 
 func (r *Runtime) applyEvent(ctx context.Context, event walview.VChannelResourceEvent) error {
 	if event.QueryBarrier != nil {
-		r.markGrowingTimeTick(event.QueryBarrier.TimeTick)
-		r.markTransformTimeTick(event.QueryBarrier.TimeTick)
+		r.markTimeTicks(event.QueryBarrier.TimeTick, event.QueryBarrier.TimeTick)
 		return nil
 	}
 	if event.Message != nil {
@@ -47,45 +46,28 @@ func (r *Runtime) applyMessage(ctx context.Context, msg message.ImmutableMessage
 		return nil
 	}
 	timeTick := msg.TimeTick()
-	applyGrowing := timeTick > r.appliedGrowingTimeTick.Load()
-	applyTransform := messageAdvancesTransformFrontier(msg) && timeTick > r.appliedTransformTimeTick.Load()
+	applyGrowing := timeTick > r.growingWatermark.Current()
+	applyTransform := messageAdvancesTransformFrontier(msg) && timeTick > r.transformWatermark.Current()
 	if err := r.dispatchMessage(ctx, msg, applyGrowing, applyTransform); err != nil {
 		return err
 	}
-	if applyGrowing {
-		r.markGrowingTimeTick(timeTick)
-	}
+	var transform uint64
 	if applyTransform {
-		r.markTransformTimeTick(timeTick)
+		transform = timeTick
 	}
+	r.markTimeTicks(timeTick, transform)
 	mlog.Debug(ctx, "applied live message to growing runtime",
 		mlog.FieldVChannel(msg.VChannel()),
 		mlog.String("messageType", msg.MessageType().String()),
 		mlog.Uint64("timeTick", timeTick),
 		mlog.Bool("applyGrowing", applyGrowing),
 		mlog.Bool("applyTransform", applyTransform),
-		mlog.Uint64("appliedGrowingTimeTick", r.appliedGrowingTimeTick.Load()),
-		mlog.Uint64("appliedTransformTimeTick", r.appliedTransformTimeTick.Load()),
+		mlog.Uint64("appliedGrowingTimeTick", r.growingWatermark.Current()),
+		mlog.Uint64("appliedTransformTimeTick", r.transformWatermark.Current()),
 	)
 	return nil
 }
 
 func messageAdvancesTransformFrontier(msg message.ImmutableMessage) bool {
 	return messageutil.ClassifyTransformLogMessage(msg) != messageutil.TransformLogKindNone
-}
-
-func advanceTimeTick(value interface {
-	Load() uint64
-	CompareAndSwap(old uint64, new uint64) bool
-}, next uint64,
-) bool {
-	for {
-		current := value.Load()
-		if next <= current {
-			return false
-		}
-		if value.CompareAndSwap(current, next) {
-			return true
-		}
-	}
 }
