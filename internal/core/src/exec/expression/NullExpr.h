@@ -74,6 +74,19 @@ class PhyNullExpr : public SegmentExpr {
         return false;
     }
 
+    bool
+    UsesRawDataForNoRawDataCheck() const override {
+        // Non-nullable columns evaluate IS NULL / IS NOT NULL via PreCheckNullable
+        // without raw data (e.g., indexed non-nullable fields or direct C++ plans;
+        // cgo CheckExternalFieldsInLoadedManifest still gates unindexed fields).
+        if (!expr_->column_.element_level_ &&
+            (IsOrdinaryVectorDataType(expr_->column_.data_type_) ||
+             !expr_->column_.nullable_)) {
+            return false;
+        }
+        return SegmentExpr::UsesRawDataForNoRawDataCheck();
+    }
+
     std::string
     ToString() const override {
         return fmt::format("{}", expr_->ToString());

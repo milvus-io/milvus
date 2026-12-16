@@ -781,9 +781,8 @@ PhyUnaryRangeFilterExpr::ExecArrayEqualForIndex(EvalCtx& context,
              row = candidate_rows.find_next(*row)) {
             offsets.push_back(*row);
         }
-        auto resources = CaptureDataScanResources();
-        const auto& column = resources.first;
-        AssertInfo(column != nullptr, "ARRAY equality requires a data column");
+        const auto column =
+            RequireDataColumn("ARRAY equality requires a data column");
         auto take = column->Take(
             op_ctx_,
             ColumnInterface::TakeOptions{ColumnInterface::OffsetView::From(

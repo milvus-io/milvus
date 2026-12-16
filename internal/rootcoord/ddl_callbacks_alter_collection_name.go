@@ -59,6 +59,9 @@ func (c *Core) broadcastAlterCollectionForRenameCollection(ctx context.Context, 
 	if err != nil {
 		return err
 	}
+	if err := typeutil.ValidateNoRawDataNotFrozen(coll.ToCollectionSchemaPB(), "rename collection"); err != nil {
+		return err
+	}
 
 	updateMask := &fieldmaskpb.FieldMask{
 		Paths: []string{},

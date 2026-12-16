@@ -270,6 +270,7 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 
 	// init paramtable change callback for core related config
 	SetupCoreConfigChangelCallback()
+	setSegcoreMaxOutputSize(paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64())
 	return InitPluginLoader()
 }
 

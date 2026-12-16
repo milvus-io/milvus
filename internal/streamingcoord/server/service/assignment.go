@@ -22,6 +22,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
 )
@@ -37,9 +38,10 @@ var (
 )
 
 // NewAssignmentService returns a new assignment service.
-func NewAssignmentService() streamingpb.StreamingCoordAssignmentServiceServer {
+func NewAssignmentService(hasNoRawDataCollections func(context.Context) (bool, error)) streamingpb.StreamingCoordAssignmentServiceServer {
 	assignmentService := &assignmentServiceImpl{
-		listenerTotal: metrics.StreamingCoordAssignmentListenerTotal.WithLabelValues(paramtable.GetStringNodeID()),
+		listenerTotal:           metrics.StreamingCoordAssignmentListenerTotal.WithLabelValues(paramtable.GetStringNodeID()),
+		hasNoRawDataCollections: hasNoRawDataCollections,
 	}
 	registry.RegisterAlterReplicateConfigV2AckCallback(assignmentService.alterReplicateConfiguration)
 	return assignmentService
@@ -53,7 +55,8 @@ type AssignmentService interface {
 type assignmentServiceImpl struct {
 	streamingpb.UnimplementedStreamingCoordAssignmentServiceServer
 
-	listenerTotal prometheus.Gauge
+	listenerTotal           prometheus.Gauge
+	hasNoRawDataCollections func(context.Context) (bool, error)
 }
 
 // AssignmentDiscover watches the state of all log nodes.
@@ -124,11 +127,35 @@ func (s *assignmentServiceImpl) UpdateReplicateConfiguration(ctx context.Context
 		}
 		return nil, err
 	}
+	conflict, err := s.hasNoRawDataTopologyConflict(ctx, config)
+	if err != nil {
+		if errors.Is(err, merr.ErrParameterInvalid) {
+			return nil, status.NewInvalidArgument("%s", err.Error())
+		}
+		var streamingErr *status.StreamingError
+		if errors.As(err, &streamingErr) {
+			return nil, err
+		}
+		return nil, status.NewInner("%s", err.Error())
+	}
+	if conflict {
+		return nil, status.NewInvalidArgument("replication topology is not supported with no-raw-data collections")
+	}
 	_, err = broadcaster.Broadcast(ctx, msg)
 	if err != nil {
 		return nil, err
 	}
 	return &streamingpb.UpdateReplicateConfigurationResponse{}, nil
+}
+
+func (s *assignmentServiceImpl) hasNoRawDataTopologyConflict(ctx context.Context, config *commonpb.ReplicateConfiguration) (bool, error) {
+	if len(config.GetCrossClusterTopology()) == 0 {
+		return false, nil
+	}
+	if s.hasNoRawDataCollections == nil {
+		return false, merr.WrapErrServiceNotReadyMsg("no-raw-data collection metadata check is unavailable")
+	}
+	return s.hasNoRawDataCollections(ctx)
 }
 
 // fillRedactedConnectionTokens replaces the redacted connection tokens of an
@@ -389,6 +416,13 @@ func (s *assignmentServiceImpl) alterReplicateConfiguration(ctx context.Context,
 		return nil
 	}
 
+	conflict, err := s.hasNoRawDataTopologyConflict(ctx, header.GetReplicateConfiguration())
+	if err != nil {
+		return err
+	}
+	if conflict {
+		return merr.WrapErrDataIntegrityMsg("cannot apply a replication topology with existing no-raw-data collections")
+	}
 	balancer, err := balance.GetWithContext(ctx)
 	if err != nil {
 		return err

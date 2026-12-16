@@ -45,7 +45,7 @@ func (m *Meta) LoadableProjection(ctx context.Context, collectionID int64, previ
 	valid := make(map[int64]*SegmentInfo, len(segments))
 	flushed, dropped := typeutil.NewUniqueSet(), typeutil.NewUniqueSet()
 	for _, segment := range segments {
-		if segment.GetLevel() == datapb.SegmentLevel_L0 || segment.GetIsImporting() || segment.GetIsFake() ||
+		if IsFrozenRefreshCandidate(segment) || segment.GetLevel() == datapb.SegmentLevel_L0 || segment.GetIsImporting() || segment.GetIsFake() ||
 			(len(segment.GetBinlogs()) == 0 && segment.GetManifestPath() == "") {
 			continue
 		}

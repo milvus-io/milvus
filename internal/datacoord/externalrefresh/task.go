@@ -39,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // refreshExternalCollectionTask wraps ExternalCollectionRefreshTask for scheduling.
@@ -237,10 +238,14 @@ func applyExternalCollectionSegmentUpdateWithGroupAtFence(ctx context.Context, m
 }
 
 func applyExternalCollectionSegmentUpdateWithBaseAtFence(ctx context.Context, mt *meta.Meta, collectionID, jobID int64, baselineSegmentIDs, keptSegmentIDs []int64, updatedSegments []*datapb.SegmentInfo, baseManifests map[int64]string, starts map[string]uint64, logFields ...mlog.Field) error {
+	return applyExternalRefreshSegments(ctx, mt, collectionID, jobID, baselineSegmentIDs, keptSegmentIDs, updatedSegments, baseManifests, starts, false, logFields...)
+}
+
+func applyExternalRefreshSegments(ctx context.Context, mt *meta.Meta, collectionID, jobID int64, baselineSegmentIDs, keptSegmentIDs []int64, updatedSegments []*datapb.SegmentInfo, baseManifests map[int64]string, starts map[string]uint64, prepareFrozen bool, logFields ...mlog.Field) error {
 	if mt == nil {
 		return merr.WrapErrServiceInternalMsg("meta is nil, cannot update segments")
 	}
-	if g := mt.ProducerChangeGroup(model.SegmentChangeSourceExternalRefresh, jobID, ""); jobID != 0 && g != nil {
+	if g := mt.ProducerChangeGroup(model.SegmentChangeSourceExternalRefresh, jobID, ""); !prepareFrozen && jobID != 0 && g != nil {
 		if g.State == model.SegmentChangeStateCommitted {
 			mt.RecomputeDataView(ctx, collectionID)
 			return nil
@@ -307,6 +312,9 @@ func applyExternalCollectionSegmentUpdateWithBaseAtFence(ctx context.Context, mt
 
 	for segmentID, incoming := range upsertSegmentMap {
 		if _, isPatch := baselineSegmentMap[segmentID]; isPatch {
+			if prepareFrozen {
+				return merr.WrapErrServiceInternalMsg("frozen refresh cannot patch baseline segment %d in place", segmentID)
+			}
 			continue
 		}
 		if err := validateExternalRefreshNewSegment(incoming); err != nil {
@@ -359,6 +367,10 @@ func applyExternalCollectionSegmentUpdateWithBaseAtFence(ctx context.Context, mt
 	if !collInfo.IsCreated() {
 		return merr.WrapErrCollectionNotFound(collectionID)
 	}
+	// Frozen refresh publication is driven by the job phase, never a SegmentChangeGroup.
+	if typeutil.IsExternalCollectionNoRawDataFrozen(collInfo.Schema) {
+		staging = false
+	}
 	// External collections are single-shard, single-partition (enforced at creation).
 	// Assert exactly-one here to catch any invariant violation from data corruption or legacy data.
 	if len(collInfo.VChannelNames) != 1 {
@@ -388,6 +400,9 @@ func applyExternalCollectionSegmentUpdateWithBaseAtFence(ctx context.Context, mt
 		normalized.TransformStartAfterTimetick = transformStart
 		normalizedUpdatedSegments = append(normalizedUpdatedSegments, normalized)
 		normalizedUpsertSegmentMap[normalized.GetID()] = normalized
+	}
+	if prepareFrozen {
+		return prepareFrozenRefreshSegments(ctx, mt, collectionID, jobID, keptSegmentMap, segmentsToDrop, normalizedUpdatedSegments)
 	}
 	upsertSegmentMap = normalizedUpsertSegmentMap
 	// A same-ID patch changes a visible segment's manifest. The current group
@@ -592,6 +607,125 @@ func applyExternalCollectionSegmentUpdateWithBaseAtFence(ctx context.Context, mt
 	return nil
 }
 
+// A failed catalog batch can have installed any subset of these keys without
+// publishing them in SegmentMeta. Only the checker that attempted the write
+// needs this information: after restart SegmentMeta is loaded from the catalog.
+type frozenPrepareWriteError struct {
+	error
+	baseline   []int64
+	candidates []*datapb.SegmentInfo
+}
+
+func (e *frozenPrepareWriteError) Unwrap() error { return e.error }
+
+func prepareFrozenRefreshSegments(ctx context.Context, mt *meta.Meta, collectionID, jobID int64, kept map[int64]bool, superseded []int64, candidates []*datapb.SegmentInfo) error {
+	if jobID == 0 {
+		return merr.WrapErrDataIntegrityMsg("cannot prepare a frozen refresh with zero job ID")
+	}
+	_, writeAttempted, err := mt.PersistSegmentUpdates(ctx, func(pack *meta.UpdateSegmentPack) bool {
+		fail := func(id int64, reason string) bool {
+			return pack.Fail(merr.WrapErrServiceInternalMsg("frozen refresh %d segment %d: %s", jobID, id, reason))
+		}
+		for id := range kept {
+			seg := pack.Peek(id)
+			if seg == nil || seg.GetCollectionID() != collectionID || seg.GetState() == commonpb.SegmentState_Dropped ||
+				seg.GetIsInvisible() || seg.GetPendingFrozenRefreshJobId() != 0 {
+				return fail(id, "invalid kept baseline segment")
+			}
+		}
+		for _, id := range superseded {
+			seg := pack.Peek(id)
+			if seg == nil || seg.GetCollectionID() != collectionID || !meta.IsFlushed(seg) || seg.GetIsInvisible() {
+				return fail(id, "invalid superseded baseline segment")
+			}
+			if meta.IsFrozenRefreshSupersededForJob(seg, jobID) {
+				continue
+			}
+			if seg.GetPendingFrozenRefreshJobId() != 0 {
+				return fail(id, "baseline belongs to another refresh")
+			}
+			pack.Get(id).PendingFrozenRefreshJobId = jobID
+		}
+		for _, incoming := range candidates {
+			id := incoming.GetID()
+			if existing := pack.Peek(id); existing != nil {
+				if meta.IsFrozenRefreshCandidateForJob(existing, jobID) && meta.IsFlushed(existing) && externalRefreshNewSegmentAlreadyApplied(existing, incoming) {
+					continue
+				}
+				return fail(id, "candidate collides with existing metadata")
+			}
+			// The shared normalizer cloned the worker result. These fields
+			// belong exclusively to the coordinator.
+			incoming.IsInvisible = true
+			incoming.PendingFrozenRefreshJobId = jobID
+			pack.Segments[id] = meta.NewSegmentInfo(incoming)
+			pack.Increments[id] = metastore.BinlogsIncrement{Segment: incoming}
+		}
+		return true
+	})
+	if err != nil && writeAttempted {
+		keys := make([]*datapb.SegmentInfo, 0, len(candidates))
+		for _, seg := range candidates {
+			keys = append(keys, &datapb.SegmentInfo{ID: seg.GetID(), CollectionID: collectionID, PartitionID: seg.GetPartitionID()})
+		}
+		return &frozenPrepareWriteError{error: err, baseline: superseded, candidates: keys}
+	}
+	return err
+}
+
+func commitFrozenRefreshSegments(ctx context.Context, mt *meta.Meta, collectionID, jobID int64) error {
+	return settleFrozenRefreshSegments(ctx, mt, collectionID, jobID, true, nil)
+}
+
+func abortFrozenRefreshSegments(ctx context.Context, mt *meta.Meta, collectionID, jobID int64, fallbackBaselineIDs []int64, fallbackNewSegments []*datapb.SegmentInfo) error {
+	for _, seg := range fallbackNewSegments {
+		if mt.Catalog != nil && mt.GetSegment(ctx, seg.GetID()) == nil {
+			if err := mt.Catalog.DropSegment(ctx, seg); err != nil {
+				return err
+			}
+		}
+	}
+	return settleFrozenRefreshSegments(ctx, mt, collectionID, jobID, false, fallbackBaselineIDs)
+}
+
+func settleFrozenRefreshSegments(ctx context.Context, mt *meta.Meta, collectionID, jobID int64, commit bool, fallback []int64) error {
+	if jobID == 0 {
+		return merr.WrapErrDataIntegrityMsg("cannot settle a frozen refresh with zero job ID")
+	}
+	marked := mt.SelectSegments(ctx, meta.WithCollection(collectionID), meta.SegmentFilterFunc(func(s *meta.SegmentInfo) bool { return s.GetPendingFrozenRefreshJobId() == jobID }))
+	if len(marked) == 0 && len(fallback) == 0 {
+		return nil
+	}
+	_, err := mt.UpdateSegmentsInfoWithoutNotify(ctx, func(pack *meta.UpdateSegmentPack) bool {
+		for _, snapshot := range marked {
+			id := snapshot.GetID()
+			seg := pack.Peek(id)
+			if seg == nil || seg.GetPendingFrozenRefreshJobId() != jobID {
+				continue
+			}
+			seg = pack.Get(id)
+			seg.PendingFrozenRefreshJobId = 0
+			if seg.GetState() == commonpb.SegmentState_Dropped {
+				continue
+			}
+			switch {
+			case commit && seg.GetIsInvisible():
+				seg.IsInvisible = false
+			case commit || seg.GetIsInvisible():
+				meta.UpdateSegState(seg, commonpb.SegmentState_Dropped)
+			}
+		}
+		for _, id := range fallback {
+			seg := pack.Peek(id)
+			if seg != nil && seg.GetCollectionID() == collectionID && meta.IsFlushed(seg) && !seg.GetIsInvisible() && seg.GetPendingFrozenRefreshJobId() == 0 {
+				pack.Get(id) // Re-persist the untagged in-memory baseline over a partial KV write.
+			}
+		}
+		return true
+	})
+	return err
+}
+
 func validateExternalRefreshUpdatedSegment(incoming *datapb.SegmentInfo, collectionID int64) error {
 	if incoming.GetCollectionID() != 0 && incoming.GetCollectionID() != collectionID {
 		return merr.WrapErrServiceInternalMsg("collection mismatch for segment %d: got %d, want %d",
@@ -616,6 +750,7 @@ func normalizeExternalRefreshUpdatedSegment(
 	// Registration references external files. Fake binlogs and matching row
 	// counts do not prove the values of the registered field IDs.
 	meta.ClearFieldLogicalSizes(normalized)
+	normalized.PendingFrozenRefreshJobId = 0
 	normalized.LastExternalRefreshJobId = 0
 	normalized.CollectionID = collectionID
 	normalized.State = commonpb.SegmentState_Flushed

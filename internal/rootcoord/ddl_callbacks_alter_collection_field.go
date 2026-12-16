@@ -119,6 +119,9 @@ func validateStructFieldAlterKeys(schema *schemapb.CollectionSchema, req *milvus
 // from ToCollectionSchemaPB, so coll and any view sharing its fields stay
 // unchanged. It returns errIgnoredAlterCollection when nothing changes.
 func buildAlterCollectionFieldSchema(coll *model.Collection, req *milvuspb.AlterCollectionFieldRequest) (*schemapb.CollectionSchema, error) {
+	if err := common.ValidateNoRawDataFieldMutation(coll.Properties, req.GetFieldName()); err != nil {
+		return nil, err
+	}
 	oldFieldProperties, err := GetFieldProperties(coll, req.GetFieldName())
 	if err != nil {
 		return nil, err
@@ -189,6 +192,9 @@ func buildAlterCollectionFieldSchema(coll *model.Collection, req *milvuspb.Alter
 		}
 	}
 	if err := validateSchemaEvolution(coll, schema); err != nil {
+		return nil, err
+	}
+	if err := typeutil.ValidateNoRawDataCollectionSchema(schema); err != nil {
 		return nil, err
 	}
 	if targetField != nil {

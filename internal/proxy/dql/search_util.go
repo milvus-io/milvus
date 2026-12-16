@@ -278,6 +278,9 @@ func parseOrderByFields(searchParamsPair []*commonpb.KeyValuePair, schema *schem
 		if err != nil {
 			return nil, err
 		}
+		if typeutil.IsSourceLocationField(schema, fieldSchemaMap[fieldName]) {
+			return nil, merr.WrapErrParameterInvalidMsg("cannot order by the output-only field %s", fieldName)
+		}
 
 		orderByFields = append(orderByFields, OrderByField{
 			FieldName:       fieldName,
@@ -770,6 +773,11 @@ func parseSearchInfo(searchParamsPair []*commonpb.KeyValuePair, schema *schemapb
 	var isRangeSearch bool
 	var isIterativeFilter bool
 	if isAdvanced {
+		// Hybrid execution uses grouping from rank params. Validate a nested
+		// grouping request even though it would not reach the execution plan.
+		if typeutil.IsExternalCollectionNoRawDataMode(schema) && len(searchGroupByFieldNames(searchParamsPair)) > 0 {
+			return nil, merr.WrapErrParameterInvalidMsg("group by is not supported in no-raw-data mode")
+		}
 		groupByFieldId, groupByFieldIds, groupSize, strictGroupSize = rankParams.GetGroupByFieldId(), rankParams.GetGroupByFieldIds(), rankParams.GetGroupSize(), rankParams.GetStrictGroupSize()
 		maxGroupSize = rankParams.GetSubSearchGroupSize()
 		jsonPath, jsonType, strictCast = rankParams.GetJSONPath(), rankParams.GetJSONType(), rankParams.GetStrictCast()
@@ -1188,10 +1196,7 @@ func parseGroupByField(groupByFieldName string, schema *schemapb.CollectionSchem
 	return groupByFieldId, jsonPath, nil
 }
 
-func parseGroupByInfo(searchParamsPair []*commonpb.KeyValuePair, schema *schemapb.CollectionSchema) (*groupByInfo, error) {
-	ret := &groupByInfo{}
-
-	// 1. parse group-by field name(s).
+func searchGroupByFieldNames(searchParamsPair []*commonpb.KeyValuePair) []string {
 	// `group_by_field` (singular, legacy SDK) wins over `group_by_fields` (plural, new SDK).
 	// When both are set the plural list is silently ignored to preserve old-client behavior.
 	var groupByFieldNames []string
@@ -1208,6 +1213,15 @@ func parseGroupByInfo(searchParamsPair []*commonpb.KeyValuePair, schema *schemap
 				}
 			}
 		}
+	}
+	return groupByFieldNames
+}
+
+func parseGroupByInfo(searchParamsPair []*commonpb.KeyValuePair, schema *schemapb.CollectionSchema) (*groupByInfo, error) {
+	ret := &groupByInfo{}
+	groupByFieldNames := searchGroupByFieldNames(searchParamsPair)
+	if len(groupByFieldNames) > 0 && typeutil.IsExternalCollectionNoRawDataMode(schema) {
+		return nil, merr.WrapErrParameterInvalidMsg("group by is not supported in no-raw-data mode")
 	}
 
 	// Resolve each name to fieldId (and optional jsonPath).

@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <future>
 #include <memory>
 #include <stdexcept>
@@ -42,8 +43,19 @@ class InventoryTestReader final : public index::IIndexReaderBase {
     explicit InventoryTestReader(
         index::ReaderCaps caps,
         int64_t count = 1,
-        std::shared_ptr<const index::IIndex> owner = {})
-        : owner_(std::move(owner)), caps_(caps), count_(count) {
+        std::shared_ptr<const index::IIndex> owner = {},
+        std::function<void()> on_prefetch = {})
+        : owner_(std::move(owner)),
+          caps_(caps),
+          count_(count),
+          on_prefetch_(std::move(on_prefetch)) {
+    }
+
+    void
+    Prefetch() const override {
+        if (on_prefetch_) {
+            on_prefetch_();
+        }
     }
 
     index::ReaderCaps
@@ -70,6 +82,7 @@ class InventoryTestReader final : public index::IIndexReaderBase {
     std::shared_ptr<const index::IIndex> owner_;
     index::ReaderCaps caps_;
     int64_t count_;
+    std::function<void()> on_prefetch_;
 };
 
 class InventoryTestIndex final
@@ -89,7 +102,7 @@ class InventoryTestIndex final
         std::lock_guard lock(context_mutex_);
         contexts.push_back(ctx);
         return std::make_unique<InventoryTestReader>(
-            Metadata().caps, count_, shared_from_this());
+            Metadata().caps, count_, shared_from_this(), on_prefetch);
     }
     void
     CancelWarmup() const override {
@@ -97,6 +110,7 @@ class InventoryTestIndex final
     }
     index::ReaderCaps caps_;
     int64_t count_;
+    std::function<void()> on_prefetch;
     mutable std::mutex context_mutex_;
     mutable std::vector<OpContext*> contexts;
     mutable std::atomic<int> cancellations{0};
@@ -466,6 +480,82 @@ TEST(IndexInventoryTest, CancelledWaiterDoesNotCancelSharedInitialization) {
               1);
     EXPECT_EQ(ResolvedIndexes(snapshot).front(), slot);
     EXPECT_EQ(calls.load(), 1);
+}
+
+TEST(IndexInventoryTest,
+     CancelledWaiterDoesNotBlockOnRequiredReaderValidation) {
+    using namespace std::chrono_literals;
+    const auto meta = TestEntry();
+    auto index = std::make_shared<InventoryTestIndex>();
+    std::promise<void> started;
+    std::promise<void> release;
+    auto released = release.get_future().share();
+    std::atomic<int> prefetches{0};
+    index->on_prefetch = [&] {
+        if (++prefetches == 1) {
+            started.set_value();
+            released.wait();
+        }
+    };
+    IndexInventory inventory;
+    auto entry = std::make_shared<IndexInventory::Entry>(meta, index);
+    entry->RequireServingArtifact(meta.family);
+    inventory.Register(entry);
+    auto validating = std::async(std::launch::async, [&] {
+        return inventory.CreateIndexReader(nullptr, meta.key);
+    });
+    if (started.get_future().wait_for(5s) != std::future_status::ready) {
+        release.set_value();
+        FAIL() << "the first reader did not enter Prefetch";
+    }
+
+    folly::CancellationSource source;
+    std::promise<void> waiter_started;
+    auto waiter = std::async(std::launch::async, [&] {
+        OpContext ctx(source.getToken());
+        waiter_started.set_value();
+        return inventory.CreateIndexReader(&ctx, meta.key);
+    });
+    EXPECT_EQ(waiter_started.get_future().wait_for(5s),
+              std::future_status::ready);
+    EXPECT_EQ(waiter.wait_for(30ms), std::future_status::timeout);
+    source.requestCancellation();
+    EXPECT_EQ(waiter.wait_for(5s), std::future_status::ready);
+    EXPECT_EQ(validating.wait_for(0s), std::future_status::timeout);
+    release.set_value();
+    try {
+        waiter.get();
+        FAIL() << "the waiting reader ignored cancellation";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), ErrorCode::FollyCancel);
+    }
+    EXPECT_TRUE(validating.get());
+    EXPECT_TRUE(inventory.CreateIndexReader(nullptr, meta.key));
+    EXPECT_EQ(prefetches.load(), 1);
+}
+
+TEST(IndexInventoryTest, RequiredReaderRetriesAfterPrefetchFailure) {
+    const auto meta = TestEntry();
+    auto index = std::make_shared<InventoryTestIndex>();
+    int prefetches = 0;
+    index->on_prefetch = [&] {
+        if (++prefetches == 1) {
+            throw SegcoreError(ErrorCode::FollyCancel, "prefetch cancelled");
+        }
+    };
+    IndexInventory inventory;
+    auto entry = std::make_shared<IndexInventory::Entry>(meta, index);
+    entry->RequireServingArtifact(meta.family);
+    inventory.Register(entry);
+    try {
+        inventory.CreateIndexReader(nullptr, meta.key);
+        FAIL() << "the first prefetch must propagate its cancellation";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), ErrorCode::FollyCancel);
+    }
+    EXPECT_TRUE(inventory.CreateIndexReader(nullptr, meta.key));
+    EXPECT_TRUE(inventory.CreateIndexReader(nullptr, meta.key));
+    EXPECT_EQ(prefetches, 2);
 }
 
 TEST(IndexInventoryTest, WaitingQueryRetriesAfterInitializerCancellation) {
