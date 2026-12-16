@@ -109,6 +109,12 @@ existing shared group. A retry after publication must match the files and
 statistics already installed. Unversioned results use the legacy commit
 path. Writers producing V2 or prebuilt V3 results cannot opt into version 1.
 
+For a V3 delta without `writeStats`, DataCoord removes the old null and
+valid-element counts for columns actually replaced when it publishes the new
+manifest. Replayed operations keep their counts. An unknown null count lets
+the index worker check ordinary nullable vectors if the segment is large
+enough. This does not recompute the segment's byte or file totals.
+
 A measured result may rebase after L0 deletes, index publication, or another
 change that leaves its target column groups identical to those in the source
 revision. DataCoord reads both manifests when needed and checks the complete

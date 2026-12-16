@@ -165,6 +165,12 @@ func (s *Server) publishBackfillManifests(ctx context.Context, prepared []prepar
 		for id := range p.droppedFields {
 			delete(seg.TextStatsLogs, id)
 			delete(seg.JsonKeyStats, id)
+			// Without measurements the counts describe the old files. A missing
+			// null count lets the index worker check ordinary nullable vectors.
+			if p.applyStats == nil && seg.Stats != nil {
+				delete(seg.Stats.NullCounts, id)
+				delete(seg.Stats.ValidElementCounts, id)
+			}
 		}
 		segments = append(segments, seg)
 		actions = append(actions, metastore.PublishSegmentManifest(seg.SegmentInfo))
