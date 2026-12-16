@@ -225,7 +225,37 @@ func TestSchedulerChannelTimeoutLadderLifecycle(t *testing.T) {
 	tAfterMoveReduceFail := newWatchTask(replicaA, 7)
 	require.NoError(t, scheduler.Add(tAfterMoveReduceFail))
 	require.Equal(t, base, tAfterMoveReduceFail.Timeout(), "completed grow step must clear escalation even if reduce failed")
+
+	// Move task dropped while still Started during its Reduce step (e.g. RemoveByNode
+	// when the source node goes offline) must also clear prior escalation because
+	// step 0 (Grow) already completed.
+	tAfterMoveReduceFail.Fail(status.Error(codes.DeadlineExceeded, "watch timed out"))
 	scheduler.remove(tAfterMoveReduceFail)
+	scheduler.distMgr.ChannelDistManager.Update(8, &meta.DmChannel{
+		VchannelInfo: &datapb.VchannelInfo{
+			CollectionID: replicaA.GetCollectionID(),
+			ChannelName:  "ch-1",
+		},
+		Node: 8,
+	})
+	moveDroppedOnReduce, err := NewChannelTask(context.Background(), base, WrapIDSource(1), replicaA.GetCollectionID(),
+		replicaA,
+		NewChannelAction(7, ActionTypeGrow, "ch-1"),
+		NewChannelAction(8, ActionTypeReduce, "ch-1"),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { moveDroppedOnReduce.Cancel(nil) })
+	require.NoError(t, scheduler.Add(moveDroppedOnReduce))
+	require.Equal(t, retry, moveDroppedOnReduce.Timeout())
+	moveDroppedOnReduce.StepUp() // step 0 (Grow) completed; still Started on step 1 (Reduce)
+	scheduler.remove(moveDroppedOnReduce)
+	require.Equal(t, TaskStatusCanceled, moveDroppedOnReduce.Status())
+
+	scheduler.distMgr.ChannelDistManager.Update(8)
+	tAfterReduceRemove := newWatchTask(replicaA, 7)
+	require.NoError(t, scheduler.Add(tAfterReduceRemove))
+	require.Equal(t, base, tAfterReduceRemove.Timeout(), "removing a Started Move task on Reduce step must clear escalation")
+	scheduler.remove(tAfterReduceRemove)
 }
 
 func TestSchedulerSegmentTimeoutLadderAndMoveActions(t *testing.T) {
@@ -376,6 +406,24 @@ func TestSchedulerSegmentTimeoutLadderAndMoveActions(t *testing.T) {
 	require.NoError(t, scheduler.Add(tClearedAfterMove))
 	require.Equal(t, base, tClearedAfterMove.Timeout(), "completed grow step must clear escalation even if reduce failed")
 	scheduler.remove(tClearedAfterMove)
+
+	// StepUp after Fail must be a no-op so a concurrent preProcess on a failed
+	// single-step Reopen/Update/StatsUpdate task cannot advance step to 1 and
+	// falsely clear the timeout escalation.
+	reopenTask, err := NewSegmentTask(context.Background(), base, WrapIDSource(1), replicaA.GetCollectionID(),
+		replicaA, 0, NewSegmentAction(7, ActionTypeReopen, "ch-1", segID))
+	require.NoError(t, err)
+	t.Cleanup(func() { reopenTask.Cancel(nil) })
+	require.NoError(t, scheduler.Add(reopenTask))
+	reopenTask.Fail(status.Error(codes.DeadlineExceeded, "reopen timed out"))
+	require.Equal(t, 0, reopenTask.StepUp(), "StepUp on a failed task must not advance step")
+	require.Equal(t, 0, reopenTask.Step())
+	scheduler.remove(reopenTask)
+
+	tAfterReopenTimeout := newGrowTask(replicaA, 7)
+	require.NoError(t, scheduler.Add(tAfterReopenTimeout))
+	require.Equal(t, retry, tAfterReopenTimeout.Timeout(), "failed reopen must escalate and not be cleared by late StepUp")
+	scheduler.remove(tAfterReopenTimeout)
 }
 
 func TestSchedulerEscalatesWhenStepContextDeadlineFired(t *testing.T) {

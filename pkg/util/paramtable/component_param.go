@@ -3264,9 +3264,11 @@ If this parameter is set false, Milvus simply searches the growing segments with
 		Key:          "queryCoord.channelTaskRetryTimeout",
 		Version:      "2.6.29",
 		DefaultValue: "600000",
-		Doc: `Timeout, in milliseconds, of a channel watch retried on the same node after its previous attempt ended
-on the deadline (10 minutes), so a delegator that needs longer to catch up converges instead of being
-killed and retried forever. A successful watch resets it. 0 keeps channelTaskTimeout for every attempt.`,
+		Doc: `Timeout, in milliseconds, of a channel watch retried for the same (replica, channel) after its previous
+attempt ended on the deadline (10 minutes), including retries reassigned to another node in the same
+replica, so a delegator that needs longer to catch up converges instead of being killed and retried
+forever. Completing the watch step resets it; 0 disables escalation. For initial collection/partition
+Load, ensure queryCoord.loadTimeoutSeconds covers base + retry if needed.`,
 		Export: true,
 	}
 	p.ChannelTaskRetryTimeout.Init(base.mgr)
@@ -3285,9 +3287,10 @@ killed and retried forever. A successful watch resets it. 0 keeps channelTaskTim
 		Key:          "queryCoord.segmentTaskRetryTimeout",
 		Version:      "2.6.29",
 		DefaultValue: "600000",
-		Doc: `Timeout, in milliseconds, of a segment load retried after its previous attempt ended on the deadline
-(10 minutes), so an oversized segment is not canceled and retried forever. A successful load resets the
-segment to segmentTaskTimeout. 0 keeps segmentTaskTimeout for every attempt.`,
+		Doc: `Timeout, in milliseconds, of a segment load retried for the same (replica, segment) after its previous
+attempt ended on the deadline (10 minutes), so an oversized segment is not canceled and retried forever.
+Completing the load step resets it; 0 disables escalation. For initial collection/partition Load, ensure
+queryCoord.loadTimeoutSeconds covers base + retry if needed.`,
 		Export: true,
 	}
 	p.SegmentTaskRetryTimeout.Init(base.mgr)

@@ -1310,8 +1310,6 @@ func (scheduler *taskScheduler) remove(task Task) {
 		}
 	}
 
-	scheduler.noteTaskDone(task)
-
 	// A task that is still Started when removed did not finish on its own: it
 	// was dropped by RemoveByNode (a node went down) or Stop (shutdown). Cancel
 	// it with a real error so a caller blocked in Wait can distinguish this
@@ -1327,6 +1325,9 @@ func (scheduler *taskScheduler) remove(task Task) {
 	scheduler.waitQueue.Remove(task)
 	scheduler.processQueue.Remove(task)
 	if ok {
+		// Record the timeout ladder outcome once, after Cancel has frozen the
+		// task into a terminal state so status, step, and err are immutable.
+		scheduler.noteTaskDone(task)
 		scheduler.decExecutingTaskDelta(task)
 
 		if scheduler.tasks.Len() == 0 {
