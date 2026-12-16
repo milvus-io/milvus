@@ -343,11 +343,14 @@ func TestStreamingNodeRootCacheCleanup(t *testing.T) {
 	} {
 		oldMode := cfg.CommonCfg.EnablePosixMode.SwapTempValue(tc.posix)
 		dir := pathutil.GetPath(pathutil.WALReadAheadPath, 10)
+		other := pathutil.GetPath(pathutil.LocalChunkPath, 10)
 		require.NoError(t, os.MkdirAll(dir, 0o700))
+		require.NoError(t, os.MkdirAll(other, 0o700))
 		roles := &MilvusRoles{EnableQueryNode: tc.query}
 		_, err := roles.runStreamingNode(t.Context(), true).Await()
 		cfg.CommonCfg.EnablePosixMode.SwapTempValue(oldMode)
 		require.ErrorIs(t, err, context.Canceled)
+		require.DirExists(t, other)
 		if tc.keep {
 			require.DirExists(t, dir)
 		} else {

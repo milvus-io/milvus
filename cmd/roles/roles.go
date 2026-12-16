@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"reflect"
 	"runtime/debug"
 	"strings"
@@ -257,10 +258,28 @@ func (mr *MilvusRoles) runQueryNode(ctx context.Context, localMsg bool) *conc.Fu
 	return runComponent(ctx, mr.closed, localMsg, components.NewQueryNode, metrics.RegisterQueryNode)
 }
 
+func cleanWALReadAheadDirs(root string) {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return
+		}
+		mlog.Warn(context.TODO(), "Read cache root failed when clean WAL read-ahead cache", mlog.String("path", root), mlog.Err(err))
+		panic(err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			cleanLocalDir(filepath.Join(root, entry.Name(), pathutil.WALReadAheadPathPrefix))
+		}
+	}
+}
+
 func (mr *MilvusRoles) runStreamingNode(ctx context.Context, localMsg bool) *conc.Future[component] {
-	// A co-located QueryNode already cleaned this root before startup.
+	// A co-located QueryNode already cleaned the cache root before startup.
+	// Limit cleanup to WAL read-ahead subdirectories so a concurrently
+	// initializing DataNode's local_chunk / file_resource directories are untouched.
 	if !mr.EnableQueryNode && !paramtable.Get().CommonCfg.EnablePosixMode.GetAsBool() {
-		cleanLocalDir(pathutil.GetPath(pathutil.RootCachePath, 0))
+		cleanWALReadAheadDirs(pathutil.GetPath(pathutil.RootCachePath, 0))
 	}
 	return runComponent(ctx, mr.closed, localMsg, components.NewStreamingNode, metrics.RegisterStreamingNode)
 }
