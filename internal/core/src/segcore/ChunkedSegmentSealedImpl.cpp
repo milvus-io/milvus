@@ -9996,32 +9996,6 @@ ChunkedSegmentSealedImpl::StageLoadDiff(
             segment_load_info.GetManifestPath(), schema_snapshot, committer);
     }
 
-    milvus::monitor::SegmentLoadTiming::SwitchTo(
-        timing, milvus::monitor::SegmentLoadPhase::FieldData);
-    CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::ApplyLoadDiff()");
-    if (!diff.binlogs_to_load.empty()) {
-        LoadBatchFieldData(trace_ctx,
-                           diff.binlogs_to_load,
-                           segment_load_info,
-                           schema_snapshot,
-                           op_ctx,
-                           false,
-                           committer,
-                           diff.binlog_policies);
-    }
-
-    CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::ApplyLoadDiff()");
-    if (!diff.binlogs_to_replace.empty()) {
-        LoadBatchFieldData(trace_ctx,
-                           diff.binlogs_to_replace,
-                           segment_load_info,
-                           schema_snapshot,
-                           op_ctx,
-                           true,
-                           committer,
-                           diff.binlog_policies);
-    }
-
     // Migrated batches run here in registration order. Expand this range
     // as adjacent phases move out of StageLoadDiff.
     LoadExecutionContext ctx{*this, op_ctx, segment_load_info, diff,

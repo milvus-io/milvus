@@ -40,5 +40,7 @@ struct LoadExecutionContext {
     InstallDefaultFields();
     void
     InstallLocalTextIndexes();
+    void
+    InstallFieldData();
 };
 }  // namespace milvus::segcore

@@ -30,5 +30,17 @@ struct LoadEstimateContext {
     const Resolver::Backings& retained;
     Resolver::Backings& planned_raw_heap;
     load_resource::BuildInterimIndexOp& interim;
+    bool resolved{false};
+
+    // Split V2 projections and retained siblings can share descriptors.
+    // Resolve their physical backing together, once per estimate.
+    void
+    ResolveInputs() {
+        if (!resolved) {
+            Resolver(plan, target, diff, supplied, retained, planned_raw_heap)
+                .Resolve();
+            resolved = true;
+        }
+    }
 };
 }  // namespace milvus::segcore

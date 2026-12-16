@@ -116,9 +116,6 @@ BuildPreparedResourcePlan(const SegmentLoadInfo& target,
     }
 
     AddIndexes(plan, diff);
-    LegacyMetadataResolver(
-        plan, target, diff, supplied, retained, planned_raw_heap)
-        .Resolve();
     BuildInterimIndexOp interim;
     for (const auto& ids : diff.interim_indexes_to_build) {
         for (const auto id : ids) {
@@ -128,6 +125,13 @@ BuildPreparedResourcePlan(const SegmentLoadInfo& target,
 
     LoadEstimateContext ctx{target, diff, plan, supplied, retained,
                             planned_raw_heap, interim};
+    // Column group selection moves into its handler in the next step.
+    if (diff.load_external_manifest || !diff.column_groups_to_load.empty() ||
+        !diff.column_groups_to_replace.empty() ||
+        !diff.column_groups_to_lazyload.empty() ||
+        !diff.column_groups_to_lazyreplace.empty() || !retained.empty()) {
+        ctx.ResolveInputs();
+    }
     for (const auto& action : actions) {
         action->Estimate(ctx);
     }
