@@ -44,16 +44,16 @@ class LoadJsonStatsAction final : public ILoadAction {
         for (const auto& [id, load] : files_) {
             const auto it = logs.find(id.get());
             const auto memory = it == logs.end() ? 0 : it->second.memory_size();
-            AssertInfo(
-                memory > 0 || load->stats_size() > 0 || load->files_size() == 0,
-                "missing JSON stats size for field {}",
-                id.get());
-            // The log covers all files. Until meta.json has its own size,
-            // reserve one encoded input per active field for the read buffer.
-            // This models staging only, not future lazy cache misses.
-            if (load->files_size() > 0) {
+            // An empty policy is resolved from live defaults by the translator.
+            // Only an explicit disable guarantees no staging read.
+            if (load->files_size() > 0 && load->warmup_policy() != "disable") {
+                // Until meta.json has its own size, bound the read buffer
+                // by the encoded input for this field.
                 const auto bytes =
                     load->stats_size() > 0 ? load->stats_size() : memory;
+                AssertInfo(bytes > 0,
+                           "missing JSON stats size for field {}",
+                           id.get());
                 scratch = SaturatingAdd(scratch, static_cast<uint64_t>(bytes));
             }
             ctx.plan.ops.emplace_back(

@@ -636,11 +636,20 @@ TEST_F(SegmentResourceEstimatorTest, JsonBatchWidthBoundsScratch) {
                       (128 + 96 * width) * mib);
         }
     }
+    for (auto& [id, entry] : diff.json_stats_to_replace) {
+        entry->set_warmup_policy("disable");
+    }
+    const auto cold = EstimateLoadDiffResources(target, diff, layout);
+    EXPECT_EQ(cold.profile.added_usage.memory_bytes, 128 * mib);
+    EXPECT_EQ(PrivatePeak(cold.profile).memory_bytes, 128 * mib);
+    diff.json_stats_to_replace.at(FieldId(101))->set_warmup_policy("sync");
     auto& file = diff.json_stats_to_replace.at(FieldId(101));
     file->set_stats_size(0);
     SegmentLoadInfo missing(proto::segcore::SegmentLoadInfo{}, layout);
     EXPECT_THROW(EstimateLoadDiffResources(missing, diff, layout),
                  SegcoreError);
+    file->set_warmup_policy("disable");
+    EXPECT_NO_THROW(EstimateLoadDiffResources(missing, diff, layout));
 }
 
 TEST_F(SegmentResourceEstimatorTest, JsonStatsDiffUsesCapturedMemoryMetadata) {
