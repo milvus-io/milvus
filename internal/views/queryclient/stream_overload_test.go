@@ -50,6 +50,14 @@ func TestStreamingReceiveOverloadFailover(t *testing.T) {
 					if len(selected) > 0 && scenario != "single" && scenario != "same_replica_new_version" {
 						shard.ReplicaID = 2
 					}
+					if len(selected) > 0 {
+						require.True(t, req.BypassHandoff)
+						if scenario == "setup_then_receive" {
+							require.Empty(t, req.GetRoutingConstraints().GetExcludedReplicaIds())
+						} else {
+							require.Equal(t, []int64{1}, req.GetRoutingConstraints().GetExcludedReplicaIds())
+						}
+					}
 					selected = append(selected, shard.ReplicaID)
 					if scenario == "removed" && len(selected) == 2 {
 						return nil, viewerror.NewViewNotFound("no remaining replicas")
@@ -69,7 +77,7 @@ func TestStreamingReceiveOverloadFailover(t *testing.T) {
 					} else {
 						plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: req.GetLegacySearchRequest()}
 					}
-					return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
+					return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}, HasAlternativeReplica: scenario != "single"}, nil
 				}}
 				var queryWorkers []*fakeQueryStream
 				var searchWorkers []*fakeSearchStream
@@ -122,18 +130,20 @@ func TestStreamingReceiveOverloadFailover(t *testing.T) {
 					_, recvErr = streams[0].Recv()
 					require.NoError(t, streams[0].Close())
 				}
-				if scenario == "success" || retryRound {
+				if scenario == "success" {
 					require.NoError(t, recvErr)
 				} else {
 					require.True(t, isOverloadErr(recvErr), "%v", recvErr)
 				}
 				require.NoError(t, ctx.Err(), "overload must not wait for directory refresh")
-				if scenario == "single" || scenario == "removed" || scenario == "same_replica_new_version" {
+				switch scenario {
+				case "single":
+					require.Equal(t, []int64{1}, selected)
+					require.Equal(t, []int64{1}, dispatched)
+				case "removed", "same_replica_new_version":
 					require.Len(t, selected, 2)
 					require.Equal(t, []int64{1}, dispatched)
-				} else if retryRound {
-					require.Equal(t, []int64{1, 2, 2}, selected, "a ViewError on the alternative must not re-enable the refusing version")
-				} else {
+				default:
 					require.Equal(t, []int64{1, 2}, selected)
 				}
 				for _, worker := range queryWorkers {

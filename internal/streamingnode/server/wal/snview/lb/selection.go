@@ -104,7 +104,7 @@ func (b *QueryViewLB) Acquire(ctx context.Context, req RouteRequest, skipped map
 		var recovering, excluded, retired bool
 		var staleSchema error
 		for _, id := range b.policy.Order(req, candidates) {
-			if _, rejected := skipped[id.ReplicaID]; rejected {
+			if _, rejected := skipped[id.ReplicaID]; rejected || req.Exclusions.ExcludesReplica(id.ReplicaID) {
 				excluded = true
 				continue
 			}
@@ -198,7 +198,7 @@ func (b *QueryViewLB) hasAlternative(ctx context.Context, req RouteRequest, sele
 		return false
 	}
 	for _, id := range candidates.Shards {
-		if _, rejected := skipped[id.ReplicaID]; rejected || id.ReplicaID == selected {
+		if _, rejected := skipped[id.ReplicaID]; rejected || id.ReplicaID == selected || req.Exclusions.ExcludesReplica(id.ReplicaID) {
 			continue
 		}
 		c, err := b.store.InspectCandidate(ctx, id, RouteRequest{SchemaVersion: req.SchemaVersion, BypassHandoff: true})

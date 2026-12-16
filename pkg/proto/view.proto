@@ -283,6 +283,8 @@ message QueryViewIdentity {
 message QueryRoutingConstraints {
     repeated int64 excluded_query_node_ids = 1;
     repeated QueryViewIdentity excluded_query_views = 2;
+    // Request-local hedge or overload exclusions, never shared by the circuit breaker.
+    repeated int64 excluded_replica_ids = 3;
 }
 
 //
@@ -427,6 +429,8 @@ message GetQueryPlanResponse {
     // Callers that do not support mirroring (e.g. streaming, statistics)
     // execute primary only.
     MirrorExecution mirror = 2;
+    // Another replica has an eligible retry target. Worker admission may still fail.
+    bool has_alternative_replica = 3;
 }
 
 // Diagnostic facts for the successful execution attempt, never execution controls.

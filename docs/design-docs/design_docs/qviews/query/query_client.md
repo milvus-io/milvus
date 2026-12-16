@@ -86,7 +86,7 @@ increases. The default 0.01 selects plans 1, 101, 201 and so on.
 The shard lock orders these decisions before plan construction.
 Neither `primary_only` nor handoff bypass advances the rotation.
 The Phase 1 response is
-`GetQueryPlanResponse { PlannedQuery primary; MirrorExecution mirror; }`.
+`GetQueryPlanResponse { PlannedQuery primary; MirrorExecution mirror; bool has_alternative_replica; }`.
 StreamingNode and Proxy must use the same protocol version during deployment.
 SN resolves MVCC and optimizes the request once. Both plans use that snapshot
 and independent request messages. [Payload restoration](query_plan.md#payload-ownership-and-wire-compatibility)
@@ -165,17 +165,47 @@ a non-skipped sealed-only subrequest. During recovery a serving View may still
 be selected while a newer one recovers if it meets the generation’s handoff
 lower bound. The handoff window remains active for other queries. Proxy and SN use the same GetQueryPlan protocol version.
 
-Batch execution, stream setup and a receive before the first output share one
-additional immediate planning attempt on overload. If the new plan selects the
-same refusing ReplicaID, Proxy returns the original overload before dispatch.
-An overload after the first output terminates the stream.
+### Overload and hedged reads
+
+Each shard request has one extra attempt across all retry rounds, shared by
+overload failover and hedging. On `ErrServiceTooManyRequests` from a selected
+replica, Proxy returns immediately if `has_alternative_replica` is false or
+the slot is spent. Otherwise it replans immediately with `bypass_handoff` and
+`excluded_replica_ids = [refusedReplica]`. A Phase 1 refusal before selection
+can spend the same slot without a replica exclusion. A retryable failure on the
+alternative preserves the overload and ends the request.
+
+A handoff mirror occupies the speculative execution slot for this shard.
+It suppresses cross-replica execution hedges. If both branches report
+overload and another replica is eligible, sequential failover remains
+available. Replans, streams and statistics request `primary_only`.
+
+With live `proxy.hedging.enabled` and an alternative, Search and Query start
+a timer after planning. The delay is the greater of `proxy.hedging.minDelay`
+and recent successful P99 for the VChannel, operation and consistency level.
+Low recent win rates suppress most hedges while allowing recovery probes.
+On dispatch the hedge spends the slot and requests a fresh plan excluding
+the primary replica with handoff bypassed. If no candidate remains, the
+primary continues. An in-flight sibling can still succeed after a terminal
+error. If both fail, input and other terminal errors take precedence, followed
+by overload and then retryable failures.
+
+Batch attempts isolate filter-first state and worker responses. Only the
+first successful attempt commits to the reducer. Ordinary streams race through
+setup and their first requested reduced chunk or clean EOF. The winner owns
+the retained plan and subsequent chunked output. The loser is canceled and
+joined. No shard restart or switch is allowed after any output, including
+metadata. Hybrid streams share a plan across sub-searches, so only setup
+can retry. Retained requery and statistics never hedge.
+
+### Routing exclusions
 
 QueryViewCircuitBreaker observes raw worker RPC results before reduction.
 The QN balancer supplies the unready server IDs and wakes routing when its picker changes. Confirmed session deletion and exact ViewNotFound/ViewInvalidated failures
 are TTL exclusions, without probes. Local picker absence alone does not confirm
 session deletion. Every retry carries a fresh bounded exclusion snapshot to SN;
 retained requery observes results but never substitutes a new plan.
-ALL_CANDIDATES_EXCLUDED does not trigger load-info/AutoLoad: admission retries
+ALL_CANDIDATES_EXCLUDED does not trigger load-info/AutoLoad. Ordinary admission retries
 poll at most once per second, wake on picker or breaker transitions, and have a separate
 five-second total wait budget in addition to the caller deadline.
 See [circuit breaker](query_view_circuit_breaker.md).

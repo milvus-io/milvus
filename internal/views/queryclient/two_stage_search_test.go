@@ -931,7 +931,7 @@ func TestSingleStageKnowhereAndStrictGroup(t *testing.T) {
 func TestHybridSearchTuningAcrossDispatchPaths(t *testing.T) {
 	enableTwoStageSearch(t)
 	bit, _ := featureusage.ExecBit(featureusage.FeatureTwoStageSearch)
-	for _, path := range []string{"batch", "streams"} {
+	for _, path := range []string{"batch", "streams", "adaptive"} {
 		t.Run(path, func(t *testing.T) {
 			id := qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}
 			response := twoStageResponse(t, id)
@@ -1005,8 +1005,15 @@ func TestHybridSearchTuningAcrossDispatchPaths(t *testing.T) {
 					return &fakeSearchStream{recv: []fakeSearchStreamRecv{{chunk: ranked(field, r.LegacyReq.Topk)}}}, nil
 				},
 			}
-			client := newShardViewQueryClient(1, &fakeQueryPlanClient{plan: plan, clientOptimizeInfo: response.Primary.ClientOptimizeInfo}, service)
+			planner := &legacyPlanClient{getQueryPlan: func(context.Context, string, *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+				return response, nil
+			}}
+			client := newShardViewQueryClient(1, planner, service)
 			defer client.Close()
+			if path == "adaptive" {
+				response.HasAlternativeReplica = true
+				client.hedging.config = testHedging
+			}
 			collector := &recordingSearchResultReducer{}
 			shardReq := &ShardSearchRequest{VChannel: id.VChannel, Req: req, Reducer: collector}
 			if path == "streams" {

@@ -72,6 +72,17 @@ func TestQueryPlanForwardsHandoffRetryAndExactSchema(t *testing.T) {
 	}
 }
 
+func TestQueryPlanReturnsAlternativeReplicaHint(t *testing.T) {
+	w := &walAdaptorImpl{roWALAdaptorImpl: &roWALAdaptorImpl{availableCtx: t.Context(), lifetime: typeutil.NewLifetime()}, queryViewHandler: &snview.SNQueryViewHandler{}}
+	for _, alternative := range []bool{true, false} {
+		patch := mockey.Mock((*lb.QueryViewLB).Select).Return(&viewpb.GetQueryPlanResponse{}, alternative, nil).Build()
+		resp, err := w.GetQueryPlan(t.Context(), &viewpb.GetQueryPlanRequest{Vchannel: "p_1v0"})
+		patch.UnPatch()
+		require.NoError(t, err)
+		require.Equal(t, alternative, resp.HasAlternativeReplica)
+	}
+}
+
 func TestPlanningAllExcludedDoesNotExecuteInlineStatistics(t *testing.T) {
 	patch := mockey.Mock((*lb.QueryViewLB).Acquire).To(func(_ *lb.QueryViewLB, _ context.Context, route lb.RouteRequest, _ map[int64]struct{}) (*snview.QueryViewLease, error) {
 		require.Equal(t, "p_1v0", route.VChannel)
@@ -1030,7 +1041,7 @@ func TestQueryPlanSearchTuningInputs(t *testing.T) {
 		}}},
 	}
 	lease := &snview.QueryViewLease{Meta: view.Meta, View: view, Version: qviews.FromProtoQueryViewVersion(view.Meta.Version), Renew: func() {}, Release: func() {}}
-	defer mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForRouting).Return(lease, nil).Build().UnPatch()
+	defer mockey.Mock((*lb.QueryViewLB).Acquire).Return(lease, nil).Build().UnPatch()
 	defer mockey.Mock((*queryresource.QueryRuntime).ResolvePartitions).To(func(_ *queryresource.QueryRuntime, _ uint64, ids []int64) ([]int64, error) { return ids, nil }).Build().UnPatch()
 	defer mockey.Mock(mockey.GetMethod(optimizer.NewNoopGlobalOptimizer(), "OptimizePlan")).To(func(_ context.Context, plan *viewpb.QueryPlan, _ *viewpb.QueryViewOfShard) (*viewpb.GlobalOptimizerExecutionSummary, error) {
 		if plan.GetLegacySearchRequest().GetIsAdvanced() {

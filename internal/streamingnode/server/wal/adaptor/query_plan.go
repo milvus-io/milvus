@@ -174,9 +174,12 @@ func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryP
 		route.SchemaVersion = &schemaVersion
 	}
 
-	response, _, err = w.queryViewLB.Select(ctx, route, func(lease *snview.QueryViewLease) (*viewpb.GetQueryPlanResponse, error) {
+	response, hasAlternative, err := w.queryViewLB.Select(ctx, route, func(lease *snview.QueryViewLease) (*viewpb.GetQueryPlanResponse, error) {
 		return w.buildQueryPlan(ctx, req, route.SchemaVersion, lease, route.Exclusions)
 	})
+	if err == nil {
+		response.HasAlternativeReplica = hasAlternative
+	}
 	return response, err
 }
 

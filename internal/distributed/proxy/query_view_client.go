@@ -99,6 +99,7 @@ func newDefaultProxyViewQueryClient(etcdCli *clientv3.Client, vchannelProvider r
 		queryclient.ViewQueryClientConfig{
 			LoadInfoClient: loadInfoClient,
 			QueryHook:      hook,
+			HedgingConfig:  proxyHedgingConfig,
 		},
 		queryPlanClient,
 		queryServiceClient,
@@ -111,4 +112,12 @@ func newDefaultProxyViewQueryClient(etcdCli *clientv3.Client, vchannelProvider r
 		queryNodeClient.Close()
 	}
 	return client, closeFunc, nil
+}
+
+func proxyHedgingConfig() queryclient.HedgingConfig {
+	cfg := &paramtable.Get().ProxyCfg
+	return queryclient.HedgingConfig{
+		Enabled:  cfg.HedgingEnabled.GetAsBool(),
+		MinDelay: cfg.HedgingMinDelay.GetAsDurationByParse(),
+	}
 }

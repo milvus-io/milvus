@@ -143,6 +143,33 @@ func TestConcurrentRotation(t *testing.T) {
 	require.Equal(t, map[int64]int{1: 10, 2: 10, 3: 10}, counts)
 }
 
+func TestReplicaExclusionsAndAlternatives(t *testing.T) {
+	paramtable.Init()
+	f := newFixture(t)
+	f.publish(1, 1)
+	f.publish(2, 1)
+	router := lb.New(f, nil)
+	f.route.Exclusions = qviews.NewQueryRoutingExclusions(channel, &viewpb.QueryRoutingConstraints{ExcludedReplicaIds: []int64{1}})
+	resp, other, err := router.Select(t.Context(), f.route, admit)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, resp.Primary.Plan.ShardId.ReplicaId)
+	require.False(t, other)
+	_, _, err = router.Select(t.Context(), f.route, func(lease *snview.QueryViewLease) (*viewpb.GetQueryPlanResponse, error) {
+		require.EqualValues(t, 2, lease.Meta.ReplicaId)
+		return nil, viewerror.NewAllCandidatesExcluded()
+	})
+	require.True(t, viewerror.AsViewError(err).IsAllCandidatesExcluded())
+	f.publish(3, 1)
+	resp, other, err = router.Select(t.Context(), f.route, admit)
+	require.NoError(t, err)
+	require.NotEqualValues(t, 1, resp.Primary.Plan.ShardId.ReplicaId)
+	require.True(t, other)
+	f.route.Exclusions = qviews.NewQueryRoutingExclusions(channel, &viewpb.QueryRoutingConstraints{ExcludedReplicaIds: []int64{1, 2, 3}})
+	_, other, err = router.Select(t.Context(), f.route, admit)
+	require.True(t, viewerror.AsViewError(err).IsAllCandidatesExcluded())
+	require.False(t, other)
+}
+
 func TestAlternativeRequiresMatchingSchema(t *testing.T) {
 	paramtable.Init()
 	newer := view(2, 1, viewpb.QueryViewState_QueryViewStateUp)
