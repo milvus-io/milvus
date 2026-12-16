@@ -37,6 +37,7 @@
 #include "index/LoadResource.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/load_action/LoadJsonStatsAction.h"
+#include "segcore/load_action/LoadExecutionContext.h"
 #include "segcore/load_resource/LoadResourceOpEstimators.h"
 #include "segcore/memory_planner.h"
 #include "segcore/segment_resource_c.h"
@@ -503,6 +504,56 @@ TEST_F(SegmentResourceEstimatorTest, EmptyDiffHasNoLoadingCost) {
     EXPECT_EQ(PrivatePeak(profile.profile).memory_bytes, 0);
     EXPECT_EQ(PrivatePeak(profile.profile).disk_bytes, 0);
     EXPECT_EQ(profile.profile.shared_overhead.memory_bytes, 0);
+}
+
+TEST_F(SegmentResourceEstimatorTest, BatchFailureDoesNotPublishPartialState) {
+    struct Probe final : ILoadAction {
+        explicit Probe(int& calls, folly::CancellationSource* cancel)
+            : ILoadAction(Phase::JsonStats), calls(calls), cancel(cancel) {
+        }
+        void
+        Estimate(LoadEstimateContext&) const override {
+        }
+        void
+        Execute(LoadExecutionContext& ctx) const override {
+            ++calls;
+            ctx.committer.Commit([](RuntimeResourceState& runtime,
+                                    PublishedSegmentState&) {
+                runtime.row_count = 42;
+            });
+            if (cancel) {
+                cancel->requestCancellation();
+            } else if (calls == 2) {
+                throw std::runtime_error("injected second batch failure");
+            }
+        }
+        int& calls;
+        folly::CancellationSource* cancel;
+    };
+
+    auto schema = std::make_shared<Schema>();
+    schema->set_primary_field_id(schema->AddDebugField("pk", DataType::INT64));
+    ChunkedSegmentSealedImpl segment(
+        schema, nullptr, SegcoreConfig::default_config(), kSegmentID);
+    const auto before = segment.TestGetPublishedStateSnapshot();
+    const auto rows = before->runtime->row_count;
+    for (bool cancel : {false, true}) {
+        folly::CancellationSource source;
+        milvus::OpContext ctx(source.getToken());
+        int calls = 0;
+        LoadActions actions;
+        actions.push_back(
+            std::make_unique<Probe>(calls, cancel ? &source : nullptr));
+        actions.push_back(std::make_unique<Probe>(calls, nullptr));
+        ChunkedSegmentSealedImpl::PreparedLoadPlan plan{
+            &segment, before, *before->load_info, before->fields, {},
+            std::move(actions)};
+        EXPECT_ANY_THROW(segment.ExecuteLoadPlan(&ctx, plan));
+        EXPECT_EQ(calls, cancel ? 1 : 2);
+        EXPECT_EQ(segment.TestGetPublishedStateSnapshot(), before);
+        EXPECT_EQ(before->runtime->row_count, rows);
+        EXPECT_THROW(segment.ExecuteLoadPlan(nullptr, plan), SegcoreError);
+    }
 }
 
 TEST_F(SegmentResourceEstimatorTest, JsonBatchWidthBoundsScratch) {
