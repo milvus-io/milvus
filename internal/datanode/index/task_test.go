@@ -173,6 +173,45 @@ func (suite *IndexBuildTaskSuite) TestBuildMemoryIndex() {
 	suite.NoError(err)
 }
 
+func (suite *IndexBuildTaskSuite) TestMissingNullableVectorWorkerThreshold() {
+	for _, minimum := range []int64{0, 1} {
+		ctx, cancel := context.WithCancel(suite.T().Context())
+		suite.T().Cleanup(cancel)
+		req := &workerpb.CreateJobRequest{
+			ClusterID:        "test",
+			BuildID:          minimum + 1,
+			CollectionID:     suite.collectionID,
+			PartitionID:      suite.partitionID,
+			SegmentID:        suite.segmentID,
+			Field:            &schemapb.FieldSchema{FieldID: 102, DataType: schemapb.DataType_FloatVector, Nullable: true},
+			Dim:              4,
+			NumRows:          8,
+			MinEffectiveRows: minimum,
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: "HNSW"},
+				{Key: common.MetricTypeKey, Value: metric.L2},
+			},
+			StorageConfig: &indexpb.StorageConfig{StorageType: "local", RootPath: suite.rootPath},
+		}
+		manager := NewTaskManager(ctx)
+		attempt := &IndexTaskInfo{}
+		manager.LoadOrStoreIndexTask(req.ClusterID, req.BuildID, attempt)
+		task := NewIndexBuildTask(ctx, cancel, req, nil, manager, attempt, nil, taskcommon.Resource{})
+		suite.T().Cleanup(task.Reset)
+		suite.Require().NoError(task.PreExecute(ctx))
+		suite.Require().NoError(task.LoadData(ctx))
+		suite.Require().NoError(task.Execute(ctx))
+		suite.Require().NoError(task.PostExecute(ctx))
+		result := manager.GetIndexTaskInfo(req.ClusterID, req.BuildID)
+		suite.Require().NotNil(result)
+		if minimum > 0 {
+			suite.Empty(result.FileKeys)
+		} else {
+			suite.NotEmpty(result.FileKeys)
+		}
+	}
+}
+
 func (suite *IndexBuildTaskSuite) TestBuildReturnsNativeErrorAfterCancellation() {
 	for _, when := range []string{"before native call", "while handling native error"} {
 		suite.Run(when, func() {

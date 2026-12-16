@@ -167,7 +167,8 @@ minio:
   region:  # Specify minio storage system location region
   useVirtualHost: false # Whether use virtual host mode for bucket. WARNING: For Aliyun OSS and Tencent COS, this parameter is useless and is set to true by default
   requestTimeoutMs: 10000 # minio timeout for request time in milliseconds
-  crt_queue_sizes: 125 # S3 CRT queue sizes, converted to the SDK throughput target as value * 0.4 Gbps. Requires restart.
+  maxConnections: 250 # Maximum concurrent HTTP connections to object storage
+  crt_queue_sizes: 250 # S3 CRT queue sizes, converted to the SDK throughput target as value * 0.4 Gbps. Requires restart.
   # The maximum number of objects requested per batch in minio ListObjects rpc, 
   # 0 means using oss client by default, decrease these configuration if ListObjects timeout
   listObjectsMaxKeys: 0
@@ -717,6 +718,8 @@ queryNode:
   stats:
     publishInterval: 1000 # The interval that query node publishes the node statistics information, including segment status, cpu usage, memory usage, health status, etc. Unit: ms.
   segcore:
+    knowhereFetchThreadPoolMaxSize: 100 # Maximum number of threads in the Knowhere object storage fetch pool. Invalid or non-positive values use the default of 100.
+    knowhereFetchThreadPoolNumRatio: 16 # Fetch threads per CPU core, limited by knowhereFetchThreadPoolMaxSize. Invalid or non-positive ratios use 1. The pool has at least one thread.
     knowhereThreadPoolNumRatio: 4 # The number of threads in knowhere's thread pool. If disk is enabled, the pool size will multiply with knowhereThreadPoolNumRatio([1, 32]).
     searchFanoutPoolSizeRatio: 2 # Thread-to-core ratio for the search fanout pool; independent of the search executor and not limited by common.threadCoreCoefficient.maxThreadsSize. Invalid, non-positive, non-finite or overflowing values use the default ratio of 2.
     chunkRows: 128 # Row count by which Segcore divides a segment into chunks.
@@ -1156,6 +1159,15 @@ dataCoord:
     scalarIndexTaskSlotUsage: 16 # slot usage of scalar index task per 512mb
     statsTaskSlotUsage: 8 # slot usage of stats task per 512mb
     analyzeTaskSlotUsage: 65535 # slot usage of analyze task
+  # Explicit PK-lookup readiness policy for segments (design: segment-local PK lookup index).
+  # Valid values: [auto, sorted, pk_indexed, either, none].
+  # auto (default): pk_indexed-preferred (decision 2026-12-03) — sortCompaction.enable=true -> either (a persisted pk_indexed artifact is accepted; legacy sorted segments still tolerated through the migration window), false -> none.
+  # sorted: a segment is PK-ready only when physically PK-ordered (data_sorted); a pk_indexed artifact does not exempt.
+  # pk_indexed: a segment is PK-ready only when a PK lookup index artifact is persisted; data_sorted alone does not exempt.
+  # either: a segment is PK-ready when physically PK-ordered OR a persisted PK lookup index exists (accepts segments upgraded from the legacy sorted layout).
+  # none: no PK-lookup readiness gate — every segment is ready.
+  # Only the PK-lookup readiness gate (segmentReadiness.PKLookupReady) is governed by this policy; sort-compaction scheduling keeps following dataCoord.sortCompaction.enable.
+  segmentPKReadyPolicy: auto
   jsonShreddingMaxColumns: 1024 # the max number of columns to shred
   jsonShreddingRatioThreshold: 0.3 # the ratio threshold to shred
   jsonShreddingWriteBatchSize: 81920 # the batch size to write; values must be positive, otherwise the default is used
@@ -1921,6 +1933,14 @@ streaming:
     # The threshold of slow log, 1s by default. 
     # If the wal implementation is woodpecker, the minimum threshold is 3s
     appendSlowThreshold: 1s
+  pkindex:
+    blockCacheSize: 512m # The size of the block cache that all primary key indexes on one streaming node share.
+    maxOpenFiles: 4096 # The maximum number of open files in the table cache that all primary key indexes on one streaming node share.
+    memTableSize: 4m # The memtable size of the primary key index of one vchannel.
+    handover:
+      activeBytes: 64m # A vchannel hands over its primary key index writes to object storage after this many bytes of writes.
+      tailBytes: 2g # When the unpublished WAL tail reaches this size, the vchannel with the oldest committed primary key index hands over. Keep it below streaming.walRecovery.tail.lowWatermark.
+      maxBackoff: 60s # The maximum wait between two attempts of a failed primary key index handover.
   flush:
     # The threshold of memory usage for one streaming node,
     # If the memory usage is higher than this threshold, the node will try to trigger flush action to decrease the total of growing segment until growingSegmentBytesLwmThreshold,

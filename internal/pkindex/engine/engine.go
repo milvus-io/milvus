@@ -34,8 +34,8 @@ import (
 )
 
 const (
-	incrementDirPrefix = "increment-"
-	stagedDirPrefix    = "staged-"
+	generationDirPrefix = "gen-"
+	stagedDirPrefix     = "staged-"
 	// retiredDirPrefix names a generation directory that is being deleted. The
 	// rename to it is what makes a retirement durable: Open deletes these and
 	// never reopens them.
@@ -178,7 +178,7 @@ type Engine struct {
 	cfg    Config
 	logger *mlog.Logger
 
-	// cycleMu serializes the structural operations (RotateIncrement,
+	// cycleMu serializes the structural operations (RotateGeneration,
 	// StageFrozen, InstallCommitted, DropFrozen, Close). They do their disk
 	// IO holding only cycleMu, which MultiGet and Write never take, and hold mu
 	// or commitMu just long enough to swap pointers.
@@ -223,10 +223,11 @@ func Open(ctx context.Context, cfg Config) (*Engine, error) {
 	// a retirement whose deletion did not finish; its staging becomes an
 	// orphan once the generation is gone, and removeOrphanStaging takes it
 	e.removeRetired(ctx)
-	gens, err := existingGenerations(cfg.Dir)
+	found, err := existingGenerations(cfg.Dir)
 	if err != nil {
 		return nil, err
 	}
+	gens := found
 	if len(gens) == 0 {
 		gens = []Generation{1}
 	}
@@ -244,7 +245,7 @@ func Open(ctx context.Context, cfg Config) (*Engine, error) {
 		opened = append(opened, g)
 	}
 	e.active, e.frozen = opened[0], opened[1:]
-	if err := e.removeOrphanStaging(gens); err != nil {
+	if err := e.removeOrphanStaging(found); err != nil {
 		for _, g := range opened {
 			g.db.Close()
 		}
@@ -258,7 +259,7 @@ func Open(ctx context.Context, cfg Config) (*Engine, error) {
 }
 
 func existingGenerations(dir string) ([]Generation, error) {
-	gens, err := dirsWithPrefix(dir, incrementDirPrefix)
+	gens, err := dirsWithPrefix(dir, generationDirPrefix)
 	if err != nil {
 		return nil, err
 	}

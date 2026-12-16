@@ -125,6 +125,7 @@ type MetaView interface {
 	GetSegment(segmentID int64) (*datapb.SegmentInfo, bool)
 	GetSegmentsByIDs(segmentIDs []int64) map[int64]*datapb.SegmentInfo
 	GetAllSegments() map[int64]*datapb.SegmentInfo
+	RangeAllSegments(fn func(*datapb.SegmentInfo) bool)
 	GetSegments(collectionID int64) map[int64]*datapb.SegmentInfo
 	GetSegmentsByChannel(channel string) map[int64]*datapb.SegmentInfo
 
@@ -262,6 +263,10 @@ func (s *metaStore) GetSegmentsByIDs(segmentIDs []int64) map[int64]*datapb.Segme
 
 func (s *metaStore) GetAllSegments() map[int64]*datapb.SegmentInfo {
 	return s.segments.Load().all()
+}
+
+func (s *metaStore) RangeAllSegments(fn func(*datapb.SegmentInfo) bool) {
+	s.segments.Load().rangeAll(fn)
 }
 
 func (s *metaStore) GetSegments(collectionID int64) map[int64]*datapb.SegmentInfo {
@@ -735,7 +740,7 @@ func (s *metaStore) LoadFromCatalog(ctx context.Context, collectionIDs []int64, 
 
 func (s *metaStore) emitSegmentMetrics() {
 	metrics.DataCoordNumSegments.Reset()
-	s.segments.Load().rangeAll(func(segment *datapb.SegmentInfo) {
+	s.segments.Load().rangeAllUnlocked(func(segment *datapb.SegmentInfo) {
 		labels := segMetricLabels(segment)
 		metrics.DataCoordNumSegments.WithLabelValues(labels[:]...).Inc()
 

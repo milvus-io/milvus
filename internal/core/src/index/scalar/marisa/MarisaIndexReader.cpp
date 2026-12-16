@@ -440,6 +440,13 @@ MarisaIndexReader::Lookup(int64_t offset) const {
     return std::string(value);
 }
 
+bool
+MarisaIndexReader::HasValueLookup() const {
+    // Marisa reconstructs values from the trie directly; Lookup has no
+    // value_lookup gate and only nulls out null keys.
+    return true;
+}
+
 void
 MarisaIndexReader::Gather(
     const int64_t* offsets,

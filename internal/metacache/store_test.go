@@ -109,6 +109,27 @@ func TestStore_GetAllSegments(t *testing.T) {
 	assert.Len(t, result, 2)
 }
 
+func TestStore_RangeAllSegments(t *testing.T) {
+	s := NewMetaStore(nil)
+	s.PutSegment(&datapb.SegmentInfo{ID: 1, CollectionID: 100, InsertChannel: "ch-0", State: commonpb.SegmentState_Flushed})
+	s.PutSegment(&datapb.SegmentInfo{ID: 2, CollectionID: 100, InsertChannel: "ch-0", State: commonpb.SegmentState_Flushed})
+	s.PutSegment(&datapb.SegmentInfo{ID: 3, CollectionID: 200, InsertChannel: "ch-1", State: commonpb.SegmentState_Growing})
+
+	visited := make(map[int64]bool)
+	s.RangeAllSegments(func(seg *datapb.SegmentInfo) bool {
+		visited[seg.GetID()] = true
+		return true
+	})
+	assert.Equal(t, map[int64]bool{1: true, 2: true, 3: true}, visited)
+
+	count := 0
+	s.RangeAllSegments(func(seg *datapb.SegmentInfo) bool {
+		count++
+		return false
+	})
+	assert.Equal(t, 1, count)
+}
+
 func TestStore_LoadSegments(t *testing.T) {
 	s := NewMetaStore(nil)
 	segments := []*datapb.SegmentInfo{

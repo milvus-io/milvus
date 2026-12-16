@@ -56,12 +56,6 @@ def pytest_addoption(parser):
         help="Explicit verified proxy.maxArrayCapacity for isolated L3 StructArray boundary tests",
     )
     parser.addoption(
-        "--struct-storage-mode",
-        choices=("v3", "v2"),
-        default=None,
-        help="Specify the deployed storage mode for StructArray import tests (v3 snapshot by default, v2 binlog)",
-    )
-    parser.addoption(
         "--run-pyudf-disabled",
         action="store_true",
         default=False,
