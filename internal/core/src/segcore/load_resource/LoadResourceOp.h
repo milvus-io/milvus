@@ -59,6 +59,8 @@ struct ResolvedProjection {
     uint64_t bytes{}, rows{}, max_file_bytes{}, max_file_rows{};
     bool mmap{};
     bool unknown_membership{};
+    // UnknownGroupFallbackOp counts physical mappings, unlike its sample.
+    bool mmap_counted_by_fallback{};
 };
 
 struct LoadIndexOp {

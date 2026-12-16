@@ -361,7 +361,8 @@ struct EstimateOp {
             const bool disk = planned ? op.mmap : input->mmap;
             const bool heap =
                 planned ? op.heap : !input->mmap || input->unknown_membership;
-            AddReaderMetadata(*input, disk, ledger);
+            AddReaderMetadata(
+                *input, disk && !input->mmap_counted_by_fallback, ledger);
             if (op.deferred) {
                 continue;
             }

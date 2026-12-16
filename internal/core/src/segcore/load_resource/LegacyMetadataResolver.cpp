@@ -689,6 +689,7 @@ LegacyMetadataResolver::ResolveUnknown() {
         input.rows = input.max_file_rows = projection_rows;
     }
     Inspect(input);
+    input.mmap_counted_by_fallback = true;
     plan.ops.emplace_back(
         UnknownGroupFallbackOp{&input,
                                unknown_mmap_count,
