@@ -48,5 +48,7 @@ struct LoadExecutionContext {
     InstallColumnGroups();
     void
     InstallExternalColumns();
+    void
+    InstallIndexes();
 };
 }  // namespace milvus::segcore

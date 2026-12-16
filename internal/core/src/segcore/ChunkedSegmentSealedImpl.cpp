@@ -9888,30 +9888,8 @@ ChunkedSegmentSealedImpl::StageLoadDiff(
     milvus::monitor::SegmentLoadTiming* timing) {
     milvus::tracer::TraceContext trace_ctx;
 
-    milvus::monitor::SegmentLoadTiming::SwitchTo(
-        timing, milvus::monitor::SegmentLoadPhase::Indexes);
-    CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::ApplyLoadDiff()");
-    if (!diff.indexes_to_load.empty()) {
-        LoadBatchIndexes(trace_ctx,
-                         diff.indexes_to_load,
-                         schema_snapshot,
-                         op_ctx,
-                         false,
-                         committer);
-    }
-
-    CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::ApplyLoadDiff()");
-    if (!diff.indexes_to_replace.empty()) {
-        LoadBatchIndexes(trace_ctx,
-                         diff.indexes_to_replace,
-                         schema_snapshot,
-                         op_ctx,
-                         true,
-                         committer);
-    }
-
-    // Migrated batches run here in registration order. Expand this range
-    // as adjacent phases move out of StageLoadDiff.
+    // All payload work must come from the same actions used by admission.
+    // Adding a direct loader here silently bypasses its resource estimate.
     LoadExecutionContext ctx{*this, op_ctx, segment_load_info, diff,
                              schema_snapshot, committer, trace_ctx};
     for (const auto& action : actions) {
@@ -9919,7 +9897,6 @@ ChunkedSegmentSealedImpl::StageLoadDiff(
         CheckCancellation(op_ctx, id_, "ExecuteLoadAction");
         action->Execute(ctx);
     }
-
 }
 
 void

@@ -31,48 +31,6 @@ namespace milvus::segcore::load_resource {
 namespace {
 using Backings = LegacyMetadataResolver::Backings;
 
-// A lazy scalar index becomes resident when a text build gathers from it.
-void
-AddIndexes(PreparedResourcePlan& plan, const LoadDiff& diff) {
-    auto add_indexes = [&](const auto& indexes) {
-        for (const auto& [id, entries] : indexes) {
-            for (const auto& index : entries) {
-                if (index.use_lazy_slot) {
-                    const auto build = diff.text_indexes_to_create.find(id);
-                    if (build == diff.text_indexes_to_create.end() ||
-                        !build->second.reads_scalar_index) {
-                        continue;
-                    }
-                }
-                if (!plan.fields->has_field(FieldId(index.schema.fieldid()))) {
-                    continue;
-                }
-                LoadIndexOp op;
-                auto* info = &op.info;
-                *info->mutable_field() = index.schema;
-                info->set_enable_mmap(index.enable_mmap);
-                info->set_index_engine_version(index.index_engine_version);
-                info->set_index_file_size(index.index_size);
-                info->set_num_rows(index.num_rows);
-                if (index.encrypted.has_value()) {
-                    info->set_encryption_state(
-                        *index.encrypted
-                            ? proto::index::INDEX_ENCRYPTION_ENCRYPTED
-                            : proto::index::INDEX_ENCRYPTION_PLAIN);
-                }
-                for (const auto& [key, value] : index.index_params) {
-                    (*info->mutable_index_params())[key] = value;
-                }
-                plan.ops.emplace_back(std::move(op));
-            }
-        }
-    };
-    // TODO(plan): Capture whether a retained scalar slot used for text
-    // construction still needs materialization. It has no load action here.
-    add_indexes(diff.indexes_to_load);
-    add_indexes(diff.indexes_to_replace);
-}
-
 }  // namespace
 
 PreparedResourcePlan
@@ -115,7 +73,6 @@ BuildPreparedResourcePlan(const SegmentLoadInfo& target,
         }
     }
 
-    AddIndexes(plan, diff);
     BuildInterimIndexOp interim;
     for (const auto& ids : diff.interim_indexes_to_build) {
         for (const auto id : ids) {
