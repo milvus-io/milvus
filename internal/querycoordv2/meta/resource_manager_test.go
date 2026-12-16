@@ -19,6 +19,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -85,12 +86,8 @@ func TestResourceManager(t *testing.T) {
 
 func TestLoadDemandMetricsFollowResourceGroupLifecycle(t *testing.T) {
 	const rgName = "load-demand-metrics-lifecycle"
-	metrics.QueryCoordLoadDemandMemoryBytes.DeleteLabelValues(rgName)
-	metrics.QueryCoordLoadDemandDiskBytes.DeleteLabelValues(rgName)
-	t.Cleanup(func() {
-		metrics.QueryCoordLoadDemandMemoryBytes.DeleteLabelValues(rgName)
-		metrics.QueryCoordLoadDemandDiskBytes.DeleteLabelValues(rgName)
-	})
+	metrics.DeleteQueryCoordLoadDemand(rgName)
+	t.Cleanup(func() { metrics.DeleteQueryCoordLoadDemand(rgName) })
 
 	catalog := metastoremocks.NewQueryCoordCatalog(t)
 	catalog.EXPECT().RemoveResourceGroup(mock.Anything, rgName).Return(nil).Once()
@@ -98,14 +95,24 @@ func TestLoadDemandMetricsFollowResourceGroupLifecycle(t *testing.T) {
 	manager := NewResourceManager(catalog, nodeMgr)
 	manager.setupInMemResourceGroup(NewResourceGroup(rgName, newResourceGroupConfig(0, 0), nodeMgr))
 
-	require.True(t, metrics.QueryCoordLoadDemandMemoryBytes.DeleteLabelValues(rgName))
-	require.True(t, metrics.QueryCoordLoadDemandDiskBytes.DeleteLabelValues(rgName))
+	for _, source := range []string{metrics.LoadDemandSourceLoad, metrics.LoadDemandSourceImport} {
+		require.True(t, metrics.QueryCoordLoadDemandMemoryBytes.DeleteLabelValues(rgName, source))
+		require.True(t, metrics.QueryCoordLoadDemandDiskBytes.DeleteLabelValues(rgName, source))
+	}
 
-	metrics.QueryCoordLoadDemandMemoryBytes.WithLabelValues(rgName).Add(0)
-	metrics.QueryCoordLoadDemandDiskBytes.WithLabelValues(rgName).Add(0)
+	metrics.InitQueryCoordLoadDemand(rgName)
+	record := manager.ImportDemandRecorder(rgName)
+	require.NotNil(t, record)
 	require.NoError(t, manager.DropResourceGroup(context.Background(), rgName))
-	require.False(t, metrics.QueryCoordLoadDemandMemoryBytes.DeleteLabelValues(rgName))
-	require.False(t, metrics.QueryCoordLoadDemandDiskBytes.DeleteLabelValues(rgName))
+	require.Nil(t, manager.ImportDemandRecorder(rgName))
+	for _, source := range []string{metrics.LoadDemandSourceLoad, metrics.LoadDemandSourceImport} {
+		require.False(t, metrics.QueryCoordLoadDemandMemoryBytes.DeleteLabelValues(rgName, source))
+		require.False(t, metrics.QueryCoordLoadDemandDiskBytes.DeleteLabelValues(rgName, source))
+	}
+	manager.setupInMemResourceGroup(NewResourceGroup(rgName, newResourceGroupConfig(0, 0), nodeMgr))
+	record(10, 20)
+	require.Zero(t, testutil.ToFloat64(metrics.QueryCoordLoadDemandMemoryBytes.WithLabelValues(rgName, metrics.LoadDemandSourceImport)))
+	require.Zero(t, testutil.ToFloat64(metrics.QueryCoordLoadDemandDiskBytes.WithLabelValues(rgName, metrics.LoadDemandSourceImport)))
 }
 
 func (suite *ResourceManagerSuite) TestValidateConfiguration() {

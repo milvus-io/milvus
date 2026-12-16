@@ -91,7 +91,10 @@ func NewMixCoordServer(c context.Context, factory dependency.Factory) (*mixCoord
 	ctx, cancel := context.WithCancel(c)
 	rootCoordServer, _ := rootcoord.NewCore(ctx, factory)
 	queryCoordServer, _ := querycoordv2.NewQueryCoord(c)
-	dataCoordServer := datacoord.CreateServer(c, factory, datacoord.WithIndexDefinitionsChanged(queryCoordServer.IndexDefinitionsChanged))
+	dataCoordServer := datacoord.CreateServer(c, factory,
+		datacoord.WithIndexDefinitionsChanged(queryCoordServer.IndexDefinitionsChanged),
+		datacoord.WithImportLoadDemandRecorder(queryCoordServer.GetImportLoadDemandRecorder),
+	)
 
 	return &mixCoordImpl{
 		ctx:              ctx,

@@ -87,7 +87,7 @@ func (s *ImportCheckerSuite) SetupTest() {
 		}, nil
 	}).Maybe()
 
-	checker := NewImportChecker(context.TODO(), meta, broker, s.alloc, importMeta, ci, handler).(*importChecker)
+	checker := NewImportChecker(context.TODO(), meta, broker, s.alloc, importMeta, ci, handler, nil).(*importChecker)
 	s.checker = checker
 
 	job := &importJob{
@@ -222,7 +222,7 @@ func (s *ImportCheckerSuite) TestCheckJob() {
 	catalog.EXPECT().AddSegment(mock.Anything, mock.Anything).Return(nil)
 	catalog.EXPECT().AlterSegments(mock.Anything, mock.Anything).Return(nil)
 	catalog.EXPECT().SaveChannelCheckpoint(mock.Anything, mock.Anything, mock.Anything).Return(nil)
-	targetSegmentIDs := make([]int64, 0)
+	var originalSegmentIDs, targetSegmentIDs []int64
 	for _, t := range importTasks {
 		segment := &SegmentInfo{
 			SegmentInfo: &datapb.SegmentInfo{
@@ -239,6 +239,7 @@ func (s *ImportCheckerSuite) TestCheckJob() {
 		err = s.importMeta.UpdateTask(context.TODO(), t.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_Completed),
 			UpdateSegmentIDs([]int64{segment.GetID()}), UpdateStatsSegmentIDs([]int64{targetSegmentID}))
 		s.NoError(err)
+		originalSegmentIDs = append(originalSegmentIDs, segment.GetID())
 		targetSegmentIDs = append(targetSegmentIDs, targetSegmentID)
 		err = s.checker.meta.UpdateChannelCheckpoint(context.TODO(), segment.GetInsertChannel(), &msgpb.MsgPosition{MsgID: []byte{0}})
 		s.NoError(err)
@@ -271,8 +272,31 @@ func (s *ImportCheckerSuite) TestCheckJob() {
 	s.checker.checkSortingJob(job)
 	s.Equal(internalpb.ImportJobState_IndexBuilding, s.importMeta.GetJob(context.TODO(), job.GetJobID()).GetState())
 
-	// test check IndexBuilding job
+	// Record outputs only after the completion state has been durably saved.
+	observedCalls := 0
+	s.checker.getImportLoadDemandRecorder = func(ctx context.Context, collectionID int64) func([]int64) {
+		s.Equal(job.GetCollectionID(), collectionID)
+		s.Equal(internalpb.ImportJobState_Completed, s.importMeta.GetJob(ctx, job.GetJobID()).GetState())
+		return func(ids []int64) {
+			observedCalls++
+			s.ElementsMatch(append(originalSegmentIDs, targetSegmentIDs...), ids)
+			for _, id := range ids {
+				s.False(s.checker.meta.GetSegment(ctx, id).GetIsImporting())
+			}
+		}
+	}
+	catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Unset()
+	catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(errors.New("completion write failed")).Once()
+	catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil).Once()
+	job = s.importMeta.GetJob(context.TODO(), s.jobID)
 	s.checker.checkIndexBuildingJob(job)
+	s.Equal(internalpb.ImportJobState_IndexBuilding, s.importMeta.GetJob(context.TODO(), s.jobID).GetState())
+	s.Zero(observedCalls)
+	s.checker.checkIndexBuildingJob(job)
+	s.Equal(1, observedCalls)
+	// A stale checker invocation sees a successful no-op from UpdateJob.
+	s.checker.checkIndexBuildingJob(job)
+	s.Equal(1, observedCalls)
 	for _, t := range importTasks {
 		task := s.importMeta.GetTask(context.TODO(), t.GetTaskID())
 		for _, id := range task.(*importTask).GetSegmentIDs() {
@@ -597,7 +621,7 @@ func TestImportCheckerCompaction(t *testing.T) {
 	cim := NewMockCompactionInspector(t)
 	handler := NewNMockHandler(t)
 
-	checker := NewImportChecker(context.TODO(), meta, broker, alloc, importMeta, cim, handler).(*importChecker)
+	checker := NewImportChecker(context.TODO(), meta, broker, alloc, importMeta, cim, handler, nil).(*importChecker)
 
 	job := &importJob{
 		ImportJob: &datapb.ImportJob{

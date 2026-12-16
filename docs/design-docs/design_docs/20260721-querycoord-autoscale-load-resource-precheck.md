@@ -271,19 +271,27 @@ responsible for those node-level decisions.
 
 ### Demand metrics
 
-QueryCoord exposes two counters, each with the single application label `rg`:
+QueryCoord exposes two counters with application labels `rg` and `source`:
 
 | Metric | Meaning |
 |---|---|
-| `milvus_querycoord_load_demand_memory_bytes` | Cumulative accepted incremental memory demand whose load-config broadcast returned success. |
-| `milvus_querycoord_load_demand_disk_bytes` | Cumulative accepted incremental local-disk demand whose load-config broadcast returned success. |
+| `milvus_querycoord_load_demand_memory_bytes` | Cumulative estimated incremental memory demand. |
+| `milvus_querycoord_load_demand_disk_bytes` | Cumulative estimated incremental local-disk demand. |
 
-A counter increases only when precheck produces positive accepted demand and
-the broadcast succeeds. Disabled checks, unchanged configurations, zero demand,
-metadata or estimation failures, resource rejections, and failed broadcasts
-produce no increment. Fail-open requests caused by unavailable capacity metrics
-retain their estimated demand and increment counters after successful broadcast.
-Load completion and release do not decrement the counters.
+`source="load"` records positive demand after a successful load-config broadcast.
+Disabled checks, unchanged configurations, zero demand, metadata or estimation
+failures, resource rejections, and failed broadcasts produce no increment.
+Fail-open requests caused by unavailable capacity metrics retain their estimated
+demand and increment counters after a successful broadcast.
+
+`source="import"` records demand for loaded partitions after DataCoord clears
+the importing flags and persists `Completed`. The checker supplies both the
+original and sorted segment IDs of the job when `precheckEnabled` is enabled.
+
+QueryCoord synchronously intersects the candidates with `GetRecoveryInfoV2` for loaded
+partitions, estimates the matching segments with the Load estimator and loaded
+fields, and records demand by replica count per RG. Import skips capacity
+admission. Load completion and release do not decrement the counters.
 
 Default and named RG series are initialized at zero during registration and
 RG setup; RG deletion removes the corresponding series. The dashboard
@@ -296,9 +304,11 @@ to avoid acting repeatedly on the same demand or counting demand already
 reflected in usage. Overlapping rolling-window queries are not a one-time
 consumption protocol.
 
-Counters are best-effort telemetry. A process failure between broadcast,
-recording, and scraping can lose an observation; the metric is not a durable
-event log or a ledger of outstanding loads.
+Counters are best-effort telemetry. A process failure between an operation's
+completion, recording, and scraping can lose an observation. An estimation
+error skips the observation without affecting import success. Compaction can
+replace an output before recovery reads it. A concurrent Load can also observe
+a different segment set from the import completion check.
 
 ### Failure and response semantics
 
@@ -334,7 +344,7 @@ All four settings are refreshable:
 
 | Key under `queryCoord.autoscale` | Meaning |
 |---|---|
-| `precheckEnabled` | Enable resource precheck and accepted-demand recording. |
+| `precheckEnabled` | Enable load resource precheck and demand recording for Load and Import. |
 | `enabled` | Allow admission using global autoscale upper bounds. |
 | `maxMemoryLimit` | Maximum global QN physical memory capacity after scaling, in GiB. |
 | `maxDiskLimit` | Maximum sum of Worker QN `LOCAL_STORAGE_SIZE` quotas after scaling, in GiB. |
