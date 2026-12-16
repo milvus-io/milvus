@@ -29,5 +29,8 @@ struct LoadExecutionContext {
     const SealedFieldLayoutPtr& schema_snapshot;
     ChunkedSegmentSealedImpl::StagedStateCommitter& committer;
     milvus::tracer::TraceContext& trace_ctx;
+
+    void
+    InstallJsonStats(const decltype(LoadDiff::json_stats_to_load)& files);
 };
 }  // namespace milvus::segcore
