@@ -2328,7 +2328,7 @@ func TestGenSnapshot_IncludesV3ManifestOnlySegment(t *testing.T) {
 		},
 	}
 
-	seedCollections(handler.s, &meta.CollectionInfo{
+	collection := meta.CollectionInfo{
 		ID:                 200,
 		Schema:             schema,
 		ShardsNum:          1,
@@ -2336,7 +2336,8 @@ func TestGenSnapshot_IncludesV3ManifestOnlySegment(t *testing.T) {
 		VChannelNames:      []string{"ch-1"},
 		Partitions:         []int64{0},
 		PartitionIDsByName: map[string]int64{"_default": 0},
-	})
+	}
+	seedCollections(handler.s, &collection)
 
 	positions := []*msgpb.MsgPosition{
 		{ChannelName: "ch-1", Timestamp: 1000, MsgID: []byte{1}},
@@ -2394,7 +2395,11 @@ func TestGenSnapshot_IncludesV3ManifestOnlySegment(t *testing.T) {
 	require.Nil(t, snapshotData.Segments[0].GetFieldLogicalSizes())
 
 	manifestSeg.FieldLogicalSizesManifest = manifestSeg.ManifestPath
-	schema.Fields[0].ExternalField = "source_column"
+	// Published collection schemas are immutable. Publish a new external view.
+	external := collection
+	external.Schema = typeutil.Clone(schema)
+	external.Schema.Fields[0].ExternalField = "source_column"
+	seedCollections(handler.s, &external)
 	snapshotData, err = handler.GenSnapshot(context.Background(), 200, positions)
 	require.NoError(t, err)
 	require.Nil(t, snapshotData.Segments[0].GetFieldLogicalSizes())
