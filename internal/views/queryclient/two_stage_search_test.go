@@ -2,6 +2,7 @@ package queryclient
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"sync"
 	"testing"
@@ -16,12 +17,21 @@ import (
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
+
+func annPlan(t *testing.T, field int64, info *planpb.QueryInfo) []byte {
+	t.Helper()
+	data, err := proto.Marshal(&planpb.PlanNode{Node: &planpb.PlanNode_VectorAnns{VectorAnns: &planpb.VectorANNS{FieldId: field, QueryInfo: info, Predicates: &planpb.Expr{}}}})
+	require.NoError(t, err)
+	return data
+}
 
 func enableTwoStageSearch(t *testing.T) {
 	paramtable.Init()
@@ -36,6 +46,7 @@ func enableTwoStageSearch(t *testing.T) {
 func twoStageResponse(id qviews.ShardID) *viewpb.GetQueryPlanResponse {
 	plan := newTestSearchQueryPlan(id, &viewpb.QueryPlanMVCC{GrowingTimetick: 100, TransformingTimetick: 90})
 	plan.GetLegacySearchRequest().Topk = 5
+	plan.GetLegacySearchRequest().SerializedExprPlan = []byte("plan")
 	plan.GetLegacySearchRequest().SearchType = internalpb.SearchType_PURE_ANN_SEARCH_WITH_FILTER
 	plan.GetLegacySearchRequest().SchemaVersion = 7
 	plan.WorkNodes[0].SegmentSelection = &viewpb.SegmentSelection{Mode: viewpb.SegmentSelection_Include, SegmentIds: []int64{10, 20}}
@@ -59,7 +70,7 @@ func TestTwoStageSearchStatistics(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			id := qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}
 			planResponse := twoStageResponse(id)
-			plan := planResponse.GetPrimary().GetPlan()
+			plan := planResponse.Primary.GetPlan()
 			original := proto.Clone(plan.GetLegacySearchRequest())
 			service := &fakeViewQueryServiceClient{}
 			calls := 0
@@ -79,7 +90,7 @@ func TestTwoStageSearchStatistics(t *testing.T) {
 			tune := mockey.Mock(optimizers.OptimizeSearchParams).To(func(_ context.Context, req *querypb.SearchRequest, _ optimizers.QueryHook, segments int, second bool, dim func(int64) int64, index string) (*querypb.SearchRequest, error) {
 				optimized = true
 				require.Equal(t, 2, segments)
-				require.True(t, second)
+				require.Equal(t, tc.completed, second)
 				require.EqualValues(t, 3, req.TotalChannelNum)
 				require.EqualValues(t, 128, dim(0))
 				require.Equal(t, "HNSW", index)
@@ -88,18 +99,18 @@ func TestTwoStageSearchStatistics(t *testing.T) {
 			}).Build()
 			defer tune.UnPatch()
 			client := newShardViewQueryClient(1, nil, service)
-			var stage twoStageSearch
-			err := client.prepareTwoStageSearch(t.Context(), planResponse.Primary, id, 3, &stage)
+			var stage searchOptimization
+			err := client.prepareSearchOptimization(t.Context(), planResponse.Primary, id, 3, &stage, nil)
 			require.Equal(t, tc.wantErr, err != nil)
-			require.Equal(t, tc.completed, stage.completed)
-			require.Equal(t, tc.completed, optimized)
+			require.Equal(t, tc.completed, stage.stages[0].completed)
+			require.Equal(t, !tc.wantErr, optimized)
 			require.Equal(t, 1, calls)
 			if tc.completed {
 				require.EqualValues(t, 3, plan.GetLegacySearchRequest().Topk)
 			}
 			require.EqualValues(t, 5, original.(*internalpb.SearchRequest).Topk)
 			response := &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{}}
-			stage.mergeFeatures(qviews.NewQueryNode(11), response)
+			stage.stages[0].mergeFeatures(qviews.NewQueryNode(11), response)
 			bit, _ := featureusage.ExecBit(featureusage.FeatureTwoStageSearch)
 			require.Equal(t, tc.completed, response.LegacyResults.FeatureBits&bit != 0)
 			require.NotZero(t, response.LegacyResults.FeatureBits&1)
@@ -118,7 +129,7 @@ func TestTwoStageSearchRetriesEntireAttempt(t *testing.T) {
 	patchPlan := mockey.Mock((*fakeQueryPlanClient).GetQueryPlan).To(func(_ *fakeQueryPlanClient, _ context.Context, _ qviews.ShardID, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 		plans++
 		planResponse := twoStageResponse(id)
-		plan := planResponse.GetPrimary().GetPlan()
+		plan := planResponse.Primary.GetPlan()
 		plan.WorkNodes = plan.WorkNodes[:1]
 		plan.Version.QueryVersion = int64(plans)
 		return planResponse, nil
@@ -148,7 +159,7 @@ func TestTwoStageSearchRetriesEntireAttempt(t *testing.T) {
 	defer client.replicas.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	plan, err := client.Search(ctx, &ShardSearchRequest{VChannel: id.VChannel, Req: twoStageResponse(id).GetPrimary().GetPlan().GetLegacySearchRequest(), Reducer: fakeSearchResultReducer{}})
+	plan, err := client.Search(ctx, &ShardSearchRequest{VChannel: id.VChannel, Req: twoStageResponse(id).Primary.GetPlan().GetLegacySearchRequest(), Reducer: fakeSearchResultReducer{}})
 	require.NoError(t, err)
 	require.Equal(t, 2, plans)
 	require.Equal(t, 2, filters)
@@ -162,7 +173,8 @@ func TestTwoStageSearchSkipsIneligibleRequests(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			id := qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}
 			planResponse := twoStageResponse(id)
-			plan := planResponse.GetPrimary().GetPlan()
+			plan := planResponse.Primary.GetPlan()
+			plan.GetLegacySearchRequest().SerializedExprPlan = annPlan(t, 101, &planpb.QueryInfo{Topk: 5})
 			switch name {
 			case "no-sealed":
 				planResponse.Primary.ClientOptimizeInfo.SearchOptimization = nil
@@ -172,16 +184,17 @@ func TestTwoStageSearchSkipsIneligibleRequests(t *testing.T) {
 				plan.GetLegacySearchRequest().Topk = 0
 			case "hybrid":
 				plan.GetLegacySearchRequest().IsAdvanced = true
+				plan.GetLegacySearchRequest().SubReqs = []*internalpb.SubSearchRequest{{Skip: true}}
 			case "disabled":
 				require.NoError(t, paramtable.Get().Save(paramtable.Get().AutoIndexConfig.TwoStageSearchEnabled.Key, "false"))
 				defer paramtable.Get().Save(paramtable.Get().AutoIndexConfig.TwoStageSearchEnabled.Key, "true")
 			}
 			// No service is installed: entering the filter round would panic.
 			client := newShardViewQueryClient(1, nil, nil)
-			var stage twoStageSearch
-			require.NoError(t, client.prepareTwoStageSearch(t.Context(), planResponse.Primary, id, 1, &stage))
-			require.False(t, stage.completed)
-			require.Nil(t, stage.filters)
+			var stage searchOptimization
+			require.NoError(t, client.prepareSearchOptimization(t.Context(), planResponse.Primary, id, 1, &stage, nil))
+			require.False(t, stage.stages[0].completed)
+			require.Nil(t, stage.stages[0].filters)
 		})
 	}
 }
@@ -203,8 +216,8 @@ func TestTwoStageSearchCancellationJoinsFilterWorkers(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	client := newShardViewQueryClient(1, nil, service)
-	var stage twoStageSearch
-	go func() { done <- client.prepareTwoStageSearch(ctx, planResponse.Primary, id, 1, &stage) }()
+	var stage searchOptimization
+	go func() { done <- client.prepareSearchOptimization(ctx, planResponse.Primary, id, 1, &stage, nil) }()
 	<-entered
 	cancel()
 	require.ErrorIs(t, <-done, context.Canceled)
@@ -213,7 +226,7 @@ func TestTwoStageSearchCancellationJoinsFilterWorkers(t *testing.T) {
 	default:
 		t.Fatal("returned before filter worker exited")
 	}
-	require.False(t, stage.completed)
+	require.False(t, stage.stages[0].completed)
 }
 
 func TestTwoStageSearchMergesFilterCostsOnlyIntoItsWorker(t *testing.T) {
@@ -272,7 +285,7 @@ func TestTwoStageSearchStreams(t *testing.T) {
 						require.Equal(t, []byte("optimized"), req.GetLegacyReq().GetSerializedExprPlan())
 						require.True(t, req.GetExecutionOptions().GetEnableExprCache())
 					} else {
-						require.Equal(t, []byte("original"), req.GetLegacyReq().GetSerializedExprPlan())
+						require.Equal(t, []byte("optimized"), req.GetLegacyReq().GetSerializedExprPlan())
 						require.Nil(t, req.GetExecutionOptions())
 					}
 					return &fakeSearchStream{recv: recv}, nil
@@ -500,4 +513,298 @@ func TestLegacyTwoStageSearchChannelCountWithRetry(t *testing.T) {
 			require.Equal(t, []int32{2, 2, 2}, counts)
 		})
 	}
+}
+
+type tuningHook struct {
+	optimizers.QueryHook
+	params map[string]any
+	rows   [][]int64
+}
+
+func (h *tuningHook) Run(params map[string]any) error {
+	h.params = params
+	params[common.SearchParamKey] = `{"ef":42}`
+	return nil
+}
+
+func (h *tuningHook) CalculateEffectiveSegmentNum(rows []int64, topk int64) int {
+	h.rows = append(h.rows, append([]int64(nil), rows...))
+	effective := 0
+	for _, row := range rows {
+		if row >= topk {
+			effective++
+		}
+	}
+	return effective
+}
+
+func saveTuningSetting(t *testing.T, key, value string) {
+	t.Helper()
+	cfg := paramtable.Get()
+	old := cfg.GetWithDefault(key, "")
+	require.NoError(t, cfg.Save(key, value))
+	t.Cleanup(func() { require.NoError(t, cfg.Save(key, old)) })
+}
+
+func TestANNAdmissionAndTuning(t *testing.T) {
+	enableTwoStageSearch(t)
+	cfg := &paramtable.Get().AutoIndexConfig
+	saveTuningSetting(t, cfg.Enable.Key, "true")
+	saveTuningSetting(t, cfg.TwoStageSearchMinNumSegments.Key, "2")
+	for _, tc := range []struct {
+		name               string
+		rows               []int64
+		filters, effective int
+	}{
+		{"disabled", []int64{5, 6}, 0, 2},
+		{"below", []int64{4, 7}, 0, 1},
+		{"threshold", []int64{5, 7}, 1, 1},
+		{"legacy-view", nil, 1, 1},
+		{"misaligned", []int64{7}, 1, 1},
+		{"legacy-sn", nil, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "disabled" {
+				saveTuningSetting(t, cfg.TwoStageSearchEnabled.Key, "false")
+			}
+			id := qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}
+			response := twoStageResponse(id)
+			response.Primary.ClientOptimizeInfo.SearchOptimization.SealedSegmentRowCounts = tc.rows
+			if tc.name == "legacy-sn" {
+				response.Primary.ClientOptimizeInfo = nil
+			}
+			req := response.Primary.Plan.GetLegacySearchRequest()
+			req.SerializedExprPlan = annPlan(t, 101, &planpb.QueryInfo{Topk: 5, GroupByFieldId: -1, SearchParams: "{}"})
+			req.IsTopkReduce = true
+			calls := 0
+			service := &adaptiveTestService{search: func(_ context.Context, _ qviews.WorkNode, r *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+				calls++
+				require.True(t, r.GetExecutionOptions().GetFilterOnly())
+				return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success(), SealedSegmentIDsSearched: []int64{10, 20}, FilterValidCounts: []int64{2, 6}}}, nil
+			}}
+			client := newShardViewQueryClient(1, nil, service)
+			hook := &tuningHook{}
+			client.queryHook = hook
+			var stage searchOptimization
+			require.NoError(t, client.prepareSearchOptimization(t.Context(), response.Primary, id, 0, &stage, nil))
+			require.Equal(t, tc.filters, calls)
+			require.Equal(t, tc.effective, hook.params[common.SegmentNumKey])
+			require.Equal(t, tc.filters == 0, hook.params[common.WithFilterKey])
+			if len(tc.rows) == 2 {
+				require.Equal(t, tc.rows, hook.rows[0])
+			}
+			if calls > 0 {
+				require.Equal(t, []int64{2, 6}, hook.rows[len(hook.rows)-1])
+			}
+			tuned := response.Primary.Plan.GetLegacySearchRequest()
+			require.False(t, tuned.IsTopkReduce)
+			require.True(t, req.IsTopkReduce)
+			var plan planpb.PlanNode
+			require.NoError(t, proto.Unmarshal(tuned.SerializedExprPlan, &plan))
+			require.JSONEq(t, `{"ef":42}`, plan.GetVectorAnns().GetQueryInfo().GetSearchParams())
+		})
+	}
+}
+
+func TestSingleStageKnowhereAndStrictGroup(t *testing.T) {
+	paramtable.Init()
+	cfg := paramtable.Get()
+	saveTuningSetting(t, cfg.AutoIndexConfig.TwoStageSearchEnabled.Key, "false")
+	saveTuningSetting(t, cfg.KnowhereConfig.Enable.Key, "true")
+	saveTuningSetting(t, cfg.QueryNodeCfg.StrictGroupStrategy.Key, "per_group")
+	key := cfg.KnowhereConfig.IndexParam.KeyPrefix + "TEST_INDEX.search.default_param"
+	require.NoError(t, cfg.Save(key, "0.5"))
+	defer cfg.Remove(key)
+	id := qviews.ShardID{ReplicaID: 1, VChannel: "p_1v0"}
+	response := twoStageResponse(id)
+	response.Primary.ClientOptimizeInfo.SearchOptimization.IndexType = "TEST_INDEX"
+	req := response.Primary.Plan.GetLegacySearchRequest()
+	req.IsTopkReduce, req.IsRecallEvaluation = true, true
+	req.SerializedExprPlan = annPlan(t, 101, &planpb.QueryInfo{Topk: 5, GroupByFieldId: 2, GroupSize: 3, StrictGroupSize: true, SearchParams: "{}"})
+	client := newShardViewQueryClient(1, nil, nil)
+	var stage searchOptimization
+	require.NoError(t, client.prepareSearchOptimization(t.Context(), response.Primary, id, 1, &stage, nil))
+	tuned := response.Primary.Plan.GetLegacySearchRequest()
+	require.False(t, tuned.GetIsTopkReduce())
+	require.False(t, tuned.GetIsRecallEvaluation())
+	var plan planpb.PlanNode
+	require.NoError(t, proto.Unmarshal(tuned.SerializedExprPlan, &plan))
+	var params map[string]any
+	require.NoError(t, json.Unmarshal([]byte(plan.GetVectorAnns().GetQueryInfo().GetSearchParams()), &params))
+	require.Equal(t, 0.5, params["default_param"])
+	require.Equal(t, "per_group", params[common.StrictGroupStrategyKey])
+}
+
+func TestHybridSearchTuningAcrossDispatchPaths(t *testing.T) {
+	enableTwoStageSearch(t)
+	setupTestReplicaRouting(t)
+	bit, _ := featureusage.ExecBit(featureusage.FeatureTwoStageSearch)
+	for _, path := range []string{"batch", "streams", "adaptive"} {
+		t.Run(path, func(t *testing.T) {
+			id := qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}
+			response := twoStageResponse(id)
+			plan := response.Primary.Plan
+			plan.WorkNodes = plan.WorkNodes[:1]
+			selected := &viewpb.SegmentSelection{Mode: viewpb.SegmentSelection_Include, SegmentIds: []int64{20}}
+			plan.WorkNodes[0].SubSelections = []*viewpb.SegmentSelection{{}, selected}
+			req := hybridStreamRequest()
+			req.IsTopkReduce = true
+			req.CollectSearchReadUsage = path != "streams"
+			for _, sub := range req.SubReqs {
+				sub.MetricType = "IP"
+				sub.Offset = 0
+				sub.SerializedExprPlan = annPlan(t, sub.FieldId, &planpb.QueryInfo{Topk: sub.Topk})
+			}
+			plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: proto.CloneOf(req)}
+			response.Primary.ClientOptimizeInfo = &viewpb.QueryPlanClientOptimizeInfo{SubSearchOptimizations: []*viewpb.SearchOptimizationInfo{
+				{SealedSegmentCount: 2, VectorDim: 101, SealedSegmentRowCounts: []int64{10, 20}},
+				{SealedSegmentCount: 1, VectorDim: 102, SealedSegmentRowCounts: []int64{20}},
+			}}
+			defer mockey.Mock(optimizers.OptimizeSearchParams).To(func(_ context.Context, r *querypb.SearchRequest, _ optimizers.QueryHook, n int, second bool, dim func(int64) int64, _ string) (*querypb.SearchRequest, error) {
+				field := r.Req.FieldId
+				if dim(field) != field || (field == 102) != second || n != int(103-field) {
+					return nil, merr.WrapErrServiceInternalMsg("unexpected tuning for field %d, segments %d, second %t", field, n, second)
+				}
+				r.Req.IsTopkReduce = false
+				r.Req.IsRecallEvaluation = !second
+				r.Req.SerializedExprPlan = []byte{byte(field)}
+				return r, nil
+			}).Build().UnPatch()
+			filterCalls := 0
+			ranked := func(field, topk int64) *internalpb.SearchResults {
+				result := newTestSearchChunk(topk, []int64{field, field + 10}, []float32{.9, .8})
+				result.ScannedRemoteBytes = 3
+				return result
+			}
+			service := &legacyServiceClient{
+				searchOnView: func(_ context.Context, _ qviews.WorkNode, r *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+					if r.GetExecutionOptions().GetFilterOnly() {
+						filterCalls++
+						require.False(t, r.LegacyReq.IsAdvanced)
+						require.EqualValues(t, 102, r.LegacyReq.FieldId)
+						require.EqualValues(t, 90, r.LegacyReq.MvccTimestamp)
+						require.True(t, proto.Equal(selected, r.SegmentSelection))
+						require.True(t, r.ExecutionOptions.EnableExprCache)
+						return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{
+							Status: merr.Success(), FilterValidCounts: []int64{6}, SealedSegmentIDsSearched: []int64{20}, ScannedRemoteBytes: 7, FeatureBits: 1,
+							SearchReadUsage: &internalpb.QueryReadUsage{DataBytes: 5},
+						}}, nil
+					}
+					require.True(t, r.LegacyReq.IsAdvanced)
+					require.False(t, r.LegacyReq.IsTopkReduce)
+					require.True(t, r.LegacyReq.IsRecallEvaluation)
+					require.Nil(t, r.ExecutionOptions)
+					require.Len(t, r.SubExecutionOptions, 2)
+					require.False(t, r.SubExecutionOptions[0].GetEnableExprCache())
+					require.True(t, r.SubExecutionOptions[1].GetEnableExprCache())
+					result := &internalpb.SearchResults{Status: merr.Success(), IsAdvanced: true, ScannedRemoteBytes: 6, SearchReadUsage: &internalpb.QueryReadUsage{DataBytes: 9}}
+					for i, sub := range r.LegacyReq.SubReqs {
+						require.Equal(t, []byte{byte(sub.FieldId)}, sub.SerializedExprPlan)
+						result.SubResults = append(result.SubResults, &internalpb.SubSearchResults{ReqIndex: int64(i), ResultData: ranked(sub.FieldId, sub.Topk).ResultData})
+					}
+					return &viewpb.SearchOnViewResponse{LegacyResults: result}, nil
+				},
+				searchOnViewStream: func(_ context.Context, _ qviews.WorkNode, r *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {
+					field := r.LegacyReq.FieldId
+					require.Equal(t, []byte{byte(field)}, r.LegacyReq.SerializedExprPlan)
+					require.Equal(t, field == 102, r.GetExecutionOptions().GetEnableExprCache())
+					require.Equal(t, field == 101, r.LegacyReq.IsRecallEvaluation)
+					require.False(t, r.LegacyReq.IsTopkReduce)
+					return &fakeSearchStream{recv: []fakeSearchStreamRecv{{chunk: ranked(field, r.LegacyReq.Topk)}}}, nil
+				},
+			}
+			client := newShardViewQueryClient(1, &fakeQueryPlanClient{plan: plan, clientOptimizeInfo: response.Primary.ClientOptimizeInfo}, service)
+			defer client.replicas.Close()
+			collector := &recordingSearchResultReducer{}
+			shardReq := &ShardSearchRequest{VChannel: id.VChannel, Req: req, Reducer: collector}
+			if path == "streams" {
+				streams, _, err := client.SearchStreams(t.Context(), shardReq, 4096)
+				require.NoError(t, err)
+				require.Len(t, streams, 2)
+				for i, stream := range streams {
+					defer stream.Close()
+					chunk, err := stream.Recv()
+					require.NoError(t, err)
+					require.Equal(t, i == 1, chunk.FeatureBits&bit != 0)
+					require.Equal(t, i == 1, chunk.FeatureBits&1 != 0)
+					require.EqualValues(t, 3+7*i, chunk.ScannedRemoteBytes)
+					require.Equal(t, []int64{101 + int64(i), 111 + int64(i)}, chunk.ResultData.Ids.GetIntId().Data)
+				}
+			} else {
+				if path == "adaptive" {
+					client.selectionConfig = adaptiveTestConfig
+				}
+				_, err := client.Search(t.Context(), shardReq)
+				require.NoError(t, err)
+				require.Len(t, collector.results, 1)
+				result := collector.results[0]
+				require.NotZero(t, result.FeatureBits&bit)
+				require.EqualValues(t, 13, result.ScannedRemoteBytes)
+				require.EqualValues(t, 14, result.SearchReadUsage.DataBytes)
+				require.Len(t, result.SubResults, 2)
+				for i, sub := range result.SubResults {
+					require.Equal(t, []int64{101 + int64(i), 111 + int64(i)}, sub.ResultData.Ids.GetIntId().Data)
+				}
+			}
+			require.Equal(t, 1, filterCalls)
+			require.True(t, req.IsTopkReduce)
+		})
+	}
+}
+
+func TestHybridConcurrentFiltersAndPartialFallback(t *testing.T) {
+	enableTwoStageSearch(t)
+	id := qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}
+	response := twoStageResponse(id)
+	req := hybridStreamRequest()
+	req.IsTopkReduce = true
+	for _, sub := range req.SubReqs {
+		sub.SearchType = internalpb.SearchType_PURE_ANN_SEARCH_WITH_FILTER
+		sub.SerializedExprPlan = annPlan(t, sub.FieldId, &planpb.QueryInfo{Topk: sub.Topk})
+	}
+	req.SubReqs = append(req.SubReqs, &internalpb.SubSearchRequest{Skip: true, SerializedExprPlan: []byte("skipped")})
+	response.Primary.Plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: req}
+	response.Primary.Plan.WorkNodes = append(response.Primary.Plan.WorkNodes, &viewpb.QueryPlanWorkNode{
+		Node:          &viewpb.QueryPlanWorkNode_QueryNode{QueryNode: &viewpb.QueryWorkNode{NodeId: 12}},
+		SubSelections: []*viewpb.SegmentSelection{{Mode: viewpb.SegmentSelection_None}, {Mode: viewpb.SegmentSelection_None}, {}},
+	})
+	response.Primary.ClientOptimizeInfo = &viewpb.QueryPlanClientOptimizeInfo{SubSearchOptimizations: []*viewpb.SearchOptimizationInfo{
+		{SealedSegmentCount: 2}, {SealedSegmentCount: 2}, {},
+	}}
+	// Neither RPC can complete until the other one has entered.
+	entered := map[int64]chan struct{}{101: make(chan struct{}), 102: make(chan struct{})}
+	service := &adaptiveTestService{search: func(ctx context.Context, node qviews.WorkNode, r *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+		if node != qviews.NewQueryNode(11) {
+			return nil, merr.WrapErrServiceInternalMsg("unexpected filter node")
+		}
+		field := r.LegacyReq.FieldId
+		close(entered[field])
+		select {
+		case <-entered[203-field]:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		result := &internalpb.SearchResults{Status: merr.Success(), ScannedTotalBytes: field, SealedSegmentIDsSearched: []int64{10, 20}}
+		if field == 101 {
+			result.FilterValidCounts = []int64{1, 2}
+		}
+		return &viewpb.SearchOnViewResponse{LegacyResults: result}, nil
+	}}
+	client := newShardViewQueryClient(1, nil, service)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	var stage searchOptimization
+	require.NoError(t, client.prepareSearchOptimization(ctx, response.Primary, id, 1, &stage, nil))
+	require.False(t, req.IsTopkReduce)
+	require.True(t, req.SubReqs[2].Skip)
+	require.Equal(t, []byte("skipped"), req.SubReqs[2].SerializedExprPlan)
+	require.Len(t, stage.subOptions, 3)
+	require.True(t, stage.subOptions[0].GetEnableExprCache())
+	require.Nil(t, stage.subOptions[1])
+	require.Nil(t, stage.subOptions[2])
+	result := &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success()}}
+	require.NoError(t, stage.merge(qviews.NewQueryNode(11), result, false))
+	require.EqualValues(t, 203, result.LegacyResults.ScannedTotalBytes)
+	response.Primary.ClientOptimizeInfo.SubSearchOptimizations = response.Primary.ClientOptimizeInfo.SubSearchOptimizations[:1]
+	require.ErrorIs(t, client.prepareSearchOptimization(ctx, response.Primary, id, 1, &stage, nil), merr.ErrServiceInternal)
 }
