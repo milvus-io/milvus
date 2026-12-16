@@ -326,8 +326,8 @@ func (c *ChannelChecker) createChannelLoadTask(ctx context.Context, channels []*
 	}
 
 	// The first attempt runs under ChannelTaskTimeout; if it ends on
-	// DeadlineExceeded, the scheduler escalates retries for (channel, node)
-	// to ChannelTaskRetryTimeout until a watch succeeds.
+	// DeadlineExceeded, the scheduler escalates retries for (replica, channel)
+	// to ChannelTaskRetryTimeout until the watch step completes.
 	return balance.CreateChannelTasksFromPlans(ctx, c.ID(), Params.QueryCoordCfg.ChannelTaskTimeout.GetAsDuration(time.Millisecond), plans)
 }
 

@@ -506,8 +506,8 @@ func (c *SegmentChecker) createSegmentLoadTasks(ctx context.Context, segments []
 	}
 
 	// The first attempt runs under SegmentTaskTimeout; if it ends on
-	// DeadlineExceeded, the scheduler escalates retries for the segment to
-	// SegmentTaskRetryTimeout until a load succeeds.
+	// DeadlineExceeded, the scheduler escalates retries for (replica, segment)
+	// to SegmentTaskRetryTimeout until the load step completes.
 	return balance.CreateSegmentTasksFromPlans(ctx, c.ID(), Params.QueryCoordCfg.SegmentTaskTimeout.GetAsDuration(time.Millisecond), plans)
 }
 

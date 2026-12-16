@@ -138,9 +138,10 @@ type baseTask struct {
 	// ctx is the context task.Context() currently returns: rootCtx itself
 	// before the first ActivateDeadline call, or rootCtx wrapped in a fresh
 	// context.WithTimeout for the step ActivateDeadline was last called for.
-	ctx        context.Context
-	stepCancel context.CancelFunc
-	timeout    time.Duration
+	ctx         context.Context
+	stepCancel  context.CancelFunc
+	baseTimeout time.Duration
+	timeout     time.Duration
 	// armedStep is the step ActivateDeadline last armed a deadline for, or -1
 	// if never armed. Re-arming for the same step is a no-op so repeated
 	// dispatch attempts within one step don't reset the clock.
@@ -160,7 +161,7 @@ type baseTask struct {
 	priority Priority
 	err      error
 	actions  []Action
-	step     int
+	step     atomic.Int32
 	reason   string
 
 	// span for tracing
@@ -189,17 +190,18 @@ func newBaseTask(ctx context.Context, timeout time.Duration, source Source, coll
 		replica:      replica,
 		shard:        shard,
 
-		status:     atomic.NewString(TaskStatusStarted),
-		priority:   TaskPriorityNormal,
-		rootCtx:    rootCtx,
-		rootCancel: rootCancel,
-		ctx:        rootCtx,
-		armedStep:  -1,
-		timeout:    timeout,
-		doneCh:     make(chan struct{}),
-		canceled:   atomic.NewBool(false),
-		span:       span,
-		startTs:    startTs,
+		status:      atomic.NewString(TaskStatusStarted),
+		priority:    TaskPriorityNormal,
+		rootCtx:     rootCtx,
+		rootCancel:  rootCancel,
+		ctx:         rootCtx,
+		armedStep:   -1,
+		baseTimeout: timeout,
+		timeout:     timeout,
+		doneCh:      make(chan struct{}),
+		canceled:    atomic.NewBool(false),
+		span:        span,
+		startTs:     startTs,
 	}
 }
 
@@ -223,12 +225,17 @@ func newBaseTask(ctx context.Context, timeout time.Duration, source Source, coll
 //
 // The scheduler escalates task.timeout via the timeout ladder
 // (channelTaskRetryTimeout / segmentTaskRetryTimeout) when a prior attempt for
-// the same (channel, node) or segment ended on DeadlineExceeded, and resets it
-// on success.
+// the same (replica, channel) or (replica, segment) ended on DeadlineExceeded,
+// and resets it once the load/grow step completes. Reduce steps always keep the
+// task's base timeout.
 func (task *baseTask) ActivateDeadline(step int) {
 	task.ctxMu.Lock()
 	defer task.ctxMu.Unlock()
-	if task.timeout <= 0 || task.canceled.Load() || task.armedStep == step {
+	stepTimeout := task.timeout
+	if step >= 0 && step < len(task.actions) && task.actions[step].Type() == ActionTypeReduce {
+		stepTimeout = task.baseTimeout
+	}
+	if stepTimeout <= 0 || task.canceled.Load() || task.armedStep == step {
 		return
 	}
 	if task.stepCancel != nil {
@@ -237,7 +244,7 @@ func (task *baseTask) ActivateDeadline(step int) {
 		// need to wait for that to happen.
 		task.stepCancel()
 	}
-	ctx, cancel := context.WithTimeout(task.rootCtx, task.timeout)
+	ctx, cancel := context.WithTimeout(task.rootCtx, stepTimeout)
 	task.ctx = ctx
 	task.stepCancel = cancel
 	task.armedStep = step
@@ -329,24 +336,21 @@ func (task *baseTask) GetTaskLatency() int64 {
 }
 
 func (task *baseTask) Err() error {
-	select {
-	case <-task.doneCh:
-		return task.err
-	default:
-		return nil
-	}
+	task.ctxMu.Lock()
+	defer task.ctxMu.Unlock()
+	return task.err
 }
 
 func (task *baseTask) Cancel(err error) {
 	if task.canceled.CompareAndSwap(false, true) {
 		task.ctxMu.Lock()
 		rootCancel := task.rootCancel
+		task.err = err
 		task.ctxMu.Unlock()
 		rootCancel()
 		if task.Status() != TaskStatusSucceeded {
 			task.SetStatus(TaskStatusCanceled)
 		}
-		task.err = err
 		close(task.doneCh)
 		if task.span != nil {
 			task.span.End()
@@ -358,12 +362,12 @@ func (task *baseTask) Fail(err error) {
 	if task.canceled.CompareAndSwap(false, true) {
 		task.ctxMu.Lock()
 		rootCancel := task.rootCancel
+		task.err = err
 		task.ctxMu.Unlock()
 		rootCancel()
 		if task.Status() != TaskStatusSucceeded {
 			task.SetStatus(TaskStatusFailed)
 		}
-		task.err = err
 		close(task.doneCh)
 		if task.span != nil {
 			task.span.End()
@@ -402,12 +406,11 @@ func (task *baseTask) Actions() []Action {
 }
 
 func (task *baseTask) Step() int {
-	return task.step
+	return int(task.step.Load())
 }
 
 func (task *baseTask) StepUp() int {
-	task.step++
-	return task.step
+	return int(task.step.Inc())
 }
 
 func (task *baseTask) IsFinished(distMgr *meta.DistributionManager) bool {

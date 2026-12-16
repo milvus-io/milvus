@@ -24,11 +24,12 @@ package task
 // duration exceeds that budget (e.g. a channel with many fragmented growing
 // segments or an oversized sealed segment) livelocks forever.
 //
-// When a task ends on DeadlineExceeded, the scheduler records its key —
-// (channel, nodeID) for channel watch or segmentID for segment load — and
-// upgrades the next attempt's timeout to channelTaskRetryTimeout /
-// segmentTaskRetryTimeout (never below the task's base timeout). A successful
-// completion immediately clears the key; unvisited entries expire after
+// When a load/grow step ends on DeadlineExceeded, the scheduler records its
+// key — (replicaID, channel) for channel watch or (replicaID, segmentID) for
+// segment load — and upgrades the next attempt's timeout to
+// channelTaskRetryTimeout / segmentTaskRetryTimeout (never below the task's
+// base timeout; reduce steps keep base timeout). Once the load/grow step
+// completes, the key is immediately cleared; unvisited entries expire after
 // timeoutBackoffTTL. Setting the retry timeout to 0 disables escalation.
 
 import (
@@ -100,25 +101,24 @@ func taskTimedOut(t Task) bool {
 	return deadlineExceeded(t.Err()) || errors.Is(t.Context().Err(), context.DeadlineExceeded)
 }
 
-// note records how a task for key ended: a success clears it, a deadline
-// failure/cancellation marks it, and any other outcome leaves it unchanged.
-func (l *timeoutLadder) note(key string, st Status, timedOut bool) {
+func (l *timeoutLadder) clear(key string) {
+	l.mu.Lock()
+	delete(l.m, key)
+	l.mu.Unlock()
+}
+
+func (l *timeoutLadder) recordTimeout(key string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	switch {
-	case st == TaskStatusSucceeded:
-		delete(l.m, key)
-	case (st == TaskStatusFailed || st == TaskStatusCanceled) && timedOut:
-		now := l.currentTime()
-		if l.m == nil {
-			l.m = make(map[string]time.Time)
-		}
-		l.m[key] = now
-		if len(l.m) > timeoutBackoffPruneCutoff {
-			for k, at := range l.m {
-				if now.Sub(at) > timeoutBackoffTTL {
-					delete(l.m, k)
-				}
+	now := l.currentTime()
+	if l.m == nil {
+		l.m = make(map[string]time.Time)
+	}
+	l.m[key] = now
+	if len(l.m) > timeoutBackoffPruneCutoff {
+		for k, at := range l.m {
+			if now.Sub(at) > timeoutBackoffTTL {
+				delete(l.m, k)
 			}
 		}
 	}
@@ -147,31 +147,38 @@ func (l *timeoutLadder) timeout(key string, base, retry time.Duration) time.Dura
 	return base
 }
 
-func segmentTaskKey(segmentID int64) string {
-	return fmt.Sprint(segmentID)
+func segmentTaskKey(replicaID, segmentID int64) string {
+	return fmt.Sprintf("%d/%d", replicaID, segmentID)
 }
 
-func channelTaskKey(channel string, nodeID int64) string {
-	return fmt.Sprintf("%s/%d", channel, nodeID)
+func channelTaskKey(replicaID int64, channel string) string {
+	return fmt.Sprintf("%d/%s", replicaID, channel)
+}
+
+func isSegmentLoadAction(action Action) bool {
+	return action.Type() != ActionTypeReduce
+}
+
+func isChannelGrowAction(action Action) bool {
+	return action.Type() == ActionTypeGrow
 }
 
 func hasNonReduceAction(actions []Action) bool {
 	for _, action := range actions {
-		if action.Type() != ActionTypeReduce {
+		if isSegmentLoadAction(action) {
 			return true
 		}
 	}
 	return false
 }
 
-func channelGrowNodes(actions []Action) []int64 {
-	var nodes []int64
+func hasGrowAction(actions []Action) bool {
 	for _, action := range actions {
-		if action.Type() == ActionTypeGrow {
-			nodes = append(nodes, action.Node())
+		if isChannelGrowAction(action) {
+			return true
 		}
 	}
-	return nodes
+	return false
 }
 
 // applyRetryTimeout upgrades task.timeout before the task enters the wait
@@ -184,11 +191,12 @@ func (scheduler *taskScheduler) applyRetryTimeout(t Task) {
 		}
 		base := typed.Timeout()
 		retry := paramtable.Get().QueryCoordCfg.SegmentTaskRetryTimeout.GetAsDuration(time.Millisecond)
-		effective := scheduler.segmentTimeouts.timeout(segmentTaskKey(typed.SegmentID()), base, retry)
+		effective := scheduler.segmentTimeouts.timeout(segmentTaskKey(typed.ReplicaID(), typed.SegmentID()), base, retry)
 		if effective != base {
 			typed.SetTimeout(effective)
 			log.Ctx(typed.Context()).Info("escalated segment task timeout after previous deadline exceeded",
 				zap.Int64("taskID", typed.ID()),
+				zap.Int64("replicaID", typed.ReplicaID()),
 				zap.Int64("segmentID", typed.SegmentID()),
 				zap.Duration("baseTimeout", base),
 				zap.Duration("retryTimeout", effective),
@@ -196,24 +204,18 @@ func (scheduler *taskScheduler) applyRetryTimeout(t Task) {
 		}
 
 	case *ChannelTask:
-		nodes := channelGrowNodes(typed.Actions())
-		if len(nodes) == 0 {
+		if !hasGrowAction(typed.Actions()) {
 			return
 		}
 		base := typed.Timeout()
 		retry := paramtable.Get().QueryCoordCfg.ChannelTaskRetryTimeout.GetAsDuration(time.Millisecond)
-		effective := base
-		for _, nodeID := range nodes {
-			if candidate := scheduler.channelTimeouts.timeout(channelTaskKey(typed.Channel(), nodeID), base, retry); candidate > effective {
-				effective = candidate
-			}
-		}
+		effective := scheduler.channelTimeouts.timeout(channelTaskKey(typed.ReplicaID(), typed.Channel()), base, retry)
 		if effective != base {
 			typed.SetTimeout(effective)
 			log.Ctx(typed.Context()).Info("escalated channel task timeout after previous deadline exceeded",
 				zap.Int64("taskID", typed.ID()),
+				zap.Int64("replicaID", typed.ReplicaID()),
 				zap.String("channel", typed.Channel()),
-				zap.Int64s("nodes", nodes),
 				zap.Duration("baseTimeout", base),
 				zap.Duration("retryTimeout", effective),
 			)
@@ -221,9 +223,36 @@ func (scheduler *taskScheduler) applyRetryTimeout(t Task) {
 	}
 }
 
+func noteLoadTaskOutcome(
+	ladder *timeoutLadder,
+	key string,
+	st Status,
+	timedOut bool,
+	step int,
+	actions []Action,
+	isLoad func(Action) bool,
+) {
+	if st == TaskStatusSucceeded {
+		ladder.clear(key)
+		return
+	}
+	if step < len(actions) && isLoad(actions[step]) {
+		if timedOut {
+			ladder.recordTimeout(key)
+		}
+		return
+	}
+	// Failed/canceled on a trailing reduce step after the grow/load step
+	// already completed: clear any prior escalation for this target.
+	if step > 0 {
+		ladder.clear(key)
+	}
+}
+
 // noteTaskDone updates the timeout ladder from a retiring task's outcome.
-// For multi-step move tasks, only a timeout during a grow/load step escalates
-// the ladder; a timeout during the trailing reduce step does not.
+// For multi-step move tasks, only a timeout during the grow/load step escalates
+// the ladder; once the grow/load step completes, any trailing reduce failure or
+// cancellation still clears the escalation.
 func (scheduler *taskScheduler) noteTaskDone(t Task) {
 	st := t.Status()
 	if st != TaskStatusSucceeded && st != TaskStatusFailed && st != TaskStatusCanceled {
@@ -238,23 +267,14 @@ func (scheduler *taskScheduler) noteTaskDone(t Task) {
 		if !hasNonReduceAction(actions) {
 			return
 		}
-		if st == TaskStatusSucceeded {
-			scheduler.segmentTimeouts.note(segmentTaskKey(typed.SegmentID()), st, false)
-			return
-		}
-		if timedOut && step < len(actions) && actions[step].Type() != ActionTypeReduce {
-			scheduler.segmentTimeouts.note(segmentTaskKey(typed.SegmentID()), st, true)
-		}
+		key := segmentTaskKey(typed.ReplicaID(), typed.SegmentID())
+		noteLoadTaskOutcome(&scheduler.segmentTimeouts, key, st, timedOut, step, actions, isSegmentLoadAction)
 
 	case *ChannelTask:
-		if st == TaskStatusSucceeded {
-			for _, nodeID := range channelGrowNodes(actions) {
-				scheduler.channelTimeouts.note(channelTaskKey(typed.Channel(), nodeID), st, false)
-			}
+		if !hasGrowAction(actions) {
 			return
 		}
-		if timedOut && step < len(actions) && actions[step].Type() == ActionTypeGrow {
-			scheduler.channelTimeouts.note(channelTaskKey(typed.Channel(), actions[step].Node()), st, true)
-		}
+		key := channelTaskKey(typed.ReplicaID(), typed.Channel())
+		noteLoadTaskOutcome(&scheduler.channelTimeouts, key, st, timedOut, step, actions, isChannelGrowAction)
 	}
 }

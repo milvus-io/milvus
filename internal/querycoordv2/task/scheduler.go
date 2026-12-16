@@ -1276,7 +1276,7 @@ func (scheduler *taskScheduler) recordSegmentTaskError(task *SegmentTask) {
 		zap.Int64("replicaID", task.ReplicaID()),
 		zap.Int64("segmentID", task.SegmentID()),
 		zap.String("status", task.Status()),
-		zap.Error(task.err),
+		zap.Error(task.Err()),
 	)
 	meta.GlobalFailedLoadCache.Put(task.collectionID, task.Err())
 }
