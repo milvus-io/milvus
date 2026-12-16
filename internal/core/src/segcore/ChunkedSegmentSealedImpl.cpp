@@ -10022,24 +10022,6 @@ ChunkedSegmentSealedImpl::StageLoadDiff(
                            diff.binlog_policies);
     }
 
-    if (!diff.struct_offsets_to_build.empty()) {
-        std::unordered_set<FieldId> excluded_fields(
-            diff.fields_to_fill_default.begin(),
-            diff.fields_to_fill_default.end());
-        excluded_fields.insert(diff.default_fields_to_mark_only.begin(),
-                               diff.default_fields_to_mark_only.end());
-        committer.Commit(
-            [&](RuntimeResourceState& runtime, PublishedSegmentState&) {
-                BuildStructElementOffsets(runtime,
-                                          schema_snapshot,
-                                          segment_load_info,
-                                          diff.struct_offsets_to_build,
-                                          op_ctx,
-                                          diff.loaded_column_fields,
-                                          excluded_fields);
-            });
-    }
-
     // Migrated batches run here in registration order. Expand this range
     // as adjacent phases move out of StageLoadDiff.
     LoadExecutionContext ctx{*this, op_ctx, segment_load_info, diff,

@@ -215,11 +215,6 @@ BuildPreparedResourcePlan(const SegmentLoadInfo& target,
     auto add_retained_vortex = [&](const RetainedVortexSource& source) {
         plan.ops.emplace_back(LoadRetainedVortexOp{source});
     };
-    for (const auto& [name, build] : diff.struct_offsets_to_build) {
-        if (build.retained_vortex) {
-            add_retained_vortex(*build.retained_vortex);
-        }
-    }
     for (const auto& [id, build] : diff.text_indexes_to_create) {
         if (build.retained_vortex &&
             !diff.default_field_policies.contains(id)) {
@@ -254,10 +249,6 @@ BuildPreparedResourcePlan(const SegmentLoadInfo& target,
         plan.ops.emplace_back(std::move(interim));
     }
     AddTextIndexes(plan, target, diff, supplied, planned_raw_heap);
-    if (!diff.struct_offsets_to_build.empty()) {
-        plan.ops.emplace_back(
-            BuildStructOffsetsOp{diff.struct_offsets_to_build.size()});
-    }
     return plan;
 }
 
