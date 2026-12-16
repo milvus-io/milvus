@@ -847,6 +847,20 @@ func TestMirroredPlannedQuery(t *testing.T) {
 	}
 }
 
+func TestSearchOptimizationInfoRejectsIncompleteMetadata(t *testing.T) {
+	missing := merr.WrapErrServiceInternalMsg("missing vector field")
+	defer mockey.Mock((*queryresource.ReadRuntime).SearchOptimizationInfo).Return(nil, missing).Build().UnPatch()
+	for _, search := range []*internalpb.SearchRequest{
+		{FieldId: 101},
+		{IsAdvanced: true, SubReqs: []*internalpb.SubSearchRequest{{Skip: true}, {FieldId: 101}}},
+	} {
+		plan := &viewpb.QueryPlan{Request: &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: search}}
+		info, err := searchOptimizationInfo(plan, &viewpb.QueryViewOfShard{}, &queryresource.ReadRuntime{})
+		require.ErrorIs(t, err, missing)
+		require.Nil(t, info)
+	}
+}
+
 func TestQueryPlanSearchTuningInputs(t *testing.T) {
 	patchQueryReadRuntime(t)
 	view := &viewpb.QueryViewOfShard{

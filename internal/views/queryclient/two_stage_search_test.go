@@ -237,7 +237,10 @@ func TestTwoStageSearchMergesFilterCostsOnlyIntoItsWorker(t *testing.T) {
 	stage.mergeFeatures(qviews.NewQueryNode(11), response)
 	require.NoError(t, stage.mergeReadUsage(qviews.NewQueryNode(11), response.GetLegacyResults()))
 	require.EqualValues(t, 24, response.GetLegacyResults().GetSearchReadUsage().GetDataBytes())
-	require.Error(t, stage.mergeReadUsage(qviews.NewQueryNode(11), &internalpb.SearchResults{}))
+	batch := searchOptimization{stages: []twoStageSearch{stage}}
+	missingUsage := &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success()}}
+	require.Error(t, batch.merge(qviews.NewQueryNode(11), missingUsage, true))
+	require.Zero(t, missingUsage.LegacyResults.ScannedRemoteBytes)
 	require.EqualValues(t, 10, response.LegacyResults.ScannedRemoteBytes)
 	require.EqualValues(t, 14, response.LegacyResults.ScannedTotalBytes)
 	require.EqualValues(t, 4, response.LegacyResults.CostAggregation.ServiceTime)
@@ -721,6 +724,7 @@ func TestHybridSearchTuningAcrossDispatchPaths(t *testing.T) {
 				streams, _, err := client.SearchStreams(t.Context(), shardReq, 4096)
 				require.NoError(t, err)
 				require.Len(t, streams, 2)
+				require.True(t, proto.Equal(req, plan.GetLegacySearchRequest()), "stream preparation must not rewrite the shared parent")
 				for i, stream := range streams {
 					defer stream.Close()
 					chunk, err := stream.Recv()
@@ -750,6 +754,25 @@ func TestHybridSearchTuningAcrossDispatchPaths(t *testing.T) {
 			require.True(t, req.IsTopkReduce)
 		})
 	}
+}
+
+func TestHybridStreamTuningFailureStopsDispatch(t *testing.T) {
+	setupTestReplicaRouting(t)
+	id := qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}
+	req := hybridStreamRequest()
+	req.SubReqs[0].SerializedExprPlan = annPlan(t, 101, &planpb.QueryInfo{Topk: 3})
+	req.SubReqs[1].SerializedExprPlan = []byte{0xff}
+	original := proto.CloneOf(req)
+	plan := legacySearchPlan(id, qviews.NewQueryNode(11))
+	plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: req}
+	// An older planner may return no optimization metadata. Both children still
+	// require single-stage tuning before any worker streams can be opened.
+	client := newShardViewQueryClient(1, &fakeQueryPlanClient{plan: plan}, nil)
+	defer client.replicas.Close()
+	streams, _, err := client.SearchStreams(t.Context(), &ShardSearchRequest{VChannel: id.VChannel, Req: req}, 4096)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.Nil(t, streams)
+	require.True(t, proto.Equal(original, req))
 }
 
 func TestHybridConcurrentFiltersAndPartialFallback(t *testing.T) {

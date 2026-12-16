@@ -268,6 +268,13 @@ func TestGlobalOptimizerBM25InvalidRequests(t *testing.T) {
 	require.Error(t, err)
 	_, err = opt.OptimizeSearch(context.Background(), &internalpb.SearchRequest{IsAdvanced: true})
 	require.Error(t, err)
+	hybrid := &internalpb.SearchRequest{CollectionID: collection, IsAdvanced: true, SubReqs: []*internalpb.SubSearchRequest{
+		{Skip: true}, {FieldId: 102, MetricType: metric.BM25, PlaceholderGroup: []byte{0xff}},
+	}}
+	before := proto.CloneOf(hybrid)
+	_, err = opt.OptimizeSearch(t.Context(), hybrid)
+	require.Error(t, err)
+	require.True(t, proto.Equal(before, hybrid), "a failed batch must not rewrite skipped or active children")
 	require.NoError(t, opt.OptimizeRetrieve(context.Background(), nil))
 	for _, tc := range []struct {
 		name   string

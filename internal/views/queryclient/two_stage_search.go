@@ -93,6 +93,11 @@ func (s *shardViewQueryClient) prepareSearchOptimization(ctx context.Context, re
 	if err := group.Wait(); err != nil {
 		return err
 	}
+	if streams != nil {
+		// Streams dispatch the expanded requests and their individual stages.
+		// The parent may be shared across vchannels and must remain read-only.
+		return nil
+	}
 
 	req.IsTopkReduce, req.IsRecallEvaluation = false, false
 	for i, optimized := range requests {
@@ -101,10 +106,8 @@ func (s *shardViewQueryClient) prepareSearchOptimization(ctx context.Context, re
 		}
 		req.IsTopkReduce = req.IsTopkReduce || optimized.GetIsTopkReduce()
 		req.IsRecallEvaluation = req.IsRecallEvaluation || optimized.GetIsRecallEvaluation()
-		if streams == nil {
-			if err := viewquery.UpdateSubSearchRequest(req.SubReqs[i], optimized, false); err != nil {
-				return err
-			}
+		if err := viewquery.UpdateSubSearchRequest(req.SubReqs[i], optimized, false); err != nil {
+			return err
 		}
 		if opts := stage.stages[i].options; opts != nil {
 			if stage.subOptions == nil {
