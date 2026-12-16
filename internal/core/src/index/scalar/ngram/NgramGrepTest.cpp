@@ -293,12 +293,12 @@ TEST(NgramGrepReaderTest, CandidatesContainActualGrepMatchesForTextAndVarchar) {
 
 TEST(NgramGrepReaderTest, RegexAndConditionTreeRespectCandidateMask) {
     ScalarTestData<std::string_view> data({"error timeout",
-                                          "warn timeout",
-                                          "error only",
-                                          "timeout only",
-                                          "timeout error",
-                                          "warn timeout",
-                                          "error timeout"});
+                                           "warn timeout",
+                                           "error only",
+                                           "timeout only",
+                                           "timeout error",
+                                           "warn timeout",
+                                           "error timeout"});
     data.validity.reset(6);
     const ScalarTestInput<std::string_view> input(data);
     auto reader = ScalarReaderBackends()
@@ -309,8 +309,7 @@ TEST(NgramGrepReaderTest, RegexAndConditionTreeRespectCandidateMask) {
 
     constexpr auto pattern = "(error|warn).*timeout";
     const auto plan = Compile(pattern);
-    const auto condition =
-        DecodeLiteralConditionTree(plan.ConditionPayload());
+    const auto condition = DecodeLiteralConditionTree(plan.ConditionPayload());
     ASSERT_TRUE(ngram->CanHandle(pattern, PatternOp::RegexMatch));
     ASSERT_TRUE(ngram->CanHandleConditionTree(condition));
 
