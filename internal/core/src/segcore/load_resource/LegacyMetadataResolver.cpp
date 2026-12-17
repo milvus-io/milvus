@@ -486,9 +486,17 @@ LegacyMetadataResolver::FieldBytes(FieldId id) const {
 void
 LegacyMetadataResolver::SetProjectionSize(Descriptor& group,
                                           uint64_t bytes) const {
-    auto* log = group.add_binlogs();
-    log->set_entries_num(projection_rows);
-    log->set_memory_size(SignedSize(bytes));
+    // A uint64_t total needs at most three signed protobuf counters.
+    // Record the projection's row count only once.
+    auto rows = projection_rows;
+    do {
+        const auto part = SignedSize(bytes);
+        auto* log = group.add_binlogs();
+        log->set_entries_num(rows);
+        log->set_memory_size(part);
+        rows = 0;
+        bytes -= part;
+    } while (bytes);
 }
 
 // Keep one stable summary per source, preserving file maxima for V2.

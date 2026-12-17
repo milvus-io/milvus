@@ -1506,6 +1506,11 @@ TEST_F(SegmentResourceEstimatorTest, SplitV2BinlogSharesOnlyResidency) {
     diff.binlogs_to_replace.front().second.mutable_binlogs(0)->set_log_path(
         "/must/not/read/other");
     EXPECT_EQ(estimate().added_usage.memory_bytes, 2000);
+    auto& large = diff.binlogs_to_load.front().second;
+    large.mutable_binlogs(0)->set_memory_size(INT64_MAX);
+    large.add_binlogs()->set_memory_size(1);
+    diff.binlogs_to_replace.front().second = large;
+    EXPECT_EQ(estimate().added_usage.memory_bytes, uint64_t{INT64_MAX} + 1);
 }
 
 TEST_F(SegmentResourceEstimatorTest, InterimProjectionsShareSourceAllowance) {
