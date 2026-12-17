@@ -60,6 +60,11 @@ type ChunkAssembler struct {
 	runs map[uint64]*chunkRun // keyed by the original message's time tick.
 }
 
+// NewChunkAssembler creates an assembler for one ordered physical WAL scan.
+func NewChunkAssembler() *ChunkAssembler {
+	return &ChunkAssembler{}
+}
+
 type chunkRun struct {
 	total int
 	slots map[int]ImmutableMessage // indexed sparsely so a corrupt `_ct` cannot force a large allocation.
@@ -84,6 +89,9 @@ type chunkRun struct {
 func (a *ChunkAssembler) Push(msg ImmutableMessage) (ImmutableMessage, bool, error) {
 	idx, total, tt, chunked, err := parseChunkMetadata(msg)
 	if !chunked {
+		if err := ValidateMessageFrame(msg); err != nil {
+			return nil, false, err
+		}
 		if msg.MessageType() == MessageTypeTimeTick || msg.MessageType() == MessageTypeMVCCBarrier {
 			a.discardRunsAtOrBefore(msg.TimeTick())
 		}
@@ -132,6 +140,12 @@ func (a *ChunkAssembler) Push(msg ImmutableMessage) (ImmutableMessage, bool, err
 	}
 	assembled := AssembleChunks(chunks)
 	a.deleteRun(tt)
+	if err := ValidateMessageFrame(assembled); err != nil {
+		return nil, true, err
+	}
+	if assembled.MessageType() == MessageTypeMVCCBarrier || assembled.MessageType() == MessageTypeTimeTick {
+		a.AdvanceTimeTick(tt)
+	}
 	return assembled, true, nil
 }
 

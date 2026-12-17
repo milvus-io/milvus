@@ -12,16 +12,15 @@ import (
 )
 
 func TestReadNewRowWriteBodyReturnsKMSFailure(t *testing.T) {
-	original := cipher
-	t.Cleanup(func() { cipher = original })
+	resetCipher(t)
 	calls := 0
-	cipher = &mockCipher{getDecryptorFunc: func(int64, int64, []byte) (hook.Decryptor, error) {
+	RegisterCipher(&mockCipher{getDecryptorFunc: func(int64, int64, []byte) (hook.Decryptor, error) {
 		calls++
 		if calls == 1 {
 			return nil, ErrKmsKeyInvalid
 		}
 		return &mockDecryptor{}, nil
-	}}
+	}})
 	payload, err := proto.Marshal(&messagespb.InsertMessageBody{Rows: &messagespb.InsertRows{
 		RowIdsEncoding: &messagespb.InsertRows_RowIds{RowIds: &schemapb.LongArray{Data: []int64{17}}},
 	}})

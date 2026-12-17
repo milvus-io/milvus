@@ -213,7 +213,12 @@ func (p *ProduceServer) handleProduce(req *streamingpb.ProduceMessageRequest) {
 
 // validateMessage validates the message.
 func (p *ProduceServer) validateMessage(msg message.MutableMessage) error {
-	// validate the msg.
+	if message.IsChunkedPayload(msg) {
+		return status.NewInvalidArgument("unexpected physical WAL chunk")
+	}
+	if err := message.ValidateMessageFrame(msg); err != nil {
+		return status.NewInvalidArgument("invalid WAL message body frame")
+	}
 	if !msg.MessageType().Valid() {
 		return status.NewInvalidArgument("unsupported message type")
 	}

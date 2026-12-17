@@ -20,7 +20,9 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/options"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/registry"
 )
 
 func readerPhysicalChunk(tt uint64, index, total, id int, payload string) message.ImmutableMessage {
@@ -102,6 +104,31 @@ func TestScannerAdaptorStopsOnCorruptedChunk(t *testing.T) {
 	_, ok := <-s.Chan()
 	require.False(t, ok)
 	require.ErrorIs(t, s.Close(), message.ErrCorruptedChunk)
+}
+
+func TestCatchupScannerStopsOnCorruptedFrame(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	opener, err := registry.MustGetBuilder(message.WALNameTest).Build()
+	require.NoError(t, err)
+	defer opener.Close()
+	w, err := opener.Open(ctx, &walimpls.OpenOption{Channel: types.PChannelInfo{
+		Name: t.Name(), Term: 1, AccessMode: types.AccessModeRW,
+	}})
+	require.NoError(t, err)
+	defer w.Close()
+	// The test WAL injects random append errors for non-TimeTick messages.
+	corrupt := message.NewMutableMessageBeforeAppend([]byte{1}, map[string]string{
+		"_bf": "1", "_v": "1", "_t": strconv.Itoa(int(message.MessageTypeTimeTick)),
+	})
+	_, err = w.Append(ctx, corrupt.WithTimeTick(10))
+	require.NoError(t, err)
+	output := make(chan message.ImmutableMessage, 1)
+	scanner := newSwithableScanner(t.Name(), mlog.With(), w, nil, options.DeliverPolicyAll(), output)
+	next, err := scanner.Do(ctx)
+	require.ErrorIs(t, err, message.ErrCorruptedFrame)
+	require.Nil(t, next)
+	require.Empty(t, output)
 }
 
 func TestScannerConfirmationBarriersDeliverBufferedRows(t *testing.T) {

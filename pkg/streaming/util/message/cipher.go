@@ -67,10 +67,13 @@ func isKmsKeyInvalidError(err error) bool {
 // TryDecryptPayload makes one decryptor lookup, leaving retries to the caller.
 // Retriable errors wrap ErrKmsKeyInvalid; other cipher failures panic as in Payload.
 func TryDecryptPayload(msg BasicMessage) ([]byte, error) {
-	wire := msg.IntoMessageProto()
-	header, ok := wire.Properties[messageCipherHeader]
+	m := messageParts(msg)
+	if err := ValidateMessageFrame(m); err != nil {
+		return nil, err
+	}
+	header, ok := m.properties[messageCipherHeader]
 	if !ok {
-		return wire.Payload, nil
+		return m.bodyBytes, nil
 	}
 	ch := &messagespb.CipherHeader{}
 	if err := DecodeProto(header, ch); err != nil {
@@ -83,7 +86,7 @@ func TryDecryptPayload(msg BasicMessage) ([]byte, error) {
 		}
 		panic(fmt.Sprintf("can not decode message payload: %s", err))
 	}
-	payload, err := decryptor.Decrypt(wire.Payload)
+	payload, err := decryptor.Decrypt(m.bodyBytes)
 	if err != nil {
 		panic(fmt.Sprintf("can not decode message payload: %s", err))
 	}
