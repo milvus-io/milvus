@@ -15,6 +15,8 @@
 // limitations under the License.
 
 #include "storage/FileWriter.h"
+#include "storage/storage_c.h"
+#include "folly/ScopeGuard.h"
 
 #include <chrono>
 
@@ -56,6 +58,26 @@ class WriteAdmissionTest : public testing::Test {
 
     WriteRateLimiter& limiter_ = WriteRateLimiter::GetInstance();
 };
+
+TEST_F(WriteAdmissionTest, AsyncSettingsPreserveAvailableTokens) {
+    const auto previous = AsyncFileIO::GetBackend();
+    SCOPE_EXIT {
+        AsyncFileIO::SetBackend(previous);
+        AsyncFileIO::SetLowPriorityIdle(true);
+    };
+    limiter_.Configure(60000000, 8192, 8192, 1, 1, 1);
+    WriteRateLimiterTestAccessor::Seed(limiter_, 8192);
+    ASSERT_EQ(UpdateAsyncFileIOConfig("io_uring", false).error_code, 0);
+    EXPECT_EQ(AsyncFileIO::GetBackend(), AsyncFileIO::Backend::IoUring);
+    auto invalid = UpdateAsyncFileIOConfig("invalid", true);
+    EXPECT_EQ(invalid.error_code, ErrorCode::ConfigInvalid);
+    free(const_cast<char*>(invalid.error_msg));
+    EXPECT_EQ(AsyncFileIO::GetBackend(), AsyncFileIO::Backend::IoUring);
+    ASSERT_EQ(UpdateAsyncFileIOConfig("pool", true).error_code, 0);
+    EXPECT_EQ(AsyncFileIO::GetBackend(), AsyncFileIO::Backend::Pool);
+    EXPECT_EQ(limiter_.Acquire(16384, 4096), 8192);
+    EXPECT_EQ(limiter_.Acquire(4096, 4096), 0);
+}
 
 TEST_F(WriteAdmissionTest, RateFastPathSharesTokensAndPreservesWaitHistory) {
     limiter_.Configure(60000000, 8192, 8192, 2, 1, 1);
