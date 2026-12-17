@@ -4580,20 +4580,20 @@ type queryNodeConfig struct {
 	ReadAheadPolicy     ParamItem `refreshable:"false"`
 	ChunkCacheWarmingUp ParamItem `refreshable:"true"`
 
-	MaxUnsolvedQueueSize           ParamItem `refreshable:"true"`
-	MaxQueueWaitRatio              ParamItem `refreshable:"true"`
-	MaxQueueWait                   ParamItem `refreshable:"true"`
-	SingleReplicaMaxQueueWaitRatio ParamItem `refreshable:"true"`
-	QueueWaitSustainWindow         ParamItem `refreshable:"true"`
-	MaxReadConcurrency             ParamItem `refreshable:"true"`
-	MaxGpuReadConcurrency          ParamItem `refreshable:"false"`
-	MaxGroupNQ                     ParamItem `refreshable:"true"`
-	NQMergeRatio                   ParamItem `refreshable:"true"`
-	MaxDeadlineMergeGap            ParamItem `refreshable:"true"`
-	TopKMergeRatio                 ParamItem `refreshable:"true"`
-	CPURatio                       ParamItem `refreshable:"true"`
-	GracefulStopTimeout            ParamItem `refreshable:"false"`
-	MigrateDataTimeout             ParamItem `refreshable:"false"`
+	MaxUnsolvedQueueSize      ParamItem `refreshable:"true"`
+	MaxQueueWaitRatio         ParamItem `refreshable:"true"`
+	MaxQueueWait              ParamItem `refreshable:"true"`
+	SingleReplicaMaxQueueWait ParamItem `refreshable:"true"`
+	QueueWaitSustainWindow    ParamItem `refreshable:"true"`
+	MaxReadConcurrency        ParamItem `refreshable:"true"`
+	MaxGpuReadConcurrency     ParamItem `refreshable:"false"`
+	MaxGroupNQ                ParamItem `refreshable:"true"`
+	NQMergeRatio              ParamItem `refreshable:"true"`
+	MaxDeadlineMergeGap       ParamItem `refreshable:"true"`
+	TopKMergeRatio            ParamItem `refreshable:"true"`
+	CPURatio                  ParamItem `refreshable:"true"`
+	GracefulStopTimeout       ParamItem `refreshable:"false"`
+	MigrateDataTimeout        ParamItem `refreshable:"false"`
 
 	EnableResultZeroCopy ParamItem `refreshable:"true"`
 
@@ -5706,11 +5706,11 @@ Max read concurrency must greater than or equal to 1, and less than or equal to 
 	p.MaxQueueWaitRatio = ParamItem{
 		Key:          "queryNode.scheduler.maxQueueWaitRatio",
 		Version:      "3.0.0",
-		DefaultValue: "0.15",
+		DefaultValue: "0.2",
 		Doc: `The share of the time a read task has left when it is queued that it may wait in the queue.
-A task that would wait longer is refused as too many requests when it is queued, so that the Proxy can turn to another replica.
+A task that would wait longer than half of this budget is refused as too many requests when it is queued (with the default 0.2, the effective enqueue admission ratio is 10% of the remaining timeout), so that the Proxy can turn to another replica.
 Once let in, a task runs even if it waits past this limit; it is dropped only after waiting four times the limit.
-When a channel has at most one live replica, singleReplicaMaxQueueWaitRatio applies instead (defaulting to a 60s timeout without a deadline, capped at 15s).
+The budget is capped by maxQueueWait when multiple replicas are live, and by singleReplicaMaxQueueWait when at most one replica is live.
 Without another eligible replica, a refusal is returned to the caller. Tasks labeled DeleteQueryLabel or ReQueryLabel are exempt from this wait limit; queue capacity and deadlines still apply.
 0 disables the limit for all read tasks: a task waits until it is executed or its deadline passes.`,
 		Export: true,
@@ -5726,16 +5726,14 @@ Without another eligible replica, a refusal is returned to the caller. Tasks lab
 	}
 	p.MaxQueueWait.Init(base.mgr)
 
-	p.SingleReplicaMaxQueueWaitRatio = ParamItem{
-		Key:          "queryNode.scheduler.singleReplicaMaxQueueWaitRatio",
+	p.SingleReplicaMaxQueueWait = ParamItem{
+		Key:          "queryNode.scheduler.singleReplicaMaxQueueWait",
 		Version:      "3.0.8",
-		DefaultValue: "0.25",
-		Doc: `The share of the time a read task targeting a single live replica has left when it is queued that it may wait in the queue (using 60s when no deadline is set), capped at 15s.
-Once let in, it keeps the same four-times dequeue backstop (up to 60s, or its deadline if earlier).
-0 disables the queue wait limit for single-live-replica read tasks. Setting maxQueueWaitRatio to 0 disables the limit for all read tasks.`,
-		Export: true,
+		DefaultValue: "15s",
+		Doc:          "The longest a single-live-replica read task may wait in the queue when maxQueueWaitRatio is positive, whatever its deadline, and what a single-live-replica task without a deadline may wait. It supports duration strings such as 5s and 15s.",
+		Export:       true,
 	}
-	p.SingleReplicaMaxQueueWaitRatio.Init(base.mgr)
+	p.SingleReplicaMaxQueueWait.Init(base.mgr)
 
 	p.QueueWaitSustainWindow = ParamItem{
 		Key:          "queryNode.scheduler.queueWaitSustainWindow",
