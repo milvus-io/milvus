@@ -54,8 +54,8 @@ enum AliasState {
 
 enum ShardState {
   ShardNormal = 0;
-  ShardPreparingSplit = 1;
-  ShardPreparingTarget = 2;
+  ShardSplitSourcePreparing = 1;
+  ShardSplitTargetPreparing = 2;
   ShardFenced = 3;
   ShardRetired = 4;
 }
@@ -97,12 +97,12 @@ message CollectionShardInfo {
   ShardState state = 2;
   repeated uint32 residues = 3;
   string physical_write_vchannel = 4;
-  uint64 split_time_tick = 5;
+  uint64 switch_time_tick = 5;
 }
 
 // Only routing fields belong in the image. Other collection properties can change
 // while a split is running. The three shard arrays are parallel in channel order.
-message SplitRoutingImage {
+message ShardRoutingImage {
   uint32 shard_modulus = 1;
   uint32 next_vchannel_index = 2;
   repeated string virtual_channel_names = 3;

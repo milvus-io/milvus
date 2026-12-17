@@ -7,26 +7,26 @@ Milvus fixes a collection's shard count (`shards_num`) at creation time. When a 
 ### Core Design Principles
 
 1. **Split-Before-Switch with Sub-Second Cutover**:
-   - **Online Preparation**: DataCoord allocates two unused PChannels (`ExcludePChannels: c.PChannelNames`) and broadcasts `PrepareSplit`. `S` seals existing mixed growing segments and enters `ShardPreparingSplit`. Proxy groups writes by target shard and tags the WAL envelope property `_st` (`SplitTargetHeader{ordinal, vchannel}`) while still appending to `S`'s single physical WAL, keeping all DML and `CreateSegment` headers untouched (and fully compatible with CMEK payload encryption). DataNode rewrites historical mixed sealed segments via `HashSplitCompaction` into target-pure segments in place. Normal automatic compaction on `S` is paused for the entire split lifecycle.
+   - **Online Preparation**: DataCoord allocates two unused PChannels (`ExcludePChannels: c.PChannelNames`) and broadcasts `PrepareShardSplit`. `S` seals existing mixed growing segments and enters `ShardSplitSourcePreparing`. Proxy groups writes by target shard and tags the WAL envelope property `_st` (`SplitTarget{ordinal, vchannel}`) while still appending to `S`'s single physical WAL, keeping all DML and `CreateSegment` headers untouched (and fully compatible with CMEK payload encryption). DataNode rewrites historical mixed sealed segments via `HashSplitCompaction` into target-pure segments in place. Normal automatic compaction on `S` is paused for the entire split lifecycle.
    - **Full Standby `QueryView` Preloading**: Once `S` has zero mixed sealed segments, `T1` and `T2` reuse the existing `QueryView` state machine with an optional parent anchor `SplitSource { parent_vchannel, growing_start_after_timetick (W), switch_time_tick }`:
      - **QueryNode**: preloads target-pure sealed segments (zero-copy sharing columns/indexes on co-located QNs with isolated delete state) and subscribes to `S`'s `TransformLog` starting after `A` (`compacted_transform_start_after_timetick`).
      - **StreamingNode (`ReplicaQueries` / `GrowingRuntime`)**: hot-tails `S`'s WAL from `W` filtered by `_st`, building `T1`/`T2`-pure growing segments in memory (skipping segments already sealed in the `DataView`).
-   - **Single Ordered Atomic Switch (`ActivateSplit`)**: Once all Standby `QueryView` replicas are `Up`, Broadcaster executes a single staged ordered delivery:
+   - **Single Ordered Atomic Switch (`SwitchShardSplit`)**: Once all Standby `QueryView` replicas are `Up`, Broadcaster executes a single staged ordered delivery:
      - **Stage 1 (`S`)**: seals residual growing segments (background async flush), rejects new DML (`SHARD_FENCED`), produces `T_switch`, exports `IdempotencySeed`, and raises `RetireReadFence`. `S`'s `TransformLog` emits barrier `SyncUp(T_switch)`.
      - **Stage 2 (`T1`, `T2`, `control`)**: propagates `T_switch` as `_btt`/TSO sync (`G_i > T_switch`; on CDC secondaries, waits for local `S`'s `local_T_switch`) and installs `IdempotencySeed`. `T1`/`T2` drain their hot `S` streams through `T_switch` (milliseconds), switch `GrowingRuntime` and `TransformLogBuffer` to local `T_i`, and open both writes and Strong reads in place without rebuilding `QueryView`s.
-   - **Background Tail Drain & Retirement**: `S`'s flusher asynchronously flushes remaining `<= T_switch` growing segments into `T1`/`T2`'s `DataView` (releasing shadow growing via cross-PChannel `SealedAtDataVersion`); `T1`/`T2` asynchronously bake any residual `<= T_switch` L0 deletes (or advance cursors locally when no live L0 exists). Old `S` WAL and `WALSummary` remain pinned (for bounded `(A, T_switch]` QN recovery and two-segment `capture` SN recovery) until draining completes, after which `RetireSplitShard` locally retires `S`.
+   - **Background Tail Drain & Retirement**: `S`'s flusher asynchronously flushes remaining `<= T_switch` growing segments into `T1`/`T2`'s `DataView` (releasing shadow growing via cross-PChannel `SealedAtDataVersion`); `T1`/`T2` asynchronously bake any residual `<= T_switch` L0 deletes (or advance cursors locally when no live L0 exists). Old `S` WAL and `WALSummary` remain pinned (for bounded `(A, T_switch]` QN recovery and two-segment `capture` SN recovery) until draining completes, after which `RetireSplitSource` locally retires `S`.
 2. **Forward-Only Lifecycle (No `AbortSplit`)**:
-   - All eligibility, PChannel capacity, and CDC peer reachability checks run before `PrepareSplit`. Once `PrepareSplit` is issued, the split advances monotonically forward with idempotent retries and alerting for operator intervention on persistent failures. `DropCollection` may still preempt any state cleanly.
+   - All eligibility, PChannel capacity, and CDC peer reachability checks run before `PrepareShardSplit`. Once `PrepareShardSplit` is issued, the split advances monotonically forward with idempotent retries and alerting for operator intervention on persistent failures. `DropCollection` may still preempt any state cleanly.
 
 ## 2. WAL Message Contracts
 
-### 2.1 WAL Envelope Property `_st` (`SplitTargetHeader`)
+### 2.1 WAL Envelope Property `_st` (`SplitTarget`)
 
 Instead of adding shard-split fields to `InsertMessageHeader`, `InsertMessageHeaderV2`, `UpsertMessageHeader`, `DeleteMessageHeader`, and `CreateSegmentMessageHeader`, split target routing lives in the reserved WAL message property `_st`:
 
 ```protobuf
-message SplitTargetHeader {
-    uint32 ordinal = 1;  // 0 or 1 in PrepareSplit target_vchannels order; stable across CDC replay.
+message SplitTarget {
+    uint32 ordinal = 1;  // 0 or 1 in PrepareShardSplit target_vchannels order; stable across CDC replay.
     string vchannel = 2; // Cluster-local target vchannel name; remapped via ordinal on CDC replay.
 }
 ```
@@ -40,27 +40,27 @@ message SplitTargetHeader {
 
 | Message | Delivery | Scope | Semantics |
 | --- | --- | --- | --- |
-| `PrepareSplit` | Replicated broadcast | `[S, T1, T2, control]` | Seals mixed growing segments on `S`, switches `S` to `ShardPreparingSplit`, creates silent `T1`/`T2`, publishes preparing write routing. |
-| `ActivateSplit` | Replicated staged ordered broadcast | Stage 1: `[S]` -> Stage 2: `[T1, T2, control]` | Single atomic cutover: Stage 1 fences `S`, seals residual growing for async flush, produces `T_switch` + `IdempotencySeed`, raises read fence; Stage 2 propagates `T_switch` (`_btt`/TSO sync) to `T1`/`T2`, opens writes + Strong reads in place, publishes `g2` routing. |
-| `RetireSplitShard` | Local unreplicable append | `[S]` | Executed after `Draining` completes and `S`'s QueryView is released; stops `S`'s runtime and leaves a compact fence tombstone. |
+| `PrepareShardSplit` | Replicated broadcast | `[S, T1, T2, control]` | Seals mixed growing segments on `S`, switches `S` to `ShardSplitSourcePreparing`, creates silent `T1`/`T2`, publishes preparing write routing. |
+| `SwitchShardSplit` | Replicated staged ordered broadcast | Stage 1: `[S]` -> Stage 2: `[T1, T2, control]` | Single atomic cutover: Stage 1 fences `S`, seals residual growing for async flush, produces `T_switch` + `IdempotencySeed`, raises read fence; Stage 2 propagates `T_switch` (`_btt`/TSO sync) to `T1`/`T2`, opens writes + Strong reads in place, publishes `g2` routing. |
+| `RetireSplitSource` | Local unreplicable append | `[S]` | Executed after `Draining` completes and `S`'s QueryView is released; stops `S`'s runtime and leaves a compact fence tombstone. |
 
 ## 3. Forward-Only Task State Machine
 
 | State | Responsibility | Next State |
 | --- | --- | --- |
 | `Planning` | Pre-checks (eligibility, PChannel allocation, CDC peer reachability), persist `ShardSplitTaskInfo` | `Preparing` |
-| `Preparing` | Broadcast `PrepareSplit`; disable automatic ordinary compaction on `S` | `PreSplitCompacting` |
-| `PreSplitCompacting` | Run `HashSplitCompaction` on all untagged sealed segments on `S` | `Prewarming` |
-| `Prewarming` | Publish Standby `DataView` with `SplitSource{parent=S, W, switch=0}`; wait for QN + SN `ReplicaQueries` views `Up` (and CDC secondaries ready) | `Activating` |
-| `Activating` | Staged ordered broadcast `ActivateSplit` (`S -> T1, T2, control`), switch writes & reads in place | `Draining` |
+| `Preparing` | Broadcast `PrepareShardSplit`; disable automatic ordinary compaction on `S` | `Compacting` |
+| `Compacting` | Run `HashSplitCompaction` on all untagged sealed segments on `S` | `Prewarming` |
+| `Prewarming` | Publish Standby `DataView` with `SplitSource{parent=S, W, switch=0}`; wait for QN + SN `ReplicaQueries` views `Up` (and CDC secondaries ready) | `Switching` |
+| `Switching` | Staged ordered broadcast `SwitchShardSplit` (`S -> T1, T2, control`), switch writes & reads in place | `Draining` |
 | `Draining` | Release `S` QueryView; asynchronously flush `<= T_switch` tail growing into `T1`/`T2` and bake residual L0 deletes (fast local cursor advance when live L0 is empty); clear `SplitSource` | `RetiringSource` |
-| `RetiringSource` | Append local `RetireSplitShard` on `S`, publish `ShardRetired` | `Done` |
+| `RetiringSource` | Append local `RetireSplitSource` on `S`, publish `ShardRetired` | `Done` |
 | `Done` | Clear active split pointer; background GC removes expired `IdempotencySeed` | Terminal |
 
 ## 4. Routing Table & `DescribeCollection` Contract
 
 - The Residue routing table covers `[0, shard_modulus)` exactly once. Doubling `shard_modulus` lifts each untouched sibling residue `u` into `{u, u + M}` so unaffected shards `U` keep 100% of existing and future keys.
-- Unsplit collections (`ShardModulus == 0`) keep identical `DescribeCollection` output. Split collections project the published read topology (`S` during preparation, `T1`/`T2` after `ActivateSplit`).
+- Unsplit collections (`ShardModulus == 0`) keep identical `DescribeCollection` output. Split collections project the published read topology (`S` during preparation, `T1`/`T2` after `SwitchShardSplit`).
 
 ## 5. Failure Recovery & Operational Boundaries
 

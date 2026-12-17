@@ -68,9 +68,9 @@ func TestRepeatedSplitPreservesSiblingOffsets(t *testing.T) {
 }
 
 func TestPreparingTargetsSharePhysicalSource(t *testing.T) {
-	source := &etcdpb.CollectionShardInfo{State: etcdpb.ShardState_ShardPreparingSplit}
-	left := &etcdpb.CollectionShardInfo{State: etcdpb.ShardState_ShardPreparingTarget, PhysicalWriteVchannel: "s", Residues: []uint32{0}}
-	right := &etcdpb.CollectionShardInfo{State: etcdpb.ShardState_ShardPreparingTarget, PhysicalWriteVchannel: "s", Residues: []uint32{2}}
+	source := &etcdpb.CollectionShardInfo{State: etcdpb.ShardState_ShardSplitSourcePreparing}
+	left := &etcdpb.CollectionShardInfo{State: etcdpb.ShardState_ShardSplitTargetPreparing, PhysicalWriteVchannel: "s", Residues: []uint32{0}}
+	right := &etcdpb.CollectionShardInfo{State: etcdpb.ShardState_ShardSplitTargetPreparing, PhysicalWriteVchannel: "s", Residues: []uint32{2}}
 	sibling := &etcdpb.CollectionShardInfo{Residues: []uint32{1, 3}}
 	retired := &etcdpb.CollectionShardInfo{State: etcdpb.ShardState_ShardRetired}
 	names := []string{"s", "u", "old", "left", "right"}
@@ -105,8 +105,8 @@ func TestPreparingTargetsSharePhysicalSource(t *testing.T) {
 
 func TestCompileRejectsIncompleteImages(t *testing.T) {
 	normal := &etcdpb.CollectionShardInfo{}
-	source := &etcdpb.CollectionShardInfo{State: etcdpb.ShardState_ShardPreparingSplit}
-	target := &etcdpb.CollectionShardInfo{State: etcdpb.ShardState_ShardPreparingTarget, Residues: []uint32{0}, PhysicalWriteVchannel: "s"}
+	source := &etcdpb.CollectionShardInfo{State: etcdpb.ShardState_ShardSplitSourcePreparing}
+	target := &etcdpb.CollectionShardInfo{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{0}, PhysicalWriteVchannel: "s"}
 	cases := []struct {
 		channels []string
 		infos    []*etcdpb.CollectionShardInfo
@@ -210,10 +210,10 @@ func TestSplitExistingResiduesAndLimit(t *testing.T) {
 func TestSplitResiduesRejectsPreparingTable(t *testing.T) {
 	names := []string{"s", "u", "left", "right"}
 	infos := []*etcdpb.CollectionShardInfo{
-		{State: etcdpb.ShardState_ShardPreparingSplit},
+		{State: etcdpb.ShardState_ShardSplitSourcePreparing},
 		{Residues: []uint32{1, 3}},
-		{State: etcdpb.ShardState_ShardPreparingTarget, PhysicalWriteVchannel: "s", Residues: []uint32{0}},
-		{State: etcdpb.ShardState_ShardPreparingTarget, PhysicalWriteVchannel: "s", Residues: []uint32{2}},
+		{State: etcdpb.ShardState_ShardSplitTargetPreparing, PhysicalWriteVchannel: "s", Residues: []uint32{0}},
+		{State: etcdpb.ShardState_ShardSplitTargetPreparing, PhysicalWriteVchannel: "s", Residues: []uint32{2}},
 	}
 	table, err := Compile(names, infos, 4)
 	if err != nil {

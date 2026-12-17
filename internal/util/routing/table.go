@@ -42,7 +42,7 @@ type ShardRoutingTable struct {
 }
 
 // Compile consumes a single catalog image. Preparing children are appended in
-// the PrepareSplit target order, which also defines the WAL ordinal.
+// the PrepareShardSplit target order, which also defines the WAL ordinal.
 func Compile(channels []string, infos []*etcdpb.CollectionShardInfo, modulus uint32) (*ShardRoutingTable, error) {
 	if len(channels) == 0 || (len(infos) != len(channels) && (len(infos) != 0 || modulus != 0)) {
 		return nil, merr.WrapErrDataIntegrityMsg("channel list and shard metadata are inconsistent: %d channels, %d entries", len(channels), len(infos))
@@ -82,19 +82,19 @@ func Compile(channels []string, infos []*etcdpb.CollectionShardInfo, modulus uin
 		}
 		target := RouteTarget{LogicalVChannel: name, PhysicalWriteVChannel: name}
 		physical := info.GetPhysicalWriteVchannel()
-		if state != etcdpb.ShardState_ShardPreparingTarget && physical != "" {
+		if state != etcdpb.ShardState_ShardSplitTargetPreparing && physical != "" {
 			return nil, merr.WrapErrDataIntegrityMsg("unexpected write channel on %s", name)
 		}
 		switch state {
 		case etcdpb.ShardState_ShardNormal:
-		case etcdpb.ShardState_ShardPreparingTarget:
+		case etcdpb.ShardState_ShardSplitTargetPreparing:
 			if physical == "" || physical == name || children[physical] >= 2 {
 				return nil, merr.WrapErrDataIntegrityMsg("invalid preparing target %s for %s", name, physical)
 			}
 			target.PhysicalWriteVChannel = physical
 			target.SplitTargetOrdinal = children[physical]
 			children[physical]++
-		case etcdpb.ShardState_ShardPreparingSplit, etcdpb.ShardState_ShardFenced, etcdpb.ShardState_ShardRetired:
+		case etcdpb.ShardState_ShardSplitSourcePreparing, etcdpb.ShardState_ShardFenced, etcdpb.ShardState_ShardRetired:
 			if len(info.GetResidues()) != 0 {
 				return nil, merr.WrapErrDataIntegrityMsg("inactive write channel %s owns residues", name)
 			}
@@ -119,12 +119,12 @@ func Compile(channels []string, infos []*etcdpb.CollectionShardInfo, modulus uin
 		}
 	}
 	for source, n := range children {
-		if states[source] != etcdpb.ShardState_ShardPreparingSplit || n != 2 {
+		if states[source] != etcdpb.ShardState_ShardSplitSourcePreparing || n != 2 {
 			return nil, merr.WrapErrDataIntegrityMsg("invalid preparing children for %s", source)
 		}
 	}
 	for name, state := range states {
-		if state == etcdpb.ShardState_ShardPreparingSplit && children[name] != 2 {
+		if state == etcdpb.ShardState_ShardSplitSourcePreparing && children[name] != 2 {
 			return nil, merr.WrapErrDataIntegrityMsg("preparing source %s has no pair of children", name)
 		}
 	}

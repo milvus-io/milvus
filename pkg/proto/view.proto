@@ -87,7 +87,7 @@ message DataViewOfCollection {
 message SplitSource {
     string parent_vchannel = 1;
     uint64 growing_start_after_timetick = 2;
-    uint64 switch_time_tick = 3; // 0 before ordered ActivateSplit; T_switch after cutover.
+    uint64 switch_timetick = 3; // 0 before ordered SwitchShardSplit; T_switch after cutover.
 }
 
 // DataViewOfShard groups loadable segments by partition for one vchannel.

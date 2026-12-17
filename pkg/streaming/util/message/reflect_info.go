@@ -4,241 +4,252 @@ package message
 
 import (
 	"fmt"
+	"reflect"
+
 	msgpb "github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	messagespb "github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
-	"reflect"
 )
 
 // Export consts
-const FieldMaskCollectionConsistencyLevel = "consistency_level"
-const FieldMaskCollectionDescription = "description"
-const FieldMaskCollectionExternalSpec = "external_spec"
-const FieldMaskCollectionName = "collection_name"
-const FieldMaskCollectionProperties = "properties"
-const FieldMaskCollectionSchema = "schema"
-const FieldMaskDB = "db"
+const (
+	FieldMaskCollectionConsistencyLevel = "consistency_level"
+	FieldMaskCollectionDescription      = "description"
+	FieldMaskCollectionExternalSpec     = "external_spec"
+	FieldMaskCollectionName             = "collection_name"
+	FieldMaskCollectionProperties       = "properties"
+	FieldMaskCollectionSchema           = "schema"
+	FieldMaskDB                         = "db"
+)
 
 // Export message types
-const MessageTypeUnknown MessageType = MessageType(messagespb.MessageType_Unknown)
-const MessageTypeAddFileResource MessageType = MessageType(messagespb.MessageType_AddFileResource)
-const MessageTypeRemoveFileResource MessageType = MessageType(messagespb.MessageType_RemoveFileResource)
-const MessageTypeTimeTick MessageType = MessageType(messagespb.MessageType_TimeTick)
-const MessageTypeInsert MessageType = MessageType(messagespb.MessageType_Insert)
-const MessageTypeDelete MessageType = MessageType(messagespb.MessageType_Delete)
-const MessageTypeUpsert MessageType = MessageType(messagespb.MessageType_Upsert)
-const MessageTypeCreateCollection MessageType = MessageType(messagespb.MessageType_CreateCollection)
-const MessageTypeDropCollection MessageType = MessageType(messagespb.MessageType_DropCollection)
-const MessageTypeTruncateCollection MessageType = MessageType(messagespb.MessageType_TruncateCollection)
-const MessageTypeCreatePartition MessageType = MessageType(messagespb.MessageType_CreatePartition)
-const MessageTypeDropPartition MessageType = MessageType(messagespb.MessageType_DropPartition)
-const MessageTypeImport MessageType = MessageType(messagespb.MessageType_Import)
-const MessageTypeCommitImport MessageType = MessageType(messagespb.MessageType_CommitImport)
-const MessageTypeUpdateImport MessageType = MessageType(messagespb.MessageType_UpdateImport)
-const MessageTypeRollbackImport MessageType = MessageType(messagespb.MessageType_RollbackImport)
-const MessageTypeCreateSegment MessageType = MessageType(messagespb.MessageType_CreateSegment)
-const MessageTypeFlush MessageType = MessageType(messagespb.MessageType_Flush)
-const MessageTypeManualFlush MessageType = MessageType(messagespb.MessageType_ManualFlush)
-const MessageTypeAlterReplicateConfig MessageType = MessageType(messagespb.MessageType_AlterReplicateConfig)
-const MessageTypeBeginTxn MessageType = MessageType(messagespb.MessageType_BeginTxn)
-const MessageTypeCommitTxn MessageType = MessageType(messagespb.MessageType_CommitTxn)
-const MessageTypeRollbackTxn MessageType = MessageType(messagespb.MessageType_RollbackTxn)
-const MessageTypeTxn MessageType = MessageType(messagespb.MessageType_Txn)
-const MessageTypeSchemaChange MessageType = MessageType(messagespb.MessageType_SchemaChange)
-const MessageTypeAlterCollection MessageType = MessageType(messagespb.MessageType_AlterCollection)
-const MessageTypeAlterLoadConfig MessageType = MessageType(messagespb.MessageType_AlterLoadConfig)
-const MessageTypeDropLoadConfig MessageType = MessageType(messagespb.MessageType_DropLoadConfig)
-const MessageTypeCreateDatabase MessageType = MessageType(messagespb.MessageType_CreateDatabase)
-const MessageTypeAlterDatabase MessageType = MessageType(messagespb.MessageType_AlterDatabase)
-const MessageTypeDropDatabase MessageType = MessageType(messagespb.MessageType_DropDatabase)
-const MessageTypeAlterAlias MessageType = MessageType(messagespb.MessageType_AlterAlias)
-const MessageTypeDropAlias MessageType = MessageType(messagespb.MessageType_DropAlias)
-const MessageTypeAlterUser MessageType = MessageType(messagespb.MessageType_AlterUser)
-const MessageTypeDropUser MessageType = MessageType(messagespb.MessageType_DropUser)
-const MessageTypeAlterRole MessageType = MessageType(messagespb.MessageType_AlterRole)
-const MessageTypeDropRole MessageType = MessageType(messagespb.MessageType_DropRole)
-const MessageTypeAlterUserRole MessageType = MessageType(messagespb.MessageType_AlterUserRole)
-const MessageTypeDropUserRole MessageType = MessageType(messagespb.MessageType_DropUserRole)
-const MessageTypeAlterPrivilege MessageType = MessageType(messagespb.MessageType_AlterPrivilege)
-const MessageTypeDropPrivilege MessageType = MessageType(messagespb.MessageType_DropPrivilege)
-const MessageTypeAlterPrivilegeGroup MessageType = MessageType(messagespb.MessageType_AlterPrivilegeGroup)
-const MessageTypeDropPrivilegeGroup MessageType = MessageType(messagespb.MessageType_DropPrivilegeGroup)
-const MessageTypeRestoreRBAC MessageType = MessageType(messagespb.MessageType_RestoreRBAC)
-const MessageTypeAlterResourceGroup MessageType = MessageType(messagespb.MessageType_AlterResourceGroup)
-const MessageTypeDropResourceGroup MessageType = MessageType(messagespb.MessageType_DropResourceGroup)
-const MessageTypeCreateIndex MessageType = MessageType(messagespb.MessageType_CreateIndex)
-const MessageTypeAlterIndex MessageType = MessageType(messagespb.MessageType_AlterIndex)
-const MessageTypeDropIndex MessageType = MessageType(messagespb.MessageType_DropIndex)
-const MessageTypeFlushAll MessageType = MessageType(messagespb.MessageType_FlushAll)
-const MessageTypeCreateSnapshot MessageType = MessageType(messagespb.MessageType_CreateSnapshot)
-const MessageTypeDropSnapshot MessageType = MessageType(messagespb.MessageType_DropSnapshot)
-const MessageTypeRestoreSnapshot MessageType = MessageType(messagespb.MessageType_RestoreSnapshot)
-const MessageTypeDropSnapshotsByCollection MessageType = MessageType(messagespb.MessageType_DropSnapshotsByCollection)
-const MessageTypeAlterWAL MessageType = MessageType(messagespb.MessageType_AlterWAL)
-const MessageTypeRecoveryBarrier MessageType = MessageType(messagespb.MessageType_RecoveryBarrier)
-const MessageTypeMVCCBarrier MessageType = MessageType(messagespb.MessageType_MVCCBarrier)
-const MessageTypeBatchUpdateManifest MessageType = MessageType(messagespb.MessageType_BatchUpdateManifest)
-const MessageTypeRefreshExternalCollection MessageType = MessageType(messagespb.MessageType_RefreshExternalCollection)
-const MessageTypeAlterRLSMetadata MessageType = MessageType(messagespb.MessageType_AlterRLSMetadata)
-const MessageTypeDropRLSMetadata MessageType = MessageType(messagespb.MessageType_DropRLSMetadata)
-const MessageTypePrepareSplit MessageType = MessageType(messagespb.MessageType_PrepareSplit)
-const MessageTypeActivateSplit MessageType = MessageType(messagespb.MessageType_ActivateSplit)
-const MessageTypeRetireSplitShard MessageType = MessageType(messagespb.MessageType_RetireSplitShard)
+const (
+	MessageTypeUnknown                   MessageType = MessageType(messagespb.MessageType_Unknown)
+	MessageTypeAddFileResource           MessageType = MessageType(messagespb.MessageType_AddFileResource)
+	MessageTypeRemoveFileResource        MessageType = MessageType(messagespb.MessageType_RemoveFileResource)
+	MessageTypeTimeTick                  MessageType = MessageType(messagespb.MessageType_TimeTick)
+	MessageTypeInsert                    MessageType = MessageType(messagespb.MessageType_Insert)
+	MessageTypeDelete                    MessageType = MessageType(messagespb.MessageType_Delete)
+	MessageTypeUpsert                    MessageType = MessageType(messagespb.MessageType_Upsert)
+	MessageTypeCreateCollection          MessageType = MessageType(messagespb.MessageType_CreateCollection)
+	MessageTypeDropCollection            MessageType = MessageType(messagespb.MessageType_DropCollection)
+	MessageTypeTruncateCollection        MessageType = MessageType(messagespb.MessageType_TruncateCollection)
+	MessageTypeCreatePartition           MessageType = MessageType(messagespb.MessageType_CreatePartition)
+	MessageTypeDropPartition             MessageType = MessageType(messagespb.MessageType_DropPartition)
+	MessageTypeImport                    MessageType = MessageType(messagespb.MessageType_Import)
+	MessageTypeCommitImport              MessageType = MessageType(messagespb.MessageType_CommitImport)
+	MessageTypeUpdateImport              MessageType = MessageType(messagespb.MessageType_UpdateImport)
+	MessageTypeRollbackImport            MessageType = MessageType(messagespb.MessageType_RollbackImport)
+	MessageTypeCreateSegment             MessageType = MessageType(messagespb.MessageType_CreateSegment)
+	MessageTypeFlush                     MessageType = MessageType(messagespb.MessageType_Flush)
+	MessageTypeManualFlush               MessageType = MessageType(messagespb.MessageType_ManualFlush)
+	MessageTypeAlterReplicateConfig      MessageType = MessageType(messagespb.MessageType_AlterReplicateConfig)
+	MessageTypeBeginTxn                  MessageType = MessageType(messagespb.MessageType_BeginTxn)
+	MessageTypeCommitTxn                 MessageType = MessageType(messagespb.MessageType_CommitTxn)
+	MessageTypeRollbackTxn               MessageType = MessageType(messagespb.MessageType_RollbackTxn)
+	MessageTypeTxn                       MessageType = MessageType(messagespb.MessageType_Txn)
+	MessageTypeSchemaChange              MessageType = MessageType(messagespb.MessageType_SchemaChange)
+	MessageTypeAlterCollection           MessageType = MessageType(messagespb.MessageType_AlterCollection)
+	MessageTypeAlterLoadConfig           MessageType = MessageType(messagespb.MessageType_AlterLoadConfig)
+	MessageTypeDropLoadConfig            MessageType = MessageType(messagespb.MessageType_DropLoadConfig)
+	MessageTypeCreateDatabase            MessageType = MessageType(messagespb.MessageType_CreateDatabase)
+	MessageTypeAlterDatabase             MessageType = MessageType(messagespb.MessageType_AlterDatabase)
+	MessageTypeDropDatabase              MessageType = MessageType(messagespb.MessageType_DropDatabase)
+	MessageTypeAlterAlias                MessageType = MessageType(messagespb.MessageType_AlterAlias)
+	MessageTypeDropAlias                 MessageType = MessageType(messagespb.MessageType_DropAlias)
+	MessageTypeAlterUser                 MessageType = MessageType(messagespb.MessageType_AlterUser)
+	MessageTypeDropUser                  MessageType = MessageType(messagespb.MessageType_DropUser)
+	MessageTypeAlterRole                 MessageType = MessageType(messagespb.MessageType_AlterRole)
+	MessageTypeDropRole                  MessageType = MessageType(messagespb.MessageType_DropRole)
+	MessageTypeAlterUserRole             MessageType = MessageType(messagespb.MessageType_AlterUserRole)
+	MessageTypeDropUserRole              MessageType = MessageType(messagespb.MessageType_DropUserRole)
+	MessageTypeAlterPrivilege            MessageType = MessageType(messagespb.MessageType_AlterPrivilege)
+	MessageTypeDropPrivilege             MessageType = MessageType(messagespb.MessageType_DropPrivilege)
+	MessageTypeAlterPrivilegeGroup       MessageType = MessageType(messagespb.MessageType_AlterPrivilegeGroup)
+	MessageTypeDropPrivilegeGroup        MessageType = MessageType(messagespb.MessageType_DropPrivilegeGroup)
+	MessageTypeRestoreRBAC               MessageType = MessageType(messagespb.MessageType_RestoreRBAC)
+	MessageTypeAlterResourceGroup        MessageType = MessageType(messagespb.MessageType_AlterResourceGroup)
+	MessageTypeDropResourceGroup         MessageType = MessageType(messagespb.MessageType_DropResourceGroup)
+	MessageTypeCreateIndex               MessageType = MessageType(messagespb.MessageType_CreateIndex)
+	MessageTypeAlterIndex                MessageType = MessageType(messagespb.MessageType_AlterIndex)
+	MessageTypeDropIndex                 MessageType = MessageType(messagespb.MessageType_DropIndex)
+	MessageTypeFlushAll                  MessageType = MessageType(messagespb.MessageType_FlushAll)
+	MessageTypeCreateSnapshot            MessageType = MessageType(messagespb.MessageType_CreateSnapshot)
+	MessageTypeDropSnapshot              MessageType = MessageType(messagespb.MessageType_DropSnapshot)
+	MessageTypeRestoreSnapshot           MessageType = MessageType(messagespb.MessageType_RestoreSnapshot)
+	MessageTypeDropSnapshotsByCollection MessageType = MessageType(messagespb.MessageType_DropSnapshotsByCollection)
+	MessageTypeAlterWAL                  MessageType = MessageType(messagespb.MessageType_AlterWAL)
+	MessageTypeRecoveryBarrier           MessageType = MessageType(messagespb.MessageType_RecoveryBarrier)
+	MessageTypeMVCCBarrier               MessageType = MessageType(messagespb.MessageType_MVCCBarrier)
+	MessageTypeBatchUpdateManifest       MessageType = MessageType(messagespb.MessageType_BatchUpdateManifest)
+	MessageTypeRefreshExternalCollection MessageType = MessageType(messagespb.MessageType_RefreshExternalCollection)
+	MessageTypeAlterRLSMetadata          MessageType = MessageType(messagespb.MessageType_AlterRLSMetadata)
+	MessageTypeDropRLSMetadata           MessageType = MessageType(messagespb.MessageType_DropRLSMetadata)
+	MessageTypePrepareShardSplit         MessageType = MessageType(messagespb.MessageType_PrepareShardSplit)
+	MessageTypeSwitchShardSplit          MessageType = MessageType(messagespb.MessageType_SwitchShardSplit)
+	MessageTypeRetireSplitSource         MessageType = MessageType(messagespb.MessageType_RetireSplitSource)
+)
 
 // Export extra message type
-type PartitionSegmentAssignment = messagespb.PartitionSegmentAssignment
-type SegmentAssignment = messagespb.SegmentAssignment
-type ManualFlushExtraResponse = messagespb.ManualFlushExtraResponse
-type RoleBinding = messagespb.RoleBinding
-type AlterLoadConfigOfAlterDatabase = messagespb.AlterLoadConfigOfAlterDatabase
-type AlterLoadConfigOfAlterCollection = messagespb.AlterLoadConfigOfAlterCollection
-type AlterCollectionMessageUpdates = messagespb.AlterCollectionMessageUpdates
-type CacheExpirations = messagespb.CacheExpirations
-type CacheExpiration = messagespb.CacheExpiration
-type LegacyProxyCollectionMetaCache = messagespb.LegacyProxyCollectionMetaCache
-type InsertRows = messagespb.InsertRows
-type InsertRows_RowIds = messagespb.InsertRows_RowIds
-type InsertRows_DeltaRowIds = messagespb.InsertRows_DeltaRowIds
-type DeltaEncodedRowIDs = messagespb.DeltaEncodedRowIDs
-type RequestRowMapping = messagespb.RequestRowMapping
+type (
+	PartitionSegmentAssignment       = messagespb.PartitionSegmentAssignment
+	SegmentAssignment                = messagespb.SegmentAssignment
+	ManualFlushExtraResponse         = messagespb.ManualFlushExtraResponse
+	RoleBinding                      = messagespb.RoleBinding
+	AlterLoadConfigOfAlterDatabase   = messagespb.AlterLoadConfigOfAlterDatabase
+	AlterLoadConfigOfAlterCollection = messagespb.AlterLoadConfigOfAlterCollection
+	AlterCollectionMessageUpdates    = messagespb.AlterCollectionMessageUpdates
+	CacheExpirations                 = messagespb.CacheExpirations
+	CacheExpiration                  = messagespb.CacheExpiration
+	LegacyProxyCollectionMetaCache   = messagespb.LegacyProxyCollectionMetaCache
+	InsertRows                       = messagespb.InsertRows
+	InsertRows_RowIds                = messagespb.InsertRows_RowIds
+	InsertRows_DeltaRowIds           = messagespb.InsertRows_DeltaRowIds
+	DeltaEncodedRowIDs               = messagespb.DeltaEncodedRowIDs
+	RequestRowMapping                = messagespb.RequestRowMapping
+)
 
 // Export message header and body types
-type AddFileResourceMessageHeader = messagespb.AddFileResourceMessageHeader
-type AddFileResourceMessageBody = messagespb.AddFileResourceMessageBody
-type RemoveFileResourceMessageHeader = messagespb.RemoveFileResourceMessageHeader
-type RemoveFileResourceMessageBody = messagespb.RemoveFileResourceMessageBody
-type TimeTickMessageHeader = messagespb.TimeTickMessageHeader
-type TimeTickMsg = msgpb.TimeTickMsg
-type InsertMessageHeader = messagespb.InsertMessageHeader
-type InsertRequest = msgpb.InsertRequest
-type InsertMessageHeaderV2 = messagespb.InsertMessageHeaderV2
-type InsertMessageBody = messagespb.InsertMessageBody
-type DeleteMessageHeader = messagespb.DeleteMessageHeader
-type DeleteRequest = msgpb.DeleteRequest
-type UpsertMessageHeader = messagespb.UpsertMessageHeader
-type UpsertMessageBody = messagespb.UpsertMessageBody
-type CreateCollectionMessageHeader = messagespb.CreateCollectionMessageHeader
-type CreateCollectionRequest = msgpb.CreateCollectionRequest
-type DropCollectionMessageHeader = messagespb.DropCollectionMessageHeader
-type DropCollectionRequest = msgpb.DropCollectionRequest
-type TruncateCollectionMessageHeader = messagespb.TruncateCollectionMessageHeader
-type TruncateCollectionMessageBody = messagespb.TruncateCollectionMessageBody
-type CreatePartitionMessageHeader = messagespb.CreatePartitionMessageHeader
-type CreatePartitionRequest = msgpb.CreatePartitionRequest
-type DropPartitionMessageHeader = messagespb.DropPartitionMessageHeader
-type DropPartitionRequest = msgpb.DropPartitionRequest
-type ImportMessageHeader = messagespb.ImportMessageHeader
-type ImportMsg = msgpb.ImportMsg
-type CommitImportMessageHeader = messagespb.CommitImportMessageHeader
-type CommitImportMessageBody = messagespb.CommitImportMessageBody
-type UpdateImportMessageHeader = messagespb.UpdateImportMessageHeader
-type UpdateImportMessageBody = messagespb.UpdateImportMessageBody
-type RollbackImportMessageHeader = messagespb.RollbackImportMessageHeader
-type RollbackImportMessageBody = messagespb.RollbackImportMessageBody
-type CreateSegmentMessageHeader = messagespb.CreateSegmentMessageHeader
-type CreateSegmentMessageBody = messagespb.CreateSegmentMessageBody
-type FlushMessageHeader = messagespb.FlushMessageHeader
-type FlushMessageBody = messagespb.FlushMessageBody
-type ManualFlushMessageHeader = messagespb.ManualFlushMessageHeader
-type ManualFlushMessageBody = messagespb.ManualFlushMessageBody
-type AlterReplicateConfigMessageHeader = messagespb.AlterReplicateConfigMessageHeader
-type AlterReplicateConfigMessageBody = messagespb.AlterReplicateConfigMessageBody
-type BeginTxnMessageHeader = messagespb.BeginTxnMessageHeader
-type BeginTxnMessageBody = messagespb.BeginTxnMessageBody
-type CommitTxnMessageHeader = messagespb.CommitTxnMessageHeader
-type CommitTxnMessageBody = messagespb.CommitTxnMessageBody
-type RollbackTxnMessageHeader = messagespb.RollbackTxnMessageHeader
-type RollbackTxnMessageBody = messagespb.RollbackTxnMessageBody
-type TxnMessageHeader = messagespb.TxnMessageHeader
-type TxnMessageBody = messagespb.TxnMessageBody
-type SchemaChangeMessageHeader = messagespb.SchemaChangeMessageHeader
-type SchemaChangeMessageBody = messagespb.SchemaChangeMessageBody
-type AlterCollectionMessageHeader = messagespb.AlterCollectionMessageHeader
-type AlterCollectionMessageBody = messagespb.AlterCollectionMessageBody
-type AlterLoadConfigMessageHeader = messagespb.AlterLoadConfigMessageHeader
-type AlterLoadConfigMessageBody = messagespb.AlterLoadConfigMessageBody
-type DropLoadConfigMessageHeader = messagespb.DropLoadConfigMessageHeader
-type DropLoadConfigMessageBody = messagespb.DropLoadConfigMessageBody
-type CreateDatabaseMessageHeader = messagespb.CreateDatabaseMessageHeader
-type CreateDatabaseMessageBody = messagespb.CreateDatabaseMessageBody
-type AlterDatabaseMessageHeader = messagespb.AlterDatabaseMessageHeader
-type AlterDatabaseMessageBody = messagespb.AlterDatabaseMessageBody
-type DropDatabaseMessageHeader = messagespb.DropDatabaseMessageHeader
-type DropDatabaseMessageBody = messagespb.DropDatabaseMessageBody
-type AlterAliasMessageHeader = messagespb.AlterAliasMessageHeader
-type AlterAliasMessageBody = messagespb.AlterAliasMessageBody
-type DropAliasMessageHeader = messagespb.DropAliasMessageHeader
-type DropAliasMessageBody = messagespb.DropAliasMessageBody
-type AlterUserMessageHeader = messagespb.AlterUserMessageHeader
-type AlterUserMessageBody = messagespb.AlterUserMessageBody
-type DropUserMessageHeader = messagespb.DropUserMessageHeader
-type DropUserMessageBody = messagespb.DropUserMessageBody
-type AlterRoleMessageHeader = messagespb.AlterRoleMessageHeader
-type AlterRoleMessageBody = messagespb.AlterRoleMessageBody
-type DropRoleMessageHeader = messagespb.DropRoleMessageHeader
-type DropRoleMessageBody = messagespb.DropRoleMessageBody
-type AlterUserRoleMessageHeader = messagespb.AlterUserRoleMessageHeader
-type AlterUserRoleMessageBody = messagespb.AlterUserRoleMessageBody
-type DropUserRoleMessageHeader = messagespb.DropUserRoleMessageHeader
-type DropUserRoleMessageBody = messagespb.DropUserRoleMessageBody
-type AlterPrivilegeMessageHeader = messagespb.AlterPrivilegeMessageHeader
-type AlterPrivilegeMessageBody = messagespb.AlterPrivilegeMessageBody
-type DropPrivilegeMessageHeader = messagespb.DropPrivilegeMessageHeader
-type DropPrivilegeMessageBody = messagespb.DropPrivilegeMessageBody
-type AlterPrivilegeGroupMessageHeader = messagespb.AlterPrivilegeGroupMessageHeader
-type AlterPrivilegeGroupMessageBody = messagespb.AlterPrivilegeGroupMessageBody
-type DropPrivilegeGroupMessageHeader = messagespb.DropPrivilegeGroupMessageHeader
-type DropPrivilegeGroupMessageBody = messagespb.DropPrivilegeGroupMessageBody
-type RestoreRBACMessageHeader = messagespb.RestoreRBACMessageHeader
-type RestoreRBACMessageBody = messagespb.RestoreRBACMessageBody
-type AlterResourceGroupMessageHeader = messagespb.AlterResourceGroupMessageHeader
-type AlterResourceGroupMessageBody = messagespb.AlterResourceGroupMessageBody
-type DropResourceGroupMessageHeader = messagespb.DropResourceGroupMessageHeader
-type DropResourceGroupMessageBody = messagespb.DropResourceGroupMessageBody
-type CreateIndexMessageHeader = messagespb.CreateIndexMessageHeader
-type CreateIndexMessageBody = messagespb.CreateIndexMessageBody
-type AlterIndexMessageHeader = messagespb.AlterIndexMessageHeader
-type AlterIndexMessageBody = messagespb.AlterIndexMessageBody
-type DropIndexMessageHeader = messagespb.DropIndexMessageHeader
-type DropIndexMessageBody = messagespb.DropIndexMessageBody
-type FlushAllMessageHeader = messagespb.FlushAllMessageHeader
-type FlushAllMessageBody = messagespb.FlushAllMessageBody
-type CreateSnapshotMessageHeader = messagespb.CreateSnapshotMessageHeader
-type CreateSnapshotMessageBody = messagespb.CreateSnapshotMessageBody
-type DropSnapshotMessageHeader = messagespb.DropSnapshotMessageHeader
-type DropSnapshotMessageBody = messagespb.DropSnapshotMessageBody
-type RestoreSnapshotMessageHeader = messagespb.RestoreSnapshotMessageHeader
-type RestoreSnapshotMessageBody = messagespb.RestoreSnapshotMessageBody
-type DropSnapshotsByCollectionMessageHeader = messagespb.DropSnapshotsByCollectionMessageHeader
-type DropSnapshotsByCollectionMessageBody = messagespb.DropSnapshotsByCollectionMessageBody
-type AlterWALMessageHeader = messagespb.AlterWALMessageHeader
-type AlterWALMessageBody = messagespb.AlterWALMessageBody
-type RecoveryBarrierMessageHeader = messagespb.RecoveryBarrierMessageHeader
-type RecoveryBarrierMessageBody = messagespb.RecoveryBarrierMessageBody
-type MVCCBarrierMessageHeader = messagespb.MVCCBarrierMessageHeader
-type MVCCBarrierMessageBody = messagespb.MVCCBarrierMessageBody
-type BatchUpdateManifestMessageHeader = messagespb.BatchUpdateManifestMessageHeader
-type BatchUpdateManifestMessageBody = messagespb.BatchUpdateManifestMessageBody
-type RefreshExternalCollectionMessageHeader = messagespb.RefreshExternalCollectionMessageHeader
-type RefreshExternalCollectionMessageBody = messagespb.RefreshExternalCollectionMessageBody
-type AlterRLSMetadataMessageHeader = messagespb.AlterRLSMetadataMessageHeader
-type AlterRLSMetadataMessageBody = messagespb.AlterRLSMetadataMessageBody
-type DropRLSMetadataMessageHeader = messagespb.DropRLSMetadataMessageHeader
-type DropRLSMetadataMessageBody = messagespb.DropRLSMetadataMessageBody
-type PrepareSplitMessageHeader = messagespb.PrepareSplitMessageHeader
-type PrepareSplitMessageBody = messagespb.PrepareSplitMessageBody
-type ActivateSplitMessageHeader = messagespb.ActivateSplitMessageHeader
-type ActivateSplitMessageBody = messagespb.ActivateSplitMessageBody
-type RetireSplitShardMessageHeader = messagespb.RetireSplitShardMessageHeader
-type RetireSplitShardMessageBody = messagespb.RetireSplitShardMessageBody
+type (
+	AddFileResourceMessageHeader           = messagespb.AddFileResourceMessageHeader
+	AddFileResourceMessageBody             = messagespb.AddFileResourceMessageBody
+	RemoveFileResourceMessageHeader        = messagespb.RemoveFileResourceMessageHeader
+	RemoveFileResourceMessageBody          = messagespb.RemoveFileResourceMessageBody
+	TimeTickMessageHeader                  = messagespb.TimeTickMessageHeader
+	TimeTickMsg                            = msgpb.TimeTickMsg
+	InsertMessageHeader                    = messagespb.InsertMessageHeader
+	InsertRequest                          = msgpb.InsertRequest
+	InsertMessageHeaderV2                  = messagespb.InsertMessageHeaderV2
+	InsertMessageBody                      = messagespb.InsertMessageBody
+	DeleteMessageHeader                    = messagespb.DeleteMessageHeader
+	DeleteRequest                          = msgpb.DeleteRequest
+	UpsertMessageHeader                    = messagespb.UpsertMessageHeader
+	UpsertMessageBody                      = messagespb.UpsertMessageBody
+	CreateCollectionMessageHeader          = messagespb.CreateCollectionMessageHeader
+	CreateCollectionRequest                = msgpb.CreateCollectionRequest
+	DropCollectionMessageHeader            = messagespb.DropCollectionMessageHeader
+	DropCollectionRequest                  = msgpb.DropCollectionRequest
+	TruncateCollectionMessageHeader        = messagespb.TruncateCollectionMessageHeader
+	TruncateCollectionMessageBody          = messagespb.TruncateCollectionMessageBody
+	CreatePartitionMessageHeader           = messagespb.CreatePartitionMessageHeader
+	CreatePartitionRequest                 = msgpb.CreatePartitionRequest
+	DropPartitionMessageHeader             = messagespb.DropPartitionMessageHeader
+	DropPartitionRequest                   = msgpb.DropPartitionRequest
+	ImportMessageHeader                    = messagespb.ImportMessageHeader
+	ImportMsg                              = msgpb.ImportMsg
+	CommitImportMessageHeader              = messagespb.CommitImportMessageHeader
+	CommitImportMessageBody                = messagespb.CommitImportMessageBody
+	UpdateImportMessageHeader              = messagespb.UpdateImportMessageHeader
+	UpdateImportMessageBody                = messagespb.UpdateImportMessageBody
+	RollbackImportMessageHeader            = messagespb.RollbackImportMessageHeader
+	RollbackImportMessageBody              = messagespb.RollbackImportMessageBody
+	CreateSegmentMessageHeader             = messagespb.CreateSegmentMessageHeader
+	CreateSegmentMessageBody               = messagespb.CreateSegmentMessageBody
+	FlushMessageHeader                     = messagespb.FlushMessageHeader
+	FlushMessageBody                       = messagespb.FlushMessageBody
+	ManualFlushMessageHeader               = messagespb.ManualFlushMessageHeader
+	ManualFlushMessageBody                 = messagespb.ManualFlushMessageBody
+	AlterReplicateConfigMessageHeader      = messagespb.AlterReplicateConfigMessageHeader
+	AlterReplicateConfigMessageBody        = messagespb.AlterReplicateConfigMessageBody
+	BeginTxnMessageHeader                  = messagespb.BeginTxnMessageHeader
+	BeginTxnMessageBody                    = messagespb.BeginTxnMessageBody
+	CommitTxnMessageHeader                 = messagespb.CommitTxnMessageHeader
+	CommitTxnMessageBody                   = messagespb.CommitTxnMessageBody
+	RollbackTxnMessageHeader               = messagespb.RollbackTxnMessageHeader
+	RollbackTxnMessageBody                 = messagespb.RollbackTxnMessageBody
+	TxnMessageHeader                       = messagespb.TxnMessageHeader
+	TxnMessageBody                         = messagespb.TxnMessageBody
+	SchemaChangeMessageHeader              = messagespb.SchemaChangeMessageHeader
+	SchemaChangeMessageBody                = messagespb.SchemaChangeMessageBody
+	AlterCollectionMessageHeader           = messagespb.AlterCollectionMessageHeader
+	AlterCollectionMessageBody             = messagespb.AlterCollectionMessageBody
+	AlterLoadConfigMessageHeader           = messagespb.AlterLoadConfigMessageHeader
+	AlterLoadConfigMessageBody             = messagespb.AlterLoadConfigMessageBody
+	DropLoadConfigMessageHeader            = messagespb.DropLoadConfigMessageHeader
+	DropLoadConfigMessageBody              = messagespb.DropLoadConfigMessageBody
+	CreateDatabaseMessageHeader            = messagespb.CreateDatabaseMessageHeader
+	CreateDatabaseMessageBody              = messagespb.CreateDatabaseMessageBody
+	AlterDatabaseMessageHeader             = messagespb.AlterDatabaseMessageHeader
+	AlterDatabaseMessageBody               = messagespb.AlterDatabaseMessageBody
+	DropDatabaseMessageHeader              = messagespb.DropDatabaseMessageHeader
+	DropDatabaseMessageBody                = messagespb.DropDatabaseMessageBody
+	AlterAliasMessageHeader                = messagespb.AlterAliasMessageHeader
+	AlterAliasMessageBody                  = messagespb.AlterAliasMessageBody
+	DropAliasMessageHeader                 = messagespb.DropAliasMessageHeader
+	DropAliasMessageBody                   = messagespb.DropAliasMessageBody
+	AlterUserMessageHeader                 = messagespb.AlterUserMessageHeader
+	AlterUserMessageBody                   = messagespb.AlterUserMessageBody
+	DropUserMessageHeader                  = messagespb.DropUserMessageHeader
+	DropUserMessageBody                    = messagespb.DropUserMessageBody
+	AlterRoleMessageHeader                 = messagespb.AlterRoleMessageHeader
+	AlterRoleMessageBody                   = messagespb.AlterRoleMessageBody
+	DropRoleMessageHeader                  = messagespb.DropRoleMessageHeader
+	DropRoleMessageBody                    = messagespb.DropRoleMessageBody
+	AlterUserRoleMessageHeader             = messagespb.AlterUserRoleMessageHeader
+	AlterUserRoleMessageBody               = messagespb.AlterUserRoleMessageBody
+	DropUserRoleMessageHeader              = messagespb.DropUserRoleMessageHeader
+	DropUserRoleMessageBody                = messagespb.DropUserRoleMessageBody
+	AlterPrivilegeMessageHeader            = messagespb.AlterPrivilegeMessageHeader
+	AlterPrivilegeMessageBody              = messagespb.AlterPrivilegeMessageBody
+	DropPrivilegeMessageHeader             = messagespb.DropPrivilegeMessageHeader
+	DropPrivilegeMessageBody               = messagespb.DropPrivilegeMessageBody
+	AlterPrivilegeGroupMessageHeader       = messagespb.AlterPrivilegeGroupMessageHeader
+	AlterPrivilegeGroupMessageBody         = messagespb.AlterPrivilegeGroupMessageBody
+	DropPrivilegeGroupMessageHeader        = messagespb.DropPrivilegeGroupMessageHeader
+	DropPrivilegeGroupMessageBody          = messagespb.DropPrivilegeGroupMessageBody
+	RestoreRBACMessageHeader               = messagespb.RestoreRBACMessageHeader
+	RestoreRBACMessageBody                 = messagespb.RestoreRBACMessageBody
+	AlterResourceGroupMessageHeader        = messagespb.AlterResourceGroupMessageHeader
+	AlterResourceGroupMessageBody          = messagespb.AlterResourceGroupMessageBody
+	DropResourceGroupMessageHeader         = messagespb.DropResourceGroupMessageHeader
+	DropResourceGroupMessageBody           = messagespb.DropResourceGroupMessageBody
+	CreateIndexMessageHeader               = messagespb.CreateIndexMessageHeader
+	CreateIndexMessageBody                 = messagespb.CreateIndexMessageBody
+	AlterIndexMessageHeader                = messagespb.AlterIndexMessageHeader
+	AlterIndexMessageBody                  = messagespb.AlterIndexMessageBody
+	DropIndexMessageHeader                 = messagespb.DropIndexMessageHeader
+	DropIndexMessageBody                   = messagespb.DropIndexMessageBody
+	FlushAllMessageHeader                  = messagespb.FlushAllMessageHeader
+	FlushAllMessageBody                    = messagespb.FlushAllMessageBody
+	CreateSnapshotMessageHeader            = messagespb.CreateSnapshotMessageHeader
+	CreateSnapshotMessageBody              = messagespb.CreateSnapshotMessageBody
+	DropSnapshotMessageHeader              = messagespb.DropSnapshotMessageHeader
+	DropSnapshotMessageBody                = messagespb.DropSnapshotMessageBody
+	RestoreSnapshotMessageHeader           = messagespb.RestoreSnapshotMessageHeader
+	RestoreSnapshotMessageBody             = messagespb.RestoreSnapshotMessageBody
+	DropSnapshotsByCollectionMessageHeader = messagespb.DropSnapshotsByCollectionMessageHeader
+	DropSnapshotsByCollectionMessageBody   = messagespb.DropSnapshotsByCollectionMessageBody
+	AlterWALMessageHeader                  = messagespb.AlterWALMessageHeader
+	AlterWALMessageBody                    = messagespb.AlterWALMessageBody
+	RecoveryBarrierMessageHeader           = messagespb.RecoveryBarrierMessageHeader
+	RecoveryBarrierMessageBody             = messagespb.RecoveryBarrierMessageBody
+	MVCCBarrierMessageHeader               = messagespb.MVCCBarrierMessageHeader
+	MVCCBarrierMessageBody                 = messagespb.MVCCBarrierMessageBody
+	BatchUpdateManifestMessageHeader       = messagespb.BatchUpdateManifestMessageHeader
+	BatchUpdateManifestMessageBody         = messagespb.BatchUpdateManifestMessageBody
+	RefreshExternalCollectionMessageHeader = messagespb.RefreshExternalCollectionMessageHeader
+	RefreshExternalCollectionMessageBody   = messagespb.RefreshExternalCollectionMessageBody
+	AlterRLSMetadataMessageHeader          = messagespb.AlterRLSMetadataMessageHeader
+	AlterRLSMetadataMessageBody            = messagespb.AlterRLSMetadataMessageBody
+	DropRLSMetadataMessageHeader           = messagespb.DropRLSMetadataMessageHeader
+	DropRLSMetadataMessageBody             = messagespb.DropRLSMetadataMessageBody
+	PrepareShardSplitMessageHeader         = messagespb.PrepareShardSplitMessageHeader
+	PrepareShardSplitMessageBody           = messagespb.PrepareShardSplitMessageBody
+	SwitchShardSplitMessageHeader          = messagespb.SwitchShardSplitMessageHeader
+	SwitchShardSplitMessageBody            = messagespb.SwitchShardSplitMessageBody
+	RetireSplitSourceMessageHeader         = messagespb.RetireSplitSourceMessageHeader
+	RetireSplitSourceMessageBody           = messagespb.RetireSplitSourceMessageBody
+)
 
 // Type aliases for AddFileResourceMessageV2
-type MutableAddFileResourceMessageV2 = specializedMutableMessage[*AddFileResourceMessageHeader, *AddFileResourceMessageBody]
-type ImmutableAddFileResourceMessageV2 = SpecializedImmutableMessage[*AddFileResourceMessageHeader, *AddFileResourceMessageBody]
-type OwnedImmutableAddFileResourceMessageV2 = SpecializedOwnedImmutableMessage[*AddFileResourceMessageHeader, *AddFileResourceMessageBody]
-type RetainedImmutableAddFileResourceMessageV2 = SpecializedRetainedImmutableMessage[*AddFileResourceMessageHeader, *AddFileResourceMessageBody]
-type BroadcastAddFileResourceMessageV2 = SpecializedBroadcastMessage[*AddFileResourceMessageHeader, *AddFileResourceMessageBody]
-type BroadcastResultAddFileResourceMessageV2 = BroadcastResult[*AddFileResourceMessageHeader, *AddFileResourceMessageBody]
-type AckResultAddFileResourceMessageV2 = AckResult[*AddFileResourceMessageHeader, *AddFileResourceMessageBody]
+type (
+	MutableAddFileResourceMessageV2           = specializedMutableMessage[*AddFileResourceMessageHeader, *AddFileResourceMessageBody]
+	ImmutableAddFileResourceMessageV2         = SpecializedImmutableMessage[*AddFileResourceMessageHeader, *AddFileResourceMessageBody]
+	OwnedImmutableAddFileResourceMessageV2    = SpecializedOwnedImmutableMessage[*AddFileResourceMessageHeader, *AddFileResourceMessageBody]
+	RetainedImmutableAddFileResourceMessageV2 = SpecializedRetainedImmutableMessage[*AddFileResourceMessageHeader, *AddFileResourceMessageBody]
+	BroadcastAddFileResourceMessageV2         = SpecializedBroadcastMessage[*AddFileResourceMessageHeader, *AddFileResourceMessageBody]
+	BroadcastResultAddFileResourceMessageV2   = BroadcastResult[*AddFileResourceMessageHeader, *AddFileResourceMessageBody]
+	AckResultAddFileResourceMessageV2         = AckResult[*AddFileResourceMessageHeader, *AddFileResourceMessageBody]
+)
 
 // MessageTypeWithVersion for AddFileResourceMessageV2
 var MessageTypeAddFileResourceV2 = MessageTypeWithVersion{
@@ -280,13 +291,15 @@ var MustAsBroadcastAddFileResourceMessageV2 = MustAsSpecializedBroadcastMessage[
 var NewAddFileResourceMessageBuilderV2 = newMutableMessageBuilder[*AddFileResourceMessageHeader, *AddFileResourceMessageBody]
 
 // Type aliases for RemoveFileResourceMessageV2
-type MutableRemoveFileResourceMessageV2 = specializedMutableMessage[*RemoveFileResourceMessageHeader, *RemoveFileResourceMessageBody]
-type ImmutableRemoveFileResourceMessageV2 = SpecializedImmutableMessage[*RemoveFileResourceMessageHeader, *RemoveFileResourceMessageBody]
-type OwnedImmutableRemoveFileResourceMessageV2 = SpecializedOwnedImmutableMessage[*RemoveFileResourceMessageHeader, *RemoveFileResourceMessageBody]
-type RetainedImmutableRemoveFileResourceMessageV2 = SpecializedRetainedImmutableMessage[*RemoveFileResourceMessageHeader, *RemoveFileResourceMessageBody]
-type BroadcastRemoveFileResourceMessageV2 = SpecializedBroadcastMessage[*RemoveFileResourceMessageHeader, *RemoveFileResourceMessageBody]
-type BroadcastResultRemoveFileResourceMessageV2 = BroadcastResult[*RemoveFileResourceMessageHeader, *RemoveFileResourceMessageBody]
-type AckResultRemoveFileResourceMessageV2 = AckResult[*RemoveFileResourceMessageHeader, *RemoveFileResourceMessageBody]
+type (
+	MutableRemoveFileResourceMessageV2           = specializedMutableMessage[*RemoveFileResourceMessageHeader, *RemoveFileResourceMessageBody]
+	ImmutableRemoveFileResourceMessageV2         = SpecializedImmutableMessage[*RemoveFileResourceMessageHeader, *RemoveFileResourceMessageBody]
+	OwnedImmutableRemoveFileResourceMessageV2    = SpecializedOwnedImmutableMessage[*RemoveFileResourceMessageHeader, *RemoveFileResourceMessageBody]
+	RetainedImmutableRemoveFileResourceMessageV2 = SpecializedRetainedImmutableMessage[*RemoveFileResourceMessageHeader, *RemoveFileResourceMessageBody]
+	BroadcastRemoveFileResourceMessageV2         = SpecializedBroadcastMessage[*RemoveFileResourceMessageHeader, *RemoveFileResourceMessageBody]
+	BroadcastResultRemoveFileResourceMessageV2   = BroadcastResult[*RemoveFileResourceMessageHeader, *RemoveFileResourceMessageBody]
+	AckResultRemoveFileResourceMessageV2         = AckResult[*RemoveFileResourceMessageHeader, *RemoveFileResourceMessageBody]
+)
 
 // MessageTypeWithVersion for RemoveFileResourceMessageV2
 var MessageTypeRemoveFileResourceV2 = MessageTypeWithVersion{
@@ -328,13 +341,15 @@ var MustAsBroadcastRemoveFileResourceMessageV2 = MustAsSpecializedBroadcastMessa
 var NewRemoveFileResourceMessageBuilderV2 = newMutableMessageBuilder[*RemoveFileResourceMessageHeader, *RemoveFileResourceMessageBody]
 
 // Type aliases for TimeTickMessageV1
-type MutableTimeTickMessageV1 = specializedMutableMessage[*TimeTickMessageHeader, *TimeTickMsg]
-type ImmutableTimeTickMessageV1 = SpecializedImmutableMessage[*TimeTickMessageHeader, *TimeTickMsg]
-type OwnedImmutableTimeTickMessageV1 = SpecializedOwnedImmutableMessage[*TimeTickMessageHeader, *TimeTickMsg]
-type RetainedImmutableTimeTickMessageV1 = SpecializedRetainedImmutableMessage[*TimeTickMessageHeader, *TimeTickMsg]
-type BroadcastTimeTickMessageV1 = SpecializedBroadcastMessage[*TimeTickMessageHeader, *TimeTickMsg]
-type BroadcastResultTimeTickMessageV1 = BroadcastResult[*TimeTickMessageHeader, *TimeTickMsg]
-type AckResultTimeTickMessageV1 = AckResult[*TimeTickMessageHeader, *TimeTickMsg]
+type (
+	MutableTimeTickMessageV1           = specializedMutableMessage[*TimeTickMessageHeader, *TimeTickMsg]
+	ImmutableTimeTickMessageV1         = SpecializedImmutableMessage[*TimeTickMessageHeader, *TimeTickMsg]
+	OwnedImmutableTimeTickMessageV1    = SpecializedOwnedImmutableMessage[*TimeTickMessageHeader, *TimeTickMsg]
+	RetainedImmutableTimeTickMessageV1 = SpecializedRetainedImmutableMessage[*TimeTickMessageHeader, *TimeTickMsg]
+	BroadcastTimeTickMessageV1         = SpecializedBroadcastMessage[*TimeTickMessageHeader, *TimeTickMsg]
+	BroadcastResultTimeTickMessageV1   = BroadcastResult[*TimeTickMessageHeader, *TimeTickMsg]
+	AckResultTimeTickMessageV1         = AckResult[*TimeTickMessageHeader, *TimeTickMsg]
+)
 
 // MessageTypeWithVersion for TimeTickMessageV1
 var MessageTypeTimeTickV1 = MessageTypeWithVersion{
@@ -376,13 +391,15 @@ var MustAsBroadcastTimeTickMessageV1 = MustAsSpecializedBroadcastMessage[*TimeTi
 var NewTimeTickMessageBuilderV1 = newMutableMessageBuilder[*TimeTickMessageHeader, *TimeTickMsg]
 
 // Type aliases for InsertMessageV1
-type MutableInsertMessageV1 = specializedMutableMessage[*InsertMessageHeader, *InsertRequest]
-type ImmutableInsertMessageV1 = SpecializedImmutableMessage[*InsertMessageHeader, *InsertRequest]
-type OwnedImmutableInsertMessageV1 = SpecializedOwnedImmutableMessage[*InsertMessageHeader, *InsertRequest]
-type RetainedImmutableInsertMessageV1 = SpecializedRetainedImmutableMessage[*InsertMessageHeader, *InsertRequest]
-type BroadcastInsertMessageV1 = SpecializedBroadcastMessage[*InsertMessageHeader, *InsertRequest]
-type BroadcastResultInsertMessageV1 = BroadcastResult[*InsertMessageHeader, *InsertRequest]
-type AckResultInsertMessageV1 = AckResult[*InsertMessageHeader, *InsertRequest]
+type (
+	MutableInsertMessageV1           = specializedMutableMessage[*InsertMessageHeader, *InsertRequest]
+	ImmutableInsertMessageV1         = SpecializedImmutableMessage[*InsertMessageHeader, *InsertRequest]
+	OwnedImmutableInsertMessageV1    = SpecializedOwnedImmutableMessage[*InsertMessageHeader, *InsertRequest]
+	RetainedImmutableInsertMessageV1 = SpecializedRetainedImmutableMessage[*InsertMessageHeader, *InsertRequest]
+	BroadcastInsertMessageV1         = SpecializedBroadcastMessage[*InsertMessageHeader, *InsertRequest]
+	BroadcastResultInsertMessageV1   = BroadcastResult[*InsertMessageHeader, *InsertRequest]
+	AckResultInsertMessageV1         = AckResult[*InsertMessageHeader, *InsertRequest]
+)
 
 // MessageTypeWithVersion for InsertMessageV1
 var MessageTypeInsertV1 = MessageTypeWithVersion{
@@ -424,13 +441,15 @@ var MustAsBroadcastInsertMessageV1 = MustAsSpecializedBroadcastMessage[*InsertMe
 var NewInsertMessageBuilderV1 = newMutableMessageBuilder[*InsertMessageHeader, *InsertRequest]
 
 // Type aliases for InsertMessageV2
-type MutableInsertMessageV2 = specializedMutableMessage[*InsertMessageHeaderV2, *InsertMessageBody]
-type ImmutableInsertMessageV2 = SpecializedImmutableMessage[*InsertMessageHeaderV2, *InsertMessageBody]
-type OwnedImmutableInsertMessageV2 = SpecializedOwnedImmutableMessage[*InsertMessageHeaderV2, *InsertMessageBody]
-type RetainedImmutableInsertMessageV2 = SpecializedRetainedImmutableMessage[*InsertMessageHeaderV2, *InsertMessageBody]
-type BroadcastInsertMessageV2 = SpecializedBroadcastMessage[*InsertMessageHeaderV2, *InsertMessageBody]
-type BroadcastResultInsertMessageV2 = BroadcastResult[*InsertMessageHeaderV2, *InsertMessageBody]
-type AckResultInsertMessageV2 = AckResult[*InsertMessageHeaderV2, *InsertMessageBody]
+type (
+	MutableInsertMessageV2           = specializedMutableMessage[*InsertMessageHeaderV2, *InsertMessageBody]
+	ImmutableInsertMessageV2         = SpecializedImmutableMessage[*InsertMessageHeaderV2, *InsertMessageBody]
+	OwnedImmutableInsertMessageV2    = SpecializedOwnedImmutableMessage[*InsertMessageHeaderV2, *InsertMessageBody]
+	RetainedImmutableInsertMessageV2 = SpecializedRetainedImmutableMessage[*InsertMessageHeaderV2, *InsertMessageBody]
+	BroadcastInsertMessageV2         = SpecializedBroadcastMessage[*InsertMessageHeaderV2, *InsertMessageBody]
+	BroadcastResultInsertMessageV2   = BroadcastResult[*InsertMessageHeaderV2, *InsertMessageBody]
+	AckResultInsertMessageV2         = AckResult[*InsertMessageHeaderV2, *InsertMessageBody]
+)
 
 // MessageTypeWithVersion for InsertMessageV2
 var MessageTypeInsertV2 = MessageTypeWithVersion{
@@ -472,13 +491,15 @@ var MustAsBroadcastInsertMessageV2 = MustAsSpecializedBroadcastMessage[*InsertMe
 var NewInsertMessageBuilderV2 = newMutableMessageBuilder[*InsertMessageHeaderV2, *InsertMessageBody]
 
 // Type aliases for DeleteMessageV1
-type MutableDeleteMessageV1 = specializedMutableMessage[*DeleteMessageHeader, *DeleteRequest]
-type ImmutableDeleteMessageV1 = SpecializedImmutableMessage[*DeleteMessageHeader, *DeleteRequest]
-type OwnedImmutableDeleteMessageV1 = SpecializedOwnedImmutableMessage[*DeleteMessageHeader, *DeleteRequest]
-type RetainedImmutableDeleteMessageV1 = SpecializedRetainedImmutableMessage[*DeleteMessageHeader, *DeleteRequest]
-type BroadcastDeleteMessageV1 = SpecializedBroadcastMessage[*DeleteMessageHeader, *DeleteRequest]
-type BroadcastResultDeleteMessageV1 = BroadcastResult[*DeleteMessageHeader, *DeleteRequest]
-type AckResultDeleteMessageV1 = AckResult[*DeleteMessageHeader, *DeleteRequest]
+type (
+	MutableDeleteMessageV1           = specializedMutableMessage[*DeleteMessageHeader, *DeleteRequest]
+	ImmutableDeleteMessageV1         = SpecializedImmutableMessage[*DeleteMessageHeader, *DeleteRequest]
+	OwnedImmutableDeleteMessageV1    = SpecializedOwnedImmutableMessage[*DeleteMessageHeader, *DeleteRequest]
+	RetainedImmutableDeleteMessageV1 = SpecializedRetainedImmutableMessage[*DeleteMessageHeader, *DeleteRequest]
+	BroadcastDeleteMessageV1         = SpecializedBroadcastMessage[*DeleteMessageHeader, *DeleteRequest]
+	BroadcastResultDeleteMessageV1   = BroadcastResult[*DeleteMessageHeader, *DeleteRequest]
+	AckResultDeleteMessageV1         = AckResult[*DeleteMessageHeader, *DeleteRequest]
+)
 
 // MessageTypeWithVersion for DeleteMessageV1
 var MessageTypeDeleteV1 = MessageTypeWithVersion{
@@ -520,13 +541,15 @@ var MustAsBroadcastDeleteMessageV1 = MustAsSpecializedBroadcastMessage[*DeleteMe
 var NewDeleteMessageBuilderV1 = newMutableMessageBuilder[*DeleteMessageHeader, *DeleteRequest]
 
 // Type aliases for UpsertMessageV2
-type MutableUpsertMessageV2 = specializedMutableMessage[*UpsertMessageHeader, *UpsertMessageBody]
-type ImmutableUpsertMessageV2 = SpecializedImmutableMessage[*UpsertMessageHeader, *UpsertMessageBody]
-type OwnedImmutableUpsertMessageV2 = SpecializedOwnedImmutableMessage[*UpsertMessageHeader, *UpsertMessageBody]
-type RetainedImmutableUpsertMessageV2 = SpecializedRetainedImmutableMessage[*UpsertMessageHeader, *UpsertMessageBody]
-type BroadcastUpsertMessageV2 = SpecializedBroadcastMessage[*UpsertMessageHeader, *UpsertMessageBody]
-type BroadcastResultUpsertMessageV2 = BroadcastResult[*UpsertMessageHeader, *UpsertMessageBody]
-type AckResultUpsertMessageV2 = AckResult[*UpsertMessageHeader, *UpsertMessageBody]
+type (
+	MutableUpsertMessageV2           = specializedMutableMessage[*UpsertMessageHeader, *UpsertMessageBody]
+	ImmutableUpsertMessageV2         = SpecializedImmutableMessage[*UpsertMessageHeader, *UpsertMessageBody]
+	OwnedImmutableUpsertMessageV2    = SpecializedOwnedImmutableMessage[*UpsertMessageHeader, *UpsertMessageBody]
+	RetainedImmutableUpsertMessageV2 = SpecializedRetainedImmutableMessage[*UpsertMessageHeader, *UpsertMessageBody]
+	BroadcastUpsertMessageV2         = SpecializedBroadcastMessage[*UpsertMessageHeader, *UpsertMessageBody]
+	BroadcastResultUpsertMessageV2   = BroadcastResult[*UpsertMessageHeader, *UpsertMessageBody]
+	AckResultUpsertMessageV2         = AckResult[*UpsertMessageHeader, *UpsertMessageBody]
+)
 
 // MessageTypeWithVersion for UpsertMessageV2
 var MessageTypeUpsertV2 = MessageTypeWithVersion{
@@ -568,13 +591,15 @@ var MustAsBroadcastUpsertMessageV2 = MustAsSpecializedBroadcastMessage[*UpsertMe
 var NewUpsertMessageBuilderV2 = newMutableMessageBuilder[*UpsertMessageHeader, *UpsertMessageBody]
 
 // Type aliases for CreateCollectionMessageV1
-type MutableCreateCollectionMessageV1 = specializedMutableMessage[*CreateCollectionMessageHeader, *CreateCollectionRequest]
-type ImmutableCreateCollectionMessageV1 = SpecializedImmutableMessage[*CreateCollectionMessageHeader, *CreateCollectionRequest]
-type OwnedImmutableCreateCollectionMessageV1 = SpecializedOwnedImmutableMessage[*CreateCollectionMessageHeader, *CreateCollectionRequest]
-type RetainedImmutableCreateCollectionMessageV1 = SpecializedRetainedImmutableMessage[*CreateCollectionMessageHeader, *CreateCollectionRequest]
-type BroadcastCreateCollectionMessageV1 = SpecializedBroadcastMessage[*CreateCollectionMessageHeader, *CreateCollectionRequest]
-type BroadcastResultCreateCollectionMessageV1 = BroadcastResult[*CreateCollectionMessageHeader, *CreateCollectionRequest]
-type AckResultCreateCollectionMessageV1 = AckResult[*CreateCollectionMessageHeader, *CreateCollectionRequest]
+type (
+	MutableCreateCollectionMessageV1           = specializedMutableMessage[*CreateCollectionMessageHeader, *CreateCollectionRequest]
+	ImmutableCreateCollectionMessageV1         = SpecializedImmutableMessage[*CreateCollectionMessageHeader, *CreateCollectionRequest]
+	OwnedImmutableCreateCollectionMessageV1    = SpecializedOwnedImmutableMessage[*CreateCollectionMessageHeader, *CreateCollectionRequest]
+	RetainedImmutableCreateCollectionMessageV1 = SpecializedRetainedImmutableMessage[*CreateCollectionMessageHeader, *CreateCollectionRequest]
+	BroadcastCreateCollectionMessageV1         = SpecializedBroadcastMessage[*CreateCollectionMessageHeader, *CreateCollectionRequest]
+	BroadcastResultCreateCollectionMessageV1   = BroadcastResult[*CreateCollectionMessageHeader, *CreateCollectionRequest]
+	AckResultCreateCollectionMessageV1         = AckResult[*CreateCollectionMessageHeader, *CreateCollectionRequest]
+)
 
 // MessageTypeWithVersion for CreateCollectionMessageV1
 var MessageTypeCreateCollectionV1 = MessageTypeWithVersion{
@@ -616,13 +641,15 @@ var MustAsBroadcastCreateCollectionMessageV1 = MustAsSpecializedBroadcastMessage
 var NewCreateCollectionMessageBuilderV1 = newMutableMessageBuilder[*CreateCollectionMessageHeader, *CreateCollectionRequest]
 
 // Type aliases for DropCollectionMessageV1
-type MutableDropCollectionMessageV1 = specializedMutableMessage[*DropCollectionMessageHeader, *DropCollectionRequest]
-type ImmutableDropCollectionMessageV1 = SpecializedImmutableMessage[*DropCollectionMessageHeader, *DropCollectionRequest]
-type OwnedImmutableDropCollectionMessageV1 = SpecializedOwnedImmutableMessage[*DropCollectionMessageHeader, *DropCollectionRequest]
-type RetainedImmutableDropCollectionMessageV1 = SpecializedRetainedImmutableMessage[*DropCollectionMessageHeader, *DropCollectionRequest]
-type BroadcastDropCollectionMessageV1 = SpecializedBroadcastMessage[*DropCollectionMessageHeader, *DropCollectionRequest]
-type BroadcastResultDropCollectionMessageV1 = BroadcastResult[*DropCollectionMessageHeader, *DropCollectionRequest]
-type AckResultDropCollectionMessageV1 = AckResult[*DropCollectionMessageHeader, *DropCollectionRequest]
+type (
+	MutableDropCollectionMessageV1           = specializedMutableMessage[*DropCollectionMessageHeader, *DropCollectionRequest]
+	ImmutableDropCollectionMessageV1         = SpecializedImmutableMessage[*DropCollectionMessageHeader, *DropCollectionRequest]
+	OwnedImmutableDropCollectionMessageV1    = SpecializedOwnedImmutableMessage[*DropCollectionMessageHeader, *DropCollectionRequest]
+	RetainedImmutableDropCollectionMessageV1 = SpecializedRetainedImmutableMessage[*DropCollectionMessageHeader, *DropCollectionRequest]
+	BroadcastDropCollectionMessageV1         = SpecializedBroadcastMessage[*DropCollectionMessageHeader, *DropCollectionRequest]
+	BroadcastResultDropCollectionMessageV1   = BroadcastResult[*DropCollectionMessageHeader, *DropCollectionRequest]
+	AckResultDropCollectionMessageV1         = AckResult[*DropCollectionMessageHeader, *DropCollectionRequest]
+)
 
 // MessageTypeWithVersion for DropCollectionMessageV1
 var MessageTypeDropCollectionV1 = MessageTypeWithVersion{
@@ -664,13 +691,15 @@ var MustAsBroadcastDropCollectionMessageV1 = MustAsSpecializedBroadcastMessage[*
 var NewDropCollectionMessageBuilderV1 = newMutableMessageBuilder[*DropCollectionMessageHeader, *DropCollectionRequest]
 
 // Type aliases for TruncateCollectionMessageV2
-type MutableTruncateCollectionMessageV2 = specializedMutableMessage[*TruncateCollectionMessageHeader, *TruncateCollectionMessageBody]
-type ImmutableTruncateCollectionMessageV2 = SpecializedImmutableMessage[*TruncateCollectionMessageHeader, *TruncateCollectionMessageBody]
-type OwnedImmutableTruncateCollectionMessageV2 = SpecializedOwnedImmutableMessage[*TruncateCollectionMessageHeader, *TruncateCollectionMessageBody]
-type RetainedImmutableTruncateCollectionMessageV2 = SpecializedRetainedImmutableMessage[*TruncateCollectionMessageHeader, *TruncateCollectionMessageBody]
-type BroadcastTruncateCollectionMessageV2 = SpecializedBroadcastMessage[*TruncateCollectionMessageHeader, *TruncateCollectionMessageBody]
-type BroadcastResultTruncateCollectionMessageV2 = BroadcastResult[*TruncateCollectionMessageHeader, *TruncateCollectionMessageBody]
-type AckResultTruncateCollectionMessageV2 = AckResult[*TruncateCollectionMessageHeader, *TruncateCollectionMessageBody]
+type (
+	MutableTruncateCollectionMessageV2           = specializedMutableMessage[*TruncateCollectionMessageHeader, *TruncateCollectionMessageBody]
+	ImmutableTruncateCollectionMessageV2         = SpecializedImmutableMessage[*TruncateCollectionMessageHeader, *TruncateCollectionMessageBody]
+	OwnedImmutableTruncateCollectionMessageV2    = SpecializedOwnedImmutableMessage[*TruncateCollectionMessageHeader, *TruncateCollectionMessageBody]
+	RetainedImmutableTruncateCollectionMessageV2 = SpecializedRetainedImmutableMessage[*TruncateCollectionMessageHeader, *TruncateCollectionMessageBody]
+	BroadcastTruncateCollectionMessageV2         = SpecializedBroadcastMessage[*TruncateCollectionMessageHeader, *TruncateCollectionMessageBody]
+	BroadcastResultTruncateCollectionMessageV2   = BroadcastResult[*TruncateCollectionMessageHeader, *TruncateCollectionMessageBody]
+	AckResultTruncateCollectionMessageV2         = AckResult[*TruncateCollectionMessageHeader, *TruncateCollectionMessageBody]
+)
 
 // MessageTypeWithVersion for TruncateCollectionMessageV2
 var MessageTypeTruncateCollectionV2 = MessageTypeWithVersion{
@@ -712,13 +741,15 @@ var MustAsBroadcastTruncateCollectionMessageV2 = MustAsSpecializedBroadcastMessa
 var NewTruncateCollectionMessageBuilderV2 = newMutableMessageBuilder[*TruncateCollectionMessageHeader, *TruncateCollectionMessageBody]
 
 // Type aliases for CreatePartitionMessageV1
-type MutableCreatePartitionMessageV1 = specializedMutableMessage[*CreatePartitionMessageHeader, *CreatePartitionRequest]
-type ImmutableCreatePartitionMessageV1 = SpecializedImmutableMessage[*CreatePartitionMessageHeader, *CreatePartitionRequest]
-type OwnedImmutableCreatePartitionMessageV1 = SpecializedOwnedImmutableMessage[*CreatePartitionMessageHeader, *CreatePartitionRequest]
-type RetainedImmutableCreatePartitionMessageV1 = SpecializedRetainedImmutableMessage[*CreatePartitionMessageHeader, *CreatePartitionRequest]
-type BroadcastCreatePartitionMessageV1 = SpecializedBroadcastMessage[*CreatePartitionMessageHeader, *CreatePartitionRequest]
-type BroadcastResultCreatePartitionMessageV1 = BroadcastResult[*CreatePartitionMessageHeader, *CreatePartitionRequest]
-type AckResultCreatePartitionMessageV1 = AckResult[*CreatePartitionMessageHeader, *CreatePartitionRequest]
+type (
+	MutableCreatePartitionMessageV1           = specializedMutableMessage[*CreatePartitionMessageHeader, *CreatePartitionRequest]
+	ImmutableCreatePartitionMessageV1         = SpecializedImmutableMessage[*CreatePartitionMessageHeader, *CreatePartitionRequest]
+	OwnedImmutableCreatePartitionMessageV1    = SpecializedOwnedImmutableMessage[*CreatePartitionMessageHeader, *CreatePartitionRequest]
+	RetainedImmutableCreatePartitionMessageV1 = SpecializedRetainedImmutableMessage[*CreatePartitionMessageHeader, *CreatePartitionRequest]
+	BroadcastCreatePartitionMessageV1         = SpecializedBroadcastMessage[*CreatePartitionMessageHeader, *CreatePartitionRequest]
+	BroadcastResultCreatePartitionMessageV1   = BroadcastResult[*CreatePartitionMessageHeader, *CreatePartitionRequest]
+	AckResultCreatePartitionMessageV1         = AckResult[*CreatePartitionMessageHeader, *CreatePartitionRequest]
+)
 
 // MessageTypeWithVersion for CreatePartitionMessageV1
 var MessageTypeCreatePartitionV1 = MessageTypeWithVersion{
@@ -760,13 +791,15 @@ var MustAsBroadcastCreatePartitionMessageV1 = MustAsSpecializedBroadcastMessage[
 var NewCreatePartitionMessageBuilderV1 = newMutableMessageBuilder[*CreatePartitionMessageHeader, *CreatePartitionRequest]
 
 // Type aliases for DropPartitionMessageV1
-type MutableDropPartitionMessageV1 = specializedMutableMessage[*DropPartitionMessageHeader, *DropPartitionRequest]
-type ImmutableDropPartitionMessageV1 = SpecializedImmutableMessage[*DropPartitionMessageHeader, *DropPartitionRequest]
-type OwnedImmutableDropPartitionMessageV1 = SpecializedOwnedImmutableMessage[*DropPartitionMessageHeader, *DropPartitionRequest]
-type RetainedImmutableDropPartitionMessageV1 = SpecializedRetainedImmutableMessage[*DropPartitionMessageHeader, *DropPartitionRequest]
-type BroadcastDropPartitionMessageV1 = SpecializedBroadcastMessage[*DropPartitionMessageHeader, *DropPartitionRequest]
-type BroadcastResultDropPartitionMessageV1 = BroadcastResult[*DropPartitionMessageHeader, *DropPartitionRequest]
-type AckResultDropPartitionMessageV1 = AckResult[*DropPartitionMessageHeader, *DropPartitionRequest]
+type (
+	MutableDropPartitionMessageV1           = specializedMutableMessage[*DropPartitionMessageHeader, *DropPartitionRequest]
+	ImmutableDropPartitionMessageV1         = SpecializedImmutableMessage[*DropPartitionMessageHeader, *DropPartitionRequest]
+	OwnedImmutableDropPartitionMessageV1    = SpecializedOwnedImmutableMessage[*DropPartitionMessageHeader, *DropPartitionRequest]
+	RetainedImmutableDropPartitionMessageV1 = SpecializedRetainedImmutableMessage[*DropPartitionMessageHeader, *DropPartitionRequest]
+	BroadcastDropPartitionMessageV1         = SpecializedBroadcastMessage[*DropPartitionMessageHeader, *DropPartitionRequest]
+	BroadcastResultDropPartitionMessageV1   = BroadcastResult[*DropPartitionMessageHeader, *DropPartitionRequest]
+	AckResultDropPartitionMessageV1         = AckResult[*DropPartitionMessageHeader, *DropPartitionRequest]
+)
 
 // MessageTypeWithVersion for DropPartitionMessageV1
 var MessageTypeDropPartitionV1 = MessageTypeWithVersion{
@@ -808,13 +841,15 @@ var MustAsBroadcastDropPartitionMessageV1 = MustAsSpecializedBroadcastMessage[*D
 var NewDropPartitionMessageBuilderV1 = newMutableMessageBuilder[*DropPartitionMessageHeader, *DropPartitionRequest]
 
 // Type aliases for ImportMessageV1
-type MutableImportMessageV1 = specializedMutableMessage[*ImportMessageHeader, *ImportMsg]
-type ImmutableImportMessageV1 = SpecializedImmutableMessage[*ImportMessageHeader, *ImportMsg]
-type OwnedImmutableImportMessageV1 = SpecializedOwnedImmutableMessage[*ImportMessageHeader, *ImportMsg]
-type RetainedImmutableImportMessageV1 = SpecializedRetainedImmutableMessage[*ImportMessageHeader, *ImportMsg]
-type BroadcastImportMessageV1 = SpecializedBroadcastMessage[*ImportMessageHeader, *ImportMsg]
-type BroadcastResultImportMessageV1 = BroadcastResult[*ImportMessageHeader, *ImportMsg]
-type AckResultImportMessageV1 = AckResult[*ImportMessageHeader, *ImportMsg]
+type (
+	MutableImportMessageV1           = specializedMutableMessage[*ImportMessageHeader, *ImportMsg]
+	ImmutableImportMessageV1         = SpecializedImmutableMessage[*ImportMessageHeader, *ImportMsg]
+	OwnedImmutableImportMessageV1    = SpecializedOwnedImmutableMessage[*ImportMessageHeader, *ImportMsg]
+	RetainedImmutableImportMessageV1 = SpecializedRetainedImmutableMessage[*ImportMessageHeader, *ImportMsg]
+	BroadcastImportMessageV1         = SpecializedBroadcastMessage[*ImportMessageHeader, *ImportMsg]
+	BroadcastResultImportMessageV1   = BroadcastResult[*ImportMessageHeader, *ImportMsg]
+	AckResultImportMessageV1         = AckResult[*ImportMessageHeader, *ImportMsg]
+)
 
 // MessageTypeWithVersion for ImportMessageV1
 var MessageTypeImportV1 = MessageTypeWithVersion{
@@ -856,13 +891,15 @@ var MustAsBroadcastImportMessageV1 = MustAsSpecializedBroadcastMessage[*ImportMe
 var NewImportMessageBuilderV1 = newMutableMessageBuilder[*ImportMessageHeader, *ImportMsg]
 
 // Type aliases for CommitImportMessageV2
-type MutableCommitImportMessageV2 = specializedMutableMessage[*CommitImportMessageHeader, *CommitImportMessageBody]
-type ImmutableCommitImportMessageV2 = SpecializedImmutableMessage[*CommitImportMessageHeader, *CommitImportMessageBody]
-type OwnedImmutableCommitImportMessageV2 = SpecializedOwnedImmutableMessage[*CommitImportMessageHeader, *CommitImportMessageBody]
-type RetainedImmutableCommitImportMessageV2 = SpecializedRetainedImmutableMessage[*CommitImportMessageHeader, *CommitImportMessageBody]
-type BroadcastCommitImportMessageV2 = SpecializedBroadcastMessage[*CommitImportMessageHeader, *CommitImportMessageBody]
-type BroadcastResultCommitImportMessageV2 = BroadcastResult[*CommitImportMessageHeader, *CommitImportMessageBody]
-type AckResultCommitImportMessageV2 = AckResult[*CommitImportMessageHeader, *CommitImportMessageBody]
+type (
+	MutableCommitImportMessageV2           = specializedMutableMessage[*CommitImportMessageHeader, *CommitImportMessageBody]
+	ImmutableCommitImportMessageV2         = SpecializedImmutableMessage[*CommitImportMessageHeader, *CommitImportMessageBody]
+	OwnedImmutableCommitImportMessageV2    = SpecializedOwnedImmutableMessage[*CommitImportMessageHeader, *CommitImportMessageBody]
+	RetainedImmutableCommitImportMessageV2 = SpecializedRetainedImmutableMessage[*CommitImportMessageHeader, *CommitImportMessageBody]
+	BroadcastCommitImportMessageV2         = SpecializedBroadcastMessage[*CommitImportMessageHeader, *CommitImportMessageBody]
+	BroadcastResultCommitImportMessageV2   = BroadcastResult[*CommitImportMessageHeader, *CommitImportMessageBody]
+	AckResultCommitImportMessageV2         = AckResult[*CommitImportMessageHeader, *CommitImportMessageBody]
+)
 
 // MessageTypeWithVersion for CommitImportMessageV2
 var MessageTypeCommitImportV2 = MessageTypeWithVersion{
@@ -904,13 +941,15 @@ var MustAsBroadcastCommitImportMessageV2 = MustAsSpecializedBroadcastMessage[*Co
 var NewCommitImportMessageBuilderV2 = newMutableMessageBuilder[*CommitImportMessageHeader, *CommitImportMessageBody]
 
 // Type aliases for UpdateImportMessageV2
-type MutableUpdateImportMessageV2 = specializedMutableMessage[*UpdateImportMessageHeader, *UpdateImportMessageBody]
-type ImmutableUpdateImportMessageV2 = SpecializedImmutableMessage[*UpdateImportMessageHeader, *UpdateImportMessageBody]
-type OwnedImmutableUpdateImportMessageV2 = SpecializedOwnedImmutableMessage[*UpdateImportMessageHeader, *UpdateImportMessageBody]
-type RetainedImmutableUpdateImportMessageV2 = SpecializedRetainedImmutableMessage[*UpdateImportMessageHeader, *UpdateImportMessageBody]
-type BroadcastUpdateImportMessageV2 = SpecializedBroadcastMessage[*UpdateImportMessageHeader, *UpdateImportMessageBody]
-type BroadcastResultUpdateImportMessageV2 = BroadcastResult[*UpdateImportMessageHeader, *UpdateImportMessageBody]
-type AckResultUpdateImportMessageV2 = AckResult[*UpdateImportMessageHeader, *UpdateImportMessageBody]
+type (
+	MutableUpdateImportMessageV2           = specializedMutableMessage[*UpdateImportMessageHeader, *UpdateImportMessageBody]
+	ImmutableUpdateImportMessageV2         = SpecializedImmutableMessage[*UpdateImportMessageHeader, *UpdateImportMessageBody]
+	OwnedImmutableUpdateImportMessageV2    = SpecializedOwnedImmutableMessage[*UpdateImportMessageHeader, *UpdateImportMessageBody]
+	RetainedImmutableUpdateImportMessageV2 = SpecializedRetainedImmutableMessage[*UpdateImportMessageHeader, *UpdateImportMessageBody]
+	BroadcastUpdateImportMessageV2         = SpecializedBroadcastMessage[*UpdateImportMessageHeader, *UpdateImportMessageBody]
+	BroadcastResultUpdateImportMessageV2   = BroadcastResult[*UpdateImportMessageHeader, *UpdateImportMessageBody]
+	AckResultUpdateImportMessageV2         = AckResult[*UpdateImportMessageHeader, *UpdateImportMessageBody]
+)
 
 // MessageTypeWithVersion for UpdateImportMessageV2
 var MessageTypeUpdateImportV2 = MessageTypeWithVersion{
@@ -952,13 +991,15 @@ var MustAsBroadcastUpdateImportMessageV2 = MustAsSpecializedBroadcastMessage[*Up
 var NewUpdateImportMessageBuilderV2 = newMutableMessageBuilder[*UpdateImportMessageHeader, *UpdateImportMessageBody]
 
 // Type aliases for RollbackImportMessageV2
-type MutableRollbackImportMessageV2 = specializedMutableMessage[*RollbackImportMessageHeader, *RollbackImportMessageBody]
-type ImmutableRollbackImportMessageV2 = SpecializedImmutableMessage[*RollbackImportMessageHeader, *RollbackImportMessageBody]
-type OwnedImmutableRollbackImportMessageV2 = SpecializedOwnedImmutableMessage[*RollbackImportMessageHeader, *RollbackImportMessageBody]
-type RetainedImmutableRollbackImportMessageV2 = SpecializedRetainedImmutableMessage[*RollbackImportMessageHeader, *RollbackImportMessageBody]
-type BroadcastRollbackImportMessageV2 = SpecializedBroadcastMessage[*RollbackImportMessageHeader, *RollbackImportMessageBody]
-type BroadcastResultRollbackImportMessageV2 = BroadcastResult[*RollbackImportMessageHeader, *RollbackImportMessageBody]
-type AckResultRollbackImportMessageV2 = AckResult[*RollbackImportMessageHeader, *RollbackImportMessageBody]
+type (
+	MutableRollbackImportMessageV2           = specializedMutableMessage[*RollbackImportMessageHeader, *RollbackImportMessageBody]
+	ImmutableRollbackImportMessageV2         = SpecializedImmutableMessage[*RollbackImportMessageHeader, *RollbackImportMessageBody]
+	OwnedImmutableRollbackImportMessageV2    = SpecializedOwnedImmutableMessage[*RollbackImportMessageHeader, *RollbackImportMessageBody]
+	RetainedImmutableRollbackImportMessageV2 = SpecializedRetainedImmutableMessage[*RollbackImportMessageHeader, *RollbackImportMessageBody]
+	BroadcastRollbackImportMessageV2         = SpecializedBroadcastMessage[*RollbackImportMessageHeader, *RollbackImportMessageBody]
+	BroadcastResultRollbackImportMessageV2   = BroadcastResult[*RollbackImportMessageHeader, *RollbackImportMessageBody]
+	AckResultRollbackImportMessageV2         = AckResult[*RollbackImportMessageHeader, *RollbackImportMessageBody]
+)
 
 // MessageTypeWithVersion for RollbackImportMessageV2
 var MessageTypeRollbackImportV2 = MessageTypeWithVersion{
@@ -1000,13 +1041,15 @@ var MustAsBroadcastRollbackImportMessageV2 = MustAsSpecializedBroadcastMessage[*
 var NewRollbackImportMessageBuilderV2 = newMutableMessageBuilder[*RollbackImportMessageHeader, *RollbackImportMessageBody]
 
 // Type aliases for CreateSegmentMessageV2
-type MutableCreateSegmentMessageV2 = specializedMutableMessage[*CreateSegmentMessageHeader, *CreateSegmentMessageBody]
-type ImmutableCreateSegmentMessageV2 = SpecializedImmutableMessage[*CreateSegmentMessageHeader, *CreateSegmentMessageBody]
-type OwnedImmutableCreateSegmentMessageV2 = SpecializedOwnedImmutableMessage[*CreateSegmentMessageHeader, *CreateSegmentMessageBody]
-type RetainedImmutableCreateSegmentMessageV2 = SpecializedRetainedImmutableMessage[*CreateSegmentMessageHeader, *CreateSegmentMessageBody]
-type BroadcastCreateSegmentMessageV2 = SpecializedBroadcastMessage[*CreateSegmentMessageHeader, *CreateSegmentMessageBody]
-type BroadcastResultCreateSegmentMessageV2 = BroadcastResult[*CreateSegmentMessageHeader, *CreateSegmentMessageBody]
-type AckResultCreateSegmentMessageV2 = AckResult[*CreateSegmentMessageHeader, *CreateSegmentMessageBody]
+type (
+	MutableCreateSegmentMessageV2           = specializedMutableMessage[*CreateSegmentMessageHeader, *CreateSegmentMessageBody]
+	ImmutableCreateSegmentMessageV2         = SpecializedImmutableMessage[*CreateSegmentMessageHeader, *CreateSegmentMessageBody]
+	OwnedImmutableCreateSegmentMessageV2    = SpecializedOwnedImmutableMessage[*CreateSegmentMessageHeader, *CreateSegmentMessageBody]
+	RetainedImmutableCreateSegmentMessageV2 = SpecializedRetainedImmutableMessage[*CreateSegmentMessageHeader, *CreateSegmentMessageBody]
+	BroadcastCreateSegmentMessageV2         = SpecializedBroadcastMessage[*CreateSegmentMessageHeader, *CreateSegmentMessageBody]
+	BroadcastResultCreateSegmentMessageV2   = BroadcastResult[*CreateSegmentMessageHeader, *CreateSegmentMessageBody]
+	AckResultCreateSegmentMessageV2         = AckResult[*CreateSegmentMessageHeader, *CreateSegmentMessageBody]
+)
 
 // MessageTypeWithVersion for CreateSegmentMessageV2
 var MessageTypeCreateSegmentV2 = MessageTypeWithVersion{
@@ -1048,13 +1091,15 @@ var MustAsBroadcastCreateSegmentMessageV2 = MustAsSpecializedBroadcastMessage[*C
 var NewCreateSegmentMessageBuilderV2 = newMutableMessageBuilder[*CreateSegmentMessageHeader, *CreateSegmentMessageBody]
 
 // Type aliases for FlushMessageV2
-type MutableFlushMessageV2 = specializedMutableMessage[*FlushMessageHeader, *FlushMessageBody]
-type ImmutableFlushMessageV2 = SpecializedImmutableMessage[*FlushMessageHeader, *FlushMessageBody]
-type OwnedImmutableFlushMessageV2 = SpecializedOwnedImmutableMessage[*FlushMessageHeader, *FlushMessageBody]
-type RetainedImmutableFlushMessageV2 = SpecializedRetainedImmutableMessage[*FlushMessageHeader, *FlushMessageBody]
-type BroadcastFlushMessageV2 = SpecializedBroadcastMessage[*FlushMessageHeader, *FlushMessageBody]
-type BroadcastResultFlushMessageV2 = BroadcastResult[*FlushMessageHeader, *FlushMessageBody]
-type AckResultFlushMessageV2 = AckResult[*FlushMessageHeader, *FlushMessageBody]
+type (
+	MutableFlushMessageV2           = specializedMutableMessage[*FlushMessageHeader, *FlushMessageBody]
+	ImmutableFlushMessageV2         = SpecializedImmutableMessage[*FlushMessageHeader, *FlushMessageBody]
+	OwnedImmutableFlushMessageV2    = SpecializedOwnedImmutableMessage[*FlushMessageHeader, *FlushMessageBody]
+	RetainedImmutableFlushMessageV2 = SpecializedRetainedImmutableMessage[*FlushMessageHeader, *FlushMessageBody]
+	BroadcastFlushMessageV2         = SpecializedBroadcastMessage[*FlushMessageHeader, *FlushMessageBody]
+	BroadcastResultFlushMessageV2   = BroadcastResult[*FlushMessageHeader, *FlushMessageBody]
+	AckResultFlushMessageV2         = AckResult[*FlushMessageHeader, *FlushMessageBody]
+)
 
 // MessageTypeWithVersion for FlushMessageV2
 var MessageTypeFlushV2 = MessageTypeWithVersion{
@@ -1096,13 +1141,15 @@ var MustAsBroadcastFlushMessageV2 = MustAsSpecializedBroadcastMessage[*FlushMess
 var NewFlushMessageBuilderV2 = newMutableMessageBuilder[*FlushMessageHeader, *FlushMessageBody]
 
 // Type aliases for ManualFlushMessageV2
-type MutableManualFlushMessageV2 = specializedMutableMessage[*ManualFlushMessageHeader, *ManualFlushMessageBody]
-type ImmutableManualFlushMessageV2 = SpecializedImmutableMessage[*ManualFlushMessageHeader, *ManualFlushMessageBody]
-type OwnedImmutableManualFlushMessageV2 = SpecializedOwnedImmutableMessage[*ManualFlushMessageHeader, *ManualFlushMessageBody]
-type RetainedImmutableManualFlushMessageV2 = SpecializedRetainedImmutableMessage[*ManualFlushMessageHeader, *ManualFlushMessageBody]
-type BroadcastManualFlushMessageV2 = SpecializedBroadcastMessage[*ManualFlushMessageHeader, *ManualFlushMessageBody]
-type BroadcastResultManualFlushMessageV2 = BroadcastResult[*ManualFlushMessageHeader, *ManualFlushMessageBody]
-type AckResultManualFlushMessageV2 = AckResult[*ManualFlushMessageHeader, *ManualFlushMessageBody]
+type (
+	MutableManualFlushMessageV2           = specializedMutableMessage[*ManualFlushMessageHeader, *ManualFlushMessageBody]
+	ImmutableManualFlushMessageV2         = SpecializedImmutableMessage[*ManualFlushMessageHeader, *ManualFlushMessageBody]
+	OwnedImmutableManualFlushMessageV2    = SpecializedOwnedImmutableMessage[*ManualFlushMessageHeader, *ManualFlushMessageBody]
+	RetainedImmutableManualFlushMessageV2 = SpecializedRetainedImmutableMessage[*ManualFlushMessageHeader, *ManualFlushMessageBody]
+	BroadcastManualFlushMessageV2         = SpecializedBroadcastMessage[*ManualFlushMessageHeader, *ManualFlushMessageBody]
+	BroadcastResultManualFlushMessageV2   = BroadcastResult[*ManualFlushMessageHeader, *ManualFlushMessageBody]
+	AckResultManualFlushMessageV2         = AckResult[*ManualFlushMessageHeader, *ManualFlushMessageBody]
+)
 
 // MessageTypeWithVersion for ManualFlushMessageV2
 var MessageTypeManualFlushV2 = MessageTypeWithVersion{
@@ -1144,13 +1191,15 @@ var MustAsBroadcastManualFlushMessageV2 = MustAsSpecializedBroadcastMessage[*Man
 var NewManualFlushMessageBuilderV2 = newMutableMessageBuilder[*ManualFlushMessageHeader, *ManualFlushMessageBody]
 
 // Type aliases for AlterReplicateConfigMessageV2
-type MutableAlterReplicateConfigMessageV2 = specializedMutableMessage[*AlterReplicateConfigMessageHeader, *AlterReplicateConfigMessageBody]
-type ImmutableAlterReplicateConfigMessageV2 = SpecializedImmutableMessage[*AlterReplicateConfigMessageHeader, *AlterReplicateConfigMessageBody]
-type OwnedImmutableAlterReplicateConfigMessageV2 = SpecializedOwnedImmutableMessage[*AlterReplicateConfigMessageHeader, *AlterReplicateConfigMessageBody]
-type RetainedImmutableAlterReplicateConfigMessageV2 = SpecializedRetainedImmutableMessage[*AlterReplicateConfigMessageHeader, *AlterReplicateConfigMessageBody]
-type BroadcastAlterReplicateConfigMessageV2 = SpecializedBroadcastMessage[*AlterReplicateConfigMessageHeader, *AlterReplicateConfigMessageBody]
-type BroadcastResultAlterReplicateConfigMessageV2 = BroadcastResult[*AlterReplicateConfigMessageHeader, *AlterReplicateConfigMessageBody]
-type AckResultAlterReplicateConfigMessageV2 = AckResult[*AlterReplicateConfigMessageHeader, *AlterReplicateConfigMessageBody]
+type (
+	MutableAlterReplicateConfigMessageV2           = specializedMutableMessage[*AlterReplicateConfigMessageHeader, *AlterReplicateConfigMessageBody]
+	ImmutableAlterReplicateConfigMessageV2         = SpecializedImmutableMessage[*AlterReplicateConfigMessageHeader, *AlterReplicateConfigMessageBody]
+	OwnedImmutableAlterReplicateConfigMessageV2    = SpecializedOwnedImmutableMessage[*AlterReplicateConfigMessageHeader, *AlterReplicateConfigMessageBody]
+	RetainedImmutableAlterReplicateConfigMessageV2 = SpecializedRetainedImmutableMessage[*AlterReplicateConfigMessageHeader, *AlterReplicateConfigMessageBody]
+	BroadcastAlterReplicateConfigMessageV2         = SpecializedBroadcastMessage[*AlterReplicateConfigMessageHeader, *AlterReplicateConfigMessageBody]
+	BroadcastResultAlterReplicateConfigMessageV2   = BroadcastResult[*AlterReplicateConfigMessageHeader, *AlterReplicateConfigMessageBody]
+	AckResultAlterReplicateConfigMessageV2         = AckResult[*AlterReplicateConfigMessageHeader, *AlterReplicateConfigMessageBody]
+)
 
 // MessageTypeWithVersion for AlterReplicateConfigMessageV2
 var MessageTypeAlterReplicateConfigV2 = MessageTypeWithVersion{
@@ -1192,13 +1241,15 @@ var MustAsBroadcastAlterReplicateConfigMessageV2 = MustAsSpecializedBroadcastMes
 var NewAlterReplicateConfigMessageBuilderV2 = newMutableMessageBuilder[*AlterReplicateConfigMessageHeader, *AlterReplicateConfigMessageBody]
 
 // Type aliases for BeginTxnMessageV2
-type MutableBeginTxnMessageV2 = specializedMutableMessage[*BeginTxnMessageHeader, *BeginTxnMessageBody]
-type ImmutableBeginTxnMessageV2 = SpecializedImmutableMessage[*BeginTxnMessageHeader, *BeginTxnMessageBody]
-type OwnedImmutableBeginTxnMessageV2 = SpecializedOwnedImmutableMessage[*BeginTxnMessageHeader, *BeginTxnMessageBody]
-type RetainedImmutableBeginTxnMessageV2 = SpecializedRetainedImmutableMessage[*BeginTxnMessageHeader, *BeginTxnMessageBody]
-type BroadcastBeginTxnMessageV2 = SpecializedBroadcastMessage[*BeginTxnMessageHeader, *BeginTxnMessageBody]
-type BroadcastResultBeginTxnMessageV2 = BroadcastResult[*BeginTxnMessageHeader, *BeginTxnMessageBody]
-type AckResultBeginTxnMessageV2 = AckResult[*BeginTxnMessageHeader, *BeginTxnMessageBody]
+type (
+	MutableBeginTxnMessageV2           = specializedMutableMessage[*BeginTxnMessageHeader, *BeginTxnMessageBody]
+	ImmutableBeginTxnMessageV2         = SpecializedImmutableMessage[*BeginTxnMessageHeader, *BeginTxnMessageBody]
+	OwnedImmutableBeginTxnMessageV2    = SpecializedOwnedImmutableMessage[*BeginTxnMessageHeader, *BeginTxnMessageBody]
+	RetainedImmutableBeginTxnMessageV2 = SpecializedRetainedImmutableMessage[*BeginTxnMessageHeader, *BeginTxnMessageBody]
+	BroadcastBeginTxnMessageV2         = SpecializedBroadcastMessage[*BeginTxnMessageHeader, *BeginTxnMessageBody]
+	BroadcastResultBeginTxnMessageV2   = BroadcastResult[*BeginTxnMessageHeader, *BeginTxnMessageBody]
+	AckResultBeginTxnMessageV2         = AckResult[*BeginTxnMessageHeader, *BeginTxnMessageBody]
+)
 
 // MessageTypeWithVersion for BeginTxnMessageV2
 var MessageTypeBeginTxnV2 = MessageTypeWithVersion{
@@ -1240,13 +1291,15 @@ var MustAsBroadcastBeginTxnMessageV2 = MustAsSpecializedBroadcastMessage[*BeginT
 var NewBeginTxnMessageBuilderV2 = newMutableMessageBuilder[*BeginTxnMessageHeader, *BeginTxnMessageBody]
 
 // Type aliases for CommitTxnMessageV2
-type MutableCommitTxnMessageV2 = specializedMutableMessage[*CommitTxnMessageHeader, *CommitTxnMessageBody]
-type ImmutableCommitTxnMessageV2 = SpecializedImmutableMessage[*CommitTxnMessageHeader, *CommitTxnMessageBody]
-type OwnedImmutableCommitTxnMessageV2 = SpecializedOwnedImmutableMessage[*CommitTxnMessageHeader, *CommitTxnMessageBody]
-type RetainedImmutableCommitTxnMessageV2 = SpecializedRetainedImmutableMessage[*CommitTxnMessageHeader, *CommitTxnMessageBody]
-type BroadcastCommitTxnMessageV2 = SpecializedBroadcastMessage[*CommitTxnMessageHeader, *CommitTxnMessageBody]
-type BroadcastResultCommitTxnMessageV2 = BroadcastResult[*CommitTxnMessageHeader, *CommitTxnMessageBody]
-type AckResultCommitTxnMessageV2 = AckResult[*CommitTxnMessageHeader, *CommitTxnMessageBody]
+type (
+	MutableCommitTxnMessageV2           = specializedMutableMessage[*CommitTxnMessageHeader, *CommitTxnMessageBody]
+	ImmutableCommitTxnMessageV2         = SpecializedImmutableMessage[*CommitTxnMessageHeader, *CommitTxnMessageBody]
+	OwnedImmutableCommitTxnMessageV2    = SpecializedOwnedImmutableMessage[*CommitTxnMessageHeader, *CommitTxnMessageBody]
+	RetainedImmutableCommitTxnMessageV2 = SpecializedRetainedImmutableMessage[*CommitTxnMessageHeader, *CommitTxnMessageBody]
+	BroadcastCommitTxnMessageV2         = SpecializedBroadcastMessage[*CommitTxnMessageHeader, *CommitTxnMessageBody]
+	BroadcastResultCommitTxnMessageV2   = BroadcastResult[*CommitTxnMessageHeader, *CommitTxnMessageBody]
+	AckResultCommitTxnMessageV2         = AckResult[*CommitTxnMessageHeader, *CommitTxnMessageBody]
+)
 
 // MessageTypeWithVersion for CommitTxnMessageV2
 var MessageTypeCommitTxnV2 = MessageTypeWithVersion{
@@ -1288,13 +1341,15 @@ var MustAsBroadcastCommitTxnMessageV2 = MustAsSpecializedBroadcastMessage[*Commi
 var NewCommitTxnMessageBuilderV2 = newMutableMessageBuilder[*CommitTxnMessageHeader, *CommitTxnMessageBody]
 
 // Type aliases for RollbackTxnMessageV2
-type MutableRollbackTxnMessageV2 = specializedMutableMessage[*RollbackTxnMessageHeader, *RollbackTxnMessageBody]
-type ImmutableRollbackTxnMessageV2 = SpecializedImmutableMessage[*RollbackTxnMessageHeader, *RollbackTxnMessageBody]
-type OwnedImmutableRollbackTxnMessageV2 = SpecializedOwnedImmutableMessage[*RollbackTxnMessageHeader, *RollbackTxnMessageBody]
-type RetainedImmutableRollbackTxnMessageV2 = SpecializedRetainedImmutableMessage[*RollbackTxnMessageHeader, *RollbackTxnMessageBody]
-type BroadcastRollbackTxnMessageV2 = SpecializedBroadcastMessage[*RollbackTxnMessageHeader, *RollbackTxnMessageBody]
-type BroadcastResultRollbackTxnMessageV2 = BroadcastResult[*RollbackTxnMessageHeader, *RollbackTxnMessageBody]
-type AckResultRollbackTxnMessageV2 = AckResult[*RollbackTxnMessageHeader, *RollbackTxnMessageBody]
+type (
+	MutableRollbackTxnMessageV2           = specializedMutableMessage[*RollbackTxnMessageHeader, *RollbackTxnMessageBody]
+	ImmutableRollbackTxnMessageV2         = SpecializedImmutableMessage[*RollbackTxnMessageHeader, *RollbackTxnMessageBody]
+	OwnedImmutableRollbackTxnMessageV2    = SpecializedOwnedImmutableMessage[*RollbackTxnMessageHeader, *RollbackTxnMessageBody]
+	RetainedImmutableRollbackTxnMessageV2 = SpecializedRetainedImmutableMessage[*RollbackTxnMessageHeader, *RollbackTxnMessageBody]
+	BroadcastRollbackTxnMessageV2         = SpecializedBroadcastMessage[*RollbackTxnMessageHeader, *RollbackTxnMessageBody]
+	BroadcastResultRollbackTxnMessageV2   = BroadcastResult[*RollbackTxnMessageHeader, *RollbackTxnMessageBody]
+	AckResultRollbackTxnMessageV2         = AckResult[*RollbackTxnMessageHeader, *RollbackTxnMessageBody]
+)
 
 // MessageTypeWithVersion for RollbackTxnMessageV2
 var MessageTypeRollbackTxnV2 = MessageTypeWithVersion{
@@ -1336,13 +1391,15 @@ var MustAsBroadcastRollbackTxnMessageV2 = MustAsSpecializedBroadcastMessage[*Rol
 var NewRollbackTxnMessageBuilderV2 = newMutableMessageBuilder[*RollbackTxnMessageHeader, *RollbackTxnMessageBody]
 
 // Type aliases for TxnMessageV2
-type MutableTxnMessageV2 = specializedMutableMessage[*TxnMessageHeader, *TxnMessageBody]
-type ImmutableTxnMessageV2 = SpecializedImmutableMessage[*TxnMessageHeader, *TxnMessageBody]
-type OwnedImmutableTxnMessageV2 = SpecializedOwnedImmutableMessage[*TxnMessageHeader, *TxnMessageBody]
-type RetainedImmutableTxnMessageV2 = SpecializedRetainedImmutableMessage[*TxnMessageHeader, *TxnMessageBody]
-type BroadcastTxnMessageV2 = SpecializedBroadcastMessage[*TxnMessageHeader, *TxnMessageBody]
-type BroadcastResultTxnMessageV2 = BroadcastResult[*TxnMessageHeader, *TxnMessageBody]
-type AckResultTxnMessageV2 = AckResult[*TxnMessageHeader, *TxnMessageBody]
+type (
+	MutableTxnMessageV2           = specializedMutableMessage[*TxnMessageHeader, *TxnMessageBody]
+	ImmutableTxnMessageV2         = SpecializedImmutableMessage[*TxnMessageHeader, *TxnMessageBody]
+	OwnedImmutableTxnMessageV2    = SpecializedOwnedImmutableMessage[*TxnMessageHeader, *TxnMessageBody]
+	RetainedImmutableTxnMessageV2 = SpecializedRetainedImmutableMessage[*TxnMessageHeader, *TxnMessageBody]
+	BroadcastTxnMessageV2         = SpecializedBroadcastMessage[*TxnMessageHeader, *TxnMessageBody]
+	BroadcastResultTxnMessageV2   = BroadcastResult[*TxnMessageHeader, *TxnMessageBody]
+	AckResultTxnMessageV2         = AckResult[*TxnMessageHeader, *TxnMessageBody]
+)
 
 // MessageTypeWithVersion for TxnMessageV2
 var MessageTypeTxnV2 = MessageTypeWithVersion{
@@ -1357,13 +1414,15 @@ var SpecializedTypeTxnV2 = MessageSpecializedType{
 }
 
 // Type aliases for SchemaChangeMessageV2
-type MutableSchemaChangeMessageV2 = specializedMutableMessage[*SchemaChangeMessageHeader, *SchemaChangeMessageBody]
-type ImmutableSchemaChangeMessageV2 = SpecializedImmutableMessage[*SchemaChangeMessageHeader, *SchemaChangeMessageBody]
-type OwnedImmutableSchemaChangeMessageV2 = SpecializedOwnedImmutableMessage[*SchemaChangeMessageHeader, *SchemaChangeMessageBody]
-type RetainedImmutableSchemaChangeMessageV2 = SpecializedRetainedImmutableMessage[*SchemaChangeMessageHeader, *SchemaChangeMessageBody]
-type BroadcastSchemaChangeMessageV2 = SpecializedBroadcastMessage[*SchemaChangeMessageHeader, *SchemaChangeMessageBody]
-type BroadcastResultSchemaChangeMessageV2 = BroadcastResult[*SchemaChangeMessageHeader, *SchemaChangeMessageBody]
-type AckResultSchemaChangeMessageV2 = AckResult[*SchemaChangeMessageHeader, *SchemaChangeMessageBody]
+type (
+	MutableSchemaChangeMessageV2           = specializedMutableMessage[*SchemaChangeMessageHeader, *SchemaChangeMessageBody]
+	ImmutableSchemaChangeMessageV2         = SpecializedImmutableMessage[*SchemaChangeMessageHeader, *SchemaChangeMessageBody]
+	OwnedImmutableSchemaChangeMessageV2    = SpecializedOwnedImmutableMessage[*SchemaChangeMessageHeader, *SchemaChangeMessageBody]
+	RetainedImmutableSchemaChangeMessageV2 = SpecializedRetainedImmutableMessage[*SchemaChangeMessageHeader, *SchemaChangeMessageBody]
+	BroadcastSchemaChangeMessageV2         = SpecializedBroadcastMessage[*SchemaChangeMessageHeader, *SchemaChangeMessageBody]
+	BroadcastResultSchemaChangeMessageV2   = BroadcastResult[*SchemaChangeMessageHeader, *SchemaChangeMessageBody]
+	AckResultSchemaChangeMessageV2         = AckResult[*SchemaChangeMessageHeader, *SchemaChangeMessageBody]
+)
 
 // MessageTypeWithVersion for SchemaChangeMessageV2
 var MessageTypeSchemaChangeV2 = MessageTypeWithVersion{
@@ -1405,13 +1464,15 @@ var MustAsBroadcastSchemaChangeMessageV2 = MustAsSpecializedBroadcastMessage[*Sc
 var NewSchemaChangeMessageBuilderV2 = newMutableMessageBuilder[*SchemaChangeMessageHeader, *SchemaChangeMessageBody]
 
 // Type aliases for AlterCollectionMessageV2
-type MutableAlterCollectionMessageV2 = specializedMutableMessage[*AlterCollectionMessageHeader, *AlterCollectionMessageBody]
-type ImmutableAlterCollectionMessageV2 = SpecializedImmutableMessage[*AlterCollectionMessageHeader, *AlterCollectionMessageBody]
-type OwnedImmutableAlterCollectionMessageV2 = SpecializedOwnedImmutableMessage[*AlterCollectionMessageHeader, *AlterCollectionMessageBody]
-type RetainedImmutableAlterCollectionMessageV2 = SpecializedRetainedImmutableMessage[*AlterCollectionMessageHeader, *AlterCollectionMessageBody]
-type BroadcastAlterCollectionMessageV2 = SpecializedBroadcastMessage[*AlterCollectionMessageHeader, *AlterCollectionMessageBody]
-type BroadcastResultAlterCollectionMessageV2 = BroadcastResult[*AlterCollectionMessageHeader, *AlterCollectionMessageBody]
-type AckResultAlterCollectionMessageV2 = AckResult[*AlterCollectionMessageHeader, *AlterCollectionMessageBody]
+type (
+	MutableAlterCollectionMessageV2           = specializedMutableMessage[*AlterCollectionMessageHeader, *AlterCollectionMessageBody]
+	ImmutableAlterCollectionMessageV2         = SpecializedImmutableMessage[*AlterCollectionMessageHeader, *AlterCollectionMessageBody]
+	OwnedImmutableAlterCollectionMessageV2    = SpecializedOwnedImmutableMessage[*AlterCollectionMessageHeader, *AlterCollectionMessageBody]
+	RetainedImmutableAlterCollectionMessageV2 = SpecializedRetainedImmutableMessage[*AlterCollectionMessageHeader, *AlterCollectionMessageBody]
+	BroadcastAlterCollectionMessageV2         = SpecializedBroadcastMessage[*AlterCollectionMessageHeader, *AlterCollectionMessageBody]
+	BroadcastResultAlterCollectionMessageV2   = BroadcastResult[*AlterCollectionMessageHeader, *AlterCollectionMessageBody]
+	AckResultAlterCollectionMessageV2         = AckResult[*AlterCollectionMessageHeader, *AlterCollectionMessageBody]
+)
 
 // MessageTypeWithVersion for AlterCollectionMessageV2
 var MessageTypeAlterCollectionV2 = MessageTypeWithVersion{
@@ -1453,13 +1514,15 @@ var MustAsBroadcastAlterCollectionMessageV2 = MustAsSpecializedBroadcastMessage[
 var NewAlterCollectionMessageBuilderV2 = newMutableMessageBuilder[*AlterCollectionMessageHeader, *AlterCollectionMessageBody]
 
 // Type aliases for AlterLoadConfigMessageV2
-type MutableAlterLoadConfigMessageV2 = specializedMutableMessage[*AlterLoadConfigMessageHeader, *AlterLoadConfigMessageBody]
-type ImmutableAlterLoadConfigMessageV2 = SpecializedImmutableMessage[*AlterLoadConfigMessageHeader, *AlterLoadConfigMessageBody]
-type OwnedImmutableAlterLoadConfigMessageV2 = SpecializedOwnedImmutableMessage[*AlterLoadConfigMessageHeader, *AlterLoadConfigMessageBody]
-type RetainedImmutableAlterLoadConfigMessageV2 = SpecializedRetainedImmutableMessage[*AlterLoadConfigMessageHeader, *AlterLoadConfigMessageBody]
-type BroadcastAlterLoadConfigMessageV2 = SpecializedBroadcastMessage[*AlterLoadConfigMessageHeader, *AlterLoadConfigMessageBody]
-type BroadcastResultAlterLoadConfigMessageV2 = BroadcastResult[*AlterLoadConfigMessageHeader, *AlterLoadConfigMessageBody]
-type AckResultAlterLoadConfigMessageV2 = AckResult[*AlterLoadConfigMessageHeader, *AlterLoadConfigMessageBody]
+type (
+	MutableAlterLoadConfigMessageV2           = specializedMutableMessage[*AlterLoadConfigMessageHeader, *AlterLoadConfigMessageBody]
+	ImmutableAlterLoadConfigMessageV2         = SpecializedImmutableMessage[*AlterLoadConfigMessageHeader, *AlterLoadConfigMessageBody]
+	OwnedImmutableAlterLoadConfigMessageV2    = SpecializedOwnedImmutableMessage[*AlterLoadConfigMessageHeader, *AlterLoadConfigMessageBody]
+	RetainedImmutableAlterLoadConfigMessageV2 = SpecializedRetainedImmutableMessage[*AlterLoadConfigMessageHeader, *AlterLoadConfigMessageBody]
+	BroadcastAlterLoadConfigMessageV2         = SpecializedBroadcastMessage[*AlterLoadConfigMessageHeader, *AlterLoadConfigMessageBody]
+	BroadcastResultAlterLoadConfigMessageV2   = BroadcastResult[*AlterLoadConfigMessageHeader, *AlterLoadConfigMessageBody]
+	AckResultAlterLoadConfigMessageV2         = AckResult[*AlterLoadConfigMessageHeader, *AlterLoadConfigMessageBody]
+)
 
 // MessageTypeWithVersion for AlterLoadConfigMessageV2
 var MessageTypeAlterLoadConfigV2 = MessageTypeWithVersion{
@@ -1501,13 +1564,15 @@ var MustAsBroadcastAlterLoadConfigMessageV2 = MustAsSpecializedBroadcastMessage[
 var NewAlterLoadConfigMessageBuilderV2 = newMutableMessageBuilder[*AlterLoadConfigMessageHeader, *AlterLoadConfigMessageBody]
 
 // Type aliases for DropLoadConfigMessageV2
-type MutableDropLoadConfigMessageV2 = specializedMutableMessage[*DropLoadConfigMessageHeader, *DropLoadConfigMessageBody]
-type ImmutableDropLoadConfigMessageV2 = SpecializedImmutableMessage[*DropLoadConfigMessageHeader, *DropLoadConfigMessageBody]
-type OwnedImmutableDropLoadConfigMessageV2 = SpecializedOwnedImmutableMessage[*DropLoadConfigMessageHeader, *DropLoadConfigMessageBody]
-type RetainedImmutableDropLoadConfigMessageV2 = SpecializedRetainedImmutableMessage[*DropLoadConfigMessageHeader, *DropLoadConfigMessageBody]
-type BroadcastDropLoadConfigMessageV2 = SpecializedBroadcastMessage[*DropLoadConfigMessageHeader, *DropLoadConfigMessageBody]
-type BroadcastResultDropLoadConfigMessageV2 = BroadcastResult[*DropLoadConfigMessageHeader, *DropLoadConfigMessageBody]
-type AckResultDropLoadConfigMessageV2 = AckResult[*DropLoadConfigMessageHeader, *DropLoadConfigMessageBody]
+type (
+	MutableDropLoadConfigMessageV2           = specializedMutableMessage[*DropLoadConfigMessageHeader, *DropLoadConfigMessageBody]
+	ImmutableDropLoadConfigMessageV2         = SpecializedImmutableMessage[*DropLoadConfigMessageHeader, *DropLoadConfigMessageBody]
+	OwnedImmutableDropLoadConfigMessageV2    = SpecializedOwnedImmutableMessage[*DropLoadConfigMessageHeader, *DropLoadConfigMessageBody]
+	RetainedImmutableDropLoadConfigMessageV2 = SpecializedRetainedImmutableMessage[*DropLoadConfigMessageHeader, *DropLoadConfigMessageBody]
+	BroadcastDropLoadConfigMessageV2         = SpecializedBroadcastMessage[*DropLoadConfigMessageHeader, *DropLoadConfigMessageBody]
+	BroadcastResultDropLoadConfigMessageV2   = BroadcastResult[*DropLoadConfigMessageHeader, *DropLoadConfigMessageBody]
+	AckResultDropLoadConfigMessageV2         = AckResult[*DropLoadConfigMessageHeader, *DropLoadConfigMessageBody]
+)
 
 // MessageTypeWithVersion for DropLoadConfigMessageV2
 var MessageTypeDropLoadConfigV2 = MessageTypeWithVersion{
@@ -1549,13 +1614,15 @@ var MustAsBroadcastDropLoadConfigMessageV2 = MustAsSpecializedBroadcastMessage[*
 var NewDropLoadConfigMessageBuilderV2 = newMutableMessageBuilder[*DropLoadConfigMessageHeader, *DropLoadConfigMessageBody]
 
 // Type aliases for CreateDatabaseMessageV2
-type MutableCreateDatabaseMessageV2 = specializedMutableMessage[*CreateDatabaseMessageHeader, *CreateDatabaseMessageBody]
-type ImmutableCreateDatabaseMessageV2 = SpecializedImmutableMessage[*CreateDatabaseMessageHeader, *CreateDatabaseMessageBody]
-type OwnedImmutableCreateDatabaseMessageV2 = SpecializedOwnedImmutableMessage[*CreateDatabaseMessageHeader, *CreateDatabaseMessageBody]
-type RetainedImmutableCreateDatabaseMessageV2 = SpecializedRetainedImmutableMessage[*CreateDatabaseMessageHeader, *CreateDatabaseMessageBody]
-type BroadcastCreateDatabaseMessageV2 = SpecializedBroadcastMessage[*CreateDatabaseMessageHeader, *CreateDatabaseMessageBody]
-type BroadcastResultCreateDatabaseMessageV2 = BroadcastResult[*CreateDatabaseMessageHeader, *CreateDatabaseMessageBody]
-type AckResultCreateDatabaseMessageV2 = AckResult[*CreateDatabaseMessageHeader, *CreateDatabaseMessageBody]
+type (
+	MutableCreateDatabaseMessageV2           = specializedMutableMessage[*CreateDatabaseMessageHeader, *CreateDatabaseMessageBody]
+	ImmutableCreateDatabaseMessageV2         = SpecializedImmutableMessage[*CreateDatabaseMessageHeader, *CreateDatabaseMessageBody]
+	OwnedImmutableCreateDatabaseMessageV2    = SpecializedOwnedImmutableMessage[*CreateDatabaseMessageHeader, *CreateDatabaseMessageBody]
+	RetainedImmutableCreateDatabaseMessageV2 = SpecializedRetainedImmutableMessage[*CreateDatabaseMessageHeader, *CreateDatabaseMessageBody]
+	BroadcastCreateDatabaseMessageV2         = SpecializedBroadcastMessage[*CreateDatabaseMessageHeader, *CreateDatabaseMessageBody]
+	BroadcastResultCreateDatabaseMessageV2   = BroadcastResult[*CreateDatabaseMessageHeader, *CreateDatabaseMessageBody]
+	AckResultCreateDatabaseMessageV2         = AckResult[*CreateDatabaseMessageHeader, *CreateDatabaseMessageBody]
+)
 
 // MessageTypeWithVersion for CreateDatabaseMessageV2
 var MessageTypeCreateDatabaseV2 = MessageTypeWithVersion{
@@ -1597,13 +1664,15 @@ var MustAsBroadcastCreateDatabaseMessageV2 = MustAsSpecializedBroadcastMessage[*
 var NewCreateDatabaseMessageBuilderV2 = newMutableMessageBuilder[*CreateDatabaseMessageHeader, *CreateDatabaseMessageBody]
 
 // Type aliases for AlterDatabaseMessageV2
-type MutableAlterDatabaseMessageV2 = specializedMutableMessage[*AlterDatabaseMessageHeader, *AlterDatabaseMessageBody]
-type ImmutableAlterDatabaseMessageV2 = SpecializedImmutableMessage[*AlterDatabaseMessageHeader, *AlterDatabaseMessageBody]
-type OwnedImmutableAlterDatabaseMessageV2 = SpecializedOwnedImmutableMessage[*AlterDatabaseMessageHeader, *AlterDatabaseMessageBody]
-type RetainedImmutableAlterDatabaseMessageV2 = SpecializedRetainedImmutableMessage[*AlterDatabaseMessageHeader, *AlterDatabaseMessageBody]
-type BroadcastAlterDatabaseMessageV2 = SpecializedBroadcastMessage[*AlterDatabaseMessageHeader, *AlterDatabaseMessageBody]
-type BroadcastResultAlterDatabaseMessageV2 = BroadcastResult[*AlterDatabaseMessageHeader, *AlterDatabaseMessageBody]
-type AckResultAlterDatabaseMessageV2 = AckResult[*AlterDatabaseMessageHeader, *AlterDatabaseMessageBody]
+type (
+	MutableAlterDatabaseMessageV2           = specializedMutableMessage[*AlterDatabaseMessageHeader, *AlterDatabaseMessageBody]
+	ImmutableAlterDatabaseMessageV2         = SpecializedImmutableMessage[*AlterDatabaseMessageHeader, *AlterDatabaseMessageBody]
+	OwnedImmutableAlterDatabaseMessageV2    = SpecializedOwnedImmutableMessage[*AlterDatabaseMessageHeader, *AlterDatabaseMessageBody]
+	RetainedImmutableAlterDatabaseMessageV2 = SpecializedRetainedImmutableMessage[*AlterDatabaseMessageHeader, *AlterDatabaseMessageBody]
+	BroadcastAlterDatabaseMessageV2         = SpecializedBroadcastMessage[*AlterDatabaseMessageHeader, *AlterDatabaseMessageBody]
+	BroadcastResultAlterDatabaseMessageV2   = BroadcastResult[*AlterDatabaseMessageHeader, *AlterDatabaseMessageBody]
+	AckResultAlterDatabaseMessageV2         = AckResult[*AlterDatabaseMessageHeader, *AlterDatabaseMessageBody]
+)
 
 // MessageTypeWithVersion for AlterDatabaseMessageV2
 var MessageTypeAlterDatabaseV2 = MessageTypeWithVersion{
@@ -1645,13 +1714,15 @@ var MustAsBroadcastAlterDatabaseMessageV2 = MustAsSpecializedBroadcastMessage[*A
 var NewAlterDatabaseMessageBuilderV2 = newMutableMessageBuilder[*AlterDatabaseMessageHeader, *AlterDatabaseMessageBody]
 
 // Type aliases for DropDatabaseMessageV2
-type MutableDropDatabaseMessageV2 = specializedMutableMessage[*DropDatabaseMessageHeader, *DropDatabaseMessageBody]
-type ImmutableDropDatabaseMessageV2 = SpecializedImmutableMessage[*DropDatabaseMessageHeader, *DropDatabaseMessageBody]
-type OwnedImmutableDropDatabaseMessageV2 = SpecializedOwnedImmutableMessage[*DropDatabaseMessageHeader, *DropDatabaseMessageBody]
-type RetainedImmutableDropDatabaseMessageV2 = SpecializedRetainedImmutableMessage[*DropDatabaseMessageHeader, *DropDatabaseMessageBody]
-type BroadcastDropDatabaseMessageV2 = SpecializedBroadcastMessage[*DropDatabaseMessageHeader, *DropDatabaseMessageBody]
-type BroadcastResultDropDatabaseMessageV2 = BroadcastResult[*DropDatabaseMessageHeader, *DropDatabaseMessageBody]
-type AckResultDropDatabaseMessageV2 = AckResult[*DropDatabaseMessageHeader, *DropDatabaseMessageBody]
+type (
+	MutableDropDatabaseMessageV2           = specializedMutableMessage[*DropDatabaseMessageHeader, *DropDatabaseMessageBody]
+	ImmutableDropDatabaseMessageV2         = SpecializedImmutableMessage[*DropDatabaseMessageHeader, *DropDatabaseMessageBody]
+	OwnedImmutableDropDatabaseMessageV2    = SpecializedOwnedImmutableMessage[*DropDatabaseMessageHeader, *DropDatabaseMessageBody]
+	RetainedImmutableDropDatabaseMessageV2 = SpecializedRetainedImmutableMessage[*DropDatabaseMessageHeader, *DropDatabaseMessageBody]
+	BroadcastDropDatabaseMessageV2         = SpecializedBroadcastMessage[*DropDatabaseMessageHeader, *DropDatabaseMessageBody]
+	BroadcastResultDropDatabaseMessageV2   = BroadcastResult[*DropDatabaseMessageHeader, *DropDatabaseMessageBody]
+	AckResultDropDatabaseMessageV2         = AckResult[*DropDatabaseMessageHeader, *DropDatabaseMessageBody]
+)
 
 // MessageTypeWithVersion for DropDatabaseMessageV2
 var MessageTypeDropDatabaseV2 = MessageTypeWithVersion{
@@ -1693,13 +1764,15 @@ var MustAsBroadcastDropDatabaseMessageV2 = MustAsSpecializedBroadcastMessage[*Dr
 var NewDropDatabaseMessageBuilderV2 = newMutableMessageBuilder[*DropDatabaseMessageHeader, *DropDatabaseMessageBody]
 
 // Type aliases for AlterAliasMessageV2
-type MutableAlterAliasMessageV2 = specializedMutableMessage[*AlterAliasMessageHeader, *AlterAliasMessageBody]
-type ImmutableAlterAliasMessageV2 = SpecializedImmutableMessage[*AlterAliasMessageHeader, *AlterAliasMessageBody]
-type OwnedImmutableAlterAliasMessageV2 = SpecializedOwnedImmutableMessage[*AlterAliasMessageHeader, *AlterAliasMessageBody]
-type RetainedImmutableAlterAliasMessageV2 = SpecializedRetainedImmutableMessage[*AlterAliasMessageHeader, *AlterAliasMessageBody]
-type BroadcastAlterAliasMessageV2 = SpecializedBroadcastMessage[*AlterAliasMessageHeader, *AlterAliasMessageBody]
-type BroadcastResultAlterAliasMessageV2 = BroadcastResult[*AlterAliasMessageHeader, *AlterAliasMessageBody]
-type AckResultAlterAliasMessageV2 = AckResult[*AlterAliasMessageHeader, *AlterAliasMessageBody]
+type (
+	MutableAlterAliasMessageV2           = specializedMutableMessage[*AlterAliasMessageHeader, *AlterAliasMessageBody]
+	ImmutableAlterAliasMessageV2         = SpecializedImmutableMessage[*AlterAliasMessageHeader, *AlterAliasMessageBody]
+	OwnedImmutableAlterAliasMessageV2    = SpecializedOwnedImmutableMessage[*AlterAliasMessageHeader, *AlterAliasMessageBody]
+	RetainedImmutableAlterAliasMessageV2 = SpecializedRetainedImmutableMessage[*AlterAliasMessageHeader, *AlterAliasMessageBody]
+	BroadcastAlterAliasMessageV2         = SpecializedBroadcastMessage[*AlterAliasMessageHeader, *AlterAliasMessageBody]
+	BroadcastResultAlterAliasMessageV2   = BroadcastResult[*AlterAliasMessageHeader, *AlterAliasMessageBody]
+	AckResultAlterAliasMessageV2         = AckResult[*AlterAliasMessageHeader, *AlterAliasMessageBody]
+)
 
 // MessageTypeWithVersion for AlterAliasMessageV2
 var MessageTypeAlterAliasV2 = MessageTypeWithVersion{
@@ -1741,13 +1814,15 @@ var MustAsBroadcastAlterAliasMessageV2 = MustAsSpecializedBroadcastMessage[*Alte
 var NewAlterAliasMessageBuilderV2 = newMutableMessageBuilder[*AlterAliasMessageHeader, *AlterAliasMessageBody]
 
 // Type aliases for DropAliasMessageV2
-type MutableDropAliasMessageV2 = specializedMutableMessage[*DropAliasMessageHeader, *DropAliasMessageBody]
-type ImmutableDropAliasMessageV2 = SpecializedImmutableMessage[*DropAliasMessageHeader, *DropAliasMessageBody]
-type OwnedImmutableDropAliasMessageV2 = SpecializedOwnedImmutableMessage[*DropAliasMessageHeader, *DropAliasMessageBody]
-type RetainedImmutableDropAliasMessageV2 = SpecializedRetainedImmutableMessage[*DropAliasMessageHeader, *DropAliasMessageBody]
-type BroadcastDropAliasMessageV2 = SpecializedBroadcastMessage[*DropAliasMessageHeader, *DropAliasMessageBody]
-type BroadcastResultDropAliasMessageV2 = BroadcastResult[*DropAliasMessageHeader, *DropAliasMessageBody]
-type AckResultDropAliasMessageV2 = AckResult[*DropAliasMessageHeader, *DropAliasMessageBody]
+type (
+	MutableDropAliasMessageV2           = specializedMutableMessage[*DropAliasMessageHeader, *DropAliasMessageBody]
+	ImmutableDropAliasMessageV2         = SpecializedImmutableMessage[*DropAliasMessageHeader, *DropAliasMessageBody]
+	OwnedImmutableDropAliasMessageV2    = SpecializedOwnedImmutableMessage[*DropAliasMessageHeader, *DropAliasMessageBody]
+	RetainedImmutableDropAliasMessageV2 = SpecializedRetainedImmutableMessage[*DropAliasMessageHeader, *DropAliasMessageBody]
+	BroadcastDropAliasMessageV2         = SpecializedBroadcastMessage[*DropAliasMessageHeader, *DropAliasMessageBody]
+	BroadcastResultDropAliasMessageV2   = BroadcastResult[*DropAliasMessageHeader, *DropAliasMessageBody]
+	AckResultDropAliasMessageV2         = AckResult[*DropAliasMessageHeader, *DropAliasMessageBody]
+)
 
 // MessageTypeWithVersion for DropAliasMessageV2
 var MessageTypeDropAliasV2 = MessageTypeWithVersion{
@@ -1789,13 +1864,15 @@ var MustAsBroadcastDropAliasMessageV2 = MustAsSpecializedBroadcastMessage[*DropA
 var NewDropAliasMessageBuilderV2 = newMutableMessageBuilder[*DropAliasMessageHeader, *DropAliasMessageBody]
 
 // Type aliases for AlterUserMessageV2
-type MutableAlterUserMessageV2 = specializedMutableMessage[*AlterUserMessageHeader, *AlterUserMessageBody]
-type ImmutableAlterUserMessageV2 = SpecializedImmutableMessage[*AlterUserMessageHeader, *AlterUserMessageBody]
-type OwnedImmutableAlterUserMessageV2 = SpecializedOwnedImmutableMessage[*AlterUserMessageHeader, *AlterUserMessageBody]
-type RetainedImmutableAlterUserMessageV2 = SpecializedRetainedImmutableMessage[*AlterUserMessageHeader, *AlterUserMessageBody]
-type BroadcastAlterUserMessageV2 = SpecializedBroadcastMessage[*AlterUserMessageHeader, *AlterUserMessageBody]
-type BroadcastResultAlterUserMessageV2 = BroadcastResult[*AlterUserMessageHeader, *AlterUserMessageBody]
-type AckResultAlterUserMessageV2 = AckResult[*AlterUserMessageHeader, *AlterUserMessageBody]
+type (
+	MutableAlterUserMessageV2           = specializedMutableMessage[*AlterUserMessageHeader, *AlterUserMessageBody]
+	ImmutableAlterUserMessageV2         = SpecializedImmutableMessage[*AlterUserMessageHeader, *AlterUserMessageBody]
+	OwnedImmutableAlterUserMessageV2    = SpecializedOwnedImmutableMessage[*AlterUserMessageHeader, *AlterUserMessageBody]
+	RetainedImmutableAlterUserMessageV2 = SpecializedRetainedImmutableMessage[*AlterUserMessageHeader, *AlterUserMessageBody]
+	BroadcastAlterUserMessageV2         = SpecializedBroadcastMessage[*AlterUserMessageHeader, *AlterUserMessageBody]
+	BroadcastResultAlterUserMessageV2   = BroadcastResult[*AlterUserMessageHeader, *AlterUserMessageBody]
+	AckResultAlterUserMessageV2         = AckResult[*AlterUserMessageHeader, *AlterUserMessageBody]
+)
 
 // MessageTypeWithVersion for AlterUserMessageV2
 var MessageTypeAlterUserV2 = MessageTypeWithVersion{
@@ -1837,13 +1914,15 @@ var MustAsBroadcastAlterUserMessageV2 = MustAsSpecializedBroadcastMessage[*Alter
 var NewAlterUserMessageBuilderV2 = newMutableMessageBuilder[*AlterUserMessageHeader, *AlterUserMessageBody]
 
 // Type aliases for DropUserMessageV2
-type MutableDropUserMessageV2 = specializedMutableMessage[*DropUserMessageHeader, *DropUserMessageBody]
-type ImmutableDropUserMessageV2 = SpecializedImmutableMessage[*DropUserMessageHeader, *DropUserMessageBody]
-type OwnedImmutableDropUserMessageV2 = SpecializedOwnedImmutableMessage[*DropUserMessageHeader, *DropUserMessageBody]
-type RetainedImmutableDropUserMessageV2 = SpecializedRetainedImmutableMessage[*DropUserMessageHeader, *DropUserMessageBody]
-type BroadcastDropUserMessageV2 = SpecializedBroadcastMessage[*DropUserMessageHeader, *DropUserMessageBody]
-type BroadcastResultDropUserMessageV2 = BroadcastResult[*DropUserMessageHeader, *DropUserMessageBody]
-type AckResultDropUserMessageV2 = AckResult[*DropUserMessageHeader, *DropUserMessageBody]
+type (
+	MutableDropUserMessageV2           = specializedMutableMessage[*DropUserMessageHeader, *DropUserMessageBody]
+	ImmutableDropUserMessageV2         = SpecializedImmutableMessage[*DropUserMessageHeader, *DropUserMessageBody]
+	OwnedImmutableDropUserMessageV2    = SpecializedOwnedImmutableMessage[*DropUserMessageHeader, *DropUserMessageBody]
+	RetainedImmutableDropUserMessageV2 = SpecializedRetainedImmutableMessage[*DropUserMessageHeader, *DropUserMessageBody]
+	BroadcastDropUserMessageV2         = SpecializedBroadcastMessage[*DropUserMessageHeader, *DropUserMessageBody]
+	BroadcastResultDropUserMessageV2   = BroadcastResult[*DropUserMessageHeader, *DropUserMessageBody]
+	AckResultDropUserMessageV2         = AckResult[*DropUserMessageHeader, *DropUserMessageBody]
+)
 
 // MessageTypeWithVersion for DropUserMessageV2
 var MessageTypeDropUserV2 = MessageTypeWithVersion{
@@ -1885,13 +1964,15 @@ var MustAsBroadcastDropUserMessageV2 = MustAsSpecializedBroadcastMessage[*DropUs
 var NewDropUserMessageBuilderV2 = newMutableMessageBuilder[*DropUserMessageHeader, *DropUserMessageBody]
 
 // Type aliases for AlterRoleMessageV2
-type MutableAlterRoleMessageV2 = specializedMutableMessage[*AlterRoleMessageHeader, *AlterRoleMessageBody]
-type ImmutableAlterRoleMessageV2 = SpecializedImmutableMessage[*AlterRoleMessageHeader, *AlterRoleMessageBody]
-type OwnedImmutableAlterRoleMessageV2 = SpecializedOwnedImmutableMessage[*AlterRoleMessageHeader, *AlterRoleMessageBody]
-type RetainedImmutableAlterRoleMessageV2 = SpecializedRetainedImmutableMessage[*AlterRoleMessageHeader, *AlterRoleMessageBody]
-type BroadcastAlterRoleMessageV2 = SpecializedBroadcastMessage[*AlterRoleMessageHeader, *AlterRoleMessageBody]
-type BroadcastResultAlterRoleMessageV2 = BroadcastResult[*AlterRoleMessageHeader, *AlterRoleMessageBody]
-type AckResultAlterRoleMessageV2 = AckResult[*AlterRoleMessageHeader, *AlterRoleMessageBody]
+type (
+	MutableAlterRoleMessageV2           = specializedMutableMessage[*AlterRoleMessageHeader, *AlterRoleMessageBody]
+	ImmutableAlterRoleMessageV2         = SpecializedImmutableMessage[*AlterRoleMessageHeader, *AlterRoleMessageBody]
+	OwnedImmutableAlterRoleMessageV2    = SpecializedOwnedImmutableMessage[*AlterRoleMessageHeader, *AlterRoleMessageBody]
+	RetainedImmutableAlterRoleMessageV2 = SpecializedRetainedImmutableMessage[*AlterRoleMessageHeader, *AlterRoleMessageBody]
+	BroadcastAlterRoleMessageV2         = SpecializedBroadcastMessage[*AlterRoleMessageHeader, *AlterRoleMessageBody]
+	BroadcastResultAlterRoleMessageV2   = BroadcastResult[*AlterRoleMessageHeader, *AlterRoleMessageBody]
+	AckResultAlterRoleMessageV2         = AckResult[*AlterRoleMessageHeader, *AlterRoleMessageBody]
+)
 
 // MessageTypeWithVersion for AlterRoleMessageV2
 var MessageTypeAlterRoleV2 = MessageTypeWithVersion{
@@ -1933,13 +2014,15 @@ var MustAsBroadcastAlterRoleMessageV2 = MustAsSpecializedBroadcastMessage[*Alter
 var NewAlterRoleMessageBuilderV2 = newMutableMessageBuilder[*AlterRoleMessageHeader, *AlterRoleMessageBody]
 
 // Type aliases for DropRoleMessageV2
-type MutableDropRoleMessageV2 = specializedMutableMessage[*DropRoleMessageHeader, *DropRoleMessageBody]
-type ImmutableDropRoleMessageV2 = SpecializedImmutableMessage[*DropRoleMessageHeader, *DropRoleMessageBody]
-type OwnedImmutableDropRoleMessageV2 = SpecializedOwnedImmutableMessage[*DropRoleMessageHeader, *DropRoleMessageBody]
-type RetainedImmutableDropRoleMessageV2 = SpecializedRetainedImmutableMessage[*DropRoleMessageHeader, *DropRoleMessageBody]
-type BroadcastDropRoleMessageV2 = SpecializedBroadcastMessage[*DropRoleMessageHeader, *DropRoleMessageBody]
-type BroadcastResultDropRoleMessageV2 = BroadcastResult[*DropRoleMessageHeader, *DropRoleMessageBody]
-type AckResultDropRoleMessageV2 = AckResult[*DropRoleMessageHeader, *DropRoleMessageBody]
+type (
+	MutableDropRoleMessageV2           = specializedMutableMessage[*DropRoleMessageHeader, *DropRoleMessageBody]
+	ImmutableDropRoleMessageV2         = SpecializedImmutableMessage[*DropRoleMessageHeader, *DropRoleMessageBody]
+	OwnedImmutableDropRoleMessageV2    = SpecializedOwnedImmutableMessage[*DropRoleMessageHeader, *DropRoleMessageBody]
+	RetainedImmutableDropRoleMessageV2 = SpecializedRetainedImmutableMessage[*DropRoleMessageHeader, *DropRoleMessageBody]
+	BroadcastDropRoleMessageV2         = SpecializedBroadcastMessage[*DropRoleMessageHeader, *DropRoleMessageBody]
+	BroadcastResultDropRoleMessageV2   = BroadcastResult[*DropRoleMessageHeader, *DropRoleMessageBody]
+	AckResultDropRoleMessageV2         = AckResult[*DropRoleMessageHeader, *DropRoleMessageBody]
+)
 
 // MessageTypeWithVersion for DropRoleMessageV2
 var MessageTypeDropRoleV2 = MessageTypeWithVersion{
@@ -1981,13 +2064,15 @@ var MustAsBroadcastDropRoleMessageV2 = MustAsSpecializedBroadcastMessage[*DropRo
 var NewDropRoleMessageBuilderV2 = newMutableMessageBuilder[*DropRoleMessageHeader, *DropRoleMessageBody]
 
 // Type aliases for AlterUserRoleMessageV2
-type MutableAlterUserRoleMessageV2 = specializedMutableMessage[*AlterUserRoleMessageHeader, *AlterUserRoleMessageBody]
-type ImmutableAlterUserRoleMessageV2 = SpecializedImmutableMessage[*AlterUserRoleMessageHeader, *AlterUserRoleMessageBody]
-type OwnedImmutableAlterUserRoleMessageV2 = SpecializedOwnedImmutableMessage[*AlterUserRoleMessageHeader, *AlterUserRoleMessageBody]
-type RetainedImmutableAlterUserRoleMessageV2 = SpecializedRetainedImmutableMessage[*AlterUserRoleMessageHeader, *AlterUserRoleMessageBody]
-type BroadcastAlterUserRoleMessageV2 = SpecializedBroadcastMessage[*AlterUserRoleMessageHeader, *AlterUserRoleMessageBody]
-type BroadcastResultAlterUserRoleMessageV2 = BroadcastResult[*AlterUserRoleMessageHeader, *AlterUserRoleMessageBody]
-type AckResultAlterUserRoleMessageV2 = AckResult[*AlterUserRoleMessageHeader, *AlterUserRoleMessageBody]
+type (
+	MutableAlterUserRoleMessageV2           = specializedMutableMessage[*AlterUserRoleMessageHeader, *AlterUserRoleMessageBody]
+	ImmutableAlterUserRoleMessageV2         = SpecializedImmutableMessage[*AlterUserRoleMessageHeader, *AlterUserRoleMessageBody]
+	OwnedImmutableAlterUserRoleMessageV2    = SpecializedOwnedImmutableMessage[*AlterUserRoleMessageHeader, *AlterUserRoleMessageBody]
+	RetainedImmutableAlterUserRoleMessageV2 = SpecializedRetainedImmutableMessage[*AlterUserRoleMessageHeader, *AlterUserRoleMessageBody]
+	BroadcastAlterUserRoleMessageV2         = SpecializedBroadcastMessage[*AlterUserRoleMessageHeader, *AlterUserRoleMessageBody]
+	BroadcastResultAlterUserRoleMessageV2   = BroadcastResult[*AlterUserRoleMessageHeader, *AlterUserRoleMessageBody]
+	AckResultAlterUserRoleMessageV2         = AckResult[*AlterUserRoleMessageHeader, *AlterUserRoleMessageBody]
+)
 
 // MessageTypeWithVersion for AlterUserRoleMessageV2
 var MessageTypeAlterUserRoleV2 = MessageTypeWithVersion{
@@ -2029,13 +2114,15 @@ var MustAsBroadcastAlterUserRoleMessageV2 = MustAsSpecializedBroadcastMessage[*A
 var NewAlterUserRoleMessageBuilderV2 = newMutableMessageBuilder[*AlterUserRoleMessageHeader, *AlterUserRoleMessageBody]
 
 // Type aliases for DropUserRoleMessageV2
-type MutableDropUserRoleMessageV2 = specializedMutableMessage[*DropUserRoleMessageHeader, *DropUserRoleMessageBody]
-type ImmutableDropUserRoleMessageV2 = SpecializedImmutableMessage[*DropUserRoleMessageHeader, *DropUserRoleMessageBody]
-type OwnedImmutableDropUserRoleMessageV2 = SpecializedOwnedImmutableMessage[*DropUserRoleMessageHeader, *DropUserRoleMessageBody]
-type RetainedImmutableDropUserRoleMessageV2 = SpecializedRetainedImmutableMessage[*DropUserRoleMessageHeader, *DropUserRoleMessageBody]
-type BroadcastDropUserRoleMessageV2 = SpecializedBroadcastMessage[*DropUserRoleMessageHeader, *DropUserRoleMessageBody]
-type BroadcastResultDropUserRoleMessageV2 = BroadcastResult[*DropUserRoleMessageHeader, *DropUserRoleMessageBody]
-type AckResultDropUserRoleMessageV2 = AckResult[*DropUserRoleMessageHeader, *DropUserRoleMessageBody]
+type (
+	MutableDropUserRoleMessageV2           = specializedMutableMessage[*DropUserRoleMessageHeader, *DropUserRoleMessageBody]
+	ImmutableDropUserRoleMessageV2         = SpecializedImmutableMessage[*DropUserRoleMessageHeader, *DropUserRoleMessageBody]
+	OwnedImmutableDropUserRoleMessageV2    = SpecializedOwnedImmutableMessage[*DropUserRoleMessageHeader, *DropUserRoleMessageBody]
+	RetainedImmutableDropUserRoleMessageV2 = SpecializedRetainedImmutableMessage[*DropUserRoleMessageHeader, *DropUserRoleMessageBody]
+	BroadcastDropUserRoleMessageV2         = SpecializedBroadcastMessage[*DropUserRoleMessageHeader, *DropUserRoleMessageBody]
+	BroadcastResultDropUserRoleMessageV2   = BroadcastResult[*DropUserRoleMessageHeader, *DropUserRoleMessageBody]
+	AckResultDropUserRoleMessageV2         = AckResult[*DropUserRoleMessageHeader, *DropUserRoleMessageBody]
+)
 
 // MessageTypeWithVersion for DropUserRoleMessageV2
 var MessageTypeDropUserRoleV2 = MessageTypeWithVersion{
@@ -2077,13 +2164,15 @@ var MustAsBroadcastDropUserRoleMessageV2 = MustAsSpecializedBroadcastMessage[*Dr
 var NewDropUserRoleMessageBuilderV2 = newMutableMessageBuilder[*DropUserRoleMessageHeader, *DropUserRoleMessageBody]
 
 // Type aliases for AlterPrivilegeMessageV2
-type MutableAlterPrivilegeMessageV2 = specializedMutableMessage[*AlterPrivilegeMessageHeader, *AlterPrivilegeMessageBody]
-type ImmutableAlterPrivilegeMessageV2 = SpecializedImmutableMessage[*AlterPrivilegeMessageHeader, *AlterPrivilegeMessageBody]
-type OwnedImmutableAlterPrivilegeMessageV2 = SpecializedOwnedImmutableMessage[*AlterPrivilegeMessageHeader, *AlterPrivilegeMessageBody]
-type RetainedImmutableAlterPrivilegeMessageV2 = SpecializedRetainedImmutableMessage[*AlterPrivilegeMessageHeader, *AlterPrivilegeMessageBody]
-type BroadcastAlterPrivilegeMessageV2 = SpecializedBroadcastMessage[*AlterPrivilegeMessageHeader, *AlterPrivilegeMessageBody]
-type BroadcastResultAlterPrivilegeMessageV2 = BroadcastResult[*AlterPrivilegeMessageHeader, *AlterPrivilegeMessageBody]
-type AckResultAlterPrivilegeMessageV2 = AckResult[*AlterPrivilegeMessageHeader, *AlterPrivilegeMessageBody]
+type (
+	MutableAlterPrivilegeMessageV2           = specializedMutableMessage[*AlterPrivilegeMessageHeader, *AlterPrivilegeMessageBody]
+	ImmutableAlterPrivilegeMessageV2         = SpecializedImmutableMessage[*AlterPrivilegeMessageHeader, *AlterPrivilegeMessageBody]
+	OwnedImmutableAlterPrivilegeMessageV2    = SpecializedOwnedImmutableMessage[*AlterPrivilegeMessageHeader, *AlterPrivilegeMessageBody]
+	RetainedImmutableAlterPrivilegeMessageV2 = SpecializedRetainedImmutableMessage[*AlterPrivilegeMessageHeader, *AlterPrivilegeMessageBody]
+	BroadcastAlterPrivilegeMessageV2         = SpecializedBroadcastMessage[*AlterPrivilegeMessageHeader, *AlterPrivilegeMessageBody]
+	BroadcastResultAlterPrivilegeMessageV2   = BroadcastResult[*AlterPrivilegeMessageHeader, *AlterPrivilegeMessageBody]
+	AckResultAlterPrivilegeMessageV2         = AckResult[*AlterPrivilegeMessageHeader, *AlterPrivilegeMessageBody]
+)
 
 // MessageTypeWithVersion for AlterPrivilegeMessageV2
 var MessageTypeAlterPrivilegeV2 = MessageTypeWithVersion{
@@ -2125,13 +2214,15 @@ var MustAsBroadcastAlterPrivilegeMessageV2 = MustAsSpecializedBroadcastMessage[*
 var NewAlterPrivilegeMessageBuilderV2 = newMutableMessageBuilder[*AlterPrivilegeMessageHeader, *AlterPrivilegeMessageBody]
 
 // Type aliases for DropPrivilegeMessageV2
-type MutableDropPrivilegeMessageV2 = specializedMutableMessage[*DropPrivilegeMessageHeader, *DropPrivilegeMessageBody]
-type ImmutableDropPrivilegeMessageV2 = SpecializedImmutableMessage[*DropPrivilegeMessageHeader, *DropPrivilegeMessageBody]
-type OwnedImmutableDropPrivilegeMessageV2 = SpecializedOwnedImmutableMessage[*DropPrivilegeMessageHeader, *DropPrivilegeMessageBody]
-type RetainedImmutableDropPrivilegeMessageV2 = SpecializedRetainedImmutableMessage[*DropPrivilegeMessageHeader, *DropPrivilegeMessageBody]
-type BroadcastDropPrivilegeMessageV2 = SpecializedBroadcastMessage[*DropPrivilegeMessageHeader, *DropPrivilegeMessageBody]
-type BroadcastResultDropPrivilegeMessageV2 = BroadcastResult[*DropPrivilegeMessageHeader, *DropPrivilegeMessageBody]
-type AckResultDropPrivilegeMessageV2 = AckResult[*DropPrivilegeMessageHeader, *DropPrivilegeMessageBody]
+type (
+	MutableDropPrivilegeMessageV2           = specializedMutableMessage[*DropPrivilegeMessageHeader, *DropPrivilegeMessageBody]
+	ImmutableDropPrivilegeMessageV2         = SpecializedImmutableMessage[*DropPrivilegeMessageHeader, *DropPrivilegeMessageBody]
+	OwnedImmutableDropPrivilegeMessageV2    = SpecializedOwnedImmutableMessage[*DropPrivilegeMessageHeader, *DropPrivilegeMessageBody]
+	RetainedImmutableDropPrivilegeMessageV2 = SpecializedRetainedImmutableMessage[*DropPrivilegeMessageHeader, *DropPrivilegeMessageBody]
+	BroadcastDropPrivilegeMessageV2         = SpecializedBroadcastMessage[*DropPrivilegeMessageHeader, *DropPrivilegeMessageBody]
+	BroadcastResultDropPrivilegeMessageV2   = BroadcastResult[*DropPrivilegeMessageHeader, *DropPrivilegeMessageBody]
+	AckResultDropPrivilegeMessageV2         = AckResult[*DropPrivilegeMessageHeader, *DropPrivilegeMessageBody]
+)
 
 // MessageTypeWithVersion for DropPrivilegeMessageV2
 var MessageTypeDropPrivilegeV2 = MessageTypeWithVersion{
@@ -2173,13 +2264,15 @@ var MustAsBroadcastDropPrivilegeMessageV2 = MustAsSpecializedBroadcastMessage[*D
 var NewDropPrivilegeMessageBuilderV2 = newMutableMessageBuilder[*DropPrivilegeMessageHeader, *DropPrivilegeMessageBody]
 
 // Type aliases for AlterPrivilegeGroupMessageV2
-type MutableAlterPrivilegeGroupMessageV2 = specializedMutableMessage[*AlterPrivilegeGroupMessageHeader, *AlterPrivilegeGroupMessageBody]
-type ImmutableAlterPrivilegeGroupMessageV2 = SpecializedImmutableMessage[*AlterPrivilegeGroupMessageHeader, *AlterPrivilegeGroupMessageBody]
-type OwnedImmutableAlterPrivilegeGroupMessageV2 = SpecializedOwnedImmutableMessage[*AlterPrivilegeGroupMessageHeader, *AlterPrivilegeGroupMessageBody]
-type RetainedImmutableAlterPrivilegeGroupMessageV2 = SpecializedRetainedImmutableMessage[*AlterPrivilegeGroupMessageHeader, *AlterPrivilegeGroupMessageBody]
-type BroadcastAlterPrivilegeGroupMessageV2 = SpecializedBroadcastMessage[*AlterPrivilegeGroupMessageHeader, *AlterPrivilegeGroupMessageBody]
-type BroadcastResultAlterPrivilegeGroupMessageV2 = BroadcastResult[*AlterPrivilegeGroupMessageHeader, *AlterPrivilegeGroupMessageBody]
-type AckResultAlterPrivilegeGroupMessageV2 = AckResult[*AlterPrivilegeGroupMessageHeader, *AlterPrivilegeGroupMessageBody]
+type (
+	MutableAlterPrivilegeGroupMessageV2           = specializedMutableMessage[*AlterPrivilegeGroupMessageHeader, *AlterPrivilegeGroupMessageBody]
+	ImmutableAlterPrivilegeGroupMessageV2         = SpecializedImmutableMessage[*AlterPrivilegeGroupMessageHeader, *AlterPrivilegeGroupMessageBody]
+	OwnedImmutableAlterPrivilegeGroupMessageV2    = SpecializedOwnedImmutableMessage[*AlterPrivilegeGroupMessageHeader, *AlterPrivilegeGroupMessageBody]
+	RetainedImmutableAlterPrivilegeGroupMessageV2 = SpecializedRetainedImmutableMessage[*AlterPrivilegeGroupMessageHeader, *AlterPrivilegeGroupMessageBody]
+	BroadcastAlterPrivilegeGroupMessageV2         = SpecializedBroadcastMessage[*AlterPrivilegeGroupMessageHeader, *AlterPrivilegeGroupMessageBody]
+	BroadcastResultAlterPrivilegeGroupMessageV2   = BroadcastResult[*AlterPrivilegeGroupMessageHeader, *AlterPrivilegeGroupMessageBody]
+	AckResultAlterPrivilegeGroupMessageV2         = AckResult[*AlterPrivilegeGroupMessageHeader, *AlterPrivilegeGroupMessageBody]
+)
 
 // MessageTypeWithVersion for AlterPrivilegeGroupMessageV2
 var MessageTypeAlterPrivilegeGroupV2 = MessageTypeWithVersion{
@@ -2221,13 +2314,15 @@ var MustAsBroadcastAlterPrivilegeGroupMessageV2 = MustAsSpecializedBroadcastMess
 var NewAlterPrivilegeGroupMessageBuilderV2 = newMutableMessageBuilder[*AlterPrivilegeGroupMessageHeader, *AlterPrivilegeGroupMessageBody]
 
 // Type aliases for DropPrivilegeGroupMessageV2
-type MutableDropPrivilegeGroupMessageV2 = specializedMutableMessage[*DropPrivilegeGroupMessageHeader, *DropPrivilegeGroupMessageBody]
-type ImmutableDropPrivilegeGroupMessageV2 = SpecializedImmutableMessage[*DropPrivilegeGroupMessageHeader, *DropPrivilegeGroupMessageBody]
-type OwnedImmutableDropPrivilegeGroupMessageV2 = SpecializedOwnedImmutableMessage[*DropPrivilegeGroupMessageHeader, *DropPrivilegeGroupMessageBody]
-type RetainedImmutableDropPrivilegeGroupMessageV2 = SpecializedRetainedImmutableMessage[*DropPrivilegeGroupMessageHeader, *DropPrivilegeGroupMessageBody]
-type BroadcastDropPrivilegeGroupMessageV2 = SpecializedBroadcastMessage[*DropPrivilegeGroupMessageHeader, *DropPrivilegeGroupMessageBody]
-type BroadcastResultDropPrivilegeGroupMessageV2 = BroadcastResult[*DropPrivilegeGroupMessageHeader, *DropPrivilegeGroupMessageBody]
-type AckResultDropPrivilegeGroupMessageV2 = AckResult[*DropPrivilegeGroupMessageHeader, *DropPrivilegeGroupMessageBody]
+type (
+	MutableDropPrivilegeGroupMessageV2           = specializedMutableMessage[*DropPrivilegeGroupMessageHeader, *DropPrivilegeGroupMessageBody]
+	ImmutableDropPrivilegeGroupMessageV2         = SpecializedImmutableMessage[*DropPrivilegeGroupMessageHeader, *DropPrivilegeGroupMessageBody]
+	OwnedImmutableDropPrivilegeGroupMessageV2    = SpecializedOwnedImmutableMessage[*DropPrivilegeGroupMessageHeader, *DropPrivilegeGroupMessageBody]
+	RetainedImmutableDropPrivilegeGroupMessageV2 = SpecializedRetainedImmutableMessage[*DropPrivilegeGroupMessageHeader, *DropPrivilegeGroupMessageBody]
+	BroadcastDropPrivilegeGroupMessageV2         = SpecializedBroadcastMessage[*DropPrivilegeGroupMessageHeader, *DropPrivilegeGroupMessageBody]
+	BroadcastResultDropPrivilegeGroupMessageV2   = BroadcastResult[*DropPrivilegeGroupMessageHeader, *DropPrivilegeGroupMessageBody]
+	AckResultDropPrivilegeGroupMessageV2         = AckResult[*DropPrivilegeGroupMessageHeader, *DropPrivilegeGroupMessageBody]
+)
 
 // MessageTypeWithVersion for DropPrivilegeGroupMessageV2
 var MessageTypeDropPrivilegeGroupV2 = MessageTypeWithVersion{
@@ -2269,13 +2364,15 @@ var MustAsBroadcastDropPrivilegeGroupMessageV2 = MustAsSpecializedBroadcastMessa
 var NewDropPrivilegeGroupMessageBuilderV2 = newMutableMessageBuilder[*DropPrivilegeGroupMessageHeader, *DropPrivilegeGroupMessageBody]
 
 // Type aliases for RestoreRBACMessageV2
-type MutableRestoreRBACMessageV2 = specializedMutableMessage[*RestoreRBACMessageHeader, *RestoreRBACMessageBody]
-type ImmutableRestoreRBACMessageV2 = SpecializedImmutableMessage[*RestoreRBACMessageHeader, *RestoreRBACMessageBody]
-type OwnedImmutableRestoreRBACMessageV2 = SpecializedOwnedImmutableMessage[*RestoreRBACMessageHeader, *RestoreRBACMessageBody]
-type RetainedImmutableRestoreRBACMessageV2 = SpecializedRetainedImmutableMessage[*RestoreRBACMessageHeader, *RestoreRBACMessageBody]
-type BroadcastRestoreRBACMessageV2 = SpecializedBroadcastMessage[*RestoreRBACMessageHeader, *RestoreRBACMessageBody]
-type BroadcastResultRestoreRBACMessageV2 = BroadcastResult[*RestoreRBACMessageHeader, *RestoreRBACMessageBody]
-type AckResultRestoreRBACMessageV2 = AckResult[*RestoreRBACMessageHeader, *RestoreRBACMessageBody]
+type (
+	MutableRestoreRBACMessageV2           = specializedMutableMessage[*RestoreRBACMessageHeader, *RestoreRBACMessageBody]
+	ImmutableRestoreRBACMessageV2         = SpecializedImmutableMessage[*RestoreRBACMessageHeader, *RestoreRBACMessageBody]
+	OwnedImmutableRestoreRBACMessageV2    = SpecializedOwnedImmutableMessage[*RestoreRBACMessageHeader, *RestoreRBACMessageBody]
+	RetainedImmutableRestoreRBACMessageV2 = SpecializedRetainedImmutableMessage[*RestoreRBACMessageHeader, *RestoreRBACMessageBody]
+	BroadcastRestoreRBACMessageV2         = SpecializedBroadcastMessage[*RestoreRBACMessageHeader, *RestoreRBACMessageBody]
+	BroadcastResultRestoreRBACMessageV2   = BroadcastResult[*RestoreRBACMessageHeader, *RestoreRBACMessageBody]
+	AckResultRestoreRBACMessageV2         = AckResult[*RestoreRBACMessageHeader, *RestoreRBACMessageBody]
+)
 
 // MessageTypeWithVersion for RestoreRBACMessageV2
 var MessageTypeRestoreRBACV2 = MessageTypeWithVersion{
@@ -2317,13 +2414,15 @@ var MustAsBroadcastRestoreRBACMessageV2 = MustAsSpecializedBroadcastMessage[*Res
 var NewRestoreRBACMessageBuilderV2 = newMutableMessageBuilder[*RestoreRBACMessageHeader, *RestoreRBACMessageBody]
 
 // Type aliases for AlterResourceGroupMessageV2
-type MutableAlterResourceGroupMessageV2 = specializedMutableMessage[*AlterResourceGroupMessageHeader, *AlterResourceGroupMessageBody]
-type ImmutableAlterResourceGroupMessageV2 = SpecializedImmutableMessage[*AlterResourceGroupMessageHeader, *AlterResourceGroupMessageBody]
-type OwnedImmutableAlterResourceGroupMessageV2 = SpecializedOwnedImmutableMessage[*AlterResourceGroupMessageHeader, *AlterResourceGroupMessageBody]
-type RetainedImmutableAlterResourceGroupMessageV2 = SpecializedRetainedImmutableMessage[*AlterResourceGroupMessageHeader, *AlterResourceGroupMessageBody]
-type BroadcastAlterResourceGroupMessageV2 = SpecializedBroadcastMessage[*AlterResourceGroupMessageHeader, *AlterResourceGroupMessageBody]
-type BroadcastResultAlterResourceGroupMessageV2 = BroadcastResult[*AlterResourceGroupMessageHeader, *AlterResourceGroupMessageBody]
-type AckResultAlterResourceGroupMessageV2 = AckResult[*AlterResourceGroupMessageHeader, *AlterResourceGroupMessageBody]
+type (
+	MutableAlterResourceGroupMessageV2           = specializedMutableMessage[*AlterResourceGroupMessageHeader, *AlterResourceGroupMessageBody]
+	ImmutableAlterResourceGroupMessageV2         = SpecializedImmutableMessage[*AlterResourceGroupMessageHeader, *AlterResourceGroupMessageBody]
+	OwnedImmutableAlterResourceGroupMessageV2    = SpecializedOwnedImmutableMessage[*AlterResourceGroupMessageHeader, *AlterResourceGroupMessageBody]
+	RetainedImmutableAlterResourceGroupMessageV2 = SpecializedRetainedImmutableMessage[*AlterResourceGroupMessageHeader, *AlterResourceGroupMessageBody]
+	BroadcastAlterResourceGroupMessageV2         = SpecializedBroadcastMessage[*AlterResourceGroupMessageHeader, *AlterResourceGroupMessageBody]
+	BroadcastResultAlterResourceGroupMessageV2   = BroadcastResult[*AlterResourceGroupMessageHeader, *AlterResourceGroupMessageBody]
+	AckResultAlterResourceGroupMessageV2         = AckResult[*AlterResourceGroupMessageHeader, *AlterResourceGroupMessageBody]
+)
 
 // MessageTypeWithVersion for AlterResourceGroupMessageV2
 var MessageTypeAlterResourceGroupV2 = MessageTypeWithVersion{
@@ -2365,13 +2464,15 @@ var MustAsBroadcastAlterResourceGroupMessageV2 = MustAsSpecializedBroadcastMessa
 var NewAlterResourceGroupMessageBuilderV2 = newMutableMessageBuilder[*AlterResourceGroupMessageHeader, *AlterResourceGroupMessageBody]
 
 // Type aliases for DropResourceGroupMessageV2
-type MutableDropResourceGroupMessageV2 = specializedMutableMessage[*DropResourceGroupMessageHeader, *DropResourceGroupMessageBody]
-type ImmutableDropResourceGroupMessageV2 = SpecializedImmutableMessage[*DropResourceGroupMessageHeader, *DropResourceGroupMessageBody]
-type OwnedImmutableDropResourceGroupMessageV2 = SpecializedOwnedImmutableMessage[*DropResourceGroupMessageHeader, *DropResourceGroupMessageBody]
-type RetainedImmutableDropResourceGroupMessageV2 = SpecializedRetainedImmutableMessage[*DropResourceGroupMessageHeader, *DropResourceGroupMessageBody]
-type BroadcastDropResourceGroupMessageV2 = SpecializedBroadcastMessage[*DropResourceGroupMessageHeader, *DropResourceGroupMessageBody]
-type BroadcastResultDropResourceGroupMessageV2 = BroadcastResult[*DropResourceGroupMessageHeader, *DropResourceGroupMessageBody]
-type AckResultDropResourceGroupMessageV2 = AckResult[*DropResourceGroupMessageHeader, *DropResourceGroupMessageBody]
+type (
+	MutableDropResourceGroupMessageV2           = specializedMutableMessage[*DropResourceGroupMessageHeader, *DropResourceGroupMessageBody]
+	ImmutableDropResourceGroupMessageV2         = SpecializedImmutableMessage[*DropResourceGroupMessageHeader, *DropResourceGroupMessageBody]
+	OwnedImmutableDropResourceGroupMessageV2    = SpecializedOwnedImmutableMessage[*DropResourceGroupMessageHeader, *DropResourceGroupMessageBody]
+	RetainedImmutableDropResourceGroupMessageV2 = SpecializedRetainedImmutableMessage[*DropResourceGroupMessageHeader, *DropResourceGroupMessageBody]
+	BroadcastDropResourceGroupMessageV2         = SpecializedBroadcastMessage[*DropResourceGroupMessageHeader, *DropResourceGroupMessageBody]
+	BroadcastResultDropResourceGroupMessageV2   = BroadcastResult[*DropResourceGroupMessageHeader, *DropResourceGroupMessageBody]
+	AckResultDropResourceGroupMessageV2         = AckResult[*DropResourceGroupMessageHeader, *DropResourceGroupMessageBody]
+)
 
 // MessageTypeWithVersion for DropResourceGroupMessageV2
 var MessageTypeDropResourceGroupV2 = MessageTypeWithVersion{
@@ -2413,13 +2514,15 @@ var MustAsBroadcastDropResourceGroupMessageV2 = MustAsSpecializedBroadcastMessag
 var NewDropResourceGroupMessageBuilderV2 = newMutableMessageBuilder[*DropResourceGroupMessageHeader, *DropResourceGroupMessageBody]
 
 // Type aliases for CreateIndexMessageV2
-type MutableCreateIndexMessageV2 = specializedMutableMessage[*CreateIndexMessageHeader, *CreateIndexMessageBody]
-type ImmutableCreateIndexMessageV2 = SpecializedImmutableMessage[*CreateIndexMessageHeader, *CreateIndexMessageBody]
-type OwnedImmutableCreateIndexMessageV2 = SpecializedOwnedImmutableMessage[*CreateIndexMessageHeader, *CreateIndexMessageBody]
-type RetainedImmutableCreateIndexMessageV2 = SpecializedRetainedImmutableMessage[*CreateIndexMessageHeader, *CreateIndexMessageBody]
-type BroadcastCreateIndexMessageV2 = SpecializedBroadcastMessage[*CreateIndexMessageHeader, *CreateIndexMessageBody]
-type BroadcastResultCreateIndexMessageV2 = BroadcastResult[*CreateIndexMessageHeader, *CreateIndexMessageBody]
-type AckResultCreateIndexMessageV2 = AckResult[*CreateIndexMessageHeader, *CreateIndexMessageBody]
+type (
+	MutableCreateIndexMessageV2           = specializedMutableMessage[*CreateIndexMessageHeader, *CreateIndexMessageBody]
+	ImmutableCreateIndexMessageV2         = SpecializedImmutableMessage[*CreateIndexMessageHeader, *CreateIndexMessageBody]
+	OwnedImmutableCreateIndexMessageV2    = SpecializedOwnedImmutableMessage[*CreateIndexMessageHeader, *CreateIndexMessageBody]
+	RetainedImmutableCreateIndexMessageV2 = SpecializedRetainedImmutableMessage[*CreateIndexMessageHeader, *CreateIndexMessageBody]
+	BroadcastCreateIndexMessageV2         = SpecializedBroadcastMessage[*CreateIndexMessageHeader, *CreateIndexMessageBody]
+	BroadcastResultCreateIndexMessageV2   = BroadcastResult[*CreateIndexMessageHeader, *CreateIndexMessageBody]
+	AckResultCreateIndexMessageV2         = AckResult[*CreateIndexMessageHeader, *CreateIndexMessageBody]
+)
 
 // MessageTypeWithVersion for CreateIndexMessageV2
 var MessageTypeCreateIndexV2 = MessageTypeWithVersion{
@@ -2461,13 +2564,15 @@ var MustAsBroadcastCreateIndexMessageV2 = MustAsSpecializedBroadcastMessage[*Cre
 var NewCreateIndexMessageBuilderV2 = newMutableMessageBuilder[*CreateIndexMessageHeader, *CreateIndexMessageBody]
 
 // Type aliases for AlterIndexMessageV2
-type MutableAlterIndexMessageV2 = specializedMutableMessage[*AlterIndexMessageHeader, *AlterIndexMessageBody]
-type ImmutableAlterIndexMessageV2 = SpecializedImmutableMessage[*AlterIndexMessageHeader, *AlterIndexMessageBody]
-type OwnedImmutableAlterIndexMessageV2 = SpecializedOwnedImmutableMessage[*AlterIndexMessageHeader, *AlterIndexMessageBody]
-type RetainedImmutableAlterIndexMessageV2 = SpecializedRetainedImmutableMessage[*AlterIndexMessageHeader, *AlterIndexMessageBody]
-type BroadcastAlterIndexMessageV2 = SpecializedBroadcastMessage[*AlterIndexMessageHeader, *AlterIndexMessageBody]
-type BroadcastResultAlterIndexMessageV2 = BroadcastResult[*AlterIndexMessageHeader, *AlterIndexMessageBody]
-type AckResultAlterIndexMessageV2 = AckResult[*AlterIndexMessageHeader, *AlterIndexMessageBody]
+type (
+	MutableAlterIndexMessageV2           = specializedMutableMessage[*AlterIndexMessageHeader, *AlterIndexMessageBody]
+	ImmutableAlterIndexMessageV2         = SpecializedImmutableMessage[*AlterIndexMessageHeader, *AlterIndexMessageBody]
+	OwnedImmutableAlterIndexMessageV2    = SpecializedOwnedImmutableMessage[*AlterIndexMessageHeader, *AlterIndexMessageBody]
+	RetainedImmutableAlterIndexMessageV2 = SpecializedRetainedImmutableMessage[*AlterIndexMessageHeader, *AlterIndexMessageBody]
+	BroadcastAlterIndexMessageV2         = SpecializedBroadcastMessage[*AlterIndexMessageHeader, *AlterIndexMessageBody]
+	BroadcastResultAlterIndexMessageV2   = BroadcastResult[*AlterIndexMessageHeader, *AlterIndexMessageBody]
+	AckResultAlterIndexMessageV2         = AckResult[*AlterIndexMessageHeader, *AlterIndexMessageBody]
+)
 
 // MessageTypeWithVersion for AlterIndexMessageV2
 var MessageTypeAlterIndexV2 = MessageTypeWithVersion{
@@ -2509,13 +2614,15 @@ var MustAsBroadcastAlterIndexMessageV2 = MustAsSpecializedBroadcastMessage[*Alte
 var NewAlterIndexMessageBuilderV2 = newMutableMessageBuilder[*AlterIndexMessageHeader, *AlterIndexMessageBody]
 
 // Type aliases for DropIndexMessageV2
-type MutableDropIndexMessageV2 = specializedMutableMessage[*DropIndexMessageHeader, *DropIndexMessageBody]
-type ImmutableDropIndexMessageV2 = SpecializedImmutableMessage[*DropIndexMessageHeader, *DropIndexMessageBody]
-type OwnedImmutableDropIndexMessageV2 = SpecializedOwnedImmutableMessage[*DropIndexMessageHeader, *DropIndexMessageBody]
-type RetainedImmutableDropIndexMessageV2 = SpecializedRetainedImmutableMessage[*DropIndexMessageHeader, *DropIndexMessageBody]
-type BroadcastDropIndexMessageV2 = SpecializedBroadcastMessage[*DropIndexMessageHeader, *DropIndexMessageBody]
-type BroadcastResultDropIndexMessageV2 = BroadcastResult[*DropIndexMessageHeader, *DropIndexMessageBody]
-type AckResultDropIndexMessageV2 = AckResult[*DropIndexMessageHeader, *DropIndexMessageBody]
+type (
+	MutableDropIndexMessageV2           = specializedMutableMessage[*DropIndexMessageHeader, *DropIndexMessageBody]
+	ImmutableDropIndexMessageV2         = SpecializedImmutableMessage[*DropIndexMessageHeader, *DropIndexMessageBody]
+	OwnedImmutableDropIndexMessageV2    = SpecializedOwnedImmutableMessage[*DropIndexMessageHeader, *DropIndexMessageBody]
+	RetainedImmutableDropIndexMessageV2 = SpecializedRetainedImmutableMessage[*DropIndexMessageHeader, *DropIndexMessageBody]
+	BroadcastDropIndexMessageV2         = SpecializedBroadcastMessage[*DropIndexMessageHeader, *DropIndexMessageBody]
+	BroadcastResultDropIndexMessageV2   = BroadcastResult[*DropIndexMessageHeader, *DropIndexMessageBody]
+	AckResultDropIndexMessageV2         = AckResult[*DropIndexMessageHeader, *DropIndexMessageBody]
+)
 
 // MessageTypeWithVersion for DropIndexMessageV2
 var MessageTypeDropIndexV2 = MessageTypeWithVersion{
@@ -2557,13 +2664,15 @@ var MustAsBroadcastDropIndexMessageV2 = MustAsSpecializedBroadcastMessage[*DropI
 var NewDropIndexMessageBuilderV2 = newMutableMessageBuilder[*DropIndexMessageHeader, *DropIndexMessageBody]
 
 // Type aliases for FlushAllMessageV2
-type MutableFlushAllMessageV2 = specializedMutableMessage[*FlushAllMessageHeader, *FlushAllMessageBody]
-type ImmutableFlushAllMessageV2 = SpecializedImmutableMessage[*FlushAllMessageHeader, *FlushAllMessageBody]
-type OwnedImmutableFlushAllMessageV2 = SpecializedOwnedImmutableMessage[*FlushAllMessageHeader, *FlushAllMessageBody]
-type RetainedImmutableFlushAllMessageV2 = SpecializedRetainedImmutableMessage[*FlushAllMessageHeader, *FlushAllMessageBody]
-type BroadcastFlushAllMessageV2 = SpecializedBroadcastMessage[*FlushAllMessageHeader, *FlushAllMessageBody]
-type BroadcastResultFlushAllMessageV2 = BroadcastResult[*FlushAllMessageHeader, *FlushAllMessageBody]
-type AckResultFlushAllMessageV2 = AckResult[*FlushAllMessageHeader, *FlushAllMessageBody]
+type (
+	MutableFlushAllMessageV2           = specializedMutableMessage[*FlushAllMessageHeader, *FlushAllMessageBody]
+	ImmutableFlushAllMessageV2         = SpecializedImmutableMessage[*FlushAllMessageHeader, *FlushAllMessageBody]
+	OwnedImmutableFlushAllMessageV2    = SpecializedOwnedImmutableMessage[*FlushAllMessageHeader, *FlushAllMessageBody]
+	RetainedImmutableFlushAllMessageV2 = SpecializedRetainedImmutableMessage[*FlushAllMessageHeader, *FlushAllMessageBody]
+	BroadcastFlushAllMessageV2         = SpecializedBroadcastMessage[*FlushAllMessageHeader, *FlushAllMessageBody]
+	BroadcastResultFlushAllMessageV2   = BroadcastResult[*FlushAllMessageHeader, *FlushAllMessageBody]
+	AckResultFlushAllMessageV2         = AckResult[*FlushAllMessageHeader, *FlushAllMessageBody]
+)
 
 // MessageTypeWithVersion for FlushAllMessageV2
 var MessageTypeFlushAllV2 = MessageTypeWithVersion{
@@ -2605,13 +2714,15 @@ var MustAsBroadcastFlushAllMessageV2 = MustAsSpecializedBroadcastMessage[*FlushA
 var NewFlushAllMessageBuilderV2 = newMutableMessageBuilder[*FlushAllMessageHeader, *FlushAllMessageBody]
 
 // Type aliases for CreateSnapshotMessageV2
-type MutableCreateSnapshotMessageV2 = specializedMutableMessage[*CreateSnapshotMessageHeader, *CreateSnapshotMessageBody]
-type ImmutableCreateSnapshotMessageV2 = SpecializedImmutableMessage[*CreateSnapshotMessageHeader, *CreateSnapshotMessageBody]
-type OwnedImmutableCreateSnapshotMessageV2 = SpecializedOwnedImmutableMessage[*CreateSnapshotMessageHeader, *CreateSnapshotMessageBody]
-type RetainedImmutableCreateSnapshotMessageV2 = SpecializedRetainedImmutableMessage[*CreateSnapshotMessageHeader, *CreateSnapshotMessageBody]
-type BroadcastCreateSnapshotMessageV2 = SpecializedBroadcastMessage[*CreateSnapshotMessageHeader, *CreateSnapshotMessageBody]
-type BroadcastResultCreateSnapshotMessageV2 = BroadcastResult[*CreateSnapshotMessageHeader, *CreateSnapshotMessageBody]
-type AckResultCreateSnapshotMessageV2 = AckResult[*CreateSnapshotMessageHeader, *CreateSnapshotMessageBody]
+type (
+	MutableCreateSnapshotMessageV2           = specializedMutableMessage[*CreateSnapshotMessageHeader, *CreateSnapshotMessageBody]
+	ImmutableCreateSnapshotMessageV2         = SpecializedImmutableMessage[*CreateSnapshotMessageHeader, *CreateSnapshotMessageBody]
+	OwnedImmutableCreateSnapshotMessageV2    = SpecializedOwnedImmutableMessage[*CreateSnapshotMessageHeader, *CreateSnapshotMessageBody]
+	RetainedImmutableCreateSnapshotMessageV2 = SpecializedRetainedImmutableMessage[*CreateSnapshotMessageHeader, *CreateSnapshotMessageBody]
+	BroadcastCreateSnapshotMessageV2         = SpecializedBroadcastMessage[*CreateSnapshotMessageHeader, *CreateSnapshotMessageBody]
+	BroadcastResultCreateSnapshotMessageV2   = BroadcastResult[*CreateSnapshotMessageHeader, *CreateSnapshotMessageBody]
+	AckResultCreateSnapshotMessageV2         = AckResult[*CreateSnapshotMessageHeader, *CreateSnapshotMessageBody]
+)
 
 // MessageTypeWithVersion for CreateSnapshotMessageV2
 var MessageTypeCreateSnapshotV2 = MessageTypeWithVersion{
@@ -2653,13 +2764,15 @@ var MustAsBroadcastCreateSnapshotMessageV2 = MustAsSpecializedBroadcastMessage[*
 var NewCreateSnapshotMessageBuilderV2 = newMutableMessageBuilder[*CreateSnapshotMessageHeader, *CreateSnapshotMessageBody]
 
 // Type aliases for DropSnapshotMessageV2
-type MutableDropSnapshotMessageV2 = specializedMutableMessage[*DropSnapshotMessageHeader, *DropSnapshotMessageBody]
-type ImmutableDropSnapshotMessageV2 = SpecializedImmutableMessage[*DropSnapshotMessageHeader, *DropSnapshotMessageBody]
-type OwnedImmutableDropSnapshotMessageV2 = SpecializedOwnedImmutableMessage[*DropSnapshotMessageHeader, *DropSnapshotMessageBody]
-type RetainedImmutableDropSnapshotMessageV2 = SpecializedRetainedImmutableMessage[*DropSnapshotMessageHeader, *DropSnapshotMessageBody]
-type BroadcastDropSnapshotMessageV2 = SpecializedBroadcastMessage[*DropSnapshotMessageHeader, *DropSnapshotMessageBody]
-type BroadcastResultDropSnapshotMessageV2 = BroadcastResult[*DropSnapshotMessageHeader, *DropSnapshotMessageBody]
-type AckResultDropSnapshotMessageV2 = AckResult[*DropSnapshotMessageHeader, *DropSnapshotMessageBody]
+type (
+	MutableDropSnapshotMessageV2           = specializedMutableMessage[*DropSnapshotMessageHeader, *DropSnapshotMessageBody]
+	ImmutableDropSnapshotMessageV2         = SpecializedImmutableMessage[*DropSnapshotMessageHeader, *DropSnapshotMessageBody]
+	OwnedImmutableDropSnapshotMessageV2    = SpecializedOwnedImmutableMessage[*DropSnapshotMessageHeader, *DropSnapshotMessageBody]
+	RetainedImmutableDropSnapshotMessageV2 = SpecializedRetainedImmutableMessage[*DropSnapshotMessageHeader, *DropSnapshotMessageBody]
+	BroadcastDropSnapshotMessageV2         = SpecializedBroadcastMessage[*DropSnapshotMessageHeader, *DropSnapshotMessageBody]
+	BroadcastResultDropSnapshotMessageV2   = BroadcastResult[*DropSnapshotMessageHeader, *DropSnapshotMessageBody]
+	AckResultDropSnapshotMessageV2         = AckResult[*DropSnapshotMessageHeader, *DropSnapshotMessageBody]
+)
 
 // MessageTypeWithVersion for DropSnapshotMessageV2
 var MessageTypeDropSnapshotV2 = MessageTypeWithVersion{
@@ -2701,13 +2814,15 @@ var MustAsBroadcastDropSnapshotMessageV2 = MustAsSpecializedBroadcastMessage[*Dr
 var NewDropSnapshotMessageBuilderV2 = newMutableMessageBuilder[*DropSnapshotMessageHeader, *DropSnapshotMessageBody]
 
 // Type aliases for RestoreSnapshotMessageV2
-type MutableRestoreSnapshotMessageV2 = specializedMutableMessage[*RestoreSnapshotMessageHeader, *RestoreSnapshotMessageBody]
-type ImmutableRestoreSnapshotMessageV2 = SpecializedImmutableMessage[*RestoreSnapshotMessageHeader, *RestoreSnapshotMessageBody]
-type OwnedImmutableRestoreSnapshotMessageV2 = SpecializedOwnedImmutableMessage[*RestoreSnapshotMessageHeader, *RestoreSnapshotMessageBody]
-type RetainedImmutableRestoreSnapshotMessageV2 = SpecializedRetainedImmutableMessage[*RestoreSnapshotMessageHeader, *RestoreSnapshotMessageBody]
-type BroadcastRestoreSnapshotMessageV2 = SpecializedBroadcastMessage[*RestoreSnapshotMessageHeader, *RestoreSnapshotMessageBody]
-type BroadcastResultRestoreSnapshotMessageV2 = BroadcastResult[*RestoreSnapshotMessageHeader, *RestoreSnapshotMessageBody]
-type AckResultRestoreSnapshotMessageV2 = AckResult[*RestoreSnapshotMessageHeader, *RestoreSnapshotMessageBody]
+type (
+	MutableRestoreSnapshotMessageV2           = specializedMutableMessage[*RestoreSnapshotMessageHeader, *RestoreSnapshotMessageBody]
+	ImmutableRestoreSnapshotMessageV2         = SpecializedImmutableMessage[*RestoreSnapshotMessageHeader, *RestoreSnapshotMessageBody]
+	OwnedImmutableRestoreSnapshotMessageV2    = SpecializedOwnedImmutableMessage[*RestoreSnapshotMessageHeader, *RestoreSnapshotMessageBody]
+	RetainedImmutableRestoreSnapshotMessageV2 = SpecializedRetainedImmutableMessage[*RestoreSnapshotMessageHeader, *RestoreSnapshotMessageBody]
+	BroadcastRestoreSnapshotMessageV2         = SpecializedBroadcastMessage[*RestoreSnapshotMessageHeader, *RestoreSnapshotMessageBody]
+	BroadcastResultRestoreSnapshotMessageV2   = BroadcastResult[*RestoreSnapshotMessageHeader, *RestoreSnapshotMessageBody]
+	AckResultRestoreSnapshotMessageV2         = AckResult[*RestoreSnapshotMessageHeader, *RestoreSnapshotMessageBody]
+)
 
 // MessageTypeWithVersion for RestoreSnapshotMessageV2
 var MessageTypeRestoreSnapshotV2 = MessageTypeWithVersion{
@@ -2749,13 +2864,15 @@ var MustAsBroadcastRestoreSnapshotMessageV2 = MustAsSpecializedBroadcastMessage[
 var NewRestoreSnapshotMessageBuilderV2 = newMutableMessageBuilder[*RestoreSnapshotMessageHeader, *RestoreSnapshotMessageBody]
 
 // Type aliases for DropSnapshotsByCollectionMessageV2
-type MutableDropSnapshotsByCollectionMessageV2 = specializedMutableMessage[*DropSnapshotsByCollectionMessageHeader, *DropSnapshotsByCollectionMessageBody]
-type ImmutableDropSnapshotsByCollectionMessageV2 = SpecializedImmutableMessage[*DropSnapshotsByCollectionMessageHeader, *DropSnapshotsByCollectionMessageBody]
-type OwnedImmutableDropSnapshotsByCollectionMessageV2 = SpecializedOwnedImmutableMessage[*DropSnapshotsByCollectionMessageHeader, *DropSnapshotsByCollectionMessageBody]
-type RetainedImmutableDropSnapshotsByCollectionMessageV2 = SpecializedRetainedImmutableMessage[*DropSnapshotsByCollectionMessageHeader, *DropSnapshotsByCollectionMessageBody]
-type BroadcastDropSnapshotsByCollectionMessageV2 = SpecializedBroadcastMessage[*DropSnapshotsByCollectionMessageHeader, *DropSnapshotsByCollectionMessageBody]
-type BroadcastResultDropSnapshotsByCollectionMessageV2 = BroadcastResult[*DropSnapshotsByCollectionMessageHeader, *DropSnapshotsByCollectionMessageBody]
-type AckResultDropSnapshotsByCollectionMessageV2 = AckResult[*DropSnapshotsByCollectionMessageHeader, *DropSnapshotsByCollectionMessageBody]
+type (
+	MutableDropSnapshotsByCollectionMessageV2           = specializedMutableMessage[*DropSnapshotsByCollectionMessageHeader, *DropSnapshotsByCollectionMessageBody]
+	ImmutableDropSnapshotsByCollectionMessageV2         = SpecializedImmutableMessage[*DropSnapshotsByCollectionMessageHeader, *DropSnapshotsByCollectionMessageBody]
+	OwnedImmutableDropSnapshotsByCollectionMessageV2    = SpecializedOwnedImmutableMessage[*DropSnapshotsByCollectionMessageHeader, *DropSnapshotsByCollectionMessageBody]
+	RetainedImmutableDropSnapshotsByCollectionMessageV2 = SpecializedRetainedImmutableMessage[*DropSnapshotsByCollectionMessageHeader, *DropSnapshotsByCollectionMessageBody]
+	BroadcastDropSnapshotsByCollectionMessageV2         = SpecializedBroadcastMessage[*DropSnapshotsByCollectionMessageHeader, *DropSnapshotsByCollectionMessageBody]
+	BroadcastResultDropSnapshotsByCollectionMessageV2   = BroadcastResult[*DropSnapshotsByCollectionMessageHeader, *DropSnapshotsByCollectionMessageBody]
+	AckResultDropSnapshotsByCollectionMessageV2         = AckResult[*DropSnapshotsByCollectionMessageHeader, *DropSnapshotsByCollectionMessageBody]
+)
 
 // MessageTypeWithVersion for DropSnapshotsByCollectionMessageV2
 var MessageTypeDropSnapshotsByCollectionV2 = MessageTypeWithVersion{
@@ -2797,13 +2914,15 @@ var MustAsBroadcastDropSnapshotsByCollectionMessageV2 = MustAsSpecializedBroadca
 var NewDropSnapshotsByCollectionMessageBuilderV2 = newMutableMessageBuilder[*DropSnapshotsByCollectionMessageHeader, *DropSnapshotsByCollectionMessageBody]
 
 // Type aliases for AlterWALMessageV2
-type MutableAlterWALMessageV2 = specializedMutableMessage[*AlterWALMessageHeader, *AlterWALMessageBody]
-type ImmutableAlterWALMessageV2 = SpecializedImmutableMessage[*AlterWALMessageHeader, *AlterWALMessageBody]
-type OwnedImmutableAlterWALMessageV2 = SpecializedOwnedImmutableMessage[*AlterWALMessageHeader, *AlterWALMessageBody]
-type RetainedImmutableAlterWALMessageV2 = SpecializedRetainedImmutableMessage[*AlterWALMessageHeader, *AlterWALMessageBody]
-type BroadcastAlterWALMessageV2 = SpecializedBroadcastMessage[*AlterWALMessageHeader, *AlterWALMessageBody]
-type BroadcastResultAlterWALMessageV2 = BroadcastResult[*AlterWALMessageHeader, *AlterWALMessageBody]
-type AckResultAlterWALMessageV2 = AckResult[*AlterWALMessageHeader, *AlterWALMessageBody]
+type (
+	MutableAlterWALMessageV2           = specializedMutableMessage[*AlterWALMessageHeader, *AlterWALMessageBody]
+	ImmutableAlterWALMessageV2         = SpecializedImmutableMessage[*AlterWALMessageHeader, *AlterWALMessageBody]
+	OwnedImmutableAlterWALMessageV2    = SpecializedOwnedImmutableMessage[*AlterWALMessageHeader, *AlterWALMessageBody]
+	RetainedImmutableAlterWALMessageV2 = SpecializedRetainedImmutableMessage[*AlterWALMessageHeader, *AlterWALMessageBody]
+	BroadcastAlterWALMessageV2         = SpecializedBroadcastMessage[*AlterWALMessageHeader, *AlterWALMessageBody]
+	BroadcastResultAlterWALMessageV2   = BroadcastResult[*AlterWALMessageHeader, *AlterWALMessageBody]
+	AckResultAlterWALMessageV2         = AckResult[*AlterWALMessageHeader, *AlterWALMessageBody]
+)
 
 // MessageTypeWithVersion for AlterWALMessageV2
 var MessageTypeAlterWALV2 = MessageTypeWithVersion{
@@ -2845,13 +2964,15 @@ var MustAsBroadcastAlterWALMessageV2 = MustAsSpecializedBroadcastMessage[*AlterW
 var NewAlterWALMessageBuilderV2 = newMutableMessageBuilder[*AlterWALMessageHeader, *AlterWALMessageBody]
 
 // Type aliases for RecoveryBarrierMessageV2
-type MutableRecoveryBarrierMessageV2 = specializedMutableMessage[*RecoveryBarrierMessageHeader, *RecoveryBarrierMessageBody]
-type ImmutableRecoveryBarrierMessageV2 = SpecializedImmutableMessage[*RecoveryBarrierMessageHeader, *RecoveryBarrierMessageBody]
-type OwnedImmutableRecoveryBarrierMessageV2 = SpecializedOwnedImmutableMessage[*RecoveryBarrierMessageHeader, *RecoveryBarrierMessageBody]
-type RetainedImmutableRecoveryBarrierMessageV2 = SpecializedRetainedImmutableMessage[*RecoveryBarrierMessageHeader, *RecoveryBarrierMessageBody]
-type BroadcastRecoveryBarrierMessageV2 = SpecializedBroadcastMessage[*RecoveryBarrierMessageHeader, *RecoveryBarrierMessageBody]
-type BroadcastResultRecoveryBarrierMessageV2 = BroadcastResult[*RecoveryBarrierMessageHeader, *RecoveryBarrierMessageBody]
-type AckResultRecoveryBarrierMessageV2 = AckResult[*RecoveryBarrierMessageHeader, *RecoveryBarrierMessageBody]
+type (
+	MutableRecoveryBarrierMessageV2           = specializedMutableMessage[*RecoveryBarrierMessageHeader, *RecoveryBarrierMessageBody]
+	ImmutableRecoveryBarrierMessageV2         = SpecializedImmutableMessage[*RecoveryBarrierMessageHeader, *RecoveryBarrierMessageBody]
+	OwnedImmutableRecoveryBarrierMessageV2    = SpecializedOwnedImmutableMessage[*RecoveryBarrierMessageHeader, *RecoveryBarrierMessageBody]
+	RetainedImmutableRecoveryBarrierMessageV2 = SpecializedRetainedImmutableMessage[*RecoveryBarrierMessageHeader, *RecoveryBarrierMessageBody]
+	BroadcastRecoveryBarrierMessageV2         = SpecializedBroadcastMessage[*RecoveryBarrierMessageHeader, *RecoveryBarrierMessageBody]
+	BroadcastResultRecoveryBarrierMessageV2   = BroadcastResult[*RecoveryBarrierMessageHeader, *RecoveryBarrierMessageBody]
+	AckResultRecoveryBarrierMessageV2         = AckResult[*RecoveryBarrierMessageHeader, *RecoveryBarrierMessageBody]
+)
 
 // MessageTypeWithVersion for RecoveryBarrierMessageV2
 var MessageTypeRecoveryBarrierV2 = MessageTypeWithVersion{
@@ -2893,13 +3014,15 @@ var MustAsBroadcastRecoveryBarrierMessageV2 = MustAsSpecializedBroadcastMessage[
 var NewRecoveryBarrierMessageBuilderV2 = newMutableMessageBuilder[*RecoveryBarrierMessageHeader, *RecoveryBarrierMessageBody]
 
 // Type aliases for MVCCBarrierMessageV2
-type MutableMVCCBarrierMessageV2 = specializedMutableMessage[*MVCCBarrierMessageHeader, *MVCCBarrierMessageBody]
-type ImmutableMVCCBarrierMessageV2 = SpecializedImmutableMessage[*MVCCBarrierMessageHeader, *MVCCBarrierMessageBody]
-type OwnedImmutableMVCCBarrierMessageV2 = SpecializedOwnedImmutableMessage[*MVCCBarrierMessageHeader, *MVCCBarrierMessageBody]
-type RetainedImmutableMVCCBarrierMessageV2 = SpecializedRetainedImmutableMessage[*MVCCBarrierMessageHeader, *MVCCBarrierMessageBody]
-type BroadcastMVCCBarrierMessageV2 = SpecializedBroadcastMessage[*MVCCBarrierMessageHeader, *MVCCBarrierMessageBody]
-type BroadcastResultMVCCBarrierMessageV2 = BroadcastResult[*MVCCBarrierMessageHeader, *MVCCBarrierMessageBody]
-type AckResultMVCCBarrierMessageV2 = AckResult[*MVCCBarrierMessageHeader, *MVCCBarrierMessageBody]
+type (
+	MutableMVCCBarrierMessageV2           = specializedMutableMessage[*MVCCBarrierMessageHeader, *MVCCBarrierMessageBody]
+	ImmutableMVCCBarrierMessageV2         = SpecializedImmutableMessage[*MVCCBarrierMessageHeader, *MVCCBarrierMessageBody]
+	OwnedImmutableMVCCBarrierMessageV2    = SpecializedOwnedImmutableMessage[*MVCCBarrierMessageHeader, *MVCCBarrierMessageBody]
+	RetainedImmutableMVCCBarrierMessageV2 = SpecializedRetainedImmutableMessage[*MVCCBarrierMessageHeader, *MVCCBarrierMessageBody]
+	BroadcastMVCCBarrierMessageV2         = SpecializedBroadcastMessage[*MVCCBarrierMessageHeader, *MVCCBarrierMessageBody]
+	BroadcastResultMVCCBarrierMessageV2   = BroadcastResult[*MVCCBarrierMessageHeader, *MVCCBarrierMessageBody]
+	AckResultMVCCBarrierMessageV2         = AckResult[*MVCCBarrierMessageHeader, *MVCCBarrierMessageBody]
+)
 
 // MessageTypeWithVersion for MVCCBarrierMessageV2
 var MessageTypeMVCCBarrierV2 = MessageTypeWithVersion{
@@ -2941,13 +3064,15 @@ var MustAsBroadcastMVCCBarrierMessageV2 = MustAsSpecializedBroadcastMessage[*MVC
 var NewMVCCBarrierMessageBuilderV2 = newMutableMessageBuilder[*MVCCBarrierMessageHeader, *MVCCBarrierMessageBody]
 
 // Type aliases for BatchUpdateManifestMessageV2
-type MutableBatchUpdateManifestMessageV2 = specializedMutableMessage[*BatchUpdateManifestMessageHeader, *BatchUpdateManifestMessageBody]
-type ImmutableBatchUpdateManifestMessageV2 = SpecializedImmutableMessage[*BatchUpdateManifestMessageHeader, *BatchUpdateManifestMessageBody]
-type OwnedImmutableBatchUpdateManifestMessageV2 = SpecializedOwnedImmutableMessage[*BatchUpdateManifestMessageHeader, *BatchUpdateManifestMessageBody]
-type RetainedImmutableBatchUpdateManifestMessageV2 = SpecializedRetainedImmutableMessage[*BatchUpdateManifestMessageHeader, *BatchUpdateManifestMessageBody]
-type BroadcastBatchUpdateManifestMessageV2 = SpecializedBroadcastMessage[*BatchUpdateManifestMessageHeader, *BatchUpdateManifestMessageBody]
-type BroadcastResultBatchUpdateManifestMessageV2 = BroadcastResult[*BatchUpdateManifestMessageHeader, *BatchUpdateManifestMessageBody]
-type AckResultBatchUpdateManifestMessageV2 = AckResult[*BatchUpdateManifestMessageHeader, *BatchUpdateManifestMessageBody]
+type (
+	MutableBatchUpdateManifestMessageV2           = specializedMutableMessage[*BatchUpdateManifestMessageHeader, *BatchUpdateManifestMessageBody]
+	ImmutableBatchUpdateManifestMessageV2         = SpecializedImmutableMessage[*BatchUpdateManifestMessageHeader, *BatchUpdateManifestMessageBody]
+	OwnedImmutableBatchUpdateManifestMessageV2    = SpecializedOwnedImmutableMessage[*BatchUpdateManifestMessageHeader, *BatchUpdateManifestMessageBody]
+	RetainedImmutableBatchUpdateManifestMessageV2 = SpecializedRetainedImmutableMessage[*BatchUpdateManifestMessageHeader, *BatchUpdateManifestMessageBody]
+	BroadcastBatchUpdateManifestMessageV2         = SpecializedBroadcastMessage[*BatchUpdateManifestMessageHeader, *BatchUpdateManifestMessageBody]
+	BroadcastResultBatchUpdateManifestMessageV2   = BroadcastResult[*BatchUpdateManifestMessageHeader, *BatchUpdateManifestMessageBody]
+	AckResultBatchUpdateManifestMessageV2         = AckResult[*BatchUpdateManifestMessageHeader, *BatchUpdateManifestMessageBody]
+)
 
 // MessageTypeWithVersion for BatchUpdateManifestMessageV2
 var MessageTypeBatchUpdateManifestV2 = MessageTypeWithVersion{
@@ -2989,13 +3114,15 @@ var MustAsBroadcastBatchUpdateManifestMessageV2 = MustAsSpecializedBroadcastMess
 var NewBatchUpdateManifestMessageBuilderV2 = newMutableMessageBuilder[*BatchUpdateManifestMessageHeader, *BatchUpdateManifestMessageBody]
 
 // Type aliases for RefreshExternalCollectionMessageV2
-type MutableRefreshExternalCollectionMessageV2 = specializedMutableMessage[*RefreshExternalCollectionMessageHeader, *RefreshExternalCollectionMessageBody]
-type ImmutableRefreshExternalCollectionMessageV2 = SpecializedImmutableMessage[*RefreshExternalCollectionMessageHeader, *RefreshExternalCollectionMessageBody]
-type OwnedImmutableRefreshExternalCollectionMessageV2 = SpecializedOwnedImmutableMessage[*RefreshExternalCollectionMessageHeader, *RefreshExternalCollectionMessageBody]
-type RetainedImmutableRefreshExternalCollectionMessageV2 = SpecializedRetainedImmutableMessage[*RefreshExternalCollectionMessageHeader, *RefreshExternalCollectionMessageBody]
-type BroadcastRefreshExternalCollectionMessageV2 = SpecializedBroadcastMessage[*RefreshExternalCollectionMessageHeader, *RefreshExternalCollectionMessageBody]
-type BroadcastResultRefreshExternalCollectionMessageV2 = BroadcastResult[*RefreshExternalCollectionMessageHeader, *RefreshExternalCollectionMessageBody]
-type AckResultRefreshExternalCollectionMessageV2 = AckResult[*RefreshExternalCollectionMessageHeader, *RefreshExternalCollectionMessageBody]
+type (
+	MutableRefreshExternalCollectionMessageV2           = specializedMutableMessage[*RefreshExternalCollectionMessageHeader, *RefreshExternalCollectionMessageBody]
+	ImmutableRefreshExternalCollectionMessageV2         = SpecializedImmutableMessage[*RefreshExternalCollectionMessageHeader, *RefreshExternalCollectionMessageBody]
+	OwnedImmutableRefreshExternalCollectionMessageV2    = SpecializedOwnedImmutableMessage[*RefreshExternalCollectionMessageHeader, *RefreshExternalCollectionMessageBody]
+	RetainedImmutableRefreshExternalCollectionMessageV2 = SpecializedRetainedImmutableMessage[*RefreshExternalCollectionMessageHeader, *RefreshExternalCollectionMessageBody]
+	BroadcastRefreshExternalCollectionMessageV2         = SpecializedBroadcastMessage[*RefreshExternalCollectionMessageHeader, *RefreshExternalCollectionMessageBody]
+	BroadcastResultRefreshExternalCollectionMessageV2   = BroadcastResult[*RefreshExternalCollectionMessageHeader, *RefreshExternalCollectionMessageBody]
+	AckResultRefreshExternalCollectionMessageV2         = AckResult[*RefreshExternalCollectionMessageHeader, *RefreshExternalCollectionMessageBody]
+)
 
 // MessageTypeWithVersion for RefreshExternalCollectionMessageV2
 var MessageTypeRefreshExternalCollectionV2 = MessageTypeWithVersion{
@@ -3037,13 +3164,15 @@ var MustAsBroadcastRefreshExternalCollectionMessageV2 = MustAsSpecializedBroadca
 var NewRefreshExternalCollectionMessageBuilderV2 = newMutableMessageBuilder[*RefreshExternalCollectionMessageHeader, *RefreshExternalCollectionMessageBody]
 
 // Type aliases for AlterRLSMetadataMessageV2
-type MutableAlterRLSMetadataMessageV2 = specializedMutableMessage[*AlterRLSMetadataMessageHeader, *AlterRLSMetadataMessageBody]
-type ImmutableAlterRLSMetadataMessageV2 = SpecializedImmutableMessage[*AlterRLSMetadataMessageHeader, *AlterRLSMetadataMessageBody]
-type OwnedImmutableAlterRLSMetadataMessageV2 = SpecializedOwnedImmutableMessage[*AlterRLSMetadataMessageHeader, *AlterRLSMetadataMessageBody]
-type RetainedImmutableAlterRLSMetadataMessageV2 = SpecializedRetainedImmutableMessage[*AlterRLSMetadataMessageHeader, *AlterRLSMetadataMessageBody]
-type BroadcastAlterRLSMetadataMessageV2 = SpecializedBroadcastMessage[*AlterRLSMetadataMessageHeader, *AlterRLSMetadataMessageBody]
-type BroadcastResultAlterRLSMetadataMessageV2 = BroadcastResult[*AlterRLSMetadataMessageHeader, *AlterRLSMetadataMessageBody]
-type AckResultAlterRLSMetadataMessageV2 = AckResult[*AlterRLSMetadataMessageHeader, *AlterRLSMetadataMessageBody]
+type (
+	MutableAlterRLSMetadataMessageV2           = specializedMutableMessage[*AlterRLSMetadataMessageHeader, *AlterRLSMetadataMessageBody]
+	ImmutableAlterRLSMetadataMessageV2         = SpecializedImmutableMessage[*AlterRLSMetadataMessageHeader, *AlterRLSMetadataMessageBody]
+	OwnedImmutableAlterRLSMetadataMessageV2    = SpecializedOwnedImmutableMessage[*AlterRLSMetadataMessageHeader, *AlterRLSMetadataMessageBody]
+	RetainedImmutableAlterRLSMetadataMessageV2 = SpecializedRetainedImmutableMessage[*AlterRLSMetadataMessageHeader, *AlterRLSMetadataMessageBody]
+	BroadcastAlterRLSMetadataMessageV2         = SpecializedBroadcastMessage[*AlterRLSMetadataMessageHeader, *AlterRLSMetadataMessageBody]
+	BroadcastResultAlterRLSMetadataMessageV2   = BroadcastResult[*AlterRLSMetadataMessageHeader, *AlterRLSMetadataMessageBody]
+	AckResultAlterRLSMetadataMessageV2         = AckResult[*AlterRLSMetadataMessageHeader, *AlterRLSMetadataMessageBody]
+)
 
 // MessageTypeWithVersion for AlterRLSMetadataMessageV2
 var MessageTypeAlterRLSMetadataV2 = MessageTypeWithVersion{
@@ -3085,13 +3214,15 @@ var MustAsBroadcastAlterRLSMetadataMessageV2 = MustAsSpecializedBroadcastMessage
 var NewAlterRLSMetadataMessageBuilderV2 = newMutableMessageBuilder[*AlterRLSMetadataMessageHeader, *AlterRLSMetadataMessageBody]
 
 // Type aliases for DropRLSMetadataMessageV2
-type MutableDropRLSMetadataMessageV2 = specializedMutableMessage[*DropRLSMetadataMessageHeader, *DropRLSMetadataMessageBody]
-type ImmutableDropRLSMetadataMessageV2 = SpecializedImmutableMessage[*DropRLSMetadataMessageHeader, *DropRLSMetadataMessageBody]
-type OwnedImmutableDropRLSMetadataMessageV2 = SpecializedOwnedImmutableMessage[*DropRLSMetadataMessageHeader, *DropRLSMetadataMessageBody]
-type RetainedImmutableDropRLSMetadataMessageV2 = SpecializedRetainedImmutableMessage[*DropRLSMetadataMessageHeader, *DropRLSMetadataMessageBody]
-type BroadcastDropRLSMetadataMessageV2 = SpecializedBroadcastMessage[*DropRLSMetadataMessageHeader, *DropRLSMetadataMessageBody]
-type BroadcastResultDropRLSMetadataMessageV2 = BroadcastResult[*DropRLSMetadataMessageHeader, *DropRLSMetadataMessageBody]
-type AckResultDropRLSMetadataMessageV2 = AckResult[*DropRLSMetadataMessageHeader, *DropRLSMetadataMessageBody]
+type (
+	MutableDropRLSMetadataMessageV2           = specializedMutableMessage[*DropRLSMetadataMessageHeader, *DropRLSMetadataMessageBody]
+	ImmutableDropRLSMetadataMessageV2         = SpecializedImmutableMessage[*DropRLSMetadataMessageHeader, *DropRLSMetadataMessageBody]
+	OwnedImmutableDropRLSMetadataMessageV2    = SpecializedOwnedImmutableMessage[*DropRLSMetadataMessageHeader, *DropRLSMetadataMessageBody]
+	RetainedImmutableDropRLSMetadataMessageV2 = SpecializedRetainedImmutableMessage[*DropRLSMetadataMessageHeader, *DropRLSMetadataMessageBody]
+	BroadcastDropRLSMetadataMessageV2         = SpecializedBroadcastMessage[*DropRLSMetadataMessageHeader, *DropRLSMetadataMessageBody]
+	BroadcastResultDropRLSMetadataMessageV2   = BroadcastResult[*DropRLSMetadataMessageHeader, *DropRLSMetadataMessageBody]
+	AckResultDropRLSMetadataMessageV2         = AckResult[*DropRLSMetadataMessageHeader, *DropRLSMetadataMessageBody]
+)
 
 // MessageTypeWithVersion for DropRLSMetadataMessageV2
 var MessageTypeDropRLSMetadataV2 = MessageTypeWithVersion{
@@ -3132,153 +3263,158 @@ var MustAsBroadcastDropRLSMetadataMessageV2 = MustAsSpecializedBroadcastMessage[
 // NewDropRLSMetadataMessageBuilderV2 creates a new message builder for DropRLSMetadataMessageV2
 var NewDropRLSMetadataMessageBuilderV2 = newMutableMessageBuilder[*DropRLSMetadataMessageHeader, *DropRLSMetadataMessageBody]
 
-// Type aliases for PrepareSplitMessageV2
-type MutablePrepareSplitMessageV2 = specializedMutableMessage[*PrepareSplitMessageHeader, *PrepareSplitMessageBody]
-type ImmutablePrepareSplitMessageV2 = SpecializedImmutableMessage[*PrepareSplitMessageHeader, *PrepareSplitMessageBody]
-type OwnedImmutablePrepareSplitMessageV2 = SpecializedOwnedImmutableMessage[*PrepareSplitMessageHeader, *PrepareSplitMessageBody]
-type RetainedImmutablePrepareSplitMessageV2 = SpecializedRetainedImmutableMessage[*PrepareSplitMessageHeader, *PrepareSplitMessageBody]
-type BroadcastPrepareSplitMessageV2 = SpecializedBroadcastMessage[*PrepareSplitMessageHeader, *PrepareSplitMessageBody]
-type BroadcastResultPrepareSplitMessageV2 = BroadcastResult[*PrepareSplitMessageHeader, *PrepareSplitMessageBody]
-type AckResultPrepareSplitMessageV2 = AckResult[*PrepareSplitMessageHeader, *PrepareSplitMessageBody]
+// Type aliases for PrepareShardSplitMessageV2
+type (
+	MutablePrepareShardSplitMessageV2           = specializedMutableMessage[*PrepareShardSplitMessageHeader, *PrepareShardSplitMessageBody]
+	ImmutablePrepareShardSplitMessageV2         = SpecializedImmutableMessage[*PrepareShardSplitMessageHeader, *PrepareShardSplitMessageBody]
+	OwnedImmutablePrepareShardSplitMessageV2    = SpecializedOwnedImmutableMessage[*PrepareShardSplitMessageHeader, *PrepareShardSplitMessageBody]
+	RetainedImmutablePrepareShardSplitMessageV2 = SpecializedRetainedImmutableMessage[*PrepareShardSplitMessageHeader, *PrepareShardSplitMessageBody]
+	BroadcastPrepareShardSplitMessageV2         = SpecializedBroadcastMessage[*PrepareShardSplitMessageHeader, *PrepareShardSplitMessageBody]
+	BroadcastResultPrepareShardSplitMessageV2   = BroadcastResult[*PrepareShardSplitMessageHeader, *PrepareShardSplitMessageBody]
+	AckResultPrepareShardSplitMessageV2         = AckResult[*PrepareShardSplitMessageHeader, *PrepareShardSplitMessageBody]
+)
 
-// MessageTypeWithVersion for PrepareSplitMessageV2
-var MessageTypePrepareSplitV2 = MessageTypeWithVersion{
-	MessageType: MessageTypePrepareSplit,
+// MessageTypeWithVersion for PrepareShardSplitMessageV2
+var MessageTypePrepareShardSplitV2 = MessageTypeWithVersion{
+	MessageType: MessageTypePrepareShardSplit,
 	Version:     VersionV2,
 }
 
-// MessageSpecializedType for PrepareSplitMessageV2
-var SpecializedTypePrepareSplitV2 = MessageSpecializedType{
-	BodyType:   reflect.TypeOf((*PrepareSplitMessageBody)(nil)),
-	HeaderType: reflect.TypeOf((*PrepareSplitMessageHeader)(nil)),
+// MessageSpecializedType for PrepareShardSplitMessageV2
+var SpecializedTypePrepareShardSplitV2 = MessageSpecializedType{
+	BodyType:   reflect.TypeOf((*PrepareShardSplitMessageBody)(nil)),
+	HeaderType: reflect.TypeOf((*PrepareShardSplitMessageHeader)(nil)),
 }
 
-// AsMutablePrepareSplitMessageV2 converts a BasicMessage to MutablePrepareSplitMessageV2
-var AsMutablePrepareSplitMessageV2 = asSpecializedMutableMessage[*PrepareSplitMessageHeader, *PrepareSplitMessageBody]
+// AsMutablePrepareShardSplitMessageV2 converts a BasicMessage to MutablePrepareShardSplitMessageV2
+var AsMutablePrepareShardSplitMessageV2 = asSpecializedMutableMessage[*PrepareShardSplitMessageHeader, *PrepareShardSplitMessageBody]
 
-// MustAsMutablePrepareSplitMessageV2 converts a BasicMessage to MutablePrepareSplitMessageV2, panics on error
-var MustAsMutablePrepareSplitMessageV2 = mustAsSpecializedMutableMessage[*PrepareSplitMessageHeader, *PrepareSplitMessageBody]
+// MustAsMutablePrepareShardSplitMessageV2 converts a BasicMessage to MutablePrepareShardSplitMessageV2, panics on error
+var MustAsMutablePrepareShardSplitMessageV2 = mustAsSpecializedMutableMessage[*PrepareShardSplitMessageHeader, *PrepareShardSplitMessageBody]
 
-// AsImmutablePrepareSplitMessageV2 converts an ImmutableMessage to ImmutablePrepareSplitMessageV2
-var AsImmutablePrepareSplitMessageV2 = asSpecializedImmutableMessage[*PrepareSplitMessageHeader, *PrepareSplitMessageBody]
+// AsImmutablePrepareShardSplitMessageV2 converts an ImmutableMessage to ImmutablePrepareShardSplitMessageV2
+var AsImmutablePrepareShardSplitMessageV2 = asSpecializedImmutableMessage[*PrepareShardSplitMessageHeader, *PrepareShardSplitMessageBody]
 
-// MustAsImmutablePrepareSplitMessageV2 converts an ImmutableMessage to ImmutablePrepareSplitMessageV2, panics on error
-var MustAsImmutablePrepareSplitMessageV2 = MustAsSpecializedImmutableMessage[*PrepareSplitMessageHeader, *PrepareSplitMessageBody]
+// MustAsImmutablePrepareShardSplitMessageV2 converts an ImmutableMessage to ImmutablePrepareShardSplitMessageV2, panics on error
+var MustAsImmutablePrepareShardSplitMessageV2 = MustAsSpecializedImmutableMessage[*PrepareShardSplitMessageHeader, *PrepareShardSplitMessageBody]
 
-// MustAsOwnedImmutablePrepareSplitMessageV2 converts an OwnedImmutableMessage to OwnedImmutablePrepareSplitMessageV2, panics on error
-var MustAsOwnedImmutablePrepareSplitMessageV2 = MustAsSpecializedOwnedImmutableMessage[*PrepareSplitMessageHeader, *PrepareSplitMessageBody]
+// MustAsOwnedImmutablePrepareShardSplitMessageV2 converts an OwnedImmutableMessage to OwnedImmutablePrepareShardSplitMessageV2, panics on error
+var MustAsOwnedImmutablePrepareShardSplitMessageV2 = MustAsSpecializedOwnedImmutableMessage[*PrepareShardSplitMessageHeader, *PrepareShardSplitMessageBody]
 
-// MustAsRetainedImmutablePrepareSplitMessageV2 converts a RetainedImmutableMessage to RetainedImmutablePrepareSplitMessageV2, panics on error
-var MustAsRetainedImmutablePrepareSplitMessageV2 = MustAsSpecializedRetainedImmutableMessage[*PrepareSplitMessageHeader, *PrepareSplitMessageBody]
+// MustAsRetainedImmutablePrepareShardSplitMessageV2 converts a RetainedImmutableMessage to RetainedImmutablePrepareShardSplitMessageV2, panics on error
+var MustAsRetainedImmutablePrepareShardSplitMessageV2 = MustAsSpecializedRetainedImmutableMessage[*PrepareShardSplitMessageHeader, *PrepareShardSplitMessageBody]
 
-// AsBroadcastPrepareSplitMessageV2 converts a BasicMessage to BroadcastPrepareSplitMessageV2
-var AsBroadcastPrepareSplitMessageV2 = asSpecializedBroadcastMessage[*PrepareSplitMessageHeader, *PrepareSplitMessageBody]
+// AsBroadcastPrepareShardSplitMessageV2 converts a BasicMessage to BroadcastPrepareShardSplitMessageV2
+var AsBroadcastPrepareShardSplitMessageV2 = asSpecializedBroadcastMessage[*PrepareShardSplitMessageHeader, *PrepareShardSplitMessageBody]
 
-// MustAsBroadcastPrepareSplitMessageV2 converts a BasicMessage to BroadcastPrepareSplitMessageV2, panics on error
-var MustAsBroadcastPrepareSplitMessageV2 = MustAsSpecializedBroadcastMessage[*PrepareSplitMessageHeader, *PrepareSplitMessageBody]
+// MustAsBroadcastPrepareShardSplitMessageV2 converts a BasicMessage to BroadcastPrepareShardSplitMessageV2, panics on error
+var MustAsBroadcastPrepareShardSplitMessageV2 = MustAsSpecializedBroadcastMessage[*PrepareShardSplitMessageHeader, *PrepareShardSplitMessageBody]
 
-// NewPrepareSplitMessageBuilderV2 creates a new message builder for PrepareSplitMessageV2
-var NewPrepareSplitMessageBuilderV2 = newMutableMessageBuilder[*PrepareSplitMessageHeader, *PrepareSplitMessageBody]
+// NewPrepareShardSplitMessageBuilderV2 creates a new message builder for PrepareShardSplitMessageV2
+var NewPrepareShardSplitMessageBuilderV2 = newMutableMessageBuilder[*PrepareShardSplitMessageHeader, *PrepareShardSplitMessageBody]
 
-// Type aliases for ActivateSplitMessageV2
-type MutableActivateSplitMessageV2 = specializedMutableMessage[*ActivateSplitMessageHeader, *ActivateSplitMessageBody]
-type ImmutableActivateSplitMessageV2 = SpecializedImmutableMessage[*ActivateSplitMessageHeader, *ActivateSplitMessageBody]
-type OwnedImmutableActivateSplitMessageV2 = SpecializedOwnedImmutableMessage[*ActivateSplitMessageHeader, *ActivateSplitMessageBody]
-type RetainedImmutableActivateSplitMessageV2 = SpecializedRetainedImmutableMessage[*ActivateSplitMessageHeader, *ActivateSplitMessageBody]
-type BroadcastActivateSplitMessageV2 = SpecializedBroadcastMessage[*ActivateSplitMessageHeader, *ActivateSplitMessageBody]
-type BroadcastResultActivateSplitMessageV2 = BroadcastResult[*ActivateSplitMessageHeader, *ActivateSplitMessageBody]
-type AckResultActivateSplitMessageV2 = AckResult[*ActivateSplitMessageHeader, *ActivateSplitMessageBody]
+// Type aliases for SwitchShardSplitMessageV2
+type (
+	MutableSwitchShardSplitMessageV2           = specializedMutableMessage[*SwitchShardSplitMessageHeader, *SwitchShardSplitMessageBody]
+	ImmutableSwitchShardSplitMessageV2         = SpecializedImmutableMessage[*SwitchShardSplitMessageHeader, *SwitchShardSplitMessageBody]
+	OwnedImmutableSwitchShardSplitMessageV2    = SpecializedOwnedImmutableMessage[*SwitchShardSplitMessageHeader, *SwitchShardSplitMessageBody]
+	RetainedImmutableSwitchShardSplitMessageV2 = SpecializedRetainedImmutableMessage[*SwitchShardSplitMessageHeader, *SwitchShardSplitMessageBody]
+	BroadcastSwitchShardSplitMessageV2         = SpecializedBroadcastMessage[*SwitchShardSplitMessageHeader, *SwitchShardSplitMessageBody]
+	BroadcastResultSwitchShardSplitMessageV2   = BroadcastResult[*SwitchShardSplitMessageHeader, *SwitchShardSplitMessageBody]
+	AckResultSwitchShardSplitMessageV2         = AckResult[*SwitchShardSplitMessageHeader, *SwitchShardSplitMessageBody]
+)
 
-// MessageTypeWithVersion for ActivateSplitMessageV2
-var MessageTypeActivateSplitV2 = MessageTypeWithVersion{
-	MessageType: MessageTypeActivateSplit,
+// MessageTypeWithVersion for SwitchShardSplitMessageV2
+var MessageTypeSwitchShardSplitV2 = MessageTypeWithVersion{
+	MessageType: MessageTypeSwitchShardSplit,
 	Version:     VersionV2,
 }
 
-// MessageSpecializedType for ActivateSplitMessageV2
-var SpecializedTypeActivateSplitV2 = MessageSpecializedType{
-	BodyType:   reflect.TypeOf((*ActivateSplitMessageBody)(nil)),
-	HeaderType: reflect.TypeOf((*ActivateSplitMessageHeader)(nil)),
+// MessageSpecializedType for SwitchShardSplitMessageV2
+var SpecializedTypeSwitchShardSplitV2 = MessageSpecializedType{
+	BodyType:   reflect.TypeOf((*SwitchShardSplitMessageBody)(nil)),
+	HeaderType: reflect.TypeOf((*SwitchShardSplitMessageHeader)(nil)),
 }
 
-// AsMutableActivateSplitMessageV2 converts a BasicMessage to MutableActivateSplitMessageV2
-var AsMutableActivateSplitMessageV2 = asSpecializedMutableMessage[*ActivateSplitMessageHeader, *ActivateSplitMessageBody]
+// AsMutableSwitchShardSplitMessageV2 converts a BasicMessage to MutableSwitchShardSplitMessageV2
+var AsMutableSwitchShardSplitMessageV2 = asSpecializedMutableMessage[*SwitchShardSplitMessageHeader, *SwitchShardSplitMessageBody]
 
-// MustAsMutableActivateSplitMessageV2 converts a BasicMessage to MutableActivateSplitMessageV2, panics on error
-var MustAsMutableActivateSplitMessageV2 = mustAsSpecializedMutableMessage[*ActivateSplitMessageHeader, *ActivateSplitMessageBody]
+// MustAsMutableSwitchShardSplitMessageV2 converts a BasicMessage to MutableSwitchShardSplitMessageV2, panics on error
+var MustAsMutableSwitchShardSplitMessageV2 = mustAsSpecializedMutableMessage[*SwitchShardSplitMessageHeader, *SwitchShardSplitMessageBody]
 
-// AsImmutableActivateSplitMessageV2 converts an ImmutableMessage to ImmutableActivateSplitMessageV2
-var AsImmutableActivateSplitMessageV2 = asSpecializedImmutableMessage[*ActivateSplitMessageHeader, *ActivateSplitMessageBody]
+// AsImmutableSwitchShardSplitMessageV2 converts an ImmutableMessage to ImmutableSwitchShardSplitMessageV2
+var AsImmutableSwitchShardSplitMessageV2 = asSpecializedImmutableMessage[*SwitchShardSplitMessageHeader, *SwitchShardSplitMessageBody]
 
-// MustAsImmutableActivateSplitMessageV2 converts an ImmutableMessage to ImmutableActivateSplitMessageV2, panics on error
-var MustAsImmutableActivateSplitMessageV2 = MustAsSpecializedImmutableMessage[*ActivateSplitMessageHeader, *ActivateSplitMessageBody]
+// MustAsImmutableSwitchShardSplitMessageV2 converts an ImmutableMessage to ImmutableSwitchShardSplitMessageV2, panics on error
+var MustAsImmutableSwitchShardSplitMessageV2 = MustAsSpecializedImmutableMessage[*SwitchShardSplitMessageHeader, *SwitchShardSplitMessageBody]
 
-// MustAsOwnedImmutableActivateSplitMessageV2 converts an OwnedImmutableMessage to OwnedImmutableActivateSplitMessageV2, panics on error
-var MustAsOwnedImmutableActivateSplitMessageV2 = MustAsSpecializedOwnedImmutableMessage[*ActivateSplitMessageHeader, *ActivateSplitMessageBody]
+// MustAsOwnedImmutableSwitchShardSplitMessageV2 converts an OwnedImmutableMessage to OwnedImmutableSwitchShardSplitMessageV2, panics on error
+var MustAsOwnedImmutableSwitchShardSplitMessageV2 = MustAsSpecializedOwnedImmutableMessage[*SwitchShardSplitMessageHeader, *SwitchShardSplitMessageBody]
 
-// MustAsRetainedImmutableActivateSplitMessageV2 converts a RetainedImmutableMessage to RetainedImmutableActivateSplitMessageV2, panics on error
-var MustAsRetainedImmutableActivateSplitMessageV2 = MustAsSpecializedRetainedImmutableMessage[*ActivateSplitMessageHeader, *ActivateSplitMessageBody]
+// MustAsRetainedImmutableSwitchShardSplitMessageV2 converts a RetainedImmutableMessage to RetainedImmutableSwitchShardSplitMessageV2, panics on error
+var MustAsRetainedImmutableSwitchShardSplitMessageV2 = MustAsSpecializedRetainedImmutableMessage[*SwitchShardSplitMessageHeader, *SwitchShardSplitMessageBody]
 
-// AsBroadcastActivateSplitMessageV2 converts a BasicMessage to BroadcastActivateSplitMessageV2
-var AsBroadcastActivateSplitMessageV2 = asSpecializedBroadcastMessage[*ActivateSplitMessageHeader, *ActivateSplitMessageBody]
+// AsBroadcastSwitchShardSplitMessageV2 converts a BasicMessage to BroadcastSwitchShardSplitMessageV2
+var AsBroadcastSwitchShardSplitMessageV2 = asSpecializedBroadcastMessage[*SwitchShardSplitMessageHeader, *SwitchShardSplitMessageBody]
 
-// MustAsBroadcastActivateSplitMessageV2 converts a BasicMessage to BroadcastActivateSplitMessageV2, panics on error
-var MustAsBroadcastActivateSplitMessageV2 = MustAsSpecializedBroadcastMessage[*ActivateSplitMessageHeader, *ActivateSplitMessageBody]
+// MustAsBroadcastSwitchShardSplitMessageV2 converts a BasicMessage to BroadcastSwitchShardSplitMessageV2, panics on error
+var MustAsBroadcastSwitchShardSplitMessageV2 = MustAsSpecializedBroadcastMessage[*SwitchShardSplitMessageHeader, *SwitchShardSplitMessageBody]
 
-// NewActivateSplitMessageBuilderV2 creates a new message builder for ActivateSplitMessageV2
-var NewActivateSplitMessageBuilderV2 = newMutableMessageBuilder[*ActivateSplitMessageHeader, *ActivateSplitMessageBody]
+// NewSwitchShardSplitMessageBuilderV2 creates a new message builder for SwitchShardSplitMessageV2
+var NewSwitchShardSplitMessageBuilderV2 = newMutableMessageBuilder[*SwitchShardSplitMessageHeader, *SwitchShardSplitMessageBody]
 
-// Type aliases for RetireSplitShardMessageV2
-type MutableRetireSplitShardMessageV2 = specializedMutableMessage[*RetireSplitShardMessageHeader, *RetireSplitShardMessageBody]
-type ImmutableRetireSplitShardMessageV2 = SpecializedImmutableMessage[*RetireSplitShardMessageHeader, *RetireSplitShardMessageBody]
-type OwnedImmutableRetireSplitShardMessageV2 = SpecializedOwnedImmutableMessage[*RetireSplitShardMessageHeader, *RetireSplitShardMessageBody]
-type RetainedImmutableRetireSplitShardMessageV2 = SpecializedRetainedImmutableMessage[*RetireSplitShardMessageHeader, *RetireSplitShardMessageBody]
-type BroadcastRetireSplitShardMessageV2 = SpecializedBroadcastMessage[*RetireSplitShardMessageHeader, *RetireSplitShardMessageBody]
-type BroadcastResultRetireSplitShardMessageV2 = BroadcastResult[*RetireSplitShardMessageHeader, *RetireSplitShardMessageBody]
-type AckResultRetireSplitShardMessageV2 = AckResult[*RetireSplitShardMessageHeader, *RetireSplitShardMessageBody]
+// Type aliases for RetireSplitSourceMessageV2
+type (
+	MutableRetireSplitSourceMessageV2           = specializedMutableMessage[*RetireSplitSourceMessageHeader, *RetireSplitSourceMessageBody]
+	ImmutableRetireSplitSourceMessageV2         = SpecializedImmutableMessage[*RetireSplitSourceMessageHeader, *RetireSplitSourceMessageBody]
+	OwnedImmutableRetireSplitSourceMessageV2    = SpecializedOwnedImmutableMessage[*RetireSplitSourceMessageHeader, *RetireSplitSourceMessageBody]
+	RetainedImmutableRetireSplitSourceMessageV2 = SpecializedRetainedImmutableMessage[*RetireSplitSourceMessageHeader, *RetireSplitSourceMessageBody]
+	BroadcastRetireSplitSourceMessageV2         = SpecializedBroadcastMessage[*RetireSplitSourceMessageHeader, *RetireSplitSourceMessageBody]
+	BroadcastResultRetireSplitSourceMessageV2   = BroadcastResult[*RetireSplitSourceMessageHeader, *RetireSplitSourceMessageBody]
+	AckResultRetireSplitSourceMessageV2         = AckResult[*RetireSplitSourceMessageHeader, *RetireSplitSourceMessageBody]
+)
 
-// MessageTypeWithVersion for RetireSplitShardMessageV2
-var MessageTypeRetireSplitShardV2 = MessageTypeWithVersion{
-	MessageType: MessageTypeRetireSplitShard,
+// MessageTypeWithVersion for RetireSplitSourceMessageV2
+var MessageTypeRetireSplitSourceV2 = MessageTypeWithVersion{
+	MessageType: MessageTypeRetireSplitSource,
 	Version:     VersionV2,
 }
 
-// MessageSpecializedType for RetireSplitShardMessageV2
-var SpecializedTypeRetireSplitShardV2 = MessageSpecializedType{
-	BodyType:   reflect.TypeOf((*RetireSplitShardMessageBody)(nil)),
-	HeaderType: reflect.TypeOf((*RetireSplitShardMessageHeader)(nil)),
+// MessageSpecializedType for RetireSplitSourceMessageV2
+var SpecializedTypeRetireSplitSourceV2 = MessageSpecializedType{
+	BodyType:   reflect.TypeOf((*RetireSplitSourceMessageBody)(nil)),
+	HeaderType: reflect.TypeOf((*RetireSplitSourceMessageHeader)(nil)),
 }
 
-// AsMutableRetireSplitShardMessageV2 converts a BasicMessage to MutableRetireSplitShardMessageV2
-var AsMutableRetireSplitShardMessageV2 = asSpecializedMutableMessage[*RetireSplitShardMessageHeader, *RetireSplitShardMessageBody]
+// AsMutableRetireSplitSourceMessageV2 converts a BasicMessage to MutableRetireSplitSourceMessageV2
+var AsMutableRetireSplitSourceMessageV2 = asSpecializedMutableMessage[*RetireSplitSourceMessageHeader, *RetireSplitSourceMessageBody]
 
-// MustAsMutableRetireSplitShardMessageV2 converts a BasicMessage to MutableRetireSplitShardMessageV2, panics on error
-var MustAsMutableRetireSplitShardMessageV2 = mustAsSpecializedMutableMessage[*RetireSplitShardMessageHeader, *RetireSplitShardMessageBody]
+// MustAsMutableRetireSplitSourceMessageV2 converts a BasicMessage to MutableRetireSplitSourceMessageV2, panics on error
+var MustAsMutableRetireSplitSourceMessageV2 = mustAsSpecializedMutableMessage[*RetireSplitSourceMessageHeader, *RetireSplitSourceMessageBody]
 
-// AsImmutableRetireSplitShardMessageV2 converts an ImmutableMessage to ImmutableRetireSplitShardMessageV2
-var AsImmutableRetireSplitShardMessageV2 = asSpecializedImmutableMessage[*RetireSplitShardMessageHeader, *RetireSplitShardMessageBody]
+// AsImmutableRetireSplitSourceMessageV2 converts an ImmutableMessage to ImmutableRetireSplitSourceMessageV2
+var AsImmutableRetireSplitSourceMessageV2 = asSpecializedImmutableMessage[*RetireSplitSourceMessageHeader, *RetireSplitSourceMessageBody]
 
-// MustAsImmutableRetireSplitShardMessageV2 converts an ImmutableMessage to ImmutableRetireSplitShardMessageV2, panics on error
-var MustAsImmutableRetireSplitShardMessageV2 = MustAsSpecializedImmutableMessage[*RetireSplitShardMessageHeader, *RetireSplitShardMessageBody]
+// MustAsImmutableRetireSplitSourceMessageV2 converts an ImmutableMessage to ImmutableRetireSplitSourceMessageV2, panics on error
+var MustAsImmutableRetireSplitSourceMessageV2 = MustAsSpecializedImmutableMessage[*RetireSplitSourceMessageHeader, *RetireSplitSourceMessageBody]
 
-// MustAsOwnedImmutableRetireSplitShardMessageV2 converts an OwnedImmutableMessage to OwnedImmutableRetireSplitShardMessageV2, panics on error
-var MustAsOwnedImmutableRetireSplitShardMessageV2 = MustAsSpecializedOwnedImmutableMessage[*RetireSplitShardMessageHeader, *RetireSplitShardMessageBody]
+// MustAsOwnedImmutableRetireSplitSourceMessageV2 converts an OwnedImmutableMessage to OwnedImmutableRetireSplitSourceMessageV2, panics on error
+var MustAsOwnedImmutableRetireSplitSourceMessageV2 = MustAsSpecializedOwnedImmutableMessage[*RetireSplitSourceMessageHeader, *RetireSplitSourceMessageBody]
 
-// MustAsRetainedImmutableRetireSplitShardMessageV2 converts a RetainedImmutableMessage to RetainedImmutableRetireSplitShardMessageV2, panics on error
-var MustAsRetainedImmutableRetireSplitShardMessageV2 = MustAsSpecializedRetainedImmutableMessage[*RetireSplitShardMessageHeader, *RetireSplitShardMessageBody]
+// MustAsRetainedImmutableRetireSplitSourceMessageV2 converts a RetainedImmutableMessage to RetainedImmutableRetireSplitSourceMessageV2, panics on error
+var MustAsRetainedImmutableRetireSplitSourceMessageV2 = MustAsSpecializedRetainedImmutableMessage[*RetireSplitSourceMessageHeader, *RetireSplitSourceMessageBody]
 
-// AsBroadcastRetireSplitShardMessageV2 converts a BasicMessage to BroadcastRetireSplitShardMessageV2
-var AsBroadcastRetireSplitShardMessageV2 = asSpecializedBroadcastMessage[*RetireSplitShardMessageHeader, *RetireSplitShardMessageBody]
+// AsBroadcastRetireSplitSourceMessageV2 converts a BasicMessage to BroadcastRetireSplitSourceMessageV2
+var AsBroadcastRetireSplitSourceMessageV2 = asSpecializedBroadcastMessage[*RetireSplitSourceMessageHeader, *RetireSplitSourceMessageBody]
 
-// MustAsBroadcastRetireSplitShardMessageV2 converts a BasicMessage to BroadcastRetireSplitShardMessageV2, panics on error
-var MustAsBroadcastRetireSplitShardMessageV2 = MustAsSpecializedBroadcastMessage[*RetireSplitShardMessageHeader, *RetireSplitShardMessageBody]
+// MustAsBroadcastRetireSplitSourceMessageV2 converts a BasicMessage to BroadcastRetireSplitSourceMessageV2, panics on error
+var MustAsBroadcastRetireSplitSourceMessageV2 = MustAsSpecializedBroadcastMessage[*RetireSplitSourceMessageHeader, *RetireSplitSourceMessageBody]
 
-// NewRetireSplitShardMessageBuilderV2 creates a new message builder for RetireSplitShardMessageV2
-var NewRetireSplitShardMessageBuilderV2 = newMutableMessageBuilder[*RetireSplitShardMessageHeader, *RetireSplitShardMessageBody]
+// NewRetireSplitSourceMessageBuilderV2 creates a new message builder for RetireSplitSourceMessageV2
+var NewRetireSplitSourceMessageBuilderV2 = newMutableMessageBuilder[*RetireSplitSourceMessageHeader, *RetireSplitSourceMessageBody]
 
 // messageTypeMap make the contriants that one header type can only be used for one message type.
 var messageTypeMap = map[reflect.Type]MessageType{
-	reflect.TypeOf(&messagespb.ActivateSplitMessageHeader{}):             MessageTypeActivateSplit,
 	reflect.TypeOf(&messagespb.AddFileResourceMessageHeader{}):           MessageTypeAddFileResource,
 	reflect.TypeOf(&messagespb.AlterAliasMessageHeader{}):                MessageTypeAlterAlias,
 	reflect.TypeOf(&messagespb.AlterCollectionMessageHeader{}):           MessageTypeAlterCollection,
@@ -3327,16 +3463,17 @@ var messageTypeMap = map[reflect.Type]MessageType{
 	reflect.TypeOf(&messagespb.InsertMessageHeaderV2{}):                  MessageTypeInsert,
 	reflect.TypeOf(&messagespb.MVCCBarrierMessageHeader{}):               MessageTypeMVCCBarrier,
 	reflect.TypeOf(&messagespb.ManualFlushMessageHeader{}):               MessageTypeManualFlush,
-	reflect.TypeOf(&messagespb.PrepareSplitMessageHeader{}):              MessageTypePrepareSplit,
+	reflect.TypeOf(&messagespb.PrepareShardSplitMessageHeader{}):         MessageTypePrepareShardSplit,
 	reflect.TypeOf(&messagespb.RecoveryBarrierMessageHeader{}):           MessageTypeRecoveryBarrier,
 	reflect.TypeOf(&messagespb.RefreshExternalCollectionMessageHeader{}): MessageTypeRefreshExternalCollection,
 	reflect.TypeOf(&messagespb.RemoveFileResourceMessageHeader{}):        MessageTypeRemoveFileResource,
 	reflect.TypeOf(&messagespb.RestoreRBACMessageHeader{}):               MessageTypeRestoreRBAC,
 	reflect.TypeOf(&messagespb.RestoreSnapshotMessageHeader{}):           MessageTypeRestoreSnapshot,
-	reflect.TypeOf(&messagespb.RetireSplitShardMessageHeader{}):          MessageTypeRetireSplitShard,
+	reflect.TypeOf(&messagespb.RetireSplitSourceMessageHeader{}):         MessageTypeRetireSplitSource,
 	reflect.TypeOf(&messagespb.RollbackImportMessageHeader{}):            MessageTypeRollbackImport,
 	reflect.TypeOf(&messagespb.RollbackTxnMessageHeader{}):               MessageTypeRollbackTxn,
 	reflect.TypeOf(&messagespb.SchemaChangeMessageHeader{}):              MessageTypeSchemaChange,
+	reflect.TypeOf(&messagespb.SwitchShardSplitMessageHeader{}):          MessageTypeSwitchShardSplit,
 	reflect.TypeOf(&messagespb.TimeTickMessageHeader{}):                  MessageTypeTimeTick,
 	reflect.TypeOf(&messagespb.TruncateCollectionMessageHeader{}):        MessageTypeTruncateCollection,
 	reflect.TypeOf(&messagespb.TxnMessageHeader{}):                       MessageTypeTxn,
@@ -3362,7 +3499,6 @@ type MessageSpecializedType struct {
 
 // messageTypeVersionSpecializedMap maps MessageTypeWithVersion to MessageSpecializedType
 var messageTypeVersionSpecializedMap = map[MessageTypeWithVersion]MessageSpecializedType{
-	MessageTypeActivateSplitV2:             SpecializedTypeActivateSplitV2,
 	MessageTypeAddFileResourceV2:           SpecializedTypeAddFileResourceV2,
 	MessageTypeAlterAliasV2:                SpecializedTypeAlterAliasV2,
 	MessageTypeAlterCollectionV2:           SpecializedTypeAlterCollectionV2,
@@ -3411,16 +3547,17 @@ var messageTypeVersionSpecializedMap = map[MessageTypeWithVersion]MessageSpecial
 	MessageTypeInsertV2:                    SpecializedTypeInsertV2,
 	MessageTypeMVCCBarrierV2:               SpecializedTypeMVCCBarrierV2,
 	MessageTypeManualFlushV2:               SpecializedTypeManualFlushV2,
-	MessageTypePrepareSplitV2:              SpecializedTypePrepareSplitV2,
+	MessageTypePrepareShardSplitV2:         SpecializedTypePrepareShardSplitV2,
 	MessageTypeRecoveryBarrierV2:           SpecializedTypeRecoveryBarrierV2,
 	MessageTypeRefreshExternalCollectionV2: SpecializedTypeRefreshExternalCollectionV2,
 	MessageTypeRemoveFileResourceV2:        SpecializedTypeRemoveFileResourceV2,
 	MessageTypeRestoreRBACV2:               SpecializedTypeRestoreRBACV2,
 	MessageTypeRestoreSnapshotV2:           SpecializedTypeRestoreSnapshotV2,
-	MessageTypeRetireSplitShardV2:          SpecializedTypeRetireSplitShardV2,
+	MessageTypeRetireSplitSourceV2:         SpecializedTypeRetireSplitSourceV2,
 	MessageTypeRollbackImportV2:            SpecializedTypeRollbackImportV2,
 	MessageTypeRollbackTxnV2:               SpecializedTypeRollbackTxnV2,
 	MessageTypeSchemaChangeV2:              SpecializedTypeSchemaChangeV2,
+	MessageTypeSwitchShardSplitV2:          SpecializedTypeSwitchShardSplitV2,
 	MessageTypeTimeTickV1:                  SpecializedTypeTimeTickV1,
 	MessageTypeTruncateCollectionV2:        SpecializedTypeTruncateCollectionV2,
 	MessageTypeTxnV2:                       SpecializedTypeTxnV2,
@@ -3430,7 +3567,6 @@ var messageTypeVersionSpecializedMap = map[MessageTypeWithVersion]MessageSpecial
 
 // messageSpecializedTypeVersionMap maps MessageSpecializedType to MessageTypeWithVersion
 var messageSpecializedTypeVersionMap = map[MessageSpecializedType]MessageTypeWithVersion{
-	SpecializedTypeActivateSplitV2:             MessageTypeActivateSplitV2,
 	SpecializedTypeAddFileResourceV2:           MessageTypeAddFileResourceV2,
 	SpecializedTypeAlterAliasV2:                MessageTypeAlterAliasV2,
 	SpecializedTypeAlterCollectionV2:           MessageTypeAlterCollectionV2,
@@ -3479,16 +3615,17 @@ var messageSpecializedTypeVersionMap = map[MessageSpecializedType]MessageTypeWit
 	SpecializedTypeInsertV2:                    MessageTypeInsertV2,
 	SpecializedTypeMVCCBarrierV2:               MessageTypeMVCCBarrierV2,
 	SpecializedTypeManualFlushV2:               MessageTypeManualFlushV2,
-	SpecializedTypePrepareSplitV2:              MessageTypePrepareSplitV2,
+	SpecializedTypePrepareShardSplitV2:         MessageTypePrepareShardSplitV2,
 	SpecializedTypeRecoveryBarrierV2:           MessageTypeRecoveryBarrierV2,
 	SpecializedTypeRefreshExternalCollectionV2: MessageTypeRefreshExternalCollectionV2,
 	SpecializedTypeRemoveFileResourceV2:        MessageTypeRemoveFileResourceV2,
 	SpecializedTypeRestoreRBACV2:               MessageTypeRestoreRBACV2,
 	SpecializedTypeRestoreSnapshotV2:           MessageTypeRestoreSnapshotV2,
-	SpecializedTypeRetireSplitShardV2:          MessageTypeRetireSplitShardV2,
+	SpecializedTypeRetireSplitSourceV2:         MessageTypeRetireSplitSourceV2,
 	SpecializedTypeRollbackImportV2:            MessageTypeRollbackImportV2,
 	SpecializedTypeRollbackTxnV2:               MessageTypeRollbackTxnV2,
 	SpecializedTypeSchemaChangeV2:              MessageTypeSchemaChangeV2,
+	SpecializedTypeSwitchShardSplitV2:          MessageTypeSwitchShardSplitV2,
 	SpecializedTypeTimeTickV1:                  MessageTypeTimeTickV1,
 	SpecializedTypeTruncateCollectionV2:        MessageTypeTruncateCollectionV2,
 	SpecializedTypeTxnV2:                       MessageTypeTxnV2,

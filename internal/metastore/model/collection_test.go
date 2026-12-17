@@ -819,7 +819,7 @@ func TestSplitCollectionRoundTrip(t *testing.T) {
 	image.ShardModulus = 7
 	image.NextVchannelIndex = 8
 	image.PublishedShardTopology = &pb.PublishedShardTopology{ReadShardEpoch: 3, ReadVchannels: []string{"s"}}
-	image.ShardInfos[0] = &pb.CollectionShardInfo{State: pb.ShardState_ShardPreparingTarget, Residues: []uint32{1, 4}, PhysicalWriteVchannel: "s", SplitTimeTick: 17, LastTruncateTimeTick: 2}
+	image.ShardInfos[0] = &pb.CollectionShardInfo{State: pb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{1, 4}, PhysicalWriteVchannel: "s", SwitchTimeTick: 17, LastTruncateTimeTick: 2}
 	collection := UnmarshalCollectionModel(image)
 	for _, copy := range []*Collection{collection, collection.ShallowClone(), collection.Clone()} {
 		got := MarshalCollectionModel(copy)

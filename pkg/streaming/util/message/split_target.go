@@ -22,14 +22,14 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 )
 
-// SplitTargetHeader carries the target shard ordinal and cluster-local vchannel
+// SplitTarget carries the target shard ordinal and cluster-local vchannel
 // in the WAL envelope property `_st`, keeping DML and CreateSegment headers
 // free of shard-split fields.
-type SplitTargetHeader = messagespb.SplitTargetHeader
+type SplitTarget = messagespb.SplitTarget
 
 // SplitTargetOf returns the split target routing header carried in `_st`, or
 // nil on ordinary non-split writes.
-func SplitTargetOf(msg BasicMessage) *SplitTargetHeader {
+func SplitTargetOf(msg BasicMessage) *SplitTarget {
 	if msg == nil {
 		return nil
 	}
@@ -37,7 +37,7 @@ func SplitTargetOf(msg BasicMessage) *SplitTargetHeader {
 	if !ok {
 		return nil
 	}
-	header := &messagespb.SplitTargetHeader{}
+	header := &messagespb.SplitTarget{}
 	if err := DecodeProto(value, header); err != nil {
 		panic(fmt.Sprintf("corrupt split target header in message property %s: %v", messageSplitTarget, err))
 	}
@@ -46,7 +46,7 @@ func SplitTargetOf(msg BasicMessage) *SplitTargetHeader {
 
 // OverwriteSplitTarget sets or clears `_st` on a mutable message in place.
 // Used by CDC replay to remap the cluster-local vchannel name from ordinal.
-func OverwriteSplitTarget(msg MutableMessage, target *SplitTargetHeader) MutableMessage {
+func OverwriteSplitTarget(msg MutableMessage, target *SplitTarget) MutableMessage {
 	if msg == nil {
 		return nil
 	}
