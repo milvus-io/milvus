@@ -2523,6 +2523,7 @@ func TestServer_FlushAll(t *testing.T) {
 		mb.EXPECT().Close().Return().Maybe()
 		broadcast.ResetBroadcaster()
 		broadcast.Register(mb)
+		t.Cleanup(broadcast.ResetBroadcaster)
 
 		// Register mock balancer for balance.GetWithContext in StartUnreplicableBroadcastWithResourceKeys
 		b := mock_balancer.NewMockBalancer(t)
@@ -3830,25 +3831,34 @@ func TestServer_CreateSnapshotFlushBroadcast(t *testing.T) {
 		VChannelNames: []string{"p1_100v0", "p2_100v1"},
 	}, nil).Build()
 	defer patchCollection.UnPatch()
-	patchStart := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).Return(&embeddedBroadcastAPI{}, nil).Build()
+	patchStart := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(
+		func(_ context.Context, keys ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
+			require.Contains(t, keys, message.NewExclusiveCollectionNameResourceKey("default", "collection"))
+			return &embeddedBroadcastAPI{}, nil
+		}).Build()
 	defer patchStart.UnPatch()
 	patchClose := mockey.Mock((*embeddedBroadcastAPI).Close).Return().Build()
 	defer patchClose.UnPatch()
+	allocated := mockey.Mock((*restoreAllocatorTarget).AllocID).Return(int64(9001), nil).Build()
+	defer allocated.UnPatch()
 	called := false
 	patchBroadcast := mockey.Mock((*embeddedBroadcastAPI).Broadcast).To(
 		func(_ *embeddedBroadcastAPI, _ context.Context, msg message.BroadcastMutableMessage) (*types2.BroadcastAppendResult, error) {
 			called = true
 			require.Equal(t, message.MessageTypeCreateSnapshot, msg.MessageType())
-			require.Equal(t, message.BroadcastAckModeSyncUp, msg.BroadcastHeader().AckMode)
+			require.False(t, msg.IsUnreplicable())
+			require.EqualValues(t, 9001, message.MustAsBroadcastCreateSnapshotMessageV2(msg).Header().GetSnapshotId())
+			require.Equal(t, message.BroadcastAckModeBarrier, msg.BroadcastHeader().AckMode)
 			// Broadcaster adds CChannel after receiving the caller's data channels.
 			require.ElementsMatch(t, []string{"p1_100v0", "p2_100v1"}, msg.BroadcastHeader().VChannels)
 			return &types2.BroadcastAppendResult{}, nil
 		}).Build()
 	defer patchBroadcast.UnPatch()
 	server := &Server{
+		allocator:       &restoreAllocatorTarget{},
 		snapshotManager: snapshot.NewSnapshotManager(nil, nil, nil, nil, nil, nil, nil, nil),
 		handler:         &embeddedHandler{},
-		meta:            meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 100}),
+		meta:            meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "collection"}, VChannelNames: []string{"p1_100v0", "p2_100v1"}}),
 	}
 	server.stateCode.Store(commonpb.StateCode_Healthy)
 	resp, err := server.CreateSnapshot(ctx, &datapb.CreateSnapshotRequest{Name: "snap", CollectionId: 100})
@@ -4023,7 +4033,7 @@ func TestServer_CreateSnapshot_AdditionalCases(t *testing.T) {
 		server := &Server{
 			snapshotManager: snapshot.NewSnapshotManager(nil, nil, nil, nil, nil, nil, nil, nil),
 			handler:         fakeHandler,
-			meta:            meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 100}),
+			meta:            meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "test_collection"}}),
 		}
 		server.stateCode.Store(commonpb.StateCode_Healthy)
 
@@ -8153,7 +8163,7 @@ func TestGetImportSegmentIDsByVchannel_V3OnlyAcceptedCompletedOutputs(t *testing
 }
 
 func TestServer_CreateSnapshot_PreparationFailures(t *testing.T) {
-	for _, scenario := range []string{"collection_error", "collection_missing", "lock_error", "duplicate_after_lock", "broadcast_error"} {
+	for _, scenario := range []string{"collection_error", "collection_missing", "lock_error", "duplicate_after_lock", "allocation_error", "broadcast_error"} {
 		t.Run(scenario, func(t *testing.T) {
 			calls := 0
 			lookup := mockey.Mock((*snapshot.Manager).GetSnapshot).To(func(_ *snapshot.Manager, _ context.Context, _ int64, _ string) (*datapb.SnapshotInfo, error) {
@@ -8185,8 +8195,16 @@ func TestServer_CreateSnapshot_PreparationFailures(t *testing.T) {
 			defer close.UnPatch()
 			publish := mockey.Mock((*embeddedBroadcastAPI).Broadcast).Return((*types2.BroadcastAppendResult)(nil), merr.ErrServiceNotReady).Build()
 			defer publish.UnPatch()
-			server := seedCollections(&Server{snapshotManager: snapshot.NewSnapshotManager(nil, nil, nil, nil, nil, nil, nil, nil), handler: &embeddedHandler{}, broker: &meta.EmbeddedBroker{}},
-				&meta.CollectionInfo{ID: 100})
+			allocate := mockey.Mock((*restoreAllocatorTarget).AllocID).To(func(_ *restoreAllocatorTarget, _ context.Context) (int64, error) {
+				if scenario == "allocation_error" {
+					return 0, merr.ErrServiceNotReady
+				}
+				return 9001, nil
+			}).Build()
+			defer allocate.UnPatch()
+			server := seedCollections(&Server{allocator: &restoreAllocatorTarget{}, snapshotManager: snapshot.NewSnapshotManager(nil, nil, nil, nil, nil, nil, nil, nil), handler: &embeddedHandler{}, broker: &meta.EmbeddedBroker{}},
+				&meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "books"}, VChannelNames: []string{"p1_100v0"}})
+
 			server.stateCode.Store(commonpb.StateCode_Healthy)
 			status, err := server.CreateSnapshot(context.Background(), &datapb.CreateSnapshotRequest{Name: "backup", CollectionId: 100, Description: "daily"})
 			require.NoError(t, err)
@@ -8264,8 +8282,10 @@ func TestSnapshotCreateDurationMetrics(t *testing.T) {
 			}
 			collection := mockey.Mock((*embeddedHandler).GetCollection).Return(coll, nil).Build()
 			defer collection.UnPatch()
-			server := seedCollections(&Server{snapshotManager: snapshot.NewSnapshotManager(nil, nil, nil, nil, nil, nil, nil, nil), handler: &embeddedHandler{}},
-				&meta.CollectionInfo{ID: tc.collectionID, State: tc.collectionState})
+			allocate := mockey.Mock((*restoreAllocatorTarget).AllocID).Return(int64(9001), nil).Build()
+			defer allocate.UnPatch()
+			server := seedCollections(&Server{allocator: &restoreAllocatorTarget{}, snapshotManager: snapshot.NewSnapshotManager(nil, nil, nil, nil, nil, nil, nil, nil), handler: &embeddedHandler{}},
+				&meta.CollectionInfo{ID: tc.collectionID, State: tc.collectionState, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "books"}, VChannelNames: []string{"p1_47097v0"}})
 			server.stateCode.Store(tc.state)
 			start := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(func(_ context.Context, _ ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
 				if tc.startBroadcastErr != nil {
@@ -8300,7 +8320,7 @@ func TestSnapshotCreateDurationMetrics(t *testing.T) {
 					if metaLookups >= 3 {
 						return nil
 					}
-					return &meta.CollectionInfo{ID: id, State: etcdpb.CollectionState_CollectionCreated}
+					return coll
 				}).Build()
 				defer getColl.UnPatch()
 			}
@@ -8331,4 +8351,28 @@ func TestSnapshotCreateDurationMetrics(t *testing.T) {
 			require.LessOrEqual(t, sample.GetHistogram().GetSampleSum(), elapsed)
 		})
 	}
+}
+
+func TestNotifyDropPartitionIsShardLocal(t *testing.T) {
+	m, err := meta.NewMemoryMeta(t)
+	require.NoError(t, err)
+
+	server := &Server{meta: m}
+	server.UpdateStateCode(commonpb.StateCode_Healthy)
+	for id, ch := range map[int64]string{1: "v1", 2: "v2"} {
+		require.NoError(t, m.AddSegment(t.Context(), meta.NewSegmentInfo(&datapb.SegmentInfo{ID: id, CollectionID: 100, PartitionID: 7, InsertChannel: ch, State: commonpb.SegmentState_Flushed})))
+	}
+	t.Run("retirement failure leaves the shard retryable", func(t *testing.T) {
+		defer mockey.Mock((*meta.Meta).DropPartitionSegmentsAt).Return(merr.ErrServiceNotReady).Build().UnPatch()
+		require.ErrorIs(t, server.NotifyDropPartition(t.Context(), "v1", 100, []int64{7}, 100), merr.ErrServiceNotReady)
+		require.Equal(t, commonpb.SegmentState_Flushed, m.GetSegment(t.Context(), 1).GetState())
+	})
+	require.NoError(t, server.NotifyDropPartition(t.Context(), "v1", 100, []int64{7}, 100))
+	require.Equal(t, commonpb.SegmentState_Dropped, m.GetSegment(t.Context(), 1).GetState())
+	require.Equal(t, commonpb.SegmentState_Flushed, m.GetSegment(t.Context(), 2).GetState(), "AckAll notifies each shard separately")
+	require.NoError(t, server.NotifyDropPartition(t.Context(), "v1", 100, []int64{7}, 100))
+	require.NoError(t, server.NotifyDropPartition(t.Context(), "v2", 100, []int64{7}, 100))
+	require.Equal(t, commonpb.SegmentState_Dropped, m.GetSegment(t.Context(), 2).GetState())
+	server.UpdateStateCode(commonpb.StateCode_Abnormal)
+	require.Error(t, server.NotifyDropPartition(t.Context(), "v1", 100, []int64{7}, 100))
 }

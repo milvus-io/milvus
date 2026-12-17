@@ -37,6 +37,8 @@ import (
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/querycoordv2"
 	"github.com/milvus-io/milvus/internal/rootcoord"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/util/dependency"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/internal/util/pathutil"
@@ -53,6 +55,20 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/tikv"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+func TestMixCoordNotifyDropPartitionLocalCut(t *testing.T) {
+	server := &datacoord.Server{}
+	mix := &mixCoordImpl{datacoordServer: server}
+	patch := mockey.Mock((*datacoord.Server).NotifyDropPartition).To(func(_ context.Context, channel string, collectionID int64, partitions []int64, tick uint64) error {
+		require.Equal(t, "p_7v0", channel)
+		require.EqualValues(t, 7, collectionID)
+		require.Equal(t, []int64{9}, partitions)
+		require.EqualValues(t, 120, tick)
+		return merr.ErrServiceNotReady
+	}).Build()
+	defer patch.UnPatch()
+	require.ErrorIs(t, mix.NotifyDropPartition(t.Context(), "p_7v0", 7, []int64{9}, 120), merr.ErrServiceNotReady)
+}
 
 func TestMixCoordCreateCollectionDataViewPreservesSchemaVersion(t *testing.T) {
 	ctx := t.Context()
@@ -285,6 +301,19 @@ func TestMixCoordDropCollectionDataView(t *testing.T) {
 	})
 }
 
+func TestMixCoordDataViewRecoveryFailure(t *testing.T) {
+	mockey.PatchConvey("missing ACK version prevents GC startup", t, func() {
+		coord := &mixCoordImpl{ctx: t.Context(), datacoordServer: &datacoord.Server{}, queryCoordServer: &querycoordv2.Server{}}
+		mockey.Mock((*datacoord.Server).Init).Return(nil).Build()
+		mockey.Mock(broadcast.AttachDataViews).Return(merr.ErrDataIntegrity).Build()
+		queryInit := mockey.Mock((*querycoordv2.Server).Init).Return(nil).Build()
+		start := mockey.Mock((*datacoord.Server).Start).Return(nil).Build()
+		require.ErrorIs(t, coord.initDataAndQueryCoord(), merr.ErrDataIntegrity)
+		require.Zero(t, queryInit.Times())
+		require.Zero(t, start.Times())
+	})
+}
+
 func TestMixCoordInitializesBeforeStartingDataAndQueryCoord(t *testing.T) {
 	mockey.PatchConvey("initialize both coordinators before starting background workers", t, func() {
 		dataCoord := &datacoord.Server{}
@@ -301,25 +330,32 @@ func TestMixCoordInitializesBeforeStartingDataAndQueryCoord(t *testing.T) {
 			initialized.Add(1)
 			return nil
 		}).Build()
+		mockey.Mock(broadcast.AttachDataViews).To(func(_ context.Context, source broadcaster.DataViewSource) error {
+			assert.NotNil(t, source.Pin)
+			assert.NotNil(t, source.CheckMissing)
+			assert.EqualValues(t, 1, initialized.Load())
+			initialized.Add(1)
+			return nil
+		}).Build()
 		mockey.Mock((*querycoordv2.Server).Init).To(func() error {
 			initialized.Add(1)
 			return nil
 		}).Build()
 		mockey.Mock((*datacoord.Server).Start).To(func() error {
-			if initialized.Load() != 2 {
+			if initialized.Load() != 3 {
 				startedTooEarly.Store(true)
 			}
 			return nil
 		}).Build()
 		mockey.Mock((*querycoordv2.Server).Start).To(func() error {
-			if initialized.Load() != 2 {
+			if initialized.Load() != 3 {
 				startedTooEarly.Store(true)
 			}
 			return nil
 		}).Build()
 
 		assert.NoError(t, coord.initDataAndQueryCoord())
-		assert.Equal(t, int32(2), initialized.Load())
+		assert.Equal(t, int32(3), initialized.Load())
 		assert.False(t, startedTooEarly.Load())
 	})
 }

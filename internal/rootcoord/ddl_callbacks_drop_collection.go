@@ -70,9 +70,12 @@ func (c *Core) broadcastDropCollectionV1(ctx context.Context, req *milvuspb.Drop
 func (c *DDLCallback) dropCollectionV1AckCallback(ctx context.Context, result message.BroadcastResultDropCollectionMessageV1) error {
 	msg := result.Message
 	header := msg.Header()
+	collectionID := header.CollectionId
+	if err := c.checkCollectionNotRestoring(ctx, collectionID); err != nil {
+		return err
+	}
 	body := msg.MustBody()
 	for vchannel, result := range result.Results {
-		collectionID := msg.Header().CollectionId
 		if funcutil.IsControlChannel(vchannel) {
 			// when the control channel is acknowledged, we should do the following steps:
 
@@ -143,14 +146,8 @@ func (c *DDLCallback) dropCollectionV1AckCallback(ctx context.Context, result me
 			continue
 		}
 		// Drop virtual channel data when the vchannel is acknowledged.
-		resp, err := c.mixCoord.DropVirtualChannel(ctx, &datapb.DropVirtualChannelRequest{
-			Base: commonpbutil.NewMsgBase(
-				commonpbutil.WithSourceID(paramtable.GetNodeID()),
-			),
-			ChannelName: vchannel,
-		})
-		if err := merr.CheckRPCCall(resp, err); err != nil {
-			return merr.Wrap(err, "failed to drop virtual channel")
+		if err := c.dropVirtualChannel(ctx, vchannel); err != nil {
+			return err
 		}
 	}
 	// add the collection tombstone to the sweeper.
@@ -164,10 +161,25 @@ func (c *DDLCallback) dropCollectionV1AckCallback(ctx context.Context, result me
 			mlog.Int64("collectionID", header.CollectionId), mlog.Err(err))
 	}
 	// expire the collection meta cache on proxy.
+	return c.expireDroppedCollection(ctx, body.DbName, body.CollectionName, collectionID)
+}
+
+func (c *Core) dropVirtualChannel(ctx context.Context, vchannel string) error {
+	resp, err := c.mixCoord.DropVirtualChannel(ctx, &datapb.DropVirtualChannelRequest{
+		Base:        commonpbutil.NewMsgBase(commonpbutil.WithSourceID(paramtable.GetNodeID())),
+		ChannelName: vchannel,
+	})
+	if err := merr.CheckRPCCall(resp, err); err != nil {
+		return merr.Wrap(err, "failed to drop virtual channel")
+	}
+	return nil
+}
+
+func (c *DDLCallback) expireDroppedCollection(ctx context.Context, dbName, name string, collectionID int64) error {
 	return c.ExpireCaches(ctx, ce.NewBuilder().WithLegacyProxyCollectionMetaCache(
-		ce.OptLPCMDBName(body.DbName),
-		ce.OptLPCMCollectionName(body.CollectionName),
-		ce.OptLPCMCollectionID(header.CollectionId),
+		ce.OptLPCMDBName(dbName),
+		ce.OptLPCMCollectionName(name),
+		ce.OptLPCMCollectionID(collectionID),
 		ce.OptLPCMMsgType(commonpb.MsgType_DropCollection)).Build())
 }
 

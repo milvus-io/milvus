@@ -118,6 +118,7 @@ func TestImportCommitCallbackPublishesPerChannelVisibility(t *testing.T) {
 	require.Equal(t, internalpb.ImportJobState_Completed, job.GetState())
 	require.NotEmpty(t, job.GetCompleteTime())
 	require.Empty(t, job.GetCommittedVchannels())
+	require.Equal(t, map[string]uint64{"v1": 200, "v2": 300}, job.(*bulkimport.Job).GetTransformCommitTimeticks())
 	patch := mockey.Mock((*meta.Meta).UpdateSegmentsInfo).Return(context.DeadlineExceeded).Build()
 	defer patch.UnPatch()
 	server.importMeta = restored
@@ -688,6 +689,7 @@ func TestLegacyImportCommitSurvivesRetiredBroadcast(t *testing.T) {
 	// original per-channel WAL message, not its broadcast task.
 	restored, err := bulkimport.NewImportMeta(ctx, catalog, nil, nil)
 	require.NoError(t, err)
+	require.Equal(t, map[string]uint64{"v1": 200, "v2": 300}, restored.GetJob(ctx, 1).(*bulkimport.Job).GetTransformCommitTimeticks())
 	server.importMeta = restored
 	server.ddl = newDDLCallbacks(server)
 	checker := &bulkimport.Checker{Ctx: ctx, ImportMeta: restored}
@@ -818,23 +820,33 @@ func TestImportCommitCallbackV3JobPublishesVisibility(t *testing.T) {
 }
 
 func TestImportCommitTransformFenceSurvivesRecovery(t *testing.T) {
-	server, catalog, _ := newImportCommitCallbackTest(t)
-	ctx := context.Background()
-	raw := message.NewCommitImportMessageBuilderV2().WithVChannel("v1").
-		WithHeader(&message.CommitImportMessageHeader{CollectionId: 100, JobId: 1, CommitByCoordinator: true}).
-		WithBody(&message.CommitImportMessageBody{}).MustBuildMutable().WithTimeTick(200).
-		IntoImmutableMessage(walimplstest.NewTestMessageID(1))
-	result := message.AckResultCommitImportMessageV2{Message: message.MustAsImmutableCommitImportMessageV2(raw)}
-	failure := failImportJobSave(func(*datapb.ImportJob) bool { return true })
-	require.ErrorIs(t, server.ddl.CommitImportV2AckOnceCallback(ctx, result), context.DeadlineExceeded)
-	failure.UnPatch()
-	require.Empty(t, server.importMeta.GetJob(ctx, 1).(*bulkimport.Job).GetTransformCommitTimeticks())
-	require.NoError(t, server.ddl.CommitImportV2AckOnceCallback(ctx, result))
-	require.NoError(t, server.ddl.CommitImportV2AckOnceCallback(ctx, result), "ack retry is idempotent")
-	recovered, err := bulkimport.NewImportMeta(ctx, catalog, nil, nil)
-	require.NoError(t, err)
-	require.Equal(t, map[string]uint64{"v1": 200}, recovered.GetJob(ctx, 1).(*bulkimport.Job).GetTransformCommitTimeticks())
-	require.Equal(t, internalpb.ImportJobState_Uncommitted, recovered.GetJob(ctx, 1).GetState(), "registration alone must not publish imported rows")
+	server, catalog, result := newLegacyImportCommitCallbackTest(t)
+	ctx := t.Context()
+	// The handoff must complete before segment updates can start. A retry
+	// may carry a later position for one channel and an earlier one for another.
+	failure := mockey.Mock((*meta.Meta).UpdateSegmentsInfo).Return(context.Canceled).Build()
+	defer failure.UnPatch()
+	require.ErrorIs(t, server.ddl.CommitImportV2AckCallback(ctx, result), context.Canceled)
+	recoverJob := func(want map[string]uint64) {
+		t.Helper()
+		recovered, err := bulkimport.NewImportMeta(ctx, catalog, nil, nil)
+		require.NoError(t, err)
+		job := recovered.GetJob(ctx, 1).(*bulkimport.Job)
+		require.Equal(t, internalpb.ImportJobState_Committing, job.GetState())
+		require.Equal(t, want, job.GetTransformCommitTimeticks())
+		server.importMeta = recovered
+		server.ddl = newDDLCallbacks(server)
+	}
+	recoverJob(map[string]uint64{"v1": 200, "v2": 300})
+	result.Results["v1"].TimeTick = 250
+	result.Results["v2"].TimeTick = 270
+	saveFailure := failImportJobSave(func(*datapb.ImportJob) bool { return true })
+	defer saveFailure.UnPatch()
+	require.ErrorIs(t, server.ddl.CommitImportV2AckCallback(ctx, result), context.DeadlineExceeded)
+	saveFailure.UnPatch()
+	recoverJob(map[string]uint64{"v1": 200, "v2": 300})
+	require.ErrorIs(t, server.ddl.CommitImportV2AckCallback(ctx, result), context.Canceled)
+	recoverJob(map[string]uint64{"v1": 200, "v2": 270})
 }
 
 func TestImportPendingJobCapsFlushCertificate(t *testing.T) {

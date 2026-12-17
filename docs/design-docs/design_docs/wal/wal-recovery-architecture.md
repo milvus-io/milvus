@@ -14,6 +14,7 @@ This document is the entry point for the WAL recovery design. Detailed rules
 are split by responsibility:
 
 - [Checkpoint And Snapshot Persistence](checkpoint-persistence.md)
+- [Snapshot Cut And Shard Capture](snapshot.md)
 - [Message Workflow](message-workflow.md)
 - [WAL Message Ack Design](message_ack.md)
 - [Recovery Tail Controller](recovery-tail-controller.md)
@@ -75,8 +76,19 @@ not PChannel shares. QueryView release uses priority 5, build/ready the immutabl
 (default 0; shared build uses the maximum pending dependency priority),
 and ordinary data work -5 (promoted to 5 under recovery-tail pressure).
 Broadcast ACKs run in independent retry goroutines. Each VChannel and the
-CChannel preserve FIFO order. A PChannel-wide task orders all lanes. BARRIER
-holds later in-scope L1/L0 persistence until the local consuming ACK succeeds.
+CChannel preserve FIFO order. Every PChannel-wide task, including ForcePromote,
+waits for all earlier consuming ACKs and gates all later ACKs on that PChannel.
+The standby therefore registers earlier replicated tasks before promotion
+takes its repair snapshot. BARRIER holds later in-scope L1/L0 persistence
+until the local consuming ACK succeeds.
+
+No production DDL registers a business AckOnce callback. CommitImport exposes
+durable business-channel ACK positions through the broadcaster until AckAll
+persists the fences in `ImportJob.TransformCommitTimeticks` and the task
+reaches durable TOMBSTONE. TruncateCollection uses SYNC_UP. Compaction queries
+the broadcaster for active truncates by collection ID. Each BroadcastID stays
+indexed until its own TOMBSTONE is durable, including after recovery and when
+truncates overlap.
 See [Broadcast ACK ordering modes](broadcast_ack_mode.md).
 Standalone QueryView notifications use independent goroutines.
 See the
@@ -295,3 +307,13 @@ feature branch receives a reader, writer, migration path, or fallback.
     require Summary persistence.
 13. The current L0 consumer rebuilds unfinished Delete handles from WAL replay.
     The alternative Summary L0 consumer needs a barrier to expose pre-checkpoint Deletes.
+
+Broadcast synchronization is selected by the common [ACK ordering mode](broadcast_ack_mode.md),
+which supersedes the deprecated `ack_sync_up` bool and supplies two-way Flush isolation.
+
+### Broadcast ACK execution lanes
+
+BroadcastAck queues callbacks in VChannel order, with an independent CChannel
+lane. PChannel-level requests additionally order all local business shards. ACK
+RPC waiting/retry never holds a NodeScheduler worker. The coordinator persists
+shard ACKs and runs AckAll in CChannel/ResourceKey order. See [Broadcast Ack](broadcast_ack_module.md).

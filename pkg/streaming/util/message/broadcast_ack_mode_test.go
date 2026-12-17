@@ -77,6 +77,7 @@ func TestBroadcastAckModesCompatibilityAndReplay(t *testing.T) {
 	field := (&messagespb.BroadcastHeader{}).ProtoReflect().Descriptor().Fields().ByName("ack_sync_up")
 	require.True(t, field.Options().(*descriptorpb.FieldOptions).GetDeprecated())
 	require.EqualValues(t, 4, field.Number())
+	require.True(t, field.ContainingMessage().ReservedRanges().Has(6))
 }
 
 func TestBroadcastAckModeUnknownIsUnsupported(t *testing.T) {

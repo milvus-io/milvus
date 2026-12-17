@@ -138,6 +138,7 @@ func TestUniqueSortResourceKeys(t *testing.T) {
 		message.NewSharedDBNameResourceKey("test_db_1"),
 		message.NewSharedDBNameResourceKey("test_db_1"),
 		message.NewSharedDBNameResourceKey("test_db_2"),
+		message.NewExclusiveDBNameResourceKey("test_db_2"),
 		message.NewExclusiveCollectionNameResourceKey("test_db_1", "test_collection_11"),
 		message.NewExclusiveCollectionNameResourceKey("test_db_1", "test_collection_11"),
 		message.NewExclusiveCollectionNameResourceKey("test_db_1", "test_collection_12"),
@@ -159,7 +160,7 @@ func TestUniqueSortResourceKeys(t *testing.T) {
 			message.NewExclusiveCollectionNameResourceKey("test_db_2", "test_collection_21"),
 			message.NewExclusiveCollectionNameResourceKey("test_db_2", "test_collection_22"),
 			message.NewSharedDBNameResourceKey("test_db_1"),
-			message.NewSharedDBNameResourceKey("test_db_2"),
+			message.NewExclusiveDBNameResourceKey("test_db_2"),
 			message.NewSharedClusterResourceKey(),
 		})
 	}

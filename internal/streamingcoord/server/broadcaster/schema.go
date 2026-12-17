@@ -10,7 +10,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
-	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 )
 
 // SchemaTarget is a snapshot of the earliest unfinished durable schema
@@ -112,18 +111,12 @@ func (b *broadcastTask) pendingSchemaTarget() *SchemaTarget {
 		// immutable index snapshots; only the ACK checkpoints change on save.
 		b.schemaForTarget = schema
 	}
-	snapshot := &SchemaTarget{
+	return &SchemaTarget{
 		CollectionID: b.schemaCollectionID,
 		BroadcastID:  b.header().BroadcastID,
 		Schema:       b.schemaForTarget,
-		TimeTicks:    make(map[string]uint64),
+		TimeTicks:    businessAckTimeTicks(b),
 	}
-	for i, channel := range b.header().VChannels {
-		if tick := b.task.AckedCheckpoints[i].GetTimeTick(); !funcutil.IsControlChannel(channel) && tick != 0 {
-			snapshot.TimeTicks[channel] = tick
-		}
-	}
-	return snapshot
 }
 
 func (bm *broadcastTaskManager) GetPendingSchemaTarget(collectionID int64) (*SchemaTarget, error) {

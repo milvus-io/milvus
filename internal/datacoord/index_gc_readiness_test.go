@@ -176,8 +176,6 @@ func newIndexGCReadinessServer(t *testing.T, secondIndex bool) (*Server, *model.
 
 func patchIndexGCReadinessExternalIO(t *testing.T, s *Server, catalog *indexGCReadinessCatalog, fileFailure bool) {
 	t.Helper()
-	// Keep the real collector and real index metadata methods. Only storage
-	// discovery/removal is substituted so failures are deterministic.
 	discovery := mockey.Mock((*gc.GarbageCollector).GetDroppedSegmentIndexFiles).To(func(_ *gc.GarbageCollector, _ context.Context, _ *packed.ManifestIOContext, segmentID int64) ([]*model.SegmentIndexSummary, map[string]struct{}, gc.GcBlockReason) {
 		indexes := s.indexMeta.GetAllSegmentIndexSummaries(segmentID)
 		sort.Slice(indexes, func(i, j int) bool { return indexes[i].IndexID < indexes[j].IndexID })

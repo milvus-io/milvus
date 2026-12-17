@@ -35,6 +35,7 @@ import (
 	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -117,13 +118,14 @@ func (s *L0CompactionTaskSuite) TestSaveSegmentMetaUpdatesLatestDataViewWithoutV
 			Level:         datapb.SegmentLevel_L0,
 		},
 		{
-			ID:            200,
-			CollectionID:  1,
-			PartitionID:   10,
-			InsertChannel: "ch-1",
-			State:         commonpb.SegmentState_Flushed,
-			Level:         datapb.SegmentLevel_L1,
-			ManifestPath:  packed.MarshalManifestPath(manifestBasePath, 3),
+			ID:             200,
+			CollectionID:   1,
+			PartitionID:    10,
+			InsertChannel:  "ch-1",
+			State:          commonpb.SegmentState_Flushed,
+			Level:          datapb.SegmentLevel_L1,
+			StorageVersion: storage.StorageV3,
+			ManifestPath:   packed.MarshalManifestPath(manifestBasePath, 3),
 		},
 	} {
 		s.Require().NoError(mt.AddSegment(ctx, meta.NewSegmentInfo(segment)))
@@ -161,7 +163,7 @@ func (s *L0CompactionTaskSuite) TestSaveSegmentMetaUpdatesLatestDataViewWithoutV
 		InputSegments: []int64{100, 101},
 		Pos:           &msgpb.MsgPosition{Timestamp: 800},
 	}, nil, mt, s.compactionTaskMeta)
-	task.CommittedV3Manifests[200] = packed.MarshalManifestPath(manifestBasePath, 4)
+	meta.NewFakeManifestStore(s.T())
 	output := []*datapb.CompactionSegment{{
 		SegmentID: 200,
 		Deltalogs: []*datapb.FieldBinlog{{

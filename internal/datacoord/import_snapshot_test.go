@@ -39,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -93,14 +94,16 @@ func TestBroadcastSnapshotImportLargeMetadataReference(t *testing.T) {
 }
 
 func TestCreateImportJobFromAckBackupListingError(t *testing.T) {
-	s := &Server{meta: &meta.Meta{}}
+	s := &Server{meta: meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 1})}
+	s.handler = &ServerHandler{s: s}
 	s.stateCode.Store(commonpb.StateCode_Healthy)
 	listing := mockey.Mock(bulkimport.ListBinlogImportRequestFiles).Return([]*internalpb.ImportFile(nil), merr.ErrIoKeyNotFound).Build()
 	defer listing.UnPatch()
 	wal := message.NewImportMessageBuilderV1().WithHeader(&message.ImportMessageHeader{}).
 		WithBody(&msgpb.ImportMsg{
-			Files:   []*msgpb.ImportFile{{Paths: []string{"root/insert_log", "root/delta_log"}}},
-			Options: map[string]string{importutilv2.BackupFlag: "true"},
+			CollectionID: 1,
+			Files:        []*msgpb.ImportFile{{Paths: []string{"root/insert_log", "root/delta_log"}}},
+			Options:      map[string]string{importutilv2.BackupFlag: "true"},
 		}).WithBroadcast([]string{"target_v1"}).MustBuildBroadcast()
 	resp, err := s.createImportJobFromAck(context.Background(), message.BroadcastResultImportMessageV1{
 		Message: message.MustAsBroadcastImportMessageV1(wal),
@@ -141,6 +144,7 @@ func TestSnapshotImportAckCollectionUnavailable(t *testing.T) {
 			} else {
 				require.NoError(t, err, "a dropped collection must not retry the ACK forever")
 			}
+			require.Zero(t, allocation.Times())
 		})
 	}
 }
@@ -149,7 +153,8 @@ func TestSnapshotImportAckFailure(t *testing.T) {
 	type ackHandler struct{ meta.Handler }
 	type ackAllocator struct{ allocator.Allocator }
 	type ackMeta struct{ bulkimport.ImportMeta }
-	handlerPatch := mockey.Mock((*ackHandler).GetCollection).Return(&meta.CollectionInfo{ID: 1, VChannelNames: []string{"target_v1"}}, nil).Build()
+	collection := &meta.CollectionInfo{ID: 1, VChannelNames: []string{"target_v1"}}
+	handlerPatch := mockey.Mock((*ackHandler).GetCollection).Return(collection, nil).Build()
 	defer handlerPatch.UnPatch()
 	allocatorPatch := mockey.Mock((*ackAllocator).AllocN).Return(int64(100), int64(110), nil).Build()
 	defer allocatorPatch.UnPatch()
@@ -186,6 +191,9 @@ func TestSnapshotImportAckFailure(t *testing.T) {
 			body.Options[importutilv2.EZK] = "ack-ezk-secret"
 			switch mode {
 			case "missing_uri":
+				// A durable malformed request is terminal even during restore.
+				collection.State = etcdpb.CollectionState_CollectionRestoring
+				defer func() { collection.State = etcdpb.CollectionState_CollectionCreated }()
 				delete(body.Options, importutilv2.SnapshotSourceURI)
 			case "missing_layout":
 				delete(body.Options, importutilv2.SnapshotLayout)

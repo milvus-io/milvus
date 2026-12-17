@@ -512,6 +512,10 @@ message SegmentInfo {
   // Persisted atomically with manifest_path so crash recovery recognizes an applied
   // refresh patch even if a subsequent index or stats commit advances manifest_path.
   int64 last_external_refresh_job_id = 45;
+  // First TruncateCollection or DropPartition invalidating this L0 on its
+  // local insert_channel. Zero means no recorded DDL cut. Compaction alone
+  // does not invalidate deletes needed by an older manifest.
+  uint64 l0_invalidated_at_timetick = 46;
 }
 
 // Completed index inventory. File ownership remains in the pinned manifest.
@@ -1404,6 +1408,8 @@ message QueryCopySegmentResponse {
   string reason = 4;
   repeated CopySegmentResult segment_results = 5;  // Complete segment and index metadata
   int64 slots = 6;
+  // Execution error, separate from the Query RPC status. Absent on older workers.
+  common.Status failure_status = 7;
 }
 
 message DropCopySegmentRequest {
@@ -1596,6 +1602,7 @@ message CopySegmentJob {
   map<string, string> channel_mapping = 25; // Source -> target channels for idempotent segment registration.
   // Stable plan identities for restore-owned L0 materialization, keyed by channel/partition.
   map<string, int64> restore_compaction_plans = 26;
+  int64 snapshot_id = 27; // Source snapshot identity, retained across asynchronous job recovery.
 }
 
 message ImportJob {
@@ -2224,6 +2231,8 @@ message SnapshotInfo {
   // Per-channel snapshot boundaries. Each position records the seek point used
   // to decide which segments from that channel are included in the snapshot.
   repeated msg.MsgPosition channel_seek_positions = 13;
+  // True when this snapshot generation was created via a replicable WAL broadcast.
+  bool replicable = 14;
 }
 
 // StorageV2SegmentManifest maps a segment ID to its plain manifest object path.

@@ -35,6 +35,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore"
 	kvcatalog "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -471,6 +472,7 @@ func TestSegmentChangeRecovery_RejectsUnsafePartialPublish(t *testing.T) {
 				parent.CollectionID = 11
 				require.NoError(t, m.AddSegment(ctx, parent))
 			case "invalid_manifest":
+				partial.StorageVersion = storage.StorageV3
 				partial.ManifestPath = "invalid"
 			case "allocator_failure":
 				g.Source = model.SegmentChangeSourceMixCompaction

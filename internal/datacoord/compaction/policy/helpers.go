@@ -26,13 +26,31 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 )
 
+// HasPendingTruncate also applies to manual compactions, which may bypass
+// the collection's automatic compaction setting.
+func HasPendingTruncate(collectionID int64) bool {
+	return broadcast.HasPendingBroadcast(collectionID, message.MessageTypeTruncateCollection)
+}
+
+// HasPendingSnapshot protects imports committed after a shard was pinned
+// until the snapshot's references have been durably published.
+func HasPendingSnapshot(collectionID int64) bool {
+	return broadcast.HasPendingBroadcast(collectionID, message.MessageTypeCreateSnapshot)
+}
+
+func HasPendingTruncateOrSnapshot(collectionID int64) bool {
+	return HasPendingTruncate(collectionID) || HasPendingSnapshot(collectionID)
+}
+
 func IsCollectionAutoCompactionEnabled(coll *meta.CollectionInfo) bool {
-	if coll == nil {
+	if coll == nil || HasPendingTruncateOrSnapshot(coll.ID) {
 		return false
 	}
 	if coll.IsExternal() {
@@ -265,7 +283,7 @@ type CompactionInfo struct {
 // getCollectionAutoCompactionEnabled returns whether auto compaction for collection is enabled.
 // if not set, returns global auto compaction config.
 func GetCollectionAutoCompactionEnabled(properties []*commonpb.KeyValuePair) (bool, error) {
-	// when collection is on truncating, disable auto compaction.
+	// Older coordinators leave this property until truncate AckAll succeeds.
 	if _, ok := common.GetStringValue(properties, common.CollectionOnTruncatingKey); ok {
 		return false, nil
 	}

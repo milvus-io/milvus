@@ -11,6 +11,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	qvresource "github.com/milvus-io/milvus/internal/views/coord/resource"
+	pb "github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -20,7 +21,7 @@ import (
 func TestSchemaPublicationRetry(t *testing.T) {
 	channel := funcutil.GetControlChannel("test")
 	raw := message.NewAlterCollectionMessageBuilderV2().WithHeader(&messagespb.AlterCollectionMessageHeader{
-		CollectionId: 1, UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{message.FieldMaskCollectionSchema}},
+		CollectionId: 1, CacheExpirations: &messagespb.CacheExpirations{}, UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{message.FieldMaskCollectionSchema}},
 	}).WithBody(&messagespb.AlterCollectionMessageBody{Updates: &messagespb.AlterCollectionMessageUpdates{
 		Schema: &schemapb.CollectionSchema{Version: 2},
 	}}).WithBroadcast([]string{channel}).MustBuildBroadcast()
@@ -40,7 +41,7 @@ func TestSchemaPublicationRetry(t *testing.T) {
 			case "superseded replay":
 				published.SchemaVersion, published.UpdateTimestamp = 3, 120
 			}
-			mockey.Mock((*MetaTable).GetCollectionByIDWithMaxTs).Return(published, nil).Build()
+			mt := &MetaTable{collID2Meta: map[int64]*model.Collection{1: published}}
 			var order []string
 			failure := merr.WrapErrServiceUnavailableMsg("injected transient failure")
 			mockey.Mock((*qvresource.Resources).PrepareSchema).To(func(_ *qvresource.Resources, _ context.Context, _ int64, old, target *schemapb.CollectionSchema) error {
@@ -68,8 +69,14 @@ func TestSchemaPublicationRetry(t *testing.T) {
 				}
 				order = append(order, "retire")
 			}).Build()
-			callback := &DDLCallback{Core: newTestCore(withMeta(&MetaTable{}))}
-			err := callback.prepareAndPublishCollectionSchema(t.Context(), result)
+			callback := &DDLCallback{Core: newTestCore(withMeta(mt))}
+			if scenario == "success" {
+				published.State = pb.CollectionState_CollectionRestoring
+				require.ErrorIs(t, callback.alterCollectionV2AckCallback(t.Context(), result), merr.ErrServiceNotReady)
+				require.Empty(t, order)
+				published.State = pb.CollectionState_CollectionCreated
+			}
+			err := callback.alterCollectionV2AckCallback(t.Context(), result)
 			switch scenario {
 			case "prepare fails":
 				require.ErrorIs(t, err, failure)
@@ -90,16 +97,18 @@ func TestSchemaPublicationRetry(t *testing.T) {
 
 func TestSchemaPublicationReplayAfterCollectionDrop(t *testing.T) {
 	mockey.PatchConvey("dropped collection does not re-enter handoff or side effects", t, func() {
-		mockey.Mock((*MetaTable).GetCollectionByIDWithMaxTs).Return(nil, merr.WrapErrCollectionNotFound(1)).Build()
+		mt := &MetaTable{collID2Meta: make(map[int64]*model.Collection)}
 		raw := message.NewAlterCollectionMessageBuilderV2().WithHeader(&messagespb.AlterCollectionMessageHeader{
 			CollectionId: 1, UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{message.FieldMaskCollectionSchema}},
 		}).WithBody(&messagespb.AlterCollectionMessageBody{Updates: &messagespb.AlterCollectionMessageUpdates{
 			Schema: &schemapb.CollectionSchema{Version: 2},
 		}}).WithBroadcast([]string{funcutil.GetControlChannel("test")}).MustBuildBroadcast()
-		callback := &DDLCallback{Core: newTestCore(withMeta(&MetaTable{}))}
+		callback := &DDLCallback{Core: newTestCore(withMeta(mt))}
 		result := message.BroadcastResultAlterCollectionMessageV2{Message: message.MustAsBroadcastAlterCollectionMessageV2(raw)}
 		require.ErrorIs(t, callback.prepareAndPublishCollectionSchema(t.Context(), result), errAlterCollectionNotFound)
 		// Broker and QueryView resources are deliberately absent: none should be used.
+		require.NoError(t, callback.alterCollectionV2AckCallback(t.Context(), result))
+		mt.collID2Meta[1] = &model.Collection{CollectionID: 1, State: pb.CollectionState_CollectionDropping}
 		require.NoError(t, callback.alterCollectionV2AckCallback(t.Context(), result))
 	})
 }

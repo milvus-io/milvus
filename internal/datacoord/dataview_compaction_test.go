@@ -37,6 +37,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+const admissionChannel = "p_1v0"
+
 func compactionAdmissionMeta(t *testing.T) *meta.Meta {
 	t.Helper()
 	p := paramtable.Get()
@@ -58,14 +60,14 @@ func compactionAdmissionMeta(t *testing.T) *meta.Meta {
 	manager, err := dataview.RecoverManager(ctx, catalog, func(context.Context, int64) (bool, error) { return true, nil }, m.LoadableProjection, nil, nil)
 	require.NoError(t, err)
 	m.DataViewManager = manager
-	_, err = manager.OnCreateCollection(ctx, dataview.CreateCollectionDataViewEvent{CollectionID: 1, VChannels: []string{"v1"}, TransformStarts: map[string]uint64{"v1": 50}})
+	_, err = manager.OnCreateCollection(ctx, dataview.CreateCollectionDataViewEvent{CollectionID: 1, VChannels: []string{admissionChannel}, TransformStarts: map[string]uint64{admissionChannel: 50}})
 	require.NoError(t, err)
 	return m
 }
 
 func admissionSegment(id int64, parents ...int64) *meta.SegmentInfo {
 	return meta.NewSegmentInfo(&datapb.SegmentInfo{
-		ID: id, CollectionID: 1, PartitionID: 1, InsertChannel: "v1", Level: datapb.SegmentLevel_L1,
+		ID: id, CollectionID: 1, PartitionID: 1, InsertChannel: admissionChannel, Level: datapb.SegmentLevel_L1,
 		State: commonpb.SegmentState_Flushed, NumOfRows: 2000, CompactionFrom: parents,
 		CreatedByCompaction: len(parents) > 0, IsSorted: true, TransformStartAfterTimetick: 50,
 		Binlogs: []*datapb.FieldBinlog{{FieldID: 1, Binlogs: []*datapb.Binlog{{LogID: id}}}},
@@ -140,7 +142,7 @@ func TestDataViewCompactionAdmissionAllOutputsAndAllIndexes(t *testing.T) {
 	m.IndexCatalog.(*index.IndexMeta).Indexes[1][13] = &model.Index{CollectionID: 1, FieldID: 3, IndexID: 13}
 	require.Equal(t, after, admissionRecompute(t, m, 3, 4))
 	// Recovery receives the persisted admission frontier, too.
-	recovered, err := dataview.RecoverManager(t.Context(), m.Catalog, func(context.Context, int64) (bool, error) { return true, nil }, m.LoadableProjection, []int64{1}, map[int64][]string{1: {"v1"}})
+	recovered, err := dataview.RecoverManager(t.Context(), m.Catalog, func(context.Context, int64) (bool, error) { return true, nil }, m.LoadableProjection, []int64{1}, map[int64][]string{1: {admissionChannel}})
 	require.NoError(t, err)
 	m.DataViewManager = recovered
 	require.Equal(t, after, admissionRecompute(t, m, 3, 4))

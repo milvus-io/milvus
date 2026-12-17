@@ -3742,38 +3742,25 @@ func (m *Meta) GetSegmentsMetrics(collectionID int64) []*metricsinfo.Segment {
 }
 
 func (m *Meta) DropSegmentsOfPartition(ctx context.Context, partitionIDs []int64) error {
-	locks := newSegmentLockSet(m.GetSegmentLocks())
-	defer locks.release()
-	selected := lockSelection(locks, func() []int64 {
-		var ids []int64
-		for _, seg := range m.Segments.GetSegments() {
-			if Contains(partitionIDs, seg.PartitionID) {
-				ids = append(ids, seg.GetID())
-			}
+	return m.DropPartitionSegmentsInChannel(ctx, "", partitionIDs)
+}
+
+func (m *Meta) DropPartitionSegmentsInChannel(ctx context.Context, channel string, partitionIDs []int64) error {
+	return m.DropPartitionSegmentsAt(ctx, channel, partitionIDs, 0)
+}
+
+// DropPartitionSegmentsAt runs at AckAll after earlier CommitImports publish.
+// Uncommitted imports also leave the partition. Legacy cleanup has no local cut.
+func (m *Meta) DropPartitionSegmentsAt(ctx context.Context, channel string, partitionIDs []int64, tick uint64) error {
+	return m.retireSegments(channel, tick, func(seg *SegmentInfo) bool {
+		return Contains(partitionIDs, seg.PartitionID)
+	}, func(segments []*datapb.SegmentInfo) error {
+		actions := make([]metastore.UpdateAction, 0, len(segments))
+		for _, segment := range segments {
+			actions = append(actions, metastore.UpdateSegment(segment))
 		}
-		return ids
+		return m.Catalog.Update(ctx, actions...)
 	})
-
-	modSegments := make([]*SegmentInfo, 0)
-	segments := make([]*datapb.SegmentInfo, 0)
-	for _, id := range selected {
-		if seg := m.Segments.GetSegment(id); seg != nil {
-			clonedSeg := seg.Clone()
-			UpdateSegState(clonedSeg, commonpb.SegmentState_Dropped)
-			modSegments = append(modSegments, clonedSeg)
-			segments = append(segments, clonedSeg.SegmentInfo)
-		}
-	}
-
-	actions := make([]metastore.UpdateAction, 0, len(segments))
-	for _, segment := range segments {
-		actions = append(actions, metastore.UpdateSegment(segment))
-	}
-	if err := m.Catalog.Update(m.Ctx, actions...); err != nil {
-		return err
-	}
-	m.Segments.PublishSegments(modSegments)
-	return nil
 }
 
 func Contains(arr []int64, target int64) bool {
@@ -3792,43 +3779,75 @@ func (m *Meta) GetFileResources(ctx context.Context, resourceIDs ...int64) ([]*i
 	return m.Broker.GetFileResources(ctx, resourceIDs...)
 }
 
-// TruncateChannelByTime drops segments of a channel that were updated before the flush timestamp
+// TruncateChannelByTime retires the prefix through this VChannel's local cut.
 func (m *Meta) TruncateChannelByTime(ctx context.Context, vChannel string, flushTs uint64) error {
+	return m.retireSegments(vChannel, flushTs, func(seg *SegmentInfo) bool {
+		// A newly registered Growing segment can still lack a position at AckAll.
+		ts := SegmentEffectiveDmlTs(seg.SegmentInfo)
+		return (IsSegmentHealthy(seg) || seg.GetState() == commonpb.SegmentState_Dropped) &&
+			(ts > 0 || seg.GetState() != commonpb.SegmentState_Growing) && ts <= flushTs &&
+			!m.isInFlightImportSegment(seg)
+	}, func(segments []*datapb.SegmentInfo) error {
+		if err := metastore.AlterSegments(ctx, m.Catalog, segments); err != nil {
+			mlog.Warn(ctx, "Failed to batch set segments state to dropped", mlog.Err(err))
+			return err
+		}
+		return nil
+	})
+}
+
+// Staging clears IsImporting before the WAL commit timestamp is known.
+// Protect the group's members until publication or abort.
+func (m *Meta) isInFlightImportSegment(seg *SegmentInfo) bool {
+	if seg.GetIsImporting() || seg.GetState() == commonpb.SegmentState_Importing {
+		return true
+	}
+	m.groupMu.RLock()
+	defer m.groupMu.RUnlock()
+	gid, ok := m.stagedSegmentToGroup[seg.ID]
+	if !ok {
+		return false
+	}
+	g := m.segmentChangeGroups[gid]
+	return g != nil && !g.IsTerminal() && g.AwaitCommitFence
+}
+
+// Recheck the predicate under segment writer locks to account for concurrent
+// compaction output and newly staged imports.
+func (m *Meta) retireSegments(channel string, tick uint64, matches func(*SegmentInfo) bool, save func([]*datapb.SegmentInfo) error) error {
 	locks := newSegmentLockSet(m.GetSegmentLocks())
 	defer locks.release()
 	selected := lockSelection(locks, func() []int64 {
 		var ids []int64
-		for _, segment := range m.Segments.GetSegmentsBySelector(SegmentFilterFunc(IsSegmentHealthy), WithChannel(vChannel)) {
-			if SegmentEffectiveDmlTs(segment.SegmentInfo) <= flushTs && segment.GetState() != commonpb.SegmentState_Dropped {
-				ids = append(ids, segment.GetID())
+		m.Segments.RangeReused(func(seg *SegmentInfo) bool {
+			if (seg.GetState() == commonpb.SegmentState_Dropped && !needsL0Invalidation(seg, tick)) || !matches(seg) {
+				return true
 			}
-		}
+			ids = append(ids, seg.ID)
+			return true
+		}, WithChannel(channel))
 		return ids
 	})
-	segmentsToDrop := make([]*SegmentInfo, 0)
-
-	for _, id := range selected {
-		if segment := m.Segments.GetSegment(id); segment != nil {
-			cloned := segment.Clone()
-			UpdateSegState(cloned, commonpb.SegmentState_Dropped)
-			segmentsToDrop = append(segmentsToDrop, cloned)
-		}
-	}
-
-	if len(segmentsToDrop) == 0 {
+	if len(selected) == 0 {
 		return nil
 	}
-
-	segmentsProto := lo.Map(segmentsToDrop, func(seg *SegmentInfo, _ int) *datapb.SegmentInfo {
-		return seg.SegmentInfo
-	})
-	if err := metastore.AlterSegments(ctx, m.Catalog, segmentsProto); err != nil {
-		mlog.Warn(ctx, "Failed to batch set segments state to dropped", mlog.Err(err))
+	updates := make([]*SegmentInfo, 0, len(selected))
+	segments := make([]*datapb.SegmentInfo, 0, len(selected))
+	for _, id := range selected {
+		seg := m.Segments.GetSegment(id).Clone()
+		if needsL0Invalidation(seg, tick) {
+			seg.L0InvalidatedAtTimetick = tick
+		}
+		if seg.GetState() != commonpb.SegmentState_Dropped {
+			UpdateSegState(seg, commonpb.SegmentState_Dropped)
+		}
+		updates = append(updates, seg)
+		segments = append(segments, seg.SegmentInfo)
+	}
+	if err := save(segments); err != nil {
 		return err
 	}
-
-	m.Segments.PublishSegments(segmentsToDrop)
-
+	m.Segments.PublishSegments(updates)
 	return nil
 }
 
@@ -3848,4 +3867,16 @@ func writeUntilDone(ctx context.Context, write func(context.Context, ...metastor
 func retryUntilDone(ctx context.Context, fn func() error) error {
 	return retry.Do(ctx, fn, retry.AttemptAlways(), retry.MaxSleepTime(10*time.Second),
 		retry.RetryErr(func(error) bool { return true }))
+}
+
+// Compaction can retire a delete batch while an older pinned manifest still
+// needs it. Never give an unrelated, already dropped L0 a new visibility window.
+func needsL0Invalidation(seg *SegmentInfo, tick uint64) bool {
+	if tick == 0 || seg.GetLevel() != datapb.SegmentLevel_L0 || seg.GetIsImporting() || seg.GetState() == commonpb.SegmentState_Importing {
+		return false
+	}
+	if prior := seg.GetL0InvalidatedAtTimetick(); prior != 0 {
+		return tick < prior
+	}
+	return seg.GetState() != commonpb.SegmentState_Dropped || seg.GetCompacted()
 }

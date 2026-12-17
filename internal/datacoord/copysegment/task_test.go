@@ -1869,7 +1869,7 @@ func TestDeriveSnapshotSourceRootURI_ByLayout(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := deriveSnapshotSourceRootURI(tt.location, tt.layout)
+			got, err := DeriveSnapshotSourceRootURI(tt.location, tt.layout)
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, got)
 		})
@@ -2698,7 +2698,7 @@ func (s *CopySegmentTaskSuite) TestSyncCopySegmentTask_ForeignManifestIndexEntry
 
 	err := SyncCopySegmentTask(context.TODO(), task, resp, copyMeta, m, testCopyIndexMeta(m))
 	s.Require().Error(err)
-	s.ErrorIs(err, merr.ErrServiceInternal)
+	s.ErrorIs(err, merr.ErrDataIntegrity)
 	s.Contains(err.Error(), "2001", "the error must name the segment")
 	s.Contains(err.Error(), "5001", "the error must name the foreign index ID")
 
@@ -3692,6 +3692,42 @@ func TestInstallCopySegmentResultPreservesV3Stats(t *testing.T) {
 		assert.Equal(t, int64(8192), gotL0.GetStats().GetDeltaBinlogSize())
 		assert.Equal(t, int64(500), gotL0.GetStats().GetDeleteNumRows())
 		assert.Equal(t, int64(2), gotL0.GetStats().GetDeltaBinlogCount())
+	})
+
+	t.Run("pinned manifest supplies deletes alongside preserved insert stats", func(t *testing.T) {
+		for _, copied := range []*datapb.Statistics{{}, {DeleteNumRows: 1, DeltaBinlogCount: 1, DeltaBinlogSize: 300}} {
+			desc := &datapb.SegmentDescription{
+				StorageVersion: storage.StorageV3, NumOfRows: 2000, SegmentLevel: datapb.SegmentLevel_L1,
+				Stats: &datapb.Statistics{InsertBinlogSize: 8192, TimestampTo: 50},
+			}
+			mt, copyMeta, task, im := newHarness(RestoredSegmentInfo(desc, 1, 10, 2020, "ch1", 0, ResolveRestoreSegmentStats(desc)))
+			res := &datapb.CopySegmentResult{
+				SegmentId: 2020, ImportedRows: 2000, Stats: copied,
+				ManifestPath: packed.MarshalManifestPath("files/insert_log/1/10/2020", 1),
+			}
+			require.NoError(t, installCopySegmentResult(ctx, res, task, copyMeta, mt, im, nil, false))
+			got := mt.GetSegment(ctx, 2020).GetStats()
+			require.EqualValues(t, 8192, got.InsertBinlogSize)
+			require.Equal(t, copied.DeleteNumRows, got.DeleteNumRows)
+			require.Equal(t, copied.DeltaBinlogCount, got.DeltaBinlogCount)
+			require.Equal(t, copied.DeltaBinlogSize, got.DeltaBinlogSize)
+		}
+	})
+
+	t.Run("rewound columns get file statistics from the pinned copy", func(t *testing.T) {
+		desc := &datapb.SegmentDescription{
+			StorageVersion: storage.StorageV3, NumOfRows: 2000, SegmentLevel: datapb.SegmentLevel_L1,
+			Stats: &datapb.Statistics{TimestampTo: 50, NullCounts: map[int64]int64{5: 0}, ValidElementCounts: map[int64]int64{5: 20}},
+		}
+		mt, copies, task, im := newHarness(RestoredSegmentInfo(desc, 1, 10, 2020, "ch1", 0, ResolveRestoreSegmentStats(desc)))
+		result := &datapb.CopySegmentResult{
+			SegmentId: 2020, ImportedRows: 2000, ManifestPath: packed.MarshalManifestPath("files/insert_log/1/10/2020", 1),
+			Stats: &datapb.Statistics{InsertBinlogSize: 4096, InsertBinlogCount: 1, StatsBinlogSize: 100, Formats: []string{"parquet"}},
+		}
+		require.NoError(t, installCopySegmentResult(ctx, result, task, copies, mt, im, nil, false))
+		want := proto.CloneOf(desc.Stats)
+		proto.Merge(want, result.Stats)
+		require.True(t, proto.Equal(want, mt.GetSegment(ctx, 2020).GetStats()))
 	})
 
 	t.Run("legacy 3.07 restarted snapshot recovers exact physical stats from worker manifest copy", func(t *testing.T) {

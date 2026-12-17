@@ -201,7 +201,8 @@ func OptBuildBroadcastAckSyncUp() OptBuildBroadcast {
 	return OptBuildBroadcastAckMode(BroadcastAckModeSyncUp)
 }
 
-// OptBuildBroadcastAckBarrier also fences following Flush until durable ACK.
+// OptBuildBroadcastAckBarrier fences following Flush until durable ACK and pins
+// a local DataView at each business VChannel ACK until AckAll succeeds.
 func OptBuildBroadcastAckBarrier() OptBuildBroadcast {
 	return OptBuildBroadcastAckMode(BroadcastAckModeBarrier)
 }

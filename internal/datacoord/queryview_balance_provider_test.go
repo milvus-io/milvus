@@ -14,7 +14,9 @@ import (
 	catalogkv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/views/coord/balancer/api"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -143,4 +145,45 @@ func TestRefreshDataViewChecksCollectionMetaWithoutSnapshot(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestBroadcastDataViewsProtectExactVersionThroughGC(t *testing.T) {
+	mockey.PatchConvey("a pin and a recovered reference protect the same historical version", t, func() {
+		ctx := t.Context()
+		catalog := &catalogkv.Catalog{MetaKv: meta.NewMetaMemoryKV()}
+		manager, err := dataview.RecoverManager(ctx, catalog, func(context.Context, int64) (bool, error) { return true, nil }, nil, nil, nil)
+		require.NoError(t, err)
+		_, err = manager.OnCreateCollection(ctx, dataview.CreateCollectionDataViewEvent{CollectionID: 1, VChannels: []string{"p_1v0"}})
+		require.NoError(t, err)
+		segments := []dataview.LoadableSegment{{SegmentID: 10, PartitionID: 2, VChannel: "p_1v0", RowNum: 100}}
+		mockey.Mock((*meta.Meta).LoadableProjection).To(func(_ *meta.Meta, _ context.Context, _ int64, _ *viewpb.DataViewOfCollection) ([]dataview.LoadableSegment, error) {
+			return segments, nil
+		}).Build()
+		s := &Server{dataViewManager: manager, meta: &meta.Meta{}}
+		s.UpdateStateCode(commonpb.StateCode_Healthy)
+		source := s.BroadcastDataViews()
+		coll := &meta.CollectionInfo{State: etcdpb.CollectionState_CollectionCreating}
+		mockey.Mock((*meta.Meta).GetCollection).Return(coll).Build()
+		_, err = source.Pin(ctx, message.MessageTypeTruncateCollectionV2, 1, nil)
+		require.ErrorIs(t, err, merr.ErrServiceNotReady)
+		coll.State = etcdpb.CollectionState_CollectionCreated
+		pin, err := source.Pin(ctx, message.MessageTypeTruncateCollectionV2, 1, nil)
+		require.NoError(t, err)
+		version := pin.Version()
+		segments = nil
+		_, err = s.RefreshDataView(ctx, 1)
+		require.NoError(t, err)
+		require.NoError(t, manager.GarbageCollect(ctx, 1, 1))
+		recovered, err := source.Pin(ctx, message.MessageTypeTruncateCollectionV2, 1, version)
+		require.NoError(t, err)
+		require.NotNil(t, recovered)
+		pin.Deref()
+		require.NoError(t, manager.GarbageCollect(ctx, 1, 1))
+		require.Equal(t, []int64{10}, recovered.DataView().Shards[0].Partitions[0].SegmentIds)
+		recovered.Deref()
+		require.NoError(t, manager.GarbageCollect(ctx, 1, 1))
+		missing, err := source.Pin(ctx, message.MessageTypeTruncateCollectionV2, 1, version)
+		require.NoError(t, err)
+		require.Nil(t, missing)
+	})
 }
