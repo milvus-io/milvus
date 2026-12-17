@@ -14,6 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "segcore/json_stats/JsonStatsLoadPlan.h"
 #include "segcore/storagev2translator/JsonStatsTranslator.h"
 
 #include <utility>
@@ -152,7 +153,9 @@ JsonStatsTranslator::get_cells(
     if (!info_proto_->warmup_policy().empty()) {
         config[milvus::index::WARMUP] = info_proto_->warmup_policy();
     }
-    config[milvus::index::INDEX_SIZE] = info_proto_->stats_size();
+    config[milvus::index::INDEX_SIZE] =
+        milvus::segcore::JsonStatsLoadPlan::Prepare(*info_proto_)
+            .shared_index_bytes;
     if (!info_proto_->base_path().empty()) {
         config[STATS_BASE_PATH_KEY] = info_proto_->base_path();
     }

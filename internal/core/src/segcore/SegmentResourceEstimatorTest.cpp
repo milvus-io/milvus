@@ -37,6 +37,7 @@
 #include "index/LoadResource.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/load_action/LoadJsonStatsAction.h"
+#include "segcore/json_stats/JsonStatsLoadPlan.h"
 #include "segcore/load_action/LoadExecutionContext.h"
 #include "segcore/load_resource/LoadResourceOpEstimators.h"
 #include "segcore/memory_planner.h"
@@ -636,6 +637,24 @@ TEST_F(SegmentResourceEstimatorTest,
     EXPECT_EQ(cost.profile.added_usage.memory_bytes, 2 * sample.bytes);
     EXPECT_EQ(cost.profile.added_usage.disk_bytes, sample.bytes);
     EXPECT_GT(estimate.profile.added_usage.disk_bytes, 0);
+}
+
+TEST_F(SegmentResourceEstimatorTest, JsonComponentSizesRequireConsistentTotal) {
+    proto::indexcgo::LoadJsonKeyIndexInfo info;
+    info.set_stats_size(100);
+    EXPECT_EQ(JsonStatsLoadPlan::Prepare(info).shared_index_bytes, 100);
+    auto* sizes = info.mutable_sizes();
+    sizes->set_metadata_bytes(10);
+    sizes->set_shredding_bytes(60);
+    sizes->set_shared_index_bytes(30);
+    const auto plan = JsonStatsLoadPlan::Prepare(info);
+    EXPECT_EQ(plan.shared_index_bytes, 30);
+    EXPECT_EQ(plan.metadata_bytes, 10);
+    EXPECT_EQ(plan.shredding_bytes, 60);
+    sizes->set_shredding_bytes(INT64_MAX);
+    EXPECT_EQ(JsonStatsLoadPlan::Prepare(info).shared_index_bytes, 100);
+    sizes->set_shredding_bytes(-1);
+    EXPECT_EQ(JsonStatsLoadPlan::Prepare(info).metadata_bytes, 0);
 }
 
 TEST_F(SegmentResourceEstimatorTest, JsonBatchWidthBoundsScratch) {
