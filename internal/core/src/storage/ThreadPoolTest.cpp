@@ -104,6 +104,26 @@ TEST_F(ThreadPoolTest, UrgentRoundsPreserveLoadProgress) {
     EXPECT_EQ(order, expected);
 }
 
+TEST_F(ThreadPoolTest, ExplicitWarmupPriorityOverridesInheritedUrgent) {
+    OpContext demand;
+    demand.runtime_load_priority = kUrgentRuntimeLoadPriority;
+    storage::ScopedLoadSequence parent(&demand);
+    ThreadPool pool(0.25, "prefetch", true);
+    auto key = pool.Submit([&] {
+                       OpContext background(demand.cancellation_token,
+                                            demand.sequence_id);
+                       background.runtime_load_priority =
+                           proto::common::LoadPriority::LOW;
+                       storage::ScopedLoadSequence child(&background, &pool);
+                       return storage::CurrentLoadSchedulingKey();
+                   })
+                   .get();
+    EXPECT_EQ(key.sequence, demand.sequence_id);
+    EXPECT_EQ(key.priority, storage::LoadSchedulingPriority::Low);
+    EXPECT_EQ(storage::CurrentLoadSchedulingKey().priority,
+              storage::LoadSchedulingPriority::Urgent);
+}
+
 TEST_F(ThreadPoolTest, UrgentBindingSurvivesCrossPoolSubmission) {
     ThreadPool read(0.25, "read", true);
     ThreadPool write(0.25, "write", true);

@@ -257,9 +257,12 @@ FillRetrieveFieldsOrdered(CSegmentInterface* segments,
 
             auto dynamic_field_id = plan->schema_->get_dynamic_field_id();
 
-            auto materialize_segment = [&](RetrieveSegmentFields&
+            auto materialize_segment = [&,
+                                        sequence =
+                                            milvus::OpContext{}.sequence_id](
+                                           RetrieveSegmentFields&
                                                materialized) {
-                milvus::OpContext op_ctx(cancel_token);
+                milvus::OpContext op_ctx(cancel_token, sequence);
                 op_ctx.runtime_load_priority =
                     milvus::kUrgentRuntimeLoadPriority;
                 auto read_lease =

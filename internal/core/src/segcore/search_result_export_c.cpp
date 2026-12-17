@@ -1065,11 +1065,14 @@ MaterializeOrderedFields(
         it->second.segment_offsets.push_back(result_seg_offsets[position]);
     }
 
-    auto materialize_one = [&](OrderedSegmentFields& materialized) {
+    auto materialize_one = [&, sequence = milvus::OpContext{}.sequence_id](
+                               OrderedSegmentFields& materialized) {
         auto segment = static_cast<milvus::segcore::SegmentInternalInterface*>(
             materialized.search_result->segment_);
         AssertInfo(segment != nullptr, "search result has no segment");
-        materialize_segment_fields(segment, materialized);
+        milvus::OpContext op_ctx(cancel_token, sequence);
+        op_ctx.runtime_load_priority = milvus::kUrgentRuntimeLoadPriority;
+        materialize_segment_fields(segment, materialized, &op_ctx);
     };
 
     milvus::segcore::MaterializeOutputSegments(
@@ -1287,19 +1290,16 @@ FillOutputFieldsOrderedImpl(CSearchResult* search_results,
             result_seg_offsets,
             total_rows,
             cancel_token,
-            [plan, &cancel_token](
-                milvus::segcore::SegmentInternalInterface* segment,
-                OrderedSegmentFields& materialized) {
+            [plan](milvus::segcore::SegmentInternalInterface* segment,
+                   OrderedSegmentFields& materialized,
+                   milvus::OpContext* op_ctx) {
                 SearchResult output;
                 output.segment_ = segment;
                 output.seg_offsets_ = materialized.segment_offsets;
                 output.distances_.resize(output.seg_offsets_.size());
                 output.read_snapshot_ =
                     materialized.search_result->read_snapshot_;
-                milvus::OpContext op_ctx(cancel_token);
-                op_ctx.runtime_load_priority =
-                    milvus::kUrgentRuntimeLoadPriority;
-                segment->FillTargetEntry(plan, output, &op_ctx);
+                segment->FillTargetEntry(plan, output, op_ctx);
                 materialized.fields = std::move(output.output_fields_data_);
                 materialized.scanned_remote_bytes =
                     output.search_storage_cost_.scanned_remote_bytes;
@@ -1422,20 +1422,18 @@ FillFieldsOrderedAsArrowRecordBatchImpl(
             result_seg_offsets,
             total_rows,
             cancel_token,
-            [plan, &requested_field_ids, &cancel_token](
+            [plan, &requested_field_ids](
                 milvus::segcore::SegmentInternalInterface* segment,
-                OrderedSegmentFields& materialized) {
+                OrderedSegmentFields& materialized,
+                milvus::OpContext* op_ctx) {
                 auto snapshot = materialized.search_result->read_snapshot_;
                 if (!snapshot) {
                     snapshot = segment->CaptureReadSnapshot();
                 }
-                milvus::OpContext op_ctx(cancel_token);
-                op_ctx.runtime_load_priority =
-                    milvus::kUrgentRuntimeLoadPriority;
                 auto fetched_fields = milvus::segcore::FetchOutputFields(
                     requested_field_ids,
                     segment->get_segment_id(),
-                    &op_ctx,
+                    op_ctx,
                     [plan, segment, snapshot, &materialized](
                         milvus::FieldId field_id,
                         milvus::OpContext* field_ctx) {
