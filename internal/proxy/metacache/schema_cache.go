@@ -32,9 +32,21 @@ func loadCollectionSchema(ctx context.Context, collection *milvuspb.DescribeColl
 	if err != nil {
 		return nil, err
 	}
+	return NewSchemaInfo(userCollectionSchema(full))
+}
+
+// GetUserWriteSchema returns the write snapshot with the field visibility used by clients.
+func (info *CollectionInfo) GetUserWriteSchema(ctx context.Context) (*schemapb.CollectionSchema, error) {
+	full, err := info.GetWriteSchema(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return userCollectionSchema(full), nil
+}
+
+func userCollectionSchema(full *SchemaInfo) *schemapb.CollectionSchema {
 	// Only the protobuf envelope and field slice are detached. Field nodes stay
-	// shared and immutable; build the read indices once for this cache entry so
-	// name lookup has the same visibility as field enumeration.
+	// shared and immutable.
 	schema := schemautil.ShallowSchema(full.CollectionSchema)
 	schema.Fields = make([]*schemapb.FieldSchema, 0, len(full.GetFields()))
 	for _, field := range full.GetFields() {
@@ -42,5 +54,5 @@ func loadCollectionSchema(ctx context.Context, collection *milvuspb.DescribeColl
 			schema.Fields = append(schema.Fields, field)
 		}
 	}
-	return NewSchemaInfo(schema)
+	return schema
 }
