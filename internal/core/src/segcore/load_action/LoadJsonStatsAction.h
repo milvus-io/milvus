@@ -21,7 +21,5 @@
 
 namespace milvus::segcore {
 void
-AppendJsonStatsWaves(const decltype(LoadDiff::json_stats_to_load)& batch,
-                     size_t width,
-                     LoadActions& out);
+AppendJsonStatsBatch(bool replace, size_t width, LoadActions& out);
 }  // namespace milvus::segcore

@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include "segcore/load_action/LoadJsonStatsAction.h"
+#include "common/Utils.h"
 #include "segcore/json_stats/JsonStatsLoadPlan.h"
 #include "storage/ThreadPools.h"
 #include "cachinglayer/Manager.h"
@@ -24,9 +25,9 @@
 namespace milvus::segcore {
 void
 LoadExecutionContext::InstallJsonStats(
-    const decltype(LoadDiff::json_stats_to_load)& files) {
+    const decltype(LoadDiff::json_stats_to_load)& files, size_t width) {
     segment.LoadBatchJsonKeyIndexes(
-        op_ctx, files, segment_load_info, schema_snapshot, committer);
+        op_ctx, files, width, segment_load_info, schema_snapshot, committer);
 }
 
 namespace {
@@ -34,18 +35,21 @@ using JsonBatch = decltype(LoadDiff::json_stats_to_load);
 
 class LoadJsonStatsAction final : public ILoadAction {
  public:
-    explicit LoadJsonStatsAction(JsonBatch files)
-        : ILoadAction(Phase::JsonStats), files_(std::move(files)) {
+    LoadJsonStatsAction(bool replace, size_t width)
+        : ILoadAction(Phase::JsonStats), replace_(replace), width_(width) {
     }
 
     void
     Estimate(LoadEstimateContext& ctx) const override {
-        load_resource::MemoryDiskBytes scratch;
+        const auto& files = Files(ctx.diff);
+        std::vector<uint64_t> memory_peaks, disk_peaks;
+        memory_peaks.reserve(files.size());
+        disk_peaks.reserve(files.size());
         auto& cache = cachinglayer::Manager::GetInstance();
         const bool background =
             cache.isEvictionEnabled() && cache.GetPrefetchPool();
         const auto& logs = ctx.target.GetJsonKeyStatsLogs();
-        for (const auto& [id, load] : files_) {
+        for (const auto& [id, load] : files) {
             const auto it = logs.find(id.get());
             const auto memory = it == logs.end() ? 0 : it->second.memory_size();
             const auto cost = JsonStatsLoadPlan::Prepare(*load).Estimate(
@@ -53,57 +57,69 @@ class LoadJsonStatsAction final : public ILoadAction {
                 memory,
                 ctx.plan.options.json_stats_expansion,
                 background);
-            scratch.Add(cost.scratch);
+            memory_peaks.push_back(cost.scratch.memory_bytes);
+            disk_peaks.push_back(cost.scratch.disk_bytes);
             ctx.plan.ops.emplace_back(
                 load_resource::LoadJsonStatsOp{cost.resident, cost.pinned});
         }
         auto& peak = ctx.plan.json_scratch;
-        peak.memory_bytes = std::max(peak.memory_bytes, scratch.memory_bytes);
-        peak.disk_bytes = std::max(peak.disk_bytes, scratch.disk_bytes);
+        peak.memory_bytes = std::max(peak.memory_bytes, Peak(memory_peaks));
+        peak.disk_bytes = std::max(peak.disk_bytes, Peak(disk_peaks));
     }
 
     void
     Execute(LoadExecutionContext& ctx) const override {
-        ctx.InstallJsonStats(files_);
+        ctx.InstallJsonStats(Files(ctx.diff), width_);
     }
 
  private:
-    // Share the prepared protobufs without copying their file lists.
-    const JsonBatch files_;
+    const JsonBatch&
+    Files(const LoadDiff& diff) const {
+        return replace_ ? diff.json_stats_to_replace : diff.json_stats_to_load;
+    }
+
+    // Any K fields can overlap as workers finish at different times.
+    uint64_t
+    Peak(std::vector<uint64_t>& sizes) const {
+        if (sizes.size() > width_) {
+            std::nth_element(sizes.begin(),
+                             sizes.begin() + width_,
+                             sizes.end(),
+                             std::greater<>{});
+            sizes.resize(width_);
+        }
+        uint64_t total = 0;
+        for (auto bytes : sizes) {
+            total = SaturatingAdd(total, bytes);
+        }
+        return total;
+    }
+
+    const bool replace_;
+    const size_t width_;
 };
 }  // namespace
 
-// A wave is one action. Waiting for each wave makes the planned bound
-// independent of executor resizing between preparation and execution.
 void
-AppendJsonStatsWaves(const decltype(LoadDiff::json_stats_to_load)& batch,
-                     size_t width,
-                     LoadActions& out) {
-    AssertInfo(width > 0, "JSON stats wave width must be positive");
-    auto it = batch.begin();
-    for (size_t remaining = batch.size(); remaining > 0;) {
-        const auto size = std::min(width, remaining);
-        JsonBatch wave;
-        wave.reserve(size);
-        for (size_t i = 0; i < size; ++i) {
-            wave.insert(*it++);
-        }
-        out.push_back(std::make_unique<LoadJsonStatsAction>(std::move(wave)));
-        remaining -= size;
-    }
+AppendJsonStatsBatch(bool replace, size_t width, LoadActions& out) {
+    AssertInfo(width > 0, "JSON stats worker count must be positive");
+    out.push_back(std::make_unique<LoadJsonStatsAction>(replace, width));
 }
 
 void
 PrepareJsonStats(const SegmentLoadInfo&,
                  const LoadDiff& diff,
                  LoadActions& out) {
-    for (const auto* batch :
-         {&diff.json_stats_to_load, &diff.json_stats_to_replace}) {
-        if (!batch->empty()) {
-            const size_t width = ComputeThreadPoolMaxThreads(
-                MIDDLE_PRIORITY_THREAD_CORE_COEFFICIENT.load());
-            AppendJsonStatsWaves(*batch, width, out);
-        }
+    if (diff.json_stats_to_load.empty() && diff.json_stats_to_replace.empty()) {
+        return;
+    }
+    const size_t width = ComputeThreadPoolMaxThreads(
+        MIDDLE_PRIORITY_THREAD_CORE_COEFFICIENT.load());
+    if (!diff.json_stats_to_load.empty()) {
+        AppendJsonStatsBatch(false, width, out);
+    }
+    if (!diff.json_stats_to_replace.empty()) {
+        AppendJsonStatsBatch(true, width, out);
     }
 }
 }  // namespace milvus::segcore

@@ -693,19 +693,19 @@ TEST_F(SegmentResourceEstimatorTest, JsonBatchWidthBoundsScratch) {
         auto& entry = diff.json_stats_to_replace[FieldId(id)];
         entry = std::make_shared<proto::indexcgo::LoadJsonKeyIndexInfo>();
         entry->add_files("meta.json");
-        entry->set_stats_size(96 * mib);
+        entry->set_stats_size((id == 101 ? 96 : 40) * mib);
     }
     SegmentLoadInfo target(info, layout);
     for (size_t width : {1, 2}) {
         LoadActions actions;
-        AppendJsonStatsWaves(diff.json_stats_to_replace, width, actions);
-        ASSERT_EQ(actions.size(), 2 / width);
+        AppendJsonStatsBatch(true, width, actions);
+        ASSERT_EQ(actions.size(), 1);
         for (int attempt = 0; attempt < 2; ++attempt) {
             const auto estimate = EstimateSelectedLoadActions(
                 target, diff, layout, {1, 1, 1, 1}, actions);
             EXPECT_EQ(estimate.profile.added_usage.memory_bytes, 128 * mib);
             EXPECT_EQ(PrivatePeak(estimate.profile).memory_bytes,
-                      (128 + 96 * width) * mib);
+                      (128 + 96 + (width - 1) * 40) * mib);
         }
     }
     for (auto& [id, entry] : diff.json_stats_to_replace) {

@@ -31,7 +31,8 @@ struct LoadExecutionContext {
     milvus::tracer::TraceContext& trace_ctx;
 
     void
-    InstallJsonStats(const decltype(LoadDiff::json_stats_to_load)& files);
+    InstallJsonStats(const decltype(LoadDiff::json_stats_to_load)& files,
+                     size_t width);
     void
     InstallTextIndexes();
     void

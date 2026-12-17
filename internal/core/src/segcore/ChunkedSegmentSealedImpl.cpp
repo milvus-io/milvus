@@ -7394,44 +7394,45 @@ ChunkedSegmentSealedImpl::LoadBatchJsonKeyIndexes(
     const std::unordered_map<
         FieldId,
         std::shared_ptr<milvus::proto::indexcgo::LoadJsonKeyIndexInfo>>& infos,
+    size_t width,
     const SegmentLoadInfo& segment_load_info,
     const SealedFieldLayoutPtr& schema_snapshot,
     StagedStateCommitter& committer) {
     auto pool = ThreadPools::GetMiddleLoadExecutor(
         op_ctx, segment_load_info.GetPriority());
+    const auto workers = std::min(width, infos.size());
+    std::mutex cursor_mutex;
+    auto cursor = infos.begin();
     std::vector<folly::SemiFuture<folly::Unit>> load_index_futures;
-    load_index_futures.reserve(infos.size());
+    load_index_futures.reserve(workers);
     auto futures_guard = folly::makeGuard(
         [&load_index_futures]() { storage::DrainFutures(load_index_futures); });
 
-    for (const auto& [field_id, info_proto] : infos) {
-        AssertInfo(field_exists_in_schema(schema_snapshot, field_id),
-                   "field {} not found in schema when loading json stats",
-                   field_id.get());
-        auto future =
-            folly::via(
-                pool.get(),
-                [this,
-                 op_ctx,
-                 field_id = field_id,
-                 info = info_proto,
-                 &segment_load_info,
-                 &committer]() {
-                    auto slot = BuildJsonKeyStatsIndex(
-                        op_ctx, info, segment_load_info.GetInsertChannel());
-                    if (slot == nullptr) {
-                        return;
-                    }
-                    committer.Commit([field_id, slot = std::move(slot)](
-                                         RuntimeResourceState& runtime,
-                                         PublishedSegmentState&) mutable {
-                        runtime.json_stats[field_id] = std::move(slot);
-                    });
-                })
-                .semi();
-        load_index_futures.emplace_back(std::move(future));
+    auto run = [&] {
+        while (true) {
+            std::unique_lock lock(cursor_mutex);
+            if (cursor == infos.end()) {
+                return;
+            }
+            const auto& [field_id, info] = *cursor++;
+            lock.unlock();
+            AssertInfo(field_exists_in_schema(schema_snapshot, field_id),
+                       "field {} not found in schema when loading json stats",
+                       field_id.get());
+            auto slot = BuildJsonKeyStatsIndex(
+                op_ctx, info, segment_load_info.GetInsertChannel());
+            if (slot) {
+                committer.Commit([field_id, slot = std::move(slot)](
+                                     RuntimeResourceState& runtime,
+                                     PublishedSegmentState&) mutable {
+                    runtime.json_stats[field_id] = std::move(slot);
+                });
+            }
+        }
+    };
+    for (size_t i = 0; i < workers; ++i) {
+        load_index_futures.emplace_back(folly::via(pool.get(), run).semi());
     }
-
     storage::WaitAllFutures(load_index_futures);
 }
 

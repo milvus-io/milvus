@@ -1957,6 +1957,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
             FieldId,
             std::shared_ptr<milvus::proto::indexcgo::LoadJsonKeyIndexInfo>>&
             infos,
+        size_t width,
         const SegmentLoadInfo& segment_load_info,
         const SealedFieldLayoutPtr& schema_snapshot,
         StagedStateCommitter& committer);
