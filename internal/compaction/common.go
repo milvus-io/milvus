@@ -202,20 +202,6 @@ func ComposeDeleteFromDeltalogsV1(
 	return buildPk2TsMap(pks, tss), nil
 }
 
-// ComposeDeleteFromDeltalogsV2 reads the DELETE paths selected from a mixed manifest.
-func ComposeDeleteFromDeltalogsV2(
-	ctx context.Context,
-	pkType schemapb.DataType,
-	paths []string,
-	option ...storage.RwOption,
-) (map[any]typeutil.Timestamp, error) {
-	pks, tss, err := readDeltalogsV2(ctx, pkType, paths, option...)
-	if err != nil {
-		return nil, err
-	}
-	return buildPk2TsMap(pks, tss), nil
-}
-
 // buildPk2TsMap builds a map from pk value to timestamp.
 // For duplicate PKs, keeps the latest timestamp.
 func buildPk2TsMap(pks []storage.PrimaryKey, tss []typeutil.Timestamp) map[any]typeutil.Timestamp {

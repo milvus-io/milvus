@@ -199,36 +199,17 @@ func CompactionReaderMemory(segment *meta.SegmentInfo, schema *schemapb.Collecti
 	return memory
 }
 
-// MixDeltaMapBytes prices each UPDATE PK occurrence as a separate lookup
-// entry with a small per-field map. Use the aggregate delta size to estimate
-// retained literals. DeleteMapBytes already charges it for VarChar keys.
-func MixDeltaMapBytes(segment *meta.SegmentInfo, pkType schemapb.DataType) int64 {
-	size := DeleteMapBytes(segment, pkType)
-	stats := segment.EnsureStats()
-	if stats.GetUpdateNumRows() > 0 {
-		const updateEntryBytes = 384 // boxed PK, outer entry and an eight-cell map
-		size += stats.GetUpdateNumRows() * updateEntryBytes
-		if pkType != schemapb.DataType_VarChar {
-			size += stats.GetDeltaBinlogSize()
-		}
-	}
-	return size
-}
-
-// deleteMapEntryBytes is the in-memory cost of one entry of a compaction's
-// pk -> ts delete map (map[any]Timestamp): the interface key, the boxed int64
-// it points to, the timestamp value and the map's bucket overhead. A VarChar
-// key additionally holds its string bytes, which DeleteMapBytes adds from the
-// deltalog size.
+// A boxed key, timestamp and map bucket overhead per DELETE.
 const deleteMapEntryBytes = 64
 
-// DeleteMapBytes estimates the delete map a compaction builds from one
-// segment's deltalogs: its delete row count times deleteMapEntryBytes, plus
-// the deltalog bytes for a VarChar primary key, whose strings the map keeps.
+// DeleteMapBytes estimates the per-segment DELETE and UPDATE lookups used
+// by MixCompaction. The aggregate delta bytes cover retained VARCHAR keys
+// and shared assignment payloads, so charge them only once.
 func DeleteMapBytes(segment *meta.SegmentInfo, pkType schemapb.DataType) int64 {
+	const updateEntryBytes = 384 // boxed PK, outer entry and an eight-cell map
 	stats := segment.EnsureStats()
-	size := stats.GetDeleteNumRows() * deleteMapEntryBytes
-	if pkType == schemapb.DataType_VarChar {
+	size := stats.GetDeleteNumRows()*deleteMapEntryBytes + stats.GetUpdateNumRows()*updateEntryBytes
+	if pkType == schemapb.DataType_VarChar || stats.GetUpdateNumRows() > 0 {
 		size += stats.GetDeltaBinlogSize()
 	}
 	return max(size, 0)

@@ -92,8 +92,9 @@ func mergeSortMultipleSegments(ctx context.Context,
 			reader.Close()
 			return nil, err
 		}
-		segmentFilters[i].attach(materializer)
 		reader = newMaterializedRecordReader(reader, materializer)
+		// MergeSort holds one batch from every active reader at once.
+		reader = segmentFilters[i].wrapReader(reader, max(1, compactionParams.BinLogMaxSize/uint64(len(binlogs))))
 		if lineage != nil {
 			lineage.sources[i].present = existingFields
 		}

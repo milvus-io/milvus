@@ -25,6 +25,7 @@ import (
 	"github.com/apache/arrow/go/v17/arrow/bitutil"
 	"github.com/apache/arrow/go/v17/arrow/memory"
 	"github.com/samber/lo"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage/deltacodec"
@@ -411,6 +412,22 @@ func GenerateEmptyArrayFromSchema(schema *schemapb.FieldSchema, numRows int) (ar
 	}
 
 	return builder.NewArray(), nil
+}
+
+// MutationLiteralSize estimates the variable payload in the destination
+// column. The caller accounts for the fixed-width slots and offsets.
+func MutationLiteralSize(v *schemapb.UpdateLiteral, field *schemapb.FieldSchema) uint64 {
+	row := v.GetArrayValue()
+	if row == nil {
+		return uint64(len(v.GetScalarValue().GetStringData()))
+	}
+	if !typeutil.IsNativeListArrayField(field) {
+		return uint64(proto.Size(row))
+	}
+	// The scalar size charges at least one byte per element. Reserve a
+	// validity bitmap for nullable list elements as well.
+	n := uint64(getArrayScalarFieldMemorySize(row, field.GetElementType()))
+	return n + (n+7)/8
 }
 
 // ApplyMutationLiterals rebuilds one assigned column in its base storage type.

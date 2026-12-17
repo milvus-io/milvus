@@ -312,15 +312,14 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 		mlog.Warn(context.TODO(), "compact wrong, failed to new insert binlogs reader", mlog.Err(err))
 		return
 	}
-	defer reader.Close()
-
 	materializer, err := NewRecordMaterializer(writerSchema, writerSchema.GetFunctions(), existingFields)
 	if err != nil {
+		reader.Close()
 		mlog.Warn(ctx, "compact wrong, failed to init record materializer", mlog.Err(err))
 		return
 	}
-	deltas.attach(materializer)
-	defer materializer.Close()
+	reader = deltas.wrapReader(newMaterializedRecordReader(reader, materializer), t.compactionParams.BinLogMaxSize)
+	defer reader.Close()
 
 	write := mWriter.Write
 	if lineage != nil {
@@ -348,13 +347,6 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 			}
 		}
 
-		baseRecord := r
-		r, err = materializer.Wrap(baseRecord)
-		if err != nil {
-			mlog.Warn(ctx, "compact wrong, failed to materialize record", mlog.Err(err))
-			return
-		}
-
 		totalRowsRead += int64(r.Len())
 
 		sliceStart := -1
@@ -369,7 +361,6 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 					// row and must never reach Build.
 					if err = rb.Append(r, sliceStart, i); err != nil {
 						rb.Release()
-						cleanupMaterializedRecord(r)
 						return 0, 0, err
 					}
 				}
@@ -386,7 +377,6 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 			if sliceStart != -1 {
 				if err = rb.Append(r, sliceStart, r.Len()); err != nil {
 					rb.Release()
-					cleanupMaterializedRecord(r)
 					return 0, 0, err
 				}
 			}
@@ -402,7 +392,6 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 				}()
 				if err != nil {
 					rb.Release()
-					cleanupMaterializedRecord(r)
 					return 0, 0, err
 				}
 			}
@@ -414,11 +403,9 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 				out.Release()
 			}
 			if err != nil {
-				cleanupMaterializedRecord(r)
 				return 0, 0, err
 			}
 		}
-		cleanupMaterializedRecord(r)
 	}
 
 	if lineage != nil {

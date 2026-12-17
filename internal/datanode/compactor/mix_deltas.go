@@ -18,7 +18,7 @@ package compactor
 
 import (
 	"context"
-	"slices"
+	"io"
 	"time"
 
 	"github.com/apache/arrow/go/v17/arrow"
@@ -33,8 +33,6 @@ import (
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -56,6 +54,13 @@ type mixDeltas struct {
 	commitTS   uint64
 	updates    map[any]map[int64]cellUpdate
 	filtered   []bool
+	touched    map[int64]struct{}
+
+	// Borrowed only while scanning the current record of this segment.
+	intPKs     *array.Int64
+	strPKs     *array.String
+	timestamps *array.Int64
+	expires    *array.Int64
 }
 
 func loadMixDeltas(ctx context.Context, plan *datapb.CompactionPlan, seg *datapb.CompactionSegmentBinlogs,
@@ -68,17 +73,27 @@ func loadMixDeltas(ctx context.Context, plan *datapb.CompactionPlan, seg *datapb
 		schema: plan.GetSchema(), pkField: pk,
 		ttlFieldID: getTTLFieldID(plan.GetSchema()), commitTS: seg.GetCommitTimestamp(),
 	}
-	cfg := storage.GetStorageConfig(opts...)
-	var paths []string
+	scope := deltacodec.Layout{
+		CollectionID: seg.GetCollectionID(), PartitionID: seg.GetPartitionID(),
+		VChannel: plan.GetChannel(), PKType: pk.GetDataType(),
+	}
 	var deletes map[any]uint64
-	var err error
 	if seg.GetManifest() != "" {
-		paths, err = packed.GetDeltaLogPathsFromManifest(seg.GetManifest(), cfg)
+		plugin, err := hookutil.GetCPluginContext(plan.GetPluginContext(), seg.GetCollectionID())
+		if err != nil {
+			return nil, err
+		}
+		opts = append(opts, storage.WithPluginContext(plugin), storage.WithUpdateDeltaHandler(func(r *packed.PackedReader) error {
+			return d.readUpdateDelta(ctx, r, scope)
+		}))
+		deletes, err = compaction.ComposeDeleteFromDeltalogs(ctx, pk.GetDataType(), seg, opts...)
 		if err != nil {
 			return nil, err
 		}
 	} else {
+		var paths []string
 		var deleteLogs []*datapb.FieldBinlog
+		var err error
 		for _, group := range seg.GetDeltalogs() {
 			del := &datapb.FieldBinlog{FieldID: group.GetFieldID()}
 			for _, file := range group.GetBinlogs() {
@@ -96,36 +111,16 @@ func loadMixDeltas(ctx context.Context, plan *datapb.CompactionPlan, seg *datapb
 		if err != nil {
 			return nil, err
 		}
-	}
-	if len(paths) > 0 {
-		scope := deltacodec.Layout{
-			CollectionID: seg.GetCollectionID(), PartitionID: seg.GetPartitionID(),
-			VChannel: plan.GetChannel(), PKType: pk.GetDataType(),
-		}
-		plugin, err := hookutil.GetCPluginContext(plan.GetPluginContext(), seg.GetCollectionID())
-		if err != nil {
-			return nil, err
-		}
-		var deletePaths []string
-		for _, path := range paths {
-			if seg.GetManifest() != "" {
-				update, err := isUpdateDelta(ctx, path, cfg, plugin)
-				if err != nil {
-					return nil, merr.Wrapf(err, "identifying segment %d delta %s", seg.GetSegmentID(), path)
-				}
-				if !update {
-					deletePaths = append(deletePaths, path)
-					continue
-				}
-			}
-			if err := storage.ReadMutationDelta(ctx, path, scope, d.schema, cfg, plugin, d.addUpdates); err != nil {
-				return nil, merr.Wrapf(err, "reading segment %d delta %s", seg.GetSegmentID(), path)
-			}
-		}
-		if len(deletePaths) > 0 {
-			deletes, err = compaction.ComposeDeleteFromDeltalogsV2(ctx, pk.GetDataType(), deletePaths, append(opts, storage.WithPluginContext(plugin))...)
+		if len(paths) > 0 {
+			cfg := storage.GetStorageConfig(opts...)
+			plugin, err := hookutil.GetCPluginContext(plan.GetPluginContext(), seg.GetCollectionID())
 			if err != nil {
-				return nil, merr.Wrapf(err, "reading segment %d DELETE deltas", seg.GetSegmentID())
+				return nil, err
+			}
+			for _, path := range paths {
+				if err := storage.ReadMutationDelta(ctx, path, scope, d.schema, cfg, plugin, d.addUpdates); err != nil {
+					return nil, merr.Wrapf(err, "reading segment %d delta %s", seg.GetSegmentID(), path)
+				}
 			}
 		}
 	}
@@ -133,24 +128,35 @@ func loadMixDeltas(ctx context.Context, plan *datapb.CompactionPlan, seg *datapb
 	return d, nil
 }
 
-// Manifest entries lack Binlog.UpdateKeys. Leave version validation to the UPDATE reader.
-func isUpdateDelta(ctx context.Context, path string, cfg *indexpb.StorageConfig, plugin *indexcgopb.StoragePluginContext) (bool, error) {
-	if err := ctx.Err(); err != nil {
-		return false, err
+func (d *mixDeltas) readUpdateDelta(ctx context.Context, r *packed.PackedReader, scope deltacodec.Layout) error {
+	if err := scope.ValidateIdentity(); err != nil {
+		return err
 	}
-	r, err := packed.NewPackedReader([]string{path}, nil, packed.DefaultReadBufferSize, cfg, plugin)
+	layout, err := deltacodec.ReadLayout(scope, r.Schema(), d.schema)
 	if err != nil {
-		return false, err
+		return err
 	}
-	schema := r.Schema()
-	_, update := schema.Metadata().GetValue("delta_format_version")
-	if err := r.Close(); err != nil {
-		return false, err
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rec, err := r.ReadNext()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		rows, err := deltacodec.Decode(layout, rec)
+		if err != nil {
+			return err
+		}
+		if len(rows) > 0 {
+			if err := d.addUpdates(storage.MutationDelta{Layout: layout, Rows: rows}); err != nil {
+				return err
+			}
+		}
 	}
-	if !update && schema.NumFields() > 0 && schema.Field(0).Type.ID() == arrow.LIST {
-		return false, merr.WrapErrDataIntegrityMsg("missing delta_format_version on UPDATE delta")
-	}
-	return update, nil
 }
 
 // File order is immaterial. Each field keeps its own latest assignment and
@@ -159,6 +165,7 @@ func (d *mixDeltas) addUpdates(batch storage.MutationDelta) error {
 	if d.updates == nil {
 		d.updates = make(map[any]map[int64]cellUpdate)
 		d.fields = make(map[int64]*schemapb.FieldSchema)
+		d.touched = make(map[int64]struct{})
 		restricted := typeutil.PKUpdateFieldRestriction(d.schema)
 		for _, f := range d.schema.GetFields() {
 			if typeutil.SupportsPKUpdateType(f) && !restricted(f) {
@@ -170,6 +177,7 @@ func (d *mixDeltas) addUpdates(batch storage.MutationDelta) error {
 		if d.fields[f.ID] == nil {
 			return merr.WrapErrDataIntegrityMsg("cannot apply UPDATE to field %d", f.ID)
 		}
+		d.touched[f.ID] = struct{}{}
 	}
 	for _, row := range batch.Rows {
 		if row.TimeTick <= d.commitTS {
@@ -196,74 +204,236 @@ func (d *mixDeltas) addUpdates(batch storage.MutationDelta) error {
 	return nil
 }
 
-func (d *mixDeltas) attach(m *RecordMaterializer) {
-	if len(d.updates) > 0 {
-		m.materializers = append(m.materializers, d)
-	}
-}
-
-func (d *mixDeltas) Close() {
-	d.updates = nil
-	d.filtered = nil
-}
-
-// Both merge paths finish a reader's current record before advancing it.
-// With UPDATEs we evaluate visibility during materialization and reuse that
-// decision in the merge predicate so DELETE and TTL are counted only once.
+// Each merge reader advances only after its current record has been consumed.
+// With updates the reader has already evaluated visibility for this batch.
 func (d *mixDeltas) isFiltered(rec storage.Record, i int) bool {
 	if d.filtered != nil {
 		return d.filtered[i]
 	}
-	_, _, filtered := d.filterRow(rec, i)
+	if i == 0 {
+		d.bind(rec, true)
+	}
+	pk, ts := d.key(i)
+	filtered := d.filter(pk, ts, i)
+	if i+1 == rec.Len() {
+		d.unbind()
+	}
 	return filtered
 }
 
-func (d *mixDeltas) filterRow(rec storage.Record, i int) (any, uint64, bool) {
+func (d *mixDeltas) bind(rec storage.Record, filter bool) {
 	keys := rec.Column(d.pkField.GetFieldID())
-	var pk any
 	if d.pkField.GetDataType() == schemapb.DataType_Int64 {
-		pk = keys.(*array.Int64).Value(i)
+		d.intPKs = keys.(*array.Int64)
 	} else {
-		pk = keys.(*array.String).Value(i)
+		d.strPKs = keys.(*array.String)
 	}
-	ts := uint64(rec.Column(common.TimeStampField).(*array.Int64).Value(i))
-	expire := int64(-1)
-	if d.ttlFieldID >= common.StartOfUserFieldID {
-		if col := rec.Column(d.ttlFieldID).(*array.Int64); col.IsValid(i) {
-			expire = col.Value(i)
-		}
+	d.timestamps = rec.Column(common.TimeStampField).(*array.Int64)
+	if filter && d.ttlFieldID >= common.StartOfUserFieldID {
+		d.expires = rec.Column(d.ttlFieldID).(*array.Int64)
 	}
-	return pk, ts, d.Filtered(pk, ts, expire)
 }
 
-func (d *mixDeltas) Materialize(rec storage.Record) (map[int64]arrow.Array, error) {
-	d.filtered = slices.Grow(d.filtered[:0], rec.Len())[:rec.Len()]
+func (d *mixDeltas) unbind() {
+	d.intPKs, d.strPKs, d.timestamps, d.expires = nil, nil, nil, nil
+}
+
+func (d *mixDeltas) key(i int) (any, uint64) {
+	ts := uint64(d.timestamps.Value(i))
+	if d.intPKs != nil {
+		return d.intPKs.Value(i), ts
+	}
+	return d.strPKs.Value(i), ts
+}
+
+func (d *mixDeltas) filter(pk any, ts uint64, i int) bool {
+	expire := int64(-1)
+	if d.expires != nil && d.expires.IsValid(i) {
+		expire = d.expires.Value(i)
+	}
+	return d.Filtered(pk, ts, expire)
+}
+
+// updateBatch borrows the input until all of its row ranges have been consumed.
+// Charge copied values as well as each occurrence of a shared literal before
+// allocating the replacement arrays. A single oversized row is indivisible.
+type updateBatch struct {
+	base    storage.Record
+	start   int
+	columns []arrow.Array
+}
+
+func (b *updateBatch) reset(rec storage.Record, d *mixDeltas, filter bool) {
+	b.base, b.start = rec, 0
+	d.bind(rec, filter)
+	b.columns = b.columns[:0]
+	for id := range d.touched {
+		b.columns = append(b.columns, rec.Column(id))
+	}
+}
+
+func (b *updateBatch) next(d *mixDeltas, limit uint64, filter bool) (storage.Record, error) {
+	if filter {
+		d.filtered = d.filtered[:0]
+	}
 	changes := make(map[int64]map[int]*schemapb.UpdateLiteral)
-	for i := range rec.Len() {
-		pk, ts, filtered := d.filterRow(rec, i)
-		d.filtered[i] = filtered
-		if filtered {
-			continue
-		}
+	var size uint64
+	end := b.start
+	for ; end < b.base.Len(); end++ {
+		pk, ts := d.key(end)
 		effective := tsoutil.EffectiveTimestamp(ts, d.commitTS)
-		for id, update := range d.updates[pk] {
+		fields := d.updates[pk]
+		rowBytes := copiedRowBytes(b.columns, end)
+		for id, update := range fields {
+			if effective < update.ts {
+				rowBytes += storage.MutationLiteralSize(update.literal, d.fields[id])
+			}
+		}
+		if end > b.start && size+rowBytes > limit {
+			break
+		}
+		size += rowBytes
+		if filter {
+			filtered := d.filter(pk, ts, end)
+			d.filtered = append(d.filtered, filtered)
+			if filtered {
+				continue
+			}
+		}
+		for id, update := range fields {
 			if effective >= update.ts {
 				continue
 			}
 			if changes[id] == nil {
 				changes[id] = make(map[int]*schemapb.UpdateLiteral)
 			}
-			changes[id][i] = update.literal
+			changes[id][end-b.start] = update.literal
 		}
 	}
-	out := make(map[int64]arrow.Array, len(changes))
+
+	base := b.base
+	if b.start != 0 || end != b.base.Len() {
+		cols := make(map[int64]arrow.Array)
+		for _, f := range typeutil.GetAllFieldSchemas(d.schema) {
+			id := f.GetFieldID()
+			cols[id] = array.NewSlice(base.Column(id), int64(b.start), int64(end))
+		}
+		base = &selectedRecord{base: base, columns: cols, selection: &recordSelection{length: end - b.start}}
+	}
+	b.start = end
+	if end == b.base.Len() {
+		d.unbind()
+		b.base = nil
+		clear(b.columns)
+	}
+	if len(changes) == 0 {
+		return base, nil
+	}
+	out := &materializedRecord{base: base, computed: make(map[int64]arrow.Array, len(changes))}
 	for id, values := range changes {
-		col, err := storage.ApplyMutationLiterals(rec.Column(id), d.fields[id], values)
+		col, err := storage.ApplyMutationLiterals(base.Column(id), d.fields[id], values)
 		if err != nil {
-			releaseArrowArrays(out)
+			out.cleanupDerived()
 			return nil, err
 		}
-		out[id] = col
+		out.computed[id] = col
 	}
 	return out, nil
+}
+
+func copiedRowBytes(cols []arrow.Array, i int) uint64 {
+	// Fixed-width data or offsets plus validity. Include the original value
+	// even for replaced cells so no second pass over sparse changes is needed.
+	size := uint64(len(cols)) * 9
+	for _, col := range cols {
+		switch a := col.(type) {
+		case *array.String:
+			size += uint64(a.ValueLen(i))
+		case *array.Binary:
+			size += uint64(a.ValueLen(i))
+		case *array.List:
+			begin, end := a.ValueOffsets(i)
+			size += uint64(end-begin) * 9
+			if strings, ok := a.ListValues().(*array.String); ok {
+				size += uint64(strings.ValueOffset(int(end)) - strings.ValueOffset(int(begin)))
+			}
+		}
+	}
+	return size
+}
+
+// MergeSort needs the source segment's lookup before it merges equal PKs.
+type updateRecordReader struct {
+	storage.RecordReader
+	deltas  *mixDeltas
+	limit   uint64
+	batch   updateBatch
+	current storage.Record
+}
+
+func (d *mixDeltas) wrapReader(reader storage.RecordReader, limit uint64) storage.RecordReader {
+	if len(d.updates) == 0 {
+		return reader
+	}
+	return &updateRecordReader{RecordReader: reader, deltas: d, limit: limit}
+}
+
+func (r *updateRecordReader) Next() (storage.Record, error) {
+	cleanupMaterializedRecord(r.current)
+	r.current = nil
+	if r.batch.base == nil {
+		rec, err := r.RecordReader.Next()
+		if err != nil {
+			return nil, err
+		}
+		r.batch.reset(rec, r.deltas, true)
+	}
+	var err error
+	r.current, err = r.batch.next(r.deltas, r.limit, true)
+	return r.current, err
+}
+
+func (r *updateRecordReader) Close() error {
+	cleanupMaterializedRecord(r.current)
+	r.current = nil
+	r.deltas.unbind()
+	r.batch = updateBatch{}
+	return r.RecordReader.Close()
+}
+
+// Sort and full schema rewrites have one source segment. Expand only surviving
+// rows at the writer, after sorting and before normalizing import timestamps.
+type updateRecordWriter struct {
+	storage.RecordWriter
+	deltas *mixDeltas
+	limit  uint64
+}
+
+func (w *updateRecordWriter) Write(rec storage.Record) error {
+	if len(w.deltas.updates) == 0 {
+		out := overwriteRecordTimestamps(rec, w.deltas.commitTS)
+		if out != rec {
+			defer out.Release()
+		}
+		return w.RecordWriter.Write(out)
+	}
+	var batch updateBatch
+	batch.reset(rec, w.deltas, false)
+	defer w.deltas.unbind()
+	for batch.base != nil {
+		part, err := batch.next(w.deltas, w.limit, false)
+		if err != nil {
+			return err
+		}
+		out := overwriteRecordTimestamps(part, w.deltas.commitTS)
+		err = w.RecordWriter.Write(out)
+		if out != part {
+			out.Release()
+		}
+		cleanupMaterializedRecord(part)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }

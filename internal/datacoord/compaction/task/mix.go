@@ -605,7 +605,7 @@ func mixCompactionInputs(compactionMeta meta.CompactionMeta, taskProto *datapb.C
 		plan.SegmentBinlogs = append(plan.SegmentBinlogs, &datapb.CompactionSegmentBinlogs{
 			IsSorted: segment.GetIsSorted(),
 		})
-		bytes := taskresource.MixDeltaMapBytes(segment, pk.GetDataType())
+		bytes := taskresource.DeleteMapBytes(segment, pk.GetDataType())
 		sum += bytes
 		largest = max(largest, bytes)
 	}
