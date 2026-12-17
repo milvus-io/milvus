@@ -192,6 +192,38 @@ func TestResolveSegmentIteratorBatchSize(t *testing.T) {
 	assert.Equal(t, int64(0), resolveSegmentIteratorBatchSize(50, gb, -1))
 	assert.Equal(t, int64(32), resolveSegmentIteratorBatchSize(50, gb, 32))
 	assert.Equal(t, int64(150), resolveSegmentIteratorBatchSize(50, gb, 500))
+
+	rs := segmentIteratorPlanMeta{planTopK: 100, isRangeSearch: true, groupSize: 1}
+	assert.Equal(t, int64(0), resolveSegmentIteratorBatchSize(100, rs, 0))
+	assert.Equal(t, int64(0), resolveSegmentIteratorBatchSize(100, rs, -1))
+	assert.Equal(t, int64(32), resolveSegmentIteratorBatchSize(100, rs, 32))
+	assert.Equal(t, int64(100), resolveSegmentIteratorBatchSize(100, rs, 500))
+
+	rangePlan := mustMarshalPlanNode(t, &planpb.PlanNode{
+		Node: &planpb.PlanNode_VectorAnns{
+			VectorAnns: &planpb.VectorANNS{
+				VectorType: planpb.VectorType_FloatVector,
+				FieldId:    101,
+				QueryInfo: &planpb.QueryInfo{
+					Topk:         10,
+					MetricType:   "L2",
+					SearchParams: `{"ef": 64, "radius": 1.5}`,
+					RoundDecimal: -1,
+				},
+			},
+		},
+	})
+	rangeReq := &internalpb.SearchRequest{
+		Nq:                 1,
+		Topk:               10,
+		PlaceholderGroup:   []byte("ph"),
+		SerializedExprPlan: rangePlan,
+	}
+	rangeMeta, ok := parseEligibleSegmentIteratorRequest(qnview.QNSearchSegmentTask{Request: rangeReq})
+	assert.True(t, ok)
+	assert.True(t, rangeMeta.isRangeSearch)
+	assert.False(t, rangeMeta.isGroupBy)
+	assert.False(t, isEligiblePlainANNSegmentIteratorRequest(qnview.QNSearchSegmentTask{Request: rangeReq}))
 }
 
 func TestOpenSearchStreamDisabledByDefault(t *testing.T) {

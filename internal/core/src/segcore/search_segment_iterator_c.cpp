@@ -39,6 +39,7 @@
 #include "common/OpContext.h"
 #include "common/QueryInfo.h"
 #include "common/QueryResult.h"
+#include "common/RangeSearchHelper.h"
 #include "common/Tracer.h"
 #include "common/Types.h"
 #include "common/Utils.h"
@@ -451,26 +452,31 @@ class SearchSegmentIterator {
         const size_t query_byte_stride =
             ph.blob_.size() / static_cast<size_t>(nq);
         const bool is_group_by = search_info.has_group_by();
+        const auto radius_opt =
+            index::GetValueFromConfig<float>(search_info.search_params_, RADIUS);
+        const auto range_filter_opt = index::GetValueFromConfig<float>(
+            search_info.search_params_, RANGE_FILTER);
+        if (range_filter_opt.has_value() && !radius_opt.has_value()) {
+            ThrowInfo(ErrorCode::Unsupported,
+                      "segment iterator requires radius when range_filter is "
+                      "set");
+        }
+        const bool is_range_search = radius_opt.has_value();
         if (search_info.iterative_filter_execution ||
             search_info.iterator_v2_info_.has_value() ||
             search_info.global_refine_enable_ ||
             search_info.search_topk_ratio_ != 0.0f ||
             search_info.refine_topk_ratio_ != 0.0f ||
-            search_info.element_level() || search_info.topk_ <= 0) {
+            search_info.element_level() || search_info.topk_ <= 0 ||
+            (is_group_by && is_range_search)) {
             ThrowInfo(ErrorCode::Unsupported,
                       "segment iterator does not support this search mode");
-        }
-        if (index::GetValueFromConfig<float>(search_info.search_params_, RADIUS)
-                .has_value() ||
-            index::GetValueFromConfig<float>(search_info.search_params_,
-                                             RANGE_FILTER)
-                .has_value()) {
-            ThrowInfo(ErrorCode::Unsupported,
-                      "segment iterator does not support range search");
         }
 
         int64_t kept_group_size = 1;
         std::vector<GroupByColumnMeta> group_by_columns;
+        bool retain_iterator_order = false;
+        float range_search_level = 0.01f;
         if (is_group_by) {
             if (std::dynamic_pointer_cast<const plan::SearchGroupByNode>(
                     plan->plan_node_->plannodes_) == nullptr) {
@@ -500,6 +506,23 @@ class SearchSegmentIterator {
                 ThrowInfo(ErrorCode::Unsupported,
                           "segment iterator requires VectorSearchNode as root");
             }
+            if (is_range_search) {
+                if (range_filter_opt.has_value()) {
+                    CheckRangeSearchParam(*radius_opt,
+                                          *range_filter_opt,
+                                          search_info.metric_type_);
+                }
+                retain_iterator_order =
+                    index::GetValueFromConfig<bool>(search_info.search_params_,
+                                                    PAGE_RETAIN_ORDER)
+                        .value_or(false);
+                range_search_level = std::clamp(
+                    index::GetValueFromConfig<float>(
+                        search_info.search_params_, "range_search_level")
+                        .value_or(0.01f),
+                    0.0f,
+                    0.5f);
+            }
         }
 
         const auto pk_field_id_opt = plan->schema_->get_primary_field_id();
@@ -527,9 +550,13 @@ class SearchSegmentIterator {
             }
         }
         const int64_t effective_batch_size = std::min(batch_size, max_hits);
+        const Mode mode = is_group_by
+                              ? Mode::GroupBy
+                              : (is_range_search ? Mode::RangeSearch
+                                                 : Mode::PlainANN);
 
         auto iter = std::make_unique<SearchSegmentIterator>(
-            is_group_by ? Mode::GroupBy : Mode::PlainANN,
+            mode,
             sealed,
             pk_field_id,
             pk_meta,
@@ -543,7 +570,11 @@ class SearchSegmentIterator {
             timestamp,
             search_info,
             plan->plan_node_->plan_options_.expr_use_json_stats,
-            std::move(group_by_columns));
+            std::move(group_by_columns),
+            radius_opt.value_or(0.0f),
+            range_filter_opt,
+            retain_iterator_order,
+            range_search_level);
 
         iter->output_plan_ = std::make_unique<query::Plan>(plan->schema_);
         iter->output_plan_->target_entries_ = plan->target_entries_;
@@ -653,7 +684,7 @@ class SearchSegmentIterator {
         // Own a private copy of the query vectors so PlaceholderGroup can be
         // deleted as soon as Open() returns.
         iter->query_blob_ = ph.blob_;
-        if (is_group_by) {
+        if (is_group_by || is_range_search) {
             iter->iter_op_ctx_ = std::make_unique<OpContext>(
                 iter->iter_cancel_source_.getToken());
             iter->iter_op_ctx_->runtime_load_priority =
@@ -679,16 +710,18 @@ class SearchSegmentIterator {
                 query_ds,
                 iter->filter_bitset_,
                 iter->iter_op_ctx_.get(),
-                /*configure_range_search=*/false);
+                /*configure_range_search=*/is_range_search);
             iter->used_interim_index_ = opened.used_interim_index;
             iter->index_reader_ = std::move(opened.index_reader);
             for (int64_t q = 0; q < nq; ++q) {
                 auto& qs = iter->queries_[static_cast<size_t>(q)];
                 qs.iterator = std::move(opened.iterators[static_cast<size_t>(q)]);
-                qs.group_map.emplace(static_cast<int>(full_topk),
-                                     static_cast<int>(kept_group_size),
-                                     /*strict_group_size=*/false,
-                                     static_cast<int>(kept_group_size));
+                if (is_group_by) {
+                    qs.group_map.emplace(static_cast<int>(full_topk),
+                                         static_cast<int>(kept_group_size),
+                                         /*strict_group_size=*/false,
+                                         static_cast<int>(kept_group_size));
+                }
                 if (qs.iterator == nullptr) {
                     qs.exhausted = true;
                 }
@@ -721,6 +754,10 @@ class SearchSegmentIterator {
          int64_t min_query_index) {
         if (mode_ == Mode::GroupBy) {
             return NextGroupBy(cancel_token, std::move(span), min_query_index);
+        }
+        if (mode_ == Mode::RangeSearch) {
+            return NextRangeSearch(
+                cancel_token, std::move(span), min_query_index);
         }
         return NextPlainANN(
             cancel_token, trace_ctx, std::move(span), min_query_index);
@@ -1168,6 +1205,162 @@ class SearchSegmentIterator {
         }
 
         chunk->pulled_count = pulled_count;
+        return FinalizeAcceptedChunk(std::move(chunk),
+                                     emit_q,
+                                     accepted,
+                                     &pull_ctx,
+                                     /*with_group_by=*/true);
+    }
+
+    std::unique_ptr<CSearchSegmentIteratorChunk>
+    NextRangeSearch(const folly::CancellationToken& cancel_token,
+                    tracer::SpanPtr span,
+                    int64_t min_query_index) {
+        auto chunk = std::make_unique<CSearchSegmentIteratorChunk>();
+        std::memset(chunk.get(), 0, sizeof(CSearchSegmentIteratorChunk));
+        chunk->used_interim_index = used_interim_index_;
+
+        AdvancePastSkippedQueries(min_query_index);
+
+        if (cur_q_ >= nq_) {
+            if (!emitted_any_chunk_) {
+                FillEmptyMetadataChunk(chunk.get());
+                emitted_any_chunk_ = true;
+                return chunk;
+            }
+            chunk->eof = true;
+            return chunk;
+        }
+
+        auto read_lease = segment_->AcquireReadLease(cancel_token);
+        folly::CancellationCallback next_cancel_cb(cancel_token, [&]() {
+            iter_cancel_source_.requestCancellation();
+        });
+        if (iter_op_ctx_ != nullptr) {
+            iter_op_ctx_->trace_span = span;
+        }
+        DeferLambda([&]() {
+            if (iter_op_ctx_ != nullptr) {
+                iter_op_ctx_->trace_span = nullptr;
+            }
+        });
+        OpContext pull_ctx(cancel_token);
+        pull_ctx.runtime_load_priority =
+            milvus::proto::common::LoadPriority::HIGH;
+        pull_ctx.trace_span = span;
+
+        auto is_first_closer = [&](float d1, float d2) {
+            return positively_related_ ? (d1 > d2) : (d1 < d2);
+        };
+        auto too_close = [&](float dist) {
+            return range_filter_.has_value() &&
+                   is_first_closer(dist, *range_filter_);
+        };
+        auto same_or_too_far = [&](float dist) {
+            return !is_first_closer(dist, radius_);
+        };
+
+        int64_t pulled_count = 0;
+        int64_t emit_q = -1;
+        std::vector<CandidateHit> accepted;
+        accepted.reserve(static_cast<size_t>(batch_size_));
+
+        while (cur_q_ < nq_) {
+            auto& qs = queries_[static_cast<size_t>(cur_q_)];
+            const int64_t remaining = full_topk_ - qs.emitted;
+            if (qs.exhausted || qs.iterator == nullptr || remaining <= 0) {
+                ReleaseQueryState(qs);
+                ++cur_q_;
+                continue;
+            }
+
+            accepted.clear();
+            const int64_t want = std::min(batch_size_, remaining);
+            while (static_cast<int64_t>(accepted.size()) < want) {
+                CheckCancellation(&pull_ctx,
+                                  segment_->get_segment_id(),
+                                  "SearchSegmentIteratorNextRangeSearch");
+                auto has_next = qs.iterator->HasNext();
+                if (!has_next.has_value()) {
+                    ThrowInfo(KnowhereStatusToErrorCode(has_next.error()),
+                              "range-search segment iterator HasNext failed on "
+                              "segment {}: {}",
+                              segment_->get_segment_id(),
+                              has_next.what());
+                }
+                if (!has_next.value()) {
+                    qs.exhausted = true;
+                    break;
+                }
+                auto offset_dis_pair = qs.iterator->Next();
+                if (!offset_dis_pair.has_value()) {
+                    ThrowInfo(KnowhereStatusToErrorCode(offset_dis_pair.error()),
+                              "range-search segment iterator Next failed on "
+                              "segment {}: {}",
+                              segment_->get_segment_id(),
+                              offset_dis_pair.what());
+                }
+                ++pulled_count;
+                ++qs.num_next;
+
+                const int64_t row_offset = offset_dis_pair.value().first;
+                if (row_offset < 0 || row_offset == INVALID_SEG_OFFSET) {
+                    continue;
+                }
+                const float raw_dis = offset_dis_pair.value().second;
+                if (too_close(raw_dis)) {
+                    continue;
+                }
+                if (same_or_too_far(raw_dis)) {
+                    if (retain_iterator_order_) {
+                        qs.exhausted = true;
+                        break;
+                    }
+                    ++qs.consecutive_over_bound;
+                    if (qs.consecutive_over_bound >
+                        static_cast<size_t>(std::ceil(
+                            static_cast<double>(qs.num_next) *
+                            static_cast<double>(range_search_level_)))) {
+                        qs.exhausted = true;
+                        break;
+                    }
+                    continue;
+                }
+                qs.consecutive_over_bound = 0;
+                const float score = positively_related_ ? raw_dis : -raw_dis;
+                accepted.push_back(CandidateHit{score,
+                                                row_offset,
+                                                std::monostate{},
+                                                false,
+                                                {}});
+            }
+
+            qs.emitted += static_cast<int64_t>(accepted.size());
+            const bool query_done = qs.exhausted || qs.emitted >= full_topk_;
+            if (query_done) {
+                ReleaseQueryState(qs);
+                ++cur_q_;
+            }
+            if (!accepted.empty()) {
+                emit_q = query_done ? (cur_q_ - 1) : cur_q_;
+                break;
+            }
+        }
+
+        chunk->pulled_count = pulled_count;
+        return FinalizeAcceptedChunk(std::move(chunk),
+                                     emit_q,
+                                     accepted,
+                                     &pull_ctx,
+                                     /*with_group_by=*/false);
+    }
+
+    std::unique_ptr<CSearchSegmentIteratorChunk>
+    FinalizeAcceptedChunk(std::unique_ptr<CSearchSegmentIteratorChunk> chunk,
+                          int64_t emit_q,
+                          std::vector<CandidateHit>& accepted,
+                          OpContext* pull_ctx,
+                          bool with_group_by) {
         const int64_t iter_remote_bytes =
             iter_op_ctx_ != nullptr
                 ? iter_op_ctx_->storage_usage.scanned_cold_bytes.exchange(0)
@@ -1179,10 +1372,10 @@ class SearchSegmentIterator {
 
         if (emit_q < 0 || accepted.empty()) {
             const auto remote_bytes =
-                pull_ctx.storage_usage.scanned_cold_bytes.load() +
+                pull_ctx->storage_usage.scanned_cold_bytes.load() +
                 iter_remote_bytes;
             const auto total_bytes =
-                pull_ctx.storage_usage.scanned_total_bytes.load() +
+                pull_ctx->storage_usage.scanned_total_bytes.load() +
                 iter_total_bytes;
             if (!emitted_any_chunk_) {
                 FillEmptyMetadataChunk(chunk.get());
@@ -1197,7 +1390,7 @@ class SearchSegmentIterator {
             return chunk;
         }
 
-        ResolveMissingPks(accepted, &pull_ctx);
+        ResolveMissingPks(accepted, pull_ctx);
         std::sort(accepted.begin(), accepted.end(), CompareCandidate);
 
         const int64_t emit_n = static_cast<int64_t>(accepted.size());
@@ -1232,7 +1425,9 @@ class SearchSegmentIterator {
             scores->Add(h.score);
         }
 
-        AppendGroupByColumns(group_by_columns_, accepted, &result_data);
+        if (with_group_by) {
+            AppendGroupByColumns(group_by_columns_, accepted, &result_data);
+        }
 
         int64_t fill_remote_bytes = 0;
         int64_t fill_total_bytes = 0;
@@ -1249,7 +1444,7 @@ class SearchSegmentIterator {
                     accepted[static_cast<size_t>(i)].score;
             }
             static_cast<const SegmentInternalInterface*>(segment_)
-                ->FillTargetEntry(output_plan_.get(), tmp_res, &pull_ctx);
+                ->FillTargetEntry(output_plan_.get(), tmp_res, pull_ctx);
             fill_remote_bytes =
                 tmp_res.search_storage_cost_.scanned_remote_bytes;
             fill_total_bytes = tmp_res.search_storage_cost_.scanned_total_bytes;
@@ -1259,8 +1454,7 @@ class SearchSegmentIterator {
                 auto field_data =
                     std::move(tmp_res.output_fields_data_[field_id]);
                 AssertInfo(field_data != nullptr,
-                           "missing output field {} in group-by segment "
-                           "iterator chunk",
+                           "missing output field {} in segment iterator chunk",
                            field_id.get());
                 SetFieldDataElementTypeIfNeeded(field_data.get(), field_meta);
                 result_data.mutable_fields_data()->AddAllocated(
@@ -1280,10 +1474,10 @@ class SearchSegmentIterator {
             open_scanned_total_bytes_ = 0;
         }
         chunk->scanned_remote_bytes +=
-            pull_ctx.storage_usage.scanned_cold_bytes.load() +
+            pull_ctx->storage_usage.scanned_cold_bytes.load() +
             iter_remote_bytes + fill_remote_bytes;
         chunk->scanned_total_bytes +=
-            pull_ctx.storage_usage.scanned_total_bytes.load() +
+            pull_ctx->storage_usage.scanned_total_bytes.load() +
             iter_total_bytes + fill_total_bytes;
 
         SerializeSearchResultData(result_data, &chunk->proto);
@@ -1293,6 +1487,7 @@ class SearchSegmentIterator {
     enum class Mode {
         PlainANN,
         GroupBy,
+        RangeSearch,
     };
 
     SearchSegmentIterator(Mode mode,
@@ -1309,7 +1504,11 @@ class SearchSegmentIterator {
                           Timestamp timestamp,
                           SearchInfo search_info,
                           bool use_json_stats,
-                          std::vector<GroupByColumnMeta> group_by_columns)
+                          std::vector<GroupByColumnMeta> group_by_columns,
+                          float radius,
+                          std::optional<float> range_filter,
+                          bool retain_iterator_order,
+                          float range_search_level)
         : mode_(mode),
           segment_(segment),
           pk_field_id_(pk_field_id),
@@ -1325,6 +1524,10 @@ class SearchSegmentIterator {
           search_info_(std::move(search_info)),
           use_json_stats_(use_json_stats),
           group_by_columns_(std::move(group_by_columns)),
+          radius_(radius),
+          range_filter_(range_filter),
+          retain_iterator_order_(retain_iterator_order),
+          range_search_level_(range_search_level),
           queries_(static_cast<size_t>(nq)) {
     }
 
@@ -1332,6 +1535,8 @@ class SearchSegmentIterator {
     struct QueryState {
         int64_t cur_k{0};
         int64_t emitted{0};
+        size_t num_next{0};
+        size_t consecutive_over_bound{0};
         bool exhausted{false};
         bool pending_sorted{false};
         std::unordered_set<int64_t> emitted_offsets;
@@ -1468,6 +1673,10 @@ class SearchSegmentIterator {
     SearchInfo search_info_;
     bool use_json_stats_{true};
     std::vector<GroupByColumnMeta> group_by_columns_;
+    float radius_{0.0f};
+    std::optional<float> range_filter_;
+    bool retain_iterator_order_{false};
+    float range_search_level_{0.01f};
 
     // Member declaration order enforces reverse-order RAII teardown:
     // queries_ (Knowhere iterators) -> index_reader_ -> iter_op_ctx_ ->

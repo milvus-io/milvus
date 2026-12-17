@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 
 	"github.com/cockroachdb/errors"
+	"github.com/tidwall/gjson"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
 
@@ -87,9 +88,10 @@ func (s *observedSearchReduceStream) Close() error {
 }
 
 type segmentIteratorPlanMeta struct {
-	planTopK  int64
-	isGroupBy bool
-	groupSize int64
+	planTopK      int64
+	isGroupBy     bool
+	isRangeSearch bool
+	groupSize     int64
 }
 
 func parseEligibleSegmentIteratorRequest(task qnview.QNSearchSegmentTask) (segmentIteratorPlanMeta, bool) {
@@ -146,16 +148,18 @@ func parseEligibleSegmentIteratorRequest(task qnview.QNSearchSegmentTask) (segme
 	if req.GetOffset() > 0 {
 		return segmentIteratorPlanMeta{}, false
 	}
+	isRangeSearch := gjson.Get(qi.GetSearchParams(), "radius").Exists()
 	return segmentIteratorPlanMeta{
-		planTopK:  qi.GetTopk(),
-		isGroupBy: false,
-		groupSize: 1,
+		planTopK:      qi.GetTopk(),
+		isGroupBy:     false,
+		isRangeSearch: isRangeSearch,
+		groupSize:     1,
 	}, true
 }
 
 func isEligiblePlainANNSegmentIteratorRequest(task qnview.QNSearchSegmentTask) bool {
 	meta, ok := parseEligibleSegmentIteratorRequest(task)
-	return ok && !meta.isGroupBy
+	return ok && !meta.isGroupBy && !meta.isRangeSearch
 }
 
 func resolveSegmentIteratorBatchSize(fullTopK int64, meta segmentIteratorPlanMeta, cfgBatchSize int64) int64 {
@@ -176,6 +180,15 @@ func resolveSegmentIteratorBatchSize(fullTopK int64, meta segmentIteratorPlanMet
 		}
 		if cfgBatchSize > maxHits {
 			return maxHits
+		}
+		return cfgBatchSize
+	}
+	if meta.isRangeSearch {
+		if cfgBatchSize == 0 {
+			return 0
+		}
+		if cfgBatchSize > fullTopK {
+			return fullTopK
 		}
 		return cfgBatchSize
 	}
@@ -390,6 +403,7 @@ func (e *DirectSegmentTaskExecutor) OpenSearchStream(
 				mlog.Int64("collectionID", collID),
 				mlog.Int64("msgID", reqID),
 				mlog.Bool("groupBy", meta.isGroupBy),
+				mlog.Bool("rangeSearch", meta.isRangeSearch),
 				mlog.Int64("groupSize", meta.groupSize),
 				mlog.Int("segments", len(selected)),
 				mlog.Int64("nq", nq),
