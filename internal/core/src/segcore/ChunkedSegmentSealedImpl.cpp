@@ -4689,11 +4689,11 @@ ChunkedSegmentSealedImpl::search_pks(BitsetType& bitset,
     switch (schema_snapshot->get_fields().at(pk_field_id).get_data_type()) {
         case DataType::INT64:
             search_pks_with_two_pointers_impl<int64_t>(
-                bitset_view, pks, pk_column);
+                op_ctx, bitset_view, pks, pk_column);
             break;
         case DataType::VARCHAR:
             search_pks_with_two_pointers_impl<std::string>(
-                bitset_view, pks, pk_column);
+                op_ctx, bitset_view, pks, pk_column);
             break;
         default:
             ThrowInfo(DataTypeInvalid,
@@ -4939,11 +4939,11 @@ ChunkedSegmentSealedImpl::search_sorted_pk_range(
     switch (schema_snapshot->get_fields().at(pk_field_id).get_data_type()) {
         case DataType::INT64:
             search_sorted_pk_range_impl<int64_t>(
-                op, std::get<int64_t>(pk), pk_column, bitset);
+                op_ctx, op, std::get<int64_t>(pk), pk_column, bitset);
             break;
         case DataType::VARCHAR:
             search_sorted_pk_range_impl<std::string>(
-                op, std::get<std::string>(pk), pk_column, bitset);
+                op_ctx, op, std::get<std::string>(pk), pk_column, bitset);
             break;
         default:
             ThrowInfo(DataTypeInvalid,
@@ -5010,6 +5010,7 @@ ChunkedSegmentSealedImpl::pk_binary_range(milvus::OpContext* op_ctx,
     switch (schema_snapshot->get_fields().at(pk_field_id).get_data_type()) {
         case DataType::INT64:
             search_sorted_pk_binary_range_impl<int64_t>(
+                op_ctx,
                 std::get<int64_t>(lower_pk),
                 lower_inclusive,
                 std::get<int64_t>(upper_pk),
@@ -5019,6 +5020,7 @@ ChunkedSegmentSealedImpl::pk_binary_range(milvus::OpContext* op_ctx,
             break;
         case DataType::VARCHAR:
             search_sorted_pk_binary_range_impl<std::string>(
+                op_ctx,
                 std::get<std::string>(lower_pk),
                 lower_inclusive,
                 std::get<std::string>(upper_pk),
@@ -8395,7 +8397,6 @@ ChunkedSegmentSealedImpl::Reopen(SchemaPtr sch) {
 
 void
 ChunkedSegmentSealedImpl::Reopen(milvus::OpContext* op_ctx, SchemaPtr sch) {
-    storage::ScopedLoadSequence load_sequence(op_ctx);
     if (!sch) {
         return;
     }
@@ -8418,6 +8419,8 @@ ChunkedSegmentSealedImpl::ReopenSchemaLocked(milvus::OpContext* op_ctx,
         return;
     }
 
+    storage::ScopedLoadSequence load_sequence(
+        op_ctx, nullptr, current->load_info->GetPriority());
     SegmentLoadInfo current_mutable(*current->load_info);
     SegmentLoadInfo new_local(*current->load_info);
     new_local.ReplaceSchemaForReopen(sch);

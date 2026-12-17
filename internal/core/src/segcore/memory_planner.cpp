@@ -46,6 +46,7 @@
 #include "storage/EntryStreamUtils.h"
 #include "storage/ThreadPool.h"
 #include "storage/ThreadPools.h"
+#include "storage/Util.h"
 
 namespace milvus::segcore {
 
@@ -441,6 +442,10 @@ LoadCellBatchAsync(milvus::OpContext* op_ctx,
 
     std::vector<CellLoadFuture> futures;
     futures.reserve(batches.size());
+    // Submitted tasks borrow op_ctx and the translator until the caller takes over.
+    SCOPE_FAIL {
+        storage::DrainFutures(futures);
+    };
 
     auto append_failed_future = [&](std::exception_ptr error) {
         std::promise<LoadedCellBatch> promise;

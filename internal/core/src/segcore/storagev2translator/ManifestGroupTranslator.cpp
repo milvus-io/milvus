@@ -43,6 +43,7 @@
 #include "common/GroupChunk.h"
 #include "common/Schema.h"
 #include "common/Types.h"
+#include "folly/ScopeGuard.h"
 #include "fmt/core.h"
 #include "fmt/ranges.h"
 #include "glog/logging.h"
@@ -694,6 +695,9 @@ ManifestGroupTranslator::get_cells(
                 static_cast<milvus::cachinglayer::cid_t>(cid),
                 priority);
         });
+    SCOPE_FAIL {
+        milvus::storage::DrainFutures(load_futures);
+    };
 
     LOG_DEBUG(
         "[StorageV2] translator {} submits {} batch tasks for manifest "
@@ -707,38 +711,18 @@ ManifestGroupTranslator::get_cells(
         completed_cells;
     completed_cells.reserve(cids.size());
 
-    std::exception_ptr first_error = nullptr;
     for (auto& future : load_futures) {
-        try {
-            auto loaded_cells = future.get();
-            if (first_error) {
-                continue;
-            }
-            for (auto& loaded_cell : loaded_cells) {
-                try {
-                    CheckCancellation(ctx,
-                                      segment_id_,
-                                      "ManifestGroupTranslator::get_cells()");
-                    AssertInfo(loaded_cell.chunk != nullptr,
-                               "[StorageV2] translator {} cell {} is not "
-                               "finalized by batch task",
-                               key_,
-                               loaded_cell.cid);
-                    completed_cells[loaded_cell.cid] =
-                        std::move(loaded_cell.chunk);
-                } catch (...) {
-                    first_error = std::current_exception();
-                    break;
-                }
-            }
-        } catch (...) {
-            if (!first_error) {
-                first_error = std::current_exception();
-            }
+        auto loaded_cells = future.get();
+        for (auto& loaded_cell : loaded_cells) {
+            CheckCancellation(
+                ctx, segment_id_, "ManifestGroupTranslator::get_cells()");
+            AssertInfo(loaded_cell.chunk != nullptr,
+                       "[StorageV2] translator {} cell {} is not "
+                       "finalized by batch task",
+                       key_,
+                       loaded_cell.cid);
+            completed_cells[loaded_cell.cid] = std::move(loaded_cell.chunk);
         }
-    }
-    if (first_error) {
-        std::rethrow_exception(first_error);
     }
 
     for (auto cid : cids) {
