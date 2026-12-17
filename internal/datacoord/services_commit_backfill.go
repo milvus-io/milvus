@@ -1087,7 +1087,7 @@ func (r *BackfillResult) checkSchemaVersion(schema *schemapb.CollectionSchema) e
 		return merr.WrapErrParameterInvalidMsg("backfill result requires a non-negative schemaVersion")
 	}
 	if schema == nil {
-		return merr.WrapErrCollectionSchemaMisMatch(r.CollectionID, "collection schema is unavailable")
+		return merr.WrapErrServiceUnavailableMsg("schema for collection %d is unavailable", r.CollectionID)
 	}
 	currentVersion := schema.GetVersion()
 	if *r.SchemaVersion != currentVersion {

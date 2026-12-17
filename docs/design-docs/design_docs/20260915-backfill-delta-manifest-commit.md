@@ -189,15 +189,15 @@ synchronously:
 CommitBackfillResult
   health check
   loadBackfillResult
+  GetCollectionOrNotFound + result.checkSchemaVersion (fast-fail)
   classifyBackfillSegments
     V2       -> UpdateSegmentColumnGroupsOperator
     V3 delta -> SegmentManifestCommit{ ManifestMutationCommitUpdates, Updates: opsToManifestUpdates }
     V3 legacy-> SegmentManifestCommit{ ManifestMutationNoop,
                  ManifestPath: Marshal(base, Version),
                  ExpectedManifest: Marshal(base, SourceVersion) }
-  describe collection + checkBackfillSchemaVersion (fast-fail)
   for each batch:
-    checkBackfillSchemaVersion (re-check; narrows the DDL window)
+    recheckBackfillSchemaVersion (re-read the collection and call result.checkSchemaVersion)
     V2 batch  -> meta.UpdateSegmentsInfo(operators...)
     V3 batch  -> meta.CommitSegmentManifests(commits...)
     record per-segment status
