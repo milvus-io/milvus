@@ -15,6 +15,7 @@
 #include <array>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <type_traits>
 
@@ -122,12 +123,24 @@ ChunkWritePlan::CopyTo(size_t offset, void* data, size_t size) const {
     if (size == 0)
         return;
     AssertInfo(data != nullptr, "Cannot fill null chunk buffer");
+    CopyPieces(FindPiece(offset), offset, data, size);
+}
+
+const ChunkWritePlan::Piece*
+ChunkWritePlan::FindPiece(size_t offset) const {
     auto piece = std::upper_bound(
         pieces_.begin(),
         pieces_.end(),
         offset,
         [](size_t value, const Piece& p) { return value < p.offset; });
-    --piece;
+    return &*std::prev(piece);
+}
+
+void
+ChunkWritePlan::CopyPieces(const Piece* piece,
+                           size_t offset,
+                           void* data,
+                           size_t size) const {
     auto* out = static_cast<uint8_t*>(data);
     while (size != 0) {
         const auto within = offset - piece->offset;
@@ -173,15 +186,36 @@ ChunkWritePlan::WriteAsync(storage::PositionedFileWriter& writer) const {
     const auto aligned_capacity =
         (capacity + storage::FileWriter::ALIGNMENT_MASK) &
         ~storage::FileWriter::ALIGNMENT_MASK;
-    for (size_t i = 0; i < slots; ++i) {
-        buffers[i].reset(std::aligned_alloc(
-            storage::FileWriter::ALIGNMENT_BYTES, aligned_capacity));
-        if (!buffers[i]) {
-            ThrowInfo(ErrorCode::MemAllocateFailed,
-                      "Failed to allocate chunk write buffer of size {}",
-                      aligned_capacity);
+    auto block_data =
+        [&](size_t offset, size_t bytes, Buffer& scratch) -> const void* {
+        const auto* piece = FindPiece(offset);
+        const auto within = offset - piece->offset;
+        if (bytes <= piece->size - within) {
+            const uint8_t* data = nullptr;
+            if (const auto* view =
+                    std::get_if<std::span<const uint8_t>>(&piece->source)) {
+                data = view->data() + within;
+            } else if (const auto* start =
+                           std::get_if<size_t>(&piece->source)) {
+                data = copied_.data() + *start + within;
+            }
+            if (data && writer.CanWriteWithoutCopy(offset, data, bytes)) {
+                return data;
+            }
         }
-    }
+
+        if (!scratch) {
+            scratch.reset(std::aligned_alloc(
+                storage::FileWriter::ALIGNMENT_BYTES, aligned_capacity));
+            if (!scratch) {
+                ThrowInfo(ErrorCode::MemAllocateFailed,
+                          "Failed to allocate chunk write buffer of size {}",
+                          aligned_capacity);
+            }
+        }
+        CopyPieces(piece, offset, scratch.get(), bytes);
+        return scratch.get();
+    };
     std::vector<folly::coro::Task<void>> writes;
     writes.reserve(slots);
     for (size_t offset = 0; offset < size_;) {
@@ -190,12 +224,12 @@ ChunkWritePlan::WriteAsync(storage::PositionedFileWriter& writer) const {
         }
         for (size_t i = 0; i < slots && offset < size_; ++i) {
             const auto bytes = std::min(kBlockBytes, size_ - offset);
-            CopyTo(offset, buffers[i].get(), bytes);
+            const auto* data = block_data(offset, bytes, buffers[i]);
             if (uring) {
-                writes.push_back(writer.WriteAtAsync(
-                    offset, buffers[i].get(), bytes, token));
+                writes.push_back(
+                    writer.WriteAtAsync(offset, data, bytes, token));
             } else {
-                writer.WriteAt(offset, buffers[i].get(), bytes);
+                writer.WriteAt(offset, data, bytes);
             }
             offset += bytes;
         }
