@@ -785,22 +785,38 @@ LegacyMetadataResolver::ResolveSamples(const LoadExternalManifestOp& external) {
     if (external.deferred) {
         return;
     }
-    FieldSet selected;
-    for (const auto& [id, mmap] : retained) {
+    FieldSet selected, heap, mapped;
+    const auto select = [&](FieldId id, bool mmap) {
         selected.insert(id.get());
+        (mmap ? mapped : heap).insert(id.get());
+    };
+    for (const auto& [id, mmap] : retained) {
+        select(id, mmap);
     }
     diff.ForEachColumnGroup([&](const auto& action) {
         if (!action.defer_payload) {
             for (auto id : action.field_ids) {
-                selected.insert(id.get());
+                select(id, action.policy.fields.enable_mmap);
             }
         }
     });
-    const auto reads = [&](int64_t id) { return selected.contains(id); };
     const auto add_external_projection = [&](Descriptor* group) {
         for (auto id : selected) {
             group->add_child_fields(id);
         }
+    };
+    const auto inspect_sample = [&](ResolvedProjection& sample) {
+        Inspect(sample);
+        const auto& ids = sample.group.child_fields();
+        const auto matches = [&](const FieldSet& backing) {
+            return ids.empty()
+                       ? backing.contains(sample.group.fieldid())
+                       : std::any_of(ids.begin(), ids.end(), [&](auto id) {
+                             return backing.contains(id);
+                         });
+        };
+        sample.mmap = matches(mapped);
+        sample.external_heap = matches(heap);
     };
     const auto first_sample = plan.projections.size();
     bool has_size = false;
@@ -811,14 +827,6 @@ LegacyMetadataResolver::ResolveSamples(const LoadExternalManifestOp& external) {
         const auto& ids = source.child_fields();
         const bool anonymous =
             ids.empty() && !fields->has_field(FieldId(source.fieldid()));
-        // Opening any selected child reads the physical group once.
-        const bool required = ids.empty()
-                                  ? anonymous || reads(source.fieldid())
-                                  : std::any_of(ids.begin(), ids.end(), reads);
-        if (!required) {
-            excluded_samples = true;
-            continue;
-        }
         auto& sample = plan.projections.emplace_back();
         auto* group = &sample.group;
         group->set_fieldid(source.fieldid());
@@ -826,11 +834,13 @@ LegacyMetadataResolver::ResolveSamples(const LoadExternalManifestOp& external) {
         if (anonymous) {
             add_external_projection(group);
         }
-        const auto unsized_rows = AddSizes(sample, source);
-        Inspect(sample);
-        if (!sample.inspection.has_live_field) {
+        inspect_sample(sample);
+        if (!sample.external_heap && !sample.mmap) {
+            excluded_samples = true;
+            plan.projections.pop_back();
             continue;
         }
+        const auto unsized_rows = AddSizes(sample, source);
         if (sample.bytes) {
             has_size = true;
             whole_segment |= anonymous;
@@ -870,7 +880,7 @@ LegacyMetadataResolver::ResolveSamples(const LoadExternalManifestOp& external) {
     } else {
         AddSizes(sample, SizedDescriptor(sample.group));
     }
-    Inspect(sample);
+    inspect_sample(sample);
 }
 
 }  // namespace milvus::segcore::load_resource

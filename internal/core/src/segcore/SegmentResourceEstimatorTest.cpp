@@ -3084,6 +3084,12 @@ TEST_F(SegmentResourceEstimatorTest, ExternalPartialSizesKeepKnownBytes) {
                    SegmentLoadInfo(info, layout), diff, layout)
             .profile.added_usage.memory_bytes;
     };
+    auto mixed = diff;
+    mixed.column_groups_to_load.back().policy.fields.enable_mmap = true;
+    const auto mapped =
+        EstimateLoadDiffResources(SegmentLoadInfo(info, layout), mixed, layout);
+    EXPECT_EQ(mapped.profile.added_usage.memory_bytes, 100);
+    EXPECT_EQ(mapped.profile.added_usage.disk_bytes, 80);
     EXPECT_EQ(bytes(), 180);
     diff.column_groups_to_load.back().defer_payload = true;
     EXPECT_EQ(bytes(), 100);

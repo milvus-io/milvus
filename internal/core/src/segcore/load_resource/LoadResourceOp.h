@@ -58,6 +58,8 @@ struct ResolvedProjection {
     FieldInspection inspection;
     uint64_t bytes{}, rows{}, max_file_bytes{}, max_file_rows{};
     bool mmap{};
+    // A shared external sample can span both heap and mapped projections.
+    bool external_heap{};
     bool unknown_membership{};
     // UnknownGroupFallbackOp counts physical mappings, unlike its sample.
     bool mmap_counted_by_fallback{};

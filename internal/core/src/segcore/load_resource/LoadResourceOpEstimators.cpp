@@ -378,9 +378,10 @@ struct EstimateOp {
         const bool planned = op.heap || op.mmap_groups || op.deferred;
         ledger.AddMmapFieldCount(op.mmap_groups);
         for (const auto* input : op.samples) {
-            const bool disk = planned ? op.mmap_groups != 0 : input->mmap;
-            const bool heap =
-                planned ? op.heap : !input->mmap || input->unknown_membership;
+            const bool disk = input->mmap;
+            const bool heap = planned
+                                  ? input->external_heap
+                                  : !input->mmap || input->unknown_membership;
             AddReaderMetadata(
                 *input,
                 !planned && disk && !input->mmap_counted_by_fallback,
