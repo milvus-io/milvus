@@ -564,7 +564,7 @@ LoadAdmissionController::TakeAdmittedLocked() {
         MarkAdmittedLocked(pending);
         auto node = queue.extract(queue.begin());
         node.key() = resolution.admitted.size();
-        resolution.admitted.insert(std::move(node));
+        resolution.admitted.insert(resolution.admitted.end(), std::move(node));
     }
     if (!resolution.admitted.empty()) {
         // Timestamp the batch decision under mu_, excluding notification and
