@@ -214,6 +214,7 @@ TEST_F(PositionedFileWriterAsyncTest, ChunkPlanDrainsBothRequestsOnFailure) {
     plan.AppendView(bytes.data(), bytes.size());
     PositionedFileWriter writer(
         Path(), bytes.size(), io::Priority::LOW, Mode::BUFFERED);
+    folly::coro::Baton fail;
     folly::coro::Baton release;
     int calls = 0;
     bool second_completed = false;
@@ -223,19 +224,25 @@ TEST_F(PositionedFileWriterAsyncTest, ChunkPlanDrainsBothRequestsOnFailure) {
             -> folly::coro::Task<int> {
             ++calls;
             EXPECT_EQ(size, milvus::ChunkWritePlan::kBlockBytes);
-            if (offset == 0)
+            if (offset == 0) {
+                co_await fail;
                 co_return -EIO;
+            }
             co_await release;
             EXPECT_EQ(std::string(static_cast<const char*>(data), size),
                       std::string(size, 'p'));
             second_completed = true;
-            co_return size;
+            co_return size /
+                2;  // A cancelled peer must not retry the short write.
         });
     folly::ManualExecutor executor;
     auto task = folly::coro::co_withExecutor(&executor, plan.WriteAsync(writer))
                     .start();
     executor.drain();
     EXPECT_EQ(calls, 2);
+    EXPECT_FALSE(task.isReady());
+    fail.post();
+    executor.drain();
     EXPECT_FALSE(task.isReady());
     release.post();
     executor.drain();

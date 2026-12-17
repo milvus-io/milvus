@@ -447,12 +447,19 @@ void
 VectorArrayChunkWriter::write_to_target(
     const arrow::ArrayVector& array_vec,
     const std::shared_ptr<ChunkTarget>& target) {
-    std::vector<uint32_t> offsets_lens;
+    // A single owned header keeps all three ranges stable until mmap release.
+    struct Header {
+        std::vector<uint32_t> offsets_lens;
+        std::vector<uint32_t> logical_lengths;
+        std::vector<uint8_t> bitmap;
+    };
+    auto header = std::make_shared<Header>();
+    auto& [offsets_lens, logical_lengths, bitmap] = *header;
     offsets_lens.reserve(row_nums_ * 2 + 1);
     std::vector<std::span<const uint8_t>> ranges;
     ranges.reserve(array_vec.size());
-    std::vector<uint32_t> logical_lengths;
-    std::vector<uint8_t> element_validity;
+    if (element_nullable_)
+        logical_lengths.reserve(row_nums_);
     size_t logical_count = 0;
     const auto width = vector_bytes_per_element(element_type_, dim_);
 
@@ -505,7 +512,10 @@ VectorArrayChunkWriter::write_to_target(
             for (int32_t j = start_idx; j < end_idx; ++j) {
                 const bool valid = list_array->values()->IsValid(j);
                 if (element_nullable_) {
-                    element_validity.push_back(valid ? 1 : 0);
+                    if ((logical_count & 7) == 0)
+                        bitmap.push_back(0);
+                    if (valid)
+                        bitmap.back() |= uint8_t{1} << (logical_count & 7);
                     ++logical_count;
                 }
                 if (valid) {
@@ -536,17 +546,14 @@ VectorArrayChunkWriter::write_to_target(
     }
     offsets_lens.push_back(current_offset);
 
-    target->write(offsets_lens.data(), offsets_lens.size() * sizeof(uint32_t));
+    target->keep_alive(header);
+    target->write_view(offsets_lens.data(),
+                       offsets_lens.size() * sizeof(uint32_t));
 
     if (element_nullable_) {
-        target->write(logical_lengths.data(),
-                      logical_lengths.size() * sizeof(uint32_t));
-        std::vector<uint8_t> bitmap((logical_count + 7) / 8, 0);
-        for (size_t i = 0; i < logical_count; ++i) {
-            if (element_validity[i])
-                bitmap[i >> 3] |= uint8_t{1} << (i & 7);
-        }
-        target->write(bitmap.data(), bitmap.size());
+        target->write_view(logical_lengths.data(),
+                           logical_lengths.size() * sizeof(uint32_t));
+        target->write_view(bitmap.data(), bitmap.size());
     }
 
     for (auto range : ranges) {

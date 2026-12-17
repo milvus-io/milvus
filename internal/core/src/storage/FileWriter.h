@@ -152,46 +152,35 @@ class WriteRateLimiter {
             return bytes;
         }
 
-        // calculate the available bytes by delta periods
-        std::chrono::steady_clock::time_point now =
-            std::chrono::steady_clock::now();
-        // steady_clock is monotonic, so the time delta is always >= 0
-        auto delta_periods = static_cast<int>(
+        const auto now = std::chrono::steady_clock::now();
+        const auto elapsed =
             std::chrono::duration_cast<std::chrono::microseconds>(
                 now - last_refill_time_)
-                .count() /
-            refill_period_us_);
-        // early return if the time delta is less than the refill period and
-        // the available bytes is less than the alignment bytes
-        if (delta_periods == 0 && available_bytes_ < alignment_bytes) {
-            return 0;
-        }
-        if (delta_periods > 0) {
-            const size_t refill = std::min(delta_periods, expire_periods_) *
-                                  refill_bytes_per_period_;
-            const auto repayment = std::min(refill, advance_bytes_);
+                .count();
+        const uint64_t periods = elapsed / refill_period_us_;
+        const size_t ratio = amplification_ratio;
+        if (periods > 0) {
+            // A direct write must be able to accumulate one aligned charge,
+            // even when the configured burst is smaller than that block.
+            const size_t minimum =
+                alignment_bytes / ratio + (alignment_bytes % ratio != 0);
+            const size_t refill = refill_bytes_per_period_;
+            const size_t capacity = std::max(minimum, refill * expire_periods_);
+            const size_t needed = capacity + advance_bytes_;
+            // Cap elapsed credit before multiplication, including after a long idle.
+            const auto credit =
+                periods > needed / refill ? needed : periods * refill;
+            const auto repayment = std::min(credit, advance_bytes_);
             advance_bytes_ -= repayment;
-            available_bytes_ += refill - repayment;
+            available_bytes_ =
+                std::min(capacity, available_bytes_ + (credit - repayment));
+            last_refill_time_ +=
+                std::chrono::microseconds(periods * refill_period_us_);
         }
-        // keep the available bytes in the range of [0, refill_bytes_per_period_ *
-        // expire_periods_]
-        available_bytes_ = std::min(
-            available_bytes_,
-            static_cast<size_t>(refill_bytes_per_period_ * expire_periods_));
-
-        // calculate the allowed bytes with amplification ratio
-        auto ret = std::min(bytes, available_bytes_ * amplification_ratio);
-        // align the allowed bytes to the alignment bytes
-        ret = (ret / alignment_bytes) * alignment_bytes;
-        // update available_bytes_ by removing the amplification ratio, the updated
-        // value is always >= 0
-        available_bytes_ -= ret / amplification_ratio;
-
-        // update the last refill time only if delta_periods > 0
-        if (delta_periods > 0) {
-            last_refill_time_ = now;
-        }
-
+        auto ret =
+            available_bytes_ > bytes / ratio ? bytes : available_bytes_ * ratio;
+        ret -= ret % alignment_bytes;
+        available_bytes_ -= ret / ratio + (ret % ratio != 0);
         return ret;
     }
 
