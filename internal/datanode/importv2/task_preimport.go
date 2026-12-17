@@ -270,7 +270,7 @@ func (t *PreImportTask) readFileStat(reader importutilv2.Reader, fileIdx int) er
 		if err != nil {
 			return err
 		}
-		rowsCount, size, err := GetRowsStats(t, data)
+		rowsCount, size, err := GetRowsStatsWithRouting(t, data, t.req.GetShardRouting())
 		if err != nil {
 			return err
 		}

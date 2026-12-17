@@ -1260,6 +1260,7 @@ message PreImportRequest {
   repeated common.KeyValuePair plugin_context = 12;
   internal.SnapshotImportL0Source snapshot_l0_source = 13;
   int64 read_basis_bytes = 14; // Before applying the scheduler memory floor.
+  internal.ImportShardRouting shard_routing = 15;
 }
 
 message IDRange {
@@ -1294,6 +1295,7 @@ message ImportRequest {
   plan.Expr rls_check_predicate = 18;
   internal.SnapshotImportL0Source snapshot_l0_source = 19;
   int64 read_basis_bytes = 20; // Before applying the scheduler memory floor.
+  internal.ImportShardRouting shard_routing = 21;
 }
 
 message QueryPreImportRequest {
@@ -1688,6 +1690,7 @@ message ImportJob {
   // A timeout or rollback must not reclaim a job whose WAL append may have begun.
   bool commit_broadcast_started = 26;
   int64 logical_write_bytes = 27;
+  internal.ImportShardRouting shard_routing = 28;
 }
 
 enum ImportTaskStateV2 {
@@ -2031,6 +2034,8 @@ message CompactionTask{
   // tasks leave this as unknown and are treated as successfully completed.
   CompactionTaskState terminal_state = 31;
   HashSplitRouting split_routing = 32; // Retain HashSplitCompaction routing across rescheduling.
+  string split_target_vchannel = 33; // Pure target of this group's L0 inputs; empty applies to every base.
+  uint64 split_switch_time_tick = 34; // Authorizing switch tick for post-switch draining L0 bakes.
 }
 
 message PartitionStatsInfo {
@@ -2268,6 +2273,13 @@ message SegmentDescription {
   Statistics stats = 21;
 }
 
+// Snapshot routing uses stable segment channel names to retain residue ownership
+// when the restore allocates new virtual and physical channels.
+message SnapshotShardRouting {
+  uint32 shard_modulus = 1;
+  map<string, Uint32List> channel_residues = 2;
+}
+
 message CollectionDescription {
   schema.CollectionSchema schema = 1; // collection schema
   int64 num_partitions = 2; // num of default physical partitions, only used in partition key mode and changes are not supported
@@ -2276,6 +2288,7 @@ message CollectionDescription {
   repeated common.KeyValuePair properties = 5; // properties
   map<string, int64> partitions = 6; // partition name to id mapping
   repeated string virtual_channel_names = 7; // virtual channel names for restore to preserve pchannel mapping
+  SnapshotShardRouting shard_routing = 8;
 }
 
 message SnapshotInfo {
