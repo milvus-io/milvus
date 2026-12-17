@@ -28,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/highlight"
 	"github.com/milvus-io/milvus/internal/util/function/models"
 	"github.com/milvus-io/milvus/internal/util/function/models/zilliz"
+	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
 )
 
 func TestHighlighter(t *testing.T) {
@@ -69,7 +70,7 @@ func (s *HighlighterSuite) TestLexicalHighlighter_DynamicFieldNames() {
 	s.Empty(dynamicFields)
 }
 
-func (s *HighlighterSuite) TestLexicalHighlighter_AsSearchPipelineOperator() {
+func (s *HighlighterSuite) TestLexicalHighlighter_PipelineSpec() {
 	h := &LexicalHighlighter{
 		tasks: map[int64]*highlightTask{
 			101: {HighlightTask: nil},
@@ -77,17 +78,15 @@ func (s *HighlighterSuite) TestLexicalHighlighter_AsSearchPipelineOperator() {
 		extraFields: []int64{},
 	}
 
-	// Mock newLexicalHighlightOperator to avoid nil pointer dereference
-	mockOp := mockey.Mock(newLexicalHighlightOperator).To(func(t *SearchTask, tasks []*highlightTask) (operator, error) {
-		return &lexicalHighlightOperator{tasks: tasks}, nil
+	// Mock newLexicalHighlightSpec to avoid nil pointer dereference
+	mockOp := mockey.Mock(newLexicalHighlightSpec).To(func(t *SearchTask, tasks []*highlightTask) (frame.HighlightSpec, error) {
+		return frame.HighlightSpec{Tasks: make([]frame.HighlightTaskSpec, len(tasks))}, nil
 	}).Build()
 	defer mockOp.UnPatch()
 
-	op, err := h.AsSearchPipelineOperator(nil)
+	op, err := h.PipelineSpec(nil)
 	s.NoError(err)
-	s.NotNil(op)
-	_, ok := op.(*lexicalHighlightOperator)
-	s.True(ok)
+	s.Len(op.Tasks, 1)
 }
 
 // ============== SemanticHighlighter Tests ==============
@@ -322,7 +321,7 @@ func (s *HighlighterSuite) TestSemanticHighlighter_DynamicFieldNames_WithDynamic
 	s.Contains(dynamicFields, "dyn_field2")
 }
 
-func (s *HighlighterSuite) TestSemanticHighlighter_AsSearchPipelineOperator() {
+func (s *HighlighterSuite) TestSemanticHighlighter_PipelineSpec() {
 	mock1 := mockTestTo(s.T(), zilliz.NewZilliClient, func(_ string, _ string, _ string, _ map[string]string, _ int64) (*zilliz.ZillizClient, error) {
 		return &zilliz.ZillizClient{}, nil
 	})
@@ -356,12 +355,10 @@ func (s *HighlighterSuite) TestSemanticHighlighter_AsSearchPipelineOperator() {
 
 	h := &SemanticHighlighter{highlight: semanticHighlight}
 
-	// AsSearchPipelineOperator should return a semanticHighlightOperator
-	op, err := h.AsSearchPipelineOperator(nil)
+	// The plan retains the configured semantic model.
+	op, err := h.PipelineSpec(nil)
 	s.NoError(err)
-	s.NotNil(op)
-	_, ok := op.(*semanticHighlightOperator)
-	s.True(ok)
+	s.Same(semanticHighlight, op.Semantic)
 }
 
 // ============== Highlighter Interface Tests ==============
@@ -377,15 +374,15 @@ func (s *HighlighterSuite) TestHighlighterInterface_LexicalHighlighter() {
 	s.NotNil(h.RequiredFieldIDs())
 	s.NotNil(h.DynamicFieldNames())
 
-	// Mock newLexicalHighlightOperator to avoid nil pointer dereference
-	mockOp := mockey.Mock(newLexicalHighlightOperator).To(func(t *SearchTask, tasks []*highlightTask) (operator, error) {
-		return &lexicalHighlightOperator{}, nil
+	// Mock newLexicalHighlightSpec to avoid nil pointer dereference
+	mockOp := mockey.Mock(newLexicalHighlightSpec).To(func(t *SearchTask, tasks []*highlightTask) (frame.HighlightSpec, error) {
+		return frame.HighlightSpec{Tasks: []frame.HighlightTaskSpec{{}}}, nil
 	}).Build()
 	defer mockOp.UnPatch()
 
-	op, err := h.AsSearchPipelineOperator(nil)
+	op, err := h.PipelineSpec(nil)
 	s.NoError(err)
-	s.NotNil(op)
+	s.NotEmpty(op)
 }
 
 func (s *HighlighterSuite) TestHighlighterInterface_SemanticHighlighter() {
@@ -426,7 +423,7 @@ func (s *HighlighterSuite) TestHighlighterInterface_SemanticHighlighter() {
 	s.NotNil(h.RequiredFieldIDs())
 	s.NotNil(h.DynamicFieldNames())
 
-	op, err := h.AsSearchPipelineOperator(nil)
+	op, err := h.PipelineSpec(nil)
 	s.NoError(err)
-	s.NotNil(op)
+	s.NotEmpty(op)
 }

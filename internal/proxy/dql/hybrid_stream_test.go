@@ -22,6 +22,8 @@ import (
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
+	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
+	"github.com/milvus-io/milvus/internal/views/queryclient/nodes"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
@@ -113,7 +115,7 @@ func TestHybridGroupStreamingCandidatesMatchBatch(t *testing.T) {
 							{{{7, .97, int64(20)}, {8, .90, int64(40)}}, {{15, .95, int64(70)}}},
 							{{}, {}},
 						}
-						var batchShards []*schemapb.SearchResultData
+						var batchShards []*internalpb.SearchResults
 						var shardStreams []searchreducestream.ReduceStream
 						for shard := 0; shard < 2; shard++ {
 							var workers []*internalpb.SearchResults
@@ -127,15 +129,12 @@ func TestHybridGroupStreamingCandidatesMatchBatch(t *testing.T) {
 							}
 							batch, err := segments.ReduceSearchOnQueryNode(context.Background(), workers, info)
 							require.NoError(t, err)
-							decoded, err := decodeSearchResults(context.Background(), []*internalpb.SearchResults{batch}, nq)
-							require.NoError(t, err)
-							require.Len(t, decoded, 1)
-							batchShards = append(batchShards, decoded[0])
+							batchShards = append(batchShards, batch)
 							stream, err := searchreducestream.NewShardReduceStream(request, children, chunkBytes)
 							require.NoError(t, err)
 							shardStreams = append(shardStreams, stream)
 						}
-						batch, err := reduceAdvanceGroupBy(context.Background(), batchShards, nq, request.GetTopk(), schemapb.DataType_Int64, metric, request.GetGroupByFieldIds(), false)
+						batch, err := nodes.ReduceSearchPath(t.Context(), batchShards, info.WithPkType(schemapb.DataType_Int64).WithAdvance(true), false)
 						require.NoError(t, err)
 						stream, err := searchreducestream.NewHybridGroupReduceStream(request, shardStreams, chunkBytes)
 						require.NoError(t, err)
@@ -143,7 +142,7 @@ func TestHybridGroupStreamingCandidatesMatchBatch(t *testing.T) {
 						task := &SearchTask{SearchRequest: &internalpb.SearchRequest{IsAdvanced: true, GroupByFieldIds: []int64{101}}}
 						actual, _, err := task.consumeSearchResultStream(stream, request, newSearchScoreInfo(metric, false), func(*internalpb.SearchResults) {})
 						require.NoError(t, err)
-						require.True(t, proto.Equal(batch.GetResults(), actual.GetResults()), "batch=%s\nstream=%s", batch.GetResults(), actual.GetResults())
+						require.True(t, proto.Equal(batch, actual.GetResults()), "batch=%s\nstream=%s", batch, actual.GetResults())
 					})
 				}
 			}
@@ -218,14 +217,12 @@ func (s *SearchPipelineSuite) TestHybridStreamingHandoffMatchesBatch() {
 			inputs := []*internalpb.SearchResults{genTestSearchResultData(2, 10, schemapb.DataType_Int64, "intField", 101, true)}
 			p, err := newPipeline(hybridSearchPipe, task)
 			s.Require().NoError(err)
-			s.Require().NoError(p.AddNodes(task, endNode))
+			p.project = true
 			batch, _, err := p.Run(context.Background(), s.span, inputs, segcore.StorageCost{})
 			s.Require().NoError(err)
-			op, err := newHybridSearchReduceOperator(task, nil)
+			reduced, err := testReduce(context.Background(), task, inputs)
 			s.Require().NoError(err)
-			reduced, err := op.run(context.Background(), s.span, inputs)
-			s.Require().NoError(err)
-			streamed, _, err := p.RunFromReduced(context.Background(), s.span, reduced[0].([]*milvuspb.SearchResults), reduced[1].([]searchScoreInfo), segcore.StorageCost{})
+			streamed, _, err := p.RunFromReduced(context.Background(), s.span, testSearchResults(reduced), reduced.Scores, segcore.StorageCost{})
 			s.Require().NoError(err)
 			s.Equal(batch.GetResults(), streamed.GetResults())
 		})
@@ -252,7 +249,7 @@ func (s *SearchPipelineSuite) TestHybridElementStreamingMatchesBatch() {
 	}
 	for _, tc := range cases {
 		for _, metric := range []string{"IP", "L2"} {
-			if metric == "L2" && isElementCollapseSumFamily(tc.collapse.Strategy) {
+			if metric == "L2" && frame.IsElementCollapseSumFamily(tc.collapse.Strategy) {
 				continue // The existing API rejects sum-family collapse for L2.
 			}
 			for _, strategy := range []string{"rrf", "weighted", "function-score"} {
@@ -339,8 +336,10 @@ func (s *SearchPipelineSuite) TestHybridElementStreamingMatchesBatch() {
 									children[channel], err = searchreducestream.NewShardReduceStream(request, workers, 20)
 									s.Require().NoError(err)
 								}
-								batch[index], err = reduceSearchResultDataNoGroupBy(context.Background(), data, nq, 4, metric, schemapb.DataType_Int64, request.GetOffset(), scoreRewrittenAt(rewritten, index))
+								info := reduce.NewReduceSearchResultInfo(nq, 4).WithMetricType(metric).WithPkType(schemapb.DataType_Int64).WithOffset(request.GetOffset())
+								candidates, err := nodes.ReduceSearchData(s.T().Context(), data, info, scoreRewrittenAt(rewritten, index))
 								s.Require().NoError(err)
+								batch[index] = &milvuspb.SearchResults{Results: candidates}
 								streams[index], err = searchreducestream.NewReduceStream(request, children, 20)
 								s.Require().NoError(err)
 							}
@@ -358,7 +357,7 @@ func (s *SearchPipelineSuite) TestHybridElementStreamingMatchesBatch() {
 							}
 							pipeline, err := newPipeline(hybridSearchPipe, task)
 							s.Require().NoError(err)
-							s.Require().NoError(pipeline.AddNodes(task, endNode))
+							pipeline.project = true
 							expected, _, err := pipeline.RunFromReduced(context.Background(), s.span, batch, scoreInfos, segcore.StorageCost{})
 							s.Require().NoError(err)
 							actual, _, err := pipeline.RunFromReduced(context.Background(), s.span, streamed, scoreInfos, segcore.StorageCost{})

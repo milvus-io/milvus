@@ -86,7 +86,7 @@ func TestShardSearchReturnsQueryPlanMVCCForRequery(t *testing.T) {
 	require.Equal(t, subSelections, queryService.searchReq.GetSubSelections())
 	require.Equal(t, planClient.plan.WorkNodes, shardPlan.Selections)
 	require.True(t, proto.Equal(planClient.executionSummary, shardPlan.ExecutionSummary))
-	require.Equal(t, planClient.source, shardPlan.walReplica)
+	require.Equal(t, planClient.source, shardPlan.WALReplica)
 	require.True(t, proto.Equal(mvcc, shardPlan.Mvcc))
 	require.True(t, proto.Equal(mvcc, queryService.searchReq.GetMvcc()))
 	require.Equal(t, mvcc.GetTransformingTimetick(), queryService.searchReq.GetLegacyReq().GetMvccTimestamp())

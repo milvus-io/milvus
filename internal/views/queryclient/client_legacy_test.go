@@ -1041,7 +1041,7 @@ func TestLegacyRequeryUsesRetainedViewWithoutReplanning(t *testing.T) {
 	mockey.PatchConvey("requery preserves the exact parent plan, including failures", t, func() {
 		node := qviews.NewQueryNode(9)
 		plan := ShardPlan{ShardID: qviews.ShardID{VChannel: "p_1v0", ReplicaID: 2}, Version: &viewpb.QueryViewVersion{QueryVersion: 5}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 100, TransformingTimetick: 90}, WorkNodes: []qviews.WorkNode{node}}
-		plan.walReplica = &types.PChannelInfoAssigned{Channel: types.PChannelInfo{Name: "p", WALReplicaID: 7}}
+		plan.WALReplica = &types.PChannelInfoAssigned{Channel: types.PChannelInfo{Name: "p", WALReplicaID: 7}}
 		selection := &viewpb.SegmentSelection{SegmentIds: []int64{777}, Mode: viewpb.SegmentSelection_Include}
 		plan.Selections = []*viewpb.QueryPlanWorkNode{{Node: &viewpb.QueryPlanWorkNode_QueryNode{QueryNode: &viewpb.QueryWorkNode{NodeId: 9}}, SegmentSelection: selection}}
 		service := &fakeViewQueryServiceClient{}
@@ -1050,7 +1050,7 @@ func TestLegacyRequeryUsesRetainedViewWithoutReplanning(t *testing.T) {
 		calls := 0
 		mockey.Mock((*fakeViewQueryServiceClient).QueryOnView).To(func(_ *fakeViewQueryServiceClient, ctx context.Context, selected qviews.WorkNode, request *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
 			calls++
-			require.Equal(t, plan.walReplica, contextutil.QueryWALReplica(ctx))
+			require.Equal(t, plan.WALReplica, contextutil.QueryWALReplica(ctx))
 			require.Equal(t, node, selected)
 			require.True(t, proto.Equal(selection, request.GetSegmentSelection()))
 			require.True(t, proto.Equal(plan.Version, request.GetVersion()))
@@ -1078,6 +1078,12 @@ func TestLegacyRequeryUsesRetainedViewWithoutReplanning(t *testing.T) {
 		_, err = client.Query(t.Context(), request)
 		require.ErrorIs(t, err, failure)
 		require.Equal(t, 3, calls, "field errors abort requery without replanning")
+		failure = nil
+		request.Req.CollectQueryReadUsage = true
+		result, err = client.Query(t.Context(), request)
+		require.ErrorContains(t, err, "did not report read usage")
+		require.Nil(t, result)
+		require.Equal(t, 4, calls, "an unmetered empty response must not trigger replanning")
 		require.Zero(t, request.Req.MvccTimestamp, "dispatch must not mutate the shared request")
 	})
 }
@@ -1090,11 +1096,11 @@ func TestPercentileRetainedPlanUsesEffectiveRequest(t *testing.T) {
 		require.NoError(t, err)
 		original := &internalpb.RetrieveRequest{SchemaVersion: 7, PartitionIDs: []int64{10}, CollectionTtlTimestamps: 120, EntityTtlPhysicalTime: 240, SerializedExprPlan: encoded}
 		node := qviews.NewQueryNode(4)
-		plan := ShardPlan{ShardID: qviews.ShardID{VChannel: "test", ReplicaID: 1}, Version: &viewpb.QueryViewVersion{QueryVersion: 3}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 60, TransformingTimetick: 50}, WorkNodes: []qviews.WorkNode{node}, plannedRetrieve: original}
+		plan := ShardPlan{ShardID: qviews.ShardID{VChannel: "test", ReplicaID: 1}, Version: &viewpb.QueryViewVersion{QueryVersion: 3}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 60, TransformingTimetick: 50}, WorkNodes: []qviews.WorkNode{node}, PlannedRetrieve: original}
 		scans := []*planpb.Aggregate{{Op: planpb.AggregateOp_percentile, FieldId: 101, Percentile: &planpb.PercentileScan{Targets: []*planpb.PercentileTarget{{Edges: []int64{1, 10}, CollectAfter: []bool{true}}}}}}
 		var seen *viewpb.QueryOnViewRequest
 		mockey.Mock((*fakeViewQueryServiceClient).QueryOnView).To(func(_ *fakeViewQueryServiceClient, _ context.Context, _ qviews.WorkNode, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
-			seen = req
+			seen = proto.CloneOf(req)
 			return nil, viewerror.NewViewInvalidated("retired")
 		}).Build()
 		client := &legacyClient{shardClient: &shardViewQueryClient{queryServiceClient: &fakeViewQueryServiceClient{}}}
@@ -1115,6 +1121,34 @@ func TestPercentileRetainedPlanUsesEffectiveRequest(t *testing.T) {
 		require.True(t, proto.Equal(scans[0], sent.GetQuery().Aggregates[0]))
 		require.Equal(t, encoded, original.SerializedExprPlan)
 	})
+}
+
+func TestPercentileRetainedPlanValidationBeforeDispatch(t *testing.T) {
+	payload, err := proto.Marshal(&planpb.PlanNode{Node: &planpb.PlanNode_Query{Query: &planpb.QueryPlanNode{}}})
+	require.NoError(t, err)
+	work := []qviews.WorkNode{qviews.NewQueryNode(4)}
+	valid := ShardPlan{WorkNodes: work, PlannedRetrieve: &internalpb.RetrieveRequest{SerializedExprPlan: payload}}
+	for _, tc := range []struct {
+		name    string
+		request *internalpb.RetrieveRequest
+		reason  string
+	}{
+		{"missing", nil, "missing planned percentile request"},
+		{"corrupt", &internalpb.RetrieveRequest{SerializedExprPlan: []byte{0xff}}, "decode retained percentile plan"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service := &legacyServiceClient{}
+			client := &legacyClient{shardClient: &shardViewQueryClient{queryServiceClient: service}}
+			result, err := client.Query(t.Context(), &LegacyQueryRequest{
+				Req:                  &internalpb.RetrieveRequest{},
+				Plans:                []ShardPlan{valid, {WorkNodes: work, PlannedRetrieve: tc.request}},
+				PercentileCandidates: true,
+			})
+			require.ErrorContains(t, err, tc.reason)
+			require.Nil(t, result)
+			require.Zero(t, service.queryCallCount, "no shard may start when a retained plan is invalid")
+		})
+	}
 }
 
 func TestPercentileRetainedPlanWithNoWorkersReturnsEmptyCandidateState(t *testing.T) {

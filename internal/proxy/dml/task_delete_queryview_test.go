@@ -2,6 +2,7 @@ package dml
 
 import (
 	"context"
+	"math"
 	"testing"
 
 	"github.com/bytedance/mockey"
@@ -27,7 +28,10 @@ import (
 )
 
 func TestComplexDeleteQueryViewBatch(t *testing.T) {
-	for _, scenario := range []string{"int64", "varchar", "empty", "zero_hits", "missing_usage", "query_error", "incomplete", "rate_limit", "enqueue_error", "write_error"} {
+	for _, scenario := range []string{
+		"int64", "varchar", "empty", "zero_hits", "missing_usage", "usage_overflow",
+		"query_error", "incomplete", "incomplete_empty", "rate_limit", "enqueue_error", "write_error",
+	} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := context.Background()
 			pkType := schemapb.DataType_Int64
@@ -66,11 +70,18 @@ func TestComplexDeleteQueryViewBatch(t *testing.T) {
 			if scenario == "missing_usage" {
 				response.Results[1].CostAggregation = nil
 			}
+			if scenario == "usage_overflow" {
+				// The payload fits exactly. Only the combined validity byte overflows.
+				response.Results[1].CostAggregation.QueryReadUsage.DataBytes = math.MaxInt64 - 20
+			}
 			if scenario == "empty" {
 				response.Results = nil
 			}
-			if scenario == "incomplete" {
+			if scenario == "incomplete" || scenario == "incomplete_empty" {
 				response.Results[1].HasMoreResult = true
+				if scenario == "incomplete_empty" {
+					response.Results[1].Ids = nil
+				}
 			}
 			client := queryclient.NewLegacyViewQueryClient(queryclient.ViewQueryClientConfig{}, nil, nil, nil)
 			var captured *internalpb.RetrieveRequest
@@ -140,12 +151,18 @@ func TestComplexDeleteQueryViewBatch(t *testing.T) {
 			switch scenario {
 			case "query_error", "enqueue_error", "write_error":
 				require.ErrorIs(t, err, merr.ErrServiceUnavailable)
-			case "incomplete", "missing_usage":
+			case "incomplete", "incomplete_empty", "missing_usage", "usage_overflow":
 				require.ErrorIs(t, err, merr.ErrServiceInternal)
 			case "rate_limit":
 				require.ErrorIs(t, err, merr.ErrServiceRateLimit)
 			default:
 				require.NoError(t, err)
+			}
+			if scenario == "incomplete" || scenario == "incomplete_empty" {
+				require.ErrorContains(t, err, "incomplete QueryView batch for complex delete")
+				require.EqualValues(t, 7, runner.AllQueryCnt())
+				require.EqualValues(t, 10, runner.ScannedRemoteBytes())
+				require.EqualValues(t, 20, runner.ScannedTotalBytes())
 			}
 			if scenario == "query_error" {
 				require.Equal(t, 1, loadInfo.Times())
@@ -163,7 +180,7 @@ func TestComplexDeleteQueryViewBatch(t *testing.T) {
 			require.True(t, captured.GetCollectQueryReadUsage())
 			bytes, usagePresent := runner.QueryReadBytes()
 			switch scenario {
-			case "query_error", "incomplete", "missing_usage":
+			case "query_error", "incomplete", "incomplete_empty", "missing_usage", "usage_overflow":
 				require.False(t, usagePresent)
 			case "empty":
 				require.True(t, usagePresent)
@@ -193,7 +210,8 @@ func TestComplexDeleteQueryViewBatch(t *testing.T) {
 				require.Zero(t, runner.Result().GetDeleteCnt())
 				require.Zero(t, runner.WriteBytes())
 			}
-			if scenario == "query_error" || scenario == "incomplete" || scenario == "empty" || scenario == "zero_hits" || scenario == "missing_usage" {
+			switch scenario {
+			case "query_error", "incomplete", "incomplete_empty", "empty", "zero_hits", "missing_usage", "usage_overflow":
 				require.Zero(t, limitCalls)
 			}
 			if scenario != "int64" && scenario != "varchar" && scenario != "enqueue_error" && scenario != "write_error" {

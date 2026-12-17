@@ -59,6 +59,8 @@ import (
 	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
+	"github.com/milvus-io/milvus/internal/views/queryclient/nodes"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/extension"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -2761,23 +2763,16 @@ func (node *Proxy) search(ctx context.Context, request *milvuspb.SearchRequest, 
 	}
 
 	usage := querymeter.SearchUsageFromContext(ctx)
-	validData, err := node.transformSearchByPK(ctx, request, searchByPK)
+	packed, err := node.transformSearchByPK(ctx, request, searchByPK)
 	if err != nil {
 		return &milvuspb.SearchResults{Status: merr.Status(err)}, false, false, false, nil
 	}
-	// If all IDs have null vectors (Nq == 0), return empty results without executing search
-	if len(validData) > 0 && request.GetNq() == 0 {
-		return &milvuspb.SearchResults{
-			Status: merr.Success(),
-			Results: &schemapb.SearchResultData{
-				NumQueries: int64(len(validData)),
-				TopK:       0,
-				FieldsData: nil,
-				Scores:     nil,
-				Ids:        &schemapb.IDs{},
-				Topks:      make([]int64, len(validData)),
-			},
-		}, false, false, false, nil
+	if packed != nil && packed.AllNull() {
+		empty, err := nodes.EmptySearchResponseFunc(packed)
+		if err != nil {
+			return &milvuspb.SearchResults{Status: merr.Status(err)}, false, false, false, nil
+		}
+		return empty, false, false, false, nil
 	}
 
 	qt := NewSearchTask(ctx, node, node.sched, request, optimizedSearch, isRecallEvaluation, tr)
@@ -2906,17 +2901,20 @@ func (node *Proxy) search(ctx context.Context, request *milvuspb.SearchRequest, 
 		}
 	}
 
-	if qt.Result() != nil && qt.Result().Results != nil && len(validData) > 0 {
-		adjustSearchResultsForNullVectors(qt.Result(), validData)
+	result := qt.Result()
+	if packed != nil && result.GetResults() != nil {
+		expanded, err := (nodes.ExpandNullVectorsNode{}).Expand(result, packed)
+		if err != nil {
+			return &milvuspb.SearchResults{Status: merr.Status(err)}, false, false, false, nil
+		}
+		result = expanded.Output
 	}
 
-	if usage != nil && qt.Result() != nil {
-		if !isRecallEvaluation {
-			usage.SetResultSchema(qt.ResultSchema())
-		}
+	if usage != nil && result != nil && !isRecallEvaluation {
+		usage.SetResultSchema(qt.ResultSchema())
 	}
 	succeeded = true
-	return qt.Result(), qt.ResultSizeInsufficient(), qt.IsTopkReduce(), qt.IsRecallEvaluation(), nil
+	return result, qt.ResultSizeInsufficient(), qt.IsTopkReduce(), qt.IsRecallEvaluation(), nil
 }
 
 func (node *Proxy) HybridSearch(ctx context.Context, request *milvuspb.HybridSearchRequest) (retResp *milvuspb.SearchResults, retErr error) {
@@ -3146,24 +3144,6 @@ func (node *Proxy) hybridSearch(ctx context.Context, request *milvuspb.HybridSea
 	return qt.Result(), qt.ResultSizeInsufficient(), qt.IsTopkReduce(), nil
 }
 
-func adjustSearchResultsForNullVectors(results *milvuspb.SearchResults, validData []bool) {
-	resultData := results.Results
-	count := int64(len(validData))
-	resultData.NumQueries = count
-
-	newTopks := make([]int64, count)
-	resultIdx := 0
-	for i, isValid := range validData {
-		if !isValid {
-			newTopks[i] = 0
-		} else {
-			newTopks[i] = resultData.Topks[resultIdx]
-			resultIdx++
-		}
-	}
-	resultData.Topks = newTopks
-}
-
 // validateIDsType validates that the IDs type matches the primary key field type
 func validateIDsType(pkField *schemapb.FieldSchema, ids *schemapb.IDs) error {
 	if ids == nil {
@@ -3237,7 +3217,7 @@ func (node *Proxy) prepareSearchByPKAttempt(ctx context.Context, request *milvus
 }
 
 // transformSearchByPK rewrites an ID search after its non-mutating preflight.
-func (node *Proxy) transformSearchByPK(ctx context.Context, request *milvuspb.SearchRequest, preflight *searchByPKPreflight) ([]bool, error) {
+func (node *Proxy) transformSearchByPK(ctx context.Context, request *milvuspb.SearchRequest, preflight *searchByPKPreflight) (*frame.PackedPlaceholder, error) {
 	if preflight == nil {
 		return nil, nil
 	}
@@ -3361,129 +3341,18 @@ func (node *Proxy) transformSearchByPK(ctx context.Context, request *milvuspb.Se
 		return nil, err
 	}
 
-	if !merr.Ok(queryResult.GetStatus()) {
-		return nil, merr.Error(queryResult.GetStatus())
+	packer := nodes.PackPlaceholderNode{
+		IDs: ids, PrimaryField: pkField, FieldToFetch: fieldToFetch, BM25: isBM25Search,
 	}
-
-	// Extract primary key field to check result count
-	pkFieldData := lo.FindOrElse(queryResult.GetFieldsData(), nil, func(f *schemapb.FieldData) bool {
-		return f.GetFieldName() == pkField.GetName()
+	packed, err := packer.Pack(queryResult, &frame.ReadBinding{
+		CollectionID: collectionInfo.CollID, ReadSchema: collectionInfo.Schema.CollectionSchema,
 	})
-
-	if pkFieldData == nil {
-		return nil, merr.WrapErrFieldNotFound(pkField.GetName(), "primary key field not found in query result")
-	}
-
-	// Check if the returned pk count matches the input IDs count
-	returnedPKCount := typeutil.GetPKSize(pkFieldData)
-	if returnedPKCount != inputIDsCount {
-		// Find which IDs are missing
-		returnedPKSet := make(map[interface{}]struct{})
-		switch pkFieldData.GetType() {
-		case schemapb.DataType_Int64:
-			for _, pk := range pkFieldData.GetScalars().GetLongData().GetData() {
-				returnedPKSet[pk] = struct{}{}
-			}
-		case schemapb.DataType_VarChar:
-			for _, pk := range pkFieldData.GetScalars().GetStringData().GetData() {
-				returnedPKSet[pk] = struct{}{}
-			}
-		}
-
-		var missingIDs []interface{}
-		switch ids.GetIdField().(type) {
-		case *schemapb.IDs_IntId:
-			for _, id := range ids.GetIntId().GetData() {
-				if _, exists := returnedPKSet[id]; !exists {
-					missingIDs = append(missingIDs, id)
-				}
-			}
-		case *schemapb.IDs_StrId:
-			for _, id := range ids.GetStrId().GetData() {
-				if _, exists := returnedPKSet[id]; !exists {
-					missingIDs = append(missingIDs, id)
-				}
-			}
-		}
-
-		return nil, merr.WrapErrParameterInvalidMsg(
-			fmt.Sprintf("some of the provided primary key IDs do not exist: missing IDs = %v", missingIDs))
-	}
-
-	// The query pipeline merges per-segment results by primary key ascending
-	// (queryutil.NewSortAndCheckPKOperator), while search treats the Nq
-	// dimension positionally: result block N belongs to ids[N]. Reorder the
-	// rows into the requested ID order first, so both the vectors packed into
-	// the placeholder group and the validData returned below follow it.
-	pkOffset := make(map[any]int, returnedPKCount)
-	pkItr := typeutil.GetDataIterator(pkFieldData)
-	for i := 0; i < returnedPKCount; i++ {
-		pkOffset[pkItr(i)] = i
-	}
-	orderedFieldsData, err := PickFieldData(ids, pkOffset, queryResult.GetFieldsData(),
-		collectionInfo.Schema.CollectionSchema, collectionInfo.CollID)
 	if err != nil {
 		return nil, err
 	}
-
-	// Extract the field data from query result
-	// For BM25: extract text field; for vector search: extract vector field
-	fieldData := lo.FindOrElse(orderedFieldsData, nil, func(f *schemapb.FieldData) bool {
-		return f.GetFieldName() == fieldToFetch || f.GetType() == schemapb.DataType_ArrayOfStruct
-	})
-
-	if fieldData == nil {
-		return nil, merr.WrapErrFieldNotFound(fieldToFetch, "field not found in query result")
-	}
-
-	// validData is per requested ID: one entry per row, in request order.
-	validData := typeutil.GetFieldDataValidData(fieldData)
-
-	// The placeholder group must hold only the rows that can be searched, one
-	// per true entry of validData, since adjustSearchResultsForNullVectors
-	// re-expands the result blocks from that count. A nullable vector column
-	// already carries no payload for a null row, but a nullable scalar column
-	// keeps a zero-value slot for it, so the BM25 text has to be compacted here
-	// or a null row would be searched as an empty string and shift every
-	// following result block by one.
-	if isBM25Search && len(validData) > 0 {
-		strs := fieldData.GetScalars().GetStringData().GetData()
-		compact := make([]string, 0, len(strs))
-		for i, str := range strs {
-			if validData[i] {
-				compact = append(compact, str)
-			}
-		}
-		fieldData = &schemapb.FieldData{
-			FieldName: fieldData.GetFieldName(),
-			FieldId:   fieldData.GetFieldId(),
-			Type:      fieldData.GetType(),
-			Field: &schemapb.FieldData_Scalars{
-				Scalars: &schemapb.ScalarField{
-					Data: &schemapb.ScalarField_StringData{
-						StringData: &schemapb.StringArray{Data: compact},
-					},
-				},
-			},
-		}
-	}
-
-	// For BM25: converts VarChar to VarChar placeholder (text input for BM25 function)
-	// For vector search: converts vector to vector placeholder
-	placeholderBytes, vectorCount, err := funcutil.FieldDataToPlaceholderGroupBytesWithCount(fieldData)
-	if err != nil {
-		return nil, err
-	}
-
-	request.Nq = int64(vectorCount)
-
-	// Transform request: replace IDs with PlaceholderGroup
-	// Now the request is ready for normal search pipeline
-	request.SearchInput = &milvuspb.SearchRequest_PlaceholderGroup{
-		PlaceholderGroup: placeholderBytes,
-	}
-
-	return validData, nil
+	request.Nq = packed.Nq
+	request.SearchInput = &milvuspb.SearchRequest_PlaceholderGroup{PlaceholderGroup: packed.PlaceholderGroup}
+	return packed, nil
 }
 
 // Flush notify data nodes to persist the data of collection.
