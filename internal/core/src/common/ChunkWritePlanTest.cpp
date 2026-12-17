@@ -28,6 +28,16 @@
 #include "gtest/gtest.h"
 
 namespace milvus {
+class ChunkWritePlanTestAccessor {
+ public:
+    static void
+    CopyTo(const ChunkWritePlan& plan, size_t offset, void* data, size_t size) {
+        ASSERT_LT(offset, plan.Size());
+        ASSERT_LE(size, plan.Size() - offset);
+        plan.CopyPieces(plan.FindPiece(offset), offset, data, size);
+    }
+};
+
 namespace {
 using namespace storage;
 
@@ -58,7 +68,8 @@ TEST(ChunkWritePlan, CopiesTemporaryBytesAndSlicesBorrowedDataAndBooleans) {
     for (const size_t offset :
          {size_t{0}, size_t{5}, ChunkWritePlan::kBlockBytes - 3}) {
         std::string actual(expected.size() - offset, '?');
-        plan.CopyTo(offset, actual.data(), actual.size());
+        ChunkWritePlanTestAccessor::CopyTo(
+            plan, offset, actual.data(), actual.size());
         EXPECT_EQ(actual, expected.substr(offset));
     }
     plan = {};
@@ -69,8 +80,6 @@ TEST(ChunkWritePlan, ValidatesBoundsAndDoesNotExpandZerosOrBooleansUpfront) {
     ChunkWritePlan plan;
     plan.AppendZeros(std::numeric_limits<size_t>::max());
     EXPECT_ANY_THROW(plan.AppendZeros(1));
-    EXPECT_ANY_THROW(
-        plan.CopyTo(std::numeric_limits<size_t>::max(), nullptr, 1));
     plan = {};
     const uint8_t bits = 0xff;
     EXPECT_ANY_THROW(
@@ -80,7 +89,8 @@ TEST(ChunkWritePlan, ValidatesBoundsAndDoesNotExpandZerosOrBooleansUpfront) {
     std::vector<uint8_t> packed(ChunkWritePlan::kBlockBytes / 8 + 1, 0xa5);
     plan.AppendBooleans(packed.data(), 1, ChunkWritePlan::kBlockBytes);
     uint8_t tail[13];
-    plan.CopyTo(plan.Size() - sizeof(tail), tail, sizeof(tail));
+    ChunkWritePlanTestAccessor::CopyTo(
+        plan, plan.Size() - sizeof(tail), tail, sizeof(tail));
     for (size_t i = 0; i < sizeof(tail); ++i) {
         const auto bit = 1 + plan.Size() - sizeof(tail) + i;
         EXPECT_EQ(tail[i], (packed[bit / 8] >> (bit % 8)) & 1);

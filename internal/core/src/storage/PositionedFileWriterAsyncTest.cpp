@@ -16,6 +16,7 @@
 
 #include "storage/AsyncFileIO.h"
 #include "storage/IoUringExecutor.h"
+#include "storage/LoadScheduling.h"
 #include "folly/io/async/EventBaseManager.h"
 #include "common/ChunkWritePlan.h"
 #include "common/ChunkTarget.h"
@@ -523,6 +524,11 @@ TEST_F(PositionedFileWriterAsyncTest,
        FullRingCancelsWaitersAndServesLowWrites) {
     if (!AsyncFileIO::GetInstance(AsyncFileIO::Backend::IoUring).UsingIoUring())
         GTEST_SKIP() << "io_uring unavailable";
+    const auto weights = GetLoadSchedulingWeights();
+    SCOPE_EXIT {
+        SetLoadSchedulingWeights(weights[0], weights[1], weights[2]);
+    };
+    SetLoadSchedulingWeights(32, 1000000, 1);
     const int fd = open(Path().c_str(), O_CREAT | O_RDWR | O_TRUNC, 0600);
     ASSERT_GE(fd, 0);
     SCOPE_EXIT {
@@ -589,6 +595,8 @@ TEST_F(PositionedFileWriterAsyncTest,
         std::this_thread::yield();
     }
     EXPECT_TRUE(cancelled.isReady());
+    // The new HIGH quota must apply before the current million-slot round ends.
+    SetLoadSchedulingWeights(32, 8, 1);
     EXPECT_EQ(eventfd_write(gate, one), 0);
     while (!writes.isReady() || !blocked.isReady() || !cancelled.isReady())
         worker.drive();
@@ -664,6 +672,16 @@ TEST_F(PositionedFileWriterAsyncTest, NativePriorityAndPartialSubmission) {
                       1);
         }
     }
+    expect_idle = false;
+    EXPECT_EQ(blockingWait(
+                  backend->Write(fd,
+                                 bytes.data() + 2,
+                                 1,
+                                 2,
+                                 io::Priority::LOW,
+                                 {},
+                                 LoadOrder{LoadSchedulingPriority::Urgent, 0})),
+              1);
     backend.reset();
     EXPECT_EQ(Read(), bytes);
 }

@@ -207,8 +207,6 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
         // Empty classes forfeit unused quota. Ties in each class are FIFO.
         while (remaining == 0 || pending[next_class].empty()) {
             next_class = (next_class + 1) % pending.size();
-            if (next_class == 0)
-                weights = GetLoadSchedulingWeights();
             remaining = weights[next_class];
         }
         auto& queue = pending[next_class];
@@ -233,6 +231,12 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
 
     void
     runLoopCallback() noexcept override {
+        const auto current = GetLoadSchedulingWeights();
+        if (weights != current) {
+            weights = current;
+            next_class = pending.size() - 1;
+            remaining = 0;
+        }
         std::array<Request*, kMaxRequests> batch;
         size_t prepared = 0;
         while (waiting && inflight + prepared < kMaxRequests) {

@@ -131,7 +131,7 @@ class WriteRateLimiter {
             refill_bytes_per_period_,
             avg_bps,
             max_burst_bps,
-            expire_periods_,
+            expire_periods,
             high_priority_ratio,
             middle_priority_ratio,
             low_priority_ratio);
@@ -161,21 +161,21 @@ class WriteRateLimiter {
                 .count();
         const uint64_t periods = elapsed / refill_period_us_;
         const size_t ratio = amplification_ratio;
+        // Buffered refills must preserve enough room for the largest aligned
+        // charge seen since Configure, even with a smaller burst setting.
+        capacity_ =
+            std::max(capacity_,
+                     alignment_bytes / ratio + (alignment_bytes % ratio != 0));
         if (periods > 0) {
-            // A direct write must be able to accumulate one aligned charge,
-            // even when the configured burst is smaller than that block.
-            const size_t minimum =
-                alignment_bytes / ratio + (alignment_bytes % ratio != 0);
             const size_t refill = refill_bytes_per_period_;
-            const size_t capacity = std::max(minimum, refill * expire_periods_);
-            const size_t needed = capacity + advance_bytes_;
+            const size_t needed = capacity_ + advance_bytes_;
             // Cap elapsed credit before multiplication, including after a long idle.
             const auto credit =
                 periods > needed / refill ? needed : periods * refill;
             const auto repayment = std::min(credit, advance_bytes_);
             advance_bytes_ -= repayment;
             available_bytes_ =
-                std::min(capacity, available_bytes_ + (credit - repayment));
+                std::min(capacity_, available_bytes_ + (credit - repayment));
             last_refill_time_ +=
                 std::chrono::microseconds(periods * refill_period_us_);
         }
@@ -227,7 +227,7 @@ class WriteRateLimiter {
     // Advances the shared retry policy; no duration means force progress and
     // reset the counters, just as the synchronous writer did previously.
     std::optional<std::chrono::microseconds>
-    NextWait(WaitState& state) const;
+    NextWait(WaitState& state, int consecutive_misses) const;
 
     // Set the default rate limit to a valid, reasonable value.
     // These values should always be overridden by the yaml configuration, but
