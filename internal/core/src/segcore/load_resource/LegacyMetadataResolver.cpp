@@ -88,18 +88,27 @@ SumProjection(const Descriptor& group, SizeField size_field) {
 }
 
 uint64_t
-ProjectionWidth(const Descriptor& group,
-                const SealedFieldLayout& fields,
-                const FieldSet* selected = nullptr,
-                const PreparedResourcePlan* hinted = nullptr) {
-    return SumProjection(group, [&](int64_t id) -> uint64_t {
+SupplementMissingRows(const Descriptor& group,
+                      const SealedFieldLayout& fields,
+                      const PreparedResourcePlan& plan,
+                      uint64_t known,
+                      uint64_t missing_rows,
+                      const FieldSet* selected = nullptr) {
+    uint64_t hints = 0;
+    const auto width = SumProjection(group, [&](int64_t id) -> uint64_t {
         const FieldId field(id);
-        return (!selected || selected->contains(id)) &&
-                       (!hinted || !hinted->field_sizes.contains(id)) &&
-                       fields.has_field(field)
-                   ? FallbackFieldWidth(fields[field])
-                   : 0;
+        if ((selected && !selected->contains(id)) || !fields.has_field(field)) {
+            return 0;
+        }
+        if (auto it = plan.field_sizes.find(id); it != plan.field_sizes.end()) {
+            hints = SaturatingAdd(hints, it->second);
+            return 0;
+        }
+        return FallbackFieldWidth(fields[field]);
     });
+    // Measured group bytes can already include the hinted fields.
+    return SaturatingAdd(std::max(known, hints),
+                         SaturatingMultiply(missing_rows, width));
 }
 
 // Sum each physical file once per reader, independently of resident sharing.
@@ -116,9 +125,14 @@ AddSizes(ResolvedProjection& input,
         const auto file_rows = Nonnegative(log.entries_num());
         if (!size && file_rows && fallback) {
             if (!width) {
-                width = ProjectionWidth(
+                width = SumProjection(
                     group.child_fields().empty() ? input.group : group,
-                    *fallback);
+                    [&](int64_t id) {
+                        const FieldId field(id);
+                        return fallback->has_field(field)
+                                   ? FallbackFieldWidth((*fallback)[field])
+                                   : 0;
+                    });
             }
             size = SaturatingMultiply(file_rows, *width);
         }
@@ -435,15 +449,8 @@ LegacyMetadataResolver::ResolveBinlogs() {
             // A hint covers all files. Only the remainder can belong to an
             // unsized file, even when several files have missing metadata.
             const auto rows = AddSizes(input, binlog);
-            // Known bytes cover all siblings. Keep the missing rows of
-            // fields without a hint even if the known bytes exceed the hint.
-            const auto width = ProjectionWidth(group, *fields, nullptr, &plan);
-            const auto floor =
-                SaturatingAdd(input.bytes, SaturatingMultiply(rows, width));
             const auto total =
-                std::max(floor, SumProjection(group, [&](int64_t id) {
-                             return FieldBytes(FieldId(id));
-                         }));
+                SupplementMissingRows(group, *fields, plan, input.bytes, rows);
             if (total > input.bytes) {
                 input.max_file_bytes =
                     std::max(input.max_file_bytes, total - input.bytes);
@@ -929,18 +936,8 @@ LegacyMetadataResolver::ResolveSamples(const LoadExternalManifestOp& external) {
             if (!sample->rows && !sample->bytes) {
                 sample->rows = projection_rows;
             }
-            const auto width =
-                ProjectionWidth(sample->group, *fields, &selected, &plan);
-            sample->bytes =
-                SaturatingAdd(sample->bytes, SaturatingMultiply(rows, width));
-            if (HasSizeHint(sample->group)) {
-                const auto total =
-                    SumProjection(sample->group, [&](int64_t id) {
-                        return selected.contains(id) ? FieldBytes(FieldId(id))
-                                                     : 0;
-                    });
-                sample->bytes = std::max(sample->bytes, total);
-            }
+            sample->bytes = SupplementMissingRows(
+                sample->group, *fields, plan, sample->bytes, rows, &selected);
         }
         return;
     }

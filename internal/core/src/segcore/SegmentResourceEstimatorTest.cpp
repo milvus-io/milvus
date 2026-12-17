@@ -1586,12 +1586,12 @@ TEST_F(SegmentResourceEstimatorTest, MissingFileSizesPreserveKnownBytes) {
         EXPECT_EQ(hinted.profile.added_usage.memory_bytes,
                   version == 1 ? 150 : 390);
         if (version == 2) {
-            const CLoadFieldSizeHint tiny{pk.get(), 10};
+            const CLoadFieldSizeHint single_hint{pk.get(), 90};
             const auto partial =
                 EstimateLoadDiffResources(SegmentLoadInfo(info, layout),
                                           diff,
                                           layout,
-                                          {1, 1, 1, 1, &tiny, 1});
+                                          {1, 1, 1, 1, &single_hint, 1});
             EXPECT_EQ(partial.profile.added_usage.memory_bytes,
                       100 + 6 * sizeof(int64_t));
             EXPECT_EQ(cost.profile.shared_overhead.memory_bytes, 2 * bytes);
