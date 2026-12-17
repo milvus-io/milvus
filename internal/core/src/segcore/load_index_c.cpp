@@ -269,6 +269,23 @@ TryReserveLoadingResourceWithTimeout(CResourceUsage size,
     return false;
 }
 
+CStatus
+TryReserveLoadingResourceWithStatus(CResourceUsage size,
+                                    int64_t millisecond_timeout,
+                                    bool* reserved) {
+    try {
+        AssertInfo(reserved != nullptr, "reserved output is null");
+        *reserved = false;
+        *reserved = milvus::cachinglayer::Manager::GetInstance()
+                        .ReserveLoadingResourceWithTimeout(
+                            milvus::cachinglayer::ResourceUsage(
+                                size.memory_bytes, size.disk_bytes),
+                            std::chrono::milliseconds(millisecond_timeout));
+        return milvus::SuccessCStatus();
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
+
 void
 ReleaseLoadingResource(CResourceUsage size) {
     try {

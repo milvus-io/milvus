@@ -1283,25 +1283,42 @@ func gpuIndexRequiresGpu(indexParams []*commonpb.KeyValuePair) bool {
 	return true
 }
 
-func checkSegmentGpuMemSize(fieldGpuMemSizeList []uint64, OverloadedMemoryThresholdPercentage float32) error {
+// checkSegmentGpuMemSize distinguishes capacity refusal from GPU sampling errors.
+func checkSegmentGpuMemSize(fieldGpuMemSizeList []uint64, OverloadedMemoryThresholdPercentage float32) (bool, error) {
 	if len(fieldGpuMemSizeList) == 0 {
-		return nil
+		return false, nil
 	}
 	gpuInfos, err := hardware.GetAllGPUMemoryInfo()
 	if err != nil {
-		return err
+		// CUDA discovery failures are local to the node, even when reported as invalid parameters.
+		return false, merr.WrapErrAsSysError(err)
 	}
-	var usedGpuMem []uint64
-	var maxGpuMemSize []uint64
+	currentGpuMem := make([]uint64, 0, len(gpuInfos))
+	maxGpuMemSize := make([]uint64, 0, len(gpuInfos))
+	var largestLimit, totalCapacity uint64
 	for _, gpuInfo := range gpuInfos {
-		usedGpuMem = append(usedGpuMem, gpuInfo.TotalMemory-gpuInfo.FreeMemory)
-		maxGpuMemSize = append(maxGpuMemSize, uint64(float32(gpuInfo.TotalMemory)*OverloadedMemoryThresholdPercentage))
+		if gpuInfo.TotalMemory == 0 || gpuInfo.FreeMemory > gpuInfo.TotalMemory {
+			continue
+		}
+		currentGpuMem = append(currentGpuMem, gpuInfo.TotalMemory-gpuInfo.FreeMemory)
+		limit := uint64(float32(gpuInfo.TotalMemory) * OverloadedMemoryThresholdPercentage)
+		maxGpuMemSize = append(maxGpuMemSize, limit)
+		largestLimit = max(largestLimit, limit)
+		if limit > 0 {
+			// Placement requires strictly less than the device threshold.
+			totalCapacity = addLoadBytes(totalCapacity, limit-1)
+		}
 	}
-	currentGpuMem := usedGpuMem
+	if len(currentGpuMem) == 0 {
+		return false, merr.WrapErrServiceInternalMsg("GPU memory sampling returned no usable devices")
+	}
 	for _, fieldGpuMem := range fieldGpuMemSizeList {
 		var minId int = -1
 		var minGpuMem uint64 = math.MaxUint64
-		for i := int(0); i < len(gpuInfos); i++ {
+		for i := range currentGpuMem {
+			if fieldGpuMem > math.MaxUint64-currentGpuMem[i] {
+				continue
+			}
 			GpuiMem := currentGpuMem[i] + fieldGpuMem
 			if GpuiMem < maxGpuMemSize[i] && GpuiMem < minGpuMem {
 				minId = i
@@ -1312,14 +1329,23 @@ func checkSegmentGpuMemSize(fieldGpuMemSizeList []uint64, OverloadedMemoryThresh
 			mlog.Warn(context.TODO(), "load segment failed, GPU OOM if loaded",
 				mlog.String("resourceType", "GPU"),
 				mlog.Uint64("gpuMemUsageBytes", fieldGpuMem),
-				mlog.Any("usedGpuMemBytes", usedGpuMem),
+				mlog.Any("usedGpuMemBytes", currentGpuMem),
 				mlog.Any("maxGpuMemBytes", maxGpuMemSize),
 			)
-			return merr.WrapErrSegmentRequestResourceFailed("GPU")
+			err := merr.WrapErrSegmentRequestResourceFailed("GPU")
+			for _, demand := range fieldGpuMemSizeList {
+				if demand >= largestLimit || demand > totalCapacity {
+					return false, err
+				}
+				if totalCapacity != math.MaxUint64 {
+					totalCapacity -= demand
+				}
+			}
+			return true, err
 		}
 		currentGpuMem[minId] = minGpuMem
 	}
-	return nil
+	return false, nil
 }
 
 // TODO: Estimate GPU use from the plan's captured schema and changed indexes;
@@ -1410,6 +1436,15 @@ func eagerBloomPeak(ctx context.Context, info *querypb.SegmentLoadInfo, pkID int
 
 // admitNativePlan admits the native plan and companion work as a single peak.
 func (loader *segmentLoader) admitNativePlan(ctx context.Context, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, plan *segcore.SegmentLoadPlan, pk pkLoadMode, watermark uint64) (LoadResourceReservation, error) {
+	usage, err := estimatePhysicalLoad(ctx, schema, info, plan, pk, watermark)
+	if err != nil || usage == nil {
+		return nil, err
+	}
+	admission, _, err := loader.admitUsage(ctx, info, usage)
+	return admission, err
+}
+
+func estimatePhysicalLoad(ctx context.Context, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, plan *segcore.SegmentLoadPlan, pk pkLoadMode, watermark uint64) (*ResourceUsage, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -1417,9 +1452,9 @@ func (loader *segmentLoader) admitNativePlan(ctx context.Context, schema *schema
 	if err != nil {
 		return nil, err
 	}
-	var extra uint64
+	var ancillary loadresource.SegmentResourceUsage
 	if pk == reusePK {
-		extra = loadresource.EstimateDeltaLoadingBytesSince(schema, info, plan.DeltaDataExpansionFactor, watermark)
+		ancillary = loadresource.EstimateDeltaResources(schema, info, plan.DeltaDataExpansionFactor, watermark)
 	} else {
 		var pkPeak *uint64
 		if pk == eagerPK {
@@ -1429,24 +1464,29 @@ func (loader *segmentLoader) admitNativePlan(ctx context.Context, schema *schema
 			}
 			pkPeak = &peak
 		}
-		extra = loadresource.EstimateAncillaryLoadingResource(schema, info, pkPeak, plan.DeltaDataExpansionFactor).MemoryBytes
+		ancillary = loadresource.EstimateAncillaryLoadingResource(schema, info, pkPeak, plan.DeltaDataExpansionFactor)
 	}
 	fixed := addLoadResources(
 		LoadResource{MemorySize: plan.NativeLoading.MemoryBytes, DiskSize: plan.NativeLoading.DiskBytes},
-		LoadResource{MemorySize: extra},
+		LoadResource{MemorySize: ancillary.MemoryBytes},
 	)
-	if fixed.IsZero() && plan.SharedOverhead.IsZero() && plan.AddedUsage.IsZero() && len(gpu) == 0 {
+	inflight := addLoadBytes(ancillary.InflightBytes, plan.NativeLoading.InflightBytes)
+	if inflight == 0 && fixed.IsZero() && plan.SharedOverhead.IsZero() && plan.AddedUsage.IsZero() && len(gpu) == 0 {
 		return nil, ctx.Err()
 	}
-	usage := &ResourceUsage{
+	return &ResourceUsage{
+		InflightBytes:      inflight,
 		MemorySize:         fixed.MemorySize,
 		DiskSize:           fixed.DiskSize,
 		MmapFieldCount:     plan.NativeLoading.MmapFieldCount,
 		FieldGpuMemorySize: gpu,
 		SharedOverhead:     plan.SharedOverhead,
-	}
+	}, nil
+}
+
+func (loader *segmentLoader) admitUsage(ctx context.Context, info *querypb.SegmentLoadInfo, usage *ResourceUsage) (LoadResourceReservation, bool, error) {
 	start := time.Now()
-	admission, err := loader.pacer.Admit(ctx, loader.duf, info.GetSegmentID(), usage)
+	admission, retry, err := loader.pacer.admit(ctx, loader.duf, info.GetSegmentID(), usage)
 	elapsed := time.Since(start)
 	segmentReserve.Observe(elapsed, stage.Outcome(err))
 	timing := PhysicalLoadTimingFromContext(ctx)
@@ -1454,10 +1494,10 @@ func (loader *segmentLoader) admitNativePlan(ctx context.Context, schema *schema
 		timing.ReserveResource = elapsed
 	}
 	if err != nil {
-		return nil, err
+		return nil, retry, err
 	}
 	admission.timing = timing
-	return admission, nil
+	return admission, false, nil
 }
 
 // PrepareReadState admits historical deletes with the private plan. Only a

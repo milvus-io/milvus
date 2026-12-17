@@ -34,6 +34,8 @@ import (
 
 // ResourceUsage is used to estimate the resource usage of a sealed segment.
 type ResourceUsage struct {
+	// InflightBytes is an added-resource scheduling weight, independent of RSS peak.
+	InflightBytes      uint64
 	MemorySize         uint64
 	DiskSize           uint64
 	MmapFieldCount     int

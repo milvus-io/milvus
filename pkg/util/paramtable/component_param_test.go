@@ -2755,3 +2755,43 @@ func TestLoadSequenceQueueEnabled(t *testing.T) {
 	require.NoError(t, pt.Remove(item.Key))
 	assert.True(t, item.GetAsBool())
 }
+
+func TestQueryNodeLoadMaxPendingPlans(t *testing.T) {
+	params := &ComponentParam{}
+	base := NewBaseTable(SkipRemote(true))
+	t.Cleanup(base.mgr.Close)
+	params.Init(base)
+	item := &params.QueryNodeCfg.LoadMaxPendingPlans
+	require.Equal(t, "queryNode.load.maxPendingPlans", item.Key)
+	require.Equal(t, 128, item.GetAsInt())
+	for _, value := range []string{"0", "-1", "bad", "1.5", "65537", "1073741824", "999999999999999999999999"} {
+		require.NoError(t, params.Save(item.Key, value))
+		require.Equal(t, 128, item.GetAsInt(), value)
+	}
+	require.NoError(t, params.Save(item.Key, "32"))
+	require.Equal(t, 32, item.GetAsInt())
+	field, ok := reflect.TypeOf(&params.QueryNodeCfg).Elem().FieldByName("LoadMaxPendingPlans")
+	require.True(t, ok)
+	require.Equal(t, "false", field.Tag.Get("refreshable"))
+}
+
+func TestQueryNodeLoadMaxInflightMemoryPercentage(t *testing.T) {
+	params := &ComponentParam{}
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files([]string{}))
+	t.Cleanup(base.mgr.Close)
+	params.Init(base)
+	item := &params.QueryNodeCfg.LoadMaxInflightMemoryPercentage
+	require.Equal(t, "queryNode.load.maxInflightMemoryPercentage", item.Key)
+	require.EqualValues(t, 20, item.GetAsUint64())
+	for _, value := range []string{"-1", "bad", "1.5", "101", "18446744073709551616", ""} {
+		require.NoError(t, params.Save(item.Key, value))
+		require.EqualValues(t, 20, item.GetAsUint64(), value)
+	}
+	for _, value := range []string{"0", "32", "100"} {
+		require.NoError(t, params.Save(item.Key, value))
+		require.Equal(t, value, item.GetValue())
+	}
+	field, ok := reflect.TypeOf(&params.QueryNodeCfg).Elem().FieldByName("LoadMaxInflightMemoryPercentage")
+	require.True(t, ok)
+	require.Equal(t, "true", field.Tag.Get("refreshable"))
+}

@@ -48,6 +48,13 @@ bool
 TryReserveLoadingResourceWithTimeout(CResourceUsage size,
                                      int64_t millisecond_timeout);
 
+// Returns cache refusal separately from exceptions. On failure, reserved is false.
+// A refusal may mean timeout, an oversized request, or cache shutdown.
+CStatus
+TryReserveLoadingResourceWithStatus(CResourceUsage size,
+                                    int64_t millisecond_timeout,
+                                    bool* reserved);
+
 void
 ReleaseLoadingResource(CResourceUsage size);
 

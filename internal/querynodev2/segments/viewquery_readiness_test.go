@@ -235,9 +235,9 @@ func TestLoaderInitialPlanClaimsLoadBeforePrepare(t *testing.T) {
 func TestLoaderSingleAdmission(t *testing.T) {
 	loader := newResourceTestLoader(t, true)
 	var reserved, released []LoadResource
-	defer mockey.Mock(tryReserveLoadingResource).To(func(r LoadResource) bool {
+	defer mockey.Mock(tryReserveLoadingResource).To(func(_ context.Context, r LoadResource) (bool, error) {
 		reserved = append(reserved, r)
-		return true
+		return true, nil
 	}).Build().UnPatch()
 	defer mockey.Mock(releaseLoadingResource).To(func(r LoadResource) {
 		released = append(released, r)

@@ -700,7 +700,7 @@ func TestLoaderSingleAdmissionManifestPK(t *testing.T) {
 	defer manifest.Close()
 	ctx := packed.WithLoadManifest(t.Context(), manifest)
 	info := &querypb.SegmentLoadInfo{SegmentID: 1, StorageVersion: storage.StorageV3, ManifestPath: pointer}
-	reserve := mockey.Mock(tryReserveLoadingResource).Return(true).Build()
+	reserve := mockey.Mock(tryReserveLoadingResource).Return(true, nil).Build()
 	defer reserve.UnPatch()
 	defer mockey.Mock(releaseLoadingResource).Return().Build().UnPatch()
 	a, err := loader.admitNativePlan(ctx, schema, info, &segcore.SegmentLoadPlan{}, eagerPK, 0)
@@ -1604,7 +1604,8 @@ func (suite *SegmentLoaderDetailSuite) TestAdmitPlanWithDeltaLogs() {
 func TestLoadingResourceSkipsGPUQueryWithoutDemand(t *testing.T) {
 	query := mockey.Mock(hardware.GetAllGPUMemoryInfo).Return([]hardware.GPUMemoryInfo{}, nil).Build()
 	defer query.UnPatch()
-	require.NoError(t, checkSegmentGpuMemSize(nil, 1))
+	_, err := checkSegmentGpuMemSize(nil, 1)
+	require.NoError(t, err)
 	require.Zero(t, query.Times())
 }
 
@@ -1618,10 +1619,10 @@ func (suite *SegmentLoaderDetailSuite) TestCheckLoadingResourceWithGpuLimit() {
 	}).Build()
 	defer patchGpu.UnPatch()
 
-	err := checkLoadingResource(ctx, mlog.With(), &ResourceUsage{
+	_, err := checkLoadingResource(ctx, mlog.With(), &ResourceUsage{
 		MemorySize:         10,
 		FieldGpuMemorySize: []uint64{100},
-	}, 1000, LoadResource{MemorySize: 100}, LoadResource{MemorySize: 100}, paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.GetAsBool(), LoadResource{MemorySize: 10})
+	}, 1000, LoadResource{MemorySize: 100}, LoadResource{MemorySize: 100}, loadThresholds(1000, paramtable.Get().QueryNodeCfg.DiskCapacityLimit.GetAsUint64(), paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.GetAsBool()), LoadResource{MemorySize: 10})
 
 	suite.Error(err)
 	suite.True(errors.Is(err, merr.ErrSegmentRequestResourceFailed))
@@ -1637,11 +1638,11 @@ func (suite *SegmentLoaderDetailSuite) TestCheckLoadingResourceWithTieredGpuLimi
 	}).Build()
 	defer patchGpu.UnPatch()
 
-	err := checkLoadingResource(ctx, mlog.With(), &ResourceUsage{
+	_, err := checkLoadingResource(ctx, mlog.With(), &ResourceUsage{
 		MemorySize:         10,
 		DiskSize:           10,
 		FieldGpuMemorySize: []uint64{100},
-	}, 1000, LoadResource{MemorySize: 100}, LoadResource{MemorySize: 100}, paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.GetAsBool(), LoadResource{MemorySize: 10, DiskSize: 10})
+	}, 1000, LoadResource{MemorySize: 100}, LoadResource{MemorySize: 100}, loadThresholds(1000, paramtable.Get().QueryNodeCfg.DiskCapacityLimit.GetAsUint64(), paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.GetAsBool()), LoadResource{MemorySize: 10, DiskSize: 10})
 
 	suite.Error(err)
 	suite.True(errors.Is(err, merr.ErrSegmentRequestResourceFailed))
@@ -1664,7 +1665,7 @@ func (suite *SegmentLoaderDetailSuite) TestCheckLoadingResourceWithDiskLimit() {
 	localDiskUsage := int64(100 * 1024)    // 100KB
 
 	physical := LoadResource{MemorySize: memUsage, DiskSize: uint64(localDiskUsage)}
-	err := checkLoadingResource(ctx, mlog.With(), loadingUsage, totalMem, physical, physical, false,
+	_, err := checkLoadingResource(ctx, mlog.With(), loadingUsage, totalMem, physical, physical, loadThresholds(totalMem, paramtable.Get().QueryNodeCfg.DiskCapacityLimit.GetAsUint64(), false),
 		LoadResource{MemorySize: loadingUsage.MemorySize, DiskSize: loadingUsage.DiskSize})
 	suite.Error(err)
 	suite.True(errors.Is(err, merr.ErrSegmentRequestResourceFailed))
@@ -1684,7 +1685,7 @@ func (suite *SegmentLoaderDetailSuite) TestCheckLoadingResourceWithMemoryLimit()
 	defer paramtable.Get().Reset(key)
 
 	physical := LoadResource{MemorySize: memUsage, DiskSize: uint64(localDiskUsage)}
-	err := checkLoadingResource(ctx, mlog.With(), loadingUsage, totalMem, physical, physical, false,
+	_, err := checkLoadingResource(ctx, mlog.With(), loadingUsage, totalMem, physical, physical, loadThresholds(totalMem, paramtable.Get().QueryNodeCfg.DiskCapacityLimit.GetAsUint64(), false),
 		LoadResource{MemorySize: loadingUsage.MemorySize, DiskSize: loadingUsage.DiskSize})
 	suite.Error(err)
 	suite.True(errors.Is(err, merr.ErrSegmentRequestResourceFailed))
@@ -1696,7 +1697,7 @@ func (suite *SegmentLoaderDetailSuite) TestCheckSegmentGpuMemSizeWithBatchedEsti
 	}).Build()
 	defer patch.UnPatch()
 
-	err := checkSegmentGpuMemSize([]uint64{30, 30, 30}, 1.0)
+	_, err := checkSegmentGpuMemSize([]uint64{30, 30, 30}, 1.0)
 	suite.NoError(err)
 }
 
@@ -2391,10 +2392,10 @@ func TestLoadingResourceJSONFlatReservation(t *testing.T) {
 				mockey.Mock(hardware.GetUsedMemoryCount).Return(uint64(100)).Build(),
 				mockey.Mock(hardware.GetMemoryCount).Return(uint64(1000)).Build(),
 				mockey.Mock(hardware.GetAllGPUMemoryInfo).Return([]hardware.GPUMemoryInfo{{TotalMemory: 100, FreeMemory: 100}}, nil).Build(),
-				mockey.Mock(tryReserveLoadingResource).To(func(got LoadResource) bool {
+				mockey.Mock(tryReserveLoadingResource).To(func(_ context.Context, got LoadResource) (bool, error) {
 					reserved++
 					require.Equal(t, resource, got)
-					return true
+					return true, nil
 				}).Build(),
 				mockey.Mock(releaseLoadingResource).To(func(got LoadResource) {
 					released++
@@ -2413,7 +2414,7 @@ func TestLoadingResourceJSONFlatReservation(t *testing.T) {
 			if gpuLimit {
 				usage.FieldGpuMemorySize = []uint64{1000}
 			}
-			result, err := loader.pacer.Admit(context.Background(), loader.duf, prepared.GetSegmentID(), usage)
+			result, _, err := loader.pacer.admit(context.Background(), loader.duf, prepared.GetSegmentID(), usage)
 			require.Len(t, input.GetIndexInfos(), 2, "shared metadata must retain the historical flat record")
 			require.Equal(t, 1, reserved)
 			if gpuLimit {
@@ -2517,7 +2518,7 @@ func TestLoadingResourceValidationDoesNotCommit(t *testing.T) {
 				usage.FieldGpuMemorySize = []uint64{100}
 			}
 			seedPacerReservation(&loader.pacer, initial)
-			result, err := loader.pacer.Admit(context.Background(), loader.duf, 1, usage)
+			result, _, err := loader.pacer.admit(context.Background(), loader.duf, 1, usage)
 			require.Error(t, err)
 			require.Nil(t, result)
 			require.Equal(t, initial, loader.pacer.ledger.reserved())
@@ -2553,10 +2554,10 @@ func TestLoadingResourceTieredReservationRollback(t *testing.T) {
 			seedPacerReservation(&loader.pacer, initial)
 
 			reserveCalls := 0
-			reservePatch := mockey.Mock(tryReserveLoadingResource).To(func(resource LoadResource) bool {
+			reservePatch := mockey.Mock(tryReserveLoadingResource).To(func(_ context.Context, resource LoadResource) (bool, error) {
 				reserveCalls++
 				require.Equal(t, LoadResource{MemorySize: 10, DiskSize: 2}, resource)
-				return true
+				return true, nil
 			}).Build()
 			defer reservePatch.UnPatch()
 			var released []LoadResource
@@ -2570,7 +2571,7 @@ func TestLoadingResourceTieredReservationRollback(t *testing.T) {
 			}).Build()
 			defer releasePatch.UnPatch()
 
-			result, err := loader.pacer.Admit(context.Background(), loader.duf, 1, usage)
+			result, _, err := loader.pacer.admit(context.Background(), loader.duf, 1, usage)
 			require.Error(t, err)
 			require.Nil(t, result)
 			require.Equal(t, initial, loader.pacer.ledger.reserved())
@@ -2596,13 +2597,13 @@ func TestLoadingResourceTieredReservationFailure(t *testing.T) {
 	loader := newResourceTestLoader(t, true)
 	initial := LoadResource{MemorySize: 20, DiskSize: 4}
 	seedPacerReservation(&loader.pacer, initial)
-	reservePatch := mockey.Mock(tryReserveLoadingResource).Return(false).Build()
+	reservePatch := mockey.Mock(tryReserveLoadingResource).Return(false, nil).Build()
 	defer reservePatch.UnPatch()
 	releaseCalls := 0
 	releasePatch := mockey.Mock(releaseLoadingResource).To(func(LoadResource) { releaseCalls++ }).Build()
 	defer releasePatch.UnPatch()
 
-	result, err := loader.pacer.Admit(context.Background(), loader.duf, 1, usage)
+	result, _, err := loader.pacer.admit(context.Background(), loader.duf, 1, usage)
 	require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
 	require.Nil(t, result)
 	require.Equal(t, initial, loader.pacer.ledger.reserved())
@@ -2621,7 +2622,7 @@ func TestLoadingResourceConcurrentCommit(t *testing.T) {
 		go func() {
 			defer workers.Done()
 			<-start
-			result, err := loader.pacer.Admit(context.Background(), loader.duf, 1, usage)
+			result, _, err := loader.pacer.admit(context.Background(), loader.duf, 1, usage)
 			if err != nil {
 				errs <- err
 				return
@@ -2653,12 +2654,12 @@ func TestSegmentLoadPacerIndependentPeakReleaseOrder(t *testing.T) {
 			loader := newResourceTestLoader(t, false)
 			var reservations []*loadAdmission
 			for i := 0; i < 2; i++ {
-				result, err := loader.pacer.Admit(context.Background(), loader.duf, 1, usage)
+				result, _, err := loader.pacer.admit(context.Background(), loader.duf, 1, usage)
 				require.NoError(t, err)
 				reservations = append(reservations, result)
 			}
 			require.Equal(t, LoadResource{MemorySize: 700, DiskSize: 60}, loader.pacer.ledger.reserved())
-			_, err := loader.pacer.Admit(context.Background(), loader.duf, 1, usage)
+			_, _, err := loader.pacer.admit(context.Background(), loader.duf, 1, usage)
 			require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
 			// The caller's plan/summary can be discarded or changed after admission.
 			usage.MemorySize = 0
@@ -2674,7 +2675,7 @@ func TestSegmentLoadPacerIndependentPeakReleaseOrder(t *testing.T) {
 func TestSegmentLoadPacerReleaseUsesCapturedTieredPolicy(t *testing.T) {
 	usage := &ResourceUsage{MemorySize: 10}
 	loader := newResourceTestLoader(t, true)
-	reservePatch := mockey.Mock(tryReserveLoadingResource).Return(true).Build()
+	reservePatch := mockey.Mock(tryReserveLoadingResource).Return(true, nil).Build()
 	defer reservePatch.UnPatch()
 	released := 0
 	releasePatch := mockey.Mock(releaseLoadingResource).To(func(resource LoadResource) {
@@ -2682,7 +2683,7 @@ func TestSegmentLoadPacerReleaseUsesCapturedTieredPolicy(t *testing.T) {
 		released++
 	}).Build()
 	defer releasePatch.UnPatch()
-	result, err := loader.pacer.Admit(context.Background(), loader.duf, 1, usage)
+	result, _, err := loader.pacer.admit(context.Background(), loader.duf, 1, usage)
 	require.NoError(t, err)
 	require.NoError(t, paramtable.Get().Save(paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.Key, "false"))
 	var workers sync.WaitGroup
@@ -2701,7 +2702,7 @@ func TestSegmentLoadPacerReleaseUsesCapturedTieredPolicy(t *testing.T) {
 func TestSegmentLoadPacerRejectsOverflow(t *testing.T) {
 	usage := &ResourceUsage{MemorySize: ^uint64(0)}
 	loader := newResourceTestLoader(t, false)
-	_, err := loader.pacer.Admit(context.Background(), loader.duf, 1, usage)
+	_, _, err := loader.pacer.admit(context.Background(), loader.duf, 1, usage)
 	require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
 	require.Zero(t, loader.pacer.ledger.reserved())
 }
@@ -2709,8 +2710,8 @@ func TestSegmentLoadPacerRejectsOverflow(t *testing.T) {
 func TestSegmentLoadPacerRejectsUnsignedOverflowBeforeCache(t *testing.T) {
 	for _, resource := range []LoadResource{{MemorySize: math.MaxUint64}, {DiskSize: math.MaxInt64 + 1}} {
 		loader := &segmentLoader{}
-		reserve := mockey.Mock(tryReserveLoadingResource).To(func(LoadResource) bool { t.Fatal("must reject before CGo"); return true }).Build()
-		_, err := loader.pacer.Admit(context.Background(), loader.duf, 1, &ResourceUsage{MemorySize: resource.MemorySize, DiskSize: resource.DiskSize})
+		reserve := mockey.Mock(tryReserveLoadingResource).To(func(context.Context, LoadResource) (bool, error) { t.Fatal("must reject before CGo"); return true, nil }).Build()
+		_, _, err := loader.pacer.admit(context.Background(), loader.duf, 1, &ResourceUsage{MemorySize: resource.MemorySize, DiskSize: resource.DiskSize})
 		reserve.UnPatch()
 		require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
 		require.Zero(t, loader.pacer.ledger.reserved())

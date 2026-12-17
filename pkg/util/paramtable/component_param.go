@@ -924,7 +924,7 @@ This configuration is only used by querynode and indexnode, it selects CPU instr
 		Key:          "common.threadCoreCoefficient.middlePriority",
 		Version:      "2.0.0",
 		DefaultValue: strconv.Itoa(DefaultMiddlePriorityThreadCoreCoefficient),
-		Doc:          "Thread-to-core ratio for the middle priority pool; follows maxThreadsSize.",
+		Doc:          "The native middle-priority pool is capped by maxThreadsSize. Go LoadPool capacity is CPU count times middlePriority, without that cap. Invalid, non-positive or overflowing coefficients use the default.",
 		Export:       true,
 	}
 	p.MiddlePriorityThreadCoreCoefficient.Init(base.mgr)
@@ -4985,6 +4985,11 @@ type queryNodeConfig struct {
 	// as CPUNum * factor.
 	DeletePoolSizeFactor ParamItem `refreshable:"true"`
 
+	LoadMaxInflightMemoryPercentage ParamItem `refreshable:"true"`
+
+	// LoadMaxPendingPlans bounds Go physical preparation until execution starts.
+	LoadMaxPendingPlans ParamItem `refreshable:"false"`
+
 	// Load settings are internal and independent of the persisted storage format.
 	LoadAsyncReadEnabled             ParamItem `refreshable:"true"`
 	LoadExecutorThreads              ParamItem `refreshable:"true"`
@@ -6510,6 +6515,38 @@ user-task-polling:
 		Export:       true,
 	}
 	p.DeletePoolSizeFactor.Init(base.mgr)
+
+	p.LoadMaxInflightMemoryPercentage = ParamItem{
+		Key:          "queryNode.load.maxInflightMemoryPercentage",
+		Version:      "3.1.0",
+		DefaultValue: "20",
+		Export:       true,
+		Doc:          "Maximum added loading volume across pending cache reservations and executing loads, as an integer percentage of QueryNode memory capacity (0-100). Includes mmap disk volume but excludes temporary overhead. Zero disables throttling while retaining accounting. An indivisible oversized request may run only when idle and still passes resource safety checks. Changes do not cancel executing tasks. Invalid values use 20%.",
+		Formatter: func(value string) string {
+			if percentage, err := strconv.ParseUint(value, 10, 8); err != nil || percentage > 100 {
+				return "20"
+			}
+			return value
+		},
+	}
+	p.LoadMaxInflightMemoryPercentage.Init(base.mgr)
+
+	p.LoadMaxPendingPlans = ParamItem{
+		Key:          "queryNode.load.maxPendingPlans",
+		Version:      "3.1.0",
+		DefaultValue: "128",
+		Export:       true,
+		Doc:          "Static limit on pending physical loads per QueryNode (1 to 65536). Covers metadata RPC, plan generation, waiting/admitting and accepted tasks not yet started. Execution start returns the slot; queued cancellation returns it after cleanup. This is a task count, not a byte budget or native transient slot limit. Invalid values use 128; restart to apply changes.",
+		Formatter: func(value string) string {
+			count, err := strconv.Atoi(value)
+			// Cap the preallocated cleanup queue at 512 KiB of pointers on 64-bit nodes.
+			if err != nil || count <= 0 || count > 65536 {
+				return "128"
+			}
+			return value
+		},
+	}
+	p.LoadMaxPendingPlans.Init(base.mgr)
 
 	p.LoadTransientBudgetBytes = ParamItem{
 		Key:          "queryNode.segcore.load.admission.transientBudgetBytes",
