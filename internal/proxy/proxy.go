@@ -122,7 +122,7 @@ type Proxy struct {
 	// delete rate limiter
 	enableComplexDeleteLimit bool
 
-	slowQueries *expirable.LRU[Timestamp, *metricsinfo.SlowQuery]
+	slowQueries *expirable.LRU[UniqueID, *metricsinfo.SlowQuery]
 
 	// requests holds the DQL requests this proxy is currently serving, for
 	// ListRunningRequests / CancelRequests.
@@ -147,7 +147,7 @@ func NewProxy(ctx context.Context, factory dependency.Factory) (*Proxy, error) {
 		factory:         factory,
 		simpleLimiter:   NewSimpleLimiter(Params.QuotaConfig.AllocWaitInterval.GetAsDuration(time.Millisecond), Params.QuotaConfig.AllocRetryTimes.GetAsUint()),
 		resourceManager: resourceManager,
-		slowQueries:     expirable.NewLRU[Timestamp, *metricsinfo.SlowQuery](20, nil, time.Minute*15),
+		slowQueries:     expirable.NewLRU[UniqueID, *metricsinfo.SlowQuery](20, nil, time.Minute*15),
 		requests:        reqregistry.New(),
 	}
 	node.UpdateStateCode(commonpb.StateCode_Abnormal)

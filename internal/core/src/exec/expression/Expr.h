@@ -466,6 +466,15 @@ class Expr : public std::enable_shared_from_this<Expr> {
         return signature_;
     }
 
+    // Track boolean polarity before execution. AND/OR preserve polarity;
+    // NOT reverses it. Legacy EXISTS may omit matches only in positive contexts.
+    virtual void
+    SetFilterNegated(bool negated) {
+        for (auto& input : inputs_) {
+            input->SetFilterNegated(negated);
+        }
+    }
+
     // check if this expression can be executed all at once without batch iteration.
     virtual bool
     CanExecuteAllAtOnce() const {
@@ -1040,12 +1049,6 @@ class SegmentExpr : public Expr {
             raw_data_prefetch_deferred_ = false;
         }
         return data_scan_cursor_.get();
-    }
-
-    static bool
-    UsesRawPrefetch(const ColumnInterface* column) {
-        return column == nullptr ||
-               column->GetLocalFormat() == ColumnInterface::LocalFormat::Raw;
     }
 
     static void
@@ -1989,10 +1992,7 @@ class SegmentExpr : public Expr {
         FixedVector<bool> valid_buffer;
         const bool use_skip = CanSkipElements(skip_func);
 
-        if (!prefetched_ &&
-            UsesRawPrefetch(CaptureDataScanResources().first.get())) {
-            EnsureRawDataPrefetched();
-        }
+        EnsureRawDataPrefetched();
 
         // A null row contributes no elements, matching StructElementOffsets.
         auto emit_rows =
@@ -3833,13 +3833,6 @@ class SegmentExpr : public Expr {
             selected_reader_->Prefetch();
         }
         if (exec_path_ == ExprExecPath::RawData) {
-            auto column = CaptureDataScanResources().first;
-            if (!UsesRawPrefetch(column.get())) {
-                // Non-raw formats own their cell selection and pinning.
-                // Legacy chunk prefetch would eagerly load the full column
-                // and defeat their cache policy.
-                return;
-            }
             if (ShouldPrefetchRawDataEagerly()) {
                 PrefetchRawData();
                 prefetched_ = true;

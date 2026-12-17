@@ -253,6 +253,12 @@ func newAutoLoadSchedulingProxy(t *testing.T) (*Proxy, *mocks.MockMixCoordClient
 	})
 	require.NoError(t, err)
 	cache := NewMockCache(t)
+	var nextID atomic.Int64
+	allocID := mockey.Mock((*MockCache).AllocID).
+		When(func(c *MockCache, _ context.Context) bool { return c == cache }).
+		To(func(*MockCache, context.Context) (int64, error) { return nextID.Add(1), nil }).
+		Build()
+	t.Cleanup(func() { allocID.UnPatch() })
 	remove := mockey.Mock((*MockCache).RemoveCollection).Return().Build()
 	t.Cleanup(func() { remove.UnPatch() })
 	cache.EXPECT().GetCollectionID(mock.Anything, "db", "collection").Return(int64(100), nil).Maybe()
@@ -983,7 +989,7 @@ func TestDQLAutoLoadRetryPreservesSearchFallbackAndRecall(t *testing.T) {
 			}).Build()
 			defer ready.UnPatch()
 			calls := 0
-			search := mockey.Mock((*Proxy).search).To(func(_ *Proxy, _ context.Context, _ *milvuspb.SearchRequest, optimized, recall bool, _ bool) (*milvuspb.SearchResults, bool, bool, bool, error) {
+			search := mockey.Mock((*Proxy).search).To(func(_ *Proxy, _ context.Context, _ *milvuspb.SearchRequest, _ requestUsage, optimized, recall bool, _ bool) (*milvuspb.SearchResults, bool, bool, bool, error) {
 				calls++
 				if calls == 1 {
 					require.True(t, optimized)
@@ -1013,7 +1019,7 @@ func TestDQLAutoLoadRetryPreservesInconsistentRequery(t *testing.T) {
 	node := &Proxy{metaCache: &MetaCache{}}
 	node.UpdateStateCode(commonpb.StateCode_Healthy)
 	calls := 0
-	search := mockey.Mock((*Proxy).hybridSearch).To(func(*Proxy, context.Context, *milvuspb.HybridSearchRequest, bool, bool) (*milvuspb.SearchResults, bool, bool, error) {
+	search := mockey.Mock((*Proxy).hybridSearch).To(func(*Proxy, context.Context, *milvuspb.HybridSearchRequest, requestUsage, bool, bool) (*milvuspb.SearchResults, bool, bool, error) {
 		calls++
 		if calls == 1 {
 			return &milvuspb.SearchResults{Status: merr.Status(merr.ErrInconsistentRequery)}, false, false, nil

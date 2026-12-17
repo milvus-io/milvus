@@ -876,12 +876,9 @@ class PhyBinaryArithOpEvalRangeExpr : public SegmentExpr {
  public:
     bool
     CanExecuteAllAtOnce() const override {
-        // Preserve the existing full-segment optimization only for legacy Raw
-        // arrays. Decoding backends must retain bounded expression windows.
+        // ReadArrayLengths can split the segment range into bounded batches.
         return (segment_->type() == SegmentType::Sealed &&
                 UsesColumnArrayLengths() &&
-                array_length_column_->GetLocalFormat() ==
-                    ColumnInterface::LocalFormat::Raw &&
                 expr_->column_.element_type_ != DataType::ARRAY &&
                 !(*segment_->get_schema_snapshot())[field_id_]
                      .is_native_list_array()) ||

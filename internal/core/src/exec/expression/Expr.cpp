@@ -269,6 +269,12 @@ CompileExpressions(const std::vector<expr::TypedExprPtr>& sources,
         OptimizeCompiledExprs(context, exprs);
     }
 
+    // Apply polarity to the final tree before execution so EXISTS knows
+    // whether legacy stats need an exact recheck.
+    for (const auto& expr : exprs) {
+        expr->SetFilterNegated(false);
+    }
+
     if (ExprResCacheManager::IsEnabled()) {
         auto* query_context = context->get_query_context();
         DecorateRawExprCache(exprs,

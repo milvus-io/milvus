@@ -24,6 +24,8 @@ import (
 // PhysicalLoadTiming carries optional per-segment recovery timing through the
 // QueryView physical load call chain.
 type PhysicalLoadTiming struct {
+	ReserveResource    time.Duration
+	ReleaseResource    time.Duration
 	NewSegment         time.Duration
 	LoadSegment        time.Duration
 	SealedLoad         time.Duration

@@ -68,6 +68,10 @@ func (*HighlightTask) IsSubTask() bool {
 	return true
 }
 
+func (*HighlightTask) CanSkipAllocTimestamp() bool {
+	return true
+}
+
 func (t *HighlightTask) Type() commonpb.MsgType {
 	return t.Base.MsgType
 }

@@ -73,6 +73,7 @@
 #include "index/Meta.h"
 #include "knowhere/comp/index_param.h"
 #include "knowhere/config.h"
+#include "milvus-storage/common/config.h"
 #include "milvus-storage/ffi_c.h"
 #include "milvus-storage/format/vortex/vortex_writer.h"
 #include "milvus-storage/properties.h"
@@ -89,6 +90,7 @@
 #include "segcore/Collection.h"
 #include "segcore/segment_c.h"
 #include "segcore/SegcoreConfig.h"
+#include "segcore/SegmentResourceEstimator.h"
 #include "segcore/SegmentSealed.h"
 #include "segcore/Types.h"
 #include "segcore/Utils.h"
@@ -1060,7 +1062,8 @@ TEST(test_chunk_segment, EmptyViewScopeRetainsPrimaryKeyMetadata) {
         schema->set_primary_field_id(pk);
         auto layout = std::make_shared<const segcore::SealedFieldLayout>(
             schema, segcore::LoadScope({}));
-        EXPECT_EQ(layout->get_primary_field_id(), pk);
+        ASSERT_TRUE(layout->get_primary_field_id().has_value());
+        EXPECT_EQ(layout->get_primary_field_id().value(), pk);
         EXPECT_EQ(layout->get_primary_field_type(), type);
         EXPECT_FALSE(layout->IsFieldInLoadScope(pk));
         EXPECT_FALSE(layout->ShouldLoadField(pk));
@@ -2259,6 +2262,165 @@ TEST(test_chunk_segment, ReopenSharesCachedColumnGroupsForSameManifest) {
     EXPECT_NE(next_groups, groups);
     EXPECT_EQ(first->TestGetLoadInfoSnapshot()->GetCachedColumnGroups(),
               groups);
+}
+
+TEST(test_chunk_segment, VortexReplacementRebuildsSiblingOffsets) {
+    auto schema = std::make_shared<Schema>();
+    const FieldId pk(100), scalar(101), child(102);
+    schema->AddField(
+        FieldMeta(FieldName("pk"), pk, DataType::INT64, false, std::nullopt));
+    schema->set_primary_field_id(pk);
+    schema->AddField(FieldMeta(FieldName("value"),
+                               scalar,
+                               DataType::INT64,
+                               false,
+                               std::nullopt,
+                               "",
+                               LOCAL_FORMAT_VORTEX));
+    schema->AddField(FieldMeta(FieldName("items[label]"),
+                               child,
+                               DataType::ARRAY,
+                               DataType::INT64,
+                               true,
+                               true,
+                               std::nullopt,
+                               "",
+                               LOCAL_FORMAT_VORTEX));
+    auto segment = segcore::CreateSealedSegment(schema);
+    auto* sealed =
+        dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    auto layout = sealed->TestGetPublishedStateSnapshot()->fields;
+    proto::segcore::SegmentLoadInfo info;
+    info.set_storageversion(3);
+    info.set_manifest_path("manifest");
+    info.set_num_of_rows(5);
+    segcore::SegmentLoadInfo target(info, layout);
+    auto groups = std::make_shared<milvus_storage::api::ColumnGroups>();
+    auto group = std::make_shared<milvus_storage::api::ColumnGroup>();
+    group->format = LOON_FORMAT_VORTEX;
+    group->columns = {"101", "102"};
+    groups->push_back(group);
+    target.SetCachedManifestMetadata({groups, {}});
+    segcore::LoadDiffInputState existing;
+    existing.fields = layout;
+    existing.struct_element_counts["items"] = {5, 12};
+    existing.stored_fields.insert(child);
+    for (bool lazy : {false, true}) {
+        segcore::LoadDiff diff;
+        auto& replacements = lazy ? diff.column_groups_to_lazyreplace
+                                  : diff.column_groups_to_replace;
+        replacements.push_back({0, {scalar}});
+        auto plan =
+            sealed->TestPrepareLoadActions(target, diff, schema, existing);
+        const auto& actions = lazy ? plan.column_groups_to_lazyreplace
+                                   : plan.column_groups_to_replace;
+        ASSERT_EQ(actions.size(), 1);
+        ASSERT_EQ(actions.front().field_ids.size(), 2);
+        ASSERT_TRUE(plan.struct_offsets_to_build.contains("items"));
+        const auto& source = plan.struct_offsets_to_build.at("items").source;
+        ASSERT_TRUE(source.has_value());
+        EXPECT_EQ(source.value(), child);
+    }
+}
+
+TEST(test_chunk_segment, PlanStructOffsetsOncePerChangedParent) {
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    auto label =
+        schema->AddDebugArrayField("items[label]", DataType::INT64, true);
+    auto score = schema->AddDebugArrayField(
+        "items[score]", DataType::VARCHAR, true, true);
+    auto segment = segcore::CreateSealedSegment(schema);
+    auto* sealed =
+        dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    auto layout = sealed->TestGetPublishedStateSnapshot()->fields;
+    proto::segcore::SegmentLoadInfo info;
+    info.set_num_of_rows(5);
+    segcore::SegmentLoadInfo target(info, layout);
+    segcore::LoadDiff diff;
+    segcore::LoadDiffInputState existing;
+    existing.fields = layout;
+    auto check = [&](uint64_t bytes) {
+        const auto prepared =
+            sealed->TestPrepareLoadActions(target, diff, schema, existing);
+        const auto estimate =
+            segcore::EstimateLoadDiffResources(target, prepared, layout);
+        EXPECT_EQ(estimate.profile.added_usage.memory_bytes, bytes);
+        EXPECT_EQ(estimate.non_evictable.memory_bytes, bytes);
+        EXPECT_EQ(estimate.profile.private_overhead.memory_bytes, 0);
+    };
+    check(6 * sizeof(int32_t) + sizeof(uint64_t));
+    existing.struct_element_counts["items"] = {5, 5};
+    check(0);
+    diff.loaded_column_fields.insert(label);
+    check(6 * sizeof(int32_t) + sizeof(uint64_t));
+    info.set_storageversion(3);
+    info.set_manifest_path("manifest");
+    auto* descriptor = info.add_estimate_column_groups();
+    descriptor->add_child_fields(label.get());
+    descriptor->add_binlogs()->set_memory_size(4096);
+    segcore::SegmentLoadInfo retained(info, layout);
+    diff.loaded_column_fields.clear();
+    existing.struct_element_counts.clear();
+    existing.stored_fields.insert(label);
+    existing.proxy_mmap.emplace(label, false);
+    const auto prepared =
+        sealed->TestPrepareLoadActions(retained, diff, schema, existing);
+    const auto estimate =
+        segcore::EstimateLoadDiffResources(retained, prepared, layout);
+    EXPECT_EQ(estimate.profile.added_usage.memory_bytes, 4096 + 32);
+    EXPECT_EQ(estimate.non_evictable.memory_bytes, 32);
+    EXPECT_GT(estimate.profile.shared_overhead.memory_bytes, 0);
+    existing.proxy_mmap[label] = true;
+    const auto mapped =
+        sealed->TestPrepareLoadActions(retained, diff, schema, existing);
+    const auto mapped_estimate =
+        segcore::EstimateLoadDiffResources(retained, mapped, layout);
+    EXPECT_EQ(mapped_estimate.profile.added_usage.disk_bytes, 4096);
+    EXPECT_EQ(mapped_estimate.profile.added_usage.memory_bytes, 32);
+    existing.proxy_mmap.clear();
+    const auto warm =
+        sealed->TestPrepareLoadActions(retained, diff, schema, existing);
+    EXPECT_EQ(segcore::EstimateLoadDiffResources(retained, warm, layout)
+                  .profile.added_usage.memory_bytes,
+              32);
+    existing.vortex_sources.emplace(
+        label, segcore::RetainedVortexSource{label, 987, true});
+    auto vortex =
+        sealed->TestPrepareLoadActions(retained, diff, schema, existing);
+    EXPECT_EQ(segcore::EstimateLoadDiffResources(retained, vortex, layout)
+                  .profile.added_usage.disk_bytes,
+              987);
+
+    existing.struct_element_counts["items"] = {5, 12};
+    diff.text_indexes_to_create[score] = {};
+    const auto text_only =
+        sealed->TestPrepareLoadActions(retained, diff, schema, existing);
+    EXPECT_TRUE(text_only.struct_offsets_to_build.empty());
+    EXPECT_EQ(text_only.text_indexes_to_create.at(score).element_count, 12);
+    existing.struct_element_counts["items"].rows = 4;
+    EXPECT_FALSE(
+        sealed->TestPrepareLoadActions(retained, diff, schema, existing)
+            .text_indexes_to_create.at(score)
+            .element_count.has_value());
+    diff.fields_to_fill_default.push_back(score);
+    existing.struct_element_counts["items"] = {5, 12};
+    auto count = [&]() {
+        auto actions =
+            sealed->TestPrepareLoadActions(retained, diff, schema, existing);
+        return actions.text_indexes_to_create.at(score).element_count;
+    };
+    EXPECT_EQ(count(), 12);
+    existing.struct_element_counts["items"].rows = 4;
+    EXPECT_FALSE(count().has_value());
+    existing.struct_element_counts["items"].rows = 5;
+    existing.stored_fields.clear();
+    EXPECT_FALSE(count().has_value());
+    diff.fields_to_fill_default.push_back(label);
+    EXPECT_EQ(count(), 0);
 }
 
 TEST(test_chunk_segment, ReadStateLoadScopeReleasesStructOffsets) {
@@ -3728,7 +3890,6 @@ TEST(test_chunk_segment, VortexElementNullableArrayOutput) {
                                                  std::to_string(field.get()),
                                                  properties,
                                                  column_group);
-    ASSERT_EQ(column->GetLocalFormat(), ColumnInterface::LocalFormat::Vortex);
 
     auto current = sealed->TestGetPublishedStateSnapshot();
     auto runtime = sealed->TestCloneMutableRuntimeResourceState();
@@ -3752,6 +3913,13 @@ TEST(test_chunk_segment, VortexElementNullableArrayOutput) {
                                               current,
                                               final,
                                               [] {});
+
+    const auto captured = segcore::LoadDiffInputState::Capture(
+        sealed->TestGetPublishedStateSnapshot().get());
+    ASSERT_TRUE(captured.vortex_sources.contains(field));
+    EXPECT_EQ(captured.vortex_sources.at(field).file_bytes,
+              std::filesystem::file_size(dir / "first.vx") +
+                  std::filesystem::file_size(dir / "second.vx"));
 
     const std::vector<int64_t> offsets{5, 0, 2, 3, 1, 4, 0};
     auto result = segment->bulk_subscript(
@@ -4045,4 +4213,78 @@ TEST(test_chunk_segment, SearchIteratorV2TiePkOpContextPropagation) {
     } catch (const SegcoreError& e) {
         EXPECT_EQ(e.get_error_code(), ErrorCode::FollyCancel);
     }
+}
+
+TEST(PreparedSegmentLoadPlanTest, StalePlanDoesNotReadPayload) {
+    using namespace milvus;
+    using namespace milvus::segcore;
+    auto schema = std::make_shared<Schema>();
+    const auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    auto segment = CreateSealedSegment(schema, nullptr, 1);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    proto::segcore::SegmentLoadInfo info;
+    info.set_segmentid(1);
+    info.set_num_of_rows(10);
+    info.set_storageversion(1);
+    auto* group = info.add_binlog_paths();
+    group->set_fieldid(pk.get());
+    auto* log = group->add_binlogs();
+    log->set_log_path("/must/not/read/prepared-plan");
+    log->set_entries_num(10);
+    log->set_memory_size(80);
+    sealed->SetLoadInfo(info);
+    auto plan = sealed->PrepareLoadPlan(nullptr);
+    ASSERT_FALSE(plan->diff.binlogs_to_load.empty());
+    CSegmentLoadEstimate estimate{};
+    auto status = EstimatePreparedSegmentLoad(plan.get(), {}, &estimate);
+    ASSERT_EQ(status.error_code, 0) << status.error_msg;
+    // A metadata publication retires the base. The plan must not keep its
+    // runtime alive, and a stale Execute must not try the inaccessible file.
+    sealed->SetLoadInfo(info);
+    EXPECT_TRUE(plan->base.expired());
+    EXPECT_FALSE(sealed->ExecuteLoadPlan(nullptr, *plan));
+    status = EstimatePreparedSegmentLoad(plan.get(), {}, &estimate);
+    ASSERT_NE(status.error_code, 0);
+    free(const_cast<char*>(status.error_msg));
+    EXPECT_THROW(sealed->ExecuteLoadPlan(nullptr, *plan), SegcoreError);
+}
+
+TEST(PreparedSegmentLoadPlanTest, ReopenUsesTargetLayoutIndexMetadata) {
+    using namespace milvus;
+    using namespace milvus::segcore;
+    auto schema = std::make_shared<Schema>();
+    const auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    std::map<FieldId, FieldIndexMeta> field_metas;
+    field_metas.emplace(pk,
+                        FieldIndexMeta(pk, {{"index_type", "STL_SORT"}}, {}));
+    auto indexes =
+        std::make_shared<CollectionIndexMeta>(1024, std::move(field_metas));
+    auto segment = CreateSealedSegment(schema, indexes, 1);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    proto::segcore::SegmentLoadInfo info;
+    info.set_segmentid(1);
+    info.set_num_of_rows(10);
+    info.set_storageversion(1);
+    auto* group = info.add_binlog_paths();
+    group->set_fieldid(pk.get());
+    auto* log = group->add_binlogs();
+    log->set_log_path("/must/not/read/prepared-plan");
+    log->set_entries_num(10);
+    log->set_memory_size(80);
+    sealed->SetLoadInfo(info);
+
+    auto layout = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
+    auto empty_plan = sealed->PrepareLoadPlan(nullptr, &info, layout);
+    EXPECT_EQ(empty_plan->fields->index_meta(), nullptr);
+
+    auto explicit_indexes = std::make_shared<CollectionIndexMeta>(
+        2048, std::map<FieldId, FieldIndexMeta>{});
+    auto explicit_plan = sealed->PrepareLoadPlan(
+        nullptr, &info, layout->WithIndexMeta(explicit_indexes));
+    EXPECT_EQ(explicit_plan->fields->index_meta(), explicit_indexes);
 }

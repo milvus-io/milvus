@@ -54,7 +54,6 @@ func (s *BloomSizingReadbackSuite) SetupSuite() {
 	s.WithMilvusConfig(p.QuotaConfig.FlushLimitEnabled.Key, "false")
 	s.WithMilvusConfig(p.CommonCfg.BloomFilterType.Key, bloomfilter.BlockBFName)
 	s.WithMilvusConfig(p.CommonCfg.MaxBloomFalsePositive.Key, "0.001")
-	s.WithMilvusConfig(p.DataNodeCfg.EnableDeferredBloomFilter.Key, "true")
 	s.WithMilvusConfig(p.DataNodeCfg.UseMergeSort.Key, "true")
 	// Flush records below the 1 MiB output target so the writer can rotate.
 	s.WithMilvusConfig(p.DataNodeCfg.BinLogMaxSize.Key, "65536")
@@ -68,6 +67,7 @@ func (s *BloomSizingReadbackSuite) SetupSuite() {
 	s.WithMilvusConfig(p.DataCoordCfg.SegmentMaxSize.Key, "1")
 	s.WithMilvusConfig(p.RootCoordCfg.DmlChannelNum.Key, "1")
 	s.MiniClusterSuite.SetupSuite()
+	s.Require().True(p.DataNodeCfg.EnableDeferredBloomFilter.GetAsBool())
 }
 
 // Exercise both PK encodings through real target-size compaction and reload.

@@ -64,7 +64,7 @@ func (s *BumpSchemaVersionPolicySuite) SetupTest() {
 	}
 
 	segments := GenSegmentsForMeta(s.testLabel)
-	mockCatalog := mocks.NewDataCoordCatalog(s.T())
+	mockCatalog := mocks.NewGenericCatalog(s.T())
 	store := metacache.NewMetaStore(nil)
 	mt := &meta.Meta{
 		Segments:  meta.NewSegmentsInfo(store),

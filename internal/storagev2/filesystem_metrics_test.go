@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 )
 
@@ -128,7 +129,15 @@ func TestGetFilesystemMetricsWithConfig_RemoteCRT(t *testing.T) {
 		TalonCoordinator:        "unused:1234",
 	}
 	// Filesystem construction uses explicit credentials and region, with no I/O.
+	size := uint32(125)
+	defer mockey.Mock(initcore.S3CRTQueueSizes).To(func() uint32 { return size }).Build().UnPatch()
 	metrics, err := GetFilesystemMetricsWithConfig(config)
+	require.NoError(t, err)
+	require.Contains(t, metrics, "origin")
+
+	// Changing just the CRT queue size must select a different cached filesystem.
+	size = 250
+	metrics, err = GetFilesystemMetricsWithConfig(config)
 	require.NoError(t, err)
 	require.Contains(t, metrics, "origin")
 
@@ -141,12 +150,17 @@ func TestGetFilesystemMetricsWithConfig_RemoteCRT(t *testing.T) {
 	}
 	entries, err := ListFilesystemMetrics()
 	require.NoError(t, err)
+	originFilesystems := 0
 	talonFilesystems := 0
 	for _, entry := range entries {
+		if entry.Source == "origin" && strings.Contains(entry.DisplayKey, "/"+config.BucketName+"#") {
+			originFilesystems++
+		}
 		if entry.Source == "talon" && strings.Contains(entry.DisplayKey, "/"+config.BucketName+"?talon=") {
 			talonFilesystems++
 		}
 	}
+	require.Equal(t, 2, originFilesystems)
 	require.Equal(t, 2, talonFilesystems)
 
 	config.TalonMode = 0

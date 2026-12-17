@@ -162,7 +162,9 @@ func (s *SortCompactionTaskSuite) setupTest() {
 	pk, err := typeutil.GetPrimaryFieldSchema(plan.GetSchema())
 	s.NoError(err)
 
-	s.task = NewSortCompactionTask(context.Background(), s.mockChunkManager, plan, compaction.GenParams(), []int64{pk.GetFieldID()})
+	compactionParams, err := compaction.ParseParamsFromJSON(plan.GetJsonParams())
+	s.Require().NoError(err)
+	s.task = NewSortCompactionTask(context.Background(), s.mockChunkManager, plan, compactionParams, []int64{pk.GetFieldID()})
 	s.task.binlogIO = s.mockBinlogIO
 }
 
@@ -230,9 +232,13 @@ func (s *SortCompactionTaskSuite) TestPreCompactValidation() {
 }
 
 func (s *SortCompactionTaskSuite) prepareSortCompactionTask() {
+	s.mockBinlogIO.EXPECT().Upload(mock.Anything, mock.Anything).Return(nil)
+	s.prepareSortCompactionInput()
+}
+
+func (s *SortCompactionTaskSuite) prepareSortCompactionInput() {
 	segmentID := int64(1001)
 	alloc := allocator.NewLocalAllocator(100, math.MaxInt64)
-	s.mockBinlogIO.EXPECT().Upload(mock.Anything, mock.Anything).Return(nil)
 
 	// Initialize segment buffer with test data
 	s.initSegBuffer(int(s.task.plan.GetTotalRows()), segmentID)
@@ -311,6 +317,47 @@ func (s *SortCompactionTaskSuite) TestSortCompactionReadOptionsSerialWhenSwitche
 	seen := s.parallelChunkReadSeen()
 	s.Len(seen, 1)
 	s.Equal(1, seen[0].Concurrency, "1 is the way to get the serial reader back")
+}
+
+func (s *SortCompactionTaskSuite) TestDeferredBloomFilter() {
+	for _, tc := range []struct {
+		name    string
+		version int64
+		rows    int64
+		enabled bool
+	}{
+		{"v2", storage.StorageV2, 6, true},
+		{"v3", storage.StorageV3, 6, true},
+		{"v2 all deleted", storage.StorageV2, 5, true},
+		{"v2 disabled in plan", storage.StorageV2, 6, false},
+	} {
+		s.Run(tc.name, func() {
+			if tc.enabled {
+				s.setupTest()
+			} else {
+				setupPlanWithDeferredBloomFilterDisabled(s.T(), s.setupTest)
+			}
+			s.task.plan.TotalRows = tc.rows
+			s.task.compactionParams.StorageVersion = tc.version
+			s.task.compactionParams.UseLoonFFI = tc.version == storage.StorageV3
+			s.Require().Equal(tc.enabled, s.task.compactionParams.EnableDeferredBloomFilter)
+			if tc.rows > 5 && tc.version == storage.StorageV2 {
+				s.mockBinlogIO.EXPECT().Upload(mock.Anything, mock.Anything).Return(nil)
+			}
+			s.prepareSortCompactionInput()
+			expectPkStatsCollector(s.T(), tc.rows, tc.enabled)
+			result, err := s.task.Compact()
+			s.Require().NoError(err)
+			s.Require().Len(result.GetSegments(), 1)
+			output := result.GetSegments()[0]
+			s.Equal(tc.rows-5, output.GetNumOfRows())
+			if tc.rows == 5 {
+				s.Empty(output.GetField2StatslogPaths())
+			} else {
+				s.Positive(output.GetStats().GetStatsBinlogSize())
+			}
+		})
+	}
 }
 
 func (s *SortCompactionTaskSuite) TestSortCompactionBasic() {

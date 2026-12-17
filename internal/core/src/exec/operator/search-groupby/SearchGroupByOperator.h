@@ -212,15 +212,8 @@ class SealedDataGetter : public DataGetter<OutputType> {
             AssertInfo(column,
                        "group-by field {} has no loaded column",
                        field_id_.get());
-            using Policy = ColumnInterface::GetterPinPolicy;
-            // Legacy Raw scalar Get copied one value under a temporary pin;
-            // string/JSON and decoded Vortex files are reused across candidates.
-            const auto policy = std::is_arithmetic_v<ReadType> &&
-                                        column->GetLocalFormat() ==
-                                            ColumnInterface::LocalFormat::Raw
-                                    ? Policy::Transient
-                                    : Policy::Cache;
-            getter_.emplace(column->OpenGetter<ReadType>(op_ctx_, policy));
+            getter_.emplace(column->OpenGetter<ReadType>(
+                op_ctx_, ColumnInterface::GetterPinPolicy::Auto));
         } else {
             if (!InitValueReader(json_path, json_type, strict_cast)) {
                 ThrowInfo(

@@ -20,16 +20,16 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-func (l *queryViewPhysicalSegmentLoader) Load(ctx context.Context, info *querypb.SegmentLoadInfo, collection qnview.CollectionRuntime) (qnview.TransformSegment, error) {
+func (l *queryViewPhysicalSegmentLoader) LoadBase(ctx context.Context, info *querypb.SegmentLoadInfo, collection qnview.CollectionRuntime) (qnview.TransformSegment, segments.ReadState, error) {
 	if info == nil {
-		return nil, merr.WrapErrServiceInternalMsg("query view segment load info is nil")
+		return nil, nil, merr.WrapErrServiceInternalMsg("query view segment load info is nil")
 	}
 	if collection == nil {
-		return nil, merr.WrapErrServiceInternalMsg("query view collection runtime is nil")
+		return nil, nil, merr.WrapErrServiceInternalMsg("query view collection runtime is nil")
 	}
 	info, err := segments.PrepareSegmentLoadInfo(info, collection.Schema())
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	timing := segments.PhysicalLoadTimingFromContext(ctx)
@@ -40,52 +40,80 @@ func (l *queryViewPhysicalSegmentLoader) Load(ctx context.Context, info *querypb
 		timing.NewSegment = time.Since(startedAt)
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	var admission segments.LoadResourceReservation
+	defer func() {
+		if admission != nil {
+			admission.Release()
+		}
+	}()
+	var read segments.ReadState
 	releaseOnFailure := true
 	defer func() {
 		if releaseOnFailure {
+			if read != nil {
+				read.ReleaseReadState()
+			}
 			_ = loaded.Release(context.Background())
 		}
 	}()
 	// Candidate preparation depends only on load info. Run it alongside column
 	// data loading so eager stats reads can overlap with segcore loading.
-	g, gctx := errgroup.WithContext(ctx)
-	g.Go(func() error {
+	loadPK := func(gctx context.Context, lazy bool) error {
 		startedAt := time.Now()
-		err := l.loader.LoadPKCandidate(gctx, loaded, info)
+		err := l.loader.LoadPKCandidate(gctx, loaded, info, lazy)
 		physicalpkStage.Observe(time.Since(startedAt), stage.Outcome(err))
 		if timing != nil {
 			timing.PKCandidate = time.Since(startedAt)
 		}
 		return err
-	})
-	g.Go(func() error {
-		startedAt := time.Now()
-		err := l.loader.LoadSegment(gctx, loaded, info)
-		physicalloadsegmentStage.Observe(time.Since(startedAt), stage.Outcome(err))
-		if timing != nil {
-			timing.LoadSegment = time.Since(startedAt)
-		}
+	}
+	if info.GetLevel() == datapb.SegmentLevel_L0 {
+		// L0 has no sealed data load. Its private read plan owns admission.
+		read, err = l.loader.PrepareReadState(ctx, loaded, nil, info, collection.Collection(), func(lazy bool) error { return loadPK(ctx, lazy) })
 		if err != nil {
+			return nil, nil, err
+		}
+	} else {
+		g, gctx := errgroup.WithContext(ctx)
+		g.Go(func() error {
+			startedAt := time.Now()
+			var err error
+			startPK := func(lazy bool) {
+				g.Go(func() error { return loadPK(gctx, lazy) })
+			}
+			admission, err = l.loader.LoadSegment(gctx, loaded, info, startPK)
+			physicalloadsegmentStage.Observe(time.Since(startedAt), stage.Outcome(err))
+			if timing != nil {
+				timing.LoadSegment = time.Since(startedAt)
+			}
+			if err != nil {
+				return err
+			}
+			startedAt = time.Now()
+			err = l.loader.LoadDeltaLogs(gctx, loaded, info)
+			physicaldeltaStage.Observe(time.Since(startedAt), stage.Outcome(err))
+			if timing != nil {
+				timing.DeltaLogs = time.Since(startedAt)
+			}
 			return err
+		})
+		if err := g.Wait(); err != nil {
+			return nil, nil, err
 		}
-		startedAt = time.Now()
-		err = l.loader.LoadDeltaLogs(gctx, loaded, info)
-		physicaldeltaStage.Observe(time.Since(startedAt), stage.Outcome(err))
-		if timing != nil {
-			timing.DeltaLogs = time.Since(startedAt)
-		}
-		return err
-	})
-	if err := g.Wait(); err != nil {
-		return nil, err
 	}
 	if err := l.loader.FinalizeLoad(loaded); err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	if info.GetLevel() != datapb.SegmentLevel_L0 {
+		read, err = l.loader.PinInitialReadState(ctx, loaded, info, collection.Collection())
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 	releaseOnFailure = false
-	return newQueryViewTransformSegment(loaded, qvSegmentVChannel(info), qvSegmentTransformStartAfter(info)), nil
+	return newQueryViewTransformSegment(loaded, qvSegmentVChannel(info), qvSegmentTransformStartAfter(info)), read, nil
 }
 
 func qvSegmentVChannel(info *querypb.SegmentLoadInfo) string {
@@ -122,18 +150,16 @@ func (l realQVSegmentLoader) NewSegment(ctx context.Context, collection qnview.C
 	}, nil
 }
 
-func (l realQVSegmentLoader) LoadSegment(ctx context.Context, segment qvLoadedSegment, info *querypb.SegmentLoadInfo) error {
-	if info.GetLevel() == datapb.SegmentLevel_L0 {
-		return nil
-	}
+func (l realQVSegmentLoader) LoadSegment(ctx context.Context, segment qvLoadedSegment, info *querypb.SegmentLoadInfo, startPK func(lazy bool)) (segments.LoadResourceReservation, error) {
 	local, err := asQVLocalSegment(segment)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if err := l.loader.LoadSegment(ctx, local.segment, info); err != nil {
-		return err
+	admission, err := l.loader.LoadSegment(ctx, local.segment, info, startPK)
+	if err != nil {
+		return admission, err
 	}
-	return local.segment.(*segments.LocalSegment).ValidateQueryViewFields(local.collection)
+	return admission, local.segment.(*segments.LocalSegment).ValidateQueryViewFields(local.collection)
 }
 
 func (l realQVSegmentLoader) LoadDeltaLogs(ctx context.Context, segment qvLoadedSegment, info *querypb.SegmentLoadInfo) error {
@@ -146,7 +172,7 @@ func (l realQVSegmentLoader) LoadDeltaLogs(ctx context.Context, segment qvLoaded
 	return l.loader.LoadDeltaLogsWithoutResource(ctx, local.segment, info)
 }
 
-func (l realQVSegmentLoader) LoadPKCandidate(ctx context.Context, segment qvLoadedSegment, info *querypb.SegmentLoadInfo) error {
+func (l realQVSegmentLoader) LoadPKCandidate(ctx context.Context, segment qvLoadedSegment, info *querypb.SegmentLoadInfo, lazy bool) error {
 	local, err := asQVLocalSegment(segment)
 	if err != nil {
 		return err
@@ -171,7 +197,7 @@ func (l realQVSegmentLoader) LoadPKCandidate(ctx context.Context, segment qvLoad
 	if !paramtable.Get().CommonCfg.BloomFilterEnabled.GetAsBool() && !isMilvusTableRealPK {
 		return nil
 	}
-	bfs, err := l.loader.LoadBloomFilterSetWithSchema(ctx, collection.Schema(), info)
+	bfs, err := l.loader.LoadBloomFilterSetWithSchema(ctx, collection.Schema(), lazy, info)
 	if err != nil {
 		return err
 	}
@@ -252,11 +278,7 @@ func (l *queryViewPhysicalSegmentLoader) PrepareReadState(ctx context.Context, s
 	if err != nil {
 		return nil, err
 	}
-	// Historical deltas must be visible before publishing the new read state.
-	if err := l.loader.LoadDeltaLogs(ctx, transform.segment, info); err != nil {
-		return nil, err
-	}
-	return transform.QuerySegment().(*segments.LocalSegment).PrepareReadState(ctx, reuse, info, collection.Collection())
+	return l.loader.PrepareReadState(ctx, transform.segment, reuse, info, collection.Collection(), nil)
 }
 
 func (l *queryViewPhysicalSegmentLoader) AdoptReadState(segment qnview.TransformSegment, read segments.ReadState) error {
@@ -270,6 +292,22 @@ var (
 	physicaldeltaStage       = stage.New("queryNode", "physical_load", "delta")
 	physicalpkStage          = stage.New("queryNode", "physical_load", "pk")
 )
+
+func (l realQVSegmentLoader) PrepareReadState(ctx context.Context, segment qvLoadedSegment, reuse segments.ReadState, info *querypb.SegmentLoadInfo, collection *segments.Collection, loadPK func(lazy bool) error) (segments.ReadState, error) {
+	local, err := asQVLocalSegment(segment)
+	if err != nil {
+		return nil, err
+	}
+	return l.loader.PrepareReadState(ctx, local.segment.(*segments.LocalSegment), reuse, info, collection, loadPK)
+}
+
+func (l realQVSegmentLoader) PinInitialReadState(ctx context.Context, segment qvLoadedSegment, info *querypb.SegmentLoadInfo, collection *segments.Collection) (segments.ReadState, error) {
+	local, err := asQVLocalSegment(segment)
+	if err != nil {
+		return nil, err
+	}
+	return local.segment.(*segments.LocalSegment).PinInitialReadState(ctx, info, collection)
+}
 
 func (s *qvLocalSegment) ApplyUpdates(ctx context.Context, ts uint64, body *messagespb.UpdateMessageBody) error {
 	return s.segment.(*segments.LocalSegment).ApplyUpdates(ctx, ts, body)

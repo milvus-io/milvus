@@ -78,6 +78,7 @@
 #include "query/PlanImpl.h"
 #include "query/PlanNode.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
+#include "segcore/SegmentResourceEstimator.h"
 #include "segcore/Collection.h"
 #include "segcore/SegcoreConfig.h"
 #include "segcore/SegmentGrowing.h"
@@ -258,6 +259,20 @@ ImportManifestFieldMetadata(const void* manifest) {
                 *static_cast<const LoonManifest*>(manifest))};
 }
 
+static milvus::segcore::ManifestFieldMetadata
+ReopenManifestMetadata(milvus::segcore::ChunkedSegmentSealedImpl& segment,
+                       const std::string& path,
+                       const void* manifest) {
+    if (manifest == nullptr) {
+        return {};
+    }
+    auto metadata = segment.GetCachedMetadataForManifest(path);
+    if (!metadata.groups) {
+        return ImportManifestFieldMetadata(manifest);
+    }
+    return metadata;
+}
+
 CStatus
 NewSealedSegmentWithCollection(CCollection collection,
                                int64_t segment_id,
@@ -333,6 +348,122 @@ ParseReopenSchema(const void* schema_blob,
 }
 
 CFuture*
+AsyncPrepareSegmentLoadPlan(CSegmentInterface c_segment,
+                            const uint8_t* load_blob,
+                            int64_t load_length,
+                            const void* manifest,
+                            CCollection collection,
+                            const int64_t* load_fields,
+                            int64_t field_count) {
+    using Plan = milvus::segcore::ChunkedSegmentSealedImpl::PreparedLoadPlan;
+    auto* segment = dynamic_cast<milvus::segcore::ChunkedSegmentSealedImpl*>(
+        static_cast<milvus::segcore::SegmentInterface*>(c_segment));
+    std::exception_ptr error;
+    std::optional<milvus::proto::segcore::SegmentLoadInfo> info;
+    milvus::segcore::SealedFieldLayoutPtr fields;
+    milvus::segcore::ManifestFieldMetadata metadata;
+    try {
+        AssertInfo(segment != nullptr, "load plan requires sealed segment");
+        if (load_blob != nullptr) {
+            info.emplace();
+            AssertInfo(info->ParseFromArray(load_blob, load_length),
+                       "unmarshal load plan info failed");
+            AssertInfo(collection != nullptr, "missing reopen collection");
+            auto* col = static_cast<milvus::segcore::Collection*>(collection);
+            std::vector<int64_t> selected_fields;
+            if (field_count > 0) {
+                selected_fields.assign(load_fields, load_fields + field_count);
+            }
+            fields = col->GetSealedFieldLayout(milvus::segcore::LoadScope(
+                selected_fields,
+                std::vector<int64_t>(info->field_hints().begin(),
+                                     info->field_hints().end())));
+            metadata = ReopenManifestMetadata(
+                *segment, info->manifest_path(), manifest);
+        }
+    } catch (...) {
+        error = std::current_exception();
+    }
+    auto future = milvus::futures::Future<Plan>::async(
+        milvus::futures::getLoadCPUExecutor(),
+        milvus::futures::ExecutePriority::HIGH,
+        [segment,
+         info = std::move(info),
+         fields = std::move(fields),
+         metadata = std::move(metadata),
+         error](folly::CancellationToken token) -> Plan* {
+            if (error) {
+                std::rethrow_exception(error);
+            }
+            milvus::OpContext ctx(token);
+            return segment
+                ->PrepareLoadPlan(
+                    &ctx, info ? &*info : nullptr, fields, metadata)
+                .release();
+        },
+        milvus::futures::PoolType::kLoad);
+    return static_cast<CFuture*>(static_cast<void*>(
+        static_cast<milvus::futures::IFuture*>(future.release())));
+}
+
+CStatus
+EstimatePreparedSegmentLoad(CSegmentLoadPlan handle,
+                            CSegmentLoadEstimateOptions options,
+                            CSegmentLoadEstimate* output) {
+    try {
+        AssertInfo(handle && output, "load plan or estimate output is null");
+        *output = {};
+        auto& plan = *static_cast<
+            milvus::segcore::ChunkedSegmentSealedImpl::PreparedLoadPlan*>(
+            handle);
+        std::lock_guard lock(plan.action_mutex);
+        AssertInfo(!plan.consumed, "load plan has already been consumed");
+        const auto profile = milvus::segcore::EstimateLoadDiffResources(
+            plan.load_info, plan.diff, plan.fields, options);
+        const auto& result = profile.resources;
+        *output = {result.timestamp_memory_bytes,
+                   result.interim_index_bytes,
+                   result.mmap_field_count,
+                   profile.non_evictable,
+                   profile.profile,
+                   !plan.diff.indexes_to_load.empty() ||
+                       !plan.diff.indexes_to_replace.empty()};
+        return milvus::SuccessCStatus();
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
+
+CFuture*
+AsyncExecuteSegmentLoadPlan(CSegmentLoadPlan handle) {
+    auto* plan = static_cast<
+        milvus::segcore::ChunkedSegmentSealedImpl::PreparedLoadPlan*>(handle);
+    const auto sequence_id = milvus::OpContext{}.sequence_id;
+    auto future = milvus::futures::Future<bool>::async(
+        milvus::futures::getLoadCPUExecutor(),
+        milvus::futures::ExecutePriority::NORMAL,
+        [plan, sequence_id](folly::CancellationToken token) -> bool* {
+            milvus::OpContext ctx(token, sequence_id);
+            auto result = std::make_unique<bool>(false);
+            *result = plan->owner->ExecuteLoadPlan(&ctx, *plan);
+            return result.release();
+        },
+        milvus::futures::PoolType::kLoad);
+    return static_cast<CFuture*>(static_cast<void*>(
+        static_cast<milvus::futures::IFuture*>(future.release())));
+}
+
+void
+ReleaseSegmentLoadPlanResult(void* result) {
+    delete static_cast<bool*>(result);
+}
+
+void
+ReleaseSegmentLoadPlan(CSegmentLoadPlan handle) {
+    delete static_cast<
+        milvus::segcore::ChunkedSegmentSealedImpl::PreparedLoadPlan*>(handle);
+}
+
+CFuture*
 AsyncReopenSealedSegmentWithCollection(CTraceContext trace,
                                        CSegmentInterface c_segment,
                                        CCollection c_collection,
@@ -374,14 +505,8 @@ AsyncReopenSealedSegmentWithManifest(CTraceContext trace,
                 static_cast<milvus::segcore::SegmentInterface*>(c_segment));
         AssertInfo(segment != nullptr,
                    "borrowed schema reopen requires a sealed segment");
-        milvus::segcore::ManifestFieldMetadata metadata;
-        if (manifest != nullptr) {
-            metadata =
-                segment->GetCachedMetadataForManifest(info.manifest_path());
-            if (!metadata.groups) {
-                metadata = ImportManifestFieldMetadata(manifest);
-            }
-        }
+        auto metadata =
+            ReopenManifestMetadata(*segment, info.manifest_path(), manifest);
         auto layout =
             collection->GetSealedFieldLayout(milvus::segcore::LoadScope(
                 fields,
