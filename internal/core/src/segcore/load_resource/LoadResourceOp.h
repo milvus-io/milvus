@@ -85,7 +85,9 @@ struct UnknownGroupFallbackOp {
 struct LoadExternalManifestOp {
     std::vector<const ResolvedProjection*> samples;
     MemoryDiskBytes vortex_floor{};
-    bool heap{}, mmap{}, deferred{};
+    bool heap{};
+    uint64_t mmap_groups{};
+    bool deferred{};
 };
 struct LoadRetainedSourceOp {
     const ResolvedProjection* input{nullptr};

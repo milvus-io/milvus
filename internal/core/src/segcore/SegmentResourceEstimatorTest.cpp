@@ -3023,6 +3023,19 @@ TEST_F(SegmentResourceEstimatorTest, ExternalMarginRequiresRawRead) {
     policy.fields.enable_mmap = true;
     EXPECT_EQ(estimate(2).added_usage.disk_bytes, 1000);
     EXPECT_EQ(estimate(2).added_usage.memory_bytes, 0);
+    auto projections = diff;
+    projections.column_groups_to_load.push_back({1, {pk}});
+    projections.column_groups_to_load.front().policy.fields.enable_mmap = true;
+    EXPECT_EQ(EstimateLoadDiffResources(target, projections, layout)
+                  .resources.mmap_field_count,
+              2);
+    auto split = target.GetProto();
+    *split.add_estimate_column_groups() =
+        target.GetProto().estimate_column_groups(0);
+    EXPECT_EQ(
+        EstimateLoadDiffResources(SegmentLoadInfo(split, layout), diff, layout)
+            .resources.mmap_field_count,
+        1);
     diff.column_groups_to_load.push_back({1, {pk}});
     EXPECT_EQ(estimate(2).added_usage.memory_bytes, 1000);
     EXPECT_EQ(estimate(2).added_usage.disk_bytes, 1000);

@@ -134,7 +134,7 @@ LegacyMetadataResolver::Resolve() {
         for (const auto& [id, mmap] : retained) {
             reads = true;
             external.heap |= !mmap;
-            external.mmap |= mmap;
+            external.mmap_groups += mmap;
         }
         diff.ForEachColumnGroup([&](const auto& action) {
             if (action.defer_payload) {
@@ -148,7 +148,7 @@ LegacyMetadataResolver::Resolve() {
                 }
             }
             external.heap |= !action.policy.fields.enable_mmap;
-            external.mmap |= action.policy.fields.enable_mmap;
+            external.mmap_groups += action.policy.fields.enable_mmap;
         });
         external.deferred = !reads;
     }
