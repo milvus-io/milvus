@@ -12,6 +12,7 @@ import (
 	"golang.org/x/time/rate"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/querynodev2/loadscheduler"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -33,18 +34,20 @@ type LoadManifestOpener func(context.Context, string, *indexpb.StorageConfig) (*
 // SegmentResourceManager owns view bindings and every physical segment they use.
 // All decisions are serialized by mu; I/O and callbacks never run under it.
 type SegmentResourceManager struct {
-	ctx          context.Context
-	scheduler    nodescheduler.Scheduler
-	loader       PhysicalSegmentLoader
-	openManifest LoadManifestOpener
-	metadata     SegmentLoadInfoProvider
-	buffer       TransformLogBuffer
-	collections  QueryViewCollectionRuntimeManager
-	mu           sync.Mutex
-	views        map[qviews.QueryViewKey]*viewResources
-	resources    map[int64]*segmentResource
-	closed       bool
-	closeOnce    sync.Once
+	ctx               context.Context
+	scheduler         nodescheduler.Scheduler
+	loader            PhysicalSegmentLoader
+	physicalScheduler *loadscheduler.Scheduler
+	preparer          PhysicalSegmentPreparer
+	openManifest      LoadManifestOpener
+	metadata          SegmentLoadInfoProvider
+	buffer            TransformLogBuffer
+	collections       QueryViewCollectionRuntimeManager
+	mu                sync.Mutex
+	views             map[qviews.QueryViewKey]*viewResources
+	resources         map[int64]*segmentResource
+	closed            bool
+	closeOnce         sync.Once
 	// Tracks owners through actual cleanup, including views removed from the map.
 	drain sync.WaitGroup
 
@@ -120,6 +123,7 @@ type segmentResource struct {
 	taskHandle         nodescheduler.TaskHandle
 	prioritySelections int
 	scheduled          bool
+	preparing          *physicalPreparation
 	retryTimer         *time.Timer
 	dirty              bool
 	closing            bool
@@ -130,8 +134,12 @@ type segmentResource struct {
 	operations sync.WaitGroup
 }
 
-func NewSegmentResourceManager(ctx context.Context, scheduler nodescheduler.Scheduler, loader PhysicalSegmentLoader, metadata SegmentLoadInfoProvider, buffer TransformLogBuffer, collections QueryViewCollectionRuntimeManager, openManifest LoadManifestOpener) *SegmentResourceManager {
-	return &SegmentResourceManager{ctx: ctx, scheduler: scheduler, loader: loader, openManifest: openManifest, metadata: metadata, buffer: buffer, collections: collections, views: make(map[qviews.QueryViewKey]*viewResources), viewsByCollection: make(map[int64]int), resources: make(map[int64]*segmentResource)}
+func NewSegmentResourceManager(ctx context.Context, scheduler nodescheduler.Scheduler, loader PhysicalSegmentLoader, metadata SegmentLoadInfoProvider, buffer TransformLogBuffer, collections QueryViewCollectionRuntimeManager, openManifest LoadManifestOpener, options ...SegmentResourceManagerOption) *SegmentResourceManager {
+	manager := &SegmentResourceManager{ctx: ctx, scheduler: scheduler, loader: loader, openManifest: openManifest, metadata: metadata, buffer: buffer, collections: collections, views: make(map[qviews.QueryViewKey]*viewResources), viewsByCollection: make(map[int64]int), resources: make(map[int64]*segmentResource)}
+	for _, option := range options {
+		option(manager)
+	}
+	return manager
 }
 
 func (m *SegmentResourceManager) Acquire(req AcquireSegments) {
@@ -271,6 +279,9 @@ func (m *SegmentResourceManager) failView(v *viewResources, err error) {
 }
 
 func (r *segmentResource) wakeLocked() {
+	if r.preparing != nil {
+		r.preparing.updateDemandLocked()
+	}
 	r.dirty = true
 	if r.closing {
 		return
@@ -328,6 +339,14 @@ func (r *segmentResource) reconcile(schedulerCtx context.Context) error {
 	// close() waits for a running reconcile, like catch-ups.
 	r.operations.Add(1)
 	defer r.operations.Done()
+	// A permit covers metadata fetch as well as native plan preparation. Keep
+	// it across metadata re-selection, then transfer it to exactly one attempt.
+	var permit *loadscheduler.Permit
+	defer func() {
+		if permit != nil {
+			permit.Release()
+		}
+	}()
 	// Every return holds mu. Events arriving during I/O either get consumed
 	// by the next iteration or transfer to a successor under this same lock.
 	defer func() {
@@ -339,7 +358,7 @@ func (r *segmentResource) reconcile(schedulerCtx context.Context) error {
 		m.mu.Unlock()
 	}()
 	r.stopRetryLocked()
-	prepared := false
+	yieldPreparation := false
 	for {
 		r.dirty = false
 		if r.closing || len(r.bindings) == 0 {
@@ -347,17 +366,39 @@ func (r *segmentResource) reconcile(schedulerCtx context.Context) error {
 			return nil
 		}
 		cursor, selections := r.cursor, r.prioritySelections
-		b, retryAt := r.nextBindingLocked()
-		if b != nil && prepared {
+		var b *segmentBinding
+		var retryAt time.Time
+		if r.preparing != nil {
+			r.publishReadyLocked()
+			r.preparing.updateDemandLocked()
+		} else {
+			b, retryAt = r.nextBindingLocked()
+		}
+		if b != nil && yieldPreparation {
 			// Publish ready reads immediately, but yield further physical work
 			// to the queue tail so one resource cannot monopolize a worker.
 			r.cursor, r.prioritySelections = cursor, selections
 			r.dirty = true
 			b = nil
 		}
+		if b != nil && m.physicalScheduler != nil && permit == nil {
+			var ok bool
+			permit, ok = m.physicalScheduler.TryPrepare(r.ctx)
+			if !ok {
+				b.backoffLocked()
+				if retryAt.IsZero() || b.retryAfter.Before(retryAt) {
+					retryAt = b.retryAfter
+				}
+				b = nil
+			}
+		}
 		if b != nil && (b.refreshSnapshot || r.snapshot == nil || snapshotManifestVersion(*r.snapshot) < b.manifest || (b.manifest == 0 && b.snapshot == nil)) {
 			m.mu.Unlock()
-			ctx, cancel := mergeTaskContext(schedulerCtx, r.ctx)
+			resourceCtx := r.ctx
+			if permit != nil {
+				resourceCtx = permit.Context()
+			}
+			ctx, cancel := mergeTaskContext(schedulerCtx, resourceCtx)
 			fetchTimer := loadInfoFetch.Begin()
 			snapshot, err := m.metadata.GetQueryViewSegmentLoadInfo(ctx, r.collectionID, r.id)
 			fetchTimer.End(err)
@@ -370,17 +411,22 @@ func (r *segmentResource) reconcile(schedulerCtx context.Context) error {
 				continue
 			}
 			if err == nil {
-				if snapshotManifestVersion(snapshot) < b.manifest {
+				version := snapshotManifestVersion(snapshot)
+				if version < b.manifest {
 					err = merr.WrapErrServiceNotReadyMsg("segment %d manifest is behind required version %d", r.id, b.manifest)
-				} else {
-					b.refreshSnapshot = false
 				}
 				// A refresh that cannot satisfy this retry leaves the shared snapshot available.
-				if !b.refreshSnapshot {
+				if err == nil || !b.refreshSnapshot {
 					snapshot.LoadInfo = proto.Clone(snapshot.LoadInfo).(*querypb.SegmentLoadInfo)
 					snapshot.ManifestIndexes = typeutil.Clone(snapshot.ManifestIndexes)
 					snapshot.LiveIndexIDs = maps.Clone(snapshot.LiveIndexIDs)
 					r.snapshot = &snapshot
+					// A shared failure can mark several ordinary bindings for refresh.
+					for _, pending := range r.bindings {
+						if pending.refreshSnapshot && pending.manifest <= version {
+							pending.refreshSnapshot = false
+						}
+					}
 					if b.manifest == 0 {
 						b.snapshot = r.snapshot
 					}
@@ -389,6 +435,12 @@ func (r *segmentResource) reconcile(schedulerCtx context.Context) error {
 			if err != nil {
 				b.backoffLocked()
 				m.mu.Unlock()
+				if permit != nil {
+					// Slow failures across bindings must not monopolize a preparation slot.
+					permit.Release()
+					permit = nil
+					yieldPreparation = true
+				}
 				if merr.GetErrorType(err) == merr.InputError || errors.Is(err, merr.ErrSegmentNotFound) || errors.Is(err, merr.ErrServiceInternal) || errors.Is(err, merr.ErrDataIntegrity) {
 					m.failView(b.view, err)
 				}
@@ -401,14 +453,17 @@ func (r *segmentResource) reconcile(schedulerCtx context.Context) error {
 		obsolete := r.pruneReadsLocked()
 		anchors := append([]*preparedSegmentRead(nil), r.reads...)
 		retired := r.pruneBasesLocked()
-		if b == nil {
-			r.retryAtLocked(retryAt)
-			m.mu.Unlock()
+		retire := func() {
 			r.retainBaseReads(anchors)
 			for _, read := range obsolete {
 				read.ReleaseReadState()
 			}
 			r.releaseBases(retired)
+		}
+		if b == nil {
+			r.retryAtLocked(retryAt)
+			m.mu.Unlock()
+			retire()
 			m.mu.Lock()
 			return nil
 		}
@@ -417,13 +472,18 @@ func (r *segmentResource) reconcile(schedulerCtx context.Context) error {
 			snapshot = *b.snapshot
 		}
 		collection := b.view.collection
+		if m.physicalScheduler != nil {
+			attempt := r.beginPhysicalPreparationLocked(b, collection, snapshot, permit)
+			permit = nil
+			m.mu.Unlock()
+			retire()
+			attempt.prepare(schedulerCtx)
+			m.mu.Lock()
+			return nil
+		}
 		b.view.operationRefs++
 		m.mu.Unlock()
-		r.retainBaseReads(anchors)
-		for _, read := range obsolete {
-			read.ReleaseReadState()
-		}
-		r.releaseBases(retired)
+		retire()
 		ctx, cancel := mergeTaskContext(schedulerCtx, r.ctx)
 		result, err := r.prepare(ctx, b, collection, snapshot)
 		cancel()
@@ -448,7 +508,7 @@ func (r *segmentResource) reconcile(schedulerCtx context.Context) error {
 			b.resetRetryLocked()
 			r.reads = append(r.reads, result)
 		}
-		prepared = true
+		yieldPreparation = true
 		m.mu.Unlock()
 		m.cleanupView(b.view)
 		m.mu.Lock()
@@ -471,12 +531,23 @@ func (r *segmentResource) publishReadyLocked() {
 			continue
 		}
 		if b.prepared == nil {
+			var catchupErr error
 			for _, read := range r.reads {
-				if readMatchesBinding(read, b) && read.base.caughtUp && read.base.catchupErr == nil {
+				if !readMatchesBinding(read, b) {
+					continue
+				}
+				if read.base.catchupErr != nil {
+					catchupErr = read.base.catchupErr
+					continue
+				}
+				if read.base.caughtUp {
 					b.prepared = read
 					b.resetRetryLocked()
 					break
 				}
+			}
+			if b.prepared == nil && catchupErr != nil {
+				go m.failView(b.view, catchupErr)
 			}
 		}
 		if b.prepared != nil && !b.reported {
@@ -487,6 +558,15 @@ func (r *segmentResource) publishReadyLocked() {
 			}
 		}
 	}
+}
+
+func (r *segmentResource) hasMatchingReadLocked(b *segmentBinding) bool {
+	for _, read := range r.reads {
+		if readMatchesBinding(read, b) {
+			return true
+		}
+	}
+	return false
 }
 
 // Complete compatible reads are published before selecting another operation.
@@ -503,16 +583,7 @@ func (r *segmentResource) nextBindingLocked() (*segmentBinding, time.Time) {
 		if b.view.collection == nil || b.view.buffer == nil || b.view.failed || b.prepared != nil {
 			continue
 		}
-		waiting := false
-		for _, read := range r.reads {
-			if readMatchesBinding(read, b) {
-				waiting = true
-				if read.base.catchupErr != nil {
-					go m.failView(b.view, read.base.catchupErr)
-				}
-			}
-		}
-		if waiting {
+		if r.hasMatchingReadLocked(b) {
 			continue
 		}
 		if time.Now().Before(b.retryAfter) {
@@ -578,17 +649,18 @@ func (r *segmentResource) validateSnapshot(snapshot SegmentLoadInfoSnapshot) err
 	return nil
 }
 
-func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collection CollectionRuntime, snapshot SegmentLoadInfoSnapshot) (_ *preparedSegmentRead, err error) {
-	totalTimer := segmentLoadTotal.Begin()
+// prepareLoadInfo returns a filtered copy and an owned manifest, if opened here.
+// Failure closes that manifest. On success the caller closes it after all users
+// finish and installs it in the context passed to physical loading. A manifest
+// already present in ctx remains borrowed, preserving the synchronous path.
+func (r *segmentResource) prepareLoadInfo(ctx context.Context, b *segmentBinding, collection CollectionRuntime, snapshot SegmentLoadInfoSnapshot) (*querypb.SegmentLoadInfo, *packed.LoadManifest, error) {
 	m := r.manager
-	startedAt := time.Now()
-	timing := segmentLoadTimingSample{}
+	var ownedManifest *packed.LoadManifest
+	transferred := false
 	defer func() {
-		timing.total = time.Since(startedAt)
-		timing.result = stage.Outcome(err)
-		timing.failed = timing.result != stage.Success
-		recordSQNSegmentLoadTiming(ctx, timing)
-		totalTimer.EndResult(timing.result)
+		if !transferred && ownedManifest != nil {
+			ownedManifest.Close()
+		}
 	}()
 	info := proto.Clone(snapshot.LoadInfo).(*querypb.SegmentLoadInfo)
 	var storageConfig *indexpb.StorageConfig
@@ -597,9 +669,9 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 		storageConfig = packed.CreateStorageConfig()
 		manifest, err := m.openManifest(ctx, info.GetManifestPath(), storageConfig)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		defer manifest.Close()
+		ownedManifest = manifest
 		ctx = packed.WithLoadManifest(ctx, manifest)
 	}
 	selected := make(map[int64]*indexpb.IndexInfo, len(collection.IndexInfos()))
@@ -614,14 +686,14 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 		if manifest == nil {
 			err := merr.WrapErrServiceInternalMsg("segment %d has no opened manifest for local index resolution", r.id)
 			m.failView(b.view, err)
-			return nil, err
+			return nil, nil, err
 		}
 		indexes, err := resolveQueryViewManifestIndexes(info, snapshot.ManifestIndexes, selected, manifest, storageConfig.GetRootPath())
 		if err != nil {
 			if errors.Is(err, merr.ErrDataIntegrity) || errors.Is(err, merr.ErrServiceInternal) {
 				m.failView(b.view, err)
 			}
-			return nil, err
+			return nil, nil, err
 		}
 		info.IndexInfos = indexes
 	} else {
@@ -629,16 +701,18 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 			return selected[index.GetIndexID()] == nil
 		})
 	}
-	ctx = segments.WithPhysicalLoadTiming(ctx, &timing.physicalDetail)
-	defer func() {
-		timing.reserveResource = timing.physicalDetail.ReserveResource
-		timing.releaseResource = timing.physicalDetail.ReleaseResource
-	}()
+	transferred = true
+	return info, ownedManifest, nil
+}
+
+// findCompatibleBaseLocked selects without retaining. The caller holds
+// manager.mu and must establish any needed operation/read references before
+// unlocking if another reconcile can run while the result is in use.
+func (r *segmentResource) findCompatibleBaseLocked(info *querypb.SegmentLoadInfo, collection CollectionRuntime) (*segmentBase, segments.ReadState) {
 	var base *segmentBase
 	var reuse segments.ReadState
 	// Normal sealed same-ID additive manifests preserve the row domain. External
 	// snapshots may replace it, so they require the same manifest revision to share.
-	m.mu.Lock()
 	for _, candidate := range r.bases {
 		sameManifest := info.GetManifestPath() != "" && packed.SameManifestPath(candidate.snapshot.LoadInfo.GetManifestPath(), info.GetManifestPath())
 		if candidate.segment.TransformStartAfterTimeTick() <= info.GetTransformStartAfterTimetick() && (sameManifest || (!typeutil.IsExternalCollection(collection.Schema()) && candidate.snapshot.LoadInfo.GetNumOfRows() == info.GetNumOfRows())) {
@@ -653,6 +727,36 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 			}
 		}
 	}
+	return base, reuse
+}
+
+func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collection CollectionRuntime, snapshot SegmentLoadInfoSnapshot) (_ *preparedSegmentRead, err error) {
+	totalTimer := segmentLoadTotal.Begin()
+	m := r.manager
+	startedAt := time.Now()
+	timing := segmentLoadTimingSample{}
+	defer func() {
+		timing.total = time.Since(startedAt)
+		timing.result = stage.Outcome(err)
+		timing.failed = timing.result != stage.Success
+		recordSQNSegmentLoadTiming(ctx, timing)
+		totalTimer.EndResult(timing.result)
+	}()
+	info, manifest, err := r.prepareLoadInfo(ctx, b, collection, snapshot)
+	if err != nil {
+		return nil, err
+	}
+	if manifest != nil {
+		defer manifest.Close()
+		ctx = packed.WithLoadManifest(ctx, manifest)
+	}
+	ctx = segments.WithPhysicalLoadTiming(ctx, &timing.physicalDetail)
+	defer func() {
+		timing.reserveResource = timing.physicalDetail.ReserveResource
+		timing.releaseResource = timing.physicalDetail.ReleaseResource
+	}()
+	m.mu.Lock()
+	base, reuse := r.findCompatibleBaseLocked(info, collection)
 	m.mu.Unlock()
 	var read segments.ReadState
 	if base == nil {
@@ -859,6 +963,9 @@ func (m *SegmentResourceManager) Close() {
 		m.mu.Unlock()
 		for _, key := range keys {
 			m.Release(ReleaseSegments{Key: key})
+		}
+		if m.physicalScheduler != nil {
+			m.physicalScheduler.Close()
 		}
 		m.drain.Wait()
 		m.buffer.Close()
