@@ -299,7 +299,7 @@ func (w *roWALAdaptorImpl) ReadRange(ctx context.Context, startID message.Messag
 	}
 	scanner := newScannerAdaptor(name, w.roWALImpls, wal.ReadOption{
 		DeliverPolicy: options.DeliverPolicyStartFrom(startID), IgnorePauseConsumption: true,
-	}, w.scanMetrics.NewScannerMetrics(), nil, scannerConfig{deliverWALControl: true})
+	}, w.scanMetrics.NewScannerMetrics(), nil, scannerConfig{deliverWALControl: true, requireStartID: startID})
 	defer scanner.Close()
 	var result []message.ImmutableMessage
 	for {

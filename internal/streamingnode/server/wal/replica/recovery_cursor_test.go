@@ -135,3 +135,30 @@ func TestWriterProbeRequiresCurrentLink(t *testing.T) {
 	_, _, err = c.WaitWriterBarrier(t.Context(), 10, probe)
 	require.ErrorIs(t, err, io.EOF)
 }
+
+func TestRecoveryCursorWindowRange(t *testing.T) {
+	b := NewBuffer(10)
+	defer b.Close()
+	b.Observe(observed(11, 12, 13, 14, 15), 15)
+	c, floor, err := b.Pin(false)
+	require.NoError(t, err)
+	defer c.Close()
+	require.EqualValues(t, 10, floor)
+
+	sub, err := c.WindowAfter(t.Context(), 12, 14, "")
+	require.NoError(t, err)
+	require.Len(t, sub, 2)
+	require.EqualValues(t, 13, sub[0].TimeTick())
+	require.EqualValues(t, 14, sub[1].TimeTick())
+	// Floor protection remains anchored at c.through (10).
+	full, err := c.Window(t.Context(), 15, "")
+	require.NoError(t, err)
+	require.Len(t, full, 5)
+
+	_, err = c.WindowAfter(t.Context(), 9, 14, "")
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	_, err = c.WindowAfter(t.Context(), 14, 13, "")
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	_, err = c.WindowAfter(t.Context(), 12, 16, "")
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+}

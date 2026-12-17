@@ -1010,3 +1010,70 @@ func TestReplicaSealRetentionDuringCaptureAndRuntimeReuse(t *testing.T) {
 		})
 	}
 }
+
+type blockingRangeReader struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (r *blockingRangeReader) ReadRange(ctx context.Context, _ message.MessageID, _, _ uint64, _ string) ([]message.ImmutableMessage, error) {
+	select {
+	case r.entered <- struct{}{}:
+	default:
+	}
+	select {
+	case <-r.release:
+		return nil, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestReplicaCaptureColdReadDoesNotBlockObserve(t *testing.T) {
+	catalog := sncatalog.NewCataLog(nil)
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(catalog))
+	defer mockey.Mock(mockey.GetMethod(catalog, "ListVChannel")).Return([]*streamingpb.VChannelMeta{restoreSchemaTestMeta()}, nil).Build().UnPatch()
+	defer mockey.Mock(mockey.GetMethod(catalog, "ListSegmentAssignment")).Return([]*streamingpb.SegmentAssignmentMeta{{Vchannel: "v1", SegmentId: 1, CollectionId: 1, PartitionId: 10, CheckpointTimeTick: 30, State: streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_GROWING}}, nil).Build().UnPatch()
+	defer mockey.Mock(walsummary.ReadSnapshot).Return(&walsummary.Snapshot{}, nil).Build().UnPatch()
+
+	reader := &blockingRangeReader{entered: make(chan struct{}, 1), release: make(chan struct{})}
+	b := replica.NewBuffer(30,
+		replica.WithCheckpointID(walimplstest.NewTestMessageID(30)),
+		replica.WithRangeReader(reader),
+		replica.WithL1MaxBytes(0),
+	)
+	defer b.Close()
+	tickMsg := func(tt uint64) message.ImmutableMessage {
+		return message.NewMutableMessageBeforeAppend(nil, map[string]string{}).WithTimeTick(tt).IntoImmutableMessage(walimplstest.NewTestMessageID(int64(tt)))
+	}
+	// Advance through=40 with L1MaxBytes=0 so (30, 40] is evicted and triggers L3 ReadRange.
+	b.Observe([]message.ImmutableMessage{tickMsg(40)}, 40)
+	q := NewReplicaQueries(t.Context(), "p", b, 40)
+	defer q.Close()
+
+	meta := &viewpb.QueryViewMeta{Vchannel: "v1", CollectionId: 1, SchemaVersion: 1, Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{StreamingVersion: 1}}}
+	var captured walview.VChannelWALView
+	done := make(chan error, 1)
+	go func() {
+		done <- q.capture(t.Context(), meta, func(v walview.VChannelWALView) { captured = v })
+	}()
+
+	<-reader.entered
+	// While capture is blocked in cold L3 ReadRange, Observe must proceed immediately without waiting on q.events.
+	b.Observe([]message.ImmutableMessage{tickMsg(50)}, 50)
+	observed := make(chan struct{})
+	go func() {
+		q.Observe(nil, 50)
+		close(observed)
+	}()
+	select {
+	case <-observed:
+	case <-time.After(time.Second):
+		close(reader.release)
+		t.Fatal("Observe blocked while capture was running cold ReadRange")
+	}
+
+	close(reader.release)
+	require.NoError(t, <-done)
+	require.EqualValues(t, 50, captured.BaseGrowingTimeTick)
+}

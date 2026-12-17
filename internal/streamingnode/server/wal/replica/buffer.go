@@ -117,7 +117,7 @@ func (b *Buffer) Observe(batch []message.ImmutableMessage, through uint64) {
 	b.through = through
 	b.notifyLocked()
 	b.truncateLocked()
-	for b.cacheEnabled && b.memoryBytes > b.maxBytes {
+	for b.cacheEnabled && len(b.tail) > 0 && b.memoryBytes > b.maxBytes {
 		b.spillLocked()
 	}
 	b.mu.Unlock()
@@ -295,8 +295,10 @@ func (b *Buffer) Close() {
 	}
 	clear(b.cursors)
 	b.notifyLocked()
+	for _, m := range b.tail {
+		b.memoryBytes -= messageBytes(m)
+	}
 	b.tail = nil
-	b.memoryBytes = 0
 	b.pruneAndUnlock()
 	releasePins(pinned)
 	if b.disk.dir != "" {

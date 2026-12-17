@@ -175,16 +175,9 @@ func (b *Buffer) replay(ctx context.Context, after, through uint64, vchannel str
 	if after < checkpoint || id == nil || b.reader == nil {
 		return nil, merr.WrapErrServiceUnavailable("replica cache gap has no safe WAL checkpoint")
 	}
-	msgs, err := b.reader.ReadRange(ctx, id, after, through, vchannel)
-	if err != nil {
-		return nil, err
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.checkpoint > after {
-		return nil, merr.WrapErrServiceUnavailable("WAL checkpoint advanced during replica replay")
-	}
-	return msgs, nil
+	// ReadRange verifies the physical scan starts at id before accepting any
+	// records, so a checkpoint advancing while ReadRange runs cannot hide a gap.
+	return b.reader.ReadRange(ctx, id, after, through, vchannel)
 }
 
 // Pin holds the buffered tail while a consumer reads its durable baseline.
