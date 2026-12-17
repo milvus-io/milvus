@@ -22,6 +22,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/datacoord/ddl"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -162,6 +163,11 @@ func (s *Server) ObserveShardSplitAck(ctx context.Context, msg message.BasicMess
 			n.State = datapb.ShardSplitTaskState_ShardSplitCompacting
 			n.PrepareTimeTick = tick
 			n.ReplicateTopologyVersion = b.GetReplicateTopologyVersion()
+			_, revision, err := ddl.GetReplicationTopology(ctx)
+			if err != nil {
+				return err
+			}
+			n.LocalReplicationRevision = revision
 			return s.meta.SaveShardSplitTask(ctx, nil, n)
 		}
 		if t.GetTaskId() != h.GetSplitTaskId() || t.GetState() != datapb.ShardSplitTaskState_ShardSplitPreparing || t.GetCollectionDropping() {
