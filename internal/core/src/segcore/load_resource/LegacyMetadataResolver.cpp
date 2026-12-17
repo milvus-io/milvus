@@ -756,29 +756,45 @@ LegacyMetadataResolver::ResolveUnknown() {
 // Compacted manifests may supply only a sampled row width.
 void
 LegacyMetadataResolver::ResolveSamples(const LoadExternalManifestOp& external) {
-    auto add_external_projection = [&](auto* group) {
-        for (const auto& [id, mmap] : retained) {
-            group->add_child_fields(id.get());
-        }
-        diff.ForEachColumnGroup([&](const auto& action) {
-            if (!action.defer_payload) {
-                for (auto id : action.field_ids) {
-                    group->add_child_fields(id.get());
-                }
+    if (external.deferred) {
+        return;
+    }
+    FieldSet selected;
+    for (const auto& [id, mmap] : retained) {
+        selected.insert(id.get());
+    }
+    diff.ForEachColumnGroup([&](const auto& action) {
+        if (!action.defer_payload) {
+            for (auto id : action.field_ids) {
+                selected.insert(id.get());
             }
-        });
+        }
+    });
+    const auto reads = [&](int64_t id) { return selected.contains(id); };
+    const auto add_external_projection = [&](Descriptor* group) {
+        for (auto id : selected) {
+            group->add_child_fields(id);
+        }
     };
     const auto first_sample = plan.projections.size();
     bool has_size = false;
     bool whole_segment = false;
     std::vector<std::pair<ResolvedProjection*, uint64_t>> missing;
     for (const auto& source : supplied) {
+        const auto& ids = source.child_fields();
+        const bool anonymous =
+            ids.empty() && !fields->has_field(FieldId(source.fieldid()));
+        // Opening any selected child reads the physical group once.
+        const bool required = ids.empty()
+                                  ? anonymous || reads(source.fieldid())
+                                  : std::any_of(ids.begin(), ids.end(), reads);
+        if (!required) {
+            continue;
+        }
         auto& sample = plan.projections.emplace_back();
         auto* group = &sample.group;
         group->set_fieldid(source.fieldid());
-        *group->mutable_child_fields() = source.child_fields();
-        const bool anonymous = source.child_fields().empty() &&
-                               !fields->has_field(FieldId(source.fieldid()));
+        *group->mutable_child_fields() = ids;
         if (anonymous) {
             add_external_projection(group);
         }
@@ -796,16 +812,12 @@ LegacyMetadataResolver::ResolveSamples(const LoadExternalManifestOp& external) {
                                  sample.bytes ? unsized_rows : projection_rows);
         }
     }
-    if (external.deferred || whole_segment || (has_size && missing.empty())) {
+    if (whole_segment || (has_size && missing.empty())) {
         return;
     }
     if (has_size) {
         // Only named projections can be supplemented without adding a
         // second whole-segment estimate. Exclude fields left cold by the plan.
-        Descriptor eager;
-        add_external_projection(&eager);
-        const FieldSet selected(eager.child_fields().begin(),
-                                eager.child_fields().end());
         for (const auto& [sample, rows] : missing) {
             const auto width =
                 ProjectionWidth(sample->group, *fields, &selected);

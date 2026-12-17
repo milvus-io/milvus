@@ -3074,6 +3074,13 @@ TEST_F(SegmentResourceEstimatorTest, ExternalPartialSizesKeepKnownBytes) {
     EXPECT_EQ(bytes(), 180);
     diff.column_groups_to_load.back().defer_payload = true;
     EXPECT_EQ(bytes(), 100);
+    missing->add_binlogs()->set_memory_size(4096);
+    EXPECT_EQ(bytes(), 100);
+    missing->add_child_fields(pk.get());
+    missing->add_child_fields(value.get());
+    EXPECT_EQ(bytes(), 4196);
+    missing->clear_child_fields();
+    missing->clear_binlogs();
     diff.column_groups_to_load.back().defer_payload = false;
     missing->set_fieldid(9999);
     EXPECT_EQ(bytes(), 100);
