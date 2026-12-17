@@ -75,7 +75,7 @@ func AddStream[S WakeableStream](b *Builder, n Node[S]) Ref[S] {
 func register[T any](b *Builder, n Node[T], mode OutputMode) Ref[T] {
 	slot := b.add(n.Spec(), mode, reflect.TypeFor[T](), func(ctx context.Context, ec *ExecContext, in Inputs) (Result[any], error) {
 		r, err := n.Run(ctx, ec, in)
-		return Result[any]{Action: r.Action, Output: r.Output, JumpTo: r.JumpTo, Cost: r.Cost, SubTrace: r.SubTrace}, err
+		return Result[any]{Action: r.Action, Output: r.Output, JumpTo: r.JumpTo, Cost: r.Cost, Profile: r.Profile, SubTrace: r.SubTrace}, err
 	})
 	return Ref[T]{graphID: b.id, slot: slot, nodeID: b.nodes[slot].spec.ID}
 }

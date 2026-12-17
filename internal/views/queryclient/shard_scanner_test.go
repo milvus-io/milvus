@@ -1126,22 +1126,22 @@ func TestShardScannerRequeryUsesRetainedViewWithoutReplanning(t *testing.T) {
 		}).Build()
 		// Requery chooses its output fields now; the retained plan carries no
 		// field allowlist and does not require another Phase 1 request.
-		request := &queryScanRequest{Req: &internalpb.RetrieveRequest{SchemaVersion: 1, OutputFieldsId: []int64{101, 102}}, Plans: []frame.ShardPlan{plan}}
-		result, err := client.scanQuery(t.Context(), request)
+		request := frame.RetainedScanRequest{Binding: &frame.ReadBinding{}, Purpose: frame.QueryRetained, Req: &internalpb.RetrieveRequest{SchemaVersion: 1, OutputFieldsId: []int64{101, 102}}, Plans: []frame.ShardPlan{plan}}
+		result, err := client.ScanRetained(t.Context(), request)
 		require.NoError(t, err)
 		require.Len(t, result.Plans, 1)
 		require.Equal(t, 1, calls)
 		failure = viewerror.NewViewInvalidated("original view retired")
-		_, err = client.scanQuery(t.Context(), request)
+		_, err = client.ScanRetained(t.Context(), request)
 		require.ErrorIs(t, err, merr.ErrQueryViewNotReady)
 		require.Equal(t, 2, calls, "do not retry into another snapshot")
 		failure = merr.WrapErrFieldNotFound(102, "not available during requery")
-		_, err = client.scanQuery(t.Context(), request)
+		_, err = client.ScanRetained(t.Context(), request)
 		require.ErrorIs(t, err, failure)
 		require.Equal(t, 3, calls, "field errors abort requery without replanning")
 		failure = nil
 		request.Req.CollectQueryReadUsage = true
-		result, err = client.scanQuery(t.Context(), request)
+		result, err = client.ScanRetained(t.Context(), request)
 		require.ErrorContains(t, err, "did not report read usage")
 		require.Nil(t, result)
 		require.Equal(t, 4, calls, "an unmetered empty response must not trigger replanning")
@@ -1165,11 +1165,16 @@ func TestPercentileRetainedPlanUsesEffectiveRequest(t *testing.T) {
 			return nil, viewerror.NewViewInvalidated("retired")
 		}).Build()
 		client := &shardScanner{shardClient: &shardViewQueryClient{queryServiceClient: &fakeViewQueryServiceClient{}}}
-		result, err := client.scanQuery(t.Context(), &queryScanRequest{Plans: []frame.ShardPlan{plan}, Req: &internalpb.RetrieveRequest{Aggregates: scans}, PercentileCandidates: true})
+		result, err := client.ScanRetained(t.Context(), frame.RetainedScanRequest{
+			Binding: &frame.ReadBinding{}, Purpose: frame.QueryPercentile, Plans: []frame.ShardPlan{plan},
+			Req: &internalpb.RetrieveRequest{Aggregates: scans, CollectQueryReadUsage: true}, PercentileCandidates: true,
+		})
 		require.Nil(t, result)
 		require.ErrorIs(t, err, merr.ErrQueryViewNotReady)
 		require.NotNil(t, seen)
 		request := seen.GetLegacyReq()
+		require.True(t, request.GetCollectQueryReadUsage())
+		require.False(t, original.GetCollectQueryReadUsage())
 		require.Equal(t, original.PartitionIDs, request.PartitionIDs)
 		require.Equal(t, original.SchemaVersion, request.SchemaVersion)
 		require.Equal(t, original.EntityTtlPhysicalTime, request.EntityTtlPhysicalTime)
@@ -1195,12 +1200,14 @@ func TestPercentileRetainedPlanValidationBeforeDispatch(t *testing.T) {
 		reason  string
 	}{
 		{"missing", nil, "missing planned percentile request"},
+		{"missing query", &internalpb.RetrieveRequest{}, "missing query in retained percentile plan"},
 		{"corrupt", &internalpb.RetrieveRequest{SerializedExprPlan: []byte{0xff}}, "decode retained percentile plan"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			service := &scanServiceClient{}
 			client := &shardScanner{shardClient: &shardViewQueryClient{queryServiceClient: service}}
-			result, err := client.scanQuery(t.Context(), &queryScanRequest{
+			result, err := client.ScanRetained(t.Context(), frame.RetainedScanRequest{
+				Binding: &frame.ReadBinding{}, Purpose: frame.QueryPercentile,
 				Req:                  &internalpb.RetrieveRequest{},
 				Plans:                []frame.ShardPlan{valid, {WorkNodes: work, PlannedRetrieve: tc.request}},
 				PercentileCandidates: true,
@@ -1228,9 +1235,9 @@ func TestPercentileRetainedPlanWithNoWorkersReturnsEmptyCandidateState(t *testin
 	service := &scanServiceClient{}
 	client := &shardScanner{shardClient: &shardViewQueryClient{queryServiceClient: service}}
 
-	result, err := client.scanQuery(t.Context(), &queryScanRequest{
+	result, err := client.ScanRetained(t.Context(), frame.RetainedScanRequest{
+		Binding: &frame.ReadBinding{ReadSchema: schema}, Purpose: frame.QueryPercentile,
 		Req:                  &internalpb.RetrieveRequest{Aggregates: scans},
-		Schema:               schema,
 		Plans:                []frame.ShardPlan{plan},
 		PercentileCandidates: true,
 	})

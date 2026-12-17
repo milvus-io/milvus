@@ -161,7 +161,7 @@ type searchFixture struct {
 	request                          *milvuspb.SearchRequest
 	subScores                        []*schemapb.FunctionScore
 	traceEnabled                     bool
-	scanner                          frame.SearchScanner
+	scanner                          *fakeShardScanner
 	resultBuf                        *typeutil.ConcurrentSet[*internalpb.SearchResults]
 	result, reducedResult            *milvuspb.SearchResults
 	reducedSubResults                []*milvuspb.SearchResults

@@ -53,7 +53,6 @@ type boundRead struct {
 	*frame.ReadBinding
 	collection    *CollectionMetadata
 	subPartitions [][]int64
-	classify      frame.LoadErrorClassifier
 }
 
 func (c *viewQueryClient) lookupCollection(ctx context.Context, req *ReadRequest) (*CollectionMetadata, error) {
@@ -83,7 +82,7 @@ func (c *viewQueryClient) resolveReadBinding(ctx context.Context, req readSpec, 
 		}
 		b := *r.Binding
 		b.RetainedPlans, b.BarrierMVCC, b.MVCC = r.Plans, 0, nil
-		return &boundRead{ReadBinding: &b, classify: c.classifyLoadError(&b)}, nil
+		return &boundRead{ReadBinding: &b}, nil
 	}
 
 	var err error
@@ -127,7 +126,6 @@ func (c *viewQueryClient) resolveReadBinding(ctx context.Context, req readSpec, 
 	if err := c.bindTime(ctx, read, req.kind, t); err != nil {
 		return nil, err
 	}
-	read.classify = c.classifyLoadError(b)
 	return read, nil
 }
 

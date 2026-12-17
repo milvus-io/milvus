@@ -28,12 +28,21 @@ const (
 	Failed         NodeStatus = "Failed"
 )
 
+// NodeProfile contains optional, node-reported counters. A nil profile means
+// the node did not measure its work. The executor never inspects row data.
+type NodeProfile struct {
+	InputRows   int64
+	OutputRows  int64
+	OutputBytes int64
+}
+
 type NodeTraceEvent struct {
 	NodeID   NodeID
 	Kind     NodeKind
 	Status   NodeStatus
 	JumpTo   []NodeID
 	Cost     any
+	Profile  *NodeProfile
 	Err      error
 	SubTrace *ExecutionTrace
 }

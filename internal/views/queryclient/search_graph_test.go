@@ -33,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/queryclient/dag"
 	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
 	"github.com/milvus-io/milvus/internal/views/queryclient/nodes"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -175,24 +176,26 @@ func TestSearchDAGRetainedReadAndHighlight(t *testing.T) {
 	delta := segcore.StorageCost{ScannedRemoteBytes: 3, ScannedTotalBytes: 9}
 	var (
 		sameMeter, sameSchema, retainedEmpty, hasSpan bool
-		names, texts                                  []string
+		texts                                         []string
+		outputIDs                                     []int64
 		version                                       int32
 		status                                        *commonpb.Status
 	)
 
-	query := mockTestTo(t, (*viewQueryClient).Query, func(_ *viewQueryClient, ctx context.Context, req *QueryRequest) (*frame.QueryResponse, error) {
+	query := mockTestTo(t, (*shardScanner).ScanRetained, func(_ *shardScanner, ctx context.Context, req frame.RetainedScanRequest) (*frame.QueryBatch, error) {
 		sameMeter = querymeter.SearchUsageFromContext(ctx) == meter
-		sameSchema = req.Time.Retained.Binding.ReadSchema == schema.CollectionSchema && req.Time.Retained.Binding.CollectionID == 55
-		retainedEmpty = req.Time.hasRetainedPlans() && len(req.Time.Retained.Plans) == 0
+		sameSchema = req.Binding.ReadSchema == schema.CollectionSchema && req.Binding.CollectionID == 55
+		retainedEmpty = req.Plans != nil && len(req.Plans) == 0
 		hasSpan = trace.SpanContextFromContext(ctx).TraceID() == parent.TraceID()
-		names = slices.Clone(req.OutputFields)
+		outputIDs = slices.Clone(req.Req.OutputFieldsId)
 		if err := merr.Error(status); err != nil {
 			return nil, err
 		}
-		r := &frame.QueryResponse{Result: &milvuspb.QueryResults{FieldsData: []*schemapb.FieldData{
+		row := &internalpb.RetrieveResults{Ids: testSearchResultIDs(7), FieldsData: []*schemapb.FieldData{
 			testutils.GenerateScalarFieldDataWithValue(schemapb.DataType_Int64, "id", 100, []int64{7}),
 			testutils.GenerateScalarFieldDataWithValue(schemapb.DataType_VarChar, "body", 101, []string{"abcd"}),
-		}}}
+		}}
+		r := frame.NewQueryBatch([]*internalpb.RetrieveResults{row}, req.Binding, req.Plans, req.Purpose)
 		r.ScanCost = delta
 		return r, nil
 	})
@@ -217,7 +220,7 @@ func TestSearchDAGRetainedReadAndHighlight(t *testing.T) {
 		require.True(t, sameSchema)
 		require.True(t, retainedEmpty)
 		require.True(t, hasSpan)
-		require.Equal(t, []string{"body"}, names)
+		require.ElementsMatch(t, []int64{100, 101, common.TimeStampField}, outputIDs)
 		require.EqualValues(t, 17, version)
 		require.Equal(t, []string{"abc", "abcd"}, texts)
 		require.Equal(t, []string{"abc"}, template.Texts)

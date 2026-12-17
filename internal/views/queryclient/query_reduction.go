@@ -43,7 +43,7 @@ func AddQueryReduction(
 	aggregates []*planpb.Aggregate,
 	outputMap *agg.AggregationFieldMap,
 	outputFieldIDs []int64,
-	rescanPercentile nodes.PercentileRescan,
+	scanner frame.RetainedScanner,
 	postProcessPlan *chain.QueryPostProcessPlan,
 ) (dag.Ref[*frame.QueryFrame], string, error) {
 	var output dag.Ref[*frame.QueryFrame]
@@ -65,7 +65,7 @@ func AddQueryReduction(
 	if agg.HasPercentile(aggregates) {
 		// The percentile reducer pages groups together with their rescan state.
 		name = "proxy-query-percentile"
-		output = dag.Add(b, nodes.QueryPercentileAggNode(queryutil.OpReduceByGroups, input, group, order, limit, offset, rescanPercentile))
+		output = dag.Add(b, nodes.QueryPercentileAggNode(queryutil.OpReduceByGroups, input, group, order, limit, offset, scanner))
 	} else {
 		switch {
 		case grouped:

@@ -142,7 +142,7 @@ func TestClassifyLoadError(t *testing.T) {
 				return tc.info, tc.rpcErr
 			})
 			c := testViewClient(t, ViewQueryClientConfig{LoadInfoClient: checks.client})
-			got := c.classifyLoadError(binding)(t.Context(), tc.err)
+			got := c.scanner.classifyLoadError(t.Context(), binding, tc.err)
 			require.ErrorIs(t, got, tc.want)
 			require.Equal(t, 1, calls)
 			if tc.want == transient {
@@ -153,7 +153,7 @@ func TestClassifyLoadError(t *testing.T) {
 
 	c := testViewClient(t, ViewQueryClientConfig{LoadInfoClient: &loadCheckTestClient{}})
 	for _, err := range []error{merr.ErrCollectionNotLoaded, merr.ErrPartitionNotLoaded, merr.ErrCollectionNotFound, merr.ErrQueryPlan, context.Canceled, context.DeadlineExceeded} {
-		got := c.classifyLoadError(binding)(t.Context(), err)
+		got := c.scanner.classifyLoadError(t.Context(), binding, err)
 		require.True(t, errors.Is(got, err))
 		require.Equal(t, merr.Status(err).GetCode(), merr.Status(got).GetCode())
 	}

@@ -19,19 +19,15 @@ package queryclient
 import (
 	"context"
 
-	"google.golang.org/protobuf/proto"
-
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/agg"
-	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/util/reduce/orderby"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/internal/views/queryclient/dag"
 	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
 	"github.com/milvus-io/milvus/internal/views/queryclient/nodes"
 	"github.com/milvus-io/milvus/pkg/v3/common"
-	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -91,7 +87,7 @@ func (c *viewQueryClient) Query(ctx context.Context, req *QueryRequest) (*frame.
 func (q *queryCompiler) build(b *boundRead, plan frame.CompiledQueryPlan, accept func(*frame.QueryResponse)) (dag.Attempt, error) {
 	req, r := q.req, plan.Request
 	scan := nodes.BatchQueryScanNode{
-		ID: "query_scan", Plan: plan, Scanner: q.client.scanner, Classify: b.classify,
+		ID: "query_scan", Plan: plan, Scanner: q.client.scanner,
 	}
 	var selected dag.Node[*frame.QueryBatch] = scan
 	if !r.CollectQueryReadUsage && b.RetainedPlans == nil && !agg.HasPercentile(r.Aggregates) &&
@@ -140,7 +136,7 @@ func (q *queryCompiler) build(b *boundRead, plan frame.CompiledQueryPlan, accept
 		wire.OutputFieldIDs = append(wire.OutputFieldIDs, common.CalcDistanceFieldID)
 	}
 	reduced, _, err := AddQueryReduction(&builder, batch, b.ReadSchema, req.Limit, req.Offset, q.reduceType, order,
-		r.GroupByFieldIds, r.Aggregates, q.OutputMap, wire.OutputFieldIDs, q.percentileRescan, q.PostProcess)
+		r.GroupByFieldIds, r.Aggregates, q.OutputMap, wire.OutputFieldIDs, q.client.scanner, q.PostProcess)
 	if err != nil {
 		return dag.Attempt{}, err
 	}
@@ -162,41 +158,4 @@ func deleteResponse(batch *frame.QueryBatch) *frame.QueryResponse {
 		ids = append(ids, shard.GetIds())
 	}
 	return &frame.QueryResponse{QueryMeta: batch.QueryMeta, ShardIDs: ids, Result: &milvuspb.QueryResults{Status: merr.Success()}}
-}
-
-func (q *queryCompiler) percentileRescan(meta *frame.QueryMeta) agg.PercentileRescan {
-	if meta.ReadUsage != nil {
-		meta.ReadUsage = proto.Clone(meta.ReadUsage).(*internalpb.QueryReadUsage)
-	}
-	return func(ctx context.Context, scans []*planpb.Aggregate) (*agg.FinalAggregationResult, error) {
-		groups := q.plan.GetQuery().GetGroupByFieldIds()
-		req := &internalpb.RetrieveRequest{GroupByFieldIds: groups, Aggregates: scans, CollectQueryReadUsage: meta.ReadUsage != nil}
-		// A non-nil empty slice is a successful empty selection. Never sample
-		// current views when resolving the candidates of an earlier selection.
-		if meta.Plans == nil {
-			return nil, merr.WrapErrServiceInternalMsg("missing retained percentile plans")
-		}
-		result, err := q.client.scanner.scanQuery(ctx, &queryScanRequest{
-			Req: req, Schema: meta.Binding.ReadSchema, Plans: meta.Plans, PercentileCandidates: true,
-		})
-		if err != nil {
-			return nil, q.client.classifyLoadError(meta.Binding)(ctx, err)
-		}
-		for _, res := range result.Results {
-			if meta.ReadUsage != nil {
-				if err := querymeter.AddReadUsage(meta.ReadUsage, res.GetCostAggregation().GetQueryReadUsage()); err != nil {
-					return nil, err
-				}
-			}
-			meta.ScanCost.ScannedRemoteBytes += res.GetScannedRemoteBytes()
-			meta.ScanCost.ScannedTotalBytes += res.GetScannedTotalBytes()
-			meta.RelatedDataSize += res.GetCostAggregation().GetTotalRelatedDataSize()
-		}
-		reducer := agg.NewGroupAggReducer(groups, scans, -1, meta.Binding.ReadSchema)
-		parts, err := reducer.DecodeInternalResults(result.Results)
-		if err != nil {
-			return nil, err
-		}
-		return reducer.ReduceForFinal(ctx, parts)
-	}
 }

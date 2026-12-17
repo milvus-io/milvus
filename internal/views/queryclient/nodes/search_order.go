@@ -580,10 +580,8 @@ func isSameGroupByValue(field *schemapb.FieldData, i, j int) bool {
 // Returns -1 if value[i] < value[j], 0 if equal, 1 if value[i] > value[j].
 // Returns an error if indices are out of bounds (indicates a bug in the pipeline).
 //
-// Note on Float/Double NaN handling: This function does not explicitly handle NaN values
-// because Milvus rejects NaN and Infinity at insert time via proxy validation
-// (see internal/proxy/fieldvalidator WithNANCheck -> Validate -> typeutil.VerifyFloat).
-// Therefore, NaN values cannot exist in stored data and will never reach this comparison.
+// Float and double comparisons rely on insert validation rejecting NaN and
+// infinity through typeutil.VerifyFloats32 and typeutil.VerifyFloats64.
 func compareFieldDataAt(field *schemapb.FieldData, i, j int, nullsFirst bool) (int, error) {
 	if cmp, handled := compareNulls(typeutil.GetFieldDataValidData(field), i, j, nullsFirst); handled {
 		return cmp, nil

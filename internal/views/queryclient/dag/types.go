@@ -81,7 +81,14 @@ type Result[T any] struct {
 	Output   T
 	JumpTo   []NodeID
 	Cost     any
+	Profile  *NodeProfile
 	SubTrace *ExecutionTrace
+}
+
+// WithProfile attaches an immutable snapshot without changing routing or cost.
+func (r Result[T]) WithProfile(profile NodeProfile) Result[T] {
+	r.Profile = &profile
+	return r
 }
 
 func Continue[T any](out T, cost ...any) Result[T] {

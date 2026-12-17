@@ -229,7 +229,7 @@ func (t *searchCompiler) graph(b *boundRead, cache *frame.PackedPlaceholder) (*d
 		Reduce: p.reduce, OnScanned: req.Observer.OnScanned, ReduceStreamChunkBytes: cfg.ProxyCfg.ReduceStreamChunkBytes.GetAsInt(),
 		MaxOutputSize: cmp.Or(req.Wire.MaxOutputSize, cfg.QuotaConfig.MaxOutputSize.GetAsInt64()),
 	}
-	scan := nodes.BatchSearchScanNode{ID: "scan", Plan: plan, Placeholder: packed, Scanner: t.client.scanner, Classify: b.classify}
+	scan := nodes.BatchSearchScanNode{ID: "scan", Plan: plan, Placeholder: packed, Scanner: t.client.scanner}
 	var reduced dag.Ref[*frame.SearchFrame]
 	if !req.CollectReadUsage && cfg.ProxyCfg.EnableReduceStream.GetAsBool() {
 		reduced = addSearchNode(g, nodes.StreamSearchNode(scan))

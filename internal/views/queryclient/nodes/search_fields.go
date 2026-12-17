@@ -23,10 +23,14 @@ import (
 
 	"github.com/samber/lo"
 	"go.opentelemetry.io/otel"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/util/queryutil"
+	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/views/queryclient/dag"
 	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -35,7 +39,7 @@ import (
 // RetainedRequeryNode has no dependency on the initial scan cost. The
 // executor merges the returned delta exactly once, even with two consumers.
 func RetainedRequeryNode(id dag.NodeID, input dag.Ref[*frame.SearchFrame], fields []string, run frame.RequeryFunc) dag.Node[*frame.FieldBatch] {
-	return dag.NewFuncNode(dag.NodeSpec{ID: id, Kind: frame.KindRequery}.WithDeps(input), func(ctx context.Context, _ *dag.ExecContext, in dag.Inputs) (dag.Result[*frame.FieldBatch], error) {
+	return dag.NewFuncNode(dag.NodeSpec{ID: id, Kind: frame.KindRequery}.WithDeps(input), func(ctx context.Context, ec *dag.ExecContext, in dag.Inputs) (dag.Result[*frame.FieldBatch], error) {
 		f, err := dag.MustRead(in, input)
 		if err != nil {
 			return dag.Result[*frame.FieldBatch]{}, err
@@ -46,15 +50,42 @@ func RetainedRequeryNode(id dag.NodeID, input dag.Ref[*frame.SearchFrame], field
 		} else {
 			ids = mergeIDs(f.Results)
 		}
-		if typeutil.GetSizeOfIDs(ids) == 0 {
+		requested := typeutil.GetSizeOfIDs(ids)
+		if requested == 0 {
 			return dag.Skip(&frame.FieldBatch{Source: frame.FieldsFromRetainedRead, Fields: []*schemapb.FieldData{}}), nil
 		}
 		out, cost, err := run(ctx, f.ExecutionMeta, ids, fields)
 		if err != nil {
 			return dag.Result[*frame.FieldBatch]{}, err
 		}
-		return dag.Continue(out, cost), nil
+		result := dag.Continue(out, cost)
+		if ec != nil && (ec.TraceEnabled || ec.Observer != nil) {
+			// Profile the requested PKs and encoded columns. Billing stays
+			// with the worker's unrounded read usage.
+			profile := dag.NodeProfile{
+				InputRows:  int64(requested),
+				OutputRows: int64(queryutil.GetRowCount(&internalpb.RetrieveResults{FieldsData: out.Fields})),
+			}
+			for _, field := range out.Fields {
+				profile.OutputBytes += int64(proto.Size(field))
+			}
+			result = result.WithProfile(profile)
+		}
+		return result, nil
 	})
+}
+
+// ReduceRetainedRequery uses the plain Query operators without a child DAG.
+// Raw finalization keeps struct children and timestamps for Search projection.
+func ReduceRetainedRequery(ctx context.Context, batch *frame.QueryBatch, wire frame.QueryWireSpec) (*frame.QueryResponse, error) {
+	schema := batch.Binding.ReadSchema
+	merge := MergeSpec{Mode: frame.QueryPlain, Schema: schema, ReduceType: reduce.IReduceNoOrder, Limit: typeutil.Unlimited}.merger()
+	merged, err := merge(ctx, batch)
+	if err != nil {
+		return nil, merr.Wrapf(err, "node [%s] operator failed", queryutil.OpReduceByPK)
+	}
+	wire.Requery = true
+	return (QueryWireFinalizeNode{Wire: wire}).Finalize(ctx, complementQueryFields(merged, schema))
 }
 
 func mergeIDs(results []*schemapb.SearchResultData) *schemapb.IDs {

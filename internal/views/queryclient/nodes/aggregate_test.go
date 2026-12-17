@@ -18,6 +18,7 @@ package nodes
 
 import (
 	"context"
+	"math"
 	"testing"
 
 	"github.com/bytedance/mockey"
@@ -31,7 +32,6 @@ import (
 	"github.com/milvus-io/milvus/internal/views/queryclient/dag"
 	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -124,24 +124,23 @@ func TestPercentilePageAndRetainedCandidates(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0
-			rescan := func(ctx context.Context, scans []*planpb.Aggregate) (*agg.FinalAggregationResult, error) {
+			defer mockey.Mock((*scanSource).ScanRetained).To(func(_ context.Context, req frame.RetainedScanRequest) (*frame.QueryBatch, error) {
+				assert.Equal(t, frame.QueryPercentile, req.Purpose)
+				assert.True(t, req.PercentileCandidates)
+				assert.Same(t, batch.Plans[0].PlannedRetrieve, req.Plans[0].PlannedRetrieve)
+				scans := req.Req.GetAggregates()
 				calls++
 				assert.Len(t, scans, 1)
 				assert.Len(t, scans[0].GetPercentile().GetTargets(), 1)
 				if tc.fail {
 					return nil, merr.WrapErrServiceUnavailableMsg("retired view")
 				}
-				r := agg.NewGroupAggReducer(spec.GroupByFieldIDs, scans, -1, spec.Schema)
 				candidates := percentileShard([]int64{2}, []int64{2, 0, 1, 1, 4, 1, 1, 0})
-				parts, err := r.DecodeInternalResults([]*internalpb.RetrieveResults{candidates})
-				if err != nil {
-					return nil, err
-				}
-				return r.ReduceForFinal(ctx, parts)
-			}
+				return frame.NewQueryBatch([]*internalpb.RetrieveResults{candidates}, req.Binding, req.Plans, req.Purpose), nil
+			}).Build().UnPatch()
 			var b dag.Builder
 			in := dag.AddInput[*frame.QueryBatch](&b, "batch")
-			out := dag.Add(&b, QueryPercentileAggNode("percentile", in, spec, tc.order, tc.limit, tc.offset, func(*frame.QueryMeta) agg.PercentileRescan { return rescan }))
+			out := dag.Add(&b, QueryPercentileAggNode("percentile", in, spec, tc.order, tc.limit, tc.offset, &scanSource{}))
 			f, err := run(t, &b, in.Bind(batch), out)
 			require.Equal(t, tc.calls, calls)
 			if tc.fail {
@@ -205,4 +204,28 @@ func TestRawRemapRejectsInvalidCount(t *testing.T) {
 	_, err := run(t, &b, in.Bind(raw), out)
 	require.ErrorIs(t, err, merr.ErrParameterInvalid)
 	require.ErrorContains(t, err, "count field must be Int64")
+}
+
+func TestPercentileRescanErrorsLeaveFirstRoundUntouched(t *testing.T) {
+	spec := groupSpec(t, true)
+	first := &internalpb.QueryReadUsage{DataBytes: 20, ValidityBits: map[int64]uint64{101: 3}}
+	for _, tc := range []struct {
+		name  string
+		usage *internalpb.QueryReadUsage
+		want  string
+	}{
+		{"missing usage", nil, "did not report read usage"},
+		{"overflow", &internalpb.QueryReadUsage{DataBytes: 1, ValidityBits: map[int64]uint64{101: math.MaxUint64}}, "validity"},
+		{"bad partial", &internalpb.QueryReadUsage{DataBytes: 1}, "nil aggregate response"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := proto.CloneOf(first)
+			meta := frame.QueryMeta{ReadUsage: first}
+			batch := &frame.QueryBatch{QueryMeta: frame.QueryMeta{ReadUsage: tc.usage}, Results: []*internalpb.RetrieveResults{nil}}
+			defer mockey.Mock((*scanSource).ScanRetained).Return(batch, nil).Build().UnPatch()
+			_, err := percentileRescan(&scanSource{}, spec, &meta)(t.Context(), spec.Aggregates)
+			require.ErrorContains(t, err, tc.want)
+			require.True(t, proto.Equal(first, before))
+		})
+	}
 }

@@ -2672,6 +2672,7 @@ func TestSearch_FunctionChainRerankMeta(t *testing.T) {
 				})
 			}
 			task := newTask(request)
+			task.Nq, task.queryInfos = task.request.GetNq(), nil
 			require.NoError(t, task.initSearchRequest(ctx))
 			require.Nil(t, task.rerankMeta)
 			plan := &planpb.PlanNode{}

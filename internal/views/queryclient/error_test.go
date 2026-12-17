@@ -12,6 +12,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	streamingstatus "github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -151,11 +152,11 @@ func TestPublicQueryEntrypointsNormalizeEarlyErrors(t *testing.T) {
 		scanner := client.(*viewQueryClient).scanner
 		calls := []func() error{
 			func() error {
-				_, err := scanner.scanSearch(t.Context(), &searchScanRequest{Req: &internalpb.SearchRequest{}})
+				_, _, err := scanner.SearchBatch(t.Context(), frame.CompiledSearchPlan{Request: &internalpb.SearchRequest{}, Binding: &frame.ReadBinding{}})
 				return err
 			},
 			func() error {
-				_, err := scanner.scanQuery(t.Context(), &queryScanRequest{Req: &internalpb.RetrieveRequest{}})
+				_, _, err := scanner.QueryBatch(t.Context(), frame.CompiledQueryPlan{Request: &internalpb.RetrieveRequest{}, Binding: &frame.ReadBinding{}})
 				return err
 			},
 			func() error { _, err := scanner.statistics(t.Context(), 1, &viewpb.StatisticsRequest{}, 0); return err },

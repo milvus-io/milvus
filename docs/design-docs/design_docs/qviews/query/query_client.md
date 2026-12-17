@@ -399,17 +399,19 @@ plain and hybrid sub-results, scan costs and recall flags. Retrieve reduction
 uses `segments.RunDelegatorQueryPipeline` with the immutable read schema when
 multiple worker results or aggregation require a merge.
 
-`RetainedRequeryNode` calls the same client's `Query` with `QueryRead`, raw
-wire output, an unlimited PK filter and the winning `frame.ExecutionMeta`.
-The scanner executes `QueryOnView` on the original workers with the selected
-View, segment selections, schema and MVCC. It skips metadata lookup, channel
-resolution and Phase 1. A non-nil empty plan slice returns an empty selection.
-A failed refill aborts the parent attempt. A retry must include the primary
-search to keep the snapshots consistent.
+`RetainedRequeryNode` skips empty PKs. For a refill the client builds an
+unlimited PK plan with the Query projection and calls `ScanRuntime.ScanRetained`
+with the winning binding and plans. The scanner executes `QueryOnView` on
+the original workers with the selected View, WAL replica, segment selections,
+schema and MVCC. It skips metadata lookup, channel resolution and Phase 1.
+A nil plan slice is invalid here. A non-nil empty slice performs zero RPCs.
+The client reuses PK merge, field completion and raw wire finalization without
+a child DAG. A failed refill aborts the parent attempt. A retry must include
+the primary search to keep the snapshots consistent.
 
 Search-by-PK and expression-based `calc_distance` lookups use internal `Query`
-calls with the parent binding. Percentile rescans use the scanner directly
-with retained plans and the original planned retrieve payload. These reads
+calls with the parent binding. Percentile rescans call `ScanRetained` with
+candidate targets and the original planned retrieve payload. These reads
 share their parent's admission. `StorageCost` accounts for net physical work.
 Request-scoped `SearchUsage` tracks secondary reads and ANN attempts, while
 `QueryReadUsage` merges data bytes and validity bits across percentile rounds

@@ -62,58 +62,30 @@ type fakeShardScanner struct {
 	query             func(int) (*queryScanResult, error)
 }
 
-func (c *fakeShardScanner) scanSearch(request *searchScanRequest) (*searchScanResult, error) {
+func (c *fakeShardScanner) scanSearch(_ context.Context, request *searchScanRequest) (*searchScanResult, error) {
 	c.searchCalled++
-	c.lastSearchRequest = request
+	snapshot := *request
+	c.lastSearchRequest = &snapshot
 	if c.search != nil {
 		return c.search(c.searchCalled)
 	}
 	return c.searchResult, c.err
 }
 
-func (c *fakeShardScanner) SearchBatch(_ context.Context, plan frame.CompiledSearchPlan) ([]*internalpb.SearchResults, []frame.ShardPlan, error) {
-	result, err := c.scanSearch(newSearchScanRequest(plan, false, nil))
-	if err != nil {
-		return nil, nil, err
-	}
-	return result.Results, result.GetPlans(), nil
-}
-
-func (c *fakeShardScanner) SearchStream(_ context.Context, plan frame.CompiledSearchPlan, retries []error) (*frame.SearchStreamBundle, error) {
-	result, err := c.scanSearch(newSearchScanRequest(plan, true, retries))
-	if err != nil {
-		return nil, err
-	}
-	return result.streamBundle(), nil
-}
-
-func (c *fakeShardScanner) scanQuery(request *queryScanRequest) (*queryScanResult, error) {
+func (c *fakeShardScanner) scanQuery(_ context.Context, request *queryScanRequest) (*queryScanResult, error) {
 	c.queryCalled++
-	c.lastQueryRequest = request
+	snapshot := *request
+	c.lastQueryRequest = &snapshot
 	if c.query != nil {
 		return c.query(c.queryCalled)
 	}
 	return c.queryResult, c.err
 }
 
-func (c *fakeShardScanner) QueryBatch(_ context.Context, plan frame.CompiledQueryPlan) ([]*internalpb.RetrieveResults, []frame.ShardPlan, error) {
-	result, err := c.scanQuery(newQueryScanRequest(plan, false, nil))
-	if err != nil {
-		return nil, nil, err
-	}
-	return result.Results, result.GetPlans(), nil
-}
-
-func (c *fakeShardScanner) QueryStream(_ context.Context, plan frame.CompiledQueryPlan, retries []error) (*frame.QueryStreamHandle, error) {
-	result, err := c.scanQuery(newQueryScanRequest(plan, true, retries))
-	if err != nil {
-		return nil, err
-	}
-	return result.streamHandle(plan), nil
-}
-
-func (c *fakeShardScanner) MaxRetries() int {
-	return max(1, c.maxRetries)
+// Inject raw transport responses below the real runtime so fixtures exercise
+// the same retries, closing, plan recovery and error mapping as production.
+func (c *fakeShardScanner) runtime(loadInfo LoadInfoClient) *shardScanner {
+	return newShardScanner(ViewQueryClientConfig{MaxRetries: max(1, c.maxRetries), LoadInfoClient: loadInfo}, nil, nil, nil)
 }
 
 type fakeScanSearchRecv struct {
@@ -181,7 +153,7 @@ var (
 	_ queryreducestream.ReduceStream  = (*fakeScanQueryStream)(nil)
 )
 
-func newSearchScanFixture(t *testing.T, scanner frame.SearchScanner, topK int64) *searchFixture {
+func newSearchScanFixture(t *testing.T, scanner *fakeShardScanner, topK int64) *searchFixture {
 	t.Helper()
 	params := paramtable.Get()
 	key, old := params.ProxyCfg.EnableReduceStream.Key, params.ProxyCfg.EnableReduceStream.GetValue()
@@ -205,7 +177,7 @@ func newSearchScanFixture(t *testing.T, scanner frame.SearchScanner, topK int64)
 	}
 }
 
-func newQueryScanFixture(t *testing.T, scanner frame.QueryScanner, limit int64) *queryScanFixture {
+func newQueryScanFixture(t *testing.T, scanner *fakeShardScanner, limit int64) *queryScanFixture {
 	t.Helper()
 	params := paramtable.Get()
 	key, old := params.ProxyCfg.EnableReduceStream.Key, params.ProxyCfg.EnableReduceStream.GetValue()
@@ -424,6 +396,7 @@ func TestSearchExecuteUsesSearchScanner(t *testing.T) {
 		}}},
 	}
 	task := newSearchScanFixture(t, scanner, 1)
+	enableQueryStream(t, false)
 
 	require.NoError(t, task.Execute(context.Background()))
 	require.Equal(t, 1, scanner.searchCalled)

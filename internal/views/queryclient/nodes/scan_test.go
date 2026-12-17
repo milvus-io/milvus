@@ -20,38 +20,27 @@ import (
 	"context"
 	"io"
 	"math"
-	"slices"
-	"sync"
-	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
-	"github.com/milvus-io/milvus/internal/util/reduce"
-	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/queryclient/dag"
 	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
 	"github.com/milvus-io/milvus/internal/views/qviews"
-	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-type scanSource struct{ attempts int }
+type scanSource struct{ frame.ScanRuntime }
 
-func (s *scanSource) MaxRetries() int { return s.attempts }
 func (*scanSource) SearchBatch(context.Context, frame.CompiledSearchPlan) ([]*internalpb.SearchResults, []frame.ShardPlan, error) {
 	panic("unexpected batch search")
 }
@@ -60,74 +49,31 @@ func (*scanSource) QueryBatch(context.Context, frame.CompiledQueryPlan) ([]*inte
 	panic("unexpected batch query")
 }
 
-func (*scanSource) SearchStream(context.Context, frame.CompiledSearchPlan, []error) (*frame.SearchStreamBundle, error) {
-	panic("unexpected stream search")
+func (*scanSource) ScanRetained(context.Context, frame.RetainedScanRequest) (*frame.QueryBatch, error) {
+	panic("unexpected retained scan")
 }
 
-func (*scanSource) QueryStream(context.Context, frame.CompiledQueryPlan, []error) (*frame.QueryStreamHandle, error) {
-	panic("unexpected stream query")
-}
-
-// chunkPipe has deliberately no context. Only Close wakes an empty pipe.
-// Signaling the first Recv prevents cancellation tests from passing without
-// actually exercising the receiver.
 type chunkPipe[T any] struct {
-	start         sync.Once
-	entered       chan struct{}
-	closed        chan struct{}
-	chunks        chan T
-	end, closeErr error
-	closes        atomic.Int32
-}
-
-func newPipe[T any](chunks ...T) *chunkPipe[T] {
-	p := &chunkPipe[T]{entered: make(chan struct{}), closed: make(chan struct{}), chunks: make(chan T, len(chunks)), end: io.EOF}
-	for _, chunk := range chunks {
-		p.chunks <- chunk
-	}
-	return p
+	chunks []T
+	end    error
 }
 
 func finitePipe[T any](end error, chunks ...T) *chunkPipe[T] {
-	p := newPipe(chunks...)
-	close(p.chunks)
-	p.end = end
-	return p
+	return &chunkPipe[T]{chunks: chunks, end: end}
 }
 
 func (p *chunkPipe[T]) Recv() (T, error) {
-	p.start.Do(func() { close(p.entered) })
-	var zero T
-	select {
-	case <-p.closed:
-		return zero, context.Canceled
-	case chunk, ok := <-p.chunks:
-		if !ok {
-			return zero, p.end
-		}
-		return chunk, nil
-	}
-}
-
-func (p *chunkPipe[T]) Close() error {
-	if p.closes.Add(1) == 1 {
-		close(p.closed)
-	}
-	return p.closeErr
-}
-func (p *chunkPipe[T]) Interrupt() (T, error) { panic("unexpected interrupt") }
-
-func awaitScan[T any](t *testing.T, ch <-chan T) T {
-	t.Helper()
-	select {
-	case v := <-ch:
-		return v
-	case <-time.After(5 * time.Second):
-		t.Fatal("stream did not make progress")
+	if len(p.chunks) == 0 {
 		var zero T
-		return zero
+		return zero, p.end
 	}
+	chunk := p.chunks[0]
+	p.chunks = p.chunks[1:]
+	return chunk, nil
 }
+
+func (p *chunkPipe[T]) Close() error          { return nil }
+func (p *chunkPipe[T]) Interrupt() (T, error) { panic("unexpected interrupt") }
 
 func searchPlan(paths int) frame.CompiledSearchPlan {
 	req := &internalpb.SearchRequest{Nq: 1, Topk: 2, MetricType: "IP", IsAdvanced: paths > 0}
@@ -174,256 +120,15 @@ func queryChunk(id int64) *internalpb.RetrieveResults {
 	return r
 }
 
-func TestStreamSearchNodeCancellationAndHybridFailure(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		paths int
-		fail  bool
-	}{
-		{"ordinary", 0, false}, {"one_hybrid_path", 1, false}, {"all_blocked", 2, false}, {"one_failed", 2, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			a, b := newPipe[*internalpb.SearchResults](), newPipe[*internalpb.SearchResults]()
-			bundle := &frame.SearchStreamBundle{Stream: a}
-			if tc.paths != 0 {
-				bundle = &frame.SearchStreamBundle{SubStreams: []searchreducestream.ReduceStream{a, b}[:tc.paths]}
-			}
-			primary := merr.WrapErrParameterInvalidMsg("reduction failed")
-			a.closeErr = merr.ErrServiceUnavailable
-			defer mockey.Mock((*scanSource).SearchStream).Return(bundle, nil).Build().UnPatch()
-			scan := StreamSearchNode{ID: "scan", Plan: searchPlan(tc.paths), Scanner: &scanSource{attempts: 3}}
-			done := make(chan error, 1)
-			go func() { _, err := scan.Run(ctx, nil, nil); done <- err }()
-			awaitScan(t, a.entered)
-			if tc.paths == 2 {
-				awaitScan(t, b.entered)
-			}
-			if tc.fail {
-				a.end = primary
-				close(a.chunks)
-				err := awaitScan(t, done)
-				require.ErrorIs(t, err, primary)
-				require.NotErrorIs(t, err, a.closeErr)
-			} else {
-				cancel()
-				require.ErrorIs(t, awaitScan(t, done), context.Canceled)
-			}
-			require.EqualValues(t, 1, a.closes.Load())
-			if tc.paths == 2 {
-				require.EqualValues(t, 1, b.closes.Load())
-			}
-		})
-	}
-}
-
-func TestStreamQueryNodeCancellation(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	p := newPipe[*internalpb.RetrieveResults]()
-	p.closeErr = merr.ErrServiceUnavailable
-	defer mockey.Mock((*scanSource).QueryStream).Return(&frame.QueryStreamHandle{Stream: p}, nil).Build().UnPatch()
-	scan := StreamQueryNode{Plan: queryPlan(), Scanner: &scanSource{attempts: 3}, Classify: func(context.Context, error) error {
-		t.Error("classified cancellation")
-		return merr.ErrCollectionNotLoaded
-	}}
-	done := make(chan error, 1)
-	go func() { _, err := scan.Run(ctx, nil, nil); done <- err }()
-	awaitScan(t, p.entered)
-	cancel()
-	require.ErrorIs(t, awaitScan(t, done), context.Canceled)
-	require.EqualValues(t, 1, p.closes.Load())
-}
-
-func TestStreamSearchNodeHybridWaitsForAllPaths(t *testing.T) {
-	a := finitePipe(io.EOF, searchChunk(10))
-	b := newPipe[*internalpb.SearchResults]()
-	bundle := &frame.SearchStreamBundle{SubStreams: []searchreducestream.ReduceStream{a, b}, GetPlans: func() []frame.ShardPlan {
-		assert.EqualValues(t, 1, a.closes.Load())
-		assert.EqualValues(t, 1, b.closes.Load())
-		return winningPlans()
-	}}
-	defer mockey.Mock((*scanSource).SearchStream).Return(bundle, nil).Build().UnPatch()
-	scan := StreamSearchNode{ID: "scan", Plan: searchPlan(2), Scanner: &scanSource{}}
-	done := make(chan *frame.SearchFrame, 1)
-	go func() {
-		r, err := scan.Run(t.Context(), nil, nil)
-		assert.NoError(t, err)
-		done <- r.Output
-	}()
-	awaitScan(t, a.entered)
-	awaitScan(t, b.entered)
-	select {
-	case b.chunks <- searchChunk(20):
-		close(b.chunks)
-	case <-b.closed:
-		t.Fatal("successful sibling stopped second path")
-	case <-time.After(5 * time.Second):
-		t.Fatal("second path was not consumed concurrently")
-	}
-	out := awaitScan(t, done)
-	require.NotNil(t, out)
-	require.Equal(t, []int64{10}, out.Results[0].GetIds().GetIntId().GetData())
-	require.Equal(t, []int64{20}, out.Results[1].GetIds().GetIntId().GetData())
-	require.Equal(t, "val", out.Results[1].FieldsData[0].FieldName)
-	require.Equal(t, map[string]uint64{"active": 11, "empty": 9}, out.ChannelSnapshots)
-	require.Equal(t, segcore.StorageCost{ScannedRemoteBytes: 4, ScannedTotalBytes: 14}, out.ScanCost)
-	require.EqualValues(t, 40, out.RelatedDataSize)
-	require.True(t, out.IsTopkReduce && out.IsRecallEvaluation)
-	require.Equal(t, uint64(1)|frame.ExecutionSummaryFeatureBits(out.Plans[1].ExecutionSummary), out.FeatureBits)
-}
-
-func TestStreamSearchNodeRebuildsAndClassifiesOnlyAtExhaustion(t *testing.T) {
-	failures := []error{viewerror.NewViewInvalidated("worker one"), status.Error(codes.Unavailable, "worker two"), viewerror.NewViewNotFound("worker three")}
-	for _, success := range []bool{false, true} {
-		t.Run(map[bool]string{false: "exhausted", true: "recovered"}[success], func(t *testing.T) {
-			opened, classified := 0, 0
-			var previous *chunkPipe[*internalpb.SearchResults]
-			defer mockey.Mock((*scanSource).SearchStream).To(func(_ *scanSource, _ context.Context, plan frame.CompiledSearchPlan, retries []error) (*frame.SearchStreamBundle, error) {
-				if previous != nil {
-					assert.EqualValues(t, 1, previous.closes.Load())
-				}
-				assert.Len(t, retries, opened)
-				for i, e := range retries {
-					assert.Same(t, failures[i], e)
-				}
-				assert.Zero(t, classified)
-				assert.EqualValues(t, 0, plan.Request.Offset)
-				assert.Equal(t, 128, plan.ReduceStreamChunkBytes)
-				end := failures[opened]
-				opened++
-				if success && opened == len(failures) {
-					end = io.EOF
-				}
-				chunk := searchChunk(int64(opened))
-				chunk.ResultData.GroupByFieldValues = []*schemapb.FieldData{longs(101, int64(opened))}
-				previous = finitePipe(end, chunk)
-				return &frame.SearchStreamBundle{Stream: previous, GetPlans: winningPlans}, nil
-			}).Build().UnPatch()
-			plan := searchPlan(0)
-			plan.OrderBy = true
-			plan.Request.Offset = 1
-			plan.Request.GroupByFieldIds = []int64{101}
-			plan.ReduceStreamChunkBytes = 128
-			scan := StreamSearchNode{ID: "search", Plan: plan, Scanner: &scanSource{attempts: len(failures)}, Classify: func(_ context.Context, err error) error {
-				classified++
-				assert.Equal(t, len(failures), opened)
-				assert.ErrorIs(t, err, merr.ErrQueryViewNotReady)
-				return merr.ErrCollectionNotLoaded
-			}}
-			result, err := scan.Run(t.Context(), nil, nil)
-			require.Equal(t, 3, opened)
-			require.EqualValues(t, 1, previous.closes.Load())
-			require.EqualValues(t, 1, plan.Request.Offset)
-			if success {
-				require.NoError(t, err)
-				require.Zero(t, classified)
-				require.EqualValues(t, 1, result.Output.Offset)
-				require.Equal(t, []int64{3}, result.Output.Results[0].GetIds().GetIntId().GetData())
-				require.EqualValues(t, 2, result.Output.ScanCost.ScannedRemoteBytes)
-				require.Equal(t, result.Output.ScanCost, result.Cost)
-			} else {
-				require.ErrorIs(t, err, merr.ErrCollectionNotLoaded)
-				require.Equal(t, 1, classified)
-				require.Nil(t, result.Output)
-			}
-		})
-	}
-}
-
-func TestStreamQueryNodeRebuildsAndClassifiesOnlyAtExhaustion(t *testing.T) {
-	failed := []error{viewerror.NewViewInvalidated("rebuild"), status.Error(codes.Unavailable, "unavailable")}
-	for _, success := range []bool{false, true} {
-		t.Run(map[bool]string{false: "exhausted", true: "recovered"}[success], func(t *testing.T) {
-			opens, classified := 0, 0
-			var received [][]error
-			defer mockey.Mock((*scanSource).QueryStream).To(func(_ *scanSource, _ context.Context, _ frame.CompiledQueryPlan, retries []error) (*frame.QueryStreamHandle, error) {
-				received = append(received, slices.Clone(retries))
-				assert.Zero(t, classified)
-				end := failed[opens]
-				opens++
-				if success && opens == len(failed) {
-					end = io.EOF
-				}
-				pipe := finitePipe(end, queryChunk(int64(opens)))
-				return &frame.QueryStreamHandle{Stream: pipe, GetPlans: func() []frame.ShardPlan {
-					assert.EqualValues(t, 1, pipe.closes.Load())
-					return winningPlans()
-				}}, nil
-			}).Build().UnPatch()
-			scan := StreamQueryNode{ID: "query", Plan: queryPlan(), Scanner: &scanSource{attempts: 2}, Classify: func(_ context.Context, err error) error {
-				classified++
-				assert.Equal(t, 2, opens)
-				assert.ErrorIs(t, err, merr.ErrServiceUnavailable)
-				return merr.ErrPartitionNotLoaded
-			}}
-			r, err := scan.Run(t.Context(), nil, nil)
-			require.Len(t, received, 2)
-			require.Empty(t, received[0])
-			require.Len(t, received[1], 1)
-			require.Same(t, failed[0], received[1][0])
-			if !success {
-				require.ErrorIs(t, err, merr.ErrPartitionNotLoaded)
-				require.Equal(t, 1, classified)
-				require.Nil(t, r.Output)
-				return
-			}
-			require.NoError(t, err)
-			require.Zero(t, classified)
-			out := r.Output
-			require.Len(t, out.Results, 1)
-			require.Equal(t, []int64{2}, out.Results[0].GetIds().GetIntId().GetData())
-			require.Equal(t, map[string]uint64{"active": 8, "empty": 9}, out.ChannelSnapshots)
-			require.Equal(t, segcore.StorageCost{ScannedRemoteBytes: 2, ScannedTotalBytes: 7}, r.Cost)
-			require.EqualValues(t, 20, out.RelatedDataSize)
-			require.Equal(t, uint64(1)|frame.ExecutionSummaryFeatureBits(out.Plans[1].ExecutionSummary), out.Results[0].FeatureBits)
-		})
-	}
-}
-
-func TestScanTerminalErrorsAndPrecedence(t *testing.T) {
-	count := 0
-	classify := func(_ context.Context, err error) error {
-		count++
-		assert.ErrorIs(t, err, merr.ErrQueryViewNotReady)
-		return merr.ErrCollectionNotLoaded
-	}
-	source := &scanSource{attempts: 3}
-	search := BatchSearchScanNode{Plan: searchPlan(0), Scanner: source, Classify: classify}
-	query := BatchQueryScanNode{Plan: queryPlan(), Scanner: source, Classify: classify}
-	defer mockey.Mock((*scanSource).SearchBatch).Return(nil, nil, viewerror.NewViewNotFound("released")).Build().UnPatch()
-	defer mockey.Mock((*scanSource).QueryBatch).Return(nil, nil, merr.ErrParameterInvalid).Build().UnPatch()
-	_, err := search.Run(t.Context(), nil, nil)
-	require.ErrorIs(t, err, merr.ErrCollectionNotLoaded)
-	_, err = query.Run(t.Context(), nil, nil)
-	require.ErrorIs(t, err, merr.ErrParameterInvalid)
-	require.Equal(t, 1, count)
-	setup := mockey.Mock((*scanSource).SearchStream).Return(nil, merr.ErrQueryViewNotReady).Build()
-	defer setup.UnPatch()
-	_, err = StreamSearchNode(search).Run(t.Context(), nil, nil)
-	require.ErrorIs(t, err, merr.ErrCollectionNotLoaded)
-	require.Equal(t, 1, setup.Times())
-	require.Equal(t, 2, count)
-	terminal := finitePipe[*internalpb.RetrieveResults](io.EOF)
-	terminal.closeErr = merr.ErrServiceUnavailable
-	closed := mockey.Mock((*scanSource).QueryStream).Return(&frame.QueryStreamHandle{Stream: terminal}, nil).Build()
-	defer closed.UnPatch()
-	_, err = StreamQueryNode(query).Run(t.Context(), nil, nil)
-	require.ErrorIs(t, err, terminal.closeErr)
-	require.Equal(t, 1, closed.Times())
-	require.Equal(t, 2, count)
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	_, err = StreamQueryNode(query).Run(ctx, nil, nil)
-	require.ErrorIs(t, err, context.Canceled)
-	require.Equal(t, 1, closed.Times())
-}
-
 func TestBatchSearchScanNodePackedUsageAndCost(t *testing.T) {
 	ctx, usage := querymeter.WithSearchUsage(t.Context())
 	plan := searchPlan(1)
 	plan.Request.CollectSearchReadUsage = true
+	var observed int
+	plan.OnScanned = func(meta frame.ExecutionMeta) {
+		observed++
+		assert.EqualValues(t, 7, meta.ScanCost.ScannedTotalBytes)
+	}
 	original := proto.Clone(plan.Request)
 	packed := &frame.PackedPlaceholder{Nq: 4, PlaceholderGroup: []byte{1}, SubPlaceholders: []frame.PackedPath{{Nq: 3, PlaceholderGroup: []byte{2}}}}
 	chunk := searchChunk(7)
@@ -444,7 +149,9 @@ func TestBatchSearchScanNodePackedUsageAndCost(t *testing.T) {
 	require.Equal(t, frame.KindScan, scan.Spec().Kind)
 	require.Equal(t, dag.OutputMaterialized, scan.Spec().OutputMode)
 	ref := dag.Add(&b, scan)
-	result, err := dag.NewExecutor(dag.ExecConfig{CostMerger: frame.StorageCostMerger}).Run(ctx, graph(t, &b, ref.NodeID()), input.Bind(packed))
+	g := graph(t, &b, ref.NodeID())
+	exec := dag.NewExecutor(dag.ExecConfig{CostMerger: frame.StorageCostMerger})
+	result, err := exec.Run(ctx, g, input.Bind(packed))
 	require.NoError(t, err)
 	out, err := dag.MustRead(result, ref)
 	require.NoError(t, err)
@@ -459,6 +166,11 @@ func TestBatchSearchScanNodePackedUsageAndCost(t *testing.T) {
 	charged, err := usage.Bytes(0)
 	require.NoError(t, err)
 	require.EqualValues(t, 13, charged.Queried)
+	require.Equal(t, 1, observed)
+	chunk.SearchReadUsage = nil
+	_, err = exec.Run(ctx, g, input.Bind(packed))
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+	require.Equal(t, 1, observed, "failed metering must not publish a scan")
 	_, err = MaterializeSearchBatch(ctx, plan, []*internalpb.SearchResults{{}}, nil)
 	require.ErrorIs(t, err, merr.ErrServiceInternal)
 	chunk.SearchReadUsage = &internalpb.QueryReadUsage{DataBytes: math.MaxUint64}
@@ -504,6 +216,22 @@ func TestBatchQueryScanNodePurposes(t *testing.T) {
 		require.Equal(t, map[string]uint64{"active": 8, "empty": 9}, batch.ChannelSnapshots)
 		require.EqualValues(t, 20, batch.RelatedDataSize)
 	}
+	plan := queryPlan()
+	plan.Request.CollectQueryReadUsage = true
+	var observed int
+	plan.OnScanned = func(meta frame.QueryMeta) {
+		observed++
+		assert.EqualValues(t, 7, meta.ReadUsage.GetDataBytes())
+	}
+	scan := BatchQueryScanNode{Plan: plan, Scanner: &scanSource{}}
+	_, err := scan.Run(t.Context(), nil, nil)
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+	require.Zero(t, observed)
+	part.CostAggregation.QueryReadUsage = &internalpb.QueryReadUsage{DataBytes: 7}
+	empty.CostAggregation = &internalpb.CostAggregation{QueryReadUsage: &internalpb.QueryReadUsage{}}
+	_, err = scan.Run(t.Context(), nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, 1, observed)
 }
 
 func TestStreamChunkValidationAndNullableAlignment(t *testing.T) {
@@ -607,84 +335,6 @@ func TestStreamChunkVectorLayout(t *testing.T) {
 	}
 }
 
-func TestStreamSearchNodeDAGToWire(t *testing.T) {
-	paramtable.Init()
-	for _, batch := range []bool{false, true} {
-		t.Run(map[bool]string{false: "stream", true: "legacy_batch"}[batch], func(t *testing.T) {
-			plan := searchPlan(0)
-			plan.Request.Nq = 2
-			plan.Request.PlaceholderGroup = []byte{7}
-			req := proto.Clone(plan.Request)
-			defer mockey.Mock((*scanSource).SearchStream).To(func(_ *scanSource, _ context.Context, p frame.CompiledSearchPlan, errors []error) (*frame.SearchStreamBundle, error) {
-				assert.Empty(t, errors)
-				assert.EqualValues(t, 1, p.Request.Nq)
-				assert.Equal(t, []byte{4}, p.Request.PlaceholderGroup)
-				chunk := searchChunk(33)
-				chunk.ResultData.AllSearchCount = 12
-				chunk.ResultData.TopK = p.Request.GetTopk()
-				if batch {
-					return &frame.SearchStreamBundle{Batch: &frame.SearchBatch{
-						ExecutionMeta: frame.NewExecutionMeta(p.Binding, winningPlans()), Results: []*internalpb.SearchResults{chunk},
-					}}, nil
-				}
-				return &frame.SearchStreamBundle{Stream: finitePipe(io.EOF, chunk), GetPlans: winningPlans}, nil
-			}).Build().UnPatch()
-			var b dag.Builder
-			input := dag.AddInput[*frame.PackedPlaceholder](&b, "packed")
-			scan := StreamSearchNode{ID: "stream", Plan: plan, Placeholder: input, Scanner: &scanSource{}}
-			require.Equal(t, frame.KindScan, scan.Spec().Kind)
-			require.Equal(t, dag.OutputMaterialized, scan.Spec().OutputMode)
-			hits := dag.Add(&b, scan)
-			spec := frame.SearchOutputSpec{CollectionName: "alias", PrimaryField: schema().Fields[0], UserOutputFields: []string{"val"}}
-			project := dag.Add(&b, SearchProjectNode("project", hits, frame.SearchProjectSpec{Schema: schema(), Output: &spec, TranslatedOutputFields: []string{"val"}}))
-			wire := dag.Add(&b, SearchWireFinalizeNode{ID: "wire", Input: project, Wire: frame.SearchWireSpec{WireSpec: frame.WireSpec{MeasureReturnedBytes: true}, Output: spec}})
-			result, err := dag.NewExecutor(dag.ExecConfig{CostMerger: frame.StorageCostMerger}).Run(t.Context(), graph(t, &b, wire.NodeID()), input.Bind(&frame.PackedPlaceholder{Nq: 1, PlaceholderGroup: []byte{4}}))
-			require.NoError(t, err)
-			require.Equal(t, segcore.StorageCost{ScannedRemoteBytes: 2, ScannedTotalBytes: 7}, result.Cost)
-			out, err := dag.MustRead(result, wire)
-			require.NoError(t, err)
-			require.True(t, proto.Equal(req, plan.Request))
-			require.Equal(t, "alias", out.Result.CollectionName)
-			require.EqualValues(t, 1, out.Result.Results.NumQueries)
-			require.EqualValues(t, 12, out.Result.Results.AllSearchCount)
-			require.EqualValues(t, 20, out.ReturnedBytes)
-			require.Equal(t, "val", out.Result.Results.FieldsData[0].FieldName)
-			require.Equal(t, map[string]uint64{"active": 11, "empty": 9}, out.ChannelSnapshots)
-		})
-	}
-}
-
-func TestStreamQueryNodeDAGToWire(t *testing.T) {
-	paramtable.Init()
-	plan := queryPlan()
-	chunk := queryChunk(1)
-	second := queryChunk(2)
-	second.HasMoreResult = true
-	pipe := finitePipe(io.EOF, chunk, second)
-	defer mockey.Mock((*scanSource).QueryStream).Return(&frame.QueryStreamHandle{Stream: pipe, GetPlans: winningPlans}, nil).Build().UnPatch()
-	var b dag.Builder
-	scan := StreamQueryNode{ID: "stream", Plan: plan, Scanner: &scanSource{}}
-	require.Equal(t, frame.KindScan, scan.Spec().Kind)
-	require.Equal(t, dag.OutputMaterialized, scan.Spec().OutputMode)
-	batch := dag.Add(&b, scan)
-	page := dag.Add(&b, QueryMergeNode("page", batch, MergeSpec{Mode: frame.QueryPlain, Schema: schema(), ReduceType: reduce.IReduceNoOrder, Limit: 1, Offset: 1}))
-	complement := dag.Add(&b, QueryComplementFieldsNode("complement", page, schema()))
-	wire := dag.Add(&b, QueryWireFinalizeNode{ID: "wire", Input: complement, Wire: frame.QueryWireSpec{
-		WireSpec: frame.WireSpec{MeasureReturnedBytes: true}, OutputFields: []string{"pk", "val"}, OutputFieldIDs: []int64{100, 101},
-	}})
-	result, err := dag.NewExecutor(dag.ExecConfig{CostMerger: frame.StorageCostMerger}).Run(t.Context(), graph(t, &b, batch.NodeID(), wire.NodeID()))
-	require.NoError(t, err)
-	require.Equal(t, segcore.StorageCost{ScannedRemoteBytes: 4, ScannedTotalBytes: 14}, result.Cost)
-	merged, err := dag.MustRead(result, batch)
-	require.NoError(t, err)
-	require.True(t, merged.Results[0].HasMoreResult)
-	out, err := dag.MustRead(result, wire)
-	require.NoError(t, err)
-	require.Equal(t, []int64{2}, out.Result.FieldsData[0].GetScalars().GetLongData().GetData())
-	require.EqualValues(t, 16, out.ReturnedBytes)
-	require.Equal(t, map[string]uint64{"active": 8, "empty": 9}, out.ChannelSnapshots)
-}
-
 func TestStreamQueryNodeOrderByAndComputedColumns(t *testing.T) {
 	plan := queryPlan()
 	plan.Request.Limit = 1
@@ -715,77 +365,6 @@ func TestStreamQueryNodeOrderByAndComputedColumns(t *testing.T) {
 	require.ErrorIs(t, err, merr.ErrServiceInternal)
 }
 
-func TestStreamSearchNodeHybridGroupByAndQuota(t *testing.T) {
-	plan := searchPlan(1)
-	sub := plan.Request.SubReqs[0]
-	sub.Topk = 1
-	sub.GroupByFieldId = 101
-	plan.Request.IsAdvanced = false
-	first, second := searchChunk(10), searchChunk(11)
-	first.ResultData.GroupByFieldValue = longs(101, 3)
-	second.ResultData.GroupByFieldValues = []*schemapb.FieldData{longs(101, 4)}
-	defer mockey.Mock((*scanSource).SearchStream).To(func(_ *scanSource, _ context.Context, plan frame.CompiledSearchPlan, _ []error) (*frame.SearchStreamBundle, error) {
-		assert.True(t, plan.Request.IsAdvanced)
-		return &frame.SearchStreamBundle{SubStreams: []searchreducestream.ReduceStream{finitePipe(io.EOF, first, second)}}, nil
-	}).Build().UnPatch()
-	scan := StreamSearchNode{ID: "search", Plan: plan, Scanner: &scanSource{}}
-	r, err := scan.Run(t.Context(), nil, nil)
-	require.NoError(t, err)
-	require.True(t, r.Output.IsAdvanced && r.Output.PreserveCandidates)
-	require.False(t, plan.Request.IsAdvanced)
-	require.Equal(t, []int64{10, 11}, r.Output.Results[0].Ids.GetIntId().GetData())
-	require.Equal(t, []int64{3, 4}, r.Output.Results[0].GroupByFieldValues[0].GetScalars().GetLongData().GetData())
-	scan.Plan.MaxOutputSize = 1
-	_, err = scan.Run(t.Context(), nil, nil)
-	require.ErrorIs(t, err, merr.ErrParameterInvalid)
-}
-
-func TestStreamSearchNodeConcurrentRunsKeepRetriesLocal(t *testing.T) {
-	const runs = 8
-	var failures [runs]error
-	for i := range failures {
-		failures[i] = viewerror.NewViewInvalidated("path %d", i)
-	}
-	opened := make(chan int, runs)
-	release := make(chan struct{})
-	defer mockey.Mock((*scanSource).SearchStream).To(func(_ *scanSource, _ context.Context, plan frame.CompiledSearchPlan, history []error) (*frame.SearchStreamBundle, error) {
-		i := int(plan.Request.PlaceholderGroup[0])
-		if len(history) == 0 {
-			opened <- i
-			<-release
-			return &frame.SearchStreamBundle{Stream: finitePipe[*internalpb.SearchResults](failures[i])}, nil
-		}
-		assert.Len(t, history, 1)
-		assert.Same(t, failures[i], history[0])
-		return &frame.SearchStreamBundle{Stream: finitePipe(io.EOF, searchChunk(int64(i)))}, nil
-	}).Build().UnPatch()
-	var b dag.Builder
-	input := dag.AddInput[*frame.PackedPlaceholder](&b, "packed")
-	plan := searchPlan(0)
-	out := dag.Add(&b, StreamSearchNode{ID: "search", Placeholder: input, Plan: plan, Scanner: &scanSource{attempts: 2}})
-	g := graph(t, &b, out.NodeID())
-	executor := dag.NewExecutor(dag.ExecConfig{CostMerger: frame.StorageCostMerger})
-	var wg sync.WaitGroup
-	for i := range runs {
-		wg.Go(func() {
-			r, err := executor.Run(t.Context(), g, input.Bind(&frame.PackedPlaceholder{Nq: 1, PlaceholderGroup: []byte{byte(i)}}))
-			if !assert.NoError(t, err) {
-				return
-			}
-			result, err := dag.MustRead(r, out)
-			if assert.NoError(t, err) {
-				assert.Equal(t, []int64{int64(i)}, result.Results[0].GetIds().GetIntId().GetData())
-			}
-		})
-	}
-	for range runs {
-		awaitScan(t, opened)
-	}
-	close(release)
-	wg.Wait()
-	require.Empty(t, plan.Request.PlaceholderGroup)
-}
-
 func TestScanRejectsInvalidPackedInputsBeforeOpening(t *testing.T) {
 	var b, other dag.Builder
 	input := dag.AddInput[*frame.PackedPlaceholder](&b, "packed")
@@ -799,30 +378,6 @@ func TestScanRejectsInvalidPackedInputsBeforeOpening(t *testing.T) {
 		require.ErrorIs(t, err, merr.ErrServiceInternal)
 		_, err = StreamSearchNode(n).Run(t.Context(), nil, args)
 		require.ErrorIs(t, err, merr.ErrServiceInternal)
-	}
-}
-
-func TestStreamQueryCancellationDuringSetupAndClassification(t *testing.T) {
-	for _, cancelAtOpen := range []bool{true, false} {
-		func() {
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			defer mockey.Mock((*scanSource).QueryStream).To(func(_ *scanSource, _ context.Context, _ frame.CompiledQueryPlan, _ []error) (*frame.QueryStreamHandle, error) {
-				if cancelAtOpen {
-					cancel()
-				}
-				return nil, merr.ErrQueryViewNotReady
-			}).Build().UnPatch()
-			classified := false
-			n := StreamQueryNode{Plan: queryPlan(), Scanner: &scanSource{}, Classify: func(_ context.Context, err error) error {
-				classified = true
-				cancel()
-				return err
-			}}
-			_, err := n.Run(ctx, nil, nil)
-			require.ErrorIs(t, err, context.Canceled)
-			require.Equal(t, !cancelAtOpen, classified)
-		}()
 	}
 }
 

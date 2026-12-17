@@ -27,11 +27,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/proxy/internal/querytest"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
-	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -139,13 +138,26 @@ func runSearchTest(ctx context.Context, t *testing.T, task *SearchTask, rows []*
 	c := shards.Client(t, h.config())
 	task.viewQueryClient = c
 	if fields != nil {
-		fetch := mockey.Mock(mockey.GetMethod(c, "Query")).To(func(_ context.Context, r *queryclient.QueryRequest) (*frame.QueryResponse, error) {
-			if r.Time.Retained == nil || !r.Wire.Raw {
-				return nil, merr.ErrServiceInternal
+		// The fixture has one set of rows across all winning channels.
+		// Let the real retained scan and PK merge handle the empty shards.
+		shards.Query = func(_ context.Context, r *viewpb.QueryOnViewRequest) (*internalpb.RetrieveResults, error) {
+			if r.GetLegacyReq().GetQueryLabel() != metrics.ReQueryLabel {
+				return nil, merr.WrapErrServiceInternalMsg("expected a retained Search refill")
 			}
-			return &frame.QueryResponse{Result: &milvuspb.QueryResults{FieldsData: fields}}, nil
-		}).Build()
-		defer fetch.UnPatch()
+			out := &internalpb.RetrieveResults{Status: merr.Success()}
+			if r.GetShardId().GetVchannel() == shards.Channels[0] {
+				out.FieldsData = fields
+				for _, field := range fields {
+					if field.GetFieldName() == testInt64Field {
+						out.Ids = &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: field.GetScalars().GetLongData()}}
+					}
+				}
+			}
+			return out, nil
+		}
+		query := mockey.Mock(mockey.GetMethod(c, "Query")).Return(nil, merr.ErrServiceInternal).Build()
+		defer query.UnPatch()
+		defer func() { require.Zero(t, query.Times(), "refill must not start a nested Query") }()
 	}
 	err := task.Execute(ctx)
 	if compiled != nil {

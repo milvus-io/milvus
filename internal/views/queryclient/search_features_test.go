@@ -69,7 +69,7 @@ func TestStandaloneSearchGroupAndOrder(t *testing.T) {
 					assert.EqualValues(t, 101, r.Req.GroupByFieldId)
 					row.ResultData.GroupByFieldValues = []*schemapb.FieldData{values}
 				}
-				return searchRows(row), nil
+				return &searchScanResult{Results: []*internalpb.SearchResults{row}, Plans: []frame.ShardPlan{{}}}, nil
 			})
 			out, err := c.Search(t.Context(), req)
 			require.NoError(t, err)
@@ -417,7 +417,7 @@ func TestStandaloneSearchPostRankProjection(t *testing.T) {
 					one := newTestSearchChunk(1, []int64{3}, []float32{.9})
 					row = &internalpb.SearchResults{IsAdvanced: true, NumQueries: 1, SubResults: []*internalpb.SubSearchResults{{ResultData: one.ResultData, NumQueries: 1, TopK: 1, MetricType: "IP"}}}
 				}
-				return searchRows(row), nil
+				return &searchScanResult{Results: []*internalpb.SearchResults{row}, Plans: []frame.ShardPlan{{}}}, nil
 			})
 			out, err := client.Search(t.Context(), req)
 			require.NoError(t, err)

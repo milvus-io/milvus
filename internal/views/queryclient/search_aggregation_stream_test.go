@@ -186,6 +186,8 @@ func TestSearchAggregationStreamingMatchesBatch(t *testing.T) {
 					require.Empty(t, task.resultBuf.Collect(), "streamed candidates must not enter Batch reduction")
 					candidates, err := searchnodes.ReduceSearchPath(ctx, batchShards, info.WithPkType(schemapb.DataType_Int64).WithSearchAggregation(true), false)
 					require.NoError(t, err)
+					// Compare at the DAG boundary, where both paths name the reduced fields.
+					candidates = searchnodes.WithFieldNames(task.schema.CollectionSchema, candidates)
 					if !tc.allEmpty {
 						require.True(t, proto.Equal(candidates, task.reducedResult.GetResults()),
 							"Batch=%s\nStreaming=%s", candidates, task.reducedResult.GetResults())

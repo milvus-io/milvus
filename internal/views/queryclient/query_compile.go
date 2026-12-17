@@ -198,12 +198,19 @@ func (q *queryCompiler) compile(ctx context.Context, b *boundRead) (*internalpb.
 	if q.hasCountStar() && req.Limit != typeutil.Unlimited && len(query.GroupByFieldIds) == 0 {
 		return nil, merr.WrapErrParameterInvalidMsg("count entities with pagination is not allowed")
 	}
+	return req.retrieveRequest(ctx, b.ReadBinding, q.schema, plan, outputIDs, q.reduceType)
+}
+
+// Both ordinary queries and Search refills encode a private plan against the
+// selected binding. The projection excludes any worker-only distance vector.
+func (req *QueryRequest) retrieveRequest(ctx context.Context, b *frame.ReadBinding, schema *schemautil.SchemaInfo, plan *planpb.PlanNode, outputIDs []int64, reduceType reduce.IReduceType) (*internalpb.RetrieveRequest, error) {
+	query := plan.GetQuery()
 	payload, _, err := MarshalPlanWithMembershipFilterSizeLimit(plan, 0)
 	if err != nil {
 		return nil, err
 	}
 	if observe := req.Observer.OnBound; observe != nil {
-		observe(b.ReadBinding)
+		observe(b)
 	}
 	node := paramtable.GetNodeID()
 	r := &internalpb.RetrieveRequest{
@@ -214,7 +221,7 @@ func (q *queryCompiler) compile(ctx context.Context, b *boundRead) (*internalpb.
 		CollectionTtlTimestamps: b.CollectionTTLTimestamps, EntityTtlPhysicalTime: b.EntityTTLPhysicalTime,
 		Username: req.Username, QueryLabel: metrics.QueryLabel, CollectQueryReadUsage: req.CollectReadUsage,
 		GroupByFieldIds: query.GroupByFieldIds, Aggregates: query.Aggregates, OrderByFields: query.OrderByFields,
-		ReduceType: int32(q.reduceType), ReduceStopForBest: q.reduceType == reduce.IReduceInOrderForBest,
+		ReduceType: int32(reduceType), ReduceStopForBest: reduceType == reduce.IReduceInOrderForBest,
 	}
 	if req.MessageID != nil {
 		r.Base.MsgID, err = req.MessageID()
@@ -233,7 +240,7 @@ func (q *queryCompiler) compile(ctx context.Context, b *boundRead) (*internalpb.
 		r.QueryLabel = metrics.UpsertQueryLabel
 	}
 	for _, name := range req.ReadFields {
-		field, err := q.schema.SchemaHelper.GetFieldFromName(name)
+		field, err := schema.SchemaHelper.GetFieldFromName(name)
 		if err != nil {
 			return nil, merr.WrapErrServiceInternalMsg("missing conditional upsert read field %q", name)
 		}

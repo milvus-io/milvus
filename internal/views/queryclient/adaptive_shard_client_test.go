@@ -570,13 +570,16 @@ func TestAdaptiveTwoStageAndRetainedWinner(t *testing.T) {
 		return nil, merr.WrapErrServiceInternalMsg("unexpected replanning")
 	}
 	scanner := &shardScanner{shardClient: client}
-	req := &queryScanRequest{Req: &internalpb.RetrieveRequest{CollectionID: 100, CollectQueryReadUsage: true}, Plans: []frame.ShardPlan{*plan}}
-	requery, err := scanner.scanQuery(ctx, req)
+	req := frame.RetainedScanRequest{
+		Binding: &frame.ReadBinding{CollectionID: 100}, Plans: []frame.ShardPlan{*plan}, Purpose: frame.QueryRetained,
+		Req: &internalpb.RetrieveRequest{CollectionID: 100, CollectQueryReadUsage: true},
+	}
+	requery, err := scanner.ScanRetained(ctx, req)
 	require.NoError(t, err)
 	require.Len(t, requery.Results, 1)
 	require.EqualValues(t, 11, requery.Results[0].GetCostAggregation().GetQueryReadUsage().GetDataBytes())
 	queryFailure = viewerror.NewViewInvalidated("winner view retired")
-	_, err = scanner.scanQuery(ctx, req)
+	_, err = scanner.ScanRetained(ctx, req)
 	require.ErrorIs(t, err, merr.ErrQueryViewNotReady)
 	require.Equal(t, 2, calls)
 }

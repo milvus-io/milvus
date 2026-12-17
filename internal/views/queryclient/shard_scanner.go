@@ -103,6 +103,7 @@ func finalShardPlans(initial []frame.ShardPlan, streamPlans []*frame.ShardPlan) 
 type shardScanner struct {
 	shardClient   *shardViewQueryClient
 	shardResolver resolver.ShardResolver
+	loadInfo      LoadInfoClient
 }
 
 func (c *shardScanner) hasAvailableReplicas(ctx context.Context, vchannels []string) (bool, error) {
@@ -135,6 +136,7 @@ func newShardScanner(
 	return &shardScanner{
 		shardClient:   shardClient,
 		shardResolver: shardResolver,
+		loadInfo:      cfg.LoadInfoClient,
 	}
 }
 
@@ -142,8 +144,7 @@ func (c *shardScanner) MaxRetries() int {
 	return c.shardClient.maxRetries
 }
 
-func (c *shardScanner) scanSearch(ctx context.Context, req *searchScanRequest) (result *searchScanResult, err error) {
-	defer func() { err = ToMilvusError(err) }()
+func (c *shardScanner) scanSearch(ctx context.Context, req *searchScanRequest) (*searchScanResult, error) {
 	if req.AllowStreaming {
 		c.shardClient.selection.maybeCleanup(time.Now())
 		return c.searchStream(ctx, req, req.ReduceStreamChunkBytes)
@@ -301,8 +302,7 @@ func (c *shardScanner) searchStream(ctx context.Context, req *searchScanRequest,
 	return &searchScanResult{Stream: finalStreams[0], Plans: shardPlans, streamPlans: streamPlans}, nil
 }
 
-func (c *shardScanner) scanQuery(ctx context.Context, req *queryScanRequest) (result *queryScanResult, err error) {
-	defer func() { err = ToMilvusError(err) }()
+func (c *shardScanner) scanQuery(ctx context.Context, req *queryScanRequest) (*queryScanResult, error) {
 	if req.Plans != nil {
 		return c.queryRetainedPlans(ctx, req)
 	}
@@ -516,6 +516,9 @@ func (req *queryScanRequest) retainedRequest(plan frame.ShardPlan) (*internalpb.
 		return nil, merr.Wrap(err, "decode retained percentile plan")
 	}
 	query := expr.GetQuery()
+	if query == nil {
+		return nil, merr.WrapErrServiceInternalMsg("missing query in retained percentile plan")
+	}
 	query.Aggregates = req.Req.Aggregates
 	query.OrderByFields = nil
 	query.Limit = -1
@@ -524,6 +527,7 @@ func (req *queryScanRequest) retainedRequest(plan frame.ShardPlan) (*internalpb.
 		return nil, err
 	}
 	base.SerializedExprPlan = payload
+	base.CollectQueryReadUsage = req.Req.GetCollectQueryReadUsage()
 	base.Aggregates = query.Aggregates
 	base.OrderByFields = nil
 	base.Limit = -1

@@ -75,6 +75,8 @@ func booksClient(t *testing.T, meta *CollectionMetadata, scan func(*queryScanReq
 	if scan != nil {
 		query := mockey.Mock((*shardScanner).scanQuery).To(func(_ context.Context, req *queryScanRequest) (*queryScanResult, error) { return scan(req) }).Build()
 		t.Cleanup(func() { query.UnPatch() })
+		retained := mockey.Mock((*shardScanner).queryRetainedPlans).To(func(_ context.Context, req *queryScanRequest) (*queryScanResult, error) { return scan(req) }).Build()
+		t.Cleanup(func() { retained.UnPatch() })
 	}
 	return testViewClient(t, ViewQueryClientConfig{MetadataProvider: host, TSOProvider: host})
 }

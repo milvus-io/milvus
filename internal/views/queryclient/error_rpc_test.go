@@ -72,7 +72,7 @@ func TestRetainedQueryPublicErrorOverGRPC(t *testing.T) {
 				plan := frame.ShardPlan{ShardID: qviews.ShardID{VChannel: "p_1v0", ReplicaID: 2}, Version: &viewpb.QueryViewVersion{QueryVersion: 5}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 100, TransformingTimetick: 90}, WorkNodes: []qviews.WorkNode{qviews.NewQueryNode(19)}}
 				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 				defer cancel()
-				_, err = client.scanQuery(ctx, &queryScanRequest{Req: &internalpb.RetrieveRequest{CollectionID: 999}, Plans: []frame.ShardPlan{plan}})
+				_, err = client.ScanRetained(ctx, frame.RetainedScanRequest{Binding: &frame.ReadBinding{CollectionID: 999}, Req: &internalpb.RetrieveRequest{CollectionID: 999}, Plans: []frame.ShardPlan{plan}})
 				requireBusinessError(t, err)
 				plain := ToMilvusError(cause)
 				require.Equal(t, merr.Code(plain), merr.Code(err))

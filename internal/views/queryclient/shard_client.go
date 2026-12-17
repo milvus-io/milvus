@@ -809,7 +809,7 @@ func (r *shardRetryState) recordBranchFailure(candidate qviews.Replica, result b
 // Shard-level retry handles ViewErrors (view invalidated, not found, etc.).
 // Transport unavailability also restarts the shard on another candidate.
 // Ordinary streams reuse this retry state before emitting their first Chunk.
-// The scan node handles later failures and Hybrid receive failures by rebuilding the stream.
+// The scan runtime rebuilds the stream on later failures and Hybrid receive failures.
 func (s *shardViewQueryClient) executeShard(
 	ctx context.Context,
 	vchannel string,
@@ -1285,6 +1285,7 @@ func isEmptySuccessfulQueryResponse(resp *viewpb.QueryOnViewResponse) bool {
 		typeutil.GetSizeOfIDs(result.GetIds()) == 0 &&
 		len(result.GetFieldsData()) == 0 &&
 		len(result.GetComputedResults()) == 0 &&
+		result.GetCostAggregation().GetTotalRelatedDataSize() == 0 &&
 		result.GetFeatureBits() == 0 &&
 		result.GetScannedRemoteBytes() == 0 &&
 		result.GetScannedTotalBytes() == 0

@@ -39,7 +39,6 @@ type BatchSearchScanNode struct {
 	Plan        frame.CompiledSearchPlan
 	Placeholder dag.Ref[*frame.PackedPlaceholder]
 	Scanner     frame.SearchScanner
-	Classify    frame.LoadErrorClassifier
 }
 
 func (n BatchSearchScanNode) Spec() dag.NodeSpec {
@@ -80,7 +79,7 @@ func (n BatchSearchScanNode) Run(ctx context.Context, _ *dag.ExecContext, in dag
 	}
 	results, plans, err := n.Scanner.SearchBatch(ctx, plan)
 	if err != nil {
-		return dag.Result[*frame.SearchBatch]{}, terminalScanError(ctx, n.Classify, err)
+		return dag.Result[*frame.SearchBatch]{}, err
 	}
 	batch, err := MaterializeSearchBatch(ctx, plan, results, plans)
 	if err != nil {
@@ -136,71 +135,33 @@ func (n StreamSearchNode) Spec() dag.NodeSpec {
 }
 
 func (n StreamSearchNode) Run(ctx context.Context, _ *dag.ExecContext, in dag.Inputs) (dag.Result[*frame.SearchFrame], error) {
-	out, batch, err := n.Scan(ctx, in)
+	plan, err := BatchSearchScanNode(n).prepare(in)
 	if err != nil {
 		return dag.Result[*frame.SearchFrame]{}, err
 	}
-	if batch != nil {
-		out, err = reduceSearchBatch(ctx, batch, n.Plan.Reduce)
-		if err != nil {
-			return dag.Result[*frame.SearchFrame]{}, err
-		}
-	} else {
-		if n.Plan.OnScanned != nil {
-			n.Plan.OnScanned(out.ExecutionMeta)
-		}
-		for i, data := range out.Results {
-			out.Results[i] = WithFieldNames(out.Binding.ReadSchema, data)
-		}
+	layout := plan.Layout()
+	if !layout.IsAdvanced && plan.OrderBy && len(layout.GroupByFieldIDs) > 0 {
+		// Final ORDER BY needs the original window even on a batch fallback.
+		plan.Request.Offset = 0
 	}
+	out, err := n.Scanner.SearchStream(ctx, plan, func(_ context.Context, b *frame.SearchStreamBundle) (*frame.SearchFrame, error) {
+		return consumeSearchBundle(b, plan, layout)
+	})
+	if err != nil {
+		return dag.Result[*frame.SearchFrame]{}, err
+	}
+	out.Offset = layout.Offset
 	return dag.Continue(out, out.ScanCost), nil
 }
 
-// Scan lets the split Execute/PostExecute host defer reduction when a client
-// accepts AllowStreaming but returns a batch. The host names columns at its
-// RunFromReduced boundary. Run names them before publishing to the DAG.
-func (n StreamSearchNode) Scan(ctx context.Context, in dag.Inputs) (*frame.SearchFrame, *frame.SearchBatch, error) {
-	plan, err := BatchSearchScanNode(n).prepare(in)
+// ReduceSearchFallback converts an already materialized response from a
+// streaming scan into the same frame as an explicit batch scan and reduce.
+func ReduceSearchFallback(ctx context.Context, plan frame.CompiledSearchPlan, raw *frame.SearchBatch) (*frame.SearchFrame, error) {
+	batch, err := MaterializeSearchBatch(ctx, plan, raw.Results, raw.Plans)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	layout := plan.Layout()
-	if !layout.IsAdvanced && plan.OrderBy && len(layout.GroupByFieldIDs) > 0 {
-		// Final ORDER BY still needs the original window in layout.
-		plan.Request.Offset = 0
-	}
-	var fallback *frame.SearchBatch
-	out, plans, err := scanStreamAttempts(ctx, n.Scanner.MaxRetries(), n.Classify,
-		func(previous []error) (*frame.SearchStreamBundle, error) {
-			return n.Scanner.SearchStream(ctx, plan, previous)
-		}, func(b *frame.SearchStreamBundle) (*frame.SearchFrame, error) {
-			if b.Batch != nil {
-				fallback = b.Batch
-				return nil, nil
-			}
-			return consumeSearchBundle(b, plan, layout)
-		})
-	if err != nil {
-		return nil, nil, err
-	}
-	if fallback != nil {
-		batch, err := MaterializeSearchBatch(ctx, plan, fallback.Results, fallback.Plans)
-		if err != nil {
-			return nil, nil, err
-		}
-		batch.SearchLayout = layout
-		return nil, batch, nil
-	}
-	// Pre-output recovery can replace plans. Preserve timestamps supplied
-	// by received chunks, adding frontiers for empty shards after Close.
-	out.Plans = plans
-	for _, p := range plans {
-		out.FeatureBits |= frame.ExecutionSummaryFeatureBits(p.ExecutionSummary)
-		if _, ok := out.ChannelSnapshots[p.ShardID.VChannel]; !ok {
-			out.ChannelSnapshots[p.ShardID.VChannel] = max(p.Mvcc.GetGrowingTimetick(), p.Mvcc.GetTransformingTimetick())
-		}
-	}
-	return out, nil, nil
+	return reduceSearchBatch(ctx, batch, plan.Reduce)
 }
 
 func consumeSearchBundle(b *frame.SearchStreamBundle, plan frame.CompiledSearchPlan, layout frame.SearchLayout) (*frame.SearchFrame, error) {
@@ -273,7 +234,8 @@ func consumeSearchBundle(b *frame.SearchStreamBundle, plan frame.CompiledSearchP
 			return nil, first
 		}
 	}
-	for _, data := range out.Results {
+	for i, data := range out.Results {
+		out.Results[i] = WithFieldNames(plan.Binding.ReadSchema, data)
 		out.AllSearchCount += data.GetAllSearchCount()
 	}
 	return out, nil

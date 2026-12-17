@@ -10,8 +10,8 @@ step through wire finalization. It can run without Proxy tasks or a scheduler.
 
 - `dag.Executor.Run` executes one graph monotonically. The client uses
   `runWithPolicy` and `Executor.RunWithRetry` to rebuild complete attempts.
-- Scan nodes call `frame.Scanner`. Its private implementation, `shardScanner`,
-  coordinates VChannel fan-out, shard reduction, retained plans and streams.
+- Scan nodes use the relevant methods of `frame.ScanRuntime`. Its implementation,
+  `shardScanner`, coordinates VChannel fan-out, shard reduction, retained plans and streams.
   `shardViewQueryClient` handles replica selection, hedging, two-stage search,
   worker dispatch and shard-local replanning.
 - Nested reads share the current admission, context, concurrency pool and
@@ -39,15 +39,15 @@ internal/views/queryclient/dag      # Layer 1: Pure DAG engine (zero business/se
   ├── executor.go                   # Single-scheduler O(V+E) Executor.Run, two-phase stream cancel,
   │                                 # nesting depth/cycle guard, slot lending, RunWithRetry
   ├── stream.go                     # WakeableStream contract, streamTracker, type-based leak guard
-  └── trace.go                      # ExecutionTrace and NodeTraceEvent
+  └── trace.go                      # ExecutionTrace, NodeTraceEvent and NodeProfile
           ▲
 internal/views/queryclient/frame    # Layer 2: Canonical immutable frames, ReadBinding, ShardPlan,
   ├── frame.go                      # ReadBinding, ExecutionMeta, QueryBatch/QueryFrame/QueryResponse,
   │                                 # AnalyzerClient, StorageCostMerger
   ├── search.go                     # SearchBatch/SearchFrame/SearchResponse, FieldBatch,
   │                                 # PackedPlaceholder, ScoreInfo, node spec structs
-  ├── scan.go                       # Scanner/SearchScanner/QueryScanner interfaces,
-  │                                 # SearchStreamBundle, QueryStreamHandle, LoadErrorClassifier
+  ├── scan.go                       # ScanRuntime, RetainedScanRequest,
+  │                                 # SearchStreamBundle and QueryStreamHandle
   ├── wire.go                       # WireSpec, SearchWireSpec, QueryWireSpec
   ├── cursor.go                     # Search Iterator v2 cursor encoding/decoding
   └── error.go                      # ToMilvusError public error normalization
@@ -130,7 +130,7 @@ The resulting `*Graph` is immutable, reusable across concurrent runs, and expose
    - *Phase 2 (drain and close):* Drain all remaining in-flight workers from `doneCh` (immediately closing any late-registered streams) and wait on `closeWg` before returning. No worker goroutine or tracked stream remains live after `Run` exits.
 4. **Dynamic nesting depth and cycle guard:** `Executor.Run` propagates an immutable call stack (`graphs []uint64`, `maxDepth`, `pool`) in `ctx`. Sibling branches may execute the same subgraph concurrently without false positives, while recursive re-entry (`graph.id` already in ancestor `graphs`) or depth exceeding `MaxNestingDepth` (default `8`) fails immediately with an internal error.
 5. **Bounded worker-pool starvation prevention:** When `ExecConfig.PoolCap > 0`, a synchronous parent node calling a nested graph lends its acquired pool slot (`callerSlotKey`) directly to its child run rather than returning it to the shared pool, preventing unrelated siblings from starving the child.
-6. **Cost merging and trace:** `CostMerger` accumulates net `Result.Cost` deltas across completed nodes (zero for `ActionSkip`; failed runs are discarded). When `TraceEnabled` is set, `ExecutionTrace` records per-node `NodeTraceEvent`s including `Done`, `BypassSkipped`, `CascadeSkipped`, `Jumped`, `Failed`, and nested `SubTrace`.
+6. **Cost merging and trace:** `CostMerger` accumulates net `Result.Cost` deltas across completed nodes (zero for `ActionSkip`; failed runs are discarded). When `TraceEnabled` is set, `ExecutionTrace` records per-node `NodeTraceEvent`s including `Done`, `BypassSkipped`, `CascadeSkipped`, `Jumped`, `Failed`, and nested `SubTrace`. Nodes may attach a `NodeProfile` to their result to report `InputRows`, `OutputRows` and `OutputBytes` to both trace and observer. A nil profile means the node provided no measurements.
 
 ---
 
@@ -138,12 +138,18 @@ The resulting `*Graph` is immutable, reusable across concurrent runs, and expose
 
 ### 4.1 Three-Layer Recovery Model
 
-`StreamSearchNode` and `StreamQueryNode` own stream rebuilds. Batch and
-streaming reads both expose terminal scan failures to the same read policy.
+`shardScanner` owns stream rebuilds and batch fallback. A scan node supplies a
+callback that consumes one attempt into a private frame. Setup retries require
+a retryable View error. During receive, gRPC Unavailable also permits a retry.
+The runtime bounds attempts by `max(1, MaxRetries())` and retains the original
+receive errors for worker exclusion. A cancellation callback closes the handle
+to wake blocked receivers. After success, `CloseAndMeta` joins producers before
+reading the winning plans. The runtime merges execution features and fills in
+missing channel frontiers, including shards that returned no rows.
 
 | Layer | Responsibility and State | Failure / Fallback Contract |
 | --- | --- | --- |
-| **1. Scan** | `shardScanner` coordinates local retries with `shardViewQueryClient`. Stream setup and receive retries before output share the shard budget. A failed materialization can rebuild the stream with accumulated `RetryErrors` for failed-node exclusion and handoff bypass. | Only a terminal scan failure reaches the binding's `LoadErrorClassifier`. `QueryViewLoadError` probes load state only for `ErrQueryViewNotReady` or `ErrServiceUnavailable`. |
+| **1. Scan** | `shardScanner` coordinates local retries with `shardViewQueryClient`. Stream setup and receive retries before output share the shard budget. A failed materialization can rebuild the stream with accumulated `RetryErrors` for failed-node exclusion and handoff bypass. | The runtime converts terminal errors through `ToMilvusError`. `QueryViewLoadError` probes load state only for `ErrQueryViewNotReady` or `ErrServiceUnavailable`. |
 | **2. Logical read** | `runWithPolicy` owns AutoLoad, up to three non-iterator metadata invalidations, inconsistent requery recovery, optimized Search fallback and serial recall evaluation. Each attempt builds a fresh `dag.Attempt`. | The outer allowance includes the initial attempt and up to nine more. Nested lookups and retained reads propagate failure to the parent. A canceled parent returns `context.Cause(ctx)`. Exhaustion preserves the last actual outcome. |
 | **3. Host** | `RetryHooks.WrapAttempt` schedules a fresh DQL task. Upsert combines `WrapRetryLoop` and `WrapAttempt` with `taskmodel.RunDMLReadRetry`. `ExecuteDQL` owns admission retries for individual items. | Readiness and retry backoff occupy no DQL worker or DML execution slot. Only the host can retry a mutation. |
 
@@ -229,12 +235,12 @@ All frames and their embedded protobufs, slices, and maps are immutable once pub
 
 | Node | Kind | Input → Output | Responsibilities and Failure Contract |
 | --- | --- | --- | --- |
-| `BatchSearchScanNode` | `KindScan` | `CompiledSearchPlan` (+ optional `*PackedPlaceholder`) → `*SearchBatch` | Clones the search request, applies `*PackedPlaceholder`, delegates single/Hybrid batch fanout (replica routing, hedging, Two-Stage FilterOnly + `QueryHook`, shard retries) to `frame.SearchScanner`, and normalizes terminal errors through `LoadErrorClassifier`. |
-| `StreamSearchNode` | `KindScan` | `CompiledSearchPlan` (+ optional `*PackedPlaceholder`) → `*SearchFrame` | Self-contained streaming Search: opens single/Hybrid `*SearchStreamBundle` inside a `for attempt` (`max(1, MaxRetries)`) rebuild loop, consumes sub-streams concurrently (canceling and joining siblings on first error), enforces `preserveCandidates` (Hybrid GroupBy), `Offset=0` cloning (GroupBy+OrderBy), chunk validation, `MaxOutputSize`, and `CloseAndMeta()` metadata merge. Accumulates raw `RetryErrors` across attempts and classifies only terminal exhaustion via `LoadErrorClassifier`. |
-| `BatchQueryScanNode` | `KindScan` | `CompiledQueryPlan` → `*QueryBatch` | Delegates batch Query fanout to `frame.QueryScanner`, records `ChannelSnapshots` for all winning shards (including empty shards), and classifies terminal errors via `LoadErrorClassifier`. |
-| `StreamQueryNode` | `KindScan` | `CompiledQueryPlan` → `*QueryBatch` | Self-contained streaming Query: opens `*QueryStreamHandle` inside a `for attempt` (`max(1, MaxRetries)`) loop, performs `drainOrderBy` duplicate-PK checking on ungrouped OrderBy, validates chunks/`ComputedResults`/`HasMoreResult`/`MaxOutputSize`, merges `CloseAndMeta()` snapshots/feature bits, and classifies terminal exhaustion via `LoadErrorClassifier`. |
-| `RetainedRequeryNode` | `KindRequery` | `*SearchFrame` → `*FieldBatch` | Selects candidate or winning PKs and skips an empty set. The client runs an unlimited raw `QueryRead` with `TimeSpec.Retained`. `shardScanner` skips Phase 1 and reuses the original WAL replica, workers, selections, View version, MVCC pair and read schema. The node returns only its net storage cost. |
-| `QueryPercentileAggNode` | `KindRequery` | `*QueryBatch` → `*QueryFrame` | Runs two-phase exact percentile aggregation via `internal/agg` and a retained-plan rescan callback (cloning `plannedRetrieve`, preserving predicates/TTL, rewriting aggregates, clearing OrderBy, setting `Limit=-1`, reusing `[]ShardPlan`). Second-round failures abort without view reselection; `ReadUsage` merges validity bits with round one before rounding. |
+| `BatchSearchScanNode` | `KindScan` | `CompiledSearchPlan` (+ optional `*PackedPlaceholder`) → `*SearchBatch` | Applies the packed placeholder to a private request, calls `SearchBatch`, and records the raw results, read usage and winning plans. |
+| `StreamSearchNode` | `KindScan` | `CompiledSearchPlan` (+ optional `*PackedPlaceholder`) → `*SearchFrame` | Calls `SearchStream` with a callback that consumes single or Hybrid results, joins siblings on failure, preserves Hybrid GroupBy candidates and enforces the output limit. GroupBy with OrderBy sends offset zero and retains the final window. |
+| `BatchQueryScanNode` | `KindScan` | `CompiledQueryPlan` → `*QueryBatch` | Calls `QueryBatch` and materializes per-shard rows, snapshots, cost and optional read usage. |
+| `StreamQueryNode` | `KindScan` | `CompiledQueryPlan` → `*QueryBatch` | Calls `QueryStream` with a callback that validates chunks, computed columns, truncation and output size. It drains ungrouped OrderBy streams for duplicate-PK checking. |
+| `RetainedRequeryNode` | `KindRequery` | `*SearchFrame` → `*FieldBatch` | Selects candidate or winning PKs and skips an empty set. The refill builds an unlimited PK plan, calls `ScanRetained` on the winning selection and uses raw Query reduction. The node reports only the additional storage cost. Its optional profile counts requested PKs, returned rows and the encoded sizes of the returned field columns. |
+| `QueryPercentileAggNode` | `KindRequery` | `*QueryBatch` → `*QueryFrame` | Runs exact percentile aggregation on the selected page. `ScanRetained` clones each planned request, preserves predicates and TTL, replaces aggregates, clears OrderBy and sets `Limit=-1`. The node adds second-round costs and merges validity bits before rounding. Failures propagate without view reselection. |
 
 ### 6.4 Search Compute (`frame.KindCompute`)
 

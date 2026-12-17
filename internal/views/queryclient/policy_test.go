@@ -128,7 +128,7 @@ func TestReadPolicyIteratorReload(t *testing.T) {
 				require.Equal(t, stamp, read.BarrierMVCC)
 				if n == 1 {
 					first = read
-					return readAttempt(t, n, read.classify(ctx, viewerror.NewViewNotFound("released")))
+					return readAttempt(t, n, c.scanner.classifyLoadError(ctx, read.ReadBinding, viewerror.NewViewNotFound("released")))
 				}
 				require.Same(t, first, read)
 				return readAttempt(t, n, merr.ErrQueryViewNotReady)

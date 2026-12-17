@@ -19,6 +19,7 @@ package queryclient
 import (
 	"context"
 
+	"github.com/bytedance/mockey"
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -56,7 +57,8 @@ func (t *searchFixture) consumeSearchResultStream(stream searchreducestream.Redu
 
 func (t *searchFixture) consumeHybridResultStreams(streams []searchreducestream.ReduceStream, _ func(*internalpb.SearchResults)) ([]*milvuspb.SearchResults, []searchScoreInfo, error) {
 	client := &fakeShardScanner{searchResult: &searchScanResult{SubStreams: streams}}
-	scan := nodes.StreamSearchNode{Plan: t.searchScanPlan(), Scanner: client}
+	defer mockey.Mock((*shardScanner).scanSearch).To(client.scanSearch).Build().UnPatch()
+	scan := nodes.StreamSearchNode{Plan: t.searchScanPlan(), Scanner: client.runtime(nil)}
 	ctx := t.TraceCtx()
 	if ctx == nil {
 		ctx = context.TODO()

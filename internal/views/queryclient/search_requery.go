@@ -20,9 +20,12 @@ import (
 	"context"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
+	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
+	"github.com/milvus-io/milvus/internal/views/queryclient/nodes"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -75,13 +78,39 @@ func (t *searchCompiler) fetchFields(ctx context.Context, meta frame.ExecutionMe
 	if meta.Plans == nil || meta.Binding == nil {
 		return nil, zero, merr.WrapErrServiceInternalMsg("missing retained search plans")
 	}
-	r, err := t.client.Query(ctx, &QueryRequest{
+	b := meta.Binding
+	pk := t.schema.PkField
+	if err := validateIDsType(pk, ids); err != nil {
+		return nil, zero, err
+	}
+	req := &QueryRequest{
 		ReadRequest: ReadRequest{
-			DBName: meta.Binding.DBName, CollectionName: meta.Binding.ResolvedCollectionName,
+			DBName: b.DBName, CollectionName: b.ResolvedCollectionName,
 			Time: TimeSpec{Retained: &meta}, OutputFields: fields, Timezone: t.resolvedTimezoneStr, CollectReadUsage: t.request.CollectReadUsage,
 			Wire: WireOptions{Raw: true, NotReturnAllMeta: t.request.Wire.NotReturnAllMeta},
 		},
-		Purpose: QueryRead, IDs: ids, Limit: typeutil.Unlimited, Username: t.request.Username,
+		Purpose: QueryRead, IDs: ids, Limit: typeutil.Unlimited, Username: t.request.Username, IgnoreGrowing: t.request.IgnoreGrowing,
+	}
+	plan := planparserv2.CreateRequeryPlan(pk, ids)
+	plan.GetQuery().Limit = req.Limit
+	var projection QueryProjection
+	if err := projection.Prepare(req, t.schema, plan); err != nil {
+		return nil, zero, err
+	}
+	retrieve, err := req.retrieveRequest(ctx, b, t.schema, plan, plan.OutputFieldIds, reduce.IReduceNoOrder)
+	if err != nil {
+		return nil, zero, err
+	}
+	batch, err := t.client.scanner.ScanRetained(ctx, frame.RetainedScanRequest{
+		Binding: b, Plans: meta.Plans, Req: retrieve, Purpose: frame.QueryRetained,
+	})
+	if err != nil {
+		return nil, zero, err
+	}
+	r, err := nodes.ReduceRetainedRequery(ctx, batch, frame.QueryWireSpec{
+		WireSpec:       frame.WireSpec{Timezone: req.Timezone},
+		OutputFieldIDs: FilterSystemFields(retrieve.OutputFieldsId), OutputFields: projection.OutputFields,
+		CollectionName: req.CollectionName, PrimaryFieldName: pk.GetName(),
 	})
 	if err != nil {
 		return nil, zero, err

@@ -27,10 +27,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-// LoadErrorClassifier checks the selected collection and partitions only after
-// a scan has exhausted its recovery options.
-type LoadErrorClassifier func(context.Context, error) error
-
 // Plans are immutable across stream attempts. The request carries the worker
 // window, which can differ from the user's final window for ORDER BY.
 type CompiledSearchPlan struct {
@@ -54,23 +50,42 @@ type CompiledQueryPlan struct {
 	MaxOutputSize          int64
 }
 
+// Each stream callback materializes one attempt. The runtime owns retries,
+// cancellation, closing the streams and publishing the winning plans.
 type SearchScanner interface {
 	SearchBatch(context.Context, CompiledSearchPlan) ([]*internalpb.SearchResults, []ShardPlan, error)
-	SearchStream(context.Context, CompiledSearchPlan, []error) (*SearchStreamBundle, error)
-	MaxRetries() int
+	SearchStream(context.Context, CompiledSearchPlan, func(context.Context, *SearchStreamBundle) (*SearchFrame, error)) (*SearchFrame, error)
 }
 
 type QueryScanner interface {
 	QueryBatch(context.Context, CompiledQueryPlan) ([]*internalpb.RetrieveResults, []ShardPlan, error)
-	QueryStream(context.Context, CompiledQueryPlan, []error) (*QueryStreamHandle, error)
-	MaxRetries() int
+	QueryStream(context.Context, CompiledQueryPlan, func(context.Context, *QueryStreamHandle) (*QueryBatch, error)) (*QueryBatch, error)
 }
 
-// Scanner combines the narrow contracts for clients implementing both reads.
-type Scanner interface {
+// RetainedScanRequest uses exactly the parent selection, including a non-nil
+// empty slice. Candidate scans replace only the planned percentile targets.
+type RetainedScanRequest struct {
+	Binding              *ReadBinding
+	Plans                []ShardPlan
+	Req                  *internalpb.RetrieveRequest
+	Purpose              QueryPurpose
+	PercentileCandidates bool
+	SkipLoadClassify     bool
+}
+
+type RetainedScanner interface {
+	ScanRetained(context.Context, RetainedScanRequest) (*QueryBatch, error)
+}
+
+// ScanRuntime exposes materialized results and terminal Milvus errors. Only
+// an ordinary scan can select a new view or retry failed workers.
+type ScanRuntime interface {
 	SearchScanner
 	QueryScanner
+	RetainedScanner
 }
+
+type Scanner = ScanRuntime
 
 var (
 	_ dag.WakeableStream = (*SearchStreamBundle)(nil)

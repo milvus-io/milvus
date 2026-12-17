@@ -11,7 +11,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-// ToMilvusError shares the terminal error boundary with stream consumers.
+// ToMilvusError converts a terminal failure after transport recovery.
 func ToMilvusError(err error) error {
 	return frame.ToMilvusError(err)
 }
@@ -40,8 +40,6 @@ func QueryViewLoadError(ctx context.Context, client LoadInfoClient, collectionID
 	return queryErr
 }
 
-func (c *viewQueryClient) classifyLoadError(binding *frame.ReadBinding) frame.LoadErrorClassifier {
-	return func(ctx context.Context, err error) error {
-		return QueryViewLoadError(ctx, c.cfg.LoadInfoClient, binding.CollectionID, binding.PartitionIDs, err)
-	}
+func (c *shardScanner) classifyLoadError(ctx context.Context, binding *frame.ReadBinding, err error) error {
+	return QueryViewLoadError(ctx, c.loadInfo, binding.CollectionID, binding.PartitionIDs, err)
 }

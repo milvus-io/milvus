@@ -19,8 +19,11 @@ package nodes
 import (
 	"context"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/agg"
+	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/util/queryutil"
 	"github.com/milvus-io/milvus/internal/views/queryclient/dag"
 	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
@@ -65,13 +68,40 @@ func QueryGroupAggNode(id dag.NodeID, input dag.Ref[*frame.QueryBatch], spec Gro
 	})
 }
 
-// PercentileRescan binds a candidate reader to the winning plans and a
-// private copy of the first pass's counters.
-type PercentileRescan func(*frame.QueryMeta) agg.PercentileRescan
+// The first pass is a published input. Only the selected page can add a
+// second pass, and its counters must stay private to this invocation.
+func percentileRescan(scanner frame.RetainedScanner, spec GroupSpec, meta *frame.QueryMeta) agg.PercentileRescan {
+	return func(ctx context.Context, scans []*planpb.Aggregate) (*agg.FinalAggregationResult, error) {
+		batch, err := scanner.ScanRetained(ctx, frame.RetainedScanRequest{
+			Binding: meta.Binding, Plans: meta.Plans, Purpose: frame.QueryPercentile, PercentileCandidates: true,
+			Req: &internalpb.RetrieveRequest{
+				GroupByFieldIds: spec.GroupByFieldIDs, Aggregates: scans, CollectQueryReadUsage: meta.ReadUsage != nil,
+			},
+		})
+		if err != nil {
+			return nil, err
+		}
+		if meta.ReadUsage != nil {
+			meta.ReadUsage = proto.CloneOf(meta.ReadUsage)
+			if err := querymeter.AddReadUsage(meta.ReadUsage, batch.ReadUsage); err != nil {
+				return nil, err
+			}
+		}
+		meta.ScanCost.ScannedRemoteBytes += batch.ScanCost.ScannedRemoteBytes
+		meta.ScanCost.ScannedTotalBytes += batch.ScanCost.ScannedTotalBytes
+		meta.RelatedDataSize += batch.RelatedDataSize
+		reducer := agg.NewGroupAggReducer(spec.GroupByFieldIDs, scans, -1, spec.Schema)
+		parts, err := reducer.DecodeInternalResults(batch.Results)
+		if err != nil {
+			return nil, err
+		}
+		return reducer.ReduceForFinal(ctx, parts)
+	}
+}
 
 // QueryPercentileAggNode selects whole groups and their transient state
 // references together. Only the selected page may trigger a retained read.
-func QueryPercentileAggNode(id dag.NodeID, input dag.Ref[*frame.QueryBatch], spec GroupSpec, order OrderSpec, limit, offset int64, rescan PercentileRescan) dag.Node[*frame.QueryFrame] {
+func QueryPercentileAggNode(id dag.NodeID, input dag.Ref[*frame.QueryBatch], spec GroupSpec, order OrderSpec, limit, offset int64, scanner frame.RetainedScanner) dag.Node[*frame.QueryFrame] {
 	return queryNode(id, frame.KindRequery, input, func(ctx context.Context, b *frame.QueryBatch) (*frame.QueryFrame, error) {
 		reducer := agg.NewGroupAggReducer(spec.GroupByFieldIDs, spec.Aggregates, -1, spec.Schema)
 		partials, err := reducer.DecodeInternalResults(b.Results)
@@ -88,8 +118,8 @@ func QueryPercentileAggNode(id dag.NodeID, input dag.Ref[*frame.QueryBatch], spe
 		}
 		meta := b.QueryMeta
 		var read agg.PercentileRescan
-		if rescan != nil {
-			read = rescan(&meta)
+		if scanner != nil {
+			read = percentileRescan(scanner, spec, &meta)
 		}
 		raw, err := spec.OutputMap.FinalizePercentiles(ctx, selected, len(spec.GroupByFieldIDs), read)
 		if err != nil {

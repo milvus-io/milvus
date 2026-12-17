@@ -40,12 +40,12 @@ func addCost(total, delta any) (any, error) {
 func TestJumpAndJoins(t *testing.T) {
 	var b Builder
 	root := Add(&b, NewFuncNode(NodeSpec{ID: "route", JumpTargets: []NodeID{"left", "right", "extra"}}, func(context.Context, *ExecContext, Inputs) (Result[int], error) {
-		return JumpWithCost(20, 5, "left", "extra"), nil
+		return JumpWithCost(20, 5, "left", "extra").WithProfile(NodeProfile{OutputRows: 20}), nil
 	}))
 	left := Add(&b, NewFuncNode(NodeSpec{ID: "left"}.WithDeps(root), func(_ context.Context, _ *ExecContext, in Inputs) (Result[int], error) {
 		assert.True(t, IsShared(in, root))
 		val, err := MustRead(in, root)
-		return Result[int]{Action: ActionSkip, Output: val, Cost: 99}, err
+		return Result[int]{Action: ActionSkip, Output: val, Cost: 99, Profile: &NodeProfile{}}, err
 	}))
 	right := Add(&b, NewFuncNode(NodeSpec{ID: "right"}.WithDeps(root), func(context.Context, *ExecContext, Inputs) (Result[int], error) {
 		panic("unselected branch ran")
@@ -57,7 +57,7 @@ func TestJumpAndJoins(t *testing.T) {
 		x, err := MustRead(in, mandatory)
 		assert.NoError(t, err)
 		y, err := MustRead(in, merged)
-		return Continue(x+y, 4), err
+		return Continue(x+y, 4).WithProfile(NodeProfile{InputRows: 2, OutputRows: 1, OutputBytes: 8}), err
 	}))
 	// route produced data but did not activate its direct edge to any.
 	anyBranch := Add(&b, NewFuncNode(NodeSpec{ID: "any", Join: JoinAny}.WithDeps(root, right, extra), func(_ context.Context, _ *ExecContext, in Inputs) (Result[int], error) {
@@ -86,11 +86,29 @@ func TestJumpAndJoins(t *testing.T) {
 	}
 	require.Len(t, events, 8)
 	require.Equal(t, Jumped, events["route"].Status)
+	require.Equal(t, &NodeProfile{OutputRows: 20}, events["route"].Profile)
 	require.Equal(t, []NodeID{"left", "extra"}, events["route"].JumpTo)
 	require.Equal(t, BypassSkipped, events["left"].Status)
 	require.Nil(t, events["left"].Cost)
+	require.Equal(t, &NodeProfile{}, events["left"].Profile)
 	require.Equal(t, CascadeSkipped, events["right"].Status)
+	require.Nil(t, events["right"].Profile)
+	require.Nil(t, events["extra"].Profile)
 	require.Equal(t, Done, events["result"].Status)
+	require.Equal(t, &NodeProfile{InputRows: 2, OutputRows: 1, OutputBytes: 8}, events["result"].Profile)
+}
+
+func TestFailedNodeProfileWithoutTrace(t *testing.T) {
+	var b Builder
+	Add(&b, NewFuncNode(NodeSpec{ID: "read"}, func(context.Context, *ExecContext, Inputs) (Result[int], error) {
+		return Continue(0).WithProfile(NodeProfile{InputRows: 5}), merr.ErrServiceUnavailable
+	}))
+	var event NodeTraceEvent
+	e := NewExecutor(ExecConfig{Observer: func(_ context.Context, ev NodeTraceEvent) { event = ev }})
+	_, err := e.Run(t.Context(), build(t, &b, "read"))
+	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	require.Equal(t, Failed, event.Status)
+	require.Equal(t, &NodeProfile{InputRows: 5}, event.Profile)
 }
 
 func TestCascadeIsIterative(t *testing.T) {

@@ -104,7 +104,7 @@ func (e *Executor) Run(ctx context.Context, g *Graph, args ...InputValue) (*RunR
 		c := <-s.doneCh
 		s.workerDone(c)
 		_ = s.streams.register(c.result.Output, c.v.mode, c.result.Action)
-		s.record(ctx, c.v, NodeTraceEvent{Status: Failed, Err: err})
+		s.record(ctx, c.v, NodeTraceEvent{Status: Failed, Err: err, Profile: c.result.Profile})
 	}
 	closeErr := s.streams.wait()
 	if cause := context.Cause(ctx); cause != nil {
@@ -305,12 +305,12 @@ func (s *scheduler) complete(ctx context.Context, c completion) error {
 		}
 	}
 	if err != nil {
-		s.record(ctx, v, NodeTraceEvent{Status: Failed, Err: err})
+		s.record(ctx, v, NodeTraceEvent{Status: Failed, Err: err, Profile: r.Profile})
 		return err
 	}
 	state := &s.states[v.index]
 	state.done, state.value = true, r.Output
-	s.record(ctx, v, NodeTraceEvent{Status: status, JumpTo: r.JumpTo, Cost: r.Cost, SubTrace: r.SubTrace})
+	s.record(ctx, v, NodeTraceEvent{Status: status, JumpTo: r.JumpTo, Cost: r.Cost, Profile: r.Profile, SubTrace: r.SubTrace})
 	return s.propagate(ctx, v, targets)
 }
 

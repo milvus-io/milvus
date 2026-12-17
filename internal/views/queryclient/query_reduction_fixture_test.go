@@ -58,7 +58,7 @@ func NewQueryPipeline(
 	aggregates []*planpb.Aggregate,
 	outputMap *agg.AggregationFieldMap,
 	outputFieldIDs []int64,
-	rescanPercentile agg.PercentileRescan,
+	scanner frame.RetainedScanner,
 	postProcessPlan *chain.QueryPostProcessPlan,
 ) (*QueryPipeline, error) {
 	var b dag.Builder
@@ -69,7 +69,7 @@ func NewQueryPipeline(
 	}
 	output, name, err := AddQueryReduction(&b, input, schema, limit, offset, reduceType, orderByFields,
 		groupByFieldIDs, aggregates, outputMap, outputFieldIDs,
-		func(*frame.QueryMeta) agg.PercentileRescan { return rescanPercentile }, postProcessPlan)
+		scanner, postProcessPlan)
 	if err != nil {
 		return nil, err
 	}

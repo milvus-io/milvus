@@ -17,111 +17,15 @@
 package nodes
 
 import (
-	"context"
 	"slices"
-
-	"github.com/cockroachdb/errors"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/queryutil"
-	"github.com/milvus-io/milvus/internal/views/queryclient/dag"
-	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
-	"github.com/milvus-io/milvus/internal/views/viewerror"
-	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
-
-func terminalScanError(ctx context.Context, classify frame.LoadErrorClassifier, err error) error {
-	err = frame.ToMilvusError(err)
-	if classify != nil && errors.IsAny(err, merr.ErrQueryViewNotReady, merr.ErrServiceUnavailable) {
-		return classify(ctx, err)
-	}
-	return err
-}
-
-type scanStream interface {
-	dag.WakeableStream
-	CloseAndMeta() ([]frame.ShardPlan, error)
-}
-
-// consumeAttempt joins the cancellation callback as well as the receivers.
-// A synchronous deferred Close alone cannot wake a blocked Recv.
-func consumeAttempt[S scanStream, T any](ctx context.Context, stream S, consume func(S) (T, error)) (out T, plans []frame.ShardPlan, recvErr, closeErr error) {
-	done := make(chan struct{})
-	stop := context.AfterFunc(ctx, func() {
-		defer close(done)
-		_ = stream.Close()
-	})
-	defer func() {
-		if !stop() {
-			<-done
-		}
-		if recvErr != nil || ctx.Err() != nil {
-			closeErr = stream.Close()
-		} else {
-			plans, closeErr = stream.CloseAndMeta()
-		}
-	}()
-	out, recvErr = consume(stream)
-	return
-}
-
-// scanStreamAttempts owns one logical stream. Never convert worker errors
-// before retry: the shard client needs the original worker and replica IDs.
-func scanStreamAttempts[S scanStream, T any](ctx context.Context, retries int, classify frame.LoadErrorClassifier,
-	open func([]error) (S, error), consume func(S) (T, error),
-) (T, []frame.ShardPlan, error) {
-	var zero T
-	var retryErrors []error
-	var lastErr error
-	for attempt := 0; attempt < max(1, retries); attempt++ {
-		if err := ctx.Err(); err != nil {
-			return zero, nil, err
-		}
-		stream, err := open(retryErrors)
-		if err != nil {
-			if ctx.Err() != nil {
-				return zero, nil, ctx.Err()
-			}
-			lastErr = err
-			// Some transports expose retryable ViewErrors during setup.
-			// These consume budget but do not identify a failed receiver.
-			if viewerror.AsViewError(err).IsRetryable() {
-				continue
-			}
-			break
-		}
-
-		out, plans, recvErr, closeErr := consumeAttempt(ctx, stream, consume)
-		if closeErr != nil && recvErr != nil {
-			mlog.Warn(ctx, "failed to close result stream after receive failure", mlog.Err(closeErr))
-		}
-		if err := ctx.Err(); err != nil {
-			return zero, nil, err
-		}
-		if recvErr == nil {
-			if closeErr != nil {
-				return zero, nil, closeErr
-			}
-			return out, plans, nil
-		}
-		lastErr = recvErr
-		if !viewerror.AsViewError(recvErr).IsRetryable() && status.Code(recvErr) != codes.Unavailable {
-			break
-		}
-		retryErrors = append(retryErrors, recvErr)
-	}
-	err := terminalScanError(ctx, classify, lastErr)
-	if ctx.Err() != nil {
-		return zero, nil, ctx.Err()
-	}
-	return zero, nil, err
-}
 
 // AppendPKs switches the IDs oneof on a type change, discarding previous IDs.
 // Grouped Query can omit IDs, but must do so consistently across nonempty chunks.

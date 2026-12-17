@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/queryclient/dag"
 	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func TestProjectSearchFieldsDoesNotChangeReducedColumns(t *testing.T) {
@@ -131,6 +132,7 @@ func TestReconstructStructFieldNames(t *testing.T) {
 
 func TestRetainedRequeryCostAndSkip(t *testing.T) {
 	delta := segcore.StorageCost{ScannedRemoteBytes: 2, ScannedTotalBytes: 4}
+	column := longs(101, 8, 9)
 	var requested *schemapb.IDs
 	var columns []string
 	var calls int
@@ -138,7 +140,7 @@ func TestRetainedRequeryCostAndSkip(t *testing.T) {
 		calls++
 		requested = proto.Clone(ids).(*schemapb.IDs)
 		columns = slices.Clone(names)
-		return &frame.FieldBatch{Source: frame.FieldsFromRetainedRead}, delta, nil
+		return &frame.FieldBatch{Source: frame.FieldsFromRetainedRead, Fields: []*schemapb.FieldData{column}}, delta, nil
 	}
 	var b dag.Builder
 	in := dag.AddInput[*frame.SearchFrame](&b, "reduced")
@@ -174,6 +176,9 @@ func TestRetainedRequeryCostAndSkip(t *testing.T) {
 		require.Equal(t, []string{"val"}, columns)
 		require.Equal(t, delta, out.Cost)
 		require.Equal(t, delta, searchEvent(t, out, fields.NodeID()).Cost)
+		require.Equal(t, &dag.NodeProfile{
+			InputRows: int64(typeutil.GetSizeOfIDs(tc.ids)), OutputRows: 2, OutputBytes: int64(proto.Size(column)),
+		}, searchEvent(t, out, fields.NodeID()).Profile)
 	}
 	require.Equal(t, 3, calls)
 	var failed dag.Builder

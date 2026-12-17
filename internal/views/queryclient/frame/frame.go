@@ -26,6 +26,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/featureusage"
+	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/queryclient/dag"
 	"github.com/milvus-io/milvus/internal/views/qviews"
@@ -97,15 +98,24 @@ type ExecutionMeta struct {
 }
 
 func NewExecutionMeta(binding *ReadBinding, plans []ShardPlan) ExecutionMeta {
-	m := ExecutionMeta{Binding: binding, Plans: plans}
-	if plans != nil {
+	m := ExecutionMeta{Binding: binding}
+	m.AttachPlans(plans)
+	return m
+}
+
+// AttachPlans fills in frontiers for empty shards after all producers stop.
+// A timestamp reported by a Search chunk takes precedence over the plan.
+func (m *ExecutionMeta) AttachPlans(plans []ShardPlan) {
+	m.Plans = plans
+	if plans != nil && m.ChannelSnapshots == nil {
 		m.ChannelSnapshots = make(map[string]uint64, len(plans))
-		for _, p := range plans {
-			m.FeatureBits |= ExecutionSummaryFeatureBits(p.ExecutionSummary)
+	}
+	for _, p := range plans {
+		m.FeatureBits |= ExecutionSummaryFeatureBits(p.ExecutionSummary)
+		if _, ok := m.ChannelSnapshots[p.ShardID.VChannel]; !ok {
 			m.ChannelSnapshots[p.ShardID.VChannel] = max(p.Mvcc.GetGrowingTimetick(), p.Mvcc.GetTransformingTimetick())
 		}
 	}
-	return m
 }
 
 type QueryPurpose uint8
@@ -152,6 +162,19 @@ func NewQueryBatch(results []*internalpb.RetrieveResults, binding *ReadBinding, 
 		b.RelatedDataSize += r.GetCostAggregation().GetTotalRelatedDataSize()
 	}
 	return b
+}
+
+// CollectReadUsage retains unrounded validity counts. An empty metered
+// selection reports explicit zero usage, while an unmetered read keeps nil.
+func (b *QueryBatch) CollectReadUsage() error {
+	usage := &internalpb.QueryReadUsage{}
+	for _, r := range b.Results {
+		if err := querymeter.AddReadUsage(usage, r.GetCostAggregation().GetQueryReadUsage()); err != nil {
+			return err
+		}
+	}
+	b.ReadUsage = usage
+	return nil
 }
 
 // QueryFrame keeps computed fields and element indices on the same

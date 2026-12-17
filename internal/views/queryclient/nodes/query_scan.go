@@ -25,7 +25,6 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/util/queryutil"
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/views/queryclient/dag"
@@ -36,10 +35,9 @@ import (
 )
 
 type BatchQueryScanNode struct {
-	ID       dag.NodeID
-	Plan     frame.CompiledQueryPlan
-	Scanner  frame.QueryScanner
-	Classify frame.LoadErrorClassifier
+	ID      dag.NodeID
+	Plan    frame.CompiledQueryPlan
+	Scanner frame.QueryScanner
 }
 
 func (n BatchQueryScanNode) Spec() dag.NodeSpec {
@@ -49,7 +47,7 @@ func (n BatchQueryScanNode) Spec() dag.NodeSpec {
 func (n BatchQueryScanNode) Run(ctx context.Context, _ *dag.ExecContext, _ dag.Inputs) (dag.Result[*frame.QueryBatch], error) {
 	results, plans, err := n.Scanner.QueryBatch(ctx, n.Plan)
 	if err != nil {
-		return dag.Result[*frame.QueryBatch]{}, terminalScanError(ctx, n.Classify, err)
+		return dag.Result[*frame.QueryBatch]{}, err
 	}
 	if plans == nil {
 		plans = n.Plan.Binding.RetainedPlans
@@ -61,11 +59,8 @@ func (n BatchQueryScanNode) Run(ctx context.Context, _ *dag.ExecContext, _ dag.I
 func finishQueryScan(plan frame.CompiledQueryPlan, batch *frame.QueryBatch) (dag.Result[*frame.QueryBatch], error) {
 	batch.Public = plan.Public
 	if plan.Request.GetCollectQueryReadUsage() {
-		batch.ReadUsage = &internalpb.QueryReadUsage{}
-		for _, result := range batch.Results {
-			if err := querymeter.AddReadUsage(batch.ReadUsage, result.GetCostAggregation().GetQueryReadUsage()); err != nil {
-				return dag.Result[*frame.QueryBatch]{}, err
-			}
+		if err := batch.CollectReadUsage(); err != nil {
+			return dag.Result[*frame.QueryBatch]{}, err
 		}
 	}
 	if plan.OnScanned != nil {
@@ -83,26 +78,16 @@ func (n StreamQueryNode) Spec() dag.NodeSpec {
 }
 
 func (n StreamQueryNode) Run(ctx context.Context, _ *dag.ExecContext, _ dag.Inputs) (dag.Result[*frame.QueryBatch], error) {
-	var fallback *frame.QueryBatch
-	result, plans, err := scanStreamAttempts(ctx, n.Scanner.MaxRetries(), n.Classify,
-		func(previous []error) (*frame.QueryStreamHandle, error) {
-			return n.Scanner.QueryStream(ctx, n.Plan, previous)
-		},
-		func(h *frame.QueryStreamHandle) (*internalpb.RetrieveResults, error) {
-			if h.Batch != nil {
-				fallback = h.Batch
-				return nil, nil
-			}
-			return ConsumeQueryResultStream(h.Stream, n.Plan.Request, n.Plan.MaxOutputSize)
-		})
+	batch, err := n.Scanner.QueryStream(ctx, n.Plan, func(_ context.Context, h *frame.QueryStreamHandle) (*frame.QueryBatch, error) {
+		result, err := ConsumeQueryResultStream(h.Stream, n.Plan.Request, n.Plan.MaxOutputSize)
+		if err != nil {
+			return nil, err
+		}
+		return frame.NewQueryBatch([]*internalpb.RetrieveResults{result}, n.Plan.Binding, nil, n.Plan.Purpose), nil
+	})
 	if err != nil {
 		return dag.Result[*frame.QueryBatch]{}, err
 	}
-	if fallback != nil {
-		return finishQueryScan(n.Plan, fallback)
-	}
-	batch := frame.NewQueryBatch([]*internalpb.RetrieveResults{result}, n.Plan.Binding, plans, n.Plan.Purpose)
-	result.FeatureBits = batch.FeatureBits
 	return finishQueryScan(n.Plan, batch)
 }
 

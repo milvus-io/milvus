@@ -19,6 +19,8 @@ package queryclient
 import (
 	"context"
 
+	"github.com/bytedance/mockey"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/agg"
 	"github.com/milvus-io/milvus/internal/views/queryclient/dag"
@@ -34,7 +36,7 @@ type queryScanFixture struct {
 	*internalpb.RetrieveRequest
 	schema              *schemaInfo
 	request             *milvuspb.QueryRequest
-	scanner             frame.QueryScanner
+	scanner             *fakeShardScanner
 	resultBuf           *typeutil.ConcurrentSet[*internalpb.RetrieveResults]
 	queryViewPlans      []frame.ShardPlan
 	scanMeta            frame.QueryMeta
@@ -75,10 +77,10 @@ func (t *queryScanFixture) Execute(ctx context.Context) error {
 	case t.queryViewPlans != nil:
 		plan.Purpose = frame.QueryRetained
 	}
+	defer mockey.Mock((*shardScanner).scanQuery).To(t.scanner.scanQuery).Build().UnPatch()
 	scan := nodes.BatchQueryScanNode{
 		ID: "query_scan", Plan: plan,
-		Scanner:  t.scanner,
-		Classify: scanClassifier(t.loadInfo, binding),
+		Scanner: t.scanner.runtime(t.loadInfo),
 	}
 	// Pin the selection and chunk size for the entire retry loop. Retained
 	// reads, per-shard billing and percentile rescans all require a batch.
@@ -101,59 +103,57 @@ func (t *queryScanFixture) Execute(ctx context.Context) error {
 	return nil
 }
 
-func scanClassifier(client LoadInfoClient, binding *frame.ReadBinding) frame.LoadErrorClassifier {
-	return (&viewQueryClient{cfg: ViewQueryClientConfig{LoadInfoClient: client}}).classifyLoadError(binding)
-}
-
 func (t *searchFixture) searchReadBinding() *frame.ReadBinding {
 	t.compile()
 	return t.binding
 }
 func (t *searchFixture) Execute(ctx context.Context) error { return t.executeByQueryView(ctx) }
 func (t *searchFixture) searchScanPlan() frame.CompiledSearchPlan {
-	return frame.CompiledSearchPlan{
+	plan := frame.CompiledSearchPlan{
 		Request: t.SearchRequest, Binding: t.searchReadBinding(), Scores: searchLayout(t.compile()).Scores,
-		OrderBy: len(t.orderByFields) > 0, Reduce: frame.SearchReduceSpec{Aggregation: t.aggCtx != nil},
+		OrderBy: len(t.orderByFields) > 0,
+		Reduce: frame.SearchReduceSpec{
+			QueryInfos: t.queryInfos, ReduceOffset: t.GetOffset(), Aggregation: t.aggCtx != nil,
+		},
 		ReduceStreamChunkBytes: paramtable.Get().ProxyCfg.ReduceStreamChunkBytes.GetAsInt(),
 		MaxOutputSize:          paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64(),
 	}
+	// Chunk-only fixtures have no collection schema or batch reducer.
+	if t.schema != nil {
+		plan.Reduce.Schema, plan.Reduce.PKType = t.schema.CollectionSchema, t.schema.PkField.GetDataType()
+	}
+	return plan
 }
 
 func (t *searchFixture) executeByQueryView(ctx context.Context) error {
 	if t.resultBuf == nil {
 		t.resultBuf = typeutil.NewConcurrentSet[*internalpb.SearchResults]()
 	}
+	defer mockey.Mock((*shardScanner).scanSearch).To(t.scanner.scanSearch).Build().UnPatch()
 	scan := nodes.BatchSearchScanNode{
 		ID: "search_scan", Plan: t.searchScanPlan(),
-		Scanner:  t.scanner,
-		Classify: scanClassifier(t.loadInfo, t.binding),
+		Scanner: t.scanner.runtime(t.loadInfo),
 	}
-	// A scanner can select a batch even when streaming is allowed.
-	// Keep that batch raw until PostExecute, just like an explicit batch read.
-	var batch *frame.SearchBatch
 	if !t.GetCollectSearchReadUsage() && paramtable.Get().ProxyCfg.EnableReduceStream.GetAsBool() {
-		reduced, raw, err := nodes.StreamSearchNode(scan).Scan(ctx, nil)
+		result, err := nodes.StreamSearchNode(scan).Run(ctx, nil, nil)
 		if err != nil {
 			return err
 		}
-		if reduced != nil {
-			results := searchResultsFromFrame(reduced)
-			if reduced.IsAdvanced {
-				t.reducedSubResults, t.reducedSubScoreInfos = results, reduced.Scores
-			} else {
-				t.reducedResult, t.reducedScoreInfo = results[0], reduced.Scores[0]
-			}
-			t.setScanMeta(reduced.ExecutionMeta)
-			return nil
+		reduced := result.Output
+		results := searchResultsFromFrame(reduced)
+		if reduced.IsAdvanced {
+			t.reducedSubResults, t.reducedSubScoreInfos = results, reduced.Scores
+		} else {
+			t.reducedResult, t.reducedScoreInfo = results[0], reduced.Scores[0]
 		}
-		batch = raw
-	} else {
-		result, err := scan.Run(ctx, nil, nil)
-		if err != nil {
-			return err
-		}
-		batch = result.Output
+		t.setScanMeta(reduced.ExecutionMeta)
+		return nil
 	}
+	result, err := scan.Run(ctx, nil, nil)
+	if err != nil {
+		return err
+	}
+	batch := result.Output
 	for _, r := range batch.Results {
 		t.resultBuf.Insert(r)
 	}

@@ -167,7 +167,7 @@ func (s *searchExecution) packedSearch(ctx context.Context, b *boundRead, packed
 	}
 	if t.partitionKeyMode {
 		binding := *b.ReadBinding
-		b = &boundRead{ReadBinding: &binding, collection: b.collection, classify: s.client.classifyLoadError(&binding)}
+		b = &boundRead{ReadBinding: &binding, collection: b.collection}
 		spec := readSpec{ReadRequest: &t.request.ReadRequest, kind: searchRead, predicates: func(context.Context, *CollectionMetadata) ([]*planpb.Expr, error) { return t.predicates, nil }}
 		if err := b.resolvePartitions(ctx, spec); err != nil {
 			return nil, dag.Ref[searchOutcome]{}, err

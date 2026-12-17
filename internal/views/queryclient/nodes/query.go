@@ -88,6 +88,10 @@ type MergeSpec struct {
 }
 
 func QueryMergeNode(id dag.NodeID, input dag.Ref[*frame.QueryBatch], spec MergeSpec) dag.Node[*frame.QueryFrame] {
+	return queryNode(id, frame.KindCompute, input, spec.merger())
+}
+
+func (spec MergeSpec) merger() func(context.Context, *frame.QueryBatch) (*frame.QueryFrame, error) {
 	var op queryutil.Operator
 	switch spec.Mode {
 	case frame.QueryPlain:
@@ -95,7 +99,7 @@ func QueryMergeNode(id dag.NodeID, input dag.Ref[*frame.QueryBatch], spec MergeS
 	case frame.QueryOrderBy:
 		op = queryutil.NewConcatAndCheckPKOperator(spec.Schema)
 	}
-	return queryNode(id, frame.KindCompute, input, func(ctx context.Context, b *frame.QueryBatch) (*frame.QueryFrame, error) {
+	return func(ctx context.Context, b *frame.QueryBatch) (*frame.QueryFrame, error) {
 		if op == nil {
 			return nil, merr.WrapErrServiceInternalMsg("unsupported query merge mode %d", spec.Mode)
 		}
@@ -119,7 +123,7 @@ func QueryMergeNode(id dag.NodeID, input dag.Ref[*frame.QueryBatch], spec MergeS
 			return nil, err
 		}
 		return &frame.QueryFrame{QueryMeta: b.QueryMeta, Result: result, Mode: spec.Mode}, nil
-	})
+	}
 }
 
 type OrderSpec struct {
@@ -179,25 +183,29 @@ func QueryRemapNode(id dag.NodeID, input dag.Ref[*frame.QueryFrame], outputIDs [
 
 func QueryComplementFieldsNode(id dag.NodeID, input dag.Ref[*frame.QueryFrame], schema *schemapb.CollectionSchema) dag.Node[*frame.QueryFrame] {
 	return queryNode(id, frame.KindCompute, input, func(_ context.Context, f *frame.QueryFrame) (*frame.QueryFrame, error) {
-		if f.Result == nil {
-			return f, nil
-		}
-		out := *f
-		out.Result = copyResult(f.Result)
-		fields := typeutil.CopyFieldDataMetadata(f.Result.FieldsData)
-		for _, fd := range fields {
-			if fd == nil {
-				continue
-			}
-			if field := typeutil.GetField(schema, fd.GetFieldId()); field != nil {
-				fd.FieldName = field.GetName()
-				fd.Type = field.GetDataType()
-				fd.IsDynamic = field.GetIsDynamic()
-			}
-		}
-		out.Result.FieldsData = slices.DeleteFunc(fields, func(fd *schemapb.FieldData) bool {
-			return fd.GetFieldId() == common.TimeStampField
-		})
-		return &out, nil
+		return complementQueryFields(f, schema), nil
 	})
+}
+
+func complementQueryFields(f *frame.QueryFrame, schema *schemapb.CollectionSchema) *frame.QueryFrame {
+	if f.Result == nil {
+		return f
+	}
+	out := *f
+	out.Result = copyResult(f.Result)
+	fields := typeutil.CopyFieldDataMetadata(f.Result.FieldsData)
+	for _, fd := range fields {
+		if fd == nil {
+			continue
+		}
+		if field := typeutil.GetField(schema, fd.GetFieldId()); field != nil {
+			fd.FieldName = field.GetName()
+			fd.Type = field.GetDataType()
+			fd.IsDynamic = field.GetIsDynamic()
+		}
+	}
+	out.Result.FieldsData = slices.DeleteFunc(fields, func(fd *schemapb.FieldData) bool {
+		return fd.GetFieldId() == common.TimeStampField
+	})
+	return &out
 }
