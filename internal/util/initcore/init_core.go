@@ -538,6 +538,14 @@ func UpdateTieredStorageConfig(params *paramtable.ComponentParam) error {
 	return nil
 }
 
+// UpdateAsyncFileIOConfig keeps the existing worker pool and rate budget intact.
+func UpdateAsyncFileIOConfig(backend string, lowPriorityIdle bool) error {
+	cBackend := C.CString(backend)
+	defer C.free(unsafe.Pointer(cBackend))
+	status := C.UpdateAsyncFileIOConfig(cBackend, C.bool(lowPriorityIdle))
+	return HandleCStatus(&status, "UpdateAsyncFileIOConfig failed")
+}
+
 func InitDiskFileWriterConfig(params *paramtable.ComponentParam) error {
 	mode := params.CommonCfg.DiskWriteMode.GetValue()
 	bufferSize := params.CommonCfg.DiskWriteBufferSizeKb.GetAsUint64()

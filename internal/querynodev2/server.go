@@ -204,6 +204,21 @@ func ResizeAllPools(evt *config.Event) {
 	}
 }
 
+func (node *QueryNode) reconfigAsyncFileIO(evt *config.Event) {
+	if !evt.HasUpdated {
+		return
+	}
+	cfg := &paramtable.Get().CommonCfg
+	backend := cfg.DiskWriteBackend.GetValue()
+	idle := cfg.DiskWriteLowPriorityIdle.GetAsBool()
+	if err := initcore.UpdateAsyncFileIOConfig(backend, idle); err != nil {
+		mlog.Warn(node.ctx, "Failed to update async file I/O settings", mlog.Err(err))
+		return
+	}
+	mlog.Info(node.ctx, "Updated async file I/O settings",
+		mlog.String("backend", backend), mlog.Bool("lowPriorityIdle", idle))
+}
+
 func (node *QueryNode) ReconfigDiskFileWriterParams(evt *config.Event) {
 	if evt.HasUpdated {
 		if err := initcore.InitDiskFileWriterConfig(paramtable.Get()); err != nil {
@@ -237,9 +252,9 @@ func (node *QueryNode) RegisterSegcoreConfigWatcher() {
 	pt.Watch(pt.CommonCfg.DiskWriteMode.Key,
 		config.NewHandler("common.diskWriteMode", node.ReconfigDiskFileWriterParams))
 	pt.Watch(pt.CommonCfg.DiskWriteBackend.Key,
-		config.NewHandler("common.diskWriteBackend", node.ReconfigDiskFileWriterParams))
+		config.NewHandler("common.diskWriteBackend", node.reconfigAsyncFileIO))
 	pt.Watch(pt.CommonCfg.DiskWriteLowPriorityIdle.Key,
-		config.NewHandler("common.diskWriteLowPriorityIdle", node.ReconfigDiskFileWriterParams))
+		config.NewHandler("common.diskWriteLowPriorityIdle", node.reconfigAsyncFileIO))
 	pt.Watch(pt.CommonCfg.DiskWriteBufferSizeKb.Key,
 		config.NewHandler("common.diskWriteBufferSizeKb", node.ReconfigDiskFileWriterParams))
 	pt.Watch(pt.CommonCfg.DiskWriteNumThreads.Key,
