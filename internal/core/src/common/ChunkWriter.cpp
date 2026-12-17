@@ -596,7 +596,8 @@ SparseFloatVectorChunkWriter::write_to_target(
     std::vector<std::tuple<const uint8_t*, int64_t, int64_t>> null_bitmaps;
     if (nullable_)
         null_bitmaps.reserve(array_vec.size());
-    std::vector<uint64_t> offsets;
+    auto owner = std::make_shared<std::vector<uint64_t>>();
+    auto& offsets = *owner;
     offsets.reserve(row_nums_ + 1);
     uint64_t offset = (nullable_ ? (row_nums_ + 7) / 8 : 0) +
                       sizeof(uint64_t) * (row_nums_ + 1);
@@ -621,7 +622,8 @@ SparseFloatVectorChunkWriter::write_to_target(
     }
     offsets.push_back(offset);
     write_null_bit_maps(null_bitmaps, target);
-    target->write(offsets.data(), offsets.size() * sizeof(uint64_t));
+    target->keep_alive(owner);
+    target->write_view(offsets.data(), offsets.size() * sizeof(uint64_t));
     for (auto range : ranges) {
         target->write_view(range.data(), range.size());
     }

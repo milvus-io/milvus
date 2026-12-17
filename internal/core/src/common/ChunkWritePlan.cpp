@@ -105,16 +105,6 @@ ChunkWritePlan::KeepAlive(std::shared_ptr<const void> owner) {
     owners_.push_back(std::move(owner));
 }
 
-void
-ChunkWritePlan::CopyTo(size_t offset, void* data, size_t size) const {
-    AssertInfo(offset <= size_ && size <= size_ - offset,
-               "Chunk plan read exceeds its size");
-    if (size == 0)
-        return;
-    AssertInfo(data != nullptr, "Cannot fill null chunk buffer");
-    CopyPieces(FindPiece(offset), offset, data, size);
-}
-
 const ChunkWritePlan::Piece*
 ChunkWritePlan::FindPiece(size_t offset) const {
     auto piece = std::upper_bound(

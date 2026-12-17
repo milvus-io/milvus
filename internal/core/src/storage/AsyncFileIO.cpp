@@ -128,14 +128,15 @@ AsyncFileIO::Write(int fd,
     if (ring_) {
         io_uring_sqe sqe{};
         io_uring_prep_write(&sqe, fd, data, bytes, offset);
-        if (priority == io::Priority::LOW &&
-            low_priority_idle.load(std::memory_order_relaxed)) {
-            sqe.ioprio = IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0);
-        }
         if (!order)
             order = GetLoadOrder(co_await folly::coro::co_current_executor,
                                  nullptr,
                                  load_priority);
+        if (priority == io::Priority::LOW &&
+            order->priority == LoadSchedulingPriority::Low &&
+            low_priority_idle.load(std::memory_order_relaxed)) {
+            sqe.ioprio = IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0);
+        }
         co_return co_await ring_->Submit(sqe, token, *order);
     }
 #endif
