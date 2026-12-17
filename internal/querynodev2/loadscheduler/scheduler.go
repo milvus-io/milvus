@@ -182,7 +182,7 @@ func (p *Permit) Submit(priority int, prepared Prepared, complete func(error)) (
 	t.prepared = prepared
 	t.complete = complete
 	t.state = waiting
-	t.metrics.begin()
+	t.metrics.beginTask()
 	heap.Push(&s.ready, t)
 	s.Notify()
 	return &Handle{task: t}, nil
@@ -494,8 +494,7 @@ func (s *Scheduler) execute(t *task) {
 		s.finish(t)
 	}()
 	s.mu.Lock()
-	t.metrics.endQueue(t.priority, t.ctx.Err())
-	t.metrics.worker = workerStage.Begin()
+	t.metrics.beginWorker(t.priority, t.ctx.Err())
 	t.started = true
 	// Keep the preparation slot through the pool preHandler. If it panics,
 	// failed-start cleanup remains bounded by the preparation window.
@@ -572,9 +571,8 @@ func (s *Scheduler) retryBytesLocked(remaining uint64) {
 func (s *Scheduler) finish(t *task) {
 	t.stopCancel()
 	s.mu.Lock()
-	t.metrics.endQueue(t.priority, t.err)
+	t.metrics.beginCleanup(t.priority, t.err)
 	s.mu.Unlock()
-	cleanupTimer := cleanupStage.Begin()
 	var cleanupErr error
 	record := func(err error) {
 		if cleanupErr == nil {
@@ -587,9 +585,7 @@ func (s *Scheduler) finish(t *task) {
 	var remaining uint64
 	var released bool
 	defer func() {
-		cleanupTimer.End(cleanupErr)
-		t.metrics.worker.End(t.err)
-		t.metrics.total.End(t.err)
+		t.metrics.endTask(t.err, cleanupErr)
 		t.cancel()
 		s.mu.Lock()
 		if released {

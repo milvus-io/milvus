@@ -25,6 +25,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	dto "github.com/prometheus/client_model/go"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -57,7 +58,11 @@ func TestMetricsPriorityCancelAndPoolBlocking(t *testing.T) {
 	require.True(t, ok)
 	high := metricCount(t, "queue_high", "canceled")
 	total := metricCount(t, "total", "canceled")
-	h, done := submit(t, s, -10, &testPrepared{})
+	h, done := submit(t, s, -10, &testPrepared{close: func() {
+		assert.Zero(t, metricInflight("queued"))
+		assert.Zero(t, metricInflight("worker"))
+		assert.Equal(t, float64(1), metricInflight("cleanup"))
+	}})
 	require.Eventually(t, func() bool { return metricInflight("pool_blocked") == 1 }, time.Second, time.Millisecond)
 	require.Equal(t, float64(1), metricInflight("queued"))
 	h.UpdatePriority(10)

@@ -39,13 +39,31 @@ type taskMetrics struct {
 	total    stage.Timer
 	queued   stage.Timer
 	worker   stage.Timer
+	cleanup  stage.Timer
 	enqueued time.Time
 }
 
-func (m *taskMetrics) begin() {
+func (m *taskMetrics) beginTask() {
 	m.total = totalStage.Begin()
 	m.queued = queuedStage.Begin()
 	m.enqueued = time.Now()
+}
+
+func (m *taskMetrics) beginWorker(priority int, err error) {
+	m.endQueue(priority, err)
+	m.worker = workerStage.Begin()
+}
+
+func (m *taskMetrics) beginCleanup(priority int, err error) {
+	// Canceled or failed-start tasks may never have entered the worker.
+	m.endQueue(priority, err)
+	m.cleanup = cleanupStage.Begin()
+}
+
+func (m *taskMetrics) endTask(taskErr, cleanupErr error) {
+	m.cleanup.End(cleanupErr)
+	m.worker.End(taskErr)
+	m.total.End(taskErr)
 }
 
 func (m *taskMetrics) endQueue(priority int, err error) {
