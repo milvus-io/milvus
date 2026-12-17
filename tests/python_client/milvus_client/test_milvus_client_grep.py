@@ -1851,13 +1851,16 @@ class TestMilvusClientGrepValidationIndependent(TestMilvusClientV2Base):
                 [{"id": 303}, {"id": 202}, {"id": 101}],
             ),
         ]
-        chain_error = "Query chains do not support count, aggregation, group-by, order-by or iterator"
+        # The list of unsupported operations can grow. Check the operation under test.
+        chain_error = r"Query chains do not support .*\b{}\b"
         for label, parameters, expected in cases:
+            operation = "aggregation" if label == "sum" else label.replace(" ", "-")
+            expected_error = chain_error.format(operation)
             options = {"filter": "id >= 0", **parameters}
             for phase in ("baseline", "grep", "after grep", "query chain", "after query chain"):
                 log.info(f"Grep combination case={label} phase={phase}")
                 if phase == "grep":
-                    with pytest.raises(MilvusException, match=chain_error) as caught:
+                    with pytest.raises(MilvusException, match=expected_error) as caught:
                         client.grep(
                             collection_name=name,
                             text_field="content",
@@ -1870,7 +1873,7 @@ class TestMilvusClientGrepValidationIndependent(TestMilvusClientV2Base):
                         )
                     assert type(caught.value) is MilvusException and caught.value.code == 1100, caught.value
                 elif phase == "query chain":
-                    with pytest.raises(MilvusException, match=chain_error) as caught:
+                    with pytest.raises(MilvusException, match=expected_error) as caught:
                         client.query(
                             collection_name=name,
                             offset=0,
@@ -1893,7 +1896,7 @@ class TestMilvusClientGrepValidationIndependent(TestMilvusClientV2Base):
             if phase == "query chain":
                 iterator = None
                 try:
-                    with pytest.raises(MilvusException, match=chain_error) as caught:
+                    with pytest.raises(MilvusException, match=chain_error.format("iterator")) as caught:
                         iterator = client.query_iterator(
                             collection_name=name,
                             filter="id >= 0",
@@ -2435,11 +2438,11 @@ class TestMilvusClientGrepSemanticsSealedAndGrowing(GrepBase):
         client, data = grep_client, grep_semantic_data
         name = data["name"]
         confirm_state(client, name, data["rows"], data["sealed_ids"])
-        # ID 5 has two patterns on one line. ID 11 has three occurrences on two lines.
+        # ID 2 only matches timeout. ID 5 matches both patterns on one line. ID 11 has three hits on two lines.
         # The filter also admits an empty string (7), NULL (8), a nonmatch (10) and a CRLF record (12).
-        expr = "id in [4, 5, 7, 8, 10, 11, 12]"
-        counts = {4: {"count": 1}, 5: {"count": 1}, 11: {"count": 2}, 12: {"count": 1}}
-        capped = {4: {"count": 1}, 5: {"count": 1}, 11: {"count": 1}, 12: {"count": 1}}
+        expr = "id in [2, 4, 5, 7, 8, 10, 11, 12]"
+        counts = {2: {"count": 1}, 4: {"count": 1}, 5: {"count": 1}, 11: {"count": 2}, 12: {"count": 1}}
+        capped = {2: {"count": 1}, 4: {"count": 1}, 5: {"count": 1}, 11: {"count": 1}, 12: {"count": 1}}
         exists = {4: {}, 5: {}, 11: {}, 12: {}}
         for args, expected in [
             ("-c -e error -e timeout", counts),
@@ -3884,9 +3887,9 @@ class TestMilvusClientGrepLifecycleIndependent(GrepBase):
                     )
                     assert_results(ordinary, all_rows, {pk: [] for pk in query_ids}, FIELDS, match_field=None)
                 cases += [
-                    (["p_a", "p_b"], 'repo == "other" or path like "src/%"', {}, {101, 102, 201}, None),
+                    (["p_a", "p_b"], 'repo == "other" or path like "src/b%"', {}, {102, 201}, None),
                     (["p_a", "p_b"], 'not (repo == "other") and path like "src/%"', {}, {101, 201}, None),
-                    (["p_a", "p_b"], 'repo in ["demo", "other"] and id >= 102 and id < 202', {}, {102, 103, 201}, None),
+                    (["p_a", "p_b"], 'repo in ["demo", "unused"] and id >= 102 and id < 201', {}, {103}, None),
                     (
                         ["p_a", "p_b"],
                         'repo == {repo} and path like "src/%" and id >= {lower}',
