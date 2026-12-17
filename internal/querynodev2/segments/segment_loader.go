@@ -473,6 +473,10 @@ func separateLoadInfoV2(ctx context.Context, loadInfo *querypb.SegmentLoadInfo, 
 }
 
 func (loader *segmentLoader) loadSealedSegment(ctx context.Context, loadInfo *querypb.SegmentLoadInfo, segment *LocalSegment, plan *segcore.SegmentLoadPlan) (err error) {
+	return loader.loadSealedSegmentWithExecutor(ctx, loadInfo, segment, plan, submitLoadTask)
+}
+
+func (loader *segmentLoader) loadSealedSegmentWithExecutor(ctx context.Context, loadInfo *querypb.SegmentLoadInfo, segment *LocalSegment, plan *segcore.SegmentLoadPlan, execute loadTaskExecutor) (err error) {
 	if plan == nil {
 		return merr.WrapErrServiceInternalMsg("missing load plan for sealed segment %d", segment.ID())
 	}
@@ -504,7 +508,7 @@ func (loader *segmentLoader) loadSealedSegment(ctx context.Context, loadInfo *qu
 	if physicalLoadTiming != nil {
 		physicalLoadTiming.SealedPrepare = loadSubmittedAt.Sub(startedAt)
 	}
-	_, err = GetLoadPool().Submit(func() (any, error) {
+	_, err = execute(func() (any, error) {
 		workerStartedAt := time.Now()
 		if physicalLoadTiming != nil {
 			physicalLoadTiming.SealedLoadPoolWait = workerStartedAt.Sub(loadSubmittedAt)
@@ -518,7 +522,7 @@ func (loader *segmentLoader) loadSealedSegment(ctx context.Context, loadInfo *qu
 			return struct{}{}, merr.Wrap(err, "At Load")
 		}
 		return struct{}{}, nil
-	}).Await()
+	})
 	if err != nil {
 		return err
 	}
@@ -609,13 +613,16 @@ func (loader *segmentLoader) LoadSegment(ctx context.Context,
 		return reservation, err
 	}
 
+	recordLoadedSegmentSize(local)
+	return reservation, nil
+}
+
+func recordLoadedSegmentSize(local *LocalSegment) {
 	relatedDataSize := calculateSegmentLogSize(local.LoadInfo())
 	local.relatedDataSize.Store(relatedDataSize)
 	binlogSize := calculateSegmentMemorySize(local.LoadInfo())
 	local.manager.AddLoadedBinlogSize(binlogSize)
 	local.binlogSize.Store(binlogSize)
-
-	return reservation, nil
 }
 
 func (loader *segmentLoader) newLazyBloomFilterSet(ctx context.Context, info *querypb.SegmentLoadInfo, pkFieldID int64) *pkoracle.BloomFilterSet {
@@ -785,6 +792,10 @@ func deltaWatermark(segment Segment, info *querypb.SegmentLoadInfo) uint64 {
 
 // loadDeltalogs applies historical deletes under the caller’s resource reservation.
 func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment, loadInfo *querypb.SegmentLoadInfo, watermark uint64) error {
+	return loader.loadDeltalogsWithApply(ctx, segment, loadInfo, watermark, segment.LoadDeltaData)
+}
+
+func (loader *segmentLoader) loadDeltalogsWithApply(ctx context.Context, segment Segment, loadInfo *querypb.SegmentLoadInfo, watermark uint64, apply func(context.Context, *storage.DeltaData) error) error {
 	deltaLogs := loadInfo.GetDeltalogs()
 	ctx, sp := otel.Tracer(typeutil.QueryNodeRole).Start(ctx, fmt.Sprintf("LoadDeltalogs-%d", segment.ID()))
 	defer sp.End()
@@ -990,7 +1001,7 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 		}
 	}
 
-	err = segment.LoadDeltaData(ctx, deltaData)
+	err = apply(ctx, deltaData)
 	if err != nil {
 		return err
 	}
@@ -1521,19 +1532,7 @@ func (loader *segmentLoader) PrepareReadState(ctx context.Context, segment *Loca
 		}
 		// Reuse one watermark for admission, allocation and explicit downloads.
 		watermark := deltaWatermark(segment, prepared)
-		// Ordinary manifests read all paths even when explicit stats are present.
-		// Only real-PK Milvus tables prefer explicit files over their manifest.
-		explicitWatermark := watermark
-		if len(prepared.GetChildManifestPaths()) > 0 {
-			// Child manifests carry paths without sizes. Preserve the previous
-			// allowance for mixed overlays until their costs can be separated.
-			explicitWatermark = 0
-		} else if watermark != 0 && prepared.GetManifestPath() != "" {
-			metadata := segment.sealedMetadata
-			if metadata == nil || !metadata.delta.milvusTableRealPK {
-				explicitWatermark = 0
-			}
-		}
+		explicitWatermark := explicitDeltaWatermark(segment, prepared, watermark)
 		reservation, err = loader.admitNativePlan(ctx, collection.Schema(), prepared, plan, pk, explicitWatermark)
 		if err != nil {
 			return err
@@ -1548,4 +1547,21 @@ func (loader *segmentLoader) PrepareReadState(ctx context.Context, segment *Loca
 		}
 		return plan.Execute(ctx)
 	})
+}
+
+func explicitDeltaWatermark(segment *LocalSegment, prepared *querypb.SegmentLoadInfo, watermark uint64) uint64 {
+	// Ordinary manifests read all paths even when explicit stats are present.
+	// Only real-PK Milvus tables prefer explicit files over their manifest.
+	explicitWatermark := watermark
+	if len(prepared.GetChildManifestPaths()) > 0 {
+		// Child manifests carry paths without sizes. Preserve the previous
+		// allowance for mixed overlays until their costs can be separated.
+		explicitWatermark = 0
+	} else if watermark != 0 && prepared.GetManifestPath() != "" {
+		metadata := segment.sealedMetadata
+		if metadata == nil || !metadata.delta.milvusTableRealPK {
+			explicitWatermark = 0
+		}
+	}
+	return explicitWatermark
 }
