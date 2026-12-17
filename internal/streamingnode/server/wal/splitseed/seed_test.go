@@ -68,7 +68,7 @@ func TestLocalSeedRequiresCoverageAdoptionAndMatchingFence(t *testing.T) {
 	require.Empty(t, empty.Entries)
 	kv := mock_kv.NewMockMetaKv(t)
 	control := &messagespb.ActivateSplitMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: "s", TargetVchannels: []string{"a", "b"}}
-	task := &datapb.ShardSplitTaskInfo{CollectionId: 1, TaskId: 2, SourceVchannel: "s", TargetVchannels: control.TargetVchannels, TargetDataviewVersion: &viewpb.DataVersion{}, FenceTimeTick: 25}
+	task := &datapb.ShardSplitTaskInfo{CollectionId: 1, TaskId: 2, SourceVchannel: "s", TargetVchannels: control.TargetVchannels, TargetDataviewVersion: &viewpb.DataVersion{}, AdoptManifestChecksum: "adoption-checksum", FenceTimeTick: 25}
 	key := metautil.ShardSplitTaskKey(1, 2)
 	for _, tc := range []struct {
 		state datapb.ShardSplitTaskState
