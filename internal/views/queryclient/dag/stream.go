@@ -70,6 +70,9 @@ func containsStream(typ reflect.Type) bool {
 
 // A materialized interface can conceal a concrete envelope that Build
 // could not inspect. Check its dynamic type without traversing row data.
+// This intentionally does not walk elements inside interface-typed containers
+// (such as []any); node authors must follow the OutputMaterialized contract
+// and never embed a WakeableStream in an untyped container.
 func (v *vertex) hidesStream(output any) bool {
 	return v.mode == OutputMaterialized && v.typ.Kind() == reflect.Interface &&
 		output != nil && containsStream(reflect.TypeOf(output))

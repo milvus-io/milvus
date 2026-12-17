@@ -32,6 +32,11 @@ type (
 type OutputMode uint8
 
 const (
+	// OutputMaterialized publishes an immutable value owned by downstream
+	// readers. Materialized outputs must not wrap a WakeableStream—including
+	// inside interface-typed containers such as []any or map[string]any—because
+	// the executor guards stream leakage by inspecting types without traversing
+	// container elements at runtime, and closes all tracked streams when Run exits.
 	OutputMaterialized OutputMode = iota
 	OutputStream
 )
