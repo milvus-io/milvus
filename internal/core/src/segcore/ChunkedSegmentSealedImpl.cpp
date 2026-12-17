@@ -7409,9 +7409,15 @@ ChunkedSegmentSealedImpl::LoadBatchJsonKeyIndexes(
         [&load_index_futures]() { storage::DrainFutures(load_index_futures); });
 
     auto run = [&] {
+        // Stop assigning new fields after a worker fails. Already issued work drains.
+        auto stop = folly::makeGuard([&] {
+            std::lock_guard lock(cursor_mutex);
+            cursor = infos.end();
+        });
         while (true) {
             std::unique_lock lock(cursor_mutex);
             if (cursor == infos.end()) {
+                stop.dismiss();
                 return;
             }
             const auto& [field_id, info] = *cursor++;
