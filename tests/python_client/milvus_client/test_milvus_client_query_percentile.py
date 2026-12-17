@@ -576,6 +576,12 @@ class TestPercentileLifecycle(_PercentileBase):
         for pk in removed:
             del live[pk]
         self._seal(client, name)
+        self._checkpoint(client, name, live)
+
+        # Auto-compaction is disabled. Distribute the flushed upsert and delete
+        # tombstones before waiting for a stable set of sorted L1 merge inputs.
+        l0_id = self.compact(client, name, is_l0=True)[0]
+        self.wait_for_compaction_ready(client, l0_id, timeout=180)
         before = self.wait_for_compaction_eligible_segments(
             client, name, minimum_segment_count=3, timeout=180, index_name="vector"
         )
