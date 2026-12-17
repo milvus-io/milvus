@@ -71,6 +71,10 @@ func (p *schedulerPeers) ShardSplitTopology(context.Context) (uint64, error) {
 	return p.version, p.topologyErr
 }
 
+func (p *schedulerPeers) CheckShardSplitPeersReachable(context.Context, uint64) error {
+	return nil
+}
+
 func (p *schedulerPeers) CheckShardSplitSecondaries(context.Context, *datapb.ShardSplitTaskInfo) (bool, error) {
 	return p.ready, p.checkErr
 }

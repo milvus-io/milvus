@@ -137,6 +137,7 @@ func TestChannelManager(t *testing.T) {
 
 		catalog.EXPECT().SaveReplicateConfiguration(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
 			func(ctx context.Context, config *streamingpb.ReplicateConfigurationMeta, replicatingTasks []*streamingpb.ReplicatePChannelMeta) error {
+				assert.EqualValues(t, 1, config.GetLocalRevision())
 				assert.True(t, proto.Equal(config.ReplicateConfiguration, cfg))
 				assert.Len(t, replicatingTasks, 2)
 				for _, task := range replicatingTasks {
@@ -152,6 +153,7 @@ func TestChannelManager(t *testing.T) {
 		assert.NoError(t, err)
 		param, err = m.GetLatestChannelAssignment()
 		assert.Equal(t, param.Version.Local, oldLocalVersion+1)
+		assert.EqualValues(t, 1, param.ReplicateConfigurationRevision)
 		assert.NoError(t, err)
 		assert.Equal(t, m.ReplicateRole(), replicateutil.RolePrimary)
 
@@ -162,6 +164,8 @@ func TestChannelManager(t *testing.T) {
 		assert.Equal(t, param.Version.Local, oldLocalVersion+1)
 		assert.NoError(t, err)
 		assert.Equal(t, m.ReplicateRole(), replicateutil.RolePrimary)
+
+		assert.EqualValues(t, 1, param.ReplicateConfigurationRevision)
 
 		// Add more pchannels into existing clusters.
 		cfg = &commonpb.ReplicateConfiguration{
