@@ -439,63 +439,182 @@ func TestPlanRetryDemotesLastAttempt(t *testing.T) {
 	})
 }
 
-func TestPlanHedgeNeverNestedInExecutionHedge(t *testing.T) {
-	for _, scenario := range []string{"slow-replan", "overloaded-replan", "both-phases"} {
-		t.Run(scenario, func(t *testing.T) {
+func TestPlanHedgeDoubleFault(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		firstSN       int64
+		firstDelay    time.Duration
+		hedgeOnReplan bool
+	}{
+		{name: "unused planning slot rescues replan", firstSN: 1, hedgeOnReplan: true},
+		{name: "replan avoids losing primary", firstSN: 2},
+		{name: "replan avoids losing hedge", firstSN: 1, firstDelay: 1500 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 				defer cancel()
-				var calls atomic.Int64
+				sn1, sn2 := planTestWAL(1), planTestWAL(2)
+				var calls, frozenSN, frozenQN atomic.Int64
 				planner := &legacyPlanClient{getQueryPlan: func(ctx context.Context, vc string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 					id := calls.Add(1)
-					wal := planTestWAL(id)
-					contextutil.RecordQueryWALReplicaAttempt(ctx, wal)
+					excluded := contextutil.ExcludedQueryWALReplica(ctx)
+					previous := contextutil.PreviousQueryWALReplica(ctx)
+					replica := int64(1)
+					wal := sn1
+					assert.Equal(t, id != 1, req.BypassHandoff)
 					assert.Equal(t, id != 1, req.PrimaryOnly)
-					if scenario == "both-phases" && id == 1 {
+					if len(req.RoutingConstraints.ExcludedReplicaIds) > 0 {
+						replica = 2
+						assert.Equal(t, []int64{1}, req.RoutingConstraints.ExcludedReplicaIds)
+						if tc.hedgeOnReplan {
+							assert.Equal(t, sn1, previous)
+						} else {
+							assert.Nil(t, previous)
+						}
+					}
+					switch {
+					case id == 1:
+						assert.Nil(t, excluded)
+						wal = planTestWAL(tc.firstSN)
+					case replica == 1:
+						assert.Equal(t, planTestWAL(tc.firstSN), excluded)
+						if tc.firstSN == 1 {
+							wal = sn2
+						}
+					case excluded == nil:
+						// Demoting SN1 sends the replan to frozen SN2.
+						assert.True(t, tc.hedgeOnReplan)
+						wal = sn2
+					default:
+						assert.Equal(t, sn2, excluded)
+					}
+					contextutil.RecordQueryWALReplicaAttempt(ctx, wal)
+					if wal.Node.ServerID == 2 {
 						<-ctx.Done()
+						frozenSN.Add(1)
 						return nil, ctx.Err()
 					}
-					replica := int64(1)
-					if len(req.RoutingConstraints.ExcludedReplicaIds) > 0 {
-						assert.Equal(t, []int64{1}, req.RoutingConstraints.ExcludedReplicaIds)
-						assert.Nil(t, contextutil.ExcludedQueryWALReplica(ctx))
-						replica = 2
-						time.Sleep(2 * time.Second)
-						if scenario == "overloaded-replan" {
-							return nil, merr.ErrServiceTooManyRequests
-						}
+					if id == 1 {
+						time.Sleep(tc.firstDelay)
 					}
 					contextutil.RecordQueryWALReplica(ctx, wal)
 					plan := legacyQueryPlan(qviews.ShardID{VChannel: vc, ReplicaID: replica}, qviews.NewQueryNode(replica))
 					return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}, HasAlternativeReplica: true}, nil
 				}}
 				svc := &legacyServiceClient{queryOnView: func(ctx context.Context, _ qviews.WorkNode, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
+					assert.Equal(t, sn1, contextutil.QueryWALReplica(ctx))
+					assert.Nil(t, contextutil.ExcludedQueryWALReplica(ctx))
 					if req.ShardId.ReplicaId == 1 {
-						if scenario == "overloaded-replan" {
-							time.Sleep(2 * time.Second)
-							return nil, status.Error(codes.Unavailable, "lost")
-						}
 						<-ctx.Done()
+						frozenQN.Add(1)
 						return nil, ctx.Err()
 					}
 					return &viewpb.QueryOnViewResponse{LegacyResults: newTestQueryChunk([]int64{2})}, nil
 				}}
 				client := planTestClient(t, planner, svc)
 				sent := hedgeCount("sent")
-				plan, err := client.Query(ctx, planTestQuery())
-				if scenario == "overloaded-replan" {
-					require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
-				} else {
-					require.NoError(t, err)
-					require.EqualValues(t, 2, plan.ShardID.ReplicaID)
+				start := time.Now()
+				query := planTestQuery()
+				plan, err := client.Query(ctx, query)
+				require.NoError(t, err)
+				require.Equal(t, time.Second+max(time.Second, tc.firstDelay), time.Since(start))
+				require.EqualValues(t, 2, plan.ShardID.ReplicaID)
+				require.Equal(t, sn1, plan.walReplica)
+				require.EqualValues(t, 3, calls.Load())
+				require.EqualValues(t, 1, frozenSN.Load())
+				require.EqualValues(t, 1, frozenQN.Load())
+				require.Equal(t, 2.0, hedgeCount("sent")-sent)
+				for _, op := range []string{"plan_query", "query"} {
+					key := hedgeKey{channel: query.VChannel, op: op, consistency: query.Req.ConsistencyLevel}
+					stats := client.hedging.bucket(key).keys[key]
+					require.NotNil(t, stats)
+					require.NotNil(t, stats.outcomes)
+					require.Equal(t, 1, stats.outcomes.count)
+					require.Equal(t, op == "query" || tc.firstDelay == 0, stats.outcomes.ring[0].won)
 				}
-				n := int64(2)
-				if scenario == "both-phases" {
-					n++
-				}
-				require.Equal(t, n, calls.Load())
-				require.Equal(t, float64(n-1), hedgeCount("sent")-sent)
 			})
 		})
 	}
+}
+
+func TestPlanHedgeStreamRetryKeepsSpentSlots(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		var calls atomic.Int64
+		planner := &legacyPlanClient{getQueryPlan: func(ctx context.Context, vc string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+			id := calls.Add(1)
+			wal := planTestWAL(1)
+			if id == 2 {
+				// The execution hedge's replan needs the unused planning slot.
+				contextutil.RecordQueryWALReplicaAttempt(ctx, planTestWAL(2))
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			contextutil.RecordQueryWALReplicaAttempt(ctx, wal)
+			if id == 3 {
+				assert.Equal(t, planTestWAL(2), contextutil.ExcludedQueryWALReplica(ctx))
+				assert.Equal(t, []int64{1}, req.RoutingConstraints.ExcludedReplicaIds)
+			}
+			if id == 4 {
+				// A receive retry outlasts both timers, with both slots spent.
+				assert.Nil(t, contextutil.ExcludedQueryWALReplica(ctx))
+				assert.Empty(t, req.RoutingConstraints.ExcludedReplicaIds)
+				time.Sleep(2 * time.Second)
+			}
+			contextutil.RecordQueryWALReplica(ctx, wal)
+			plan := legacyQueryPlan(qviews.ShardID{VChannel: vc, ReplicaID: id}, qviews.NewQueryNode(id))
+			return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}, HasAlternativeReplica: true}, nil
+		}}
+		svc := &legacyServiceClient{queryOnViewStream: func(ctx context.Context, _ qviews.WorkNode, req *viewpb.QueryOnViewRequest) (queryreducestream.ReduceStream, error) {
+			switch req.ShardId.ReplicaId {
+			case 1:
+				time.Sleep(2500 * time.Millisecond)
+				return nil, status.Error(codes.Unavailable, "open failed")
+			case 3:
+				return &fakeQueryStream{ctx: ctx, recv: []fakeQueryStreamRecv{{err: status.Error(codes.Unavailable, "receive failed")}}}, nil
+			default:
+				time.Sleep(2 * time.Second)
+				return &fakeQueryStream{ctx: ctx, recv: []fakeQueryStreamRecv{{chunk: newTestQueryChunk([]int64{4})}}}, nil
+			}
+		}}
+		client := planTestClient(t, planner, svc)
+		sent := hedgeCount("sent")
+		stream, plan, err := client.QueryStream(ctx, planTestQuery(), 128)
+		require.NoError(t, err)
+		chunk, err := stream.Recv()
+		require.NoError(t, stream.Close())
+		require.NoError(t, err)
+		require.Equal(t, []int64{4}, chunk.GetIds().GetIntId().GetData())
+		require.EqualValues(t, 4, plan.ShardID.ReplicaID)
+		require.EqualValues(t, 4, calls.Load())
+		require.Equal(t, 2.0, hedgeCount("sent")-sent)
+	})
+}
+
+func TestPlanHedgeReplanOverloadDoesNotStartWALFailover(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int64
+		planner := &legacyPlanClient{getQueryPlan: func(ctx context.Context, vc string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+			wal := planTestWAL(calls.Add(1))
+			contextutil.RecordQueryWALReplicaAttempt(ctx, wal)
+			if len(req.RoutingConstraints.ExcludedReplicaIds) > 0 {
+				return nil, merr.ErrServiceTooManyRequests
+			}
+			contextutil.RecordQueryWALReplica(ctx, wal)
+			plan := legacyQueryPlan(qviews.ShardID{VChannel: vc, ReplicaID: 1}, qviews.NewQueryNode(1))
+			return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}, HasAlternativeReplica: true}, nil
+		}}
+		svc := &legacyServiceClient{queryOnView: func(context.Context, qviews.WorkNode, *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
+			time.Sleep(2 * time.Second)
+			return nil, status.Error(codes.Unavailable, "lost")
+		}}
+		client := planTestClient(t, planner, svc)
+		sent := hedgeCount("sent")
+		_, err := client.Query(t.Context(), planTestQuery())
+		require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
+		require.EqualValues(t, 2, calls.Load())
+		require.Equal(t, 1.0, hedgeCount("sent")-sent)
+	})
 }

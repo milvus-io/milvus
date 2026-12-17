@@ -213,8 +213,14 @@ hedge both planning and execution in batch and Streaming Reduce. Each delay
 is the greater of `proxy.hedging.minDelay` and recent successful P99 for the
 VChannel, operation and consistency level. Planning uses `plan_search` and
 `plan_query`, keeping its latency and win rates separate from worker fanout.
-Low win rates suppress most hedges while allowing recovery probes. A Phase 2
-hedge replans once without starting a nested planning hedge.
+Low win rates suppress most hedges while allowing recovery probes.
+
+A Phase 2 hedge replans with the original QueryView replica excluded. If
+two WAL replicas raced during planning, the replan excludes the losing WAL.
+Otherwise it prefers a different WAL and can use the shard's remaining
+Phase 1 slot to hedge a stalled replan. Both planning attempts keep the
+QueryView exclusion. Across all retry rounds, a shard can send at most one
+planning hedge and one execution hedge.
 
 Dispatch spends the phase's slot. Each hedge builds a fresh planning request
 with handoff bypassed. If no candidate remains or the first WAL pick is still
