@@ -118,6 +118,7 @@ PhyProjectNode::PhyProjectNode(
                projectNode->id(),
                "Project"),
       element_field_(projectNode->ElementField()),
+      filtered_aggregation_(projectNode->GetFilteredAggregation()),
       fields_to_project_(projectNode->FieldsToProject()),
       query_context_(nullptr),
       op_context_(nullptr) {
@@ -143,6 +144,9 @@ PhyProjectNode::GetOutput() {
     // raw data view
     TargetBitmapView raw_data_view(col_input->GetRawData(), col_input->size());
 
+    if (filtered_aggregation_) {
+        return ProjectFilteredAggregation(raw_data_view);
+    }
     if (element_field_.has_value()) {
         return ProjectElements(raw_data_view);
     }

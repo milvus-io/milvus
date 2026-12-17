@@ -52,6 +52,10 @@ void
 GroupingSet::addInput(const RowVectorPtr& input) {
     auto numRows = input->size();
     numInputRows_ += numRows;
+    if (const auto* runs = dynamic_cast<const GroupedRuns*>(input.get())) {
+        addRuns(input, *runs);
+        return;
+    }
     if (isGlobal_) {
         addGlobalAggregationInput(input);
         return;
@@ -220,7 +224,7 @@ GroupingSet::extractGroups(const milvus::RowVectorPtr& result) {
 }
 
 void
-GroupingSet::addInputForActiveRows(const RowVectorPtr& input) {
+GroupingSet::probeGroups(const RowVectorPtr& input) {
     AssertInfo(
         !isGlobal_,
         "Global aggregations should not reach add input for active rows");
@@ -230,15 +234,66 @@ GroupingSet::addInputForActiveRows(const RowVectorPtr& input) {
     ensureInputFits(input);
     hash_table_->prepareForGroupProbe(*lookup_, input);
     hash_table_->groupProbe(*lookup_);
+    if (!lookup_->newGroups_.empty()) {
+        for (auto& aggregate : aggregates_) {
+            aggregate.function_->initializeNewGroups(lookup_->hits_.data(),
+                                                     lookup_->newGroups_);
+        }
+    }
+}
+
+void
+GroupingSet::addRuns(const RowVectorPtr& input, const GroupedRuns& runs) {
+    if (isGlobal_) {
+        initializeGlobalAggregation();
+    } else {
+        probeGroups(input);
+    }
+    auto& hits = lookup_->hits_;
+    if (!runs.values_) {
+        // COUNT(field) and COUNT(*) agree for a non-nullable input.
+        for (size_t i = 0; i < runs.lengths_.size(); ++i) {
+            for (auto& agg : aggregates_) {
+                agg.function_->addSingleGroupRawInput(
+                    hits[isGlobal_ ? 0 : i], runs.lengths_[i], {});
+            }
+        }
+        return;
+    }
+
+    // Probe once per run. Replay contributions in input order: rounding a
+    // partial sum per parent changes SUM and AVG for floating-point inputs.
+    std::vector<char*> groups;
+    const auto count = runs.values_->size();
+    if (!isGlobal_) {
+        groups.reserve(count);
+        for (size_t i = 0; i < runs.lengths_.size(); ++i) {
+            groups.insert(groups.end(), runs.lengths_[i], hits[i]);
+        }
+        AssertInfo(groups.size() == static_cast<size_t>(count),
+                   "grouped run length does not match value count");
+    }
+    for (auto& agg : aggregates_) {
+        if (!agg.input_column_idxes_.empty()) {
+            tempVectors_.push_back(runs.values_);
+        }
+        if (isGlobal_) {
+            agg.function_->addSingleGroupRawInput(hits[0], count, tempVectors_);
+        } else {
+            agg.function_->addRawInput(groups.data(), count, tempVectors_);
+        }
+        tempVectors_.clear();
+    }
+}
+
+void
+GroupingSet::addInputForActiveRows(const RowVectorPtr& input) {
+    probeGroups(input);
     auto& hits = lookup_->hits_;
     auto* groups = hits.data();
     auto numGroups = hits.size();
-    const auto& newGroups = lookup_->newGroups_;
     for (auto i = 0; i < aggregates_.size(); i++) {
         auto& function = aggregates_[i].function_;
-        if (!newGroups.empty()) {
-            function->initializeNewGroups(groups, newGroups);
-        }
         populateTempVectors(i, input);
         function->addRawInput(groups, numGroups, tempVectors_);
     }

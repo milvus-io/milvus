@@ -66,7 +66,12 @@ class PhyProjectNode : public Operator {
     RowVectorPtr
     ProjectElements(const TargetBitmapView& mask);
 
+    RowVectorPtr
+    ProjectFilteredAggregation(const TargetBitmapView& mask);
+
     std::optional<FieldId> element_field_;
+    const std::optional<plan::ProjectNode::FilteredAggregation>
+        filtered_aggregation_;
     ElementCursor cursor_;
     const segcore::SegmentInternalInterface* segment_;
     bool is_finished_{false};

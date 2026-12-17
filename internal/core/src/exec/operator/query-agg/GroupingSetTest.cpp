@@ -16,6 +16,8 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <initializer_list>
 #include <memory>
 #include <string>
 #include <tuple>
@@ -25,6 +27,8 @@
 #include "common/Vector.h"
 #include "exec/VectorHasher.h"
 #include "exec/operator/query-agg/GroupingSet.h"
+#include "exec/operator/query-agg/CountAggregateBase.h"
+#include "exec/operator/query-agg/SumAggregateBase.h"
 #include "exec/operator/query-agg/MaxAggregateBase.h"
 #include "exec/operator/query-agg/MinAggregateBase.h"
 
@@ -167,6 +171,43 @@ class StringAggregateCleanupTest
         return std::make_shared<RowVector>(types, groupCount());
     }
 };
+
+TEST(GroupingSet, CountAndSumAcrossSplitParentRuns) {
+    std::vector<std::unique_ptr<VectorHasher>> hashers;
+    hashers.push_back(VectorHasher::create(DataType::INT64, 0));
+    std::vector<AggregateInfo> aggregates;
+    aggregates.push_back({std::make_unique<CountAggregate>(), {}, 1});
+    using Sum = SumAggregateBase<double, double, double, false>;
+    aggregates.push_back({std::make_unique<Sum>(DataType::DOUBLE), {1}, 2});
+    auto input_type = std::make_shared<RowType>(
+        std::vector<std::string>{"key", "score"},
+        std::vector<DataType>{DataType::INT64, DataType::DOUBLE});
+    GroupingSet groups(input_type, std::move(hashers), std::move(aggregates));
+    auto add = [&](std::initializer_list<double> scores) {
+        auto keys = std::make_shared<ColumnVector>(DataType::INT64, 1);
+        keys->SetValueAt<int64_t>(0, 7);
+        auto values =
+            std::make_shared<ColumnVector>(DataType::DOUBLE, scores.size());
+        std::copy(scores.begin(), scores.end(), values->RawAsValues<double>());
+        groups.addInput(std::make_shared<GroupedRuns>(
+            std::vector<VectorPtr>{keys},
+            std::vector<int32_t>{static_cast<int32_t>(scores.size())},
+            values));
+    };
+    add({1e20});
+    add({-1e20, 1});
+    std::vector<DataType> types{
+        DataType::INT64, DataType::INT64, DataType::DOUBLE};
+    auto out = std::make_shared<RowVector>(types, 1);
+    ASSERT_TRUE(groups.getOutput(out));
+    ASSERT_EQ(out->size(), 1);
+    EXPECT_EQ(std::static_pointer_cast<ColumnVector>(out->child(1))
+                  ->ValueAt<int64_t>(0),
+              3);
+    EXPECT_EQ(std::static_pointer_cast<ColumnVector>(out->child(2))
+                  ->ValueAt<double>(0),
+              1);
+}
 
 INSTANTIATE_TEST_SUITE_P(MinMaxGroupedAndGlobal,
                          StringAggregateCleanupTest,

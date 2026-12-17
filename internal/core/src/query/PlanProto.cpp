@@ -528,6 +528,145 @@ ProcessAggregates(const proto::plan::QueryPlanNode& query,
     }
 }
 
+namespace {
+using FilteredAggregation = plan::ProjectNode::FilteredAggregation;
+
+// Bind the entire predicate. Taking only one side of a compound filter
+// would silently drop the remaining conditions when bypassing the bitmap.
+struct ElementBounds {
+    const expr::ColumnInfo* column = nullptr;
+    plan::ElementRange range;
+
+    bool
+    Bind(const expr::ColumnInfo& c) {
+        if (!c.element_level_ || !c.nested_path_.empty() ||
+            (c.element_type_ != DataType::FLOAT &&
+             c.element_type_ != DataType::DOUBLE)) {
+            return false;
+        }
+        if (column && (column->field_id_ != c.field_id_ ||
+                       column->element_type_ != c.element_type_)) {
+            return false;
+        }
+        column = &c;
+        return true;
+    }
+
+    bool
+    Bound(const planpb::GenericValue& value, planpb::OpType op) {
+        if (!value.has_float_val()) {
+            return false;
+        }
+        const double x = value.float_val();
+        if (!std::isfinite(x) ||
+            (column->element_type_ == DataType::FLOAT &&
+             std::abs(x) > std::numeric_limits<float>::max())) {
+            return false;
+        }
+        if ((op == planpb::GreaterThan || op == planpb::GreaterEqual) &&
+            !std::isfinite(range.lower)) {
+            range.lower = x;
+            range.include_lower = op == planpb::GreaterEqual;
+            return true;
+        }
+        if ((op == planpb::LessThan || op == planpb::LessEqual) &&
+            !std::isfinite(range.upper)) {
+            range.upper = x;
+            range.include_upper = op == planpb::LessEqual;
+            return true;
+        }
+        return false;
+    }
+
+    bool
+    Unary(const expr::TypedExprPtr& predicate) {
+        auto* u =
+            dynamic_cast<const expr::UnaryRangeFilterExpr*>(predicate.get());
+        return u && u->extra_values_.empty() && Bind(u->column_) &&
+               Bound(u->val_, u->op_type_);
+    }
+
+    bool
+    Parse(const expr::TypedExprPtr& predicate) {
+        if (auto* r = dynamic_cast<const expr::BinaryRangeFilterExpr*>(
+                predicate.get())) {
+            return Bind(r->column_) &&
+                   Bound(r->lower_val_,
+                         r->lower_inclusive_ ? planpb::GreaterEqual
+                                             : planpb::GreaterThan) &&
+                   Bound(r->upper_val_,
+                         r->upper_inclusive_ ? planpb::LessEqual
+                                             : planpb::LessThan);
+        }
+        if (auto* both =
+                dynamic_cast<const expr::LogicalBinaryExpr*>(predicate.get())) {
+            return both->op_type_ == expr::LogicalBinaryExpr::OpType::And &&
+                   both->inputs().size() == 2 && Unary(both->inputs()[0]) &&
+                   Unary(both->inputs()[1]);
+        }
+        return Unary(predicate);
+    }
+};
+
+std::optional<FilteredAggregation>
+PlanFilteredAggregation(const plan::ElementFilterBitsNode& filter,
+                        const planpb::QueryPlanNode& query,
+                        const SchemaPtr& schema) {
+    ElementBounds bounds;
+    if (query.aggregates_size() == 0 ||
+        !bounds.Parse(filter.element_filter())) {
+        return std::nullopt;
+    }
+    const auto id = bounds.column->field_id_;
+    const auto& field = (*schema)[id];
+    if (field.get_data_type() != DataType::ARRAY || field.is_nullable() ||
+        field.is_native_list_array() ||
+        field.get_element_type() != bounds.column->element_type_ ||
+        GetStructNameForArrayField(field) != filter.struct_name()) {
+        return std::nullopt;
+    }
+    for (auto key : query.group_by_field_ids()) {
+        const auto type = schema->GetFieldType(FieldId(key));
+        if (!(IsNumericDataType(type) || IsStringDataType(type) ||
+              type == DataType::BOOL || type == DataType::TIMESTAMPTZ)) {
+            return std::nullopt;
+        }
+    }
+    using Mode = FilteredAggregation::Mode;
+    auto mode = Mode::Count;
+    // AVG reaches segcore as SUM and COUNT of the same scalar child.
+    for (const auto& a : query.aggregates()) {
+        if (a.op() == planpb::count && a.field_id() == 0) {
+            continue;
+        }
+        if (a.field_id() != id.get()) {
+            return std::nullopt;
+        }
+        switch (a.op()) {
+            case planpb::count:
+                break;
+            case planpb::min:
+            case planpb::max:
+                mode = query.aggregates_size() == 1
+                           ? (a.op() == planpb::max ? Mode::Maximum
+                                                    : Mode::Minimum)
+                           : Mode::Values;
+                break;
+            case planpb::sum:
+                mode = Mode::Values;
+                break;
+            default:
+                return std::nullopt;
+        }
+    }
+    return FilteredAggregation{
+        id,
+        bounds.range,
+        mode,
+        static_cast<size_t>(query.group_by_field_ids_size())};
+}
+}  // namespace
+
 // Helper function to build ProjectNode and AggregationNode
 plan::PlanNodePtr
 BuildProjectAndAggregationNodes(
@@ -543,9 +682,8 @@ BuildProjectAndAggregationNodes(
     plan::PlanNodePtr plannode = sources.empty() ? nullptr : sources[0];
 
     // Always build ProjectNode when aggregation is present.
-    // ProjectNode consumes the MVCC bitmap from upstream and materializes
-    // filtered rows, so AggregationNode always receives input where
-    // size() == number of existing rows (needed for count(*)).
+    // An unfused projection provides one row per match. A fused projection
+    // can also convey the number of matches per parent run for COUNT(*).
     {
         std::optional<FieldId> element_field;
         for (auto id : project_id_list) {
@@ -554,13 +692,26 @@ BuildProjectAndAggregationNodes(
                 break;
             }
         }
+        const auto* filter =
+            dynamic_cast<const plan::ElementFilterBitsNode*>(plannode.get());
+        auto filtered = filter ? PlanFilteredAggregation(*filter, query, schema)
+                               : std::nullopt;
+        // Duplicate grouping keys share a projection slot. Leave those plans
+        // on the regular path rather than interpreting a value as a key.
+        if (filtered && project_id_list.size() !=
+                            filtered->num_keys + element_field.has_value()) {
+            filtered.reset();
+        }
+        // The fused projection consumes the same MVCC and document mask.
+        // Only the element bitmap is redundant.
         plannode = std::make_shared<plan::ProjectNode>(
             milvus::plan::GetNextPlanNodeId(),
             std::move(project_id_list),
             std::move(project_name_list),
             std::move(project_type_list),
-            sources,
-            element_field);
+            filtered ? filter->sources() : sources,
+            element_field,
+            filtered);
     }
 
     // Build AggregationNode

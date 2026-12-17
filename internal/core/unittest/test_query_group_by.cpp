@@ -1271,6 +1271,269 @@ TEST(QueryAggElementLevel, GroupByPkCountStarUsesLogicalRows) {
     EXPECT_EQ(counts_by_pk.at(30), 2);
 }
 
+TEST(QueryAggElementLevel, FilteredExtremaUseOnlyMatchingElements) {
+    auto schema = std::make_shared<Schema>();
+    schema->AddDebugVectorArrayField(
+        "structA[vector]", DataType::VECTOR_FLOAT, 4, knowhere::metric::L2);
+    const auto score =
+        schema->AddDebugArrayField("structA[score]", DataType::FLOAT, false);
+    const auto pk = schema->AddDebugField("id", DataType::INT64);
+    schema->set_primary_field_id(pk);
+
+    auto data = DataGen(schema, 4, 42, 0, 1, 3);
+    SetInt64FieldData(data, pk, {8, 4, 3, 1});
+    const std::vector<std::vector<float>> rows{
+        {0.25f, 0.75f, 1}, {0, 0.5f, 1}, {0.5f, 0.75f, 0}, {0, 1, 1}};
+    for (auto& field : *data.raw_->mutable_fields_data()) {
+        if (field.field_id() == score.get()) {
+            auto* values =
+                field.mutable_scalars()->mutable_array_data()->mutable_data();
+            values->Clear();
+            for (const auto& row : rows) {
+                values->Add()->mutable_float_data()->mutable_data()->Add(
+                    row.begin(), row.end());
+            }
+        }
+    }
+    auto segment = CreateSealedWithFieldDataLoaded(schema, data);
+
+    proto::plan::PlanNode request;
+    auto* query = request.mutable_query();
+    query->add_group_by_field_ids(pk.get());
+    auto* filter = query->mutable_predicates()->mutable_element_filter_expr();
+    filter->set_struct_name("structA");
+    auto* bounds = filter->mutable_element_expr()->mutable_binary_range_expr();
+    auto* column = bounds->mutable_column_info();
+    column->set_field_id(score.get());
+    column->set_data_type(proto::schema::Float);
+    column->set_element_type(proto::schema::Float);
+    column->set_is_element_level(true);
+    bounds->mutable_lower_value()->set_float_val(0.25);
+    bounds->mutable_upper_value()->set_float_val(0.75);
+    bounds->set_lower_inclusive(true);
+    bounds->set_upper_inclusive(false);
+    auto* aggregate = query->add_aggregates();
+    aggregate->set_field_id(score.get());
+    auto parser = milvus::query::ProtoParser(schema);
+    for (auto op : {proto::plan::max, proto::plan::min}) {
+        aggregate->set_op(op);
+        auto plan = parser.CreateRetrievePlan(request);
+        const auto& root = plan->plan_node_->plannodes_;
+        ASSERT_EQ(root->sources().size(), 1);
+        auto project =
+            std::dynamic_pointer_cast<const milvus::plan::ProjectNode>(
+                root->sources()[0]);
+        ASSERT_TRUE(project);
+        EXPECT_TRUE(project->GetFilteredAggregation().has_value());
+        auto out = segment->Retrieve(
+            nullptr, plan.get(), MAX_TIMESTAMP, DEFAULT_MAX_OUTPUT_SIZE, false);
+        ASSERT_EQ(out->fields_data_size(), 2);
+        const auto& ids = out->fields_data(0).scalars().long_data().data();
+        const auto& values = out->fields_data(1).scalars().float_data().data();
+        ASSERT_EQ(ids.size(), 3);
+        ASSERT_EQ(ids.size(), values.size());
+        std::map<int64_t, float> actual;
+        for (int i = 0; i < ids.size(); ++i) {
+            actual.emplace(ids.Get(i), values.Get(i));
+        }
+        std::map<int64_t, float> expected{{3, 0.5f}, {4, 0.5f}, {8, 0.25f}};
+        EXPECT_EQ(actual, expected);
+    }
+}
+
+TEST(QueryAggElementLevel, FilteredAggregatesShareTheParentGroup) {
+    auto schema = std::make_shared<Schema>();
+    const auto score =
+        schema->AddDebugArrayField("items[score]", DataType::DOUBLE, false);
+    auto camera = schema->AddDebugField("camera", DataType::INT64);
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    auto data = DataGen(schema, 4, 42, 0, 1, 3);
+    SetInt64FieldData(data, pk, {0, 1, 2, 3});
+    SetInt64FieldData(data, camera, {7, 7, 8, 9});
+    for (auto& field : *data.raw_->mutable_fields_data()) {
+        if (field.field_id() != score.get()) {
+            continue;
+        }
+        auto* arrays = field.mutable_scalars()->mutable_array_data();
+        arrays->clear_data();
+        // Summing the second parent before merging would lose the unit.
+        for (const auto& row :
+             std::vector<std::vector<double>>{{1e20, -1e30, -1e30},
+                                              {-1e20, 1, -1e30},
+                                              {2, 3, 4},
+                                              {-1e30, -1e30, -1e30}}) {
+            arrays->add_data()->mutable_double_data()->mutable_data()->Add(
+                row.begin(), row.end());
+        }
+    }
+    auto segment = CreateSealedWithFieldDataLoaded(schema, data);
+    proto::plan::PlanNode request;
+    auto* query = request.mutable_query();
+    query->set_limit(-1);
+    query->add_group_by_field_ids(camera.get());
+    auto* filter = query->mutable_predicates()->mutable_element_filter_expr();
+    filter->set_struct_name("items");
+    auto* bound = filter->mutable_element_expr()->mutable_unary_range_expr();
+    auto* col = bound->mutable_column_info();
+    col->set_field_id(score.get());
+    col->set_data_type(proto::schema::Double);
+    col->set_element_type(proto::schema::Double);
+    col->set_is_element_level(true);
+    bound->set_op(proto::plan::GreaterThan);
+    bound->mutable_value()->set_float_val(-1e30);
+
+    const auto retrieve = [&](bool fused = true) {
+        auto input = request;
+        if (!fused) {
+            // P OR P has identical semantics and deliberately keeps the bitmap.
+            auto* expr = input.mutable_query()
+                             ->mutable_predicates()
+                             ->mutable_element_filter_expr()
+                             ->mutable_element_expr();
+            auto* both = expr->mutable_binary_expr();
+            both->set_op(proto::plan::BinaryExpr::LogicalOr);
+            both->mutable_left()->mutable_unary_range_expr()->CopyFrom(*bound);
+            both->mutable_right()->mutable_unary_range_expr()->CopyFrom(*bound);
+        }
+        auto plan =
+            milvus::query::ProtoParser(schema).CreateRetrievePlan(input);
+        auto project =
+            std::dynamic_pointer_cast<const milvus::plan::ProjectNode>(
+                plan->plan_node_->plannodes_->sources().at(0));
+        EXPECT_EQ(project && project->GetFilteredAggregation(), fused);
+        return segment->Retrieve(
+            nullptr, plan.get(), MAX_TIMESTAMP, DEFAULT_MAX_OUTPUT_SIZE, false);
+    };
+    auto* star = query->add_aggregates();
+    star->set_op(proto::plan::count);
+    star->set_field_id(0);
+    auto counted = retrieve();
+    ASSERT_EQ(counted->fields_data_size(), 2);
+    const auto& counts = counted->fields_data(1).scalars().long_data();
+    ASSERT_EQ(counts.data_size(), 2);
+    EXPECT_EQ(counts.data(0), 3);
+    EXPECT_EQ(counts.data(1), 3);
+
+    // AVG uses the final SUM and COUNT across all parents.
+    for (auto op : {proto::plan::sum,
+                    proto::plan::count,
+                    proto::plan::min,
+                    proto::plan::max}) {
+        auto* agg = query->add_aggregates();
+        agg->set_field_id(score.get());
+        agg->set_op(op);
+    }
+    auto out = retrieve();
+    ASSERT_EQ(out->fields_data_size(), 6);
+    const auto& keys = out->fields_data(0).scalars().long_data();
+    ASSERT_EQ(keys.data_size(), 2);
+    for (int i = 0; i < keys.data_size(); ++i) {
+        ASSERT_TRUE(keys.data(i) == 7 || keys.data(i) == 8);
+        const bool first = keys.data(i) == 7;
+        EXPECT_EQ(out->fields_data(1).scalars().long_data().data(i), 3);
+        EXPECT_EQ(out->fields_data(2).scalars().double_data().data(i),
+                  first ? 1 : 9);
+        EXPECT_EQ(out->fields_data(3).scalars().long_data().data(i), 3);
+        EXPECT_EQ(out->fields_data(4).scalars().double_data().data(i),
+                  first ? -1e20 : 2);
+        EXPECT_EQ(out->fields_data(5).scalars().double_data().data(i),
+                  first ? 1e20 : 4);
+    }
+    query->clear_group_by_field_ids();
+    auto global = retrieve();
+    ASSERT_EQ(global->fields_data_size(), 5);
+    auto baseline = retrieve(false);
+    ASSERT_EQ(baseline->fields_data_size(), global->fields_data_size());
+    for (int i = 0; i < global->fields_data_size(); ++i) {
+        EXPECT_EQ(global->fields_data(i).SerializeAsString(),
+                  baseline->fields_data(i).SerializeAsString());
+    }
+    EXPECT_EQ(global->fields_data(0).scalars().long_data().data(0), 6);
+    EXPECT_EQ(global->fields_data(1).scalars().double_data().data(0), 10);
+    EXPECT_EQ(global->fields_data(2).scalars().long_data().data(0), 6);
+    query->clear_aggregates();
+    query->add_aggregates()->set_op(proto::plan::count);
+    bound->set_op(proto::plan::LessEqual);
+    bound->mutable_value()->set_float_val(-1e30);
+    auto only_count = retrieve();
+    ASSERT_EQ(only_count->fields_data_size(), 1);
+    EXPECT_EQ(only_count->fields_data(0).scalars().long_data().data(0), 6);
+    bound->set_op(proto::plan::LessThan);
+    auto empty = retrieve();
+    ASSERT_EQ(empty->fields_data_size(), 1);
+    EXPECT_EQ(empty->fields_data(0).scalars().long_data().data(0), 0);
+}
+
+TEST(QueryAggElementLevel, FuseOnlyCompletePredicatesOnTheAggregateField) {
+    auto schema = std::make_shared<Schema>();
+    schema->AddDebugVectorArrayField(
+        "structA[vector]", DataType::VECTOR_FLOAT, 4, knowhere::metric::L2);
+    const auto score =
+        schema->AddDebugArrayField("structA[score]", DataType::FLOAT, false);
+    const auto weight =
+        schema->AddDebugArrayField("structA[weight]", DataType::FLOAT, false);
+    const auto pk = schema->AddDebugField("id", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    proto::plan::PlanNode request;
+    auto* query = request.mutable_query();
+    query->add_group_by_field_ids(pk.get());
+    auto* aggregate = query->add_aggregates();
+    aggregate->set_field_id(score.get());
+    aggregate->set_op(proto::plan::max);
+    auto* filter = query->mutable_predicates()->mutable_element_filter_expr();
+    filter->set_struct_name("structA");
+    auto* both = filter->mutable_element_expr()->mutable_binary_expr();
+    both->set_op(proto::plan::BinaryExpr::LogicalAnd);
+    auto* high = both->mutable_left()->mutable_unary_range_expr();
+    auto* low = both->mutable_right()->mutable_unary_range_expr();
+    for (auto* bound : {low, high}) {
+        auto* column = bound->mutable_column_info();
+        column->set_field_id(score.get());
+        column->set_data_type(proto::schema::Float);
+        column->set_element_type(proto::schema::Float);
+        column->set_is_element_level(true);
+    }
+    high->set_op(proto::plan::LessThan);
+    high->mutable_value()->set_float_val(0.75);
+    low->set_op(proto::plan::GreaterEqual);
+    low->mutable_value()->set_float_val(0.25);
+    auto check = [&](bool fused) {
+        auto plan =
+            milvus::query::ProtoParser(schema).CreateRetrievePlan(request);
+        const auto& root = plan->plan_node_->plannodes_;
+        ASSERT_EQ(root->sources().size(), 1);
+        auto project =
+            std::dynamic_pointer_cast<const milvus::plan::ProjectNode>(
+                root->sources()[0]);
+        ASSERT_TRUE(project);
+        EXPECT_EQ(project->GetFilteredAggregation().has_value(), fused);
+        ASSERT_EQ(project->sources().size(), 1);
+        const auto* bitmap =
+            dynamic_cast<const milvus::plan::ElementFilterBitsNode*>(
+                project->sources()[0].get());
+        EXPECT_EQ(bitmap == nullptr, fused);
+    };
+    check(true);
+    both->set_op(proto::plan::BinaryExpr::LogicalOr);
+    check(false);
+    both->set_op(proto::plan::BinaryExpr::LogicalAnd);
+    low->mutable_column_info()->set_field_id(weight.get());
+    check(false);
+    low->mutable_column_info()->set_field_id(score.get());
+    low->set_op(proto::plan::LessEqual);
+    check(false);
+    low->set_op(proto::plan::GreaterEqual);
+    auto* other = query->add_aggregates();
+    other->set_op(proto::plan::sum);
+    other->set_field_id(weight.get());
+    check(false);
+    other->set_field_id(score.get());
+    check(true);
+    query->add_group_by_field_ids(weight.get());
+    check(false);
+}
+
 // Test aggregation through segment->Retrieve() API to cover
 // fillDataArrayFromColumnVector and bitmap unpacking logic
 TEST_P(QueryAggTest, RetrieveAggregationWithValidityBitmap) {

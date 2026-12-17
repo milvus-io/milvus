@@ -32,6 +32,7 @@
 #include "expr/ITypeExpr.h"
 #include "fmt/core.h"
 #include "pb/plan.pb.h"
+#include "plan/ElementRange.h"
 #include "rescores/Scorer.h"
 
 namespace milvus {
@@ -316,16 +317,26 @@ class ElementFilterBitsNode : public PlanNode {
 
 class ProjectNode : public PlanNode {
  public:
+    struct FilteredAggregation {
+        enum class Mode { Minimum, Maximum, Count, Values };
+        FieldId field;
+        ElementRange range;
+        Mode mode;
+        size_t num_keys;
+    };
+
     ProjectNode(const PlanNodeId& id,
                 std::vector<FieldId>&& field_ids,
                 std::vector<std::string>&& field_names,
                 std::vector<milvus::DataType>&& field_types,
                 std::vector<PlanNodePtr> sources = {},
-                std::optional<FieldId> element_field = std::nullopt)
+                std::optional<FieldId> element_field = std::nullopt,
+                std::optional<FilteredAggregation> filtered = std::nullopt)
         : PlanNode(id),
           sources_(std::move(sources)),
           field_ids_(std::move(field_ids)),
           element_field_(element_field),
+          filtered_aggregation_(filtered),
           output_type_(std::make_shared<RowType>(std::move(field_names),
                                                  std::move(field_types))) {
     }
@@ -356,6 +367,11 @@ class ProjectNode : public PlanNode {
         return element_field_;
     }
 
+    const std::optional<FilteredAggregation>&
+    GetFilteredAggregation() const {
+        return filtered_aggregation_;
+    }
+
     const std::vector<FieldId>&
     FieldsToProject() const {
         return field_ids_;
@@ -365,6 +381,7 @@ class ProjectNode : public PlanNode {
     const std::vector<PlanNodePtr> sources_;
     const std::vector<FieldId> field_ids_;
     const std::optional<FieldId> element_field_;
+    const std::optional<FilteredAggregation> filtered_aggregation_;
     const RowTypePtr output_type_;
 };
 

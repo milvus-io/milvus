@@ -30,6 +30,27 @@
 namespace milvus {
 namespace exec {
 
+// A batch of nonempty runs with one key tuple per run. All aggregates
+// consume the same non-null input column. COUNT alone needs only lengths.
+class GroupedRuns final : public RowVector {
+ public:
+    GroupedRuns(std::vector<VectorPtr> keys,
+                std::vector<int32_t> lengths,
+                ColumnVectorPtr values)
+        : RowVector(std::move(keys)),
+          lengths_(std::move(lengths)),
+          values_(std::move(values)) {
+        if (childrens().empty()) {
+            resize(lengths_.size());
+        }
+        AssertInfo(size() == static_cast<int64_t>(lengths_.size()),
+                   "inconsistent grouped run lengths");
+    }
+
+    const std::vector<int32_t> lengths_;
+    const ColumnVectorPtr values_;
+};
+
 class GroupingSet {
  public:
     GroupingSet(const RowTypePtr& input_type,
@@ -81,6 +102,12 @@ class GroupingSet {
     outputRowCount() const;
 
  private:
+    void
+    probeGroups(const RowVectorPtr& input);
+
+    void
+    addRuns(const RowVectorPtr& input, const GroupedRuns& runs);
+
     bool isGlobal_;
 
     std::vector<std::unique_ptr<VectorHasher>> hashers_;
