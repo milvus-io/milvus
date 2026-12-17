@@ -172,12 +172,10 @@ PhyFilterBitsNode::EnsureDeferredFilterAdmitted() {
         filter_expr_ != nullptr;
 
     auto commit_deferred = [&](std::shared_ptr<OffsetPredicate> pred,
-                               double multiplier,
-                               bool vec_refine_enabled) {
+                               double multiplier) {
         if (multiplier > 0.0) {
             query_context_->deferred_search_multiplier = multiplier;
         }
-        query_context_->deferred_vector_refine_enabled = vec_refine_enabled;
         query_context_->offset_predicate = std::move(pred);
         enable_expr_cache_ = false;
         expr_cache_key_.reset();
@@ -190,16 +188,13 @@ PhyFilterBitsNode::EnsureDeferredFilterAdmitted() {
         auto pred =
             std::make_shared<OffsetPredicate>(filter_expr_, query_context_);
         bool is_disk_index = false;
-        bool vec_refine_enabled = false;
         if (is_explicit_hint) {
             if (pred->IsAdmissibleForExplicitIterative() &&
                 query_context_->get_segment()->SupportsFilterStrategy(
                     query_context_->get_op_context(),
                     info.field_id_,
-                    knowhere::FilterStrategy::Iterative,
-                    nullptr,
-                    &vec_refine_enabled)) {
-                commit_deferred(std::move(pred), 0.0, vec_refine_enabled);
+                    knowhere::FilterStrategy::Iterative)) {
+                commit_deferred(std::move(pred), 0.0);
                 return;
             }
         } else if (pred->PrepareForAutoSampling() &&
@@ -207,8 +202,7 @@ PhyFilterBitsNode::EnsureDeferredFilterAdmitted() {
                        query_context_->get_op_context(),
                        info.field_id_,
                        knowhere::FilterStrategy::Iterative,
-                       &is_disk_index,
-                       &vec_refine_enabled)) {
+                       &is_disk_index)) {
             const auto sampled_ratio =
                 pred->SampleFilterRatio(info.auto_iterative_sample_rows);
             if (sampled_ratio.has_value()) {
@@ -218,8 +212,7 @@ PhyFilterBitsNode::EnsureDeferredFilterAdmitted() {
                                                        info.topk_,
                                                        is_disk_index);
                 if (multiplier > 0.0) {
-                    commit_deferred(
-                        std::move(pred), multiplier, vec_refine_enabled);
+                    commit_deferred(std::move(pred), multiplier);
                     return;
                 }
             }

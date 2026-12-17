@@ -337,8 +337,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     SupportsFilterStrategy(milvus::OpContext* op_ctx,
                            FieldId field_id,
                            knowhere::FilterStrategy strategy,
-                           bool* out_is_disk_index = nullptr,
-                           bool* out_refine_enabled = nullptr) const override;
+                           bool* out_is_disk_index = nullptr) const override;
 
     DataType
     GetFieldDataType(FieldId fieldId) const override;

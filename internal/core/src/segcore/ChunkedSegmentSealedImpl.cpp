@@ -4403,9 +4403,27 @@ ChunkedSegmentSealedImpl::vector_search(SearchInfo& search_info,
         milvus::tracer::AddEvent(
             "finish_searching_vector_temperate_binlog_index");
     } else if (get_bit(snapshot->index_ready_bitset, field_id)) {
-        if (search_info.global_refine_enable_ && bitset.is_bitmap() &&
+        if (search_info.global_refine_enable_ &&
             IsIndexRefineEnabledLocked(op_context, field_id, runtime)) {
-            search_info.topk_ = GetEffectiveSearchTopk(search_info);
+            const int64_t prev_topk = search_info.topk_;
+            search_info.topk_ =
+                bitset.is_bitmap()
+                    ? GetEffectiveSearchTopk(search_info)
+                    : std::max<int64_t>(
+                          prev_topk,
+                          static_cast<int64_t>(std::ceil(
+                              search_info.search_topk_ratio_ * prev_topk)));
+            if (!bitset.is_bitmap() && search_info.topk_ > prev_topk) {
+                auto& sp = search_info.search_params_;
+                const bool for_tuning = sp.contains("for_tuning") &&
+                                        sp["for_tuning"].is_boolean() &&
+                                        sp["for_tuning"].get<bool>();
+                if (!for_tuning &&
+                    !sp.contains(
+                        knowhere::indexparam::SEARCH_WIDTH_MULTIPLIER)) {
+                    sp[knowhere::indexparam::SEARCH_WIDTH_MULTIPLIER] = 1.0;
+                }
+            }
         }
         auto index_reader = CreateIndexReader(op_context, runtime, field_id);
         AssertInfo(index_reader,
@@ -8220,8 +8238,7 @@ ChunkedSegmentSealedImpl::SupportsFilterStrategy(
     milvus::OpContext* op_ctx,
     FieldId field_id,
     knowhere::FilterStrategy strategy,
-    bool* out_is_disk_index,
-    bool* out_refine_enabled) const {
+    bool* out_is_disk_index) const {
     if (strategy == knowhere::FilterStrategy::Pre) {
         return true;
     }
@@ -8242,9 +8259,6 @@ ChunkedSegmentSealedImpl::SupportsFilterStrategy(
     }
     if (out_is_disk_index != nullptr) {
         *out_is_disk_index = reader->IsDiskIndex();
-    }
-    if (out_refine_enabled != nullptr) {
-        *out_refine_enabled = reader->RefineEnabled();
     }
     return true;
 }

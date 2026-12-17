@@ -367,8 +367,7 @@ class SegmentInterface {
     SupportsFilterStrategy(milvus::OpContext* op_ctx,
                            FieldId field_id,
                            knowhere::FilterStrategy strategy,
-                           bool* out_is_disk_index = nullptr,
-                           bool* out_refine_enabled = nullptr) const {
+                           bool* out_is_disk_index = nullptr) const {
         return strategy == knowhere::FilterStrategy::Pre;
     }
 

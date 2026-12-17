@@ -208,30 +208,9 @@ PhyVectorSearchNode::GetOutput() {
                                 sp["for_tuning"].is_boolean() &&
                                 sp["for_tuning"].get<bool>();
         const double mult = query_context_->deferred_search_multiplier;
-        const bool scale_by_mult =
-            std::isfinite(mult) && mult > 1.0 && !for_tuning;
-
-        // When Global Refine is active on a refine-capable index, compute the
-        // target post-filter coarse candidate count R (y * topk) BEFORE
-        // Knowhere scales the index-specific exploration beam width by x, so
-        // the two factors stack multiplicatively (beam = x * max(beam0, R))
-        // while preserving rank-R distance pruning.
-        const int64_t orig_topk = search_info_.topk_;
-        int64_t effective_topk = orig_topk;
-        if (search_info_.global_refine_enable_ &&
-            query_context_->deferred_vector_refine_enabled) {
-            effective_topk = std::max<int64_t>(
-                orig_topk,
-                static_cast<int64_t>(
-                    std::ceil(search_info_.search_topk_ratio_ * orig_topk)));
-            search_info_.topk_ = effective_topk;
-        }
-
-        if (scale_by_mult) {
+        if (std::isfinite(mult) && mult > 1.0 && !for_tuning) {
             sp[knowhere::indexparam::SEARCH_WIDTH_MULTIPLIER] =
                 std::min<double>(mult, 65536.0);
-        } else if (effective_topk > orig_topk && !for_tuning) {
-            sp[knowhere::indexparam::SEARCH_WIDTH_MULTIPLIER] = 1.0;
         }
         search_view.set_candidate_evaluator(
             &predicate->view(), knowhere::FilterStrategy::Iterative);
