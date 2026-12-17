@@ -55,9 +55,9 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 				CollectionId: dt.collectionID,
 				Rows:         uint64(deleteMsg.NumRows),
 			}
-			var splitTarget *message.SplitTargetHeader
+			var splitTarget *message.SplitTarget
 			if target.Preparing() {
-				splitTarget = &message.SplitTargetHeader{
+				splitTarget = &message.SplitTarget{
 					Ordinal:  target.SplitTargetOrdinal,
 					Vchannel: target.LogicalVChannel,
 				}
