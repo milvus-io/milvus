@@ -9420,7 +9420,8 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
     const auto target_index = [&](FieldId field) -> IndexState {
         // LoadScalarIndex ignores user indexes on a sorted primary key.
         if (!(is_sorted_by_pk_ &&
-              schema_snapshot->get_primary_field_id() == field) &&
+              schema_snapshot->get_primary_field_id().value_or(FieldId(-1)) ==
+                  field) &&
             (diff.indexes_to_load.contains(field) ||
              diff.indexes_to_replace.contains(field))) {
             // Legacy nested scalar indexes can be skipped after inspection.
@@ -9860,7 +9861,7 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupPolicies(
                         diff.struct_offsets_to_build.find(*parent);
                     return build != diff.struct_offsets_to_build.end() &&
                            (!build->second.source ||
-                            build->second.source == id);
+                            *build->second.source == id);
                 });
             action.policy = {std::move(policy), lazy};
         }
