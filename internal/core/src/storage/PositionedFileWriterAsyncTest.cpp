@@ -24,6 +24,8 @@
 #include "storage/storage_c.h"
 
 #include <cerrno>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -121,6 +123,61 @@ class PositionedFileWriterAsyncTest : public testing::Test {
     }
     std::filesystem::path dir_;
 };
+
+TEST_F(PositionedFileWriterAsyncTest, ChunkPlanBorrowsEligibleBlocks) {
+    if (!AsyncFileIO::GetInstance(AsyncFileIO::Backend::IoUring)
+             .UsingIoUring()) {
+        GTEST_SKIP() << "io_uring unavailable";
+    }
+    constexpr size_t block = ChunkWritePlan::kBlockBytes;
+    std::unique_ptr<char, decltype(&std::free)> source(
+        static_cast<char*>(
+            std::aligned_alloc(FileWriter::ALIGNMENT_BYTES, 3 * block)),
+        std::free);
+    ASSERT_NE(source, nullptr);
+    std::memset(source.get(), 'x', 3 * block);
+    ChunkWritePlan plan;
+    plan.AppendView(source.get(), block);
+    plan.AppendZeros(block);
+    plan.AppendView(source.get() + 1, 2 * block);
+    plan.AppendCopy("h", 1);
+    plan.AppendView(source.get(), block - 1);
+    for (auto mode : {Mode::BUFFERED, Mode::DIRECT}) {
+        PositionedFileWriter writer(
+            Path(), plan.Size(), io::Priority::LOW, mode);
+        size_t calls = 0;
+        PositionedFileWriterTestAccessor::SetWriteHook(
+            writer,
+            [&](int, const void* data, size_t size, size_t offset)
+                -> folly::coro::Task<int> {
+                ++calls;
+                EXPECT_EQ(size, block);
+                const auto* bytes = static_cast<const char*>(data);
+                if (offset == 0) {
+                    EXPECT_EQ(bytes, source.get());
+                } else if (offset == block) {
+                    EXPECT_EQ(bytes[0], 0);
+                    EXPECT_EQ(bytes[block - 1], 0);
+                } else if (offset == 4 * block) {
+                    EXPECT_EQ(bytes[0], 'h');
+                    EXPECT_EQ(bytes[block - 1], 'x');
+                } else {
+                    const char* original =
+                        source.get() + 1 + (offset - 2 * block);
+                    EXPECT_EQ(bytes == original, mode == Mode::BUFFERED);
+                    EXPECT_EQ(std::memcmp(bytes, original, size), 0);
+                }
+                if (mode == Mode::DIRECT) {
+                    EXPECT_EQ(reinterpret_cast<uintptr_t>(data) &
+                                  FileWriter::ALIGNMENT_MASK,
+                              0);
+                }
+                co_return size;
+            });
+        blockingWait(plan.WriteAsync(writer));
+        EXPECT_EQ(calls, 5);
+    }
+}
 
 TEST_F(PositionedFileWriterAsyncTest, ChunkPlanDrainsBothRequestsOnFailure) {
     if (!AsyncFileIO::GetInstance(AsyncFileIO::Backend::IoUring)
@@ -459,17 +516,10 @@ TEST_F(PositionedFileWriterAsyncTest, NativePriorityAndPartialSubmission) {
         AsyncFileIO::SetLowPriorityIdle(true);
         expect_idle = true;
     };
-    CDiskWriteConfig config{
-        "buffered", 64, 0, {100000, 81920, 327680, -1, -1, -1}, "io_uring"};
-    const auto mode = FileWriter::GetMode();
-    SCOPE_EXIT {
-        FileWriter::SetMode(mode);
-    };
-    for (bool disable : {true, false}) {
-        config.disable_io_uring_low_priority_idle = disable;
-        auto status = InitDiskFileWriterConfig(config);
+    for (bool idle : {false, true}) {
+        auto status = UpdateAsyncFileIOConfig("io_uring", idle);
         ASSERT_EQ(status.error_code, 0);
-        expect_idle = !disable;
+        expect_idle = idle;
         for (int i = 0; i < 3; ++i) {
             EXPECT_EQ(blockingWait(backend->Write(fd,
                                                   bytes.data() + i,

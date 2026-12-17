@@ -86,6 +86,15 @@ class ChunkWritePlan {
         size_t size;
         Source source;
     };
+    const Piece*
+    FindPiece(size_t offset) const;
+
+    void
+    CopyPieces(const Piece* piece,
+               size_t offset,
+               void* data,
+               size_t size) const;
+
     void
     CheckAppend(size_t size) const;
 
