@@ -172,7 +172,7 @@ func (r *Recovery) observe(ctx context.Context, msg message.ImmutableMessage) (f
 		return nil, r.observeTxn(ctx, msg.(message.ImmutableTxnMessage))
 	case message.MessageTypeInsert, message.MessageTypeUpsert, message.MessageTypeDelete:
 		t, ok := r.targets[msg.VChannel()]
-		if !ok {
+		if !ok || msg.TimeTick() <= t.idx.LastCommittedTimeTick() || msg.TimeTick() < t.idx.EnableTimeTick() {
 			return nil, nil
 		}
 		w, err := r.writeOf(ctx, t, msg)
@@ -192,11 +192,12 @@ func (r *Recovery) observe(ctx context.Context, msg message.ImmutableMessage) (f
 // form one Write so the index applies them in one batch with deletes first.
 func (r *Recovery) observeTxn(ctx context.Context, txn message.ImmutableTxnMessage) error {
 	t, ok := r.targets[txn.VChannel()]
-	if !ok {
+	commitTT := txn.Commit().TimeTick()
+	if !ok || commitTT <= t.idx.LastCommittedTimeTick() || commitTT < t.idx.EnableTimeTick() {
 		return nil
 	}
 	txnID := int64(txn.TxnContext().TxnID)
-	w := Write{TimeTick: txn.Commit().TimeTick()}
+	w := Write{TimeTick: commitTT}
 	if err := txn.RangeOver(func(body message.ImmutableMessage) error {
 		bw, err := r.writeOf(ctx, t, body)
 		if err != nil {
@@ -216,11 +217,10 @@ func (r *Recovery) observeTxn(ctx context.Context, txn message.ImmutableTxnMessa
 // observed the message before, so the vchannel state holds the decision at tt:
 // the index is enabled when the state names this index at tt.
 //
-// When the index is enabled, observe opens its Index or adopts the one opened
-// on the append path (or by Recover from catalog meta). An Index opened here
-// is ready at once: an index enabled after the checkpoint has no manifest.
-// When the index is not enabled, observe drops any Index of this index ID
-// opened speculatively on the append path.
+// When the index is enabled, observe opens its Index (or keeps the one already
+// opened by Recover from catalog meta). An Index opened here is ready at once:
+// an index enabled after the checkpoint has no manifest. When the index is not
+// enabled, observe opens nothing.
 func (r *Recovery) observeCreateIndex(ctx context.Context, vchannel string, header *message.CreateIndexMessageHeader, tt uint64) (func(context.Context), error) {
 	state, ok := r.m.VChannelState(vchannel)
 	pk := state.PKIndex
@@ -233,7 +233,7 @@ func (r *Recovery) observeCreateIndex(ctx context.Context, vchannel string, head
 		}
 	}
 	if !enabled {
-		return r.dropIndex(vchannel, header.GetIndexId()), nil
+		return nil, nil
 	}
 	var after func(context.Context)
 	if t, ok := r.targets[vchannel]; ok {
@@ -295,10 +295,11 @@ func (r *Recovery) dropIndex(vchannel string, indexID int64) func(context.Contex
 // terms. A message of another type gives an empty write. The caller sets the
 // time tick.
 //
-// Partition-scoped deletes (and partition-scoped Upsert delete effects) are
-// skipped so a delete in one partition never removes a key still alive in
-// another partition, preserving the invariant that the index is a superset of
-// live primary keys.
+// All persisted Deletes at tt >= enableTimeTick (both AllPartitions and
+// single-partition) write tombstones blindly: single-partition Deletes are
+// verified and filtered against PKEntry.PartitionID by the primary's write-path
+// Decider before entering the WAL. Partition-scoped Upsert V2 delete effects
+// remain skipped because they do not go through Decider(KindDelete).
 func (r *Recovery) writeOf(ctx context.Context, t *target, msg message.ImmutableMessage) (Write, error) {
 	if message.IsInsertOrUpsertMessage(msg) {
 		return r.writeOfInsertOrUpsertV2(ctx, t, msg)
@@ -314,13 +315,14 @@ func (r *Recovery) writeOf(ctx context.Context, t *target, msg message.Immutable
 		if err != nil {
 			panic(fmt.Sprintf("the primary keys of a persisted insert of vchannel %s can not be read in the primary key index observe: %v", msg.VChannel(), err))
 		}
-		var segmentID int64
+		var segmentID, partitionID int64
 		if partitions := insert.Header().GetPartitions(); len(partitions) > 0 {
 			segmentID = partitions[0].GetSegmentAssignment().GetSegmentId()
+			partitionID = partitions[0].GetPartitionId()
 		}
 		puts := make([]Put, 0, keys.Len())
 		for _, pk := range pksOf(keys) {
-			puts = append(puts, Put{PK: pk, SegmentID: segmentID})
+			puts = append(puts, Put{PK: pk, SegmentID: segmentID, PartitionID: partitionID})
 		}
 		return Write{Puts: puts}, nil
 	case message.MessageTypeDelete:
@@ -331,12 +333,6 @@ func (r *Recovery) writeOf(ctx context.Context, t *target, msg message.Immutable
 		}
 		if len(body.GetSerializedExprPlan()) > 0 {
 			panic("a delete by expression reached the primary key index observe, the append path does not accept it")
-		}
-		if body.GetPartitionID() != common.AllPartitionsID {
-			// Single-partition delete is blind in the WAL and does not delete
-			// rows with the same PK in other partitions; skip to preserve the
-			// superset invariant.
-			return Write{}, nil
 		}
 		keys, err := primarykey.KeysOfDelete(body)
 		if err != nil {
@@ -377,7 +373,7 @@ func (r *Recovery) writeOfInsertOrUpsertV2(ctx context.Context, t *target, msg m
 	}
 	puts := make([]Put, len(pks))
 	for i, pk := range pks {
-		var segID int64
+		var segID, partID int64
 		if len(partitions) > 0 {
 			partIdx := 0
 			if len(partIdxs) > 0 {
@@ -387,8 +383,9 @@ func (r *Recovery) writeOfInsertOrUpsertV2(ctx context.Context, t *target, msg m
 				panic(fmt.Sprintf("persisted %s of vchannel %s has out-of-range partition index %d for %d partitions", msg.MessageType(), msg.VChannel(), partIdx, len(partitions)))
 			}
 			segID = partitions[partIdx].GetSegmentAssignment().GetSegmentId()
+			partID = partitions[partIdx].GetPartitionId()
 		}
-		puts[i] = Put{PK: pk, SegmentID: segID}
+		puts[i] = Put{PK: pk, SegmentID: segID, PartitionID: partID}
 	}
 
 	var deletes []dedup.PK

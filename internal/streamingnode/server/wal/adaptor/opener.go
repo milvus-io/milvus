@@ -365,8 +365,12 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 	param.InitialRecoverSnapshot = snapshot
 	var onPromote func(uint64)
 	if snapshot.PKIndex != nil {
-		param.PKIndexLookup = newPKIndexWALAdapter(snapshot.PKIndex, roWAL.markUnavailable)
-		onPromote = snapshot.PKIndex.WaitUntilAll
+		pkAdapter := newPKIndexWALAdapter(snapshot.PKIndex)
+		param.PKIndexLookup = pkAdapter
+		onPromote = func(tt uint64) {
+			pkAdapter.OnPromote(tt)
+			snapshot.PKIndex.WaitUntilAll(tt)
+		}
 	}
 	param.TxnManager = txn.NewTxnManager(param.ChannelInfo, snapshot.TxnBuffer.GetUncommittedMessageBuilder())
 	param.ShardManager = shards.RecoverShardManager(&shards.ShardManagerRecoverParam{

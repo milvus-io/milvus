@@ -143,7 +143,7 @@ func (g *ProduceGuard) commit(ctx context.Context) (*types.AppendResult, error) 
 func (g *ProduceGuard) produceAutocommit(ctx context.Context, msg message.MutableMessage) (_ *types.AppendResult, err error) {
 	ctx, span := message.StartSpanForMessage(ctx, msg, message.SpanNameWALAutocommit)
 	defer func() {
-		if err != nil {
+		if err != nil && !status.AsStreamingError(err).IsIgnoredOperation() {
 			span.RecordError(err)
 			span.SetStatus(codes.Error, err.Error())
 		}

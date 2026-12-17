@@ -271,7 +271,11 @@ func present(t *testing.T, idx *Index, pks ...int64) []dedup.PK {
 func presentPKs(t *testing.T, idx *Index, keys []dedup.PK) []dedup.PK {
 	ctx := context.Background()
 	require.True(t, idx.Ready())
-	g, err := idx.Decider().Decide(ctx, dedup.DecideRequest{PKs: keys})
+	var partIDs []int64
+	if len(keys) > 0 {
+		partIDs = []int64{0}
+	}
+	g, err := idx.Decider().Decide(ctx, dedup.DecideRequest{PKs: keys, PartitionIDs: partIDs})
 	require.NoError(t, err)
 	defer g.NotAppended()
 	return g.CompanionDeletePKs()
@@ -496,7 +500,7 @@ func TestObserveAppliesATransactionInOneBatch(t *testing.T) {
 	idx := env.Manager.GetForTest("p").get("v1")
 	a := idx.Decider()
 
-	g, err := a.Decide(ctx, dedup.DecideRequest{PKs: []dedup.PK{dedup.Int64PK(1), dedup.Int64PK(2)}})
+	g, err := a.Decide(ctx, dedup.DecideRequest{PKs: []dedup.PK{dedup.Int64PK(1), dedup.Int64PK(2)}, PartitionIDs: []int64{2}})
 	require.NoError(t, err)
 	g.Appended(12)
 	require.Equal(t, 2, dedup.InflightLenForTest(a))
@@ -580,10 +584,10 @@ func TestObserveRetiresTheInFlightEntriesOfTheWrite(t *testing.T) {
 	a := idx.Decider()
 
 	// the interceptor decided two writes and the WAL accepted them at 11 and 12
-	g, err := a.Decide(ctx, dedup.DecideRequest{PKs: []dedup.PK{dedup.Int64PK(1)}})
+	g, err := a.Decide(ctx, dedup.DecideRequest{PKs: []dedup.PK{dedup.Int64PK(1)}, PartitionIDs: []int64{2}})
 	require.NoError(t, err)
 	g.Appended(11)
-	g, err = a.Decide(ctx, dedup.DecideRequest{PKs: []dedup.PK{dedup.Int64PK(2)}})
+	g, err = a.Decide(ctx, dedup.DecideRequest{PKs: []dedup.PK{dedup.Int64PK(2)}, PartitionIDs: []int64{2}})
 	require.NoError(t, err)
 	g.Appended(12)
 	require.Equal(t, 2, dedup.InflightLenForTest(a))
@@ -929,8 +933,11 @@ func TestObserveInsertV2MultiPartition(t *testing.T) {
 	rec.ObserveMessage(ctx, newInsertV2Msg("v1", 11, parts, []uint32{0, 1, 0}, 10, 20, 30))
 
 	assert.Equal(t, int64(101), segmentOf(t, idx, 10))
+	assert.Equal(t, int64(2), partitionOf(t, idx, 10))
 	assert.Equal(t, int64(202), segmentOf(t, idx, 20))
+	assert.Equal(t, int64(3), partitionOf(t, idx, 20))
 	assert.Equal(t, int64(101), segmentOf(t, idx, 30))
+	assert.Equal(t, int64(2), partitionOf(t, idx, 30))
 }
 
 func TestObserveUpsertV2AndDeletePartitionScope(t *testing.T) {
@@ -941,23 +948,26 @@ func TestObserveUpsertV2AndDeletePartitionScope(t *testing.T) {
 	idx := env.Manager.GetForTest("p").get("v1")
 
 	singlePart := []*messagespb.PartitionSegmentAssignment{
-		{PartitionId: 2, Rows: 3, SegmentAssignment: &messagespb.SegmentAssignment{SegmentId: 10}},
+		{PartitionId: 2, Rows: 4, SegmentAssignment: &messagespb.SegmentAssignment{SegmentId: 10}},
 	}
-	rec.ObserveMessage(ctx, newInsertV2Msg("v1", 11, singlePart, nil, 1, 2, 3))
+	rec.ObserveMessage(ctx, newInsertV2Msg("v1", 11, singlePart, nil, 1, 2, 3, 4))
 	require.Equal(t, int64(10), segmentOf(t, idx, 1))
+	require.Equal(t, int64(2), partitionOf(t, idx, 1))
 	require.Equal(t, int64(10), segmentOf(t, idx, 2))
 	require.Equal(t, int64(10), segmentOf(t, idx, 3))
+	require.Equal(t, int64(10), segmentOf(t, idx, 4))
 
-	// Partition-scoped standalone Delete must NOT erase keys from the index.
-	rec.ObserveMessage(ctx, at(newDeleteWithPartition("v1", 2, 1), 12))
-	assert.Equal(t, int64(10), segmentOf(t, idx, 1), "single-partition delete must not write tombstone")
+	// D14: single-partition standalone Delete in WAL is already verified by
+	// primary Decider(KindDelete), so observe blind-writes tombstones for it.
+	rec.ObserveMessage(ctx, at(newDeleteWithPartition("v1", 2, 4), 12))
+	assert.Equal(t, int64(0), segmentOf(t, idx, 4), "single-partition delete in WAL writes tombstone")
 
 	// Upsert V2 with:
 	// - AllPartitions delete of pk 2 (deleted, not re-inserted -> gone)
-	// - AllPartitions delete of pk 3 (re-inserted into seg 20 -> survives at seg 20)
-	// - Partition-scoped delete of pk 1 (must be ignored -> pk 1 stays at seg 10)
+	// - AllPartitions delete of pk 3 (re-inserted into seg 20, part 5 -> survives at seg 20, part 5)
+	// - Partition-scoped delete of pk 1 (must still be ignored -> pk 1 stays at seg 10, part 2)
 	upsertPart := []*messagespb.PartitionSegmentAssignment{
-		{PartitionId: 2, Rows: 1, SegmentAssignment: &messagespb.SegmentAssignment{SegmentId: 20}},
+		{PartitionId: 5, Rows: 1, SegmentAssignment: &messagespb.SegmentAssignment{SegmentId: 20}},
 	}
 	effects := []*messagespb.UpsertDeleteEffect{
 		{
@@ -972,8 +982,51 @@ func TestObserveUpsertV2AndDeletePartitionScope(t *testing.T) {
 	rec.ObserveMessage(ctx, newUpsertV2Msg("v1", 13, upsertPart, nil, effects, 3))
 
 	assert.Equal(t, int64(10), segmentOf(t, idx, 1), "partition-scoped upsert delete effect must not write tombstone")
+	assert.Equal(t, int64(2), partitionOf(t, idx, 1))
 	assert.Equal(t, int64(0), segmentOf(t, idx, 2), "AllPartitions upsert delete effect without put removes key")
 	assert.Equal(t, int64(20), segmentOf(t, idx, 3), "Upsert put overwrites AllPartitions tombstone in same batch")
+	assert.Equal(t, int64(5), partitionOf(t, idx, 3))
+}
+
+func TestObserveSkipsPreEnableSerializedExprPlanDelete(t *testing.T) {
+	ctx := context.Background()
+	env := NewFakeEnv(t, t.TempDir())
+	meta := testMeta("v1", 1, schemapb.DataType_Int64, false)
+	meta.CollectionInfo.PkIndex.CheckpointTimeTick = 30
+	rec, err := Recover(ctx, env.Manager, RecoveryParam{
+		PChannelConfig: PChannelConfig{PChannel: types.PChannelInfo{Name: "p", Term: 1}, Seed: 5},
+		Metas:          map[string]*streamingpb.VChannelMeta{"v1": meta},
+		Sched:          env.Manager.cfg.Sched,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { rec.Close(ctx) })
+
+	// Replay a historical Delete with SerializedExprPlan at tt=10 < EnableTimeTick=30:
+	// must skip cleanly BEFORE r.writeOf without panicking!
+	exprDel := at(message.NewDeleteMessageBuilderV1().
+		WithVChannel("v1").
+		WithHeader(&message.DeleteMessageHeader{CollectionId: 1, Rows: 1}).
+		WithBody(&msgpb.DeleteRequest{
+			Base:               &commonpb.MsgBase{MsgType: commonpb.MsgType_Delete},
+			CollectionID:       1,
+			PartitionID:        common.AllPartitionsID,
+			SerializedExprPlan: []byte("expr-plan"),
+		}).
+		MustBuildMutable(), 10)
+	require.NotPanics(t, func() {
+		rec.ObserveMessage(ctx, exprDel)
+		rec.ObserveMessage(ctx, txnMsg(t, "v1", 15, 99, message.NewDeleteMessageBuilderV1().
+			WithVChannel("v1").
+			WithHeader(&message.DeleteMessageHeader{CollectionId: 1, Rows: 1}).
+			WithBody(&msgpb.DeleteRequest{
+				Base:               &commonpb.MsgBase{MsgType: commonpb.MsgType_Delete},
+				CollectionID:       1,
+				PartitionID:        common.AllPartitionsID,
+				SerializedExprPlan: []byte("expr-plan-txn"),
+			}).
+			MustBuildMutable()))
+	})
+	require.NoError(t, rec.Run(ctx))
 }
 
 func TestObserveVolatileTimeTickWakesWaitUntilWithoutMovingLastObserved(t *testing.T) {
@@ -985,7 +1038,7 @@ func TestObserveVolatileTimeTickWakesWaitUntilWithoutMovingLastObserved(t *testi
 	idx := m.get("v1")
 
 	idx.Decider().WaitUntil(25)
-	_, err := idx.Decider().Decide(ctx, dedup.DecideRequest{PKs: []dedup.PK{dedup.Int64PK(1)}})
+	_, err := idx.Decider().Decide(ctx, dedup.DecideRequest{PKs: []dedup.PK{dedup.Int64PK(1)}, PartitionIDs: []int64{2}})
 	var waitErr *dedup.WaitError
 	require.ErrorAs(t, err, &waitErr)
 	assert.Equal(t, uint64(25), waitErr.TimeTick)

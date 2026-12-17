@@ -258,21 +258,26 @@ func TestObserveTimeTickOnlyMovesLastObservedForward(t *testing.T) {
 	assert.EqualValues(t, 20, ch.LastObserved(), "never goes back")
 }
 
-func TestObserveTimeTickRemovesInDoubtEntriesOfIdleVChannels(t *testing.T) {
+func TestObserveTimeTickAdvancesWaitUntilOfIdleVChannels(t *testing.T) {
 	ctx := context.Background()
 	env := newTestEnv(t, syncScheduler{})
 	ch := env.channel(0)
 	idx := env.add(ch, "v0")
 
-	intent, err := idx.Decider().Decide(ctx, dedup.DecideRequest{PKs: int64PKs(1)})
-	require.NoError(t, err)
-	intent.InDoubt(10)
-	require.Equal(t, 1, dedup.InflightLenForTest(idx.Decider()))
+	idx.Decider().WaitUntil(10)
+	_, err := idx.Decider().Decide(ctx, dedup.DecideRequest{PKs: int64PKs(1), PartitionIDs: []int64{0}})
+	var waitErr *dedup.WaitError
+	require.ErrorAs(t, err, &waitErr)
+	assert.Equal(t, uint64(10), waitErr.TimeTick)
 
 	ch.ObserveTimeTick(9, WALTailSnapshot{})
-	assert.Equal(t, 1, dedup.InflightLenForTest(idx.Decider()), "the write may still be applied after 9")
+	_, err = idx.Decider().Decide(ctx, dedup.DecideRequest{PKs: int64PKs(1), PartitionIDs: []int64{0}})
+	require.ErrorAs(t, err, &waitErr)
+
 	ch.ObserveTimeTick(10, WALTailSnapshot{})
-	assert.Equal(t, 0, dedup.InflightLenForTest(idx.Decider()), "a TimeTick reaches an idle vchannel")
+	intent, err := idx.Decider().Decide(ctx, dedup.DecideRequest{PKs: int64PKs(1), PartitionIDs: []int64{0}})
+	require.NoError(t, err)
+	intent.NotAppended()
 }
 
 func TestManagerApplyAddsADirtiedIndexToTheHeap(t *testing.T) {

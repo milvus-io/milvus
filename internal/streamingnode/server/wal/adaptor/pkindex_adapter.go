@@ -21,22 +21,25 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	snpkindex "github.com/milvus-io/milvus/internal/streamingnode/server/pkindex"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
-	"github.com/milvus-io/milvus/pkg/v3/mlog"
-	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
-	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-type droppedPKIndex struct {
-	all     bool
+type pendingPKIndexCreate struct {
 	indexID int64
+	tt      uint64
 }
 
-// pendingEnableWaitError signals that a PRIMARY_KEY CreateIndex on vchannel is
-// waiting for the WAL observe loop to decide. The write-path Acquire turns it
-// into *redo.WaitRequiredError so the write waits outside the WAL lock.
+type droppedPKIndex struct {
+	all      bool
+	indexIDs []int64
+	dropTT   uint64
+}
+
+// pendingEnableWaitError signals that a PRIMARY_KEY CreateIndex on vchannel (or
+// a pchannel-wide SwitchOver promotion barrier when vchannel == "") is waiting
+// for the WAL observe loop. The write-path Acquire turns it into
+// *redo.WaitRequiredError so the write waits outside the WAL lock.
 type pendingEnableWaitError struct {
 	ch       *snpkindex.PChannelIndexManager
 	vchannel string
@@ -44,6 +47,9 @@ type pendingEnableWaitError struct {
 }
 
 func (e *pendingEnableWaitError) Error() string {
+	if e.vchannel == "" {
+		return "primary key index promotion is pending observe"
+	}
 	return "primary key index enable is pending observe on vchannel " + e.vchannel
 }
 
@@ -55,28 +61,38 @@ func (e *pendingEnableWaitError) Wait(ctx context.Context) error {
 // to the write-path interceptors without exposing the full Recovery or
 // PChannelIndexManager to the interceptors package.
 type pkIndexWALAdapter struct {
-	rec     *snpkindex.Recovery
-	onFatal func(error)
+	rec *snpkindex.Recovery
 
-	mu      sync.Mutex
-	pending map[string]uint64         // vchannel -> CreateIndex time tick awaiting observe
-	dropped map[string]droppedPKIndex // vchannel -> index dropped on append awaiting observe detach
+	mu        sync.Mutex
+	promoteTT uint64                          // pchannel-wide observe barrier set on SwitchOver promotion
+	pending   map[string]pendingPKIndexCreate // vchannel -> CreateIndex awaiting observe
+	dropped   map[string]droppedPKIndex       // vchannel -> drop barrier awaiting lastObserved > dropTT
 }
 
-func newPKIndexWALAdapter(rec *snpkindex.Recovery, onFatal func(error)) *pkIndexWALAdapter {
+func newPKIndexWALAdapter(rec *snpkindex.Recovery) *pkIndexWALAdapter {
 	return &pkIndexWALAdapter{
 		rec:     rec,
-		onFatal: onFatal,
-		pending: make(map[string]uint64),
+		pending: make(map[string]pendingPKIndexCreate),
 		dropped: make(map[string]droppedPKIndex),
 	}
+}
+
+// OnPromote arms a pchannel-wide observe barrier at tt on CDC SwitchOver
+// (SECONDARY -> PRIMARY) so native writes wait until observe has processed
+// every replicated CreateIndex/DropIndex/DML up to promotion.
+func (a *pkIndexWALAdapter) OnPromote(tt uint64) {
+	a.mu.Lock()
+	if tt > a.promoteTT {
+		a.promoteTT = tt
+	}
+	a.mu.Unlock()
 }
 
 // Lookup implements interceptors.PKIndexLookup.
 func (a *pkIndexWALAdapter) Lookup(vchannel string) (interceptors.PKIndexTarget, bool, error) {
 	ch := a.rec.Manager()
-	// Read LastObserved before IndexOf so an observe position strictly past a
-	// pending CreateIndex always comes with any Index that observe opened at it.
+	// Memory-order invariant: read LastObserved BEFORE IndexOf so an observe
+	// position strictly past T always accompanies every Index opened/detached at <= T.
 	lastObserved := ch.LastObserved()
 	idx, err := ch.IndexOf(vchannel)
 	if err != nil {
@@ -84,119 +100,113 @@ func (a *pkIndexWALAdapter) Lookup(vchannel string) (interceptors.PKIndexTarget,
 	}
 
 	a.mu.Lock()
-	if idx != nil {
-		if drop, isDropped := a.dropped[vchannel]; isDropped && (drop.all || drop.indexID == idx.IndexID()) {
-			// The append path saw DropIndex/DropCollection for this index, but
-			// observe has not detached it yet. Treat it as absent and still
-			// check pending below in case a newer CreateIndex is in flight.
-			idx = nil
+	// 0. Post-SwitchOver promotion barrier: wait until observe has processed
+	//    every replicated message up to promoteTT.
+	if a.promoteTT > 0 {
+		if lastObserved > a.promoteTT {
+			a.promoteTT = 0
 		} else {
-			delete(a.pending, vchannel)
+			promoteTT := a.promoteTT
+			a.mu.Unlock()
+			return interceptors.PKIndexTarget{}, false, &pendingEnableWaitError{
+				ch:       ch,
+				vchannel: "",
+				tt:       promoteTT,
+			}
+		}
+	}
+
+	// 1. Apply and lazily retire drop barrier ONLY after lastObserved > dropTT.
+	if drop, hasDrop := a.dropped[vchannel]; hasDrop {
+		if lastObserved > drop.dropTT {
 			delete(a.dropped, vchannel)
+		} else if idx != nil && idx.EnableTimeTick() < drop.dropTT &&
+			(drop.all || slices.Contains(drop.indexIDs, idx.IndexID())) {
+			idx = nil
+		}
+	}
+
+	// 2. Apply pending CreateIndex barrier.
+	if pending, hasPending := a.pending[vchannel]; hasPending {
+		if idx != nil && (idx.IndexID() == pending.indexID || idx.EnableTimeTick() >= pending.tt) {
+			delete(a.pending, vchannel)
 			a.mu.Unlock()
 			return interceptors.PKIndexTarget{Decider: idx.Decider(), PKDataType: idx.PKDataType()}, true, nil
 		}
-	} else {
-		delete(a.dropped, vchannel)
-	}
-
-	pendingTT, hasPending := a.pending[vchannel]
-	if !hasPending {
-		a.mu.Unlock()
-		return interceptors.PKIndexTarget{}, false, nil
-	}
-	if lastObserved > pendingTT {
-		delete(a.pending, vchannel)
-		a.mu.Unlock()
-		return interceptors.PKIndexTarget{}, false, nil
-	}
-	a.mu.Unlock()
-	return interceptors.PKIndexTarget{}, false, &pendingEnableWaitError{
-		ch:       ch,
-		vchannel: vchannel,
-		tt:       pendingTT,
-	}
-}
-
-// BeforeCreateIndex reads the current vchannel write history before appending
-// a PRIMARY_KEY CreateIndex message.
-func (a *pkIndexWALAdapter) BeforeCreateIndex(vchannel string) streamingpb.VChannelWriteHistory {
-	state, ok := a.rec.Manager().VChannelState(vchannel)
-	if !ok {
-		return streamingpb.VChannelWriteHistory_VCHANNEL_WRITE_HISTORY_UNKNOWN
-	}
-	return state.EverWritten
-}
-
-// OnCreateIndexAppended opens the primary key index immediately when the
-// vchannel was never written and no earlier dropped index is still attached.
-// Otherwise it marks the vchannel pending at tt so writes wait for observe.
-func (a *pkIndexWALAdapter) OnCreateIndexAppended(
-	ctx context.Context,
-	vchannel string,
-	collectionID, indexID int64,
-	pkDataType schemapb.DataType,
-	tt uint64,
-	everWritten streamingpb.VChannelWriteHistory,
-) {
-	if everWritten != streamingpb.VChannelWriteHistory_VCHANNEL_WRITE_HISTORY_NEVER || pkDataType == schemapb.DataType_None {
-		a.OnCreateIndexPending(vchannel, tt)
-		return
-	}
-	ch := a.rec.Manager()
-	// If a previously dropped index on this vchannel has not been detached by
-	// observe yet, let observe detach it and open the new index.
-	if existing, err := ch.IndexOf(vchannel); err == nil && existing != nil && existing.IndexID() != indexID {
-		a.OnCreateIndexPending(vchannel, tt)
-		return
-	}
-	if _, _, err := ch.OpenIndex(ctx, snpkindex.IndexSpec{
-		VChannel:       vchannel,
-		CollectionID:   collectionID,
-		IndexID:        indexID,
-		PKDataType:     pkDataType,
-		EnableTimeTick: tt,
-	}); err != nil {
-		mlog.Error(ctx, "failed to open primary key index on CreateIndex append, marking WAL unavailable",
-			mlog.FieldVChannel(vchannel), mlog.FieldCollectionID(collectionID), mlog.FieldIndexID(indexID), mlog.Err(err))
-		if a.onFatal != nil {
-			a.onFatal(merr.Wrap(err, "open primary key index on CreateIndex"))
+		if lastObserved > pending.tt {
+			delete(a.pending, vchannel)
+			a.mu.Unlock()
+			if idx != nil {
+				return interceptors.PKIndexTarget{Decider: idx.Decider(), PKDataType: idx.PKDataType()}, true, nil
+			}
+			return interceptors.PKIndexTarget{}, false, nil
 		}
-		return
+		a.mu.Unlock()
+		return interceptors.PKIndexTarget{}, false, &pendingEnableWaitError{
+			ch:       ch,
+			vchannel: vchannel,
+			tt:       pending.tt,
+		}
 	}
-	a.mu.Lock()
-	delete(a.pending, vchannel)
-	delete(a.dropped, vchannel)
+
 	a.mu.Unlock()
+	if idx != nil {
+		return interceptors.PKIndexTarget{Decider: idx.Decider(), PKDataType: idx.PKDataType()}, true, nil
+	}
+	return interceptors.PKIndexTarget{}, false, nil
 }
 
-// OnCreateIndexPending marks vchannel as waiting for observe to decide at tt.
-func (a *pkIndexWALAdapter) OnCreateIndexPending(vchannel string, tt uint64) {
+// OnCreateIndexPending marks vchannel as waiting for observe to decide indexID at tt.
+func (a *pkIndexWALAdapter) OnCreateIndexPending(vchannel string, indexID int64, tt uint64) {
 	a.mu.Lock()
-	if tt > a.pending[vchannel] {
-		a.pending[vchannel] = tt
+	if tt > a.pending[vchannel].tt {
+		a.pending[vchannel] = pendingPKIndexCreate{indexID: indexID, tt: tt}
 	}
 	a.mu.Unlock()
 }
 
 // OnDropIndexAppended stops writes on vchannel from using the dropped index
-// until observe detaches it. An empty indexIDs slice matches any index
+// until observe passes dropTT. An empty indexIDs slice matches any index
 // (drop-all or DropCollection).
-func (a *pkIndexWALAdapter) OnDropIndexAppended(vchannel string, indexIDs []int64) {
-	idx, err := a.rec.Manager().IndexOf(vchannel)
+func (a *pkIndexWALAdapter) OnDropIndexAppended(vchannel string, indexIDs []int64, dropTT uint64) {
+	ch := a.rec.Manager()
+	lastObserved := ch.LastObserved()
+	idx, _ := ch.IndexOf(vchannel)
+
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if len(indexIDs) == 0 {
-		delete(a.pending, vchannel)
-		if err == nil && idx != nil {
-			a.dropped[vchannel] = droppedPKIndex{all: true}
+	// Lazily prune expired drop barriers from any vchannel (e.g. previously
+	// dropped collections whose vchannel will never receive another Lookup).
+	for vch, d := range a.dropped {
+		if lastObserved > d.dropTT {
+			delete(a.dropped, vch)
 		}
+	}
+	p, hasPending := a.pending[vchannel]
+	if hasPending && (len(indexIDs) == 0 || slices.Contains(indexIDs, p.indexID)) {
+		delete(a.pending, vchannel)
+	}
+	cur, hasDrop := a.dropped[vchannel]
+	if idx == nil && !hasPending && !hasDrop {
+		// No open, pending, or previously dropped PK index exists on this
+		// vchannel. Skip inserting a barrier so DropCollection on non-pkindex
+		// collections (or CDC secondaries) never leaks a.dropped entries.
 		return
 	}
-	delete(a.pending, vchannel)
-	if err == nil && idx != nil && slices.Contains(indexIDs, idx.IndexID()) {
-		a.dropped[vchannel] = droppedPKIndex{indexID: idx.IndexID()}
+	if dropTT > cur.dropTT {
+		cur.dropTT = dropTT
 	}
+	if len(indexIDs) == 0 || cur.all {
+		cur.all = true
+		cur.indexIDs = nil
+	} else {
+		for _, id := range indexIDs {
+			if !slices.Contains(cur.indexIDs, id) {
+				cur.indexIDs = append(cur.indexIDs, id)
+			}
+		}
+	}
+	a.dropped[vchannel] = cur
 }
 
 // ReportCorrupted marks vchannel for local directory wipe at Close and marks

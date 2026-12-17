@@ -410,9 +410,10 @@ func (c *PChannelIndexManager) ResetIndex(ctx context.Context, vchannel string, 
 }
 
 // WaitObserved waits until the observe advances lastObserved strictly past tt,
-// or an Index is open on vchannel, or the manager closes, or ctx is canceled.
-// Writes waiting for a pending PRIMARY_KEY CreateIndex call it outside the WAL
-// lock via redo.WaitRequiredError.
+// or (when vchannel != "") an Index with EnableTimeTick >= tt is open on
+// vchannel, or the manager closes, or ctx is canceled. Passing vchannel == ""
+// waits strictly for lastObserved > tt (used for pchannel-wide barriers such as
+// post-SwitchOver promotion).
 func (c *PChannelIndexManager) WaitObserved(ctx context.Context, vchannel string, tt uint64) error {
 	for {
 		c.obsMu.Lock()
@@ -425,7 +426,7 @@ func (c *PChannelIndexManager) WaitObserved(ctx context.Context, vchannel string
 			c.obsMu.Unlock()
 			return err
 		}
-		if obs > tt || (idx != nil && idx.EnableTimeTick() >= tt) {
+		if obs > tt || (vchannel != "" && idx != nil && idx.EnableTimeTick() >= tt) {
 			c.obsMu.Unlock()
 			return nil
 		}

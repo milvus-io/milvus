@@ -681,3 +681,129 @@ func TestPKIndexChainRecoveryOpenAndReopen(t *testing.T) {
 	assert.Equal(t, message.MessageTypeInsert, persisted[4].MessageType(), "after truncate pk=10 stays Insert V2")
 	assert.Equal(t, message.MessageTypeInsert, persisted[5].MessageType(), "after DropIndex duplicate pk=10 stays Insert V2")
 }
+
+func pkChainDeleteV1(vchannel string, colID, partID int64, pks []int64) message.MutableMessage {
+	ts := make([]uint64, len(pks))
+	for i := range pks {
+		ts[i] = uint64(i + 1)
+	}
+	return message.NewDeleteMessageBuilderV1().
+		WithVChannel(vchannel).
+		WithHeader(&message.DeleteMessageHeader{CollectionId: colID, Rows: uint64(len(pks))}).
+		WithBody(&msgpb.DeleteRequest{
+			CollectionID: colID,
+			PartitionID:  partID,
+			PrimaryKeys:  &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: pks}}},
+			Timestamps:   ts,
+			NumRows:      int64(len(pks)),
+		}).
+		MustBuildMutable()
+}
+
+func readWALAllDMLMessages(t *testing.T, ctx context.Context, w wal.WAL, vchannel string, want int) []message.ImmutableMessage {
+	t.Helper()
+	var msgs []message.ImmutableMessage
+	done := make(chan struct{})
+	scanner, err := w.Read(ctx, wal.ReadOption{
+		VChannel:      vchannel,
+		DeliverPolicy: options.DeliverPolicyAll(),
+		MessageFilter: []options.DeliverFilter{options.DeliverFilterMessageType(message.MessageTypeInsert, message.MessageTypeUpsert, message.MessageTypeDelete)},
+		MesasgeHandler: msgadaptor.ChanMessageHandler(func() chan message.ImmutableMessage {
+			ch := make(chan message.ImmutableMessage, 32)
+			go func() {
+				defer close(done)
+				for m := range ch {
+					switch m.MessageType() {
+					case message.MessageTypeInsert, message.MessageTypeUpsert, message.MessageTypeDelete:
+						msgs = append(msgs, m)
+						if len(msgs) >= want {
+							return
+						}
+					}
+				}
+			}()
+			return ch
+		}()),
+	})
+	require.NoError(t, err)
+	select {
+	case <-done:
+		scanner.Close()
+	case <-ctx.Done():
+		scanner.Close()
+		<-done
+		t.Fatalf("timed out waiting for %d DML messages, got %d", want, len(msgs))
+	}
+	return msgs
+}
+
+// TestPKIndexChainSinglePartitionDeleteEndToEnd exercises D14 across the full
+// 7-interceptor chain: multi-partition inserts, 0-match IgnoreOperation,
+// partial-match + intra-batch dedup filtering, full-match zero-copy, and
+// subsequent re-insert seeing the deleted key as brand-new (Insert V2).
+func TestPKIndexChainSinglePartitionDeleteEndToEnd(t *testing.T) {
+	const (
+		pchannel = "pk-chain-del-p0"
+		vchannel = "pk-chain-del-p0_1v0"
+		colID    = int64(1)
+		part1    = int64(10)
+		part2    = int64(20)
+	)
+	w := openPKIndexTestWAL(t, pchannel, vchannel)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	createMsg := message.NewCreateCollectionMessageBuilderV1().
+		WithVChannel(vchannel).
+		WithHeader(&messagespb.CreateCollectionMessageHeader{CollectionId: colID, PartitionIds: []int64{part1, part2}}).
+		WithBody(&msgpb.CreateCollectionRequest{CollectionName: "pk_chain_del_col", CollectionSchema: pkChainSchema()}).
+		MustBuildMutable()
+	_, err := w.Append(ctx, createMsg)
+	require.NoError(t, err)
+
+	// 1. Insert pk=1,2 in part1 and pk=3 in part2.
+	_, err = w.Append(ctx, pkChainInsertV2(vchannel, colID, part1, []int64{1, 2}, []int64{10, 20}))
+	require.NoError(t, err)
+	_, err = w.Append(ctx, pkChainInsertV2(vchannel, colID, part2, []int64{3}, []int64{30}))
+	require.NoError(t, err)
+
+	// 2. 0-match single-partition Delete(part1, [3, 999]) -> IgnoreOperation (not written to WAL!).
+	_, err = w.Append(ctx, pkChainDeleteV1(vchannel, colID, part1, []int64{3, 999}))
+	require.Error(t, err)
+	assert.True(t, status.AsStreamingError(err).IsIgnoredOperation())
+
+	// 3. Partial-match + dup Delete(part1, [1, 3, 1, 999]) -> filtered Delete(part1, [1]) in WAL!
+	origPartial := pkChainDeleteV1(vchannel, colID, part1, []int64{1, 3, 1, 999})
+	_, err = w.Append(ctx, origPartial)
+	require.NoError(t, err)
+	assert.Equal(t, uint64(4), message.MustAsMutableDeleteMessageV1(origPartial).Header().GetRows(), "original Delete msg stays immutable")
+
+	// 4. Re-inserting pk=1 right away (while Delete(part1, [1]) is still in-flight!) sees KindDelete -> stays Insert V2!
+	_, err = w.Append(ctx, pkChainInsertV2(vchannel, colID, part2, []int64{1}, []int64{100}))
+	require.NoError(t, err)
+
+	// 5. pk=3 is still in part2 -> Delete(part2, [3]) full-matches and enters WAL verbatim.
+	_, err = w.Append(ctx, pkChainDeleteV1(vchannel, colID, part2, []int64{3}))
+	require.NoError(t, err)
+
+	// 6. Verify exact 5 persisted DML messages in WAL (0-match Delete is absent!).
+	persisted := readWALAllDMLMessages(t, ctx, w, vchannel, 5)
+	require.Len(t, persisted, 5)
+	assert.Equal(t, message.MessageTypeInsert, persisted[0].MessageType()) // [1,2] in part1
+	assert.Equal(t, message.MessageTypeInsert, persisted[1].MessageType()) // [3] in part2
+	require.Equal(t, message.MessageTypeDelete, persisted[2].MessageType())
+	del2 := message.MustAsImmutableDeleteMessageV1(persisted[2])
+	assert.Equal(t, uint64(1), del2.Header().GetRows())
+	b2, err := del2.Body(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []int64{1}, b2.GetPrimaryKeys().GetIntId().GetData())
+	assert.Equal(t, part1, b2.GetPartitionID())
+	assert.Equal(t, message.MessageTypeInsert, persisted[3].MessageType(), "re-insert of deleted pk=1 stays Insert V2 without false companion delete")
+	require.Equal(t, message.MessageTypeDelete, persisted[4].MessageType())
+	del4 := message.MustAsImmutableDeleteMessageV1(persisted[4])
+	assert.Equal(t, uint64(1), del4.Header().GetRows())
+	b4, err := del4.Body(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []int64{3}, b4.GetPrimaryKeys().GetIntId().GetData())
+	assert.Equal(t, part2, b4.GetPartitionID())
+}

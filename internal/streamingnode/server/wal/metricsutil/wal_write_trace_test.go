@@ -15,6 +15,8 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
@@ -89,4 +91,11 @@ func TestAppendMetricsDoneUsesProvidedTraceContext(t *testing.T) {
 	require.NotNil(t, entry, string(content))
 	assert.Equal(t, "0102030405060708090a0b0c0d0e0f10", entry["traceID"])
 	assert.Equal(t, "0102030405060708", entry["spanID"])
+}
+
+func TestParseErrorTreatsIgnoredOperationAsOK(t *testing.T) {
+	assert.Equal(t, metrics.WALStatusOK, parseError(nil))
+	assert.Equal(t, metrics.WALStatusOK, parseError(status.NewIgnoreOperation("delete no-op")))
+	assert.Equal(t, metrics.WALStatusCancel, parseError(context.Canceled))
+	assert.Equal(t, metrics.WALStatusError, parseError(status.NewUnrecoverableError("boom")))
 }
