@@ -65,9 +65,9 @@ from pymilvus.exceptions import ParamError
 LIFECYCLE_ROWS = 30_000
 
 
-@pytest.fixture(scope="class", autouse=True)
-def running_request_class_slot(request, tmp_path_factory):
-    """Bound concurrent classes competing for one Milvus endpoint under local xdist."""
+@pytest.fixture(autouse=True)
+def running_request_workload_slot(request, tmp_path_factory):
+    """Release the workload slot between items scheduled by local xdist."""
     if not hasattr(request.config, "workerinput"):
         yield
         return
@@ -90,7 +90,7 @@ def running_request_class_slot(request, tmp_path_factory):
                 yield
                 return
             sleep(0.05)
-    pytest.fail("Timed out waiting for a running-request class workload slot")
+    pytest.fail("Timed out waiting for a running-request workload slot")
 
 
 @pytest.fixture
@@ -115,7 +115,7 @@ def single_node_id(result):
 
 
 @pytest.fixture(scope="class")
-def expression_collection(request, running_request_class_slot):
+def expression_collection(request):
     from pymilvus import MilvusClient
 
     uri = (
@@ -147,7 +147,7 @@ def running_requests_database(uri):
 
 
 @pytest.fixture(scope="class")
-def lifecycle_dataset(request, running_request_class_slot):
+def lifecycle_dataset(request):
     endpoint = (
         request.config.getoption("--uri")
         or f"http://{request.config.getoption('--host')}:{request.config.getoption('--port')}"
@@ -172,7 +172,9 @@ def lifecycle_dataset(request, running_request_class_slot):
 
 
 @pytest.fixture
-def clean_lifecycle_dataset(lifecycle_dataset, management_clients):
+def clean_lifecycle_dataset(request, management_clients):
+    # Resolve shared datasets after the function-scoped workload slot is held.
+    lifecycle_dataset = request.getfixturevalue("lifecycle_dataset")
     collection, _, _ = lifecycle_dataset
     _, operator = management_clients
     assert not management_records(operator, collection_name=collection)
@@ -1160,6 +1162,9 @@ class TestRunningRequestsDQL:
         target_expr, control_expr = (f"id < {2 * query_limit} and id % 2 == {parity}" for parity in (0, 1))
         target_nq = 2048 if request_type == "HybridSearch" else 12_288
         control_nq = 1024 if request_type == "HybridSearch" else 4096
+        if index_type == "IVF_FLAT":
+            # The surviving Search must reach List without occupying the CI executor for too long.
+            control_nq = 2048
 
         if index_type == "FLAT" and request_type != "HybridSearch":
             collection, shared_vectors, expected_vectors = request.getfixturevalue("dql_flat_dataset")
@@ -1381,7 +1386,7 @@ class TestRunningRequestsDQL:
 
 
 @pytest.fixture(scope="class")
-def dataset_owner(request, running_request_class_slot):
+def dataset_owner(request):
     endpoint = (
         request.config.getoption("--uri")
         or f"http://{request.config.getoption('--host')}:{request.config.getoption('--port')}"
@@ -1883,7 +1888,7 @@ def assert_query_iterator_page(page, ids, start, batch_size, inserted_vectors):
 
 
 @pytest.fixture(scope="class")
-def iterator_dataset(request, running_request_class_slot):
+def iterator_dataset(request):
     endpoint = (
         request.config.getoption("--uri")
         or f"http://{request.config.getoption('--host')}:{request.config.getoption('--port')}"
@@ -1914,7 +1919,7 @@ class TestRunningRequestsIterators:
         self,
         running_requests_endpoint,
         kind,
-        iterator_dataset,
+        request,
         management_clients,
         monkeypatch,
         transport,
@@ -1926,7 +1931,7 @@ class TestRunningRequestsIterators:
         and check that the control iterator returns its expected second page.
         """
         app, operator = management_clients
-        collection, vectors, row_count, inserted_vectors = iterator_dataset
+        collection, vectors, row_count, inserted_vectors = request.getfixturevalue("iterator_dataset")
         assert not management_records(operator, collection_name=collection)
         expr = f"id >= -{int(uuid4().hex[:7], 16)}"
         reason = f"iterator-batch-{uuid4().hex}"
@@ -2283,10 +2288,8 @@ class TestRunningRequestsSnapshots:
     @pytest.mark.tags(CaseLabel.L1)
     @pytest.mark.xdist_group("running_request_expression_prefix")
     @pytest.mark.parametrize("boundary", [255, 256, 257, "utf8-at-254", "utf8-at-255"])
-    def test_running_request_expression_prefix(
-        self, running_requests_endpoint, boundary, host, port, token, expression_collection
-    ):
-        app, operator, collection, vectors, _, _ = expression_collection
+    def test_running_request_expression_prefix(self, running_requests_endpoint, boundary, host, port, token, request):
+        app, operator, collection, vectors, _, _ = request.getfixturevalue("expression_collection")
         if isinstance(boundary, int):
             expr = "id >= 0".ljust(boundary)
             assert len(expr.encode("utf-8")) == boundary
@@ -2336,10 +2339,8 @@ class TestRunningRequestsSnapshots:
             )
 
     @pytest.mark.tags(CaseLabel.L1)
-    def test_async_list_and_cancel_search_without_retry(
-        self, running_requests_endpoint, token, expression_collection, monkeypatch
-    ):
-        _, observer, collection, vectors, probe, distances = expression_collection
+    def test_async_list_and_cancel_search_without_retry(self, running_requests_endpoint, token, request, monkeypatch):
+        _, observer, collection, vectors, probe, distances = request.getfixturevalue("expression_collection")
         assert not management_records(observer, collection_name=collection)
         reason = f"async-cancel-{uuid4().hex}"
         trace_id = uuid4().hex
@@ -2483,14 +2484,14 @@ class TestRunningRequestsStructArray:
         running_requests_endpoint,
         kind,
         management_clients,
-        struct_dataset,
+        request,
         transport,
         host,
         port,
         token,
     ):
         app, operator = management_clients
-        collection, embeddings = struct_dataset
+        collection, embeddings = request.getfixturevalue("struct_dataset")
         assert not management_records(operator, collection_name=collection)
         expr = "MATCH_ANY(chunks, $[value] == 0)"
         reason = f"struct-cancel-{uuid4().hex}"
@@ -2566,9 +2567,9 @@ class TestRunningRequestsStructArray:
     @pytest.mark.tags(CaseLabel.L1)
     @pytest.mark.parametrize("kind", ["Search", "Query"])
     def test_rest_cancel_struct_array_dql(
-        self, running_requests_endpoint, kind, struct_dataset, management_clients, host, port, token
+        self, running_requests_endpoint, kind, request, management_clients, host, port, token
     ):
-        collection, embeddings = struct_dataset
+        collection, embeddings = request.getfixturevalue("struct_dataset")
         _, operator = management_clients
         assert not management_records(operator, collection_name=collection)
         uri = f"{running_requests_endpoint}"
