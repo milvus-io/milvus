@@ -1348,6 +1348,7 @@ func TestSnapshotManager_BuildChannelMapping_Success(t *testing.T) {
 	}
 
 	sm := &Manager{
+		meta:                      meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 200}),
 		getChannelsByCollectionID: getChannelsFunc,
 	}
 
@@ -1404,6 +1405,7 @@ func TestSnapshotManager_BuildChannelMapping_CountMismatch(t *testing.T) {
 	}
 
 	sm := &Manager{
+		meta:                      meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 200}),
 		getChannelsByCollectionID: getChannelsFunc,
 	}
 
@@ -1434,6 +1436,7 @@ func TestSnapshotManager_BuildChannelMapping_GetChannelsError(t *testing.T) {
 	}
 
 	sm := &Manager{
+		meta:                      meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 200}),
 		getChannelsByCollectionID: getChannelsFunc,
 	}
 

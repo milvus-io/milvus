@@ -75,7 +75,6 @@ func (m *dataViewManager) PublishChange(ctx context.Context, event ChangeGroupDa
 		noop := func() { once.Do(func() {}) }
 		return nil, noop, noop, nil
 	}
-
 	base := latestView(state)
 	next := canonicalDataViewClone(base)
 	if next == nil {

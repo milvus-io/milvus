@@ -357,6 +357,36 @@ func (kv *MemoryKV) MultiSaveAndRemoveWithPrefix(ctx context.Context, saves map[
 	return nil
 }
 
+// MultiSaveAndRemoveKeysAndPrefixes saves @saves, removes exact keys in
+// @removals, and removes keys matching @prefixRemovals atomically.
+func (kv *MemoryKV) MultiSaveAndRemoveKeysAndPrefixes(ctx context.Context, saves map[string]string, removals []string, prefixRemovals []string, preds ...predicates.Predicate) error {
+	if len(preds) > 0 {
+		return merr.WrapErrServiceUnavailable("predicates not supported")
+	}
+	kv.Lock()
+	defer kv.Unlock()
+
+	var prefixed []memoryKVItem
+	for _, prefix := range prefixRemovals {
+		kv.tree.Ascend(func(i btree.Item) bool {
+			if strings.HasPrefix(i.(memoryKVItem).key, prefix) {
+				prefixed = append(prefixed, i.(memoryKVItem))
+			}
+			return true
+		})
+	}
+	for _, item := range prefixed {
+		kv.tree.Delete(item)
+	}
+	for _, key := range removals {
+		kv.tree.Delete(memoryKVItem{key: key})
+	}
+	for key, value := range saves {
+		kv.tree.ReplaceOrInsert(memoryKVItem{key, StringValue(value)})
+	}
+	return nil
+}
+
 // MultiSaveBytesAndRemoveWithPrefix saves key-value pairs in @saves, & remove key with prefix in @removals in MemoryKV atomically.
 func (kv *MemoryKV) MultiSaveBytesAndRemoveWithPrefix(ctx context.Context, saves map[string][]byte, removals []string) error {
 	kv.Lock()

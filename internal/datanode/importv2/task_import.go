@@ -316,7 +316,7 @@ func (t *ImportTask) importFile(reader importutilv2.Reader, cur *importid.FileID
 func (t *ImportTask) submitRows(data *storage.InsertData, outputs *importOutputs) error {
 	schema := typeutil.AppendSystemFields(t.GetSchema())
 	src := NewRowBatch(schema, data)
-	return RouteHashRows(schema, t.GetVchannels(), t.GetPartitionIDs(), data, nil, func(c, p int, rows []int) error {
+	return RouteHashRowsWithRouting(schema, t.GetVchannels(), t.GetPartitionIDs(), data, t.req.GetShardRouting(), nil, func(c, p int, rows []int) error {
 		for len(rows) > 0 {
 			if err := outputs.ctx.Err(); err != nil {
 				return err
@@ -355,5 +355,5 @@ func (t *ImportTask) insertTask(segment *datapb.ImportRequestSegment, batch stor
 		bm25Stats[id] = stats
 	}
 	pack.WithBM25Stats(bm25Stats)
-	return NewSyncTask(t.allocator, t.metaCaches, segment, t.GetCollectionID(), pack, t.req.GetStorageConfig(), t.importCipher.Target)
+	return NewSyncTaskForChannel(t.allocator, t.metaCaches, segment, physicalImportChannel(t.req.GetShardRouting(), segment.GetVchannel()), t.GetCollectionID(), pack, t.req.GetStorageConfig(), t.importCipher.Target)
 }

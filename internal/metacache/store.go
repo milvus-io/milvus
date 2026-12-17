@@ -72,8 +72,13 @@ type CollectionInfo struct {
 	// DroppingPartitions, as RootCoord's internal ShowPartitions lists them.
 	// RootCoord frees a name once its partition starts dropping, so a live
 	// partition may share it with a Dropping one; the live one wins.
-	PartitionIDsByName map[string]int64
-	VChannelNames      []string
+	PartitionIDsByName     map[string]int64
+	VChannelNames          []string
+	PChannelNames          []string
+	ShardInfos             []*etcdpb.CollectionShardInfo
+	ShardModulus           uint32
+	NextVChannelIndex      uint32
+	PublishedShardTopology *etcdpb.PublishedShardTopology
 	// LastTruncateTimeTicks holds the most recent completed local cut per shard.
 	LastTruncateTimeTicks map[string]uint64
 	// Properties holds the collection properties in RootCoord's order,
@@ -95,6 +100,27 @@ type DatabaseInfo struct {
 	ID         int64
 	Name       string
 	Properties []*commonpb.KeyValuePair
+}
+
+func (c *CollectionInfo) PublishedReadVChannels() []string {
+	if c.PublishedShardTopology != nil {
+		return c.PublishedShardTopology.GetReadVchannels()
+	}
+	return c.VChannelNames
+}
+
+// DDLChannels includes quiet preparation targets until their source is retired.
+func (c *CollectionInfo) DDLChannels() []string {
+	if len(c.ShardInfos) == 0 {
+		return c.VChannelNames
+	}
+	live := make([]string, 0, len(c.VChannelNames))
+	for i, ch := range c.VChannelNames {
+		if c.ShardInfos[i].GetState() != etcdpb.ShardState_ShardRetired {
+			live = append(live, ch)
+		}
+	}
+	return live
 }
 
 // IsCreated reports whether the collection is publicly visible.

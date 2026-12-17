@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -97,12 +98,12 @@ func coordinateOf(t *metastore.ModelType, v any) ([]string, error) {
 //
 // revisioned tells that the backend reports revisions, which an
 // UnchangedSince condition needs.
-func applyAction(b *txn.Builder, action metastore.UpdateAction, revisioned bool) error {
+func (kc *Catalog) applyAction(ctx context.Context, b *txn.Builder, action metastore.UpdateAction, revisioned bool, retiredViews *[]string) error {
 	if s, ok := action.Entry.(metastore.Subtree); ok {
 		return applySubtree(b, action, s)
 	}
 	if t, ok := metastore.ModelTypeOf(action.Entry); ok {
-		return applyValue(b, action, t, action.Entry, revisioned)
+		return kc.applyValue(ctx, b, action, t, action.Entry, revisioned, retiredViews)
 	}
 	return merr.WrapErrServiceInternalMsg("datacoord catalog cannot apply entry %T", action.Entry)
 }
@@ -110,7 +111,7 @@ func applyAction(b *txn.Builder, action metastore.UpdateAction, revisioned bool)
 // applyValue records one action on v, a value of t, into b. The action
 // decides how to write (save or delete one record); the type supplies the
 // coordinate and, for a save, the encoded value.
-func applyValue(b *txn.Builder, action metastore.UpdateAction, t *metastore.ModelType, v any, revisioned bool) error {
+func (kc *Catalog) applyValue(ctx context.Context, b *txn.Builder, action metastore.UpdateAction, t *metastore.ModelType, v any, revisioned bool, retiredViews *[]string) error {
 	coord, err := coordinateOf(t, v)
 	if err != nil {
 		return err
@@ -121,12 +122,34 @@ func applyValue(b *txn.Builder, action metastore.UpdateAction, t *metastore.Mode
 	}
 	switch action.Type {
 	case metastore.ActionAdd, metastore.ActionUpdate:
+		if t == metastore.DataViewType {
+			dvKey, dvVal, err := kc.prepareDataView(ctx, v.(*viewpb.DataViewOfCollection))
+			if err != nil {
+				return err
+			}
+			b.Save(dvKey, dvVal)
+			break
+		}
 		value, err := t.Marshal(v)
 		if err != nil {
 			return merr.Wrapf(err, "marshal %s %q", t.Root, key)
 		}
 		b.Save(key, string(value))
 	case metastore.ActionDelete:
+		if t == metastore.DataViewType {
+			if _, ok := kc.MetaKv.(txn.KeysAndPrefixesRemover); ok {
+				b.Remove(key)
+				b.RemovePrefix(key + "/chunk/")
+				break
+			}
+			// Backends without mixed exact+prefix delete keep a visible root
+			// and all its pages together even if GC crashes, then remove the
+			// tombstone conditionally in forgetRetiredDataView.
+			b.Save(key, retiredViewRoot)
+			b.RemovePrefix(key + "/chunk/")
+			*retiredViews = append(*retiredViews, key)
+			break
+		}
 		b.Remove(key)
 	default:
 		return merr.WrapErrServiceInternalMsg("catalog: unsupported action type %v on %s", action.Type, t.Root)
@@ -204,7 +227,17 @@ func (kc *Catalog) Get(ctx context.Context, t *metastore.ModelType, coordinate [
 	if err != nil {
 		return nil, 0, err
 	}
-	v, err := decodeRecord(kc.metaRootpath, t, key, []byte(value))
+	if t == metastore.DataViewType && value == retiredViewRoot {
+		return nil, 0, merr.WrapErrIoKeyNotFound(key)
+	}
+	raw := []byte(value)
+	if t == metastore.DataViewType && strings.HasPrefix(value, viewPageMagic) {
+		raw, err = kc.readViewPages(ctx, key, raw)
+		if err != nil {
+			return nil, 0, err
+		}
+	}
+	v, err := decodeRecord(kc.metaRootpath, t, key, raw)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -241,34 +274,81 @@ func (kc *Catalog) List(ctx context.Context, t *metastore.ModelType, coordinate 
 			return metastore.ListResult{}, merr.Wrap(merr.ErrServiceUnimplemented,
 				"meta kv backend cannot read at a revision")
 		}
-		return l.walk(ctx)
+		res, err := l.walk(ctx)
+		if err != nil {
+			return metastore.ListResult{}, err
+		}
+		if err := kc.postProcessList(ctx, t, res.Values, l.retiredViews); err != nil {
+			return metastore.ListResult{}, err
+		}
+		return res, nil
 	}
 	for attempt := 1; ; attempt++ {
+		l.retiredViews = nil
 		res, err := l.scan(ctx, scanner)
 		switch {
 		case err == nil:
+			if err := kc.postProcessList(ctx, t, res.Values, l.retiredViews); err != nil {
+				return metastore.ListResult{}, err
+			}
 			return res, nil
 		case !errors.Is(err, kv.ErrCompacted):
 			return metastore.ListResult{}, err
 		case opts.Limit != 0 || opts.Revision != 0:
 			return metastore.ListResult{}, err
 		case attempt >= maxListAttempts:
-			return l.walk(ctx)
+			l.retiredViews = nil
+			res, err := l.walk(ctx)
+			if err != nil {
+				return metastore.ListResult{}, err
+			}
+			if err := kc.postProcessList(ctx, t, res.Values, l.retiredViews); err != nil {
+				return metastore.ListResult{}, err
+			}
+			return res, nil
 		}
 	}
 }
 
+func (kc *Catalog) postProcessList(ctx context.Context, _ *metastore.ModelType, _ []any, retiredViews []string) error {
+	// A coordinator may restart after the atomic page deletion and before
+	// removing the small tombstone. Compare its value to protect a newer root.
+	for _, key := range retiredViews {
+		if err := kc.forgetRetiredDataView(ctx, key); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // lister runs one List.
 type lister struct {
-	kc     *Catalog
-	typ    *metastore.ModelType
-	opts   metastore.ListOptions
-	prefix string
+	kc           *Catalog
+	typ          *metastore.ModelType
+	opts         metastore.ListOptions
+	prefix       string
+	retiredViews []string
 }
 
 // visit decodes the record stored under key and adds it to res when it
 // matches.
 func (l *lister) visit(ctx context.Context, res *metastore.ListResult, key string, value []byte) error {
+	if l.typ == metastore.DataViewType {
+		if strings.Contains(key, "/chunk/") {
+			return nil
+		}
+		if string(value) == retiredViewRoot {
+			l.retiredViews = append(l.retiredViews, key)
+			return nil
+		}
+		if strings.HasPrefix(string(value), viewPageMagic) {
+			var err error
+			value, err = l.kc.readViewPages(ctx, key, value)
+			if err != nil {
+				return err
+			}
+		}
+	}
 	v, err := decodeRecord(l.kc.metaRootpath, l.typ, key, value)
 	if err != nil && l.typ.SkipUndecodable {
 		mlog.Warn(ctx, "catalog: skip a record that does not decode",

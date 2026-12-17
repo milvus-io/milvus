@@ -27,6 +27,7 @@ message ReshardTaskPlan {
   // on fragment_size alone.
   int64 fragment_max_rows = 9;
   plan.Expr rls_check_predicate = 10;
+  internal.ImportShardRouting shard_routing = 11;
 }
 
 message FragmentDescriptor {
