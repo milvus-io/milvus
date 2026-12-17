@@ -1020,7 +1020,8 @@ ChunkedSegmentSealedImpl::LoadScalarIndex(LoadIndexInfo& info,
 void
 ChunkedSegmentSealedImpl::LoadFieldData(const LoadFieldDataInfo& load_info,
                                         milvus::OpContext* op_ctx) {
-    storage::ScopedLoadSequence load_sequence(op_ctx);
+    storage::ScopedLoadSequence load_sequence(
+        op_ctx, nullptr, load_info.load_priority);
     LoadFieldData(load_info, op_ctx, false);
 }
 
@@ -8483,7 +8484,8 @@ ChunkedSegmentSealedImpl::Reopen(
     milvus::OpContext* op_ctx,
     const milvus::proto::segcore::SegmentLoadInfo& new_load_info,
     SchemaPtr new_schema) {
-    storage::ScopedLoadSequence load_sequence(op_ctx);
+    storage::ScopedLoadSequence load_sequence(
+        op_ctx, nullptr, new_load_info.priority());
     std::lock_guard<std::mutex> reopen_guard(reopen_mutex_);
 
     auto current = CapturePublishedState();
@@ -9716,12 +9718,13 @@ ChunkedSegmentSealedImpl::LoadBatchFieldData(
 void
 ChunkedSegmentSealedImpl::Load(milvus::tracer::TraceContext& trace_ctx,
                                milvus::OpContext* op_ctx) {
-    storage::ScopedLoadSequence load_sequence(op_ctx);
     // Serialize with Reopen(pb)/SetLoadInfo. Runtime-only updates produced by
     // ApplyLoadDiff are committed through COW helpers after the data is loaded.
     std::lock_guard<std::mutex> reopen_guard(reopen_mutex_);
 
     auto snapshot = CapturePublishedState();
+    storage::ScopedLoadSequence load_sequence(
+        op_ctx, nullptr, snapshot->load_info->GetPriority());
     auto num_rows = snapshot->load_info->GetNumOfRows();
     LOG_DEBUG("Loading segment {} with {} rows", id_, num_rows);
 

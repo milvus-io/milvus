@@ -55,6 +55,7 @@
 #include "query/PlanNode.h"
 #include "segcore/ConcurrentVector.h"
 #include "segcore/OutputFields.h"
+#include "storage/LoadPriority.h"
 #include "storage/Util.h"
 
 namespace milvus::segcore {
@@ -397,8 +398,7 @@ SegmentInternalInterface::RetrieveWithSnapshot(
     // Carry the upstream cancel_token down into FillTargetEntry so the
     // take()/Arrow-convert path can short-circuit on abort.
     milvus::OpContext fte_op_ctx;
-    fte_op_ctx.runtime_load_priority =
-        milvus::proto::common::LoadPriority::HIGH;
+    fte_op_ctx.runtime_load_priority = milvus::kUrgentRuntimeLoadPriority;
     fte_op_ctx.cancellation_token = cancel_token;
     // Size estimation is complete. Field reads use their own protection.
     lck.unlock();
@@ -842,8 +842,7 @@ SegmentInternalInterface::RetrieveWithSnapshot(
     // Carry the upstream cancel_token down into the take() + Arrow-convert
     // path so RetrieveByOffsets on external fields can short-circuit.
     milvus::OpContext fte_op_ctx;
-    fte_op_ctx.runtime_load_priority =
-        milvus::proto::common::LoadPriority::HIGH;
+    fte_op_ctx.runtime_load_priority = milvus::kUrgentRuntimeLoadPriority;
     fte_op_ctx.cancellation_token = cancel_token;
     FillTargetEntryWithSnapshot(snapshot,
                                 trace_ctx,

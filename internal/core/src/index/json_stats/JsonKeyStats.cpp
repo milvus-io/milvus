@@ -1460,7 +1460,6 @@ void
 JsonKeyStats::Load(milvus::tracer::TraceContext ctx,
                    const Config& config,
                    milvus::OpContext* op_ctx) {
-    storage::ScopedLoadSequence load_sequence(op_ctx);
     auto enable_mmap =
         GetValueFromConfig<bool>(config, ENABLE_MMAP).value_or(false);
     if (enable_mmap) {
@@ -1473,6 +1472,7 @@ JsonKeyStats::Load(milvus::tracer::TraceContext ctx,
                  mmap_filepath_);
     }
     load_priority_ = config[milvus::LOAD_PRIORITY];
+    storage::ScopedLoadSequence load_sequence(op_ctx, nullptr, load_priority_);
     const auto priority = milvus::ResolveLoadPriority(op_ctx, load_priority_);
     LOG_INFO("load json stats for segment {} with load priority: {}",
              segment_id_,

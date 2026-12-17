@@ -431,7 +431,7 @@ LoadCellBatchAsync(milvus::OpContext* op_ctx,
         FieldDataReadWindowBytes() >> 20);
 
     auto& pool = ThreadPools::GetThreadPool(milvus::PriorityForLoad(priority));
-    storage::ScopedLoadSequence load_sequence(op_ctx, &pool);
+    storage::ScopedLoadSequence load_sequence(op_ctx, &pool, priority);
     auto shared_factory =
         std::make_shared<BatchReaderFactory>(std::move(reader_factory));
     auto shared_finalizer =

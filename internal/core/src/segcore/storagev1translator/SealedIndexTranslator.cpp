@@ -183,10 +183,14 @@ std::vector<std::pair<milvus::cachinglayer::cid_t,
                       std::unique_ptr<milvus::index::IndexBase>>>
 SealedIndexTranslator::get_cells(milvus::OpContext* ctx,
                                  const std::vector<cid_t>& cids) {
-    storage::ScopedLoadSequence load_sequence(ctx);
+    storage::ScopedLoadSequence load_sequence(
+        ctx,
+        nullptr,
+        milvus::index::GetValueFromConfig<milvus::proto::common::LoadPriority>(
+            config_, milvus::LOAD_PRIORITY));
     auto config = config_;
     if (ctx != nullptr && ctx->runtime_load_priority.has_value()) {
-        config[milvus::LOAD_PRIORITY] = *ctx->runtime_load_priority;
+        config[milvus::LOAD_PRIORITY] = milvus::ResolveLoadPriority(ctx);
     }
 
     int64_t segment_id = std::stoll(index_load_info_.segment_id);

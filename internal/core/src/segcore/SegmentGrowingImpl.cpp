@@ -1126,7 +1126,8 @@ SegmentGrowingImpl::Insert(int64_t reserved_offset,
 void
 SegmentGrowingImpl::LoadFieldData(const LoadFieldDataInfo& infos,
                                   milvus::OpContext* op_ctx) {
-    storage::ScopedLoadSequence load_sequence(op_ctx);
+    storage::ScopedLoadSequence load_sequence(
+        op_ctx, nullptr, infos.load_priority);
     switch (infos.storage_version) {
         case STORAGE_V2:
             load_column_group_data_internal(infos);
@@ -3372,7 +3373,8 @@ SegmentGrowingImpl::Reopen(
 void
 SegmentGrowingImpl::Load(milvus::tracer::TraceContext& trace_ctx,
                          milvus::OpContext* op_ctx) {
-    storage::ScopedLoadSequence load_sequence(op_ctx);
+    storage::ScopedLoadSequence load_sequence(
+        op_ctx, nullptr, load_info_.priority());
     // Convert load_info_ (SegmentLoadInfo) to LoadFieldDataInfo
     LoadFieldDataInfo field_data_info;
 

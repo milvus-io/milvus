@@ -38,6 +38,7 @@
 #include "segcore/SegmentReadLease.h"
 #include "segcore/Utils.h"
 #include "segcore/arrow_field_utils.h"
+#include "storage/LoadPriority.h"
 
 using milvus::DataArray;
 using milvus::FieldId;
@@ -260,7 +261,7 @@ FillRetrieveFieldsOrdered(CSegmentInterface* segments,
                                                materialized) {
                 milvus::OpContext op_ctx(cancel_token);
                 op_ctx.runtime_load_priority =
-                    milvus::proto::common::LoadPriority::HIGH;
+                    milvus::kUrgentRuntimeLoadPriority;
                 auto read_lease =
                     AcquireSegmentReadLease(materialized.segment, cancel_token);
                 // Capture the request-scoped read snapshot once per segment so
