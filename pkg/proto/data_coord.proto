@@ -1959,6 +1959,8 @@ message CompactionTask{
   // Preserve the task outcome after state advances to cleaned. Older cleaned
   // tasks leave this as unknown and are treated as successfully completed.
   CompactionTaskState terminal_state = 31;
+  // Inclusive end of the complete L0 prefix selected for this task. Zero for legacy plans.
+  uint64 l0_dispatch_through = 32;
 }
 
 message PartitionStatsInfo {

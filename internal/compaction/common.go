@@ -19,6 +19,7 @@ package compaction
 import (
 	"context"
 	"io"
+	"unsafe"
 
 	"github.com/apache/arrow/go/v17/arrow/array"
 
@@ -29,6 +30,24 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+// L0DeltaMemorySize estimates the resident input for scheduling and DN admission.
+func L0DeltaMemorySize(deltalogs []*datapb.FieldBinlog) int64 {
+	var size int64
+	for _, field := range deltalogs {
+		for _, file := range field.GetBinlogs() {
+			if file.GetUpdateKeys() == 0 || file.GetMemorySize() == 0 {
+				size += max(file.GetMemorySize(), file.GetLogSize())
+			} else {
+				size += file.GetMemorySize()
+			}
+			// Preparing the decoded keys replaces the ID arrays with the
+			// same values plus an interface slice for repeated BF probes.
+			size += file.GetUpdateKeys() * int64(unsafe.Sizeof(storage.PrimaryKey(nil)))
+		}
+	}
+	return size
+}
 
 // readFromReader reads all records from a deltalog reader and extracts pk/ts pairs.
 func readFromReader(reader storage.RecordReader, pkType schemapb.DataType) ([]storage.PrimaryKey, []typeutil.Timestamp, error) {

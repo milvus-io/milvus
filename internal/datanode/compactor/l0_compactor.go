@@ -17,23 +17,29 @@
 package compactor
 
 import (
+	"cmp"
 	"context"
-	"fmt"
 	"math"
+	"slices"
 	"sync"
 
 	"github.com/samber/lo"
 	"go.opentelemetry.io/otel"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/compaction"
 	"github.com/milvus-io/milvus/internal/flushcommon/io"
 	"github.com/milvus-io/milvus/internal/flushcommon/metacache/pkoracle"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storage/deltacodec"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -143,16 +149,7 @@ func (t *LevelZeroCompactionTask) Compact() (*datapb.CompactionPlanResult, error
 		return nil, err
 	}
 
-	var memorySize int64
-	for _, s := range l0Segments {
-		for _, d := range s.GetDeltalogs() {
-			for _, l := range d.GetBinlogs() {
-				memorySize += l.GetMemorySize()
-			}
-		}
-	}
-
-	resultSegments, err := t.process(ctx, memorySize, targetSegments, l0Segments)
+	resultSegments, err := t.process(ctx, targetSegments, l0Segments)
 	if err != nil {
 		return nil, err
 	}
@@ -188,300 +185,392 @@ func getMaxBatchSize(baseMemSize, memLimit float64) int {
 	return batchSize
 }
 
-func (t *LevelZeroCompactionTask) splitAndWrite(
-	ctx context.Context,
-	allDelta *storage.DeleteData,
-	segmentBfs map[int64]*pkoracle.BloomFilterSet,
-) ([]*datapb.CompactionSegment, error) {
-	traceCtx, span := otel.Tracer(typeutil.DataNodeRole).Start(ctx, "L0Compact splitAndWrite")
-	defer span.End()
+// Each target owns two independent buffers for the lifetime of its input scan.
+type l0Output struct {
+	target      *datapb.CompactionSegmentBinlogs
+	result      *datapb.CompactionSegment
+	deletes     storage.DeleteData
+	updates     storage.MutationDelta
+	fields      map[int64]deltacodec.Field
+	updateBytes int64
+}
 
-	allSeg := lo.Associate(t.plan.GetSegmentBinlogs(),
-		func(segment *datapb.CompactionSegmentBinlogs) (int64, *datapb.CompactionSegmentBinlogs) {
-			return segment.GetSegmentID(), segment
-		})
+func newL0Output(target *datapb.CompactionSegmentBinlogs, channel string) *l0Output {
+	return &l0Output{target: target, result: &datapb.CompactionSegment{SegmentID: target.GetSegmentID(), Channel: channel}}
+}
 
-	pkField, err := typeutil.GetPrimaryFieldSchema(t.plan.GetSchema())
+func (out *l0Output) addLog(file *datapb.Binlog) {
+	if len(out.result.Deltalogs) == 0 {
+		out.result.Deltalogs = []*datapb.FieldBinlog{{}}
+	}
+	field := out.result.Deltalogs[0]
+	field.Binlogs = append(field.Binlogs, file)
+}
+
+func (t *LevelZeroCompactionTask) distributeDeletes(ctx context.Context, data *storage.DeleteData, bfs map[int64]*pkoracle.BloomFilterSet, outputs map[int64]*l0Output, pkType schemapb.DataType) error {
+	hits, err := t.applyBFInParallel(ctx, data.Pks, bfs)
 	if err != nil {
-		return nil, err
+		return err
 	}
-
-	// spilt all delete data to segments
-	retMap := t.applyBFInParallel(traceCtx, allDelta, io.GetBFApplyPool(), segmentBfs)
-
-	// Collect deletes for each segment
-	type segmentDeletes struct {
-		pks []storage.PrimaryKey
-		tss []typeutil.Timestamp
-	}
-	segmentData := make(map[int64]*segmentDeletes)
-
-	retMap.Range(func(key int, value *BatchApplyRet) bool {
-		startIdx := value.StartIdx
-		pk2SegmentIDs := value.Segment2Hits
-
-		for segmentID, hits := range pk2SegmentIDs {
-			for i, hit := range hits {
-				if hit {
-					if _, ok := segmentData[segmentID]; !ok {
-						segmentData[segmentID] = &segmentDeletes{
-							pks: make([]storage.PrimaryKey, 0),
-							tss: make([]typeutil.Timestamp, 0),
-						}
-					}
-					pk := allDelta.Pks[startIdx+i]
-					ts := allDelta.Tss[startIdx+i]
-
-					segmentData[segmentID].pks = append(segmentData[segmentID].pks, pk)
-					segmentData[segmentID].tss = append(segmentData[segmentID].tss, ts)
+	for id, matches := range hits {
+		out := outputs[id]
+		for i, match := range matches {
+			if !match {
+				continue
+			}
+			out.deletes.Append(data.Pks[i], data.Tss[i])
+			if uint64(out.deletes.Size()) >= t.compactionParams.BinLogMaxSize {
+				if err := t.flushDeletes(ctx, out, pkType); err != nil {
+					return err
 				}
 			}
 		}
-		return true
-	})
-
-	// Write collected deletes for each segment
-	results := make([]*datapb.CompactionSegment, 0, len(segmentData))
-	for segmentID, deletes := range segmentData {
-		if len(deletes.pks) == 0 {
-			continue
-		}
-
-		result, err := func() (*datapb.CompactionSegment, error) {
-			segment := allSeg[segmentID]
-			logID, err := t.allocator.AllocOne()
-			if err != nil {
-				mlog.Warn(context.TODO(), "L0 compaction allocate log ID fail", mlog.Int64("segmentID", segmentID), mlog.Err(err))
-				return nil, err
-			}
-
-			// Use V2 storage for segments with manifest, V1 otherwise
-			storageVersion := storage.StorageV1
-			var path string
-			if segment.GetManifest() != "" {
-				storageVersion = storage.StorageV2
-				// V3: build deltalog path under basePath/_delta/
-				basePath, _, err := packed.UnmarshalManifestPath(segment.GetManifest())
-				if err != nil {
-					mlog.Warn(context.TODO(), "L0 compaction failed to parse manifest path", mlog.Int64("segmentID", segmentID), mlog.Err(err))
-					return nil, err
-				}
-				path = metautil.BuildDeltaLogPathV3(basePath, logID)
-			} else {
-				path = metautil.BuildDeltaLogPath(
-					t.compactionParams.StorageConfig.GetRootPath(), segment.GetCollectionID(), segment.GetPartitionID(), segment.GetSegmentID(), logID)
-			}
-
-			writer, err := storage.NewDeltalogWriter(ctx,
-				segment.GetCollectionID(), segment.GetPartitionID(), segment.GetSegmentID(),
-				logID, pkField.GetDataType(), path,
-				storage.WithUploader(t.Upload),
-				storage.WithStorageConfig(t.compactionParams.StorageConfig),
-				storage.WithVersion(storageVersion),
-			)
-			if err != nil {
-				mlog.Warn(context.TODO(), "L0 compaction create deltalog writer fail", mlog.Int64("segmentID", segmentID), mlog.Err(err))
-				return nil, err
-			}
-
-			// Create Arrow record from collected deletes
-			record, tsFrom, tsTo, err := storage.BuildDeleteRecord(deletes.pks, deletes.tss)
-			if err != nil {
-				mlog.Warn(context.TODO(), "L0 compaction build delete record fail", mlog.Int64("segmentID", segmentID), mlog.Err(err))
-				return nil, err
-			}
-			defer record.Release()
-
-			// Write the entire record at once
-			if err := writer.Write(record); err != nil {
-				mlog.Warn(context.TODO(), "L0 compaction write record fail", mlog.Int64("segmentID", segmentID), mlog.Err(err))
-				return nil, err
-			}
-
-			if err := writer.Close(); err != nil {
-				mlog.Warn(context.TODO(), "L0 compaction close writer fail", mlog.Int64("segmentID", segmentID), mlog.Err(err))
-				return nil, err
-			}
-
-			mlog.Info(context.TODO(), "L0 compaction write record success", mlog.String("path", path), mlog.Int64("entries", int64(len(deletes.pks))))
-
-			// Check if this is a manifest segment
-			if segment.GetManifest() != "" {
-				deltalogs := []*datapb.FieldBinlog{{
-					Binlogs: []*datapb.Binlog{{
-						LogID:         logID,
-						LogPath:       path,
-						EntriesNum:    int64(len(deletes.pks)),
-						MemorySize:    int64(writer.GetWrittenUncompressed()),
-						TimestampFrom: tsFrom,
-						TimestampTo:   tsTo,
-					}},
-				}}
-				return &datapb.CompactionSegment{
-					SegmentID: segmentID,
-					Channel:   t.plan.GetChannel(),
-					NumOfRows: int64(len(deletes.pks)),
-					// Delta summary for compaction trigger decisions and datacoord manifest commit.
-					Deltalogs: deltalogs,
-					// L0 output: only delta side has data; no stats blobs
-					// are written so statsBlobSize is 0. Insert aggregates
-					// are zero by construction since insertLogs is nil.
-					Stats: buildCompactionOutputStats(nil, deltalogs, nil, 0),
-				}, nil
-			}
-			// V1: Return deltalog in FieldBinlog format
-			deltalogs := []*datapb.FieldBinlog{
-				{
-					Binlogs: []*datapb.Binlog{
-						{
-							LogPath:       path,
-							LogID:         logID,
-							LogSize:       int64(writer.GetWrittenUncompressed()),
-							MemorySize:    int64(writer.GetWrittenUncompressed()),
-							EntriesNum:    int64(len(deletes.pks)),
-							TimestampFrom: tsFrom,
-							TimestampTo:   tsTo,
-						},
-					},
-				},
-			}
-			return &datapb.CompactionSegment{
-				SegmentID: segmentID,
-				Channel:   t.plan.GetChannel(),
-				Deltalogs: deltalogs,
-				NumOfRows: int64(len(deletes.pks)),
-				// L0 output: only delta side has data; no stats blobs.
-				Stats: buildCompactionOutputStats(nil, deltalogs, nil, 0),
-			}, nil
-		}()
-		if err != nil {
-			return nil, err
-		}
-		results = append(results, result)
 	}
-
-	return results, nil
+	return nil
 }
 
-type BatchApplyRet = struct {
-	StartIdx     int
-	Segment2Hits map[int64][]bool
+func (t *LevelZeroCompactionTask) flushDeletes(ctx context.Context, out *l0Output, pkType schemapb.DataType) error {
+	if out.deletes.RowCount == 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	segment := out.target
+	logID, err := t.allocator.AllocOne()
+	if err != nil {
+		return err
+	}
+	storageVersion := storage.StorageV1
+	if segment.GetManifest() != "" {
+		storageVersion = storage.StorageV2
+	}
+	path, err := t.deltaPath(segment, logID)
+	if err != nil {
+		return err
+	}
+	record, tsFrom, tsTo, err := storage.BuildDeleteRecord(out.deletes.Pks, out.deletes.Tss)
+	if err != nil {
+		return err
+	}
+	defer record.Release()
+	writer, err := storage.NewDeltalogWriter(ctx,
+		segment.GetCollectionID(), segment.GetPartitionID(), segment.GetSegmentID(),
+		logID, pkType, path,
+		storage.WithUploader(t.Upload),
+		storage.WithStorageConfig(t.compactionParams.StorageConfig),
+		storage.WithVersion(storageVersion),
+	)
+	if err != nil {
+		return err
+	}
+	if err := writer.Write(record); err != nil {
+		return err
+	}
+	if err := writer.Close(); err != nil {
+		return err
+	}
+	file := &datapb.Binlog{
+		LogID: logID, LogPath: path, MemorySize: int64(writer.GetWrittenUncompressed()),
+		EntriesNum: out.deletes.RowCount, TimestampFrom: tsFrom, TimestampTo: tsTo,
+	}
+	if segment.GetManifest() == "" {
+		file.LogSize = file.MemorySize
+	}
+	out.addLog(file)
+	out.result.NumOfRows += out.deletes.RowCount
+	out.deletes = storage.DeleteData{}
+	return nil
 }
 
-func (t *LevelZeroCompactionTask) applyBFInParallel(
-	ctx context.Context,
-	deltaData *storage.DeleteData,
-	pool *conc.Pool[any],
-	segmentBfs map[int64]*pkoracle.BloomFilterSet,
-) *typeutil.ConcurrentMap[int, *BatchApplyRet] {
-	_, span := otel.Tracer(typeutil.DataNodeRole).Start(ctx, "L0Compact applyBFInParallel")
+// Workers fill disjoint ranges. Every target reuses the same hash locations
+// for a batch and hits remain in PK order regardless of completion order.
+func (t *LevelZeroCompactionTask) applyBFInParallel(ctx context.Context, pks []storage.PrimaryKey, bfs map[int64]*pkoracle.BloomFilterSet) (map[int64][]bool, error) {
+	ctx, span := otel.Tracer(typeutil.DataNodeRole).Start(ctx, "L0Compact applyBFInParallel")
 	defer span.End()
 	batchSize := t.compactionParams.BloomFilterApplyBatchSize
-
-	batchPredict := func(pks []storage.PrimaryKey) map[int64][]bool {
-		segment2Hits := make(map[int64][]bool, 0)
-		lc := storage.NewBatchLocationsCache(pks)
-		for segmentID, bf := range segmentBfs {
-			hits := bf.BatchPkExist(lc)
-			segment2Hits[segmentID] = hits
-		}
-		return segment2Hits
+	if batchSize <= 0 {
+		return nil, merr.WrapErrServiceInternalMsg("invalid L0 Bloom filter batch size")
 	}
-
-	retIdx := 0
-	retMap := typeutil.NewConcurrentMap[int, *BatchApplyRet]()
+	hits := make(map[int64][]bool, len(bfs))
+	for id := range bfs {
+		hits[id] = make([]bool, len(pks))
+	}
+	pool := io.GetBFApplyPool()
 	var futures []*conc.Future[any]
-	pks := deltaData.Pks
-	for idx := 0; idx < len(pks); idx += batchSize {
-		startIdx := idx
-		endIdx := startIdx + batchSize
-		if endIdx > len(pks) {
-			endIdx = len(pks)
-		}
-
-		retIdx += 1
-		tmpRetIndex := retIdx
-		future := pool.Submit(func() (any, error) {
-			ret := batchPredict(pks[startIdx:endIdx])
-			retMap.Insert(tmpRetIndex, &BatchApplyRet{
-				StartIdx:     startIdx,
-				Segment2Hits: ret,
-			})
+	for start := 0; start < len(pks); start += batchSize {
+		end := min(len(pks), start+batchSize)
+		futures = append(futures, pool.Submit(func() (any, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			locations := storage.NewBatchLocationsCache(pks[start:end])
+			for id, bf := range bfs {
+				bf.BatchPkExistWithHits(locations, hits[id][start:end])
+			}
 			return nil, nil
-		})
-		futures = append(futures, future)
+		}))
 	}
-	conc.AwaitAll(futures...)
-	return retMap
+	return hits, conc.BlockOnAll(futures...)
 }
 
-func (t *LevelZeroCompactionTask) process(ctx context.Context, l0MemSize int64, targetSegments []*datapb.CompactionSegmentBinlogs,
+func (t *LevelZeroCompactionTask) process(ctx context.Context, targetSegments []*datapb.CompactionSegmentBinlogs,
 	l0Segments []*datapb.CompactionSegmentBinlogs,
 ) ([]*datapb.CompactionSegment, error) {
 	_, span := otel.Tracer(typeutil.DataNodeRole).Start(ctx, "L0Compact process")
 	defer span.End()
 
-	ratio := paramtable.Get().DataNodeCfg.L0BatchMemoryRatio.GetAsFloat()
-	memLimit := float64(hardware.GetFreeMemoryCount()) * ratio
-	if float64(l0MemSize) > memLimit {
-		return nil, merr.Wrap(merr.ErrServiceMemoryLimitExceeded, fmt.Sprintf("L0 compaction failed, not enough memory, request memory size: %v, memory limit: %v", l0MemSize, memLimit))
-	}
-
-	mlog.Info(context.TODO(), "L0 compaction process start")
 	pkField, err := typeutil.GetPrimaryFieldSchema(t.plan.GetSchema())
 	if err != nil {
 		return nil, err
 	}
-
-	allDelta, err := compaction.ComposeDeleteDataFromSegments(ctx, pkField.DataType, l0Segments,
-		storage.WithDownloader(t.Download),
-		storage.WithStorageConfig(t.compactionParams.StorageConfig))
+	plugin, err := hookutil.GetCPluginContext(t.plan.GetPluginContext(), t.GetCollection())
 	if err != nil {
-		mlog.Warn(context.TODO(), "L0 compaction compose delete data fail", mlog.Err(err))
 		return nil, err
 	}
-
-	batchSize := getMaxBatchSize(float64(allDelta.Size()), memLimit)
-	batch := int(math.Ceil(float64(len(targetSegments)) / float64(batchSize)))
-	results := make([]*datapb.CompactionSegment, 0)
-	for i := 0; i < batch; i++ {
-		left, right := i*batchSize, (i+1)*batchSize
-		if right >= len(targetSegments) {
-			right = len(targetSegments)
-		}
-		batchSegments := targetSegments[left:right]
-		segmentBFs, err := t.loadBF(ctx, batchSegments)
-		if err != nil {
-			mlog.Warn(context.TODO(), "L0 compaction loadBF fail", mlog.Err(err))
-			return nil, err
-		}
-
-		batchResults, err := t.splitAndWrite(ctx, allDelta, segmentBFs)
-		if err != nil {
-			mlog.Warn(context.TODO(), "L0 compaction splitAndWrite fail", mlog.Err(err))
-			return nil, err
-		}
-		// A successful BF pass also certifies targets with no matching Delete.
-		// Report those exact plan targets so Coord can advance their replay
-		// cursors without resampling a possibly changed segment collection.
-		for _, result := range batchResults {
-			delete(segmentBFs, result.GetSegmentID())
-		}
-		for _, segment := range batchSegments {
-			if _, noMatch := segmentBFs[segment.GetSegmentID()]; noMatch {
-				batchResults = append(batchResults, &datapb.CompactionSegment{SegmentID: segment.GetSegmentID()})
-			}
-		}
-
-		mlog.Info(context.TODO(), "L0 compaction finished one batch",
-			mlog.Int("batch no.", i),
-			mlog.Int64("total deltaRowCount", allDelta.RowCount),
-			mlog.Int("batch segment count", len(batchResults)))
-		results = append(results, batchResults...)
+	if t.compactionParams.BinLogMaxSize == 0 {
+		return nil, merr.WrapErrServiceInternalMsg("invalid L0 binlog size threshold")
+	}
+	memLimit := float64(hardware.GetFreeMemoryCount()) * paramtable.Get().DataNodeCfg.L0BatchMemoryRatio.GetAsFloat()
+	var inputBytes int64
+	for _, source := range l0Segments {
+		inputBytes += compaction.L0DeltaMemorySize(source.GetDeltalogs())
+	}
+	if float64(inputBytes) > memLimit {
+		return nil, merr.Wrapf(merr.ErrServiceMemoryLimitExceeded, "L0 inputs require %d bytes, limit %.0f", inputBytes, memLimit)
 	}
 
-	mlog.Info(context.TODO(), "L0 compaction process done")
+	deletes, updates, err := t.loadDeltas(ctx, l0Segments, pkField.GetDataType(), plugin)
+	if err != nil {
+		return nil, err
+	}
+	// Legacy input metadata may omit the memory size.
+	var deleteBytes int64
+	for _, data := range deletes {
+		deleteBytes += data.Size()
+	}
+	batchSize := getMaxBatchSize(float64(max(inputBytes, deleteBytes, 1)), memLimit)
+	var results []*datapb.CompactionSegment
+	for begin := 0; begin < len(targetSegments); begin += batchSize {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		batch := targetSegments[begin:min(begin+batchSize, len(targetSegments))]
+		bfs, err := t.loadBF(ctx, batch)
+		if err != nil {
+			return nil, err
+		}
+		outputs := make(map[int64]*l0Output, len(batch))
+		scoped := map[int64]map[int64]*pkoracle.BloomFilterSet{common.AllPartitionsID: bfs}
+		for _, target := range batch {
+			id, part := target.GetSegmentID(), target.GetPartitionID()
+			outputs[id] = newL0Output(target, t.plan.GetChannel())
+			if scoped[part] == nil {
+				scoped[part] = make(map[int64]*pkoracle.BloomFilterSet)
+			}
+			scoped[part][id] = bfs[id]
+		}
+		for part, filters := range scoped {
+			if data := deletes[part]; data != nil {
+				if err := t.distributeDeletes(ctx, data, filters, outputs, pkField.GetDataType()); err != nil {
+					return nil, err
+				}
+			}
+		}
+		for _, d := range updates {
+			if filters := scoped[d.Layout.PartitionID]; len(filters) > 0 {
+				if err := t.distributeUpdates(ctx, d, filters, outputs, plugin); err != nil {
+					return nil, err
+				}
+			}
+		}
+		for _, target := range batch {
+			out := outputs[target.GetSegmentID()]
+			if err := t.flushDeletes(ctx, out, pkField.GetDataType()); err != nil {
+				return nil, err
+			}
+			if err := t.flushUpdates(ctx, out, plugin); err != nil {
+				return nil, err
+			}
+			out.result.Stats = buildCompactionOutputStats(nil, out.result.Deltalogs, nil, 0)
+			results = append(results, out.result)
+		}
+	}
 	return results, nil
+}
+
+func (t *LevelZeroCompactionTask) loadDeltas(ctx context.Context, l0Segments []*datapb.CompactionSegmentBinlogs, pkType schemapb.DataType, plugin *indexcgopb.StoragePluginContext) (map[int64]*storage.DeleteData, []*l0UpdateBatch, error) {
+	// Read the selected prefix once. Keep UPDATE batches in plan order even
+	// when private and ALL_PARTITIONS files feed the same output buffer.
+	deleteSources := make(map[int64][]*datapb.CompactionSegmentBinlogs)
+	var updates []*l0UpdateBatch
+	for _, source := range l0Segments {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		part := source.GetPartitionID()
+
+		var files []*datapb.Binlog
+		hasUpdates := false
+		for _, field := range source.GetDeltalogs() {
+			for _, file := range field.GetBinlogs() {
+				if file.GetUpdateKeys() <= 0 {
+					files = append(files, file)
+					continue
+				}
+				hasUpdates = true
+				scope := deltacodec.Layout{CollectionID: source.GetCollectionID(), VChannel: t.plan.GetChannel(), PartitionID: part, PKType: pkType}
+				err := storage.ReadMutationDelta(ctx, file, scope, t.plan.GetSchema(), t.compactionParams.StorageConfig, plugin, func(d storage.MutationDelta) error {
+					updates = append(updates, prepareL0Updates(d))
+					return nil
+				})
+				if err != nil {
+					return nil, nil, err
+				}
+			}
+		}
+		if !hasUpdates {
+			deleteSources[part] = append(deleteSources[part], source)
+		} else if len(files) > 0 {
+			deleteSources[part] = append(deleteSources[part], &datapb.CompactionSegmentBinlogs{Deltalogs: []*datapb.FieldBinlog{{Binlogs: files}}})
+		}
+	}
+	deletes := make(map[int64]*storage.DeleteData, len(deleteSources))
+
+	for part, sources := range deleteSources {
+		data, err := compaction.ComposeDeleteDataFromSegments(ctx, pkType, sources,
+			storage.WithDownloader(t.Download), storage.WithStorageConfig(t.compactionParams.StorageConfig))
+		if err != nil {
+			return nil, nil, err
+		}
+		deletes[part] = data
+	}
+	return deletes, updates, nil
+}
+
+// An UPDATE batch is shared across all target BF batches. Keep the row
+// boundaries so fan-out only projects keys, never duplicates assignments.
+type l0UpdateBatch struct {
+	storage.MutationDelta
+	keys    []storage.PrimaryKey
+	offsets []int
+	fields  map[int64]deltacodec.Field
+}
+
+func prepareL0Updates(d storage.MutationDelta) *l0UpdateBatch {
+	b := &l0UpdateBatch{
+		MutationDelta: d,
+		offsets:       make([]int, len(d.Rows)+1),
+		fields:        make(map[int64]deltacodec.Field, len(d.Layout.Fields)),
+	}
+	for _, f := range d.Layout.Fields {
+		b.fields[f.ID] = f
+	}
+	for i, row := range d.Rows {
+		b.offsets[i+1] = b.offsets[i] + typeutil.GetSizeOfIDs(row.PrimaryKeys)
+	}
+	b.keys = make([]storage.PrimaryKey, 0, b.offsets[len(d.Rows)])
+	for i, row := range d.Rows {
+		b.keys = append(b.keys, storage.ParseIDs2PrimaryKeys(row.PrimaryKeys)...)
+		// The reader transferred ownership. Retain just the BF representation.
+		b.Rows[i].PrimaryKeys = nil
+	}
+	return b
+}
+
+func (t *LevelZeroCompactionTask) distributeUpdates(ctx context.Context, d *l0UpdateBatch, bfs map[int64]*pkoracle.BloomFilterSet, outputs map[int64]*l0Output, plugin *indexcgopb.StoragePluginContext) error {
+	hits, err := t.applyBFInParallel(ctx, d.keys, bfs)
+	if err != nil {
+		return err
+	}
+	var matched []storage.PrimaryKey
+	for id, matches := range hits {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		out := outputs[id]
+		for i, row := range d.Rows {
+			matched = matched[:0]
+			for j := d.offsets[i]; j < d.offsets[i+1]; j++ {
+				if matches[j] {
+					matched = append(matched, d.keys[j])
+				}
+			}
+			if len(matched) == 0 {
+				continue
+			}
+			if len(out.updates.Rows) == 0 {
+				out.updates.Layout = d.Layout
+				out.updates.Layout.PartitionID = out.target.GetPartitionID()
+				out.updates.Layout.Fields = nil
+				out.fields = make(map[int64]deltacodec.Field)
+			}
+			for _, a := range row.Assignments {
+				out.fields[a.GetFieldId()] = d.fields[a.GetFieldId()]
+			}
+			row.PrimaryKeys = storage.ParsePrimaryKeys2IDs(matched)
+			out.updates.Rows = append(out.updates.Rows, row)
+			out.updateBytes += row.MemorySize()
+			if uint64(out.updateBytes) >= t.compactionParams.BinLogMaxSize {
+				if err := t.flushUpdates(ctx, out, plugin); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (t *LevelZeroCompactionTask) flushUpdates(ctx context.Context, out *l0Output, plugin *indexcgopb.StoragePluginContext) error {
+	if len(out.updates.Rows) == 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	id, err := t.allocator.AllocOne()
+	if err != nil {
+		return err
+	}
+	path, err := t.deltaPath(out.target, id)
+	if err != nil {
+		return err
+	}
+	layout := &out.updates.Layout
+	for _, f := range out.fields {
+		layout.Fields = append(layout.Fields, f)
+	}
+	slices.SortFunc(layout.Fields, func(a, b deltacodec.Field) int { return cmp.Compare(a.ID, b.ID) })
+	from, to := uint64(math.MaxUint64), uint64(0)
+	var count int64
+	for _, row := range out.updates.Rows {
+		from = min(from, row.TimeTick)
+		to = max(to, row.TimeTick)
+		count += int64(typeutil.GetSizeOfIDs(row.PrimaryKeys))
+	}
+	size, err := storage.WriteMutationDelta(ctx, path, out.updates, t.compactionParams.StorageConfig, plugin)
+	if err != nil {
+		return err
+	}
+	out.addLog(&datapb.Binlog{
+		LogID: id, LogPath: path, LogSize: size, MemorySize: out.updateBytes,
+		EntriesNum: int64(len(out.updates.Rows)), UpdateKeys: count, TimestampFrom: from, TimestampTo: to,
+	})
+	out.updates = storage.MutationDelta{}
+	out.updateBytes = 0
+	out.fields = nil
+	return nil
+}
+
+func (t *LevelZeroCompactionTask) deltaPath(segment *datapb.CompactionSegmentBinlogs, id int64) (string, error) {
+	if segment.GetManifest() != "" {
+		base, _, err := packed.UnmarshalManifestPath(segment.GetManifest())
+		if err != nil {
+			return "", err
+		}
+		return metautil.BuildDeltaLogPathV3(base, id), nil
+	}
+	return metautil.BuildDeltaLogPath(t.compactionParams.StorageConfig.GetRootPath(), segment.GetCollectionID(), segment.GetPartitionID(), segment.GetSegmentID(), id), nil
 }
 
 func (t *LevelZeroCompactionTask) loadBF(ctx context.Context, targetSegments []*datapb.CompactionSegmentBinlogs,
@@ -528,14 +617,14 @@ func (t *LevelZeroCompactionTask) loadBF(ctx context.Context, targetSegments []*
 			if err != nil {
 				return err, err
 			}
-			if segment.GetManifest() != "" && len(paths) == 0 {
+			if len(paths) == 0 {
 				err := merr.WrapErrDataIntegrityMsg(
 					"L0 compaction target segment %d manifest %s missing bloom filter stats for primary field %d",
 					segment.GetSegmentID(), segment.GetManifest(), pkField.GetFieldID())
 				return err, err
 			}
 
-			pks, err := compaction.LoadStatsFromPaths(innerCtx, t.cm, segment.GetSegmentID(), paths)
+			pkStats, err := compaction.LoadStatsFromPaths(innerCtx, t.cm, segment.GetSegmentID(), paths)
 			if err != nil {
 				mlog.Warn(context.TODO(), "failed to load segment stats log",
 					mlog.Int64("planID", t.plan.GetPlanID()),
@@ -544,7 +633,7 @@ func (t *LevelZeroCompactionTask) loadBF(ctx context.Context, targetSegments []*
 					mlog.Err(err))
 				return err, err
 			}
-			bf := pkoracle.NewBloomFilterSet(pks...)
+			bf := pkoracle.NewBloomFilterSet(pkStats...)
 			mu.Lock()
 			defer mu.Unlock()
 			bfs[segment.GetSegmentID()] = bf

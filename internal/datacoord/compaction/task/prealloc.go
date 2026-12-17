@@ -17,10 +17,14 @@
 package task
 
 import (
+	"math"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -60,5 +64,73 @@ func PreAllocateBinlogIDs(allocator allocator.Allocator, segmentInfos []*meta.Se
 	}
 	n := binlogNum * int64(paramtable.Get().DataCoordCfg.CompactionPreAllocateIDExpansionFactor.GetAsInt())
 	begin, end, err := allocator.AllocN(n)
+	return &datapb.IDRange{Begin: begin, End: end}, err
+}
+
+// PreAllocateL0BinlogIDs assumes every in-scope PK hits. Each target flushes
+// DELETE and UPDATE independently at the plan's uncompressed byte threshold.
+func PreAllocateL0BinlogIDs(alloc allocator.Allocator, sources, targets []*meta.SegmentInfo, limit uint64) (*datapb.IDRange, error) {
+	if limit == 0 {
+		return nil, merr.WrapErrServiceInternalMsg("invalid L0 binlog size threshold")
+	}
+	type deltaBytes struct {
+		deletes, updates uint64
+	}
+	byPartition := make(map[int64]deltaBytes)
+	var total uint64
+	for _, source := range sources {
+		part := source.GetPartitionID()
+		size := byPartition[part]
+		add := func(bytes int64, update bool) error {
+			if bytes < 0 || uint64(bytes) > math.MaxInt64-total {
+				return merr.WrapErrDataIntegrityMsg("invalid L0 delta size for segment %d", source.GetID())
+			}
+			total += uint64(bytes)
+			if update {
+				size.updates += uint64(bytes)
+			} else {
+				size.deletes += uint64(bytes)
+			}
+			return nil
+		}
+		for _, field := range source.GetDeltalogs() {
+			for _, file := range field.GetBinlogs() {
+				// Use the same DeleteData.Size or MutationDelta.MemorySize
+				// as the output buffers. Older logs may only have a log size.
+				n := file.GetMemorySize()
+				if n == 0 {
+					n = max(file.GetLogSize(), 1)
+				}
+				if err := add(n, file.GetUpdateKeys() > 0); err != nil {
+					return nil, err
+				}
+			}
+		}
+		if len(source.GetDeltalogs()) == 0 && source.GetManifestPath() != "" {
+			// Legacy manifest-only L0s contain deletes.
+			if err := add(max(source.EnsureStats().GetDeltaBinlogSize(), 1), false); err != nil {
+				return nil, err
+			}
+		}
+		byPartition[part] = size
+	}
+	files := func(bytes uint64) uint64 {
+		if bytes == 0 {
+			return 0
+		}
+		return 1 + (bytes-1)/limit
+	}
+	all := byPartition[common.AllPartitionsID]
+	var ids uint64
+	for _, target := range targets {
+		private := byPartition[target.GetPartitionID()]
+		n := files(all.deletes+private.deletes) + files(all.updates+private.updates)
+		// Allow headroom for differences between input and decoded sizes.
+		if n > (math.MaxUint32-ids)/2 {
+			return nil, merr.WrapErrServiceInternalMsg("L0 output ID reservation exceeds allocator capacity")
+		}
+		ids += 2 * n
+	}
+	begin, end, err := alloc.AllocN(int64(ids))
 	return &datapb.IDRange{Begin: begin, End: end}, err
 }

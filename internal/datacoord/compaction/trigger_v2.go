@@ -380,7 +380,11 @@ func (m *CompactionTriggerManager) ManualTrigger(ctx context.Context, req *milvu
 	enqueued := false
 	if len(events) > 0 {
 		for triggerType, views := range events {
-			if m.notify(ctx, triggerType, views, false) {
+			submitted, submitErr := m.notify(ctx, triggerType, views, false)
+			if submitErr != nil && ctx.Err() == nil {
+				return triggerID, submitErr
+			}
+			if submitted {
 				enqueued = true
 			}
 		}
@@ -460,7 +464,7 @@ func (m *CompactionTriggerManager) triggerViewForCompaction(ctx context.Context,
 
 // notify submits the views of one trigger type. When capped, it stops once the
 // inspector is full and leaves the rest to later runs.
-func (m *CompactionTriggerManager) notify(ctx context.Context, eventType policy.CompactionTriggerType, views []view.CompactionView, capped bool) (enqueued bool) {
+func (m *CompactionTriggerManager) notify(ctx context.Context, eventType policy.CompactionTriggerType, views []view.CompactionView, capped bool) (enqueued bool, err error) {
 	log := mlog.With()
 	log.Debug(ctx, "Start to trigger compactions", mlog.String("eventType", eventType.String()))
 	for _, cv := range views {
@@ -486,8 +490,11 @@ func (m *CompactionTriggerManager) notify(ctx context.Context, eventType policy.
 
 				switch eventType {
 				case policy.TriggerTypeLevelZeroViewChange, policy.TriggerTypeLevelZeroViewIDLE, policy.TriggerTypeLevelZeroViewManual:
-					if m.SubmitL0ViewToScheduler(ctx, outView) {
+					if submitErr := m.SubmitL0ViewToScheduler(ctx, outView); submitErr == nil {
 						enqueued = true
+					} else if eventType == policy.TriggerTypeLevelZeroViewManual && outView.(*view.LevelZeroCompactionView).DispatchThrough != 0 {
+						// Never acknowledge a partial manual snapshot or submit past a gap.
+						return enqueued, submitErr
 					}
 				case policy.TriggerTypeClustering:
 					if m.SubmitClusteringViewToScheduler(ctx, outView) {
@@ -509,15 +516,15 @@ func (m *CompactionTriggerManager) notify(ctx context.Context, eventType policy.
 			}
 		}
 	}
-	return enqueued
+	return enqueued, nil
 }
 
-func (m *CompactionTriggerManager) SubmitL0ViewToScheduler(ctx context.Context, cv view.CompactionView) (enqueued bool) {
+func (m *CompactionTriggerManager) SubmitL0ViewToScheduler(ctx context.Context, cv view.CompactionView) error {
 	log := mlog.With(mlog.String("view", cv.String()))
 	taskID, err := m.allocator.AllocID(ctx)
 	if err != nil {
 		log.Warn(ctx, "Failed to submit compaction view to scheduler because allocate id fail", mlog.Err(err))
-		return
+		return err
 	}
 
 	levelZeroSegs := lo.Map(cv.GetSegmentsView(), func(segView *view.SegmentView, _ int) int64 {
@@ -527,15 +534,15 @@ func (m *CompactionTriggerManager) SubmitL0ViewToScheduler(ctx context.Context, 
 	collection, err := m.handler.GetCollection(ctx, cv.GetGroupLabel().CollectionID)
 	if err != nil {
 		log.Warn(ctx, "Failed to submit compaction view to scheduler because get collection fail", mlog.Err(err))
-		return
+		return err
 	}
 	if collection == nil {
 		log.Warn(ctx, "collection not found when submitting l0 compaction view", mlog.Int64("collectionID", cv.GetGroupLabel().CollectionID))
-		return
+		return merr.WrapErrCollectionNotFound(cv.GetGroupLabel().CollectionID)
 	}
 	if collection.IsExternal() {
 		log.Info(ctx, "skip submitting l0 compaction for external collection", mlog.Int64("collectionID", collection.ID))
-		return
+		return merr.WrapErrParameterInvalidMsg("compaction is not supported for external collection")
 	}
 
 	totalRows := lo.SumBy(cv.GetSegmentsView(), func(segView *view.SegmentView) int64 {
@@ -543,22 +550,23 @@ func (m *CompactionTriggerManager) SubmitL0ViewToScheduler(ctx context.Context, 
 	})
 
 	task := &datapb.CompactionTask{
-		TriggerID:     cv.GetTriggerID(),
-		PlanID:        taskID,
-		Type:          datapb.CompactionType_Level0DeleteCompaction,
-		StartTime:     time.Now().Unix(),
-		TotalRows:     totalRows,
-		InputSegments: levelZeroSegs,
-		State:         datapb.CompactionTaskState_pipelining,
-		Channel:       cv.GetGroupLabel().Channel,
-		CollectionID:  cv.GetGroupLabel().CollectionID,
-		PartitionID:   cv.GetGroupLabel().PartitionID,
-		Pos:           cv.(*view.LevelZeroCompactionView).LatestDeletePos,
-		Schema:        collection.Schema,
+		TriggerID:         cv.GetTriggerID(),
+		PlanID:            taskID,
+		Type:              datapb.CompactionType_Level0DeleteCompaction,
+		StartTime:         time.Now().Unix(),
+		TotalRows:         totalRows,
+		InputSegments:     levelZeroSegs,
+		State:             datapb.CompactionTaskState_pipelining,
+		Channel:           cv.GetGroupLabel().Channel,
+		CollectionID:      cv.GetGroupLabel().CollectionID,
+		PartitionID:       cv.GetGroupLabel().PartitionID,
+		Pos:               cv.(*view.LevelZeroCompactionView).LatestDeletePos,
+		L0DispatchThrough: cv.(*view.LevelZeroCompactionView).DispatchThrough,
+		Schema:            collection.Schema,
 	}
 
 	if ctx.Err() != nil {
-		return
+		return ctx.Err()
 	}
 	err = enqueueCompaction(ctx, m.inspector, task)
 	if err != nil {
@@ -567,16 +575,15 @@ func (m *CompactionTriggerManager) SubmitL0ViewToScheduler(ctx context.Context, 
 			mlog.Int64("planID", task.GetPlanID()),
 			mlog.Int64s("segmentIDs", task.GetInputSegments()),
 			mlog.Err(err))
-		return
+		return err
 	}
-	enqueued = true
 	log.Info(ctx, "Finish to submit a LevelZeroCompaction plan",
 		mlog.Int64("triggerID", task.GetTriggerID()),
 		mlog.Int64("planID", task.GetPlanID()),
 		mlog.String("type", task.GetType().String()),
 		mlog.Int64s("L0 segments", levelZeroSegs),
 	)
-	return enqueued
+	return nil
 }
 
 func (m *CompactionTriggerManager) SubmitClusteringViewToScheduler(ctx context.Context, cv view.CompactionView) (enqueued bool) {
