@@ -251,6 +251,9 @@ func TestReplicaTopologyCatalogKeys(t *testing.T) {
 	}
 	scan := mockey.Mock(mockey.GetMethod(store, "LoadWithPrefix")).Return(nil, nil, context.DeadlineExceeded).Build()
 	defer scan.UnPatch()
+	// the catalog lists etcd one snapshot page at a time
+	page := mockey.Mock(mockey.GetMethod(store, "WalkPrefixPage")).Return(int64(0), false, context.DeadlineExceeded).Build()
+	defer page.UnPatch()
 	_, err = catalog.List(ctx)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.ErrorIs(t, catalog.MigrateLegacyPChannels(ctx), context.DeadlineExceeded)

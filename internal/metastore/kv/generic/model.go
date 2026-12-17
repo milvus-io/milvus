@@ -120,9 +120,37 @@ func applyCondition(b *txn.Builder, action metastore.UpdateAction, t *metastore.
 		// compare alone passes for a missing key
 		b.Require(predicates.KeyExist(key), predicates.UnchangedSince(key, int64(c.Revision)))
 		return nil
+	case c.Kind == metastore.CondEqual && action.Type != metastore.ActionAdd:
+		expected, err := expectedValue(t, key, c.Value)
+		if err != nil {
+			return err
+		}
+		// a missing key fails a value compare on etcd and TiKV
+		b.Require(predicates.ValueEqual(key, expected))
+		return nil
 	}
 	return merr.WrapErrServiceInternalMsg("catalog: condition %v is not accepted by action type %v on %s",
 		c.Kind, action.Type, t.Layout)
+}
+
+// expectedValue encodes v, the value of an Equals condition on the record
+// of t at key. v must be a value of t naming the same record.
+func expectedValue(t *metastore.ModelType, key string, v any) (string, error) {
+	if vt, ok := metastore.ModelTypeOf(v); !ok || vt != t {
+		return "", merr.WrapErrServiceInternalMsg("catalog: an Equals condition on %s takes a value of it, got %T", t.Layout, v)
+	}
+	coord, err := coordinateOf(t, v)
+	if err != nil {
+		return "", err
+	}
+	if vkey, err := t.RecordKey(coord); err != nil || vkey != key {
+		return "", merr.WrapErrServiceInternalMsg("catalog: an Equals condition on %s names another record %q", key, coord)
+	}
+	value, err := t.Marshal(v)
+	if err != nil {
+		return "", merr.Wrapf(err, "marshal %s %q", t.Layout, key)
+	}
+	return string(value), nil
 }
 
 // applySubtree records the delete of every record of s.Type under

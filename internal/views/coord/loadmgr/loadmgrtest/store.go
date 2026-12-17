@@ -15,6 +15,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/metastore/kv/generic"
 	catalogkv "github.com/milvus-io/milvus/internal/metastore/kv/queryview"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -38,7 +39,7 @@ func Dependencies(t testing.TB) loadmgr.LoadConfigStoreDependencies {
 	})
 	var ids atomic.Uint64
 	return loadmgr.LoadConfigStoreDependencies{
-		Catalog:         catalogkv.NewCollectionLoadInfoCatalog(storage),
+		Catalog:         catalogkv.NewCollectionLoadInfoCatalog(generic.NewCatalog(storage, "")),
 		AllocateVersion: func(context.Context) (uint64, error) { return ids.Add(1), nil },
 	}
 }

@@ -8,6 +8,8 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/metastore/kv/generic"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -16,12 +18,23 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-// ReplicaTopologyCatalog stores desired replica sets under wal-topology/ and their
-// revision fences under wal-topology-revision/.
-type ReplicaTopologyCatalog struct{ kv kv.MetaKv }
+// ReplicaTopologyCatalog stores desired replica sets
+// (metastore.WALTopologyType) and their revision fences
+// (metastore.WALTopologyRevisionType) through the generic catalog. Only the
+// offline migration of legacy PChannelMeta records reads and writes kv
+// directly.
+type ReplicaTopologyCatalog struct {
+	kv      kv.MetaKv
+	catalog metastore.GenericCatalog
+}
 
+// NewReplicaTopologyCatalog returns the topology catalog over meta, the raw
+// meta KV; the catalog is rooted at the KV's own root path.
 func NewReplicaTopologyCatalog(meta kv.MetaKv) *ReplicaTopologyCatalog {
-	return &ReplicaTopologyCatalog{kv: meta}
+	return &ReplicaTopologyCatalog{
+		kv:      meta,
+		catalog: generic.NewCatalog(meta, meta.GetPath("")),
+	}
 }
 
 // MigrateLegacyPChannels converts old assignments during an offline upgrade.
@@ -80,23 +93,10 @@ func (c *ReplicaTopologyCatalog) MigrateLegacyPChannels(ctx context.Context) err
 	return nil
 }
 
+// List returns every topology by pchannel; a record that does not decode,
+// lacks a positive revision or names another pchannel fails it.
 func (c *ReplicaTopologyCatalog) List(ctx context.Context) (map[string]*streamingpb.WALReplicaTopology, error) {
-	keys, values, err := c.kv.LoadWithPrefix(ctx, WALTopologyPrefix)
-	if err != nil {
-		return nil, err
-	}
-	result := make(map[string]*streamingpb.WALReplicaTopology, len(values))
-	for i, value := range values {
-		topology := &streamingpb.WALReplicaTopology{}
-		if err := proto.Unmarshal([]byte(value), topology); err != nil {
-			return nil, merr.Wrapf(err, "decode WAL replica topology at %s", keys[i])
-		}
-		if topology.Revision <= 0 || topology.Pchannel == "" || topology.Pchannel != path.Base(keys[i]) {
-			return nil, merr.WrapErrDataIntegrityMsg("invalid WAL replica topology at %s", keys[i])
-		}
-		result[topology.Pchannel] = topology
-	}
-	return result, nil
+	return metastore.ListWALTopologies(ctx, c.catalog)
 }
 
 func TopologyKey(channel string) string {
@@ -115,37 +115,13 @@ func TopologyRevisionValue(revision int64) string {
 // Save compares the desired state read by the planner. In particular a stale
 // coordinator cannot restore an old membership after a new leader has published.
 func (c *ReplicaTopologyCatalog) Save(ctx context.Context, previous, next *streamingpb.WALReplicaTopology) error {
-	key := TopologyKey(next.Pchannel)
-	guard := predicates.KeyNotExist(key)
-	if previous.GetRevision() > 0 {
-		value, err := proto.Marshal(previous)
-		if err != nil {
-			return err
-		}
-		guard = predicates.ValueEqual(key, string(value))
-	}
-	value, err := proto.Marshal(next)
-	if err != nil {
-		return err
-	}
-	return c.kv.MultiSaveAndRemove(ctx, map[string]string{key: string(value), TopologyRevisionKey(next.Pchannel): TopologyRevisionValue(next.Revision)}, nil, guard)
+	return c.catalog.UpdateAtomic(ctx, metastore.SaveWALTopology(previous, next)...)
 }
 
 // Get loads the current writer authorization immediately before executing a
 // handoff operation. A queued RPC cannot authorize a superseded successor.
 func (c *ReplicaTopologyCatalog) Get(ctx context.Context, name string) (*streamingpb.WALReplicaTopology, error) {
-	value, err := c.kv.Load(ctx, TopologyKey(name))
-	if err != nil {
-		return nil, err
-	}
-	t := &streamingpb.WALReplicaTopology{}
-	if err := proto.Unmarshal([]byte(value), t); err != nil {
-		return nil, err
-	}
-	if t.Pchannel != name || t.Revision <= 0 {
-		return nil, merr.WrapErrDataIntegrityMsg("invalid WAL replica topology for %s", name)
-	}
-	return t, nil
+	return metastore.GetWALTopology(ctx, c.catalog, name)
 }
 
 // LoadAssignedWriterTerm returns the desired writer term and a predicate for the

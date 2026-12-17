@@ -33,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	kvmocks "github.com/milvus-io/milvus/internal/kv/mocks"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore/kv/generic"
 	catalogkv "github.com/milvus-io/milvus/internal/metastore/kv/queryview"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -303,7 +304,7 @@ func TestJSONFlatQueryViewRestoresPersistedIndexReferences(t *testing.T) {
 			return visit([]byte("coord/load_info/1/7"), wire)
 		})
 	deps := loadmgr.LoadConfigStoreDependencies{
-		Catalog: catalogkv.NewCollectionLoadInfoCatalog(storage),
+		Catalog: catalogkv.NewCollectionLoadInfoCatalog(generic.NewCatalog(storage, "")),
 		Indexes: server.GetQueryViewCollectionIndexInfos,
 		AllocateVersion: func(context.Context) (uint64, error) {
 			t.Fatal("recovery must not allocate a new version")

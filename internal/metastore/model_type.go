@@ -18,6 +18,7 @@ package metastore
 
 import (
 	"fmt"
+	"path"
 	"reflect"
 	"slices"
 	"strings"
@@ -92,7 +93,7 @@ func (t *ModelType) Root() string {
 	if i < 0 {
 		return t.Layout
 	}
-	return strings.Join(t.segments[:i], "/")
+	return path.Join(t.segments[:i]...)
 }
 
 // The registry is written only by RegisterModelType, from package variable
@@ -107,10 +108,7 @@ func RegisterModelType(t ModelType) *ModelType {
 	if t.GoType == nil || t.Coordinate == nil || t.Marshal == nil || t.Unmarshal == nil {
 		panic(fmt.Sprintf("metastore: model type %q is incomplete", t.Layout))
 	}
-	segments, err := parseLayout(t.Layout)
-	if err != nil {
-		panic(err.Error())
-	}
+	segments := parseLayout(t.Layout)
 	t.segments = segments
 	t.depth = 0
 	for _, s := range segments {
@@ -132,20 +130,21 @@ func RegisterModelType(t ModelType) *ModelType {
 	return registered
 }
 
-// parseLayout splits a layout into its segments.
-func parseLayout(layout string) ([]string, error) {
+// parseLayout splits a layout into its segments and panics on a malformed
+// one, as RegisterModelType does on every registration error.
+func parseLayout(layout string) []string {
 	if layout == "" || strings.HasPrefix(layout, "/") || strings.HasSuffix(layout, "/") {
-		return nil, fmt.Errorf("metastore: model type layout %q is malformed", layout)
+		panic(fmt.Sprintf("metastore: model type layout %q is malformed", layout))
 	}
 	segments := strings.Split(layout, "/")
 	for i, s := range segments {
 		switch {
 		case s == LayoutComponent && i > 0:
 		case s == "" || s == "." || s == ".." || strings.ContainsAny(s, "{}"):
-			return nil, fmt.Errorf("metastore: model type layout %q has a malformed segment %q", layout, s)
+			panic(fmt.Sprintf("metastore: model type layout %q has a malformed segment %q", layout, s))
 		}
 	}
-	return segments, nil
+	return segments
 }
 
 // layoutsOverlap reports whether a key of one layout can equal a key of the
@@ -237,7 +236,7 @@ func (t *ModelType) render(parts []string) (string, error) {
 		out = append(out, parts[next])
 		next++
 	}
-	return strings.Join(out, "/"), nil
+	return path.Join(out...), nil
 }
 
 // KeyMatch classifies a key read under a type's directory.

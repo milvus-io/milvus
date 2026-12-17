@@ -93,6 +93,9 @@ const (
 	// CondUnchangedSince holds when the record exists and has not changed
 	// after Condition.Revision.
 	CondUnchangedSince
+	// CondEqual holds when the record exists and its stored bytes equal the
+	// encoding of Condition.Value.
+	CondEqual
 )
 
 // Condition guards one action of an Update: the Update applies only when the
@@ -103,11 +106,24 @@ const (
 // writing.
 //
 // NotExist is accepted by an ActionAdd of a model type value;
-// UnchangedSince by an ActionUpdate or ActionDelete of one. A Subtree and
-// the typed entries of types not migrated yet accept no condition.
+// UnchangedSince and Equals by an ActionUpdate or ActionDelete of one. A
+// Subtree and the typed entries of types not migrated yet accept no
+// condition.
 type Condition struct {
 	Kind     ConditionKind
 	Revision Revision
+	// Value is the expected record of an Equals condition.
+	Value any
+}
+
+// Equals returns a Condition that holds when the record exists and its
+// stored bytes equal the type's encoding of v, a value of the action's type
+// at the action's coordinate: a compare-and-swap against a record read
+// earlier, which, unlike UnchangedSince, needs no revision and works on
+// etcd and TiKV. It depends on the type's Marshal being deterministic for
+// v; a type whose value has a proto map field must not use it.
+func Equals(v any) Condition {
+	return Condition{Kind: CondEqual, Value: v}
 }
 
 // NotExist returns a Condition that holds when the record does not exist: a
