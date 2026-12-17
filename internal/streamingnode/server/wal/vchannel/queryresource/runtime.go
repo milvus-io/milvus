@@ -96,6 +96,15 @@ func (r *QueryRuntime) Initialize(ctx context.Context, view walview.VChannelWALV
 	view.ResourceEventBarrier = func(ctx context.Context) error {
 		return r.resourceEventBarrier(ctx, withLock, nil)
 	}
+	if enqueueSeals := view.EnqueueSegmentSeals; enqueueSeals != nil {
+		barrier := view.ResourceEventBarrier
+		view.SyncSegmentSeals = func(ctx context.Context, ids []int64) error {
+			if err := enqueueSeals(ctx, ids, func(e walview.VChannelResourceEvent) bool { return r.ObserveEvent(ctx, e) }); err != nil {
+				return err
+			}
+			return barrier(ctx)
+		}
+	}
 	r.mu.Lock()
 	r.prepareView = func(ctx context.Context, required int64) error {
 		if syncAssignments != nil {

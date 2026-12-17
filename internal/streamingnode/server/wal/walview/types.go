@@ -35,6 +35,10 @@ type VChannelWALView struct {
 	PrepareQueryView func() bool
 	// SyncShardAssignments enqueues catalog-confirmed first seals after local WAL catch-up.
 	SyncShardAssignments func(context.Context, int64, func(VChannelResourceEvent) bool) error
+	// EnqueueSegmentSeals looks up individual durable seals without extending assignment coverage.
+	EnqueueSegmentSeals func(context.Context, []int64, func(VChannelResourceEvent) bool) error
+	// SyncSegmentSeals is the runtime callback that enqueues those seals and drains their event barrier.
+	SyncSegmentSeals func(context.Context, []int64) error
 
 	PChannel     string
 	VChannel     string

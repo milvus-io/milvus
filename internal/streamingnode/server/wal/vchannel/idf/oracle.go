@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -232,6 +233,7 @@ type oracleRuntime struct {
 	writeSchema     *schemapb.CollectionSchema // WAL frontier; read schema remains immutable.
 	fieldIDs        []int64
 	barrier         func(context.Context) error
+	syncSeals       func(context.Context, []int64) error
 	ctx             context.Context
 	cancel          context.CancelFunc
 
@@ -272,6 +274,7 @@ func newOracleRuntime(
 		partitionIDs:    slices.Clone(walView.PartitionIDs),
 		fieldIDs:        loadFieldIDs(walView.RequiredFields),
 		barrier:         walView.ResourceEventBarrier,
+		syncSeals:       walView.SyncSegmentSeals,
 		ctx:             lifetime,
 		cancel:          cancel,
 		loadInfoVersion: walView.LoadInfoVersion,
@@ -553,11 +556,14 @@ func (r *oracleRuntime) materialize(call *materializationCall) (resultErr error)
 		}
 		return context.Canceled
 	}
-	for id, segment := range r.growingStore.segments {
-		_, sealedHere := sealed[id]
-		if segment.sealedAt == nil && (segment.flushed || sealedHere) {
-			return merr.WrapErrServiceNotReadyMsg("BM25 segment %d final commit is pending", id)
+	if err := r.resolveSegmentSealsLocked(call.ctx, sealed); err != nil {
+		if errors.Is(err, nodescheduler.ErrDelay) {
+			return errors.Mark(merr.WrapErrServiceNotReadyMsg("BM25 segment final commits are pending"), nodescheduler.ErrDelay)
 		}
+		return err
+	}
+	if r.closed || !r.currentVersion.EQ(call.target) {
+		return context.Canceled
 	}
 	growing, growingStats := r.growingStore.selectForDataVersion(call.target, sealed, nil)
 	for _, segmentStats := range growingStats {
@@ -799,11 +805,11 @@ func (r *oracleRuntime) commitDiff(ctx context.Context, diff *idfDiff) error {
 	if !diff.target.GT(r.currentVersion) {
 		return nil
 	}
-	for id, segment := range r.growingStore.segments {
-		_, sealed := diff.nextSealed[id]
-		if segment.sealedAt == nil && (segment.flushed || sealed) {
-			return nodescheduler.ErrDelay
-		}
+	if err := r.resolveSegmentSealsLocked(ctx, diff.nextSealed); err != nil {
+		return err
+	}
+	if r.closed {
+		return context.Canceled
 	}
 	nextGrowing, growingStats := r.growingStore.selectForDataVersion(diff.target, diff.nextSealed, r.currentGrowing)
 	for id := range r.currentGrowing {
@@ -827,6 +833,42 @@ func (r *oracleRuntime) commitDiff(ctx context.Context, diff *idfDiff) error {
 	}
 	r.currentVersion, r.currentSealed, r.currentGrowing = diff.target, diff.nextSealed, nextGrowing
 	r.growingStore.cleanup(r.currentVersion, r.currentGrowing)
+	return nil
+}
+
+// resolveSegmentSealsLocked preserves the growing-to-sealed handoff for both
+// version advancement and first materialization. It returns with mu held.
+func (r *oracleRuntime) resolveSegmentSealsLocked(ctx context.Context, sealed map[int64]*datapb.StreamingNodeBM25Resource) error {
+	var unresolved []int64
+	for id, segment := range r.growingStore.segments {
+		_, sealedHere := sealed[id]
+		if segment.sealedAt == nil && (segment.flushed || sealedHere) {
+			if r.syncSeals == nil {
+				return nodescheduler.ErrDelay
+			}
+			unresolved = append(unresolved, id)
+		}
+	}
+	if len(unresolved) == 0 {
+		return nil
+	}
+
+	// The drain applies seal events through ApplyLiveEvent, which needs mu.
+	r.mu.Unlock()
+	err := r.syncSeals(ctx, unresolved)
+	r.mu.Lock()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
+		return err
+	}
+	for id, segment := range r.growingStore.segments {
+		_, sealedHere := sealed[id]
+		if segment.sealedAt == nil && (segment.flushed || sealedHere) {
+			return nodescheduler.ErrDelay
+		}
+	}
 	return nil
 }
 

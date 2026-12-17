@@ -3,27 +3,34 @@ package vchannel
 import (
 	"context"
 	"io"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/bytedance/mockey"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/metastore"
 	sncatalog "github.com/milvus-io/milvus/internal/metastore/kv/streamingnode"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/idf"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/queryresource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/segment"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walsummary"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -31,7 +38,9 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // The first sealed version switches ownership of the rows. A new RO can
@@ -583,6 +592,308 @@ func TestReplicaAssignmentCatchupWaitsForLocalWAL(t *testing.T) {
 	require.ElementsMatch(t, []int64{1, 2}, ids)
 	require.EqualValues(t, 10, covered.Load())
 	require.NoError(t, q.syncAssignments(t.Context(), "v1", &covered, 8, nil))
+}
+
+type replicaSealTestCatalog struct {
+	metastore.StreamingNodeCataLog
+	channel     *streamingpb.VChannelMeta
+	assignments atomic.Value // []*streamingpb.SegmentAssignmentMeta
+	reads       atomic.Int64
+	scanError   func(read int64) error
+}
+
+func (c *replicaSealTestCatalog) ListVChannel(context.Context, string) ([]*streamingpb.VChannelMeta, error) {
+	return []*streamingpb.VChannelMeta{c.channel}, nil
+}
+
+func (c *replicaSealTestCatalog) ListSegmentAssignment(context.Context, string) ([]*streamingpb.SegmentAssignmentMeta, error) {
+	read := c.reads.Add(1)
+	if c.scanError != nil {
+		if err := c.scanError(read); err != nil {
+			return nil, err
+		}
+	}
+	return c.assignments.Load().([]*streamingpb.SegmentAssignmentMeta), nil
+}
+
+type replicaSealBM25Client struct {
+	datapb.DataCoordClient
+	sealed *datapb.StreamingNodeBM25Resource
+}
+
+func (c replicaSealBM25Client) GetStreamingNodeQueryViewResources(_ context.Context, req *datapb.GetStreamingNodeQueryViewResourcesRequest, _ ...grpc.CallOption) (*datapb.GetStreamingNodeQueryViewResourcesResponse, error) {
+	resp := &datapb.GetStreamingNodeQueryViewResourcesResponse{
+		Status: merr.Success(), CollectionId: req.GetCollectionId(), Vchannel: req.GetVchannel(), DataVersion: req.GetDataVersion(),
+	}
+	if req.GetDataVersion().GetStreamingVersion() >= 3 {
+		resp.Bm25Resources = []*datapb.StreamingNodeBM25Resource{c.sealed}
+	}
+	return resp, nil
+}
+
+type replicaSealLoadInfo struct{}
+
+func (replicaSealLoadInfo) QueryViewLoadInfo(context.Context, int64, uint64) (queryresource.QueryViewLoadInfo, error) {
+	return queryresource.QueryViewLoadInfo{
+		PartitionIDs: []int64{10}, RequiredFields: []*viewpb.LoadFieldConfig{{FieldId: 102}},
+	}, nil
+}
+
+type replicaSealIDF struct {
+	*idf.Runtime
+	bindings sync.Map
+	delayed  chan error
+}
+
+func (r *replicaSealIDF) NewRuntime() (queryresource.QueryRuntimeModule, error) { return r, nil }
+
+func (r *replicaSealIDF) BindView(meta *viewpb.QueryViewMeta) queryresource.QueryViewResource {
+	binding := r.Runtime.BindView(meta)
+	version := meta.GetVersion().GetDataVersion().GetStreamingVersion()
+	r.bindings.Store(version, binding)
+	if version != 2 {
+		return binding
+	}
+	return replicaSealReadyProbe{QueryViewResource: binding, delayed: r.delayed}
+}
+
+type replicaSealReadyProbe struct {
+	queryresource.QueryViewResource
+	delayed chan error
+}
+
+func (b replicaSealReadyProbe) Prepare(ctx context.Context, loadInfo queryresource.LoadInfoProvider) error {
+	err := b.QueryViewResource.Prepare(ctx, loadInfo)
+	if err != nil {
+		select {
+		case b.delayed <- err:
+		default:
+		}
+	}
+	return err
+}
+
+func replicaSealTestInsert(t *testing.T, id int64, tick uint64) message.ImmutableMessage {
+	t.Helper()
+	return message.NewInsertMessageBuilderV1().WithVChannel("v1").WithHeader(&message.InsertMessageHeader{
+		CollectionId: 1, Partitions: []*message.PartitionSegmentAssignment{
+			{PartitionId: 10, Rows: 1, SegmentAssignment: &message.SegmentAssignment{SegmentId: id}},
+		},
+	}).WithBody(&msgpb.InsertRequest{
+		CollectionID: 1, NumRows: 1, RowIDs: []int64{1}, Timestamps: []uint64{tick}, Version: msgpb.InsertDataVersion_ColumnBased,
+		FieldsData: []*schemapb.FieldData{
+			{FieldId: 102, Type: schemapb.DataType_SparseFloatVector, Field: &schemapb.FieldData_Vectors{
+				Vectors: &schemapb.VectorField{Data: &schemapb.VectorField_SparseFloatVector{
+					SparseFloatVector: &schemapb.SparseFloatArray{Contents: [][]byte{typeutil.CreateAndSortSparseFloatRow(map[uint32]float32{7: 2})}},
+				}},
+			}},
+		},
+	}).MustBuildMutable().WithTimeTick(tick).WithLastConfirmedUseMessageID().IntoImmutableMessage(walimplstest.NewTestMessageID(int64(tick)))
+}
+
+func replicaSealTestFlush(id int64, tick uint64) message.ImmutableMessage {
+	return message.NewFlushMessageBuilderV2().WithVChannel("v1").
+		WithHeader(&message.FlushMessageHeader{CollectionId: 1, PartitionId: 10, SegmentId: id}).
+		WithBody(&message.FlushMessageBody{}).MustBuildMutable().WithTimeTick(tick).
+		WithLastConfirmedUseMessageID().IntoImmutableMessage(walimplstest.NewTestMessageID(int64(tick)))
+}
+
+func TestReplicaReadySyncsMissingSealOnDemand(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		required    int64
+		writerRetry bool
+	}{
+		{name: "zero required version"},
+		{name: "already covered required version", required: 1},
+		{name: "writer retries catalog IO", writerRetry: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			paramtable.Init()
+			params := paramtable.Get()
+			lazy := &params.QueryViewCfg.IDFLazyLoadSealedStats
+			prev := lazy.GetValue()
+			require.NoError(t, params.Save(lazy.Key, "false"))
+			t.Cleanup(func() { require.NoError(t, params.Save(lazy.Key, prev)) })
+			ctx := t.Context()
+			const id int64 = 100
+			channel := restoreSchemaTestMeta()
+			schema := channel.CollectionInfo.Schemas[1].Schema
+			schema.Fields = []*schemapb.FieldSchema{
+				{FieldID: 101, Name: "text", DataType: schemapb.DataType_VarChar},
+				{FieldID: 102, Name: "sparse", DataType: schemapb.DataType_SparseFloatVector},
+			}
+			schema.Functions = []*schemapb.FunctionSchema{
+				{Type: schemapb.FunctionType_BM25, InputFieldIds: []int64{101}, OutputFieldIds: []int64{102}},
+			}
+			catalog := &replicaSealTestCatalog{channel: channel}
+			catalog.assignments.Store([]*streamingpb.SegmentAssignmentMeta(nil))
+			if tc.writerRetry {
+				catalog.scanError = func(read int64) error {
+					if read == 1 {
+						return merr.WrapErrIoFailedReason("failed to iterate segment assignments", "transient scan failure")
+					}
+					return nil
+				}
+			}
+			cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+			resource.InitForTest(t, resource.OptStreamingNodeCatalog(catalog), resource.OptChunkManager(cm))
+			stats := storage.NewBM25Stats()
+			stats.Append(map[uint32]float32{7: 6})
+			serialized, err := stats.Serialize()
+			require.NoError(t, err)
+			path := cm.RootPath() + "/sealed"
+			require.NoError(t, cm.Write(ctx, path, serialized))
+			provider := idf.NewProvider(replicaSealBM25Client{sealed: &datapb.StreamingNodeBM25Resource{
+				SegmentId: id, PartitionId: 10, StorageVersion: storage.StorageV2,
+				Bm25Binlogs: []*datapb.FieldBinlog{{FieldID: 102, Binlogs: []*datapb.Binlog{{LogPath: path}}}},
+			}}, idf.WithChunkManager(cm))
+			module, err := provider.NewRuntime()
+			require.NoError(t, err)
+			bm25 := &replicaSealIDF{Runtime: module.(*idf.Runtime), delayed: make(chan error, 1)}
+			scheduler := nodescheduler.New(1)
+			defer scheduler.Close()
+			buffer := replica.NewBuffer(30)
+			q := NewReplicaQueries(ctx, "p", buffer, 30)
+			defer q.Close()
+			if tc.writerRetry {
+				// The writer can snapshot the channel from memory, but has no
+				// assignment for the retained runtime's segment.
+				writer := newReplicaWriter(t, q, channel, 30, nil)
+				defer q.BindWriter(writer)()
+				q.SetWriter(true)
+			}
+			var captures atomic.Int32
+			mgr := queryresource.NewManager(queryresource.Config{
+				Dispatcher: q.dispatch, Scheduler: scheduler, RetryFailedPreparation: q.RetryFailedPreparation,
+				Builders: []queryresource.QueryRuntimeModuleBuilder{bm25}, LoadInfoProvider: replicaSealLoadInfo{},
+				CaptureView: func(ctx context.Context, meta *viewpb.QueryViewMeta, install func(walview.VChannelWALView)) error {
+					captures.Add(1)
+					return q.captureView(ctx, meta, captureMetadata, install)
+				},
+			})
+			q.active.Insert("v1", &queryChannel{resources: mgr, refs: make(map[qviews.QueryViewKey]*snview.AcquireResource)})
+			acquire := func(version int64) chan bool {
+				meta := &viewpb.QueryViewMeta{
+					CollectionId: 1, ReplicaId: 1, Vchannel: "v1", SchemaVersion: 1, RequiredStreamingVersion: tc.required,
+					Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{StreamingVersion: version}},
+				}
+				key := qviews.QueryViewKey{ShardID: qviews.NewShardIDFromQVMeta(meta), QueryViewVersion: qviews.FromProtoQueryViewVersion(meta.Version)}
+				ready := make(chan bool, 1)
+				q.Acquire(snview.AcquireResource{Key: key, Meta: meta, OnReady: func() { ready <- true }, OnUnrecoverable: func() { ready <- false }})
+				return ready
+			}
+			assertOneContribution := func(version int64, avg float64) {
+				t.Helper()
+				binding, ok := bm25.bindings.Load(version)
+				require.True(t, ok)
+				oracle := binding.(interface {
+					BuildIDFBatch(context.Context, []queryresource.IDFRequest) ([]queryresource.IDFResult, error)
+				})
+				tf := typeutil.CreateAndSortSparseFloatRow(map[uint32]float32{7: 1})
+				results, err := oracle.BuildIDFBatch(ctx, []queryresource.IDFRequest{{FieldID: 102, TFs: &schemapb.SparseFloatArray{Contents: [][]byte{tf}}}})
+				require.NoError(t, err)
+				require.Len(t, results, 1)
+				require.Equal(t, avg, results[0].Avgdl)
+				require.Equal(t, [][]byte{stats.BuildIDF(tf)}, results[0].Vectors, "exactly one matching BM25 row")
+			}
+			expectReplicaAdmission(t, acquire(1), true)
+			batch := []message.ImmutableMessage{replicaSealTestInsert(t, id, 35), replicaSealTestFlush(id, 40)}
+			buffer.Observe(batch, 40)
+			q.Observe(batch, 40)
+			sealedAssignments := []*streamingpb.SegmentAssignmentMeta{
+				{
+					Vchannel: "v1", CollectionId: 1, PartitionId: 10, SegmentId: id, CheckpointTimeTick: 40,
+					State: streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_TOMBSTONED, SealedAtDataVersion: &viewpb.DataVersion{StreamingVersion: 3},
+				},
+			}
+			if tc.writerRetry {
+				require.Zero(t, catalog.reads.Load(), "writer metadata captures should use memory")
+				catalog.assignments.Store(sealedAssignments)
+			}
+			ready := acquire(2)
+			select {
+			case err := <-bm25.delayed:
+				require.True(t, errors.Is(err, nodescheduler.ErrDelay), "%v", err)
+				if tc.writerRetry {
+					require.ErrorIs(t, err, merr.ErrIoFailed)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("view did not delay for the missing seal")
+			}
+			if !tc.writerRetry {
+				require.Empty(t, ready)
+				catalog.assignments.Store(sealedAssignments)
+			}
+			expectReplicaAdmission(t, ready, true)
+			if tc.writerRetry {
+				require.EqualValues(t, 2, catalog.reads.Load(), "exactly one failed scan and one retry")
+			}
+			assertOneContribution(2, 2)
+			expectReplicaAdmission(t, acquire(3), true)
+			assertOneContribution(3, 6)
+			require.EqualValues(t, 1, captures.Load(), "Ready must reuse the runtime")
+		})
+	}
+}
+
+func TestReplicaSyncSegmentSealsRespectsWALAndAssignmentCoverage(t *testing.T) {
+	ctx := t.Context()
+	catalog := &replicaSealTestCatalog{channel: restoreSchemaTestMeta()}
+	catalog.assignments.Store([]*streamingpb.SegmentAssignmentMeta(nil))
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(catalog))
+	q := NewReplicaQueries(ctx, "p", replica.NewBuffer(30), 30)
+	defer q.Close()
+	var view walview.VChannelWALView
+	require.NoError(t, q.captureView(ctx, &viewpb.QueryViewMeta{
+		CollectionId: 1, Vchannel: "v1", SchemaVersion: 1, RequiredStreamingVersion: 1,
+		Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{StreamingVersion: 1}},
+	}, captureMetadata, func(v walview.VChannelWALView) { view = v }))
+	future := &streamingpb.SegmentAssignmentMeta{
+		Vchannel: "v1", SegmentId: 100, CheckpointTimeTick: 40, SealedAtDataVersion: &viewpb.DataVersion{StreamingVersion: 3},
+	}
+	catalog.assignments.Store([]*streamingpb.SegmentAssignmentMeta{future})
+	var seals []walview.SegmentSealedEvent
+	enqueue := func(e walview.VChannelResourceEvent) bool {
+		seals = append(seals, *e.SegmentSealed)
+		return true
+	}
+	ids := []int64{100}
+	q.Observe([]message.ImmutableMessage{replicaSealTestInsert(t, 100, 35)}, 35)
+	require.NoError(t, view.EnqueueSegmentSeals(ctx, ids, enqueue))
+	require.Empty(t, seals, "seal cannot overtake the WAL flush")
+	q.Observe([]message.ImmutableMessage{replicaSealTestFlush(100, 40)}, 40)
+	require.NoError(t, view.EnqueueSegmentSeals(ctx, ids, enqueue))
+	require.Equal(t, []walview.SegmentSealedEvent{
+		{SegmentID: 100, VChannel: "v1", SealedAtDataVersion: qviews.DataVersion{StreamingVersion: 3}},
+	}, seals)
+
+	lower := &streamingpb.SegmentAssignmentMeta{
+		Vchannel: "v1", SegmentId: 101, CheckpointTimeTick: 35, SealedAtDataVersion: &viewpb.DataVersion{StreamingVersion: 2},
+	}
+	catalog.assignments.Store([]*streamingpb.SegmentAssignmentMeta{future, lower})
+	require.NoError(t, view.SyncShardAssignments(ctx, 2, enqueue))
+	require.Len(t, seals, 2)
+	require.EqualValues(t, 101, seals[1].SegmentID, "learning a future seal cannot hide a lower assignment")
+}
+
+func TestReplicaSealSyncPreservesNonIOErrors(t *testing.T) {
+	for _, err := range []error{
+		context.Canceled,
+		context.DeadlineExceeded,
+		merr.WrapErrIoFailedErr(context.DeadlineExceeded, "scan interrupted"),
+		merr.WrapErrDataIntegrityMsg("invalid segment assignment"),
+	} {
+		t.Run(err.Error(), func(t *testing.T) {
+			catalog := &replicaSealTestCatalog{scanError: func(int64) error { return err }}
+			resource.InitForTest(t, resource.OptStreamingNodeCatalog(catalog))
+			q := NewReplicaQueries(t.Context(), "p", replica.NewBuffer(30), 30)
+			defer q.Close()
+			got := q.syncSegmentSeals(t.Context(), "v1", []int64{100}, nil)
+			require.Equal(t, err, got)
+			require.False(t, errors.Is(got, nodescheduler.ErrDelay))
+		})
+	}
 }
 
 func TestDemotionCancelsAssignmentFence(t *testing.T) {
