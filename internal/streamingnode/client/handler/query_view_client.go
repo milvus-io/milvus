@@ -24,6 +24,7 @@ import (
 
 // QueryViewClient is the QueryView domain client under HandlerClient.
 type QueryViewClient interface {
+	ReadHitsOnView(context.Context, types.PChannelInfo, *viewpb.ReadHitsOnViewRequest) (*viewpb.ReadHitsOnViewResponse, error)
 	// GetQueryPlan generates a shard-level query plan from the StreamingNode owning the shard pchannel.
 	GetQueryPlan(ctx context.Context, shardID qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error)
 
@@ -223,4 +224,10 @@ func queryViewRPCNeedsWaitForReady(err error) bool {
 	}
 	viewErr := viewerror.AsViewError(err)
 	return viewErr.IsOnShutdown() || viewErr.IsNotPrimary() || grpcstatus.Code(err) == codes.Unavailable
+}
+
+func (qvc *queryViewClient) ReadHitsOnView(ctx context.Context, pchannel types.PChannelInfo, req *viewpb.ReadHitsOnViewRequest) (*viewpb.ReadHitsOnViewResponse, error) {
+	return executeViewQueryRPC(ctx, qvc, pchannel, viewpb.ViewQueryService_ReadHitsOnView_FullMethodName, func(ctx context.Context, client viewpb.ViewQueryServiceClient) (*viewpb.ReadHitsOnViewResponse, error) {
+		return client.ReadHitsOnView(ctx, req)
+	})
 }

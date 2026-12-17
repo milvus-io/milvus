@@ -193,6 +193,26 @@ func exportChunkedValues[T any, A valueAccessor[T]](col *arrow.Chunked, colName 
 // Import: Milvus -> DataFrame
 // =============================================================================
 
+// ExportPhysicalRows returns the physical locations in final rank order.
+func ExportPhysicalRows(df *DataFrame) (PhysicalRows, error) {
+	var rows PhysicalRows
+	for _, col := range []struct {
+		name string
+		dest *[]int64
+	}{{segmentColumn, &rows.Segments}, {offsetColumn, &rows.Offsets}} {
+		column := df.Column(col.name)
+		if column == nil {
+			return rows, merr.WrapErrServiceInternalMsg("ranked Search is missing column %s", col.name)
+		}
+		values, err := exportChunkedValues[int64, *array.Int64](column, col.name)
+		if err != nil {
+			return rows, err
+		}
+		*col.dest = values
+	}
+	return rows, nil
+}
+
 // FromSearchResultData creates a DataFrame from SearchResultData using
 // schema-resolved chain inputs. Each query's results become a separate chunk.
 // Ordinary fields are imported directly, while JSON paths are materialized as
@@ -203,6 +223,19 @@ func FromSearchResultData(
 	alloc memory.Allocator,
 	plan *DataFrameInputPlan,
 ) (*DataFrame, error) {
+	return FromSearchResultDataWithRows(resultData, alloc, plan, nil)
+}
+
+// PhysicalRows contains the per-hit row identity used by Search offset projection.
+// These private columns follow row gathers and are excluded from public fields.
+type PhysicalRows struct{ Segments, Offsets []int64 }
+
+const (
+	segmentColumn = "$search_hit_segment"
+	offsetColumn  = "$search_hit_offset"
+)
+
+func FromSearchResultDataWithRows(resultData *schemapb.SearchResultData, alloc memory.Allocator, plan *DataFrameInputPlan, rows *PhysicalRows) (*DataFrame, error) {
 	if alloc == nil {
 		return nil, merr.WrapErrServiceInternal("alloc is nil")
 	}
@@ -244,6 +277,25 @@ func FromSearchResultData(
 	if elementIndices := resultData.GetElementIndices(); elementIndices != nil && int64(len(elementIndices.GetData())) < totalRows {
 		return nil, merr.WrapErrServiceInternalMsg(
 			"element_indices length (%d) is less than totalRows (%d)", len(elementIndices.GetData()), totalRows)
+	}
+
+	if rows != nil {
+		if int64(len(rows.Segments)) != totalRows || len(rows.Offsets) != len(rows.Segments) {
+			return nil, merr.WrapErrServiceInternalMsg("physical row columns do not match Search hits")
+		}
+		for _, col := range []struct {
+			name   string
+			values []int64
+		}{{segmentColumn, rows.Segments}, {offsetColumn, rows.Offsets}} {
+			if err := builder.SetFieldType(col.name, schemapb.DataType_Int64); err != nil {
+				return nil, err
+			}
+			builder.SetFieldNullable(col.name, false)
+			chunks := importChunkedBatch(col.values, offsets, func(int) []bool { return nil }, array.NewInt64Builder, alloc)
+			if err := builder.AddColumnFromChunks(col.name, chunks); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	// Import ID column ($id)
@@ -766,7 +818,7 @@ func ToSearchResultDataWithOptions(df *DataFrame, opts *ExportOptions) (*schemap
 	// Export other fields
 	for _, name := range df.ColumnNames() {
 		if name == types.IDFieldName || name == types.ScoreFieldName ||
-			name == types.ElementIndicesFieldName || name == GroupScoreFieldName {
+			name == types.ElementIndicesFieldName || name == GroupScoreFieldName || name == segmentColumn || name == offsetColumn {
 			continue
 		}
 		if _, ok := skipSet[name]; ok {

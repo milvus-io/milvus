@@ -476,6 +476,10 @@ type dqlRetryServiceClient struct {
 	client viewpb.ViewQueryServiceClient
 }
 
+func (c *dqlRetryServiceClient) ReadHitsOnView(ctx context.Context, _ qviews.WorkNode, req *viewpb.ReadHitsOnViewRequest) (*viewpb.ReadHitsOnViewResponse, error) {
+	return c.client.ReadHitsOnView(ctx, req)
+}
+
 func (c *dqlRetryServiceClient) SearchOnView(ctx context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
 	resp, err := c.client.SearchOnView(ctx, req)
 	return resp, viewerror.ConvertViewError("SearchOnView", err)
@@ -1062,4 +1066,54 @@ func TestDQLQueryRetryCountsRequestOnce(t *testing.T) {
 	rate, err := rateCol.Rate(internalpb.RateType_DQLQuery.String(), ratelimitutil.DefaultWindow)
 	require.NoError(t, err)
 	require.InDelta(t, 1/float64(ratelimitutil.DefaultWindow/ratelimitutil.DefaultGranularity), rate, 1e-9)
+}
+
+func TestSearchPostExecuteViewRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		hybrid, iterator bool
+		fault            error
+		want             int32
+	}{
+		{"SearchExpired", false, false, viewerror.NewViewInvalidated("expired"), 2},
+		{"HybridExpired", true, false, viewerror.NewViewInvalidated("expired"), 2},
+		{"Missing", false, false, viewerror.NewViewNotFound("gone"), 2},
+		{"IteratorExpired", false, true, viewerror.NewViewInvalidated("expired"), 1},
+		{"Shutdown", false, false, viewerror.NewOnShutdownError("shutdown"), 1},
+		{"Unavailable", false, false, grpcstatus.Error(codes.Unavailable, "unavailable"), 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node, client := newDQLRetryProxy(t, "hot")
+			require.NoError(t, Params.Save(Params.ProxyCfg.EnableAutoLoad.Key, "false"))
+			var posts atomic.Int32
+			pre := mockey.Mock((*searchTask).PreExecute).To(func(st *searchTask, _ context.Context) error { st.CollectionID = 100; st.Nq = 1; return nil }).Build()
+			defer pre.UnPatch()
+			res := mockey.Mock((*searchTask).Result).Return(&milvuspb.SearchResults{Status: merr.Success(), Results: &schemapb.SearchResultData{NumQueries: 1}}).Build()
+			defer res.UnPatch()
+			post := mockey.Mock((*searchTask).PostExecute).To(func(st *searchTask, ctx context.Context) error {
+				if posts.Add(1) == 1 {
+					return queryclient.ToMilvusError(tc.fault)
+				}
+				return nil
+			}).Build()
+			defer post.UnPatch()
+			require.NoError(t, node.sched.Start())
+			var rsp *milvuspb.SearchResults
+			var err error
+			if tc.hybrid {
+				rsp, err = node.HybridSearch(node.ctx, &milvuspb.HybridSearchRequest{DbName: "db", CollectionName: "collection"})
+			} else {
+				req := &milvuspb.SearchRequest{DbName: "db", CollectionName: "collection", Nq: 1}
+				if tc.iterator {
+					req.SearchParams = []*commonpb.KeyValuePair{{Key: IteratorField, Value: "true"}}
+				}
+				rsp, err = node.Search(node.ctx, req)
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, posts.Load())
+			require.Equal(t, tc.want, client.server.plans.Load())
+			require.Equal(t, tc.want, client.server.searches.Load())
+			require.Equal(t, tc.want == 2, merr.Ok(rsp.GetStatus()))
+		})
+	}
 }

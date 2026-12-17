@@ -31,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/function/chain/types"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
@@ -244,4 +245,15 @@ func TestHybridDynamicInputPlan(t *testing.T) {
 			assert.Equal(t, []string{"title"}, plan.DynamicFields)
 		}
 	})
+}
+
+func TestSearchHitProjectionRetainsDynamicRerankInput(t *testing.T) {
+	task := newHybridDynamicSearchTask(t, []string{"title"}, hybridDynamicSortChain(`$meta["profile"]["rank"]`))
+	task.physicalHits = queryclient.NewSearchHitMaterialization(&offsetTestReader{})
+	op, err := newRequeryOperator(task, nil)
+	require.NoError(t, err)
+	out, err := op.run(t.Context(), trace.SpanFromContext(t.Context()), testSearchResultIDs(7), segcore.StorageCost{})
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"title", "profile"}, out[0].(*searchHitProjection).dynamic)
+	require.NotContains(t, task.userDynamicFields, "profile")
 }
