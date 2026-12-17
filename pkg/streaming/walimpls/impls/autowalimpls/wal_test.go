@@ -420,3 +420,41 @@ func TestRecoveryWritersHaveOneOwner(t *testing.T) {
 		require.Equal(t, map[message.WALName]int{p.name: 1, w.name: 1}, closed)
 	})
 }
+
+type inspectingLog struct {
+	*physicalLog
+	truncated message.MessageID
+}
+
+func (l *inspectingLog) TruncatedMessageID(_ context.Context, walName message.WALName) (message.MessageID, error) {
+	if walName != l.name {
+		return nil, nil
+	}
+	return l.truncated, nil
+}
+
+func TestAutoWALTruncatedMessageID(t *testing.T) {
+	p, w, _ := installBackends(t)
+	want := pulsar.NewPulsarID(pulsarclient.NewMessageID(1, 2, 0, 0))
+	insp := &inspectingLog{physicalLog: p, truncated: want}
+	auto := New(insp, func(_ context.Context, name message.WALName, _ types.AccessMode) (walimpls.WALImpls, error) {
+		if name == w.name {
+			return w, nil
+		}
+		return nil, context.DeadlineExceeded
+	})
+	defer auto.Close()
+
+	got, err := auto.TruncatedMessageID(context.Background(), p.name)
+	require.NoError(t, err)
+	require.True(t, want.EQ(got))
+
+	// Backends not implementing TruncationInspector return nil, nil.
+	got, err = auto.TruncatedMessageID(context.Background(), w.name)
+	require.NoError(t, err)
+	require.Nil(t, got)
+
+	// Open errors propagate.
+	_, err = auto.TruncatedMessageID(context.Background(), message.WALNameKafka)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+}

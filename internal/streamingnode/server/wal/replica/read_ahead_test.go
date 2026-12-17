@@ -538,3 +538,32 @@ func TestPromotionBoundsTailWhileROCaptureBlocked(t *testing.T) {
 	close(release)
 	require.NoError(t, <-windowDone)
 }
+
+func TestPromotionDoesNotDuplicateHeldSegments(t *testing.T) {
+	// Create a held segment (file == nil) inside (floor, checkpoint] while a cursor
+	// is pinned, then promote via SetCacheEnabled(false). The held segment must stay
+	// only in b.disk.segments (never also copied into c.pinned) so Window returns
+	// every message exactly once.
+	m11, m12 := spillMessage(11), spillMessage(12)
+	b := NewBuffer(10, WithL1MaxBytes(0), WithCheckpointID(walimplstest.NewTestMessageID(10)))
+	defer b.Close()
+
+	c, _, err := b.Pin(false)
+	require.NoError(t, err)
+	defer c.Close()
+
+	b.TruncateWithID(12, m12.MessageID())
+	b.Observe([]message.ImmutableMessage{m11, m12}, 12)
+	require.Len(t, b.disk.segments, 1)
+	require.Nil(t, b.disk.segments[0].file)
+
+	b.SetCacheEnabled(false)
+	require.Empty(t, c.pinned)
+	require.Len(t, b.disk.segments, 1)
+
+	got, err := c.Window(t.Context(), 12, "")
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+	require.EqualValues(t, 11, got[0].TimeTick())
+	require.EqualValues(t, 12, got[1].TimeTick())
+}
