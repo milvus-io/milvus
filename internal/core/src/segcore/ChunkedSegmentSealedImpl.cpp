@@ -20,6 +20,7 @@
 #include <folly/ScopeGuard.h>
 #include <folly/Try.h>
 #include <folly/coro/BlockingWait.h>
+#include <folly/coro/CurrentExecutor.h>
 #include <simdjson.h>
 #include <algorithm>
 #include <array>
@@ -7405,10 +7406,7 @@ ChunkedSegmentSealedImpl::LoadBatchJsonKeyIndexes(
     auto cursor = infos.begin();
     std::vector<folly::SemiFuture<folly::Unit>> load_index_futures;
     load_index_futures.reserve(workers);
-    auto futures_guard = folly::makeGuard(
-        [&load_index_futures]() { storage::DrainFutures(load_index_futures); });
-
-    auto run = [&] {
+    auto run = [&]() -> folly::coro::Task<void> {
         // Stop assigning new fields after a worker fails. Already issued work drains.
         auto stop = folly::makeGuard([&] {
             std::lock_guard lock(cursor_mutex);
@@ -7418,9 +7416,10 @@ ChunkedSegmentSealedImpl::LoadBatchJsonKeyIndexes(
             std::unique_lock lock(cursor_mutex);
             if (cursor == infos.end()) {
                 stop.dismiss();
-                return;
+                co_return;
             }
             const auto& [field_id, info] = *cursor++;
+            const bool more = cursor != infos.end();
             lock.unlock();
             AssertInfo(field_exists_in_schema(schema_snapshot, field_id),
                        "field {} not found in schema when loading json stats",
@@ -7434,10 +7433,20 @@ ChunkedSegmentSealedImpl::LoadBatchJsonKeyIndexes(
                     runtime.json_stats[field_id] = std::move(slot);
                 });
             }
+            if (!more) {
+                stop.dismiss();
+                co_return;
+            }
+            // Let the weighted executor select the next priority between fields.
+            co_await folly::coro::co_reschedule_on_current_executor;
         }
     };
+    auto futures_guard = folly::makeGuard(
+        [&load_index_futures]() { storage::DrainFutures(load_index_futures); });
+
     for (size_t i = 0; i < workers; ++i) {
-        load_index_futures.emplace_back(folly::via(pool.get(), run).semi());
+        load_index_futures.emplace_back(
+            folly::coro::co_withExecutor(pool.copy(), run()).start());
     }
     storage::WaitAllFutures(load_index_futures);
 }
