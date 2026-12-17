@@ -13,6 +13,7 @@ const (
 	messageLastConfirmedIDSameWithMessageID = "_lcs" // message last confirmed message id is the same with message id.
 	messageVChannel                         = "_vc"  // message virtual channel.
 	messageBroadcastHeader                  = "_bh"  // message broadcast header.
+	messageBodyFormat                       = "_bf"  // wire payload layout, independent of the message version.
 	messageHeader                           = "_h"   // specialized message header.
 	messageTxnContext                       = "_tx"  // transaction context.
 	messageCipherHeader                     = "_ch"  // message cipher header.

@@ -90,7 +90,6 @@ func TestWithClusterLevelBroadcastPanics(t *testing.T) {
 func TestPChannel(t *testing.T) {
 	t.Run("WithVChannel", func(t *testing.T) {
 		msg := &messageImpl{
-			payload: []byte("test"),
 			properties: propertiesImpl{
 				messageVChannel: "pchannel1_v0",
 			},
@@ -100,7 +99,6 @@ func TestPChannel(t *testing.T) {
 
 	t.Run("EmptyVChannel", func(t *testing.T) {
 		msg := &messageImpl{
-			payload:    []byte("test"),
 			properties: propertiesImpl{},
 		}
 		assert.Equal(t, "", msg.PChannel())
@@ -130,7 +128,6 @@ func TestPChannel(t *testing.T) {
 func TestIsPChannelLevel(t *testing.T) {
 	t.Run("NotPChannelLevel", func(t *testing.T) {
 		msg := &messageImpl{
-			payload:    []byte("test"),
 			properties: propertiesImpl{},
 		}
 		assert.False(t, msg.IsPChannelLevel())
@@ -138,7 +135,6 @@ func TestIsPChannelLevel(t *testing.T) {
 
 	t.Run("IsPChannelLevel", func(t *testing.T) {
 		msg := &messageImpl{
-			payload: []byte("test"),
 			properties: propertiesImpl{
 				messagePChannelLevel: "",
 			},
