@@ -204,6 +204,23 @@ ChunkWritePlan::WriteAsync(storage::PositionedFileWriter& writer) const {
         CopyPieces(piece, offset, scratch.get(), bytes);
         return scratch.get();
     };
+    // Stop further grants and submissions on either block's failure. The
+    // writer still waits for any submitted I/O to complete.
+    auto failure = uring && size_ > kBlockBytes
+                       ? folly::CancellationSource{}
+                       : folly::CancellationSource::invalid();
+    const auto write_token =
+        folly::cancellation_token_merge(token, failure.getToken());
+    auto write = [&](size_t offset,
+                     const void* data,
+                     size_t bytes) -> folly::coro::Task<void> {
+        try {
+            co_await writer.WriteAtAsync(offset, data, bytes, write_token);
+        } catch (...) {
+            failure.requestCancellation();
+            throw;
+        }
+    };
     for (size_t offset = 0; offset < size_;) {
         if (token.isCancellationRequested()) {
             ThrowInfo(ErrorCode::FollyCancel, "Chunk plan write cancelled");
@@ -215,15 +232,14 @@ ChunkWritePlan::WriteAsync(storage::PositionedFileWriter& writer) const {
             offset += bytes;
             continue;
         }
-        auto first = writer.WriteAtAsync(offset, data, bytes, token);
-        offset += bytes;
-        if (offset == size_) {
-            co_await std::move(first);
+        if (bytes == size_ - offset) {
+            co_await writer.WriteAtAsync(offset, data, bytes, token);
             break;
         }
+        auto first = write(offset, data, bytes);
+        offset += bytes;
         const auto tail = std::min(kBlockBytes, size_ - offset);
-        auto second = writer.WriteAtAsync(
-            offset, block_data(offset, tail, buffers[1]), tail, token);
+        auto second = write(offset, block_data(offset, tail, buffers[1]), tail);
         offset += tail;
         // Drain both before reusing either buffer. A real error wins over cancellation.
         auto [left, right] = co_await folly::coro::co_withCancellation(

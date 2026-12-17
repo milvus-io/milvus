@@ -32,11 +32,13 @@ namespace milvus::storage::io {
 class WriteRateLimiterTestAccessor {
  public:
     static void
-    Seed(WriteRateLimiter& limiter, size_t bytes) {
+    Seed(WriteRateLimiter& limiter,
+         size_t bytes,
+         std::chrono::milliseconds idle = {}) {
         std::lock_guard lock(limiter.mutex_);
         limiter.available_bytes_ = bytes;
         limiter.advance_bytes_ = 0;
-        limiter.last_refill_time_ = std::chrono::steady_clock::now();
+        limiter.last_refill_time_ = std::chrono::steady_clock::now() - idle;
     }
 };
 
@@ -128,6 +130,15 @@ TEST_F(WriteAdmissionTest, RateWaitLeavesExecutorFreeAndCancelsPromptly) {
     EXPECT_TRUE(waiting.isReady());
     EXPECT_THROW(std::move(waiting).get(), folly::OperationCancelled);
     EXPECT_EQ(limiter_.Acquire(4096, 4096), 0);
+}
+
+TEST_F(WriteAdmissionTest, DirectCreditAccumulatesAcrossShortAndLongIdle) {
+    limiter_.Configure(1000, 1 << 20, 1 << 20, 1, 1, 1);
+    for (auto idle : {std::chrono::milliseconds(4),
+                      std::chrono::milliseconds(std::chrono::hours(25 * 24))}) {
+        WriteRateLimiterTestAccessor::Seed(limiter_, 0, idle);
+        EXPECT_EQ(limiter_.Acquire(8192, 4096), 4096);
+    }
 }
 
 TEST_F(WriteAdmissionTest, RateTimerRefillsAndReturnsAlignedPartialGrant) {
