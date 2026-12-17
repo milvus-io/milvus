@@ -97,7 +97,18 @@ if [[ ! -d ${BUILD_OUTPUT_DIR} ]]; then
   mkdir ${BUILD_OUTPUT_DIR}
 fi
 
-source ${ROOT_DIR}/scripts/setenv.sh || exit 1
+source "${ROOT_DIR}/scripts/setenv.sh" --build || exit 1
+
+if [[ "${WITH_SSL:-}" == system ]]; then
+    # Check before installing dependencies, independently of any previous Conan build.
+    system_pkg_config=(env -u PKG_CONFIG_PATH -u PKG_CONFIG_LIBDIR -u PKG_CONFIG_SYSROOT_DIR pkg-config)
+    if ! openssl_version=$("${system_pkg_config[@]}" --modversion libssl) ||
+       [[ "$openssl_version" != 3.* ]] ||
+       ! "${system_pkg_config[@]}" --exists "libcrypto = $openssl_version" "openssl = $openssl_version"; then
+        echo "WITH_SSL=system requires pkg-config and matching OpenSSL 3 development files for libssl and libcrypto" >&2
+        exit 1
+    fi
+fi
 
 # Allow overriding the Conan binary via CONAN_CMD, e.g. for developers who
 # keep Conan 1.x as their default `conan` (for release-2.5/2.6) but need 2.x
@@ -200,6 +211,10 @@ if [[ "${USE_TSAN:-OFF}" == "ON" ]]; then
         CONAN_PROFILE_ARGS=(-pr:h default -pr:h "${BUILD_OUTPUT_DIR}/tsan.profile")
     fi
     cp "${CPP_SRC_DIR}/milvus_tsan.py" "$CONAN_HOME_DIR/extensions/hooks/hook_milvus_tsan.py"
+fi
+if [[ "${WITH_SSL:-}" == system ]]; then
+    "$CONAN" export "$CPP_SRC_DIR/conan/system-openssl" --version="$openssl_version" --user=milvus --channel="system-$openssl_version" || exit 1
+    CONAN_PROFILE_ARGS+=(-c:h "user.milvus:system_openssl_version=$openssl_version")
 fi
 if [[ "${MILVUS_FIPS_ENABLED:-OFF}" == "ON" ]]; then
     # Keep Kafka TLS and built-in SASL mechanisms; disable the Cyrus GSSAPI provider.
