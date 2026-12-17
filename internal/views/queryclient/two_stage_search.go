@@ -10,6 +10,7 @@ import (
 	"github.com/milvus-io/milvus/internal/featureusage"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
+	"github.com/milvus-io/milvus/internal/util/shallowcopy"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -21,9 +22,11 @@ import (
 // A new value is constructed for every shard attempt. Only successful ANN
 // responses enter reduction; filter counts never enter the search reducer.
 type twoStageSearch struct {
-	options   *viewpb.SearchExecutionOptions
-	filters   map[int64]*internalpb.SearchResults
-	completed bool
+	options            *viewpb.SearchExecutionOptions
+	filters            map[int64]*internalpb.SearchResults
+	completed          bool
+	isTopkReduce       bool
+	isRecallEvaluation bool
 }
 
 type searchOptimization struct {
@@ -134,13 +137,16 @@ func (s *shardViewQueryClient) optimizeSearch(ctx context.Context, plan *viewpb.
 			stage.options = &viewpb.SearchExecutionOptions{EnableExprCache: true}
 		}
 	}
+	// Tuning replaces the serialized plan and flags. The vector payload stays read-only.
 	optimized, err := optimizers.OptimizeSearchParams(ctx, &querypb.SearchRequest{
-		Req: proto.CloneOf(req), TotalChannelNum: max(1, channelNum),
+		Req: shallowcopy.Message(req), TotalChannelNum: max(1, channelNum),
 	}, s.queryHook, effective, stage.options != nil, func(int64) int64 { return info.GetVectorDim() }, info.GetIndexType())
 	if err != nil {
 		return nil, err
 	}
 	stage.completed = stage.options != nil
+	stage.isTopkReduce = optimized.Req.GetIsTopkReduce()
+	stage.isRecallEvaluation = optimized.Req.GetIsRecallEvaluation()
 	return optimized.Req, nil
 }
 
@@ -165,9 +171,15 @@ func (s *shardViewQueryClient) filterSearch(ctx context.Context, plan *viewpb.Qu
 		}
 	}
 	stage.filters = make(map[int64]*internalpb.SearchResults, len(nodes))
+	// A mirrored worker must not mutate payloads borrowed by the other
+	// branch or by a subsequent ANN round.
+	copyRequest := shallowcopy.Message[*internalpb.SearchRequest]
+	if ctx.Value(mirrorRaceKey{}) != nil {
+		copyRequest = proto.CloneOf[*internalpb.SearchRequest]
+	}
 	var mu sync.Mutex
 	err := s.fanOutToWorkNodes(ctx, nodes, plan, shardID, func(ctx context.Context, node qviews.WorkNode, plan *viewpb.QueryPlan, shardID qviews.ShardID) error {
-		workerReq := proto.CloneOf(req)
+		workerReq := copyRequest(req)
 		workerReq.MvccTimestamp = legacyMVCCForNode(plan.GetMvcc(), node)
 		response, err := s.queryServiceClient.SearchOnView(ctx, node, &viewpb.SearchOnViewRequest{
 			LegacyReq: workerReq,
@@ -249,6 +261,9 @@ func (s *twoStageSearch) mergeFeatures(node qviews.WorkNode, response *viewpb.Se
 	if result == nil {
 		return
 	}
+	// Older workers omit tuning flags on non-empty results.
+	result.IsTopkReduce = result.IsTopkReduce || s.isTopkReduce
+	result.IsRecallEvaluation = result.IsRecallEvaluation || s.isRecallEvaluation
 	if qn, ok := node.(qviews.QueryNode); ok {
 		if filter := s.filters[qn.ID]; filter != nil {
 			result.FeatureBits |= filter.GetFeatureBits()

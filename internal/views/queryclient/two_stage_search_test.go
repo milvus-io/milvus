@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/bytedance/mockey"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
@@ -71,12 +72,17 @@ func TestTwoStageSearchStatistics(t *testing.T) {
 			id := qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}
 			planResponse := twoStageResponse(id)
 			plan := planResponse.Primary.GetPlan()
+			vectors := []byte("read-only vectors")
+			plan.GetLegacySearchRequest().PlaceholderGroup = vectors
 			original := proto.Clone(plan.GetLegacySearchRequest())
 			service := &fakeViewQueryServiceClient{}
 			calls := 0
 			patch := mockey.Mock((*fakeViewQueryServiceClient).SearchOnView).To(func(_ *fakeViewQueryServiceClient, _ context.Context, node qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
 				calls++
 				require.IsType(t, qviews.QueryNode{}, node)
+				assert.Same(t, &vectors[0], &req.LegacyReq.PlaceholderGroup[0])
+				assert.EqualValues(t, 90, req.LegacyReq.MvccTimestamp)
+				assert.Zero(t, plan.GetLegacySearchRequest().MvccTimestamp)
 				require.True(t, proto.Equal(plan.Mvcc, req.Mvcc))
 				require.True(t, proto.Equal(plan.Version, req.Version))
 				require.True(t, proto.Equal(plan.WorkNodes[0].SegmentSelection, req.SegmentSelection))
@@ -89,6 +95,7 @@ func TestTwoStageSearchStatistics(t *testing.T) {
 			optimized := false
 			tune := mockey.Mock(optimizers.OptimizeSearchParams).To(func(_ context.Context, req *querypb.SearchRequest, _ optimizers.QueryHook, segments int, second bool, dim func(int64) int64, index string) (*querypb.SearchRequest, error) {
 				optimized = true
+				assert.Same(t, &vectors[0], &req.Req.PlaceholderGroup[0])
 				require.Equal(t, 2, segments)
 				require.Equal(t, tc.completed, second)
 				require.EqualValues(t, 3, req.TotalChannelNum)
@@ -245,7 +252,11 @@ func TestTwoStageSearchMergesFilterCostsOnlyIntoItsWorker(t *testing.T) {
 	require.EqualValues(t, 14, response.LegacyResults.ScannedTotalBytes)
 	require.EqualValues(t, 4, response.LegacyResults.CostAggregation.ServiceTime)
 	other := &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{}}
+	other.LegacyResults.IsTopkReduce = true
+	other.LegacyResults.IsRecallEvaluation = true
 	stage.mergeFeatures(qviews.NewQueryNode(12), other)
+	require.True(t, other.LegacyResults.IsTopkReduce)
+	require.True(t, other.LegacyResults.IsRecallEvaluation)
 	require.Zero(t, other.LegacyResults.ScannedTotalBytes)
 	stage.mergeFeatures(qviews.NewQueryNode(11), &viewpb.SearchOnViewResponse{})
 }
@@ -520,12 +531,18 @@ func TestLegacyTwoStageSearchChannelCountWithRetry(t *testing.T) {
 
 type tuningHook struct {
 	optimizers.QueryHook
-	params map[string]any
-	rows   [][]int64
+	params   map[string]any
+	rows     [][]int64
+	calls    int
+	reduceTo int64
 }
 
 func (h *tuningHook) Run(params map[string]any) error {
+	h.calls++
 	h.params = params
+	if h.reduceTo > 0 {
+		params[common.TopKKey] = h.reduceTo
+	}
 	params[common.SearchParamKey] = `{"ef":42}`
 	return nil
 }
@@ -547,6 +564,95 @@ func saveTuningSetting(t *testing.T, key, value string) {
 	old := cfg.GetWithDefault(key, "")
 	require.NoError(t, cfg.Save(key, value))
 	t.Cleanup(func() { require.NoError(t, cfg.Save(key, old)) })
+}
+
+func TestLegacyUnfilteredANNTopKReduction(t *testing.T) {
+	enableTwoStageSearch(t)
+	setupTestReplicaRouting(t)
+	cfg := &paramtable.Get().AutoIndexConfig
+	saveTuningSetting(t, cfg.Enable.Key, "true")
+	oldOptimize := cfg.EnableOptimize.SwapTempValue("true")
+	defer cfg.EnableOptimize.SwapTempValue(oldOptimize)
+	const globalTopK, localTopK = 10000, 2000
+	for _, streaming := range []bool{false, true} {
+		t.Run(map[bool]string{false: "batch", true: "stream"}[streaming], func(t *testing.T) {
+			plan := &planpb.PlanNode{Node: &planpb.PlanNode_VectorAnns{VectorAnns: &planpb.VectorANNS{
+				FieldId: 101, QueryInfo: &planpb.QueryInfo{Topk: globalTopK, GroupByFieldId: -1, SearchParams: "{}"},
+			}}}
+			serialized, err := proto.Marshal(plan)
+			require.NoError(t, err)
+			req := &internalpb.SearchRequest{
+				CollectionID: 100, FieldId: 101, Nq: 1, MetricType: "IP", Topk: globalTopK,
+				SearchType: internalpb.SearchType_PURE_ANN_SEARCH_NO_FILTER, SerializedExprPlan: serialized,
+				IsTopkReduce: true, IsRecallEvaluation: true,
+			}
+			before := proto.CloneOf(req)
+			hook := &tuningHook{reduceTo: localTopK}
+			attempts, filters, anns := 0, 0, 0
+			planner := &legacyPlanClient{getQueryPlan: func(_ context.Context, id qviews.ShardID, input *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+				attempts++
+				response := twoStageResponse(id)
+				response.Primary.Plan.WorkNodes = response.Primary.Plan.WorkNodes[:1]
+				response.Primary.Plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: proto.CloneOf(input.GetLegacySearchRequest())}
+				return response, nil
+			}}
+			// One worker per shard attempt. Simulate an old worker that omits both
+			// flags and force a replan to check the hook runs once on each attempt.
+			search := func(r *viewpb.SearchOnViewRequest) (*internalpb.SearchResults, error) {
+				if r.GetExecutionOptions().GetFilterOnly() {
+					filters++
+					return &internalpb.SearchResults{Status: merr.Success()}, nil
+				}
+				anns++
+				assert.Equal(t, attempts, hook.calls)
+				assert.Equal(t, false, hook.params[common.WithFilterKey])
+				assert.Equal(t, true, hook.params[common.WithOptimizeKey])
+				assert.EqualValues(t, globalTopK, r.LegacyReq.Topk)
+				assert.True(t, r.LegacyReq.IsTopkReduce)
+				assert.True(t, r.LegacyReq.IsRecallEvaluation)
+				var tuned planpb.PlanNode
+				assert.NoError(t, proto.Unmarshal(r.LegacyReq.SerializedExprPlan, &tuned))
+				assert.Nil(t, tuned.GetVectorAnns().GetPredicates())
+				assert.EqualValues(t, localTopK, tuned.GetVectorAnns().GetQueryInfo().GetTopk())
+				if anns == 1 {
+					return nil, viewerror.NewViewNotFound("retry on new view")
+				}
+				return newTestSearchChunk(globalTopK, []int64{1}, []float32{0.9}), nil
+			}
+			service := &legacyServiceClient{
+				searchOnView: func(_ context.Context, _ qviews.WorkNode, r *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+					result, err := search(r)
+					return &viewpb.SearchOnViewResponse{LegacyResults: result}, err
+				},
+				searchOnViewStream: func(_ context.Context, _ qviews.WorkNode, r *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {
+					result, err := search(r)
+					return &fakeSearchStream{recv: []fakeSearchStreamRecv{{chunk: result, err: err}}}, nil
+				},
+			}
+			client := newLegacyClient(ViewQueryClientConfig{MaxRetries: 3, QueryHook: hook}, planner, service, &legacyResolver{vchannels: []string{"p_1v0"}})
+			defer client.shardClient.replicas.Close()
+			result, err := client.Search(t.Context(), &LegacySearchRequest{Req: req, AllowStreaming: streaming, ReduceStreamChunkBytes: 1024})
+			require.NoError(t, err)
+			var returned *internalpb.SearchResults
+			if streaming {
+				require.NotNil(t, result.Stream)
+				defer result.Stream.Close()
+				returned, err = result.Stream.Recv()
+				require.NoError(t, err)
+			} else {
+				require.Len(t, result.Results, 1)
+				returned = result.Results[0]
+			}
+			require.Zero(t, filters)
+			require.Equal(t, 2, attempts)
+			require.Equal(t, attempts, hook.calls)
+			require.Equal(t, attempts, anns)
+			require.True(t, proto.Equal(before, req))
+			require.Equal(t, []int64{1}, returned.GetResultData().GetIds().GetIntId().GetData())
+			require.True(t, returned.GetIsTopkReduce())
+			require.True(t, returned.GetIsRecallEvaluation())
+		})
+	}
 }
 
 func TestANNAdmissionAndTuning(t *testing.T) {
@@ -578,6 +684,7 @@ func TestANNAdmissionAndTuning(t *testing.T) {
 			}
 			req := response.Primary.Plan.GetLegacySearchRequest()
 			req.SerializedExprPlan = annPlan(t, 101, &planpb.QueryInfo{Topk: 5, GroupByFieldId: -1, SearchParams: "{}"})
+			req.PlaceholderGroup = []byte("read-only vectors")
 			req.IsTopkReduce = true
 			calls := 0
 			service := &adaptiveTestService{search: func(_ context.Context, _ qviews.WorkNode, r *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
@@ -600,6 +707,7 @@ func TestANNAdmissionAndTuning(t *testing.T) {
 				require.Equal(t, []int64{2, 6}, hook.rows[len(hook.rows)-1])
 			}
 			tuned := response.Primary.Plan.GetLegacySearchRequest()
+			require.Same(t, &req.PlaceholderGroup[0], &tuned.PlaceholderGroup[0])
 			require.False(t, tuned.IsTopkReduce)
 			require.True(t, req.IsTopkReduce)
 			var plan planpb.PlanNode
@@ -730,6 +838,8 @@ func TestHybridSearchTuningAcrossDispatchPaths(t *testing.T) {
 					chunk, err := stream.Recv()
 					require.NoError(t, err)
 					require.Equal(t, i == 1, chunk.FeatureBits&bit != 0)
+					require.Equal(t, i == 0, chunk.GetIsRecallEvaluation())
+					require.False(t, chunk.GetIsTopkReduce())
 					require.Equal(t, i == 1, chunk.FeatureBits&1 != 0)
 					require.EqualValues(t, 3+7*i, chunk.ScannedRemoteBytes)
 					require.Equal(t, []int64{101 + int64(i), 111 + int64(i)}, chunk.ResultData.Ids.GetIntId().Data)
@@ -743,6 +853,8 @@ func TestHybridSearchTuningAcrossDispatchPaths(t *testing.T) {
 				require.Len(t, collector.results, 1)
 				result := collector.results[0]
 				require.NotZero(t, result.FeatureBits&bit)
+				require.True(t, result.GetIsRecallEvaluation())
+				require.False(t, result.GetIsTopkReduce())
 				require.EqualValues(t, 13, result.ScannedRemoteBytes)
 				require.EqualValues(t, 14, result.SearchReadUsage.DataBytes)
 				require.Len(t, result.SubResults, 2)

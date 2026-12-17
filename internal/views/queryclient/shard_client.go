@@ -58,7 +58,7 @@ type workerReduceStream[T any] struct {
 	reduce.ReduceStream[T]
 	node         qviews.WorkNode
 	shardID      qviews.ShardID
-	onFirstChunk func(T) error // Adds attempt-local Search filter metadata exactly once.
+	onFirstChunk func(T) error // Adds attempt-local Search metadata exactly once.
 }
 
 func (s *workerReduceStream[T]) Recv() (T, error) {
@@ -401,8 +401,8 @@ func (s *shardViewQueryClient) SearchStreams(
 					child := &workerReduceStream[*internalpb.SearchResults]{
 						ReduceStream: stream, node: node, shardID: shardID,
 					}
-					if subStage.filters != nil {
-						// Include filter costs and feature bits once per worker, not once per Chunk.
+					if subStage.filters != nil || subStage.isTopkReduce || subStage.isRecallEvaluation {
+						// Include tuning flags even when no filter round ran.
 						child.onFirstChunk = func(chunk *internalpb.SearchResults) error {
 							subStage.mergeFeatures(node, &viewpb.SearchOnViewResponse{LegacyResults: chunk})
 							if plannedRequest.GetCollectSearchReadUsage() {
@@ -1092,6 +1092,7 @@ func (s *shardViewQueryClient) executeBranch(ctx context.Context, source *types.
 	return branchResult{responses: attempt.responses, err: err, plan: retainShardPlan(response, shardID, workNodes, source)}
 }
 
+type mirrorRaceKey struct{}
 type mirrorDeadlineKey struct{}
 
 func (s *shardViewQueryClient) executeDualPlan(ctx context.Context, source *types.PChannelInfoAssigned, response *viewpb.GetQueryPlanResponse, deadNodes map[int64]struct{}, params *shardExecParams) (winner branchResult) {
@@ -1108,6 +1109,8 @@ func (s *shardViewQueryClient) executeDualPlan(ctx context.Context, source *type
 		return s.executeBranch(executionCtx, source, response.GetPrimary(), attempt, params.cancelStreams)
 	}
 	timeout := time.Duration(mirror.GetWarmupTimeoutMs()) * time.Millisecond
+	// Both plans can borrow the same payload bytes after restoration.
+	executionCtx = context.WithValue(executionCtx, mirrorRaceKey{}, true)
 	aCtx, cancelA := context.WithCancel(executionCtx)
 	defer cancelA()
 	bCtx, cancelB := context.WithCancel(context.WithoutCancel(executionCtx))
