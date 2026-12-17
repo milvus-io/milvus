@@ -25,6 +25,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -213,7 +214,7 @@ func TestMaterializedViewBackfillRecovery(t *testing.T) {
 	restored := jobs[22]
 	require.NotNil(t, restored)
 	defer restored.releaseRefs()
-	manager, err := dataview.RecoverManager(ctx, s.catalog.(dataview.Catalog), func(context.Context, int64) (bool, error) { return true, nil }, s.meta.LoadableProjection, []int64{11, 22}, nil, dataview.WithRecoveryRefs(jobs.restoreRefs))
+	manager, err := dataview.RecoverManager(ctx, s.catalog, func(context.Context, int64) (bool, error) { return true, nil }, s.meta.LoadableProjection, []int64{11, 22}, nil, dataview.WithRecoveryRefs(jobs.restoreRefs))
 	require.NoError(t, err)
 	s.dataViewManager, s.meta.DataViewManager = manager, manager
 	s.materializedViewJobs.Insert(22, restored)
@@ -288,7 +289,7 @@ func TestMaterializedViewBackfillCancelInterruptedStage(t *testing.T) {
 	// A chunked stage can persist a binlog key before the SegmentInfo and
 	// completion record. After restart there is no in-memory worker result.
 	kv := s.catalog.(*catalogkv.Catalog).MetaKv
-	key := fmt.Sprintf("%s/22/222/%d/100", catalogkv.SegmentBinlogPathPrefix, x.unit.SegmentId)
+	key := fmt.Sprintf("%s/22/222/%d/100", metastore.InsertBinlogType.Root, x.unit.SegmentId)
 	data, err := proto.Marshal(backfillOutput(x, 2).Segments[0].InsertLogs[0])
 	require.NoError(t, err)
 	require.NoError(t, kv.Save(ctx, key, string(data)))
@@ -687,11 +688,11 @@ func TestMaterializedViewBackfillUncertainWrites(t *testing.T) {
 		require.False(t, x.unit.Completed)
 		require.NotNil(t, x.pendingOutput)
 		require.Nil(t, s.meta.GetSegment(ctx, x.unit.SegmentId))
-		segments, err := s.catalog.ListSegments(ctx, 22)
+		segments, err := metastore.ListSegments(ctx, s.catalog, 22, "")
 		require.NoError(t, err)
 		require.Len(t, segments, 1)
 		require.NoError(t, s.CancelMaterializedViewBackfill(ctx, 22))
-		segments, err = s.catalog.ListSegments(ctx, 22)
+		segments, err = metastore.ListSegments(ctx, s.catalog, 22, "")
 		require.NoError(t, err)
 		require.Empty(t, segments)
 	})
@@ -703,11 +704,11 @@ func TestMaterializedViewBackfillUncertainWrites(t *testing.T) {
 		x.state.Store(int32(taskcommon.Finished))
 		var update func(*catalogkv.Catalog, context.Context, ...metastore.UpdateAction) error
 		commits := 0
-		lost := mockey.Mock((*catalogkv.Catalog).Update).Origin(&update).To(func(c *catalogkv.Catalog, ctx context.Context, actions ...metastore.UpdateAction) error {
+		lost := mockey.Mock((*catalogkv.Catalog).UpdateAtomic).Origin(&update).To(func(c *catalogkv.Catalog, ctx context.Context, actions ...metastore.UpdateAction) error {
 			if err := update(c, ctx, actions...); err != nil {
 				return err
 			}
-			if _, ok := actions[0].Entry.(metastore.DataViewEntry); ok {
+			if _, ok := actions[0].Entry.(*viewpb.DataViewOfCollection); ok {
 				commits++
 				if commits == 1 {
 					return context.DeadlineExceeded

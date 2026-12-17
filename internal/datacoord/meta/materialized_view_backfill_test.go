@@ -6,6 +6,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -85,7 +86,7 @@ func TestMaterializedViewSortRetirementProof(t *testing.T) {
 			require.Equal(t, commonpb.SegmentState_Dropped, retired.GetState())
 			require.True(t, retired.GetRetainedL0OnCompaction())
 			require.EqualValues(t, 70, m.GetSegment(ctx, 2).GetTransformStartAfterTimetick())
-			segments, err := m.Catalog.ListSegments(ctx, 100)
+			segments, err := metastore.ListSegments(ctx, m.Catalog, 100, "")
 			require.NoError(t, err)
 			var persisted bool
 			for _, seg := range segments {

@@ -19,10 +19,11 @@ var (
 			return []string{strconv.FormatInt(v.(*datapb.MaterializedViewBackfillJob).TargetId, 10)}
 		},
 		Marshal: func(v any) ([]byte, error) { return proto.Marshal(v.(*datapb.MaterializedViewBackfillJob)) },
-		Unmarshal: func(b []byte) (any, error) {
+		Unmarshal: func(_ []string, b []byte) (any, error) {
 			job := &datapb.MaterializedViewBackfillJob{}
 			return job, proto.Unmarshal(b, job)
 		},
+		CheckCoordinate: true,
 	})
 	MaterializedViewBackfillUnitType = RegisterModelType(ModelType{
 		Root:  "datacoord-meta/materialized-view-backfill-unit",
@@ -32,10 +33,11 @@ var (
 			return []string{strconv.FormatInt(unit.TargetId, 10), strconv.FormatInt(unit.BaseId, 10)}
 		},
 		Marshal: func(v any) ([]byte, error) { return proto.Marshal(v.(*datapb.MaterializedViewBackfillUnit)) },
-		Unmarshal: func(b []byte) (any, error) {
+		Unmarshal: func(_ []string, b []byte) (any, error) {
 			unit := &datapb.MaterializedViewBackfillUnit{}
 			return unit, proto.Unmarshal(b, unit)
 		},
+		CheckCoordinate: true,
 	})
 	MaterializedViewBackfillInputType = RegisterModelType(ModelType{
 		Root:  "datacoord-meta/materialized-view-backfill-input",
@@ -45,10 +47,11 @@ var (
 			return []string{strconv.FormatInt(input.TargetId, 10), strconv.FormatInt(input.Base.GetSegmentID(), 10)}
 		},
 		Marshal: func(v any) ([]byte, error) { return proto.Marshal(v.(*datapb.MaterializedViewBackfillInput)) },
-		Unmarshal: func(b []byte) (any, error) {
+		Unmarshal: func(_ []string, b []byte) (any, error) {
 			input := &datapb.MaterializedViewBackfillInput{}
 			return input, proto.Unmarshal(b, input)
 		},
+		CheckCoordinate: true,
 	})
 )
 

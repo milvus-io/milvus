@@ -18,7 +18,8 @@ func (m *Meta) StageMaterializedViewSegment(ctx context.Context, seg *datapb.Seg
 	if err := m.installReportedStats(seg, stats); err != nil {
 		return err
 	}
-	if err := m.Catalog.Update(ctx, metastore.AddSegment(seg), metastore.UpdateAction{Type: metastore.ActionUpdate, Entry: unit}); err != nil {
+	actions := append(metastore.AddSegment(seg), metastore.UpdateAction{Type: metastore.ActionUpdate, Entry: unit})
+	if err := m.Catalog.Update(ctx, actions...); err != nil {
 		return err
 	}
 	m.Segments.SetSegment(seg.ID, NewSegmentInfo(seg))
@@ -81,7 +82,7 @@ func (m *Meta) PublishMaterializedView(ctx context.Context, target int64, ids []
 	// subsequent flush must never reuse the version for another membership.
 	marker := &datapb.MaterializedViewBackfillJob{TargetId: target, State: datapb.MaterializedViewBackfillJob_Published}
 	if err := retry.Do(ctx, func() error {
-		return m.Catalog.Update(ctx, metastore.SaveDataView(next), metastore.UpdateAction{Type: metastore.ActionUpdate, Entry: marker})
+		return m.Catalog.UpdateAtomic(ctx, metastore.SaveDataView(next), metastore.UpdateAction{Type: metastore.ActionUpdate, Entry: marker})
 	}, retry.AttemptAlways(), retry.MaxSleepTime(10*time.Second), retry.RetryErr(func(error) bool { return true })); err != nil {
 		return err
 	}

@@ -12,6 +12,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/dataview"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
@@ -35,7 +36,7 @@ func TestL0RetentionProtectsCompactedLogsThroughBothSweeps(t *testing.T) {
 		ch   = "p_1v0"
 		idle = "p_1v1"
 	)
-	views := dataview.NewManager(m.Catalog.(dataview.Catalog), nil)
+	views := dataview.NewManager(m.Catalog, nil)
 	m.DataViewManager = views
 	_, err = views.OnCreateCollection(ctx, dataview.CreateCollectionDataViewEvent{
 		CollectionID: 1, VChannels: []string{ch, idle}, TransformStarts: map[string]uint64{ch: 10, idle: 60},
@@ -48,7 +49,7 @@ func TestL0RetentionProtectsCompactedLogsThroughBothSweeps(t *testing.T) {
 	})
 	require.NoError(t, err)
 	defer abort()
-	require.NoError(t, m.Catalog.(dataview.Catalog).SaveDataView(ctx, view))
+	require.NoError(t, m.Catalog.Update(ctx, metastore.SaveDataView(view)))
 	commit()
 	parent, err := views.Latest(ctx, 1)
 	require.NoError(t, err)
@@ -134,7 +135,7 @@ func TestL0RetentionUnknownBoundsAndDrop(t *testing.T) {
 		DmlPosition: &msgpb.MsgPosition{Timestamp: 10},
 	})
 	require.False(t, gc.l0Retention(ctx, 1).covers(segment))
-	views := dataview.NewManager(m.Catalog.(dataview.Catalog), nil)
+	views := dataview.NewManager(m.Catalog, nil)
 	m.DataViewManager = views
 	require.False(t, gc.l0Retention(ctx, 1).covers(segment))
 	gc.Option.CollectionDropped = func(context.Context, int64) (bool, error) { return false, nil }
@@ -161,6 +162,6 @@ func TestL0RetentionUnknownBoundsAndDrop(t *testing.T) {
 	require.False(t, gc.l0Retention(ctx, 1).covers(segment))
 	gc.Option.CollectionDropped = func(context.Context, int64) (bool, error) { return true, nil }
 	require.True(t, gc.l0Retention(ctx, 1).covers(segment))
-	m.DataViewManager = dataview.NewManager(m.Catalog.(dataview.Catalog), nil)
+	m.DataViewManager = dataview.NewManager(m.Catalog, nil)
 	require.True(t, gc.l0Retention(ctx, 1).covers(segment), "a terminal drop survives recovery")
 }

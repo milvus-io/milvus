@@ -263,7 +263,7 @@ func (j *materializedViewJob) drain(ctx context.Context, s *Server, u *datapb.Ma
 	if base == nil || base.GetCollectionID() != j.source || j.partitions[base.GetPartitionID()] == 0 {
 		return merr.WrapErrDataIntegrityMsg("missing partition for materialized view input %d", u.BaseId)
 	}
-	return s.catalog.DropSegment(ctx, &datapb.SegmentInfo{CollectionID: j.target, PartitionID: j.partitions[base.GetPartitionID()], ID: u.SegmentId})
+	return metastore.DropSegment(ctx, s.catalog, &datapb.SegmentInfo{CollectionID: j.target, PartitionID: j.partitions[base.GetPartitionID()], ID: u.SegmentId})
 }
 
 func (j *materializedViewJob) discard(ctx context.Context, s *Server, units []*datapb.MaterializedViewBackfillUnit) error {
