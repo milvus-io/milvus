@@ -49,6 +49,29 @@ def token(request):
     return request.config.getoption("--token")
 
 
+@pytest.fixture(scope="session")
+def ensure_pymilvus_connection():
+    """Reuse the default ORM connection within this pytest worker only."""
+    from pymilvus import connections
+
+    active = None
+
+    def ensure(endpoint, token):
+        nonlocal active
+        if active == (endpoint, token) and connections.has_connection("default"):
+            return
+        if active is not None:
+            connections.remove_connection("default")
+            active = None
+        connections.connect(uri=endpoint, token=token)
+        active = (endpoint, token)
+
+    yield ensure
+
+    if active is not None:
+        connections.remove_connection("default")
+
+
 @pytest.fixture
 def minio_host(request):
     return request.config.getoption("--minio_host")
