@@ -792,6 +792,11 @@ TEST_F(SegmentResourceEstimatorTest, JsonStatsDiffUsesCapturedMemoryMetadata) {
             EXPECT_EQ(estimate.profile.shared_overhead.memory_bytes, 0);
         }
     }
+    stats.set_log_size(0);
+    auto legacy = target.ConvertJsonKeyStatsToLoadJsonKeyIndexInfo(
+        stats, FieldId(101), layout);
+    EXPECT_EQ(legacy->stats_size(), 1000);
+    stats.set_log_size(100);
     stats.set_memory_size(0);
     SegmentLoadInfo encoded(info, layout);
     auto action = encoded.ConvertJsonKeyStatsToLoadJsonKeyIndexInfo(

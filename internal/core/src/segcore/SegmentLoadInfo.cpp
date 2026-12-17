@@ -380,8 +380,12 @@ SegmentLoadInfo::ConvertJsonKeyStatsToLoadJsonKeyIndexInfo(
     info->set_collectionid(GetCollectionID());
     info->set_partitionid(GetPartitionID());
     info->set_load_priority(GetPriority());
-    info->set_stats_size(json_key_stats.log_size());
-    if (json_key_stats.has_sizes()) {
+    // A legacy memory hint can size BSON, but cannot validate encoded components.
+    const auto encoded = json_key_stats.log_size();
+    info->set_stats_size(encoded == 0 && json_key_stats.memory_size() > 0
+                             ? json_key_stats.memory_size()
+                             : encoded);
+    if (encoded > 0 && json_key_stats.has_sizes()) {
         *info->mutable_sizes() = json_key_stats.sizes();
     }
 
