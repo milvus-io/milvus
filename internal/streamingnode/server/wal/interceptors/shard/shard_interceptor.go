@@ -128,29 +128,19 @@ func (impl *shardInterceptor) handleCreateCollection(ctx context.Context, msg me
 	return msgID, nil
 }
 
-// handleCreateIndex enables or marks pending the primary key index of a data
-// vchannel when a PRIMARY_KEY CreateIndex message is appended under the
-// vchannel exclusive lock.
+// handleCreateIndex marks the primary key index of a data vchannel pending
+// observe when a PRIMARY_KEY CreateIndex message (native or replicated) is
+// appended under the vchannel exclusive lock.
 func (impl *shardInterceptor) handleCreateIndex(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (message.MessageID, error) {
 	header := message.MustAsMutableCreateIndexMessageV2(msg).Header()
-	if impl.pkIndex == nil || header.GetIndexType() != common.PrimaryKeyIndexType || msg.ReplicateHeader() != nil {
+	if impl.pkIndex == nil || header.GetIndexType() != common.PrimaryKeyIndexType {
 		return appendOp(ctx, msg)
 	}
-	everWritten := impl.pkIndex.beforeCreateIndex(msg.VChannel())
-	beforeTT := messageTimeTickOrZero(msg)
 	msgID, err := appendOp(ctx, msg)
 	if err != nil {
-		afterTT := messageTimeTickOrZero(msg)
-		if afterTT != 0 && afterTT != beforeTT && !errors.Is(err, redo.ErrRedo) {
-			impl.pkIndex.onCreateIndexPending(msg.VChannel(), afterTT)
-		}
 		return msgID, err
 	}
-	schema := impl.shardManager.GetCollectionSchemaSnapshot(header.GetCollectionId())
-	impl.pkIndex.onCreateIndexAppended(
-		ctx, msg.VChannel(), header.GetCollectionId(), header.GetIndexId(), header.GetFieldId(),
-		schema, msg.TimeTick(), everWritten,
-	)
+	impl.pkIndex.onCreateIndexPending(msg.VChannel(), header.GetIndexId(), msg.TimeTick())
 	return msgID, nil
 }
 
@@ -163,7 +153,7 @@ func (impl *shardInterceptor) handleDropIndex(ctx context.Context, msg message.M
 	}
 	header := message.MustAsMutableDropIndexMessageV2(msg).Header()
 	if impl.pkIndex != nil && header.GetIndexType() == common.PrimaryKeyIndexType {
-		impl.pkIndex.onDropIndexAppended(msg.VChannel(), header.GetIndexIds())
+		impl.pkIndex.onDropIndexAppended(msg.VChannel(), header.GetIndexIds(), msg.TimeTick())
 	}
 	return msgID, nil
 }
@@ -183,7 +173,7 @@ func (impl *shardInterceptor) handleDropCollection(ctx context.Context, msg mess
 		return msgID, err
 	}
 	impl.shardManager.DropCollection(message.MustAsImmutableDropCollectionMessageV1(msg.IntoImmutableMessage(msgID)))
-	impl.pkIndex.onDropIndexAppended(dropCollectionMessage.VChannel(), nil)
+	impl.pkIndex.onDropIndexAppended(dropCollectionMessage.VChannel(), nil, msg.TimeTick())
 	function.GetManager().Release(dropCollectionMessage.Header().GetCollectionId(), WALFunctionRunnerKey(dropCollectionMessage.VChannel()))
 	return msgID, nil
 }
@@ -357,6 +347,20 @@ func (impl *shardInterceptor) handleDeleteMessage(ctx context.Context, msg messa
 	if err := impl.shardManager.CheckIfCollectionExists(header.GetCollectionId()); err != nil {
 		// The collection can not be deleted at current shard, ignored
 		return nil, status.NewUnrecoverableError(err.Error())
+	}
+
+	outMsg, skip, err := impl.pkIndex.filterDeleteMessage(ctx, msg)
+	if err != nil {
+		return nil, err
+	}
+	if skip {
+		return nil, status.NewIgnoreOperation("delete skipped: no primary keys match partition on vchannel %s", msg.VChannel())
+	}
+	if outMsg != nil {
+		filteredHeader := message.MustAsMutableDeleteMessageV1(outMsg).Header()
+		impl.shardManager.RecordDelete(outMsg.VChannel(), outMsg.TimeTick(), filteredHeader.GetRows(), uint64(outMsg.EstimateSize()))
+		utility.SetAppendResultMessage(ctx, outMsg)
+		return appendOp(ctx, outMsg)
 	}
 
 	impl.shardManager.RecordDelete(msg.VChannel(), msg.TimeTick(), header.GetRows(), uint64(msg.EstimateSize()))
@@ -567,14 +571,6 @@ func (u mutableInsertOrUpsert) OverwriteBody(insert *msgpb.InsertRequest) {
 }
 
 func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (msgID message.MessageID, err error) {
-	attempt := getPKIndexAttempt(ctx)
-	appendDispatched := false
-	defer func() {
-		if err != nil && !appendDispatched {
-			attempt.markRejectedBeforeAppend()
-		}
-	}()
-
 	// Hold one specialized wrapper through validation, materialization and assignment.
 	mutable := mutableInsertOrUpsert{ctx: ctx}
 	switch msg.MessageType() {
@@ -789,7 +785,6 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 	if rewritten != nil {
 		utility.SetAppendResultMessage(ctx, outMsg)
 	}
-	appendDispatched = true
 	return appendOp(ctx, outMsg)
 }
 

@@ -151,7 +151,7 @@ func (p *ResumableProducer) produceInternal(ctx context.Context, msg message.Mut
 			p.opts.OnSchemaVersionMismatch(msg.VChannel())
 		}
 		if span != nil {
-			if err != nil {
+			if err != nil && !status.AsStreamingError(err).IsIgnoredOperation() {
 				span.RecordError(err)
 				span.SetStatus(codes.Error, err.Error())
 			}

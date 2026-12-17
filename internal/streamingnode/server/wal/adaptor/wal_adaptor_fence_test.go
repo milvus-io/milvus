@@ -2,6 +2,7 @@ package adaptor
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	uberatomic "go.uber.org/atomic"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/adaptor/rate"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
@@ -442,4 +444,103 @@ func TestWALAdaptorMarksPreDoAppendFailures(t *testing.T) {
 		require.False(t, status.IsAppendNotSubmitted(err))
 		require.True(t, status.AsStreamingError(err).IsFenced())
 	})
+}
+
+type d14GuardInterceptor struct {
+	onInsertRelease func()
+	deleteStarted   chan struct{}
+	releaseDelete   chan struct{}
+	deleteReturn    error
+}
+
+func (i *d14GuardInterceptor) DoAppend(
+	ctx context.Context,
+	msg message.MutableMessage,
+	appendOp interceptors.Append,
+) (message.MessageID, error) {
+	switch msg.MessageType() {
+	case message.MessageTypeInsert:
+		defer func() {
+			if i.onInsertRelease != nil {
+				i.onInsertRelease()
+			}
+		}()
+		return appendOp(ctx, msg)
+	case message.MessageTypeDelete:
+		close(i.deleteStarted)
+		<-i.releaseDelete
+		return nil, i.deleteReturn
+	default:
+		return appendOp(ctx, msg)
+	}
+}
+
+func (i *d14GuardInterceptor) Close() {}
+
+// Verifies D14's inDoubt elimination invariants:
+//  1. ErrFenced and unexpected physical errors mark the WAL fenced/unavailable
+//     BEFORE unwinding through lock's deferred release.
+//  2. A woken 0-match Delete returning IgnoreOperation without entering physical
+//     append is rewritten to ChannelFenced / OnShutdownError (never escaping as
+//     a no-op success during the 3s fence grace window or markUnavailable race).
+func TestPhysicalAppendFailureFencesBeforeReleaseAndBlocksIgnoredDelete(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		physErr    error
+		wantFenced bool
+	}{
+		{"ErrFenced fences before release and rewrites IgnoreOperation", walimpls.ErrFenced, true},
+		{"unexpected physical error marks unavailable before release and rewrites IgnoreOperation", errors.New("disk io"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sawFencedInRelease atomic.Bool
+			var sawUnavailableInRelease atomic.Bool
+			var w *walAdaptorImpl
+			var guard *d14GuardInterceptor
+			guard = &d14GuardInterceptor{
+				deleteStarted: make(chan struct{}),
+				releaseDelete: make(chan struct{}),
+				deleteReturn:  status.NewIgnoreOperation("0-match delete"),
+				onInsertRelease: func() {
+					sawFencedInRelease.Store(w.isFenced.Load())
+					sawUnavailableInRelease.Store(w.availableCtx.Err() != nil)
+					close(guard.releaseDelete)
+				},
+			}
+			var physCalls atomic.Int32
+			walImpls := newFirstTimeTickWALImpls(func(ctx context.Context, _ message.MutableMessage) (message.MessageID, error) {
+				physCalls.Add(1)
+				return nil, tc.physErr
+			})
+			w = newFenceTestWAL(t, walImpls, guard)
+
+			delErrCh := make(chan error, 1)
+			go func() {
+				delMsg := message.NewDeleteMessageBuilderV1().
+					WithVChannel("v0").
+					WithHeader(&message.DeleteMessageHeader{CollectionId: 1, Rows: 1}).
+					WithBody(&msgpb.DeleteRequest{}).
+					MustBuildMutable()
+				_, err := w.Append(context.Background(), delMsg)
+				delErrCh <- err
+			}()
+			waitFenceTestSignal(t, guard.deleteStarted)
+
+			insMsg := message.CreateTestEmptyInsertMesage(1, nil).WithTimeTick(10).WithLastConfirmedUseMessageID()
+			_, insErr := w.Append(context.Background(), insMsg)
+			require.Error(t, insErr)
+
+			delErr := waitFenceTestError(t, delErrCh)
+			require.Error(t, delErr)
+			assert.False(t, status.AsStreamingError(delErr).IsIgnoredOperation(), "0-match Delete must never escape as IgnoreOperation after physical failure")
+			if tc.wantFenced {
+				assert.True(t, sawFencedInRelease.Load(), "isFenced must be set BEFORE release runs")
+				assert.True(t, status.AsStreamingError(delErr).IsFenced())
+			} else {
+				assert.True(t, sawUnavailableInRelease.Load(), "availableCtx must be canceled BEFORE release runs")
+				assert.True(t, status.AsStreamingError(delErr).IsOnShutdown())
+			}
+			assert.Equal(t, int32(1), physCalls.Load())
+		})
+	}
 }

@@ -51,6 +51,10 @@ func testDeleteMutableMsgWithRows(vchannel string, rows uint64) message.MutableM
 		MustBuildMutable()
 }
 
+func testDeleteMutableMsg(vchannel string) message.MutableMessage {
+	return testDeleteMutableMsgWithRows(vchannel, 1)
+}
+
 func TestSplitMessagesIntoWaves(t *testing.T) {
 	t.Run("empty input returns nil", func(t *testing.T) {
 		assert.Nil(t, splitMessagesIntoWaves(nil))
@@ -418,5 +422,104 @@ func TestDeleteTaskExecuteWaves(t *testing.T) {
 		assert.ErrorIs(t, err, merr.ErrServiceWriteOutcomeUnknown)
 		assert.Contains(t, err.Error(), "vchannel=vchan-1")
 		assert.Zero(t, task.count)
+	})
+
+	t.Run("all waves ignored falls back sessionTS to task ts", func(t *testing.T) {
+		paramtable.Get().QuotaConfig.MaxDeleteSize.SwapTempValue(strconv.Itoa(singleLimit))
+		wal := mock_streaming.NewMockWALAccesser(t)
+		streaming.SetWALForTest(wal)
+
+		wal.EXPECT().AppendMessages(mock.Anything, mock.Anything, mock.Anything).Return(streaming.AppendResponses{
+			Responses: []streaming.AppendResponse{
+				{Error: status.NewIgnoreOperation("no matching pks")},
+				{Error: status.NewIgnoreOperation("no matching pks")},
+			},
+		}).Times(2)
+
+		task := newTestDeleteTaskForWaves(vChannels2, keys2, 1000)
+		require.NoError(t, task.Execute(t.Context()))
+		assert.Equal(t, int64(4), task.count)
+		assert.Equal(t, uint64(1000), task.sessionTS)
+	})
+
+	t.Run("wave 0 all ignored followed by wave 1 rate limit preserves retryable error", func(t *testing.T) {
+		paramtable.Get().QuotaConfig.MaxDeleteSize.SwapTempValue(strconv.Itoa(singleLimit))
+		wal := mock_streaming.NewMockWALAccesser(t)
+		streaming.SetWALForTest(wal)
+
+		wal.EXPECT().AppendMessages(mock.Anything, mock.Anything, mock.Anything).Return(streaming.AppendResponses{
+			Responses: []streaming.AppendResponse{
+				{Error: status.NewIgnoreOperation("no matching pks")},
+				{Error: status.NewIgnoreOperation("no matching pks")},
+			},
+		}).Once()
+		wal.EXPECT().AppendMessages(mock.Anything, mock.Anything, mock.Anything).Return(streaming.AppendResponses{
+			Responses: []streaming.AppendResponse{
+				{Error: merr.WrapErrServiceRateLimit(0, "reach the limit")},
+				{Error: status.NewIgnoreOperation("no matching pks")},
+			},
+		}).Once()
+
+		task := newTestDeleteTaskForWaves(vChannels2, keys2, 1000)
+		err := task.Execute(t.Context())
+		require.Error(t, err)
+		assert.ErrorIs(t, err, merr.ErrServiceRateLimit)
+		assert.True(t, merr.IsRetryableErr(err))
+		assert.Zero(t, task.count)
+		assert.Zero(t, task.sessionTS)
+	})
+}
+
+func TestUnwrapStreamingDeleteError(t *testing.T) {
+	msgs := []message.MutableMessage{testDeleteMutableMsg("v0"), testDeleteMutableMsg("v1")}
+
+	t.Run("all vchannels ignored returns nil and MaxTimeTick is 0", func(t *testing.T) {
+		ignored := errors.Mark(status.NewIgnoreOperation("no matching pks"), errors.New("ignored sentinel"))
+		resp := streaming.AppendResponses{
+			Responses: []streaming.AppendResponse{
+				{Error: ignored},
+				{Error: status.NewIgnoreOperation("no matching pks")},
+			},
+		}
+		require.NoError(t, unwrapStreamingDeleteError(resp, msgs))
+		assert.Equal(t, uint64(0), resp.MaxTimeTick())
+	})
+
+	t.Run("mixed success and ignored returns nil and keeps MaxTimeTick", func(t *testing.T) {
+		resp := streaming.AppendResponses{
+			Responses: []streaming.AppendResponse{
+				{AppendResult: &types.AppendResult{TimeTick: 200}},
+				{Error: status.NewIgnoreOperation("no matching pks")},
+			},
+		}
+		require.NoError(t, unwrapStreamingDeleteError(resp, msgs))
+		assert.Equal(t, uint64(200), resp.MaxTimeTick())
+	})
+
+	t.Run("mixed ignored and unknown outcome preserves exact vchannel index", func(t *testing.T) {
+		unknownErr := status.MarkAppendOutcomeUnknown(errors.New("timeout"))
+		resp := streaming.AppendResponses{
+			Responses: []streaming.AppendResponse{
+				{Error: status.NewIgnoreOperation("no matching pks")},
+				{Error: unknownErr},
+			},
+		}
+		err := unwrapStreamingDeleteError(resp, msgs)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, merr.ErrServiceWriteOutcomeUnknown)
+		assert.Contains(t, err.Error(), "vchannel=v1")
+	})
+
+	t.Run("mixed unrecoverable error and ignored surfaces unrecoverable error", func(t *testing.T) {
+		unrec := status.NewUnrecoverableError("txn single-partition delete unsupported")
+		resp := streaming.AppendResponses{
+			Responses: []streaming.AppendResponse{
+				{Error: unrec},
+				{Error: status.NewIgnoreOperation("no matching pks")},
+			},
+		}
+		err := unwrapStreamingDeleteError(resp, msgs)
+		require.Error(t, err)
+		assert.True(t, status.AsStreamingError(err).IsUnrecoverable())
 	})
 }

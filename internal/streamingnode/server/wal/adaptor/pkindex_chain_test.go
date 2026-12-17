@@ -1146,8 +1146,8 @@ func pkChainDeleteV1(vchannel string, colID, partID int64, pks []int64) message.
 //   - Insert PKs [1, 2, 3] in P1 and [4] in P2.
 //   - Wave 0: AllPartitions autocommit Delete [1, 2] -> succeeds.
 //   - Wave 1: AllPartitions autocommit Delete [2, 3] (cross-wave dup PK 2) -> succeeds.
-//   - Wave 2: Single-partition autocommit Delete(P1, [4]) -> succeeds; observe skips
-//     partition-scoped deletes to preserve the superset invariant on master.
+//   - Wave 2: Single-partition autocommit Delete(P1, [4]) -> verified by D14 as a
+//     0-match no-op (PK 4 lives in P2), returning IgnoreOperation without writing to WAL.
 //   - After observe finishes: pkindex engine holds only PK 4; re-inserting PK 1
 //     stays Insert V2 while re-inserting PK 4 promotes to Upsert V2.
 //   - Verify zero BeginTxn/CommitTxn/RollbackTxn/Txn records in both consumer WAL
@@ -1219,13 +1219,26 @@ func TestPKIndexChainMultiWaveAutocommitDeleteEndToEnd(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { w.Close() })
 
-	// Create collection with two partitions (opens real Pebble pkindex on observe).
+	// Create collection with two partitions and enable PRIMARY_KEY index.
 	createMsg := message.NewCreateCollectionMessageBuilderV1().
 		WithVChannel(vchannel).
 		WithHeader(&messagespb.CreateCollectionMessageHeader{CollectionId: colID, PartitionIds: []int64{part1, part2}}).
 		WithBody(&msgpb.CreateCollectionRequest{CollectionName: "pk_chain_multiwave_del_col", CollectionSchema: pkChainSchema()}).
 		MustBuildMutable()
 	_, err = w.Append(ctx, createMsg)
+	require.NoError(t, err)
+
+	createIdxMsg := message.NewCreateIndexMessageBuilderV2().
+		WithVChannel(vchannel).
+		WithHeader(&message.CreateIndexMessageHeader{
+			CollectionId: colID,
+			FieldId:      100,
+			IndexId:      200,
+			IndexType:    common.PrimaryKeyIndexType,
+		}).
+		WithBody(&message.CreateIndexMessageBody{}).
+		MustBuildMutable()
+	_, err = w.Append(ctx, createIdxMsg)
 	require.NoError(t, err)
 
 	// Insert PKs [1, 2, 3] into P1 and [4] into P2.
@@ -1242,17 +1255,18 @@ func TestPKIndexChainMultiWaveAutocommitDeleteEndToEnd(t *testing.T) {
 	require.NoError(t, err)
 	assert.Greater(t, wave1Res.TimeTick, wave0Res.TimeTick)
 
-	wave2Res, err := w.Append(ctx, pkChainDeleteV1(vchannel, colID, part1, []int64{4}))
-	require.NoError(t, err)
-	assert.Greater(t, wave2Res.TimeTick, wave1Res.TimeTick)
+	// Wave 2: Single-partition Delete(P1, [4]) where PK 4 is in P2 -> 0-match IgnoreOperation.
+	_, err = w.Append(ctx, pkChainDeleteV1(vchannel, colID, part1, []int64{4}))
+	require.Error(t, err)
+	assert.True(t, status.AsStreamingError(err).IsIgnoredOperation())
 
 	inspector := resource.Resource().TimeTickInspector()
 
-	// Wait for RecoveryStorage observe to apply inserts and all three Delete waves (including Wave 2) into Pebble.
+	// Wait for RecoveryStorage observe to apply inserts and persisted Delete waves into Pebble.
 	require.Eventually(t, func() bool {
 		inspector.TriggerSync(w.Channel(), true)
 		ch := env.Manager.GetForTest(pchannel)
-		if ch == nil || ch.LastObserved() < wave2Res.TimeTick {
+		if ch == nil || ch.LastObserved() < wave1Res.TimeTick {
 			return false
 		}
 		idx := ch.IndexForTest(vchannel)
@@ -1272,7 +1286,7 @@ func TestPKIndexChainMultiWaveAutocommitDeleteEndToEnd(t *testing.T) {
 	}, 10*time.Second, 20*time.Millisecond, "observe must apply multi-wave AllPartitions deletes into the pkindex engine")
 
 	// Verify subsequent writes see the updated pkindex state:
-	// PK 1 was deleted (stays Insert V2); PK 4 survived single-partition delete (promoted to Upsert V2).
+	// PK 1 was deleted (stays Insert V2); PK 4 survived 0-match single-partition delete (promoted to Upsert V2).
 	reins1Res, err := w.Append(ctx, pkChainInsertV2(vchannel, colID, part1, []int64{1}, []int64{100}))
 	require.NoError(t, err)
 	reins4Res, err := w.Append(ctx, pkChainInsertV2(vchannel, colID, part2, []int64{4}, []int64{400}))
@@ -1336,7 +1350,7 @@ func TestPKIndexChainMultiWaveAutocommitDeleteEndToEnd(t *testing.T) {
 	}
 
 	assert.Zero(t, txnMsgCount, "WAL consumer stream must contain zero BeginTxn/CommitTxn/RollbackTxn/Txn messages")
-	require.Len(t, dmlMsgs, 7, "WAL must contain 2 initial Inserts + 3 autocommit Delete waves + 2 follow-up writes")
+	require.Len(t, dmlMsgs, 6, "WAL must contain 2 initial Inserts + 2 persisted autocommit Delete waves + 2 follow-up writes")
 
 	assert.Equal(t, message.MessageTypeInsert, dmlMsgs[0].MessageType())
 	assert.Equal(t, message.MessageTypeInsert, dmlMsgs[1].MessageType())
@@ -1363,22 +1377,11 @@ func TestPKIndexChainMultiWaveAutocommitDeleteEndToEnd(t *testing.T) {
 	assert.Equal(t, common.AllPartitionsID, bodyWave1.GetPartitionID())
 	assert.Equal(t, []int64{2, 3}, bodyWave1.GetPrimaryKeys().GetIntId().GetData())
 
-	// Wave 2 persisted Delete: autocommit, single-partition P1 [4].
-	require.Equal(t, message.MessageTypeDelete, dmlMsgs[4].MessageType())
-	assert.Equal(t, wave2Res.MessageID, dmlMsgs[4].MessageID())
-	assert.Nil(t, dmlMsgs[4].TxnContext())
-	delWave2 := message.MustAsImmutableDeleteMessageV1(dmlMsgs[4])
-	assert.Equal(t, uint64(1), delWave2.Header().GetRows())
-	bodyWave2, err := delWave2.Body(ctx)
-	require.NoError(t, err)
-	assert.Equal(t, part1, bodyWave2.GetPartitionID())
-	assert.Equal(t, []int64{4}, bodyWave2.GetPrimaryKeys().GetIntId().GetData())
-
 	// Post-delete re-inserts: PK 1 stays Insert V2; PK 4 promoted to Upsert V2.
-	assert.Equal(t, reins1Res.MessageID, dmlMsgs[5].MessageID())
-	assert.Equal(t, message.MessageTypeInsert, dmlMsgs[5].MessageType(), "re-insert of AllPartitions-deleted PK 1 stays Insert V2")
-	assert.Equal(t, reins4Res.MessageID, dmlMsgs[6].MessageID())
-	assert.Equal(t, message.MessageTypeUpsert, dmlMsgs[6].MessageType(), "re-insert of PK 4 promotes to Upsert V2")
+	assert.Equal(t, reins1Res.MessageID, dmlMsgs[4].MessageID())
+	assert.Equal(t, message.MessageTypeInsert, dmlMsgs[4].MessageType(), "re-insert of AllPartitions-deleted PK 1 stays Insert V2")
+	assert.Equal(t, reins4Res.MessageID, dmlMsgs[5].MessageID())
+	assert.Equal(t, message.MessageTypeUpsert, dmlMsgs[5].MessageType(), "re-insert of PK 4 promotes to Upsert V2")
 
 	// Also verify the raw physical WAL log contains zero BeginTxn/CommitTxn/RollbackTxn records.
 	rawOpener, err := walimplsregistry.MustGetBuilder(message.WALNameTest).Build()
@@ -1414,4 +1417,112 @@ func TestPKIndexChainMultiWaveAutocommitDeleteEndToEnd(t *testing.T) {
 			}
 		}
 	}
+}
+
+func readWALAllDMLMessages(t *testing.T, ctx context.Context, w wal.WAL, vchannel string, want int) []message.ImmutableMessage {
+	t.Helper()
+	var msgs []message.ImmutableMessage
+	done := make(chan struct{})
+	scanner, err := w.Read(ctx, wal.ReadOption{
+		VChannel:      vchannel,
+		DeliverPolicy: options.DeliverPolicyAll(),
+		MessageFilter: []options.DeliverFilter{options.DeliverFilterMessageType(message.MessageTypeInsert, message.MessageTypeUpsert, message.MessageTypeDelete)},
+		MesasgeHandler: msgadaptor.ChanMessageHandler(func() chan message.ImmutableMessage {
+			ch := make(chan message.ImmutableMessage, 32)
+			go func() {
+				defer close(done)
+				for m := range ch {
+					switch m.MessageType() {
+					case message.MessageTypeInsert, message.MessageTypeUpsert, message.MessageTypeDelete:
+						msgs = append(msgs, m)
+						if len(msgs) >= want {
+							return
+						}
+					}
+				}
+			}()
+			return ch
+		}()),
+	})
+	require.NoError(t, err)
+	select {
+	case <-done:
+		scanner.Close()
+	case <-ctx.Done():
+		scanner.Close()
+		<-done
+		t.Fatalf("timed out waiting for %d DML messages, got %d", want, len(msgs))
+	}
+	return msgs
+}
+
+// TestPKIndexChainSinglePartitionDeleteEndToEnd exercises D14 across the full
+// 7-interceptor chain: multi-partition inserts, 0-match IgnoreOperation,
+// partial-match + intra-batch dedup filtering, full-match zero-copy, and
+// subsequent re-insert seeing the deleted key as brand-new (Insert V2).
+func TestPKIndexChainSinglePartitionDeleteEndToEnd(t *testing.T) {
+	const (
+		pchannel = "pk-chain-del-p0"
+		vchannel = "pk-chain-del-p0_1v0"
+		colID    = int64(1)
+		part1    = int64(10)
+		part2    = int64(20)
+	)
+	w := openPKIndexTestWAL(t, pchannel, vchannel)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	createMsg := message.NewCreateCollectionMessageBuilderV1().
+		WithVChannel(vchannel).
+		WithHeader(&messagespb.CreateCollectionMessageHeader{CollectionId: colID, PartitionIds: []int64{part1, part2}}).
+		WithBody(&msgpb.CreateCollectionRequest{CollectionName: "pk_chain_del_col", CollectionSchema: pkChainSchema()}).
+		MustBuildMutable()
+	_, err := w.Append(ctx, createMsg)
+	require.NoError(t, err)
+
+	// 1. Insert pk=1,2 in part1 and pk=3 in part2.
+	_, err = w.Append(ctx, pkChainInsertV2(vchannel, colID, part1, []int64{1, 2}, []int64{10, 20}))
+	require.NoError(t, err)
+	_, err = w.Append(ctx, pkChainInsertV2(vchannel, colID, part2, []int64{3}, []int64{30}))
+	require.NoError(t, err)
+
+	// 2. 0-match single-partition Delete(part1, [3, 999]) -> IgnoreOperation (not written to WAL!).
+	_, err = w.Append(ctx, pkChainDeleteV1(vchannel, colID, part1, []int64{3, 999}))
+	require.Error(t, err)
+	assert.True(t, status.AsStreamingError(err).IsIgnoredOperation())
+
+	// 3. Partial-match + dup Delete(part1, [1, 3, 1, 999]) -> filtered Delete(part1, [1]) in WAL!
+	origPartial := pkChainDeleteV1(vchannel, colID, part1, []int64{1, 3, 1, 999})
+	_, err = w.Append(ctx, origPartial)
+	require.NoError(t, err)
+	assert.Equal(t, uint64(4), message.MustAsMutableDeleteMessageV1(origPartial).Header().GetRows(), "original Delete msg stays immutable")
+
+	// 4. Re-inserting pk=1 right away (while Delete(part1, [1]) is still in-flight!) sees KindDelete -> stays Insert V2!
+	_, err = w.Append(ctx, pkChainInsertV2(vchannel, colID, part2, []int64{1}, []int64{100}))
+	require.NoError(t, err)
+
+	// 5. pk=3 is still in part2 -> Delete(part2, [3]) full-matches and enters WAL verbatim.
+	_, err = w.Append(ctx, pkChainDeleteV1(vchannel, colID, part2, []int64{3}))
+	require.NoError(t, err)
+
+	// 6. Verify exact 5 persisted DML messages in WAL (0-match Delete is absent!).
+	persisted := readWALAllDMLMessages(t, ctx, w, vchannel, 5)
+	require.Len(t, persisted, 5)
+	assert.Equal(t, message.MessageTypeInsert, persisted[0].MessageType()) // [1,2] in part1
+	assert.Equal(t, message.MessageTypeInsert, persisted[1].MessageType()) // [3] in part2
+	require.Equal(t, message.MessageTypeDelete, persisted[2].MessageType())
+	del2 := message.MustAsImmutableDeleteMessageV1(persisted[2])
+	assert.Equal(t, uint64(1), del2.Header().GetRows())
+	b2, err := del2.Body(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []int64{1}, b2.GetPrimaryKeys().GetIntId().GetData())
+	assert.Equal(t, part1, b2.GetPartitionID())
+	assert.Equal(t, message.MessageTypeInsert, persisted[3].MessageType(), "re-insert of deleted pk=1 stays Insert V2 without false companion delete")
+	require.Equal(t, message.MessageTypeDelete, persisted[4].MessageType())
+	del4 := message.MustAsImmutableDeleteMessageV1(persisted[4])
+	assert.Equal(t, uint64(1), del4.Header().GetRows())
+	b4, err := del4.Body(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []int64{3}, b4.GetPrimaryKeys().GetIntId().GetData())
+	assert.Equal(t, part2, b4.GetPartitionID())
 }

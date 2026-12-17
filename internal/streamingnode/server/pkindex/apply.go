@@ -24,10 +24,11 @@ import (
 	"github.com/milvus-io/milvus/internal/pkindex/engine"
 )
 
-// Put is one key that a message inserts, with the segment of the row.
+// Put is one key that a message inserts, with the segment and partition of the row.
 type Put struct {
-	PK        dedup.PK
-	SegmentID int64
+	PK          dedup.PK
+	SegmentID   int64
+	PartitionID int64
 }
 
 // Write is the index change of one WAL message: the keys it deletes and the
@@ -64,12 +65,16 @@ func (idx *Index) Apply(ctx context.Context, w Write) (dirtied bool, err error) 
 	for _, pk := range w.Deletes {
 		muts = append(muts, engine.Mutation{Key: pk.Encode(), Delete: true})
 	}
-	var segmentID int64
+	var segmentID, partitionID int64
 	var value []byte
 	for _, p := range w.Puts {
-		if value == nil || p.SegmentID != segmentID {
+		if value == nil || p.SegmentID != segmentID || p.PartitionID != partitionID {
 			segmentID = p.SegmentID
-			value = codec.EncodePKEntry(codec.PKEntry{SegmentID: segmentID})
+			partitionID = p.PartitionID
+			value = codec.EncodePKEntry(codec.PKEntry{
+				SegmentID:   segmentID,
+				PartitionID: partitionID,
+			})
 		}
 		muts = append(muts, engine.Mutation{Key: p.PK.Encode(), Value: value})
 	}

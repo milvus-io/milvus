@@ -25,7 +25,15 @@ import (
 	"github.com/cockroachdb/errors"
 
 	pkroot "github.com/milvus-io/milvus/internal/pkindex"
+	"github.com/milvus-io/milvus/internal/pkindex/codec"
 	"github.com/milvus-io/milvus/internal/pkindex/engine"
+)
+
+var (
+	errValueCountMismatch     = errors.New("primary key index engine returned a wrong number of values")
+	errInvalidWriteKind       = errors.New("invalid primary key index write kind")
+	errPartitionCountMismatch = errors.New("primary key index partition count does not match key count")
+	errDuplicatePK            = errors.New("duplicate primary key in decide request")
 )
 
 // decider makes the write path decisions of one vchannel on top of its engine.
@@ -113,23 +121,76 @@ func (d *decider) Decide(ctx context.Context, req DecideRequest) (*WriteIntent, 
 	if d.closed.Load() {
 		return nil, errClosed(d.vchannel)
 	}
-	intent := &WriteIntent{d: d}
+	switch req.Kind {
+	case KindPut:
+		if len(req.PKs) == 0 {
+			if len(req.PartitionIDs) != 0 {
+				return nil, errors.Wrapf(errPartitionCountMismatch, "%d partition ids for 0 keys", len(req.PartitionIDs))
+			}
+		} else if len(req.PartitionIDs) != 1 && len(req.PartitionIDs) != len(req.PKs) {
+			return nil, errors.Wrapf(errPartitionCountMismatch, "%d partition ids for %d keys", len(req.PartitionIDs), len(req.PKs))
+		}
+	case KindDelete:
+	default:
+		return nil, errors.Wrapf(errInvalidWriteKind, "%d", req.Kind)
+	}
+
+	intent := &WriteIntent{d: d, kind: req.Kind}
 	if len(req.PKs) == 0 {
 		return intent, nil
 	}
 	if err := d.waitError(); err != nil {
 		return nil, err
 	}
-	if err := intent.acquire(ctx, req.PKs); err != nil {
+	if err := intent.acquire(ctx, req.Kind, req.PKs, req.PartitionIDs); err != nil {
 		return nil, err
 	}
-	present, err := d.existing(ctx, intent.write, req.PKs)
-	if err != nil {
+
+	// Re-check ctx, closed, and WaitUntil after waitAhead: ctx cancellation
+	// (e.g. WAL markUnavailable canceling availableCtx concurrently with
+	// e.done closing), Close, or WaitUntil may have fired while this write
+	// was queued behind earlier writes.
+	if err := ctx.Err(); err != nil {
 		intent.abort()
 		return nil, err
 	}
-	intent.companionDeletePKs = present
-	return intent, nil
+	if d.closed.Load() {
+		intent.abort()
+		return nil, errClosed(d.vchannel)
+	}
+	if err := d.waitError(); err != nil {
+		intent.abort()
+		return nil, err
+	}
+
+	switch req.Kind {
+	case KindPut:
+		present, err := d.decidePut(ctx, intent.write, req.PKs)
+		if err != nil {
+			intent.abort()
+			return nil, err
+		}
+		intent.companionDeletePKs = present
+		return intent, nil
+
+	case KindDelete:
+		matched, err := d.decideDelete(ctx, intent.write, req.PKs, req.PartitionID)
+		if err != nil {
+			intent.abort()
+			return nil, err
+		}
+		if len(matched) == 0 {
+			// Linearized 0-match no-op: release all PK locks immediately so
+			// downstream RowLock/TimeTick/shard runs without holding any
+			// in-flight locks.
+			intent.abort()
+			intent.zeroMatch = true
+			return intent, nil
+		}
+		intent.matchedIndices = matched
+		return intent, nil
+	}
+	panic("unreachable")
 }
 
 // errClosed reports a Decide after Close.
@@ -137,43 +198,32 @@ func errClosed(vchannel string) error {
 	return errors.Mark(errors.Wrapf(engine.ErrClosed, "primary key index of vchannel %s is closed", vchannel), pkroot.ErrUnavailable)
 }
 
-// existing returns the keys of pks that exist, in the order of pks. w is the
-// caller's own write in the in-flight set, which has already waited for the
-// writes ahead of it.
-//
-// Rule B: the in-flight set is read before the engine. Observe writes the engine
-// before it removes an entry (rule A), so a key that left the set between the two
-// reads is found in the engine.
-func (d *decider) existing(ctx context.Context, w *inflightWrite, pks []PK) ([]PK, error) {
-	if len(pks) == 0 {
-		return nil, nil
+// decidePut returns the keys of pks that currently exist (in any partition), in
+// the order of pks. Rule B: inflightSet first, then engine without value decoding.
+func (d *decider) decidePut(ctx context.Context, w *inflightWrite, pks []PK) ([]PK, error) {
+	states := d.inflight.statesAhead(w)
+	if len(states) == 0 {
+		// Common hot path: no key has a predecessor in inflightSet; engine
+		// answers alone with zero value decoding.
+		return d.probePresent(ctx, pks)
 	}
-	// A WaitUntil after the check before the registration raises the time
-	// tick that the writes wait for. The engine may then miss keys, so this
-	// write waits too: the caller removes its registration.
-	if err := d.waitError(); err != nil {
-		return nil, err
-	}
-	inSet := d.inflight.keysAhead(w)
-	var probe []PK
+	var toProbe []PK
 	for _, pk := range pks {
-		if _, ok := inSet[pk.lockKey()]; !ok {
-			probe = append(probe, pk)
+		if _, ok := states[pk]; !ok {
+			toProbe = append(toProbe, pk)
 		}
 	}
-	if len(probe) == len(pks) && len(probe) > 0 {
-		// The common case: no key is in the set, the engine answers alone.
-		return d.probe(ctx, probe)
-	}
-	inEngine, err := d.probe(ctx, probe)
+	inEngine, err := d.probePresent(ctx, toProbe)
 	if err != nil {
 		return nil, err
 	}
 	var present []PK
 	j := 0
 	for _, pk := range pks {
-		if _, ok := inSet[pk.lockKey()]; ok {
-			present = append(present, pk)
+		if st, ok := states[pk]; ok {
+			if st.kind == KindPut {
+				present = append(present, pk)
+			}
 			continue
 		}
 		if j < len(inEngine) && pk == inEngine[j] {
@@ -184,12 +234,52 @@ func (d *decider) existing(ctx context.Context, w *inflightWrite, pks []PK) ([]P
 	return present, nil
 }
 
-// errValueCountMismatch reports an engine whose MultiGet result does not align with the keys.
-var errValueCountMismatch = errors.New("primary key index engine returned a wrong number of values")
+// decideDelete returns the strictly ascending indices into pks whose current
+// live row resides in targetPartID. Rule B: inflightSet first, then engine with
+// codec.DecodePKEntry.
+func (d *decider) decideDelete(ctx context.Context, w *inflightWrite, pks []PK, targetPartID int64) ([]int, error) {
+	states := d.inflight.statesAhead(w)
+	var toProbe []PK
+	var toProbeIdx []int
+	if len(states) == 0 {
+		toProbe = pks
+	} else {
+		for i, pk := range pks {
+			if _, ok := states[pk]; !ok {
+				toProbe = append(toProbe, pk)
+				toProbeIdx = append(toProbeIdx, i)
+			}
+		}
+	}
 
-// probe returns the keys of pks that the engine holds, in the order of pks.
+	engineMatched, err := d.probePartitionMatch(ctx, toProbe, targetPartID)
+	if err != nil {
+		return nil, err
+	}
+	if len(states) == 0 {
+		return engineMatched, nil
+	}
+
+	var matched []int
+	ej := 0
+	for i, pk := range pks {
+		if st, ok := states[pk]; ok {
+			if st.kind == KindPut && st.partID == targetPartID {
+				matched = append(matched, i)
+			}
+			continue
+		}
+		if ej < len(engineMatched) && toProbeIdx[engineMatched[ej]] == i {
+			matched = append(matched, i)
+			ej++
+		}
+	}
+	return matched, nil
+}
+
+// probePresent returns the keys of pks that the engine holds, in the order of pks.
 // Only the presence of a key matters, so the values are not decoded.
-func (d *decider) probe(ctx context.Context, pks []PK) ([]PK, error) {
+func (d *decider) probePresent(ctx context.Context, pks []PK) ([]PK, error) {
 	if len(pks) == 0 {
 		return nil, nil
 	}
@@ -213,6 +303,39 @@ func (d *decider) probe(ctx context.Context, pks []PK) ([]PK, error) {
 	return present, nil
 }
 
+// probePartitionMatch returns the strictly ascending indices into pks whose
+// stored PKEntry in engine has PartitionID == targetPartID.
+func (d *decider) probePartitionMatch(ctx context.Context, pks []PK, targetPartID int64) ([]int, error) {
+	if len(pks) == 0 {
+		return nil, nil
+	}
+	keys := make([][]byte, len(pks))
+	for i, pk := range pks {
+		keys[i] = pk.Encode()
+	}
+	values, err := d.eng.MultiGet(ctx, keys)
+	if err != nil {
+		return nil, err
+	}
+	if len(values) != len(keys) {
+		return nil, errors.Wrapf(errValueCountMismatch, "%d values for %d keys", len(values), len(keys))
+	}
+	var matched []int
+	for i, val := range values {
+		if val == nil {
+			continue
+		}
+		entry, err := codec.DecodePKEntry(val)
+		if err != nil {
+			return nil, errors.Wrapf(err, "decode pk entry for vchannel %s", d.vchannel)
+		}
+		if entry.PartitionID == targetPartID {
+			matched = append(matched, i)
+		}
+	}
+	return matched, nil
+}
+
 func (d *decider) Close() {
 	d.closed.Store(true)
 	d.stopOnce.Do(func() { close(d.stop) })
@@ -222,31 +345,36 @@ func (i *WriteIntent) CompanionDeletePKs() []PK {
 	return i.companionDeletePKs
 }
 
+func (i *WriteIntent) MatchedIndices() []int {
+	return i.matchedIndices
+}
+
 func (i *WriteIntent) LockWait() time.Duration {
 	return i.lockWait
 }
 
 func (i *WriteIntent) Appended(tt uint64) {
 	i.resolve()
-	if i.write != nil {
-		i.d.inflight.commit(i.write, tt)
+	if i.write == nil {
+		if i.zeroMatch {
+			panic("primary key index zero-match delete intent cannot be marked appended")
+		}
+		return
 	}
+	if tt == 0 {
+		panic("primary key index write intent marked appended without a time tick")
+	}
+	if i.kind == KindDelete {
+		i.d.inflight.commitSubset(i.write, i.matchedIndices, tt)
+		return
+	}
+	i.d.inflight.commit(i.write, tt)
 }
 
 func (i *WriteIntent) NotAppended() {
 	i.resolve()
 	if i.write != nil {
 		i.d.inflight.abort(i.write)
-	}
-}
-
-func (i *WriteIntent) InDoubt(tt uint64) {
-	i.resolve()
-	if tt == 0 {
-		panic("primary key index intent marked in doubt without a time tick")
-	}
-	if i.write != nil {
-		i.d.inflight.markInDoubt(i.write, tt)
 	}
 }
 
@@ -263,9 +391,12 @@ func (i *WriteIntent) resolve() {
 // the downstream append: observe may apply a write as soon as its append is
 // acknowledged, which can be before the append returns, so an entry enqueued
 // after the append could be left in the set forever.
-func (i *WriteIntent) acquire(ctx context.Context, pks []PK) error {
+func (i *WriteIntent) acquire(ctx context.Context, kind WriteKind, pks []PK, partIDs []int64) error {
 	start := time.Now()
-	w, ahead := i.d.inflight.enqueue(pks)
+	w, ahead, err := i.d.inflight.enqueue(kind, pks, partIDs)
+	if err != nil {
+		return err
+	}
 	if err := i.d.inflight.waitAhead(ctx, w, ahead); err != nil {
 		return err
 	}
@@ -275,7 +406,7 @@ func (i *WriteIntent) acquire(ctx context.Context, pks []PK) error {
 }
 
 // abort removes the in-flight entry of a decision that failed before anything
-// was appended.
+// was appended (or of a zero-match KindDelete).
 func (i *WriteIntent) abort() {
 	i.d.inflight.abort(i.write)
 	i.write = nil
