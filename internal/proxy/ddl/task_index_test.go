@@ -569,12 +569,13 @@ func Test_parseIndexParams_DiskANNBuildParameterPrecedence(t *testing.T) {
 		for key, value := range map[string]any{
 			indexparams.MaxDegreeKey: 32, indexparams.SearchListSizeKey: 64,
 			indexparams.PQCodeBudgetRatioKey: 0.0625, indexparams.NumBuildThreadRatioKey: 0.5,
-			indexparams.SearchCacheBudgetRatioKey: 0.05,
+			indexparams.SearchCacheBudgetRatioKey: 0.5,
 		} {
 			t.Run(codec+"/"+key, func(t *testing.T) {
 				params := paramtable.Get()
 				for _, name := range []string{params.AutoIndexConfig.Enable.Key, params.KnowhereConfig.Enable.Key} {
-					t.Cleanup(func() { params.Reset(name) })
+					k := name
+					t.Cleanup(func() { params.Reset(k) })
 				}
 				require.NoError(t, params.Save(params.AutoIndexConfig.Enable.Key, "false"))
 				require.NoError(t, params.Save(params.KnowhereConfig.Enable.Key, "true"))
@@ -595,7 +596,7 @@ func Test_parseIndexParams_DiskANNBuildParameterPrecedence(t *testing.T) {
 				want, err := funcutil.JSONToMap(string(requestJSON))
 				require.NoError(t, err)
 				assert.Equal(t, want[key], funcutil.KeyValuePair2Map(task.newIndexParams)[key])
-				prepared, err := indexparams.UpdateDiskIndexBuildParams(params, task.newIndexParams, task.newExtraParams)
+				prepared, err := indexparams.UpdateDiskIndexBuildParams(params, task.newIndexParams)
 				require.NoError(t, err)
 				built := funcutil.KeyValuePair2Map(prepared)
 				assert.Equal(t, want[key], built[key])
