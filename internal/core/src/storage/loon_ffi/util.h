@@ -166,3 +166,8 @@ arrow::Status
 InitCredentialBrokerPolicy(const std::string& endpoints_json);
 arrow::Status
 CheckCredentialBrokerEndpoint(const std::string& endpoint);
+// Server-owned startup policy for External Table specs that read with this
+// process's own cloud identity (use_iam, role_arn or gcp_target_service_account
+// without a Broker). Denied until set to true.
+void
+SetExternalServerIdentityAllowed(bool allowed);
