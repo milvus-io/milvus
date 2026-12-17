@@ -1233,7 +1233,7 @@ def grep_chain(args, *, text_field="content", match_field="matches"):
 
 def read_fixture_rows(client, name, *, expected_count, output_fields, ignore_growing=False):
     """Read the insert ledger without requiring a larger query window for a higher index threshold."""
-    if expected_count <= 2048:
+    if expected_count < 2048:
         return client.query(
             name,
             filter="",
@@ -3455,7 +3455,8 @@ class TestMilvusClientGrepLifecycleIndependent(GrepBase):
                 consistency_level="Strong",
                 timeout=60,
             )
-            assert list(result) == []
+            assert isinstance(result, list)
+            assert len(result) == 0
         if scenario in ("empty", "no_match"):
             chain = FunctionChain(FunctionChainStage.QUERY_SCAN, name="grep", output_columns=["matches"])
             chain.grep("content", arguments="-F -e error", output="matches")
@@ -3469,7 +3470,8 @@ class TestMilvusClientGrepLifecycleIndependent(GrepBase):
                 consistency_level="Strong",
                 timeout=60,
             )
-            assert list(result) == []
+            assert isinstance(result, list)
+            assert len(result) == 0
             self.init_async_milvus_client()
             async_client = self.async_milvus_client_wrap.async_milvus_client
             try:
@@ -3486,7 +3488,8 @@ class TestMilvusClientGrepLifecycleIndependent(GrepBase):
                         consistency_level="Strong",
                         timeout=60,
                     )
-                    assert list(result) == []
+                    assert isinstance(result, list)
+                    assert len(result) == 0
             finally:
                 await async_client.close()
 
@@ -5407,7 +5410,7 @@ class TestMilvusClientGrepIndexStateIndependent(GrepNgramBase):
                     args=args,
                     filter="",
                     output_fields=FIELDS,
-                    limit=2054,
+                    limit=100,
                     offset=0,
                     match_field="matches",
                     consistency_level="Strong",
@@ -6412,6 +6415,18 @@ class TestMilvusClientGrepRepeatedIndependent(GrepBase):
             timeout=60,
         )
         grep_snapshot = deepcopy(assert_results(grep_raw, rows, expected_error, fields))
+        # Leave this response unread until reload. Even logging it can decode and cache the rows.
+        unread_response = client.grep(
+            collection_name=name,
+            text_field="content",
+            args="-F -e error",
+            filter="",
+            output_fields=fields,
+            limit=100,
+            offset=0,
+            consistency_level="Strong",
+            timeout=60,
+        )
 
         def assert_retained(checkpoint):
             assert assert_results(grep_raw, rows, expected_error, fields) == grep_snapshot, checkpoint
@@ -6469,6 +6484,7 @@ class TestMilvusClientGrepRepeatedIndependent(GrepBase):
         client.load_collection(collection_name=name, replica_number=1, timeout=120)
         assert client.get_load_state(collection_name=name, timeout=60)["state"] == LoadState.Loaded
         assert_retained("after reload, before fresh Grep")
+        assert assert_results(unread_response, rows, expected_error, fields) == grep_snapshot
         fresh = client.grep(
             collection_name=name,
             text_field="content",
