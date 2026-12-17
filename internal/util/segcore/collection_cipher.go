@@ -47,6 +47,30 @@ func (entry *collectionCipherEntry) unlock(ez hookutil.EZ) {
 	entry.mu.Unlock()
 }
 
+// Serialize key lookup and publication with the last release for this EZ.
+func refreshCollectionCipherContextLocked(properties []*commonpb.KeyValuePair, ez *hookutil.EZ) error {
+	pluginContext, err := hookutil.GetCollectionPluginContext(properties, ez.CollectionID)
+	if err != nil {
+		return err
+	}
+	return PutOrRefPluginContext(ez, pluginContext.GetEncryptionKey())
+}
+
+// RefreshCollectionCipherContext updates a live collection's keyset without
+// acquiring another native collection reference.
+func RefreshCollectionCipherContext(properties []*commonpb.KeyValuePair, collectionID int64) error {
+	ez := hookutil.GetEzByCollProperties(properties, collectionID)
+	if ez == nil {
+		return nil
+	}
+	entry := lockCollectionCipherEntry(*ez)
+	defer entry.unlock(*ez)
+	if entry.refs == 0 {
+		return nil
+	}
+	return refreshCollectionCipherContextLocked(properties, ez)
+}
+
 func acquireCollectionCipherContext(properties []*commonpb.KeyValuePair, collectionID int64) (func(), error) {
 	ez := hookutil.GetEzByCollProperties(properties, collectionID)
 	if ez == nil {
@@ -54,14 +78,9 @@ func acquireCollectionCipherContext(properties []*commonpb.KeyValuePair, collect
 	}
 	entry := lockCollectionCipherEntry(*ez)
 	defer entry.unlock(*ez)
-	if entry.refs == 0 {
-		pluginContext, err := hookutil.GetCollectionPluginContext(properties, collectionID)
-		if err != nil {
-			return nil, err
-		}
-		if err := PutOrRefPluginContext(ez, pluginContext.GetEncryptionKey()); err != nil {
-			return nil, err
-		}
+	// EZ keys can rotate while earlier Views still hold the context.
+	if err := refreshCollectionCipherContextLocked(properties, ez); err != nil {
+		return nil, err
 	}
 	entry.refs++
 	return func() {

@@ -150,7 +150,8 @@ func (m *collectionManager) PutOrRef(collectionID int64, schema *schemapb.Collec
 	}
 	mlog.Debug(context.TODO(), "new collection created", mlog.Int64("collectionID", collectionID))
 
-	collection.Ref(1)
+	// newCollection already refreshed the cipher context for this binding.
+	collection.refCount.Inc()
 	m.collections[collectionID] = collection
 	m.updateMetric()
 	return nil
@@ -657,7 +658,12 @@ func (c *Collection) GetLoadType() querypb.LoadType {
 }
 
 func (c *Collection) Ref(count uint32) uint32 {
-	return c.refCount.Add(count)
+	refs := c.refCount.Add(count)
+	if err := segcore.RefreshCollectionCipherContext(c.Schema().GetProperties(), c.ID()); err != nil {
+		mlog.Error(context.TODO(), "failed to refresh collection cipher context",
+			mlog.FieldCollectionID(c.ID()), mlog.Err(err))
+	}
+	return refs
 }
 
 func (c *Collection) Unref(count uint32) uint32 {

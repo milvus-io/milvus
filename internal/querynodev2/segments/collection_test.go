@@ -17,6 +17,7 @@
 package segments
 
 import (
+	"context"
 	"fmt"
 	"runtime"
 	"sync"
@@ -25,19 +26,24 @@ import (
 	"time"
 
 	"github.com/bytedance/mockey"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -1014,6 +1020,39 @@ func (s *CollectionManagerSuite) TestRef() {
 	})
 }
 
+func TestCollectionRefRefreshesCipherContext(t *testing.T) {
+	paramtable.Init()
+	mockey.PatchConvey("a reused QueryView runtime keeps its reference even if refresh fails", t, func() {
+		const id = int64(991908)
+		schema := mock_segcore.GenTestCollectionSchema("encrypted", schemapb.DataType_Int64, false)
+		schema.Properties = []*commonpb.KeyValuePair{{Key: common.EncryptionEzIDKey, Value: "19"}}
+		manager := NewQueryViewCollectionManager()
+		lookup := mockey.Mock(hookutil.GetCollectionPluginContext).Return(nil, merr.ErrServiceUnavailable).Build()
+		register := mockey.Mock(segcore.PutOrRefPluginContext).Return(nil).Build()
+		unref := mockey.Mock(segcore.UnRefPluginContext).Return(nil).Build()
+
+		require.ErrorIs(t, manager.PutOrRef(id, schema, nil, nil), merr.ErrServiceUnavailable)
+		require.Nil(t, manager.Get(id))
+		lookup.Return(&indexcgopb.StoragePluginContext{EncryptionKey: "K1"}, nil)
+		require.NoError(t, manager.PutOrRef(id, schema, nil, nil))
+		require.Equal(t, 1, register.Times(), "creation already supplied the keyset")
+		require.True(t, manager.Ref(id, 1))
+		require.Equal(t, 2, register.Times(), "reusing a runtime must refresh its keyset")
+
+		lookup.Return(nil, merr.ErrServiceUnavailable)
+		logged := mockey.Mock(mlog.Error).To(func(_ context.Context, _ string, fields ...mlog.Field) {
+			require.Contains(t, fields, mlog.FieldCollectionID(id))
+			require.Contains(t, fields, mlog.Err(merr.ErrServiceUnavailable))
+		}).Build()
+		require.Equal(t, uint32(4), manager.Get(id).Ref(2))
+		require.Equal(t, 1, logged.Times())
+		require.False(t, manager.Unref(id, 3))
+		require.Zero(t, unref.Times())
+		require.True(t, manager.Unref(id, 1))
+		require.Equal(t, 1, unref.Times())
+	})
+}
+
 func (s *CollectionManagerSuite) TestUnref() {
 	s.Run("unref_non_existing_collection", func() {
 		// Unref on non-existing collection should return true
@@ -1081,6 +1120,18 @@ func (s *CollectionManagerSuite) TestPutOrRef() {
 			LoadType: querypb.LoadType_LoadCollection,
 		})
 		s.NoError(err)
+	})
+
+	s.Run("refresh_when_another_caller_won_creation", func() {
+		// Simulate a miss before the existing collection becomes visible under the write lock.
+		defer mockey.Mock((*collectionManager).acquireCollectionLease).Return(nil, false).Build().UnPatch()
+		refresh := mockey.Mock(segcore.RefreshCollectionCipherContext).Return(nil).Build()
+		defer refresh.UnPatch()
+		collection := s.cm.Get(1)
+		refs := collection.refCount.Load()
+		s.Require().NoError(s.cm.PutOrRef(1, collection.Schema(), nil, nil))
+		s.Equal(1, refresh.Times())
+		s.Equal(refs+1, collection.refCount.Load())
 	})
 }
 
