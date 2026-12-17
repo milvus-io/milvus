@@ -730,7 +730,7 @@ func (s *globalTaskScheduler) updateTaskTimeMetrics() {
 		queueingTime := time.Since(task.GetTaskTime(taskcommon.TimeQueue))
 		// Capped builds are covered by the rate-limited admission log.
 		if queueingTime > paramtable.Get().DataCoordCfg.TaskSlowThreshold.GetAsDuration(time.Second) &&
-			!(taskType == taskcommon.Index && indexBlocked) {
+			(taskType != taskcommon.Index || !indexBlocked) {
 			mlog.Warn(s.ctx, "task queueing time is too long", mlog.FieldTaskID(taskID),
 				mlog.Int64("queueing time(ms)", queueingTime.Milliseconds()))
 		}
