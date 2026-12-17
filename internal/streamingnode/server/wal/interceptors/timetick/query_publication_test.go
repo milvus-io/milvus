@@ -66,6 +66,9 @@ func TestQueryMVCCPublishesBeforeConfirmationDelivery(t *testing.T) {
 						defer cancel()
 						err := operator.sendTsMsgToWAL(ctx, 200, id, persisted, func(context.Context, message.MutableMessage) (message.MessageID, error) {
 							checkPublication()
+							after, through := cm.QueryMVCC().EmptyRange()
+							require.EqualValues(t, 100, after)
+							require.EqualValues(t, 100, through)
 							require.Zero(t, appended.Times(), "WAB cannot deliver the prefix before confirmation append")
 							if stopped {
 								// A terminal append failure ends the writer; backend timeouts
@@ -75,13 +78,22 @@ func TestQueryMVCCPublishesBeforeConfirmationDelivery(t *testing.T) {
 							}
 							return id, nil
 						})
+						after, through := cm.QueryMVCC().EmptyRange()
 						if stopped {
+							require.EqualValues(t, 100, after)
+							require.EqualValues(t, 100, through)
 							require.ErrorIs(t, err, context.Canceled)
 							require.Zero(t, appended.Times())
 							require.Zero(t, operator.lastPublishedTick, "scoped requests must not complete before delivery")
 							require.Equal(t, persisted, !operator.ackDetails.Empty())
 						} else {
 							require.NoError(t, err)
+							require.EqualValues(t, 200, through)
+							if persisted {
+								require.Equal(t, through, after)
+							} else {
+								require.EqualValues(t, 100, after)
+							}
 							require.Equal(t, 1, appended.Times())
 							require.True(t, operator.ackDetails.Empty())
 							require.EqualValues(t, 200, operator.lastPublishedTick)

@@ -26,6 +26,9 @@ type Publisher struct {
 	cleanupChanged chan struct{}
 
 	mu            sync.Mutex
+	emptyAfter    uint64
+	emptyThrough  uint64
+	viewRevision  uint64
 	checkpoint    *streamingpb.WALCheckpoint
 	views         map[qviews.QueryViewKey]*viewpb.QueryViewOfShard
 	subscriptions map[int64]*Subscription
@@ -54,6 +57,17 @@ func (p *Publisher) SetQueryMVCC(manager *mvcc.QueryMVCCManager) {
 }
 
 func (p *Publisher) notifyLocked() { close(p.changed); p.changed = make(chan struct{}) }
+
+// PublishEmptyRange coalesces confirmations without refreshing the MVCC seed.
+func (p *Publisher) PublishEmptyRange(after, through uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || len(p.subscriptions) == 0 || (through <= p.emptyThrough && after <= p.emptyAfter) {
+		return
+	}
+	p.emptyAfter, p.emptyThrough = after, through
+	p.notifyLocked()
+}
 
 func (p *Publisher) PublishCheckpoint(cp *streamingpb.WALCheckpoint) {
 	p.mu.Lock()
@@ -88,6 +102,7 @@ func (p *Publisher) PublishView(view *viewpb.QueryViewOfShard, state viewpb.Quer
 		// definition even when the target state has not changed.
 		p.views[key] = viewWithState(view, state)
 	}
+	p.viewRevision++
 	p.notifyLocked()
 }
 
@@ -100,7 +115,13 @@ func (p *Publisher) Subscribe(id int64) (*Subscription, *streamingpb.WALReplicaS
 		return nil, nil, io.EOF
 	}
 	if old := p.subscriptions[id]; old != nil {
-		close(old.done)
+		p.removeSubscriptionLocked(old)
+	}
+	// Attach before sampling so a concurrent confirmation is either in the
+	// snapshot or delivered to Next. No listener is needed without readers.
+	if len(p.subscriptions) == 0 && p.queryMVCC != nil {
+		p.queryMVCC.SetEmptyRangeListener(p.PublishEmptyRange)
+		p.emptyAfter, p.emptyThrough = p.queryMVCC.EmptyRange()
 	}
 	s := &Subscription{publisher: p, id: id, done: make(chan struct{}), reports: make(map[qviews.QueryViewKey]viewpb.QueryViewState)}
 	p.subscriptions[id] = s
@@ -114,10 +135,14 @@ type Subscription struct {
 	id            int64
 	done          chan struct{}
 	previous      map[qviews.QueryViewKey]*viewpb.QueryViewOfShard
+	viewRevision  uint64
 	checkpoint    *streamingpb.WALCheckpoint
 	floor         uint64
 	floorReported bool
 	reports       map[qviews.QueryViewKey]viewpb.QueryViewState
+
+	sentEmptyAfter   uint64
+	sentEmptyThrough uint64
 }
 
 func (s *Subscription) diffLocked() *streamingpb.WALReplicaState {
@@ -130,6 +155,15 @@ func (s *Subscription) diffLocked() *streamingpb.WALReplicaState {
 		change.Checkpoint = p.checkpoint
 		s.checkpoint = p.checkpoint
 	}
+	if s.sentEmptyAfter != p.emptyAfter || s.sentEmptyThrough != p.emptyThrough {
+		change.EmptyAfter, change.EmptyThrough = p.emptyAfter, p.emptyThrough
+		s.sentEmptyAfter, s.sentEmptyThrough = p.emptyAfter, p.emptyThrough
+	}
+	// Heartbeats must not scan and clone every active view.
+	if s.previous != nil && s.viewRevision == p.viewRevision {
+		return change
+	}
+	s.viewRevision = p.viewRevision
 	for key, signal := range p.views {
 		if s.previous[key] != signal {
 			change.QueryViews = append(change.QueryViews, signal)
@@ -155,7 +189,7 @@ func (s *Subscription) Next(ctx context.Context) (*streamingpb.WALReplicaState, 
 		changes := s.diffLocked()
 		changed := p.changed
 		p.mu.Unlock()
-		if changes.Checkpoint != nil || len(changes.QueryViews) > 0 {
+		if changes.EmptyThrough != 0 || changes.Checkpoint != nil || len(changes.QueryViews) > 0 {
 			return changes, nil
 		}
 		select {
@@ -251,9 +285,16 @@ func (s *Subscription) Close() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.subscriptions[s.id] == s {
-		delete(p.subscriptions, s.id)
-		close(s.done)
+		p.removeSubscriptionLocked(s)
 		p.notifyReportsLocked()
+	}
+}
+
+func (p *Publisher) removeSubscriptionLocked(s *Subscription) {
+	delete(p.subscriptions, s.id)
+	close(s.done)
+	if len(p.subscriptions) == 0 && p.queryMVCC != nil {
+		p.queryMVCC.SetEmptyRangeListener(nil)
 	}
 }
 
@@ -262,9 +303,8 @@ func (p *Publisher) Close() {
 	defer p.mu.Unlock()
 	p.closed = true
 	for _, s := range p.subscriptions {
-		close(s.done)
+		p.removeSubscriptionLocked(s)
 	}
-	clear(p.subscriptions)
 	p.notifyReportsLocked()
 	clear(p.views)
 	p.checkpoint = nil
@@ -283,8 +323,7 @@ func (p *Publisher) SetMembers(topology *streamingpb.WALReplicaTopology, confirm
 	}
 	for id, s := range p.subscriptions {
 		if !p.members[id] {
-			delete(p.subscriptions, id)
-			close(s.done)
+			p.removeSubscriptionLocked(s)
 		}
 	}
 	if confirmed && (!p.confirmed || topology.GetRevision() != p.topology.GetRevision()) {

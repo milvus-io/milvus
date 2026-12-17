@@ -11,6 +11,44 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 )
 
+func TestQueryMVCCEmptyRange(t *testing.T) {
+	cm := NewQueryMVCCManager(90)
+	cm.ApplyRecoveryBarrier("v", 100)
+	after, through := cm.EmptyRange()
+	require.EqualValues(t, 100, after)
+	require.Equal(t, after, through)
+
+	var calls int
+	cm.SetEmptyRangeListener(func(after, through uint64) {
+		// Subscribe also reads the manager from the publisher side.
+		gotAfter, gotThrough := cm.EmptyRange()
+		require.Equal(t, after, gotAfter)
+		require.Equal(t, through, gotThrough)
+		calls++
+	})
+	cm.Publish(nil, 120, nil)
+	cm.Confirm(120, false)
+	insert := createQueryTestMessage(t, 140, "v", message.MessageTypeInsert, false, true)
+	publishQueryTestPrefix(t, cm, 150, insert)
+	// Query publication leads confirmation. Do not expose the insert as idle
+	// if a subscription starts while the physical append is in flight.
+	after, through = cm.EmptyRange()
+	require.EqualValues(t, 100, after)
+	require.EqualValues(t, 120, through)
+	cm.Confirm(150, true)
+	cm.SetEmptyRangeListener(nil)
+	cm.Publish(nil, 200, nil)
+	cm.Confirm(200, false)
+	cm.Confirm(130, true)
+	after, through = cm.EmptyRange()
+	require.EqualValues(t, 150, after)
+	require.EqualValues(t, 200, through)
+	require.Equal(t, 2, calls)
+	pair, ok := cm.Snapshot("v", 200)
+	require.True(t, ok)
+	require.Equal(t, QueryVChannelMVCC{GrowingTimetick: 140, TransformingTimetick: 100}, pair)
+}
+
 func TestReplicaQueryMVCCBaseline(t *testing.T) {
 	cm := NewReplicaQueryMVCCManager(100)
 	observe := func(tick uint64, vc string, kind message.MessageType) {

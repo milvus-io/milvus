@@ -14,9 +14,11 @@ import (
 
 func NewQueryMVCCManager(recoveryTimeTick uint64) *QueryMVCCManager {
 	cm := &QueryMVCCManager{
-		through:   recoveryTimeTick,
-		frontiers: make(map[string]QueryVChannelMVCC),
-		pending:   make(map[string]uint64),
+		through:          recoveryTimeTick,
+		persistedThrough: recoveryTimeTick,
+		confirmedThrough: recoveryTimeTick,
+		frontiers:        make(map[string]QueryVChannelMVCC),
+		pending:          make(map[string]uint64),
 	}
 	cm.throughNotifier.Advance(recoveryTimeTick)
 	return cm
@@ -34,6 +36,12 @@ type QueryMVCCManager struct {
 	pendingAll      uint64
 	through         uint64
 	throughNotifier syncutil.WatermarkNotifier
+
+	// Publish precedes the confirmation append. Only completed confirmations
+	// can certify an empty suffix for a reader of the physical WAL.
+	persistedThrough uint64
+	confirmedThrough uint64
+	onEmptyRange     func(after, through uint64)
 }
 
 // ApplyRecoveryBarrier runs for live channels before append admission opens.
@@ -42,6 +50,8 @@ func (cm *QueryMVCCManager) ApplyRecoveryBarrier(channel string, tick uint64) {
 	cm.mu.Lock()
 	cm.frontiers[channel] = QueryVChannelMVCC{GrowingTimetick: tick, TransformingTimetick: tick}
 	cm.through = max(cm.through, tick)
+	cm.persistedThrough = max(cm.persistedThrough, tick)
+	cm.confirmedThrough = max(cm.confirmedThrough, tick)
 	published := cm.through
 	cm.mu.Unlock()
 	cm.throughNotifier.Advance(published)

@@ -60,14 +60,14 @@ func (w *roWALAdaptorImpl) resolveQueryPlanMVCC(ctx context.Context, req *viewpb
 		return nil, viewerror.NewUnknownError("query plan request misses mvcc source")
 	}
 	if floor > 0 {
-		if err := w.WaitThrough(ctx, floor); err != nil {
+		if err := w.replicaBuffer.WaitQueryThrough(ctx, floor); err != nil {
 			if errors.Is(err, io.EOF) {
 				return nil, viewerror.NewOnShutdownError("query replica WAL is unavailable")
 			}
 			return nil, err
 		}
 	}
-	if w.Through() == 0 {
+	if w.replicaBuffer.QueryThrough() == 0 {
 		return nil, viewerror.NewViewNotFound("query mvcc for vchannel %s is unavailable", vc)
 	}
 	current, ok := w.queryMVCC.ReplicaSnapshot(vc, barrier)

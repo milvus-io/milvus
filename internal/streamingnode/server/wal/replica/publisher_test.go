@@ -192,6 +192,99 @@ func TestPendingSealVersionAcrossSkippedVersions(t *testing.T) {
 	check(false)
 }
 
+func TestPublisherEmptyRange(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	p := NewPublisher(nil)
+	defer p.Close()
+	writer := mvcc.NewQueryMVCCManager(100)
+	writer.ApplyRecoveryBarrier("v", 100)
+	p.SetQueryMVCC(writer)
+	p.SetMembers(&streamingpb.WALReplicaTopology{WriterReplicaId: 1, Members: []*streamingpb.WALReplicaPlacement{{WalReplicaId: 2}}}, true)
+	publish := func(tick uint64, persisted bool) {
+		writer.Publish(nil, tick, nil)
+		writer.Confirm(tick, persisted)
+	}
+	changed := p.changed
+	publish(200, false)
+	p.PublishEmptyRange(100, 200)
+	require.Equal(t, changed, p.changed)
+	require.Zero(t, p.emptyThrough)
+
+	sub, frame, err := p.Subscribe(2)
+	require.NoError(t, err)
+	require.EqualValues(t, 200, frame.MvccThrough)
+	require.EqualValues(t, 100, frame.VchannelMvcc["v"].GrowingTimetick)
+	require.EqualValues(t, 100, frame.EmptyAfter)
+	require.EqualValues(t, 200, frame.EmptyThrough)
+	publish(250, true)
+	publish(300, false)
+	delta, err := sub.Next(ctx)
+	require.NoError(t, err)
+	raw, err := proto.Marshal(delta)
+	require.NoError(t, err)
+	var decoded streamingpb.WALReplicaState
+	require.NoError(t, proto.Unmarshal(raw, &decoded))
+	require.EqualValues(t, 250, decoded.GetEmptyAfter())
+	require.EqualValues(t, 300, decoded.GetEmptyThrough())
+	require.Zero(t, decoded.GetMvccThrough())
+	require.Empty(t, decoded.GetVchannelMvcc())
+	require.Nil(t, decoded.GetCheckpoint())
+	require.Empty(t, decoded.GetQueryViews())
+
+	changed = p.changed
+	p.PublishEmptyRange(250, 300)
+	p.PublishEmptyRange(100, 200)
+	require.Equal(t, changed, p.changed)
+	p.PublishCheckpoint(&streamingpb.WALCheckpoint{TimeTick: 250})
+	checkpoint, err := sub.Next(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, 300, checkpoint.MvccThrough)
+	require.Zero(t, checkpoint.EmptyThrough)
+	require.Zero(t, checkpoint.EmptyAfter)
+
+	sub.Close()
+	changed = p.changed
+	publish(400, false)
+	require.Equal(t, changed, p.changed)
+	_, frame, err = p.Subscribe(2)
+	require.NoError(t, err)
+	require.EqualValues(t, 250, frame.EmptyAfter)
+	require.EqualValues(t, 400, frame.EmptyThrough)
+	p.Close()
+	publish(500, false)
+	p.PublishEmptyRange(250, 500)
+	require.EqualValues(t, 400, p.emptyThrough)
+}
+
+func TestPublisherEmptyRangeConcurrentSubscribe(t *testing.T) {
+	p := NewPublisher(nil)
+	writer := mvcc.NewQueryMVCCManager(100)
+	p.SetQueryMVCC(writer)
+	p.SetMembers(&streamingpb.WALReplicaTopology{WriterReplicaId: 1, Members: []*streamingpb.WALReplicaPlacement{{WalReplicaId: 2}}}, true)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	for tick := uint64(101); tick <= 120; tick++ {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			writer.Publish(nil, tick, nil)
+			writer.Confirm(tick, false)
+		}()
+		sub, frame, err := p.Subscribe(2)
+		require.NoError(t, err)
+		if frame.EmptyThrough < tick {
+			frame, err = sub.Next(ctx)
+			require.NoError(t, err)
+		}
+		require.Equal(t, tick, frame.EmptyThrough)
+		require.EqualValues(t, 100, frame.EmptyAfter)
+		sub.Close()
+		<-done
+	}
+	p.Close()
+}
+
 func TestReplicaQueryMVCCWatchWire(t *testing.T) {
 	publisher := NewPublisher(&streamingpb.WALCheckpoint{TimeTick: 50})
 	defer publisher.Close()
@@ -218,6 +311,8 @@ func TestReplicaQueryMVCCWatchWire(t *testing.T) {
 	require.NoError(t, err)
 	defer sub.Close()
 	apply(frame)
+	require.EqualValues(t, 60, frame.EmptyAfter)
+	require.EqualValues(t, 60, frame.EmptyThrough)
 	pair, ok := reader.ReplicaSnapshot("v", 0)
 	require.True(t, ok)
 	require.EqualValues(t, 50, pair.GrowingTimetick)

@@ -463,11 +463,11 @@ For detailed per-node state machine analysis (entry conditions, automatic behavi
 
 ### StreamingNode session routing
 
-The query client requests a plan by VChannel with request-local routing constraints. The primary
-WAL owner performs [replica selection](query/replica_discovery.md) and returns
+The query client requests a plan by VChannel with request-local routing constraints. The selected
+WAL replica performs [replica selection](query/replica_discovery.md) and returns
 the actual ShardID and View version.
 Strong sampling and `GetMVCCTimestamp` use the advertised writer and its term.
-Bounded sampling also goes to the writer. Routing queries to RO replicas is deferred.
+Non-Strong planning rotates evenly among healthy RW and RO replicas of the PChannel.
 The selected endpoint must cover the guarantee timestamp. Growing-segment execution and requery
 stay on the WAL replica that supplied the plan's MVCC. The next shard plan can select a new endpoint after handoff.
 
