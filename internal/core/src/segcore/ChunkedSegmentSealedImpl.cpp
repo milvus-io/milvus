@@ -2104,7 +2104,7 @@ ApplyOutputUpdates(const SegmentInternalInterface& segment,
                    DataArray& output) {
     const auto& store = segment.GetUpdatesRecord();
     if (!timestamp) {
-        AssertInfo(store.Stats(field).entries == 0,
+        AssertInfo(!store.HasUpdates(field),
                    "updated output field requires a query timestamp");
         return;
     }

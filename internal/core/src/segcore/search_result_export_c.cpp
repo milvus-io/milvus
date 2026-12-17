@@ -1596,6 +1596,7 @@ SplitSearchResultByNQ(CSearchResult input,
             part->segment_ = src.segment_;
             part->read_lease_ = src.read_lease_;
             part->read_snapshot_ = src.read_snapshot_;
+            part->query_timestamp_ = src.query_timestamp_;
             part->resource_pins_ = src.resource_pins_;
             part->growing_index_pin_ = src.growing_index_pin_;
             part->valid_count_ = src.valid_count_;

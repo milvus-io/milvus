@@ -173,13 +173,8 @@ SegmentInternalInterface::ApplyUpdatesWithSchema(
         mask_with_delete(view, count, timestamp);
         std::erase_if(rows, [&](int64_t row) { return deleted[row]; });
     }
-    updates_record_->Apply(fields,
-                           count,
-                           rows,
-                           timestamp,
-                           assignments,
-                           check_cancel,
-                           type() == SegmentType::Sealed);
+    updates_record_->Apply(
+        fields, count, rows, timestamp, assignments, check_cancel);
 }
 
 std::shared_ptr<milvus::exec::SimpleGeometryCache>
@@ -974,8 +969,13 @@ SegmentInternalInterface::Retrieve(
     int64_t size,
     const folly::CancellationToken& cancel_token,
     std::optional<Timestamp> query_timestamp) const {
-    return RetrieveWithSnapshot(
-        CaptureReadSnapshot(), trace_ctx, Plan, offsets, size, cancel_token, query_timestamp);
+    return RetrieveWithSnapshot(CaptureReadSnapshot(),
+                                trace_ctx,
+                                Plan,
+                                offsets,
+                                size,
+                                cancel_token,
+                                query_timestamp);
 }
 
 std::unique_ptr<proto::segcore::RetrieveResults>

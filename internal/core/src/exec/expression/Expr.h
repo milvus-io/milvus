@@ -670,7 +670,7 @@ class SegmentExpr : public Expr {
     void
     SetQueryTimestamp(Timestamp timestamp) override {
         const auto& records = segment_->GetUpdatesRecord();
-        if (records.Stats(field_id_).entries) {
+        if (records.HasUpdates(field_id_)) {
             skip_view_ = {};
             update_reader_.emplace(segcore::UpdateReadBinding{
                 records, field_id_, timestamp, field_type_, is_nullable_});
@@ -693,8 +693,12 @@ class SegmentExpr : public Expr {
     void
     SelectUpdatedValuePath() {
         if (!has_field_data_at_init_)
-            updated_base_lookup_.emplace(
-                segment_, op_ctx_, field_id_, field_type_, active_count_);
+            updated_base_lookup_.emplace(segment_,
+                                         op_ctx_,
+                                         field_id_,
+                                         field_type_,
+                                         active_count_,
+                                         snapshot_);
         exec_path_ = ExprExecPath::RawData;
     }
 
@@ -754,8 +758,7 @@ class SegmentExpr : public Expr {
                 for (const auto& [i, value] : patches) {
                     validity[i] =
                         !std::holds_alternative<std::monostate>(value);
-                    if (validity[i])
-                        data[i] = UpdateScalar<T>(value);
+                    data[i] = validity[i] ? UpdateScalar<T>(value) : T{};
                 }
                 eval.template operator()<FilterType::random>(
                     data.data(),
@@ -1866,7 +1869,8 @@ class SegmentExpr : public Expr {
                         owned.validity,
                         owned.size,
                         patches,
-                        segment_->get_field_meta(field_id_),
+                        snapshot_ ? snapshot_->GetFieldMeta(field_id_)
+                                  : segment_->get_field_meta(field_id_),
                         candidate_mask);
                     func.template operator()<FilterType::random>(
                         overlay.Data(),
@@ -2728,7 +2732,8 @@ class SegmentExpr : public Expr {
                                 batch.validity,
                                 batch.size,
                                 patches,
-                                segment_->get_field_meta(field_id_),
+                                snapshot_ ? snapshot_->GetFieldMeta(field_id_)
+                                          : segment_->get_field_meta(field_id_),
                                 candidate_mask,
                                 batch.row_id_start - window_start);
                             evaluate_batch(overlay.Data(),
@@ -2846,13 +2851,15 @@ class SegmentExpr : public Expr {
                                                            &res,
                                                            processed_size);
                     if (!patches.empty()) {
-                        overlay.emplace(values,
-                                        batch.validity,
-                                        batch.size,
-                                        patches,
-                                        segment_->get_field_meta(field_id_),
-                                        &res,
-                                        processed_size);
+                        overlay.emplace(
+                            values,
+                            batch.validity,
+                            batch.size,
+                            patches,
+                            snapshot_ ? snapshot_->GetFieldMeta(field_id_)
+                                      : segment_->get_field_meta(field_id_),
+                            &res,
+                            processed_size);
                         values = overlay->Data();
                     }
                 }
@@ -2879,7 +2886,8 @@ class SegmentExpr : public Expr {
         FUNC func,
         const std::function<bool(const Array&)>& eval_array,
         const ValTypes&... values) {
-        return ProcessIndexChunksImpl<T>(func, true, nullptr, eval_array, values...);
+        return ProcessIndexChunksImpl<T>(
+            func, true, nullptr, eval_array, values...);
     }
 
     TargetBitmap
@@ -2935,9 +2943,10 @@ class SegmentExpr : public Expr {
     // existing ownership and slicing protocol.
     std::optional<BitmapValidity>
     FullIndexValidity() const {
-        if (!execute_all_at_once_ || selected_element_level_result_ ||
-            !null_reader_ || !selected_reader_ ||
-            selected_reader_->Count() != active_count_) {
+        // A base posting and its validity do not include visible updates.
+        if (HasUpdates() || !execute_all_at_once_ ||
+            selected_element_level_result_ || !null_reader_ ||
+            !selected_reader_ || selected_reader_->Count() != active_count_) {
             return std::nullopt;
         }
         return null_reader_->SharedValidity();

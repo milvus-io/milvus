@@ -745,13 +745,14 @@ class SegmentInternalInterface : public SegmentInterface {
         std::optional<Timestamp> query_timestamp = std::nullopt) const override;
 
     std::unique_ptr<proto::segcore::RetrieveResults>
-    RetrieveWithSnapshot(const SegmentReadSnapshotPtr& snapshot,
-                         tracer::TraceContext* trace_ctx,
-                         const query::RetrievePlan* Plan,
-                         const int64_t* offsets,
-                         int64_t size,
-                         const folly::CancellationToken& cancel_token,
-                         std::optional<Timestamp> query_timestamp = std::nullopt) const;
+    RetrieveWithSnapshot(
+        const SegmentReadSnapshotPtr& snapshot,
+        tracer::TraceContext* trace_ctx,
+        const query::RetrievePlan* Plan,
+        const int64_t* offsets,
+        int64_t size,
+        const folly::CancellationToken& cancel_token,
+        std::optional<Timestamp> query_timestamp = std::nullopt) const;
 
     // Materialize only PK and timestamp for rows surviving Grep, independently
     // of the output projection. IDs, offsets and timestamp preserve row order.

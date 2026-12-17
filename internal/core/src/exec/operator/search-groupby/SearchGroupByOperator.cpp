@@ -205,7 +205,7 @@ MultiFieldDataGetter::MultiFieldDataGetter(
                               data_type));
         }
         const auto& store = segment.GetUpdatesRecord();
-        if (store.Stats(field_id).entries) {
+        if (store.HasUpdates(field_id)) {
             AssertInfo(timestamp.has_value(),
                        "updated group key requires a query timestamp");
             getter = [base = std::move(getter),
