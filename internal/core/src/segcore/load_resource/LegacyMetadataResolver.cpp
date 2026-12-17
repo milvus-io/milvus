@@ -69,13 +69,45 @@ AppendSizes(Descriptor& dst, const Descriptor& src) {
     }
 }
 
+// A split V2 read still opens the complete physical file.
+uint64_t
+ProjectionWidth(const Descriptor& group, const SealedFieldLayout& fields) {
+    const auto width = [&](int64_t id) -> uint64_t {
+        const FieldId field(id);
+        return fields.has_field(field) ? FallbackFieldWidth(fields[field]) : 0;
+    };
+    if (group.child_fields().empty()) {
+        return width(group.fieldid());
+    }
+    uint64_t bytes = 0;
+    FieldSet seen;
+    seen.reserve(group.child_fields_size());
+    for (auto id : group.child_fields()) {
+        if (seen.insert(id).second) {
+            bytes = SaturatingAdd(bytes, width(id));
+        }
+    }
+    return bytes;
+}
+
 // Sum each physical file once per reader, independently of resident sharing.
 void
-AddSizes(ResolvedProjection& input, const Descriptor& group) {
+AddSizes(ResolvedProjection& input,
+         const Descriptor& group,
+         const SealedFieldLayout* fallback = nullptr) {
+    std::optional<uint64_t> width;
     for (const auto& log : group.binlogs()) {
         const auto memory = Nonnegative(log.memory_size());
-        const auto size = memory != 0 ? memory : Nonnegative(log.log_size());
+        auto size = memory != 0 ? memory : Nonnegative(log.log_size());
         const auto file_rows = Nonnegative(log.entries_num());
+        if (!size && file_rows && fallback) {
+            if (!width) {
+                width = ProjectionWidth(
+                    group.child_fields().empty() ? input.group : group,
+                    *fallback);
+            }
+            size = SaturatingMultiply(file_rows, *width);
+        }
         input.bytes = SaturatingAdd(input.bytes, size);
         input.rows = SaturatingAdd(input.rows, file_rows);
         input.max_file_bytes = std::max(input.max_file_bytes, size);
@@ -347,7 +379,7 @@ LegacyMetadataResolver::ResolveBinlogs() {
         for (auto id : ids) {
             input.group.add_child_fields(id.get());
         }
-        AddSizes(input, binlog);
+        AddSizes(input, binlog, fields.get());
         Inspect(input);
         if (!fields->is_external_collection()) {
             plan.ops.emplace_back(LoadBinlogOp{&input});
@@ -381,7 +413,9 @@ LegacyMetadataResolver::ResolveBinlogs() {
                 auto& copy = plan.descriptors.emplace_back();
                 copy.set_fieldid(source->fieldid());
                 *copy.mutable_child_fields() = source->child_fields();
-                AppendSizes(copy, *source);
+                // The ledger needs only the normalized whole-file total.
+                // Keep per-file maxima on each reader for scratch accounting.
+                SetProjectionSize(copy, loaded->bytes);
                 loaded->descriptors.push_back(&copy);
             }
             input.descriptors = loaded->descriptors;

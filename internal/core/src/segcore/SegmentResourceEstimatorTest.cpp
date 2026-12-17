@@ -1429,6 +1429,44 @@ TEST_F(SegmentResourceEstimatorTest, DiffInterimEstimateFollowsPlannedBuilds) {
               1000);
 }
 
+TEST_F(SegmentResourceEstimatorTest, MissingFileSizesPreserveKnownBytes) {
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    auto value = schema->AddDebugField("value", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    auto layout = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
+    for (int version : {1, 2}) {
+        proto::segcore::SegmentLoadInfo info;
+        info.set_storageversion(version);
+        info.set_num_of_rows(10);
+        proto::segcore::FieldBinlog group;
+        group.set_fieldid(pk.get());
+        auto* known = group.add_binlogs();
+        known->set_entries_num(4);
+        known->set_memory_size(100);
+        group.add_binlogs()->set_entries_num(6);
+        LoadDiff diff;
+        if (version == 2) {
+            group.set_fieldid(7);
+            group.add_child_fields(pk.get());
+            group.add_child_fields(value.get());
+            diff.binlogs_to_replace.emplace_back(std::vector<FieldId>{value},
+                                                 group);
+        }
+        diff.binlogs_to_load.emplace_back(std::vector<FieldId>{pk}, group);
+        const auto cost = EstimateLoadDiffResources(
+            SegmentLoadInfo(info, layout), diff, layout);
+        const auto bytes = 100 + 6 * version * sizeof(int64_t);
+        EXPECT_EQ(cost.profile.added_usage.memory_bytes, bytes);
+        if (version == 2) {
+            EXPECT_EQ(cost.profile.shared_overhead.memory_bytes, 2 * bytes);
+        } else {
+            EXPECT_EQ(cost.profile.private_overhead.memory_bytes, bytes);
+        }
+    }
+}
+
 TEST_F(SegmentResourceEstimatorTest, SplitV2BinlogSharesOnlyResidency) {
     proto::cgo::BatchLoadResourceRequest request;
     auto* input = AddFieldSegment(request, proto::schema::Int64, 1000, 10, 2);
