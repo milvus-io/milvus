@@ -28,8 +28,8 @@ func (w *walAdaptorImpl) RunAnalyzer(ctx context.Context, req *streamingpb.Strea
 		return nil, status.NewUnrecoverableError("analyzer requires the primary WAL")
 	}
 	field := req.GetFieldAnalyzer()
-	if w.param.ShardManager.SplitState(field.GetVchannel()).GetState() == etcdpb.ShardState_ShardRetired {
-		return nil, status.NewShardFenced("shard %s is retired", field.GetVchannel())
+	if st := w.param.ShardManager.SplitState(field.GetVchannel()).GetState(); st == etcdpb.ShardState_ShardFenced || st == etcdpb.ShardState_ShardRetired {
+		return nil, status.NewShardFenced("shard %s is %s", field.GetVchannel(), st)
 	}
 	key := shard.WALFunctionRunnerKey(field.GetVchannel())
 	if field.ReadSchemaVersion != nil {

@@ -94,7 +94,7 @@ func TestOpenRWWALRestoresSplitSeedBeforeRecoveringReplication(t *testing.T) {
 	rs := mock_recovery.NewMockRecoveryStorage(t)
 	rs.EXPECT().Close().Return().Twice()
 	const target = "replicate-recovery-failure-cleanup_71v1"
-	seed := &streamingpb.IdempotencySeed{CollectionId: 71, TaskId: 72, SourceVchannel: "p0_71v0", FenceTimeTick: 10}
+	seed := &streamingpb.IdempotencySeed{CollectionId: 71, TaskId: 72, SourceVchannel: "p0_71v0", SwitchTimeTick: 10}
 	snapshot := &recovery.RecoverySnapshot{
 		WritePathRecovery: &moduleapi.WritePathRecoveryModuleSnapshot{
 			VChannels: map[string]moduleapi.VChannelWritePathRecoveryState{
@@ -103,7 +103,7 @@ func TestOpenRWWALRestoresSplitSeedBeforeRecoveringReplication(t *testing.T) {
 					Schema: &schemapb.CollectionSchema{Name: "split", Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}}},
 					Split: &streamingpb.VChannelSplitState{
 						SplitTaskId: seed.TaskId, SourceVchannel: seed.SourceVchannel, TargetVchannels: []string{target, "p2_71v2"},
-						PrepareTimeTick: 5, FenceTimeTick: 10, ActivateTimeTick: 12,
+						PrepareTimeTick: 5, SwitchTimeTick: 10, ActivateTimeTick: 12,
 					},
 					Seed: &streamingpb.IdempotencySeedRef{TaskId: seed.TaskId, ExpireTs: 100},
 				},

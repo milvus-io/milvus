@@ -22,21 +22,21 @@ import (
 const broadcastAckRetryInterval = 200 * time.Millisecond
 
 type broadcastAckModule struct {
-	runtime      moduleapi.Runtime
-	staging      atomic.Bool
-	admission    atomic.Pointer[replica.PersistenceAdmission]
-	ctx          context.Context
-	cancel       context.CancelFunc
-	retryDelay   time.Duration
-	closeOnce    sync.Once
-	workerMu     sync.Mutex
-	closed       bool
-	workerWG     sync.WaitGroup
-	ackTaskMu    sync.Mutex
-	ackTasks     []*broadcastAckTask
-	wakeup       chan struct{}
-	prepareFence func(context.Context, message.ImmutableMessage) error
-	ack          func(context.Context, message.ImmutableMessage) error
+	runtime       moduleapi.Runtime
+	staging       atomic.Bool
+	admission     atomic.Pointer[replica.PersistenceAdmission]
+	ctx           context.Context
+	cancel        context.CancelFunc
+	retryDelay    time.Duration
+	closeOnce     sync.Once
+	workerMu      sync.Mutex
+	closed        bool
+	workerWG      sync.WaitGroup
+	ackTaskMu     sync.Mutex
+	ackTasks      []*broadcastAckTask
+	wakeup        chan struct{}
+	prepareSwitch func(context.Context, message.ImmutableMessage) error
+	ack           func(context.Context, message.ImmutableMessage) error
 }
 
 func newBroadcastAckModule(runtime moduleapi.Runtime) *broadcastAckModule {
@@ -56,11 +56,16 @@ func newBroadcastAckModule(runtime moduleapi.Runtime) *broadcastAckModule {
 	return m
 }
 
+func isSourceActivateSplit(msg message.ImmutableMessage) bool {
+	return msg.MessageType() == message.MessageTypeActivateSplit &&
+		msg.VChannel() == message.MustAsImmutableActivateSplitMessageV2(msg).Header().SourceVchannel
+}
+
 func (m *broadcastAckModule) Accept(
 	owner message.OwnedImmutableMessage,
 ) {
 	msg := owner.Message()
-	if msg.BroadcastHeader() == nil && msg.MessageType() != message.MessageTypeFenceSplit {
+	if msg.BroadcastHeader() == nil && !isSourceActivateSplit(msg) {
 		owner.Release()
 		return
 	}
@@ -211,8 +216,8 @@ func (t *broadcastAckTask) execute(ctx context.Context) {
 
 		// Historical business-channel CommitImport must finish its RPC before ACK.
 		msg := t.owner.Message()
-		if msg.MessageType() == message.MessageTypeFenceSplit && msg.VChannel() == message.MustAsImmutableFenceSplitMessageV2(msg).Header().SourceVchannel && !t.prepared {
-			if err := t.module.prepareFence(runCtx, msg); err != nil {
+		if isSourceActivateSplit(msg) && !t.prepared {
+			if err := t.module.prepareSwitch(runCtx, msg); err != nil {
 				if canceled := runCtx.Err(); canceled != nil {
 					return false, canceled
 				}
@@ -220,9 +225,12 @@ func (t *broadcastAckTask) execute(ctx context.Context) {
 			}
 			t.prepared = true
 		}
-		err := ackLegacyCommitImport(runCtx, msg)
-		if err == nil && msg.BroadcastHeader() != nil {
-			err = t.module.ack(runCtx, msg)
+		var err error
+		if msg.BroadcastHeader() != nil {
+			err = ackLegacyCommitImport(runCtx, msg)
+			if err == nil {
+				err = t.module.ack(runCtx, msg)
+			}
 		}
 		if canceled := runCtx.Err(); canceled != nil {
 			return false, canceled

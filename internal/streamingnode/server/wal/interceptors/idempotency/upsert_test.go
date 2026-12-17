@@ -263,12 +263,13 @@ func TestSplitAdmissionInsertV2UpsertV2AndManualFlush(t *testing.T) {
 	fencedSource := &streamingpb.VChannelSplitState{State: etcdpb.ShardState_ShardFenced, SplitTaskId: 3, SourceVchannel: src, TargetVchannels: targets}
 	retiredSource := &streamingpb.VChannelSplitState{State: etcdpb.ShardState_ShardRetired, SplitTaskId: 3, SourceVchannel: src, TargetVchannels: targets}
 
-	ordinal := uint32(0)
+	splitTarget := &message.SplitTargetHeader{Ordinal: 0, Vchannel: dst}
 	insertV2Untagged := message.NewInsertMessageBuilderV2().WithVChannel(src).
 		WithHeader(&message.InsertMessageHeaderV2{CollectionId: 1}).
 		WithBody(&message.InsertMessageBody{}).MustBuildMutable()
 	insertV2Tagged := message.NewInsertMessageBuilderV2().WithVChannel(src).
-		WithHeader(&message.InsertMessageHeaderV2{CollectionId: 1, SplitTargetOrdinal: &ordinal, SplitTargetVchannel: dst}).
+		WithSplitTarget(splitTarget).
+		WithHeader(&message.InsertMessageHeaderV2{CollectionId: 1}).
 		WithBody(&message.InsertMessageBody{}).MustBuildMutable()
 	require.True(t, status.AsStreamingError(validateSplitAdmission(insertV2Untagged, preparingSource)).IsRoutingStale())
 	require.NoError(t, validateSplitAdmission(insertV2Tagged, preparingSource))
@@ -276,7 +277,8 @@ func TestSplitAdmissionInsertV2UpsertV2AndManualFlush(t *testing.T) {
 
 	upsertUntagged := upsertForTest(src)
 	upsertTagged := message.NewUpsertMessageBuilderV2().WithVChannel(src).
-		WithHeader(&message.UpsertMessageHeader{CollectionId: 1, SplitTargetOrdinal: &ordinal, SplitTargetVchannel: dst}).
+		WithSplitTarget(splitTarget).
+		WithHeader(&message.UpsertMessageHeader{CollectionId: 1}).
 		WithBody(&message.UpsertMessageBody{}).MustBuildMutable()
 	require.True(t, status.AsStreamingError(validateSplitAdmission(upsertUntagged, preparingSource)).IsRoutingStale())
 	require.NoError(t, validateSplitAdmission(upsertTagged, preparingSource))
@@ -292,21 +294,12 @@ func TestSplitAdmissionInsertV2UpsertV2AndManualFlush(t *testing.T) {
 	})
 	require.True(t, status.AsStreamingError(err).IsRoutingStale())
 
-	// Ordinary ManualFlush (SplitPreflushRound == 0) is admitted across all split states,
-	// whereas split-internal preflush (SplitPreflushRound > 0) requires an active source.
+	// Ordinary ManualFlush is admitted across all split states.
 	normalFlush := message.NewManualFlushMessageBuilderV2().WithVChannel(src).
 		WithHeader(&message.ManualFlushMessageHeader{CollectionId: 1}).
 		WithBody(&message.ManualFlushMessageBody{}).MustBuildMutable()
-	preflush := message.NewManualFlushMessageBuilderV2().WithVChannel(src).
-		WithHeader(&message.ManualFlushMessageHeader{CollectionId: 1, SplitTaskId: 3, SplitPreflushRound: 1}).
-		WithBody(&message.ManualFlushMessageBody{}).MustBuildMutable()
-
 	for _, st := range []*streamingpb.VChannelSplitState{preparingSource, preparingTarget, fencedSource, retiredSource} {
 		require.NoError(t, validateSplitAdmission(normalFlush, st), st.State.String())
-	}
-	require.NoError(t, validateSplitAdmission(preflush, preparingSource))
-	for _, st := range []*streamingpb.VChannelSplitState{preparingTarget, fencedSource, retiredSource} {
-		require.True(t, status.AsStreamingError(validateSplitAdmission(preflush, st)).IsShardFenced(), st.State.String())
 	}
 
 	insertV1Untagged := message.NewInsertMessageBuilderV1().WithVChannel(src).

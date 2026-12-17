@@ -73,7 +73,7 @@ func TestListVChannelReopensCompactSplitTombstone(t *testing.T) {
 	tombstone := &streamingpb.VChannelMeta{
 		Vchannel: vc, State: streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED,
 		CheckpointTimeTick: 400, CollectionInfo: &streamingpb.CollectionInfoOfVChannel{CollectionId: 10},
-		Split: &streamingpb.VChannelSplitState{SplitTaskId: 11, SourceVchannel: vc, State: etcdpb.ShardState_ShardRetired, FenceTimeTick: 200, ActivateTimeTick: 300},
+		Split: &streamingpb.VChannelSplitState{SplitTaskId: 11, SourceVchannel: vc, State: etcdpb.ShardState_ShardRetired, SwitchTimeTick: 200, ActivateTimeTick: 300},
 	}
 	write := func(meta *streamingpb.VChannelMeta) {
 		b, err := proto.Marshal(meta)
@@ -90,7 +90,7 @@ func TestListVChannelReopensCompactSplitTombstone(t *testing.T) {
 		"live source":   func(m *streamingpb.VChannelMeta) { m.State = streamingpb.VChannelState_VCHANNEL_STATE_NORMAL },
 		"wrong source":  func(m *streamingpb.VChannelMeta) { m.Split.SourceVchannel = "other" },
 		"no activation": func(m *streamingpb.VChannelMeta) { m.Split.ActivateTimeTick = 0 },
-		"no fence":      func(m *streamingpb.VChannelMeta) { m.Split.FenceTimeTick = 0 },
+		"no switch":     func(m *streamingpb.VChannelMeta) { m.Split.SwitchTimeTick = 0 },
 		"no split id":   func(m *streamingpb.VChannelMeta) { m.Split.SplitTaskId = 0 },
 		"no collection": func(m *streamingpb.VChannelMeta) { m.CollectionInfo = nil },
 	} {

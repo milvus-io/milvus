@@ -34,7 +34,7 @@ func (m *partitionManager) asyncAllocSegment(req *AssignSegmentRequest) {
 		partitionID:  m.partitionID,
 		vchannel:     m.vchannel,
 		splitTarget:  req.SplitTargetVchannel,
-		splitOrdinal: req.SplitTargetOrdinal,
+		splitHeader:  req.SplitTarget,
 		wal:          m.wal.Get(),
 	}
 	w.SetLogger(m.Logger().With(
@@ -54,7 +54,7 @@ type segmentAllocWorker struct {
 	partitionID  int64
 	vchannel     string
 	splitTarget  string
-	splitOrdinal *uint32
+	splitHeader  *message.SplitTargetHeader
 	wal          wal.WAL
 	// The following fields are preserved across retries to ensure the same segment
 	// configuration is used when rebuilding the message after a failed append.
@@ -108,16 +108,15 @@ func (w *segmentAllocWorker) doOnce() error {
 	// that would cause a panic if reused.
 	msg := message.NewCreateSegmentMessageBuilderV2().
 		WithVChannel(w.vchannel).
+		WithSplitTarget(w.splitHeader).
 		WithHeader(&message.CreateSegmentMessageHeader{
-			CollectionId:        w.collectionID,
-			SplitTargetOrdinal:  w.splitOrdinal,
-			SplitTargetVchannel: w.splitTarget,
-			PartitionId:         w.partitionID,
-			SegmentId:           int64(w.segmentID),
-			StorageVersion:      w.storageVersion,
-			MaxRows:             w.limitation.SegmentRows,
-			MaxSegmentSize:      w.limitation.SegmentSize,
-			Level:               datapb.SegmentLevel_L1,
+			CollectionId:   w.collectionID,
+			PartitionId:    w.partitionID,
+			SegmentId:      int64(w.segmentID),
+			StorageVersion: w.storageVersion,
+			MaxRows:        w.limitation.SegmentRows,
+			MaxSegmentSize: w.limitation.SegmentSize,
+			Level:          datapb.SegmentLevel_L1,
 		}).
 		WithBody(&message.CreateSegmentMessageBody{}).
 		MustBuildMutable()

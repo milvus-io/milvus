@@ -14,7 +14,6 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/shards"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/stats"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/txn"
-	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/util/function"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
@@ -44,8 +43,6 @@ func (impl *shardInterceptor) initOpTable() {
 	impl.ops = map[message.MessageType]interceptors.AppendInterceptorCall{
 		message.MessageTypeCreateCollection:   impl.handleCreateCollection,
 		message.MessageTypePrepareSplit:       impl.handleSplit,
-		message.MessageTypeAbortSplit:         impl.handleSplit,
-		message.MessageTypeFenceSplit:         impl.handleSplit,
 		message.MessageTypeActivateSplit:      impl.handleSplit,
 		message.MessageTypeRetireSplitShard:   impl.handleSplit,
 		message.MessageTypeRestoreSnapshot:    impl.handleRestoreSnapshot,
@@ -203,13 +200,9 @@ func (impl *shardInterceptor) handleLegacyInsert(ctx context.Context, msg messag
 	// Assign segment for insert message.
 	// Legacy Insert messages carry one partition.
 	header := insertMsg.Header()
-	if msg.ReplicateHeader() != nil && header.SplitTargetOrdinal != nil {
-		target, err := splitstate.Target(impl.shardManager.SplitState(msg.VChannel()), msg.VChannel(), header.SplitTargetOrdinal, header.SplitTargetVchannel, true)
-		if err != nil {
-			return nil, err
-		}
-		header.SplitTargetVchannel = target
-		insertMsg.OverwriteHeader(header)
+	splitTarget, err := impl.resolveReplicatedSplitTarget(msg)
+	if err != nil {
+		return nil, err
 	}
 	collectionID := header.GetCollectionId()
 	schemaVersion := header.GetSchemaVersion()
@@ -280,8 +273,8 @@ func (impl *shardInterceptor) handleLegacyInsert(ctx context.Context, msg messag
 		req := &shards.AssignSegmentRequest{
 			CollectionID:        header.GetCollectionId(),
 			PartitionID:         partition.GetPartitionId(),
-			SplitTargetVchannel: header.SplitTargetVchannel,
-			SplitTargetOrdinal:  header.SplitTargetOrdinal,
+			SplitTargetVchannel: splitTarget.GetVchannel(),
+			SplitTarget:         splitTarget,
 			ModifiedMetrics: stats.ModifiedMetrics{
 				Rows:       partition.GetRows(),
 				BinarySize: partition.GetBinarySize(),
@@ -333,13 +326,8 @@ func (impl *shardInterceptor) handleDeleteMessage(ctx context.Context, msg messa
 		return nil, status.NewUnrecoverableError(err.Error())
 	}
 
-	target, err := splitstate.Target(impl.shardManager.SplitState(msg.VChannel()), msg.VChannel(), header.SplitTargetOrdinal, header.SplitTargetVchannel, msg.ReplicateHeader() != nil)
-	if err != nil {
+	if _, err := impl.resolveSplitTarget(msg); err != nil {
 		return nil, err
-	}
-	if msg.ReplicateHeader() != nil && header.SplitTargetOrdinal != nil {
-		header.SplitTargetVchannel = target
-		deleteMessage.OverwriteHeader(header)
 	}
 	impl.shardManager.RecordDelete(msg.VChannel(), msg.TimeTick(), header.GetRows(), uint64(msg.EstimateSize()))
 	return appendOp(ctx, msg)
@@ -433,7 +421,7 @@ func (impl *shardInterceptor) handleAlterCollection(ctx context.Context, msg mes
 func (impl *shardInterceptor) handleCreateSegment(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (message.MessageID, error) {
 	createSegmentMsg := message.MustAsMutableCreateSegmentMessageV2(msg)
 	h := createSegmentMsg.Header()
-	if err := impl.shardManager.CheckIfSegmentCanBeCreated(shards.PartitionUniqueKey{CollectionID: h.GetCollectionId(), PartitionID: h.GetPartitionId(), SplitTargetVchannel: h.SplitTargetVchannel}, h.GetSegmentId()); err != nil {
+	if err := impl.shardManager.CheckIfSegmentCanBeCreated(shards.PartitionUniqueKey{CollectionID: h.GetCollectionId(), PartitionID: h.GetPartitionId(), SplitTargetVchannel: message.SplitTargetOf(msg).GetVchannel()}, h.GetSegmentId()); err != nil {
 		if se := status.AsStreamingError(err); se.IsShardFenced() || se.IsRoutingStale() {
 			return nil, err
 		}
@@ -515,14 +503,13 @@ func (impl *shardInterceptor) Close() {
 
 // mutableInsertOrUpsert exposes the shared row content to the function manager.
 type mutableInsertOrUpsert struct {
-	ctx                 context.Context
-	header              *message.InsertOrUpsertHeader
-	splitTargetOrdinal  *uint32
-	splitTargetVchannel string
-	primary             *schemapb.FieldSchema
-	readRows            func(context.Context) (*message.InsertRows, error)
-	overwriteColumns    func([]*schemapb.FieldData)
-	overwriteHeader     func()
+	ctx              context.Context
+	header           *message.InsertOrUpsertHeader
+	splitTarget      *message.SplitTargetHeader
+	primary          *schemapb.FieldSchema
+	readRows         func(context.Context) (*message.InsertRows, error)
+	overwriteColumns func([]*schemapb.FieldData)
+	overwriteHeader  func()
 }
 
 func (u mutableInsertOrUpsert) Body(ctx context.Context) (*msgpb.InsertRequest, error) {
@@ -571,15 +558,6 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 			return nil, status.NewUnrecoverableError("invalid Insert V2 header: %v", convErr)
 		}
 		h := typed.Header()
-		if msg.ReplicateHeader() != nil && h.SplitTargetOrdinal != nil {
-			target, err := splitstate.Target(impl.shardManager.SplitState(msg.VChannel()), msg.VChannel(), h.SplitTargetOrdinal, h.SplitTargetVchannel, true)
-			if err != nil {
-				return nil, err
-			}
-			h.SplitTargetVchannel = target
-			typed.OverwriteHeader(h)
-		}
-		mutable.splitTargetOrdinal, mutable.splitTargetVchannel = h.SplitTargetOrdinal, h.SplitTargetVchannel
 		mutable.header = &message.InsertOrUpsertHeader{CollectionId: h.CollectionId, Partitions: h.Partitions, SchemaVersion: h.SchemaVersion}
 		// Reuse this attempt's body for function reads, writeback and sizing.
 		// The value does not escape into a message cache or survive a redo.
@@ -609,15 +587,6 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 			return nil, status.NewUnrecoverableError("invalid Upsert header: %v", convErr)
 		}
 		h := typed.Header()
-		if msg.ReplicateHeader() != nil && h.SplitTargetOrdinal != nil {
-			target, err := splitstate.Target(impl.shardManager.SplitState(msg.VChannel()), msg.VChannel(), h.SplitTargetOrdinal, h.SplitTargetVchannel, true)
-			if err != nil {
-				return nil, err
-			}
-			h.SplitTargetVchannel = target
-			typed.OverwriteHeader(h)
-		}
-		mutable.splitTargetOrdinal, mutable.splitTargetVchannel = h.SplitTargetOrdinal, h.SplitTargetVchannel
 		mutable.header = &message.InsertOrUpsertHeader{CollectionId: h.CollectionId, Partitions: h.Partitions, SchemaVersion: h.SchemaVersion, DeleteRows: h.DeleteRows}
 		// Reuse this attempt's body for function reads, writeback and sizing.
 		// The value does not escape into a message cache or survive a redo.
@@ -646,12 +615,15 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 	}
 	header := mutable.header
 	collectionID := header.GetCollectionId()
+	splitTarget, err := impl.resolveReplicatedSplitTarget(msg)
+	if err != nil {
+		return nil, err
+	}
+	mutable.splitTarget = splitTarget
 
 	version, err := impl.shardManager.CheckIfCollectionSchemaVersionMatch(&message.InsertMessageHeader{
-		CollectionId:        collectionID,
-		SchemaVersion:       header.SchemaVersion,
-		SplitTargetOrdinal:  mutable.splitTargetOrdinal,
-		SplitTargetVchannel: mutable.splitTargetVchannel,
+		CollectionId:  collectionID,
+		SchemaVersion: header.SchemaVersion,
 	})
 	if errors.Is(err, shards.ErrCollectionSchemaVersionNotMatch) {
 		return nil, status.NewSchemaVersionMismatch("schema version mismatch, input schema version: %d, collection schema version: %d", header.GetSchemaVersion(), version)
@@ -778,8 +750,8 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 		requests[index] = &shards.AssignSegmentRequest{
 			CollectionID:        collectionID,
 			PartitionID:         partition.GetPartitionId(),
-			SplitTargetVchannel: mutable.splitTargetVchannel,
-			SplitTargetOrdinal:  mutable.splitTargetOrdinal,
+			SplitTargetVchannel: mutable.splitTarget.GetVchannel(),
+			SplitTarget:         mutable.splitTarget,
 			ModifiedMetrics:     stats.ModifiedMetrics{Rows: partition.GetRows(), BinarySize: partition.GetBinarySize()},
 			TimeTick:            msg.TimeTick(),
 		}

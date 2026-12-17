@@ -7,6 +7,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/stats"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/utils"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
@@ -20,7 +21,7 @@ type AssignSegmentRequest struct {
 	ModifiedMetrics     stats.ModifiedMetrics
 	RuntimeFlushSize    uint64
 	SplitTargetVchannel string
-	SplitTargetOrdinal  *uint32
+	SplitTarget         *message.SplitTargetHeader
 	TimeTick            uint64
 	TxnSession          TxnSession
 }
@@ -259,6 +260,11 @@ func (m *shardManagerImpl) AssignSegments(requests []*AssignSegmentRequest) ([]*
 	allocations := make([]stats.Allocation, len(requests))
 	waiting := false
 	for index, req := range requests {
+		if info := m.collections[req.CollectionID]; info != nil {
+			if _, err := splitstate.Target(info.Split, info.VChannel, req.SplitTarget, false); err != nil {
+				return nil, err
+			}
+		}
 		pm := m.partitionManagers[PartitionUniqueKey{CollectionID: req.CollectionID, PartitionID: req.PartitionID}]
 		if pm == nil {
 			return nil, ErrPartitionNotFound

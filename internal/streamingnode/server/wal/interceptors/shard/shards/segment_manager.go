@@ -72,7 +72,7 @@ func newSegmentAssignmentMetaFromCreateSegmentMessage(msg message.ImmutableCreat
 		Vchannel:            msg.VChannel(),
 		State:               streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_GROWING,
 		StorageVersion:      header.StorageVersion,
-		SplitTargetVchannel: header.SplitTargetVchannel,
+		SplitTargetVchannel: message.SplitTargetOf(msg).GetVchannel(),
 		CheckpointTimeTick:  msg.TimeTick(),
 		PersistedStorage:    &streamingpb.L1SegmentPersistedStorage{},
 		Stat: &streamingpb.SegmentAssignmentStat{

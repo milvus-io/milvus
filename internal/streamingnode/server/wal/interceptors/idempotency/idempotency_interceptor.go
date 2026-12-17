@@ -176,7 +176,7 @@ func (impl *idempotencyInterceptor) restoreReplicatedTxnBuffers(txnBuffer *utili
 func (impl *idempotencyInterceptor) DoAppend(ctx context.Context, msg message.MutableMessage, append interceptors.Append) (message.MessageID, error) {
 	if !funcutil.IsControlChannel(msg.VChannel()) {
 		switch msg.MessageType() {
-		case message.MessageTypePrepareSplit, message.MessageTypeFenceSplit, message.MessageTypeAbortSplit, message.MessageTypeActivateSplit, message.MessageTypeRetireSplitShard:
+		case message.MessageTypePrepareSplit, message.MessageTypeActivateSplit, message.MessageTypeRetireSplitShard:
 			impl.replicatedMu.Lock()
 			defer impl.replicatedMu.Unlock()
 			var id message.MessageID
