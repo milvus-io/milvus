@@ -1267,39 +1267,48 @@ TEST(LoadCellBatchesAsync,
     auto dlist = std::make_shared<cache::internal::DList>(
         true, limit, limit, limit, cache::EvictionConfig{});
 
+    struct Signal {
+        std::promise<void> promise;
+        std::shared_future<void> future{promise.get_future().share()};
+        std::once_flag once;
+
+        void
+        Set() {
+            std::call_once(once, [&] { promise.set_value(); });
+        }
+
+        std::future_status
+        WaitFor(std::chrono::milliseconds timeout) const {
+            return future.wait_for(timeout);
+        }
+    };
+
     const std::string unique_b_error = "v2-cell-b-unique-io-error-56190";
     std::atomic<int> b_reads{0};
-    std::promise<void> hint_entered_p, release_hint_p;
-    auto hint_entered = hint_entered_p.get_future();
-    auto release_hint = release_hint_p.get_future().share();
-    std::promise<void> both_entered_a, both_entered_b;
-    auto a_entered = both_entered_a.get_future().share();
-    auto b_entered = both_entered_b.get_future().share();
-    std::promise<void> waiter_joined, b_failed;
-    auto joined = waiter_joined.get_future().share();
-    auto b_errored = b_failed.get_future().share();
+    Signal hint_entered, release_hint, a_entered, b_entered, waiter_joined,
+        b_failed;
     folly::CancellationSource owner_cancel;
 
     auto translator = std::make_unique<DualBatchTranslator>(
         [&](size_t key, int64_t offset, int64_t count, int64_t limit)
             -> arrow::Result<std::vector<std::shared_ptr<arrow::Table>>> {
             if (key == 0) {
-                both_entered_a.set_value();
-                EXPECT_EQ(b_entered.wait_for(3s), std::future_status::ready);
-                EXPECT_EQ(b_errored.wait_for(3s), std::future_status::ready);
+                a_entered.Set();
+                EXPECT_EQ(b_entered.WaitFor(3s), std::future_status::ready);
+                EXPECT_EQ(b_failed.WaitFor(3s), std::future_status::ready);
                 owner_cancel.requestCancellation();
                 return arrow::Status::Cancelled("v2-batch-a-cancelled");
             }
             ++b_reads;
-            both_entered_b.set_value();
-            EXPECT_EQ(a_entered.wait_for(3s), std::future_status::ready);
-            EXPECT_EQ(joined.wait_for(3s), std::future_status::ready);
-            b_failed.set_value();
+            b_entered.Set();
+            EXPECT_EQ(a_entered.WaitFor(3s), std::future_status::ready);
+            EXPECT_EQ(waiter_joined.WaitFor(3s), std::future_status::ready);
+            b_failed.Set();
             return arrow::Status::IOError(unique_b_error);
         },
         [&] {
-            hint_entered_p.set_value();
-            EXPECT_EQ(release_hint.wait_for(3s), std::future_status::ready);
+            hint_entered.Set();
+            EXPECT_EQ(release_hint.WaitFor(3s), std::future_status::ready);
         });
     auto slot = std::make_shared<cache::CacheSlot<milvus::GroupChunk>>(
         std::move(translator), dlist.get(), true, true, true, 3s, 0ms);
@@ -1309,15 +1318,8 @@ TEST(LoadCellBatchesAsync,
     auto hint_future = std::async(std::launch::async, [&] {
         slot->PrefetchCells(&hint_ctx, {0, 1});
     });
-    auto unblock = folly::makeGuard([&] {
-        try {
-            release_hint_p.set_value();
-        } catch (const std::future_error&) {
-        }
-        try {
-            waiter_joined.set_value();
-        } catch (const std::future_error&) {
-        }
+    auto unblock_hint = folly::makeGuard([&] {
+        release_hint.Set();
         if (hint_future.valid()) {
             try {
                 hint_future.get();
@@ -1325,12 +1327,44 @@ TEST(LoadCellBatchesAsync,
             }
         }
     });
-    ASSERT_EQ(hint_entered.wait_for(3s), std::future_status::ready);
+    ASSERT_EQ(hint_entered.WaitFor(3s), std::future_status::ready);
 
     milvus::OpContext owner(owner_cancel.getToken()), peer;
     folly::ManualExecutor owner_exec, peer_exec;
     auto owner_future = slot->PinCells(&owner, {0, 1}).via(&owner_exec);
     auto peer_future = slot->PinCells(&peer, {1}).via(&peer_exec);
+    // Declared after both executors and futures so reverse destruction unblocks
+    // all gates and drives owner -> peer to completion before ~peer_exec().
+    auto drain_executors = folly::makeGuard([&] {
+        release_hint.Set();
+        if (hint_future.valid()) {
+            try {
+                hint_future.get();
+            } catch (...) {
+            }
+        }
+        owner_cancel.requestCancellation();
+        a_entered.Set();
+        b_entered.Set();
+        waiter_joined.Set();
+        b_failed.Set();
+        if (owner_future.valid()) {
+            owner_exec.waitFor(owner_future);
+            try {
+                (void)std::move(owner_future).get();
+            } catch (...) {
+            }
+        }
+        if (peer_future.valid()) {
+            peer_exec.waitFor(peer_future);
+            try {
+                (void)std::move(peer_future).get();
+            } catch (...) {
+            }
+        }
+        owner_exec.drain();
+        peer_exec.drain();
+    });
     owner_exec.drain();
     peer_exec.drain();
     EXPECT_FALSE(owner_future.isReady());
@@ -1338,17 +1372,22 @@ TEST(LoadCellBatchesAsync,
 
     // Defer the hint so owner deterministically retries and takes over {0, 1}
     // as foreground demand, then drain peer_exec so peer joins owner on cell B.
-    release_hint_p.set_value();
+    release_hint.Set();
     EXPECT_THROW(hint_future.get(), cache::PrefetchDeferred);
 
     owner_exec.drain();
     EXPECT_FALSE(owner_future.isReady());
-    ASSERT_EQ(a_entered.wait_for(3s), std::future_status::ready);
-    ASSERT_EQ(b_entered.wait_for(3s), std::future_status::ready);
+    const auto a_status = a_entered.WaitFor(3s);
+    const auto b_status = b_entered.WaitFor(3s);
+    EXPECT_EQ(a_status, std::future_status::ready);
+    EXPECT_EQ(b_status, std::future_status::ready);
+    if (a_status != std::future_status::ready ||
+        b_status != std::future_status::ready) {
+        return;
+    }
     peer_exec.drain();
     EXPECT_FALSE(peer_future.isReady());
-    waiter_joined.set_value();
-    unblock.dismiss();
+    waiter_joined.Set();
 
     owner_exec.waitFor(owner_future);
     try {
@@ -1370,6 +1409,8 @@ TEST(LoadCellBatchesAsync,
                   std::string::npos)
             << error.what();
     }
+    drain_executors.dismiss();
+    unblock_hint.dismiss();
     EXPECT_EQ(b_reads.load(), 1);
     EXPECT_FALSE(slot->IsCached(1));
     ASSERT_TRUE(cache::SemiInlineGet(
