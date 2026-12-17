@@ -744,16 +744,21 @@ func (sd *shardDelegator) searchWithSnapshot(ctx context.Context, req *querypb.S
 			defer cancel(nil)
 		}
 		futures := make([]*conc.Future[*internalpb.SearchResults], len(req.GetReq().GetSubReqs()))
-		// All sub-searches use this pin. Serialize only the shared gRPC Send,
-		// never worker Recv: a blocked A must not delay a ready B's EOF.
-		var sendMu sync.Mutex
-		sendHybrid := func(chunk *internalpb.SearchResults) error {
-			sendMu.Lock()
-			defer sendMu.Unlock()
-			if err := context.Cause(ctx); err != nil {
-				return err
+		var sendHybrid func(*internalpb.SearchResults) error
+		if send != nil {
+			// Batch Hybrid Search never streams (send == nil); skip allocating the
+			// mutex and wrapper closure when not streaming. On the streaming path,
+			// all sub-searches share this pin and gRPC stream, so serialize only
+			// Send, never worker Recv: a blocked A must not delay a ready B's EOF.
+			var sendMu sync.Mutex
+			sendHybrid = func(chunk *internalpb.SearchResults) error {
+				sendMu.Lock()
+				defer sendMu.Unlock()
+				if err := context.Cause(ctx); err != nil {
+					return err
+				}
+				return send(chunk)
 			}
-			return send(chunk)
 		}
 		for index, subReq := range req.GetReq().GetSubReqs() {
 			newRequest := &internalpb.SearchRequest{
@@ -808,7 +813,7 @@ func (sd *shardDelegator) searchWithSnapshot(ctx context.Context, req *querypb.S
 				}
 				searchReq.Req.CollectionTtlTimestamps = req.GetReq().GetCollectionTtlTimestamps()
 				subSealed, subGrowing := filterSegmentsByPartition(sealed, growing, subReq.GetPartitionIDs())
-				if send != nil {
+				if sendHybrid != nil {
 					return sd.streamHybridSubSearch(ctx, index, searchReq, subSealed, subGrowing, sealedRowCount, chunkBytes, sendHybrid)
 				}
 				results, err := sd.search(ctx, searchReq, subSealed, subGrowing, sealedRowCount, chunkBytes, nil)
