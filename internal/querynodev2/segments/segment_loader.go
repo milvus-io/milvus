@@ -1168,7 +1168,13 @@ func (loader *segmentLoader) bloomFilterDownloader(
 		Spec:         schema.GetExternalSpec(),
 	}
 	return func(ctx context.Context, paths []string) ([][]byte, error) {
-		return readExternalFiles(ctx, createStorageConfig(), extfs, paths)
+		storageConfig := createStorageConfig()
+		// A target imported before the import checked source paths may name
+		// stats that this reader would open through this cluster's own storage.
+		if err := packed.CheckMilvusTableSourceFilePaths(paths, storageConfig, extfs); err != nil {
+			return nil, err
+		}
+		return readExternalFiles(ctx, storageConfig, extfs, paths)
 	}
 }
 
@@ -1318,6 +1324,11 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 				return err
 			}
 			if err := validateMilvusTableRealPKDeltalogPaths(manifestPath, milvusTableDeltalogPaths(sourceDeltalogs)); err != nil {
+				return err
+			}
+			// The readers below resolve these paths as this check does; none of
+			// them may be read through this cluster's own storage.
+			if err := packed.CheckMilvusTableSourceDeltalogPaths(sourceDeltalogs, createStorageConfig(), extfs); err != nil {
 				return err
 			}
 			if len(sourceDeltalogs) > 0 {
