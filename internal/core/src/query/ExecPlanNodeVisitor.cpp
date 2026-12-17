@@ -263,7 +263,9 @@ ExecPlanNodeVisitor::visit(RetrievePlanNode& node) {
     RetrieveResult retrieve_result;
     retrieve_result.total_data_cnt_ = 0;
 
-    auto active_count = segment->get_active_count(timestamp_);
+    auto snapshot = ReadSnapshot(*segment);
+    auto active_count = snapshot ? snapshot->get_row_count()
+                                 : segment->get_active_count(timestamp_);
 
     // Get plan
     auto plan = plan::PlanFragment(node.plannodes_);
@@ -283,8 +285,7 @@ ExecPlanNodeVisitor::visit(RetrievePlanNode& node) {
                            std::shared_ptr<milvus::exec::BaseConfig>>(),
         entity_ttl_physical_time_us_);
 
-    // Pin the sealed published snapshot exactly once for this request.
-    query_context->set_read_snapshot(segment->CaptureReadSnapshot());
+    query_context->set_read_snapshot(snapshot);
 
     // Set op context to query context
     auto op_context = milvus::OpContext(cancel_token_);
@@ -393,11 +394,14 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
         dynamic_cast<const segcore::SegmentInternalInterface*>(&segment_);
     AssertInfo(segment, "support SegmentSmallIndex Only");
 
-    auto active_count = segment->get_active_count(timestamp_);
+    auto snapshot = ReadSnapshot(*segment);
+    auto active_count = snapshot ? snapshot->get_row_count()
+                                 : segment->get_active_count(timestamp_);
 
     // Handle filter-only mode: execute only the filter and return valid_count
     if (filter_only_) {
         SearchResult filter_only_result;
+        filter_only_result.read_snapshot_ = snapshot;
         filter_only_result.total_nq_ =
             (placeholder_group_ != nullptr && !placeholder_group_->empty())
                 ? placeholder_group_->at(0).num_of_queries_
@@ -439,8 +443,7 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
                                    std::shared_ptr<milvus::exec::BaseConfig>>(),
                 entity_ttl_physical_time_us_);
 
-            // Pin the sealed published snapshot exactly once for this request.
-            query_context->set_read_snapshot(segment->CaptureReadSnapshot());
+            query_context->set_read_snapshot(snapshot);
 
             if (enable_expr_cache_) {
                 query_context->set_enable_expr_cache(true);
@@ -480,6 +483,7 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
         const auto& placeholder = placeholder_group_->at(0);
         search_result_opt_ = empty_search_result(placeholder.num_of_queries_,
                                                  placeholder.element_level_);
+        search_result_opt_->read_snapshot_ = snapshot;
         return;
     }
 
@@ -501,8 +505,7 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
                            std::shared_ptr<milvus::exec::BaseConfig>>(),
         entity_ttl_physical_time_us_);
 
-    // Pin the sealed published snapshot exactly once for this request.
-    query_context->set_read_snapshot(segment->CaptureReadSnapshot());
+    query_context->set_read_snapshot(snapshot);
 
     query_context->set_search_info(node.search_info_);
     query_context->set_placeholder_group(placeholder_group_);
