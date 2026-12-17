@@ -36,6 +36,7 @@ import (
 	binlogio "github.com/milvus-io/milvus/internal/flushcommon/io"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -358,10 +359,14 @@ func TestMixCompactionLOBFailures(t *testing.T) {
 			defer commit.UnPatch()
 			task := newMixLOBTask(fix, step != "write")
 			var want error = merr.ErrIoTooManyRequests
+			var closeLog *mlog.TestSink
 			switch step {
 			case "write":
+				closeLog = mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "warn"})
 				write := mockey.Mock((*storage.PackedManifestRecordWriter).Write).Return(merr.ErrIoTooManyRequests).Build()
 				defer write.UnPatch()
+				closeWriter := mockey.Mock((*storage.PackedManifestRecordWriter).Close).Return(io.ErrClosedPipe).Build()
+				defer closeWriter.UnPatch()
 			case "write after successful batch":
 				// Flush each sorted row separately into the same output. Let
 				// the first write through so the writer has a live LOB to discard.
@@ -387,6 +392,9 @@ func TestMixCompactionLOBFailures(t *testing.T) {
 			require.Equal(t, merr.Code(want), merr.Code(err))
 			require.Equal(t, merr.IsRetryableErr(want), merr.IsRetryableErr(err))
 			require.Nil(t, result)
+			if closeLog != nil {
+				require.Contains(t, closeLog.String(), io.ErrClosedPipe.Error())
+			}
 			if step == "commit" {
 				require.EqualValues(t, 1, commit.Times())
 			} else {

@@ -253,7 +253,10 @@ func (t *mixCompactionTask) mergeSplit(
 	for i, seg := range t.plan.GetSegmentBinlogs() {
 		del, exp, err := t.writeSegment(ctx, seg, mWriter, pkField, writerSchema, lineage, i)
 		if err != nil {
-			mWriter.discardWriter()
+			if closeErr := mWriter.discardWriter(); closeErr != nil {
+				mlog.Warn(ctx, "failed to close writer after merge split error",
+					mlog.Int64("planID", t.GetPlanID()), mlog.Err(closeErr))
+			}
 			return nil, err
 		}
 		deletedRowCount += del
