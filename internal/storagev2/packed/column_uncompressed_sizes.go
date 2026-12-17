@@ -19,6 +19,7 @@ package packed
 import (
 	"encoding/json"
 	"math"
+	"path"
 	"strconv"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -143,7 +144,11 @@ func lobUncompressedSizes(entries []lobFileSizeEntry) (map[int64]uint64, map[int
 		if entry.FieldID < 0 {
 			return nil, nil, false
 		}
-		if entry.Path == "" {
+		// Manifest::ReadFrom resolves an empty LOB path to the partition's
+		// lobs/ directory. Check the final component without changing the key.
+		_, name := path.Split(entry.Path)
+		switch name {
+		case "", ".", "..", "lobs":
 			if entry.FieldID == 0 {
 				return nil, nil, false
 			}

@@ -387,10 +387,29 @@ func TestLobUncompressedSizes(t *testing.T) {
 		}
 	})
 
+	t.Run("missing filename invalidates the entire field", func(t *testing.T) {
+		for _, path := range []string{
+			"", "/", ".", "..", "lobs", "partition/lobs/", "partition/lobs",
+			"partition/lobs/101/_data/", "partition/lobs/.", "partition/lobs/101/..",
+			"partition/tmp/../lobs",
+		} {
+			sizes, invalid, ok := lobUncompressedSizes([]lobFileSizeEntry{
+				{Path: "lobs/101/_data/a.vx", FieldID: 101, TotalRows: 1, ValidRows: 1, TotalBytes: 1},
+				{Path: path, FieldID: 101, TotalRows: 1, ValidRows: 1, TotalBytes: 2},
+				{Path: "lobs/101/_data/b.vx", FieldID: 101, TotalRows: 1, ValidRows: 1, TotalBytes: 4},
+				{Path: "lobs/102/_data/lobs.vx", FieldID: 102, TotalRows: 1, ValidRows: 1, TotalBytes: 8},
+			})
+			require.True(t, ok, "path %q", path)
+			require.Contains(t, invalid, int64(101), "path %q", path)
+			require.Equal(t, map[int64]uint64{102: 8}, sizes, "path %q", path)
+		}
+	})
+
 	t.Run("untrustworthy field id fails closed whole manifest", func(t *testing.T) {
 		for _, entry := range []lobFileSizeEntry{
 			{Path: "lob/neg", FieldID: -1, TotalRows: 1, ValidRows: 1, FileSizeBytes: 10, TotalBytes: 100},
 			{Path: "", FieldID: 0, TotalRows: 1, ValidRows: 1, FileSizeBytes: 10, TotalBytes: 100},
+			{Path: "partition/lobs/", FieldID: 0, TotalRows: 1, ValidRows: 1, TotalBytes: 100},
 		} {
 			sizes, invalid, ok := lobUncompressedSizes([]lobFileSizeEntry{entry})
 			require.False(t, ok)
@@ -450,6 +469,40 @@ func TestLobUncompressedSizes(t *testing.T) {
 		require.False(t, complete)
 		require.Equal(t, map[int64]uint64{100: 16}, fields)
 	})
+}
+
+func TestLoadManifestFieldUncompressedSizesEmptyLobPath(t *testing.T) {
+	cfg := manifestTestStorageConfig(t)
+	partition := filepath.Join(cfg.RootPath, "insert_log/1/2")
+	base := filepath.Join(partition, "3")
+	pointer, err := CommitManifestUpdates(MarshalManifestPath(base, ManifestEarliest), cfg, &ManifestUpdates{
+		ColumnGroups: []ColumnGroupEntry{{
+			Columns: []string{"100", "101", "102"}, Format: "parquet",
+			Files: []ColumnGroupFileEntry{{
+				Path: "data.parquet", EndIndex: 1,
+				Properties: map[string]string{columnUncompressedSizesProperty: `{"100":8,"101":72,"102":72}`},
+			}},
+		}},
+	})
+	require.NoError(t, err)
+	// Pass the empty path verbatim so the native manifest reader resolves it to lobs/.
+	pointer, err = AddLobFilesToTransaction(pointer, cfg, []LobFileInfo{
+		{Path: "", FieldID: 101, TotalRows: 1, ValidRows: 1, TotalBytes: 4096},
+		{Path: filepath.Join(partition, "lobs/102/_data/1.vx"), FieldID: 102, TotalRows: 1, ValidRows: 1, TotalBytes: 4096},
+	})
+	require.NoError(t, err)
+	manifest, err := OpenLoadManifest(t.Context(), pointer, cfg)
+	require.NoError(t, err)
+	defer manifest.Close()
+
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "text_a", DataType: schemapb.DataType_Text},
+		{FieldID: 102, Name: "text_b", DataType: schemapb.DataType_Text},
+	}}
+	sizes, complete := manifest.FieldUncompressedSizes(schema, 1)
+	require.True(t, complete)
+	require.Equal(t, map[int64]uint64{100: 8, 102: 72 + 4096}, sizes)
 }
 
 func TestLoadManifestFieldUncompressedSizesWithLobFiles(t *testing.T) {
