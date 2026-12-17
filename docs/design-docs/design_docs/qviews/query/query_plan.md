@@ -102,11 +102,19 @@ late. Without a proven baseline, including during rolling upgrades, the RO retur
 `NotPrimary` so Proxy can try the writer.
 
 Bounded, Session, Eventually and Customized consistency use the largest legacy
-request guarantee as the minimum. `WaitThrough` waits only while P is behind
+request guarantee as the minimum. `WaitQueryThrough` waits for coverage of
 that floor, subject to caller cancellation and replica shutdown. Eventually
-usually reads immediately. A fixed B waits for P to cover B and caps each
+usually reads immediately. A fixed B waits for coverage of B and caps each
 frontier at B. Explicit pairs pass through unchanged. All paths still wait for
 the selected View's `ReadRuntime` to expose the pair via `WaitMVCCVisible`.
+
+The writer can certify an [empty WAL interval](../../wal/wal-replicas.md)
+`(L, E] = (empty_after, empty_through]` on the replica watch. When the
+physical prefix P satisfies `L <= P < E`, query waits can use E. The interval
+contains no persisted events, so the execution pair clipped to P is still
+valid through E. A heartbeat alone leaves the MVCC seed, Growing and
+Transform frontiers and TransformLog delivery unchanged. If P is below L,
+the scanner must first cover the missing writes.
 
 ### Writer publication
 

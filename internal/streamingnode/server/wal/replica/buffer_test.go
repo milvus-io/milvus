@@ -1,12 +1,78 @@
 package replica
 
 import (
+	"context"
+	"io"
 	"testing"
+	"testing/synctest"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 )
+
+func TestIdleRangeOnlyReleasesQueries(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := NewBuffer(100)
+		b.QueryMVCC().SeedReplica(100, map[string]*viewpb.QueryPlanMVCC{
+			"v": {GrowingTimetick: 98, TransformingTimetick: 90},
+		})
+		query, handoff := make(chan error, 1), make(chan error, 1)
+		go func() { query <- b.WaitQueryThrough(t.Context(), 400) }()
+		go func() { handoff <- b.WaitThrough(t.Context(), 400) }()
+		synctest.Wait()
+		require.Empty(t, query)
+		b.ObserveEmptyRange(100, 500)
+		synctest.Wait()
+		require.NoError(t, <-query)
+		require.NoError(t, b.WaitQueryThrough(t.Context(), 400))
+		require.Empty(t, handoff)
+		require.EqualValues(t, 500, b.QueryThrough())
+		require.EqualValues(t, 100, b.Through())
+		b.Truncate(500)
+		floor, _ := b.Floor()
+		require.EqualValues(t, 100, floor)
+		pair, ok := b.QueryMVCC().ReplicaSnapshot("v", 400)
+		require.True(t, ok)
+		require.EqualValues(t, 98, pair.GrowingTimetick)
+		require.EqualValues(t, 90, pair.TransformingTimetick)
+		b.Observe(nil, 550)
+		require.NoError(t, <-handoff)
+		require.EqualValues(t, 550, b.QueryThrough())
+		b.Close()
+		b.ObserveEmptyRange(550, 600)
+		require.EqualValues(t, 550, b.QueryThrough())
+		require.ErrorIs(t, b.WaitQueryThrough(t.Context(), 400), io.EOF)
+	})
+}
+
+func TestEmptyRangeWaitsForScannedLowerBound(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := NewBuffer(100)
+		defer b.Close()
+		b.ObserveEmptyRange(150, 200)
+		b.ObserveEmptyRange(0, 0)
+		b.ObserveEmptyRange(100, 190)
+		b.ObserveEmptyRange(100, 200)
+		require.EqualValues(t, 100, b.QueryThrough())
+		done := make(chan error, 1)
+		go func() { done <- b.WaitQueryThrough(t.Context(), 180) }()
+		synctest.Wait()
+		require.Empty(t, done)
+		b.Observe(nil, 149)
+		synctest.Wait()
+		require.Empty(t, done)
+		b.Observe(observed(150), 150)
+		require.NoError(t, <-done)
+		require.EqualValues(t, 200, b.QueryThrough())
+		require.EqualValues(t, 150, b.Through())
+		canceled, cancel := context.WithCancel(t.Context())
+		cancel()
+		require.ErrorIs(t, b.WaitQueryThrough(canceled, 201), context.Canceled)
+		require.ErrorIs(t, b.WaitThrough(canceled, 180), context.Canceled)
+	})
+}
 
 func observed(ticks ...uint64) []message.ImmutableMessage {
 	msgs := make([]message.ImmutableMessage, 0, len(ticks))

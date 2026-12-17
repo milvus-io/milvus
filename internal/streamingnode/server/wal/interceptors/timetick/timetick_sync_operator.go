@@ -215,7 +215,8 @@ func (impl *timeTickSyncOperator) sendTsMsgToWAL(ctx context.Context,
 	// ACKed data already forms a complete durable prefix. Publish its query
 	// targets before the confirmation can reach any WAL/WAB consumer and
 	// expose a newer View. Queries still wait for runtime data visibility.
-	impl.MVCCManager().QueryMVCC().Publish(func(yield func(message.ImmutableMessage, bool) bool) {
+	query := impl.MVCCManager().QueryMVCC()
+	query.Publish(func(yield func(message.ImmutableMessage, bool) bool) {
 		impl.ackDetails.Range(func(detail *ack.AckDetail) bool {
 			if detail.IsSync || detail.Err != nil {
 				return true
@@ -248,6 +249,7 @@ func (impl *timeTickSyncOperator) sendTsMsgToWAL(ctx context.Context,
 	tsMsg := msg.IntoImmutableMessage(msgID)
 	// Add it into write ahead buffer.
 	impl.interceptorBuildParam.WriteAheadBuffer.Append(msgs, tsMsg)
+	query.Confirm(ts, persist)
 
 	impl.ackDetails.Clear()
 	impl.lastPublishedTick = ts

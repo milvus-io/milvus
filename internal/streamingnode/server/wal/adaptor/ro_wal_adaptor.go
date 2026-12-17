@@ -273,6 +273,9 @@ func (w *roWALAdaptorImpl) startFollowing() {
 			if snapshot || state.MvccThrough != 0 {
 				w.queryMVCC.SeedReplica(state.MvccThrough, state.VchannelMvcc)
 			}
+			if state.GetEmptyThrough() != 0 {
+				w.replicaBuffer.ObserveEmptyRange(state.GetEmptyAfter(), state.GetEmptyThrough())
+			}
 			if cp := state.Checkpoint; cp != nil {
 				id, err := message.UnmarshalMessageID(cp.MessageId)
 				if err != nil {

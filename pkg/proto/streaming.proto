@@ -1400,6 +1400,10 @@ message WALReplicaState {
     // Atomic writer snapshot for readers whose checkpoint predates local channel history.
     uint64 mvcc_through = 3;
     map<string, view.QueryPlanMVCC> vchannel_mvcc = 4;
+    // The writer confirms no persisted records in (empty_after, empty_through].
+    // Only query waits may use this proof, after scanning through empty_after.
+    uint64 empty_after = 5;
+    uint64 empty_through = 6;
 }
 
 // Reports the current local state of this view. The active watch identifies

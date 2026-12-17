@@ -6,6 +6,37 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
 )
 
+// Confirm records the successful confirmation of a published ACK prefix.
+// Sync and AlterWAL serialize these calls. Any batch with data is persisted.
+func (cm *QueryMVCCManager) Confirm(through uint64, persisted bool) {
+	cm.mu.Lock()
+	if persisted {
+		cm.persistedThrough = max(cm.persistedThrough, through)
+	}
+	cm.confirmedThrough = max(cm.confirmedThrough, through)
+	after, end, notify := cm.persistedThrough, cm.confirmedThrough, cm.onEmptyRange
+	cm.mu.Unlock()
+	// Subscribe reads the manager under the publisher lock.
+	if notify != nil {
+		notify(after, end)
+	}
+}
+
+// SetEmptyRangeListener installs the writer's single replica publisher.
+// Passing nil detaches it. An already sampled callback may still run.
+func (cm *QueryMVCCManager) SetEmptyRangeListener(notify func(after, through uint64)) {
+	cm.mu.Lock()
+	cm.onEmptyRange = notify
+	cm.mu.Unlock()
+}
+
+// EmptyRange returns the confirmed interval (after, through] without WAL records.
+func (cm *QueryMVCCManager) EmptyRange() (after, through uint64) {
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
+	return cm.persistedThrough, cm.confirmedThrough
+}
+
 // SnapshotAll exports an immutable writer baseline from one complete ACK prefix.
 func (cm *QueryMVCCManager) SnapshotAll() (uint64, map[string]*viewpb.QueryPlanMVCC) {
 	cm.mu.RLock()

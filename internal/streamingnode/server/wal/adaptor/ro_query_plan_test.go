@@ -21,6 +21,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/queryresource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walsummary"
+	"github.com/milvus-io/milvus/internal/views/optimizer"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/sqscheduler"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
@@ -98,6 +99,7 @@ func TestROQueryPlanLiveTransformVisibility(t *testing.T) {
 		require.NoError(t, guard.WaitTransformVisible(ctx, pair.TransformingTimetick))
 	}
 	writer.Publish(queryMVCCMessages(batch), 140, nil)
+	writer.Confirm(140, true)
 	pub.PublishCheckpoint(&streamingpb.WALCheckpoint{TimeTick: 140})
 	update, err := sub.Next(ctx)
 	require.NoError(t, err)
@@ -105,6 +107,94 @@ func TestROQueryPlanLiveTransformVisibility(t *testing.T) {
 	require.EqualValues(t, 120, update.VchannelMvcc[replicaVC].GrowingTimetick)
 	require.EqualValues(t, 100, update.VchannelMvcc[replicaVC].TransformingTimetick)
 	require.EqualValues(t, 100, first.VchannelMvcc[replicaVC].GrowingTimetick)
+
+	// No additional TransformLog delivery or scanner progress on idle ticks.
+	writer.Publish(nil, 500, nil)
+	writer.Confirm(500, false)
+	idle, err := sub.Next(ctx)
+	require.NoError(t, err)
+	ro.replicaBuffer.ObserveEmptyRange(idle.EmptyAfter, idle.EmptyThrough)
+	pair, err := ro.resolveQueryPlanMVCC(ctx, &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_BarrierMvcc{BarrierMvcc: 400}}, replicaVC)
+	require.NoError(t, err)
+	require.EqualValues(t, 120, pair.GrowingTimetick)
+	require.EqualValues(t, 100, pair.TransformingTimetick)
+	require.NoError(t, guard.WaitTransformVisible(ctx, pair.TransformingTimetick))
+}
+
+func TestROQueryPlanIdleRange(t *testing.T) {
+	resource.InitForTest(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	reader := newQueryReader(t, 100)
+	reader.readQueries = vchannel.NewReplicaQueries(reader.availableCtx, "p", reader.replicaBuffer, 100)
+	defer reader.readQueries.Close()
+	reader.follower = newFollower("p", reader.readViews, nil)
+	writer := mvcc.NewQueryMVCCManager(100)
+	writer.ApplyRecoveryBarrier(replicaVC, 100)
+	pub := replica.NewPublisher(nil)
+	defer pub.Close()
+	pub.SetQueryMVCC(writer)
+	pub.SetMembers(&streamingpb.WALReplicaTopology{WriterReplicaId: 1, Members: []*streamingpb.WALReplicaPlacement{{WalReplicaId: 42}}}, true)
+	sub, snapshot, err := pub.Subscribe(42)
+	require.NoError(t, err)
+	defer sub.Close()
+	defer mockey.Mock((*clientmanager.WALReplicaClient).Follow).To(func(_ *clientmanager.WALReplicaClient, ctx context.Context, _ types.PChannelInfo, apply func(context.Context, *streamingpb.WALReplicaState, bool) error, _ func(context.Context) (*streamingpb.WatchWALReplicaStateRequest, error)) {
+		if err := apply(ctx, snapshot, true); err != nil {
+			t.Error(err)
+			return
+		}
+		change, err := sub.Next(ctx)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		if err := apply(ctx, change, false); err != nil {
+			t.Error(err)
+		}
+	}).Build().UnPatch()
+	reader.startFollowing()
+	defer reader.stopFollowing()
+	writer.Publish(nil, 500, nil)
+	writer.Confirm(500, false)
+	select {
+	case <-reader.followDone:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+
+	view := newQueryShutdownTestView(replicaVC, 1, viewpb.QueryViewState_QueryViewStateUp)
+	lease := &snview.QueryViewLease{Meta: view.Meta, View: view, Release: func() {}, Renew: func() {}}
+	defer mockey.Mock((*lb.QueryViewLB).Acquire).Return(lease, nil).Build().UnPatch()
+	runtime := &queryresource.ReadRuntime{QueryRuntime: queryresource.NewQueryRuntime()}
+	defer mockey.Mock((*vchannel.ReplicaQueries).GetQueryReadRuntime).Return(runtime, true).Build().UnPatch()
+	defer mockey.Mock((*queryresource.ReadRuntime).GlobalOptimizer).Return(optimizer.NewNoopGlobalOptimizer()).Build().UnPatch()
+	defer mockey.Mock((*queryresource.QueryRuntime).ResolvePartitions).Return([]int64{1}, nil).Build().UnPatch()
+	wait := mockey.Mock((*queryresource.QueryRuntime).WaitMVCCVisible).To(func(_ *queryresource.QueryRuntime, _ context.Context, g, tr uint64) error {
+		require.EqualValues(t, 100, g)
+		require.EqualValues(t, 100, tr)
+		return nil
+	}).Build()
+	defer wait.UnPatch()
+	req := &viewpb.GetQueryPlanRequest{
+		Vchannel: replicaVC,
+		Mvcc:     &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Bounded},
+		Request:  &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: &internalpb.RetrieveRequest{GuaranteeTimestamp: 400}},
+	}
+	check := func() {
+		t.Helper()
+		resp, err := reader.GetQueryPlan(ctx, req)
+		require.NoError(t, err)
+		require.EqualValues(t, 100, resp.Plan.Mvcc.GrowingTimetick)
+		require.EqualValues(t, 100, resp.Plan.Mvcc.TransformingTimetick)
+	}
+	check()
+	req.Mvcc = &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Session}
+	check()
+	req.Mvcc = &viewpb.GetQueryPlanRequest_BarrierMvcc{BarrierMvcc: 450}
+	check()
+	require.Equal(t, 3, wait.Times())
+	require.EqualValues(t, 100, reader.Through())
+	require.EqualValues(t, 500, reader.replicaBuffer.QueryThrough())
 }
 
 func TestROQueryPlanAdmission(t *testing.T) {
@@ -158,7 +248,7 @@ func TestROQueryPlanWaitThrough(t *testing.T) {
 			}
 			entered := make(chan uint64, 1)
 			var original func(*replica.Buffer, context.Context, uint64) error
-			defer mockey.Mock((*replica.Buffer).WaitThrough).Origin(&original).To(func(b *replica.Buffer, ctx context.Context, floor uint64) error {
+			defer mockey.Mock((*replica.Buffer).WaitQueryThrough).Origin(&original).To(func(b *replica.Buffer, ctx context.Context, floor uint64) error {
 				entered <- floor
 				return original(b, ctx, floor)
 			}).Build().UnPatch()
@@ -299,8 +389,36 @@ func TestROQueryPlanFollowWriterBaseline(t *testing.T) {
 	defer reader.readQueries.Close()
 	reader.follower = newFollower("p", reader.readViews, nil)
 	defer mockey.Mock((*clientmanager.WALReplicaClient).Follow).To(func(_ *clientmanager.WALReplicaClient, ctx context.Context, _ types.PChannelInfo, apply func(context.Context, *streamingpb.WALReplicaState, bool) error, reports func(context.Context) (*streamingpb.WatchWALReplicaStateRequest, error)) {
-		state := &streamingpb.WALReplicaState{Checkpoint: &streamingpb.WALCheckpoint{TimeTick: 100}, MvccThrough: 100, VchannelMvcc: map[string]*viewpb.QueryPlanMVCC{replicaVC: {GrowingTimetick: 95, TransformingTimetick: 80}}}
+		state := &streamingpb.WALReplicaState{
+			Checkpoint:  &streamingpb.WALCheckpoint{TimeTick: 100},
+			MvccThrough: 200, VchannelMvcc: map[string]*viewpb.QueryPlanMVCC{replicaVC: {GrowingTimetick: 95, TransformingTimetick: 80}},
+			EmptyAfter: 100, EmptyThrough: 200,
+		}
 		if err := apply(ctx, state, true); err != nil {
+			t.Error(err)
+			return
+		}
+		// A reconnect to an older writer can refresh the seed without
+		// extending the previously confirmed interval.
+		legacy := &streamingpb.WALReplicaState{MvccThrough: 220, VchannelMvcc: state.VchannelMvcc}
+		if err := apply(ctx, legacy, true); err != nil {
+			t.Error(err)
+			return
+		}
+		if reader.replicaBuffer.QueryThrough() != 200 {
+			t.Error("missing proof on reconnect changed the confirmed prefix")
+		}
+		pair, ok := reader.queryMVCC.ReplicaSnapshot(replicaVC, 0)
+		if !ok || pair.GrowingTimetick != 95 || pair.TransformingTimetick != 80 {
+			t.Errorf("wrong execution frontiers after reconnect: %v", pair)
+		}
+		// The next writer's opening barrier is strictly beyond that prefix.
+		// Its heartbeat cannot authorize a read across the unscanned barrier.
+		next := &streamingpb.WALReplicaState{
+			MvccThrough: 300, VchannelMvcc: map[string]*viewpb.QueryPlanMVCC{replicaVC: {GrowingTimetick: 250, TransformingTimetick: 250}},
+			EmptyAfter: 250, EmptyThrough: 300,
+		}
+		if err := apply(ctx, next, true); err != nil {
 			t.Error(err)
 			return
 		}
@@ -319,6 +437,16 @@ func TestROQueryPlanFollowWriterBaseline(t *testing.T) {
 	reader.stopFollowing()
 	pair, ok := reader.queryMVCC.ReplicaSnapshot(replicaVC, 0)
 	require.True(t, ok)
-	require.EqualValues(t, 95, pair.GrowingTimetick)
-	require.EqualValues(t, 80, pair.TransformingTimetick)
+	require.EqualValues(t, 100, pair.GrowingTimetick)
+	require.EqualValues(t, 100, pair.TransformingTimetick)
+	require.EqualValues(t, 100, reader.replicaBuffer.QueryThrough())
+	barrier := message.NewRecoveryBarrierMessageBuilderV2().
+		WithHeader(&message.RecoveryBarrierMessageHeader{}).WithBody(&message.RecoveryBarrierMessageBody{}).
+		WithAllVChannel().MustBuildMutable().WithTimeTick(250).IntoImmutableMessage(walimplstest.NewTestMessageID(250))
+	reader.replicaBuffer.Observe([]message.ImmutableMessage{barrier}, 250)
+	require.EqualValues(t, 300, reader.replicaBuffer.QueryThrough())
+	pair, ok = reader.queryMVCC.ReplicaSnapshot(replicaVC, 280)
+	require.True(t, ok)
+	require.EqualValues(t, 250, pair.GrowingTimetick)
+	require.EqualValues(t, 250, pair.TransformingTimetick)
 }

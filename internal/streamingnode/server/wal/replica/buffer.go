@@ -65,6 +65,7 @@ type Buffer struct {
 	disk                       diskSpillStore
 	l1From                     uint64
 	maxBytes, memoryBytes      int64
+	emptyAfter, emptyThrough   uint64
 	tail                       []message.ImmutableMessage
 	closed                     bool
 	changed                    chan struct{}
@@ -108,6 +109,34 @@ func (b *Buffer) Through() uint64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.through
+}
+
+// ObserveEmptyRange records a writer's proof that (after, through] is empty.
+// The scanner must still deliver every effect up to and including after.
+func (b *Buffer) ObserveEmptyRange(after, through uint64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed || through == 0 || through < b.emptyThrough || (through == b.emptyThrough && after <= b.emptyAfter) {
+		return
+	}
+	b.emptyAfter, b.emptyThrough = after, through
+	if b.through >= after {
+		b.notifyLocked()
+	}
+}
+
+func (b *Buffer) effectiveThroughLocked() uint64 {
+	if b.emptyThrough > b.through && b.through >= b.emptyAfter {
+		return b.emptyThrough
+	}
+	return b.through
+}
+
+// QueryThrough includes a proven empty suffix only for query planning.
+func (b *Buffer) QueryThrough() uint64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.effectiveThroughLocked()
 }
 
 // Observe accepts one ordered, confirmed batch from the scanner.
