@@ -90,10 +90,13 @@ SumProjection(const Descriptor& group, SizeField size_field) {
 uint64_t
 ProjectionWidth(const Descriptor& group,
                 const SealedFieldLayout& fields,
-                const FieldSet* selected = nullptr) {
+                const FieldSet* selected = nullptr,
+                const PreparedResourcePlan* hinted = nullptr) {
     return SumProjection(group, [&](int64_t id) -> uint64_t {
         const FieldId field(id);
-        return (!selected || selected->contains(id)) && fields.has_field(field)
+        return (!selected || selected->contains(id)) &&
+                       (!hinted || !hinted->field_sizes.contains(id)) &&
+                       fields.has_field(field)
                    ? FallbackFieldWidth(fields[field])
                    : 0;
     });
@@ -431,9 +434,16 @@ LegacyMetadataResolver::ResolveBinlogs() {
                                               })) {
             // A hint covers all files. Only the remainder can belong to an
             // unsized file, even when several files have missing metadata.
-            AddSizes(input, binlog);
-            const auto total = SumProjection(
-                group, [&](int64_t id) { return FieldBytes(FieldId(id)); });
+            const auto rows = AddSizes(input, binlog);
+            // Known bytes cover all siblings. Keep the missing rows of
+            // fields without a hint even if the known bytes exceed the hint.
+            const auto width = ProjectionWidth(group, *fields, nullptr, &plan);
+            const auto floor =
+                SaturatingAdd(input.bytes, SaturatingMultiply(rows, width));
+            const auto total =
+                std::max(floor, SumProjection(group, [&](int64_t id) {
+                             return FieldBytes(FieldId(id));
+                         }));
             if (total > input.bytes) {
                 input.max_file_bytes =
                     std::max(input.max_file_bytes, total - input.bytes);
@@ -916,6 +926,10 @@ LegacyMetadataResolver::ResolveSamples(const LoadExternalManifestOp& external) {
             }
         }
         for (const auto& [sample, rows] : missing) {
+            const auto width =
+                ProjectionWidth(sample->group, *fields, &selected, &plan);
+            sample->bytes =
+                SaturatingAdd(sample->bytes, SaturatingMultiply(rows, width));
             if (HasSizeHint(sample->group)) {
                 const auto total =
                     SumProjection(sample->group, [&](int64_t id) {
@@ -923,12 +937,7 @@ LegacyMetadataResolver::ResolveSamples(const LoadExternalManifestOp& external) {
                                                      : 0;
                     });
                 sample->bytes = std::max(sample->bytes, total);
-                continue;
             }
-            const auto width =
-                ProjectionWidth(sample->group, *fields, &selected);
-            sample->bytes =
-                SaturatingAdd(sample->bytes, SaturatingMultiply(rows, width));
         }
         return;
     }
@@ -940,14 +949,20 @@ LegacyMetadataResolver::ResolveSamples(const LoadExternalManifestOp& external) {
     auto& sample = plan.projections.emplace_back();
     add_external_projection(&sample.group);
     // The segment-wide hint includes skipped columns.
-    const auto width = excluded_samples || HasSizeHint(sample.group)
-                           ? 0
-                           : Nonnegative(target.GetEstimatedBytesPerRow());
-    if (width) {
-        sample.rows = projection_rows;
-        sample.bytes = SignedSize(SaturatingMultiply(projection_rows, width));
-    } else {
+    const auto width =
+        excluded_samples ? 0 : Nonnegative(target.GetEstimatedBytesPerRow());
+    const bool hinted = HasSizeHint(sample.group);
+    if (!width || hinted) {
         AddSizes(sample, SizedDescriptor(sample.group));
+    }
+    if (width &&
+        (!hinted || std::any_of(selected.begin(), selected.end(), [&](auto id) {
+            return !plan.field_sizes.contains(id);
+        }))) {
+        sample.rows = projection_rows;
+        sample.bytes =
+            std::max(sample.bytes,
+                     SignedSize(SaturatingMultiply(projection_rows, width)));
     }
     inspect_sample(sample);
 }
