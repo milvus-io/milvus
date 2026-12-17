@@ -449,6 +449,7 @@ type commonConfig struct {
 	EnableCollectionWithoutVector        ParamItem `refreshable:"true"`
 
 	CredentialBrokerAllowedEndpoints    ParamItem `refreshable:"false"`
+	AllowExternalTableServerIdentity    ParamItem `refreshable:"false"`
 	credentialBrokerPolicy              *specutil.BrokerPolicy
 	StoragePathPrefix                   ParamItem `refreshable:"false"`
 	StorageZstdConcurrency              ParamItem `refreshable:"false"`
@@ -1238,11 +1239,22 @@ For example, if the rate limit is 100KB/s, and the high priority ratio is 2, the
 			panic("common.security.credentialBrokerAllowedEndpoints must be a JSON array of URL strings")
 		}
 	}
-	var brokerErr error
-	p.credentialBrokerPolicy, brokerErr = specutil.NewBrokerPolicy(brokerEndpoints)
+	p.AllowExternalTableServerIdentity = ParamItem{
+		Key:          "common.security.allowExternalTableServerIdentity",
+		Version:      "3.0.8",
+		DefaultValue: "false",
+		Export:       true,
+		Doc: "Whether External Tables may read with the cloud identity of the Milvus components that open their files:\n" +
+			"extfs.use_iam=true, extfs.role_arn or extfs.gcp_target_service_account without a credential Broker.\n" +
+			"When false, an External Table uses access keys or a Broker listed in credentialBrokerAllowedEndpoints.\n" +
+			"Restart all components after changing this value. It cannot be changed through the management API.",
+	}
+	p.AllowExternalTableServerIdentity.Init(base.mgr)
+	brokerPolicy, brokerErr := specutil.NewBrokerPolicy(brokerEndpoints)
 	if brokerErr != nil {
 		panic(brokerErr)
 	}
+	p.credentialBrokerPolicy = brokerPolicy.WithServerIdentity(p.AllowExternalTableServerIdentity.GetAsBool())
 
 	p.AuthorizationEnabled = ParamItem{
 		Key:          "common.security.authorizationEnabled",
@@ -2879,6 +2891,7 @@ type proxyConfig struct {
 	RoleNameValidationAllowedChars    ParamItem `refreshable:"true"`
 	MaxTaskNum                        ParamItem `refreshable:"false"`
 	EnableAutoLoad                    ParamItem `refreshable:"true"`
+	EnableByteUsageMetrics            ParamItem `refreshable:"true"`
 	DDLConcurrency                    ParamItem `refreshable:"true"`
 	DCLConcurrency                    ParamItem `refreshable:"true"`
 	ExecuteDQLMaxTaskNum              ParamItem `refreshable:"false"`
@@ -3206,6 +3219,15 @@ func (p *proxyConfig) init(base *BaseTable) {
 		Export:       true,
 	}
 	p.EnableAutoLoad.Init(base.mgr)
+
+	p.EnableByteUsageMetrics = ParamItem{
+		Key:          "proxy.enableByteUsageMetrics",
+		Version:      "3.1.0",
+		DefaultValue: "false",
+		Doc:          "Publish logical read and write byte counters without a request usage reporter. Metered reads use batch reduction and require column size statistics.",
+		Export:       true,
+	}
+	p.EnableByteUsageMetrics.Init(base.mgr)
 
 	p.DDLConcurrency = ParamItem{
 		Key:          "proxy.ddlConcurrency",
@@ -6721,7 +6743,7 @@ user-task-polling:
 		Key:          "queryNode.exprCache.enabled",
 		FallbackKeys: []string{"enable_expr_cache"},
 		Version:      "3.0.0",
-		DefaultValue: "false",
+		DefaultValue: "true",
 		Doc:          "enable expression result cache",
 		Export:       true,
 	}
@@ -10186,8 +10208,8 @@ writeRetryInitialInterval, otherwise the effective cap is raised to twice the in
 	p.EnableDeferredBloomFilter = ParamItem{
 		Key:          "dataNode.compaction.enableDeferredBloomFilter",
 		Version:      "3.0.0",
-		DefaultValue: "false",
-		Doc:          "Enable deferred Bloom filter sizing for mix compactions estimated to produce multiple output segments. Read by DataCoord and passed to DataNode in the compaction plan. Single-output estimates use the existing path.",
+		DefaultValue: "true",
+		Doc:          "DataCoord reads this flag and passes it to DataNode via plan.JsonParams to size blocked Bloom filters from the rows written by Mix, Sort, and BumpSchemaVersion compactions.",
 		Export:       true,
 	}
 	p.EnableDeferredBloomFilter.Init(base.mgr)

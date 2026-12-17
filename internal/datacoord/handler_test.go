@@ -23,6 +23,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/partitionstats"
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	mocks2 "github.com/milvus-io/milvus/internal/mocks"
@@ -3171,7 +3172,7 @@ func TestCreateSnapshotKeepsRetiredV0IndexFiles(t *testing.T) {
 				}},
 			}))
 			require.False(t, dm.IndexMeta.HasBuildInfo(buildID))
-			rows, err := mt.Catalog.ListSegmentIndexes(ctx, collectionID)
+			rows, err := metastore.ListSegmentIndexes(ctx, mt.Catalog, collectionID)
 			require.NoError(t, err)
 			require.Empty(t, rows)
 			require.False(t, sm.IsBuildIDGCBlocked(-1, buildID), "the build is not pinned until SaveSnapshot")

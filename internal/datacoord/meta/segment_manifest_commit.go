@@ -535,13 +535,15 @@ func (m *Meta) commitSegmentManifestLocked(ctx context.Context, commit SegmentMa
 					return mut.BuildID == staged.Summary.BuildID && (mut.Type == SegmentIndexUpsert || mut.Type == SegmentIndexBackfill)
 				}))
 		}
-		var action metastore.UpdateAction
+		var actions []metastore.UpdateAction
 		if isNewSegment {
-			action = metastore.AddSegment(updated.SegmentInfo)
+			actions = metastore.AddSegment(updated.SegmentInfo)
 		} else {
-			action = metastore.AlterSegment(updated.SegmentInfo)
+			var err error
+			if actions, err = metastore.AlterSegmentActions(ctx, m.Catalog, []*datapb.SegmentInfo{updated.SegmentInfo}); err != nil {
+				return err
+			}
 		}
-		actions := []metastore.UpdateAction{action}
 
 		// The index record and the manifest pointer whose revision publishes or
 		// retracts its artifact are staged into one catalog transaction, so an
@@ -565,7 +567,7 @@ func (m *Meta) commitSegmentManifestLocked(ctx context.Context, commit SegmentMa
 			return err
 		}
 
-		if err := m.Catalog.Update(ctx, actions...); err != nil {
+		if err := m.Catalog.UpdateAtomic(ctx, actions...); err != nil {
 			return merr.Wrap(err, "publish segment manifest")
 		}
 		// Memory is installed only after the catalog write has succeeded while the

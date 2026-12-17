@@ -396,10 +396,11 @@ func (pw *PackedBinlogRecordWriter) finalizeBinlogs() {
 }
 
 func (pw *PackedBinlogRecordWriter) Close() error {
-	if pw.writer != nil {
-		if err := pw.writer.Close(); err != nil {
-			return err
-		}
+	if pw.writer == nil {
+		return nil
+	}
+	if err := pw.writer.Close(); err != nil {
+		return err
 	}
 	pw.finalizeBinlogs()
 	if err := pw.writeStats(); err != nil {

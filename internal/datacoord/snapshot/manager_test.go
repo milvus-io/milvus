@@ -158,7 +158,7 @@ func TestSnapshotManager_CreateSnapshot_DrainsIndexGC(t *testing.T) {
 	t.Cleanup(metadata.LoaderCancel)
 	catalog := &snapshotRegistrationCatalogTarget{}
 	metadata.catalog = catalog
-	save := mockey.Mock((*snapshotRegistrationCatalogTarget).SaveSnapshot).Return(nil).Build()
+	save := mockey.Mock((*snapshotRegistrationCatalogTarget).Update).Return(nil).Build()
 	defer save.UnPatch()
 	alloc := &restoreAllocatorTarget{}
 	var nextID atomic.Int64
@@ -1993,7 +1993,7 @@ func TestCreateRestoreJob_PropagatesPinID(t *testing.T) {
 	assert.Equal(t, int64(100), captured.GetSourceCollectionId())
 }
 
-type snapshotRegistrationCatalogTarget struct{ metastore.DataCoordCatalog }
+type snapshotRegistrationCatalogTarget struct{ metastore.GenericCatalog }
 
 func TestCreateRestoreJob_PreRegistersTargetSegmentsAsImporting(t *testing.T) {
 	for _, registrationFails := range []bool{false, true} {
@@ -2013,7 +2013,7 @@ func TestCreateRestoreJob_PreRegistersTargetSegmentsAsImporting(t *testing.T) {
 			mt.Segments.SetSegment(11, meta.NewSegmentInfo(&datapb.SegmentInfo{ID: 11}))
 			expectedErr := merr.WrapErrServiceUnavailable("registration failed")
 			var writes, checkpoints int
-			defer mockey.Mock((*snapshotRegistrationCatalogTarget).AddSegment).To(func(_ context.Context, seg *datapb.SegmentInfo) error {
+			addSegment := func(seg *datapb.SegmentInfo) error {
 				writes++
 				require.Equal(t, int64(2001), seg.GetID())
 				require.Equal(t, int64(200), seg.GetCollectionID())
@@ -2028,10 +2028,15 @@ func TestCreateRestoreJob_PreRegistersTargetSegmentsAsImporting(t *testing.T) {
 					return expectedErr
 				}
 				return nil
-			}).Build().UnPatch()
-			defer mockey.Mock((*snapshotRegistrationCatalogTarget).SaveChannelCheckpoint).To(func(_ context.Context, channel string, _ *msgpb.MsgPosition) error {
+			}
+			defer mockey.Mock((*snapshotRegistrationCatalogTarget).Update).To(func(_ context.Context, actions ...metastore.UpdateAction) error {
+				if segments := catalogmocks.SegmentsOf(actions); len(segments) != 0 {
+					require.Len(t, segments, 1)
+					return addSegment(segments[0])
+				}
+				require.True(t, metastore.Writes(actions, metastore.ChannelCheckpointType))
 				checkpoints++
-				require.Equal(t, "dst-ch", channel)
+				require.Equal(t, "dst-ch", actions[0].Entry.(*msgpb.MsgPosition).GetChannelName())
 				return nil
 			}).Build().UnPatch()
 			defer mockey.Mock((*restoreAllocatorTarget).AllocN).Return(int64(2001), int64(2002), nil).Build().UnPatch()
@@ -2423,7 +2428,7 @@ func TestSnapshotManager_RestoreIndexes_MultiIndexPerFieldGate(t *testing.T) {
 		mockBroker := broker.NewMockBroker(t)
 		mockAllocator := allocator.NewMockAllocator(t)
 		mockAllocator.EXPECT().AllocID(mock.Anything).Return(int64(1001), nil).Maybe()
-		catalog := catalogmocks.NewDataCoordCatalog(t)
+		catalog := catalogmocks.NewGenericCatalog(t)
 		metaStore := metacache.NewMetaStore(catalog)
 		metaStore.PutCollection(&metacache.CollectionInfo{
 			ID:           collectionID,

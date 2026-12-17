@@ -313,6 +313,9 @@ func (q *ReplicaQueries) captureReadSchema(ctx context.Context, meta *viewpb.Que
 }
 
 func (q *ReplicaQueries) captureView(ctx context.Context, meta *viewpb.QueryViewMeta, scope captureScope, install func(walview.VChannelWALView)) error {
+	if handled, err := q.tryCaptureFromWriter(ctx, meta, scope, install); handled {
+		return err
+	}
 	// Each caller protects its own WAL suffix before joining a catalog read.
 	// No other request's cancellation or frontier can release this pin.
 	cursor, floor, err := q.buffer.Pin(false)
@@ -362,10 +365,14 @@ func (q *ReplicaQueries) captureView(ctx context.Context, meta *viewpb.QueryView
 	if err != nil {
 		return err
 	}
-	view.PChannel = q.channel
 	if scope == captureGrowing {
 		view.TransformLogStream = base.summary.NewStream(ctx, tail, q.through)
 	}
+	return q.installReplicaViewLocked(ctx, meta, scope, view, install)
+}
+
+func (q *ReplicaQueries) installReplicaViewLocked(ctx context.Context, meta *viewpb.QueryViewMeta, scope captureScope, view walview.VChannelWALView, install func(walview.VChannelWALView)) error {
+	view.PChannel = q.channel
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -401,6 +408,9 @@ func (q *ReplicaQueries) captureView(ctx context.Context, meta *viewpb.QueryView
 func (q *ReplicaQueries) syncAssignments(ctx context.Context, vc string, covered *atomic.Int64, required int64, enqueue func(walview.VChannelResourceEvent) bool) error {
 	if required <= covered.Load() {
 		return nil
+	}
+	if handled, err := q.trySyncAssignmentsFromWriter(ctx, vc, covered, required, enqueue); handled {
+		return err
 	}
 	assignments, err := resource.Resource().StreamingNodeCatalog().ListSegmentAssignment(ctx, q.channel)
 	if err != nil {

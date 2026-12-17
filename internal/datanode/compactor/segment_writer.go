@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/cockroachdb/errors"
@@ -105,6 +106,15 @@ func (alloc *compactionAlloactor) isSegmentIDBudgetExhausted() bool {
 
 func (alloc *compactionAlloactor) markSegmentIDBudgetExhausted() {
 	alloc.segmentIDBudgetExhausted = true
+}
+
+func withDeferredBloomFilter(opts []storage.RwOption, enabled bool, rows int64) []storage.RwOption {
+	if !enabled {
+		return opts
+	}
+	config := storage.DefaultPkStatsConfig(rows)
+	config.UseDeferredBloomFilter = true
+	return append(opts, storage.WithPkStatsConfig(config))
 }
 
 func NewMultiSegmentWriter(ctx context.Context, binlogIO io.BinlogIO, allocator *compactionAlloactor, segmentSize int64,
@@ -201,14 +211,14 @@ func (w *MultiSegmentWriter) rotateWriter() error {
 
 	chunkSize := w.binLogMaxSize
 
-	w.rwOption = append(w.rwOption,
+	opts := append(slices.Clip(w.rwOption),
 		storage.WithUploader(func(ctx context.Context, kvs map[string][]byte) error {
 			return w.binlogIO.Upload(ctx, kvs)
 		}),
 		storage.WithVersion(w.storageVersion),
 	)
 	rw, err := storage.NewBinlogRecordWriter(w.ctx, w.collectionID, w.partitionID, newSegmentID,
-		w.schema, w.allocator.logIDAlloc, chunkSize, w.maxRows, w.rwOption...,
+		w.schema, w.allocator.logIDAlloc, chunkSize, w.maxRows, opts...,
 	)
 	if err != nil {
 		return err

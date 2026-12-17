@@ -56,7 +56,8 @@ func (m *Meta) RetireIndexSummaryLocked(ctx context.Context, segmentID, buildID 
 		if staged.Action != nil {
 			actions = append(actions, *staged.Action)
 		}
-		if err := m.Catalog.Update(ctx, actions...); err != nil {
+		// The summary and the index record removal land in one txn.
+		if err := m.Catalog.UpdateAtomic(ctx, actions...); err != nil {
 			return merr.Wrap(err, "retire index summary")
 		}
 		if updated != nil {

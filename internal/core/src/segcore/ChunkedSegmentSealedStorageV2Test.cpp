@@ -1138,7 +1138,10 @@ TEST_P(TestLazyManifest, StructOffsetsBuiltBeforePublicationAndDoNotReloadRaw) {
     milvus::OpContext ctx;
     auto plan = sealed->PrepareLoadPlan(&ctx);
     ASSERT_EQ(plan->diff.struct_offsets_to_build.size(), 1);
-    EXPECT_EQ(plan->diff.struct_offsets_to_build.begin()->second.source, label);
+    const auto& source =
+        plan->diff.struct_offsets_to_build.begin()->second.source;
+    ASSERT_TRUE(source.has_value());
+    EXPECT_EQ(source.value(), label);
     const auto deferred = DeferredFields(plan->diff);
     EXPECT_TRUE(deferred.contains(ordinary));
     EXPECT_FALSE(deferred.contains(label));

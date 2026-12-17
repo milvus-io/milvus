@@ -51,7 +51,7 @@ func TestLoadableProjectionHonorsPKReadyPolicy(t *testing.T) {
 		},
 	}
 	newMeta := func(t *testing.T) *Meta {
-		catalog := datacoord.NewCatalog(NewMetaMemoryKV(), "", "")
+		catalog := datacoord.NewCatalog(NewMetaMemoryKV(), "")
 		metaStore := metacache.NewMetaStore(nil)
 		metaStore.PutCollection(&CollectionInfo{ID: 100, Schema: schema})
 		segments := NewSegmentsInfo(metaStore)

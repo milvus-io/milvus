@@ -537,6 +537,22 @@ func TestProxyEnableAutoLoad(t *testing.T) {
 	assert.False(t, item.GetAsBool())
 }
 
+func TestProxyEnableByteUsageMetrics(t *testing.T) {
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true))
+	params := proxyConfig{}
+	params.init(base)
+	item := &params.EnableByteUsageMetrics
+
+	assert.Equal(t, "proxy.enableByteUsageMetrics", item.Key)
+	assert.True(t, item.Export)
+	assert.Equal(t, "false", item.DefaultValue)
+	assert.False(t, item.GetAsBool())
+	assert.NoError(t, base.Save(item.Key, "true"))
+	assert.True(t, item.GetAsBool())
+	assert.NoError(t, base.Save(item.Key, "false"))
+	assert.False(t, item.GetAsBool())
+}
+
 func TestQueryCoordAutoRelease(t *testing.T) {
 	base := NewBaseTable(SkipRemote(true), SkipEnv(true))
 	params := queryCoordConfig{}
@@ -2634,6 +2650,29 @@ func TestCredentialBrokerStartupPolicy(t *testing.T) {
 	defer bad.mgr.Close()
 	require.NoError(t, bad.Save(key, `["file:///tmp/broker"]`))
 	require.Panics(t, func() { var invalid ComponentParam; invalid.Init(bad) })
+}
+
+func TestExternalTableServerIdentityStartupPolicy(t *testing.T) {
+	const key = "common.security.allowExternalTableServerIdentity"
+	nodeIAM := map[string]string{specutil.ExtfsKeyUseIAM: "true"}
+	bt := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
+	defer bt.mgr.Close()
+	var params ComponentParam
+	params.Init(bt)
+	require.False(t, params.CommonCfg.AllowExternalTableServerIdentity.GetAsBool())
+	require.False(t, params.CommonCfg.CredentialBrokerPolicy().AllowsServerIdentity())
+	require.Error(t, params.CommonCfg.CredentialBrokerPolicy().Validate(nodeIAM))
+
+	allowed := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
+	defer allowed.mgr.Close()
+	require.NoError(t, allowed.Save(key, "true"))
+	var allowedParams ComponentParam
+	allowedParams.Init(allowed)
+	require.True(t, allowedParams.CommonCfg.CredentialBrokerPolicy().AllowsServerIdentity())
+	require.NoError(t, allowedParams.CommonCfg.CredentialBrokerPolicy().Validate(nodeIAM))
+	// Runtime updates cannot change the startup policy.
+	require.NoError(t, allowed.Save(key, "false"))
+	require.True(t, allowedParams.CommonCfg.CredentialBrokerPolicy().AllowsServerIdentity())
 }
 
 func TestCredentialBrokerStartupPolicyJSON(t *testing.T) {
