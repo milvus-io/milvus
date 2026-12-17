@@ -209,10 +209,11 @@ LoadWindowAsync(const int64_t segment_id,
             window.chunk_indices, /*parallelism=*/1);
         if (!batches_result.ok()) {
             if (batches_result.status().IsCancelled()) {
-                ThrowInfo(ErrorCode::FollyCancel,
-                          "AsyncLoadPipeline::read cancelled for segment {}: {}",
-                          segment_id,
-                          batches_result.status().ToString());
+                ThrowInfo(
+                    ErrorCode::FollyCancel,
+                    "AsyncLoadPipeline::read cancelled for segment {}: {}",
+                    segment_id,
+                    batches_result.status().ToString());
             }
             throw milvus_storage::ToSegcoreError(batches_result.status());
         }

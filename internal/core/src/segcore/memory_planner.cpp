@@ -551,26 +551,24 @@ LoadCellBatchesAsync(OpContext* op_ctx,
                     // Issued blocking Open must finish before borrowed state unwinds.
                     co_await folly::coro::co_withCancellation(
                         folly::CancellationToken{},
-                        folly::via(&pool,
-                                   [&prepare_file,
-                                    key = batch.file_idx,
-                                    speculative,
-                                    stop_token,
-                                    token] {
-                                       if (speculative &&
-                                           stop_token
-                                               .isCancellationRequested()) {
-                                           throw cachinglayer::
-                                               PrefetchDeferred{};
-                                       }
-                                       if (token.isCancellationRequested()) {
-                                           ThrowInfo(
-                                               ErrorCode::FollyCancel,
-                                               "LoadCellBatchesAsync::prepare "
-                                               "cancelled");
-                                       }
-                                       prepare_file(key);
-                                   })
+                        folly::via(
+                            &pool,
+                            [&prepare_file,
+                             key = batch.file_idx,
+                             speculative,
+                             stop_token,
+                             token] {
+                                if (speculative &&
+                                    stop_token.isCancellationRequested()) {
+                                    throw cachinglayer::PrefetchDeferred{};
+                                }
+                                if (token.isCancellationRequested()) {
+                                    ThrowInfo(ErrorCode::FollyCancel,
+                                              "LoadCellBatchesAsync::prepare "
+                                              "cancelled");
+                                }
+                                prepare_file(key);
+                            })
                             .semi());
                     prepared_keys[batch.file_idx] = true;
                     CheckCancellation(
@@ -664,10 +662,10 @@ LoadCellBatchesAsync(OpContext* op_ctx,
     // Earlier batch failures precede later submission/admission failures,
     // and any real error precedes cancellation or deferral.
     record_error(std::move(submission_error));
-    std::exception_ptr error =
-        real_error ? std::move(real_error)
-                   : (cancel_error ? std::move(cancel_error)
-                                   : std::move(deferred_error));
+    std::exception_ptr error = real_error
+                                   ? std::move(real_error)
+                                   : (cancel_error ? std::move(cancel_error)
+                                                   : std::move(deferred_error));
     if (error) {
         try {
             std::rethrow_exception(error);

@@ -1218,7 +1218,8 @@ TEST(LoadCellBatchesAsync,
             const auto bytes = cells_storage_bytes(ids);
             return {{bytes, 0}, {bytes, 0}, {}};
         }
-        std::vector<std::pair<cache::cid_t, std::unique_ptr<milvus::GroupChunk>>>
+        std::vector<
+            std::pair<cache::cid_t, std::unique_ptr<milvus::GroupChunk>>>
         get_cells(milvus::OpContext*,
                   const std::vector<cache::cid_t>&) override {
             ADD_FAILURE() << "expected streaming load_cells";
@@ -1236,8 +1237,7 @@ TEST(LoadCellBatchesAsync,
             std::vector<CellSpec> specs;
             specs.reserve(ids.size());
             for (auto cid : ids) {
-                specs.push_back(
-                    {cid, static_cast<size_t>(cid), 0, 1, 1});
+                specs.push_back({cid, static_cast<size_t>(cid), 0, 1, 1});
             }
             co_await LoadCellBatchesAsync(
                 ctx,
@@ -1309,30 +1309,50 @@ TEST(LoadCellBatchesAsync,
     auto hint_future = std::async(std::launch::async, [&] {
         slot->PrefetchCells(&hint_ctx, {0, 1});
     });
+    auto unblock = folly::makeGuard([&] {
+        try {
+            release_hint_p.set_value();
+        } catch (const std::future_error&) {
+        }
+        try {
+            waiter_joined.set_value();
+        } catch (const std::future_error&) {
+        }
+        if (hint_future.valid()) {
+            try {
+                hint_future.get();
+            } catch (...) {
+            }
+        }
+    });
     ASSERT_EQ(hint_entered.wait_for(3s), std::future_status::ready);
 
     milvus::OpContext owner(owner_cancel.getToken()), peer;
-    auto owner_future = std::async(std::launch::async, [&] {
-        return cache::SemiInlineGet(slot->PinCells(&owner, {0, 1}));
-    });
-    folly::ManualExecutor peer_exec;
+    folly::ManualExecutor owner_exec, peer_exec;
+    auto owner_future = slot->PinCells(&owner, {0, 1}).via(&owner_exec);
     auto peer_future = slot->PinCells(&peer, {1}).via(&peer_exec);
+    owner_exec.drain();
     peer_exec.drain();
+    EXPECT_FALSE(owner_future.isReady());
     EXPECT_FALSE(peer_future.isReady());
 
-    // Defer the hint so owner takes over {0, 1} as foreground demand, then
-    // drain peer_exec so peer retries and joins owner's takeover on cell B.
+    // Defer the hint so owner deterministically retries and takes over {0, 1}
+    // as foreground demand, then drain peer_exec so peer joins owner on cell B.
     release_hint_p.set_value();
     EXPECT_THROW(hint_future.get(), cache::PrefetchDeferred);
 
+    owner_exec.drain();
+    EXPECT_FALSE(owner_future.isReady());
     ASSERT_EQ(a_entered.wait_for(3s), std::future_status::ready);
     ASSERT_EQ(b_entered.wait_for(3s), std::future_status::ready);
     peer_exec.drain();
     EXPECT_FALSE(peer_future.isReady());
     waiter_joined.set_value();
+    unblock.dismiss();
 
+    owner_exec.waitFor(owner_future);
     try {
-        owner_future.get();
+        std::move(owner_future).get();
         FAIL() << "expected StorageError for owner";
     } catch (const milvus::SegcoreError& error) {
         EXPECT_EQ(error.get_error_code(), milvus::ErrorCode::StorageError);

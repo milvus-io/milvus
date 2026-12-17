@@ -549,18 +549,16 @@ TEST(CachePrefetchTest, RealErrorWinsOverCancellationWhenDrainingFutures) {
     Gate gate_a, gate_b;
     folly::CancellationSource cancel_joiner;
     OpContext owner_a, owner_b, joiner(cancel_joiner.getToken());
-    d.loader->on_load = [&](OpContext*,
-                            const Ids& ids,
-                            const auto& publish,
-                            bool) {
-        if (ids == Ids{0}) {
-            gate_a.Pause();
-            publish(0, std::make_unique<Cell>(Usage{1, 0}));
-            return;
-        }
-        gate_b.Pause();
-        throw SegcoreError(ErrorCode::StorageError, "cell 1 real io error");
-    };
+    d.loader->on_load =
+        [&](OpContext*, const Ids& ids, const auto& publish, bool) {
+            if (ids == Ids{0}) {
+                gate_a.Pause();
+                publish(0, std::make_unique<Cell>(Usage{1, 0}));
+                return;
+            }
+            gate_b.Pause();
+            throw SegcoreError(ErrorCode::StorageError, "cell 1 real io error");
+        };
 
     auto load_a = std::async(std::launch::async, [&] {
         return SemiInlineGet(d.slot->PinCells(&owner_a, {0}));

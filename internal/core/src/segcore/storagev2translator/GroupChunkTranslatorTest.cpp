@@ -38,6 +38,7 @@
 #include "common/Types.h"
 #include "common/protobuf_utils.h"
 #include "filemanager/InputStream.h"
+#include "folly/executors/ManualExecutor.h"
 #include "gtest/gtest.h"
 #include "index/skipindex_stats/SkipIndexStats.h"
 #include "milvus-storage/common/config.h"
@@ -429,8 +430,8 @@ TEST_P(GroupChunkTranslatorTest,
         static_cast<int64_t>(translator->get_global_row_group_idx(1, 0));
     auto group = std::make_shared<ChunkedColumnGroup>(std::move(translator));
     const auto pk_fid = schema_->get_primary_field_id().value();
-    auto column = std::make_shared<ProxyChunkColumn>(
-        group, pk_fid, (*schema_)[pk_fid]);
+    auto column =
+        std::make_shared<ProxyChunkColumn>(group, pk_fid, (*schema_)[pk_fid]);
 
     std::promise<void> first_open_entered;
     auto first_entered = first_open_entered.get_future();
@@ -452,9 +453,8 @@ TEST_P(GroupChunkTranslatorTest,
     options.prefetch = true;
     options.prefetch_group = 0;
 
-    auto scan_future = std::async(std::launch::async, [&] {
-        return column->Scan(&scan_ctx, options);
-    });
+    auto scan_future = std::async(
+        std::launch::async, [&] { return column->Scan(&scan_ctx, options); });
     auto unblock = folly::makeGuard([&] {
         if (blocked_first.load()) {
             try {
@@ -531,8 +531,8 @@ TEST_P(GroupChunkTranslatorTest,
         static_cast<int64_t>(translator->get_global_row_group_idx(0, 0));
     auto group = std::make_shared<ChunkedColumnGroup>(std::move(translator));
     const auto pk_fid = schema_->get_primary_field_id().value();
-    auto column = std::make_shared<ProxyChunkColumn>(
-        group, pk_fid, (*schema_)[pk_fid]);
+    auto column =
+        std::make_shared<ProxyChunkColumn>(group, pk_fid, (*schema_)[pk_fid]);
 
     // First open of file 0 is PreparedParquetFile::Open; the second open comes
     // from MakeReader inside an already-submitted ReadCellBatch data read.
@@ -559,9 +559,8 @@ TEST_P(GroupChunkTranslatorTest,
     options.prefetch = true;
     options.prefetch_group = 0;
 
-    auto scan_future = std::async(std::launch::async, [&] {
-        return column->Scan(&scan_ctx, options);
-    });
+    auto scan_future = std::async(
+        std::launch::async, [&] { return column->Scan(&scan_ctx, options); });
     auto unblock = folly::makeGuard([&] {
         try {
             release_data_read_p.set_value();
@@ -577,9 +576,12 @@ TEST_P(GroupChunkTranslatorTest,
     // Join cell 0 from a peer demand reader while batch 0's data read is
     // already in flight, then cancel the prefetching scan.
     OpContext peer_ctx;
-    auto peer_future = std::async(std::launch::async, [&] {
-        return column->GetChunk(&peer_ctx, file0_cid);
-    });
+    folly::ManualExecutor peer_exec;
+    auto peer_future = group->TestCacheSlot()
+                           ->PinCells(&peer_ctx, {file0_cid})
+                           .via(&peer_exec);
+    peer_exec.drain();
+    EXPECT_FALSE(peer_future.isReady());
     cancel_source.requestCancellation();
     release_data_read_p.set_value();
     unblock.dismiss();
@@ -587,10 +589,14 @@ TEST_P(GroupChunkTranslatorTest,
     // The already-started shared data read must complete and publish cell 0 for
     // the peer without cancelling or reopening file 0, while the cancelled scan
     // returns FollyCancel and file 1 is never opened.
-    ASSERT_EQ(peer_future.wait_for(5s), std::future_status::ready);
-    auto peer_chunk = peer_future.get();
-    ASSERT_NE(peer_chunk.get(), nullptr);
-    EXPECT_GT(peer_chunk.get()->RowNums(), 0);
+    peer_exec.waitFor(peer_future);
+    auto peer_accessor = std::move(peer_future).get();
+    ASSERT_NE(peer_accessor, nullptr);
+    auto* peer_group_chunk = peer_accessor->get_cell_of(file0_cid);
+    ASSERT_NE(peer_group_chunk, nullptr);
+    auto* peer_chunk = peer_group_chunk->GetChunkRaw(pk_fid);
+    ASSERT_NE(peer_chunk, nullptr);
+    EXPECT_GT(peer_chunk->RowNums(), 0);
 
     ASSERT_EQ(scan_future.wait_for(5s), std::future_status::ready);
     try {
@@ -631,15 +637,15 @@ TEST_P(GroupChunkTranslatorTest, SpeculativeAdmissionRejectionSkipsFileOpen) {
 
     OpContext ctx;
     ctx.speculative = true;
-    EXPECT_THROW(
-        folly::coro::blockingWait(translator->load_cells(
-            &ctx,
-            cids,
-            [](cachinglayer::cid_t, std::unique_ptr<GroupChunk>) {
-                ADD_FAILURE() << "rejected speculative load must not publish";
-            },
-            /*speculative=*/true)),
-        cachinglayer::PrefetchDeferred);
+    EXPECT_THROW(folly::coro::blockingWait(translator->load_cells(
+                     &ctx,
+                     cids,
+                     [](cachinglayer::cid_t, std::unique_ptr<GroupChunk>) {
+                         ADD_FAILURE()
+                             << "rejected speculative load must not publish";
+                     },
+                     /*speculative=*/true)),
+                 cachinglayer::PrefetchDeferred);
     EXPECT_EQ(fs->CountsFor(files[0])->opens.load(), 0);
     EXPECT_EQ(fs->CountsFor(files[1])->opens.load(), 0);
 }

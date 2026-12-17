@@ -5428,7 +5428,8 @@ TEST(StorageV2Prefetch, RetrieveOutputClaimsFilterPrefetchedMiss) {
     }
 }
 
-TEST(StorageV2Prefetch, FetchOutputFieldsPropagatesSequenceWithIndependentCounters) {
+TEST(StorageV2Prefetch,
+     FetchOutputFieldsPropagatesSequenceWithIndependentCounters) {
     OpContext parent;
     parent.storage_usage.scanned_cold_bytes.store(777);
     parent.storage_usage.scanned_total_bytes.store(999);

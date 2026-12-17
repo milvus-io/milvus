@@ -288,6 +288,11 @@ class ChunkedColumnGroup {
     TestCacheWarmupPolicy() const {
         return GetMeta()->cache_warmup_policy;
     }
+
+    CacheSlot<GroupChunk>*
+    TestCacheSlot() const {
+        return EnsureMaterialized(nullptr);
+    }
 #endif
 
  private:

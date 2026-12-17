@@ -3543,10 +3543,9 @@ TEST_F(AsyncLoadPipelineTest,
         : public cache::Translator<milvus::GroupChunk>,
           public cache::StreamingTranslator<milvus::GroupChunk> {
      public:
-        V3DualWindowTranslator(
-            std::shared_ptr<DeferredWindowReader> reader,
-            RecordingManualExecutor* executor,
-            folly::Promise<folly::Unit>* hint_gate)
+        V3DualWindowTranslator(std::shared_ptr<DeferredWindowReader> reader,
+                               RecordingManualExecutor* executor,
+                               folly::Promise<folly::Unit>* hint_gate)
             : reader_(std::move(reader)),
               executor_(executor),
               hint_gate_(hint_gate) {
@@ -3579,7 +3578,8 @@ TEST_F(AsyncLoadPipelineTest,
             const auto bytes = cells_storage_bytes(ids);
             return {{bytes, 0}, {bytes, 0}, {}};
         }
-        std::vector<std::pair<cache::cid_t, std::unique_ptr<milvus::GroupChunk>>>
+        std::vector<
+            std::pair<cache::cid_t, std::unique_ptr<milvus::GroupChunk>>>
         get_cells(milvus::OpContext*,
                   const std::vector<cache::cid_t>&) override {
             ADD_FAILURE() << "expected streaming load_cells";
@@ -3612,8 +3612,9 @@ TEST_F(AsyncLoadPipelineTest,
                 kTestSegmentId,
                 std::move(cells),
                 reader_,
-                [](const std::vector<std::shared_ptr<arrow::Table>>&,
-                   int64_t) { return std::make_unique<milvus::GroupChunk>(); },
+                [](const std::vector<std::shared_ptr<arrow::Table>>&, int64_t) {
+                    return std::make_unique<milvus::GroupChunk>();
+                },
                 std::move(options),
                 [&](int64_t cid, std::unique_ptr<milvus::GroupChunk> chunk) {
                     publish(static_cast<cache::cid_t>(cid), std::move(chunk));
@@ -3637,8 +3638,8 @@ TEST_F(AsyncLoadPipelineTest,
         true, limit, limit, limit, cache::EvictionConfig{});
     auto reader = std::make_shared<DeferredWindowReader>();
     folly::Promise<folly::Unit> hint_gate;
-    auto translator =
-        std::make_unique<V3DualWindowTranslator>(reader, &executor_, &hint_gate);
+    auto translator = std::make_unique<V3DualWindowTranslator>(
+        reader, &executor_, &hint_gate);
     auto slot = std::make_shared<cache::CacheSlot<milvus::GroupChunk>>(
         std::move(translator), dlist.get(), true, true, true, 3s, 0ms);
 

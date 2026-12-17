@@ -7474,10 +7474,10 @@ ChunkedSegmentSealedImpl::FillPrimaryKeys(const query::Plan* plan,
                         : (op_ctx != nullptr && op_ctx->sequence_id != 0
                                ? std::make_optional(op_ctx->sequence_id)
                                : std::nullopt);
-                milvus::OpContext local_ctx(
-                    op_ctx != nullptr ? op_ctx->cancellation_token
-                                      : folly::CancellationToken{},
-                    sequence_id);
+                milvus::OpContext local_ctx(op_ctx != nullptr
+                                                ? op_ctx->cancellation_token
+                                                : folly::CancellationToken{},
+                                            sequence_id);
                 local_ctx.runtime_load_priority =
                     op_ctx != nullptr
                         ? op_ctx->runtime_load_priority.value_or(
@@ -11962,10 +11962,9 @@ ChunkedSegmentSealedImpl::FillTargetEntry(const query::Plan* plan,
     auto* effective_ctx = op_ctx;
     if (results.op_sequence_id_ != 0 &&
         (op_ctx == nullptr || op_ctx->sequence_id != results.op_sequence_id_)) {
-        stage_ctx.emplace(
-            op_ctx != nullptr ? op_ctx->cancellation_token
-                              : folly::CancellationToken{},
-            std::make_optional(results.op_sequence_id_));
+        stage_ctx.emplace(op_ctx != nullptr ? op_ctx->cancellation_token
+                                            : folly::CancellationToken{},
+                          std::make_optional(results.op_sequence_id_));
         if (op_ctx != nullptr) {
             stage_ctx->runtime_load_priority = op_ctx->runtime_load_priority;
             stage_ctx->coload_fields = op_ctx->coload_fields;
