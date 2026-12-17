@@ -579,7 +579,8 @@ GetLoadOrder(const folly::Executor* executor,
              const OpContext* ctx,
              proto::common::LoadPriority priority) noexcept {
     return {ResolveLoadSchedulingPriority(executor, priority, ctx),
-            ctx ? ctx->sequence_id : GetLoadSequence(executor)};
+            ctx && ctx->sequence_id != 0 ? ctx->sequence_id
+                                         : GetLoadSequence(executor)};
 }
 
 void

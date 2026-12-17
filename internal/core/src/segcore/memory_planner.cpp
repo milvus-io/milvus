@@ -28,6 +28,7 @@
 #include "arrow/api.h"
 #include "common/Channel.h"
 #include "common/Common.h"
+#include "common/ChunkWritePlan.h"
 #include "common/EasyAssert.h"
 #include "common/Utils.h"
 #include "common/protobuf_utils.h"
@@ -64,6 +65,22 @@ PositiveBytes(int64_t bytes, int64_t fallback) {
 }
 
 }  // namespace
+
+size_t
+MmapWriteScratchBytes(const std::unordered_map<FieldId, FieldMeta>& fields,
+                      int64_t max_rows) {
+    // All fields of one cell retain their offset tables until mmap release.
+    size_t bytes = ChunkWritePlan::kMaxBufferBytes;
+    for (const auto& [id, field] : fields) {
+        if (field.get_data_type() == DataType::VECTOR_ARRAY) {
+            const size_t words = field.is_element_nullable() ? 3 : 2;
+            bytes += (words * max_rows + 1) * sizeof(uint32_t);
+        } else if (field.get_data_type() == DataType::VECTOR_SPARSE_U32_F32) {
+            bytes += (max_rows + 1) * sizeof(uint64_t);
+        }
+    }
+    return bytes;
+}
 
 int64_t
 CellLoadingOverhead(int64_t bytes, bool has_array, int64_t scratch) {
