@@ -19,6 +19,7 @@
 #include <gtest/gtest.h>
 
 #include <map>
+#include <string>
 #include <utility>
 
 #include "segcore/SegmentSealed.h"
@@ -31,9 +32,18 @@ namespace {
 TEST(StructCountNode, CountsSelectedRowsAcrossBatchBoundaries) {
     constexpr int64_t n = 2051;
     const std::string name = "items[category]";
-    auto schema = std::make_shared<Schema>();
-    schema->set_primary_field_id(schema->AddDebugField("pk", DataType::INT64));
-    auto field = schema->AddDebugArrayField(name, DataType::VARCHAR, false);
+    auto make_schema = [&](bool element_nullable) {
+        auto schema = std::make_shared<Schema>();
+        schema->set_primary_field_id(
+            schema->AddDebugField("pk", DataType::INT64));
+        auto field = schema->AddDebugArrayField(
+            name, DataType::VARCHAR, false, element_nullable);
+        return std::pair{schema, field};
+    };
+    auto [schema, field] = make_schema(false);
+    auto unique_label = [](int64_t row) {
+        return std::string(32, 'x') + std::to_string(row);
+    };
     auto data = segcore::DataGen(schema, n, 42, 0, 1, 16);
     for (auto& column : *data.raw_->mutable_fields_data()) {
         if (column.field_id() != field.get()) {
@@ -43,7 +53,9 @@ TEST(StructCountNode, CountsSelectedRowsAcrossBatchBoundaries) {
         arrays->clear_data();
         for (int64_t row = 0; row < n; ++row) {
             auto* values = arrays->add_data()->mutable_string_data();
-            for (int i = 0; i < 16; ++i) {
+            values->add_data("");
+            values->add_data(unique_label(row));
+            for (int i = 0; i < 14; ++i) {
                 values->add_data(row % 2 == 0 ? "even" : "odd");
             }
         }
@@ -84,10 +96,15 @@ TEST(StructCountNode, CountsSelectedRowsAcrossBatchBoundaries) {
     EXPECT_FALSE(TryFuseStructCount(0, &driver, *project, agg));
     ctx->set_bitset_is_element_level(false);
     EXPECT_FALSE(TryFuseStructCount(0, &driver, *project, aggregate({key})));
+    auto [nullable, nullable_field] = make_schema(true);
+    ASSERT_EQ(nullable_field, field);
+    ctx->set_read_schema(nullable);
+    EXPECT_FALSE(TryFuseStructCount(0, &driver, *project, agg));
+    ctx->set_read_schema(schema);
 
-    // Exercise sparse Take before any summary exists, then change masks.
+    // With 2051 parents the two stride-4 masks fall on opposite sides of 25%.
     for (auto [stride, remainder] :
-         {std::pair{2048, 0}, {1, 0}, {2, 0}, {2, 1}, {0, 0}}) {
+         {std::pair{2048, 0}, {4, 3}, {4, 0}, {1, 0}, {0, 0}}) {
         auto node = TryFuseStructCount(0, &driver, *project, agg);
         ASSERT_TRUE(node);
         TargetBitmap excluded(n, true);
@@ -95,7 +112,9 @@ TEST(StructCountNode, CountsSelectedRowsAcrossBatchBoundaries) {
         for (int64_t i = 0; i < n; ++i) {
             if (stride && i % stride == remainder) {
                 excluded.set(i, false);
-                expected[i % 2 ? "odd" : "even"] += 16;
+                ++expected[""];
+                ++expected[unique_label(i)];
+                expected[i % 2 ? "odd" : "even"] += 14;
             }
         }
         auto mask = std::make_shared<ColumnVector>(std::move(excluded),

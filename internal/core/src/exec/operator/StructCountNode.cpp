@@ -17,13 +17,15 @@
 #include "StructCountNode.h"
 
 #include <algorithm>
-#include <chrono>
 #include <deque>
+#include <functional>
+#include <memory>
+#include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
-#include "cachinglayer/Manager.h"
 #include "common/Array.h"
 #include "common/FieldData.h"
 #include "common/Schema.h"
@@ -32,43 +34,12 @@
 #include "exec/QueryContext.h"
 #include "exec/Task.h"
 #include "exec/expression/Utils.h"
-#include "exec/operator/query-agg/RowHistogramCache.h"
 #include "mmap/ColumnInterface.h"
 #include "segcore/SegcoreConfig.h"
 #include "segcore/Utils.h"
 
 namespace milvus::exec {
 namespace {
-
-class HistogramMemory final : public histogram::Memory {
- public:
-    HistogramMemory() : manager_(cachinglayer::Manager::GetInstance()) {
-    }
-    bool
-    Reserve(size_t bytes) override {
-        return manager_.ReserveLoadingResourceWithTimeout(
-            Usage(bytes), std::chrono::milliseconds(0));
-    }
-    void
-    Release(size_t bytes) override {
-        manager_.ReleaseLoadingResource(Usage(bytes));
-    }
-    void
-    Charge(size_t bytes) override {
-        manager_.ChargeLoadedResource(Usage(bytes));
-    }
-    void
-    Refund(size_t bytes) override {
-        manager_.RefundLoadedResource(Usage(bytes));
-    }
-
- private:
-    static cachinglayer::ResourceUsage
-    Usage(size_t bytes) {
-        return cachinglayer::ResourceUsage(static_cast<int64_t>(bytes), 0);
-    }
-    cachinglayer::Manager& manager_;
-};
 
 void
 CheckGroupCount(int64_t groups, int64_t limit) {
@@ -81,38 +52,68 @@ CheckGroupCount(int64_t groups, int64_t limit) {
     }
 }
 
-RowVectorPtr
-FinishCounts(const std::deque<std::string>& keys,
-             const std::vector<int64_t>& counts,
-             int64_t limit) {
-    const auto n = std::count_if(
-        counts.begin(), counts.end(), [](int64_t count) { return count != 0; });
-    if (!n) {
-        return nullptr;
+// Keep one owned copy of each label. Array views expire with the read batch.
+class LabelCounts {
+ public:
+    explicit LabelCounts(int64_t limit) : limit_(limit) {
     }
-    CheckGroupCount(n, limit);
-    auto labels = std::make_shared<ColumnVector>(DataType::VARCHAR, n);
-    auto values = std::make_shared<ColumnVector>(DataType::INT64, n);
-    size_t dst = 0;
-    for (size_t i = 0; i < counts.size(); ++i) {
-        if (counts[i]) {
-            labels->SetValueAt<std::string>(dst, keys[i]);
-            values->SetValueAt<int64_t>(dst++, counts[i]);
+
+    void
+    Add(std::string_view label) {
+        auto& recent = recent_[std::hash<std::string_view>{}(label) % kSlots];
+        if (recent.key.data() && recent.key == label) {
+            ++counts_[recent.index];
+            return;
         }
+        auto it = index_.find(label);
+        if (it == index_.end()) {
+            CheckGroupCount(static_cast<int64_t>(keys_.size()) + 1, limit_);
+            keys_.emplace_back(label);
+            it = index_.emplace(keys_.back(), counts_.size()).first;
+            counts_.push_back(0);
+        }
+        recent = {it->first, it->second};
+        ++counts_[it->second];
     }
-    return std::make_shared<RowVector>(std::vector<VectorPtr>{labels, values});
-}
+
+    RowVectorPtr
+    Finish() const {
+        const auto n = keys_.size();
+        if (n == 0) {
+            return nullptr;
+        }
+        auto labels = std::make_shared<ColumnVector>(DataType::VARCHAR, n);
+        auto values = std::make_shared<ColumnVector>(DataType::INT64, n);
+        for (size_t i = 0; i < n; ++i) {
+            labels->SetValueAt<std::string>(i, keys_[i]);
+            values->SetValueAt<int64_t>(i, counts_[i]);
+        }
+        return std::make_shared<RowVector>(
+            std::vector<VectorPtr>{labels, values});
+    }
+
+ private:
+    struct Lookup {
+        std::string_view key;
+        size_t index;
+    };
+    // Repeated labels within this scan can bypass the hash table.
+    static constexpr size_t kSlots = 2048;
+    const int64_t limit_;
+    std::unique_ptr<Lookup[]> recent_ = std::make_unique<Lookup[]>(kSlots);
+    std::deque<std::string> keys_;
+    std::unordered_map<std::string_view, size_t> index_;
+    std::vector<int64_t> counts_;
+};
 
 class PhyStructCountNode final : public Operator {
  public:
     PhyStructCountNode(int32_t id,
                        DriverContext* ctx,
                        const plan::AggregationNode& agg,
-                       FieldId field,
                        std::shared_ptr<ColumnInterface> column,
                        std::shared_ptr<const IStructElementOffsets> offsets)
         : Operator(ctx, agg.output_type(), id, agg.id(), "StructCount"),
-          field_(field),
           column_(std::move(column)),
           offsets_(std::move(offsets)) {
     }
@@ -145,14 +146,11 @@ class PhyStructCountNode final : public Operator {
     GetOutput() override;
 
  private:
-    const FieldId field_;
     const std::shared_ptr<ColumnInterface> column_;
     const std::shared_ptr<const IStructElementOffsets> offsets_;
     bool finished_{false};
 };
 
-// Both paths borrow ArrayViews only until the next batch. All retained
-// strings are owned by the count dictionary or the immutable histogram.
 class StringArrayReader {
  public:
     StringArrayReader(QueryContext* ctx,
@@ -162,8 +160,9 @@ class StringArrayReader {
     }
 
     template <typename Visit>
-    bool
-    Scan(int64_t first, int64_t end, Visit&& visit) const {
+    void
+    Scan(int64_t end, const TargetBitmapView& excluded, Visit&& visit) const {
+        int64_t first = 0;
         auto cursor = column_.Scan(
             ctx_->get_op_context(),
             ScanOptions::ForData(
@@ -184,21 +183,20 @@ class StringArrayReader {
                 auto row = first + i;
                 auto valid = (!batch.validity || batch.validity[i]) &&
                              offsets_.IsRowValid(row);
-                if (!visit(row, valid ? &arrays[i] : nullptr)) {
-                    return false;
+                if (valid && !excluded[row]) {
+                    visit(row, arrays[i]);
                 }
             }
             first += batch.size;
         }
-        return true;
     }
 
     template <typename Visit>
     void
-    TakeSelected(int64_t first,
-                 int64_t end,
+    TakeSelected(int64_t end,
                  const TargetBitmapView& excluded,
                  Visit&& visit) const {
+        int64_t first = 0;
         std::vector<int64_t> hits;
         hits.reserve(kBatchSize);
         while (first < end) {
@@ -241,27 +239,6 @@ class StringArrayReader {
         }
     }
 
-    bool
-    Collect(int64_t first,
-            int64_t end,
-            histogram::Builder& builder,
-            bool sample) const {
-        return Scan(first, end, [&](int64_t row, const ArrayView* values) {
-            if (values) {
-                Validate(row, *values);
-                auto step =
-                    sample ? histogram::SampleStride(values->length()) : 1;
-                for (int64_t i = 0; i < values->length(); i += step) {
-                    if (!builder.Add(
-                            values->get_data_unchecked<std::string_view>(i))) {
-                        return false;
-                    }
-                }
-            }
-            return builder.EndRow();
-        });
-    }
-
     void
     Validate(int64_t row, const ArrayView& values) const {
         const auto [start, end] = offsets_.ElementIDRangeOfRow(row);
@@ -276,36 +253,6 @@ class StringArrayReader {
     const ColumnInterface& column_;
     const IStructElementOffsets& offsets_;
 };
-
-histogram::Cache::Summary
-GetHistogram(QueryContext* ctx,
-             const StringArrayReader& reader,
-             const histogram::Cache::Key& key,
-             int64_t selected) {
-    static histogram::Cache cache(128U << 20,
-                                  std::make_shared<HistogramMemory>());
-    auto probe = [&] {
-        return histogram::WorthBuilding(
-            key.rows, [&](int64_t first, int64_t end, histogram::Builder& b) {
-                return reader.Collect(first, end, b, true);
-            });
-    };
-    auto build = [&]() -> histogram::Cache::Build {
-        histogram::Builder builder(key.rows);
-        if (reader.Collect(0, key.rows, builder, false)) {
-            if (auto complete = builder.Finish()) {
-                return {std::move(complete), true};
-            }
-        }
-        return {builder.TakeCompletedRows(), false};
-    };
-    // A selective query can reuse an existing summary without building one.
-    auto result = cache.Get(
-        key, selected * 4 >= static_cast<int64_t>(key.rows), probe, build, [&] {
-            checkCancellation(ctx);
-        });
-    return std::move(result.rows);
-}
 
 RowVectorPtr
 PhyStructCountNode::GetOutput() {
@@ -327,52 +274,19 @@ PhyStructCountNode::GetOutput() {
     const auto limit =
         segcore::SegcoreConfig::default_config().get_max_group_by_groups();
     StringArrayReader reader(ctx, *column_, *offsets_);
-    histogram::Cache::Summary summary;
-    // Short arrays rarely pay back an extra read to build a histogram.
-    if (rows <= histogram::Builder::kMaxRows &&
-        offsets_->GetTotalElementCount() >= 16 * rows) {
-        summary = GetHistogram(
-            ctx,
-            reader,
-            {column_, offsets_, field_.get(), static_cast<size_t>(rows)},
-            selected);
-    }
-
-    std::vector<int64_t> totals;
-    int64_t first = 0;
-    if (summary) {
-        first = summary->ends.size();
-        totals = histogram::SumRows(
-            *summary, excluded, [&] { checkCancellation(ctx); });
-        if (first == rows) {
-            return FinishCounts(summary->keys, totals, limit);
-        }
-    }
-    histogram::Counts counts;
-    if (summary) {
-        // Only the constructing query can consume a rejected prefix.
-        counts.Merge(summary->keys, totals);
-        CheckGroupCount(counts.values.size(), limit);
-    }
+    LabelCounts counts(limit);
     auto count = [&](int64_t row, const ArrayView& array) {
         reader.Validate(row, array);
         for (int32_t i = 0; i < array.length(); ++i) {
-            if (counts.Add(array.get_data_unchecked<std::string_view>(i))) {
-                CheckGroupCount(counts.values.size(), limit);
-            }
+            counts.Add(array.get_data_unchecked<std::string_view>(i));
         }
     };
     if (selected * 4 <= rows) {
-        reader.TakeSelected(first, rows, excluded, count);
+        reader.TakeSelected(rows, excluded, count);
     } else {
-        reader.Scan(first, rows, [&](int64_t row, const ArrayView* array) {
-            if (array && !excluded[row]) {
-                count(row, *array);
-            }
-            return true;
-        });
+        reader.Scan(rows, excluded, count);
     }
-    return FinishCounts(counts.dict.keys, counts.values, limit);
+    return counts.Finish();
 }
 
 }  // namespace
@@ -431,6 +345,6 @@ TryFuseStructCount(int32_t id,
         return nullptr;
     }
     return std::make_shared<PhyStructCountNode>(
-        id, ctx, *agg, field_id, std::move(column), std::move(offsets));
+        id, ctx, *agg, std::move(column), std::move(offsets));
 }
 }  // namespace milvus::exec
