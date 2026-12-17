@@ -223,7 +223,111 @@ func TestResolveSegmentIteratorBatchSize(t *testing.T) {
 	assert.True(t, ok)
 	assert.True(t, rangeMeta.isRangeSearch)
 	assert.False(t, rangeMeta.isGroupBy)
+	assert.False(t, rangeMeta.isIterativeFilter)
 	assert.False(t, isEligiblePlainANNSegmentIteratorRequest(qnview.QNSearchSegmentTask{Request: rangeReq}))
+
+	iterFilter := segmentIteratorPlanMeta{planTopK: 100, isIterativeFilter: true, groupSize: 1}
+	assert.Equal(t, int64(0), resolveSegmentIteratorBatchSize(100, iterFilter, 0))
+	assert.Equal(t, int64(0), resolveSegmentIteratorBatchSize(100, iterFilter, -1))
+	assert.Equal(t, int64(32), resolveSegmentIteratorBatchSize(100, iterFilter, 32))
+	assert.Equal(t, int64(100), resolveSegmentIteratorBatchSize(100, iterFilter, 500))
+
+	for _, tc := range []struct {
+		name   string
+		hints  string
+		params string
+	}{
+		{name: "query_info hints", hints: "iterative_filter", params: `{"ef": 64}`},
+		{name: "search_params hints", hints: "", params: `{"ef": 64, "hints": "iterative_filter"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			iterPlan := mustMarshalPlanNode(t, &planpb.PlanNode{
+				Node: &planpb.PlanNode_VectorAnns{
+					VectorAnns: &planpb.VectorANNS{
+						VectorType: planpb.VectorType_FloatVector,
+						FieldId:    101,
+						Predicates: &planpb.Expr{
+							Expr: &planpb.Expr_AlwaysTrueExpr{AlwaysTrueExpr: &planpb.AlwaysTrueExpr{}},
+						},
+						QueryInfo: &planpb.QueryInfo{
+							Topk:         10,
+							MetricType:   "L2",
+							SearchParams: tc.params,
+							Hints:        tc.hints,
+							RoundDecimal: -1,
+						},
+					},
+				},
+			})
+			iterReq := &internalpb.SearchRequest{
+				Nq:                 1,
+				Topk:               10,
+				PlaceholderGroup:   []byte("ph"),
+				SerializedExprPlan: iterPlan,
+			}
+			iterMeta, ok := parseEligibleSegmentIteratorRequest(qnview.QNSearchSegmentTask{Request: iterReq})
+			assert.True(t, ok)
+			assert.True(t, iterMeta.isIterativeFilter)
+			assert.False(t, iterMeta.isRangeSearch)
+			assert.False(t, iterMeta.isGroupBy)
+			assert.False(t, isEligiblePlainANNSegmentIteratorRequest(qnview.QNSearchSegmentTask{Request: iterReq}))
+		})
+	}
+
+	// Hints without predicates falls back to PlainANN (matching PlanProto.cpp).
+	noPredIterPlan := mustMarshalPlanNode(t, &planpb.PlanNode{
+		Node: &planpb.PlanNode_VectorAnns{
+			VectorAnns: &planpb.VectorANNS{
+				VectorType: planpb.VectorType_FloatVector,
+				FieldId:    101,
+				QueryInfo: &planpb.QueryInfo{
+					Topk:         10,
+					MetricType:   "L2",
+					SearchParams: `{"ef": 64}`,
+					Hints:        "iterative_filter",
+					RoundDecimal: -1,
+				},
+			},
+		},
+	})
+	noPredReq := &internalpb.SearchRequest{
+		Nq:                 1,
+		Topk:               10,
+		PlaceholderGroup:   []byte("ph"),
+		SerializedExprPlan: noPredIterPlan,
+	}
+	noPredMeta, ok := parseEligibleSegmentIteratorRequest(qnview.QNSearchSegmentTask{Request: noPredReq})
+	assert.True(t, ok)
+	assert.False(t, noPredMeta.isIterativeFilter)
+	assert.True(t, isEligiblePlainANNSegmentIteratorRequest(qnview.QNSearchSegmentTask{Request: noPredReq}))
+
+	// Element-level predicate is ineligible for segmentIterator.
+	elemPlan := mustMarshalPlanNode(t, &planpb.PlanNode{
+		Node: &planpb.PlanNode_VectorAnns{
+			VectorAnns: &planpb.VectorANNS{
+				VectorType: planpb.VectorType_FloatVector,
+				FieldId:    101,
+				Predicates: &planpb.Expr{
+					Expr: &planpb.Expr_ElementFilterExpr{ElementFilterExpr: &planpb.ElementFilterExpr{}},
+				},
+				QueryInfo: &planpb.QueryInfo{
+					Topk:         10,
+					MetricType:   "L2",
+					SearchParams: `{"ef": 64}`,
+					Hints:        "iterative_filter",
+					RoundDecimal: -1,
+				},
+			},
+		},
+	})
+	elemReq := &internalpb.SearchRequest{
+		Nq:                 1,
+		Topk:               10,
+		PlaceholderGroup:   []byte("ph"),
+		SerializedExprPlan: elemPlan,
+	}
+	_, ok = parseEligibleSegmentIteratorRequest(qnview.QNSearchSegmentTask{Request: elemReq})
+	assert.False(t, ok)
 }
 
 func TestOpenSearchStreamDisabledByDefault(t *testing.T) {

@@ -28,6 +28,7 @@
 #include "common/EasyAssert.h"
 #include "common/Schema.h"
 #include "common/Types.h"
+#include "common/Utils.h"
 #include "futures/future_c.h"
 #include "index/Meta.h"
 #include "knowhere/comp/index_param.h"
@@ -1376,6 +1377,380 @@ TEST(SearchSegmentIteratorTest, RangeSearchWideTightAnnulusAndMultiQuery) {
         DeleteSearchSegmentIteratorChunk(c2);
 
         DeleteSearchSegmentIterator(raw_iter);
+    }
+}
+
+TEST(SearchSegmentIteratorTest,
+     IterativeFilterSelectiveEmptyNullableAndMultiQuery) {
+    const int64_t n = 48;
+    const int dim = 8;
+    std::vector<int64_t> pks(n);
+    std::vector<int64_t> tags(n);
+    for (int64_t i = 0; i < n; ++i) {
+        pks[i] = 3000 + i;
+        tags[i] = i;
+    }
+    auto vecs = MakeDeterministicVectors(n, dim);
+    auto [schema, segment] = BuildIndexedHnswSegment(n, dim, vecs, tags, pks);
+    const auto tag_fid = schema->get_field_id(FieldName("tag"));
+
+    ScopedSchemaHandle handle(*schema);
+    std::vector<float> qvec(dim, 0.0f);
+    auto ph_raw = CreatePlaceholderGroupFromBlob(1, dim, qvec.data());
+
+    // 1) Selective iterative filter with output fields: compare directly
+    //    against Batch segment->Search on the same plan & segment.
+    {
+        auto plan_bytes = handle.ParseSearch(
+            "tag >= 10 && tag % 3 == 0",
+            "vec",
+            6,
+            knowhere::metric::L2,
+            "{\"ef\": 64, \"hints\": \"iterative_filter\"}");
+        auto plan = query::CreateSearchPlanByExpr(
+            schema, plan_bytes.data(), plan_bytes.size());
+        ASSERT_TRUE(plan->plan_node_->search_info_.iterative_filter_execution);
+        plan->target_entries_.push_back(tag_fid);
+        auto ph =
+            query::ParsePlaceholderGroup(plan.get(), ph_raw.SerializeAsString());
+
+        auto batch_res = segment->Search(plan.get(), ph.get(), MAX_TIMESTAMP);
+        std::vector<int64_t> batch_pks;
+        for (auto off : batch_res->seg_offsets_) {
+            if (off >= 0 && off != INVALID_SEG_OFFSET) {
+                batch_pks.push_back(3000 + off);
+            }
+        }
+        // Matching rows from origin: 12, 15, 18, 21, 24, 27.
+        ASSERT_EQ(batch_pks,
+                  (std::vector<int64_t>{3012, 3015, 3018, 3021, 3024, 3027}));
+
+        CTraceContext trace{};
+        void* raw_iter = nullptr;
+        ASSERT_EQ(AwaitFuture(AsyncOpenSearchSegmentIterator(trace,
+                                                             segment.get(),
+                                                             plan.get(),
+                                                             ph.get(),
+                                                             MAX_TIMESTAMP,
+                                                             0,
+                                                             0,
+                                                             0,
+                                                             false,
+                                                             6,
+                                                             2,
+                                                             5.0),
+                              &raw_iter)
+                      .error_code,
+                  Success);
+
+        std::vector<int64_t> got_pks;
+        int chunks = 0;
+        int64_t pulled = 0;
+        while (true) {
+            void* c_raw = nullptr;
+            ASSERT_EQ(AwaitFuture(AsyncNextSearchSegmentIterator(
+                                      trace, raw_iter, 0),
+                                  &c_raw)
+                          .error_code,
+                      Success);
+            auto* c = static_cast<CSearchSegmentIteratorChunk*>(c_raw);
+            pulled += c->pulled_count;
+            if (c->eof) {
+                DeleteSearchSegmentIteratorChunk(c);
+                break;
+            }
+            ++chunks;
+            milvus::proto::schema::SearchResultData data;
+            ASSERT_TRUE(data.ParseFromArray(
+                c->proto.proto_blob, static_cast<int>(c->proto.proto_size)));
+            const auto& ids = data.ids().int_id().data();
+            EXPECT_EQ(ids.size(), 2);
+            ASSERT_EQ(data.fields_data_size(), 1);
+            const auto& fd = data.fields_data(0).scalars().long_data().data();
+            ASSERT_EQ(fd.size(), ids.size());
+            for (int i = 0; i < ids.size(); ++i) {
+                EXPECT_EQ(fd.Get(i), ids.Get(i) - 3000);
+                got_pks.push_back(ids.Get(i));
+            }
+            DeleteSearchSegmentIteratorChunk(c);
+        }
+        DeleteSearchSegmentIterator(raw_iter);
+        EXPECT_EQ(chunks, 3);
+        std::sort(got_pks.begin(), got_pks.end());
+        EXPECT_EQ(got_pks, batch_pks);
+        EXPECT_LT(pulled, n);
+    }
+
+    // 2) Unsatisfiable iterative filter emits 1 empty metadata chunk then EOF.
+    {
+        auto plan_bytes = handle.ParseSearch(
+            "tag > 10000",
+            "vec",
+            5,
+            knowhere::metric::L2,
+            "{\"ef\": 64, \"hints\": \"iterative_filter\"}");
+        auto plan = query::CreateSearchPlanByExpr(
+            schema, plan_bytes.data(), plan_bytes.size());
+        auto ph =
+            query::ParsePlaceholderGroup(plan.get(), ph_raw.SerializeAsString());
+
+        CTraceContext trace{};
+        void* raw_iter = nullptr;
+        ASSERT_EQ(AwaitFuture(AsyncOpenSearchSegmentIterator(trace,
+                                                             segment.get(),
+                                                             plan.get(),
+                                                             ph.get(),
+                                                             MAX_TIMESTAMP,
+                                                             0,
+                                                             0,
+                                                             0,
+                                                             false,
+                                                             5,
+                                                             2,
+                                                             5.0),
+                              &raw_iter)
+                      .error_code,
+                  Success);
+
+        void* c1_raw = nullptr;
+        ASSERT_EQ(AwaitFuture(AsyncNextSearchSegmentIterator(trace, raw_iter, 0),
+                              &c1_raw)
+                      .error_code,
+                  Success);
+        auto* c1 = static_cast<CSearchSegmentIteratorChunk*>(c1_raw);
+        EXPECT_FALSE(c1->eof);
+        EXPECT_TRUE(c1->is_first_chunk);
+        milvus::proto::schema::SearchResultData d1;
+        ASSERT_TRUE(d1.ParseFromArray(c1->proto.proto_blob,
+                                      static_cast<int>(c1->proto.proto_size)));
+        EXPECT_EQ(d1.ids().int_id().data_size(), 0);
+        DeleteSearchSegmentIteratorChunk(c1);
+
+        void* c2_raw = nullptr;
+        ASSERT_EQ(AwaitFuture(AsyncNextSearchSegmentIterator(trace, raw_iter, 0),
+                              &c2_raw)
+                      .error_code,
+                  Success);
+        auto* c2 = static_cast<CSearchSegmentIteratorChunk*>(c2_raw);
+        EXPECT_TRUE(c2->eof);
+        DeleteSearchSegmentIteratorChunk(c2);
+        DeleteSearchSegmentIterator(raw_iter);
+    }
+
+    // 3) Multi-query (nq=3) + SkipToQuery(2) skips q1 cleanly.
+    {
+        auto plan_bytes = handle.ParseSearch(
+            "tag % 2 == 0",
+            "vec",
+            4,
+            knowhere::metric::L2,
+            "{\"ef\": 64}",
+            -1,
+            "iterative_filter");
+        auto plan = query::CreateSearchPlanByExpr(
+            schema, plan_bytes.data(), plan_bytes.size());
+        ASSERT_TRUE(plan->plan_node_->search_info_.iterative_filter_execution);
+        std::vector<float> qvecs(3 * dim, 0.0f);
+        qvecs[0] = 0.0f;
+        qvecs[dim] = 10.0f;
+        qvecs[2 * dim] = 20.0f;
+        auto multi_ph_raw = CreatePlaceholderGroupFromBlob(3, dim, qvecs.data());
+        auto multi_ph = query::ParsePlaceholderGroup(
+            plan.get(), multi_ph_raw.SerializeAsString());
+
+        CTraceContext trace{};
+        void* raw_iter = nullptr;
+        ASSERT_EQ(AwaitFuture(AsyncOpenSearchSegmentIterator(trace,
+                                                             segment.get(),
+                                                             plan.get(),
+                                                             multi_ph.get(),
+                                                             MAX_TIMESTAMP,
+                                                             0,
+                                                             0,
+                                                             0,
+                                                             false,
+                                                             4,
+                                                             2,
+                                                             5.0),
+                              &raw_iter)
+                      .error_code,
+                  Success);
+
+        void* c1_raw = nullptr;
+        ASSERT_EQ(AwaitFuture(AsyncNextSearchSegmentIterator(trace, raw_iter, 0),
+                              &c1_raw)
+                      .error_code,
+                  Success);
+        auto* c1 = static_cast<CSearchSegmentIteratorChunk*>(c1_raw);
+        milvus::proto::schema::SearchResultData d1;
+        ASSERT_TRUE(d1.ParseFromArray(c1->proto.proto_blob,
+                                      static_cast<int>(c1->proto.proto_size)));
+        EXPECT_EQ(d1.topks(0), 2);
+        EXPECT_EQ(d1.topks(1), 0);
+        EXPECT_EQ(d1.topks(2), 0);
+        for (int i = 0; i < d1.ids().int_id().data_size(); ++i) {
+            EXPECT_EQ((d1.ids().int_id().data(i) - 3000) % 2, 0);
+        }
+        DeleteSearchSegmentIteratorChunk(c1);
+
+        void* c2_raw = nullptr;
+        ASSERT_EQ(AwaitFuture(AsyncNextSearchSegmentIterator(trace, raw_iter, 2),
+                              &c2_raw)
+                      .error_code,
+                  Success);
+        auto* c2 = static_cast<CSearchSegmentIteratorChunk*>(c2_raw);
+        milvus::proto::schema::SearchResultData d2;
+        ASSERT_TRUE(d2.ParseFromArray(c2->proto.proto_blob,
+                                      static_cast<int>(c2->proto.proto_size)));
+        EXPECT_EQ(d2.topks(0), 0);
+        EXPECT_EQ(d2.topks(1), 0);
+        EXPECT_EQ(d2.topks(2), 2);
+        EXPECT_EQ(d2.ids().int_id().data(0), 3020);
+        DeleteSearchSegmentIteratorChunk(c2);
+        DeleteSearchSegmentIterator(raw_iter);
+    }
+
+    // 4) Unindexed segment with iterative filter returns Unsupported.
+    {
+        auto [unidx_schema, unidx_seg] = BuildIndexedHnswSegment(
+            16, dim, MakeDeterministicVectors(16, dim),
+            std::vector<int64_t>(16, 1),
+            std::vector<int64_t>{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
+            /*load_index=*/false);
+        ScopedSchemaHandle unidx_handle(*unidx_schema);
+        auto plan_bytes = unidx_handle.ParseSearch(
+            "tag == 1",
+            "vec",
+            4,
+            knowhere::metric::L2,
+            "{\"ef\": 16, \"hints\": \"iterative_filter\"}");
+        auto plan = query::CreateSearchPlanByExpr(
+            unidx_schema, plan_bytes.data(), plan_bytes.size());
+        auto ph =
+            query::ParsePlaceholderGroup(plan.get(), ph_raw.SerializeAsString());
+
+        CTraceContext trace{};
+        void* raw_iter = nullptr;
+        auto st = AwaitFuture(AsyncOpenSearchSegmentIterator(trace,
+                                                             unidx_seg.get(),
+                                                             plan.get(),
+                                                             ph.get(),
+                                                             MAX_TIMESTAMP,
+                                                             0,
+                                                             0,
+                                                             0,
+                                                             false,
+                                                             4,
+                                                             2,
+                                                             5.0),
+                              &raw_iter);
+        EXPECT_EQ(st.error_code, Unsupported);
+        EXPECT_EQ(raw_iter, nullptr);
+    }
+
+    // 5) Nullable scalar column rejects NULL/UNKNOWN rows identically to Batch.
+    {
+        auto null_schema = std::make_shared<Schema>();
+        auto pk_fid = null_schema->AddDebugField("pk", DataType::INT64);
+        auto opt_fid =
+            null_schema->AddDebugField("opt_tag", DataType::INT64, true);
+        auto vec_fid = null_schema->AddDebugField(
+            "vec", DataType::VECTOR_FLOAT, dim, knowhere::metric::L2);
+        null_schema->set_primary_field_id(pk_fid);
+
+        const int64_t m = 24;
+        auto m_vecs = MakeDeterministicVectors(m, dim);
+        auto raw = DataGen(null_schema, m, 7);
+        for (auto& fd : *raw.raw_->mutable_fields_data()) {
+            if (fd.field_id() == pk_fid.get()) {
+                auto* d = fd.mutable_scalars()->mutable_long_data();
+                for (int64_t i = 0; i < m; ++i) {
+                    d->set_data(static_cast<int>(i), 4000 + i);
+                }
+            } else if (fd.field_id() == opt_fid.get()) {
+                auto* d = fd.mutable_scalars()->mutable_long_data();
+                auto* valid = milvus::MutableFieldDataRowValidData(&fd);
+                valid->Clear();
+                for (int64_t i = 0; i < m; ++i) {
+                    // Even rows are NULL even though underlying int value is 100!
+                    d->set_data(static_cast<int>(i), 100);
+                    valid->Add((i % 2) == 1);
+                }
+                milvus::SyncFieldDataRowValidData(&fd);
+            } else if (fd.field_id() == vec_fid.get()) {
+                auto* d = fd.mutable_vectors()->mutable_float_vector();
+                for (size_t i = 0; i < m_vecs.size(); ++i) {
+                    d->set_data(static_cast<int>(i), m_vecs[i]);
+                }
+            }
+        }
+        auto null_seg = CreateSealedWithFieldDataLoaded(null_schema, raw);
+        auto indexing = GenVecIndexing(
+            m, dim, m_vecs.data(), knowhere::IndexEnum::INDEX_HNSW);
+        LoadIndexInfo load_info{};
+        load_info.field_id = vec_fid.get();
+        SetTestIndexMetadata(
+            load_info, *indexing, milvus::index::families::kVectorMem);
+        load_info.index_params = GenIndexParams(indexing.get());
+        load_info.index_params["metric_type"] = knowhere::metric::L2;
+        load_info.index = CreateTestIndex("test_hnsw_null", std::move(indexing));
+        null_seg->LoadIndex(load_info);
+
+        ScopedSchemaHandle null_handle(*null_schema);
+        auto plan_bytes = null_handle.ParseSearch(
+            "opt_tag > 0",
+            "vec",
+            4,
+            knowhere::metric::L2,
+            "{\"ef\": 64, \"hints\": \"iterative_filter\"}");
+        auto plan = query::CreateSearchPlanByExpr(
+            null_schema, plan_bytes.data(), plan_bytes.size());
+        auto ph =
+            query::ParsePlaceholderGroup(plan.get(), ph_raw.SerializeAsString());
+
+        CTraceContext trace{};
+        void* raw_iter = nullptr;
+        ASSERT_EQ(AwaitFuture(AsyncOpenSearchSegmentIterator(trace,
+                                                             null_seg.get(),
+                                                             plan.get(),
+                                                             ph.get(),
+                                                             MAX_TIMESTAMP,
+                                                             0,
+                                                             0,
+                                                             0,
+                                                             false,
+                                                             4,
+                                                             2,
+                                                             5.0),
+                              &raw_iter)
+                      .error_code,
+                  Success);
+
+        std::vector<int64_t> got_pks;
+        while (true) {
+            void* c_raw = nullptr;
+            ASSERT_EQ(AwaitFuture(AsyncNextSearchSegmentIterator(
+                                      trace, raw_iter, 0),
+                                  &c_raw)
+                          .error_code,
+                      Success);
+            auto* c = static_cast<CSearchSegmentIteratorChunk*>(c_raw);
+            if (c->eof) {
+                DeleteSearchSegmentIteratorChunk(c);
+                break;
+            }
+            milvus::proto::schema::SearchResultData data;
+            ASSERT_TRUE(data.ParseFromArray(
+                c->proto.proto_blob, static_cast<int>(c->proto.proto_size)));
+            const auto& ids = data.ids().int_id().data();
+            for (int i = 0; i < ids.size(); ++i) {
+                got_pks.push_back(ids.Get(i));
+            }
+            DeleteSearchSegmentIteratorChunk(c);
+        }
+        DeleteSearchSegmentIterator(raw_iter);
+        std::sort(got_pks.begin(), got_pks.end());
+        EXPECT_EQ(got_pks, (std::vector<int64_t>{4001, 4003, 4005, 4007}));
     }
 }
 

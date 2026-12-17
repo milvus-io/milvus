@@ -46,6 +46,8 @@
 #include "common/Vector.h"
 #include "common/protobuf_utils.h"
 #include "exec/QueryContext.h"
+#include "exec/expression/EvalCtx.h"
+#include "exec/expression/Expr.h"
 #include "exec/expression/Utils.h"
 #include "exec/operator/search-groupby/SearchGroupByOperator.h"
 #include "futures/Executor.h"
@@ -462,13 +464,15 @@ class SearchSegmentIterator {
                       "set");
         }
         const bool is_range_search = radius_opt.has_value();
-        if (search_info.iterative_filter_execution ||
-            search_info.iterator_v2_info_.has_value() ||
+        const bool is_iterative_filter = search_info.iterative_filter_execution;
+        if (search_info.iterator_v2_info_.has_value() ||
             search_info.global_refine_enable_ ||
             search_info.search_topk_ratio_ != 0.0f ||
             search_info.refine_topk_ratio_ != 0.0f ||
             search_info.element_level() || search_info.topk_ <= 0 ||
-            (is_group_by && is_range_search)) {
+            (is_group_by && is_range_search) ||
+            (is_group_by && is_iterative_filter) ||
+            (is_range_search && is_iterative_filter)) {
             ThrowInfo(ErrorCode::Unsupported,
                       "segment iterator does not support this search mode");
         }
@@ -477,6 +481,7 @@ class SearchSegmentIterator {
         std::vector<GroupByColumnMeta> group_by_columns;
         bool retain_iterator_order = false;
         float range_search_level = 0.01f;
+        expr::TypedExprPtr iterative_filter_expr;
         if (is_group_by) {
             if (std::dynamic_pointer_cast<const plan::SearchGroupByNode>(
                     plan->plan_node_->plannodes_) == nullptr) {
@@ -500,6 +505,21 @@ class SearchSegmentIterator {
                                              search_info.json_type_),
                 });
             }
+        } else if (is_iterative_filter) {
+            auto iter_filter_node =
+                std::dynamic_pointer_cast<const plan::IterativeFilterNode>(
+                    plan->plan_node_->plannodes_);
+            if (iter_filter_node == nullptr ||
+                iter_filter_node->filter() == nullptr ||
+                iter_filter_node->sources().size() != 1 ||
+                std::dynamic_pointer_cast<const plan::VectorSearchNode>(
+                    iter_filter_node->sources()[0]) == nullptr) {
+                ThrowInfo(ErrorCode::Unsupported,
+                          "iterative-filter segment iterator requires "
+                          "doc-level IterativeFilterNode over "
+                          "VectorSearchNode");
+            }
+            iterative_filter_expr = iter_filter_node->filter();
         } else {
             if (std::dynamic_pointer_cast<const plan::VectorSearchNode>(
                     plan->plan_node_->plannodes_) == nullptr) {
@@ -552,8 +572,11 @@ class SearchSegmentIterator {
         const int64_t effective_batch_size = std::min(batch_size, max_hits);
         const Mode mode = is_group_by
                               ? Mode::GroupBy
-                              : (is_range_search ? Mode::RangeSearch
-                                                 : Mode::PlainANN);
+                              : (is_range_search
+                                     ? Mode::RangeSearch
+                                     : (is_iterative_filter
+                                            ? Mode::IterativeFilter
+                                            : Mode::PlainANN));
 
         auto iter = std::make_unique<SearchSegmentIterator>(
             mode,
@@ -684,7 +707,7 @@ class SearchSegmentIterator {
         // Own a private copy of the query vectors so PlaceholderGroup can be
         // deleted as soon as Open() returns.
         iter->query_blob_ = ph.blob_;
-        if (is_group_by || is_range_search) {
+        if (is_group_by || is_range_search || is_iterative_filter) {
             iter->iter_op_ctx_ = std::make_unique<OpContext>(
                 iter->iter_cancel_source_.getToken());
             iter->iter_op_ctx_->runtime_load_priority =
@@ -698,6 +721,40 @@ class SearchSegmentIterator {
             folly::CancellationCallback open_cancel_cb(cancel_token, [&]() {
                 iter->iter_cancel_source_.requestCancellation();
             });
+
+            if (is_iterative_filter) {
+                iter->iter_query_ctx_ = std::make_shared<exec::QueryContext>(
+                    DEAFULT_QUERY_ID,
+                    sealed,
+                    active_count,
+                    timestamp,
+                    collection_ttl,
+                    consistency_level,
+                    plan->plan_node_->plan_options_,
+                    std::make_shared<exec::QueryConfig>(),
+                    nullptr,
+                    std::unordered_map<std::string,
+                                       std::shared_ptr<exec::BaseConfig>>(),
+                    effective_ttl_physical_us);
+                iter->iter_query_ctx_->set_read_schema(plan->schema_);
+                iter->iter_query_ctx_->set_read_snapshot(iter->read_snapshot_);
+                iter->iter_query_ctx_->set_enable_sub_expr_cache_write(false);
+                iter->iter_query_ctx_->set_op_context(iter->iter_op_ctx_.get());
+                iter->iter_exec_ctx_ = std::make_unique<exec::ExecContext>(
+                    iter->iter_query_ctx_.get());
+                std::vector<expr::TypedExprPtr> filters{iterative_filter_expr};
+                iter->iter_exprs_ = std::make_unique<exec::ExprSet>(
+                    filters,
+                    iter->iter_exec_ctx_.get(),
+                    /*null_rejecting=*/true);
+                for (const auto& expr : iter->iter_exprs_->exprs()) {
+                    if (!expr->SupportOffsetInput()) {
+                        ThrowInfo(ErrorCode::Unsupported,
+                                  "iterative-filter segment iterator requires "
+                                  "offset-input expression support");
+                    }
+                }
+            }
 
             auto query_ds = knowhere::GenDataSet(
                 nq, vec_meta.get_dim(), iter->query_blob_.data());
@@ -745,6 +802,9 @@ class SearchSegmentIterator {
         }
         queries_.clear();
         index_reader_.reset();
+        iter_exprs_.reset();
+        iter_exec_ctx_.reset();
+        iter_query_ctx_.reset();
     }
 
     std::unique_ptr<CSearchSegmentIteratorChunk>
@@ -757,6 +817,10 @@ class SearchSegmentIterator {
         }
         if (mode_ == Mode::RangeSearch) {
             return NextRangeSearch(
+                cancel_token, std::move(span), min_query_index);
+        }
+        if (mode_ == Mode::IterativeFilter) {
+            return NextIterativeFilter(
                 cancel_token, std::move(span), min_query_index);
         }
         return NextPlainANN(
@@ -1356,6 +1420,173 @@ class SearchSegmentIterator {
     }
 
     std::unique_ptr<CSearchSegmentIteratorChunk>
+    NextIterativeFilter(const folly::CancellationToken& cancel_token,
+                        tracer::SpanPtr span,
+                        int64_t min_query_index) {
+        auto chunk = std::make_unique<CSearchSegmentIteratorChunk>();
+        std::memset(chunk.get(), 0, sizeof(CSearchSegmentIteratorChunk));
+        chunk->used_interim_index = used_interim_index_;
+
+        AdvancePastSkippedQueries(min_query_index);
+
+        if (cur_q_ >= nq_) {
+            if (!emitted_any_chunk_) {
+                FillEmptyMetadataChunk(chunk.get());
+                emitted_any_chunk_ = true;
+                return chunk;
+            }
+            chunk->eof = true;
+            return chunk;
+        }
+
+        auto read_lease = segment_->AcquireReadLease(cancel_token);
+        folly::CancellationCallback next_cancel_cb(cancel_token, [&]() {
+            iter_cancel_source_.requestCancellation();
+        });
+        if (iter_op_ctx_ != nullptr) {
+            iter_op_ctx_->trace_span = span;
+        }
+        DeferLambda([&]() {
+            if (iter_op_ctx_ != nullptr) {
+                iter_op_ctx_->trace_span = nullptr;
+            }
+        });
+        OpContext pull_ctx(cancel_token);
+        pull_ctx.runtime_load_priority =
+            milvus::proto::common::LoadPriority::HIGH;
+        pull_ctx.trace_span = span;
+
+        int64_t pulled_count = 0;
+        int64_t emit_q = -1;
+        std::vector<CandidateHit> accepted;
+        accepted.reserve(static_cast<size_t>(batch_size_));
+        FixedVector<int32_t> offsets;
+        FixedVector<float> distances;
+        std::vector<VectorPtr> eval_results;
+
+        while (cur_q_ < nq_) {
+            auto& qs = queries_[static_cast<size_t>(cur_q_)];
+            const int64_t remaining = full_topk_ - qs.emitted;
+            if (qs.exhausted || qs.iterator == nullptr || remaining <= 0) {
+                ReleaseQueryState(qs);
+                ++cur_q_;
+                continue;
+            }
+
+            accepted.clear();
+            const int64_t want = std::min(batch_size_, remaining);
+            exec::EvalCtx eval_ctx(iter_exec_ctx_.get());
+            while (static_cast<int64_t>(accepted.size()) < want &&
+                   !qs.exhausted) {
+                offsets.clear();
+                distances.clear();
+                const int64_t probe_limit =
+                    want - static_cast<int64_t>(accepted.size());
+                offsets.reserve(static_cast<size_t>(probe_limit));
+                distances.reserve(static_cast<size_t>(probe_limit));
+                while (static_cast<int64_t>(offsets.size()) < probe_limit) {
+                    CheckCancellation(&pull_ctx,
+                                      segment_->get_segment_id(),
+                                      "SearchSegmentIteratorNextIterativeFilter");
+                    auto has_next = qs.iterator->HasNext();
+                    if (!has_next.has_value()) {
+                        ThrowInfo(KnowhereStatusToErrorCode(has_next.error()),
+                                  "iterative-filter segment iterator HasNext "
+                                  "failed on segment {}: {}",
+                                  segment_->get_segment_id(),
+                                  has_next.what());
+                    }
+                    if (!has_next.value()) {
+                        qs.exhausted = true;
+                        break;
+                    }
+                    auto offset_dis_pair = qs.iterator->Next();
+                    if (!offset_dis_pair.has_value()) {
+                        ThrowInfo(
+                            KnowhereStatusToErrorCode(offset_dis_pair.error()),
+                            "iterative-filter segment iterator Next failed on "
+                            "segment {}: {}",
+                            segment_->get_segment_id(),
+                            offset_dis_pair.what());
+                    }
+                    ++pulled_count;
+
+                    const int64_t row_offset = offset_dis_pair.value().first;
+                    if (row_offset < 0 || row_offset == INVALID_SEG_OFFSET) {
+                        continue;
+                    }
+                    offsets.emplace_back(static_cast<int32_t>(row_offset));
+                    distances.emplace_back(offset_dis_pair.value().second);
+                }
+                if (offsets.empty()) {
+                    break;
+                }
+
+                eval_ctx.set_offset_input(&offsets);
+                eval_results.clear();
+                iter_exprs_->Eval(0, 1, true, eval_ctx, eval_results);
+                AssertInfo(eval_results.size() == 1 &&
+                               eval_results[0] != nullptr,
+                           "iterative-filter segment iterator expr eval "
+                           "returned empty result");
+                auto col_vec =
+                    std::dynamic_pointer_cast<ColumnVector>(eval_results[0]);
+                AssertInfo(col_vec != nullptr,
+                           "iterative-filter segment iterator expr eval "
+                           "result is not ColumnVector");
+                const auto col_vec_size = col_vec->size();
+                AssertInfo(col_vec_size == offsets.size(),
+                           "iterative-filter segment iterator bitset size {} "
+                           "!= offsets size {}",
+                           col_vec_size,
+                           offsets.size());
+                TargetBitmapView bitsetview(col_vec->GetRawData(),
+                                            col_vec_size);
+                // Fold UNKNOWN into FALSE explicitly (data &= valid) to match
+                // PhyIterativeFilterNode's null-rejecting semantics.
+                TargetBitmapView validview(col_vec->GetValidRawData(),
+                                           col_vec_size);
+                bitsetview.inplace_and(validview, col_vec_size);
+
+                for (size_t i = 0; i < offsets.size(); ++i) {
+                    if (bitsetview[i]) {
+                        const float score = positively_related_
+                                                ? distances[i]
+                                                : -distances[i];
+                        accepted.push_back(CandidateHit{
+                            score,
+                            static_cast<int64_t>(offsets[i]),
+                            std::monostate{},
+                            false,
+                            {}});
+                        if (static_cast<int64_t>(accepted.size()) >= want) {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            qs.emitted += static_cast<int64_t>(accepted.size());
+            const bool query_done = qs.exhausted || qs.emitted >= full_topk_;
+            if (query_done) {
+                ReleaseQueryState(qs);
+                ++cur_q_;
+            }
+            if (!accepted.empty()) {
+                emit_q = query_done ? (cur_q_ - 1) : cur_q_;
+                break;
+            }
+        }
+
+        chunk->pulled_count = pulled_count;
+        return FinalizeAcceptedChunk(std::move(chunk),
+                                     emit_q,
+                                     accepted,
+                                     &pull_ctx,
+                                     /*with_group_by=*/false);
+    }
+
+    std::unique_ptr<CSearchSegmentIteratorChunk>
     FinalizeAcceptedChunk(std::unique_ptr<CSearchSegmentIteratorChunk> chunk,
                           int64_t emit_q,
                           std::vector<CandidateHit>& accepted,
@@ -1488,6 +1719,7 @@ class SearchSegmentIterator {
         PlainANN,
         GroupBy,
         RangeSearch,
+        IterativeFilter,
     };
 
     SearchSegmentIterator(Mode mode,
@@ -1679,7 +1911,8 @@ class SearchSegmentIterator {
     float range_search_level_{0.01f};
 
     // Member declaration order enforces reverse-order RAII teardown:
-    // queries_ (Knowhere iterators) -> index_reader_ -> iter_op_ctx_ ->
+    // queries_ (Knowhere iterators) -> index_reader_ -> iter_exprs_ ->
+    // iter_exec_ctx_ -> iter_query_ctx_ -> iter_op_ctx_ ->
     // iter_cancel_source_ -> filter_col_owner_ -> read_snapshot_.
     std::shared_ptr<const SegmentReadSnapshot> read_snapshot_;
     aligned_vector<char> query_blob_;
@@ -1688,6 +1921,9 @@ class SearchSegmentIterator {
     std::unique_ptr<query::Plan> output_plan_;
     folly::CancellationSource iter_cancel_source_;
     std::unique_ptr<OpContext> iter_op_ctx_;
+    std::shared_ptr<exec::QueryContext> iter_query_ctx_;
+    std::unique_ptr<exec::ExecContext> iter_exec_ctx_;
+    std::unique_ptr<exec::ExprSet> iter_exprs_;
     index::IIndexReaderBasePtr index_reader_;
 
     int64_t total_data_cnt_{0};

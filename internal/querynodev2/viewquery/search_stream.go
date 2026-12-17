@@ -88,10 +88,11 @@ func (s *observedSearchReduceStream) Close() error {
 }
 
 type segmentIteratorPlanMeta struct {
-	planTopK      int64
-	isGroupBy     bool
-	isRangeSearch bool
-	groupSize     int64
+	planTopK          int64
+	isGroupBy         bool
+	isRangeSearch     bool
+	isIterativeFilter bool
+	groupSize         int64
 }
 
 func parseEligibleSegmentIteratorRequest(task qnview.QNSearchSegmentTask) (segmentIteratorPlanMeta, bool) {
@@ -126,12 +127,19 @@ func parseEligibleSegmentIteratorRequest(task qnview.QNSearchSegmentTask) (segme
 	if qi.GetTopk() <= 0 || qi.GetSearchTopkRatio() != 0 || qi.GetRefineTopkRatio() != 0 || qi.GetSearchIteratorV2Info() != nil {
 		return segmentIteratorPlanMeta{}, false
 	}
+	if vecAnns.GetPredicates() != nil && vecAnns.GetPredicates().GetElementFilterExpr() != nil {
+		return segmentIteratorPlanMeta{}, false
+	}
 	reqGroupBy := req.GetGroupByFieldId() > 0 || len(req.GetGroupByFieldIds()) > 0
 	planGroupBy := qi.GetGroupByFieldId() > 0 || len(qi.GetGroupByFieldIds()) > 0
 	if reqGroupBy != planGroupBy {
 		return segmentIteratorPlanMeta{}, false
 	}
+	isRangeSearch := gjson.Get(qi.GetSearchParams(), "radius").Exists()
 	if reqGroupBy {
+		if isRangeSearch {
+			return segmentIteratorPlanMeta{}, false
+		}
 		groupSize := max(int64(1), req.GetGroupSize())
 		if qi.GetGroupSize() > groupSize {
 			groupSize = qi.GetGroupSize()
@@ -148,18 +156,21 @@ func parseEligibleSegmentIteratorRequest(task qnview.QNSearchSegmentTask) (segme
 	if req.GetOffset() > 0 {
 		return segmentIteratorPlanMeta{}, false
 	}
-	isRangeSearch := gjson.Get(qi.GetSearchParams(), "radius").Exists()
+	isIterativeFilter := !isRangeSearch && vecAnns.GetPredicates() != nil &&
+		(qi.GetHints() == "iterative_filter" ||
+			(qi.GetHints() == "" && gjson.Get(qi.GetSearchParams(), "hints").String() == "iterative_filter"))
 	return segmentIteratorPlanMeta{
-		planTopK:      qi.GetTopk(),
-		isGroupBy:     false,
-		isRangeSearch: isRangeSearch,
-		groupSize:     1,
+		planTopK:          qi.GetTopk(),
+		isGroupBy:         false,
+		isRangeSearch:     isRangeSearch,
+		isIterativeFilter: isIterativeFilter,
+		groupSize:         1,
 	}, true
 }
 
 func isEligiblePlainANNSegmentIteratorRequest(task qnview.QNSearchSegmentTask) bool {
 	meta, ok := parseEligibleSegmentIteratorRequest(task)
-	return ok && !meta.isGroupBy && !meta.isRangeSearch
+	return ok && !meta.isGroupBy && !meta.isRangeSearch && !meta.isIterativeFilter
 }
 
 func resolveSegmentIteratorBatchSize(fullTopK int64, meta segmentIteratorPlanMeta, cfgBatchSize int64) int64 {
@@ -183,7 +194,7 @@ func resolveSegmentIteratorBatchSize(fullTopK int64, meta segmentIteratorPlanMet
 		}
 		return cfgBatchSize
 	}
-	if meta.isRangeSearch {
+	if meta.isRangeSearch || meta.isIterativeFilter {
 		if cfgBatchSize == 0 {
 			return 0
 		}
@@ -404,6 +415,7 @@ func (e *DirectSegmentTaskExecutor) OpenSearchStream(
 				mlog.Int64("msgID", reqID),
 				mlog.Bool("groupBy", meta.isGroupBy),
 				mlog.Bool("rangeSearch", meta.isRangeSearch),
+				mlog.Bool("iterativeFilter", meta.isIterativeFilter),
 				mlog.Int64("groupSize", meta.groupSize),
 				mlog.Int("segments", len(selected)),
 				mlog.Int64("nq", nq),
