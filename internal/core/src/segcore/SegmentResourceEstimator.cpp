@@ -18,7 +18,7 @@
 
 #include <algorithm>
 #include "segcore/load_resource/LoadResourceFormulas.h"
-#include "segcore/load_resource/LoadResourceOpBuilder.h"
+#include "segcore/load_action/LoadEstimateContext.h"
 #include "segcore/load_resource/LoadResourceOpEstimators.h"
 #include "segcore/memory_planner.h"
 #include "storage/LoadAdmissionController.h"
@@ -26,6 +26,69 @@
 #include "storage/ThreadPools.h"
 
 namespace milvus::segcore {
+namespace {
+
+load_resource::PreparedResourcePlan
+BuildPreparedResourcePlan(const SegmentLoadInfo& target,
+                          const LoadDiff& diff,
+                          const SealedFieldLayoutPtr& fields,
+                          CSegmentLoadEstimateOptions options,
+                          const LoadActions& actions) {
+    load_resource::PreparedResourcePlan plan;
+    plan.fields = fields;
+    plan.options = options;
+    plan.options.field_sizes = nullptr;
+    plan.options.field_size_count = 0;
+    for (size_t i = 0; i < options.field_size_count; ++i) {
+        const auto& hint = options.field_sizes[i];
+        if (hint.bytes > 0) {
+            plan.field_sizes.emplace(hint.field_id, hint.bytes);
+        }
+    }
+    plan.ops.reserve(
+        diff.binlogs_to_load.size() + diff.binlogs_to_replace.size() +
+        diff.column_groups_to_load.size() +
+        diff.column_groups_to_replace.size() +
+        diff.column_groups_to_lazyload.size() +
+        diff.column_groups_to_lazyreplace.size() +
+        diff.fields_to_fill_default.size() + diff.text_indexes_to_load.size() +
+        diff.text_indexes_to_create.size() + diff.indexes_to_load.size() +
+        diff.indexes_to_replace.size());
+    plan.rows = load_resource::Nonnegative(target.GetNumOfRows());
+    plan.storage_version = target.GetStorageVersion();
+    LoadEstimateContext::Resolver::Backings planned_raw_heap, retained;
+    const auto& metadata = target.GetProto();
+    const auto& supplied = metadata.binlog_paths().empty()
+                               ? metadata.estimate_column_groups()
+                               : metadata.binlog_paths();
+    for (const auto& [name, build] : diff.struct_offsets_to_build) {
+        if (build.source && build.retained_source_mmap.has_value()) {
+            retained.emplace(*build.source, *build.retained_source_mmap);
+        }
+    }
+    for (const auto& [id, build] : diff.text_indexes_to_create) {
+        if (build.retained_source_mmap &&
+            !diff.default_field_policies.contains(id)) {
+            retained.emplace(id, *build.retained_source_mmap);
+        }
+    }
+
+    load_resource::BuildInterimIndexOp interim;
+    for (const auto& ids : diff.interim_indexes_to_build) {
+        for (const auto id : ids) {
+            interim.fields.insert(id.get());
+        }
+    }
+
+    LoadEstimateContext ctx{
+        target, diff, plan, supplied, retained, planned_raw_heap, interim};
+    for (const auto& action : actions) {
+        action->Estimate(ctx);
+    }
+    return plan;
+}
+
+}  // namespace
 
 CLoadResourceUsage
 SharedLoadOverheadLimit() {
@@ -82,8 +145,8 @@ EstimateSelectedLoadActions(const SegmentLoadInfo& target,
         return {};
     }
 
-    const auto plan = load_resource::BuildPreparedResourcePlan(
-        target, diff, fields, options, actions);
+    const auto plan =
+        BuildPreparedResourcePlan(target, diff, fields, options, actions);
     return load_resource::EstimatePreparedResourcePlan(
         plan, load_resource::GetRuntimeLimits(plan.storage_version));
 }
