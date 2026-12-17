@@ -24,6 +24,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/featureusage"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
+	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -32,7 +33,7 @@ import (
 // per-request mark-and-flush the search path pays, the per-subrequest search
 // shape counters, the one hook that parses JSON (legacy norm_score), the
 // expression walk, which is the one counted class whose cost is more than a
-// branch, and parseSearchInfo as a guard that the parser stays free of
+// branch, and UnpackSearchOptions as a guard that the parser stays free of
 // counting. Run:
 //
 //	go test ./internal/proxy/dql/ -run XXX -bench 'FeatureUsage' -benchtime 200000x
@@ -158,13 +159,12 @@ func BenchmarkFeatureUsageLegacyNormScore(b *testing.B) {
 	}
 }
 
-// BenchmarkFeatureUsageParseSearchInfo measures parseSearchInfo with the
+// BenchmarkFeatureUsageUnpackSearchOptions measures UnpackSearchOptions with the
 // counters on and off. The parse itself no longer counts -- the hooks moved to
 // the search task so one user request counts once -- so this is now a guard
 // that the parser stayed free of them, not a measure of the counters' cost.
 // BenchmarkFeatureUsageSearchFlush is where that cost shows up.
-func BenchmarkFeatureUsageParseSearchInfo(b *testing.B) {
-	schema := benchSchema()
+func BenchmarkFeatureUsageUnpackSearchOptions(b *testing.B) {
 	params := getValidSearchParams()
 	was := featureusage.Enabled()
 	b.Cleanup(func() { featureusage.SetEnabled(was) })
@@ -178,7 +178,7 @@ func BenchmarkFeatureUsageParseSearchInfo(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				if _, err := parseSearchInfo(params, schema, nil, false); err != nil {
+				if err := queryclient.UnpackSearchOptions(&queryclient.SearchRequest{}, params, false); err != nil {
 					b.Fatal(err)
 				}
 			}

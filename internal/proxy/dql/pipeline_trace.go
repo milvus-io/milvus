@@ -28,6 +28,15 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+const (
+	searchReduceOp       = "search_reduce"
+	hybridSearchReduceOp = "hybrid_search_reduce"
+	rerankOp             = "rerank"
+	requeryOp            = "requery"
+	organizeOp           = "organize"
+	endOp                = "end"
+)
+
 // PipelineTrace collects diagnostic key-value entries during pipeline
 // execution. All methods are nil-safe so callers never need nil checks.
 // Only the host records results in graph order after all workers finish.

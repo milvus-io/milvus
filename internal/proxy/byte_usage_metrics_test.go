@@ -23,13 +23,12 @@ import (
 
 	"github.com/bytedance/mockey"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/proxy/scheduler"
-	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
@@ -63,8 +62,8 @@ func configureByteUsage(t *testing.T, enabled, dedicated bool) (legacy, reporter
 	return legacy, reporter
 }
 
-// Complete tasks at the queue boundary so the public RPCs still construct the
-// requests, select the hook, set client cost and publish the final counters.
+// Exercise the public RPCs and real task admissions. Only the shard results
+// are supplied by the fixture so the compiler and usage accounting both run.
 func TestProxyByteUsageReads(t *testing.T) {
 	oldRate := rateCol
 	var err error
@@ -87,49 +86,56 @@ func TestProxyByteUsageReads(t *testing.T) {
 			autoLoad := &Params.ProxyCfg.EnableAutoLoad
 			old := autoLoad.SwapTempValue("false")
 			t.Cleanup(func() { autoLoad.SwapTempValue(old) })
-			node := &Proxy{
-				viewQueryClient: struct{ queryclient.Client }{},
-				sched:           &scheduler.TaskScheduler{DqQueue: &scheduler.DqTaskQueue{}},
-			}
-			node.UpdateStateCode(commonpb.StateCode_Healthy)
+			node := NewExecuteDQLTestProxy(t, 1, 1)
+			schema := searchByPKTestSchema(false)
+			schema.Fields[0].DataType = schemapb.DataType_VarChar
+			client := attachProxySearch(t, node, schema)
+			defer mockey.Mock(viewReadHost.AllocTimestamp).Return(uint64(42), nil).Build().UnPatch()
 			db := t.Name()
 			t.Cleanup(func() { metrics.CleanupProxyDBMetrics(paramtable.GetNodeID(), db) })
 
-			var searchResult *milvuspb.SearchResults
-			var queryResult *milvuspb.QueryResults
+			query := mockey.Mock(mockey.GetMethod(client.Legacy(), "Query")).To(func(_ context.Context, r *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
+				assert.Equal(t, wantUsage, r.Req.GetCollectQueryReadUsage())
+				ids := &schemapb.StringArray{Data: []string{"notebook"}}
+				pk := &schemapb.FieldData{
+					FieldId: 100, FieldName: "id", Type: schemapb.DataType_VarChar,
+					Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_StringData{StringData: ids}}},
+				}
+				return &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{{
+					Ids: &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: ids}}, FieldsData: []*schemapb.FieldData{pk},
+					CostAggregation: &internalpb.CostAggregation{QueryReadUsage: &internalpb.QueryReadUsage{DataBytes: 40}},
+				}}}, nil
+			}).Build()
+			defer query.UnPatch()
+
 			var taskErr error
 			var cancel context.CancelFunc
-			enqueue := mockey.Mock((*scheduler.DqTaskQueue).Enqueue).To(func(_ *scheduler.DqTaskQueue, task taskmodel.Task) error {
-				switch qt := task.(type) {
-				case *queryTask:
-					require.Equal(t, wantUsage, qt.GetCollectQueryReadUsage())
-					queryResult = &milvuspb.QueryResults{Status: merr.Success()}
-				case *searchTask:
-					require.Equal(t, wantUsage, qt.GetCollectSearchReadUsage())
-					meter := querymeter.SearchUsageFromContext(qt.TraceCtx())
-					require.Equal(t, wantUsage, meter != nil)
-					if meter != nil {
-						require.NoError(t, meter.AddRead(&internalpb.QueryReadUsage{DataBytes: 40}))
-					}
-					searchResult = &milvuspb.SearchResults{
-						Status:  merr.Success(),
-						Results: &schemapb.SearchResultData{Scores: []float32{1, 2}},
-					}
-				default:
-					t.Fatalf("unexpected task %T", task)
+			var onPass func(*internalpb.SearchRequest) bool
+			search := mockey.Mock(mockey.GetMethod(client.Legacy(), "Search")).To(func(ctx context.Context, r *queryclient.LegacySearchRequest) (*queryclient.LegacySearchResult, error) {
+				req := r.Req
+				assert.Equal(t, wantUsage, req.GetCollectSearchReadUsage())
+				assert.Equal(t, wantUsage, querymeter.SearchUsageFromContext(ctx) != nil)
+				if taskErr != nil {
+					return nil, taskErr
 				}
-				task.Notify(taskErr)
 				if cancel != nil {
 					cancel()
 				}
-				return nil
+				data := &schemapb.SearchResultData{
+					NumQueries: 1, TopK: 1, Topks: []int64{1}, Scores: []float32{1},
+					Ids: &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: []string{"book"}}}},
+				}
+				row := &internalpb.SearchResults{NumQueries: 1, SearchReadUsage: &internalpb.QueryReadUsage{DataBytes: 40}}
+				if req.GetIsAdvanced() {
+					row.IsAdvanced = true
+					row.SubResults = []*internalpb.SubSearchResults{{MetricType: "IP", NumQueries: 1, TopK: 1, ResultData: data}}
+				} else {
+					data.TopK = req.GetTopk()
+					row.MetricType, row.TopK, row.ResultData = "IP", data.TopK, data
+					row.IsTopkReduce = onPass != nil && onPass(req)
+				}
+				return &queryclient.LegacySearchResult{Results: []*internalpb.SearchResults{row}}, nil
 			}).Build()
-			defer enqueue.UnPatch()
-			query := mockey.Mock((*queryTask).Result).To(func(*queryTask) *milvuspb.QueryResults { return queryResult }).Build()
-			defer query.UnPatch()
-			sizes := mockey.Mock((*queryTask).UsageBytes).Return(querymeter.ReadBytes{Queried: 40, Returned: 8}).Build()
-			defer sizes.UnPatch()
-			search := mockey.Mock((*searchTask).Result).To(func(*searchTask) *milvuspb.SearchResults { return searchResult }).Build()
 			defer search.UnPatch()
 
 			check := func(op string, status *commonpb.Status, calls int) {
@@ -164,15 +170,19 @@ func TestProxyByteUsageReads(t *testing.T) {
 				}
 			}
 			page, err := node.Query(t.Context(), &milvuspb.QueryRequest{
-				DbName: db, CollectionName: "collection", QueryParams: []*commonpb.KeyValuePair{{Key: IteratorField, Value: "true"}},
+				DbName: db, CollectionName: "collection", Expr: "id != \"\"", OutputFields: []string{"id"}, QueryParams: []*commonpb.KeyValuePair{{Key: IteratorField, Value: "true"}},
 			})
 			require.NoError(t, err)
 			check(hookutil.OpTypeQuery, page.GetStatus(), 1)
-			req := &milvuspb.SearchRequest{DbName: db, CollectionName: "collection", Nq: 1}
+			req := retrySearchRequest()
+			req.DbName, req.SearchParams[0].Value = db, "vec"
 			result, err := node.Search(t.Context(), req)
 			require.NoError(t, err)
 			check(hookutil.OpTypeSearch, result.GetStatus(), 2)
-			hybrid, err := node.HybridSearch(t.Context(), &milvuspb.HybridSearchRequest{DbName: db, CollectionName: "collection", Requests: []*milvuspb.SearchRequest{req}})
+			hybridReq := retryHybridRequest()
+			hybridReq.DbName, hybridReq.Requests = db, []*milvuspb.SearchRequest{req}
+			hybridReq.RankParams = append(hybridReq.RankParams, &commonpb.KeyValuePair{Key: "strategy", Value: "rrf"}, &commonpb.KeyValuePair{Key: "params", Value: `{"k":60}`})
+			hybrid, err := node.HybridSearch(t.Context(), hybridReq)
 			require.NoError(t, err)
 			check(hookutil.OpTypeHybridSearch, hybrid.GetStatus(), 3)
 
@@ -193,33 +203,32 @@ func TestProxyByteUsageReads(t *testing.T) {
 				assertReadUsageBytes(t, hookutil.OpTypeSearch, db, 40, 8)
 			}
 			if tc.enabled && !tc.dedicated {
-				checkByteUsageFallback(t, node, req, legacy, reporter)
+				checkByteUsageFallback(t, node, req, legacy, reporter, &onPass)
 			}
 		})
 	}
 }
 
-// A fallback completes two search tasks. The legacy hook sees both, but
+// A fallback completes two searches. The legacy hook sees both, but
 // only the final result contributes returned bytes. Refreshing the config
 // and installing a reporter between attempts must not redirect this RPC.
-func checkByteUsageFallback(t *testing.T, node *Proxy, req *milvuspb.SearchRequest, legacy, reporter *queryUsageReporter) {
+func checkByteUsageFallback(t *testing.T, node *Proxy, req *milvuspb.SearchRequest, legacy, reporter *queryUsageReporter, onPass *func(*internalpb.SearchRequest) bool) {
 	t.Helper()
 	limit := &Params.AutoIndexConfig.EnableResultLimitCheck
 	old := limit.SwapTempValue("true")
 	defer limit.SwapTempValue(old)
-	reduce := mockey.Mock((*searchTask).IsTopkReduce).Return(true).Build()
-	defer reduce.UnPatch()
+	req.SearchParams[1].Value = "2" // The optimized page contains just one hit.
 	attempts := 0
-	insufficient := mockey.Mock((*searchTask).ResultSizeInsufficient).To(func(*searchTask) bool {
+	*onPass = func(r *internalpb.SearchRequest) bool {
 		attempts++
+		assert.Equal(t, attempts == 1, r.GetIsTopkReduce())
 		if attempts == 1 {
 			Params.ProxyCfg.EnableByteUsageMetrics.SwapTempValue("false")
 			extension.SetRequestUsageReporter(reporter)
 			return true
 		}
 		return false
-	}).Build()
-	defer insufficient.UnPatch()
+	}
 	before := len(legacy.reports)
 	result, err := node.Search(t.Context(), req)
 	require.NoError(t, err)

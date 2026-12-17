@@ -21,8 +21,10 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -90,4 +92,12 @@ func Test_LargeTopKLimit(t *testing.T) {
 	assert.Nil(t, validateLimit(150, true))
 	assert.Error(t, validateLimit(201, true))
 	assert.Error(t, validateLimit(0, true))
+}
+
+func TestFormatTimestamptzFieldsKeepsPublicAdapter(t *testing.T) {
+	col := &schemapb.FieldData{Type: schemapb.DataType_Timestamptz, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+		Data: &schemapb.ScalarField_TimestamptzData{TimestamptzData: &schemapb.TimestamptzArray{Data: []int64{0}}},
+	}}}
+	require.NoError(t, FormatTimestamptzFields([]*schemapb.FieldData{col}, "UTC"))
+	require.Equal(t, []string{"1970-01-01T00:00:00Z"}, col.GetScalars().GetStringData().GetData())
 }

@@ -49,7 +49,7 @@ func RetainedRequeryNode(id dag.NodeID, input dag.Ref[*frame.SearchFrame], field
 		if typeutil.GetSizeOfIDs(ids) == 0 {
 			return dag.Skip(&frame.FieldBatch{Source: frame.FieldsFromRetainedRead, Fields: []*schemapb.FieldData{}}), nil
 		}
-		out, cost, err := run(ctx, ids, fields)
+		out, cost, err := run(ctx, f.ExecutionMeta, ids, fields)
 		if err != nil {
 			return dag.Result[*frame.FieldBatch]{}, err
 		}

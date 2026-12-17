@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -172,4 +173,13 @@ func (s *StatisticTaskSuite) TestStatisticTask_Success() {
 
 func TestStatisticTaskSuite(t *testing.T) {
 	suite.Run(t, new(StatisticTaskSuite))
+}
+
+func TestMissingViewQueryClient(t *testing.T) {
+	ctx := t.Context()
+	for _, execute := range []func(context.Context) error{(&SearchTask{}).Execute, (&QueryTask{}).Execute, (&GetStatisticsTask{}).getStatisticsFromQueryNode} {
+		err := execute(ctx)
+		require.ErrorIs(t, err, merr.ErrServiceInternal)
+		require.ErrorContains(t, err, "view query client is not initialized")
+	}
 }

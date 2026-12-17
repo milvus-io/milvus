@@ -63,6 +63,12 @@ func (n SearchWireFinalizeNode) Finalize(ctx context.Context, f *frame.SearchFra
 	data.FieldsData = typeutil.CopyFieldDataMetadata(data.FieldsData)
 	data.GroupByFieldValues = typeutil.CopyFieldDataMetadata(data.GroupByFieldValues)
 	result := &milvuspb.SearchResults{Status: merr.Success(), Results: data, CollectionName: f.CollectionName}
+	if w.Raw {
+		return &frame.SearchResponse{ExecutionMeta: f.ExecutionMeta, Result: result}, nil
+	}
+	if !f.IsAdvanced && len(f.Scores) > 0 && f.Scores[0].MetricType != "" {
+		w.MetricType = f.Scores[0].MetricType
+	}
 	if f.Mode == frame.SearchAgg {
 		// Aggregate buckets keep their full column layout.
 		SetSearchOutputFields(ctx, data, f.Binding.ReadSchema, w.Output)
@@ -78,9 +84,9 @@ func (n SearchWireFinalizeNode) Finalize(ctx context.Context, f *frame.SearchFra
 				Cursor: frame.EncodeSearchIterCursor(bound, w.Output.PrimaryField.GetDataType(), hasPK, pk, elem),
 			}
 		}
-		if !f.IsAdvanced {
-			RoundSearchScores(data, w.QueryInfos[0].GetRoundDecimal())
-		}
+	}
+	if !f.IsAdvanced && f.Mode != frame.SearchAgg && len(w.QueryInfos) > 0 {
+		RoundSearchScores(data, w.QueryInfos[0].GetRoundDecimal())
 	}
 	if err := convertGeometry(ctx, data.FieldsData); err != nil {
 		return nil, err

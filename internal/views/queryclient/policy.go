@@ -86,21 +86,26 @@ func (r *readExecution) autoLoadEnabled() bool {
 
 // Readiness waits happen inside WrapRetryLoop but outside the DML slot.
 func (r *readExecution) attempt(ctx context.Context, run func(context.Context) error) error {
-	if r.parent != nil {
+	if r.parent != nil || r.Time.hasRetainedPlans() {
+		// Nested reads share the winning admission and its timing.
 		return run(ctx)
 	}
 	r.loadFailed, r.readStarted = false, false
-	observer := r.cfg.Observer
-	if observer.OnReadiness != nil {
-		observer.OnReadiness(ctx)
-	}
-	if r.autoLoadEnabled() {
-		if err := r.ensureReady(ctx); err != nil {
-			return err
+	// Fallback and ground truth reuse the successful binding. They need
+	// their own admission, but do not restart readiness or wait for a load.
+	if r.bound == nil || r.forceLoad {
+		observer := r.cfg.Observer
+		if observer.OnReadiness != nil {
+			observer.OnReadiness(ctx)
 		}
-	}
-	if observer.OnReady != nil {
-		observer.OnReady(ctx)
+		if r.autoLoadEnabled() {
+			if err := r.ensureReady(ctx); err != nil {
+				return err
+			}
+		}
+		if observer.OnReady != nil {
+			observer.OnReady(ctx)
+		}
 	}
 	if r.WrapAttempt != nil {
 		return r.WrapAttempt(ctx, run)

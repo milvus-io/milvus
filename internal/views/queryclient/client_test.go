@@ -102,14 +102,14 @@ func TestNewViewQueryClient(t *testing.T) {
 
 	search, err := client.Search(t.Context(), &SearchRequest{})
 	require.Nil(t, search)
-	require.ErrorIs(t, err, merr.ErrServiceUnimplemented)
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
 	query, err := client.Query(t.Context(), &QueryRequest{})
 	require.Nil(t, query)
 	require.ErrorIs(t, err, merr.ErrServiceInternal)
 	require.ErrorContains(t, err, "read requires a metadata provider")
 	explain, err := client.ExplainSearch(t.Context(), &SearchRequest{})
 	require.Nil(t, explain)
-	require.ErrorIs(t, err, merr.ErrServiceUnimplemented)
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
 	require.Equal(t, 2, plan.planReqCount)
 }
 

@@ -38,6 +38,7 @@ type CompiledSearchPlan struct {
 	Binding                *ReadBinding
 	Scores                 []ScoreInfo
 	OrderBy                bool
+	OnScanned              func(ExecutionMeta)
 	Reduce                 SearchReduceSpec
 	ReduceStreamChunkBytes int
 	MaxOutputSize          int64

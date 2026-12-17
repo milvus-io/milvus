@@ -20,9 +20,6 @@ import (
 	"context"
 	"time"
 
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
-
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
@@ -31,7 +28,6 @@ import (
 	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
 	"github.com/milvus-io/milvus/internal/views/queryclient/resolver"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
-	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // ViewQueryClient binds schema-independent requests and owns read recovery.
@@ -139,13 +135,4 @@ func (c *viewQueryClient) HasAvailableReplicas(ctx context.Context, vchannels []
 
 func (c *viewQueryClient) Statistics(ctx context.Context, req *StatisticsRequest) (int64, error) {
 	return c.legacy.Statistics(ctx, req.CollectionID, &viewpb.StatisticsRequest{PartitionIds: req.PartitionIDs}, req.BarrierMVCC)
-}
-
-// Search and ExplainSearch keep the legacy path until the Search compiler lands.
-func (c *viewQueryClient) Search(context.Context, *SearchRequest) (*frame.SearchResponse, error) {
-	return nil, merr.WrapErrServiceUnimplemented(status.Error(codes.Unimplemented, "standalone Search"))
-}
-
-func (c *viewQueryClient) ExplainSearch(context.Context, *SearchRequest) (*planparserv2.PlanExplanation, error) {
-	return nil, merr.WrapErrServiceUnimplemented(status.Error(codes.Unimplemented, "standalone ExplainSearch"))
 }

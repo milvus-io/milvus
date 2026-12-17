@@ -264,9 +264,9 @@ func CopySearchRequest(req *internalpb.SearchRequest) *internalpb.SearchRequest 
 	return out
 }
 
-// RequeryFunc reads retained candidates using the host's pinned schema and
+// RequeryFunc reads retained candidates using the winning scan's schema and
 // shard plans. Its cost covers only this additional read.
-type RequeryFunc func(context.Context, *schemapb.IDs, []string) (*FieldBatch, segcore.StorageCost, error)
+type RequeryFunc func(context.Context, ExecutionMeta, *schemapb.IDs, []string) (*FieldBatch, segcore.StorageCost, error)
 
 // AnalyzerRunner isolates lexical analysis from task scheduling and metadata.
 type AnalyzerRunner interface {

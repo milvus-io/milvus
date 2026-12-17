@@ -134,7 +134,7 @@ func TestRetainedRequeryCostAndSkip(t *testing.T) {
 	var requested *schemapb.IDs
 	var columns []string
 	var calls int
-	read := func(_ context.Context, ids *schemapb.IDs, names []string) (*frame.FieldBatch, segcore.StorageCost, error) {
+	read := func(_ context.Context, _ frame.ExecutionMeta, ids *schemapb.IDs, names []string) (*frame.FieldBatch, segcore.StorageCost, error) {
 		calls++
 		requested = proto.Clone(ids).(*schemapb.IDs)
 		columns = slices.Clone(names)
@@ -178,7 +178,7 @@ func TestRetainedRequeryCostAndSkip(t *testing.T) {
 	require.Equal(t, 3, calls)
 	var failed dag.Builder
 	source := dag.AddInput[*frame.SearchFrame](&failed, "reduced")
-	requery := dag.Add(&failed, RetainedRequeryNode("requery", source, nil, func(context.Context, *schemapb.IDs, []string) (*frame.FieldBatch, segcore.StorageCost, error) {
+	requery := dag.Add(&failed, RetainedRequeryNode("requery", source, nil, func(context.Context, frame.ExecutionMeta, *schemapb.IDs, []string) (*frame.FieldBatch, segcore.StorageCost, error) {
 		return nil, segcore.StorageCost{}, merr.ErrInconsistentRequery
 	}))
 	_, err = run(t, &failed, source.Bind(fused), requery)
@@ -196,7 +196,7 @@ func TestOrganizeSharedRequery(t *testing.T) {
 		var b dag.Builder
 		in := dag.AddInput[*frame.SearchFrame](&b, "hits")
 		calls := 0
-		fields := dag.Add(&b, RetainedRequeryNode("read", in, []string{"val"}, func(context.Context, *schemapb.IDs, []string) (*frame.FieldBatch, segcore.StorageCost, error) {
+		fields := dag.Add(&b, RetainedRequeryNode("read", in, []string{"val"}, func(context.Context, frame.ExecutionMeta, *schemapb.IDs, []string) (*frame.FieldBatch, segcore.StorageCost, error) {
 			calls++
 			return &frame.FieldBatch{Source: frame.FieldsFromRetainedRead, Fields: raw}, cost, nil
 		}))

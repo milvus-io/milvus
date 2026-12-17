@@ -57,14 +57,14 @@ func TestSearchRunsScopedToTheResourceGroupTheHookNamed(t *testing.T) {
 	defer mockey.Mock((*scheduler.DqTaskQueue).Enqueue).To(func(_ *scheduler.DqTaskQueue, t taskmodel.Task) error {
 		scope = extension.QueryResourceGroupFromContext(t.TraceCtx())
 		seen = true
-		return nil
+		return context.Canceled
 	}).Build().UnPatch()
-	defer mockey.Mock((*taskmodel.TaskCondition).WaitToFinish).Return(nil).Build().UnPatch()
 
 	node := &Proxy{sched: &scheduler.TaskScheduler{DqQueue: &scheduler.DqTaskQueue{}}}
 	node.UpdateStateCode(commonpb.StateCode_Healthy)
+	attachProxySearch(t, node, searchByPKTestSchema(false))
 	_, err := HookInterceptor(context.Background(),
-		&milvuspb.SearchRequest{DbName: "db", CollectionName: "coll"}, "user",
+		retrySearchRequest(), "user",
 		milvuspb.MilvusService_Search_FullMethodName,
 		func(ctx context.Context, req any) (any, error) {
 			return node.Search(ctx, req.(*milvuspb.SearchRequest))
@@ -82,14 +82,14 @@ func TestSearchTaskCarriesNoScopeWithTheDefaultHook(t *testing.T) {
 	scope := "unset"
 	defer mockey.Mock((*scheduler.DqTaskQueue).Enqueue).To(func(_ *scheduler.DqTaskQueue, t taskmodel.Task) error {
 		scope = extension.QueryResourceGroupFromContext(t.TraceCtx())
-		return nil
+		return context.Canceled
 	}).Build().UnPatch()
-	defer mockey.Mock((*taskmodel.TaskCondition).WaitToFinish).Return(nil).Build().UnPatch()
 
 	node := &Proxy{sched: &scheduler.TaskScheduler{DqQueue: &scheduler.DqTaskQueue{}}}
 	node.UpdateStateCode(commonpb.StateCode_Healthy)
+	attachProxySearch(t, node, searchByPKTestSchema(false))
 	_, err := HookInterceptor(context.Background(),
-		&milvuspb.SearchRequest{DbName: "db", CollectionName: "coll"}, "user",
+		retrySearchRequest(), "user",
 		milvuspb.MilvusService_Search_FullMethodName,
 		func(ctx context.Context, req any) (any, error) {
 			return node.Search(ctx, req.(*milvuspb.SearchRequest))

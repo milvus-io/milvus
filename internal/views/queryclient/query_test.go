@@ -229,6 +229,8 @@ func TestStandaloneQueryPercentileMetering(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 2, calls)
 	require.Equal(t, []float64{4}, res.Result.FieldsData[0].GetScalars().GetDoubleData().GetData())
+	require.EqualValues(t, 80, res.ReadUsage.GetDataBytes())
+	require.EqualValues(t, 8, res.ReadUsage.GetValidityBits()[101])
 	require.EqualValues(t, 80, res.ScanCost.ScannedTotalBytes)
 	require.EqualValues(t, 2, res.RelatedDataSize)
 	bytes, err := querymeter.SplitReadBytes(res.ReadUsage, res.ReturnedBytes)

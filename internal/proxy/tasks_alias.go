@@ -140,15 +140,15 @@ const (
 )
 
 var (
-	NewSearchTask                            = dql.NewSearchTask
-	NewHybridSearchTask                      = dql.NewHybridSearchTask
-	ExplainSearch                            = dql.ExplainSearch
-	NewQueryTask                             = dql.NewQueryTask
-	NewGetStatisticsTask                     = dql.NewGetStatisticsTask
-	NewGetCollectionStatisticsTask           = dql.NewGetCollectionStatisticsTask
-	NewGetPartitionStatisticsTask            = dql.NewGetPartitionStatisticsTask
-	ConvertHybridSearchToSearch              = dql.ConvertHybridSearchToSearch
-	PickFieldData                            = dql.PickFieldData
+	NewSearchTask                  = dql.NewSearchTask
+	NewHybridSearchTask            = dql.NewHybridSearchTask
+	ExplainSearch                  = dql.ExplainSearch
+	NewQueryTask                   = dql.NewQueryTask
+	NewGetStatisticsTask           = dql.NewGetStatisticsTask
+	NewGetCollectionStatisticsTask = dql.NewGetCollectionStatisticsTask
+	NewGetPartitionStatisticsTask  = dql.NewGetPartitionStatisticsTask
+	ConvertHybridSearchToSearch    = dql.ConvertHybridSearchToSearch
+
 	MatchCountRule                           = dql.MatchCountRule
 	WrapPlanCreationError                    = dql.WrapPlanCreationError
 	GetPartitionIDs                          = dql.GetPartitionIDs

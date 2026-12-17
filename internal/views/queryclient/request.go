@@ -17,6 +17,7 @@
 package queryclient
 
 import (
+	"context"
 	"encoding/json"
 	"time"
 
@@ -25,7 +26,9 @@ import (
 	"github.com/milvus-io/milvus/internal/agg"
 	"github.com/milvus-io/milvus/internal/util/reduce/orderby"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
+	"github.com/milvus-io/milvus/internal/views/queryclient/dag"
 	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
@@ -115,6 +118,11 @@ type SubSearchRequest struct {
 	Analyzer         string
 	IgnoreGrowing    bool
 	ElementScope     *frame.ElementCollapseSpec
+	// Hybrid paths may carry their own collection identity, ordering
+	// validation or unsupported iterator options from an older SDK.
+	PathCollectionID int64
+	PathIterator     *IteratorSpec
+	PathOrderBy      []OrderByField
 	FunctionScore    *schemapb.FunctionScore
 	FunctionChains   []*schemapb.FunctionChain
 }
@@ -137,6 +145,39 @@ type SearchRequest struct {
 	Highlight            *HighlightRequest
 	AllowOptimizedSearch bool
 	RecallEvaluation     bool
+	RetryHooks           RetryHooks
+	Observer             SearchObserver
+	CollectFeatureBits   bool
+	Username             string
+	MessageID            func() int64
+	TraceEnabled         bool
+}
+
+// SearchPathInfo describes an ANN path before model execution and quota clamping.
+type SearchPathInfo struct {
+	Schema                                 *schemapb.CollectionSchema
+	Plan                                   *planpb.QueryInfo
+	Placeholder                            commonpb.PlaceholderType
+	PlaceholderGroup                       []byte
+	NQ, RequestedLimit                     int64
+	Iterator, RangeSearch, IterativeFilter bool
+}
+
+// SearchObserver reports a single request's work. Observers must treat all
+// payloads as read-only. They never provide data or schedule nested reads.
+type SearchObserver struct {
+	OnParsedExpr func(*planpb.Expr)
+	OnParse      func(time.Duration, error, map[string]*schemapb.TemplateValue)
+	OnProjection func(*schemautil.SchemaInfo, []string, []string)
+	OnPath       func(SearchPathInfo)
+	OnCompiled   func(*frame.ReadBinding, *internalpb.SearchRequest, []*planpb.QueryInfo)
+	OnScanned    func(frame.ExecutionMeta)
+	OnFallback   func(bool)
+	OnRecall     func()
+	// OnAttempt receives the physical ANN page before nullable PK expansion.
+	// An all-null lookup has no ANN attempt to report.
+	OnAttempt func(context.Context, *frame.SearchResponse)
+	OnTrace   func(context.Context, string, []dag.NodeID, []any)
 }
 
 // RerankRequest carries the legacy ranking strategy and its JSON options.

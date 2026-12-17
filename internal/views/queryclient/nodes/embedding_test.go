@@ -27,6 +27,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/function/embedding"
 	"github.com/milvus-io/milvus/internal/util/function/models"
@@ -40,11 +41,16 @@ import (
 func embeddingBinding() *frame.ReadBinding {
 	return &frame.ReadBinding{
 		DBName: "db", CollectionID: 42,
-		ReadSchema: &schemapb.CollectionSchema{Version: 3, Functions: []*schemapb.FunctionSchema{
-			{Type: schemapb.FunctionType_BM25, OutputFieldIds: []int64{101}},
-			{Type: schemapb.FunctionType_MinHash, OutputFieldIds: []int64{102}},
-			{Type: schemapb.FunctionType_TextEmbedding, OutputFieldIds: []int64{103}},
-		}},
+		ReadSchema: &schemapb.CollectionSchema{Version: 3,
+			Fields: []*schemapb.FieldSchema{{
+				FieldID: 103, Name: "embedding", DataType: schemapb.DataType_FloatVector,
+				TypeParams: []*commonpb.KeyValuePair{{Key: "dim", Value: "1"}},
+			}},
+			Functions: []*schemapb.FunctionSchema{
+				{Type: schemapb.FunctionType_BM25, OutputFieldIds: []int64{101}},
+				{Type: schemapb.FunctionType_MinHash, OutputFieldIds: []int64{102}},
+				{Type: schemapb.FunctionType_TextEmbedding, OutputFieldIds: []int64{103}},
+			}},
 	}
 }
 
@@ -74,6 +80,13 @@ func TestEmbeddingCopiesSearchAndHybrid(t *testing.T) {
 	otel.SetTracerProvider(trace.NewTracerProvider(trace.WithSpanProcessor(recorder)))
 	defer otel.SetTracerProvider(prev)
 
+	vector := func(last byte) []byte {
+		raw, err := proto.Marshal(&commonpb.PlaceholderGroup{Placeholders: []*commonpb.PlaceholderValue{{
+			Tag: "$0", Type: commonpb.PlaceholderType_FloatVector, Values: [][]byte{{0, 0, 0, last}},
+		}}})
+		require.NoError(t, err)
+		return raw
+	}
 	var db, cluster string
 	defer mockey.Mock(embedding.NewFunctionExecutor).To(func(_ *schemapb.CollectionSchema, _ []*schemapb.FunctionSchema, extra *models.ModelExtraInfo) (*embedding.FunctionExecutor, error) {
 		db, cluster = extra.DBName, extra.ClusterID
@@ -84,10 +97,10 @@ func TestEmbeddingCopiesSearchAndHybrid(t *testing.T) {
 		// non-embedded branch whose bytes must pass through unchanged.
 		work.Nq = 7
 		if !work.IsAdvanced {
-			work.PlaceholderGroup[0] = 'S'
+			work.PlaceholderGroup[len(work.PlaceholderGroup)-1] = 'S'
 			return nil
 		}
-		work.SubReqs[0].PlaceholderGroup[0] = 'H'
+		work.SubReqs[0].PlaceholderGroup[len(work.SubReqs[0].PlaceholderGroup)-1] = 'H'
 		work.SubReqs[0].Nq = 5
 		work.SubReqs[0].Offset = 100
 		return nil
@@ -100,7 +113,7 @@ func TestEmbeddingCopiesSearchAndHybrid(t *testing.T) {
 	}{
 		{"Proxy-Search-call-function-udf", []int64{103}, nil},
 		{"Proxy-AdvancedSearch-call-function-udf", []int64{103, 101}, []*internalpb.SubSearchRequest{
-			{FieldId: 103, Nq: 1, PlaceholderGroup: []byte("hybrid"), Offset: 2},
+			{FieldId: 103, Nq: 1, PlaceholderGroup: vector('h'), Offset: 2},
 			{FieldId: 101, Nq: 2, PlaceholderGroup: []byte("raw")},
 		}},
 	} {
@@ -108,7 +121,7 @@ func TestEmbeddingCopiesSearchAndHybrid(t *testing.T) {
 			recorder.Reset()
 			req := &internalpb.SearchRequest{
 				CollectionID: 42, SchemaVersion: 3, FieldId: 103, Nq: 1,
-				PlaceholderGroup: []byte("single"), SubReqs: tc.subs, IsAdvanced: len(tc.subs) != 0,
+				PlaceholderGroup: vector('s'), SubReqs: tc.subs, IsAdvanced: len(tc.subs) != 0,
 			}
 			before := proto.CloneOf(req)
 			var b dag.Builder
@@ -128,11 +141,11 @@ func TestEmbeddingCopiesSearchAndHybrid(t *testing.T) {
 			applied, err := packed.ApplyToSearchRequest(req)
 			require.NoError(t, err)
 			if len(tc.subs) == 0 {
-				require.Equal(t, []byte("Single"), applied.PlaceholderGroup)
+				require.Equal(t, vector('S'), applied.PlaceholderGroup)
 				require.Empty(t, packed.SubPlaceholders)
 			} else {
 				require.Equal(t, []frame.PackedPath{
-					{PlaceholderGroup: []byte("Hybrid"), Nq: 5},
+					{PlaceholderGroup: vector('H'), Nq: 5},
 					{PlaceholderGroup: []byte("raw"), Nq: 2},
 				}, packed.SubPlaceholders)
 				require.EqualValues(t, 2, applied.SubReqs[0].Offset)

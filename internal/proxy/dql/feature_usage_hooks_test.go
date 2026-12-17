@@ -31,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/util/function/chain"
 	chaintypes "github.com/milvus-io/milvus/internal/util/function/chain/types"
+	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -367,7 +368,7 @@ func TestFeatureUsageHooks(t *testing.T) {
 		})
 		recordSearchRequestFeatures(&milvuspb.SearchRequest{UseDefaultConsistency: true, Highlighter: &commonpb.Highlighter{
 			Type:   commonpb.HighlightType_Lexical,
-			Params: []*commonpb.KeyValuePair{{Key: FragmentSizeKey, Value: "50"}, {Key: FragmentNumKey, Value: "2"}},
+			Params: []*commonpb.KeyValuePair{{Key: queryclient.FragmentSizeKey, Value: "50"}, {Key: queryclient.FragmentNumKey, Value: "2"}},
 		}})
 		assert.Equal(t, map[string]int64{
 			"output_fields=dynamic": 1, "strategy=weighted": 1, "norm_score": 1,
@@ -796,20 +797,6 @@ func TestFeatureUsageHooksExecBits(t *testing.T) {
 		recordExecFeatures(true, scalar, 10)
 		featureusage.SetEnabled(true)
 		assert.Empty(t, delta(before, counterSnapshot()))
-	})
-
-	t.Run("the plan option is set only on counted requests", func(t *testing.T) {
-		plan := &planpb.PlanNode{}
-		collectExecFeatureBits(plan, false)
-		assert.False(t, plan.GetPlanOptions().GetCollectFeatureBits())
-		collectExecFeatureBits(plan, true)
-		assert.True(t, plan.GetPlanOptions().GetCollectFeatureBits())
-
-		withOptions := &planpb.PlanNode{PlanOptions: &planpb.PlanOption{ExprUseJsonStats: true}}
-		collectExecFeatureBits(withOptions, true)
-		assert.True(t, withOptions.GetPlanOptions().GetExprUseJsonStats(), "existing options are kept")
-		assert.True(t, withOptions.GetPlanOptions().GetCollectFeatureBits())
-		collectExecFeatureBits(nil, true)
 	})
 }
 

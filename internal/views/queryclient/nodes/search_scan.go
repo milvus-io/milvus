@@ -108,6 +108,9 @@ func MaterializeSearchBatch(ctx context.Context, plan frame.CompiledSearchPlan, 
 		}
 		b.ReadUsage = usage
 	}
+	if plan.OnScanned != nil {
+		plan.OnScanned(b.ExecutionMeta)
+	}
 	return b, nil
 }
 
@@ -143,6 +146,9 @@ func (n StreamSearchNode) Run(ctx context.Context, _ *dag.ExecContext, in dag.In
 			return dag.Result[*frame.SearchFrame]{}, err
 		}
 	} else {
+		if n.Plan.OnScanned != nil {
+			n.Plan.OnScanned(out.ExecutionMeta)
+		}
 		for i, data := range out.Results {
 			out.Results[i] = WithFieldNames(out.Binding.ReadSchema, data)
 		}

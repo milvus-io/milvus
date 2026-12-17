@@ -23,8 +23,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/samber/lo"
-
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -145,7 +143,6 @@ func ValidateCollectionName(collName string) error {
 
 // return value.
 func translateOutputFields(outputFields []string, schema *schemaInfo, removePkField bool) ([]string, []string, []string, []agg.AggregateBase, bool, error) {
-
 	return queryclient.TranslateOutputFields(outputFields, schema, removePkField)
 }
 
@@ -305,12 +302,6 @@ func validateNQLimit(limit int64) error {
 		return merr.WrapErrParameterInvalidMsg("nq (number of search vector per search request) should be in range [1, %d], but got %d", nqLimit, limit)
 	}
 	return nil
-}
-
-func getBM25FunctionOfAnnsField(fieldID int64, functions []*schemapb.FunctionSchema) (*schemapb.FunctionSchema, bool) {
-	return lo.Find(functions, func(function *schemapb.FunctionSchema) bool {
-		return function.GetType() == schemapb.FunctionType_BM25 && function.OutputFieldIds[0] == fieldID
-	})
 }
 
 func reconstructStructFieldData(fieldsData []*schemapb.FieldData, outputFields []string, schema *schemapb.CollectionSchema) ([]*schemapb.FieldData, []string) {

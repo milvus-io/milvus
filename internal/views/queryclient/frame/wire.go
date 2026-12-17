@@ -39,6 +39,7 @@ type SearchWireSpec struct {
 	QueryInfos        []*planpb.QueryInfo
 	MetricType        string
 	LegacyGroupByWire bool
+	Raw               bool
 }
 
 type QueryWireSpec struct {

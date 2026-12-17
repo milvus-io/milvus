@@ -114,12 +114,7 @@ func (q *queryCompiler) prepare(ctx context.Context, meta *CollectionMetadata) e
 			return WrapPlanCreationError(err, "failed to create query plan")
 		}
 	}
-	if req.CollectFeatureBits {
-		if q.plan.PlanOptions == nil {
-			q.plan.PlanOptions = &planpb.PlanOption{}
-		}
-		q.plan.PlanOptions.CollectFeatureBits = true
-	}
+	collectExecFeatureBits(q.plan, req.CollectFeatureBits)
 	if req.Purpose == DeleteRead {
 		return ValidateDeletePlan(q.plan, req.Expr)
 	}
@@ -231,6 +226,9 @@ func (q *queryCompiler) compile(ctx context.Context, b *boundRead) (*internalpb.
 		r.QueryLabel = metrics.DeleteQueryLabel
 		return r, nil
 	}
+	if req.Time.hasRetainedPlans() {
+		r.QueryLabel = metrics.ReQueryLabel
+	}
 	if req.Purpose == UpsertRead {
 		r.QueryLabel = metrics.UpsertQueryLabel
 	}
@@ -271,4 +269,17 @@ func (q *queryCompiler) scanPlan(b *boundRead, r *internalpb.RetrieveRequest) fr
 		plan.Purpose = frame.QueryDML
 	}
 	return plan
+}
+
+// collectExecFeatureBits asks segcore to record the execution features of a
+// plan. Only a counted request pays for recording; every other plan leaves
+// the option off and segcore records nothing.
+func collectExecFeatureBits(plan *planpb.PlanNode, count bool) {
+	if !count || plan == nil {
+		return
+	}
+	if plan.PlanOptions == nil {
+		plan.PlanOptions = &planpb.PlanOption{}
+	}
+	plan.PlanOptions.CollectFeatureBits = true
 }

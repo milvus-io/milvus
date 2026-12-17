@@ -87,6 +87,12 @@ func (n EmbeddingNode) Embed(ctx context.Context, req *internalpb.SearchRequest)
 	}
 	span.AddEvent("Call-function-udf")
 
+	if len(work.SubReqs) == 0 {
+		if err := frame.ValidateFunctionOutputDimensions(schema, work.PlaceholderGroup, work.FieldId); err != nil {
+			return dag.Result[*frame.PackedPlaceholder]{}, err
+		}
+	}
+
 	packed := &frame.PackedPlaceholder{
 		Source:           frame.PlaceholderFromEmbedding,
 		CollectionID:     n.Binding.CollectionID,
@@ -99,6 +105,12 @@ func (n EmbeddingNode) Embed(ctx context.Context, req *internalpb.SearchRequest)
 	if len(work.SubReqs) > 0 {
 		packed.SubPlaceholders = make([]frame.PackedPath, len(work.SubReqs))
 		for i, sub := range work.SubReqs {
+			// Raw paths were already checked by the compiler.
+			if embedding.HasNonBM25AndMinHashFunctions(schema.GetFunctions(), []int64{sub.GetFieldId()}) {
+				if err := frame.ValidateFunctionOutputDimensions(schema, sub.GetPlaceholderGroup(), sub.GetFieldId()); err != nil {
+					return dag.Result[*frame.PackedPlaceholder]{}, err
+				}
+			}
 			packed.SubPlaceholders[i] = frame.PackedPath{PlaceholderGroup: sub.PlaceholderGroup, Nq: sub.Nq}
 		}
 	}

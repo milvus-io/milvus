@@ -29,11 +29,9 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
-	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 )
 
 const subBoostTestCollection = "hybrid_sub_boost"
@@ -102,28 +100,32 @@ func newSubBoostHybridRequest(t *testing.T) *milvuspb.HybridSearchRequest {
 	return request
 }
 
-// newSubBoostSearchTask builds the task the way NewHybridSearchTask does,
-// without a proxy node, and runs initAdvancedSearchRequest.
-func newSubBoostSearchTask(t *testing.T, request *milvuspb.HybridSearchRequest) (*SearchTask, error) {
-	t.Helper()
-	searchRequest, subSearches := convertHybridSearch(request)
-	task := &SearchTask{
-		ctx:               context.Background(),
-		collectionName:    subBoostTestCollection,
-		SearchRequest:     &internalpb.SearchRequest{Base: &commonpb.MsgBase{Timestamp: 1}, CollectionID: 1, PartitionIDs: []int64{1}, IsAdvanced: true, Nq: 1},
-		request:           searchRequest,
-		hybridSubSearches: subSearches,
-		schema:            mustNewSchemaInfo(subBoostTestSchema()),
-		tr:                timerecord.NewTimeRecorder("hybrid-sub-boost-test"),
+func TestHybridSearchRejectsMalformedPathBeforeAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		key  string
+	}{
+		{"nil sub-search request", ""},
+		{"ignore growing", IgnoreGrowingKey},
+		{"round_decimal", RoundDecimalKey},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := newSubBoostHybridRequest(t)
+			if tc.key == "" {
+				req.Requests[1] = nil
+			} else {
+				path := req.Requests[1]
+				path.SearchParams = append(path.SearchParams, &commonpb.KeyValuePair{Key: tc.key, Value: "bad"})
+			}
+			task, _ := NewHybridSearchTask(t.Context(), &explainTestNode{}, nil, req, true, nil)
+			err := task.Run(t.Context(), func(context.Context, *SearchTask) error {
+				t.Fatal("invalid request reached dqQueue")
+				return nil
+			})
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			require.ErrorContains(t, err, tc.name)
+		})
 	}
-	return task, task.initAdvancedSearchRequest(task.ctx)
-}
-
-func subSearchPlan(t *testing.T, task *SearchTask, index int) *planpb.PlanNode {
-	t.Helper()
-	plan := &planpb.PlanNode{}
-	require.NoError(t, proto.Unmarshal(task.SubReqs[index].GetSerializedExprPlan(), plan))
-	return plan
 }
 
 func TestConvertHybridSearchPairsSubFunctionScore(t *testing.T) {
@@ -140,139 +142,6 @@ func TestConvertHybridSearchPairsSubFunctionScore(t *testing.T) {
 	assert.Same(t, request.FunctionScore, searchRequest.GetFunctionScore())
 }
 
-func TestHybridSubFunctionScorePlan(t *testing.T) {
-	paramtable.Init()
-
-	t.Run("boost lands only in its own sub-search plan", func(t *testing.T) {
-		request := newSubBoostHybridRequest(t)
-		request.Requests[1].FunctionScore = boostFunctionScore()
-		task, err := newSubBoostSearchTask(t, request)
-		require.NoError(t, err)
-		require.Len(t, task.SubReqs, 2)
-
-		assert.Empty(t, subSearchPlan(t, task, 0).GetScorers())
-		boosted := subSearchPlan(t, task, 1)
-		require.Len(t, boosted.GetScorers(), 1)
-		assert.Equal(t, float32(100), boosted.GetScorers()[0].GetWeight())
-		assert.NotNil(t, boosted.GetScorers()[0].GetFilter(), "the boost filter must be parsed into the sub-search plan")
-		// Fusion still uses the top-level ranker.
-		assert.IsType(t, &funcScoreRerankMeta{}, task.rerankMeta)
-	})
-
-	t.Run("boost with legacy rank params", func(t *testing.T) {
-		request := newSubBoostHybridRequest(t)
-		request.FunctionScore = nil
-		request.RankParams = append(request.RankParams, &commonpb.KeyValuePair{Key: RankTypeKey, Value: "rrf"})
-		request.Requests[0].FunctionScore = boostFunctionScore()
-		task, err := newSubBoostSearchTask(t, request)
-		require.NoError(t, err)
-
-		require.Len(t, subSearchPlan(t, task, 0).GetScorers(), 1)
-		assert.Empty(t, subSearchPlan(t, task, 1).GetScorers())
-	})
-
-	t.Run("without sub function score nothing changes", func(t *testing.T) {
-		task, err := newSubBoostSearchTask(t, newSubBoostHybridRequest(t))
-		require.NoError(t, err)
-		for i := range task.SubReqs {
-			assert.Empty(t, subSearchPlan(t, task, i).GetScorers())
-		}
-	})
-}
-
-func TestHybridSubFunctionScoreRejected(t *testing.T) {
-	paramtable.Init()
-
-	cases := []struct {
-		name    string
-		mutate  func(*milvuspb.HybridSearchRequest)
-		message string
-	}{
-		{
-			name: "nil function",
-			mutate: func(r *milvuspb.HybridSearchRequest) {
-				r.Requests[1].FunctionScore = &schemapb.FunctionScore{Functions: []*schemapb.FunctionSchema{nil}}
-			},
-			message: "function[0] is nil",
-		},
-		{
-			name: "boost mixed with decay",
-			mutate: func(r *milvuspb.HybridSearchRequest) {
-				fs := boostFunctionScore()
-				fs.Functions = append(fs.Functions, rerankFunction("decay", map[string]string{"function": "gauss", "origin": "0", "scale": "10"}))
-				r.Requests[1].FunctionScore = fs
-			},
-			message: `only supports the boost reranker, got "decay"`,
-		},
-		{
-			name: "nested function chains",
-			mutate: func(r *milvuspb.HybridSearchRequest) {
-				// Legacy top-level ranker: top-level function_score with nested
-				// chains is already rejected before the sub-search loop.
-				r.FunctionScore = nil
-				r.Requests[1].FunctionScore = boostFunctionScore()
-				r.Requests[1].FunctionChains = []*schemapb.FunctionChain{l0FunctionChain(&schemapb.FunctionChainOp{Op: "map", Outputs: []string{"$score"}})}
-			},
-			message: "function_score cannot be used with function_chains",
-		},
-		{
-			name: "top-level function score also has boost",
-			mutate: func(r *milvuspb.HybridSearchRequest) {
-				r.FunctionScore.Functions = append(r.FunctionScore.Functions, boostFunctionScore().Functions...)
-				r.Requests[1].FunctionScore = boostFunctionScore()
-			},
-			message: "top-level function_score contains a boost function",
-		},
-	}
-	for _, name := range []string{"decay", "weighted", "rrf", "model", ""} {
-		cases = append(cases, struct {
-			name    string
-			mutate  func(*milvuspb.HybridSearchRequest)
-			message string
-		}{
-			name: "reranker " + name,
-			mutate: func(r *milvuspb.HybridSearchRequest) {
-				function := &schemapb.FunctionSchema{Type: schemapb.FunctionType_Rerank}
-				if name != "" {
-					function.Params = []*commonpb.KeyValuePair{{Key: "reranker", Value: name}}
-				}
-				r.Requests[1].FunctionScore = &schemapb.FunctionScore{Functions: []*schemapb.FunctionSchema{function}}
-			},
-			message: "only supports the boost reranker",
-		})
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			request := newSubBoostHybridRequest(t)
-			tc.mutate(request)
-			_, err := newSubBoostSearchTask(t, request)
-			require.Error(t, err)
-			assert.ErrorIs(t, err, merr.ErrParameterInvalid)
-			assert.ErrorContains(t, err, "sub-search[1]")
-			assert.ErrorContains(t, err, tc.message)
-		})
-	}
-}
-
-// TestHybridSubFunctionScoreEmptyIsNoop checks that an empty (non-nil)
-// function_score on a sub-request is treated like an omitted one.
-func TestHybridSubFunctionScoreEmptyIsNoop(t *testing.T) {
-	paramtable.Init()
-
-	request := newSubBoostHybridRequest(t)
-	request.Requests[1].FunctionScore = &schemapb.FunctionScore{}
-	task, err := newSubBoostSearchTask(t, request)
-	require.NoError(t, err)
-
-	functionScore, err := task.hybridSubFunctionScore(1, task.request.GetSubReqs()[1])
-	require.NoError(t, err)
-	assert.Nil(t, functionScore)
-	for i := range task.SubReqs {
-		assert.Empty(t, subSearchPlan(t, task, i).GetScorers())
-	}
-}
-
 func TestHybridSubFunctionScoreUnpaired(t *testing.T) {
 	paramtable.Init()
 	request := newSubBoostHybridRequest(t)
@@ -282,154 +151,12 @@ func TestHybridSubFunctionScoreUnpaired(t *testing.T) {
 	searchRequest.SubReqs[1] = proto.Clone(searchRequest.SubReqs[1]).(*milvuspb.SubSearchRequest)
 	task := &SearchTask{
 		ctx:               context.Background(),
-		collectionName:    subBoostTestCollection,
 		SearchRequest:     &internalpb.SearchRequest{Base: &commonpb.MsgBase{Timestamp: 1}, CollectionID: 1, PartitionIDs: []int64{1}, IsAdvanced: true, Nq: 1},
 		request:           searchRequest,
 		hybridSubSearches: subSearches,
-		schema:            mustNewSchemaInfo(subBoostTestSchema()),
-		tr:                timerecord.NewTimeRecorder("hybrid-sub-boost-test"),
 	}
-	err := task.initAdvancedSearchRequest(task.ctx)
+	err := task.PreExecute(task.ctx)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, merr.ErrServiceInternal)
 	assert.ErrorContains(t, err, "sub-search[1] is not paired")
-}
-
-// TestHybridSubBoostSurvivesFusion runs the proxy reduce and weighted fusion on
-// QueryNode-style sub-search results, as in the #52956 repro: row 0 is the
-// weakest match in both legs, and the QueryNode applies the 100x boost to it.
-// The boosted row must come first after fusion; without the boost it is last.
-func TestHybridSubBoostSurvivesFusion(t *testing.T) {
-	paramtable.Init()
-
-	leg := func(reqIndex int64, ids []int64, scores []float32) *internalpb.SubSearchResults {
-		return &internalpb.SubSearchResults{
-			ReqIndex: reqIndex, MetricType: metric.IP, NumQueries: 1, TopK: 5,
-			ResultData: &schemapb.SearchResultData{
-				NumQueries: 1, TopK: 5, Topks: []int64{int64(len(ids))},
-				Ids: testSearchResultIDs(ids...), Scores: scores,
-			},
-		}
-	}
-
-	cases := []struct {
-		name    string
-		boosted bool
-		legs    []*internalpb.SubSearchResults
-		want    []int64
-	}{
-		{
-			name:    "without boost",
-			boosted: false,
-			legs: []*internalpb.SubSearchResults{
-				leg(0, []int64{4, 3, 2, 1, 0}, []float32{0.144, 0.141, 0.137, 0.129, 0.109}),
-				leg(1, []int64{4, 3, 2, 1, 0}, []float32{0.102, 0.098, 0.091, 0.085, 0.062}),
-			},
-			want: []int64{4, 3, 2, 1, 0},
-		},
-		{
-			name:    "with boost on both legs",
-			boosted: true,
-			legs: []*internalpb.SubSearchResults{
-				leg(0, []int64{0, 4, 3, 2, 1}, []float32{10.9, 0.144, 0.141, 0.137, 0.129}),
-				leg(1, []int64{0, 4, 3, 2, 1}, []float32{6.2, 0.102, 0.098, 0.091, 0.085}),
-			},
-			want: []int64{0, 4, 3, 2, 1},
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			request := newSubBoostHybridRequest(t)
-			if tc.boosted {
-				for _, sub := range request.Requests {
-					sub.FunctionScore = boostFunctionScore()
-				}
-			}
-			task, err := newSubBoostSearchTask(t, request)
-			require.NoError(t, err)
-			reduced, err := testReduce(task.ctx, task, []*internalpb.SearchResults{{IsAdvanced: true, SubResults: tc.legs}})
-			require.NoError(t, err)
-
-			rerankOp, err := searchRerankSpec(task)
-			require.NoError(t, err)
-			fused, err := testRank(task.ctx, rerankOp, testSearchResults(reduced), reduced.Scores)
-			require.NoError(t, err)
-			result := fused[0].GetResults()
-			assert.Equal(t, tc.want, result.GetIds().GetIntId().GetData())
-		})
-	}
-}
-
-// TestHybridSubBoostUnderL2PinsCurrentBehavior pins how a sub-request boost on an
-// L2 sub-search behaves today. It is the same as the existing top-level boost on
-// L2: this test records the current behavior and does not endorse it.
-//
-// On the QueryNode, RescoresNode multiplies the raw L2 distance (smaller is
-// better) by the boost weight and re-sorts ascending, and segment_c negates
-// the distances only after the plan has run. A weight > 1 therefore pushes a
-// matching row farther away. The proxy does not count boost as a score
-// rewrite (subSearchScoresRewritten looks at function_chains only), so reduce
-// negates the scores back into distances.
-//
-// If boost score semantics under non-positively-related metrics are changed,
-// update this test along with the top-level boost path.
-func TestHybridSubBoostUnderL2PinsCurrentBehavior(t *testing.T) {
-	paramtable.Init()
-
-	request := newSubBoostHybridRequest(t)
-	for _, kv := range request.Requests[0].SearchParams {
-		if kv.Key == common.MetricTypeKey {
-			kv.Value = metric.L2
-		}
-	}
-	request.Requests[0].FunctionScore = boostFunctionScore()
-
-	task, err := newSubBoostSearchTask(t, request)
-	require.NoError(t, err, "sub-request boost is accepted on an L2 sub-search")
-	require.Len(t, subSearchPlan(t, task, 0).GetScorers(), 1)
-	assert.Empty(t, subSearchPlan(t, task, 1).GetScorers())
-	assert.Equal(t, []bool{false, false}, task.subSearchScoresRewritten(),
-		"boost does not mark a sub-search's scores as rewritten")
-
-	// Leg 0 (L2, boosted) as the QueryNode returns it. Raw distances are
-	// row0=0.2, row1=0.3, row2=0.4, row3=0.5, row4=0.6. Row 0 matches the boost
-	// filter, so its distance becomes 0.2*100=20 and it sorts last. Then all
-	// distances are negated.
-	l2Leg := &internalpb.SubSearchResults{
-		ReqIndex: 0, MetricType: metric.L2, NumQueries: 1, TopK: 5,
-		ResultData: &schemapb.SearchResultData{
-			NumQueries: 1, TopK: 5, Topks: []int64{5},
-			Ids:    testSearchResultIDs(1, 2, 3, 4, 0),
-			Scores: []float32{-0.3, -0.4, -0.5, -0.6, -20},
-		},
-	}
-	// Leg 1 (IP, no boost) ranks the rows in the same order, so the fused
-	// order does not depend on the fusion weights.
-	ipLeg := &internalpb.SubSearchResults{
-		ReqIndex: 1, MetricType: metric.IP, NumQueries: 1, TopK: 5,
-		ResultData: &schemapb.SearchResultData{
-			NumQueries: 1, TopK: 5, Topks: []int64{5},
-			Ids:    testSearchResultIDs(1, 2, 3, 4, 0),
-			Scores: []float32{0.9, 0.8, 0.7, 0.6, 0.1},
-		},
-	}
-	reduced, err := testReduce(task.ctx, task, []*internalpb.SearchResults{{IsAdvanced: true, SubResults: []*internalpb.SubSearchResults{l2Leg, ipLeg}}})
-	require.NoError(t, err)
-
-	legs := testSearchResults(reduced)
-	l2Result := legs[0].GetResults()
-	assert.Equal(t, []int64{1, 2, 3, 4, 0}, l2Result.GetIds().GetIntId().GetData())
-	assert.InDeltaSlice(t, []float32{0.3, 0.4, 0.5, 0.6, 20}, l2Result.GetScores(), 1e-6,
-		"reduce restores the boosted L2 scores to distances")
-	scoreInfos := reduced.Scores
-	assert.Equal(t, metric.L2, scoreInfos[0].MetricType)
-	assert.False(t, scoreInfos[0].ScoreRewritten)
-
-	rerankOp, err := searchRerankSpec(task)
-	require.NoError(t, err)
-	fused, err := testRank(task.ctx, rerankOp, testSearchResults(reduced), reduced.Scores)
-	require.NoError(t, err)
-	result := fused[0].GetResults()
-	assert.Equal(t, []int64{1, 2, 3, 4, 0}, result.GetIds().GetIntId().GetData(),
-		"the boosted row ends up last after fusion")
 }

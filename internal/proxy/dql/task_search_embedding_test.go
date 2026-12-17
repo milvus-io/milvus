@@ -18,19 +18,15 @@ package dql
 
 import (
 	"context"
-	"testing"
 
-	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
-	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/util/function/embedding"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 func (s *MaterializedViewTestSuite) TestHybridEmbeddingKeepsPartitionAndPlan() {
@@ -72,8 +68,8 @@ func (s *MaterializedViewTestSuite) TestHybridEmbeddingKeepsPartitionAndPlan() {
 	task := makeTask()
 	before := proto.CloneOf(task.request)
 	original := task.SearchRequest
-	s.Require().NoError(task.PreExecute(s.ctx))
-	s.Same(original, task.SearchRequest)
+	s.Require().NoError(compileSearch(s.ctx, s.T(), task))
+	s.NotSame(original, task.SearchRequest)
 	s.EqualValues(2, task.Nq)
 	s.EqualValues(9, task.SchemaVersion)
 	s.Equal([]int64{8}, task.PartitionIDs)
@@ -88,40 +84,8 @@ func (s *MaterializedViewTestSuite) TestHybridEmbeddingKeepsPartitionAndPlan() {
 
 	processErr = merr.ErrFunctionFailed
 	failed := makeTask()
-	s.ErrorIs(failed.PreExecute(s.ctx), merr.ErrFunctionFailed)
+	s.ErrorIs(compileSearch(s.ctx, s.T(), failed), merr.ErrFunctionFailed)
 	s.EqualValues(1, failed.Nq)
 	s.Equal(failed.request.SubReqs[0].PlaceholderGroup, failed.SubReqs[0].PlaceholderGroup)
 	s.Equal(2, process.Times())
-}
-
-func TestSearchEmbeddingPlanOnlyAndBinding(t *testing.T) {
-	paramtable.Init()
-	task := &SearchTask{
-		request:       &milvuspb.SearchRequest{DbName: "db"},
-		SearchRequest: &internalpb.SearchRequest{CollectionID: 7, SchemaVersion: 1, Nq: 1, FieldId: 102, PlaceholderGroup: []byte("original")},
-		schema: &schemaInfo{CollectionSchema: &schemapb.CollectionSchema{Version: 2, Fields: []*schemapb.FieldSchema{
-			{FieldID: 102, DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: "dim", Value: "1"}}},
-		}, Functions: []*schemapb.FunctionSchema{
-			{Type: schemapb.FunctionType_TextEmbedding, OutputFieldIds: []int64{102}},
-		}}},
-		planOnly: true,
-	}
-	embedded := createFloat32PlaceholderGroup([][]float32{{1}, {2}, {3}})
-	create := mockTest(t, embedding.NewFunctionExecutor, &embedding.FunctionExecutor{}, nil)
-	mockTestTo(t, (*embedding.FunctionExecutor).ProcessSearch, func(_ *embedding.FunctionExecutor, _ context.Context, work *internalpb.SearchRequest) error {
-		work.PlaceholderGroup = embedded
-		work.Nq = 3
-		return nil
-	})
-	ids := []int64{102}
-	require.NoError(t, task.embedSearch(t.Context(), ids))
-	require.Zero(t, create.Times())
-	task.planOnly = false
-	require.ErrorIs(t, task.embedSearch(t.Context(), ids), merr.ErrServiceInternal)
-	require.Equal(t, []byte("original"), task.PlaceholderGroup)
-	require.EqualValues(t, 1, task.Nq)
-	task.SchemaVersion = 2
-	require.NoError(t, task.embedSearch(t.Context(), ids))
-	require.Equal(t, embedded, task.PlaceholderGroup)
-	require.EqualValues(t, 3, task.Nq)
 }

@@ -36,9 +36,8 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/types"
+	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/common"
-	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
@@ -51,9 +50,11 @@ import (
 // and nothing else. The other dependencies are what Execute would use, so
 // they stay nil and an explain that reached them would panic the test.
 type explainTestNode struct {
-	cache metacache.Cache
+	cache  metacache.Cache
+	client queryclient.Client
 }
 
+func (n *explainTestNode) ViewQueryClient() queryclient.Client  { return n.client }
 func (n *explainTestNode) GetMetaCache() metacache.Cache        { return n.cache }
 func (n *explainTestNode) MixCoord() types.MixCoordClient       { return nil }
 func (n *explainTestNode) ChMgr() channelmgr.ChannelsMgr        { return nil }
@@ -68,6 +69,7 @@ var _ taskmodel.TaskNode = (*explainTestNode)(nil)
 func TestExplainSearch(t *testing.T) {
 	ctx := context.TODO()
 	node := &explainTestNode{cache: newTestCache()}
+	node.client = dqlReadHost{cache: node.cache, partitions: true}.client(t)
 	collName := "explain_search" + funcutil.GenRandomStr()
 	schema := mustNewSchemaInfo(constructCollectionSchema(testInt64Field, testFloatVecField, testVecDim, collName))
 	// A second collection whose vector field is filled by a text embedding
@@ -105,8 +107,7 @@ func TestExplainSearch(t *testing.T) {
 	textField := typeutil.GetFieldByName(textSchema, "text")
 	textField.TypeParams = append(textField.TypeParams, &commonpb.KeyValuePair{Key: common.EnableAnalyzerKey, Value: "true"})
 	infos := map[string]*collectionInfo{
-		// A TTL makes PreExecute derive the expiry window from the task
-		// timestamp, which ExplainSearch sets because no scheduler does.
+		// The plan-only compiler derives this TTL window from the local clock.
 		collName:     {CollID: 1000, Schema: schema, CollectionTTL: uint64(15 * time.Second)},
 		funcCollName: {CollID: 1001, Schema: funcSchema},
 		textCollName: {CollID: 1002, Schema: mustNewSchemaInfo(textSchema)},
@@ -144,7 +145,16 @@ func TestExplainSearch(t *testing.T) {
 		}
 	}
 
-	t.Run("describes the plan PreExecute built", func(t *testing.T) {
+	t.Run("invalid search options are rejected before client lookup", func(t *testing.T) {
+		req := newRequest()
+		req.SearchParams = getInvalidSearchParams(IgnoreGrowingKey)
+		_, err := ExplainSearch(ctx, &explainTestNode{}, req)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		_, err = ExplainSearch(ctx, &explainTestNode{}, newRequest())
+		require.ErrorIs(t, err, merr.ErrServiceInternal)
+	})
+
+	t.Run("describes the compiled search plan", func(t *testing.T) {
 		out, err := ExplainSearch(ctx, node, newRequest())
 		require.NoError(t, err)
 		assert.Equal(t, planparserv2.ExplainVersion, out.Version)
@@ -212,7 +222,7 @@ func TestExplainSearch(t *testing.T) {
 		req := newRequest()
 		req.CollectionName = textCollName
 		req.Highlighter = &commonpb.Highlighter{Type: commonpb.HighlightType_Lexical, Params: []*commonpb.KeyValuePair{
-			{Key: HighlightQueryKey, Value: `[{"text": "a", "type": "TextMatch", "field": "text"}]`},
+			{Key: queryclient.HighlightQueryKey, Value: `[{"text": "a", "type": "TextMatch", "field": "text"}]`},
 		}}
 		out, err := ExplainSearch(ctx, node, req)
 		require.NoError(t, err)
@@ -270,27 +280,8 @@ func TestExplainSearch(t *testing.T) {
 		// so the assertion above holds because explain skips the call.
 		task := NewSearchTask(ctx, node, nil, newTextRequest(), false, false, nil)
 		task.SetTs(tsoutil.ComposeTS(time.Now().UnixMilli(), 0))
-		assert.Error(t, task.PreExecute(ctx))
+		require.NoError(t, task.PreExecute(ctx))
+		assert.Error(t, task.Execute(ctx))
 		assert.Equal(t, int32(1), calls.Load())
 	})
-}
-
-func TestExplainPreparedPlanFieldOrder(t *testing.T) {
-	plan := &planpb.PlanNode{
-		Node:           &planpb.PlanNode_VectorAnns{VectorAnns: &planpb.VectorANNS{}},
-		OutputFieldIds: []int64{102, 101},
-		DynamicFields:  []string{"year", "author"},
-	}
-	raw, err := proto.Marshal(plan)
-	require.NoError(t, err)
-	task := &SearchTask{SearchRequest: &internalpb.SearchRequest{SerializedExprPlan: raw}, schema: &schemaInfo{}}
-	out, err := task.explainPreparedPlan()
-	require.NoError(t, err)
-	assert.Equal(t, []planparserv2.FieldRef{{ID: 101}, {ID: 102}}, out.OutputFields)
-	assert.Equal(t, []string{"author", "year"}, out.DynamicFields)
-
-	task.needRequery = true
-	out, err = task.explainPreparedPlan()
-	require.NoError(t, err)
-	assert.Equal(t, []planparserv2.FieldRef{{ID: 102}, {ID: 101}}, out.OutputFields)
 }

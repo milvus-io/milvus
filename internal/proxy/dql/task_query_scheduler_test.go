@@ -70,11 +70,10 @@ func TestDQLSchedulerTimestampAllocation(t *testing.T) {
 		params    []*commonpb.KeyValuePair
 		guarantee uint64
 		ttl       uint64
-		wantTSO   bool
 	}{
 		{name: "strong"},
-		{name: "strong with TTL", ttl: 1, wantTSO: true},
-		{name: "first iterator page", params: iterator, wantTSO: true},
+		{name: "strong with TTL", ttl: 1},
+		{name: "first iterator page", params: iterator},
 		{name: "iterator continuation", params: iterator, guarantee: 123},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -99,17 +98,11 @@ func TestDQLSchedulerTimestampAllocation(t *testing.T) {
 					allocTS := mockTest(t, (*mockTsoAllocator).AllocOne, clusterTS, nil)
 					allocID := mockTest(t, (*metacache.MetaCache).AllocID, localID, nil)
 					require.NoError(t, sched.DqQueue.BaseTaskQueue.Enqueue(task))
-					if tc.wantTSO {
-						require.Equal(t, 1, allocTS.Times())
-						require.Zero(t, allocID.Times())
-						require.Equal(t, clusterTS, task.BeginTs())
-						require.EqualValues(t, clusterTS, task.ID())
-					} else {
-						require.Zero(t, allocTS.Times())
-						require.Equal(t, 1, allocID.Times())
-						require.NotZero(t, task.BeginTs())
-						require.Equal(t, localID, task.ID())
-					}
+
+					require.Zero(t, allocTS.Times())
+					require.Equal(t, 1, allocID.Times())
+					require.NotZero(t, task.BeginTs())
+					require.Equal(t, localID, task.ID())
 				})
 			}
 		})
@@ -159,7 +152,6 @@ func TestStandaloneQueryAdmission(t *testing.T) {
 	require.Equal(t, "UTC", task.input.Timezone)
 	require.Equal(t, []string{"year", "month"}, task.input.Wire.TimeFields)
 	require.Equal(t, []queryclient.OrderByField{{Name: "id", Descending: true}}, task.input.OrderBy)
-	require.Nil(t, task.schema)
-	require.Nil(t, task.plan)
+	require.NotNil(t, task.input)
 	require.Nil(t, task.SerializedExprPlan)
 }

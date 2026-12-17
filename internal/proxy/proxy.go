@@ -132,8 +132,7 @@ type Proxy struct {
 // Compile-time assertions that *Proxy satisfies the task-model contracts the
 // extracted task packages consume through the composition root.
 var (
-	_ taskmodel.TaskNode    = (*Proxy)(nil)
-	_ taskmodel.QueryRunner = (*Proxy)(nil)
+	_ taskmodel.TaskNode = (*Proxy)(nil)
 )
 
 // NewProxy returns a Proxy struct.

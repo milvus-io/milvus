@@ -18,27 +18,17 @@ package dql
 
 import (
 	"context"
-	"slices"
-	"time"
-
-	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
-	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-// ExplainSearch describes the plan a search request would send to the query
-// nodes without executing it. It runs only the search task's PreExecute,
-// minus the query-text embedding through the collection's model provider
-// and that step's checks (empty query text, batch limit, provider
-// configuration), so nothing reaches the scheduler or a query node, and a
-// request PreExecute rejects fails with the error Search would return.
+// ExplainSearch validates the external envelope before the client compiles
+// its plan. It never enters the task scheduler.
 func ExplainSearch(ctx context.Context, node taskmodel.TaskNode, request *milvuspb.SearchRequest) (*planparserv2.PlanExplanation, error) {
 	// one plan per sub-request
 	if len(request.GetSubReqs()) > 0 {
@@ -56,29 +46,12 @@ func ExplainSearch(ctx context.Context, node taskmodel.TaskNode, request *milvus
 		return nil, merr.WrapErrParameterInvalidMsg("explain does not support semantic highlighting")
 	}
 	task := NewSearchTask(ctx, node, nil, request, false, false, nil)
-	task.planOnly = true
-	// The scheduler stamps a non-strong read with the local clock instead of
-	// a TSO; PreExecute derives the collection TTL window from that stamp, so
-	// a task that is never enqueued needs the same one.
-	task.SetTs(tsoutil.ComposeTS(time.Now().UnixMilli(), 0))
-	if err := task.PreExecute(ctx); err != nil {
+	input, err := task.unpackSearch(ctx)
+	if err != nil {
 		return nil, err
 	}
-	return task.explainPreparedPlan()
-}
-
-func (t *SearchTask) explainPreparedPlan() (*planparserv2.PlanExplanation, error) {
-	plan := &planpb.PlanNode{}
-	if err := proto.Unmarshal(t.SerializedExprPlan, plan); err != nil {
-		return nil, merr.WrapErrServiceInternalErr(err, "decode the plan PreExecute serialized")
+	if task.viewQueryClient == nil {
+		return nil, merr.WrapErrServiceInternalMsg("view query client is not initialized")
 	}
-	// The ordinary projection is collected from sets. Sort the decoded copy
-	// for display. A requery plan carries the reranker's input order.
-	if !t.needRequery {
-		slices.Sort(plan.OutputFieldIds)
-		slices.Sort(plan.DynamicFields)
-	}
-	// nil options: the caller supplied the template values, so nothing needs
-	// redacting, and candidate indexes would need the index descriptions.
-	return planparserv2.ExplainPlan(plan, t.schema.SchemaHelper, nil)
+	return task.viewQueryClient.ExplainSearch(ctx, input)
 }

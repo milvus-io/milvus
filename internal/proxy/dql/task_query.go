@@ -2,7 +2,6 @@ package dql
 
 import (
 	"context"
-	"strconv"
 	"time"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -13,7 +12,6 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/accesslog"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
-	"github.com/milvus-io/milvus/internal/util/function/chain"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/util/segcore"
@@ -26,18 +24,11 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
-	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-const (
-	WithCache    = true
-	WithoutCache = false
-)
-
-const (
-	RetrieveTaskName = "RetrieveTask"
-)
+const RetrieveTaskName = "RetrieveTask"
 
 type QueryTask struct {
 	input *queryclient.QueryRequest
@@ -49,85 +40,39 @@ type QueryTask struct {
 	ctx     context.Context
 	result  *milvuspb.QueryResults
 	request *milvuspb.QueryRequest
-	// ids, when set with a plan, are exactly the pks the plan selects (the
-	// search requery sets both); without a plan, PreExecute turns them into
-	// the request's expression.
-	ids            *schemapb.IDs
-	collectionName string
-	// executeStart times the request through cross-shard reduction.
-	executeStart      time.Time
-	queryParams       *queryParams
-	schema            *schemaInfo
-	boundReadSchema   *schemaInfo
-	boundCollectionID int64
 
-	translatedOutputFields []string
-	userOutputFields       []string
-	userDynamicFields      []string
-	userAggregates         []agg.AggregateBase
-	postProcessPlan        *chain.QueryPostProcessPlan
-
-	resultBuf *typeutil.ConcurrentSet[*internalpb.RetrieveResults]
-
-	plan             *planpb.PlanNode
-	partitionKeyMode bool
-	viewQueryClient  queryclient.Client
-	queryViewPlans   []queryclient.ShardPlan
-	scanMeta         frame.QueryMeta
-	node             taskmodel.TaskNode
-
-	reQuery bool
-	// The Search requery and search-by-PK lookup must not count as public queries.
-	internalTask bool
+	executeStart    time.Time
+	queryParams     *queryParams
+	viewQueryClient queryclient.ViewQueryClient
 	// Collect features during unpacking and schema binding for each admitted attempt.
 	features             featureusage.FeatureSet
 	collectFeatures      bool
 	allQueryCnt          int64
 	totalRelatedDataSize int64
-	mustUsePartitionKey  bool
-	resolvedTimezoneStr  string
 	storageCost          segcore.StorageCost
 	readUsage            *internalpb.QueryReadUsage
 	usageBytes           querymeter.ReadBytes
-	aggregationFieldMap  *agg.AggregationFieldMap
 }
 
-// NewQueryTask holds the external request until admission. Search also
-// uses the optional plan and schema pin for its internal lookups.
-func NewQueryTask(ctx context.Context, node taskmodel.TaskNode, request *milvuspb.QueryRequest, plan *planpb.PlanNode, retrieveReq *internalpb.RetrieveRequest, cache metacache.Cache, mustUsePartitionKey bool) *QueryTask {
+// NewQueryTask holds one external query through all of its queue admissions.
+func NewQueryTask(ctx context.Context, node taskmodel.TaskNode, request *milvuspb.QueryRequest, _ *planpb.PlanNode, retrieveReq *internalpb.RetrieveRequest, cache metacache.Cache, _ bool) *QueryTask {
 	return &QueryTask{
-		viewQueryClient: viewQueryClientFromNode(node),
+		viewQueryClient: StandaloneQueryClient(node),
 		baseTask: baseTask{
 			MetaCache: cache,
 		},
-		ctx:                 ctx,
-		Condition:           NewTaskCondition(ctx),
-		node:                node,
-		request:             request,
-		plan:                plan,
-		RetrieveRequest:     retrieveReq,
-		mustUsePartitionKey: mustUsePartitionKey,
+		ctx:       ctx,
+		Condition: NewTaskCondition(ctx),
+
+		request: request,
+
+		RetrieveRequest: retrieveReq,
 	}
 }
 
 // Result returns the query result after execution.
 func (t *QueryTask) Result() *milvuspb.QueryResults {
 	return t.result
-}
-
-// MarkInternal flags a query the Proxy synthesizes to serve another request
-// (a search requery, the PK-search conversion). Its
-// request options and expressions are not the user's, so the query-side
-// feature counters must not see them.
-func (t *QueryTask) MarkInternal() {
-	t.internalTask = true
-}
-
-// BindReadSchema fixes an internal read to its parent operation's schema. A
-// QueryView with that exact schema must be ready; public metadata refreshes must
-// not silently switch a search requery to another version.
-func (t *QueryTask) BindReadSchema(collectionID int64, schema *metacache.SchemaInfo) {
-	t.boundCollectionID, t.boundReadSchema = collectionID, schema
 }
 
 // Request returns the original query request.
@@ -143,16 +88,6 @@ func (t *QueryTask) StorageCost() segcore.StorageCost {
 // UsageBytes returns the queried and returned bytes for the completed Query.
 func (t *QueryTask) UsageBytes() querymeter.ReadBytes {
 	return t.usageBytes
-}
-
-// ReadUsage returns the successful Query's planned reads for its parent RPC.
-func (t *QueryTask) ReadUsage() *internalpb.QueryReadUsage {
-	return t.readUsage
-}
-
-// ReQuery reports whether this task was built as a requery of an earlier search.
-func (t *QueryTask) ReQuery() bool {
-	return t.reQuery
 }
 
 // AllQueryCnt returns the total number of queries counted across shards.
@@ -190,30 +125,7 @@ type queryParams struct {
 	calcDistance        *queryclient.CalcDistanceRequest
 }
 
-func (t *QueryTask) CanSkipAllocTimestamp() bool {
-	if t.reQuery || t.standalone() {
-		return true
-	}
-	guarantee := t.request.GetGuaranteeTimestamp()
-	if isQueryIteratorRequest(t.request) {
-		// Only the first iterator page uses BeginTs as its fixed BarrierMVCC.
-		return guarantee != 0
-	}
-	if guarantee != 0 && !t.request.GetUseDefaultConsistency() {
-		return true
-	}
-	return canSkipTimestampForTTL(t.ctx, t.GetMetaCache(), t.request)
-}
-
-func isQueryIteratorRequest(req *milvuspb.QueryRequest) bool {
-	value, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(IteratorField, req.GetQueryParams())
-	if !ok {
-		return false
-	}
-	// parseQueryParams validates malformed values during PreExecute.
-	iterator, _ := strconv.ParseBool(value)
-	return iterator
-}
+func (*QueryTask) CanSkipAllocTimestamp() bool { return true }
 
 // featureSink is where this task's feature hooks mark, or nil when the task
 // does not count.
@@ -222,14 +134,6 @@ func (t *QueryTask) featureSink() *featureusage.FeatureSet {
 		return nil
 	}
 	return &t.features
-}
-
-// IsInternalTask identifies synthesized reads, including search-by-primary-key
-// lookups that are scheduler tasks but not requery subtasks.
-func (t *QueryTask) IsInternalTask() bool { return t.internalTask || t.reQuery }
-
-func (t *QueryTask) IsSubTask() bool {
-	return t.reQuery
 }
 
 func (t *QueryTask) TraceCtx() context.Context {
@@ -261,9 +165,6 @@ func (t *QueryTask) EndTs() Timestamp {
 }
 
 func (t *QueryTask) SetTs(ts Timestamp) {
-	if t.reQuery && t.Base.Timestamp != 0 {
-		return
-	}
 	t.Base.Timestamp = ts
 }
 
@@ -284,15 +185,10 @@ func viewQueryClientFromNode(node taskmodel.TaskNode) queryclient.Client {
 }
 
 // StandaloneQueryClient resolves the read client supplied by the composition
-// root. Search can still use a legacy-only client during its migration.
+// root.
 func StandaloneQueryClient(node taskmodel.TaskNode) queryclient.ViewQueryClient {
 	client, _ := viewQueryClientFromNode(node).(queryclient.ViewQueryClient)
 	return client
-}
-
-func (t *QueryTask) standalone() bool {
-	_, ok := t.viewQueryClient.(queryclient.ViewQueryClient)
-	return ok && !t.IsInternalTask()
 }
 
 // A queued attempt owns a fresh condition and a fresh task ID. The request
@@ -307,12 +203,8 @@ func (a *queryAttempt) PreExecute(context.Context) error  { return nil }
 func (a *queryAttempt) Execute(ctx context.Context) error { return a.run(ctx) }
 func (a *queryAttempt) PostExecute(context.Context) error { return nil }
 
-// Run keeps admission on the public request goroutine. Search still schedules
-// its internal lookups directly until its own compiler takes over.
+// Run keeps readiness and retry backoff on the public request goroutine.
 func (t *QueryTask) Run(ctx context.Context, enqueue func(taskmodel.Task) error) error {
-	if !t.standalone() {
-		return enqueue(t)
-	}
 	if err := t.PreExecute(ctx); err != nil {
 		return err
 	}
@@ -342,9 +234,6 @@ func (t *QueryTask) Run(ctx context.Context, enqueue func(taskmodel.Task) error)
 }
 
 func (t *QueryTask) PreExecute(ctx context.Context) (err error) {
-	if !t.standalone() {
-		return t.preExecuteLegacy(ctx)
-	}
 	req := t.request
 	if err := t.OnEnqueue(); err != nil {
 		return err
@@ -390,7 +279,7 @@ func (t *QueryTask) PreExecute(ctx context.Context) (err error) {
 	input.DBName, input.CollectionName = req.GetDbName(), req.GetCollectionName()
 	input.CollectionID, input.PartitionNames = params.collectionID, req.GetPartitionNames()
 	input.Filter = queryclient.Filter{Expr: req.GetExpr(), TemplateValues: req.GetExprTemplateValues()}
-	input.IDs, input.Limit, input.Offset, input.IgnoreGrowing = t.ids, params.limit, params.offset, ignore
+	input.Limit, input.Offset, input.IgnoreGrowing = params.limit, params.offset, ignore
 	input.Time.ConsistencySpec = queryclient.ConsistencySpec{
 		Level: req.GetConsistencyLevel(), UseDefaultConsistency: req.GetUseDefaultConsistency(), GuaranteeTimestamp: req.GetGuaranteeTimestamp(),
 	}
@@ -446,13 +335,13 @@ func (t *QueryTask) observeQuery(ctx context.Context) {
 }
 
 func (t *QueryTask) Execute(ctx context.Context) error {
-	if !t.standalone() {
-		return t.executeLegacy(ctx)
+	if t.viewQueryClient == nil {
+		return merr.WrapErrServiceInternalMsg("view query client is not initialized")
 	}
 	if t.input.RetryHooks.WrapAttempt == nil && t.collectFeatures {
 		defer t.features.HitAll()
 	}
-	response, err := t.viewQueryClient.(queryclient.ViewQueryClient).Query(ctx, t.input)
+	response, err := t.viewQueryClient.Query(ctx, t.input)
 	if err != nil {
 		return err
 	}
@@ -465,9 +354,6 @@ func (t *QueryTask) Execute(ctx context.Context) error {
 }
 
 func (t *QueryTask) PostExecute(ctx context.Context) error {
-	if !t.standalone() {
-		return t.postExecuteLegacy(ctx)
-	}
 	if !t.executeStart.IsZero() {
 		metrics.ProxyQueryExecuteLatency.WithLabelValues(paramtable.GetStringNodeID(), t.getQueryLabel(), "query").
 			Observe(float64(time.Since(t.executeStart).Microseconds()) / 1000)
