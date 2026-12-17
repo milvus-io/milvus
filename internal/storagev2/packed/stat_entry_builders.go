@@ -78,6 +78,7 @@ func JSONKeyStatEntries(jsonStats map[int64]*datapb.JsonKeyStats) []StatEntry {
 		})
 		if s := js.GetSizes(); s != nil {
 			m := entries[len(entries)-1].Metadata
+			m["sizes_version"] = fmt.Sprint(int32(s.GetVersion()))
 			m["metadata_bytes"] = fmt.Sprint(s.GetMetadataBytes())
 			m["shredding_bytes"] = fmt.Sprint(s.GetShreddingBytes())
 			m["shared_index_bytes"] = fmt.Sprint(s.GetSharedIndexBytes())
@@ -91,7 +92,7 @@ func JSONStatsSizes(files map[string]int64) *indexpb.JsonStatsSizes {
 	if files["meta.json"] <= 0 {
 		return nil
 	}
-	sizes := &indexpb.JsonStatsSizes{}
+	sizes := &indexpb.JsonStatsSizes{Version: indexpb.JsonStatsSizes_V1}
 	var total int64
 	for name, n := range files {
 		if n < 0 || n > math.MaxInt64-total {

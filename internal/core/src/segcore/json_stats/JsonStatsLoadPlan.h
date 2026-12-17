@@ -34,8 +34,8 @@ struct JsonStatsLoadPlan {
         const auto& sizes = info.sizes();
         const auto meta = sizes.metadata_bytes();
         const auto columns = sizes.shredding_bytes();
-        if (meta <= 0 || meta > total || columns < 0 ||
-            columns > total - meta ||
+        if (sizes.version() != proto::index::JsonStatsSizes::V1 || meta <= 0 ||
+            meta > total || columns < 0 || columns > total - meta ||
             sizes.shared_index_bytes() != total - meta - columns) {
             // Legacy BSON readers used the entire artifact as their size hint.
             return {0, 0, total};

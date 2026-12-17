@@ -516,7 +516,7 @@ func TestConvertToSegcoreSegmentLoadInfo_LegacyStatsRoot(t *testing.T) {
 							106: {FieldID: 106, BuildID: 10, Version: 1, Files: inputText},
 						},
 						JsonKeyStatsLogs: map[int64]*datapb.JsonKeyStats{
-							107: {FieldID: 107, BuildID: 11, Version: 1, JsonKeyStatsDataFormat: 3, Files: inputJSON, LogSize: 10, Sizes: &indexpb.JsonStatsSizes{MetadataBytes: 2, ShreddingBytes: 3, SharedIndexBytes: 5}},
+							107: {FieldID: 107, BuildID: 11, Version: 1, JsonKeyStatsDataFormat: 3, Files: inputJSON, LogSize: 10, Sizes: &indexpb.JsonStatsSizes{Version: indexpb.JsonStatsSizes_V1, MetadataBytes: 2, ShreddingBytes: 3, SharedIndexBytes: 5}},
 						},
 					}
 					original := proto.Clone(src)

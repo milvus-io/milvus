@@ -339,6 +339,7 @@ func TestStatsResolverManifest(t *testing.T) {
 				"version":        "7",
 				"build_id":       "7000",
 				"log_size":       "1024",
+				"sizes_version":  "1",
 				"metadata_bytes": "10", "shredding_bytes": "14", "shared_index_bytes": "1000",
 				"memory_size":                "2048",
 				"json_key_stats_data_format": "3",

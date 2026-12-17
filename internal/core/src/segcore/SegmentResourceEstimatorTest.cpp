@@ -647,6 +647,10 @@ TEST_F(SegmentResourceEstimatorTest, JsonComponentSizesRequireConsistentTotal) {
     sizes->set_metadata_bytes(10);
     sizes->set_shredding_bytes(60);
     sizes->set_shared_index_bytes(30);
+    EXPECT_EQ(JsonStatsLoadPlan::Prepare(info).shared_index_bytes, 100);
+    sizes->set_version(static_cast<proto::index::JsonStatsSizes::Version>(2));
+    EXPECT_EQ(JsonStatsLoadPlan::Prepare(info).shared_index_bytes, 100);
+    sizes->set_version(proto::index::JsonStatsSizes::V1);
     const auto plan = JsonStatsLoadPlan::Prepare(info);
     EXPECT_EQ(plan.shared_index_bytes, 30);
     EXPECT_EQ(plan.metadata_bytes, 10);
@@ -664,6 +668,7 @@ TEST_F(SegmentResourceEstimatorTest, JsonStatsMetadataStaysInMemoryWithMmap) {
     entry->add_files("meta.json");
     entry->add_files("shredding_data/0/0");
     entry->add_files("shared_key_index/0");
+    entry->mutable_sizes()->set_version(proto::index::JsonStatsSizes::V1);
     entry->mutable_sizes()->set_metadata_bytes(10);
     entry->mutable_sizes()->set_shredding_bytes(60);
     entry->mutable_sizes()->set_shared_index_bytes(30);

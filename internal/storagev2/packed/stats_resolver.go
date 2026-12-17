@@ -500,11 +500,14 @@ var manifestStats = stage.New("storage", "manifest", "extract_stats_total")
 
 // Legacy or incomplete entries retain the aggregate estimate.
 func jsonStatsSizesFromMetadata(m map[string]string, total int64) *indexpb.JsonStatsSizes {
+	if m["sizes_version"] != "1" {
+		return nil
+	}
 	meta, e1 := strconv.ParseInt(m["metadata_bytes"], 10, 64)
 	cols, e2 := strconv.ParseInt(m["shredding_bytes"], 10, 64)
 	bson, e3 := strconv.ParseInt(m["shared_index_bytes"], 10, 64)
 	if e1 != nil || e2 != nil || e3 != nil || meta <= 0 || meta > total || cols < 0 || cols > total-meta || bson != total-meta-cols {
 		return nil
 	}
-	return &indexpb.JsonStatsSizes{MetadataBytes: meta, ShreddingBytes: cols, SharedIndexBytes: bson}
+	return &indexpb.JsonStatsSizes{Version: indexpb.JsonStatsSizes_V1, MetadataBytes: meta, ShreddingBytes: cols, SharedIndexBytes: bson}
 }

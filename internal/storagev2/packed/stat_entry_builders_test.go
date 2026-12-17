@@ -135,6 +135,12 @@ func TestJSONStatsComponentSizes(t *testing.T) {
 func TestJSONStatsSizeMetadata(t *testing.T) {
 	sizes := JSONStatsSizes(map[string]int64{"meta.json": 2, "shared_key_index/0": 8})
 	e := JSONKeyStatEntries(map[int64]*datapb.JsonKeyStats{1: {LogSize: 10, Sizes: sizes}})[0]
+	assert.Equal(t, "1", e.Metadata["sizes_version"])
+	for _, v := range []string{"", "0", "2", "invalid"} {
+		e.Metadata["sizes_version"] = v
+		assert.Nil(t, jsonStatsSizesFromMetadata(e.Metadata, 10))
+	}
+	e.Metadata["sizes_version"] = "1"
 	assert.EqualValues(t, 8, jsonStatsSizesFromMetadata(e.Metadata, 10).GetSharedIndexBytes())
 	assert.Nil(t, jsonStatsSizesFromMetadata(e.Metadata, 11))
 	delete(e.Metadata, "shredding_bytes")
