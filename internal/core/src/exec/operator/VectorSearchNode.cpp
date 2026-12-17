@@ -213,60 +213,25 @@ PhyVectorSearchNode::GetOutput() {
 
         // When Global Refine is active on a refine-capable index, compute the
         // target post-filter coarse candidate count R (y * topk) BEFORE
-        // Iterative multiplies the exploration beam width (ef / search_list)
-        // by x, so the two factors stack multiplicatively (beam = x * max(ef0, R))
-        // while preserving Cardinal's rank-R distance pruning threshold.
-        int64_t effective_topk = search_info_.topk_;
+        // Knowhere scales the index-specific exploration beam width by x, so
+        // the two factors stack multiplicatively (beam = x * max(beam0, R))
+        // while preserving rank-R distance pruning.
+        const int64_t orig_topk = search_info_.topk_;
+        int64_t effective_topk = orig_topk;
         if (search_info_.global_refine_enable_ &&
             query_context_->deferred_vector_refine_enabled) {
             effective_topk = std::max<int64_t>(
-                search_info_.topk_,
-                static_cast<int64_t>(std::ceil(search_info_.search_topk_ratio_ *
-                                               search_info_.topk_)));
+                orig_topk,
+                static_cast<int64_t>(
+                    std::ceil(search_info_.search_topk_ratio_ * orig_topk)));
             search_info_.topk_ = effective_topk;
         }
 
         if (scale_by_mult) {
-            constexpr int64_t kMaxWidth = 65536;
-            auto scale = [&](int64_t base) -> int64_t {
-                const int64_t effective_base =
-                    std::max<int64_t>(base, effective_topk);
-                const double v =
-                    std::ceil(static_cast<double>(effective_base) * mult);
-                return (!std::isfinite(v) ||
-                        v >= static_cast<double>(kMaxWidth))
-                           ? std::max<int64_t>(effective_base, kMaxWidth)
-                           : std::max<int64_t>(effective_base,
-                                               static_cast<int64_t>(v));
-            };
-            bool scaled_any = false;
-            for (const char* key : {"ef", "search_list", "search_list_size"}) {
-                if (sp.contains(key)) {
-                    scaled_any = true;
-                    if (sp[key].is_number_integer() &&
-                        sp[key].get<int64_t>() > 0) {
-                        sp[key] = scale(sp[key].get<int64_t>());
-                    }
-                }
-            }
-            if (!scaled_any) {
-                const auto base = std::max<int64_t>(effective_topk, 16);
-                const auto& idx_type =
-                    query_context_->deferred_vector_index_type;
-                if (idx_type == knowhere::IndexEnum::INDEX_HNSW) {
-                    sp["ef"] = scale(base);
-                } else if (idx_type == knowhere::IndexEnum::INDEX_DISKANN) {
-                    sp["search_list"] = scale(base);
-                }
-            }
-        } else if (effective_topk > 0) {
-            for (const char* key : {"ef", "search_list", "search_list_size"}) {
-                if (sp.contains(key) && sp[key].is_number_integer() &&
-                    sp[key].get<int64_t>() > 0 &&
-                    sp[key].get<int64_t>() < effective_topk) {
-                    sp[key] = effective_topk;
-                }
-            }
+            sp[knowhere::indexparam::SEARCH_WIDTH_MULTIPLIER] =
+                std::min<double>(mult, 65536.0);
+        } else if (effective_topk > orig_topk && !for_tuning) {
+            sp[knowhere::indexparam::SEARCH_WIDTH_MULTIPLIER] = 1.0;
         }
         search_view.set_candidate_evaluator(
             &predicate->view(), knowhere::FilterStrategy::Iterative);

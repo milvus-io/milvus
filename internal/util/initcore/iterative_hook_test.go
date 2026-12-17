@@ -29,15 +29,15 @@ import (
 )
 
 type stubIterativeHook struct {
-	fn func(ratio float64) (bool, float64)
+	fn func(in extension.SegmentIterativeInput) (bool, float64)
 }
 
 func (s stubIterativeHook) ShouldUseAutoIterative(extension.FilterStrategyInput) (bool, int32) {
 	return false, 0
 }
 
-func (s stubIterativeHook) DecideSegmentIterative(ratio float64) (bool, float64) {
-	return s.fn(ratio)
+func (s stubIterativeHook) DecideSegmentIterative(in extension.SegmentIterativeInput) (bool, float64) {
+	return s.fn(in)
 }
 
 func TestMilvusDecideSegmentIterativeSafety(t *testing.T) {
@@ -48,22 +48,30 @@ func TestMilvusDecideSegmentIterativeSafety(t *testing.T) {
 		_ = pt.Save(pt.AutoIndexConfig.Enable.Key, oldEnable)
 		optimizers.SetActiveIterativeFilterHookForTest(nil)
 	})
-	require.NoError(t, pt.Save(pt.AutoIndexConfig.Enable.Key, "true"))
+	require.NoError(t, pt.Save(pt.AutoIndexConfig.Enable.Key, "false"))
+
+	var got extension.SegmentIterativeInput
+	optimizers.SetActiveIterativeFilterHookForTest(stubIterativeHook{
+		fn: func(in extension.SegmentIterativeInput) (bool, float64) {
+			got = in
+			return true, 1.0 / (1.0 - in.SampledFilterRatio)
+		},
+	})
+	assert.InDelta(t, 2.0, float64(milvusDecideSegmentIterative(0.5, 2000000, 100, true)), 1e-9)
+	assert.InDelta(t, 0.5, got.SampledFilterRatio, 1e-9)
+	assert.Equal(t, int64(2000000), got.SegmentRows)
+	assert.Equal(t, int64(100), got.TopK)
+	assert.True(t, got.IsDiskIndex)
 
 	optimizers.SetActiveIterativeFilterHookForTest(stubIterativeHook{
-		fn: func(ratio float64) (bool, float64) { return true, 1.0 / (1.0 - ratio) },
+		fn: func(extension.SegmentIterativeInput) (bool, float64) { panic("boom") },
 	})
-	assert.InDelta(t, 2.0, float64(milvusDecideSegmentIterative(0.5)), 1e-9)
-
-	optimizers.SetActiveIterativeFilterHookForTest(stubIterativeHook{
-		fn: func(float64) (bool, float64) { panic("boom") },
-	})
-	assert.Equal(t, 0.0, float64(milvusDecideSegmentIterative(0.5)))
+	assert.Equal(t, 0.0, float64(milvusDecideSegmentIterative(0.5, 2000000, 100, false)))
 
 	for _, bad := range []float64{math.NaN(), math.Inf(1), math.Inf(-1), 0, -1.5} {
 		optimizers.SetActiveIterativeFilterHookForTest(stubIterativeHook{
-			fn: func(float64) (bool, float64) { return true, bad },
+			fn: func(extension.SegmentIterativeInput) (bool, float64) { return true, bad },
 		})
-		assert.Equal(t, 0.0, float64(milvusDecideSegmentIterative(0.5)))
+		assert.Equal(t, 0.0, float64(milvusDecideSegmentIterative(0.5, 2000000, 100, false)))
 	}
 }

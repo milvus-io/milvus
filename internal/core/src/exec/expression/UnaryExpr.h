@@ -971,6 +971,19 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
     }
 
     bool
+    IsLinearScanJsonStatsPath() const override {
+        if (expr_->op_type_ == proto::plan::OpType::InnerMatch ||
+            expr_->op_type_ == proto::plan::OpType::PostfixMatch) {
+            return true;
+        }
+        if (expr_->op_type_ == proto::plan::OpType::Match) {
+            return extract_fixed_prefix_from_pattern(expr_->val_.string_val())
+                .empty();
+        }
+        return false;
+    }
+
+    bool
     SupportsJsonStatsExecPath() const override {
         return true;
     }

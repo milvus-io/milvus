@@ -361,9 +361,13 @@ SegcoreRegisterIterativeDecisionHook(CIterativeFilterDecisionFn fn) {
 }
 
 extern "C" double
-SegcoreEvaluateIterativeMultiplier(double filter_ratio) {
+SegcoreEvaluateIterativeMultiplier(double filter_ratio,
+                                   int64_t segment_rows,
+                                   int64_t topk,
+                                   bool is_disk_index) {
     auto fn = g_iterative_decision_hook.load(std::memory_order_acquire);
-    return fn != nullptr ? fn(filter_ratio) : 0.0;
+    return fn != nullptr ? fn(filter_ratio, segment_rows, topk, is_disk_index)
+                         : 0.0;
 }
 
 extern "C" void

@@ -14,6 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <arrow/builder.h>
 #include <folly/CancellationToken.h>
 #include <gtest/gtest.h>
 
@@ -25,6 +26,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/ChunkWriter.h"
 #include "common/Consts.h"
 #include "common/OpContext.h"
 #include "common/Schema.h"
@@ -40,10 +42,13 @@
 #include "knowhere/comp/index_param.h"
 #include "pb/plan.pb.h"
 #include "pb/segcore.pb.h"
+#include "mmap/ChunkedColumn.h"
 #include "query/Plan.h"
 #include "query/PlanNode.h"
 #include "query/PlanProto.h"
+#include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/SegmentSealed.h"
+#include "segcore/json_stats/JsonKeyStats.h"
 #include "segcore/segcore_init_c.h"
 #include "test_utils/DataGen.h"
 #include "test_utils/cachinglayer_test_utils.h"
@@ -446,11 +451,19 @@ TEST(OffsetPredicateTest, SamplingBoundsValueLookupCompositeAndInvertedGate) {
 TEST(OffsetPredicateTest,
      EndToEndSearchParityExprCacheGlobalRefineAndGracefulFallbacks) {
     static std::atomic<int> g_hook_calls{0};
+    static std::atomic<int64_t> g_last_rows{0};
+    static std::atomic<int64_t> g_last_topk{0};
+    static std::atomic<bool> g_last_is_disk{true};
     g_hook_calls.store(0, std::memory_order_relaxed);
-    SegcoreRegisterIterativeDecisionHook([](double r) -> double {
-        g_hook_calls.fetch_add(1, std::memory_order_relaxed);
-        return (r >= 0.0 && r <= 0.90) ? std::min(4.0, 1.0 / (1.0 - r)) : 0.0;
-    });
+    SegcoreRegisterIterativeDecisionHook(
+        [](double r, int64_t rows, int64_t topk, bool is_disk) -> double {
+            g_hook_calls.fetch_add(1, std::memory_order_relaxed);
+            g_last_rows.store(rows, std::memory_order_relaxed);
+            g_last_topk.store(topk, std::memory_order_relaxed);
+            g_last_is_disk.store(is_disk, std::memory_order_relaxed);
+            return (r >= 0.0 && r <= 0.90) ? std::min(4.0, 1.0 / (1.0 - r))
+                                           : 0.0;
+        });
     struct HookGuard {
         ~HookGuard() {
             SegcoreRegisterIterativeDecisionHook(nullptr);
@@ -628,6 +641,9 @@ TEST(OffsetPredicateTest,
         EXPECT_EQ(tuning_res->seg_offsets_, pre_res->seg_offsets_);
     }
     EXPECT_EQ(g_hook_calls.load(std::memory_order_relaxed), 3);
+    EXPECT_EQ(g_last_rows.load(std::memory_order_relaxed), kRows);
+    EXPECT_EQ(g_last_topk.load(std::memory_order_relaxed), kTopK);
+    EXPECT_FALSE(g_last_is_disk.load(std::memory_order_relaxed));
 
     // 6. GlobalRefine (y = 2.0) + Auto-Iterative (x = 2.0 at p=0.50) stack multiplicatively:
     //    even at high ef0 = 80 > 2 * kTopK, segment target R stays anchored at 2 * kTopK = 20
@@ -653,9 +669,11 @@ TEST(OffsetPredicateTest,
     }
 
     for (CIterativeFilterDecisionFn fn : {
-             +[](double) { return 0.0; },
-             +[](double) { return 1e12; },
-             +[](double) { return std::numeric_limits<double>::quiet_NaN(); },
+             +[](double, int64_t, int64_t, bool) { return 0.0; },
+             +[](double, int64_t, int64_t, bool) { return 1e12; },
+             +[](double, int64_t, int64_t, bool) {
+                 return std::numeric_limits<double>::quiet_NaN();
+             },
          }) {
         SegcoreRegisterIterativeDecisionHook(fn);
         auto p = make_plan(
@@ -664,5 +682,194 @@ TEST(OffsetPredicateTest,
         EXPECT_EQ(
             segment->Search(p.get(), ph.get(), MAX_TIMESTAMP)->seg_offsets_,
             pre_res->seg_offsets_);
+    }
+}
+
+namespace {
+class DummyJsonStatsTranslator
+    : public cachinglayer::Translator<index::JsonKeyStats> {
+ public:
+    DummyJsonStatsTranslator()
+        : key_("offset_pred_test_json_stats_" +
+               std::to_string(NextSegmentInstanceUid())),
+          meta_(cachinglayer::StorageType::MEMORY,
+                cachinglayer::CellIdMappingMode::ALWAYS_ZERO,
+                cachinglayer::CellDataType::SCALAR_INDEX,
+                CacheWarmupPolicy::CacheWarmupPolicy_Disable,
+                false) {
+    }
+    size_t
+    num_cells() const override {
+        return 1;
+    }
+    cachinglayer::cid_t
+    cell_id_of(cachinglayer::uid_t) const override {
+        return 0;
+    }
+    cachinglayer::LoadingResourceUsage
+    estimated_loading_usage(
+        const std::vector<cachinglayer::cid_t>&) const override {
+        return {};
+    }
+    int64_t
+    cells_storage_bytes(
+        const std::vector<cachinglayer::cid_t>&) const override {
+        return 0;
+    }
+    const std::string&
+    key() const override {
+        return key_;
+    }
+    std::vector<
+        std::pair<cachinglayer::cid_t, std::unique_ptr<index::JsonKeyStats>>>
+    get_cells(milvus::OpContext*,
+              const std::vector<cachinglayer::cid_t>&) override {
+        return {};
+    }
+    cachinglayer::Meta*
+    meta() override {
+        return &meta_;
+    }
+
+ private:
+    std::string key_;
+    cachinglayer::Meta meta_;
+};
+}  // namespace
+
+TEST(OffsetPredicateTest,
+     JsonStatsNonPrefixLikeAndColdMultiChunkSamplingGuard) {
+    // 1. JsonKeyStats protects equality/prefix LIKE on fast pre-filter while
+    //    admitting non-prefix LIKE (%hit%, %_yy, %hit%yy) for iterative sampling.
+    {
+        constexpr int64_t kRows = 64;
+        auto schema = std::make_shared<Schema>();
+        auto pk_fid = schema->AddDebugField("pk", DataType::INT64);
+        auto json_fid = schema->AddDebugField("meta", DataType::JSON);
+        schema->set_primary_field_id(pk_fid);
+
+        auto raw = DataGen(schema, kRows, 17);
+        for (auto& field : *raw.raw_->mutable_fields_data()) {
+            if (field.field_id() == json_fid.get()) {
+                auto* out = field.mutable_scalars()->mutable_json_data();
+                out->clear_data();
+                for (int64_t i = 0; i < kRows; ++i) {
+                    out->add_data((i % 4 == 0) ? R"({"tag":"xx_hit_yy"})"
+                                               : R"({"tag":"xx_miss_zz"})");
+                }
+            }
+        }
+        auto seg = CreateSealedWithFieldDataLoaded(schema, raw);
+        auto* impl = dynamic_cast<ChunkedSegmentSealedImpl*>(seg.get());
+        ASSERT_NE(impl, nullptr);
+        auto slot = cachinglayer::Manager::GetInstance()
+                        .CreateCacheSlot<index::JsonKeyStats>(
+                            std::make_unique<DummyJsonStatsTranslator>());
+        impl->SetJsonStatsForTesting(json_fid, std::move(slot));
+        ASSERT_TRUE(seg->HasJsonStats(json_fid));
+
+        QueryContext qctx(DEAFULT_QUERY_ID, seg.get(), kRows, MAX_TIMESTAMP);
+        EXPECT_FALSE(
+            OffsetPredicate(
+                ParseFilterExpr(schema, "meta['tag'] == 'xx_hit_yy'"), &qctx)
+                .SampleFilterRatio(24)
+                .has_value());
+        EXPECT_FALSE(
+            OffsetPredicate(
+                ParseFilterExpr(schema, "meta['tag'] like 'xx_hit%'"), &qctx)
+                .SampleFilterRatio(24)
+                .has_value());
+        EXPECT_DOUBLE_EQ(
+            *OffsetPredicate(
+                 ParseFilterExpr(schema, "meta['tag'] like '%hit%'"), &qctx)
+                 .SampleFilterRatio(kRows),
+            0.75);
+        EXPECT_DOUBLE_EQ(
+            *OffsetPredicate(
+                 ParseFilterExpr(schema, "meta['tag'] like '%hit%yy'"), &qctx)
+                 .SampleFilterRatio(kRows),
+            0.75);
+    }
+
+    // 2. Unloaded multi-chunk cold column: sampling 24 rows across 8 unloaded
+    //    chunks touches at most 2 chunks (first & last) and leaves middle chunks
+    //    1..6 completely unpinned/unloaded.
+    {
+        constexpr int64_t kNumChunks = 8;
+        constexpr int64_t kRowsPerChunk = 16;
+        constexpr int64_t kTotalRows = kNumChunks * kRowsPerChunk;
+        auto schema = std::make_shared<Schema>();
+        auto pk_fid = schema->AddDebugField("pk", DataType::INT64);
+        auto str_fid = schema->AddDebugField("cold_vc", DataType::VARCHAR);
+        schema->set_primary_field_id(pk_fid);
+        const auto& meta = (*schema)[str_fid];
+
+        std::vector<int64_t> rows_per_chunk(kNumChunks, kRowsPerChunk);
+        std::vector<std::unique_ptr<Chunk>> chunks;
+        chunks.reserve(kNumChunks);
+        for (int64_t c = 0; c < kNumChunks; ++c) {
+            arrow::StringBuilder builder;
+            for (int64_t r = 0; r < kRowsPerChunk; ++r) {
+                ASSERT_TRUE(
+                    builder.Append((r % 4 == 0) ? "xx_hit_yy" : "xx_miss_zz")
+                        .ok());
+            }
+            std::shared_ptr<arrow::Array> arr;
+            ASSERT_TRUE(builder.Finish(&arr).ok());
+            chunks.push_back(create_chunk(meta, {arr}, false));
+        }
+        auto slot = cachinglayer::Manager::GetInstance().CreateCacheSlot<Chunk>(
+            std::make_unique<TestChunkTranslator>(
+                rows_per_chunk,
+                "cold_vc_sample_guard_" +
+                    std::to_string(NextSegmentInstanceUid()),
+                std::move(chunks)),
+            nullptr);
+        auto col = std::make_shared<ChunkedVariableColumn<std::string>>(
+            std::move(slot), meta);
+
+        ChunkedSegmentSealedImpl seg(
+            schema, nullptr, SegcoreConfig::default_config(), 910301);
+        auto current = seg.TestGetPublishedStateSnapshot();
+        auto runtime = seg.TestCloneMutableRuntimeResourceState();
+        ChunkedSegmentSealedImpl::StateDelta initial;
+        initial.runtime = seg.TestFreezeRuntimeResourceState(runtime);
+        auto staged = seg.TestBuildNextPublishedState(current, initial);
+        ChunkedSegmentSealedImpl::StateDelta delta;
+        seg.TestStageLoadFieldDataThenPublish(str_fid,
+                                              col,
+                                              kTotalRows,
+                                              DataType::VARCHAR,
+                                              schema,
+                                              runtime,
+                                              staged.get(),
+                                              current,
+                                              delta,
+                                              [] {});
+        for (int64_t c = 0; c < kNumChunks; ++c) {
+            const int64_t start = c * kRowsPerChunk;
+            ASSERT_FALSE(col->CellsLoaded(&start, 1));
+        }
+
+        QueryContext qctx(DEAFULT_QUERY_ID, &seg, kTotalRows, MAX_TIMESTAMP);
+        OffsetPredicate pred(ParseFilterExpr(schema, "cold_vc like '%hit%'"),
+                             &qctx);
+        const auto ratio = pred.SampleFilterRatio(24);
+        ASSERT_TRUE(ratio.has_value());
+        EXPECT_NEAR(*ratio, 0.75, 0.15);
+
+        int loaded_chunks = 0;
+        for (int64_t c = 0; c < kNumChunks; ++c) {
+            const int64_t start = c * kRowsPerChunk;
+            if (col->CellsLoaded(&start, 1)) {
+                ++loaded_chunks;
+            }
+        }
+        EXPECT_LE(loaded_chunks, 2);
+        for (int64_t c = 1; c < kNumChunks - 1; ++c) {
+            const int64_t start = c * kRowsPerChunk;
+            EXPECT_FALSE(col->CellsLoaded(&start, 1))
+                << "middle cold chunk " << c << " should not be loaded";
+        }
     }
 }

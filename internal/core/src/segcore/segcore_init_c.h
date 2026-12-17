@@ -191,13 +191,19 @@ UpdateTieredStorageConfig(const int64_t loading_timeout_ms,
                           const CacheWarmupPolicy scalarIndexCacheWarmupPolicy,
                           const CacheWarmupPolicy vectorIndexCacheWarmupPolicy);
 
-typedef double (*CIterativeFilterDecisionFn)(double filter_ratio);
+typedef double (*CIterativeFilterDecisionFn)(double filter_ratio,
+                                             int64_t segment_rows,
+                                             int64_t topk,
+                                             bool is_disk_index);
 
 void
 SegcoreRegisterIterativeDecisionHook(CIterativeFilterDecisionFn fn);
 
 double
-SegcoreEvaluateIterativeMultiplier(double filter_ratio);
+SegcoreEvaluateIterativeMultiplier(double filter_ratio,
+                                   int64_t segment_rows,
+                                   int64_t topk,
+                                   bool is_disk_index);
 
 #ifdef __cplusplus
 }

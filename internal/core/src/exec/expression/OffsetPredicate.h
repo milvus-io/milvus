@@ -45,9 +45,14 @@ class OffsetPredicate {
     bool
     IsAdmissibleForExplicitIterative() const;
 
-    // Verifies that all leaves support random row-offset evaluation AND at
-    // least one leaf is a heavy scan path (RawData or linear-scan ScalarIndex),
-    // then estimates segment filter ratio via stratified uniform sampling.
+    // Validates AST + ExprExecPath admissibility for auto-iterative filtering
+    // (pure metadata/index-selection check, zero row I/O and zero cold vector
+    // index pin) and caches the validated worker for subsequent sampling.
+    bool
+    PrepareForAutoSampling() const;
+
+    // Evaluates segment filter ratio via stratified uniform sampling (bounding
+    // unloaded multi-chunk cold columns to at most 2 chunks).
     std::optional<double>
     SampleFilterRatio(int32_t requested_rows) const;
 

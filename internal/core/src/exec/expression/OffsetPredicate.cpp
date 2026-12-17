@@ -67,6 +67,41 @@ InspectOffsetPredicateTree(Expr* expr, bool* has_heavy_leaf) {
     }
     return true;
 }
+// Collects bounded chunk row windows if any leaf reads a multi-chunk raw-data
+// column whose equal-stride probe offsets are not resident in cache/memory.
+void
+CollectColdSamplingWindows(
+    Expr* expr,
+    const int64_t* probe_offsets,
+    int64_t probe_count,
+    std::vector<std::pair<int64_t, int64_t>>* best_windows) {
+    if (expr == nullptr || best_windows == nullptr) {
+        return;
+    }
+    if (const auto* seg_expr = dynamic_cast<const SegmentExpr*>(expr);
+        seg_expr != nullptr) {
+        auto windows =
+            seg_expr->GetColdSamplingChunkWindows(probe_offsets, probe_count);
+        if (!windows.empty()) {
+            auto total_rows = [](const auto& ws) {
+                int64_t sum = 0;
+                for (const auto& [b, e] : ws) {
+                    sum += std::max<int64_t>(0, e - b);
+                }
+                return sum;
+            };
+            if (best_windows->empty() ||
+                total_rows(windows) < total_rows(*best_windows)) {
+                *best_windows = std::move(windows);
+            }
+        }
+        return;
+    }
+    for (const auto& child : expr->GetInputsRef()) {
+        CollectColdSamplingWindows(
+            child.get(), probe_offsets, probe_count, best_windows);
+    }
+}
 }  // namespace
 
 using EvalStatus = knowhere::CandidateEvalStatus;
@@ -229,13 +264,43 @@ OffsetPredicate::IsAdmissibleForExplicitIterative() const {
     return true;
 }
 
+bool
+OffsetPredicate::PrepareForAutoSampling() const {
+    if (query_ == nullptr) {
+        return false;
+    }
+    checkCancellation(query_);
+    {
+        std::lock_guard lock(mutex_);
+        if (prebuilt_worker_ != nullptr) {
+            return true;
+        }
+    }
+    auto worker = BuildValidatedWorker(/*require_heavy_scan=*/true);
+    if (worker == nullptr) {
+        return false;
+    }
+    std::lock_guard lock(mutex_);
+    if (prebuilt_worker_ == nullptr) {
+        prebuilt_worker_ = std::move(worker);
+    }
+    return true;
+}
+
 std::optional<double>
 OffsetPredicate::SampleFilterRatio(int32_t requested_rows) const {
     if (requested_rows <= 0 || query_ == nullptr) {
         return std::nullopt;
     }
     checkCancellation(query_);
-    auto worker = BuildValidatedWorker(/*require_heavy_scan=*/true);
+    std::unique_ptr<Worker> worker;
+    {
+        std::lock_guard lock(mutex_);
+        worker = std::move(prebuilt_worker_);
+    }
+    if (worker == nullptr) {
+        worker = BuildValidatedWorker(/*require_heavy_scan=*/true);
+    }
     if (worker == nullptr) {
         return std::nullopt;
     }
@@ -248,29 +313,62 @@ OffsetPredicate::SampleFilterRatio(int32_t requested_rows) const {
     if (count == active) {
         std::iota(worker->offsets.begin(), worker->offsets.end(), int32_t{0});
     } else {
+        std::vector<int64_t> probe_offsets(static_cast<size_t>(count));
         for (int64_t i = 0; i < count; ++i) {
-            worker->offsets[static_cast<size_t>(i)] = static_cast<int32_t>(
-                (i * active + active / (2 * count)) / count);
+            const int64_t off = (i * active + active / (2 * count)) / count;
+            worker->offsets[static_cast<size_t>(i)] = static_cast<int32_t>(off);
+            probe_offsets[static_cast<size_t>(i)] = off;
+        }
+        std::vector<std::pair<int64_t, int64_t>> cold_windows;
+        CollectColdSamplingWindows(
+            worker->root.get(), probe_offsets.data(), count, &cold_windows);
+        if (!cold_windows.empty()) {
+            int64_t window_rows = 0;
+            for (const auto& [b, e] : cold_windows) {
+                window_rows += std::max<int64_t>(0, e - b);
+            }
+            if (window_rows > 0) {
+                worker->offsets.clear();
+                const int64_t capped = std::min<int64_t>(count, window_rows);
+                worker->offsets.reserve(static_cast<size_t>(capped));
+                for (int64_t i = 0; i < capped; ++i) {
+                    int64_t virt =
+                        (i * window_rows + window_rows / (2 * capped)) / capped;
+                    for (const auto& [b, e] : cold_windows) {
+                        const int64_t len = std::max<int64_t>(0, e - b);
+                        if (virt < len) {
+                            worker->offsets.push_back(
+                                static_cast<int32_t>(b + virt));
+                            break;
+                        }
+                        virt -= len;
+                    }
+                }
+            }
         }
     }
 
+    const auto eval_count = static_cast<int64_t>(worker->offsets.size());
+    if (eval_count <= 0) {
+        return std::nullopt;
+    }
     EvalCtx eval(&worker->ctx, &worker->offsets);
     VectorPtr result;
     worker->root->Eval(eval, result);
     auto column = std::dynamic_pointer_cast<ColumnVector>(result);
     AssertInfo(column != nullptr && column->IsBitmap() &&
-                   static_cast<int64_t>(column->size()) == count,
+                   static_cast<int64_t>(column->size()) == eval_count,
                "offset predicate sample must produce one boolean per row");
     TargetBitmapView truth(column->GetRawData(), column->size());
     TargetBitmapView valid(column->GetValidRawData(), column->size());
     int64_t accepted = 0;
-    for (int64_t i = 0; i < count; ++i) {
+    for (int64_t i = 0; i < eval_count; ++i) {
         if (valid[i] && truth[i]) {
             ++accepted;
         }
     }
     const double ratio =
-        1.0 - static_cast<double>(accepted) / static_cast<double>(count);
+        1.0 - static_cast<double>(accepted) / static_cast<double>(eval_count);
     {
         std::lock_guard lock(mutex_);
         if (prebuilt_worker_ == nullptr) {

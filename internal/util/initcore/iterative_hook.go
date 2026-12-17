@@ -21,7 +21,7 @@ package initcore
 
 #include "segcore/segcore_init_c.h"
 
-extern double milvusDecideSegmentIterative(double filterRatio);
+extern double milvusDecideSegmentIterative(double filterRatio, int64_t segmentRows, int64_t topk, bool isDiskIndex);
 
 static inline void registerMilvusIterativeDecisionHook(void) {
     SegcoreRegisterIterativeDecisionHook(milvusDecideSegmentIterative);
@@ -34,6 +34,7 @@ import (
 	"math"
 
 	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
+	"github.com/milvus-io/milvus/pkg/v3/extension"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 )
 
@@ -49,7 +50,7 @@ func RegisterIterativeDecisionHook() {
 }
 
 //export milvusDecideSegmentIterative
-func milvusDecideSegmentIterative(filterRatio C.double) (res C.double) {
+func milvusDecideSegmentIterative(filterRatio C.double, segmentRows C.int64_t, topk C.int64_t, isDiskIndex C.bool) (res C.double) {
 	defer func() {
 		if r := recover(); r != nil {
 			mlog.Warn(context.TODO(), "iterative filter decision hook panicked, falling back to pre-filter", mlog.Any("panic", r))
@@ -60,7 +61,12 @@ func milvusDecideSegmentIterative(filterRatio C.double) (res C.double) {
 	if hook == nil {
 		return 0
 	}
-	useIterative, mult := hook.DecideSegmentIterative(float64(filterRatio))
+	useIterative, mult := hook.DecideSegmentIterative(extension.SegmentIterativeInput{
+		SampledFilterRatio: float64(filterRatio),
+		SegmentRows:        int64(segmentRows),
+		TopK:               int64(topk),
+		IsDiskIndex:        bool(isDiskIndex),
+	})
 	if !useIterative || math.IsNaN(mult) || math.IsInf(mult, 0) || mult <= 0 {
 		return 0
 	}

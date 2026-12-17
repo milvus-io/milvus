@@ -412,6 +412,12 @@ VectorIndexReader::SupportsFilterStrategy(
 }
 
 bool
+VectorIndexReader::IsDiskIndex() const {
+    return index_->backend_ == VectorIndex::Backend::Disk ||
+           KnowhereIndexType() == knowhere::IndexEnum::INDEX_AISAQ;
+}
+
+bool
 VectorIndexReader::HasRawData() const {
     const auto& engine_pin = GetEngine();
     const auto& engine = *engine_pin;

@@ -43,12 +43,21 @@ type FilterStrategyInput struct {
 	Anns             *planpb.VectorANNS
 }
 
+// SegmentIterativeInput carries segment-level runtime context for evaluating
+// filter-ratio thresholds and search-width scaling multipliers.
+type SegmentIterativeInput struct {
+	SampledFilterRatio float64
+	SegmentRows        int64
+	TopK               int64
+	IsDiskIndex        bool
+}
+
 // IterativeFilterQueryHook is an optional extension implemented by QueryHook
 // implementations that manage iterative deferred filter eligibility and
 // segment-level filter-ratio threshold / search-width scaling.
 type IterativeFilterQueryHook interface {
 	ShouldUseAutoIterative(input FilterStrategyInput) (useAuto bool, sampleRows int32)
-	DecideSegmentIterative(sampledFilterRatio float64) (useIterative bool, searchMultiplier float64)
+	DecideSegmentIterative(input SegmentIterativeInput) (useIterative bool, searchMultiplier float64)
 }
 
 // SetQueryHook installs a compiled-in query hook. The QueryNode uses it and

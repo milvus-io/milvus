@@ -8220,7 +8220,7 @@ ChunkedSegmentSealedImpl::SupportsFilterStrategy(
     milvus::OpContext* op_ctx,
     FieldId field_id,
     knowhere::FilterStrategy strategy,
-    std::string* out_index_type,
+    bool* out_is_disk_index,
     bool* out_refine_enabled) const {
     if (strategy == knowhere::FilterStrategy::Pre) {
         return true;
@@ -8240,8 +8240,8 @@ ChunkedSegmentSealedImpl::SupportsFilterStrategy(
     if (reader == nullptr || !reader->SupportsFilterStrategy(strategy)) {
         return false;
     }
-    if (out_index_type != nullptr) {
-        *out_index_type = reader->KnowhereIndexType();
+    if (out_is_disk_index != nullptr) {
+        *out_is_disk_index = reader->IsDiskIndex();
     }
     if (out_refine_enabled != nullptr) {
         *out_refine_enabled = reader->RefineEnabled();

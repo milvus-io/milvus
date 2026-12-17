@@ -63,8 +63,8 @@ func (f *fakePolicyQueryHook) ShouldUseAutoIterative(input extension.FilterStrat
 	return f.allowAutoIterative, rows
 }
 
-func (f *fakePolicyQueryHook) DecideSegmentIterative(ratio float64) (bool, float64) {
-	if ratio > 0.90 {
+func (f *fakePolicyQueryHook) DecideSegmentIterative(in extension.SegmentIterativeInput) (bool, float64) {
+	if in.SampledFilterRatio > 0.90 {
 		return false, 0
 	}
 	return true, 2.0
@@ -231,7 +231,17 @@ func TestResolveSearchFilterStrategyAndTwoStageInteraction(t *testing.T) {
 		hook := &fakePolicyQueryHook{allowAutoIterative: true}
 		require.NoError(t, InitQueryHook(hook))
 		assert.Equal(t, extension.IterativeFilterQueryHook(hook), ActiveIterativeFilterHook())
+		// Iterative policy remains independent of AutoIndexConfig.Enable.
 		require.NoError(t, pt.Save(pt.AutoIndexConfig.Enable.Key, "false"))
-		assert.Nil(t, ActiveIterativeFilterHook())
+		assert.Equal(t, extension.IterativeFilterQueryHook(hook), ActiveIterativeFilterHook())
+		standaloneReq := makeSearchReqWithPlan(t, &planpb.VectorANNS{
+			VectorType: planpb.VectorType_FloatVector,
+			FieldId:    101,
+			Predicates: pred,
+			QueryInfo:  &planpb.QueryInfo{Topk: 50, GroupByFieldId: -1, SearchParams: `{"ef":64}`},
+		})
+		skipWhenAutoIndexOff, err := ResolveSearchFilterStrategy(context.Background(), standaloneReq, hook, "HNSW", nil)
+		require.NoError(t, err)
+		assert.True(t, skipWhenAutoIndexOff)
 	})
 }

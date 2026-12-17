@@ -173,16 +173,14 @@ PhyFilterBitsNode::EnsureDeferredFilterAdmitted() {
 
     auto commit_deferred = [&](std::shared_ptr<OffsetPredicate> pred,
                                double multiplier,
-                               std::string vec_index_type,
                                bool vec_refine_enabled) {
         if (multiplier > 0.0) {
             query_context_->deferred_search_multiplier = multiplier;
         }
-        query_context_->deferred_vector_index_type = std::move(vec_index_type);
         query_context_->deferred_vector_refine_enabled = vec_refine_enabled;
         query_context_->offset_predicate = std::move(pred);
         enable_expr_cache_ = false;
-        expr_cache_key_.clear();
+        expr_cache_key_.reset();
         if (exprs_ != nullptr) {
             exprs_->Clear();
         }
@@ -191,7 +189,7 @@ PhyFilterBitsNode::EnsureDeferredFilterAdmitted() {
     if (preconditions_ok) {
         auto pred =
             std::make_shared<OffsetPredicate>(filter_expr_, query_context_);
-        std::string vec_index_type;
+        bool is_disk_index = false;
         bool vec_refine_enabled = false;
         if (is_explicit_hint) {
             if (pred->IsAdmissibleForExplicitIterative() &&
@@ -199,31 +197,29 @@ PhyFilterBitsNode::EnsureDeferredFilterAdmitted() {
                     query_context_->get_op_context(),
                     info.field_id_,
                     knowhere::FilterStrategy::Iterative,
-                    &vec_index_type,
+                    nullptr,
                     &vec_refine_enabled)) {
-                commit_deferred(std::move(pred),
-                                0.0,
-                                std::move(vec_index_type),
-                                vec_refine_enabled);
+                commit_deferred(std::move(pred), 0.0, vec_refine_enabled);
                 return;
             }
-        } else {
+        } else if (pred->PrepareForAutoSampling() &&
+                   query_context_->get_segment()->SupportsFilterStrategy(
+                       query_context_->get_op_context(),
+                       info.field_id_,
+                       knowhere::FilterStrategy::Iterative,
+                       &is_disk_index,
+                       &vec_refine_enabled)) {
             const auto sampled_ratio =
                 pred->SampleFilterRatio(info.auto_iterative_sample_rows);
             if (sampled_ratio.has_value()) {
                 const double multiplier =
-                    SegcoreEvaluateIterativeMultiplier(*sampled_ratio);
-                if (multiplier > 0.0 &&
-                    query_context_->get_segment()->SupportsFilterStrategy(
-                        query_context_->get_op_context(),
-                        info.field_id_,
-                        knowhere::FilterStrategy::Iterative,
-                        &vec_index_type,
-                        &vec_refine_enabled)) {
-                    commit_deferred(std::move(pred),
-                                    multiplier,
-                                    std::move(vec_index_type),
-                                    vec_refine_enabled);
+                    SegcoreEvaluateIterativeMultiplier(*sampled_ratio,
+                                                       need_process_rows_,
+                                                       info.topk_,
+                                                       is_disk_index);
+                if (multiplier > 0.0) {
+                    commit_deferred(
+                        std::move(pred), multiplier, vec_refine_enabled);
                     return;
                 }
             }

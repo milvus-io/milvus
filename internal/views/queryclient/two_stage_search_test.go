@@ -528,7 +528,7 @@ func (h *testFilterPolicyHook) ShouldUseAutoIterative(in extension.FilterStrateg
 	return h.decision, 20
 }
 
-func (*testFilterPolicyHook) DecideSegmentIterative(float64) (bool, float64) {
+func (*testFilterPolicyHook) DecideSegmentIterative(extension.SegmentIterativeInput) (bool, float64) {
 	return false, 0
 }
 

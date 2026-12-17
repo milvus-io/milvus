@@ -20,11 +20,8 @@ type iterativeHookHolder struct {
 var activeIterativeHook atomic.Pointer[iterativeHookHolder]
 
 // ActiveIterativeFilterHook returns the active iterative policy hook initialized
-// via InitQueryHook when AutoIndex is enabled.
+// via InitQueryHook.
 func ActiveIterativeFilterHook() extension.IterativeFilterQueryHook {
-	if !paramtable.Get().AutoIndexConfig.Enable.GetAsBool() {
-		return nil
-	}
 	if h := activeIterativeHook.Load(); h != nil && h.hook != nil {
 		return h.hook
 	}

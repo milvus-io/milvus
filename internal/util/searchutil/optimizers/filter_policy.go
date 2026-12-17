@@ -85,12 +85,14 @@ func ResolveSearchFilterStrategy(
 
 	var autoIterative bool
 	var sampleRows int32
-	if queryHook != nil && paramtable.Get().AutoIndexConfig.Enable.GetAsBool() && anns.GetPredicates() != nil {
+	if queryHook != nil && anns.GetPredicates() != nil {
 		if policyHook, ok := queryHook.(extension.IterativeFilterQueryHook); ok {
 			effectiveIndexType := indexType
 			if effectiveIndexType == "" || effectiveIndexType == common.AutoIndexName {
-				if configured := paramtable.Get().AutoIndexConfig.IndexType.GetValue(); configured != "" {
-					effectiveIndexType = configured
+				if paramtable.Get().AutoIndexConfig.Enable.GetAsBool() {
+					if configured := paramtable.Get().AutoIndexConfig.IndexType.GetValue(); configured != "" {
+						effectiveIndexType = configured
+					}
 				}
 			}
 			_, isRange := params[searchRadiusKey]
