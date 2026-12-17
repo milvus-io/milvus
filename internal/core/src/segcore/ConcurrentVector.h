@@ -85,12 +85,44 @@ class ThreadSafeValidData {
         }
     }
 
+    // Write validity at the logical offset the caller reserved, rather than
+    // appending at the current length. Overwriting an already written range
+    // is allowed so a Reopen backfill retry is idempotent instead of doubling
+    // length_.
+    //
+    // When `allow_gap` is true (normal Insert within a PreInsert-reserved
+    // range), concurrent out-of-order inserts may write a higher reserved
+    // offset before lower offsets arrive; reserve_to() zero-initializes (false)
+    // new chunks and query visibility is gated by AckResponder's contiguous
+    // prefix. When `allow_gap` is false (backfill via fill_empty_field), the
+    // write must stay contiguous with existing validity length.
+    void
+    set_data_raw(size_t element_offset,
+                 size_t num_rows,
+                 const DataArray* data,
+                 const FieldMeta& field_meta,
+                 bool allow_gap = false) {
+        std::unique_lock<std::shared_mutex> lck(mutex_);
+        if (field_meta.is_nullable()) {
+            check_source_span(num_rows, data, field_meta);
+            const auto end = element_offset + num_rows;
+            if (!allow_gap) {
+                AssertInfo(element_offset <= length_,
+                           "validity write leaves a gap: element_offset={}, "
+                           "length={}",
+                           element_offset,
+                           length_);
+            }
+            reserve_to(end);
+            write_from(element_offset, num_rows, data->valid_data().data());
+            length_ = std::max(length_, end);
+        }
+    }
+
     // copy_n above reads exactly num_rows entries from the source, so a
     // producer payload shorter than the row count is an out-of-bounds read on
     // the protobuf RepeatedField. Reject it at the boundary rather than
     // silently treating the missing tail as NULL further down the ingest path.
-    // (2.6 carries a single, appending set_data_raw overload; on master the
-    // same check guards the offset-addressed ingest overload as well.)
     static void
     check_source_span(size_t num_rows,
                       const DataArray* data,
@@ -160,6 +192,12 @@ class ThreadSafeValidData {
             copied += n;
         }
         return out;
+    }
+
+    size_t
+    size() const {
+        std::shared_lock<std::shared_mutex> lck(mutex_);
+        return length_;
     }
 
     bool
