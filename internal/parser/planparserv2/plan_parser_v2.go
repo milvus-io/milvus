@@ -239,10 +239,12 @@ func parseExprInner(schema *typeutil.SchemaHelper, exprStr string, exprTemplateV
 	}
 
 	var membershipBudget *MembershipPreflightBudget
+	var disallowApproximateMembership bool
 	if visitorArgs != nil {
 		membershipBudget = visitorArgs.MembershipBudget
+		disallowApproximateMembership = visitorArgs.DisallowApproximateMembership
 	}
-	if err := fillExpressionValueWithBudgetAndSchema(expr, valueMap, membershipBudget, schema); err != nil {
+	if err := fillExpressionValueWithOptions(expr, valueMap, membershipBudget, schema, disallowApproximateMembership); err != nil {
 		return nil, err
 	}
 

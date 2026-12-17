@@ -23,6 +23,9 @@ type ParserVisitorArgs struct {
 	// hybrid sub-request and every scorer filter share one preflight budget and
 	// one validation cache. Nil means single-expression scope.
 	MembershipBudget *MembershipPreflightBudget
+	// DisallowApproximateMembership rejects approximate membership filters
+	// (such as MBF1 bloom blobs) before constant folding can erase them.
+	DisallowApproximateMembership bool
 }
 
 // int64OverflowError is a special error type used to handle the case where
