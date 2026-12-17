@@ -31,6 +31,13 @@ namespace milvus::storage::io {
 // Seed tokens without real-time sleeps, keeping the real shared grant path.
 class WriteRateLimiterTestAccessor {
  public:
+    static auto
+    Wait(WriteRateLimiter& limiter,
+         WriteRateLimiter::WaitState& state,
+         int misses) {
+        return limiter.NextWait(state, misses);
+    }
+
     static void
     Seed(WriteRateLimiter& limiter,
          size_t bytes,
@@ -139,6 +146,23 @@ TEST_F(WriteAdmissionTest, DirectCreditAccumulatesAcrossShortAndLongIdle) {
         WriteRateLimiterTestAccessor::Seed(limiter_, 0, idle);
         EXPECT_EQ(limiter_.Acquire(8192, 4096), 4096);
     }
+}
+
+TEST_F(WriteAdmissionTest, BufferedRefillPreservesDirectCredit) {
+    limiter_.Configure(1000000, 1048, 1048, 1, 1, 1);
+    EXPECT_EQ(limiter_.Acquire(8192, 4096, Priority::LOW), 0);
+    WriteRateLimiterTestAccessor::Seed(limiter_, 0, std::chrono::seconds(4));
+    EXPECT_EQ(limiter_.Acquire(128, 1, Priority::HIGH), 128);
+    EXPECT_EQ(limiter_.Acquire(8192, 1, Priority::HIGH), 4096 - 128);
+}
+
+TEST_F(WriteAdmissionTest, BackoffCountsOnlyConsecutiveMisses) {
+    limiter_.Configure(1000, 1048576, 1048576, 1, 1, 1);
+    WriteRateLimiter::WaitState state{9, 0};
+    EXPECT_EQ(WriteRateLimiterTestAccessor::Wait(limiter_, state, 1),
+              std::chrono::microseconds(1000));
+    EXPECT_EQ(WriteRateLimiterTestAccessor::Wait(limiter_, state, 10),
+              std::chrono::microseconds(2000));
 }
 
 TEST_F(WriteAdmissionTest, RateTimerRefillsAndReturnsAlignedPartialGrant) {

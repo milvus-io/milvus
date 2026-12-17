@@ -222,7 +222,7 @@ io::WriteRateLimiter::TryAdvance(size_t bytes,
 }
 
 std::optional<std::chrono::microseconds>
-io::WriteRateLimiter::NextWait(WaitState& state) const {
+io::WriteRateLimiter::NextWait(WaitState& state, int consecutive_misses) const {
     ++state.empty_loops;
     if (state.empty_loops > FileWriter::MAX_EMPTY_LOOPS ||
         state.total_wait_us > FileWriter::MAX_WAIT_US) {
@@ -230,7 +230,7 @@ io::WriteRateLimiter::NextWait(WaitState& state) const {
         return std::nullopt;
     }
     const auto duration = std::chrono::microseconds(
-        (int64_t{1} << (state.empty_loops / 10)) * GetRateLimitPeriod());
+        (int64_t{1} << (consecutive_misses / 10)) * GetRateLimitPeriod());
     state.total_wait_us += duration.count();
     return duration;
 }
@@ -241,6 +241,7 @@ io::WriteRateLimiter::AcquireWithWait(size_t bytes,
                                       size_t alignment_bytes,
                                       Priority priority,
                                       const folly::CancellationToken& token) {
+    int misses = 0;
     while (bytes != 0) {
         if (token.isCancellationRequested())
             ThrowInfo(
@@ -250,8 +251,9 @@ io::WriteRateLimiter::AcquireWithWait(size_t bytes,
         if (allowed != 0) {
             return allowed;
         }
-        const auto wait = NextWait(state);
+        const auto wait = NextWait(state, ++misses);
         if (!wait) {
+            misses = 0;
             if (auto grant = TryAdvance(bytes, alignment_bytes, priority))
                 return grant;
             continue;
@@ -271,6 +273,7 @@ io::WriteRateLimiter::AcquireAsync(
     const auto token = folly::cancellation_token_merge(
         cancellation_token,
         co_await folly::coro::co_current_cancellation_token);
+    int misses = 0;
     while (true) {
         if (token.isCancellationRequested()) {
             co_yield folly::coro::co_stopped_may_throw;
@@ -282,8 +285,9 @@ io::WriteRateLimiter::AcquireAsync(
         if (allowed != 0) {
             co_return allowed;
         }
-        const auto wait = NextWait(state);
+        const auto wait = NextWait(state, ++misses);
         if (!wait) {
+            misses = 0;
             if (auto grant = TryAdvance(bytes, alignment_bytes, priority))
                 co_return grant;
             continue;

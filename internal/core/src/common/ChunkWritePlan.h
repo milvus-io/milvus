@@ -55,9 +55,6 @@ class ChunkWritePlan {
     Size() const noexcept {
         return size_;
     }
-    // Copies a bounded slice of the planned byte stream into caller storage.
-    void
-    CopyTo(size_t offset, void* data, size_t size) const;
     // Borrows this plan and writer until completion. At most two 1 MiB buffers
     // exist; failed batches drain before propagation. Pool writes run inline
     // so a caller already running on LocalFileIOPool cannot deadlock itself.
@@ -66,6 +63,7 @@ class ChunkWritePlan {
 
  private:
     friend class MmapChunkTarget;
+    friend class ChunkWritePlanTestAccessor;
 
     // Borrows an ARRAY payload as one range, using the writer's row offsets.
     void
