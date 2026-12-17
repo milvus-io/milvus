@@ -23,7 +23,9 @@ The user supplies the original filter, grouping, order and page. The proxy adds 
 
 For any global top-K key, consider a segment where the key attains its maximum. If K distinct keys ranked ahead of it there, all K would still rank ahead globally. Their maxima can only improve, and the tie-breaker is identical. MIN ascending is symmetric. This proof allows a key to appear in several segments.
 
-Segcore checks for an int64 primary key, a non-nullable float or double measure and a positive K within the group quota. Unsupported plans follow the existing grouping path. NaNs raise an error. The operator scans every selected element, combines adjacent duplicates and keeps the best score per retained key in an ordered set. Updates cost O(log K) with O(K) state per segment.
+Segcore checks for an int64 primary key, a non-nullable float or double measure and a positive K within the group quota. Unsupported plans follow the existing grouping path. The operator scans every selected element, combines adjacent duplicates and keeps the best score per retained key in an ordered set. Updates cost O(log K) with O(K) state per segment.
+
+As in grouped MAX and MIN, NaNs never update the accumulator. A group containing only NaNs retains the input type's lowest finite value for MAX or highest finite value for MIN.
 
 The regular reducer merges partial extrema and the proxy applies the offset once. The union of segment candidates can still exceed downstream quotas.
 

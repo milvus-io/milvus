@@ -16,9 +16,9 @@
 
 #pragma once
 
-#include <cmath>
 #include <cstdint>
 #include <iterator>
+#include <limits>
 #include <set>
 #include <unordered_map>
 #include <utility>
@@ -40,25 +40,23 @@ class ExtremaTopK {
     operator=(const ExtremaTopK&) = delete;
 
     // Coalesce adjacent copies of the same parent before touching the tree.
-    // Floating point values widen exactly. NaN cannot define a strict order.
     template <typename T>
-    bool
+    void
     AddBatch(const int64_t* keys, const T* values, size_t count) {
+        // Match grouped MAX/MIN even when every value for a key is NaN.
+        const T initial = maximum_ ? std::numeric_limits<T>::lowest()
+                                   : std::numeric_limits<T>::max();
         for (size_t i = 0; i < count;) {
             const auto key = keys[i];
-            double best = values[i];
+            T best = initial;
             do {
-                const double value = values[i++];
-                if (std::isnan(value)) {
-                    return false;
-                }
+                const T value = values[i++];
                 if (maximum_ ? value > best : value < best) {
                     best = value;
                 }
             } while (i < count && keys[i] == key);
             Offer(key, maximum_ ? -best : best);
         }
-        return true;
     }
 
     size_t

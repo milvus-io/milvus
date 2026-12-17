@@ -71,15 +71,14 @@ PhyAggregationNode::AddInput(RowVectorPtr& input) {
                         values->type() == DataType::DOUBLE) &&
                        keys->nullCount() == 0 && values->nullCount() == 0,
                    "invalid ordered extrema projection");
-        auto add = [&]<typename T>() {
-            return extrema_->AddBatch(keys->RawAsValues<int64_t>(),
-                                      values->RawAsValues<T>(),
-                                      input->size());
-        };
-        const bool valid = values->type() == DataType::FLOAT
-                               ? add.template operator()<float>()
-                               : add.template operator()<double>();
-        AssertInfo(valid, "NaN in ordered aggregate input");
+        const auto* ids = keys->RawAsValues<int64_t>();
+        if (values->type() == DataType::FLOAT) {
+            extrema_->AddBatch(
+                ids, values->RawAsValues<float>(), input->size());
+        } else {
+            extrema_->AddBatch(
+                ids, values->RawAsValues<double>(), input->size());
+        }
     } else {
         grouping_set_->addInput(input);
     }

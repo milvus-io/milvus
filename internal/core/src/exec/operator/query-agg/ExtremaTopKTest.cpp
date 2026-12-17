@@ -19,6 +19,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <random>
@@ -40,18 +41,34 @@ TEST(ExtremaTopK, ReentryAndTies) {
     ExtremaTopK top(2, true);
     const int64_t keys[] = {3, 3, 8, 1, 8, 3, 2};
     const float scores[] = {0, 4, 3, 4, 5, 1, 4};
-    ASSERT_TRUE(top.AddBatch(keys, scores, 3));
-    ASSERT_TRUE(top.AddBatch(keys + 3, scores + 3, 4));
+    top.AddBatch(keys, scores, 3);
+    top.AddBatch(keys + 3, scores + 3, 4);
     EXPECT_EQ(Collect(top), (Result{{8, 5}, {1, 4}}));
 }
 
-TEST(ExtremaTopK, EmptyAndInvalid) {
+TEST(ExtremaTopK, EmptyBatch) {
     ExtremaTopK top(1, false);
-    int64_t key = 0;
-    double score = std::numeric_limits<double>::quiet_NaN();
-    EXPECT_TRUE(top.AddBatch(&key, &score, 0));
-    EXPECT_FALSE(top.AddBatch(&key, &score, 1));
+    top.AddBatch<double>(nullptr, nullptr, 0);
     EXPECT_EQ(top.Size(), 0);
+}
+
+TEST(ExtremaTopK, MatchesGroupedExtremaWithNaN) {
+    const int64_t keys[] = {3, 3, 2, 2, 2, 1, 4, 4};
+    auto check = [&]<typename T>() {
+        constexpr auto nan = std::numeric_limits<T>::quiet_NaN();
+        const T scores[] = {nan, 5, 4, nan, 6, nan, 5, nan};
+        for (bool maximum : {true, false}) {
+            ExtremaTopK top(4, maximum);
+            top.AddBatch(keys, scores, std::size(keys));
+            const T initial = maximum ? std::numeric_limits<T>::lowest()
+                                      : std::numeric_limits<T>::max();
+            const Result expected{
+                {2, maximum ? 6.0 : 4.0}, {3, 5}, {4, 5}, {1, initial}};
+            EXPECT_EQ(Collect(top), expected);
+        }
+    };
+    check.operator()<float>();
+    check.operator()<double>();
 }
 
 TEST(ExtremaTopK, SegmentUnionEqualsFullAggregation) {
@@ -77,11 +94,10 @@ TEST(ExtremaTopK, SegmentUnionEqualsFullAggregation) {
                                                  : std::min(it->second, value);
                         }
                     }
-                    ASSERT_TRUE(
-                        local.AddBatch(keys.data(), scores.data(), count));
+                    local.AddBatch(keys.data(), scores.data(), count);
                     ASSERT_LE(local.Size(), k);
                     for (auto [key, value] : Collect(local)) {
-                        ASSERT_TRUE(merged.AddBatch(&key, &value, 1));
+                        merged.AddBatch(&key, &value, 1);
                     }
                 }
                 Result expected(full.begin(), full.end());

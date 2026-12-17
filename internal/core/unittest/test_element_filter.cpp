@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -1373,7 +1374,8 @@ TEST_P(ElementFilterRetrieve, AggregateChildExtrema) {
             rows->clear_data();
             for (int i = 0; i < n; ++i) {
                 auto* values = rows->add_data()->mutable_float_data();
-                values->add_data(-1);
+                values->add_data(
+                    i == 0 ? std::numeric_limits<float>::quiet_NaN() : -1.0f);
                 values->add_data(10 + i);
                 values->add_data(100);
             }
