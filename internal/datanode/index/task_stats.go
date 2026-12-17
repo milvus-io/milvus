@@ -818,8 +818,7 @@ func (st *statsTask) createJSONKeyStats(ctx context.Context,
 				logSize += fileSize
 			}
 
-			mu.Lock()
-			jsonKeyIndexStats[field.GetFieldID()] = &datapb.JsonKeyStats{
+			stats := &datapb.JsonKeyStats{
 				Sizes:                  packed.JSONStatsSizes(statsResult.Files),
 				FieldID:                field.GetFieldID(),
 				Version:                version,
@@ -829,6 +828,8 @@ func (st *statsTask) createJSONKeyStats(ctx context.Context,
 				MemorySize:             statsResult.MemSize,
 				LogSize:                logSize,
 			}
+			mu.Lock()
+			jsonKeyIndexStats[field.GetFieldID()] = stats
 			mu.Unlock()
 
 			log.Info(ctx, "field enable json key index, create json key index done",
