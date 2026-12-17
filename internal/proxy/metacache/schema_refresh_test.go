@@ -27,7 +27,7 @@ func TestMetaCacheMissRefreshesSchemaBeforePublication(t *testing.T) {
 	require.NoError(t, err)
 	description := "before alter"
 	var describes, refreshes int
-	p = mockey.Mock((*MetaCache).describeCollection).To(func(*MetaCache, context.Context, string, string, int64) (*milvuspb.DescribeCollectionResponse, *etcdpb.SplitRoutingImage, error) {
+	p = mockey.Mock((*MetaCache).describeCollection).To(func(*MetaCache, context.Context, string, string, int64) (*milvuspb.DescribeCollectionResponse, *etcdpb.ShardRoutingImage, error) {
 		describes++
 		return &milvuspb.DescribeCollectionResponse{
 			CollectionID: 1, DbName: "default", VirtualChannelNames: []string{"p_1v0"},
