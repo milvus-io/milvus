@@ -65,12 +65,8 @@ func TestLoadCallbacksRecordDemandAfterBroadcast(t *testing.T) {
 				server := newAutoscalePrecheckTestServer(t, cluster)
 				broker := meta.NewMockBroker(t)
 				server.broker = broker
-				broker.EXPECT().DescribeCollection(mock.Anything, autoscalePrecheckTestCollectionID).
-					Return(newAutoscalePrecheckTestRequest().CollectionInfo, nil).Once()
-				if !loadPartitions {
-					broker.EXPECT().GetPartitions(mock.Anything, autoscalePrecheckTestCollectionID).
-						Return([]int64{autoscalePrecheckTestPartitionID}, nil).Once()
-				}
+				broker.EXPECT().GetPartitions(mock.Anything, autoscalePrecheckTestCollectionID).
+					Return([]int64{autoscalePrecheckTestPartitionID}, nil).Once()
 				totalMemory := uint64(8192)
 				if scenario == "precheck rejection" {
 					totalMemory = 1024
@@ -92,7 +88,8 @@ func TestLoadCallbacksRecordDemandAfterBroadcast(t *testing.T) {
 				mockey.Mock(job.GenerateAlterLoadConfigMessage).Return(msg, nil).Build()
 				bapi := mock_broadcaster.NewMockBroadcastAPI(t)
 				bapi.EXPECT().Close().Return().Once()
-				mockey.Mock((*Server).startBroadcastWithCollectionIDLock).Return(bapi, nil).Build()
+				mockey.Mock((*Server).startBroadcastWithCollectionIDLock).
+					Return(bapi, newAutoscalePrecheckTestRequest().CollectionInfo, nil).Build()
 
 				memoryCounter := metrics.QueryCoordLoadDemandMemoryBytes.WithLabelValues(meta.DefaultResourceGroupName)
 				diskCounter := metrics.QueryCoordLoadDemandDiskBytes.WithLabelValues(meta.DefaultResourceGroupName)

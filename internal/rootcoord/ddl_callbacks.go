@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
@@ -27,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v2/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v2/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v2/streaming/util/message/ce"
+	"github.com/milvus-io/milvus/pkg/v2/util"
 	"github.com/milvus-io/milvus/pkg/v2/util/merr"
 	"github.com/milvus-io/milvus/pkg/v2/util/typeutil"
 )
@@ -177,13 +179,85 @@ func (*Core) startBroadcastWithCollectionLock(ctx context.Context, dbName string
 	return broadcaster, nil
 }
 
+const maxBroadcastLockRetries = 5
+
+func normalizeDBName(dbName string) string {
+	if dbName == "" {
+		return util.DefaultDBName
+	}
+	return dbName
+}
+
+func resolveCollectionDBName(coll *model.Collection, fallbackDBName string) string {
+	if coll != nil && coll.DBName != "" {
+		return coll.DBName
+	}
+	return normalizeDBName(fallbackDBName)
+}
+
 // startBroadcastWithAliasOrCollectionLock starts a broadcast with alias or collection lock.
 // Some API like AlterCollection can be called with alias or collection name,
 // so we need to get the real collection name to add resource key lock.
 func (c *Core) startBroadcastWithAliasOrCollectionLock(ctx context.Context, dbName string, collectionNameOrAlias string) (broadcaster.BroadcastAPI, error) {
-	coll, err := c.meta.GetCollectionByName(ctx, dbName, collectionNameOrAlias, typeutil.MaxTimestamp)
-	if err != nil {
-		return nil, merr.Wrap(err, "failed to get collection by name")
+	bapi, _, err := c.startBroadcastWithAliasOrCollectionLockVerified(ctx, dbName, collectionNameOrAlias)
+	return bapi, err
+}
+
+// startBroadcastWithAliasOrCollectionLockVerified resolves collectionNameOrAlias,
+// acquires the exclusive collection broadcast lock on the resolved (dbName, realName),
+// and re-reads metadata under the lock to verify the lock key still matches the target.
+//
+// If the target collection ID changes (for example, AlterAlias retargets the alias to a
+// different collection or the collection is dropped and recreated), it releases the lock
+// and fails immediately so the caller never operates on a different collection.
+// If the same collection ID was renamed while waiting for the lock, it releases the
+// stale lock and retries up to maxBroadcastLockRetries times.
+func (c *Core) startBroadcastWithAliasOrCollectionLockVerified(
+	ctx context.Context,
+	dbName string,
+	collectionNameOrAlias string,
+) (broadcaster.BroadcastAPI, *model.Collection, error) {
+	var targetCollID int64
+	for attempt := 0; attempt < maxBroadcastLockRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+
+		collBefore, err := c.meta.GetCollectionByName(ctx, dbName, collectionNameOrAlias, typeutil.MaxTimestamp)
+		if err != nil {
+			return nil, nil, merr.Wrap(err, "failed to get collection by name")
+		}
+		if attempt == 0 {
+			targetCollID = collBefore.CollectionID
+		} else if collBefore.CollectionID != targetCollID {
+			return nil, nil, merr.WrapErrServiceInternalMsg("collection or alias target changed while acquiring broadcast lock")
+		}
+
+		lockedDB := resolveCollectionDBName(collBefore, dbName)
+		lockedName := collBefore.Name
+		lockedID := collBefore.CollectionID
+
+		bapi, err := c.startBroadcastWithCollectionLock(ctx, lockedDB, lockedName)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		collAfter, err := c.meta.GetCollectionByName(ctx, dbName, collectionNameOrAlias, typeutil.MaxTimestamp)
+		if err != nil {
+			bapi.Close()
+			return nil, nil, err
+		}
+		if collAfter.CollectionID != lockedID {
+			bapi.Close()
+			return nil, nil, merr.WrapErrServiceInternalMsg("collection or alias target changed while acquiring broadcast lock")
+		}
+		if resolveCollectionDBName(collAfter, dbName) == lockedDB && collAfter.Name == lockedName {
+			return bapi, collAfter, nil
+		}
+
+		// Same collection ID was renamed while waiting for the lock; release the stale
+		// lock key and retry with fresh metadata.
+		bapi.Close()
 	}
-	return c.startBroadcastWithCollectionLock(ctx, dbName, coll.Name)
+	return nil, nil, merr.WrapErrServiceInternalMsg("collection name changed concurrently while acquiring broadcast lock")
 }
