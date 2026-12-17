@@ -26,12 +26,12 @@ LoadExecutionContext::InstallLocalTextIndexes() {
         segment.CreateTextIndexWithSchema(
             field_id, schema_snapshot, build, op_ctx, committer);
         segment.RecordTextIndexCreated(segment_load_info, field_id);
-        committer.Commit(
-            [&](RuntimeResourceState&, PublishedSegmentState& staged_state) {
-                staged_state.load_info =
-                    std::make_shared<const SegmentLoadInfo>(segment_load_info);
-            });
     }
+    auto snapshot = std::make_shared<const SegmentLoadInfo>(segment_load_info);
+    committer.Commit(
+        [&](RuntimeResourceState&, PublishedSegmentState& staged_state) {
+            staged_state.load_info = std::move(snapshot);
+        });
 }
 
 namespace {
