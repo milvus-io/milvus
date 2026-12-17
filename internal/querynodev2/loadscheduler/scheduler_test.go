@@ -169,6 +169,39 @@ func TestOldestTaskGetsNinthDispatch(t *testing.T) {
 	require.Equal(t, 0, order[8])
 }
 
+func TestPriorityResetsAfterReadyQueueDrains(t *testing.T) {
+	s, pool := newTestScheduler(t, 1, 8)
+	slot, ok := pool.TryAcquireSlot()
+	require.True(t, ok)
+	for i := 0; i < 7; i++ {
+		submit(t, s, 0, &testPrepared{})
+	}
+	started, resume := make(chan struct{}), make(chan struct{})
+	_, last := submit(t, s, 0, &testPrepared{execute: func(ctx context.Context) error {
+		close(started)
+		select {
+		case <-resume:
+		case <-ctx.Done():
+		}
+		return ctx.Err()
+	}})
+	slot.Release()
+	receive(t, started)
+
+	// Both tasks arrive after the ready queue emptied on the eighth dispatch.
+	order := make(chan int, 2)
+	for _, priority := range []int{-10, 10} {
+		submit(t, s, priority, &testPrepared{execute: func(context.Context) error {
+			order <- priority
+			return nil
+		}})
+	}
+	close(resume)
+	require.NoError(t, receive(t, last))
+	require.Equal(t, 10, receive(t, order))
+	require.Equal(t, -10, receive(t, order))
+}
+
 func TestCapacityRetryKeepsPlanAndSkipsBlockedTask(t *testing.T) {
 	s, pool := newTestScheduler(t, 1, 2)
 	occupied, ok := pool.TryAcquireSlot()

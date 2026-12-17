@@ -189,9 +189,8 @@ func (p *Permit) Submit(priority int, prepared Prepared, complete func(error)) (
 	t.priority = priority
 	t.prepared = prepared
 	t.complete = complete
-	t.state = waiting
 	t.metrics.beginTask()
-	heap.Push(&s.ready, t)
+	s.enqueueReadyLocked(t)
 	s.Notify()
 	return &Handle{task: t}, nil
 }
@@ -340,6 +339,15 @@ func (s *Scheduler) run() {
 	}
 }
 
+func (s *Scheduler) enqueueReadyLocked(t *task) {
+	// Only tasks waiting in the same backlog share a fairness counter.
+	if s.ready.Len() == 0 {
+		s.selections = 0
+	}
+	t.state = waiting
+	heap.Push(&s.ready, t)
+}
+
 func (s *Scheduler) dispatch() bool {
 	s.mu.Lock()
 	if s.closed {
@@ -349,8 +357,7 @@ func (s *Scheduler) dispatch() bool {
 	now := time.Now()
 	for s.retry.Len() > 0 && !s.retry.tasks[0].retry.at.After(now) {
 		t := heap.Pop(&s.retry).(*task)
-		t.state = waiting
-		heap.Push(&s.ready, t)
+		s.enqueueReadyLocked(t)
 	}
 	if s.ready.Len() == 0 {
 		s.endPoolBlockedLocked(nil)
@@ -449,10 +456,9 @@ func (s *Scheduler) dispatch() bool {
 			if errors.As(err, &oversized) {
 				t.retry.oversizedRefusals++
 				if t.retry.oversizedRefusals >= 2 {
-					t.state = waiting
 					s.exclusive, s.draining = t, oversized
 					t.retry.at = time.Now().Add(time.Second)
-					heap.Push(&s.ready, t)
+					s.enqueueReadyLocked(t)
 					s.mu.Unlock()
 					return true
 				}
@@ -571,8 +577,7 @@ func (s *Scheduler) retryBytesLocked(remaining uint64) {
 	}
 	if best != nil {
 		heap.Remove(&s.retry, best.index)
-		best.state = waiting
-		heap.Push(&s.ready, best)
+		s.enqueueReadyLocked(best)
 	}
 }
 
