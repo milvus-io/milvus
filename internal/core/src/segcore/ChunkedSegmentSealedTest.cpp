@@ -1062,8 +1062,9 @@ TEST(test_chunk_segment, EmptyViewScopeRetainsPrimaryKeyMetadata) {
         schema->set_primary_field_id(pk);
         auto layout = std::make_shared<const segcore::SealedFieldLayout>(
             schema, segcore::LoadScope({}));
-        ASSERT_TRUE(layout->get_primary_field_id().has_value());
-        EXPECT_EQ(layout->get_primary_field_id().value(), pk);
+        const auto primary = layout->get_primary_field_id();
+        ASSERT_TRUE(primary.has_value());
+        EXPECT_EQ(primary->get(), pk.get());
         EXPECT_EQ(layout->get_primary_field_type(), type);
         EXPECT_FALSE(layout->IsFieldInLoadScope(pk));
         EXPECT_FALSE(layout->ShouldLoadField(pk));
@@ -2320,7 +2321,7 @@ TEST(test_chunk_segment, VortexReplacementRebuildsSiblingOffsets) {
         ASSERT_TRUE(plan.struct_offsets_to_build.contains("items"));
         const auto& source = plan.struct_offsets_to_build.at("items").source;
         ASSERT_TRUE(source.has_value());
-        EXPECT_EQ(source.value(), child);
+        EXPECT_EQ(source->get(), child.get());
     }
 }
 

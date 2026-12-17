@@ -1134,7 +1134,7 @@ TEST_P(TestLazyManifest, StructOffsetsBuiltBeforePublicationAndDoNotReloadRaw) {
     const auto& source =
         plan->diff.struct_offsets_to_build.begin()->second.source;
     ASSERT_TRUE(source.has_value());
-    EXPECT_EQ(source.value(), label);
+    EXPECT_EQ(source->get(), label.get());
     const auto deferred = DeferredFields(plan->diff);
     EXPECT_TRUE(deferred.contains(ordinary));
     EXPECT_FALSE(deferred.contains(label));
