@@ -712,6 +712,7 @@ LegacyMetadataResolver::ResolveSamples(const LoadExternalManifestOp& external) {
             }
         });
     };
+    const auto first_sample = plan.projections.size();
     bool has_size = false;
     for (const auto& source : supplied) {
         auto& sample = plan.projections.emplace_back();
@@ -731,6 +732,8 @@ LegacyMetadataResolver::ResolveSamples(const LoadExternalManifestOp& external) {
         return;
     }
 
+    // Replace empty samples so their timestamp rows are counted only once.
+    plan.projections.resize(first_sample);
     // Compaction can leave descriptors without sizes. Use the sampled row
     // width first, then the selected schema widths as for missing groups.
     auto& sample = plan.projections.emplace_back();

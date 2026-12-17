@@ -2965,6 +2965,34 @@ TEST_F(SegmentResourceEstimatorTest, ExternalVortexKeepsMetadataWithoutWarmup) {
               cold.profile.added_usage.memory_bytes + 1000);
 }
 
+TEST_F(SegmentResourceEstimatorTest,
+       ExternalFallbackReplacesEmptyTimestampSample) {
+    auto schema = std::make_shared<Schema>();
+    schema->set_external_source("s3://bucket/data");
+    schema->set_external_spec(R"({"format":"parquet"})");
+    schema->set_primary_field_id(schema->AddDebugField("pk", DataType::INT64));
+    schema->AddField(FieldName("ts"),
+                     TimestampFieldID,
+                     DataType::INT64,
+                     false,
+                     std::nullopt);
+    auto layout = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
+    proto::segcore::SegmentLoadInfo info;
+    info.set_storageversion(3);
+    info.set_num_of_rows(10);
+    auto* sample = info.add_estimate_column_groups();
+    sample->set_fieldid(TimestampFieldID.get());
+    sample->add_binlogs()->set_entries_num(10);
+    LoadDiff diff;
+    diff.load_external_manifest = true;
+    diff.column_groups_to_load.push_back({0, {TimestampFieldID}});
+    auto estimate =
+        EstimateLoadDiffResources(SegmentLoadInfo(info, layout), diff, layout);
+    EXPECT_EQ(estimate.resources.timestamp_memory_bytes, 80);
+    EXPECT_EQ(estimate.profile.added_usage.memory_bytes, 80);
+}
+
 TEST_F(SegmentResourceEstimatorTest, ExternalMarginRequiresRawRead) {
     auto schema = std::make_shared<Schema>();
     schema->set_external_source("s3://bucket/data");
