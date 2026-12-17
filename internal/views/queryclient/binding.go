@@ -57,6 +57,9 @@ type boundRead struct {
 }
 
 func (c *viewQueryClient) lookupCollection(ctx context.Context, req *ReadRequest) (*CollectionMetadata, error) {
+	if c.cfg.MetadataProvider == nil {
+		return nil, merr.WrapErrServiceInternalMsg("read requires a metadata provider")
+	}
 	meta, err := c.cfg.MetadataProvider.ResolveCollection(ctx, req.DBName, req.CollectionName)
 	if err == nil && meta == nil {
 		return nil, merr.WrapErrServiceUnavailableMsg("collection metadata is not ready for %s", req.CollectionName)
@@ -88,7 +91,7 @@ func (c *viewQueryClient) resolveReadBinding(ctx context.Context, req readSpec, 
 		meta, err = c.lookupCollection(ctx, req.ReadRequest)
 		// The scheduler falls back to the cluster clock if the Strong/default
 		// TTL probe fails. The subsequent binding still needs valid metadata.
-		if err != nil && ctx.Err() == nil && req.needsTTLProbe() {
+		if err != nil && c.cfg.MetadataProvider != nil && ctx.Err() == nil && req.needsTTLProbe() {
 			if t.BeginTs, err = c.allocTimestamp(ctx); err != nil {
 				return nil, err
 			}
@@ -109,6 +112,7 @@ func (c *viewQueryClient) resolveReadBinding(ctx context.Context, req readSpec, 
 		DBName:                 cmp.Or(meta.DBName, req.DBName),
 		ResolvedCollectionName: cmp.Or(meta.CollectionName, meta.Schema.GetName(), req.CollectionName),
 		CollectionID:           meta.CollectionID,
+		VChannels:              meta.VChannels,
 		ReadSchema:             meta.Schema.CollectionSchema,
 		ConsistencyLevel:       t.Level,
 		IsIterator:             req.Iterator != nil,

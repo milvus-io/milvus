@@ -141,7 +141,7 @@ func TestPercentilePageAndRetainedCandidates(t *testing.T) {
 			}
 			var b dag.Builder
 			in := dag.AddInput[*frame.QueryBatch](&b, "batch")
-			out := dag.Add(&b, QueryPercentileAggNode("percentile", in, spec, tc.order, tc.limit, tc.offset, rescan))
+			out := dag.Add(&b, QueryPercentileAggNode("percentile", in, spec, tc.order, tc.limit, tc.offset, func(*frame.QueryMeta) agg.PercentileRescan { return rescan }))
 			f, err := run(t, &b, in.Bind(batch), out)
 			require.Equal(t, tc.calls, calls)
 			if tc.fail {

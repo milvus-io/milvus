@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/util/reduce"
+	"github.com/milvus-io/milvus/internal/util/reduce/orderby"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -1932,6 +1933,7 @@ func Test_queryTask_createPlan(t *testing.T) {
 	t.Run("query without expression", func(t *testing.T) {
 		schema := mustNewSchemaInfo(collSchema)
 		tsk := &QueryTask{
+			queryParams: &queryParams{},
 			request: &milvuspb.QueryRequest{
 				OutputFields: []string{"Int64"},
 			},
@@ -1945,7 +1947,8 @@ func Test_queryTask_createPlan(t *testing.T) {
 		schema := mustNewSchemaInfo(collSchema)
 
 		tsk := &QueryTask{
-			schema: schema,
+			queryParams: &queryParams{},
+			schema:      schema,
 			request: &milvuspb.QueryRequest{
 				OutputFields: []string{"a"},
 				Expr:         "b > 2",
@@ -1959,7 +1962,8 @@ func Test_queryTask_createPlan(t *testing.T) {
 		schema := mustNewSchemaInfo(collSchema)
 
 		tsk := &QueryTask{
-			schema: schema,
+			queryParams: &queryParams{},
+			schema:      schema,
 			request: &milvuspb.QueryRequest{
 				OutputFields: []string{"b"},
 				Expr:         "a > 2",
@@ -2241,4 +2245,17 @@ func TestQueryTaskIteratorByPrimaryKey(t *testing.T) {
 	require.Equal(t, task.request.GuaranteeTimestamp, task.GetMvccTimestamp())
 	require.Equal(t, tsoutil.ComposeTSByTime(snapshot.Add(-time.Minute)), task.GetCollectionTtlTimestamps())
 	require.True(t, task.GetReduceStopForBest())
+}
+
+var (
+	translateToOutputFieldIDs = queryclient.TranslateToOutputFieldIDs
+	filterSystemFields        = queryclient.FilterSystemFields
+)
+
+func translateOrderByFields(fields []string, groups []int64, schema *schemapb.CollectionSchema) ([]*planpb.OrderByField, error) {
+	specs, err := orderby.ParseFieldSpecs(fields)
+	if err != nil {
+		return nil, err
+	}
+	return queryclient.TranslateOrderByFields(specs, groups, schema)
 }

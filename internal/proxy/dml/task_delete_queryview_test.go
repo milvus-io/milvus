@@ -83,7 +83,9 @@ func TestComplexDeleteQueryViewBatch(t *testing.T) {
 					response.Results[1].Ids = nil
 				}
 			}
-			client := queryclient.NewLegacyViewQueryClient(queryclient.ViewQueryClientConfig{}, nil, nil, nil)
+			host := &dmlReadHost{meta: &queryclient.CollectionMetadata{Schema: schema, CollectionID: 10, PartitionIDs: map[string]int64{"p": 11}}}
+			client := queryclient.NewViewQueryClient(queryclient.ViewQueryClientConfig{MetadataProvider: host, TSOProvider: host, LoadInfoClient: &mocks.MockMixCoordClient{}}, nil, nil, nil)
+			t.Cleanup(client.Close)
 			var captured *internalpb.RetrieveRequest
 			query := mockey.Mock(mockey.GetMethod(client.Legacy(), "Query")).To(func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
 				captured = proto.Clone(req.Req).(*internalpb.RetrieveRequest)
@@ -137,14 +139,13 @@ func TestComplexDeleteQueryViewBatch(t *testing.T) {
 			defer produce.UnPatch()
 
 			runner := &DeleteRunner{
-				node:   &mockUpsertNode{mixCoord: &mocks.MockMixCoordClient{}},
-				req:    &milvuspb.DeleteRequest{CollectionName: "batch_delete", ConsistencyLevel: commonpb.ConsistencyLevel_Strong},
+				req:    &milvuspb.DeleteRequest{CollectionName: "batch_delete", Expr: "value < 3", PartitionName: "p", ConsistencyLevel: commonpb.ConsistencyLevel_Strong},
 				result: &milvuspb.MutationResult{Status: merr.Success()},
 				schema: schema, plan: plan, dbID: 9, collectionID: 10, partitionIDs: []int64{11},
-				idAllocator: &allocator.IDAllocator{}, tsoAllocatorIns: &mockTsoAllocator{}, limiter: &limiterMock{},
+				idAllocator: &allocator.IDAllocator{}, limiter: &limiterMock{},
 				// No legacy LB: falling back to GetShardLeaders would fail this test.
 			}
-			runner.SetViewQueryClient(client)
+			runner.viewQueryClient = client
 			runner.EnableQueryReadUsage()
 			runner.EnableWriteUsage()
 			err = runner.Run(ctx)
@@ -236,6 +237,8 @@ func TestComplexDeleteQueryViewReplansEachAttempt(t *testing.T) {
 		}})
 	}
 	retired, current := newSchema(7, 101), newSchema(8, 102)
+	partition := mockey.Mock((*MockCache).GetPartitionID).Return(int64(11), nil).Build()
+	defer partition.UnPatch()
 
 	cache := NewMockCache(t)
 	cache.EXPECT().GetDatabaseInfo(mock.Anything, "db").Return(&databaseInfo{DBID: 9}, nil)
@@ -243,16 +246,17 @@ func TestComplexDeleteQueryViewReplansEachAttempt(t *testing.T) {
 	cache.EXPECT().GetCollectionInfo(mock.Anything, "db", "tenant", int64(10)).Return(&collectionInfo{
 		CollID: 10, VChannels: []string{"v-retired"}, Schema: retired,
 	}, nil).Once()
-	cache.EXPECT().GetCollectionInfo(mock.Anything, "db", "tenant", int64(10)).Return(&collectionInfo{
-		CollID: 10, VChannels: []string{"v-current"}, Schema: current,
-	}, nil).Once()
-
-	client := queryclient.NewLegacyViewQueryClient(queryclient.ViewQueryClientConfig{}, nil, nil, nil)
+	host := &dmlReadHost{
+		meta: &queryclient.CollectionMetadata{CollectionID: 10, Schema: retired, VChannels: []string{"v-retired"}, PartitionIDs: map[string]int64{"p": 11}},
+		next: &queryclient.CollectionMetadata{CollectionID: 10, Schema: current, VChannels: []string{"v-current"}, PartitionIDs: map[string]int64{"p": 12}},
+	}
+	client := host.client(t, nil)
 	var reads []*queryclient.LegacyQueryRequest
 	query := mockey.Mock(mockey.GetMethod(client.Legacy(), "Query")).To(func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
-		reads = append(reads, req)
+		snapshot := *req
+		reads = append(reads, &snapshot)
 		if len(reads) == 1 {
-			return nil, merr.WrapErrServiceInternalMsg("read failed")
+			return nil, merr.Wrap(merr.ErrQueryViewNotReady, "read failed")
 		}
 		return &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{
 			{Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2}}}}, AllRetrieveCount: 2},
@@ -270,19 +274,18 @@ func TestComplexDeleteQueryViewReplansEachAttempt(t *testing.T) {
 	defer produce.UnPatch()
 
 	runner := &DeleteRunner{
-		node: &mockUpsertNode{retryOnce: true}, metaCache: cache,
+		metaCache: cache,
 		req: &milvuspb.DeleteRequest{
-			DbName: "db", CollectionName: "tenant", Expr: "value < {limit}",
+			DbName: "db", CollectionName: "tenant", Expr: "value < {limit}", PartitionName: "p",
 			ExprTemplateValues: map[string]*schemapb.TemplateValue{"limit": {Val: &schemapb.TemplateValue_Int64Val{Int64Val: 3}}},
 		},
-		idAllocator: &mockIDAllocatorInterface{}, tsoAllocatorIns: &mockTsoAllocator{},
+		idAllocator: &mockIDAllocatorInterface{},
 	}
-	runner.SetViewQueryClient(client)
+	runner.viewQueryClient = client
 
 	before := featureCounts()
 	require.NoError(t, runner.Init(ctx))
-	// What the first attempt resolved must not survive into the replan.
-	runner.partitionIDs = []int64{11}
+	require.Equal(t, []int64{11}, runner.partitionIDs)
 	require.NoError(t, runner.Run(ctx))
 
 	counted := featureDelta(before, featureCounts())
@@ -295,7 +298,7 @@ func TestComplexDeleteQueryViewReplansEachAttempt(t *testing.T) {
 	require.EqualValues(t, 7, reads[0].Req.GetSchemaVersion())
 	require.EqualValues(t, 8, reads[1].Req.GetSchemaVersion())
 	require.Equal(t, []int64{11}, reads[0].Req.GetPartitionIDs())
-	require.Empty(t, reads[1].Req.GetPartitionIDs())
+	require.Equal(t, []int64{12}, reads[1].Req.GetPartitionIDs())
 	require.Same(t, current.CollectionSchema, reads[1].Schema)
 	require.Greater(t, reads[1].BarrierMVCC, reads[0].BarrierMVCC)
 	require.Equal(t, reads[1].BarrierMVCC, reads[1].Req.GetGuaranteeTimestamp())
@@ -309,24 +312,19 @@ func TestComplexDeleteQueryViewReplansEachAttempt(t *testing.T) {
 	require.EqualValues(t, 2, runner.AllQueryCnt())
 }
 
-func TestComplexDeleteQueryViewRequiresQueryRunner(t *testing.T) {
-	runner := &DeleteRunner{node: &mockTaskNode{}}
+func TestComplexDeleteRequiresViewQueryClient(t *testing.T) {
+	runner := &DeleteRunner{}
 	err := runner.complexDelete(t.Context())
 	require.ErrorIs(t, err, merr.ErrServiceInternal)
 	require.ErrorContains(t, err, "view query client is not initialized")
-	runner.SetViewQueryClient(&testViewQueryClient{})
-	require.ErrorIs(t, runner.complexDelete(context.Background()), merr.ErrServiceInternal)
 }
 
 // A drop and recreate, or an alias reassignment, must not redirect the delete.
 func TestComplexDeleteRetryRejectsReplacementCollection(t *testing.T) {
-	cache := NewMockCache(t)
-	cache.EXPECT().GetDatabaseInfo(mock.Anything, "db").Return(&databaseInfo{DBID: 9}, nil)
-	cache.EXPECT().GetCollectionID(mock.Anything, "db", "tenant").Return(int64(11), nil)
+	host := &dmlReadHost{meta: &queryclient.CollectionMetadata{CollectionID: 11}}
 	runner := &DeleteRunner{
-		node: &mockUpsertNode{}, metaCache: cache,
 		req:          &milvuspb.DeleteRequest{DbName: "db", CollectionName: "tenant", Expr: "value < 3"},
-		collectionID: 10, readAttempted: true, viewQueryClient: &testViewQueryClient{},
+		collectionID: 10, viewQueryClient: host.client(t, nil),
 	}
 
 	require.ErrorIs(t, runner.complexDelete(t.Context()), merr.ErrCollectionNotFound)

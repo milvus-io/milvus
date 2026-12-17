@@ -245,18 +245,10 @@ func TestProxyByteUsageMutations(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			legacy, _ := configureByteUsage(t, true, false)
 			env := newDMLAutoLoadEnv(t, "hot", tc.autoID)
-			// The fixture replaces query rendering and the upsert append. Supply
-			// the completed lookup and skip the insert append as well.
+			// Charge the standalone lookup and skip the insert append.
 			lookup := &internalpb.QueryReadUsage{DataBytes: 61}
 			env.client.server.retrieveResult.CostAggregation = &internalpb.CostAggregation{QueryReadUsage: lookup}
 			env.client.server.retrieveResult.AllRetrieveCount = 19
-			read := mockey.Mock((*queryTask).ReadUsage).To(func(qt *queryTask) *internalpb.QueryReadUsage {
-				if qt.GetCollectQueryReadUsage() {
-					return lookup
-				}
-				return nil
-			}).Build()
-			defer read.UnPatch()
 			insert := mockey.Mock((*insertTask).Execute).Return(nil).Build()
 			defer insert.UnPatch()
 

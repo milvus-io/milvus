@@ -209,18 +209,6 @@ func fillFieldPropertiesOnly(columns []*schemapb.FieldData, schema *schemaInfo) 
 	return nil
 }
 
-func translatePkOutputFields(schema *schemapb.CollectionSchema) ([]string, []int64) {
-	pkNames := []string{}
-	fieldIDs := []int64{}
-	for _, field := range schema.Fields {
-		if field.IsPrimaryKey {
-			pkNames = append(pkNames, field.GetName())
-			fieldIDs = append(fieldIDs, field.GetFieldID())
-		}
-	}
-	return pkNames, fieldIDs
-}
-
 func checkFieldsDataBySchema(ctx context.Context, allFields []*schemapb.FieldSchema, schema *schemapb.CollectionSchema, insertMsg *msgstream.InsertMsg, inInsert bool) error {
 	log := mlog.With(mlog.String("collection", schema.GetName()))
 	primaryKeyNum := 0

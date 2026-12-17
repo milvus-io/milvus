@@ -94,6 +94,7 @@ type RetryHooks struct {
 // timing, cold-read and retry counters by the supplied context.
 type ObservabilityHooks struct {
 	OnReadiness func(context.Context)
+	OnAvailable func(context.Context)
 	OnLoad      func(context.Context)
 	OnReady     func(context.Context)
 	OnRetry     func(context.Context, error)
@@ -140,13 +141,9 @@ func (c *viewQueryClient) Statistics(ctx context.Context, req *StatisticsRequest
 	return c.legacy.Statistics(ctx, req.CollectionID, &viewpb.StatisticsRequest{PartitionIds: req.PartitionIDs}, req.BarrierMVCC)
 }
 
-// The public read entry points stay explicit until their DAG compilers land.
+// Search and ExplainSearch keep the legacy path until the Search compiler lands.
 func (c *viewQueryClient) Search(context.Context, *SearchRequest) (*frame.SearchResponse, error) {
 	return nil, merr.WrapErrServiceUnimplemented(status.Error(codes.Unimplemented, "standalone Search"))
-}
-
-func (c *viewQueryClient) Query(context.Context, *QueryRequest) (*frame.QueryResponse, error) {
-	return nil, merr.WrapErrServiceUnimplemented(status.Error(codes.Unimplemented, "standalone Query"))
 }
 
 func (c *viewQueryClient) ExplainSearch(context.Context, *SearchRequest) (*planparserv2.PlanExplanation, error) {

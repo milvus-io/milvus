@@ -25,9 +25,9 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/agg"
 	"github.com/milvus-io/milvus/internal/util/function/chain"
-	"github.com/milvus-io/milvus/internal/util/queryutil"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/util/reduce/orderby"
+	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/internal/views/queryclient/dag"
 	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
 	"github.com/milvus-io/milvus/internal/views/queryclient/nodes"
@@ -61,61 +61,19 @@ func NewQueryPipeline(
 	rescanPercentile agg.PercentileRescan,
 	postProcessPlan *chain.QueryPostProcessPlan,
 ) (*QueryPipeline, error) {
-	grouped := len(groupByFieldIDs) > 0 || len(aggregates) > 0
-	ordered := len(orderByFields) > 0
-	if postProcessPlan != nil && (grouped || ordered) {
-		return nil, merr.WrapErrServiceInternalMsg("PostProcess requires a plain Query pipeline")
-	}
-	order := nodes.OrderSpec{Fields: orderByFields}
-	if grouped && ordered {
-		positions, err := queryutil.ComputeGroupByOrderPositions(orderByFields, groupByFieldIDs, aggregates)
-		if err != nil {
-			return nil, err
-		}
-		order.Positions = positions
-	}
-	group := nodes.GroupSpec{Schema: schema, GroupByFieldIDs: groupByFieldIDs, Aggregates: aggregates, OutputMap: outputMap}
 	var b dag.Builder
 	input := dag.AddInput[*frame.QueryBatch](&b, "input")
 	p := &QueryPipeline{input: input, schema: schema, outputFieldIDs: outputFieldIDs}
-	var output dag.Ref[*frame.QueryFrame]
 	if agg.HasPercentile(aggregates) {
-		// The percentile reducer pages groups together with their rescan state.
-		p.name, p.purpose = "proxy-query-percentile", frame.QueryPercentile
-		output = dag.Add(&b, nodes.QueryPercentileAggNode(queryutil.OpReduceByGroups, input, group, order, limit, offset, rescanPercentile))
-	} else {
-		switch {
-		case grouped:
-			p.name = "proxy-query-groupby"
-			if ordered {
-				p.name = "proxy-query-groupby-orderby"
-			}
-			output = dag.Add(&b, nodes.QueryGroupAggNode(queryutil.OpReduceByGroups, input, group, ordered))
-		case ordered:
-			p.name = "proxy-query-orderby"
-			output = dag.Add(&b, nodes.QueryMergeNode(queryutil.OpConcatAndCheckPK, input, nodes.MergeSpec{Mode: frame.QueryOrderBy, Schema: schema}))
-		default:
-			p.name = "proxy-query-plain"
-			output = dag.Add(&b, nodes.QueryMergeNode(queryutil.OpReduceByPK, input, nodes.MergeSpec{
-				Mode: frame.QueryPlain, Schema: schema, ReduceType: reduceType, Limit: limit, Offset: offset,
-			}))
-		}
-		if ordered {
-			output = dag.Add(&b, nodes.QueryOrderByNode(queryutil.OpOrderByLimit, output, order, offset+limit))
-		}
-		if grouped || ordered {
-			output = dag.Add(&b, nodes.QuerySliceNode(queryutil.OpSlice, output, limit, offset))
-		}
-		if ordered {
-			output = dag.Add(&b, nodes.QueryRemapNode(queryutil.OpRemap, output, outputFieldIDs, outputMap))
-		}
-		if !grouped {
-			output = dag.Add(&b, nodes.QueryComplementFieldsNode("complement_fields", output, schema))
-		}
-		if postProcessPlan != nil {
-			output = dag.Add(&b, nodes.QueryPostProcessNode("post_process", output, postProcessPlan))
-		}
+		p.purpose = frame.QueryPercentile
 	}
+	output, name, err := queryclient.AddQueryReduction(&b, input, schema, limit, offset, reduceType, orderByFields,
+		groupByFieldIDs, aggregates, outputMap, outputFieldIDs,
+		func(*frame.QueryMeta) agg.PercentileRescan { return rescanPercentile }, postProcessPlan)
+	if err != nil {
+		return nil, err
+	}
+	p.name = name
 	graph, err := b.Build(output.NodeID())
 	if err != nil {
 		return nil, err

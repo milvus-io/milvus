@@ -25,6 +25,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -85,7 +86,7 @@ func TestQueryChainPlanRejectsUnsupportedQueryModes(t *testing.T) {
 		"aggregate":     func(t *QueryTask) { t.plan.GetQuery().Aggregates = []*planpb.Aggregate{{}} },
 		"order_by":      func(t *QueryTask) { t.plan.GetQuery().OrderByFields = []*planpb.OrderByField{{FieldId: 100}} },
 		"iterator":      func(t *QueryTask) { t.queryParams.isIterator = true },
-		"calc_distance": func(t *QueryTask) { t.queryParams.calcDistance = &calcDistanceSpec{} },
+		"calc_distance": func(t *QueryTask) { t.queryParams.calcDistance = &queryclient.CalcDistanceRequest{} },
 	} {
 		for _, pb := range []*schemapb.FunctionChain{queryStageTestChain(), queryPostProcessTestChain()} {
 			t.Run(name+"/"+pb.GetStage().String(), func(t *testing.T) {
@@ -337,4 +338,23 @@ func TestQueryRejectsDuplicateExportingChainNames(t *testing.T) {
 		post.OutputColumns = nil
 		require.NoError(t, task.prepareQueryFunctionChains())
 	}
+}
+
+func (t *QueryTask) prepareQueryFunctionChains() error {
+	if len(t.request.GetFunctionChains()) == 0 {
+		return nil
+	}
+	if t.plan.GetQuery() == nil || t.schema == nil || t.queryParams == nil {
+		return merr.WrapErrServiceInternalMsg("Query chain preparation requires a query plan, schema and query params")
+	}
+	req, err := t.projectionRequest()
+	if err != nil {
+		return err
+	}
+	p := queryclient.QueryProjection{Fields: t.translatedOutputFields, DynamicFields: t.userDynamicFields}
+	if err := p.PrepareFunctionChains(req, t.schema, t.plan); err != nil {
+		return err
+	}
+	t.postProcessPlan = p.PostProcess
+	return nil
 }

@@ -31,18 +31,17 @@ import (
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 type statsClient struct {
-	queryclient.LegacyClient
+	queryclient.ViewQueryClient
 	err error
 }
 
-func (c *statsClient) Statistics(context.Context, int64, *viewpb.StatisticsRequest, uint64) (int64, error) {
+func (c *statsClient) Statistics(context.Context, *queryclient.StatisticsRequest) (int64, error) {
 	return 17, c.err
 }
 
@@ -142,7 +141,7 @@ func (s *StatisticTaskSuite) GetStatisticsTask(ctx context.Context) *GetStatisti
 			CollectionName: s.collectionName,
 		},
 		mixc:            s.mixc,
-		viewQueryClient: &fakeLegacyViewQueryClient{legacy: s.legacy},
+		viewQueryClient: s.legacy,
 	}
 }
 

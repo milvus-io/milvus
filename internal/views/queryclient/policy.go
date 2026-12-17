@@ -36,6 +36,7 @@ const (
 type readPolicy struct {
 	readSpec
 	RetryHooks
+	parent    *boundRead
 	build     func(context.Context, int, *boundRead) (dag.Attempt, error)
 	onSuccess func(context.Context, *dag.RunResult) (bool, error)
 }
@@ -57,9 +58,10 @@ type readExecution struct {
 func (c *viewQueryClient) runWithPolicy(ctx context.Context, policy readPolicy) (*dag.RunResult, error) {
 	r := &readExecution{viewQueryClient: c, readPolicy: policy, backoff: 200 * time.Millisecond}
 	attempts := maxReadAttempts
-	if policy.Time.hasRetainedPlans() {
+	if policy.parent != nil || policy.Time.hasRetainedPlans() {
 		// A rescan cannot reselect a view. Propagate failure to the parent.
 		attempts = 1
+		r.bound = policy.parent
 	} else if !policy.kind.isDML() {
 		r.autoLoad = c.cfg.AutoLoader != nil && c.cfg.AutoLoader.Enabled()
 	}
@@ -84,6 +86,9 @@ func (r *readExecution) autoLoadEnabled() bool {
 
 // Readiness waits happen inside WrapRetryLoop but outside the DML slot.
 func (r *readExecution) attempt(ctx context.Context, run func(context.Context) error) error {
+	if r.parent != nil {
+		return run(ctx)
+	}
 	r.loadFailed, r.readStarted = false, false
 	observer := r.cfg.Observer
 	if observer.OnReadiness != nil {
@@ -114,6 +119,9 @@ func (r *readExecution) ensureReady(ctx context.Context) error {
 			r.meta = meta
 		}
 		available, err := r.HasAvailableReplicas(ctx, r.meta.VChannels)
+		if err == nil && available && r.cfg.Observer.OnAvailable != nil {
+			r.cfg.Observer.OnAvailable(ctx)
+		}
 		if err != nil || available {
 			return err
 		}

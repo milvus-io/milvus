@@ -27,8 +27,11 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/proxy/scheduler"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
+	"github.com/milvus-io/milvus/internal/views/queryclient"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/extension"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -111,4 +114,52 @@ func TestDQLSchedulerTimestampAllocation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStandaloneQueryAdmission(t *testing.T) {
+	paramtable.Init()
+	ctx := t.Context()
+	client := queryclient.NewViewQueryClient(queryclient.ViewQueryClientConfig{}, nil, nil, nil)
+	defer client.Close()
+	node := &namespaceRequeryMockNode{client: client}
+	newTask := func(r *milvuspb.QueryRequest) *QueryTask {
+		return NewQueryTask(ctx, node, r, nil, &internalpb.RetrieveRequest{}, node.GetMetaCache(), false)
+	}
+	ns := "tenant"
+	for _, r := range []*milvuspb.QueryRequest{
+		{},
+		{CollectionName: "books", Namespace: &ns},
+		{CollectionName: "books", PartitionNames: []string{""}},
+		{CollectionName: "books", QueryParams: []*commonpb.KeyValuePair{{Key: IgnoreGrowingKey, Value: "not-a-bool"}}},
+		{CollectionName: "books", QueryParams: []*commonpb.KeyValuePair{{Key: LimitKey, Value: "-1"}}},
+		{CollectionName: "books", QueryParams: []*commonpb.KeyValuePair{{Key: OrderByFieldsKey, Value: "id:sideways"}}},
+	} {
+		err := newTask(r).Run(ctx, func(taskmodel.Task) error {
+			t.Error("invalid parameters reached the queue")
+			return nil
+		})
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	}
+	request := &milvuspb.QueryRequest{
+		DbName: "db", CollectionName: "books", Expr: "id > 10", OutputFields: []string{"id"},
+		QueryParams: []*commonpb.KeyValuePair{
+			{Key: LimitKey, Value: "20"},
+			{Key: OffsetKey, Value: "4"},
+			{Key: OrderByFieldsKey, Value: "id:desc:nulls_last"},
+			{Key: common.TimezoneKey, Value: "UTC"},
+			{Key: TimefieldsKey, Value: "year, month"},
+			{Key: CollectionID, Value: "55"},
+		},
+	}
+	task := newTask(request)
+	require.NoError(t, task.PreExecute(ctx))
+	require.EqualValues(t, 55, task.input.CollectionID)
+	require.EqualValues(t, 20, task.input.Limit)
+	require.EqualValues(t, 4, task.input.Offset)
+	require.Equal(t, "UTC", task.input.Timezone)
+	require.Equal(t, []string{"year", "month"}, task.input.Wire.TimeFields)
+	require.Equal(t, []queryclient.OrderByField{{Name: "id", Descending: true}}, task.input.OrderBy)
+	require.Nil(t, task.schema)
+	require.Nil(t, task.plan)
+	require.Nil(t, task.SerializedExprPlan)
 }

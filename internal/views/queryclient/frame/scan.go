@@ -47,6 +47,8 @@ type CompiledQueryPlan struct {
 	Request                *internalpb.RetrieveRequest
 	Binding                *ReadBinding
 	Purpose                QueryPurpose
+	Public                 bool
+	OnScanned              func(QueryMeta)
 	ReduceStreamChunkBytes int
 	MaxOutputSize          int64
 }

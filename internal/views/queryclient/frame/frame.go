@@ -66,6 +66,7 @@ type ShardPlan struct {
 type ReadBinding struct {
 	DBName                  string
 	ResolvedCollectionName  string
+	VChannels               []string
 	CollectionID            int64
 	ReadSchema              *schemapb.CollectionSchema
 	PartitionIDs            []int64
@@ -128,9 +129,10 @@ const (
 
 type QueryMeta struct {
 	ExecutionMeta
-	Purpose   QueryPurpose
-	Public    bool
-	ReadUsage *internalpb.QueryReadUsage // unrounded, nil when not collected
+	AllRetrieveCount int64
+	Purpose          QueryPurpose
+	Public           bool
+	ReadUsage        *internalpb.QueryReadUsage // unrounded, nil when not collected
 }
 
 // QueryBatch keeps every raw shard, including empty shards. HasMoreResult,
@@ -143,6 +145,7 @@ type QueryBatch struct {
 func NewQueryBatch(results []*internalpb.RetrieveResults, binding *ReadBinding, plans []ShardPlan, purpose QueryPurpose) *QueryBatch {
 	b := &QueryBatch{Results: results, QueryMeta: QueryMeta{ExecutionMeta: NewExecutionMeta(binding, plans), Purpose: purpose}}
 	for _, r := range results {
+		b.AllRetrieveCount += r.GetAllRetrieveCount()
 		b.FeatureBits |= r.GetFeatureBits()
 		b.ScanCost.ScannedRemoteBytes += r.GetScannedRemoteBytes()
 		b.ScanCost.ScannedTotalBytes += r.GetScannedTotalBytes()
@@ -161,6 +164,7 @@ type QueryFrame struct {
 
 type QueryResponse struct {
 	QueryMeta
+	ShardIDs      []*schemapb.IDs // Original primary keys of a complete Delete read.
 	Result        *milvuspb.QueryResults
 	ReturnedBytes uint64
 }

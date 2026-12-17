@@ -86,6 +86,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/ratelimitutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/requestutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -2431,8 +2432,7 @@ func (node *Proxy) Delete(ctx context.Context, request *milvuspb.DeleteRequest) 
 		limiter, _ = node.GetRateLimiter()
 	}
 
-	dr := NewDeleteRunner(node, request, node.GetMetaCache(), node.rowIDAllocator, node.tsoAllocator, node.sched.DmQueue, limiter)
-	dr.SetViewQueryClient(node.viewQueryClient)
+	dr := NewDeleteRunner(node, request, node.GetMetaCache(), node.rowIDAllocator, node.sched.DmQueue, limiter)
 	reporting := node.requestUsage()
 	if reporting.collectWrite {
 		dr.EnableWriteUsage()
@@ -3455,7 +3455,7 @@ func (node *Proxy) query(ctx context.Context, qt *queryTask, sp trace.Span) (*mi
 		mlog.Uint64("travel_timestamp", request.TravelTimestamp),
 	)
 
-	tr := timerecord.NewTimeRecorder(method)
+	var tr *timerecord.TimeRecorder
 
 	succeeded := false
 	defer func() {
@@ -3489,21 +3489,23 @@ func (node *Proxy) query(ctx context.Context, qt *queryTask, sp trace.Span) (*mi
 		}
 	}()
 
-	if err := node.sched.DqQueue.Enqueue(qt); err != nil {
-		mlog.Warn(ctx,
-			rpcFailedToEnqueue(method),
-			mlog.Err(err),
-		)
-
-		return &milvuspb.QueryResults{
-			Status: merr.Status(err),
-		}, segcore.StorageCost{}, nil
-	}
-	tr.CtxRecord(ctx, "query request enqueue")
-
-	mlog.Debug(ctx, rpcEnqueued(method))
-
-	if err := qt.WaitToFinish(); err != nil {
+	admissionFailed := false
+	err := qt.Run(ctx, func(attempt taskmodel.Task) error {
+		// SQL and slow-query timers describe only the admitted attempt.
+		tr = timerecord.NewTimeRecorder(method)
+		if err := node.sched.DqQueue.Enqueue(attempt); err != nil {
+			admissionFailed = true
+			mlog.Warn(ctx, rpcFailedToEnqueue(method), mlog.Err(err))
+			return err
+		}
+		tr.CtxRecord(ctx, "query request enqueue")
+		mlog.Debug(ctx, rpcEnqueued(method))
+		return attempt.WaitToFinish()
+	})
+	if err != nil {
+		if admissionFailed {
+			return &milvuspb.QueryResults{Status: merr.Status(err)}, segcore.StorageCost{}, nil
+		}
 		mlog.Warn(ctx,
 			rpcFailedToWaitToFinish(method),
 			mlog.Err(err))
@@ -3563,13 +3565,13 @@ func (node *Proxy) Query(ctx context.Context, request *milvuspb.QueryRequest) (r
 	rateCol.Add(internalpb.RateType_DQLQuery.String(), 1, subLabel)
 
 	reporting := node.requestUsage()
-	var result *milvuspb.QueryResults
-	var usageBytes querymeter.ReadBytes
-	err := node.retryDQL(ctx, request.GetDbName(), request.GetCollectionName(), request.GetQueryParams(), func(ctx context.Context) (bool, error) {
-		var err error
-		result, usageBytes, err = node.executeQuery(ctx, request, reporting)
-		return false, merr.CheckRPCCall(result, err)
-	})
+	accesslog.SetColdSearch(ctx, false)
+	if !Params.ProxyCfg.EnableAutoLoad.GetAsBool() {
+		setDQLPath(ctx, stage.PathDisabled)
+	}
+	result, usageBytes, err := node.executeQuery(ctx, request, reporting)
+	timing.Stop()
+	err = merr.CheckRPCCall(result, err)
 	if err != nil {
 		return &milvuspb.QueryResults{Status: finishRequest(ctx, entry, merr.Status(err))}, nil
 	}
@@ -3590,8 +3592,6 @@ func (node *Proxy) Query(ctx context.Context, request *milvuspb.QueryRequest) (r
 }
 
 func (node *Proxy) executeQuery(ctx context.Context, request *milvuspb.QueryRequest, reporting requestUsage) (*milvuspb.QueryResults, querymeter.ReadBytes, error) {
-	ctx, finishAttempt := extension.BeginDQLAttempt(ctx)
-	defer finishAttempt()
 	qt := NewQueryTask(ctx, node, request, nil, &internalpb.RetrieveRequest{
 		Base: commonpbutil.NewMsgBase(
 			commonpbutil.WithMsgType(commonpb.MsgType_Retrieve),

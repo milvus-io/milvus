@@ -61,6 +61,12 @@ func (s *Server) closeViewQueryClient() {
 }
 
 func newDefaultProxyViewQueryClient(etcdCli *clientv3.Client, vchannelProvider resolver.CollectionVChannelProvider, loadInfoClient queryclient.LoadInfoClient) (queryclient.Client, func(), error) {
+	host, ok := vchannelProvider.(interface {
+		ViewQueryClientConfig() queryclient.ViewQueryClientConfig
+	})
+	if !ok {
+		return nil, nil, merr.WrapErrServiceInternalMsg("proxy does not provide QueryView read dependencies")
+	}
 	hook, err := optimizers.LoadQueryHook()
 	if err != nil && paramtable.Get().AutoIndexConfig.Enable.GetAsBool() {
 		return nil, nil, err
@@ -85,16 +91,12 @@ func newDefaultProxyViewQueryClient(etcdCli *clientv3.Client, vchannelProvider r
 		queryPlanClient,
 		queryNodeClient.QueryViewClient(),
 	)
-	client := queryclient.NewLegacyViewQueryClient(
-		queryclient.ViewQueryClientConfig{
-			LoadInfoClient:   loadInfoClient,
-			QueryHook:        hook,
-			ReplicaSelection: proxyReplicaSelectionConfig(),
-		},
-		queryPlanClient,
-		queryServiceClient,
-		shardResolver,
-	)
+	cfg := host.ViewQueryClientConfig()
+	cfg.LoadInfoClient = loadInfoClient
+	cfg.AnalyzerClient = streaming.WAL().AnalyzerClient()
+	cfg.QueryHook = hook
+	cfg.ReplicaSelection = proxyReplicaSelectionConfig()
+	client := queryclient.NewViewQueryClient(cfg, queryPlanClient, queryServiceClient, shardResolver)
 	closeFunc := func() {
 		client.Close()
 		closeHook()

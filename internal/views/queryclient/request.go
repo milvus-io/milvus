@@ -18,9 +18,13 @@ package queryclient
 
 import (
 	"encoding/json"
+	"time"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/agg"
+	"github.com/milvus-io/milvus/internal/util/reduce/orderby"
+	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -60,8 +64,11 @@ type TimeSpec struct {
 }
 
 type IteratorSpec struct {
-	SearchV2          *planpb.SearchIteratorV2Info
-	QueryCursor       *planpb.QueryIteratorCursor
+	SearchV2    *planpb.SearchIteratorV2Info
+	QueryCursor *planpb.QueryIteratorCursor
+	// An untyped cursor from an SDK is decoded against the bound PK type.
+	LastPK            *string
+	LastElementOffset int64
 	ReduceStopForBest bool
 }
 
@@ -80,11 +87,7 @@ type Filter struct {
 	TemplateValues map[string]*schemapb.TemplateValue
 }
 
-type OrderByField struct {
-	Name       string // May include a JSON path or dynamic field.
-	Descending bool
-	NullsFirst bool
-}
+type OrderByField = orderby.FieldSpec
 
 type GroupByRequest struct {
 	Fields          []string
@@ -162,18 +165,39 @@ const (
 type QueryRequest struct {
 	ReadRequest
 	Filter
-	IDs             *schemapb.IDs
-	Limit           int64 // typeutil.Unlimited for an unbounded read.
-	Offset          int64
-	IgnoreGrowing   bool
-	GroupBy         []string
-	OrderBy         []OrderByField
-	PostProcess     *PostProcessRequest
-	CalcDistance    *CalcDistanceRequest
-	Purpose         ReadPurpose
-	ReadFields      []string // Additional source fields to meter, e.g. the conditional upsert version.
-	RequireComplete bool     // Reject truncated batches before any mutation.
-	RetryHooks      RetryHooks
+	IDs                *schemapb.IDs
+	Limit              int64 // typeutil.Unlimited for an unbounded read.
+	Offset             int64
+	IgnoreGrowing      bool
+	GroupBy            []string
+	OrderBy            []OrderByField
+	PostProcess        *PostProcessRequest
+	CalcDistance       *CalcDistanceRequest
+	Purpose            ReadPurpose
+	ReadFields         []string // Additional source fields to meter, e.g. the conditional upsert version.
+	RequireComplete    bool     // Reject truncated batches before any mutation.
+	RetryHooks         RetryHooks
+	Observer           QueryObserver
+	CollectFeatureBits bool
+	Username           string
+	MessageID          func() (int64, error) // Optional host ID for this attempt.
+	DBID               int64
+	// A write may require a particular set of published input columns.
+	// Check before planning each attempt, against the exact read schema.
+	ValidateReadSchema func(*schemautil.SchemaInfo) error
+	// A reference lookup is part of its parent attempt and cannot rebind.
+	parent *boundRead
+}
+
+// QueryObserver receives synchronous compilation and execution events. All
+// arguments are read-only and belong to the current attempt.
+type QueryObserver struct {
+	OnParsedExpr    func(*planpb.Expr)
+	OnParse         func(time.Duration, error)
+	OnProjection    func(*schemautil.SchemaInfo, []string, []string, []agg.AggregateBase)
+	OnBound         func(*frame.ReadBinding)
+	OnScanned       func(frame.QueryMeta)
+	OnCompleteShard func(count, remote, total int64)
 }
 
 type PostProcessRequest struct {

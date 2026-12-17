@@ -428,15 +428,10 @@ func TestQueryViewRecordsFinalReadFrontiersIncludingEmptyShards(t *testing.T) {
 		task := &QueryTask{
 			schema:          &schemaInfo{},
 			RetrieveRequest: &internalpb.RetrieveRequest{Base: commonpbutil.NewMsgBase()}, request: &milvuspb.QueryRequest{},
-			viewQueryClient: &fakeLegacyViewQueryClient{legacy: legacy}, actualChannelsMvcc: typeutil.NewConcurrentMap[string, uint64](),
+			viewQueryClient: &fakeLegacyViewQueryClient{legacy: legacy},
 		}
 		require.NoError(t, task.Execute(t.Context()))
-		ts, ok := task.actualChannelsMvcc.Get("insert")
-		require.True(t, ok)
-		require.Equal(t, uint64(200), ts)
-		ts, ok = task.actualChannelsMvcc.Get("transform")
-		require.True(t, ok)
-		require.Equal(t, uint64(300), ts)
+		require.Equal(t, map[string]uint64{"insert": 200, "transform": 300}, task.scanMeta.ChannelSnapshots)
 	})
 }
 

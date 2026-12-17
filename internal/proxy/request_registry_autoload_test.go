@@ -29,7 +29,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/proxy/reqregistry"
-	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -47,12 +46,9 @@ func TestOperatorCancelWhileWaitingForAutoLoad(t *testing.T) {
 		&milvuspb.SearchResults{Status: merr.Status(merr.ErrCollectionNotLoaded)}, false, false, false, nil).Build()
 	hybrid := mockey.Mock((*Proxy).hybridSearch).Return(
 		&milvuspb.SearchResults{Status: merr.Status(merr.ErrCollectionNotLoaded)}, false, false, nil).Build()
-	query := mockey.Mock((*Proxy).executeQuery).Return(
-		&milvuspb.QueryResults{Status: merr.Status(merr.ErrCollectionNotLoaded)}, querymeter.ReadBytes{}, nil).Build()
 	t.Cleanup(func() {
 		search.UnPatch()
 		hybrid.UnPatch()
-		query.UnPatch()
 	})
 
 	for _, tc := range []struct {
@@ -74,7 +70,10 @@ func TestOperatorCancelWhileWaitingForAutoLoad(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			coord := mocks.NewMockMixCoordClient(t)
+			node, client := newDQLRetryProxy(t, "query")
+			require.NoError(t, node.sched.Start())
+			node.requests = newTestRequests()
+			coord := client.coordinator
 			waiting := make(chan struct{})
 			coord.EXPECT().EnsureCollectionReady(mock.Anything, mock.Anything).RunAndReturn(
 				func(ctx context.Context, _ *querypb.EnsureCollectionReadyRequest, _ ...grpc.CallOption) (*commonpb.Status, error) {
@@ -82,13 +81,6 @@ func TestOperatorCancelWhileWaitingForAutoLoad(t *testing.T) {
 					<-ctx.Done()
 					return nil, ctx.Err()
 				}).Once()
-			node := &Proxy{
-				mixCoord:  coord,
-				metaCache: mockSearchCollectionMeta(t, 100, []string{"v0"}),
-				requests:  newTestRequests(),
-			}
-			node.UpdateStateCode(commonpb.StateCode_Healthy)
-			require.NoError(t, node.initRateCollector())
 
 			type outcome struct {
 				status *commonpb.Status

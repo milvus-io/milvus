@@ -16,7 +16,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -32,7 +31,7 @@ const (
 )
 
 type GetStatisticsTask struct {
-	viewQueryClient queryclient.Client
+	viewQueryClient queryclient.ViewQueryClient
 	request         *milvuspb.GetStatisticsRequest
 	result          *milvuspb.GetStatisticsResponse
 	baseTask
@@ -59,8 +58,9 @@ type GetStatisticsTask struct {
 // NewGetStatisticsTask constructs a statistics task. Host-node dependencies are
 // derived from the taskmodel.TaskNode contract.
 func NewGetStatisticsTask(ctx context.Context, node taskmodel.TaskNode, request *milvuspb.GetStatisticsRequest, tr *timerecord.TimeRecorder) *GetStatisticsTask {
+	client := StandaloneQueryClient(node)
 	return &GetStatisticsTask{
-		viewQueryClient: viewQueryClientFromNode(node),
+		viewQueryClient: client,
 		request:         request,
 		baseTask:        baseTask{MetaCache: node.GetMetaCache()},
 		Condition:       NewTaskCondition(ctx),
@@ -279,9 +279,9 @@ func (g *GetStatisticsTask) getStatisticsFromQueryNode(ctx context.Context) erro
 	if g.resultBuf == nil {
 		g.resultBuf = typeutil.NewConcurrentSet[*internalpb.GetStatisticsResponse]()
 	}
-	rows, err := g.viewQueryClient.Legacy().Statistics(ctx, g.CollectionID, &viewpb.StatisticsRequest{
-		PartitionIds: g.loadedPartitionIDs,
-	}, g.GuaranteeTimestamp)
+	rows, err := g.viewQueryClient.Statistics(ctx, &queryclient.StatisticsRequest{
+		CollectionID: g.CollectionID, PartitionIDs: g.loadedPartitionIDs, BarrierMVCC: g.GuaranteeTimestamp,
+	})
 	if err != nil {
 		return err
 	}

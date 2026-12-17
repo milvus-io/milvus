@@ -28,9 +28,10 @@ import (
 // RequireCompleteBatchNode gates consumers that cannot accept a prefix.
 // Check also supports hosts that account for each complete shard in order.
 type RequireCompleteBatchNode struct {
-	ID      dag.NodeID
-	Input   dag.Ref[*frame.QueryBatch]
-	Purpose string
+	ID              dag.NodeID
+	Input           dag.Ref[*frame.QueryBatch]
+	Purpose         string
+	OnCompleteShard func(count, remote, total int64)
 }
 
 func (n RequireCompleteBatchNode) Spec() dag.NodeSpec {
@@ -58,6 +59,9 @@ func (n RequireCompleteBatchNode) Run(_ context.Context, _ *dag.ExecContext, in 
 	for _, r := range b.Results {
 		if err := n.Check(r); err != nil {
 			return dag.Result[*frame.QueryBatch]{}, err
+		}
+		if n.OnCompleteShard != nil {
+			n.OnCompleteShard(r.GetAllRetrieveCount(), r.GetScannedRemoteBytes(), r.GetScannedTotalBytes())
 		}
 	}
 	return dag.Continue(b), nil

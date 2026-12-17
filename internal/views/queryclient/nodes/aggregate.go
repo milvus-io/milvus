@@ -65,9 +65,13 @@ func QueryGroupAggNode(id dag.NodeID, input dag.Ref[*frame.QueryBatch], spec Gro
 	})
 }
 
+// PercentileRescan binds a candidate reader to the winning plans and a
+// private copy of the first pass's counters.
+type PercentileRescan func(*frame.QueryMeta) agg.PercentileRescan
+
 // QueryPercentileAggNode selects whole groups and their transient state
 // references together. Only the selected page may trigger a retained read.
-func QueryPercentileAggNode(id dag.NodeID, input dag.Ref[*frame.QueryBatch], spec GroupSpec, order OrderSpec, limit, offset int64, rescan agg.PercentileRescan) dag.Node[*frame.QueryFrame] {
+func QueryPercentileAggNode(id dag.NodeID, input dag.Ref[*frame.QueryBatch], spec GroupSpec, order OrderSpec, limit, offset int64, rescan PercentileRescan) dag.Node[*frame.QueryFrame] {
 	return queryNode(id, frame.KindRequery, input, func(ctx context.Context, b *frame.QueryBatch) (*frame.QueryFrame, error) {
 		reducer := agg.NewGroupAggReducer(spec.GroupByFieldIDs, spec.Aggregates, -1, spec.Schema)
 		partials, err := reducer.DecodeInternalResults(b.Results)
@@ -82,7 +86,12 @@ func QueryPercentileAggNode(id dag.NodeID, input dag.Ref[*frame.QueryBatch], spe
 		if err != nil {
 			return nil, err
 		}
-		raw, err := spec.OutputMap.FinalizePercentiles(ctx, selected, len(spec.GroupByFieldIDs), rescan)
+		meta := b.QueryMeta
+		var read agg.PercentileRescan
+		if rescan != nil {
+			read = rescan(&meta)
+		}
+		raw, err := spec.OutputMap.FinalizePercentiles(ctx, selected, len(spec.GroupByFieldIDs), read)
 		if err != nil {
 			return nil, err
 		}
@@ -90,7 +99,7 @@ func QueryPercentileAggNode(id dag.NodeID, input dag.Ref[*frame.QueryBatch], spe
 		if err != nil {
 			return nil, err
 		}
-		return &frame.QueryFrame{QueryMeta: b.QueryMeta, Mode: frame.QueryPercentileFinal, Result: &internalpb.RetrieveResults{FieldsData: fields}}, nil
+		return &frame.QueryFrame{QueryMeta: meta, Mode: frame.QueryPercentileFinal, Result: &internalpb.RetrieveResults{FieldsData: fields}}, nil
 	})
 }
 

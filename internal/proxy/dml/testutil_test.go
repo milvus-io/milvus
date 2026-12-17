@@ -12,21 +12,20 @@ import (
 	"time"
 
 	"github.com/bytedance/mockey"
-	"go.opentelemetry.io/otel/trace"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/proxy/channelmgr"
-	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/types"
-	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
+	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/testutils"
@@ -193,38 +192,19 @@ func (n *mockTaskNode) CheckClusterPrivilege(_ context.Context, _ interface{}, _
 }
 
 // mockUpsertNode is a test double for the proxy composition root that the
-// UpsertTask holds as its node. It exposes a writable tsoAllocator and a
-// query method that tests can mockey-patch, mirroring the old *Proxy assertions.
+// UpsertTask holds as its node. Read-dependent tests inject a standalone client.
 type mockUpsertNode struct {
 	mockTaskNode
 	tsoAllocator taskmodel.TsoAllocator
 	mixCoord     types.MixCoordClient
 	client       queryclient.Client
 	chMgr        channelmgr.ChannelsMgr
-	// retryOnce replays a failed read once, as Proxy does after a retired view.
-	retryOnce bool
 }
 
 func (n *mockUpsertNode) TsoAllocator() taskmodel.TsoAllocator { return n.tsoAllocator }
 func (n *mockUpsertNode) MixCoord() types.MixCoordClient       { return n.mixCoord }
 func (n *mockUpsertNode) ViewQueryClient() queryclient.Client  { return n.client }
 func (n *mockUpsertNode) ChMgr() channelmgr.ChannelsMgr        { return n.chMgr }
-func (n *mockUpsertNode) query(ctx context.Context, qt *dql.QueryTask, sp trace.Span) (*milvuspb.QueryResults, segcore.StorageCost, error) {
-	return nil, segcore.StorageCost{}, merr.WrapErrServiceInternalMsg("mock query not patched")
-}
-
-func (n *mockUpsertNode) ExecuteQuery(ctx context.Context, qt taskmodel.Task, sp trace.Span) (*milvuspb.QueryResults, segcore.StorageCost, error) {
-	return n.query(ctx, qt.(*dql.QueryTask), sp)
-}
-
-func (n *mockUpsertNode) RetryRead(ctx context.Context, _, _ string, read func(context.Context) error) error {
-	err := read(ctx)
-	if err != nil && n.retryOnce {
-		return read(ctx)
-	}
-	return err
-}
-
 func constructCollectionSchemaByDataType(collectionName string, fieldName2DataType map[string]schemapb.DataType, primaryFieldName string, autoID bool) *schemapb.CollectionSchema {
 	fieldsSchema := make([]*schemapb.FieldSchema, 0)
 
@@ -327,14 +307,53 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-type testViewQueryClient struct {
-	queryclient.LegacyClient
-	query func(context.Context, *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error)
+// Read metadata stays explicit in these tests. Only the shard RPC boundary
+// is patched so the real compiler, retry policy and completeness checks run.
+type dmlReadHost struct {
+	meta *queryclient.CollectionMetadata
+	next *queryclient.CollectionMetadata
+	err  error
+	tso  mockTsoAllocator
 }
 
-func (c *testViewQueryClient) Close()                           {}
-func (c *testViewQueryClient) Legacy() queryclient.LegacyClient { return c }
-func (c *testViewQueryClient) MaxRetries() int                  { return 1 }
-func (c *testViewQueryClient) Query(ctx context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
-	return c.query(ctx, req)
+func (h *dmlReadHost) ResolveCollection(context.Context, string, string) (*queryclient.CollectionMetadata, error) {
+	return h.meta, h.err
+}
+func (h *dmlReadHost) InvalidateCollection(context.Context, string, string) { h.meta = h.next }
+func (h *dmlReadHost) AllocTimestamp(ctx context.Context) (uint64, error)   { return h.tso.AllocOne(ctx) }
+
+func (h *dmlReadHost) client(t *testing.T, scan func(context.Context, *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error)) queryclient.ViewQueryClient {
+	t.Helper()
+	client := queryclient.NewViewQueryClient(queryclient.ViewQueryClientConfig{MetadataProvider: h, TSOProvider: h}, nil, nil, nil)
+	t.Cleanup(client.Close)
+	if scan != nil {
+		mock := mockey.Mock(mockey.GetMethod(client.Legacy(), "Query")).To(scan).Build()
+		t.Cleanup(func() { mock.UnPatch() })
+	}
+	return client
+}
+
+// Exercise the client and the real read-before-write contract, including
+// binding, reduction, metering and per-channel frontiers.
+func installUpsertRead(t *testing.T, task *UpsertTask, scan func(*queryclient.LegacyQueryRequest, *internalpb.RetrieveResults, map[string]uint64) error) *dmlReadHost {
+	t.Helper()
+	meta := &queryclient.CollectionMetadata{
+		CollectionID: task.collectionID, Schema: task.schema,
+		PartitionIDs:          map[string]int64{"_default": 1002, "_default_0": 100},
+		IndexedPartitionNames: []string{"_default_0"},
+	}
+	host := &dmlReadHost{meta: meta, next: meta}
+	task.node.(*mockUpsertNode).client = host.client(t, func(ctx context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
+		rows := &internalpb.RetrieveResults{Status: merr.Success()}
+		snapshots := make(map[string]uint64)
+		if err := scan(req, rows, snapshots); err != nil {
+			return nil, err
+		}
+		result := &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{rows}}
+		for channel, ts := range snapshots {
+			result.Plans = append(result.Plans, queryclient.ShardPlan{ShardID: qviews.ShardID{VChannel: channel}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: ts}})
+		}
+		return result, nil
+	})
+	return host
 }

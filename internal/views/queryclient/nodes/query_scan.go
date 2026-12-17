@@ -25,6 +25,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/util/queryutil"
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/views/queryclient/dag"
@@ -54,6 +55,22 @@ func (n BatchQueryScanNode) Run(ctx context.Context, _ *dag.ExecContext, _ dag.I
 		plans = n.Plan.Binding.RetainedPlans
 	}
 	batch := frame.NewQueryBatch(results, n.Plan.Binding, plans, n.Plan.Purpose)
+	return finishQueryScan(n.Plan, batch)
+}
+
+func finishQueryScan(plan frame.CompiledQueryPlan, batch *frame.QueryBatch) (dag.Result[*frame.QueryBatch], error) {
+	batch.Public = plan.Public
+	if plan.Request.GetCollectQueryReadUsage() {
+		batch.ReadUsage = &internalpb.QueryReadUsage{}
+		for _, result := range batch.Results {
+			if err := querymeter.AddReadUsage(batch.ReadUsage, result.GetCostAggregation().GetQueryReadUsage()); err != nil {
+				return dag.Result[*frame.QueryBatch]{}, err
+			}
+		}
+	}
+	if plan.OnScanned != nil {
+		plan.OnScanned(batch.QueryMeta)
+	}
 	return dag.Continue(batch, batch.ScanCost), nil
 }
 
@@ -82,11 +99,11 @@ func (n StreamQueryNode) Run(ctx context.Context, _ *dag.ExecContext, _ dag.Inpu
 		return dag.Result[*frame.QueryBatch]{}, err
 	}
 	if fallback != nil {
-		return dag.Continue(fallback, fallback.ScanCost), nil
+		return finishQueryScan(n.Plan, fallback)
 	}
 	batch := frame.NewQueryBatch([]*internalpb.RetrieveResults{result}, n.Plan.Binding, plans, n.Plan.Purpose)
 	result.FeatureBits = batch.FeatureBits
-	return dag.Continue(batch, batch.ScanCost), nil
+	return finishQueryScan(n.Plan, batch)
 }
 
 // ConsumeQueryResultStream materializes the ordered window without closing
