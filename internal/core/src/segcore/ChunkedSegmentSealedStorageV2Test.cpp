@@ -105,6 +105,7 @@
 #include "storage/FileManager.h"
 #include "storage/Types.h"
 #include "storage/loon_ffi/property_singleton.h"
+#include "storage/LoadPriority.h"
 #include "storage/loon_ffi/util.h"
 #include "test_utils/Constants.h"
 #include "test_utils/DataGen.h"
@@ -1599,7 +1600,7 @@ TEST_P(TestLazyManifest, UnsortedPkInPreservesQueryLoadPriority) {
                     EXPECT_NE(ctx, nullptr);
                     if (ctx)
                         EXPECT_EQ(ctx->runtime_load_priority,
-                                  proto::common::LoadPriority::HIGH);
+                                  milvus::kUrgentRuntimeLoadPriority);
                 } else {
                     EXPECT_TRUE(ctx == nullptr ||
                                 !ctx->runtime_load_priority.has_value());

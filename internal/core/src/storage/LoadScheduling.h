@@ -23,8 +23,7 @@
 
 namespace milvus::storage {
 
-// Each 3.0 pool, including the shared file writer, submits only MID_PRI
-// tasks to its own queue, so pending work is ordered by sequence alone.
+// Keep the 3.0 pools independent. Each orders pending work by class and sequence.
 [[nodiscard]] std::unique_ptr<folly::CPUThreadPoolExecutor>
 MakeLoadPriorityExecutor(std::pair<size_t, size_t> threads,
                          std::shared_ptr<folly::ThreadFactory> thread_factory);

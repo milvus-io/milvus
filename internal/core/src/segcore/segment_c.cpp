@@ -75,6 +75,7 @@
 #include "storage/FileManager.h"
 #include "storage/ThreadPools.h"
 #include "storage/Types.h"
+#include "storage/LoadPriority.h"
 #include "storage/loon_ffi/property_singleton.h"
 
 // milvus-storage headers for FlushGrowingSegmentData
@@ -487,8 +488,7 @@ AsyncSearch(CTraceContext c_trace,
                 plan->plan_node_->search_info_.field_id_;
 
             milvus::OpContext op_ctx(cancel_token);
-            op_ctx.runtime_load_priority =
-                milvus::proto::common::LoadPriority::HIGH;
+            op_ctx.runtime_load_priority = milvus::kUrgentRuntimeLoadPriority;
             segment->LazyCheckSchema(plan->schema_, &op_ctx);
             auto internal_segment =
                 static_cast<milvus::segcore::SegmentInternalInterface*>(
@@ -601,8 +601,7 @@ AsyncRetrieve(CTraceContext c_trace,
             milvus::tracer::AutoSpan span("SegCoreRetrieve", &trace_ctx, true);
 
             milvus::OpContext op_ctx(cancel_token);
-            op_ctx.runtime_load_priority =
-                milvus::proto::common::LoadPriority::HIGH;
+            op_ctx.runtime_load_priority = milvus::kUrgentRuntimeLoadPriority;
             segment->LazyCheckSchema(plan->schema_, &op_ctx);
             auto internal_segment =
                 static_cast<milvus::segcore::SegmentInternalInterface*>(
@@ -654,8 +653,7 @@ AsyncRetrieveByOffsets(CTraceContext c_trace,
                 "SegCoreRetrieveByOffsets", &trace_ctx, true);
 
             milvus::OpContext op_ctx(cancel_token);
-            op_ctx.runtime_load_priority =
-                milvus::proto::common::LoadPriority::HIGH;
+            op_ctx.runtime_load_priority = milvus::kUrgentRuntimeLoadPriority;
             segment->LazyCheckSchema(plan->schema_, &op_ctx);
             auto internal_segment =
                 static_cast<milvus::segcore::SegmentInternalInterface*>(

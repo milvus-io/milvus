@@ -101,7 +101,11 @@ std::vector<std::pair<milvus::cachinglayer::cid_t,
 BsonInvertedIndexTranslator::get_cells(
     milvus::OpContext* ctx,
     const std::vector<milvus::cachinglayer::cid_t>& cids) {
-    storage::ScopedLoadSequence load_sequence(ctx);
+    storage::ScopedLoadSequence load_sequence(
+        ctx,
+        nullptr,
+        static_cast<milvus::proto::common::LoadPriority>(
+            load_info_.load_priority));
     // Check for cancellation before loading BSON inverted index
     CheckCancellation(
         ctx, load_info_.segment_id, "BsonInvertedIndexTranslator::get_cells()");

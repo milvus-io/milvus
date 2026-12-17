@@ -21,20 +21,23 @@
 
 #include <folly/io/async/Request.h>
 
+#include "storage/LoadPriority.h"
+
 namespace milvus {
-struct OpContext;
 class ThreadPool;
 
 namespace storage {
 
-// Bind the operation's sequence to Folly tasks submitted in this scope and
+// Bind the operation's priority and sequence to Folly tasks submitted in this scope and
 // their synchronous descendants. A null context inherits a current binding,
 // or starts a new sequence when there is none.
 class ScopedLoadSequence {
  public:
     // Supply the destination for a batch to bind its queue group once.
-    explicit ScopedLoadSequence(const OpContext* context,
-                                const ThreadPool* destination = nullptr);
+    explicit ScopedLoadSequence(
+        const OpContext* context,
+        const ThreadPool* destination = nullptr,
+        std::optional<proto::common::LoadPriority> configured = std::nullopt);
 
  private:
     // Keep the queue-private group alive while submitting. Captured Folly

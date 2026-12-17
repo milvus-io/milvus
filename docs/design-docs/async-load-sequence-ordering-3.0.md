@@ -1,41 +1,52 @@
-# Segment load sequence ordering on 3.0
+# Segment load scheduling on 3.0
 
-This backport applies the queue ordering from [Milvus #56066][master] to the
-existing synchronous read paths in 3.0.
+This backport uses the priority and sequence ordering from [Milvus #56066][master]
+with the synchronous readers and separate MIDDLE, HIGH and LOW pools in 3.0.
 
-Assign an operation sequence at Load and Reopen submission. When segcore submits
-field, column-group, or index work, it binds that sequence to Folly's request
-context. A worker inherits the binding when it submits another task. Cache
-misses and warmups bind the sequence from their operation context before
-submitting read work. The cache warmup holds its own cancellation token and a
-copy of the sequence.
+## Ordering pending work
 
-The MIDDLE, HIGH, and LOW thread pools each dequeue the smallest sequence in
-their own queue. Equal sequences are taken in submission order. A task without
-an operation sequence gets a new sequence on enqueue, so those tasks preserve
-FIFO order relative to one another. Each pool stores these tasks in one FIFO
-and compares its head with the smallest ready load sequence.
-This avoids allocating a group for every ordinary task. The ordering applies
-to pending work. Different workers can complete tasks in a different order.
+Search and query demand reads use the internal Urgent priority. They still
+route to HIGH for readers and index configurations that understand only
+HIGH and LOW. Load, Reopen and background warmup use their configured priority.
+Load and Reopen allocate an operation sequence at submission. Background
+warmup copies the sequence and uses its own cancellation token.
 
-Each pool uses the grouped FIFO and task reservation logic from #56066.
-Since 3.0 routes priorities to separate pools, each pool needs only one
-heap of ready groups keyed by sequence. Workers reserve a task under the
-scheduler lock and pop it from the group FIFO after unlocking.
+Each pool runs independent weighted rounds. When all three classes have
+pending work, workers take 32 Urgent, 8 High and 1 Low task per round. Empty
+classes forfeit their turns. An idle queue starts over with Urgent. The weights
+count tasks, so they do not guarantee a share of CPU time. Running work cannot
+be preempted.
 
+Within each class a heap selects the oldest ready sequence. Each group has
+a concurrent FIFO. Workers reserve a task under the scheduler lock and pop
+it after unlocking. Ordinary tasks receive a sequence at enqueue time and
+use a separate FIFO whose head competes with the High heap. This avoids
+allocating a group for each ordinary task.
+
+Folly request contexts carry the local priority and sequence to nested work.
 `LoadCellBatchAsync` binds the destination group once per batch submission
-scope. The scope keeps the group alive and Folly request contexts hold weak
-references. When a worker submits to a different pool or the group has expired,
-the destination looks up the sequence in its own registry.
+scope. The scope keeps the group alive and request contexts hold weak
+references. A different executor resolves the group in its own registry.
+MIDDLE tasks and the readers they wait for use independent workers.
 
-The existing HIGH and LOW routing determines which reader pool handles a task.
-Search continues to route demand reads to HIGH. MIDDLE tasks and the reads they
-wait for use independent worker pools. The sequence queue orders tasks after
-admission to the transient memory budget.
+## Transient memory
 
-When `common.diskWriteNumThreads` is positive, `FileWriteWorkerPool` uses its
-own sequence queue for writes and final flushes. All writers submit at
-`MID_PRI`, so an older LOW load can precede a newer HIGH load. The writer's
+Before submission, field batches and index slices share the existing
+`TransientMemoryBudget`. When requests block, the budget uses its own
+32/8/1 round and selects waiters by sequence, then FIFO for ties. Only a
+successful reservation consumes quota. A selected request waits for enough
+bytes even when a smaller request would fit. Oversized requests can run
+alone. Cancellation removes the waiter and lets the next request proceed.
+
+Index refill uses nonblocking `TryAcquire`. It yields to queued waiters and
+drains in-flight work before making a blocking reservation. Already reserved
+bytes remain charged until released. This policy does not preempt a running
+read or change the cache layer's own admission rules.
+
+## Local writes
+
+With positive `common.diskWriteNumThreads`, the shared `FileWriteWorkerPool`
+applies the same scheduling rules to writes and final flushes. The writer's
 I/O priority still controls buffering and rate limiting. Changes between
 positive worker counts preserve the executor and its queue. Disabling the pool
 drains accepted work before a subsequent configuration can create a new pool.

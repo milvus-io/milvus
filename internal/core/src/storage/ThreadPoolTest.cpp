@@ -28,6 +28,7 @@
 #include <folly/CancellationToken.h>
 #include "gtest/gtest.h"
 #include "common/OpContext.h"
+#include "storage/EntryStreamUtils.h"
 #include "storage/LoadOverheadController.h"
 #include "storage/ThreadPool.h"
 #include "storage/LoadSequence.h"
@@ -66,6 +67,148 @@ class ThreadPoolTest : public testing::Test {
         SetThreadPoolMaxThreadsSize(16);
     }
 };
+
+TEST_F(ThreadPoolTest, UrgentRoundsPreserveLoadProgress) {
+    using namespace std::chrono_literals;
+    using Priority = proto::common::LoadPriority;
+    OpContext low, high, urgent;
+    low.runtime_load_priority = Priority::LOW;
+    urgent.runtime_load_priority = kUrgentRuntimeLoadPriority;
+    EXPECT_EQ(ResolveLoadPriority(&urgent, Priority::LOW), Priority::HIGH);
+    std::vector<int> order;
+    std::promise<void> ready, release;
+    auto gate = release.get_future().share();
+    ThreadPool pool(0.25, "weighted", true);
+    auto blocker = pool.Submit([&] {
+        ready.set_value();
+        gate.wait();
+    });
+    auto unblock = folly::makeGuard([&] { release.set_value(); });
+    ASSERT_EQ(ready.get_future().wait_for(5s), std::future_status::ready);
+    auto submit = [&](OpContext& ctx, int count, int id) {
+        storage::ScopedLoadSequence scope(&ctx, &pool);
+        for (int i = 0; i < count; ++i) {
+            pool.Submit([&, id] { order.push_back(id); });
+        }
+    };
+    submit(low, 1, 2);
+    submit(high, 9, 1);
+    submit(urgent, 33, 0);
+    unblock.dismiss();
+    release.set_value();
+    pool.ShutDown();
+    blocker.get();
+    std::vector<int> expected(32, 0);
+    expected.insert(expected.end(), 8, 1);
+    expected.insert(expected.end(), {2, 0, 1});
+    EXPECT_EQ(order, expected);
+}
+
+TEST_F(ThreadPoolTest, UrgentBindingSurvivesCrossPoolSubmission) {
+    ThreadPool read(0.25, "read", true);
+    ThreadPool write(0.25, "write", true);
+    OpContext ctx;
+    ctx.runtime_load_priority = kUrgentRuntimeLoadPriority;
+    {
+        storage::ScopedLoadSequence bind(&ctx, &read);
+        auto key =
+            read.Submit([&] {
+                    storage::ScopedLoadSequence nested(
+                        nullptr, &write, proto::common::LoadPriority::HIGH);
+                    return write.Submit(storage::CurrentLoadSchedulingKey)
+                        .get();
+                })
+                .get();
+        EXPECT_EQ(key.priority, storage::LoadSchedulingPriority::Urgent);
+        EXPECT_EQ(key.sequence, ctx.sequence_id);
+    }
+    EXPECT_EQ(storage::CurrentLoadSchedulingKey().sequence, 0);
+}
+
+namespace storage {
+struct TransientMemoryBudgetTestAccess {
+    TransientMemoryBudget budget{2};
+    bool
+    WaitFor(size_t count) {
+        using namespace std::chrono_literals;
+        auto deadline = std::chrono::steady_clock::now() + 5s;
+        do {
+            {
+                std::lock_guard lock(budget.mu_);
+                const auto& q = budget.pending_;
+                if (q[0].size() + q[1].size() + q[2].size() == count)
+                    return true;
+            }
+            std::this_thread::yield();
+        } while (std::chrono::steady_clock::now() < deadline);
+        return false;
+    }
+};
+}  // namespace storage
+
+TEST_F(ThreadPoolTest, BudgetOrdersByPriorityThenSequence) {
+    storage::TransientMemoryBudgetTestAccess test;
+    auto& budget = test.budget;
+    OpContext low, older, newer, urgent;
+    low.runtime_load_priority = proto::common::LoadPriority::LOW;
+    urgent.runtime_load_priority = kUrgentRuntimeLoadPriority;
+    std::vector<int> order;
+    budget.Acquire(2);
+    std::vector<std::future<void>> tasks;
+    auto release = folly::makeGuard([&] { budget.Release(2); });
+    auto submit = [&](OpContext& ctx, int id) {
+        tasks.emplace_back(std::async(std::launch::async, [&, id] {
+            storage::ScopedLoadSequence scope(&ctx);
+            budget.Acquire(2);
+            order.push_back(id);
+            budget.Release(2);
+        }));
+        return test.WaitFor(tasks.size());
+    };
+    ASSERT_TRUE(submit(low, 5));
+    ASSERT_TRUE(submit(newer, 4));
+    ASSERT_TRUE(submit(older, 2));
+    ASSERT_TRUE(submit(older, 3));
+    ASSERT_TRUE(submit(urgent, 1));
+    release.dismiss();
+    budget.Release(2);
+    for (auto& task : tasks) task.get();
+    EXPECT_EQ(order, (std::vector<int>{1, 2, 3, 4, 5}));
+    EXPECT_TRUE(budget.TryAcquire(2));
+    budget.Release(2);
+}
+
+TEST_F(ThreadPoolTest, BudgetCancellationWakesNextAndBlocksRefill) {
+    storage::TransientMemoryBudgetTestAccess test;
+    auto& budget = test.budget;
+    folly::CancellationSource cancel;
+    budget.Acquire(1);
+    std::future<bool> oversized, normal;
+    auto release = folly::makeGuard([&] {
+        cancel.requestCancellation();
+        budget.Release(1);
+    });
+    oversized = std::async(std::launch::async, [&] {
+        return budget.AcquireUntil(3, cancel.getToken());
+    });
+    ASSERT_TRUE(test.WaitFor(1));
+    EXPECT_FALSE(budget.TryAcquire(1));
+    normal = std::async(std::launch::async, [&] {
+        budget.Acquire(1);
+        budget.Release(1);
+        return true;
+    });
+    ASSERT_TRUE(test.WaitFor(2));
+    cancel.requestCancellation();
+    EXPECT_FALSE(oversized.get());
+    ASSERT_EQ(normal.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    EXPECT_TRUE(normal.get());
+    release.dismiss();
+    budget.Release(1);
+    EXPECT_TRUE(budget.TryAcquire(3));
+    budget.Release(3);
+}
 
 TEST_F(ThreadPoolTest, OrdersPendingLoadsBySequenceAndPreservesFifoTies) {
     using namespace std::chrono_literals;
