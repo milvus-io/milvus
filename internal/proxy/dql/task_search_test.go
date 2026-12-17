@@ -7321,7 +7321,8 @@ func TestSearchTask_ArrayOfVectorSimpleSearch(t *testing.T) {
 
 		err := task.initSearchRequest(ctx)
 
-		assert.NoError(t, err)
+		require.NoError(t, err)
+		assert.Equal(t, internalpb.SearchType_DEFAULT, task.GetSearchType())
 	})
 
 	t.Run("embedding-list struct vector with element_filter should fail", func(t *testing.T) {
@@ -7557,7 +7558,8 @@ func TestSearchTask_ArrayOfVectorHybridSearch(t *testing.T) {
 
 		err := qt.initAdvancedSearchRequest(ctx)
 
-		assert.NoError(t, err)
+		require.NoError(t, err)
+		assert.Equal(t, internalpb.SearchType_DEFAULT, qt.GetSubReqs()[0].GetSearchType())
 	})
 
 	t.Run("hybrid with element-level ArrayOfVector range search should succeed", func(t *testing.T) {
@@ -8060,9 +8062,11 @@ func TestSearchTask_SearchRequeryPolicy(t *testing.T) {
 		err = task.initSearchRequest(ctx)
 		require.NoError(t, err)
 		require.False(t, task.needRequery)
+		assert.Equal(t, internalpb.SearchType_DEFAULT, task.GetSearchType())
 
 		plan := &planpb.PlanNode{}
 		require.NoError(t, proto.Unmarshal(task.GetSerializedExprPlan(), plan))
+		assert.Equal(t, groupFieldIDs, plan.GetVectorAnns().GetQueryInfo().GetGroupByFieldIds())
 		assert.Contains(t, plan.GetOutputFieldIds(), titleFieldID)
 		assert.Contains(t, plan.GetOutputFieldIds(), int64(100))
 	})

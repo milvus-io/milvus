@@ -14,6 +14,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -122,12 +123,20 @@ func (s *shardViewQueryClient) prepareSearchOptimization(ctx context.Context, re
 	return nil
 }
 
+// Older planners can label element filters as ordinary row filters. Leave
+// malformed plans to OptimizeSearchParams for validation before dispatch.
+func supportsFilterOnly(serializedPlan []byte) bool {
+	var plan planpb.PlanNode
+	return proto.Unmarshal(serializedPlan, &plan) == nil && plan.GetVectorAnns().GetPredicates().GetElementFilterExpr() == nil
+}
+
 func (s *shardViewQueryClient) optimizeSearch(ctx context.Context, plan *viewpb.QueryPlan, shardID qviews.ShardID, channelNum int32, req *internalpb.SearchRequest, info *viewpb.SearchOptimizationInfo, subIndex int, stage *twoStageSearch) (*internalpb.SearchRequest, error) {
 	if len(plan.GetWorkNodes()) == 0 || req.GetSerializedExprPlan() == nil {
 		return req, nil
 	}
 	effective := effectiveSealedSegmentNum(s.queryHook, info, req.GetTopk())
-	if info.GetSealedSegmentCount() > 0 && optimizers.ShouldUseTwoStageSearch(&querypb.SearchRequest{Req: req}, effective) {
+	if info.GetSealedSegmentCount() > 0 && optimizers.ShouldUseTwoStageSearch(&querypb.SearchRequest{Req: req}, effective) &&
+		supportsFilterOnly(req.GetSerializedExprPlan()) {
 		counts, err := s.filterSearch(ctx, plan, shardID, req, subIndex, stage)
 		if err != nil {
 			return nil, err

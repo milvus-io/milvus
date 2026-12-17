@@ -1336,6 +1336,7 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 		queryInfo.GroupByFieldIds = ids
 	}
 	if t.aggCtx != nil {
+		t.SearchType = internalpb.SearchType_DEFAULT
 		t.Topk = t.aggCtx.DerivedTopK
 		t.GroupSize = t.aggCtx.DerivedGroupSize
 		queryInfo.Topk = t.aggCtx.DerivedTopK
@@ -1534,6 +1535,10 @@ func (t *SearchTask) tryGeneratePlan(
 			mlog.String("anns field", annsFieldName), mlog.Any("query info", searchInfo.planInfo))
 		metrics.ProxyParseExpressionLatency.WithLabelValues(strconv.FormatInt(paramtable.GetNodeID(), 10), "search", metrics.FailLabel).Observe(float64(time.Since(start).Microseconds()) / 1000.0)
 		return nil, nil, 0, false, nil, internalpb.SearchType_DEFAULT, WrapPlanCreationError(planErr, "failed to create query plan")
+	}
+	// FilterOnly counts rows, while element_filter selects individual struct elements.
+	if plan.GetVectorAnns().GetPredicates().GetElementFilterExpr() != nil {
+		searchType = internalpb.SearchType_DEFAULT
 	}
 	collectExprTemplateFeatures(exprTemplateValues, t.featureSink())
 	collectExecFeatureBits(plan, t.collectFeatures)
