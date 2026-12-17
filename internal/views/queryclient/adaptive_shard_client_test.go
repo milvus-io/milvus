@@ -435,8 +435,8 @@ func TestAdaptiveQueryEmptyWinnerRetainsPlan(t *testing.T) {
 				require.EqualValues(t, 20, results[0].GetCostAggregation().GetQueryReadUsage().GetDataBytes())
 			}
 			if tc.percentile {
-				require.NotNil(t, plan.plannedRetrieve)
-				require.EqualValues(t, 200, plan.plannedRetrieve.GetCollectionTtlTimestamps())
+				require.NotNil(t, plan.PlannedRetrieve)
+				require.EqualValues(t, 200, plan.PlannedRetrieve.GetCollectionTtlTimestamps())
 			}
 			once.Do(func() { close(release) })
 			require.Eventually(t, func() bool {

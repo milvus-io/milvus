@@ -8,6 +8,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
+	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -36,4 +37,10 @@ func QueryViewLoadError(ctx context.Context, node taskmodel.TaskNode, collection
 		}
 	}
 	return queryErr
+}
+
+func loadErrorClassifier(node taskmodel.TaskNode, collectionID int64, partitions []int64) frame.LoadErrorClassifier {
+	return func(ctx context.Context, err error) error {
+		return QueryViewLoadError(ctx, node, collectionID, partitions, err)
+	}
 }

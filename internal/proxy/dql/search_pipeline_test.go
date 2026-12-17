@@ -24,7 +24,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/apache/arrow/go/v17/arrow/memory"
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
@@ -36,11 +35,14 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/proxy/scheduler"
-	"github.com/milvus-io/milvus/internal/proxy/search_agg"
 	"github.com/milvus-io/milvus/internal/util/function/chain"
 	"github.com/milvus-io/milvus/internal/util/function/chain/types"
 	"github.com/milvus-io/milvus/internal/util/function/highlight"
+	"github.com/milvus-io/milvus/internal/util/searchutil/agg"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/internal/views/queryclient/dag"
+	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
+	"github.com/milvus-io/milvus/internal/views/queryclient/nodes"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -48,7 +50,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/testutils"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
-	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func TestProxyScorePipeline(t *testing.T) {
@@ -79,22 +80,19 @@ func TestProxyScorePipeline(t *testing.T) {
 			{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
 		}}), queryInfos: []*planpb.QueryInfo{{}},
 	}
-	reduceOp, err := newSearchReduceOperator(task, nil)
-	require.NoError(t, err)
-	require.True(t, reduceOp.(*searchReduceOperator).scoreRewritten)
+	require.True(t, searchLayout(task).Scores[0].ScoreRewritten)
 	inputs := []*internalpb.SearchResults{
 		{MetricType: "L2", ResultData: &schemapb.SearchResultData{NumQueries: 1, TopK: 3, Topks: []int64{2}, Ids: testSearchResultIDs(3, 1), Scores: []float32{90, 30}}},
 		{MetricType: "L2", ResultData: &schemapb.SearchResultData{NumQueries: 1, TopK: 3, Topks: []int64{1}, Ids: testSearchResultIDs(2), Scores: []float32{60}}},
 	}
-	span := trace.SpanFromContext(t.Context())
-	reduced, err := reduceOp.run(t.Context(), span, inputs)
+	reduced, err := testReduce(t.Context(), task, inputs)
 	require.NoError(t, err)
 	repr, err := chain.ProtoChainToRepr(l2)
 	require.NoError(t, err)
-	rerank := &rerankOperator{nq: 1, topK: 3, roundDecimal: -1, rerankMeta: &functionChainRerankMeta{repr: repr}}
-	outputs, err := rerank.run(t.Context(), span, reduced...)
+	rerank := testRankSpec(t, frame.RerankSpec{NQ: 1, Limit: 3, RoundDecimal: -1}, &functionChainRerankMeta{repr: repr})
+	outputs, err := testRank(t.Context(), rerank, testSearchResults(reduced), reduced.Scores)
 	require.NoError(t, err)
-	result := outputs[0].(*milvuspb.SearchResults).GetResults()
+	result := outputs[0].GetResults()
 	require.Equal(t, []int64{3, 2, 1}, result.GetIds().GetIntId().GetData())
 	require.Equal(t, []float32{180, 120, 60}, result.GetScores())
 
@@ -102,8 +100,6 @@ func TestProxyScorePipeline(t *testing.T) {
 	require.Equal(t, []bool{true, false}, task.subSearchScoresRewritten())
 	task.SubReqs = []*internalpb.SubSearchRequest{{Nq: 1, Topk: 2}, {Nq: 1, Topk: 2}}
 	task.queryInfos = []*planpb.QueryInfo{{}, {}}
-	hybridOp, err := newHybridSearchReduceOperator(task, nil)
-	require.NoError(t, err)
 	subResults := make([]*internalpb.SubSearchResults, 2)
 	for index := range subResults {
 		subResults[index] = &internalpb.SubSearchResults{
@@ -111,12 +107,12 @@ func TestProxyScorePipeline(t *testing.T) {
 			ResultData: &schemapb.SearchResultData{NumQueries: 1, TopK: 2, Topks: []int64{2}, Ids: testSearchResultIDs(1, 2), Scores: []float32{-1, -2}},
 		}
 	}
-	hybridOutput, err := hybridOp.run(t.Context(), span, []*internalpb.SearchResults{{IsAdvanced: true, SubResults: subResults}})
+	hybridOutput, err := testReduce(t.Context(), task, []*internalpb.SearchResults{{IsAdvanced: true, SubResults: subResults}})
 	require.NoError(t, err)
-	hybridResults := hybridOutput[0].([]*milvuspb.SearchResults)
+	hybridResults := testSearchResults(hybridOutput)
 	require.Equal(t, []float32{-1, -2}, hybridResults[0].GetResults().GetScores())
 	require.Equal(t, []float32{1, 2}, hybridResults[1].GetResults().GetScores())
-	require.Equal(t, []searchScoreInfo{newSearchScoreInfo("L2", true), newSearchScoreInfo("L2", false)}, hybridOutput[1])
+	require.Equal(t, []searchScoreInfo{newSearchScoreInfo("L2", true), newSearchScoreInfo("L2", false)}, hybridOutput.Scores)
 
 	mergeRepr, err := chain.ProtoChainToRepr(&schemapb.FunctionChain{
 		Stage: schemapb.FunctionChainStage_FunctionChainStageL2Rerank,
@@ -135,11 +131,11 @@ func TestProxyScorePipeline(t *testing.T) {
 		}},
 	} {
 		task.rerankMeta = meta
-		hybridRerank, err := newRerankOperator(task, nil)
+		hybridRerank, err := searchRerankSpec(task)
 		require.NoError(t, err)
-		fused, err := hybridRerank.run(t.Context(), span, hybridOutput...)
+		fused, err := testRank(t.Context(), hybridRerank, testSearchResults(hybridOutput), hybridOutput.Scores)
 		require.NoError(t, err)
-		fusedData := fused[0].(*milvuspb.SearchResults).GetResults()
+		fusedData := fused[0].GetResults()
 		require.Equal(t, []int64{1, 2}, fusedData.GetIds().GetIntId().GetData())
 		require.InDeltaSlice(t, []float32{0.75, 1.5 - 3*float32(math.Atan(2))/math.Pi}, fusedData.GetScores(), 1e-6)
 	}
@@ -152,12 +148,6 @@ func TestSearchPipeline(t *testing.T) {
 type SearchPipelineSuite struct {
 	suite.Suite
 	span trace.Span
-}
-
-type searchPipelineTestOperator func(ctx context.Context, span trace.Span, inputs ...any) ([]any, error)
-
-func (op searchPipelineTestOperator) run(ctx context.Context, span trace.Span, inputs ...any) ([]any, error) {
-	return op(ctx, span, inputs...)
 }
 
 func testSearchScoreInfos(metrics ...string) []searchScoreInfo {
@@ -194,7 +184,10 @@ func (s *SearchPipelineSuite) TearDownTest() {
 }
 
 func (s *SearchPipelineSuite) TestRunFromReducedSkipsReduceNode() {
-	reduceCalled := false
+	patch := mockey.Mock(nodes.SearchReduceNode).To(func(dag.NodeID, dag.Ref[*frame.SearchBatch], frame.SearchReduceSpec) dag.Node[*frame.SearchFrame] {
+		panic("streaming search must not build a reduction node")
+	}).Build()
+	defer patch.UnPatch()
 	reduced := &milvuspb.SearchResults{
 		Status: merr.Success(),
 		Results: &schemapb.SearchResultData{
@@ -205,34 +198,12 @@ func (s *SearchPipelineSuite) TestRunFromReducedSkipsReduceNode() {
 			Scores:     []float32{0.5},
 		},
 	}
-	pipeline := &pipeline{
-		name: "from-reduced",
-		nodes: []*Node{
-			{
-				name:   "reduce",
-				opName: searchReduceOp,
-				op: searchPipelineTestOperator(func(context.Context, trace.Span, ...any) ([]any, error) {
-					reduceCalled = true
-					return nil, fmt.Errorf("reduce node must be skipped")
-				}),
-			},
-			{
-				name:    "finish",
-				inputs:  []string{reducedMsgKey, "score_infos"},
-				outputs: []string{pipelineOutput},
-				op: searchPipelineTestOperator(func(_ context.Context, _ trace.Span, inputs ...any) ([]any, error) {
-					s.Require().Equal([]searchScoreInfo{newSearchScoreInfo("L2", false)}, inputs[1].([]searchScoreInfo))
-					return []any{inputs[0].([]*milvuspb.SearchResults)[0]}, nil
-				}),
-			},
-		},
-	}
-
+	pipeline := &pipeline{name: searchPipe, traceEnabled: true, roundDecimal: -1}
 	storageCost := segcore.StorageCost{ScannedRemoteBytes: 10, ScannedTotalBytes: 20}
 	result, actualStorageCost, err := pipeline.RunFromReduced(context.Background(), s.span, []*milvuspb.SearchResults{reduced}, []searchScoreInfo{newSearchScoreInfo("L2", false)}, storageCost)
 	s.Require().NoError(err)
-	s.False(reduceCalled)
-	s.Same(reduced, result)
+	s.Equal(0, patch.Times())
+	s.Same(reduced.Results, result.Results)
 	s.Equal(storageCost, actualStorageCost)
 }
 
@@ -240,9 +211,11 @@ func (s *SearchPipelineSuite) TestBuildChainFromFunctionChainRerankMeta() {
 	repr, err := chain.ProtoChainToRepr(l2LimitFunctionChain(10))
 	s.Require().NoError(err)
 
-	fc, err := buildChainFromMeta(&functionChainRerankMeta{repr: repr}, nil, nil, nil, memory.NewGoAllocator())
+	op := testRankSpec(s.T(), frame.RerankSpec{NQ: 1, Limit: 10, RoundDecimal: -1}, &functionChainRerankMeta{repr: repr})
+	empty := &milvuspb.SearchResults{Results: &schemapb.SearchResultData{Topks: []int64{0}}}
+	out, err := testRank(s.T().Context(), op, []*milvuspb.SearchResults{empty}, testSearchScoreInfos("IP"))
 	s.Require().NoError(err)
-	s.NotNil(fc)
+	s.Len(out, 1)
 }
 
 func (s *SearchPipelineSuite) TestBuildMergeChainFromFunctionChainRerankMeta() {
@@ -254,63 +227,11 @@ func (s *SearchPipelineSuite) TestBuildMergeChainFromFunctionChainRerankMeta() {
 	}))
 	s.Require().NoError(err)
 
-	fc, err := buildChainFromMeta(
-		&functionChainRerankMeta{repr: repr},
-		nil,
-		[]string{"IP", "L2"},
-		nil,
-		memory.NewGoAllocator(),
-	)
+	op := testRankSpec(s.T(), frame.RerankSpec{NQ: 1, Limit: 10, RoundDecimal: -1}, &functionChainRerankMeta{repr: repr})
+	empty := &milvuspb.SearchResults{Results: &schemapb.SearchResultData{Topks: []int64{0}}}
+	out, err := testRank(s.T().Context(), op, []*milvuspb.SearchResults{empty, empty}, testSearchScoreInfos("IP", "L2"))
 	s.Require().NoError(err)
-	s.NotNil(fc)
-}
-
-func (s *SearchPipelineSuite) TestSerializeBucketKeyPreservesRequestedOrder() {
-	bucket := &search_agg.AggBucketResult{
-		Key: map[int64]interface{}{
-			200: "brand-a",
-			100: "category-x",
-		},
-	}
-	fieldIDToName := map[int64]string{
-		200: "brand",
-		100: "category",
-	}
-
-	serialized := serializeAggBucket(bucket, fieldIDToName, []search_agg.LevelContext{{OwnFieldIDs: []int64{200, 100}}}, 0)
-
-	s.Require().Len(serialized.GetKey(), 2)
-	s.Equal(int64(200), serialized.GetKey()[0].GetFieldId())
-	s.Equal("brand", serialized.GetKey()[0].GetFieldName())
-	s.Equal("brand-a", serialized.GetKey()[0].GetStringVal())
-	s.Equal(int64(100), serialized.GetKey()[1].GetFieldId())
-	s.Equal("category", serialized.GetKey()[1].GetFieldName())
-	s.Equal("category-x", serialized.GetKey()[1].GetStringVal())
-}
-
-func (s *SearchPipelineSuite) TestSerializeBucketKeyLeavesNullValueUnset() {
-	bucket := &search_agg.AggBucketResult{
-		Key: map[int64]interface{}{
-			100: nil,
-		},
-	}
-	fieldIDToName := map[int64]string{100: "category"}
-
-	serialized := serializeAggBucket(bucket, fieldIDToName, []search_agg.LevelContext{{OwnFieldIDs: []int64{100}}}, 0)
-
-	s.Require().Len(serialized.GetKey(), 1)
-	s.Equal(int64(100), serialized.GetKey()[0].GetFieldId())
-	s.Equal("category", serialized.GetKey()[0].GetFieldName())
-	s.Nil(serialized.GetKey()[0].GetValue())
-}
-
-func (s *SearchPipelineSuite) TestSerializeAggHitFieldsLeavesNullValueUnset() {
-	fields := serializeAggHitFields(map[int64]interface{}{100: nil}, map[int64]string{100: "nullable_field"})
-
-	s.Require().Len(fields, 1)
-	s.Equal(int64(100), fields[0].GetFieldId())
-	s.Equal("nullable_field", fields[0].GetFieldName())
-	s.Nil(fields[0].GetValue())
+	s.Len(out, 1)
 }
 
 func (s *SearchPipelineSuite) TestSearchReduceOp() {
@@ -324,20 +245,8 @@ func (s *SearchPipelineSuite) TestSearchReduceOp() {
 		AutoID:       true,
 	}
 	data := genTestSearchResultData(nq, topk, schemapb.DataType_Int64, "intField", 102, false)
-	op := searchReduceOperator{
-		false,
-		context.Background(),
-		pk,
-		nq,
-		topk,
-		0,
-		1,
-		[]int64{1},
-		[]*planpb.QueryInfo{{}},
-		nil,
-		false,
-	}
-	_, err := op.run(context.Background(), s.span, []*internalpb.SearchResults{data})
+	reductionTask := testReductionTask(pk, nq, topk, 0, nil)
+	_, err := testReduce(context.Background(), reductionTask, []*internalpb.SearchResults{data})
 	s.NoError(err)
 }
 
@@ -369,17 +278,8 @@ func (s *SearchPipelineSuite) TestHybridSearchReduceOp() {
 		},
 	}
 
-	op := hybridSearchReduceOperator{
-		nil,
-		context.Background(),
-		subReqs,
-		pk,
-		1,
-		[]int64{1},
-		[]*planpb.QueryInfo{{}, {}},
-		nil,
-	}
-	_, err := op.run(context.Background(), s.span, []*internalpb.SearchResults{data1, data2})
+	reductionTask := testReductionTask(pk, nq, topk, 0, subReqs)
+	_, err := testReduce(context.Background(), reductionTask, []*internalpb.SearchResults{data1, data2})
 	s.NoError(err)
 }
 
@@ -416,37 +316,24 @@ func (s *SearchPipelineSuite) TestRerankOp() {
 	topk := int64(10)
 	offset := int64(0)
 
-	reduceOp := searchReduceOperator{
-		false,
-		context.Background(),
-		schema.Fields[0],
-		nq,
-		topk,
-		offset,
-		1,
-		[]int64{1},
-		[]*planpb.QueryInfo{{}},
-		nil,
-		false,
-	}
+	reductionTask := testReductionTask(schema.Fields[0], nq, topk, offset, nil)
 
 	data := genTestSearchResultData(nq, topk, schemapb.DataType_Int64, "ts", 103, false)
-	reduced, err := reduceOp.run(context.Background(), s.span, []*internalpb.SearchResults{data})
+	reduced, err := testReduce(context.Background(), reductionTask, []*internalpb.SearchResults{data})
 	s.NoError(err)
 
 	funcScoreSchema := &schemapb.FunctionScore{
 		Functions: []*schemapb.FunctionSchema{functionSchema},
 	}
-	op := rerankOperator{
-		nq:           nq,
-		topK:         topk,
-		offset:       offset,
-		roundDecimal: -1,
-		collSchema:   schema,
-		rerankMeta:   mustNewRerankMeta(s.T(), schema, funcScoreSchema),
-	}
+	op := testRankSpec(s.T(), frame.RerankSpec{
+		NQ:           nq,
+		Limit:        topk,
+		Offset:       offset,
+		RoundDecimal: -1,
+		Schema:       schema,
+	}, mustNewRerankMeta(s.T(), schema, funcScoreSchema))
 
-	_, err = op.run(context.Background(), s.span, reduced[0], testSearchScoreInfos("IP"))
+	_, err = testRank(context.Background(), op, testSearchResults(reduced), testSearchScoreInfos("IP"))
 	s.NoError(err)
 }
 
@@ -519,14 +406,13 @@ func (s *SearchPipelineSuite) TestRerankOpValidatesAllEmptyResults() {
 
 	for _, test := range tests {
 		s.Run(test.name, func() {
-			op := rerankOperator{
-				nq:           nq,
-				topK:         topK,
-				roundDecimal: -1,
-				rerankMeta:   test.meta,
-			}
+			op := testRankSpec(s.T(), frame.RerankSpec{
+				NQ:           nq,
+				Limit:        topK,
+				RoundDecimal: -1,
+			}, test.meta)
 
-			outputs, err := op.run(context.Background(), s.span, emptyResults, metrics)
+			outputs, err := testRank(context.Background(), op, emptyResults, metrics)
 			if test.wantErr != "" {
 				s.ErrorIs(err, merr.ErrParameterInvalid)
 				s.ErrorContains(err, test.wantErr)
@@ -536,7 +422,7 @@ func (s *SearchPipelineSuite) TestRerankOpValidatesAllEmptyResults() {
 
 			s.Require().NoError(err)
 			s.Require().Len(outputs, 1)
-			result := outputs[0].(*milvuspb.SearchResults).GetResults()
+			result := outputs[0].GetResults()
 			s.Equal(int64(0), result.GetTopK())
 			s.Equal([]int64{0}, result.GetTopks())
 			s.Empty(result.GetScores())
@@ -556,22 +442,10 @@ func (s *SearchPipelineSuite) TestRerankOpWithFunctionChainMeta() {
 	topk := int64(10)
 	limit := int64(3)
 
-	reduceOp := searchReduceOperator{
-		false,
-		context.Background(),
-		schema.Fields[0],
-		nq,
-		topk,
-		0,
-		1,
-		[]int64{1},
-		[]*planpb.QueryInfo{{}},
-		nil,
-		false,
-	}
+	reductionTask := testReductionTask(schema.Fields[0], nq, topk, 0, nil)
 
 	data := genTestSearchResultData(nq, topk, schemapb.DataType_Int64, "ts", 101, false)
-	reduced, err := reduceOp.run(context.Background(), s.span, []*internalpb.SearchResults{data})
+	reduced, err := testReduce(context.Background(), reductionTask, []*internalpb.SearchResults{data})
 	s.Require().NoError(err)
 
 	chainPB := l2FunctionChain(
@@ -586,19 +460,18 @@ func (s *SearchPipelineSuite) TestRerankOpWithFunctionChainMeta() {
 	meta, err := newFunctionChainRerankMeta([]*schemapb.FunctionChain{chainPB}, mustNewSchemaInfo(schema))
 	s.Require().NoError(err)
 
-	op := rerankOperator{
-		nq:           nq,
-		topK:         topk,
-		roundDecimal: -1,
-		collSchema:   schema,
-		rerankMeta:   meta,
-	}
+	op := testRankSpec(s.T(), frame.RerankSpec{
+		NQ:           nq,
+		Limit:        topk,
+		RoundDecimal: -1,
+		Schema:       schema,
+	}, meta)
 
-	outputs, err := op.run(context.Background(), s.span, reduced[0], testSearchScoreInfos("IP"))
+	outputs, err := testRank(context.Background(), op, testSearchResults(reduced), testSearchScoreInfos("IP"))
 	s.Require().NoError(err)
 	s.Require().Len(outputs, 1)
 
-	result := outputs[0].(*milvuspb.SearchResults).GetResults()
+	result := outputs[0].GetResults()
 	s.Equal([]int64{limit, limit}, result.GetTopks())
 	s.Equal(limit, result.GetTopK())
 	s.Len(result.GetScores(), int(nq*limit))
@@ -678,18 +551,17 @@ func (s *SearchPipelineSuite) TestRerankOpWithJSONPathInput() {
 			}},
 		},
 	}}
-	op := rerankOperator{
-		nq:           1,
-		topK:         3,
-		roundDecimal: -1,
-		collSchema:   schema,
-		rerankMeta:   meta,
-	}
+	op := testRankSpec(s.T(), frame.RerankSpec{
+		NQ:           1,
+		Limit:        3,
+		RoundDecimal: -1,
+		Schema:       schema,
+	}, meta)
 
-	outputs, err := op.run(context.Background(), s.span, reducedResults, testSearchScoreInfos("IP"))
+	outputs, err := testRank(context.Background(), op, reducedResults, testSearchScoreInfos("IP"))
 	s.Require().NoError(err)
 	s.Require().Len(outputs, 1)
-	result := outputs[0].(*milvuspb.SearchResults).GetResults()
+	result := outputs[0].GetResults()
 	s.Equal([]int64{2}, result.GetTopks())
 	// num_combine defaults to multiply. The limit preserves the first two
 	// rows, with scores 0.1*1*0.5*10 and 0.2*2*1.5*20 respectively.
@@ -748,17 +620,16 @@ func (s *SearchPipelineSuite) TestRerankOpSortsByJSONArrayPath() {
 			}},
 		},
 	}}
-	op := rerankOperator{
-		nq:           1,
-		topK:         3,
-		roundDecimal: -1,
-		collSchema:   schema,
-		rerankMeta:   meta,
-	}
+	op := testRankSpec(s.T(), frame.RerankSpec{
+		NQ:           1,
+		Limit:        3,
+		RoundDecimal: -1,
+		Schema:       schema,
+	}, meta)
 
-	outputs, err := op.run(context.Background(), s.span, reducedResults, testSearchScoreInfos("IP"))
+	outputs, err := testRank(context.Background(), op, reducedResults, testSearchScoreInfos("IP"))
 	s.Require().NoError(err)
-	result := outputs[0].(*milvuspb.SearchResults).GetResults()
+	result := outputs[0].GetResults()
 	s.Equal([]int64{2}, result.GetTopks())
 	s.Equal([]int64{3, 1}, result.GetIds().GetIntId().GetData())
 	s.InDeltaSlice([]float32{0.3, 0.1}, result.GetScores(), 1e-6)
@@ -819,19 +690,18 @@ func (s *SearchPipelineSuite) TestRerankOpPreservesJSONGroupByBesidePathInput() 
 			}},
 		},
 	}}
-	op := rerankOperator{
-		nq:               1,
-		topK:             2,
-		roundDecimal:     -1,
-		groupByFieldName: "metadata",
-		groupSize:        1,
-		collSchema:       schema,
-		rerankMeta:       meta,
-	}
+	op := testRankSpec(s.T(), frame.RerankSpec{
+		NQ:           1,
+		Limit:        2,
+		RoundDecimal: -1,
+		GroupByField: "metadata",
+		GroupSize:    1,
+		Schema:       schema,
+	}, meta)
 
-	outputs, err := op.run(context.Background(), s.span, reducedResults, testSearchScoreInfos("IP"))
+	outputs, err := testRank(context.Background(), op, reducedResults, testSearchScoreInfos("IP"))
 	s.Require().NoError(err)
-	result := outputs[0].(*milvuspb.SearchResults).GetResults()
+	result := outputs[0].GetResults()
 	s.Require().Len(result.GetGroupByFieldValues(), 1)
 	groupBy := result.GetGroupByFieldValues()[0]
 	s.Equal(int64(101), groupBy.GetFieldId())
@@ -876,21 +746,20 @@ func (s *SearchPipelineSuite) TestRerankOpPreservesGroupByFieldWithColumnPruning
 			}},
 		},
 	}
-	op := rerankOperator{
-		nq:               1,
-		topK:             2,
-		roundDecimal:     -1,
-		groupByFieldName: "category",
-		groupSize:        1,
-		collSchema:       schema,
-		rerankMeta:       mustNewRerankMeta(s.T(), schema, funcScore),
-	}
+	op := testRankSpec(s.T(), frame.RerankSpec{
+		NQ:           1,
+		Limit:        2,
+		RoundDecimal: -1,
+		GroupByField: "category",
+		GroupSize:    1,
+		Schema:       schema,
+	}, mustNewRerankMeta(s.T(), schema, funcScore))
 
-	outputs, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{input}, testSearchScoreInfos("IP"))
+	outputs, err := testRank(context.Background(), op, []*milvuspb.SearchResults{input}, testSearchScoreInfos("IP"))
 	s.Require().NoError(err)
 	s.Require().Len(outputs, 1)
 
-	result := outputs[0].(*milvuspb.SearchResults).GetResults()
+	result := outputs[0].GetResults()
 	s.Require().Len(result.GetGroupByFieldValues(), 1)
 	groupBy := result.GetGroupByFieldValues()[0]
 	s.Equal(int64(101), groupBy.GetFieldId())
@@ -929,25 +798,21 @@ func (s *SearchPipelineSuite) TestRerankOpWithFunctionChainMerge() {
 		}
 	}
 
-	op := rerankOperator{
-		nq:           1,
-		topK:         3,
-		roundDecimal: -1,
-		rerankMeta:   &functionChainRerankMeta{repr: repr},
-	}
-	outputs, err := op.run(
-		context.Background(),
-		s.span,
-		[]*milvuspb.SearchResults{
-			result([]int64{1, 2}, []float32{0.9, 0.8}),
-			result([]int64{2, 3}, []float32{0.95, 0.7}),
-		},
+	op := testRankSpec(s.T(), frame.RerankSpec{
+		NQ:           1,
+		Limit:        3,
+		RoundDecimal: -1,
+	}, &functionChainRerankMeta{repr: repr})
+	outputs, err := testRank(context.Background(), op, []*milvuspb.SearchResults{
+		result([]int64{1, 2}, []float32{0.9, 0.8}),
+		result([]int64{2, 3}, []float32{0.95, 0.7}),
+	},
 		testSearchScoreInfos("IP", "COSINE"),
 	)
 	s.Require().NoError(err)
 	s.Require().Len(outputs, 1)
 
-	merged := outputs[0].(*milvuspb.SearchResults).GetResults()
+	merged := outputs[0].GetResults()
 	s.Equal([]int64{3}, merged.GetTopks())
 	s.Equal([]int64{2, 1, 3}, merged.GetIds().GetIntId().GetData())
 	s.Require().Len(merged.GetScores(), 3)
@@ -983,24 +848,22 @@ func (s *SearchPipelineSuite) TestRerankOpOrdinaryFunctionChainOwnsFinalWindow()
 
 	task := getHybridSearchTask("test_collection", nil, nil)
 	task.IsAdvanced = false
+	task.SubReqs = nil
 	task.Nq = 1
 	task.Topk = 2
 	task.queryInfos[0].RoundDecimal = 1
 	task.rerankMeta = &functionChainRerankMeta{repr: repr}
-	op, err := newRerankOperator(task, nil)
+	op, err := searchRerankSpec(task)
 	s.Require().NoError(err)
-	outputs, err := op.run(
-		context.Background(),
-		s.span,
-		[]*milvuspb.SearchResults{
-			result([]float32{0.94, 0.84, 0.74}),
-		},
+	outputs, err := testRank(context.Background(), op, []*milvuspb.SearchResults{
+		result([]float32{0.94, 0.84, 0.74}),
+	},
 		testSearchScoreInfos("IP"),
 	)
 	s.Require().NoError(err)
 	s.Require().Len(outputs, 1)
 
-	chainResult := outputs[0].(*milvuspb.SearchResults).GetResults()
+	chainResult := outputs[0].GetResults()
 	s.Equal([]int64{3}, chainResult.GetTopks())
 	s.Equal([]int64{1, 2, 3}, chainResult.GetIds().GetIntId().GetData())
 	s.Equal([]int64{10, 20, 30}, chainResult.GetElementIndices().GetData())
@@ -1038,285 +901,55 @@ func (s *SearchPipelineSuite) TestRerankOpWithFunctionChainMergeElementLevel() {
 		}
 	}
 
-	op := rerankOperator{
-		nq:           1,
-		topK:         3,
-		roundDecimal: -1,
-		rerankMeta:   &functionChainRerankMeta{repr: repr},
-	}
-	outputs, err := op.run(
-		context.Background(),
-		s.span,
-		[]*milvuspb.SearchResults{
-			result([]int64{1, 1}, []int64{0, 1}, []float32{0.9, 0.8}),
-			result([]int64{1, 2}, []int64{1, 0}, []float32{0.95, 0.7}),
-		},
+	op := testRankSpec(s.T(), frame.RerankSpec{
+		NQ:           1,
+		Limit:        3,
+		RoundDecimal: -1,
+	}, &functionChainRerankMeta{repr: repr})
+	outputs, err := testRank(context.Background(), op, []*milvuspb.SearchResults{
+		result([]int64{1, 1}, []int64{0, 1}, []float32{0.9, 0.8}),
+		result([]int64{1, 2}, []int64{1, 0}, []float32{0.95, 0.7}),
+	},
 		testSearchScoreInfos("IP", "COSINE"),
 	)
 	s.Require().NoError(err)
 	s.Require().Len(outputs, 1)
 
-	merged := outputs[0].(*milvuspb.SearchResults).GetResults()
+	merged := outputs[0].GetResults()
 	s.Equal([]int64{3}, merged.GetTopks())
 	s.Equal([]int64{1, 1, 2}, merged.GetIds().GetIntId().GetData())
 	s.Equal([]int64{1, 0, 0}, merged.GetElementIndices().GetData())
 	s.Require().Len(merged.GetScores(), 3)
 	s.Greater(merged.GetScores()[0], merged.GetScores()[1])
 
-	emptyOutputs, err := op.run(
-		context.Background(),
-		s.span,
-		[]*milvuspb.SearchResults{
-			{
-				Status: merr.Success(),
-				Results: &schemapb.SearchResultData{
-					NumQueries:     1,
-					Topks:          []int64{0},
-					Ids:            &schemapb.IDs{},
-					Scores:         []float32{},
-					ElementIndices: &schemapb.LongArray{},
-				},
-			},
-			{
-				Status: merr.Success(),
-				Results: &schemapb.SearchResultData{
-					NumQueries:     1,
-					Topks:          []int64{0},
-					Ids:            &schemapb.IDs{},
-					Scores:         []float32{},
-					ElementIndices: &schemapb.LongArray{},
-				},
+	emptyOutputs, err := testRank(context.Background(), op, []*milvuspb.SearchResults{
+		{
+			Status: merr.Success(),
+			Results: &schemapb.SearchResultData{
+				NumQueries:     1,
+				Topks:          []int64{0},
+				Ids:            &schemapb.IDs{},
+				Scores:         []float32{},
+				ElementIndices: &schemapb.LongArray{},
 			},
 		},
+		{
+			Status: merr.Success(),
+			Results: &schemapb.SearchResultData{
+				NumQueries:     1,
+				Topks:          []int64{0},
+				Ids:            &schemapb.IDs{},
+				Scores:         []float32{},
+				ElementIndices: &schemapb.LongArray{},
+			},
+		},
+	},
 		testSearchScoreInfos("IP", "COSINE"),
 	)
 	s.Require().NoError(err)
-	empty := emptyOutputs[0].(*milvuspb.SearchResults).GetResults()
+	empty := emptyOutputs[0].GetResults()
 	s.NotNil(empty.GetElementIndices())
 	s.Empty(empty.GetElementIndices().GetData())
-}
-
-func (s *SearchPipelineSuite) TestElementBestCollapseOp_CollapsesElementLevelResultsByRowID() {
-	input := &milvuspb.SearchResults{
-		Status: merr.Success(),
-		Results: &schemapb.SearchResultData{
-			NumQueries: 1,
-			TopK:       4,
-			Topks:      []int64{4},
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_IntId{
-					IntId: &schemapb.LongArray{Data: []int64{1, 1, 2, 3}},
-				},
-			},
-			Scores:         []float32{0.72, 0.85, 0.60, 0.95},
-			Distances:      []float32{7.2, 8.5, 6.0, 9.5},
-			ElementIndices: &schemapb.LongArray{Data: []int64{0, 3, 1, 0}},
-			FieldsData: []*schemapb.FieldData{
-				{
-					Type:      schemapb.DataType_Int64,
-					FieldName: "value",
-					FieldId:   101,
-					Field: &schemapb.FieldData_Scalars{
-						Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_LongData{
-								LongData: &schemapb.LongArray{Data: []int64{10, 30, 20, 90}},
-							},
-						},
-					},
-				},
-			},
-			AllSearchCount: 4,
-		},
-	}
-
-	op := &elementBestCollapseOperator{}
-	out, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{input}, testSearchScoreInfos("IP"))
-	s.Require().NoError(err)
-
-	results := out[0].([]*milvuspb.SearchResults)
-	s.Require().Len(results, 1)
-	result := results[0].GetResults()
-
-	s.Nil(result.GetElementIndices())
-	s.Equal(int64(1), result.GetNumQueries())
-	s.Equal(int64(3), result.GetTopK())
-	s.Equal([]int64{3}, result.GetTopks())
-	s.Equal([]int64{3, 1, 2}, result.GetIds().GetIntId().GetData())
-	s.Equal([]float32{0.95, 0.85, 0.60}, result.GetScores())
-	s.Equal([]float32{9.5, 8.5, 6.0}, result.GetDistances())
-	s.Equal([]int64{90, 30, 20}, result.GetFieldsData()[0].GetScalars().GetLongData().GetData())
-	s.Equal(int64(4), result.GetAllSearchCount())
-}
-
-func (s *SearchPipelineSuite) TestElementBestCollapseOp_CollapsesEachQueryChunkIndependently() {
-	input := &milvuspb.SearchResults{
-		Status: merr.Success(),
-		Results: &schemapb.SearchResultData{
-			NumQueries: 2,
-			TopK:       3,
-			Topks:      []int64{3, 3},
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_IntId{
-					IntId: &schemapb.LongArray{Data: []int64{1, 1, 2, 1, 2, 2}},
-				},
-			},
-			Scores:         []float32{0.30, 0.90, 0.70, 0.80, 0.20, 0.60},
-			ElementIndices: &schemapb.LongArray{Data: []int64{0, 2, 0, 1, 0, 3}},
-			FieldsData: []*schemapb.FieldData{
-				{
-					Type:      schemapb.DataType_Int64,
-					FieldName: "value",
-					FieldId:   101,
-					Field: &schemapb.FieldData_Scalars{
-						Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_LongData{
-								LongData: &schemapb.LongArray{Data: []int64{10, 11, 20, 30, 40, 41}},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	op := &elementBestCollapseOperator{}
-	out, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{input}, testSearchScoreInfos("IP"))
-	s.Require().NoError(err)
-
-	results := out[0].([]*milvuspb.SearchResults)
-	result := results[0].GetResults()
-
-	s.Nil(result.GetElementIndices())
-	s.Equal(int64(2), result.GetNumQueries())
-	s.Equal(int64(2), result.GetTopK())
-	s.Equal([]int64{2, 2}, result.GetTopks())
-	s.Equal([]int64{1, 2, 1, 2}, result.GetIds().GetIntId().GetData())
-	s.Equal([]float32{0.90, 0.70, 0.80, 0.60}, result.GetScores())
-	s.Equal([]int64{11, 20, 30, 41}, result.GetFieldsData()[0].GetScalars().GetLongData().GetData())
-}
-
-func (s *SearchPipelineSuite) TestElementBestCollapseOp_CollapsesStringPrimaryKeys() {
-	input := &milvuspb.SearchResults{
-		Status: merr.Success(),
-		Results: &schemapb.SearchResultData{
-			NumQueries: 1,
-			TopK:       3,
-			Topks:      []int64{3},
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_StrId{
-					StrId: &schemapb.StringArray{Data: []string{"row-a", "row-a", "row-b"}},
-				},
-			},
-			Scores:         []float32{0.10, 0.60, 0.40},
-			ElementIndices: &schemapb.LongArray{Data: []int64{0, 2, 1}},
-		},
-	}
-
-	op := &elementBestCollapseOperator{}
-	out, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{input}, testSearchScoreInfos("IP"))
-	s.Require().NoError(err)
-
-	results := out[0].([]*milvuspb.SearchResults)
-	result := results[0].GetResults()
-
-	s.Nil(result.GetElementIndices())
-	s.Equal([]string{"row-a", "row-b"}, result.GetIds().GetStrId().GetData())
-	s.Equal([]float32{0.60, 0.40}, result.GetScores())
-}
-
-func (s *SearchPipelineSuite) TestElementBestCollapseOp_PassesRowLevelResultsThrough() {
-	input := &milvuspb.SearchResults{
-		Status: merr.Success(),
-		Results: &schemapb.SearchResultData{
-			NumQueries: 1,
-			TopK:       2,
-			Topks:      []int64{2},
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_IntId{
-					IntId: &schemapb.LongArray{Data: []int64{10, 20}},
-				},
-			},
-			Scores: []float32{0.90, 0.80},
-		},
-	}
-
-	op := &elementBestCollapseOperator{}
-	out, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{input}, testSearchScoreInfos(""))
-	s.Require().NoError(err)
-
-	results := out[0].([]*milvuspb.SearchResults)
-	s.Require().Len(results, 1)
-	s.Same(input, results[0])
-}
-
-func (s *SearchPipelineSuite) TestElementBestCollapseOp_AllowsEmptyElementLevelResultWithoutMetric() {
-	input := &milvuspb.SearchResults{
-		Status: merr.Success(),
-		Results: &schemapb.SearchResultData{
-			NumQueries:     1,
-			TopK:           0,
-			Topks:          []int64{0},
-			ElementIndices: &schemapb.LongArray{},
-			AllSearchCount: 10,
-		},
-	}
-
-	tests := []struct {
-		name   string
-		config elementCollapseConfig
-	}{
-		{name: "default max"},
-		{name: "topk sum", config: elementCollapseConfig{Strategy: elementCollapseTopKSum, TopK: 2}},
-	}
-	for _, test := range tests {
-		s.Run(test.name, func() {
-			op := &elementBestCollapseOperator{}
-			if test.config.Strategy != "" {
-				op.configs = []elementCollapseConfig{test.config}
-			}
-			out, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{input}, testSearchScoreInfos(""))
-			s.Require().NoError(err)
-
-			results := out[0].([]*milvuspb.SearchResults)
-			result := results[0].GetResults()
-
-			s.Nil(result.GetElementIndices())
-			s.Equal(int64(1), result.GetNumQueries())
-			s.Equal(int64(0), result.GetTopK())
-			s.Equal([]int64{0}, result.GetTopks())
-			s.Empty(result.GetScores())
-			s.Equal(int64(10), result.GetAllSearchCount())
-		})
-	}
-}
-
-func (s *SearchPipelineSuite) TestElementBestCollapseOp_DeduplicatesEqualScoreElementsByRowID() {
-	input := &milvuspb.SearchResults{
-		Status: merr.Success(),
-		Results: &schemapb.SearchResultData{
-			NumQueries: 1,
-			TopK:       3,
-			Topks:      []int64{3},
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_IntId{
-					IntId: &schemapb.LongArray{Data: []int64{1, 1, 2}},
-				},
-			},
-			Scores:         []float32{0.50, 0.50, 0.40},
-			ElementIndices: &schemapb.LongArray{Data: []int64{0, 1, 0}},
-		},
-	}
-
-	op := &elementBestCollapseOperator{}
-	out, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{input}, testSearchScoreInfos("IP"))
-	s.Require().NoError(err)
-
-	results := out[0].([]*milvuspb.SearchResults)
-	result := results[0].GetResults()
-
-	s.Nil(result.GetElementIndices())
-	s.Equal([]int64{1, 2}, result.GetIds().GetIntId().GetData())
-	s.Equal([]float32{0.50, 0.40}, result.GetScores())
 }
 
 func (s *SearchPipelineSuite) TestHybridSearchPipe_RerankReceivesCollapsedRowLevelResults() {
@@ -1336,949 +969,20 @@ func (s *SearchPipelineSuite) TestHybridSearchPipe_RerankReceivesCollapsedRowLev
 		},
 	}
 
-	originalReduceFactory := opFactory[hybridSearchReduceOp]
-	originalRerankFactory := opFactory[rerankOp]
-	originalAssembleFactory := opFactory[hybridAssembleOp]
-	defer func() {
-		opFactory[hybridSearchReduceOp] = originalReduceFactory
-		opFactory[rerankOp] = originalRerankFactory
-		opFactory[hybridAssembleOp] = originalAssembleFactory
-	}()
-
-	opFactory[hybridSearchReduceOp] = func(_ *SearchTask, _ map[string]any) (operator, error) {
-		return searchPipelineTestOperator(func(ctx context.Context, span trace.Span, inputs ...any) ([]any, error) {
-			return []any{[]*milvuspb.SearchResults{input}, testSearchScoreInfos("IP")}, nil
-		}), nil
-	}
-
-	rerankCalled := false
-	opFactory[rerankOp] = func(_ *SearchTask, _ map[string]any) (operator, error) {
-		return searchPipelineTestOperator(func(ctx context.Context, span trace.Span, inputs ...any) ([]any, error) {
-			rerankCalled = true
-
-			collapsed, ok := inputs[0].([]*milvuspb.SearchResults)
-			s.Require().True(ok)
-			metrics, ok := inputs[1].([]searchScoreInfo)
-			s.Require().True(ok)
-			s.Equal(testSearchScoreInfos("IP"), metrics)
-			s.Require().Len(collapsed, 1)
-
-			data := collapsed[0].GetResults()
-			s.Nil(data.GetElementIndices())
-			s.Equal([]int64{2, 1}, data.GetIds().GetIntId().GetData())
-			s.Equal([]float32{0.90, 0.60}, data.GetScores())
-
-			return []any{&milvuspb.SearchResults{
-				Status: merr.Success(),
-				Results: &schemapb.SearchResultData{
-					NumQueries: data.GetNumQueries(),
-					TopK:       data.GetTopK(),
-					Topks:      append([]int64(nil), data.GetTopks()...),
-					Ids:        data.GetIds(),
-					Scores:     append([]float32(nil), data.GetScores()...),
-				},
-			}}, nil
-		}), nil
-	}
-
-	opFactory[hybridAssembleOp] = func(_ *SearchTask, _ map[string]any) (operator, error) {
-		return searchPipelineTestOperator(func(ctx context.Context, span trace.Span, inputs ...any) ([]any, error) {
-			collapsed, ok := inputs[0].([]*milvuspb.SearchResults)
-			s.Require().True(ok)
-			s.Require().Len(collapsed, 1)
-			s.Nil(collapsed[0].GetResults().GetElementIndices())
-
-			rankResult, ok := inputs[1].(*milvuspb.SearchResults)
-			s.Require().True(ok)
-			return []any{rankResult}, nil
-		}), nil
-	}
-
-	pipeline, err := newPipeline(hybridSearchPipe, &SearchTask{})
+	task := getHybridSearchTask("test", [][]string{{"1"}}, nil)
+	task.SubReqs = task.SubReqs[:1]
+	task.queryInfos = task.queryInfos[:1]
+	task.Nq = 1
+	repr, err := chain.ProtoChainToRepr(l2LimitFunctionChain(10))
 	s.Require().NoError(err)
-	err = pipeline.AddNodes(&SearchTask{}, &nodeDef{
-		name:    "finish",
-		inputs:  []string{"result"},
-		outputs: []string{pipelineOutput},
-		opName:  lambdaOp,
-		params: map[string]any{
-			lambdaParamKey: func(ctx context.Context, span trace.Span, inputs ...any) ([]any, error) {
-				return []any{inputs[0]}, nil
-			},
-		},
-	})
+	task.rerankMeta = &functionChainRerankMeta{repr: repr}
+	pipeline, err := newSearchPipeline(task)
 	s.Require().NoError(err)
-
-	result, _, err := pipeline.Run(context.Background(), s.span, nil, segcore.StorageCost{})
+	result, _, err := pipeline.RunFromReduced(s.T().Context(), s.span, []*milvuspb.SearchResults{input}, testSearchScoreInfos("IP"), segcore.StorageCost{})
 	s.Require().NoError(err)
-	s.True(rerankCalled)
+	s.Nil(result.Results.ElementIndices)
 	s.Equal([]int64{2, 1}, result.GetResults().GetIds().GetIntId().GetData())
 	s.Equal([]float32{0.90, 0.60}, result.GetResults().GetScores())
-}
-
-func (s *SearchPipelineSuite) TestElementBestCollapseOp_UsesMetricDirection() {
-	input := &milvuspb.SearchResults{
-		Status: merr.Success(),
-		Results: &schemapb.SearchResultData{
-			NumQueries: 1,
-			TopK:       3,
-			Topks:      []int64{3},
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_IntId{
-					IntId: &schemapb.LongArray{Data: []int64{1, 1, 2}},
-				},
-			},
-			Scores:         []float32{0.8, 0.2, 0.5},
-			ElementIndices: &schemapb.LongArray{Data: []int64{0, 3, 1}},
-		},
-	}
-
-	op := &elementBestCollapseOperator{}
-	out, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{input}, testSearchScoreInfos("L2"))
-	s.Require().NoError(err)
-
-	results := out[0].([]*milvuspb.SearchResults)
-	result := results[0].GetResults()
-
-	s.Nil(result.GetElementIndices())
-	s.Equal([]int64{1, 2}, result.GetIds().GetIntId().GetData())
-	s.Equal([]float32{0.2, 0.5}, result.GetScores())
-}
-
-func (s *SearchPipelineSuite) TestElementBestCollapseOp_UsesConfiguredCollapseStrategies() {
-	makeInput := func() *milvuspb.SearchResults {
-		return &milvuspb.SearchResults{
-			Status: merr.Success(),
-			Results: &schemapb.SearchResultData{
-				NumQueries: 1,
-				TopK:       6,
-				Topks:      []int64{6},
-				Ids: &schemapb.IDs{
-					IdField: &schemapb.IDs_IntId{
-						IntId: &schemapb.LongArray{Data: []int64{1, 1, 1, 2, 2, 3}},
-					},
-				},
-				Scores:         []float32{0.9, 0.6, 0.3, 0.5, 0.1, 0.55},
-				Distances:      []float32{0.9, 0.6, 0.3, 0.5, 0.1, 0.55},
-				ElementIndices: &schemapb.LongArray{Data: []int64{0, 1, 2, 0, 1, 0}},
-			},
-		}
-	}
-
-	tests := []struct {
-		name           string
-		config         elementCollapseConfig
-		expectedIDs    []int64
-		expectedScores []float32
-		expectedDists  []float32
-	}{
-		{
-			name:           "sum",
-			config:         elementCollapseConfig{Strategy: elementCollapseSum},
-			expectedIDs:    []int64{1, 2, 3},
-			expectedScores: []float32{1.8, 0.6, 0.55},
-			expectedDists:  []float32{0.9, 0.5, 0.55},
-		},
-		{
-			name:           "avg",
-			config:         elementCollapseConfig{Strategy: elementCollapseAvg},
-			expectedIDs:    []int64{1, 3, 2},
-			expectedScores: []float32{0.6, 0.55, 0.3},
-			expectedDists:  []float32{0.9, 0.55, 0.5},
-		},
-		{
-			name:           "topk_sum",
-			config:         elementCollapseConfig{Strategy: elementCollapseTopKSum, TopK: 2},
-			expectedIDs:    []int64{1, 2, 3},
-			expectedScores: []float32{1.5, 0.6, 0.55},
-			expectedDists:  []float32{0.9, 0.5, 0.55},
-		},
-		{
-			name:           "topk_avg",
-			config:         elementCollapseConfig{Strategy: elementCollapseTopKAvg, TopK: 2},
-			expectedIDs:    []int64{1, 3, 2},
-			expectedScores: []float32{0.75, 0.55, 0.3},
-			expectedDists:  []float32{0.9, 0.55, 0.5},
-		},
-	}
-
-	for _, test := range tests {
-		s.Run(test.name, func() {
-			op := &elementBestCollapseOperator{configs: []elementCollapseConfig{test.config}}
-			out, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{makeInput()}, testSearchScoreInfos("IP"))
-			s.Require().NoError(err)
-
-			result := out[0].([]*milvuspb.SearchResults)[0].GetResults()
-			s.Nil(result.GetElementIndices())
-			s.Equal(test.expectedIDs, result.GetIds().GetIntId().GetData())
-			s.InDeltaSlice(test.expectedScores, result.GetScores(), 0.00001)
-			s.InDeltaSlice(test.expectedDists, result.GetDistances(), 0.00001)
-		})
-	}
-}
-
-func (s *SearchPipelineSuite) TestElementBestCollapseOp_RejectsSumCollapseForNegativeMetrics() {
-	input := &milvuspb.SearchResults{
-		Status: merr.Success(),
-		Results: &schemapb.SearchResultData{
-			NumQueries: 1,
-			TopK:       2,
-			Topks:      []int64{2},
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_IntId{
-					IntId: &schemapb.LongArray{Data: []int64{1, 1}},
-				},
-			},
-			Scores:         []float32{0.8, 0.2},
-			ElementIndices: &schemapb.LongArray{Data: []int64{0, 1}},
-		},
-	}
-	op := &elementBestCollapseOperator{configs: []elementCollapseConfig{{Strategy: elementCollapseTopKSum, TopK: 2}}}
-
-	_, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{input}, testSearchScoreInfos("L2"))
-
-	s.Require().Error(err)
-	s.ErrorIs(err, merr.ErrParameterInvalid)
-	s.Contains(err.Error(), "only supported for positively related metrics")
-}
-
-func (s *SearchPipelineSuite) TestElementBestCollapseOp_RejectsSumCollapseForNegativeMetricsWithEmptyResult() {
-	input := &milvuspb.SearchResults{
-		Status: merr.Success(),
-		Results: &schemapb.SearchResultData{
-			NumQueries:     1,
-			TopK:           0,
-			Topks:          []int64{0},
-			ElementIndices: &schemapb.LongArray{},
-		},
-	}
-	op := &elementBestCollapseOperator{configs: []elementCollapseConfig{{Strategy: elementCollapseTopKSum, TopK: 2}}}
-
-	_, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{input}, testSearchScoreInfos("L2"))
-
-	s.Require().Error(err)
-	s.ErrorIs(err, merr.ErrParameterInvalid)
-	s.Contains(err.Error(), "only supported for positively related metrics")
-}
-
-func (s *SearchPipelineSuite) TestElementLevelHybridPreservesNativeKeys() {
-	input := &milvuspb.SearchResults{
-		Status: merr.Success(),
-		Results: &schemapb.SearchResultData{
-			NumQueries: 1,
-			TopK:       3,
-			Topks:      []int64{3},
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_IntId{
-					IntId: &schemapb.LongArray{Data: []int64{10, 10, 20}},
-				},
-			},
-			Scores:         []float32{0.8, 0.9, 0.7},
-			ElementIndices: &schemapb.LongArray{Data: []int64{0, 2, 1}},
-			GroupByFieldValues: []*schemapb.FieldData{{
-				FieldId:   100,
-				FieldName: "pk",
-				Type:      schemapb.DataType_Int64,
-				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
-					Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{10, 10, 20}}},
-				}},
-			}},
-		},
-	}
-
-	prepared, err := normalizeElementLevelHybridResult(input)
-	s.Require().NoError(err)
-	s.Same(input, prepared)
-	s.Equal([]int64{10, 10, 20}, prepared.GetResults().GetIds().GetIntId().GetData())
-	s.Equal([]int64{0, 2, 1}, prepared.GetResults().GetElementIndices().GetData())
-	s.Require().Len(prepared.GetResults().GetGroupByFieldValues(), 1)
-	s.Equal([]int64{10, 10, 20}, prepared.GetResults().GetGroupByFieldValues()[0].GetScalars().GetLongData().GetData())
-
-	empty := &milvuspb.SearchResults{
-		Status: merr.Success(),
-		Results: &schemapb.SearchResultData{
-			NumQueries: 1,
-			TopK:       0,
-			Topks:      []int64{0},
-		},
-	}
-	normalizedEmpty, err := normalizeElementLevelHybridResult(empty)
-	s.Require().NoError(err)
-	s.NotSame(empty, normalizedEmpty)
-	s.NotNil(normalizedEmpty.GetResults().GetElementIndices())
-	s.Empty(normalizedEmpty.GetResults().GetElementIndices().GetData())
-
-	emptyWithIdentity := &milvuspb.SearchResults{
-		Status: merr.Success(),
-		Results: &schemapb.SearchResultData{
-			NumQueries:     1,
-			Topks:          []int64{0},
-			ElementIndices: &schemapb.LongArray{},
-		},
-	}
-	normalizedEmpty, err = normalizeElementLevelHybridResult(emptyWithIdentity)
-	s.Require().NoError(err)
-	s.Same(emptyWithIdentity, normalizedEmpty)
-
-	_, err = normalizeElementLevelHybridResult(&milvuspb.SearchResults{
-		Status: merr.Success(),
-		Results: &schemapb.SearchResultData{
-			NumQueries: 1,
-			TopK:       1,
-			Topks:      []int64{1},
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_IntId{
-					IntId: &schemapb.LongArray{Data: []int64{10}},
-				},
-			},
-			Scores: []float32{0.8},
-		},
-	})
-	s.Require().Error(err)
-	s.Contains(err.Error(), "missing element_indices")
-}
-
-func (s *SearchPipelineSuite) TestElementBestCollapseOp_RejectsEmptyMetricForElementLevelResult() {
-	input := &milvuspb.SearchResults{
-		Status: merr.Success(),
-		Results: &schemapb.SearchResultData{
-			NumQueries: 1,
-			TopK:       1,
-			Topks:      []int64{1},
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_IntId{
-					IntId: &schemapb.LongArray{Data: []int64{1}},
-				},
-			},
-			Scores:         []float32{0.8},
-			ElementIndices: &schemapb.LongArray{Data: []int64{0}},
-		},
-	}
-
-	op := &elementBestCollapseOperator{}
-	_, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{input}, testSearchScoreInfos(""))
-	s.Error(err)
-	s.Contains(err.Error(), "missing metric type")
-}
-
-// TestHybridAssembleOp_MixedFieldsDataLayoutErrors verifies that hybrid
-// assemble fails loud when sub-results have inconsistent FieldsData layouts —
-// specifically when a sub-result contributes reranked IDs but has an empty
-// FieldsData while another sub-result has a populated one.
-//
-// In current proxy flow this state is unreachable: task_search.go sets
-// identical plan.OutputFieldIds for every sub-request and the hybridSearchPipe
-// is only chosen when needRequery=false, where plan.OutputFieldIds always
-// contains at least the PK. Any deviation means an upstream invariant has
-// been broken — silently corrupting the result (the previous code did
-// `continue`, leaving fewer FieldsData rows than reranked IDs and causing PK
-// ↔ field misalignment downstream) is strictly worse than returning an error.
-//
-// Scenario:
-//   - sub[0]: PKs [10, 20], FieldsData = [{long_field: [100, 200]}]
-//   - sub[1]: PKs [30, 40], FieldsData = []                     (empty)
-//   - rerank: PKs [10, 30, 20, 40] (4 ids, picked across both sub-results)
-//
-// Expected: assemble must return an error mentioning the inconsistent
-// sub-result, not silently produce 4 IDs paired with only 2 field rows.
-func (s *SearchPipelineSuite) TestHybridAssembleOp_MixedFieldsDataLayoutErrors() {
-	// sub[0]: 2 IDs with a long field populated.
-	sub0 := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			NumQueries: 1,
-			TopK:       2,
-			Topks:      []int64{2},
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_IntId{
-					IntId: &schemapb.LongArray{Data: []int64{10, 20}},
-				},
-			},
-			Scores: []float32{0.9, 0.8},
-			FieldsData: []*schemapb.FieldData{
-				{
-					Type:      schemapb.DataType_Int64,
-					FieldName: "value",
-					FieldId:   101,
-					Field: &schemapb.FieldData_Scalars{
-						Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_LongData{
-								LongData: &schemapb.LongArray{Data: []int64{100, 200}},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	// sub[1]: 2 IDs but FieldsData empty — invariant violation that proxy
-	// upstream code is supposed to prevent. We assert assemble catches it
-	// rather than silently dropping rows.
-	sub1 := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			NumQueries: 1,
-			TopK:       2,
-			Topks:      []int64{2},
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_IntId{
-					IntId: &schemapb.LongArray{Data: []int64{30, 40}},
-				},
-			},
-			Scores:     []float32{0.7, 0.6},
-			FieldsData: nil,
-		},
-	}
-
-	// rank result: rerank picked 4 IDs across both sub-results.
-	rankResult := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			NumQueries: 1,
-			TopK:       4,
-			Topks:      []int64{4},
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_IntId{
-					IntId: &schemapb.LongArray{Data: []int64{10, 30, 20, 40}},
-				},
-			},
-			Scores: []float32{0.95, 0.85, 0.75, 0.65},
-		},
-	}
-
-	op := &hybridAssembleOperator{collectionID: 12345}
-	_, err := op.run(context.Background(), s.span,
-		[]*milvuspb.SearchResults{sub0, sub1}, rankResult)
-
-	s.Require().Error(err,
-		"mixed FieldsData layout must be reported as an error, not silently dropped")
-	// Diagnostic must point at the offending sub-result so an operator can
-	// trace the upstream invariant violation.
-	s.Contains(err.Error(), "FieldsData",
-		"error message must mention FieldsData inconsistency")
-}
-
-func (s *SearchPipelineSuite) TestHybridAssembleOpNullableVectorCompactData() {
-	sub0 := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			NumQueries: 1,
-			TopK:       3,
-			Topks:      []int64{3},
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_IntId{
-					IntId: &schemapb.LongArray{Data: []int64{10, 20, 30}},
-				},
-			},
-			Scores: []float32{0.9, 0.8, 0.7},
-			FieldsData: []*schemapb.FieldData{
-				{
-					Type:      schemapb.DataType_FloatVector,
-					FieldName: "nullable_vec",
-					FieldId:   101,
-					Field: &schemapb.FieldData_Vectors{
-						Vectors: &schemapb.VectorField{
-							ValidData: []bool{false, true, true},
-							Dim:       2,
-							Data: &schemapb.VectorField_FloatVector{
-								FloatVector: &schemapb.FloatArray{Data: []float32{20, 20, 30, 30}},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-	sub1 := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			NumQueries: 1,
-			TopK:       2,
-			Topks:      []int64{2},
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_IntId{
-					IntId: &schemapb.LongArray{Data: []int64{40, 50}},
-				},
-			},
-			Scores: []float32{0.6, 0.5},
-			FieldsData: []*schemapb.FieldData{
-				{
-					Type:      schemapb.DataType_FloatVector,
-					FieldName: "nullable_vec",
-					FieldId:   101,
-					Field: &schemapb.FieldData_Vectors{
-						Vectors: &schemapb.VectorField{
-							ValidData: []bool{true, false},
-							Dim:       2,
-							Data: &schemapb.VectorField_FloatVector{
-								FloatVector: &schemapb.FloatArray{Data: []float32{40, 40}},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-	rankResult := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			NumQueries: 1,
-			TopK:       5,
-			Topks:      []int64{5},
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_IntId{
-					IntId: &schemapb.LongArray{Data: []int64{30, 10, 50, 40, 20}},
-				},
-			},
-			Scores: []float32{0.95, 0.85, 0.75, 0.65, 0.55},
-		},
-	}
-
-	op := &hybridAssembleOperator{collectionID: 12345}
-	out, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{sub0, sub1}, rankResult)
-
-	s.NoError(err)
-	result := out[0].(*milvuspb.SearchResults).GetResults()
-	s.Require().Len(result.GetFieldsData(), 1)
-	field := result.GetFieldsData()[0]
-	s.Equal([]bool{true, false, false, true, true}, typeutil.GetFieldDataValidData(field))
-	s.Equal([]float32{30, 30, 40, 40, 20, 20}, field.GetVectors().GetFloatVector().GetData())
-}
-
-func (s *SearchPipelineSuite) TestPickFieldDataSizesColumnsByPickedRows() {
-	searchIDs := &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{3, 1, 2}}}}
-	pkOffset := map[any]int{int64(1): 0, int64(2): 1, int64(3): 2, int64(4): 3}
-	queryFields := []*schemapb.FieldData{
-		{
-			Type: schemapb.DataType_Int64, FieldName: "pk", FieldId: 100,
-			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{1, 2, 3, 4}}},
-			}},
-		},
-		{
-			Type: schemapb.DataType_FloatVector, FieldName: "vec", FieldId: 101,
-			Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
-				Dim:  2,
-				Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: []float32{1, 1, 2, 2, 3, 3, 4, 4}}},
-			}},
-		},
-		{
-			Type: schemapb.DataType_FloatVector, FieldName: "nullable_vec", FieldId: 102,
-			Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
-				Dim:       2,
-				ValidData: []bool{false, true, false, true},
-				Data:      &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: []float32{2, 2, 4, 4}}},
-			}},
-		},
-		{
-			// Every row null: the schema marks it nullable and the source
-			// carries neither validity nor payload.
-			Type: schemapb.DataType_FloatVector, FieldName: "null_vec", FieldId: 103,
-			Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
-				Dim:  2,
-				Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{}},
-			}},
-		},
-	}
-	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
-		{FieldID: 103, Name: "null_vec", DataType: schemapb.DataType_FloatVector, Nullable: true},
-	}}
-
-	result, err := PickFieldData(searchIDs, pkOffset, queryFields, schema, 12345)
-	s.Require().NoError(err)
-	s.Require().Len(result, 4)
-
-	pk := result[0].GetScalars().GetLongData().GetData()
-	s.Equal([]int64{3, 1, 2}, pk)
-	s.Equal(3, cap(pk))
-
-	vec := result[1].GetVectors().GetFloatVector().GetData()
-	s.Equal([]float32{3, 3, 1, 1, 2, 2}, vec)
-	s.Equal(6, cap(vec))
-
-	// The nullable payload is reserved for the valid share of its source,
-	// half of the 3 picked rows rounded up, not for every picked row.
-	nullableVec := result[2].GetVectors().GetFloatVector().GetData()
-	s.Equal([]float32{2, 2}, nullableVec)
-	s.Equal(4, cap(nullableVec))
-	validData := typeutil.GetFieldDataValidData(result[2])
-	s.Equal([]bool{false, false, true}, validData)
-	s.Equal(3, cap(validData))
-
-	nullVec := result[3].GetVectors().GetFloatVector()
-	s.Require().NotNil(nullVec)
-	s.Zero(cap(nullVec.GetData()))
-	s.Equal([]bool{false, false, false}, typeutil.GetFieldDataValidData(result[3]))
-}
-
-// PickFieldData gathers by column; its output must equal the row-by-row
-// AppendFieldData gather it replaced, for every column shape.
-func (s *SearchPipelineSuite) TestPickFieldDataMatchesRowAppend() {
-	sparseRows := [][]byte{
-		typeutil.CreateSparseFloatRow([]uint32{1, 9}, []float32{1, 9}),
-		typeutil.CreateSparseFloatRow([]uint32{4}, []float32{4}),
-		typeutil.CreateSparseFloatRow([]uint32{2, 30}, []float32{2, 30}),
-		typeutil.CreateSparseFloatRow([]uint32{7}, []float32{7}),
-	}
-	vecArray := func(v float32) *schemapb.VectorField {
-		return &schemapb.VectorField{Dim: 1, Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: []float32{v}}}}
-	}
-	queryFields := []*schemapb.FieldData{
-		{
-			Type: schemapb.DataType_Int64, FieldName: "pk", FieldId: 100,
-			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{1, 2, 3, 4}}},
-			}},
-		},
-		{
-			Type: schemapb.DataType_VarChar, FieldName: "nullable_str", FieldId: 101,
-			ValidData: []bool{true, false, true, false},
-			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{Data: []string{"a", "", "c", ""}}},
-			}},
-		},
-		{
-			Type: schemapb.DataType_JSON, FieldName: "$meta", FieldId: 102, IsDynamic: true,
-			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_JsonData{JsonData: &schemapb.JSONArray{Data: [][]byte{[]byte(`{"a":1}`), []byte(`{}`), []byte(`{"c":3}`), []byte(`{}`)}}},
-			}},
-		},
-		{
-			Type: schemapb.DataType_FloatVector, FieldName: "vec", FieldId: 103,
-			Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
-				Dim:  2,
-				Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: []float32{1, 1, 2, 2, 3, 3, 4, 4}}},
-			}},
-		},
-		{
-			Type: schemapb.DataType_FloatVector, FieldName: "nullable_vec", FieldId: 104,
-			Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
-				Dim:       2,
-				ValidData: []bool{false, true, false, true},
-				Data:      &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: []float32{2, 2, 4, 4}}},
-			}},
-		},
-		{
-			Type: schemapb.DataType_SparseFloatVector, FieldName: "sparse", FieldId: 105,
-			Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
-				Dim: 31,
-				Data: &schemapb.VectorField_SparseFloatVector{SparseFloatVector: &schemapb.SparseFloatArray{
-					Dim: 31, Contents: sparseRows,
-				}},
-			}},
-		},
-		{
-			Type: schemapb.DataType_SparseFloatVector, FieldName: "nullable_sparse", FieldId: 106,
-			Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
-				Dim:       31,
-				ValidData: []bool{true, false, true, false},
-				Data: &schemapb.VectorField_SparseFloatVector{SparseFloatVector: &schemapb.SparseFloatArray{
-					Dim: 31, Contents: [][]byte{sparseRows[0], sparseRows[2]},
-				}},
-			}},
-		},
-		{
-			// Nullable in the schema, with neither validity nor payload.
-			Type: schemapb.DataType_FloatVector, FieldName: "null_vec", FieldId: 107,
-			Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
-				Dim:  2,
-				Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{}},
-			}},
-		},
-		{
-			Type: schemapb.DataType_ArrayOfVector, FieldName: "vec_array", FieldId: 108,
-			Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
-				Dim: 1,
-				Data: &schemapb.VectorField_VectorArray{VectorArray: &schemapb.VectorArray{
-					Dim: 1, ElementType: schemapb.DataType_FloatVector,
-					Data: []*schemapb.VectorField{vecArray(1), vecArray(2), vecArray(3), vecArray(4)},
-				}},
-			}},
-		},
-	}
-	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
-		{FieldID: 107, Name: "null_vec", DataType: schemapb.DataType_FloatVector, Nullable: true},
-	}}
-	pkOffset := map[any]int{int64(1): 0, int64(2): 1, int64(3): 2, int64(4): 3}
-
-	for _, ids := range [][]int64{{3, 1, 2}, {4, 2}, {1, 3}, {2, 4, 2, 1, 3}} {
-		s.Run(fmt.Sprint(ids), func() {
-			searchIDs := &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: ids}}}
-
-			got, err := PickFieldData(searchIDs, pkOffset, queryFields, schema, 12345)
-			s.Require().NoError(err)
-
-			want := make([]*schemapb.FieldData, len(queryFields))
-			for i := range queryFields {
-				rows := int64(len(ids))
-				if i == 7 {
-					rows = 0
-				}
-				want[i] = typeutil.PrepareResultFieldData(queryFields[i:i+1], rows)[0]
-			}
-			rowIdxs := make([]int64, len(ids))
-			for i, id := range ids {
-				rowIdxs[i] = int64(pkOffset[id])
-			}
-			computer := typeutil.NewFieldDataIdxComputerWithSchema(queryFields, schema)
-			fieldIdxs := computeFieldIdxsByOriginalOrder(rowIdxs, computer.Compute)
-			for i, rowIdx := range rowIdxs {
-				typeutil.AppendFieldData(want, queryFields, rowIdx, fieldIdxs[i]...)
-			}
-
-			s.Require().Len(got, len(want))
-			for i := range want {
-				s.True(proto.Equal(want[i], got[i]), "field %s\nwant %v\ngot  %v", want[i].GetFieldName(), want[i], got[i])
-			}
-		})
-	}
-}
-
-func (s *SearchPipelineSuite) TestHybridAssembleOpSizesColumnsByRerankedRows() {
-	sub := func(ids []int64, valid []bool, vectors []float32) *milvuspb.SearchResults {
-		return &milvuspb.SearchResults{Results: &schemapb.SearchResultData{
-			NumQueries: 1,
-			TopK:       int64(len(ids)),
-			Topks:      []int64{int64(len(ids))},
-			Ids:        &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: ids}}},
-			Scores:     make([]float32, len(ids)),
-			FieldsData: []*schemapb.FieldData{
-				{
-					Type: schemapb.DataType_Int64, FieldName: "pk", FieldId: 100,
-					Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
-						Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: ids}},
-					}},
-				},
-				{
-					Type: schemapb.DataType_FloatVector, FieldName: "nullable_vec", FieldId: 101,
-					Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
-						Dim:       2,
-						ValidData: valid,
-						Data:      &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: vectors}},
-					}},
-				},
-			},
-		}}
-	}
-	sub0 := sub([]int64{10, 20, 30}, []bool{false, true, false}, []float32{20, 20})
-	sub1 := sub([]int64{40, 50}, []bool{false, false}, nil)
-	rankResult := &milvuspb.SearchResults{Results: &schemapb.SearchResultData{
-		NumQueries: 1,
-		TopK:       3,
-		Topks:      []int64{3},
-		Ids:        &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{50, 10, 30}}}},
-		Scores:     []float32{0.9, 0.8, 0.7},
-	}}
-
-	op := &hybridAssembleOperator{collectionID: 12345}
-	out, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{sub0, sub1}, rankResult)
-	s.Require().NoError(err)
-	result := out[0].(*milvuspb.SearchResults).GetResults()
-	s.Require().Len(result.GetFieldsData(), 2)
-
-	pk := result.GetFieldsData()[0].GetScalars().GetLongData().GetData()
-	s.Equal([]int64{50, 10, 30}, pk)
-	s.Equal(3, cap(pk))
-
-	// Every picked row is null: the vector payload stays unset, as when the
-	// columns were built from nil.
-	field := result.GetFieldsData()[1]
-	s.Equal([]bool{false, false, false}, typeutil.GetFieldDataValidData(field))
-	s.Nil(field.GetVectors().GetData())
-}
-
-func (s *SearchPipelineSuite) TestComputeFieldIdxsByOriginalOrderUsesAscendingRowsAndPreservesOutputOrder() {
-	rowIdxs := []int64{5, 1, 4, 2}
-	calls := make([]int64, 0, len(rowIdxs))
-
-	fieldIdxs := computeFieldIdxsByOriginalOrder(rowIdxs, func(rowIdx int64) []int64 {
-		calls = append(calls, rowIdx)
-		return []int64{rowIdx + 100}
-	})
-
-	s.Equal([]int64{1, 2, 4, 5}, calls)
-	s.Equal([][]int64{{105}, {101}, {104}, {102}}, fieldIdxs)
-}
-
-func (s *SearchPipelineSuite) TestComputeFieldIdxsByOriginalOrderCopiesSharedComputeBuffer() {
-	rowIdxs := []int64{5, 1, 4, 2}
-	shared := []int64{0, 0}
-
-	fieldIdxs := computeFieldIdxsByOriginalOrder(rowIdxs, func(rowIdx int64) []int64 {
-		shared[0] = rowIdx + 100
-		shared[1] = rowIdx + 200
-		return shared
-	})
-
-	s.Equal([][]int64{{105, 205}, {101, 201}, {104, 204}, {102, 202}}, fieldIdxs)
-}
-
-func (s *SearchPipelineSuite) TestHybridAssembleOp_ElementLevelHybridUsesNativeCandidateKey() {
-	reduced := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			NumQueries: 1,
-			TopK:       3,
-			Topks:      []int64{3},
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_IntId{
-					IntId: &schemapb.LongArray{Data: []int64{10, 10, 20}},
-				},
-			},
-			Scores:         []float32{0.8, 0.9, 0.7},
-			ElementIndices: &schemapb.LongArray{Data: []int64{0, 2, 1}},
-			FieldsData: []*schemapb.FieldData{
-				{
-					Type:      schemapb.DataType_Int64,
-					FieldName: "value",
-					FieldId:   101,
-					Field: &schemapb.FieldData_Scalars{
-						Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_LongData{
-								LongData: &schemapb.LongArray{Data: []int64{100, 200, 300}},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-	rankResult := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			NumQueries: 1,
-			TopK:       2,
-			Topks:      []int64{2},
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_IntId{
-					IntId: &schemapb.LongArray{Data: []int64{10, 20}},
-				},
-			},
-			Scores:         []float32{0.99, 0.88},
-			ElementIndices: &schemapb.LongArray{Data: []int64{2, 1}},
-		},
-	}
-
-	op := &hybridAssembleOperator{collectionID: 12345, elementLevelHybrid: true}
-	out, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{reduced}, rankResult)
-	s.Require().NoError(err)
-
-	result := out[0].(*milvuspb.SearchResults).GetResults()
-	s.Equal([]int64{10, 20}, result.GetIds().GetIntId().GetData())
-	s.Equal([]int64{2, 1}, result.GetElementIndices().GetData())
-	s.Equal([]float32{0.99, 0.88}, result.GetScores())
-	s.Equal([]int64{200, 300}, result.GetFieldsData()[0].GetScalars().GetLongData().GetData())
-}
-
-func (s *SearchPipelineSuite) TestHybridAssembleOp_ElementLevelHybridUsesStringCandidateKey() {
-	reduced := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			NumQueries:     1,
-			TopK:           3,
-			Topks:          []int64{3},
-			Ids:            testSearchResultStringIDs("row-a", "row-a", "row-b"),
-			Scores:         []float32{0.8, 0.9, 0.7},
-			ElementIndices: &schemapb.LongArray{Data: []int64{0, 2, 1}},
-			FieldsData: []*schemapb.FieldData{{
-				Type:      schemapb.DataType_Int64,
-				FieldName: "value",
-				FieldId:   101,
-				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
-					Data: &schemapb.ScalarField_LongData{
-						LongData: &schemapb.LongArray{Data: []int64{100, 200, 300}},
-					},
-				}},
-			}},
-		},
-	}
-	rankResult := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			NumQueries:     1,
-			TopK:           2,
-			Topks:          []int64{2},
-			Ids:            testSearchResultStringIDs("row-a", "row-b"),
-			Scores:         []float32{0.99, 0.88},
-			ElementIndices: &schemapb.LongArray{Data: []int64{2, 1}},
-		},
-	}
-
-	op := &hybridAssembleOperator{collectionID: 12345, elementLevelHybrid: true}
-	out, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{reduced}, rankResult)
-	s.Require().NoError(err)
-
-	result := out[0].(*milvuspb.SearchResults).GetResults()
-	s.Equal([]string{"row-a", "row-b"}, result.GetIds().GetStrId().GetData())
-	s.Equal([]int64{2, 1}, result.GetElementIndices().GetData())
-	s.Equal([]float32{0.99, 0.88}, result.GetScores())
-	s.Equal([]int64{200, 300}, result.GetFieldsData()[0].GetScalars().GetLongData().GetData())
-}
-
-func (s *SearchPipelineSuite) TestHybridAssembleOp_ValidatesNativeElementIndices() {
-	reduced := func(elementIndices *schemapb.LongArray) *milvuspb.SearchResults {
-		return &milvuspb.SearchResults{Results: &schemapb.SearchResultData{
-			NumQueries:     1,
-			TopK:           1,
-			Topks:          []int64{1},
-			Ids:            testSearchResultIDs(10),
-			Scores:         []float32{0.8},
-			ElementIndices: elementIndices,
-			FieldsData: []*schemapb.FieldData{{
-				Type:      schemapb.DataType_Int64,
-				FieldName: "value",
-				FieldId:   101,
-				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
-					Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{100}}},
-				}},
-			}},
-		}}
-	}
-	ranked := func(elementIndices *schemapb.LongArray) *milvuspb.SearchResults {
-		return &milvuspb.SearchResults{Results: &schemapb.SearchResultData{
-			NumQueries:     1,
-			TopK:           1,
-			Topks:          []int64{1},
-			Ids:            testSearchResultIDs(10),
-			Scores:         []float32{0.9},
-			ElementIndices: elementIndices,
-		}}
-	}
-	op := &hybridAssembleOperator{collectionID: 12345, elementLevelHybrid: true}
-
-	tests := []struct {
-		name             string
-		reducedElements  *schemapb.LongArray
-		rerankedElements *schemapb.LongArray
-		errorContains    string
-	}{
-		{
-			name:             "sub-result missing element indices",
-			rerankedElements: &schemapb.LongArray{Data: []int64{0}},
-			errorContains:    "sub-result[0] is missing element_indices",
-		},
-		{
-			name:             "sub-result element indices too short",
-			reducedElements:  &schemapb.LongArray{},
-			rerankedElements: &schemapb.LongArray{Data: []int64{0}},
-			errorContains:    "element_indices length 0 is less than ids length 1",
-		},
-		{
-			name:            "reranked result missing element indices",
-			reducedElements: &schemapb.LongArray{Data: []int64{0}},
-			errorContains:   "reranked result is missing element_indices",
-		},
-		{
-			name:             "reranked element indices too short",
-			reducedElements:  &schemapb.LongArray{Data: []int64{0}},
-			rerankedElements: &schemapb.LongArray{},
-			errorContains:    "missing element index for reranked row 0",
-		},
-	}
-
-	for _, test := range tests {
-		s.Run(test.name, func() {
-			_, err := op.run(
-				context.Background(),
-				s.span,
-				[]*milvuspb.SearchResults{reduced(test.reducedElements)},
-				ranked(test.rerankedElements),
-			)
-			s.ErrorContains(err, test.errorContains)
-			s.ErrorIs(err, merr.ErrServiceInternal)
-		})
-	}
 }
 
 func (s *SearchPipelineSuite) TestRequeryOp() {
@@ -2291,7 +995,6 @@ func (s *SearchPipelineSuite) TestRequeryOp() {
 	defer mocker.UnPatch()
 
 	op := requeryOperator{
-		traceCtx:         context.Background(),
 		outputFieldNames: []string{"int64"},
 	}
 	ids := &schemapb.IDs{
@@ -2301,63 +1004,8 @@ func (s *SearchPipelineSuite) TestRequeryOp() {
 			},
 		},
 	}
-	_, err := op.run(context.Background(), s.span, ids, segcore.StorageCost{})
+	_, _, err := op.read(s.T().Context(), ids, op.outputFieldNames)
 	s.NoError(err)
-}
-
-func (s *SearchPipelineSuite) TestOrganizeOp() {
-	op := organizeOperator{
-		traceCtx:           context.Background(),
-		primaryFieldSchema: &schemapb.FieldSchema{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
-		collectionID:       1,
-	}
-	fields := []*schemapb.FieldData{
-		{
-			Type:      schemapb.DataType_Int64,
-			FieldName: "pk",
-			Field: &schemapb.FieldData_Scalars{
-				Scalars: &schemapb.ScalarField{
-					Data: &schemapb.ScalarField_LongData{
-						LongData: &schemapb.LongArray{
-							Data: []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10},
-						},
-					},
-				},
-			},
-		}, {
-			Type:      schemapb.DataType_Int64,
-			FieldName: "int64",
-			Field: &schemapb.FieldData_Scalars{
-				Scalars: &schemapb.ScalarField{
-					Data: &schemapb.ScalarField_LongData{
-						LongData: &schemapb.LongArray{
-							Data: []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	ids := []*schemapb.IDs{
-		{
-			IdField: &schemapb.IDs_IntId{
-				IntId: &schemapb.LongArray{
-					Data: []int64{1, 4, 5, 9, 10},
-				},
-			},
-		},
-		{
-			IdField: &schemapb.IDs_IntId{
-				IntId: &schemapb.LongArray{
-					Data: []int64{5, 6, 7, 8, 9, 10},
-				},
-			},
-		},
-	}
-	ret, err := op.run(context.Background(), s.span, fields, ids)
-	s.NoError(err)
-	fmt.Println(ret)
 }
 
 func (s *SearchPipelineSuite) TestHighlightOp() {
@@ -2409,12 +1057,12 @@ func (s *SearchPipelineSuite) TestHighlightOp() {
 		},
 	}
 
-	op, err := opFactory[highlightOp](SearchTask, map[string]any{})
+	op, err := SearchTask.highlighter.PipelineSpec(SearchTask)
 	s.Require().NoError(err)
 
 	mockPipelineAnalyzer(s.T(), []string{"target text", "match text"})
 
-	_, err = op.run(ctx, s.span, &milvuspb.SearchResults{
+	_, err = testHighlight(ctx, op, &milvuspb.SearchResults{
 		Results: &schemapb.SearchResultData{
 			TopK:  3,
 			Topks: []int64{1},
@@ -2511,7 +1159,7 @@ func (s *SearchPipelineSuite) TestLexicalHighlightOpNullableStringKeepsEmptyHigh
 				SearchRequest:  &internalpb.SearchRequest{CollectionID: 0},
 			}
 
-			op, err := opFactory[highlightOp](SearchTask, map[string]any{})
+			op, err := SearchTask.highlighter.PipelineSpec(SearchTask)
 			s.Require().NoError(err)
 
 			mockPipelineAnalyzer(s.T(), tc.expectedTexts)
@@ -2523,7 +1171,7 @@ func (s *SearchPipelineSuite) TestLexicalHighlightOpNullableStringKeepsEmptyHigh
 				scores[i] = 1.0 - float32(i)*0.1
 			}
 
-			results, err := op.run(ctx, s.span, &milvuspb.SearchResults{
+			results, err := testHighlight(ctx, op, &milvuspb.SearchResults{
 				Results: &schemapb.SearchResultData{
 					NumQueries: 1,
 					TopK:       int64(tc.rowNum),
@@ -2550,7 +1198,7 @@ func (s *SearchPipelineSuite) TestLexicalHighlightOpNullableStringKeepsEmptyHigh
 			s.NoError(err)
 			s.Require().Len(results, 1)
 
-			result := results[0].(*milvuspb.SearchResults)
+			result := results[0]
 			highlightResults := result.GetResults().GetHighlightResults()
 			s.Require().Len(highlightResults, 1)
 			s.Equal(testVarCharField, highlightResults[0].GetFieldName())
@@ -2561,770 +1209,6 @@ func (s *SearchPipelineSuite) TestLexicalHighlightOpNullableStringKeepsEmptyHigh
 			}
 		})
 	}
-}
-
-func (s *SearchPipelineSuite) TestLexicalHighlightOpZeroHitWithNonEmptyFieldsData() {
-	op := &lexicalHighlightOperator{
-		tasks: []*highlightTask{
-			{
-				HighlightTask: &querypb.HighlightTask{
-					Texts:     []string{"target text"},
-					FieldName: testVarCharField,
-					FieldId:   100,
-				},
-				preTags:  [][]byte{[]byte(DefaultPreTag)},
-				postTags: [][]byte{[]byte(DefaultPostTag)},
-			},
-		},
-	}
-
-	results, err := op.run(context.Background(), s.span, &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			NumQueries: 1,
-			TopK:       5,
-			Topks:      []int64{0},
-			FieldsData: []*schemapb.FieldData{
-				{
-					FieldId:   101,
-					FieldName: "unrelated_field",
-					Type:      schemapb.DataType_Int64,
-					Field: &schemapb.FieldData_Scalars{
-						Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_LongData{
-								LongData: &schemapb.LongArray{Data: []int64{}},
-							},
-						},
-					},
-				},
-			},
-		},
-	})
-	s.NoError(err)
-	s.Require().Len(results, 1)
-
-	result := results[0].(*milvuspb.SearchResults)
-	s.Empty(result.GetResults().GetHighlightResults())
-}
-
-func (s *SearchPipelineSuite) TestLexicalHighlightOpNonZeroHitWithEmptyFieldsData() {
-	op := &lexicalHighlightOperator{}
-	_, err := op.run(context.Background(), s.span, &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			NumQueries: 1,
-			TopK:       1,
-			Topks:      []int64{1},
-			Ids:        testSearchResultIDs(1),
-		},
-	})
-	s.Error(err)
-	s.Contains(err.Error(), "field data is empty for non-empty search result")
-}
-
-func (s *SearchPipelineSuite) TestSemanticHighlightOp() {
-	ctx := context.Background()
-
-	// Mock SemanticHighlight methods
-	mockProcess := mockey.Mock((*highlight.SemanticHighlight).Process).To(
-		func(h *highlight.SemanticHighlight, ctx context.Context, topks []int64, texts []string) ([][]string, [][]float32, error) {
-			return [][]string{
-					{"<em>highlighted</em> text 1"},
-					{"<em>highlighted</em> text 2"},
-					{"<em>highlighted</em> text 3"},
-				}, [][]float32{
-					{0.9},
-					{0.8},
-					{0.7},
-				}, nil
-		}).Build()
-	defer mockProcess.UnPatch()
-
-	mockFieldIDs := mockTestTo(s.T(), (*highlight.SemanticHighlight).FieldIDs, func(h *highlight.SemanticHighlight) []int64 {
-		return []int64{101}
-	})
-	defer mockFieldIDs.UnPatch()
-
-	mockGetFieldName := mockTestTo(s.T(), (*highlight.SemanticHighlight).GetFieldName, func(h *highlight.SemanticHighlight, id int64) string {
-		return testVarCharField
-	})
-	defer mockGetFieldName.UnPatch()
-
-	// Create operator
-	op := &semanticHighlightOperator{
-		highlight: &highlight.SemanticHighlight{},
-	}
-
-	// Create search results with text data
-	searchResults := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			NumQueries: 1,
-			TopK:       3,
-			Topks:      []int64{3},
-			Ids:        testSearchResultIDs(1, 2, 3),
-			FieldsData: []*schemapb.FieldData{
-				{
-					FieldId:   101,
-					FieldName: testVarCharField,
-					Type:      schemapb.DataType_VarChar,
-					Field: &schemapb.FieldData_Scalars{
-						Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_StringData{
-								StringData: &schemapb.StringArray{
-									Data: []string{"text 1", "text 2", "text 3"},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	// Run the operator
-	results, err := op.run(ctx, s.span, searchResults)
-	s.NoError(err)
-	s.NotNil(results)
-	s.Len(results, 1)
-
-	// Verify results
-	result := results[0].(*milvuspb.SearchResults)
-	s.NotNil(result.Results.HighlightResults)
-	s.Len(result.Results.HighlightResults, 1)
-
-	highlightResult := result.Results.HighlightResults[0]
-	s.Equal(testVarCharField, highlightResult.FieldName)
-	s.Len(highlightResult.Datas, 3)
-	s.Equal([]string{"<em>highlighted</em> text 1"}, highlightResult.Datas[0].Fragments)
-	s.Equal([]string{"<em>highlighted</em> text 2"}, highlightResult.Datas[1].Fragments)
-	s.Equal([]string{"<em>highlighted</em> text 3"}, highlightResult.Datas[2].Fragments)
-}
-
-func (s *SearchPipelineSuite) TestSemanticHighlightOpNullableStringAlignsRows() {
-	ctx := context.Background()
-
-	mockProcess := mockey.Mock((*highlight.SemanticHighlight).Process).To(
-		func(h *highlight.SemanticHighlight, ctx context.Context, topks []int64, texts []string) ([][]string, [][]float32, error) {
-			s.Equal([]int64{3}, topks)
-			s.Equal([]string{"text 1", "", "text 3"}, texts)
-			return [][]string{
-					{"highlighted text 1"},
-					{},
-					{"highlighted text 3"},
-				}, [][]float32{
-					{0.9},
-					{},
-					{0.7},
-				}, nil
-		}).Build()
-	defer mockProcess.UnPatch()
-
-	mockFieldIDs := mockTest(s.T(), (*highlight.SemanticHighlight).FieldIDs, []int64{101})
-	defer mockFieldIDs.UnPatch()
-
-	mockGetFieldName := mockTest(s.T(), (*highlight.SemanticHighlight).GetFieldName, testVarCharField)
-	defer mockGetFieldName.UnPatch()
-
-	op := &semanticHighlightOperator{
-		highlight: &highlight.SemanticHighlight{},
-	}
-
-	searchResults := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			NumQueries: 1,
-			TopK:       3,
-			Topks:      []int64{3},
-			Ids:        testSearchResultIDs(1, 2, 3),
-			FieldsData: []*schemapb.FieldData{
-				{
-					FieldId:   101,
-					FieldName: testVarCharField,
-					Type:      schemapb.DataType_VarChar,
-					ValidData: []bool{true, false, true},
-					Field: &schemapb.FieldData_Scalars{
-						Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_StringData{
-								StringData: &schemapb.StringArray{
-									Data: []string{"text 1", "text 3"},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	results, err := op.run(ctx, s.span, searchResults)
-	s.NoError(err)
-	s.Require().Len(results, 1)
-
-	result := results[0].(*milvuspb.SearchResults)
-	s.Require().Len(result.GetResults().GetHighlightResults(), 1)
-	highlightResult := result.GetResults().GetHighlightResults()[0]
-	// The fix under test is the row alignment feeding Process: the NULL row
-	// materializes as "" at its own index, asserted on `texts` inside the mock
-	// above. Here we only verify the per-row results survive alignment 1:1 —
-	// the row-1 payload is whatever the mock returned, not a NULL-semantics
-	// guarantee, so we assert positional pass-through across all three rows.
-	s.Require().Len(highlightResult.GetDatas(), 3)
-	s.Equal([]string{"highlighted text 1"}, highlightResult.GetDatas()[0].GetFragments())
-	s.Equal([]string{}, highlightResult.GetDatas()[1].GetFragments())
-	s.Equal([]string{"highlighted text 3"}, highlightResult.GetDatas()[2].GetFragments())
-}
-
-func (s *SearchPipelineSuite) TestSemanticHighlightOpMissingField() {
-	ctx := context.Background()
-
-	// Mock FieldIDs to return field 999 (not in results)
-	mockFieldIDs := mockTest(s.T(), (*highlight.SemanticHighlight).FieldIDs, []int64{999})
-	defer mockFieldIDs.UnPatch()
-
-	op := &semanticHighlightOperator{
-		highlight: &highlight.SemanticHighlight{},
-	}
-
-	// Create search results without the expected field
-	searchResults := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			NumQueries: 1,
-			TopK:       1,
-			Topks:      []int64{1},
-			Ids:        testSearchResultIDs(1),
-			FieldsData: []*schemapb.FieldData{
-				{
-					FieldId:   101,
-					FieldName: testVarCharField,
-					Type:      schemapb.DataType_VarChar,
-					Field: &schemapb.FieldData_Scalars{
-						Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_StringData{
-								StringData: &schemapb.StringArray{
-									Data: []string{"text 1"},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	// Run the operator and expect error
-	_, err := op.run(ctx, s.span, searchResults)
-	s.Error(err)
-	s.Contains(err.Error(), "text field not in output field")
-}
-
-func (s *SearchPipelineSuite) TestSemanticHighlightOpMultipleFields() {
-	ctx := context.Background()
-
-	// Use a counter to return different results for different calls
-	callCount := 0
-	mockProcess := mockey.Mock((*highlight.SemanticHighlight).Process).To(
-		func(h *highlight.SemanticHighlight, ctx context.Context, topks []int64, texts []string) ([][]string, [][]float32, error) {
-			callCount++
-			return [][]string{
-					{fmt.Sprintf("<em>highlighted</em> text field%d-1", callCount)},
-					{fmt.Sprintf("<em>highlighted</em> text field%d-2", callCount)},
-				}, [][]float32{
-					{0.9},
-					{0.8},
-				}, nil
-		}).Build()
-	defer mockProcess.UnPatch()
-
-	mockFieldIDs := mockTest(s.T(), (*highlight.SemanticHighlight).FieldIDs, []int64{101, 102})
-	defer mockFieldIDs.UnPatch()
-
-	mockGetFieldName := mockTestTo(s.T(), (*highlight.SemanticHighlight).GetFieldName, func(h *highlight.SemanticHighlight, id int64) string {
-		if id == 101 {
-			return "field1"
-		}
-		return "field2"
-	})
-	defer mockGetFieldName.UnPatch()
-
-	op := &semanticHighlightOperator{
-		highlight: &highlight.SemanticHighlight{},
-	}
-
-	// Create search results with multiple text fields
-	searchResults := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			NumQueries: 1,
-			TopK:       2,
-			Topks:      []int64{2},
-			Ids:        testSearchResultIDs(1, 2),
-			FieldsData: []*schemapb.FieldData{
-				{
-					FieldId:   101,
-					FieldName: "field1",
-					Type:      schemapb.DataType_VarChar,
-					Field: &schemapb.FieldData_Scalars{
-						Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_StringData{
-								StringData: &schemapb.StringArray{
-									Data: []string{"text 1", "text 2"},
-								},
-							},
-						},
-					},
-				},
-				{
-					FieldId:   102,
-					FieldName: "field2",
-					Type:      schemapb.DataType_VarChar,
-					Field: &schemapb.FieldData_Scalars{
-						Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_StringData{
-								StringData: &schemapb.StringArray{
-									Data: []string{"another text 1", "another text 2"},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	// Run the operator
-	results, err := op.run(ctx, s.span, searchResults)
-	s.NoError(err)
-	s.NotNil(results)
-
-	// Verify results
-	result := results[0].(*milvuspb.SearchResults)
-	s.NotNil(result.Results.HighlightResults)
-	s.Len(result.Results.HighlightResults, 2)
-
-	// Verify first field
-	s.Equal("field1", result.Results.HighlightResults[0].FieldName)
-	s.Len(result.Results.HighlightResults[0].Datas, 2)
-
-	// Verify second field
-	s.Equal("field2", result.Results.HighlightResults[1].FieldName)
-	s.Len(result.Results.HighlightResults[1].Datas, 2)
-}
-
-func (s *SearchPipelineSuite) TestSemanticHighlightOpEmptyResults() {
-	ctx := context.Background()
-
-	// Mock Process to return empty results
-	mockProcess := mockey.Mock((*highlight.SemanticHighlight).Process).To(
-		func(h *highlight.SemanticHighlight, ctx context.Context, topks []int64, texts []string) ([][]string, [][]float32, error) {
-			return [][]string{}, [][]float32{}, nil
-		}).Build()
-	defer mockProcess.UnPatch()
-
-	mockFieldIDs := mockTest(s.T(), (*highlight.SemanticHighlight).FieldIDs, []int64{101})
-	defer mockFieldIDs.UnPatch()
-
-	mockGetFieldName := mockTestTo(s.T(), (*highlight.SemanticHighlight).GetFieldName, func(h *highlight.SemanticHighlight, id int64) string {
-		return testVarCharField
-	})
-	defer mockGetFieldName.UnPatch()
-
-	op := &semanticHighlightOperator{
-		highlight: &highlight.SemanticHighlight{},
-	}
-
-	// Create empty search results
-	searchResults := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			NumQueries: 1,
-			TopK:       0,
-			Topks:      []int64{0},
-			FieldsData: []*schemapb.FieldData{
-				{
-					FieldId:   101,
-					FieldName: testVarCharField,
-					Type:      schemapb.DataType_VarChar,
-					Field: &schemapb.FieldData_Scalars{
-						Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_StringData{
-								StringData: &schemapb.StringArray{
-									Data: []string{},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	// Run the operator
-	results, err := op.run(ctx, s.span, searchResults)
-	s.NoError(err)
-	s.NotNil(results)
-
-	// Verify results
-	result := results[0].(*milvuspb.SearchResults)
-	s.Empty(result.Results.HighlightResults)
-}
-
-func (s *SearchPipelineSuite) TestSemanticHighlightOpZeroHitWithNonEmptyFieldsData() {
-	ctx := context.Background()
-
-	mockFieldIDs := mockTest(s.T(), (*highlight.SemanticHighlight).FieldIDs, []int64{999})
-	defer mockFieldIDs.UnPatch()
-
-	op := &semanticHighlightOperator{
-		highlight: &highlight.SemanticHighlight{},
-	}
-
-	searchResults := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			NumQueries: 1,
-			TopK:       5,
-			Topks:      []int64{0},
-			FieldsData: []*schemapb.FieldData{
-				{
-					FieldId:   101,
-					FieldName: testVarCharField,
-					Type:      schemapb.DataType_VarChar,
-					Field: &schemapb.FieldData_Scalars{
-						Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_StringData{
-								StringData: &schemapb.StringArray{Data: []string{}},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	results, err := op.run(ctx, s.span, searchResults)
-	s.NoError(err)
-	s.Require().Len(results, 1)
-
-	result := results[0].(*milvuspb.SearchResults)
-	s.Empty(result.GetResults().GetHighlightResults())
-}
-
-func (s *SearchPipelineSuite) TestSemanticHighlightOpNonZeroHitWithEmptyFieldsData() {
-	op := &semanticHighlightOperator{
-		highlight: &highlight.SemanticHighlight{},
-	}
-
-	_, err := op.run(context.Background(), s.span, &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			NumQueries: 1,
-			TopK:       1,
-			Topks:      []int64{1},
-			Ids:        testSearchResultIDs(1),
-		},
-	})
-	s.Error(err)
-	s.Contains(err.Error(), "field data is empty for non-empty search result")
-}
-
-func (s *SearchPipelineSuite) TestSemanticHighlightOpDynamicField() {
-	ctx := context.Background()
-
-	// Mock SemanticHighlight methods for schema fields
-	mockProcess := mockey.Mock((*highlight.SemanticHighlight).Process).To(
-		func(h *highlight.SemanticHighlight, ctx context.Context, topks []int64, texts []string) ([][]string, [][]float32, error) {
-			return [][]string{
-					{"<em>dynamic</em> content 1"},
-					{"<em>dynamic</em> content 2"},
-				}, [][]float32{
-					{0.95},
-					{0.85},
-				}, nil
-		}).Build()
-	defer mockProcess.UnPatch()
-
-	mockFieldIDs := mockTest(s.T(), (*highlight.SemanticHighlight).FieldIDs, []int64{})
-	defer mockFieldIDs.UnPatch()
-
-	mockHasDynamicFields := mockTest(s.T(), (*highlight.SemanticHighlight).HasDynamicFields, true)
-	defer mockHasDynamicFields.UnPatch()
-
-	mockDynamicFieldNames := mockTest(s.T(), (*highlight.SemanticHighlight).DynamicFieldNames, []string{"dyn_content"})
-	defer mockDynamicFieldNames.UnPatch()
-
-	mockDynamicFieldID := mockTest(s.T(), (*highlight.SemanticHighlight).DynamicFieldID, int64(102))
-	defer mockDynamicFieldID.UnPatch()
-
-	// Create operator
-	op := &semanticHighlightOperator{
-		highlight: &highlight.SemanticHighlight{},
-	}
-
-	// Create search results with $meta JSON field data
-	searchResults := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			NumQueries: 1,
-			TopK:       2,
-			Topks:      []int64{2},
-			Ids:        testSearchResultIDs(1, 2),
-			Scores:     []float32{0.9, 0.8},
-			FieldsData: []*schemapb.FieldData{
-				{
-					FieldId:   102,
-					FieldName: "$meta",
-					Type:      schemapb.DataType_JSON,
-					Field: &schemapb.FieldData_Scalars{
-						Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_JsonData{
-								JsonData: &schemapb.JSONArray{
-									Data: [][]byte{
-										[]byte(`{"dyn_content": "dynamic content 1"}`),
-										[]byte(`{"dyn_content": "dynamic content 2"}`),
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	// Run the operator
-	results, err := op.run(ctx, s.span, searchResults)
-	s.NoError(err)
-	s.NotNil(results)
-
-	// Verify results
-	result := results[0].(*milvuspb.SearchResults)
-	s.NotNil(result.Results.HighlightResults)
-	s.Len(result.Results.HighlightResults, 1)
-
-	highlightResult := result.Results.HighlightResults[0]
-	s.Equal("dyn_content", highlightResult.FieldName)
-	s.Len(highlightResult.Datas, 2)
-	s.Equal([]string{"<em>dynamic</em> content 1"}, highlightResult.Datas[0].Fragments)
-	s.Equal([]string{"<em>dynamic</em> content 2"}, highlightResult.Datas[1].Fragments)
-}
-
-func (s *SearchPipelineSuite) TestSemanticHighlightOpMixedFields() {
-	ctx := context.Background()
-
-	// Track calls to distinguish schema field vs dynamic field processing
-	callCount := 0
-	mockProcess := mockey.Mock((*highlight.SemanticHighlight).Process).To(
-		func(h *highlight.SemanticHighlight, ctx context.Context, topks []int64, texts []string) ([][]string, [][]float32, error) {
-			callCount++
-			if callCount == 1 {
-				// Schema field
-				return [][]string{{"<em>schema</em> text"}}, [][]float32{{0.95}}, nil
-			}
-			// Dynamic field
-			return [][]string{{"<em>dynamic</em> text"}}, [][]float32{{0.90}}, nil
-		}).Build()
-	defer mockProcess.UnPatch()
-
-	mockFieldIDs := mockTest(s.T(), (*highlight.SemanticHighlight).FieldIDs, []int64{101})
-	defer mockFieldIDs.UnPatch()
-
-	mockGetFieldName := mockTest(s.T(), (*highlight.SemanticHighlight).GetFieldName, testVarCharField)
-	defer mockGetFieldName.UnPatch()
-
-	mockHasDynamicFields := mockTest(s.T(), (*highlight.SemanticHighlight).HasDynamicFields, true)
-	defer mockHasDynamicFields.UnPatch()
-
-	mockDynamicFieldNames := mockTest(s.T(), (*highlight.SemanticHighlight).DynamicFieldNames, []string{"dyn_content"})
-	defer mockDynamicFieldNames.UnPatch()
-
-	mockDynamicFieldID := mockTest(s.T(), (*highlight.SemanticHighlight).DynamicFieldID, int64(102))
-	defer mockDynamicFieldID.UnPatch()
-
-	// Create operator
-	op := &semanticHighlightOperator{
-		highlight: &highlight.SemanticHighlight{},
-	}
-
-	// Create search results with both schema field and $meta JSON field
-	searchResults := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			NumQueries: 1,
-			TopK:       1,
-			Topks:      []int64{1},
-			Ids:        testSearchResultIDs(1),
-			Scores:     []float32{0.9},
-			FieldsData: []*schemapb.FieldData{
-				{
-					FieldId:   101,
-					FieldName: testVarCharField,
-					Type:      schemapb.DataType_VarChar,
-					Field: &schemapb.FieldData_Scalars{
-						Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_StringData{
-								StringData: &schemapb.StringArray{
-									Data: []string{"schema text"},
-								},
-							},
-						},
-					},
-				},
-				{
-					FieldId:   102,
-					FieldName: "$meta",
-					Type:      schemapb.DataType_JSON,
-					Field: &schemapb.FieldData_Scalars{
-						Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_JsonData{
-								JsonData: &schemapb.JSONArray{
-									Data: [][]byte{
-										[]byte(`{"dyn_content": "dynamic text"}`),
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	// Run the operator
-	results, err := op.run(ctx, s.span, searchResults)
-	s.NoError(err)
-	s.NotNil(results)
-
-	// Verify results
-	result := results[0].(*milvuspb.SearchResults)
-	s.NotNil(result.Results.HighlightResults)
-	s.Len(result.Results.HighlightResults, 2)
-
-	// Schema field result
-	s.Equal(testVarCharField, result.Results.HighlightResults[0].FieldName)
-	s.Equal([]string{"<em>schema</em> text"}, result.Results.HighlightResults[0].Datas[0].Fragments)
-
-	// Dynamic field result
-	s.Equal("dyn_content", result.Results.HighlightResults[1].FieldName)
-	s.Equal([]string{"<em>dynamic</em> text"}, result.Results.HighlightResults[1].Datas[0].Fragments)
-}
-
-// Process slices documents by topks without checking that they sum to
-// len(documents), so a $meta payload shorter than the hit count would go out of
-// range there. The dynamic-field branch must reject it up front, the same way
-// the schema branch does.
-func (s *SearchPipelineSuite) TestSemanticHighlightOpDynamicFieldRowCountMismatch() {
-	ctx := context.Background()
-
-	mockProcess := mockey.Mock((*highlight.SemanticHighlight).Process).To(
-		func(h *highlight.SemanticHighlight, ctx context.Context, topks []int64, texts []string) ([][]string, [][]float32, error) {
-			s.Fail("Process must not be called with a row-count mismatch")
-			return nil, nil, nil
-		}).Build()
-	defer mockProcess.UnPatch()
-
-	mockFieldIDs := mockTest(s.T(), (*highlight.SemanticHighlight).FieldIDs, []int64{})
-	defer mockFieldIDs.UnPatch()
-
-	mockHasDynamicFields := mockTest(s.T(), (*highlight.SemanticHighlight).HasDynamicFields, true)
-	defer mockHasDynamicFields.UnPatch()
-
-	mockDynamicFieldNames := mockTest(s.T(), (*highlight.SemanticHighlight).DynamicFieldNames, []string{"dyn_content"})
-	defer mockDynamicFieldNames.UnPatch()
-
-	mockDynamicFieldID := mockTest(s.T(), (*highlight.SemanticHighlight).DynamicFieldID, int64(102))
-	defer mockDynamicFieldID.UnPatch()
-
-	op := &semanticHighlightOperator{
-		highlight: &highlight.SemanticHighlight{},
-	}
-
-	// Topks says 3 hits, $meta carries only 2 rows.
-	searchResults := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			NumQueries: 1,
-			TopK:       3,
-			Topks:      []int64{3},
-			Ids:        testSearchResultIDs(1, 2, 3),
-			Scores:     []float32{0.9, 0.8, 0.7},
-			FieldsData: []*schemapb.FieldData{
-				{
-					FieldId:   102,
-					FieldName: "$meta",
-					Type:      schemapb.DataType_JSON,
-					Field: &schemapb.FieldData_Scalars{
-						Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_JsonData{
-								JsonData: &schemapb.JSONArray{
-									Data: [][]byte{
-										[]byte(`{"dyn_content": "dynamic content 1"}`),
-										[]byte(`{"dyn_content": "dynamic content 2"}`),
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	results, err := op.run(ctx, s.span, searchResults)
-	s.Error(err)
-	s.Nil(results)
-	s.Contains(err.Error(), "dynamic field dyn_content has 2 rows, expected 3")
-}
-
-func (s *SearchPipelineSuite) TestExtractMultipleDynamicFieldTexts() {
-	// Test normal extraction with multiple fields
-	jsonData := [][]byte{
-		[]byte(`{"field1": "value1", "field2": "value2"}`),
-		[]byte(`{"field1": "value3", "field2": "value4"}`),
-	}
-	result, err := extractMultipleDynamicFieldTexts(jsonData, []string{"field1", "field2"})
-	s.NoError(err)
-	s.Equal([]string{"value1", "value3"}, result["field1"])
-	s.Equal([]string{"value2", "value4"}, result["field2"])
-
-	// Test single field extraction
-	result2, err := extractMultipleDynamicFieldTexts(jsonData, []string{"field1"})
-	s.NoError(err)
-	s.Equal([]string{"value1", "value3"}, result2["field1"])
-
-	// Test missing field (graceful degradation)
-	jsonData2 := [][]byte{
-		[]byte(`{"field1": "value1"}`),
-		[]byte(`{"other": "value"}`),
-	}
-	result3, err := extractMultipleDynamicFieldTexts(jsonData2, []string{"field1"})
-	s.NoError(err)
-	s.Equal([]string{"value1", ""}, result3["field1"])
-
-	// Test empty JSON
-	jsonData3 := [][]byte{
-		[]byte(`{"field1": "value1"}`),
-		[]byte(``),
-	}
-	result4, err := extractMultipleDynamicFieldTexts(jsonData3, []string{"field1"})
-	s.NoError(err)
-	s.Equal([]string{"value1", ""}, result4["field1"])
-
-	// Test non-string value
-	jsonData4 := [][]byte{
-		[]byte(`{"field1": 123}`),
-	}
-	_, err = extractMultipleDynamicFieldTexts(jsonData4, []string{"field1"})
-	s.Error(err)
-	s.Contains(err.Error(), "is not a string type")
-
-	// Test invalid JSON
-	jsonData5 := [][]byte{
-		[]byte(`{invalid json}`),
-	}
-	_, err = extractMultipleDynamicFieldTexts(jsonData5, []string{"field1"})
-	s.Error(err)
-	s.Contains(err.Error(), "failed to unmarshal")
-
-	// Test multiple fields with partial data
-	jsonData6 := [][]byte{
-		[]byte(`{"field1": "a", "field2": "b"}`),
-		[]byte(`{"field1": "c"}`), // field2 missing
-		[]byte(`{"field2": "d"}`), // field1 missing
-	}
-	result5, err := extractMultipleDynamicFieldTexts(jsonData6, []string{"field1", "field2"})
-	s.NoError(err)
-	s.Equal([]string{"a", "c", ""}, result5["field1"])
-	s.Equal([]string{"b", "", "d"}, result5["field2"])
 }
 
 func (s *SearchPipelineSuite) TestSearchPipeline() {
@@ -3359,7 +1243,7 @@ func (s *SearchPipelineSuite) TestSearchPipeline() {
 
 	pipeline, err := newPipeline(searchPipe, task)
 	s.NoError(err)
-	pipeline.AddNodes(task, endNode)
+	pipeline.project = true
 
 	sr := genTestSearchResultData(2, 10, schemapb.DataType_Int64, "intField", 101, false)
 	results, storageCost, err := pipeline.Run(context.Background(), s.span, []*internalpb.SearchResults{sr}, segcore.StorageCost{ScannedRemoteBytes: 100, ScannedTotalBytes: 250})
@@ -3381,7 +1265,7 @@ func (s *SearchPipelineSuite) TestSearchPipeline() {
 	s.Equal(int64(100), storageCost.ScannedRemoteBytes)
 	s.Equal(int64(250), storageCost.ScannedTotalBytes)
 	s.Equal(int64(2*10), results.GetResults().AllSearchCount)
-	fmt.Println(results)
+	s.NotNil(results)
 }
 
 func (s *SearchPipelineSuite) TestSearchPipelineWithRequery() {
@@ -3428,7 +1312,7 @@ func (s *SearchPipelineSuite) TestSearchPipelineWithRequery() {
 
 	pipeline, err := newPipeline(searchWithRequeryPipe, task)
 	s.NoError(err)
-	pipeline.AddNodes(task, endNode)
+	pipeline.project = true
 
 	results, storageCost, err := pipeline.Run(context.Background(), s.span, []*internalpb.SearchResults{
 		genTestSearchResultData(2, 10, schemapb.DataType_Int64, "intField", 101, false),
@@ -3499,7 +1383,7 @@ func (s *SearchPipelineSuite) TestSearchWithRerankPipe() {
 
 	pipeline, err := newPipeline(searchWithRerankPipe, task)
 	s.NoError(err)
-	pipeline.AddNodes(task, endNode)
+	pipeline.project = true
 
 	searchResults := genTestSearchResultData(2, 10, schemapb.DataType_Int64, "intField", 101, false)
 	results, _, err := pipeline.Run(context.Background(), s.span, []*internalpb.SearchResults{searchResults}, segcore.StorageCost{})
@@ -3581,7 +1465,7 @@ func (s *SearchPipelineSuite) TestSearchWithRerankRequeryPipe() {
 
 	pipeline, err := newPipeline(searchWithRerankRequeryPipe, task)
 	s.NoError(err)
-	pipeline.AddNodes(task, endNode)
+	pipeline.project = true
 
 	searchResults := genTestSearchResultData(2, 10, schemapb.DataType_Int64, "intField", 101, false)
 	results, storageCost, err := pipeline.Run(context.Background(), s.span, []*internalpb.SearchResults{searchResults}, segcore.StorageCost{})
@@ -3616,7 +1500,7 @@ func (s *SearchPipelineSuite) TestHybridSearchPipe() {
 
 	pipeline, err := newPipeline(hybridSearchPipe, task)
 	s.NoError(err)
-	pipeline.AddNodes(task, endNode)
+	pipeline.project = true
 
 	f1 := genTestSearchResultData(2, 10, schemapb.DataType_Int64, "intField", 101, true)
 	f2 := genTestSearchResultData(2, 10, schemapb.DataType_Int64, "intField", 101, true)
@@ -3663,8 +1547,9 @@ func (s *SearchPipelineSuite) TestFilterFieldOperatorWithStructArrayFields() {
 		translatedOutputFields: []string{"intField", "floatField", "structArrayField", "structVectorField"},
 	}
 
-	op, err := newEndOperator(task, nil)
-	s.NoError(err)
+	task.schema.PkField = &schemapb.FieldSchema{FieldID: 100, IsPrimaryKey: true, DataType: schemapb.DataType_Int64}
+	op, err := newSearchPipeline(task)
+	s.Require().NoError(err)
 
 	// Create mock search results with fields including struct array fields
 	searchResults := &milvuspb.SearchResults{
@@ -3678,11 +1563,9 @@ func (s *SearchPipelineSuite) TestFilterFieldOperatorWithStructArrayFields() {
 		},
 	}
 
-	results, err := op.run(context.Background(), s.span, searchResults, []*milvuspb.SearchResults{{Results: &schemapb.SearchResultData{AllSearchCount: 0}}})
+	resultData, _, err := op.RunFromReduced(s.T().Context(), s.span, []*milvuspb.SearchResults{searchResults}, testSearchScoreInfos("IP"), segcore.StorageCost{})
 	s.NoError(err)
-	s.NotNil(results)
-
-	resultData := results[0].(*milvuspb.SearchResults)
+	s.NotNil(resultData)
 	s.NotNil(resultData.Results.FieldsData)
 	s.Len(resultData.Results.FieldsData, 4)
 
@@ -3719,8 +1602,9 @@ func (s *SearchPipelineSuite) TestEndOperatorRoundsScores() {
 		},
 	}
 
-	op, err := newEndOperator(task, nil)
-	s.NoError(err)
+	task.schema.PkField = &schemapb.FieldSchema{FieldID: 100, IsPrimaryKey: true, DataType: schemapb.DataType_Int64}
+	op, err := newSearchPipeline(task)
+	s.Require().NoError(err)
 
 	searchResults := &milvuspb.SearchResults{
 		Results: &schemapb.SearchResultData{
@@ -3728,42 +1612,10 @@ func (s *SearchPipelineSuite) TestEndOperatorRoundsScores() {
 		},
 	}
 
-	results, err := op.run(context.Background(), s.span, searchResults, []*milvuspb.SearchResults{{Results: &schemapb.SearchResultData{AllSearchCount: 0}}})
+	resultData, _, err := op.RunFromReduced(s.T().Context(), s.span, []*milvuspb.SearchResults{searchResults}, testSearchScoreInfos("IP"), segcore.StorageCost{})
 	s.NoError(err)
 
-	resultData := results[0].(*milvuspb.SearchResults).GetResults()
-	s.Equal([]float32{0, 0}, resultData.GetScores())
-}
-
-func (s *SearchPipelineSuite) TestRoundAggHitScores() {
-	// Aggregation searches bypass endOperator, so hit scores are rounded at the
-	// aggregate operator's terminal step. Covers nested sub-aggregation buckets.
-	buckets := []*search_agg.AggBucketResult{
-		{
-			Hits: []*search_agg.HitResult{{Score: 0.49}, {Score: 0.36}},
-			SubAggBuckets: []*search_agg.AggBucketResult{
-				{Hits: []*search_agg.HitResult{{Score: 0.51}, nil}},
-			},
-		},
-		nil,
-	}
-
-	roundAggHitScores(buckets, 0)
-
-	s.Equal(float32(0), buckets[0].Hits[0].Score)
-	s.Equal(float32(0), buckets[0].Hits[1].Score)
-	s.Equal(float32(1), buckets[0].SubAggBuckets[0].Hits[0].Score)
-}
-
-func (s *SearchPipelineSuite) TestRoundAggHitScoresDisabled() {
-	buckets := []*search_agg.AggBucketResult{
-		{Hits: []*search_agg.HitResult{{Score: 0.49}, {Score: 0.36}}},
-	}
-
-	roundAggHitScores(buckets, -1)
-
-	s.Equal(float32(0.49), buckets[0].Hits[0].Score)
-	s.Equal(float32(0.36), buckets[0].Hits[1].Score)
+	s.Equal([]float32{0, 0}, resultData.GetResults().GetScores())
 }
 
 func (s *SearchPipelineSuite) TestEndOperatorKeepsScoresWhenRoundDecimalDisabled() {
@@ -3774,8 +1626,9 @@ func (s *SearchPipelineSuite) TestEndOperatorKeepsScoresWhenRoundDecimalDisabled
 		},
 	}
 
-	op, err := newEndOperator(task, nil)
-	s.NoError(err)
+	task.schema.PkField = &schemapb.FieldSchema{FieldID: 100, IsPrimaryKey: true, DataType: schemapb.DataType_Int64}
+	op, err := newSearchPipeline(task)
+	s.Require().NoError(err)
 
 	searchResults := &milvuspb.SearchResults{
 		Results: &schemapb.SearchResultData{
@@ -3783,36 +1636,30 @@ func (s *SearchPipelineSuite) TestEndOperatorKeepsScoresWhenRoundDecimalDisabled
 		},
 	}
 
-	results, err := op.run(context.Background(), s.span, searchResults, []*milvuspb.SearchResults{{Results: &schemapb.SearchResultData{AllSearchCount: 0}}})
+	resultData, _, err := op.RunFromReduced(s.T().Context(), s.span, []*milvuspb.SearchResults{searchResults}, testSearchScoreInfos("IP"), segcore.StorageCost{})
 	s.NoError(err)
 
-	resultData := results[0].(*milvuspb.SearchResults).GetResults()
-	s.Equal([]float32{float32(0.49), float32(0.36)}, resultData.GetScores())
+	s.Equal([]float32{float32(0.49), float32(0.36)}, resultData.GetResults().GetScores())
 }
 
 func (s *SearchPipelineSuite) TestEndOperatorKeepsAdvancedRerankScores() {
-	task := &SearchTask{
-		SearchRequest: &internalpb.SearchRequest{IsAdvanced: true},
-		rankParams:    &rankParams{roundDecimal: 0},
-		schema: &schemaInfo{
-			CollectionSchema: &schemapb.CollectionSchema{},
-		},
-	}
-
-	op, err := newEndOperator(task, nil)
-	s.NoError(err)
-
-	searchResults := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			Scores: []float32{0.99, 0.88},
-		},
-	}
-
-	results, err := op.run(context.Background(), s.span, searchResults, []*milvuspb.SearchResults{{Results: &schemapb.SearchResultData{AllSearchCount: 0}}})
-	s.NoError(err)
-
-	resultData := results[0].(*milvuspb.SearchResults).GetResults()
-	s.Equal([]float32{float32(0.99), float32(0.88)}, resultData.GetScores())
+	task := getHybridSearchTask("test", [][]string{{"query"}}, nil)
+	task.Nq = 1
+	task.SubReqs = task.SubReqs[:1]
+	task.queryInfos = []*planpb.QueryInfo{{RoundDecimal: 0}}
+	task.rankParams.roundDecimal = 0
+	repr, err := chain.ProtoChainToRepr(l2LimitFunctionChain(2))
+	s.Require().NoError(err)
+	task.rerankMeta = &functionChainRerankMeta{repr: repr}
+	p, err := newSearchPipeline(task)
+	s.Require().NoError(err)
+	s.True(p.layout.IsAdvanced)
+	input := &milvuspb.SearchResults{Results: &schemapb.SearchResultData{
+		NumQueries: 1, Topks: []int64{2}, Ids: testSearchResultIDs(8, 9), Scores: []float32{.99, .88},
+	}}
+	result, _, err := p.RunFromReduced(s.T().Context(), s.span, []*milvuspb.SearchResults{input}, testSearchScoreInfos("IP"), segcore.StorageCost{})
+	s.Require().NoError(err)
+	s.Equal([]float32{.99, .88}, result.GetResults().GetScores())
 }
 
 func (s *SearchPipelineSuite) TestHybridSearchWithRequeryAndRerankByDataPipe() {
@@ -3834,7 +1681,7 @@ func (s *SearchPipelineSuite) TestHybridSearchWithRequeryAndRerankByDataPipe() {
 
 	pipeline, err := newPipeline(hybridSearchWithRequeryAndRerankByFieldDataPipe, task)
 	s.NoError(err)
-	pipeline.AddNodes(task, endNode)
+	pipeline.project = true
 	d1 := genTestSearchResultData(2, 10, schemapb.DataType_Int64, "intField", 101, true)
 	d2 := genTestSearchResultData(2, 10, schemapb.DataType_Int64, "intField", 101, true)
 	results, _, err := pipeline.Run(context.Background(), s.span, []*internalpb.SearchResults{d1, d2}, segcore.StorageCost{})
@@ -3905,77 +1752,43 @@ func (s *SearchPipelineSuite) TestHybridSearchWithRequeryAndRerankByDataPipe_Ele
 		},
 	}
 
-	originalReduceFactory := opFactory[hybridSearchReduceOp]
-	originalRequeryFactory := opFactory[requeryOp]
-	originalRerankFactory := opFactory[rerankOp]
-	defer func() {
-		opFactory[hybridSearchReduceOp] = originalReduceFactory
-		opFactory[requeryOp] = originalRequeryFactory
-		opFactory[rerankOp] = originalRerankFactory
-	}()
-
-	opFactory[hybridSearchReduceOp] = func(_ *SearchTask, _ map[string]any) (operator, error) {
-		return searchPipelineTestOperator(func(ctx context.Context, span trace.Span, inputs ...any) ([]any, error) {
-			return []any{[]*milvuspb.SearchResults{input}, testSearchScoreInfos("IP")}, nil
-		}), nil
-	}
-
-	requeryCalled := false
-	opFactory[requeryOp] = func(_ *SearchTask, _ map[string]any) (operator, error) {
-		return searchPipelineTestOperator(func(ctx context.Context, span trace.Span, inputs ...any) ([]any, error) {
-			requeryCalled = true
-
-			ids, ok := inputs[0].(*schemapb.IDs)
-			s.Require().True(ok)
-			s.ElementsMatch([]int64{10, 20}, ids.GetIntId().GetData())
-			s.Nil(ids.GetStrId())
-
-			storageCost := inputs[1].(segcore.StorageCost)
-			return []any{[]*schemapb.FieldData{intField, pkField}, storageCost}, nil
-		}), nil
-	}
-
-	rerankCalled := false
-	opFactory[rerankOp] = func(_ *SearchTask, _ map[string]any) (operator, error) {
-		return searchPipelineTestOperator(func(ctx context.Context, span trace.Span, inputs ...any) ([]any, error) {
-			rerankCalled = true
-
-			rankData, ok := inputs[0].([]*milvuspb.SearchResults)
-			s.Require().True(ok)
-			s.Require().Len(rankData, 1)
-			data := rankData[0].GetResults()
-			s.Equal([]int64{10, 10, 20}, data.GetIds().GetIntId().GetData())
-			s.Equal([]int64{0, 2, 1}, data.GetElementIndices().GetData())
-			s.Nil(data.GetIds().GetStrId())
-			s.Equal([]int64{100, 100, 200}, data.GetFieldsData()[0].GetScalars().GetLongData().GetData())
-
-			return []any{&milvuspb.SearchResults{
-				Status: merr.Success(),
-				Results: &schemapb.SearchResultData{
-					NumQueries: 1,
-					TopK:       2,
-					Topks:      []int64{2},
-					Ids: &schemapb.IDs{
-						IdField: &schemapb.IDs_IntId{
-							IntId: &schemapb.LongArray{Data: []int64{10, 20}},
-						},
-					},
-					Scores:         []float32{0.99, 0.88},
-					ElementIndices: &schemapb.LongArray{Data: []int64{2, 1}},
-				},
-			}}, nil
-		}), nil
-	}
-
+	task.SubReqs = task.SubReqs[:1]
+	task.queryInfos = task.queryInfos[:1]
+	task.hybridSubSearchInfos = []hybridSubSearchInfo{{Kind: hybridSubSearchStructElement, ParentStructFieldName: "items"}}
+	var requested []int64
+	queryPatch := mockey.Mock((*requeryOperator).requery).To(func(_ *requeryOperator, _ context.Context, _ trace.Span, ids *schemapb.IDs, _ []string) (*milvuspb.QueryResults, segcore.StorageCost, error) {
+		requested = slices.Clone(ids.GetIntId().GetData())
+		return &milvuspb.QueryResults{FieldsData: []*schemapb.FieldData{intField, pkField}}, segcore.StorageCost{ScannedRemoteBytes: 3, ScannedTotalBytes: 5}, nil
+	}).Build()
+	defer queryPatch.UnPatch()
+	var observed *schemapb.SearchResultData
+	rankPatch := mockey.Mock(nodes.ScoreRerankNode).To(func(id dag.NodeID, ref dag.Ref[*frame.SearchFrame], _ frame.RerankSpec) dag.Node[*frame.SearchFrame] {
+		return dag.NewFuncNode(dag.NodeSpec{ID: id, Kind: frame.KindCompute}.WithDeps(ref), func(_ context.Context, _ *dag.ExecContext, in dag.Inputs) (dag.Result[*frame.SearchFrame], error) {
+			f, err := dag.MustRead(in, ref)
+			if err != nil {
+				return dag.Result[*frame.SearchFrame]{}, err
+			}
+			observed = proto.CloneOf(f.Results[0])
+			out := *f
+			out.Mode = frame.SearchFused
+			out.Results = []*schemapb.SearchResultData{{NumQueries: 1, TopK: 2, Topks: []int64{2}, Ids: testSearchResultIDs(10, 20), Scores: []float32{0.99, 0.88}, ElementIndices: &schemapb.LongArray{Data: []int64{2, 1}}}}
+			return dag.Continue(&out), nil
+		})
+	}).Build()
+	defer rankPatch.UnPatch()
 	pipeline, err := newPipeline(hybridSearchWithRequeryAndRerankByFieldDataPipe, task)
 	s.Require().NoError(err)
-	s.Require().NoError(pipeline.AddNodes(task, endNode))
-
-	results, _, err := pipeline.Run(context.Background(), s.span, nil, segcore.StorageCost{})
+	pipeline.project = true
+	results, cost, err := pipeline.RunFromReduced(s.T().Context(), s.span, []*milvuspb.SearchResults{input}, testSearchScoreInfos("IP"), segcore.StorageCost{ScannedRemoteBytes: 10, ScannedTotalBytes: 20})
 	s.Require().NoError(err)
-	s.True(requeryCalled)
-	s.True(rerankCalled)
-
+	s.Equal(1, queryPatch.Times())
+	s.Equal([]int64{10, 20}, requested)
+	s.Equal(segcore.StorageCost{ScannedRemoteBytes: 13, ScannedTotalBytes: 25}, cost)
+	s.Require().NotNil(observed)
+	s.Equal([]int64{10, 10, 20}, observed.GetIds().GetIntId().GetData())
+	s.Equal([]int64{0, 2, 1}, observed.GetElementIndices().GetData())
+	s.Nil(observed.GetIds().GetStrId())
+	s.Equal([]int64{100, 100, 200}, observed.GetFieldsData()[0].GetScalars().GetLongData().GetData())
 	result := results.GetResults()
 	s.Equal([]int64{10, 20}, result.GetIds().GetIntId().GetData())
 	s.Equal([]int64{2, 1}, result.GetElementIndices().GetData())
@@ -4002,7 +1815,7 @@ func (s *SearchPipelineSuite) TestHybridSearchWithRequeryPipe() {
 
 	pipeline, err := newPipeline(hybridSearchWithRequeryPipe, task)
 	s.NoError(err)
-	pipeline.AddNodes(task, endNode)
+	pipeline.project = true
 
 	d1 := genTestSearchResultData(2, 10, schemapb.DataType_Int64, "intField", 101, true)
 	d2 := genTestSearchResultData(2, 10, schemapb.DataType_Int64, "intField", 101, true)
@@ -4105,77 +1918,6 @@ func getHybridSearchTask(collName string, data [][]string, outputFields []string
 		translatedOutputFields: outputFields,
 	}
 	return task
-}
-
-func (s *SearchPipelineSuite) TestMergeIDsFunc() {
-	{
-		ids1 := &schemapb.IDs{
-			IdField: &schemapb.IDs_IntId{
-				IntId: &schemapb.LongArray{
-					Data: []int64{1, 2, 3, 5},
-				},
-			},
-		}
-
-		ids2 := &schemapb.IDs{
-			IdField: &schemapb.IDs_IntId{
-				IntId: &schemapb.LongArray{
-					Data: []int64{1, 2, 4, 5, 6},
-				},
-			},
-		}
-		rets := []*milvuspb.SearchResults{
-			{
-				Results: &schemapb.SearchResultData{
-					Ids: ids1,
-				},
-			},
-			{
-				Results: &schemapb.SearchResultData{
-					Ids: ids2,
-				},
-			},
-		}
-		allIDs, err := mergeIDsFunc(context.Background(), s.span, rets)
-		s.NoError(err)
-		sortedIds := allIDs[0].(*schemapb.IDs).GetIntId().GetData()
-		slices.Sort(sortedIds)
-		s.Equal(sortedIds, []int64{1, 2, 3, 4, 5, 6})
-	}
-	{
-		ids1 := &schemapb.IDs{
-			IdField: &schemapb.IDs_StrId{
-				StrId: &schemapb.StringArray{
-					Data: []string{"a", "b", "e"},
-				},
-			},
-		}
-
-		ids2 := &schemapb.IDs{
-			IdField: &schemapb.IDs_StrId{
-				StrId: &schemapb.StringArray{
-					Data: []string{"a", "b", "c", "d"},
-				},
-			},
-		}
-		rets := []*milvuspb.SearchResults{
-			{
-				Results: &schemapb.SearchResultData{
-					Ids: ids1,
-				},
-			},
-		}
-		rets = append(rets, &milvuspb.SearchResults{
-			Results: &schemapb.SearchResultData{
-				Ids: ids2,
-			},
-		})
-		allIDs, err := mergeIDsFunc(context.Background(), s.span, rets)
-		s.NoError(err)
-		sortedIds := allIDs[0].(*schemapb.IDs).GetStrId().GetData()
-		slices.Sort(sortedIds)
-		s.Equal(sortedIds, []string{"a", "b", "c", "d", "e"})
-	}
 }
 
 // Test parseOrderByFields function
@@ -4449,179 +2191,6 @@ func (s *SearchPipelineSuite) TestIsSortableFieldType() {
 	s.False(isSortableFieldType(schemapb.DataType_Array))
 }
 
-// Test compareFieldDataAt function
-func (s *SearchPipelineSuite) TestCompareFieldDataAt() {
-	// Helper to call compareFieldDataAt and assert no error
-	mustCompare := func(field *schemapb.FieldData, i, j int) int {
-		cmp, err := compareFieldDataAt(field, i, j, true)
-		s.NoError(err)
-		return cmp
-	}
-
-	// Test Int64 comparison
-	int64Field := &schemapb.FieldData{
-		Type:      schemapb.DataType_Int64,
-		FieldName: "int64_field",
-		Field: &schemapb.FieldData_Scalars{
-			Scalars: &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_LongData{
-					LongData: &schemapb.LongArray{Data: []int64{10, 20, 15}},
-				},
-			},
-		},
-	}
-	s.Equal(-1, mustCompare(int64Field, 0, 1)) // 10 < 20
-	s.Equal(1, mustCompare(int64Field, 1, 0))  // 20 > 10
-	s.Equal(0, mustCompare(int64Field, 0, 0))  // 10 == 10
-
-	// Test Float comparison
-	floatField := &schemapb.FieldData{
-		Type:      schemapb.DataType_Float,
-		FieldName: "float_field",
-		Field: &schemapb.FieldData_Scalars{
-			Scalars: &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_FloatData{
-					FloatData: &schemapb.FloatArray{Data: []float32{1.5, 2.5, 1.5}},
-				},
-			},
-		},
-	}
-	s.Equal(-1, mustCompare(floatField, 0, 1)) // 1.5 < 2.5
-	s.Equal(1, mustCompare(floatField, 1, 0))  // 2.5 > 1.5
-	s.Equal(0, mustCompare(floatField, 0, 2))  // 1.5 == 1.5
-
-	// Test String comparison
-	stringField := &schemapb.FieldData{
-		Type:      schemapb.DataType_VarChar,
-		FieldName: "string_field",
-		Field: &schemapb.FieldData_Scalars{
-			Scalars: &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_StringData{
-					StringData: &schemapb.StringArray{Data: []string{"apple", "banana", "apple"}},
-				},
-			},
-		},
-	}
-	s.Equal(-1, mustCompare(stringField, 0, 1)) // "apple" < "banana"
-	s.Equal(1, mustCompare(stringField, 1, 0))  // "banana" > "apple"
-	s.Equal(0, mustCompare(stringField, 0, 2))  // "apple" == "apple"
-
-	// Test Bool comparison (false < true)
-	boolField := &schemapb.FieldData{
-		Type:      schemapb.DataType_Bool,
-		FieldName: "bool_field",
-		Field: &schemapb.FieldData_Scalars{
-			Scalars: &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_BoolData{
-					BoolData: &schemapb.BoolArray{Data: []bool{false, true, false}},
-				},
-			},
-		},
-	}
-	s.Equal(-1, mustCompare(boolField, 0, 1)) // false < true
-	s.Equal(1, mustCompare(boolField, 1, 0))  // true > false
-	s.Equal(0, mustCompare(boolField, 0, 2))  // false == false
-}
-
-// Test compareFieldDataAt with null handling
-func (s *SearchPipelineSuite) TestCompareFieldDataAtWithNulls() {
-	// Helper to call compareFieldDataAt and assert no error
-	mustCompare := func(field *schemapb.FieldData, i, j int) int {
-		cmp, err := compareFieldDataAt(field, i, j, true)
-		s.NoError(err)
-		return cmp
-	}
-
-	// Test with ValidData (nullable field)
-	nullableField := &schemapb.FieldData{
-		Type:      schemapb.DataType_Int64,
-		FieldName: "nullable_field",
-		Field: &schemapb.FieldData_Scalars{
-			Scalars: &schemapb.ScalarField{
-				ValidData: []bool{true, false, true}, // index 1 is null
-				Data: &schemapb.ScalarField_LongData{
-					LongData: &schemapb.LongArray{Data: []int64{10, 20, 30}},
-				},
-			},
-		},
-	}
-
-	// NULLS FIRST
-	s.Equal(-1, mustCompare(nullableField, 1, 0)) // null < 10
-	s.Equal(1, mustCompare(nullableField, 0, 1))  // 10 > null
-
-	cmp, err := compareFieldDataAt(nullableField, 1, 0, false)
-	s.NoError(err)
-	s.Equal(1, cmp) // NULLS LAST: null > 10
-	cmp, err = compareFieldDataAt(nullableField, 0, 1, false)
-	s.NoError(err)
-	s.Equal(-1, cmp) // NULLS LAST: 10 < null
-
-	// null vs null: equal
-	nullableField2 := &schemapb.FieldData{
-		Type:      schemapb.DataType_Int64,
-		FieldName: "nullable_field2",
-		Field: &schemapb.FieldData_Scalars{
-			Scalars: &schemapb.ScalarField{
-				ValidData: []bool{false, false, true}, // index 0 and 1 are null
-				Data: &schemapb.ScalarField_LongData{
-					LongData: &schemapb.LongArray{Data: []int64{10, 20, 30}},
-				},
-			},
-		},
-	}
-	s.Equal(0, mustCompare(nullableField2, 0, 1)) // null == null
-
-	// non-null vs non-null: normal comparison
-	s.Equal(-1, mustCompare(nullableField, 0, 2)) // 10 < 30
-}
-
-// Test isSameGroupByValue function
-func (s *SearchPipelineSuite) TestIsSameGroupByValue() {
-	// Test Int64
-	int64Field := &schemapb.FieldData{
-		Type: schemapb.DataType_Int64,
-		Field: &schemapb.FieldData_Scalars{
-			Scalars: &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_LongData{
-					LongData: &schemapb.LongArray{Data: []int64{1, 1, 2, 2, 3}},
-				},
-			},
-		},
-	}
-	s.True(isSameGroupByValue(int64Field, 0, 1))  // 1 == 1
-	s.False(isSameGroupByValue(int64Field, 1, 2)) // 1 != 2
-	s.True(isSameGroupByValue(int64Field, 2, 3))  // 2 == 2
-
-	// Test String
-	stringField := &schemapb.FieldData{
-		Type: schemapb.DataType_VarChar,
-		Field: &schemapb.FieldData_Scalars{
-			Scalars: &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_StringData{
-					StringData: &schemapb.StringArray{Data: []string{"a", "a", "b"}},
-				},
-			},
-		},
-	}
-	s.True(isSameGroupByValue(stringField, 0, 1))  // "a" == "a"
-	s.False(isSameGroupByValue(stringField, 1, 2)) // "a" != "b"
-
-	// Test Bool
-	boolField := &schemapb.FieldData{
-		Type: schemapb.DataType_Bool,
-		Field: &schemapb.FieldData_Scalars{
-			Scalars: &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_BoolData{
-					BoolData: &schemapb.BoolArray{Data: []bool{true, true, false}},
-				},
-			},
-		},
-	}
-	s.True(isSameGroupByValue(boolField, 0, 1))  // true == true
-	s.False(isSameGroupByValue(boolField, 1, 2)) // true != false
-}
-
 func (s *SearchPipelineSuite) TestNewSearchReduceOperatorUsesPipelineOffsetParam() {
 	task := &SearchTask{
 		ctx: context.Background(),
@@ -4640,10 +2209,10 @@ func (s *SearchPipelineSuite) TestNewSearchReduceOperatorUsesPipelineOffsetParam
 		queryInfos: []*planpb.QueryInfo{{}},
 	}
 
-	op, err := newSearchReduceOperator(task, map[string]any{reduceOffsetParamKey: int64(0)})
+	op, err := newPipeline(searchWithOrderByPipe, task)
 
 	s.NoError(err)
-	s.Equal(int64(0), op.(*searchReduceOperator).offset)
+	s.Equal(int64(0), op.reduce.ReduceOffset)
 }
 
 func (s *SearchPipelineSuite) TestNewOrderByOperatorUsesPluralGroupByFieldIDs() {
@@ -4656,1721 +2225,12 @@ func (s *SearchPipelineSuite) TestNewOrderByOperatorUsesPluralGroupByFieldIDs() 
 		}},
 	}
 
-	op, err := newOrderByOperator(task, nil)
+	task.schema = &schemaInfo{PkField: &schemapb.FieldSchema{FieldID: 100, IsPrimaryKey: true, DataType: schemapb.DataType_Int64}}
+	op, err := newBuiltInPipeline(task)
 	s.NoError(err)
-	orderByOp := op.(*orderByOperator)
-	s.Equal(int64(101), orderByOp.groupByFieldId)
-	s.Equal(int64(2), orderByOp.groupSize)
-}
-
-// Test orderByOperator sorting
-func (s *SearchPipelineSuite) TestOrderByOperator() {
-	// Create test search result
-	result := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_IntId{
-					IntId: &schemapb.LongArray{Data: []int64{1, 2, 3, 4}},
-				},
-			},
-			Scores: []float32{0.9, 0.8, 0.7, 0.6},
-			Topks:  []int64{4}, // nq=1, 4 results
-			FieldsData: []*schemapb.FieldData{
-				{
-					Type:      schemapb.DataType_Int64,
-					FieldName: "price",
-					Field: &schemapb.FieldData_Scalars{
-						Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_LongData{
-								LongData: &schemapb.LongArray{Data: []int64{30, 10, 40, 20}},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	// Test ascending sort by price
-	op := &orderByOperator{
-		orderByFields: []OrderByField{
-			{FieldName: "price", Ascending: true},
-		},
-		groupByFieldId: -1,
-	}
-
-	outputs, err := op.run(context.Background(), s.span, result)
-	s.NoError(err)
-	sortedResult := outputs[0].(*milvuspb.SearchResults)
-
-	// After ascending sort by price: 10, 20, 30, 40
-	// Original order: 30(id=1), 10(id=2), 40(id=3), 20(id=4)
-	// Sorted order: 10(id=2), 20(id=4), 30(id=1), 40(id=3)
-	expectedIds := []int64{2, 4, 1, 3}
-	s.Equal(expectedIds, sortedResult.Results.Ids.GetIntId().Data)
-
-	expectedPrices := []int64{10, 20, 30, 40}
-	actualPrices := sortedResult.Results.FieldsData[0].GetScalars().GetLongData().Data
-	s.Equal(expectedPrices, actualPrices)
-}
-
-func (s *SearchPipelineSuite) TestOrderByOperatorAppliesOffsetAfterOrderBy() {
-	result := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_IntId{
-					IntId: &schemapb.LongArray{Data: []int64{1, 2, 3, 4}},
-				},
-			},
-			Scores:         []float32{0.9, 0.8, 0.7, 0.6},
-			Distances:      []float32{9, 8, 7, 6},
-			Recalls:        []float32{90, 80, 70, 60},
-			ElementIndices: &schemapb.LongArray{Data: []int64{10, 20, 30, 40}},
-			TopK:           4,
-			Topks:          []int64{4},
-			FieldsData: []*schemapb.FieldData{
-				{
-					Type:      schemapb.DataType_Int64,
-					FieldName: "price",
-					Field: &schemapb.FieldData_Scalars{
-						Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_LongData{
-								LongData: &schemapb.LongArray{Data: []int64{30, 10, 20, 40}},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	op := &orderByOperator{
-		orderByFields:  []OrderByField{{FieldName: "price", Ascending: true}},
-		groupByFieldId: -1,
-		limit:          2,
-		offset:         1,
-	}
-	outputs, err := op.run(context.Background(), s.span, result)
-
-	s.NoError(err)
-	sliced := outputs[0].(*milvuspb.SearchResults).GetResults()
-	s.Equal([]int64{3, 1}, sliced.GetIds().GetIntId().GetData())
-	s.Equal([]float32{0.7, 0.9}, sliced.GetScores())
-	s.Equal([]float32{7, 9}, sliced.GetDistances())
-	s.Equal([]float32{70, 90}, sliced.GetRecalls())
-	s.Equal([]int64{30, 10}, sliced.GetElementIndices().GetData())
-	s.Equal([]int64{20, 30}, sliced.GetFieldsData()[0].GetScalars().GetLongData().GetData())
-	s.Equal([]int64{2}, sliced.GetTopks())
-	s.Equal(int64(2), sliced.GetTopK())
-}
-
-func (s *SearchPipelineSuite) TestOrderByOperatorSlicesStringIDsAndNonNullableVectorAfterOrderBy() {
-	result := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_StrId{
-					StrId: &schemapb.StringArray{Data: []string{"a", "b", "c", "d"}},
-				},
-			},
-			Scores: []float32{0.9, 0.8, 0.7, 0.6},
-			TopK:   4,
-			Topks:  []int64{4},
-			FieldsData: []*schemapb.FieldData{
-				{
-					Type:      schemapb.DataType_Int64,
-					FieldName: "price",
-					Field: &schemapb.FieldData_Scalars{
-						Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_LongData{
-								LongData: &schemapb.LongArray{Data: []int64{30, 10, 20, 40}},
-							},
-						},
-					},
-				},
-				{
-					Type:      schemapb.DataType_FloatVector,
-					FieldName: "vec",
-					Field: &schemapb.FieldData_Vectors{
-						Vectors: &schemapb.VectorField{
-							Dim: 2,
-							Data: &schemapb.VectorField_FloatVector{
-								FloatVector: &schemapb.FloatArray{Data: []float32{1, 2, 3, 4, 5, 6, 7, 8}},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	op := &orderByOperator{
-		orderByFields:  []OrderByField{{FieldName: "price", Ascending: true}},
-		groupByFieldId: -1,
-		limit:          2,
-		offset:         1,
-	}
-	outputs, err := op.run(context.Background(), s.span, result)
-
-	s.NoError(err)
-	sliced := outputs[0].(*milvuspb.SearchResults).GetResults()
-	s.Equal([]string{"c", "a"}, sliced.GetIds().GetStrId().GetData())
-	s.Equal([]float32{0.7, 0.9}, sliced.GetScores())
-	s.Equal([]int64{20, 30}, sliced.GetFieldsData()[0].GetScalars().GetLongData().GetData())
-	s.Equal([]float32{5, 6, 1, 2}, sliced.GetFieldsData()[1].GetVectors().GetFloatVector().GetData())
-	s.Equal([]int64{2}, sliced.GetTopks())
-	s.Equal(int64(2), sliced.GetTopK())
-}
-
-func (s *SearchPipelineSuite) TestOrderByOperatorAppliesGroupOffsetAfterOrderBy() {
-	result := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_IntId{
-					IntId: &schemapb.LongArray{Data: []int64{1, 2, 3, 4, 5, 6}},
-				},
-			},
-			Scores: []float32{0.9, 0.85, 0.8, 0.75, 0.7, 0.65},
-			TopK:   6,
-			Topks:  []int64{6},
-			FieldsData: []*schemapb.FieldData{
-				{
-					Type:      schemapb.DataType_Int64,
-					FieldName: "price",
-					Field: &schemapb.FieldData_Scalars{
-						Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_LongData{
-								LongData: &schemapb.LongArray{Data: []int64{30, 25, 10, 20, 15, 18}},
-							},
-						},
-					},
-				},
-			},
-			GroupByFieldValues: []*schemapb.FieldData{
-				{
-					Type: schemapb.DataType_VarChar,
-					Field: &schemapb.FieldData_Scalars{
-						Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_StringData{
-								StringData: &schemapb.StringArray{Data: []string{"A", "A", "B", "C", "C", "C"}},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	op := &orderByOperator{
-		orderByFields:  []OrderByField{{FieldName: "price", Ascending: true}},
-		groupByFieldId: 100,
-		groupSize:      3,
-		limit:          1,
-		offset:         1,
-	}
-	outputs, err := op.run(context.Background(), s.span, result)
-
-	s.NoError(err)
-	sliced := outputs[0].(*milvuspb.SearchResults).GetResults()
-	s.Equal([]int64{4, 5, 6}, sliced.GetIds().GetIntId().GetData())
-	s.Equal([]float32{0.75, 0.7, 0.65}, sliced.GetScores())
-	s.Equal([]int64{20, 15, 18}, sliced.GetFieldsData()[0].GetScalars().GetLongData().GetData())
-	s.Equal([]string{"C", "C", "C"}, sliced.GetGroupByFieldValues()[0].GetScalars().GetStringData().GetData())
-	s.Nil(sliced.GetGroupByFieldValue())
-	s.Equal([]int64{3}, sliced.GetTopks())
-	s.Equal(int64(3), sliced.GetTopK())
-}
-
-func (s *SearchPipelineSuite) TestOrderByOperatorReordersNullableVectorCompactOutput() {
-	result := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_IntId{
-					IntId: &schemapb.LongArray{Data: []int64{1, 2, 3}},
-				},
-			},
-			Scores: []float32{0.9, 0.8, 0.7},
-			Topks:  []int64{3},
-			FieldsData: []*schemapb.FieldData{
-				{
-					Type:      schemapb.DataType_Int64,
-					FieldName: "price",
-					Field: &schemapb.FieldData_Scalars{
-						Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_LongData{
-								LongData: &schemapb.LongArray{Data: []int64{30, 10, 20}},
-							},
-						},
-					},
-				},
-				{
-					Type:      schemapb.DataType_FloatVector,
-					FieldName: "nullable_float_vec",
-					Field: &schemapb.FieldData_Vectors{
-						Vectors: &schemapb.VectorField{
-							ValidData: []bool{true, false, true},
-							Dim:       2,
-							Data: &schemapb.VectorField_FloatVector{
-								FloatVector: &schemapb.FloatArray{Data: []float32{1, 2, 5, 6}},
-							},
-						},
-					},
-				},
-				{
-					Type:      schemapb.DataType_SparseFloatVector,
-					FieldName: "nullable_sparse_vec",
-					Field: &schemapb.FieldData_Vectors{
-						Vectors: &schemapb.VectorField{
-							ValidData: []bool{true, false, true},
-							Dim:       3,
-							Data: &schemapb.VectorField_SparseFloatVector{
-								SparseFloatVector: &schemapb.SparseFloatArray{
-									Dim:      3,
-									Contents: [][]byte{{0x01}, {0x03}},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	op := &orderByOperator{
-		orderByFields: []OrderByField{
-			{FieldName: "price", Ascending: true},
-		},
-		groupByFieldId: -1,
-	}
-
-	outputs, err := op.run(context.Background(), s.span, result)
-	s.NoError(err)
-	sortedResult := outputs[0].(*milvuspb.SearchResults)
-
-	s.Equal([]int64{2, 3, 1}, sortedResult.Results.Ids.GetIntId().Data)
-	s.Equal([]int64{10, 20, 30}, sortedResult.Results.FieldsData[0].GetScalars().GetLongData().Data)
-	s.Equal([]bool{false, true, true}, typeutil.GetFieldDataValidData(sortedResult.Results.FieldsData[1]))
-	s.Equal([]float32{5, 6, 1, 2}, sortedResult.Results.FieldsData[1].GetVectors().GetFloatVector().GetData())
-	s.Equal([]bool{false, true, true}, typeutil.GetFieldDataValidData(sortedResult.Results.FieldsData[2]))
-	s.Equal([][]byte{{0x03}, {0x01}}, sortedResult.Results.FieldsData[2].GetVectors().GetSparseFloatVector().GetContents())
-}
-
-// Test orderByOperator with nq>1 (multiple queries)
-// Each query's results should be sorted independently
-func (s *SearchPipelineSuite) TestOrderByOperatorMultipleQueries() {
-	// Create test search result with nq=2, topk=3 each
-	// Query 1: ids [1,2,3] with prices [30,10,20] -> sorted: [2,3,1] with prices [10,20,30]
-	// Query 2: ids [4,5,6] with prices [60,40,50] -> sorted: [5,6,4] with prices [40,50,60]
-	result := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_IntId{
-					IntId: &schemapb.LongArray{Data: []int64{1, 2, 3, 4, 5, 6}},
-				},
-			},
-			Scores: []float32{0.9, 0.8, 0.7, 0.6, 0.5, 0.4},
-			Topks:  []int64{3, 3}, // nq=2, each query has 3 results
-			FieldsData: []*schemapb.FieldData{
-				{
-					Type:      schemapb.DataType_Int64,
-					FieldName: "price",
-					Field: &schemapb.FieldData_Scalars{
-						Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_LongData{
-								LongData: &schemapb.LongArray{Data: []int64{30, 10, 20, 60, 40, 50}},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	op := &orderByOperator{
-		orderByFields: []OrderByField{
-			{FieldName: "price", Ascending: true},
-		},
-		groupByFieldId: -1,
-	}
-
-	outputs, err := op.run(context.Background(), s.span, result)
-	s.NoError(err)
-	sortedResult := outputs[0].(*milvuspb.SearchResults)
-
-	// Each query should be sorted independently
-	// Query 1: [10,20,30] -> ids [2,3,1]
-	// Query 2: [40,50,60] -> ids [5,6,4]
-	expectedIds := []int64{2, 3, 1, 5, 6, 4}
-	s.Equal(expectedIds, sortedResult.Results.Ids.GetIntId().Data)
-
-	expectedPrices := []int64{10, 20, 30, 40, 50, 60}
-	actualPrices := sortedResult.Results.FieldsData[0].GetScalars().GetLongData().Data
-	s.Equal(expectedPrices, actualPrices)
-
-	// Verify Topks unchanged
-	s.Equal([]int64{3, 3}, sortedResult.Results.Topks)
-}
-
-// Test orderByOperator with nq>1 and group_by
-// Each query's groups should be sorted independently
-func (s *SearchPipelineSuite) TestOrderByOperatorMultipleQueriesWithGroupBy() {
-	// nq=2, each query has 2 groups with 2 results each
-	// Query 1: group A [ids 1,2], group B [ids 3,4] with prices [20,25,10,15]
-	//   -> After sort by first row price: group B (10) comes before group A (20)
-	//   -> Result: [3,4,1,2] with prices [10,15,20,25]
-	// Query 2: group C [ids 5,6], group D [ids 7,8] with prices [50,55,30,35]
-	//   -> After sort by first row price: group D (30) comes before group C (50)
-	//   -> Result: [7,8,5,6] with prices [30,35,50,55]
-	result := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_IntId{
-					IntId: &schemapb.LongArray{Data: []int64{1, 2, 3, 4, 5, 6, 7, 8}},
-				},
-			},
-			Scores: []float32{0.9, 0.85, 0.8, 0.75, 0.7, 0.65, 0.6, 0.55},
-			Topks:  []int64{4, 4}, // nq=2, each query has 4 results (2 groups x 2)
-			GroupByFieldValue: &schemapb.FieldData{
-				Type:      schemapb.DataType_Int64,
-				FieldName: "category",
-				Field: &schemapb.FieldData_Scalars{
-					Scalars: &schemapb.ScalarField{
-						Data: &schemapb.ScalarField_LongData{
-							// Query 1: groups A(100), A(100), B(200), B(200)
-							// Query 2: groups C(300), C(300), D(400), D(400)
-							LongData: &schemapb.LongArray{Data: []int64{100, 100, 200, 200, 300, 300, 400, 400}},
-						},
-					},
-				},
-			},
-			FieldsData: []*schemapb.FieldData{
-				{
-					Type:      schemapb.DataType_Int64,
-					FieldName: "price",
-					Field: &schemapb.FieldData_Scalars{
-						Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_LongData{
-								LongData: &schemapb.LongArray{Data: []int64{20, 25, 10, 15, 50, 55, 30, 35}},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	op := &orderByOperator{
-		orderByFields: []OrderByField{
-			{FieldName: "price", Ascending: true},
-		},
-		groupByFieldId: 1, // Enable group_by
-		groupSize:      2,
-	}
-
-	outputs, err := op.run(context.Background(), s.span, result)
-	s.NoError(err)
-	sortedResult := outputs[0].(*milvuspb.SearchResults)
-
-	// Query 1: group B (price 10) before group A (price 20) -> [3,4,1,2]
-	// Query 2: group D (price 30) before group C (price 50) -> [7,8,5,6]
-	expectedIds := []int64{3, 4, 1, 2, 7, 8, 5, 6}
-	s.Equal(expectedIds, sortedResult.Results.Ids.GetIntId().Data)
-
-	expectedPrices := []int64{10, 15, 20, 25, 30, 35, 50, 55}
-	actualPrices := sortedResult.Results.FieldsData[0].GetScalars().GetLongData().Data
-	s.Equal(expectedPrices, actualPrices)
-}
-
-// Per liliu-z review (search_pipeline.go:1855): the per-query offset/limit loop was only
-// exercised with nq=1. Assert offset/limit apply PER QUERY, not globally over the flattened
-// result, so a regression that slices the offset window globally returns misaligned rows for nq>1.
-func (s *SearchPipelineSuite) TestOrderByOperatorAppliesOffsetPerQueryForMultipleQueries() {
-	// nq=2, topk=4 each.
-	// q1 ids[1,2,3,4] price[40,10,30,20] -> sort asc [2,4,3,1] -> offset1/limit2 -> [4,3]
-	// q2 ids[5,6,7,8] price[80,50,70,60] -> sort asc [6,8,7,5] -> offset1/limit2 -> [8,7]
-	result := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			Ids:    &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2, 3, 4, 5, 6, 7, 8}}}},
-			Scores: []float32{0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2},
-			TopK:   4,
-			Topks:  []int64{4, 4},
-			FieldsData: []*schemapb.FieldData{{
-				Type:      schemapb.DataType_Int64,
-				FieldName: "price",
-				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
-					Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{40, 10, 30, 20, 80, 50, 70, 60}}},
-				}},
-			}},
-		},
-	}
-
-	op := &orderByOperator{
-		orderByFields:  []OrderByField{{FieldName: "price", Ascending: true}},
-		groupByFieldId: -1,
-		limit:          2,
-		offset:         1,
-	}
-	outputs, err := op.run(context.Background(), s.span, result)
-	s.NoError(err)
-	sliced := outputs[0].(*milvuspb.SearchResults).GetResults()
-
-	// per-query pages: q1 -> [4,3], q2 -> [8,7]; a global slice would drop q2's page entirely.
-	s.Equal([]int64{4, 3, 8, 7}, sliced.GetIds().GetIntId().GetData())
-	s.Equal([]int64{20, 30, 60, 70}, sliced.GetFieldsData()[0].GetScalars().GetLongData().GetData())
-	s.Equal([]float32{0.6, 0.7, 0.2, 0.3}, sliced.GetScores())
-	s.Equal([]int64{2, 2}, sliced.GetTopks()) // each query keeps its own page size
-}
-
-// Same per-query invariant as above, combined with group-by: the group offset/limit must
-// paginate groups PER QUERY, not across the flattened multi-query result.
-func (s *SearchPipelineSuite) TestOrderByOperatorAppliesGroupOffsetPerQueryForMultipleQueries() {
-	// nq=2, topk=4 each, 2 groups (size 2) per query.
-	// q1 A(ids1,2 p20,25) B(ids3,4 p10,15) -> groups asc by first price [B,A] -> off1/lim1 group -> A=[1,2]
-	// q2 C(ids5,6 p50,55) D(ids7,8 p30,35) -> groups asc by first price [D,C] -> off1/lim1 group -> C=[5,6]
-	result := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			Ids:    &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2, 3, 4, 5, 6, 7, 8}}}},
-			Scores: []float32{0.9, 0.85, 0.8, 0.75, 0.7, 0.65, 0.6, 0.55},
-			TopK:   4,
-			Topks:  []int64{4, 4},
-			GroupByFieldValues: []*schemapb.FieldData{{
-				Type: schemapb.DataType_Int64,
-				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
-					Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{100, 100, 200, 200, 300, 300, 400, 400}}},
-				}},
-			}},
-			FieldsData: []*schemapb.FieldData{{
-				Type:      schemapb.DataType_Int64,
-				FieldName: "price",
-				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
-					Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{20, 25, 10, 15, 50, 55, 30, 35}}},
-				}},
-			}},
-		},
-	}
-
-	op := &orderByOperator{
-		orderByFields:  []OrderByField{{FieldName: "price", Ascending: true}},
-		groupByFieldId: 1,
-		groupSize:      2,
-		limit:          1,
-		offset:         1,
-	}
-	outputs, err := op.run(context.Background(), s.span, result)
-	s.NoError(err)
-	sliced := outputs[0].(*milvuspb.SearchResults).GetResults()
-
-	s.Equal([]int64{1, 2, 5, 6}, sliced.GetIds().GetIntId().GetData())
-	s.Equal([]int64{20, 25, 50, 55}, sliced.GetFieldsData()[0].GetScalars().GetLongData().GetData())
-	s.Equal([]int64{2, 2}, sliced.GetTopks())
-}
-
-// paginateSortedRows: offset at/beyond the row count clamps to an empty page.
-func (s *SearchPipelineSuite) TestPaginateSortedRowsOffsetBeyondLength() {
-	indices := []int{0, 1, 2}
-	s.Empty(paginateSortedRows(indices, 5, 2))                 // offset > len -> empty
-	s.Empty(paginateSortedRows(indices, 3, 0))                 // offset == len -> empty
-	s.Equal([]int{1, 2}, paginateSortedRows(indices, 1, 10))   // limit beyond end -> offset..end
-	s.Equal([]int{0, 1, 2}, paginateSortedRows(indices, 0, 0)) // no limit -> all
-}
-
-// getOrderByGroupByFieldValue: nil input, plural-preferred, legacy fallback.
-func (s *SearchPipelineSuite) TestGetOrderByGroupByFieldValueNilAndSelection() {
-	s.Nil(getOrderByGroupByFieldValue(nil))
-
-	plural := &schemapb.SearchResultData{
-		GroupByFieldValues: []*schemapb.FieldData{{FieldName: "g"}},
-	}
-	s.Equal("g", getOrderByGroupByFieldValue(plural).GetFieldName())
-
-	legacy := &schemapb.SearchResultData{
-		GroupByFieldValue: &schemapb.FieldData{FieldName: "l"},
-	}
-	s.Equal("l", getOrderByGroupByFieldValue(legacy).GetFieldName())
-}
-
-// sortQueryResults returns early on empty indices (op.run guards with topk>0, so cover directly).
-func (s *SearchPipelineSuite) TestSortQueryResultsEmptyIndices() {
-	op := &orderByOperator{
-		orderByFields:  []OrderByField{{FieldName: "price", Ascending: true}},
-		groupByFieldId: -1,
-	}
-	out, err := op.sortQueryResults(&milvuspb.SearchResults{Results: &schemapb.SearchResultData{}}, []int{})
-	s.NoError(err)
-	s.Empty(out)
-}
-
-// sortGroupsByOrderByFields returns early on empty indices.
-func (s *SearchPipelineSuite) TestSortGroupsByOrderByFieldsEmptyIndices() {
-	op := &orderByOperator{
-		orderByFields:  []OrderByField{{FieldName: "price", Ascending: true}},
-		groupByFieldId: 0,
-		groupSize:      1,
-	}
-	out, err := op.sortGroupsByOrderByFields(&milvuspb.SearchResults{Results: &schemapb.SearchResultData{}}, []int{})
-	s.NoError(err)
-	s.Empty(out)
-}
-
-// reorderFieldData: vector payload length not divisible by per-vector width -> error (defensive guard).
-func (s *SearchPipelineSuite) TestReorderFieldDataDimNotDivisibleErrors() {
-	indices := []int{0}
-	cases := []struct {
-		name  string
-		field *schemapb.FieldData
-	}{
-		{"float_vector", &schemapb.FieldData{
-			Type: schemapb.DataType_FloatVector, FieldName: "fv",
-			Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
-				Dim:  2,
-				Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: []float32{1, 2, 3}}},
-			}},
-		}},
-		{"binary_vector", &schemapb.FieldData{
-			Type: schemapb.DataType_BinaryVector, FieldName: "bv",
-			Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
-				Dim:  16,
-				Data: &schemapb.VectorField_BinaryVector{BinaryVector: []byte{0x01, 0x02, 0x03}},
-			}},
-		}},
-		{"float16_vector", &schemapb.FieldData{
-			Type: schemapb.DataType_Float16Vector, FieldName: "f16",
-			Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
-				Dim:  2,
-				Data: &schemapb.VectorField_Float16Vector{Float16Vector: []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06}},
-			}},
-		}},
-		{"bfloat16_vector", &schemapb.FieldData{
-			Type: schemapb.DataType_BFloat16Vector, FieldName: "bf16",
-			Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
-				Dim:  2,
-				Data: &schemapb.VectorField_Bfloat16Vector{Bfloat16Vector: []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06}},
-			}},
-		}},
-		{"int8_vector", &schemapb.FieldData{
-			Type: schemapb.DataType_Int8Vector, FieldName: "i8",
-			Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
-				Dim:  4,
-				Data: &schemapb.VectorField_Int8Vector{Int8Vector: []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06}},
-			}},
-		}},
-	}
-	for _, c := range cases {
-		s.Error(reorderFieldData(c.field, indices), c.name)
-	}
-}
-
-// reorderFieldData: index out of range for the vector payload -> validateReorderIndex error (defensive guard).
-func (s *SearchPipelineSuite) TestReorderFieldDataIndexOutOfBoundsErrors() {
-	oob := []int{5} // every field below holds 2 vectors; index 5 is out of range
-	cases := []struct {
-		name  string
-		field *schemapb.FieldData
-	}{
-		{"float_vector", &schemapb.FieldData{
-			Type: schemapb.DataType_FloatVector, FieldName: "fv",
-			Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
-				Dim:  2,
-				Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: []float32{1, 2, 3, 4}}},
-			}},
-		}},
-		{"binary_vector", &schemapb.FieldData{
-			Type: schemapb.DataType_BinaryVector, FieldName: "bv",
-			Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
-				Dim:  16,
-				Data: &schemapb.VectorField_BinaryVector{BinaryVector: []byte{0x01, 0x02, 0x03, 0x04}},
-			}},
-		}},
-		{"float16_vector", &schemapb.FieldData{
-			Type: schemapb.DataType_Float16Vector, FieldName: "f16",
-			Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
-				Dim:  2,
-				Data: &schemapb.VectorField_Float16Vector{Float16Vector: []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}},
-			}},
-		}},
-		{"bfloat16_vector", &schemapb.FieldData{
-			Type: schemapb.DataType_BFloat16Vector, FieldName: "bf16",
-			Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
-				Dim:  2,
-				Data: &schemapb.VectorField_Bfloat16Vector{Bfloat16Vector: []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}},
-			}},
-		}},
-		{"sparse_vector", &schemapb.FieldData{
-			Type: schemapb.DataType_SparseFloatVector, FieldName: "sv",
-			Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
-				Dim: 100,
-				Data: &schemapb.VectorField_SparseFloatVector{SparseFloatVector: &schemapb.SparseFloatArray{
-					Contents: [][]byte{{0x01, 0x02}, {0x03, 0x04}},
-				}},
-			}},
-		}},
-		{"int8_vector", &schemapb.FieldData{
-			Type: schemapb.DataType_Int8Vector, FieldName: "i8",
-			Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
-				Dim:  4,
-				Data: &schemapb.VectorField_Int8Vector{Int8Vector: []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}},
-			}},
-		}},
-	}
-	for _, c := range cases {
-		s.Error(reorderFieldData(c.field, oob), c.name)
-	}
-}
-
-// reorderResults: out-of-range index for each result column -> internal error (defensive guard).
-func (s *SearchPipelineSuite) TestReorderResultsIndexOutOfBounds() {
-	op := &orderByOperator{}
-	oob := []int{5}
-	longIDs := func() *schemapb.IDs {
-		return &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}}}}
-	}
-
-	// int IDs
-	s.Error(op.reorderResults(&milvuspb.SearchResults{Results: &schemapb.SearchResultData{
-		Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1}}}},
-	}}, oob), "int_ids")
-
-	// string IDs
-	s.Error(op.reorderResults(&milvuspb.SearchResults{Results: &schemapb.SearchResultData{
-		Ids: &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: []string{"a"}}}},
-	}}, oob), "str_ids")
-
-	// distances (IDs long enough so the distances check is the one that trips)
-	s.Error(op.reorderResults(&milvuspb.SearchResults{Results: &schemapb.SearchResultData{
-		Ids: longIDs(), Distances: []float32{0.1},
-	}}, oob), "distances")
-
-	// recalls
-	s.Error(op.reorderResults(&milvuspb.SearchResults{Results: &schemapb.SearchResultData{
-		Ids: longIDs(), Recalls: []float32{0.1},
-	}}, oob), "recalls")
-
-	// element indices
-	s.Error(op.reorderResults(&milvuspb.SearchResults{Results: &schemapb.SearchResultData{
-		Ids: longIDs(), ElementIndices: &schemapb.LongArray{Data: []int64{10}},
-	}}, oob), "element_indices")
-}
-
-// op.run propagates a sort error: the order_by field has fewer values than rows, so
-// compareFieldDataAt hits an out-of-bounds index during the per-query sort.
-func (s *SearchPipelineSuite) TestOrderByRunReturnsSortError() {
-	result := &milvuspb.SearchResults{Results: &schemapb.SearchResultData{
-		Ids:    &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2, 3}}}},
-		Scores: []float32{0.9, 0.8, 0.7},
-		Topks:  []int64{3},
-		FieldsData: []*schemapb.FieldData{{
-			Type: schemapb.DataType_Int64, FieldName: "price",
-			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{10}}}, // 1 value for 3 rows
-			}},
-		}},
-	}}
-	op := &orderByOperator{
-		orderByFields:  []OrderByField{{FieldName: "price", Ascending: true}},
-		groupByFieldId: -1,
-	}
-	_, err := op.run(context.Background(), s.span, result)
-	s.Error(err)
-}
-
-// op.run propagates a reorder error: the sort succeeds but a malformed vector field fails reorderResults.
-func (s *SearchPipelineSuite) TestOrderByRunReturnsReorderError() {
-	result := &milvuspb.SearchResults{Results: &schemapb.SearchResultData{
-		Ids:    &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2}}}},
-		Scores: []float32{0.9, 0.8},
-		Topks:  []int64{2},
-		FieldsData: []*schemapb.FieldData{
-			{
-				Type: schemapb.DataType_Int64, FieldName: "price",
-				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
-					Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{20, 10}}},
-				}},
-			},
-			{
-				Type: schemapb.DataType_FloatVector, FieldName: "vec",
-				Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
-					Dim:  2,
-					Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: []float32{1, 2, 3}}}, // 3 not divisible by dim 2
-				}},
-			},
-		},
-	}}
-	op := &orderByOperator{
-		orderByFields:  []OrderByField{{FieldName: "price", Ascending: true}},
-		groupByFieldId: -1,
-	}
-	_, err := op.run(context.Background(), s.span, result)
-	s.Error(err)
-}
-
-// sortGroupsByOrderByFields propagates a sort error during group ordering (group value present).
-func (s *SearchPipelineSuite) TestSortGroupsByOrderByFieldsReturnsSortError() {
-	result := &milvuspb.SearchResults{Results: &schemapb.SearchResultData{
-		Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2, 3, 4}}}},
-		GroupByFieldValues: []*schemapb.FieldData{{
-			Type: schemapb.DataType_Int64,
-			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{100, 100, 200, 200}}},
-			}},
-		}},
-		FieldsData: []*schemapb.FieldData{{
-			Type: schemapb.DataType_Int64, FieldName: "price",
-			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{10}}}, // 1 value for 4 rows
-			}},
-		}},
-	}}
-	op := &orderByOperator{
-		orderByFields:  []OrderByField{{FieldName: "price", Ascending: true}},
-		groupByFieldId: 1,
-		groupSize:      2,
-	}
-	_, err := op.sortGroupsByOrderByFields(result, []int{0, 1, 2, 3})
-	s.Error(err)
-}
-
-// sortGroupsByOrderByFields with no group value falls back to row sort and propagates its error.
-func (s *SearchPipelineSuite) TestSortGroupsByOrderByFieldsNilGroupValueReturnsSortError() {
-	result := &milvuspb.SearchResults{Results: &schemapb.SearchResultData{
-		Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2, 3}}}},
-		FieldsData: []*schemapb.FieldData{{
-			Type: schemapb.DataType_Int64, FieldName: "price",
-			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{10}}},
-			}},
-		}},
-	}}
-	op := &orderByOperator{
-		orderByFields:  []OrderByField{{FieldName: "price", Ascending: true}},
-		groupByFieldId: 1,
-		groupSize:      2,
-	}
-	_, err := op.sortGroupsByOrderByFields(result, []int{0, 1, 2})
-	s.Error(err)
-}
-
-// Test orderByOperator with descending sort
-func (s *SearchPipelineSuite) TestOrderByOperatorDescending() {
-	result := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_IntId{
-					IntId: &schemapb.LongArray{Data: []int64{1, 2, 3, 4}},
-				},
-			},
-			Scores: []float32{0.9, 0.8, 0.7, 0.6},
-			Topks:  []int64{4},
-			FieldsData: []*schemapb.FieldData{
-				{
-					Type:      schemapb.DataType_Int64,
-					FieldName: "price",
-					Field: &schemapb.FieldData_Scalars{
-						Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_LongData{
-								LongData: &schemapb.LongArray{Data: []int64{30, 10, 40, 20}},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	op := &orderByOperator{
-		orderByFields: []OrderByField{
-			{FieldName: "price", Ascending: false},
-		},
-		groupByFieldId: -1,
-	}
-
-	outputs, err := op.run(context.Background(), s.span, result)
-	s.NoError(err)
-	sortedResult := outputs[0].(*milvuspb.SearchResults)
-
-	// After descending sort by price: 40, 30, 20, 10
-	expectedIds := []int64{3, 1, 4, 2}
-	s.Equal(expectedIds, sortedResult.Results.Ids.GetIntId().Data)
-}
-
-func (s *SearchPipelineSuite) TestOrderByOperatorNullableScalarNullOrdering() {
-	makeResult := func() *milvuspb.SearchResults {
-		return &milvuspb.SearchResults{
-			Results: &schemapb.SearchResultData{
-				Ids: &schemapb.IDs{
-					IdField: &schemapb.IDs_IntId{
-						IntId: &schemapb.LongArray{Data: []int64{1, 2, 3, 4}},
-					},
-				},
-				Scores: []float32{0.9, 0.8, 0.7, 0.6},
-				Topks:  []int64{4},
-				FieldsData: []*schemapb.FieldData{
-					{
-						Type:      schemapb.DataType_Int64,
-						FieldName: "price",
-						Field: &schemapb.FieldData_Scalars{
-							Scalars: &schemapb.ScalarField{
-								ValidData: []bool{true, false, true, false},
-								Data: &schemapb.ScalarField_LongData{
-									LongData: &schemapb.LongArray{Data: []int64{30, 10, 40, 20}},
-								},
-							},
-						},
-					},
-				},
-			},
-		}
-	}
-
-	tests := []struct {
-		name          string
-		orderBy       OrderByField
-		expectedIDs   []int64
-		expectedValid []bool
-	}{
-		{
-			name:          "asc_default_nulls_last",
-			orderBy:       OrderByField{FieldName: "price", Ascending: true, NullsFirst: false},
-			expectedIDs:   []int64{1, 3, 2, 4},
-			expectedValid: []bool{true, true, false, false},
-		},
-		{
-			name:          "desc_default_nulls_first",
-			orderBy:       OrderByField{FieldName: "price", Ascending: false, NullsFirst: true},
-			expectedIDs:   []int64{2, 4, 3, 1},
-			expectedValid: []bool{false, false, true, true},
-		},
-		{
-			name:          "asc_explicit_nulls_first",
-			orderBy:       OrderByField{FieldName: "price", Ascending: true, NullsFirst: true},
-			expectedIDs:   []int64{2, 4, 1, 3},
-			expectedValid: []bool{false, false, true, true},
-		},
-		{
-			name:          "desc_explicit_nulls_last",
-			orderBy:       OrderByField{FieldName: "price", Ascending: false, NullsFirst: false},
-			expectedIDs:   []int64{3, 1, 2, 4},
-			expectedValid: []bool{true, true, false, false},
-		},
-	}
-
-	for _, tt := range tests {
-		s.Run(tt.name, func() {
-			op := &orderByOperator{
-				orderByFields:  []OrderByField{tt.orderBy},
-				groupByFieldId: -1,
-			}
-
-			outputs, err := op.run(context.Background(), s.span, makeResult())
-			s.NoError(err)
-			sortedResult := outputs[0].(*milvuspb.SearchResults)
-
-			s.Equal(tt.expectedIDs, sortedResult.Results.Ids.GetIntId().Data)
-			s.Equal(tt.expectedValid, typeutil.GetFieldDataValidData(sortedResult.Results.FieldsData[0]))
-		})
-	}
-}
-
-// Test orderByOperator validates missing fields
-func (s *SearchPipelineSuite) TestOrderByOperatorMissingField() {
-	result := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_IntId{
-					IntId: &schemapb.LongArray{Data: []int64{1, 2}},
-				},
-			},
-			Scores:     []float32{0.9, 0.8},
-			FieldsData: []*schemapb.FieldData{},
-		},
-	}
-
-	op := &orderByOperator{
-		orderByFields: []OrderByField{
-			{FieldName: "nonexistent", Ascending: true},
-		},
-		groupByFieldId: -1,
-	}
-
-	_, err := op.run(context.Background(), s.span, result)
-	s.Error(err)
-	s.Contains(err.Error(), "not found")
-}
-
-// Test orderByOperator with empty results
-func (s *SearchPipelineSuite) TestOrderByOperatorEmptyResults() {
-	result := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			Ids:        nil,
-			Scores:     []float32{},
-			FieldsData: []*schemapb.FieldData{},
-		},
-	}
-
-	op := &orderByOperator{
-		orderByFields: []OrderByField{
-			{FieldName: "price", Ascending: true},
-		},
-		groupByFieldId: -1,
-	}
-
-	outputs, err := op.run(context.Background(), s.span, result)
-	s.NoError(err)
-	s.NotNil(outputs)
-}
-
-// Test orderByOperator with no order_by fields (passthrough)
-func (s *SearchPipelineSuite) TestOrderByOperatorNoOrderBy() {
-	result := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_IntId{
-					IntId: &schemapb.LongArray{Data: []int64{1, 2, 3}},
-				},
-			},
-			Scores: []float32{0.9, 0.8, 0.7},
-		},
-	}
-
-	op := &orderByOperator{
-		orderByFields:  []OrderByField{},
-		groupByFieldId: -1,
-	}
-
-	outputs, err := op.run(context.Background(), s.span, result)
-	s.NoError(err)
-	sortedResult := outputs[0].(*milvuspb.SearchResults)
-
-	// Should be unchanged
-	s.Equal([]int64{1, 2, 3}, sortedResult.Results.Ids.GetIntId().Data)
-}
-
-// Test orderByOperator with group_by - critical test for sortGroupsByOrderByFields
-func (s *SearchPipelineSuite) TestOrderByOperatorWithGroupBy() {
-	// Create result with GroupByFieldValue where groups have varying sizes
-	// Group 1: ids [1,2] with group value "A", prices [30, 25]
-	// Group 2: ids [3] with group value "B", price [10]
-	// Group 3: ids [4,5,6] with group value "C", prices [20, 15, 18]
-	// After order_by price:asc (by first row in each group), groups should be ordered: B(10), C(20), A(30)
-	// Final order: [3, 4, 5, 6, 1, 2]
-	result := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_IntId{
-					IntId: &schemapb.LongArray{Data: []int64{1, 2, 3, 4, 5, 6}},
-				},
-			},
-			Scores: []float32{0.9, 0.85, 0.8, 0.75, 0.7, 0.65},
-			Topks:  []int64{6},
-			FieldsData: []*schemapb.FieldData{
-				{
-					Type:      schemapb.DataType_Int64,
-					FieldName: "price",
-					Field: &schemapb.FieldData_Scalars{
-						Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_LongData{
-								LongData: &schemapb.LongArray{Data: []int64{30, 25, 10, 20, 15, 18}},
-							},
-						},
-					},
-				},
-			},
-			// Group-by column via the plural channel — orderBy reads plural only
-			// after the Step 3.3c.3 redo; task-output boundary handles legacy
-			// wire downgrade.
-			// "A", "A", "B", "C", "C", "C"
-			GroupByFieldValues: []*schemapb.FieldData{{
-				Type: schemapb.DataType_VarChar,
-				Field: &schemapb.FieldData_Scalars{
-					Scalars: &schemapb.ScalarField{
-						Data: &schemapb.ScalarField_StringData{
-							StringData: &schemapb.StringArray{Data: []string{"A", "A", "B", "C", "C", "C"}},
-						},
-					},
-				},
-			}},
-		},
-	}
-
-	op := &orderByOperator{
-		orderByFields: []OrderByField{
-			{FieldName: "price", Ascending: true},
-		},
-		groupByFieldId: 100, // Any value >= 0 indicates group_by mode
-		groupSize:      3,
-	}
-
-	outputs, err := op.run(context.Background(), s.span, result)
-	s.NoError(err)
-	sortedResult := outputs[0].(*milvuspb.SearchResults)
-
-	// After sorting by first row's price in each group:
-	// Group B (price=10) -> Group C (price=20) -> Group A (price=30)
-	// Final order: [3, 4, 5, 6, 1, 2]
-	expectedIds := []int64{3, 4, 5, 6, 1, 2}
-	s.Equal(expectedIds, sortedResult.Results.Ids.GetIntId().Data)
-
-	// Verify group by values are also reordered correctly (plural channel).
-	expectedGroupValues := []string{"B", "C", "C", "C", "A", "A"}
-	s.Require().Len(sortedResult.Results.GetGroupByFieldValues(), 1)
-	actualGroupValues := sortedResult.Results.GetGroupByFieldValues()[0].GetScalars().GetStringData().Data
-	s.Equal(expectedGroupValues, actualGroupValues)
-}
-
-// Test orderByOperator with multiple sort fields (tie-breaking)
-func (s *SearchPipelineSuite) TestOrderByOperatorMultiField() {
-	// Test tie-breaking: sort by category:asc, then by price:desc
-	// Same category should be ordered by price descending
-	result := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_IntId{
-					IntId: &schemapb.LongArray{Data: []int64{1, 2, 3, 4, 5}},
-				},
-			},
-			Scores: []float32{0.9, 0.8, 0.7, 0.6, 0.5},
-			Topks:  []int64{5},
-			FieldsData: []*schemapb.FieldData{
-				{
-					Type:      schemapb.DataType_VarChar,
-					FieldName: "category",
-					Field: &schemapb.FieldData_Scalars{
-						Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_StringData{
-								StringData: &schemapb.StringArray{Data: []string{"B", "A", "B", "A", "A"}},
-							},
-						},
-					},
-				},
-				{
-					Type:      schemapb.DataType_Int64,
-					FieldName: "price",
-					Field: &schemapb.FieldData_Scalars{
-						Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_LongData{
-								LongData: &schemapb.LongArray{Data: []int64{100, 200, 150, 50, 300}},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	op := &orderByOperator{
-		orderByFields: []OrderByField{
-			{FieldName: "category", Ascending: true}, // First sort by category asc
-			{FieldName: "price", Ascending: false},   // Then by price desc
-		},
-		groupByFieldId: -1,
-	}
-
-	outputs, err := op.run(context.Background(), s.span, result)
-	s.NoError(err)
-	sortedResult := outputs[0].(*milvuspb.SearchResults)
-
-	// Category A: ids 2(200), 4(50), 5(300) -> sorted by price desc: 5(300), 2(200), 4(50)
-	// Category B: ids 1(100), 3(150) -> sorted by price desc: 3(150), 1(100)
-	// Final order: A first (5, 2, 4), then B (3, 1)
-	expectedIds := []int64{5, 2, 4, 3, 1}
-	s.Equal(expectedIds, sortedResult.Results.Ids.GetIntId().Data)
-
-	// Verify categories are in order
-	expectedCategories := []string{"A", "A", "A", "B", "B"}
-	actualCategories := sortedResult.Results.FieldsData[0].GetScalars().GetStringData().Data
-	s.Equal(expectedCategories, actualCategories)
-
-	// Verify prices within each category are descending
-	expectedPrices := []int64{300, 200, 50, 150, 100}
-	actualPrices := sortedResult.Results.FieldsData[1].GetScalars().GetLongData().Data
-	s.Equal(expectedPrices, actualPrices)
-}
-
-// Test orderByOperator with string IDs
-func (s *SearchPipelineSuite) TestOrderByOperatorStringIds() {
-	result := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_StrId{
-					StrId: &schemapb.StringArray{Data: []string{"id_a", "id_b", "id_c", "id_d"}},
-				},
-			},
-			Scores: []float32{0.9, 0.8, 0.7, 0.6},
-			Topks:  []int64{4},
-			FieldsData: []*schemapb.FieldData{
-				{
-					Type:      schemapb.DataType_Int64,
-					FieldName: "priority",
-					Field: &schemapb.FieldData_Scalars{
-						Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_LongData{
-								LongData: &schemapb.LongArray{Data: []int64{3, 1, 4, 2}},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	op := &orderByOperator{
-		orderByFields: []OrderByField{
-			{FieldName: "priority", Ascending: true},
-		},
-		groupByFieldId: -1,
-	}
-
-	outputs, err := op.run(context.Background(), s.span, result)
-	s.NoError(err)
-	sortedResult := outputs[0].(*milvuspb.SearchResults)
-
-	// After sorting by priority asc: 1, 2, 3, 4
-	// Original: id_a(3), id_b(1), id_c(4), id_d(2)
-	// Sorted: id_b(1), id_d(2), id_a(3), id_c(4)
-	expectedIds := []string{"id_b", "id_d", "id_a", "id_c"}
-	s.Equal(expectedIds, sortedResult.Results.Ids.GetStrId().Data)
-
-	// Verify scores are also reordered
-	expectedScores := []float32{0.8, 0.6, 0.9, 0.7}
-	s.Equal(expectedScores, sortedResult.Results.Scores)
-}
-
-// Test JSON field comparison (byte-level ordering)
-func (s *SearchPipelineSuite) TestCompareFieldDataAtJSON() {
-	jsonField := &schemapb.FieldData{
-		Type:      schemapb.DataType_JSON,
-		FieldName: "metadata",
-		Field: &schemapb.FieldData_Scalars{
-			Scalars: &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_JsonData{
-					JsonData: &schemapb.JSONArray{Data: [][]byte{
-						[]byte(`{"a": 2}`),
-						[]byte(`{"a": 10}`),
-						[]byte(`{"b": 1}`),
-					}},
-				},
-			},
-		},
-	}
-
-	// JSON comparison is byte-level, so "2" > "1" (comparing '2' vs '1' in "10")
-	// This tests the documented behavior that JSON sorting is lexicographic
-	cmp, err := compareFieldDataAt(jsonField, 0, 1, true)
-	s.NoError(err)
-	s.Greater(cmp, 0) // {"a": 2} > {"a": 10} in byte comparison because '2' > '1'
-
-	// Different keys
-	cmp, err = compareFieldDataAt(jsonField, 0, 2, true)
-	s.NoError(err)
-	s.Less(cmp, 0) // {"a": ...} < {"b": ...} because 'a' < 'b'
-}
-
-// Test vector field reordering (FloatVector)
-func (s *SearchPipelineSuite) TestReorderFieldDataFloatVector() {
-	dim := 4
-	// 3 vectors, each with dim=4
-	vectorField := &schemapb.FieldData{
-		Type:      schemapb.DataType_FloatVector,
-		FieldName: "embedding",
-		Field: &schemapb.FieldData_Vectors{
-			Vectors: &schemapb.VectorField{
-				Dim: int64(dim),
-				Data: &schemapb.VectorField_FloatVector{
-					FloatVector: &schemapb.FloatArray{
-						Data: []float32{
-							1.0, 1.1, 1.2, 1.3, // vector 0
-							2.0, 2.1, 2.2, 2.3, // vector 1
-							3.0, 3.1, 3.2, 3.3, // vector 2
-						},
-					},
-				},
-			},
-		},
-	}
-
-	// Reorder: [2, 0, 1]
-	indices := []int{2, 0, 1}
-	err := reorderFieldData(vectorField, indices)
-	s.NoError(err)
-
-	expectedData := []float32{
-		3.0, 3.1, 3.2, 3.3, // was vector 2
-		1.0, 1.1, 1.2, 1.3, // was vector 0
-		2.0, 2.1, 2.2, 2.3, // was vector 1
-	}
-	actualData := vectorField.GetVectors().GetFloatVector().GetData()
-	s.Equal(expectedData, actualData)
-}
-
-// Test Double comparison in compareFieldDataAt
-func (s *SearchPipelineSuite) TestCompareFieldDataAtDouble() {
-	mustCompare := func(field *schemapb.FieldData, i, j int) int {
-		cmp, err := compareFieldDataAt(field, i, j, true)
-		s.NoError(err)
-		return cmp
-	}
-
-	doubleField := &schemapb.FieldData{
-		Type:      schemapb.DataType_Double,
-		FieldName: "score",
-		Field: &schemapb.FieldData_Scalars{
-			Scalars: &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_DoubleData{
-					DoubleData: &schemapb.DoubleArray{Data: []float64{1.5, 2.5, 1.5}},
-				},
-			},
-		},
-	}
-	s.Equal(-1, mustCompare(doubleField, 0, 1)) // 1.5 < 2.5
-	s.Equal(1, mustCompare(doubleField, 1, 0))  // 2.5 > 1.5
-	s.Equal(0, mustCompare(doubleField, 0, 2))  // 1.5 == 1.5
-}
-
-// Test Int32 comparison in compareFieldDataAt
-func (s *SearchPipelineSuite) TestCompareFieldDataAtInt32() {
-	mustCompare := func(field *schemapb.FieldData, i, j int) int {
-		cmp, err := compareFieldDataAt(field, i, j, true)
-		s.NoError(err)
-		return cmp
-	}
-
-	int32Field := &schemapb.FieldData{
-		Type:      schemapb.DataType_Int32,
-		FieldName: "count",
-		Field: &schemapb.FieldData_Scalars{
-			Scalars: &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_IntData{
-					IntData: &schemapb.IntArray{Data: []int32{10, 20, 10}},
-				},
-			},
-		},
-	}
-	s.Equal(-1, mustCompare(int32Field, 0, 1)) // 10 < 20
-	s.Equal(1, mustCompare(int32Field, 1, 0))  // 20 > 10
-	s.Equal(0, mustCompare(int32Field, 0, 2))  // 10 == 10
-}
-
-// Test extractJSONValue function
-func (s *SearchPipelineSuite) TestExtractJSONValue() {
-	jsonData := []byte(`{"price": 99.99, "name": "product", "active": true, "count": 42}`)
-
-	// Extract number
-	result := extractJSONValue(jsonData, "/price")
-	s.True(result.Exists())
-	s.Equal(99.99, result.Float())
-
-	// Extract string
-	result = extractJSONValue(jsonData, "/name")
-	s.True(result.Exists())
-	s.Equal("product", result.String())
-
-	// Extract boolean
-	result = extractJSONValue(jsonData, "/active")
-	s.True(result.Exists())
-	s.True(result.Bool())
-
-	// Extract integer
-	result = extractJSONValue(jsonData, "/count")
-	s.True(result.Exists())
-	s.Equal(int64(42), result.Int())
-
-	// Non-existent path
-	result = extractJSONValue(jsonData, "/nonexistent")
-	s.False(result.Exists())
-
-	// Empty path returns empty result
-	result = extractJSONValue(jsonData, "")
-	s.False(result.Exists())
-
-	// Nested path
-	nestedJSON := []byte(`{"user": {"profile": {"age": 30}}}`)
-	result = extractJSONValue(nestedJSON, "/user/profile/age")
-	s.True(result.Exists())
-	s.Equal(int64(30), result.Int())
-
-	// Key with literal slash (escaped as ~1 in JSON Pointer)
-	jsonWithSlash := []byte(`{"key/with/slash": 100}`)
-	result = extractJSONValue(jsonWithSlash, "/key~1with~1slash")
-	s.True(result.Exists())
-	s.Equal(int64(100), result.Int())
-
-	// Key with literal tilde (escaped as ~0 in JSON Pointer)
-	jsonWithTilde := []byte(`{"key~tilde": 200}`)
-	result = extractJSONValue(jsonWithTilde, "/key~0tilde")
-	s.True(result.Exists())
-	s.Equal(int64(200), result.Int())
-
-	// Key with dot (should be escaped for gjson)
-	jsonWithDot := []byte(`{"key.with.dot": 300}`)
-	result = extractJSONValue(jsonWithDot, "/key.with.dot")
-	s.True(result.Exists())
-	s.Equal(int64(300), result.Int())
-}
-
-// Test compareJSONValues function
-func (s *SearchPipelineSuite) TestCompareJSONValues() {
-	// Number comparison
-	a := extractJSONValue([]byte(`{"v": 10}`), "/v")
-	b := extractJSONValue([]byte(`{"v": 20}`), "/v")
-	s.Equal(-1, compareJSONValues(a, b, true)) // 10 < 20
-	s.Equal(1, compareJSONValues(b, a, true))  // 20 > 10
-	s.Equal(0, compareJSONValues(a, a, true))  // 10 == 10
-
-	// String comparison
-	a = extractJSONValue([]byte(`{"v": "apple"}`), "/v")
-	b = extractJSONValue([]byte(`{"v": "banana"}`), "/v")
-	s.Equal(-1, compareJSONValues(a, b, true)) // "apple" < "banana"
-	s.Equal(1, compareJSONValues(b, a, true))  // "banana" > "apple"
-
-	// Boolean comparison (false < true)
-	a = extractJSONValue([]byte(`{"v": false}`), "/v")
-	b = extractJSONValue([]byte(`{"v": true}`), "/v")
-	s.Equal(-1, compareJSONValues(a, b, true)) // false < true
-	s.Equal(1, compareJSONValues(b, a, true))  // true > false
-
-	// Non-existent values
-	a = extractJSONValue([]byte(`{}`), "/v")
-	b = extractJSONValue([]byte(`{"v": 10}`), "/v")
-	s.Equal(-1, compareJSONValues(a, b, true))  // NULLS FIRST: null < 10
-	s.Equal(1, compareJSONValues(b, a, true))   // NULLS FIRST: 10 > null
-	s.Equal(1, compareJSONValues(a, b, false))  // NULLS LAST: null > 10
-	s.Equal(-1, compareJSONValues(b, a, false)) // NULLS LAST: 10 < null
-
-	// Both non-existent
-	a = extractJSONValue([]byte(`{}`), "/v")
-	b = extractJSONValue([]byte(`{}`), "/v")
-	s.Equal(0, compareJSONValues(a, b, true)) // null == null
-
-	// Explicit JSON null value (type gjson.Null)
-	a = extractJSONValue([]byte(`{"v": null}`), "/v")
-	b = extractJSONValue([]byte(`{"v": 10}`), "/v")
-	s.Equal(-1, compareJSONValues(a, b, true))  // NULLS FIRST: null < 10
-	s.Equal(1, compareJSONValues(b, a, true))   // NULLS FIRST: 10 > null
-	s.Equal(1, compareJSONValues(a, b, false))  // NULLS LAST: null > 10
-	s.Equal(-1, compareJSONValues(b, a, false)) // NULLS LAST: 10 < null
-
-	// Both explicit null
-	a = extractJSONValue([]byte(`{"v": null}`), "/v")
-	b = extractJSONValue([]byte(`{"v": null}`), "/v")
-	s.Equal(0, compareJSONValues(a, b, true)) // null == null
-
-	// Explicit null vs non-existent (both treated as null)
-	a = extractJSONValue([]byte(`{"v": null}`), "/v")
-	b = extractJSONValue([]byte(`{}`), "/v")
-	s.Equal(0, compareJSONValues(a, b, true)) // null == null
-}
-
-// Test orderByOperator with JSON subfield path
-func (s *SearchPipelineSuite) TestOrderByOperatorWithJSONPath() {
-	// Create result with JSON field containing nested data
-	result := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_IntId{
-					IntId: &schemapb.LongArray{Data: []int64{1, 2, 3, 4}},
-				},
-			},
-			Scores: []float32{0.9, 0.8, 0.7, 0.6},
-			Topks:  []int64{4},
-			FieldsData: []*schemapb.FieldData{
-				{
-					Type:      schemapb.DataType_JSON,
-					FieldName: "metadata",
-					Field: &schemapb.FieldData_Scalars{
-						Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_JsonData{
-								JsonData: &schemapb.JSONArray{Data: [][]byte{
-									[]byte(`{"price": 30, "category": "A"}`),
-									[]byte(`{"price": 10, "category": "B"}`),
-									[]byte(`{"price": 40, "category": "A"}`),
-									[]byte(`{"price": 20, "category": "B"}`),
-								}},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	// Sort by metadata["price"] ascending
-	op := &orderByOperator{
-		orderByFields: []OrderByField{
-			{FieldName: "metadata", FieldID: 100, JSONPath: "/price", Ascending: true, NullsFirst: false},
-		},
-		groupByFieldId: -1,
-	}
-
-	outputs, err := op.run(context.Background(), s.span, result)
-	s.NoError(err)
-	sortedResult := outputs[0].(*milvuspb.SearchResults)
-
-	// After ascending sort by price: 10, 20, 30, 40
-	// Original order: 30(id=1), 10(id=2), 40(id=3), 20(id=4)
-	// Sorted order: 10(id=2), 20(id=4), 30(id=1), 40(id=3)
-	expectedIds := []int64{2, 4, 1, 3}
-	s.Equal(expectedIds, sortedResult.Results.Ids.GetIntId().Data)
-}
-
-// Test orderByOperator with JSON path - descending order
-func (s *SearchPipelineSuite) TestOrderByOperatorWithJSONPathDescending() {
-	result := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_IntId{
-					IntId: &schemapb.LongArray{Data: []int64{1, 2, 3}},
-				},
-			},
-			Scores: []float32{0.9, 0.8, 0.7},
-			Topks:  []int64{3},
-			FieldsData: []*schemapb.FieldData{
-				{
-					Type:      schemapb.DataType_JSON,
-					FieldName: "data",
-					Field: &schemapb.FieldData_Scalars{
-						Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_JsonData{
-								JsonData: &schemapb.JSONArray{Data: [][]byte{
-									[]byte(`{"score": 100}`),
-									[]byte(`{"score": 300}`),
-									[]byte(`{"score": 200}`),
-								}},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	op := &orderByOperator{
-		orderByFields: []OrderByField{
-			{FieldName: "data", FieldID: 100, JSONPath: "/score", Ascending: false, NullsFirst: true},
-		},
-		groupByFieldId: -1,
-	}
-
-	outputs, err := op.run(context.Background(), s.span, result)
-	s.NoError(err)
-	sortedResult := outputs[0].(*milvuspb.SearchResults)
-
-	// After descending sort: 300, 200, 100
-	// Original: 100(id=1), 300(id=2), 200(id=3)
-	// Sorted: 300(id=2), 200(id=3), 100(id=1)
-	expectedIds := []int64{2, 3, 1}
-	s.Equal(expectedIds, sortedResult.Results.Ids.GetIntId().Data)
-}
-
-func (s *SearchPipelineSuite) TestOrderByOperatorWithMissingJSONPath() {
-	makeResult := func() *milvuspb.SearchResults {
-		return &milvuspb.SearchResults{
-			Results: &schemapb.SearchResultData{
-				Ids: &schemapb.IDs{
-					IdField: &schemapb.IDs_IntId{
-						IntId: &schemapb.LongArray{Data: []int64{1, 2, 3, 4, 5}},
-					},
-				},
-				Scores: []float32{0.9, 0.8, 0.7, 0.6, 0.5},
-				Topks:  []int64{5},
-				FieldsData: []*schemapb.FieldData{
-					{
-						Type:      schemapb.DataType_JSON,
-						FieldName: "metadata",
-						Field: &schemapb.FieldData_Scalars{
-							Scalars: &schemapb.ScalarField{
-								Data: &schemapb.ScalarField_JsonData{
-									JsonData: &schemapb.JSONArray{Data: [][]byte{
-										[]byte(`{"price": 30}`),
-										[]byte(`{}`),
-										[]byte(`{"price": 10}`),
-										[]byte(`{"other": 99}`),
-										[]byte(`{"price": null}`),
-									}},
-								},
-							},
-						},
-					},
-				},
-			},
-		}
-	}
-
-	tests := []struct {
-		name        string
-		orderBy     OrderByField
-		expectedIDs []int64
-	}{
-		{
-			name:        "asc_default_nulls_last",
-			orderBy:     OrderByField{FieldName: "metadata", FieldID: 100, JSONPath: "/price", Ascending: true, NullsFirst: false},
-			expectedIDs: []int64{3, 1, 2, 4, 5},
-		},
-		{
-			name:        "desc_default_nulls_first",
-			orderBy:     OrderByField{FieldName: "metadata", FieldID: 100, JSONPath: "/price", Ascending: false, NullsFirst: true},
-			expectedIDs: []int64{2, 4, 5, 1, 3},
-		},
-		{
-			name:        "desc_explicit_nulls_last",
-			orderBy:     OrderByField{FieldName: "metadata", FieldID: 100, JSONPath: "/price", Ascending: false, NullsFirst: false},
-			expectedIDs: []int64{1, 3, 2, 4, 5},
-		},
-	}
-
-	for _, tt := range tests {
-		s.Run(tt.name, func() {
-			op := &orderByOperator{
-				orderByFields:  []OrderByField{tt.orderBy},
-				groupByFieldId: -1,
-			}
-
-			outputs, err := op.run(context.Background(), s.span, makeResult())
-			s.NoError(err)
-			sortedResult := outputs[0].(*milvuspb.SearchResults)
-
-			s.Equal(tt.expectedIDs, sortedResult.Results.Ids.GetIntId().Data)
-		})
-	}
-}
-
-func (s *SearchPipelineSuite) TestOrderByOperatorJSONNullsUseSecondaryKey() {
-	const groupFieldID = 102
-	rows := []struct {
-		id       int64
-		metadata string
-	}{
-		{3, `{}`},
-		{5, `{"price": 7}`},
-		{2, ""}, // SQL NULL
-		{4, `{"price": 0}`},
-		{1, `{"price": null}`},
-	}
-	orderings := []struct {
-		name       string
-		ascending  bool
-		nullsFirst bool
-		want       []int64
-	}{
-		{"asc_nulls_first", true, true, []int64{1, 2, 3, 4, 5}},
-		{"asc_nulls_last", true, false, []int64{4, 5, 1, 2, 3}},
-		{"desc_nulls_first", false, true, []int64{1, 2, 3, 5, 4}},
-		{"desc_nulls_last", false, false, []int64{5, 4, 1, 2, 3}},
-	}
-
-	for _, mode := range []struct {
-		name         string
-		rowsPerGroup int64
-	}{
-		{"regular", 1},
-		{"grouped", 2},
-	} {
-		s.Run(mode.name, func() {
-			var ids, groupKeys []int64
-			var scores []float32
-			var metadata [][]byte
-			var valid []bool
-			for _, row := range rows {
-				for member := range mode.rowsPerGroup {
-					// Group members have IDs that would be separated by a row sort.
-					ids = append(ids, row.id+100*member)
-					groupKeys = append(groupKeys, row.id)
-					scores = append(scores, -float32(len(ids)))
-					metadata = append(metadata, []byte(row.metadata))
-					valid = append(valid, row.metadata != "")
-				}
-			}
-			jsonField := &schemapb.FieldData{
-				Type:      schemapb.DataType_JSON,
-				FieldName: "metadata",
-				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
-					Data: &schemapb.ScalarField_JsonData{JsonData: &schemapb.JSONArray{Data: metadata}},
-				}},
-			}
-			typeutil.SetFieldDataValidData(jsonField, valid)
-			result := &milvuspb.SearchResults{Results: &schemapb.SearchResultData{
-				Ids:    testSearchResultIDs(ids...),
-				Scores: scores,
-				Topks:  []int64{int64(len(ids))},
-				FieldsData: []*schemapb.FieldData{
-					jsonField,
-					getFieldData("id", 101, schemapb.DataType_Int64, ids, 0),
-				},
-			}}
-			groupByFieldID := int64(-1)
-			if mode.rowsPerGroup > 1 {
-				groupByFieldID = groupFieldID
-				result.Results.GroupByFieldValues = []*schemapb.FieldData{
-					getFieldData("group_key", groupByFieldID, schemapb.DataType_Int64, groupKeys, 0),
-				}
-			}
-
-			for _, ordering := range orderings {
-				s.Run(ordering.name, func() {
-					op := &orderByOperator{
-						orderByFields: []OrderByField{
-							{FieldName: "metadata", JSONPath: "/price", Ascending: ordering.ascending, NullsFirst: ordering.nullsFirst},
-							{FieldName: "id", Ascending: true},
-						},
-						groupByFieldId: groupByFieldID,
-						groupSize:      mode.rowsPerGroup,
-					}
-					var want []int64
-					for _, id := range ordering.want {
-						for member := range mode.rowsPerGroup {
-							want = append(want, id+100*member)
-						}
-					}
-
-					outputs, err := op.run(context.Background(), s.span, proto.CloneOf(result))
-					s.Require().NoError(err)
-					s.Equal(want, outputs[0].(*milvuspb.SearchResults).GetResults().GetIds().GetIntId().GetData())
-				})
-			}
-		})
-	}
-}
-
-func (s *SearchPipelineSuite) TestOrderByOperatorDynamicJSONNullOrdering() {
-	result := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_IntId{
-					IntId: &schemapb.LongArray{Data: []int64{1, 2, 3, 4}},
-				},
-			},
-			Scores: []float32{0.9, 0.8, 0.7, 0.6},
-			Topks:  []int64{4},
-			FieldsData: []*schemapb.FieldData{
-				{
-					Type:      schemapb.DataType_JSON,
-					FieldName: "$meta",
-					Field: &schemapb.FieldData_Scalars{
-						Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_JsonData{
-								JsonData: &schemapb.JSONArray{Data: [][]byte{
-									[]byte(`{"dyn_price": 30}`),
-									[]byte(`{}`),
-									[]byte(`{"dyn_price": 10}`),
-									[]byte(`{"dyn_price": null}`),
-								}},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	op := &orderByOperator{
-		orderByFields: []OrderByField{
-			{FieldName: "$meta", FieldID: 100, JSONPath: "/dyn_price", Ascending: false, NullsFirst: true, IsDynamicField: true},
-		},
-		groupByFieldId: -1,
-	}
-
-	outputs, err := op.run(context.Background(), s.span, result)
-	s.NoError(err)
-	sortedResult := outputs[0].(*milvuspb.SearchResults)
-
-	s.Equal([]int64{2, 4, 1, 3}, sortedResult.Results.Ids.GetIntId().Data)
+	orderByOp := op.order
+	s.Equal(int64(101), orderByOp.GroupByFieldID)
+	s.Equal(int64(2), orderByOp.GroupSize)
 }
 
 func (s *SearchPipelineSuite) TestParseOrderByFieldsWithJSONPath() {
@@ -6532,34 +2392,6 @@ func (s *SearchPipelineSuite) TestSplitOrderByFieldOptions() {
 	s.Contains(err.Error(), "too many order_by field options")
 }
 
-// Test jsonPointerToGjsonPath conversion
-func (s *SearchPipelineSuite) TestJSONPointerToGjsonPath() {
-	// Simple path
-	s.Equal("price", jsonPointerToGjsonPath("/price"))
-
-	// Nested path
-	s.Equal("user.profile.age", jsonPointerToGjsonPath("/user/profile/age"))
-
-	// Key with literal slash (escaped as ~1)
-	s.Equal("key/with/slash", jsonPointerToGjsonPath("/key~1with~1slash"))
-
-	// Key with literal tilde (escaped as ~0)
-	s.Equal("key~tilde", jsonPointerToGjsonPath("/key~0tilde"))
-
-	// Key with dot (escaped for gjson)
-	s.Equal(`key\.with\.dot`, jsonPointerToGjsonPath("/key.with.dot"))
-
-	// Combined: nested path with special characters
-	s.Equal(`user.profile\.v2.score`, jsonPointerToGjsonPath("/user/profile.v2/score"))
-
-	// Empty path
-	s.Equal("", jsonPointerToGjsonPath(""))
-	s.Equal("", jsonPointerToGjsonPath("/"))
-
-	// Path without leading slash
-	s.Equal("price", jsonPointerToGjsonPath("price"))
-}
-
 // Test parseOrderByFields error cases for better coverage
 func (s *SearchPipelineSuite) TestParseOrderByFieldsErrors() {
 	schema := &schemapb.CollectionSchema{
@@ -6607,1547 +2439,6 @@ func (s *SearchPipelineSuite) TestParseOrderByFieldsErrors() {
 	s.Error(err)
 	s.Contains(err.Error(), "unsortable type")
 	s.Contains(err.Error(), "JSON")
-}
-
-// Test compareFieldDataAt for different data types
-func (s *SearchPipelineSuite) TestCompareFieldDataAtAllTypes() {
-	mustCompare := func(field *schemapb.FieldData, i, j int) int {
-		cmp, err := compareFieldDataAt(field, i, j, true)
-		s.NoError(err)
-		return cmp
-	}
-
-	// Test Int8/Int16/Int32 comparison
-	intField := &schemapb.FieldData{
-		Type:      schemapb.DataType_Int32,
-		FieldName: "int_field",
-		Field: &schemapb.FieldData_Scalars{
-			Scalars: &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_IntData{
-					IntData: &schemapb.IntArray{Data: []int32{30, 10, 20}},
-				},
-			},
-		},
-	}
-	s.Equal(-1, mustCompare(intField, 1, 2)) // 10 < 20
-	s.Equal(1, mustCompare(intField, 0, 1))  // 30 > 10
-	s.Equal(0, mustCompare(intField, 0, 0))  // 30 == 30
-
-	// Test Float comparison
-	floatField := &schemapb.FieldData{
-		Type:      schemapb.DataType_Float,
-		FieldName: "float_field",
-		Field: &schemapb.FieldData_Scalars{
-			Scalars: &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_FloatData{
-					FloatData: &schemapb.FloatArray{Data: []float32{3.5, 1.5, 2.5}},
-				},
-			},
-		},
-	}
-	s.Equal(-1, mustCompare(floatField, 1, 2)) // 1.5 < 2.5
-	s.Equal(1, mustCompare(floatField, 0, 1))  // 3.5 > 1.5
-	s.Equal(0, mustCompare(floatField, 0, 0))  // 3.5 == 3.5
-
-	// Test Double comparison
-	doubleField := &schemapb.FieldData{
-		Type:      schemapb.DataType_Double,
-		FieldName: "double_field",
-		Field: &schemapb.FieldData_Scalars{
-			Scalars: &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_DoubleData{
-					DoubleData: &schemapb.DoubleArray{Data: []float64{3.5, 1.5, 2.5}},
-				},
-			},
-		},
-	}
-	s.Equal(-1, mustCompare(doubleField, 1, 2)) // 1.5 < 2.5
-	s.Equal(1, mustCompare(doubleField, 0, 1))  // 3.5 > 1.5
-	s.Equal(0, mustCompare(doubleField, 0, 0))  // 3.5 == 3.5
-
-	// Test Bool comparison
-	boolField := &schemapb.FieldData{
-		Type:      schemapb.DataType_Bool,
-		FieldName: "bool_field",
-		Field: &schemapb.FieldData_Scalars{
-			Scalars: &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_BoolData{
-					BoolData: &schemapb.BoolArray{Data: []bool{true, false, true}},
-				},
-			},
-		},
-	}
-	s.Equal(1, mustCompare(boolField, 0, 1))  // true > false
-	s.Equal(-1, mustCompare(boolField, 1, 0)) // false < true
-	s.Equal(0, mustCompare(boolField, 0, 2))  // true == true
-
-	// Test out of bounds returns error
-	_, err := compareFieldDataAt(intField, 10, 20, true)
-	s.Error(err)
-	_, err = compareFieldDataAt(floatField, 10, 20, true)
-	s.Error(err)
-	_, err = compareFieldDataAt(doubleField, 10, 20, true)
-	s.Error(err)
-	_, err = compareFieldDataAt(boolField, 10, 20, true)
-	s.Error(err)
-}
-
-// Test compareFieldDataAt with nullable fields (ValidData)
-func (s *SearchPipelineSuite) TestCompareFieldDataAtNullable() {
-	mustCompare := func(field *schemapb.FieldData, i, j int) int {
-		cmp, err := compareFieldDataAt(field, i, j, true)
-		s.NoError(err)
-		return cmp
-	}
-
-	// Create field with ValidData (nullable)
-	nullableField := &schemapb.FieldData{
-		Type:      schemapb.DataType_Int64,
-		FieldName: "nullable_field",
-		Field: &schemapb.FieldData_Scalars{
-			Scalars: &schemapb.ScalarField{
-				ValidData: []bool{true, false, true}, // Index 1 is null
-				Data: &schemapb.ScalarField_LongData{
-					LongData: &schemapb.LongArray{Data: []int64{100, 200, 300}},
-				},
-			},
-		},
-	}
-
-	// NULLS FIRST
-	s.Equal(1, mustCompare(nullableField, 0, 1))  // 100 > null
-	s.Equal(-1, mustCompare(nullableField, 1, 0)) // null < 100
-	s.Equal(-1, mustCompare(nullableField, 1, 2)) // null < 300
-
-	cmp, err := compareFieldDataAt(nullableField, 0, 1, false)
-	s.NoError(err)
-	s.Equal(-1, cmp) // NULLS LAST: 100 < null
-	cmp, err = compareFieldDataAt(nullableField, 1, 0, false)
-	s.NoError(err)
-	s.Equal(1, cmp) // NULLS LAST: null > 100
-
-	// Create field where both are null
-	nullableField2 := &schemapb.FieldData{
-		Type:      schemapb.DataType_Int64,
-		FieldName: "nullable_field2",
-		Field: &schemapb.FieldData_Scalars{
-			Scalars: &schemapb.ScalarField{
-				ValidData: []bool{false, false, true}, // Index 0 and 1 are null
-				Data: &schemapb.ScalarField_LongData{
-					LongData: &schemapb.LongArray{Data: []int64{100, 200, 300}},
-				},
-			},
-		},
-	}
-	s.Equal(0, mustCompare(nullableField2, 0, 1)) // null == null
-}
-
-// Test isSameGroupByValue for different types
-func (s *SearchPipelineSuite) TestIsSameGroupByValueAllTypes() {
-	// Test Int8/Int16/Int32
-	intField := &schemapb.FieldData{
-		Type: schemapb.DataType_Int32,
-		Field: &schemapb.FieldData_Scalars{
-			Scalars: &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_IntData{
-					IntData: &schemapb.IntArray{Data: []int32{10, 10, 20}},
-				},
-			},
-		},
-	}
-	s.True(isSameGroupByValue(intField, 0, 1))  // 10 == 10
-	s.False(isSameGroupByValue(intField, 0, 2)) // 10 != 20
-
-	// Test Int64
-	int64Field := &schemapb.FieldData{
-		Type: schemapb.DataType_Int64,
-		Field: &schemapb.FieldData_Scalars{
-			Scalars: &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_LongData{
-					LongData: &schemapb.LongArray{Data: []int64{100, 100, 200}},
-				},
-			},
-		},
-	}
-	s.True(isSameGroupByValue(int64Field, 0, 1))  // 100 == 100
-	s.False(isSameGroupByValue(int64Field, 0, 2)) // 100 != 200
-
-	// Test Bool
-	boolField := &schemapb.FieldData{
-		Type: schemapb.DataType_Bool,
-		Field: &schemapb.FieldData_Scalars{
-			Scalars: &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_BoolData{
-					BoolData: &schemapb.BoolArray{Data: []bool{true, true, false}},
-				},
-			},
-		},
-	}
-	s.True(isSameGroupByValue(boolField, 0, 1))  // true == true
-	s.False(isSameGroupByValue(boolField, 0, 2)) // true != false
-
-	// Test VarChar (already covered but verify)
-	stringField := &schemapb.FieldData{
-		Type: schemapb.DataType_VarChar,
-		Field: &schemapb.FieldData_Scalars{
-			Scalars: &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_StringData{
-					StringData: &schemapb.StringArray{Data: []string{"A", "A", "B"}},
-				},
-			},
-		},
-	}
-	s.True(isSameGroupByValue(stringField, 0, 1))  // "A" == "A"
-	s.False(isSameGroupByValue(stringField, 0, 2)) // "A" != "B"
-
-	// Test out of bounds returns false
-	s.False(isSameGroupByValue(intField, 10, 20))
-	s.False(isSameGroupByValue(int64Field, 10, 20))
-	s.False(isSameGroupByValue(boolField, 10, 20))
-	s.False(isSameGroupByValue(stringField, 10, 20))
-
-	// Test unsupported type (Float) returns false
-	floatField := &schemapb.FieldData{
-		Type: schemapb.DataType_Float,
-		Field: &schemapb.FieldData_Scalars{
-			Scalars: &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_FloatData{
-					FloatData: &schemapb.FloatArray{Data: []float32{1.0, 1.0}},
-				},
-			},
-		},
-	}
-	s.False(isSameGroupByValue(floatField, 0, 1)) // Float not supported
-}
-
-// Test compareJSONValues with boolean values
-func (s *SearchPipelineSuite) TestCompareJSONValuesBool() {
-	// Test bool: false < true
-	a := extractJSONValue([]byte(`{"v": false}`), "/v")
-	b := extractJSONValue([]byte(`{"v": true}`), "/v")
-	s.Equal(-1, compareJSONValues(a, b, true)) // false < true
-	s.Equal(1, compareJSONValues(b, a, true))  // true > false
-
-	// Test both true
-	a = extractJSONValue([]byte(`{"v": true}`), "/v")
-	b = extractJSONValue([]byte(`{"v": true}`), "/v")
-	s.Equal(0, compareJSONValues(a, b, true)) // true == true
-
-	// Test both false
-	a = extractJSONValue([]byte(`{"v": false}`), "/v")
-	b = extractJSONValue([]byte(`{"v": false}`), "/v")
-	s.Equal(0, compareJSONValues(a, b, true)) // false == false
-}
-
-// Test compareJSONValues with mixed types (fallback to raw comparison)
-func (s *SearchPipelineSuite) TestCompareJSONValuesMixedTypes() {
-	// Number vs String - falls back to raw comparison
-	// Raw: "10" vs "\"hello\"" - quote char '"' (34) < '1' (49)
-	a := extractJSONValue([]byte(`{"v": 10}`), "/v")
-	b := extractJSONValue([]byte(`{"v": "hello"}`), "/v")
-	cmp := compareJSONValues(a, b, true)
-	// String (with quotes) should sort before number due to quote ASCII
-	s.Equal(1, cmp) // "10" > "\"hello\"" because '1' > '"'
-}
-
-// Test orderByOperator with Float field type
-func (s *SearchPipelineSuite) TestOrderByOperatorFloatField() {
-	result := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_IntId{
-					IntId: &schemapb.LongArray{Data: []int64{1, 2, 3, 4}},
-				},
-			},
-			Scores: []float32{0.9, 0.8, 0.7, 0.6},
-			Topks:  []int64{4},
-			FieldsData: []*schemapb.FieldData{
-				{
-					Type:      schemapb.DataType_Float,
-					FieldName: "rating",
-					Field: &schemapb.FieldData_Scalars{
-						Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_FloatData{
-								FloatData: &schemapb.FloatArray{Data: []float32{3.5, 1.5, 4.5, 2.5}},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	op := &orderByOperator{
-		orderByFields: []OrderByField{
-			{FieldName: "rating", Ascending: true},
-		},
-		groupByFieldId: -1,
-	}
-
-	outputs, err := op.run(context.Background(), s.span, result)
-	s.NoError(err)
-	sortedResult := outputs[0].(*milvuspb.SearchResults)
-
-	// After ascending sort: 1.5, 2.5, 3.5, 4.5
-	// Original: 3.5(id=1), 1.5(id=2), 4.5(id=3), 2.5(id=4)
-	// Sorted: 1.5(id=2), 2.5(id=4), 3.5(id=1), 4.5(id=3)
-	expectedIds := []int64{2, 4, 1, 3}
-	s.Equal(expectedIds, sortedResult.Results.Ids.GetIntId().Data)
-}
-
-// Test orderByOperator with Bool field type
-func (s *SearchPipelineSuite) TestOrderByOperatorBoolField() {
-	result := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_IntId{
-					IntId: &schemapb.LongArray{Data: []int64{1, 2, 3, 4}},
-				},
-			},
-			Scores: []float32{0.9, 0.8, 0.7, 0.6},
-			Topks:  []int64{4},
-			FieldsData: []*schemapb.FieldData{
-				{
-					Type:      schemapb.DataType_Bool,
-					FieldName: "active",
-					Field: &schemapb.FieldData_Scalars{
-						Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_BoolData{
-								BoolData: &schemapb.BoolArray{Data: []bool{true, false, true, false}},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	op := &orderByOperator{
-		orderByFields: []OrderByField{
-			{FieldName: "active", Ascending: true},
-		},
-		groupByFieldId: -1,
-	}
-
-	outputs, err := op.run(context.Background(), s.span, result)
-	s.NoError(err)
-	sortedResult := outputs[0].(*milvuspb.SearchResults)
-
-	// After ascending sort: false, false, true, true
-	// Original: true(id=1), false(id=2), true(id=3), false(id=4)
-	// Sorted (stable): false(id=2), false(id=4), true(id=1), true(id=3)
-	expectedIds := []int64{2, 4, 1, 3}
-	s.Equal(expectedIds, sortedResult.Results.Ids.GetIntId().Data)
-}
-
-// Test orderByOperator group_by with Int64 group values
-func (s *SearchPipelineSuite) TestOrderByOperatorWithGroupByInt64() {
-	result := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_IntId{
-					IntId: &schemapb.LongArray{Data: []int64{1, 2, 3, 4, 5}},
-				},
-			},
-			Scores: []float32{0.9, 0.85, 0.8, 0.75, 0.7},
-			Topks:  []int64{5},
-			FieldsData: []*schemapb.FieldData{
-				{
-					Type:      schemapb.DataType_Int64,
-					FieldName: "price",
-					Field: &schemapb.FieldData_Scalars{
-						Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_LongData{
-								LongData: &schemapb.LongArray{Data: []int64{30, 25, 10, 20, 15}},
-							},
-						},
-					},
-				},
-			},
-			// Group-by column via the plural channel (Step 3.3c.3 redo).
-			// Group 100: ids [1,2], prices [30,25]
-			// Group 200: ids [3], price [10]
-			// Group 300: ids [4,5], prices [20,15]
-			GroupByFieldValues: []*schemapb.FieldData{{
-				Type: schemapb.DataType_Int64,
-				Field: &schemapb.FieldData_Scalars{
-					Scalars: &schemapb.ScalarField{
-						Data: &schemapb.ScalarField_LongData{
-							LongData: &schemapb.LongArray{Data: []int64{100, 100, 200, 300, 300}},
-						},
-					},
-				},
-			}},
-		},
-	}
-
-	op := &orderByOperator{
-		orderByFields: []OrderByField{
-			{FieldName: "price", Ascending: true},
-		},
-		groupByFieldId: 100,
-		groupSize:      2,
-	}
-
-	outputs, err := op.run(context.Background(), s.span, result)
-	s.NoError(err)
-	sortedResult := outputs[0].(*milvuspb.SearchResults)
-
-	// After sorting groups by first row's price:
-	// Group 200 (price=10) -> Group 300 (price=20) -> Group 100 (price=30)
-	// Final order: [3, 4, 5, 1, 2]
-	expectedIds := []int64{3, 4, 5, 1, 2}
-	s.Equal(expectedIds, sortedResult.Results.Ids.GetIntId().Data)
-}
-
-// Test sortGroupsByOrderByFields with no GroupByFieldValue (fallback to regular sort)
-func (s *SearchPipelineSuite) TestOrderByOperatorWithGroupByNoGroupValue() {
-	result := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_IntId{
-					IntId: &schemapb.LongArray{Data: []int64{1, 2, 3}},
-				},
-			},
-			Scores: []float32{0.9, 0.8, 0.7},
-			Topks:  []int64{3},
-			FieldsData: []*schemapb.FieldData{
-				{
-					Type:      schemapb.DataType_Int64,
-					FieldName: "price",
-					Field: &schemapb.FieldData_Scalars{
-						Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_LongData{
-								LongData: &schemapb.LongArray{Data: []int64{30, 10, 20}},
-							},
-						},
-					},
-				},
-			},
-			// No GroupByFieldValue - should fallback to regular sort
-			GroupByFieldValue: nil,
-		},
-	}
-
-	op := &orderByOperator{
-		orderByFields: []OrderByField{
-			{FieldName: "price", Ascending: true},
-		},
-		groupByFieldId: 100, // Says group_by but no GroupByFieldValue
-		groupSize:      2,
-	}
-
-	outputs, err := op.run(context.Background(), s.span, result)
-	s.NoError(err)
-	sortedResult := outputs[0].(*milvuspb.SearchResults)
-
-	// Should fallback to regular sort: 10, 20, 30
-	expectedIds := []int64{2, 3, 1}
-	s.Equal(expectedIds, sortedResult.Results.Ids.GetIntId().Data)
-}
-
-// Test reorderFieldData for Int8/Int16/Int32 scalar types
-func (s *SearchPipelineSuite) TestReorderFieldDataInt32() {
-	field := &schemapb.FieldData{
-		Type:      schemapb.DataType_Int32,
-		FieldName: "int_field",
-		Field: &schemapb.FieldData_Scalars{
-			Scalars: &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_IntData{
-					IntData: &schemapb.IntArray{Data: []int32{10, 20, 30, 40}},
-				},
-			},
-		},
-	}
-
-	// Reorder: [2, 0, 3, 1] means new[0]=old[2], new[1]=old[0], etc.
-	indices := []int{2, 0, 3, 1}
-	err := reorderFieldData(field, indices)
-	s.NoError(err)
-
-	expected := []int32{30, 10, 40, 20}
-	s.Equal(expected, field.GetScalars().GetIntData().Data)
-}
-
-// Test reorderFieldData for Array type
-func (s *SearchPipelineSuite) TestReorderFieldDataArray() {
-	field := &schemapb.FieldData{
-		Type:      schemapb.DataType_Array,
-		FieldName: "array_field",
-		Field: &schemapb.FieldData_Scalars{
-			Scalars: &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_ArrayData{
-					ArrayData: &schemapb.ArrayArray{
-						Data: []*schemapb.ScalarField{
-							{Data: &schemapb.ScalarField_IntData{IntData: &schemapb.IntArray{Data: []int32{1, 2}}}},
-							{Data: &schemapb.ScalarField_IntData{IntData: &schemapb.IntArray{Data: []int32{3, 4}}}},
-							{Data: &schemapb.ScalarField_IntData{IntData: &schemapb.IntArray{Data: []int32{5, 6}}}},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	// Reorder: [2, 0, 1]
-	indices := []int{2, 0, 1}
-	err := reorderFieldData(field, indices)
-	s.NoError(err)
-
-	result := field.GetScalars().GetArrayData().Data
-	s.Len(result, 3)
-	s.Equal([]int32{5, 6}, result[0].GetIntData().Data)
-	s.Equal([]int32{1, 2}, result[1].GetIntData().Data)
-	s.Equal([]int32{3, 4}, result[2].GetIntData().Data)
-}
-
-// Test reorderFieldData for BinaryVector type
-func (s *SearchPipelineSuite) TestReorderFieldDataBinaryVector() {
-	// 3 vectors, dim=16 (2 bytes per vector)
-	field := &schemapb.FieldData{
-		Type:      schemapb.DataType_BinaryVector,
-		FieldName: "binary_vec",
-		Field: &schemapb.FieldData_Vectors{
-			Vectors: &schemapb.VectorField{
-				Dim: 16,
-				Data: &schemapb.VectorField_BinaryVector{
-					BinaryVector: []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06}, // 3 vectors * 2 bytes
-				},
-			},
-		},
-	}
-
-	// Reorder: [2, 0, 1]
-	indices := []int{2, 0, 1}
-	err := reorderFieldData(field, indices)
-	s.NoError(err)
-
-	expected := []byte{0x05, 0x06, 0x01, 0x02, 0x03, 0x04}
-	s.Equal(expected, field.GetVectors().GetBinaryVector())
-}
-
-// Test reorderFieldData for Float16Vector type
-func (s *SearchPipelineSuite) TestReorderFieldDataFloat16Vector() {
-	// 3 vectors, dim=2 (4 bytes per vector: 2 bytes per float16 * 2 dims)
-	field := &schemapb.FieldData{
-		Type:      schemapb.DataType_Float16Vector,
-		FieldName: "fp16_vec",
-		Field: &schemapb.FieldData_Vectors{
-			Vectors: &schemapb.VectorField{
-				Dim: 2,
-				Data: &schemapb.VectorField_Float16Vector{
-					Float16Vector: []byte{
-						0x01, 0x02, 0x03, 0x04, // vector 0
-						0x05, 0x06, 0x07, 0x08, // vector 1
-						0x09, 0x0A, 0x0B, 0x0C, // vector 2
-					},
-				},
-			},
-		},
-	}
-
-	// Reorder: [2, 0, 1]
-	indices := []int{2, 0, 1}
-	err := reorderFieldData(field, indices)
-	s.NoError(err)
-
-	expected := []byte{
-		0x09, 0x0A, 0x0B, 0x0C, // was vector 2
-		0x01, 0x02, 0x03, 0x04, // was vector 0
-		0x05, 0x06, 0x07, 0x08, // was vector 1
-	}
-	s.Equal(expected, field.GetVectors().GetFloat16Vector())
-}
-
-// Test reorderFieldData for BFloat16Vector type
-func (s *SearchPipelineSuite) TestReorderFieldDataBFloat16Vector() {
-	// 3 vectors, dim=2 (4 bytes per vector: 2 bytes per bfloat16 * 2 dims)
-	field := &schemapb.FieldData{
-		Type:      schemapb.DataType_BFloat16Vector,
-		FieldName: "bf16_vec",
-		Field: &schemapb.FieldData_Vectors{
-			Vectors: &schemapb.VectorField{
-				Dim: 2,
-				Data: &schemapb.VectorField_Bfloat16Vector{
-					Bfloat16Vector: []byte{
-						0x11, 0x12, 0x13, 0x14, // vector 0
-						0x21, 0x22, 0x23, 0x24, // vector 1
-						0x31, 0x32, 0x33, 0x34, // vector 2
-					},
-				},
-			},
-		},
-	}
-
-	// Reorder: [1, 2, 0]
-	indices := []int{1, 2, 0}
-	err := reorderFieldData(field, indices)
-	s.NoError(err)
-
-	expected := []byte{
-		0x21, 0x22, 0x23, 0x24, // was vector 1
-		0x31, 0x32, 0x33, 0x34, // was vector 2
-		0x11, 0x12, 0x13, 0x14, // was vector 0
-	}
-	s.Equal(expected, field.GetVectors().GetBfloat16Vector())
-}
-
-// Test reorderFieldData for SparseFloatVector type
-func (s *SearchPipelineSuite) TestReorderFieldDataSparseFloatVector() {
-	field := &schemapb.FieldData{
-		Type:      schemapb.DataType_SparseFloatVector,
-		FieldName: "sparse_vec",
-		Field: &schemapb.FieldData_Vectors{
-			Vectors: &schemapb.VectorField{
-				Dim: 100,
-				Data: &schemapb.VectorField_SparseFloatVector{
-					SparseFloatVector: &schemapb.SparseFloatArray{
-						Contents: [][]byte{
-							{0x01, 0x02}, // sparse vector 0
-							{0x03, 0x04}, // sparse vector 1
-							{0x05, 0x06}, // sparse vector 2
-						},
-					},
-				},
-			},
-		},
-	}
-
-	// Reorder: [2, 0, 1]
-	indices := []int{2, 0, 1}
-	err := reorderFieldData(field, indices)
-	s.NoError(err)
-
-	result := field.GetVectors().GetSparseFloatVector().GetContents()
-	s.Len(result, 3)
-	s.Equal([]byte{0x05, 0x06}, result[0])
-	s.Equal([]byte{0x01, 0x02}, result[1])
-	s.Equal([]byte{0x03, 0x04}, result[2])
-}
-
-// Test reorderFieldData for Int8Vector type
-func (s *SearchPipelineSuite) TestReorderFieldDataInt8Vector() {
-	// 3 vectors, dim=4 (4 bytes per vector)
-	field := &schemapb.FieldData{
-		Type:      schemapb.DataType_Int8Vector,
-		FieldName: "int8_vec",
-		Field: &schemapb.FieldData_Vectors{
-			Vectors: &schemapb.VectorField{
-				Dim: 4,
-				Data: &schemapb.VectorField_Int8Vector{
-					Int8Vector: []byte{
-						0x01, 0x02, 0x03, 0x04, // vector 0
-						0x05, 0x06, 0x07, 0x08, // vector 1
-						0x09, 0x0A, 0x0B, 0x0C, // vector 2
-					},
-				},
-			},
-		},
-	}
-
-	// Reorder: [2, 0, 1]
-	indices := []int{2, 0, 1}
-	err := reorderFieldData(field, indices)
-	s.NoError(err)
-
-	expected := []byte{
-		0x09, 0x0A, 0x0B, 0x0C, // was vector 2
-		0x01, 0x02, 0x03, 0x04, // was vector 0
-		0x05, 0x06, 0x07, 0x08, // was vector 1
-	}
-	s.Equal(expected, field.GetVectors().GetInt8Vector())
-}
-
-func (s *SearchPipelineSuite) TestReorderFieldDataNullableVectorCompactData() {
-	indices := []int{2, 0, 1}
-	expectedValidData := []bool{true, true, false}
-
-	tests := []struct {
-		name   string
-		field  *schemapb.FieldData
-		assert func(*schemapb.FieldData)
-	}{
-		{
-			name: "float_vector",
-			field: &schemapb.FieldData{
-				Type:      schemapb.DataType_FloatVector,
-				FieldName: "nullable_float_vec",
-				Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
-					ValidData: []bool{true, false, true},
-					Dim:       2,
-					Data:      &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: []float32{1, 2, 5, 6}}},
-				}},
-			},
-			assert: func(field *schemapb.FieldData) {
-				s.Equal([]float32{5, 6, 1, 2}, field.GetVectors().GetFloatVector().GetData())
-			},
-		},
-		{
-			name: "binary_vector",
-			field: &schemapb.FieldData{
-				Type:      schemapb.DataType_BinaryVector,
-				FieldName: "nullable_binary_vec",
-				Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
-					ValidData: []bool{true, false, true},
-					Dim:       16,
-					Data:      &schemapb.VectorField_BinaryVector{BinaryVector: []byte{0x01, 0x02, 0x05, 0x06}},
-				}},
-			},
-			assert: func(field *schemapb.FieldData) {
-				s.Equal([]byte{0x05, 0x06, 0x01, 0x02}, field.GetVectors().GetBinaryVector())
-			},
-		},
-		{
-			name: "float16_vector",
-			field: &schemapb.FieldData{
-				Type:      schemapb.DataType_Float16Vector,
-				FieldName: "nullable_float16_vec",
-				Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
-					ValidData: []bool{true, false, true},
-					Dim:       2,
-					Data:      &schemapb.VectorField_Float16Vector{Float16Vector: []byte{0x01, 0x02, 0x03, 0x04, 0x09, 0x0A, 0x0B, 0x0C}},
-				}},
-			},
-			assert: func(field *schemapb.FieldData) {
-				s.Equal([]byte{0x09, 0x0A, 0x0B, 0x0C, 0x01, 0x02, 0x03, 0x04}, field.GetVectors().GetFloat16Vector())
-			},
-		},
-		{
-			name: "bfloat16_vector",
-			field: &schemapb.FieldData{
-				Type:      schemapb.DataType_BFloat16Vector,
-				FieldName: "nullable_bfloat16_vec",
-				Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
-					ValidData: []bool{true, false, true},
-					Dim:       2,
-					Data:      &schemapb.VectorField_Bfloat16Vector{Bfloat16Vector: []byte{0x11, 0x12, 0x13, 0x14, 0x31, 0x32, 0x33, 0x34}},
-				}},
-			},
-			assert: func(field *schemapb.FieldData) {
-				s.Equal([]byte{0x31, 0x32, 0x33, 0x34, 0x11, 0x12, 0x13, 0x14}, field.GetVectors().GetBfloat16Vector())
-			},
-		},
-		{
-			name: "int8_vector",
-			field: &schemapb.FieldData{
-				Type:      schemapb.DataType_Int8Vector,
-				FieldName: "nullable_int8_vec",
-				Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
-					ValidData: []bool{true, false, true},
-					Dim:       4,
-					Data:      &schemapb.VectorField_Int8Vector{Int8Vector: []byte{0x01, 0x02, 0x03, 0x04, 0x09, 0x0A, 0x0B, 0x0C}},
-				}},
-			},
-			assert: func(field *schemapb.FieldData) {
-				s.Equal([]byte{0x09, 0x0A, 0x0B, 0x0C, 0x01, 0x02, 0x03, 0x04}, field.GetVectors().GetInt8Vector())
-			},
-		},
-		{
-			name: "sparse_float_vector",
-			field: &schemapb.FieldData{
-				Type:      schemapb.DataType_SparseFloatVector,
-				FieldName: "nullable_sparse_vec",
-				Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
-					ValidData: []bool{true, false, true},
-					Dim:       3,
-					Data: &schemapb.VectorField_SparseFloatVector{SparseFloatVector: &schemapb.SparseFloatArray{
-						Dim:      3,
-						Contents: [][]byte{{0x01}, {0x03}},
-					}},
-				}},
-			},
-			assert: func(field *schemapb.FieldData) {
-				s.Equal([][]byte{{0x03}, {0x01}}, field.GetVectors().GetSparseFloatVector().GetContents())
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		s.Run(tt.name, func() {
-			err := reorderFieldData(tt.field, indices)
-			s.NoError(err)
-			s.Equal(expectedValidData, typeutil.GetFieldDataValidData(tt.field))
-			tt.assert(tt.field)
-		})
-	}
-}
-
-func (s *SearchPipelineSuite) TestReorderFieldDataNullableVectorAllNullCompactData() {
-	indices := []int{1, 0}
-	expectedValidData := []bool{false, false}
-
-	tests := []struct {
-		name   string
-		field  *schemapb.FieldData
-		assert func(*schemapb.FieldData)
-	}{
-		{
-			name: "float_vector",
-			field: &schemapb.FieldData{
-				Type:      schemapb.DataType_FloatVector,
-				FieldName: "nullable_float_vec",
-				Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
-					ValidData: []bool{false, false},
-					Dim:       2,
-					Data:      &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{}},
-				}},
-			},
-			assert: func(field *schemapb.FieldData) {
-				s.Empty(field.GetVectors().GetFloatVector().GetData())
-			},
-		},
-		{
-			name: "binary_vector",
-			field: &schemapb.FieldData{
-				Type:      schemapb.DataType_BinaryVector,
-				FieldName: "nullable_binary_vec",
-				Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
-					ValidData: []bool{false, false},
-					Dim:       16,
-					Data:      &schemapb.VectorField_BinaryVector{},
-				}},
-			},
-			assert: func(field *schemapb.FieldData) {
-				s.Empty(field.GetVectors().GetBinaryVector())
-			},
-		},
-		{
-			name: "float16_vector",
-			field: &schemapb.FieldData{
-				Type:      schemapb.DataType_Float16Vector,
-				FieldName: "nullable_float16_vec",
-				Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
-					ValidData: []bool{false, false},
-					Dim:       2,
-					Data:      &schemapb.VectorField_Float16Vector{},
-				}},
-			},
-			assert: func(field *schemapb.FieldData) {
-				s.Empty(field.GetVectors().GetFloat16Vector())
-			},
-		},
-		{
-			name: "bfloat16_vector",
-			field: &schemapb.FieldData{
-				Type:      schemapb.DataType_BFloat16Vector,
-				FieldName: "nullable_bfloat16_vec",
-				Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
-					ValidData: []bool{false, false},
-					Dim:       2,
-					Data:      &schemapb.VectorField_Bfloat16Vector{},
-				}},
-			},
-			assert: func(field *schemapb.FieldData) {
-				s.Empty(field.GetVectors().GetBfloat16Vector())
-			},
-		},
-		{
-			name: "int8_vector",
-			field: &schemapb.FieldData{
-				Type:      schemapb.DataType_Int8Vector,
-				FieldName: "nullable_int8_vec",
-				Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
-					ValidData: []bool{false, false},
-					Dim:       4,
-					Data:      &schemapb.VectorField_Int8Vector{},
-				}},
-			},
-			assert: func(field *schemapb.FieldData) {
-				s.Empty(field.GetVectors().GetInt8Vector())
-			},
-		},
-		{
-			name: "sparse_float_vector",
-			field: &schemapb.FieldData{
-				Type:      schemapb.DataType_SparseFloatVector,
-				FieldName: "nullable_sparse_vec",
-				Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
-					ValidData: []bool{false, false},
-					Dim:       3,
-					Data:      &schemapb.VectorField_SparseFloatVector{SparseFloatVector: &schemapb.SparseFloatArray{Dim: 3}},
-				}},
-			},
-			assert: func(field *schemapb.FieldData) {
-				s.Empty(field.GetVectors().GetSparseFloatVector().GetContents())
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		s.Run(tt.name, func() {
-			err := reorderFieldData(tt.field, indices)
-			s.NoError(err)
-			s.Equal(expectedValidData, typeutil.GetFieldDataValidData(tt.field))
-			tt.assert(tt.field)
-		})
-	}
-}
-
-// Test reorderFieldData with ValidData (nullable fields)
-func (s *SearchPipelineSuite) TestReorderFieldDataWithValidData() {
-	field := &schemapb.FieldData{
-		Type:      schemapb.DataType_Int64,
-		FieldName: "nullable_field",
-		Field: &schemapb.FieldData_Scalars{
-			Scalars: &schemapb.ScalarField{
-				ValidData: []bool{true, false, true}, // index 1 is null
-				Data: &schemapb.ScalarField_LongData{
-					LongData: &schemapb.LongArray{Data: []int64{10, 20, 30}},
-				},
-			},
-		},
-	}
-
-	// Reorder: [2, 0, 1]
-	indices := []int{2, 0, 1}
-	err := reorderFieldData(field, indices)
-	s.NoError(err)
-
-	expectedData := []int64{30, 10, 20}
-	expectedValid := []bool{true, true, false} // null moves to index 2
-	s.Equal(expectedData, field.GetScalars().GetLongData().Data)
-	s.Equal(expectedValid, typeutil.GetFieldDataValidData(field))
-}
-
-// Test orderByOperator with Int32 field to cover reorderFieldData Int32 branch
-func (s *SearchPipelineSuite) TestOrderByOperatorInt32Field() {
-	result := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_IntId{
-					IntId: &schemapb.LongArray{Data: []int64{1, 2, 3, 4}},
-				},
-			},
-			Scores: []float32{0.9, 0.8, 0.7, 0.6},
-			Topks:  []int64{4},
-			FieldsData: []*schemapb.FieldData{
-				{
-					Type:      schemapb.DataType_Int32,
-					FieldName: "count",
-					Field: &schemapb.FieldData_Scalars{
-						Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_IntData{
-								IntData: &schemapb.IntArray{Data: []int32{30, 10, 40, 20}},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	op := &orderByOperator{
-		orderByFields: []OrderByField{
-			{FieldName: "count", Ascending: true},
-		},
-		groupByFieldId: -1,
-	}
-
-	outputs, err := op.run(context.Background(), s.span, result)
-	s.NoError(err)
-	sortedResult := outputs[0].(*milvuspb.SearchResults)
-
-	// After ascending sort: 10, 20, 30, 40
-	expectedIds := []int64{2, 4, 1, 3}
-	s.Equal(expectedIds, sortedResult.Results.Ids.GetIntId().Data)
-
-	expectedCounts := []int32{10, 20, 30, 40}
-	s.Equal(expectedCounts, sortedResult.Results.FieldsData[0].GetScalars().GetIntData().Data)
-}
-
-// Test orderByOperator with Double field
-func (s *SearchPipelineSuite) TestOrderByOperatorDoubleField() {
-	result := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_IntId{
-					IntId: &schemapb.LongArray{Data: []int64{1, 2, 3}},
-				},
-			},
-			Scores: []float32{0.9, 0.8, 0.7},
-			Topks:  []int64{3},
-			FieldsData: []*schemapb.FieldData{
-				{
-					Type:      schemapb.DataType_Double,
-					FieldName: "value",
-					Field: &schemapb.FieldData_Scalars{
-						Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_DoubleData{
-								DoubleData: &schemapb.DoubleArray{Data: []float64{3.14, 1.41, 2.72}},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	op := &orderByOperator{
-		orderByFields: []OrderByField{
-			{FieldName: "value", Ascending: true},
-		},
-		groupByFieldId: -1,
-	}
-
-	outputs, err := op.run(context.Background(), s.span, result)
-	s.NoError(err)
-	sortedResult := outputs[0].(*milvuspb.SearchResults)
-
-	// After ascending sort: 1.41, 2.72, 3.14
-	expectedIds := []int64{2, 3, 1}
-	s.Equal(expectedIds, sortedResult.Results.Ids.GetIntId().Data)
-
-	expectedValues := []float64{1.41, 2.72, 3.14}
-	s.Equal(expectedValues, sortedResult.Results.FieldsData[0].GetScalars().GetDoubleData().Data)
-}
-
-// Test orderByOperator with VarChar field
-func (s *SearchPipelineSuite) TestOrderByOperatorVarCharField() {
-	result := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_IntId{
-					IntId: &schemapb.LongArray{Data: []int64{1, 2, 3}},
-				},
-			},
-			Scores: []float32{0.9, 0.8, 0.7},
-			Topks:  []int64{3},
-			FieldsData: []*schemapb.FieldData{
-				{
-					Type:      schemapb.DataType_VarChar,
-					FieldName: "name",
-					Field: &schemapb.FieldData_Scalars{
-						Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_StringData{
-								StringData: &schemapb.StringArray{Data: []string{"charlie", "alice", "bob"}},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	op := &orderByOperator{
-		orderByFields: []OrderByField{
-			{FieldName: "name", Ascending: true},
-		},
-		groupByFieldId: -1,
-	}
-
-	outputs, err := op.run(context.Background(), s.span, result)
-	s.NoError(err)
-	sortedResult := outputs[0].(*milvuspb.SearchResults)
-
-	// After ascending sort: alice, bob, charlie
-	expectedIds := []int64{2, 3, 1}
-	s.Equal(expectedIds, sortedResult.Results.Ids.GetIntId().Data)
-
-	expectedNames := []string{"alice", "bob", "charlie"}
-	s.Equal(expectedNames, sortedResult.Results.FieldsData[0].GetScalars().GetStringData().Data)
-}
-
-// Test compareNulls helper function
-func (s *SearchPipelineSuite) TestCompareNulls() {
-	// Empty ValidData - should return (0, false)
-	cmp, handled := compareNulls(nil, 0, 1, true)
-	s.Equal(0, cmp)
-	s.False(handled)
-
-	cmp, handled = compareNulls([]bool{}, 0, 1, true)
-	s.Equal(0, cmp)
-	s.False(handled)
-
-	// Both non-null - should return (0, false)
-	validData := []bool{true, true, true}
-	cmp, handled = compareNulls(validData, 0, 1, true)
-	s.Equal(0, cmp)
-	s.False(handled)
-
-	// First is null, second is not - should return (-1, true) (nulls first)
-	validData = []bool{false, true, true}
-	cmp, handled = compareNulls(validData, 0, 1, true)
-	s.Equal(-1, cmp)
-	s.True(handled)
-
-	// First is not null, second is null - should return (1, true)
-	cmp, handled = compareNulls(validData, 1, 0, true)
-	s.Equal(1, cmp)
-	s.True(handled)
-
-	// Nulls last reverses the null/non-null ordering.
-	cmp, handled = compareNulls(validData, 0, 1, false)
-	s.Equal(1, cmp)
-	s.True(handled)
-	cmp, handled = compareNulls(validData, 1, 0, false)
-	s.Equal(-1, cmp)
-	s.True(handled)
-
-	// Both are null - should return (0, true)
-	validData = []bool{false, false, true}
-	cmp, handled = compareNulls(validData, 0, 1, true)
-	s.Equal(0, cmp)
-	s.True(handled)
-}
-
-// Test buildJSONValueCache and getCachedJSONValue
-func (s *SearchPipelineSuite) TestBuildJSONValueCache() {
-	jsonField := &schemapb.FieldData{
-		Type:      schemapb.DataType_JSON,
-		FieldName: "metadata",
-		Field: &schemapb.FieldData_Scalars{
-			Scalars: &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_JsonData{
-					JsonData: &schemapb.JSONArray{
-						Data: [][]byte{
-							[]byte(`{"score": 100}`),
-							[]byte(`{"score": 200}`),
-							[]byte(`{"score": 150}`),
-						},
-					},
-				},
-			},
-		},
-	}
-
-	fieldMap := map[string]*schemapb.FieldData{
-		"metadata": jsonField,
-	}
-	orderByFields := []OrderByField{
-		{FieldName: "metadata", JSONPath: "/score"},
-	}
-
-	cache := buildJSONValueCache(fieldMap, orderByFields, []int{0, 1, 2})
-
-	// Verify cache contains extracted values
-	val0 := cache.getCachedJSONValue("metadata", "/score", 0)
-	s.True(val0.Exists())
-	s.Equal(float64(100), val0.Float())
-
-	val1 := cache.getCachedJSONValue("metadata", "/score", 1)
-	s.True(val1.Exists())
-	s.Equal(float64(200), val1.Float())
-
-	val2 := cache.getCachedJSONValue("metadata", "/score", 2)
-	s.True(val2.Exists())
-	s.Equal(float64(150), val2.Float())
-
-	// Non-existent field/path returns empty result
-	valMissing := cache.getCachedJSONValue("nonexistent", "/score", 0)
-	s.False(valMissing.Exists())
-
-	valMissingPath := cache.getCachedJSONValue("metadata", "/nonexistent", 0)
-	s.False(valMissingPath.Exists())
-
-	// Out of bounds index returns empty result
-	valOOB := cache.getCachedJSONValue("metadata", "/score", 100)
-	s.False(valOOB.Exists())
-}
-
-// Test buildJSONValueCache skips non-JSON fields
-func (s *SearchPipelineSuite) TestBuildJSONValueCacheSkipsNonJSON() {
-	intField := &schemapb.FieldData{
-		Type:      schemapb.DataType_Int64,
-		FieldName: "age",
-		Field: &schemapb.FieldData_Scalars{
-			Scalars: &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_LongData{
-					LongData: &schemapb.LongArray{Data: []int64{10, 20, 30}},
-				},
-			},
-		},
-	}
-
-	fieldMap := map[string]*schemapb.FieldData{
-		"age": intField,
-	}
-	orderByFields := []OrderByField{
-		{FieldName: "age", JSONPath: ""}, // No JSON path, should be skipped
-	}
-
-	cache := buildJSONValueCache(fieldMap, orderByFields, []int{0, 1, 2})
-	s.Empty(cache) // No entries should be cached for non-JSON fields
-}
-
-// Test compareOrderByField with nullable JSON field
-func (s *SearchPipelineSuite) TestCompareOrderByFieldNullableJSON() {
-	jsonField := &schemapb.FieldData{
-		Type:      schemapb.DataType_JSON,
-		FieldName: "metadata",
-		Field: &schemapb.FieldData_Scalars{
-			Scalars: &schemapb.ScalarField{
-				ValidData: []bool{true, false, true}, // Index 1 is null
-				Data: &schemapb.ScalarField_JsonData{
-					JsonData: &schemapb.JSONArray{
-						Data: [][]byte{
-							[]byte(`{"score": 100}`),
-							[]byte(`{"score": 200}`),
-							[]byte(`{"score": 150}`),
-						},
-					},
-				},
-			},
-		},
-	}
-
-	fieldMap := map[string]*schemapb.FieldData{
-		"metadata": jsonField,
-	}
-	orderBy := OrderByField{FieldName: "metadata", JSONPath: "/score", Ascending: true, NullsFirst: true}
-	cache := buildJSONValueCache(fieldMap, []OrderByField{orderBy}, []int{0, 1, 2})
-
-	// null vs non-null: null should come first
-	cmp, err := compareOrderByField(jsonField, orderBy, 1, 0, cache)
-	s.NoError(err)
-	s.Equal(-1, cmp) // null < 100
-
-	cmp, err = compareOrderByField(jsonField, orderBy, 0, 1, cache)
-	s.NoError(err)
-	s.Equal(1, cmp) // 100 > null
-
-	// non-null vs non-null: normal comparison
-	cmp, err = compareOrderByField(jsonField, orderBy, 0, 2, cache)
-	s.NoError(err)
-	s.Equal(-1, cmp) // 100 < 150
-
-	cmp, err = compareOrderByField(jsonField, orderBy, 2, 0, cache)
-	s.NoError(err)
-	s.Equal(1, cmp) // 150 > 100
-}
-
-// reorderFieldData must permute every scalar type a search can return, not only
-// the sortable ones: order_by reorders all output columns (issue #54921).
-func (s *SearchPipelineSuite) TestReorderFieldDataTimestamptzGeometryText() {
-	indices := []int{2, 0, 1}
-
-	tests := []struct {
-		name   string
-		field  *schemapb.FieldData
-		assert func(*schemapb.FieldData)
-	}{
-		{
-			name: "timestamptz",
-			field: &schemapb.FieldData{
-				Type:      schemapb.DataType_Timestamptz,
-				FieldName: "created_at_tz",
-				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
-					Data: &schemapb.ScalarField_TimestamptzData{
-						TimestamptzData: &schemapb.TimestamptzArray{Data: []int64{100, 200, 300}},
-					},
-				}},
-			},
-			assert: func(f *schemapb.FieldData) {
-				s.Equal([]int64{300, 100, 200}, f.GetScalars().GetTimestamptzData().GetData())
-				s.Empty(typeutil.GetFieldDataValidData(f))
-			},
-		},
-		{
-			name: "nullable_timestamptz",
-			field: &schemapb.FieldData{
-				Type:      schemapb.DataType_Timestamptz,
-				FieldName: "updated_at_tz",
-				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
-					ValidData: []bool{true, false, true}, // index 1 is null
-					Data: &schemapb.ScalarField_TimestamptzData{
-						TimestamptzData: &schemapb.TimestamptzArray{Data: []int64{100, 0, 300}},
-					},
-				}},
-			},
-			assert: func(f *schemapb.FieldData) {
-				s.Equal([]int64{300, 100, 0}, f.GetScalars().GetTimestamptzData().GetData())
-				s.Equal([]bool{true, true, false}, typeutil.GetFieldDataValidData(f))
-			},
-		},
-		{
-			name: "text",
-			field: &schemapb.FieldData{
-				Type:      schemapb.DataType_Text,
-				FieldName: "doc",
-				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
-					Data: &schemapb.ScalarField_StringData{
-						StringData: &schemapb.StringArray{Data: []string{"a", "b", "c"}},
-					},
-				}},
-			},
-			assert: func(f *schemapb.FieldData) {
-				s.Equal([]string{"c", "a", "b"}, f.GetScalars().GetStringData().GetData())
-			},
-		},
-		{
-			name: "geometry_wkb",
-			field: &schemapb.FieldData{
-				Type:      schemapb.DataType_Geometry,
-				FieldName: "location",
-				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
-					Data: &schemapb.ScalarField_GeometryData{
-						GeometryData: &schemapb.GeometryArray{Data: [][]byte{{0x01}, {0x02}, {0x03}}},
-					},
-				}},
-			},
-			assert: func(f *schemapb.FieldData) {
-				s.Equal([][]byte{{0x03}, {0x01}, {0x02}}, f.GetScalars().GetGeometryData().GetData())
-			},
-		},
-		{
-			name: "geometry_wkt",
-			field: &schemapb.FieldData{
-				Type:      schemapb.DataType_Geometry,
-				FieldName: "location",
-				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
-					Data: &schemapb.ScalarField_GeometryWktData{
-						GeometryWktData: &schemapb.GeometryWktArray{Data: []string{"POINT (1 1)", "POINT (2 2)", "POINT (3 3)"}},
-					},
-				}},
-			},
-			assert: func(f *schemapb.FieldData) {
-				s.Equal([]string{"POINT (3 3)", "POINT (1 1)", "POINT (2 2)"}, f.GetScalars().GetGeometryWktData().GetData())
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		s.Run(tt.name, func() {
-			s.NoError(reorderFieldData(tt.field, indices))
-			tt.assert(tt.field)
-		})
-	}
-}
-
-// reorderFieldData: an index past the scalar payload is reported, not a panic.
-func (s *SearchPipelineSuite) TestReorderFieldDataTimestamptzGeometryTextOutOfBounds() {
-	oob := []int{0, 5}
-
-	fields := []*schemapb.FieldData{
-		{
-			Type:      schemapb.DataType_Timestamptz,
-			FieldName: "ts",
-			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_TimestamptzData{
-					TimestamptzData: &schemapb.TimestamptzArray{Data: []int64{100, 200}},
-				},
-			}},
-		},
-		{
-			Type:      schemapb.DataType_Text,
-			FieldName: "doc",
-			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_StringData{
-					StringData: &schemapb.StringArray{Data: []string{"a", "b"}},
-				},
-			}},
-		},
-		{
-			Type:      schemapb.DataType_Geometry,
-			FieldName: "wkb",
-			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_GeometryData{
-					GeometryData: &schemapb.GeometryArray{Data: [][]byte{{0x01}, {0x02}}},
-				},
-			}},
-		},
-		{
-			Type:      schemapb.DataType_Geometry,
-			FieldName: "wkt",
-			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_GeometryWktData{
-					GeometryWktData: &schemapb.GeometryWktArray{Data: []string{"POINT (1 1)", "POINT (2 2)"}},
-				},
-			}},
-		},
-	}
-
-	for _, field := range fields {
-		err := reorderFieldData(field, oob)
-		s.Error(err, field.GetFieldName())
-		s.Contains(err.Error(), "out of bounds", field.GetFieldName())
-	}
-}
-
-// Issue #54921: ordering by a sortable field while a nullable TIMESTAMPTZ
-// column is among the output fields must reorder that column with the rows.
-func (s *SearchPipelineSuite) TestOrderByOperatorReturnsTimestamptzField() {
-	result := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_IntId{
-					IntId: &schemapb.LongArray{Data: []int64{1, 2, 3, 4}},
-				},
-			},
-			Scores: []float32{0.9, 0.8, 0.7, 0.6},
-			Topks:  []int64{4},
-			FieldsData: []*schemapb.FieldData{
-				{
-					Type:      schemapb.DataType_Int64,
-					FieldName: "id",
-					Field: &schemapb.FieldData_Scalars{
-						Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_LongData{
-								LongData: &schemapb.LongArray{Data: []int64{1, 2, 3, 4}},
-							},
-						},
-					},
-				},
-				{
-					Type:      schemapb.DataType_Timestamptz,
-					FieldName: "created_at_tz",
-					Field: &schemapb.FieldData_Scalars{
-						Scalars: &schemapb.ScalarField{
-							ValidData: []bool{true, false, true, true}, // id 2 is null
-							Data: &schemapb.ScalarField_TimestamptzData{
-								TimestamptzData: &schemapb.TimestamptzArray{Data: []int64{1000, 0, 3000, 4000}},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	op := &orderByOperator{
-		orderByFields: []OrderByField{
-			{FieldName: "id", Ascending: false},
-		},
-		groupByFieldId: -1,
-	}
-
-	outputs, err := op.run(context.Background(), s.span, result)
-	s.NoError(err)
-	sortedResult := outputs[0].(*milvuspb.SearchResults)
-
-	s.Equal([]int64{4, 3, 2, 1}, sortedResult.Results.Ids.GetIntId().Data)
-	s.Equal([]float32{0.6, 0.7, 0.8, 0.9}, sortedResult.Results.Scores)
-
-	tsField := sortedResult.Results.FieldsData[1]
-	s.Equal([]int64{4000, 3000, 0, 1000}, tsField.GetScalars().GetTimestamptzData().Data)
-	s.Equal([]bool{true, true, false, true}, typeutil.GetFieldDataValidData(tsField))
-}
-
-// Group-by on a TIMESTAMPTZ field is allowed (checkGroupByFieldType), so the
-// order_by operator must both detect its groups and reorder the group-by column.
-func (s *SearchPipelineSuite) TestOrderByOperatorWithGroupByTimestamptz() {
-	result := &milvuspb.SearchResults{
-		Results: &schemapb.SearchResultData{
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_IntId{
-					IntId: &schemapb.LongArray{Data: []int64{1, 2, 3, 4, 5}},
-				},
-			},
-			Scores: []float32{0.9, 0.85, 0.8, 0.75, 0.7},
-			Topks:  []int64{5},
-			FieldsData: []*schemapb.FieldData{
-				{
-					Type:      schemapb.DataType_Int64,
-					FieldName: "price",
-					Field: &schemapb.FieldData_Scalars{
-						Scalars: &schemapb.ScalarField{
-							Data: &schemapb.ScalarField_LongData{
-								LongData: &schemapb.LongArray{Data: []int64{30, 25, 10, 20, 15}},
-							},
-						},
-					},
-				},
-			},
-			// Group 1000: ids [1,2], prices [30,25]
-			// Group 2000: ids [3], price [10]
-			// Group 3000: ids [4,5], prices [20,15]
-			GroupByFieldValues: []*schemapb.FieldData{{
-				Type: schemapb.DataType_Timestamptz,
-				Field: &schemapb.FieldData_Scalars{
-					Scalars: &schemapb.ScalarField{
-						Data: &schemapb.ScalarField_TimestamptzData{
-							TimestamptzData: &schemapb.TimestamptzArray{Data: []int64{1000, 1000, 2000, 3000, 3000}},
-						},
-					},
-				},
-			}},
-		},
-	}
-
-	op := &orderByOperator{
-		orderByFields: []OrderByField{
-			{FieldName: "price", Ascending: true},
-		},
-		groupByFieldId: 100,
-		groupSize:      2,
-	}
-
-	outputs, err := op.run(context.Background(), s.span, result)
-	s.NoError(err)
-	sortedResult := outputs[0].(*milvuspb.SearchResults)
-
-	// Groups sorted by their first row's price: 2000 (10) -> 3000 (20) -> 1000 (30).
-	// Rows of one group stay together; treating every row as its own group
-	// would give [3, 5, 4, 2, 1] instead.
-	s.Equal([]int64{3, 4, 5, 1, 2}, sortedResult.Results.Ids.GetIntId().Data)
-	s.Equal([]int64{2000, 3000, 3000, 1000, 1000},
-		sortedResult.Results.GroupByFieldValues[0].GetScalars().GetTimestamptzData().Data)
-}
-
-func (s *SearchPipelineSuite) TestOrderByOperatorPaginatesNullGroupSeparately() {
-	tests := []struct {
-		dataType schemapb.DataType
-		zero     any
-	}{
-		{schemapb.DataType_Bool, false},
-		{schemapb.DataType_Int8, int32(0)},
-		{schemapb.DataType_Int16, int32(0)},
-		{schemapb.DataType_Int32, int32(0)},
-		{schemapb.DataType_Int64, int64(0)},
-		{schemapb.DataType_Timestamptz, int64(0)},
-		{schemapb.DataType_VarChar, ""},
-	}
-	for _, tt := range tests {
-		s.Run(tt.dataType.String(), func() {
-			groups, err := typeutil.NewFieldDataBuilder(tt.dataType, true, 3)
-			s.Require().NoError(err)
-			// The reducer emits two NULL rows followed by a valid zero-valued group.
-			groupValues := groups.Add(nil).Add(nil).Add(tt.zero).Build()
-			ids := []int64{1, 2, 3}
-			result := &milvuspb.SearchResults{Results: &schemapb.SearchResultData{
-				Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{
-					IntId: &schemapb.LongArray{Data: ids},
-				}},
-				Scores: []float32{0.9, 0.8, 0.7},
-				Topks:  []int64{3},
-				FieldsData: []*schemapb.FieldData{{
-					Type:      schemapb.DataType_Int64,
-					FieldName: "id",
-					Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
-						Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: ids}},
-					}},
-				}},
-				GroupByFieldValues: []*schemapb.FieldData{groupValues},
-			}}
-
-			op := &orderByOperator{
-				orderByFields:  []OrderByField{{FieldName: "id", Ascending: true}},
-				groupByFieldId: 100,
-				groupSize:      2,
-				offset:         1,
-				limit:          1,
-			}
-			outputs, err := op.run(context.Background(), s.span, result)
-			s.Require().NoError(err)
-			page := outputs[0].(*milvuspb.SearchResults).GetResults()
-			s.Equal([]int64{3}, page.GetIds().GetIntId().GetData())
-			s.Equal([]int64{1}, page.GetTopks())
-			s.Equal([]bool{true}, typeutil.GetFieldDataValidData(page.GetGroupByFieldValues()[0]))
-		})
-	}
-}
-
-// Test reorderFieldData returns error for unhandled data type
-func (s *SearchPipelineSuite) TestReorderFieldDataUnhandledType() {
-	// Create a field with an unhandled type (None type is not handled)
-	field := &schemapb.FieldData{
-		Type:      schemapb.DataType_None,
-		FieldName: "unknown",
-	}
-
-	indices := []int{0, 1, 2}
-	err := reorderFieldData(field, indices)
-	s.Error(err)
-	s.Contains(err.Error(), "unhandled data type")
 }
 
 // TestNewSearchPipelineWithOrderBy tests that newSearchPipeline correctly routes
@@ -8250,17 +2541,14 @@ func (s *SearchPipelineSuite) TestNewRequeryOperator_WithHighlightDynamicFields(
 		tr:                     timerecord.NewTimeRecorder("test"),
 	}
 
-	op, err := newRequeryOperator(task, nil)
+	op, err := newRequeryOperator(task, task.searchReadBinding())
 	s.NoError(err)
 	s.NotNil(op)
 
-	reqOp, ok := op.(*requeryOperator)
-	s.True(ok)
-
 	// Verify that dynamic fields from highlighter are included in output fields
-	s.Contains(reqOp.outputFieldNames, "title")
-	s.Contains(reqOp.outputFieldNames, "dyn_field1")
-	s.Contains(reqOp.outputFieldNames, "dyn_field2")
+	s.Contains(op.outputFieldNames, "title")
+	s.Contains(op.outputFieldNames, "dyn_field1")
+	s.Contains(op.outputFieldNames, "dyn_field2")
 }
 
 func (s *SearchPipelineSuite) TestNewRequeryOperatorIncludesOrderByOutputFieldNames() {
@@ -8292,10 +2580,10 @@ func (s *SearchPipelineSuite) TestNewRequeryOperatorIncludesOrderByOutputFieldNa
 		tr: timerecord.NewTimeRecorder("test"),
 	}
 
-	op, err := newRequeryOperator(task, nil)
+	op, err := newRequeryOperator(task, task.searchReadBinding())
 	s.NoError(err)
-	reqOp := op.(*requeryOperator)
-	s.ElementsMatch([]string{"title", "price", "metadata", "dynamic_price"}, reqOp.outputFieldNames)
+
+	s.ElementsMatch([]string{"title", "price", "metadata", "dynamic_price"}, op.outputFieldNames)
 }
 
 func (s *SearchPipelineSuite) TestNewRequeryOperator_WithoutHighlighter() {
@@ -8328,22 +2616,19 @@ func (s *SearchPipelineSuite) TestNewRequeryOperator_WithoutHighlighter() {
 		tr:                     timerecord.NewTimeRecorder("test"),
 	}
 
-	op, err := newRequeryOperator(task, nil)
+	op, err := newRequeryOperator(task, task.searchReadBinding())
 	s.NoError(err)
 	s.NotNil(op)
 
-	reqOp, ok := op.(*requeryOperator)
-	s.True(ok)
-
 	// Verify only translated output fields are included
-	s.Equal([]string{"title"}, reqOp.outputFieldNames)
+	s.Equal([]string{"title"}, op.outputFieldNames)
 }
 
 func (s *SearchPipelineSuite) TestNewBuiltInPipelineWithAggCtx() {
 	// searchWithAggPipe now chains searchReduceOp → aggregateOp, so the task
 	// needs a schema with a PK so searchReduceOp's factory can initialize.
 	pkField := &schemapb.FieldSchema{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}
-	aggCtx, err := search_agg.NewContext(1, nil, nil, nil)
+	aggCtx, err := agg.NewContext(1, nil, nil, nil)
 	s.Require().NoError(err)
 	task := &SearchTask{
 		SearchRequest: &internalpb.SearchRequest{IsAdvanced: false},
@@ -8358,12 +2643,12 @@ func (s *SearchPipelineSuite) TestNewBuiltInPipelineWithAggCtx() {
 	pipeline, err := newBuiltInPipeline(task)
 	s.NoError(err)
 	s.NotNil(pipeline)
-	s.Equal(searchWithAggPipe.name, pipeline.name)
+	s.Equal(searchWithAggPipe, pipeline.name)
 }
 
 func (s *SearchPipelineSuite) TestNewSearchPipelineWithAggCtxSkipsEndNode() {
 	pkField := &schemapb.FieldSchema{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}
-	aggCtx, err := search_agg.NewContext(1, nil, nil, nil)
+	aggCtx, err := agg.NewContext(1, nil, nil, nil)
 	s.Require().NoError(err)
 	task := &SearchTask{
 		SearchRequest: &internalpb.SearchRequest{IsAdvanced: false},
@@ -8379,55 +2664,9 @@ func (s *SearchPipelineSuite) TestNewSearchPipelineWithAggCtxSkipsEndNode() {
 	pipeline, err := newSearchPipeline(task)
 	s.NoError(err)
 	s.NotNil(pipeline)
-	s.Equal(searchWithAggPipe.name, pipeline.name)
-	s.Len(pipeline.nodes, len(searchWithAggPipe.nodes))
-}
-
-func (s *SearchPipelineSuite) TestAggregateOperatorRun() {
-	aggCtx, err := search_agg.NewContext(1,
-		[]search_agg.LevelContext{{
-			OwnFieldIDs: []int64{101},
-			Size:        100,
-			Metrics: map[string]search_agg.MetricSpec{
-				"sum_value": {Op: "sum", FieldID: 102, FieldType: schemapb.DataType_Int64},
-			},
-			TopHits: &search_agg.TopHitsConfig{Size: 100},
-			Order:   []search_agg.OrderCriterion{{Key: "_key", Dir: "asc"}},
-		}},
-		nil,
-		[]int64{102},
-	)
-	s.Require().NoError(err)
-	op := &aggregateOperator{aggCtx: aggCtx}
-
-	data := &schemapb.SearchResultData{
-		NumQueries: 1,
-		Topks:      []int64{3},
-		Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{
-			Data: []int64{1, 2, 3},
-		}}},
-		Scores: []float32{0.9, 0.8, 0.7},
-		FieldsData: []*schemapb.FieldData{
-			testutils.GenerateScalarFieldDataWithValue(schemapb.DataType_Int64, "value", 102, []int64{10, 20, 30}),
-		},
-		GroupByFieldValues: []*schemapb.FieldData{
-			testutils.GenerateScalarFieldDataWithValue(schemapb.DataType_VarChar, "brand", 101, []string{"A", "A", "B"}),
-		},
-	}
-
-	// aggregateOp consumes the single reduced *milvuspb.SearchResults produced
-	// upstream by searchReduceOp.
-	reduced := &milvuspb.SearchResults{Status: merr.Success(), Results: data}
-	outputs, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{reduced}, testSearchScoreInfos("IP"))
-	s.NoError(err)
-	s.Len(outputs, 1)
-
-	result := outputs[0].(*milvuspb.SearchResults)
-	s.NotNil(result)
-	s.NotNil(result.GetResults())
-	s.Equal(int64(1), result.GetResults().GetNumQueries())
-	s.Equal([]int64{2}, result.GetResults().GetAggTopks())
-	s.Len(result.GetResults().GetAggBuckets(), 2)
+	s.Equal(searchWithAggPipe, pipeline.name)
+	s.False(pipeline.project)
+	s.Nil(pipeline.highlight)
 }
 
 func (s *SearchPipelineSuite) TestNewRequeryOperator_WithHighlighterNoDynamicFields() {
@@ -8467,220 +2706,12 @@ func (s *SearchPipelineSuite) TestNewRequeryOperator_WithHighlighterNoDynamicFie
 		tr:                     timerecord.NewTimeRecorder("test"),
 	}
 
-	op, err := newRequeryOperator(task, nil)
+	op, err := newRequeryOperator(task, task.searchReadBinding())
 	s.NoError(err)
 	s.NotNil(op)
 
-	reqOp, ok := op.(*requeryOperator)
-	s.True(ok)
-
 	// Verify only translated output fields are included (no dynamic fields added)
-	s.Equal([]string{"title"}, reqOp.outputFieldNames)
-}
-
-// TestPickFieldDataWithNullableSparseVector tests PickFieldData with nullable sparse vector fields.
-// This test ensures that when reordering query results (which may return in different order than requested),
-// nullable sparse vectors are correctly handled using FieldDataIdxComputer to map row indices to data indices.
-func (s *SearchPipelineSuite) TestPickFieldDataWithNullableSparseVector() {
-	// Scenario: Search returns IDs [3, 1, 2], but Query returns them in order [1, 2, 3]
-	// with a nullable sparse vector where row 1 (middle) is null.
-	// PickFieldData should correctly reorder the data to match search result order.
-
-	// Search result IDs (the order we want)
-	searchIDs := &schemapb.IDs{
-		IdField: &schemapb.IDs_IntId{
-			IntId: &schemapb.LongArray{
-				Data: []int64{3, 1, 2}, // Want this order in final result
-			},
-		},
-	}
-
-	// Query returns data in different order: [1, 2, 3]
-	// pkOffset maps each PK to its position in the query result
-	pkOffset := map[any]int{
-		int64(1): 0, // PK 1 is at index 0 in query result
-		int64(2): 1, // PK 2 is at index 1 in query result
-		int64(3): 2, // PK 3 is at index 2 in query result
-	}
-
-	// Create sparse vector data for 3 rows, but row index 1 (PK=2) is null
-	// ValidData: [true, false, true] means row 0 and 2 have data, row 1 is null
-	// Contents only has 2 entries (for the non-null rows)
-	sparseContent0, _ := testutils.GenerateSparseFloatVectorsData(1)
-	sparseContent2, _ := testutils.GenerateSparseFloatVectorsData(1)
-
-	queryFields := []*schemapb.FieldData{
-		{
-			Type:      schemapb.DataType_Int64,
-			FieldName: "pk",
-			FieldId:   100,
-			Field: &schemapb.FieldData_Scalars{
-				Scalars: &schemapb.ScalarField{
-					Data: &schemapb.ScalarField_LongData{
-						LongData: &schemapb.LongArray{
-							Data: []int64{1, 2, 3}, // Query result order
-						},
-					},
-				},
-			},
-		},
-		{
-			Type:      schemapb.DataType_SparseFloatVector,
-			FieldName: "sparse_vec",
-			FieldId:   101,
-			Field: &schemapb.FieldData_Vectors{
-				Vectors: &schemapb.VectorField{
-					ValidData: []bool{true, false, true}, // Row 1 is null
-					Dim:       700,
-					Data: &schemapb.VectorField_SparseFloatVector{
-						SparseFloatVector: &schemapb.SparseFloatArray{
-							Dim:      700,
-							Contents: [][]byte{sparseContent0[0], sparseContent2[0]}, // Only 2 entries for non-null rows
-						},
-					},
-				},
-			},
-		},
-	}
-
-	// Call PickFieldData - this should NOT panic
-	result, err := PickFieldData(searchIDs, pkOffset, queryFields, nil, 12345)
-	s.NoError(err)
-	s.NotNil(result)
-	s.Len(result, 2)
-
-	// Verify PK field is reordered correctly: [3, 1, 2]
-	pkData := result[0].GetScalars().GetLongData().GetData()
-	s.Equal([]int64{3, 1, 2}, pkData)
-
-	// Verify sparse vector ValidData is reordered correctly
-	// Original ValidData: [true, false, true] for rows [1, 2, 3]
-	// After reorder to [3, 1, 2]: ValidData should be [true, true, false]
-	sparseValidData := typeutil.GetFieldDataValidData(result[1])
-	s.Equal([]bool{true, true, false}, sparseValidData)
-
-	// Verify sparse vector Contents has correct number of entries (2 non-null values)
-	sparseContents := result[1].GetVectors().GetSparseFloatVector().GetContents()
-	s.Len(sparseContents, 2)
-}
-
-// TestPickFieldDataWithAllNullSparseVector tests PickFieldData when all sparse vector values are null.
-func (s *SearchPipelineSuite) TestPickFieldDataWithAllNullSparseVector() {
-	searchIDs := &schemapb.IDs{
-		IdField: &schemapb.IDs_IntId{
-			IntId: &schemapb.LongArray{
-				Data: []int64{2, 1},
-			},
-		},
-	}
-
-	pkOffset := map[any]int{
-		int64(1): 0,
-		int64(2): 1,
-	}
-
-	queryFields := []*schemapb.FieldData{
-		{
-			Type:      schemapb.DataType_Int64,
-			FieldName: "pk",
-			FieldId:   100,
-			Field: &schemapb.FieldData_Scalars{
-				Scalars: &schemapb.ScalarField{
-					Data: &schemapb.ScalarField_LongData{
-						LongData: &schemapb.LongArray{
-							Data: []int64{1, 2},
-						},
-					},
-				},
-			},
-		},
-		{
-			Type:      schemapb.DataType_SparseFloatVector,
-			FieldName: "sparse_vec",
-			FieldId:   101,
-			Field: &schemapb.FieldData_Vectors{
-				Vectors: &schemapb.VectorField{
-					ValidData: []bool{false, false}, // All null
-					Dim:       700,
-					Data: &schemapb.VectorField_SparseFloatVector{
-						SparseFloatVector: &schemapb.SparseFloatArray{
-							Dim:      700,
-							Contents: [][]byte{}, // Empty - all null
-						},
-					},
-				},
-			},
-		},
-	}
-
-	result, err := PickFieldData(searchIDs, pkOffset, queryFields, nil, 12345)
-	s.NoError(err)
-	s.NotNil(result)
-
-	// All should still be null after reorder
-	sparseValidData := typeutil.GetFieldDataValidData(result[1])
-	s.Equal([]bool{false, false}, sparseValidData)
-	s.Len(result[1].GetVectors().GetSparseFloatVector().GetContents(), 0)
-}
-
-func (s *SearchPipelineSuite) TestPickFieldDataWithNullableSparseVectorMissingValidData() {
-	searchIDs := &schemapb.IDs{
-		IdField: &schemapb.IDs_IntId{
-			IntId: &schemapb.LongArray{Data: []int64{2, 1}},
-		},
-	}
-	pkOffset := map[any]int{
-		int64(1): 0,
-		int64(2): 1,
-	}
-	schema := &schemapb.CollectionSchema{
-		Fields: []*schemapb.FieldSchema{
-			{
-				FieldID:      100,
-				Name:         "pk",
-				DataType:     schemapb.DataType_Int64,
-				IsPrimaryKey: true,
-			},
-			{
-				FieldID:  101,
-				Name:     "sparse_vec",
-				DataType: schemapb.DataType_SparseFloatVector,
-				Nullable: true,
-			},
-		},
-	}
-	queryFields := []*schemapb.FieldData{
-		{
-			Type:      schemapb.DataType_Int64,
-			FieldName: "pk",
-			FieldId:   100,
-			Field: &schemapb.FieldData_Scalars{
-				Scalars: &schemapb.ScalarField{
-					Data: &schemapb.ScalarField_LongData{
-						LongData: &schemapb.LongArray{Data: []int64{1, 2}},
-					},
-				},
-			},
-		},
-		{
-			Type:      schemapb.DataType_SparseFloatVector,
-			FieldName: "sparse_vec",
-			FieldId:   101,
-			Field: &schemapb.FieldData_Vectors{
-				Vectors: &schemapb.VectorField{
-					Data: &schemapb.VectorField_SparseFloatVector{
-						SparseFloatVector: &schemapb.SparseFloatArray{},
-					},
-				},
-			},
-		},
-	}
-
-	result, err := PickFieldData(searchIDs, pkOffset, queryFields, schema, 12345)
-	s.NoError(err)
-	s.Equal([]int64{2, 1}, result[0].GetScalars().GetLongData().GetData())
-	s.Equal([]bool{false, false}, typeutil.GetFieldDataValidData(result[1]))
-	s.Empty(result[1].GetVectors().GetSparseFloatVector().GetContents())
+	s.Equal([]string{"title"}, op.outputFieldNames)
 }
 
 func (s *SearchPipelineSuite) TestFunctionScoreDuplicateInputs() {
@@ -8708,8 +2739,8 @@ func (s *SearchPipelineSuite) TestFunctionScoreDuplicateInputs() {
 					result.Scores = []float32{0.8, 0.2}
 					result.FieldsData = []*schemapb.FieldData{{FieldId: 101, FieldName: "price", Type: schemapb.DataType_Int64, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{10, 20}}}}}}}
 				}
-				op := rerankOperator{nq: 1, topK: 2, roundDecimal: -1, collSchema: schema, rerankMeta: meta}
-				outputs, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{{Results: result}}, testSearchScoreInfos("IP"))
+				op := testRankSpec(s.T(), frame.RerankSpec{NQ: 1, Limit: 2, RoundDecimal: -1, Schema: schema}, meta)
+				outputs, err := testRank(context.Background(), op, []*milvuspb.SearchResults{{Results: result}}, testSearchScoreInfos("IP"))
 				if ranker == "decay" {
 					s.ErrorIs(err, merr.ErrParameterInvalid)
 					s.ErrorContains(err, "requires exactly 1 input field")
@@ -8717,7 +2748,7 @@ func (s *SearchPipelineSuite) TestFunctionScoreDuplicateInputs() {
 				} else {
 					s.Require().NoError(err)
 					s.Require().Len(outputs, 1)
-					s.Equal([]int64{rows}, outputs[0].(*milvuspb.SearchResults).GetResults().GetTopks())
+					s.Equal([]int64{rows}, outputs[0].GetResults().GetTopks())
 				}
 			})
 		}
@@ -8744,8 +2775,6 @@ func TestHybridRewrittenScoreCollapse(t *testing.T) {
 				}}),
 				queryInfos: []*planpb.QueryInfo{{}, {}},
 			}
-			reduceOp, err := newHybridSearchReduceOperator(task, nil)
-			require.NoError(t, err)
 			inputs := []*internalpb.SearchResults{{IsAdvanced: true, SubResults: []*internalpb.SubSearchResults{
 				{ReqIndex: 0, MetricType: "L2", NumQueries: 1, TopK: 3, ResultData: &schemapb.SearchResultData{
 					NumQueries: 1, TopK: 3, Topks: []int64{2}, Ids: testSearchResultIDs(2, 1), Scores: []float32{60, 10}, ElementIndices: &schemapb.LongArray{Data: []int64{0, 0}},
@@ -8758,27 +2787,26 @@ func TestHybridRewrittenScoreCollapse(t *testing.T) {
 					NumQueries: 1, TopK: 3, Topks: []int64{1}, Ids: testSearchResultIDs(1), Scores: []float32{90}, ElementIndices: &schemapb.LongArray{Data: []int64{1}},
 				}},
 			}}}
-			span := trace.SpanFromContext(t.Context())
-			reduced, err := reduceOp.run(t.Context(), span, inputs)
+			reduced, err := testReduce(t.Context(), task, inputs)
 			require.NoError(t, err)
-			infos := reduced[1].([]searchScoreInfo)
+			infos := reduced.Scores
 			require.Equal(t, []searchScoreInfo{newSearchScoreInfo("L2", true), newSearchScoreInfo("L2", false)}, infos)
-			collapse, err := newElementBestCollapseOperator(task, nil)
+			collapsed, err := runSearchStage(t.Context(), reduced, func(input dag.Ref[*frame.SearchFrame]) dag.Node[*frame.SearchFrame] {
+				return nodes.ElementCollapseNode("collapse", input, task.hybridSubSearchInfos)
+			})
 			require.NoError(t, err)
-			collapsed, err := collapse.run(t.Context(), span, reduced...)
-			require.NoError(t, err)
-			results := collapsed[0].([]*milvuspb.SearchResults)
+			results := testSearchResults(collapsed)
 			require.Equal(t, []int64{1, 2}, results[0].Results.GetIds().GetIntId().GetData())
 			require.Equal(t, []float32{90, 60}, results[0].Results.Scores)
 			require.Nil(t, results[0].Results.ElementIndices)
 			require.Equal(t, []float32{1, 2}, results[1].Results.Scores)
 
-			rerank := &rerankOperator{nq: 1, topK: 1, roundDecimal: -1, rerankMeta: &legacyRerankMeta{legacyParams: []*commonpb.KeyValuePair{
+			rerank := testRankSpec(t, frame.RerankSpec{NQ: 1, Limit: 1, RoundDecimal: -1}, &legacyRerankMeta{legacyParams: []*commonpb.KeyValuePair{
 				{Key: "strategy", Value: "weighted"}, {Key: "params", Value: `{"weights":[1,1],"norm_score":false}`},
-			}}}
-			fused, err := rerank.run(t.Context(), span, results, infos)
+			}})
+			fused, err := testRank(t.Context(), rerank, results, infos)
 			require.NoError(t, err)
-			result := fused[0].(*milvuspb.SearchResults).Results
+			result := fused[0].Results
 			require.Equal(t, []int64{1}, result.GetIds().GetIntId().GetData())
 			// Mixed directions convert the untouched L2 distance via 1 - 2*atan(d)/pi.
 			require.Equal(t, []float32{90.5}, result.Scores)
@@ -8798,8 +2826,8 @@ func TestElementCollapseSumEligibilityUsesOriginalMetric(t *testing.T) {
 						}
 						// When the request and field omit the metric, PreExecute
 						// defers this check until QueryNode returns the metric.
-						require.NoError(t, validateElementCollapseMetricType(config, ""))
-						preExecuteErr := validateElementCollapseMetricType(config, metricType)
+						require.NoError(t, frame.ValidateElementCollapseMetricType(config, ""))
+						preExecuteErr := frame.ValidateElementCollapseMetricType(config, metricType)
 						data := &schemapb.SearchResultData{
 							NumQueries: 1, TopK: 2, Topks: []int64{2},
 							Ids: testSearchResultIDs(1, 1), Scores: []float32{90, 10},
@@ -8808,9 +2836,10 @@ func TestElementCollapseSumEligibilityUsesOriginalMetric(t *testing.T) {
 						if empty {
 							data = &schemapb.SearchResultData{NumQueries: 1, Topks: []int64{0}}
 						}
-						op := &elementBestCollapseOperator{configs: []elementCollapseConfig{config}}
-						out, err := op.run(t.Context(), trace.SpanFromContext(t.Context()),
-							[]*milvuspb.SearchResults{{Results: data}}, []searchScoreInfo{newSearchScoreInfo(metricType, rewritten)})
+						f := testReducedFrame([]*milvuspb.SearchResults{{Results: data}}, []searchScoreInfo{newSearchScoreInfo(metricType, rewritten)})
+						out, err := runSearchStage(t.Context(), f, func(input dag.Ref[*frame.SearchFrame]) dag.Node[*frame.SearchFrame] {
+							return nodes.ElementCollapseNode("collapse", input, []frame.HybridSubSearchInfo{{Collapse: config}})
+						})
 						if metricType == "L2" {
 							require.ErrorIs(t, preExecuteErr, merr.ErrParameterInvalid)
 							require.ErrorIs(t, err, merr.ErrParameterInvalid)
@@ -8819,7 +2848,7 @@ func TestElementCollapseSumEligibilityUsesOriginalMetric(t *testing.T) {
 							require.NoError(t, preExecuteErr)
 							require.NoError(t, err)
 							if !empty {
-								require.Equal(t, []float32{100}, out[0].([]*milvuspb.SearchResults)[0].Results.Scores)
+								require.Equal(t, []float32{100}, out.Results[0].Scores)
 							}
 						}
 					})

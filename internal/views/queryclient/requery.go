@@ -3,24 +3,12 @@ package queryclient
 import (
 	"context"
 
-	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
-	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 )
 
-// ShardPlan holds the Phase 1 result for a shard, retained for use
-// in Requery stages that dispatch QueryOnView using the same view version and MVCC.
-type ShardPlan struct {
-	walReplica       *types.PChannelInfoAssigned
-	plannedRetrieve  *internalpb.RetrieveRequest // effective first-pass request for percentile
-	Selections       []*viewpb.QueryPlanWorkNode
-	ExecutionSummary *viewpb.ExecutionSummary
-	ShardID          qviews.ShardID
-	Version          *viewpb.QueryViewVersion
-	Mvcc             *viewpb.QueryPlanMVCC
-	WorkNodes        []qviews.WorkNode
-}
+// ShardPlan remains available to callers of the legacy client.
+type ShardPlan = frame.ShardPlan
 
 // RequeryRunner handles the Requery stage of the query pipeline.
 // It extracts PKs from results, dispatches QueryOnView to the original

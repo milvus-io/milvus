@@ -22,8 +22,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
 )
 
 func TestPipelineTrace_NewEnabled(t *testing.T) {
@@ -40,7 +40,7 @@ func TestPipelineTrace_NilReceiverSafety(t *testing.T) {
 	var tr *PipelineTrace
 	// None of these should panic.
 	tr.Set("key", "value")
-	tr.TraceMsg("any_op", opMsg{})
+	tr.traceOutput("any_op", nil)
 	tr.LogIfEnabled(context.Background(), "test")
 	assert.Equal(t, "", tr.String())
 }
@@ -193,7 +193,7 @@ func TestFieldDataLen(t *testing.T) {
 
 // --- helper ---
 
-func makeSearchResultsForTrace(topks []int64, ids []int64, gbv *schemapb.FieldData) *milvuspb.SearchResults {
+func makeSearchResultsForTrace(topks []int64, ids []int64, gbv *schemapb.FieldData) *schemapb.SearchResultData {
 	results := &schemapb.SearchResultData{
 		Topks: topks,
 		Ids: &schemapb.IDs{
@@ -207,17 +207,17 @@ func makeSearchResultsForTrace(topks []int64, ids []int64, gbv *schemapb.FieldDa
 	if gbv != nil {
 		results.GroupByFieldValues = []*schemapb.FieldData{gbv}
 	}
-	return &milvuspb.SearchResults{Results: results}
+	return results
 }
 
 // --- TraceMsg: searchReduceOp ---
 
 func TestTraceMsg_SearchReduce_NoGroupBy(t *testing.T) {
 	tr := newPipelineTrace(true)
-	results := []*milvuspb.SearchResults{
+	results := []*schemapb.SearchResultData{
 		makeSearchResultsForTrace([]int64{3}, []int64{1, 2, 3}, nil),
 	}
-	tr.TraceMsg(searchReduceOp, opMsg{reducedMsgKey: results})
+	tr.traceOutput(searchReduceOp, &frame.SearchFrame{Results: results})
 	s := tr.String()
 	assert.Contains(t, s, "topks")
 	assert.Contains(t, s, "totalIDs")
@@ -234,10 +234,10 @@ func TestTraceMsg_SearchReduce_WithGroupBy(t *testing.T) {
 			},
 		},
 	}
-	results := []*milvuspb.SearchResults{
+	results := []*schemapb.SearchResultData{
 		makeSearchResultsForTrace([]int64{3}, []int64{1, 2, 3}, gbv),
 	}
-	tr.TraceMsg(searchReduceOp, opMsg{reducedMsgKey: results})
+	tr.traceOutput(searchReduceOp, &frame.SearchFrame{Results: results})
 	s := tr.String()
 	assert.Contains(t, s, "groupByCards")
 	assert.Contains(t, s, "groupByRows")
@@ -245,16 +245,16 @@ func TestTraceMsg_SearchReduce_WithGroupBy(t *testing.T) {
 
 func TestTraceMsg_SearchReduce_WrongType(t *testing.T) {
 	tr := newPipelineTrace(true)
-	tr.TraceMsg(searchReduceOp, opMsg{reducedMsgKey: "bad"})
+	tr.traceOutput(searchReduceOp, "bad")
 	assert.Equal(t, "", tr.String())
 }
 
 func TestTraceMsg_HybridSearchReduce(t *testing.T) {
 	tr := newPipelineTrace(true)
-	results := []*milvuspb.SearchResults{
+	results := []*schemapb.SearchResultData{
 		makeSearchResultsForTrace([]int64{2}, []int64{1, 2}, nil),
 	}
-	tr.TraceMsg(hybridSearchReduceOp, opMsg{reducedMsgKey: results})
+	tr.traceOutput(hybridSearchReduceOp, &frame.SearchFrame{Results: results})
 	assert.Contains(t, tr.String(), "topks")
 }
 
@@ -263,13 +263,13 @@ func TestTraceMsg_HybridSearchReduce(t *testing.T) {
 func TestTraceMsg_Rerank(t *testing.T) {
 	tr := newPipelineTrace(true)
 	result := makeSearchResultsForTrace([]int64{2}, []int64{1, 2}, nil)
-	tr.TraceMsg(rerankOp, opMsg{rankResultMsgKey: result})
+	tr.traceOutput(rerankOp, &frame.SearchFrame{Results: []*schemapb.SearchResultData{result}})
 	assert.Contains(t, tr.String(), "rerank.topks")
 }
 
 func TestTraceMsg_Rerank_WrongType(t *testing.T) {
 	tr := newPipelineTrace(true)
-	tr.TraceMsg(rerankOp, opMsg{rankResultMsgKey: "bad"})
+	tr.traceOutput(rerankOp, "bad")
 	assert.Equal(t, "", tr.String())
 }
 
@@ -278,13 +278,13 @@ func TestTraceMsg_Rerank_WrongType(t *testing.T) {
 func TestTraceMsg_End(t *testing.T) {
 	tr := newPipelineTrace(true)
 	result := makeSearchResultsForTrace([]int64{2}, []int64{1, 2}, nil)
-	tr.TraceMsg(endOp, opMsg{pipelineOutput: result})
+	tr.traceOutput(endOp, &frame.SearchFrame{Results: []*schemapb.SearchResultData{result}})
 	assert.Contains(t, tr.String(), "end.topks")
 }
 
 func TestTraceMsg_End_WrongType(t *testing.T) {
 	tr := newPipelineTrace(true)
-	tr.TraceMsg(endOp, opMsg{pipelineOutput: "bad"})
+	tr.traceOutput(endOp, "bad")
 	assert.Equal(t, "", tr.String())
 }
 
@@ -303,7 +303,7 @@ func TestTraceMsg_Requery(t *testing.T) {
 			},
 		},
 	}
-	tr.TraceMsg(requeryOp, opMsg{fieldsMsgKey: fields})
+	tr.traceOutput(requeryOp, &frame.FieldBatch{Fields: fields})
 	s := tr.String()
 	assert.Contains(t, s, "requery.fields")
 	assert.Contains(t, s, "requery.rows")
@@ -311,13 +311,13 @@ func TestTraceMsg_Requery(t *testing.T) {
 
 func TestTraceMsg_Requery_EmptyFields(t *testing.T) {
 	tr := newPipelineTrace(true)
-	tr.TraceMsg(requeryOp, opMsg{fieldsMsgKey: []*schemapb.FieldData{}})
+	tr.traceOutput(requeryOp, &frame.FieldBatch{Fields: []*schemapb.FieldData{}})
 	assert.Contains(t, tr.String(), "requery.fields=0")
 }
 
 func TestTraceMsg_Requery_WrongType(t *testing.T) {
 	tr := newPipelineTrace(true)
-	tr.TraceMsg(requeryOp, opMsg{fieldsMsgKey: "bad"})
+	tr.traceOutput(requeryOp, "bad")
 	assert.Equal(t, "", tr.String())
 }
 
@@ -339,7 +339,7 @@ func TestTraceMsg_Organize(t *testing.T) {
 		},
 		{}, // empty batch — rows=0
 	}
-	tr.TraceMsg(organizeOp, opMsg{organizedFieldsMsgKey: batches})
+	tr.traceOutput(organizeOp, &frame.SearchFrame{Results: []*schemapb.SearchResultData{{FieldsData: batches[0]}, {FieldsData: batches[1]}}})
 	s := tr.String()
 	assert.Contains(t, s, "organize[0]")
 	assert.Contains(t, s, "organize[1]")
@@ -347,7 +347,7 @@ func TestTraceMsg_Organize(t *testing.T) {
 
 func TestTraceMsg_Organize_WrongType(t *testing.T) {
 	tr := newPipelineTrace(true)
-	tr.TraceMsg(organizeOp, opMsg{organizedFieldsMsgKey: "bad"})
+	tr.traceOutput(organizeOp, "bad")
 	assert.Equal(t, "", tr.String())
 }
 
@@ -355,7 +355,7 @@ func TestTraceMsg_Organize_WrongType(t *testing.T) {
 
 func TestTraceMsg_UnknownOp(t *testing.T) {
 	tr := newPipelineTrace(true)
-	tr.TraceMsg("no_such_op", opMsg{})
+	tr.traceOutput("no_such_op", nil)
 	assert.Equal(t, "", tr.String())
 }
 

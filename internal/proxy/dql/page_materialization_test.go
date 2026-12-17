@@ -22,25 +22,75 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/queryutil"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // Keep the original plain Proxy operator graph as the integration oracle. It
 // includes schema complementation, internal-timestamp removal and final output
 // projection, so testing the new operator alone cannot satisfy this comparison.
-func legacyPlainPagePipeline(schema *schemapb.CollectionSchema, mode reduce.IReduceType, limit, offset int64) *QueryPipeline {
+type legacyPagePipeline struct {
+	pipeline *queryutil.Pipeline
+	schema   *schemapb.CollectionSchema
+}
+
+func legacyPlainPagePipeline(schema *schemapb.CollectionSchema, mode reduce.IReduceType, limit, offset int64) *legacyPagePipeline {
 	b := queryutil.NewPipelineBuilder("legacy-proxy-page-oracle")
-	b.Add(queryutil.OpReduceByPK, in(), ch(chanReduced), queryutil.NewSortAndCheckPKOperator(mode, schema))
-	b.Add(queryutil.OpSlice, ch(chanReduced), ch(chanSliced), queryutil.NewSliceOperator(limit, offset))
-	b.Add("complement_fields", ch(chanSliced), out(), newComplementFieldOperator(schema))
-	return &QueryPipeline{pipeline: b.Build(), schema: schema, outputFieldIDs: []int64{100, 101}}
+	b.Add(queryutil.OpReduceByPK, []string{queryutil.PipelineInput}, []string{"reduced"}, queryutil.NewSortAndCheckPKOperator(mode, schema))
+	b.Add(queryutil.OpSlice, []string{"reduced"}, []string{"sliced"}, queryutil.NewSliceOperator(limit, offset))
+	b.Add("complement_fields", []string{"sliced"}, []string{queryutil.PipelineOutput}, newComplementFieldOperator(schema))
+	return &legacyPagePipeline{pipeline: b.Build(), schema: schema}
+}
+
+func (p *legacyPagePipeline) Execute(ctx context.Context, results []*internalpb.RetrieveResults) (*milvuspb.QueryResults, error) {
+	msg, err := p.pipeline.Run(ctx, trace.SpanFromContext(ctx), queryutil.OpMsg{queryutil.PipelineInput: results})
+	if err != nil {
+		return nil, err
+	}
+	proxy := &QueryPipeline{schema: p.schema, outputFieldIDs: []int64{100, 101}}
+	return proxy.queryResults(msg[queryutil.PipelineOutput].(*internalpb.RetrieveResults))
+}
+
+// newComplementFieldOperator sets FieldName/Type/IsDynamic from schema and
+// drops the internal timestamp column. Used for non-aggregation queries.
+func newComplementFieldOperator(schema *schemapb.CollectionSchema) queryutil.Operator {
+	return queryutil.NewLambdaOperator("complement_fields", func(ctx context.Context, span trace.Span, inputs ...any) ([]any, error) {
+		result := inputs[0].(*internalpb.RetrieveResults)
+		if result == nil {
+			return []any{result}, nil
+		}
+
+		for _, fd := range result.GetFieldsData() {
+			if fd == nil {
+				continue
+			}
+			field := typeutil.GetField(schema, fd.GetFieldId())
+			if field != nil {
+				fd.FieldName = field.GetName()
+				fd.Type = field.GetDataType()
+				fd.IsDynamic = field.GetIsDynamic()
+			}
+		}
+
+		// Drop internal timestamp column (FieldID=1).
+		for i := 0; i < len(result.FieldsData); i++ {
+			if result.FieldsData[i] != nil && result.FieldsData[i].FieldId == common.TimeStampField {
+				result.FieldsData = append(result.FieldsData[:i], result.FieldsData[i+1:]...)
+				i--
+			}
+		}
+
+		return []any{result}, nil
+	})
 }
 
 func proxyPageInputs(single, elements bool) []*internalpb.RetrieveResults {

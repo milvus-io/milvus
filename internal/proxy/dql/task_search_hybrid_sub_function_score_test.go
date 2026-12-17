@@ -22,7 +22,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -348,18 +347,14 @@ func TestHybridSubBoostSurvivesFusion(t *testing.T) {
 			}
 			task, err := newSubBoostSearchTask(t, request)
 			require.NoError(t, err)
-
-			span := trace.SpanFromContext(task.ctx)
-			reduceOp, err := newHybridSearchReduceOperator(task, nil)
-			require.NoError(t, err)
-			reduced, err := reduceOp.run(task.ctx, span, []*internalpb.SearchResults{{IsAdvanced: true, SubResults: tc.legs}})
+			reduced, err := testReduce(task.ctx, task, []*internalpb.SearchResults{{IsAdvanced: true, SubResults: tc.legs}})
 			require.NoError(t, err)
 
-			rerankOp, err := newRerankOperator(task, nil)
+			rerankOp, err := searchRerankSpec(task)
 			require.NoError(t, err)
-			fused, err := rerankOp.run(task.ctx, span, reduced...)
+			fused, err := testRank(task.ctx, rerankOp, testSearchResults(reduced), reduced.Scores)
 			require.NoError(t, err)
-			result := fused[0].(*milvuspb.SearchResults).GetResults()
+			result := fused[0].GetResults()
 			assert.Equal(t, tc.want, result.GetIds().GetIntId().GetData())
 		})
 	}
@@ -418,27 +413,23 @@ func TestHybridSubBoostUnderL2PinsCurrentBehavior(t *testing.T) {
 			Scores: []float32{0.9, 0.8, 0.7, 0.6, 0.1},
 		},
 	}
-
-	span := trace.SpanFromContext(task.ctx)
-	reduceOp, err := newHybridSearchReduceOperator(task, nil)
-	require.NoError(t, err)
-	reduced, err := reduceOp.run(task.ctx, span, []*internalpb.SearchResults{{IsAdvanced: true, SubResults: []*internalpb.SubSearchResults{l2Leg, ipLeg}}})
+	reduced, err := testReduce(task.ctx, task, []*internalpb.SearchResults{{IsAdvanced: true, SubResults: []*internalpb.SubSearchResults{l2Leg, ipLeg}}})
 	require.NoError(t, err)
 
-	legs := reduced[0].([]*milvuspb.SearchResults)
+	legs := testSearchResults(reduced)
 	l2Result := legs[0].GetResults()
 	assert.Equal(t, []int64{1, 2, 3, 4, 0}, l2Result.GetIds().GetIntId().GetData())
 	assert.InDeltaSlice(t, []float32{0.3, 0.4, 0.5, 0.6, 20}, l2Result.GetScores(), 1e-6,
 		"reduce restores the boosted L2 scores to distances")
-	scoreInfos := reduced[1].([]searchScoreInfo)
+	scoreInfos := reduced.Scores
 	assert.Equal(t, metric.L2, scoreInfos[0].MetricType)
-	assert.False(t, scoreInfos[0].Rewritten)
+	assert.False(t, scoreInfos[0].ScoreRewritten)
 
-	rerankOp, err := newRerankOperator(task, nil)
+	rerankOp, err := searchRerankSpec(task)
 	require.NoError(t, err)
-	fused, err := rerankOp.run(task.ctx, span, reduced...)
+	fused, err := testRank(task.ctx, rerankOp, testSearchResults(reduced), reduced.Scores)
 	require.NoError(t, err)
-	result := fused[0].(*milvuspb.SearchResults).GetResults()
+	result := fused[0].GetResults()
 	assert.Equal(t, []int64{1, 2, 3, 4, 0}, result.GetIds().GetIntId().GetData(),
 		"the boosted row ends up last after fusion")
 }

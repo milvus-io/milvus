@@ -2786,8 +2786,11 @@ func handleIfSearchByPKForTest(ctx context.Context, node *Proxy, request *milvus
 	if err != nil {
 		return nil, nil, err
 	}
-	validData, err := node.transformSearchByPK(ctx, request, preflight)
-	return validData, nil, err
+	packed, err := node.transformSearchByPK(ctx, request, preflight)
+	if err != nil || packed == nil {
+		return nil, nil, err
+	}
+	return packed.ValidData, nil, nil
 }
 
 // searchByPKTestSchema builds a two-field schema: int64 PK "id" and a
@@ -2955,7 +2958,7 @@ func TestHandleIfSearchByPK_PreservesInputIDOrderForVarCharPK(t *testing.T) {
 	})
 }
 
-// validData is consumed positionally by adjustSearchResultsForNullVectors, so
+// validData is consumed positionally by ExpandNullVectorsNode, so
 // it must follow the request's ID order too, not the query result's PK order.
 func TestHandleIfSearchByPK_PreservesInputIDOrderForValidData(t *testing.T) {
 	metacache.MockWriteSchemaForTest(t)
@@ -3104,7 +3107,7 @@ func searchByPKBM25QueryResult(pks []int64, texts []string, validData []bool) *m
 // A nullable BM25 input column keeps an empty-string slot for a null row. The
 // placeholder group must carry only the searchable texts, in request order,
 // so that Nq equals the number of true entries in validData -- the contract
-// adjustSearchResultsForNullVectors re-expands the result blocks from.
+// ExpandNullVectorsNode re-expands the result blocks from.
 func TestHandleIfSearchByPK_CompactsNullableBM25Text(t *testing.T) {
 	metacache.MockWriteSchemaForTest(t)
 	mockey.PatchConvey("TestHandleIfSearchByPK_CompactsNullableBM25Text", t, func() {

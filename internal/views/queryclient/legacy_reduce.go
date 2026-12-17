@@ -5,10 +5,10 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
-	"github.com/milvus-io/milvus/internal/featureusage"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/util/reduce"
+	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -166,13 +166,6 @@ func mergeLegacyCosts(costs []*internalpb.CostAggregation) *internalpb.CostAggre
 	return result
 }
 
-// Metrics own their bit allocation. Only known statistics-pruning facts map to
-// SegmentPrune usage; partition filtering and unknown summary bits do not.
 func executionSummaryFeatureBits(summary *viewpb.ExecutionSummary) uint64 {
-	const pruningMask uint32 = 1<<viewpb.GlobalOptimizerExecutionSummary_PrunedByScalarFiltering | 1<<viewpb.GlobalOptimizerExecutionSummary_PrunedByVectorFiltering
-	if summary.GetGlobalOptimizer().GetFlags()&pruningMask != 0 {
-		bit, _ := featureusage.ExecBit(featureusage.FeatureSegmentPrune)
-		return bit
-	}
-	return 0
+	return frame.ExecutionSummaryFeatureBits(summary)
 }

@@ -17,8 +17,6 @@
 package dql
 
 import (
-	"math"
-
 	"github.com/milvus-io/milvus/pkg/v3/common"
 )
 
@@ -61,9 +59,6 @@ const (
 	GroupByFieldsKey       = "group_by_fields"
 	OrderByFieldsKey       = "order_by_fields"
 	PipelineTraceKey       = "pipeline_trace"
-
-	// minFloat32 minimum float.
-	minFloat32 = -1 * float32(math.MaxFloat32)
 
 	RankTypeKey      = "strategy"
 	RRFParamsKey     = "k"

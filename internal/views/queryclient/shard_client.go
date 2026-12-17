@@ -971,7 +971,7 @@ func (s *shardViewQueryClient) executeShard(
 func retainShardPlan(response *viewpb.PlannedQuery, shardID qviews.ShardID, workNodes []qviews.WorkNode, walReplica *types.PChannelInfoAssigned) *ShardPlan {
 	plan := response.GetPlan()
 	retained := &ShardPlan{
-		walReplica:       walReplica,
+		WALReplica:       walReplica,
 		ShardID:          shardID,
 		Version:          plan.Version,
 		Mvcc:             plan.GetMvcc(),
@@ -980,7 +980,7 @@ func retainShardPlan(response *viewpb.PlannedQuery, shardID qviews.ShardID, work
 		ExecutionSummary: response.GetExecutionSummary(),
 	}
 	if request := plan.GetLegacyRetrieveRequest(); request != nil && agg.HasPercentile(request.GetAggregates()) {
-		retained.plannedRetrieve = request
+		retained.PlannedRetrieve = request
 	}
 	return retained
 }

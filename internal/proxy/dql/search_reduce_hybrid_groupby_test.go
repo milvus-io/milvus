@@ -22,7 +22,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -31,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
+	"github.com/milvus-io/milvus/internal/views/queryclient/nodes"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -65,7 +65,6 @@ func TestHybridGroupByWithoutRequeryAcrossShards(t *testing.T) {
 				strategy, params = "weighted", `{"weights": [0.3, 0.7]}`
 			}
 			ctx := context.Background()
-			span := trace.SpanFromContext(ctx)
 			schema := &schemapb.CollectionSchema{
 				Name: "hybrid_group_by",
 				Fields: []*schemapb.FieldSchema{
@@ -209,11 +208,9 @@ func TestHybridGroupByWithoutRequeryAcrossShards(t *testing.T) {
 				}
 			}
 
-			reducer, err := newHybridSearchReduceOperator(task, nil)
+			reduced, err := testReduce(ctx, task, wireResults)
 			require.NoError(t, err)
-			reduced, err := reducer.run(ctx, span, wireResults)
-			require.NoError(t, err)
-			results := reduced[0].([]*milvuspb.SearchResults)
+			results := testSearchResults(reduced)
 			for reqIdx, result := range results {
 				require.Equal(t, []int64{3, 3}, result.Results.Topks)
 				expectedIDs := []int64{10, 20, 40, 30, 50, 60}
@@ -263,27 +260,25 @@ func TestHybridGroupByWithoutRequeryAcrossShards(t *testing.T) {
 			streamed, scoreInfos, err := task.consumeHybridResultStreams(streams, func(*internalpb.SearchResults) {})
 			require.NoError(t, err)
 			for i := range results {
-				fillFieldNames(task.schema.CollectionSchema, streamed[i].GetResults())
+				streamed[i].Results = nodes.WithFieldNames(task.schema.CollectionSchema, streamed[i].GetResults())
 				require.True(t, proto.Equal(results[i].GetResults(), streamed[i].GetResults()), "batch=%s\nstream=%s", results[i].GetResults(), streamed[i].GetResults())
 			}
-			ranker, err := newRerankOperator(task, nil)
+			ranker, err := searchRerankSpec(task)
 			require.NoError(t, err)
-			ranked, err := ranker.run(ctx, span, reduced...)
+			ranked, err := testRank(ctx, ranker, testSearchResults(reduced), reduced.Scores)
 			require.NoError(t, err)
-			streamRanked, err := ranker.run(ctx, span, streamed, scoreInfos)
+			streamRanked, err := testRank(ctx, ranker, streamed, scoreInfos)
 			require.NoError(t, err)
-			require.True(t, proto.Equal(ranked[0].(*milvuspb.SearchResults), streamRanked[0].(*milvuspb.SearchResults)))
-			assembler, err := newHybridAssembleOperator(task, nil)
-			require.NoError(t, err)
-			var assembled []any
+			require.True(t, proto.Equal(ranked[0], streamRanked[0]))
+			var assembled *milvuspb.SearchResults
 			require.NotPanics(t, func() {
-				assembled, err = assembler.run(ctx, span, results, ranked[0])
+				assembled, err = testAssemble(ctx, task.GetCollectionID(), task.hybridElementLevel, results, ranked[0])
 			})
 			require.NoError(t, err)
-			streamAssembled, err := assembler.run(ctx, span, streamed, streamRanked[0])
+			streamAssembled, err := testAssemble(ctx, task.GetCollectionID(), task.hybridElementLevel, streamed, streamRanked[0])
 			require.NoError(t, err)
-			require.True(t, proto.Equal(assembled[0].(*milvuspb.SearchResults), streamAssembled[0].(*milvuspb.SearchResults)))
-			result := assembled[0].(*milvuspb.SearchResults).GetResults()
+			require.True(t, proto.Equal(assembled, streamAssembled))
+			result := assembled.GetResults()
 			require.Equal(t, []int64{3, 3}, result.GetTopks())
 			ids := result.GetIds().GetIntId().GetData()
 			var fromFirst, fromSecond bool

@@ -22,6 +22,8 @@ import (
 	"github.com/milvus-io/milvus/internal/util/exprutil"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
+	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
+	"github.com/milvus-io/milvus/internal/views/queryclient/nodes"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -438,40 +440,49 @@ func (dr *DeleteRunner) prepareQuery(ctx context.Context) ([]byte, error) {
 	return serializedPlan, nil
 }
 
-func (dr *DeleteRunner) queryByView(ctx context.Context) (*queryclient.LegacyQueryResult, error) {
+func (dr *DeleteRunner) queryByView(ctx context.Context) (*frame.QueryBatch, error) {
 	// A delete must retrieve every match, without the ordinary query limit.
 	dr.plan.GetQuery().Limit = typeutil.Unlimited
 	serializedPlan, err := dr.prepareQuery(ctx)
 	if err != nil {
 		return nil, err
 	}
-	result, err := dr.viewQueryClient.Legacy().Query(ctx, &queryclient.LegacyQueryRequest{
-		Schema:      dr.schema.CollectionSchema,
-		BarrierMVCC: dr.ts,
-		Req: &internalpb.RetrieveRequest{
-			Base: commonpbutil.NewMsgBase(
-				commonpbutil.WithMsgType(commonpb.MsgType_Retrieve),
-				commonpbutil.WithMsgID(dr.msgID),
-				commonpbutil.WithSourceID(paramtable.GetNodeID()),
-			),
-			ReqID:                 paramtable.GetNodeID(),
-			DbID:                  dr.dbID,
-			CollectionID:          dr.collectionID,
-			PartitionIDs:          dr.partitionIDs,
-			SchemaVersion:         dr.schema.GetVersion(),
-			SerializedExprPlan:    serializedPlan,
-			OutputFieldsId:        dr.plan.GetOutputFieldIds(),
-			ConsistencyLevel:      dr.req.GetConsistencyLevel(),
-			GuaranteeTimestamp:    dql.ParseGuaranteeTsFromConsistency(dr.ts, dr.ts, dr.req.GetConsistencyLevel()),
-			Limit:                 typeutil.Unlimited,
-			QueryLabel:            metrics.DeleteQueryLabel,
-			CollectQueryReadUsage: dr.queryUsage != nil,
-		},
-	})
-	if err != nil {
-		return nil, dql.QueryViewLoadError(ctx, dr.node, dr.collectionID, dr.partitionIDs, err)
+	req := &internalpb.RetrieveRequest{
+		Base: commonpbutil.NewMsgBase(
+			commonpbutil.WithMsgType(commonpb.MsgType_Retrieve),
+			commonpbutil.WithMsgID(dr.msgID),
+			commonpbutil.WithSourceID(paramtable.GetNodeID()),
+		),
+		ReqID:                 paramtable.GetNodeID(),
+		DbID:                  dr.dbID,
+		CollectionID:          dr.collectionID,
+		PartitionIDs:          dr.partitionIDs,
+		SchemaVersion:         dr.schema.GetVersion(),
+		SerializedExprPlan:    serializedPlan,
+		OutputFieldsId:        dr.plan.GetOutputFieldIds(),
+		ConsistencyLevel:      dr.req.GetConsistencyLevel(),
+		GuaranteeTimestamp:    dql.ParseGuaranteeTsFromConsistency(dr.ts, dr.ts, dr.req.GetConsistencyLevel()),
+		Limit:                 typeutil.Unlimited,
+		QueryLabel:            metrics.DeleteQueryLabel,
+		CollectQueryReadUsage: dr.queryUsage != nil,
 	}
-	return result, nil
+	scan := nodes.BatchQueryScanNode{
+		ID: "query_scan",
+		Plan: frame.CompiledQueryPlan{
+			Request: req, Purpose: frame.QueryDML,
+			Binding: &frame.ReadBinding{
+				DBName: dr.req.GetDbName(), ResolvedCollectionName: dr.req.GetCollectionName(),
+				CollectionID: dr.collectionID, PartitionIDs: dr.partitionIDs, ReadSchema: dr.schema.CollectionSchema,
+				BarrierMVCC: dr.ts, ConsistencyLevel: req.GetConsistencyLevel(), GuaranteeTimestamp: req.GetGuaranteeTimestamp(),
+			},
+		},
+		Scanner: queryclient.LegacyScanner{LegacyClient: dr.viewQueryClient.Legacy()},
+		Classify: func(ctx context.Context, err error) error {
+			return dql.QueryViewLoadError(ctx, dr.node, dr.collectionID, dr.partitionIDs, err)
+		},
+	}
+	result, err := scan.Run(ctx, nil, nil)
+	return result.Output, err
 }
 
 func (dr *DeleteRunner) complexDelete(ctx context.Context) error {
@@ -486,7 +497,7 @@ func (dr *DeleteRunner) complexDelete(ctx context.Context) error {
 	// TODO: use a streaming QueryView interface when available. Materialize the
 	// complete batch before producing any deletes, so query retries have no
 	// write side effects and failed/oversized reads cannot silently delete a prefix.
-	var result *queryclient.LegacyQueryResult
+	var result *frame.QueryBatch
 	err := queryRunner.RetryRead(ctx, dr.req.GetDbName(), dr.req.GetCollectionName(), func(ctx context.Context) error {
 		if dr.readAttempted {
 			// Refresh the read schema and rebuild the plan for this collection.
@@ -509,9 +520,10 @@ func (dr *DeleteRunner) complexDelete(ctx context.Context) error {
 	if dr.queryUsage != nil {
 		usage = &internalpb.QueryReadUsage{}
 	}
+	complete := nodes.RequireCompleteBatchNode{Purpose: "complex delete"}
 	for _, batch := range result.Results {
-		if batch.GetHasMoreResult() {
-			return merr.WrapErrServiceInternalMsg("incomplete QueryView batch for complex delete")
+		if err := complete.Check(batch); err != nil {
+			return err
 		}
 		if usage != nil {
 			if err := querymeter.AddReadUsage(usage, batch.GetCostAggregation().GetQueryReadUsage()); err != nil {

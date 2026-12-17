@@ -32,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	typeutil2 "github.com/milvus-io/milvus/internal/util/typeutil"
+	"github.com/milvus-io/milvus/internal/views/queryclient/nodes"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
@@ -492,111 +493,9 @@ func reconstructStructFieldDataForQuery(results *milvuspb.QueryResults, schema *
 	results.OutputFields = outputFields
 }
 
-func extractFieldsFromResults(results []*schemapb.FieldData, timezone string, fieldList []string) error {
-	targetLocation, err := time.LoadLocation(timezone)
-	if err != nil {
-		mlog.Error(context.TODO(), "invalid timezone", mlog.String("timezone", timezone), mlog.Err(err))
-		return merr.WrapErrParameterInvalidMsg("got invalid timezone: %s", timezone)
-	}
-
-	for _, fieldData := range results {
-		if fieldData.GetType() != schemapb.DataType_Timestamptz {
-			continue
-		}
-
-		scalarField := fieldData.GetScalars()
-		if scalarField == nil || scalarField.GetTimestamptzData() == nil {
-			if longData := scalarField.GetLongData(); longData != nil && len(longData.GetData()) > 0 {
-				mlog.Warn(context.TODO(), "field data is not Timestamptz data, but found LongData instead", mlog.String("fieldName", fieldData.GetFieldName()))
-				return merr.WrapErrParameterInvalidMsg("field data for '%s' is not Timestamptz data", fieldData.GetFieldName())
-			}
-			continue
-		}
-
-		utcTimestamps := scalarField.GetTimestamptzData().GetData()
-		extractedResults := make([]*schemapb.ScalarField, 0, len(fieldList))
-
-		for _, ts := range utcTimestamps {
-			t := time.UnixMicro(ts).UTC()
-			localTime := t.In(targetLocation)
-
-			values, err := extractFields(localTime, fieldList)
-			if err != nil {
-				return err
-			}
-			valuesScalarField := &schemapb.ScalarField_LongData{
-				LongData: &schemapb.LongArray{
-					Data: values,
-				},
-			}
-			extractedResults = append(extractedResults, &schemapb.ScalarField{
-				Data: valuesScalarField,
-			})
-		}
-
-		fieldData.GetScalars().Data = &schemapb.ScalarField_ArrayData{
-			ArrayData: &schemapb.ArrayArray{
-				Data:        extractedResults,
-				ElementType: schemapb.DataType_Int64,
-			},
-		}
-		fieldData.Type = schemapb.DataType_Array
-	}
-	return nil
-}
-
-func timestamptzUTC2IsoStr(results []*schemapb.FieldData, colTimezone string) error {
-	location, err := time.LoadLocation(colTimezone)
-	if err != nil {
-		mlog.Error(context.TODO(), "invalid timezone", mlog.String("timezone", colTimezone), mlog.Err(err))
-		return merr.WrapErrParameterInvalidMsg("got invalid default timezone: %s", colTimezone)
-	}
-
-	for _, fieldData := range results {
-		if fieldData.GetType() != schemapb.DataType_Timestamptz {
-			continue
-		}
-
-		scalarField := fieldData.GetScalars()
-
-		// Guard against nil scalars or missing timestamp data
-		if scalarField == nil || scalarField.GetTimestamptzData() == nil {
-			if longData := scalarField.GetLongData(); longData != nil && len(longData.GetData()) > 0 {
-				mlog.Warn(context.TODO(), "field data is not Timestamptz data", mlog.String("fieldName", fieldData.GetFieldName()))
-				return merr.WrapErrParameterInvalidMsg("field data for '%s' is not Timestamptz data", fieldData.GetFieldName())
-			}
-			// Handle the case of an empty field (e.g., all nulls), skip if no data to process.
-			continue
-		}
-
-		utcTimestamps := scalarField.GetTimestamptzData().GetData()
-		isoStrings := make([]string, len(utcTimestamps))
-
-		// CORE CHANGE: Use the optimized formatting function
-		for i, ts := range utcTimestamps {
-			// 1. Convert Unix Microsecond (UTC) to a time.Time object (still in UTC).
-			t := time.UnixMicro(ts).UTC()
-
-			// 2. Adjust the time object to the target location.
-			localTime := t.In(location)
-
-			// 3. Format using the optimized logic (max 6 digits, no trailing zeros)
-			isoStrings[i] = timestamptz.FormatTimeMicroWithoutTrailingZeros(localTime)
-		}
-
-		// Replace the TimestamptzData with the new StringData in place.
-		fieldData.GetScalars().Data = &schemapb.ScalarField_StringData{
-			StringData: &schemapb.StringArray{
-				Data: isoStrings,
-			},
-		}
-	}
-	return nil
-}
-
 // FormatTimestamptzFields converts internal TIMESTAMPTZ values to query-result strings.
 func FormatTimestamptzFields(results []*schemapb.FieldData, colTimezone string) error {
-	return timestamptzUTC2IsoStr(results, colTimezone)
+	return nodes.FormatTimeFields(context.TODO(), results, colTimezone, nil)
 }
 
 func validateNQLimit(limit int64) error {
@@ -613,103 +512,8 @@ func getBM25FunctionOfAnnsField(fieldID int64, functions []*schemapb.FunctionSch
 	})
 }
 
-func extractFields(t time.Time, fieldList []string) ([]int64, error) {
-	extractedValues := make([]int64, 0, len(fieldList))
-	for _, field := range fieldList {
-		var val int64
-		switch strings.ToLower(field) {
-		case common.TszYear:
-			val = int64(t.Year())
-		case common.TszMonth:
-			val = int64(t.Month())
-		case common.TszDay:
-			val = int64(t.Day())
-		case common.TszHour:
-			val = int64(t.Hour())
-		case common.TszMinute:
-			val = int64(t.Minute())
-		case common.TszSecond:
-			val = int64(t.Second())
-		case common.TszMicrosecond:
-			val = int64(t.Nanosecond() / 1000)
-		default:
-			return nil, merr.WrapErrParameterInvalidMsg("unsupported field for extraction: %s, fields should be seprated by ',' or ' '", field)
-		}
-		extractedValues = append(extractedValues, val)
-	}
-	return extractedValues, nil
-}
-
-func reconstructStructFieldData(
-	fieldsData []*schemapb.FieldData,
-	outputFields []string,
-	schema *schemapb.CollectionSchema,
-) ([]*schemapb.FieldData, []string) {
-	if len(outputFields) == 1 && outputFields[0] == "count(*)" {
-		return fieldsData, outputFields
-	}
-
-	if len(schema.StructArrayFields) == 0 {
-		return fieldsData, outputFields
-	}
-
-	regularFieldIDs := make(map[int64]interface{})
-	subFieldToStructMap := make(map[int64]int64)
-	groupedStructFields := make(map[int64][]*schemapb.FieldData)
-	structFieldNames := make(map[int64]string)
-	reconstructedOutputFields := make([]string, 0, len(fieldsData))
-
-	// record all regular field IDs
-	for _, field := range schema.Fields {
-		regularFieldIDs[field.GetFieldID()] = nil
-	}
-
-	// build the mapping from sub-field ID to struct field ID
-	for _, structField := range schema.StructArrayFields {
-		for _, subField := range structField.GetFields() {
-			subFieldToStructMap[subField.GetFieldID()] = structField.GetFieldID()
-		}
-		structFieldNames[structField.GetFieldID()] = structField.GetName()
-	}
-
-	newFieldsData := make([]*schemapb.FieldData, 0, len(fieldsData))
-	for _, field := range fieldsData {
-		fieldID := field.GetFieldId()
-		if _, ok := regularFieldIDs[fieldID]; ok {
-			newFieldsData = append(newFieldsData, field)
-			reconstructedOutputFields = append(reconstructedOutputFields, field.GetFieldName())
-		} else if structFieldID, ok := subFieldToStructMap[fieldID]; ok {
-			groupedStructFields[structFieldID] = append(groupedStructFields[structFieldID], field)
-		} else {
-			newFieldsData = append(newFieldsData, field)
-			reconstructedOutputFields = append(reconstructedOutputFields, field.GetFieldName())
-		}
-	}
-
-	for structFieldID, fields := range groupedStructFields {
-		// Restore original field names (from "structName[fieldName]" to "fieldName")
-		// for the user-facing response.
-		for _, field := range fields {
-			originalName, err := extractOriginalFieldName(field.FieldName)
-			if err != nil {
-				mlog.Error(context.TODO(), "failed to extract original field name from struct field",
-					mlog.String("fieldName", field.FieldName),
-					mlog.Err(err))
-			} else {
-				field.FieldName = originalName
-			}
-		}
-
-		newFieldsData = append(newFieldsData, &schemapb.FieldData{
-			FieldName: structFieldNames[structFieldID],
-			FieldId:   structFieldID,
-			Type:      schemapb.DataType_ArrayOfStruct,
-			Field:     &schemapb.FieldData_StructArrays{StructArrays: &schemapb.StructArrayField{Fields: fields}},
-		})
-		reconstructedOutputFields = append(reconstructedOutputFields, structFieldNames[structFieldID])
-	}
-
-	return newFieldsData, reconstructedOutputFields
+func reconstructStructFieldData(fieldsData []*schemapb.FieldData, outputFields []string, schema *schemapb.CollectionSchema) ([]*schemapb.FieldData, []string) {
+	return nodes.ReconstructStructFieldData(context.TODO(), fieldsData, outputFields, schema)
 }
 
 // enableMultipleVectorFields indicates whether to enable multiple vector fields.
@@ -724,39 +528,4 @@ func GetColTimezone(colInfo *collectionInfo) string {
 		timezone = common.DefaultTimezone
 	}
 	return timezone
-}
-
-func extractOriginalFieldName(transformedName string) (string, error) {
-	idx := strings.Index(transformedName, "[")
-	if idx == -1 {
-		return "", merr.WrapErrParameterInvalidMsg("not a transformed struct field name: %s", transformedName)
-	}
-
-	if !strings.HasSuffix(transformedName, "]") {
-		return "", merr.WrapErrParameterInvalidMsg("invalid struct field format: %s, missing closing bracket", transformedName)
-	}
-
-	if idx == 0 {
-		return "", merr.WrapErrParameterInvalidMsg("invalid struct field format: %s, missing struct name", transformedName)
-	}
-
-	fieldName := transformedName[idx+1 : len(transformedName)-1]
-	if fieldName == "" {
-		return "", merr.WrapErrParameterInvalidMsg("invalid struct field format: %s, empty field name", transformedName)
-	}
-
-	return fieldName, nil
-}
-
-func reconstructStructFieldDataForSearch(results *milvuspb.SearchResults, schema *schemapb.CollectionSchema) {
-	if results.Results == nil {
-		return
-	}
-	fieldsData, outputFields := reconstructStructFieldData(
-		results.Results.FieldsData,
-		results.Results.OutputFields,
-		schema,
-	)
-	results.Results.FieldsData = fieldsData
-	results.Results.OutputFields = outputFields
 }

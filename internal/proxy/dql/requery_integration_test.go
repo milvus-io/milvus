@@ -145,9 +145,9 @@ func TestSearchTask_Requery(t *testing.T) {
 			}, segcore.StorageCost{}, nil
 		})
 
-		op, err := newRequeryOperator(qt, nil)
+		op, err := newRequeryOperator(qt, qt.searchReadBinding())
 		assert.NoError(t, err)
-		queryResult, storageCost, err := op.(*requeryOperator).requery(ctx, nil, qt.result.Results.Ids, outputFields)
+		queryResult, storageCost, err := op.requery(ctx, nil, qt.result.Results.Ids, outputFields)
 		assert.NoError(t, err)
 		assert.Equal(t, int64(0), storageCost.ScannedRemoteBytes)
 		assert.Equal(t, int64(0), storageCost.ScannedTotalBytes)
@@ -176,7 +176,7 @@ func TestSearchTask_Requery(t *testing.T) {
 			node:    node,
 		}
 
-		_, err := newRequeryOperator(qt, nil)
+		_, err := newRequeryOperator(qt, qt.searchReadBinding())
 		assert.Error(t, err)
 	})
 
@@ -217,9 +217,9 @@ func TestSearchTask_Requery(t *testing.T) {
 			return nil, segcore.StorageCost{}, errors.New("mock requery failure")
 		})
 
-		op, err := newRequeryOperator(qt, nil)
+		op, err := newRequeryOperator(qt, qt.searchReadBinding())
 		assert.NoError(t, err)
-		_, _, err = op.(*requeryOperator).requery(ctx, nil, &schemapb.IDs{}, []string{})
+		_, _, err = op.requery(ctx, nil, &schemapb.IDs{}, []string{})
 		assert.Error(t, err)
 	})
 }
@@ -287,10 +287,10 @@ func TestSearchTask_RequeryKeepsSearchTimestamp(t *testing.T) {
 				tr:      timerecord.NewTimeRecorder("search"),
 				node:    &namespaceRequeryMockNode{},
 			}
-			op, err := newRequeryOperator(searchTask, nil)
+			op, err := newRequeryOperator(searchTask, searchTask.searchReadBinding())
 			require.NoError(t, err)
 			ids := &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1}}}}
-			_, _, err = op.(*requeryOperator).requery(ctx, nil, ids, []string{"id"})
+			_, _, err = op.requery(ctx, nil, ids, []string{"id"})
 			require.NoError(t, err)
 			require.NotNil(t, requeryTask)
 
