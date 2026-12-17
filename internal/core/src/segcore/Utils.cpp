@@ -1647,6 +1647,10 @@ MakeSealedIndexRegistration(const LoadIndexInfo& info) {
                         ? info.index_family == index::families::kNgram
                         : type != info.index_params.end() &&
                               type->second == index::NGRAM_INDEX_TYPE;
+    const bool is_fmindex = !info.index_family.empty()
+                                ? info.index_family == index::families::kFmIndex
+                                : type != info.index_params.end() &&
+                                      type->second == index::FMINDEX_INDEX_TYPE;
     if (info.field_type == DataType::JSON) {
         const auto path = info.index_params.find(JSON_PATH);
         const auto cast = info.index_params.find(JSON_CAST_TYPE);
@@ -1676,6 +1680,7 @@ MakeSealedIndexRegistration(const LoadIndexInfo& info) {
     }
     registration.kind = IsVectorDataType(info.field_type) ? IndexKind::Vector
                         : is_ngram                        ? IndexKind::Ngram
+                        : is_fmindex                      ? IndexKind::FmIndex
                                                           : IndexKind::Scalar;
     // DataCoord-set pk_indexed segments carry the fixed STL_SORT PK lookup
     // index type in the system-reserved index-param key (design 20261119,

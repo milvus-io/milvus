@@ -16,6 +16,7 @@
 
 #include "index/scalar/fmindex/FmIndexReader.h"
 
+#include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <limits>
@@ -75,6 +76,27 @@ NonNullBitmap(const FmIndexStorage& storage) {
     auto result = storage.NullBitmap().clone();
     result.flip();
     return result;
+}
+
+bool
+HasUsableCondition(const RegexLiteralCondition& condition) {
+    using Op = RegexLiteralCondition::Op;
+    switch (condition.op) {
+        case Op::True:
+            return false;
+        case Op::Literal:
+            return !condition.literal.empty();
+        case Op::And:
+            return std::any_of(condition.children.begin(),
+                               condition.children.end(),
+                               HasUsableCondition);
+        case Op::Or:
+            return !condition.children.empty() &&
+                   std::all_of(condition.children.begin(),
+                               condition.children.end(),
+                               HasUsableCondition);
+    }
+    return false;
 }
 
 }  // namespace
@@ -305,16 +327,14 @@ FmIndex::FmIndex(std::shared_ptr<cachinglayer::CacheSlot<FmIndexStorage>> slot,
 
 IndexMetadata
 FmIndex::Metadata() const {
+    const ReaderCaps caps{.pattern_match = true,
+                          .condition_tree_candidates = true};
     if (const auto* storage =
             std::get_if<std::shared_ptr<const FmIndexStorage>>(&storage_)) {
-        return {{.pattern_match = true},
-                Domain::Row,
-                (*storage)->ValueType(),
-                (*storage)->Count()};
+        return {caps, Domain::Row, (*storage)->ValueType(), (*storage)->Count()};
     }
     const auto& cached = std::get<CachedStorage>(storage_);
-    return {
-        {.pattern_match = true}, Domain::Row, cached.value_type, cached.count};
+    return {caps, Domain::Row, cached.value_type, cached.count};
 }
 
 std::shared_ptr<const FmIndexStorage>
@@ -533,6 +553,86 @@ FmIndexReader::ShouldUseForOp(PatternOp op, std::string_view pattern) const {
            index_->cost_ratio_ * static_cast<double>(storage.TotalTokens());
 }
 
+bool
+FmIndexReader::CanHandleConditionTree(
+    const RegexLiteralCondition& condition) const {
+    if (condition.IsTrue() ||
+        condition.NodeCount() > RegexLiteralCondition::kMaxNodes ||
+        !HasUsableCondition(condition)) {
+        return false;
+    }
+    const auto& pin = GetStorage();
+    const auto& storage = *pin;
+    double occurrences = 0;
+    const auto selected = condition.Select(
+        [&](const std::string& literal) {
+            return storage.Engine().Count(Bytes(literal), literal.size());
+        },
+        occurrences);
+    if (selected.IsTrue()) {
+        return false;
+    }
+    if (occurrences == 0) {
+        return true;
+    }
+    return occurrences * static_cast<double>(storage.Engine().sa_sample_rate()) <
+           index_->cost_ratio_ * static_cast<double>(storage.TotalTokens());
+}
+
+void
+FmIndexReader::ConditionTreeCandidates(const RegexLiteralCondition& condition,
+                                       TargetBitmap& candidates) const {
+    AssertInfo(condition.NodeCount() <= RegexLiteralCondition::kMaxNodes &&
+                   HasUsableCondition(condition),
+               "FM-index cannot handle the requested condition tree");
+    const auto& pin = GetStorage();
+    const auto& storage = *pin;
+    AssertInfo(static_cast<int64_t>(candidates.size()) == storage.Count(),
+               "FM-index candidates size {} disagrees with count {}",
+               candidates.size(),
+               storage.Count());
+    if (storage.Count() == 0 || candidates.none()) {
+        return;
+    }
+    double occurrences = 0;
+    const auto selected = condition.Select(
+        [&](const std::string& literal) {
+            return storage.Engine().Count(Bytes(literal), literal.size());
+        },
+        occurrences);
+    AssertInfo(!selected.IsTrue(),
+               "FM-index selected condition tree must not be True");
+    if (occurrences == 0) {
+        candidates.reset();
+        return;
+    }
+    const auto rows = static_cast<uint64_t>(storage.Count());
+    const auto& nulls = storage.NullBitmap();
+    TargetBitmap hits(static_cast<size_t>(rows), false);
+    auto collect_literal = [&](const std::string& literal) {
+        AssertInfo(!literal.empty(),
+                   "FM-index condition literal must not be empty");
+        storage.Engine().VisitMatchingDocs(
+            Bytes(literal), literal.size(), [&](uint64_t row) {
+                if (row < rows && candidates[row] && !nulls[row]) {
+                    hits.set(static_cast<size_t>(row));
+                }
+            });
+    };
+    if (selected.op == RegexLiteralCondition::Op::Literal) {
+        collect_literal(selected.literal);
+    } else {
+        AssertInfo(selected.op == RegexLiteralCondition::Op::Or,
+                   "FM-index selected condition must be Literal or Or");
+        for (const auto& child : selected.children) {
+            AssertInfo(child.op == RegexLiteralCondition::Op::Literal,
+                       "FM-index selected Or child must be Literal");
+            collect_literal(child.literal);
+        }
+    }
+    candidates = std::move(hits);
+}
+
 TargetBitmap
 FmIndexReader::IsNull() const {
     return GetStorage()->NullBitmap().clone();
@@ -594,27 +694,8 @@ FmIndexReader::MatchGuardAccepts(std::string_view pattern) const {
 
 bool
 FmIndexReader::RegexGuardAccepts(std::string_view pattern) const {
-    auto condition =
-        PartialRegexMatcher::PrepareIndexCondition(std::string(pattern));
-    if (condition.IsTrue()) {
-        return false;
-    }
-    const auto& pin = GetStorage();
-    const auto& storage = *pin;
-    double occurrences;
-    condition.Select(
-        [&](const std::string& literal) {
-            return storage.Engine().Count(Bytes(literal), literal.size());
-        },
-        occurrences);
-    if (occurrences == 0) {
-        return true;
-    }
-    // Counts belong to this index and upper-bound locate work, including every
-    // selected OR branch. Like the LIKE guard, this does not price raw reads.
-    return occurrences *
-               static_cast<double>(storage.Engine().sa_sample_rate()) <
-           index_->cost_ratio_ * static_cast<double>(storage.TotalTokens());
+    return CanHandleConditionTree(
+        PartialRegexMatcher::PrepareIndexCondition(std::string(pattern)));
 }
 
 int64_t

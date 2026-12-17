@@ -64,11 +64,11 @@ FMIndex::Build(const std::vector<std::string_view>& docs,
     const size_t len = static_cast<size_t>(internal_len);
 
     // Suffix array is built with 32-bit indices under 2 GiB (compact) and 64-bit
-    // indices at or above it. Only the astronomically large 2^63 ceiling is a
-    // hard error.
+    // indices at or above it. The length including the sentinel must fit int64.
     const bool use64 = force_wide || len >= (static_cast<size_t>(INT32_MAX));
-    if (len >= (static_cast<size_t>(1) << 63)) {
-        throw std::length_error("FMIndex: corpus too large (>= 2^63 bytes)");
+    if (len >= static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
+        throw std::length_error(
+            "FMIndex: corpus and sentinel exceed int64 capacity");
     }
     sa_sample_rate_ = sa_sample_rate == 0 ? 1 : sa_sample_rate;
     // block_bytes -> words_per_block (8 B = one 64-bit word). Require a
@@ -131,13 +131,12 @@ FMIndex::Build(const std::vector<std::string_view>& docs,
 
     const size_t m = len + 1;  // + trailing sentinel
     // 2. Materialize the dense-id symbol text t (content ids, separators id 1,
-    //    trailing sentinel id 0) and build the SA. The compact path uses int32
-    //    text + int32 SA in releasable scratch mappings. The SA is later
-    //    overwritten with BWT symbols, so no separate BWT allocation overlaps
-    //    the 4x text + 4x SA window.
+    //    trailing sentinel id 0) and build the SA in releasable scratch arrays.
+    //    Use the same width for the text and the suffix positions.
     ScratchArray<int32_t> t32(use64 ? 0 : m);
     ScratchArray<int32_t> sa32(use64 ? 0 : m + kSuffixArrayExtraSpace);
-    std::vector<int64_t> t64, sa64;
+    ScratchArray<int64_t> t64(use64 ? m : 0);
+    ScratchArray<int64_t> sa64(use64 ? m + kSuffixArrayExtraSpace : 0);
     std::vector<uint16_t> bwt;
     auto fill_symbols = [&](auto* t) {
         size_t pos = 0;
@@ -150,10 +149,9 @@ FMIndex::Build(const std::vector<std::string_view>& docs,
         t[pos] = 0;  // trailing sentinel (pos == len == m-1)
     };
     if (use64) {
-        t64.resize(m);
         fill_symbols(t64.data());
-        sa64 = build_suffix_array_symbols64(
-            t64.data(), m, static_cast<int64_t>(sigma_));
+        build_suffix_array_symbols64(
+            t64.data(), m, static_cast<int64_t>(sigma_), sa64.data());
     } else {
         fill_symbols(t32.data());
         build_suffix_array_symbols32(
@@ -165,8 +163,7 @@ FMIndex::Build(const std::vector<std::string_view>& docs,
                      : static_cast<uint64_t>(sa32[i]);
     };
 
-    // 3. Sample the SA before its compact-path storage is repurposed. Build keeps
-    //    sampled
+    // 3. Sample the SA before its storage is repurposed. Build keeps sampled
     //    positions 4 bytes wide below 4 GiB, matching the serialized format,
     //    instead of temporarily widening every sample to uint64.
     BitVector samp(m);
@@ -193,30 +190,24 @@ FMIndex::Build(const std::vector<std::string_view>& docs,
     sampled_bv_ = std::move(samp);
     FMIX_MEM("after sampling");
 
-    // 4. Build the BWT. On the compact path, overwrite each consumed SA entry
-    //    with its uint16 BWT symbol, release the text mapping, then narrow the SA
-    //    scratch into the final BWT vector. The extra sequential narrowing pass
-    //    is cheaper than a random in-place permutation and keeps peak RSS below
-    //    the original text+SA+BWT window.
+    // 4. Repurpose the SA for BWT symbols and release the text before
+    // allocating the narrow BWT consumed by the wavelet matrix.
+    auto build_bwt = [&](auto& text, auto& sa) {
+        for (size_t i = 0; i < m; ++i) {
+            const auto v = sa[i];
+            sa[i] = v == 0 ? 0 : text[static_cast<size_t>(v - 1)];
+        }
+        text.release();
+        bwt.resize(m);
+        for (size_t i = 0; i < m; ++i) {
+            bwt[i] = static_cast<uint16_t>(sa[i]);
+        }
+        sa.release();
+    };
     if (use64) {
-        bwt.resize(m);
-        for (size_t i = 0; i < m; ++i) {
-            const uint64_t v = static_cast<uint64_t>(sa64[i]);
-            bwt[i] = v == 0 ? uint16_t{0} : static_cast<uint16_t>(t64[v - 1]);
-        }
-        std::vector<int64_t>().swap(t64);
-        std::vector<int64_t>().swap(sa64);
+        build_bwt(t64, sa64);
     } else {
-        for (size_t i = 0; i < m; ++i) {
-            const int32_t v = sa32[i];
-            sa32[i] = v == 0 ? 0 : t32[static_cast<size_t>(v - 1)];
-        }
-        t32.release();
-        bwt.resize(m);
-        for (size_t i = 0; i < m; ++i) {
-            bwt[i] = static_cast<uint16_t>(sa32[i]);
-        }
-        sa32.release();
+        build_bwt(t32, sa32);
     }
     FMIX_MEM("after BWT");
 
@@ -685,7 +676,7 @@ inline std::vector<uint64_t>
 FMIndex::locateInternal(const uint8_t* pattern, size_t plen) const {
     if (plen == 0) {
         return {};  // empty pattern: no document-scoped hits (matches
-            // FuzzyMatchingDocs); a raw Count still reports m positions.
+        // FuzzyMatchingDocs); a raw Count still reports m positions.
     }
     auto r = BackwardSearch(pattern, plen);
     std::vector<uint64_t> out;

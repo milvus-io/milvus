@@ -158,11 +158,11 @@ func (it *indexBuildTask) GetTaskResource() taskcommon.Resource {
 				// The index params do not need the schema. An FM-index peaks at
 				// several times its field, above the generic factor on the whole
 				// segment, so bound it with the FM-index model on the field's
-				// upper bound without a schema: its recorded size, or the whole
-				// segment.
+				// logical payload when known. Retry a schema-less fallback.
 				fieldID := it.indexMeta.GetFieldIDByIndexID(it.CollectionID, it.IndexID)
-				bound := taskresource.EstimateFieldSize(segment, nil, fieldID)
-				return taskresource.FMIndex(EstimateFMIndexBuildPeakBytes(bound, segment.GetNumOfRows(), indexParams)), false
+				bound := taskresource.EstimateFieldPayloadSize(segment, nil, fieldID)
+				_, known := meta.SegmentFieldLogicalSizes(segment.SegmentInfo).GetFields()[fieldID]
+				return taskresource.FMIndex(EstimateFMIndexBuildPeakBytes(bound, segment.GetNumOfRows(), indexParams)), known
 			}
 			return taskresource.Index(taskresource.EstimateSegmentSize(segment, nil), false), false
 		}
@@ -171,7 +171,11 @@ func (it *indexBuildTask) GetTaskResource() taskcommon.Resource {
 		}
 		isVectorIndex := vecindexmgr.GetVecIndexMgrInstance().IsVecIndex(indexType)
 		fieldID := it.indexMeta.GetFieldIDByIndexID(it.CollectionID, it.IndexID)
-		fieldSize := taskresource.EstimateFieldSize(segment, coll.Schema, fieldID)
+		estimate := taskresource.EstimateFieldSize
+		if indexType == indexparamcheck.IndexFMINDEX {
+			estimate = taskresource.EstimateFieldPayloadSize
+		}
+		fieldSize := estimate(segment, coll.Schema, fieldID)
 		if fieldSize <= 0 {
 			if _, known := meta.SegmentFieldLogicalSizes(segment.SegmentInfo).GetFields()[fieldID]; !known {
 				return taskresource.Default(), false

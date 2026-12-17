@@ -34,6 +34,7 @@
 #include "index/scalar/json/JsonProjectedIndexArtifact.h"
 #include "index/scalar/bitmap/BitmapIndexReader.h"
 #include "storage/artifact/LocalDirectory.h"
+#include "index/contracts/query/IConditionTreeReader.h"
 #include "index/contracts/query/IJsonIndexReader.h"
 #include "index/contracts/query/INgramReader.h"
 #include "index/contracts/query/INullReader.h"
@@ -475,6 +476,8 @@ ExpectResolvedMetadata(const IIndexReaderBase& reader,
               caps.pattern_match);
     EXPECT_EQ(dynamic_cast<const INgramReader*>(&reader) != nullptr,
               caps.ngram_candidates);
+    EXPECT_EQ(dynamic_cast<const IConditionTreeReader*>(&reader) != nullptr,
+              caps.condition_tree_candidates);
     EXPECT_FALSE(caps.text_match);
     EXPECT_FALSE(caps.spatial);
     EXPECT_FALSE(caps.nested);
@@ -494,6 +497,7 @@ ExpectProjectedOuterRoutesOnlyJson(const IIndexReaderBase& reader) {
         nullptr);
     EXPECT_EQ(dynamic_cast<const IPatternMatchReader*>(&reader), nullptr);
     EXPECT_EQ(dynamic_cast<const INgramReader*>(&reader), nullptr);
+    EXPECT_EQ(dynamic_cast<const IConditionTreeReader*>(&reader), nullptr);
 }
 
 void

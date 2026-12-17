@@ -16,11 +16,11 @@
 
 #include "index/scalar/fmindex/FmIndexBuilder.h"
 
-#include <algorithm>
 #include <charconv>
 #include <limits>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include "index/ParamUtils.h"
 #include "common/EasyAssert.h"
@@ -131,6 +131,28 @@ ParseStringParam(const Config& params, std::string_view key) {
     return params.at(key).get<std::string>();
 }
 
+void
+ValidateBuildTuning(const FmIndexBuildParams& params) {
+    if (params.sa_sample_rate < kMinSampleRate ||
+        params.sa_sample_rate > kMaxSampleRate) {
+        ThrowInfo(InvalidParameter,
+                  "fm_sa_sample_rate for FMINDEX must be in [{}, {}], got {}",
+                  kMinSampleRate,
+                  kMaxSampleRate,
+                  params.sa_sample_rate);
+    }
+    if (params.block_bytes < kMinBlockBytes ||
+        params.block_bytes > kMaxBlockBytes ||
+        (params.block_bytes & (params.block_bytes - 1)) != 0) {
+        ThrowInfo(InvalidParameter,
+                  "fm_block_bytes for FMINDEX must be a power of two in [{}, "
+                  "{}], got {}",
+                  kMinBlockBytes,
+                  kMaxBlockBytes,
+                  params.block_bytes);
+    }
+}
+
 FmIndexBuildParams
 ParseBuildParams(const BuildParams& params) {
     FmIndexBuildParams result;
@@ -138,24 +160,7 @@ ParseBuildParams(const BuildParams& params) {
         ParseUnsignedParam(params, FM_SA_SAMPLE_RATE, kDefaultSampleRate);
     result.block_bytes =
         ParseUnsignedParam(params, FM_BLOCK_BYTES, kDefaultBlockBytes);
-    if (result.sa_sample_rate < kMinSampleRate ||
-        result.sa_sample_rate > kMaxSampleRate) {
-        ThrowInfo(InvalidParameter,
-                  "fm_sa_sample_rate for FMINDEX must be in [{}, {}], got {}",
-                  kMinSampleRate,
-                  kMaxSampleRate,
-                  result.sa_sample_rate);
-    }
-    if (result.block_bytes < kMinBlockBytes ||
-        result.block_bytes > kMaxBlockBytes ||
-        (result.block_bytes & (result.block_bytes - 1)) != 0) {
-        ThrowInfo(InvalidParameter,
-                  "fm_block_bytes for FMINDEX must be a power of two in [{}, "
-                  "{}], got {}",
-                  kMinBlockBytes,
-                  kMaxBlockBytes,
-                  result.block_bytes);
-    }
+    ValidateBuildTuning(result);
     result.value_type = ParseValueType(params);
     if (params.contains("nullable") && !params.at("nullable").is_null()) {
         result.nullable =
@@ -174,23 +179,7 @@ FmIndexBuilder::FmIndexBuilder(FmIndexBuildParams params)
                                  : params_.sa_sample_rate;
     params_.block_bytes =
         params_.block_bytes == 0 ? kDefaultBlockBytes : params_.block_bytes;
-    if (params_.sa_sample_rate < kMinSampleRate ||
-        params_.sa_sample_rate > kMaxSampleRate) {
-        ThrowInfo(DataTypeInvalid,
-                  "fm_sa_sample_rate must be in [{}, {}], got {}",
-                  kMinSampleRate,
-                  kMaxSampleRate,
-                  params_.sa_sample_rate);
-    }
-    if (params_.block_bytes < kMinBlockBytes ||
-        params_.block_bytes > kMaxBlockBytes ||
-        (params_.block_bytes & (params_.block_bytes - 1)) != 0) {
-        ThrowInfo(DataTypeInvalid,
-                  "fm_block_bytes must be a power of two in [{}, {}], got {}",
-                  kMinBlockBytes,
-                  kMaxBlockBytes,
-                  params_.block_bytes);
-    }
+    ValidateBuildTuning(params_);
     if (!IsStringDataType(params_.value_type)) {
         ThrowInfo(DataTypeInvalid,
                   "FM-index requires a string value type, got {}",
@@ -200,143 +189,84 @@ FmIndexBuilder::FmIndexBuilder(FmIndexBuildParams params)
 
 FmIndexBuilder::~FmIndexBuilder() = default;
 
-void
-FmIndexBuilder::AddBatch(const ScalarBuildBatch<std::string_view>& batch) {
-    const auto n = batch.values.size();
-    if (n > static_cast<size_t>(std::numeric_limits<int64_t>::max()) ||
-        total_rows_ >
-            std::numeric_limits<int64_t>::max() - static_cast<int64_t>(n)) {
-        ThrowInfo(IndexBuildError,
-                  "FM-index row count {} + {} exceeds int64 capacity",
-                  total_rows_,
-                  n);
-    }
-
-    uint64_t added_content_bytes = 0;
-    for (size_t i = 0; i < n; ++i) {
-        const bool row_valid = !batch.validity || batch.validity[i];
-        if (!row_valid && !params_.nullable) {
-            ThrowInfo(DataFormatBroken,
-                      "non-nullable FM-index input contains a null row at {}",
-                      total_rows_ + static_cast<int64_t>(i));
-        }
-        if (row_valid) {
-            AssertInfo(
-                batch.values[i].empty() || batch.values[i].data() != nullptr,
-                "FM-index row {} has a null buffer with non-zero size",
-                total_rows_ + static_cast<int64_t>(i));
-            if (batch.values[i].size() >
-                static_cast<size_t>(std::numeric_limits<int64_t>::max()) -
-                    added_content_bytes) {
-                ThrowInfo(IndexBuildError,
-                          "FM-index corpus exceeds int64 capacity");
-            }
-            added_content_bytes += batch.values[i].size();
-        }
-    }
-    const auto existing_internal_bytes = static_cast<uint64_t>(corpus_.size()) +
-                                         static_cast<uint64_t>(total_rows_);
-    if (added_content_bytes >
-            static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) - n ||
-        existing_internal_bytes >
-            static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) - n -
-                added_content_bytes) {
-        ThrowInfo(IndexBuildError, "FM-index corpus exceeds int64 capacity");
-    }
-
-    const auto new_rows = total_rows_ + static_cast<int64_t>(n);
-    try {
-        null_bitmap_.resize(static_cast<size_t>(new_rows), false);
-        for (size_t i = 0; i < n; ++i) {
-            if (batch.validity && !batch.validity[i]) {
-                null_bitmap_.set(static_cast<size_t>(total_rows_) + i);
-            } else if (!batch.values[i].empty()) {
-                const auto* begin =
-                    reinterpret_cast<const uint8_t*>(batch.values[i].data());
-                corpus_.insert(
-                    corpus_.end(), begin, begin + batch.values[i].size());
-            }
-            document_offsets_.push_back(corpus_.size());
-        }
-        total_rows_ = new_rows;
-    } catch (const SegcoreError&) {
-        throw;
-    } catch (const std::bad_alloc& error) {
-        ThrowInfo(MemAllocateFailed,
-                  "failed to buffer FM-index input: {}",
-                  error.what());
-    } catch (const std::exception& error) {
-        ThrowInfo(IndexBuildError,
-                  "failed to buffer FM-index input: {}",
-                  error.what());
-    } catch (...) {
-        ThrowInfo(IndexBuildError,
-                  "failed to buffer FM-index input: unknown exception");
-    }
-}
-
 storage::ArtifactPtr
 FmIndexBuilder::Build(const ScalarBuildInput<std::string_view>& input) && {
-    for (const auto& batch : input.batches) {
-        AddBatch(batch);
-    }
+    return GuardFmIndexLibrary(
+        [&] {
+            // Leave room for the trailing sentinel in the signed suffix-array length.
+            constexpr size_t max_symbols =
+                std::numeric_limits<int64_t>::max() - 1;
+            size_t total_rows = 0;
+            size_t total_content_bytes = 0;
+            for (const auto& batch : input.batches) {
+                const size_t batch_rows = batch.values.size();
+                if (batch_rows >
+                    max_symbols - total_rows - total_content_bytes) {
+                    ThrowInfo(IndexBuildError,
+                              "FM-index corpus exceeds int64 capacity");
+                }
+                const size_t first_row = total_rows;
+                total_rows += batch_rows;
+                for (size_t i = 0; i < batch_rows; ++i) {
+                    if (batch.validity && !batch.validity[i]) {
+                        if (!params_.nullable) {
+                            ThrowInfo(DataFormatBroken,
+                                      "non-nullable FM-index input contains a "
+                                      "null row at {}",
+                                      first_row + i);
+                        }
+                        continue;
+                    }
+                    const auto value = batch.values[i];
+                    AssertInfo(
+                        value.empty() || value.data() != nullptr,
+                        "FM-index row {} has a null buffer with non-zero size",
+                        first_row + i);
+                    if (value.size() >
+                        max_symbols - total_rows - total_content_bytes) {
+                        ThrowInfo(IndexBuildError,
+                                  "FM-index corpus exceeds int64 capacity");
+                    }
+                    total_content_bytes += value.size();
+                }
+            }
 
-    std::vector<std::string_view> views;
-    try {
-        AssertInfo(
-            document_offsets_.size() == static_cast<size_t>(total_rows_) + 1,
-            "FM-index buffered row boundaries are inconsistent");
-        views.reserve(static_cast<size_t>(total_rows_));
-        const auto* data = corpus_.empty()
-                               ? ""
-                               : reinterpret_cast<const char*>(corpus_.data());
-        for (int64_t row = 0; row < total_rows_; ++row) {
-            const auto begin = document_offsets_[static_cast<size_t>(row)];
-            const auto end = document_offsets_[static_cast<size_t>(row) + 1];
-            views.emplace_back(data + begin, end - begin);
-        }
-        // Every view borrows only corpus_. Row boundaries are no longer needed
-        // by the engine build and can be released before its peak allocation.
-        std::vector<size_t>().swap(document_offsets_);
-        fmindex::FMIndex engine;
-        engine.Build(views,
-                     params_.sa_sample_rate,
-                     /*case_insensitive=*/false,
-                     /*force_wide=*/false,
-                     params_.block_bytes);
-        const auto expected_internal_bytes =
-            corpus_.size() + static_cast<size_t>(total_rows_);
-        if (!engine.valid() ||
-            engine.document_count() != static_cast<size_t>(total_rows_) ||
-            engine.bwt_size() - 1 != expected_internal_bytes) {
-            ThrowInfo(IndexBuildError,
-                      "FM-index engine produced inconsistent row/text counts");
-        }
-        std::vector<uint8_t>().swap(corpus_);
-        std::vector<std::string_view>().swap(views);
-        return std::make_unique<FmIndexArtifact>(std::move(engine),
-                                                 std::move(null_bitmap_),
-                                                 total_rows_,
-                                                 params_.value_type,
-                                                 params_.nullable,
-                                                 std::move(params_.local_dir));
-        // Same classification the shared GuardFmIndexLibrary applies on the load
-        // path (FmIndexArtifact.h), with IndexBuildError as this phase's fallback:
-        // the vendored library throws untyped std:: exceptions, and an unclassified
-        // one reaches cgo as UnexpectedError(2001). bad_alloc stays separate because
-        // it is transient and retriable while a build failure is permanent.
-    } catch (const SegcoreError&) {
-        throw;
-    } catch (const std::bad_alloc& error) {
-        ThrowInfo(
-            MemAllocateFailed, "failed to build FM-index: {}", error.what());
-    } catch (const std::exception& error) {
-        ThrowInfo(
-            IndexBuildError, "failed to build FM-index: {}", error.what());
-    } catch (...) {
-        ThrowInfo(IndexBuildError,
-                  "failed to build FM-index: unknown exception");
-    }
+            std::vector<std::string_view> views;
+            views.reserve(total_rows);
+            null_bitmap_.resize(total_rows, false);
+            for (const auto& batch : input.batches) {
+                for (size_t i = 0; i < batch.values.size(); ++i) {
+                    if (batch.validity && !batch.validity[i]) {
+                        null_bitmap_.set(views.size());
+                        views.emplace_back();
+                    } else {
+                        views.push_back(batch.values[i]);
+                    }
+                }
+            }
+            fmindex::FMIndex engine;
+            engine.Build(views,
+                         params_.sa_sample_rate,
+                         /*case_insensitive=*/false,
+                         /*force_wide=*/false,
+                         params_.block_bytes);
+            if (!engine.valid() || engine.document_count() != total_rows ||
+                engine.bwt_size() - 1 != total_content_bytes + total_rows) {
+                ThrowInfo(
+                    IndexBuildError,
+                    "FM-index engine produced inconsistent row/text counts");
+            }
+            std::vector<std::string_view>().swap(views);
+            return std::make_unique<FmIndexArtifact>(
+                std::move(engine),
+                std::move(null_bitmap_),
+                static_cast<int64_t>(total_rows),
+                params_.value_type,
+                params_.nullable,
+                std::move(params_.local_dir));
+        },
+        ErrorCode::IndexBuildError,
+        "build");
 }
 
 namespace {

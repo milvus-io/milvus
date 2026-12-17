@@ -498,7 +498,9 @@ TEST(NgramIndexCacheTest, FreshSlotUsesEachReadersContext) {
         slot_lifetime = slot;
         return std::make_shared<NgramIndex>(
             slot,
-            IndexMetadata{ReaderCaps{.ngram_candidates = true, .exact = false},
+            IndexMetadata{ReaderCaps{.ngram_candidates = true,
+                                     .condition_tree_candidates = true,
+                                     .exact = false},
                           Domain::Row,
                           DataType::VARCHAR,
                           2},

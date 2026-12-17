@@ -23,10 +23,14 @@
 #include <vector>
 
 #include "common/RegexQuery.h"
+#include "grep/Grep.h"
+#include "grep/IndexCondition.h"
 #include "index/SingleCellIndexStorageTranslator.h"
 #include "index/scalar/fmindex/FmIndexReader.h"
 #include "index/fmindex/FMIndex.h"
+#include "index/contracts/query/IConditionTreeReader.h"
 #include "index/contracts/query/IPatternMatchReader.h"
+#include "index/test_utils/AssertHelpers.h"
 #include "index/test_utils/ScalarReaderFactory.h"
 #include "index/test_utils/ScalarTestData.h"
 
@@ -146,16 +150,21 @@ TEST(FmIndexOwnershipTest, ReadersRetainSharedStorage) {
     EXPECT_TRUE(lifetime.expired());
 }
 
-TEST(FmIndexReaderTest, AdvertisesSelectiveVarcharPatternPolicy) {
+TEST(FmIndexReaderTest, AdvertisesSelectivePatternAndConditionTreePolicy) {
     for (const auto name : {"FmIndexVarchar",
                             "FmIndexVarcharMmap",
                             "FmIndexVarcharNonNull",
-                            "FmIndexVarcharNonNullMmap"}) {
+                            "FmIndexVarcharNonNullMmap",
+                            "FmIndexText",
+                            "FmIndexTextMmap",
+                            "FmIndexTextNonNull",
+                            "FmIndexTextNonNullMmap"}) {
         const auto& backend =
             ScalarReaderBackends().Get<std::string_view>(name);
         const auto caps = backend.DeriveCaps();
         EXPECT_FALSE(caps.predicate) << name;
         EXPECT_TRUE(caps.pattern_match) << name;
+        EXPECT_TRUE(caps.condition_tree_candidates) << name;
         // General LIKE is served, but as a candidate superset the executor
         // must recheck (FmIndexReader::PatternMatchIsExact(Match) == false).
         EXPECT_EQ(backend.PatternPolicy(PatternOp::Match),
@@ -499,6 +508,247 @@ TEST(FmIndexReaderTest, RegexBooleanConditionsUseCurrentCounts) {
         EXPECT_FALSE(index->ShouldUseForOp(PatternOp::RegexMatch, pattern));
         EXPECT_EQ(index->PatternMatch(pattern, PatternOp::RegexMatch).count(),
                   rows.size());
+    }
+}
+
+TEST(FmIndexGrepReaderTest, ConditionTreeMatchesGrepOracleForVarcharAndText) {
+    std::vector<std::string> rows(1000, std::string(500, 'x'));
+    rows[0] = "error -- timeout";
+    rows[1] = "timeout error";
+    rows[2] = "warn timeout";
+    rows[3] = "nothing";
+    rows[4] = "ERROR timeout";
+    rows[5] = "error\n timeout";
+    rows[6] = "abc1def";
+    rows[7] = "abc2def";
+    rows[8] = "Kfoo";
+    rows[9] = std::string("a\0b tail", 8);
+    rows[10] = "error timeout";
+    rows[11] = "";
+    rows[12] = "中文结束";
+    rows[13] = "error ab";
+    rows[14] = "b69 marker";
+
+    ScalarTestData<std::string_view> data(rows);
+    data.validity.reset(10);
+    const ScalarTestInput<std::string_view> input(data);
+    const auto values = MakeStringViews(data.values);
+
+    std::string wide_or = "b0";
+    for (int i = 1; i < 70; ++i) {
+        wide_or += "|b" + std::to_string(i);
+    }
+
+    for (const auto* name : {"FmIndexVarchar",
+                             "FmIndexVarcharMmap",
+                             "FmIndexText",
+                             "FmIndexTextMmap"}) {
+        SCOPED_TRACE(name);
+        auto reader = ScalarReaderBackends().Get<std::string_view>(name).Create(
+            input.View());
+        ASSERT_TRUE(reader->Caps().condition_tree_candidates);
+        const auto* cond_reader =
+            dynamic_cast<const IConditionTreeReader*>(reader.get());
+        ASSERT_NE(cond_reader, nullptr);
+
+        for (const std::string& pattern :
+             std::vector<std::string>{"error.*timeout",
+                                      "(error|warn).*timeout",
+                                      "abc[12]def",
+                                      "(?i:k)foo",
+                                      R"(a\x00b)",
+                                      "中文",
+                                      "中",
+                                      "error|ab",
+                                      "(?i:error).*timeout",
+                                      wide_or,
+                                      "absent_phrase"}) {
+            SCOPED_TRACE(pattern);
+            auto plan = grep::Plan::Compile(
+                {pattern}, {}, {8 * 1024 * 1024, 1024 * 1024});
+            const auto condition =
+                grep::DecodeLiteralConditionTree(plan.ConditionPayload());
+            ASSERT_TRUE(cond_reader->CanHandleConditionTree(condition))
+                << pattern;
+            const auto exact =
+                plan.CreateSession().ExecuteBatch(values, 1024 * 1024);
+            for (bool sparse : {false, true}) {
+                TargetBitmap candidates(data.values.size(), false);
+                for (size_t i = 0; i < data.values.size(); ++i) {
+                    candidates[i] = !sparse || i % 3 == 0;
+                }
+                const auto initial = candidates.clone();
+                cond_reader->ConditionTreeCandidates(condition, candidates);
+                for (size_t i = 0; i < data.values.size(); ++i) {
+                    if (initial[i] && data.validity[i] && exact.Selected(i)) {
+                        EXPECT_TRUE(candidates[i]) << i;
+                    }
+                    EXPECT_FALSE(candidates[i] && !initial[i]) << i;
+                    if (!data.validity[i]) {
+                        EXPECT_FALSE(candidates[i]) << i;
+                    }
+                }
+                if (!sparse && pattern == "error.*timeout") {
+                    EXPECT_TRUE(candidates[1]);
+                    EXPECT_FALSE(exact.Selected(1));
+                }
+                if (pattern == "absent_phrase") {
+                    EXPECT_TRUE(candidates.none());
+                }
+                // Idempotence: repeated AND merge produces the same bitmap.
+                const auto once = candidates.clone();
+                cond_reader->ConditionTreeCandidates(condition, candidates);
+                ExpectBitmap(candidates, once);
+            }
+        }
+    }
+}
+
+TEST(FmIndexGrepReaderTest, CostGuardDeclinesCommonAndUnprunableConditions) {
+    std::vector<std::string> rows(1000, std::string(500, 'x') + " COMMON");
+    rows[9] += " RARE";
+    ScalarTestData<std::string_view> data(std::move(rows));
+    const ScalarTestInput<std::string_view> input(data);
+    auto reader = ScalarReaderBackends()
+                      .Get<std::string_view>("FmIndexText")
+                      .Create(input.View());
+    const auto* cond_reader =
+        dynamic_cast<const IConditionTreeReader*>(reader.get());
+    ASSERT_NE(cond_reader, nullptr);
+
+    const auto compile = [](const std::string& pattern) {
+        return grep::DecodeLiteralConditionTree(
+            grep::Plan::Compile({pattern}, {}, {8 * 1024 * 1024, 1024 * 1024})
+                .ConditionPayload());
+    };
+    EXPECT_TRUE(cond_reader->CanHandleConditionTree(compile("RARE")));
+    EXPECT_TRUE(cond_reader->CanHandleConditionTree(compile("ABSENT")));
+    EXPECT_TRUE(cond_reader->CanHandleConditionTree(compile("COMMON.*RARE")));
+    EXPECT_FALSE(cond_reader->CanHandleConditionTree(compile("COMMON")));
+    EXPECT_FALSE(cond_reader->CanHandleConditionTree(compile(".*")));
+    EXPECT_FALSE(cond_reader->CanHandleConditionTree(compile("RARE|a")));
+    EXPECT_FALSE(
+        cond_reader->CanHandleConditionTree(compile("RARE|(?i:common)")));
+}
+
+TEST(FmIndexGrepReaderTest, ColdCacheSlotRemainsUnpinnedForUnprunableTrees) {
+    const cachinglayer::ResourceUsage limit{16 * 1024 * 1024, 0};
+    auto dlist = std::make_shared<cachinglayer::internal::DList>(
+        false, limit, limit, limit, cachinglayer::EvictionConfig{});
+    int loads = 0;
+    auto load = [&](OpContext*)
+        -> folly::coro::Task<std::unique_ptr<FmIndexStorage>> {
+        ++loads;
+        auto engine = std::make_shared<fmindex::FMIndex>();
+        const std::string doc0 = "apple " + std::string(10000, 'x');
+        const std::string doc1 = "banana " + std::string(10000, 'y');
+        const std::vector<std::string_view> docs{doc0, doc1};
+        engine->Build(docs, 4);
+        co_return FmIndexStorage::Create(nullptr,
+                                         std::move(engine),
+                                         TargetBitmap(2, false),
+                                         2,
+                                         DataType::TEXT,
+                                         false,
+                                         FmIndexStateOrigin::Builder);
+    };
+    IndexCacheConfig cache{
+        "fm-grep-cold-test",
+        cachinglayer::Meta{cachinglayer::StorageType::MEMORY,
+                           cachinglayer::CellIdMappingMode::IDENTICAL,
+                           cachinglayer::CellDataType::OTHER,
+                           CacheWarmupPolicy::CacheWarmupPolicy_Disable,
+                           true},
+        {1024 * 1024, 0},
+        {},
+        4096};
+    auto slot = std::make_shared<cachinglayer::CacheSlot<FmIndexStorage>>(
+        std::make_unique<SingleCellIndexStorageTranslator<FmIndexStorage>>(
+            cache, false, load),
+        dlist.get(),
+        true,
+        true,
+        true,
+        std::chrono::seconds(5),
+        std::chrono::seconds(5));
+    auto index = std::make_shared<FmIndex>(slot, DataType::TEXT, 2, 0.001);
+    auto reader = index->CreateReader(nullptr);
+    const auto* cond_reader =
+        dynamic_cast<const IConditionTreeReader*>(reader.get());
+    ASSERT_NE(cond_reader, nullptr);
+
+    using Op = RegexLiteralCondition::Op;
+    RegexLiteralCondition over_budget{Op::Or, {}, {}};
+    for (int i = 0; i < 127; ++i) {
+        over_budget.children.push_back(
+            {Op::Literal, "w" + std::to_string(i), {}});
+    }
+    for (const auto& unprunable :
+         {RegexLiteralCondition{},
+          over_budget,
+          RegexLiteralCondition{Op::Or, {}, {}},
+          RegexLiteralCondition{Op::And, {}, {}},
+          RegexLiteralCondition{
+              Op::Or,
+              {},
+              {{Op::Literal, "apple", {}}, {Op::Literal, "", {}}}},
+          RegexLiteralCondition{
+              Op::And,
+              {},
+              {{Op::Literal, "", {}}, {Op::Literal, "", {}}}}}) {
+        EXPECT_FALSE(cond_reader->CanHandleConditionTree(unprunable));
+        EXPECT_EQ(loads, 0);
+    }
+
+    const RegexLiteralCondition apple{Op::Literal, "apple", {}};
+    EXPECT_TRUE(cond_reader->CanHandleConditionTree(apple));
+    EXPECT_EQ(loads, 1);
+    TargetBitmap candidates(2, true);
+    cond_reader->ConditionTreeCandidates(apple, candidates);
+    ExpectBitmap(candidates, Hits(2, {0}));
+    EXPECT_EQ(loads, 1);
+}
+
+TEST(FmIndexGrepReaderTest, EmptyAllNullAndInvalidContracts) {
+    using Op = RegexLiteralCondition::Op;
+    for (const auto& rows :
+         {std::vector<std::string>{}, std::vector<std::string>{"a", "b"}}) {
+        const bool empty = rows.empty();
+        ScalarTestData<std::string_view> data(rows);
+        if (!empty) {
+            data.validity.reset();
+        }
+        const ScalarTestInput<std::string_view> input(data);
+        auto reader = ScalarReaderBackends()
+                          .Get<std::string_view>("FmIndexText")
+                          .Create(input.View());
+        const auto* cond_reader =
+            dynamic_cast<const IConditionTreeReader*>(reader.get());
+        ASSERT_NE(cond_reader, nullptr);
+
+        const RegexLiteralCondition needle{Op::Literal, "needle", {}};
+        EXPECT_TRUE(cond_reader->CanHandleConditionTree(needle));
+        TargetBitmap candidates(rows.size(), true);
+        cond_reader->ConditionTreeCandidates(needle, candidates);
+        EXPECT_TRUE(candidates.none());
+
+        if (!empty) {
+            TargetBitmap wrong_size(rows.size() + 1, true);
+            EXPECT_THROW(
+                cond_reader->ConditionTreeCandidates(needle, wrong_size),
+                SegcoreError);
+        }
+        TargetBitmap check(rows.size(), true);
+        EXPECT_THROW(
+            cond_reader->ConditionTreeCandidates(RegexLiteralCondition{}, check),
+            SegcoreError);
+        RegexLiteralCondition over_budget{Op::Or, {}, {}};
+        for (int i = 0; i < 127; ++i) {
+            over_budget.children.push_back(
+                {Op::Literal, "w" + std::to_string(i), {}});
+        }
+        EXPECT_THROW(cond_reader->ConditionTreeCandidates(over_budget, check),
+                     SegcoreError);
     }
 }
 

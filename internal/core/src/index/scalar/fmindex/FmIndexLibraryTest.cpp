@@ -57,6 +57,42 @@ TEST(FmIndexLibraryTest, LibraryLoadViewZeroCopyAndLazyExtract) {
     EXPECT_EQ(viewed.Serialize(), blob);
 }
 
+TEST(FmIndexLibraryTest, WideAndCompactQueriesMatchAfterRoundTrip) {
+    using namespace std::string_view_literals;
+    // Cross the 1 MiB scratch mapping threshold for 64-bit positions.
+    const std::string padding(1 << 17, 'q');
+    const std::vector<std::string_view> docs = {
+        "", "aba\0ba"sv, "ba", padding, "\0aba"sv, "ababa", ""};
+    fmindex::FMIndex compact;
+    compact.Build(docs, 4);
+    for (bool wide : {false, true}) {
+        SCOPED_TRACE(wide);
+        fmindex::FMIndex built;
+        built.Build(docs, 4, false, wide);
+        const auto blob = built.Serialize();
+        std::vector<uint64_t> backing((blob.size() + 7) / 8);
+        std::memcpy(backing.data(), blob.data(), blob.size());
+        auto loaded = fmindex::FMIndex::LoadView(
+            reinterpret_cast<const uint8_t*>(backing.data()), blob.size());
+        ASSERT_TRUE(loaded.valid());
+        EXPECT_EQ(loaded.Serialize(), blob);
+        for (const auto* index : {&built, &loaded}) {
+            for (const auto query :
+                 {"aba"sv, "ba"sv, "\0"sv, "a\0b"sv, "z"sv}) {
+                const auto* p = reinterpret_cast<const uint8_t*>(query.data());
+                const auto n = query.size();
+                EXPECT_EQ(index->Count(p, n), compact.Count(p, n));
+                EXPECT_EQ(index->MatchingDocs(p, n),
+                          compact.MatchingDocs(p, n));
+                EXPECT_EQ(index->LocatePrefixDocs(p, n),
+                          compact.LocatePrefixDocs(p, n));
+                EXPECT_EQ(index->LocateSuffixDocs(p, n),
+                          compact.LocateSuffixDocs(p, n));
+            }
+        }
+    }
+}
+
 TEST(FmIndexLibraryTest, LibraryResidentHeapAccountingForLoadView) {
     std::vector<std::string> data;
     data.reserve(512);

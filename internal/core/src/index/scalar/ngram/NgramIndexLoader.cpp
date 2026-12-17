@@ -564,10 +564,11 @@ NgramIndexLoader::LoadStorage(OpenedIndexSource& source,
 ReaderCaps
 NgramIndexLoader::DeriveCaps(const Config& index_meta) {
     static_cast<void>(ParseRuntimeParams(index_meta));
-    return DeriveJsonProjectedCaps(
-        families::kNgram,
-        index_meta,
-        ReaderCaps{.ngram_candidates = true, .exact = false});
+    return DeriveJsonProjectedCaps(families::kNgram,
+                                   index_meta,
+                                   ReaderCaps{.ngram_candidates = true,
+                                              .condition_tree_candidates = true,
+                                              .exact = false});
 }
 
 IndexLoadPlan

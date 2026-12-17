@@ -16,6 +16,7 @@
 #include <limits>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace milvus {
 
@@ -205,70 +206,76 @@ RegexLiteralCondition::Select(
     const std::function<size_t(const std::string&)>& count,
     double& cost) const {
     std::unordered_map<std::string, size_t> counts;
+    constexpr double kInf = std::numeric_limits<double>::infinity();
     std::function<RegexLiteralCondition(const RegexLiteralCondition&, double&)>
-        select;
-    select = [&](const RegexLiteralCondition& node, double& estimate) {
-        if (node.IsTrue()) {
-            estimate = std::numeric_limits<double>::infinity();
-            return node;
-        }
-        if (node.op == Op::Literal) {
-            auto [it, inserted] = counts.try_emplace(node.literal, 0);
-            if (inserted) {
-                it->second = count(node.literal);
-            }
-            estimate = static_cast<double>(it->second);
-            return node;
-        }
-        RegexLiteralCondition result;
-        estimate =
-            node.op == Op::And ? std::numeric_limits<double>::infinity() : 0;
-        for (const auto& child : node.children) {
-            double child_cost;
-            auto selected = select(child, child_cost);
-            if (node.op == Op::And) {
-                if (child_cost < estimate) {
-                    estimate = child_cost;
-                    result = std::move(selected);
-                }
-            } else {
-                estimate += child_cost;
-                if (selected.IsTrue()) {
-                    estimate = std::numeric_limits<double>::infinity();
-                    return selected;
-                }
-                // Start with the first child, not TRUE (which absorbs OR).
-                result = result.IsTrue() ? std::move(selected)
-                                         : Combine(Op::Or,
-                                                   std::move(result),
-                                                   std::move(selected));
-            }
-        }
-        return result;
-    };
-    auto result = select(*this, cost);
-    std::unordered_map<std::string, size_t> selected_counts;
-    std::function<double(const RegexLiteralCondition&)> selected_cost =
-        [&](const RegexLiteralCondition& node) {
+        select = [&](const RegexLiteralCondition& node, double& estimate) {
             if (node.IsTrue()) {
-                return std::numeric_limits<double>::infinity();
+                estimate = kInf;
+                return RegexLiteralCondition{};
             }
             if (node.op == Op::Literal) {
-                const auto [it, inserted] =
-                    selected_counts.try_emplace(node.literal, 0);
-                if (inserted) {
-                    it->second = counts.at(node.literal);
+                if (node.literal.empty()) {
+                    estimate = kInf;
+                    return RegexLiteralCondition{};
                 }
-                return static_cast<double>(it->second);
+                auto [it, inserted] = counts.try_emplace(node.literal, 0);
+                if (inserted) {
+                    it->second = count(node.literal);
+                }
+                estimate = static_cast<double>(it->second);
+                return node;
             }
+            if (node.op == Op::And) {
+                RegexLiteralCondition result;
+                estimate = kInf;
+                for (const auto& child : node.children) {
+                    double child_cost = kInf;
+                    auto selected = select(child, child_cost);
+                    if (!selected.IsTrue() && child_cost < estimate) {
+                        estimate = child_cost;
+                        result = std::move(selected);
+                    }
+                }
+                return result;
+            }
+            // Op::Or: flatten and deduplicate selected leaves directly instead
+            // of chaining binary Combine(Op::Or, ...), which overflows kMaxNodes
+            // at 65+ branches and loses earlier branches when result becomes True.
+            std::vector<RegexLiteralCondition> leaves;
+            std::unordered_set<std::string> seen;
             double total = 0;
+            auto add_leaf = [&](RegexLiteralCondition&& leaf) {
+                if (seen.insert(leaf.literal).second) {
+                    total += static_cast<double>(counts.at(leaf.literal));
+                    leaves.push_back(std::move(leaf));
+                }
+            };
             for (const auto& child : node.children) {
-                total += selected_cost(child);
+                double child_cost = kInf;
+                auto selected = select(child, child_cost);
+                if (selected.IsTrue()) {
+                    estimate = kInf;
+                    return RegexLiteralCondition{};
+                }
+                if (selected.op == Op::Literal) {
+                    add_leaf(std::move(selected));
+                } else {
+                    for (auto& grand : selected.children) {
+                        add_leaf(std::move(grand));
+                    }
+                }
             }
-            return total;
+            if (leaves.empty() || 1 + leaves.size() > kMaxNodes) {
+                estimate = kInf;
+                return RegexLiteralCondition{};
+            }
+            estimate = total;
+            if (leaves.size() == 1) {
+                return std::move(leaves.front());
+            }
+            return RegexLiteralCondition{Op::Or, {}, std::move(leaves)};
         };
-    cost = selected_cost(result);
-    return result;
+    return select(*this, cost);
 }
 
 }  // namespace milvus

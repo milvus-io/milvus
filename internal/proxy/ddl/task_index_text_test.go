@@ -36,11 +36,11 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-func newTextNgramTask(extraParams []*commonpb.KeyValuePair) *CreateIndexTask {
+func newTextIndexTask(extraParams []*commonpb.KeyValuePair) *CreateIndexTask {
 	return &CreateIndexTask{
 		req: &milvuspb.CreateIndexRequest{
 			Base: &commonpb.MsgBase{}, CollectionName: "docs", FieldName: "body",
-			IndexName: "body_ngram", ExtraParams: extraParams,
+			IndexName: "body_idx", ExtraParams: extraParams,
 		},
 		collectionID: 1,
 		fieldSchema: &schemapb.FieldSchema{
@@ -49,7 +49,7 @@ func newTextNgramTask(extraParams []*commonpb.KeyValuePair) *CreateIndexTask {
 	}
 }
 
-func TestTextNgramIndexAdmission(t *testing.T) {
+func TestTextScalarIndexAdmission(t *testing.T) {
 	for _, enabled := range []string{"false", "true"} {
 		t.Run("scalarAutoIndex="+enabled, func(t *testing.T) {
 			cfg := &paramtable.Get().AutoIndexConfig
@@ -69,7 +69,12 @@ func TestTextNgramIndexAdmission(t *testing.T) {
 				{name: "auto", indexType: AutoIndexName, wantErr: merr.ErrParameterInvalid},
 				{name: "inverted", indexType: "INVERTED", wantErr: merr.ErrParameterInvalid},
 				{name: "hybrid", indexType: "HYBRID", wantErr: merr.ErrParameterInvalid},
-				{name: "fmindex", indexType: "FMINDEX", wantErr: merr.ErrParameterInvalid},
+				{name: "fmindex defaults", indexType: "FMINDEX"},
+				{name: "fmindex explicit", indexType: "FMINDEX", params: `{"fm_sa_sample_rate":16,"fm_block_bytes":32}`},
+				{name: "fmindex mmap", indexType: "FMINDEX", option: &commonpb.KeyValuePair{Key: common.MmapEnabledKey, Value: "true"}},
+				{name: "fmindex warmup", indexType: "FMINDEX", option: &commonpb.KeyValuePair{Key: common.WarmupKey, Value: "disable"}},
+				{name: "fmindex invalid rate", indexType: "FMINDEX", params: `{"fm_sa_sample_rate":3}`, wantErr: merr.ErrParameterInvalid},
+				{name: "fmindex invalid block size", indexType: "FMINDEX", params: `{"fm_block_bytes":24}`, wantErr: merr.ErrParameterInvalid},
 				{name: "missing grams", indexType: "NGRAM", wantErr: merr.ErrParameterMissing},
 				{name: "missing max", indexType: "NGRAM", params: `{"min_gram":2}`, wantErr: merr.ErrParameterMissing},
 				{name: "invalid grams", indexType: "NGRAM", params: `{"min_gram":5,"max_gram":3}`, wantErr: merr.ErrParameterInvalid},
@@ -87,7 +92,7 @@ func TestTextNgramIndexAdmission(t *testing.T) {
 					if tc.option != nil {
 						extra = append(extra, tc.option)
 					}
-					task := newTextNgramTask(extra)
+					task := newTextIndexTask(extra)
 					err := task.parseIndexParams(context.Background())
 					if tc.wantErr != nil {
 						require.ErrorIs(t, err, tc.wantErr)
@@ -95,7 +100,7 @@ func TestTextNgramIndexAdmission(t *testing.T) {
 					}
 					require.NoError(t, err)
 					require.False(t, task.isAutoIndex)
-					require.Equal(t, "NGRAM", funcutil.KeyValuePair2Map(task.newIndexParams)[common.IndexTypeKey])
+					require.Equal(t, tc.indexType, funcutil.KeyValuePair2Map(task.newIndexParams)[common.IndexTypeKey])
 					require.Equal(t, schemapb.DataType_Text, task.fieldSchema.GetDataType())
 				})
 			}
@@ -121,52 +126,87 @@ func TestTextNgramIndexRequestAndDescription(t *testing.T) {
 					} else {
 						extra = append(extra, &commonpb.KeyValuePair{Key: indexparamcheck.MinGramKey, Value: "2"}, &commonpb.KeyValuePair{Key: indexparamcheck.MaxGramKey, Value: "4"})
 					}
-					ctx := context.Background()
-					task := newTextNgramTask(extra)
-					require.NoError(t, task.parseIndexParams(ctx))
-					var sent *indexpb.CreateIndexRequest
-					coord := mocks.NewMockMixCoordClient(t)
-					coord.On("CreateIndex", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
-						sent = args.Get(1).(*indexpb.CreateIndexRequest)
-					}).Return(merr.Success(), nil).Once()
-					task.mixCoord = coord
-					require.NoError(t, task.Execute(ctx))
-					require.NotNil(t, sent)
-					require.False(t, sent.GetIsAutoIndex())
-					require.Equal(t, int64(101), sent.GetFieldID())
-					require.Equal(t, map[string]string{common.IndexTypeKey: "NGRAM", indexparamcheck.MinGramKey: "2", indexparamcheck.MaxGramKey: "4"}, funcutil.KeyValuePair2Map(sent.GetIndexParams()))
-					require.Equal(t, extra, sent.GetUserIndexParams())
-
-					// Describe uses the persisted definition, even after the
-					// automatic policy changes since the CreateIndex request.
-					cfg.ScalarAutoIndexEnable.SwapTempValue("true")
-					cfg.ScalarAutoIndexParams.SwapTempValue(`{"varchar":"BITMAP"}`)
-					coord.On("DescribeIndex", mock.Anything, mock.Anything).Return(&indexpb.DescribeIndexResponse{
-						Status: merr.Success(),
-						IndexInfos: []*indexpb.IndexInfo{{
-							FieldID: sent.GetFieldID(), IndexName: sent.GetIndexName(),
-							IsAutoIndex: sent.GetIsAutoIndex(), IndexParams: sent.GetIndexParams(), UserIndexParams: sent.GetUserIndexParams(),
-						}},
-					}, nil).Once()
-					cache := NewMockCache(t)
-					cache.On("GetCollectionSchema", mock.Anything, "", "docs").Return(mustNewSchemaInfo(&schemapb.CollectionSchema{
-						Name: "docs", Fields: []*schemapb.FieldSchema{
-							{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}, task.fieldSchema,
-						},
-					}), nil).Once()
-					describe := &DescribeIndexTask{
-						baseTask: baseTask{MetaCache: cache}, mixCoord: coord, collectionID: 1,
-						DescribeIndexRequest: &milvuspb.DescribeIndexRequest{CollectionName: "docs", IndexName: "body_ngram"},
-					}
-					require.NoError(t, describe.Execute(ctx))
-					require.Len(t, describe.result.GetIndexDescriptions(), 1)
-					params, err := indexparamcheck.ExpandIndexParams(describe.result.GetIndexDescriptions()[0].GetParams())
-					require.NoError(t, err)
-					require.Equal(t, funcutil.KeyValuePair2Map(sent.GetIndexParams()), params)
+					verifyTextIndexRequestAndDescription(t, extra, map[string]string{
+						common.IndexTypeKey: "NGRAM", indexparamcheck.MinGramKey: "2", indexparamcheck.MaxGramKey: "4",
+					})
 				})
 			}
 		}
 	}
+}
+
+func TestTextFMIndexRequestAndDescription(t *testing.T) {
+	cfg := &paramtable.Get().AutoIndexConfig
+	previous := cfg.ScalarAutoIndexEnable.SwapTempValue("true")
+	t.Cleanup(func() { cfg.ScalarAutoIndexEnable.SwapTempValue(previous) })
+	for _, tc := range []struct{ name, params, rate, block string }{
+		{"defaults", "", "8", "64"},
+		{"canonical", `{"fm_sa_sample_rate":"016","fm_block_bytes":"+32"}`, "16", "32"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			extra := []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "FMINDEX"}}
+			if tc.params != "" {
+				extra = append(extra, &commonpb.KeyValuePair{Key: common.ParamsKey, Value: tc.params})
+			}
+			verifyTextIndexRequestAndDescription(t, extra, map[string]string{
+				common.IndexTypeKey: "FMINDEX", indexparamcheck.FmSaSampleRateKey: tc.rate, indexparamcheck.FmBlockBytesKey: tc.block,
+			})
+		})
+	}
+}
+
+func verifyTextIndexRequestAndDescription(t *testing.T, extra []*commonpb.KeyValuePair, expected map[string]string) {
+	t.Helper()
+	ctx := context.Background()
+	task := newTextIndexTask(extra)
+	require.NoError(t, task.parseIndexParams(ctx))
+	var sent *indexpb.CreateIndexRequest
+	coord := mocks.NewMockMixCoordClient(t)
+	coord.On("CreateIndex", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+		sent = args.Get(1).(*indexpb.CreateIndexRequest)
+	}).Return(merr.Success(), nil).Once()
+	task.mixCoord = coord
+	require.NoError(t, task.Execute(ctx))
+	require.NotNil(t, sent)
+	require.False(t, sent.GetIsAutoIndex())
+	require.Equal(t, int64(101), sent.GetFieldID())
+	require.Equal(t, expected, funcutil.KeyValuePair2Map(sent.GetIndexParams()))
+	require.Equal(t, extra, sent.GetUserIndexParams())
+
+	// Describe uses the persisted definition, even after the
+	// automatic policy changes since the CreateIndex request.
+	cfg := &paramtable.Get().AutoIndexConfig
+	oldEnable := cfg.ScalarAutoIndexEnable.SwapTempValue("true")
+	oldPolicy := cfg.ScalarAutoIndexParams.SwapTempValue(`{"varchar":"BITMAP"}`)
+	t.Cleanup(func() {
+		cfg.ScalarAutoIndexEnable.SwapTempValue(oldEnable)
+		cfg.ScalarAutoIndexParams.SwapTempValue(oldPolicy)
+	})
+	coord.On("DescribeIndex", mock.Anything, mock.Anything).Return(&indexpb.DescribeIndexResponse{
+		Status: merr.Success(),
+		IndexInfos: []*indexpb.IndexInfo{{
+			FieldID: sent.GetFieldID(), IndexName: sent.GetIndexName(),
+			IsAutoIndex: sent.GetIsAutoIndex(), IndexParams: sent.GetIndexParams(), UserIndexParams: sent.GetUserIndexParams(),
+		}},
+	}, nil).Once()
+	cache := NewMockCache(t)
+	cache.On("GetCollectionSchema", mock.Anything, "", "docs").Return(mustNewSchemaInfo(&schemapb.CollectionSchema{
+		Name: "docs", Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}, task.fieldSchema,
+		},
+	}), nil).Once()
+	describe := &DescribeIndexTask{
+		baseTask: baseTask{MetaCache: cache}, mixCoord: coord, collectionID: 1,
+		DescribeIndexRequest: &milvuspb.DescribeIndexRequest{CollectionName: "docs", IndexName: "body_idx"},
+	}
+	require.NoError(t, describe.Execute(ctx))
+	require.Len(t, describe.result.GetIndexDescriptions(), 1)
+	require.Equal(t, sent.GetUserIndexParams(), describe.result.GetIndexDescriptions()[0].GetParams())
+	expectedDescribed, err := indexparamcheck.ExpandIndexParams(extra)
+	require.NoError(t, err)
+	params, err := indexparamcheck.ExpandIndexParams(describe.result.GetIndexDescriptions()[0].GetParams())
+	require.NoError(t, err)
+	require.Equal(t, expectedDescribed, params)
 }
 
 func TestVarcharNgramAutoIndexPolicyUnchanged(t *testing.T) {
@@ -185,7 +225,7 @@ func TestVarcharNgramAutoIndexPolicyUnchanged(t *testing.T) {
 					if kind != "omitted" {
 						extra = append(extra, &commonpb.KeyValuePair{Key: common.IndexTypeKey, Value: kind})
 					}
-					task := newTextNgramTask(extra)
+					task := newTextIndexTask(extra)
 					task.fieldSchema.DataType = schemapb.DataType_VarChar
 					require.NoError(t, task.parseIndexParams(context.Background()))
 					automatic := enabled == "true" || kind != "NGRAM"
