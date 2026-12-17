@@ -1012,15 +1012,12 @@ func TestReplicaSealRetentionDuringCaptureAndRuntimeReuse(t *testing.T) {
 }
 
 type blockingRangeReader struct {
-	entered chan struct{}
+	entered chan uint64
 	release chan struct{}
 }
 
-func (r *blockingRangeReader) ReadRange(ctx context.Context, _ message.MessageID, _, _ uint64, _ string) ([]message.ImmutableMessage, error) {
-	select {
-	case r.entered <- struct{}{}:
-	default:
-	}
+func (r *blockingRangeReader) ReadRange(ctx context.Context, _ message.MessageID, _, through uint64, _ string) ([]message.ImmutableMessage, error) {
+	r.entered <- through
 	select {
 	case <-r.release:
 		return nil, nil
@@ -1036,7 +1033,7 @@ func TestReplicaCaptureColdReadDoesNotBlockObserve(t *testing.T) {
 	defer mockey.Mock(mockey.GetMethod(catalog, "ListSegmentAssignment")).Return([]*streamingpb.SegmentAssignmentMeta{{Vchannel: "v1", SegmentId: 1, CollectionId: 1, PartitionId: 10, CheckpointTimeTick: 30, State: streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_GROWING}}, nil).Build().UnPatch()
 	defer mockey.Mock(walsummary.ReadSnapshot).Return(&walsummary.Snapshot{}, nil).Build().UnPatch()
 
-	reader := &blockingRangeReader{entered: make(chan struct{}, 1), release: make(chan struct{})}
+	reader := &blockingRangeReader{entered: make(chan uint64, 4), release: make(chan struct{})}
 	b := replica.NewBuffer(30,
 		replica.WithCheckpointID(walimplstest.NewTestMessageID(30)),
 		replica.WithRangeReader(reader),
@@ -1058,22 +1055,38 @@ func TestReplicaCaptureColdReadDoesNotBlockObserve(t *testing.T) {
 		done <- q.capture(t.Context(), meta, func(v walview.VChannelWALView) { captured = v })
 	}()
 
-	<-reader.entered
-	// While capture is blocked in cold L3 ReadRange, Observe must proceed immediately without waiting on q.events.
+	require.EqualValues(t, 40, <-reader.entered)
+	// While capture is blocked in the initial cold ReadRange, Observe must proceed immediately.
 	b.Observe([]message.ImmutableMessage{tickMsg(50)}, 50)
-	observed := make(chan struct{})
+	observed50 := make(chan struct{})
 	go func() {
 		q.Observe(nil, 50)
-		close(observed)
+		close(observed50)
 	}()
 	select {
-	case <-observed:
+	case <-observed50:
 	case <-time.After(time.Second):
 		close(reader.release)
-		t.Fatal("Observe blocked while capture was running cold ReadRange")
+		t.Fatal("Observe blocked while capture was running initial cold ReadRange")
 	}
 
+	// Release the initial cold read; because L1MaxBytes=0 spilled (40, 50] too,
+	// the delta catch-up must ALSO run unlocked without blocking Observe.
+	reader.release <- struct{}{}
+	require.EqualValues(t, 50, <-reader.entered)
+	b.Observe([]message.ImmutableMessage{tickMsg(60)}, 60)
+	observed60 := make(chan struct{})
+	go func() {
+		q.Observe(nil, 60)
+		close(observed60)
+	}()
+	select {
+	case <-observed60:
+	case <-time.After(time.Second):
+		close(reader.release)
+		t.Fatal("Observe blocked while capture was running spilled delta ReadRange")
+	}
 	close(reader.release)
 	require.NoError(t, <-done)
-	require.EqualValues(t, 50, captured.BaseGrowingTimeTick)
+	require.EqualValues(t, 60, captured.BaseGrowingTimeTick)
 }

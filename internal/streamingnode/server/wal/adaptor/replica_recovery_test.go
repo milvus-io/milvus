@@ -296,4 +296,32 @@ func TestReplicaReadRangeTruncatedStartRejected(t *testing.T) {
 	got, err = ro.ReadRange(ctx, begin.MessageID(), 15, 20, "")
 	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
 	require.Nil(t, got)
+
+	// Starting from chunk 0 of a chunked message must succeed even when another
+	// message is physically interleaved between chunk 0 and chunk 1.
+	chunkWAL := newRecoveryTestWAL(t)
+	large := message.CreateTestEmptyInsertMesage(1, nil).
+		WithTimeTick(25).WithLastConfirmedUseMessageID()
+	expectedPayload := large.IntoMessageProto().GetPayload()
+	chunks := message.SplitIntoChunks(large, (len(expectedPayload)+1)/2)
+	require.Len(t, chunks, 2)
+	chunk0ID, err := chunkWAL.Append(ctx, chunks[0])
+	require.NoError(t, err)
+	interleaved := appendRecoveryTestMessage(t, chunkWAL, message.MessageTypeTimeTick, 24)
+	_, err = chunkWAL.Append(ctx, chunks[1])
+	require.NoError(t, err)
+	appendRecoveryTestMessage(t, chunkWAL, message.MessageTypeTimeTick, 30)
+	chunkCh := chunkWAL.Channel()
+	chunkCh.AccessMode, chunkCh.Term = types.AccessModeRO, 0
+	chunkRead, err := backend.Open(ctx, &walimpls.OpenOption{Channel: chunkCh})
+	require.NoError(t, err)
+	chunkRO := adaptImplsToROWAL(chunkRead, func() {})
+	defer chunkRO.Close()
+	defer chunkRO.availableCancel()
+	got, err = chunkRO.ReadRange(ctx, chunk0ID, 20, 30, "")
+	require.NoError(t, err)
+	require.Len(t, got, 3)
+	require.Equal(t, interleaved.TimeTick(), got[0].TimeTick())
+	require.True(t, got[1].MessageID().EQ(chunk0ID))
+	require.Equal(t, expectedPayload, got[1].IntoImmutableMessageProto().GetPayload())
 }

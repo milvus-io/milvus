@@ -32,7 +32,12 @@ func appendRecord(dst []byte, msg message.ImmutableMessage) []byte {
 const prefixSize = 16
 
 func (s *diskSegment) encodeBlock(batch spillBatch, data []byte) ([]byte, blockIndex, error) {
-	idx := blockIndex{after: batch.after, through: batch.through(), offset: s.size}
+	idx := blockIndex{
+		after:        batch.after,
+		through:      batch.through(),
+		offset:       s.size,
+		endConfirmed: endConfirmedID(batch.messages),
+	}
 	if hint := batch.size + int64(len(batch.messages))*64; int64(cap(data)) < hint {
 		data = make([]byte, 0, hint)
 	}

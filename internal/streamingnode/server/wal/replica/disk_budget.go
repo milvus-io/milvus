@@ -65,7 +65,7 @@ func (d *DiskBudget) evict() {
 			b.mu.Unlock()
 			continue
 		}
-		if b.floor < b.checkpoint && s.first <= b.checkpoint {
+		if b.floor < b.checkpoint && s.after() < b.checkpoint {
 			b.disk.evictionDeferred = true
 			b.mu.Unlock()
 			continue

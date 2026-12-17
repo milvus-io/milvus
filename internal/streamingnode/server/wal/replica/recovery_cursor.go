@@ -48,6 +48,27 @@ func (c *RecoveryCursor) WindowAfter(ctx context.Context, after, through uint64,
 	return c.readLocked(ctx, after, through, false, vchannel)
 }
 
+// TryWindowRangeL1 reads (after, through] strictly from in-memory L1 without
+// performing any L2 disk or L3 WAL I/O. It returns ok=false when any portion
+// of the requested range has already been spilled or evicted past l1From.
+func (c *RecoveryCursor) TryWindowRangeL1(after, through uint64, vchannel string) ([]message.ImmutableMessage, bool, error) {
+	b := c.buffer
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if _, ok := b.cursors[c]; !ok || after < c.through || through < after || through > b.through {
+		return nil, false, io.ErrUnexpectedEOF
+	}
+	if after < min(through, b.l1From) {
+		return nil, false, nil
+	}
+	start := sort.Search(len(b.tail), func(i int) bool { return b.tail[i].TimeTick() > after })
+	end := sort.Search(len(b.tail), func(i int) bool { return b.tail[i].TimeTick() > through })
+	if vchannel == "" {
+		return slices.Clone(b.tail[start:end]), true, nil
+	}
+	return filterMessages(b.tail[start:end], after, through, vchannel), true, nil
+}
+
 // readLocked takes an immutable snapshot of the index and L1 references.
 // File reads and durable replay run without Buffer.mu. Only a successful
 // transfer advances the writer. A query can read its window repeatedly.
@@ -78,7 +99,15 @@ func (c *RecoveryCursor) readLocked(ctx context.Context, after, through uint64, 
 	reads = snapshotSegments(reads, b.disk.segments, after, coldEnd, vchannel)
 	for _, batch := range b.disk.flushing {
 		if batch.through() > after && batch.after < coldEnd {
-			reads = append(reads, diskRead{blockIndex: blockIndex{after: max(batch.after, after), through: min(batch.through(), coldEnd)}, held: batch.messages, vchannel: vchannel})
+			var confirmed message.MessageID
+			if batch.through() <= coldEnd {
+				confirmed = endConfirmedID(batch.messages)
+			}
+			reads = append(reads, diskRead{
+				blockIndex: blockIndex{after: max(batch.after, after), through: min(batch.through(), coldEnd), endConfirmed: confirmed},
+				held:       batch.messages,
+				vchannel:   vchannel,
+			})
 		}
 	}
 	b.mu.Unlock()
@@ -128,6 +157,7 @@ func (b *Buffer) readCold(ctx context.Context, reads []diskRead, after, end uint
 		gaps++
 	}
 	pos = after
+	var anchor message.MessageID
 	var prefix, suffix []message.ImmutableMessage
 	var gapEnd uint64
 	for _, r := range reads {
@@ -151,6 +181,9 @@ func (b *Buffer) readCold(ctx context.Context, reads []diskRead, after, end uint
 		if gapEnd == 0 {
 			prefix = append(prefix, msgs...)
 			pos = r.through
+			if r.endConfirmed != nil {
+				anchor = r.endConfirmed
+			}
 		} else {
 			suffix = append(suffix, msgs...)
 		}
@@ -161,23 +194,31 @@ func (b *Buffer) readCold(ctx context.Context, reads []diskRead, after, end uint
 	if gapEnd == 0 {
 		gapEnd = end
 	}
-	replay, err := b.replay(ctx, pos, gapEnd, vc)
+	replay, err := b.replay(ctx, pos, gapEnd, anchor, vc)
 	if err != nil {
 		return nil, err
 	}
 	return append(append(prefix, replay...), suffix...), nil
 }
 
-func (b *Buffer) replay(ctx context.Context, after, through uint64, vchannel string) ([]message.ImmutableMessage, error) {
+func (b *Buffer) replay(ctx context.Context, after, through uint64, anchor message.MessageID, vchannel string) ([]message.ImmutableMessage, error) {
 	b.mu.Lock()
 	checkpoint, id := b.checkpoint, b.checkpointID
 	b.mu.Unlock()
 	if after < checkpoint || id == nil || b.reader == nil {
 		return nil, merr.WrapErrServiceUnavailable("replica cache gap has no safe WAL checkpoint")
 	}
-	// ReadRange verifies the physical scan starts at id before accepting any
+	// Each message's LastConfirmedMessageID guarantees recovery of every record
+	// with TimeTick > its own tick. When a prefix block ended at after >= checkpoint
+	// with a newer LastConfirmedMessageID, start the physical scan there instead of
+	// rescanning from the older global checkpointID.
+	startID := id
+	if anchor != nil && anchor.WALName() == id.WALName() && id.LT(anchor) {
+		startID = anchor
+	}
+	// ReadRange verifies the physical scan starts at startID before accepting any
 	// records, so a checkpoint advancing while ReadRange runs cannot hide a gap.
-	return b.reader.ReadRange(ctx, id, after, through, vchannel)
+	return b.reader.ReadRange(ctx, startID, after, through, vchannel)
 }
 
 // Pin holds the buffered tail while a consumer reads its durable baseline.

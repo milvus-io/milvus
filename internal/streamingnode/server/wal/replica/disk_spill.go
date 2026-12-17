@@ -31,16 +31,17 @@ type blockIndex struct {
 	hasGlobal      bool
 	vcMask         uint64
 	extraVC        map[uint32]struct{}
+	endConfirmed   message.MessageID
 }
 
 type diskSegment struct {
-	owner          *Buffer
-	entry          *list.Element
-	file           *os.File
-	first, through uint64
-	size           int64
-	blocks         []blockIndex
-	vchannels      []string
+	owner     *Buffer
+	entry     *list.Element
+	file      *os.File
+	through   uint64
+	size      int64
+	blocks    []blockIndex
+	vchannels []string
 	// Only the single flush worker writes the dictionary. Readers snapshot
 	// the published vchannels slice header under Buffer.mu.
 	dict      map[string]uint32
@@ -48,6 +49,26 @@ type diskSegment struct {
 	refs      atomic.Int32
 	held      []message.ImmutableMessage // pinned records without a safe WAL fallback
 	heldBytes int64
+}
+
+func (s *diskSegment) after() uint64 { return s.blocks[0].after }
+
+func endConfirmedID(msgs []message.ImmutableMessage) message.MessageID {
+	if len(msgs) == 0 {
+		return nil
+	}
+	through := msgs[len(msgs)-1].TimeTick()
+	var best message.MessageID
+	for i := len(msgs) - 1; i >= 0 && msgs[i].TimeTick() == through; i-- {
+		id := msgs[i].LastConfirmedMessageID()
+		if id == nil {
+			continue
+		}
+		if best == nil || (best.WALName() == id.WALName() && best.LT(id)) {
+			best = id
+		}
+	}
+	return best
 }
 
 func (s *diskSegment) release() {
@@ -115,11 +136,11 @@ func (b *Buffer) protectLocked(batch spillBatch) {
 			heldBytes += messageBytes(m)
 		}
 	}
-	first := end
-	if len(held) > 0 {
-		first = held[0].TimeTick()
+	var confirmed message.MessageID
+	if len(held) > 0 && held[len(held)-1].TimeTick() == end {
+		confirmed = endConfirmedID(held)
 	}
-	s := &diskSegment{owner: b, held: held, heldBytes: heldBytes, first: first, through: end, blocks: []blockIndex{{after: batch.after, through: end}}}
+	s := &diskSegment{owner: b, held: held, heldBytes: heldBytes, through: end, blocks: []blockIndex{{after: batch.after, through: end, endConfirmed: confirmed}}}
 	s.refs.Store(1)
 	b.disk.segments = append(b.disk.segments, s)
 	b.memoryBytes += heldBytes
@@ -184,7 +205,7 @@ func (d *diskSpillStore) writeBlock(s *diskSegment, batch spillBatch, scratch []
 	}
 	for {
 		if s == nil {
-			s = &diskSegment{first: batch.messages[0].TimeTick(), vchannels: []string{""}, dict: map[string]uint32{"": 0}}
+			s = &diskSegment{vchannels: []string{""}, dict: map[string]uint32{"": 0}}
 		}
 		data, idx, err := s.encodeBlock(batch, scratch)
 		if err != nil {

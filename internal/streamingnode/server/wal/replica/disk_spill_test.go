@@ -326,3 +326,33 @@ func TestReplicaProtectStraddlingCheckpointAndParentCleanup(t *testing.T) {
 	_, err = os.Stat(parent)
 	require.True(t, os.IsNotExist(err))
 }
+
+func TestReplicaEvictionProtectsSparseBlockStraddlingCheckpoint(t *testing.T) {
+	// Cursor holds floor=10 while checkpoint=20. S1 covers (10, 15], no messages
+	// exist in (15, 24], and S2 covers (15, 25] (after=15 < checkpoint=20, first=25 > 20).
+	// Under disk budget pressure, evicting S2 would leave a gap starting at 15 < 20
+	// that replay() rejects. Protecting by block lower bound (after < checkpoint) keeps S2.
+	m15, m25, m30 := spillMessage(15), spillMessage(25), spillMessage(30)
+	log := replayLog{m15, m25, m30}
+	b := NewBuffer(10, WithL1MaxBytes(0), WithL2Config(t.TempDir(), 1, 1), WithRangeReader(log))
+	defer b.Close()
+	c, _, err := b.Pin(false)
+	require.NoError(t, err)
+	defer c.Close()
+
+	b.TruncateWithID(20, walimplstest.NewTestMessageID(20))
+	flushBatch(b, m15)
+	flushBatch(b, m25)
+	flushBatch(b, m30)
+	// S1 (10,15] and S2 (15,25] both have after < 20 and must be protected; S3 (25,30] may evict.
+	require.GreaterOrEqual(t, len(b.disk.segments), 2)
+	require.EqualValues(t, 15, b.disk.segments[1].after())
+	require.EqualValues(t, 25, b.disk.segments[1].through)
+
+	got, err := c.Window(t.Context(), 30, "")
+	require.NoError(t, err)
+	require.Len(t, got, 3)
+	require.EqualValues(t, 15, got[0].TimeTick())
+	require.EqualValues(t, 25, got[1].TimeTick())
+	require.EqualValues(t, 30, got[2].TimeTick())
+}
