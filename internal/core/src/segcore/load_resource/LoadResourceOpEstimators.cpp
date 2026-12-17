@@ -212,12 +212,12 @@ AddTextBuildPeak(const FieldMeta& field,
                                              field.get_sizeof()));
     } else if (field.uses_element_text_domain()) {
         // The cursor limits parents, while StructTextValues grows per element.
-        // Allow capacity growth for the views and optional validity vector.
+        // During doubling, old and new view and validity buffers can coexist.
         const auto elements =
             std::min<uint64_t>(docs, TextDocumentCount(field, batch, docs));
         const auto slot_bytes =
             sizeof(std::string_view) + (nullable ? sizeof(bool) : 0);
-        batch_bytes = SaturatingMultiply(elements, 2 * slot_bytes);
+        batch_bytes = SaturatingMultiply(elements, 3 * slot_bytes);
     }
     const auto scratch =
         SaturatingAdd(tantivy::DEFAULT_OVERALL_MEMORY_BUDGET_IN_BYTES,

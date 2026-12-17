@@ -876,6 +876,8 @@ TEST_F(SegmentResourceEstimatorTest, DefaultStructTextSourceOnlyWhenScanned) {
     EXPECT_GE(scan.non_evictable.memory_bytes,
               writer + views + 3000 * 2 * sizeof(size_t) +
                   index::kScalarIndexFixedResidentBytes);
+    EXPECT_GE(scan.profile.private_overhead.memory_bytes,
+              writer + 3 * views + 3000 * 2 * sizeof(size_t));
     auto legacy = input->schema();
     legacy.mutable_struct_array_fields(0)
         ->mutable_fields(0)
