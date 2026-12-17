@@ -48,7 +48,7 @@ func ReadMutationDelta(ctx context.Context, file *datapb.Binlog, scope deltacode
 		return err
 	}
 	defer r.Close()
-	layout, err := deltacodec.ReadLayout(scope, r.Schema(), taskSchema)
+	decoder, err := deltacodec.NewDecoder(scope, r.Schema(), taskSchema)
 	if err != nil {
 		return err
 	}
@@ -68,7 +68,7 @@ func ReadMutationDelta(ctx context.Context, file *datapb.Binlog, scope deltacode
 		if err != nil {
 			return err
 		}
-		rows, err := deltacodec.Decode(layout, rec)
+		rows, err := decoder.Decode(rec)
 		if err != nil {
 			return err
 		}
@@ -84,7 +84,7 @@ func ReadMutationDelta(ctx context.Context, file *datapb.Binlog, scope deltacode
 		if len(rows) == 0 {
 			continue
 		}
-		if err := visit(MutationDelta{Layout: layout, Rows: rows}); err != nil {
+		if err := visit(MutationDelta{Layout: decoder.Layout(), Rows: rows}); err != nil {
 			return err
 		}
 	}

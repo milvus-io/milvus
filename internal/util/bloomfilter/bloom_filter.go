@@ -148,7 +148,12 @@ func (b basicBloomFilter) MarshalJSON() ([]byte, error) {
 
 func (b *basicBloomFilter) UnmarshalJSON(data []byte) error {
 	inner := &bloom.BloomFilter{}
-	inner.UnmarshalJSON(data)
+	if err := inner.UnmarshalJSON(data); err != nil {
+		return err
+	}
+	if inner.BitSet() == nil || inner.BitSet().Len() < inner.Cap() {
+		return merr.WrapErrDataIntegrityMsg("missing or truncated basic bloom filter bitset")
+	}
 	b.inner = inner
 	b.k = inner.K()
 	return nil

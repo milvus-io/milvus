@@ -276,7 +276,7 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 	defer func() {
 		// Add back the excluded tasks
 		for _, t := range excluded {
-			c.queueTasks.Enqueue(t)
+			c.queueTasks.releaseSlot(t)
 		}
 	}()
 
@@ -284,7 +284,7 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 	// 1. no more task to schedule (the task queue is empty)
 	// 2. no available slots
 	for {
-		t, err := c.queueTasks.Dequeue()
+		t, err := c.queueTasks.dequeue(true)
 		if err != nil {
 			break // 1. no more task to schedule
 		}
@@ -303,6 +303,7 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 					continue
 				}
 				t.SetTask(failed)
+				c.queueTasks.releaseSlot(nil)
 				c.cleaningGuard.Lock()
 				c.cleaningTasks[t.GetTaskID()] = t
 				c.cleaningGuard.Unlock()
@@ -350,6 +351,7 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 			selected = append(selected, t)
 		}
 
+		c.queueTasks.releaseSlot(nil)
 		c.executingGuard.Lock()
 		c.executingTasks[t.GetTaskProto().GetPlanID()] = t
 		c.scheduler.Enqueue(t)
@@ -788,7 +790,7 @@ func (c *Inspector) cleanFailedTasks() {
 // before planning and before each submission, so maxTaskNum is a soft cap.
 func (c *Inspector) isFull() bool {
 	pending := c.queueTasks.Len()
-	if pending >= c.queueTasks.capacity {
+	if c.queueTasks.capacity > 0 && pending >= c.queueTasks.capacity {
 		return true
 	}
 	maxTaskNum := Params.DataCoordCfg.CompactionMaxTaskNum.GetAsInt()

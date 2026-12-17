@@ -30,25 +30,23 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-// ReadLayout validates the stored layout and projects fields still present in
-// the task schema. A missing field is dropped only below its allocation watermark.
-func ReadLayout(scope Layout, stored *arrow.Schema, task *schemapb.CollectionSchema) (Layout, error) {
+// Decoder shares one validated file schema and projection across UPDATE batches.
+type Decoder struct {
+	layout    Layout
+	stored    *arrow.Schema
+	projected []int
+}
+
+// NewDecoder projects the fields still present in the task schema. A missing
+// field is dropped only below its allocation watermark.
+func NewDecoder(scope Layout, stored *arrow.Schema, task *schemapb.CollectionSchema) (*Decoder, error) {
 	version, ok := stored.Metadata().GetValue("delta_format_version")
 	if !ok || version != "1" {
-		return Layout{}, merr.WrapErrDataIntegrityMsg("unsupported UPDATE delta format %q", version)
+		return nil, merr.WrapErrDataIntegrityMsg("unsupported UPDATE delta format %q", version)
 	}
-	ids, err := columnIDs(stored)
+	ids, columns, err := columnIDs(stored)
 	if err != nil {
-		return Layout{}, err
-	}
-	base, err := (Layout{PKType: scope.PKType}).Schema()
-	if err != nil {
-		return Layout{}, err
-	}
-	for i := 0; i < 2; i++ {
-		if !arrow.TypeEqual(stored.Field(i).Type, base.Field(i).Type) || stored.Field(i).Nullable {
-			return Layout{}, merr.WrapErrDataIntegrityMsg("invalid UPDATE identity column %d", i)
-		}
+		return nil, err
 	}
 	fields := make(map[int64]*schemapb.FieldSchema)
 	for _, f := range task.GetFields() {
@@ -68,72 +66,105 @@ func ReadLayout(scope Layout, stored *arrow.Schema, task *schemapb.CollectionSch
 		f := fields[id]
 		st, ok := stored.Field(i).Type.(*arrow.StructType)
 		if !ok || st.NumFields() != 1 || st.Field(0).Name != "value" || !stored.Field(i).Nullable || !st.Field(0).Nullable {
-			return Layout{}, merr.WrapErrDataIntegrityMsg("invalid UPDATE assignment column %d", id)
+			return nil, merr.WrapErrDataIntegrityMsg("invalid UPDATE assignment column %d", id)
 		}
 		if f == nil {
 			if maxID < 100 || id > maxID {
-				return Layout{}, merr.Wrapf(merr.ErrCollectionSchemaVersionNotReady, "task schema cannot classify UPDATE field %d (max_field_id=%d)", id, maxID)
+				return nil, merr.Wrapf(merr.ErrCollectionSchemaVersionNotReady, "task schema cannot classify UPDATE field %d (max_field_id=%d)", id, maxID)
 			}
 			continue
 		}
-		field := Field{ID: id, Type: f.GetDataType(), Nullable: f.GetNullable(), Element: f.GetElementType(), ElementNullable: &f.ElementNullable}
-		expected, err := (Layout{PKType: scope.PKType, Fields: []Field{field}}).Schema()
-		if err != nil {
-			return Layout{}, err
-		}
-		if !arrow.TypeEqual(stored.Field(i).Type, expected.Field(2).Type) {
-			return Layout{}, merr.WrapErrDataIntegrityMsg("UPDATE field %d physical type differs from task schema", id)
-		}
-		scope.Fields = append(scope.Fields, field)
+		scope.Fields = append(scope.Fields, Field{ID: id, Type: f.GetDataType(), Nullable: f.GetNullable(), Element: f.GetElementType(), ElementNullable: &f.ElementNullable})
 	}
-	return scope, nil
+	return newDecoder(scope, stored, columns)
 }
 
-func columnIDs(schema *arrow.Schema) ([]int64, error) {
+func columnIDs(schema *arrow.Schema) ([]int64, map[int64]int, error) {
 	if schema.NumFields() < 2 {
-		return nil, merr.WrapErrDataIntegrityMsg("UPDATE delta has no identity columns")
+		return nil, nil, merr.WrapErrDataIntegrityMsg("UPDATE delta has no identity columns")
 	}
 	ids := make([]int64, schema.NumFields())
-	seen := make(map[int64]bool)
+	columns := make(map[int64]int, len(ids))
 	for i, f := range schema.Fields() {
 		value, ok := f.Metadata.GetValue("PARQUET:field_id")
 		id, err := strconv.ParseInt(value, 10, 64)
-		if !ok || err != nil || seen[id] || i < 2 && id != int64(i) || i >= 2 && id < 100 {
-			return nil, merr.WrapErrDataIntegrityMsg("invalid UPDATE column field ID %q at %d", value, i)
+		_, seen := columns[id]
+		if !ok || err != nil || seen || i < 2 && id != int64(i) || i >= 2 && id < 100 {
+			return nil, nil, merr.WrapErrDataIntegrityMsg("invalid UPDATE column field ID %q at %d", value, i)
 		}
 		ids[i] = id
-		seen[id] = true
+		columns[id] = i
 	}
-	return ids, nil
+	return ids, columns, nil
 }
 
-// Decode returns owned values; no returned PK, string or array aliases the record.
-// Layout.Fields may project a subset of the stored assignment columns.
-func Decode(l Layout, record arrow.Record) ([]Row, error) {
-	ids, err := columnIDs(record.Schema())
-	if err != nil {
-		return nil, err
-	}
+func newDecoder(l Layout, stored *arrow.Schema, columns map[int64]int) (*Decoder, error) {
 	expected, err := l.Schema()
 	if err != nil {
 		return nil, err
 	}
-	columns := make(map[int64]int, len(ids))
-	for i, id := range ids {
-		columns[id] = i
-	}
 	for i := 0; i < 2; i++ {
-		if !arrow.TypeEqual(record.Column(i).DataType(), expected.Field(i).Type) || record.Column(i).NullN() != 0 {
-			return nil, merr.WrapErrDataIntegrityMsg("invalid UPDATE identity values in column %d", i)
+		if !arrow.TypeEqual(stored.Field(i).Type, expected.Field(i).Type) || stored.Field(i).Nullable {
+			return nil, merr.WrapErrDataIntegrityMsg("invalid UPDATE identity column %d", i)
 		}
 	}
 	projected := make([]int, len(l.Fields))
 	for i, f := range l.Fields {
 		col, ok := columns[f.ID]
-		if !ok || !arrow.TypeEqual(record.Column(col).DataType(), expected.Field(i+2).Type) {
+		if !ok || !arrow.TypeEqual(stored.Field(col).Type, expected.Field(i+2).Type) {
 			return nil, merr.WrapErrDataIntegrityMsg("invalid UPDATE values for field %d", f.ID)
 		}
 		projected[i] = col
+	}
+	return &Decoder{layout: l, stored: stored, projected: projected}, nil
+}
+
+func (d *Decoder) Layout() Layout {
+	return d.layout
+}
+
+// ReadLayout supports callers that only need the projected layout.
+func ReadLayout(scope Layout, stored *arrow.Schema, task *schemapb.CollectionSchema) (Layout, error) {
+	d, err := NewDecoder(scope, stored, task)
+	if err != nil {
+		return Layout{}, err
+	}
+	return d.Layout(), nil
+}
+
+// Decode handles a standalone record. File readers should reuse NewDecoder.
+func Decode(l Layout, record arrow.Record) ([]Row, error) {
+	_, columns, err := columnIDs(record.Schema())
+	if err != nil {
+		return nil, err
+	}
+	d, err := newDecoder(l, record.Schema(), columns)
+	if err != nil {
+		return nil, err
+	}
+	return d.Decode(record)
+}
+
+// Decode returns owned values. No returned PK, string or array aliases the record.
+func (d *Decoder) Decode(record arrow.Record) ([]Row, error) {
+	schema := record.Schema()
+	if schema.NumFields() != d.stored.NumFields() || record.NumCols() != int64(d.stored.NumFields()) {
+		return nil, merr.WrapErrDataIntegrityMsg("UPDATE batch column count differs from file schema")
+	}
+	for i := 0; i < schema.NumFields(); i++ {
+		stored := d.stored.Field(i)
+		// The C data interface can return a fresh schema for each batch.
+		if schema != d.stored {
+			id, _ := stored.Metadata.GetValue("PARQUET:field_id")
+			field := schema.Field(i)
+			if actual, _ := field.Metadata.GetValue("PARQUET:field_id"); actual != id || field.Nullable != stored.Nullable {
+				return nil, merr.WrapErrDataIntegrityMsg("UPDATE batch column %d differs from file schema", i)
+			}
+		}
+		column := record.Column(i)
+		if !arrow.TypeEqual(column.DataType(), stored.Type) || i < 2 && column.NullN() != 0 {
+			return nil, merr.WrapErrDataIntegrityMsg("invalid UPDATE values in column %d", i)
+		}
 	}
 	keys := record.Column(0).(*array.List)
 	ts := record.Column(1).(*array.Int64)
@@ -167,8 +198,8 @@ func Decode(l Layout, record arrow.Record) ([]Row, error) {
 			return nil, merr.WrapErrDataIntegrityMsg("unsupported UPDATE PK array %T", data)
 		}
 		row := Row{TimeTick: uint64(ts.Value(i)), Operation: Update, PrimaryKeys: pk}
-		for j, f := range l.Fields {
-			parent := record.Column(projected[j]).(*array.Struct)
+		for j, f := range d.layout.Fields {
+			parent := record.Column(d.projected[j]).(*array.Struct)
 			if parent.IsNull(i) {
 				continue
 			}

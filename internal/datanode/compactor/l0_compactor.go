@@ -624,7 +624,7 @@ func (t *LevelZeroCompactionTask) loadBF(ctx context.Context, targetSegments []*
 				return err, err
 			}
 
-			pks, err := compaction.LoadStatsFromPaths(innerCtx, t.cm, segment.GetSegmentID(), paths)
+			pkStats, err := compaction.LoadStatsFromPaths(innerCtx, t.cm, segment.GetSegmentID(), paths)
 			if err != nil {
 				mlog.Warn(context.TODO(), "failed to load segment stats log",
 					mlog.Int64("planID", t.plan.GetPlanID()),
@@ -633,7 +633,7 @@ func (t *LevelZeroCompactionTask) loadBF(ctx context.Context, targetSegments []*
 					mlog.Err(err))
 				return err, err
 			}
-			bf := pkoracle.NewBloomFilterSet(pks...)
+			bf := pkoracle.NewBloomFilterSet(pkStats...)
 			mu.Lock()
 			defer mu.Unlock()
 			bfs[segment.GetSegmentID()] = bf
