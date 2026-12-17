@@ -7,9 +7,16 @@ with the synchronous readers and separate MIDDLE, HIGH and LOW pools in 3.0.
 
 Search and query demand reads use the internal Urgent priority. They still
 route to HIGH for readers and index configurations that understand only
-HIGH and LOW. Load, Reopen and background warmup use their configured priority.
-Load and Reopen allocate an operation sequence at submission. Background
-warmup copies the sequence and uses its own cancellation token.
+HIGH and LOW. Load and Reopen allocate an operation sequence at submission.
+Synchronous warmup uses the configured load priority unless the caller
+overrides it. As of [#56901](https://github.com/milvus-io/milvus/pull/56901),
+async warmup copies the sequence, uses its own cancellation token and sets
+a LOW override. A prefetch worker coordinates this work, and the field
+reader submits its batches to LOW even for a HIGH configuration.
+
+Demand reads and synchronous HIGH warmup compete in HIGH. Async warmup
+and demand reads use separate reader pools but still share the transient
+memory budget and, when enabled, the file writer pool.
 
 Each pool runs independent weighted rounds. When all three classes have
 pending work, workers take 32 Urgent, 8 High and 1 Low task per round. Empty
