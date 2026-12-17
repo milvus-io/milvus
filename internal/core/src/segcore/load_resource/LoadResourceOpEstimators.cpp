@@ -42,7 +42,7 @@ constexpr double kExternalStringJsonFactor = 2.0;
 // V1 can queue completed reads. V2 and V3 bound concurrent scratch by workers.
 void
 AddReaderScratch(const ResolvedProjection& input,
-                 bool mmap,
+                 uint64_t mapped_groups,
                  int64_t version,
                  const RuntimeLimits& limits,
                  ResourceLedger& ledger) {
@@ -56,7 +56,8 @@ AddReaderScratch(const ResolvedProjection& input,
     }
     if (version != 2 && version != 3) {
         // V1 completed Arrow reads can queue outside the executor/budget.
-        ledger.AddPrivateOverhead({SaturatingMultiply(bytes, mmap ? 2u : 1u)});
+        ledger.AddPrivateOverhead(
+            {SaturatingMultiply(bytes, mapped_groups ? 2u : 1u)});
         return;
     }
     const auto overhead_factor =
@@ -116,7 +117,7 @@ AddReaderScratch(const ResolvedProjection& input,
     }
     // Each nonempty cell has positive rows and bytes. Either bounds
     // the number of writers when cell counts are unavailable.
-    const auto tasks = mmap ? (rows != 0 ? rows : bytes) : 0;
+    const auto tasks = SaturatingMultiply(mapped_groups, rows ? rows : bytes);
     ledger.AddStreamedReadWork(SaturatingMultiply(bytes, overhead_factor),
                                chunk_scratch_total,
                                chunk_scratch_task,
@@ -176,8 +177,10 @@ AddReader(const ResolvedProjection& input,
             ResidentScope::SegmentInput);
     }
     // A heap aggregate can still contain individual mapped readers.
-    const bool writer = input.mmap || (fallback && fallback->mmap_groups);
-    AddReaderScratch(input, writer, plan.storage_version, limits, ledger);
+    const auto mapped_groups =
+        fallback ? fallback->mmap_groups : uint64_t{input.mmap};
+    AddReaderScratch(
+        input, mapped_groups, plan.storage_version, limits, ledger);
 }
 
 // A serial writer can coexist with its entire output until cache admission.

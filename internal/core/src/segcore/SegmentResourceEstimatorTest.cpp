@@ -277,6 +277,16 @@ TEST_F(SegmentResourceEstimatorTest, EveryLoadOpPreservesLedgerInvariants) {
     EXPECT_EQ(mixed.profile.private_overhead.memory_bytes,
               limits.workers * limits.writer_buffer);
     plan.ops.clear();
+    auto one_row = mapped;
+    one_row.rows = 1;
+    for (uint64_t groups : {1, 2, 4}) {
+        plan.ops.emplace_back(
+            UnknownGroupFallbackOp{&one_row, groups, false, one_row.bytes});
+        const auto cost = EstimatePreparedResourcePlan(plan, limits);
+        EXPECT_EQ(cost.profile.private_overhead.memory_bytes,
+                  std::min(groups, limits.workers) * limits.writer_buffer);
+        plan.ops.clear();
+    }
     const auto ops = std::to_array<LoadResourceOp>({
         index,
         LoadBinlogOp{&heap},
