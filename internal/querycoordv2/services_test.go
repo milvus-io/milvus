@@ -1049,9 +1049,16 @@ func (suite *ServiceSuite) TestLoadPartition() {
 		if suite.loadTypes[collection] != querypb.LoadType_LoadPartition {
 			continue
 		}
+		origPartitions := suite.partitions[collection]
+		morePartitions := append(append([]int64{}, origPartitions...), 999)
+		suite.partitions[collection] = morePartitions
+		defer func(coll int64, parts []int64) {
+			suite.partitions[coll] = parts
+		}(collection, origPartitions)
+
 		req := &querypb.LoadPartitionsRequest{
 			CollectionID: collection,
-			PartitionIDs: append(suite.partitions[collection], 999),
+			PartitionIDs: morePartitions,
 		}
 		resp, err := server.LoadPartitions(ctx, req)
 		suite.NoError(err)
