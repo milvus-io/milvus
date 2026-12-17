@@ -199,6 +199,28 @@ PrepareDirectWrite(size_t file_offset,
 
 }  // namespace
 
+size_t
+io::WriteRateLimiter::TryAdvance(size_t bytes,
+                                 size_t alignment,
+                                 Priority priority) {
+    std::lock_guard lock(mutex_);
+    const auto ratio = priority_ratio_[static_cast<int>(priority)].load(
+        std::memory_order_relaxed);
+    if (ratio <= 0)
+        return bytes;
+    if (advance_bytes_ != 0)
+        return 0;
+    // Borrow at most one refill, or one aligned block if a refill is smaller.
+    const auto limit = std::max(
+        alignment, static_cast<size_t>(refill_bytes_per_period_) * ratio);
+    const auto grant = std::min(bytes, limit) / alignment * alignment;
+    const auto charge = grant / ratio + (grant % ratio != 0);
+    const auto paid = std::min(available_bytes_, charge);
+    available_bytes_ -= paid;
+    advance_bytes_ = charge - paid;
+    return grant;
+}
+
 std::optional<std::chrono::microseconds>
 io::WriteRateLimiter::NextWait(WaitState& state) const {
     ++state.empty_loops;
@@ -230,7 +252,9 @@ io::WriteRateLimiter::AcquireWithWait(size_t bytes,
         }
         const auto wait = NextWait(state);
         if (!wait) {
-            return bytes;
+            if (auto grant = TryAdvance(bytes, alignment_bytes, priority))
+                return grant;
+            continue;
         }
         std::this_thread::sleep_for(*wait);
     }
@@ -260,7 +284,9 @@ io::WriteRateLimiter::AcquireAsync(
         }
         const auto wait = NextWait(state);
         if (!wait) {
-            co_return bytes;
+            if (auto grant = TryAdvance(bytes, alignment_bytes, priority))
+                co_return grant;
+            continue;
         }
         co_await folly::coro::co_withCancellation(token,
                                                   folly::coro::sleep(*wait));
@@ -554,7 +580,8 @@ PositionedFileWriter::PositionedFileWriter(
     std::string filename,
     size_t file_size,
     io::Priority priority,
-    std::optional<FileWriter::WriteMode> mode)
+    std::optional<FileWriter::WriteMode> mode,
+    std::optional<LoadOrder> order)
     : filename_(std::move(filename)),
       file_size_(file_size),
       mode_(mode.value_or(priority == io::Priority::HIGH
@@ -562,6 +589,7 @@ PositionedFileWriter::PositionedFileWriter(
                               : FileWriter::GetMode())),
       use_direct_io_(mode_ == FileWriter::WriteMode::DIRECT),
       async_backend_(AsyncFileIO::GetBackend()),
+      order_(order),
       priority_(priority),
       rate_limiter_(io::WriteRateLimiter::GetInstance()) {
     AssertInfo(
@@ -700,7 +728,8 @@ PositionedFileWriter::WriteAtAsync(size_t file_offset,
                                      bytes,
                                      file_offset,
                                      priority_,
-                                     token);
+                                     token,
+                                     order_);
                 const auto result = co_await folly::coro::co_withCancellation(
                     folly::CancellationToken{}, std::move(operation));
                 // The actual request has drained before any cancellation escapes.

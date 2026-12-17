@@ -45,6 +45,8 @@
 #ifdef __linux__
 #include <liburing.h>
 #include <linux/ioprio.h>
+#include <poll.h>
+#include <sys/eventfd.h>
 #endif
 #include "gtest/gtest.h"
 
@@ -131,12 +133,13 @@ TEST_F(PositionedFileWriterAsyncTest, CancelledChunkReleaseRemovesPartialFile) {
         AsyncFileIO::SetBackend(backend);
         {
             folly::CancellationSource cancel;
-            MmapChunkTarget target(Path(),
-                                   false,
-                                   4096,
-                                   io::Priority::HIGH,
-                                   MmapChunkWritebackMode::Disabled,
-                                   cancel.getToken());
+            MmapChunkTarget target(
+                Path(),
+                false,
+                4096,
+                io::Priority::HIGH,
+                MmapChunkWritebackMode::Disabled,
+                ChunkWriteContext{cancel.getToken(), std::nullopt});
             target.write_zeros(4096);
             cancel.requestCancellation();
             ExpectCode([&] { target.release(); }, ErrorCode::FollyCancel);
@@ -507,6 +510,85 @@ TEST_F(PositionedFileWriterAsyncTest,
     while (!tasks.isReady()) worker.drive();
     for (int result : std::move(tasks).get()) EXPECT_EQ(result, 0);
     EXPECT_EQ(chunk.get(), 0);
+}
+
+TEST_F(PositionedFileWriterAsyncTest,
+       FullRingCancelsWaitersAndServesLowWrites) {
+    if (!AsyncFileIO::GetInstance(AsyncFileIO::Backend::IoUring).UsingIoUring())
+        GTEST_SKIP() << "io_uring unavailable";
+    const int fd = open(Path().c_str(), O_CREAT | O_RDWR | O_TRUNC, 0600);
+    ASSERT_GE(fd, 0);
+    SCOPE_EXIT {
+        close(fd);
+    };
+    const int gate = eventfd(0, EFD_CLOEXEC);
+    ASSERT_GE(gate, 0);
+    SCOPE_EXIT {
+        close(gate);
+    };
+    std::promise<void> full;
+    auto filled = full.get_future();
+    native_submitted = &full;
+    native_submit_calls = 0;
+    IoUringExecutor ring([](io_uring* r) {
+        for (auto i = r->sq.sqe_head; i != r->sq.sqe_tail; ++i) {
+            const auto opcode = r->sq.sqes[i & r->sq.ring_mask].opcode;
+            if (opcode == IORING_OP_POLL_ADD && ++native_submit_calls == 64)
+                native_submitted->set_value();
+            if (opcode == IORING_OP_NOP)
+                ++native_submit_calls;
+            if (opcode == IORING_OP_WRITE)
+                EXPECT_LT(native_submit_calls.load(), 64 + 64);
+        }
+        return io_uring_submit(r);
+    });
+    ASSERT_EQ(ring.Init(), 0);
+    io_uring_sqe sqe{};
+    io_uring_prep_poll_add(&sqe, gate, POLLIN);
+    folly::ManualExecutor worker;
+    std::vector<folly::coro::Task<int>> polls;
+    polls.reserve(64);
+    for (int i = 0; i < 64; ++i) polls.push_back(ring.Submit(sqe, {}));
+    auto blocked = folly::coro::co_withExecutor(
+                       &worker, folly::coro::collectAllRange(std::move(polls)))
+                       .start();
+    worker.drain();
+    EXPECT_EQ(filled.wait_for(std::chrono::seconds(3)),
+              std::future_status::ready);
+    std::vector<folly::coro::Task<int>> queued;
+    queued.reserve(65);
+    sqe = {};
+    io_uring_prep_nop(&sqe);
+    for (int i = 0; i < 64; ++i) queued.push_back(ring.Submit(sqe, {}));
+    const uint64_t one = 1;
+    io_uring_prep_write(&sqe, fd, &one, sizeof(one), 0);
+    queued.push_back(ring.Submit(sqe, {}, {LoadSchedulingPriority::Low, 0}));
+    auto writes = folly::coro::co_withExecutor(
+                      &worker, folly::coro::collectAllRange(std::move(queued)))
+                      .start();
+    worker.drain();
+    folly::CancellationSource cancel;
+    io_uring_prep_nop(&sqe);
+    auto cancelled = folly::coro::co_withExecutor(
+                         &worker, ring.Submit(sqe, cancel.getToken()))
+                         .start();
+    worker.drain();
+    cancel.requestCancellation();
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!cancelled.isReady() &&
+           std::chrono::steady_clock::now() < deadline) {
+        worker.drain();
+        std::this_thread::yield();
+    }
+    EXPECT_TRUE(cancelled.isReady());
+    EXPECT_EQ(eventfd_write(gate, one), 0);
+    while (!writes.isReady() || !blocked.isReady() || !cancelled.isReady())
+        worker.drive();
+    EXPECT_EQ(std::move(cancelled).get(), -ECANCELED);
+    for (auto result : std::move(blocked).get()) EXPECT_GT(result, 0);
+    auto results = std::move(writes).get();
+    EXPECT_EQ(results.back(), sizeof(one));
 }
 
 TEST_F(PositionedFileWriterAsyncTest, NativeExecutorConcurrentCallers) {

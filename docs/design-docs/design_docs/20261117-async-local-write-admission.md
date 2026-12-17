@@ -2,9 +2,9 @@
 
 ## Scope
 
-Provide the waiting primitives required by a future `PositionedFileWriter::WriteAtAsync`.
-The existing `FileWriter`, `PositionedFileWriter`, and `ChunkTarget` APIs remain synchronous.
-No io_uring submission, file layout change, new configuration, or production async caller is included here.
+Synchronous and asynchronous positioned writes share one byte budget.
+The [positioned writer design](20261119-io-uring-positioned-writer.md) describes
+the pool and io_uring backends.
 
 ## Rate allowance
 
@@ -12,7 +12,7 @@ No io_uring submission, file layout change, new configuration, or production asy
 `AcquireWithWait` and coroutine `AcquireAsync` use that same token bucket and
 share the retry policy. A successful request can grant only part of the requested
 bytes. Limited grants retain the existing alignment and priority-ratio rules;
-unlimited priorities and forced progress retain the existing full-request return.
+unlimited priorities receive the full request.
 
 A `WaitState` belongs to one logical write and survives all its partial grants.
 The synchronous positioned-write helper now uses `AcquireWithWait` with that state.
@@ -20,9 +20,12 @@ Async callers must likewise retain it until their write finishes or fails.
 
 When tokens are exhausted, the sync path sleeps the thread and the async path
 awaits a cancellable Folly timer. Neither holds the limiter mutex while waiting.
-The existing policy is preserved: more than 20 unsuccessful attempts or more
-than 5 seconds of accumulated requested waits permits the remaining bytes and
-resets the counters. This is not a strict bandwidth ceiling or a wall-clock deadline.
+After 20 unsuccessful attempts or 5 seconds of accumulated requested waits,
+a writer may borrow one refill at its priority ratio, rounded down to alignment
+with a minimum of one aligned block. All writers share a single outstanding
+advance. Future refills repay that advance before supplying fresh tokens.
+The threshold resets the retry counters even when another writer already
+borrowed the allowance. It does not impose a wall-clock deadline.
 Partial grants do not reset these counters. Dynamic configuration is re-read on
 retry; it does not immediately wake an already scheduled timer.
 

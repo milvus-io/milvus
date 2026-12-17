@@ -13,6 +13,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+#include "storage/LoadScheduling.h"
 #include "segcore/storagev2translator/GroupChunkTranslator.h"
 
 #include <assert.h>
@@ -290,6 +291,18 @@ GroupChunkTranslator::cell_id_of(milvus::cachinglayer::uid_t uid) const {
     return uid;
 }
 
+CellSpec
+GroupChunkTranslator::cell_spec(int64_t cid) const {
+    auto [rg_start, rg_end] = meta_.get_row_group_range(cid);
+    auto [file_idx, local_off] = get_file_and_row_group_offset(rg_start);
+    return {cid,
+            file_idx,
+            static_cast<int64_t>(local_off),
+            static_cast<int64_t>(rg_end - rg_start),
+            meta_.chunk_memory_size_[cid],
+            loading_overhead_bytes(meta_.chunk_memory_size_[cid], false)};
+}
+
 milvus::cachinglayer::LoadingResourceUsage
 GroupChunkTranslator::estimated_loading_usage(
     const std::vector<milvus::cachinglayer::cid_t>& cids) const {
@@ -299,7 +312,16 @@ GroupChunkTranslator::estimated_loading_usage(
         assert(cid < meta_.chunk_memory_size_.size());
         const auto size = meta_.chunk_memory_size_[cid];
         cell_bytes += size;
-        overhead_bytes += loading_overhead_bytes(size);
+        overhead_bytes += loading_overhead_bytes(size, false);
+    }
+    if (use_mmap_ && !cids.empty()) {
+        constexpr auto scratch = ChunkWritePlan::kMaxBufferBytes;
+        const auto sizer =
+            CellBatchSizer(FieldDataLoadBatchSplitTargetBytes(), scratch);
+        overhead_bytes +=
+            scratch * CountCellBatches(cids, sizer, false, [this](auto cid) {
+                return cell_spec(cid);
+            });
     }
     const cachinglayer::ResourceUsage overhead{overhead_bytes,
                                                use_mmap_ ? cell_bytes : 0};
@@ -319,23 +341,18 @@ GroupChunkTranslator::key() const {
 std::pair<size_t, size_t>
 GroupChunkTranslator::get_file_and_row_group_offset(
     size_t global_row_group_idx) const {
-    for (size_t file_idx = 0; file_idx < file_row_group_prefix_sum_.size() - 1;
-         ++file_idx) {
-        if (global_row_group_idx < file_row_group_prefix_sum_[file_idx + 1]) {
-            return {
-                file_idx,
-                global_row_group_idx - file_row_group_prefix_sum_[file_idx]};
-        }
-    }
-
-    AssertInfo(
-        false,
-        fmt::format("[StorageV2] translator {} global_row_group_idx {} is out "
-                    "of range. Total row groups across all files: {}",
-                    key_,
-                    global_row_group_idx,
-                    file_row_group_prefix_sum_.back()));
-    return {0, 0};  // unreachable, suppress -Wreturn-type
+    const auto end = std::upper_bound(file_row_group_prefix_sum_.begin(),
+                                      file_row_group_prefix_sum_.end(),
+                                      global_row_group_idx);
+    AssertInfo(end != file_row_group_prefix_sum_.end(),
+               "[StorageV2] translator {} global_row_group_idx {} is out "
+               "of range. Total row groups across all files: {}",
+               key_,
+               global_row_group_idx,
+               file_row_group_prefix_sum_.back());
+    const size_t file_idx = end - file_row_group_prefix_sum_.begin() - 1;
+    return {file_idx,
+            global_row_group_idx - file_row_group_prefix_sum_[file_idx]};
 }
 
 milvus::cachinglayer::cid_t
@@ -378,6 +395,8 @@ GroupChunkTranslator::get_cells_async(
         co_await folly::coro::co_current_cancellation_token);
     ctx = &operation.ctx;
     const auto priority = ResolveLoadPriority(ctx);
+    const auto order = storage::GetLoadOrder(
+        co_await folly::coro::co_current_executor, ctx, priority);
     CheckCancellation(ctx, segment_id_, "GroupChunkTranslator::get_cells()");
 
     std::vector<std::pair<milvus::cachinglayer::cid_t,
@@ -402,17 +421,7 @@ GroupChunkTranslator::get_cells_async(
     // Build CellSpec for each requested cid
     std::vector<milvus::segcore::CellSpec> cell_specs;
     cell_specs.reserve(cids.size());
-    for (auto cid : cids) {
-        auto [rg_start, rg_end] = meta_.get_row_group_range(cid);
-        auto [file_idx, local_off] = get_file_and_row_group_offset(rg_start);
-        cell_specs.push_back(
-            {cid,
-             file_idx,
-             static_cast<int64_t>(local_off),
-             static_cast<int64_t>(rg_end - rg_start),
-             meta_.chunk_memory_size_[cid],
-             loading_overhead_bytes(meta_.chunk_memory_size_[cid])});
-    }
+    for (auto cid : cids) cell_specs.push_back(cell_spec(cid));
 
     // Submit cell-batch loading tasks
     // Preserve file_idx while preparing only files touched by this operation.
@@ -447,14 +456,14 @@ GroupChunkTranslator::get_cells_async(
     auto factory =
         milvus::segcore::MakeFileReaderFactory(std::move(prepared_files));
     auto finalize_cell =
-        [this, priority, token = operation.cancellation_token](
+        [this, priority, order, token = operation.cancellation_token](
             const std::vector<std::shared_ptr<arrow::Table>>& tables,
             int64_t cid) {
             return load_group_chunk(
                 tables,
                 static_cast<milvus::cachinglayer::cid_t>(cid),
                 priority,
-                token);
+                {token, order});
         };
     auto loaded_batches = co_await milvus::segcore::LoadCellBatchesAsync(
         ctx,
@@ -462,7 +471,8 @@ GroupChunkTranslator::get_cells_async(
         std::move(factory),
         FieldDataLoadBatchSplitTargetBytes(),
         load_priority_,
-        std::move(finalize_cell));
+        std::move(finalize_cell),
+        use_mmap_ ? ChunkWritePlan::kMaxBufferBytes : 0);
 
     LOG_INFO(
         "[StorageV2] translator {} completed {} batch tasks for column group "
@@ -505,7 +515,7 @@ GroupChunkTranslator::load_group_chunk(
     const std::vector<std::shared_ptr<arrow::Table>>& tables,
     const milvus::cachinglayer::cid_t cid,
     milvus::proto::common::LoadPriority priority,
-    const folly::CancellationToken& token) {
+    const ChunkWriteContext& context) {
     assert(!tables.empty());
     // Use the first table's schema as reference for field iteration
     const auto& schema = tables[0]->schema();
@@ -616,16 +626,17 @@ GroupChunkTranslator::load_group_chunk(
                                     filepath.string(),
                                     priority,
                                     writeback_mode_,
-                                    token);
+                                    context);
     }
     return std::make_unique<milvus::GroupChunk>(std::move(chunks));
 }
 
 int64_t
-GroupChunkTranslator::loading_overhead_bytes(int64_t cell_size) const {
+GroupChunkTranslator::loading_overhead_bytes(int64_t cell_size,
+                                             bool include_staging) const {
     const int64_t multiplier = has_array_field_ ? 2 : 1;
     const int64_t write_buffers =
-        use_mmap_ ? ChunkWritePlan::kMaxBufferBytes : 0;
+        use_mmap_ && include_staging ? ChunkWritePlan::kMaxBufferBytes : 0;
     // Reserve both staging blocks even when the selected backend uses only one.
     if (cell_size >
         (std::numeric_limits<int64_t>::max() - write_buffers) / multiplier) {

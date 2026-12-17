@@ -14,6 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "storage/LoadScheduling.h"
 #include "segcore/storagev2translator/ManifestGroupTranslator.h"
 
 #include <algorithm>
@@ -647,6 +648,17 @@ ManifestGroupTranslator::cell_id_of(milvus::cachinglayer::uid_t uid) const {
     return uid;
 }
 
+CellSpec
+ManifestGroupTranslator::cell_spec(int64_t cid) const {
+    const auto [start, end] = meta_.get_row_group_range(cid);
+    return {cid,
+            /*file_idx=*/0,
+            static_cast<int64_t>(start),
+            static_cast<int64_t>(end - start),
+            meta_.chunk_memory_size_[cid],
+            loading_overhead_bytes(meta_.chunk_memory_size_[cid], false)};
+}
+
 milvus::cachinglayer::LoadingResourceUsage
 ManifestGroupTranslator::estimated_loading_usage(
     const std::vector<milvus::cachinglayer::cid_t>& cids) const {
@@ -656,23 +668,19 @@ ManifestGroupTranslator::estimated_loading_usage(
         assert(cid < meta_.chunk_memory_size_.size());
         const auto size = meta_.chunk_memory_size_[cid];
         cell_bytes += size;
-        overhead_bytes += loading_overhead_bytes(size, !enable_async_load_);
+        overhead_bytes += loading_overhead_bytes(size, false);
     }
-    if (use_mmap_ && enable_async_load_ && !cids.empty()) {
-        // Manifest cell ids follow consecutive row groups in a single file.
-        auto sorted = cids;
-        std::sort(sorted.begin(), sorted.end());
-        int64_t remaining = 0;
-        auto previous = sorted.front();
-        for (auto cid : sorted) {
-            const auto size = meta_.chunk_memory_size_[cid];
-            if (cid != previous + 1 || size > remaining) {
-                overhead_bytes += ChunkWritePlan::kMaxBufferBytes;
-                remaining = async_read_window_bytes_;
-            }
-            remaining -= size;
-            previous = cid;
-        }
+    if (use_mmap_ && !cids.empty()) {
+        constexpr auto scratch = ChunkWritePlan::kMaxBufferBytes;
+        const auto sizer =
+            enable_async_load_
+                ? CellBatchSizer(async_read_window_bytes_)
+                : CellBatchSizer(FieldDataLoadBatchSplitTargetBytes(), scratch);
+        overhead_bytes +=
+            scratch *
+            CountCellBatches(cids, sizer, enable_async_load_, [this](auto cid) {
+                return cell_spec(cid);
+            });
     }
     const cachinglayer::ResourceUsage overhead{overhead_bytes,
                                                use_mmap_ ? cell_bytes : 0};
@@ -720,17 +728,7 @@ ManifestGroupTranslator::get_cells_async(
     // Build CellSpec for each requested cid
     std::vector<milvus::segcore::CellSpec> cell_specs;
     cell_specs.reserve(cids.size());
-    for (const auto cid : cids) {
-        const auto [start, end] = meta_.get_row_group_range(cid);
-        cell_specs.push_back(
-            {cid,
-             /*file_idx=*/0,
-             static_cast<int64_t>(start),
-             static_cast<int64_t>(end - start),
-             meta_.chunk_memory_size_[cid],
-             loading_overhead_bytes(meta_.chunk_memory_size_[cid],
-                                    !enable_async_load_)});
-    }
+    for (auto cid : cids) cell_specs.push_back(cell_spec(cid));
 
     if (enable_async_load_) {
         co_return co_await get_cells_via_async_pipeline(ctx,
@@ -750,6 +748,8 @@ ManifestGroupTranslator::get_cells_legacy(
         ctx ? ctx->cancellation_token : folly::CancellationToken{},
         caller_token);
     const auto priority = ResolveLoadPriority(ctx, load_priority_);
+    const auto order = storage::GetLoadOrder(
+        co_await folly::coro::co_current_executor, ctx, priority);
     std::vector<CellResult> cells;
     cells.reserve(cids.size());
 
@@ -758,14 +758,14 @@ ManifestGroupTranslator::get_cells_legacy(
 
     // Submit cell-batch loading tasks
     auto finalize_cell =
-        [this, priority, token](
+        [this, priority, order, token](
             const std::vector<std::shared_ptr<arrow::Table>>& tables,
             const int64_t cid) {
             return load_group_chunk(
                 tables,
                 static_cast<milvus::cachinglayer::cid_t>(cid),
                 priority,
-                token);
+                {token, order});
         };
     auto loaded_batches = co_await milvus::segcore::LoadCellBatchesAsync(
         ctx,
@@ -773,7 +773,8 @@ ManifestGroupTranslator::get_cells_legacy(
         std::move(factory),
         FieldDataLoadBatchSplitTargetBytes(),
         load_priority_,
-        std::move(finalize_cell));
+        std::move(finalize_cell),
+        use_mmap_ ? ChunkWritePlan::kMaxBufferBytes : 0);
 
     LOG_DEBUG(
         "[StorageV2] translator {} completed {} batch tasks for manifest "
@@ -816,12 +817,9 @@ folly::coro::Task<ManifestGroupTranslator::CellResults>
 ManifestGroupTranslator::get_cells_via_async_pipeline(
     milvus::OpContext* ctx,
     std::vector<milvus::segcore::CellSpec> cell_specs) const {
-    const auto caller_token =
-        co_await folly::coro::co_current_cancellation_token;
-    const auto token = folly::cancellation_token_merge(
-        ctx ? ctx->cancellation_token : folly::CancellationToken{},
-        caller_token);
     const auto priority = ResolveLoadPriority(ctx, load_priority_);
+    const auto order = storage::GetLoadOrder(
+        co_await folly::coro::co_current_executor, ctx, priority);
     LOG_INFO(
         "[StorageV3] translator {} uses async load pipeline for {} cells in "
         "manifest column group {} of segment {}",
@@ -839,14 +837,15 @@ ManifestGroupTranslator::get_cells_via_async_pipeline(
         };
     }
     auto finalize_cell =
-        [this, priority, token](
+        [this, priority, order](
             const std::vector<std::shared_ptr<arrow::Table>>& tables,
-            const int64_t cid) {
+            const int64_t cid,
+            const folly::CancellationToken& token) {
             return load_group_chunk(
                 tables,
                 static_cast<milvus::cachinglayer::cid_t>(cid),
                 priority,
-                token);
+                {token, order});
         };
     co_return co_await LoadCellsAsync(ctx,
                                       segment_id_,
@@ -861,7 +860,7 @@ ManifestGroupTranslator::load_group_chunk(
     const std::vector<std::shared_ptr<arrow::Table>>& tables,
     const milvus::cachinglayer::cid_t cid,
     milvus::proto::common::LoadPriority priority,
-    const folly::CancellationToken& token) const {
+    const ChunkWriteContext& context) const {
     milvus::monitor::QueryStageTimer build_timer(
         milvus::monitor::QueryStage::ManifestBuildChunk);
     assert(!tables.empty());
@@ -981,7 +980,7 @@ ManifestGroupTranslator::load_group_chunk(
                                     filepath.string(),
                                     priority,
                                     writeback_mode_,
-                                    token);
+                                    context);
     }
 
     return std::make_unique<milvus::GroupChunk>(std::move(chunks));

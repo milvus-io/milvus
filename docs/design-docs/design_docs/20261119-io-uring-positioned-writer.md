@@ -10,7 +10,8 @@ asynchronous rate waits described in
 QueryNode initializes all disk-write settings at startup. Changes to
 `common.diskWriteBackend` and `common.diskWriteLowPriorityIdle` refresh only
 the async write settings, preserving the worker pool and available rate tokens.
-An invalid backend leaves both settings unchanged.
+An invalid backend leaves both settings unchanged. If it also prevented a
+full configuration refresh, correcting it retries that refresh under the same lock.
 Each writer captures the backend when opened; configuration changes affect new
 writers. `common.diskWriteMode` independently selects buffered or direct I/O.
 The synchronous FileWriter retains its syscall path. File-backed ChunkTarget
@@ -28,7 +29,9 @@ On Linux it prepares write SQEs and delegates them to `IoUringExecutor`, which
 owns a liburing ring driven by a `ScopedEventBaseThread`. The ring has 128
 entries. Its EventBase admits up to 64 in-flight requests, freeing slots on
 completion even when the caller's worker is blocked. A loop callback batches
-waiters by load priority and sequence, with FIFO order for ties. Pool writes
+waiters using the configured URGENT, HIGH and LOW quotas. Within a class
+numbered loads run in sequence order, followed by unnumbered requests.
+Ties keep arrival order. Chunk finalizers capture the order before blocking. Pool writes
 use the local executor's scheduler directly. A nonblocking eventfd registered with io_uring delivers
 completion notifications to an EventHandler. There is no custom blocking
 thread loop or cross-thread queue mutex. CQEs are consumed before coroutine
@@ -72,8 +75,9 @@ shared with the synchronous implementation. Neither path adds an fsync guarantee
 The caller owns the writer and input bytes until the task completes. Concurrent
 non-overlapping ranges are allowed. Finish and destruction must follow all tasks.
 Load cancellation reaches the chunk plan through the synchronous release call.
-Synchronous writes check it between rate-limit waits. Queued requests check
-it on dispatch.
+Synchronous writes check it between rate-limit waits. A failed window
+cancels peer finalizers, including writes in progress. The ring thread removes
+cancelled waiters even when all 64 slots are occupied.
 Cancellation after submission waits for its completion before releasing the
 buffer.
 The ring worker consumes each CQE before posting a non-cancellable Baton. The pool helper
@@ -153,8 +157,8 @@ The two-block bound covers staging buffers only, not retained Arrow inputs,
 writer preparation state, plan descriptors or copied metadata. Translator
 loading estimates additionally reserve staging memory for file-backed materialization;
 the estimate still reserves two blocks even if all writes borrow source data.
-An async manifest window charges those blocks once because its cells are
-finalized sequentially.
+Synchronous batches and async manifest windows charge those blocks once
+because their cells are finalized sequentially.
 Skipping the staging copy does not eliminate kernel copies or guarantee a
 throughput gain.
 
