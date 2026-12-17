@@ -93,6 +93,8 @@ func (h *QNQueryViewHandler) drain() {
 	// Segment-level Dropped has drained View-owned work. Finish the manager
 	// callbacks and its shared buffer workers before declaring node cleanup done.
 	h.segMgr.Close()
+	// Wait for all admitted concurrent Prewarm calls to release their slots.
+	h.prewarmWG.Wait()
 	close(h.closed)
 }
 

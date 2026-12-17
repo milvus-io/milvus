@@ -47,6 +47,11 @@ getLoadCPUExecutor();
 folly::CPUThreadPoolExecutor*
 getPrewarmCPUExecutor();
 
+// Create the prewarm pool if needed, clamp thread_num to [1, max(1, CPU_NUM)],
+// resize the pool, update its Prometheus gauge, and return the effective count.
+int
+setPrewarmThreadNum(int thread_num);
+
 folly::CPUThreadPoolExecutor*
 getJsonStatsBuildExecutor();
 

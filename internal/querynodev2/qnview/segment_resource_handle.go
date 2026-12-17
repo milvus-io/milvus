@@ -61,6 +61,10 @@ func (m *SegmentResourceManager) SealedPKCandidates(key qviews.QueryViewKey, par
 }
 
 func (m *SegmentResourceManager) AcquireSealedSegmentHandles(ctx context.Context, key qviews.QueryViewKey, view *viewpb.QueryViewOfQueryNode, timetick uint64) ([]SealedSegmentHandle, error) {
+	return m.acquireSealedSegmentHandles(ctx, key, view, timetick, false)
+}
+
+func (m *SegmentResourceManager) acquireSealedSegmentHandles(ctx context.Context, key qviews.QueryViewKey, view *viewpb.QueryViewOfQueryNode, timetick uint64, isWarm bool) ([]SealedSegmentHandle, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -88,6 +92,9 @@ func (m *SegmentResourceManager) AcquireSealedSegmentHandles(ctx context.Context
 		unpinRead := read.read.RetainReadState()
 		r.operations.Add(1)
 		read.base.operationRefs++
+		if isWarm {
+			read.base.warmHandles++
+		}
 		v.operationRefs++
 		segment := &viewSchemaSegment{TransformSegment: read.base.segment, collection: v.collection.Collection(), read: read.read}
 		handle := &resourceSegmentHandle{
@@ -100,6 +107,9 @@ func (m *SegmentResourceManager) AcquireSealedSegmentHandles(ctx context.Context
 				unpinRead()
 				m.mu.Lock()
 				read.base.operationRefs--
+				if isWarm {
+					read.base.warmHandles--
+				}
 				v.operationRefs--
 				r.wakeLocked()
 				m.mu.Unlock()

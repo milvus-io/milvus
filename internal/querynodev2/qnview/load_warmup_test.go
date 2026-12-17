@@ -279,3 +279,187 @@ func TestPrewarmCancellationUsesOneCallbackPerRequest(t *testing.T) {
 		require.EqualValues(t, 1, request.callbacks.Load())
 	})
 }
+
+func awaitWarmDone(t *testing.T, done <-chan error, msg string) error {
+	t.Helper()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatal(msg)
+		return nil
+	}
+}
+
+func TestPrewarmConcurrentRequestsCancelIndependentlyAcrossSharedSegments(t *testing.T) {
+	mockey.PatchConvey("sibling prewarm deferred handle does not mask cancellation or shutdown", t, func() {
+		f := setupResourceTest(t, nil)
+		warms := recordWarmups(t)
+		req := f.request(1, 1, 1)
+		f.ready = make(chan int32, 2)
+		p := req.View.Partitions[0]
+		p.SegmentIds = append(p.SegmentIds, 1001)
+		p.SegmentManifestVersions = append(p.SegmentManifestVersions, 1)
+		f.manager.Acquire(req)
+		f.await(t, 1)
+		f.await(t, 1)
+
+		// Start R1; it enters its first segment (say S_a).
+		ctx1, cancel1 := context.WithCancel(t.Context())
+		defer cancel1()
+		done1 := startWarm(ctx1, f, req)
+		call1 := awaitWarmup(t, warms)
+
+		// Start R2 concurrently on the same two-segment View.
+		ctx2, cancel2 := context.WithCancel(t.Context())
+		defer cancel2()
+		done2 := startWarm(ctx2, f, req)
+		call2 := awaitWarmup(t, warms)
+
+		// If R2 happened to pick the same first segment as R1, advance R2 to the
+		// second segment so R1 warms S_a while R2 warms S_b (holding a deferred
+		// handle on S_a).
+		if call2.read == call1.read {
+			call2.done <- nil
+			call2 = awaitWarmup(t, warms)
+			require.NotSame(t, call1.read, call2.read)
+		}
+
+		// Canceling R1 must immediately cancel call1 even though R2 still holds a
+		// warm handle on call1's segment. R2 must remain unaffected.
+		cancel1()
+		require.ErrorIs(t, awaitWarmDone(t, done1, "canceled prewarm did not exit"), context.Canceled)
+		require.ErrorIs(t, call1.ctx.Err(), context.Canceled)
+		require.NoError(t, call2.ctx.Err())
+
+		// Complete R2 cleanly (advancing through its remaining segment if any).
+		call2.done <- nil
+		select {
+		case err := <-done2:
+			require.NoError(t, err)
+		case nextCall := <-warms:
+			nextCall.done <- nil
+			require.NoError(t, awaitWarmDone(t, done2, "sibling prewarm did not finish second segment"))
+		case <-time.After(5 * time.Second):
+			t.Fatal("sibling prewarm did not finish")
+		}
+		f.drop(t, req)
+	})
+}
+
+func TestPrewarmConcurrentRequestsSharingSameSegmentRecheckCancelOnSiblingExit(t *testing.T) {
+	mockey.PatchConvey("canceled warm sharing same base with sibling warm cancels as soon as sibling leaves warmUses while still holding segment handle", t, func() {
+		f := setupResourceTest(t, nil)
+		warms := recordWarmups(t)
+
+		// Prepare a 2-segment View for R2 plus single-segment Views for each segment
+		// so R1 can deterministically join R2's exact first segment while R2 still
+		// has a second segment left to warm (keeping R2's handle on segment 1 held).
+		f.ready = make(chan int32, 4)
+		reqBoth := f.request(1, 1, 1)
+		reqBoth.View.Partitions[0].SegmentIds = []int64{1000, 1001}
+		reqBoth.View.Partitions[0].SegmentManifestVersions = []int64{1, 1}
+		f.manager.Acquire(reqBoth)
+		f.await(t, 1)
+		f.await(t, 1)
+
+		req1000 := f.request(2, 1, 1)
+		req1000.View.Partitions[0].SegmentIds = []int64{1000}
+		req1000.View.Partitions[0].SegmentManifestVersions = []int64{1}
+		f.manager.Acquire(req1000)
+		f.await(t, 1)
+
+		req1001 := f.request(3, 1, 1)
+		req1001.View.Partitions[0].SegmentIds = []int64{1001}
+		req1001.View.Partitions[0].SegmentManifestVersions = []int64{1}
+		f.manager.Acquire(req1001)
+		f.await(t, 1)
+
+		ctx2, cancel2 := context.WithCancel(t.Context())
+		defer cancel2()
+		done2 := startWarm(ctx2, f, reqBoth)
+		r2First := awaitWarmup(t, warms)
+
+		f.manager.mu.Lock()
+		read1001 := f.manager.views[req1001.Key].bindings[1001].prepared.read
+		f.manager.mu.Unlock()
+
+		reqShared := req1000
+		if r2First.read == read1001 {
+			reqShared = req1001
+		}
+		ctx1, cancel1 := context.WithCancel(t.Context())
+		defer cancel1()
+		done1 := startWarm(ctx1, f, reqShared)
+		call1 := awaitWarmup(t, warms)
+		require.Same(t, r2First.read, call1.read)
+
+		// Cancel R1 while R2 is still actively warming the shared base: R1's native
+		// warmCtx stays live so the shared cache load is not aborted for R2.
+		cancel1()
+		require.Never(t, func() bool { return call1.ctx.Err() != nil }, 80*time.Millisecond, time.Millisecond)
+		require.NoError(t, r2First.ctx.Err())
+
+		// Advance R2 off the shared segment onto its second segment. R2 still holds
+		// its deferred handle on the first segment, so R1 can only cancel now via
+		// the post-delete(base.warmUses, use) cancelIdleWarmsLocked() recheck.
+		r2First.done <- nil
+		r2Second := awaitWarmup(t, warms)
+		require.NotSame(t, r2First.read, r2Second.read)
+
+		select {
+		case err := <-done1:
+			require.ErrorIs(t, err, context.Canceled)
+		case <-time.After(5 * time.Second):
+			t.Fatal("canceled warm did not abort when sibling left base.warmUses")
+		}
+		require.ErrorIs(t, call1.ctx.Err(), context.Canceled)
+		require.NoError(t, r2Second.ctx.Err())
+
+		r2Second.done <- nil
+		require.NoError(t, awaitWarmDone(t, done2, "sibling prewarm did not finish"))
+		f.drop(t, req1000)
+		f.drop(t, req1001)
+		f.drop(t, reqBoth)
+	})
+}
+
+func TestPrewarmNodeCloseDrainsConcurrentRequestsOnSharedSegments(t *testing.T) {
+	mockey.PatchConvey("manager close cancels and drains multiple concurrent prewarms on shared segments", t, func() {
+		f := setupResourceTest(t, nil)
+		warms := recordWarmups(t)
+		req := f.request(1, 1, 1)
+		f.ready = make(chan int32, 2)
+		p := req.View.Partitions[0]
+		p.SegmentIds = append(p.SegmentIds, 1001)
+		p.SegmentManifestVersions = append(p.SegmentManifestVersions, 1)
+		f.manager.Acquire(req)
+		f.await(t, 1)
+		f.await(t, 1)
+
+		done1 := startWarm(t.Context(), f, req)
+		call1 := awaitWarmup(t, warms)
+		done2 := startWarm(t.Context(), f, req)
+		call2 := awaitWarmup(t, warms)
+		if call2.read == call1.read {
+			call2.done <- nil
+			call2 = awaitWarmup(t, warms)
+		}
+		require.NotSame(t, call1.read, call2.read)
+
+		closed := make(chan struct{})
+		go func() {
+			f.manager.Close()
+			close(closed)
+		}()
+		require.ErrorIs(t, awaitWarmDone(t, done1, "first concurrent prewarm did not cancel on manager close"), context.Canceled)
+		require.ErrorIs(t, awaitWarmDone(t, done2, "second concurrent prewarm did not cancel on manager close"), context.Canceled)
+		require.ErrorIs(t, call1.ctx.Err(), context.Canceled)
+		require.ErrorIs(t, call2.ctx.Err(), context.Canceled)
+		select {
+		case <-closed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("manager close blocked on concurrent prewarms")
+		}
+	})
+}

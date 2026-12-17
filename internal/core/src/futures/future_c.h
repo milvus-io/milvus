@@ -50,6 +50,12 @@ executor_set_search_fanout_thread_core_coefficient(float coefficient);
 void
 executor_set_load_thread_num(int thread_num);
 
+int
+executor_set_prewarm_thread_num(int thread_num);
+
+int
+executor_get_prewarm_thread_num();
+
 CStatus
 executor_set_json_stats_build_thread_num(int thread_num);
 

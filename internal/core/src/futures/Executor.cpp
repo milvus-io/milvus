@@ -151,6 +151,23 @@ getPrewarmCPUExecutor() {
     return executor.get();
 }
 
+int
+setPrewarmThreadNum(int thread_num) {
+    // Serialize resizes without locking pool acquisition.
+    static std::mutex resize_mutex;
+    std::lock_guard lock(resize_mutex);
+    const auto max_threads = std::max(1, milvus::CPU_NUM);
+    const auto normalized =
+        thread_num <= 0 ? 1 : std::min(thread_num, max_threads);
+    auto* executor = getPrewarmCPUExecutor();
+    executor->setNumThreads(static_cast<size_t>(normalized));
+    const auto effective = static_cast<int>(executor->numThreads());
+    monitor::internal_cgo_pool_size_prewarm.Set(effective);
+    LOG_INFO("future executor setup prewarm cpu executor with thread num: {}",
+             effective);
+    return effective;
+}
+
 folly::CPUThreadPoolExecutor*
 getJsonStatsBuildExecutor() {
     auto max_thread_num = static_cast<size_t>(std::max(1, milvus::CPU_NUM));

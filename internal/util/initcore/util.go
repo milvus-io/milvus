@@ -78,6 +78,41 @@ func UpdateSearchFanoutThreadCoreCoefficient(coefficient float64) {
 	C.executor_set_search_fanout_thread_core_coefficient(C.float(coefficient))
 }
 
+var (
+	prewarmConcurrencyMu        sync.Mutex
+	effectivePrewarmConcurrency atomic.Int32
+)
+
+// UpdatePrewarmThreadNum configures the process-wide native prewarm executor
+// thread count (clamped to [1, max(1, CPU_NUM)]) and records the effective count.
+func UpdatePrewarmThreadNum(threadNum int) int {
+	prewarmConcurrencyMu.Lock()
+	defer prewarmConcurrencyMu.Unlock()
+	effective := int(C.executor_set_prewarm_thread_num(C.int(threadNum)))
+	if effective <= 0 {
+		effective = 1
+	}
+	effectivePrewarmConcurrency.Store(int32(effective))
+	return effective
+}
+
+// PrewarmConcurrency returns the effective startup prewarm worker count applied
+// to Segcore, defaulting to 1 before InitQueryNode runs.
+func PrewarmConcurrency() int {
+	if n := int(effectivePrewarmConcurrency.Load()); n > 0 {
+		return n
+	}
+	return 1
+}
+
+func getPrewarmThreadNum() int {
+	return int(C.executor_get_prewarm_thread_num())
+}
+
+func initCPUNum(cpuNum int) {
+	C.InitCpuNum(C.int(cpuNum))
+}
+
 func UpdateLowPriorityThreadCoreCoefficient(coefficient float64) {
 	C.SetLowPriorityThreadCoreCoefficient(C.float(coefficient))
 }

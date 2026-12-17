@@ -103,7 +103,10 @@ type segmentBase struct {
 	catchupRunning bool
 	catchupErr     error
 	// Prewarm requests borrow the same resources as queries; no View owns them.
-	warmUses map[*segmentWarmUse]struct{}
+	// warmHandles counts prewarm-borrowed handles included in operationRefs so
+	// non-prewarm consumers (queries/metrics) equal operationRefs - warmHandles.
+	warmHandles int
+	warmUses    map[*segmentWarmUse]struct{}
 }
 
 // A resource remains in the registry through Closing. Bindings arriving during
@@ -856,6 +859,9 @@ func (m *SegmentResourceManager) Close() {
 	m.closeOnce.Do(func() {
 		m.mu.Lock()
 		m.closed = true
+		for _, r := range m.resources {
+			r.cancelIdleWarmsLocked()
+		}
 		keys := make([]qviews.QueryViewKey, 0, len(m.views))
 		for key := range m.views {
 			keys = append(keys, key)

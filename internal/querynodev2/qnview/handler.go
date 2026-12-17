@@ -59,6 +59,7 @@ type QNQueryViewHandler struct {
 	localOptimizer optimizer.LocalOptimizer
 	prewarmCtx     context.Context
 	cancelPrewarm  context.CancelFunc
+	prewarmWG      sync.WaitGroup
 	stopping       bool
 	closeOnce      sync.Once
 	closing        chan struct{}
