@@ -5185,3 +5185,45 @@ func TestGarbageCollector_PendingSnapshotTrailingSlashPreservesNeighbor(t *testi
 	assert.FileExists(t, neighborManifestPath, "neighboring snapshot directory with shared prefix must survive pending cleanup")
 	assert.FileExists(t, neighborMetadataPath)
 }
+
+func TestMaterializedViewBackfillFileRetention(t *testing.T) {
+	ctx := t.Context()
+	m := meta.NewEmptyTestMeta()
+	root := t.TempDir()
+	cli := storage.NewLocalChunkManager(objectstorage.RootPath(root))
+	gc := NewGarbageCollector(m, nil, GcOption{Cli: cli})
+	defer gc.Close()
+	for _, setting := range []struct{ key, value, old string }{
+		{Params.DataCoordCfg.GCLOBEnabled.Key, "true", Params.DataCoordCfg.GCLOBEnabled.GetValue()},
+		{Params.DataCoordCfg.GCLOBSafetyWindow.Key, "0", Params.DataCoordCfg.GCLOBSafetyWindow.GetValue()},
+	} {
+		require.NoError(t, Params.Save(setting.key, setting.value))
+		t.Cleanup(func() { require.NoError(t, Params.Save(setting.key, setting.old)) })
+	}
+	// A frozen delta may no longer appear in the source's current metadata.
+	// A writer can have a target file before its private SegmentInfo exists.
+	delta := path.Join(root, "delta_log/11/111/501/42")
+	output := path.Join(root, "insert_log/22/222/502/100/99")
+	lob := path.Join(root, "insert_log/22/222/lobs/100/_data/90.vx")
+	orphan := path.Join(root, "insert_log/23/223/lobs/100/_data/91.vx")
+	for _, file := range []string{delta, output, lob, orphan} {
+		require.NoError(t, cli.Write(ctx, file, []byte("value")))
+	}
+	m.MaterializedViews.Begin(22, map[string]uint64{"p": 70})
+	m.MaterializedViews.Hold(22, 501)
+	m.MaterializedViews.Hold(22, 502)
+	sweep := func() {
+		gc.RecycleUnusedBinlogFiles(ctx)
+		gc.recycleUnusedLOBFiles(ctx)
+	}
+	sweep()
+	require.FileExists(t, delta)
+	require.FileExists(t, output)
+	require.FileExists(t, lob)
+	require.NoFileExists(t, orphan)
+	m.MaterializedViews.Release(22)
+	sweep()
+	require.NoFileExists(t, delta)
+	require.NoFileExists(t, output)
+	require.NoFileExists(t, lob)
+}

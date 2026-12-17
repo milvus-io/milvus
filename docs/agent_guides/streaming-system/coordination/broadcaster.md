@@ -226,6 +226,8 @@ collections. Replicated DDL bypasses these entrance locks, so cross-cluster race
 still require WAL lifecycle ordering and consuming ACKs; adding another local
 admission lock cannot substitute for that protocol.
 
+An inherited materialized view shares the canonical source collection's resource key for load, release and collection-scoped broadcasts. CreateMaterializedView and DropMaterializedView also reserve the target name. A source DropPartition holds this lock while checking the source partition and each inherited target partition against desired load state and serving or preparing QueryViews. LoadPartitions rechecks the requested partition IDs under the same lock, including after a same-name partition recreation.
+
 See [Message Semantic Docs](../message/message.md) for per-message ResourceKey usage.
 
 ## BroadcastTask State Machine

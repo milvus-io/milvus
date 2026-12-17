@@ -2,6 +2,7 @@ package shard
 
 import (
 	"context"
+	"sync"
 
 	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
@@ -33,31 +34,35 @@ var _ interceptors.InterceptorWithMetrics = (*shardInterceptor)(nil)
 
 // shardInterceptor is the implementation of shard management interceptor.
 type shardInterceptor struct {
-	shardManager shards.ShardManager
-	pkIndex      *pkIndexAdapter
-	ops          map[message.MessageType]interceptors.AppendInterceptorCall
+	sourceChannels    sync.Map // target channel -> source channel
+	materializedViews sync.Map // source vchannel -> []materializedViewTarget
+	shardManager      shards.ShardManager
+	pkIndex           *pkIndexAdapter
+	ops               map[message.MessageType]interceptors.AppendInterceptorCall
 }
 
 // initOpTable initializes the operation table for the segment interceptor.
 func (impl *shardInterceptor) initOpTable() {
 	impl.ops = map[message.MessageType]interceptors.AppendInterceptorCall{
-		message.MessageTypeCreateCollection:   impl.handleCreateCollection,
-		message.MessageTypeRestoreSnapshot:    impl.handleRestoreSnapshot,
-		message.MessageTypeDropCollection:     impl.handleDropCollection,
-		message.MessageTypeCreatePartition:    impl.handleCreatePartition,
-		message.MessageTypeDropPartition:      impl.handleDropPartition,
-		message.MessageTypeInsert:             impl.handleInsertMessage,
-		message.MessageTypeUpsert:             impl.handleInsertOrUpsert,
-		message.MessageTypeDelete:             impl.handleDeleteMessage,
-		message.MessageTypeManualFlush:        impl.handleManualFlushMessage,
-		message.MessageTypeCreateSnapshot:     impl.handleCreateSnapshotMessage,
-		message.MessageTypeSchemaChange:       impl.handleSchemaChange,
-		message.MessageTypeAlterCollection:    impl.handleAlterCollection,
-		message.MessageTypeCreateSegment:      impl.handleCreateSegment,
-		message.MessageTypeFlush:              impl.handleFlushSegment,
-		message.MessageTypeFlushAll:           impl.handleFlushAllMessage,
-		message.MessageTypeAlterWAL:           impl.handleFlushAllMessage,
-		message.MessageTypeTruncateCollection: impl.handleTruncateCollectionMessage,
+		message.MessageTypeCreateMaterializedView: impl.handleCreateMaterializedView,
+		message.MessageTypeDropMaterializedView:   impl.handleDropMaterializedView,
+		message.MessageTypeCreateCollection:       impl.handleCreateCollection,
+		message.MessageTypeRestoreSnapshot:        impl.handleRestoreSnapshot,
+		message.MessageTypeDropCollection:         impl.handleDropCollection,
+		message.MessageTypeCreatePartition:        impl.handleCreatePartition,
+		message.MessageTypeDropPartition:          impl.handleDropPartition,
+		message.MessageTypeInsert:                 impl.handleInsertMessage,
+		message.MessageTypeUpsert:                 impl.handleInsertOrUpsert,
+		message.MessageTypeDelete:                 impl.handleDeleteMessage,
+		message.MessageTypeManualFlush:            impl.handleManualFlushMessage,
+		message.MessageTypeCreateSnapshot:         impl.handleCreateSnapshotMessage,
+		message.MessageTypeSchemaChange:           impl.handleSchemaChange,
+		message.MessageTypeAlterCollection:        impl.handleAlterCollection,
+		message.MessageTypeCreateSegment:          impl.handleCreateSegment,
+		message.MessageTypeFlush:                  impl.handleFlushSegment,
+		message.MessageTypeFlushAll:               impl.handleFlushAllMessage,
+		message.MessageTypeAlterWAL:               impl.handleFlushAllMessage,
+		message.MessageTypeTruncateCollection:     impl.handleTruncateCollectionMessage,
 	}
 }
 
@@ -139,6 +144,11 @@ func (impl *shardInterceptor) handleDropCollection(ctx context.Context, msg mess
 		return msgID, err
 	}
 	impl.shardManager.DropCollection(message.MustAsImmutableDropCollectionMessageV1(msg.IntoImmutableMessage(msgID)))
+	for _, target := range impl.targets(msg.VChannel()) {
+		impl.shardManager.DropCollection(messageutil.MaterializedViewDrop(msg.IntoImmutableMessage(msgID), target.vchannel, target.id))
+		impl.sourceChannels.Delete(target.vchannel)
+	}
+	impl.materializedViews.Delete(msg.VChannel())
 	function.GetManager().Release(dropCollectionMessage.Header().GetCollectionId(), WALFunctionRunnerKey(dropCollectionMessage.VChannel()))
 	return msgID, nil
 }
@@ -147,6 +157,22 @@ func (impl *shardInterceptor) handleDropCollection(ctx context.Context, msg mess
 func (impl *shardInterceptor) handleCreatePartition(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (message.MessageID, error) {
 	createPartitionMessage := message.MustAsMutableCreatePartitionMessageV1(msg)
 	h := createPartitionMessage.Header()
+	targets := impl.targets(msg.VChannel())
+	pairs := h.GetMaterializedViewPartitions()
+	if len(pairs) != len(targets) {
+		return nil, status.NewUnrecoverableError("expected %d inherited partition assignments, received %d", len(targets), len(pairs))
+	}
+	if len(targets) > 0 {
+		assigned := make(map[int64]int64, len(pairs))
+		for _, pair := range pairs {
+			assigned[pair.GetMaterializedViewId()] = pair.GetTargetPartitionId()
+		}
+		for _, target := range targets {
+			if assigned[target.id] == 0 {
+				return nil, status.NewUnrecoverableError("missing partition assignment for materialized view %d", target.id)
+			}
+		}
+	}
 	if err := impl.shardManager.CheckIfPartitionCanBeCreated(shards.PartitionUniqueKey{CollectionID: h.GetCollectionId(), PartitionID: h.GetPartitionId()}); err != nil {
 		impl.shardManager.Logger().Warn(ctx, "partition already exists when creating partition", mlog.FieldCollectionID(h.GetCollectionId()), mlog.FieldPartitionID(h.GetPartitionId()))
 		// TODO: idompotent for wal is required in future, but current milvus state is not recovered from wal.
@@ -157,7 +183,16 @@ func (impl *shardInterceptor) handleCreatePartition(ctx context.Context, msg mes
 	if err != nil {
 		return nil, err
 	}
-	impl.shardManager.CreatePartition(message.MustAsImmutableCreatePartitionMessageV1(msg.IntoImmutableMessage(msgID)))
+	created := message.MustAsImmutableCreatePartitionMessageV1(msg.IntoImmutableMessage(msgID))
+	impl.shardManager.CreatePartition(created)
+	for _, pair := range created.Header().GetMaterializedViewPartitions() {
+		for _, target := range impl.targets(msg.VChannel()) {
+			if target.id == pair.GetMaterializedViewId() {
+				impl.shardManager.CreatePartition(messageutil.MaterializedViewPartitionCreate(created, target.vchannel, target.id, pair.GetTargetPartitionId()))
+				target.partitions[created.Header().GetPartitionId()] = pair.GetTargetPartitionId()
+			}
+		}
+	}
 	return msgID, nil
 }
 
@@ -177,6 +212,12 @@ func (impl *shardInterceptor) handleDropPartition(ctx context.Context, msg messa
 		return msgID, err
 	}
 	impl.shardManager.DropPartition(message.MustAsImmutableDropPartitionMessageV1(msg.IntoImmutableMessage(msgID)))
+	for _, target := range impl.targets(msg.VChannel()) {
+		if partition, ok := target.partitions[h.PartitionId]; ok {
+			impl.shardManager.DropPartition(messageutil.MaterializedViewPartitionDrop(msg.IntoImmutableMessage(msgID), target.vchannel, target.id, partition))
+			delete(target.partitions, h.PartitionId)
+		}
+	}
 	return msgID, nil
 }
 
@@ -193,6 +234,9 @@ func (impl *shardInterceptor) handleInsertMessage(ctx context.Context, msg messa
 }
 
 func (impl *shardInterceptor) handleLegacyInsert(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (message.MessageID, error) {
+	if _, derived := impl.sourceChannels.Load(msg.VChannel()); derived {
+		return nil, status.NewUnrecoverableError("direct writes to materialized view %s are not supported", msg.VChannel())
+	}
 	insertMsg := message.MustAsMutableInsertMessageV1(msg)
 	// Assign segment for insert message.
 	// Legacy Insert messages carry one partition.
@@ -274,6 +318,20 @@ func (impl *shardInterceptor) handleLegacyInsert(ctx context.Context, msg messag
 			// so we need to check nil before the assignment.
 			req.TxnSession = session
 		}
+		if len(impl.targets(msg.VChannel())) != 0 {
+			assignments, err := impl.assignRowSegments(msg.VChannel(), []*message.PartitionSegmentAssignment{partition}, []*shards.AssignSegmentRequest{req})
+			if errors.IsAny(err, shards.ErrTimeTickTooOld, shards.ErrWaitForNewSegment, shards.ErrFencedAssign) {
+				return nil, redo.ErrRedo
+			}
+			if err != nil {
+				return nil, insertOrUpsertMetadataError(err)
+			}
+			for _, assignment := range assignments {
+				defer assignment.Ack()
+			}
+			continue
+		}
+		partition.MaterializedViewAssignments = nil
 		result, err := impl.shardManager.AssignSegment(req)
 		if errors.IsAny(err, shards.ErrTimeTickTooOld, shards.ErrWaitForNewSegment, shards.ErrFencedAssign) {
 			// 1. time tick is too old for segment assignment.
@@ -294,7 +352,6 @@ func (impl *shardInterceptor) handleLegacyInsert(ctx context.Context, msg messag
 		// if other partitions failed to assign segment or wal write failure,
 		// the segment assignment will not rolled back for simple implementation.
 		defer result.Ack()
-
 		// Attach segment assignment to message.
 		partition.SegmentAssignment = &message.SegmentAssignment{
 			SegmentId: result.SegmentID,
@@ -307,6 +364,9 @@ func (impl *shardInterceptor) handleLegacyInsert(ctx context.Context, msg messag
 
 // handleDeleteMessage handles the delete message.
 func (impl *shardInterceptor) handleDeleteMessage(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (message.MessageID, error) {
+	if _, derived := impl.sourceChannels.Load(msg.VChannel()); derived {
+		return nil, status.NewUnrecoverableError("direct writes to materialized view %s are not supported", msg.VChannel())
+	}
 	deleteMessage := message.MustAsMutableDeleteMessageV1(msg)
 	header := deleteMessage.Header()
 	if err := impl.shardManager.CheckIfCollectionExists(header.GetCollectionId()); err != nil {
@@ -530,6 +590,9 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 		}
 	}()
 
+	if _, derived := impl.sourceChannels.Load(msg.VChannel()); derived {
+		return nil, status.NewUnrecoverableError("direct writes to materialized view %s are not supported", msg.VChannel())
+	}
 	// Hold one specialized wrapper through validation, materialization and assignment.
 	mutable := mutableInsertOrUpsert{ctx: ctx}
 	switch msg.MessageType() {
@@ -725,16 +788,15 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 			requests[index].TxnSession = session
 		}
 	}
-	assignments, err := impl.shardManager.AssignSegments(requests)
+	assignments, err := impl.assignRowSegments(msg.VChannel(), header.Partitions, requests)
 	if errors.IsAny(err, shards.ErrTimeTickTooOld, shards.ErrWaitForNewSegment, shards.ErrFencedAssign) {
 		return nil, redo.ErrRedo
 	}
 	if err != nil {
 		return nil, insertOrUpsertMetadataError(err)
 	}
-	for index, assignment := range assignments {
+	for _, assignment := range assignments {
 		defer assignment.Ack()
-		header.Partitions[index].SegmentAssignment = &message.SegmentAssignment{SegmentId: assignment.SegmentID}
 	}
 	mutable.overwriteHeader()
 	if header.GetDeleteRows() > 0 {

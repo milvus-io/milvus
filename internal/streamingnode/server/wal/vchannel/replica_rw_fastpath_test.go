@@ -438,7 +438,8 @@ func TestReplicaWriterFallback(t *testing.T) {
 			var view walview.VChannelWALView
 			require.NoError(t, q.capture(t.Context(), replicaTestMeta(1), func(v walview.VChannelWALView) { view = v }))
 			require.EqualValues(t, 30, view.BaseGrowingTimeTick)
-			require.NotSame(t, writer.queryTransformLogStream, view.TransformLogStream)
+			require.NotNil(t, view.TransformLogStream)
+			require.True(t, view.TransformLogStream != writer.queryTransformLogStream)
 			require.NoError(t, view.TransformLogStream.Close())
 			checkReads(i + 1)
 			if name == "removed" || name == "missing module" {

@@ -14,6 +14,7 @@ import (
 	catalogkv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/views/coord/balancer/api"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -143,4 +144,60 @@ func TestRefreshDataViewChecksCollectionMetaWithoutSnapshot(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestDataViewAnchorPinsExactVersionAcrossRecovery(t *testing.T) {
+	mockey.PatchConvey("an ACK retains the reconciled projection before and after restart", t, func() {
+		ctx := t.Context()
+		catalog := &catalogkv.Catalog{MetaKv: meta.NewMetaMemoryKV()}
+		recoverManager := func() dataview.Manager {
+			manager, err := dataview.RecoverManager(ctx, catalog, func(context.Context, int64) (bool, error) { return true, nil }, nil, nil, nil)
+			require.NoError(t, err)
+			return manager
+		}
+		manager := recoverManager()
+		_, err := manager.OnCreateCollection(ctx, dataview.CreateCollectionDataViewEvent{CollectionID: 1, VChannels: []string{"p0_1v0"}})
+		require.NoError(t, err)
+		coll := &meta.CollectionInfo{State: etcdpb.CollectionState_CollectionRestoring}
+		mockey.Mock((*meta.Meta).GetCollection).Return(coll).Build()
+		segmentID := int64(10)
+		mockey.Mock((*meta.Meta).LoadableProjection).To(func(_ *meta.Meta, _ context.Context, _ int64, _ *viewpb.DataViewOfCollection) ([]dataview.LoadableSegment, error) {
+			return []dataview.LoadableSegment{{SegmentID: segmentID, PartitionID: 2, VChannel: "p0_1v0", ManifestVersion: 3}}, nil
+		}).Build()
+		server := &Server{dataViewManager: manager, meta: &meta.Meta{}}
+		server.UpdateStateCode(commonpb.StateCode_Healthy)
+		_, _, err = server.PinLatest(ctx, 1)
+		require.ErrorIs(t, err, merr.ErrServiceNotReady)
+		coll.State = etcdpb.CollectionState_CollectionCreated
+		server.UpdateStateCode(commonpb.StateCode_Initializing)
+		_, _, err = server.PinLatest(ctx, 1)
+		require.Error(t, err)
+		server.UpdateStateCode(commonpb.StateCode_Healthy)
+		first, release, err := server.PinLatest(ctx, 1)
+		require.NoError(t, err)
+		segmentID++
+		next, err := server.RefreshDataView(ctx, 1)
+		require.NoError(t, err)
+		require.True(t, qviews.FromProtoDataVersion(next).GT(qviews.FromProtoDataVersion(first)))
+		require.NoError(t, manager.GarbageCollect(ctx, 1, 1))
+		require.Contains(t, manager.ReferencedSegments(), int64(10))
+		release()
+
+		server = &Server{dataViewManager: recoverManager()}
+		server.SetCollectionDroppedChecker(func(context.Context, int64) (bool, error) { return false, nil })
+		release, err = server.PinExact(ctx, 1, first)
+		require.NoError(t, err)
+		require.NotNil(t, release)
+		require.NoError(t, server.dataViewManager.GarbageCollect(ctx, 1, 1))
+		require.Contains(t, server.dataViewManager.ReferencedSegments(), int64(10))
+		release()
+		require.NoError(t, server.dataViewManager.GarbageCollect(ctx, 1, 1))
+		release, err = server.PinExact(ctx, 1, first)
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+		require.Nil(t, release)
+		server.SetCollectionDroppedChecker(func(context.Context, int64) (bool, error) { return true, nil })
+		release, err = server.PinExact(ctx, 1, first)
+		require.NoError(t, err)
+		require.Nil(t, release)
+	})
 }

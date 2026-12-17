@@ -21,6 +21,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
@@ -159,14 +160,10 @@ func newBroadcastTaskManager(protos []*streamingpb.BroadcastTask) *broadcastTask
 			if newPending := newPendingBroadcastTask(task); newPending != nil {
 				// if there's some pending messages that is not appended, it should be continued to be appended.
 				pendingTasks = append(pendingTasks, newPending)
-			} else {
-				// if there's no pending messages, it should be added to the pending ack callback tasks
-				// to call the ack callback function.
-				pendingAckCallbackTasks = append(pendingAckCallbackTasks, task)
 			}
+			// A durable control ACK reserves its place even if other copies need replay.
+			fallthrough
 		case streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_REPLICATED:
-			// The task is recovered from the remote cluster, so it doesn't hold the resource lock.
-			// but the task execution order should be protected by the order of broadcastID (by ackCallbackScheduler)
 			if task.isControlChannelAcked() || isAllDone(task.task) {
 				pendingAckCallbackTasks = append(pendingAckCallbackTasks, task)
 			}
@@ -215,6 +212,7 @@ type broadcastTaskManager struct {
 	// mu protects task membership and the idempotency index. Never acquire a
 	// published task's lock while holding mu; immutable task attributes are safe.
 	mu                 *sync.Mutex
+	anchor             DataViewAnchor
 	tasks              map[uint64]*broadcastTask // map the broadcastID to the broadcastTaskState
 	schemaTasks        *schemaTaskIndex
 	idempotencyIndex   *idempotencyIndex // map the idempotency key to the broadcastID that owns it
@@ -440,6 +438,11 @@ func (bm *broadcastTaskManager) Ack(ctx context.Context, msg message.ImmutableMe
 			mlog.String("vchannel", msg.VChannel()))
 		return nil
 	}
+	if msg.BroadcastHeader().DataViewCollectionID != 0 && !funcutil.IsControlChannel(msg.VChannel()) {
+		if err := bm.checkPriorShardPublication(msg); err != nil {
+			return err
+		}
+	}
 	return t.Ack(ctx, msg)
 }
 
@@ -486,6 +489,11 @@ func (bm *broadcastTaskManager) Close() {
 	bm.broadcastScheduler.Close()
 	bm.lifetime.Wait()
 	bm.ackScheduler.Close()
+	for _, task := range bm.tasks {
+		task.mu.Lock()
+		task.releaseDataViewPinsLocked()
+		task.mu.Unlock()
+	}
 }
 
 // getOrAddBroadcastTask resolves the idempotency scope and registers the task in
@@ -536,6 +544,7 @@ func (bm *broadcastTaskManager) getOrAddBroadcastTask(
 	// process. It builds no shared state, but it is cheap enough to hold bm.mu across
 	// at DDL frequency.
 	newIncomingTask := newBroadcastTaskFromBroadcastMessage(msg, bm.metrics, bm.ackScheduler)
+	newIncomingTask.anchor = bm.anchor
 	newIncomingTask.SetLogger(bm.Logger())
 	newIncomingTask.WithResourceKeyLockGuards(guards)
 	bm.tasks[broadcastID] = newIncomingTask
@@ -563,6 +572,7 @@ func (bm *broadcastTaskManager) getOrCreateBroadcastTask(msg message.ImmutableMe
 	}
 
 	newBroadcastTask := newBroadcastTaskFromImmutableMessage(msg, bm.metrics, bm.ackScheduler)
+	newBroadcastTask.anchor = bm.anchor
 	newBroadcastTask.SetLogger(bm.Logger())
 	bm.tasks[bh.BroadcastID] = newBroadcastTask
 	newBroadcastTask.schemaTasks = bm.schemaTasks

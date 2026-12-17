@@ -224,6 +224,9 @@ func (node *DataNode) compactionV2(ctx context.Context, req *datapb.CompactionPl
 	}
 
 	if len(req.GetSegmentBinlogs()) == 0 {
+		if req.GetType() == datapb.CompactionType_MaterializedViewBackfillCompaction {
+			return merr.Status(merr.WrapErrServiceInternalMsg("materialized view backfill requires a source base")), nil
+		}
 		mlog.Info(context.TODO(), "no segments to compact")
 		return merr.Success(), nil
 	}
@@ -308,6 +311,8 @@ func (node *DataNode) compactionV2(ctx context.Context, req *datapb.CompactionPl
 		)
 	case datapb.CompactionType_BumpSchemaVersionCompaction:
 		task = compactor.NewBumpSchemaVersionCompactionTask(taskCtx, cm, req, compactionParams)
+	case datapb.CompactionType_MaterializedViewBackfillCompaction:
+		task = compactor.NewMaterializedViewBackfillTask(taskCtx, binlogIO, req, compactionParams)
 	default:
 		mlog.Warn(context.TODO(), "Unknown compaction type", mlog.String("type", req.GetType().String()))
 		return merr.Status(merr.WrapErrServiceInternalMsg("Unknown compaction type: %v", req.GetType().String())), nil

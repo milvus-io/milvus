@@ -370,6 +370,11 @@ func (t *L0CompactionTask) targetSegments() ([]*meta.SegmentInfo, error) {
 	if taskProto.GetType() == datapb.CompactionType_RestoreLevel0DeleteCompaction {
 		return t.restoreTargets()
 	}
+	// Recheck at dispatch, including the no-target fast finish. The history
+	// segments must participate in the same delete plan as online segments.
+	if m, ok := t.meta.(*meta.Meta); ok && m.MaterializedViews.Pending(taskProto.GetCollectionID()) {
+		return nil, merr.WrapErrServiceNotReadyMsg("materialized view %d has pending history", taskProto.GetCollectionID())
+	}
 	excluded := t.meta.UnpublishedSegmentMembers(t.context(), taskProto.GetCollectionID())
 	// Ordinary L0 compaction selects published bases older than the trigger position.
 	return t.meta.SelectSegments(t.context(), meta.WithCollection(taskProto.GetCollectionID()), meta.SegmentFilterFunc(func(info *meta.SegmentInfo) bool {

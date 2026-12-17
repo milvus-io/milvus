@@ -52,6 +52,8 @@ type ReplicaQueries struct {
 	metadataCaptures captureQueue
 }
 type queryChannel struct {
+	// Protected by ReplicaQueries.events, from the same cut as the growing snapshot.
+	binding   *boundInput
 	resources *queryresource.Manager
 	// A non-nil request is waiting for an admissible DataVersion.
 	refs map[qviews.QueryViewKey]*snview.AcquireResource
@@ -260,11 +262,23 @@ func (q *ReplicaQueries) QueryRuntime(key qviews.QueryViewKey) (snview.QueryRunt
 	return v, true
 }
 
-func (q *ReplicaQueries) Observe(batch []message.ImmutableMessage, through uint64) {
+func (q *ReplicaQueries) Observe(batch []message.ImmutableMessage, through uint64) error {
 	q.events.Lock()
 	defer q.events.Unlock()
 	if through <= q.through {
-		return
+		return nil
+	}
+	var targets map[string][]*queryChannel
+	if len(batch) > 0 {
+		q.active.Range(func(_ string, ch *queryChannel) bool {
+			if b := ch.binding; b != nil {
+				if targets == nil {
+					targets = make(map[string][]*queryChannel)
+				}
+				targets[b.source] = append(targets[b.source], ch)
+			}
+			return true
+		})
 	}
 	for _, msg := range batch {
 		if msg.TimeTick() <= q.through {
@@ -272,6 +286,15 @@ func (q *ReplicaQueries) Observe(batch []message.ImmutableMessage, through uint6
 		}
 		if ch, ok := q.active.Get(msg.VChannel()); ok {
 			ch.resources.ObserveEvent(q.ctx, walview.VChannelResourceEvent{Message: msg})
+		}
+		for _, ch := range targets[msg.VChannel()] {
+			target, err := ch.binding.replicaMessage(q.ctx, msg)
+			if err != nil {
+				return err
+			}
+			if target != nil {
+				ch.resources.ObserveEvent(q.ctx, walview.VChannelResourceEvent{Message: target})
+			}
 		}
 	}
 	// A physical confirmation covers every vchannel on this PChannel.
@@ -282,6 +305,7 @@ func (q *ReplicaQueries) Observe(batch []message.ImmutableMessage, through uint6
 	q.through = through
 	close(q.changed)
 	q.changed = make(chan struct{})
+	return nil
 }
 
 type captureScope int
@@ -351,17 +375,25 @@ func (q *ReplicaQueries) captureView(ctx context.Context, meta *viewpb.QueryView
 	if err != nil {
 		return err
 	}
-	view, err := buildReplicaView(ctx, meta, vc, segments, tail, q.through)
+	binding, rows, err := replicaMaterializedInput(ctx, vc, tail, q.through, scope)
+	if err != nil {
+		return err
+	}
+	view, err := buildReplicaView(ctx, meta, vc, segments, rows, q.through)
 	if err != nil {
 		return err
 	}
 	if scope == captureGrowing {
 		view.TransformLogStream = base.summary.NewStream(ctx, tail, q.through)
+		if binding != nil {
+			snapshot := *binding
+			view.TransformLogStream = &materializedTransformStream{TransformLogStream: view.TransformLogStream, snapshot: &snapshot}
+		}
 	}
-	return q.installReplicaViewLocked(ctx, meta, scope, view, install)
+	return q.installReplicaViewLocked(ctx, meta, scope, view, binding, install)
 }
 
-func (q *ReplicaQueries) installReplicaViewLocked(ctx context.Context, meta *viewpb.QueryViewMeta, scope captureScope, view walview.VChannelWALView, install func(walview.VChannelWALView)) error {
+func (q *ReplicaQueries) installReplicaViewLocked(ctx context.Context, meta *viewpb.QueryViewMeta, scope captureScope, view walview.VChannelWALView, binding *boundInput, install func(walview.VChannelWALView)) error {
 	view.PChannel = q.channel
 	if err := ctx.Err(); err != nil {
 		return err
@@ -374,6 +406,11 @@ func (q *ReplicaQueries) installReplicaViewLocked(ctx context.Context, meta *vie
 		return nil
 	}
 	vchannel := meta.Vchannel
+	if scope == captureGrowing {
+		if ch, ok := q.active.Get(vchannel); ok {
+			ch.binding = binding
+		}
+	}
 	var covered atomic.Int64
 	covered.Store(meta.RequiredStreamingVersion)
 	view.SyncShardAssignments = func(ctx context.Context, required int64, enqueue func(walview.VChannelResourceEvent) bool) error {

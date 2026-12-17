@@ -67,6 +67,7 @@ type managerOptions struct {
 	listedViews               []*viewpb.DataViewOfCollection
 	hasListedViews            bool
 	recoveryConcurrency       int
+	restoreRefs               func(context.Context, qviews.DataViewRefProvider) error
 }
 
 func collectOptions(options []Option) managerOptions {
@@ -96,6 +97,13 @@ func WithListedDataViews(views []*viewpb.DataViewOfCollection) Option {
 		o.listedViews = views
 		o.hasListedViews = true
 	}
+}
+
+// WithRecoveryRefs restores durable readers against the persisted versions
+// before reconciliation can publish a newer one. A failed recovery discards
+// the manager and its references together.
+func WithRecoveryRefs(restore func(context.Context, qviews.DataViewRefProvider) error) Option {
+	return func(o *managerOptions) { o.restoreRefs = restore }
 }
 
 // WithRecoveryConcurrency bounds the goroutines of RecoverManager's
@@ -147,6 +155,9 @@ type Manager interface {
 	ReferencedSegments() map[int64]struct{}
 	// DataViewRetention returns per-shard F from each collection's oldest retained view.
 	DataViewRetention(pchannel string) map[string]uint64
+	// L0Retention returns the collection's per-shard floors and whether all
+	// views and readers are gone. Terminal GC also requires a confirmed drop.
+	L0Retention(collectionID int64) (floors map[string]uint64, drained bool)
 	GarbageCollect(ctx context.Context, collectionID int64, retainLatest int) error
 }
 
@@ -232,6 +243,8 @@ type collectionState struct {
 	id       int64
 	latest   *versionEntry
 	versions map[qviews.DataVersion]*versionEntry
+	// Set on removal. Only this counter survives the last reference to state.
+	drainingReaders *atomic.Int64
 	// Retain only the latest native projection, not one for every historical version.
 	publishedEntry *versionEntry
 	native         *api.CollectionDataView
@@ -260,7 +273,7 @@ type dataViewManager struct {
 	// OnDropCollection. Late mutations (in-flight flush, queued recompute)
 	// consult it and no-op instead of resurrecting the state or persisting
 	// orphan keys for a dropped Collection.
-	dropped map[int64]struct{}
+	dropped map[int64]*atomic.Int64
 
 	// projector is the SegmentMeta projection injected at construction; the
 	// async Recompute worker runs against it. nil means the manager is not
@@ -310,7 +323,7 @@ func newSizedManager(ctx context.Context, catalog metastore.GenericCatalog, proj
 		catalog:        catalog,
 		published:      make(map[int64]*api.CollectionDataView, collections),
 		states:         make(map[int64]*collectionState, collections),
-		dropped:        make(map[int64]struct{}),
+		dropped:        make(map[int64]*atomic.Int64),
 		projector:      project,
 		workerCtx:      ctx,
 
@@ -490,6 +503,12 @@ func RecoverManager(
 	// completes, so a discovered Collection keeps its answer from above.
 	if err := validate(liveOnly); err != nil {
 		return nil, err
+	}
+
+	if opts.restoreRefs != nil {
+		if err := opts.restoreRefs(ctx, manager); err != nil {
+			return nil, err
+		}
 	}
 
 	// Recovery reconciliation: SegmentMeta is the source of truth. Rebuild
@@ -764,9 +783,15 @@ func (m *dataViewManager) OnDropCollection(ctx context.Context, collectionID int
 	m.mu.Lock()
 	// Tombstone the Collection first so concurrent lockStateForMutation
 	// callers observe the drop and no-op instead of recreating the state.
-	m.dropped[collectionID] = struct{}{}
+	readers := m.dropped[collectionID]
+	if readers == nil {
+		readers = new(atomic.Int64)
+		m.dropped[collectionID] = readers
+	}
 	state := m.states[collectionID]
 	if state != nil {
+		// Block terminal GC until we can count outstanding refs under state.mu.
+		readers.Store(1)
 		delete(m.states, collectionID)
 	}
 	// Never acquire state.mu while holding the manager-global lock:
@@ -779,6 +804,12 @@ func (m *dataViewManager) OnDropCollection(ctx context.Context, collectionID int
 	if state != nil {
 		state.mu.Lock()
 		defer state.mu.Unlock()
+		state.drainingReaders = readers
+		var count int64
+		for _, entry := range state.versions {
+			count += int64(entry.refs.count)
+		}
+		readers.Store(count)
 		state.changed.NotifyAll()
 	}
 	// The catalog prefix delete must run under the per-collection state lock
@@ -1214,7 +1245,7 @@ func (m *dataViewManager) lockStateForMutation(collectionID int64) (*collectionS
 }
 
 func acquireRefLocked(state *collectionState, entry *versionEntry) DataViewRef {
-	if entry == nil || entry.isTombstone {
+	if state.drainingReaders != nil || entry == nil || entry.isTombstone {
 		return nil
 	}
 	entry.refs.count++
@@ -1226,6 +1257,31 @@ func (r *dataViewRef) DataView() *viewpb.DataViewOfCollection {
 		return nil
 	}
 	return canonicalDataViewClone(r.entry.view)
+}
+
+// CloneShard copies just one channel of a pinned version. Readers at different
+// cuts can share a version without cloning every segment for each channel.
+func CloneShard(ref DataViewRef, channel string) (*viewpb.DataViewOfShard, error) {
+	var view *viewpb.DataViewOfCollection
+	if r, ok := ref.(*dataViewRef); ok {
+		view = r.entry.view
+	} else {
+		view = ref.DataView()
+	}
+	var selected *viewpb.DataViewOfShard
+	for _, shard := range view.GetShards() {
+		if shard.GetVchannel() != channel {
+			continue
+		}
+		if selected != nil {
+			return nil, merr.WrapErrDataIntegrityMsg("duplicate shard %s in pinned DataView", channel)
+		}
+		selected = shard
+	}
+	if selected == nil {
+		return nil, merr.WrapErrDataIntegrityMsg("missing shard %s in pinned DataView", channel)
+	}
+	return proto.CloneOf(selected), nil
 }
 
 func (r *dataViewRef) Version() *viewpb.DataVersion {
@@ -1255,6 +1311,9 @@ func (r *dataViewRef) Deref() {
 		defer r.state.mu.Unlock()
 		if r.entry.refs.count > 0 {
 			r.entry.refs.count--
+			if r.state.drainingReaders != nil {
+				r.state.drainingReaders.Add(-1)
+			}
 		}
 	})
 }

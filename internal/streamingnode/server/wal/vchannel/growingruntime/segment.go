@@ -230,6 +230,9 @@ func (s *growingSegment) applyInsert(ctx context.Context, insert walview.Segment
 	if err != nil {
 		return err
 	}
+	if request.NumRows == 0 && len(request.RowIDs) == 0 {
+		return nil
+	}
 	request.Timestamps = insertTimestampsFromRequest(insert.TimeTick, request)
 	insertMsg := &msgstream.InsertMsg{
 		BaseMsg: msgstream.BaseMsg{

@@ -84,6 +84,9 @@ func (c *Core) broadcastAlterCollectionForAlterCollection(ctx context.Context, r
 	if err != nil {
 		return err
 	}
+	if coll.MaterializedView != nil {
+		return merr.WrapErrParameterInvalidMsg("operation is not supported for a bound materialized view: %s", coll.Name)
+	}
 
 	cacheExpirations, err := c.getCacheExpireForCollection(ctx, req.GetDbName(), req.GetCollectionName())
 	if err != nil {
@@ -282,7 +285,7 @@ func (c *Core) broadcastAlterCollectionForAlterDynamicField(ctx context.Context,
 	schema.Fields = append(schema.Fields, fieldSchema)
 	properties := updateMaxFieldIDProperty(coll.Properties, fieldSchema.GetFieldID())
 	schema.Properties = properties
-	if err := validateSchemaEvolution(coll, schema); err != nil {
+	if err := c.validateMaterializedSchemaEvolution(coll, schema); err != nil {
 		return err
 	}
 
@@ -338,7 +341,7 @@ func (c *Core) broadcastDisableDynamicField(ctx context.Context, req *milvuspb.A
 	schema.EnableDynamicField = false
 	schema.Properties = properties
 	schema.Version = coll.SchemaVersion + 1
-	if err := validateSchemaEvolution(coll, schema); err != nil {
+	if err := c.validateMaterializedSchemaEvolution(coll, schema); err != nil {
 		return err
 	}
 

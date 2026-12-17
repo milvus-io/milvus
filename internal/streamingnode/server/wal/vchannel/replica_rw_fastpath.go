@@ -42,6 +42,12 @@ func (m *VChannelRecoveryModule) snapshotForReplica(prefix, floor uint64, includ
 	// only needs their IDs and ticks, never the pre-drop persistence snapshots.
 	source := m.vchannelView
 	source.mu.Lock()
+	// Materialized targets need catalog replay to project the source WAL
+	// suffix and bind source deletes and live events at the same cut.
+	if source.meta.GetMaterializedView() != nil {
+		source.mu.Unlock()
+		return nil
+	}
 	vc := newVChannelViewFromOwnedMeta(proto.CloneOf(source.meta))
 	for _, drop := range source.pendingDrops {
 		vc.pendingDrops = append(vc.pendingDrops, pendingDrop{partitionID: drop.partitionID, timeTick: drop.timeTick})
@@ -125,7 +131,7 @@ func (q *ReplicaQueries) tryCaptureFromWriter(ctx context.Context, meta *viewpb.
 		}
 	}
 	view.TransformLogStream = stream
-	return true, q.installReplicaViewLocked(ctx, meta, scope, view, install)
+	return true, q.installReplicaViewLocked(ctx, meta, scope, view, nil, install)
 }
 
 func (q *ReplicaQueries) trySyncAssignmentsFromWriter(ctx context.Context, vc string, covered *atomic.Int64, required int64, enqueue func(walview.VChannelResourceEvent) bool) (bool, error) {

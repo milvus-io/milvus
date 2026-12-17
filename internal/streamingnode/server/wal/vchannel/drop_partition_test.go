@@ -40,11 +40,13 @@ func TestCollectionBarrierFlushesAllEarlierSegmentsBeforeL0Completion(t *testing
 		name           string
 		emptyPartition bool
 		snapshot       bool
+		materialized   bool
 		generic        bool
 	}{
 		{name: "drop_nonempty"},
 		{name: "drop_empty", emptyPartition: true},
 		{name: "snapshot_nonempty", snapshot: true},
+		{name: "materialized", materialized: true},
 		{name: "snapshot_empty", emptyPartition: true, snapshot: true},
 		{name: "generic_index_barrier", generic: true},
 		{name: "generic_empty_barrier", generic: true, emptyPartition: true},
@@ -98,6 +100,11 @@ func TestCollectionBarrierFlushesAllEarlierSegmentsBeforeL0Completion(t *testing
 					WithBody(&message.CreateSnapshotMessageBody{}).MustBuildMutable().WithTimeTick(100).
 					WithLastConfirmed(walimplstest.NewTestMessageID(100)).IntoImmutableMessage(walimplstest.NewTestMessageID(101))
 			}
+			if tc.materialized {
+				b := message.NewCreateMaterializedViewMessageBuilderV1().WithHeader(&message.CreateMaterializedViewMessageHeader{MaterializedViewId: 2}).WithBody(&message.CreateMaterializedViewMessageBody{}).WithBroadcast([]string{"v1"}, message.OptBuildBroadcastAckSyncUp()).MustBuildBroadcast().WithBroadcastID(42)
+				raw = b.SplitIntoMutableMessage()[0].WithTimeTick(100).WithLastConfirmed(walimplstest.NewTestMessageID(100)).IntoImmutableMessage(walimplstest.NewTestMessageID(101))
+				require.False(t, message.IsAckBarrier(raw))
+			}
 			if tc.generic {
 				b := message.NewCreateIndexMessageBuilderV2().WithHeader(&message.CreateIndexMessageHeader{CollectionId: 1}).WithBody(&message.CreateIndexMessageBody{}).WithBroadcast([]string{"v1"}, message.OptBuildBroadcastAckBarrier()).MustBuildBroadcast().WithBroadcastID(42)
 				raw = b.SplitIntoMutableMessage()[0].WithTimeTick(100).WithLastConfirmed(walimplstest.NewTestMessageID(100)).IntoImmutableMessage(walimplstest.NewTestMessageID(101))
@@ -136,7 +143,7 @@ func TestCollectionBarrierFlushesAllEarlierSegmentsBeforeL0Completion(t *testing
 			require.ElementsMatch(t, expectedCommits, committed)
 			require.Len(t, scheduler.tasks, len(expectedCommits)+1)
 			require.NoError(t, scheduler.tasks[len(expectedCommits)].Execute(ctx))
-			if !tc.snapshot {
+			if !tc.snapshot && !tc.materialized {
 				require.Zero(t, tracker.CompletedPoint().TimeTick, "Drop waits for child tombstone publication")
 				for _, snapshot := range module.ConsumeDirtySnapshots() {
 					snapshot.MarkPersisted()

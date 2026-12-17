@@ -172,6 +172,9 @@ func buildGrowingInsertData(ctx context.Context, schema *schemapb.CollectionSche
 			if err != nil {
 				return err
 			}
+			if request.GetNumRows() == 0 {
+				return nil
+			}
 			request.ShardName = pack.VChannel
 			request.CollectionID = pack.CollectionID
 			request.PartitionID = insert.Assignment.GetPartitionId()

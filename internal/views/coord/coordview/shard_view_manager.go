@@ -293,6 +293,7 @@ func (m *ShardViewManager) statsLocked() *ShardStats {
 		case qviews.QueryViewStatePreparing, qviews.QueryViewStateReady:
 			if stats.PreparingVersion == nil || version.GT(*stats.PreparingVersion) {
 				stats.PreparingVersion = &version
+				stats.PreparingLoadInfoVersion = sm.View().GetMeta().GetLoadInfoVersion()
 				stats.PreparingSchemaVersion = sm.View().GetMeta().GetSchemaVersion()
 				stats.PreparingNodes = viewNodeIDs(sm.View())
 				stats.PreparingPlacement = viewPlacement(sm)

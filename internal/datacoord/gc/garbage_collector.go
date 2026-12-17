@@ -70,6 +70,7 @@ type GcOption struct {
 	StreamingNodeCatalog metastore.StreamingNodeCataLog
 	RemoveObjectPool     *conc.Pool[struct{}]
 	DataViewGC           DataViewGarbageCollector
+	CollectionDropped    func(context.Context, int64) (bool, error)
 
 	// importJobAlive reports whether an ImportJob still exists for jobID. It is
 	// wired by the server from ImportMeta so the orphan scan never deletes an
@@ -926,6 +927,12 @@ func (gc *GarbageCollector) recycleUnusedBinLogWithChecker(ctx context.Context, 
 				segmentID = v3SegID
 			}
 
+			// Check before reading metadata. A staged output becomes a
+			// registered segment before its file hold is released.
+			if gc.Meta.MaterializedViews.RetainsFile(segmentID) {
+				valid++
+				return true
+			}
 			segment := gc.Meta.GetSegment(ctx, segmentID)
 
 			// Skip V3 segments — orphan files managed by loon
@@ -934,7 +941,9 @@ func (gc *GarbageCollector) recycleUnusedBinLogWithChecker(ctx context.Context, 
 				return true
 			}
 
-			if checker(chunkInfo, segment) {
+			// A legacy capture may have frozen the previous descriptor between
+			// the first check and the SegmentInfo read.
+			if checker(chunkInfo, segment) || gc.Meta.MaterializedViews.RetainsFile(segmentID) {
 				valid++
 				logger.Info(ctx, "garbageCollector recycleUnusedBinlogFiles skip file since it is valid", mlog.String("filePath", chunkInfo.FilePath), mlog.Int64("segmentID", segmentID))
 				return true
@@ -1067,7 +1076,35 @@ func (gc *GarbageCollector) checkDroppedSegmentGC(segment *meta.SegmentInfo,
 	return false
 }
 
-// recycleDroppedSegments scans all segments and remove those dropped segments from meta and oss.
+type l0Retention struct {
+	floors  map[string]uint64
+	dropped bool
+}
+
+func (gc *GarbageCollector) l0Retention(ctx context.Context, collectionID int64) l0Retention {
+	if gc.Meta.DataViewManager == nil {
+		return l0Retention{}
+	}
+	floors, drained := gc.Meta.DataViewManager.L0Retention(collectionID)
+	// Missing views can also mean an incomplete bootstrap. Only RootCoord
+	// can confirm a terminal drop, including after a restart.
+	if drained && gc.Option.CollectionDropped != nil {
+		dropped, err := gc.Option.CollectionDropped(ctx, collectionID)
+		return l0Retention{dropped: err == nil && dropped}
+	}
+	return l0Retention{floors: floors}
+}
+
+func (r l0Retention) covers(segment *meta.SegmentInfo) bool {
+	if r.dropped {
+		return true
+	}
+	// An idle shard can keep its WAL frontier below the latest delete.
+	end := meta.SegmentEffectiveDmlTs(segment.SegmentInfo)
+	return end != 0 && end <= r.floors[segment.GetInsertChannel()]
+}
+
+// RecycleDroppedSegments removes eligible dropped segments and their files.
 func (gc *GarbageCollector) RecycleDroppedSegments(ctx context.Context, signal <-chan gcCmd) {
 	start := time.Now()
 	log := mlog.With(mlog.String("gcName", "recycleDroppedSegments"), mlog.Time("startAt", start))
@@ -1105,6 +1142,7 @@ func (gc *GarbageCollector) RecycleDroppedSegments(ctx context.Context, signal <
 	// its descendants too: intermediate lineage is needed to flatten a later
 	// sort/merge before replacing that frontier. Snapshot once per sweep.
 	protected := gc.dataViewCompactionProtection(children)
+	l0ByCollection := make(map[int64]l0Retention)
 
 	droppedCompactTo := make(map[int64]*meta.SegmentInfo)
 	for id := range drops {
@@ -1203,6 +1241,19 @@ func (gc *GarbageCollector) RecycleDroppedSegments(ctx context.Context, signal <
 			continue
 		}
 
+		// L0s never appear in sealed membership. A retained parent may need
+		// these logs even after compaction applied them to its replacement.
+		if segment.GetLevel() == datapb.SegmentLevel_L0 {
+			id := segment.GetCollectionID()
+			retention, ok := l0ByCollection[id]
+			if !ok {
+				retention = gc.l0Retention(ctx, id)
+				l0ByCollection[id] = retention
+			}
+			if !retention.covers(segment) {
+				continue
+			}
+		}
 		gc.RecycleDroppedSegment(ctx, io, segmentID)
 	}
 }

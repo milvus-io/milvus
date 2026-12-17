@@ -198,10 +198,11 @@ func newModule(config ModuleConfig, adoptVChannelMeta bool) (*VChannelRecoveryMo
 
 func (m *VChannelRecoveryModule) segmentViewConfig() segment.ViewConfig {
 	return segment.ViewConfig{
-		Runtime:    m.runtime,
-		Lifecycle:  m.segmentLifecycle,
-		PackWriter: m.segmentPackWriter,
-		Owner:      m,
+		Runtime:          m.runtime,
+		Lifecycle:        m.segmentLifecycle,
+		PackWriter:       m.segmentPackWriter,
+		Owner:            m,
+		MaterializedView: m.vchannelView != nil && m.vchannelView.meta.GetMaterializedView() != nil,
 	}
 }
 
@@ -211,6 +212,10 @@ func (m *VChannelRecoveryModule) ObserveMessage(
 	ctx context.Context,
 	retained message.RetainedImmutableMessage,
 ) (bool, error) {
+	return m.observeMessage(ctx, retained, nil)
+}
+
+func (m *VChannelRecoveryModule) observeMessage(ctx context.Context, retained message.RetainedImmutableMessage, source message.ImmutableMessage) (bool, error) {
 	if m == nil {
 		return true, nil
 	}
@@ -234,6 +239,8 @@ func (m *VChannelRecoveryModule) ObserveMessage(
 		return true, nil
 	}
 	switch msg.MessageType() {
+	case message.MessageTypeCreateMaterializedView:
+		m.flushAllSegmentsCreatedBefore(ctx, retained)
 	case message.MessageTypeCreateCollection:
 		m.handleCreateCollectionMessage(message.MustAsImmutableCreateCollectionMessageV1(msg))
 	case message.MessageTypeRestoreSnapshot:
@@ -255,7 +262,7 @@ func (m *VChannelRecoveryModule) ObserveMessage(
 	case message.MessageTypeCreateSegment:
 		m.handleCreateSegmentMessage(ctx, message.MustAsRetainedImmutableCreateSegmentMessageV2(retained))
 	case message.MessageTypeInsert, message.MessageTypeUpsert, message.MessageTypeTxn:
-		if err := m.handleInsertMessage(ctx, retained); err != nil {
+		if err := m.handleInsertMessage(ctx, retained, source); err != nil {
 			retained.IntoPoisoned()
 			return true, merr.Wrap(err, "dispatch insert batches")
 		}
@@ -507,9 +514,13 @@ func (m *VChannelRecoveryModule) handleCreateSegmentMessage(
 
 func (m *VChannelRecoveryModule) handleInsertMessage(
 	ctx context.Context,
-	owned message.RetainedImmutableMessage,
+	owned message.RetainedImmutableMessage, source message.ImmutableMessage,
 ) error {
 	batches, err := segment.BuildInsertBatches(owned.Message())
+	if err == nil && source != nil {
+		err = segment.ApplyMaterializedInputBudget(batches, source, m.vchannelView.meta.CollectionInfo.CollectionId)
+	}
+
 	if err != nil {
 		return err
 	}

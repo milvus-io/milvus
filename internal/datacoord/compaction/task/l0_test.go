@@ -427,3 +427,24 @@ func TestSelectFlushedSegment_RespectsCommitTimestamp(t *testing.T) {
 		assert.Equal(t, int64(777), selected[0].GetID())
 	})
 }
+
+func TestMaterializedViewL0CannotFinishBeforeHistory(t *testing.T) {
+	m := meta.NewEmptyTestMeta()
+	m.MaterializedViews.Begin(22, map[string]uint64{"p": 70})
+	task := NewL0CompactionTask(&datapb.CompactionTask{
+		CollectionID: 22, PartitionID: 222, Channel: "p", Type: datapb.CompactionType_Level0DeleteCompaction,
+		Pos: &msgpb.MsgPosition{Timestamp: 80},
+	}, nil, m, nil)
+	_, _, err := task.SelectFlushedSegment()
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	m.Segments.SetSegment(500, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 500, CollectionID: 22, PartitionID: 222, InsertChannel: "p",
+		Level: datapb.SegmentLevel_L1, State: commonpb.SegmentState_Flushed,
+		StartPosition: &msgpb.MsgPosition{Timestamp: 10},
+	}))
+	m.MaterializedViews.Release(22)
+	_, targets, err := task.SelectFlushedSegment()
+	require.NoError(t, err)
+	require.Len(t, targets, 1)
+	require.EqualValues(t, 500, targets[0].SegmentID)
+}

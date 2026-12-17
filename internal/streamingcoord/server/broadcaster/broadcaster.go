@@ -5,6 +5,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 )
@@ -21,7 +22,16 @@ func IsBroadcastTaskNotCreated(err error) bool {
 	return errors.Is(err, ErrBroadcastTaskNotCreated)
 }
 
+// DataViewAnchor retains local collection versions for the lifetime of a broadcast.
+// PinExact may return a nil release after confirming the collection has been dropped.
+type DataViewAnchor interface {
+	PinLatest(context.Context, int64) (*viewpb.DataVersion, func(), error)
+	PinExact(context.Context, int64, *viewpb.DataVersion) (func(), error)
+}
+
 type Broadcaster interface {
+	AttachDataViewAnchor(context.Context, DataViewAnchor) error
+
 	// WithResourceKeys sets the resource keys of the broadcast operation.
 	// It will acquire locks of the resource keys and return the broadcast api.
 	// Once the broadcast api is returned, the Close() method of the broadcast api should be called to release the resource safely.

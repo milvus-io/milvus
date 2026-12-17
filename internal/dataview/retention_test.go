@@ -64,6 +64,9 @@ func TestDataViewRetentionOldestVersion(t *testing.T) {
 	add(2, 1, 0, 70, 60, "p_2v0")
 	check := func(want uint64) {
 		require.Equal(t, map[string]uint64{"p_1v0": want, "p_2v0": 60}, m.DataViewRetention("p"))
+		floors, drained := m.L0Retention(1)
+		require.False(t, drained)
+		require.Equal(t, map[string]uint64{"p_1v0": want, "other_1v1": want}, floors)
 	}
 	m.states[3] = newCollectionState(3)
 	check(30)
@@ -88,6 +91,9 @@ func TestDataViewRetentionOldestVersion(t *testing.T) {
 	require.Empty(t, floor)
 	// Unknown legacy coverage pins the result to zero.
 	add(4, 1, 0, 0, 80, "p_4v0")
+	floors, drained := m.L0Retention(4)
+	require.False(t, drained)
+	require.Equal(t, map[string]uint64{"p_4v0": 0}, floors)
 	floor = m.DataViewRetention("p")
 	require.Equal(t, map[string]uint64{"p_1v0": 80, "p_2v0": 60, "p_4v0": 0}, floor)
 }
@@ -100,6 +106,8 @@ func TestDataViewRetentionFailedRecoveryBootstrap(t *testing.T) {
 		}, []int64{1}, map[int64][]string{1: {"p_1v0"}})
 	require.NoError(t, err)
 	require.Empty(t, m.DataViewRetention("p"))
+	floors, _ := m.L0Retention(1)
+	require.Empty(t, floors)
 	// Return known shards without inventing a frontier for the missing snapshot.
 	_, err = m.OnCreateCollection(t.Context(), CreateCollectionDataViewEvent{CollectionID: 2, VChannels: []string{"p_2v0"}, TransformStarts: map[string]uint64{"p_2v0": 100}})
 	require.NoError(t, err)
@@ -108,4 +116,40 @@ func TestDataViewRetentionFailedRecoveryBootstrap(t *testing.T) {
 	_, err = m.OnCreateCollection(t.Context(), CreateCollectionDataViewEvent{CollectionID: 1, VChannels: []string{"p_1v0"}, TransformStarts: map[string]uint64{"p_1v0": 10}})
 	require.NoError(t, err)
 	require.Equal(t, map[string]uint64{"p_1v0": 10, "p_2v0": 100}, m.DataViewRetention("p"))
+}
+
+func TestL0RetentionDrainsAfterDrop(t *testing.T) {
+	m := newManager(t.Context(), &fakeDataViewCatalog{}, nil)
+	ctx := t.Context()
+	event := CreateCollectionDataViewEvent{CollectionID: 1, VChannels: []string{"p_1v0"}, TransformStarts: map[string]uint64{"p_1v0": 10}}
+	version, err := m.OnCreateCollection(ctx, event)
+	require.NoError(t, err)
+	held, err := m.Get(ctx, 1, version)
+	require.NoError(t, err)
+	other, err := m.Latest(ctx, 1)
+	require.NoError(t, err)
+	state := m.getState(1)
+	for range 2 {
+		_, err = m.OnDropCollection(ctx, 1)
+		require.NoError(t, err)
+		floors, drained := m.L0Retention(1)
+		require.Empty(t, floors)
+		require.False(t, drained)
+	}
+	// A lookup that found the state before drop cannot become a new reader.
+	state.mu.Lock()
+	late := acquireRefLocked(state, state.latest)
+	state.mu.Unlock()
+	require.Nil(t, late)
+	held.Deref()
+	held.Deref()
+	_, drained := m.L0Retention(1)
+	require.False(t, drained)
+	other.Deref()
+	_, drained = m.L0Retention(1)
+	require.True(t, drained)
+	_, err = m.OnDropCollection(ctx, 2)
+	require.NoError(t, err)
+	_, drained = m.L0Retention(2)
+	require.True(t, drained)
 }

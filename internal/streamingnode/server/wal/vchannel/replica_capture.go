@@ -8,6 +8,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walsummary"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
 )
 
 // Each replica runs at most one reader per scope so a slow Summary read
@@ -33,11 +34,12 @@ type captureBatch struct {
 // A baseline is immutable and references only this VChannel's inputs. Each
 // capture builds its own mutable view and replay stream from these inputs.
 type captureBaseline struct {
-	meta     *streamingpb.VChannelMeta
-	segments []*streamingpb.SegmentAssignmentMeta
-	frontier uint64
-	summary  *walsummary.QuerySnapshot
-	err      error
+	meta          *streamingpb.VChannelMeta
+	segments      []*streamingpb.SegmentAssignmentMeta
+	frontier      uint64
+	replayChannel string
+	summary       *walsummary.QuerySnapshot
+	err           error
 }
 
 // The KV catalog can load one VChannel with its published schemas. Older
@@ -153,19 +155,15 @@ func (q *ReplicaQueries) runCaptures(queue *captureQueue, scope captureScope) {
 
 func (q *ReplicaQueries) readCaptures(ctx context.Context, requests map[*captureRequest]struct{}, scope captureScope) {
 	bases := make(map[string]*captureBaseline, len(requests))
-	var replay []string
 	for req := range requests {
 		if bases[req.vc] != nil {
 			continue
 		}
-		bases[req.vc] = &captureBaseline{}
-		if scope == captureGrowing {
-			replay = append(replay, req.vc)
-		}
+		bases[req.vc] = &captureBaseline{replayChannel: req.vc}
 	}
 	err := q.readCaptureCatalog(ctx, bases)
 	var summaries map[string]*walsummary.QuerySnapshot
-	if err == nil && len(replay) > 0 && ctx.Err() == nil {
+	if err == nil && scope == captureGrowing && ctx.Err() == nil {
 		store := walsummary.NewStore(resource.Resource().ChunkManager(), q.channel, 0)
 		var snapshot *walsummary.Snapshot
 		snapshot, err = walsummary.ReadSnapshot(ctx, store, math.MaxInt64)
@@ -173,6 +171,17 @@ func (q *ReplicaQueries) readCaptures(ctx context.Context, requests map[*capture
 			return
 		}
 		if err == nil {
+			// A view owns its segment assignments but shares the source's Delete history.
+			replay := make([]string, 0, len(bases))
+			for vc, base := range bases {
+				if mv := base.meta.GetMaterializedView(); mv != nil {
+					base.replayChannel, base.err = messageutil.MaterializedViewChannel(vc, mv.SourceCollectionId)
+					if base.err != nil {
+						continue
+					}
+				}
+				replay = append(replay, base.replayChannel)
+			}
 			summaries = snapshot.QuerySnapshots(store, replay)
 		}
 	}
@@ -182,7 +191,7 @@ func (q *ReplicaQueries) readCaptures(ctx context.Context, requests map[*capture
 			continue
 		}
 		base := *bases[req.vc]
-		base.summary = summaries[req.vc]
+		base.summary = summaries[base.replayChannel]
 		req.result <- base
 	}
 }

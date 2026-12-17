@@ -19,10 +19,13 @@ package rootcoord
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/materializedviewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/ce"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -47,6 +50,9 @@ func (c *Core) broadcastDropPartition(ctx context.Context, in *milvuspb.DropPart
 		return err
 	}
 
+	if collMeta.MaterializedView != nil {
+		return merr.WrapErrParameterInvalidMsg("materialized view partitions are inherited")
+	}
 	partID := common.InvalidPartitionID
 	for _, partition := range collMeta.Partitions {
 		if partition.PartitionName == in.GetPartitionName() {
@@ -56,6 +62,10 @@ func (c *Core) broadcastDropPartition(ctx context.Context, in *milvuspb.DropPart
 	}
 	if partID == common.InvalidPartitionID {
 		return errIgnoredDropPartition
+	}
+
+	if err := c.checkPartitionDrop(collMeta, partID, in.GetPartitionName()); err != nil {
+		return err
 	}
 
 	channels := make([]string, 0, collMeta.ShardsNum)
@@ -85,6 +95,37 @@ func (c *Core) broadcastDropPartition(ctx context.Context, in *milvuspb.DropPart
 	return err
 }
 
+// The source lock stabilizes both the inherited mapping and load admissions.
+func (c *Core) checkPartitionDrop(source *model.Collection, partID int64, name string) error {
+	check := func(coll *model.Collection, partitionID int64) error {
+		inUse, err := c.partitionInUse(coll.CollectionID, partitionID)
+		if err != nil {
+			return err
+		}
+		if inUse {
+			return merr.WrapErrParameterInvalidMsg("partition cannot be dropped, partition is loaded, please release it first: %s.%s", coll.Name, name)
+		}
+		return nil
+	}
+	if err := check(source, partID); err != nil {
+		return err
+	}
+	for _, target := range c.meta.ListMaterializedViewsBySource(source.CollectionID, false) {
+		inherited := target.MaterializedView.Meta.Partitioning.GetInheritSource()
+		if inherited == nil {
+			continue
+		}
+		i := slices.IndexFunc(inherited.Pairs, func(p *materializedviewpb.InheritedPartitionPair) bool { return p.SourcePartitionId == partID })
+		if i < 0 {
+			return merr.WrapErrServiceInternalMsg("missing inherited partition for %s.%s (source partition %d)", target.Name, name, partID)
+		}
+		if err := check(target, inherited.Pairs[i].TargetPartitionId); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (c *DDLCallback) dropPartitionV1AckCallback(ctx context.Context, result message.BroadcastResultDropPartitionMessageV1) error {
 	header := result.Message.Header()
 	body := result.Message.MustBody()
@@ -95,6 +136,24 @@ func (c *DDLCallback) dropPartitionV1AckCallback(ctx context.Context, result mes
 		}
 		// drop all historical partition data when the vchannel is acknowledged.
 		if err := c.mixCoord.NotifyDropPartition(ctx, vchannel, header.CollectionId, []int64{header.PartitionId}); err != nil {
+			return err
+		}
+	}
+	for _, target := range c.meta.ListMaterializedViewsBySource(header.CollectionId, false) {
+		for _, pair := range target.MaterializedView.Meta.Partitioning.GetInheritSource().Pairs {
+			if pair.SourcePartitionId != header.PartitionId {
+				continue
+			}
+			for _, channel := range target.VirtualChannelNames {
+				if err := c.mixCoord.NotifyDropPartition(ctx, channel, target.CollectionID, []int64{pair.TargetPartitionId}); err != nil {
+					return err
+				}
+			}
+			if err := c.meta.UpdateInheritedPartition(ctx, target.CollectionID, header.PartitionId, pair.TargetPartitionId, body.PartitionName, false, result.GetControlChannelResult().TimeTick, result.Results); err != nil {
+				return err
+			}
+		}
+		if err := c.ExpireCaches(ctx, ce.NewBuilder().WithLegacyProxyCollectionMetaCache(ce.OptLPCMDBName(body.DbName), ce.OptLPCMPartitionName(body.PartitionName), ce.OptLPCMCollectionID(target.CollectionID), ce.OptLPCMMsgType(commonpb.MsgType_DropPartition))); err != nil {
 			return err
 		}
 	}

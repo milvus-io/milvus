@@ -37,6 +37,8 @@ import (
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/querycoordv2"
 	"github.com/milvus-io/milvus/internal/rootcoord"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/util/dependency"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/internal/util/pathutil"
@@ -301,26 +303,54 @@ func TestMixCoordInitializesBeforeStartingDataAndQueryCoord(t *testing.T) {
 			initialized.Add(1)
 			return nil
 		}).Build()
+		mockey.Mock(broadcast.AttachDataViewAnchor).To(func(_ context.Context, anchor broadcaster.DataViewAnchor) error {
+			assert.Same(t, dataCoord, anchor)
+			assert.EqualValues(t, 1, initialized.Load())
+			initialized.Add(1)
+			return nil
+		}).Build()
 		mockey.Mock((*querycoordv2.Server).Init).To(func() error {
 			initialized.Add(1)
 			return nil
 		}).Build()
 		mockey.Mock((*datacoord.Server).Start).To(func() error {
-			if initialized.Load() != 2 {
+			if initialized.Load() != 3 {
 				startedTooEarly.Store(true)
 			}
 			return nil
 		}).Build()
 		mockey.Mock((*querycoordv2.Server).Start).To(func() error {
-			if initialized.Load() != 2 {
+			if initialized.Load() != 3 {
 				startedTooEarly.Store(true)
 			}
 			return nil
 		}).Build()
 
 		assert.NoError(t, coord.initDataAndQueryCoord())
-		assert.Equal(t, int32(2), initialized.Load())
+		assert.Equal(t, int32(3), initialized.Load())
 		assert.False(t, startedTooEarly.Load())
+	})
+}
+
+func TestMixCoordDataViewAnchorRecoveryFailure(t *testing.T) {
+	mockey.PatchConvey("missing exact pins prevent GC startup", t, func() {
+		coord := &mixCoordImpl{ctx: t.Context(), datacoordServer: &datacoord.Server{}, queryCoordServer: &querycoordv2.Server{}}
+		data := mockey.Mock((*datacoord.Server).Init).Return(merr.ErrDataIntegrity).Build()
+		anchor := mockey.Mock(broadcast.AttachDataViewAnchor).Return(context.DeadlineExceeded).Build()
+		start := mockey.Mock((*datacoord.Server).Start).Return(nil).Build()
+		query := mockey.Mock((*querycoordv2.Server).Init).Return(nil).Build()
+		// An unavailable job pin must stop startup even before the
+		// Broadcaster recovers its own outstanding ACKs.
+		assert.ErrorIs(t, coord.initDataAndQueryCoord(), merr.ErrDataIntegrity)
+		assert.Zero(t, anchor.Times())
+		data.Return(nil)
+		assert.ErrorIs(t, coord.initDataAndQueryCoord(), context.DeadlineExceeded)
+		assert.Zero(t, start.Times())
+		assert.Zero(t, query.Times())
+		anchor.Return(nil)
+		query.Return(merr.ErrServiceUnavailable)
+		assert.ErrorIs(t, coord.initDataAndQueryCoord(), merr.ErrServiceUnavailable)
+		assert.Zero(t, start.Times())
 	})
 }
 
@@ -921,4 +951,30 @@ func TestMixCoord_SharedMetaStoreIsInjected(t *testing.T) {
 	s.metaStore.RemoveSegment(42)
 	_, ok = view.GetSegment(42)
 	assert.False(t, ok, "a removal on the write side must be visible on the read side")
+}
+
+func TestMixCoordMaterializedViewBackfill(t *testing.T) {
+	ctx := t.Context()
+	mix := &mixCoordImpl{datacoordServer: &datacoord.Server{}}
+	failure := merr.ErrServiceUnavailable
+	prepare := mockey.Mock((*datacoord.Server).PrepareMaterializedViewBackfill).Return(failure).Build()
+	defer prepare.UnPatch()
+	require.ErrorIs(t, mix.PrepareMaterializedViewBackfill(ctx, nil, nil), failure)
+	for _, op := range []struct {
+		method func(*datacoord.Server, context.Context, int64) error
+		call   func(context.Context, int64) error
+	}{
+		{(*datacoord.Server).StartMaterializedViewBackfill, mix.StartMaterializedViewBackfill},
+		{(*datacoord.Server).WaitMaterializedViewBackfill, mix.WaitMaterializedViewBackfill},
+		{(*datacoord.Server).CancelMaterializedViewBackfill, mix.CancelMaterializedViewBackfill},
+	} {
+		patch := mockey.Mock(op.method).To(func(server *datacoord.Server, c context.Context, id int64) error {
+			require.Same(t, mix.datacoordServer, server)
+			require.Equal(t, ctx, c)
+			require.EqualValues(t, 22, id)
+			return failure
+		}).Build()
+		require.ErrorIs(t, op.call(ctx, 22), failure)
+		patch.UnPatch()
+	}
 }

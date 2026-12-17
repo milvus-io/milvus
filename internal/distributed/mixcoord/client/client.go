@@ -2446,3 +2446,15 @@ func (c *Client) GetDataViewRetention(ctx context.Context, req *datapb.GetDataVi
 		return client.GetDataViewRetention(ctx, req, opts...)
 	})
 }
+
+func (c *Client) CreateMaterializedView(ctx context.Context, in *milvuspb.CreateMaterializedViewRequest, opts ...grpc.CallOption) (*milvuspb.CreateMaterializedViewResponse, error) {
+	return wrapGrpcCall(ctx, c, func(client MixCoordClient) (*milvuspb.CreateMaterializedViewResponse, error) {
+		return client.CreateMaterializedView(ctx, in, opts...)
+	})
+}
+
+func (c *Client) DropMaterializedView(ctx context.Context, in *milvuspb.DropMaterializedViewRequest, opts ...grpc.CallOption) (*milvuspb.DropMaterializedViewResponse, error) {
+	return wrapGrpcCall(ctx, c, func(client MixCoordClient) (*milvuspb.DropMaterializedViewResponse, error) {
+		return client.DropMaterializedView(ctx, in, opts...)
+	})
+}

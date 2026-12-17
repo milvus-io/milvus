@@ -1391,6 +1391,124 @@ func (_c *MixCoord_CancelRequests_Call) RunAndReturn(run func(context.Context, *
 	return _c
 }
 
+// CreateMaterializedView provides a mock function with given fields: _a0, _a1
+func (_m *MixCoord) CreateMaterializedView(_a0 context.Context, _a1 *milvuspb.CreateMaterializedViewRequest) (*milvuspb.CreateMaterializedViewResponse, error) {
+	ret := _m.Called(_a0, _a1)
+
+	if len(ret) == 0 {
+		panic("no return value specified for CreateMaterializedView")
+	}
+
+	var r0 *milvuspb.CreateMaterializedViewResponse
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context, *milvuspb.CreateMaterializedViewRequest) (*milvuspb.CreateMaterializedViewResponse, error)); ok {
+		return rf(_a0, _a1)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, *milvuspb.CreateMaterializedViewRequest) *milvuspb.CreateMaterializedViewResponse); ok {
+		r0 = rf(_a0, _a1)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*milvuspb.CreateMaterializedViewResponse)
+		}
+	}
+
+	if rf, ok := ret.Get(1).(func(context.Context, *milvuspb.CreateMaterializedViewRequest) error); ok {
+		r1 = rf(_a0, _a1)
+	} else {
+		r1 = ret.Error(1)
+	}
+
+	return r0, r1
+}
+
+// MixCoord_CreateMaterializedView_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'CreateMaterializedView'
+type MixCoord_CreateMaterializedView_Call struct {
+	*mock.Call
+}
+
+// CreateMaterializedView is a helper method to define mock.On call
+//   - _a0 context.Context
+//   - _a1 *milvuspb.CreateMaterializedViewRequest
+func (_e *MixCoord_Expecter) CreateMaterializedView(_a0 interface{}, _a1 interface{}) *MixCoord_CreateMaterializedView_Call {
+	return &MixCoord_CreateMaterializedView_Call{Call: _e.mock.On("CreateMaterializedView", _a0, _a1)}
+}
+
+func (_c *MixCoord_CreateMaterializedView_Call) Run(run func(_a0 context.Context, _a1 *milvuspb.CreateMaterializedViewRequest)) *MixCoord_CreateMaterializedView_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(*milvuspb.CreateMaterializedViewRequest))
+	})
+	return _c
+}
+
+func (_c *MixCoord_CreateMaterializedView_Call) Return(_a0 *milvuspb.CreateMaterializedViewResponse, _a1 error) *MixCoord_CreateMaterializedView_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+func (_c *MixCoord_CreateMaterializedView_Call) RunAndReturn(run func(context.Context, *milvuspb.CreateMaterializedViewRequest) (*milvuspb.CreateMaterializedViewResponse, error)) *MixCoord_CreateMaterializedView_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// DropMaterializedView provides a mock function with given fields: _a0, _a1
+func (_m *MixCoord) DropMaterializedView(_a0 context.Context, _a1 *milvuspb.DropMaterializedViewRequest) (*milvuspb.DropMaterializedViewResponse, error) {
+	ret := _m.Called(_a0, _a1)
+
+	if len(ret) == 0 {
+		panic("no return value specified for DropMaterializedView")
+	}
+
+	var r0 *milvuspb.DropMaterializedViewResponse
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context, *milvuspb.DropMaterializedViewRequest) (*milvuspb.DropMaterializedViewResponse, error)); ok {
+		return rf(_a0, _a1)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, *milvuspb.DropMaterializedViewRequest) *milvuspb.DropMaterializedViewResponse); ok {
+		r0 = rf(_a0, _a1)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*milvuspb.DropMaterializedViewResponse)
+		}
+	}
+
+	if rf, ok := ret.Get(1).(func(context.Context, *milvuspb.DropMaterializedViewRequest) error); ok {
+		r1 = rf(_a0, _a1)
+	} else {
+		r1 = ret.Error(1)
+	}
+
+	return r0, r1
+}
+
+// MixCoord_DropMaterializedView_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'DropMaterializedView'
+type MixCoord_DropMaterializedView_Call struct {
+	*mock.Call
+}
+
+// DropMaterializedView is a helper method to define mock.On call
+//   - _a0 context.Context
+//   - _a1 *milvuspb.DropMaterializedViewRequest
+func (_e *MixCoord_Expecter) DropMaterializedView(_a0 interface{}, _a1 interface{}) *MixCoord_DropMaterializedView_Call {
+	return &MixCoord_DropMaterializedView_Call{Call: _e.mock.On("DropMaterializedView", _a0, _a1)}
+}
+
+func (_c *MixCoord_DropMaterializedView_Call) Run(run func(_a0 context.Context, _a1 *milvuspb.DropMaterializedViewRequest)) *MixCoord_DropMaterializedView_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(*milvuspb.DropMaterializedViewRequest))
+	})
+	return _c
+}
+
+func (_c *MixCoord_DropMaterializedView_Call) Return(_a0 *milvuspb.DropMaterializedViewResponse, _a1 error) *MixCoord_DropMaterializedView_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+func (_c *MixCoord_DropMaterializedView_Call) RunAndReturn(run func(context.Context, *milvuspb.DropMaterializedViewRequest) (*milvuspb.DropMaterializedViewResponse, error)) *MixCoord_DropMaterializedView_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // CheckBalanceStatus provides a mock function with given fields: _a0, _a1
 func (_m *MixCoord) CheckBalanceStatus(_a0 context.Context, _a1 *querypb.CheckBalanceStatusRequest) (*querypb.CheckBalanceStatusResponse, error) {
 	ret := _m.Called(_a0, _a1)

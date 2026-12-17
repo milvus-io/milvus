@@ -8,6 +8,7 @@ import "data_coord.proto";
 import "internal.proto";
 import "view.proto";
 import "messages.proto";
+import "materialized_view.proto";
 import "common.proto";
 import "milvus.proto";
 import "schema.proto";
@@ -117,6 +118,9 @@ message AckedCheckpoint {
     common.MessageID message_id = 1;  // the message id that has been acked.
     common.MessageID last_confirmed_message_id = 2; // the last confirmed message id that has been acked.
     uint64 time_tick = 3; // the time tick of the message that has been acked.
+    // Local AckOnce result, committed atomically with this checkpoint.
+    google.protobuf.Any ack_once_meta = 4;
+    view.DataVersion ack_data_version = 5; // Local pinned version, committed with the ACK.
 }
 
 //
@@ -870,6 +874,7 @@ message VChannelMeta {
     uint64 create_collection_time_tick = 7;
     // Recovery format of this VChannel and its schema history. Absent on legacy records.
     int64 recovery_version = 8;
+    materialized_view.ShardState materialized_view = 9; // Bound materialized view input for this target shard.
 }
 
 // CollectionInfoOfVChannel is the collection info in vchannel.

@@ -21,5 +21,6 @@ func (r *recoveryStorageImpl) observeQueryBarriers(ctx context.Context, msg mess
 		// Summary coverage precedes any runtime bootstrap at the new base.
 		r.summaryManager.ObserveQueryBarrier(channel, tick)
 		module.ObserveQueryBarrier(ctx, tick)
+		r.vchannelManager.ObserveBoundQueryBarrier(ctx, channel, tick)
 	}
 }
