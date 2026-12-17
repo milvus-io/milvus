@@ -36,7 +36,7 @@ func TestWriteMarksTheIndexDirty(t *testing.T) {
 	assert.False(t, idx.dirty())
 
 	// a write-path decision only records in-flight keys; it never writes the engine
-	intent, err := idx.Decider().Decide(ctx, dedup.DecideRequest{PKs: int64PKs(1)})
+	intent, err := idx.Decider().Decide(ctx, dedup.DecideRequest{PKs: int64PKs(1), PartitionIDs: []int64{0}})
 	require.NoError(t, err)
 	intent.Appended(3)
 	assert.False(t, idx.dirty())

@@ -313,6 +313,18 @@ func segmentOf(t *testing.T, idx *Index, pk int64) int64 {
 	return e.SegmentID
 }
 
+// partitionOf returns the partition of pk in the engine, 0 when pk is absent.
+func partitionOf(t *testing.T, idx *Index, pk int64) int64 {
+	vs, err := idx.eng.MultiGet(context.Background(), [][]byte{codec.EncodeInt64PK(pk)})
+	require.NoError(t, err)
+	if vs[0] == nil {
+		return 0
+	}
+	e, err := codec.DecodePKEntry(vs[0])
+	require.NoError(t, err)
+	return e.PartitionID
+}
+
 func sstIDs(m ManifestView) []int64 {
 	ids := make([]int64, 0, len(m.SSTs))
 	for _, s := range m.SSTs {
@@ -350,7 +362,11 @@ func inHeap(ch *PChannelIndexManager, idx *Index) bool {
 }
 
 func insertRequest(pks ...int64) dedup.DecideRequest {
-	return dedup.DecideRequest{PKs: int64PKs(pks...)}
+	var partIDs []int64
+	if len(pks) > 0 {
+		partIDs = []int64{0}
+	}
+	return dedup.DecideRequest{PKs: int64PKs(pks...), PartitionIDs: partIDs}
 }
 
 // testIndex is a standalone Index of testVChannel over a countingStore and
@@ -455,6 +471,10 @@ func (ti *testIndex) insert(t *testing.T, segmentID int64, pks ...int64) {
 
 func (ti *testIndex) segmentOf(t *testing.T, pk int64) int64 {
 	return segmentOf(t, ti.Index, pk)
+}
+
+func (ti *testIndex) partitionOf(t *testing.T, pk int64) int64 {
+	return partitionOf(t, ti.Index, pk)
 }
 
 func (ti *testIndex) handover(t *testing.T) bool {

@@ -8,6 +8,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -71,9 +72,9 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 	var maxTS uint64
 	for i, wave := range splitMessagesIntoWaves(msgs) {
 		resp := streaming.WAL().AppendMessages(ctx, wave...)
-		if err := unwrapStreamingMutationError(resp, wave); err != nil {
+		if err := unwrapStreamingDeleteError(resp, wave); err != nil {
 			mlog.Warn(ctx, "append messages to wal failed", mlog.Int("wave", i), mlog.Err(err))
-			if i > 0 && merr.IsRetryableErr(err) {
+			if maxTS > 0 && merr.IsRetryableErr(err) {
 				// Earlier waves are already persisted; project retryable errors to
 				// non-retriable ErrServiceWriteOutcomeUnknown so SDK interceptors do
 				// not silently replay the entire Delete request.
@@ -84,6 +85,12 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 		maxTS = max(maxTS, resp.MaxTimeTick())
 	}
 	dt.sessionTS = maxTS
+	if len(msgs) > 0 && dt.sessionTS == 0 {
+		// All waves/vchannels returned IgnoreOperation (0 matching PKs in target
+		// partition). Fall back to the scheduler-assigned DeleteTask timestamp
+		// so session consistency never regresses to 0.
+		dt.sessionTS = dt.ts
+	}
 	dt.count += numRows
 	return nil
 }
@@ -108,4 +115,20 @@ func splitMessagesIntoWaves(msgs []message.MutableMessage) [][]message.MutableMe
 		waves[waveIdx] = append(waves[waveIdx], msg)
 	}
 	return waves
+}
+
+// unwrapStreamingDeleteError ignores IgnoreOperation responses (returned when
+// primary key index verification finds zero matching PKs in the target
+// partition) while preserving index-aligned error mapping for real failures.
+func unwrapStreamingDeleteError(resp streaming.AppendResponses, msgs []message.MutableMessage) error {
+	filtered := streaming.AppendResponses{
+		Responses: make([]streaming.AppendResponse, len(resp.Responses)),
+	}
+	for i, r := range resp.Responses {
+		if r.Error != nil && status.AsStreamingError(r.Error).IsIgnoredOperation() {
+			continue
+		}
+		filtered.Responses[i] = r
+	}
+	return unwrapStreamingMutationError(filtered, msgs)
 }

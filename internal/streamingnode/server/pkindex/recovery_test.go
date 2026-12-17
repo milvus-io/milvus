@@ -449,7 +449,7 @@ func TestWaitUntilAllBlocksDecideUntilObserved(t *testing.T) {
 	m := env.Manager.GetForTest("p")
 	waiters := make([]*dedup.WaitError, 0, 2)
 	for _, vc := range []string{"v1", "v2"} {
-		_, err := m.get(vc).Decider().Decide(ctx, dedup.DecideRequest{PKs: []dedup.PK{dedup.Int64PK(1)}})
+		_, err := m.get(vc).Decider().Decide(ctx, dedup.DecideRequest{PKs: []dedup.PK{dedup.Int64PK(1)}, PartitionIDs: []int64{0}})
 		var waitErr *dedup.WaitError
 		require.ErrorAs(t, err, &waitErr)
 		assert.Equal(t, uint64(25), waitErr.TimeTick)
