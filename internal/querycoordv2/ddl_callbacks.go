@@ -23,8 +23,18 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
+
+const maxCollectionLockRetries = 5
+
+func normalizeBroadcastDBName(dbName string) string {
+	if dbName == "" {
+		return util.DefaultDBName
+	}
+	return dbName
+}
 
 // RegisterDDLCallbacks registers the ddl callbacks.
 func RegisterDDLCallbacks(s *Server) {
@@ -51,17 +61,44 @@ func (c *DDLCallbacks) registerResourceGroupCallbacks() {
 }
 
 // startBroadcastWithCollectionIDLock starts a broadcast with collection id lock.
+// Because a concurrent RenameCollection may change the collection's database or
+// name between metadata lookup and lock acquisition, we re-read the collection
+// after acquiring the lock and retry on the updated key if its identity drifted.
 func (c *Server) startBroadcastWithCollectionIDLock(ctx context.Context, collectionID int64) (broadcaster.BroadcastAPI, error) {
-	coll, err := c.meta.GetCollectionInfo(collectionID)
-	if err != nil {
-		return nil, err
+	for attempt := 0; attempt < maxCollectionLockRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		coll, err := c.meta.GetCollectionInfo(collectionID)
+		if err != nil {
+			return nil, err
+		}
+		lockedDB := normalizeBroadcastDBName(coll.DatabaseName)
+		lockedName := coll.Schema.GetName()
+		lockedID := coll.ID
+
+		bapi, err := broadcast.StartBroadcastWithResourceKeys(ctx,
+			message.NewSharedDBNameResourceKey(lockedDB),
+			message.NewExclusiveCollectionNameResourceKey(lockedDB, lockedName),
+		)
+		if err != nil {
+			return nil, merr.Wrap(err, "failed to start broadcast with collection lock")
+		}
+
+		// Re-verify collection identity under the acquired lock. Holding
+		// SharedDBName(lockedDB) + ExclusiveCollectionName(lockedDB, lockedName)
+		// blocks further RenameCollection (which needs ExclusiveDBName) once matched.
+		recheck, err := c.meta.GetCollectionInfo(collectionID)
+		if err != nil {
+			bapi.Close()
+			return nil, err
+		}
+		if normalizeBroadcastDBName(recheck.DatabaseName) == lockedDB &&
+			recheck.Schema.GetName() == lockedName &&
+			recheck.ID == lockedID {
+			return bapi, nil
+		}
+		bapi.Close()
 	}
-	broadcaster, err := broadcast.StartBroadcastWithResourceKeys(ctx,
-		message.NewSharedDBNameResourceKey(coll.DatabaseName),
-		message.NewExclusiveCollectionNameResourceKey(coll.DatabaseName, coll.Schema.GetName()),
-	)
-	if err != nil {
-		return nil, merr.Wrap(err, "failed to start broadcast with collection lock")
-	}
-	return broadcaster, nil
+	return nil, merr.WrapErrServiceUnavailableMsg("collection %d metadata changed concurrently while acquiring broadcast lock, please retry", collectionID)
 }

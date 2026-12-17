@@ -26,6 +26,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -40,6 +41,14 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForLoadPartitions(ctx conte
 	coll, err := s.meta.GetCollectionInfo(req.GetCollectionID())
 	if err != nil {
 		return err
+	}
+
+	// double check if all requested partitions still exist under the collection broadcast lock
+	activePartitions := typeutil.NewUniqueSet(coll.Partitions...)
+	for _, partitionID := range req.GetPartitionIDs() {
+		if !activePartitions.Contain(partitionID) {
+			return merr.WrapErrPartitionNotFound(partitionID)
+		}
 	}
 
 	replicaNumber, resourceGroups, scopedResourceGroups, userSpecifiedReplicaMode, err := s.getLoadReplicaConfigForRequest(
