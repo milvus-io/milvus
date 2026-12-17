@@ -16,8 +16,11 @@ package packed
 
 import (
 	"fmt"
+	"math"
+	"strings"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 )
 
 // FieldBinlogStatEntry builds a StatEntry from a FieldBinlog with the given key prefix.
@@ -75,4 +78,30 @@ func JSONKeyStatEntries(jsonStats map[int64]*datapb.JsonKeyStats) []StatEntry {
 		})
 	}
 	return entries
+}
+
+// JSONStatsSizes preserves the aggregate-only format for unknown layouts.
+func JSONStatsSizes(files map[string]int64) *indexpb.JsonStatsSizes {
+	if files["meta.json"] <= 0 {
+		return nil
+	}
+	sizes := &indexpb.JsonStatsSizes{}
+	var total int64
+	for name, n := range files {
+		if n < 0 || n > math.MaxInt64-total {
+			return nil
+		}
+		total += n
+		switch {
+		case name == "meta.json":
+			sizes.MetadataBytes = n
+		case strings.HasPrefix(name, "shredding_data/"):
+			sizes.ShreddingBytes += n
+		case strings.HasPrefix(name, "shared_key_index/"):
+			sizes.SharedIndexBytes += n
+		default:
+			return nil
+		}
+	}
+	return sizes
 }

@@ -118,3 +118,16 @@ func TestJSONKeyStatEntries(t *testing.T) {
 	assert.Equal(t, "800", e.Metadata["memory_size"])
 	assert.Equal(t, "2", e.Metadata["json_key_stats_data_format"])
 }
+
+func TestJSONStatsComponentSizes(t *testing.T) {
+	sizes := JSONStatsSizes(map[string]int64{
+		"meta.json": 10, "shredding_data/0/0": 20, "shredding_data/0/1": 30,
+		"shared_key_index/meta.json_0": 40,
+	})
+	assert.EqualValues(t, 10, sizes.GetMetadataBytes())
+	assert.EqualValues(t, 50, sizes.GetShreddingBytes())
+	assert.EqualValues(t, 40, sizes.GetSharedIndexBytes())
+	assert.Nil(t, JSONStatsSizes(map[string]int64{"unknown": 9}))
+	assert.Nil(t, JSONStatsSizes(map[string]int64{"meta.json": -1}))
+	assert.Nil(t, JSONStatsSizes(nil))
+}
