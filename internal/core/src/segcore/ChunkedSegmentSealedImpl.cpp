@@ -7468,15 +7468,21 @@ ChunkedSegmentSealedImpl::FillPrimaryKeys(const query::Plan* plan,
 
                 segcore::CheckCancellation(
                     op_ctx, get_segment_id(), "FillPrimaryKeys");
-                milvus::OpContext local_ctx;
+                const auto sequence_id =
+                    results.op_sequence_id_ != 0
+                        ? std::make_optional(results.op_sequence_id_)
+                        : (op_ctx != nullptr && op_ctx->sequence_id != 0
+                               ? std::make_optional(op_ctx->sequence_id)
+                               : std::nullopt);
+                milvus::OpContext local_ctx(
+                    op_ctx != nullptr ? op_ctx->cancellation_token
+                                      : folly::CancellationToken{},
+                    sequence_id);
                 local_ctx.runtime_load_priority =
-                    milvus::proto::common::LoadPriority::HIGH;
-                if (op_ctx != nullptr) {
-                    local_ctx.cancellation_token = op_ctx->cancellation_token;
-                    local_ctx.runtime_load_priority =
-                        op_ctx->runtime_load_priority.value_or(
-                            milvus::proto::common::LoadPriority::HIGH);
-                }
+                    op_ctx != nullptr
+                        ? op_ctx->runtime_load_priority.value_or(
+                              milvus::proto::common::LoadPriority::HIGH)
+                        : milvus::proto::common::LoadPriority::HIGH;
                 // Intentionally bypass bulk_subscript's scalar-index raw-data
                 // routing here: the sealed VARCHAR PK fast path reads the
                 // loaded column directly to avoid DataArray materialization
@@ -11952,8 +11958,26 @@ ChunkedSegmentSealedImpl::FillTargetEntry(const query::Plan* plan,
         return bulk_subscript_from_state(
             snapshot, field_ctx, field_id, results.seg_offsets_.data(), size);
     };
-    auto fetched_fields =
-        FetchOutputFields(fields_to_fetch, get_segment_id(), op_ctx, fetch_one);
+    std::optional<milvus::OpContext> stage_ctx;
+    auto* effective_ctx = op_ctx;
+    if (results.op_sequence_id_ != 0 &&
+        (op_ctx == nullptr || op_ctx->sequence_id != results.op_sequence_id_)) {
+        stage_ctx.emplace(
+            op_ctx != nullptr ? op_ctx->cancellation_token
+                              : folly::CancellationToken{},
+            std::make_optional(results.op_sequence_id_));
+        if (op_ctx != nullptr) {
+            stage_ctx->runtime_load_priority = op_ctx->runtime_load_priority;
+            stage_ctx->coload_fields = op_ctx->coload_fields;
+            stage_ctx->pinned_segment_state = op_ctx->pinned_segment_state;
+            stage_ctx->pinned_state_owner = op_ctx->pinned_state_owner;
+            stage_ctx->trace_context = op_ctx->trace_context;
+            stage_ctx->trace_span = op_ctx->trace_span;
+        }
+        effective_ctx = &*stage_ctx;
+    }
+    auto fetched_fields = FetchOutputFields(
+        fields_to_fetch, get_segment_id(), effective_ctx, fetch_one);
     for (auto& fetched : fetched_fields) {
         results.output_fields_data_[fetched.field_id] =
             std::move(fetched.field_data);

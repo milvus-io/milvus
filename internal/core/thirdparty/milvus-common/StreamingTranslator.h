@@ -51,12 +51,9 @@ WaitForSharedCell(std::shared_ptr<void> slot,
     };
     auto waiter = std::make_shared<Waiter>();
     auto result = waiter->done.getSemiFuture();
-    folly::CancellationCallback cancel(token, [waiter] {
-        if (!waiter->completed.exchange(true)) {
-            waiter->done.setException(
-                SegcoreError(ErrorCode::FollyCancel, "cache pin cancelled"));
-        }
-    });
+    // Attach the future continuation before registering cancellation so an
+    // already-settled deferred SemiFuture delivers its real result or error
+    // synchronously instead of being masked by a concurrent cancellation token.
     std::move(future)
         .via(&folly::InlineExecutor::instance())
         .thenTry([slot = std::move(slot), waiter](folly::Try<Pin> pin) {
@@ -64,6 +61,12 @@ WaitForSharedCell(std::shared_ptr<void> slot,
                 waiter->done.setTry(std::move(pin));
             }
         });
+    folly::CancellationCallback cancel(token, [waiter] {
+        if (!waiter->completed.exchange(true)) {
+            waiter->done.setException(
+                SegcoreError(ErrorCode::FollyCancel, "cache pin cancelled"));
+        }
+    });
     co_return co_await std::move(result);
 }
 

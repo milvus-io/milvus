@@ -145,12 +145,20 @@ class RawScanCursor final : public ColumnInterface::ScanCursor {
             if (window_)
                 window_->Prime(current_chunk_id_);
         } else if (prefetch) {
+            if (op_ctx_ &&
+                op_ctx_->cancellation_token.isCancellationRequested()) {
+                ThrowInfo(ErrorCode::FollyCancel, "raw scan cancelled");
+            }
             if (filter_ &&
                 filter_->Source() ==
                     ColumnFilter::MetricsSource::PreloadedStatistics) {
                 batch_skip_decisions_.assign(planner_->NumCells(), -1);
             }
             TryPrefetch([&] { PrefetchRemainingCells(); });
+            if (op_ctx_ &&
+                op_ctx_->cancellation_token.isCancellationRequested()) {
+                ThrowInfo(ErrorCode::FollyCancel, "raw scan cancelled");
+            }
         }
     }
 

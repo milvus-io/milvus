@@ -424,6 +424,11 @@ ReadCellBatch(OpContext* op_ctx,
     auto tables_result = reader_factory(
         batch.file_idx, batch.rg_offset, batch.rg_count, reader_memory_limit);
     if (!tables_result.ok()) {
+        if (tables_result.status().IsCancelled()) {
+            ThrowInfo(ErrorCode::FollyCancel,
+                      "[StorageV2] Batch read cancelled: {}",
+                      tables_result.status().ToString());
+        }
         auto error = milvus_storage::ToSegcoreError(tables_result.status());
         ThrowInfo(error.get_error_code(),
                   "[StorageV2] Failed to read batch: {}",
@@ -473,7 +478,8 @@ LoadCellBatchesAsync(OpContext* op_ctx,
                      proto::common::LoadPriority priority,
                      CellFinalizeFunc finalize_cell,
                      CellPublishFunc publish,
-                     bool speculative) {
+                     bool speculative,
+                     FilePrepareFunc prepare_file) {
     const auto cell_count = cell_specs.size();
     auto batches = PlanCellLoadBatches(std::move(cell_specs), memory_limit);
     if (batches.empty()) {
@@ -495,6 +501,8 @@ LoadCellBatchesAsync(OpContext* op_ctx,
     const auto token = folly::cancellation_token_merge(
         op_ctx ? op_ctx->cancellation_token : folly::CancellationToken{},
         caller_token);
+    const auto stop_token =
+        op_ctx ? op_ctx->prefetch_stop_token : folly::CancellationToken{};
     const auto pool_priority = milvus::PriorityForLoad(priority);
     auto& pool = ThreadPools::GetExecutor(pool_priority);
     auto& budget = storage::LoadAdmissionController::GetInstance();
@@ -502,11 +510,15 @@ LoadCellBatchesAsync(OpContext* op_ctx,
         storage::LoadAdmissionPriorityForThreadPool(pool_priority);
     std::vector<folly::SemiFuture<LoadedCellBatch>> futures;
     std::vector<LoadedCellBatch> results;
+    std::vector<bool> prepared_keys;
     futures.reserve(batches.size());
     results.reserve(batches.size());
     std::exception_ptr submission_error;
     try {
         for (auto& batch : batches) {
+            if (speculative && stop_token.isCancellationRequested()) {
+                throw cachinglayer::PrefetchDeferred{};
+            }
             milvus::monitor::QueryStageTimer budget_timer(
                 milvus::monitor::QueryStage::LoadBatchBudgetWait);
             const storage::LoadAdmissionRequest request{
@@ -524,6 +536,27 @@ LoadCellBatchesAsync(OpContext* op_ctx,
                 lease = co_await budget.AcquireAsync(
                     request, budget_priority, token);
                 budget_timer.End();
+            }
+            if (prepare_file) {
+                if (batch.file_idx >= prepared_keys.size()) {
+                    prepared_keys.resize(batch.file_idx + 1, false);
+                }
+                if (!prepared_keys[batch.file_idx]) {
+                    OpContext prepare_ctx(token);
+                    CheckCancellation(
+                        &prepare_ctx, -1, "LoadCellBatchesAsync::prepare");
+                    // Issued blocking Open must finish before borrowed state unwinds.
+                    co_await folly::coro::co_withCancellation(
+                        folly::CancellationToken{},
+                        folly::via(&pool,
+                                   [&prepare_file, key = batch.file_idx] {
+                                       prepare_file(key);
+                                   })
+                            .semi());
+                    prepared_keys[batch.file_idx] = true;
+                    CheckCancellation(
+                        &prepare_ctx, -1, "LoadCellBatchesAsync::prepare");
+                }
             }
             const auto reader_memory_limit = BatchReaderMemoryLimit(
                 batch.batch_loaded_memory_bytes, memory_limit);
@@ -560,28 +593,65 @@ LoadCellBatchesAsync(OpContext* op_ctx,
     } catch (...) {
         submission_error = std::current_exception();
     }
-    std::exception_ptr error;
+    std::exception_ptr real_error;
+    std::exception_ptr cancel_error;
+    std::exception_ptr deferred_error;
+    auto record_error = [&](std::exception_ptr ep) {
+        if (!ep) {
+            return;
+        }
+        try {
+            std::rethrow_exception(ep);
+        } catch (const cachinglayer::PrefetchDeferred&) {
+            if (!deferred_error) {
+                deferred_error = std::move(ep);
+            }
+        } catch (const SegcoreError& e) {
+            if (e.get_error_code() == ErrorCode::FollyCancel) {
+                if (!cancel_error) {
+                    cancel_error = std::move(ep);
+                }
+            } else if (!real_error) {
+                real_error = std::move(ep);
+            }
+        } catch (const folly::OperationCancelled&) {
+            if (!cancel_error) {
+                cancel_error = std::move(ep);
+            }
+        } catch (const folly::FutureCancellation&) {
+            if (!cancel_error) {
+                cancel_error = std::move(ep);
+            }
+        } catch (...) {
+            if (!real_error) {
+                real_error = std::move(ep);
+            }
+        }
+    };
     // Cancellation cannot abandon workers that still borrow the caller's finalizer.
     for (auto& future : futures) {
         auto result =
             co_await folly::coro::co_awaitTry(folly::coro::co_withCancellation(
                 folly::CancellationToken{}, std::move(future)));
         if (result.hasException()) {
-            if (!error) {
-                error = result.exception().to_exception_ptr();
-            }
+            record_error(result.exception().to_exception_ptr());
         } else {
             results.push_back(std::move(result).value());
         }
     }
-    // Earlier batch failures precede later submission/admission failures.
-    if (!error) {
-        error = std::move(submission_error);
-    }
+    // Earlier batch failures precede later submission/admission failures,
+    // and any real error precedes cancellation or deferral.
+    record_error(std::move(submission_error));
+    std::exception_ptr error =
+        real_error ? std::move(real_error)
+                   : (cancel_error ? std::move(cancel_error)
+                                   : std::move(deferred_error));
     if (error) {
         try {
             std::rethrow_exception(error);
         } catch (const folly::OperationCancelled&) {
+            ThrowInfo(ErrorCode::FollyCancel, "LoadCellBatchesAsync cancelled");
+        } catch (const folly::FutureCancellation&) {
             ThrowInfo(ErrorCode::FollyCancel, "LoadCellBatchesAsync cancelled");
         }
     }
@@ -592,15 +662,22 @@ LoadCellBatchesAsync(OpContext* op_ctx,
 
 BatchReaderFactory
 MakeFileReaderFactory(PreparedParquetFiles prepared_files) {
+    return MakeFileReaderFactory(
+        std::make_shared<PreparedParquetFiles>(std::move(prepared_files)));
+}
+
+BatchReaderFactory
+MakeFileReaderFactory(std::shared_ptr<PreparedParquetFiles> prepared_files) {
     return [files = std::move(prepared_files)](size_t batch_key,
                                                int64_t rg_offset,
                                                int64_t total_rg_count,
                                                int64_t reader_memory_limit)
                -> arrow::Result<std::vector<std::shared_ptr<arrow::Table>>> {
-        AssertInfo(batch_key < files.size() && files[batch_key] != nullptr,
+        AssertInfo(files != nullptr && batch_key < files->size() &&
+                       (*files)[batch_key] != nullptr,
                    "[StorageV2] Missing prepared file for batch {}",
                    batch_key);
-        const auto& file = files[batch_key];
+        const auto& file = (*files)[batch_key];
         return ReadFileRowGroupBlock(
             file, rg_offset, total_rg_count, reader_memory_limit);
     };

@@ -384,10 +384,15 @@ GroupChunkTranslator::load_impl(OpContext* ctx,
     const auto priority = ResolveLoadPriority(ctx, load_priority_);
     const auto caller_token =
         co_await folly::coro::co_current_cancellation_token;
-    milvus::OpContext operation(folly::cancellation_token_merge(
-        ctx ? ctx->cancellation_token : folly::CancellationToken{},
-        caller_token));
+    milvus::OpContext operation(
+        folly::cancellation_token_merge(
+            ctx ? ctx->cancellation_token : folly::CancellationToken{},
+            caller_token),
+        ctx ? std::make_optional(ctx->sequence_id) : std::nullopt);
     operation.runtime_load_priority = priority;
+    if (ctx) {
+        operation.prefetch_stop_token = ctx->prefetch_stop_token;
+    }
     ctx = &operation;
     // Check for cancellation before loading group chunks
     CheckCancellation(ctx, segment_id_, "GroupChunkTranslator::get_cells()");
@@ -426,36 +431,29 @@ GroupChunkTranslator::load_impl(OpContext* ctx,
              loading_overhead_bytes(meta_.chunk_memory_size_[cid])});
     }
 
-    // Submit cell-batch loading tasks
-    // Preserve file_idx while preparing only files touched by this operation.
-    // Batch tasks share the contexts, but the translator never retains them.
-    auto& pool = ThreadPools::GetExecutor(PriorityForLoad(priority));
-    auto prepare =
-        folly::via(&pool, [this, ctx, &cell_specs] {
-            PreparedParquetFiles prepared_files(insert_files_.size());
-            for (const auto& spec : cell_specs) {
-                if (prepared_files[spec.file_idx]) {
-                    continue;
-                }
-                CheckCancellation(
-                    ctx, segment_id_, "GroupChunkTranslator::prepare");
-                const auto& path = insert_files_[spec.file_idx];
-                auto result = milvus_storage::PreparedParquetFile::Open(
-                    fs_, path, storage::GetReaderProperties());
-                if (!result.ok()) {
-                    ThrowInfo(storage::ArrowStatusToErrorCode(result.status()),
-                              "[StorageV2] Failed to prepare file {}: {}",
-                              path,
-                              result.status().ToString());
-                }
-                prepared_files[spec.file_idx] = std::move(result).ValueOrDie();
+    // Submit cell-batch loading tasks.
+    // Open each file lazily after its batch clears admission so rejected or
+    // stopped speculative batches never open untouched files.
+    auto prepared_files =
+        std::make_shared<PreparedParquetFiles>(insert_files_.size());
+    auto prepare_file = [this, prepared_files](size_t file_idx) {
+        const auto& path = insert_files_[file_idx];
+        auto result = milvus_storage::PreparedParquetFile::Open(
+            fs_, path, storage::GetReaderProperties());
+        if (!result.ok()) {
+            if (result.status().IsCancelled()) {
+                ThrowInfo(ErrorCode::FollyCancel,
+                          "[StorageV2] Prepare file {} cancelled: {}",
+                          path,
+                          result.status().ToString());
             }
-            return prepared_files;
-        }).semi();
-    // Issued blocking I/O must finish before the borrowed context/specs unwind.
-    auto prepared_files = co_await folly::coro::co_withCancellation(
-        folly::CancellationToken{}, std::move(prepare));
-    CheckCancellation(ctx, segment_id_, "GroupChunkTranslator::prepare");
+            ThrowInfo(storage::ArrowStatusToErrorCode(result.status()),
+                      "[StorageV2] Failed to prepare file {}: {}",
+                      path,
+                      result.status().ToString());
+        }
+        (*prepared_files)[file_idx] = std::move(result).ValueOrDie();
+    };
     auto factory =
         milvus::segcore::MakeFileReaderFactory(std::move(prepared_files));
     auto finalize_cell =
@@ -475,7 +473,8 @@ GroupChunkTranslator::load_impl(OpContext* ctx,
         priority,
         std::move(finalize_cell),
         publish,
-        speculative);
+        speculative,
+        std::move(prepare_file));
 
     LOG_INFO(
         "[StorageV2] translator {} completed {} batch tasks for column group "

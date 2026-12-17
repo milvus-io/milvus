@@ -544,5 +544,55 @@ TEST(CachePrefetchTest, ConsumptionClaimsOnlyItsOwnPrefetchedMissOnce) {
     EXPECT_EQ(parent.storage_usage.scanned_total_bytes.load(), 4);
 }
 
+TEST(CachePrefetchTest, RealErrorWinsOverCancellationWhenDrainingFutures) {
+    Domain d;
+    Gate gate_a, gate_b;
+    folly::CancellationSource cancel_joiner;
+    OpContext owner_a, owner_b, joiner(cancel_joiner.getToken());
+    d.loader->on_load = [&](OpContext*,
+                            const Ids& ids,
+                            const auto& publish,
+                            bool) {
+        if (ids == Ids{0}) {
+            gate_a.Pause();
+            publish(0, std::make_unique<Cell>(Usage{1, 0}));
+            return;
+        }
+        gate_b.Pause();
+        throw SegcoreError(ErrorCode::StorageError, "cell 1 real io error");
+    };
+
+    auto load_a = std::async(std::launch::async, [&] {
+        return SemiInlineGet(d.slot->PinCells(&owner_a, {0}));
+    });
+    auto load_b = std::async(std::launch::async, [&] {
+        return SemiInlineGet(d.slot->PinCells(&owner_b, {1}));
+    });
+    ASSERT_EQ(gate_a.entered.get_future().wait_for(3s),
+              std::future_status::ready);
+    ASSERT_EQ(gate_b.entered.get_future().wait_for(3s),
+              std::future_status::ready);
+
+    // Join cell 0 (still in-flight) and cell 1 (about to fail with real error).
+    folly::ManualExecutor exec;
+    auto joined = d.slot->PinCells(&joiner, {0, 1}).via(&exec);
+    exec.drain();
+    EXPECT_FALSE(joined.isReady());
+
+    // Fail cell 1 with StorageError first so its future is ready, then cancel
+    // joiner so WaitForSharedCell on cell 0 (first in traversal order) throws
+    // FollyCancel before the loop reaches cell 1.
+    gate_b.resume.set_value();
+    ExpectCacheError(ErrorCode::StorageError, [&] { load_b.get(); });
+    cancel_joiner.requestCancellation();
+    exec.waitFor(joined);
+    ExpectCacheError(ErrorCode::StorageError, [&] { std::move(joined).get(); });
+
+    gate_a.resume.set_value();
+    EXPECT_NE(load_a.get()->get_cell_of(0), nullptr);
+    ASSERT_TRUE(d.slot->ManualEvict(0));
+    EXPECT_TRUE(d.CanReserve(6));
+}
+
 }  // namespace
 }  // namespace milvus

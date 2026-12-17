@@ -93,11 +93,15 @@ FetchOutputFields(const std::vector<FieldId>& field_ids,
 
     auto fetch_one =
         [segment_id, op_ctx, fetch_field](FieldId field_id) mutable {
-            milvus::OpContext field_ctx;
+            milvus::OpContext field_ctx(
+                op_ctx != nullptr ? op_ctx->cancellation_token
+                                  : folly::CancellationToken{},
+                op_ctx != nullptr && op_ctx->sequence_id != 0
+                    ? std::make_optional(op_ctx->sequence_id)
+                    : std::nullopt);
             field_ctx.runtime_load_priority =
                 milvus::proto::common::LoadPriority::HIGH;
             if (op_ctx != nullptr) {
-                field_ctx.cancellation_token = op_ctx->cancellation_token;
                 field_ctx.runtime_load_priority =
                     op_ctx->runtime_load_priority.value_or(
                         milvus::proto::common::LoadPriority::HIGH);

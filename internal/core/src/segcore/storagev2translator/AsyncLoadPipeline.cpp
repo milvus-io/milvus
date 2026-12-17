@@ -60,6 +60,24 @@ BuildAsyncReadWindows(const std::vector<CellSpec>& cells,
 
 using RecordBatches = std::vector<std::shared_ptr<arrow::RecordBatch>>;
 
+bool
+IsCancellationException(const std::exception_ptr& failure) {
+    if (!failure) {
+        return false;
+    }
+    try {
+        std::rethrow_exception(failure);
+    } catch (const SegcoreError& error) {
+        return error.get_error_code() == ErrorCode::FollyCancel;
+    } catch (const folly::OperationCancelled&) {
+        return true;
+    } catch (const folly::FutureCancellation&) {
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 // Stores the first window failure and propagates cancellation to peer windows.
 class WindowFailureState {
  public:
@@ -68,28 +86,35 @@ class WindowFailureState {
         return cancellation_source_.getToken();
     }
 
-    // Publishes the first exception before cancelling outstanding work.
+    // Publishes the first non-cancellation exception (falling back to the
+    // first cancellation exception) before cancelling outstanding work.
     void
     RecordAndCancel(std::exception_ptr failure) {
-        {
+        if (failure) {
+            const bool is_cancel = IsCancellationException(failure);
             std::lock_guard lock(mutex_);
-            if (!first_failure_) {
+            if (is_cancel) {
+                if (!first_cancel_failure_) {
+                    first_cancel_failure_ = std::move(failure);
+                }
+            } else if (!first_failure_) {
                 first_failure_ = std::move(failure);
             }
         }
         cancellation_source_.requestCancellation();
     }
 
-    // Returns the first recorded exception, if any.
+    // Returns the first real failure if any, else the first cancellation.
     [[nodiscard]] std::exception_ptr
     FirstFailure() const {
         std::lock_guard lock(mutex_);
-        return first_failure_;
+        return first_failure_ ? first_failure_ : first_cancel_failure_;
     }
 
  private:
     mutable std::mutex mutex_;
     std::exception_ptr first_failure_;
+    std::exception_ptr first_cancel_failure_;
     folly::CancellationSource cancellation_source_;
 };
 
@@ -182,11 +207,17 @@ LoadWindowAsync(const int64_t segment_id,
 
         auto batches_result = co_await chunk_reader->get_chunks_async(
             window.chunk_indices, /*parallelism=*/1);
-        CheckCancellationToken(
-            cancellation_token, segment_id, "AsyncLoadPipeline::read");
         if (!batches_result.ok()) {
+            if (batches_result.status().IsCancelled()) {
+                ThrowInfo(ErrorCode::FollyCancel,
+                          "AsyncLoadPipeline::read cancelled for segment {}: {}",
+                          segment_id,
+                          batches_result.status().ToString());
+            }
             throw milvus_storage::ToSegcoreError(batches_result.status());
         }
+        CheckCancellationToken(
+            cancellation_token, segment_id, "AsyncLoadPipeline::read");
         auto batches = std::move(batches_result).ValueOrDie();
         if (batches.size() != window.chunk_indices.size()) {
             ThrowInfo(ErrorCode::DataFormatBroken,
@@ -242,6 +273,7 @@ ReadCellsAsyncImpl(
     const milvus::proto::common::LoadPriority load_priority,
     const storage::LoadSchedulingPriority admission_priority,
     folly::CancellationToken context_cancellation_token,
+    folly::CancellationToken prefetch_stop_token,
     bool speculative) {
     const auto caller_cancellation_token =
         co_await folly::coro::co_current_cancellation_token;
@@ -297,6 +329,10 @@ ReadCellsAsyncImpl(
     const bool debug_logging_enabled = VLOG_IS_ON(GLOG_DEBUG);
     try {
         for (size_t i = 0; i < windows.size(); ++i) {
+            if (speculative && prefetch_stop_token.isCancellationRequested()) {
+                deferred = true;
+                break;
+            }
             std::chrono::steady_clock::time_point admission_start;
             if (debug_logging_enabled) {
                 admission_start = std::chrono::steady_clock::now();
@@ -472,6 +508,8 @@ ReadCellsAsync(const milvus::OpContext* ctx,
             executor_keep_alive.get(), options.load_priority);
         const auto context_cancellation_token =
             ctx ? ctx->cancellation_token : folly::CancellationToken{};
+        const auto prefetch_stop_token =
+            ctx ? ctx->prefetch_stop_token : folly::CancellationToken{};
 
         return detail::ClassifyAsyncLoadExceptions(
             ReadCellsAsyncImpl(std::move(cells),
@@ -484,6 +522,7 @@ ReadCellsAsync(const milvus::OpContext* ctx,
                                options.load_priority,
                                admission_priority,
                                context_cancellation_token,
+                               prefetch_stop_token,
                                options.speculative));
     } catch (...) {
         detail::RethrowAsyncLoadException();

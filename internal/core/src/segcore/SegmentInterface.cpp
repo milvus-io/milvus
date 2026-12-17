@@ -140,15 +140,22 @@ SegmentInternalInterface::FillPrimaryKeys(const query::Plan* plan,
     segcore::CheckCancellation(op_ctx, get_segment_id(), "FillPrimaryKeys");
     // Use a per-call OpContext for storage_usage; sharing op_ctx across
     // segments would make each segment's search_storage_cost_ accumulate
-    // every prior segment's bytes.
-    milvus::OpContext local_ctx;
-    local_ctx.runtime_load_priority = milvus::proto::common::LoadPriority::HIGH;
-    if (op_ctx != nullptr) {
-        local_ctx.cancellation_token = op_ctx->cancellation_token;
-        local_ctx.runtime_load_priority =
-            op_ctx->runtime_load_priority.value_or(
-                milvus::proto::common::LoadPriority::HIGH);
-    }
+    // every prior segment's bytes. Preserve the originating request sequence_id
+    // so cold misses prefetched in the filter stage are claimed once.
+    const auto sequence_id =
+        results.op_sequence_id_ != 0
+            ? std::make_optional(results.op_sequence_id_)
+            : (op_ctx != nullptr && op_ctx->sequence_id != 0
+                   ? std::make_optional(op_ctx->sequence_id)
+                   : std::nullopt);
+    milvus::OpContext local_ctx(
+        op_ctx != nullptr ? op_ctx->cancellation_token
+                          : folly::CancellationToken{},
+        sequence_id);
+    local_ctx.runtime_load_priority =
+        op_ctx != nullptr ? op_ctx->runtime_load_priority.value_or(
+                                milvus::proto::common::LoadPriority::HIGH)
+                          : milvus::proto::common::LoadPriority::HIGH;
     auto field_data = bulk_subscript(
         &local_ctx, pk_field_id, results.seg_offsets_.data(), size);
     results.pk_type_ = DataType(field_data->type());
@@ -188,8 +195,26 @@ SegmentInternalInterface::FillTargetEntry(const query::Plan* plan,
                                          size,
                                          dynamic_fields);
     };
+    std::optional<milvus::OpContext> stage_ctx;
+    auto* effective_ctx = op_ctx;
+    if (results.op_sequence_id_ != 0 &&
+        (op_ctx == nullptr || op_ctx->sequence_id != results.op_sequence_id_)) {
+        stage_ctx.emplace(
+            op_ctx != nullptr ? op_ctx->cancellation_token
+                              : folly::CancellationToken{},
+            std::make_optional(results.op_sequence_id_));
+        if (op_ctx != nullptr) {
+            stage_ctx->runtime_load_priority = op_ctx->runtime_load_priority;
+            stage_ctx->coload_fields = op_ctx->coload_fields;
+            stage_ctx->pinned_segment_state = op_ctx->pinned_segment_state;
+            stage_ctx->pinned_state_owner = op_ctx->pinned_state_owner;
+            stage_ctx->trace_context = op_ctx->trace_context;
+            stage_ctx->trace_span = op_ctx->trace_span;
+        }
+        effective_ctx = &*stage_ctx;
+    }
     auto fetched_fields = FetchOutputFields(
-        plan->target_entries_, get_segment_id(), op_ctx, fetch_one);
+        plan->target_entries_, get_segment_id(), effective_ctx, fetch_one);
     for (auto& fetched : fetched_fields) {
         results.output_fields_data_[fetched.field_id] =
             std::move(fetched.field_data);
@@ -360,12 +385,17 @@ SegmentInternalInterface::Retrieve(tracer::TraceContext* trace_ctx,
 
     std::chrono::high_resolution_clock::time_point get_target_entry_start =
         std::chrono::high_resolution_clock::now();
-    // Carry the upstream cancel_token down into FillTargetEntry so the
-    // take()/Arrow-convert path can short-circuit on abort.
-    milvus::OpContext fte_op_ctx;
+    // Carry the upstream cancel_token and originating filter-stage sequence_id
+    // down into FillTargetEntry so take()/Arrow-convert can short-circuit on
+    // abort and output-stage reads can claim cold misses prefetched in filter
+    // while keeping stage counters independent.
+    milvus::OpContext fte_op_ctx(
+        cancel_token,
+        retrieve_results.op_sequence_id_ != 0
+            ? std::make_optional(retrieve_results.op_sequence_id_)
+            : std::nullopt);
     fte_op_ctx.runtime_load_priority =
         milvus::proto::common::LoadPriority::HIGH;
-    fte_op_ctx.cancellation_token = cancel_token;
     // Size estimation is complete. Field reads use their own protection.
     lck.unlock();
     if (retrieve_results.field_data_.empty()) {

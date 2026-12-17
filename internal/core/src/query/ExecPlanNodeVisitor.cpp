@@ -342,6 +342,7 @@ ExecPlanNodeVisitor::setupRetrieveResult(
             node.plannodes_.get()) != nullptr;
     tmp_retrieve_result.retrieve_storage_cost_ =
         logical_storage_cost(op_context);
+    tmp_retrieve_result.op_sequence_id_ = op_context.sequence_id;
     if (result == nullptr) {
         // Return empty field_data arrays with correct schema (0 rows, N columns)
         // to ensure result structure matches the expected output type.
@@ -518,6 +519,7 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
             auto result = ExecuteTask(plan_fragment, query_context);
             filter_only_result.search_storage_cost_ =
                 logical_storage_cost(op_context);
+            filter_only_result.op_sequence_id_ = op_context.sequence_id;
 
             if (result != nullptr && !result->childrens().empty()) {
                 auto col_vec = std::dynamic_pointer_cast<ColumnVector>(
@@ -603,6 +605,7 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
     // bytes are reported independently and never mutate the response.
     query_context->MarkSearchResultSampled();
     search_result_opt_->search_storage_cost_ = logical_storage_cost(op_context);
+    search_result_opt_->op_sequence_id_ = op_context.sequence_id;
 }
 
 }  // namespace milvus::query

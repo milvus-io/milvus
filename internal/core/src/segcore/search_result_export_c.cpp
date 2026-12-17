@@ -642,7 +642,11 @@ BuildSearchResultFullBatch(CSearchResult c_search_result,
     if (num_extra_fields > 0 && extra_field_ids != nullptr &&
         search_result->get_total_result_count() > 0) {
         auto size = search_result->seg_offsets_.size();
-        milvus::OpContext op_ctx(cancel_token);
+        milvus::OpContext op_ctx(
+            cancel_token,
+            search_result->op_sequence_id_ != 0
+                ? std::make_optional(search_result->op_sequence_id_)
+                : std::nullopt);
         op_ctx.runtime_load_priority = milvus::kUrgentRuntimeLoadPriority;
         for (int64_t i = 0; i < num_extra_fields; i++) {
             milvus::futures::throwIfCancelled(cancel_token);
@@ -1297,7 +1301,14 @@ FillOutputFieldsOrderedImpl(CSearchResult* search_results,
                 output.distances_.resize(output.seg_offsets_.size());
                 output.read_snapshot_ =
                     materialized.search_result->read_snapshot_;
-                milvus::OpContext op_ctx(cancel_token);
+                output.op_sequence_id_ =
+                    materialized.search_result->op_sequence_id_;
+                milvus::OpContext op_ctx(
+                    cancel_token,
+                    materialized.search_result->op_sequence_id_ != 0
+                        ? std::make_optional(
+                              materialized.search_result->op_sequence_id_)
+                        : std::nullopt);
                 op_ctx.runtime_load_priority =
                     milvus::kUrgentRuntimeLoadPriority;
                 segment->FillTargetEntry(plan, output, &op_ctx);
@@ -1433,7 +1444,12 @@ FillFieldsOrderedAsArrowRecordBatchImpl(
                 if (!snapshot) {
                     snapshot = segment->CaptureReadSnapshot();
                 }
-                milvus::OpContext op_ctx(cancel_token);
+                milvus::OpContext op_ctx(
+                    cancel_token,
+                    materialized.search_result->op_sequence_id_ != 0
+                        ? std::make_optional(
+                              materialized.search_result->op_sequence_id_)
+                        : std::nullopt);
                 op_ctx.runtime_load_priority =
                     milvus::kUrgentRuntimeLoadPriority;
                 auto fetched_fields = milvus::segcore::FetchOutputFields(
@@ -1591,6 +1607,7 @@ SplitSearchResultByNQ(CSearchResult input,
             part->segment_ = src.segment_;
             part->read_lease_ = src.read_lease_;
             part->read_snapshot_ = src.read_snapshot_;
+            part->op_sequence_id_ = src.op_sequence_id_;
             part->resource_pins_ = src.resource_pins_;
             part->growing_index_pin_ = src.growing_index_pin_;
             part->valid_count_ = src.valid_count_;

@@ -1,7 +1,7 @@
 diff --git a/include/common/OpContext.h b/include/common/OpContext.h
 --- a/include/common/OpContext.h
 +++ b/include/common/OpContext.h
-@@ -97,6 +97,14 @@
+@@ -97,6 +97,19 @@
      // Code that enters parallel work must copy the parent into per-worker state before nesting spans.
      std::shared_ptr<tracer::trace::Span> trace_span = nullptr;
 
@@ -12,6 +12,11 @@ diff --git a/include/common/OpContext.h b/include/common/OpContext.h
 +    // A retained reader may consume a miss from an earlier hint. Its
 +    // logical miss count is independent of this scope's physical reads.
 +    std::atomic<int64_t> retained_cold_bytes{0};
++    // Advisory stop signal for unsubmitted speculative batches. Issued work
++    // keeps its own cancellation_token so a demand waiter joining an in-flight
++    // read is never cancelled; unsubmitted batches stop and return claims via
++    // PrefetchDeferred.
++    folly::CancellationToken prefetch_stop_token;
 +
      [[nodiscard]] std::shared_ptr<tracer::trace::Span>
      GetTraceSpan() const {
@@ -27,11 +32,10 @@ diff --git a/include/cachinglayer/lrucache/ListNode.h b/include/cachinglayer/lru
  #include <variant>
 
  #include "cachinglayer/Utils.h"
-@@ -71,6 +72,14 @@
-     //   The node will not be pinned until the future is ready.
+@@ -72,6 +73,14 @@
      std::pair<bool, std::variant<NodePin, folly::SemiFuture<NodePin>>>
      pin();
-+
+
 +    using PinResult = std::pair<bool, std::variant<NodePin, folly::SemiFuture<NodePin>>>;
 +    enum class PinMode { Demand, Speculative, ColdOnly };
 +
@@ -39,9 +43,10 @@ diff --git a/include/cachinglayer/lrucache/ListNode.h b/include/cachinglayer/lru
 +    // its claim. In particular, do not even create a waiter pin on LOADING.
 +    std::optional<PinResult>
 +    pin(PinMode mode);
-
++
      const ResourceUsage&
      loaded_size() const;
+
 @@ -167,10 +176,14 @@
                          // thus we set up the state first.
                          cb();
@@ -107,10 +112,9 @@ diff --git a/include/cachinglayer/lrucache/DList.h b/include/cachinglayer/lrucac
 
      // Fail one queued request and schedule retries for requests behind it.
      // Must be called with list_mtx_ held; completions must outlive the lock.
--    void
--    failWaitingRequest(uint64_t request_id, const char* reason, std::vector<WaitingRequestCompletion>& completions);
 +    enum class WaitFailure { Timeout, Cancelled };
-+    void
+     void
+-    failWaitingRequest(uint64_t request_id, const char* reason, std::vector<WaitingRequestCompletion>& completions);
 +    failWaitingRequest(uint64_t request_id, WaitFailure reason, std::vector<WaitingRequestCompletion>& completions);
 
      // Publish claimed results outside list_mtx_, including when a scope guard unwinds.
@@ -154,12 +158,10 @@ diff --git a/src/cachinglayer/lrucache/DList.cpp b/src/cachinglayer/lrucache/DLi
                  }
              });
          });
-@@ -1063,6 +1063,26 @@
- void
- DList::ChargeLoadedResource(const ResourceUsage& size) {
+@@ -1065,6 +1065,26 @@
      total_loaded_size_ += size;
-+}
-+
+ }
+
 +ResourceUsage
 +DList::PublishLoadedResource(LoadingResourceUsage& remaining, const LoadingOverheadConfig* config,
 +                             const ResourceUsage& estimate, const ResourceUsage& actual) {
@@ -178,9 +180,11 @@ diff --git a/src/cachinglayer/lrucache/DList.cpp b/src/cachinglayer/lrucache/DLi
 +        notifyWaitingRequests();
 +    }
 +    return converted;
- }
-
++}
++
  void
+ DList::RefundLoadedResource(const ResourceUsage& size) {
+     total_loaded_size_ -= size;
 @@ -1241,14 +1261,15 @@
  }
 
@@ -210,7 +214,7 @@ diff --git a/include/cachinglayer/CacheSlot.h b/include/cachinglayer/CacheSlot.h
  #include <folly/Synchronized.h>
  #include <folly/coro/BlockingWait.h>
  #include <folly/coro/Task.h>
-@@ -166,6 +167,20 @@
+@@ -166,6 +167,21 @@
          return PinCells(ctx, uids, nullptr);
      }
 
@@ -219,7 +223,8 @@ diff --git a/include/cachinglayer/CacheSlot.h b/include/cachinglayer/CacheSlot.h
 +    void
 +    PrefetchCells(OpContext* ctx, const std::vector<uid_t>& uids) {
 +        if (uids.empty() || skip_pin_.load(std::memory_order_acquire) ||
-+            (ctx && ctx->cancellation_token.isCancellationRequested())) {
++            (ctx && (ctx->cancellation_token.isCancellationRequested() ||
++                     ctx->prefetch_stop_token.isCancellationRequested()))) {
 +            return;
 +        }
 +        RecordAccessEvent();
@@ -231,7 +236,7 @@ diff --git a/include/cachinglayer/CacheSlot.h b/include/cachinglayer/CacheSlot.h
      // waited is borrowed until completion and records the actual pin decision.
      folly::SemiFuture<std::shared_ptr<CellAccessor<CellT>>>
      PinCells(OpContext* ctx, const std::vector<uid_t>& uids, bool* waited, bool speculative = false) {
-@@ -185,65 +200,9 @@
+@@ -185,65 +201,9 @@
      /// Synchronous adapter: do not call on an executor needed by this load.
      std::shared_ptr<CellAccessor<CellT>>
      PinOneCellDirect(OpContext* ctx, const uid_t& uid) {
@@ -300,7 +305,7 @@ diff --git a/include/cachinglayer/CacheSlot.h b/include/cachinglayer/CacheSlot.h
      }
 
      /// Synchronous adapter: do not call on an executor needed by this load.
-@@ -428,9 +387,12 @@
+@@ -431,9 +391,12 @@
      // The owning pin task retains the slot while this operation is suspended.
      folly::coro::Task<std::shared_ptr<CellAccessor<CellT>>>
      PinInternal(OpContext* ctx, std::vector<cid_t> cids, std::chrono::milliseconds timeout, bool* waited = nullptr, bool speculative = false) {
@@ -314,7 +319,7 @@ diff --git a/include/cachinglayer/CacheSlot.h b/include/cachinglayer/CacheSlot.h
              } catch (const PrefetchDeferred&) {
                  if (speculative) throw;
                  if (ctx && ctx->cancellation_token.isCancellationRequested()) {
-@@ -442,59 +404,99 @@
+@@ -445,59 +408,118 @@
 
      folly::coro::Task<std::shared_ptr<CellAccessor<CellT>>>
      PinAttempt(OpContext* ctx, const std::vector<cid_t>& cids, std::chrono::milliseconds timeout,
@@ -346,6 +351,13 @@ diff --git a/include/cachinglayer/CacheSlot.h b/include/cachinglayer/CacheSlot.h
 -            } else {
 -                if (waited) {
 -                    *waited = true;
++        auto is_cancellation = [](const folly::exception_wrapper& ew) {
++            const auto* cause = ew.get_exception<SegcoreError>();
++            return (cause && cause->get_error_code() == ErrorCode::FollyCancel) ||
++                   ew.is_compatible_with<folly::OperationCancelled>() ||
++                   ew.is_compatible_with<folly::FutureCancellation>();
++        };
++
 +        auto fail_claimed_cells = [&](const std::exception_ptr& failure) {
 +            auto error = folly::exception_wrapper(failure);
 +            if (!error.is_compatible_with<PrefetchDeferred>()) {
@@ -354,10 +366,8 @@ diff --git a/include/cachinglayer/CacheSlot.h b/include/cachinglayer/CacheSlot.h
 +            // Cancellation belongs to the owner even after a demand
 +            // waiter takes over a deferred hint. A concurrent cancel
 +            // must never turn a real I/O or data error into a retry.
-+            const auto* cause = error.get_exception<SegcoreError>();
 +            const bool cancelled = ctx && ctx->cancellation_token.isCancellationRequested() &&
-+                                   ((cause && cause->get_error_code() == ErrorCode::FollyCancel) ||
-+                                    error.is_compatible_with<folly::OperationCancelled>());
++                                   is_cancellation(error);
 +            if (speculative || cancelled) {
 +                try {
 +                    error = folly::make_exception_wrapper<PrefetchDeferred>();
@@ -407,17 +417,30 @@ diff --git a/include/cachinglayer/CacheSlot.h b/include/cachinglayer/CacheSlot.h
 +                    monitor::cache_cell_access_hit_bytes_total(cell_data_type_, storage_type_)
 +                        .Increment(cells_[cid]->local_storage_bytes());
 +                }
-             }
++            }
 +        } catch (...) {
 +            auto failure = std::current_exception();
 +            if (!claimed_cids.empty()) {
 +                fail_claimed_cells(failure);
-+            }
+             }
 +            std::rethrow_exception(failure);
          }
 
 -        std::exception_ptr speculative_failure;
 +        std::exception_ptr first_error;
++        std::exception_ptr cancel_error;
++        auto record_error = [&](std::exception_ptr failure) {
++            auto ew = folly::exception_wrapper(failure);
++            if (ew.is_compatible_with<PrefetchDeferred>()) {
++                deferred = true;
++            } else if (is_cancellation(ew)) {
++                if (!cancel_error) {
++                    cancel_error = std::move(failure);
++                }
++            } else if (!first_error) {
++                first_error = std::move(failure);
++            }
++        };
          if (!need_load_cids.empty()) {
              // The claim owner also handles failures while allocating the load task.
              try {
@@ -440,12 +463,13 @@ diff --git a/include/cachinglayer/CacheSlot.h b/include/cachinglayer/CacheSlot.h
 +                    co_await RunLoad(ctx, need_load_cids, timeout);
                  }
 +            } catch (...) {
-+                first_error = std::current_exception();
-+                fail_claimed_cells(first_error);
++                auto failure = std::current_exception();
++                record_error(failure);
++                fail_claimed_cells(failure);
              }
          }
 
-@@ -505,15 +507,19 @@
+@@ -508,34 +530,58 @@
              all_pins.push_back(std::move(pin));
          }
 
@@ -466,10 +490,13 @@ diff --git a/include/cachinglayer/CacheSlot.h b/include/cachinglayer/CacheSlot.h
 +                need_load_cids.erase(cid);
              } catch (...) {
                  need_load_cids.erase(cid);
-                 if (!first_error) {
-@@ -522,11 +528,26 @@
+-                if (!first_error) {
+-                    first_error = std::current_exception();
+-                }
++                record_error(std::current_exception());
              }
          }
++        const auto& final_error = first_error ? first_error : cancel_error;
          if (ctx && storage_usage_tracking_enabled_) {
 -            if (!need_load_cids.empty()) {
 +            if (speculative && !need_load_cids.empty()) {
@@ -477,7 +504,7 @@ diff --git a/include/cachinglayer/CacheSlot.h b/include/cachinglayer/CacheSlot.h
                  ctx->storage_usage.scanned_cold_bytes.fetch_add(translator_->cells_storage_bytes(need_load_cids_vec));
              }
 -            if (!first_error) {
-+            if (!first_error && !deferred && mode != Mode::ColdOnly) {
++            if (!final_error && !deferred && mode != Mode::ColdOnly) {
 +                if (!speculative || ctx->retain_prefetch_pin) {
 +                    // A request gets one miss per load, even when the cell
 +                    // was published by its own earlier hint or a partial
@@ -496,20 +523,21 @@ diff --git a/include/cachinglayer/CacheSlot.h b/include/cachinglayer/CacheSlot.h
                  ctx->storage_usage.scanned_total_bytes.fetch_add(translator_->cells_storage_bytes(cids));
              }
          }
-@@ -534,6 +555,12 @@
-         if (first_error) {
-             std::rethrow_exception(first_error);
-         }
+
+-        if (first_error) {
+-            std::rethrow_exception(first_error);
++        if (final_error) {
++            std::rethrow_exception(final_error);
++        }
 +        if (deferred) {
 +            throw PrefetchDeferred();
 +        }
 +        if (mode == Mode::ColdOnly) {
 +            co_return nullptr;
-+        }
+         }
 
          co_return std::make_shared<CellAccessor<CellT>>(this->shared_from_this(), std::move(all_pins));
-     }
-@@ -543,7 +570,7 @@
+@@ -546,7 +592,7 @@
      // Read this before trusting internal_cache_access_event_total: it does NOT count every cell
      // access, and it cannot be made to without a cheaper counter first.
      //
@@ -518,17 +546,19 @@ diff --git a/include/cachinglayer/CacheSlot.h b/include/cachinglayer/CacheSlot.h
      //     PinCellsDirect() and TryBorrowCell() accesses are not counted at all.
      //   - It sits below the skip_pin_ early return. skip_pin_ is assigned !evictable_ after warmup
      //     and never cleared, so for a non-evictable (permanently resident) slot this counter reads
-@@ -574,14 +601,49 @@
+@@ -577,14 +623,60 @@
          }
      }
 
 -    // Retain the reservation until the translator completes; the caller publishes errors.
 +    // After a claim, a different request may already be waiting. Cancelling
-+    // the scheduling request must not cancel I/O on behalf of that waiter.
++    // the scheduling request must not cancel issued I/O on behalf of that
++    // waiter, while unsubmitted batches still observe prefetch_stop_token.
 +    folly::coro::Task<void>
 +    RunPrefetch(OpContext* ctx, const std::unordered_set<cid_t>& cids) {
 +        constexpr auto no_wait = std::chrono::milliseconds(0);
-+        if (ctx && ctx->cancellation_token.isCancellationRequested()) {
++        if (ctx && (ctx->cancellation_token.isCancellationRequested() ||
++                    ctx->prefetch_stop_token.isCancellationRequested())) {
 +            throw PrefetchDeferred();
 +        }
 +        if (ctx && ctx->speculative && !ctx->cancellation_token.canBeCancelled()) {
@@ -546,6 +576,15 @@ diff --git a/include/cachinglayer/CacheSlot.h b/include/cachinglayer/CacheSlot.h
 +            shared.trace_context = ctx->trace_context;
 +            shared.trace_span = ctx->trace_span;
 +            shared.retain_prefetch_pin = ctx->retain_prefetch_pin;
++            if (ctx->cancellation_token.canBeCancelled() &&
++                ctx->prefetch_stop_token.canBeCancelled()) {
++                shared.prefetch_stop_token = folly::cancellation_token_merge(
++                    ctx->cancellation_token, ctx->prefetch_stop_token);
++            } else if (ctx->cancellation_token.canBeCancelled()) {
++                shared.prefetch_stop_token = ctx->cancellation_token;
++            } else {
++                shared.prefetch_stop_token = ctx->prefetch_stop_token;
++            }
 +        }
 +        auto account = folly::makeGuard([&] {
 +            if (ctx) {
@@ -570,7 +609,7 @@ diff --git a/include/cachinglayer/CacheSlot.h b/include/cachinglayer/CacheSlot.h
 
          auto run_load_internal = [&]() -> folly::coro::Task<void> {
              if (ctx && ctx->cancellation_token.isCancellationRequested()) {
-@@ -598,13 +660,13 @@
+@@ -601,13 +693,13 @@
                          std::lock_guard lock(mutex);
                          AssertInfo(cell && remaining.erase(cid), "unexpected streamed cell {}", cid);
                      }
@@ -586,7 +625,7 @@ diff --git a/include/cachinglayer/CacheSlot.h b/include/cachinglayer/CacheSlot.h
                  }
              }
              auto latency =
-@@ -651,6 +713,7 @@
+@@ -654,6 +746,7 @@
              try {
                  dlist_->ReleaseLoadingResource(usage, loadingOverheadConfig());
                  if (metrics_tracked) {
@@ -594,7 +633,7 @@ diff --git a/include/cachinglayer/CacheSlot.h b/include/cachinglayer/CacheSlot.h
                      monitor::cache_cell_loading_count(cell_data_type_, storage_type_).Decrement(loading_cids_count);
                      monitor::cache_loading_bytes(cell_data_type_, StorageType::MEMORY)
                          .Decrement(metric_loading_resource.memory_bytes);
-@@ -683,6 +746,9 @@
+@@ -686,6 +779,9 @@
              if (speculative) {
                  throw PrefetchDeferred();
              }
@@ -604,7 +643,7 @@ diff --git a/include/cachinglayer/CacheSlot.h b/include/cachinglayer/CacheSlot.h
              LOG_ERROR(
                  "[MCL] CacheSlot failed to reserve resource for "
                  "cells: key={}, cell_ids=[{}], "
-@@ -708,6 +774,7 @@
+@@ -711,6 +807,7 @@
          loading_cids_count = loading_cids.size();
          monitor::cache_cell_loading_count(cell_data_type_, storage_type_).Increment(loading_cids_count);
          metrics_tracked = true;
@@ -612,7 +651,7 @@ diff --git a/include/cachinglayer/CacheSlot.h b/include/cachinglayer/CacheSlot.h
 
          LOG_TRACE(
              "[MCL] CacheSlot reserveLoadingResourceWithTimeout {} sec "
-@@ -758,9 +825,21 @@
+@@ -761,9 +858,21 @@
          // to also download cell 5, if they finished at the same time, they will call set_cell()
          // of cell 5 concurrently.
          void
@@ -636,7 +675,7 @@ diff --git a/include/cachinglayer/CacheSlot.h b/include/cachinglayer/CacheSlot.h
                      cell_ = std::move(cell);
                      loaded_size_ = cell_->CellByteSize();
                      if (!loaded_size_.AnyGTZero()) {
-@@ -770,7 +849,12 @@
+@@ -773,7 +882,12 @@
                              key());
                          loaded_size_ = slot_->translator_->estimated_loading_usage({cid_}).resident;
                      }
@@ -650,7 +689,7 @@ diff --git a/include/cachinglayer/CacheSlot.h b/include/cachinglayer/CacheSlot.h
                      life_start_ = std::chrono::steady_clock::now();
                      monitor::cache_loaded_bytes(slot_->cell_data_type_, StorageType::MEMORY)
                          .Increment(loaded_size_.memory_bytes);
-@@ -785,9 +869,19 @@
+@@ -788,9 +902,19 @@
                      monitor::cache_cell_loaded_count(slot_->cell_data_type_, slot_->storage_type_).Increment();
                  },
                  requesting_thread);
@@ -670,7 +709,7 @@ diff --git a/include/cachinglayer/CacheSlot.h b/include/cachinglayer/CacheSlot.h
          void
          set_error(folly::exception_wrapper error) {
              internal::ListNode::set_error(std::move(error));
-@@ -840,6 +934,7 @@
+@@ -843,6 +967,7 @@
          std::unique_ptr<CellT> cell_{nullptr};
          std::chrono::steady_clock::time_point life_start_{};
          int64_t local_storage_bytes_{0};

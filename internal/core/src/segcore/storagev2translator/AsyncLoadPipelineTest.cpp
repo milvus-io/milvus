@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include "segcore/storagev2translator/AsyncLoadPipeline.h"
+#include "cachinglayer/CacheSlot.h"
 #include "cachinglayer/StreamingTranslator.h"
 
 #include <algorithm>
@@ -3469,6 +3470,209 @@ TEST_F(AsyncLoadPipelineTest,
     } catch (const SegcoreError& error) {
         EXPECT_EQ(error.get_error_code(), ErrorCode::StorageError);
     }
+}
+
+TEST_F(AsyncLoadPipelineTest,
+       RealStorageErrorWinsOverCancellationAfterReadInEitherOrder) {
+    for (const bool window0_storage_cancel : {false, true}) {
+        SCOPED_TRACE(window0_storage_cancel);
+        folly::CancellationSource source;
+        OpContext ctx(source.getToken());
+        auto reader = std::make_shared<DeferredWindowReader>();
+        std::vector<CellSpec> cells{
+            {.cid = 0,
+             .file_idx = 0,
+             .local_rg_offset = 0,
+             .rg_count = 1,
+             .memory_size = 1},
+            {.cid = 1,
+             .file_idx = 0,
+             .local_rg_offset = 1,
+             .rg_count = 1,
+             .memory_size = 1},
+        };
+        auto options = Options();
+        options.read_window_bytes = 1;
+
+        auto future = Start(LoadCellsAsync(&ctx,
+                                           kTestSegmentId,
+                                           std::move(cells),
+                                           reader,
+                                           Finalizer(),
+                                           std::move(options)));
+        ASSERT_EQ(reader->promises.size(), 2);
+        EXPECT_FALSE(future.isReady());
+
+        // Cancel owner first, then complete window 0 with cancellation so
+        // WindowFailureState records FollyCancel before window 1 returns a real
+        // IOError. The real IOError must win over cancellation.
+        source.requestCancellation();
+        if (window0_storage_cancel) {
+            reader->promises[0].setValue(
+                arrow::Status::Cancelled("storage cancelled window 0"));
+        } else {
+            reader->Complete(0);
+        }
+        executor_.drain();
+        EXPECT_FALSE(future.isReady());
+
+        reader->promises[1].setValue(
+            arrow::Status::IOError("window 1 real io failure"));
+        executor_.drain();
+        ASSERT_TRUE(future.isReady());
+
+        try {
+            Get(std::move(future));
+            FAIL() << "expected real storage error over cancellation";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), ErrorCode::StorageError);
+        }
+    }
+}
+
+TEST_F(AsyncLoadPipelineTest,
+       CacheSlotForegroundTakeoverPropagatesRealErrorWithoutRetry) {
+    using namespace std::chrono_literals;
+    namespace cache = milvus::cachinglayer;
+
+    class V3DualWindowTranslator final
+        : public cache::Translator<milvus::GroupChunk>,
+          public cache::StreamingTranslator<milvus::GroupChunk> {
+     public:
+        V3DualWindowTranslator(
+            std::shared_ptr<DeferredWindowReader> reader,
+            RecordingManualExecutor* executor)
+            : reader_(std::move(reader)), executor_(executor) {
+        }
+
+        size_t
+        num_cells() const override {
+            return 2;
+        }
+        cache::cid_t
+        cell_id_of(cache::uid_t uid) const override {
+            return uid;
+        }
+        const std::string&
+        key() const override {
+            return key_;
+        }
+        cache::Meta*
+        meta() override {
+            return &meta_;
+        }
+        int64_t
+        cells_storage_bytes(
+            const std::vector<cache::cid_t>& ids) const override {
+            return static_cast<int64_t>(ids.size());
+        }
+        cache::LoadingResourceUsage
+        estimated_loading_usage(
+            const std::vector<cache::cid_t>& ids) const override {
+            const auto bytes = cells_storage_bytes(ids);
+            return {{bytes, 0}, {bytes, 0}, {}};
+        }
+        std::vector<std::pair<cache::cid_t, std::unique_ptr<milvus::GroupChunk>>>
+        get_cells(milvus::OpContext*,
+                  const std::vector<cache::cid_t>&) override {
+            ADD_FAILURE() << "expected streaming load_cells";
+            return {};
+        }
+        folly::coro::Task<void>
+        load_cells(milvus::OpContext* ctx,
+                   const std::vector<cache::cid_t>& ids,
+                   Publish publish,
+                   bool speculative) override {
+            std::vector<CellSpec> cells;
+            cells.reserve(ids.size());
+            for (auto cid : ids) {
+                cells.push_back({.cid = cid,
+                                 .file_idx = 0,
+                                 .local_rg_offset = cid,
+                                 .rg_count = 1,
+                                 .memory_size = 1});
+            }
+            AsyncLoadPipelineOptions options;
+            options.read_window_bytes = 1;
+            options.executor = folly::getKeepAliveToken(executor_);
+            options.speculative = speculative;
+            co_await LoadCellsAsync(
+                ctx,
+                kTestSegmentId,
+                std::move(cells),
+                reader_,
+                [](const std::vector<std::shared_ptr<arrow::Table>>&,
+                   int64_t) { return std::make_unique<milvus::GroupChunk>(); },
+                std::move(options),
+                [&](int64_t cid, std::unique_ptr<milvus::GroupChunk> chunk) {
+                    publish(static_cast<cache::cid_t>(cid), std::move(chunk));
+                });
+        }
+
+     private:
+        std::shared_ptr<DeferredWindowReader> reader_;
+        RecordingManualExecutor* executor_;
+        std::string key_{"v3-takeover-real-error"};
+        cache::Meta meta_{cache::StorageType::MEMORY,
+                          cache::CellIdMappingMode::IDENTICAL,
+                          cache::CellDataType::OTHER,
+                          CacheWarmupPolicy_Disable,
+                          true};
+    };
+
+    const cache::ResourceUsage limit{16, 0};
+    auto dlist = std::make_shared<cache::internal::DList>(
+        true, limit, limit, limit, cache::EvictionConfig{});
+    auto reader = std::make_shared<DeferredWindowReader>();
+    auto translator =
+        std::make_unique<V3DualWindowTranslator>(reader, &executor_);
+    auto slot = std::make_shared<cache::CacheSlot<milvus::GroupChunk>>(
+        std::move(translator), dlist.get(), true, true, true, 3s, 0ms);
+
+    folly::CancellationSource owner_cancel;
+    OpContext owner(owner_cancel.getToken()), peer;
+    auto owner_future = slot->PinCells(&owner, {0, 1}).via(&executor_);
+    executor_.drain();
+    ASSERT_EQ(reader->promises.size(), 2);
+    EXPECT_FALSE(owner_future.isReady());
+
+    // Second waiter joins cell 1 (window 1).
+    auto peer_future = slot->PinCells(&peer, {1}).via(&executor_);
+    executor_.drain();
+    EXPECT_FALSE(peer_future.isReady());
+
+    // Owner cancels; window 0 returns cancellation FIRST, then window 1 returns
+    // real IOError. Cell 1 must NOT be retried as PrefetchDeferred.
+    owner_cancel.requestCancellation();
+    reader->promises[0].setValue(
+        arrow::Status::Cancelled("storage cancelled window 0"));
+    executor_.drain();
+    EXPECT_FALSE(owner_future.isReady());
+    EXPECT_FALSE(peer_future.isReady());
+
+    reader->promises[1].setValue(
+        arrow::Status::IOError("v3 real io error on cell 1"));
+    executor_.drain();
+    ASSERT_TRUE(owner_future.isReady());
+    ASSERT_TRUE(peer_future.isReady());
+
+    try {
+        std::move(owner_future).get();
+        FAIL() << "expected StorageError for owner";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), ErrorCode::StorageError);
+    }
+    try {
+        std::move(peer_future).get();
+        FAIL() << "expected StorageError for peer waiter";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), ErrorCode::StorageError);
+    }
+    EXPECT_EQ(reader->requests.size(), 2);
+    EXPECT_FALSE(slot->IsCached(1));
+    ASSERT_TRUE(cache::SemiInlineGet(
+        dlist->ReserveLoadingResourceWithTimeout(limit, 0ms)));
+    dlist->ReleaseLoadingResource(limit);
 }
 
 }  // namespace

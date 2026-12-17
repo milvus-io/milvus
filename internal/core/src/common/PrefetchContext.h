@@ -154,6 +154,7 @@ class ScopedPrefetchOpContext {
         ctx.pinned_state_owner = source.pinned_state_owner;
         ctx.trace_context = source.trace_context;
         ctx.trace_span = source.trace_span;
+        ctx.prefetch_stop_token = source.prefetch_stop_token;
     }
 
     void

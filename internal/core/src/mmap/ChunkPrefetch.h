@@ -44,7 +44,8 @@ PrefetchColdChunks(cachinglayer::CacheSlot<Cell>& slot,
                    OpContext* ctx,
                    const std::vector<int64_t>& chunks) {
     if (chunks.empty() ||
-        (ctx && ctx->cancellation_token.isCancellationRequested())) {
+        (ctx && (ctx->cancellation_token.isCancellationRequested() ||
+                 ctx->prefetch_stop_token.isCancellationRequested()))) {
         return;
     }
     // The slot maps chunk IDs and claims cold cells without joining another

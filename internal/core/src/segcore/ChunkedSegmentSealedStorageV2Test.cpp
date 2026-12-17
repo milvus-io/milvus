@@ -100,8 +100,10 @@
 #include "query/PlanImpl.h"
 #include "segcore/SegmentResourceEstimator.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
+#include "segcore/OutputFields.h"
 #include "segcore/SegcoreConfig.h"
 #include "storage/LoadConfig.h"
+#include "storage/PrefetchThreadPool.h"
 #include "segcore/SegmentSealed.h"
 #include "segcore/search_result_export_c.h"
 #include "segcore/Types.h"
@@ -5269,6 +5271,191 @@ TEST(StorageV2Prefetch, WarmAndDemandChargeOneLogicalScan) {
     column->GetChunk(&owner, 0);
     EXPECT_EQ(owner.storage_usage.scanned_cold_bytes.load(), bytes);
     EXPECT_EQ(owner.storage_usage.scanned_total_bytes.load(), 2 * bytes);
+}
+
+TEST(StorageV2Prefetch, RetrieveOutputClaimsFilterPrefetchedMiss) {
+    class SyncPrefetchPool final : public folly::CPUThreadPoolExecutor {
+     public:
+        SyncPrefetchPool() : folly::CPUThreadPoolExecutor(1) {
+        }
+
+        void
+        add(folly::Func f) override {
+            std::promise<void> done;
+            auto future = done.get_future();
+            folly::CPUThreadPoolExecutor::add(
+                [fn = std::move(f), done = std::move(done)]() mutable {
+                    try {
+                        fn();
+                    } catch (...) {
+                    }
+                    done.set_value();
+                });
+            future.wait();
+        }
+    };
+
+    StorageUsageTrackingGuard tracking;
+    ParquetStatsSkipIndexGuard disable_skip_split(false);
+    StorageV2CellTargetGuard large_cell_target(256 * 1024 * 1024);
+    auto policies =
+        cachinglayer::TieredStorageConfig::GetInstance().warmup_policies();
+    policies.scalarFieldCacheWarmupPolicy = CacheWarmupPolicy_Disable;
+    CacheWarmupPolicyGuard disable_prewarm(policies);
+
+    FieldId value, pk;
+    auto schema = MakeSkipMeasureSchema(value, pk);
+    const auto root = TestLocalPath + "prefetch_retrieve_output_miss_v2";
+    // Put `value` (B) in its own single-cell cold evictable column group, while
+    // `pk` (A) shares the timestamp group that is already warm at load time.
+    const auto rows =
+        WriteSkipMeasureV2Parquet(schema,
+                                  value,
+                                  root,
+                                  64 * 1024 * 1024,
+                                  ::parquet::default_writer_properties(),
+                                  false,
+                                  {{1, 2, 3}, {0}});
+    auto cleanup = folly::makeGuard(
+        [&] { (void)segcore::GetDefaultArrowFileSystem()->DeleteDir(root); });
+
+    // Construct `A OR B`: A (`pk >= 0`) is all-true so B (`value >= 0`) skips
+    // Eval in FilterBitsNode after Driver prefetches B's single cold cell.
+    auto make_plan = [&](const std::vector<FieldId>& output_fields) {
+        proto::plan::GenericValue zero;
+        zero.set_int64_val(0);
+        auto expr_a = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(pk, DataType::INT64),
+            proto::plan::GreaterEqual,
+            zero);
+        auto expr_b = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(value, DataType::INT64),
+            proto::plan::GreaterEqual,
+            zero);
+        auto or_expr = std::make_shared<expr::LogicalBinaryExpr>(
+            expr::LogicalBinaryExpr::OpType::Or, expr_a, expr_b);
+        auto plan = std::make_unique<query::RetrievePlan>(schema);
+        plan->plan_node_ = std::make_unique<query::RetrievePlanNode>();
+        plan->plan_node_->plannodes_ =
+            milvus::test::CreateRetrievePlanByExpr(or_expr);
+        plan->plan_node_->plan_options_.prefetch_group = 1;
+        plan->field_ids_ = output_fields;
+        plan->take_for_output_allowed_ = false;
+        return plan;
+    };
+
+    // Baseline without driver prefetch: B is cold until FillTargetEntry reads it.
+    int64_t expected_b_bytes = 0;
+    {
+        DriverPrefetchGuard no_prefetch(false);
+        auto baseline_seg = LoadSkipMeasureV2Segment(schema, value, rows, root);
+        ASSERT_EQ(baseline_seg->num_chunk_data(value), 1);
+        auto plan = make_plan({pk, value});
+        auto res = baseline_seg->Retrieve(
+            nullptr, plan.get(), MAX_TIMESTAMP, DEFAULT_MAX_OUTPUT_SIZE, false);
+        ASSERT_EQ(res->offset_size(), rows);
+        expected_b_bytes = res->scanned_remote_bytes();
+        ASSERT_GT(expected_b_bytes, 0);
+    }
+
+    auto sync_pool = std::make_shared<SyncPrefetchPool>();
+    auto previous_pool =
+        std::exchange(milvus::detail::PrefetchThreadPool(), sync_pool);
+    auto restore_pool = folly::makeGuard([&] {
+        milvus::detail::PrefetchThreadPool() = previous_pool;
+        sync_pool->join();
+    });
+    DriverPrefetchGuard enable_prefetch(true);
+    const int64_t first_row = 0;
+
+    // Control 1: Output B -> Filter prefetched B and A short-circuited B Eval;
+    // FillTargetEntry reads B for the first time in this request and MUST count
+    // B's cold miss in response scanned_remote_bytes.
+    {
+        auto seg = LoadSkipMeasureV2Segment(schema, value, rows, root);
+        ASSERT_EQ(seg->num_chunk_data(value), 1);
+        auto val_col = seg->GetDataScanResources(value).first;
+        ASSERT_FALSE(val_col->CellsLoaded(&first_row, 1));
+
+        auto plan = make_plan({pk, value});
+        auto res = seg->Retrieve(
+            nullptr, plan.get(), MAX_TIMESTAMP, DEFAULT_MAX_OUTPUT_SIZE, false);
+        ASSERT_EQ(res->offset_size(), rows);
+        ASSERT_TRUE(val_col->CellsLoaded(&first_row, 1));
+        EXPECT_EQ(res->scanned_remote_bytes(), expected_b_bytes);
+        EXPECT_GE(res->scanned_total_bytes(), expected_b_bytes);
+
+        // Control 3a: Another request reusing already-cached B (after Control 1
+        // already claimed it) MUST NOT charge B as a cold miss again.
+        auto reuse_res = seg->Retrieve(
+            nullptr, plan.get(), MAX_TIMESTAMP, DEFAULT_MAX_OUTPUT_SIZE, false);
+        ASSERT_EQ(reuse_res->offset_size(), rows);
+        EXPECT_EQ(reuse_res->scanned_remote_bytes(), 0);
+        EXPECT_GE(reuse_res->scanned_total_bytes(), expected_b_bytes);
+    }
+
+    // Control 2: Do NOT output B -> Filter prefetched B and A short-circuited B
+    // Eval, and output fields omit B; response MUST NOT charge B as a cold miss.
+    {
+        auto seg = LoadSkipMeasureV2Segment(schema, value, rows, root);
+        ASSERT_EQ(seg->num_chunk_data(value), 1);
+        auto val_col = seg->GetDataScanResources(value).first;
+        ASSERT_FALSE(val_col->CellsLoaded(&first_row, 1));
+
+        auto no_b_plan = make_plan({pk});
+        auto res = seg->Retrieve(nullptr,
+                                 no_b_plan.get(),
+                                 MAX_TIMESTAMP,
+                                 DEFAULT_MAX_OUTPUT_SIZE,
+                                 false);
+        ASSERT_EQ(res->offset_size(), rows);
+        // Confirm B really was prefetched by the filter stage.
+        ASSERT_TRUE(val_col->CellsLoaded(&first_row, 1));
+        EXPECT_EQ(res->scanned_remote_bytes(), 0);
+
+        // Control 3b: Another request reusing B that was prefetched (but never
+        // output) by the earlier request MUST NOT claim that earlier request's
+        // cold miss.
+        auto with_b_plan = make_plan({pk, value});
+        auto other_res = seg->Retrieve(nullptr,
+                                       with_b_plan.get(),
+                                       MAX_TIMESTAMP,
+                                       DEFAULT_MAX_OUTPUT_SIZE,
+                                       false);
+        ASSERT_EQ(other_res->offset_size(), rows);
+        EXPECT_EQ(other_res->scanned_remote_bytes(), 0);
+        EXPECT_GE(other_res->scanned_total_bytes(), expected_b_bytes);
+    }
+}
+
+TEST(StorageV2Prefetch, FetchOutputFieldsPropagatesSequenceWithIndependentCounters) {
+    OpContext parent;
+    parent.storage_usage.scanned_cold_bytes.store(777);
+    parent.storage_usage.scanned_total_bytes.store(999);
+
+    const std::vector<FieldId> fields{FieldId(101), FieldId(102)};
+    auto fetched = segcore::FetchOutputFields(
+        fields,
+        /*segment_id=*/42,
+        &parent,
+        [&](FieldId fid, OpContext* field_ctx) {
+            EXPECT_EQ(field_ctx->sequence_id, parent.sequence_id);
+            EXPECT_EQ(field_ctx->storage_usage.scanned_cold_bytes.load(), 0);
+            EXPECT_EQ(field_ctx->storage_usage.scanned_total_bytes.load(), 0);
+            const int64_t cold = fid.get() == 101 ? 10 : 20;
+            const int64_t total = fid.get() == 101 ? 100 : 200;
+            field_ctx->storage_usage.scanned_cold_bytes.fetch_add(cold);
+            field_ctx->storage_usage.scanned_total_bytes.fetch_add(total);
+            return std::make_unique<DataArray>();
+        });
+    ASSERT_EQ(fetched.size(), 2);
+    EXPECT_EQ(fetched[0].scanned_remote_bytes, 10);
+    EXPECT_EQ(fetched[0].scanned_total_bytes, 100);
+    EXPECT_EQ(fetched[1].scanned_remote_bytes, 20);
+    EXPECT_EQ(fetched[1].scanned_total_bytes, 200);
+    // Parent counters remain untouched by per-field stage contexts.
+    EXPECT_EQ(parent.storage_usage.scanned_cold_bytes.load(), 777);
+    EXPECT_EQ(parent.storage_usage.scanned_total_bytes.load(), 999);
 }
 
 TEST(SkipIndexPr51441, PrunedCellsAreNotPrefetchedOrPinned) {

@@ -30,6 +30,7 @@
 
 #include "NamedType/underlying_functionalities.hpp"
 #include "cachinglayer/Utils.h"
+#include "common/Common.h"
 #include "common/EasyAssert.h"
 #include "common/FieldMeta.h"
 #include "common/GroupChunk.h"
@@ -54,6 +55,7 @@
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/storagev2translator/GroupChunkTranslator.h"
 #include "storage/EntryStreamUtils.h"
+#include "storage/LoadAdmissionController.h"
 #include "storage/LoadOverheadController.h"
 #include "storage/LoadConfig.h"
 #include <folly/ScopeGuard.h>
@@ -409,6 +411,123 @@ TEST_P(GroupChunkTranslatorTest, AsyncCancellationDrainsPreparation) {
     }
     EXPECT_EQ(fs->CountsFor(files[0])->handles.load(), 0);
     EXPECT_EQ(fs->CountsFor(files[0])->data_reads.load(), 0);
+    EXPECT_EQ(fs->CountsFor(files[1])->opens.load(), 0);
+}
+
+TEST_P(GroupChunkTranslatorTest,
+       DisabledDriverPrefetchCancelStopsBeforeSecondFileOpen) {
+    using namespace std::chrono_literals;
+    const bool previous_driver_prefetch =
+        ENABLE_DRIVER_PREFETCH.exchange(false);
+    auto restore_prefetch = folly::makeGuard(
+        [&] { ENABLE_DRIVER_PREFETCH.store(previous_driver_prefetch); });
+
+    auto fs = std::make_shared<test::CountedFileSystem>(fs_);
+    std::vector<std::string> files;
+    auto translator = MakeFooterReuseTranslator(fs, files);
+    const auto file1_cid =
+        static_cast<int64_t>(translator->get_global_row_group_idx(1, 0));
+    auto group = std::make_shared<ChunkedColumnGroup>(std::move(translator));
+    const auto pk_fid = schema_->get_primary_field_id().value();
+    auto column = std::make_shared<ProxyChunkColumn>(
+        group, pk_fid, (*schema_)[pk_fid]);
+
+    std::promise<void> first_open_entered;
+    auto first_entered = first_open_entered.get_future();
+    std::promise<void> release_first_open;
+    auto release_first = release_first_open.get_future().share();
+    std::atomic<bool> blocked_first{false};
+    fs->before_open = [&](const std::string& path) {
+        if (path == files[0] && !blocked_first.exchange(true)) {
+            first_open_entered.set_value();
+            release_first.wait();
+        }
+        return arrow::Status::OK();
+    };
+
+    folly::CancellationSource cancel_source;
+    OpContext scan_ctx(cancel_source.getToken());
+    auto options = ColumnInterface::ScanOptions::ForData(
+        0, ColumnInterface::TargetType::Int64);
+    options.prefetch = true;
+    options.prefetch_group = 0;
+
+    auto scan_future = std::async(std::launch::async, [&] {
+        return column->Scan(&scan_ctx, options);
+    });
+    auto unblock = folly::makeGuard([&] {
+        if (blocked_first.load()) {
+            try {
+                release_first_open.set_value();
+            } catch (const std::future_error&) {
+            }
+        }
+        if (scan_future.valid()) {
+            scan_future.wait();
+        }
+    });
+
+    ASSERT_EQ(first_entered.wait_for(5s), std::future_status::ready);
+    cancel_source.requestCancellation();
+    release_first_open.set_value();
+    unblock.dismiss();
+
+    ASSERT_EQ(scan_future.wait_for(5s), std::future_status::ready);
+    try {
+        (void)scan_future.get();
+        FAIL() << "expected FollyCancel from cancelled raw scan";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), ErrorCode::FollyCancel);
+    }
+
+    // Second file must never have been opened after cancellation.
+    EXPECT_EQ(fs->CountsFor(files[1])->opens.load(), 0);
+    EXPECT_EQ(fs->CountsFor(files[0])->handles.load(), 0);
+    EXPECT_EQ(fs->CountsFor(files[1])->handles.load(), 0);
+
+    // Remaining claimed cells from file 1 must be returned to demand so a
+    // subsequent uncancelled demand read loads cleanly.
+    fs->before_open = {};
+    OpContext demand_ctx;
+    auto chunk = column->GetChunk(&demand_ctx, file1_cid);
+    ASSERT_NE(chunk.get(), nullptr);
+    EXPECT_GT(chunk.get()->RowNums(), 0);
+    EXPECT_GT(fs->CountsFor(files[1])->opens.load(), 0);
+}
+
+TEST_P(GroupChunkTranslatorTest, SpeculativeAdmissionRejectionSkipsFileOpen) {
+    auto& budget = milvus::storage::LoadAdmissionController::GetInstance();
+    const auto prev_bytes = budget.CapacityBytes();
+    const auto prev_slots = budget.CapacitySlots();
+    budget.SetCapacityBytes(0);
+    budget.SetCapacitySlots(1);
+    auto restore_budget = folly::makeGuard([&] {
+        budget.SetCapacityBytes(prev_bytes);
+        budget.SetCapacitySlots(prev_slots);
+    });
+    auto occupied = budget.TryAcquireLease(
+        {0, 1}, milvus::storage::LoadSchedulingPriority::High);
+    ASSERT_TRUE(occupied.has_value());
+
+    auto fs = std::make_shared<test::CountedFileSystem>(fs_);
+    std::vector<std::string> files;
+    auto translator = MakeFooterReuseTranslator(fs, files);
+    const std::vector<cachinglayer::cid_t> cids{
+        translator->get_global_row_group_idx(0, 0),
+        translator->get_global_row_group_idx(1, 0)};
+
+    OpContext ctx;
+    ctx.speculative = true;
+    EXPECT_THROW(
+        folly::coro::blockingWait(translator->load_cells(
+            &ctx,
+            cids,
+            [](cachinglayer::cid_t, std::unique_ptr<GroupChunk>) {
+                ADD_FAILURE() << "rejected speculative load must not publish";
+            },
+            /*speculative=*/true)),
+        cachinglayer::PrefetchDeferred);
+    EXPECT_EQ(fs->CountsFor(files[0])->opens.load(), 0);
     EXPECT_EQ(fs->CountsFor(files[1])->opens.load(), 0);
 }
 

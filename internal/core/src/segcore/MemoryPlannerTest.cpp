@@ -36,13 +36,15 @@
 #include <folly/coro/BlockingWait.h>
 #include <folly/coro/Task.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
+#include <folly/executors/ManualExecutor.h>
 #include <folly/system/ThreadName.h>
 #include "folly/ScopeGuard.h"
+#include "cachinglayer/CacheSlot.h"
+#include "cachinglayer/StreamingTranslator.h"
 #include "common/EasyAssert.h"
 #include "gtest/gtest.h"
 #include "milvus-storage/common/metadata.h"
 #include "segcore/memory_planner.h"
-#include "cachinglayer/StreamingTranslator.h"
 #include "storage/EntryStreamUtils.h"
 #include "storage/LoadOverheadController.h"
 #include "storage/ThreadPools.h"
@@ -1078,4 +1080,240 @@ TEST(LoadCellBatchesAsync, DrainsStartedReadersBeforeFailureOrCancellation) {
                   std::future_status::ready);
         EXPECT_TRUE(second_finished.load());
     }
+}
+
+TEST(LoadCellBatchesAsync, RealReadErrorWinsOverEarlierBatchCancellation) {
+    auto& budget = milvus::storage::LoadAdmissionController::GetInstance();
+    const auto previous_bytes = budget.CapacityBytes();
+    const auto previous_slots = budget.CapacitySlots();
+    budget.SetCapacityBytes(0);
+    budget.SetCapacitySlots(0);
+    auto restore_budget = folly::makeGuard([&] {
+        budget.SetCapacityBytes(previous_bytes);
+        budget.SetCapacitySlots(previous_slots);
+    });
+    auto& pool =
+        milvus::ThreadPools::GetExecutor(milvus::ThreadPoolPriority::HIGH);
+    const auto previous_threads = pool.numThreads();
+    pool.setNumThreads(2);
+    auto restore_pool =
+        folly::makeGuard([&] { pool.setNumThreads(previous_threads); });
+
+    for (const bool storage_cancel_status : {false, true}) {
+        SCOPED_TRACE(storage_cancel_status);
+        folly::CPUThreadPoolExecutor executor(1);
+        folly::CancellationSource source;
+        milvus::OpContext ctx(source.getToken());
+
+        std::promise<void> a_entered, b_entered, b_failed;
+        auto a_in = a_entered.get_future().share();
+        auto b_in = b_entered.get_future().share();
+        auto b_done = b_failed.get_future().share();
+
+        std::vector<CellSpec> specs{{0, 0, 0, 1, 1}, {1, 1, 0, 1, 1}};
+        auto op = folly::coro::blockingWait(
+            folly::coro::co_awaitTry(folly::coro::co_withExecutor(
+                folly::getKeepAliveToken(&executor),
+                LoadCellBatchesAsync(
+                    &ctx,
+                    std::move(specs),
+                    [&](size_t key,
+                        int64_t offset,
+                        int64_t count,
+                        int64_t limit)
+                        -> arrow::Result<
+                            std::vector<std::shared_ptr<arrow::Table>>> {
+                        if (key == 0) {
+                            a_entered.set_value();
+                            EXPECT_EQ(b_in.wait_for(std::chrono::seconds(3)),
+                                      std::future_status::ready);
+                            EXPECT_EQ(b_done.wait_for(std::chrono::seconds(3)),
+                                      std::future_status::ready);
+                            source.requestCancellation();
+                            if (storage_cancel_status) {
+                                return arrow::Status::Cancelled(
+                                    "storage cancelled batch 0");
+                            }
+                            return MakeMockReaderFactory()(
+                                key, offset, count, limit);
+                        }
+                        b_entered.set_value();
+                        EXPECT_EQ(a_in.wait_for(std::chrono::seconds(3)),
+                                  std::future_status::ready);
+                        b_failed.set_value();
+                        return arrow::Status::IOError(
+                            "real storage io failure on batch 1");
+                    },
+                    1,
+                    milvus::proto::common::LoadPriority::HIGH,
+                    MakeMockCellFinalizer()))));
+        ASSERT_TRUE(op.hasException());
+        try {
+            op.throwUnlessValue();
+        } catch (const milvus::SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), milvus::ErrorCode::StorageError);
+        }
+    }
+}
+
+TEST(LoadCellBatchesAsync,
+     CacheSlotForegroundTakeoverPropagatesRealErrorWithoutRetry) {
+    using namespace std::chrono_literals;
+    namespace cache = milvus::cachinglayer;
+
+    auto& budget = milvus::storage::LoadAdmissionController::GetInstance();
+    const auto previous_bytes = budget.CapacityBytes();
+    const auto previous_slots = budget.CapacitySlots();
+    budget.SetCapacityBytes(0);
+    budget.SetCapacitySlots(0);
+    auto restore_budget = folly::makeGuard([&] {
+        budget.SetCapacityBytes(previous_bytes);
+        budget.SetCapacitySlots(previous_slots);
+    });
+    auto& pool =
+        milvus::ThreadPools::GetExecutor(milvus::ThreadPoolPriority::HIGH);
+    const auto previous_threads = pool.numThreads();
+    pool.setNumThreads(2);
+    auto restore_pool =
+        folly::makeGuard([&] { pool.setNumThreads(previous_threads); });
+
+    class DualBatchTranslator final
+        : public cache::Translator<milvus::GroupChunk>,
+          public cache::StreamingTranslator<milvus::GroupChunk> {
+     public:
+        explicit DualBatchTranslator(BatchReaderFactory factory)
+            : factory_(std::move(factory)) {
+        }
+
+        size_t
+        num_cells() const override {
+            return 2;
+        }
+        cache::cid_t
+        cell_id_of(cache::uid_t uid) const override {
+            return uid;
+        }
+        const std::string&
+        key() const override {
+            return key_;
+        }
+        cache::Meta*
+        meta() override {
+            return &meta_;
+        }
+        int64_t
+        cells_storage_bytes(
+            const std::vector<cache::cid_t>& ids) const override {
+            return static_cast<int64_t>(ids.size());
+        }
+        cache::LoadingResourceUsage
+        estimated_loading_usage(
+            const std::vector<cache::cid_t>& ids) const override {
+            const auto bytes = cells_storage_bytes(ids);
+            return {{bytes, 0}, {bytes, 0}, {}};
+        }
+        std::vector<std::pair<cache::cid_t, std::unique_ptr<milvus::GroupChunk>>>
+        get_cells(milvus::OpContext*,
+                  const std::vector<cache::cid_t>&) override {
+            ADD_FAILURE() << "expected streaming load_cells";
+            return {};
+        }
+        folly::coro::Task<void>
+        load_cells(milvus::OpContext* ctx,
+                   const std::vector<cache::cid_t>& ids,
+                   Publish publish,
+                   bool speculative) override {
+            std::vector<CellSpec> specs;
+            specs.reserve(ids.size());
+            for (auto cid : ids) {
+                specs.push_back(
+                    {cid, static_cast<size_t>(cid), 0, 1, 1});
+            }
+            co_await LoadCellBatchesAsync(
+                ctx,
+                std::move(specs),
+                factory_,
+                1,
+                milvus::proto::common::LoadPriority::HIGH,
+                MakeMockCellFinalizer(),
+                [&](int64_t cid, std::unique_ptr<milvus::GroupChunk> chunk) {
+                    publish(static_cast<cache::cid_t>(cid), std::move(chunk));
+                },
+                speculative);
+        }
+
+     private:
+        BatchReaderFactory factory_;
+        std::string key_{"v2-takeover-real-error"};
+        cache::Meta meta_{cache::StorageType::MEMORY,
+                          cache::CellIdMappingMode::IDENTICAL,
+                          cache::CellDataType::OTHER,
+                          CacheWarmupPolicy_Disable,
+                          true};
+    };
+
+    const cache::ResourceUsage limit{16, 0};
+    auto dlist = std::make_shared<cache::internal::DList>(
+        true, limit, limit, limit, cache::EvictionConfig{});
+
+    std::atomic<int> b_reads{0};
+    std::promise<void> both_entered_a, both_entered_b;
+    auto a_entered = both_entered_a.get_future().share();
+    auto b_entered = both_entered_b.get_future().share();
+    std::promise<void> waiter_joined, b_failed;
+    auto joined = waiter_joined.get_future().share();
+    auto b_errored = b_failed.get_future().share();
+    folly::CancellationSource owner_cancel;
+
+    auto translator = std::make_unique<DualBatchTranslator>(
+        [&](size_t key, int64_t offset, int64_t count, int64_t limit)
+            -> arrow::Result<std::vector<std::shared_ptr<arrow::Table>>> {
+            if (key == 0) {
+                both_entered_a.set_value();
+                EXPECT_EQ(b_entered.wait_for(3s), std::future_status::ready);
+                EXPECT_EQ(b_errored.wait_for(3s), std::future_status::ready);
+                owner_cancel.requestCancellation();
+                return MakeMockReaderFactory()(key, offset, count, limit);
+            }
+            ++b_reads;
+            both_entered_b.set_value();
+            EXPECT_EQ(a_entered.wait_for(3s), std::future_status::ready);
+            EXPECT_EQ(joined.wait_for(3s), std::future_status::ready);
+            b_failed.set_value();
+            return arrow::Status::IOError("real read failure on cell B");
+        });
+    auto slot = std::make_shared<cache::CacheSlot<milvus::GroupChunk>>(
+        std::move(translator), dlist.get(), true, true, true, 3s, 0ms);
+
+    milvus::OpContext owner(owner_cancel.getToken()), peer;
+    auto owner_future = std::async(std::launch::async, [&] {
+        return cache::SemiInlineGet(slot->PinCells(&owner, {0, 1}));
+    });
+    ASSERT_EQ(a_entered.wait_for(3s), std::future_status::ready);
+    ASSERT_EQ(b_entered.wait_for(3s), std::future_status::ready);
+
+    folly::ManualExecutor peer_exec;
+    auto peer_future = slot->PinCells(&peer, {1}).via(&peer_exec);
+    peer_exec.drain();
+    EXPECT_FALSE(peer_future.isReady());
+    waiter_joined.set_value();
+
+    try {
+        owner_future.get();
+        FAIL() << "expected StorageError for owner";
+    } catch (const milvus::SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), milvus::ErrorCode::StorageError);
+    }
+    peer_exec.waitFor(peer_future);
+    try {
+        std::move(peer_future).get();
+        FAIL() << "expected StorageError for peer waiter";
+    } catch (const milvus::SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), milvus::ErrorCode::StorageError);
+    }
+    EXPECT_EQ(b_reads.load(), 1);
+    EXPECT_FALSE(slot->IsCached(1));
+    ASSERT_TRUE(cache::SemiInlineGet(
+        dlist->ReserveLoadingResourceWithTimeout(limit, 0ms)));
+    dlist->ReleaseLoadingResource(limit);
 }

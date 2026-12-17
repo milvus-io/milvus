@@ -161,6 +161,9 @@ using CellFinalizeFunc = std::function<std::unique_ptr<milvus::GroupChunk>(
 using CellPublishFunc =
     std::function<void(int64_t, std::unique_ptr<milvus::GroupChunk>)>;
 
+// Prepares a file_idx lazily on the load pool after batch admission.
+using FilePrepareFunc = std::function<void(size_t file_idx)>;
+
 /**
  * Sort cells by (file_idx, local_rg_offset) and group contiguous cells into
  * batches using memory_limit as the loading-overhead split target. Await
@@ -182,7 +185,8 @@ LoadCellBatchesAsync(milvus::OpContext* op_ctx,
                      milvus::proto::common::LoadPriority priority,
                      CellFinalizeFunc finalize_cell,
                      CellPublishFunc publish = {},
-                     bool speculative = false);
+                     bool speculative = false,
+                     FilePrepareFunc prepare_file = {});
 
 /**
  * Creates a BatchReaderFactory that reads from Parquet files via
@@ -191,6 +195,9 @@ LoadCellBatchesAsync(milvus::OpContext* op_ctx,
  */
 BatchReaderFactory
 MakeFileReaderFactory(PreparedParquetFiles prepared_files);
+
+BatchReaderFactory
+MakeFileReaderFactory(std::shared_ptr<PreparedParquetFiles> prepared_files);
 
 /**
  * Creates a BatchReaderFactory that reads from a ChunkReader via batch
