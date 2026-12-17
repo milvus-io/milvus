@@ -37,7 +37,7 @@ func emptyRegistry(t *testing.T, syncCallbacks ...func(context.Context, syncer.S
 		func(context.Context, int64) (bool, error) { return true, nil }, nil, nil, nil)
 	patch.UnPatch()
 	require.NoError(t, err)
-	catalog := queryview.NewQueryViewCatalog(nil, "coord")
+	catalog := queryview.NewQueryViewCatalog(nil)
 	for _, patch := range []*mockey.Mocker{
 		mockey.Mock(mockey.GetMethod(catalog, "ListQueryViews")).Return(nil, nil).Build(),
 		mockey.Mock(mockey.GetMethod(catalog, "SaveQueryViews")).Return(nil).Build(),

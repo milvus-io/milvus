@@ -129,19 +129,29 @@ func TestModelType_Keys(t *testing.T) {
 		prefixKey string
 	}{
 		{
-			"record and prefix", SegmentGroupType, []string{"10", "7"}, "datacoord-meta/segment-change-group/10/7",
-			[]string{"10"}, "datacoord-meta/segment-change-group/10/",
+			"record and prefix", SegmentGroupType,
+			[]string{"10", "7"},
+			"datacoord-meta/segment-change-group/10/7",
+			[]string{"10"},
+			"datacoord-meta/segment-change-group/10/",
 		},
 		{
-			"whole type", SegmentGroupType, []string{"10", "7"}, "datacoord-meta/segment-change-group/10/7",
+			"whole type", SegmentGroupType,
+			[]string{"10", "7"},
+			"datacoord-meta/segment-change-group/10/7",
 			nil, "datacoord-meta/segment-change-group/",
 		},
 		{
-			"literal between components", probeAType, []string{"p", "c"}, "probe-test/dir/p/a/c",
-			[]string{"p"}, "probe-test/dir/p/a/",
+			"literal between components", probeAType,
+			[]string{"p", "c"},
+			"probe-test/dir/p/a/c",
+			[]string{"p"},
+			"probe-test/dir/p/a/",
 		},
 		{
-			"literal after a component", probeTrailingType, []string{"p"}, "probe-test/x/p/trailing",
+			"literal after a component", probeTrailingType,
+			[]string{"p"},
+			"probe-test/x/p/trailing",
 			nil, "probe-test/x/",
 		},
 	}

@@ -12,6 +12,8 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
+	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/metastore/kv/generic"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -22,7 +24,7 @@ func newTestCatalog(t *testing.T) (QueryViewCatalog, kv.MetaKv) {
 	t.Helper()
 	client, _ := kvfactory.GetEtcdAndPath()
 	storage := etcdkv.NewEtcdKV(client, "query-view-catalog-"+uuid.New().String())
-	return NewQueryViewCatalog(storage, "test"), storage
+	return NewQueryViewCatalog(generic.NewCatalog(storage, "", generic.WithRetry())), storage
 }
 
 func makeTestView(collectionID, replicaID int64, vchannel string, sv, cv, qv int64, state viewpb.QueryViewState) *viewpb.QueryViewOfShard {
@@ -234,20 +236,22 @@ func TestBuildKey(t *testing.T) {
 		},
 	}
 
-	c := &queryViewCatalog{prefix: "coord/qv/"}
-	key, err := c.buildKey(meta)
+	buildKey := func(meta *viewpb.QueryViewMeta) (string, error) {
+		t := metastore.CoordQueryViewType
+		return t.RecordKey(t.Coordinate(&viewpb.QueryViewOfShard{Meta: meta}))
+	}
+	key, err := buildKey(meta)
 	assert.NoError(t, err)
 	assert.Equal(t, "coord/qv/100/1/0/5/3/2", key)
 
 	meta.Vchannel = "by-dev-rootcoord-dml_2_100v17"
-	c = &queryViewCatalog{prefix: "streamingnode/qv/"}
-	key, err = c.buildKey(meta)
+	key, err = buildKey(meta)
 	assert.NoError(t, err)
-	assert.Equal(t, "streamingnode/qv/100/1/17/5/3/2", key)
+	assert.Equal(t, "coord/qv/100/1/17/5/3/2", key)
 
 	meta.CollectionId = 101
-	_, err = c.buildKey(meta)
-	assert.ErrorContains(t, err, "collection")
+	_, err = buildKey(meta)
+	assert.ErrorIs(t, err, merr.ErrServiceInternal, "a vchannel of another collection")
 }
 
 func TestQueryViewCatalog_CompactKeyKeepsVChannelIndexAndVersions(t *testing.T) {
@@ -258,7 +262,7 @@ func TestQueryViewCatalog_CompactKeyKeepsVChannelIndexAndVersions(t *testing.T) 
 	newView := makeTestView(1, 1, "p2_1v0", 2, 0, 1, viewpb.QueryViewState_QueryViewStatePreparing)
 
 	assert.NoError(t, catalog.SaveQueryViews(ctx, []*viewpb.QueryViewOfShard{oldView}))
-	_, err := storage.Load(ctx, "test/qv/1/1/0/1/0/1")
+	_, err := storage.Load(ctx, "coord/qv/1/1/0/1/0/1")
 	assert.NoError(t, err)
 
 	assert.NoError(t, catalog.SaveQueryViews(ctx, []*viewpb.QueryViewOfShard{newView}))
@@ -266,7 +270,7 @@ func TestQueryViewCatalog_CompactKeyKeepsVChannelIndexAndVersions(t *testing.T) 
 	views, err := catalog.ListQueryViews(ctx)
 	assert.NoError(t, err)
 	assert.Len(t, views, 2)
-	_, err = storage.Load(ctx, "test/qv/1/1/0/2/0/1")
+	_, err = storage.Load(ctx, "coord/qv/1/1/0/2/0/1")
 	assert.NoError(t, err)
 
 	oldView.Meta.State = viewpb.QueryViewState_QueryViewStateDropped
@@ -281,14 +285,14 @@ func TestQueryViewCatalog_CompactKeyKeepsVChannelIndexAndVersions(t *testing.T) 
 func TestQueryViewCatalog_ListRejectsCompactKeyValueMismatch(t *testing.T) {
 	catalog, storage := newTestCatalog(t)
 	view := makeTestView(1, 1, "p1_1v0", 1, 0, 1, viewpb.QueryViewState_QueryViewStateUp)
-	data, err := marshalForPersistence(view)
+	data, err := metastore.CoordQueryViewType.Marshal(view)
 	require.NoError(t, err)
-	require.NoError(t, storage.Save(context.Background(), "test/qv/1/1/1/1/0/1", string(data)))
+	require.NoError(t, storage.Save(context.Background(), "coord/qv/1/1/1/1/0/1", string(data)))
 
 	views, err := catalog.ListQueryViews(context.Background())
 	require.Error(t, err)
 	assert.Nil(t, views)
-	assert.ErrorContains(t, err, "mismatched query view")
+	assert.ErrorIs(t, err, merr.ErrDataIntegrity)
 }
 
 func TestMarshalForPersistence_ClearsReadySegmentIds(t *testing.T) {
@@ -297,7 +301,7 @@ func TestMarshalForPersistence_ClearsReadySegmentIds(t *testing.T) {
 	// Verify source has ready_segment_ids set
 	assert.NotEmpty(t, view.QueryNode[0].Partitions[0].ReadySegmentIds)
 
-	data, err := marshalForPersistence(view)
+	data, err := metastore.CoordQueryViewType.Marshal(view)
 	assert.NoError(t, err)
 
 	// Verify original is not modified
@@ -320,14 +324,13 @@ func TestMarshalForPersistence_ClearsReadySegmentIds(t *testing.T) {
 // listQueryViewsFromLoad is the former ListQueryViews: load every key and
 // value, then decode them in key order.
 func listQueryViewsFromLoad(t *testing.T, storage kv.MetaKv, prefix string) []*viewpb.QueryViewOfShard {
-	keys, values, err := storage.LoadWithPrefix(context.Background(), prefix)
+	_, values, err := storage.LoadWithPrefix(context.Background(), prefix)
 	require.NoError(t, err)
-	c := &queryViewCatalog{prefix: prefix}
 	views := make([]*viewpb.QueryViewOfShard, 0, len(values))
 	for i := range values {
-		view, err := c.decodeQueryView(keys[i], []byte(values[i]))
+		view, err := metastore.CoordQueryViewType.Unmarshal(nil, []byte(values[i]))
 		require.NoError(t, err)
-		views = append(views, view)
+		views = append(views, view.(*viewpb.QueryViewOfShard))
 	}
 	return views
 }
@@ -349,7 +352,7 @@ func TestQueryViewCatalog_ListWalksSameViewsAsLoad(t *testing.T) {
 
 	got, err := catalog.ListQueryViews(ctx)
 	require.NoError(t, err)
-	want := listQueryViewsFromLoad(t, storage, "test/qv/")
+	want := listQueryViewsFromLoad(t, storage, "coord/qv/")
 	require.Len(t, want, len(views))
 	require.Len(t, got, len(want))
 	for i := range want {
@@ -364,15 +367,15 @@ func TestQueryViewCatalog_ListReportsFirstInvalidKey(t *testing.T) {
 		makeTestView(1, 1, "p1_1v0", 1, 0, 1, viewpb.QueryViewState_QueryViewStateUp),
 		makeTestView(3, 1, "p1_3v0", 1, 0, 1, viewpb.QueryViewState_QueryViewStateUp),
 	}))
-	data, err := marshalForPersistence(makeTestView(2, 1, "p1_2v0", 1, 0, 1, viewpb.QueryViewState_QueryViewStateUp))
+	data, err := metastore.CoordQueryViewType.Marshal(makeTestView(2, 1, "p1_2v0", 1, 0, 1, viewpb.QueryViewState_QueryViewStateUp))
 	require.NoError(t, err)
 	// Both are invalid; the first in key order is reported, as before.
-	require.NoError(t, storage.Save(ctx, "test/qv/2/1/1/1/0/1", string(data)))
-	require.NoError(t, storage.Save(ctx, "test/qv/2/9/0/1/0/1", string(data)))
-	require.NoError(t, storage.Save(ctx, "test/qv/4/1/0/1/0/1", "invalid protobuf"))
+	require.NoError(t, storage.Save(ctx, "coord/qv/2/1/1/1/0/1", string(data)))
+	require.NoError(t, storage.Save(ctx, "coord/qv/2/9/0/1/0/1", string(data)))
+	require.NoError(t, storage.Save(ctx, "coord/qv/4/1/0/1/0/1", "invalid protobuf"))
 
 	views, err := catalog.ListQueryViews(ctx)
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
-	require.ErrorContains(t, err, "test/qv/2/1/1/1/0/1")
+	require.ErrorContains(t, err, "coord/qv/2/1/1/1/0/1")
 	require.Nil(t, views)
 }
