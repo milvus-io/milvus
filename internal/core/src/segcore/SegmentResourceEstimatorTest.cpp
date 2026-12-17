@@ -3089,6 +3089,13 @@ TEST_F(SegmentResourceEstimatorTest, ExternalPartialSizesKeepKnownBytes) {
     EXPECT_EQ(bytes(), 100);
     missing->add_binlogs()->set_memory_size(4096);
     EXPECT_EQ(bytes(), 100);
+    auto only_cold_sizes = info;
+    only_cold_sizes.mutable_estimate_column_groups(0)->clear_binlogs();
+    only_cold_sizes.set_estimated_bytes_per_row(409);
+    EXPECT_EQ(EstimateLoadDiffResources(
+                  SegmentLoadInfo(only_cold_sizes, layout), diff, layout)
+                  .profile.added_usage.memory_bytes,
+              80);
     missing->add_child_fields(pk.get());
     missing->add_child_fields(value.get());
     EXPECT_EQ(bytes(), 4196);

@@ -805,6 +805,7 @@ LegacyMetadataResolver::ResolveSamples(const LoadExternalManifestOp& external) {
     const auto first_sample = plan.projections.size();
     bool has_size = false;
     bool whole_segment = false;
+    bool excluded_samples = false;
     std::vector<std::pair<ResolvedProjection*, uint64_t>> missing;
     for (const auto& source : supplied) {
         const auto& ids = source.child_fields();
@@ -815,6 +816,7 @@ LegacyMetadataResolver::ResolveSamples(const LoadExternalManifestOp& external) {
                                   ? anonymous || reads(source.fieldid())
                                   : std::any_of(ids.begin(), ids.end(), reads);
         if (!required) {
+            excluded_samples = true;
             continue;
         }
         auto& sample = plan.projections.emplace_back();
@@ -859,7 +861,9 @@ LegacyMetadataResolver::ResolveSamples(const LoadExternalManifestOp& external) {
     // width first, then the selected schema widths as for missing groups.
     auto& sample = plan.projections.emplace_back();
     add_external_projection(&sample.group);
-    const auto width = Nonnegative(target.GetEstimatedBytesPerRow());
+    // The segment-wide hint includes skipped columns.
+    const auto width =
+        excluded_samples ? 0 : Nonnegative(target.GetEstimatedBytesPerRow());
     if (width) {
         sample.rows = projection_rows;
         sample.bytes = SignedSize(SaturatingMultiply(projection_rows, width));
