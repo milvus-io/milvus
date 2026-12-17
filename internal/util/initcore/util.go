@@ -216,6 +216,10 @@ func InitStorageRuntime() error {
 		forceFlat := cfg.AzureForceFlatNamespace.GetAsBool()
 		status = C.InitAzureForceFlatNamespace(C.bool(forceFlat))
 		initStorageRuntimeErr = HandleCStatus(&status, "configure Azure flat namespace failed")
+		if initStorageRuntimeErr != nil {
+			return
+		}
+		initStorageRuntimeErr = initParquetReaderBackend(paramtable.Get())
 		if initStorageRuntimeErr == nil {
 			mlog.Info(context.TODO(), "storage runtime configured",
 				mlog.Int("cpuThreads", cpuThreads), mlog.Int("ioThreads", ioThreads))

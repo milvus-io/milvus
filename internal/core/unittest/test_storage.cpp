@@ -59,6 +59,7 @@
 #include "storage/RecordBatchSize.h"
 #include "storage/Types.h"
 #include "storage/Util.h"
+#include "milvus-storage/format/parquet/parquet_format.h"
 #include "milvus-storage/thread_pool.h"
 #include "storage/loon_ffi/external_spec_c.h"
 #include "storage/loon_ffi/property_singleton.h"
@@ -1193,6 +1194,108 @@ TEST_F(StorageTest, ArrowReaderConfigAppliesToFreshLoonProperties) {
         properties, PROPERTY_READER_PARQUET_PREBUFFER_RANGE_SIZE_LIMIT);
     ASSERT_TRUE(range_size_limit.ok()) << range_size_limit.status().ToString();
     EXPECT_EQ(range_size_limit.ValueOrDie(), 0);
+}
+
+TEST_F(StorageTest, InitParquetReaderBackend) {
+    auto& singleton = LoonFFIPropertiesSingleton::GetInstance();
+    const auto previous = singleton.GetParquetReaderBackends();
+    auto restore = folly::makeGuard(
+        [&] { singleton.SetParquetReaderBackends(previous); });
+
+    using milvus_storage::parquet::Backend;
+    using milvus_storage::parquet::GetReaderBackend;
+    const auto expected = [](std::string_view backend) {
+        return backend == "rust" ? Backend::Rust : Backend::Cpp;
+    };
+
+    // Valid (internal, external) combinations propagate to shared, fresh, and
+    // externally injected properties.
+    for (const auto& [reader, external_reader] :
+         std::initializer_list<std::pair<const char*, const char*>>{
+             {"cpp", "cpp"}, {"cpp", "rust"}, {"rust", "rust"}}) {
+        auto status = InitParquetReaderBackend(reader, external_reader);
+        ASSERT_EQ(status.error_code, Success) << status.error_msg;
+        EXPECT_STREQ(GetParquetReaderBackend(false), reader);
+        EXPECT_STREQ(GetParquetReaderBackend(true), external_reader);
+
+        auto shared = singleton.GetProperties();
+        ASSERT_NE(shared, nullptr);
+        auto external_props =
+            std::make_shared<milvus_storage::api::Properties>(*shared);
+        ::InjectExternalSpecProperties(
+            *external_props, 42, "s3://s3.amazonaws.com/bucket/data/", "");
+        EXPECT_EQ(GetReaderBackend(shared).ValueOrDie(), expected(reader));
+        EXPECT_EQ(GetReaderBackend(external_props).ValueOrDie(),
+                  expected(external_reader));
+
+        auto fresh =
+            MakeInternalPropertiesFromStorageConfig(get_azure_storage_config());
+        EXPECT_EQ(GetReaderBackend(fresh).ValueOrDie(), expected(reader));
+        ::InjectExternalSpecProperties(*fresh,
+                                       42,
+                                       "s3://s3.amazonaws.com/bucket/data/",
+                                       R"({"format":"parquet"})");
+        EXPECT_EQ(GetReaderBackend(fresh).ValueOrDie(),
+                  expected(external_reader));
+    }
+
+    // Already-bound snapshots retain their backend after policy changes.
+    {
+        auto status = InitParquetReaderBackend("cpp", "rust");
+        ASSERT_EQ(status.error_code, Success) << status.error_msg;
+        auto internal_snap = singleton.GetProperties();
+        ASSERT_NE(internal_snap, nullptr);
+        auto external_snap =
+            std::make_shared<milvus_storage::api::Properties>(*internal_snap);
+        ::InjectExternalSpecProperties(
+            *external_snap, 42, "s3://s3.amazonaws.com/bucket/data/", "");
+
+        status = InitParquetReaderBackend("rust", "cpp");
+        ASSERT_EQ(status.error_code, Success) << status.error_msg;
+        EXPECT_EQ(GetReaderBackend(internal_snap).ValueOrDie(), Backend::Cpp);
+        EXPECT_EQ(GetReaderBackend(external_snap).ValueOrDie(), Backend::Rust);
+    }
+
+    // Invalid configurations are rejected without mutating the current policy.
+    {
+        auto status = InitParquetReaderBackend("cpp", "rust");
+        ASSERT_EQ(status.error_code, Success) << status.error_msg;
+        for (const auto& [bad_reader, bad_external] :
+             std::initializer_list<std::pair<const char*, const char*>>{
+                 {nullptr, "cpp"},
+                 {"cpp", nullptr},
+                 {"auto", "rust"},
+                 {"rust", "auto"},
+                 {"", "cpp"},
+                 {"invalid", "rust"}}) {
+            status = InitParquetReaderBackend(bad_reader, bad_external);
+            EXPECT_EQ(status.error_code, ConfigInvalid);
+            FreeErrorStatus(status);
+            EXPECT_STREQ(GetParquetReaderBackend(false), "cpp");
+            EXPECT_STREQ(GetParquetReaderBackend(true), "rust");
+        }
+    }
+
+    // MakeInternalProperties preserves explicit overrides and fills missing
+    // reader backend from the singleton.
+    {
+        auto status = InitParquetReaderBackend("rust", "cpp");
+        ASSERT_EQ(status.error_code, Success) << status.error_msg;
+
+        auto explicit_props =
+            std::make_shared<milvus_storage::api::Properties>();
+        (*explicit_props)[PROPERTY_FS_STORAGE_TYPE] = std::string("local");
+        (*explicit_props)[PROPERTY_READER_PARQUET_BACKEND] = std::string("cpp");
+        auto preserved = MakeInternalProperties(explicit_props);
+        EXPECT_EQ(GetReaderBackend(preserved).ValueOrDie(), Backend::Cpp);
+
+        auto default_props =
+            std::make_shared<milvus_storage::api::Properties>();
+        (*default_props)[PROPERTY_FS_STORAGE_TYPE] = std::string("local");
+        auto filled = MakeInternalProperties(default_props);
+        EXPECT_TRUE(filled->contains(PROPERTY_READER_PARQUET_BACKEND));
+        EXPECT_EQ(GetReaderBackend(filled).ValueOrDie(), Backend::Rust);
+    }
 }
 
 TEST_F(StorageTest, InitLoonReaderThreadPool) {

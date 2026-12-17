@@ -643,6 +643,21 @@ func InitArrowReaderConfig(params *paramtable.ComponentParam) error {
 	return HandleCStatus(&status, "InitArrowReaderConfig failed")
 }
 
+// initParquetReaderBackend publishes the startup-only V3 Parquet reader policy
+// to native storage after resolving auto for internal and external collections.
+func initParquetReaderBackend(params *paramtable.ComponentParam) error {
+	internal, external, err := params.CommonCfg.ParquetReaderBackends()
+	if err != nil {
+		return err
+	}
+	cReader := C.CString(internal)
+	defer C.free(unsafe.Pointer(cReader))
+	cExternalReader := C.CString(external)
+	defer C.free(unsafe.Pointer(cExternalReader))
+	status := C.InitParquetReaderBackend(cReader, cExternalReader)
+	return HandleCStatus(&status, "InitParquetReaderBackend failed")
+}
+
 // InitExternalVectorNullPolicy publishes the process-wide normalization policy
 // used by both QueryNode external reads and DataNode index builds. The setting
 // is intentionally startup-only so one task cannot observe different semantics

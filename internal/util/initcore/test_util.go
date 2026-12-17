@@ -35,6 +35,10 @@ func nativeS3CRTQueueSizes() uint32 {
 	return uint32(C.GetS3CrtQueueSizes())
 }
 
+func parquetReaderBackends() (internal, external string) {
+	return C.GoString(C.GetParquetReaderBackend(false)), C.GoString(C.GetParquetReaderBackend(true))
+}
+
 // CleanArrowFileSystem cleans the filesystem cache
 func CleanArrowFileSystem() {
 	C.CleanArrowFileSystem()

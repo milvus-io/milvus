@@ -1945,7 +1945,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         milvus::OpContext* op_ctx,
         const std::shared_ptr<milvus::proto::indexcgo::LoadJsonKeyIndexInfo>&
             info_proto,
-        const std::string& shard);
+        const std::string& shard,
+        bool is_external_collection);
 
     void
     LoadBatchJsonKeyIndexes(
