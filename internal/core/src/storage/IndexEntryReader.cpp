@@ -29,6 +29,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -37,6 +38,7 @@
 #include "common/FastMem.h"
 #include "nlohmann/json.hpp"
 #include "storage/EntryStreamUtils.h"
+#include "storage/LoadSequence.h"
 #include "storage/Crc32cUtil.h"
 #include "storage/PluginLoader.h"
 
@@ -170,6 +172,11 @@ ReadOrderedEntryStream(
     }
 
     auto& pool = ThreadPools::GetThreadPool(priority);
+    // Keep the same reader group across refills without grouping unscoped reads.
+    std::optional<ScopedLoadSequence> sequence;
+    if (CurrentLoadSchedulingKey().sequence) {
+        sequence.emplace(nullptr, &pool);
+    }
     auto& budget = TransientMemoryBudget::GetLoadTransientBudget();
     size_t max_active_tasks =
         std::min(num_slices, std::max<size_t>(1, pool.GetMaxThreadNum()));
