@@ -235,7 +235,7 @@ func (s *baseSegment) compactLoadInfoForRuntime() {
 	}
 	loadInfo := s.LoadInfo()
 	schema := s.collection.Schema()
-	usage, err := estimateLogicalResourceUsageOfSegment(schema, loadInfo, logicalResourceEstimateFactor())
+	usage, err := estimateLogicalResourceUsageOfSegment(schema, loadInfo, loadresource.DefaultSegmentFinalEstimateOptions())
 	if err != nil {
 		s.resourceUsageCache.Store(nil)
 		mlog.Warn(context.TODO(), "unreachable: failed to get resource usage estimate of segment", mlog.Err(err), mlog.FieldCollectionID(s.Collection()), mlog.FieldSegmentID(s.ID()))
@@ -319,7 +319,7 @@ func (s *baseSegment) ResourceUsageEstimate() ResourceUsage {
 		return *cache
 	}
 
-	usage, err := estimateLogicalResourceUsageOfSegment(s.collection.Schema(), s.LoadInfo(), logicalResourceEstimateFactor())
+	usage, err := estimateLogicalResourceUsageOfSegment(s.collection.Schema(), s.LoadInfo(), loadresource.DefaultSegmentFinalEstimateOptions())
 	if err != nil {
 		// Should never failure, if failed, segment should never be loaded.
 		mlog.Warn(context.TODO(), "unreachable: failed to get resource usage estimate of segment", mlog.Err(err), mlog.FieldCollectionID(s.Collection()), mlog.FieldSegmentID(s.ID()))

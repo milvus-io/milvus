@@ -39,6 +39,7 @@ import (
 )
 
 func TestResourceEstimateRequestUsesIndexArtifact(t *testing.T) {
+	paramtable.Init()
 	present, absent := true, false
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
 		{FieldID: 100, Name: "field_100", DataType: schemapb.DataType_Int64},
@@ -62,6 +63,16 @@ func TestResourceEstimateRequestUsesIndexArtifact(t *testing.T) {
 	require.Empty(t, indexes[0].GetIndexFiles())
 	require.Empty(t, indexes[1].GetIndexFiles())
 	require.Equal(t, []string{"legacy"}, info.IndexInfos[2].GetIndexFilePaths())
+
+	info.IndexInfos[0].IndexParams = append(indexType, &commonpb.KeyValuePair{Key: common.EvictableKey, Value: "true"})
+	for _, enabled := range []bool{false, true} {
+		e, err := NewSegmentFinalEstimator(schema, SegmentFinalEstimateOptions{TieredEvictionEnabled: enabled})
+		require.NoError(t, err)
+		data, err := marshalResourceEstimateRequest(t.Context(), e, []*schemapb.CollectionSchema{schema}, []*querypb.SegmentLoadInfo{info}, false, false, false)
+		require.NoError(t, err)
+		require.NoError(t, proto.Unmarshal(data, &request))
+		require.Equal(t, enabled, request.GetSegments()[0].GetIndexes()[0].GetSupportEviction())
+	}
 }
 
 func TestEstimateTantivyValidityBitmapBytesWordAligned(t *testing.T) {
@@ -165,6 +176,30 @@ func TestBM25RawGroupEstimates(t *testing.T) {
 			final := estimate()
 			require.Equal(t, indexFinal+tc.wantDisk, final)
 		})
+	}
+}
+
+func TestEstimateStatsReuseFieldPolicy(t *testing.T) {
+	paramtable.Init()
+	cfg := &paramtable.Get().QueryNodeCfg.TieredEvictableScalarField
+	old := cfg.SwapTempValue("false")
+	defer cfg.SwapTempValue(old)
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 104, Name: "no_stats", DataType: schemapb.DataType_Int64},
+		{FieldID: 102, Name: "text", DataType: schemapb.DataType_VarChar},
+		{FieldID: 103, Name: "override", DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{{Key: common.EvictableKey, Value: "true"}}},
+	}}
+	estimator, err := NewSegmentFinalEstimator(schema, SegmentFinalEstimateOptions{TieredEvictionEnabled: true})
+	require.NoError(t, err)
+	require.Empty(t, schema.GetProperties())
+	cfg.SwapTempValue("true")
+	info := &querypb.SegmentLoadInfo{TextStatsLogs: map[int64]*datapb.TextIndexStats{
+		102: {MemorySize: 100}, 103: {MemorySize: 200},
+	}}
+	for range 2 {
+		usage, err := estimator.Estimate(t.Context(), info, nil)
+		require.NoError(t, err)
+		require.EqualValues(t, 100, usage.MemoryBytes)
 	}
 }
 

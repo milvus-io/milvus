@@ -126,6 +126,9 @@ func marshalResourceEstimateRequest(ctx context.Context, estimator *SegmentFinal
 				return nil, err
 			}
 		}
+		if segment.HasManifest {
+			segment.Schema = e.schema
+		}
 		segment.NonEvictableFieldIds = e.nonEvictable
 		segment.Indexes = make([]*cgopb.LoadIndexInfo, 0, len(loadInfo.GetIndexInfos()))
 		for _, index := range loadInfo.GetIndexInfos() {
@@ -141,7 +144,9 @@ func marshalResourceEstimateRequest(ctx context.Context, estimator *SegmentFinal
 			if err != nil {
 				return nil, merr.Wrapf(err, "prepare index resource estimate, collection %d, segment %d, indexBuildID %d", loadInfo.GetCollectionID(), loadInfo.GetSegmentID(), index.GetBuildID())
 			}
-			info.SupportEviction = IndexEvictionEnabled(field, index, schema.GetProperties()...)
+			if e.options.TieredEvictionEnabled {
+				info.SupportEviction = IndexEvictionEnabled(field, index, schema.GetProperties()...)
+			}
 			segment.Indexes = append(segment.Indexes, info)
 		}
 		request.Segments = append(request.Segments, segment)

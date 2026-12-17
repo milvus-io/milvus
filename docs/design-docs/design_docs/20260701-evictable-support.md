@@ -157,14 +157,14 @@ DataCoord validates index properties:
 
 ### Load Propagation
 
-QueryCoord keeps collection properties and index user parameters as metadata on
-the worker-bound request; it does not materialize collection defaults into each
-field or index. The target QueryNode conditionally creates a private shallow
-clone of that request and materializes only the representation required by the
-loaders: inherited field warmup values are added to missing field type params,
-and effective index warmup/evictable overrides are added to index params. The
-large binlog, manifest, and index-file-path payloads remain shared. Field-data
-evictable settings remain schema metadata for segcore to resolve.
+QueryCoord sends collection properties and index user parameters as metadata.
+When preparing a segment, QueryView uses `proto.Clone` to make a private deep
+copy of `SegmentLoadInfo`, including binlog and index file metadata. It applies
+effective index warmup and eviction overrides to that copy.
+
+Separately, `MaterializeFieldCachePolicy` clones the collection schema only
+when fields need to inherit warmup or eviction settings from a parent or the
+collection. Explicit field settings take precedence.
 
 QueryNode-local defaults are deliberately not written onto the request. Segcore
 resolves them at its local planning boundary, so different workers can use

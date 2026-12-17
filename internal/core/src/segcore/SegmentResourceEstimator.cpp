@@ -834,6 +834,12 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
     const auto fields = FieldsById(input.schema());
     const auto collection_mmap =
         GetBoolFromRepeatedKVs(input.schema().properties(), "mmap.enabled");
+    const bool manifest =
+        !profile && input.storage_version() == 3 && input.has_manifest();
+    const auto scalar_warmup =
+        manifest ? GetStringFromRepeatedKVs(input.schema().properties(),
+                                            WARMUP_SCALAR_FIELD_KEY)
+                 : std::nullopt;
     std::unordered_set<int64_t> skip_fields;
     std::unordered_set<int64_t> bm25_outputs;
     if (!options.prefer_field_data) {
@@ -970,6 +976,8 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
                vector_array_min_width,
                vector_array_nullable,
                has_string_or_json] = inspection;
+        std::optional<std::string> eager_warmup;
+        bool may_split = false;
         auto inspect = [&](int64_t field_id) {
             const auto it = fields.find(field_id);
             if (it == fields.end()) {
@@ -993,7 +1001,24 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
                                                          : options.mmap_scalar);
             any_field_mmap |= use_mmap;
             any_heap |= !use_mmap;
-            any_pinned |= !pinned.empty() && pinned.contains(field_id);
+            const bool field_pinned =
+                !pinned.empty() && pinned.contains(field_id);
+            if (manifest && !may_split && group.child_fields_size() > 1) {
+                // Equally warmed eager scalars with one eviction policy share
+                // a projection. Lazy fields load individually. Vector warmup
+                // can depend on index availability at the worker.
+                auto warmup =
+                    GetStringFromRepeatedKVs(field.type_params(), WARMUP_KEY);
+                if (!warmup) {
+                    warmup = scalar_warmup;
+                }
+                may_split = IsVector(field) || !warmup ||
+                            (*warmup != "sync" && *warmup != "async") ||
+                            (eager_warmup && (warmup != eager_warmup ||
+                                              field_pinned != any_pinned));
+                eager_warmup = std::move(warmup);
+            }
+            any_pinned |= field_pinned;
             has_mmap_setting = has_mmap_setting || field_mmap.first;
             mmap_enabled = mmap_enabled || field_mmap.second;
             has_vector = has_vector || IsVector(field);
@@ -1094,15 +1119,11 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
         // projections. Reserve both when both modes actually read data.
         const bool planned =
             external && (options.external_heap || options.external_mmap);
-        // Only manifest readers can split a physical group into projections.
-        // Prepared actions already have their own resolved mmap policy.
-        const bool projections =
-            !profile && input.storage_version() == 3 && input.has_manifest();
         const bool disk = planned ? options.external_mmap
-                                  : (mmap || (projections && any_field_mmap));
+                                  : (mmap || (may_split && any_field_mmap));
         const bool heap = planned ? options.external_heap
                                   : (!mmap || unknown_group_fields ||
-                                     (projections && any_heap));
+                                     (may_split && any_heap));
         if (disk) {
             usage.mmap_field_count = SaturatingAdd(usage.mmap_field_count, 1u);
         }

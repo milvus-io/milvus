@@ -220,7 +220,7 @@ func (c *Core) broadcastAlterCollectionSchemaAdd(ctx context.Context, broadcaste
 // apply is a pure idempotent write (a replayed callback rebuilds the identical
 // index), and every input-dependent rejection happens before anything commits.
 func (c *Core) prepareBoundFieldIndex(ctx context.Context, coll *model.Collection, plan *schemautil.AlterSchemaAddPlan) (*indexpb.FieldIndex, error) {
-	indexParamsMap, autoResolved, err := indexparamcheck.PrepareFunctionOutputIndexParams(
+	indexParamsMap, autoUserParams, err := indexparamcheck.PrepareFunctionOutputIndexParams(
 		plan.Function.GetType(), plan.Field, coll.Properties, plan.IndexExtraParams)
 	if err != nil {
 		return nil, err
@@ -305,8 +305,8 @@ func (c *Core) prepareBoundFieldIndex(ctx context.Context, coll *model.Collectio
 	// (wrapUserIndexParams), while the cloud branch (autoIndex.enable=true) keeps
 	// the caller's raw extra params.
 	userIndexParams := plan.IndexExtraParams
-	if autoResolved && !Params.AutoIndexConfig.Enable.GetAsBool() {
-		userIndexParams = append(indexparamcheck.WrapUserIndexParams(indexParamsMap[common.MetricTypeKey]), indexparamcheck.RuntimeIndexParams(indexParamsMap)...)
+	if autoUserParams != nil && !Params.AutoIndexConfig.Enable.GetAsBool() {
+		userIndexParams = autoUserParams
 	}
 	index := &model.Index{
 		CollectionID:    coll.CollectionID,

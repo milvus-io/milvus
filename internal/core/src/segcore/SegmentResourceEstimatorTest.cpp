@@ -2245,6 +2245,28 @@ TEST_F(SegmentResourceEstimatorTest, MixedColumnGroupUsesAnyExplicitMmap) {
     usage = EstimateSegmentResources(request)[0];
     EXPECT_EQ(usage.final_memory_bytes, 1024);
     EXPECT_EQ(usage.final_disk_bytes, 1024);
+    // Eager scalars with the same policy share one mmap projection.
+    auto* first = segment->mutable_schema()->mutable_fields(0);
+    first->set_data_type(proto::schema::Int64);
+    auto* warmup = segment->mutable_schema()->add_properties();
+    warmup->set_key("warmup.scalarField");
+    warmup->set_value("sync");
+    usage = EstimateSegmentResources(request)[0];
+    EXPECT_EQ(usage.final_memory_bytes, 0);
+    EXPECT_EQ(usage.final_disk_bytes, 1024);
+
+    segment->add_non_evictable_field_ids(101);
+    usage = EstimateSegmentResources(request)[0];
+    EXPECT_EQ(usage.final_memory_bytes, 1024);
+    EXPECT_EQ(usage.final_disk_bytes, 1024);
+    segment->clear_non_evictable_field_ids();
+    auto* override_warmup = first->add_type_params();
+    override_warmup->set_key("warmup");
+    override_warmup->set_value("async");
+    usage = EstimateSegmentResources(request)[0];
+    EXPECT_EQ(usage.final_memory_bytes, 1024);
+    EXPECT_EQ(usage.final_disk_bytes, 1024);
+    first->set_data_type(proto::schema::FloatVector);
     segment->set_has_manifest(false);
 
     segment->mutable_schema()->mutable_fields(0)->clear_type_params();

@@ -18,6 +18,7 @@ package autoscale
 
 import (
 	"context"
+	"slices"
 
 	"github.com/samber/lo"
 	"google.golang.org/protobuf/proto"
@@ -139,9 +140,8 @@ func filterLoadResourceStatisticsByLoadFields(stats *datapb.Statistics, loadFiel
 		if len(fieldIDs) == 0 {
 			return shouldKeepFieldForLoadConfig(group.GetGroupId(), loadFields)
 		}
-		return lo.SomeBy(fieldIDs, func(fieldID int64) bool {
-			return shouldKeepFieldForLoadConfig(fieldID, loadFields)
-		})
+		group.FieldIds = selectedGroupFields(fieldIDs, loadFields)
+		return len(group.FieldIds) > 0
 	})
 }
 
@@ -151,12 +151,16 @@ func filterFieldBinlogsByLoadFields(fieldBinlogs []*datapb.FieldBinlog, loadFiel
 		if len(childFields) == 0 {
 			return shouldKeepFieldForLoadConfig(fieldBinlog.GetFieldID(), loadFields)
 		}
-		for _, fieldID := range childFields {
-			if shouldKeepFieldForLoadConfig(fieldID, loadFields) {
-				return true
-			}
-		}
-		return false
+		fieldBinlog.ChildFields = selectedGroupFields(childFields, loadFields)
+		return len(fieldBinlog.ChildFields) > 0
+	})
+}
+
+// The estimate owns a deep copy. Restrict policy resolution to loaded
+// children, but keep the physical group's full byte count.
+func selectedGroupFields(ids []int64, loadFields typeutil.Set[int64]) []int64 {
+	return slices.DeleteFunc(ids, func(id int64) bool {
+		return !shouldKeepFieldForLoadConfig(id, loadFields)
 	})
 }
 

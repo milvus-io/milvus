@@ -322,27 +322,6 @@ func TestIsIndexEvictableEnable(t *testing.T) {
 	})
 }
 
-func TestIsScalarStatsEvictableEnable(t *testing.T) {
-	paramtable.Init()
-
-	t.Run("follows field TypeParams", func(t *testing.T) {
-		enable := loadresource.ScalarStatsEvictionEnabled(&schemapb.FieldSchema{
-			DataType: schemapb.DataType_VarChar,
-			TypeParams: []*commonpb.KeyValuePair{
-				{Key: common.EvictableKey, Value: "false"},
-			},
-		})
-		assert.False(t, enable)
-	})
-
-	t.Run("fallback to scalar field config", func(t *testing.T) {
-		paramtable.Get().QueryNodeCfg.TieredEvictableScalarField.SwapTempValue("false")
-		defer paramtable.Get().QueryNodeCfg.TieredEvictableScalarField.SwapTempValue("true")
-		enable := loadresource.ScalarStatsEvictionEnabled(&schemapb.FieldSchema{DataType: schemapb.DataType_VarChar})
-		assert.False(t, enable)
-	})
-}
-
 func TestGetScalarDataWarmupPolicy(t *testing.T) {
 	paramtable.Init()
 

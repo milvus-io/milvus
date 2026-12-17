@@ -318,12 +318,12 @@ class SegcoreConfig {
 
     void
     set_reject_remote_vector_output(bool value) {
-        reject_remote_vector_output_ = value;
+        reject_remote_vector_output_.store(value, std::memory_order_relaxed);
     }
 
     bool
     get_reject_remote_vector_output() const {
-        return reject_remote_vector_output_;
+        return reject_remote_vector_output_.load(std::memory_order_relaxed);
     }
 
     void
@@ -451,7 +451,7 @@ class SegcoreConfig {
     inline static bool prefer_field_data_when_index_has_raw_data_ = false;
     inline static std::atomic<bool> lazy_index_slot_enabled_ = false;
     inline static std::atomic<bool> lazy_column_group_enabled_ = false;
-    inline static bool reject_remote_vector_output_ = false;
+    inline static std::atomic<bool> reject_remote_vector_output_ = false;
     inline static std::atomic<bool> evictable_scalar_field_{true};
     inline static std::atomic<bool> evictable_vector_field_{true};
     inline static std::atomic<bool> evictable_scalar_index_{true};
