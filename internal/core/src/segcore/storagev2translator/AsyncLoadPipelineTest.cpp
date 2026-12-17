@@ -3517,7 +3517,7 @@ TEST_F(AsyncLoadPipelineTest,
         EXPECT_FALSE(future.isReady());
 
         reader->promises[1].setValue(
-            arrow::Status::IOError("window 1 real io failure"));
+            arrow::Status::IOError("v3-window1-unique-io-failure"));
         executor_.drain();
         ASSERT_TRUE(future.isReady());
 
@@ -3526,6 +3526,10 @@ TEST_F(AsyncLoadPipelineTest,
             FAIL() << "expected real storage error over cancellation";
         } catch (const SegcoreError& error) {
             EXPECT_EQ(error.get_error_code(), ErrorCode::StorageError);
+            EXPECT_NE(
+                std::string(error.what()).find("v3-window1-unique-io-failure"),
+                std::string::npos)
+                << error.what();
         }
     }
 }
@@ -3541,8 +3545,11 @@ TEST_F(AsyncLoadPipelineTest,
      public:
         V3DualWindowTranslator(
             std::shared_ptr<DeferredWindowReader> reader,
-            RecordingManualExecutor* executor)
-            : reader_(std::move(reader)), executor_(executor) {
+            RecordingManualExecutor* executor,
+            folly::Promise<folly::Unit>* hint_gate)
+            : reader_(std::move(reader)),
+              executor_(executor),
+              hint_gate_(hint_gate) {
         }
 
         size_t
@@ -3583,6 +3590,10 @@ TEST_F(AsyncLoadPipelineTest,
                    const std::vector<cache::cid_t>& ids,
                    Publish publish,
                    bool speculative) override {
+            if (speculative) {
+                co_await hint_gate_->getSemiFuture();
+                throw cache::PrefetchDeferred{};
+            }
             std::vector<CellSpec> cells;
             cells.reserve(ids.size());
             for (auto cid : ids) {
@@ -3612,6 +3623,7 @@ TEST_F(AsyncLoadPipelineTest,
      private:
         std::shared_ptr<DeferredWindowReader> reader_;
         RecordingManualExecutor* executor_;
+        folly::Promise<folly::Unit>* hint_gate_;
         std::string key_{"v3-takeover-real-error"};
         cache::Meta meta_{cache::StorageType::MEMORY,
                           cache::CellIdMappingMode::IDENTICAL,
@@ -3624,25 +3636,43 @@ TEST_F(AsyncLoadPipelineTest,
     auto dlist = std::make_shared<cache::internal::DList>(
         true, limit, limit, limit, cache::EvictionConfig{});
     auto reader = std::make_shared<DeferredWindowReader>();
+    folly::Promise<folly::Unit> hint_gate;
     auto translator =
-        std::make_unique<V3DualWindowTranslator>(reader, &executor_);
+        std::make_unique<V3DualWindowTranslator>(reader, &executor_, &hint_gate);
     auto slot = std::make_shared<cache::CacheSlot<milvus::GroupChunk>>(
         std::move(translator), dlist.get(), true, true, true, 3s, 0ms);
+
+    // Exercise the full hint -> PrefetchDeferred -> foreground takeover path.
+    OpContext hint_ctx;
+    auto hint_future =
+        slot->PinCells(&hint_ctx, {0, 1}, nullptr, /*speculative=*/true)
+            .via(&executor_);
+    executor_.drain();
+    EXPECT_FALSE(hint_future.isReady());
 
     folly::CancellationSource owner_cancel;
     OpContext owner(owner_cancel.getToken()), peer;
     auto owner_future = slot->PinCells(&owner, {0, 1}).via(&executor_);
     executor_.drain();
+    EXPECT_FALSE(owner_future.isReady());
+    EXPECT_TRUE(reader->promises.empty());
+
+    // Defer the speculative hint so owner takes over {0, 1} as foreground demand.
+    hint_gate.setValue(folly::unit);
+    executor_.drain();
+    ASSERT_TRUE(hint_future.isReady());
+    EXPECT_THROW(std::move(hint_future).get(), cache::PrefetchDeferred);
     ASSERT_EQ(reader->promises.size(), 2);
     EXPECT_FALSE(owner_future.isReady());
 
-    // Second waiter joins cell 1 (window 1).
+    // Second waiter joins cell 1 (window 1) during foreground takeover.
     auto peer_future = slot->PinCells(&peer, {1}).via(&executor_);
     executor_.drain();
     EXPECT_FALSE(peer_future.isReady());
 
     // Owner cancels; window 0 returns cancellation FIRST, then window 1 returns
     // real IOError. Cell 1 must NOT be retried as PrefetchDeferred.
+    const std::string unique_b_error = "v3-cell-b-unique-io-error-56190";
     owner_cancel.requestCancellation();
     reader->promises[0].setValue(
         arrow::Status::Cancelled("storage cancelled window 0"));
@@ -3650,8 +3680,7 @@ TEST_F(AsyncLoadPipelineTest,
     EXPECT_FALSE(owner_future.isReady());
     EXPECT_FALSE(peer_future.isReady());
 
-    reader->promises[1].setValue(
-        arrow::Status::IOError("v3 real io error on cell 1"));
+    reader->promises[1].setValue(arrow::Status::IOError(unique_b_error));
     executor_.drain();
     ASSERT_TRUE(owner_future.isReady());
     ASSERT_TRUE(peer_future.isReady());
@@ -3661,12 +3690,18 @@ TEST_F(AsyncLoadPipelineTest,
         FAIL() << "expected StorageError for owner";
     } catch (const SegcoreError& error) {
         EXPECT_EQ(error.get_error_code(), ErrorCode::StorageError);
+        EXPECT_NE(std::string(error.what()).find(unique_b_error),
+                  std::string::npos)
+            << error.what();
     }
     try {
         std::move(peer_future).get();
         FAIL() << "expected StorageError for peer waiter";
     } catch (const SegcoreError& error) {
         EXPECT_EQ(error.get_error_code(), ErrorCode::StorageError);
+        EXPECT_NE(std::string(error.what()).find(unique_b_error),
+                  std::string::npos)
+            << error.what();
     }
     EXPECT_EQ(reader->requests.size(), 2);
     EXPECT_FALSE(slot->IsCached(1));

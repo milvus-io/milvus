@@ -24,6 +24,7 @@
 #include "common/type_c.h"
 #include "mmap/Types.h"
 #include "segcore/CacheMetricAttribution.h"
+#include "storage/ChunkManager.h"
 
 namespace milvus::segcore::storagev1translator {
 
@@ -78,7 +79,8 @@ class ChunkTranslator
                     bool mmap_populate,
                     milvus::proto::common::LoadPriority load_priority,
                     const std::string& warmup_policy,
-                    MmapChunkWritebackMode writeback_mode);
+                    MmapChunkWritebackMode writeback_mode,
+                    storage::ChunkManagerPtr rcm = nullptr);
 
     size_t
     num_cells() const override;
@@ -137,6 +139,7 @@ class ChunkTranslator
     MmapChunkWritebackMode writeback_mode_;
     milvus::proto::common::LoadPriority load_priority_{
         milvus::proto::common::LoadPriority::HIGH};
+    storage::ChunkManagerPtr rcm_;
 };
 
 }  // namespace milvus::segcore::storagev1translator

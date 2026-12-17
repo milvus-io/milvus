@@ -542,6 +542,9 @@ LoadCellBatchesAsync(OpContext* op_ctx,
                     prepared_keys.resize(batch.file_idx + 1, false);
                 }
                 if (!prepared_keys[batch.file_idx]) {
+                    if (speculative && stop_token.isCancellationRequested()) {
+                        throw cachinglayer::PrefetchDeferred{};
+                    }
                     OpContext prepare_ctx(token);
                     CheckCancellation(
                         &prepare_ctx, -1, "LoadCellBatchesAsync::prepare");
@@ -549,7 +552,23 @@ LoadCellBatchesAsync(OpContext* op_ctx,
                     co_await folly::coro::co_withCancellation(
                         folly::CancellationToken{},
                         folly::via(&pool,
-                                   [&prepare_file, key = batch.file_idx] {
+                                   [&prepare_file,
+                                    key = batch.file_idx,
+                                    speculative,
+                                    stop_token,
+                                    token] {
+                                       if (speculative &&
+                                           stop_token
+                                               .isCancellationRequested()) {
+                                           throw cachinglayer::
+                                               PrefetchDeferred{};
+                                       }
+                                       if (token.isCancellationRequested()) {
+                                           ThrowInfo(
+                                               ErrorCode::FollyCancel,
+                                               "LoadCellBatchesAsync::prepare "
+                                               "cancelled");
+                                       }
                                        prepare_file(key);
                                    })
                             .semi());
@@ -557,6 +576,9 @@ LoadCellBatchesAsync(OpContext* op_ctx,
                     CheckCancellation(
                         &prepare_ctx, -1, "LoadCellBatchesAsync::prepare");
                 }
+            }
+            if (speculative && stop_token.isCancellationRequested()) {
+                throw cachinglayer::PrefetchDeferred{};
             }
             const auto reader_memory_limit = BatchReaderMemoryLimit(
                 batch.batch_loaded_memory_bytes, memory_limit);

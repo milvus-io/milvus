@@ -480,19 +480,132 @@ TEST_P(GroupChunkTranslatorTest,
         EXPECT_EQ(error.get_error_code(), ErrorCode::FollyCancel);
     }
 
-    // Second file must never have been opened after cancellation.
+    // First file was prepared only once (never reopened by MakeReader and zero
+    // data reads submitted after cancel), and second file was never opened.
+    EXPECT_EQ(fs->CountsFor(files[0])->opens.load(), 1);
+    EXPECT_EQ(fs->CountsFor(files[0])->data_reads.load(), 0);
     EXPECT_EQ(fs->CountsFor(files[1])->opens.load(), 0);
+    EXPECT_EQ(fs->CountsFor(files[1])->data_reads.load(), 0);
     EXPECT_EQ(fs->CountsFor(files[0])->handles.load(), 0);
     EXPECT_EQ(fs->CountsFor(files[1])->handles.load(), 0);
 
-    // Remaining claimed cells from file 1 must be returned to demand so a
-    // subsequent uncancelled demand read loads cleanly.
+    // Remaining claimed cells from both files must be returned to demand so
+    // subsequent uncancelled demand reads load cleanly.
     fs->before_open = {};
     OpContext demand_ctx;
-    auto chunk = column->GetChunk(&demand_ctx, file1_cid);
-    ASSERT_NE(chunk.get(), nullptr);
-    EXPECT_GT(chunk.get()->RowNums(), 0);
+    auto chunk0 = column->GetChunk(&demand_ctx, 0);
+    ASSERT_NE(chunk0.get(), nullptr);
+    EXPECT_GT(chunk0.get()->RowNums(), 0);
+    EXPECT_GT(fs->CountsFor(files[0])->data_reads.load(), 0);
+    auto chunk1 = column->GetChunk(&demand_ctx, file1_cid);
+    ASSERT_NE(chunk1.get(), nullptr);
+    EXPECT_GT(chunk1.get()->RowNums(), 0);
     EXPECT_GT(fs->CountsFor(files[1])->opens.load(), 0);
+    EXPECT_GT(fs->CountsFor(files[1])->data_reads.load(), 0);
+}
+
+TEST_P(GroupChunkTranslatorTest,
+       DisabledDriverPrefetchCancelPreservesStartedDataRead) {
+    using namespace std::chrono_literals;
+    const bool previous_driver_prefetch =
+        ENABLE_DRIVER_PREFETCH.exchange(false);
+    auto restore_prefetch = folly::makeGuard(
+        [&] { ENABLE_DRIVER_PREFETCH.store(previous_driver_prefetch); });
+
+    // Limit admission to one slot so batch 0's ReadCellBatch starts while
+    // batch 1 (file 1) cannot race ahead and open file 1 before cancellation.
+    auto& budget = milvus::storage::LoadAdmissionController::GetInstance();
+    const auto prev_bytes = budget.CapacityBytes();
+    const auto prev_slots = budget.CapacitySlots();
+    budget.SetCapacityBytes(0);
+    budget.SetCapacitySlots(1);
+    auto restore_budget = folly::makeGuard([&] {
+        budget.SetCapacityBytes(prev_bytes);
+        budget.SetCapacitySlots(prev_slots);
+    });
+
+    auto fs = std::make_shared<test::CountedFileSystem>(fs_);
+    std::vector<std::string> files;
+    auto translator = MakeFooterReuseTranslator(fs, files);
+    const auto file0_cid =
+        static_cast<int64_t>(translator->get_global_row_group_idx(0, 0));
+    auto group = std::make_shared<ChunkedColumnGroup>(std::move(translator));
+    const auto pk_fid = schema_->get_primary_field_id().value();
+    auto column = std::make_shared<ProxyChunkColumn>(
+        group, pk_fid, (*schema_)[pk_fid]);
+
+    // First open of file 0 is PreparedParquetFile::Open; the second open comes
+    // from MakeReader inside an already-submitted ReadCellBatch data read.
+    std::atomic<int> file0_open_calls{0};
+    std::promise<void> data_read_started_p;
+    auto data_read_started = data_read_started_p.get_future();
+    std::promise<void> release_data_read_p;
+    auto release_data_read = release_data_read_p.get_future().share();
+    fs->before_open = [&](const std::string& path) {
+        if (path == files[0]) {
+            const int call = ++file0_open_calls;
+            if (call == 2) {
+                data_read_started_p.set_value();
+                release_data_read.wait();
+            }
+        }
+        return arrow::Status::OK();
+    };
+
+    folly::CancellationSource cancel_source;
+    OpContext scan_ctx(cancel_source.getToken());
+    auto options = ColumnInterface::ScanOptions::ForData(
+        0, ColumnInterface::TargetType::Int64);
+    options.prefetch = true;
+    options.prefetch_group = 0;
+
+    auto scan_future = std::async(std::launch::async, [&] {
+        return column->Scan(&scan_ctx, options);
+    });
+    auto unblock = folly::makeGuard([&] {
+        try {
+            release_data_read_p.set_value();
+        } catch (const std::future_error&) {
+        }
+        if (scan_future.valid()) {
+            scan_future.wait();
+        }
+    });
+
+    ASSERT_EQ(data_read_started.wait_for(5s), std::future_status::ready);
+
+    // Join cell 0 from a peer demand reader while batch 0's data read is
+    // already in flight, then cancel the prefetching scan.
+    OpContext peer_ctx;
+    auto peer_future = std::async(std::launch::async, [&] {
+        return column->GetChunk(&peer_ctx, file0_cid);
+    });
+    cancel_source.requestCancellation();
+    release_data_read_p.set_value();
+    unblock.dismiss();
+
+    // The already-started shared data read must complete and publish cell 0 for
+    // the peer without cancelling or reopening file 0, while the cancelled scan
+    // returns FollyCancel and file 1 is never opened.
+    ASSERT_EQ(peer_future.wait_for(5s), std::future_status::ready);
+    auto peer_chunk = peer_future.get();
+    ASSERT_NE(peer_chunk.get(), nullptr);
+    EXPECT_GT(peer_chunk.get()->RowNums(), 0);
+
+    ASSERT_EQ(scan_future.wait_for(5s), std::future_status::ready);
+    try {
+        (void)scan_future.get();
+        FAIL() << "expected FollyCancel from cancelled raw scan";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), ErrorCode::FollyCancel);
+    }
+
+    EXPECT_EQ(fs->CountsFor(files[0])->opens.load(), 2);
+    EXPECT_GT(fs->CountsFor(files[0])->data_reads.load(), 0);
+    EXPECT_EQ(fs->CountsFor(files[1])->opens.load(), 0);
+    EXPECT_EQ(fs->CountsFor(files[1])->data_reads.load(), 0);
+    EXPECT_EQ(fs->CountsFor(files[0])->handles.load(), 0);
+    EXPECT_EQ(fs->CountsFor(files[1])->handles.load(), 0);
 }
 
 TEST_P(GroupChunkTranslatorTest, SpeculativeAdmissionRejectionSkipsFileOpen) {

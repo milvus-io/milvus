@@ -1142,7 +1142,7 @@ TEST(LoadCellBatchesAsync, RealReadErrorWinsOverEarlierBatchCancellation) {
                                   std::future_status::ready);
                         b_failed.set_value();
                         return arrow::Status::IOError(
-                            "real storage io failure on batch 1");
+                            "v2-batch1-unique-io-failure");
                     },
                     1,
                     milvus::proto::common::LoadPriority::HIGH,
@@ -1152,6 +1152,10 @@ TEST(LoadCellBatchesAsync, RealReadErrorWinsOverEarlierBatchCancellation) {
             op.throwUnlessValue();
         } catch (const milvus::SegcoreError& error) {
             EXPECT_EQ(error.get_error_code(), milvus::ErrorCode::StorageError);
+            EXPECT_NE(
+                std::string(error.what()).find("v2-batch1-unique-io-failure"),
+                std::string::npos)
+                << error.what();
         }
     }
 }
@@ -1181,8 +1185,10 @@ TEST(LoadCellBatchesAsync,
         : public cache::Translator<milvus::GroupChunk>,
           public cache::StreamingTranslator<milvus::GroupChunk> {
      public:
-        explicit DualBatchTranslator(BatchReaderFactory factory)
-            : factory_(std::move(factory)) {
+        DualBatchTranslator(BatchReaderFactory factory,
+                            std::function<void()> on_speculative)
+            : factory_(std::move(factory)),
+              on_speculative_(std::move(on_speculative)) {
         }
 
         size_t
@@ -1223,6 +1229,10 @@ TEST(LoadCellBatchesAsync,
                    const std::vector<cache::cid_t>& ids,
                    Publish publish,
                    bool speculative) override {
+            if (speculative) {
+                on_speculative_();
+                throw cache::PrefetchDeferred{};
+            }
             std::vector<CellSpec> specs;
             specs.reserve(ids.size());
             for (auto cid : ids) {
@@ -1244,6 +1254,7 @@ TEST(LoadCellBatchesAsync,
 
      private:
         BatchReaderFactory factory_;
+        std::function<void()> on_speculative_;
         std::string key_{"v2-takeover-real-error"};
         cache::Meta meta_{cache::StorageType::MEMORY,
                           cache::CellIdMappingMode::IDENTICAL,
@@ -1256,7 +1267,11 @@ TEST(LoadCellBatchesAsync,
     auto dlist = std::make_shared<cache::internal::DList>(
         true, limit, limit, limit, cache::EvictionConfig{});
 
+    const std::string unique_b_error = "v2-cell-b-unique-io-error-56190";
     std::atomic<int> b_reads{0};
+    std::promise<void> hint_entered_p, release_hint_p;
+    auto hint_entered = hint_entered_p.get_future();
+    auto release_hint = release_hint_p.get_future().share();
     std::promise<void> both_entered_a, both_entered_b;
     auto a_entered = both_entered_a.get_future().share();
     auto b_entered = both_entered_b.get_future().share();
@@ -1273,27 +1288,45 @@ TEST(LoadCellBatchesAsync,
                 EXPECT_EQ(b_entered.wait_for(3s), std::future_status::ready);
                 EXPECT_EQ(b_errored.wait_for(3s), std::future_status::ready);
                 owner_cancel.requestCancellation();
-                return MakeMockReaderFactory()(key, offset, count, limit);
+                return arrow::Status::Cancelled("v2-batch-a-cancelled");
             }
             ++b_reads;
             both_entered_b.set_value();
             EXPECT_EQ(a_entered.wait_for(3s), std::future_status::ready);
             EXPECT_EQ(joined.wait_for(3s), std::future_status::ready);
             b_failed.set_value();
-            return arrow::Status::IOError("real read failure on cell B");
+            return arrow::Status::IOError(unique_b_error);
+        },
+        [&] {
+            hint_entered_p.set_value();
+            EXPECT_EQ(release_hint.wait_for(3s), std::future_status::ready);
         });
     auto slot = std::make_shared<cache::CacheSlot<milvus::GroupChunk>>(
         std::move(translator), dlist.get(), true, true, true, 3s, 0ms);
+
+    // Exercise the full hint -> PrefetchDeferred -> foreground takeover path.
+    milvus::OpContext hint_ctx;
+    auto hint_future = std::async(std::launch::async, [&] {
+        slot->PrefetchCells(&hint_ctx, {0, 1});
+    });
+    ASSERT_EQ(hint_entered.wait_for(3s), std::future_status::ready);
 
     milvus::OpContext owner(owner_cancel.getToken()), peer;
     auto owner_future = std::async(std::launch::async, [&] {
         return cache::SemiInlineGet(slot->PinCells(&owner, {0, 1}));
     });
-    ASSERT_EQ(a_entered.wait_for(3s), std::future_status::ready);
-    ASSERT_EQ(b_entered.wait_for(3s), std::future_status::ready);
-
     folly::ManualExecutor peer_exec;
     auto peer_future = slot->PinCells(&peer, {1}).via(&peer_exec);
+    peer_exec.drain();
+    EXPECT_FALSE(peer_future.isReady());
+
+    // Defer the hint so owner takes over {0, 1} as foreground demand, then
+    // drain peer_exec so peer retries and joins owner's takeover on cell B.
+    release_hint_p.set_value();
+    EXPECT_THROW(hint_future.get(), cache::PrefetchDeferred);
+
+    ASSERT_EQ(a_entered.wait_for(3s), std::future_status::ready);
+    ASSERT_EQ(b_entered.wait_for(3s), std::future_status::ready);
     peer_exec.drain();
     EXPECT_FALSE(peer_future.isReady());
     waiter_joined.set_value();
@@ -1303,6 +1336,9 @@ TEST(LoadCellBatchesAsync,
         FAIL() << "expected StorageError for owner";
     } catch (const milvus::SegcoreError& error) {
         EXPECT_EQ(error.get_error_code(), milvus::ErrorCode::StorageError);
+        EXPECT_NE(std::string(error.what()).find(unique_b_error),
+                  std::string::npos)
+            << error.what();
     }
     peer_exec.waitFor(peer_future);
     try {
@@ -1310,6 +1346,9 @@ TEST(LoadCellBatchesAsync,
         FAIL() << "expected StorageError for peer waiter";
     } catch (const milvus::SegcoreError& error) {
         EXPECT_EQ(error.get_error_code(), milvus::ErrorCode::StorageError);
+        EXPECT_NE(std::string(error.what()).find(unique_b_error),
+                  std::string::npos)
+            << error.what();
     }
     EXPECT_EQ(b_reads.load(), 1);
     EXPECT_FALSE(slot->IsCached(1));
