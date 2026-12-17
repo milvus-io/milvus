@@ -432,6 +432,82 @@ type testTaskFunc func(context.Context) error
 
 func (f testTaskFunc) Execute(ctx context.Context) error { return f(ctx) }
 
+// TestMarkReadyRefreshesDirtyBeforeUnblockingHandover verifies that MarkReady
+// refreshes dirty-heap membership before closing idx.ready, so a concurrent
+// handover clearing dirtyFlag before RotateGeneration can never race with
+// refreshDirty to evict the index from the LastAcked heap and advance LastAcked
+// past uncommitted writes.
+func TestMarkReadyRefreshesDirtyBeforeUnblockingHandover(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, asyncScheduler{})
+	env.setParams(func(p *Params) { p.ActiveBytes = 1 })
+	ch := env.mgr.New(PChannelConfig{PChannel: types.PChannelInfo{Name: "p", Term: testTerm}, Seed: 50})
+	t.Cleanup(ch.Close)
+	env.client.assign(testTerm)
+
+	idx, _, err := ch.CreateCollection(ctx, "v1", 1, schemapb.DataType_Int64)
+	require.NoError(t, err)
+	require.False(t, idx.Ready())
+	idx.setCommitted(ManifestView{Version: 1, CheckpointTimeTick: 50})
+
+	// Apply a replayed write above the committed checkpoint (50 -> 60).
+	require.NoError(t, ch.Apply(ctx, "v1", Write{Puts: []Put{{PK: dedup.Int64PK(1), SegmentID: 7}}, TimeTick: 60}))
+	ch.ObserveTimeTick(60, WALTailSnapshot{})
+	require.Equal(t, uint64(50), ch.LastAcked())
+
+	commitEntered := make(chan struct{}, 1)
+	commitBlock := make(chan struct{})
+	env.client.set(func(c *fakeCommitter) {
+		c.commitEntered = commitEntered
+		c.commitBlock = commitBlock
+	})
+	ch.Start()
+
+	// Continuously sample LastAcked while MarkReady unblocks the concurrent
+	// handover driver, asserting LastAcked never ratchets past 50 before
+	// CommitFlush finishes.
+	stopSample := make(chan struct{})
+	maxObservedAcked := make(chan uint64, 1)
+	go func() {
+		var hi uint64
+		for {
+			select {
+			case <-stopSample:
+				maxObservedAcked <- hi
+				return
+			default:
+				if v := ch.LastAcked(); v > hi {
+					hi = v
+				}
+			}
+		}
+	}()
+
+	// Also verify directly that by the moment idx.ready closes, the index is
+	// already present in the dirty heap at key 50.
+	readySeen := make(chan uint64, 1)
+	go func() {
+		<-idx.ready
+		readySeen <- ch.LastAcked()
+	}()
+
+	idx.MarkReady(ctx)
+	assert.Equal(t, uint64(50), <-readySeen, "LastAcked must already be pinned at 50 when idx.ready closes")
+
+	select {
+	case <-commitEntered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("handover did not start after MarkReady")
+	}
+	close(stopSample)
+	assert.Equal(t, uint64(50), <-maxObservedAcked, "LastAcked must never advance past 50 while handover is uncommitted")
+
+	close(commitBlock)
+	require.Eventually(t, func() bool {
+		return ch.LastAcked() == 60
+	}, 10*time.Second, 10*time.Millisecond, "LastAcked advances to 60 once CommitFlush succeeds")
+}
+
 // TestInstallTaskCorruptionMarksWipeAtClose checks that a corruption error
 // during install marks the vchannel so Close removes its local directory for
 // a cold start on the next open.

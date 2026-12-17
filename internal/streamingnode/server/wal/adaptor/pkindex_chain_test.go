@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/bytedance/mockey"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -52,6 +53,7 @@ import (
 	internaltypes "github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/idalloc"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
@@ -911,4 +913,144 @@ func TestPKIndexChainRecoveryWithManifestCheckpointAndWALDelta(t *testing.T) {
 	assert.Equal(t, message.MessageTypeUpsert, persisted[3].MessageType(), "term 2 pk=10 promoted via installed SST manifest")
 	assert.Equal(t, message.MessageTypeUpsert, persisted[4].MessageType(), "term 2 pk=20 promoted via post-checkpoint WAL delta replay")
 	assert.Equal(t, message.MessageTypeInsert, persisted[5].MessageType(), "term 2 unseen pk=99 stays Insert V2")
+}
+
+// TestPKIndexChainFencedHandoverKeepsWALWritable verifies that when a
+// cooperative WAL transfer bumps the assigned writer term before sealing the
+// old writer, a fenced PKIndex handover stops manifest publication and keeps
+// the LastAcked checkpoint constraint without marking the WAL unavailable.
+func TestPKIndexChainFencedHandoverKeepsWALWritable(t *testing.T) {
+	const (
+		pchannel = "pk-chain-fenced-p0"
+		vchannel = "pk-chain-fenced-p0_1v0"
+		colID    = int64(1)
+		partID   = int64(10)
+	)
+	walimplstest.Reset()
+	paramtable.Init()
+	params := paramtable.Get()
+	params.Save(params.StreamingCfg.WALWriteAheadBufferKeepalive.Key, "500ms")
+	params.Save(params.StreamingCfg.WALWriteAheadBufferCapacity.Key, "10k")
+
+	shared := engine.NewSharedResources(engine.SharedConfig{CacheBytes: 8 << 20})
+	t.Cleanup(shared.Release)
+	var nextID atomic.Int64
+	nextID.Store(3000)
+	store := snpkindex.NewFakeStore()
+	committer := snpkindex.NewFakeCommitter()
+	committer.SetAssignedTerm(1)
+	sched := nodescheduler.New(2)
+	t.Cleanup(sched.Close)
+	pkParams := snpkindex.Params{
+		ReuploadAfter: time.Hour,
+		ActiveBytes:   math.MaxUint64,
+		TailBytes:     math.MaxUint64,
+		SoftWatermark: math.MaxUint64,
+		BackoffBase:   time.Millisecond,
+		MaxBackoff:    10 * time.Millisecond,
+		StallTimeout:  time.Hour,
+	}
+	mgr := snpkindex.NewManager(snpkindex.ManagerConfig{
+		Root:            t.TempDir(),
+		Shared:          shared,
+		AllocID:         func(context.Context) (int64, error) { return nextID.Add(1), nil },
+		Store:           store,
+		StorageRootPath: "root",
+		Committer:       committer,
+		Sched:           sched,
+		Params:          func() snpkindex.Params { return pkParams },
+	})
+	t.Cleanup(mgr.Close)
+
+	rc := idalloc.NewMockRootCoordClient(t)
+	rc.EXPECT().GetPChannelInfo(mock.Anything, mock.Anything).Return(&rootcoordpb.GetPChannelInfoResponse{}, nil).Maybe()
+	rc.EXPECT().AllocSegment(mock.Anything, mock.Anything).Return(&datapb.AllocSegmentResponse{Status: merr.Success()}, nil).Maybe()
+	rc.EXPECT().SaveBinlogPaths(mock.Anything, mock.Anything).Return(merr.Success(), nil).Maybe()
+
+	catalog := mock_metastore.NewMockStreamingNodeCataLog(t)
+	queryViewsPatch := mockey.Mock((*mock_metastore.MockStreamingNodeCataLog).ListQueryViews).Return(nil, nil).Build()
+	t.Cleanup(func() { queryViewsPatch.UnPatch() })
+	catalog.EXPECT().GetConsumeCheckpoint(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+	catalog.EXPECT().ListSegmentAssignment(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+	catalog.EXPECT().ListVChannel(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+	catalog.EXPECT().GetSalvageCheckpoint(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+	catalog.EXPECT().SaveRecoverySnapshot(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
+
+	fMixCoordClient := syncutil.NewFuture[internaltypes.MixCoordClient]()
+	fMixCoordClient.Set(rc)
+	resource.InitForTest(
+		t,
+		resource.OptMixCoordClient(fMixCoordClient),
+		resource.OptStreamingNodeCatalog(catalog),
+		resource.OptChunkManager(storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))),
+		resource.OptPKIndexManager(mgr),
+	)
+
+	prevWAL := message.GetDefaultWALName()
+	message.RegisterDefaultWALName(message.WALNameTest)
+	t.Cleanup(func() { message.RegisterDefaultWALName(prevWAL) })
+
+	opener, err := registry.MustGetBuilder(
+		message.WALNameTest,
+		idempotency.NewInterceptorBuilder(),
+		redo.NewInterceptorBuilder(),
+		lock.NewInterceptorBuilder(),
+		replicate.NewInterceptorBuilder(),
+		timetick.NewInterceptorBuilder(),
+		shard.NewInterceptorBuilder(),
+		partialupdate.NewInterceptorBuilder(),
+	).Build()
+	require.NoError(t, err)
+	defer opener.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	w, err := opener.Open(ctx, &wal.OpenOption{
+		Channel:        types.PChannelInfo{Name: pchannel, Term: 1},
+		DisableFlusher: true,
+	})
+	require.NoError(t, err)
+	defer w.Close()
+
+	createMsg := message.NewCreateCollectionMessageBuilderV1().
+		WithVChannel(vchannel).
+		WithHeader(&messagespb.CreateCollectionMessageHeader{CollectionId: colID, PartitionIds: []int64{partID}}).
+		WithBody(&msgpb.CreateCollectionRequest{CollectionName: "pk_chain_fenced_col", CollectionSchema: pkChainSchema()}).
+		MustBuildMutable()
+	_, err = w.Append(ctx, createMsg)
+	require.NoError(t, err)
+
+	ins10Res, err := w.Append(ctx, pkChainInsertV2(vchannel, colID, partID, []int64{10}, []int64{100}))
+	require.NoError(t, err)
+
+	// Simulate streamingcoord persisting the next writer term (2) while the
+	// source writer (term 1) is still serving writes awaiting Seal.
+	committer.SetAssignedTerm(2)
+
+	nodeID := paramtable.GetStringNodeID()
+	fencedCounter := metrics.StreamingNodePKIndexHandoverFailuresTotal.WithLabelValues(nodeID, "commit", "fenced")
+	beforeFenced := testutil.ToFloat64(fencedCounter)
+
+	mgr.GetForTest(pchannel).RequestFlush(vchannel, ins10Res.TimeTick)
+	_, err = w.Append(ctx, pkChainInsertV2(vchannel, colID, partID, []int64{11}, []int64{110}))
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		return testutil.ToFloat64(fencedCounter) >= beforeFenced+1
+	}, 10*time.Second, 20*time.Millisecond, "handover must observe ErrFenced after term advances")
+
+	// Source writer must remain writable until Seal and keep LastAcked pinned
+	// (no manifest committed).
+	assert.Equal(t, uint64(0), mgr.GetForTest(pchannel).LastAcked())
+	_, err = w.Append(ctx, pkChainInsertV2(vchannel, colID, partID, []int64{10}, []int64{200}))
+	require.NoError(t, err, "fenced PKIndex handover must not mark the WAL unavailable")
+	_, err = w.Append(ctx, pkChainInsertV2(vchannel, colID, partID, []int64{99}, []int64{999}))
+	require.NoError(t, err, "source WAL must stay writable until Seal")
+
+	persisted := readWALMessages(t, ctx, w, vchannel, 4)
+	require.Len(t, persisted, 4)
+	assert.Equal(t, message.MessageTypeInsert, persisted[0].MessageType(), "first pk=10")
+	assert.Equal(t, message.MessageTypeInsert, persisted[1].MessageType(), "pk=11")
+	assert.Equal(t, message.MessageTypeUpsert, persisted[2].MessageType(), "duplicate pk=10 still promoted after fenced handover")
+	assert.Equal(t, message.MessageTypeInsert, persisted[3].MessageType(), "new pk=99 stays Insert V2")
 }

@@ -181,12 +181,15 @@ func (idx *Index) MarkReady(ctx context.Context) {
 	first := false
 	idx.readyOnce.Do(func() {
 		first = true
+		// Refresh dirty-heap membership before closing ready so no handover can
+		// start (and clear dirtyFlag ahead of RotateGeneration) concurrently
+		// with refreshDirty.
+		idx.ch.refreshDirty(idx)
 		close(idx.ready)
 	})
 	if !first {
 		return
 	}
-	idx.ch.refreshDirty(idx)
 	if idx.ch.wantsHandover() {
 		idx.ch.signal()
 	}

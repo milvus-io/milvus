@@ -154,11 +154,7 @@ func (t *installTask) Execute(ctx context.Context) error {
 		return nil
 	}
 	t.attempts++
-	fields := []mlog.Field{mlog.FieldVChannel(t.idx.VChannel()), mlog.Int("attempts", t.attempts), mlog.Err(err)}
-	if t.attempts == 1 {
-		t.logger.Warn(ctx, "primary key index install failed, retrying", fields...)
-	} else {
-		t.logger.Debug(ctx, "primary key index install failed, retrying", fields...)
-	}
+	t.logger.Warn(ctx, "primary key index install failed, retrying",
+		mlog.FieldVChannel(t.idx.VChannel()), mlog.Int("attempts", t.attempts), mlog.Err(err))
 	return nodescheduler.ErrDelay
 }
