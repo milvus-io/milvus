@@ -469,6 +469,8 @@ service ViewQueryService {
     // QueryOnViewStream executes the same query over a bidirectional stream.
     rpc QueryOnViewStream(stream QueryOnViewStreamRequest) returns (stream QueryOnViewStreamResponse) {}
     rpc StatisticsOnView(StatisticsOnViewRequest) returns (StatisticsOnViewResponse) {}
+    // Read projected fields from the physical rows returned by SearchOnView.
+    rpc ReadHitsOnView(ReadHitsOnViewRequest) returns (ReadHitsOnViewResponse) {}
 }
 
 // Runtime physical row statistics: no expression, TTL or historical snapshot.
@@ -575,6 +577,31 @@ message SearchOptimizationInfo {
 message SearchExecutionOptions {
     bool filter_only = 1;
     bool enable_expr_cache = 2;
+    // Opt in to worker-local row locations for a subsequent field read.
+    // A worker confirms support by returning hit_locations with its hits.
+    bool return_hit_locations = 3;
+}
+
+message SegmentHitOffsets {
+    int64 segment_id = 1;
+    repeated int64 offsets = 2;
+    repeated bytes row_proofs = 3;
+}
+
+message ReadHitsOnViewRequest {
+    ShardID shard_id = 1;
+    QueryViewVersion version = 2;
+    QueryPlanMVCC mvcc = 3;
+    int64 collection_id = 4;
+    int32 schema_version = 5;
+    repeated int64 output_field_ids = 6;
+    repeated string dynamic_fields = 7;
+    // Output rows follow group order, then offset order, preserving duplicates.
+    repeated SegmentHitOffsets segments = 8;
+}
+
+message ReadHitsOnViewResponse {
+    internal.RetrieveResults legacy_results = 1;
 }
 
 // Context of one client RPC attempt, attached as an independent gRPC status
