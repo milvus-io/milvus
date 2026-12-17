@@ -177,18 +177,14 @@ func (t *QueryTask) OnEnqueue() error {
 	return nil
 }
 
-func viewQueryClientFromNode(node taskmodel.TaskNode) queryclient.Client {
-	if provider, ok := node.(interface{ ViewQueryClient() queryclient.Client }); ok {
+// StandaloneQueryClient resolves the read client supplied by the host.
+func StandaloneQueryClient(node taskmodel.TaskNode) queryclient.ViewQueryClient {
+	if provider, ok := node.(interface {
+		ViewQueryClient() queryclient.ViewQueryClient
+	}); ok {
 		return provider.ViewQueryClient()
 	}
 	return nil
-}
-
-// StandaloneQueryClient resolves the read client supplied by the composition
-// root.
-func StandaloneQueryClient(node taskmodel.TaskNode) queryclient.ViewQueryClient {
-	client, _ := viewQueryClientFromNode(node).(queryclient.ViewQueryClient)
-	return client
 }
 
 // A queued attempt owns a fresh condition and a fresh task ID. The request

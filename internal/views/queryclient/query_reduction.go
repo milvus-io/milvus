@@ -31,7 +31,7 @@ import (
 )
 
 // AddQueryReduction connects the same reduction operators to a standalone
-// scanner or the batch produced by a legacy Search requery.
+// scanner or the batch produced by a retained Search requery.
 func AddQueryReduction(
 	b *dag.Builder,
 	input dag.Ref[*frame.QueryBatch],

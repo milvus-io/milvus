@@ -29,9 +29,11 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/proxy/internal/querytest"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
@@ -74,11 +76,8 @@ func (h dqlReadHost) AllocTimestamp(context.Context) (uint64, error) {
 	return tsoutil.ComposeTSByTime(time.Now()), nil
 }
 
-func (h dqlReadHost) client(t *testing.T) queryclient.ViewQueryClient {
-	t.Helper()
-	c := queryclient.NewViewQueryClient(queryclient.ViewQueryClientConfig{MetadataProvider: h, TSOProvider: h}, nil, nil, nil)
-	t.Cleanup(c.Close)
-	return c
+func (h dqlReadHost) config() queryclient.ViewQueryClientConfig {
+	return queryclient.ViewQueryClientConfig{MetadataProvider: h, TSOProvider: h}
 }
 
 func compileQuery(ctx context.Context, t *testing.T, task *QueryTask) error {
@@ -87,16 +86,15 @@ func compileQuery(ctx context.Context, t *testing.T, task *QueryTask) error {
 		return err
 	}
 	h := dqlReadHost{cache: task.GetMetaCache(), timestamp: task.GetBase().GetTimestamp(), partitions: len(task.request.PartitionNames) > 0}
-	c := h.client(t)
-	task.viewQueryClient = c
 	task.input.Time.BeginTs = h.timestamp
 	var compiled *internalpb.RetrieveRequest
-	scan := mockey.Mock(mockey.GetMethod(c.Legacy(), "Query")).To(func(_ context.Context, r *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
-		compiled = proto.CloneOf(r.Req)
-		return nil, merr.ErrServiceUnimplemented
-	}).Build()
-	defer scan.UnPatch()
+	shards := &querytest.Shards{Plan: func(_ context.Context, r *viewpb.GetQueryPlanRequest, _ *viewpb.QueryPlan) error {
+		compiled = proto.CloneOf(r.GetLegacyRetrieveRequest())
+		return merr.ErrServiceUnimplemented
+	}}
+	task.viewQueryClient = shards.Client(t, h.config())
 	err := task.Execute(ctx)
+	shards.Plan = nil
 	if compiled != nil && errors.Is(err, merr.ErrServiceUnimplemented) {
 		task.RetrieveRequest = compiled
 		return nil
@@ -115,17 +113,31 @@ func runSearchTest(ctx context.Context, t *testing.T, task *SearchTask, rows []*
 		return err
 	}
 	h := dqlReadHost{cache: task.GetMetaCache(), timestamp: task.GetBase().GetTimestamp(), partitions: len(task.request.PartitionNames) > 0}
-	c := h.client(t)
-	task.viewQueryClient = c
 	var compiled *internalpb.SearchRequest
-	scan := mockey.Mock(mockey.GetMethod(c.Legacy(), "Search")).To(func(_ context.Context, r *queryclient.LegacySearchRequest) (*queryclient.LegacySearchResult, error) {
-		compiled = proto.CloneOf(r.Req)
-		if rows == nil {
-			return nil, merr.ErrServiceUnimplemented
+	shards := &querytest.Shards{}
+	results := make(map[string]*internalpb.SearchResults, len(rows))
+	for i, row := range rows {
+		channel := strconv.Itoa(i)
+		shards.Channels = append(shards.Channels, channel)
+		results[channel] = row
+	}
+	shards.Plan = func(_ context.Context, req *viewpb.GetQueryPlanRequest, _ *viewpb.QueryPlan) error {
+		if len(rows) == 0 || req.GetShardId().GetVchannel() == shards.Channels[0] {
+			compiled = proto.CloneOf(req.GetLegacySearchRequest())
 		}
-		return &queryclient.LegacySearchResult{Results: rows, Plans: []queryclient.ShardPlan{}}, nil
-	}).Build()
-	defer scan.UnPatch()
+		if rows == nil {
+			return merr.ErrServiceUnimplemented
+		}
+		return nil
+	}
+	if rows != nil {
+		querytest.UseBatch(t)
+		shards.Search = func(_ context.Context, r *viewpb.SearchOnViewRequest) (*internalpb.SearchResults, error) {
+			return proto.CloneOf(results[r.GetShardId().GetVchannel()]), nil
+		}
+	}
+	c := shards.Client(t, h.config())
+	task.viewQueryClient = c
 	if fields != nil {
 		fetch := mockey.Mock(mockey.GetMethod(c, "Query")).To(func(_ context.Context, r *queryclient.QueryRequest) (*frame.QueryResponse, error) {
 			if r.Time.Retained == nil || !r.Wire.Raw {

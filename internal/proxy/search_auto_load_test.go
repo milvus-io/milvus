@@ -43,6 +43,7 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/proxy/accesslog"
 	"github.com/milvus-io/milvus/internal/proxy/accesslog/info"
+	"github.com/milvus-io/milvus/internal/proxy/internal/querytest"
 	"github.com/milvus-io/milvus/internal/proxy/scheduler"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
@@ -180,7 +181,7 @@ func TestSearchReturnsAutoLoadFailureAfterFirstAttempt(t *testing.T) {
 	enableAutoLoad(t)
 	for _, loadErr := range []error{merr.ErrIndexNotFound, context.DeadlineExceeded} {
 		t.Run(loadErr.Error(), func(t *testing.T) {
-			node, client := newDQLRetryProxy(t, "hot")
+			node, _ := newDQLRetryProxy(t, "hot")
 			require.NoError(t, node.sched.Start())
 			node.UpdateStateCode(commonpb.StateCode_Healthy)
 			readinessMock := mockey.Mock((*Proxy).ensureCollectionReady).To(
@@ -189,7 +190,7 @@ func TestSearchReturnsAutoLoadFailureAfterFirstAttempt(t *testing.T) {
 					require.Equal(t, "collection", collectionName)
 					return loadErr
 				}).Build()
-			searchMock := mockey.Mock(mockey.GetMethod(client.Legacy(), "Search")).Return(nil, merr.ErrCollectionNotLoaded).Build()
+			searchMock := mockey.Mock((*dqlRetryServiceClient).SearchOnView).Return(nil, merr.ErrCollectionNotLoaded).Build()
 			defer readinessMock.UnPatch()
 			defer searchMock.UnPatch()
 
@@ -367,6 +368,7 @@ type dqlRetryServer struct {
 	loaded         atomic.Bool
 	injected       atomic.Bool
 	plans          atomic.Int32
+	lastBarrier    atomic.Uint64
 	searches       atomic.Int32
 	queries        atomic.Int32
 	failPhase      string
@@ -387,6 +389,7 @@ func (s *dqlRetryServer) failure(phase string) error {
 
 func (s *dqlRetryServer) GetQueryPlan(_ context.Context, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 	s.plans.Add(1)
+	s.lastBarrier.Store(req.GetBarrierMvcc())
 	if err := s.failure("plan"); err != nil {
 		return nil, err
 	}
@@ -556,7 +559,7 @@ func newDQLRetryClient(t *testing.T, phase string, cfg queryclient.ViewQueryClie
 	client.ViewQueryClient = queryclient.NewViewQueryClient(cfg,
 		&dqlRetryPlanClient{client: viewpb.NewQueryPlanServiceClient(conn), replicas: stream, ctx: t.Context(), subscribed: client.subscribed},
 		&dqlRetryServiceClient{client: viewpb.NewViewQueryServiceClient(conn)}, client)
-	t.Cleanup(client.Close)
+	t.Cleanup(func() { require.NoError(t, client.Close()) })
 	return client
 }
 
@@ -861,16 +864,16 @@ func TestDQLAutoLoadUsesConfigAtRequestStart(t *testing.T) {
 }
 
 func TestDQLAutoLoadRetryQueryCreatesFreshTask(t *testing.T) {
-	node, client := newDQLRetryProxy(t, "hot")
+	node, _ := newDQLRetryProxy(t, "hot")
 	require.NoError(t, node.sched.Start())
 	request := &milvuspb.QueryRequest{DbName: "db", CollectionName: "collection", Expr: "id > 0", GuaranteeTimestamp: 1234}
 	var ids []int64
-	query := mockey.Mock(mockey.GetMethod(client.Legacy(), "Query")).To(func(_ context.Context, r *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
-		ids = append(ids, r.Req.GetBase().GetMsgID())
+	query := mockey.Mock((*dqlRetryServiceClient).QueryOnView).To(func(_ context.Context, _ qviews.WorkNode, r *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
+		ids = append(ids, r.GetLegacyReq().GetBase().GetMsgID())
 		if len(ids) == 1 {
 			return nil, merr.Wrap(merr.ErrQueryViewNotReady, "released")
 		}
-		return &queryclient.LegacyQueryResult{}, nil
+		return &viewpb.QueryOnViewResponse{LegacyResults: &internalpb.RetrieveResults{Status: merr.Success()}}, nil
 	}).Build()
 	defer query.UnPatch()
 	resp, err := node.Query(node.ctx, request)
@@ -940,7 +943,7 @@ func TestDQLAutoLoadRetryPreservesSearchFallbackAndRecall(t *testing.T) {
 			require.NoError(t, Params.Save(key, "true"))
 			t.Cleanup(func() { require.NoError(t, Params.Save(key, previous)) })
 
-			node, client := newDQLRetryProxy(t, "hot")
+			node, _ := newDQLRetryProxy(t, "hot")
 			require.NoError(t, node.sched.Start())
 			checks := 0
 			ready := mockey.Mock((*Proxy).ensureCollectionReady).To(func(*Proxy, context.Context, string, string) error {
@@ -950,22 +953,22 @@ func TestDQLAutoLoadRetryPreservesSearchFallbackAndRecall(t *testing.T) {
 			defer ready.UnPatch()
 			calls := 0
 
-			search := mockey.Mock(mockey.GetMethod(client.Legacy(), "Search")).To(func(_ context.Context, r *queryclient.LegacySearchRequest) (*queryclient.LegacySearchResult, error) {
+			search := mockey.Mock((*dqlRetryServiceClient).SearchOnView).To(func(_ context.Context, _ qviews.WorkNode, r *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
 				calls++
 				var plan planpb.PlanNode
-				assert.NoError(t, proto.Unmarshal(r.Req.SerializedExprPlan, &plan))
+				assert.NoError(t, proto.Unmarshal(r.GetLegacyReq().SerializedExprPlan, &plan))
 				assert.Equal(t, calls == 1, plan.GetPlanOptions().GetCollectFeatureBits())
 				assert.True(t, plan.GetPlanOptions().GetExprUseJsonStats())
 				if calls == 1 {
-					assert.True(t, r.Req.IsTopkReduce)
-					return &queryclient.LegacySearchResult{Results: []*internalpb.SearchResults{{IsTopkReduce: mode == "fallback", IsRecallEvaluation: mode == "recall"}}}, nil
+					assert.True(t, r.GetLegacyReq().IsTopkReduce)
+					return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success(), IsTopkReduce: mode == "fallback", IsRecallEvaluation: mode == "recall"}}, nil
 				}
-				assert.False(t, r.Req.IsTopkReduce)
-				assert.Equal(t, mode == "recall", r.Req.IsRecallEvaluation)
+				assert.False(t, r.GetLegacyReq().IsTopkReduce)
+				assert.Equal(t, mode == "recall", r.GetLegacyReq().IsRecallEvaluation)
 				if calls == 2 {
 					return nil, merr.Wrap(merr.ErrQueryViewNotReady, "released during extra search")
 				}
-				return &queryclient.LegacySearchResult{}, nil
+				return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success()}}, nil
 			}).Build()
 			defer search.UnPatch()
 			request := retrySearchRequest()
@@ -988,16 +991,16 @@ func TestDQLAutoLoadRetryPreservesSearchFallbackAndRecall(t *testing.T) {
 }
 
 func TestDQLAutoLoadRetryPreservesInconsistentRequery(t *testing.T) {
-	node, client := newDQLRetryProxy(t, "hot")
+	node, _ := newDQLRetryProxy(t, "hot")
 	require.NoError(t, Params.Save(Params.ProxyCfg.EnableAutoLoad.Key, "false"))
 	require.NoError(t, node.sched.Start())
 	calls := 0
-	search := mockey.Mock(mockey.GetMethod(client.Legacy(), "Search")).To(func(context.Context, *queryclient.LegacySearchRequest) (*queryclient.LegacySearchResult, error) {
+	search := mockey.Mock((*dqlRetryServiceClient).SearchOnView).To(func(context.Context, qviews.WorkNode, *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
 		calls++
 		if calls == 1 {
 			return nil, merr.ErrInconsistentRequery
 		}
-		return &queryclient.LegacySearchResult{}, nil
+		return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success()}}, nil
 	}).Build()
 	defer search.UnPatch()
 	resp, err := node.HybridSearch(t.Context(), retryHybridRequest())
@@ -1007,17 +1010,17 @@ func TestDQLAutoLoadRetryPreservesInconsistentRequery(t *testing.T) {
 }
 
 func TestDQLQueryRetryCountsRequestOnce(t *testing.T) {
-	node, client := newDQLRetryProxy(t, "hot")
+	node, _ := newDQLRetryProxy(t, "hot")
 	require.NoError(t, node.sched.Start())
 	counter := metrics.ProxyReceivedNQ.WithLabelValues(paramtable.GetStringNodeID(), metrics.QueryLabel, "db", "collection")
 	before := testutil.ToFloat64(counter)
 	calls := 0
-	query := mockey.Mock(mockey.GetMethod(client.Legacy(), "Query")).To(func(_ context.Context, r *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
+	query := mockey.Mock((*dqlRetryServiceClient).QueryOnView).To(func(_ context.Context, _ qviews.WorkNode, r *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
 		calls++
 		if calls <= 2 {
 			return nil, merr.Wrap(merr.ErrQueryViewNotReady, "retry query")
 		}
-		return &queryclient.LegacyQueryResult{}, nil
+		return &viewpb.QueryOnViewResponse{LegacyResults: &internalpb.RetrieveResults{Status: merr.Success()}}, nil
 	}).Build()
 	defer query.UnPatch()
 	resp, err := node.Query(node.ctx, &milvuspb.QueryRequest{DbName: "db", CollectionName: "collection", Expr: "id > 0"})
@@ -1038,17 +1041,13 @@ func exerciseSearchRecovery(ctx context.Context, t *testing.T, node *Proxy, cold
 	schema := mustNewSchemaInfo(searchByPKTestSchema(false))
 	get := mockey.Mock(viewReadHost.ResolveCollection).Return(&queryclient.CollectionMetadata{DBName: db, CollectionName: name, CollectionID: 100, Schema: schema, VChannels: []string{"v0"}}, nil).Build()
 	defer get.UnPatch()
-	client := queryclient.NewViewQueryClient(cfg, nil, nil, nil)
-	defer client.Close()
-	check := mockey.Mock(mockey.GetMethod(client.Legacy(), "HasAvailableReplicas")).Return(!cold, nil).Build()
+	querytest.UseBatch(t)
+	shards := &querytest.Shards{Search: func(ctx context.Context, _ *viewpb.SearchOnViewRequest) (*internalpb.SearchResults, error) {
+		return &internalpb.SearchResults{Status: merr.Success()}, execute(ctx)
+	}}
+	client := shards.Client(t, cfg)
+	check := mockey.Mock(mockey.GetMethod(client, "HasAvailableReplicas")).Return(!cold, nil).Build()
 	defer check.UnPatch()
-	scan := mockey.Mock(mockey.GetMethod(client.Legacy(), "Search")).To(func(ctx context.Context, _ *queryclient.LegacySearchRequest) (*queryclient.LegacySearchResult, error) {
-		if err := execute(ctx); err != nil {
-			return nil, err
-		}
-		return &queryclient.LegacySearchResult{}, nil
-	}).Build()
-	defer scan.UnPatch()
 	if getDQLTiming(ctx) == nil {
 		var timer *dqlTiming
 		ctx, timer = startDQL(ctx, "Search")

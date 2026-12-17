@@ -271,7 +271,7 @@ func TestReadPolicyRequeryAndFallback(t *testing.T) {
 func TestReadPolicyRetained(t *testing.T) {
 	host := &testReadHost{}
 	c := testViewClient(t, ViewQueryClientConfig{MetadataProvider: host, AutoLoader: host})
-	parent := frame.NewExecutionMeta(&frame.ReadBinding{CollectionID: 55, ReadSchema: testCollection(t, 1).Schema.CollectionSchema}, []ShardPlan{})
+	parent := frame.NewExecutionMeta(&frame.ReadBinding{CollectionID: 55, ReadSchema: testCollection(t, 1).Schema.CollectionSchema}, []frame.ShardPlan{})
 	for _, failure := range []error{merr.ErrQueryViewNotReady, merr.ErrInconsistentRequery, merr.ErrCollectionNotLoaded} {
 		_, err := c.runWithPolicy(t.Context(), readPolicy{
 			readSpec: readSpec{ReadRequest: &ReadRequest{Time: TimeSpec{Retained: &parent}}},

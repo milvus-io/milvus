@@ -35,6 +35,7 @@ import (
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/reduce/orderby"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
+	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -48,32 +49,20 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-type fakeLegacyViewQueryClient struct {
-	legacy LegacyClient
-}
-
-func (*fakeLegacyViewQueryClient) Close() {}
-
-func (c *fakeLegacyViewQueryClient) Legacy() LegacyClient {
-	return c.legacy
-}
-
-type fakeLegacyQueryClient struct {
-	LegacyClient
+type fakeShardScanner struct {
 	searchCalled      int
 	queryCalled       int
 	maxRetries        int
-	searchResult      *LegacySearchResult
-	lastSearchRequest *LegacySearchRequest
-	queryResult       *LegacyQueryResult
-	lastQuery         *LegacyQueryRequest
-	lastQueryRequest  *LegacyQueryRequest
+	searchResult      *searchScanResult
+	lastSearchRequest *searchScanRequest
+	queryResult       *queryScanResult
+	lastQueryRequest  *queryScanRequest
 	err               error
-	search            func(int) (*LegacySearchResult, error)
-	query             func(int) (*LegacyQueryResult, error)
+	search            func(int) (*searchScanResult, error)
+	query             func(int) (*queryScanResult, error)
 }
 
-func (c *fakeLegacyQueryClient) Search(_ context.Context, request *LegacySearchRequest) (*LegacySearchResult, error) {
+func (c *fakeShardScanner) scanSearch(request *searchScanRequest) (*searchScanResult, error) {
 	c.searchCalled++
 	c.lastSearchRequest = request
 	if c.search != nil {
@@ -82,9 +71,24 @@ func (c *fakeLegacyQueryClient) Search(_ context.Context, request *LegacySearchR
 	return c.searchResult, c.err
 }
 
-func (c *fakeLegacyQueryClient) Query(_ context.Context, request *LegacyQueryRequest) (*LegacyQueryResult, error) {
+func (c *fakeShardScanner) SearchBatch(_ context.Context, plan frame.CompiledSearchPlan) ([]*internalpb.SearchResults, []frame.ShardPlan, error) {
+	result, err := c.scanSearch(newSearchScanRequest(plan, false, nil))
+	if err != nil {
+		return nil, nil, err
+	}
+	return result.Results, result.GetPlans(), nil
+}
+
+func (c *fakeShardScanner) SearchStream(_ context.Context, plan frame.CompiledSearchPlan, retries []error) (*frame.SearchStreamBundle, error) {
+	result, err := c.scanSearch(newSearchScanRequest(plan, true, retries))
+	if err != nil {
+		return nil, err
+	}
+	return result.streamBundle(), nil
+}
+
+func (c *fakeShardScanner) scanQuery(request *queryScanRequest) (*queryScanResult, error) {
 	c.queryCalled++
-	c.lastQuery = request
 	c.lastQueryRequest = request
 	if c.query != nil {
 		return c.query(c.queryCalled)
@@ -92,23 +96,39 @@ func (c *fakeLegacyQueryClient) Query(_ context.Context, request *LegacyQueryReq
 	return c.queryResult, c.err
 }
 
-func (c *fakeLegacyQueryClient) MaxRetries() int {
+func (c *fakeShardScanner) QueryBatch(_ context.Context, plan frame.CompiledQueryPlan) ([]*internalpb.RetrieveResults, []frame.ShardPlan, error) {
+	result, err := c.scanQuery(newQueryScanRequest(plan, false, nil))
+	if err != nil {
+		return nil, nil, err
+	}
+	return result.Results, result.GetPlans(), nil
+}
+
+func (c *fakeShardScanner) QueryStream(_ context.Context, plan frame.CompiledQueryPlan, retries []error) (*frame.QueryStreamHandle, error) {
+	result, err := c.scanQuery(newQueryScanRequest(plan, true, retries))
+	if err != nil {
+		return nil, err
+	}
+	return result.streamHandle(plan), nil
+}
+
+func (c *fakeShardScanner) MaxRetries() int {
 	return max(1, c.maxRetries)
 }
 
-type fakeLegacySearchRecv struct {
+type fakeScanSearchRecv struct {
 	chunk *internalpb.SearchResults
 	err   error
 }
 
-type fakeLegacySearchStream struct {
-	recv       []fakeLegacySearchRecv
+type fakeScanSearchStream struct {
+	recv       []fakeScanSearchRecv
 	next       int
 	closeCalls int
 	closeErr   error
 }
 
-func (s *fakeLegacySearchStream) Recv() (*internalpb.SearchResults, error) {
+func (s *fakeScanSearchStream) Recv() (*internalpb.SearchResults, error) {
 	if s.next >= len(s.recv) {
 		return nil, io.EOF
 	}
@@ -117,28 +137,28 @@ func (s *fakeLegacySearchStream) Recv() (*internalpb.SearchResults, error) {
 	return result.chunk, result.err
 }
 
-func (s *fakeLegacySearchStream) Close() error {
+func (s *fakeScanSearchStream) Close() error {
 	s.closeCalls++
 	return s.closeErr
 }
 
-func (*fakeLegacySearchStream) Interrupt() (*internalpb.SearchResults, error) {
+func (*fakeScanSearchStream) Interrupt() (*internalpb.SearchResults, error) {
 	return nil, nil
 }
 
-type fakeLegacyQueryRecv struct {
+type fakeScanQueryRecv struct {
 	chunk *internalpb.RetrieveResults
 	err   error
 }
 
-type fakeLegacyQueryStream struct {
-	recv       []fakeLegacyQueryRecv
+type fakeScanQueryStream struct {
+	recv       []fakeScanQueryRecv
 	next       int
 	closeCalls int
 	closeErr   error
 }
 
-func (s *fakeLegacyQueryStream) Recv() (*internalpb.RetrieveResults, error) {
+func (s *fakeScanQueryStream) Recv() (*internalpb.RetrieveResults, error) {
 	if s.next >= len(s.recv) {
 		return nil, io.EOF
 	}
@@ -147,21 +167,21 @@ func (s *fakeLegacyQueryStream) Recv() (*internalpb.RetrieveResults, error) {
 	return result.chunk, result.err
 }
 
-func (s *fakeLegacyQueryStream) Close() error {
+func (s *fakeScanQueryStream) Close() error {
 	s.closeCalls++
 	return s.closeErr
 }
 
-func (*fakeLegacyQueryStream) Interrupt() (*internalpb.RetrieveResults, error) {
+func (*fakeScanQueryStream) Interrupt() (*internalpb.RetrieveResults, error) {
 	return nil, nil
 }
 
 var (
-	_ searchreducestream.ReduceStream = (*fakeLegacySearchStream)(nil)
-	_ queryreducestream.ReduceStream  = (*fakeLegacyQueryStream)(nil)
+	_ searchreducestream.ReduceStream = (*fakeScanSearchStream)(nil)
+	_ queryreducestream.ReduceStream  = (*fakeScanQueryStream)(nil)
 )
 
-func newSearchScanFixture(t *testing.T, legacy LegacyClient, topK int64) *searchFixture {
+func newSearchScanFixture(t *testing.T, scanner frame.SearchScanner, topK int64) *searchFixture {
 	t.Helper()
 	params := paramtable.Get()
 	key, old := params.ProxyCfg.EnableReduceStream.Key, params.ProxyCfg.EnableReduceStream.GetValue()
@@ -179,13 +199,13 @@ func newSearchScanFixture(t *testing.T, legacy LegacyClient, topK int64) *search
 				IsIterator:   true,
 			},
 		},
-		request:         &milvuspb.SearchRequest{DbName: "default"},
-		resultBuf:       typeutil.NewConcurrentSet[*internalpb.SearchResults](),
-		viewQueryClient: &fakeLegacyViewQueryClient{legacy: legacy},
+		request:   &milvuspb.SearchRequest{DbName: "default"},
+		resultBuf: typeutil.NewConcurrentSet[*internalpb.SearchResults](),
+		scanner:   scanner,
 	}
 }
 
-func newQueryScanFixture(t *testing.T, legacy LegacyClient, limit int64) *queryScanFixture {
+func newQueryScanFixture(t *testing.T, scanner frame.QueryScanner, limit int64) *queryScanFixture {
 	t.Helper()
 	params := paramtable.Get()
 	key, old := params.ProxyCfg.EnableReduceStream.Key, params.ProxyCfg.EnableReduceStream.GetValue()
@@ -198,8 +218,8 @@ func newQueryScanFixture(t *testing.T, legacy LegacyClient, limit int64) *queryS
 			CollectionID: 1,
 			Limit:        limit,
 		},
-		request:         &milvuspb.QueryRequest{DbName: "default"},
-		viewQueryClient: &fakeLegacyViewQueryClient{legacy: legacy},
+		request: &milvuspb.QueryRequest{DbName: "default"},
+		scanner: scanner,
 	}
 }
 
@@ -248,8 +268,8 @@ func TestQueryScanStreamComputedResultsMatchBatch(t *testing.T) {
 					if limit > 0 {
 						internalLimit += offset
 					}
-					legacy := &fakeLegacyQueryClient{}
-					task := newQueryScanFixture(t, legacy, internalLimit)
+					scanner := &fakeShardScanner{}
+					task := newQueryScanFixture(t, scanner, internalLimit)
 					task.schema = mustNewSchemaInfo(scanFixtureSchema())
 					task.request.FunctionChains = []*schemapb.FunctionChain{{Stage: schemapb.FunctionChainStage_FunctionChainStageQueryScan}}
 					var shards []queryreducestream.ReduceStream
@@ -286,9 +306,9 @@ func TestQueryScanStreamComputedResultsMatchBatch(t *testing.T) {
 							inputs = append(inputs, proto.Clone(input).(*internalpb.RetrieveResults))
 							chunks, err := queryreducestream.SplitRetrieveResult(input, chunkBytes)
 							require.NoError(t, err)
-							worker := &fakeLegacyQueryStream{}
+							worker := &fakeScanQueryStream{}
 							for _, chunk := range chunks {
-								worker.recv = append(worker.recv, fakeLegacyQueryRecv{chunk: chunk})
+								worker.recv = append(worker.recv, fakeScanQueryRecv{chunk: chunk})
 							}
 							children = append(children, worker)
 						}
@@ -302,9 +322,9 @@ func TestQueryScanStreamComputedResultsMatchBatch(t *testing.T) {
 					stream, err := queryreducestream.NewReduceStream(task.RetrieveRequest, scanFixtureSchema(), shards, chunkBytes)
 					require.NoError(t, err)
 					t.Cleanup(func() { require.NoError(t, stream.Close()) })
-					legacy.queryResult = &LegacyQueryResult{Stream: stream}
+					scanner.queryResult = &queryScanResult{Stream: stream}
 					require.NoError(t, task.Execute(t.Context()))
-					require.True(t, legacy.lastQueryRequest.AllowStreaming)
+					require.True(t, scanner.lastQueryRequest.AllowStreaming)
 					pipeline, err := NewQueryPipeline(scanFixtureSchema(), limit, offset, 0, nil, nil, nil, nil, []int64{100}, nil, nil)
 					require.NoError(t, err)
 					want, err := pipeline.Execute(t.Context(), batches)
@@ -355,7 +375,7 @@ func TestConsumeQueryStreamComputedValidationAndQuota(t *testing.T) {
 			second.ComputedResults = nil
 		}
 		task := &queryScanFixture{RetrieveRequest: &internalpb.RetrieveRequest{Limit: 2}}
-		_, err := task.consumeQueryResultStream(&fakeLegacyQueryStream{recv: []fakeLegacyQueryRecv{{chunk: first}, {chunk: second}}})
+		_, err := task.consumeQueryResultStream(&fakeScanQueryStream{recv: []fakeScanQueryRecv{{chunk: first}, {chunk: second}}})
 		require.ErrorContains(t, err, "computed")
 	}
 	input := computedQueryInput([]int64{1})
@@ -367,7 +387,7 @@ func TestConsumeQueryStreamComputedValidationAndQuota(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, paramtable.Get().Save(maxSize.Key, previous)) })
 	require.NoError(t, paramtable.Get().Save(maxSize.Key, "1024"))
 	task := &queryScanFixture{RetrieveRequest: &internalpb.RetrieveRequest{Limit: 1}}
-	_, err := task.consumeQueryResultStream(&fakeLegacyQueryStream{recv: []fakeLegacyQueryRecv{{chunk: input}}})
+	_, err := task.consumeQueryResultStream(&fakeScanQueryStream{recv: []fakeScanQueryRecv{{chunk: input}}})
 	require.ErrorContains(t, err, "maxOutputSize")
 }
 
@@ -375,18 +395,18 @@ func streamViewError(code viewpb.ViewCode, format string, args ...interface{}) e
 	return viewerror.NewGRPCStatusFromViewError(viewerror.New(code, format, args...)).Err()
 }
 
-func TestQueryExecuteUsesQueryViewLegacyClient(t *testing.T) {
-	legacy := &fakeLegacyQueryClient{
-		queryResult: &LegacyQueryResult{Results: []*internalpb.RetrieveResults{{
+func TestQueryExecuteUsesQueryScanner(t *testing.T) {
+	scanner := &fakeShardScanner{
+		queryResult: &queryScanResult{Results: []*internalpb.RetrieveResults{{
 			Base:   commonpbutil.NewMsgBase(commonpbutil.WithSourceID(101)),
 			Status: merr.Success(),
 		}}},
 	}
-	task := newQueryScanFixture(t, legacy, 0)
+	task := newQueryScanFixture(t, scanner, 0)
 
 	require.NoError(t, task.Execute(context.Background()))
-	require.Equal(t, 1, legacy.queryCalled)
-	require.Equal(t, 0, legacy.searchCalled)
+	require.Equal(t, 1, scanner.queryCalled)
+	require.Equal(t, 0, scanner.searchCalled)
 
 	var sourceIDs []int64
 	task.resultBuf.Range(func(result *internalpb.RetrieveResults) bool {
@@ -396,18 +416,18 @@ func TestQueryExecuteUsesQueryViewLegacyClient(t *testing.T) {
 	require.ElementsMatch(t, []int64{101}, sourceIDs)
 }
 
-func TestSearchExecuteUsesQueryViewLegacyClient(t *testing.T) {
-	legacy := &fakeLegacyQueryClient{
-		searchResult: &LegacySearchResult{Results: []*internalpb.SearchResults{{
+func TestSearchExecuteUsesSearchScanner(t *testing.T) {
+	scanner := &fakeShardScanner{
+		searchResult: &searchScanResult{Results: []*internalpb.SearchResults{{
 			Base:   commonpbutil.NewMsgBase(commonpbutil.WithSourceID(202)),
 			Status: merr.Success(),
 		}}},
 	}
-	task := newSearchScanFixture(t, legacy, 1)
+	task := newSearchScanFixture(t, scanner, 1)
 
 	require.NoError(t, task.Execute(context.Background()))
-	require.Equal(t, 1, legacy.searchCalled)
-	require.Equal(t, 0, legacy.queryCalled)
+	require.Equal(t, 1, scanner.searchCalled)
+	require.Equal(t, 0, scanner.queryCalled)
 	require.Nil(t, task.reducedResult)
 
 	var sourceIDs []int64
@@ -419,30 +439,27 @@ func TestSearchExecuteUsesQueryViewLegacyClient(t *testing.T) {
 }
 
 func TestQueryViewRecordsFinalReadFrontiersIncludingEmptyShards(t *testing.T) {
-	mockey.PatchConvey("final successful plans supply CAS frontiers", t, func() {
-		legacy := &fakeLegacyQueryClient{}
-		mockey.Mock((*fakeLegacyQueryClient).Query).Return(&LegacyQueryResult{Plans: []ShardPlan{
-			{ShardID: qviews.ShardID{VChannel: "insert"}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 200, TransformingTimetick: 100}},
-			{ShardID: qviews.ShardID{VChannel: "transform"}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 100, TransformingTimetick: 300}},
-		}}, nil).Build()
-		task := &queryScanFixture{
-			schema:          &schemaInfo{},
-			RetrieveRequest: &internalpb.RetrieveRequest{Base: commonpbutil.NewMsgBase()}, request: &milvuspb.QueryRequest{},
-			viewQueryClient: &fakeLegacyViewQueryClient{legacy: legacy},
-		}
-		require.NoError(t, task.Execute(t.Context()))
-		require.Equal(t, map[string]uint64{"insert": 200, "transform": 300}, task.scanMeta.ChannelSnapshots)
-	})
+	scanner := &fakeShardScanner{queryResult: &queryScanResult{Plans: []frame.ShardPlan{
+		{ShardID: qviews.ShardID{VChannel: "insert"}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 200, TransformingTimetick: 100}},
+		{ShardID: qviews.ShardID{VChannel: "transform"}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 100, TransformingTimetick: 300}},
+	}}}
+	task := &queryScanFixture{
+		schema:          &schemaInfo{},
+		RetrieveRequest: &internalpb.RetrieveRequest{Base: commonpbutil.NewMsgBase()}, request: &milvuspb.QueryRequest{},
+		scanner: scanner,
+	}
+	require.NoError(t, task.Execute(t.Context()))
+	require.Equal(t, map[string]uint64{"insert": 200, "transform": 300}, task.scanMeta.ChannelSnapshots)
 }
 
 func TestSearchExecuteConsumesReduceStream(t *testing.T) {
-	stream := &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{
+	stream := &fakeScanSearchStream{recv: []fakeScanSearchRecv{{
 		chunk: newFinalSearchChunk([]int64{10}, []float32{0.9}, "replacement"),
 	}}}
-	legacy := &fakeLegacyQueryClient{
-		searchResult: &LegacySearchResult{Stream: stream},
+	scanner := &fakeShardScanner{
+		searchResult: &searchScanResult{Stream: stream},
 	}
-	task := newSearchScanFixture(t, legacy, 1)
+	task := newSearchScanFixture(t, scanner, 1)
 
 	require.NoError(t, task.Execute(context.Background()))
 	require.Equal(t, 1, stream.closeCalls)
@@ -459,24 +476,24 @@ func TestSearchRetriesCompleteStreamAttempt(t *testing.T) {
 		viewpb.ViewCode_VIEW_CODE_NOT_PRIMARY,
 	} {
 		t.Run(code.String(), func(t *testing.T) {
-			failed := &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{
+			failed := &fakeScanSearchStream{recv: []fakeScanSearchRecv{
 				{chunk: newFinalSearchChunk([]int64{1}, []float32{1}, "failed")},
 				{err: streamViewError(code, "retry attempt")},
 			}}
-			replacement := &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{
+			replacement := &fakeScanSearchStream{recv: []fakeScanSearchRecv{{
 				chunk: newFinalSearchChunk([]int64{2, 3}, []float32{0.9, 0.8}, "replacement"),
 			}}}
-			legacy := &fakeLegacyQueryClient{maxRetries: 2}
-			legacy.search = func(attempt int) (*LegacySearchResult, error) {
+			scanner := &fakeShardScanner{maxRetries: 2}
+			scanner.search = func(attempt int) (*searchScanResult, error) {
 				if attempt == 1 {
-					return &LegacySearchResult{Stream: failed}, nil
+					return &searchScanResult{Stream: failed}, nil
 				}
-				return &LegacySearchResult{Stream: replacement}, nil
+				return &searchScanResult{Stream: replacement}, nil
 			}
-			task := newSearchScanFixture(t, legacy, 2)
+			task := newSearchScanFixture(t, scanner, 2)
 
 			require.NoError(t, task.Execute(context.Background()))
-			require.Equal(t, 2, legacy.searchCalled)
+			require.Equal(t, 2, scanner.searchCalled)
 			require.Equal(t, 1, failed.closeCalls)
 			require.Equal(t, 1, replacement.closeCalls)
 			require.Equal(t, []int64{2, 3}, task.reducedResult.GetResults().GetIds().GetIntId().GetData())
@@ -488,24 +505,24 @@ func TestSearchRetriesCompleteStreamAttempt(t *testing.T) {
 func TestSearchRetriesUnavailableStream(t *testing.T) {
 	for _, afterChunk := range []bool{false, true} {
 		t.Run(fmt.Sprintf("after_chunk_%t", afterChunk), func(t *testing.T) {
-			failed := &fakeLegacySearchStream{}
+			failed := &fakeScanSearchStream{}
 			if afterChunk {
-				failed.recv = append(failed.recv, fakeLegacySearchRecv{chunk: newFinalSearchChunk([]int64{1}, []float32{1}, "failed")})
+				failed.recv = append(failed.recv, fakeScanSearchRecv{chunk: newFinalSearchChunk([]int64{1}, []float32{1}, "failed")})
 			}
-			failed.recv = append(failed.recv, fakeLegacySearchRecv{err: status.Error(codes.Unavailable, "worker unavailable")})
-			replacement := &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{chunk: newFinalSearchChunk([]int64{2, 3}, []float32{0.9, 0.8}, "replacement")}}}
-			legacy := &fakeLegacyQueryClient{maxRetries: 2}
-			legacy.search = func(attempt int) (*LegacySearchResult, error) {
+			failed.recv = append(failed.recv, fakeScanSearchRecv{err: status.Error(codes.Unavailable, "worker unavailable")})
+			replacement := &fakeScanSearchStream{recv: []fakeScanSearchRecv{{chunk: newFinalSearchChunk([]int64{2, 3}, []float32{0.9, 0.8}, "replacement")}}}
+			scanner := &fakeShardScanner{maxRetries: 2}
+			scanner.search = func(attempt int) (*searchScanResult, error) {
 				if attempt == 1 {
-					return &LegacySearchResult{Stream: failed}, nil
+					return &searchScanResult{Stream: failed}, nil
 				}
-				return &LegacySearchResult{Stream: replacement}, nil
+				return &searchScanResult{Stream: replacement}, nil
 			}
-			task := newSearchScanFixture(t, legacy, 2)
+			task := newSearchScanFixture(t, scanner, 2)
 			require.NoError(t, task.Execute(t.Context()))
-			require.Equal(t, 2, legacy.searchCalled)
-			require.Len(t, legacy.lastSearchRequest.RetryErrors, 1)
-			require.Equal(t, codes.Unavailable, status.Code(legacy.lastSearchRequest.RetryErrors[0]))
+			require.Equal(t, 2, scanner.searchCalled)
+			require.Len(t, scanner.lastSearchRequest.RetryErrors, 1)
+			require.Equal(t, codes.Unavailable, status.Code(scanner.lastSearchRequest.RetryErrors[0]))
 			require.Equal(t, 1, failed.closeCalls)
 			require.Equal(t, 1, replacement.closeCalls)
 			require.Equal(t, []int64{2, 3}, task.reducedResult.GetResults().GetIds().GetIntId().GetData())
@@ -515,41 +532,41 @@ func TestSearchRetriesUnavailableStream(t *testing.T) {
 }
 
 func TestSearchRetriesStreamCreation(t *testing.T) {
-	replacement := &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{
+	replacement := &fakeScanSearchStream{recv: []fakeScanSearchRecv{{
 		chunk: newFinalSearchChunk([]int64{2}, []float32{0.9}, "replacement"),
 	}}}
-	legacy := &fakeLegacyQueryClient{maxRetries: 2}
-	legacy.search = func(attempt int) (*LegacySearchResult, error) {
+	scanner := &fakeShardScanner{maxRetries: 2}
+	scanner.search = func(attempt int) (*searchScanResult, error) {
 		if attempt == 1 {
 			return nil, streamViewError(viewpb.ViewCode_VIEW_CODE_VIEW_NOT_FOUND, "re-plan")
 		}
-		return &LegacySearchResult{Stream: replacement}, nil
+		return &searchScanResult{Stream: replacement}, nil
 	}
-	task := newSearchScanFixture(t, legacy, 1)
+	task := newSearchScanFixture(t, scanner, 1)
 
 	require.NoError(t, task.Execute(context.Background()))
-	require.Equal(t, 2, legacy.searchCalled)
+	require.Equal(t, 2, scanner.searchCalled)
 	require.Equal(t, []int64{2}, task.reducedResult.GetResults().GetIds().GetIntId().GetData())
 }
 
 func TestSearchRetriesRecvErrorBeforeFirstChunk(t *testing.T) {
-	failed := &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{
+	failed := &fakeScanSearchStream{recv: []fakeScanSearchRecv{{
 		err: streamViewError(viewpb.ViewCode_VIEW_CODE_VIEW_INVALIDATED, "retry before first Chunk"),
 	}}}
-	replacement := &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{
+	replacement := &fakeScanSearchStream{recv: []fakeScanSearchRecv{{
 		chunk: newFinalSearchChunk([]int64{2}, []float32{0.9}, "replacement"),
 	}}}
-	legacy := &fakeLegacyQueryClient{maxRetries: 2}
-	legacy.search = func(attempt int) (*LegacySearchResult, error) {
+	scanner := &fakeShardScanner{maxRetries: 2}
+	scanner.search = func(attempt int) (*searchScanResult, error) {
 		if attempt == 1 {
-			return &LegacySearchResult{Stream: failed}, nil
+			return &searchScanResult{Stream: failed}, nil
 		}
-		return &LegacySearchResult{Stream: replacement}, nil
+		return &searchScanResult{Stream: replacement}, nil
 	}
-	task := newSearchScanFixture(t, legacy, 1)
+	task := newSearchScanFixture(t, scanner, 1)
 
 	require.NoError(t, task.Execute(context.Background()))
-	require.Equal(t, 2, legacy.searchCalled)
+	require.Equal(t, 2, scanner.searchCalled)
 	require.Equal(t, 1, failed.closeCalls)
 	require.Equal(t, 1, replacement.closeCalls)
 }
@@ -566,20 +583,20 @@ func TestSearchDoesNotRetryNonRetryableStreamError(t *testing.T) {
 		{name: "deadline exceeded", err: context.DeadlineExceeded},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			recv := make([]fakeLegacySearchRecv, 0, 2)
+			recv := make([]fakeScanSearchRecv, 0, 2)
 			if tc.chunk != nil {
-				recv = append(recv, fakeLegacySearchRecv{chunk: tc.chunk})
+				recv = append(recv, fakeScanSearchRecv{chunk: tc.chunk})
 			}
-			recv = append(recv, fakeLegacySearchRecv{err: tc.err})
-			stream := &fakeLegacySearchStream{recv: recv}
-			legacy := &fakeLegacyQueryClient{
+			recv = append(recv, fakeScanSearchRecv{err: tc.err})
+			stream := &fakeScanSearchStream{recv: recv}
+			scanner := &fakeShardScanner{
 				maxRetries:   3,
-				searchResult: &LegacySearchResult{Stream: stream},
+				searchResult: &searchScanResult{Stream: stream},
 			}
-			task := newSearchScanFixture(t, legacy, 2)
+			task := newSearchScanFixture(t, scanner, 2)
 
 			require.Error(t, task.Execute(context.Background()))
-			require.Equal(t, 1, legacy.searchCalled)
+			require.Equal(t, 1, scanner.searchCalled)
 			require.Equal(t, 1, stream.closeCalls)
 			require.Nil(t, task.reducedResult)
 		})
@@ -590,23 +607,23 @@ func TestSearchRetryExhaustionReturnsLastFailure(t *testing.T) {
 	lookup := mockey.Mock((*loadCheckTestClient).GetQueryViewLoadInfo).Return(
 		&querypb.GetQueryViewLoadInfoResponse{Status: merr.Success()}, nil).Build()
 	defer lookup.UnPatch()
-	streams := make([]*fakeLegacySearchStream, 3)
-	legacy := &fakeLegacyQueryClient{maxRetries: len(streams)}
-	legacy.search = func(attempt int) (*LegacySearchResult, error) {
-		stream := &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{
+	streams := make([]*fakeScanSearchStream, 3)
+	scanner := &fakeShardScanner{maxRetries: len(streams)}
+	scanner.search = func(attempt int) (*searchScanResult, error) {
+		stream := &fakeScanSearchStream{recv: []fakeScanSearchRecv{{
 			err: streamViewError(viewpb.ViewCode_VIEW_CODE_VIEW_INVALIDATED, "attempt %d", attempt),
 		}}}
 		streams[attempt-1] = stream
-		return &LegacySearchResult{Stream: stream}, nil
+		return &searchScanResult{Stream: stream}, nil
 	}
-	task := newSearchScanFixture(t, legacy, 1)
+	task := newSearchScanFixture(t, scanner, 1)
 	task.loadInfo = &loadCheckTestClient{}
 
 	err := task.Execute(context.Background())
 	require.ErrorIs(t, err, merr.ErrQueryViewNotReady)
 	require.Contains(t, err.Error(), "attempt 3")
 	require.EqualValues(t, 1, lookup.Times())
-	require.Equal(t, 3, legacy.searchCalled)
+	require.Equal(t, 3, scanner.searchCalled)
 	for _, stream := range streams {
 		require.Equal(t, 1, stream.closeCalls)
 	}
@@ -616,26 +633,26 @@ func TestQueryViewBatchCancellationErrorPrecedence(t *testing.T) {
 	for _, query := range []bool{true, false} {
 		ctx, cancel := context.WithCancel(t.Context())
 		primaryErr := merr.WrapErrParameterInvalidMsg("batch failed")
-		legacy := &fakeLegacyQueryClient{maxRetries: 2}
-		legacy.query = func(int) (*LegacyQueryResult, error) {
+		scanner := &fakeShardScanner{maxRetries: 2}
+		scanner.query = func(int) (*queryScanResult, error) {
 			cancel()
 			return nil, primaryErr
 		}
-		legacy.search = func(int) (*LegacySearchResult, error) {
+		scanner.search = func(int) (*searchScanResult, error) {
 			cancel()
 			return nil, primaryErr
 		}
 		var execute func(context.Context) error
 		if query {
-			execute = newQueryScanFixture(t, legacy, 1).Execute
+			execute = newQueryScanFixture(t, scanner, 1).Execute
 		} else {
-			execute = newSearchScanFixture(t, legacy, 1).Execute
+			execute = newSearchScanFixture(t, scanner, 1).Execute
 		}
 		require.NoError(t, paramtable.Get().Save(paramtable.Get().ProxyCfg.EnableReduceStream.Key, "false"))
 		err := execute(ctx)
 		require.ErrorIs(t, err, primaryErr, "query=%t", query)
 		require.EqualValues(t, 1100, merr.Status(err).GetCode(), "query=%t", query)
-		require.Equal(t, 1, legacy.queryCalled+legacy.searchCalled)
+		require.Equal(t, 1, scanner.queryCalled+scanner.searchCalled)
 	}
 }
 
@@ -649,33 +666,33 @@ func TestQueryViewUnavailableRetryBudget(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				failure := status.Error(codes.Unavailable, "worker disconnected")
-				legacy := &fakeLegacyQueryClient{maxRetries: 2}
-				var queryStreams []*fakeLegacyQueryStream
-				var searchStreams []*fakeLegacySearchStream
-				legacy.query = func(int) (*LegacyQueryResult, error) {
+				scanner := &fakeShardScanner{maxRetries: 2}
+				var queryStreams []*fakeScanQueryStream
+				var searchStreams []*fakeScanSearchStream
+				scanner.query = func(int) (*queryScanResult, error) {
 					if canceled {
 						cancel()
 					}
-					stream := &fakeLegacyQueryStream{recv: []fakeLegacyQueryRecv{{err: failure}}}
+					stream := &fakeScanQueryStream{recv: []fakeScanQueryRecv{{err: failure}}}
 					queryStreams = append(queryStreams, stream)
-					return &LegacyQueryResult{Stream: stream}, nil
+					return &queryScanResult{Stream: stream}, nil
 				}
-				legacy.search = func(int) (*LegacySearchResult, error) {
+				scanner.search = func(int) (*searchScanResult, error) {
 					if canceled {
 						cancel()
 					}
-					stream := &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{err: failure}}}
+					stream := &fakeScanSearchStream{recv: []fakeScanSearchRecv{{err: failure}}}
 					searchStreams = append(searchStreams, stream)
-					return &LegacySearchResult{Stream: stream}, nil
+					return &searchScanResult{Stream: stream}, nil
 				}
 				var err error
 				if query {
-					task := newQueryScanFixture(t, legacy, 2)
+					task := newQueryScanFixture(t, scanner, 2)
 					task.loadInfo = &loadCheckTestClient{}
 					err = task.Execute(ctx)
 					require.Empty(t, task.resultBuf.Collect())
 				} else {
-					task := newSearchScanFixture(t, legacy, 2)
+					task := newSearchScanFixture(t, scanner, 2)
 					task.loadInfo = &loadCheckTestClient{}
 					err = task.Execute(ctx)
 					require.Nil(t, task.reducedResult)
@@ -690,7 +707,7 @@ func TestQueryViewUnavailableRetryBudget(t *testing.T) {
 					require.Equal(t, merr.Status(merr.ErrServiceUnavailable).GetCode(), merr.Status(err).GetCode())
 					require.EqualValues(t, 1, lookup.Times())
 				}
-				require.Equal(t, wantAttempts, legacy.queryCalled+legacy.searchCalled)
+				require.Equal(t, wantAttempts, scanner.queryCalled+scanner.searchCalled)
 				for _, stream := range queryStreams {
 					require.Equal(t, 1, stream.closeCalls)
 				}
@@ -703,30 +720,30 @@ func TestQueryViewUnavailableRetryBudget(t *testing.T) {
 }
 
 func TestSearchDoesNotAddRequestRetryToBatchPath(t *testing.T) {
-	legacy := &fakeLegacyQueryClient{
+	scanner := &fakeShardScanner{
 		maxRetries: 3,
 		err:        merr.WrapErrServiceInternalMsg("batch failed after its own retries"),
 	}
-	task := newSearchScanFixture(t, legacy, 1)
+	task := newSearchScanFixture(t, scanner, 1)
 	require.NoError(t, paramtable.Get().Save(paramtable.Get().ProxyCfg.EnableReduceStream.Key, "false"))
 
 	require.Error(t, task.Execute(context.Background()))
-	require.Equal(t, 1, legacy.searchCalled)
+	require.Equal(t, 1, scanner.searchCalled)
 }
 
 func TestQueryStopsAtRequestedWindow(t *testing.T) {
 	for _, limit := range []int64{3, typeutil.Unlimited} {
 		offset := int64(0)
-		end := fakeLegacyQueryRecv{err: io.EOF}
+		end := fakeScanQueryRecv{err: io.EOF}
 		if limit > 0 {
 			offset = 2
 			end.err = io.ErrUnexpectedEOF // An extra Recv after the fifth row must fail the test.
 		}
 		first := newFinalQueryChunk([]int64{1, 2}, 10)
 		last := newFinalQueryChunk([]int64{3, 4, 5, 6}, 20)
-		stream := &fakeLegacyQueryStream{recv: []fakeLegacyQueryRecv{{chunk: first}, {chunk: last}, end}}
-		task := newQueryScanFixture(t, &fakeLegacyQueryClient{
-			queryResult: &LegacyQueryResult{Stream: stream},
+		stream := &fakeScanQueryStream{recv: []fakeScanQueryRecv{{chunk: first}, {chunk: last}, end}}
+		task := newQueryScanFixture(t, &fakeShardScanner{
+			queryResult: &queryScanResult{Stream: stream},
 		}, offset+limit)
 		require.NoError(t, task.Execute(t.Context()))
 		require.Equal(t, 1, stream.closeCalls)
@@ -753,7 +770,7 @@ func TestQueryStopsAtRequestedWindow(t *testing.T) {
 
 func TestQueryOrderByDrainsBeyondPage(t *testing.T) {
 	for _, failTail := range []bool{false, true} {
-		stream := &fakeLegacyQueryStream{recv: []fakeLegacyQueryRecv{
+		stream := &fakeScanQueryStream{recv: []fakeScanQueryRecv{
 			{chunk: newFinalQueryChunk([]int64{1, 2}, 10)},
 			{chunk: newFinalQueryChunk([]int64{3, 4}, 20)},
 			{err: io.EOF},
@@ -761,13 +778,13 @@ func TestQueryOrderByDrainsBeyondPage(t *testing.T) {
 		if failTail {
 			stream.recv[2].err = merr.WrapErrDataIntegrityMsg("duplicate PK 1")
 		}
-		legacy := &fakeLegacyQueryClient{
-			queryResult: &LegacyQueryResult{Stream: stream},
+		scanner := &fakeShardScanner{
+			queryResult: &queryScanResult{Stream: stream},
 		}
-		task := newQueryScanFixture(t, legacy, 2)
+		task := newQueryScanFixture(t, scanner, 2)
 		task.OrderByFields = []*planpb.OrderByField{{Ascending: true}}
 		err := task.Execute(t.Context())
-		require.True(t, legacy.lastQueryRequest.AllowStreaming)
+		require.True(t, scanner.lastQueryRequest.AllowStreaming)
 		if failTail {
 			require.ErrorContains(t, err, "duplicate PK 1")
 			require.Empty(t, task.resultBuf.Collect())
@@ -795,11 +812,11 @@ func TestQueryUnlimitedStreamEnforcesMaxOutputSize(t *testing.T) {
 	for _, failClose := range []bool{false, true} {
 		t.Run(fmt.Sprintf("close_fails=%t", failClose), func(t *testing.T) {
 			logs := mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "warn"})
-			stream := &fakeLegacyQueryStream{recv: []fakeLegacyQueryRecv{{chunk: newFinalQueryChunk([]int64{1}, 10)}}}
+			stream := &fakeScanQueryStream{recv: []fakeScanQueryRecv{{chunk: newFinalQueryChunk([]int64{1}, 10)}}}
 			if failClose {
 				stream.closeErr = merr.WrapErrServiceInternalMsg("query cleanup failed")
 			}
-			task := newQueryScanFixture(t, &fakeLegacyQueryClient{queryResult: &LegacyQueryResult{Stream: stream}}, typeutil.Unlimited)
+			task := newQueryScanFixture(t, &fakeShardScanner{queryResult: &queryScanResult{Stream: stream}}, typeutil.Unlimited)
 			err := task.Execute(t.Context())
 			require.ErrorContains(t, err, "maxOutputSize")
 			require.Equal(t, int32(1100), merr.Status(err).GetCode())
@@ -818,11 +835,11 @@ func TestSearchStreamPreservesPrimaryError(t *testing.T) {
 		t.Run(fmt.Sprintf("close_fails=%t", failClose), func(t *testing.T) {
 			logs := mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "warn"})
 			primaryErr := merr.WrapErrParameterInvalidMsg("search reduction failed")
-			stream := &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{err: primaryErr}}}
+			stream := &fakeScanSearchStream{recv: []fakeScanSearchRecv{{err: primaryErr}}}
 			if failClose {
 				stream.closeErr = merr.WrapErrServiceInternalMsg("search cleanup failed")
 			}
-			task := newSearchScanFixture(t, &fakeLegacyQueryClient{searchResult: &LegacySearchResult{Stream: stream}}, 1)
+			task := newSearchScanFixture(t, &fakeShardScanner{searchResult: &searchScanResult{Stream: stream}}, 1)
 			err := task.Execute(t.Context())
 			require.ErrorIs(t, err, primaryErr)
 			require.Equal(t, int32(1100), merr.Status(err).GetCode())
@@ -844,10 +861,10 @@ func TestQueryAndSearchNestedStreamPreservePrimaryError(t *testing.T) {
 			if failClose {
 				closeErr = merr.WrapErrServiceInternalMsg("nested cleanup failed")
 			}
-			queryChild := &fakeLegacyQueryStream{recv: []fakeLegacyQueryRecv{{err: primaryErr}}, closeErr: closeErr}
+			queryChild := &fakeScanQueryStream{recv: []fakeScanQueryRecv{{err: primaryErr}}, closeErr: closeErr}
 			queryStream, err := queryreducestream.NewReduceStream(&internalpb.RetrieveRequest{Limit: 1}, nil, []queryreducestream.ReduceStream{queryChild}, 128)
 			require.NoError(t, err)
-			queryTask := newQueryScanFixture(t, &fakeLegacyQueryClient{queryResult: &LegacyQueryResult{Stream: queryStream}}, 1)
+			queryTask := newQueryScanFixture(t, &fakeShardScanner{queryResult: &queryScanResult{Stream: queryStream}}, 1)
 			err = queryTask.Execute(t.Context())
 			require.ErrorIs(t, err, primaryErr)
 			require.Equal(t, int32(1100), merr.Status(err).GetCode())
@@ -855,10 +872,10 @@ func TestQueryAndSearchNestedStreamPreservePrimaryError(t *testing.T) {
 				require.NotErrorIs(t, err, closeErr)
 			}
 
-			searchChild := &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{err: primaryErr}}, closeErr: closeErr}
+			searchChild := &fakeScanSearchStream{recv: []fakeScanSearchRecv{{err: primaryErr}}, closeErr: closeErr}
 			searchStream, err := searchreducestream.NewReduceStream(&internalpb.SearchRequest{Nq: 1, Topk: 1, MetricType: "IP"}, []searchreducestream.ReduceStream{searchChild}, 128)
 			require.NoError(t, err)
-			searchTask := newSearchScanFixture(t, &fakeLegacyQueryClient{searchResult: &LegacySearchResult{Stream: searchStream}}, 1)
+			searchTask := newSearchScanFixture(t, &fakeShardScanner{searchResult: &searchScanResult{Stream: searchStream}}, 1)
 			err = searchTask.Execute(t.Context())
 			require.ErrorIs(t, err, primaryErr)
 			require.Equal(t, int32(1100), merr.Status(err).GetCode())
@@ -880,10 +897,10 @@ func TestHybridStreamPreservesPrimaryError(t *testing.T) {
 			if !primaryFailure {
 				closeErr = merr.WrapErrParameterInvalidMsg("hybrid cleanup failed")
 			}
-			stream := &fakeLegacySearchStream{closeErr: closeErr}
+			stream := &fakeScanSearchStream{closeErr: closeErr}
 			primaryErr := merr.WrapErrParameterInvalidMsg("hybrid reduction failed")
 			if primaryFailure {
-				stream.recv = []fakeLegacySearchRecv{{err: primaryErr}}
+				stream.recv = []fakeScanSearchRecv{{err: primaryErr}}
 			}
 			task := newSearchScanFixture(t, nil, 1)
 			task.IsAdvanced = true
@@ -906,19 +923,19 @@ func TestHybridStreamPreservesPrimaryError(t *testing.T) {
 func TestQueryAndSearchStreamCloseOnlyError(t *testing.T) {
 	closeErr := merr.WrapErrParameterInvalidMsg("cleanup failed")
 	t.Run("query", func(t *testing.T) {
-		child := &fakeLegacyQueryStream{closeErr: closeErr}
+		child := &fakeScanQueryStream{closeErr: closeErr}
 		stream, err := queryreducestream.NewReduceStream(&internalpb.RetrieveRequest{Limit: 1}, nil, []queryreducestream.ReduceStream{child}, 128)
 		require.NoError(t, err)
-		task := newQueryScanFixture(t, &fakeLegacyQueryClient{queryResult: &LegacyQueryResult{Stream: stream}}, 1)
+		task := newQueryScanFixture(t, &fakeShardScanner{queryResult: &queryScanResult{Stream: stream}}, 1)
 		err = task.Execute(t.Context())
 		require.ErrorIs(t, err, closeErr)
 		require.Equal(t, int32(1100), merr.Status(err).GetCode())
 	})
 	t.Run("search", func(t *testing.T) {
-		child := &fakeLegacySearchStream{closeErr: closeErr}
+		child := &fakeScanSearchStream{closeErr: closeErr}
 		stream, err := searchreducestream.NewReduceStream(&internalpb.SearchRequest{Nq: 1, Topk: 1, MetricType: "IP"}, []searchreducestream.ReduceStream{child}, 128)
 		require.NoError(t, err)
-		task := newSearchScanFixture(t, &fakeLegacyQueryClient{searchResult: &LegacySearchResult{Stream: stream}}, 1)
+		task := newSearchScanFixture(t, &fakeShardScanner{searchResult: &searchScanResult{Stream: stream}}, 1)
 		err = task.Execute(t.Context())
 		require.ErrorIs(t, err, closeErr)
 		require.Equal(t, int32(1100), merr.Status(err).GetCode())
@@ -934,8 +951,8 @@ func TestQueryGlobalAggregationBatchParity(t *testing.T) {
 		for _, shape := range []string{"values", "zero", "null", "empty", "no_children"} {
 			for _, chunkBytes := range []int{1, 1 << 20} {
 				t.Run(fmt.Sprintf("%v/%s/bytes=%d", outputs, shape, chunkBytes), func(t *testing.T) {
-					legacy := &fakeLegacyQueryClient{}
-					task := newQueryScanFixture(t, legacy, typeutil.Unlimited)
+					scanner := &fakeShardScanner{}
+					task := newQueryScanFixture(t, scanner, typeutil.Unlimited)
 					task.schema = mustNewSchemaInfo(schema)
 
 					task.request.Expr, task.request.OutputFields = "pk >= 0", outputs
@@ -944,7 +961,7 @@ func TestQueryGlobalAggregationBatchParity(t *testing.T) {
 					require.False(t, task.GetIsCount())
 					var batches []*internalpb.RetrieveResults
 					var shards []queryreducestream.ReduceStream
-					var workers []*fakeLegacyQueryStream
+					var workers []*fakeScanQueryStream
 					for shard := 0; shard < 2; shard++ {
 						var children []queryreducestream.ReduceStream
 						if shape != "no_children" {
@@ -971,9 +988,9 @@ func TestQueryGlobalAggregationBatchParity(t *testing.T) {
 								batches = append(batches, proto.Clone(batch).(*internalpb.RetrieveResults))
 								chunks, err := queryreducestream.SplitRetrieveResult(batch, chunkBytes)
 								require.NoError(t, err)
-								worker := &fakeLegacyQueryStream{}
+								worker := &fakeScanQueryStream{}
 								for _, chunk := range chunks {
-									worker.recv = append(worker.recv, fakeLegacyQueryRecv{chunk: chunk})
+									worker.recv = append(worker.recv, fakeScanQueryRecv{chunk: chunk})
 								}
 								workers = append(workers, worker)
 								children = append(children, worker)
@@ -987,9 +1004,9 @@ func TestQueryGlobalAggregationBatchParity(t *testing.T) {
 					stream, err := queryreducestream.NewReduceStream(task.RetrieveRequest, schema, shards, chunkBytes)
 					require.NoError(t, err)
 					t.Cleanup(func() { require.NoError(t, stream.Close()) })
-					legacy.queryResult = &LegacyQueryResult{Stream: stream}
+					scanner.queryResult = &queryScanResult{Stream: stream}
 					require.NoError(t, task.Execute(t.Context()))
-					require.True(t, legacy.lastQueryRequest.AllowStreaming)
+					require.True(t, scanner.lastQueryRequest.AllowStreaming)
 					output := task.resultBuf.Collect()
 					require.Len(t, output, 1)
 					require.Equal(t, 1, queryutil.GetRowCount(output[0]))
@@ -1073,7 +1090,7 @@ func TestQueryGroupedOrderByBatchParity(t *testing.T) {
 						}
 						var batches []*internalpb.RetrieveResults
 						var shards []queryreducestream.ReduceStream
-						var workers []*fakeLegacyQueryStream
+						var workers []*fakeScanQueryStream
 						for shard := 0; shard < 2; shard++ {
 							var children []queryreducestream.ReduceStream
 							for child := 0; child < 2; child++ {
@@ -1093,9 +1110,9 @@ func TestQueryGroupedOrderByBatchParity(t *testing.T) {
 								batches = append(batches, proto.Clone(batch).(*internalpb.RetrieveResults))
 								chunks, err := queryreducestream.SplitRetrieveResult(batch, chunkBytes)
 								require.NoError(t, err)
-								worker := &fakeLegacyQueryStream{}
+								worker := &fakeScanQueryStream{}
 								for _, chunk := range chunks {
-									worker.recv = append(worker.recv, fakeLegacyQueryRecv{chunk: chunk})
+									worker.recv = append(worker.recv, fakeScanQueryRecv{chunk: chunk})
 								}
 								workers = append(workers, worker)
 								children = append(children, worker)
@@ -1107,12 +1124,12 @@ func TestQueryGroupedOrderByBatchParity(t *testing.T) {
 						stream, err := queryreducestream.NewReduceStream(request, schema, shards, chunkBytes)
 						require.NoError(t, err)
 						t.Cleanup(func() { require.NoError(t, stream.Close()) })
-						legacy := &fakeLegacyQueryClient{queryResult: &LegacyQueryResult{Stream: stream}}
-						task := newQueryScanFixture(t, legacy, request.Limit)
+						scanner := &fakeShardScanner{queryResult: &queryScanResult{Stream: stream}}
+						task := newQueryScanFixture(t, scanner, request.Limit)
 						task.GroupByFieldIds, task.Aggregates, task.OrderByFields = request.GroupByFieldIds, request.Aggregates, request.OrderByFields
 						task.schema.CollectionSchema = schema
 						require.NoError(t, task.Execute(t.Context()))
-						require.True(t, legacy.lastQueryRequest.AllowStreaming)
+						require.True(t, scanner.lastQueryRequest.AllowStreaming)
 						output := task.resultBuf.Collect()
 						require.Len(t, output, 1)
 						require.Equal(t, 4, queryutil.GetRowCount(output[0])) // Never truncate before ordering.
@@ -1140,7 +1157,7 @@ func TestQueryGroupedOrderByBatchParity(t *testing.T) {
 
 func TestQueryGroupedOrderByDrainErrors(t *testing.T) {
 	for _, tail := range []error{io.EOF, io.ErrUnexpectedEOF, context.Canceled, context.DeadlineExceeded} {
-		stream := &fakeLegacyQueryStream{recv: []fakeLegacyQueryRecv{
+		stream := &fakeScanQueryStream{recv: []fakeScanQueryRecv{
 			{chunk: newFinalQueryChunk([]int64{3, 2}, 10)},
 			{chunk: newFinalQueryChunk([]int64{1}, 20)},
 			{err: tail},
@@ -1149,8 +1166,8 @@ func TestQueryGroupedOrderByDrainErrors(t *testing.T) {
 			item.chunk.Ids = nil
 			item.chunk.FieldsData[0].FieldId = 100
 		}
-		legacy := &fakeLegacyQueryClient{queryResult: &LegacyQueryResult{Stream: stream}}
-		task := newQueryScanFixture(t, legacy, 1)
+		scanner := &fakeShardScanner{queryResult: &queryScanResult{Stream: stream}}
+		task := newQueryScanFixture(t, scanner, 1)
 		task.GroupByFieldIds = []int64{100}
 		task.OrderByFields = []*planpb.OrderByField{{FieldId: 100, Ascending: true}}
 		err := task.Execute(t.Context())
@@ -1168,7 +1185,7 @@ func TestQueryGroupedOrderByDrainErrors(t *testing.T) {
 		}
 		require.Equal(t, 3, stream.next)
 		require.Equal(t, 1, stream.closeCalls)
-		require.Equal(t, 1, legacy.queryCalled)
+		require.Equal(t, 1, scanner.queryCalled)
 	}
 }
 
@@ -1202,7 +1219,7 @@ func TestQueryConsumesElementChunks(t *testing.T) {
 	second.ElementLevel = true
 	second.ElementIndices = []*internalpb.ElementIndices{{Indices: []int32{1, 3}}}
 	task := newQueryScanFixture(t, nil, 4)
-	output, err := task.consumeQueryResultStream(&fakeLegacyQueryStream{recv: []fakeLegacyQueryRecv{
+	output, err := task.consumeQueryResultStream(&fakeScanQueryStream{recv: []fakeScanQueryRecv{
 		{chunk: &internalpb.RetrieveResults{Status: merr.Success(), ElementLevel: true}},
 		{chunk: first},
 		{chunk: second},
@@ -1228,7 +1245,7 @@ func TestQueryConsumesElementChunks(t *testing.T) {
 		} else {
 			invalid.ElementIndices = nil
 		}
-		_, err := task.consumeQueryResultStream(&fakeLegacyQueryStream{recv: []fakeLegacyQueryRecv{{chunk: first}, {chunk: invalid}}})
+		_, err := task.consumeQueryResultStream(&fakeScanQueryStream{recv: []fakeScanQueryRecv{{chunk: first}, {chunk: invalid}}})
 		require.ErrorContains(t, err, "element")
 	}
 }
@@ -1241,25 +1258,25 @@ func TestQueryRetriesCompleteStreamAttempt(t *testing.T) {
 		viewpb.ViewCode_VIEW_CODE_NOT_PRIMARY,
 	} {
 		t.Run(code.String(), func(t *testing.T) {
-			failed := &fakeLegacyQueryStream{recv: []fakeLegacyQueryRecv{
+			failed := &fakeScanQueryStream{recv: []fakeScanQueryRecv{
 				{chunk: newFinalQueryChunk([]int64{1}, 1)},
 				{err: streamViewError(code, "retry Query")},
 			}}
-			replacement := &fakeLegacyQueryStream{recv: []fakeLegacyQueryRecv{
+			replacement := &fakeScanQueryStream{recv: []fakeScanQueryRecv{
 				{chunk: newFinalQueryChunk([]int64{2, 3}, 2)},
 				{err: io.EOF},
 			}}
-			legacy := &fakeLegacyQueryClient{maxRetries: 2}
-			legacy.query = func(attempt int) (*LegacyQueryResult, error) {
+			scanner := &fakeShardScanner{maxRetries: 2}
+			scanner.query = func(attempt int) (*queryScanResult, error) {
 				if attempt == 1 {
-					return &LegacyQueryResult{Stream: failed}, nil
+					return &queryScanResult{Stream: failed}, nil
 				}
-				return &LegacyQueryResult{Stream: replacement}, nil
+				return &queryScanResult{Stream: replacement}, nil
 			}
-			task := newQueryScanFixture(t, legacy, 2)
+			task := newQueryScanFixture(t, scanner, 2)
 
 			require.NoError(t, task.Execute(context.Background()))
-			require.Equal(t, 2, legacy.queryCalled)
+			require.Equal(t, 2, scanner.queryCalled)
 			require.Equal(t, 1, failed.closeCalls)
 			require.Equal(t, 1, replacement.closeCalls)
 			require.Len(t, task.resultBuf.Collect(), 1)
@@ -1273,24 +1290,24 @@ func TestQueryRetriesCompleteStreamAttempt(t *testing.T) {
 func TestQueryRetriesUnavailableStream(t *testing.T) {
 	for _, afterChunk := range []bool{false, true} {
 		t.Run(fmt.Sprintf("after_chunk_%t", afterChunk), func(t *testing.T) {
-			failed := &fakeLegacyQueryStream{}
+			failed := &fakeScanQueryStream{}
 			if afterChunk {
-				failed.recv = append(failed.recv, fakeLegacyQueryRecv{chunk: newFinalQueryChunk([]int64{1}, 1)})
+				failed.recv = append(failed.recv, fakeScanQueryRecv{chunk: newFinalQueryChunk([]int64{1}, 1)})
 			}
-			failed.recv = append(failed.recv, fakeLegacyQueryRecv{err: status.Error(codes.Unavailable, "worker unavailable")})
-			replacement := &fakeLegacyQueryStream{recv: []fakeLegacyQueryRecv{{chunk: newFinalQueryChunk([]int64{2, 3}, 2)}, {err: io.EOF}}}
-			legacy := &fakeLegacyQueryClient{maxRetries: 2}
-			legacy.query = func(attempt int) (*LegacyQueryResult, error) {
+			failed.recv = append(failed.recv, fakeScanQueryRecv{err: status.Error(codes.Unavailable, "worker unavailable")})
+			replacement := &fakeScanQueryStream{recv: []fakeScanQueryRecv{{chunk: newFinalQueryChunk([]int64{2, 3}, 2)}, {err: io.EOF}}}
+			scanner := &fakeShardScanner{maxRetries: 2}
+			scanner.query = func(attempt int) (*queryScanResult, error) {
 				if attempt == 1 {
-					return &LegacyQueryResult{Stream: failed}, nil
+					return &queryScanResult{Stream: failed}, nil
 				}
-				return &LegacyQueryResult{Stream: replacement}, nil
+				return &queryScanResult{Stream: replacement}, nil
 			}
-			task := newQueryScanFixture(t, legacy, 2)
+			task := newQueryScanFixture(t, scanner, 2)
 			require.NoError(t, task.Execute(t.Context()))
-			require.Equal(t, 2, legacy.queryCalled)
-			require.Len(t, legacy.lastQueryRequest.RetryErrors, 1)
-			require.Equal(t, codes.Unavailable, status.Code(legacy.lastQueryRequest.RetryErrors[0]))
+			require.Equal(t, 2, scanner.queryCalled)
+			require.Len(t, scanner.lastQueryRequest.RetryErrors, 1)
+			require.Equal(t, codes.Unavailable, status.Code(scanner.lastQueryRequest.RetryErrors[0]))
 			require.Equal(t, 1, failed.closeCalls)
 			require.Equal(t, 1, replacement.closeCalls)
 			require.Len(t, task.resultBuf.Collect(), 1)
@@ -1313,20 +1330,20 @@ func TestQueryDoesNotRetryNonRetryableStreamError(t *testing.T) {
 		{name: "deadline exceeded", err: context.DeadlineExceeded},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			recv := make([]fakeLegacyQueryRecv, 0, 2)
+			recv := make([]fakeScanQueryRecv, 0, 2)
 			if tc.chunk != nil {
-				recv = append(recv, fakeLegacyQueryRecv{chunk: tc.chunk})
+				recv = append(recv, fakeScanQueryRecv{chunk: tc.chunk})
 			}
-			recv = append(recv, fakeLegacyQueryRecv{err: tc.err})
-			stream := &fakeLegacyQueryStream{recv: recv}
-			legacy := &fakeLegacyQueryClient{
+			recv = append(recv, fakeScanQueryRecv{err: tc.err})
+			stream := &fakeScanQueryStream{recv: recv}
+			scanner := &fakeShardScanner{
 				maxRetries:  3,
-				queryResult: &LegacyQueryResult{Stream: stream},
+				queryResult: &queryScanResult{Stream: stream},
 			}
-			task := newQueryScanFixture(t, legacy, 2)
+			task := newQueryScanFixture(t, scanner, 2)
 
 			require.Error(t, task.Execute(context.Background()))
-			require.Equal(t, 1, legacy.queryCalled)
+			require.Equal(t, 1, scanner.queryCalled)
 			require.Equal(t, 1, stream.closeCalls)
 			require.Empty(t, task.resultBuf.Collect())
 		})

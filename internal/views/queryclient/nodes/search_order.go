@@ -163,9 +163,8 @@ func (op *searchOrder) sortQueryResults(result *schemapb.SearchResultData, indic
 	return paginateSortedRows(indices, op.Offset, op.Limit), nil
 }
 
-// validateOrderByFields checks that all order_by fields exist in the result
-// Note: For dynamic fields, FieldName is "$meta" (set by proxy's default_limit_reducer from schema),
-// not the user-requested subfield name like "age". See frame.OrderByField struct comment for details.
+// validateOrderByFields checks the reduced columns against the ordering.
+// Dynamic subfields share the schema column "$meta". See frame.OrderByField.
 func (op *searchOrder) validateOrderByFields(result *schemapb.SearchResultData) error {
 	fieldNames := make(map[string]bool)
 	for _, field := range result.GetFieldsData() {
@@ -428,7 +427,7 @@ func (op *searchOrder) sortResultsByOrderByFields(result *schemapb.SearchResultD
 		}
 		idxI, idxJ := indices[i], indices[j]
 		for _, orderBy := range op.Fields {
-			// Use FieldName for lookup (e.g., "$meta" for dynamic fields, set by proxy reducer from schema)
+			// Dynamic fields use the shared "$meta" column.
 			field := fieldMap[orderBy.FieldName]
 			cmp, err := compareOrderByField(field, orderBy, idxI, idxJ, cache)
 			if err != nil {
@@ -503,7 +502,7 @@ func (op *searchOrder) sortGroupsByOrderByFields(result *schemapb.SearchResultDa
 		// Use actual data indices for comparison
 		dataIdxI, dataIdxJ := indices[groups[i].start], indices[groups[j].start]
 		for _, orderBy := range op.Fields {
-			// Use FieldName for lookup (e.g., "$meta" for dynamic fields, set by proxy reducer from schema)
+			// Dynamic fields use the shared "$meta" column.
 			field := fieldMap[orderBy.FieldName]
 			cmp, err := compareOrderByField(field, orderBy, dataIdxI, dataIdxJ, cache)
 			if err != nil {

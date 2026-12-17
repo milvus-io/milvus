@@ -2614,7 +2614,7 @@ func TestSearch_FunctionChainRerankMeta(t *testing.T) {
 					input.NumQueries, input.TopK, input.MetricType = task.GetNq(), task.GetTopk(), metric.L2
 					input.ResultData.TopK = task.GetTopk()
 				}
-				legacy := &fakeLegacyQueryClient{searchResult: &LegacySearchResult{Results: inputs}}
+				scanner := &fakeShardScanner{searchResult: &searchScanResult{Results: inputs}}
 				if enable {
 					children := make([]searchreducestream.ReduceStream, 0, len(inputs))
 					for _, input := range inputs {
@@ -2624,12 +2624,12 @@ func TestSearch_FunctionChainRerankMeta(t *testing.T) {
 					}
 					stream, err := searchreducestream.NewReduceStream(task.SearchRequest, children, 1)
 					require.NoError(t, err)
-					legacy.searchResult = &LegacySearchResult{Stream: stream}
+					scanner.searchResult = &searchScanResult{Stream: stream}
 				}
-				task.viewQueryClient = &fakeLegacyViewQueryClient{legacy: legacy}
+				task.scanner = scanner
 				require.NoError(t, params.Save(key, strconv.FormatBool(enable)))
 				require.NoError(t, task.Execute(ctx))
-				require.Equal(t, enable, legacy.lastSearchRequest.AllowStreaming)
+				require.Equal(t, enable, scanner.lastSearchRequest.AllowStreaming)
 				require.NoError(t, task.PostExecute(ctx))
 			}
 			require.True(t, proto.Equal(batch.result.GetResults(), streamed.result.GetResults()),
@@ -2677,15 +2677,15 @@ func TestSearch_FunctionChainRerankMeta(t *testing.T) {
 			plan := &planpb.PlanNode{}
 			require.NoError(t, proto.Unmarshal(task.SerializedExprPlan, plan))
 			require.Len(t, plan.GetScorers(), count)
-			legacy := &fakeLegacyQueryClient{searchResult: &LegacySearchResult{}}
-			task.viewQueryClient = &fakeLegacyViewQueryClient{legacy: legacy}
+			scanner := &fakeShardScanner{searchResult: &searchScanResult{}}
+			task.scanner = scanner
 			key := paramtable.Get().ProxyCfg.EnableReduceStream.Key
 			original := paramtable.Get().ProxyCfg.EnableReduceStream.GetValue()
 			t.Cleanup(func() { require.NoError(t, paramtable.Get().Save(key, original)) })
 			for _, enabled := range []bool{false, true} {
 				require.NoError(t, paramtable.Get().Save(key, strconv.FormatBool(enabled)))
 				require.NoError(t, task.executeByQueryView(ctx))
-				require.Equal(t, enabled, legacy.lastSearchRequest.AllowStreaming)
+				require.Equal(t, enabled, scanner.lastSearchRequest.AllowStreaming)
 			}
 		}
 	})
@@ -3149,10 +3149,10 @@ func TestSearch_HybridSubSearchFunctionChains(t *testing.T) {
 		old := item.GetValue()
 		t.Cleanup(func() { require.NoError(t, params.Save(item.Key, old)) })
 		require.NoError(t, params.Save(item.Key, "true"))
-		legacy := &fakeLegacyQueryClient{searchResult: &LegacySearchResult{SubStreams: streams}}
-		task.viewQueryClient = &fakeLegacyViewQueryClient{legacy: legacy}
+		scanner := &fakeShardScanner{searchResult: &searchScanResult{SubStreams: streams}}
+		task.scanner = scanner
 		require.NoError(t, task.executeByQueryView(ctx))
-		require.True(t, legacy.lastSearchRequest.AllowStreaming)
+		require.True(t, scanner.lastSearchRequest.AllowStreaming)
 		for i := range expected {
 			actual := task.reducedSubResults[i].GetResults()
 			require.True(t, proto.Equal(expected[i].GetResults(), actual),

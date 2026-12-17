@@ -84,8 +84,8 @@ func TestRerankStreamingMatchesBatch(t *testing.T) {
 				for _, chunkBytes := range []int{1, 256 * 1024} {
 					t.Run(fmt.Sprintf("%s/%s/offset_%d/bytes_%d", tc.name, metric, offset, chunkBytes), func(t *testing.T) {
 						ctx := context.Background()
-						legacy := &fakeLegacyQueryClient{}
-						task := newSearchScanFixture(t, legacy, 4)
+						scanner := &fakeShardScanner{}
+						task := newSearchScanFixture(t, scanner, 4)
 						task.ctx, task.IsIterator, task.Nq, task.Offset, task.MetricType = ctx, false, 2, offset, metric
 						task.schema = mustNewSchemaInfo(&schemapb.CollectionSchema{EnableDynamicField: true, Fields: []*schemapb.FieldSchema{
 							{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
@@ -187,7 +187,7 @@ func TestRerankStreamingMatchesBatch(t *testing.T) {
 
 						var batchShards []*internalpb.SearchResults
 						var vchannels []searchreducestream.ReduceStream
-						var leaves []*fakeLegacySearchStream
+						var leaves []*fakeScanSearchStream
 						info := reduce.NewReduceSearchResultInfo(2, 4).WithMetricType(metric)
 						for channel := int64(0); channel < 2; channel++ {
 							data := &schemapb.SearchResultData{NumQueries: 2, TopK: 4, Ids: &schemapb.IDs{}}
@@ -237,9 +237,9 @@ func TestRerankStreamingMatchesBatch(t *testing.T) {
 								batchWorkers = append(batchWorkers, proto.Clone(result).(*internalpb.SearchResults))
 								chunks, err := searchreducestream.SplitSearchResult(result, chunkBytes)
 								require.NoError(t, err)
-								leaf := &fakeLegacySearchStream{}
+								leaf := &fakeScanSearchStream{}
 								for _, chunk := range chunks {
-									leaf.recv = append(leaf.recv, fakeLegacySearchRecv{chunk: chunk})
+									leaf.recv = append(leaf.recv, fakeScanSearchRecv{chunk: chunk})
 								}
 								leaves = append(leaves, leaf)
 								workers = append(workers, leaf)
@@ -254,10 +254,10 @@ func TestRerankStreamingMatchesBatch(t *testing.T) {
 						stream, err := searchreducestream.NewReduceStream(task.SearchRequest, vchannels, chunkBytes)
 						require.NoError(t, err)
 						t.Cleanup(func() { require.NoError(t, stream.Close()) })
-						legacy.searchResult = &LegacySearchResult{Stream: stream}
+						scanner.searchResult = &searchScanResult{Stream: stream}
 						require.NoError(t, task.executeByQueryView(ctx))
 						require.Equal(t, newSearchScoreInfo(metric, len(tc.workerStages) > 0), task.reducedScoreInfo)
-						require.True(t, legacy.lastSearchRequest.AllowStreaming)
+						require.True(t, scanner.lastSearchRequest.AllowStreaming)
 						require.Empty(t, task.resultBuf.Collect())
 						for _, leaf := range leaves {
 							require.Equal(t, 1, leaf.closeCalls)

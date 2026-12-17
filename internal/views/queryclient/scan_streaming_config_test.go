@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/featureusage"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
+	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -45,7 +46,7 @@ func TestSearchStreamingConfigRefresh(t *testing.T) {
 			cfg := &params.ProxyCfg
 			oldBytes := cfg.ReduceStreamChunkBytes.GetValue()
 			t.Cleanup(func() { require.NoError(t, params.Save(cfg.ReduceStreamChunkBytes.Key, oldBytes)) })
-			legacy := &fakeLegacyQueryClient{}
+			scanner := &fakeShardScanner{}
 			for _, tc := range []struct {
 				enabled    bool
 				chunkBytes string
@@ -62,7 +63,7 @@ func TestSearchStreamingConfigRefresh(t *testing.T) {
 				{false, "0", 256 * 1024},
 			} {
 				wantStream := tc.enabled
-				task := newSearchScanFixture(t, legacy, 1)
+				task := newSearchScanFixture(t, scanner, 1)
 				require.NoError(t, params.Save(cfg.EnableReduceStream.Key, strconv.FormatBool(tc.enabled)))
 				require.NoError(t, params.Save(cfg.ReduceStreamChunkBytes.Key, tc.chunkBytes))
 				// Obsolete SDK parameters cannot override server configuration.
@@ -75,18 +76,18 @@ func TestSearchStreamingConfigRefresh(t *testing.T) {
 					task.rerankMeta = &legacyRerankMeta{}
 					task.SubReqs = []*internalpb.SubSearchRequest{{Nq: 1, Topk: 1, SearchType: internalpb.SearchType_PURE_ANN_SEARCH_NO_FILTER}}
 				}
-				legacy.searchResult = &LegacySearchResult{}
+				scanner.searchResult = &searchScanResult{}
 				if wantStream {
-					stream := &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{chunk: newFinalSearchChunk([]int64{1}, []float32{.9}, "channel")}}}
+					stream := &fakeScanSearchStream{recv: []fakeScanSearchRecv{{chunk: newFinalSearchChunk([]int64{1}, []float32{.9}, "channel")}}}
 					if hybrid {
-						legacy.searchResult.SubStreams = []searchreducestream.ReduceStream{stream}
+						scanner.searchResult.SubStreams = []searchreducestream.ReduceStream{stream}
 					} else {
-						legacy.searchResult.Stream = stream
+						scanner.searchResult.Stream = stream
 					}
 				}
 				require.NoError(t, task.Execute(context.Background()))
-				require.Equal(t, wantStream, legacy.lastSearchRequest.AllowStreaming, tc)
-				require.Equal(t, tc.wantBytes, legacy.lastSearchRequest.ReduceStreamChunkBytes)
+				require.Equal(t, wantStream, scanner.lastSearchRequest.AllowStreaming, tc)
+				require.Equal(t, tc.wantBytes, scanner.lastSearchRequest.ReduceStreamChunkBytes)
 				require.Equal(t, wantStream, task.reducedResult != nil || task.reducedSubResults != nil)
 				require.Equal(t, strconv.Itoa(tc.wantBytes), cfg.ReduceStreamChunkBytes.GetValue())
 			}
@@ -101,7 +102,7 @@ func TestQueryStreamingConfigRefresh(t *testing.T) {
 			cfg := &params.ProxyCfg
 			oldBytes := cfg.ReduceStreamChunkBytes.GetValue()
 			t.Cleanup(func() { require.NoError(t, params.Save(cfg.ReduceStreamChunkBytes.Key, oldBytes)) })
-			legacy := &fakeLegacyQueryClient{}
+			scanner := &fakeShardScanner{}
 			for _, tc := range []struct {
 				enabled    bool
 				chunkBytes string
@@ -118,7 +119,7 @@ func TestQueryStreamingConfigRefresh(t *testing.T) {
 				{false, "0", 256 * 1024},
 			} {
 				wantStream := tc.enabled && shape != "percentile"
-				task := newQueryScanFixture(t, legacy, 1)
+				task := newQueryScanFixture(t, scanner, 1)
 				if shape == "percentile" {
 					task.Aggregates = []*planpb.Aggregate{{Op: planpb.AggregateOp_percentile, FieldId: 101}}
 				}
@@ -142,13 +143,13 @@ func TestQueryStreamingConfigRefresh(t *testing.T) {
 					{Key: "enableReduceStream", Value: strconv.FormatBool(!tc.enabled)},
 					{Key: "reduceStreamChunkBytes", Value: "1"},
 				}
-				legacy.queryResult = &LegacyQueryResult{}
+				scanner.queryResult = &queryScanResult{}
 				if wantStream {
-					legacy.queryResult.Stream = &fakeLegacyQueryStream{recv: []fakeLegacyQueryRecv{{chunk: newFinalQueryChunk([]int64{1}, 10)}}}
+					scanner.queryResult.Stream = &fakeScanQueryStream{recv: []fakeScanQueryRecv{{chunk: newFinalQueryChunk([]int64{1}, 10)}}}
 				}
 				require.NoError(t, task.Execute(context.Background()))
-				require.Equal(t, wantStream, legacy.lastQueryRequest.AllowStreaming, tc)
-				require.Equal(t, tc.wantBytes, legacy.lastQueryRequest.ReduceStreamChunkBytes)
+				require.Equal(t, wantStream, scanner.lastQueryRequest.AllowStreaming, tc)
+				require.Equal(t, tc.wantBytes, scanner.lastQueryRequest.ReduceStreamChunkBytes)
 				require.Equal(t, wantStream, len(task.resultBuf.Collect()) > 0)
 				require.Equal(t, strconv.Itoa(tc.wantBytes), cfg.ReduceStreamChunkBytes.GetValue())
 			}
@@ -178,9 +179,9 @@ func TestStreamingConfigStableAcrossRetries(t *testing.T) {
 		} {
 			t.Run(operation+"/"+strconv.FormatBool(tc.enabled)+"/"+tc.chunkBytes+"->"+tc.refreshedBytes, func(t *testing.T) {
 				wantStream := tc.enabled
-				legacy := &fakeLegacyQueryClient{maxRetries: 2}
-				search := newSearchScanFixture(t, legacy, 1)
-				query := newQueryScanFixture(t, legacy, 1)
+				scanner := &fakeShardScanner{maxRetries: 2}
+				search := newSearchScanFixture(t, scanner, 1)
+				query := newQueryScanFixture(t, scanner, 1)
 				search.loadInfo, query.loadInfo = &loadCheckTestClient{}, &loadCheckTestClient{}
 				if operation == "Hybrid" {
 					search.IsIterator, search.IsAdvanced = false, true
@@ -193,29 +194,29 @@ func TestStreamingConfigStableAcrossRetries(t *testing.T) {
 				t.Cleanup(func() { require.NoError(t, params.Save(cfg.ReduceStreamChunkBytes.Key, oldBytes)) })
 				require.NoError(t, params.Save(cfg.EnableReduceStream.Key, strconv.FormatBool(tc.enabled)))
 				require.NoError(t, params.Save(cfg.ReduceStreamChunkBytes.Key, tc.chunkBytes))
-				legacy.search = func(attempt int) (*LegacySearchResult, error) {
-					require.Equal(t, wantStream, legacy.lastSearchRequest.AllowStreaming)
-					require.Equal(t, tc.wantBytes, legacy.lastSearchRequest.ReduceStreamChunkBytes)
+				scanner.search = func(attempt int) (*searchScanResult, error) {
+					require.Equal(t, wantStream, scanner.lastSearchRequest.AllowStreaming)
+					require.Equal(t, tc.wantBytes, scanner.lastSearchRequest.ReduceStreamChunkBytes)
 					require.NoError(t, params.Save(cfg.EnableReduceStream.Key, strconv.FormatBool(!tc.enabled)))
 					require.NoError(t, params.Save(cfg.ReduceStreamChunkBytes.Key, tc.refreshedBytes))
 					if attempt == 1 {
 						return nil, streamViewError(viewpb.ViewCode_VIEW_CODE_VIEW_NOT_FOUND, "retry")
 					}
-					stream := &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{chunk: newFinalSearchChunk([]int64{1}, []float32{.9}, "channel")}}}
+					stream := &fakeScanSearchStream{recv: []fakeScanSearchRecv{{chunk: newFinalSearchChunk([]int64{1}, []float32{.9}, "channel")}}}
 					if operation == "Hybrid" {
-						return &LegacySearchResult{SubStreams: []searchreducestream.ReduceStream{stream}}, nil
+						return &searchScanResult{SubStreams: []searchreducestream.ReduceStream{stream}}, nil
 					}
-					return &LegacySearchResult{Stream: stream}, nil
+					return &searchScanResult{Stream: stream}, nil
 				}
-				legacy.query = func(attempt int) (*LegacyQueryResult, error) {
-					require.Equal(t, wantStream, legacy.lastQueryRequest.AllowStreaming)
-					require.Equal(t, tc.wantBytes, legacy.lastQueryRequest.ReduceStreamChunkBytes)
+				scanner.query = func(attempt int) (*queryScanResult, error) {
+					require.Equal(t, wantStream, scanner.lastQueryRequest.AllowStreaming)
+					require.Equal(t, tc.wantBytes, scanner.lastQueryRequest.ReduceStreamChunkBytes)
 					require.NoError(t, params.Save(cfg.EnableReduceStream.Key, strconv.FormatBool(!tc.enabled)))
 					require.NoError(t, params.Save(cfg.ReduceStreamChunkBytes.Key, tc.refreshedBytes))
 					if attempt == 1 {
 						return nil, streamViewError(viewpb.ViewCode_VIEW_CODE_VIEW_NOT_FOUND, "retry")
 					}
-					return &LegacyQueryResult{Stream: &fakeLegacyQueryStream{recv: []fakeLegacyQueryRecv{{chunk: newFinalQueryChunk([]int64{1}, 10)}}}}, nil
+					return &queryScanResult{Stream: &fakeScanQueryStream{recv: []fakeScanQueryRecv{{chunk: newFinalQueryChunk([]int64{1}, 10)}}}}, nil
 				}
 				var err error
 				if operation == "Query" {
@@ -225,10 +226,10 @@ func TestStreamingConfigStableAcrossRetries(t *testing.T) {
 				}
 				if wantStream {
 					require.NoError(t, err)
-					require.Equal(t, 2, legacy.searchCalled+legacy.queryCalled)
+					require.Equal(t, 2, scanner.searchCalled+scanner.queryCalled)
 				} else {
 					require.Error(t, err)
-					require.Equal(t, 1, legacy.searchCalled+legacy.queryCalled)
+					require.Equal(t, 1, scanner.searchCalled+scanner.queryCalled)
 				}
 				require.Equal(t, tc.wantRefreshedBytes, cfg.ReduceStreamChunkBytes.GetAsInt())
 			})
@@ -238,8 +239,8 @@ func TestStreamingConfigStableAcrossRetries(t *testing.T) {
 
 func TestStreamingConfigAllowsQueryScan(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
-		legacy := &fakeLegacyQueryClient{queryResult: &LegacyQueryResult{}}
-		query := newQueryScanFixture(t, legacy, 1)
+		scanner := &fakeShardScanner{queryResult: &queryScanResult{}}
+		query := newQueryScanFixture(t, scanner, 1)
 		cfg := &paramtable.Get().ProxyCfg.EnableReduceStream
 		old := cfg.GetValue()
 		t.Cleanup(func() { require.NoError(t, paramtable.Get().Save(cfg.Key, old)) })
@@ -254,7 +255,7 @@ func TestStreamingConfigAllowsQueryScan(t *testing.T) {
 		require.NoError(t, proto.Unmarshal(query.SerializedExprPlan, &plan))
 		require.NotEmpty(t, plan.GetQuerynodeFunctionChains())
 		require.NoError(t, query.Execute(t.Context()))
-		require.Equal(t, enabled, legacy.lastQueryRequest.AllowStreaming)
+		require.Equal(t, enabled, scanner.lastQueryRequest.AllowStreaming)
 	}
 }
 
@@ -347,31 +348,31 @@ func TestStreamingConfigLeavesRetainedPlansOnBatch(t *testing.T) {
 	lookup := mockey.Mock((*loadCheckTestClient).GetQueryViewLoadInfo).Return(
 		&querypb.GetQueryViewLoadInfoResponse{Status: merr.Success()}, nil).Build()
 	defer lookup.UnPatch()
-	for _, plans := range [][]ShardPlan{{}, {{Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 10}}}} {
-		legacy := &fakeLegacyQueryClient{maxRetries: 2, err: streamViewError(viewpb.ViewCode_VIEW_CODE_VIEW_NOT_FOUND, "do not retry requery")}
-		task := newQueryScanFixture(t, legacy, 1)
+	for _, plans := range [][]frame.ShardPlan{{}, {{Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 10}}}} {
+		scanner := &fakeShardScanner{maxRetries: 2, err: streamViewError(viewpb.ViewCode_VIEW_CODE_VIEW_NOT_FOUND, "do not retry requery")}
+		task := newQueryScanFixture(t, scanner, 1)
 		task.loadInfo = &loadCheckTestClient{}
 		task.queryViewPlans = plans
 		require.Error(t, task.Execute(context.Background()))
-		require.Equal(t, 1, legacy.queryCalled)
-		require.Equal(t, plans, legacy.lastQueryRequest.Plans)
-		require.False(t, legacy.lastQueryRequest.AllowStreaming)
+		require.Equal(t, 1, scanner.queryCalled)
+		require.Equal(t, plans, scanner.lastQueryRequest.Plans)
+		require.False(t, scanner.lastQueryRequest.AllowStreaming)
 	}
 }
 
 func TestStreamingResultsPreservePlanExecutionSummary(t *testing.T) {
-	plan := ShardPlan{ExecutionSummary: &viewpb.ExecutionSummary{GlobalOptimizer: &viewpb.GlobalOptimizerExecutionSummary{
+	plan := frame.ShardPlan{ExecutionSummary: &viewpb.ExecutionSummary{GlobalOptimizer: &viewpb.GlobalOptimizerExecutionSummary{
 		Flags: 1 << viewpb.GlobalOptimizerExecutionSummary_PrunedByScalarFiltering,
 	}}}
 	bit, _ := featureusage.ExecBit(featureusage.FeatureSegmentPrune)
-	legacy := &fakeLegacyQueryClient{
-		searchResult: &LegacySearchResult{Plans: []ShardPlan{plan}, Stream: &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{chunk: newFinalSearchChunk([]int64{1}, []float32{.9}, "channel")}}}},
-		queryResult:  &LegacyQueryResult{Plans: []ShardPlan{plan}, Stream: &fakeLegacyQueryStream{recv: []fakeLegacyQueryRecv{{chunk: newFinalQueryChunk([]int64{1}, 10)}}}},
+	scanner := &fakeShardScanner{
+		searchResult: &searchScanResult{Plans: []frame.ShardPlan{plan}, Stream: &fakeScanSearchStream{recv: []fakeScanSearchRecv{{chunk: newFinalSearchChunk([]int64{1}, []float32{.9}, "channel")}}}},
+		queryResult:  &queryScanResult{Plans: []frame.ShardPlan{plan}, Stream: &fakeScanQueryStream{recv: []fakeScanQueryRecv{{chunk: newFinalQueryChunk([]int64{1}, 10)}}}},
 	}
-	search := newSearchScanFixture(t, legacy, 1)
+	search := newSearchScanFixture(t, scanner, 1)
 	require.NoError(t, search.Execute(t.Context()))
 	require.Equal(t, bit, search.reducedFeatureBits&bit)
-	query := newQueryScanFixture(t, legacy, 1)
+	query := newQueryScanFixture(t, scanner, 1)
 	require.NoError(t, query.Execute(t.Context()))
 	var featureBits uint64
 	query.resultBuf.Range(func(result *internalpb.RetrieveResults) bool {

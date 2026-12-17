@@ -866,7 +866,7 @@ func TestExecuteDQLRetriesSearchByPKWhenMainDQLQueueIsFull(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := NewExecuteDQLTestProxy(t, 1, 1)
 		client := attachProxySearch(t, p, searchByPKTestSchema(true))
-		lookup := searchByPKLookup(t, client, []int64{1}, nil, []bool{false})
+		searchByPKLookup(t, client, []int64{1}, nil, []bool{false})
 		p.sched.DqQueue.SetMaxTaskNum(0)
 		items := []ExecuteDQLPrepare{func(context.Context) (*milvuspb.SearchRequest, error) {
 			return searchByPKRequest([]int64{1}), nil
@@ -890,7 +890,7 @@ func TestExecuteDQLRetriesSearchByPKWhenMainDQLQueueIsFull(t *testing.T) {
 		<-done
 		require.NoError(t, err)
 		require.EqualValues(t, 2, attempts.Load())
-		require.Equal(t, 1, lookup.Times(), "the rejected admission must not run the nested lookup")
+		require.EqualValues(t, 1, client.QueryCalls.Load(), "the rejected admission must not run the nested lookup")
 		require.Len(t, results, 1)
 		require.NoError(t, merr.Error(results[0].GetStatus()))
 		require.Equal(t, []int64{0}, results[0].GetSearch().GetResults().GetTopks())

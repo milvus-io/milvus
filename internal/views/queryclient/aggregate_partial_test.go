@@ -1,4 +1,4 @@
-package queryclient_test
+package queryclient
 
 import (
 	"testing"
@@ -9,7 +9,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/agg"
 	"github.com/milvus-io/milvus/internal/featureusage"
-	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/internal/views/queryclient/dag"
 	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
 	"github.com/milvus-io/milvus/internal/views/queryclient/nodes"
@@ -44,7 +43,7 @@ func TestAggregatePartialAcrossEmptyShard(t *testing.T) {
 			require.NoError(t, err)
 			outputMap, err := agg.NewAggregationFieldMap([]string{tc.op + "(pk)"}, nil, operators)
 			require.NoError(t, err)
-			request := &queryclient.LegacyQueryRequest{Schema: schema, Req: &internalpb.RetrieveRequest{Aggregates: agg.AggregatesToPB(operators)}}
+			request := &queryScanRequest{Schema: schema, Req: &internalpb.RetrieveRequest{Aggregates: agg.AggregatesToPB(operators)}}
 			var builder dag.Builder
 			input := dag.AddInput[*frame.QueryBatch](&builder, "input")
 			grouped := dag.Add(&builder, nodes.QueryGroupAggNode("aggregate", input, nodes.GroupSpec{
@@ -54,12 +53,12 @@ func TestAggregatePartialAcrossEmptyShard(t *testing.T) {
 			graph, err := builder.Build(output.NodeID())
 			require.NoError(t, err)
 			executor := dag.NewExecutor(dag.ExecConfig{})
-			plans := []queryclient.ShardPlan{
+			plans := []frame.ShardPlan{
 				{ShardID: qviews.ShardID{VChannel: "empty_1v0", ReplicaID: 1}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 100}, ExecutionSummary: &viewpb.ExecutionSummary{GlobalOptimizer: &viewpb.GlobalOptimizerExecutionSummary{Flags: 1 << viewpb.GlobalOptimizerExecutionSummary_PrunedByScalarFiltering}}},
 				{ShardID: qviews.ShardID{VChannel: "values_1v0", ReplicaID: 1}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 110}},
 			}
 			for _, emptyFirst := range []bool{true, false} {
-				collector := queryclient.NewLegacyQueryCollectorForTest()
+				collector := newShardQueryCollector()
 				for _, values := range tc.workers {
 					response := &internalpb.RetrieveResults{ScannedTotalBytes: 10, CostAggregation: &internalpb.CostAggregation{TotalRelatedDataSize: 20}}
 					for _, value := range values {
@@ -70,7 +69,7 @@ func TestAggregatePartialAcrossEmptyShard(t *testing.T) {
 				ordered := plans
 				emptyIndex := 0
 				if !emptyFirst {
-					ordered = []queryclient.ShardPlan{plans[1], plans[0]}
+					ordered = []frame.ShardPlan{plans[1], plans[0]}
 					emptyIndex = 1
 				}
 				shards, err := collector.Reduce(t.Context(), request, ordered)

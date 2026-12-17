@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
@@ -194,8 +193,8 @@ func TestSearchGroupByStreamingPreservesBatchLocalPruning(t *testing.T) {
 }
 
 func TestSearchGroupByStreamingOrderByAppliesOffsetAfterSorting(t *testing.T) {
-	legacy := &fakeLegacyQueryClient{}
-	task := newSearchScanFixture(t, legacy, 3)
+	scanner := &fakeShardScanner{}
+	task := newSearchScanFixture(t, scanner, 3)
 	task.IsIterator = false
 	task.Offset, task.GroupSize = 1, 2
 	task.GroupByFieldIds = []int64{101}
@@ -213,16 +212,16 @@ func TestSearchGroupByStreamingOrderByAppliesOffsetAfterSorting(t *testing.T) {
 		{21, .80, int64(20)},
 	}}, false)
 	input.ResultData.FieldsData[0].FieldName = "value"
-	patch := mockey.Mock((*fakeLegacyQueryClient).Search).To(func(_ *fakeLegacyQueryClient, _ context.Context, req *LegacySearchRequest) (*LegacySearchResult, error) {
+	scanner.search = func(int) (*searchScanResult, error) {
+		req := scanner.lastSearchRequest
 		require.True(t, req.AllowStreaming)
 		require.Zero(t, req.Req.GetOffset())
 		chunks, err := searchreducestream.SplitSearchResult(input, 1)
 		require.NoError(t, err)
 		stream, err := searchreducestream.NewReduceStream(req.Req, []searchreducestream.ReduceStream{&searchTaskReduceStream{chunks: chunks}}, 1)
 		require.NoError(t, err)
-		return &LegacySearchResult{Stream: stream}, nil
-	}).Build()
-	defer patch.UnPatch()
+		return &searchScanResult{Stream: stream}, nil
+	}
 	require.NoError(t, task.executeByQueryView(context.Background()))
 	require.True(t, proto.Equal(request, task.SearchRequest), "the original request must keep its offset")
 	require.Equal(t, []int64{6}, task.reducedResult.GetResults().GetTopks())

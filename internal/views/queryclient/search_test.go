@@ -71,13 +71,13 @@ func booksSearch(t *testing.T) *SearchRequest {
 	}
 }
 
-func searchRows(rows ...*internalpb.SearchResults) *LegacySearchResult {
-	return &LegacySearchResult{Results: rows, Plans: []ShardPlan{}}
+func searchRows(rows ...*internalpb.SearchResults) *searchScanResult {
+	return &searchScanResult{Results: rows, Plans: []frame.ShardPlan{}}
 }
 
-func scanSearch(t *testing.T, scan func(*LegacySearchRequest) (*LegacySearchResult, error)) {
+func scanSearch(t *testing.T, scan func(*searchScanRequest) (*searchScanResult, error)) {
 	t.Helper()
-	patch := mockey.Mock((*legacyClient).Search).To(func(_ context.Context, r *LegacySearchRequest) (*LegacySearchResult, error) { return scan(r) }).Build()
+	patch := mockey.Mock((*shardScanner).scanSearch).To(func(_ context.Context, r *searchScanRequest) (*searchScanResult, error) { return scan(r) }).Build()
 	t.Cleanup(func() { patch.UnPatch() })
 }
 
@@ -95,7 +95,7 @@ func TestStandaloneSearchOnView(t *testing.T) {
 	row.ScannedTotalBytes = 55
 	row.CostAggregation = &internalpb.CostAggregation{TotalRelatedDataSize: 81}
 	service := &fakeViewQueryServiceClient{searchResponse: &viewpb.SearchOnViewResponse{LegacyResults: row}}
-	client := NewViewQueryClient(ViewQueryClientConfig{MetadataProvider: host}, planner, service, &legacyResolver{vchannels: meta.VChannels})
+	client := NewViewQueryClient(ViewQueryClientConfig{MetadataProvider: host}, planner, service, &scanResolver{vchannels: meta.VChannels})
 	defer client.Close()
 	req := booksSearch(t)
 	req.Offset, req.RoundDecimal = 1, 2
@@ -146,7 +146,7 @@ func TestStandaloneSearchStreamIterator(t *testing.T) {
 	req.Time.BeginTs = 123456789
 	req.RoundDecimal = 1
 	first := true
-	scanSearch(t, func(r *LegacySearchRequest) (*LegacySearchResult, error) {
+	scanSearch(t, func(r *searchScanRequest) (*searchScanResult, error) {
 		assert.True(t, r.AllowStreaming)
 		assert.EqualValues(t, 123456789, r.BarrierMVCC)
 		assert.Equal(t, r.BarrierMVCC, r.Req.MvccTimestamp)
@@ -161,7 +161,7 @@ func TestStandaloneSearchStreamIterator(t *testing.T) {
 			return searchRows(), nil
 		}
 		first = false
-		return &LegacySearchResult{Stream: &fakeSearchStream{recv: []fakeSearchStreamRecv{{chunk: newTestSearchChunk(2, []int64{1}, []float32{.813})}}}}, nil
+		return &searchScanResult{Stream: &fakeSearchStream{recv: []fakeSearchStreamRecv{{chunk: newTestSearchChunk(2, []int64{1}, []float32{.813})}}}}, nil
 	})
 	out, err := c.Search(t.Context(), req)
 	require.NoError(t, err)
@@ -199,7 +199,7 @@ func TestStandaloneSearchHybrid(t *testing.T) {
 				req.SubRequests = append(req.SubRequests, req.SubSearchRequest)
 			}
 			req.Rerank = &RerankRequest{Strategy: "rrf", Params: []byte(`{"k":60}`)}
-			scanSearch(t, func(r *LegacySearchRequest) (*LegacySearchResult, error) {
+			scanSearch(t, func(r *searchScanRequest) (*searchScanResult, error) {
 				assert.True(t, r.Req.IsAdvanced)
 				assert.Len(t, r.Req.SubReqs, count)
 				result := &internalpb.SearchResults{IsAdvanced: true, NumQueries: 1}
@@ -227,8 +227,8 @@ func TestStandaloneSearchRetainedUsage(t *testing.T) {
 	require.NoError(t, params.Save(key, "always"))
 	meta := searchCollection(t, 0)
 	attempts := 0
-	plans := []ShardPlan{{ShardID: qviews.ShardID{VChannel: "books_55v0", ReplicaID: 1}}}
-	c := booksClient(t, meta, func(r *LegacyQueryRequest) (*LegacyQueryResult, error) {
+	plans := []frame.ShardPlan{{ShardID: qviews.ShardID{VChannel: "books_55v0", ReplicaID: 1}}}
+	c := booksClient(t, meta, func(r *queryScanRequest) (*queryScanResult, error) {
 		assert.Equal(t, plans, r.Plans)
 		assert.Same(t, meta.Schema.CollectionSchema, r.Schema)
 		assert.False(t, r.AllowStreaming)
@@ -241,14 +241,14 @@ func TestStandaloneSearchRetainedUsage(t *testing.T) {
 		rows.CostAggregation = &internalpb.CostAggregation{QueryReadUsage: &internalpb.QueryReadUsage{DataBytes: 10}}
 		return scanResult(rows), nil
 	})
-	scanSearch(t, func(r *LegacySearchRequest) (*LegacySearchResult, error) {
+	scanSearch(t, func(r *searchScanRequest) (*searchScanResult, error) {
 		attempts++
 		assert.False(t, r.AllowStreaming)
 		assert.True(t, r.Req.CollectSearchReadUsage)
 		row := newTestSearchChunk(1, []int64{1}, []float32{.55})
 		row.SearchReadUsage = &internalpb.QueryReadUsage{DataBytes: 40}
 		row.ScannedTotalBytes = 41
-		return &LegacySearchResult{Results: []*internalpb.SearchResults{row}, Plans: plans}, nil
+		return &searchScanResult{Results: []*internalpb.SearchResults{row}, Plans: plans}, nil
 	})
 	req := booksSearch(t)
 	req.TopK = 1
@@ -293,7 +293,7 @@ func TestStandaloneSearchByPK(t *testing.T) {
 			enableQueryStream(t, false)
 			meta := searchCollection(t, 10)
 			lookups, scans := 0, 0
-			c := booksClient(t, meta, func(r *LegacyQueryRequest) (*LegacyQueryResult, error) {
+			c := booksClient(t, meta, func(r *queryScanRequest) (*queryScanResult, error) {
 				lookups++
 				assert.ElementsMatch(t, []int64{common.TimeStampField, 100, 102}, r.Req.OutputFieldsId)
 				return scanResult(tc.rows), nil
@@ -316,7 +316,7 @@ func TestStandaloneSearchByPK(t *testing.T) {
 			if tc.agg {
 				req.SearchAgg = &commonpb.SearchAggregationSpec{Fields: []string{"tenant"}, Size: 2, SearchSize: 2, TopHits: &commonpb.TopHitsSpec{Size: 1}}
 			}
-			scanSearch(t, func(r *LegacySearchRequest) (*LegacySearchResult, error) {
+			scanSearch(t, func(r *searchScanRequest) (*searchScanResult, error) {
 				scans++
 				assert.EqualValues(t, 2, r.Req.Nq)
 				assert.Equal(t, scans == 1, r.Req.GetIsTopkReduce())
@@ -380,7 +380,7 @@ func TestStandaloneSearchFallbackRecall(t *testing.T) {
 		return dag.Continue(&frame.PackedPlaceholder{Source: frame.PlaceholderFromEmbedding, CollectionID: r.CollectionID, SchemaVersion: r.SchemaVersion, Nq: 1, ValidNQ: 1, OrigNQ: 1, PlaceholderGroup: []byte("cached")}), nil
 	}).Build()
 	defer patch.UnPatch()
-	scanSearch(t, func(r *LegacySearchRequest) (*LegacySearchResult, error) {
+	scanSearch(t, func(r *searchScanRequest) (*searchScanResult, error) {
 		assert.Equal(t, []byte("cached"), r.Req.PlaceholderGroup)
 		row := newTestSearchChunk(2, []int64{3, 4}, []float32{.9, .8})
 		if r.Req.IsTopkReduce {
@@ -433,7 +433,7 @@ func TestStandaloneSearchRefreshDuringRecall(t *testing.T) {
 		return dag.Continue(&frame.PackedPlaceholder{Source: frame.PlaceholderFromEmbedding, CollectionID: r.CollectionID, SchemaVersion: r.SchemaVersion, Nq: 1, ValidNQ: 1, OrigNQ: 1, PlaceholderGroup: []byte{byte(r.SchemaVersion)}}), nil
 	}).Build()
 	defer patch.UnPatch()
-	scanSearch(t, func(r *LegacySearchRequest) (*LegacySearchResult, error) {
+	scanSearch(t, func(r *searchScanRequest) (*searchScanResult, error) {
 		scanned = append(scanned, r.Req.SchemaVersion)
 		assert.Equal(t, []byte{byte(r.Req.SchemaVersion)}, r.Req.PlaceholderGroup)
 		assert.Equal(t, len(scanned) == 1, r.Req.IsTopkReduce)
@@ -475,12 +475,12 @@ func TestStandaloneSearchByPKRefresh(t *testing.T) {
 	req.IDs = booksRows(1, 2, 3).Ids
 	req.PlaceholderGroup = nil
 	req.AllowOptimizedSearch = true
-	fetch := mockey.Mock((*legacyClient).Query).To(func(_ context.Context, r *LegacyQueryRequest) (*LegacyQueryResult, error) {
+	fetch := mockey.Mock((*shardScanner).scanQuery).To(func(_ context.Context, r *queryScanRequest) (*queryScanResult, error) {
 		return scanResult(lookupVectors([]bool{true, false, false}, float32(r.Req.SchemaVersion), 10)), nil
 	}).Build()
 	defer fetch.UnPatch()
 	var optimized []bool
-	scanSearch(t, func(r *LegacySearchRequest) (*LegacySearchResult, error) {
+	scanSearch(t, func(r *searchScanRequest) (*searchScanResult, error) {
 		optimized = append(optimized, r.Req.IsTopkReduce)
 		ph := &commonpb.PlaceholderGroup{}
 		assert.NoError(t, proto.Unmarshal(r.Req.PlaceholderGroup, ph))
@@ -521,7 +521,7 @@ func TestStandaloneSearchAutoLoadAndIterator(t *testing.T) {
 		defer func() { admitted = false }()
 		return run(ctx)
 	}
-	scanSearch(t, func(r *LegacySearchRequest) (*LegacySearchResult, error) {
+	scanSearch(t, func(r *searchScanRequest) (*searchScanResult, error) {
 		assert.True(t, admitted)
 		switch attempts {
 		case 1:
@@ -562,7 +562,7 @@ func TestStandaloneSearchExplainPlanOnly(t *testing.T) {
 	}
 	embed := mockey.Mock(nodes.EmbeddingNode.Embed).Return(dag.Result[*frame.PackedPlaceholder]{}, merr.ErrServiceInternal).Build()
 	defer embed.UnPatch()
-	scan := mockey.Mock((*legacyClient).Search).Return(nil, merr.ErrServiceInternal).Build()
+	scan := mockey.Mock((*shardScanner).scanSearch).Return(nil, merr.ErrServiceInternal).Build()
 	defer scan.UnPatch()
 	plan, err := c.ExplainSearch(t.Context(), req)
 	require.NoError(t, err)

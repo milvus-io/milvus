@@ -51,14 +51,14 @@ import (
 // they stay nil and an explain that reached them would panic the test.
 type explainTestNode struct {
 	cache  metacache.Cache
-	client queryclient.Client
+	client queryclient.ViewQueryClient
 }
 
-func (n *explainTestNode) ViewQueryClient() queryclient.Client  { return n.client }
-func (n *explainTestNode) GetMetaCache() metacache.Cache        { return n.cache }
-func (n *explainTestNode) MixCoord() types.MixCoordClient       { return nil }
-func (n *explainTestNode) ChMgr() channelmgr.ChannelsMgr        { return nil }
-func (n *explainTestNode) TsoAllocator() taskmodel.TsoAllocator { return nil }
+func (n *explainTestNode) ViewQueryClient() queryclient.ViewQueryClient { return n.client }
+func (n *explainTestNode) GetMetaCache() metacache.Cache                { return n.cache }
+func (n *explainTestNode) MixCoord() types.MixCoordClient               { return nil }
+func (n *explainTestNode) ChMgr() channelmgr.ChannelsMgr                { return nil }
+func (n *explainTestNode) TsoAllocator() taskmodel.TsoAllocator         { return nil }
 
 func (n *explainTestNode) CheckClusterPrivilege(_ context.Context, _ interface{}, _, _ string) error {
 	return nil
@@ -69,7 +69,9 @@ var _ taskmodel.TaskNode = (*explainTestNode)(nil)
 func TestExplainSearch(t *testing.T) {
 	ctx := context.TODO()
 	node := &explainTestNode{cache: newTestCache()}
-	node.client = dqlReadHost{cache: node.cache, partitions: true}.client(t)
+	cfg := dqlReadHost{cache: node.cache, partitions: true}.config()
+	node.client = queryclient.NewViewQueryClient(cfg, nil, nil, nil)
+	defer node.client.Close()
 	collName := "explain_search" + funcutil.GenRandomStr()
 	schema := mustNewSchemaInfo(constructCollectionSchema(testInt64Field, testFloatVecField, testVecDim, collName))
 	// A second collection whose vector field is filled by a text embedding

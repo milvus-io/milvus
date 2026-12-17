@@ -23,6 +23,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 
+	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -37,7 +38,7 @@ func (s *shardViewQueryClient) replicaSelectionConfig() ReplicaSelectionConfig {
 	return s.selectionConfig().normalized()
 }
 
-func (s *shardViewQueryClient) searchWithReplicaSelection(ctx context.Context, req *ShardSearchRequest, cfg ReplicaSelectionConfig) (*ShardPlan, error) {
+func (s *shardViewQueryClient) searchWithReplicaSelection(ctx context.Context, req *shardSearchRequest, cfg ReplicaSelectionConfig) (*frame.ShardPlan, error) {
 	key := replicaPolicyKey{channel: req.VChannel, class: "search/" + req.Req.ConsistencyLevel.String()}
 	return s.executeAdaptiveShard(ctx, key, req.Req.CollectionID, cfg, len(req.retryErrors) > 0, req.commit, func(observation *replicaObservation) *shardExecParams {
 		client := *s
@@ -46,7 +47,7 @@ func (s *shardViewQueryClient) searchWithReplicaSelection(ctx context.Context, r
 	})
 }
 
-func (s *shardViewQueryClient) queryWithReplicaSelection(ctx context.Context, req *ShardQueryRequest, cfg ReplicaSelectionConfig) (*ShardPlan, error) {
+func (s *shardViewQueryClient) queryWithReplicaSelection(ctx context.Context, req *shardQueryRequest, cfg ReplicaSelectionConfig) (*frame.ShardPlan, error) {
 	key := replicaPolicyKey{channel: req.VChannel, class: "query/" + req.Req.ConsistencyLevel.String()}
 	return s.executeAdaptiveShard(ctx, key, req.Req.CollectionID, cfg, len(req.retryErrors) > 0, req.commit, func(observation *replicaObservation) *shardExecParams {
 		client := *s
@@ -79,7 +80,7 @@ type adaptiveReplicaResult struct {
 	blocked   bool
 }
 
-func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key replicaPolicyKey, collectionID int64, cfg ReplicaSelectionConfig, retryRound bool, commit func(branchResult) error, newAttempt func(*replicaObservation) *shardExecParams) (*ShardPlan, error) {
+func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key replicaPolicyKey, collectionID int64, cfg ReplicaSelectionConfig, retryRound bool, commit func(branchResult) error, newAttempt func(*replicaObservation) *shardExecParams) (*frame.ShardPlan, error) {
 	// Single-replica traffic can also reclaim state left by retired multi-replica channels.
 	s.selection.maybeCleanup(time.Now())
 	route, err := s.replicas.route(key.channel)

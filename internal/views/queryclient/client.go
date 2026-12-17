@@ -31,14 +31,16 @@ import (
 )
 
 // ViewQueryClient binds schema-independent requests and owns read recovery.
-// Client keeps the legacy scanner available while callers migrate.
 type ViewQueryClient interface {
-	Client
 	Search(ctx context.Context, req *SearchRequest) (*frame.SearchResponse, error)
 	Query(ctx context.Context, req *QueryRequest) (*frame.QueryResponse, error)
 	ExplainSearch(ctx context.Context, req *SearchRequest) (*planparserv2.PlanExplanation, error)
 	Statistics(ctx context.Context, req *StatisticsRequest) (int64, error)
+	// HasAvailableReplicas waits for discovery on each channel and returns
+	// false as soon as an initialized directory has no candidates.
 	HasAvailableReplicas(ctx context.Context, vchannels []string) (bool, error)
+	// Close releases replica subscriptions and wakes waiting reads.
+	Close() error
 }
 
 type ShardResolver = resolver.ShardResolver
@@ -113,26 +115,29 @@ type ViewQueryClientConfig struct {
 }
 
 type viewQueryClient struct {
-	legacyOnlyClient
+	scanner  *shardScanner
 	cfg      ViewQueryClientConfig
 	executor *dag.Executor
 }
 
-// NewViewQueryClient shares a single shard client and replica watch directory
-// with Legacy. Close releases the subscriptions. Injected services stay owned
-// by the host.
+// NewViewQueryClient shares one shard scanner and replica directory across
+// reads. The host retains ownership of the injected services and resolver.
 func NewViewQueryClient(cfg ViewQueryClientConfig, planClient QueryPlanClient, queryClient ViewQueryServiceClient, resolver ShardResolver) ViewQueryClient {
 	return &viewQueryClient{
-		legacyOnlyClient: legacyOnlyClient{legacy: newLegacyClient(cfg, planClient, queryClient, resolver)},
-		cfg:              cfg,
-		executor:         dag.NewExecutor(dag.ExecConfig{CostMerger: frame.StorageCostMerger}),
+		scanner:  newShardScanner(cfg, planClient, queryClient, resolver),
+		cfg:      cfg,
+		executor: dag.NewExecutor(dag.ExecConfig{CostMerger: frame.StorageCostMerger}),
 	}
 }
 
 func (c *viewQueryClient) HasAvailableReplicas(ctx context.Context, vchannels []string) (bool, error) {
-	return c.legacy.HasAvailableReplicas(ctx, vchannels)
+	return c.scanner.hasAvailableReplicas(ctx, vchannels)
 }
 
 func (c *viewQueryClient) Statistics(ctx context.Context, req *StatisticsRequest) (int64, error) {
-	return c.legacy.Statistics(ctx, req.CollectionID, &viewpb.StatisticsRequest{PartitionIds: req.PartitionIDs}, req.BarrierMVCC)
+	return c.scanner.statistics(ctx, req.CollectionID, &viewpb.StatisticsRequest{PartitionIds: req.PartitionIDs}, req.BarrierMVCC)
+}
+
+func (c *viewQueryClient) Close() error {
+	return c.scanner.shardClient.replicas.Close()
 }

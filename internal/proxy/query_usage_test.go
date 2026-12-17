@@ -35,6 +35,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/extension"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/ratelimitutil"
@@ -60,7 +61,7 @@ func TestQueryReportsOneUsageValue(t *testing.T) {
 	t.Cleanup(func() { rateCol = previousRateCollector })
 
 	mockey.PatchConvey("only a successful Query emits usage", t, func() {
-		node := &Proxy{viewQueryClient: struct{ queryclient.Client }{}}
+		node := &Proxy{viewQueryClient: struct{ queryclient.ViewQueryClient }{}}
 		request := &milvuspb.QueryRequest{DbName: t.Name(), CollectionName: "collection"}
 		t.Cleanup(func() { metrics.CleanupProxyDBMetrics(paramtable.GetNodeID(), request.GetDbName()) })
 		reporter := &queryUsageReporter{}
@@ -143,19 +144,23 @@ func TestSearchReportsOneUsageValue(t *testing.T) {
 		attempts := 0
 		var fail error
 		ids := &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{3}}}}
-		mockey.Mock(mockey.GetMethod(client.Legacy(), "Search")).To(func(ctx context.Context, r *queryclient.LegacySearchRequest) (*queryclient.LegacySearchResult, error) {
+		client.Plan = func(_ context.Context, r *viewpb.GetQueryPlanRequest, plan *viewpb.QueryPlan) error {
+			assert.NotNil(t, r.GetLegacySearchRequest(), "retained Query must skip planning")
+			plan.Version.QueryVersion = int64(attempts + 1)
+			return nil
+		}
+		client.Search = func(ctx context.Context, r *viewpb.SearchOnViewRequest) (*internalpb.SearchResults, error) {
 			attempts++
 			assert.NotNil(t, querymeter.SearchUsageFromContext(ctx))
-			assert.True(t, r.Req.CollectSearchReadUsage)
-			assert.False(t, r.AllowStreaming)
+			assert.True(t, r.GetLegacyReq().GetCollectSearchReadUsage())
 			data := &schemapb.SearchResultData{NumQueries: 1, TopK: 1, Topks: []int64{1}, Ids: ids, Scores: []float32{1}}
-			return &queryclient.LegacySearchResult{Plans: []queryclient.ShardPlan{}, Results: []*internalpb.SearchResults{{
+			return &internalpb.SearchResults{
 				MetricType: "IP", NumQueries: 1, TopK: 1, ResultData: data, SearchReadUsage: &internalpb.QueryReadUsage{DataBytes: 40},
-			}}}, nil
-		}).Build()
-		fetch := mockey.Mock(mockey.GetMethod(client.Legacy(), "Query")).To(func(_ context.Context, r *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
-			assert.NotNil(t, r.Plans)
-			assert.True(t, r.Req.CollectQueryReadUsage)
+			}, nil
+		}
+		client.Query = func(_ context.Context, r *viewpb.QueryOnViewRequest) (*internalpb.RetrieveResults, error) {
+			assert.EqualValues(t, attempts, r.GetVersion().GetQueryVersion())
+			assert.True(t, r.GetLegacyReq().GetCollectQueryReadUsage())
 			if attempts == 1 {
 				return nil, merr.ErrInconsistentRequery
 			}
@@ -163,16 +168,17 @@ func TestSearchReportsOneUsageValue(t *testing.T) {
 				return nil, fail
 			}
 			pk := searchByPKQueryResult([]int64{3}, nil, nil).FieldsData[0]
-			return &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{{
+			return &internalpb.RetrieveResults{
 				Ids: ids, FieldsData: []*schemapb.FieldData{pk}, CostAggregation: &internalpb.CostAggregation{QueryReadUsage: &internalpb.QueryReadUsage{DataBytes: 10}},
-			}}}, nil
-		}).Build()
+			}, nil
+		}
 
 		response, err := node.Search(t.Context(), request)
 		require.NoError(t, err)
 		require.NoError(t, merr.Error(response.GetStatus()))
 		require.Equal(t, 2, attempts)
-		require.Equal(t, 2, fetch.Times())
+		require.EqualValues(t, 2, client.SearchCalls.Load(), "metered Search must use unary RPCs")
+		require.EqualValues(t, 2, client.QueryCalls.Load())
 		require.Len(t, reporter.reports, 1)
 		report := reporter.reports[0].(map[string]any)
 		require.Len(t, report, 4)
@@ -215,20 +221,23 @@ func TestHybridSearchReportsOneUsageValue(t *testing.T) {
 		extension.SetRequestUsageReporter(reporter)
 		t.Cleanup(func() { extension.SetRequestUsageReporter(oldReporter) })
 		var execErr error
-		mockey.Mock(mockey.GetMethod(client.Legacy(), "Search")).To(func(ctx context.Context, r *queryclient.LegacySearchRequest) (*queryclient.LegacySearchResult, error) {
+		client.Channels = []string{"v0", "v1"}
+		client.Search = func(ctx context.Context, r *viewpb.SearchOnViewRequest) (*internalpb.SearchResults, error) {
 			assert.NotNil(t, querymeter.SearchUsageFromContext(ctx))
-			assert.True(t, r.Req.IsAdvanced)
-			assert.True(t, r.Req.CollectSearchReadUsage)
+			assert.True(t, r.GetLegacyReq().GetIsAdvanced())
+			assert.True(t, r.GetLegacyReq().GetCollectSearchReadUsage())
 			if execErr != nil {
 				return nil, execErr
 			}
 			// Both shards contribute read bytes. Fusion returns one four-byte
 			// string PK and a float32 score.
+			if r.GetShardId().GetVchannel() == "v1" {
+				return &internalpb.SearchResults{IsAdvanced: true, NumQueries: 1, SearchReadUsage: &internalpb.QueryReadUsage{DataBytes: 16}}, nil
+			}
 			data := &schemapb.SearchResultData{NumQueries: 1, TopK: 1, Topks: []int64{1}, Scores: []float32{.8}, Ids: &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: []string{"book"}}}}}
 			row := &internalpb.SearchResults{IsAdvanced: true, NumQueries: 1, SearchReadUsage: &internalpb.QueryReadUsage{DataBytes: 110}, SubResults: []*internalpb.SubSearchResults{{MetricType: "IP", NumQueries: 1, TopK: 1, ResultData: data}}}
-			empty := &internalpb.SearchResults{IsAdvanced: true, NumQueries: 1, SearchReadUsage: &internalpb.QueryReadUsage{DataBytes: 16}}
-			return &queryclient.LegacySearchResult{Results: []*internalpb.SearchResults{row, empty}}, nil
-		}).Build()
+			return row, nil
+		}
 
 		response, err := node.HybridSearch(t.Context(), request)
 		require.NoError(t, err)
@@ -255,7 +264,7 @@ func TestSearchUsageCanceledDuringResponseSizing(t *testing.T) {
 		for _, canceler := range []string{"client", "operator"} {
 			t.Run(op+"/"+canceler, func(t *testing.T) {
 				mockey.PatchConvey("cancellation during response sizing emits no usage", t, func() {
-					node := &Proxy{requests: newTestRequests(), viewQueryClient: struct{ queryclient.Client }{}}
+					node := &Proxy{requests: newTestRequests(), viewQueryClient: struct{ queryclient.ViewQueryClient }{}}
 					reporter := &queryUsageReporter{value: 7}
 					oldReporter := extension.RequestUsageReporter()
 					extension.SetRequestUsageReporter(reporter)

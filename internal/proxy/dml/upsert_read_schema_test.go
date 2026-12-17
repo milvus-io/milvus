@@ -1,7 +1,6 @@
 package dml
 
 import (
-	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -9,7 +8,9 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/proxy/internal/querytest"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
+	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -90,10 +91,10 @@ func TestUpsertReadSchemaResolution(t *testing.T) {
 				id++
 			}
 			host := &dmlReadHost{meta: &queryclient.CollectionMetadata{CollectionID: id, Schema: mustNewSchemaInfo(read)}, err: tc.err}
-			task.node.(*mockUpsertNode).client = host.client(t, func(_ context.Context, r *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
-				assert.Same(t, read, r.Schema)
-				return &queryclient.LegacyQueryResult{}, nil
-			})
+			querytest.UseBatch(t)
+			client := host.client(t, nil)
+			client.onBound = func(b *frame.ReadBinding) { assert.Same(t, read, b.ReadSchema) }
+			task.node.(*mockUpsertNode).client = client
 			task.partitionKeyMode = true
 			_, _, err := retrieveByPKs(t.Context(), task, partialUpdateCASIDs([]int64{2}), tc.output)
 			if tc.want != nil {

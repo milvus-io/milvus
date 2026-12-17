@@ -105,38 +105,38 @@ func TestQueryViewStreamTerminalError(t *testing.T) {
 					lookup := mockey.Mock((*loadCheckTestClient).GetQueryViewLoadInfo).Return(
 						&querypb.GetQueryViewLoadInfoResponse{Status: merr.Success()}, nil).Build()
 					failure := merr.Wrap(viewerror.ConvertViewError("stream Recv", tc.failure), "child stream")
-					legacy := &fakeLegacyQueryClient{maxRetries: 2}
-					var queryStreams []*fakeLegacyQueryStream
-					var searchStreams []*fakeLegacySearchStream
-					legacy.query = func(int) (*LegacyQueryResult, error) {
-						stream := &fakeLegacyQueryStream{closeErr: tc.closeErr, recv: []fakeLegacyQueryRecv{
+					scanner := &fakeShardScanner{maxRetries: 2}
+					var queryStreams []*fakeScanQueryStream
+					var searchStreams []*fakeScanSearchStream
+					scanner.query = func(int) (*queryScanResult, error) {
+						stream := &fakeScanQueryStream{closeErr: tc.closeErr, recv: []fakeScanQueryRecv{
 							{chunk: newFinalQueryChunk([]int64{1}, 99)}, {err: failure},
 						}}
 						queryStreams = append(queryStreams, stream)
-						return &LegacyQueryResult{Stream: stream}, nil
+						return &queryScanResult{Stream: stream}, nil
 					}
-					legacy.search = func(int) (*LegacySearchResult, error) {
-						stream := &fakeLegacySearchStream{closeErr: tc.closeErr, recv: []fakeLegacySearchRecv{
+					scanner.search = func(int) (*searchScanResult, error) {
+						stream := &fakeScanSearchStream{closeErr: tc.closeErr, recv: []fakeScanSearchRecv{
 							{chunk: newFinalSearchChunk([]int64{1}, []float32{1}, "failed")}, {err: failure},
 						}}
 						searchStreams = append(searchStreams, stream)
 						if mode == "Hybrid" {
-							sibling := &fakeLegacySearchStream{}
+							sibling := &fakeScanSearchStream{}
 							searchStreams = append(searchStreams, sibling)
-							return &LegacySearchResult{SubStreams: []searchreducestream.ReduceStream{stream, sibling}}, nil
+							return &searchScanResult{SubStreams: []searchreducestream.ReduceStream{stream, sibling}}, nil
 						}
-						return &LegacySearchResult{Stream: stream}, nil
+						return &searchScanResult{Stream: stream}, nil
 					}
 					var err error
 					var retryErrors []error
 					if mode == "Query" {
-						task := newQueryScanFixture(t, legacy, 2)
+						task := newQueryScanFixture(t, scanner, 2)
 						task.loadInfo = &loadCheckTestClient{}
 						err = task.Execute(t.Context())
-						retryErrors = legacy.lastQueryRequest.RetryErrors
+						retryErrors = scanner.lastQueryRequest.RetryErrors
 						require.Empty(t, task.resultBuf.Collect())
 					} else {
-						task := newSearchScanFixture(t, legacy, 2)
+						task := newSearchScanFixture(t, scanner, 2)
 						task.loadInfo = &loadCheckTestClient{}
 						if mode == "Hybrid" {
 							task.IsIterator, task.IsAdvanced = false, true
@@ -147,7 +147,7 @@ func TestQueryViewStreamTerminalError(t *testing.T) {
 							}
 						}
 						err = task.Execute(t.Context())
-						retryErrors = legacy.lastSearchRequest.RetryErrors
+						retryErrors = scanner.lastSearchRequest.RetryErrors
 						require.Nil(t, task.reducedResult)
 						require.Empty(t, task.reducedSubResults)
 						require.Empty(t, task.queryChannelsTs)
@@ -161,7 +161,7 @@ func TestQueryViewStreamTerminalError(t *testing.T) {
 					if merr.IsCanceledOrTimeout(tc.want) {
 						require.True(t, errors.Is(err, tc.want))
 					}
-					require.Equal(t, tc.attempts, legacy.queryCalled+legacy.searchCalled)
+					require.Equal(t, tc.attempts, scanner.queryCalled+scanner.searchCalled)
 					require.EqualValues(t, tc.lookups, lookup.Times())
 					if tc.attempts > 1 {
 						require.NotEmpty(t, retryErrors)

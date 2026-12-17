@@ -157,8 +157,8 @@ func placeholderField(fields []*schemapb.FieldData, name string) *schemapb.Field
 	return nil
 }
 
-// EmptySearchResponseFunc builds one empty block per original query. The
-// legacy caller uses the same function without building a graph.
+// EmptySearchResponseFunc builds one empty block per original query when
+// every source vector is null.
 func EmptySearchResponseFunc(packed *frame.PackedPlaceholder) (*milvuspb.SearchResults, error) {
 	data := &schemapb.SearchResultData{
 		NumQueries: packed.OrigNQ,

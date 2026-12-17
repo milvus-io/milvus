@@ -56,8 +56,8 @@ func (n QueryWireFinalizeNode) Run(ctx context.Context, _ *dag.ExecContext, in d
 	return dag.Continue(out), nil
 }
 
-// QueryResults is also the legacy QueryPipeline.Execute boundary. Append
-// computed columns only after filling the stored columns for an empty page.
+// QueryResults fills stored columns for an empty page before appending
+// computed columns, which may have no schema field ID.
 func (n QueryWireFinalizeNode) QueryResults(output *internalpb.RetrieveResults, schema *schemapb.CollectionSchema) (*milvuspb.QueryResults, error) {
 	result := &milvuspb.QueryResults{Status: merr.Success(), FieldsData: typeutil.CopyFieldDataMetadata(output.GetFieldsData())}
 	if output.GetElementLevel() {

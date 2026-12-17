@@ -47,13 +47,13 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/mocks/distributed/mock_streaming"
 	"github.com/milvus-io/milvus/internal/proxy/channelmgr"
+	"github.com/milvus-io/milvus/internal/proxy/internal/querytest"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/proxy/scheduler"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/util/dependency"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
-	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/extension"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -678,6 +678,7 @@ func createTestProxy() *Proxy {
 
 func TestSlowQueriesWithSameBeginTs(t *testing.T) {
 	node := createTestProxy()
+	querytest.UseBatch(t)
 	attachProxySearch(t, node, searchByPKTestSchema(false))
 	defer node.resourceManager.Close()
 	defer node.sched.Close()
@@ -698,7 +699,6 @@ func TestSlowQueriesWithSameBeginTs(t *testing.T) {
 		return nil
 	}).Build()
 	defer enqueue.UnPatch()
-	defer mockey.Mock(mockey.GetMethod(node.viewQueryClient.Legacy(), "Query")).Return(&queryclient.LegacyQueryResult{}, nil).Build().UnPatch()
 
 	ctx := context.Background()
 	for _, expr := range []string{"id == 1", "id == 2"} {
@@ -707,7 +707,6 @@ func TestSlowQueriesWithSameBeginTs(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	defer mockey.Mock(mockey.GetMethod(node.viewQueryClient.Legacy(), "Search")).Return(&queryclient.LegacySearchResult{}, nil).Build().UnPatch()
 	req := retrySearchRequest()
 	req.SearchParams[0].Value = "vec"
 	resp, err := node.Search(ctx, req)

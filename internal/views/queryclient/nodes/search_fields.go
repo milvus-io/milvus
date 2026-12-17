@@ -406,14 +406,9 @@ func assembleHybrid(reducedResults []*schemapb.SearchResultData, rankResult *sch
 
 	// Assemble only the rows referenced by the reranked IDs.
 	//
-	// Invariant: every sub-result that contributes a reranked id must carry
-	// FieldsData with the same layout as templateFields. Proxy upstream
-	// (task_search.go) sets identical plan.OutputFieldIds across all
-	// sub-requests, so this should always hold. If we ever observe a nil
-	// computer here, an upstream invariant has been broken — silently
-	// dropping the row would corrupt the PK ↔ field mapping downstream
-	// (rerankedIDs and FieldsData would have different lengths). Fail loud
-	// instead so the bug is caught immediately at its source.
+	// The search compiler requests the same field layout on every path.
+	// Reject a missing row computer because dropping that row would misalign
+	// the returned columns with the reranked primary keys.
 	itemsByResult := make([][]rowIdxComputeItem, len(reducedResults))
 	for i := 0; i < numReranked; i++ {
 		candidateKey := typeutil.GetPK(rerankedIDs, int64(i))

@@ -26,15 +26,13 @@ import (
 
 // Local aliases for the shared model types, declared here so the concrete task
 // structs keep their original (embedded) names without importing the root
-// proxy package. Follows the pChan/vChan precedent in DEPENDENCIES.md.
+// proxy package.
 type (
 	baseTask       = taskmodel.BaseTask
 	Condition      = taskmodel.Condition
 	schemaInfo     = metacache.SchemaInfo
 	Timestamp      = typeutil.Timestamp
 	UniqueID       = typeutil.UniqueID
-	pChan          = taskmodel.PChan
-	vChan          = taskmodel.VChan
 	Cache          = metacache.Cache
 	collectionInfo = metacache.CollectionInfo
 )

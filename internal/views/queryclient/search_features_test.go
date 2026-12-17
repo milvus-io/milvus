@@ -43,7 +43,7 @@ func TestStandaloneSearchGroupAndOrder(t *testing.T) {
 	for _, tc := range []string{"order", "group", "legacy group"} {
 		t.Run(tc, func(t *testing.T) {
 			enableQueryStream(t, false)
-			c := booksClient(t, searchCollection(t, 7), func(r *LegacyQueryRequest) (*LegacyQueryResult, error) {
+			c := booksClient(t, searchCollection(t, 7), func(r *queryScanRequest) (*queryScanResult, error) {
 				assert.Equal(t, "order", tc)
 				assert.NotNil(t, r.Plans)
 				assert.Contains(t, r.Req.OutputFieldsId, int64(101))
@@ -59,7 +59,7 @@ func TestStandaloneSearchGroupAndOrder(t *testing.T) {
 				req.GroupBy = &GroupByRequest{Fields: []string{"tenant"}, GroupSize: 1}
 				req.Wire.LegacyGroupByWire = tc == "legacy group"
 			}
-			scanSearch(t, func(r *LegacySearchRequest) (*LegacySearchResult, error) {
+			scanSearch(t, func(r *searchScanRequest) (*searchScanResult, error) {
 				row := newTestSearchChunk(2, []int64{3, 4}, []float32{.9, .8})
 				values := shardTestField(101, 30, 10)
 				if tc == "order" {
@@ -105,7 +105,7 @@ func TestStandaloneSearchProjection(t *testing.T) {
 	c := booksClient(t, meta, nil)
 	req := booksSearch(t)
 	req.OutputFields = []string{"id", "tenant", "owner", "clips"}
-	scanSearch(t, func(r *LegacySearchRequest) (*LegacySearchResult, error) {
+	scanSearch(t, func(r *searchScanRequest) (*searchScanResult, error) {
 		var plan planpb.PlanNode
 		assert.NoError(t, proto.Unmarshal(r.Req.SerializedExprPlan, &plan))
 		assert.Equal(t, []string{"owner"}, plan.GetDynamicFields())
@@ -170,7 +170,7 @@ func TestStandaloneSearchHighlight(t *testing.T) {
 				}).Build()
 				defer model.UnPatch()
 			}
-			scanSearch(t, func(r *LegacySearchRequest) (*LegacySearchResult, error) {
+			scanSearch(t, func(r *searchScanRequest) (*searchScanResult, error) {
 				assert.Contains(t, r.Req.OutputFieldsId, int64(103))
 				row := newTestSearchChunk(2, []int64{3}, []float32{.8})
 				row.ResultData.FieldsData = []*schemapb.FieldData{testutils.GenerateScalarFieldDataWithValue(schemapb.DataType_VarChar, "body", 103, []string{document})}
@@ -196,9 +196,9 @@ func TestStandaloneSearchHighlight(t *testing.T) {
 func TestStandaloneSearchRerankFetchedField(t *testing.T) {
 	enableQueryStream(t, false)
 	meta := searchCollection(t, 9)
-	plans := []ShardPlan{{}}
+	plans := []frame.ShardPlan{{}}
 	queries := 0
-	c := booksClient(t, meta, func(r *LegacyQueryRequest) (*LegacyQueryResult, error) {
+	c := booksClient(t, meta, func(r *queryScanRequest) (*queryScanResult, error) {
 		queries++
 		assert.Equal(t, plans, r.Plans)
 		assert.Same(t, meta.Schema.CollectionSchema, r.Schema)
@@ -213,11 +213,11 @@ func TestStandaloneSearchRerankFetchedField(t *testing.T) {
 		Name: "decay", Type: schemapb.FunctionType_Rerank, InputFieldNames: []string{"tenant"},
 		Params: []*commonpb.KeyValuePair{{Key: "reranker", Value: "decay"}, {Key: "origin", Value: "100"}, {Key: "scale", Value: "10"}, {Key: "function", Value: "gauss"}},
 	}}}
-	scanSearch(t, func(r *LegacySearchRequest) (*LegacySearchResult, error) {
+	scanSearch(t, func(r *searchScanRequest) (*searchScanResult, error) {
 		assert.True(t, r.Req.IsAdvanced)
 		row := newTestSearchChunk(2, []int64{3, 4}, []float32{.9, .8})
 		result := &internalpb.SearchResults{IsAdvanced: true, NumQueries: 1, SubResults: []*internalpb.SubSearchResults{{ResultData: row.ResultData, NumQueries: 1, TopK: 2, MetricType: "IP"}}}
-		return &LegacySearchResult{Results: []*internalpb.SearchResults{result}, Plans: plans}, nil
+		return &searchScanResult{Results: []*internalpb.SearchResults{result}, Plans: plans}, nil
 	})
 	out, err := c.Search(t.Context(), req)
 	require.NoError(t, err)
@@ -234,12 +234,12 @@ func TestStandaloneSearchPartitionKey(t *testing.T) {
 	meta.Schema = calcSchema(schema)
 	meta.PartitionKeyIsolation = true
 	meta.IndexedPartitionNames = []string{"p0", "p1", "p2"}
-	c := booksClient(t, meta, func(r *LegacyQueryRequest) (*LegacyQueryResult, error) {
+	c := booksClient(t, meta, func(r *queryScanRequest) (*queryScanResult, error) {
 		assert.Empty(t, r.Req.PartitionIDs, "the ANN predicate must not constrain the source vector lookup")
 		return scanResult(lookupVectors([]bool{false, true, false}, 2, 20)), nil
 	})
 	var routed [][]int64
-	scanSearch(t, func(r *LegacySearchRequest) (*LegacySearchResult, error) {
+	scanSearch(t, func(r *searchScanRequest) (*searchScanResult, error) {
 		assert.Len(t, r.Req.PartitionIDs, 1)
 		routed = append(routed, append([]int64{}, r.Req.PartitionIDs...))
 		return searchRows(newTestSearchChunk(2, []int64{6}, []float32{.7})), nil
@@ -274,7 +274,7 @@ func TestStandaloneSearchPartitionKey(t *testing.T) {
 
 func TestStandaloneSearchRejectsInvalidInputs(t *testing.T) {
 	c := booksClient(t, searchCollection(t, 3), nil)
-	scanSearch(t, func(*LegacySearchRequest) (*LegacySearchResult, error) {
+	scanSearch(t, func(*searchScanRequest) (*searchScanResult, error) {
 		t.Error("invalid search reached scan")
 		return nil, merr.ErrServiceInternal
 	})
@@ -290,7 +290,7 @@ func TestStandaloneSearchRejectsInvalidInputs(t *testing.T) {
 			r.IDs = booksRows(1).Ids
 			r.SubRequests = []SubSearchRequest{r.SubSearchRequest}
 		}, merr.ErrParameterInvalid},
-		{"retained", func(r *SearchRequest) { r.Time.Retained = &frame.ExecutionMeta{Plans: []ShardPlan{}} }, merr.ErrServiceInternal},
+		{"retained", func(r *SearchRequest) { r.Time.Retained = &frame.ExecutionMeta{Plans: []frame.ShardPlan{}} }, merr.ErrServiceInternal},
 		{"unknown group", func(r *SearchRequest) { r.GroupBy = &GroupByRequest{Fields: []string{"unknown"}} }, merr.ErrFieldNotFound},
 		{"group size", func(r *SearchRequest) { r.GroupBy = &GroupByRequest{Fields: []string{"tenant"}, GroupSize: -1} }, merr.ErrParameterInvalid},
 		{"window", func(r *SearchRequest) { r.TopK = paramtable.Get().QuotaConfig.TopKLimit.GetAsInt64(); r.Offset = 1 }, merr.ErrParameterInvalid},
@@ -383,7 +383,7 @@ func TestStandaloneSearchPostRankProjection(t *testing.T) {
 			old := cfg.SwapTempValue(policy)
 			defer cfg.SwapTempValue(old)
 			reads := 0
-			client := booksClient(t, searchCollection(t, 2), func(r *LegacyQueryRequest) (*LegacyQueryResult, error) {
+			client := booksClient(t, searchCollection(t, 2), func(r *queryScanRequest) (*queryScanResult, error) {
 				reads++
 				assert.NotNil(t, r.Plans)
 				assert.Contains(t, r.Req.OutputFieldsId, int64(101))
@@ -407,7 +407,7 @@ func TestStandaloneSearchPostRankProjection(t *testing.T) {
 			} else {
 				req.FunctionChains = []*schemapb.FunctionChain{l2LimitFunctionChain(1)}
 			}
-			scanSearch(t, func(r *LegacySearchRequest) (*LegacySearchResult, error) {
+			scanSearch(t, func(r *searchScanRequest) (*searchScanResult, error) {
 				row := newTestSearchChunk(2, []int64{3, 4}, []float32{.9, .8})
 				if name == searchWithRerankPipe {
 					row.ResultData.FieldsData = []*schemapb.FieldData{shardTestField(101, 17, 22)}

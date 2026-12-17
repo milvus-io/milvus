@@ -29,12 +29,15 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/proxy/dml"
+	"github.com/milvus-io/milvus/internal/proxy/internal/querytest"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/extension"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/ratelimitutil"
@@ -89,30 +92,29 @@ func TestProxyByteUsageReads(t *testing.T) {
 			node := NewExecuteDQLTestProxy(t, 1, 1)
 			schema := searchByPKTestSchema(false)
 			schema.Fields[0].DataType = schemapb.DataType_VarChar
+			querytest.UseBatch(t)
 			client := attachProxySearch(t, node, schema)
 			defer mockey.Mock(viewReadHost.AllocTimestamp).Return(uint64(42), nil).Build().UnPatch()
 			db := t.Name()
 			t.Cleanup(func() { metrics.CleanupProxyDBMetrics(paramtable.GetNodeID(), db) })
 
-			query := mockey.Mock(mockey.GetMethod(client.Legacy(), "Query")).To(func(_ context.Context, r *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
-				assert.Equal(t, wantUsage, r.Req.GetCollectQueryReadUsage())
+			client.Query = func(_ context.Context, r *viewpb.QueryOnViewRequest) (*internalpb.RetrieveResults, error) {
+				assert.Equal(t, wantUsage, r.GetLegacyReq().GetCollectQueryReadUsage())
 				ids := &schemapb.StringArray{Data: []string{"notebook"}}
 				pk := &schemapb.FieldData{
 					FieldId: 100, FieldName: "id", Type: schemapb.DataType_VarChar,
 					Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_StringData{StringData: ids}}},
 				}
-				return &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{{
+				return &internalpb.RetrieveResults{
 					Ids: &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: ids}}, FieldsData: []*schemapb.FieldData{pk},
 					CostAggregation: &internalpb.CostAggregation{QueryReadUsage: &internalpb.QueryReadUsage{DataBytes: 40}},
-				}}}, nil
-			}).Build()
-			defer query.UnPatch()
+				}, nil
+			}
 
 			var taskErr error
 			var cancel context.CancelFunc
-			var onPass func(*internalpb.SearchRequest) bool
-			search := mockey.Mock(mockey.GetMethod(client.Legacy(), "Search")).To(func(ctx context.Context, r *queryclient.LegacySearchRequest) (*queryclient.LegacySearchResult, error) {
-				req := r.Req
+			client.Search = func(ctx context.Context, r *viewpb.SearchOnViewRequest) (*internalpb.SearchResults, error) {
+				req := r.GetLegacyReq()
 				assert.Equal(t, wantUsage, req.GetCollectSearchReadUsage())
 				assert.Equal(t, wantUsage, querymeter.SearchUsageFromContext(ctx) != nil)
 				if taskErr != nil {
@@ -132,11 +134,9 @@ func TestProxyByteUsageReads(t *testing.T) {
 				} else {
 					data.TopK = req.GetTopk()
 					row.MetricType, row.TopK, row.ResultData = "IP", data.TopK, data
-					row.IsTopkReduce = onPass != nil && onPass(req)
 				}
-				return &queryclient.LegacySearchResult{Results: []*internalpb.SearchResults{row}}, nil
-			}).Build()
-			defer search.UnPatch()
+				return row, nil
+			}
 
 			check := func(op string, status *commonpb.Status, calls int) {
 				t.Helper()
@@ -203,7 +203,7 @@ func TestProxyByteUsageReads(t *testing.T) {
 				assertReadUsageBytes(t, hookutil.OpTypeSearch, db, 40, 8)
 			}
 			if tc.enabled && !tc.dedicated {
-				checkByteUsageFallback(t, node, req, legacy, reporter, &onPass)
+				checkByteUsageFallback(t, node, req, legacy, reporter, client)
 			}
 		})
 	}
@@ -212,22 +212,27 @@ func TestProxyByteUsageReads(t *testing.T) {
 // A fallback completes two searches. The legacy hook sees both, but
 // only the final result contributes returned bytes. Refreshing the config
 // and installing a reporter between attempts must not redirect this RPC.
-func checkByteUsageFallback(t *testing.T, node *Proxy, req *milvuspb.SearchRequest, legacy, reporter *queryUsageReporter, onPass *func(*internalpb.SearchRequest) bool) {
+func checkByteUsageFallback(t *testing.T, node *Proxy, req *milvuspb.SearchRequest, legacy, reporter *queryUsageReporter, client *querytest.Shards) {
 	t.Helper()
 	limit := &Params.AutoIndexConfig.EnableResultLimitCheck
 	old := limit.SwapTempValue("true")
 	defer limit.SwapTempValue(old)
 	req.SearchParams[1].Value = "2" // The optimized page contains just one hit.
 	attempts := 0
-	*onPass = func(r *internalpb.SearchRequest) bool {
+	search := client.Search
+	client.Search = func(ctx context.Context, r *viewpb.SearchOnViewRequest) (*internalpb.SearchResults, error) {
+		row, err := search(ctx, r)
+		if err != nil {
+			return nil, err
+		}
 		attempts++
-		assert.Equal(t, attempts == 1, r.GetIsTopkReduce())
+		assert.Equal(t, attempts == 1, r.GetLegacyReq().GetIsTopkReduce())
 		if attempts == 1 {
 			Params.ProxyCfg.EnableByteUsageMetrics.SwapTempValue("false")
 			extension.SetRequestUsageReporter(reporter)
-			return true
+			row.IsTopkReduce = true
 		}
-		return false
+		return row, nil
 	}
 	before := len(legacy.reports)
 	result, err := node.Search(t.Context(), req)
@@ -258,7 +263,7 @@ func TestProxyByteUsageMutations(t *testing.T) {
 			lookup := &internalpb.QueryReadUsage{DataBytes: 61}
 			env.client.server.retrieveResult.CostAggregation = &internalpb.CostAggregation{QueryReadUsage: lookup}
 			env.client.server.retrieveResult.AllRetrieveCount = 19
-			insert := mockey.Mock((*insertTask).Execute).Return(nil).Build()
+			insert := mockey.Mock((*dml.InsertTask).Execute).Return(nil).Build()
 			defer insert.UnPatch()
 
 			nodeID := paramtable.GetStringNodeID()
@@ -321,7 +326,7 @@ func TestProxyByteUsageMutationOutcomes(t *testing.T) {
 			legacy, reporter := configureByteUsage(t, true, dedicated)
 			db := t.Name()
 			t.Cleanup(func() { metrics.CleanupProxyDBMetrics(paramtable.GetNodeID(), db) })
-			node := &Proxy{viewQueryClient: struct{ queryclient.Client }{}}
+			node := &Proxy{viewQueryClient: struct{ queryclient.ViewQueryClient }{}}
 			op := hookutil.OpTypeUpsert
 			usage := mutationUsage{writeBytes: 24, queryBytes: 61, hasQuery: true}
 			counter := metrics.ProxyWriteUsageBytes.WithLabelValues(paramtable.GetStringNodeID(), op, db)

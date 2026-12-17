@@ -165,7 +165,7 @@ func TestSearchDAGRetainedReadAndHighlight(t *testing.T) {
 			}}},
 		},
 		request:        &milvuspb.SearchRequest{CollectionName: "test"},
-		queryViewPlans: []ShardPlan{},
+		queryViewPlans: []frame.ShardPlan{},
 		traceEnabled:   true,
 	}
 	p, err := fixtureSearchPipeline(task)

@@ -20,6 +20,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/balancer/picker"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
+	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -152,7 +153,7 @@ func TestShardFailoverRechecksDeadNodesAfterVersionChange(t *testing.T) {
 	client.replicas = r
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	_, err := client.Search(ctx, &ShardSearchRequest{VChannel: "p_1v0", Req: &internalpb.SearchRequest{}, BarrierMVCC: 123, Reducer: fakeSearchResultReducer{}})
+	_, err := client.Search(ctx, &shardSearchRequest{VChannel: "p_1v0", Req: &internalpb.SearchRequest{}, BarrierMVCC: 123, Reducer: fakeSearchResultReducer{}})
 	require.NoError(t, err)
 	require.Equal(t, 3, plans)
 	require.Equal(t, 2, calls, "new maximum with same dead worker must not dispatch")
@@ -189,7 +190,7 @@ func TestShardFailoverTriesHealthyReplica(t *testing.T) {
 			client.replicas = r
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
-			plan, err := client.Search(ctx, &ShardSearchRequest{VChannel: "p_1v0", Req: &internalpb.SearchRequest{}, Reducer: fakeSearchResultReducer{}})
+			plan, err := client.Search(ctx, &shardSearchRequest{VChannel: "p_1v0", Req: &internalpb.SearchRequest{}, Reducer: fakeSearchResultReducer{}})
 			require.NoError(t, err)
 			require.EqualValues(t, 2, plan.ShardID.ReplicaID)
 			require.Equal(t, []int64{1, 2}, selected)
@@ -282,7 +283,7 @@ func TestShardReconsidersMissingSessionOnResolverUpdate(t *testing.T) {
 	client.replicas = r
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	_, err := client.Search(ctx, &ShardSearchRequest{VChannel: "p_1v0", Req: &internalpb.SearchRequest{}, Reducer: fakeSearchResultReducer{}})
+	_, err := client.Search(ctx, &shardSearchRequest{VChannel: "p_1v0", Req: &internalpb.SearchRequest{}, Reducer: fakeSearchResultReducer{}})
 	require.NoError(t, err)
 	require.Equal(t, 2, calls)
 }
@@ -320,11 +321,11 @@ func TestShardExhaustedAttemptsPreserveTransportError(t *testing.T) {
 	client := newShardViewQueryClient(1, source, service)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	_, err := client.Search(ctx, &ShardSearchRequest{VChannel: id.VChannel, Req: &internalpb.SearchRequest{}, Reducer: fakeSearchResultReducer{}})
+	_, err := client.Search(ctx, &shardSearchRequest{VChannel: id.VChannel, Req: &internalpb.SearchRequest{}, Reducer: fakeSearchResultReducer{}})
 	require.ErrorIs(t, err, picker.ErrSubConnNotReady, "Proxy must receive the original cause after bounded attempts")
 }
 
-func TestGenericAndLegacyShareReplicaRouter(t *testing.T) {
+func TestViewQueryClientSharesOneReplicaRouterPerInstance(t *testing.T) {
 	d := snview.NewReplicaDirectoryForTest()
 	defer d.Close()
 	stream := d.AcquireStream(t.Context(), "p", nil)
@@ -344,21 +345,21 @@ func TestGenericAndLegacyShareReplicaRouter(t *testing.T) {
 	available, err := client.HasAvailableReplicas(ctx, []string{"p_1v0"})
 	require.NoError(t, err)
 	require.False(t, available)
-	legacy, err := client.Legacy().(*legacyClient).shardClient.replicas.route("p_1v0")
+	shared, err := client.(*viewQueryClient).scanner.shardClient.replicas.route("p_1v0")
 	require.NoError(t, err)
 	require.Len(t, subscriptions, 1)
-	standalone := NewLegacyViewQueryClient(ViewQueryClientConfig{}, source, nil, nil).(*legacyOnlyClient)
+	standalone := NewViewQueryClient(ViewQueryClientConfig{}, source, nil, nil)
 	defer standalone.Close()
-	independent, err := standalone.legacy.shardClient.replicas.route("p_1v0")
+	independent, err := standalone.(*viewQueryClient).scanner.shardClient.replicas.route("p_1v0")
 	require.NoError(t, err)
-	require.NotSame(t, legacy, independent)
+	require.NotSame(t, shared, independent)
 	require.Len(t, subscriptions, 2)
 	require.Eventually(t, func() bool { return subscriptions[1].Snapshot().Valid }, time.Second, time.Millisecond)
 	exited := make(chan error, 2)
 	for range 2 {
-		go func() { _, _, err := legacy.nextReplica(ctx, nil, nil, testCollectionLoaded); exited <- err }()
+		go func() { _, _, err := shared.nextReplica(ctx, nil, nil, testCollectionLoaded); exited <- err }()
 	}
-	client.Close()
+	require.NoError(t, client.Close())
 	for range 2 {
 		select {
 		case err := <-exited:
@@ -368,20 +369,56 @@ func TestGenericAndLegacyShareReplicaRouter(t *testing.T) {
 			t.Fatal("shared client close did not release both waiters")
 		}
 	}
-	client.Close()
+	require.NoError(t, client.Close())
 	_, err = client.HasAvailableReplicas(ctx, []string{"p_1v0"})
 	require.ErrorIs(t, err, merr.ErrServiceNotReady)
-	_, err = client.Legacy().HasAvailableReplicas(ctx, []string{"p_1v0"})
+	_, err = client.(*viewQueryClient).scanner.hasAvailableReplicas(ctx, []string{"p_1v0"})
 	require.ErrorIs(t, err, merr.ErrServiceNotReady)
 	require.Len(t, subscriptions, 2)
 	require.False(t, subscriptions[0].Snapshot().Valid)
-	require.True(t, subscriptions[1].Snapshot().Valid, "standalone Legacy retains its own subscription")
-	standalone.Close()
+	require.True(t, subscriptions[1].Snapshot().Valid, "an independent client retains its own subscription")
+	require.NoError(t, standalone.Close())
 	require.False(t, subscriptions[1].Snapshot().Valid)
 }
 
 func testCollectionLoaded(context.Context) (time.Time, error) {
 	return time.Now().Add(loadStateCheckInterval), nil
+}
+
+type closeTestSubscription struct {
+	calls int
+	err   error
+}
+
+func (*closeTestSubscription) Snapshot() qviews.ReplicaSnapshot {
+	return qviews.ReplicaSnapshot{Valid: true, Replicas: []qviews.Replica{{ReplicaID: 1}}}
+}
+
+func (s *closeTestSubscription) Close() error {
+	s.calls++
+	return s.err
+}
+
+func TestViewQueryClientClosesAllSubscriptionsOnceOnError(t *testing.T) {
+	subs := map[string]*closeTestSubscription{
+		"a": {err: merr.ErrServiceUnavailable},
+		"b": {},
+	}
+	patch := mockey.Mock((*replicaTestSource).SubscribeReplicas).To(func(_ *replicaTestSource, vc string, h wal.ReplicaWatchHandler) (wal.ReplicaWatchSubscription, error) {
+		sub := subs[vc]
+		h(sub.Snapshot())
+		return sub, nil
+	}).Build()
+	defer patch.UnPatch()
+	c := NewViewQueryClient(ViewQueryClientConfig{}, &replicaTestSource{}, nil, nil)
+	available, err := c.HasAvailableReplicas(t.Context(), []string{"a", "b"})
+	require.NoError(t, err)
+	require.True(t, available)
+	require.ErrorIs(t, c.Close(), merr.ErrServiceUnavailable)
+	require.NoError(t, c.Close())
+	for _, sub := range subs {
+		require.Equal(t, 1, sub.calls)
+	}
 }
 
 func mirroredTestPlan(shard qviews.ShardID, req *viewpb.GetQueryPlanRequest) *viewpb.GetQueryPlanResponse {
@@ -457,20 +494,20 @@ func TestMirrorWarmupReleasesForeground(t *testing.T) {
 					// Drop every foreground reference while the mirror RPC is still blocked.
 					released := func() []func() bool {
 						if op == "search" {
-							collector := newLegacySearchCollector()
+							collector := newShardSearchCollector()
 							other := &internalpb.SearchResults{}
 							collector.results["other"] = []*internalpb.SearchResults{other}
-							req := &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{}, Reducer: collector}
+							req := &shardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{}, Reducer: collector}
 							plan, err := client.Search(t.Context(), req)
 							require.NoError(t, err)
 							winner := collector.results[plan.ShardID.String()]
 							require.Len(t, winner, 1)
 							return []func() bool{collected(req), collected(req.Req), collected(collector), collected(other), collected(winner[0])}
 						}
-						collector := newLegacyQueryCollector()
+						collector := newShardQueryCollector()
 						other := &internalpb.RetrieveResults{}
 						collector.results["other"] = []*internalpb.RetrieveResults{other}
-						req := &ShardQueryRequest{VChannel: "channel", Req: &internalpb.RetrieveRequest{CollectQueryReadUsage: true}, Reducer: collector}
+						req := &shardQueryRequest{VChannel: "channel", Req: &internalpb.RetrieveRequest{CollectQueryReadUsage: true}, Reducer: collector}
 						plan, err := client.Query(t.Context(), req)
 						require.NoError(t, err)
 						winner := collector.results[plan.ShardID.String()]
@@ -566,16 +603,16 @@ func TestMirrorBatchRace(t *testing.T) {
 						if !adaptive {
 							client.selectionConfig = nil
 						}
-						search, query := newLegacySearchCollector(), newLegacyQueryCollector()
-						var retained *ShardPlan
+						search, query := newShardSearchCollector(), newShardQueryCollector()
+						var retained *frame.ShardPlan
 						var err error
 						returned := make(chan struct{})
 						go func() {
 							defer close(returned)
 							if op == "search" {
-								retained, err = client.Search(ctx, &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{}, Reducer: search})
+								retained, err = client.Search(ctx, &shardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{}, Reducer: search})
 							} else {
-								retained, err = client.Query(ctx, &ShardQueryRequest{VChannel: "channel", Req: &internalpb.RetrieveRequest{}, Reducer: query})
+								retained, err = client.Query(ctx, &shardQueryRequest{VChannel: "channel", Req: &internalpb.RetrieveRequest{}, Reducer: query})
 							}
 						}()
 						synctest.Wait()
@@ -756,7 +793,7 @@ func TestFailedMirrorAtMaximumWaitsForSessionRevision(t *testing.T) {
 				client.replicas.channels["channel"].snapshot.Replicas = []qviews.Replica{{ReplicaID: 1, MaxUpViewVersion: qviews.QueryViewVersion{QueryVersion: 2}}}
 				result := make(chan error, 1)
 				go func() {
-					_, err := client.Search(t.Context(), &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{}, Reducer: newLegacySearchCollector()})
+					_, err := client.Search(t.Context(), &shardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{}, Reducer: newShardSearchCollector()})
 					result <- err
 				}()
 				synctest.Wait()
@@ -816,7 +853,7 @@ func TestMirrorMixedSessionFailures(t *testing.T) {
 						client.replicas.channels["channel"].snapshot.Replicas = []qviews.Replica{{ReplicaID: 1, MaxUpViewVersion: qviews.QueryViewVersion{QueryVersion: 2}}}
 						done := make(chan error, 1)
 						go func() {
-							_, err := client.Search(t.Context(), &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{}, Reducer: newLegacySearchCollector()})
+							_, err := client.Search(t.Context(), &shardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{}, Reducer: newShardSearchCollector()})
 							done <- err
 						}()
 						synctest.Wait()
@@ -877,7 +914,7 @@ func TestMirrorOverloadSequentialFailover(t *testing.T) {
 				}
 				done := make(chan error, 1)
 				go func() {
-					_, err := client.Search(t.Context(), &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{}, Reducer: newLegacySearchCollector()})
+					_, err := client.Search(t.Context(), &shardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{}, Reducer: newShardSearchCollector()})
 					done <- err
 				}()
 				synctest.Wait()
@@ -943,10 +980,10 @@ func TestMirrorSharedMissingWorkerBlocksMaximum(t *testing.T) {
 	missing := &viewerror.NodeSessionUnavailable{Cause: picker.ErrSubConnNotExist, Changed: changed}
 	sourceErr := &workNodeFailure{node: qviews.NewQueryNode(11), err: missing}
 	result := branchResult{
-		err: sourceErr, plan: &ShardPlan{Version: resp.Primary.Plan.Version, Selections: resp.Primary.Plan.WorkNodes},
+		err: sourceErr, plan: &frame.ShardPlan{Version: resp.Primary.Plan.Version, Selections: resp.Primary.Plan.WorkNodes},
 		otherFailure: &branchResult{
 			err:  &workNodeFailure{node: qviews.NewQueryNode(12), err: status.Error(codes.Unavailable, "transient")},
-			plan: &ShardPlan{Version: target.Version, Selections: target.WorkNodes},
+			plan: &frame.ShardPlan{Version: target.Version, Selections: target.WorkNodes},
 		},
 	}
 	state := shardRetryState{tried: map[qviews.Replica]bool{candidate: false}, deadNodes: make(map[int64]struct{})}

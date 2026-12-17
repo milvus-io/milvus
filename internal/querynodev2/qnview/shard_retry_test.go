@@ -15,8 +15,8 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
-	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
+	"github.com/milvus-io/milvus/internal/util/schemautil"
 	serviceinterceptor "github.com/milvus-io/milvus/internal/util/streamingutil/service/interceptor"
 	"github.com/milvus-io/milvus/internal/views/optimizer"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
@@ -27,17 +27,27 @@ import (
 	sharedviewquery "github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // Each plan changes the pinned version, its segment selection and the MVCC.
 type retryPlanFixture struct {
 	queryclient.QueryPlanClient
-	calls atomic.Int64
+	collection queryclient.CollectionMetadata
+	calls      atomic.Int64
 }
 
-func (*retryPlanFixture) ResolveVChannels(context.Context, int64) ([]string, error) {
-	return []string{"p_1v0"}, nil
+func (p *retryPlanFixture) ResolveCollection(context.Context, string, string) (*queryclient.CollectionMetadata, error) {
+	return &p.collection, nil
+}
+
+func (*retryPlanFixture) InvalidateCollection(context.Context, string, string) {
+	panic("shard retry must not refresh the collection")
+}
+
+func (p *retryPlanFixture) ResolveVChannels(context.Context, int64) ([]string, error) {
+	return p.collection.VChannels, nil
 }
 
 type fixedSubscription struct{ qviews.ReplicaSnapshot }
@@ -88,7 +98,15 @@ func (r retrySearchRPC) SearchOnView(ctx context.Context, _ qviews.WorkNode, req
 }
 
 func testScheduledShardRetry(t *testing.T, scheduler *sqscheduler.SQScheduler, handles []qnview.SealedSegmentHandle) {
-	plans := new(retryPlanFixture)
+	// Exercise the unary RPC that sees the partial segment failure.
+	stream := &paramtable.Get().ProxyCfg.EnableReduceStream
+	old := stream.SwapTempValue("false")
+	defer stream.SwapTempValue(old)
+	schema, err := schemautil.NewSchemaInfo(schedulertest.VectorSchema())
+	require.NoError(t, err)
+	plans := &retryPlanFixture{collection: queryclient.CollectionMetadata{
+		CollectionID: 1, CollectionName: schema.GetName(), Schema: schema, VChannels: []string{"p_1v0"},
+	}}
 	ids := make(chan int64, 4)
 	business := merr.SegcoreError(2042, "invalid ef")
 	before := func(scan physicalScan) error {
@@ -114,26 +132,31 @@ func testScheduledShardRetry(t *testing.T, scheduler *sqscheduler.SQScheduler, h
 		grpc.WithUnaryInterceptor(serviceinterceptor.NewServiceUnaryClientInterceptor(typeutil.QueryNodeRole)))
 	require.NoError(t, err)
 	defer conn.Close()
-	client := queryclient.NewLegacyViewQueryClient(queryclient.ViewQueryClientConfig{MaxRetries: 2}, plans, retrySearchRPC{rpc: viewpb.NewViewQueryServiceClient(conn)}, plans)
+	client := queryclient.NewViewQueryClient(queryclient.ViewQueryClientConfig{MetadataProvider: plans, MaxRetries: 2},
+		plans, retrySearchRPC{rpc: viewpb.NewViewQueryServiceClient(conn)}, plans)
 	defer client.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	req := &queryclient.LegacySearchRequest{Req: schedulertest.FloatANN(t, 1)}
-	result, err := client.Legacy().Search(ctx, req)
+	req := &queryclient.SearchRequest{
+		ReadRequest: queryclient.ReadRequest{CollectionName: schema.GetName(), CollectionID: 1},
+		SubSearchRequest: queryclient.SubSearchRequest{
+			AnnsField: "vec", PlaceholderGroup: schedulertest.FloatANN(t, 1).PlaceholderGroup,
+			MetricType: "L2", NQ: 1, TopK: 1, Params: []byte("{}"), RoundDecimal: -1,
+		},
+	}
+	result, err := client.Search(ctx, req)
 	require.NoError(t, err)
 	require.EqualValues(t, 2, plans.calls.Load())
-	require.Len(t, result.Results, 1)
+	require.Equal(t, []int64{1}, result.Result.GetResults().GetTopks())
 	require.Len(t, result.Plans, 1)
 	require.EqualValues(t, 2, result.Plans[0].Version.QueryVersion)
 	require.EqualValues(t, 3, result.Plans[0].Mvcc.TransformingTimetick)
-	require.Equal(t, map[string]uint64{"p_1v0": 3}, result.Results[0].GetChannelsMvcc())
-	rows, err := segments.DecodeSearchResults(ctx, result.Results)
-	require.NoError(t, err)
-	require.Equal(t, []int64{2}, rows[0].GetIds().GetIntId().GetData())
+	require.Equal(t, map[string]uint64{"p_1v0": 3}, result.ChannelSnapshots)
+	require.Equal(t, []int64{2}, result.Result.GetResults().GetIds().GetIntId().GetData())
 	require.Equal(t, []int64{1, 2, 2}, []int64{receive(t, ids), receive(t, ids), receive(t, ids)})
 	require.Empty(t, ids)
 
-	_, err = client.Legacy().Search(ctx, req)
+	_, err = client.Search(ctx, req)
 	require.Error(t, err)
 	require.EqualValues(t, 3, plans.calls.Load())
 	require.EqualValues(t, 2, receive(t, ids))

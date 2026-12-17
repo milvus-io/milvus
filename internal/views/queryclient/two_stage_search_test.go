@@ -148,7 +148,7 @@ func TestTwoStageSearchRetriesEntireAttempt(t *testing.T) {
 	defer client.replicas.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	plan, err := client.Search(ctx, &ShardSearchRequest{VChannel: id.VChannel, Req: twoStageResponse(id).GetPrimary().GetPlan().GetLegacySearchRequest(), Reducer: fakeSearchResultReducer{}})
+	plan, err := client.Search(ctx, &shardSearchRequest{VChannel: id.VChannel, Req: twoStageResponse(id).GetPrimary().GetPlan().GetLegacySearchRequest(), Reducer: fakeSearchResultReducer{}})
 	require.NoError(t, err)
 	require.Equal(t, 2, plans)
 	require.Equal(t, 2, filters)
@@ -294,7 +294,7 @@ func TestTwoStageSearchStreams(t *testing.T) {
 			defer tune.UnPatch()
 			client := newShardViewQueryClient(1, planClient, service)
 			defer client.replicas.Close()
-			streams, _, err := client.SearchStreams(t.Context(), &ShardSearchRequest{VChannel: id.VChannel, Req: request}, 1)
+			streams, _, err := client.SearchStreams(t.Context(), &shardSearchRequest{VChannel: id.VChannel, Req: request}, 1)
 			require.NoError(t, err)
 			require.Len(t, streams, 1)
 			defer streams[0].Close()
@@ -363,7 +363,7 @@ func TestTwoStageSearchStreamsRetryDiscardsFilterMetadata(t *testing.T) {
 	client := newShardViewQueryClient(3, &fakeQueryPlanClient{}, service)
 	defer client.replicas.Close()
 	request := &internalpb.SearchRequest{Nq: 1, Topk: 5, MetricType: "IP", SearchType: internalpb.SearchType_PURE_ANN_SEARCH_WITH_FILTER}
-	results, _, err := client.SearchStreams(t.Context(), &ShardSearchRequest{VChannel: id.VChannel, Req: request}, 1024)
+	results, _, err := client.SearchStreams(t.Context(), &shardSearchRequest{VChannel: id.VChannel, Req: request}, 1024)
 	require.NoError(t, err)
 	defer results[0].Close()
 	chunk, err := results[0].Recv()
@@ -407,7 +407,7 @@ func TestTwoStageSearchStreamsMergeMultipleWorkerCosts(t *testing.T) {
 	}}
 	client := newShardViewQueryClient(1, &fakeQueryPlanClient{plan: response.Primary.Plan, clientOptimizeInfo: response.Primary.ClientOptimizeInfo}, service)
 	defer client.replicas.Close()
-	streams, _, err := client.SearchStreams(t.Context(), &ShardSearchRequest{VChannel: id.VChannel, Req: response.Primary.Plan.GetLegacySearchRequest()}, 1024)
+	streams, _, err := client.SearchStreams(t.Context(), &shardSearchRequest{VChannel: id.VChannel, Req: response.Primary.Plan.GetLegacySearchRequest()}, 1024)
 	require.NoError(t, err)
 	defer streams[0].Close()
 	chunk, err := streams[0].Recv()
@@ -417,7 +417,7 @@ func TestTwoStageSearchStreamsMergeMultipleWorkerCosts(t *testing.T) {
 	require.NotZero(t, chunk.GetFeatureBits()&bit)
 }
 
-func TestLegacyTwoStageSearchChannelCountWithRetry(t *testing.T) {
+func TestShardScannerTwoStageSearchChannelCountWithRetry(t *testing.T) {
 	enableTwoStageSearch(t)
 	setupTestReplicaRouting(t)
 	channels := []string{"p_1v0", "p_1v1"}
@@ -440,7 +440,7 @@ func TestLegacyTwoStageSearchChannelCountWithRetry(t *testing.T) {
 			counts = nil
 			plans := make(map[string]int)
 			failed := false
-			planClient := &legacyPlanClient{getQueryPlan: func(_ context.Context, id qviews.ShardID, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+			planClient := &scanPlanClient{getQueryPlan: func(_ context.Context, id qviews.ShardID, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 				mu.Lock()
 				plans[id.VChannel]++
 				mu.Unlock()
@@ -459,7 +459,7 @@ func TestLegacyTwoStageSearchChannelCountWithRetry(t *testing.T) {
 				}
 				return false
 			}
-			service := &legacyServiceClient{
+			service := &scanServiceClient{
 				searchOnView: func(_ context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
 					if req.GetExecutionOptions().GetFilterOnly() {
 						return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success(), SealedSegmentIDsSearched: []int64{10, 20}, FilterValidCounts: []int64{2, 3}}}, nil
@@ -480,11 +480,11 @@ func TestLegacyTwoStageSearchChannelCountWithRetry(t *testing.T) {
 					return &fakeSearchStream{recv: []fakeSearchStreamRecv{{chunk: newTestSearchChunk(5, []int64{id}, []float32{0.9})}}}, nil
 				},
 			}
-			client := newLegacyClient(ViewQueryClientConfig{MaxRetries: 3}, planClient, service, &legacyResolver{vchannels: channels})
+			client := newShardScanner(ViewQueryClientConfig{MaxRetries: 3}, planClient, service, &scanResolver{vchannels: channels})
 			defer client.shardClient.replicas.Close()
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			result, err := client.Search(ctx, &LegacySearchRequest{Req: &internalpb.SearchRequest{Nq: 1, Topk: 5, MetricType: "IP", SearchType: internalpb.SearchType_PURE_ANN_SEARCH_WITH_FILTER}, AllowStreaming: streaming, ReduceStreamChunkBytes: 1024})
+			result, err := client.scanSearch(ctx, &searchScanRequest{Req: &internalpb.SearchRequest{Nq: 1, Topk: 5, MetricType: "IP", SearchType: internalpb.SearchType_PURE_ANN_SEARCH_WITH_FILTER}, AllowStreaming: streaming, ReduceStreamChunkBytes: 1024})
 			require.NoError(t, err)
 			if streaming {
 				defer result.Stream.Close()

@@ -35,8 +35,8 @@ type GroupSpec struct {
 	OutputMap       *agg.AggregationFieldMap
 }
 
-// QueryGroupAggNode always finalizes mergeable states at the proxy. With
-// ORDER BY it keeps the [group keys, aggregate columns] layout until remap.
+// QueryGroupAggNode merges shard states in the client. With ORDER BY it
+// keeps the [group keys, aggregate columns] layout until remap.
 func QueryGroupAggNode(id dag.NodeID, input dag.Ref[*frame.QueryBatch], spec GroupSpec, raw bool) dag.Node[*frame.QueryFrame] {
 	return queryNode(id, frame.KindCompute, input, func(ctx context.Context, b *frame.QueryBatch) (*frame.QueryFrame, error) {
 		reducer := agg.NewGroupAggReducer(spec.GroupByFieldIDs, spec.Aggregates, -1, spec.Schema)

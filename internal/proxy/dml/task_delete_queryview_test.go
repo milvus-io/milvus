@@ -17,12 +17,15 @@ import (
 	"github.com/milvus-io/milvus/internal/featureusage"
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
+	"github.com/milvus-io/milvus/internal/proxy/internal/querytest"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
+	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -53,48 +56,61 @@ func TestComplexDeleteQueryViewBatch(t *testing.T) {
 				}
 				return result
 			}
-			response := &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{
+			rows := []*internalpb.RetrieveResults{
 				{Ids: ids(values[0], values[1]), AllRetrieveCount: 7, ScannedRemoteBytes: 10, ScannedTotalBytes: 20},
 				{Ids: ids(values[1], values[2]), AllRetrieveCount: 5, ScannedRemoteBytes: 30, ScannedTotalBytes: 40},
-			}}
-			for i, result := range response.Results {
+			}
+			for i, result := range rows {
 				result.CostAggregation = &internalpb.CostAggregation{
 					QueryReadUsage: &internalpb.QueryReadUsage{DataBytes: uint64(i+1) * 20, ValidityBits: map[int64]uint64{101: 3}},
 				}
 			}
 			if scenario == "zero_hits" {
-				for _, result := range response.Results {
+				for _, result := range rows {
 					result.Ids = nil
 				}
 			}
 			if scenario == "missing_usage" {
-				response.Results[1].CostAggregation = nil
+				rows[1].CostAggregation = nil
 			}
 			if scenario == "usage_overflow" {
 				// The payload fits exactly. Only the combined validity byte overflows.
-				response.Results[1].CostAggregation.QueryReadUsage.DataBytes = math.MaxInt64 - 20
+				rows[1].CostAggregation.QueryReadUsage.DataBytes = math.MaxInt64 - 20
 			}
 			if scenario == "empty" {
-				response.Results = nil
+				rows = nil
 			}
 			if scenario == "incomplete" || scenario == "incomplete_empty" {
-				response.Results[1].HasMoreResult = true
+				rows[1].HasMoreResult = true
 				if scenario == "incomplete_empty" {
-					response.Results[1].Ids = nil
+					rows[1].Ids = nil
 				}
 			}
 			host := &dmlReadHost{meta: &queryclient.CollectionMetadata{Schema: schema, CollectionID: 10, PartitionIDs: map[string]int64{"p": 11}}}
-			client := queryclient.NewViewQueryClient(queryclient.ViewQueryClientConfig{MetadataProvider: host, TSOProvider: host, LoadInfoClient: &mocks.MockMixCoordClient{}}, nil, nil, nil)
-			t.Cleanup(client.Close)
 			var captured *internalpb.RetrieveRequest
-			query := mockey.Mock(mockey.GetMethod(client.Legacy(), "Query")).To(func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
-				captured = proto.Clone(req.Req).(*internalpb.RetrieveRequest)
+			shards := &querytest.Shards{Channels: []string{"a", "b"}}
+			if scenario == "query_error" {
+				shards.Channels = shards.Channels[:1]
+			}
+			shards.Plan = func(_ context.Context, req *viewpb.GetQueryPlanRequest, plan *viewpb.QueryPlan) error {
+				if req.GetShardId().GetVchannel() == "a" {
+					captured = proto.CloneOf(req.GetLegacyRetrieveRequest())
+				}
+				if len(rows) == 0 {
+					plan.WorkNodes = nil
+				}
+				return nil
+			}
+			shards.Query = func(_ context.Context, req *viewpb.QueryOnViewRequest) (*internalpb.RetrieveResults, error) {
 				if scenario == "query_error" {
 					return nil, merr.ErrServiceUnavailable
 				}
-				return response, nil
-			}).Build()
-			defer query.UnPatch()
+				if req.GetShardId().GetVchannel() == "a" {
+					return rows[0], nil
+				}
+				return rows[1], nil
+			}
+			client := shards.Client(t, queryclient.ViewQueryClientConfig{MetadataProvider: host, TSOProvider: host, LoadInfoClient: &mocks.MockMixCoordClient{}})
 			// Transient query errors consult the authoritative load config.
 			loadInfo := mockey.Mock((*mocks.MockMixCoordClient).GetQueryViewLoadInfo).Return(&querypb.GetQueryViewLoadInfoResponse{
 				Status: merr.Success(), PartitionIDs: []int64{11},
@@ -250,19 +266,18 @@ func TestComplexDeleteQueryViewReplansEachAttempt(t *testing.T) {
 		meta: &queryclient.CollectionMetadata{CollectionID: 10, Schema: retired, VChannels: []string{"v-retired"}, PartitionIDs: map[string]int64{"p": 11}},
 		next: &queryclient.CollectionMetadata{CollectionID: 10, Schema: current, VChannels: []string{"v-current"}, PartitionIDs: map[string]int64{"p": 12}},
 	}
-	client := host.client(t, nil)
-	var reads []*queryclient.LegacyQueryRequest
-	query := mockey.Mock(mockey.GetMethod(client.Legacy(), "Query")).To(func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
-		snapshot := *req
-		reads = append(reads, &snapshot)
+	var reads []*viewpb.QueryOnViewRequest
+	client := host.client(t, func(req *viewpb.QueryOnViewRequest) (*internalpb.RetrieveResults, error) {
+		reads = append(reads, proto.CloneOf(req))
 		if len(reads) == 1 {
 			return nil, merr.Wrap(merr.ErrQueryViewNotReady, "read failed")
 		}
-		return &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{
-			{Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2}}}}, AllRetrieveCount: 2},
-		}}, nil
-	}).Build()
-	defer query.UnPatch()
+		return &internalpb.RetrieveResults{
+			Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2}}}}, AllRetrieveCount: 2,
+		}, nil
+	})
+	var bindings []frame.ReadBinding
+	client.onBound = func(b *frame.ReadBinding) { bindings = append(bindings, *b) }
 	var produced []*schemapb.IDs
 	produce := mockey.Mock((*DeleteRunner).produce).To(func(dr *DeleteRunner, ctx context.Context, primaryKeys *schemapb.IDs, _ int64) (*DeleteTask, error) {
 		require.Equal(t, []vChan{"v-current"}, dr.vChannels, "the write follows the attempt that read the rows")
@@ -295,15 +310,17 @@ func TestComplexDeleteQueryViewReplansEachAttempt(t *testing.T) {
 		require.EqualValues(t, 1, count, name)
 	}
 	require.Len(t, reads, 2)
-	require.EqualValues(t, 7, reads[0].Req.GetSchemaVersion())
-	require.EqualValues(t, 8, reads[1].Req.GetSchemaVersion())
-	require.Equal(t, []int64{11}, reads[0].Req.GetPartitionIDs())
-	require.Equal(t, []int64{12}, reads[1].Req.GetPartitionIDs())
-	require.Same(t, current.CollectionSchema, reads[1].Schema)
-	require.Greater(t, reads[1].BarrierMVCC, reads[0].BarrierMVCC)
-	require.Equal(t, reads[1].BarrierMVCC, reads[1].Req.GetGuaranteeTimestamp())
+	require.Len(t, bindings, 2)
+	require.EqualValues(t, 7, reads[0].GetLegacyReq().GetSchemaVersion())
+	require.EqualValues(t, 8, reads[1].GetLegacyReq().GetSchemaVersion())
+	require.Equal(t, []int64{11}, reads[0].GetLegacyReq().GetPartitionIDs())
+	require.Equal(t, []int64{12}, reads[1].GetLegacyReq().GetPartitionIDs())
+	require.Same(t, current.CollectionSchema, bindings[1].ReadSchema)
+	require.Greater(t, bindings[1].BarrierMVCC, bindings[0].BarrierMVCC)
+	require.Equal(t, bindings[1].BarrierMVCC, reads[1].GetLegacyReq().GetGuaranteeTimestamp())
+	require.Equal(t, bindings[1].BarrierMVCC, reads[1].GetMvcc().GetGrowingTimetick())
 	parsed := &planpb.PlanNode{}
-	require.NoError(t, proto.Unmarshal(reads[1].Req.GetSerializedExprPlan(), parsed))
+	require.NoError(t, proto.Unmarshal(reads[1].GetLegacyReq().GetSerializedExprPlan(), parsed))
 	require.EqualValues(t, typeutil.Unlimited, parsed.GetQuery().GetLimit())
 	require.EqualValues(t, 102, parsed.GetQuery().GetPredicates().GetUnaryRangeExpr().GetColumnInfo().GetFieldId())
 	require.Len(t, produced, 1)

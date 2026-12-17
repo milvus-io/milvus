@@ -55,8 +55,8 @@ func (t *searchFixture) consumeSearchResultStream(stream searchreducestream.Redu
 }
 
 func (t *searchFixture) consumeHybridResultStreams(streams []searchreducestream.ReduceStream, _ func(*internalpb.SearchResults)) ([]*milvuspb.SearchResults, []searchScoreInfo, error) {
-	client := &fakeLegacyQueryClient{searchResult: &LegacySearchResult{SubStreams: streams}}
-	scan := nodes.StreamSearchNode{Plan: t.searchScanPlan(), Scanner: LegacyScanner{LegacyClient: client}}
+	client := &fakeShardScanner{searchResult: &searchScanResult{SubStreams: streams}}
+	scan := nodes.StreamSearchNode{Plan: t.searchScanPlan(), Scanner: client}
 	ctx := t.TraceCtx()
 	if ctx == nil {
 		ctx = context.TODO()

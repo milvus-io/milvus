@@ -52,7 +52,7 @@ func (n EmbeddingNode) Run(ctx context.Context, _ *dag.ExecContext, in dag.Input
 	return n.Embed(ctx, req)
 }
 
-// Embed is also the direct entry point for legacy search preparation.
+// Embed prepares placeholders only for the ANN paths that need a model.
 func (n EmbeddingNode) Embed(ctx context.Context, req *internalpb.SearchRequest) (dag.Result[*frame.PackedPlaceholder], error) {
 	schema := n.Binding.ReadSchema
 	// The helper treats an empty ID list as a wildcard.

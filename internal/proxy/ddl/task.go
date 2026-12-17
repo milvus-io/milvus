@@ -82,7 +82,6 @@ const (
 	TransferReplicaTaskName         = "TransferReplicaTask"
 	ListResourceGroupsTaskName      = "ListResourceGroupsTask"
 	DescribeResourceGroupTaskName   = "DescribeResourceGroupTask"
-	HighlightTaskName               = "Highlight"
 
 	CreateDatabaseTaskName   = "CreateCollectionTask"
 	DropDatabaseTaskName     = "DropDatabaseTaskName"

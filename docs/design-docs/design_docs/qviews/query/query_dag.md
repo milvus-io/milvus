@@ -1,21 +1,25 @@
-# QueryViewClient Execution DAG and Node Architecture
+# ViewQueryClient execution DAG and node architecture
 
-## 1. Overview and Design Principles
+## 1. Scope and ownership
 
-`internal/views/queryclient` executes QueryView Search, Hybrid Search, Query, Search-by-PK, and read-side DML pipelines over a single in-process, compile-time-typed, skippable, stream-capable dataflow DAG engine.
+The standalone [ViewQueryClient](query_client.md) accepts preprocessed Go
+requests. Its compiler binds the schema, partitions, read time and output
+fields, then builds a typed in-process graph for Search, HybridSearch,
+Search-by-PK, Query or the read portion of a mutation. The client owns every
+step through wire finalization. It can run without Proxy tasks or a scheduler.
 
-The execution layer follows three principles:
-
-1. **Nodes encapsulate locally recoverable failures.** Each node owns retryable, locally recoverable work (such as `shard_client` replica failover, hedging, and controlled stream rebuilds) and surfaces only failures it cannot recover on its own.
-2. **Single attempts are strictly monotonic; retries happen outside the graph.** One `Executor.Run` never rewinds or rolls back nodes inside a graph. Graph-level retries and recompilations—such as `ErrQueryViewNotReady` schema/view refreshes, AutoLoad recovery, `ErrInconsistentRequery`, or `ResultSizeInsufficient` fallback—are driven by `Executor.RunWithRetry` and host orchestration policies.
-3. **Graphs compose via nesting.** Any node may invoke the same `Executor` to execute a child graph, propagating cancellation and OpenTelemetry span parentage, returning only the child's net incremental cost and optional `SubTrace`, and sharing the outermost concurrency slot and retry budget.
-
-### Scope and Boundaries
-
-- **Standalone client boundary:** The DAG engine, canonical frames, and execution nodes are independent of `internal/proxy`. They carry no dependency on `*SearchTask`, `*QueryTask`, Proxy `metacache`, or Proxy task schedulers.
-- **No distributed DAG scheduling:** Cross-node planning, worker dispatch, and shard-level failover remain inside `shard_client` and the Phase 1/Phase 2 QueryView protocol (see [Query Client Design](query_client.md)).
-- **Materialized graph outputs:** Every declared graph output must have `OutputMode == OutputMaterialized`. Unmaterialized live streams are never transferred outside `Executor.Run`, ensuring all stream lifetimes close deterministically before `Run` returns.
-- **Batch `ExecuteDQL` isolation:** Multi-query batch requests (`internal/proxy/execute_dql.go`) keep per-item error/panic isolation, partial success, item-level admission retries, and batch-level byte budgets in the host batch scheduler; each individual Search item runs this DAG internally.
+- `dag.Executor.Run` executes one graph monotonically. The client uses
+  `runWithPolicy` and `Executor.RunWithRetry` to rebuild complete attempts.
+- Scan nodes call `frame.Scanner`. Its private implementation, `shardScanner`,
+  coordinates VChannel fan-out, shard reduction, retained plans and streams.
+  `shardViewQueryClient` handles replica selection, hedging, two-stage search,
+  worker dispatch and shard-local replanning.
+- Nested reads share the current admission, context, concurrency pool and
+  retry allowance. Each child reports its incremental cost. All declared
+  graph outputs are materialized, so no live stream escapes `Executor.Run`.
+- Proxy `SearchTask` and `QueryTask` unpack the external API envelope, arrange
+  per-attempt queue admission and report metrics. `ExecuteDQL` retains item
+  isolation, admission retries, partial success and batch byte budgets.
 
 ---
 
@@ -52,8 +56,8 @@ internal/views/queryclient/nodes    # Layer 3: Reusable execution nodes
   │                                 # (depends only on dag, frame, internal/util/*, internal/agg,
   │                                 # internal/util/searchutil/agg)
           ▲
-internal/views/queryclient          # Layer 4: Shard scanner adapter, graph assembly/compilation,
-                                    # retry policies, and client entry points
+internal/views/queryclient          # Layer 4: Request binding, compilers, graph assembly,
+                                    # read policy, shardScanner and client entry points
 ```
 
 Search aggregation computation lives in the proxy-independent package `internal/util/searchutil/agg` so `SearchAggNode` consumes it directly without depending on `internal/proxy`.
@@ -134,13 +138,14 @@ The resulting `*Graph` is immutable, reusable across concurrent runs, and expose
 
 ### 4.1 Three-Layer Recovery Model
 
-Streaming scan nodes (`StreamSearchNode`, `StreamQueryNode`) encapsulate their own multi-attempt stream rebuild loops internally, keeping batch and stream scan boundaries symmetric and converging all recovery into three clean layers:
+`StreamSearchNode` and `StreamQueryNode` own stream rebuilds. Batch and
+streaming reads both expose terminal scan failures to the same read policy.
 
 | Layer | Responsibility and State | Failure / Fallback Contract |
 | --- | --- | --- |
-| **1. Scan node self-healing** (`shard_client` + `Batch*ScanNode` / `Stream*Node`) | **Batch:** replica selection, hedging, Two-Stage FilterOnly + `QueryHook`, shard-level retries.<br>**Stream:** pre-first-chunk shard stream retries + post-first-chunk `for attempt` (`max(1, MaxRetries)`) full stream rebuilds, accumulating raw `RetryErrors []error` (driving failed-node exclusion and `BypassHandoff`). | Self-contained within the scan node. Invokes `LoadErrorClassifier` (`QueryViewLoadError`) **only on terminal scan failure** (batch failure or exhausted stream retries), never on model/compiler errors. |
-| **2. Logical query recovery and recompilation** (`Executor.RunWithRetry` + top-level orchestration) | Caller owns mutable per-request state (`viewRefreshes`, `optimizedSearch`, `countFeatures`, same-`ReadBinding` `Embedding`/`PackedPlaceholder` cache). Handles:<br>• **Success fallback (`OnSuccess`):** `optimizedSearch && resultSizeInsufficient && isTopkReduce && EnableResultLimitCheck` → one-way flip `optimizedSearch = false`, record retry metrics, recompile and re-run reusing the same `ReadBinding` and caches.<br>• **Error recovery (`OnError`):** `ErrQueryViewNotReady` (non-iterator refresh up to 3 times with recompilation), `ErrCollectionNotLoaded` (AutoLoad), `ErrInconsistentRequery`.<br>• **Evaluation pass:** when `isRecallEvaluation` is enabled on non-hybrid Search, top-level orchestration runs a second ground-truth Search DAG serially after main success and computes recall. | Each attempt rebuilds a fresh `Attempt{Graph, Inputs, Decode}`. Nested `RunWithRetry` calls share the outermost extra-attempt budget (`budgetKey`) so retries never multiply across nesting levels. External cancellation returns `context.Cause(ctx)`; budget exhaustion preserves the last real terminal error. |
-| **3. Host DML / batch layer** (Proxy / DML host) | **Upsert:** coordinates `WrapRetryLoop` + `WrapAttempt` with `taskmodel.RunDMLReadRetry` so DML slots are released during backoff/readiness waits and held only during actual reads.<br>**`ExecuteDQL`:** per-item isolation, partial success, item admission retries, and batch-level result byte limits. | The DAG never replays or owns DML write mutations. |
+| **1. Scan** | `shardScanner` coordinates local retries with `shardViewQueryClient`. Stream setup and receive retries before output share the shard budget. A failed materialization can rebuild the stream with accumulated `RetryErrors` for failed-node exclusion and handoff bypass. | Only a terminal scan failure reaches the binding's `LoadErrorClassifier`. `QueryViewLoadError` probes load state only for `ErrQueryViewNotReady` or `ErrServiceUnavailable`. |
+| **2. Logical read** | `runWithPolicy` owns AutoLoad, up to three non-iterator metadata invalidations, inconsistent requery recovery, optimized Search fallback and serial recall evaluation. Each attempt builds a fresh `dag.Attempt`. | The outer allowance includes the initial attempt and up to nine more. Nested lookups and retained reads propagate failure to the parent. A canceled parent returns `context.Cause(ctx)`. Exhaustion preserves the last actual outcome. |
+| **3. Host** | `RetryHooks.WrapAttempt` schedules a fresh DQL task. Upsert combines `WrapRetryLoop` and `WrapAttempt` with `taskmodel.RunDMLReadRetry`. `ExecuteDQL` owns admission retries for individual items. | Readiness and retry backoff occupy no DQL worker or DML execution slot. Only the host can retry a mutation. |
 
 ### 4.2 Cost, Metering, and Metadata Separation
 
@@ -157,15 +162,19 @@ Streaming scan nodes (`StreamSearchNode`, `StreamQueryNode`) encapsulate their o
 
 ### 5.1 `ReadBinding`
 
-All stages of one user query—PK lookup, embedding, primary Search, fallback Search, and conditional ground-truth recall—share one immutable `*frame.ReadBinding`:
+`resolveReadBinding` pins `DBName`, `ResolvedCollectionName`, `CollectionID`,
+`VChannels`, `PartitionIDs` and the exact `ReadSchema`, including version zero.
+The compiler consumes one binding generation for related reads. A refresh
+clears cached embeddings and packed PK inputs before compilation against the
+new schema. The primary result remains the reference if recall evaluation
+needs to retry.
 
-- **Identity:** `DBName`, `CollectionName`, `CollectionID`, `ReadSchema` (exact `SchemaVersion`), and resolved `PartitionIDs`.
-- **Mutually exclusive time / consistency contract:**
-  1. Ordinary consistency sampling (`Strong`, `Bounded`, `Session`, `Eventually`; Strong skips Proxy TSO allocation when default consistency, guarantee timestamp, iterator, TTL properties, and metadata allow);
-  2. Scalar `BarrierMVCC` (Customized timestamp, Delete `dr.ts`, Iterator first-page `BeginTs` / subsequent `GuaranteeTimestamp`, with aligned entity/collection TTL and initial `SessionTs`);
-  3. Exact dual-frontier `MVCC` (`GrowingTimetick`, `TransformingTimetick`);
-  4. Retained snapshot (`[]ShardPlan`, strictly distinguishing `nil` from an empty non-nil slice `[]ShardPlan{}`).
-- **Iterator constraint:** Iterators do not refresh to a new snapshot on `ErrQueryViewNotReady`, while retaining AutoLoad recovery if the collection was released.
+The [read contract](query_client.md#read-binding-and-recovery) selects ordinary
+consistency sampling, scalar `BarrierMVCC`, an exact `MVCC` pair or retained
+`[]frame.ShardPlan`. A non-nil empty plan slice is authoritative. An iterator
+returns `SessionTs` for the initial snapshot and pins subsequent pages to the
+supplied guarantee. It may wait for AutoLoad after release, but never refreshes
+the snapshot on `ErrQueryViewNotReady`.
 
 ### 5.2 Batch vs Stream and Two-Stage Selection
 
@@ -174,7 +183,7 @@ Frozen once at compile time per attempt (retained across stream retries and all 
 | Path | Streaming Condition | Notes |
 | --- | --- | --- |
 | Search / HybridSearch | `EnableReduceStream && !CollectSearchReadUsage` | `ReduceStreamChunkBytes` frozen at compile time |
-| Plain / OrderBy / GroupBy Query | `EnableReduceStream && !CollectQueryReadUsage && Plans == nil && !HasPercentile` | — |
+| Plain / OrderBy / GroupBy Query | `EnableReduceStream && !CollectQueryReadUsage && RetainedPlans == nil && !HasPercentile && !RequireComplete` | — |
 | Retained Requery | Always Batch | Executes directly against retained `[]ShardPlan` |
 | Percentile Query (initial + rescan) | Always Batch | Retains per-shard summaries and `[]ShardPlan` |
 | Complex Delete Read | Always Batch + completeness gate | Zero silent truncation |
@@ -189,9 +198,9 @@ All frames and their embedded protobufs, slices, and maps are immutable once pub
 | --- | --- |
 | `*frame.SearchBatch` | Raw `[]*internalpb.SearchResults`, `[]ShardPlan`, `ReadBinding`, `IsAdvanced` (`len(SubReqs) > 0`), ordered sub-request layout, metric/score metadata, empty-shard records, request flags (`IsTopkReduce`, `IsRecallEvaluation`, `FeatureBits`), and stage metering attribution. |
 | `*frame.SearchFrame` | Explicit `SearchMode` (`SearchUnfused`, `SearchFused`, `SearchAgg`), `IsAdvanced`, per-path windows, `[]ScoreInfo` (metric + `ScoreRewritten`), `(PK, elementIndex)` row identity, GroupBy layout, `AllSearchCount` (captured before reranking), `ExecutionMeta`, and `ResultSizeInsufficient` (computed on the final hit window, excluded for `SearchAgg`, before null-vector expansion). |
-| `*frame.QueryBatch` | Raw `[]*internalpb.RetrieveResults`, all winning `[]ShardPlan` (distinguishing `nil` vs non-nil empty), `ChannelSnapshots` (covering all winning shards including empty shards via `max(Growing, Transform)`), `ReadBinding`, `QueryPurpose` (`QueryNormal`, `QueryRetained`, `QueryPercentile`, `QueryDML`), `ComputedResults`, completeness evidence, and `ReadUsage`. |
+| `*frame.QueryBatch` | Raw `[]*internalpb.RetrieveResults`, all winning `[]ShardPlan` (distinguishing `nil` vs non-nil empty), `ChannelSnapshots` (covering all winning shards including empty shards via `max(Growing, Transform)`), `ReadBinding`, `QueryPurpose` (`QueryOrdinary`, `QueryRetained`, `QueryPercentile`, `QueryDML`), `ComputedResults`, completeness evidence, and `ReadUsage`. |
 | `*frame.QueryFrame` | Reduced `*internalpb.RetrieveResults`, `QueryMode` (`QueryPlain`, `QueryOrderBy`, `QueryGroupRaw`, `QueryGroupFinal`), `QueryMeta`, `ComputedResults`, `ElementLevel`/`ElementIndices`, and internal vs public mode flags. |
-| `*frame.FieldBatch` | Row-aligned column data carrying `FieldSource` (`FieldsFromReduced` for no-requery rerank or `FieldsFromRetainedRead` for retained requery) and PK/element identity. |
+| `*frame.FieldBatch` | Row-aligned column data carrying `FieldSource` (`FieldsFromReduce` for no-requery rerank or `FieldsFromRetainedRead` for retained requery) and PK/element identity. |
 | `*frame.PackedPlaceholder` | Immutable placeholder payload (`PlaceholderFromPK` or `PlaceholderFromEmbedding`) carrying `OrigNQ`, `ValidNQ`, `ValidData`, ordered `Paths []PackedPath` (each with `PlaceholderGroup` and updated `Nq`), and `ApplyToSearchRequest` (clones request before patching). |
 | `*frame.SearchStreamBundle` / `*frame.QueryStreamHandle` | Managed `dag.WakeableStream` handles exposing concurrent-safe `Close()` and `CloseAndMeta()` (guaranteed to drain/close before reading post-retry `[]ShardPlan`, `ChannelSnapshots`, and `FeatureBits`). Never embedded inside shareable frames. |
 | `frame.WireSpec` / `SearchWireSpec` / `QueryWireSpec` | Public wire finalization options (`IsIterator`, `GuaranteeTimestamp`, `SessionTs`, `Timezone`, `TimeFields`, `OnReduced`, `MeasureReturnedBytes`, `CalcDistanceOutputName`, `MaxOutputSize`, `LegacyGroupByWire`, etc.). |
@@ -207,7 +216,7 @@ All frames and their embedded protobufs, slices, and maps are immutable once pub
 | `MergeExactlyOne[T]` | `dag` | `JoinExactlyOne` / Materialized | Mutually exclusive `Ref[T]` branches → `T` | Merges exclusive routed branches via `dag.ReadExactlyOne`; fails if >=2 branches become active. |
 | `NestedQueryNode[Out]` | `dag` | `JoinAll` / Materialized | Upstream inputs → `Out` | Executes a dynamically built child `*dag.Graph` on the same `Executor`; propagates span context, nesting depth/cycle guard, caller pool slot, net `Cost`, and `SubTrace`. |
 | `NewEmptySearchResponseFunc` | `nodes` | `JoinAll` / Materialized | `*PackedPlaceholder` → `*milvuspb.SearchResults` | Builds a standard zero-hit Search response for all-null Search-by-PK inputs (`NumQueries = OrigNQ`, `TopK = 0`, zero `Topks`, typed empty `Ids`). |
-| `ReducedFieldExtractFunc` | `nodes` | `JoinAll` / Materialized | `*SearchFrame` → `*FieldBatch` | Extracts a `*FieldBatch` (`FieldsFromReduced`) from already-reduced search hits on no-requery rerank paths. |
+| `ReducedFieldExtractFunc` | `nodes` | `JoinAll` / Materialized | `*SearchFrame` → `*FieldBatch` | Extracts a `*FieldBatch` (`FieldsFromReduce`) from already-reduced search hits on no-requery rerank paths. |
 
 ### 6.2 Model and Analyzer (`frame.KindModel` / `frame.KindAnalyzer`)
 
@@ -224,7 +233,7 @@ All frames and their embedded protobufs, slices, and maps are immutable once pub
 | `StreamSearchNode` | `KindScan` | `CompiledSearchPlan` (+ optional `*PackedPlaceholder`) → `*SearchFrame` | Self-contained streaming Search: opens single/Hybrid `*SearchStreamBundle` inside a `for attempt` (`max(1, MaxRetries)`) rebuild loop, consumes sub-streams concurrently (canceling and joining siblings on first error), enforces `preserveCandidates` (Hybrid GroupBy), `Offset=0` cloning (GroupBy+OrderBy), chunk validation, `MaxOutputSize`, and `CloseAndMeta()` metadata merge. Accumulates raw `RetryErrors` across attempts and classifies only terminal exhaustion via `LoadErrorClassifier`. |
 | `BatchQueryScanNode` | `KindScan` | `CompiledQueryPlan` → `*QueryBatch` | Delegates batch Query fanout to `frame.QueryScanner`, records `ChannelSnapshots` for all winning shards (including empty shards), and classifies terminal errors via `LoadErrorClassifier`. |
 | `StreamQueryNode` | `KindScan` | `CompiledQueryPlan` → `*QueryBatch` | Self-contained streaming Query: opens `*QueryStreamHandle` inside a `for attempt` (`max(1, MaxRetries)`) loop, performs `drainOrderBy` duplicate-PK checking on ungrouped OrderBy, validates chunks/`ComputedResults`/`HasMoreResult`/`MaxOutputSize`, merges `CloseAndMeta()` snapshots/feature bits, and classifies terminal exhaustion via `LoadErrorClassifier`. |
-| `RetainedRequeryNode` | `KindRequery` | `*SearchFrame` → `*FieldBatch` | Skips Phase 1 completely; extracts either pre-rerank candidate PKs or final winning PKs and dispatches `QueryOnView` directly against the upstream non-nil `[]ShardPlan` (preserving empty-slice semantics, WAL replica, workers, segment selection union, View version, dual-frontier MVCC, and `ReadSchema`). Returns `ActionSkip` on 0 PKs. Never replans locally; returns only its net `StorageCost` delta. |
+| `RetainedRequeryNode` | `KindRequery` | `*SearchFrame` → `*FieldBatch` | Selects candidate or winning PKs and skips an empty set. The client runs an unlimited raw `QueryRead` with `TimeSpec.Retained`. `shardScanner` skips Phase 1 and reuses the original WAL replica, workers, selections, View version, MVCC pair and read schema. The node returns only its net storage cost. |
 | `QueryPercentileAggNode` | `KindRequery` | `*QueryBatch` → `*QueryFrame` | Runs two-phase exact percentile aggregation via `internal/agg` and a retained-plan rescan callback (cloning `plannedRetrieve`, preserving predicates/TTL, rewriting aggregates, clearing OrderBy, setting `Limit=-1`, reusing `[]ShardPlan`). Second-round failures abort without view reselection; `ReadUsage` merges validity bits with round one before rounding. |
 
 ### 6.4 Search Compute (`frame.KindCompute`)
@@ -261,19 +270,45 @@ All frames and their embedded protobufs, slices, and maps are immutable once pub
 | `ExpandNullVectorsNode` | `*milvuspb.SearchResults` + `*PackedPlaceholder` → `*milvuspb.SearchResults` | Restores original `NumQueries`, `Topks`, and non-empty `AggTopks` slots (inserting `0` for null inputs without inserting synthetic hit rows) after `ResultSizeInsufficient` evaluation. Returns `ActionSkip` when `len(ValidData) == 0`. |
 | `SearchProjectNode` | `*SearchFrame` → `*SearchFrame` | Internal logical projection: prunes temporary rerank/highlight columns against `translatedOutputFields`, reconstructs `ArrayOfStruct` fields, ensures explicit PK column presence, and sets `OutputFields`, `CollectionName`, and `PrimaryFieldName`. Produces a clean internal `*SearchFrame` reusable by nested queries; skips physical pruning in `SearchAgg` mode. |
 | `SearchWireFinalizeNode` | `*SearchFrame` → `*frame.SearchResponse` | Outermost Search wire boundary: encodes Iterator v2 cursor (from unrounded scores, PK, and element index) → `RoundSearchScores` → initial `SessionTs` → `Geometry` WKB→WKT conversion (including GroupBy columns, strictly before legacy singular GroupBy downgrade) → `Timestamptz` formatting/extraction → optional legacy GroupBy wire downgrade → logical returned-byte measurement. |
-| `QueryWireFinalizeNode` | `*QueryFrame` → `*frame.QueryResponse` | Outermost Query wire boundary: converts to `*milvuspb.QueryResults`, converts `ElementIndices`, fills empty-page stored columns (`FillRetrieveResultIfEmpty`) before appending `ComputedResults`, converts `Geometry` WKB→WKT, rewrites synthetic `calc_distance` column (`RewriteCalcDistanceColumn`) and appends its name only when present, reconstructs `ArrayOfStruct` fields and preserves zero-FieldID computed output names in `OutputFields`, invokes `OnReduced`, sets initial iterator `SessionTs`, formats `Timestamptz` fields, enforces `MaxOutputSize` when configured (e.g., PostProcess queries), and measures logical returned bytes. Internal requery callers consume `*QueryFrame` or `Requery: true` directly without formatting/size limits. |
+| `QueryWireFinalizeNode` | `*QueryFrame` → `*frame.QueryResponse` | Outermost Query wire boundary: converts to `*milvuspb.QueryResults`, converts `ElementIndices`, fills empty-page stored columns (`FillRetrieveResultIfEmpty`) before appending `ComputedResults`, converts `Geometry` WKB→WKT, rewrites synthetic `calc_distance` column (`RewriteCalcDistanceColumn`) and appends its name only when present, reconstructs `ArrayOfStruct` fields and preserves zero-FieldID computed output names in `OutputFields`, invokes `OnReduced`, sets initial iterator `SessionTs`, formats `Timestamptz` fields, enforces `MaxOutputSize` when configured (e.g., PostProcess queries), and measures logical returned bytes. Raw secondary reads set `Requery: true` and consume the internal columns from `frame.QueryResponse`. |
 
 ---
 
-## 7. Control-Plane and Host Responsibilities (Outside the DAG)
+## 7. Client orchestration and host integration
 
-Five concerns intentionally stay outside the dataflow DAG:
+### Secondary reads
 
-1. **`ResultSizeInsufficient` Fallback:** Handled by `Executor.RunWithRetry` (`OnSuccess`), flipping `optimizedSearch = false` irreversibly and recompiling with the shared `ReadBinding` and caches.
-2. **`RecallEval`:** Driven by top-level Search orchestration when `isRecallEvaluation == true` on non-hybrid requests; runs a serial ground-truth Search DAG (`optimized=false`) after main success and computes recall.
-3. **`ExplainSearch`:** Reuses the request compiler in plan-only mode without entering `Executor`, issuing zero network or model calls.
-4. **`Statistics`:** Splits loaded vs unloaded partitions in the host; loaded partitions execute through the shard scanner while unloaded partitions fall back to DataCoord metadata counts.
-5. **Batch `ExecuteDQL` and DML Write Paths:** `ExecuteDQL` retains host-level batch scheduling, item isolation, and batch byte limits; `Upsert` retains `RunDMLReadRetry` slot lifecycle and write conflict handling; `Delete` retains PK deduplication and write execution while reusing `BatchQueryScanNode -> RequireCompleteBatchNode` for expression reads.
+- Search-by-PK calls the client's `Query` with the parent binding to fetch
+  source vectors or BM25 text. `PackPlaceholderNode` routes all-null input to
+  the empty response. Otherwise `NestedQueryNode` executes the compact ANN
+  graph and `ExpandNullVectorsNode` restores the original positions, including
+  `AggTopks`. `MergeExactlyOne` selects the active result.
+- Expression-based `calc_distance` resolves its reference vector through the
+  same client's `Query` inside the parent attempt. A literal vector needs no
+  lookup. Retained field fetches reuse the upstream `ExecutionMeta`.
+- Exact percentile uses the scanner's retained-plan path for the rescan.
+  Each winning plan supplies its own planned retrieve payload. Both rounds
+  contribute to the same unrounded `QueryReadUsage`.
+
+These operations never call back into Proxy admission. The outer Search or
+Query attempt owns recovery if a secondary read fails.
+
+### Operations outside an individual graph
+
+- `searchExecution.onSuccess` disables the optimization for an insufficient
+  reduced top-k result when result-limit checking is enabled. Fallback reuses
+  the binding and its prepared inputs. A requested non-hybrid recall pass
+  follows the successful primary result, skips all-null PK input and uses an
+  unoptimized ground-truth graph. `computeRecall` attaches the comparison to
+  the primary response.
+- `ExplainSearch` uses the single-path compiler in plan-only mode and skips
+  the executor, queue, worker RPCs and model calls.
+- `Statistics` delegates loaded partitions to `shardScanner`. The host combines
+  those counts with metadata counts for unloaded partitions.
+- Complex Delete consumes the complete raw batch after `RequireCompleteBatchNode`.
+  The scanner preserves `HasMoreResult` even on zero-row unmetered responses.
+  The host deduplicates keys and owns all writes. Upsert validates the read
+  schema and uses the winning channel snapshots for CAS.
 
 ---
 
@@ -283,5 +318,8 @@ Five concerns intentionally stay outside the dataflow DAG:
 - **Canonical frames and contracts:** `internal/views/queryclient/frame/{frame,search,scan,wire,cursor,error}.go`
 - **Execution nodes:** `internal/views/queryclient/nodes/{query,query_post_process,query_scan,query_wire,aggregate,complete,search,search_scan,search_reduce,search_agg,search_fields,search_order,search_project,search_wire,element_collapse,rerank,highlight,embedding,search_by_pk,scan,wire_fields}.go`
 - **Shared search aggregation:** `internal/util/searchutil/agg/`
-- **Scanner adapter and client wiring:** `internal/views/queryclient/{scanner,shard_client,legacy_client,legacy_reduce}.go`
-- **Proxy integration points:** `internal/proxy/dql/{query_pipeline,search_pipeline,highlighter,task_query,task_search,search_requery,calc_distance}.go`, `internal/proxy/impl.go`, `internal/proxy/dml/task_delete.go`
+- Client contracts and recovery live in `internal/views/queryclient/{client,request,binding,policy,error}.go`.
+- The graph builders and secondary reads live in `internal/views/queryclient/{search,search_by_pk,search_requery,query,query_reduction,calc_distance,explain}.go`.
+- The private scanner lives in `internal/views/queryclient/{scanner,shard_scanner,shard_client,adaptive_shard_client,shard_reduce,statistics}.go`.
+- Proxy wiring lives in `internal/distributed/proxy/query_view_client.go` and `internal/proxy/{query_view_client,impl,execute_dql}.go`.
+- Host tasks live in `internal/proxy/dql/{task_query,task_search,task_statistic,explain}.go` and `internal/proxy/dml/{task_delete,task_upsert}.go`.

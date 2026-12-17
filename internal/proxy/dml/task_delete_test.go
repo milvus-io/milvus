@@ -28,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	streamingtypes "github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -783,7 +784,7 @@ func TestDeleteRunner_Run(t *testing.T) {
 			},
 			plan: plan,
 		}
-		dr.viewQueryClient = host.client(t, func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
+		dr.viewQueryClient = host.client(t, func(req *viewpb.QueryOnViewRequest) (*internalpb.RetrieveResults, error) {
 			return nil, merr.ErrServiceInternal
 		})
 		assert.Error(t, dr.Run(context.Background()))
@@ -823,7 +824,7 @@ func TestDeleteRunner_Run(t *testing.T) {
 		require.Empty(t, plan.GetOutputFieldIds(), "the write-side probe is independent of the scan plan")
 	})
 
-	t.Run("complex delete query failed", func(t *testing.T) {
+	t.Run("complex delete rejects truncated unmetered zero-row query", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		expr := "pk < 3"
@@ -853,11 +854,15 @@ func TestDeleteRunner_Run(t *testing.T) {
 			plan: plan,
 		}
 
-		dr.viewQueryClient = host.client(t, func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
-			return &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{{HasMoreResult: true}}}, nil
+		dr.viewQueryClient = host.client(t, func(req *viewpb.QueryOnViewRequest) (*internalpb.RetrieveResults, error) {
+			assert.False(t, req.GetLegacyReq().GetCollectQueryReadUsage())
+			return &internalpb.RetrieveResults{HasMoreResult: true}, nil
 		})
 
-		assert.Error(t, dr.Run(ctx))
+		err = dr.Run(ctx)
+		require.ErrorIs(t, err, merr.ErrServiceInternal)
+		require.ErrorContains(t, err, "incomplete QueryView batch for complex delete")
+		require.Zero(t, dr.result.GetDeleteCnt())
 	})
 
 	t.Run("complex delete rate limit check failed", func(t *testing.T) {
@@ -890,8 +895,8 @@ func TestDeleteRunner_Run(t *testing.T) {
 			},
 			plan: plan,
 		}
-		dr.viewQueryClient = host.client(t, func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
-			return &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{{Ids: partialUpdateCASIDs([]int64{0, 1, 2})}}}, nil
+		dr.viewQueryClient = host.client(t, func(req *viewpb.QueryOnViewRequest) (*internalpb.RetrieveResults, error) {
+			return &internalpb.RetrieveResults{Ids: partialUpdateCASIDs([]int64{0, 1, 2})}, nil
 		})
 
 		assert.Error(t, dr.Run(ctx))
@@ -927,8 +932,8 @@ func TestDeleteRunner_Run(t *testing.T) {
 			},
 			plan: plan,
 		}
-		dr.viewQueryClient = host.client(t, func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
-			return &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{{Ids: partialUpdateCASIDs([]int64{0, 1, 2})}}}, nil
+		dr.viewQueryClient = host.client(t, func(req *viewpb.QueryOnViewRequest) (*internalpb.RetrieveResults, error) {
+			return &internalpb.RetrieveResults{Ids: partialUpdateCASIDs([]int64{0, 1, 2})}, nil
 		})
 
 		streaming.ExpectErrorOnce(errors.New("mock error"))
@@ -966,8 +971,8 @@ func TestDeleteRunner_Run(t *testing.T) {
 			plan: plan,
 		}
 		dr.EnableWriteUsage()
-		dr.viewQueryClient = host.client(t, func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
-			return &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{{Ids: partialUpdateCASIDs([]int64{0, 1, 2})}}}, nil
+		dr.viewQueryClient = host.client(t, func(req *viewpb.QueryOnViewRequest) (*internalpb.RetrieveResults, error) {
+			return &internalpb.RetrieveResults{Ids: partialUpdateCASIDs([]int64{0, 1, 2})}, nil
 		})
 		require.NoError(t, dr.Run(ctx))
 		assert.Equal(t, int64(3), dr.result.DeleteCnt)
@@ -1017,9 +1022,9 @@ func TestDeleteRunner_Run(t *testing.T) {
 			},
 			plan: plan,
 		}
-		dr.viewQueryClient = host.client(t, func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
-			require.NotEmpty(t, req.Req.GetPartitionIDs())
-			return &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{{Ids: partialUpdateCASIDs([]int64{0, 1, 2})}}}, nil
+		dr.viewQueryClient = host.client(t, func(req *viewpb.QueryOnViewRequest) (*internalpb.RetrieveResults, error) {
+			require.NotEmpty(t, req.GetLegacyReq().GetPartitionIDs())
+			return &internalpb.RetrieveResults{Ids: partialUpdateCASIDs([]int64{0, 1, 2})}, nil
 		})
 
 		assert.NoError(t, dr.Run(ctx))

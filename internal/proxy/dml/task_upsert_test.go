@@ -68,6 +68,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	streamingmessage "github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	streamingtypes "github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
@@ -1617,10 +1618,10 @@ func TestPartialUpdateRetriesAfterCASConflict(t *testing.T) {
 	task.partitionKeyMode = true
 	// The retry takes its CAS snapshot from Strong planning without a Proxy TSO.
 	task.node.(*mockUpsertNode).tsoAllocator = nil
-	installUpsertRead(t, task, func(req *queryclient.LegacyQueryRequest, _ *internalpb.RetrieveResults, snapshots map[string]uint64) error {
-		assert.Equal(t, commonpb.ConsistencyLevel_Strong, req.Req.GetConsistencyLevel())
-		assert.Zero(t, req.BarrierMVCC)
-		assert.Zero(t, req.Req.GetMvccTimestamp())
+	installUpsertRead(t, task, func(req *viewpb.GetQueryPlanRequest, _ *internalpb.RetrieveResults, snapshots map[string]uint64) error {
+		assert.Equal(t, commonpb.ConsistencyLevel_Strong, req.GetLegacyRetrieveRequest().GetConsistencyLevel())
+		assert.Zero(t, req.GetBarrierMvcc())
+		assert.Zero(t, req.GetLegacyRetrieveRequest().GetMvccTimestamp())
 		for channel, meta := range task.partialUpdateCASGroups {
 			assert.EqualValues(t, 10, meta.GetObservedPchannelTerm())
 			snapshots[channel] = 2000
@@ -2189,17 +2190,17 @@ func TestRetrieveByPKs_Success(t *testing.T) {
 			defer streaming.SetWALForTest(oldWAL)
 			require.NoError(t, task.preparePartialUpdateCASGroups(context.Background()))
 
-			host := installUpsertRead(t, task, func(req *queryclient.LegacyQueryRequest, rows *internalpb.RetrieveResults, snapshots map[string]uint64) error {
-				assert.Equal(t, commonpb.ConsistencyLevel_Strong, req.Req.GetConsistencyLevel())
-				assert.Zero(t, req.BarrierMVCC)
-				assert.Zero(t, req.Req.GetMvccTimestamp())
-				assert.True(t, req.Req.GetCollectQueryReadUsage())
-				assert.Empty(t, req.Req.GetQueryReadFieldIds())
-				assert.ElementsMatch(t, []int64{100, 101, 102, common.TimeStampField}, req.Req.GetOutputFieldsId())
+			host := installUpsertRead(t, task, func(req *viewpb.GetQueryPlanRequest, rows *internalpb.RetrieveResults, snapshots map[string]uint64) error {
+				assert.Equal(t, commonpb.ConsistencyLevel_Strong, req.GetLegacyRetrieveRequest().GetConsistencyLevel())
+				assert.Zero(t, req.GetBarrierMvcc())
+				assert.Zero(t, req.GetLegacyRetrieveRequest().GetMvccTimestamp())
+				assert.True(t, req.GetLegacyRetrieveRequest().GetCollectQueryReadUsage())
+				assert.Empty(t, req.GetLegacyRetrieveRequest().GetQueryReadFieldIds())
+				assert.ElementsMatch(t, []int64{100, 101, 102, common.TimeStampField}, req.GetLegacyRetrieveRequest().GetOutputFieldsId())
 				if partitionKeyMode {
-					assert.Empty(t, req.Req.GetPartitionIDs())
+					assert.Empty(t, req.GetLegacyRetrieveRequest().GetPartitionIDs())
 				} else {
-					assert.Equal(t, []int64{1002}, req.Req.GetPartitionIDs())
+					assert.Equal(t, []int64{1002}, req.GetLegacyRetrieveRequest().GetPartitionIDs())
 				}
 				for channel := range task.partialUpdateCASGroups {
 					snapshots[channel] = 70
@@ -2260,9 +2261,9 @@ func TestRetrieveByPKsUsesStrongQueryForFullAutoID(t *testing.T) {
 			IntId: &schemapb.LongArray{Data: []int64{1}},
 		},
 	}
-	host := installUpsertRead(t, task, func(req *queryclient.LegacyQueryRequest, rows *internalpb.RetrieveResults, _ map[string]uint64) error {
-		captured = proto.Clone(req.Req).(*internalpb.RetrieveRequest)
-		assert.Zero(t, req.BarrierMVCC)
+	host := installUpsertRead(t, task, func(req *viewpb.GetQueryPlanRequest, rows *internalpb.RetrieveResults, _ map[string]uint64) error {
+		captured = proto.CloneOf(req.GetLegacyRetrieveRequest())
+		assert.Zero(t, req.GetBarrierMvcc())
 		if len(returned) > 0 {
 			rows.Ids = ids
 			rows.FieldsData = returned
@@ -3047,10 +3048,10 @@ func TestRetrieveByPKsStrongReadBindsActualSnapshots(t *testing.T) {
 	task.node.(*mockUpsertNode).tsoAllocator = nil
 	require.NoError(t, task.preparePartialUpdateCASGroups(context.Background()))
 
-	host := installUpsertRead(t, task, func(req *queryclient.LegacyQueryRequest, _ *internalpb.RetrieveResults, snapshots map[string]uint64) error {
-		assert.Equal(t, commonpb.ConsistencyLevel_Strong, req.Req.GetConsistencyLevel())
-		assert.Zero(t, req.BarrierMVCC)
-		assert.Zero(t, req.Req.GetMvccTimestamp())
+	host := installUpsertRead(t, task, func(req *viewpb.GetQueryPlanRequest, _ *internalpb.RetrieveResults, snapshots map[string]uint64) error {
+		assert.Equal(t, commonpb.ConsistencyLevel_Strong, req.GetLegacyRetrieveRequest().GetConsistencyLevel())
+		assert.Zero(t, req.GetBarrierMvcc())
+		assert.Zero(t, req.GetLegacyRetrieveRequest().GetMvccTimestamp())
 		for i, ch := range partialUpdateCASTestVChannels {
 			snapshots[ch] = uint64(70 + i*20)
 		}
@@ -3089,8 +3090,8 @@ func TestRetrieveByPKsRebuildsEachAttempt(t *testing.T) {
 	require.NoError(t, task.preparePartialUpdateCASGroups(context.Background()))
 
 	var queries []*internalpb.RetrieveRequest
-	host := installUpsertRead(t, task, func(req *queryclient.LegacyQueryRequest, rows *internalpb.RetrieveResults, snapshots map[string]uint64) error {
-		queries = append(queries, proto.Clone(req.Req).(*internalpb.RetrieveRequest))
+	host := installUpsertRead(t, task, func(req *viewpb.GetQueryPlanRequest, rows *internalpb.RetrieveResults, snapshots map[string]uint64) error {
+		queries = append(queries, proto.CloneOf(req.GetLegacyRetrieveRequest()))
 		if len(queries) == 1 {
 			for ch := range task.partialUpdateCASGroups {
 				snapshots[ch] = 70
@@ -3143,9 +3144,9 @@ func TestConditionalUpsertReadUsage(t *testing.T) {
 	version.FieldName = "version"
 	version.FieldId = 101
 	part := &internalpb.QueryReadUsage{DataBytes: 24, ValidityBits: map[int64]uint64{101: 2}}
-	installUpsertRead(t, task, func(req *queryclient.LegacyQueryRequest, rows *internalpb.RetrieveResults, snapshots map[string]uint64) error {
-		assert.True(t, req.Req.GetCollectQueryReadUsage())
-		assert.Equal(t, []int64{101}, req.Req.GetQueryReadFieldIds())
+	installUpsertRead(t, task, func(req *viewpb.GetQueryPlanRequest, rows *internalpb.RetrieveResults, snapshots map[string]uint64) error {
+		assert.True(t, req.GetLegacyRetrieveRequest().GetCollectQueryReadUsage())
+		assert.Equal(t, []int64{101}, req.GetLegacyRetrieveRequest().GetQueryReadFieldIds())
 		for channel := range task.partialUpdateCASGroups {
 			snapshots[channel] = 90
 		}
@@ -4133,12 +4134,12 @@ func TestPartialUpdateAutoIDDestinationSnapshotFromQueryRPC(t *testing.T) {
 			node.chMgr = task.chMgr
 			var queriedChannels []string
 			queryCalls := 0
-			installUpsertRead(t, task, func(req *queryclient.LegacyQueryRequest, _ *internalpb.RetrieveResults, snapshots map[string]uint64) error {
+			installUpsertRead(t, task, func(req *viewpb.GetQueryPlanRequest, _ *internalpb.RetrieveResults, snapshots map[string]uint64) error {
 				queryCalls++
-				assert.Equal(t, commonpb.ConsistencyLevel_Strong, req.Req.GetConsistencyLevel())
-				assert.Zero(t, req.Req.GetMvccTimestamp())
+				assert.Equal(t, commonpb.ConsistencyLevel_Strong, req.GetLegacyRetrieveRequest().GetConsistencyLevel())
+				assert.Zero(t, req.GetLegacyRetrieveRequest().GetMvccTimestamp())
 				var plan planpb.PlanNode
-				assert.NoError(t, proto.Unmarshal(req.Req.GetSerializedExprPlan(), &plan))
+				assert.NoError(t, proto.Unmarshal(req.GetLegacyRetrieveRequest().GetSerializedExprPlan(), &plan))
 				values := plan.GetQuery().GetPredicates().GetTermExpr().GetValues()
 				if assert.Len(t, values, 1) {
 					assert.Equal(t, originalID, values[0].GetInt64Val())
@@ -4152,7 +4153,7 @@ func TestPartialUpdateAutoIDDestinationSnapshotFromQueryRPC(t *testing.T) {
 					queriedChannels = append(queriedChannels, channel)
 				}
 				return nil
-			})
+			}, channels...)
 			err := task.prepareUpsert(ctx)
 			wantChannels := channels
 			require.ElementsMatch(t, wantChannels, queriedChannels)
@@ -7299,7 +7300,7 @@ func TestRetrieveByPKsStopsBeforeQueryOnPartitionError(t *testing.T) {
 			task.upsertMsg = &msgstream.UpsertMsg{DeleteMsg: &msgstream.DeleteMsg{DeleteRequest: &msgpb.DeleteRequest{PartitionName: partName}}}
 			expected := merr.WrapErrServiceUnavailable("partition lookup failed")
 			called := false
-			host := installUpsertRead(t, task, func(*queryclient.LegacyQueryRequest, *internalpb.RetrieveResults, map[string]uint64) error {
+			host := installUpsertRead(t, task, func(*viewpb.GetQueryPlanRequest, *internalpb.RetrieveResults, map[string]uint64) error {
 				called = true
 				return expected
 			})
@@ -7324,15 +7325,15 @@ func TestPartialUpdateRetryStrongReadRejectsMissingSnapshot(t *testing.T) {
 	preparePartialUpdateCASTestGroups(t, task)
 	fakeWAL.term = 10
 	task.node.(*mockUpsertNode).tsoAllocator = nil
-	installUpsertRead(t, task, func(req *queryclient.LegacyQueryRequest, _ *internalpb.RetrieveResults, _ map[string]uint64) error {
-		assert.Equal(t, commonpb.ConsistencyLevel_Strong, req.Req.GetConsistencyLevel())
-		assert.Zero(t, req.Req.GetMvccTimestamp())
+	installUpsertRead(t, task, func(req *viewpb.GetQueryPlanRequest, _ *internalpb.RetrieveResults, _ map[string]uint64) error {
+		assert.Equal(t, commonpb.ConsistencyLevel_Strong, req.GetLegacyRetrieveRequest().GetConsistencyLevel())
+		assert.Zero(t, req.GetLegacyRetrieveRequest().GetMvccTimestamp())
 		for _, meta := range task.partialUpdateCASGroups {
 			assert.Zero(t, meta.GetReadTs())
 			assert.EqualValues(t, 10, meta.GetObservedPchannelTerm())
 		}
 		return nil
-	})
+	}, "unrelated-channel")
 	err := task.preparePartialUpdateRetryAttempt(context.Background())
 	require.ErrorIs(t, err, merr.ErrServiceInternal)
 	require.ErrorContains(t, err, "query succeeded but read timestamp is missing for candidate write channel")

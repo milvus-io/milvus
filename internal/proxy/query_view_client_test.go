@@ -32,9 +32,11 @@ import (
 	"github.com/milvus-io/milvus/internal/featureusage"
 	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
+	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/extension"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -49,6 +51,10 @@ func (l *queryPhaseLog) SetRequestPhase(phase string) { *l = append(*l, phase) }
 
 func TestProxyStandaloneMeteredQuery(t *testing.T) {
 	node, client := newDQLRetryProxy(t, "hot")
+	// Metering must select a batch even when the server allows streaming.
+	stream := &Params.ProxyCfg.EnableReduceStream
+	oldStream := stream.SwapTempValue("true")
+	defer stream.SwapTempValue(oldStream)
 	require.NoError(t, node.sched.Start())
 	previous := extension.RequestUsageReporter()
 	enabled := featureusage.Enabled()
@@ -70,14 +76,12 @@ func TestProxyStandaloneMeteredQuery(t *testing.T) {
 		},
 	}
 	before := proto.Clone(request)
-	query := mockey.Mock(mockey.GetMethod(client.Legacy(), "Query")).To(func(_ context.Context, r *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
-		assert.True(t, r.Req.CollectQueryReadUsage)
-		assert.True(t, r.Req.IgnoreGrowing)
-		assert.False(t, r.AllowStreaming)
-		assert.EqualValues(t, 1234, r.BarrierMVCC)
-		assert.Equal(t, []int64{11}, r.Req.PartitionIDs)
+	query := mockey.Mock((*dqlRetryServiceClient).QueryOnView).To(func(_ context.Context, _ qviews.WorkNode, r *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
+		assert.True(t, r.GetLegacyReq().CollectQueryReadUsage)
+		assert.True(t, r.GetLegacyReq().IgnoreGrowing)
+		assert.Equal(t, []int64{11}, r.GetLegacyReq().PartitionIDs)
 		var plan planpb.PlanNode
-		assert.NoError(t, proto.Unmarshal(r.Req.SerializedExprPlan, &plan))
+		assert.NoError(t, proto.Unmarshal(r.GetLegacyReq().SerializedExprPlan, &plan))
 		assert.True(t, plan.GetPlanOptions().GetCollectFeatureBits())
 		assert.EqualValues(t, 4, plan.GetQuery().GetQueryIteratorCursor().GetLastIntPk())
 		rows := &internalpb.RetrieveResults{
@@ -85,12 +89,14 @@ func TestProxyStandaloneMeteredQuery(t *testing.T) {
 			FieldsData:      autoLoadTestRow()[:1],
 			CostAggregation: &internalpb.CostAggregation{QueryReadUsage: &internalpb.QueryReadUsage{DataBytes: 16, ValidityBits: map[int64]uint64{100: 3}}},
 		}
-		return &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{rows}}, nil
+		return &viewpb.QueryOnViewResponse{LegacyResults: rows}, nil
 	}).Build()
 	defer query.UnPatch()
 	res, err := node.Query(ctx, request)
 	require.NoError(t, err)
 	require.NoError(t, merr.Error(res.GetStatus()))
+	require.Equal(t, 1, query.Times(), "metered Query must use unary RPCs")
+	require.EqualValues(t, 1234, client.server.lastBarrier.Load())
 	require.Zero(t, res.GetSessionTs())
 	require.True(t, proto.Equal(before, request))
 	require.Equal(t, queryPhaseLog{"begin", "queue", "execute", "finish"}, phases)

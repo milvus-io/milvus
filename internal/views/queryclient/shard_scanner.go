@@ -12,6 +12,7 @@ import (
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
+	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
 	"github.com/milvus-io/milvus/internal/views/queryclient/resolver"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
@@ -22,64 +23,37 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-// Client exposes QueryView query client domains.
-type Client interface {
-	Close()
-	Legacy() LegacyClient
-}
-
-// LegacyClient returns batch results or the final ReduceStream.
-// Errors are business merr errors; ViewError and StreamingError remain internal.
-type LegacyClient interface {
-	// HasAvailableReplicas waits for replica discovery and checks that every VChannel has a candidate.
-	HasAvailableReplicas(ctx context.Context, vchannels []string) (bool, error)
-
-	// Statistics uses the outer BarrierMVCC; zero selects ordinary Strong sampling.
-	Statistics(ctx context.Context, collectionID int64, req *viewpb.StatisticsRequest, barrierMVCC uint64) (int64, error)
-
-	Search(ctx context.Context, req *LegacySearchRequest) (*LegacySearchResult, error)
-	Query(ctx context.Context, req *LegacyQueryRequest) (*LegacyQueryResult, error)
-	MaxRetries() int
-}
-
-type LegacySearchRequest struct {
+type searchScanRequest struct {
 	Req *internalpb.SearchRequest
 	// MVCC, when supplied, overrides consistency-level sampling across retries.
 	MVCC *viewpb.QueryPlanMVCC
 	// BarrierMVCC fixes a scalar snapshot and actively establishes WAL coverage.
 	// Mutually exclusive with MVCC. Zero preserves ordinary consistency sampling.
 	BarrierMVCC uint64
-	// AllowStreaming is resolved by Proxy from server configuration.
+	// The compiler freezes the scan mode and chunk size for this attempt.
 	AllowStreaming bool
 	// ReduceStreamChunkBytes is the server setting captured for this request.
 	ReduceStreamChunkBytes int
-	// RetryErrors retain failed workers from earlier whole-Proxy stream attempts.
+	// RetryErrors retain failed workers from earlier stream rebuilds.
 	RetryErrors []error
 }
 
-type LegacySearchResult struct {
+type searchScanResult struct {
 	Results []*internalpb.SearchResults
 	Stream  searchreducestream.ReduceStream
 	// SubStreams contains one final stream per Hybrid sub-search, in request order.
 	SubStreams  []searchreducestream.ReduceStream
-	Plans       []ShardPlan  // Initial plans; streaming consumers use GetPlans after Close.
-	streamPlans []*ShardPlan // Plans replaced by pre-output shard retries.
+	Plans       []frame.ShardPlan  // Initial plans; streaming consumers use GetPlans after Close.
+	streamPlans []*frame.ShardPlan // Plans replaced by pre-output shard retries.
 }
 
 // GetPlans returns the successful plans. Streaming callers must close all result
 // streams first, joining receives and any shard replanning before reading them.
-func (r *LegacySearchResult) GetPlans() []ShardPlan {
-	if r.streamPlans == nil {
-		return r.Plans
-	}
-	plans := make([]ShardPlan, len(r.streamPlans))
-	for i, plan := range r.streamPlans {
-		plans[i] = *plan
-	}
-	return plans
+func (r *searchScanResult) GetPlans() []frame.ShardPlan {
+	return finalShardPlans(r.Plans, r.streamPlans)
 }
 
-type LegacyQueryRequest struct {
+type queryScanRequest struct {
 	Req *internalpb.RetrieveRequest
 	// Schema is the immutable read schema used to build Req.
 	Schema *schemapb.CollectionSchema
@@ -88,54 +62,50 @@ type LegacyQueryRequest struct {
 	// BarrierMVCC fixes a scalar snapshot and actively establishes WAL coverage.
 	// Mutually exclusive with MVCC. Zero preserves ordinary consistency sampling.
 	BarrierMVCC uint64
-	// AllowStreaming is resolved by Proxy from server configuration for Queries without retained plans.
+	// The compiler selects streaming only for eligible non-retained reads.
 	AllowStreaming bool
 	// ReduceStreamChunkBytes is the server setting captured for this request.
 	ReduceStreamChunkBytes int
-	// RetryErrors retain failed workers from earlier whole-Proxy stream attempts.
+	// RetryErrors retain failed workers from earlier stream rebuilds.
 	RetryErrors []error
 	// Plans binds an internal requery to the original Search attempt. Non-nil
 	// (including empty) never resolves a new schema, view or MVCC.
-	Plans []ShardPlan
+	Plans []frame.ShardPlan
 	// Candidate reads preserve each shard's planned predicate and TTL.
 	PercentileCandidates bool
 }
 
-type LegacyQueryResult struct {
+type queryScanResult struct {
 	Results     []*internalpb.RetrieveResults
 	Stream      queryreducestream.ReduceStream
-	Plans       []ShardPlan
-	streamPlans []*ShardPlan // Plans replaced by pre-output shard retries; read after Close.
+	Plans       []frame.ShardPlan
+	streamPlans []*frame.ShardPlan // Plans replaced by pre-output shard retries; read after Close.
 }
 
 // GetPlans returns the successful plans after the result stream has been closed.
-func (r *LegacyQueryResult) GetPlans() []ShardPlan {
-	if r.streamPlans == nil {
-		return r.Plans
+func (r *queryScanResult) GetPlans() []frame.ShardPlan {
+	return finalShardPlans(r.Plans, r.streamPlans)
+}
+
+func finalShardPlans(initial []frame.ShardPlan, streamPlans []*frame.ShardPlan) []frame.ShardPlan {
+	if streamPlans == nil {
+		return initial
 	}
-	plans := make([]ShardPlan, len(r.streamPlans))
-	for i, plan := range r.streamPlans {
+	plans := make([]frame.ShardPlan, len(streamPlans))
+	for i, plan := range streamPlans {
 		plans[i] = *plan
 	}
 	return plans
 }
 
-type legacyOnlyClient struct {
-	legacy *legacyClient
-}
-
-func (c *legacyOnlyClient) Close() { c.legacy.shardClient.replicas.Close() }
-
-func (c *legacyOnlyClient) Legacy() LegacyClient {
-	return c.legacy
-}
-
-type legacyClient struct {
+// shardScanner fans a compiled read out across VChannels. Batch and stream
+// execution share the same per-shard router and retry budget.
+type shardScanner struct {
 	shardClient   *shardViewQueryClient
 	shardResolver resolver.ShardResolver
 }
 
-func (c *legacyClient) HasAvailableReplicas(ctx context.Context, vchannels []string) (bool, error) {
+func (c *shardScanner) hasAvailableReplicas(ctx context.Context, vchannels []string) (bool, error) {
 	for _, channel := range vchannels {
 		route, err := c.shardClient.replicas.route(channel)
 		if err != nil {
@@ -149,23 +119,12 @@ func (c *legacyClient) HasAvailableReplicas(ctx context.Context, vchannels []str
 	return true, nil
 }
 
-func NewLegacyViewQueryClient(
+func newShardScanner(
 	cfg ViewQueryClientConfig,
 	queryPlanClient QueryPlanClient,
 	queryServiceClient ViewQueryServiceClient,
 	shardResolver resolver.ShardResolver,
-) Client {
-	return &legacyOnlyClient{
-		legacy: newLegacyClient(cfg, queryPlanClient, queryServiceClient, shardResolver),
-	}
-}
-
-func newLegacyClient(
-	cfg ViewQueryClientConfig,
-	queryPlanClient QueryPlanClient,
-	queryServiceClient ViewQueryServiceClient,
-	shardResolver resolver.ShardResolver,
-) *legacyClient {
+) *shardScanner {
 	if cfg.MaxRetries <= 0 {
 		cfg.MaxRetries = defaultMaxRetries
 	}
@@ -173,17 +132,17 @@ func newLegacyClient(
 	shardClient.queryHook = cfg.QueryHook
 	shardClient.selectionConfig = cfg.ReplicaSelection
 	shardClient.loadChecks = newCollectionLoadChecks(cfg.LoadInfoClient)
-	return &legacyClient{
+	return &shardScanner{
 		shardClient:   shardClient,
 		shardResolver: shardResolver,
 	}
 }
 
-func (c *legacyClient) MaxRetries() int {
+func (c *shardScanner) MaxRetries() int {
 	return c.shardClient.maxRetries
 }
 
-func (c *legacyClient) Search(ctx context.Context, req *LegacySearchRequest) (result *LegacySearchResult, err error) {
+func (c *shardScanner) scanSearch(ctx context.Context, req *searchScanRequest) (result *searchScanResult, err error) {
 	defer func() { err = ToMilvusError(err) }()
 	if req.AllowStreaming {
 		c.shardClient.selection.maybeCleanup(time.Now())
@@ -195,13 +154,13 @@ func (c *legacyClient) Search(ctx context.Context, req *LegacySearchRequest) (re
 		return nil, err
 	}
 
-	collector := newLegacySearchCollector()
-	shardPlans := make([]ShardPlan, len(vchannels))
+	collector := newShardSearchCollector()
+	shardPlans := make([]frame.ShardPlan, len(vchannels))
 	g, gCtx := errgroup.WithContext(ctx)
 	for i := range vchannels {
 		i := i
 		g.Go(func() error {
-			plan, err := c.shardClient.Search(gCtx, &ShardSearchRequest{
+			plan, err := c.shardClient.Search(gCtx, &shardSearchRequest{
 				TotalChannelNum: int32(len(vchannels)),
 				VChannel:        vchannels[i],
 				Req:             req.Req,
@@ -223,7 +182,7 @@ func (c *legacyClient) Search(ctx context.Context, req *LegacySearchRequest) (re
 	if err != nil {
 		return nil, err
 	}
-	return &LegacySearchResult{
+	return &searchScanResult{
 		Results: results,
 		Plans:   shardPlans,
 	}, nil
@@ -231,10 +190,10 @@ func (c *legacyClient) Search(ctx context.Context, req *LegacySearchRequest) (re
 
 // openVchannelStreams coordinates cancellation only until all shard streams open.
 // The registered worker contexts outlive setup and are owned by their shard streams.
-func openVchannelStreams[T any](ctx context.Context, count int, open func(context.Context, func(context.CancelFunc), int) (T, *ShardPlan, error), closeStream func(T)) ([]T, []ShardPlan, []*ShardPlan, error) {
+func openVchannelStreams[T any](ctx context.Context, count int, open func(context.Context, func(context.CancelFunc), int) (T, *frame.ShardPlan, error), closeStream func(T)) ([]T, []frame.ShardPlan, []*frame.ShardPlan, error) {
 	streams := make([]T, count)
-	plans := make([]ShardPlan, count)
-	streamPlans := make([]*ShardPlan, count)
+	plans := make([]frame.ShardPlan, count)
+	streamPlans := make([]*frame.ShardPlan, count)
 	// setupCtx cancels shard setup on failure; worker contexts must outlive it on success.
 	group, setupCtx := errgroup.WithContext(ctx)
 	var mu sync.Mutex                // Serializes failure with worker cancellation registration.
@@ -278,7 +237,7 @@ func openVchannelStreams[T any](ctx context.Context, count int, open func(contex
 	return streams, plans, streamPlans, nil
 }
 
-func (c *legacyClient) searchStream(ctx context.Context, req *LegacySearchRequest, chunkBytes int) (*LegacySearchResult, error) {
+func (c *shardScanner) searchStream(ctx context.Context, req *searchScanRequest, chunkBytes int) (*searchScanResult, error) {
 	vchannels, err := c.shardResolver.ResolveVChannels(ctx, req.Req.GetCollectionID())
 	if err != nil {
 		return nil, err
@@ -292,8 +251,8 @@ func (c *legacyClient) searchStream(ctx context.Context, req *LegacySearchReques
 		}
 	}
 	vchannelStreams, shardPlans, streamPlans, err := openVchannelStreams(ctx, len(vchannels),
-		func(setupCtx context.Context, register func(context.CancelFunc), i int) ([]searchreducestream.ReduceStream, *ShardPlan, error) {
-			return c.shardClient.SearchStreams(ctx, &ShardSearchRequest{
+		func(setupCtx context.Context, register func(context.CancelFunc), i int) ([]searchreducestream.ReduceStream, *frame.ShardPlan, error) {
+			return c.shardClient.SearchStreams(ctx, &shardSearchRequest{
 				TotalChannelNum: int32(len(vchannels)),
 				VChannel:        vchannels[i],
 				Req:             req.Req,
@@ -337,12 +296,12 @@ func (c *legacyClient) searchStream(ctx context.Context, req *LegacySearchReques
 		}
 	}
 	if req.Req.GetIsAdvanced() {
-		return &LegacySearchResult{SubStreams: finalStreams, Plans: shardPlans, streamPlans: streamPlans}, nil
+		return &searchScanResult{SubStreams: finalStreams, Plans: shardPlans, streamPlans: streamPlans}, nil
 	}
-	return &LegacySearchResult{Stream: finalStreams[0], Plans: shardPlans, streamPlans: streamPlans}, nil
+	return &searchScanResult{Stream: finalStreams[0], Plans: shardPlans, streamPlans: streamPlans}, nil
 }
 
-func (c *legacyClient) Query(ctx context.Context, req *LegacyQueryRequest) (result *LegacyQueryResult, err error) {
+func (c *shardScanner) scanQuery(ctx context.Context, req *queryScanRequest) (result *queryScanResult, err error) {
 	defer func() { err = ToMilvusError(err) }()
 	if req.Plans != nil {
 		return c.queryRetainedPlans(ctx, req)
@@ -356,13 +315,13 @@ func (c *legacyClient) Query(ctx context.Context, req *LegacyQueryRequest) (resu
 		return nil, err
 	}
 
-	collector := newLegacyQueryCollector()
-	shardPlans := make([]ShardPlan, len(vchannels))
+	collector := newShardQueryCollector()
+	shardPlans := make([]frame.ShardPlan, len(vchannels))
 	g, gCtx := errgroup.WithContext(ctx)
 	for i := range vchannels {
 		i := i
 		g.Go(func() error {
-			plan, err := c.shardClient.Query(gCtx, &ShardQueryRequest{
+			plan, err := c.shardClient.Query(gCtx, &shardQueryRequest{
 				VChannel:    vchannels[i],
 				Req:         req.Req,
 				Schema:      req.Schema,
@@ -384,21 +343,21 @@ func (c *legacyClient) Query(ctx context.Context, req *LegacyQueryRequest) (resu
 	if err != nil {
 		return nil, err
 	}
-	return &LegacyQueryResult{
+	return &queryScanResult{
 		Results: results,
 		Plans:   shardPlans,
 	}, nil
 }
 
-func (c *legacyClient) queryStream(ctx context.Context, req *LegacyQueryRequest, chunkBytes int) (*LegacyQueryResult, error) {
+func (c *shardScanner) queryStream(ctx context.Context, req *queryScanRequest, chunkBytes int) (*queryScanResult, error) {
 	vchannels, err := c.shardResolver.ResolveVChannels(ctx, req.Req.GetCollectionID())
 	if err != nil {
 		return nil, err
 	}
 
 	vchannelStreams, shardPlans, streamPlans, err := openVchannelStreams(ctx, len(vchannels),
-		func(setupCtx context.Context, register func(context.CancelFunc), i int) (queryreducestream.ReduceStream, *ShardPlan, error) {
-			return c.shardClient.QueryStream(ctx, &ShardQueryRequest{
+		func(setupCtx context.Context, register func(context.CancelFunc), i int) (queryreducestream.ReduceStream, *frame.ShardPlan, error) {
+			return c.shardClient.QueryStream(ctx, &shardQueryRequest{
 				VChannel:       vchannels[i],
 				Req:            req.Req,
 				Schema:         req.Schema,
@@ -428,21 +387,21 @@ func (c *legacyClient) queryStream(ctx context.Context, req *LegacyQueryRequest,
 		}
 		return nil, err
 	}
-	return &LegacyQueryResult{Stream: finalStream, Plans: shardPlans, streamPlans: streamPlans}, nil
+	return &queryScanResult{Stream: finalStream, Plans: shardPlans, streamPlans: streamPlans}, nil
 }
 
-type legacySearchCollector struct {
+type shardSearchCollector struct {
 	mu      sync.Mutex
 	results map[string][]*internalpb.SearchResults
 }
 
-func newLegacySearchCollector() *legacySearchCollector {
-	return &legacySearchCollector{
+func newShardSearchCollector() *shardSearchCollector {
+	return &shardSearchCollector{
 		results: make(map[string][]*internalpb.SearchResults),
 	}
 }
 
-func (c *legacySearchCollector) Add(shardID qviews.ShardID, resp *viewpb.SearchOnViewResponse) error {
+func (c *shardSearchCollector) Add(shardID qviews.ShardID, resp *viewpb.SearchOnViewResponse) error {
 	result := resp.GetLegacyResults()
 	if result == nil {
 		return merr.WrapErrServiceInternalMsg("missing legacy search result for shard %s", shardID.String())
@@ -457,24 +416,24 @@ func (c *legacySearchCollector) Add(shardID qviews.ShardID, resp *viewpb.SearchO
 	return nil
 }
 
-func (c *legacySearchCollector) ResetShard(shardID qviews.ShardID) {
+func (c *shardSearchCollector) ResetShard(shardID qviews.ShardID) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.results, shardID.String())
 }
 
-type legacyQueryCollector struct {
+type shardQueryCollector struct {
 	mu      sync.Mutex
 	results map[string][]*internalpb.RetrieveResults
 }
 
-func newLegacyQueryCollector() *legacyQueryCollector {
-	return &legacyQueryCollector{
+func newShardQueryCollector() *shardQueryCollector {
+	return &shardQueryCollector{
 		results: make(map[string][]*internalpb.RetrieveResults),
 	}
 }
 
-func (c *legacyQueryCollector) Add(shardID qviews.ShardID, resp *viewpb.QueryOnViewResponse) error {
+func (c *shardQueryCollector) Add(shardID qviews.ShardID, resp *viewpb.QueryOnViewResponse) error {
 	result := resp.GetLegacyResults()
 	if result == nil {
 		return merr.WrapErrServiceInternalMsg("missing legacy query result for shard %s", shardID.String())
@@ -489,7 +448,7 @@ func (c *legacyQueryCollector) Add(shardID qviews.ShardID, resp *viewpb.QueryOnV
 	return nil
 }
 
-func (c *legacyQueryCollector) ResetShard(shardID qviews.ShardID) {
+func (c *shardQueryCollector) ResetShard(shardID qviews.ShardID) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.results, shardID.String())
@@ -497,7 +456,7 @@ func (c *legacyQueryCollector) ResetShard(shardID qviews.ShardID) {
 
 // Requery failure aborts the whole parent operation. Retrying Phase 1 here would
 // mix its old reduced search results with a new schema or data snapshot.
-func (c *legacyClient) queryRetainedPlans(ctx context.Context, req *LegacyQueryRequest) (*LegacyQueryResult, error) {
+func (c *shardScanner) queryRetainedPlans(ctx context.Context, req *queryScanRequest) (*queryScanResult, error) {
 	bases := make([]*internalpb.RetrieveRequest, len(req.Plans))
 	for i, plan := range req.Plans {
 		if len(plan.WorkNodes) == 0 {
@@ -509,7 +468,7 @@ func (c *legacyClient) queryRetainedPlans(ctx context.Context, req *LegacyQueryR
 		}
 		bases[i] = base
 	}
-	collector := newLegacyQueryCollector()
+	collector := newShardQueryCollector()
 	group, groupCtx := errgroup.WithContext(ctx)
 	for i, plan := range req.Plans {
 		base := bases[i]
@@ -539,12 +498,12 @@ func (c *legacyClient) queryRetainedPlans(ctx context.Context, req *LegacyQueryR
 	if err != nil {
 		return nil, err
 	}
-	return &LegacyQueryResult{Results: results, Plans: req.Plans}, nil
+	return &queryScanResult{Results: results, Plans: req.Plans}, nil
 }
 
 // Prepare the worker payload before dispatch so a failed decode cannot leave
 // workers from another shard running. Search refills already contain a PK plan.
-func (req *LegacyQueryRequest) retainedRequest(plan ShardPlan) (*internalpb.RetrieveRequest, error) {
+func (req *queryScanRequest) retainedRequest(plan frame.ShardPlan) (*internalpb.RetrieveRequest, error) {
 	if !req.PercentileCandidates {
 		return req.Req, nil
 	}

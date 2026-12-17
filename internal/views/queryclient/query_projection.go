@@ -44,8 +44,8 @@ type QueryProjection struct {
 	PostProcess   *chain.QueryPostProcessPlan
 }
 
-// Prepare resolves the projection for both standalone reads and the remaining
-// legacy Search requery. It updates only the attempt's private plan.
+// Prepare resolves output fields for Query and retained Search requery.
+// It updates only the attempt's private plan.
 func (p *QueryProjection) Prepare(req *QueryRequest, schema *schemautil.SchemaInfo, plan *planpb.PlanNode) error {
 	var err error
 	p.Fields, p.OutputFields, p.DynamicFields, p.Aggregates, _, err = TranslateOutputFields(req.OutputFields, schema, false)

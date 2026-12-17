@@ -161,14 +161,14 @@ type searchFixture struct {
 	request                          *milvuspb.SearchRequest
 	subScores                        []*schemapb.FunctionScore
 	traceEnabled                     bool
-	viewQueryClient                  *fakeLegacyViewQueryClient
+	scanner                          frame.SearchScanner
 	resultBuf                        *typeutil.ConcurrentSet[*internalpb.SearchResults]
 	result, reducedResult            *milvuspb.SearchResults
 	reducedSubResults                []*milvuspb.SearchResults
 	reducedScoreInfo                 frame.ScoreInfo
 	reducedSubScoreInfos             []frame.ScoreInfo
 	queryChannelsTs                  map[string]uint64
-	queryViewPlans                   []ShardPlan
+	queryViewPlans                   []frame.ShardPlan
 	reducedFeatureBits               uint64
 	storageCost                      segcore.StorageCost
 	relatedDataSize                  int64

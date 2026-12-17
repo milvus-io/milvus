@@ -74,7 +74,7 @@ func testCollection(t *testing.T, version int32) *CollectionMetadata {
 func testViewClient(t *testing.T, cfg ViewQueryClientConfig) *viewQueryClient {
 	t.Helper()
 	c := NewViewQueryClient(cfg, nil, nil, nil).(*viewQueryClient)
-	t.Cleanup(c.Close)
+	t.Cleanup(func() { require.NoError(t, c.Close()) })
 	return c
 }
 
@@ -83,9 +83,9 @@ func TestNewViewQueryClient(t *testing.T) {
 	response := statisticsResponse(1, 42).GetPrimary()
 	plan := &fakeQueryPlanClient{plan: response.Plan, growingInlineResponse: response.GrowingInlineResponse}
 	channels := []string{"p_1v0"}
-	client := NewViewQueryClient(ViewQueryClientConfig{MaxRetries: 7}, plan, nil, &legacyResolver{vchannels: channels})
+	client := NewViewQueryClient(ViewQueryClientConfig{MaxRetries: 7}, plan, nil, &scanResolver{vchannels: channels})
 	defer client.Close()
-	require.Equal(t, 7, client.Legacy().MaxRetries())
+	require.Equal(t, 7, client.(*viewQueryClient).scanner.MaxRetries())
 	available, err := client.HasAvailableReplicas(t.Context(), channels)
 	require.NoError(t, err)
 	require.True(t, available)

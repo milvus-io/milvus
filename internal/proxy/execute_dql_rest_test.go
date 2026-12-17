@@ -50,14 +50,15 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy"
 	"github.com/milvus-io/milvus/internal/proxy/accesslog"
 	"github.com/milvus-io/milvus/internal/proxy/dql"
+	"github.com/milvus-io/milvus/internal/proxy/internal/querytest"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
-	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/extension"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
@@ -373,10 +374,8 @@ func TestExecuteDQLRESTWritesSearchAccessLogs(t *testing.T) {
 	}
 	viewCfg := p.ViewQueryClientConfig()
 	viewCfg.AutoLoader = nil
-	client := queryclient.NewViewQueryClient(viewCfg, nil, nil, nil)
-	t.Cleanup(client.Close)
-	scan := mockey.Mock(mockey.GetMethod(client.Legacy(), "Search")).Return(&queryclient.LegacySearchResult{}, nil).Build()
-	defer scan.UnPatch()
+	querytest.UseBatch(t)
+	client := (&querytest.Shards{}).Client(t, viewCfg)
 	proxy.SetExecuteDQLSearchDependenciesForTest(p.Proxy, cache, client)
 	handler := newExecuteDQLRESTHandler(p, accesslog.AccessLogMiddleware, httpserver.LoggerHandlerFunc())
 	payload := `{"requests":[
@@ -1294,20 +1293,20 @@ func TestExecuteDQLRESTRetriesFullDQLQueue(t *testing.T) {
 
 		p := proxy.NewExecuteDQLTestProxy(t, 1, 1)
 		searched := make(chan *internalpb.SearchRequest, 2)
-		client := queryclient.NewViewQueryClient(p.ViewQueryClientConfig(), nil, nil, nil)
-		t.Cleanup(client.Close)
-		scan := mockey.Mock(mockey.GetMethod(client.Legacy(), "Search")).To(func(_ context.Context, req *queryclient.LegacySearchRequest) (*queryclient.LegacySearchResult, error) {
-			searched <- proto.CloneOf(req.Req)
-			return &queryclient.LegacySearchResult{Results: []*internalpb.SearchResults{{
+		querytest.UseBatch(t)
+		shards := &querytest.Shards{}
+		shards.Search = func(_ context.Context, req *viewpb.SearchOnViewRequest) (*internalpb.SearchResults, error) {
+			searched <- proto.CloneOf(req.GetLegacyReq())
+			return &internalpb.SearchResults{
 				Status:     merr.Success(),
 				MetricType: "L2",
 				ResultData: &schemapb.SearchResultData{
 					NumQueries: 2, TopK: 1, Topks: []int64{1, 1}, Scores: []float32{-0.5, -0.6},
 					Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{17, 18}}}},
 				},
-			}}}, nil
-		}).Build()
-		defer scan.UnPatch()
+			}, nil
+		}
+		client := shards.Client(t, p.ViewQueryClientConfig())
 		sched := proxy.SetExecuteDQLSearchDependenciesForTest(p, cache, client)
 		started := make(chan struct{})
 		release := make(chan struct{})

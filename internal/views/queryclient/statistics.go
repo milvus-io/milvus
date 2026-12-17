@@ -11,10 +11,10 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-// Statistics makes one SN call per attempt, followed only by the selected QNs.
+// statistics makes one SN call per attempt, followed only by the selected QNs.
 // Counts are current physical statistics, not MVCC/TTL-filtered query results.
 // barrierMVCC reuses Phase 1 barrier coverage; zero uses ordinary Strong sampling.
-func (c *legacyClient) Statistics(ctx context.Context, collectionID int64, req *viewpb.StatisticsRequest, barrierMVCC uint64) (count int64, err error) {
+func (c *shardScanner) statistics(ctx context.Context, collectionID int64, req *viewpb.StatisticsRequest, barrierMVCC uint64) (count int64, err error) {
 	defer func() { err = ToMilvusError(err) }()
 	vchannels, err := c.shardResolver.ResolveVChannels(ctx, collectionID)
 	if err != nil {

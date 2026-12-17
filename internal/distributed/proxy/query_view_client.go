@@ -26,12 +26,13 @@ import (
 	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/internal/views/queryclient/resolver"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 type viewQueryClientSetter interface {
-	SetViewQueryClient(queryclient.Client)
+	SetViewQueryClient(queryclient.ViewQueryClient)
 }
 
 var newProxyViewQueryClient = newDefaultProxyViewQueryClient
@@ -43,7 +44,7 @@ func (s *Server) initViewQueryClient(setter viewQueryClientSetter) error {
 	if !ok {
 		return merr.WrapErrServiceInternalMsg("proxy does not implement collection vchannel provider")
 	}
-	client, closeFunc, err := newProxyViewQueryClient(s.etcdCli, provider, s.mixCoordClient)
+	client, closeFunc, err := newProxyViewQueryClient(s.ctx, s.etcdCli, provider, s.mixCoordClient)
 	if err != nil {
 		return err
 	}
@@ -60,7 +61,7 @@ func (s *Server) closeViewQueryClient() {
 	s.viewQueryClientClose = nil
 }
 
-func newDefaultProxyViewQueryClient(etcdCli *clientv3.Client, vchannelProvider resolver.CollectionVChannelProvider, loadInfoClient queryclient.LoadInfoClient) (queryclient.Client, func(), error) {
+func newDefaultProxyViewQueryClient(ctx context.Context, etcdCli *clientv3.Client, vchannelProvider resolver.CollectionVChannelProvider, loadInfoClient queryclient.LoadInfoClient) (queryclient.ViewQueryClient, func(), error) {
 	host, ok := vchannelProvider.(interface {
 		ViewQueryClientConfig() queryclient.ViewQueryClientConfig
 	})
@@ -80,7 +81,7 @@ func newDefaultProxyViewQueryClient(etcdCli *clientv3.Client, vchannelProvider r
 			// Match QueryNode: a disabled AutoIndex does not require a usable hook.
 			hook = nil
 		} else {
-			closeHook = optimizers.WatchQueryHook(context.TODO(), hook, "queryViewClientHook")
+			closeHook = optimizers.WatchQueryHook(ctx, hook, "queryViewClientHook")
 		}
 	}
 	shardResolver := resolver.NewShardResolverImpl(vchannelProvider)
@@ -98,7 +99,9 @@ func newDefaultProxyViewQueryClient(etcdCli *clientv3.Client, vchannelProvider r
 	cfg.ReplicaSelection = proxyReplicaSelectionConfig()
 	client := queryclient.NewViewQueryClient(cfg, queryPlanClient, queryServiceClient, shardResolver)
 	closeFunc := func() {
-		client.Close()
+		if err := client.Close(); err != nil {
+			mlog.Warn(ctx, "failed to close QueryView replica subscriptions", mlog.Err(err))
+		}
 		closeHook()
 		shardResolver.Close()
 		queryNodeClient.Close()

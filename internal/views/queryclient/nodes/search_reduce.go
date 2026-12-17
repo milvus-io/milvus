@@ -669,7 +669,7 @@ func reduceSearchResultDataNoGroupBy(ctx context.Context, subSearchResultData []
 		if shouldRestoreDistance(metricType, scoreRewritten) {
 			ret.Scores = slices.Clone(ret.Scores)
 		}
-		// realTopK is the topK of the nq-th query, it is used in proxy but not handled by delegator.
+		// Preserve the final query's hit count in the reduced page.
 		topks := subSearchResultData[0].Topks
 		if len(topks) > 0 {
 			ret.TopK = topks[len(topks)-1]

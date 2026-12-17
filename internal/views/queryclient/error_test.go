@@ -145,20 +145,20 @@ func TestToMilvusErrorCancellationAndTransport(t *testing.T) {
 
 func TestPublicQueryEntrypointsNormalizeEarlyErrors(t *testing.T) {
 	mockey.PatchConvey("resolver failures cross every public query boundary", t, func() {
-		mockey.Mock((*legacyResolver).ResolveVChannels).Return(nil, viewerror.NewViewNotFound("no view")).Build()
-		client := NewViewQueryClient(ViewQueryClientConfig{}, nil, nil, &legacyResolver{})
+		mockey.Mock((*scanResolver).ResolveVChannels).Return(nil, viewerror.NewViewNotFound("no view")).Build()
+		client := NewViewQueryClient(ViewQueryClientConfig{}, nil, nil, &scanResolver{})
 		defer client.Close()
-		legacy := client.Legacy()
+		scanner := client.(*viewQueryClient).scanner
 		calls := []func() error{
 			func() error {
-				_, err := legacy.Search(t.Context(), &LegacySearchRequest{Req: &internalpb.SearchRequest{}})
+				_, err := scanner.scanSearch(t.Context(), &searchScanRequest{Req: &internalpb.SearchRequest{}})
 				return err
 			},
 			func() error {
-				_, err := legacy.Query(t.Context(), &LegacyQueryRequest{Req: &internalpb.RetrieveRequest{}})
+				_, err := scanner.scanQuery(t.Context(), &queryScanRequest{Req: &internalpb.RetrieveRequest{}})
 				return err
 			},
-			func() error { _, err := legacy.Statistics(t.Context(), 1, &viewpb.StatisticsRequest{}, 0); return err },
+			func() error { _, err := scanner.statistics(t.Context(), 1, &viewpb.StatisticsRequest{}, 0); return err },
 			func() error {
 				_, err := client.Statistics(t.Context(), &StatisticsRequest{CollectionID: 1})
 				return err

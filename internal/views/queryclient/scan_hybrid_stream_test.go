@@ -34,12 +34,12 @@ func TestSearchConsumesHybridStreamsWithIndependentWindows(t *testing.T) {
 	secondChunk := newFinalSearchChunk([]int64{50, 60}, []float32{-.1, -.2}, "second")
 	secondChunk.MetricType = "L2"
 	firstChunk.FeatureBits, secondChunk.FeatureBits = 1, 2
-	first := &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{chunk: firstChunk}}}
-	second := &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{chunk: secondChunk}}}
-	legacy := &fakeLegacyQueryClient{
-		searchResult: &LegacySearchResult{SubStreams: []searchreducestream.ReduceStream{first, second}},
+	first := &fakeScanSearchStream{recv: []fakeScanSearchRecv{{chunk: firstChunk}}}
+	second := &fakeScanSearchStream{recv: []fakeScanSearchRecv{{chunk: secondChunk}}}
+	scanner := &fakeShardScanner{
+		searchResult: &searchScanResult{SubStreams: []searchreducestream.ReduceStream{first, second}},
 	}
-	task := newSearchScanFixture(t, legacy, 1)
+	task := newSearchScanFixture(t, scanner, 1)
 	task.IsIterator, task.IsAdvanced = false, true
 	task.rerankMeta = &legacyRerankMeta{}
 	task.SubReqs = []*internalpb.SubSearchRequest{
@@ -62,22 +62,22 @@ func TestSearchConsumesHybridStreamsWithIndependentWindows(t *testing.T) {
 func TestHybridStreamingRetriesWholeAttemptOnUnavailable(t *testing.T) {
 	for _, afterChunk := range []bool{false, true} {
 		t.Run(fmt.Sprintf("after_chunk_%t", afterChunk), func(t *testing.T) {
-			failed := &fakeLegacySearchStream{}
+			failed := &fakeScanSearchStream{}
 			if afterChunk {
-				failed.recv = append(failed.recv, fakeLegacySearchRecv{chunk: newFinalSearchChunk([]int64{10}, []float32{.9}, "failed")})
+				failed.recv = append(failed.recv, fakeScanSearchRecv{chunk: newFinalSearchChunk([]int64{10}, []float32{.9}, "failed")})
 			}
-			failed.recv = append(failed.recv, fakeLegacySearchRecv{err: status.Error(codes.Unavailable, "worker unavailable")})
-			sibling := &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{chunk: newFinalSearchChunk([]int64{20}, []float32{.8}, "failed")}}}
-			first := &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{chunk: newFinalSearchChunk([]int64{30, 31}, []float32{.9, .8}, "replacement")}}}
-			second := &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{chunk: newFinalSearchChunk([]int64{40, 41}, []float32{.9, .8}, "replacement")}}}
-			legacy := &fakeLegacyQueryClient{maxRetries: 2}
-			legacy.search = func(attempt int) (*LegacySearchResult, error) {
+			failed.recv = append(failed.recv, fakeScanSearchRecv{err: status.Error(codes.Unavailable, "worker unavailable")})
+			sibling := &fakeScanSearchStream{recv: []fakeScanSearchRecv{{chunk: newFinalSearchChunk([]int64{20}, []float32{.8}, "failed")}}}
+			first := &fakeScanSearchStream{recv: []fakeScanSearchRecv{{chunk: newFinalSearchChunk([]int64{30, 31}, []float32{.9, .8}, "replacement")}}}
+			second := &fakeScanSearchStream{recv: []fakeScanSearchRecv{{chunk: newFinalSearchChunk([]int64{40, 41}, []float32{.9, .8}, "replacement")}}}
+			scanner := &fakeShardScanner{maxRetries: 2}
+			scanner.search = func(attempt int) (*searchScanResult, error) {
 				if attempt == 1 {
-					return &LegacySearchResult{SubStreams: []searchreducestream.ReduceStream{failed, sibling}}, nil
+					return &searchScanResult{SubStreams: []searchreducestream.ReduceStream{failed, sibling}}, nil
 				}
-				return &LegacySearchResult{SubStreams: []searchreducestream.ReduceStream{first, second}}, nil
+				return &searchScanResult{SubStreams: []searchreducestream.ReduceStream{first, second}}, nil
 			}
-			task := newSearchScanFixture(t, legacy, 2)
+			task := newSearchScanFixture(t, scanner, 2)
 			task.IsIterator, task.IsAdvanced = false, true
 			task.rerankMeta = &legacyRerankMeta{}
 			task.SubReqs = []*internalpb.SubSearchRequest{
@@ -85,9 +85,9 @@ func TestHybridStreamingRetriesWholeAttemptOnUnavailable(t *testing.T) {
 				{Nq: 1, Topk: 2, MetricType: "IP", SearchType: internalpb.SearchType_PURE_ANN_SEARCH_NO_FILTER},
 			}
 			require.NoError(t, task.Execute(t.Context()))
-			require.Equal(t, 2, legacy.searchCalled)
-			require.Len(t, legacy.lastSearchRequest.RetryErrors, 1)
-			require.Equal(t, codes.Unavailable, status.Code(legacy.lastSearchRequest.RetryErrors[0]))
+			require.Equal(t, 2, scanner.searchCalled)
+			require.Len(t, scanner.lastSearchRequest.RetryErrors, 1)
+			require.Equal(t, codes.Unavailable, status.Code(scanner.lastSearchRequest.RetryErrors[0]))
 			require.Equal(t, 1, failed.closeCalls)
 			require.Equal(t, 1, sibling.closeCalls)
 			require.Equal(t, 1, first.closeCalls)
@@ -186,7 +186,7 @@ func (*blockedHybridSearchStream) Interrupt() (*internalpb.SearchResults, error)
 
 func TestHybridStreamFailureUnblocksSibling(t *testing.T) {
 	failure := merr.WrapErrServiceInternalMsg("failed sub-search")
-	failed := &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{err: failure}}}
+	failed := &fakeScanSearchStream{recv: []fakeScanSearchRecv{{err: failure}}}
 	blocked := &blockedHybridSearchStream{closed: make(chan struct{})}
 	task := newSearchScanFixture(t, nil, 1)
 	task.IsAdvanced = true
@@ -330,9 +330,9 @@ func (s *SearchPipelineSuite) TestHybridElementStreamingMatchesBatch() {
 									// Duplicate worker replies must retain distinct elements of the same PK.
 									workers := make([]searchreducestream.ReduceStream, 2)
 									for worker := range workers {
-										leaf := &fakeLegacySearchStream{}
+										leaf := &fakeScanSearchStream{}
 										for _, part := range chunks {
-											leaf.recv = append(leaf.recv, fakeLegacySearchRecv{chunk: part})
+											leaf.recv = append(leaf.recv, fakeScanSearchRecv{chunk: part})
 										}
 										workers[worker] = leaf
 									}

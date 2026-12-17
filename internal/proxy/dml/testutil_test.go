@@ -17,11 +17,12 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/proxy/channelmgr"
+	"github.com/milvus-io/milvus/internal/proxy/internal/querytest"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
-	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -197,14 +198,14 @@ type mockUpsertNode struct {
 	mockTaskNode
 	tsoAllocator taskmodel.TsoAllocator
 	mixCoord     types.MixCoordClient
-	client       queryclient.Client
+	client       queryclient.ViewQueryClient
 	chMgr        channelmgr.ChannelsMgr
 }
 
-func (n *mockUpsertNode) TsoAllocator() taskmodel.TsoAllocator { return n.tsoAllocator }
-func (n *mockUpsertNode) MixCoord() types.MixCoordClient       { return n.mixCoord }
-func (n *mockUpsertNode) ViewQueryClient() queryclient.Client  { return n.client }
-func (n *mockUpsertNode) ChMgr() channelmgr.ChannelsMgr        { return n.chMgr }
+func (n *mockUpsertNode) TsoAllocator() taskmodel.TsoAllocator         { return n.tsoAllocator }
+func (n *mockUpsertNode) MixCoord() types.MixCoordClient               { return n.mixCoord }
+func (n *mockUpsertNode) ViewQueryClient() queryclient.ViewQueryClient { return n.client }
+func (n *mockUpsertNode) ChMgr() channelmgr.ChannelsMgr                { return n.chMgr }
 func constructCollectionSchemaByDataType(collectionName string, fieldName2DataType map[string]schemapb.DataType, primaryFieldName string, autoID bool) *schemapb.CollectionSchema {
 	fieldsSchema := make([]*schemapb.FieldSchema, 0)
 
@@ -307,8 +308,7 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// Read metadata stays explicit in these tests. Only the shard RPC boundary
-// is patched so the real compiler, retry policy and completeness checks run.
+// The real read client binds each attempt to the metadata published here.
 type dmlReadHost struct {
 	meta *queryclient.CollectionMetadata
 	next *queryclient.CollectionMetadata
@@ -322,38 +322,78 @@ func (h *dmlReadHost) ResolveCollection(context.Context, string, string) (*query
 func (h *dmlReadHost) InvalidateCollection(context.Context, string, string) { h.meta = h.next }
 func (h *dmlReadHost) AllocTimestamp(ctx context.Context) (uint64, error)   { return h.tso.AllocOne(ctx) }
 
-func (h *dmlReadHost) client(t *testing.T, scan func(context.Context, *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error)) queryclient.ViewQueryClient {
-	t.Helper()
-	client := queryclient.NewViewQueryClient(queryclient.ViewQueryClientConfig{MetadataProvider: h, TSOProvider: h}, nil, nil, nil)
-	t.Cleanup(client.Close)
-	if scan != nil {
-		mock := mockey.Mock(mockey.GetMethod(client.Legacy(), "Query")).To(scan).Build()
-		t.Cleanup(func() { mock.UnPatch() })
-	}
-	return client
+// Observe the actual binding, including its schema pointer, before the first
+// RPC of each attempt. The host reader keeps its original observer callbacks.
+type dmlReadClient struct {
+	queryclient.ViewQueryClient
+	onBound func(*frame.ReadBinding)
 }
 
-// Exercise the client and the real read-before-write contract, including
-// binding, reduction, metering and per-channel frontiers.
-func installUpsertRead(t *testing.T, task *UpsertTask, scan func(*queryclient.LegacyQueryRequest, *internalpb.RetrieveResults, map[string]uint64) error) *dmlReadHost {
+func (c *dmlReadClient) Query(ctx context.Context, req *queryclient.QueryRequest) (*frame.QueryResponse, error) {
+	r := *req
+	r.Observer.OnBound = func(b *frame.ReadBinding) {
+		if req.Observer.OnBound != nil {
+			req.Observer.OnBound(b)
+		}
+		if c.onBound != nil {
+			c.onBound(b)
+		}
+	}
+	return c.ViewQueryClient.Query(ctx, &r)
+}
+
+func (h *dmlReadHost) client(t *testing.T, query func(*viewpb.QueryOnViewRequest) (*internalpb.RetrieveResults, error)) *dmlReadClient {
 	t.Helper()
+	shards := &querytest.Shards{}
+	if query != nil {
+		shards.Query = func(_ context.Context, req *viewpb.QueryOnViewRequest) (*internalpb.RetrieveResults, error) {
+			return query(req)
+		}
+	}
+	return &dmlReadClient{ViewQueryClient: shards.Client(t, queryclient.ViewQueryClientConfig{MetadataProvider: h, TSOProvider: h})}
+}
+
+// installUpsertRead publishes all winning channel frontiers, including those
+// of empty shards. One worker returns the rows and usage for this lookup.
+func installUpsertRead(t *testing.T, task *UpsertTask, scan func(*viewpb.GetQueryPlanRequest, *internalpb.RetrieveResults, map[string]uint64) error, channels ...string) *dmlReadHost {
+	t.Helper()
+	querytest.UseBatch(t)
+	if len(channels) == 0 {
+		for channel := range task.partialUpdateCASGroups {
+			channels = append(channels, channel)
+		}
+		if len(channels) == 0 {
+			channels = []string{"v0"}
+		}
+	}
 	meta := &queryclient.CollectionMetadata{
-		CollectionID: task.collectionID, Schema: task.schema,
+		CollectionID: task.collectionID, Schema: task.schema, VChannels: channels,
 		PartitionIDs:          map[string]int64{"_default": 1002, "_default_0": 100},
 		IndexedPartitionNames: []string{"_default_0"},
 	}
 	host := &dmlReadHost{meta: meta, next: meta}
-	task.node.(*mockUpsertNode).client = host.client(t, func(ctx context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
+	shards := &querytest.Shards{Channels: channels}
+	client := &dmlReadClient{ViewQueryClient: shards.Client(t, queryclient.ViewQueryClientConfig{MetadataProvider: host, TSOProvider: host})}
+	client.onBound = func(*frame.ReadBinding) {
+		// Sibling GetQueryPlan RPCs share this attempt's fixture, even on
+		// failure. Rebinding gets fresh rows, frontiers and a new sync.Once.
+		var once sync.Once
+		var err error
 		rows := &internalpb.RetrieveResults{Status: merr.Success()}
 		snapshots := make(map[string]uint64)
-		if err := scan(req, rows, snapshots); err != nil {
-			return nil, err
+		shards.Plan = func(_ context.Context, req *viewpb.GetQueryPlanRequest, plan *viewpb.QueryPlan) error {
+			once.Do(func() { err = scan(req, rows, snapshots) })
+			channel := req.GetShardId().GetVchannel()
+			plan.Mvcc.GrowingTimetick = snapshots[channel]
+			if channel != channels[0] {
+				plan.WorkNodes = nil
+			}
+			return err
 		}
-		result := &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{rows}}
-		for channel, ts := range snapshots {
-			result.Plans = append(result.Plans, queryclient.ShardPlan{ShardID: qviews.ShardID{VChannel: channel}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: ts}})
+		shards.Query = func(context.Context, *viewpb.QueryOnViewRequest) (*internalpb.RetrieveResults, error) {
+			return rows, nil
 		}
-		return result, nil
-	})
+	}
+	task.node.(*mockUpsertNode).client = client
 	return host
 }

@@ -29,21 +29,25 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/proxy/internal/querytest"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/extension"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 func TestSearchByPKPrecheckBeforeLookup(t *testing.T) {
+	querytest.UseBatch(t)
 	node := NewExecuteDQLTestProxy(t, 1, 1)
 	c := attachProxySearch(t, node, searchByPKTestSchema(true))
-	lookup := mockey.Mock(mockey.GetMethod(c.Legacy(), "Query")).Return(nil, merr.ErrServiceInternal).Build()
-	defer lookup.UnPatch()
+	c.Query = func(context.Context, *viewpb.QueryOnViewRequest) (*internalpb.RetrieveResults, error) {
+		return nil, merr.ErrServiceInternal
+	}
 	for _, tc := range []struct {
 		name    string
 		mutate  func(*milvuspb.SearchRequest)
@@ -72,29 +76,30 @@ func TestSearchByPKPrecheckBeforeLookup(t *testing.T) {
 			require.True(t, proto.Equal(before, req))
 		})
 	}
-	require.Zero(t, lookup.Times())
+	require.Zero(t, c.QueryCalls.Load())
+	require.Zero(t, c.SearchCalls.Load())
 }
 
-func attachProxySearch(t *testing.T, node *Proxy, schema *schemapb.CollectionSchema) queryclient.ViewQueryClient {
+func attachProxySearch(t *testing.T, node *Proxy, schema *schemapb.CollectionSchema) *querytest.Shards {
 	t.Helper()
 	meta := &queryclient.CollectionMetadata{Schema: mustNewSchemaInfo(schema), CollectionID: 42, VChannels: []string{"channel"}}
 	resolve := mockey.Mock(viewReadHost.ResolveCollection).Return(meta, nil).Build()
 	t.Cleanup(func() { resolve.UnPatch() })
 	cfg := node.ViewQueryClientConfig()
 	cfg.AutoLoader = nil
-	client := queryclient.NewViewQueryClient(cfg, nil, nil, nil)
-	node.viewQueryClient = client
-	t.Cleanup(client.Close)
-	return client
+	shards := &querytest.Shards{Channels: meta.VChannels}
+	node.viewQueryClient = shards.Client(t, cfg)
+	return shards
 }
 
-func searchByPKLookup(t *testing.T, client queryclient.ViewQueryClient, ids []int64, vectors []float32, valid []bool) *mockey.Mocker {
+func searchByPKLookup(t *testing.T, client *querytest.Shards, ids []int64, vectors []float32, valid []bool) {
 	t.Helper()
+	querytest.UseBatch(t)
 	fields := searchByPKQueryResult(ids, vectors, valid).GetFieldsData()
 	result := &internalpb.RetrieveResults{CostAggregation: &internalpb.CostAggregation{QueryReadUsage: &internalpb.QueryReadUsage{DataBytes: 24}}, FieldsData: fields, Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: ids}}}}
-	patch := mockey.Mock(mockey.GetMethod(client.Legacy(), "Query")).Return(&queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{result}}, nil).Build()
-	t.Cleanup(func() { patch.UnPatch() })
-	return patch
+	client.Query = func(context.Context, *viewpb.QueryOnViewRequest) (*internalpb.RetrieveResults, error) {
+		return proto.CloneOf(result), nil
+	}
 }
 
 func TestSearchByPKExpansionAndUsage(t *testing.T) {
@@ -107,13 +112,15 @@ func TestSearchByPKExpansionAndUsage(t *testing.T) {
 	schema.Version = 3
 
 	c := attachProxySearch(t, p, schema)
-	lookup := searchByPKLookup(t, c, []int64{1, 2, 3}, []float32{2, 2, 3, 3}, []bool{false, true, true})
+	searchByPKLookup(t, c, []int64{1, 2, 3}, []float32{2, 2, 3, 3}, []bool{false, true, true})
 	compact := &schemapb.SearchResultData{NumQueries: 2, TopK: 2, Topks: []int64{1, 2}, Scores: []float32{.9, .8, .7}, Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{3, 1, 2}}}}}
-	scan := mockey.Mock(mockey.GetMethod(c.Legacy(), "Search")).To(func(_ context.Context, r *queryclient.LegacySearchRequest) (*queryclient.LegacySearchResult, error) {
-		assert.EqualValues(t, 2, r.Req.Nq)
-		return &queryclient.LegacySearchResult{Results: []*internalpb.SearchResults{{MetricType: "IP", NumQueries: 2, TopK: 2, ResultData: proto.CloneOf(compact), ScannedTotalBytes: 64, SearchReadUsage: &internalpb.QueryReadUsage{DataBytes: 40}}}}, nil
-	}).Build()
-	defer scan.UnPatch()
+	c.Search = func(_ context.Context, r *viewpb.SearchOnViewRequest) (*internalpb.SearchResults, error) {
+		assert.EqualValues(t, 2, r.GetLegacyReq().GetNq())
+		return &internalpb.SearchResults{
+			MetricType: "IP", NumQueries: 2, TopK: 2, ResultData: proto.CloneOf(compact),
+			ScannedTotalBytes: 64, SearchReadUsage: &internalpb.QueryReadUsage{DataBytes: 40},
+		}, nil
+	}
 	req := searchByPKRequest([]int64{3, 1, 2})
 	before := proto.CloneOf(req)
 	ctx, usage := querymeter.WithSearchUsage(t.Context())
@@ -123,8 +130,8 @@ func TestSearchByPKExpansionAndUsage(t *testing.T) {
 	require.Equal(t, initial+2, testutil.ToFloat64(vectors))
 	require.NoError(t, err)
 	require.NoError(t, merr.Error(resp.GetStatus()))
-	require.Equal(t, 1, lookup.Times())
-	require.Equal(t, 1, scan.Times())
+	require.EqualValues(t, 1, c.QueryCalls.Load())
+	require.EqualValues(t, 1, c.SearchCalls.Load())
 	require.Equal(t, "64", resp.Status.GetExtraInfo()["scanned_total_bytes"])
 	require.Same(t, schema, usage.ResultSchema())
 	require.True(t, proto.Equal(before, req))
@@ -149,13 +156,14 @@ func TestSearchByPKExpansionAndUsage(t *testing.T) {
 func TestSearchByPKAllNullSkipsANNReport(t *testing.T) {
 	p := NewExecuteDQLTestProxy(t, 1, 1)
 	client := attachProxySearch(t, p, searchByPKTestSchema(true))
-	lookup := searchByPKLookup(t, client, []int64{1}, nil, []bool{false})
+	searchByPKLookup(t, client, []int64{1}, nil, []bool{false})
 	reporter := &queryUsageReporter{}
 	defer mockey.Mock(hookutil.GetExtension).Return(reporter).Build().UnPatch()
 	resp, err := p.Search(t.Context(), searchByPKRequest([]int64{1}))
 	require.NoError(t, err)
 	require.NoError(t, merr.Error(resp.GetStatus()))
-	require.Equal(t, 1, lookup.Times())
+	require.EqualValues(t, 1, client.QueryCalls.Load())
+	require.Zero(t, client.SearchCalls.Load())
 	require.Equal(t, []int64{0}, resp.Results.Topks)
 	require.Empty(t, reporter.reports)
 }

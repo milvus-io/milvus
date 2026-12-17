@@ -31,22 +31,20 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-func TestLegacyScannerKeepsBindingAndAttemptOptions(t *testing.T) {
-	client := NewLegacyViewQueryClient(ViewQueryClientConfig{MaxRetries: 5}, nil, nil, nil)
-	defer client.Close()
-	scanner := LegacyScanner{LegacyClient: client.Legacy()}
+func TestShardScannerKeepsBindingAndAttemptOptions(t *testing.T) {
+	scanner := testViewClient(t, ViewQueryClientConfig{MaxRetries: 5}).scanner
 	require.Equal(t, 5, scanner.MaxRetries())
 	retry := viewerror.NewViewInvalidated("failed worker")
 	binding := &frame.ReadBinding{ReadSchema: &schemapb.CollectionSchema{Version: 17}, MVCC: &viewpb.QueryPlanMVCC{GrowingTimetick: 13, TransformingTimetick: 11}}
 	search := frame.CompiledSearchPlan{Request: &internalpb.SearchRequest{Nq: 1}, Binding: binding, ReduceStreamChunkBytes: 52}
-	defer mockey.Mock((*legacyClient).Search).To(func(_ *legacyClient, _ context.Context, r *LegacySearchRequest) (*LegacySearchResult, error) {
+	defer mockey.Mock((*shardScanner).scanSearch).To(func(_ *shardScanner, _ context.Context, r *searchScanRequest) (*searchScanResult, error) {
 		require.Same(t, binding.MVCC, r.MVCC)
 		require.Zero(t, r.BarrierMVCC)
 		require.Same(t, search.Request, r.Req)
 		require.Equal(t, 52, r.ReduceStreamChunkBytes)
 		if r.AllowStreaming {
 			require.Same(t, retry, r.RetryErrors[0])
-			return &LegacySearchResult{Plans: []ShardPlan{}}, nil
+			return &searchScanResult{Plans: []frame.ShardPlan{}}, nil
 		}
 		return nil, nil
 	}).Build().UnPatch()
@@ -58,7 +56,7 @@ func TestLegacyScannerKeepsBindingAndAttemptOptions(t *testing.T) {
 	query := frame.CompiledQueryPlan{Request: &internalpb.RetrieveRequest{SchemaVersion: 17}, Binding: &frame.ReadBinding{
 		BarrierMVCC: 45, ReadSchema: binding.ReadSchema, RetainedPlans: []frame.ShardPlan{},
 	}, Purpose: frame.QueryRetained, ReduceStreamChunkBytes: 1024}
-	defer mockey.Mock((*legacyClient).Query).To(func(_ *legacyClient, _ context.Context, r *LegacyQueryRequest) (*LegacyQueryResult, error) {
+	defer mockey.Mock((*shardScanner).scanQuery).To(func(_ *shardScanner, _ context.Context, r *queryScanRequest) (*queryScanResult, error) {
 		require.Same(t, query.Request, r.Req)
 		require.Nil(t, r.MVCC)
 		require.EqualValues(t, 45, r.BarrierMVCC)
@@ -70,7 +68,7 @@ func TestLegacyScannerKeepsBindingAndAttemptOptions(t *testing.T) {
 		}
 		require.NotNil(t, r.Plans)
 		require.Empty(t, r.Plans)
-		return &LegacyQueryResult{Plans: r.Plans}, nil
+		return &queryScanResult{Plans: r.Plans}, nil
 	}).Build().UnPatch()
 	_, plans, err := scanner.QueryBatch(t.Context(), query)
 	require.NoError(t, err)

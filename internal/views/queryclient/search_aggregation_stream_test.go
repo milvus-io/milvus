@@ -62,8 +62,8 @@ func TestSearchAggregationStreamingMatchesBatch(t *testing.T) {
 				t.Run(fmt.Sprintf("%s/%s/bytes_%d", tc.name, metric, chunkBytes), func(t *testing.T) {
 					ctx := context.Background()
 					span := trace.SpanFromContext(ctx)
-					legacy := &fakeLegacyQueryClient{}
-					task := newSearchScanFixture(t, legacy, 1)
+					scanner := &fakeShardScanner{}
+					task := newSearchScanFixture(t, scanner, 1)
 					task.ctx = ctx
 					task.Nq, task.IsIterator, task.MetricType = 2, false, metric
 					task.OutputFieldsId = []int64{104}
@@ -180,9 +180,9 @@ func TestSearchAggregationStreamingMatchesBatch(t *testing.T) {
 					stream, err := searchreducestream.NewReduceStream(task.SearchRequest, vchannels, chunkBytes)
 					require.NoError(t, err)
 					t.Cleanup(func() { require.NoError(t, stream.Close()) })
-					legacy.searchResult = &LegacySearchResult{Stream: stream}
+					scanner.searchResult = &searchScanResult{Stream: stream}
 					require.NoError(t, task.executeByQueryView(ctx))
-					require.Equal(t, 1, legacy.searchCalled)
+					require.Equal(t, 1, scanner.searchCalled)
 					require.Empty(t, task.resultBuf.Collect(), "streamed candidates must not enter Batch reduction")
 					candidates, err := searchnodes.ReduceSearchPath(ctx, batchShards, info.WithPkType(schemapb.DataType_Int64).WithSearchAggregation(true), false)
 					require.NoError(t, err)
@@ -227,8 +227,8 @@ func TestSearchAggregationStreamingFailures(t *testing.T) {
 	for _, receiveFailure := range []bool{true, false} {
 		t.Run(map[bool]string{true: "receive error", false: "missing metric field"}[receiveFailure], func(t *testing.T) {
 			ctx := context.Background()
-			legacy := &fakeLegacyQueryClient{}
-			task := newSearchScanFixture(t, legacy, 1)
+			scanner := &fakeShardScanner{}
+			task := newSearchScanFixture(t, scanner, 1)
 			task.ctx, task.IsIterator = ctx, false
 			task.schema = &schemaInfo{CollectionSchema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
 				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
@@ -245,11 +245,11 @@ func TestSearchAggregationStreamingFailures(t *testing.T) {
 			task.Topk, task.GroupSize = task.aggCtx.DerivedTopK, task.aggCtx.DerivedGroupSize
 			task.queryInfos = []*planpb.QueryInfo{{GroupByFieldIds: task.GetGroupByFieldIds(), GroupSize: task.GroupSize, RoundDecimal: -1}}
 			chunk := groupStreamResult(t, task.SearchRequest, [][]groupStreamHit{{{1, .9, int64(10)}}}, false)
-			stream := &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{chunk: chunk}}}
-			legacy.searchResult = &LegacySearchResult{Stream: stream}
+			stream := &fakeScanSearchStream{recv: []fakeScanSearchRecv{{chunk: chunk}}}
+			scanner.searchResult = &searchScanResult{Stream: stream}
 			if receiveFailure {
 				failure := merr.WrapErrServiceInternalMsg("child receive failed")
-				stream.recv = append(stream.recv, fakeLegacySearchRecv{err: failure})
+				stream.recv = append(stream.recv, fakeScanSearchRecv{err: failure})
 				require.ErrorIs(t, task.executeByQueryView(ctx), failure)
 				require.Nil(t, task.reducedResult)
 			} else {
@@ -259,7 +259,7 @@ func TestSearchAggregationStreamingFailures(t *testing.T) {
 				require.ErrorContains(t, err, "field 105 missing")
 				require.Nil(t, task.result)
 			}
-			require.Equal(t, 1, legacy.searchCalled)
+			require.Equal(t, 1, scanner.searchCalled)
 			require.Equal(t, 1, stream.closeCalls)
 			require.Empty(t, task.resultBuf.Collect())
 		})

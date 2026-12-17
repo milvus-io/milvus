@@ -41,18 +41,18 @@ func TestSearchScanAndWireChargeOneRead(t *testing.T) {
 	hits.CostAggregation = &internalpb.CostAggregation{TotalRelatedDataSize: 71}
 	hits.FeatureBits = 1
 	empty := &internalpb.SearchResults{Status: merr.Success(), SearchReadUsage: &internalpb.QueryReadUsage{ValidityBits: map[int64]uint64{101: 1}}}
-	legacy := &fakeLegacyQueryClient{searchResult: &LegacySearchResult{
+	scanner := &fakeShardScanner{searchResult: &searchScanResult{
 		Results: []*internalpb.SearchResults{hits, empty},
-		Plans:   []ShardPlan{{ShardID: qviews.ShardID{VChannel: "empty"}, Mvcc: &viewpb.QueryPlanMVCC{TransformingTimetick: 13, GrowingTimetick: 7}}},
+		Plans:   []frame.ShardPlan{{ShardID: qviews.ShardID{VChannel: "empty"}, Mvcc: &viewpb.QueryPlanMVCC{TransformingTimetick: 13, GrowingTimetick: 7}}},
 	}}
-	task := newSearchScanFixture(t, legacy, 1)
+	task := newSearchScanFixture(t, scanner, 1)
 	task.ctx = ctx
 	task.schema = mustNewSchemaInfo(scanFixtureSchema())
 	task.request.CollectionName = "alias"
 	task.queryInfos = []*planpb.QueryInfo{{RoundDecimal: -1}}
 	task.CollectSearchReadUsage = true
 	require.NoError(t, task.Execute(ctx))
-	require.False(t, legacy.lastSearchRequest.AllowStreaming)
+	require.False(t, scanner.lastSearchRequest.AllowStreaming)
 	require.NoError(t, task.PostExecute(ctx))
 	require.Equal(t, []float32{.821}, task.result.GetResults().GetScores())
 	require.Equal(t, "alias", task.result.GetCollectionName())
@@ -80,7 +80,7 @@ func TestQueryScanAndWireUsageBelongsToHost(t *testing.T) {
 			r.CostAggregation = &internalpb.CostAggregation{QueryReadUsage: &internalpb.QueryReadUsage{DataBytes: 10, ValidityBits: map[int64]uint64{100: 4}}}
 
 			meta := &CollectionMetadata{Schema: mustNewSchemaInfo(scanFixtureSchema()), CollectionID: 1}
-			c := booksClient(t, meta, func(scan *LegacyQueryRequest) (*LegacyQueryResult, error) {
+			c := booksClient(t, meta, func(scan *queryScanRequest) (*queryScanResult, error) {
 				assert.False(t, scan.AllowStreaming)
 				if tc.requery {
 					assert.NotNil(t, scan.Plans)
@@ -93,7 +93,7 @@ func TestQueryScanAndWireUsageBelongsToHost(t *testing.T) {
 			request.CollectReadUsage = true
 			request.Wire = WireOptions{Raw: tc.internal, MeasureReturnedBytes: !tc.internal}
 			if tc.requery {
-				request.Time.Retained = &frame.ExecutionMeta{Binding: &frame.ReadBinding{ReadSchema: meta.Schema.CollectionSchema}, Plans: []ShardPlan{}}
+				request.Time.Retained = &frame.ExecutionMeta{Binding: &frame.ReadBinding{ReadSchema: meta.Schema.CollectionSchema}, Plans: []frame.ShardPlan{}}
 			}
 			result, err := c.Query(t.Context(), request)
 			require.NoError(t, err)

@@ -38,7 +38,7 @@ func TestQueryCompilationRejectsInvalidRequests(t *testing.T) {
 	schema := proto.Clone(meta.Schema.CollectionSchema).(*schemapb.CollectionSchema)
 	schema.Fields = append(schema.Fields, &schemapb.FieldSchema{FieldID: 102, Name: "json", DataType: schemapb.DataType_JSON})
 	meta.Schema = calcSchema(schema)
-	client := booksClient(t, meta, func(*LegacyQueryRequest) (*LegacyQueryResult, error) {
+	client := booksClient(t, meta, func(*queryScanRequest) (*queryScanResult, error) {
 		t.Error("invalid request reached the scanner")
 		return nil, merr.ErrServiceInternal
 	})
@@ -147,7 +147,7 @@ func TestQueryPartitionKeyAndDynamicProjection(t *testing.T) {
 	schema.Fields = append(schema.Fields, &schemapb.FieldSchema{FieldID: 102, Name: "$meta", DataType: schemapb.DataType_JSON, IsDynamic: true})
 	meta.Schema = calcSchema(schema)
 	meta.IndexedPartitionNames = []string{"p0", "p1", "p2"}
-	client := booksClient(t, meta, func(r *LegacyQueryRequest) (*LegacyQueryResult, error) {
+	client := booksClient(t, meta, func(r *queryScanRequest) (*queryScanResult, error) {
 		assert.Len(t, r.Req.PartitionIDs, 1)
 		var plan planpb.PlanNode
 		assert.NoError(t, proto.Unmarshal(r.Req.SerializedExprPlan, &plan))
@@ -180,7 +180,7 @@ func TestQueryStructTimeAndGeometry(t *testing.T) {
 	wkb, err := common.ConvertWKTToWKB("POINT (4 7)")
 	require.NoError(t, err)
 	stamp := time.Date(2025, 10, 21, 5, 6, 7, 0, time.UTC).UnixMicro()
-	client := booksClient(t, meta, func(r *LegacyQueryRequest) (*LegacyQueryResult, error) {
+	client := booksClient(t, meta, func(r *queryScanRequest) (*queryScanResult, error) {
 		assert.ElementsMatch(t, []int64{100, 108, 109, 201, common.TimeStampField}, r.Req.OutputFieldsId)
 		child := shardTestPercentileField([]int64{3, 5})
 		child.FieldId, child.FieldName = 201, "clips[size]"

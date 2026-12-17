@@ -1629,17 +1629,3 @@ func GetFunctionOutputFields(collSchema *schemapb.CollectionSchema) []string {
 	}
 	return fields
 }
-
-// getCollectionTTL returns ttl if collection's ttl is specified
-// or return global ttl if collection's ttl is not specified
-// this is a helper util wrapping common.GetCollectionTTL without returning error
-func getCollectionTTL(pairs []*commonpb.KeyValuePair) uint64 {
-	ttl, err := common.GetCollectionTTL(pairs)
-	if err != nil {
-		mlog.Error(context.TODO(), "failed to get collection ttl, use default ttl", mlog.Err(err))
-	}
-	if ttl < 0 {
-		return 0
-	}
-	return uint64(ttl)
-}

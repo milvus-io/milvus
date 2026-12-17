@@ -21,10 +21,6 @@ import (
 )
 
 const (
-	SumScorer string = "sum"
-	MaxScorer string = "max"
-	AvgScorer string = "avg"
-
 	IgnoreGrowingKey     = "ignore_growing"
 	ReduceStopForBestKey = "reduce_stop_for_best"
 	IteratorField        = "iterator"
@@ -32,24 +28,18 @@ const (
 	GroupByFieldKey      = "group_by_field"
 	GroupSizeKey         = "group_size"
 	StrictGroupSize      = "strict_group_size"
-	JSONPath             = "json_path"
-	JSONType             = "json_type"
-	StrictCastKey        = "strict_cast"
 	RankGroupScorer      = "rank_group_scorer"
 	AnnsFieldKey         = "anns_field"
 	AnalyzerKey          = "analyzer_name"
 	TopKKey              = "topk"
-	NQKey                = "nq"
 	MetricTypeKey        = common.MetricTypeKey
 	ParamsKey            = common.ParamsKey
-	ExprParamsKey        = "expr_params"
 	RoundDecimalKey      = "round_decimal"
 	OffsetKey            = "offset"
 	LimitKey             = "limit"
 	// key for timestamptz translation
 	TimefieldsKey = "time_fields"
 
-	SearchIterV2Key        = "search_iter_v2"
 	SearchIterBatchSizeKey = "search_iter_batch_size"
 	SearchIterLastBoundKey = "search_iter_last_bound"
 	SearchIterIdKey        = "search_iter_id"

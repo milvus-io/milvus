@@ -27,7 +27,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/agg"
-	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	typeutil2 "github.com/milvus-io/milvus/internal/util/typeutil"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/internal/views/queryclient/nodes"
@@ -202,52 +201,6 @@ func AssignPartitionKeys(ctx context.Context, metaCache Cache, dbName string, co
 
 func GetCurUserFromContext(ctx context.Context) (string, error) {
 	return contextutil.GetCurUserFromContext(ctx)
-}
-
-type dqlReadRequest interface {
-	GetDbName() string
-	GetCollectionName() string
-	GetConsistencyLevel() commonpb.ConsistencyLevel
-	GetUseDefaultConsistency() bool
-}
-
-// The WAL selects the Strong snapshot, but TTL cutoffs still use the physical
-// time of BeginTs. Use the cluster clock for Strong reads with either TTL mode.
-func canSkipTimestampForTTL(ctx context.Context, cache Cache, req dqlReadRequest) bool {
-	level := req.GetConsistencyLevel()
-	useDefault := req.GetUseDefaultConsistency()
-	if !useDefault && level != commonpb.ConsistencyLevel_Strong {
-		return true
-	}
-	if cache == nil {
-		return true
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	// Fall back to TSO if metadata lookup fails transiently at enqueue time.
-	db, collection := req.GetDbName(), req.GetCollectionName()
-	info, err := cache.GetCollectionInfo(ctx, db, collection, 0)
-	if err != nil || info == nil {
-		mlog.Warn(ctx, "dql task get collection info failed, can't skip alloc timestamp",
-			mlog.String("collectionName", collection), mlog.Err(err))
-		return false
-	}
-	if useDefault {
-		level = info.ConsistencyLevel
-	}
-	if level != commonpb.ConsistencyLevel_Strong {
-		return true
-	}
-	if info.CollectionTTL != 0 {
-		return false
-	}
-	if info.Schema == nil {
-		return true
-	}
-	props := info.Schema.GetProperties()
-	field, _ := funcutil.TryGetAttrByKeyFromRepeatedKV(common.CollectionTTLFieldKey, props)
-	return field == "" && metacache.GetCollectionTTL(props) == 0
 }
 
 func ParseGuaranteeTsFromConsistency(ts, tMax typeutil.Timestamp, consistency commonpb.ConsistencyLevel) typeutil.Timestamp {

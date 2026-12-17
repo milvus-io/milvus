@@ -66,21 +66,21 @@ func booksRows(ids ...int64) *internalpb.RetrieveResults {
 
 // Only replace the scanner boundary. The compiler, retry loop, DAG, reducer
 // and wire conversion execute exactly as they do for a real collection.
-func booksClient(t *testing.T, meta *CollectionMetadata, scan func(*LegacyQueryRequest) (*LegacyQueryResult, error)) *viewQueryClient {
+func booksClient(t *testing.T, meta *CollectionMetadata, scan func(*queryScanRequest) (*queryScanResult, error)) *viewQueryClient {
 	t.Helper()
 	paramtable.Init()
 	host := &testReadHost{}
 	lookup := mockey.Mock((*testReadHost).ResolveCollection).Return(meta, nil).Build()
 	t.Cleanup(func() { lookup.UnPatch() })
 	if scan != nil {
-		query := mockey.Mock((*legacyClient).Query).To(func(_ context.Context, req *LegacyQueryRequest) (*LegacyQueryResult, error) { return scan(req) }).Build()
+		query := mockey.Mock((*shardScanner).scanQuery).To(func(_ context.Context, req *queryScanRequest) (*queryScanResult, error) { return scan(req) }).Build()
 		t.Cleanup(func() { query.UnPatch() })
 	}
 	return testViewClient(t, ViewQueryClientConfig{MetadataProvider: host, TSOProvider: host})
 }
 
-func scanResult(rows ...*internalpb.RetrieveResults) *LegacyQueryResult {
-	return &LegacyQueryResult{Results: rows, Plans: []ShardPlan{}}
+func scanResult(rows ...*internalpb.RetrieveResults) *queryScanResult {
+	return &queryScanResult{Results: rows, Plans: []frame.ShardPlan{}}
 }
 
 func TestStandaloneQueryOnView(t *testing.T) {
@@ -102,7 +102,7 @@ func TestStandaloneQueryOnView(t *testing.T) {
 	rows.CostAggregation = &internalpb.CostAggregation{TotalRelatedDataSize: 81}
 	rpc := mockey.Mock((*fakeViewQueryServiceClient).QueryOnView).Return(&viewpb.QueryOnViewResponse{LegacyResults: rows}, nil).Build()
 	defer rpc.UnPatch()
-	client := NewViewQueryClient(ViewQueryClientConfig{MetadataProvider: host}, planner, service, &legacyResolver{vchannels: meta.VChannels})
+	client := NewViewQueryClient(ViewQueryClientConfig{MetadataProvider: host}, planner, service, &scanResolver{vchannels: meta.VChannels})
 	defer client.Close()
 
 	req := booksQuery("tenant")
@@ -148,12 +148,12 @@ func TestStandaloneQueryStreamOrderAndEmpty(t *testing.T) {
 	enableQueryStream(t, true)
 	var call int
 	stream := &fakeQueryStream{recv: []fakeQueryStreamRecv{{chunk: booksRows(1, 2)}, {chunk: booksRows(3)}}}
-	client := booksClient(t, testCollection(t, 1), func(r *LegacyQueryRequest) (*LegacyQueryResult, error) {
+	client := booksClient(t, testCollection(t, 1), func(r *queryScanRequest) (*queryScanResult, error) {
 		call++
 		assert.True(t, r.AllowStreaming)
 		switch call {
 		case 1:
-			return &LegacyQueryResult{Stream: stream}, nil
+			return &queryScanResult{Stream: stream}, nil
 		case 2:
 			assert.Len(t, r.Req.GetOrderByFields(), 1)
 			return scanResult(booksRows(1, 3), booksRows(2, 4)), nil
@@ -178,7 +178,7 @@ func TestStandaloneQueryStreamOrderAndEmpty(t *testing.T) {
 }
 
 func TestStandaloneQueryGroupBy(t *testing.T) {
-	client := booksClient(t, testCollection(t, 1), func(r *LegacyQueryRequest) (*LegacyQueryResult, error) {
+	client := booksClient(t, testCollection(t, 1), func(r *queryScanRequest) (*queryScanResult, error) {
 		assert.Equal(t, []int64{100}, r.Req.GroupByFieldIds)
 		assert.Len(t, r.Req.Aggregates, 2)
 		rows := &internalpb.RetrieveResults{FieldsData: []*schemapb.FieldData{
@@ -202,7 +202,7 @@ func TestStandaloneQueryGroupBy(t *testing.T) {
 func TestStandaloneQueryPercentileMetering(t *testing.T) {
 	enableQueryStream(t, true)
 	var calls int
-	client := booksClient(t, testCollection(t, 1), func(r *LegacyQueryRequest) (*LegacyQueryResult, error) {
+	client := booksClient(t, testCollection(t, 1), func(r *queryScanRequest) (*queryScanResult, error) {
 		assert.False(t, r.AllowStreaming)
 		assert.True(t, r.Req.CollectQueryReadUsage)
 		calls++
@@ -218,7 +218,7 @@ func TestStandaloneQueryPercentileMetering(t *testing.T) {
 		rows := &internalpb.RetrieveResults{FieldsData: []*schemapb.FieldData{
 			shardTestField(100, 1), shardTestPercentileField(payload),
 		}, CostAggregation: &internalpb.CostAggregation{QueryReadUsage: usage, TotalRelatedDataSize: 1}, ScannedTotalBytes: int64(bytes)}
-		return &LegacyQueryResult{Results: []*internalpb.RetrieveResults{rows}, Plans: []ShardPlan{{}}}, nil
+		return &queryScanResult{Results: []*internalpb.RetrieveResults{rows}, Plans: []frame.ShardPlan{{}}}, nil
 	})
 	req := booksQuery("percentile_cont(tenant, 0.5)")
 	req.GroupBy = []string{"id"}
@@ -256,7 +256,7 @@ func TestStandaloneQueryPostProcess(t *testing.T) {
 	scan := bookChain()
 	scan.Name, scan.Stage = "scan", schemapb.FunctionChainStage_FunctionChainStageQueryScan
 	scan.OutputColumns = nil
-	client := booksClient(t, testCollection(t, 1), func(r *LegacyQueryRequest) (*LegacyQueryResult, error) {
+	client := booksClient(t, testCollection(t, 1), func(r *queryScanRequest) (*queryScanResult, error) {
 		var plan planpb.PlanNode
 		assert.NoError(t, proto.Unmarshal(r.Req.SerializedExprPlan, &plan))
 		if assert.Len(t, plan.QuerynodeFunctionChains, 1) {
@@ -286,7 +286,7 @@ func TestStandaloneQueryPostProcess(t *testing.T) {
 
 func TestStandaloneQueryIterator(t *testing.T) {
 	var retired bool
-	client := booksClient(t, testCollection(t, 3), func(r *LegacyQueryRequest) (*LegacyQueryResult, error) {
+	client := booksClient(t, testCollection(t, 3), func(r *queryScanRequest) (*queryScanResult, error) {
 		assert.EqualValues(t, 123456789, r.BarrierMVCC)
 		assert.Equal(t, r.BarrierMVCC, r.Req.MvccTimestamp)
 		assert.Equal(t, r.BarrierMVCC, r.Req.GuaranteeTimestamp)
@@ -338,7 +338,7 @@ func TestStandaloneQueryRecompilesAfterRefresh(t *testing.T) {
 	defer lookup.UnPatch()
 	refresh := mockey.Mock((*testReadHost).InvalidateCollection).Return().Build()
 	defer refresh.UnPatch()
-	scan := mockey.Mock((*legacyClient).Query).To(func(_ context.Context, r *LegacyQueryRequest) (*LegacyQueryResult, error) {
+	scan := mockey.Mock((*shardScanner).scanQuery).To(func(_ context.Context, r *queryScanRequest) (*queryScanResult, error) {
 		var plan planpb.PlanNode
 		assert.NoError(t, proto.Unmarshal(r.Req.SerializedExprPlan, &plan))
 		column := plan.GetQuery().GetPredicates().GetUnaryRangeExpr().GetColumnInfo()
@@ -379,7 +379,7 @@ func TestStandaloneQueryCalcDistance(t *testing.T) {
 	meta.Schema = calcSchema(schema)
 	var references, scans int
 	var nullReference, empty bool
-	client := booksClient(t, meta, func(r *LegacyQueryRequest) (*LegacyQueryResult, error) {
+	client := booksClient(t, meta, func(r *queryScanRequest) (*queryScanResult, error) {
 		var plan planpb.PlanNode
 		assert.NoError(t, proto.Unmarshal(r.Req.SerializedExprPlan, &plan))
 		assert.EqualValues(t, 987654321, r.BarrierMVCC)
@@ -449,7 +449,7 @@ func TestStandaloneQueryCalcDistance(t *testing.T) {
 func TestStandaloneQueryDeleteRequiresComplete(t *testing.T) {
 	enableQueryStream(t, true)
 	complete := false
-	client := booksClient(t, testCollection(t, 1), func(r *LegacyQueryRequest) (*LegacyQueryResult, error) {
+	client := booksClient(t, testCollection(t, 1), func(r *queryScanRequest) (*queryScanResult, error) {
 		assert.False(t, r.AllowStreaming)
 		assert.EqualValues(t, 400, r.BarrierMVCC)
 		assert.EqualValues(t, typeutil.Unlimited, r.Req.Limit)
@@ -499,7 +499,7 @@ func TestStandaloneQueryUpsertRecovery(t *testing.T) {
 	}).Build()
 	defer watch.UnPatch()
 	var versions []int32
-	query := mockey.Mock((*legacyClient).Query).To(func(_ context.Context, r *LegacyQueryRequest) (*LegacyQueryResult, error) {
+	query := mockey.Mock((*shardScanner).scanQuery).To(func(_ context.Context, r *queryScanRequest) (*queryScanResult, error) {
 		assert.False(t, r.AllowStreaming)
 		assert.Equal(t, commonpb.ConsistencyLevel_Strong, r.Req.ConsistencyLevel)
 		assert.Equal(t, []int64{101}, r.Req.QueryReadFieldIds)
@@ -512,7 +512,7 @@ func TestStandaloneQueryUpsertRecovery(t *testing.T) {
 		rows := booksRows(1)
 		rows.CostAggregation = &internalpb.CostAggregation{QueryReadUsage: &internalpb.QueryReadUsage{DataBytes: 16}}
 		empty := &internalpb.RetrieveResults{CostAggregation: &internalpb.CostAggregation{QueryReadUsage: &internalpb.QueryReadUsage{}}}
-		return &LegacyQueryResult{Results: []*internalpb.RetrieveResults{rows, empty}, Plans: []ShardPlan{
+		return &queryScanResult{Results: []*internalpb.RetrieveResults{rows, empty}, Plans: []frame.ShardPlan{
 			{ShardID: qviews.ShardID{VChannel: "a"}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 111, TransformingTimetick: 100}},
 			{ShardID: qviews.ShardID{VChannel: "empty"}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 99, TransformingTimetick: 122}},
 		}}, nil
@@ -552,7 +552,7 @@ func TestStandaloneQueryUpsertRecovery(t *testing.T) {
 func TestStandaloneQueryAutoLoadAndRetained(t *testing.T) {
 	enableQueryStream(t, true)
 	var scans int
-	client := booksClient(t, testCollection(t, 1), func(r *LegacyQueryRequest) (*LegacyQueryResult, error) {
+	client := booksClient(t, testCollection(t, 1), func(r *queryScanRequest) (*queryScanResult, error) {
 		scans++
 		switch scans {
 		case 1:

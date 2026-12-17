@@ -26,9 +26,9 @@ import (
 	"github.com/milvus-io/milvus/internal/views/queryclient"
 )
 
-type namespaceRequeryMockNode struct{ client queryclient.Client }
+type namespaceRequeryMockNode struct{ client queryclient.ViewQueryClient }
 
-func (n *namespaceRequeryMockNode) ViewQueryClient() queryclient.Client { return n.client }
+func (n *namespaceRequeryMockNode) ViewQueryClient() queryclient.ViewQueryClient { return n.client }
 
 func (n *namespaceRequeryMockNode) GetMetaCache() metacache.Cache        { return newTestCache() }
 func (n *namespaceRequeryMockNode) MixCoord() types.MixCoordClient       { return nil }

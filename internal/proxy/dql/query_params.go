@@ -197,15 +197,6 @@ func parseQueryIteratorCursor(queryParamsPair []*commonpb.KeyValuePair, isIterat
 	return cursor, nil
 }
 
-func getPrimaryKeyDataType(schema *schemapb.CollectionSchema) schemapb.DataType {
-	for _, field := range schema.GetFields() {
-		if field.GetIsPrimaryKey() {
-			return field.GetDataType()
-		}
-	}
-	return schemapb.DataType_None
-}
-
 func (t *QueryTask) projectionRequest() (*queryclient.QueryRequest, error) {
 	params := t.queryParams
 	order, err := orderby.ParseFieldSpecs(params.orderByFields)

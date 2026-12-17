@@ -20,7 +20,7 @@ import (
 // that shard's partial results, so each bucket represents one successful plan.
 // A successful plan without collected results still contributes an empty result
 // and its snapshot, independently of which optimizations were applied.
-func (c *legacyQueryCollector) Reduce(ctx context.Context, req *LegacyQueryRequest, plans []ShardPlan) ([]*internalpb.RetrieveResults, error) {
+func (c *shardQueryCollector) Reduce(ctx context.Context, req *queryScanRequest, plans []frame.ShardPlan) ([]*internalpb.RetrieveResults, error) {
 	results := make([]*internalpb.RetrieveResults, 0, len(plans))
 	for _, plan := range plans {
 		inputs := c.results[plan.ShardID.String()]
@@ -51,7 +51,7 @@ func (c *legacyQueryCollector) Reduce(ctx context.Context, req *LegacyQueryReque
 			for _, input := range inputs {
 				costs = append(costs, input.GetCostAggregation())
 			}
-			result.CostAggregation = mergeLegacyCosts(costs)
+			result.CostAggregation = mergeShardCosts(costs)
 		}
 		if readUsage != nil {
 			if result.CostAggregation == nil {
@@ -66,7 +66,7 @@ func (c *legacyQueryCollector) Reduce(ctx context.Context, req *LegacyQueryReque
 	return results, nil
 }
 
-func (c *legacySearchCollector) Reduce(ctx context.Context, req *internalpb.SearchRequest, plans []ShardPlan) ([]*internalpb.SearchResults, error) {
+func (c *shardSearchCollector) Reduce(ctx context.Context, req *internalpb.SearchRequest, plans []frame.ShardPlan) ([]*internalpb.SearchResults, error) {
 	results := make([]*internalpb.SearchResults, 0, len(plans))
 	for _, plan := range plans {
 		inputs := c.results[plan.ShardID.String()]
@@ -77,7 +77,7 @@ func (c *legacySearchCollector) Reduce(ctx context.Context, req *internalpb.Sear
 			}
 			inputs = []*internalpb.SearchResults{empty}
 		}
-		result, err := reduceLegacyShardSearch(ctx, req, inputs)
+		result, err := reduceShardSearch(ctx, req, inputs)
 		if err != nil {
 			return nil, err
 		}
@@ -94,7 +94,7 @@ func (c *legacySearchCollector) Reduce(ctx context.Context, req *internalpb.Sear
 	return results, nil
 }
 
-func reduceLegacyShardSearch(ctx context.Context, req *internalpb.SearchRequest, inputs []*internalpb.SearchResults) (*internalpb.SearchResults, error) {
+func reduceShardSearch(ctx context.Context, req *internalpb.SearchRequest, inputs []*internalpb.SearchResults) (*internalpb.SearchResults, error) {
 	if len(inputs) == 1 {
 		return inputs[0], nil
 	}
@@ -110,7 +110,7 @@ func reduceLegacyShardSearch(ctx context.Context, req *internalpb.SearchRequest,
 		topkReduce = topkReduce || input.GetIsTopkReduce()
 		recallEvaluation = recallEvaluation || input.GetIsRecallEvaluation()
 	}
-	cost := mergeLegacyCosts(costs)
+	cost := mergeShardCosts(costs)
 	info := reduce.NewReduceSearchResultInfo(req.GetNq(), req.GetTopk()).WithMetricType(req.GetMetricType()).WithGroupSize(req.GetGroupSize()).WithGroupByFieldIdsFromProto(req.GetGroupByFieldId(), req.GetGroupByFieldIds())
 	var result *internalpb.SearchResults
 	var err error
@@ -151,7 +151,7 @@ func reduceLegacyShardSearch(ctx context.Context, req *internalpb.SearchRequest,
 	return result, nil
 }
 
-func mergeLegacyCosts(costs []*internalpb.CostAggregation) *internalpb.CostAggregation {
+func mergeShardCosts(costs []*internalpb.CostAggregation) *internalpb.CostAggregation {
 	result := &internalpb.CostAggregation{}
 	var related int64
 	selected := false

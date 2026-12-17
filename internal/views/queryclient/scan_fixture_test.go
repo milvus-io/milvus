@@ -34,9 +34,9 @@ type queryScanFixture struct {
 	*internalpb.RetrieveRequest
 	schema              *schemaInfo
 	request             *milvuspb.QueryRequest
-	viewQueryClient     *fakeLegacyViewQueryClient
+	scanner             frame.QueryScanner
 	resultBuf           *typeutil.ConcurrentSet[*internalpb.RetrieveResults]
-	queryViewPlans      []ShardPlan
+	queryViewPlans      []frame.ShardPlan
 	scanMeta            frame.QueryMeta
 	aggregationFieldMap *agg.AggregationFieldMap
 	loadInfo            LoadInfoClient
@@ -77,7 +77,7 @@ func (t *queryScanFixture) Execute(ctx context.Context) error {
 	}
 	scan := nodes.BatchQueryScanNode{
 		ID: "query_scan", Plan: plan,
-		Scanner:  LegacyScanner{LegacyClient: t.viewQueryClient.Legacy()},
+		Scanner:  t.scanner,
 		Classify: scanClassifier(t.loadInfo, binding),
 	}
 	// Pin the selection and chunk size for the entire retry loop. Retained
@@ -125,10 +125,10 @@ func (t *searchFixture) executeByQueryView(ctx context.Context) error {
 	}
 	scan := nodes.BatchSearchScanNode{
 		ID: "search_scan", Plan: t.searchScanPlan(),
-		Scanner:  LegacyScanner{LegacyClient: t.viewQueryClient.Legacy()},
+		Scanner:  t.scanner,
 		Classify: scanClassifier(t.loadInfo, t.binding),
 	}
-	// The legacy transport can select a batch even when streaming is allowed.
+	// A scanner can select a batch even when streaming is allowed.
 	// Keep that batch raw until PostExecute, just like an explicit batch read.
 	var batch *frame.SearchBatch
 	if !t.GetCollectSearchReadUsage() && paramtable.Get().ProxyCfg.EnableReduceStream.GetAsBool() {
@@ -177,7 +177,7 @@ func (t *searchFixture) setScanMeta(meta frame.ExecutionMeta) {
 	t.isRecallEvaluation = meta.IsRecallEvaluation
 	t.storageCost = meta.ScanCost
 	// A successful empty selection must not trigger planning during requery.
-	t.queryViewPlans = append([]ShardPlan{}, meta.Plans...)
+	t.queryViewPlans = append([]frame.ShardPlan{}, meta.Plans...)
 }
 
 func (t *searchFixture) PostExecute(ctx context.Context) error {

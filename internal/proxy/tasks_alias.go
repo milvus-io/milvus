@@ -27,17 +27,9 @@ import (
 // the root package allowed to reference the dql/dml packages.
 
 type (
-	searchTask                  = dql.SearchTask
-	queryTask                   = dql.QueryTask
-	getStatisticsTask           = dql.GetStatisticsTask
-	getCollectionStatisticsTask = dql.GetCollectionStatisticsTask
-	getPartitionStatisticsTask  = dql.GetPartitionStatisticsTask
-
-	insertTask              = dml.InsertTask
-	upsertTask              = dml.UpsertTask
-	deleteTask              = dml.DeleteTask
-	deleteRunner            = dml.DeleteRunner
-	batchUpdateManifestTask = dml.BatchUpdateManifestTask
+	searchTask = dql.SearchTask
+	queryTask  = dql.QueryTask
+	upsertTask = dml.UpsertTask
 
 	createDatabaseTask           = ddl.CreateDatabaseTask
 	dropDatabaseTask             = ddl.DropDatabaseTask
@@ -104,34 +96,24 @@ type (
 // them in compile-time constant contexts.
 const (
 	AnnsFieldKey           = dql.AnnsFieldKey
-	AnalyzerKey            = dql.AnalyzerKey
-	ExprParamsKey          = dql.ExprParamsKey
 	GroupByFieldKey        = dql.GroupByFieldKey
 	GroupByFieldsKey       = dql.GroupByFieldsKey
 	GroupSizeKey           = dql.GroupSizeKey
-	IgnoreGrowingKey       = dql.IgnoreGrowingKey
 	IteratorField          = dql.IteratorField
 	LimitKey               = dql.LimitKey
 	MetricTypeKey          = dql.MetricTypeKey
-	NQKey                  = dql.NQKey
 	NormScoreKey           = dql.NormScoreKey
 	OffsetKey              = dql.OffsetKey
 	OrderByFieldsKey       = dql.OrderByFieldsKey
 	ParamsKey              = dql.ParamsKey
-	PipelineTraceKey       = dql.PipelineTraceKey
-	QueryIterLastOffsetKey = dql.QueryIterLastOffsetKey
-	QueryIterLastPKKey     = dql.QueryIterLastPKKey
 	RRFParamsKey           = dql.RRFParamsKey
 	RankTypeKey            = dql.RankTypeKey
-	ReduceStopForBestKey   = dql.ReduceStopForBestKey
 	RoundDecimalKey        = dql.RoundDecimalKey
 	SearchIterBatchSizeKey = dql.SearchIterBatchSizeKey
 	SearchIterCursorKey    = dql.SearchIterCursorKey
 	SearchIterIdKey        = dql.SearchIterIdKey
 	SearchIterLastBoundKey = dql.SearchIterLastBoundKey
-	StrictCastKey          = dql.StrictCastKey
 	StrictGroupSize        = dql.StrictGroupSize
-	TimefieldsKey          = dql.TimefieldsKey
 	TopKKey                = dql.TopKKey
 	WeightsParamsKey       = dql.WeightsParamsKey
 	CollectionID           = dql.CollectionID
@@ -149,16 +131,12 @@ var (
 	NewGetPartitionStatisticsTask  = dql.NewGetPartitionStatisticsTask
 	ConvertHybridSearchToSearch    = dql.ConvertHybridSearchToSearch
 
-	MatchCountRule                           = dql.MatchCountRule
-	WrapPlanCreationError                    = dql.WrapPlanCreationError
-	GetPartitionIDs                          = dql.GetPartitionIDs
-	MarshalPlanWithMembershipFilterSizeLimit = dql.MarshalPlanWithMembershipFilterSizeLimit
-	NormalizeFP32ToFP16BF16VectorFieldData   = dql.NormalizeFP32ToFP16BF16VectorFieldData
-	FormatTimestamptzFields                  = dql.FormatTimestamptzFields
-	NewInsertTask                            = dml.NewInsertTask
-	NewDeleteRunner                          = dml.NewDeleteRunner
-	NewUpsertTask                            = dml.NewUpsertTask
-	NewBatchUpdateManifestTask               = dml.NewBatchUpdateManifestTask
+	MatchCountRule             = dql.MatchCountRule
+	GetPartitionIDs            = dql.GetPartitionIDs
+	NewInsertTask              = dml.NewInsertTask
+	NewDeleteRunner            = dml.NewDeleteRunner
+	NewUpsertTask              = dml.NewUpsertTask
+	NewBatchUpdateManifestTask = dml.NewBatchUpdateManifestTask
 
 	DescribeCollectionErrorStatus   = ddl.DescribeCollectionErrorStatus
 	ProjectDescribeCollectionSchema = ddl.ProjectDescribeCollectionSchema

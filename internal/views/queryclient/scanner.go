@@ -24,75 +24,82 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-// ShardPlan remains available to callers of the legacy client.
-type ShardPlan = frame.ShardPlan
+var _ frame.Scanner = (*shardScanner)(nil)
 
-// LegacyScanner adapts a collection client without changing replica selection,
-// hedging, filter-only execution, or the shard's pre-output retry budget.
-type LegacyScanner struct {
-	LegacyClient
-}
-
-var _ frame.Scanner = LegacyScanner{}
-
-func (s LegacyScanner) search(ctx context.Context, plan frame.CompiledSearchPlan, stream bool, retryErrors []error) (*LegacySearchResult, error) {
-	r, err := s.Search(ctx, &LegacySearchRequest{
+func newSearchScanRequest(plan frame.CompiledSearchPlan, stream bool, retryErrors []error) *searchScanRequest {
+	return &searchScanRequest{
 		Req: plan.Request, MVCC: plan.Binding.MVCC, BarrierMVCC: plan.Binding.BarrierMVCC,
 		AllowStreaming: stream, ReduceStreamChunkBytes: plan.ReduceStreamChunkBytes, RetryErrors: retryErrors,
-	})
+	}
+}
+
+func (c *shardScanner) search(ctx context.Context, plan frame.CompiledSearchPlan, stream bool, retryErrors []error) (*searchScanResult, error) {
+	r, err := c.scanSearch(ctx, newSearchScanRequest(plan, stream, retryErrors))
 	if err == nil && r == nil {
 		return nil, merr.WrapErrServiceInternalMsg("QueryView Search returned a nil result")
 	}
 	return r, err
 }
 
-func (s LegacyScanner) SearchBatch(ctx context.Context, plan frame.CompiledSearchPlan) ([]*internalpb.SearchResults, []ShardPlan, error) {
-	r, err := s.search(ctx, plan, false, nil)
+func (c *shardScanner) SearchBatch(ctx context.Context, plan frame.CompiledSearchPlan) ([]*internalpb.SearchResults, []frame.ShardPlan, error) {
+	r, err := c.search(ctx, plan, false, nil)
 	if err != nil {
 		return nil, nil, err
 	}
 	return r.Results, r.GetPlans(), nil
 }
 
-func (s LegacyScanner) SearchStream(ctx context.Context, plan frame.CompiledSearchPlan, retryErrors []error) (*frame.SearchStreamBundle, error) {
-	r, err := s.search(ctx, plan, true, retryErrors)
+func (c *shardScanner) SearchStream(ctx context.Context, plan frame.CompiledSearchPlan, retryErrors []error) (*frame.SearchStreamBundle, error) {
+	r, err := c.search(ctx, plan, true, retryErrors)
 	if err != nil {
 		return nil, err
 	}
-	if r.Stream == nil && r.SubStreams == nil {
-		batch := &frame.SearchBatch{Results: r.Results, ExecutionMeta: frame.ExecutionMeta{Plans: r.GetPlans()}}
-		return &frame.SearchStreamBundle{Batch: batch}, nil
-	}
-	return &frame.SearchStreamBundle{Stream: r.Stream, SubStreams: r.SubStreams, GetPlans: r.GetPlans}, nil
+	return r.streamBundle(), nil
 }
 
-func (s LegacyScanner) query(ctx context.Context, plan frame.CompiledQueryPlan, stream bool, retryErrors []error) (*LegacyQueryResult, error) {
-	r, err := s.Query(ctx, &LegacyQueryRequest{
+func (r *searchScanResult) streamBundle() *frame.SearchStreamBundle {
+	if r.Stream == nil && r.SubStreams == nil {
+		batch := &frame.SearchBatch{Results: r.Results, ExecutionMeta: frame.ExecutionMeta{Plans: r.GetPlans()}}
+		return &frame.SearchStreamBundle{Batch: batch}
+	}
+	return &frame.SearchStreamBundle{Stream: r.Stream, SubStreams: r.SubStreams, GetPlans: r.GetPlans}
+}
+
+func newQueryScanRequest(plan frame.CompiledQueryPlan, stream bool, retryErrors []error) *queryScanRequest {
+	return &queryScanRequest{
 		Req: plan.Request, Schema: plan.Binding.ReadSchema, Plans: plan.Binding.RetainedPlans,
 		MVCC: plan.Binding.MVCC, BarrierMVCC: plan.Binding.BarrierMVCC,
 		AllowStreaming: stream, ReduceStreamChunkBytes: plan.ReduceStreamChunkBytes, RetryErrors: retryErrors,
-	})
+	}
+}
+
+func (c *shardScanner) query(ctx context.Context, plan frame.CompiledQueryPlan, stream bool, retryErrors []error) (*queryScanResult, error) {
+	r, err := c.scanQuery(ctx, newQueryScanRequest(plan, stream, retryErrors))
 	if err == nil && r == nil {
 		return nil, merr.WrapErrServiceInternalMsg("QueryView Query returned a nil result")
 	}
 	return r, err
 }
 
-func (s LegacyScanner) QueryBatch(ctx context.Context, plan frame.CompiledQueryPlan) ([]*internalpb.RetrieveResults, []ShardPlan, error) {
-	r, err := s.query(ctx, plan, false, nil)
+func (c *shardScanner) QueryBatch(ctx context.Context, plan frame.CompiledQueryPlan) ([]*internalpb.RetrieveResults, []frame.ShardPlan, error) {
+	r, err := c.query(ctx, plan, false, nil)
 	if err != nil {
 		return nil, nil, err
 	}
 	return r.Results, r.GetPlans(), nil
 }
 
-func (s LegacyScanner) QueryStream(ctx context.Context, plan frame.CompiledQueryPlan, retryErrors []error) (*frame.QueryStreamHandle, error) {
-	r, err := s.query(ctx, plan, true, retryErrors)
+func (c *shardScanner) QueryStream(ctx context.Context, plan frame.CompiledQueryPlan, retryErrors []error) (*frame.QueryStreamHandle, error) {
+	r, err := c.query(ctx, plan, true, retryErrors)
 	if err != nil {
 		return nil, err
 	}
+	return r.streamHandle(plan), nil
+}
+
+func (r *queryScanResult) streamHandle(plan frame.CompiledQueryPlan) *frame.QueryStreamHandle {
 	if r.Stream == nil {
-		return &frame.QueryStreamHandle{Batch: frame.NewQueryBatch(r.Results, plan.Binding, r.GetPlans(), plan.Purpose)}, nil
+		return &frame.QueryStreamHandle{Batch: frame.NewQueryBatch(r.Results, plan.Binding, r.GetPlans(), plan.Purpose)}
 	}
-	return &frame.QueryStreamHandle{Stream: r.Stream, GetPlans: r.GetPlans}, nil
+	return &frame.QueryStreamHandle{Stream: r.Stream, GetPlans: r.GetPlans}
 }

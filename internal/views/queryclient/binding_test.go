@@ -236,7 +236,7 @@ func TestReadBindingRetained(t *testing.T) {
 		GuaranteeTimestamp: 97, BarrierMVCC: 97, SessionTs: 97, IsIterator: true,
 		CollectionTTLTimestamps: 88, EntityTTLPhysicalTime: 12345,
 	}
-	for _, plans := range [][]ShardPlan{{}, {{Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 33, TransformingTimetick: 42}}}} {
+	for _, plans := range [][]frame.ShardPlan{{}, {{Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 33, TransformingTimetick: 42}}}} {
 		req := &ReadRequest{Time: TimeSpec{Retained: &frame.ExecutionMeta{Binding: parent, Plans: plans}}}
 		got, err := c.resolveReadBinding(t.Context(), readSpec{ReadRequest: req}, nil)
 		require.NoError(t, err)
@@ -256,7 +256,7 @@ func TestReadBindingRetained(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, got.RetainedPlans)
 	require.False(t, got.IsIterator)
-	req.Time.Retained.Plans = []ShardPlan{}
+	req.Time.Retained.Plans = []frame.ShardPlan{}
 	req.Time.BarrierMVCC = 3
 	_, err = c.resolveReadBinding(t.Context(), readSpec{ReadRequest: req}, nil)
 	require.ErrorIs(t, err, merr.ErrServiceInternal)

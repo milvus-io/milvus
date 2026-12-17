@@ -122,15 +122,15 @@ func TestHybridGroupByWithoutRequeryAcrossShards(t *testing.T) {
 			for _, sub := range task.SubReqs {
 				require.Equal(t, internalpb.SearchType_DEFAULT, sub.GetSearchType())
 			}
-			legacy := &fakeLegacyQueryClient{searchResult: &LegacySearchResult{}}
-			task.viewQueryClient = &fakeLegacyViewQueryClient{legacy: legacy}
+			scanner := &fakeShardScanner{searchResult: &searchScanResult{}}
+			task.scanner = scanner
 			streamKey := paramtable.Get().ProxyCfg.EnableReduceStream.Key
 			oldStream := paramtable.Get().ProxyCfg.EnableReduceStream.GetValue()
 			t.Cleanup(func() { require.NoError(t, paramtable.Get().Save(streamKey, oldStream)) })
 			for _, enabled := range []bool{true, false} {
 				require.NoError(t, paramtable.Get().Save(streamKey, strconv.FormatBool(enabled)))
 				require.NoError(t, task.executeByQueryView(ctx))
-				require.Equal(t, enabled, legacy.lastSearchRequest.AllowStreaming)
+				require.Equal(t, enabled, scanner.lastSearchRequest.AllowStreaming)
 			}
 
 			// QueryNode returns requested output columns, including the PK even

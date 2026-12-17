@@ -350,7 +350,7 @@ func validateOrderByFieldsWithGroupBy(
 
 // TranslateOrderByFields converts ORDER BY field specifications to planpb.OrderByField messages.
 // Delegates parsing to orderby.BindFieldSpecs to ensure consistent behavior
-// (direction validation, nullsFirst defaults) between C++ segcore and Go proxy pipeline.
+// (direction validation and nullsFirst defaults) across segcore and client reduction.
 func TranslateOrderByFields(orderByFieldSpecs []OrderByField, groupByFieldIDs []int64, schema *schemapb.CollectionSchema) ([]*planpb.OrderByField, error) {
 	parsed, err := orderby.BindFieldSpecs(orderByFieldSpecs, schema)
 	if err != nil {

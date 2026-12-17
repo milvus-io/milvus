@@ -31,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/proxy/internal/querytest"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/util/reduce/orderby"
@@ -39,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -418,14 +420,13 @@ func TestQueryTask_all(t *testing.T) {
 		task.request.QueryParams = make([]*commonpb.KeyValuePair, 0)
 
 		require.NoError(t, task.PreExecute(ctx))
+		querytest.UseBatch(t)
 		var scanErr error
-		scan := mockey.Mock(mockey.GetMethod(task.viewQueryClient.Legacy(), "Query")).To(func(_ context.Context, r *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
-			if scanErr != nil {
-				return nil, scanErr
-			}
-			return &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{{}}}, nil
-		}).Build()
-		defer scan.UnPatch()
+		shards := &querytest.Shards{Query: func(context.Context, *viewpb.QueryOnViewRequest) (*internalpb.RetrieveResults, error) {
+			return &internalpb.RetrieveResults{}, scanErr
+		}}
+		h := dqlReadHost{cache: task.GetMetaCache(), timestamp: task.GetBase().GetTimestamp()}
+		task.viewQueryClient = shards.Client(t, h.config())
 		scanErr = context.Canceled
 		cancelErr := task.Execute(ctx)
 		require.True(t, errors.Is(cancelErr, context.Canceled))
@@ -493,9 +494,8 @@ func TestQueryTask_all(t *testing.T) {
 		qtErr := compileQuery(context.TODO(), t, qt)
 		assert.Nil(t, qtErr)
 		assert.True(t, qt.queryParams.isIterator)
-		scan := mockey.Mock(mockey.GetMethod(qt.viewQueryClient.Legacy(), "Query")).Return(&queryclient.LegacyQueryResult{}, nil).Build()
+		querytest.UseBatch(t)
 		qtErr = qt.Execute(ctx)
-		scan.UnPatch()
 		assert.Nil(t, qtErr)
 		// The next page must reuse the original scalar barrier.
 		assert.Equal(t, enqueTs, qt.result.GetSessionTs())

@@ -51,7 +51,7 @@ func TestRetainedSearchReadUsesWinningBinding(t *testing.T) {
 	// now names another collection and even when no shards won.
 	client := testViewClient(t, ViewQueryClientConfig{})
 	compiler := &searchCompiler{client: client, request: booksSearch(t)}
-	scan := mockey.Mock((*legacyClient).Query).To(func(_ context.Context, request *LegacyQueryRequest) (*LegacyQueryResult, error) {
+	scan := mockey.Mock((*shardScanner).scanQuery).To(func(_ context.Context, request *queryScanRequest) (*queryScanResult, error) {
 		calls++
 		r := request.Req
 		assert.Equal(t, metrics.ReQueryLabel, r.QueryLabel)
@@ -76,7 +76,7 @@ func TestRetainedSearchReadUsesWinningBinding(t *testing.T) {
 	_, _, err := compiler.fetchFields(t.Context(), frame.ExecutionMeta{Binding: b}, ids, fields)
 	require.ErrorIs(t, err, merr.ErrServiceInternal)
 	require.Zero(t, calls)
-	for _, plans := range [][]ShardPlan{{}, {{ShardID: qviews.ShardID{VChannel: "p_1v0"}, Mvcc: &viewpb.QueryPlanMVCC{TransformingTimetick: 17, GrowingTimetick: 19}}}} {
+	for _, plans := range [][]frame.ShardPlan{{}, {{ShardID: qviews.ShardID{VChannel: "p_1v0"}, Mvcc: &viewpb.QueryPlanMVCC{TransformingTimetick: 17, GrowingTimetick: 19}}}} {
 		result, cost, err := compiler.fetchFields(t.Context(), frame.NewExecutionMeta(b, plans), ids, fields)
 		require.NoError(t, err)
 		require.Equal(t, frame.FieldsFromRetainedRead, result.Source)

@@ -18,13 +18,8 @@ package dql
 
 import (
 	"github.com/milvus-io/milvus/internal/views/queryclient"
-	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 )
 
 func WrapPlanCreationError(err error, context string) error {
 	return queryclient.WrapPlanCreationError(err, context)
-}
-
-func MarshalPlanWithMembershipFilterSizeLimit(plan *planpb.PlanNode, accumulatedSize int64) ([]byte, int64, error) {
-	return queryclient.MarshalPlanWithMembershipFilterSizeLimit(plan, accumulatedSize)
 }

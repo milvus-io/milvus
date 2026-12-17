@@ -1,5 +1,11 @@
 # Query Client Legacy Domain Design
 
+> **Historical reference.** The `Legacy()` and `LegacyClient` bridge has been
+> removed. The private `shardScanner` now handles shard fan-out, streaming
+> reduction and adaptive hedging behind the standalone `ViewQueryClient`.
+> See the [client contract](query_client.md) and [execution DAG](query_dag.md)
+> for the current design.
+
 ## 1. Overview
 
 This document describes the Proxy integration boundary for QueryView query

@@ -91,7 +91,7 @@ func (c *viewQueryClient) Query(ctx context.Context, req *QueryRequest) (*frame.
 func (q *queryCompiler) build(b *boundRead, plan frame.CompiledQueryPlan, accept func(*frame.QueryResponse)) (dag.Attempt, error) {
 	req, r := q.req, plan.Request
 	scan := nodes.BatchQueryScanNode{
-		ID: "query_scan", Plan: plan, Scanner: LegacyScanner{LegacyClient: q.client.Legacy()}, Classify: b.classify,
+		ID: "query_scan", Plan: plan, Scanner: q.client.scanner, Classify: b.classify,
 	}
 	var selected dag.Node[*frame.QueryBatch] = scan
 	if !r.CollectQueryReadUsage && b.RetainedPlans == nil && !agg.HasPercentile(r.Aggregates) &&
@@ -176,7 +176,7 @@ func (q *queryCompiler) percentileRescan(meta *frame.QueryMeta) agg.PercentileRe
 		if meta.Plans == nil {
 			return nil, merr.WrapErrServiceInternalMsg("missing retained percentile plans")
 		}
-		result, err := q.client.Legacy().Query(ctx, &LegacyQueryRequest{
+		result, err := q.client.scanner.scanQuery(ctx, &queryScanRequest{
 			Req: req, Schema: meta.Binding.ReadSchema, Plans: meta.Plans, PercentileCandidates: true,
 		})
 		if err != nil {
