@@ -383,8 +383,8 @@ ScopedLoadSequence::ScopedLoadSequence(
     if (context &&
         context->runtime_load_priority == kUrgentRuntimeLoadPriority) {
         key.priority = LoadSchedulingPriority::Urgent;
-    } else if (key.priority != LoadSchedulingPriority::Urgent &&
-               (configured || (context && context->runtime_load_priority))) {
+    } else if ((context && context->runtime_load_priority) ||
+               (configured && key.priority != LoadSchedulingPriority::Urgent)) {
         key.priority =
             ResolveLoadPriority(
                 context,
