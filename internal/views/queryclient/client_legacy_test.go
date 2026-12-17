@@ -1175,3 +1175,30 @@ func TestPercentileShardMergeAboveWorkerOutputLimit(t *testing.T) {
 	words := merged[0].GetFieldsData()[0].GetScalars().GetArrayData().GetData()[0].GetLongData().GetData()
 	require.Equal(t, slices.Concat(summary, summary), words)
 }
+
+func TestLegacySearchHitSource(t *testing.T) {
+	setupTestReplicaRouting(t)
+	shard := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
+	node := qviews.NewQueryNode(11)
+	worker := &legacyServiceClient{searchOnView: func(_ context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+		result := &internalpb.SearchResults{Status: merr.Success(), ResultData: &schemapb.SearchResultData{Ids: shardTestIDs(5), Scores: []float32{1}, Topks: []int64{1}}}
+		if req.ExecutionOptions.GetReturnHitLocations() {
+			result.HitLocations = &internalpb.SearchHitLocations{SegmentIds: []int64{42}, SegmentOffsets: []int64{8}}
+		}
+		return &viewpb.SearchOnViewResponse{LegacyResults: result}, nil
+	}}
+	client := NewLegacyViewQueryClient(ViewQueryClientConfig{MaxRetries: 1}, &legacyPlanClient{plans: map[string]*viewpb.QueryPlan{shard.VChannel: legacySearchPlan(shard, node)}}, worker, &legacyResolver{vchannels: []string{shard.VChannel}})
+	defer client.Close()
+	for _, enable := range []bool{true, false, true} {
+		result, err := client.Legacy().Search(t.Context(), &LegacySearchRequest{ReturnHitLocations: enable, Req: &internalpb.SearchRequest{CollectionID: 100, ConsistencyLevel: commonpb.ConsistencyLevel_Bounded, Nq: 1, Topk: 1, MetricType: "IP"}})
+		require.NoError(t, err)
+		require.Len(t, result.Results, 1)
+		if enable {
+			require.NotNil(t, result.Hits)
+			require.Equal(t, []uint32{0}, result.Results[0].GetHitLocations().GetSourceIndices())
+		} else {
+			require.Nil(t, result.Hits)
+			require.Nil(t, result.Results[0].HitLocations)
+		}
+	}
+}
