@@ -22,7 +22,6 @@ import (
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/balancer/picker"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
-	"github.com/milvus-io/milvus/internal/views/queryclient/reducer"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
@@ -166,6 +165,12 @@ func newShardViewQueryClient(
 	}
 }
 
+// A failed shard attempt must discard just its own partial results.
+type shardCollector[T any] interface {
+	Add(qviews.ShardID, T) error
+	ResetShard(qviews.ShardID)
+}
+
 // ShardSearchRequest contains the parameters for a shard-level search execution.
 type ShardSearchRequest struct {
 	TotalChannelNum int32
@@ -173,7 +178,7 @@ type ShardSearchRequest struct {
 	Req             *internalpb.SearchRequest
 	MVCC            *viewpb.QueryPlanMVCC
 	BarrierMVCC     uint64
-	Reducer         reducer.SearchResultReducer
+	Reducer         shardCollector[*viewpb.SearchOnViewResponse]
 	retryErrors     []error
 	setupCtx        context.Context          // Cancels initial shard setup if another vchannel fails.
 	registerCancel  func(context.CancelFunc) // Registers worker cancellation during initial setup only.
@@ -186,7 +191,7 @@ type ShardQueryRequest struct {
 	Schema         *schemapb.CollectionSchema
 	MVCC           *viewpb.QueryPlanMVCC
 	BarrierMVCC    uint64
-	Reducer        reducer.RetrieveResultReducer
+	Reducer        shardCollector[*viewpb.QueryOnViewResponse]
 	retryErrors    []error
 	setupCtx       context.Context          // Cancels initial shard setup if another vchannel fails.
 	registerCancel func(context.CancelFunc) // Registers worker cancellation during initial setup only.

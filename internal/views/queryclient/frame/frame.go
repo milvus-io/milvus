@@ -69,6 +69,7 @@ type ReadBinding struct {
 	CollectionID            int64
 	ReadSchema              *schemapb.CollectionSchema
 	PartitionIDs            []int64
+	BeginTs                 uint64 // Request stamp before consistency and schema timestamp normalization.
 	ConsistencyLevel        commonpb.ConsistencyLevel
 	GuaranteeTimestamp      uint64
 	BarrierMVCC             uint64

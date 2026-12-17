@@ -337,26 +337,26 @@ func TestGenericAndLegacyShareReplicaRouter(t *testing.T) {
 	}).Build()
 	defer patch.UnPatch()
 	source := &replicaTestSource{}
-	client := NewViewQueryClient(ViewQueryClientConfig{}, source, nil, nil, nil, nil, nil, nil, nil, nil).(*viewQueryClientImpl)
+	client := NewViewQueryClient(ViewQueryClientConfig{}, source, nil, nil)
 	defer client.Close()
-	staged, err := client.shardClient.replicas.route("p_1v0")
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	available, err := client.HasAvailableReplicas(ctx, []string{"p_1v0"})
 	require.NoError(t, err)
-	legacy, err := client.legacyClient.shardClient.replicas.route("p_1v0")
+	require.False(t, available)
+	legacy, err := client.Legacy().(*legacyClient).shardClient.replicas.route("p_1v0")
 	require.NoError(t, err)
-	require.Same(t, staged, legacy)
 	require.Len(t, subscriptions, 1)
 	standalone := NewLegacyViewQueryClient(ViewQueryClientConfig{}, source, nil, nil).(*legacyOnlyClient)
 	defer standalone.Close()
 	independent, err := standalone.legacy.shardClient.replicas.route("p_1v0")
 	require.NoError(t, err)
-	require.NotSame(t, staged, independent)
+	require.NotSame(t, legacy, independent)
 	require.Len(t, subscriptions, 2)
 	require.Eventually(t, func() bool { return subscriptions[1].Snapshot().Valid }, time.Second, time.Millisecond)
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
 	exited := make(chan error, 2)
-	for _, route := range []*replicaRoute{staged, legacy} {
-		go func() { _, _, err := route.nextReplica(ctx, nil, nil, testCollectionLoaded); exited <- err }()
+	for range 2 {
+		go func() { _, _, err := legacy.nextReplica(ctx, nil, nil, testCollectionLoaded); exited <- err }()
 	}
 	client.Close()
 	for range 2 {
@@ -368,6 +368,12 @@ func TestGenericAndLegacyShareReplicaRouter(t *testing.T) {
 			t.Fatal("shared client close did not release both waiters")
 		}
 	}
+	client.Close()
+	_, err = client.HasAvailableReplicas(ctx, []string{"p_1v0"})
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	_, err = client.Legacy().HasAvailableReplicas(ctx, []string{"p_1v0"})
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	require.Len(t, subscriptions, 2)
 	require.False(t, subscriptions[0].Snapshot().Valid)
 	require.True(t, subscriptions[1].Snapshot().Valid, "standalone Legacy retains its own subscription")
 	standalone.Close()

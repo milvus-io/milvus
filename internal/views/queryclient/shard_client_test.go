@@ -625,10 +625,6 @@ func (fakeSearchResultReducer) Add(qviews.ShardID, *viewpb.SearchOnViewResponse)
 
 func (fakeSearchResultReducer) ResetShard(qviews.ShardID) {}
 
-func (fakeSearchResultReducer) Finish() (*internalpb.SearchResults, error) {
-	return &internalpb.SearchResults{}, nil
-}
-
 type recordingSearchResultReducer struct {
 	results []*internalpb.SearchResults
 }
@@ -639,10 +635,6 @@ func (r *recordingSearchResultReducer) Add(_ qviews.ShardID, response *viewpb.Se
 }
 
 func (*recordingSearchResultReducer) ResetShard(qviews.ShardID) {}
-
-func (*recordingSearchResultReducer) Finish() (*internalpb.SearchResults, error) {
-	return &internalpb.SearchResults{}, nil
-}
 
 type fakeSearchStreamRecv struct {
 	chunk *internalpb.SearchResults

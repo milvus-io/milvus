@@ -463,10 +463,6 @@ func (c *legacySearchCollector) ResetShard(shardID qviews.ShardID) {
 	delete(c.results, shardID.String())
 }
 
-func (c *legacySearchCollector) Finish() (*internalpb.SearchResults, error) {
-	return nil, merr.WrapErrServiceInternalMsg("legacy search collector does not reduce results")
-}
-
 type legacyQueryCollector struct {
 	mu      sync.Mutex
 	results map[string][]*internalpb.RetrieveResults
@@ -497,10 +493,6 @@ func (c *legacyQueryCollector) ResetShard(shardID qviews.ShardID) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.results, shardID.String())
-}
-
-func (c *legacyQueryCollector) Finish() (*internalpb.RetrieveResults, error) {
-	return nil, merr.WrapErrServiceInternalMsg("legacy query collector does not reduce results")
 }
 
 // Requery failure aborts the whole parent operation. Retrying Phase 1 here would

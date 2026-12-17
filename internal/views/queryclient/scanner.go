@@ -24,6 +24,9 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
+// ShardPlan remains available to callers of the legacy client.
+type ShardPlan = frame.ShardPlan
+
 // LegacyScanner adapts a collection client without changing replica selection,
 // hedging, filter-only execution, or the shard's pre-output retry budget.
 type LegacyScanner struct {
