@@ -222,21 +222,29 @@ func (t *LevelZeroCompactionTask) openOutput(ctx context.Context, segment *datap
 	return out, nil
 }
 
-// Each target can fill one log while its previous log is being uploaded.
+// Each nonempty target owns one deltalog across all input batches.
 type l0Target struct {
 	input   *datapb.CompactionSegmentBinlogs
 	result  *datapb.CompactionSegment
 	out     *l0Output
-	written int64
 	buffer  storage.OutputBuffer
 	commits storage.OutputCommits[struct{}]
 }
 
-func (out *l0Output) finish() error {
+func (out *l0Output) add(rows int64, from, to uint64) {
+	out.log.EntriesNum += rows
+	out.log.TimestampFrom = min(out.log.TimestampFrom, from)
+	out.log.TimestampTo = max(out.log.TimestampTo, to)
+}
+
+func (target *l0Target) finish() error {
+	out := target.out
+	target.out = nil
 	out.publish = true
 	if err := out.writer.Close(); err != nil {
 		return err
 	}
+	target.result.NumOfRows = out.log.EntriesNum
 	out.log.MemorySize = int64(out.writer.GetWrittenUncompressed())
 	// Packed deltalogs have one column group. Close records its file size.
 	if packed, ok := out.writer.(interface {
@@ -244,18 +252,6 @@ func (out *l0Output) finish() error {
 	}); ok {
 		out.log.LogSize = int64(packed.GetColumnGroupWrittenCompressed(0))
 	}
-	return nil
-}
-
-func (target *l0Target) sealOutput() error {
-	out := target.out
-	if err := target.commits.Seal(func() (struct{}, error) {
-		return struct{}{}, out.finish()
-	}); err != nil {
-		return err
-	}
-	target.result.NumOfRows += out.log.EntriesNum
-	target.out = nil
 	return nil
 }
 
@@ -370,8 +366,10 @@ func (t *LevelZeroCompactionTask) splitAndWrite(
 		}
 		if plan.Stage {
 			err = target.buffer.Flush(&spill, nil)
-		} else if target.out != nil {
-			err = target.sealOutput()
+		} else {
+			err = target.commits.Seal(func() (struct{}, error) {
+				return struct{}{}, target.finish()
+			})
 		}
 		if err != nil {
 			return nil, err
@@ -391,9 +389,21 @@ func (t *LevelZeroCompactionTask) splitAndWrite(
 			}
 			if err := replay.Submit(func(ctx context.Context) error {
 				defer target.discardWriter()
-				return replay.ForEach(&target.buffer, func(input storage.OutputBatch) error {
-					return t.writeDeleteBatch(ctx, target, pkField.GetDataType(), input, plan.Share)
+				if err := t.ensureOutput(ctx, target, pkField.GetDataType(), plan.Share); err != nil {
+					return err
+				}
+				err := replay.ForEach(&target.buffer, func(input storage.OutputBatch) error {
+					from, to, err := input.WriteDeletes(target.out.writer)
+					if err != nil {
+						return err
+					}
+					target.out.add(input.Rows, from, to)
+					return nil
 				})
+				if err != nil {
+					return err
+				}
+				return target.finish()
 			}); err != nil {
 				return err
 			}
@@ -435,31 +445,6 @@ func (target *l0Target) discardWriter() {
 	}
 }
 
-func (t *LevelZeroCompactionTask) writeDeleteBatch(ctx context.Context, target *l0Target, pkType schemapb.DataType,
-	input storage.OutputBatch, bufferSize int64,
-) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := t.ensureOutput(ctx, target, pkType, bufferSize); err != nil {
-		return err
-	}
-	out := target.out
-	from, to, err := input.WriteDeletes(out.writer)
-	if err != nil {
-		return err
-	}
-	out.log.TimestampFrom = min(out.log.TimestampFrom, from)
-	out.log.TimestampTo = max(out.log.TimestampTo, to)
-	out.log.EntriesNum += input.Rows
-	target.result.NumOfRows += input.Rows
-	if target.input.GetManifest() != "" && input.More {
-		return nil
-	}
-	target.out = nil
-	return out.finish()
-}
-
 func (t *LevelZeroCompactionTask) ensureOutput(ctx context.Context, target *l0Target, pkType schemapb.DataType, share int64) error {
 	if target.out != nil {
 		return nil
@@ -478,40 +463,25 @@ func (t *LevelZeroCompactionTask) ensureOutput(ctx context.Context, target *l0Ta
 func (t *LevelZeroCompactionTask) writeDirectDeletes(ctx context.Context, target *l0Target, pkType schemapb.DataType,
 	batch *storage.DeleteBatch, rows []int, share int64,
 ) error {
+	if err := t.ensureOutput(ctx, target, pkType, share); err != nil {
+		return err
+	}
+	// Consume the selection while the scan still owns the source record.
 	for len(rows) > 0 {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := t.ensureOutput(ctx, target, pkType, share); err != nil {
+		n, _ := storage.DeleteBatchSize(batch.Pks, rows, share)
+		if err := batch.WriteSelected(target.out.writer, rows[:n]); err != nil {
 			return err
 		}
-		log := target.out.log
-		n := 0
-		for _, row := range rows {
-			size := batch.Pks[row].Size() + 8
-			if target.written > 0 && size > share-target.written {
-				break
-			}
-			target.written += size
-			log.TimestampFrom = min(log.TimestampFrom, batch.Tss[row])
-			log.TimestampTo = max(log.TimestampTo, batch.Tss[row])
-			n++
+		from, to := uint64(math.MaxUint64), uint64(0)
+		for _, row := range rows[:n] {
+			from = min(from, batch.Tss[row])
+			to = max(to, batch.Tss[row])
 		}
-		if n > 0 {
-			if err := batch.WriteSelected(target.out.writer, rows[:n]); err != nil {
-				return err
-			}
-			log.EntriesNum += int64(n)
-			rows = rows[n:]
-		}
-		if len(rows) > 0 || target.written >= share {
-			if target.input.GetManifest() == "" {
-				if err := target.sealOutput(); err != nil {
-					return err
-				}
-			}
-			target.written = 0
-		}
+		target.out.add(int64(n), from, to)
+		rows = rows[n:]
 	}
 	return nil
 }

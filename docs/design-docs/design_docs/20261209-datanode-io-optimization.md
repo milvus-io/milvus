@@ -186,11 +186,19 @@ use 8 MiB for the flags alone. Splitting the probe into parallel calls
 does not reduce this total. The next batch reuses the slices, so capacity
 tracks the largest batch seen, independent of the number of batches.
 
-A packed L0 writer produces one deltalog per matched target. It stays
-open across that target's batches, either during the scan or during
-[replay](#writer-sizing-for-high-fan-out). A legacy
-writer materializes the whole object on close and rolls at a batch
-boundary. When a legacy destination can reuse JSON, the staged record
+L0 compaction writes one deltalog per matched target. A full buffer
+ends a batch. Only the last batch closes the writer, both during the
+scan and during [replay](#writer-sizing-for-high-fan-out). For example,
+a target with 8 MiB of deletes and a 512 KiB write share can receive
+16 batches and still produce one log.
+
+The legacy uploader needs one contiguous encoded object. The writer
+fills in the header at close without copying the payload. The object
+stays live through upload and can exceed the write share. When the same
+keys match several targets, these objects can coexist and exceed the
+task reservation.
+
+When a legacy destination can reuse JSON, the staged record
 preserves the selected JSON values alongside the keys and timestamps.
 Replay forwards them in order without another JSON encoding pass. Packed
 writers consume only keys and timestamps.
@@ -253,9 +261,12 @@ one manifest transaction for the batch. L0 import writes one deltalog per
 batch. A source file boundary does not force a sync.
 
 Import V3 merges one group of fragments at a time into a single output.
-Multi-pass merges use the same write buffer size for intermediate Arrow IPC
-records and final output. Each pass closes its readers before committing
-the output.
+Intermediate and final passes use the same write buffer. The local IPC
+writer splits that buffer into messages sized for one reader in the
+widest group of the next round. For example, if 256 fragments merge into
+two runs, a 64 MiB read round gives each run 32 MiB. Splitting after
+decoding would retain the entire message in each reader. One oversized
+row stays intact. Each pass closes its readers before committing the output.
 
 ### Indexes and statistics
 

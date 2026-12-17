@@ -45,7 +45,6 @@ func TestEncryptedOutputReplay(t *testing.T) {
 		var values []string
 		err = spill.ReplayWriters(t.Context(), 1, func(r *OutputReplay) error {
 			return r.ForEach(&b, func(input OutputBatch) error {
-				require.Equal(t, len(values) == 0, input.More)
 				require.EqualValues(t, 64, input.LogicalBytes)
 				values = append(values, strings.Clone(input.Records[0].Column(0).(*array.String).Value(0)))
 				return nil

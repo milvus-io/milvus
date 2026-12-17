@@ -88,9 +88,9 @@ func (r *OutputReplay) Submit(write func(context.Context) error) error {
 // ForEach visits the original buffer-sized pieces in destination order.
 // The visitor borrows each batch until it returns.
 func (r *OutputReplay) ForEach(b *OutputBuffer, visit func(OutputBatch) error) error {
-	for i, piece := range b.spills {
+	for _, piece := range b.spills {
 		err := func() error {
-			input := OutputBatch{More: i+1 < len(b.spills)}
+			var input OutputBatch
 			defer input.Release()
 			if err := r.spill.read(r.ctx, r.reader, piece, &input); err != nil {
 				return err

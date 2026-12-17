@@ -22,6 +22,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"io"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -69,6 +70,56 @@ func newDeltalogOneFieldReader(blobs []*Blob) (*DeserializeReaderImpl[*DeleteLog
 	}), nil
 }
 
+// Both legacy encodings upload one contiguous blob. Reserve the header
+// before writing Parquet so finalizing a multi-piece log only copies its
+// header. The decimal original size is the only variable-length field.
+type deltalogBuffer struct {
+	bytes.Buffer
+	descriptor   *descriptorEvent
+	payloadStart int
+}
+
+func (b *deltalogBuffer) reserve(de *descriptorEvent) error {
+	b.descriptor = de
+	if err := b.writeHeader(&b.Buffer, math.MaxInt, 0); err != nil {
+		return err
+	}
+	b.payloadStart = b.Len()
+	return nil
+}
+
+func (b *deltalogBuffer) writeHeader(w io.Writer, originalSize, payloadSize int) error {
+	if err := binary.Write(w, common.Endian, MagicNumber); err != nil {
+		return err
+	}
+	b.descriptor.AddExtra(originalSizeKey, strconv.Itoa(originalSize))
+	if err := b.descriptor.Write(w); err != nil {
+		return err
+	}
+	eh := newEventHeader(DeleteEventType)
+	ev := newDeleteEventData()
+	ev.StartTimestamp, ev.EndTimestamp = 1, 1
+	length := payloadSize + int(eh.GetMemoryUsageInBytes()) + binary.Size(ev)
+	if length > math.MaxInt32 {
+		return merr.WrapErrStorageMsg("deltalog event length %d exceeds int32", length)
+	}
+	eh.EventLength = int32(length)
+	if err := eh.Write(w); err != nil {
+		return err
+	}
+	return ev.WriteEventData(w)
+}
+
+func (b *deltalogBuffer) finalize(rows int64, size uint64) (*Blob, error) {
+	var header bytes.Buffer
+	if err := b.writeHeader(&header, int(size), b.Len()-b.payloadStart); err != nil {
+		return nil, err
+	}
+	data := b.Bytes()[b.payloadStart-header.Len():]
+	copy(data, header.Bytes())
+	return &Blob{Value: data, RowNum: rows, MemorySize: int64(size)}, nil
+}
+
 // DeltalogStreamWriter writes deltalog in the old JSON format
 type DeltalogStreamWriter struct {
 	collectionID UniqueID
@@ -76,7 +127,7 @@ type DeltalogStreamWriter struct {
 	segmentID    UniqueID
 	fieldSchema  *schemapb.FieldSchema
 
-	buf                 bytes.Buffer
+	buf                 deltalogBuffer
 	fw                  *file.Writer
 	column              *file.ByteArrayColumnChunkWriter
 	values              []parquet.ByteArray
@@ -98,6 +149,11 @@ func (dsw *DeltalogStreamWriter) GetRecordWriter() (RecordWriter, error) {
 	}}, nil)
 	pqSchema, err := pqarrow.ToParquet(schema, props, pqarrow.DefaultWriterProps())
 	if err != nil {
+		return nil, err
+	}
+	de := NewBaseDescriptorEvent(dsw.collectionID, dsw.partitionID, dsw.segmentID)
+	de.PayloadDataType = dsw.fieldSchema.DataType
+	if err := dsw.buf.reserve(de); err != nil {
 		return nil, err
 	}
 	fw := file.NewParquetWriter(&dsw.buf, pqSchema.Root(), file.WithWriterProps(props))
@@ -162,47 +218,7 @@ func (dsw *DeltalogStreamWriter) Finalize() (*Blob, error) {
 		return nil, err
 	}
 
-	var b bytes.Buffer
-	if err := dsw.writeDeltalogHeaders(&b); err != nil {
-		return nil, err
-	}
-	if _, err := b.Write(dsw.buf.Bytes()); err != nil {
-		return nil, err
-	}
-	return &Blob{
-		Value:      b.Bytes(),
-		RowNum:     dsw.numRows,
-		MemorySize: int64(dsw.writtenUncompressed),
-	}, nil
-}
-
-func (dsw *DeltalogStreamWriter) writeDeltalogHeaders(w io.Writer) error {
-	// Write magic number
-	if err := binary.Write(w, common.Endian, MagicNumber); err != nil {
-		return err
-	}
-	// Write descriptor
-	de := NewBaseDescriptorEvent(dsw.collectionID, dsw.partitionID, dsw.segmentID)
-	de.PayloadDataType = dsw.fieldSchema.DataType
-	de.AddExtra(originalSizeKey, strconv.Itoa(int(dsw.writtenUncompressed)))
-	if err := de.Write(w); err != nil {
-		return err
-	}
-	// Write event header
-	eh := newEventHeader(DeleteEventType)
-	// Write event data
-	ev := newDeleteEventData()
-	ev.StartTimestamp = 1
-	ev.EndTimestamp = 1
-	eh.EventLength = int32(dsw.buf.Len()) + eh.GetMemoryUsageInBytes() + int32(binary.Size(ev))
-	// eh.NextPosition = eh.EventLength + w.Offset()
-	if err := eh.Write(w); err != nil {
-		return err
-	}
-	if err := ev.WriteEventData(w); err != nil {
-		return err
-	}
-	return nil
+	return dsw.buf.finalize(dsw.numRows, dsw.writtenUncompressed)
 }
 
 func newDeltalogStreamWriter(collectionID, partitionID, segmentID UniqueID) *DeltalogStreamWriter {
@@ -359,7 +375,7 @@ type MultiFieldDeltalogStreamWriter struct {
 	segmentID    UniqueID
 	pkType       schemapb.DataType
 
-	buf bytes.Buffer
+	buf deltalogBuffer
 	rw  *multiFieldRecordWriter
 }
 
@@ -395,6 +411,12 @@ func (dsw *MultiFieldDeltalogStreamWriter) GetRecordWriter() (RecordWriter, erro
 		},
 	}
 
+	de := NewBaseDescriptorEvent(dsw.collectionID, dsw.partitionID, dsw.segmentID)
+	de.PayloadDataType = schemapb.DataType_Int64
+	de.AddExtra(version, MultiField)
+	if err := dsw.buf.reserve(de); err != nil {
+		return nil, err
+	}
 	rw, err := newMultiFieldRecordWriter(fieldIDs, fields, &dsw.buf)
 	if err != nil {
 		return nil, err
@@ -407,50 +429,10 @@ func (dsw *MultiFieldDeltalogStreamWriter) Finalize() (*Blob, error) {
 	if dsw.rw == nil {
 		return nil, io.ErrUnexpectedEOF
 	}
-	dsw.rw.Close()
-
-	var b bytes.Buffer
-	if err := dsw.writeDeltalogHeaders(&b); err != nil {
+	if err := dsw.rw.Close(); err != nil {
 		return nil, err
 	}
-	if _, err := b.Write(dsw.buf.Bytes()); err != nil {
-		return nil, err
-	}
-	return &Blob{
-		Value:      b.Bytes(),
-		RowNum:     int64(dsw.rw.numRows),
-		MemorySize: int64(dsw.rw.writtenUncompressed),
-	}, nil
-}
-
-func (dsw *MultiFieldDeltalogStreamWriter) writeDeltalogHeaders(w io.Writer) error {
-	// Write magic number
-	if err := binary.Write(w, common.Endian, MagicNumber); err != nil {
-		return err
-	}
-	// Write descriptor
-	de := NewBaseDescriptorEvent(dsw.collectionID, dsw.partitionID, dsw.segmentID)
-	de.PayloadDataType = schemapb.DataType_Int64
-	de.AddExtra(originalSizeKey, strconv.Itoa(int(dsw.rw.writtenUncompressed)))
-	de.AddExtra(version, MultiField)
-	if err := de.Write(w); err != nil {
-		return err
-	}
-	// Write event header
-	eh := newEventHeader(DeleteEventType)
-	// Write event data
-	ev := newDeleteEventData()
-	ev.StartTimestamp = 1
-	ev.EndTimestamp = 1
-	eh.EventLength = int32(dsw.buf.Len()) + eh.GetMemoryUsageInBytes() + int32(binary.Size(ev))
-	// eh.NextPosition = eh.EventLength + w.Offset()
-	if err := eh.Write(w); err != nil {
-		return err
-	}
-	if err := ev.WriteEventData(w); err != nil {
-		return err
-	}
-	return nil
+	return dsw.buf.finalize(int64(dsw.rw.numRows), dsw.rw.writtenUncompressed)
 }
 
 func newDeltalogMultiFieldWriter(eventWriter *MultiFieldDeltalogStreamWriter, batchSize int) (*SerializeWriterImpl[*DeleteLog], error) {

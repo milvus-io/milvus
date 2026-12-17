@@ -26,7 +26,6 @@ import (
 type OutputBatch struct {
 	Records            []Record
 	Rows, LogicalBytes int64
-	More               bool // Replay has another batch for this destination.
 }
 
 func (b *OutputBatch) add(record Record, size int64) {

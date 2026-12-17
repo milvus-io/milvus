@@ -128,7 +128,7 @@ func (s *LevelZeroCompactionTaskSuite) SetupTest() {
 	blob, err := dataCodec.Serialize(0, 0, 0, s.dData)
 	s.Require().NoError(err)
 
-	// Rolled logs can finish uploading in parallel.
+	// Different targets can finish uploading in parallel.
 	var uploadedData sync.Map
 	s.mockBinlogIO.EXPECT().Upload(mock.Anything, mock.Anything).RunAndReturn(
 		func(_ context.Context, kvs map[string][]byte) error {
@@ -476,145 +476,61 @@ func (s *LevelZeroCompactionTaskSuite) scanDeletes(_ schemapb.DataType, visit fu
 }
 
 func (s *LevelZeroCompactionTaskSuite) TestSplitAndWrite() {
-	bfs1 := pkoracle.NewBloomFilterSetWithBatchSize(100)
-	bfs1.UpdatePKRange(&storage.Int64FieldData{Data: []int64{1, 3}})
-	bfs2 := pkoracle.NewBloomFilterSetWithBatchSize(100)
-	bfs2.UpdatePKRange(&storage.Int64FieldData{Data: []int64{1, 3}})
-	bfs3 := pkoracle.NewBloomFilterSetWithBatchSize(100)
-	bfs3.UpdatePKRange(&storage.Int64FieldData{Data: []int64{3}})
-
-	predicted := []int64{100, 101, 102}
-	segmentBFs := map[int64]*pkoracle.BloomFilterSet{
-		100: bfs1,
-		101: bfs2,
-		102: bfs3,
-	}
-
+	// A 32-byte share stages each 24-byte hit separately. The first two
+	// targets receive two pieces each, the third receives only one.
 	targets := []*datapb.CompactionSegmentBinlogs{{SegmentID: 100}, {SegmentID: 101}, {SegmentID: 102}}
-	segments, err := s.task.splitAndWrite(s.T().Context(), s.scanDeletes, segmentBFs, taskcost.NewBudget(192), targets)
+	hits := map[int64][]int64{100: {1, 3}, 101: {1, 3}, 102: {3}}
+	filters := make(map[int64]*pkoracle.BloomFilterSet)
+	for id, keys := range hits {
+		bf := pkoracle.NewBloomFilterSetWithBatchSize(100)
+		s.Require().NoError(bf.UpdatePKRange(&storage.Int64FieldData{Data: keys}))
+		filters[id] = bf
+	}
+
+	ctx := s.T().Context()
+	segments, err := s.task.splitAndWrite(ctx, s.scanDeletes, filters, taskcost.NewBudget(192), targets)
 	s.Require().NoError(err)
-
-	// Verify basic structure
-	s.NotEmpty(segments)
-	s.ElementsMatch(predicted, lo.Map(segments, func(seg *datapb.CompactionSegment, _ int) int64 {
-		return seg.GetSegmentID()
-	}))
-
-	// Verify each segment has deltalogs and check content
-	for _, segment := range segments {
-		s.NotNil(segment.GetDeltalogs())
-		s.NotEmpty(segment.GetDeltalogs(), "segment %d should have deltalogs", segment.GetSegmentID())
-
-		// Each segment should have exactly 1 deltalog field
+	s.Require().Len(segments, len(targets))
+	s.mockBinlogIO.AssertNumberOfCalls(s.T(), "Upload", len(targets))
+	for i, segment := range segments {
+		id := targets[i].GetSegmentID()
+		s.Require().Equal(id, segment.GetSegmentID())
+		keys := hits[id]
 		s.Require().Len(segment.GetDeltalogs(), 1)
+		logs := segment.GetDeltalogs()[0].GetBinlogs()
+		s.Require().Len(logs, 1)
+		log := logs[0]
+		s.EqualValues(len(keys), segment.GetNumOfRows())
+		s.EqualValues(1, segment.GetStats().GetDeltaBinlogCount())
+		s.EqualValues(len(keys), segment.GetStats().GetDeleteNumRows())
+		s.EqualValues(len(keys), log.GetEntriesNum())
+		s.Equal(s.dData.Tss[keys[0]-1], log.GetTimestampFrom())
+		s.Equal(s.dData.Tss[keys[len(keys)-1]-1], log.GetTimestampTo())
 
-		// Each deltalog field should have at least 1 binlog
-		deltalogField := segment.GetDeltalogs()[0]
-		s.NotEmpty(deltalogField.GetBinlogs(), "segment %d should have binlog entries", segment.GetSegmentID())
-	}
-
-	// Verify the expected data distribution based on bloom filter hits
-	// Test data: PK 1 (ts 20000), PK 2 (ts 20001), PK 3 (ts 20002)
-	// bfs1 (seg 100): contains 1, 3
-	// bfs2 (seg 101): contains 1, 3
-	// bfs3 (seg 102): contains 3
-	// All targets stage, including segment 102 with only one hit.
-
-	segmentMap := lo.SliceToMap(segments, func(seg *datapb.CompactionSegment) (int64, *datapb.CompactionSegment) {
-		return seg.GetSegmentID(), seg
-	})
-
-	// A 32-byte share rolls after each 24-byte hit, even on replay.
-	output := segmentMap[100]
-	s.Require().NotNil(output)
-	logs := output.GetDeltalogs()[0].GetBinlogs()
-	s.Require().Len(logs, 2)
-	s.EqualValues(2, output.GetNumOfRows())
-	s.EqualValues(2, output.GetStats().GetDeltaBinlogCount())
-	s.EqualValues(2, output.GetStats().GetDeleteNumRows())
-	for i, ts := range []uint64{20000, 20002} {
-		s.EqualValues(1, logs[i].GetEntriesNum())
-		s.Equal(ts, logs[i].GetTimestampFrom())
-		s.Equal(ts, logs[i].GetTimestampTo())
-	}
-
-	// Helper function to read and verify deltalog content
-	assertDeltalog := func(segmentID int64, expectedPKs []int64, expectedTSs []uint64) {
-		seg := segmentMap[segmentID]
-		s.NotNil(seg, "segment %d should exist", segmentID)
-		s.NotEmpty(seg.GetDeltalogs(), "segment %d should have deltalogs", segmentID)
-
-		deltalogField := seg.GetDeltalogs()[0]
-		s.NotEmpty(deltalogField.GetBinlogs(), "segment %d should have binlogs", segmentID)
-
-		// Read each binlog and collect all PKs and timestamps
-		var allPKs []int64
-		var allTSs []uint64
-
-		for _, binlog := range deltalogField.GetBinlogs() {
-			path := binlog.GetLogPath()
-			s.NotEmpty(path, "binlog path should not be empty")
-
-			// Download the deltalog data
-			blobs, err := s.task.Download(context.TODO(), []string{path})
-			s.NoError(err, "should be able to download deltalog for segment %d", segmentID)
-			s.Require().Len(blobs, 1)
-			s.EqualValues(len(blobs[0]), binlog.GetLogSize())
-
-			// Convert [][]byte to []*Blob
-			blobPtrs := make([]*storage.Blob, len(blobs))
-			for i, b := range blobs {
-				blobPtrs[i] = &storage.Blob{
-					Key:   path,
-					Value: b,
-				}
-			}
-
-			// Deserialize the deltalog
-			codec := storage.NewDeleteCodec()
-			_, _, deltaData, err := codec.Deserialize(blobPtrs)
-			s.NoError(err, "should be able to deserialize deltalog for segment %d", segmentID)
-			s.NotNil(deltaData, "deltaData should not be nil")
-
-			// Extract PKs and timestamps using DeltaData methods
-			pks := deltaData.DeletePks()
-			tss := deltaData.DeleteTimestamps()
-
-			for i := 0; i < int(deltaData.DeleteRowCount()); i++ {
-				pk := pks.Get(i).(*storage.Int64PrimaryKey)
-				allPKs = append(allPKs, pk.Value)
-				allTSs = append(allTSs, tss[i])
-			}
+		s.Require().NotEmpty(log.GetLogPath())
+		blobs, err := s.task.Download(ctx, []string{log.GetLogPath()})
+		s.Require().NoError(err)
+		s.Require().Len(blobs, 1)
+		s.EqualValues(len(blobs[0]), log.GetLogSize())
+		_, _, data, err := storage.NewDeleteCodec().Deserialize([]*storage.Blob{{Value: blobs[0]}})
+		s.Require().NoError(err)
+		s.Require().EqualValues(len(keys), data.DeleteRowCount())
+		for j, key := range keys {
+			s.Equal(key, data.DeletePks().Get(j).GetValue())
+			s.Equal(s.dData.Tss[key-1], data.DeleteTimestamps()[j])
 		}
-
-		// Verify the PKs and timestamps
-		s.ElementsMatch(expectedPKs, allPKs, "segment %d should have expected PKs", segmentID)
-		s.ElementsMatch(expectedTSs, allTSs, "segment %d should have expected timestamps", segmentID)
-
-		mlog.Info(context.TODO(), "verified deltalog content",
-			mlog.FieldSegmentID(segmentID),
-			mlog.Int64s("pks", allPKs),
-			mlog.Uint64s("tss", allTSs))
 	}
-
-	// Segment 100 should have PKs 1 and 3 with their timestamps
-	assertDeltalog(100, []int64{1, 3}, []uint64{20000, 20002})
-
-	s.Require().Len(segmentMap[101].GetDeltalogs()[0].GetBinlogs(), 2)
-	s.Require().Len(segmentMap[102].GetDeltalogs()[0].GetBinlogs(), 1)
-	assertDeltalog(101, []int64{1, 3}, []uint64{20000, 20002})
-
-	// Segment 102 should have PK 3 with its timestamp
-	assertDeltalog(102, []int64{3}, []uint64{20002})
 }
 
-func (s *LevelZeroCompactionTaskSuite) TestSplitAndWriteRollFailure() {
+func (s *LevelZeroCompactionTaskSuite) TestSplitAndWriteAllocationFailure() {
 	bf := pkoracle.NewBloomFilterSetWithBatchSize(100)
 	s.Require().NoError(bf.UpdatePKRange(&storage.Int64FieldData{Data: []int64{1, 3}}))
-	// The first upload must finish even if opening the next log fails.
+	// Both pieces for the first target use the same ID. Only opening the
+	// second target can fail, after the first upload has finished.
 	s.task.allocator = allocator.NewLocalAllocator(200, 201)
 	results, err := s.task.splitAndWrite(s.T().Context(), s.scanDeletes,
-		map[int64]*pkoracle.BloomFilterSet{100: bf}, taskcost.NewBudget(64), []*datapb.CompactionSegmentBinlogs{{SegmentID: 100}})
+		map[int64]*pkoracle.BloomFilterSet{100: bf, 101: bf}, taskcost.NewBudget(128),
+		[]*datapb.CompactionSegmentBinlogs{{SegmentID: 100}, {SegmentID: 101}})
 	s.True(allocator.IsIDExhausted(err))
 	s.Empty(results)
 	s.mockBinlogIO.AssertNumberOfCalls(s.T(), "Upload", 1)
@@ -669,6 +585,44 @@ func (s *LevelZeroCompactionTaskSuite) TestSplitAndWriteV3ReturnsDeltaSummaryWit
 	s.EqualValues(20002, log.GetTimestampTo())
 	s.Equal(2, writer.writes)
 	s.Equal(1, writer.closes)
+}
+
+func (s *LevelZeroCompactionTaskSuite) TestDirectDeletesKeepOneLegacyLogAcrossBuffers() {
+	target := &l0Target{
+		input:  &datapb.CompactionSegmentBinlogs{SegmentID: 100},
+		result: &datapb.CompactionSegment{Deltalogs: []*datapb.FieldBinlog{{}}},
+	}
+	s.task.allocator = allocator.NewLocalAllocator(200, 201)
+	batch := &storage.DeleteBatch{Pks: s.dData.Pks, Tss: s.dData.Tss}
+	// A single PK and timestamp fill the share. Only one log ID is available.
+	s.Require().NoError(s.task.writeDirectDeletes(s.T().Context(), target, schemapb.DataType_Int64, batch, []int{2, 0, 1}, 24))
+	s.mockBinlogIO.AssertNumberOfCalls(s.T(), "Upload", 0)
+	s.Require().NoError(target.finish())
+	s.mockBinlogIO.AssertNumberOfCalls(s.T(), "Upload", 1)
+	logs := target.result.Deltalogs[0].Binlogs
+	s.Require().Len(logs, 1)
+	s.EqualValues(3, logs[0].EntriesNum)
+	s.EqualValues(20000, logs[0].TimestampFrom)
+	s.EqualValues(20002, logs[0].TimestampTo)
+	s.EqualValues(3, target.result.NumOfRows)
+}
+
+func (s *LevelZeroCompactionTaskSuite) TestDirectDeletesDiscardLegacyLogOnScanFailure() {
+	bf := pkoracle.NewBloomFilterSetWithBatchSize(100)
+	s.Require().NoError(bf.UpdatePKRange(&storage.Int64FieldData{Data: []int64{1, 3}}))
+	scanErr := errors.New("failed to read next delete batch")
+	scan := func(pkType schemapb.DataType, visit func(*storage.DeleteBatch) error) error {
+		if err := s.scanDeletes(pkType, visit); err != nil {
+			return err
+		}
+		return scanErr
+	}
+	results, err := s.task.splitAndWrite(s.T().Context(), scan,
+		map[int64]*pkoracle.BloomFilterSet{100: bf}, taskcost.NewBudget(64<<20),
+		[]*datapb.CompactionSegmentBinlogs{{SegmentID: 100}})
+	s.ErrorIs(err, scanErr)
+	s.Empty(results)
+	s.mockBinlogIO.AssertNumberOfCalls(s.T(), "Upload", 0)
 }
 
 func (s *LevelZeroCompactionTaskSuite) TestPackedTargetStreamsAtWriterThreshold() {

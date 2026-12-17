@@ -185,6 +185,8 @@ func TestJSONDeltalogSelectedRows(t *testing.T) {
 	out, err := dst.Finalize()
 	require.NoError(t, err)
 	require.Equal(t, int64(1251), out.RowNum)
+	// Closing must publish the encoded payload in place.
+	require.Same(t, &dst.buf.Bytes()[dst.buf.Len()-1], &out.Value[len(out.Value)-1])
 	result, err := CreateDeltalogReader([]*Blob{out})
 	require.NoError(t, err)
 	var logs []*DeleteLog

@@ -9071,7 +9071,7 @@ raise this for files written with small row groups, many columns, or untruncated
 	p.ImportFragmentSizeInMB = ParamItem{
 		Key:          "dataCoord.import.fragmentSizeInMB",
 		Version:      "3.0.0",
-		Doc:          "Target size in MiB for sorted Import V3 fragments and grouping spilled Import V2 records.",
+		Doc:          "Target size in MiB for sorted Import V3 fragments.",
 		DefaultValue: "128",
 		PanicIfEmpty: false,
 		Export:       true,

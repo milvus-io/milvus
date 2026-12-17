@@ -154,7 +154,7 @@ func executeImportPlan(
 		FinalWriter: func(output storage.RecordWriter) storage.RecordWriter {
 			return newImportV3FinalWriter(ctx, output, fragmentSchema, segmentSchema, plan.GetDataTs(), plan.GetBackup())
 		},
-		Intermediate: newImportV3IntermediateFactory(req, 0, fragmentSchema),
+		Intermediate: newImportV3IntermediateFactory(req, 0, fragmentSchema, budget),
 	}
 	// The merge intermediates live on local disk; drop them with the task.
 	defer func() {
@@ -390,11 +390,11 @@ func (w *importV3FinalWriter) Abort() {
 	_ = w.output.Close()
 }
 
-func newImportV3IntermediateFactory(req *datapb.ImportTaskV3Request, segmentIndex int, schema *schemapb.CollectionSchema) IntermediateWriterFactory {
+func newImportV3IntermediateFactory(req *datapb.ImportTaskV3Request, segmentIndex int, schema *schemapb.CollectionSchema, budget taskcost.Budget) IntermediateWriterFactory {
 	mergeDir := importV3MergeLocalDir(req.GetJobId(), req.GetTaskId(), req.GetRunId(), segmentIndex)
-	return func(_ context.Context, round, group int) (storage.RecordWriter, func(int64) (Source, error), error) {
+	return func(_ context.Context, round, group, nextReaders int) (storage.RecordWriter, func(int64) (Source, error), error) {
 		intermediatePath := filepath.Join(mergeDir, fmt.Sprintf("%d_%d.arrow", round, group))
-		writer, err := newLocalFragmentWriter(intermediatePath, schema)
+		writer, err := newLocalFragmentWriter(intermediatePath, schema, budget.ReadBatchBytes(nextReaders))
 		if err != nil {
 			return nil, nil, err
 		}
