@@ -562,27 +562,22 @@ func finishUnrunTask(task *queuedTask, err error) {
 // when the two differ.
 func refusedError(task *queuedTask, sustained, window, headWait time.Duration) error {
 	cfg := &paramtable.Get().QueryNodeCfg
+	capKey := cfg.MaxQueueWait.Key
+	limitDesc := "queue wait limit"
 	if contextutil.IsSingleReplica(task.Context()) {
-		return merr.WrapErrTooManyRequestsMsg(
-			"read tasks have waited at least %s in the queue over the last %s (head task waited %s), more than %g of the %s single-replica queue wait limit, limit by %s and %s",
-			sustained,
-			window,
-			headWait,
-			queueWaitAdmitShare,
-			task.maxWait,
-			cfg.SingleReplicaMaxQueueWaitRatio.Key,
-			cfg.QueueWaitSustainWindow.Key,
-		)
+		capKey = cfg.SingleReplicaMaxQueueWait.Key
+		limitDesc = "single-replica queue wait limit"
 	}
 	return merr.WrapErrTooManyRequestsMsg(
-		"read tasks have waited at least %s in the queue over the last %s (head task waited %s), more than %g of the %s queue wait limit, limit by %s, %s and %s",
+		"read tasks have waited at least %s in the queue over the last %s (head task waited %s), more than %g of the %s %s, limit by %s, %s and %s",
 		sustained,
 		window,
 		headWait,
 		queueWaitAdmitShare,
 		task.maxWait,
+		limitDesc,
 		cfg.MaxQueueWaitRatio.Key,
-		cfg.MaxQueueWait.Key,
+		capKey,
 		cfg.QueueWaitSustainWindow.Key,
 	)
 }
@@ -595,18 +590,15 @@ func droppedError(task *queuedTask, now time.Time) error {
 
 func queueOverloadedError(waited time.Duration, singleReplica bool) error {
 	cfg := &paramtable.Get().QueryNodeCfg
+	capKey := cfg.MaxQueueWait.Key
 	if singleReplica {
-		return merr.WrapErrTooManyRequestsMsg(
-			"read tasks wait %s in the queue, limit by %s",
-			waited,
-			cfg.SingleReplicaMaxQueueWaitRatio.Key,
-		)
+		capKey = cfg.SingleReplicaMaxQueueWait.Key
 	}
 	return merr.WrapErrTooManyRequestsMsg(
 		"read tasks wait %s in the queue, limit by %s and %s",
 		waited,
 		cfg.MaxQueueWaitRatio.Key,
-		cfg.MaxQueueWait.Key,
+		capKey,
 	)
 }
 

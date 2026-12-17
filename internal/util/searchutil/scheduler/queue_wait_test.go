@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -40,9 +41,10 @@ func taskWithTimeout(t *testing.T, now time.Time, timeout time.Duration) Task {
 func TestMaxQueueWait(t *testing.T) {
 	now := time.Now()
 
-	// By default, a task may spend 15% of its remaining time in the queue.
+	// By default, a task may spend 20% of its remaining time in the queue
+	// (10% effective enqueue admission ratio with the 0.5 share).
 	paramtable.Init()
-	assert.Equal(t, 300*time.Millisecond, maxQueueWait(taskWithTimeout(t, now, 2*time.Second), now))
+	assert.Equal(t, 400*time.Millisecond, maxQueueWait(taskWithTimeout(t, now, 2*time.Second), now))
 
 	setQueueWait(t, "0", "1s")
 	assert.Zero(t, maxQueueWait(taskWithTimeout(t, now, 2*time.Second), now))
@@ -647,18 +649,25 @@ func singleReplicaTaskWithTimeout(t *testing.T, now time.Time, timeout time.Dura
 }
 
 func TestSingleReplicaMaxQueueWait(t *testing.T) {
-	setQueueWait(t, "0.15", "1s")
+	paramtable.Init()
 	cfg := &paramtable.Get().QueryNodeCfg
-	t.Cleanup(func() { paramtable.Get().Reset(cfg.SingleReplicaMaxQueueWaitRatio.Key) })
+	t.Cleanup(func() {
+		paramtable.Get().Reset(cfg.MaxQueueWaitRatio.Key)
+		paramtable.Get().Reset(cfg.MaxQueueWait.Key)
+		paramtable.Get().Reset(cfg.SingleReplicaMaxQueueWait.Key)
+	})
 	now := time.Now()
 
-	// Default singleReplicaMaxQueueWaitRatio=0.25, no deadline (default 60s): 15s.
+	// Default maxQueueWaitRatio=0.2 (10% admission) and singleReplicaMaxQueueWait=15s:
+	// No deadline uses the 15s single-replica cap directly.
 	assert.Equal(t, 15*time.Second, maxQueueWait(singleReplicaTaskWithTimeout(t, now, 0), now))
-	// Short deadline: 2s * 0.25 = 500ms (admitted backstop = 4x = 2s, never stricter than multi-replica 1.2s).
-	assert.Equal(t, 500*time.Millisecond, maxQueueWait(singleReplicaTaskWithTimeout(t, now, 2*time.Second), now))
-	// Medium deadline: 30s * 0.25 = 7.5s.
-	assert.Equal(t, 7500*time.Millisecond, maxQueueWait(singleReplicaTaskWithTimeout(t, now, 30*time.Second), now))
-	// Large deadline: capped at 15s.
+	// Short deadline: 2s * 0.2 = 400ms (same as multi-replica; enqueue 200ms, dequeue 1.6s).
+	assert.Equal(t, 400*time.Millisecond, maxQueueWait(singleReplicaTaskWithTimeout(t, now, 2*time.Second), now))
+	assert.Equal(t, 400*time.Millisecond, maxQueueWait(taskWithTimeout(t, now, 2*time.Second), now))
+	// Medium deadline: 30s * 0.2 = 6s (enqueue 3s); multi-replica stays capped at 1s (enqueue 500ms).
+	assert.Equal(t, 6*time.Second, maxQueueWait(singleReplicaTaskWithTimeout(t, now, 30*time.Second), now))
+	assert.Equal(t, time.Second, maxQueueWait(taskWithTimeout(t, now, 30*time.Second), now))
+	// Large deadline: capped at singleReplicaMaxQueueWait (15s).
 	assert.Equal(t, 15*time.Second, maxQueueWait(singleReplicaTaskWithTimeout(t, now, 10*time.Minute), now))
 	// Past deadline still keeps a positive limit (zero would disable shedding).
 	assert.Equal(t, time.Nanosecond, maxQueueWait(singleReplicaTaskWithTimeout(t, now, time.Second), now.Add(2*time.Second)))
@@ -671,15 +680,19 @@ func TestSingleReplicaMaxQueueWait(t *testing.T) {
 	multiCtx := contextutil.WithSingleReplica(mdCtx, false)
 	assert.Equal(t, time.Second, maxQueueWait(newMockTask(mockTaskConfig{ctx: multiCtx}), now))
 
-	// Runtime update of singleReplicaMaxQueueWaitRatio takes effect immediately.
-	paramtable.Get().Save(cfg.SingleReplicaMaxQueueWaitRatio.Key, "0.1")
-	assert.Equal(t, 6*time.Second, maxQueueWait(singleReplicaTaskWithTimeout(t, now, 0), now))
-	assert.Equal(t, 3*time.Second, maxQueueWait(singleReplicaTaskWithTimeout(t, now, 30*time.Second), now))
-	// Setting singleReplicaMaxQueueWaitRatio=0 disables only single-replica shedding.
-	paramtable.Get().Save(cfg.SingleReplicaMaxQueueWaitRatio.Key, "0")
-	assert.Zero(t, maxQueueWait(singleReplicaTaskWithTimeout(t, now, 30*time.Second), now))
-	assert.Equal(t, time.Second, maxQueueWait(taskWithTimeout(t, now, 30*time.Second), now))
-	paramtable.Get().Reset(cfg.SingleReplicaMaxQueueWaitRatio.Key)
+	// Runtime update of singleReplicaMaxQueueWait takes effect immediately without affecting multi-replica.
+	paramtable.Get().Save(cfg.SingleReplicaMaxQueueWait.Key, "30s")
+	assert.Equal(t, 30*time.Second, maxQueueWait(singleReplicaTaskWithTimeout(t, now, 0), now))
+	assert.Equal(t, 20*time.Second, maxQueueWait(singleReplicaTaskWithTimeout(t, now, 100*time.Second), now))
+	assert.Equal(t, time.Second, maxQueueWait(taskWithTimeout(t, now, 0), now))
+
+	// Setting singleReplicaMaxQueueWait=0 lifts the single-replica cap (matching maxQueueWait=0):
+	// no-deadline single-replica tasks are unlimited, while deadline-bearing ones still use maxQueueWaitRatio.
+	paramtable.Get().Save(cfg.SingleReplicaMaxQueueWait.Key, "0")
+	assert.Zero(t, maxQueueWait(singleReplicaTaskWithTimeout(t, now, 0), now))
+	assert.Equal(t, 6*time.Second, maxQueueWait(singleReplicaTaskWithTimeout(t, now, 30*time.Second), now))
+	assert.Equal(t, time.Second, maxQueueWait(taskWithTimeout(t, now, 0), now))
+	paramtable.Get().Reset(cfg.SingleReplicaMaxQueueWait.Key)
 
 	// DeleteQuery and ReQuery exemptions still apply on single-replica.
 	for _, label := range []string{metrics.DeleteQueryLabel, metrics.ReQueryLabel} {
@@ -693,7 +706,7 @@ func TestSingleReplicaMaxQueueWait(t *testing.T) {
 }
 
 func TestSingleReplicaSchedulerAdmissionAndBackstop(t *testing.T) {
-	setQueueWait(t, "0.15", "1s")
+	setQueueWait(t, "0.2", "1s")
 	cfg := &paramtable.Get().QueryNodeCfg
 	now := time.Now()
 	s := newScheduler(newFIFOPolicy()).(*scheduler)
@@ -708,15 +721,15 @@ func TestSingleReplicaSchedulerAdmissionAndBackstop(t *testing.T) {
 	require.ErrorIs(t, multiRefused, merr.ErrServiceTooManyRequests)
 	assert.Contains(t, multiRefused.Error(), cfg.MaxQueueWaitRatio.Key)
 	assert.Contains(t, multiRefused.Error(), cfg.MaxQueueWait.Key)
+	assert.NotContains(t, multiRefused.Error(), cfg.SingleReplicaMaxQueueWait.Key)
 	assert.NotContains(t, multiRefused.Error(), "queue is full")
 
 	// Single-replica request without deadline is admitted (5.4s <= 7.5s).
 	require.NoError(t, addAt(s, singleReplicaTaskWithTimeout(t, now, 0), now))
-	// Single-replica request with 2s deadline (cutoff 250ms) is refused and points to single-replica config.
+	// Single-replica request with 2s deadline (cutoff 200ms) is refused and points to single-replica config.
 	shortRefused := addAt(s, singleReplicaTaskWithTimeout(t, now, 2*time.Second), now)
 	require.ErrorIs(t, shortRefused, merr.ErrServiceTooManyRequests)
-	assert.Contains(t, shortRefused.Error(), cfg.SingleReplicaMaxQueueWaitRatio.Key)
-	assert.NotContains(t, shortRefused.Error(), cfg.MaxQueueWait.Key)
+	assert.Contains(t, shortRefused.Error(), fmt.Sprintf("limit by %s, %s and %s", cfg.MaxQueueWaitRatio.Key, cfg.SingleReplicaMaxQueueWait.Key, cfg.QueueWaitSustainWindow.Key))
 	assert.NotContains(t, shortRefused.Error(), "queue is full")
 
 	// Once head has waited 8s (>7.5s), single-replica without deadline is also refused.
@@ -724,7 +737,8 @@ func TestSingleReplicaSchedulerAdmissionAndBackstop(t *testing.T) {
 	singleRefused := addAt(s, singleReplicaTaskWithTimeout(t, now, 0), now)
 	require.ErrorIs(t, singleRefused, merr.ErrServiceTooManyRequests)
 	assert.Contains(t, singleRefused.Error(), "single-replica queue wait limit")
-	assert.Contains(t, singleRefused.Error(), cfg.SingleReplicaMaxQueueWaitRatio.Key)
+	assert.Contains(t, singleRefused.Error(), cfg.MaxQueueWaitRatio.Key)
+	assert.Contains(t, singleRefused.Error(), cfg.SingleReplicaMaxQueueWait.Key)
 	assert.NotContains(t, singleRefused.Error(), "queue is full")
 
 	// Admitted backstop uses the same 4x admittedWaitFactor (no deadline: 4 * 15s = 60s).
@@ -741,8 +755,7 @@ func TestSingleReplicaSchedulerAdmissionAndBackstop(t *testing.T) {
 	assert.False(t, next.valid())
 	dropErr := dropped.Wait()
 	require.ErrorIs(t, dropErr, merr.ErrServiceTooManyRequests)
-	assert.Contains(t, dropErr.Error(), cfg.SingleReplicaMaxQueueWaitRatio.Key)
-	assert.NotContains(t, dropErr.Error(), cfg.MaxQueueWait.Key)
+	assert.Contains(t, dropErr.Error(), fmt.Sprintf("limit by %s and %s", cfg.MaxQueueWaitRatio.Key, cfg.SingleReplicaMaxQueueWait.Key))
 	assert.NotContains(t, dropErr.Error(), "queue is full")
 
 	// Merged QueueBudget.ExpiryError uses the same 4x limit and single-replica error format.
@@ -750,6 +763,6 @@ func TestSingleReplicaSchedulerAdmissionAndBackstop(t *testing.T) {
 	assert.NoError(t, budget.ExpiryError(dropped.Context(), now.Add(59*time.Second)))
 	expiryErr := budget.ExpiryError(dropped.Context(), now.Add(61*time.Second))
 	require.ErrorIs(t, expiryErr, merr.ErrServiceTooManyRequests)
-	assert.Contains(t, expiryErr.Error(), cfg.SingleReplicaMaxQueueWaitRatio.Key)
+	assert.Contains(t, expiryErr.Error(), fmt.Sprintf("limit by %s and %s", cfg.MaxQueueWaitRatio.Key, cfg.SingleReplicaMaxQueueWait.Key))
 	assert.NotContains(t, expiryErr.Error(), "queue is full")
 }
