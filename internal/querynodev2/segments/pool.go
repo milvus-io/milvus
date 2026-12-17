@@ -30,6 +30,7 @@ import (
 	"context"
 	"math"
 	"runtime"
+	"strconv"
 	"sync"
 
 	"go.uber.org/atomic"
@@ -159,12 +160,27 @@ func initDynamicPool() {
 	})
 }
 
+// loadPoolSize keeps Go admission capacity positive without changing the shared
+// coefficient's C++ interpretation. Invalid values and products use the default.
+func loadPoolSize(cpu int, configured, defaultCoefficient string) int {
+	cpu = max(1, cpu)
+	coefficient, err := strconv.Atoi(configured)
+	if err != nil || coefficient <= 0 || coefficient > math.MaxInt/cpu {
+		coefficient, err = strconv.Atoi(defaultCoefficient)
+		if err != nil || coefficient <= 0 || coefficient > math.MaxInt/cpu {
+			coefficient = 1
+		}
+	}
+	return cpu * coefficient
+}
+
 func initLoadPool() {
 	loadOnce.Do(func() {
 		pt := paramtable.Get()
-		poolSize := hardware.GetCPUNum() * pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.GetAsInt()
+		poolSize := loadPoolSize(hardware.GetCPUNum(), pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.GetValue(), pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.DefaultValue)
 		pool := conc.NewPool[any](
 			poolSize,
+			conc.WithReservation(true),
 			conc.WithPreAlloc(false),
 			conc.WithDisablePurge(false),
 			conc.WithPreHandler(func() {
@@ -245,7 +261,7 @@ func ResizeSQPool(evt *config.Event) {
 func ResizeLoadPool(evt *config.Event) {
 	if evt.HasUpdated {
 		pt := paramtable.Get()
-		newSize := hardware.GetCPUNum() * pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.GetAsInt()
+		newSize := loadPoolSize(hardware.GetCPUNum(), pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.GetValue(), pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.DefaultValue)
 		resizePool(GetLoadPool(), newSize, "LoadPool")
 	}
 }
