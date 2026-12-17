@@ -654,14 +654,16 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
            const Timestamp* timestamps) override;
 
     std::pair<std::vector<OffsetMap::OffsetType>, bool>
-    find_first_n(int64_t limit, const BitsetTypeView& bitset) const override;
+    find_first_n(int64_t limit,
+                 const BitsetTypeView& bitset,
+                 milvus::OpContext* op_ctx) const override;
 
     std::tuple<std::vector<int64_t>, std::vector<std::vector<int32_t>>, bool>
-    find_first_n_element(
-        int64_t limit,
-        const BitsetTypeView& element_bitset,
-        const IStructElementOffsets* struct_element_offsets,
-        const std::optional<QueryIteratorCursor>& cursor) const override;
+    find_first_n_element(int64_t limit,
+                         const BitsetTypeView& element_bitset,
+                         const IStructElementOffsets* struct_element_offsets,
+                         const std::optional<QueryIteratorCursor>& cursor,
+                         milvus::OpContext* op_ctx) const override;
 
     // Calculate: output[i] = Vec[seg_offset[i]]
     // where Vec is determined from field_offset
@@ -1065,9 +1067,10 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     template <typename PK>
     std::optional<int64_t>
     find_sorted_pk_doc_offset(
+        const milvus::OpContext* op_ctx,
         const PK& pk,
         const std::shared_ptr<ChunkedColumnInterface>& pk_column) const {
-        auto all_chunk_pins = PinSortedPkChunks(pk_column, nullptr);
+        auto all_chunk_pins = PinSortedPkChunks(pk_column, op_ctx);
         auto [chunk_id, in_chunk_offset, exact_match] =
             this->pk_lower_bound<PK>(pk, pk_column.get(), all_chunk_pins, 0);
         if (!exact_match) {

@@ -349,12 +349,16 @@ SegmentInternalInterface::RetrieveWithSnapshot(
     std::shared_lock lck(mutex_);
     tracer::AutoSpan span("Retrieve", tracer::GetRootSpan(), true);
     auto results = std::make_unique<proto::segcore::RetrieveResults>();
+    // Filtering and deferred reads share an order but count I/O separately.
+    milvus::OpContext fte_op_ctx(cancel_token);
+    fte_op_ctx.runtime_load_priority = milvus::kUrgentRuntimeLoadPriority;
     query::ExecPlanNodeVisitor visitor(*this,
                                        timestamp,
                                        cancel_token,
                                        consistency_level,
                                        collection_ttl,
-                                       entity_ttl_physical_time_us);
+                                       entity_ttl_physical_time_us,
+                                       fte_op_ctx.sequence_id);
     visitor.SetReadSnapshot(snapshot);
     auto retrieve_results = visitor.get_retrieve_result(*plan->plan_node_);
 
@@ -395,11 +399,6 @@ SegmentInternalInterface::RetrieveWithSnapshot(
 
     std::chrono::high_resolution_clock::time_point get_target_entry_start =
         std::chrono::high_resolution_clock::now();
-    // Carry the upstream cancel_token down into FillTargetEntry so the
-    // take()/Arrow-convert path can short-circuit on abort.
-    milvus::OpContext fte_op_ctx;
-    fte_op_ctx.runtime_load_priority = milvus::kUrgentRuntimeLoadPriority;
-    fte_op_ctx.cancellation_token = cancel_token;
     // Size estimation is complete. Field reads use their own protection.
     lck.unlock();
     if (retrieve_results.field_data_.empty()) {
