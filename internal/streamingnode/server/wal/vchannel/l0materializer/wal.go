@@ -163,7 +163,7 @@ func (m *WALMaterializer) ObserveMessage(ctx context.Context, retained message.R
 // isL0FlushMessage identifies explicit WAL boundaries for L0 materialization.
 func isL0FlushMessage(t message.MessageType) bool {
 	switch t {
-	case message.MessageTypeRetireSplitShard, message.MessageTypeActivateSplit, message.MessageTypeManualFlush, message.MessageTypeFlushAll,
+	case message.MessageTypeRetireSplitSource, message.MessageTypeSwitchShardSplit, message.MessageTypeManualFlush, message.MessageTypeFlushAll,
 		message.MessageTypeDropCollection, message.MessageTypeDropPartition,
 		message.MessageTypeTruncateCollection, message.MessageTypeAlterWAL, message.MessageTypeCreateSnapshot:
 		return true

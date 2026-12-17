@@ -71,7 +71,7 @@ func (cm *QueryMVCCManager) ObserveAppend(msg message.MutableMessage) {
 		return
 	}
 	kind, channel, tick := msg.MessageType(), msg.VChannel(), msg.TimeTick()
-	if kind == message.MessageTypeActivateSplit && channel == message.MustAsMutableActivateSplitMessageV2(msg).Header().SourceVchannel {
+	if kind == message.MessageTypeSwitchShardSplit && channel == message.MustAsMutableSwitchShardSplitMessageV2(msg).Header().SourceVchannel {
 		cm.FenceReads(channel)
 	}
 	if kind != message.MessageTypeInsert && kind != message.MessageTypeUpsert && !messageutil.AdvancesQueryTransformMVCC(msg) {
@@ -199,14 +199,14 @@ func (cm *QueryMVCCManager) applyLocked(msg message.ImmutableMessage, insertOnly
 	if funcutil.IsControlChannel(channel) {
 		return
 	}
-	if kind == message.MessageTypeRetireSplitShard || kind == message.MessageTypeDropCollection {
+	if kind == message.MessageTypeRetireSplitSource || kind == message.MessageTypeDropCollection {
 		delete(cm.readFences, channel)
 		delete(cm.frontiers, channel)
 		return
 	}
 	current, live := cm.frontiers[channel]
-	activeTarget := kind == message.MessageTypeActivateSplit && slices.Contains(message.MustAsImmutableActivateSplitMessageV2(msg).Header().GetTargetVchannels(), channel)
-	if kind == message.MessageTypeActivateSplit && message.MustAsImmutableActivateSplitMessageV2(msg).Header().SourceVchannel == channel {
+	activeTarget := kind == message.MessageTypeSwitchShardSplit && slices.Contains(message.MustAsImmutableSwitchShardSplitMessageV2(msg).Header().GetTargetVchannels(), channel)
+	if kind == message.MessageTypeSwitchShardSplit && message.MustAsImmutableSwitchShardSplitMessageV2(msg).Header().SourceVchannel == channel {
 		cm.readFences[channel] = struct{}{}
 	}
 	if activeTarget && !live {

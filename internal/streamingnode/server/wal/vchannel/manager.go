@@ -386,7 +386,7 @@ func (m *PChannelRecoveryManager) moduleForMessage(
 		return nil
 	}
 	module, _ := m.modules.Get(vchannel)
-	createsCollection := (msg.MessageType() == message.MessageTypePrepareSplit && slices.Contains(message.MustAsImmutablePrepareSplitMessageV2(msg).Header().TargetVchannels, vchannel)) || msg.MessageType() == message.MessageTypeCreateCollection ||
+	createsCollection := (msg.MessageType() == message.MessageTypePrepareShardSplit && slices.Contains(message.MustAsImmutablePrepareShardSplitMessageV2(msg).Header().TargetVchannels, vchannel)) || msg.MessageType() == message.MessageTypeCreateCollection ||
 		(msg.MessageType() == message.MessageTypeRestoreSnapshot && messageutil.RestoreCollectionMessage(msg) != nil)
 	if module != nil || !createsCollection {
 		return module

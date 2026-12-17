@@ -49,12 +49,12 @@ func TestPreparingSplitWALRejectsStaleSourceAndSilentTarget(t *testing.T) {
 	_, err = source.Append(ctx, message.NewCreateCollectionMessageBuilderV1().WithVChannel(s).WithHeader(&message.CreateCollectionMessageHeader{CollectionId: 1, PartitionIds: []int64{2}}).WithBody(&msgpb.CreateCollectionRequest{CollectionSchema: schema}).MustBuildMutable())
 	require.NoError(t, err)
 	prepare := func(w wal.WAL, vc string) {
-		_, e := w.Append(ctx, message.NewPrepareSplitMessageBuilderV2().WithVChannel(vc).WithHeader(&message.PrepareSplitMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: s, TargetVchannels: targets}).WithBody(&message.PrepareSplitMessageBody{Schema: schema, PartitionIds: []int64{2}}).MustBuildMutable())
+		_, e := w.Append(ctx, message.NewPrepareShardSplitMessageBuilderV2().WithVChannel(vc).WithHeader(&message.PrepareShardSplitMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: s, TargetVchannels: targets}).WithBody(&message.PrepareShardSplitMessageBody{Schema: schema, PartitionIds: []int64{2}}).MustBuildMutable())
 		require.NoError(t, e)
 	}
 	prepare(source, s)
 	prepare(target, a)
-	remove := func(w wal.WAL, vc string, target *message.SplitTargetHeader) error {
+	remove := func(w wal.WAL, vc string, target *message.SplitTarget) error {
 		b := message.NewDeleteMessageBuilderV1().WithVChannel(vc).WithHeader(&message.DeleteMessageHeader{CollectionId: 1}).WithBody(&msgpb.DeleteRequest{CollectionID: 1})
 		if target != nil {
 			b = b.WithSplitTarget(target)
@@ -71,8 +71,8 @@ func TestPreparingSplitWALRejectsStaleSourceAndSilentTarget(t *testing.T) {
 	_, err = target.Append(ctx, message.NewManualFlushMessageBuilderV2().WithUnreplicable().WithVChannel(a).WithHeader(&message.ManualFlushMessageHeader{CollectionId: 1}).WithBody(&message.ManualFlushMessageBody{}).MustBuildMutable())
 	require.NoError(t, err)
 
-	// ActivateSplit on source immediately fences writes, GetCollectionSchema, and RunAnalyzer.
-	_, err = source.Append(ctx, message.NewActivateSplitMessageBuilderV2().WithVChannel(s).WithHeader(&message.ActivateSplitMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: s, TargetVchannels: targets}).WithBody(&message.ActivateSplitMessageBody{}).MustBuildMutable())
+	// SwitchShardSplit on source immediately fences writes, GetCollectionSchema, and RunAnalyzer.
+	_, err = source.Append(ctx, message.NewSwitchShardSplitMessageBuilderV2().WithVChannel(s).WithHeader(&message.SwitchShardSplitMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: s, TargetVchannels: targets}).WithBody(&message.SwitchShardSplitMessageBody{}).MustBuildMutable())
 	require.NoError(t, err)
 
 	metaWAL, ok := source.(interface {
@@ -94,7 +94,7 @@ func TestPreparingSplitWALRejectsStaleSourceAndSilentTarget(t *testing.T) {
 
 	// After source shard retirement, ordinary unreplicable ManualFlush degrades to a no-op,
 	// while GetCollectionSchema and RunAnalyzer continue returning SHARD_FENCED.
-	_, err = source.Append(ctx, message.NewRetireSplitShardMessageBuilderV2().WithVChannel(s).WithHeader(&message.RetireSplitShardMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: s}).WithBody(&message.RetireSplitShardMessageBody{}).MustBuildMutable())
+	_, err = source.Append(ctx, message.NewRetireSplitSourceMessageBuilderV2().WithVChannel(s).WithHeader(&message.RetireSplitSourceMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: s}).WithBody(&message.RetireSplitSourceMessageBody{}).MustBuildMutable())
 	require.NoError(t, err)
 
 	_, err = source.Append(ctx, message.NewManualFlushMessageBuilderV2().WithUnreplicable().WithVChannel(s).WithHeader(&message.ManualFlushMessageHeader{CollectionId: 1}).WithBody(&message.ManualFlushMessageBody{}).MustBuildMutable())

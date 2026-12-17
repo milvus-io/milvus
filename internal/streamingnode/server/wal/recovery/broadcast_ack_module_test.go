@@ -404,7 +404,7 @@ func TestBroadcastAckPersistenceDrain(t *testing.T) {
 	}
 }
 
-func TestSourceActivateSplitRetainsOwnerUntilLocalSeedCompletes(t *testing.T) {
+func TestSourceSwitchShardSplitRetainsOwnerUntilLocalSeedCompletes(t *testing.T) {
 	module := newBroadcastAckModule(moduleapi.Runtime{})
 	module.retryDelay = time.Millisecond
 	t.Cleanup(module.Close)
@@ -425,9 +425,9 @@ func TestSourceActivateSplitRetainsOwnerUntilLocalSeedCompletes(t *testing.T) {
 		return nil
 	}
 	id := walimplstest.NewTestMessageID(3)
-	raw := message.NewActivateSplitMessageBuilderV2().WithBroadcast([]string{"s", "a", "b"}).
-		WithHeader(&message.ActivateSplitMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: "s", TargetVchannels: []string{"a", "b"}, SwitchTimeTick: 4}).
-		WithBody(&message.ActivateSplitMessageBody{}).MustBuildBroadcast().
+	raw := message.NewSwitchShardSplitMessageBuilderV2().WithBroadcast([]string{"s", "a", "b"}).
+		WithHeader(&message.SwitchShardSplitMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: "s", TargetVchannels: []string{"a", "b"}, SwitchTimeTick: 4}).
+		WithBody(&message.SwitchShardSplitMessageBody{}).MustBuildBroadcast().
 		WithBroadcastID(7).SplitIntoMutableMessage()[0].
 		WithTimeTick(4).WithLastConfirmed(id).IntoImmutableMessage(id)
 	tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)

@@ -89,7 +89,7 @@ func Read(ctx context.Context, cm storage.ChunkManager, collectionID, taskID int
 // by Stage 1 on the source shard. On a CDC secondary where target delivery
 // overtakes source replay, ErrIoKeyNotFound returns a retriable error so the
 // producer retries until the local source finishes exporting its seed.
-func ForActivation(ctx context.Context, cm storage.ChunkManager, h *messagespb.ActivateSplitMessageHeader, vc string, replicated bool) (*streamingpb.IdempotencySeed, error) {
+func ForActivation(ctx context.Context, cm storage.ChunkManager, h *messagespb.SwitchShardSplitMessageHeader, vc string, replicated bool) (*streamingpb.IdempotencySeed, error) {
 	if !slices.Contains(h.GetTargetVchannels(), vc) {
 		return nil, status.NewUnrecoverableError("split %d does not target %s", h.SplitTaskId, vc)
 	}

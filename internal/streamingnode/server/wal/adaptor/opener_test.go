@@ -103,7 +103,7 @@ func TestOpenRWWALRestoresSplitSeedBeforeRecoveringReplication(t *testing.T) {
 					Schema: &schemapb.CollectionSchema{Name: "split", Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}}},
 					Split: &streamingpb.VChannelSplitState{
 						SplitTaskId: seed.TaskId, SourceVchannel: seed.SourceVchannel, TargetVchannels: []string{target, "p2_71v2"},
-						PrepareTimeTick: 5, SwitchTimeTick: 10, ActivateTimeTick: 12,
+						PrepareTimeTick: 5, SwitchTimeTick: 10,
 					},
 					Seed: &streamingpb.IdempotencySeedRef{TaskId: seed.TaskId, ExpireTs: 100},
 				},

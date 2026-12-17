@@ -412,10 +412,10 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 
 	for vchannel, state := range snapshot.WritePathRecovery.VChannels {
 		split := state.Split
-		if split.GetState() == etcdpb.ShardState_ShardPreparingTarget || split.GetState() == etcdpb.ShardState_ShardRetired {
+		if split.GetState() == etcdpb.ShardState_ShardSplitTargetPreparing || split.GetState() == etcdpb.ShardState_ShardRetired {
 			continue
 		}
-		if split.GetSourceVchannel() == vchannel && split.GetActivateTimeTick() > 0 {
+		if split.GetSourceVchannel() == vchannel && split.GetSwitchTimeTick() > 0 {
 			param.MVCCManager.QueryMVCC().FenceReads(vchannel)
 		}
 		param.MVCCManager.ApplyRecoveryBarrier(vchannel, max(param.LastTimeTickMessage.TimeTick(), state.SplitGenesisTimeTick))

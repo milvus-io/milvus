@@ -56,16 +56,16 @@ func newBroadcastAckModule(runtime moduleapi.Runtime) *broadcastAckModule {
 	return m
 }
 
-func isSourceActivateSplit(msg message.ImmutableMessage) bool {
-	return msg.MessageType() == message.MessageTypeActivateSplit &&
-		msg.VChannel() == message.MustAsImmutableActivateSplitMessageV2(msg).Header().SourceVchannel
+func isSourceSwitchShardSplit(msg message.ImmutableMessage) bool {
+	return msg.MessageType() == message.MessageTypeSwitchShardSplit &&
+		msg.VChannel() == message.MustAsImmutableSwitchShardSplitMessageV2(msg).Header().SourceVchannel
 }
 
 func (m *broadcastAckModule) Accept(
 	owner message.OwnedImmutableMessage,
 ) {
 	msg := owner.Message()
-	if msg.BroadcastHeader() == nil && !isSourceActivateSplit(msg) {
+	if msg.BroadcastHeader() == nil && !isSourceSwitchShardSplit(msg) {
 		owner.Release()
 		return
 	}
@@ -216,7 +216,7 @@ func (t *broadcastAckTask) execute(ctx context.Context) {
 
 		// Historical business-channel CommitImport must finish its RPC before ACK.
 		msg := t.owner.Message()
-		if isSourceActivateSplit(msg) && !t.prepared {
+		if isSourceSwitchShardSplit(msg) && !t.prepared {
 			if err := t.module.prepareSwitch(runCtx, msg); err != nil {
 				if canceled := runCtx.Err(); canceled != nil {
 					return false, canceled

@@ -21,7 +21,7 @@ type AssignSegmentRequest struct {
 	ModifiedMetrics     stats.ModifiedMetrics
 	RuntimeFlushSize    uint64
 	SplitTargetVchannel string
-	SplitTarget         *message.SplitTargetHeader
+	SplitTarget         *message.SplitTarget
 	TimeTick            uint64
 	TxnSession          TxnSession
 }
@@ -48,7 +48,7 @@ func (m *shardManagerImpl) CheckIfSegmentCanBeCreated(uniquePartitionKey Partiti
 	uniquePartitionKey.SplitTargetVchannel = ""
 	if info := m.collections[uniquePartitionKey.CollectionID]; info != nil && (info.Split != nil || target != "") {
 		switch info.Split.GetState() {
-		case etcdpb.ShardState_ShardNormal, etcdpb.ShardState_ShardPreparingSplit:
+		case etcdpb.ShardState_ShardNormal, etcdpb.ShardState_ShardSplitSourcePreparing:
 			pm := m.partitionManagers[uniquePartitionKey]
 			if pm == nil {
 				return ErrPartitionNotFound
