@@ -1,0 +1,247 @@
+//go:build test && dynamic
+
+package qvresource
+
+import (
+	"context"
+	"sync/atomic"
+	"testing"
+
+	"github.com/bytedance/mockey"
+	"github.com/stretchr/testify/require"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
+	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/util/conc"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+)
+
+func preparedQVRuntime() fakeQVCollectionRuntime {
+	schema := &schemapb.CollectionSchema{Name: "prepared"}
+	return fakeQVCollectionRuntime{collection: segments.NewCollectionWithoutSegcoreForTest(1, schema), schema: schema, collectionID: 1}
+}
+
+func TestPreparedQVBaseHandoff(t *testing.T) {
+	for _, mode := range []string{"success", "payload_failure", "payload_panic", "pk_failure"} {
+		failure := mode != "success"
+		t.Run(mode, func(t *testing.T) {
+			mockey.PatchConvey("", t, func() {
+				runtime := preparedQVRuntime()
+				local := &qvLocalSegment{segment: &segments.LocalSegment{}, collection: runtime.collection}
+				plan := &segments.PreparedPhysicalLoad{}
+				var pk, executed, closed, released, finalized atomic.Int32
+				pkStarted := make(chan struct{})
+				var pkJoined atomic.Bool
+				failureCause := merr.WrapErrServiceInternalMsg("first physical failure")
+				mockey.Mock(realQVSegmentLoader.NewSegment).Return(local, nil).Build()
+				mockey.Mock(segments.PreparePhysicalLoad).Return(plan, nil).Build()
+				mockey.Mock((*segments.PreparedPhysicalLoad).Close).To(func(*segments.PreparedPhysicalLoad) { closed.Add(1) }).Build()
+				mockey.Mock((*qvLocalSegment).Release).To(func(_ *qvLocalSegment, _ context.Context) error {
+					require.Equal(t, int32(1), closed.Load())
+					released.Add(1)
+					return nil
+				}).Build()
+				mockey.Mock(realQVSegmentLoader.LoadPKCandidate).To(func(_ realQVSegmentLoader, ctx context.Context, _ qvLoadedSegment, _ *querypb.SegmentLoadInfo, _ bool) error {
+					pk.Add(1)
+					defer pkJoined.Store(true)
+					close(pkStarted)
+					if mode == "pk_failure" {
+						return failureCause
+					}
+					if failure {
+						<-ctx.Done()
+					}
+					return nil
+				}).Build()
+				mockey.Mock((*segments.PreparedPhysicalLoad).Execute).To(func(_ *segments.PreparedPhysicalLoad, ctx context.Context) error {
+					<-pkStarted
+					executed.Add(1)
+					if mode == "pk_failure" {
+						<-ctx.Done()
+						return ctx.Err()
+					}
+					if mode == "payload_panic" {
+						panic("payload panic")
+					}
+					if failure {
+						return failureCause
+					}
+					return nil
+				}).Build()
+				mockey.Mock(realQVSegmentLoader.PinInitialReadState).Return(nil, nil).Build()
+				mockey.Mock(realQVSegmentLoader.FinalizeLoad).To(func(realQVSegmentLoader, qvLoadedSegment) error { finalized.Add(1); return nil }).Build()
+				physical := newQueryViewPhysicalSegmentLoader(nil, realQVSegmentLoader{})
+				task, err := physical.PrepareBase(context.Background(), &querypb.SegmentLoadInfo{Level: datapb.SegmentLevel_L1, InsertChannel: "v1", TransformStartAfterTimetick: 10}, runtime)
+				require.NoError(t, err)
+				require.Zero(t, pk.Load())
+				require.Zero(t, executed.Load())
+				pool := conc.NewPool[any](1)
+				defer pool.Release()
+				var result qnview.TransformSegment
+				_, err = pool.Submit(func() (any, error) { var e error; result, _, e = task.Execute(context.Background()); return nil, e }).Await()
+				require.True(t, pkJoined.Load())
+				if mode == "pk_failure" || mode == "payload_failure" {
+					require.ErrorIs(t, err, failureCause)
+				}
+				if failure {
+					require.Error(t, err)
+					require.Nil(t, result)
+					require.Zero(t, finalized.Load())
+				} else {
+					require.NoError(t, err)
+					require.Equal(t, "v1", result.VChannel())
+					require.Equal(t, uint64(10), result.TransformStartAfterTimeTick())
+					require.Equal(t, int32(1), finalized.Load())
+				}
+				_, _, err = task.Execute(context.Background())
+				require.Error(t, err)
+				task.Close()
+				task.Close()
+				require.Equal(t, int32(1), closed.Load())
+				if failure {
+					require.Equal(t, int32(1), released.Load())
+				} else {
+					require.Zero(t, released.Load())
+				}
+			})
+		})
+	}
+}
+
+func TestPreparedQVBasePrepareFailureClosesSegment(t *testing.T) {
+	mockey.PatchConvey("", t, func() {
+		runtime := preparedQVRuntime()
+		local := &qvLocalSegment{segment: &segments.LocalSegment{}, collection: runtime.collection}
+		released := 0
+		mockey.Mock(realQVSegmentLoader.NewSegment).Return(local, nil).Build()
+		mockey.Mock(segments.PreparePhysicalLoad).Return(nil, merr.WrapErrServiceInternalMsg("prepare failed")).Build()
+		mockey.Mock((*qvLocalSegment).Release).To(func(_ *qvLocalSegment, _ context.Context) error { released++; return nil }).Build()
+		task, err := newQueryViewPhysicalSegmentLoader(nil, realQVSegmentLoader{}).PrepareBase(context.Background(), &querypb.SegmentLoadInfo{Level: datapb.SegmentLevel_L1}, runtime)
+		require.Error(t, err)
+		require.Nil(t, task)
+		require.Equal(t, 1, released)
+	})
+}
+
+type preparedQVRead struct{ segments.ReadState }
+
+func TestPreparedQVReadHandoff(t *testing.T) {
+	mockey.PatchConvey("", t, func() {
+		runtime := preparedQVRuntime()
+		local := &qvLocalSegment{segment: &segments.LocalSegment{}, collection: runtime.collection}
+		transform := newQueryViewTransformSegment(local, "v1", 10)
+		plan := &segments.PreparedPhysicalRead{}
+		result := &preparedQVRead{}
+		executions, closed := 0, 0
+		mockey.Mock(segments.PreparePhysicalRead).Return(plan, nil).Build()
+		mockey.Mock((*segments.PreparedPhysicalRead).Execute).To(func(_ *segments.PreparedPhysicalRead, _ context.Context) (segments.ReadState, error) {
+			executions++
+			return result, nil
+		}).Build()
+		mockey.Mock((*segments.PreparedPhysicalRead).Close).To(func(*segments.PreparedPhysicalRead) { closed++ }).Build()
+		physical := newQueryViewPhysicalSegmentLoader(nil, realQVSegmentLoader{})
+		task, err := physical.PrepareRead(context.Background(), transform, nil, runtime, qnview.SegmentLoadInfoSnapshot{LoadInfo: &querypb.SegmentLoadInfo{Level: datapb.SegmentLevel_L1}})
+		require.NoError(t, err)
+		require.Zero(t, executions)
+		got, err := task.Execute(context.Background())
+		require.NoError(t, err)
+		require.Same(t, result, got)
+		task.Close()
+		require.Equal(t, 1, closed)
+	})
+}
+
+func TestPreparedQVL0UsesReadPlan(t *testing.T) {
+	mockey.PatchConvey("", t, func() {
+		runtime := preparedQVRuntime()
+		physical := newQueryViewPhysicalSegmentLoader(nil, realQVSegmentLoader{})
+		local := &qvLocalSegment{segment: &segments.LocalSegment{}, collection: runtime.collection}
+		read := &preparedQVRead{}
+		mockey.Mock(realQVSegmentLoader.NewSegment).Return(local, nil).Build()
+		mockey.Mock(segments.PreparePhysicalRead).Return(&segments.PreparedPhysicalRead{}, nil).Build()
+		mockey.Mock(realQVSegmentLoader.LoadPKCandidate).Return(nil).Build()
+		mockey.Mock((*segments.PreparedPhysicalRead).Execute).Return(read, nil).Build()
+		mockey.Mock(realQVSegmentLoader.FinalizeLoad).Return(nil).Build()
+		p, err := physical.PrepareBase(t.Context(), &querypb.SegmentLoadInfo{Level: datapb.SegmentLevel_L0}, runtime)
+		require.NoError(t, err)
+		base, got, err := p.Execute(t.Context())
+		require.NoError(t, err)
+		require.NotNil(t, base)
+		require.Same(t, read, got)
+		p.Close()
+	})
+}
+
+type preparedQVReservation struct{ released int }
+
+func (r *preparedQVReservation) Release() { r.released++ }
+
+func TestPreparedQVAdmissionAndQueuedClose(t *testing.T) {
+	mockey.PatchConvey("", t, func() {
+		runtime := preparedQVRuntime()
+		local := &qvLocalSegment{segment: &segments.LocalSegment{}, collection: runtime.collection}
+		plan := &segments.PreparedPhysicalLoad{}
+		reservation := &preparedQVReservation{}
+		var order []string
+		mockey.Mock(realQVSegmentLoader.NewSegment).Return(local, nil).Build()
+		mockey.Mock(segments.PreparePhysicalLoad).Return(plan, nil).Build()
+		mockey.Mock(mockey.GetNestedMethod(plan, "Admit")).Return(reservation, false, nil).Build()
+		mockey.Mock((*segments.PreparedPhysicalLoad).Close).To(func(*segments.PreparedPhysicalLoad) { order = append(order, "plan") }).Build()
+		mockey.Mock((*qvLocalSegment).Release).To(func(_ *qvLocalSegment, _ context.Context) error { order = append(order, "segment"); return nil }).Build()
+		task, err := newQueryViewPhysicalSegmentLoader(nil, realQVSegmentLoader{}).PrepareBase(context.Background(), &querypb.SegmentLoadInfo{Level: datapb.SegmentLevel_L1}, runtime)
+		require.NoError(t, err)
+		admission, retry, err := task.Admit(context.Background())
+		require.NoError(t, err)
+		require.False(t, retry)
+		require.Same(t, reservation, admission)
+		task.Close()
+		task.Close()
+		require.Equal(t, []string{"plan", "segment"}, order)
+		require.Zero(t, reservation.released)
+		admission.Release()
+		require.Equal(t, 1, reservation.released)
+		_, _, err = task.Admit(context.Background())
+		require.Error(t, err)
+	})
+}
+
+func TestPreparedQVReadAdmissionFailureAndClose(t *testing.T) {
+	mockey.PatchConvey("", t, func() {
+		runtime := preparedQVRuntime()
+		local := &qvLocalSegment{segment: &segments.LocalSegment{}, collection: runtime.collection}
+		plan := &segments.PreparedPhysicalRead{}
+		failure := merr.WrapErrServiceNotReadyMsg("capacity unavailable")
+		closes := 0
+		mockey.Mock(segments.PreparePhysicalRead).Return(plan, nil).Build()
+		mockey.Mock(mockey.GetNestedMethod(plan, "Admit")).Return(nil, true, failure).Build()
+		mockey.Mock((*segments.PreparedPhysicalRead).Close).To(func(*segments.PreparedPhysicalRead) { closes++ }).Build()
+		task, err := newQueryViewPhysicalSegmentLoader(nil, realQVSegmentLoader{}).PrepareRead(context.Background(), newQueryViewTransformSegment(local, "", 0), nil, runtime, qnview.SegmentLoadInfoSnapshot{LoadInfo: &querypb.SegmentLoadInfo{Level: datapb.SegmentLevel_L1}})
+		require.NoError(t, err)
+		admission, retry, err := task.Admit(context.Background())
+		require.ErrorIs(t, err, failure)
+		require.True(t, retry)
+		require.Nil(t, admission)
+		task.Close()
+		require.Equal(t, 1, closes)
+	})
+}
+
+func TestPreparedQVBasePreparePanicClosesSegment(t *testing.T) {
+	mockey.PatchConvey("", t, func() {
+		runtime := preparedQVRuntime()
+		local := &qvLocalSegment{segment: &segments.LocalSegment{}, collection: runtime.collection}
+		released := 0
+		mockey.Mock(realQVSegmentLoader.NewSegment).Return(local, nil).Build()
+		mockey.Mock(segments.PreparePhysicalLoad).To(func(context.Context, segments.Loader, segments.Segment, *querypb.SegmentLoadInfo) (*segments.PreparedPhysicalLoad, error) {
+			panic("prepare panic")
+		}).Build()
+		mockey.Mock((*qvLocalSegment).Release).To(func(_ *qvLocalSegment, _ context.Context) error { released++; return nil }).Build()
+		require.PanicsWithValue(t, "prepare panic", func() {
+			_, _ = newQueryViewPhysicalSegmentLoader(nil, realQVSegmentLoader{}).PrepareBase(context.Background(), &querypb.SegmentLoadInfo{Level: datapb.SegmentLevel_L1}, runtime)
+		})
+		require.Equal(t, 1, released)
+	})
+}
