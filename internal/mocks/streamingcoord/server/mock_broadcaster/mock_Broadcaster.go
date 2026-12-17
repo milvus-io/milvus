@@ -254,6 +254,67 @@ func (_c *MockBroadcaster_GetPendingSchemaTarget_Call) RunAndReturn(run func(int
 	return _c
 }
 
+// HasPendingBroadcast provides a mock function with given fields: collectionID, msgTypes
+func (_m *MockBroadcaster) HasPendingBroadcast(collectionID int64, msgTypes ...message.MessageType) bool {
+	_va := make([]interface{}, len(msgTypes))
+	for _i := range msgTypes {
+		_va[_i] = msgTypes[_i]
+	}
+	var _ca []interface{}
+	_ca = append(_ca, collectionID)
+	_ca = append(_ca, _va...)
+	ret := _m.Called(_ca...)
+
+	if len(ret) == 0 {
+		panic("no return value specified for HasPendingBroadcast")
+	}
+
+	var r0 bool
+	if rf, ok := ret.Get(0).(func(int64, ...message.MessageType) bool); ok {
+		r0 = rf(collectionID, msgTypes...)
+	} else {
+		r0 = ret.Get(0).(bool)
+	}
+
+	return r0
+}
+
+// MockBroadcaster_HasPendingBroadcast_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'HasPendingBroadcast'
+type MockBroadcaster_HasPendingBroadcast_Call struct {
+	*mock.Call
+}
+
+// HasPendingBroadcast is a helper method to define mock.On call
+//   - collectionID int64
+//   - msgTypes ...message.MessageType
+func (_e *MockBroadcaster_Expecter) HasPendingBroadcast(collectionID interface{}, msgTypes ...interface{}) *MockBroadcaster_HasPendingBroadcast_Call {
+	return &MockBroadcaster_HasPendingBroadcast_Call{Call: _e.mock.On("HasPendingBroadcast",
+		append([]interface{}{collectionID}, msgTypes...)...)}
+}
+
+func (_c *MockBroadcaster_HasPendingBroadcast_Call) Run(run func(collectionID int64, msgTypes ...message.MessageType)) *MockBroadcaster_HasPendingBroadcast_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		variadicArgs := make([]message.MessageType, len(args)-1)
+		for i, a := range args[1:] {
+			if a != nil {
+				variadicArgs[i] = a.(message.MessageType)
+			}
+		}
+		run(args[0].(int64), variadicArgs...)
+	})
+	return _c
+}
+
+func (_c *MockBroadcaster_HasPendingBroadcast_Call) Return(_a0 bool) *MockBroadcaster_HasPendingBroadcast_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockBroadcaster_HasPendingBroadcast_Call) RunAndReturn(run func(int64, ...message.MessageType) bool) *MockBroadcaster_HasPendingBroadcast_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // LegacyAck provides a mock function with given fields: ctx, broadcastID, vchannel
 func (_m *MockBroadcaster) LegacyAck(ctx context.Context, broadcastID uint64, vchannel string) error {
 	ret := _m.Called(ctx, broadcastID, vchannel)
@@ -298,6 +359,54 @@ func (_c *MockBroadcaster_LegacyAck_Call) Return(_a0 error) *MockBroadcaster_Leg
 }
 
 func (_c *MockBroadcaster_LegacyAck_Call) RunAndReturn(run func(context.Context, uint64, string) error) *MockBroadcaster_LegacyAck_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// PendingCommitImportAckTimeTick provides a mock function with given fields: collectionID, jobID, vchannel
+func (_m *MockBroadcaster) PendingCommitImportAckTimeTick(collectionID int64, jobID int64, vchannel string) uint64 {
+	ret := _m.Called(collectionID, jobID, vchannel)
+
+	if len(ret) == 0 {
+		panic("no return value specified for PendingCommitImportAckTimeTick")
+	}
+
+	var r0 uint64
+	if rf, ok := ret.Get(0).(func(int64, int64, string) uint64); ok {
+		r0 = rf(collectionID, jobID, vchannel)
+	} else {
+		r0 = ret.Get(0).(uint64)
+	}
+
+	return r0
+}
+
+// MockBroadcaster_PendingCommitImportAckTimeTick_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'PendingCommitImportAckTimeTick'
+type MockBroadcaster_PendingCommitImportAckTimeTick_Call struct {
+	*mock.Call
+}
+
+// PendingCommitImportAckTimeTick is a helper method to define mock.On call
+//   - collectionID int64
+//   - jobID int64
+//   - vchannel string
+func (_e *MockBroadcaster_Expecter) PendingCommitImportAckTimeTick(collectionID interface{}, jobID interface{}, vchannel interface{}) *MockBroadcaster_PendingCommitImportAckTimeTick_Call {
+	return &MockBroadcaster_PendingCommitImportAckTimeTick_Call{Call: _e.mock.On("PendingCommitImportAckTimeTick", collectionID, jobID, vchannel)}
+}
+
+func (_c *MockBroadcaster_PendingCommitImportAckTimeTick_Call) Run(run func(collectionID int64, jobID int64, vchannel string)) *MockBroadcaster_PendingCommitImportAckTimeTick_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(int64), args[1].(int64), args[2].(string))
+	})
+	return _c
+}
+
+func (_c *MockBroadcaster_PendingCommitImportAckTimeTick_Call) Return(_a0 uint64) *MockBroadcaster_PendingCommitImportAckTimeTick_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockBroadcaster_PendingCommitImportAckTimeTick_Call) RunAndReturn(run func(int64, int64, string) uint64) *MockBroadcaster_PendingCommitImportAckTimeTick_Call {
 	_c.Call.Return(run)
 	return _c
 }

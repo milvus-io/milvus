@@ -125,9 +125,9 @@ func initStreamingSystem(t *testing.T) {
 	mb.EXPECT().WithResourceKeys(mock.Anything, mock.Anything, mock.Anything).Return(bapi, nil).Maybe()
 	mb.EXPECT().WithResourceKeys(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(bapi, nil).Maybe()
 	mb.EXPECT().Close().Return().Maybe()
-	broadcast.Release()
 	broadcast.ResetBroadcaster()
 	broadcast.Register(mb)
+	t.Cleanup(broadcast.ResetBroadcaster)
 
 	snmanager.ResetStreamingNodeManager()
 	b := mock_balancer.NewMockBalancer(t)

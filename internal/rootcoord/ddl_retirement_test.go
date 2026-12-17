@@ -204,6 +204,7 @@ func TestDropPartitionAfterReplicatedCommitImport(t *testing.T) {
 			return views.RecomputeNowWithRef(ctx, id, dc.LoadableProjection)
 		}
 		data.StageImportChange = func(ctx context.Context, job bulkimport.ImportJob, channel string, ids []int64, tick uint64, source model.SegmentChangeSource) (bool, error) {
+			require.Equal(t, map[string]uint64{ch: 199}, job.(*bulkimport.Job).GetTransformCommitTimeticks())
 			require.Equal(t, model.SegmentChangeSourceCDCReplicated, source)
 			require.Equal(t, []int64{300}, ids)
 			group, _, err := dc.StageAdmittedChange(ctx, &model.SegmentChangeGroup{
@@ -219,9 +220,6 @@ func TestDropPartitionAfterReplicatedCommitImport(t *testing.T) {
 			require.NoError(t, dc.UpdateSegmentChangeGroup(ctx, group))
 			return true, dc.PublishGroup(ctx, group, nil)
 		}
-		require.NoError(t, data.CommitImportV2AckOnceCallback(ctx, message.AckResultCommitImportMessageV2{
-			Message: message.MustAsImmutableCommitImportMessageV2(replicatedShard(commit, ch, 199)),
-		}))
 		require.NoError(t, data.CommitImportV2AckCallback(ctx, message.BroadcastResultCommitImportMessageV2{
 			Message: message.MustAsBroadcastCommitImportMessageV2(replicatedShard(commit, control, 198).IntoBroadcastMutableMessage()),
 			Results: map[string]*message.AppendResult{control: {TimeTick: 198}, ch: {TimeTick: 199}},
@@ -246,18 +244,13 @@ func TestDropPartitionAfterReplicatedCommitImport(t *testing.T) {
 }
 
 func TestTruncateAckAllReplay(t *testing.T) {
-	mockey.PatchConvey("AckOnce guards compaction and AckAll applies the persisted cuts", t, func() {
+	mockey.PatchConvey("AckAll waits for restore and applies the persisted cuts", t, func() {
 		ctx := t.Context()
 		cb, mt, channels := replayRestoringTarget(t)
 		control := funcutil.GetControlChannel("replica")
 		raw := message.NewTruncateCollectionMessageBuilderV2().WithHeader(&message.TruncateCollectionMessageHeader{CollectionId: 100}).
 			WithBody(&message.TruncateCollectionMessageBody{}).
 			WithBroadcast(append(channels, control), message.OptBuildBroadcastAckSyncUp()).MustBuildBroadcast().WithBroadcastID(13)
-		once := func(ch string, tick uint64) error {
-			return cb.truncateCollectionV2AckOnceCallback(ctx, message.AckResultTruncateCollectionMessageV2{
-				Message: message.MustAsImmutableTruncateCollectionMessageV2(replicatedShard(raw, ch, tick)),
-			})
-		}
 		all := message.BroadcastResultTruncateCollectionMessageV2{
 			Message: message.MustAsBroadcastTruncateCollectionMessageV2(replicatedShard(raw, control, 200).IntoBroadcastMutableMessage()),
 			Results: map[string]*message.AppendResult{control: {TimeTick: 200}, channels[0]: {TimeTick: 201}, channels[1]: {TimeTick: 202}},
@@ -280,20 +273,16 @@ func TestTruncateAckAllReplay(t *testing.T) {
 			return nil
 		}).Build()
 		refresh := mockey.Mock((*qvresource.Resources).Refresh).Return(nil).Build()
-		require.NoError(t, once(control, 200))
-		require.ErrorIs(t, once(channels[0], 201), merr.ErrServiceNotReady)
 		require.ErrorIs(t, cb.truncateCollectionV2AckCallback(ctx, all), merr.ErrServiceNotReady)
 		require.ErrorIs(t, mt.TruncateCollection(ctx, all), merr.ErrServiceNotReady)
 		require.Zero(t, drop.Times()+refresh.Times())
 		require.NoError(t, cb.CompleteRestoreCollection(ctx, 100))
-		require.NoError(t, once(channels[0], 201))
-		require.Equal(t, "1", common.CloneKeyValuePairs(mt.collID2Meta[100].Properties).ToMap()[common.CollectionOnTruncatingKey])
-		require.NoError(t, once(channels[1], 202))
+		require.NotContains(t, common.CloneKeyValuePairs(mt.collID2Meta[100].Properties).ToMap(), common.CollectionOnTruncatingKey)
 		require.Zero(t, drop.Times()+refresh.Times())
 		require.Equal(t, commonpb.SegmentState_Flushed, dc.GetSegment(ctx, 300).GetState())
 		require.Equal(t, commonpb.SegmentState_Flushed, dc.GetSegment(ctx, 301).GetState())
 		require.Equal(t, commonpb.SegmentState_Flushed, dc.GetSegment(ctx, 302).GetState())
-		// An earlier CommitImport publishes after AckOnce while the shard
+		// An earlier CommitImport publishes after the shard ACK while the shard
 		// continues to register post-cut Growing segments.
 		require.NoError(t, dc.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
 			ID: 303, CollectionID: 100, PartitionID: 101, InsertChannel: channels[0],
@@ -319,7 +308,7 @@ func TestTruncateAckAllReplay(t *testing.T) {
 }
 
 func TestTruncateAckAllRetry(t *testing.T) {
-	mockey.PatchConvey("keep the compaction guard until retirement and handoff succeed", t, func() {
+	mockey.PatchConvey("clear the legacy compaction guard only after retirement and handoff succeed", t, func() {
 		ctx := t.Context()
 		cb, mt, channels := replayRestoringTarget(t)
 		require.NoError(t, cb.CompleteRestoreCollection(ctx, 100))
@@ -350,34 +339,6 @@ func TestTruncateAckAllRetry(t *testing.T) {
 
 		// A local replay after collection deletion is already complete.
 		cb.meta = &MetaTable{}
-		shard := raw.SplitIntoMutableMessage()[0].WithTimeTick(201).WithLastConfirmed(rmq.NewRmqID(1)).IntoImmutableMessage(rmq.NewRmqID(2))
-		require.NoError(t, cb.truncateCollectionV2AckOnceCallback(ctx, message.AckResultTruncateCollectionMessageV2{
-			Message: message.MustAsImmutableTruncateCollectionMessageV2(shard),
-		}))
 		require.NoError(t, cb.truncateCollectionV2AckCallback(ctx, all))
-	})
-}
-
-func TestReplicaTruncatePublication(t *testing.T) {
-	mockey.PatchConvey("SYNC_UP retains the compaction flag and waits for actual replica publication", t, func() {
-		ctx := t.Context()
-		cb, mt, channels := replayRestoringTarget(t)
-		once := func(id int64) error {
-			raw := message.NewTruncateCollectionMessageBuilderV2().
-				WithHeader(&message.TruncateCollectionMessageHeader{CollectionId: id}).
-				WithBody(&message.TruncateCollectionMessageBody{}).
-				WithBroadcast(channels, message.OptBuildBroadcastAckSyncUp()).MustBuildBroadcast().WithBroadcastID(21)
-			return cb.truncateCollectionV2AckOnceCallback(ctx, message.AckResultTruncateCollectionMessageV2{
-				Message: message.MustAsImmutableTruncateCollectionMessageV2(replicatedShard(raw, channels[0], 201)),
-			})
-		}
-		drop := mockey.Mock((*retirementCoord).DropSegmentsByTime).Return(nil).Build()
-		require.ErrorIs(t, once(101), merr.ErrServiceNotReady)
-		require.ErrorIs(t, once(100), merr.ErrServiceNotReady)
-		require.Zero(t, drop.Times())
-		require.NoError(t, cb.CompleteRestoreCollection(ctx, 100))
-		require.NoError(t, once(100))
-		require.Zero(t, drop.Times())
-		require.Equal(t, "1", common.CloneKeyValuePairs(mt.collID2Meta[100].Properties).ToMap()[common.CollectionOnTruncatingKey])
 	})
 }

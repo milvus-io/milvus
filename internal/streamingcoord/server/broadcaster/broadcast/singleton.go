@@ -66,6 +66,19 @@ func StartBroadcastWithSecondaryClusterResourceKey(ctx context.Context) (broadca
 	return broadcaster.WithSecondaryClusterResourceKey(ctx)
 }
 
+// HasPendingBroadcast returns false before the broadcaster is registered.
+func HasPendingBroadcast(collectionID int64, msgTypes ...message.MessageType) bool {
+	return singleton.Ready() && singleton.Get().HasPendingBroadcast(collectionID, msgTypes...)
+}
+
+// PendingCommitImportAckTimeTick returns zero until the broadcaster is registered.
+func PendingCommitImportAckTimeTick(collectionID, jobID int64, vchannel string) uint64 {
+	if !singleton.Ready() {
+		return 0
+	}
+	return singleton.Get().PendingCommitImportAckTimeTick(collectionID, jobID, vchannel)
+}
+
 // GetPendingSchemaFileResources returns pending schema file resource IDs
 // from the broadcaster. Must be called after Register.
 func GetPendingSchemaFileResources() map[int64][]int64 {

@@ -109,6 +109,10 @@ type broadcastTask struct {
 	mlog.Binder
 	*taskMetricsGuard
 
+	// Set before publication for collection-scoped broadcasts.
+	collectionID int64
+	pending      *pendingBroadcastIndex
+
 	// Immutable collection index key; zero for tasks without schema intent.
 	schemaCollectionID     int64
 	schemaTasks            *schemaTaskIndex           // set by the manager before publication; contains durable snapshots only.
@@ -732,10 +736,15 @@ func (b *broadcastTask) saveTaskIfDirty(ctx context.Context, logger *mlog.Logger
 		b.schemaTasks.update(b)
 	}
 	if b.task.State == streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE {
+		if b.pending != nil {
+			b.pending.remove(b.collectionID, b.header().BroadcastID)
+		}
 		if b.guards != nil {
 			b.guards.Unlock()
 		}
 		close(b.done)
+	} else if b.pending != nil {
+		b.pending.updateAcks(b)
 	}
 	b.ObserveStateChanged(b.task.State)
 	logger.Info(ctx, "save broadcast task done", mlog.FieldMessage(b.msg))

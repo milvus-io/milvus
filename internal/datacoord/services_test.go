@@ -2523,6 +2523,7 @@ func TestServer_FlushAll(t *testing.T) {
 		mb.EXPECT().Close().Return().Maybe()
 		broadcast.ResetBroadcaster()
 		broadcast.Register(mb)
+		t.Cleanup(broadcast.ResetBroadcaster)
 
 		// Register mock balancer for balance.GetWithContext in StartUnreplicableBroadcastWithResourceKeys
 		b := mock_balancer.NewMockBalancer(t)

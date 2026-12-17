@@ -147,9 +147,24 @@ func newBroadcastTaskManager(protos []*streamingpb.BroadcastTask) *broadcastTask
 	pendingAckCallbackTasks := make([]*broadcastTask, 0, len(recoveryTasks))
 	tombstoneIDs := make([]uint64, 0, len(recoveryTasks))
 	idxOfKeys := newIdempotencyIndex()
+	managerCtx, cancel := context.WithCancel(context.Background())
+	m := &broadcastTaskManager{
+		lifetime:          typeutil.NewLifetime(),
+		ctx:               managerCtx,
+		cancel:            cancel,
+		mu:                &sync.Mutex{},
+		tasks:             tasks,
+		schemaTasks:       schemaTasks,
+		idempotencyIndex:  idxOfKeys,
+		resourceKeyLocker: rkLocker,
+		metrics:           metrics,
+		ackScheduler:      ackScheduler,
+	}
+
 	for _, task := range recoveryTasks {
 		switch task.task.State {
 		case streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_PENDING, streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_WAIT_ACK:
+			m.pending.track(task)
 			guards, err := rkLocker.FastLock(task.Header().ResourceKeys.Collect()...)
 			if err != nil {
 				panic(err)
@@ -165,6 +180,7 @@ func newBroadcastTaskManager(protos []*streamingpb.BroadcastTask) *broadcastTask
 				pendingAckCallbackTasks = append(pendingAckCallbackTasks, task)
 			}
 		case streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_REPLICATED:
+			m.pending.track(task)
 			// Replicated tasks bypass admission locks. The callback scheduler
 			// orders conflicting AckAll callbacks by CChannel TimeTick.
 			if task.isControlChannelAcked() || isAllDone(task.task) {
@@ -181,21 +197,7 @@ func newBroadcastTaskManager(protos []*streamingpb.BroadcastTask) *broadcastTask
 		idxOfKeys.Add(task.IdempotencyScope(), task.Header().BroadcastID)
 	}
 
-	managerCtx, cancel := context.WithCancel(context.Background())
-	m := &broadcastTaskManager{
-		lifetime:           typeutil.NewLifetime(),
-		ctx:                managerCtx,
-		cancel:             cancel,
-		mu:                 &sync.Mutex{},
-		tasks:              tasks,
-		schemaTasks:        schemaTasks,
-		idempotencyIndex:   idxOfKeys,
-		resourceKeyLocker:  rkLocker,
-		metrics:            metrics,
-		broadcastScheduler: newBroadcasterScheduler(pendingTasks, logger),
-		ackScheduler:       ackScheduler,
-	}
-
+	m.broadcastScheduler = newBroadcasterScheduler(pendingTasks, logger)
 	// Set the broadcast task manager reference for accessing incomplete tasks.
 	ackScheduler.bm = m
 
@@ -218,6 +220,7 @@ type broadcastTaskManager struct {
 	dataViews          *DataViewSource
 	tasks              map[uint64]*broadcastTask // map the broadcastID to the broadcastTaskState
 	schemaTasks        *schemaTaskIndex
+	pending            pendingBroadcastIndex
 	idempotencyIndex   *idempotencyIndex // map the idempotency key to the broadcastID that owns it
 	resourceKeyLocker  *resourceKeyLocker
 	metrics            *broadcasterMetrics
@@ -543,6 +546,7 @@ func (bm *broadcastTaskManager) getOrAddBroadcastTask(
 	newIncomingTask.dataViews = bm.dataViews
 	newIncomingTask.SetLogger(bm.Logger())
 	newIncomingTask.WithResourceKeyLockGuards(guards)
+	bm.pending.track(newIncomingTask)
 	bm.tasks[broadcastID] = newIncomingTask
 	newIncomingTask.schemaTasks = bm.schemaTasks
 	bm.idempotencyIndex.Add(scope, broadcastID)
@@ -570,6 +574,7 @@ func (bm *broadcastTaskManager) getOrCreateBroadcastTask(msg message.ImmutableMe
 	newBroadcastTask := newBroadcastTaskFromImmutableMessage(msg, bm.metrics, bm.ackScheduler)
 	newBroadcastTask.dataViews = bm.dataViews
 	newBroadcastTask.SetLogger(bm.Logger())
+	bm.pending.track(newBroadcastTask)
 	bm.tasks[bh.BroadcastID] = newBroadcastTask
 	newBroadcastTask.schemaTasks = bm.schemaTasks
 	bm.idempotencyIndex.Add(newBroadcastTask.IdempotencyScope(), bh.BroadcastID)
@@ -594,6 +599,9 @@ func (bm *broadcastTaskManager) removeBroadcastTask(broadcastIDs ...uint64) {
 	for _, broadcastID := range broadcastIDs {
 		if t, ok := bm.tasks[broadcastID]; ok {
 			bm.idempotencyIndex.Remove(t.IdempotencyScope(), broadcastID)
+			if t.pending != nil {
+				t.pending.remove(t.collectionID, broadcastID)
+			}
 		}
 		delete(bm.tasks, broadcastID)
 	}

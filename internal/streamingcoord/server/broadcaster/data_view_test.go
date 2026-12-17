@@ -399,21 +399,13 @@ func TestLegacyTruncateBarrierRetryAndRecovery(t *testing.T) {
 	provider := &testViewProvider{}
 	src := provider.source()
 	require.NoError(t, recovered.attachDataViews(ctx, &src))
-	once := 0
-	registry.RegisterTruncateCollectionV2AckOnceCallback(func(_ context.Context, r message.AckResultTruncateCollectionMessageV2) error {
-		require.Equal(t, current, r.Message.VChannel())
-		once++
-		if once == 1 {
-			return merr.ErrServiceNotReady
-		}
-		return nil
-	})
+	callback, err := registry.ResolveMessageAckOnceCallback(ctx, message.MessageTypeTruncateCollectionV2)
+	require.NoError(t, err)
+	require.Nil(t, callback)
 	require.NoError(t, recovered.Ack(ctx, legacy))
 	require.Zero(t, provider.next)
 	require.Empty(t, provider.restored)
 	ack := schemaTestAck(msg, current, 101)
-	require.ErrorIs(t, recovered.Ack(ctx, ack), merr.ErrServiceNotReady)
-	require.EqualValues(t, 1, provider.released)
 	require.NoError(t, recovered.Ack(ctx, ack))
 	recovered.releaseDataViewRefs()
 	replay := newBroadcastTaskFromProto(recovered.task, newBroadcasterMetrics(), scheduler)
@@ -426,8 +418,8 @@ func TestLegacyTruncateBarrierRetryAndRecovery(t *testing.T) {
 		require.Nil(t, r.Results[old].DataView)
 		require.Nil(t, r.Results[old].AckDataVersion)
 		require.EqualValues(t, 100, r.Results[old].TimeTick)
-		require.EqualValues(t, 2, r.Results[current].DataView().DataVersion.CompactVersion)
-		require.EqualValues(t, 2, provider.released)
+		require.EqualValues(t, 1, r.Results[current].DataView().DataVersion.CompactVersion)
+		require.EqualValues(t, 1, provider.released)
 		if all == 1 {
 			return merr.ErrServiceUnavailable
 		}
@@ -435,9 +427,8 @@ func TestLegacyTruncateBarrierRetryAndRecovery(t *testing.T) {
 	})
 	require.NoError(t, scheduler.executeAckCallback(replay, scheduler.rkLocker.Lock()))
 	require.Equal(t, 2, all)
-	require.Equal(t, 2, once)
-	require.EqualValues(t, 2, provider.next)
-	require.EqualValues(t, 3, provider.released)
+	require.EqualValues(t, 1, provider.next)
+	require.EqualValues(t, 2, provider.released)
 }
 
 func TestLegacyRetirementBarriersRequireRecordedVersion(t *testing.T) {

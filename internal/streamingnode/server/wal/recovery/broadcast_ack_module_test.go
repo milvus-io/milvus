@@ -299,19 +299,18 @@ func TestPChannelAckOrdersControlAndBusinessLanes(t *testing.T) {
 	require.True(t, barrier.Allows("p_1v0", 30))
 }
 
-func TestForcePromoteBypassesRetryingBarrierAndOrdersLaterAcks(t *testing.T) {
+func TestForcePromoteWaitsForReplicatedDDLAndOrdersLaterAcks(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		barrier := &moduleapi.FlushBarrier{}
 		m := newBroadcastAckModule(moduleapi.Runtime{FlushBarrier: barrier})
 		defer m.Close()
 		m.retryDelay = time.Millisecond
 		tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
-		events := make(chan uint64, 2)
+		events := make(chan uint64, 3)
 		promoted := make(chan struct{})
-		var attempts int
+		var attempts atomic.Int32
 		m.ack = func(ctx context.Context, msg message.ImmutableMessage) error {
-			if msg.TimeTick() == 10 {
-				attempts++
+			if msg.TimeTick() == 10 && attempts.Add(1) == 1 {
 				return merr.ErrServiceNotReady
 			}
 			events <- msg.TimeTick()
@@ -325,10 +324,19 @@ func TestForcePromoteBypassesRetryingBarrierAndOrdersLaterAcks(t *testing.T) {
 			return nil
 		}
 		barrier.BlockAfter("p_1v0", 10, 10)
-		m.Accept(tracker.Track(ackLaneMessage(t, "p_1v0", 10, message.OptBuildBroadcastAckBarrier())))
-		time.Sleep(time.Second)
-		synctest.Wait()
-		require.Greater(t, attempts, 1)
+		ddl := message.NewCreateCollectionMessageBuilderV1().
+			WithHeader(&message.CreateCollectionMessageHeader{CollectionId: 1}).
+			WithBody(&msgpb.CreateCollectionRequest{}).
+			WithBroadcast([]string{"p_1v0"}, message.OptBuildBroadcastAckBarrier()).
+			MustBuildBroadcast().WithBroadcastID(1).SplitIntoMutableMessage()[0].
+			WithReplicateHeader(&message.ReplicateHeader{
+				ClusterID: "source", MessageID: walimplstest.NewTestMessageID(2),
+				LastConfirmedMessageID: walimplstest.NewTestMessageID(1), TimeTick: 5,
+			}).WithTimeTick(10).WithLastConfirmed(walimplstest.NewTestMessageID(9)).
+			IntoImmutableMessage(walimplstest.NewTestMessageID(10))
+		owner := tracker.Track(ddl)
+		retained := owner.Clone()
+		m.Accept(owner)
 
 		promote := newBroadcastAckMessageWith(t, message.NewAlterReplicateConfigMessageBuilderV2().
 			WithHeader(&message.AlterReplicateConfigMessageHeader{ForcePromote: true}).
@@ -337,14 +345,22 @@ func TestForcePromoteBypassesRetryingBarrierAndOrdersLaterAcks(t *testing.T) {
 		m.Accept(tracker.Track(promote))
 		m.Accept(tracker.Track(ackLaneMessage(t, "p_2v0", 30)))
 		synctest.Wait()
+		require.Empty(t, events, "the standby has not seen the replicated DDL yet")
+		retained.Release()
+		synctest.Wait()
+		require.EqualValues(t, 1, attempts.Load())
+		require.Empty(t, events, "promotion must also wait through ACK retry")
+		require.False(t, barrier.Allows("p_1v0", 30))
+		require.EqualValues(t, 10, awaitAckEvent(t, events))
 		require.EqualValues(t, 20, awaitAckEvent(t, events))
+		require.True(t, barrier.Allows("p_1v0", 30))
+		synctest.Wait()
 		require.Empty(t, events)
 
 		close(promoted)
 		synctest.Wait()
 		require.EqualValues(t, 30, awaitAckEvent(t, events))
-		require.False(t, barrier.Allows("p_1v0", 30))
-		require.Zero(t, tracker.CompletedPoint().TimeTick)
+		require.EqualValues(t, 30, tracker.CompletedPoint().TimeTick)
 	})
 }
 

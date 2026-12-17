@@ -62,11 +62,6 @@ func TestShardAckAdvancesIndependentlyOfReplicatedAckAll(t *testing.T) {
 					return ctx.Err()
 				}
 			}).Build().UnPatch()
-			var calls []string
-			registry.RegisterTruncateCollectionV2AckOnceCallback(func(_ context.Context, r message.AckResultTruncateCollectionMessageV2) error {
-				calls = append(calls, r.Message.VChannel())
-				return nil
-			})
 			key := message.NewExclusiveCollectionNameResourceKey("db", "target")
 			creation = creation.OverwriteBroadcastHeader(10, key)
 			drop := message.NewDropPartitionMessageBuilderV1().WithHeader(&message.DropPartitionMessageHeader{CollectionId: 1, PartitionId: 2}).
@@ -78,7 +73,7 @@ func TestShardAckAdvancesIndependentlyOfReplicatedAckAll(t *testing.T) {
 			require.NoError(t, bm.AttachDataViews(ctx, (&testViewProvider{}).source()))
 			require.NoError(t, bm.Ack(ctx, schemaTestAck(creation, fast, 10)))
 			require.NoError(t, bm.Ack(ctx, early[0]))
-			require.Empty(t, calls)
+			require.False(t, bm.HasPendingBroadcast(1, message.MessageTypeTruncateCollection))
 			bm.Close()
 
 			// Recover the earlier task with one outstanding business shard.
@@ -110,7 +105,7 @@ func TestShardAckAdvancesIndependentlyOfReplicatedAckAll(t *testing.T) {
 				t.Fatal("creation did not finish")
 			}
 			require.Equal(t, streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE, restored.State())
-			require.Equal(t, []string{fast}, calls)
+			require.True(t, next.HasPendingBroadcast(1, message.MessageTypeTruncateCollection))
 		})
 	}
 }

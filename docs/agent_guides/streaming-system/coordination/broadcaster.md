@@ -196,9 +196,19 @@ broadcasts and committed transactions beyond it and the transition to live repla
 Import, CommitImport, and RollbackImport include CChannel alongside the business
 VChannels so replicated callbacks share an ordered copy. Coordinator-owned
 CommitImport uses SYNC_UP so query MVCC publication precedes consuming ACK.
-AckOnce records the per-business-channel commit fence. The DataCoord
-all-channel callback persists Committing to protect
-against timeout, updates segment visibility with each business VChannel's own
+An ACK can arrive on a replica before the ImportJob exists. The broadcaster
+publishes each business VChannel's TimeTick to its pending index only after
+`SaveBroadcastTask` succeeds. Recovery rebuilds the index from durable
+`BroadcastTask.AckedCheckpoints`. `PendingCommitImportAckTimeTick` reads only
+this index and returns the earliest nonzero position for the collection, job
+and channel across overlapping broadcasts. A missing position yields zero.
+
+DataCoord AckAll persists Committing and `ImportJob.TransformCommitTimeticks`
+in one write before staging, publication or the legacy consumer-owned return.
+Retries preserve the earliest nonzero fence per channel. Until the broadcast
+reaches durable TOMBSTONE, Transform projection takes the earlier nonzero
+fence from the index and the job. Coordinator-owned AckAll then updates
+segment visibility with each business VChannel's own
 commit TimeTick, synchronously publishes the resulting DataView, then persists
 Completed. QueryView readiness is waited by Load/Refresh, not this callback.
 Failures keep the broadcast task
@@ -262,22 +272,22 @@ flushed-segment listing. See [Flush API completion](../../../design-docs/design_
 ## Consuming ACK order
 
 StreamingNode preserves FIFO order within each VChannel and the CChannel.
-A PChannel-level copy normally waits for every earlier lane. ForcePromote
-bypasses earlier ACK conflicts so the coordinator can repair incomplete
-replicated broadcasts. Its ACK still gates later ordinary tasks on the
-PChannel. Earlier retries keep their own flush fences. BARRIER also fences
-later L1/L0 output in the copy's scope until its local ACK succeeds. Ordinary
+Every PChannel-level copy, including ForcePromote, waits for all earlier
+consuming ACKs and gates all later copies on the PChannel. The first ACK
+registers a replicated task on a standby. After all ForcePromote copies ACK,
+the coordinator can take one snapshot of incomplete broadcasts for repair.
+BARRIER also fences later L1/L0 output in the copy's scope until its local ACK succeeds. Ordinary
 control copies have no data fence. Coordinator resource keys continue to order
 callback execution. See [Broadcast ACK ordering modes](../../../design-docs/design_docs/wal/broadcast_ack_mode.md).
 
 ## Coordinator ACK lifecycle
 
-AckOnce prepares one VChannel at a time. Attempts on the same task and
-VChannel serialize. Business I/O runs outside the task mutex, so other
-VChannels and the CChannel can advance. The AckAll execution lock never
-gates AckOnce. An unsuccessful callback contributes no checkpoint to a
-concurrent save. After success, retries reuse that channel's original position
-and any pinned version even if the catalog response was lost.
+No production DDL registers a business AckOnce callback, including
+TruncateCollection and CommitImport. The generic hook remains available for
+framework tests. BARRIER preparation serializes duplicate attempts on the
+same task and VChannel. Pinning runs outside the task mutex, so other
+VChannels and the CChannel can advance. Retries reuse the channel's original
+position and any pinned version even if the catalog response was lost.
 
 A durable CChannel ACK establishes the task's place in AckAll scheduling.
 The callback waits for all durable positions and any recovered references.
@@ -287,9 +297,8 @@ can replay AckAll, so callback effects must remain idempotent. Shutdown waits
 for running callbacks before releasing outstanding references.
 
 TruncateCollection V2 and DropPartition V1 use SYNC_UP. Each business ACK
-records its local WAL cut after prefix flush. Truncate AckOnce calls
-`BeginTruncateCollection` to guard compaction. DropPartition needs no AckOnce
-callback. Both retire segments in CChannel-ordered AckAll after earlier
+records its local WAL cut after prefix flush. Neither has an AckOnce callback.
+Both retire segments in CChannel-ordered AckAll after earlier
 CommitImport publication and the restore check. Truncate applies each
 persisted shard TimeTick, skips uncommitted imports (including pre-staged
 groups awaiting a commit fence with `CommitTS == 0`) and waits for QueryView
@@ -297,7 +306,16 @@ handoff. DropPartition retires all segments in the target partition on
 each acknowledged business shard, including uncommitted imports.
 See [retirement and replay](../../../design-docs/design_docs/wal/broadcast_ack_module.md#truncate-and-partition-drop).
 
-BARRIER business copies pin the DataView before AckOnce. Recovery must
+Compaction uses `broadcast.HasPendingBroadcast(collectionID, message.MessageTypeTruncateCollection)`
+to skip manual and automatic merges during a truncate. The collection index
+tracks each BroadcastID from primary registration or the first replicated ACK
+until TOMBSTONE persistence succeeds. Recovery rebuilds it before scheduling
+tasks. A failed save keeps the entry, and completing one of two overlapping
+truncates leaves the other in place. Tombstone GC can run later. During rolling
+upgrades auto compaction still honors `CollectionOnTruncatingKey` and AckAll
+clears that legacy property.
+
+BARRIER business copies pin the DataView before saving the ACK. Recovery must
 reacquire every recorded version for unfinished tasks, regardless of message
 type. Legacy checkpoints with no version retain only the original cut.
 See the [DataView pin and recovery contract](../../../design-docs/design_docs/wal/broadcast_ack_module.md#coordinator-dataview-pins).

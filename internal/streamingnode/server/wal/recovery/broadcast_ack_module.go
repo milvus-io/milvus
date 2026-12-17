@@ -68,7 +68,6 @@ func (m *broadcastAckModule) Accept(
 		owner:        owner,
 		vchannel:     msg.VChannel(),
 		pchannelWide: msg.IsPChannelLevel(),
-		forcePromote: isForcePromoteBroadcast(msg),
 	}
 	m.ackTaskMu.Lock()
 	m.ackTasks = append(m.ackTasks, task)
@@ -192,7 +191,6 @@ type broadcastAckTask struct {
 	owner        message.OwnedImmutableMessage
 	vchannel     string
 	pchannelWide bool
-	forcePromote bool
 	exclusive    atomic.Bool
 	poisoned     bool // Published by exclusive.Store after the last consumer releases.
 	inFlight     bool
@@ -236,17 +234,7 @@ func (t *broadcastAckTask) execute(ctx context.Context) {
 	}, retry.AttemptAlways(), retry.Sleep(t.module.retryDelay))
 }
 
-func isForcePromoteBroadcast(msg message.ImmutableMessage) bool {
-	return msg.MessageType() == message.MessageTypeAlterReplicateConfig &&
-		message.MustAsImmutableAlterReplicateConfigMessageV2(msg).Header().GetForcePromote()
-}
-
 func hasEarlierBroadcastAckConflict(earlier []*broadcastAckTask, task *broadcastAckTask) bool {
-	// Promotion must ACK before the coordinator can repair incomplete broadcasts.
-	// It remains PChannel-wide for later tasks.
-	if task.forcePromote {
-		return false
-	}
 	for _, candidate := range earlier {
 		if candidate.completed {
 			continue

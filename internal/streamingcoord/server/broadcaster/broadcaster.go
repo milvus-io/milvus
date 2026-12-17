@@ -52,6 +52,14 @@ type Broadcaster interface {
 	// Ack acknowledges the message at the specified vchannel.
 	Ack(ctx context.Context, msg message.ImmutableMessage) error
 
+	// HasPendingBroadcast reports whether a collection has an unfinished broadcast
+	// of any requested type. Omitting the types matches all collection broadcasts.
+	HasPendingBroadcast(collectionID int64, msgTypes ...message.MessageType) bool
+
+	// PendingCommitImportAckTimeTick returns the earliest durable business-channel
+	// ACK among unfinished commits of this job, or zero if none exists.
+	PendingCommitImportAckTimeTick(collectionID, jobID int64, vchannel string) uint64
+
 	// GetPendingSchemaFileResources returns collection ID -> file resource IDs
 	// for all pending schema broadcast tasks that haven't completed their ack
 	// callback yet. Used during recovery to rebuild file resource refCnt.

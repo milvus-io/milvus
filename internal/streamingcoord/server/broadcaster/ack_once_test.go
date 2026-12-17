@@ -112,21 +112,20 @@ func TestGenericBroadcastAckModes(t *testing.T) {
 }
 
 func TestAckOnceShardIODoesNotBlockControlOrDuplicateCancellation(t *testing.T) {
+	register := prepareTestAckOnce(t)
 	paramtable.Init()
-	registry.ResetRegistration()
-	t.Cleanup(registry.ResetRegistration)
 	catalog := catalog.NewCataLog(nil)
 	patch := mockey.Mock(mockey.GetMethod(catalog, "SaveBroadcastTask")).Return(nil).Build()
 	defer patch.UnPatch()
 	resource.InitForTest(resource.OptStreamingCatalog(catalog))
-	msg := message.NewTruncateCollectionMessageBuilderV2().WithHeader(&message.TruncateCollectionMessageHeader{CollectionId: 1}).WithBody(&message.TruncateCollectionMessageBody{}).WithBroadcast([]string{"p_1v0", "p_vcchan"}, message.OptBuildBroadcastAckSyncUp()).MustBuildBroadcast().WithBroadcastID(42)
+	msg := message.NewCommitImportMessageBuilderV2().WithHeader(&message.CommitImportMessageHeader{CollectionId: 1}).WithBody(&message.CommitImportMessageBody{}).WithBroadcast([]string{"p_1v0", "p_vcchan"}, message.OptBuildBroadcastAckSyncUp()).MustBuildBroadcast().WithBroadcastID(42)
 	task := newBroadcastTaskFromBroadcastMessage(msg, newBroadcasterMetrics(), newAckCallbackScheduler(mlog.With()))
 	task.SetLogger(mlog.With())
 	provider := &testViewProvider{}
 	source := provider.source()
 	require.NoError(t, task.attachDataViews(t.Context(), &source))
 	started, release := make(chan struct{}), make(chan struct{})
-	registry.RegisterTruncateCollectionV2AckOnceCallback(func(ctx context.Context, result message.AckResultTruncateCollectionMessageV2) error {
+	register(func(ctx context.Context, result message.AckResultCommitImportMessageV2) error {
 		if result.Message.VChannel() == "p_vcchan" {
 			return nil
 		}
@@ -169,9 +168,8 @@ func TestAckOnceShardIODoesNotBlockControlOrDuplicateCancellation(t *testing.T) 
 }
 
 func TestFailedAckOnceCannotRideAnotherCheckpoint(t *testing.T) {
+	register := prepareTestAckOnce(t)
 	paramtable.Init()
-	registry.ResetRegistration()
-	t.Cleanup(registry.ResetRegistration)
 	resource.InitForTest(resource.OptStreamingCatalog(&schemaTestCatalog{}))
 	var saved *streamingpb.BroadcastTask
 	defer mockey.Mock((*schemaTestCatalog).SaveBroadcastTask).To(func(_ context.Context, _ uint64, task *streamingpb.BroadcastTask) error {
@@ -190,7 +188,7 @@ func TestFailedAckOnceCannotRideAnotherCheckpoint(t *testing.T) {
 	task := newBroadcastTaskFromBroadcastMessage(msg, newBroadcasterMetrics(), scheduler)
 	task.SetLogger(mlog.With())
 	calls := make(map[string]int)
-	registry.RegisterCommitImportV2AckOnceCallback(func(_ context.Context, result message.AckResultCommitImportMessageV2) error {
+	register(func(_ context.Context, result message.AckResultCommitImportMessageV2) error {
 		ch := result.Message.VChannel()
 		calls[ch]++
 		if ch == failed && calls[ch] == 1 {
@@ -217,4 +215,12 @@ func TestFailedAckOnceCannotRideAnotherCheckpoint(t *testing.T) {
 	_, results := replay.BroadcastResult()
 	require.EqualValues(t, 100, results[failed].TimeTick)
 	require.EqualValues(t, 101, results[other].TimeTick)
+}
+
+// CommitImport supplies a message type for framework tests only.
+func prepareTestAckOnce(t *testing.T) func(registry.MessageAckOnceCallback[*message.CommitImportMessageHeader, *message.CommitImportMessageBody]) {
+	t.Helper()
+	registry.ResetRegistration()
+	t.Cleanup(registry.ResetRegistration)
+	return registry.PrepareAckOnceForTest[*message.CommitImportMessageHeader, *message.CommitImportMessageBody]()
 }

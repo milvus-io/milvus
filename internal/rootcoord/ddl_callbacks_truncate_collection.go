@@ -96,22 +96,3 @@ func (c *DDLCallback) truncateCollectionV2AckCallback(ctx context.Context, resul
 	}
 	return nil
 }
-
-// Guard against compaction across the cut until AckAll records the shard boundaries.
-func (c *DDLCallback) truncateCollectionV2AckOnceCallback(ctx context.Context, result message.AckResultTruncateCollectionMessageV2) error {
-	msg := result.Message
-	if funcutil.IsControlChannel(msg.VChannel()) {
-		return nil
-	}
-	collectionID := msg.Header().CollectionId
-	if err := c.meta.BeginTruncateCollection(ctx, collectionID); err != nil {
-		if errors.Is(err, errAlterCollectionNotFound) {
-			if msg.ReplicateHeader() != nil {
-				return merr.WrapErrServiceNotReadyMsg("waiting for collection %d publication before truncate", collectionID)
-			}
-			return nil
-		}
-		return merr.Wrap(err, "when beginning truncate collection")
-	}
-	return nil
-}
