@@ -1012,25 +1012,46 @@ std::vector<std::future<std::unique_ptr<DataCodec>>>
 GetObjectData(ChunkManager* remote_chunk_manager,
               const std::vector<std::string>& remote_files,
               milvus::ThreadPoolPriority priority,
-              bool is_field_data) {
+              bool is_field_data,
+              folly::CancellationToken cancel_token) {
     auto& pool = ThreadPools::GetThreadPool(priority);
     std::vector<std::future<std::unique_ptr<DataCodec>>> futures;
     futures.reserve(remote_files.size());
 
     auto DownloadAndDeserialize = [](ChunkManager* chunk_manager,
                                      bool is_field_data,
-                                     const std::string file) {
+                                     const std::string file,
+                                     folly::CancellationToken cancel_token) {
+        if (cancel_token.isCancellationRequested()) {
+            ThrowInfo(ErrorCode::FollyCancel, "GetObjectData cancelled");
+        }
         // TODO remove this Size() cost
         auto fileSize = chunk_manager->Size(file);
+        if (cancel_token.isCancellationRequested()) {
+            ThrowInfo(ErrorCode::FollyCancel, "GetObjectData cancelled");
+        }
         auto buf = std::shared_ptr<uint8_t[]>(new uint8_t[fileSize]);
         chunk_manager->Read(file, buf.get(), fileSize);
+        if (cancel_token.isCancellationRequested()) {
+            ThrowInfo(ErrorCode::FollyCancel, "GetObjectData cancelled");
+        }
         auto res = DeserializeFileData(buf, fileSize, is_field_data);
         return res;
     };
 
     for (auto& file : remote_files) {
-        futures.emplace_back(pool.Submit(
-            DownloadAndDeserialize, remote_chunk_manager, is_field_data, file));
+        if (cancel_token.isCancellationRequested()) {
+            std::promise<std::unique_ptr<DataCodec>> cancelled;
+            cancelled.set_exception(std::make_exception_ptr(SegcoreError(
+                ErrorCode::FollyCancel, "GetObjectData cancelled")));
+            futures.emplace_back(cancelled.get_future());
+            break;
+        }
+        futures.emplace_back(pool.Submit(DownloadAndDeserialize,
+                                         remote_chunk_manager,
+                                         is_field_data,
+                                         file,
+                                         cancel_token));
     }
     return futures;
 }

@@ -1322,15 +1322,28 @@ LoadArrowReaderFromRemote(const std::vector<std::string>& remote_files,
 void
 LoadFieldDatasFromRemote(const std::vector<std::string>& remote_files,
                          FieldDataChannelPtr channel,
-                         milvus::proto::common::LoadPriority priority) {
+                         milvus::proto::common::LoadPriority priority,
+                         folly::CancellationToken cancel_token) {
     try {
+        if (cancel_token.isCancellationRequested()) {
+            ThrowInfo(ErrorCode::FollyCancel,
+                      "LoadFieldDatasFromRemote cancelled");
+        }
         auto rcm = storage::RemoteChunkManagerSingleton::GetInstance()
                        .GetRemoteChunkManager();
-        auto codec_futures = storage::GetObjectData(
-            rcm.get(), remote_files, milvus::PriorityForLoad(priority));
+        auto codec_futures =
+            storage::GetObjectData(rcm.get(),
+                                   remote_files,
+                                   milvus::PriorityForLoad(priority),
+                                   true,
+                                   cancel_token);
         // Wait for all futures to ensure all threads complete
         auto codecs = storage::WaitAllFutures(std::move(codec_futures));
         for (auto& codec : codecs) {
+            if (cancel_token.isCancellationRequested()) {
+                ThrowInfo(ErrorCode::FollyCancel,
+                          "LoadFieldDatasFromRemote cancelled");
+            }
             auto field_data = codec->GetFieldData();
             channel->push(field_data);
         }

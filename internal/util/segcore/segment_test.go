@@ -4,20 +4,30 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/apache/arrow/go/v17/arrow"
+	"github.com/apache/arrow/go/v17/arrow/array"
+	"github.com/apache/arrow/go/v17/arrow/memory"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v2/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v2/schemapb"
 	"github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagecommon"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v2/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v2/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v2/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v2/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v2/proto/segcorepb"
+	"github.com/milvus-io/milvus/pkg/v2/util/merr"
 	"github.com/milvus-io/milvus/pkg/v2/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v2/util/typeutil"
 )
@@ -398,4 +408,118 @@ func TestConvertToSegcoreSegmentLoadInfo(t *testing.T) {
 		assert.Equal(t, 1, len(result.JsonKeyStatsLogs))
 		assert.NotNil(t, result.JsonKeyStatsLogs[400])
 	})
+}
+
+func TestGrowingSegmentLoadCanceled(t *testing.T) {
+	paramtable.Init()
+	dir := t.TempDir()
+	require.NoError(t, initcore.InitLocalArrowFileSystem(dir))
+	localDataRootPath := filepath.Join(dir, typeutil.QueryNodeRole)
+	initcore.InitLocalChunkManager(localDataRootPath)
+	require.NoError(t, initcore.InitMmapManager(paramtable.Get(), 1))
+	require.NoError(t, initcore.InitTieredStorage(paramtable.Get()))
+
+	// Prepare a real local StorageV3 manifest to exercise Go context
+	// cancellation propagation across cgo.Async -> AsyncSegmentLoad.
+	// Deterministic cancellation inside SegmentGrowingImpl::Load is covered
+	// by the C++ GTests in SegmentGrowingTest.cpp and SegmentGrowingStorageV2Test.cpp.
+	storageCfg := &indexpb.StorageConfig{StorageType: "local", RootPath: dir}
+	base := filepath.Join(dir, "insert_log/200/1/2002")
+	arrowSchema := arrow.NewSchema([]arrow.Field{
+		{Name: "0", Type: arrow.PrimitiveTypes.Int64},
+		{Name: "1", Type: arrow.PrimitiveTypes.Int64},
+		{Name: "100", Type: arrow.PrimitiveTypes.Int64},
+	}, nil)
+	writer, err := packed.NewFFIPackedWriter(base, 0, arrowSchema,
+		[]storagecommon.ColumnGroup{{Columns: []int{0, 1, 2}, GroupID: storagecommon.DefaultShortColumnGroupID}}, storageCfg, nil)
+	require.NoError(t, err)
+	builder := array.NewRecordBuilder(memory.DefaultAllocator, arrowSchema)
+	defer builder.Release()
+	for _, field := range builder.Fields() {
+		field.(*array.Int64Builder).AppendValues([]int64{1, 2, 3, 4, 5}, nil)
+	}
+	record := builder.NewRecord()
+	defer record.Release()
+	require.NoError(t, writer.WriteRecordBatch(record))
+	manifestPath, err := writer.Close()
+	require.NoError(t, err)
+
+	params := paramtable.Get()
+	oldType := params.CommonCfg.StorageType.SwapTempValue("local")
+	defer params.CommonCfg.StorageType.SwapTempValue(oldType)
+	oldPath := params.LocalStorageCfg.Path.SwapTempValue(dir)
+	defer params.LocalStorageCfg.Path.SwapTempValue(oldPath)
+
+	const collectionID int64 = 201
+	v3Schema := &schemapb.CollectionSchema{Name: "test-growing-cancel-v3", Fields: []*schemapb.FieldSchema{
+		{FieldID: 0, Name: "RowID", DataType: schemapb.DataType_Int64},
+		{FieldID: 1, Name: "Timestamp", DataType: schemapb.DataType_Int64},
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+	}}
+	v3Collection, err := segcore.CreateCCollection(&segcore.CreateCCollectionRequest{
+		CollectionID: collectionID,
+		Schema:       v3Schema,
+	})
+	require.NoError(t, err)
+	defer v3Collection.Release()
+
+	const wantRows int64 = 5
+	testCases := []struct {
+		name    string
+		makeCtx func() (context.Context, context.CancelFunc)
+		wantErr error
+	}{
+		{
+			name: "storage_v3_canceled",
+			makeCtx: func() (context.Context, context.CancelFunc) {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				return ctx, cancel
+			},
+			wantErr: context.Canceled,
+		},
+		{
+			name: "storage_v3_deadline_exceeded",
+			makeCtx: func() (context.Context, context.CancelFunc) {
+				return context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+			},
+			wantErr: context.DeadlineExceeded,
+		},
+	}
+
+	for i, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			segment, err := segcore.CreateCSegment(&segcore.CreateCSegmentRequest{
+				Collection:  v3Collection,
+				SegmentID:   int64(2000 + i),
+				SegmentType: segcore.SegmentTypeGrowing,
+				LoadInfo: &querypb.SegmentLoadInfo{
+					CollectionID:   collectionID,
+					PartitionID:    1,
+					SegmentID:      int64(2000 + i),
+					NumOfRows:      wantRows,
+					StorageVersion: storage.StorageV2,
+					ManifestPath:   manifestPath,
+				},
+			})
+			require.NoError(t, err)
+			defer segment.Release()
+
+			ctx, cancel := tc.makeCtx()
+			defer cancel()
+
+			err = segment.Load(ctx)
+			if err == nil {
+				// cgo.Async delivers C.future_cancel asynchronously from
+				// activeFutureManager, so the load executor may complete the
+				// tiny local manifest before cancellation arrives (same race
+				// documented in internal/util/cgo/futures_test.go).
+				require.Equal(t, wantRows, segment.RowNum())
+				return
+			}
+			require.ErrorIs(t, err, merr.ErrSegcoreFollyCancel)
+			require.True(t, errors.Is(err, tc.wantErr), "expected %v, got %v", tc.wantErr, err)
+			require.Equal(t, int64(0), segment.RowNum())
+		})
+	}
 }
