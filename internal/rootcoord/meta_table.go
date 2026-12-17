@@ -89,6 +89,7 @@ type IMetaTable interface {
 
 	AddCollection(ctx context.Context, coll *model.Collection) error
 	CompleteRestoreCollection(ctx context.Context, collectionID UniqueID) error
+	AbortRestoreCollection(ctx context.Context, collectionID UniqueID, ts Timestamp) error
 	DropCollection(ctx context.Context, collectionID UniqueID, ts Timestamp) error
 	RemoveCollection(ctx context.Context, collectionID UniqueID, ts Timestamp) error
 	// GetCollectionID retrieves the corresponding collectionID based on the collectionName.
@@ -722,6 +723,30 @@ func (mt *MetaTable) CompleteRestoreCollection(ctx context.Context, collectionID
 	return nil
 }
 
+// AbortRestoreCollection competes with CompleteRestoreCollection under the
+// same write lock. Only an unpublished target can lose its name and quota.
+func (mt *MetaTable) AbortRestoreCollection(ctx context.Context, collectionID UniqueID, ts Timestamp) error {
+	aborted := false
+	defer func() {
+		if aborted {
+			mt.collHooks.NotifyDropping(collectionID)
+		}
+	}()
+	mt.ddLock.Lock()
+	defer mt.ddLock.Unlock()
+	coll := mt.collID2Meta[collectionID]
+	if coll == nil || coll.State != pb.CollectionState_CollectionRestoring {
+		return nil
+	}
+	if err := mt.saveCollectionDroppingLocked(ctx, coll, ts); err != nil {
+		return err
+	}
+	mt.publishCollectionDroppingLocked(ctx, coll, coll.DBName, ts)
+	mt.names.removeIfMatched(coll.DBName, coll.Name, collectionID)
+	aborted = true
+	return nil
+}
+
 func (mt *MetaTable) DropCollection(ctx context.Context, collectionID UniqueID, ts Timestamp) error {
 	dbName, collectionName, dropped, err := mt.markCollectionDropping(ctx, collectionID, ts)
 	if err != nil || !dropped {
@@ -758,6 +783,12 @@ func (mt *MetaTable) markCollectionDropping(ctx context.Context, collectionID Un
 	if !ok || coll.State == pb.CollectionState_CollectionDropping {
 		return "", "", false, nil
 	}
+	mt.publishCollectionDroppingLocked(ctx, coll, dbName, ts)
+	return dbName, coll.Name, true, nil
+}
+
+func (mt *MetaTable) publishCollectionDroppingLocked(ctx context.Context, coll *model.Collection, dbName string, ts Timestamp) {
+	collectionID := coll.CollectionID
 	clone := coll.ShallowClone()
 	clone.State = pb.CollectionState_CollectionDropping
 	clone.UpdateTimestamp = ts
@@ -789,8 +820,6 @@ func (mt *MetaTable) markCollectionDropping(ctx context.Context, collectionID Un
 
 	mlog.Info(ctx, "drop collection from meta table", mlog.Int64("collection", collectionID),
 		mlog.String("state", coll.State.String()), mlog.Uint64("ts", ts))
-
-	return dbName, coll.Name, true, nil
 }
 
 // persistCollectionDropping shares ddLock so catalog writes for different
@@ -818,14 +847,18 @@ func (mt *MetaTable) persistCollectionDropping(ctx context.Context, collectionID
 	if err != nil {
 		return "", false, merr.Wrapf(err, "dbID not found for collection:%d", collectionID)
 	}
+	if err := mt.saveCollectionDroppingLocked(ctx, coll, ts); err != nil {
+		return "", false, err
+	}
+	return db.Name, true, nil
+}
+
+func (mt *MetaTable) saveCollectionDroppingLocked(ctx context.Context, coll *model.Collection, ts Timestamp) error {
 	clone := coll.ShallowClone()
 	clone.State = pb.CollectionState_CollectionDropping
 	clone.UpdateTimestamp = ts
 	ctx1 := contextutil.WithTenantID(ctx, Params.CommonCfg.ClusterName.GetValue())
-	if err := mt.catalog.AlterCollection(ctx1, coll, clone, metastore.MODIFY, ts, false); err != nil {
-		return "", false, err
-	}
-	return db.Name, true, nil
+	return mt.catalog.AlterCollection(ctx1, coll, clone, metastore.MODIFY, ts, false)
 }
 
 func (mt *MetaTable) removeAllNamesIfMatchedInternal(ctx context.Context, dbName string, collectionID UniqueID, names []string) {

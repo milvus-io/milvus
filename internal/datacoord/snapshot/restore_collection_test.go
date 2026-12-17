@@ -19,6 +19,7 @@ package snapshot
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -34,6 +35,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/rootcoord"
@@ -47,9 +49,104 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
+
+func TestRestoreSnapshotReplicationAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name                              string
+		replicating, replicable, external bool
+		roleErr, wantErr                  error
+	}{
+		{name: "local only", replicating: true, wantErr: merr.ErrOperationNotSupported},
+		{name: "standalone"},
+		{name: "replicable", replicating: true, replicable: true},
+		{name: "external", replicating: true, external: true},
+		{name: "unknown topology", roleErr: merr.ErrServiceUnavailable, wantErr: merr.ErrServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mockey.PatchConvey("check under the source lock before preparation and release rejected pins", t, func() {
+				ctx := t.Context()
+				source := NewReplicaSnapshotTestMeta(t)
+				data := ReplicaSnapshotTestData()
+				data.SnapshotInfo.Replicable = tc.replicable
+				require.NoError(t, source.SaveSnapshot(ctx, data))
+				api := &meta.CaptureBroadcastAPI{}
+				start := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(func(_ context.Context, keys ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
+					require.Equal(t, !tc.external, slices.Contains(keys, message.NewSharedSnapshotNameResourceKey(100, "snapshot")))
+					return api, nil
+				}).Build()
+				mockey.Mock((*rootcoord.Core).CheckRestoreTargetAbsent).Return(merr.ErrCollectionNotFound).Build()
+				body := &messagespb.RestoreSnapshotMessageBody{
+					CollectionHeader: &message.CreateCollectionMessageHeader{CollectionId: 200},
+					Collection:       &message.CreateCollectionRequest{VirtualChannelNames: []string{"target"}},
+				}
+				prepare := mockey.Mock((*rootcoord.Core).PrepareRestoreCollection).Return(body, func() {}, nil).Build()
+				mockey.Mock((*restoreAllocatorTarget).AllocID).Return(int64(77), nil).Build()
+				sm := &Manager{snapshotMeta: source, meta: NewRestoreAbsentTargetMeta(), CollectionRestorer: &rootcoord.Core{}, Allocator: &restoreAllocatorTarget{}}
+				sm.IsReplicatingCluster = func(ctx context.Context) (bool, error) {
+					require.False(t, tc.external)
+					require.Equal(t, 1, start.Times())
+					pinned, err := source.HasActivePins(ctx, 100, "snapshot")
+					require.NoError(t, err)
+					require.True(t, pinned)
+					return tc.replicating, tc.roleErr
+				}
+				var id int64
+				var err error
+				if tc.external {
+					id, err = sm.broadcastRestoreCollection(ctx, data, "snapshot", 100, "target", "default", 0, true, "s3://bucket/root/snapshots/100/metadata/9001.json", "")
+				} else {
+					id, err = sm.RestoreSnapshot(ctx, 100, "snapshot", "target", "default",
+						func(context.Context, int64, string, string, string) (broadcaster.BroadcastAPI, error) {
+							return &meta.CaptureBroadcastAPI{}, nil
+						}, nil, nil, nil)
+				}
+				if tc.wantErr == nil {
+					require.NoError(t, err)
+					require.EqualValues(t, 77, id)
+					require.NotNil(t, api.Captured)
+					header := message.MustAsBroadcastRestoreSnapshotMessageV2(api.Captured).Header()
+					require.EqualValues(t, 9001, header.GetSnapshotId())
+					if tc.external {
+						require.NotEmpty(t, header.GetSnapshotFingerprint())
+					} else {
+						require.True(t, source.IsPinActive(header.GetPinId()))
+					}
+					return
+				}
+				require.ErrorIs(t, err, tc.wantErr)
+				if tc.roleErr == nil {
+					require.Equal(t, merr.InputError, merr.GetErrorType(err))
+					require.ErrorContains(t, err, "restoring local-only snapshot snapshot is not supported on a replicating cluster")
+				}
+				require.Zero(t, id)
+				require.Zero(t, prepare.Times())
+				require.Nil(t, api.Captured)
+				stored, err := metastore.ListValues[*datapb.SnapshotInfo](ctx, source.catalog, metastore.SnapshotType, nil)
+				require.NoError(t, err)
+				require.Len(t, stored, 1)
+				require.Empty(t, stored[0].GetPinIds())
+			})
+		})
+	}
+}
+
+func TestRestoreReplicationRequiresCurrentGeneration(t *testing.T) {
+	ctx := t.Context()
+	source := NewReplicaSnapshotTestMeta(t)
+	data := ReplicaSnapshotTestData()
+	data.SnapshotInfo.Replicable = true
+	require.NoError(t, source.SaveSnapshot(ctx, data))
+	sm := &Manager{snapshotMeta: source, IsReplicatingCluster: func(context.Context) (bool, error) { return true, nil }}
+	require.ErrorIs(t, sm.checkRestoreReplication(ctx, 100, "absent", data.SnapshotInfo), merr.ErrSnapshotNotFound)
+	require.ErrorIs(t, sm.checkRestoreReplication(ctx, 100, "snapshot", &datapb.SnapshotInfo{Id: 9002, Replicable: true}), merr.ErrOperationNotSupported)
+	sm.snapshotMeta = nil
+	require.NoError(t, sm.checkRestoreReplication(ctx, 100, "snapshot", data.SnapshotInfo))
+	require.ErrorIs(t, sm.checkRestoreReplication(ctx, 100, "snapshot", &datapb.SnapshotInfo{Id: 9001}), merr.ErrOperationNotSupported)
+}
 
 func TestRestoreCollectionUsesOneBroadcast(t *testing.T) {
 	mockey.PatchConvey("one durable creation recipe", t, func() {
@@ -542,5 +639,68 @@ func TestRestoreIndexPersistencePrecedesCopyJob(t *testing.T) {
 		create.Return(nil)
 		require.NoError(t, manager.ApplyRestoreCollection(t.Context(), result))
 		require.Equal(t, 1, restore.Times())
+	})
+}
+
+func TestApplyRestoreCollectionPermanentFailureReplay(t *testing.T) {
+	mockey.PatchConvey("missing replica generation persists Failed and retries cleanup only", t, func() {
+		ctx := t.Context()
+		source := NewReplicaSnapshotTestMeta(t)
+		catalog := source.catalog
+		m := NewRestoreAbsentTargetMeta()
+		indexes, err := index.NewIndexMeta(ctx, catalog, []int64{200})
+		require.NoError(t, err)
+		copies, err := copysegment.NewCopySegmentMeta(ctx, catalog, m, indexes, source, nil)
+		require.NoError(t, err)
+		sm := &Manager{snapshotMeta: source, copySegmentMeta: copies, IndexMeta: indexes, CollectionRestorer: &rootcoord.Core{}}
+		apply := mockey.Mock((*rootcoord.Core).ApplyRestoreCollection).Return(nil).Build()
+		abort := mockey.Mock((*rootcoord.Core).AbortRestoreCollection).Return(merr.ErrServiceUnavailable).Build()
+		body := &messagespb.RestoreSnapshotMessageBody{
+			Collection: &message.CreateCollectionRequest{CollectionID: 200},
+			Indexes:    []*indexpb.FieldIndex{model.MarshalIndexModel(&model.Index{CollectionID: 200, IndexID: 501, FieldID: 101, IndexName: "restored"})},
+		}
+		raw := message.NewRestoreSnapshotMessageBuilderV2().WithHeader(&message.RestoreSnapshotMessageHeader{
+			SourceCollectionId: 100, SnapshotName: "missing", SnapshotId: 9001, CollectionId: 200, JobId: 77, PinId: 55,
+		}).WithBody(body).WithBroadcast([]string{"target"}).MustBuildBroadcast().WithBroadcastID(10)
+		replica := raw.SplitIntoMutableMessage()[0].WithReplicateHeader(&message.ReplicateHeader{
+			ClusterID: "primary", MessageID: rmq.NewRmqID(2), LastConfirmedMessageID: rmq.NewRmqID(1), TimeTick: 1000,
+		}).WithTimeTick(123).WithLastConfirmed(rmq.NewRmqID(1)).IntoImmutableMessage(rmq.NewRmqID(2))
+		result := message.BroadcastResultRestoreSnapshotMessageV2{
+			Message: message.MustAsBroadcastRestoreSnapshotMessageV2(replica.IntoBroadcastMutableMessage()),
+			Results: map[string]*message.AppendResult{"target": {TimeTick: 123}},
+		}
+		mark := mockey.Mock((*index.IndexMeta).MarkIndexAsDeleted).Return(merr.ErrServiceUnavailable).Build()
+		require.ErrorIs(t, sm.ApplyRestoreCollection(ctx, result), merr.ErrServiceUnavailable)
+		require.Len(t, indexes.GetIndexesForCollection(200, ""), 1)
+		require.Zero(t, abort.Times())
+		mark.UnPatch()
+
+		// Reload the failed Job from the catalog before replaying the same WAL entry.
+		sm.copySegmentMeta, err = copysegment.NewCopySegmentMeta(ctx, catalog, m, indexes, source, nil)
+		require.NoError(t, err)
+		failed := sm.copySegmentMeta.GetJob(ctx, 77)
+		require.NotNil(t, failed)
+		require.True(t, failed.(*copysegment.Job).GetCreatesCollection())
+		require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobFailed, failed.GetState())
+		require.EqualValues(t, 55, failed.GetPinId())
+		require.ErrorIs(t, sm.ApplyRestoreCollection(ctx, result), merr.ErrServiceUnavailable)
+		require.Empty(t, indexes.GetIndexesForCollection(200, ""))
+		require.Equal(t, 1, abort.Times())
+		unpin := mockey.Mock((*Manager).UnpinSnapshotData).Return(merr.ErrServiceUnavailable).Build()
+		require.ErrorIs(t, sm.ApplyRestoreCollection(ctx, result), merr.ErrServiceUnavailable)
+		require.Equal(t, 1, abort.Times())
+		unpin.UnPatch()
+		abort.Return(nil)
+		recreate := mockey.Mock((*index.IndexMeta).CreateIndex).Return(merr.ErrServiceInternal).Build()
+		for range 2 {
+			require.NoError(t, sm.ApplyRestoreCollection(ctx, result))
+		}
+		require.Equal(t, 1, apply.Times())
+		require.Equal(t, 2, abort.Times())
+		require.Zero(t, recreate.Times())
+		state, err := sm.GetRestoreState(ctx, 77)
+		require.NoError(t, err)
+		require.Equal(t, datapb.RestoreSnapshotState_RestoreSnapshotFailed, state.GetState())
+		require.Contains(t, state.GetReason(), "failed to pin restore snapshot")
 	})
 }

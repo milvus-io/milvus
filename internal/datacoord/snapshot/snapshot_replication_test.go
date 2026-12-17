@@ -47,13 +47,13 @@ func TestReplicatedSnapshotIdentityAndReadiness(t *testing.T) {
 		sm := NewSnapshotManager(collections, m, nil, &restoreAllocatorTarget{}, &restoreHandlerTarget{}, nil, nil, nil)
 		positions := []*msgpb.MsgPosition{{ChannelName: "secondary_100v0", Timestamp: 22}}
 		for range 2 {
-			_, err := sm.CreateSnapshotWithID(t.Context(), 100, "snapshot", "", 0, positions, 9001, nil)
+			_, err := sm.CreateSnapshotWithID(t.Context(), 100, "snapshot", "", 0, positions, 9001, nil, true)
 			require.ErrorIs(t, err, merr.ErrServiceNotReady)
 		}
 		require.Zero(t, generated.Times(), "pending Restore data must not be omitted from a new snapshot")
 		collections.AddCollection(&meta.CollectionInfo{ID: 100, State: etcdpb.CollectionState_CollectionCreated})
-		for range 3 {
-			id, err := sm.CreateSnapshotWithID(t.Context(), 100, "snapshot", "", 0, positions, 9001, nil)
+		for _, replicable := range []bool{true, true, false} {
+			id, err := sm.CreateSnapshotWithID(t.Context(), 100, "snapshot", "", 0, positions, 9001, nil, replicable)
 			require.NoError(t, err)
 			require.EqualValues(t, 9001, id)
 		}
@@ -63,8 +63,9 @@ func TestReplicatedSnapshotIdentityAndReadiness(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, persisted, 1)
 		require.EqualValues(t, 9001, persisted[0].GetId())
+		require.True(t, persisted[0].GetReplicable(), "replay preserves the original generation flag")
 		require.Equal(t, datapb.SnapshotState_SnapshotStateCommitted, persisted[0].GetState())
-		_, err = sm.CreateSnapshotWithID(t.Context(), 100, "snapshot", "", 0, positions, 9002, nil)
+		_, err = sm.CreateSnapshotWithID(t.Context(), 100, "snapshot", "", 0, positions, 9002, nil, true)
 		require.ErrorIs(t, err, merr.ErrDataIntegrity)
 	})
 }
@@ -72,11 +73,15 @@ func TestReplicatedSnapshotIdentityAndReadiness(t *testing.T) {
 func TestReplicatedSnapshotTransientAdmissionErrors(t *testing.T) {
 	mockey.PatchConvey("lookup and collection readiness failures remain retriable", t, func() {
 		sm := NewSnapshotManager(meta.NewMetaWithCollections(), NewReplicaSnapshotTestMeta(t), nil, nil, nil, nil, nil, nil)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		_, err := sm.CreateSnapshotWithID(ctx, 100, "snapshot", "", 0, nil, 9001, nil, true)
+		require.ErrorIs(t, err, context.Canceled)
 		lookup := mockey.Mock((*SnapshotMeta).GetSnapshot).Return(nil, merr.ErrServiceUnavailable).Build()
-		_, err := sm.CreateSnapshotWithID(t.Context(), 100, "snapshot", "", 0, nil, 9001, nil)
+		_, err = sm.CreateSnapshotWithID(t.Context(), 100, "snapshot", "", 0, nil, 9001, nil, true)
 		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
 		lookup.UnPatch()
-		_, err = sm.CreateSnapshotWithID(t.Context(), 100, "snapshot", "", 0, nil, 9001, nil)
+		_, err = sm.CreateSnapshotWithID(t.Context(), 100, "snapshot", "", 0, nil, 9001, nil, true)
 		require.ErrorIs(t, err, merr.ErrServiceNotReady)
 	})
 }

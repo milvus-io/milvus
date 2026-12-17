@@ -71,7 +71,7 @@ func (c *Callbacks) CreateSnapshotV2AckCallback(ctx context.Context, result mess
 	var err error
 	if header.GetSnapshotId() != 0 {
 		snapshotID, err = c.SnapshotManager.(*snapshot.Manager).CreateSnapshotWithID(ctx, header.CollectionId,
-			header.Name, header.Description, header.CompactionProtectionSeconds, positions, header.GetSnapshotId(), acks)
+			header.Name, header.Description, header.CompactionProtectionSeconds, positions, header.GetSnapshotId(), acks, !result.Message.IsUnreplicable())
 	} else {
 		snapshotID, err = c.SnapshotManager.CreateSnapshot(ctx, header.CollectionId, header.Name, header.Description, header.CompactionProtectionSeconds, positions)
 	}

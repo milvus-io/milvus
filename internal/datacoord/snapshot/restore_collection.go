@@ -48,6 +48,7 @@ type RestoreCollectionManager interface {
 	PrepareRestoreCollection(context.Context, *milvuspb.CreateCollectionRequest, []string, bool) (*messagespb.RestoreSnapshotMessageBody, func(), error)
 	ApplyRestoreCollection(context.Context, message.BroadcastResultRestoreSnapshotMessageV2) error
 	CompleteRestoreCollection(context.Context, int64) error
+	AbortRestoreCollection(context.Context, int64) error
 	IsCollectionDropped(context.Context, int64) (bool, error)
 	CheckRestoreTargetAbsent(context.Context, string, string) error
 }
@@ -81,6 +82,11 @@ func (sm *Manager) broadcastRestoreCollection(ctx context.Context, snapshot *sna
 		return 0, err
 	}
 	defer b.Close()
+	if !external && sm.IsReplicatingCluster != nil {
+		if err := sm.checkRestoreReplication(ctx, sourceID, name, snapshot.SnapshotInfo); err != nil {
+			return 0, err
+		}
+	}
 	if err := sm.CollectionRestorer.CheckRestoreTargetAbsent(ctx, db, target); !errors.Is(err, merr.ErrCollectionNotFound) {
 		return 0, err
 	}
@@ -146,7 +152,57 @@ func (sm *Manager) broadcastRestoreCollection(ctx context.Context, snapshot *sna
 	return jobID, nil
 }
 
+// The shared cluster and snapshot-name locks keep the topology and generation
+// stable between this check and broadcast. Historical local snapshots lack the flag.
+func (sm *Manager) checkRestoreReplication(ctx context.Context, sourceID int64, name string, info *datapb.SnapshotInfo) error {
+	replicating, err := sm.IsReplicatingCluster(ctx)
+	if err != nil || !replicating {
+		return err
+	}
+	current := info
+	if sm.snapshotMeta != nil {
+		current, err = sm.snapshotMeta.GetSnapshot(ctx, sourceID, name)
+		if err != nil {
+			return err
+		}
+	}
+	if current.GetId() != info.GetId() || !current.GetReplicable() {
+		return merr.WrapErrAsInputError(merr.WrapErrOperationNotSupportedMsg(
+			"restoring local-only snapshot %s is not supported on a replicating cluster", name))
+	}
+	return nil
+}
+
+func (sm *Manager) failedRestoreJob(ctx context.Context, jobID int64) copysegment.CopySegmentJob {
+	if sm.copySegmentMeta != nil {
+		if job := sm.copySegmentMeta.GetJob(ctx, jobID); job != nil && job.GetState() == datapb.CopySegmentJobState_CopySegmentJobFailed {
+			return job
+		}
+	}
+	return nil
+}
+
+func (sm *Manager) abortFailedRestoreCollection(ctx context.Context, collectionID int64) error {
+	if sm.IndexMeta != nil {
+		if err := sm.IndexMeta.MarkIndexAsDeleted(ctx, collectionID, nil); err != nil {
+			return err
+		}
+	}
+	return sm.CollectionRestorer.AbortRestoreCollection(ctx, collectionID)
+}
+
 func (sm *Manager) ApplyRestoreCollection(ctx context.Context, result message.BroadcastResultRestoreSnapshotMessageV2) error {
+	h := result.Message.Header()
+	// A crash after persisting Failed can replay this callback even after the
+	// target has been swept. Never recreate the collection or its indexes.
+	if failed := sm.failedRestoreJob(ctx, h.GetJobId()); failed != nil {
+		if failed.GetPinId() > 0 {
+			if err := sm.UnpinSnapshotData(ctx, failed.GetPinId()); err != nil {
+				return err
+			}
+		}
+		return sm.abortFailedRestoreCollection(ctx, h.GetCollectionId())
+	}
 	if err := sm.CollectionRestorer.ApplyRestoreCollection(ctx, result); err != nil {
 		return err
 	}
@@ -161,10 +217,12 @@ func (sm *Manager) ApplyRestoreCollection(ctx context.Context, result message.Br
 			starts[channel] = position.TimeTick
 		}
 	}
-	h := result.Message.Header()
 	_, err := sm.restoreData(ctx, h.GetSourceCollectionId(), h.GetSnapshotName(), h.GetSnapshotS3Location(), h.GetCollectionId(),
 		h.GetJobId(), h.GetPinId(), h.GetExternal(), h.GetExternalSpec(), h.GetSnapshotFingerprint(),
 		&restorePublication{starts: starts, createsCollection: true, replicated: result.Message.ReplicateHeader() != nil, snapshotID: h.GetSnapshotId()})
+	if err == nil && sm.failedRestoreJob(ctx, h.GetJobId()) != nil {
+		return sm.abortFailedRestoreCollection(ctx, h.GetCollectionId())
+	}
 	return err
 }
 

@@ -75,6 +75,20 @@ behavior, and standalone Delete keeps its namespace routing. See the
 
 Current producers explicitly mark BatchUpdateManifest, RefreshExternalCollection and ManualFlush with `Unreplicable` (`_ur`). New CreateSnapshot, DropSnapshot and creation-bearing RestoreSnapshot messages replicate through the ordinary DDL path. Their historical WAL records already carrying `_ur` remain skipped; enabling this protocol does not retroactively copy old local snapshots. A zero SnapshotID retains legacy callback allocation. Both clusters' coordinators and the receiving replication path must support the new identity and restore-creation contract before using it. Segment/log/compaction-plan identities remain local, as with ordinary independently materialized replicated data.
 
+The CreateSnapshot callback stores `SnapshotInfo.Replicable` in the catalog and
+object metadata only for a nonzero WAL SnapshotID without `_ur`. Historical
+snapshots default to false. On a replicating cluster, RestoreSnapshot checks
+the current local generation under SharedSnapshotName before preparing the
+target. An ID mismatch or a local-only generation returns
+`ErrOperationNotSupported`. An unknown topology also stops admission. External
+restores use the fingerprint of their self-contained bundle.
+
+For a creation-bearing RestoreSnapshot, a permanent source failure leaves a
+queryable Failed Job. `AbortRestoreCollection` moves the unpublished target to
+Dropping and releases its name and quota. Replay resumes cleanup by ID without
+creating the target again. Asynchronous failures wait for failed tasks to
+finish cleanup. A later replicated DropCollection can proceed idempotently.
+
 ## Data Lifecycle Ordering Invariants
 
 All TimeTick comparisons are within the same PChannel.
