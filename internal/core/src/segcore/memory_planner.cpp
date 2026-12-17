@@ -354,7 +354,8 @@ LoadWithStrategy(const std::vector<std::string>& remote_files,
 
 std::vector<CellLoadBatch>
 PlanCellLoadBatches(std::vector<CellSpec> cell_specs,
-                    const int64_t memory_limit) {
+                    const int64_t memory_limit,
+                    size_t finalization_scratch_bytes) {
     if (cell_specs.empty()) {
         return {};
     }
@@ -381,21 +382,12 @@ PlanCellLoadBatches(std::vector<CellSpec> cell_specs,
         static_cast<size_t>(std::max<int64_t>(memory_limit, 1));
     std::vector<CellLoadBatch> batches;
     CellLoadBatch current{};
+    CellBatchSizer sizer(batch_limit_bytes, finalization_scratch_bytes);
 
     for (const auto& spec : cell_specs) {
         const auto cell_loading_overhead_bytes = CellLoadingOverheadBytes(spec);
-        const bool batch_full =
-            current.batch_loading_overhead_bytes > batch_limit_bytes ||
-            cell_loading_overhead_bytes >
-                batch_limit_bytes -
-                    std::min(current.batch_loading_overhead_bytes,
-                             batch_limit_bytes);
-        const bool should_split =
-            !current.cells.empty() &&
-            (spec.file_idx != current.file_idx ||
-             spec.local_rg_offset != current.rg_offset + current.rg_count ||
-             batch_full);
-        if (should_split) {
+        if (sizer.StartsBatch(spec, cell_loading_overhead_bytes) &&
+            !current.cells.empty()) {
             batches.push_back(std::move(current));
             current = {};
         }
@@ -404,7 +396,7 @@ PlanCellLoadBatches(std::vector<CellSpec> cell_specs,
             current.rg_offset = spec.local_rg_offset;
             current.rg_count = 0;
             current.batch_loaded_memory_bytes = 0;
-            current.batch_loading_overhead_bytes = 0;
+            current.batch_loading_overhead_bytes = finalization_scratch_bytes;
         }
         current.rg_count += spec.rg_count;
         current.batch_loaded_memory_bytes += spec.memory_size;
@@ -474,9 +466,11 @@ LoadCellBatchesAsync(OpContext* op_ctx,
                      BatchReaderFactory reader_factory,
                      int64_t memory_limit,
                      proto::common::LoadPriority priority,
-                     CellFinalizeFunc finalize_cell) {
+                     CellFinalizeFunc finalize_cell,
+                     size_t finalization_scratch_bytes) {
     const auto cell_count = cell_specs.size();
-    auto batches = PlanCellLoadBatches(std::move(cell_specs), memory_limit);
+    auto batches = PlanCellLoadBatches(
+        std::move(cell_specs), memory_limit, finalization_scratch_bytes);
     if (batches.empty()) {
         co_return std::vector<LoadedCellBatch>{};
     }

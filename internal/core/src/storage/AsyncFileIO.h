@@ -18,6 +18,8 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
+#include "storage/LoadPriority.h"
 
 #include "folly/CancellationToken.h"
 #include "folly/coro/Task.h"
@@ -68,7 +70,8 @@ class AsyncFileIO {
           size_t bytes,
           size_t offset,
           io::Priority priority,
-          folly::CancellationToken token);
+          folly::CancellationToken token,
+          std::optional<LoadOrder> order = std::nullopt);
 
     ~AsyncFileIO();
 

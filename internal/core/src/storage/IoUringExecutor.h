@@ -18,7 +18,7 @@
 
 #ifdef __linux__
 #include <memory>
-#include "pb/common.pb.h"
+#include "storage/LoadPriority.h"
 #include <liburing.h>
 #include "folly/CancellationToken.h"
 #include "folly/coro/Task.h"
@@ -48,7 +48,7 @@ class IoUringExecutor {
     folly::coro::Task<int>
     Submit(io_uring_sqe sqe,
            folly::CancellationToken token,
-           proto::common::LoadPriority priority = proto::common::HIGH);
+           LoadOrder order = {});
 
  private:
     struct Impl;

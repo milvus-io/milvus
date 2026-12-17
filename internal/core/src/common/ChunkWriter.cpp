@@ -892,7 +892,7 @@ create_chunk_buffer(const FieldMeta& field_meta,
                     const std::string& file_path,
                     proto::common::LoadPriority load_priority,
                     MmapChunkWritebackMode writeback_mode,
-                    const folly::CancellationToken& token) {
+                    const ChunkWriteContext& context) {
     auto cw = create_chunk_writer(field_meta);
     auto [size, row_nums] = cw->calculate_size(array_vec);
     size_t aligned_size = (size + ChunkTarget::ALIGNED_SIZE - 1) &
@@ -911,7 +911,7 @@ create_chunk_buffer(const FieldMeta& field_meta,
                                                         aligned_size,
                                                         io_prio,
                                                         writeback_mode,
-                                                        token);
+                                                        context);
         target = mmap_target;
     }
     target->keep_alive(cw);
@@ -958,14 +958,14 @@ create_chunk(const FieldMeta& field_meta,
              const std::string& file_path,
              proto::common::LoadPriority load_priority,
              MmapChunkWritebackMode writeback_mode,
-             const folly::CancellationToken& token) {
+             const ChunkWriteContext& context) {
     auto buffer = create_chunk_buffer(field_meta,
                                       array_vec,
                                       mmap_populate,
                                       file_path,
                                       load_priority,
                                       writeback_mode,
-                                      token);
+                                      context);
     return make_chunk_from_buffer(field_meta, buffer, 0);
 }
 
@@ -977,7 +977,7 @@ create_group_chunk(const std::vector<FieldId>& field_ids,
                    const std::string& file_path,
                    proto::common::LoadPriority load_priority,
                    MmapChunkWritebackMode writeback_mode,
-                   const folly::CancellationToken& token) {
+                   const ChunkWriteContext& context) {
     std::vector<std::shared_ptr<ChunkWriterBase>> cws;
     cws.reserve(field_ids.size());
     size_t total_aligned_size = 0, final_row_nums = 0;
@@ -1023,7 +1023,7 @@ create_group_chunk(const std::vector<FieldId>& field_ids,
             total_aligned_size,
             storage::io::GetPriorityFromLoadPriority(load_priority),
             writeback_mode,
-            token);
+            context);
         target = mmap_target;
     }
     for (size_t i = 0; i < field_ids.size(); i++) {

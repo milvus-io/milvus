@@ -35,6 +35,7 @@ class WriteRateLimiterTestAccessor {
     Seed(WriteRateLimiter& limiter, size_t bytes) {
         std::lock_guard lock(limiter.mutex_);
         limiter.available_bytes_ = bytes;
+        limiter.advance_bytes_ = 0;
         limiter.last_refill_time_ = std::chrono::steady_clock::now();
     }
 };
@@ -138,14 +139,14 @@ TEST_F(WriteAdmissionTest, RateTimerRefillsAndReturnsAlignedPartialGrant) {
 TEST_F(WriteAdmissionTest, RateRetryExhaustionAllowsOversizedAlignedWrite) {
     // Even a full bucket cannot supply an aligned block. Both paths must
     // eventually force progress rather than wait forever for an impossible grant.
-    limiter_.Configure(1000, 1, 1, 1, 1, 1);
     for (const bool asynchronous : {false, true}) {
+        limiter_.Configure(1000, 1, 1, 1, 1, 1);
         WriteRateLimiter::WaitState state;
         const auto granted =
             asynchronous
                 ? blockingWait(limiter_.AcquireAsync(8192, state, 4096))
                 : limiter_.AcquireWithWait(8192, state, 4096);
-        EXPECT_EQ(granted, 8192);
+        EXPECT_EQ(granted, 4096);
         EXPECT_EQ(state.empty_loops, 0);
         EXPECT_EQ(state.total_wait_us, 0);
     }
@@ -170,6 +171,26 @@ TEST_F(WriteAdmissionTest,
             EXPECT_EQ(state.total_wait_us, 0);
         }
     }
+}
+
+TEST_F(WriteAdmissionTest, ConcurrentWaitersShareOneRateAdvance) {
+    limiter_.Configure(60000000, 4096, 4096, 1, 1, 1);
+    WriteRateLimiter::WaitState state{20, 0};
+    EXPECT_EQ(limiter_.AcquireWithWait(1 << 20, state, 4096), 60 * 4096);
+    folly::CancellationSource cancel;
+    folly::ManualExecutor worker;
+    state = {20, 0};
+    auto next =
+        folly::coro::co_withExecutor(
+            &worker,
+            limiter_.AcquireAsync(
+                1 << 20, state, 4096, Priority::MIDDLE, cancel.getToken()))
+            .start();
+    worker.drain();
+    EXPECT_FALSE(next.isReady());
+    cancel.requestCancellation();
+    worker.drain();
+    EXPECT_THROW(std::move(next).get(), folly::OperationCancelled);
 }
 
 TEST_F(WriteAdmissionTest, PreCancelledRequestsDoNotConsumeRateTokens) {
