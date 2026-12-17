@@ -7,8 +7,10 @@
 asynchronous rate waits described in
 [Async waiting for local writes](20261117-async-local-write-admission.md).
 
-QueryNode initializes and watches this setting through its existing disk-write
-configuration path. Invalid values are rejected before changing writer settings.
+QueryNode initializes all disk-write settings at startup. Changes to
+`common.diskWriteBackend` and `common.diskWriteLowPriorityIdle` refresh only
+the async write settings, preserving the worker pool and available rate tokens.
+An invalid backend leaves both settings unchanged.
 Each writer captures the backend when opened; configuration changes affect new
 writers. `common.diskWriteMode` independently selects buffered or direct I/O.
 The synchronous FileWriter retains its syscall path. File-backed ChunkTarget
@@ -124,9 +126,16 @@ boolean expansion are deferred until block assembly. Legacy ARRAY payloads use
 one plan entry per field. The plan locates the first row of each block using the
 existing offset table and reads the prepared rows directly into staging buffers.
 
-`release()` is the synchronous wait boundary. The plan fills at most two aligned
-1 MiB staging buffers and invokes `PositionedFileWriter::WriteAtAsync` for an
-io_uring backend. Each batch drains all requests before reporting failures or
+`release()` is the synchronous wait boundary. The plan processes 1 MiB blocks.
+When a block lies within one contiguous source or owned metadata range, the
+writer can borrow its bytes until completion. Direct I/O additionally requires
+4 KiB alignment of the address, file offset and length. Blocks that cross ranges,
+need conversion or zero filling, or lack alignment use staging buffers allocated
+on demand and reused across batches.
+
+The io_uring backend submits up to two blocks per batch via
+`PositionedFileWriter::WriteAtAsync`, including borrowed blocks.
+Each batch drains all requests before reporting failures or
 reusing its buffers. The pool backend, including unavailable-uring fallback,
 uses synchronous `WriteAt` on the current caller: chunk finalization may already
 occupy the only local I/O worker, so submitting back to that pool and waiting
@@ -140,9 +149,9 @@ population. A failed write, sync or mapping leaves the target owning cleanup.
 The two-block bound covers staging buffers only, not retained Arrow inputs,
 writer preparation state, plan descriptors or copied metadata. Translator
 loading estimates additionally reserve staging memory for file-backed materialization;
-existing source/serialization estimates remain estimates. The first version
-assembles all blocks into staging buffers, including contiguous input; it does
-not claim zero-copy I/O or a measured throughput gain.
+the estimate still reserves two blocks even if all writes borrow source data.
+Skipping the staging copy does not eliminate kernel copies or guarantee a
+throughput gain.
 
 Historical validation on 2026-11-26: the standalone production-source executable
 passed 136 tests in eight suites, including real io_uring, immediate-versus-plan
