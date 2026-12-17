@@ -42,7 +42,7 @@ class ChunkTarget {
     write(const void* data, size_t size) = 0;
 
     // Stable sources may be borrowed by a planning target. Their owners must
-    // be retained with keep_alive until release has completed all writes.
+    // stay alive until release has completed all writes.
     virtual void
     write_view(const void* data, size_t size) {
         write(data, size);
@@ -88,8 +88,12 @@ class MmapChunkTarget : public ChunkTarget {
                              size_t cap,
                              storage::io::Priority io_prio,
                              MmapChunkWritebackMode writeback_mode =
-                                 MmapChunkWritebackMode::Disabled)
-        : file_path_(std::move(file_path)), cap_(cap), populate_(populate) {
+                                 MmapChunkWritebackMode::Disabled,
+                             folly::CancellationToken token = {})
+        : token_(std::move(token)),
+          file_path_(std::move(file_path)),
+          cap_(cap),
+          populate_(populate) {
         file_writer_ = std::make_unique<storage::PositionedFileWriter>(
             file_path_, cap_, io_prio);
         if (writeback_mode == MmapChunkWritebackMode::FdatasyncOnFinish) {
@@ -135,6 +139,7 @@ class MmapChunkTarget : public ChunkTarget {
     flush();
 
     std::unique_ptr<storage::PositionedFileWriter> file_writer_{nullptr};
+    folly::CancellationToken token_;
     std::optional<ChunkWritePlan> plan_{std::in_place};
     std::string file_path_{};
     size_t cap_{0};

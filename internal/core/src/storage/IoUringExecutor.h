@@ -18,6 +18,7 @@
 
 #ifdef __linux__
 #include <memory>
+#include "pb/common.pb.h"
 #include <liburing.h>
 #include "folly/CancellationToken.h"
 #include "folly/coro/Task.h"
@@ -25,7 +26,7 @@
 namespace milvus::storage {
 
 /** @brief Owns a native ring driven by a ScopedEventBaseThread.
- * At most 64 requests are retained. Callers must finish all Submit tasks before
+ * At most 64 requests are in flight. Callers must finish all Submit tasks before
  * destruction, which must happen outside the event thread.
  */
 class IoUringExecutor {
@@ -33,7 +34,7 @@ class IoUringExecutor {
     explicit IoUringExecutor(int (*submit)(io_uring*) = nullptr);
     ~IoUringExecutor();
 
-    // Initialize once before Submit; returns negative errno from ring setup or eventfd registration.
+    // Initialize once before Submit; returns negative errno from ring setup, opcode probe or eventfd registration.
     // Other initialization failures throw typed errors and are cleaned up by RAII.
     int
     Init(int (*register_eventfd)(io_uring*, int) = nullptr);
@@ -45,7 +46,9 @@ class IoUringExecutor {
      * and must survive until completion. Cancellation cannot release submitted I/O.
      */
     folly::coro::Task<int>
-    Submit(io_uring_sqe sqe, folly::CancellationToken token);
+    Submit(io_uring_sqe sqe,
+           folly::CancellationToken token,
+           proto::common::LoadPriority priority = proto::common::HIGH);
 
  private:
     struct Impl;

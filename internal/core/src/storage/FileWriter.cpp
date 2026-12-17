@@ -120,12 +120,13 @@ PositionedWriteWithRateLimit(int fd,
                              size_t alignment_bytes,
                              const void* data,
                              size_t nbyte,
-                             size_t file_offset) {
+                             size_t file_offset,
+                             const folly::CancellationToken& token = {}) {
     size_t bytes_to_write = nbyte;
     io::WriteRateLimiter::WaitState wait_state;
     while (bytes_to_write != 0) {
         const auto allowed_bytes = rate_limiter.AcquireWithWait(
-            bytes_to_write, wait_state, alignment_bytes, priority);
+            bytes_to_write, wait_state, alignment_bytes, priority, token);
         if (!PWriteAll(fd, data, allowed_bytes, file_offset)) {
             ThrowInfo(ErrorCode::FileWriteFailed,
                       "Failed to write to file: {}, error: {}",
@@ -216,8 +217,13 @@ size_t
 io::WriteRateLimiter::AcquireWithWait(size_t bytes,
                                       WaitState& state,
                                       size_t alignment_bytes,
-                                      Priority priority) {
+                                      Priority priority,
+                                      const folly::CancellationToken& token) {
     while (bytes != 0) {
+        if (token.isCancellationRequested())
+            ThrowInfo(
+                ErrorCode::FollyCancel,
+                "Positioned write cancelled while waiting for rate limit");
         const auto allowed = Acquire(bytes, alignment_bytes, priority);
         if (allowed != 0) {
             return allowed;
@@ -604,29 +610,6 @@ PositionedFileWriter::Cleanup() noexcept {
 }
 
 void
-PositionedFileWriter::WriteBufferedAt(size_t file_offset,
-                                      const void* data,
-                                      size_t size) {
-    PositionedWriteWithRateLimit(
-        fd_, filename_, rate_limiter_, priority_, 1, data, size, file_offset);
-}
-
-void
-PositionedFileWriter::WriteDirectAlignedAt(size_t file_offset,
-                                           const void* data,
-                                           size_t size) {
-    const auto write = PrepareDirectWrite(file_offset, data, size, file_size_);
-    PositionedWriteWithRateLimit(fd_,
-                                 filename_,
-                                 rate_limiter_,
-                                 priority_,
-                                 FileWriter::ALIGNMENT_BYTES,
-                                 write.data,
-                                 write.size,
-                                 file_offset);
-}
-
-void
 PositionedFileWriter::ValidateWrite(size_t file_offset,
                                     const void* data,
                                     size_t size) const {
@@ -648,16 +631,24 @@ PositionedFileWriter::ValidateWrite(size_t file_offset,
 void
 PositionedFileWriter::WriteAt(size_t file_offset,
                               const void* data,
-                              size_t size) {
+                              size_t size,
+                              const folly::CancellationToken& token) {
     ValidateWrite(file_offset, data, size);
-    if (size == 0) {
+    if (size == 0)
         return;
-    }
-    if (use_direct_io_) {
-        WriteDirectAlignedAt(file_offset, data, size);
-    } else {
-        WriteBufferedAt(file_offset, data, size);
-    }
+    const auto write =
+        use_direct_io_ ? PrepareDirectWrite(file_offset, data, size, file_size_)
+                       : PreparedWrite{data, size};
+    PositionedWriteWithRateLimit(
+        fd_,
+        filename_,
+        rate_limiter_,
+        priority_,
+        use_direct_io_ ? FileWriter::ALIGNMENT_BYTES : 1,
+        write.data,
+        write.size,
+        file_offset,
+        token);
 }
 
 folly::coro::Task<void>

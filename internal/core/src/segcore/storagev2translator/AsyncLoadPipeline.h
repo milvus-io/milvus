@@ -58,6 +58,8 @@ struct AsyncLoadPipelineOptions {
     // must satisfy the same lifetime and submission requirements as executor.
     std::function<folly::Executor::KeepAlive<>()>
         finalization_executor_provider{};
+    // Cells in one window are finalized sequentially under a single lease.
+    size_t finalization_scratch_bytes{0};
 };
 
 // Invoked concurrently for independent cells. request_index identifies the

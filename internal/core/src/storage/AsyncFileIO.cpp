@@ -28,8 +28,6 @@
 #endif
 
 #include "common/EasyAssert.h"
-#include "folly/ScopeGuard.h"
-#include "folly/coro/WithCancellation.h"
 #include "log/Log.h"
 #include "storage/FileWriter.h"
 #include "storage/IoUringExecutor.h"
@@ -121,6 +119,9 @@ AsyncFileIO::Write(int fd,
         "Async write length or offset exceeds kernel result/range limits");
     token = folly::cancellation_token_merge(
         token, co_await folly::coro::co_current_cancellation_token);
+    const auto load_priority = priority == io::Priority::HIGH
+                                   ? proto::common::HIGH
+                                   : proto::common::LOW;
 #ifdef __linux__
     if (ring_) {
         io_uring_sqe sqe{};
@@ -129,11 +130,9 @@ AsyncFileIO::Write(int fd,
             low_priority_idle.load(std::memory_order_relaxed)) {
             sqe.ioprio = IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0);
         }
-        co_return co_await ring_->Submit(sqe, token);
+        co_return co_await ring_->Submit(sqe, token, load_priority);
     }
 #endif
-    co_await folly::coro::co_withCancellation(token, requests_.co_wait());
-    const auto release = folly::makeGuard([this] { requests_.signal(); });
     if (token.isCancellationRequested()) {
         ThrowInfo(ErrorCode::FollyCancel,
                   "Async file write cancelled before submission");
@@ -149,8 +148,7 @@ AsyncFileIO::Write(int fd,
                 pwrite(fd, data, bytes, static_cast<off_t>(offset));
             result = written < 0 ? -errno : static_cast<int>(written);
         },
-        priority == io::Priority::HIGH ? proto::common::HIGH
-                                       : proto::common::LOW);
+        load_priority);
     co_return result;
 }
 

@@ -25,10 +25,9 @@
 #include <sys/eventfd.h>
 #include <unistd.h>
 #include "common/EasyAssert.h"
-#include "folly/ScopeGuard.h"
+#include <boost/intrusive/set.hpp>
+#include "storage/LoadScheduling.h"
 #include "folly/coro/Baton.h"
-#include "folly/coro/WithCancellation.h"
-#include "folly/fibers/Semaphore.h"
 #include "folly/io/async/EventHandler.h"
 #include "folly/io/async/ScopedEventBaseThread.h"
 
@@ -43,6 +42,12 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
     struct Request {
         io_uring_sqe sqe;
         folly::CancellationToken token;
+        std::pair<LoadSchedulingPriority, uint64_t> order;
+        boost::intrusive::set_member_hook<> hook{};
+        bool
+        operator<(const Request& other) const noexcept {
+            return order < other.order;
+        }
         int result{0};
         folly::coro::Baton completed{false};
     };
@@ -50,9 +55,12 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
     bool initialized{false};
     int completion_fd{-1};
     std::unique_ptr<folly::ScopedEventBaseThread> worker;
-    folly::fibers::Semaphore requests{kMaxRequests};
-    std::array<Request*, kMaxRequests> pending{};
-    size_t pending_count{0};
+    // Waiters live in the suspended frames. Only the ring thread grants slots.
+    boost::intrusive::multiset<
+        Request,
+        boost::intrusive::
+            member_hook<Request, decltype(Request::hook), &Request::hook>>
+        pending;
     std::array<Request*, kMaxRequests> rejected{};
     size_t rejected_count{0};
     size_t inflight{0};
@@ -90,6 +98,17 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
         if (result < 0)
             return result;
         initialized = true;
+        // Older kernels can create a ring without supporting non-vectored writes.
+        constexpr unsigned count = IORING_OP_WRITE + 1;
+        alignas(io_uring_probe) unsigned char
+            buffer[sizeof(io_uring_probe) +
+                   count * sizeof(io_uring_probe_op)]{};
+        auto* probe = reinterpret_cast<io_uring_probe*>(buffer);
+        const int rc = io_uring_register_probe(&ring, probe, count);
+        if (rc < 0)
+            return rc == -EINVAL ? -EOPNOTSUPP : rc;
+        if (!io_uring_opcode_supported(probe, IORING_OP_WRITE))
+            return -EOPNOTSUPP;
         completion_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
         if (completion_fd < 0) {
             ThrowInfo(ErrorCode::FileWriteFailed,
@@ -136,8 +155,8 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
             Complete(request, failure);
             return;
         }
-        pending[pending_count++] = request;
-        if (!isLoopCallbackScheduled())
+        pending.insert(*request);
+        if (inflight < kMaxRequests && !isLoopCallbackScheduled())
             worker->getEventBase()->runInLoop(this);
     }
 
@@ -155,14 +174,12 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
 
     void
     runLoopCallback() noexcept override {
-        auto batch = pending;
-        const size_t count = std::exchange(pending_count, 0);
+        std::array<Request*, kMaxRequests> batch;
         size_t prepared = 0;
-        for (size_t i = 0; i < count; ++i) {
-            auto* request = batch[i];
-            if (failure) {
-                Complete(request, failure);
-            } else if (request->token.isCancellationRequested()) {
+        while (!pending.empty() && inflight + prepared < kMaxRequests) {
+            auto* request = &*pending.begin();
+            pending.erase(pending.begin());
+            if (request->token.isCancellationRequested()) {
                 Complete(request, -ECANCELED);
             } else {
                 auto* sqe = io_uring_get_sqe(&ring);
@@ -182,6 +199,8 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
                 for (size_t i = submitted; i < prepared; ++i) {
                     rejected[rejected_count++] = batch[i];
                 }
+                pending.clear_and_dispose(
+                    [this](Request* r) { Complete(r, failure); });
                 FinishFailure();
                 return;
             }
@@ -206,6 +225,8 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
         }
         io_uring_cq_advance(&ring, count);
         inflight -= count;
+        if (!pending.empty() && !isLoopCallbackScheduled())
+            worker->getEventBase()->runInLoop(this);
         for (size_t i = 0; i < count; ++i)
             Complete(completed[i].first, completed[i].second);
         FinishFailure();
@@ -223,16 +244,21 @@ IoUringExecutor::Init(int (*register_eventfd)(io_uring*, int)) {
 }
 
 folly::coro::Task<int>
-IoUringExecutor::Submit(io_uring_sqe sqe, folly::CancellationToken token) {
+IoUringExecutor::Submit(io_uring_sqe sqe,
+                        folly::CancellationToken token,
+                        proto::common::LoadPriority priority) {
     token = folly::cancellation_token_merge(
         token, co_await folly::coro::co_current_cancellation_token);
-    co_await folly::coro::co_withCancellation(token, impl_->requests.co_wait());
-    const auto release = folly::makeGuard([this] { impl_->requests.signal(); });
     if (token.isCancellationRequested()) {
         ThrowInfo(ErrorCode::FollyCancel,
                   "io_uring request cancelled before submission");
     }
-    Impl::Request request{sqe, token};
+    auto* executor = co_await folly::coro::co_current_executor;
+    // Unnumbered loads follow numbered loads within the same priority.
+    Impl::Request request{sqe,
+                          token,
+                          {ResolveLoadSchedulingPriority(executor, priority),
+                           GetLoadSequence(executor) - 1}};
     impl_->worker->getEventBase()->runInEventBaseThread(
         [this, &request] { impl_->Enqueue(&request); });
     // Non-cancellable: data and fd remain borrowed until the kernel completes.

@@ -18,6 +18,7 @@
 #include "storage/IoUringExecutor.h"
 #include "folly/io/async/EventBaseManager.h"
 #include "common/ChunkWritePlan.h"
+#include "common/ChunkTarget.h"
 #include "storage/FileWriter.h"
 #include "storage/IndexEntryTarget.h"
 #include "storage/LocalFileIOPool.h"
@@ -123,6 +124,26 @@ class PositionedFileWriterAsyncTest : public testing::Test {
     }
     std::filesystem::path dir_;
 };
+
+TEST_F(PositionedFileWriterAsyncTest, CancelledChunkReleaseRemovesPartialFile) {
+    for (auto backend :
+         {AsyncFileIO::Backend::Pool, AsyncFileIO::Backend::IoUring}) {
+        AsyncFileIO::SetBackend(backend);
+        {
+            folly::CancellationSource cancel;
+            MmapChunkTarget target(Path(),
+                                   false,
+                                   4096,
+                                   io::Priority::HIGH,
+                                   MmapChunkWritebackMode::Disabled,
+                                   cancel.getToken());
+            target.write_zeros(4096);
+            cancel.requestCancellation();
+            ExpectCode([&] { target.release(); }, ErrorCode::FollyCancel);
+        }
+        EXPECT_FALSE(std::filesystem::exists(Path()));
+    }
+}
 
 TEST_F(PositionedFileWriterAsyncTest, ChunkPlanBorrowsEligibleBlocks) {
     if (!AsyncFileIO::GetInstance(AsyncFileIO::Backend::IoUring)
@@ -315,14 +336,6 @@ TEST_F(PositionedFileWriterAsyncTest,
 }
 
 TEST_F(PositionedFileWriterAsyncTest, RealIoUringWritesManyDisjointRanges) {
-#ifdef __linux__
-    io_uring probe{};
-    if (io_uring_queue_init(128, &probe, 0) == 0) {
-        io_uring_queue_exit(&probe);
-        ASSERT_TRUE(AsyncFileIO::GetInstance(AsyncFileIO::Backend::IoUring)
-                        .UsingIoUring());
-    }
-#endif
     if (!AsyncFileIO::GetInstance(AsyncFileIO::Backend::IoUring)
              .UsingIoUring()) {
         GTEST_SKIP()
@@ -462,6 +475,38 @@ TEST_F(PositionedFileWriterAsyncTest, NativeExecutorSupportsReadAndSync) {
     for (int result :
          blockingWait(folly::coro::collectAllRange(std::move(requests))))
         EXPECT_EQ(result, 0);
+}
+
+TEST_F(PositionedFileWriterAsyncTest,
+       RingProgressDoesNotRequireCallerResumption) {
+    std::promise<void> release;
+    native_release = release.get_future().share();
+    IoUringExecutor ring([](io_uring* r) {
+        native_release.wait();
+        return io_uring_submit(r);
+    });
+    if (!AsyncFileIO::GetInstance(AsyncFileIO::Backend::IoUring).UsingIoUring())
+        GTEST_SKIP() << "io_uring unavailable";
+    ASSERT_EQ(ring.Init(), 0);
+    io_uring_sqe sqe{};
+    io_uring_prep_nop(&sqe);
+    folly::ManualExecutor worker;
+    std::vector<folly::coro::Task<int>> writes;
+    writes.reserve(65);
+    for (size_t i = 0; i < 65; ++i) writes.push_back(ring.Submit(sqe, {}));
+    auto tasks = folly::coro::co_withExecutor(
+                     &worker, folly::coro::collectAllRange(std::move(writes)))
+                     .start();
+    worker.drain();
+    release.set_value();
+    auto chunk = std::async(std::launch::async,
+                            [&] { return blockingWait(ring.Submit(sqe, {})); });
+    // The worker is blocked finalizing a chunk until this request completes.
+    EXPECT_EQ(chunk.wait_for(std::chrono::seconds(2)),
+              std::future_status::ready);
+    while (!tasks.isReady()) worker.drive();
+    for (int result : std::move(tasks).get()) EXPECT_EQ(result, 0);
+    EXPECT_EQ(chunk.get(), 0);
 }
 
 TEST_F(PositionedFileWriterAsyncTest, NativeExecutorConcurrentCallers) {
