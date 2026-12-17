@@ -95,10 +95,12 @@ ProjectionWidth(const Descriptor& group,
 }
 
 // Sum each physical file once per reader, independently of resident sharing.
-void
+// Return the rows still lacking a size for callers that resolve backing later.
+uint64_t
 AddSizes(ResolvedProjection& input,
          const Descriptor& group,
          const SealedFieldLayout* fallback = nullptr) {
+    uint64_t unsized_rows = 0;
     std::optional<uint64_t> width;
     for (const auto& log : group.binlogs()) {
         const auto memory = Nonnegative(log.memory_size());
@@ -112,11 +114,15 @@ AddSizes(ResolvedProjection& input,
             }
             size = SaturatingMultiply(file_rows, *width);
         }
+        if (!size) {
+            unsized_rows = SaturatingAdd(unsized_rows, file_rows);
+        }
         input.bytes = SaturatingAdd(input.bytes, size);
         input.rows = SaturatingAdd(input.rows, file_rows);
         input.max_file_bytes = std::max(input.max_file_bytes, size);
         input.max_file_rows = std::max(input.max_file_rows, file_rows);
     }
+    return unsized_rows;
 }
 
 // Preserve the signed limit of synthesized metadata even for native sizes.
@@ -761,7 +767,7 @@ LegacyMetadataResolver::ResolveSamples(const LoadExternalManifestOp& external) {
     const auto first_sample = plan.projections.size();
     bool has_size = false;
     bool whole_segment = false;
-    std::vector<ResolvedProjection*> missing;
+    std::vector<std::pair<ResolvedProjection*, uint64_t>> missing;
     for (const auto& source : supplied) {
         auto& sample = plan.projections.emplace_back();
         auto* group = &sample.group;
@@ -772,7 +778,7 @@ LegacyMetadataResolver::ResolveSamples(const LoadExternalManifestOp& external) {
         if (anonymous) {
             add_external_projection(group);
         }
-        AddSizes(sample, source);
+        const auto unsized_rows = AddSizes(sample, source);
         Inspect(sample);
         if (!sample.inspection.has_live_field) {
             continue;
@@ -780,8 +786,10 @@ LegacyMetadataResolver::ResolveSamples(const LoadExternalManifestOp& external) {
         if (sample.bytes) {
             has_size = true;
             whole_segment |= anonymous;
-        } else if (!anonymous) {
-            missing.push_back(&sample);
+        }
+        if (!anonymous && (!sample.bytes || unsized_rows)) {
+            missing.emplace_back(&sample,
+                                 sample.bytes ? unsized_rows : projection_rows);
         }
     }
     if (external.deferred || whole_segment || (has_size && missing.empty())) {
@@ -794,10 +802,11 @@ LegacyMetadataResolver::ResolveSamples(const LoadExternalManifestOp& external) {
         add_external_projection(&eager);
         const FieldSet selected(eager.child_fields().begin(),
                                 eager.child_fields().end());
-        for (auto* sample : missing) {
+        for (const auto& [sample, rows] : missing) {
             const auto width =
                 ProjectionWidth(sample->group, *fields, &selected);
-            sample->bytes = SaturatingMultiply(projection_rows, width);
+            sample->bytes =
+                SaturatingAdd(sample->bytes, SaturatingMultiply(rows, width));
         }
         return;
     }

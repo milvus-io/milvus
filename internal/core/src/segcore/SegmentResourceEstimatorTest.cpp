@@ -3069,6 +3069,9 @@ TEST_F(SegmentResourceEstimatorTest, ExternalPartialSizesKeepKnownBytes) {
     diff.column_groups_to_load.back().defer_payload = false;
     missing->set_fieldid(9999);
     EXPECT_EQ(bytes(), 100);
+    known->mutable_binlogs(0)->set_entries_num(4);
+    known->add_binlogs()->set_entries_num(6);
+    EXPECT_EQ(bytes(), 148);
 }
 
 TEST_F(SegmentResourceEstimatorTest, ExternalMarginRequiresRawRead) {
