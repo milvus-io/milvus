@@ -49,6 +49,7 @@ type snShardView struct {
 
 // snViewEntry pairs an ApplyView (carrying the OnReport callback) with its state machine.
 type snViewEntry struct {
+	hitKey        [32]byte // private to this local view incarnation
 	handoff       *linearHandoff
 	recovered     bool                     // Reconstructed from a persisted Up, even if recovery fails.
 	leaseDisabled bool                     // Explicit Down control permanently closes this View's lease.

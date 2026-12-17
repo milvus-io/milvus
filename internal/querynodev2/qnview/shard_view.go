@@ -25,6 +25,7 @@ type qnShardView struct {
 
 // qnViewEntry pairs an ApplyView (carrying the OnReport callback) with its state machine.
 type qnViewEntry struct {
+	hitKey [32]byte // private to this local view incarnation
 	handler.ApplyView
 	sm                *QNQueryViewStateMachine
 	queryRefs         int

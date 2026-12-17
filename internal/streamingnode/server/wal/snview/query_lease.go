@@ -2,6 +2,7 @@ package snview
 
 import (
 	"context"
+	"crypto/rand"
 	"sync"
 	"time"
 
@@ -97,6 +98,9 @@ func (s *snShardView) acquireUpView(ctx context.Context, version qviews.QueryVie
 
 // Caller holds the shard mutex.
 func (s *snShardView) newQueryViewLeaseLocked(version qviews.QueryViewVersion, entry *snViewEntry, withTopology bool) *QueryViewLease {
+	if entry.hitKey == [32]byte{} {
+		rand.Read(entry.hitKey[:])
+	}
 	entry.queryRefs++
 	s.renewServingLeaseLocked(entry)
 	meta := proto.CloneOf(entry.servingView.Meta)
@@ -107,6 +111,7 @@ func (s *snShardView) newQueryViewLeaseLocked(version qviews.QueryViewVersion, e
 	var once sync.Once
 	released := false
 	return &QueryViewLease{
+		hitKey:  entry.hitKey,
 		Version: version,
 		Meta:    meta,
 		View:    view,

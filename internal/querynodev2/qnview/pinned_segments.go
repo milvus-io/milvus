@@ -43,7 +43,11 @@ func (h *QNQueryViewHandler) OpenScope(ctx context.Context, scope viewquery.Read
 		Local:   optimizer.LocalSegmentScope{Key: key, Partitions: view.GetPartitions()},
 		Release: lease.Release,
 		Pin: func(ctx context.Context, selection *viewpb.SegmentSelection) (*sqscheduler.PinnedSegments, error) {
-			return h.pinSealed(ctx, key, qviews.FilterSelectedSegments(view, selection), ts)
+			reads, err := h.pinSealed(ctx, key, qviews.FilterSelectedSegments(view, selection), ts)
+			if err == nil {
+				reads.HitKey = lease.hitKey
+			}
+			return reads, err
 		},
 	}, nil
 }

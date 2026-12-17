@@ -11,11 +11,13 @@ import (
 // PinnedSegment identifies the concrete read bound by the provider. A nil
 // identity excludes the segment from batching. Non-nil identities are comparable.
 type PinnedSegment struct {
-	Segment      segments.Segment
-	ReadIdentity any
+	Segment         segments.Segment
+	ReadIdentity    any
+	CanReadHitField func(int64) bool
 }
 
 type PinnedSegments struct {
+	HitKey        [32]byte
 	Collection    *segments.Collection
 	Scope         querypb.DataScope
 	ReadTimestamp uint64

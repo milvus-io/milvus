@@ -24,7 +24,7 @@ type coordinator struct {
 }
 
 func NewFramework(provider SegmentHandleProvider, optimizer optimizer.LocalOptimizer, scheduler *sq.SQScheduler) *Framework {
-	f := &Framework{execution: &coordinator{provider, optimizer, scheduler}}
+	f := &Framework{provider: provider, execution: &coordinator{provider, optimizer, scheduler}}
 	if scheduler != nil {
 		f.onFull = scheduler.CleanupQueued
 	}
@@ -99,6 +99,10 @@ func (f *coordinator) search(ctx context.Context, req *viewpb.SearchOnViewReques
 		requests[0] = shallowcopy.Message(input)
 	}
 	results := make([]*internalpb.SearchResults, len(requests))
+	var keys [][32]byte
+	if req.ExecutionOptions.GetReturnHitLocations() && !req.ExecutionOptions.GetFilterOnly() {
+		keys = make([][32]byte, len(requests))
+	}
 	pruned := make([][]int64, len(requests))
 	inputs := make([]sq.SearchSegmentsInput, 0, len(requests))
 	indices := make([]int, 0, len(requests))
@@ -147,6 +151,10 @@ func (f *coordinator) search(ctx context.Context, req *viewpb.SearchOnViewReques
 			reads.Release()
 			return nil, err
 		}
+		if keys != nil {
+			prepared.CollectHitLocations()
+			keys[i] = reads.HitKey
+		}
 		inputs = append(inputs, sq.SearchSegmentsInput{Reads: reads, Plan: plan, Prepared: prepared})
 		indices = append(indices, i)
 	}
@@ -169,7 +177,13 @@ func (f *coordinator) search(ctx context.Context, req *viewpb.SearchOnViewReques
 			return nil, err
 		}
 		for i, result := range completed.Payload {
-			results[indices[i]] = result
+			j := indices[i]
+			if keys != nil && result.GetHitLocations() != nil {
+				if err := signSearchHits(keys[j], req, result.HitLocations); err != nil {
+					return nil, err
+				}
+			}
+			results[j] = result
 		}
 	}
 	for i, ids := range pruned {
