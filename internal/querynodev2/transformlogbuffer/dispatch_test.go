@@ -10,7 +10,6 @@ import (
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
@@ -38,9 +37,9 @@ func TestDispatchPagesYieldAndPreserveConcurrentSuffix(t *testing.T) {
 		entered, resume := make(chan struct{}), make(chan struct{})
 		var release sync.Once
 		var firstProgressAtSecondStart atomic.Int64
-		var original func(*fakeSegment, context.Context, *streamingpb.TransformLogEntry) error
-		mockey.Mock((*fakeSegment).ApplyTransform).Origin(&original).To(func(s *fakeSegment, ctx context.Context, entry *streamingpb.TransformLogEntry) error {
-			if s == first && entry.GetTimeTick() == 1 {
+		var original func(*fakeSegment, context.Context, *qnview.PreparedTransformEntry) error
+		mockey.Mock((*fakeSegment).ApplyTransform).Origin(&original).To(func(s *fakeSegment, ctx context.Context, entry *qnview.PreparedTransformEntry) error {
+			if s == first && entry.TimeTick() == 1 {
 				close(entered)
 				select {
 				case <-resume:
@@ -48,7 +47,7 @@ func TestDispatchPagesYieldAndPreserveConcurrentSuffix(t *testing.T) {
 					return ctx.Err()
 				}
 			}
-			if s == second && entry.GetTimeTick() == 551 {
+			if s == second && entry.TimeTick() == 551 {
 				firstProgressAtSecondStart.Store(int64(first.AppliedTransformTimeTick()))
 			}
 			return original(s, ctx, entry)
@@ -224,31 +223,35 @@ func TestDispatchHonorsExclusiveSegmentCursor(t *testing.T) {
 }
 
 func TestDispatchReplaysTransformPayload(t *testing.T) {
-	mockey.PatchConvey("retained entry payload reaches apply unchanged", t, func() {
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-		streams := newFakeStreamManager()
-		buffer := New(streams, 1)
-		defer buffer.Close()
-		guard, err := buffer.Acquire(ctx, newTestQueryView("v", 0))
-		require.NoError(t, err)
-		defer guard.Release()
-		entry := &streamingpb.TransformLogEntry{TimeTick: 20, Entry: &streamingpb.TransformLogEntry_Delete{Delete: &streamingpb.TransformDeleteEntry{Blocks: []*streamingpb.TransformDeleteBlock{{PartitionId: 2, PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{7, 9}}}}}}}}}
-		stream := streams.stream("v")
-		stream.emit(wal.TransformLogStreamEvent{VChannel: "v", Entry: entry})
-		stream.emit(wal.TransformLogStreamEvent{VChannel: "v", SyncUp: &wal.TransformLogSyncUp{TimeTick: 20}})
-		var got *streamingpb.TransformLogEntry
-		var original func(*fakeSegment, context.Context, *streamingpb.TransformLogEntry) error
-		mockey.Mock((*fakeSegment).ApplyTransform).Origin(&original).To(func(s *fakeSegment, ctx context.Context, entry *streamingpb.TransformLogEntry) error {
-			got = proto.Clone(entry).(*streamingpb.TransformLogEntry)
-			return original(s, ctx, entry)
-		}).Build()
-		registration, err := buffer.RegisterSegment(ctx, &fakeSegment{id: 1, vchannel: "v"})
-		require.NoError(t, err)
-		defer registration.Unregister()
-		require.NoError(t, registration.WaitCatchup(ctx))
-		require.True(t, proto.Equal(entry, got))
-	})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	streams := newFakeStreamManager()
+	buffer := New(streams, 1)
+	defer buffer.Close()
+	guard, err := buffer.Acquire(ctx, newTestQueryView("v", 0))
+	require.NoError(t, err)
+	defer guard.Release()
+	entry := &streamingpb.TransformLogEntry{TimeTick: 20, Entry: &streamingpb.TransformLogEntry_Delete{Delete: &streamingpb.TransformDeleteEntry{Blocks: []*streamingpb.TransformDeleteBlock{{PartitionId: 2, PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{7, 9}}}}}}}}}
+	stream := streams.stream("v")
+	stream.emit(wal.TransformLogStreamEvent{VChannel: "v", Entry: entry})
+	stream.emit(wal.TransformLogStreamEvent{VChannel: "v", SyncUp: &wal.TransformLogSyncUp{TimeTick: 20}})
+	segment := &preparedRecordingSegment{fakeSegment: &fakeSegment{id: 1, vchannel: "v"}}
+	registration, err := buffer.RegisterSegment(ctx, segment)
+	require.NoError(t, err)
+	defer registration.Unregister()
+	require.NoError(t, registration.WaitCatchup(ctx))
+	require.Len(t, segment.received, 1)
+	got := segment.received[0]
+	require.EqualValues(t, 20, got.TimeTick())
+	require.Len(t, got.DeleteBlocks(), 1)
+	block := got.DeleteBlocks()[0]
+	require.EqualValues(t, 2, block.PartitionID())
+	keys, err := block.PrimaryKeys()
+	require.NoError(t, err)
+	require.Equal(t, 2, keys.Len())
+	require.EqualValues(t, 7, keys.Get(0).GetValue())
+	require.EqualValues(t, 9, keys.Get(1).GetValue())
+	require.EqualValues(t, 20, block.TimeTick())
 }
 
 func TestTransformTargetWaitsIndependentOfOwnerLocks(t *testing.T) {

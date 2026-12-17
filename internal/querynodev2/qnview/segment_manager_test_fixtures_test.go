@@ -13,7 +13,6 @@ import (
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 )
 
 type fakeTransformSegment struct {
@@ -43,7 +42,7 @@ func (s *fakeTransformSegment) TransformStartAfterTimeTick() uint64 {
 	return s.startAfter
 }
 
-func (s *fakeTransformSegment) ApplyTransform(context.Context, *streamingpb.TransformLogEntry) error {
+func (s *fakeTransformSegment) ApplyTransform(context.Context, *PreparedTransformEntry) error {
 	return nil
 }
 

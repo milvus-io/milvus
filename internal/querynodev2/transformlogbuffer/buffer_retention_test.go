@@ -70,7 +70,7 @@ func requireRetention(t *testing.T, buf *vchannelBuffer, start uint64, ticks []u
 	require.Equal(t, start, buf.retentionStart.Load())
 	var retained []uint64
 	for _, entry := range buf.entries {
-		retained = append(retained, entry.GetTimeTick())
+		retained = append(retained, entry.TimeTick())
 	}
 	require.Equal(t, ticks, retained)
 	for _, entry := range buf.entries[len(buf.entries):cap(buf.entries)] {

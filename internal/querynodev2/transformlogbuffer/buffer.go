@@ -366,7 +366,7 @@ type vchannelBuffer struct {
 	visibleTimeTick atomic.Uint64
 	visibility      syncutil.WatermarkNotifier
 	guards          map[uint64]int
-	entries         []*streamingpb.TransformLogEntry
+	entries         []*qnview.PreparedTransformEntry
 	live            map[*registration]*registration
 	pending         map[*registration]*registration
 	syncUp          atomic.Bool
@@ -555,13 +555,13 @@ func (b *vchannelBuffer) drainRegistration(ctx context.Context, reg *registratio
 		reg.setCatchupFrontier(b.visibleTimeTick.Load())
 	}
 	first := sort.Search(len(b.entries), func(i int) bool {
-		return b.entries[i].GetTimeTick() > reg.drainedTo.Load()
+		return b.entries[i].TimeTick() > reg.drainedTo.Load()
 	})
 	end := min(first+256, len(b.entries))
-	batch := append([]*streamingpb.TransformLogEntry(nil), b.entries[first:end]...)
+	batch := append([]*qnview.PreparedTransformEntry(nil), b.entries[first:end]...)
 	frontier := b.visibleTimeTick.Load()
 	if end < len(b.entries) {
-		frontier = batch[len(batch)-1].GetTimeTick()
+		frontier = batch[len(batch)-1].TimeTick()
 	}
 	if len(batch) == 0 {
 		if !b.syncUp.Load() {
@@ -688,7 +688,7 @@ func (b *vchannelBuffer) trimLocked() {
 	}
 	kept := b.entries[:0]
 	for _, entry := range b.entries {
-		if entry.GetTimeTick() > minStart {
+		if entry.TimeTick() > minStart {
 			kept = append(kept, entry)
 		}
 	}
@@ -701,9 +701,11 @@ func (b *vchannelBuffer) trimLocked() {
 }
 
 func (b *vchannelBuffer) onEntry(entry *streamingpb.TransformLogEntry) {
+	prepared := qnview.NewPreparedTransformEntry(entry)
+	tick := prepared.TimeTick()
 	b.mu.Lock()
-	if entry.GetTimeTick() > b.retentionStart.Load() {
-		b.entries = append(b.entries, entry)
+	if tick > b.retentionStart.Load() {
+		b.entries = append(b.entries, prepared)
 	}
 	applies := make([]*registration, 0, len(b.live))
 	for _, reg := range b.live {
@@ -716,9 +718,9 @@ func (b *vchannelBuffer) onEntry(entry *streamingpb.TransformLogEntry) {
 			mlog.FieldPChannel(b.pchannel),
 			mlog.FieldVChannel(b.vchannel),
 			mlog.FieldSegmentID(reg.segment.ID()),
-			mlog.Uint64("timeTick", entry.GetTimeTick()),
+			mlog.Uint64("timeTick", tick),
 		)
-		if err := reg.apply(reg.ctx, entry); err != nil {
+		if err := reg.apply(reg.ctx, prepared); err != nil {
 			// Apply has failed this concrete registration, not the shared log.
 			// Other instances must still consume this entry and future entries.
 			b.removeRegistration(reg)
@@ -726,14 +728,14 @@ func (b *vchannelBuffer) onEntry(entry *streamingpb.TransformLogEntry) {
 	}
 
 	b.mu.Lock()
-	if entry.GetTimeTick() > b.visibleTimeTick.Load() {
-		b.visibleTimeTick.Store(entry.GetTimeTick())
+	if tick > b.visibleTimeTick.Load() {
+		b.visibleTimeTick.Store(tick)
 		mlog.Debug(context.TODO(), "querynode transform log buffer advanced visible timetick",
 			mlog.FieldPChannel(b.pchannel),
 			mlog.FieldVChannel(b.vchannel),
 			mlog.Uint64("visibleTimeTick", b.visibleTimeTick.Load()),
 		)
-		b.visibility.Advance(entry.GetTimeTick())
+		b.visibility.Advance(tick)
 	}
 	for _, reg := range b.pending {
 		b.scheduleDrainLocked(reg)
@@ -934,7 +936,7 @@ func (r *registration) WaitTransformVisible(ctx context.Context, tick uint64) er
 	return err
 }
 
-func (r *registration) apply(ctx context.Context, entry *streamingpb.TransformLogEntry) error {
+func (r *registration) apply(ctx context.Context, entry *qnview.PreparedTransformEntry) error {
 	r.applyMu.Lock()
 	defer r.applyMu.Unlock()
 	if err := r.ctx.Err(); err != nil {
@@ -946,7 +948,7 @@ func (r *registration) apply(ctx context.Context, entry *streamingpb.TransformLo
 	if err != nil {
 		return err
 	}
-	if entry.GetTimeTick() <= r.drainedTo.Load() {
+	if entry.TimeTick() <= r.drainedTo.Load() {
 		return nil
 	}
 	if err := r.segment.ApplyTransform(ctx, entry); err != nil {
@@ -959,6 +961,6 @@ func (r *registration) apply(ctx context.Context, entry *streamingpb.TransformLo
 		}
 		return err
 	}
-	r.publishProgress(entry.GetTimeTick())
+	r.publishProgress(entry.TimeTick())
 	return nil
 }

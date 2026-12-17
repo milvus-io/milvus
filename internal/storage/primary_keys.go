@@ -35,6 +35,19 @@ type PrimaryKeys interface {
 	Reset()
 }
 
+// AppendPrimaryKeyAt copies one key between batches of the same type without
+// boxing individual values or cloning immutable string data.
+func AppendPrimaryKeyAt(dst, src PrimaryKeys, i int) {
+	switch keys := src.(type) {
+	case *Int64PrimaryKeys:
+		dst.(*Int64PrimaryKeys).AppendRaw(keys.values[i])
+	case *VarcharPrimaryKeys:
+		dst.(*VarcharPrimaryKeys).AppendRaw(keys.values[i])
+	default:
+		dst.MustAppend(src.Get(i))
+	}
+}
+
 type Int64PrimaryKeys struct {
 	values []int64
 }

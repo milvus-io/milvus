@@ -8,6 +8,7 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 )
@@ -67,7 +68,7 @@ func TestUnregisterWaitsForLiveApplication(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, reg.WaitCatchup(t.Context()))
 		entered, resume := make(chan struct{}), make(chan struct{})
-		mockey.Mock((*fakeSegment).ApplyTransform).To(func(*fakeSegment, context.Context, *streamingpb.TransformLogEntry) error {
+		mockey.Mock((*fakeSegment).ApplyTransform).To(func(*fakeSegment, context.Context, *qnview.PreparedTransformEntry) error {
 			close(entered)
 			<-resume
 			return nil
@@ -103,12 +104,12 @@ func TestFiniteCatchupFrontierAndPerInstanceVisibility(t *testing.T) {
 		stream.emit(wal.TransformLogStreamEvent{VChannel: "v1", SyncUp: &wal.TransformLogSyncUp{TimeTick: 70}})
 		first, resumeFirst := make(chan struct{}), make(chan struct{})
 		later, resumeLater := make(chan struct{}), make(chan struct{})
-		mockey.Mock((*fakeSegment).ApplyTransform).To(func(_ *fakeSegment, _ context.Context, entry *streamingpb.TransformLogEntry) error {
-			if entry.TimeTick == 60 {
+		mockey.Mock((*fakeSegment).ApplyTransform).To(func(_ *fakeSegment, _ context.Context, entry *qnview.PreparedTransformEntry) error {
+			if entry.TimeTick() == 60 {
 				close(first)
 				<-resumeFirst
 			}
-			if entry.TimeTick == 80 {
+			if entry.TimeTick() == 80 {
 				close(later)
 				<-resumeLater
 			}

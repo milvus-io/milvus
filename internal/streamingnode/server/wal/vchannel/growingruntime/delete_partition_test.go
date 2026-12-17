@@ -204,3 +204,46 @@ func newPartitionDeleteMessage(t *testing.T, partitionID int64, transactional bo
 	require.NoError(t, err)
 	return txn
 }
+
+func TestDeleteSkipsParsingWithoutMatchingSegments(t *testing.T) {
+	var nilRuntime *Runtime
+	require.Nil(t, nilRuntime.segmentsSnapshotForPartition(10))
+
+	r := newRuntime()
+	defer r.Close()
+	r.segments[1] = &growingSegment{segmentID: 1, partitionID: 10}
+
+	var parseCalls atomic.Int32
+	var origParse func(*schemapb.IDs) storage.PrimaryKeys
+	parsePatch := mockey.Mock(storage.ParseIDs2PrimaryKeysBatch).Origin(&origParse).To(func(ids *schemapb.IDs) storage.PrimaryKeys {
+		parseCalls.Add(1)
+		return origParse(ids)
+	}).Build()
+	defer parsePatch.UnPatch()
+
+	var applied atomic.Int32
+	applyPatch := mockey.Mock((*growingSegment).applyDelete).To(func(_ *growingSegment, _ context.Context, _ storage.PrimaryKeys, _ []typeutil.Timestamp) error {
+		applied.Add(1)
+		return nil
+	}).Build()
+	defer applyPatch.UnPatch()
+
+	// Partition mismatch skips parsing for both live delete and transform log replay.
+	require.NoError(t, r.applyLiveDeleteMessage(context.Background(), newPartitionDeleteMessage(t, 20, false)))
+	require.NoError(t, r.applyTransformLogEntry(context.Background(), &streamingpb.TransformLogEntry{
+		TimeTick: 100,
+		Entry: &streamingpb.TransformLogEntry_Delete{Delete: &streamingpb.TransformDeleteEntry{
+			Blocks: []*streamingpb.TransformDeleteBlock{{
+				PartitionId: 20,
+				PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1}}}},
+			}},
+		}},
+	}))
+	require.Zero(t, parseCalls.Load())
+	require.Zero(t, applied.Load())
+
+	// Matching partition parses once per delete block.
+	require.NoError(t, r.applyLiveDeleteMessage(context.Background(), newPartitionDeleteMessage(t, 10, false)))
+	require.Equal(t, int32(1), parseCalls.Load())
+	require.Equal(t, int32(1), applied.Load())
+}

@@ -10,6 +10,7 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -34,14 +35,14 @@ func TestTransformApplyFailureIsIsolatedToPhysicalInstance(t *testing.T) {
 				broken := &fakeSegment{id: 1, vchannel: "v1", startAfter: 50}
 				failure := merr.WrapErrServiceInternalMsg("partial transform application")
 				var attempts atomic.Int32
-				mockey.Mock((*fakeSegment).ApplyTransform).To(func(s *fakeSegment, _ context.Context, entry *streamingpb.TransformLogEntry) error {
+				mockey.Mock((*fakeSegment).ApplyTransform).To(func(s *fakeSegment, _ context.Context, entry *qnview.PreparedTransformEntry) error {
 					if s == broken {
 						attempts.Add(1)
 						return failure
 					}
 					s.mu.Lock()
 					defer s.mu.Unlock()
-					s.applied = append(s.applied, entry.GetTimeTick())
+					s.applied = append(s.applied, entry.TimeTick())
 					return nil
 				}).Build()
 				emit := func(tick uint64) {
@@ -87,7 +88,7 @@ func TestTransformApplyFailureIsIsolatedToPhysicalInstance(t *testing.T) {
 				require.EqualValues(t, 50, a.(*registration).drainedTo.Load())
 
 				// A stale reference cannot retry the failed base or advance its watermark.
-				require.ErrorIs(t, a.(*registration).apply(ctx, &streamingpb.TransformLogEntry{TimeTick: 100}), failure)
+				require.ErrorIs(t, a.(*registration).apply(ctx, qnview.NewPreparedTransformEntry(&streamingpb.TransformLogEntry{TimeTick: 100})), failure)
 				a.(*registration).publishProgress(100)
 				require.EqualValues(t, 50, a.(*registration).drainedTo.Load())
 				require.EqualValues(t, 1, attempts.Load())
@@ -123,7 +124,7 @@ func TestTransformCancellationDoesNotPoisonReplacement(t *testing.T) {
 		entered, resume := make(chan struct{}), make(chan struct{})
 		var once sync.Once
 		defer once.Do(func() { close(resume) })
-		mockey.Mock((*fakeSegment).ApplyTransform).To(func(s *fakeSegment, applyCtx context.Context, _ *streamingpb.TransformLogEntry) error {
+		mockey.Mock((*fakeSegment).ApplyTransform).To(func(s *fakeSegment, applyCtx context.Context, _ *qnview.PreparedTransformEntry) error {
 			if s == old {
 				close(entered)
 				<-resume
@@ -196,7 +197,7 @@ func TestLateTransformFailureDoesNotPoisonSameIDInstance(t *testing.T) {
 		var once sync.Once
 		defer once.Do(func() { close(resume) })
 		failure := merr.WrapErrServiceInternalMsg("old instance failed")
-		mockey.Mock((*fakeSegment).ApplyTransform).To(func(s *fakeSegment, _ context.Context, _ *streamingpb.TransformLogEntry) error {
+		mockey.Mock((*fakeSegment).ApplyTransform).To(func(s *fakeSegment, _ context.Context, _ *qnview.PreparedTransformEntry) error {
 			if s == old {
 				close(entered)
 				<-resume

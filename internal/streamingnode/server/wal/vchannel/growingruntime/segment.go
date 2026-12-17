@@ -272,7 +272,7 @@ func (s *growingSegment) applyInsert(ctx context.Context, insert walview.Segment
 		Timestamps: request.GetTimestamps(),
 		Record:     record,
 	})
-	if err == nil {
+	if err == nil && mlog.LevelEnabled(mlog.DebugLevel) {
 		minTS, maxTS := timestampBounds(request.GetTimestamps())
 		mlog.Debug(ctx, "applied insert to growing segment",
 			mlog.FieldCollectionID(request.GetCollectionID()),
@@ -320,7 +320,7 @@ func (s *growingSegment) applyDelete(ctx context.Context, primaryKeys storage.Pr
 		PrimaryKeys: primaryKeys,
 		Timestamps:  timestamps,
 	})
-	if err == nil {
+	if err == nil && mlog.LevelEnabled(mlog.DebugLevel) {
 		minTS, maxTS := timestampBounds(timestamps)
 		mlog.Debug(ctx, "applied delete to growing segment",
 			mlog.FieldSegmentID(s.segmentID),

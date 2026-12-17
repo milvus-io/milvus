@@ -9,7 +9,6 @@ import (
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -72,7 +71,7 @@ type TransformSegment interface {
 	VChannel() string
 	PartitionID() int64
 	TransformStartAfterTimeTick() uint64
-	ApplyTransform(ctx context.Context, entry *streamingpb.TransformLogEntry) error
+	ApplyTransform(ctx context.Context, entry *PreparedTransformEntry) error
 	Release(ctx context.Context) error
 }
 
