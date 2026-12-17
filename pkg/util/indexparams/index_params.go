@@ -280,33 +280,21 @@ func GetIndexParams(indexParams []*commonpb.KeyValuePair, key string) string {
 	return ""
 }
 
-// lookupExplicitUserParam resolves an explicit user-supplied parameter deterministically:
-// a non-empty top-level KeyValuePair takes precedence over common.ParamsKey JSON regardless of slice order.
-func lookupExplicitUserParam(userIndexParams []*commonpb.KeyValuePair, key string) (string, bool) {
-	var jsonVal string
-	hasJSONVal := false
-	for _, kv := range userIndexParams {
-		if kv.GetKey() == key && kv.GetValue() != "" {
-			return kv.GetValue(), true
-		}
-		if kv.GetKey() == common.ParamsKey && kv.GetValue() != "" {
-			if params, err := funcutil.JSONToMap(kv.GetValue()); err == nil {
-				if val, ok := params[key]; ok && val != "" {
-					jsonVal = val
-					hasJSONVal = true
-				}
+// UpdateDiskIndexBuildParams resolves the build-time search-cache ratio: when AutoIndex is disabled,
+// an existing non-empty value is preserved as-is and missing/empty entries fall back to server config;
+// AutoIndex remains server-controlled.
+func UpdateDiskIndexBuildParams(params *paramtable.ComponentParam, indexParams []*commonpb.KeyValuePair) ([]*commonpb.KeyValuePair, error) {
+	autoIndex := params.AutoIndexConfig.Enable.GetAsBool()
+	if !autoIndex {
+		for _, param := range indexParams {
+			if param.GetKey() == SearchCacheBudgetRatioKey && param.GetValue() != "" {
+				return indexParams, nil
 			}
 		}
 	}
-	return jsonVal, hasJSONVal
-}
 
-// UpdateDiskIndexBuildParams resolves the build-time search-cache ratio: explicit caller overrides in
-// userIndexParams are preserved up to the server's configured load budget, missing/defaulted entries
-// refresh from server config, and AutoIndex remains server-controlled.
-func UpdateDiskIndexBuildParams(params *paramtable.ComponentParam, indexParams []*commonpb.KeyValuePair, userIndexParams []*commonpb.KeyValuePair) ([]*commonpb.KeyValuePair, error) {
 	var effective string
-	if params.AutoIndexConfig.Enable.GetAsBool() {
+	if autoIndex {
 		extraParams, err := NewBigDataExtraParamsFromJSON(params.AutoIndexConfig.ExtraParams.GetValue())
 		if err != nil {
 			// AutoIndexConfig is server-side configuration, not request input.
@@ -314,16 +302,11 @@ func UpdateDiskIndexBuildParams(params *paramtable.ComponentParam, indexParams [
 		}
 		effective = fmt.Sprintf("%f", extraParams.SearchCacheBudgetGBRatio)
 	} else {
-		serverCap, err := parseFiniteFloat(SearchCacheBudgetRatioKey, params.CommonCfg.SearchCacheBudgetGBRatio.GetValue())
-		if err != nil || serverCap < 0 {
+		defaultRatio, err := parseFiniteFloat(SearchCacheBudgetRatioKey, params.CommonCfg.SearchCacheBudgetGBRatio.GetValue())
+		if err != nil || defaultRatio < 0 {
 			return indexParams, merr.WrapErrServiceInternalMsg("index param search_cache_budget_gb_ratio not exist in Config")
 		}
-		effective = strconv.FormatFloat(serverCap, 'g', -1, 64)
-		if userVal, ok := lookupExplicitUserParam(userIndexParams, SearchCacheBudgetRatioKey); ok {
-			if callerVal, parseErr := parseFiniteFloat(SearchCacheBudgetRatioKey, userVal); parseErr == nil && callerVal >= 0 && callerVal <= serverCap {
-				effective = userVal
-			}
-		}
+		effective = strconv.FormatFloat(defaultRatio, 'g', -1, 64)
 	}
 
 	updatedParams := make([]*commonpb.KeyValuePair, 0, len(indexParams)+1)

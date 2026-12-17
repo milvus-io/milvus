@@ -845,13 +845,12 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *meta.S
 	binlogIDs := meta.GetBinLogIDs(segment, fieldID)
 	totalRows := meta.GetTotalBinlogRows(segment, fieldID)
 
-	// Update index parameters as needed: resolve legacy DiskANN defaults/caps before
+	// Update index parameters as needed: resolve legacy DiskANN defaults before
 	// generic Knowhere YAML defaults so common.DiskIndex.* retains precedence over knowhere.DISKANN.build.*.
 	params := indexParams
 	if isDiskANNIndex(meta.GetIndexType(params)) {
 		var err error
-		userParams := it.indexMeta.GetUserIndexParams(segIndex.CollectionID, segIndex.IndexID)
-		params, err = indexparams.UpdateDiskIndexBuildParams(Params, params, userParams)
+		params, err = indexparams.UpdateDiskIndexBuildParams(Params, params)
 		if err != nil {
 			return nil, merr.WrapErrServiceInternalErr(err, "failed to append index build params")
 		}
