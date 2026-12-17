@@ -5900,7 +5900,7 @@ Hot-updatable; a change only affects growing segments created afterwards.`,
 		Key:          "queryNode.loadFieldSizeHints",
 		Version:      "3.0.0",
 		DefaultValue: "",
-		Doc:          "Emergency JSON map of segment ID to field ID to total decoded bytes for missing field sizes during sealed load admission.",
+		Doc:          `Total decoded bytes for missing sealed load sizes, keyed by segment ID then field ID. Example: '{"123":{"101":1048576}}'.`,
 		Export:       true,
 	}
 	p.LoadFieldSizeHints.Init(base.mgr)
