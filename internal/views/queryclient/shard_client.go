@@ -426,10 +426,19 @@ func retainShardPlan(response *viewpb.PlannedQuery, shardID qviews.ShardID, work
 // A non-nil result on failure distinguishes an executed View from a Phase 1
 // failure. Successful streams retain their workers until Close.
 func (s *shardViewQueryClient) executeRoutingAttempt(ctx context.Context, vchannel string, params *shardExecParams, routing *routingAttempt, retry *shardRetryState) (*ShardPlan, error) {
-	primary, err := s.planShardWithHedge(ctx, vchannel, params, routing, retry)
-	if err != nil {
-		return nil, err
+	planCtx := contextutil.WithPreviousQueryWALReplica(ctx, retry.lastWAL)
+	planCtx = contextutil.WithExcludedQueryWALReplica(planCtx, retry.refusedWAL)
+	bypass := retry.planOverload != nil || retry.attempts > 0 || len(params.retryErrors) > 0
+	planExtraUsed := &retry.planExtraUsed
+	result := s.planShardWithHedge(planCtx, vchannel, params, routing, bypass, retry.refusedReplica, planExtraUsed)
+	retry.hasAlternativeWAL = result.hasAlternativeWAL
+	if result.err != nil {
+		if result.attemptedWAL != nil {
+			retry.lastWAL = result.attemptedWAL
+		}
+		return nil, result.err
 	}
+	primary, planLoserWAL := result.plan, result.loserWAL
 	retry.lastWAL = primary.plan.walReplica
 	retry.refusedWAL, retry.planOverload = nil, nil
 	retry.lastReplica = primary.plan.ShardID.ReplicaID
@@ -445,11 +454,17 @@ func (s *shardViewQueryClient) executeRoutingAttempt(ctx context.Context, vchann
 		hedge = s.hedging.round(key, &retry.extraUsed)
 	}
 	if hedge != nil {
+		// Only the replan can spend the remaining planning slot during
+		// execution. raceAttempts joins it before the next retry round.
 		hedge.replan = func(ctx context.Context) (*plannedShard, error) {
 			ctx, secondary := s.hedgeRouting(ctx, vchannel, primary.routing)
-			ctx = contextutil.WithPreviousQueryWALReplica(ctx, primary.plan.walReplica)
-			// A Phase 2 hedge always replans once, without nesting a Phase 1 hedge.
-			return s.planShard(ctx, params.buildPlanReq(vchannel), params, secondary, true, primary.plan.ShardID.ReplicaID)
+			if planLoserWAL != nil {
+				ctx = contextutil.WithExcludedQueryWALReplica(ctx, planLoserWAL)
+			} else {
+				ctx = contextutil.WithPreviousQueryWALReplica(ctx, primary.plan.walReplica)
+			}
+			replan := s.planShardWithHedge(ctx, vchannel, params, secondary, true, primary.plan.ShardID.ReplicaID, planExtraUsed)
+			return replan.plan, replan.err
 		}
 	}
 	return params.execute(ctx, primary, hedge)
@@ -470,48 +485,56 @@ func isStrongPlanRequest(params *shardExecParams) bool {
 	return params.mvcc == nil && params.barrierMVCC == 0 && params.consistencyLevel == commonpb.ConsistencyLevel_Strong
 }
 
-func (s *shardViewQueryClient) planShardWithHedge(ctx context.Context, vchannel string, params *shardExecParams, routing *routingAttempt, retry *shardRetryState) (*plannedShard, error) {
+type planResult struct {
+	plan              *plannedShard
+	err               error
+	hasAlternativeWAL bool
+	attemptedWAL      *types.PChannelInfoAssigned // Source of the selected error on failure.
+	loserWAL          *types.PChannelInfoAssigned // Competing WAL on success, if dispatched.
+}
+
+func (s *shardViewQueryClient) planShardWithHedge(
+	ctx context.Context, vchannel string, params *shardExecParams, routing *routingAttempt,
+	bypass bool, excludeReplica int64, extraUsed *bool,
+) planResult {
 	availability, ok := s.queryPlanClient.(walReplicaAvailability)
-	retry.hasAlternativeWAL = ok && !retry.planExtraUsed && !isStrongPlanRequest(params) && availability.HasAlternativeWALReplica(ctx, vchannel)
+	hasAlternative := ok && !*extraUsed && !isStrongPlanRequest(params) && availability.HasAlternativeWALReplica(ctx, vchannel)
 	var hedge *hedgeRound
-	if retry.hasAlternativeWAL {
+	if hasAlternative {
 		key := hedgeKey{channel: vchannel, op: params.planHedgeOp, consistency: params.consistencyLevel}
-		hedge = s.hedging.round(key, &retry.planExtraUsed)
+		hedge = s.hedging.round(key, extraUsed)
 	}
 
-	ctx = contextutil.WithPreviousQueryWALReplica(ctx, retry.lastWAL)
-	bypass := retry.planOverload != nil || retry.attempts > 0 || len(params.retryErrors) > 0
 	var primaryWAL, hedgeWAL atomic.Pointer[types.PChannelInfoAssigned]
 	result := raceHedge(ctx, hedge, func(ctx context.Context, speculative bool) attemptResult[*plannedShard] {
-		sink, excluded, route := &primaryWAL, retry.refusedWAL, routing
+		sink, route := &primaryWAL, routing
 		req := params.buildPlanReq(vchannel)
 		if speculative {
-			sink, excluded = &hedgeWAL, primaryWAL.Load()
+			excluded := primaryWAL.Load()
 			// A cold connection can delay the first pick past the timer.
 			// Without a target we cannot guarantee a distinct WAL.
 			if excluded == nil {
 				return attemptResult[*plannedShard]{err: viewerror.NewAllCandidatesExcluded()}
 			}
+			sink = &hedgeWAL
+			ctx = contextutil.WithExcludedQueryWALReplica(ctx, excluded)
 			ctx, route = s.hedgeRouting(ctx, vchannel, routing)
 			// The builder borrows the caller's immutable legacy request. Give
 			// the concurrent RPC its own payload as well as a fresh envelope.
 			req = proto.Clone(req).(*viewpb.GetQueryPlanRequest)
 		}
 		ctx = contextutil.WithQueryWALReplicaAttemptSink(ctx, sink)
-		ctx = contextutil.WithExcludedQueryWALReplica(ctx, excluded)
-		plan, err := s.planShard(ctx, req, params, route, bypass || speculative, retry.refusedReplica)
+		plan, err := s.planShard(ctx, req, params, route, bypass || speculative, excludeReplica)
 		return attemptResult[*plannedShard]{value: plan, err: err}
 	})
-	if result.err != nil {
-		attempted := primaryWAL.Load()
-		if result.hedge {
-			attempted = hedgeWAL.Load()
-		}
-		if attempted != nil {
-			retry.lastWAL = attempted
-		}
+	selected, other := primaryWAL.Load(), hedgeWAL.Load()
+	if result.hedge {
+		selected, other = other, selected
 	}
-	return result.value, result.err
+	if result.err != nil {
+		return planResult{err: result.err, attemptedWAL: selected, hasAlternativeWAL: hasAlternative}
+	}
+	return planResult{plan: result.value, loserWAL: other, hasAlternativeWAL: hasAlternative}
 }
 
 func (s *shardViewQueryClient) planShard(ctx context.Context, planReq *viewpb.GetQueryPlanRequest, params *shardExecParams, routing *routingAttempt, bypass bool, exclude int64) (*plannedShard, error) {

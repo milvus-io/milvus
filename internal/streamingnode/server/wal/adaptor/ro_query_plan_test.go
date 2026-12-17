@@ -184,8 +184,8 @@ func TestROQueryPlanIdleRange(t *testing.T) {
 		t.Helper()
 		resp, err := reader.GetQueryPlan(ctx, req)
 		require.NoError(t, err)
-		require.EqualValues(t, 100, resp.Plan.Mvcc.GrowingTimetick)
-		require.EqualValues(t, 100, resp.Plan.Mvcc.TransformingTimetick)
+		require.EqualValues(t, 100, resp.Primary.Plan.Mvcc.GrowingTimetick)
+		require.EqualValues(t, 100, resp.Primary.Plan.Mvcc.TransformingTimetick)
 	}
 	check()
 	req.Mvcc = &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Session}

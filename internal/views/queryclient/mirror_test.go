@@ -665,6 +665,7 @@ func TestMirrorSearchKeepsFilterResultsWithWinner(t *testing.T) {
 	require.Len(t, collector.results[plan.ShardID.String()], 1)
 	require.EqualValues(t, 2, collector.results[plan.ShardID.String()][0].ScannedTotalBytes)
 }
+
 func TestMirrorAndHedgeCompeteForOneExtraAttempt(t *testing.T) {
 	paramtable.Init()
 	for _, hedgeFirst := range []bool{false, true} {
