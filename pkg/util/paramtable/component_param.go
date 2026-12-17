@@ -6064,7 +6064,7 @@ Without another eligible replica, the refusal reaches the caller. Tasks labeled 
 		Key:          "queryNode.searchSegmentIteratorScaleFactor",
 		Version:      "3.0.0",
 		DefaultValue: "5.0",
-		Doc:          "Multiplicative topK expansion factor for follow-up progressive vector_search pulls inside SearchSegmentIterator, capped at the full request topK. Values <= 1.0 jump directly to full request topK on the second pull (2-step).",
+		Doc:          "Multiplicative topK expansion factor for follow-up progressive vector_search pulls inside SearchSegmentIterator, capped at the full request topK. Values in [0, 1] jump directly to full request topK on the second pull (2-step); negative values select native AnnIterator for plain ANN.",
 		Export:       true,
 	}
 	p.SearchSegmentIteratorScaleFactor.Init(base.mgr)

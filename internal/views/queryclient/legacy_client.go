@@ -10,6 +10,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
+	"github.com/milvus-io/milvus/internal/util/reduce"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/views/queryclient/resolver"
 	"github.com/milvus-io/milvus/internal/views/qviews"
@@ -53,6 +54,8 @@ type LegacySearchRequest struct {
 	ReduceStreamChunkBytes int
 	// EnablePullCredits is the server setting captured for eligible ordinary Search streams.
 	EnablePullCredits bool
+	// StreamOverrides carries optional per-request streaming / segmentIterator overrides.
+	StreamOverrides reduce.SearchStreamOverrides
 	// RetryErrors retain failed workers from earlier whole-Proxy stream attempts.
 	RetryErrors []error
 }
@@ -300,6 +303,7 @@ func (c *legacyClient) searchStream(ctx context.Context, req *LegacySearchReques
 				MVCC:              req.MVCC,
 				BarrierMVCC:       req.BarrierMVCC,
 				enablePullCredits: req.EnablePullCredits && !req.Req.GetIsAdvanced(),
+				streamOverrides:   req.StreamOverrides,
 				retryErrors:       req.RetryErrors,
 				setupCtx:          setupCtx,
 				registerCancel:    register,

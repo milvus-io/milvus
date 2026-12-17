@@ -28,6 +28,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
+	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -354,4 +355,49 @@ func TestOpenSearchStreamDisabledByDefault(t *testing.T) {
 	assert.False(t, ok)
 	assert.Nil(t, stream)
 	assert.Equal(t, 0, handle.releases)
+}
+
+func TestResolveSearchStreamParamsWithOverrides(t *testing.T) {
+	plainMeta := segmentIteratorPlanMeta{planTopK: 100, groupSize: 1}
+	reducedMeta := segmentIteratorPlanMeta{planTopK: 40, groupSize: 1}
+
+	// stream_ann_iter defaults batchSize to 64 when server config is 0 and planTopK is unreduced, and forces scaleFactor = -1.
+	bs, sf, prefill := resolveSearchStreamParams(
+		reduce.SearchStreamOverrides{Mode: reduce.SearchStreamModeAnnIter},
+		100, plainMeta, 0, 5.0, false,
+	)
+	assert.Equal(t, int64(64), bs)
+	assert.Equal(t, -1.0, sf)
+	assert.False(t, prefill)
+
+	// Explicit iter_batch_size overrides reduced planTopK and iter_prefill overrides server prefill.
+	bs, sf, prefill = resolveSearchStreamParams(
+		reduce.SearchStreamOverrides{
+			Mode:         reduce.SearchStreamModeAnnIter,
+			BatchSize:    24,
+			HasBatchSize: true,
+			Prefill:      true,
+			HasPrefill:   true,
+		},
+		200, reducedMeta, 0, 5.0, false,
+	)
+	assert.Equal(t, int64(24), bs)
+	assert.Equal(t, -1.0, sf)
+	assert.True(t, prefill)
+
+	// stream_progressive restores positive scaleFactor if server configured negative.
+	bs, sf, prefill = resolveSearchStreamParams(
+		reduce.SearchStreamOverrides{Mode: reduce.SearchStreamModeProgressive},
+		100, plainMeta, 0, -1.0, true,
+	)
+	assert.Equal(t, int64(64), bs)
+	assert.Equal(t, 5.0, sf)
+	assert.True(t, prefill)
+
+	// Hop-1 stream mode sets BatchSize = -1, disabling segmentIterator even when server config > 0.
+	bs, _, _ = resolveSearchStreamParams(
+		reduce.SearchStreamOverrides{Mode: reduce.SearchStreamModeStream, BatchSize: -1, HasBatchSize: true},
+		100, plainMeta, 32, 5.0, false,
+	)
+	assert.Equal(t, int64(0), bs)
 }

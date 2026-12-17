@@ -176,7 +176,8 @@ type SearchTask struct {
 	// HybridSearchRequest.
 	hybridSubSearches []hybridSubSearch
 
-	chMgr channelmgr.ChannelsMgr
+	chMgr           channelmgr.ChannelsMgr
+	streamOverrides reduce.SearchStreamOverrides
 }
 
 // NewSearchTask constructs a search task. Only request-specific inputs are
@@ -1498,6 +1499,9 @@ func (t *SearchTask) tryGeneratePlan(
 	if err != nil {
 		return nil, nil, 0, false, nil, internalpb.SearchType_DEFAULT, err
 	}
+	if !t.GetIsAdvanced() && !searchInfo.streamOverrides.Empty() {
+		t.streamOverrides = searchInfo.streamOverrides
+	}
 	collectSearchInfoFeatures(searchInfo.isIterator, searchInfo.isRangeSearch,
 		searchInfo.planInfo.GetGroupByFieldId(), searchInfo.planInfo.GetSearchIteratorV2Info() != nil,
 		searchInfo.iterativeFilter, t.featureSink())
@@ -1668,6 +1672,23 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 	reduceStreamChunkBytes := paramtable.Get().ProxyCfg.ReduceStreamChunkBytes.GetAsInt()
 	enablePullCredits := enableReduceStream && !t.GetIsAdvanced() &&
 		paramtable.Get().ProxyCfg.EnableReduceStreamPullCredits.GetAsBool()
+	streamOverrides := t.streamOverrides
+	if !t.GetIsAdvanced() && streamOverrides.Mode != "" {
+		switch streamOverrides.Mode {
+		case reduce.SearchStreamModeBatch:
+			enableReduceStream = false
+			enablePullCredits = false
+		case reduce.SearchStreamModeStream:
+			enableReduceStream = true
+			enablePullCredits = true
+			// Force Hop-1 only (disable QN segmentIterator even if server config enables it).
+			streamOverrides.BatchSize = -1
+			streamOverrides.HasBatchSize = true
+		case reduce.SearchStreamModeProgressive, reduce.SearchStreamModeAnnIter:
+			enableReduceStream = true
+			enablePullCredits = true
+		}
+	}
 	searchRequest := t.SearchRequest
 	if enableReduceStream && len(t.orderByFields) > 0 &&
 		(t.GetGroupByFieldId() > 0 || len(t.GetGroupByFieldIds()) > 0) {
@@ -1692,6 +1713,7 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 			AllowStreaming:         enableReduceStream,
 			ReduceStreamChunkBytes: reduceStreamChunkBytes,
 			EnablePullCredits:      enablePullCredits,
+			StreamOverrides:        streamOverrides,
 			RetryErrors:            retryErrors,
 		})
 		if err != nil {

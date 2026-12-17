@@ -171,6 +171,7 @@ type ShardSearchRequest struct {
 	BarrierMVCC       uint64
 	Reducer           reducer.SearchResultReducer
 	enablePullCredits bool
+	streamOverrides   reduce.SearchStreamOverrides
 	retryErrors       []error
 	setupCtx          context.Context          // Cancels initial shard setup if another vchannel fails.
 	registerCancel    func(context.CancelFunc) // Registers worker cancellation during initial setup only.
@@ -346,6 +347,9 @@ func (s *shardViewQueryClient) SearchStreams(
 					workerCtx := workerContexts[index]
 					if req.enablePullCredits && !req.Req.GetIsAdvanced() {
 						workerCtx = reduce.WithSearchStreamPullCredits(workerCtx)
+					}
+					if !req.streamOverrides.Empty() && !req.Req.GetIsAdvanced() {
+						workerCtx = reduce.WithSearchStreamOverrides(workerCtx, req.streamOverrides)
 					}
 					stream, err := s.queryServiceClient.SearchOnViewStream(workerCtx, node, &viewpb.SearchOnViewRequest{
 						LegacyReq: workerRequest, SegmentSelection: segmentSelection, ShardId: shardID.IntoProto(),

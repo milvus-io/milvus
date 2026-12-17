@@ -36,12 +36,86 @@ import (
 // SearchStreamPullMetadataKey is the gRPC metadata header opting an ordinary
 // SearchOnViewStream RPC into zero-proto bidirectional pull pacing. Its value
 // is the initial Chunk credit count (currently "1").
-const SearchStreamPullMetadataKey = "search-stream-pull"
+const (
+	SearchStreamPullMetadataKey      = "search-stream-pull"
+	SearchStreamModeMetadataKey      = "search-stream-mode"
+	SearchStreamBatchSizeMetadataKey = "search-stream-batch-size"
+	SearchStreamPrefillMetadataKey   = "search-stream-prefill"
+
+	SearchStreamModeBatch       = "batch"
+	SearchStreamModeStream      = "stream"
+	SearchStreamModeProgressive = "stream_progressive"
+	SearchStreamModeAnnIter     = "stream_ann_iter"
+)
+
+// SearchStreamOverrides carries optional per-request streaming / segmentIterator
+// overrides propagated from Proxy to QueryNode over SearchOnViewStream gRPC
+// metadata without changing any protobuf definitions.
+type SearchStreamOverrides struct {
+	Mode         string
+	BatchSize    int64
+	HasBatchSize bool
+	Prefill      bool
+	HasPrefill   bool
+}
+
+func (o SearchStreamOverrides) Empty() bool {
+	return o.Mode == "" && !o.HasBatchSize && !o.HasPrefill
+}
 
 type (
 	searchStreamPullCreditsCtxKey struct{}
 	searchStreamPullGateCtxKey    struct{}
+	searchStreamOverridesCtxKey   struct{}
 )
+
+// WithSearchStreamOverrides attaches per-request overrides to ctx.
+func WithSearchStreamOverrides(ctx context.Context, overrides SearchStreamOverrides) context.Context {
+	if overrides.Empty() {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, searchStreamOverridesCtxKey{}, overrides)
+}
+
+// SearchStreamOverridesFromContext extracts per-request overrides from ctx.
+func SearchStreamOverridesFromContext(ctx context.Context) SearchStreamOverrides {
+	if ctx == nil {
+		return SearchStreamOverrides{}
+	}
+	overrides, _ := ctx.Value(searchStreamOverridesCtxKey{}).(SearchStreamOverrides)
+	return overrides
+}
+
+// IncomingSearchStreamOverrides decodes per-request overrides from incoming
+// SearchOnViewStream gRPC metadata.
+func IncomingSearchStreamOverrides(ctx context.Context) SearchStreamOverrides {
+	if ctx == nil {
+		return SearchStreamOverrides{}
+	}
+	var out SearchStreamOverrides
+	if vals := metadata.ValueFromIncomingContext(ctx, SearchStreamModeMetadataKey); len(vals) > 0 {
+		switch vals[0] {
+		case SearchStreamModeBatch, SearchStreamModeStream, SearchStreamModeProgressive, SearchStreamModeAnnIter:
+			out.Mode = vals[0]
+		}
+	}
+	if vals := metadata.ValueFromIncomingContext(ctx, SearchStreamBatchSizeMetadataKey); len(vals) > 0 {
+		if v, err := strconv.ParseInt(vals[0], 10, 64); err == nil && v >= -1 {
+			out.BatchSize = v
+			out.HasBatchSize = true
+		}
+	}
+	if vals := metadata.ValueFromIncomingContext(ctx, SearchStreamPrefillMetadataKey); len(vals) > 0 {
+		if v, err := strconv.ParseBool(vals[0]); err == nil {
+			out.Prefill = v
+			out.HasPrefill = true
+		}
+	}
+	return out
+}
 
 // WithSearchStreamPullCredits marks ctx so NewSearchGRPCReduceStream opts the
 // outgoing SearchOnViewStream RPC into zero-proto pull pacing.
@@ -202,9 +276,23 @@ func NewSearchGRPCReduceStream(ctx context.Context, client viewpb.ViewQueryServi
 	}
 
 	pullCredits := SearchStreamPullCreditsEnabled(ctx)
+	overrides := SearchStreamOverridesFromContext(ctx)
 	streamContext, cancel := context.WithCancel(ctx)
 	if pullCredits {
 		streamContext = metadata.AppendToOutgoingContext(streamContext, SearchStreamPullMetadataKey, "1")
+	}
+	if !overrides.Empty() {
+		kv := make([]string, 0, 6)
+		if overrides.Mode != "" {
+			kv = append(kv, SearchStreamModeMetadataKey, overrides.Mode)
+		}
+		if overrides.HasBatchSize {
+			kv = append(kv, SearchStreamBatchSizeMetadataKey, strconv.FormatInt(overrides.BatchSize, 10))
+		}
+		if overrides.HasPrefill {
+			kv = append(kv, SearchStreamPrefillMetadataKey, strconv.FormatBool(overrides.Prefill))
+		}
+		streamContext = metadata.AppendToOutgoingContext(streamContext, kv...)
 	}
 	clientStream, err := client.SearchOnViewStream(streamContext)
 	if err != nil {

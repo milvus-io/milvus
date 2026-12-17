@@ -218,6 +218,45 @@ func resolveSegmentIteratorBatchSize(fullTopK int64, meta segmentIteratorPlanMet
 	return batchSize
 }
 
+func resolveSearchStreamParams(
+	overrides reduce.SearchStreamOverrides,
+	fullTopK int64,
+	meta segmentIteratorPlanMeta,
+	cfgBatchSize int64,
+	cfgScaleFactor float64,
+	cfgPrefill bool,
+) (batchSize int64, scaleFactor float64, enablePrefill bool) {
+	if overrides.HasBatchSize {
+		cfgBatchSize = overrides.BatchSize
+	} else if (overrides.Mode == reduce.SearchStreamModeProgressive || overrides.Mode == reduce.SearchStreamModeAnnIter) && cfgBatchSize <= 0 {
+		// Default per-segment pull budget when caller opts into segmentIterator
+		// per-request without editing milvus.yaml.
+		cfgBatchSize = 64
+	}
+	if cfgBatchSize < 0 || fullTopK <= 0 {
+		return 0, cfgScaleFactor, cfgPrefill
+	}
+	if overrides.HasBatchSize && cfgBatchSize > 0 && !meta.isGroupBy {
+		batchSize = min(cfgBatchSize, fullTopK)
+	} else {
+		batchSize = resolveSegmentIteratorBatchSize(fullTopK, meta, cfgBatchSize)
+	}
+	scaleFactor = cfgScaleFactor
+	switch overrides.Mode {
+	case reduce.SearchStreamModeAnnIter:
+		scaleFactor = -1.0
+	case reduce.SearchStreamModeProgressive:
+		if scaleFactor < 0 {
+			scaleFactor = 5.0
+		}
+	}
+	enablePrefill = cfgPrefill
+	if overrides.HasPrefill {
+		enablePrefill = overrides.Prefill
+	}
+	return batchSize, scaleFactor, enablePrefill
+}
+
 // OpenSearchStream opens one native SearchSegmentIterator per selected sealed
 // segment and merges them lazily with OrderedReduceStream (deduplicating PKs
 // across segments within this shard node). Returns ok=false, err=nil when the
@@ -228,8 +267,12 @@ func (e *DirectSegmentTaskExecutor) OpenSearchStream(
 	tasks []qnview.QNSearchSegmentTask,
 	chunkBytes int,
 ) (searchreducestream.ReduceStream, bool, error) {
+	if chunkBytes <= 0 || len(tasks) == 0 {
+		return nil, false, nil
+	}
+	overrides := reduce.SearchStreamOverridesFromContext(ctx)
 	cfgBatchSize := paramtable.Get().QueryNodeCfg.SearchSegmentIteratorBatchSize.GetAsInt64()
-	if cfgBatchSize < 0 || chunkBytes <= 0 || len(tasks) == 0 {
+	if !overrides.HasBatchSize && overrides.Mode == "" && cfgBatchSize < 0 {
 		return nil, false, nil
 	}
 	meta, ok := parseEligibleSegmentIteratorRequest(tasks[0])
@@ -237,12 +280,17 @@ func (e *DirectSegmentTaskExecutor) OpenSearchStream(
 		return nil, false, nil
 	}
 	fullTopK := tasks[0].Request.GetTopk()
-	batchSize := resolveSegmentIteratorBatchSize(fullTopK, meta, cfgBatchSize)
+	batchSize, scaleFactor, enablePrefill := resolveSearchStreamParams(
+		overrides,
+		fullTopK,
+		meta,
+		cfgBatchSize,
+		paramtable.Get().QueryNodeCfg.SearchSegmentIteratorScaleFactor.GetAsFloat(),
+		paramtable.Get().QueryNodeCfg.SearchSegmentIteratorEnablePrefill.GetAsBool(),
+	)
 	if batchSize <= 0 {
 		return nil, false, nil
 	}
-	scaleFactor := paramtable.Get().QueryNodeCfg.SearchSegmentIteratorScaleFactor.GetAsFloat()
-	enablePrefill := paramtable.Get().QueryNodeCfg.SearchSegmentIteratorEnablePrefill.GetAsBool()
 
 	collection, selected, handles, err := searchExecutionScope(tasks)
 	if err != nil {

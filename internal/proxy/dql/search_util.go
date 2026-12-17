@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"math"
 	"regexp"
@@ -17,6 +18,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/util/reduce"
 	typeutil2 "github.com/milvus-io/milvus/internal/util/typeutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -190,12 +192,134 @@ type SearchInfo struct {
 	// requestedLimit is the limit the client asked for, before an iterator
 	// clamps it or the offset is added, reported for the limit distribution.
 	requestedLimit int64
+	// streamOverrides holds optional per-request ReduceStream / segmentIterator overrides
+	// parsed and stripped from search params before reaching Knowhere.
+	streamOverrides reduce.SearchStreamOverrides
 }
 
 const (
-	orderByNullsFirst = "nulls_first"
-	orderByNullsLast  = "nulls_last"
+	orderByNullsFirst   = "nulls_first"
+	orderByNullsLast    = "nulls_last"
+	reduceStreamModeKey = "reduce_stream_mode"
+	iterBatchSizeKey    = "iter_batch_size"
+	iterPrefillKey      = "iter_prefill"
 )
+
+func parseAndStripReduceStreamOverrides(searchParamStr string, searchParamsPair []*commonpb.KeyValuePair) (string, reduce.SearchStreamOverrides, error) {
+	var out reduce.SearchStreamOverrides
+	parseMode := func(raw string) error {
+		v := strings.TrimSpace(raw)
+		switch v {
+		case "":
+			return nil
+		case reduce.SearchStreamModeBatch, reduce.SearchStreamModeStream, reduce.SearchStreamModeProgressive, reduce.SearchStreamModeAnnIter:
+			out.Mode = v
+			return nil
+		default:
+			return merr.WrapErrParameterInvalidMsg("%s [%s] is invalid, expected one of %q, %q, %q, %q",
+				reduceStreamModeKey, v,
+				reduce.SearchStreamModeBatch, reduce.SearchStreamModeStream, reduce.SearchStreamModeProgressive, reduce.SearchStreamModeAnnIter)
+		}
+	}
+	parseBatchSize := func(raw string) error {
+		v, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+		if err != nil || v < -1 {
+			return merr.WrapErrParameterInvalidMsg("%s [%s] is invalid, expected integer >= -1", iterBatchSizeKey, raw)
+		}
+		out.BatchSize = v
+		out.HasBatchSize = true
+		return nil
+	}
+	parsePrefill := func(raw string) error {
+		v, err := strconv.ParseBool(strings.TrimSpace(raw))
+		if err != nil {
+			return merr.WrapErrParameterInvalidMsg("%s [%s] is invalid, expected boolean", iterPrefillKey, raw)
+		}
+		out.Prefill = v
+		out.HasPrefill = true
+		return nil
+	}
+
+	if v, err := funcutil.GetAttrByKeyFromRepeatedKV(reduceStreamModeKey, searchParamsPair); err == nil && v != "" {
+		if err := parseMode(v); err != nil {
+			return "", out, err
+		}
+	}
+	if v, err := funcutil.GetAttrByKeyFromRepeatedKV(iterBatchSizeKey, searchParamsPair); err == nil && v != "" {
+		if err := parseBatchSize(v); err != nil {
+			return "", out, err
+		}
+	}
+	if v, err := funcutil.GetAttrByKeyFromRepeatedKV(iterPrefillKey, searchParamsPair); err == nil && v != "" {
+		if err := parsePrefill(v); err != nil {
+			return "", out, err
+		}
+	}
+
+	if searchParamStr == "" || (!strings.Contains(searchParamStr, reduceStreamModeKey) &&
+		!strings.Contains(searchParamStr, iterBatchSizeKey) &&
+		!strings.Contains(searchParamStr, iterPrefillKey)) {
+		return searchParamStr, out, nil
+	}
+
+	var rawMap map[string]any
+	if err := json.Unmarshal([]byte(searchParamStr), &rawMap); err != nil || rawMap == nil {
+		return searchParamStr, out, nil
+	}
+	stripped := false
+	if val, ok := rawMap[reduceStreamModeKey]; ok {
+		s, ok := val.(string)
+		if !ok {
+			return "", out, merr.WrapErrParameterInvalidMsg("%s must be a string", reduceStreamModeKey)
+		}
+		if err := parseMode(s); err != nil {
+			return "", out, err
+		}
+		delete(rawMap, reduceStreamModeKey)
+		stripped = true
+	}
+	if val, ok := rawMap[iterBatchSizeKey]; ok {
+		switch v := val.(type) {
+		case float64:
+			if v != math.Trunc(v) || v < -1 {
+				return "", out, merr.WrapErrParameterInvalidMsg("%s [%v] is invalid, expected integer >= -1", iterBatchSizeKey, v)
+			}
+			out.BatchSize = int64(v)
+			out.HasBatchSize = true
+		case string:
+			if err := parseBatchSize(v); err != nil {
+				return "", out, err
+			}
+		default:
+			return "", out, merr.WrapErrParameterInvalidMsg("%s must be an integer >= -1", iterBatchSizeKey)
+		}
+		delete(rawMap, iterBatchSizeKey)
+		stripped = true
+	}
+	if val, ok := rawMap[iterPrefillKey]; ok {
+		switch v := val.(type) {
+		case bool:
+			out.Prefill = v
+			out.HasPrefill = true
+		case string:
+			if err := parsePrefill(v); err != nil {
+				return "", out, err
+			}
+		default:
+			return "", out, merr.WrapErrParameterInvalidMsg("%s must be a boolean", iterPrefillKey)
+		}
+		delete(rawMap, iterPrefillKey)
+		stripped = true
+	}
+	if !stripped {
+		return searchParamStr, out, nil
+	}
+	cleaned, err := json.Marshal(rawMap)
+	if err != nil {
+		return "", out, merr.WrapErrParameterInvalidErr(err, "failed to serialize cleaned search params")
+	}
+	return string(cleaned), out, nil
+}
 
 // DetermineSearchType classifies the search based on the parsed search info
 // and whether a filter expression is present. The caller supplies hasFilter
@@ -759,6 +883,10 @@ func parseSearchInfo(searchParamsPair []*commonpb.KeyValuePair, schema *schemapb
 	if err != nil {
 		searchParamStr = ""
 	}
+	searchParamStr, streamOverrides, err := parseAndStripReduceStreamOverrides(searchParamStr, searchParamsPair)
+	if err != nil {
+		return nil, err
+	}
 
 	// 5. parse group by field and group by size
 	var groupByFieldId, groupSize, maxGroupSize int64
@@ -850,6 +978,7 @@ func parseSearchInfo(searchParamsPair []*commonpb.KeyValuePair, schema *schemapb
 		iterativeFilter: isIterativeFilter,
 		isRangeSearch:   isRangeSearch,
 		requestedLimit:  requestedLimit,
+		streamOverrides: streamOverrides,
 	}, nil
 }
 

@@ -570,13 +570,18 @@ class SearchSegmentIterator {
             }
         }
         const int64_t effective_batch_size = std::min(batch_size, max_hits);
+        const bool is_plain_ann_iterator = !is_group_by && !is_range_search &&
+                                           !is_iterative_filter &&
+                                           scale_factor < 0.0;
         const Mode mode = is_group_by
                               ? Mode::GroupBy
                               : (is_range_search
                                      ? Mode::RangeSearch
                                      : (is_iterative_filter
                                             ? Mode::IterativeFilter
-                                            : Mode::PlainANN));
+                                            : (is_plain_ann_iterator
+                                                   ? Mode::PlainANNIterator
+                                                   : Mode::PlainANN)));
 
         auto iter = std::make_unique<SearchSegmentIterator>(
             mode,
@@ -707,7 +712,8 @@ class SearchSegmentIterator {
         // Own a private copy of the query vectors so PlaceholderGroup can be
         // deleted as soon as Open() returns.
         iter->query_blob_ = ph.blob_;
-        if (is_group_by || is_range_search || is_iterative_filter) {
+        if (is_group_by || is_range_search || is_iterative_filter ||
+            is_plain_ann_iterator) {
             iter->iter_op_ctx_ = std::make_unique<OpContext>(
                 iter->iter_cancel_source_.getToken());
             iter->iter_op_ctx_->runtime_load_priority =
@@ -756,6 +762,41 @@ class SearchSegmentIterator {
                 }
             }
 
+            SearchInfo iter_search_info = search_info;
+            if (is_plain_ann_iterator) {
+                iter_search_info.topk_ = effective_batch_size;
+                if (!iter_search_info.search_params_.is_object()) {
+                    iter_search_info.search_params_ = nlohmann::json::object();
+                }
+                iter_search_info.search_params_[knowhere::meta::TOPK] =
+                    effective_batch_size;
+                const int64_t iter_ef =
+                    std::max<int64_t>(effective_batch_size, 32);
+                auto cur_ef = index::GetValueFromConfig<int64_t>(
+                    iter_search_info.search_params_, index::HNSW_QUERY_EF);
+                if (!cur_ef.has_value() || cur_ef.value() > iter_ef) {
+                    iter_search_info.search_params_[index::HNSW_QUERY_EF] =
+                        iter_ef;
+                }
+                if (iter_search_info.search_params_.contains(
+                        index::DISK_ANN_QUERY_LIST) &&
+                    !iter_search_info.search_params_.contains(
+                        index::DISK_ANN_SEARCH_LIST_SIZE)) {
+                    iter_search_info
+                        .search_params_[index::DISK_ANN_SEARCH_LIST_SIZE] =
+                        iter_search_info.search_params_.at(
+                            index::DISK_ANN_QUERY_LIST);
+                }
+                auto cur_sl = index::GetValueFromConfig<int64_t>(
+                    iter_search_info.search_params_,
+                    index::DISK_ANN_SEARCH_LIST_SIZE);
+                if (!cur_sl.has_value() || cur_sl.value() > iter_ef) {
+                    iter_search_info
+                        .search_params_[index::DISK_ANN_SEARCH_LIST_SIZE] =
+                        iter_ef;
+                }
+            }
+
             auto query_ds = knowhere::GenDataSet(
                 nq, vec_meta.get_dim(), iter->query_blob_.data());
             query_ds->SetIsSparse(false);
@@ -763,7 +804,7 @@ class SearchSegmentIterator {
             auto opened = sealed->OpenIndexedVectorIterators(
                 plan,
                 iter->read_snapshot_,
-                search_info,
+                is_plain_ann_iterator ? iter_search_info : search_info,
                 query_ds,
                 iter->filter_bitset_,
                 iter->iter_op_ctx_.get(),
@@ -821,6 +862,10 @@ class SearchSegmentIterator {
         }
         if (mode_ == Mode::IterativeFilter) {
             return NextIterativeFilter(
+                cancel_token, std::move(span), min_query_index);
+        }
+        if (mode_ == Mode::PlainANNIterator) {
+            return NextPlainANNIterator(
                 cancel_token, std::move(span), min_query_index);
         }
         return NextPlainANN(
@@ -1587,6 +1632,118 @@ class SearchSegmentIterator {
     }
 
     std::unique_ptr<CSearchSegmentIteratorChunk>
+    NextPlainANNIterator(const folly::CancellationToken& cancel_token,
+                         tracer::SpanPtr span,
+                         int64_t min_query_index) {
+        auto chunk = std::make_unique<CSearchSegmentIteratorChunk>();
+        std::memset(chunk.get(), 0, sizeof(CSearchSegmentIteratorChunk));
+        chunk->used_interim_index = used_interim_index_;
+
+        AdvancePastSkippedQueries(min_query_index);
+
+        if (cur_q_ >= nq_) {
+            if (!emitted_any_chunk_) {
+                FillEmptyMetadataChunk(chunk.get());
+                emitted_any_chunk_ = true;
+                return chunk;
+            }
+            chunk->eof = true;
+            return chunk;
+        }
+
+        auto read_lease = segment_->AcquireReadLease(cancel_token);
+        folly::CancellationCallback next_cancel_cb(cancel_token, [&]() {
+            iter_cancel_source_.requestCancellation();
+        });
+        if (iter_op_ctx_ != nullptr) {
+            iter_op_ctx_->trace_span = span;
+        }
+        DeferLambda([&]() {
+            if (iter_op_ctx_ != nullptr) {
+                iter_op_ctx_->trace_span = nullptr;
+            }
+        });
+        OpContext pull_ctx(cancel_token);
+        pull_ctx.runtime_load_priority =
+            milvus::proto::common::LoadPriority::HIGH;
+        pull_ctx.trace_span = span;
+
+        int64_t pulled_count = 0;
+        int64_t emit_q = -1;
+        std::vector<CandidateHit> accepted;
+        accepted.reserve(static_cast<size_t>(batch_size_));
+
+        while (cur_q_ < nq_) {
+            auto& qs = queries_[static_cast<size_t>(cur_q_)];
+            const int64_t remaining = full_topk_ - qs.emitted;
+            if (qs.exhausted || qs.iterator == nullptr || remaining <= 0) {
+                ReleaseQueryState(qs);
+                ++cur_q_;
+                continue;
+            }
+
+            accepted.clear();
+            const int64_t want = std::min(batch_size_, remaining);
+            while (static_cast<int64_t>(accepted.size()) < want) {
+                CheckCancellation(&pull_ctx,
+                                  segment_->get_segment_id(),
+                                  "SearchSegmentIteratorNextPlainANNIterator");
+                auto has_next = qs.iterator->HasNext();
+                if (!has_next.has_value()) {
+                    ThrowInfo(KnowhereStatusToErrorCode(has_next.error()),
+                              "plain-ann segment iterator HasNext failed on "
+                              "segment {}: {}",
+                              segment_->get_segment_id(),
+                              has_next.what());
+                }
+                if (!has_next.value()) {
+                    qs.exhausted = true;
+                    break;
+                }
+                auto offset_dis_pair = qs.iterator->Next();
+                if (!offset_dis_pair.has_value()) {
+                    ThrowInfo(KnowhereStatusToErrorCode(offset_dis_pair.error()),
+                              "plain-ann segment iterator Next failed on "
+                              "segment {}: {}",
+                              segment_->get_segment_id(),
+                              offset_dis_pair.what());
+                }
+                ++pulled_count;
+
+                const int64_t row_offset = offset_dis_pair.value().first;
+                if (row_offset < 0 || row_offset == INVALID_SEG_OFFSET) {
+                    continue;
+                }
+                const float raw_dis = offset_dis_pair.value().second;
+                const float score = positively_related_ ? raw_dis : -raw_dis;
+                accepted.push_back(CandidateHit{score,
+                                                row_offset,
+                                                std::monostate{},
+                                                false,
+                                                {}});
+            }
+
+            qs.emitted += static_cast<int64_t>(accepted.size());
+            const bool query_done = qs.exhausted || qs.emitted >= full_topk_;
+            if (query_done) {
+                ReleaseQueryState(qs);
+                ++cur_q_;
+            }
+            if (!accepted.empty()) {
+                emit_q = query_done ? (cur_q_ - 1) : cur_q_;
+                break;
+            }
+        }
+
+        chunk->pulled_count = pulled_count;
+        return FinalizeAcceptedChunk(std::move(chunk),
+                                     emit_q,
+                                     accepted,
+                                     &pull_ctx,
+                                     /*with_group_by=*/false);
+    }
+
+    std::unique_ptr<CSearchSegmentIteratorChunk>
     FinalizeAcceptedChunk(std::unique_ptr<CSearchSegmentIteratorChunk> chunk,
                           int64_t emit_q,
                           std::vector<CandidateHit>& accepted,
@@ -1717,6 +1874,7 @@ class SearchSegmentIterator {
 
     enum class Mode {
         PlainANN,
+        PlainANNIterator,
         GroupBy,
         RangeSearch,
         IterativeFilter,

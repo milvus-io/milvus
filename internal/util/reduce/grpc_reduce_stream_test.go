@@ -256,3 +256,36 @@ func TestSearchGRPCReduceStreamPullCredits(t *testing.T) {
 	require.Len(t, client.search.sent, 2)
 	require.Nil(t, client.search.sent[1].GetPayload())
 }
+
+func TestSearchGRPCReduceStreamOverridesMetadata(t *testing.T) {
+	client := &grpcTestClient{}
+	want := SearchStreamOverrides{
+		Mode:         SearchStreamModeAnnIter,
+		BatchSize:    32,
+		HasBatchSize: true,
+		Prefill:      true,
+		HasPrefill:   true,
+	}
+	ctx := WithSearchStreamOverrides(WithSearchStreamPullCredits(t.Context()), want)
+	stream, err := NewSearchGRPCReduceStream(ctx, client, &viewpb.SearchOnViewRequest{})
+	require.NoError(t, err)
+	defer stream.Close()
+
+	md, ok := metadata.FromOutgoingContext(client.search.ctx)
+	require.True(t, ok)
+	require.Equal(t, []string{SearchStreamModeAnnIter}, md.Get(SearchStreamModeMetadataKey))
+	require.Equal(t, []string{"32"}, md.Get(SearchStreamBatchSizeMetadataKey))
+	require.Equal(t, []string{"true"}, md.Get(SearchStreamPrefillMetadataKey))
+
+	incomingCtx := metadata.NewIncomingContext(t.Context(), md)
+	got := IncomingSearchStreamOverrides(incomingCtx)
+	require.Equal(t, want, got)
+
+	// Invalid incoming metadata values are ignored rather than corrupting defaults.
+	badCtx := metadata.NewIncomingContext(t.Context(), metadata.Pairs(
+		SearchStreamModeMetadataKey, "bogus",
+		SearchStreamBatchSizeMetadataKey, "-5",
+		SearchStreamPrefillMetadataKey, "notabool",
+	))
+	require.True(t, IncomingSearchStreamOverrides(badCtx).Empty())
+}

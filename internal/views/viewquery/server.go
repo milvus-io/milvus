@@ -159,6 +159,9 @@ func (s *Server) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnViewS
 
 	gate := reduce.NewSearchStreamPullGate(stream)
 	streamCtx := reduce.WithSearchStreamPullGate(stream.Context(), gate)
+	if overrides := reduce.IncomingSearchStreamOverrides(stream.Context()); !overrides.Empty() {
+		streamCtx = reduce.WithSearchStreamOverrides(streamCtx, overrides)
+	}
 
 	chunkBytes := int(request.GetStreamChunkBytes())
 	if streamScheduler, ok := s.scheduler.(SearchStreamScheduler); ok && chunkBytes > 0 {
