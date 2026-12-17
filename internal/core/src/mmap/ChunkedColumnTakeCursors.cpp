@@ -506,9 +506,7 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
                     continue;
                 }
                 cell.chunk = access_cell_(cell.source_cell_id);
-                AssertInfo(cell.chunk != nullptr,
-                           "raw take pinned null cell {}",
-                           cell.source_cell_id);
+                ValidateChunk(cell.source_cell_id, cell.chunk);
             }
         }
     }
@@ -876,17 +874,30 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
         std::vector<int64_t> positions;
     };
 
+    // Take resolves offsets from metadata before the physical chunk is pinned.
+    void
+    ValidateChunk(const int64_t cell_id, const Chunk* chunk) const {
+        AssertInfo(chunk != nullptr, "raw take pinned null cell {}", cell_id);
+        const auto expected = planner_->CellRows(cell_id);
+        const auto actual = chunk->RowNums();
+        if (actual != expected) {
+            ThrowInfo(
+                ErrorCode::DataFormatBroken,
+                "raw take cell {} row count mismatch, metadata {}, chunk {}",
+                cell_id,
+                expected,
+                actual);
+        }
+    }
+
     // Keep Cell-switch setup off the per-row resolver's stack frame.
     FOLLY_NOINLINE Chunk*
     LoadCell(int64_t cell_id) const {
-        Chunk* chunk;
-        {
-            ResetBorrowedPin();
-            auto next = access_cell_(cell_id);
-            chunk = next.get();
-            current_pin_.emplace(std::move(next));
-        }
-        AssertInfo(chunk != nullptr, "raw take pinned null cell {}", cell_id);
+        ResetBorrowedPin();
+        auto next = access_cell_(cell_id);
+        auto* const chunk = next.get();
+        ValidateChunk(cell_id, chunk);
+        current_pin_.emplace(std::move(next));
         current_cell_id_ = cell_id;
         current_chunk_ = chunk;
         return chunk;

@@ -2282,6 +2282,43 @@ TYPED_TEST(ColumnInterfaceTest,
     EXPECT_TRUE(fx.pin_requests->empty());
 }
 
+TEST(ColumnInterfaceTest, TakeRejectsMismatchedChunkRowsOnPin) {
+    for (const int64_t rows : {1, 3}) {
+        SCOPED_TRACE(rows);
+        auto bytes = BuildChunkBuffer(rows, nullptr, false, 0);
+        std::vector<std::unique_ptr<Chunk>> chunks;
+        chunks.push_back(
+            MakeFixedChunk(rows, false, bytes.data(), bytes.size()));
+        auto slot = cachinglayer::Manager::GetInstance().CreateCacheSlot<Chunk>(
+            std::make_unique<TestChunkTranslator>(std::vector<int64_t>{2},
+                                                  "take_row_mismatch",
+                                                  std::move(chunks)),
+            nullptr);
+        ChunkedColumn column(
+            std::move(slot),
+            MakeTestFieldMeta({{2}, {}, false, DataType::INT32}));
+
+        // Row zero exists in both layouts. Reject the entire inconsistent cell.
+        const int64_t row = 0;
+        const auto offsets = OffsetView::From(&row, 1);
+        auto lazy = column.Take(nullptr, {offsets, TargetType::Int32});
+        ASSERT_NE(lazy, nullptr);
+        try {
+            lazy->Get<int32_t>(0);
+            FAIL() << "expected a chunk row count mismatch";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), ErrorCode::DataFormatBroken);
+        }
+        EXPECT_THROW(
+            column.Take(
+                nullptr,
+                {offsets, TargetType::Int32, nullptr, TakePinPolicy::Batch}),
+            SegcoreError);
+        column.ManualEvictCache();
+        EXPECT_FALSE(column.CellsLoaded(&row, 1));
+    }
+}
+
 TYPED_TEST(ColumnInterfaceTest, BatchTakePrunesOnlyNonNullablePreloadedSkips) {
     for (const bool nullable : {false, true}) {
         ColumnSpec spec{{2, 2}, {{false, true}, {true, true}}, nullable};
