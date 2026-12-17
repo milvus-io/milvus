@@ -279,8 +279,9 @@ func EstimateAncillaryLoadingResource(schema *schemapb.CollectionSchema, loadInf
 }
 
 // DeltaLogPending matches the execution rule. Zero means the upper bound is unknown.
+// A DELETE watermark cannot exclude UPDATEs for other keys or historical reads.
 func DeltaLogPending(log *datapb.Binlog, watermark uint64) bool {
-	return log.GetTimestampTo() == 0 || log.GetTimestampTo() >= watermark
+	return log.GetUpdateKeys() != 0 || log.GetTimestampTo() == 0 || log.GetTimestampTo() >= watermark
 }
 
 // EstimateDeltaResources counts both Go and native copies at peak, but only
@@ -325,7 +326,7 @@ func estimateDeltaBytes(schema *schemapb.CollectionSchema, loadInfo *querypb.Seg
 			if legacy {
 				size = log.GetLogSize()
 			}
-			peak, retained := estimate(log.GetEntriesNum(), size, legacy)
+			peak, retained := estimate(max(log.GetEntriesNum(), log.GetUpdateKeys()), size, legacy)
 			peakBytes = addPreparedLoadBytes(peakBytes, peak)
 			retainedBytes = addPreparedLoadBytes(retainedBytes, retained)
 		}
@@ -334,9 +335,11 @@ func estimateDeltaBytes(schema *schemapb.CollectionSchema, loadInfo *querypb.Seg
 	// TODO: Account for child manifest deletes once their coverage in the parent totals is known.
 	// Manifest totals include explicit files but can omit legacy sizes.
 	stats := manifestEstimateStats(schema, loadInfo)
-	peak, retained := estimate(stats.GetDeleteNumRows(), max(stats.GetDeltaBinlogSize(), 0), false)
-	peakBytes = max(peakBytes, peak)
-	retainedBytes = max(retainedBytes, retained)
+	peak, retained := estimate(0, max(stats.GetDeltaBinlogSize(), 0), false)
+	deletePeak, deleteRetained := estimate(stats.GetDeleteNumRows(), 0, false)
+	updatePeak, updateRetained := estimate(stats.GetUpdateNumRows(), 0, false)
+	peakBytes = max(peakBytes, peak, addPreparedLoadBytes(deletePeak, updatePeak))
+	retainedBytes = max(retainedBytes, retained, addPreparedLoadBytes(deleteRetained, updateRetained))
 	return peakBytes, retainedBytes
 }
 
