@@ -2225,6 +2225,19 @@ func (suite *SegmentLoaderSuite) TestLoadDeltaLogsBoundaryTimestampsAndLightweig
 	})
 	suite.ErrorIs(err, merr.ErrSegmentRequestResourceFailed)
 	suite.Empty(readPathSets)
+
+	// V1 delta binlogs with MemorySize == 0 and EntriesNum > 0 must fall back
+	// to EntriesNum * bytesPerEntry instead of estimating 0 bytes.
+	readPathSets = nil
+	err = loader.LoadDeltaLogs(ctx, seg, &querypb.SegmentLoadInfo{
+		SegmentID:    suite.segmentID,
+		CollectionID: suite.collectionID,
+		Deltalogs: []*datapb.FieldBinlog{{
+			Binlogs: []*datapb.Binlog{{LogPath: "/tmp/delta-huge-entries", TimestampTo: 101, EntriesNum: 1 << 26}},
+		}},
+	})
+	suite.ErrorIs(err, merr.ErrSegmentRequestResourceFailed)
+	suite.Empty(readPathSets)
 }
 
 func (suite *SegmentLoaderSuite) TestLoadDeltaLogsManifestResourceEstimateUsesDeltaSizeOnly() {

@@ -1502,7 +1502,7 @@ func (loader *segmentLoader) resolveDeltaLoadPlan(ctx context.Context, segment S
 				},
 			})
 			if estimateResource {
-				plan.resourceDeltalogs = append(plan.resourceDeltalogs, pendingDeltalogs...)
+				plan.resourceDeltalogs = append(plan.resourceDeltalogs, estimateDeltaBinlogsMemory(pendingDeltalogs, deltaBytesPerEntry)...)
 			}
 		}
 	}
@@ -1651,6 +1651,12 @@ func readExternalFiles(
 // LoadDeltaLogs load deltalog and write delta data into provided segment.
 // it also executes resource protection logic in case of OOM.
 func (loader *segmentLoader) LoadDeltaLogs(ctx context.Context, segment Segment, loadInfo *querypb.SegmentLoadInfo) error {
+	// V1 fast path avoids manifest I/O and resource admission when all deltalogs
+	// are already applied. StorageV3 manifests with zero active delta entries
+	// skip requestResource at !plan.hasWork() below; non-empty manifest deltas
+	// cannot be filtered by segment.LastDeltaTimestamp() because Loon manifests
+	// do not persist per-file TimestampTo, so they proceed with delta-only
+	// memory (0 disk) admission.
 	pendingDeltalogs := filterPendingDeltaLogs(loadInfo.GetDeltalogs(), segment)
 	hasManifest := loadInfo.GetManifestPath() != "" || len(loadInfo.GetChildManifestPaths()) > 0
 	if !hasManifest && len(pendingDeltalogs) == 0 {

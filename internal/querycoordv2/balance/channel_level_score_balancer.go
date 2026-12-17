@@ -160,7 +160,7 @@ func (b *ChannelLevelScoreBalancer) BalanceReplica(ctx context.Context, replica 
 	}
 
 	if streamingEnabled && len(segmentPlans) == 0 && paramtable.Get().QueryCoordCfg.AutoBalanceChannel.GetAsBool() {
-		channelPlans = b.balanceChannels(ctx, br, replica)
+		channelPlans = append(channelPlans, b.balanceChannels(ctx, br, replica)...)
 	}
 
 	return segmentPlans, channelPlans
