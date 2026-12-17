@@ -252,23 +252,6 @@ EstimateLoadIndexResourceFromSerializedInfo(
     CGO_CATCH_AND_RETURN_CSTATUS
 }
 
-bool
-TryReserveLoadingResourceWithTimeout(CResourceUsage size,
-                                     int64_t millisecond_timeout) {
-    // Failure direction is safe: false means "reservation failed" and the Go
-    // caller backs off, whereas an escaping exception would cross the C ABI
-    // and terminate the process.
-    try {
-        return milvus::cachinglayer::Manager::GetInstance()
-            .ReserveLoadingResourceWithTimeout(
-                milvus::cachinglayer::ResourceUsage(size.memory_bytes,
-                                                    size.disk_bytes),
-                std::chrono::milliseconds(millisecond_timeout));
-    }
-    CGO_CATCH_AND_LOG("TryReserveLoadingResourceWithTimeout")
-    return false;
-}
-
 CStatus
 TryReserveLoadingResourceWithStatus(CResourceUsage size,
                                     int64_t millisecond_timeout,

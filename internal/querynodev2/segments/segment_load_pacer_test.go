@@ -222,7 +222,7 @@ func TestSegmentLoadPacerCacheRollback(t *testing.T) {
 				cancel()
 			}
 			reserves, releases := 0, 0
-			defer mockey.Mock(tryReserveLoadingResource).To(func(context.Context, LoadResource) (bool, error) {
+			defer mockey.Mock(tryReserveLoadingResource).To(func(context.Context, LoadResource, time.Duration) (bool, error) {
 				reserves++
 				if stage == "canceled during reserve" {
 					cancel()
@@ -354,7 +354,7 @@ func TestSegmentLoadPacerCacheAdmissionClassificationAndRollback(t *testing.T) {
 			cacheErr := merr.WrapErrServiceInternalMsg("cache threw an exception")
 			released := 0
 			defer mockey.Mock(releaseLoadingResource).To(func(LoadResource) { released++ }).Build().UnPatch()
-			defer mockey.Mock(tryReserveLoadingResource).To(func(context.Context, LoadResource) (bool, error) {
+			defer mockey.Mock(tryReserveLoadingResource).To(func(context.Context, LoadResource, time.Duration) (bool, error) {
 				switch reason {
 				case "refused":
 					return false, nil
@@ -504,7 +504,11 @@ func TestSegmentLoadPacerProvisionalAdmissionBlocksConcurrentCacheWait(t *testin
 	loader := newResourceTestLoader(t, true)
 	setInflightPercentage(t, "10")
 	entered, resume := make(chan struct{}), make(chan struct{})
-	defer mockey.Mock(tryReserveLoadingResource).To(func(context.Context, LoadResource) (bool, error) { close(entered); <-resume; return true, nil }).Build().UnPatch()
+	defer mockey.Mock(tryReserveLoadingResource).To(func(context.Context, LoadResource, time.Duration) (bool, error) {
+		close(entered)
+		<-resume
+		return true, nil
+	}).Build().UnPatch()
 	var released atomic.Int32
 	defer mockey.Mock(releaseLoadingResource).To(func(LoadResource) { released.Inc() }).Build().UnPatch()
 	resultCh := make(chan requestResourceResult, 1)
@@ -541,7 +545,7 @@ func TestSegmentLoadPacerProvisionalRollback(t *testing.T) {
 			var releases int
 			defer mockey.Mock(releaseLoadingResource).To(func(LoadResource) { releases++ }).Build().UnPatch()
 			calls := 0
-			defer mockey.Mock(tryReserveLoadingResource).To(func(context.Context, LoadResource) (bool, error) {
+			defer mockey.Mock(tryReserveLoadingResource).To(func(context.Context, LoadResource, time.Duration) (bool, error) {
 				calls++
 				if calls == 1 {
 					return true, nil
@@ -586,7 +590,7 @@ func TestSegmentLoadPacerTieredEvictionBeforeRSSCheck(t *testing.T) {
 	used := uint64(1000)
 	defer mockey.Mock(hardware.GetUsedMemoryCount).To(func() uint64 { return used }).Build().UnPatch()
 	defer mockey.Mock(hardware.GetMemoryCount).Return(uint64(1000)).Build().UnPatch()
-	defer mockey.Mock(tryReserveLoadingResource).To(func(context.Context, LoadResource) (bool, error) { used = 100; return true, nil }).Build().UnPatch()
+	defer mockey.Mock(tryReserveLoadingResource).To(func(context.Context, LoadResource, time.Duration) (bool, error) { used = 100; return true, nil }).Build().UnPatch()
 	defer mockey.Mock(releaseLoadingResource).To(func(LoadResource) {}).Build().UnPatch()
 	result, err := admitInflight(context.Background(), loader, 10)
 	require.NoError(t, err)
@@ -601,7 +605,7 @@ func TestSegmentLoadPacerProvisionalNonlinearRollback(t *testing.T) {
 	firstUsage.InflightBytes = 40
 	calls := 0
 	defer mockey.Mock(releaseLoadingResource).To(func(LoadResource) {}).Build().UnPatch()
-	defer mockey.Mock(tryReserveLoadingResource).To(func(context.Context, LoadResource) (bool, error) {
+	defer mockey.Mock(tryReserveLoadingResource).To(func(context.Context, LoadResource, time.Duration) (bool, error) {
 		calls++
 		if calls == 1 {
 			return true, nil
@@ -697,7 +701,7 @@ func TestSegmentLoadPacerRechecksCapacityAfterCacheWait(t *testing.T) {
 	defer mockey.Mock(hardware.GetMemoryCount).To(func() uint64 { return capacity }).Build().UnPatch()
 	defer mockey.Mock(hardware.GetUsedMemoryCount).Return(uint64(100)).Build().UnPatch()
 	calls, released := 0, 0
-	defer mockey.Mock(tryReserveLoadingResource).To(func(context.Context, LoadResource) (bool, error) {
+	defer mockey.Mock(tryReserveLoadingResource).To(func(context.Context, LoadResource, time.Duration) (bool, error) {
 		calls++
 		if calls == 2 {
 			capacity = 500

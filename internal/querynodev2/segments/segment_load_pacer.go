@@ -298,7 +298,7 @@ func (p *segmentLoadPacer) admit(ctx context.Context, duf *diskUsageFetcher, seg
 			}
 		}()
 		var err error
-		record.cacheReserved, err = tryReserveLoadingResource(ctx, resource)
+		record.cacheReserved, err = tryReserveLoadingResource(ctx, resource, tieredCacheReservationTimeout)
 		if err != nil {
 			return nil, false, err
 		}
@@ -492,12 +492,12 @@ func checkLoadingResource(
 // blocking admission indefinitely under sustained pressure.
 const tieredCacheReservationTimeout = time.Second
 
-func tryReserveLoadingResource(ctx context.Context, resource LoadResource) (bool, error) {
+func tryReserveLoadingResource(ctx context.Context, resource LoadResource, timeout time.Duration) (bool, error) {
 	var reserved C.bool
 	status := C.TryReserveLoadingResourceWithStatus(C.CResourceUsage{
 		memory_bytes: C.int64_t(resource.MemorySize),
 		disk_bytes:   C.int64_t(resource.DiskSize),
-	}, C.int64_t(tieredCacheReservationTimeout.Milliseconds()), &reserved)
+	}, C.int64_t(timeout.Milliseconds()), &reserved)
 	if err := HandleCStatus(ctx, &status, "reserve loading resource"); err != nil {
 		return false, err
 	}

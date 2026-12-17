@@ -845,14 +845,14 @@ func TestReleasedV3BloomLoadsFreeWorkersForV2(t *testing.T) {
 }
 
 func TestLoadSealedBloomFilterSkipsReadWhenReservationFails(t *testing.T) {
-	paramtable.Init()
+	newResourceTestLoader(t, true)
 	path := filepath.Join(t.TempDir(), "100")
 	loader := &segmentLoader{cm: storage.NewLocalChunkManager()}
-	reserveErr := merr.WrapErrSegmentRequestResourceFailed("memory", "injected admission failure")
-	reserve := mockey.Mock(reserveBloomFilterMemory).To(func(_ context.Context, size int64, timeout time.Duration) (func(), error) {
-		assert.EqualValues(t, 64, size)
+	var reserveErr error
+	reserve := mockey.Mock(tryReserveLoadingResource).To(func(_ context.Context, resource LoadResource, timeout time.Duration) (bool, error) {
+		assert.Equal(t, LoadResource{MemorySize: 128}, resource)
 		assert.Zero(t, timeout)
-		return nil, reserveErr
+		return false, reserveErr
 	}).Build()
 	defer reserve.UnPatch()
 
@@ -862,11 +862,15 @@ func TestLoadSealedBloomFilterSkipsReadWhenReservationFails(t *testing.T) {
 			Binlogs: []*datapb.Binlog{{LogPath: path, MemorySize: 64}},
 		}},
 	}
-	err := loader.loadLazyBloomFilter(t.Context(), info, 100, func([]*storage.PkStatistics) {
-		t.Fatal("stats were published after failed admission")
-	})
-	require.ErrorIs(t, err, reserveErr)
-	require.Equal(t, 1, reserve.Times())
+	load := func() error {
+		return loader.loadLazyBloomFilter(t.Context(), info, 100, func([]*storage.PkStatistics) {
+			t.Fatal("stats were published after failed admission")
+		})
+	}
+	require.ErrorIs(t, load(), merr.ErrSegmentRequestResourceFailed)
+	reserveErr = merr.ErrServiceInternal
+	require.ErrorIs(t, load(), reserveErr)
+	require.Equal(t, 2, reserve.Times())
 }
 
 func (suite *SegmentLoaderSuite) TestLoadWithoutBloomFilter() {
@@ -2392,7 +2396,8 @@ func TestLoadingResourceJSONFlatReservation(t *testing.T) {
 				mockey.Mock(hardware.GetUsedMemoryCount).Return(uint64(100)).Build(),
 				mockey.Mock(hardware.GetMemoryCount).Return(uint64(1000)).Build(),
 				mockey.Mock(hardware.GetAllGPUMemoryInfo).Return([]hardware.GPUMemoryInfo{{TotalMemory: 100, FreeMemory: 100}}, nil).Build(),
-				mockey.Mock(tryReserveLoadingResource).To(func(_ context.Context, got LoadResource) (bool, error) {
+				mockey.Mock(tryReserveLoadingResource).To(func(_ context.Context, got LoadResource, timeout time.Duration) (bool, error) {
+					require.Equal(t, time.Second, timeout)
 					reserved++
 					require.Equal(t, resource, got)
 					return true, nil
@@ -2554,7 +2559,7 @@ func TestLoadingResourceTieredReservationRollback(t *testing.T) {
 			seedPacerReservation(&loader.pacer, initial)
 
 			reserveCalls := 0
-			reservePatch := mockey.Mock(tryReserveLoadingResource).To(func(_ context.Context, resource LoadResource) (bool, error) {
+			reservePatch := mockey.Mock(tryReserveLoadingResource).To(func(_ context.Context, resource LoadResource, _ time.Duration) (bool, error) {
 				reserveCalls++
 				require.Equal(t, LoadResource{MemorySize: 10, DiskSize: 2}, resource)
 				return true, nil
@@ -2710,7 +2715,10 @@ func TestSegmentLoadPacerRejectsOverflow(t *testing.T) {
 func TestSegmentLoadPacerRejectsUnsignedOverflowBeforeCache(t *testing.T) {
 	for _, resource := range []LoadResource{{MemorySize: math.MaxUint64}, {DiskSize: math.MaxInt64 + 1}} {
 		loader := &segmentLoader{}
-		reserve := mockey.Mock(tryReserveLoadingResource).To(func(context.Context, LoadResource) (bool, error) { t.Fatal("must reject before CGo"); return true, nil }).Build()
+		reserve := mockey.Mock(tryReserveLoadingResource).To(func(context.Context, LoadResource, time.Duration) (bool, error) {
+			t.Fatal("must reject before CGo")
+			return true, nil
+		}).Build()
 		_, _, err := loader.pacer.admit(context.Background(), loader.duf, 1, &ResourceUsage{MemorySize: resource.MemorySize, DiskSize: resource.DiskSize})
 		reserve.UnPatch()
 		require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)

@@ -16,13 +16,6 @@
 
 package segments
 
-/*
-#cgo pkg-config: milvus_core
-
-#include "segcore/load_index_c.h"
-*/
-import "C"
-
 import (
 	"context"
 	"fmt"
@@ -667,7 +660,7 @@ func (loader *segmentLoader) loadLazyBloomFilterFiles(ctx context.Context, paths
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	release, err := reserveBloomFilterMemory(ctx, memSize, 0)
+	release, err := reserveBloomFilterMemory(ctx, memSize)
 	if err != nil {
 		return err
 	}
@@ -689,20 +682,24 @@ func (loader *segmentLoader) loadLazyBloomFilterFiles(ctx context.Context, paths
 	return nil
 }
 
-func reserveBloomFilterMemory(ctx context.Context, size int64, timeout time.Duration) (func(), error) {
+func reserveBloomFilterMemory(ctx context.Context, size int64) (func(), error) {
 	if !paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.GetAsBool() || size <= 0 {
 		return func() {}, nil
 	}
 	// Reserve double the estimated size for temporary allocations during decoding.
-	resource := C.CResourceUsage{memory_bytes: C.int64_t(size * 2)}
-	if !C.TryReserveLoadingResourceWithTimeout(resource, C.int64_t(timeout.Milliseconds())) {
+	resource := LoadResource{MemorySize: uint64(size) * 2}
+	reserved, err := tryReserveLoadingResource(ctx, resource, 0)
+	if err != nil {
+		return nil, err
+	}
+	if !reserved {
 		return nil, merr.WrapErrSegmentRequestResourceFailed("memory",
 			fmt.Sprintf("failed to reserve loading resource for bloom filters, totalMemorySize = %v MB",
 				logutil.ToMB(float64(size))))
 	}
 	mlog.Debug(ctx, "reserved loading resource for bloom filters", mlog.Float64("totalMemorySizeMB", logutil.ToMB(float64(size))))
 	return func() {
-		C.ReleaseLoadingResource(resource)
+		releaseLoadingResource(resource)
 		mlog.Debug(ctx, "released loading resource for bloom filters", mlog.Float64("totalMemorySizeMB", logutil.ToMB(float64(size))))
 	}, nil
 }
