@@ -28,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/chain/types"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
+	"github.com/milvus-io/milvus/internal/views/queryclient/plan"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
@@ -76,9 +77,8 @@ func (s *SearchPipelineSuite) TestHybridSearchPipeFunctionChainOwnsFinalCount() 
 			s.Require().NoError(err)
 			task.rerankMeta = &functionChainRerankMeta{repr: repr, chainPB: chainPB}
 
-			pipeline, err := fixturePipeline(hybridSearchPipe, task)
+			pipeline, err := fixtureSearchPipeline(task)
 			s.Require().NoError(err)
-			pipeline.project = true
 
 			f1 := genTestSearchResultData(1, 3, schemapb.DataType_Int64, "intField", 101, true)
 			f2 := genTestSearchResultData(1, 3, schemapb.DataType_Int64, "intField", 101, true)
@@ -219,9 +219,8 @@ func (s *SearchPipelineSuite) TestHybridFunctionChainRequestLimitFallback() {
 				subReq.Topk = 2
 			}
 
-			pipeline, err := fixturePipeline(hybridSearchPipe, task)
+			pipeline, err := fixtureSearchPipeline(task)
 			s.Require().NoError(err)
-			pipeline.project = true
 			results, _, err := pipeline.RunFromReduced(context.Background(), s.span, queryResults, testSearchScoreInfos(metric.IP, metric.IP), segcore.StorageCost{})
 			s.Require().NoError(err)
 
@@ -276,7 +275,7 @@ func (s *SearchPipelineSuite) TestHybridFunctionChainRequeryInputDoesNotLeak() {
 
 	pipeline, err := fixtureSearchPipeline(task)
 	s.Require().NoError(err)
-	s.Equal(hybridSearchWithRequeryAndRerankByFieldDataPipe, pipeline.name)
+	s.Equal(plan.FetchRetainedBeforeRerank, pipeline.fetch.Mode)
 
 	f1 := genTestSearchResultData(2, 10, schemapb.DataType_Int64, "intField", 101, true)
 	f2 := genTestSearchResultData(2, 10, schemapb.DataType_Int64, "intField", 101, true)
@@ -366,9 +365,8 @@ func (s *SearchPipelineSuite) TestHybridFunctionChainElementLevelPreservesNative
 				subReq.Topk = 3
 			}
 
-			pipeline, err := fixturePipeline(hybridSearchPipe, task)
+			pipeline, err := fixtureSearchPipeline(task)
 			s.Require().NoError(err)
-			pipeline.project = true
 			results, _, err := pipeline.RunFromReduced(context.Background(), s.span, reduced, testSearchScoreInfos("IP", "IP"), segcore.StorageCost{})
 			s.Require().NoError(err)
 
@@ -442,9 +440,8 @@ func (s *SearchPipelineSuite) TestHybridFunctionChainUsesRuntimeMetricsInSubRequ
 				subReq.Topk = 2
 			}
 
-			pipeline, err := fixturePipeline(hybridSearchPipe, task)
+			pipeline, err := fixtureSearchPipeline(task)
 			s.Require().NoError(err)
-			pipeline.project = true
 			results, _, err := pipeline.RunFromReduced(context.Background(), s.span, reduced, testSearchScoreInfos(metric.IP, metric.L2), segcore.StorageCost{})
 			s.Require().NoError(err)
 
@@ -525,9 +522,8 @@ func (s *SearchPipelineSuite) TestHybridFunctionChainOwnsSortOffsetAndRounding()
 		subReq.Topk = 2
 	}
 
-	pipeline, err := fixturePipeline(hybridSearchPipe, task)
+	pipeline, err := fixtureSearchPipeline(task)
 	s.Require().NoError(err)
-	pipeline.project = true
 	results, _, err := pipeline.RunFromReduced(context.Background(), s.span, reduced, testSearchScoreInfos(metric.IP, metric.IP), segcore.StorageCost{})
 	s.Require().NoError(err)
 
@@ -598,9 +594,8 @@ func (s *SearchPipelineSuite) TestHybridFunctionChainGroupByDoesNotOverrideFinal
 		subReq.GroupSize = 1
 	}
 
-	pipeline, err := fixturePipeline(hybridSearchPipe, task)
+	pipeline, err := fixtureSearchPipeline(task)
 	s.Require().NoError(err)
-	pipeline.project = true
 	results, _, err := pipeline.RunFromReduced(context.Background(), s.span, reduced, testSearchScoreInfos(metric.IP, metric.IP), segcore.StorageCost{})
 	s.Require().NoError(err)
 
@@ -747,9 +742,8 @@ func (s *SearchPipelineSuite) TestHybridFunctionChainEmptyResultValidatesDownstr
 		subReq.Nq = 1
 	}
 
-	pipeline, err := fixturePipeline(hybridSearchPipe, task)
+	pipeline, err := fixtureSearchPipeline(task)
 	s.Require().NoError(err)
-	pipeline.project = true
 	results, _, err := pipeline.RunFromReduced(context.Background(), s.span, []*milvuspb.SearchResults{emptyResult(), emptyResult()}, testSearchScoreInfos(metric.IP, metric.IP), segcore.StorageCost{})
 	s.Require().Error(err)
 	s.Nil(results)

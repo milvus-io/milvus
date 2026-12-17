@@ -218,9 +218,8 @@ func (s *SearchPipelineSuite) TestHybridStreamingHandoffMatchesBatch() {
 			task.rankParams.limit, task.rankParams.offset = 3, 1
 			task.SubReqs[0].Offset, task.SubReqs[1].Topk = 2, 5
 			inputs := []*internalpb.SearchResults{genTestSearchResultData(2, 10, schemapb.DataType_Int64, "intField", 101, true)}
-			p, err := fixturePipeline(hybridSearchPipe, task)
+			p, err := fixtureSearchPipeline(task)
 			s.Require().NoError(err)
-			p.project = true
 			batch, _, err := p.Run(context.Background(), s.span, inputs, segcore.StorageCost{})
 			s.Require().NoError(err)
 			reduced, err := testReduce(context.Background(), task, inputs)
@@ -358,9 +357,8 @@ func (s *SearchPipelineSuite) TestHybridElementStreamingMatchesBatch() {
 								}
 								s.True(proto.Equal(batch[i].GetResults(), streamed[i].GetResults()), "Batch: %v; Streaming: %v", batch[i], streamed[i])
 							}
-							pipeline, err := fixturePipeline(hybridSearchPipe, task)
+							pipeline, err := fixtureSearchPipeline(task)
 							s.Require().NoError(err)
-							pipeline.project = true
 							expected, _, err := pipeline.RunFromReduced(context.Background(), s.span, batch, scoreInfos, segcore.StorageCost{})
 							s.Require().NoError(err)
 							actual, _, err := pipeline.RunFromReduced(context.Background(), s.span, streamed, scoreInfos, segcore.StorageCost{})

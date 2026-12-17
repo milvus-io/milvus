@@ -281,3 +281,16 @@ func TestOrderedFallbackWithRetainedRead(t *testing.T) {
 		require.Equal(t, dag.Done, event(t, child, "organize").Status)
 	}
 }
+
+func TestResumeRecallCompileError(t *testing.T) {
+	env := testEnv()
+	env.Analyzer = &analyzer{}
+	env.Recovery = &SearchRecovery{recall: &recallCheckpoint{}}
+	env.BuildSearchPlan = func(optimized, recall bool, _ *LogicalVectorScan) (frame.CompiledSearchPlan, error) {
+		assert.False(t, optimized)
+		assert.True(t, recall)
+		return frame.CompiledSearchPlan{}, merr.ErrQueryViewNotReady
+	}
+	_, err := Lower(optimize(t, policySearch(t, true, true)), env)
+	require.ErrorIs(t, err, merr.ErrQueryViewNotReady)
+}

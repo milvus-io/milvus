@@ -30,7 +30,10 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
+	"github.com/milvus-io/milvus/internal/views/queryclient/dag"
 	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
+	"github.com/milvus-io/milvus/internal/views/queryclient/nodes"
+	"github.com/milvus-io/milvus/internal/views/queryclient/plan"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -370,6 +373,83 @@ func TestStandaloneQueryRecompilesAfterRefresh(t *testing.T) {
 	require.Equal(t, []int64{42}, queryField(res.Result.FieldsData, "tenant").GetScalars().GetLongData().GetData())
 }
 
+func TestStandaloneQueryCalcDistanceExpressionInDAG(t *testing.T) {
+	enableQueryStream(t, false)
+	c := booksClient(t, searchCollection(t, 4), nil)
+	var original func(*viewQueryClient, context.Context, *QueryRequest) (*frame.QueryResponse, error)
+	queryCalls := mockey.Mock((*viewQueryClient).Query).Origin(&original).To(func(c *viewQueryClient, ctx context.Context, req *QueryRequest) (*frame.QueryResponse, error) {
+		return original(c, ctx, req)
+	}).Build()
+	defer queryCalls.UnPatch()
+	var bindings []*frame.ReadBinding
+	var attempts int
+	defer mockey.Mock((*shardScanner).QueryBatch).To(func(_ context.Context, scan frame.CompiledQueryPlan) ([]*internalpb.RetrieveResults, []frame.ShardPlan, error) {
+		bindings = append(bindings, scan.Binding)
+		assert.Equal(t, []int64{11}, scan.Request.PartitionIDs)
+		var expr planpb.PlanNode
+		assert.NoError(t, proto.Unmarshal(scan.Request.SerializedExprPlan, &expr))
+		d := expr.GetQuery().GetCalcDistance()
+		if d == nil {
+			assert.EqualValues(t, 2, scan.Request.Limit)
+			vector := testutils.GenerateVectorFieldDataWithValue(schemapb.DataType_FloatVector, "vec", 102, []float32{1, 2}, 2)
+			typeutil.SetFieldDataValidData(vector, []bool{true})
+			return []*internalpb.RetrieveResults{{
+				Ids: shardTestIDs(7), FieldsData: []*schemapb.FieldData{shardTestField(100, 7), vector},
+				ScannedTotalBytes: 3,
+			}}, nil, nil
+		}
+		assert.Equal(t, [][]byte{typeutil.Float32ArrayToBytes([]float32{1, 2})}, d.RefVectors)
+		rows := booksRows(1)
+		rows.FieldsData = append(rows.FieldsData, testutils.GenerateScalarFieldDataWithValue(schemapb.DataType_Float, "", common.CalcDistanceFieldID, []float32{6}))
+		rows.FeatureBits, rows.ScannedTotalBytes = 8, 11
+		return []*internalpb.RetrieveResults{rows}, nil, nil
+	}).Build().UnPatch()
+	req := booksQuery("tenant")
+	req.PartitionNames, req.TraceEnabled = []string{"p1"}, true
+	req.Admission = AdmissionFunc(func(ctx context.Context, run func(context.Context) error) error {
+		attempts++
+		return run(ctx)
+	})
+	req.CalcDistance = &CalcDistanceRequest{FieldName: "vec", MetricType: "l2", OutputName: "d", Expression: "id == 7"}
+	out, err := c.Query(t.Context(), req)
+	require.NoError(t, err)
+	require.Equal(t, 1, queryCalls.Times())
+	require.Equal(t, 1, attempts)
+	require.Len(t, bindings, 2)
+	require.Same(t, bindings[0], bindings[1])
+	require.Same(t, bindings[0], out.Binding)
+	require.Equal(t, "query", out.Report.PlanName)
+	require.EqualValues(t, 8, out.Report.FeatureBits)
+	require.EqualValues(t, 11, out.Report.ScanCost.ScannedTotalBytes)
+	require.Equal(t, out.ScanCost, out.Report.ScanCost)
+	require.Contains(t, out.Report.LogicalExplain, "Lookup")
+	require.Contains(t, out.Report.PhysicalExplain, "main_query")
+	require.NotNil(t, out.Report.Trace)
+	events := out.Report.Trace.Events
+	require.Len(t, events, 3)
+	require.Equal(t, dag.NodeID("ref_lookup"), events[0].NodeID)
+	require.Equal(t, dag.NodeID("extract_ref"), events[1].NodeID)
+	require.Equal(t, dag.NodeID("main_query"), events[2].NodeID)
+	require.NotNil(t, events[2].SubTrace)
+	require.Equal(t, dag.NodeID("query_scan"), events[2].SubTrace.Events[0].NodeID)
+
+	req.CalcDistance.Expression = ""
+	req.CalcDistance.Vector = []byte("[1,2]")
+	literal, err := c.Query(t.Context(), req)
+	require.NoError(t, err)
+	require.Equal(t, 2, queryCalls.Times())
+	require.Equal(t, 2, attempts)
+	require.Len(t, bindings, 3)
+	require.True(t, proto.Equal(out.Result, literal.Result))
+	require.NotContains(t, literal.Report.LogicalExplain, "Lookup")
+	require.NotContains(t, literal.Report.PhysicalExplain, "main_query")
+	require.NotNil(t, literal.Report.Trace)
+	require.Equal(t, dag.NodeID("query_scan"), literal.Report.Trace.Events[0].NodeID)
+	for _, event := range literal.Report.Trace.Events {
+		require.Nil(t, event.SubTrace)
+	}
+}
+
 func TestStandaloneQueryCalcDistance(t *testing.T) {
 	enableQueryStream(t, false)
 	meta := testCollection(t, 4)
@@ -443,6 +523,7 @@ func TestStandaloneQueryCalcDistance(t *testing.T) {
 	require.Empty(t, distance.GetScalars().GetFloatData().GetData())
 	nullReference = true
 	_, err = client.Query(t.Context(), req)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
 	require.ErrorContains(t, err, "vector is null")
 	require.Equal(t, 2, references)
 	require.Equal(t, 2, scans)
@@ -532,16 +613,15 @@ func TestStandaloneQueryUpsertRecovery(t *testing.T) {
 		versions = append(versions, s.GetVersion())
 		return nil
 	}
-	req.RetryHooks.WrapRetryLoop = func(ctx context.Context, run func(context.Context) error) error {
+	req.Admission = testAdmission{loop: func(ctx context.Context, run func(context.Context) error) error {
 		order = append(order, "release")
 		defer func() { order = append(order, "restore") }()
 		return run(ctx)
-	}
-	req.RetryHooks.WrapAttempt = func(ctx context.Context, run func(context.Context) error) error {
+	}, AdmissionFunc: func(ctx context.Context, run func(context.Context) error) error {
 		order = append(order, "acquire")
 		defer func() { order = append(order, "release") }()
 		return run(ctx)
-	}
+	}}
 	res, err := client.Query(t.Context(), req)
 	require.NoError(t, err)
 	require.Equal(t, []string{"release", "ready", "acquire", "read", "release", "refresh", "ready", "acquire", "read", "release", "restore"}, order)
@@ -587,4 +667,52 @@ func TestStandaloneQueryAutoLoadAndRetained(t *testing.T) {
 	require.Empty(t, retained.Plans)
 	require.Equal(t, 1, watch.Times())
 	require.Equal(t, 2, load.Times())
+}
+
+func TestCalcDistanceReferenceErrorsStopMainQuery(t *testing.T) {
+	enableQueryStream(t, false)
+	scans := 0
+	rows := scanResult()
+	c := booksClient(t, searchCollection(t, 4), func(r *queryScanRequest) (*queryScanResult, error) {
+		scans++
+		assert.EqualValues(t, 2, r.Req.Limit)
+		return rows, nil
+	})
+	req := booksQuery("tenant")
+	req.CalcDistance = &CalcDistanceRequest{FieldName: "vec", OutputName: "d", MetricType: "L2", Expression: "id =="}
+	_, err := c.Query(t.Context(), req)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.Zero(t, scans)
+
+	req.CalcDistance.Expression = "id > 0"
+	_, err = c.Query(t.Context(), req)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, "calc_distance.vector expression matched no rows")
+	require.Equal(t, 1, scans)
+
+	// Each shard has one match, so the cardinality check must follow merge.
+	reference := func(id int64) *internalpb.RetrieveResults {
+		vector := testutils.GenerateVectorFieldDataWithValue(schemapb.DataType_FloatVector, "vec", 102, []float32{1, 2}, 2)
+		typeutil.SetFieldDataValidData(vector, []bool{true})
+		return &internalpb.RetrieveResults{Ids: shardTestIDs(id), FieldsData: []*schemapb.FieldData{shardTestField(100, id), vector}}
+	}
+	rows = scanResult(reference(7), reference(8))
+	_, err = c.Query(t.Context(), req)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, "calc_distance.vector expression must match exactly one vector")
+	require.Equal(t, 2, scans)
+
+	defer mockey.Mock(nodes.ReduceRetainedRequery).Return(nil, merr.ErrServiceUnavailable).Build().UnPatch()
+	_, err = c.Query(t.Context(), req)
+	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	require.Equal(t, 3, scans)
+}
+
+func TestDeleteResponseRequiresMatchingGraph(t *testing.T) {
+	var b dag.Builder
+	out := plan.Output{Delete: dag.AddInput[*frame.QueryBatch](&b, "delete")}
+	response, err := queryResult(&dag.RunResult{}, out)
+	require.Nil(t, response)
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+	require.ErrorContains(t, err, "belongs to another graph")
 }

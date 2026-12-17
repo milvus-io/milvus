@@ -306,3 +306,16 @@ func TestColumnResolutionWithSystemFields(t *testing.T) {
 	require.ErrorContains(t, err, "unknown search field")
 	require.Empty(t, LogicalEmbed{}.RequiredInputs())
 }
+
+func TestRetainedProjectionUsesInlineRerankColumns(t *testing.T) {
+	var b LogicalBuilder
+	scan := b.Add(LogicalVectorScan{Schema: schema(), RequireRetainedRead: true})
+	rank := b.Add(LogicalRerank{Input: scan, ScanInput: scan, InputFieldIDs: []int64{104}})
+	output := b.Add(LogicalProject{Input: rank, IsSearch: true, TranslatedOutputFields: []string{"value"}})
+	g := optimize(t, build(t, &b, output))
+	p := g.paths()[output]
+	require.Equal(t, []ColRef{{FieldID: 104, Name: "rank", DataType: schemapb.DataType_Int64}}, p.vector.ScanOutputCols)
+	require.Equal(t, FetchRetainedAfterRerank, p.fetch.Mode)
+	require.Equal(t, []string{"value"}, p.fetch.Fields)
+	require.Equal(t, p.rank.ID(), p.fetch.Input)
+}

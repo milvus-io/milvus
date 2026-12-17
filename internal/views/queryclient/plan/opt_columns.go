@@ -110,8 +110,17 @@ func (p path) planFields(before map[LogicalID]*LogicalFetchFields) error {
 		target = p.order.ID()
 		required = append(required, p.order.RequiredInputs()[0]...)
 	}
-	if p.rank != nil {
-		required = append(required, columnRefs(p.rank.InputFieldIDs, nil)...)
+	rankNeedsFetch := false
+	if rank := p.rank; rank != nil && len(rank.InputFieldIDs) > 0 {
+		cols := columnRefs(rank.InputFieldIDs, nil)
+		if !scan.AllowScanOutputFields && rank.ScanInput == scan.ID() && rank.FetchInput == 0 {
+			// This scan supplies the rank inputs even when the final page
+			// requires a retained read. A pre-rank fetch owns its own columns.
+			scan.ScanOutputCols = c.resolve(append(scan.ScanOutputCols, cols...))
+		} else {
+			required = append(required, cols...)
+			rankNeedsFetch = true
+		}
 	}
 	var fields []ColRef
 	for _, col := range c.resolve(required) {
@@ -128,7 +137,7 @@ func (p path) planFields(before map[LogicalID]*LogicalFetchFields) error {
 	}
 	var mode FetchMode
 	var source LogicalID
-	if scan.AllowScanOutputFields || len(fields) == 0 {
+	if scan.AllowScanOutputFields || len(fields) == 0 && !scan.RequireRetainedRead {
 		for i, col := range fields {
 			fields[i].Name = c.physicalName(col)
 		}
@@ -148,7 +157,7 @@ func (p path) planFields(before map[LogicalID]*LogicalFetchFields) error {
 		if p.rank != nil {
 			p.rank.ScanInput = source
 		}
-	} else if p.rank != nil && len(p.rank.InputFieldIDs) > 0 {
+	} else if rankNeedsFetch {
 		mode = FetchRetainedBeforeRerank
 		target = p.rank.ID()
 	} else {

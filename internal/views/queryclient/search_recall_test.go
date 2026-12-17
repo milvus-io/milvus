@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/views/queryclient/nodes"
 )
 
 func TestComputeRecall(t *testing.T) {
@@ -52,7 +53,7 @@ func TestComputeRecall(t *testing.T) {
 			Topks:  []int64{2, 2, 2},
 		}
 
-		err := computeRecall(result1, gt)
+		err := nodes.ComputeRecall(result1, gt)
 		assert.NoError(t, err)
 		assert.Equal(t, result1.Recalls[0], float32(0.5))
 		assert.Equal(t, result1.Recalls[1], float32(1.0))
@@ -86,7 +87,7 @@ func TestComputeRecall(t *testing.T) {
 			Topks:  []int64{5, 5},
 		}
 
-		err := computeRecall(result1, gt)
+		err := nodes.ComputeRecall(result1, gt)
 		assert.NoError(t, err)
 		assert.Equal(t, result1.Recalls[0], float32(0.6))
 		assert.Equal(t, result1.Recalls[1], float32(0.8))
@@ -119,7 +120,7 @@ func TestComputeRecall(t *testing.T) {
 			Topks:  []int64{5},
 		}
 
-		err := computeRecall(result1, gt)
+		err := nodes.ComputeRecall(result1, gt)
 		assert.Error(t, err)
 	})
 
@@ -150,7 +151,7 @@ func TestComputeRecall(t *testing.T) {
 			Topks:  []int64{5, 5},
 		}
 
-		err := computeRecall(result1, gt)
+		err := nodes.ComputeRecall(result1, gt)
 		assert.Error(t, err)
 	})
 
@@ -181,7 +182,7 @@ func TestComputeRecall(t *testing.T) {
 			Topks:  []int64{5, 5},
 		}
 
-		err := computeRecall(result1, gt)
+		err := nodes.ComputeRecall(result1, gt)
 		assert.Error(t, err)
 	})
 
@@ -203,7 +204,7 @@ func TestComputeRecall(t *testing.T) {
 			Topks:  []int64{5, 5},
 		}
 
-		err := computeRecall(result, gt)
+		err := nodes.ComputeRecall(result, gt)
 		assert.NoError(t, err)
 		assert.Equal(t, 2, len(result.Recalls))
 		assert.Equal(t, float32(0), result.Recalls[0])
@@ -228,7 +229,7 @@ func TestComputeRecall(t *testing.T) {
 			Topks:      []int64{0},
 		}
 
-		err := computeRecall(result, gt)
+		err := nodes.ComputeRecall(result, gt)
 		assert.NoError(t, err)
 		assert.Equal(t, 1, len(result.Recalls))
 		assert.Equal(t, float32(0), result.Recalls[0])
@@ -244,7 +245,7 @@ func TestComputeRecall(t *testing.T) {
 			Topks:      []int64{0},
 		}
 
-		err := computeRecall(result, gt)
+		err := nodes.ComputeRecall(result, gt)
 		assert.NoError(t, err)
 		assert.Equal(t, 1, len(result.Recalls))
 		assert.Equal(t, float32(0), result.Recalls[0])

@@ -105,7 +105,7 @@ func TestLowerQueryPage(t *testing.T) {
 			wires := 0
 			e.OnReduced = func() { wires++ }
 			hits := 0
-			e.OnCompleteShard = func(n int64) { hits += int(n) }
+			e.OnCompleteShard = func(n, _, _ int64) { hits += int(n) }
 			if tc.stream {
 				defer mockey.Mock((*scanRuntime).QueryStream).To(func(_ *scanRuntime, ctx context.Context, p frame.CompiledQueryPlan, consume func(context.Context, *frame.QueryStreamHandle) (*frame.QueryBatch, error)) (*frame.QueryBatch, error) {
 					assert.Same(t, e.Binding, p.Binding)
@@ -160,10 +160,12 @@ func TestLowerDelete(t *testing.T) {
 	s.CompletePurpose = "complex delete"
 	q := b.Add(s)
 	output := b.Add(LogicalProject{Input: q, IsDelete: true})
-	source := &internalpb.RetrieveResults{Ids: ids(1, 3), AllRetrieveCount: 2}
+	source := &internalpb.RetrieveResults{Ids: ids(1, 3), AllRetrieveCount: 2, ScannedRemoteBytes: 5, ScannedTotalBytes: 11}
 	defer mockey.Mock((*scanRuntime).QueryBatch).Return([]*internalpb.RetrieveResults{source}, nil, nil).Build().UnPatch()
-	var notified int64
-	e.OnCompleteShard = func(n int64) { notified += n }
+	var notified [][3]int64
+	e.OnCompleteShard = func(count, remote, total int64) {
+		notified = append(notified, [3]int64{count, remote, total})
+	}
 	lowered := lower(t, build(t, &b, output), e)
 	run, err := e.Executor.Run(t.Context(), lowered.Graph)
 	require.NoError(t, err)
@@ -171,13 +173,13 @@ func TestLowerDelete(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, frame.QueryDML, result.Purpose)
 	require.Same(t, source, result.Results[0])
-	require.EqualValues(t, 2, notified)
+	require.Equal(t, [][3]int64{{2, 5, 11}}, notified)
 	require.Len(t, run.Trace.Events, 2)
 	source.HasMoreResult = true
 	_, err = e.Executor.Run(t.Context(), lowered.Graph)
 	require.ErrorIs(t, err, merr.ErrServiceInternal)
 	require.ErrorContains(t, err, "complex delete")
-	require.EqualValues(t, 2, notified)
+	require.Equal(t, [][3]int64{{2, 5, 11}}, notified)
 }
 
 func queryGroup(t *testing.T, percentile bool) nodes.GroupSpec {

@@ -30,7 +30,6 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/chain/types"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
-	"github.com/milvus-io/milvus/internal/views/queryclient/nodes"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -183,23 +182,13 @@ func TestPostProcessFinalSize(t *testing.T) {
 	sortOnlyPlan, err := chain.PrepareQueryPostProcessChain(sortOnlyPB, schema, chain.RetrieveProjection{})
 	require.NoError(t, err)
 	finish := func(plan *chain.QueryPostProcessPlan, raw bool) (*milvuspb.QueryResults, error) {
-		pipeline, err := NewQueryPipeline(schema, 1, 0, reduce.IReduceNoOrder, nil, nil, nil, nil, []int64{100}, nil, plan)
-		require.NoError(t, err)
-		batch := frame.NewQueryBatch([]*internalpb.RetrieveResults{computedQueryInput([]int64{1})}, &frame.ReadBinding{ReadSchema: schema}, nil, 0)
-		output, err := pipeline.reduce(t.Context(), batch)
-		if err != nil {
-			return nil, err
-		}
 		spec := frame.QueryWireSpec{OutputFieldIDs: []int64{100}, OutputFields: []string{"pk"}, CollectionName: "test", Requery: raw}
 		if plan != nil {
 			spec.MaxOutputSize = item.GetAsInt64()
 		}
-		wire := nodes.QueryWireFinalizeNode{Wire: spec}
-		res, err := wire.Finalize(t.Context(), output)
-		if err != nil {
-			return nil, err
-		}
-		return res.Result, nil
+		pipeline, err := NewQueryPipeline(schema, 1, 0, reduce.IReduceNoOrder, nil, nil, nil, nil, []int64{100}, &spec, plan)
+		require.NoError(t, err)
+		return pipeline.Execute(t.Context(), []*internalpb.RetrieveResults{computedQueryInput([]int64{1})})
 	}
 	require.NoError(t, paramtable.Get().Save(item.Key, "0"))
 	baseline, err := finish(nil, false)

@@ -27,6 +27,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/exprutil"
 	routing "github.com/milvus-io/milvus/internal/util/typeutil"
 	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
+	"github.com/milvus-io/milvus/internal/views/queryclient/plan"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -40,19 +41,27 @@ func (p ReadPurpose) isDML() bool {
 	return p == DeleteRead || p == UpsertRead
 }
 
-// readSpec is private to the compiler. Partition routing uses predicates
-// compiled against this exact metadata generation, one per ANN path for
-// hybrid search. Hosts never supply a schema-bound expression.
 type readSpec struct {
 	*ReadRequest
-	kind       ReadPurpose
-	predicates func(context.Context, *CollectionMetadata) ([]*planpb.Expr, error)
+	kind ReadPurpose
 }
 
 type boundRead struct {
 	*frame.ReadBinding
-	collection    *CollectionMetadata
-	subPartitions [][]int64
+	collection *CollectionMetadata
+}
+
+// Each client plan has one main scan. Pass 2 fills the partition-key
+// selection on a private binding before publishing it to any physical node.
+// The PK lookup and an iterator's pinned snapshot keep their original scope.
+func (b *boundRead) forPlan(ctx context.Context) (*boundRead, plan.OptimizeContext) {
+	opt := plan.OptimizeContext{Context: ctx}
+	if b.collection != nil && b.collection.Schema.IsPartitionKeyCollection() {
+		binding := *b.ReadBinding
+		b = &boundRead{ReadBinding: &binding, collection: b.collection}
+		opt.PartitionRouter = b
+	}
+	return b, opt
 }
 
 func (c *viewQueryClient) lookupCollection(ctx context.Context, req *ReadRequest) (*CollectionMetadata, error) {
@@ -120,7 +129,7 @@ func (c *viewQueryClient) resolveReadBinding(ctx context.Context, req readSpec, 
 		b.ConsistencyLevel = meta.ConsistencyLevel
 	}
 	read := &boundRead{ReadBinding: b, collection: meta}
-	if err := read.resolvePartitions(ctx, req); err != nil {
+	if err := read.resolvePartitionNames(req); err != nil {
 		return nil, err
 	}
 	if err := c.bindTime(ctx, read, req.kind, t); err != nil {
@@ -139,7 +148,7 @@ func (r readSpec) needsTTLProbe() bool {
 		(t.UseDefaultConsistency || (t.Level == commonpb.ConsistencyLevel_Strong && t.GuaranteeTimestamp == 0))
 }
 
-func (b *boundRead) resolvePartitions(ctx context.Context, req readSpec) error {
+func (b *boundRead) resolvePartitionNames(req readSpec) error {
 	meta := b.collection
 	if !meta.Schema.IsPartitionKeyCollection() {
 		if req.kind.isDML() {
@@ -169,44 +178,51 @@ func (b *boundRead) resolvePartitions(ctx context.Context, req readSpec) error {
 	if len(req.PartitionNames) != 0 {
 		return merr.WrapErrParameterInvalidMsg("not support manually specifying the partition names if partition key mode is used")
 	}
+	return nil
+}
+
+// Route consumes the predicates already parsed against this schema. Hybrid
+// sub-requests retain their individual routes alongside the union.
+func (b *boundRead) Route(_ context.Context, node plan.LogicalNode) ([]int64, [][]int64, error) {
+	meta := b.collection
 	var predicates []*planpb.Expr
-	if req.predicates != nil {
-		var err error
-		if predicates, err = req.predicates(ctx, meta); err != nil {
-			return err
-		}
+	var isolated, hybrid bool
+	switch scan := node.(type) {
+	case *plan.LogicalVectorScan:
+		predicates, isolated, hybrid = scan.Predicates, meta.PartitionKeyIsolation, scan.IsAdvanced
+	case *plan.LogicalScalarScan:
+		predicates = scan.Predicates
 	}
-	isolated := req.kind == searchRead && meta.PartitionKeyIsolation
-	if len(predicates) == 0 {
-		if isolated {
-			return exprutil.ValidatePartitionKeyIsolation(nil)
-		}
-		return nil
+	if isolated && len(predicates) == 0 {
+		return nil, nil, exprutil.ValidatePartitionKeyIsolation(nil)
 	}
 	field, err := meta.Schema.SchemaHelper.GetPartitionKeyField()
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	all := typeutil.NewUniqueSet()
+	var paths [][]int64
 	for _, predicate := range predicates {
 		if isolated {
 			if err := exprutil.ValidatePartitionKeyIsolation(predicate); err != nil {
-				return err
+				return nil, nil, err
 			}
 		}
 		names, err := routing.HashKey2Partitions(field, exprutil.ParseKeys(predicate, exprutil.PartitionKey), meta.IndexedPartitionNames)
 		if err != nil {
-			return ToMilvusError(err)
+			return nil, nil, ToMilvusError(err)
 		}
 		ids, err := meta.partitionIDs(names, false)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
-		b.subPartitions = append(b.subPartitions, ids)
+		if hybrid {
+			paths = append(paths, ids)
+		}
 		all.Insert(ids...)
 	}
 	b.PartitionIDs = all.Collect()
-	return nil
+	return b.PartitionIDs, paths, nil
 }
 
 func (m *CollectionMetadata) partitionIDs(names []string, useRegexp bool) ([]int64, error) {

@@ -391,6 +391,9 @@ type Attempt struct {
 	Graph  *Graph
 	Inputs []InputValue
 	Decode func(*RunResult) error
+	// OnFinish observes completion after workers drain and successful outputs
+	// are decoded, including on failure, before the admission is released.
+	OnFinish func()
 }
 
 type RetryConfig struct {
@@ -399,7 +402,6 @@ type RetryConfig struct {
 	WrapRetryLoop RetryWrapper
 	WrapAttempt   RetryWrapper
 	OnError       func(context.Context, error) (retry bool, err error)
-	OnSuccess     func(context.Context, *RunResult) (retry bool, err error)
 }
 
 type budgetKey struct{}
@@ -437,6 +439,9 @@ func (e *Executor) RunWithRetry(ctx context.Context, cfg RetryConfig) (*RunResul
 				if err != nil {
 					return err
 				}
+				if a.OnFinish != nil {
+					defer a.OnFinish()
+				}
 				result, err = e.Run(readCtx, a.Graph, a.Inputs...)
 				if err == nil && a.Decode != nil {
 					return a.Decode(result)
@@ -454,19 +459,12 @@ func (e *Executor) RunWithRetry(ctx context.Context, cfg RetryConfig) (*RunResul
 			}
 			if failure == nil {
 				selected = result
-			} else {
-				selected = nil
+				return nil
 			}
-			if attempt >= limit || budget.Load() <= 0 {
+			if attempt >= limit || budget.Load() <= 0 || cfg.OnError == nil {
 				return failure
 			}
-			var retry bool
-			var err error
-			if failure != nil && cfg.OnError != nil {
-				retry, err = cfg.OnError(loopCtx, failure)
-			} else if failure == nil && cfg.OnSuccess != nil {
-				retry, err = cfg.OnSuccess(loopCtx, result)
-			}
+			retry, err := cfg.OnError(loopCtx, failure)
 			if err != nil {
 				return err
 			}

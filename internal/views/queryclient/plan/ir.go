@@ -258,6 +258,8 @@ type LogicalVectorScan struct {
 	SubPartitionIDs            [][]int64
 	ScanOutputCols             []ColRef
 	AllowScanOutputFields      bool
+	RequireRetainedRead        bool // An explicit requery policy also applies to ID-only pages.
+	AllowOptimizedSearch       bool // Top-k reduction may be allowed independently of fallback.
 	IsAggregation              bool
 	CollectReadUsage           bool
 	SingleShardComplete        bool

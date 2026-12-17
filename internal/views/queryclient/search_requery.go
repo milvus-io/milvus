@@ -30,47 +30,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-// FieldFetchPlan lists all columns needed after ANN reduction. The selected
-// shards and schema belong to the winning scan, not the compiler.
-type FieldFetchPlan struct {
-	OutputFields []string
-	read         frame.RequeryFunc
-}
-
-func (t *searchCompiler) requeryOutputFields() ([]string, error) {
-	outputFieldNames := typeutil.NewSet(t.translatedOutputFields...)
-	if len(t.GetSubReqs()) > 0 && t.rerankMeta != nil {
-		outputFieldNames.Insert(t.rerankMeta.GetInputFieldNames()...)
-	}
-	// Union order_by field names with output fields for requery
-	// Use OutputFieldName which is the proper name for requery:
-	// - For dynamic fields: the original key (e.g., "age") so QueryNode extracts only that subfield
-	// - For regular fields: the field name
-	// - For regular JSON fields: the base field name (whole JSON, extracted during sorting)
-	for _, orderByField := range t.orderByFields {
-		outputFieldNames.Insert(orderByField.OutputFieldName)
-	}
-	if t.highlighter != nil {
-		for _, id := range t.highlighter.FieldIDs() {
-			field, err := t.schema.SchemaHelper.GetFieldFromID(id)
-			if err != nil {
-				return nil, merr.Wrapf(err, "cannot resolve planned highlight field %d", id)
-			}
-			outputFieldNames.Insert(field.GetName())
-		}
-		outputFieldNames.Insert(t.highlighter.DynamicFieldNames()...)
-	}
-	return outputFieldNames.Collect(), nil
-}
-
-func (t *searchCompiler) fieldFetchPlan() (*FieldFetchPlan, error) {
-	fields, err := t.requeryOutputFields()
-	if err != nil {
-		return nil, err
-	}
-	return &FieldFetchPlan{OutputFields: fields, read: t.fetchFields}, nil
-}
-
 // fetchFields issues a raw read directly against the selected view, never
 // resolving the collection again. Its delta is merged once by the search DAG.
 func (t *searchCompiler) fetchFields(ctx context.Context, meta frame.ExecutionMeta, ids *schemapb.IDs, fields []string) (*frame.FieldBatch, segcore.StorageCost, error) {

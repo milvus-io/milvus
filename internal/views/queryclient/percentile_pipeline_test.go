@@ -31,8 +31,10 @@ func TestPercentilePreExecute(t *testing.T) {
 		req.OrderBy = []OrderByField{{Name: "name", Descending: true}}
 		req.Limit, req.Offset = 3, 2
 		c := &queryCompiler{req: req}
-		require.NoError(t, c.prepare(t.Context(), meta))
-		r, err := c.compile(t.Context(), &boundRead{ReadBinding: &frame.ReadBinding{ReadSchema: meta.Schema.CollectionSchema}, collection: meta})
+		if err := c.prepare(t.Context(), meta); err != nil {
+			return nil, err
+		}
+		r, err := c.compile(t.Context(), &boundRead{ReadBinding: &frame.ReadBinding{ReadSchema: meta.Schema.CollectionSchema}, collection: meta}, nil)
 		if err != nil {
 			return nil, err
 		}

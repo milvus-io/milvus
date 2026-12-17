@@ -33,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/queryclient/dag"
 	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
 	"github.com/milvus-io/milvus/internal/views/queryclient/nodes"
+	"github.com/milvus-io/milvus/internal/views/queryclient/plan"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
@@ -171,7 +172,7 @@ func TestSearchDAGRetainedReadAndHighlight(t *testing.T) {
 	}
 	p, err := fixtureSearchPipeline(task)
 	require.NoError(t, err)
-	require.Equal(t, searchWithRequeryPipe, p.name)
+	require.Equal(t, plan.FetchRetainedAfterRerank, p.fetch.Mode)
 	cost := segcore.StorageCost{ScannedRemoteBytes: 10, ScannedTotalBytes: 80}
 	delta := segcore.StorageCost{ScannedRemoteBytes: 3, ScannedTotalBytes: 9}
 	var (
@@ -225,8 +226,8 @@ func TestSearchDAGRetainedReadAndHighlight(t *testing.T) {
 		require.Equal(t, []string{"abc", "abcd"}, texts)
 		require.Equal(t, []string{"abc"}, template.Texts)
 		require.Empty(t, result.Results.FieldsData)
-		require.Empty(t, result.Results.PrimaryFieldName)
-		require.Empty(t, result.CollectionName)
+		require.Equal(t, "id", result.Results.PrimaryFieldName)
+		require.Equal(t, "test", result.CollectionName)
 		require.Equal(t, []string{"<b>abc</b>d"}, result.Results.HighlightResults[0].Datas[0].Fragments)
 		require.Equal(t, []float32{.9}, result.Results.Scores)
 		require.EqualValues(t, 91, result.Results.AllSearchCount)

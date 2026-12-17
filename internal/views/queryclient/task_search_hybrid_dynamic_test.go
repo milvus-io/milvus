@@ -180,12 +180,13 @@ func TestHybridDynamicPipeline(t *testing.T) {
 						assert.True(t, proto.Equal(want[field.FieldId-101], field))
 					}
 				} else {
-					assert.Empty(t, result.Results.FieldsData)
+					require.Len(t, result.Results.FieldsData, 1)
+					assert.Equal(t, "pk", result.Results.FieldsData[0].FieldName)
+					assert.Equal(t, result.Results.Ids.GetIntId().Data, result.Results.FieldsData[0].GetScalars().GetLongData().GetData())
 				}
 				assert.Equal(t, 1, queryMock.Times())
 
-				// PostExecute requests a logical projection in addition to the
-				// physical fields exposed by the standalone pipeline above.
+				// PostExecute must expose the same logical projection.
 				task.reducedSubResults, task.reducedSubScoreInfos = reduced, infos
 				require.NoError(t, task.PostExecute(t.Context()))
 				assert.Equal(t, 2, queryMock.Times())

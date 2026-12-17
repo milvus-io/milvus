@@ -143,6 +143,86 @@ func TestReadPolicyIteratorReload(t *testing.T) {
 	})
 }
 
+type testAdmission struct {
+	AdmissionFunc
+	loop AdmissionFunc
+}
+
+func (a testAdmission) AcquireLoop(ctx context.Context, loop func(context.Context) error) error {
+	return a.loop(ctx, loop)
+}
+
+func TestReadRunnerAdmission(t *testing.T) {
+	paramtable.Init()
+	synctest.Test(t, func(t *testing.T) {
+		host := &testReadHost{}
+		defer mockey.Mock((*testReadHost).ResolveCollection).Return(testCollection(t, 1), nil).Build().UnPatch()
+		invalidate := mockey.Mock((*testReadHost).InvalidateCollection).Return().Build()
+		defer invalidate.UnPatch()
+		var events []string
+		record := func(event string) { events = append(events, event) }
+		admission := testAdmission{
+			loop: func(ctx context.Context, loop func(context.Context) error) error {
+				record("begin")
+				defer record("end")
+				return loop(ctx)
+			},
+			AdmissionFunc: func(ctx context.Context, attempt func(context.Context) error) error {
+				record("enter")
+				defer record("leave")
+				return attempt(ctx)
+			},
+		}
+		c := testViewClient(t, ViewQueryClientConfig{
+			MetadataProvider: host, Admission: admission,
+			Observer: ObservabilityHooks{
+				OnReadiness: func(context.Context) { record("ready") },
+				OnRetry:     func(context.Context, error) { record("backoff") },
+			},
+		})
+		failures := []error{merr.ErrQueryViewNotReady, merr.ErrInconsistentRequery, nil}
+		var bindings []*frame.ReadBinding
+		policy := readPolicy{
+			readSpec: readSpec{ReadRequest: &ReadRequest{}, kind: searchRead},
+			build: func(_ context.Context, n int, b *boundRead) (dag.Attempt, error) {
+				bindings = append(bindings, b.ReadBinding)
+				a, err := readAttempt(t, n, failures[n-1])
+				a.Decode = func(*dag.RunResult) error { record("decode"); return nil }
+				a.OnFinish = func() { record("finish") }
+				return a, err
+			},
+		}
+		start := time.Now()
+		result, err := c.runWithPolicy(t.Context(), policy)
+		require.NoError(t, err)
+		require.Equal(t, []any{3}, result.Outputs)
+		require.Equal(t, 600*time.Millisecond, time.Since(start))
+		require.Equal(t, 1, invalidate.Times())
+		require.Len(t, bindings, 3)
+		require.NotSame(t, bindings[0], bindings[1])
+		require.NotSame(t, bindings[1], bindings[2])
+		require.Equal(t, []string{
+			"begin", "ready", "enter", "finish", "leave", "backoff",
+			"ready", "enter", "finish", "leave", "backoff",
+			"ready", "enter", "decode", "finish", "leave", "end",
+		}, events)
+
+		// A request overrides the client default. A typed nil AdmissionFunc
+		// explicitly chooses direct execution, as does an empty client config.
+		failures = []error{nil}
+		for _, override := range []Admission{AdmissionFunc(nil), nil} {
+			if override == nil {
+				c.cfg.Admission = nil
+			}
+			policy.Admission = override
+			events = nil
+			_, err := c.runWithPolicy(t.Context(), policy)
+			require.NoError(t, err)
+			require.Equal(t, []string{"ready", "decode", "finish"}, events)
+		}
+	})
+}
+
 func TestReadPolicyDMLSlot(t *testing.T) {
 	paramtable.Init()
 	synctest.Test(t, func(t *testing.T) {
@@ -184,22 +264,24 @@ func TestReadPolicyDMLSlot(t *testing.T) {
 			},
 		}})
 		result, err := c.runWithPolicy(t.Context(), readPolicy{
-			readSpec: readSpec{ReadRequest: &ReadRequest{DBName: "db", CollectionName: "alias", CollectionID: 55}, kind: UpsertRead},
-			RetryHooks: RetryHooks{
-				WrapRetryLoop: func(ctx context.Context, run func(context.Context) error) error {
-					require.True(t, held)
-					held = false
-					outside("suspend")
-					defer func() { outside("resume"); held = true }()
-					return run(ctx)
+			readSpec: readSpec{ReadRequest: &ReadRequest{
+				DBName: "db", CollectionName: "alias", CollectionID: 55,
+				Admission: testAdmission{
+					loop: func(ctx context.Context, run func(context.Context) error) error {
+						require.True(t, held)
+						held = false
+						outside("suspend")
+						defer func() { outside("resume"); held = true }()
+						return run(ctx)
+					},
+					AdmissionFunc: func(ctx context.Context, run func(context.Context) error) error {
+						outside("acquire")
+						held = true
+						defer func() { held = false; outside("release") }()
+						return run(ctx)
+					},
 				},
-				WrapAttempt: func(ctx context.Context, run func(context.Context) error) error {
-					outside("acquire")
-					held = true
-					defer func() { held = false; outside("release") }()
-					return run(ctx)
-				},
-			},
+			}, kind: UpsertRead},
 			build: func(_ context.Context, n int, read *boundRead) (dag.Attempt, error) {
 				require.True(t, held)
 				require.Same(t, afterLoad.Schema.CollectionSchema, read.ReadSchema)
@@ -227,7 +309,7 @@ func TestReadPolicyDMLSlot(t *testing.T) {
 	})
 }
 
-func TestReadPolicyRequeryAndFallback(t *testing.T) {
+func TestReadPolicyRequery(t *testing.T) {
 	paramtable.Init()
 	synctest.Test(t, func(t *testing.T) {
 		host := &testReadHost{}
@@ -244,15 +326,12 @@ func TestReadPolicyRequeryAndFallback(t *testing.T) {
 				}
 				return readAttempt(t, n, nil)
 			},
-			onSuccess: func(_ context.Context, result *dag.RunResult) (bool, error) {
-				return result.Outputs[0] == 2, nil
-			},
 		}
 		result, err := c.runWithPolicy(t.Context(), policy)
 		require.NoError(t, err)
-		require.Equal(t, []any{3}, result.Outputs)
+		require.Equal(t, []any{2}, result.Outputs)
 		require.NotSame(t, bindings[0], bindings[1])
-		require.Same(t, bindings[1], bindings[2], "successful fallback must reuse its binding")
+		require.Len(t, bindings, 2)
 		require.Equal(t, 2, lookup.Times())
 
 		var last error
@@ -311,12 +390,11 @@ func TestReadPolicyCancellation(t *testing.T) {
 				c := testViewClient(t, ViewQueryClientConfig{MetadataProvider: host})
 				calls := 0
 				_, err := c.runWithPolicy(ctx, readPolicy{
-					readSpec: readSpec{ReadRequest: &ReadRequest{}},
-					RetryHooks: RetryHooks{WrapAttempt: func(ctx context.Context, run func(context.Context) error) error {
+					readSpec: readSpec{ReadRequest: &ReadRequest{Admission: AdmissionFunc(func(ctx context.Context, run func(context.Context) error) error {
 						child, stop := context.WithTimeout(ctx, 10*time.Millisecond)
 						defer stop()
 						return run(child)
-					}},
+					})}},
 					build: func(ctx context.Context, n int, _ *boundRead) (dag.Attempt, error) {
 						calls++
 						if n == 1 {

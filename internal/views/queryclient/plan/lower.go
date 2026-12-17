@@ -46,6 +46,8 @@ type LowerEnv struct {
 	Analyzer        frame.AnalyzerRunner
 	Semantic        *highlight.SemanticHighlight
 	OnCompiled      func(*frame.ReadBinding, *internalpb.SearchRequest, []*planpb.QueryInfo)
+	Recovery        *SearchRecovery
+	OnPackedSearch  func(*frame.SearchResponse)
 	OnFallback      func(insufficient bool)
 	OnRecall        func()
 	OnReduced       func()
@@ -55,11 +57,12 @@ type LowerEnv struct {
 	LookupQuery       func(context.Context, *LogicalLookup) (*frame.QueryResponse, error)
 	BuildPackedSearch func(context.Context, *frame.PackedPlaceholder) (*LogicalGraph, LowerEnv, error)
 	OptimizeContext   OptimizeContext
+	pkValid           []bool // Original input positions for a compact search.
 
 	BuildQueryPlan         func(scan *LogicalScalarScan, refVector []byte) (frame.CompiledQueryPlan, error)
 	BuildLookupQueryPlan   func(*LogicalLookup) (frame.CompiledQueryPlan, error)
 	ExtractCalcDistanceRef func(context.Context, *LogicalLookup, *frame.QueryBatch) ([]byte, error)
-	OnCompleteShard        func(int64)
+	OnCompleteShard        func(count, remote, total int64)
 }
 
 // LoweredGraph has no unbound inputs. Outputs follow LogicalGraph.Outputs in

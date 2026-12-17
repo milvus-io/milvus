@@ -186,6 +186,7 @@ type QueryFrame struct {
 }
 
 type QueryResponse struct {
+	Report ExecutionReport
 	QueryMeta
 	ShardIDs      []*schemapb.IDs // Original primary keys of a complete Delete read.
 	Result        *milvuspb.QueryResults

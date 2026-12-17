@@ -20,6 +20,7 @@ import (
 	"context"
 	"strings"
 
+	"github.com/bytedance/mockey"
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -30,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/queryclient/dag"
 	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
 	"github.com/milvus-io/milvus/internal/views/queryclient/nodes"
+	"github.com/milvus-io/milvus/internal/views/queryclient/plan"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -207,7 +209,10 @@ func (t *searchFixture) initSearchRequest(ctx context.Context) error {
 	if err := UnpackSearchOptions(c.request, t.request.GetSearchParams(), false); err != nil {
 		return err
 	}
-	return c.initSearchRequest(ctx)
+	if err := c.initSearchRequest(ctx); err != nil {
+		return err
+	}
+	return t.encodeFixturePlans()
 }
 
 func (t *searchFixture) initAdvancedSearchRequest(ctx context.Context) error {
@@ -225,7 +230,19 @@ func (t *searchFixture) initAdvancedSearchRequest(ctx context.Context) error {
 			return err
 		}
 	}
-	return c.initAdvancedSearchRequest(ctx)
+	if err := c.initAdvancedSearchRequest(ctx); err != nil {
+		return err
+	}
+	return t.encodeFixturePlans()
+}
+
+// Parser tests stop before optimization and supply the desired output IDs.
+func (t *searchFixture) encodeFixturePlans() error {
+	cols := make([]plan.ColRef, len(t.OutputFieldsId))
+	for i, id := range t.OutputFieldsId {
+		cols[i].FieldID = id
+	}
+	return t.encodePlans(cols)
 }
 
 func (t *searchFixture) initSearchAggregation() error {
@@ -251,97 +268,102 @@ func (t *searchFixture) subSearchScoresRewritten() []bool {
 }
 func (t *searchFixture) TraceCtx() context.Context { return t.ctx }
 
-// The fixtures supply raw shard and already-reduced pages to the same DAG
-// suffix. The client entry point tests additionally run scan and wire nodes.
+// Substitute only the scan's output. Both batch shards and pre-reduced
+// streams use the client's optimizer and lowerer through wire finalization.
 type pipelineFixture struct {
-	*pipeline
-	meta frame.ExecutionMeta
-}
-
-func pipelineFor(t *searchFixture, p *pipeline, err error) (*pipelineFixture, error) {
-	if err != nil {
-		return nil, err
-	}
-	return &pipelineFixture{pipeline: p, meta: frame.ExecutionMeta{Binding: t.binding, Plans: t.queryViewPlans}}, nil
-}
-
-func fixturePipeline(name string, t *searchFixture) (*pipelineFixture, error) {
-	p, err := newPipeline(name, t.compile())
-	return pipelineFor(t, p, err)
+	logical   *plan.LogicalGraph
+	env       plan.LowerEnv
+	meta      frame.ExecutionMeta
+	layout    frame.SearchLayout
+	scan      *plan.LogicalVectorScan
+	fetch     *plan.LogicalFetchFields
+	order     *frame.OrderBySpec
+	project   *plan.LogicalProject
+	highlight *plan.LogicalHighlight
 }
 
 func fixtureSearchPipeline(t *searchFixture) (*pipelineFixture, error) {
-	p, err := newSearchPipeline(t.compile())
-	return pipelineFor(t, p, err)
+	c := t.compile()
+	b := &boundRead{ReadBinding: c.binding}
+	b.IsIterator, b.SessionTs = c.isIterator, c.MvccTimestamp
+	base := c.client.lowerEnv(b, c.request.Wire)
+	base.Scanner = &shardScanner{}
+	base.Executor = dag.NewExecutor(dag.ExecConfig{CostMerger: frame.StorageCostMerger})
+	base.BuildSearchPlan, base.RequeryFunc = c.compileSearch, c.fetchFields
+	base.CachedEmbedding = &frame.PackedPlaceholder{}
+	logical, err := c.logicalSearch(b, &base)
+	if err != nil {
+		return nil, err
+	}
+	optimized, err := plan.Optimize(logical, plan.OptimizeContext{})
+	if err != nil {
+		return nil, err
+	}
+	p := &pipelineFixture{
+		logical: optimized, env: base, layout: searchLayout(c),
+		meta: frame.ExecutionMeta{Binding: c.binding, Plans: t.queryViewPlans},
+	}
+	for _, node := range optimized.Nodes {
+		switch n := node.(type) {
+		case *plan.LogicalVectorScan:
+			p.scan = n
+		case *plan.LogicalFetchFields:
+			p.fetch = n
+		case *plan.LogicalSort:
+			p.order = &n.SearchOrder
+		case *plan.LogicalProject:
+			p.project = n
+		case *plan.LogicalHighlight:
+			p.highlight = n
+		}
+	}
+	return p, nil
 }
 
-func fixtureBuiltInPipeline(t *searchFixture) (*pipelineFixture, error) {
-	p, err := newBuiltInPipeline(t.compile())
-	return pipelineFor(t, p, err)
-}
-
-func (p *pipelineFixture) runBatch(ctx context.Context, span trace.Span, parts []*internalpb.SearchResults, cost segcore.StorageCost) (*frame.SearchFrame, segcore.StorageCost, error) {
+func (p *pipelineFixture) Run(ctx context.Context, span trace.Span, parts []*internalpb.SearchResults, cost segcore.StorageCost) (*milvuspb.SearchResults, segcore.StorageCost, error) {
 	batch := &frame.SearchBatch{ExecutionMeta: p.meta, SearchLayout: p.layout, Results: parts}
+	batch.ScanCost = cost
 	for _, part := range parts {
 		batch.FeatureBits |= part.GetFeatureBits()
 	}
-	graph, input := fixtureInput(batch, cost)
-	id := dag.NodeID(searchReduceOp)
-	if p.layout.IsAdvanced {
-		id = hybridSearchReduceOp
-	}
-	reduced := addSearchNode(graph, nodes.SearchReduceNode(id, input, p.reduce))
-	return p.run(ctx, span, graph, reduced, cost)
+	defer mockey.Mock(nodes.BatchSearchScanNode.Run).Return(dag.Continue(batch, cost), nil).Build().UnPatch()
+	return p.run(ctx, span, false, cost)
 }
 
-// runFromReduced continues a streaming reduction without decoding shards,
-// restoring distances, or applying the reduction window a second time.
-func (p *pipelineFixture) runFromReduced(ctx context.Context, span trace.Span, reduced []*milvuspb.SearchResults, infos []searchScoreInfo, cost segcore.StorageCost) (*frame.SearchFrame, segcore.StorageCost, error) {
+func (p *pipelineFixture) RunFromReduced(ctx context.Context, span trace.Span, reduced []*milvuspb.SearchResults, infos []searchScoreInfo, cost segcore.StorageCost) (*milvuspb.SearchResults, segcore.StorageCost, error) {
 	if len(reduced) != len(infos) || len(reduced) != max(1, len(p.layout.SubReqs)) {
 		return nil, cost, merr.WrapErrServiceInternal("reduced Search results do not match pipeline inputs")
 	}
 	f := &frame.SearchFrame{ExecutionMeta: p.meta, SearchLayout: p.layout, Results: make([]*schemapb.SearchResultData, len(reduced))}
-	f.Scores = infos
+	f.Scores, f.ScanCost = infos, cost
 	for i, r := range reduced {
 		if r.GetResults() == nil {
 			return nil, cost, merr.WrapErrServiceInternalMsg("missing reduced Search result %d", i)
 		}
-		f.Results[i] = nodes.WithFieldNames(p.reduce.Schema, r.GetResults())
+		f.Results[i] = nodes.WithFieldNames(p.scan.Schema, r.GetResults())
 		f.AllSearchCount += r.GetResults().GetAllSearchCount()
 	}
-	graph, input := fixtureInput(f, cost)
-	return p.run(ctx, span, graph, input, cost)
+	defer mockey.Mock(nodes.StreamSearchNode.Run).Return(dag.Continue(f, cost), nil).Build().UnPatch()
+	return p.run(ctx, span, true, cost)
 }
 
-func fixtureInput[T *frame.SearchBatch | *frame.SearchFrame](v T, cost segcore.StorageCost) (*searchGraph, dag.Ref[T]) {
-	g := &searchGraph{}
-	ref := dag.Add(&g.Builder, dag.NewFuncNode(dag.NodeSpec{ID: "scan", Kind: frame.KindScan}, func(context.Context, *dag.ExecContext, dag.Inputs) (dag.Result[T], error) {
-		return dag.Continue(v, cost), nil
-	}))
-	return g, ref
-}
-
-func (p *pipelineFixture) run(ctx context.Context, span trace.Span, g *searchGraph, reduced dag.Ref[*frame.SearchFrame], cost segcore.StorageCost) (*frame.SearchFrame, segcore.StorageCost, error) {
+func (p *pipelineFixture) run(ctx context.Context, span trace.Span, stream bool, cost segcore.StorageCost) (*milvuspb.SearchResults, segcore.StorageCost, error) {
 	if span != nil {
 		ctx = trace.ContextWithSpan(ctx, span)
 	}
-	out := p.suffix(g, reduced)
-	graph, err := g.Build(out.NodeID())
+	env := p.env
+	env.EnableReduceStream = stream
+	physical, err := plan.Lower(p.logical, env)
 	if err != nil {
 		return nil, cost, err
 	}
-	run, err := dag.NewExecutor(dag.ExecConfig{CostMerger: frame.StorageCostMerger}).Run(ctx, graph)
+	run, err := env.Executor.Run(ctx, physical.Graph)
 	if err != nil {
 		return nil, cost, err
 	}
-	result, err := dag.MustRead(run, out)
+	result, err := dag.MustRead(run, physical.Outputs[0].Search)
 	if err != nil {
 		return nil, cost, err
 	}
-	if p.project && p.roundDecimal >= 0 {
-		data := frame.CopySearchData(result.Results[0])
-		nodes.RoundSearchScores(data, p.roundDecimal)
-		result.Results = []*schemapb.SearchResultData{data}
-	}
-	return result, run.Cost.(segcore.StorageCost), nil
+	return result.Result, run.Cost.(segcore.StorageCost), nil
 }

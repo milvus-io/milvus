@@ -3432,9 +3432,11 @@ func TestSearch_AddHighlightTask(t *testing.T) {
 		assert.Equal(t, []string{"extra query"}, h.tasks[100].Texts)
 		assert.Equal(t, []string{"default"}, h.tasks[100].AnalyzerNames)
 		assert.ElementsMatch(t, []int64{100, 102}, h.RequiredFieldIDs())
-		op, err := task.compile().fieldFetchPlan()
+		task.needRequery = true
+		op, err := fixtureSearchPipeline(task)
 		require.NoError(t, err)
-		assert.ElementsMatch(t, []string{"id", "text_field", "analyzer"}, op.OutputFields)
+		assert.Equal(t, "id", op.fetch.Organize.PrimaryField.GetName())
+		assert.ElementsMatch(t, []string{"text_field", "analyzer"}, op.fetch.Fields)
 		assert.Equal(t, []string{"id"}, task.translatedOutputFields)
 	})
 

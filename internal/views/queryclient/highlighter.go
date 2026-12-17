@@ -349,7 +349,7 @@ func newLexicalHighlightSpec(t *searchCompiler, tasks []*highlightTask) (frame.H
 	for _, task := range tasks {
 		nameID, err := t.schema.GetMultiAnalyzerNameFieldID(task.GetFieldId())
 		if err != nil {
-			return frame.HighlightSpec{}, err
+			return frame.HighlightSpec{}, merr.Wrapf(err, "cannot resolve planned highlight field %d", task.GetFieldId())
 		}
 		spec.Tasks = append(spec.Tasks, frame.HighlightTaskSpec{HighlightTask: task.HighlightTask, PreTags: task.preTags, PostTags: task.postTags, AnalyzerNameFieldID: nameID})
 	}

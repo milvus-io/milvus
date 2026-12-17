@@ -107,7 +107,7 @@ func TestStandaloneSearchOnView(t *testing.T) {
 	req.MessageID = func() int64 { return 42 }
 	var traced []dag.NodeID
 	req.Observer.OnTrace = func(_ context.Context, name string, ids []dag.NodeID, values []any) {
-		assert.Equal(t, searchPipe, name)
+		assert.Equal(t, "search", name)
 		assert.Len(t, values, len(ids))
 		traced = ids
 	}
@@ -134,7 +134,7 @@ func TestStandaloneSearchOnView(t *testing.T) {
 	require.Equal(t, []int64{5, 6}, response.Result.Results.Ids.GetIntId().Data)
 	require.Equal(t, []float32{.88, .76}, response.Result.Results.Scores)
 	require.Equal(t, []int64{8, 7}, queryField(response.Result.Results.FieldsData, "tenant").GetScalars().GetLongData().GetData())
-	require.Equal(t, []dag.NodeID{searchReduceOp, endOp}, traced)
+	require.Equal(t, []dag.NodeID{"search_reduce", "end"}, traced)
 	require.EqualValues(t, 0, req.NQ)
 }
 
@@ -303,7 +303,12 @@ func TestStandaloneSearchByPK(t *testing.T) {
 			req.PlaceholderGroup = nil
 			req.AllowOptimizedSearch = true
 			attempts := 0
-			req.Observer.OnAttempt = func(_ context.Context, page *frame.SearchResponse) {
+			req.Observer.OnReport = func(_ context.Context, report frame.ExecutionReport) {
+				page := report.Response
+				if tc.allNull {
+					assert.Nil(t, page)
+					return
+				}
 				attempts++
 				assert.EqualValues(t, 2, page.Result.Results.NumQueries)
 				if tc.agg {
@@ -336,7 +341,9 @@ func TestStandaloneSearchByPK(t *testing.T) {
 			out, err := c.Search(t.Context(), req)
 			require.NoError(t, err)
 			require.Equal(t, 1, lookups)
-			require.Equal(t, scans, attempts)
+			require.Equal(t, min(scans, 1), attempts, "one compact winning ANN page per read")
+			require.Equal(t, "search_by_pk", out.Report.PlanName)
+			require.Equal(t, out.ScanCost, out.Report.ScanCost)
 			require.EqualValues(t, 3, out.Result.Results.NumQueries)
 			if tc.agg {
 				require.Equal(t, 1, scans)
@@ -365,11 +372,16 @@ func TestStandaloneSearchFallbackRecall(t *testing.T) {
 	req := booksSearch(t)
 	req.AllowOptimizedSearch = true
 	req.CollectReadUsage = true
+	req.CollectFeatureBits, req.TraceEnabled = true, true
 	var bindings []*frame.ReadBinding
 	var optimized, ground []bool
-	fallback, recall, embed := 0, 0, 0
-	req.Observer.OnFallback = func(insufficient bool) { fallback++; assert.False(t, insufficient) }
-	req.Observer.OnRecall = func() { recall++ }
+	embed, attempts := 0, 0
+	req.Admission = AdmissionFunc(func(ctx context.Context, run func(context.Context) error) error {
+		attempts++
+		return run(ctx)
+	})
+	var reports []frame.ExecutionReport
+	req.Observer.OnReport = func(_ context.Context, r frame.ExecutionReport) { reports = append(reports, r) }
 	req.Observer.OnCompiled = func(b *frame.ReadBinding, r *internalpb.SearchRequest, _ []*planpb.QueryInfo) {
 		bindings = append(bindings, b)
 		optimized = append(optimized, r.IsTopkReduce)
@@ -382,6 +394,9 @@ func TestStandaloneSearchFallbackRecall(t *testing.T) {
 	defer patch.UnPatch()
 	scanSearch(t, func(r *searchScanRequest) (*searchScanResult, error) {
 		assert.Equal(t, []byte("cached"), r.Req.PlaceholderGroup)
+		var expr planpb.PlanNode
+		assert.NoError(t, proto.Unmarshal(r.Req.SerializedExprPlan, &expr))
+		assert.Equal(t, len(bindings) == 1, expr.GetPlanOptions().GetCollectFeatureBits())
 		row := newTestSearchChunk(2, []int64{3, 4}, []float32{.9, .8})
 		if r.Req.IsTopkReduce {
 			row = newTestSearchChunk(2, []int64{4}, []float32{.9})
@@ -393,6 +408,7 @@ func TestStandaloneSearchFallbackRecall(t *testing.T) {
 		row.IsRecallEvaluation = true
 		row.SearchReadUsage = &internalpb.QueryReadUsage{DataBytes: 11}
 		row.ScannedTotalBytes = int64(len(bindings))
+		row.FeatureBits = 1 << len(bindings)
 		return searchRows(row), nil
 	})
 	ctx, usage := querymeter.WithSearchUsage(t.Context())
@@ -404,8 +420,27 @@ func TestStandaloneSearchFallbackRecall(t *testing.T) {
 	require.Same(t, bindings[0], bindings[2])
 	require.Equal(t, 1, embed)
 	require.Equal(t, 1, watch.Times())
-	require.Equal(t, 1, recall)
-	require.Equal(t, 1, fallback)
+	require.Equal(t, 1, attempts)
+	require.Len(t, reports, 1)
+	require.Same(t, out, reports[0].Response)
+	require.Nil(t, out.Report.Response)
+	require.True(t, out.Report.FallbackTriggered)
+	require.False(t, out.Report.FallbackInsufficient)
+	require.True(t, out.Report.RecallEvaluated)
+	require.Equal(t, out.ScanCost, out.Report.ScanCost)
+	require.EqualValues(t, 4, out.Report.FeatureBits)
+	require.Contains(t, out.Report.LogicalExplain, "VectorScan")
+	require.Contains(t, out.Report.PhysicalExplain, "check_limit")
+	require.NotNil(t, out.Report.Trace)
+	counts := make(map[dag.NodeID]int)
+	for _, event := range out.Report.Trace.Events {
+		if event.Status == dag.Done {
+			counts[event.NodeID]++
+		}
+	}
+	for _, id := range []dag.NodeID{"embedding", "opt_search", "fallback", "recall_gt", "recall_compute", "end", "search_wire"} {
+		require.Equal(t, 1, counts[id], id)
+	}
 	require.Equal(t, []float32{.5}, out.Result.Results.Recalls)
 	require.Equal(t, []int64{3, 4}, out.Result.Results.Ids.GetIntId().Data)
 	require.EqualValues(t, 2, out.ScanCost.ScannedTotalBytes)
@@ -413,6 +448,41 @@ func TestStandaloneSearchFallbackRecall(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 33, bill.Queried)
 	require.Same(t, meta.Schema.CollectionSchema, usage.ResultSchema())
+}
+
+func TestStandaloneSearchFallbackError(t *testing.T) {
+	enableQueryStream(t, false)
+	c := booksClient(t, searchCollection(t, 7), nil)
+	req := booksSearch(t)
+	req.AllowOptimizedSearch, req.RecallEvaluation = true, true
+	var events []string
+	req.Admission = AdmissionFunc(func(ctx context.Context, run func(context.Context) error) error {
+		events = append(events, "enter")
+		err := run(ctx)
+		events = append(events, "leave")
+		return err
+	})
+	req.Observer.OnReport = func(_ context.Context, report frame.ExecutionReport) {
+		events = append(events, "report")
+		assert.True(t, report.FallbackTriggered)
+		assert.False(t, report.FallbackInsufficient)
+		assert.False(t, report.RecallEvaluated)
+		assert.Nil(t, report.Response)
+	}
+	scanSearch(t, func(r *searchScanRequest) (*searchScanResult, error) {
+		if !r.Req.IsTopkReduce {
+			events = append(events, "fallback")
+			return nil, merr.ErrServiceInternal
+		}
+		events = append(events, "opt")
+		row := newTestSearchChunk(2, []int64{5}, []float32{.8})
+		row.IsTopkReduce = true
+		return searchRows(row), nil
+	})
+	out, err := c.Search(t.Context(), req)
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+	require.Nil(t, out)
+	require.Equal(t, []string{"enter", "opt", "fallback", "report", "leave"}, events)
 }
 
 func TestStandaloneSearchRefreshDuringRecall(t *testing.T) {
@@ -458,9 +528,97 @@ func TestStandaloneSearchRefreshDuringRecall(t *testing.T) {
 	require.Same(t, early.Schema.CollectionSchema, usage.ResultSchema())
 	require.Equal(t, []int64{3, 4}, out.Result.Results.Ids.GetIntId().Data)
 	require.Equal(t, []float32{.5}, out.Result.Results.Recalls)
+	require.True(t, out.Report.RecallEvaluated)
 	bill, err := usage.Bytes(0)
 	require.NoError(t, err)
 	require.EqualValues(t, 14, bill.Queried)
+}
+
+func TestStandaloneSearchByPKRecallRefresh(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		valid   []bool
+		recalls []float32
+	}{
+		{"same", []bool{true, false, true}, []float32{1, 0, 1}},
+		{"moved", []bool{false, true, true}, []float32{0, 0, 1}},
+		{"shorter", []bool{false, false, true}, []float32{0, 0, 1}},
+		{"empty", []bool{false, false, false}, []float32{0, 0, 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			enableQueryStream(t, false)
+			early, late := searchCollection(t, 1), searchCollection(t, 2)
+			defer mockey.Mock((*testReadHost).ResolveCollection).Return(mockey.Sequence(early, nil).Then(late, nil)).Build().UnPatch()
+			defer mockey.Mock((*testReadHost).InvalidateCollection).Return().Build().UnPatch()
+			c := testViewClient(t, ViewQueryClientConfig{MetadataProvider: &testReadHost{}})
+			req := booksSearch(t)
+			req.IDs, req.PlaceholderGroup, req.RecallEvaluation = booksRows(1, 2, 3).Ids, nil, true
+			req.CollectReadUsage, req.TraceEnabled = true, true
+			traces := 0
+			req.Observer.OnTrace = func(context.Context, string, []dag.NodeID, []any) { traces++ }
+			var pages []int64
+			req.Observer.OnReport = func(_ context.Context, report frame.ExecutionReport) {
+				if page := report.Response; page != nil {
+					pages = append(pages, page.Result.Results.NumQueries)
+					assert.Equal(t, []float32{tc.recalls[0], tc.recalls[2]}, page.Result.Results.Recalls)
+					assert.EqualValues(t, 25, page.ScanCost.ScannedTotalBytes)
+				}
+			}
+			var truth []int64
+			var vectors []float32
+			for i, valid := range tc.valid {
+				if valid {
+					vectors = append(vectors, float32(i+1), 10)
+					truth = append(truth, 11*int64(i+1))
+				}
+			}
+			first := lookupVectors([]bool{true, false, true}, 1, 10, 3, 10)
+			second := lookupVectors(tc.valid, vectors...)
+			first.CostAggregation = &internalpb.CostAggregation{QueryReadUsage: &internalpb.QueryReadUsage{DataBytes: 5}}
+			second.CostAggregation = &internalpb.CostAggregation{QueryReadUsage: &internalpb.QueryReadUsage{DataBytes: 7}}
+			second.ScannedTotalBytes = 88
+			defer mockey.Mock((*shardScanner).scanQuery).Return(mockey.Sequence(scanResult(first), nil).Then(scanResult(second), nil)).Build().UnPatch()
+			scans := 0
+			scanSearch(t, func(r *searchScanRequest) (*searchScanResult, error) {
+				scans++
+				assert.Equal(t, scans > 1, r.Req.IsRecallEvaluation)
+				if scans == 2 {
+					return nil, merr.ErrQueryViewNotReady
+				}
+				keys := []int64{11, 33}
+				if scans == 3 {
+					keys = truth
+				}
+				assert.EqualValues(t, len(keys), r.Req.Nq)
+				row := newTestSearchChunk(2, keys, make([]float32, len(keys)))
+				row.NumQueries, row.ResultData.NumQueries = r.Req.Nq, r.Req.Nq
+				row.ResultData.Topks = make([]int64, len(keys))
+				for i := range keys {
+					row.ResultData.Topks[i] = 1
+				}
+				row.SearchReadUsage = &internalpb.QueryReadUsage{DataBytes: 11}
+				row.ScannedTotalBytes = 4
+				return searchRows(row), nil
+			})
+			ctx, usage := querymeter.WithSearchUsage(t.Context())
+			out, err := c.Search(ctx, req)
+			require.NoError(t, err)
+			require.Same(t, early.Schema.CollectionSchema, out.Binding.ReadSchema)
+			require.Equal(t, []int64{11, 33}, out.Result.Results.Ids.GetIntId().Data)
+			require.Equal(t, []int64{1, 0, 1}, out.Result.Results.Topks)
+			require.Equal(t, tc.recalls, out.Result.Results.Recalls)
+			require.EqualValues(t, 25, out.ScanCost.ScannedTotalBytes)
+			require.Equal(t, out.ScanCost, out.Report.ScanCost)
+			require.True(t, out.Report.RecallEvaluated)
+			require.Equal(t, 2+min(1, len(truth)), scans)
+			require.Equal(t, 1, traces)
+			require.Equal(t, []int64{2}, pages)
+			require.Same(t, early.Schema.CollectionSchema, usage.ResultSchema())
+			bill, err := usage.Bytes(0)
+			require.NoError(t, err)
+			require.EqualValues(t, 5+7+11*(scans-1), bill.Queried)
+		})
+	}
 }
 
 func TestStandaloneSearchByPKRefresh(t *testing.T) {
@@ -496,6 +654,8 @@ func TestStandaloneSearchByPKRefresh(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, invalidate.Times())
 	require.Equal(t, 2, fetch.Times(), "cache belongs to one read binding")
+	require.True(t, out.Report.FallbackTriggered)
+	require.True(t, out.Report.FallbackInsufficient)
 	require.Equal(t, []bool{true, false, false}, optimized, "schema refresh must not re-enable the optimization")
 	require.Same(t, late.Schema.CollectionSchema, out.Binding.ReadSchema)
 	require.Equal(t, []int64{1, 0, 0}, out.Result.Results.Topks)
@@ -515,12 +675,12 @@ func TestStandaloneSearchAutoLoadAndIterator(t *testing.T) {
 	defer load.UnPatch()
 	req := booksSearch(t)
 	attempts := 0
-	req.RetryHooks.WrapAttempt = func(ctx context.Context, run func(context.Context) error) error {
+	req.Admission = AdmissionFunc(func(ctx context.Context, run func(context.Context) error) error {
 		attempts++
 		admitted = true
 		defer func() { admitted = false }()
 		return run(ctx)
-	}
+	})
 	scanSearch(t, func(r *searchScanRequest) (*searchScanResult, error) {
 		assert.True(t, admitted)
 		switch attempts {
@@ -546,17 +706,17 @@ func TestStandaloneSearchAutoLoadAndIterator(t *testing.T) {
 	require.False(t, admitted)
 }
 
-func TestStandaloneSearchExplainPlanOnly(t *testing.T) {
+func TestExplainSearch(t *testing.T) {
 	meta := searchCollection(t, 13)
 	meta.CollectionTTL = time.Hour
 	c := booksClient(t, meta, nil)
 	c.cfg.AutoLoader = &testReadHost{}
 	req := booksSearch(t)
 	req.IDs = &schemapb.IDs{}
-	req.RetryHooks.WrapAttempt = func(context.Context, func(context.Context) error) error {
+	req.Admission = AdmissionFunc(func(context.Context, func(context.Context) error) error {
 		t.Fatal("unexpected admission")
 		return nil
-	}
+	})
 	req.Observer.OnCompiled = func(*frame.ReadBinding, *internalpb.SearchRequest, []*planpb.QueryInfo) {
 		t.Fatal("unexpected execution observer")
 	}
@@ -600,4 +760,35 @@ func TestCollectExecFeatureBits(t *testing.T) {
 	assert.True(t, withOptions.GetPlanOptions().GetExprUseJsonStats(), "existing options are kept")
 	assert.True(t, withOptions.GetPlanOptions().GetCollectFeatureBits())
 	collectExecFeatureBits(nil, true)
+}
+
+func TestSearchPlanSizeError(t *testing.T) {
+	c := booksClient(t, searchCollection(t, 13), nil)
+	defer mockey.Mock(MarshalPlanWithMembershipFilterSizeLimit).Return(nil, int64(0), merr.ErrParameterTooLarge).Build().UnPatch()
+	req := booksSearch(t)
+	explanation, err := c.ExplainSearch(t.Context(), req)
+	require.ErrorIs(t, err, merr.ErrParameterTooLarge)
+	require.Nil(t, explanation)
+	response, err := c.Search(t.Context(), req)
+	require.ErrorIs(t, err, merr.ErrParameterTooLarge)
+	require.Nil(t, response)
+}
+
+func TestSearchTraceName(t *testing.T) {
+	for _, tc := range []struct {
+		stages []dag.NodeID
+		label  string
+	}{
+		{[]dag.NodeID{"search_reduce"}, "search"},
+		{[]dag.NodeID{"requery"}, "searchWithRequery"},
+		{[]dag.NodeID{"order_by"}, "searchWithOrderBy"},
+		{[]dag.NodeID{"agg"}, "searchWithAgg"},
+		{[]dag.NodeID{"rerank"}, "searchWithRerank"},
+		{[]dag.NodeID{"rerank", "requery"}, "searchWithRerankRequery"},
+		{[]dag.NodeID{"element_best_collapse", "rerank"}, "hybridSearchPipe"},
+		{[]dag.NodeID{"element_best_collapse", "rerank", "requery"}, "hybridSearchWithRequeryPipe"},
+		{[]dag.NodeID{"element_best_collapse", "requery", "organize_rank_data", "rerank"}, "hybridSearchWithRequeryAndRerankByDataPipe"},
+	} {
+		require.Equal(t, tc.label, searchTraceName(tc.stages))
+	}
 }

@@ -56,6 +56,21 @@ func TestComputeRecall(t *testing.T) {
 	require.ErrorIs(t, ComputeRecall(missing, missing), merr.ErrServiceInternal)
 }
 
+func TestRecallAfterPKRefresh(t *testing.T) {
+	primary := &schemapb.SearchResultData{NumQueries: 2, Topks: []int64{1, 1}, Ids: testSearchResultIDs(1, 2)}
+	truth := &schemapb.SearchResultData{NumQueries: 1, Topks: []int64{1}, Ids: testSearchResultIDs(2)}
+	n := RecallComputeNode{TruthValid: []bool{false, true}}
+	require.NoError(t, n.compute(primary, truth))
+	require.Equal(t, []float32{0, 1}, primary.Recalls)
+	require.Empty(t, truth.Recalls)
+	n.PrimaryValid = []bool{true}
+	require.ErrorIs(t, n.compute(primary, truth), merr.ErrServiceInternal)
+	n.PrimaryValid, n.TruthValid = nil, []bool{true, true}
+	require.ErrorIs(t, n.compute(primary, truth), merr.ErrServiceInternal)
+	n.TruthValid = []bool{false, false, true}
+	require.ErrorIs(t, n.compute(primary, truth), merr.ErrParameterInvalid)
+}
+
 func TestRecallComputeNode(t *testing.T) {
 	var b, other dag.Builder
 	primary := dag.AddInput[*frame.SearchFrame](&b, "primary")

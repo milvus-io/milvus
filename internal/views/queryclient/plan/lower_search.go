@@ -31,6 +31,11 @@ import (
 func (l lowerer) search(p path) (dag.Ref[*frame.SearchResponse], error) {
 	var zero dag.Ref[*frame.SearchResponse]
 	policy := p.vector.ExecutionPolicy()
+	optimized := p.vector.AllowOptimizedSearch || policy.Fallback.Enabled
+	recovery := l.env.Recovery
+	if recovery != nil && recovery.disableOptimization {
+		policy.Fallback.Enabled, optimized = false, false
+	}
 	limit := p.expectedLimit()
 	if policy.Fallback.Enabled && limit <= 0 {
 		return zero, merr.WrapErrServiceInternalMsg("fallback requires a positive final search limit")
@@ -44,7 +49,10 @@ func (l lowerer) search(p path) (dag.Ref[*frame.SearchResponse], error) {
 	if p.highlight != nil && l.env.Analyzer == nil && l.env.Semantic == nil {
 		return zero, merr.WrapErrServiceInternalMsg("highlight requires an analyzer or semantic highlighter")
 	}
-	plan, err := l.env.compileSearch(p, policy.Fallback.Enabled, false)
+	if recovery != nil && recovery.recall != nil {
+		return l.resumeRecall(p, recovery.recall)
+	}
+	plan, err := l.env.compileSearch(p, optimized, false)
 	if err != nil {
 		return zero, err
 	}
@@ -58,10 +66,11 @@ func (l lowerer) search(p path) (dag.Ref[*frame.SearchResponse], error) {
 	} else {
 		hits = l.searchCore(p, plan, packed)
 	}
+	final := l.searchOutput(p, plan, limit)
 	if policy.Recall.Allowed {
-		hits = l.withRecall(p, hits, packed, policy.Recall.Requested)
+		hits = l.withRecall(p, hits, packed, policy.Recall.Requested, final)
 	}
-	return l.finishSearch(p, plan, hits, limit), nil
+	return l.finishSearch(final, hits), nil
 }
 
 func (p path) expectedLimit() int64 {
@@ -157,7 +166,7 @@ func (l lowerer) searchCore(p path, plan frame.CompiledSearchPlan, packed dag.Re
 		reduced = c.add(nodes.SearchReduceNode(l.id(name), batch, plan.Reduce))
 	}
 	if agg := p.agg; agg != nil {
-		return c.finish(c.add(nodes.SearchAggNode(l.id("agg"), reduced, agg.AggCtx, agg.Schema, agg.RoundDecimal)))
+		return c.finish(c.add(nodes.SearchAggNode(l.id("agg"), reduced, agg.AggCtx, agg.Schema, agg.RoundDecimal)), true)
 	}
 	if p.collapse != nil {
 		reduced = c.add(nodes.ElementCollapseNode(l.id("element_best_collapse"), reduced, p.collapse.SubSearches))
@@ -188,46 +197,67 @@ func (l lowerer) searchCore(p path, plan frame.CompiledSearchPlan, packed dag.Re
 			result = c.add(nodes.HybridAssembleNode(l.id("hybrid_assemble"), reduced, result, p.vector.CollectionID, elementLevel))
 		case FetchReducedExtract:
 			fields := dag.Add(l.b, nodes.ReducedFieldExtractFunc(l.id("reduced_fields"), reduced))
+			traceStage(&c, fields.NodeID(), fields)
 			result = c.add(nodes.OrganizeFieldsNode(l.id("organize"), result, fields, f.Organize))
 		}
 	}
 	if p.order != nil {
 		result = c.add(nodes.SearchOrderByNode(l.id("order_by"), result, p.order.SearchOrder))
 	}
-	return c.finish(result)
+	return c.finish(result, false)
 }
 
 type searchCore struct {
 	lowerer
-	traced []dag.Ref[*frame.SearchFrame]
+	ids    []dag.NodeID
+	refs   []dag.Dependency
+	values []func(dag.Inputs) any
 }
 
 func (c *searchCore) add(n dag.Node[*frame.SearchFrame]) dag.Ref[*frame.SearchFrame] {
 	ref := dag.Add(c.b, n)
-	if c.env.TraceEnabled && c.env.OnTrace != nil {
-		c.traced = append(c.traced, ref)
-	}
+	traceStage(c, ref.NodeID(), ref)
 	return ref
 }
 
-func (c *searchCore) finish(result dag.Ref[*frame.SearchFrame]) dag.Ref[*frame.SearchFrame] {
-	if len(c.traced) == 0 {
+func traceStage[T any](c *searchCore, id dag.NodeID, ref dag.Ref[T]) {
+	if c.env.TraceEnabled && c.env.OnTrace != nil {
+		c.ids = append(c.ids, id)
+		c.refs = append(c.refs, ref)
+		c.values = append(c.values, func(in dag.Inputs) any { v, _ := dag.MustRead(in, ref); return v })
+	}
+}
+
+func (c *searchCore) finish(result dag.Ref[*frame.SearchFrame], publish bool) dag.Ref[*frame.SearchFrame] {
+	if len(c.refs) == 0 {
 		return result
 	}
-	spec := dag.NodeSpec{ID: c.id("trace"), Kind: frame.KindControl}
-	for _, ref := range c.traced {
-		spec = spec.WithDeps(ref)
+	id := c.id("trace")
+	if publish {
+		id = c.id("trace_result")
 	}
+	spec := dag.NodeSpec{ID: id, Kind: frame.KindControl}.WithDeps(c.refs...)
 	return dag.Add(c.b, dag.NewFuncNode(spec, func(ctx context.Context, _ *dag.ExecContext, in dag.Inputs) (dag.Result[*frame.SearchFrame], error) {
-		ids := make([]dag.NodeID, len(c.traced))
-		values := make([]any, len(ids))
-		for i, ref := range c.traced {
-			ids[i] = ref.NodeID()
-			values[i], _ = dag.MustRead(in, ref)
+		hits, err := dag.MustRead(in, result)
+		if err != nil {
+			return dag.Result[*frame.SearchFrame]{}, err
 		}
-		c.env.OnTrace(ctx, "search", ids, values)
-		out, err := dag.MustRead(in, result)
-		return dag.Continue(out), err
+		trace := &frame.SearchTrace{}
+		if hits.Trace != nil {
+			trace.IDs = slices.Clone(hits.Trace.IDs)
+			trace.Values = slices.Clone(hits.Trace.Values)
+		}
+		trace.IDs = append(trace.IDs, c.ids...)
+		for _, read := range c.values {
+			trace.Values = append(trace.Values, read(in))
+		}
+		out := *hits
+		out.Trace = trace
+		if publish {
+			c.env.OnTrace(ctx, "search", trace.IDs, trace.Values)
+			out.Trace = nil
+		}
+		return dag.Continue(&out), nil
 	}))
 }
 
@@ -247,6 +277,7 @@ func (c *searchCore) requery(name string, hits dag.Ref[*frame.SearchFrame], f *L
 		return dag.Result[retainedRead]{Output: retainedRead{r.Output, cost}, Action: r.Action, Cost: r.Cost, Profile: r.Profile}, err
 	}))
 	fields := dag.Add(c.b, mapNode(c.id("fetched_fields"), paid, func(v retainedRead) *frame.FieldBatch { return v.fields }))
+	traceStage(c, paid.NodeID(), fields)
 	organize := nodes.OrganizeFieldsNode(c.id(name), hits, fields, f.Organize)
 	aligned := c.add(dag.NewFuncNode(organize.Spec().WithDeps(paid), func(ctx context.Context, ec *dag.ExecContext, in dag.Inputs) (dag.Result[*frame.SearchFrame], error) {
 		r, err := organize.Run(ctx, ec, in)
@@ -319,18 +350,37 @@ func (l lowerer) projection(p path, plan frame.CompiledSearchPlan) (frame.Search
 	return spec, wire
 }
 
-func (l lowerer) finishSearch(p path, plan frame.CompiledSearchPlan, hits dag.Ref[*frame.SearchFrame], limit int64) dag.Ref[*frame.SearchResponse] {
-	spec, wire := l.projection(p, plan)
-	if !p.project.IsSearchAgg {
-		if h := p.highlight; h != nil {
-			highlight := h.Spec
-			highlight.Analyzer, highlight.Semantic = l.env.Analyzer, l.env.Semantic
-			hits = dag.Add(l.b, nodes.HighlightNode(l.id("highlight"), hits, highlight))
-		}
-		hits = dag.Add(l.b, nodes.SearchProjectNode(l.id("end"), hits, spec))
+// Output descriptors belong to the selected candidate page, even if a
+// ground-truth read subsequently needs a refreshed schema.
+type searchOutput struct {
+	project               frame.SearchProjectSpec
+	wire                  frame.SearchWireSpec
+	highlight             *frame.HighlightSpec
+	aggregation, advanced bool
+	limit                 int64
+}
+
+func (l lowerer) searchOutput(p path, plan frame.CompiledSearchPlan, limit int64) searchOutput {
+	project, wire := l.projection(p, plan)
+	out := searchOutput{project: project, wire: wire, aggregation: p.project.IsSearchAgg, advanced: p.vector.IsAdvanced, limit: limit}
+	if h := p.highlight; h != nil {
+		spec := h.Spec
+		spec.Analyzer, spec.Semantic = l.env.Analyzer, l.env.Semantic
+		out.highlight = &spec
 	}
-	finalize := nodes.SearchWireFinalizeNode{ID: l.id("search_wire"), Input: hits, Wire: wire}
-	if !p.vector.IsAdvanced {
+	return out
+}
+
+func (l lowerer) finishSearch(output searchOutput, hits dag.Ref[*frame.SearchFrame]) dag.Ref[*frame.SearchResponse] {
+	if !output.aggregation {
+		c := searchCore{lowerer: l}
+		if output.highlight != nil {
+			hits = c.add(nodes.HighlightNode(l.id("highlight"), hits, *output.highlight))
+		}
+		hits = c.finish(c.add(nodes.SearchProjectNode(l.id("end"), hits, output.project)), true)
+	}
+	finalize := nodes.SearchWireFinalizeNode{ID: l.id("search_wire"), Input: hits, Wire: output.wire}
+	if !output.advanced {
 		return dag.Add(l.b, finalize)
 	}
 	// Hybrid top-k belongs to each sub-request. Projection only sees the
@@ -341,7 +391,7 @@ func (l lowerer) finishSearch(p path, plan frame.CompiledSearchPlan, hits dag.Re
 			return r, err
 		}
 		out := *r.Output
-		out.ResultSizeInsufficient = frame.InsufficientSearchHits(out.Result.GetResults().GetTopks(), limit)
+		out.ResultSizeInsufficient = frame.InsufficientSearchHits(out.Result.GetResults().GetTopks(), output.limit)
 		return dag.Continue(&out), nil
 	}))
 }

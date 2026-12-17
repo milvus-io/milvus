@@ -54,6 +54,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/proxy/fieldvalidator"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
+	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/util/function/embedding"
 	"github.com/milvus-io/milvus/internal/util/function/models"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
@@ -2236,6 +2237,46 @@ func TestRetrieveByPKs_Success(t *testing.T) {
 			require.EqualValues(t, 2*64+2*8+256*4, bytes, "a zero-hit lookup only adds the planned read")
 		})
 	}
+}
+
+func TestDMLSlotAdmission(t *testing.T) {
+	inSlot := true
+	var events []string
+	ctx := taskmodel.WithDMLReadRetry(t.Context(), func(ctx context.Context, loop taskmodel.ReadRetry, read func(context.Context) error) error {
+		inSlot = false
+		events = append(events, "release")
+		defer func() {
+			inSlot = true
+			events = append(events, "resume")
+		}()
+		return loop(ctx, func(ctx context.Context) error {
+			require.False(t, inSlot)
+			inSlot = true
+			defer func() { inSlot = false }()
+			return read(ctx)
+		})
+	})
+	admission := newDMLSlotAdmission()
+	err := admission.AcquireLoop(ctx, func(ctx context.Context) error {
+		require.False(t, inSlot)
+		events = append(events, "ready")
+		err := admission.AcquireAttempt(ctx, func(context.Context) error {
+			require.True(t, inSlot)
+			events = append(events, "first")
+			return merr.ErrQueryViewNotReady
+		})
+		require.ErrorIs(t, err, merr.ErrQueryViewNotReady)
+		require.False(t, inSlot)
+		events = append(events, "backoff")
+		return admission.AcquireAttempt(ctx, func(context.Context) error {
+			require.True(t, inSlot)
+			events = append(events, "second")
+			return nil
+		})
+	})
+	require.NoError(t, err)
+	require.True(t, inSlot)
+	require.Equal(t, []string{"release", "ready", "first", "backoff", "second", "resume"}, events)
 }
 
 func TestRetrieveByPKsUsesStrongQueryForFullAutoID(t *testing.T) {

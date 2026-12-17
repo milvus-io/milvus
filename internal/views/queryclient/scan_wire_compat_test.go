@@ -20,12 +20,10 @@ import (
 	"context"
 
 	"github.com/bytedance/mockey"
-	"go.opentelemetry.io/otel/trace"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
-	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
 	"github.com/milvus-io/milvus/internal/views/queryclient/nodes"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -68,19 +66,4 @@ func (t *searchFixture) consumeHybridResultStreams(streams []searchreducestream.
 		return nil, nil, err
 	}
 	return searchResultsFromFrame(out.Output), out.Output.Scores, nil
-}
-
-func pipelineResult(f *frame.SearchFrame, cost segcore.StorageCost, err error) (*milvuspb.SearchResults, segcore.StorageCost, error) {
-	if err != nil {
-		return nil, cost, err
-	}
-	return searchResultsFromFrame(f)[0], cost, nil
-}
-
-func (p *pipelineFixture) Run(ctx context.Context, span trace.Span, parts []*internalpb.SearchResults, cost segcore.StorageCost) (*milvuspb.SearchResults, segcore.StorageCost, error) {
-	return pipelineResult(p.runBatch(ctx, span, parts, cost))
-}
-
-func (p *pipelineFixture) RunFromReduced(ctx context.Context, span trace.Span, reduced []*milvuspb.SearchResults, infos []searchScoreInfo, cost segcore.StorageCost) (*milvuspb.SearchResults, segcore.StorageCost, error) {
-	return pipelineResult(p.runFromReduced(ctx, span, reduced, infos, cost))
 }

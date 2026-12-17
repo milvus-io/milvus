@@ -25,10 +25,10 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-func TestRetryHooksFallbackAndCosts(t *testing.T) {
+func TestRetryAdmissionAndCosts(t *testing.T) {
 	e := NewExecutor(ExecConfig{CostMerger: addCost})
 	var sequence []string
-	held, optimized := true, true
+	held := true
 	var failures []error
 	var decoded int
 	var previous Ref[int]
@@ -51,9 +51,8 @@ func TestRetryHooksFallbackAndCosts(t *testing.T) {
 		Build: func(_ context.Context, n int) (Attempt, error) {
 			require.True(t, held)
 			sequence = append(sequence, "build")
-			require.Equal(t, n < 3, optimized)
 			if n > 1 {
-				require.Len(t, failures, 1)
+				require.Len(t, failures, n-1)
 			}
 			var b Builder
 			input := AddInput[int](&b, "number")
@@ -67,14 +66,21 @@ func TestRetryHooksFallbackAndCosts(t *testing.T) {
 			graph := build(t, &b, output.NodeID())
 			return Attempt{Graph: graph, Inputs: []InputValue{input.Bind(n)}, Decode: func(r *RunResult) error {
 				require.True(t, held)
+				sequence = append(sequence, "decode")
 				if previous.NodeID() != "" {
 					_, err := MustRead(r, previous)
 					require.ErrorContains(t, err, "another graph")
 				}
 				previous = output
+				if n == 2 {
+					return merr.ErrServiceUnavailable
+				}
 				var err error
 				decoded, err = MustRead(r, output)
 				return err
+			}, OnFinish: func() {
+				require.True(t, held)
+				sequence = append(sequence, "finish")
 			}}, nil
 		},
 		OnError: func(_ context.Context, err error) (bool, error) {
@@ -84,21 +90,17 @@ func TestRetryHooksFallbackAndCosts(t *testing.T) {
 			sequence = append(sequence, "refresh")
 			return true, nil
 		},
-		OnSuccess: func(_ context.Context, r *RunResult) (bool, error) {
-			require.False(t, held)
-			require.Equal(t, decoded, r.Outputs[0])
-			if optimized && decoded < 3 {
-				optimized = false
-				sequence = append(sequence, "fallback")
-				return true, nil
-			}
-			return false, nil
-		},
 	}
 	result, err := e.RunWithRetry(t.Context(), cfg)
 	require.NoError(t, err)
 	require.True(t, held)
-	require.Equal(t, []string{"suspend", "acquire", "build", "release", "refresh", "acquire", "build", "release", "fallback", "acquire", "build", "release", "restore"}, sequence)
+	require.Equal(t, []string{
+		"suspend",
+		"acquire", "build", "finish", "release", "refresh",
+		"acquire", "build", "decode", "finish", "release", "refresh",
+		"acquire", "build", "decode", "finish", "release",
+		"restore",
+	}, sequence)
 	require.Equal(t, 30, result.Cost)
 	require.Equal(t, 3, decoded)
 }

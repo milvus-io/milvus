@@ -22,134 +22,161 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/agg"
+	"github.com/milvus-io/milvus/internal/util/function/chain"
 	"github.com/milvus-io/milvus/internal/util/reduce/orderby"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/internal/views/queryclient/dag"
 	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
 	"github.com/milvus-io/milvus/internal/views/queryclient/nodes"
-	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/internal/views/queryclient/plan"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func (c *viewQueryClient) Query(ctx context.Context, req *QueryRequest) (*frame.QueryResponse, error) {
-	// A delete cannot accept a page, even when the worker reports a
-	// complete page. It always needs all matches across every shard.
+	// A delete always needs all matches across every shard.
 	if req.Purpose == DeleteRead && (!req.RequireComplete || req.Limit != typeutil.Unlimited || req.Offset != 0) {
 		return nil, merr.WrapErrServiceInternalMsg("delete read requires a complete, unlimited query")
 	}
+	c = c.withTrace(req.TraceEnabled)
 	var response *frame.QueryResponse
-	var routed *queryCompiler
-	policy := readPolicy{
-		readSpec:   readSpec{ReadRequest: &req.ReadRequest, kind: req.Purpose},
-		RetryHooks: req.RetryHooks, parent: req.parent,
-	}
-	// Reuse the very same predicate for partition selection and the scan.
-	policy.predicates = func(ctx context.Context, meta *CollectionMetadata) ([]*planpb.Expr, error) {
-		routed = &queryCompiler{client: c, req: req}
-		if err := routed.prepare(ctx, meta); err != nil {
-			return nil, err
-		}
-		return []*planpb.Expr{routed.plan.GetQuery().GetPredicates()}, nil
-	}
-	policy.build = func(ctx context.Context, _ int, b *boundRead) (dag.Attempt, error) {
-		q := routed
-		routed = nil
-		if q == nil || b.collection == nil || q.schema != b.collection.Schema {
-			meta := b.collection
-			if meta == nil {
-				// Retained reads must not consult current collection metadata.
-				schema, err := schemautil.NewSchemaInfo(b.ReadSchema)
-				if err != nil {
-					return dag.Attempt{}, err
-				}
-				meta = &CollectionMetadata{Schema: schema, Properties: b.ReadSchema.GetProperties()}
-			}
-			q = &queryCompiler{client: c, req: req}
-			if err := q.prepare(ctx, meta); err != nil {
+	_, err := c.runWithPolicy(ctx, readPolicy{
+		readSpec: readSpec{ReadRequest: &req.ReadRequest, kind: req.Purpose},
+		build: func(ctx context.Context, _ int, b *boundRead) (dag.Attempt, error) {
+			b, opt := b.forPlan(ctx)
+			env := c.lowerEnv(b, req.Wire)
+			env.OptimizeContext, env.TraceEnabled = opt, req.TraceEnabled
+			report := frame.ExecutionReport{PlanName: "query"}
+			physical, err := compileQuery(ctx, b, req, env, &report)
+			if err != nil {
 				return dag.Attempt{}, err
 			}
-		}
-		r, err := q.compile(ctx, b)
-		if err != nil {
-			return dag.Attempt{}, err
-		}
-		return q.build(b, q.scanPlan(b, r), func(out *frame.QueryResponse) { response = out })
-	}
-	if _, err := c.runWithPolicy(ctx, policy); err != nil {
+			return dag.Attempt{Graph: physical.Graph, Decode: func(run *dag.RunResult) error {
+				result, err := queryResult(run, physical.Outputs[0])
+				if err != nil {
+					return err
+				}
+				report.ScanCost, report.FeatureBits, report.Trace = result.ScanCost, result.FeatureBits, run.Trace
+				out := *result
+				out.Report = report
+				response = &out
+				return nil
+			}}, nil
+		},
+	})
+	if err != nil {
 		return nil, err
 	}
 	return response, nil
 }
 
-func (q *queryCompiler) build(b *boundRead, plan frame.CompiledQueryPlan, accept func(*frame.QueryResponse)) (dag.Attempt, error) {
-	req, r := q.req, plan.Request
-	scan := nodes.BatchQueryScanNode{
-		ID: "query_scan", Plan: plan, Scanner: q.client.scanner,
-	}
-	var selected dag.Node[*frame.QueryBatch] = scan
-	if !r.CollectQueryReadUsage && b.RetainedPlans == nil && !agg.HasPercentile(r.Aggregates) &&
-		!req.RequireComplete && paramtable.Get().ProxyCfg.EnableReduceStream.GetAsBool() {
-		selected = nodes.StreamQueryNode(scan)
-	}
-	var builder dag.Builder
-	batch := dag.Add(&builder, selected)
-	if req.RequireComplete {
-		purpose := ""
-		if req.Purpose == DeleteRead {
-			purpose = "complex delete"
+func compileQuery(ctx context.Context, b *boundRead, req *QueryRequest, env plan.LowerEnv, report *frame.ExecutionReport) (*plan.LoweredGraph, error) {
+	meta := b.collection
+	if meta == nil {
+		// Retained reads must not consult current collection metadata.
+		schema, err := schemautil.NewSchemaInfo(b.ReadSchema)
+		if err != nil {
+			return nil, err
 		}
-		batch = dag.Add(&builder, nodes.RequireCompleteBatchNode{ID: "complete", Input: batch, Purpose: purpose, OnCompleteShard: req.Observer.OnCompleteShard})
-		if req.Purpose == DeleteRead {
-			// Raw Delete shards can contain IDs without any projected columns.
-			graph, err := builder.Build(batch.NodeID())
-			return dag.Attempt{Graph: graph, Decode: func(run *dag.RunResult) error {
-				complete, err := dag.MustRead(run, batch)
-				if err != nil {
-					return err
-				}
-				accept(deleteResponse(complete))
-				return nil
-			}}, err
-		}
+		meta = &CollectionMetadata{Schema: schema, Properties: b.ReadSchema.GetProperties()}
 	}
-	order, err := orderby.ConvertFromPlanOrderByFields(r.OrderByFields, b.ReadSchema)
+	q := &queryCompiler{req: req}
+	if err := q.prepare(ctx, meta); err != nil {
+		return nil, err
+	}
+	logical, err := q.logicalQuery(b)
 	if err != nil {
-		return dag.Attempt{}, err
+		return nil, err
+	}
+	env.BuildQueryPlan = func(_ *plan.LogicalScalarScan, vector []byte) (frame.CompiledQueryPlan, error) {
+		r, err := q.compile(ctx, b, vector)
+		return frame.CompiledQueryPlan{Request: r, OnScanned: req.Observer.OnScanned}, err
+	}
+	env.BuildLookupQueryPlan = func(lookup *plan.LogicalLookup) (frame.CompiledQueryPlan, error) {
+		return q.referencePlan(ctx, b, lookup)
+	}
+	env.ExtractCalcDistanceRef = q.extractCalcDistanceRef
+	env.OnCompleteShard = req.Observer.OnCompleteShard
+	return lowerPlan(logical, env, report)
+}
+
+func (q *queryCompiler) logicalQuery(b *boundRead) (*plan.LogicalGraph, error) {
+	req, query := q.req, q.plan.GetQuery()
+	order, err := orderby.ConvertFromPlanOrderByFields(query.OrderByFields, b.ReadSchema)
+	if err != nil {
+		return nil, err
+	}
+	scan := plan.LogicalScalarScan{
+		Schema: b.ReadSchema, CollectionID: b.CollectionID, Purpose: q.purpose(b),
+		Public: req.Purpose == QueryRead && !req.Wire.Raw, RequireComplete: req.RequireComplete,
+		Predicates: []*planpb.Expr{query.GetPredicates()}, PartitionIDs: b.PartitionIDs,
+		Limit: req.Limit, Offset: req.Offset, ReduceType: q.reduceType,
+		GroupByFieldIDs: query.GroupByFieldIds, Aggregates: query.Aggregates, OrderByFields: order,
+		CollectReadUsage: req.CollectReadUsage, HasRetainedPlans: b.RetainedPlans != nil,
+		OutputFieldIDs: q.outputIDs,
+	}
+	if req.Purpose == DeleteRead {
+		scan.CompletePurpose = "complex delete"
 	}
 	wire := frame.QueryWireSpec{
-		WireSpec: frame.WireSpec{
-			IsIterator: b.IsIterator, GuaranteeTimestamp: req.Time.GuaranteeTimestamp, SessionTs: b.SessionTs,
-			Timezone: q.timezone, TimeFields: req.Wire.TimeFields, OnReduced: req.Wire.OnReduced,
-			MeasureReturnedBytes: req.Wire.MeasureReturnedBytes,
-		},
-		OutputFieldIDs: FilterSystemFields(r.OutputFieldsId), OutputFields: q.OutputFields,
+		WireSpec: req.wireSpec(b, q.timezone), OutputFieldIDs: FilterSystemFields(q.outputIDs), OutputFields: q.OutputFields,
 		CollectionName: req.CollectionName, PrimaryFieldName: q.pk.GetName(), Requery: req.Wire.Raw,
 	}
-	if q.PostProcess != nil {
-		wire.MaxOutputSize = plan.MaxOutputSize
+	project := plan.LogicalProject{
+		Schema: b.ReadSchema, OutputFieldIDs: wire.OutputFieldIDs, OutputMap: q.OutputMap,
+		HasWire: req.Purpose != DeleteRead, IsDelete: req.Purpose == DeleteRead, QueryWire: wire,
 	}
-	if req.CalcDistance != nil {
-		wire.CalcDistanceOutputName = req.CalcDistance.OutputName
-		wire.OutputFieldIDs = append(wire.OutputFieldIDs, common.CalcDistanceFieldID)
-	}
-	reduced, _, err := AddQueryReduction(&builder, batch, b.ReadSchema, req.Limit, req.Offset, q.reduceType, order,
-		r.GroupByFieldIds, r.Aggregates, q.OutputMap, wire.OutputFieldIDs, q.client.scanner, q.PostProcess)
-	if err != nil {
-		return dag.Attempt{}, err
-	}
-	out := dag.Add(&builder, nodes.QueryWireFinalizeNode{ID: "query_wire", Input: reduced, Wire: wire})
-	graph, err := builder.Build(out.NodeID())
-	return dag.Attempt{Graph: graph, Decode: func(run *dag.RunResult) error {
-		response, err := dag.MustRead(run, out)
-		if err != nil {
-			return err
+	var builder plan.LogicalBuilder
+	if d := q.distance; d != nil {
+		scan.CalcDistanceOutputName = d.OutputName
+		if d.Expression != "" {
+			scan.Input = builder.Add(q.distanceLookup(b))
 		}
-		accept(response)
-		return nil
-	}}, err
+	}
+	return buildQueryGraph(&builder, scan, project, q.PostProcess)
+}
+
+// Plain queries page in the PK merge. Grouping and ordering page after the
+// corresponding operator. Percentile keeps each group and its rescan state
+// together and owns its own page.
+func buildQueryGraph(builder *plan.LogicalBuilder, scan plan.LogicalScalarScan, project plan.LogicalProject, post *chain.QueryPostProcessPlan) (*plan.LogicalGraph, error) {
+	current := builder.Add(scan)
+	grouped := len(scan.GroupByFieldIDs) > 0 || len(scan.Aggregates) > 0
+	ordered := len(scan.OrderByFields) > 0
+	percentile := agg.HasPercentile(scan.Aggregates)
+	if grouped {
+		current = builder.Add(plan.LogicalGroupAgg{
+			Input: current, HasPercentile: percentile, Limit: scan.Limit, Offset: scan.Offset,
+			Spec: nodes.GroupSpec{Schema: scan.Schema, GroupByFieldIDs: scan.GroupByFieldIDs, Aggregates: scan.Aggregates, OutputMap: project.OutputMap},
+		})
+	}
+	if ordered {
+		current = builder.Add(plan.LogicalSort{
+			Input: current, QueryOrder: nodes.OrderSpec{Fields: scan.OrderByFields}, TopK: scan.Limit + scan.Offset,
+		})
+	}
+	if (grouped || ordered) && !percentile {
+		current = builder.Add(plan.LogicalSlice{Input: current, Limit: scan.Limit, Offset: scan.Offset})
+	}
+	project.Input = current
+	project.QueryRemap, project.ComplementFields = ordered, !grouped
+	current = builder.Add(project)
+	if post != nil {
+		current = builder.Add(plan.LogicalPostProcess{Input: current, Plan: post})
+	}
+	return builder.Build(current)
+}
+
+func queryResult(run *dag.RunResult, out plan.Output) (*frame.QueryResponse, error) {
+	if out.Delete.NodeID() == "" {
+		return dag.MustRead(run, out.Query)
+	}
+	batch, err := dag.MustRead(run, out.Delete)
+	if err != nil {
+		return nil, err
+	}
+	return deleteResponse(batch), nil
 }
 
 func deleteResponse(batch *frame.QueryBatch) *frame.QueryResponse {

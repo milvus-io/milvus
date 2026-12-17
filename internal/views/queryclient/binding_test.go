@@ -17,7 +17,6 @@
 package queryclient
 
 import (
-	"context"
 	"testing"
 	"time"
 
@@ -29,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
+	"github.com/milvus-io/milvus/internal/views/queryclient/plan"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -325,31 +325,37 @@ func TestReadBindingPartitionKey(t *testing.T) {
 	meta.Schema, err = schemautil.NewSchemaInfo(raw)
 	require.NoError(t, err)
 	meta.IndexedPartitionNames = []string{"p0", "p1", "p2"}
-	compile := func(filters ...string) func(context.Context, *CollectionMetadata) ([]*planpb.Expr, error) {
-		return func(_ context.Context, m *CollectionMetadata) ([]*planpb.Expr, error) {
-			require.Same(t, meta, m)
-			var out []*planpb.Expr
-			for _, filter := range filters {
-				p, err := planparserv2.ParseExpr(m.Schema.SchemaHelper, filter, nil)
-				if err != nil {
-					return nil, err
-				}
-				out = append(out, p)
-			}
-			return out, nil
-		}
-	}
 	c := testViewClient(t, ViewQueryClientConfig{})
-	req := readSpec{ReadRequest: &ReadRequest{}, kind: searchRead, predicates: compile("tenant == 11", "tenant == 42")}
-	b, err := c.resolveReadBinding(t.Context(), req, meta)
+	req := readSpec{ReadRequest: &ReadRequest{}, kind: searchRead}
+	pinned, err := c.resolveReadBinding(t.Context(), req, meta)
 	require.NoError(t, err)
-	require.Len(t, b.subPartitions, 2)
+	b, opt := pinned.forPlan(t.Context())
+	route := func(filters ...string) ([][]int64, error) {
+		var predicates []*planpb.Expr
+		for _, filter := range filters {
+			p, err := planparserv2.ParseExpr(meta.Schema.SchemaHelper, filter, nil)
+			if err != nil {
+				return nil, err
+			}
+			predicates = append(predicates, p)
+		}
+		var scan plan.LogicalNode = &plan.LogicalScalarScan{Predicates: predicates}
+		if req.kind == searchRead {
+			scan = &plan.LogicalVectorScan{Predicates: predicates, IsAdvanced: len(filters) > 1}
+		}
+		_, paths, err := opt.PartitionRouter.Route(t.Context(), scan)
+		return paths, err
+	}
+	paths, err := route("tenant == 11", "tenant == 42")
+	require.NoError(t, err)
+	require.Empty(t, pinned.PartitionIDs)
+	require.Len(t, paths, 2)
 	union := typeutil.NewUniqueSet()
 	for i, key := range []int64{11, 42} {
 		hash, err := typeutil.Hash32Int64(key)
 		require.NoError(t, err)
 		want := int64(10 + hash%3)
-		require.Equal(t, []int64{want}, b.subPartitions[i])
+		require.Equal(t, []int64{want}, paths[i])
 		union.Insert(want)
 	}
 	require.ElementsMatch(t, union.Collect(), b.PartitionIDs)
@@ -357,39 +363,35 @@ func TestReadBindingPartitionKey(t *testing.T) {
 	_, err = c.resolveReadBinding(t.Context(), req, meta)
 	require.ErrorIs(t, err, merr.ErrParameterInvalid)
 	req.PartitionNames = nil
-	req.predicates = compile("id > 1")
 	meta.PartitionKeyIsolation = true
-	_, err = c.resolveReadBinding(t.Context(), req, meta)
+	_, err = route("id > 1")
 	require.ErrorIs(t, err, merr.ErrParameterInvalid)
 	req.kind = QueryRead
-	b, err = c.resolveReadBinding(t.Context(), req, meta)
+	_, err = route("id > 1")
 	require.NoError(t, err)
 	require.Empty(t, b.PartitionIDs)
-	req.predicates = nil
-	b, err = c.resolveReadBinding(t.Context(), req, meta)
+	_, err = route()
 	require.NoError(t, err)
 	require.Empty(t, b.PartitionIDs)
 	req.kind = searchRead
-	_, err = c.resolveReadBinding(t.Context(), req, meta)
+	_, err = route()
 	require.ErrorIs(t, err, merr.ErrParameterInvalid)
 	req.kind = QueryRead
-	req.predicates = compile("invalid_name == 123")
-	_, err = c.resolveReadBinding(t.Context(), req, meta)
+	_, err = route("invalid_name == 123")
 	require.Error(t, err)
 	raw = testCollection(t, 9).Schema.CollectionSchema
 	raw.Fields[1].IsPartitionKey = true
 	raw.Fields[1].DataType = schemapb.DataType_VarChar
 	meta.Schema, err = schemautil.NewSchemaInfo(raw)
 	require.NoError(t, err)
-	req.predicates = compile("tenant == 'blue'")
-	b, err = c.resolveReadBinding(t.Context(), req, meta)
+	_, err = route("tenant == 'blue'")
 	require.NoError(t, err)
 	require.Equal(t, []int64{int64(10 + typeutil.HashString2Uint32("blue")%3)}, b.PartitionIDs)
 	meta.PartitionIDs = nil
-	_, err = c.resolveReadBinding(t.Context(), req, meta)
+	_, err = route("tenant == 'blue'")
 	require.ErrorIs(t, err, merr.ErrParameterInvalid)
 	meta.IndexedPartitionNames = nil
-	_, err = c.resolveReadBinding(t.Context(), req, meta)
+	_, err = route("tenant == 'blue'")
 	require.ErrorIs(t, err, merr.ErrServiceInternal)
 	require.ErrorIs(t, err, common.ErrRoutingTableNoValues)
 }

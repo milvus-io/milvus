@@ -17,7 +17,6 @@
 package queryclient
 
 import (
-	"context"
 	"math"
 	"testing"
 
@@ -169,7 +168,7 @@ func TestResolveCalcDistance_DirectVector(t *testing.T) {
 	task := &queryCompiler{schema: schema}
 
 	spec := &calcDistanceSpec{CalcDistanceRequest: CalcDistanceRequest{FieldName: "vec", MetricType: "L2", Vector: []byte(`[1,2,3,4]`)}}
-	require.NoError(t, task.resolveCalcDistance(context.Background(), spec, nil))
+	require.NoError(t, task.parseCalcDistanceVector(spec))
 	assert.Equal(t, schemapb.DataType_FloatVector, spec.refVectorType)
 	assert.Equal(t, typeutil.Float32ArrayToBytes([]float32{1, 2, 3, 4}), spec.refVector)
 	assert.NotNil(t, spec.vectorField)
@@ -177,15 +176,15 @@ func TestResolveCalcDistance_DirectVector(t *testing.T) {
 
 	// zero-norm reference with COSINE is rejected
 	spec = &calcDistanceSpec{CalcDistanceRequest: CalcDistanceRequest{FieldName: "vec", MetricType: "COSINE", Vector: []byte(`[0,0,0,0]`)}}
-	require.Error(t, task.resolveCalcDistance(context.Background(), spec, nil))
+	require.Error(t, task.parseCalcDistanceVector(spec))
 
 	// dimension mismatch
 	spec = &calcDistanceSpec{CalcDistanceRequest: CalcDistanceRequest{FieldName: "vec", MetricType: "L2", Vector: []byte(`[1,2]`)}}
-	require.Error(t, task.resolveCalcDistance(context.Background(), spec, nil))
+	require.Error(t, task.parseCalcDistanceVector(spec))
 
 	// unknown field
 	spec = &calcDistanceSpec{CalcDistanceRequest: CalcDistanceRequest{FieldName: "nope", MetricType: "L2", Vector: []byte(`[1,2,3,4]`)}}
-	require.Error(t, task.resolveCalcDistance(context.Background(), spec, nil))
+	require.Error(t, task.parseCalcDistanceVector(spec))
 }
 
 func TestResolveCalcDistance_UnsupportedFieldType(t *testing.T) {
@@ -198,7 +197,7 @@ func TestResolveCalcDistance_UnsupportedFieldType(t *testing.T) {
 	})
 	task := &queryCompiler{schema: schema}
 	spec := &calcDistanceSpec{CalcDistanceRequest: CalcDistanceRequest{FieldName: "name", MetricType: "L2", Vector: []byte(`["x"]`)}}
-	require.Error(t, task.resolveCalcDistance(context.Background(), spec, nil))
+	require.Error(t, task.parseCalcDistanceVector(spec))
 }
 
 // TestResolveCalcDistance_SparseEmptyReference pins that an all-zero sparse
@@ -222,7 +221,7 @@ func TestResolveCalcDistance_SparseEmptyReference(t *testing.T) {
 		`[]`,
 	} {
 		spec := &calcDistanceSpec{CalcDistanceRequest: CalcDistanceRequest{FieldName: "sparse", MetricType: "IP", Vector: []byte(input)}}
-		require.NoError(t, task.resolveCalcDistance(context.Background(), spec, nil))
+		require.NoError(t, task.parseCalcDistanceVector(spec))
 		assert.Equal(t, schemapb.DataType_SparseFloatVector, spec.refVectorType)
 		assert.Empty(t, spec.refVector)
 		assert.Equal(t, metric.IP, spec.MetricType)
@@ -264,10 +263,10 @@ func TestResolveCalcDistance_Float16InfRejected(t *testing.T) {
 	})
 	task := &queryCompiler{schema: schema}
 	spec := &calcDistanceSpec{CalcDistanceRequest: CalcDistanceRequest{FieldName: "vec", MetricType: "L2", Vector: []byte(`[1,2,3,1e20]`)}}
-	require.Error(t, task.resolveCalcDistance(context.Background(), spec, nil))
+	require.Error(t, task.parseCalcDistanceVector(spec))
 
 	spec = &calcDistanceSpec{CalcDistanceRequest: CalcDistanceRequest{FieldName: "vec", MetricType: "L2", Vector: []byte(`[1,2,3,4]`)}}
-	require.NoError(t, task.resolveCalcDistance(context.Background(), spec, nil))
+	require.NoError(t, task.parseCalcDistanceVector(spec))
 }
 
 func calcDistanceTask() (*queryCompiler, *calcDistanceSpec) {
@@ -555,4 +554,30 @@ func TestCalcDistanceInputErrors(t *testing.T) {
 	require.ErrorIs(t, err, merr.ErrParameterInvalid)
 	_, err = encodeCalcDistanceVector([]byte(`{"indices":[1],"values":[]}`), schemapb.DataType_SparseFloatVector, 0)
 	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+}
+
+func TestCalcDistanceReferenceValidation(t *testing.T) {
+	for _, tc := range []struct {
+		dim, metric, reason string
+	}{
+		{"invalid", "L2", "dimension resolution failed"},
+		{"0", "L2", "invalid dimension 0"},
+		{"2", "HAMMING", "metric_type HAMMING is not supported"},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			meta := searchCollection(t, 3)
+			meta.Schema.Fields[2].TypeParams[0].Value = tc.dim
+			q := queryCompiler{schema: meta.Schema, req: &QueryRequest{CalcDistance: &CalcDistanceRequest{
+				FieldName: "vec", MetricType: tc.metric, OutputName: "d", Expression: "id == 1",
+			}}}
+			err := q.prepareCalcDistanceSpec()
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			require.ErrorContains(t, err, tc.reason)
+		})
+	}
+
+	spec := &calcDistanceSpec{CalcDistanceRequest: CalcDistanceRequest{FieldName: "vec"}, refVectorType: schemapb.DataType_FloatVector, dim: 2}
+	err := spec.validateReference(typeutil.Float32ArrayToBytes([]float32{1}))
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, "got 4 bytes, want 8")
 }

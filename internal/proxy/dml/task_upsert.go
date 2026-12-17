@@ -268,10 +268,10 @@ func retrieveByPKs(ctx context.Context, t *UpsertTask, ids *schemapb.IDs, output
 			DBName: t.req.GetDbName(), CollectionName: t.collectionName, CollectionID: t.collectionID, OutputFields: outputFields,
 			Time:             queryclient.TimeSpec{ConsistencySpec: queryclient.ConsistencySpec{Level: commonpb.ConsistencyLevel_Strong}},
 			CollectReadUsage: t.queryUsage != nil,
+			Admission:        newDMLSlotAdmission(),
 			Wire:             queryclient.WireOptions{MeasureReturnedBytes: t.queryUsage != nil && t.req.GetPartialUpdate()},
 		},
 		Purpose: queryclient.UpsertRead, IDs: ids, Limit: typeutil.Unlimited,
-		RetryHooks:         upsertRetryHooks(),
 		ValidateReadSchema: func(read *schemaInfo) error { return t.upsertReadSchema(read, outputFields) },
 	}
 	req.Username, _ = dql.GetCurUserFromContext(ctx)
@@ -308,23 +308,27 @@ func retrieveByPKs(ctx context.Context, t *UpsertTask, ids *schemapb.IDs, output
 	return response.Result, response.ScanCost, nil
 }
 
-// RunDMLReadRetry supplies a serial slot-taking callback to its retry loop.
-// The DAG supplies the body of each attempt separately. Bridge those two
-// callbacks for this read only, keeping readiness and backoff outside the slot.
-func upsertRetryHooks() queryclient.RetryHooks {
-	var withSlot, attempt func(context.Context) error
-	return queryclient.RetryHooks{
-		WrapRetryLoop: func(ctx context.Context, loop func(context.Context) error) error {
-			return taskmodel.RunDMLReadRetry(ctx, func(ctx context.Context, read func(context.Context) error) error {
-				withSlot = read
-				return loop(ctx)
-			}, func(ctx context.Context) error { return attempt(ctx) })
-		},
-		WrapAttempt: func(ctx context.Context, run func(context.Context) error) error {
-			attempt = run
-			return withSlot(ctx)
-		},
-	}
+// Each upsert owns one serial admission. RunDMLReadRetry releases the
+// parent slot around the loop and lends it back only while read runs.
+type dmlSlotAdmission struct {
+	withSlot func(context.Context) error
+	read     func(context.Context) error
+}
+
+func newDMLSlotAdmission() queryclient.Admission {
+	return &dmlSlotAdmission{}
+}
+
+func (a *dmlSlotAdmission) AcquireLoop(ctx context.Context, loop func(context.Context) error) error {
+	return taskmodel.RunDMLReadRetry(ctx, func(ctx context.Context, withSlot func(context.Context) error) error {
+		a.withSlot = withSlot
+		return loop(ctx)
+	}, func(ctx context.Context) error { return a.read(ctx) })
+}
+
+func (a *dmlSlotAdmission) AcquireAttempt(ctx context.Context, run func(context.Context) error) error {
+	a.read = run
+	return a.withSlot(ctx)
 }
 
 // prepareUpsert prepares function outputs and shares read-based preparation

@@ -58,10 +58,7 @@ func queryStageTestTask() *queryCompiler {
 }
 
 func prepareQueryChain(c *queryCompiler) error {
-	if err := c.prepare(context.Background(), &CollectionMetadata{Schema: c.schema}); err != nil {
-		return err
-	}
-	return c.Prepare(c.req, c.schema, c.plan)
+	return c.prepare(context.Background(), &CollectionMetadata{Schema: c.schema})
 }
 
 func TestQueryChainCreatePlanPreservesArgumentsAndProjection(t *testing.T) {

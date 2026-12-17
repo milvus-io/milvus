@@ -23,44 +23,77 @@ step through wire finalization. It can run without Proxy tasks or a scheduler.
 
 ---
 
-## 2. Four-Layer Acyclic Package Architecture
+## 2. Five-layer package architecture
 
-Packages form a strict four-layer unidirectional dependency graph enforced by the Go compiler. No package under `internal/views/queryclient/...` or `internal/util/searchutil/agg` imports `internal/proxy/...`.
+An arrow points to a dependency. Each package may also use the contracts of
+lower layers directly. No lower layer imports its parent `queryclient`.
+Neither this tree nor `internal/util/searchutil/agg` imports Proxy packages.
 
 ```text
-internal/views/queryclient/dag      # Layer 1: Pure DAG engine (zero business/segcore/internalpb deps)
-  ├── types.go                      # NodeID, NodeKind, OutputMode, JoinPolicy, StepAction, NodeSpec,
-  │                                 # Node[T], Result[T], CostMerger, ExecContext, ExecConfig, RunResult
-  ├── ref.go                        # Ref[T] (graphID + slot), Inputs, Add, AddStream, AddInput,
-  │                                 # MustRead, ReadOptional, ReadExactlyOne, IsShared,
-  │                                 # NewFuncNode, MergeExactlyOne, NestedQueryNode
-  ├── builder.go                    # Builder and Build() static validation
-  ├── graph.go                      # Immutable Graph and Explain()
-  ├── executor.go                   # Single-scheduler O(V+E) Executor.Run, two-phase stream cancel,
-  │                                 # nesting depth/cycle guard, slot lending, RunWithRetry
-  ├── stream.go                     # WakeableStream contract, streamTracker, type-based leak guard
-  └── trace.go                      # ExecutionTrace, NodeTraceEvent and NodeProfile
-          ▲
-internal/views/queryclient/frame    # Layer 2: Canonical immutable frames, ReadBinding, ShardPlan,
-  ├── frame.go                      # ReadBinding, ExecutionMeta, QueryBatch/QueryFrame/QueryResponse,
-  │                                 # AnalyzerClient, StorageCostMerger
-  ├── search.go                     # SearchBatch/SearchFrame/SearchResponse, FieldBatch,
-  │                                 # PackedPlaceholder, ScoreInfo, node spec structs
-  ├── scan.go                       # ScanRuntime, RetainedScanRequest,
-  │                                 # SearchStreamBundle and QueryStreamHandle
-  ├── wire.go                       # WireSpec, SearchWireSpec, QueryWireSpec
-  ├── cursor.go                     # Search Iterator v2 cursor encoding/decoding
-  └── error.go                      # ToMilvusError public error normalization
-          ▲
-internal/views/queryclient/nodes    # Layer 3: Reusable execution nodes
-  │                                 # (depends only on dag, frame, internal/util/*, internal/agg,
-  │                                 # internal/util/searchutil/agg)
-          ▲
-internal/views/queryclient          # Layer 4: Request binding, compilers, graph assembly,
-                                    # read policy, shardScanner and client entry points
+5  queryclient   Public reads, admission, compilers, binding and transport
+       ↓
+4  plan          Logical graph, optimizer passes and physical lowering
+       ↓
+3  nodes         Reusable typed operators and scan consumers
+       ↓
+2  frame         Read schema, execution data, scanner interfaces and reports
+       ↓
+1  dag           Generic graph builder, scheduler, control flow and tracing
 ```
 
-Search aggregation computation lives in the proxy-independent package `internal/util/searchutil/agg` so `SearchAggNode` consumes it directly without depending on `internal/proxy`.
+`dag` has no Milvus query or storage semantics. `frame` provides
+`StorageCostMerger` and the scanner contracts. `nodes` and `plan` use those
+contracts without importing gRPC or `internal/views/viewerror`.
+`shardScanner` implements `frame.ScanRuntime` in the client package.
+
+### 2.1 Logical plans
+
+`LogicalBuilder` assigns stable IDs and records typed operators and edges in
+topological order. `Build` validates dependencies and infers output schemas.
+The frontend supplies parsed expressions, field demands and immutable
+operator specifications. Runtime handles and callbacks belong to `LowerEnv`.
+For example, `LogicalPostProcess` carries the prepared chain representation
+and projection while lowering rebuilds executable operators from `Repr`.
+
+| Read | Logical path |
+| --- | --- |
+| Search | `Embed → VectorScan → [Rerank] → [Sort] → [Highlight] → Project` |
+| HybridSearch | `Embed → VectorScan → Collapse → Rerank → [Highlight] → Project`. A single hybrid sub-request retains its path layout. |
+| Search aggregation | `Embed → VectorScan → SearchAgg → Project`. The wire node emits the aggregate layout. |
+| Search by primary key | `Lookup(SearchByPK) → Embed → VectorScan → Project`. The compact input determines the inner Search plan. |
+| Query and Upsert read | `ScalarScan → [GroupAgg] → [Sort] → [Slice] → Project → [PostProcess]`. Plain PK merge owns its page. Percentile aggregation owns its retained rescan and page. Post-processing requires a plain query. |
+| Query with an expression reference | `Lookup(CalcDistanceRef) → ScalarScan` followed by the main Query operators. A literal vector is already part of the main scan. |
+| Complex Delete | `ScalarScan → Project` with a complete raw batch as the physical output. |
+
+`FallbackPolicy` and `RecallPolicy` annotate the vector scan. They affect
+execution without adding result-dependent decisions to the logical graph.
+
+### 2.2 Optimization and lowering
+
+`plan.Optimize` works on a private graph copy and applies three ordered passes.
+
+1. `DeadNodeAndCSEPass` drops unreachable nodes and shares equivalent lookups
+   and embeddings whose inputs identify the same operation.
+2. `PartitionRouteAndPushdownPass` routes the original parsed predicates,
+   including each hybrid sub-request. It sets Search reduction offset to zero
+   before a final sort. A grouped query that sorts after aggregation keeps the
+   raw group layout until ordering and output remapping are complete.
+3. `ColumnPruningAndLateMaterializationPass` propagates output, reranking,
+   sort and highlight demands. It selects scan columns and inserts
+   `LogicalFetchFields` when needed. Single-path reranking consumes the
+   columns already present in the reduced scan. A retained fetch then reads
+   only the selected IDs. Hybrid reranking that needs fields can fetch them
+   before ranking and reuse the batch for final alignment. Inline columns
+   use hybrid assembly or reduced-field extraction when ranking changes row
+   order. Explicit requery policies can require a retained read even on
+   ID-only pages.
+
+`plan.Lower` builds one typed physical graph and exposes output references
+in logical output order. It chooses streaming or batch scans, selects reduction
+operators, expands the vector scan policies and appends wire finalization.
+Nested plans are built only when their controlling data is available.
+`ExplainSearch` stops at the optimized scan and formats its expression plan
+without executing the graph.
 
 ---
 
@@ -150,8 +183,13 @@ missing channel frontiers, including shards that returned no rows.
 | Layer | Responsibility and State | Failure / Fallback Contract |
 | --- | --- | --- |
 | **1. Scan** | `shardScanner` coordinates local retries with `shardViewQueryClient`. Stream setup and receive retries before output share the shard budget. A failed materialization can rebuild the stream with accumulated `RetryErrors` for failed-node exclusion and handoff bypass. | The runtime converts terminal errors through `ToMilvusError`. `QueryViewLoadError` probes load state only for `ErrQueryViewNotReady` or `ErrServiceUnavailable`. |
-| **2. Logical read** | `runWithPolicy` owns AutoLoad, up to three non-iterator metadata invalidations, inconsistent requery recovery, optimized Search fallback and serial recall evaluation. Each attempt builds a fresh `dag.Attempt`. | The outer allowance includes the initial attempt and up to nine more. Nested lookups and retained reads propagate failure to the parent. A canceled parent returns `context.Cause(ctx)`. Exhaustion preserves the last actual outcome. |
-| **3. Host** | `RetryHooks.WrapAttempt` schedules a fresh DQL task. Upsert combines `WrapRetryLoop` and `WrapAttempt` with `taskmodel.RunDMLReadRetry`. `ExecuteDQL` owns admission retries for individual items. | Readiness and retry backoff occupy no DQL worker or DML execution slot. Only the host can retry a mutation. |
+| **2. Logical read** | `readRunner` rebuilds an attempt for AutoLoad after `ErrCollectionNotLoaded`, a metadata refresh after `ErrQueryViewNotReady`, or a full DQL restart after `ErrInconsistentRequery`. | Ten attempts include the initial read. At most three non-iterator refreshes may invalidate metadata. A retained read propagates failure to its parent. Parent cancellation takes precedence via `context.Cause`. |
+| **3. Host** | `Admission.AcquireLoop` surrounds readiness, attempts and backoff. `AcquireAttempt` spans one admitted graph, decoding and completion reporting. | Proxy DQL enqueues a fresh task per attempt. Upsert delegates slot release and reacquisition to `taskmodel.RunDMLReadRetry`. Only the host can retry a mutation. |
+
+The request admission takes precedence over the client default. With no
+admission configured, `noopAdmission` executes callbacks synchronously.
+Fallback and recall are conditional graph edges within an admitted attempt.
+They do not consume restart budget.
 
 ### 4.2 Cost, Metering, and Metadata Separation
 
@@ -160,7 +198,8 @@ missing channel frontiers, including shards that returned no rows.
 | `RunResult.Cost` | Single successful DAG attempt | Aggregated via injected `CostMerger` (`frame.StorageCostMerger`). Failed attempts are discarded; `ActionSkip` adds zero; nested runs return only their net delta so parent graphs never double-count. |
 | Request-level `SearchUsage` | Logical Search / HybridSearch lifecycle | Recorded immediately as scan/requery reads complete (preserving retry accounting); reported once only on final uncancelled success; never overwritten by ground-truth recall runs. |
 | `QueryReadUsage` | Query / Percentile / DML read paths | Merges per-field validity bits before rounding up across initial and percentile-rescan rounds; checks integer overflow; distinguishes disabled metering, valid zero usage, and missing usage errors. `SplitReadBytes` runs in the host after wire finalization. |
-| `ExecutionMeta` | Final winning attempt | Records only the winning `ReadBinding`, `[]ShardPlan`, `ChannelSnapshots`, and feature flags; never polluted by failed attempts or recall evaluation. |
+| `ExecutionMeta` | Winning result | Carries the selected binding, plans, channel snapshots and feature flags. Search cost includes the winning ANN branch and its field reads. Search-by-PK also includes the lookup. |
+| `frame.ExecutionReport` | One admitted graph | Includes `PlanName`, `FallbackTriggered`, `FallbackInsufficient`, `RecallEvaluated`, `FeatureBits` and `ScanCost`. Traced requests include `LogicalExplain`, `PhysicalExplain` and the execution trace with nested `SubTrace` values. |
 
 ---
 
@@ -169,11 +208,11 @@ missing channel frontiers, including shards that returned no rows.
 ### 5.1 `ReadBinding`
 
 `resolveReadBinding` pins `DBName`, `ResolvedCollectionName`, `CollectionID`,
-`VChannels`, `PartitionIDs` and the exact `ReadSchema`, including version zero.
-The compiler consumes one binding generation for related reads. A refresh
-clears cached embeddings and packed PK inputs before compilation against the
-new schema. The primary result remains the reference if recall evaluation
-needs to retry.
+`VChannels`, explicit partition restrictions and the exact `ReadSchema`,
+including version zero. For partition-key collections, the optimizer routes
+predicates against an attempt-local binding before any scan sees it. Related
+reads share the same schema and snapshot. A refresh rebuilds embeddings and
+packed inputs against the new schema.
 
 The [read contract](query_client.md#read-binding-and-recovery) selects ordinary
 consistency sampling, scalar `BarrierMVCC`, an exact `MVCC` pair or retained
@@ -207,7 +246,7 @@ All frames and their embedded protobufs, slices, and maps are immutable once pub
 | `*frame.QueryBatch` | Raw `[]*internalpb.RetrieveResults`, all winning `[]ShardPlan` (distinguishing `nil` vs non-nil empty), `ChannelSnapshots` (covering all winning shards including empty shards via `max(Growing, Transform)`), `ReadBinding`, `QueryPurpose` (`QueryOrdinary`, `QueryRetained`, `QueryPercentile`, `QueryDML`), `ComputedResults`, completeness evidence, and `ReadUsage`. |
 | `*frame.QueryFrame` | Reduced `*internalpb.RetrieveResults`, `QueryMode` (`QueryPlain`, `QueryOrderBy`, `QueryGroupRaw`, `QueryGroupFinal`), `QueryMeta`, `ComputedResults`, `ElementLevel`/`ElementIndices`, and internal vs public mode flags. |
 | `*frame.FieldBatch` | Row-aligned column data carrying `FieldSource` (`FieldsFromReduce` for no-requery rerank or `FieldsFromRetainedRead` for retained requery) and PK/element identity. |
-| `*frame.PackedPlaceholder` | Immutable placeholder payload (`PlaceholderFromPK` or `PlaceholderFromEmbedding`) carrying `OrigNQ`, `ValidNQ`, `ValidData`, ordered `Paths []PackedPath` (each with `PlaceholderGroup` and updated `Nq`), and `ApplyToSearchRequest` (clones request before patching). |
+| `*frame.PackedPlaceholder` | Immutable placeholder payload (`PlaceholderFromPK` or `PlaceholderFromEmbedding`) carrying `OrigNQ`, `ValidNQ`, `ValidData`, ordered `SubPlaceholders` (each with `PlaceholderGroup` and updated `Nq`), and `ApplyToSearchRequest` (clones request before patching). |
 | `*frame.SearchStreamBundle` / `*frame.QueryStreamHandle` | Managed `dag.WakeableStream` handles exposing concurrent-safe `Close()` and `CloseAndMeta()` (guaranteed to drain/close before reading post-retry `[]ShardPlan`, `ChannelSnapshots`, and `FeatureBits`). Never embedded inside shareable frames. |
 | `frame.WireSpec` / `SearchWireSpec` / `QueryWireSpec` | Public wire finalization options (`IsIterator`, `GuaranteeTimestamp`, `SessionTs`, `Timezone`, `TimeFields`, `OnReduced`, `MeasureReturnedBytes`, `CalcDistanceOutputName`, `MaxOutputSize`, `LegacyGroupByWire`, etc.). |
 
@@ -221,6 +260,7 @@ All frames and their embedded protobufs, slices, and maps are immutable once pub
 | --- | --- | --- | --- | --- |
 | `MergeExactlyOne[T]` | `dag` | `JoinExactlyOne` / Materialized | Mutually exclusive `Ref[T]` branches → `T` | Merges exclusive routed branches via `dag.ReadExactlyOne`; fails if >=2 branches become active. |
 | `NestedQueryNode[Out]` | `dag` | `JoinAll` / Materialized | Upstream inputs → `Out` | Executes a dynamically built child `*dag.Graph` on the same `Executor`; propagates span context, nesting depth/cycle guard, caller pool slot, net `Cost`, and `SubTrace`. |
+| `SearchFallbackCheckNode` | `nodes` | `JoinAll` / Materialized | `*SearchFrame` → `*SearchFrame` | Tests reduced top-k and the final hit window. Routes to fallback or the exclusive merge. |
 | `NewEmptySearchResponseFunc` | `nodes` | `JoinAll` / Materialized | `*PackedPlaceholder` → `*milvuspb.SearchResults` | Builds a standard zero-hit Search response for all-null Search-by-PK inputs (`NumQueries = OrigNQ`, `TopK = 0`, zero `Topks`, typed empty `Ids`). |
 | `ReducedFieldExtractFunc` | `nodes` | `JoinAll` / Materialized | `*SearchFrame` → `*FieldBatch` | Extracts a `*FieldBatch` (`FieldsFromReduce`) from already-reduced search hits on no-requery rerank paths. |
 
@@ -247,6 +287,7 @@ All frames and their embedded protobufs, slices, and maps are immutable once pub
 | Node | Input → Output | Responsibilities |
 | --- | --- | --- |
 | `SearchReduceNode` | `*SearchBatch` → `*SearchFrame` | Reduces single-path or per-subrequest Hybrid (`IsAdvanced = len(SubReqs) > 0`, including single-subrequest Hybrid) across shards; supports `reduceOffset=0` for downstream OrderBy; preserves per-path `ScoreInfo`, `AllSearchCount`, and field names. |
+| `RecallComputeNode` | Selected and ground-truth `*SearchFrame` → `*SearchFrame` | Computes per-query recall on an owned copy of the selected hits. Preserves the selected binding, feature bits and scan cost. |
 | `ElementCollapseNode` | `*SearchFrame` → `*SearchFrame` | Preserves `(PK, elementIndex)` identity when all Hybrid sub-searches are element-level on the same parent struct; otherwise collapses element hits to document level (`max`/`sum`/`avg`/top-k) using runtime metric direction and `ScoreRewritten`. |
 | `SearchAggNode` | `*SearchFrame` → `*SearchFrame` (`SearchAgg`) | Uses `internal/util/searchutil/agg` to build nested `AggBuckets`, per-NQ `AggTopks`, zeroed `Topks`, and preserved `AllSearchCount`. Downstream `SearchProjectNode` physical pruning, `HighlightNode`, and `ResultSizeInsufficient` checks are bypassed in `SearchAgg` mode. |
 | `ScoreRerankNode` | `*SearchFrame` → `*SearchFrame` | Classic protobuf fusion and reranking: legacy RRF / Weighted multi-path fusion and `FunctionScore` (Decay, Boost, Model Rerank). |
@@ -272,60 +313,107 @@ All frames and their embedded protobufs, slices, and maps are immutable once pub
 
 | Node | Input → Output | Responsibilities and Boundaries |
 | --- | --- | --- |
-| `PackPlaceholderNode` | `*QueryResponse` → `*PackedPlaceholder` | Converts Search-by-PK lookup rows into a `*PackedPlaceholder`: verifies no missing PKs, reorders vectors/BM25 text to match request ID order, packs `PlaceholderGroup` and `ValidData`. Routes via `ActionJump`: `Jump(empty)` when all inputs are null (`len(ValidData) > 0 && ValidNQ == 0`), otherwise `Jump(main, expand)`. |
-| `ExpandNullVectorsNode` | `*milvuspb.SearchResults` + `*PackedPlaceholder` → `*milvuspb.SearchResults` | Restores original `NumQueries`, `Topks`, and non-empty `AggTopks` slots (inserting `0` for null inputs without inserting synthetic hit rows) after `ResultSizeInsufficient` evaluation. Returns `ActionSkip` when `len(ValidData) == 0`. |
+| `PackPlaceholderNode` | `*QueryResponse` → `*PackedPlaceholder` | Verifies the requested PKs, restores the input order and packs vectors or BM25 text with `ValidData`. All-NULL input selects `empty`. Other inputs select `main` and supply the expansion mask for a new page. |
+| `ExpandNullVectorsNode` | `*milvuspb.SearchResults` + `*PackedPlaceholder` → `*milvuspb.SearchResults` | Restores original `NumQueries`, `Topks` and any `AggTopks` or `Recalls` after `ResultSizeInsufficient` evaluation. NULL positions receive zero without adding hit rows. Returns `ActionSkip` when `len(ValidData) == 0`. |
 | `SearchProjectNode` | `*SearchFrame` → `*SearchFrame` | Internal logical projection: prunes temporary rerank/highlight columns against `translatedOutputFields`, reconstructs `ArrayOfStruct` fields, ensures explicit PK column presence, and sets `OutputFields`, `CollectionName`, and `PrimaryFieldName`. Produces a clean internal `*SearchFrame` reusable by nested queries; skips physical pruning in `SearchAgg` mode. |
 | `SearchWireFinalizeNode` | `*SearchFrame` → `*frame.SearchResponse` | Outermost Search wire boundary: encodes Iterator v2 cursor (from unrounded scores, PK, and element index) → `RoundSearchScores` → initial `SessionTs` → `Geometry` WKB→WKT conversion (including GroupBy columns, strictly before legacy singular GroupBy downgrade) → `Timestamptz` formatting/extraction → optional legacy GroupBy wire downgrade → logical returned-byte measurement. |
 | `QueryWireFinalizeNode` | `*QueryFrame` → `*frame.QueryResponse` | Outermost Query wire boundary: converts to `*milvuspb.QueryResults`, converts `ElementIndices`, fills empty-page stored columns (`FillRetrieveResultIfEmpty`) before appending `ComputedResults`, converts `Geometry` WKB→WKT, rewrites synthetic `calc_distance` column (`RewriteCalcDistanceColumn`) and appends its name only when present, reconstructs `ArrayOfStruct` fields and preserves zero-FieldID computed output names in `OutputFields`, invokes `OnReduced`, sets initial iterator `SessionTs`, formats `Timestamptz` fields, enforces `MaxOutputSize` when configured (e.g., PostProcess queries), and measures logical returned bytes. Raw secondary reads set `Requery: true` and consume the internal columns from `frame.QueryResponse`. |
 
 ---
 
-## 7. Client orchestration and host integration
+## 7. Execution paths and host integration
 
-### Secondary reads
+### 7.1 Search policy
 
-- Search-by-PK calls the client's `Query` with the parent binding to fetch
-  source vectors or BM25 text. `PackPlaceholderNode` routes all-null input to
-  the empty response. Otherwise `NestedQueryNode` executes the compact ANN
-  graph and `ExpandNullVectorsNode` restores the original positions, including
-  `AggTopks`. `MergeExactlyOne` selects the active result.
-- Expression-based `calc_distance` resolves its reference vector through the
-  same client's `Query` inside the parent attempt. A literal vector needs no
-  lookup. Retained field fetches reuse the upstream `ExecutionMeta`.
-- Exact percentile uses the scanner's retained-plan path for the rescan.
-  Each winning plan supplies its own planned retrieve payload. Both rounds
-  contribute to the same unrounded `QueryReadUsage`.
+With fallback and recall enabled, the physical control flow is as follows.
 
-These operations never call back into Proxy admission. The outer Search or
-Query attempt owns recovery if a secondary read fails.
+```text
+request → embedding → opt_search
+                           ↓
+                      check_limit ──→ fallback
+                           ↓             │
+                         merge ←─────────┘
+                           ↓
+                      recall_check ──→ recall_gt
+                           │    │          ↓
+                           │    └─→ recall_compute
+                           ↓               │
+                     recall_merge ←────────┘
+                           ↓
+                       [highlight] → end → search_wire
+```
 
-### Operations outside an individual graph
+The embedding output feeds all selected scans. Each branch ends after
+reduction, ranking, field alignment and any ordering. The fallback test uses
+the ordinary top-k minus offset or the final hybrid rank limit. A short page
+from a reduced top-k scan selects one unoptimized search. `MergeExactlyOne`
+chooses the result. The optional recall check evaluates a caller request or
+the winner's recall flag. Only eligible single-path searches run ground truth.
+Aggregate search uses bucket counts and skips these branches.
 
-- `searchExecution.onSuccess` disables the optimization for an insufficient
-  reduced top-k result when result-limit checking is enabled. Fallback reuses
-  the binding and its prepared inputs. A requested non-hybrid recall pass
-  follows the successful primary result, skips all-null PK input and uses an
-  unoptimized ground-truth graph. `computeRecall` attaches the comparison to
-  the primary response.
-- `ExplainSearch` uses the single-path compiler in plan-only mode and skips
-  the executor, queue, worker RPCs and model calls.
-- `Statistics` delegates loaded partitions to `shardScanner`. The host combines
-  those counts with metadata counts for unloaded partitions.
-- Complex Delete consumes the complete raw batch after `RequireCompleteBatchNode`.
-  The scanner preserves `HasMoreResult` even on zero-row unmetered responses.
-  The host deduplicates keys and owns all writes. Upsert validates the read
-  schema and uses the winning channel snapshots for CAS.
+`HighlightNode`, `SearchProjectNode` and `SearchWireFinalizeNode` consume the
+winning page once. Only the first scan asks workers to collect execution
+feature bits. The graph cost includes all executed branches. The result cost
+excludes discarded candidates and ground truth.
+
+A serial read can carry a `SearchRecovery` checkpoint across a genuine error.
+Once fallback is selected, a new binding keeps optimization disabled. A
+refresh or reload during ground truth preserves the winner and its output
+descriptors while compiling a fresh reference scan. An inconsistent retained
+read discards the selection and restarts the read.
+
+### 7.2 Secondary reads
+
+- `LookupSearchByPK` runs a raw Query graph to fetch vectors or BM25 text
+  under the parent binding. `PackPlaceholderNode` restores input order and
+  compacts NQ. All-NULL input selects `NewEmptySearchResponseFunc` without
+  ANN work. Otherwise `NestedQueryNode(main)` executes the optimized compact
+  Search graph, including any fallback and recall. `ExpandNullVectorsNode`
+  restores `Topks`, `AggTopks` and `Recalls` before the exclusive merge.
+  If ground truth needs a new binding, the checkpoint retains the selected
+  page's NULL mask and lookup cost. `RecallComputeNode` aligns hit counts
+  by original input position and produces recalls in the selected page's
+  compact order. An all-NULL reference lookup supplies empty ground truth
+  without an ANN scan. Expansion always uses the selected page's mask.
+- `LookupCalcDistanceRef` lowers to `ref_lookup → extract_ref → main_query`.
+  The reference scan is limited to two rows. Extraction merges the batch,
+  requires exactly one non-NULL vector and validates its type and dimension.
+  Only then does `NestedQueryNode(main_query)` compile the main scan with the
+  reference bytes. Both scans use the same `ReadBinding`. A literal vector
+  runs directly in the main graph.
+- Retained field fetches and exact percentile rescans call `ScanRetained`
+  with the winning plans. Percentile rounds contribute to the same unrounded
+  `QueryReadUsage`. All child reads propagate errors to the owning attempt.
+
+### 7.3 Reporting and related operations
+
+`SearchObserver.OnReport` fires after the executor drains and before the host
+releases admission. Policy flags persist across a read restart, including
+a failed fallback. Proxy counts each event once across admissions.
+The observer sees the compact ANN page for scheduler metrics, or no page on
+failure or an all-NULL lookup. The public result has the expanded logical
+shape and its own report without a response pointer. `OnTrace` receives the
+winning stages in graph order when requested.
+
+Complex Delete consumes raw shards after `RequireCompleteBatchNode` checks
+truncation and status, including empty shards. Each accepted shard reports
+retrieve count, remote bytes and total bytes. The host deduplicates keys and
+owns writes. Upsert validates the read schema and uses channel snapshots for
+CAS. `Statistics` delegates loaded partitions to `shardScanner`. The host
+combines these counts with metadata for unloaded partitions.
 
 ---
 
 ## 8. Key Packages
 
-- **DAG engine:** `internal/views/queryclient/dag/{types,ref,builder,graph,executor,stream,trace}.go`
-- **Canonical frames and contracts:** `internal/views/queryclient/frame/{frame,search,scan,wire,cursor,error}.go`
-- **Execution nodes:** `internal/views/queryclient/nodes/{query,query_post_process,query_scan,query_wire,aggregate,complete,search,search_scan,search_reduce,search_agg,search_fields,search_order,search_project,search_wire,element_collapse,rerank,highlight,embedding,search_by_pk,scan,wire_fields}.go`
-- **Shared search aggregation:** `internal/util/searchutil/agg/`
-- Client contracts and recovery live in `internal/views/queryclient/{client,request,binding,policy,error}.go`.
-- The graph builders and secondary reads live in `internal/views/queryclient/{search,search_by_pk,search_requery,query,query_reduction,calc_distance,explain}.go`.
+- `internal/views/queryclient/dag/` contains typed refs, the graph builder, executor, stream tracker and tracing.
+- `internal/views/queryclient/frame/` defines the data frames, scanner contracts, reports and wire specifications.
+- `internal/views/queryclient/nodes/` implements physical operators. Search aggregation uses `internal/util/searchutil/agg/`.
+- `internal/views/queryclient/plan/{ir,ir_nodes,schema,explain,path}.go` define logical nodes and graph inspection.
+- `internal/views/queryclient/plan/{optimize,opt_cse,opt_pushdown,opt_columns}.go` implement the optimizer passes.
+- `internal/views/queryclient/plan/{lower,lower_search,lower_policy,lower_pk,lower_query}.go` build the physical graphs.
+- Client contracts and recovery live in `internal/views/queryclient/{client,request,admission,binding,policy,execution,error}.go`.
+- The frontends and secondary reads live in `internal/views/queryclient/{search,search_plan,search_compile,search_by_pk,search_requery,query,query_compile,calc_distance,explain}.go`.
 - The private scanner lives in `internal/views/queryclient/{scanner,shard_scanner,shard_client,adaptive_shard_client,shard_reduce,statistics}.go`.
 - Proxy wiring lives in `internal/distributed/proxy/query_view_client.go` and `internal/proxy/{query_view_client,impl,execute_dql}.go`.
 - Host tasks live in `internal/proxy/dql/{task_query,task_search,task_statistic,explain}.go` and `internal/proxy/dml/{task_delete,task_upsert}.go`.

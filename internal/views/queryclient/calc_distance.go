@@ -24,6 +24,9 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
+	"github.com/milvus-io/milvus/internal/views/queryclient/nodes"
+	"github.com/milvus-io/milvus/internal/views/queryclient/plan"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
@@ -39,9 +42,10 @@ type calcDistanceSpec struct {
 	vectorField   *schemapb.FieldSchema
 	refVector     []byte
 	refVectorType schemapb.DataType
+	dim           int64
 }
 
-func (t *queryCompiler) prepareCalcDistance(ctx context.Context, b *boundRead) error {
+func (t *queryCompiler) prepareCalcDistanceSpec() error {
 	req := t.req.CalcDistance
 	if req == nil {
 		return nil
@@ -56,9 +60,10 @@ func (t *queryCompiler) prepareCalcDistance(ctx context.Context, b *boundRead) e
 		return merr.WrapErrParameterInvalidMsg("%s requires exactly one vector or expression", CalcDistanceKey)
 	}
 	spec := &calcDistanceSpec{CalcDistanceRequest: *req}
-	if err := t.resolveCalcDistance(ctx, spec, b); err != nil {
+	if err := t.parseCalcDistanceVector(spec); err != nil {
 		return err
 	}
+	t.distance = spec
 	return t.applyCalcDistanceToPlan(spec)
 }
 
@@ -128,10 +133,9 @@ func (t *queryCompiler) applyCalcDistanceToPlan(spec *calcDistanceSpec) error {
 	return nil
 }
 
-// resolveCalcDistance validates the spec against the collection schema and, for
-// the expression input form, resolves the reference vector by running an
-// internal query. It must run after the schema is known.
-func (t *queryCompiler) resolveCalcDistance(ctx context.Context, spec *calcDistanceSpec, b *boundRead) error {
+// parseCalcDistanceVector validates both forms without reading data. Only
+// literal vectors are available until the reference scan finishes.
+func (t *queryCompiler) parseCalcDistanceVector(spec *calcDistanceSpec) error {
 	// find and validate the target vector field
 	var vectorField *schemapb.FieldSchema
 	for _, field := range t.schema.GetFields() {
@@ -171,42 +175,39 @@ func (t *queryCompiler) resolveCalcDistance(ctx context.Context, spec *calcDista
 	spec.vectorField = vectorField
 	spec.refVectorType = vectorField.GetDataType()
 
-	// resolve reference vector: expression form runs an internal query
+	spec.dim = dim
 	if spec.Expression != "" {
-		refVec, err := t.resolveExpressionVector(ctx, b, spec.Expression, vectorField, dim)
-		if err != nil {
-			return err
-		}
-		spec.refVector = refVec
-		spec.Expression = ""
-	} else {
-		refVec, err := encodeCalcDistanceVector(spec.Vector, spec.refVectorType, dim)
-		if err != nil {
-			return err
-		}
-		spec.refVector = refVec
+		return nil
 	}
+	spec.refVector, err = encodeCalcDistanceVector(spec.Vector, spec.refVectorType, dim)
+	if err != nil {
+		return err
+	}
+	return spec.validateReference(spec.refVector)
+}
+
+func (spec *calcDistanceSpec) validateReference(vector []byte) error {
 	// validate the byte length against the expected encoding of the field type
-	if expected, fixed := expectedRefVectorBytesLen(spec.refVectorType, dim); fixed && int64(len(spec.refVector)) != expected {
+	if expected, fixed := expectedRefVectorBytesLen(spec.refVectorType, spec.dim); fixed && int64(len(vector)) != expected {
 		return merr.WrapErrParameterInvalidMsg("%s.vector dimension does not match field %s: got %d bytes, want %d",
-			CalcDistanceKey, spec.FieldName, len(spec.refVector), expected)
+			CalcDistanceKey, spec.FieldName, len(vector), expected)
 	}
 	// An empty canonical encoding IS the valid all-zero sparse vector (the
 	// dense types above always decode to a non-empty payload because dim > 0),
 	// so the empty-vector check applies only to the fixed-dimension types.
-	if spec.refVectorType != schemapb.DataType_SparseFloatVector && len(spec.refVector) == 0 {
+	if spec.refVectorType != schemapb.DataType_SparseFloatVector && len(vector) == 0 {
 		return merr.WrapErrParameterInvalidMsg("%s.vector must not be an empty vector", CalcDistanceKey)
 	}
 	// a reference vector containing NaN/Inf would poison the whole distance
 	// column regardless of metric; reject it up front
-	if err := validateRefVectorValues(spec.refVector, spec.refVectorType); err != nil {
+	if err := validateRefVectorValues(vector, spec.refVectorType); err != nil {
 		return err
 	}
 	// a zero-norm dense reference vector would produce NaN for every row under
 	// COSINE (CosineImplPure divides by sqrt(normA*normB)); reject it up front
 	// so the caller gets an explicit error instead of a silent all-NaN column
 	if spec.MetricType == metric.COSINE {
-		if err := validateCosineRefVector(spec.refVector, spec.refVectorType); err != nil {
+		if err := validateCosineRefVector(vector, spec.refVectorType); err != nil {
 			return err
 		}
 	}
@@ -405,22 +406,47 @@ func encodeCalcDistanceVector(input json.RawMessage, dataType schemapb.DataType,
 	}
 }
 
-// Resolve a reference directly on the selected read. In particular, a
-// partition-key expression here must not widen the parent's partition set.
-func (t *queryCompiler) resolveExpressionVector(ctx context.Context, b *boundRead, expr string, field *schemapb.FieldSchema, dim int64) ([]byte, error) {
-	response, err := t.client.Query(ctx, &QueryRequest{
+func (q *queryCompiler) distanceLookup(b *boundRead) plan.LogicalLookup {
+	d := q.distance
+	return plan.LogicalLookup{
+		Purpose: plan.LookupCalcDistanceRef, DBName: b.DBName, CollectionName: q.req.CollectionName,
+		Expr: d.Expression, PrimaryField: q.pk, TargetField: d.FieldName,
+		OutputFields: []string{d.FieldName}, Username: q.req.Username,
+		CalcDistance: &plan.CalcDistanceLookupSpec{FieldName: d.FieldName, MetricType: d.MetricType, OutputName: d.OutputName},
+	}
+}
+
+// The reference scan inherits the main scan's partition selection. Its own
+// predicate never widens that selection or initiates another read loop.
+func (q *queryCompiler) referencePlan(ctx context.Context, b *boundRead, lookup *plan.LogicalLookup) (frame.CompiledQueryPlan, error) {
+	ref := queryCompiler{req: &QueryRequest{
 		ReadRequest: ReadRequest{
-			DBName: b.DBName, CollectionName: t.req.CollectionName,
-			OutputFields: []string{field.GetName()}, Timezone: t.timezone,
-			Wire: WireOptions{Raw: true},
+			DBName: lookup.DBName, CollectionName: lookup.CollectionName,
+			OutputFields: lookup.OutputFields, Timezone: q.timezone, Wire: WireOptions{Raw: true},
 		},
-		Filter: Filter{Expr: expr}, Limit: 2, Username: t.req.Username,
-		parent: b,
+		Filter: Filter{Expr: lookup.Expr}, Limit: 2, Username: lookup.Username,
+	}}
+	if err := ref.prepare(ctx, &CollectionMetadata{Schema: q.schema}); err != nil {
+		return frame.CompiledQueryPlan{}, err
+	}
+	request, err := ref.compile(ctx, b, nil)
+	return frame.CompiledQueryPlan{Request: request}, err
+}
+
+func (q *queryCompiler) extractCalcDistanceRef(ctx context.Context, lookup *plan.LogicalLookup, batch *frame.QueryBatch) ([]byte, error) {
+	d := q.distance
+	result, err := nodes.ReduceRetainedRequery(ctx, batch, frame.QueryWireSpec{
+		OutputFieldIDs: []int64{d.vectorField.GetFieldID()}, OutputFields: lookup.OutputFields,
+		CollectionName: lookup.CollectionName, PrimaryFieldName: lookup.PrimaryField.GetName(),
 	})
 	if err != nil {
 		return nil, err
 	}
-	return extractExpressionVector(response.Result, field.GetFieldID(), field.GetName(), dim)
+	vector, err := extractExpressionVector(result.Result, d.vectorField.GetFieldID(), lookup.TargetField, d.dim)
+	if err != nil {
+		return nil, err
+	}
+	return vector, d.validateReference(vector)
 }
 
 func extractExpressionVector(queryResult *milvuspb.QueryResults, fieldID int64, outputField string, dim int64) ([]byte, error) {

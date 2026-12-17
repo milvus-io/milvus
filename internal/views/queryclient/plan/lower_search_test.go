@@ -187,7 +187,7 @@ func TestLowerSearchShapes(t *testing.T) {
 			require.Equal(t, []int64{2}, data.Topks)
 			require.False(t, resp.ResultSizeInsufficient)
 			if tc.byField {
-				require.Equal(t, []dag.NodeID{"hybrid_search_reduce", "element_best_collapse", "organize_rank_data", "rerank", "organize_result"}, traced)
+				require.Equal(t, []dag.NodeID{"hybrid_search_reduce", "element_best_collapse", "requery", "organize_rank_data", "rerank", "organize_result", "end"}, traced)
 			}
 		})
 	}

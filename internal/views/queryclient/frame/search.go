@@ -26,6 +26,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/chain"
 	"github.com/milvus-io/milvus/internal/util/function/highlight"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/internal/views/queryclient/dag"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -71,12 +72,20 @@ const (
 	SearchAgg
 )
 
+// SearchTrace retains diagnostic stage values only when the caller requests
+// them. It follows the winning branch and is released after projection.
+type SearchTrace struct {
+	IDs    []dag.NodeID
+	Values []any
+}
+
 // SearchFrame.Results is in sub-request order until fusion, then contains
 // one result. IDs and ElementIndices jointly identify rows. Aggregate mode
 // uses AggBuckets and AggTopks in place of ordinary hits.
 type SearchFrame struct {
 	ExecutionMeta
 	SearchLayout
+	Trace          *SearchTrace
 	Mode           SearchMode
 	Results        []*schemapb.SearchResultData
 	AllSearchCount int64  // recorded before reranking
@@ -122,6 +131,7 @@ func InsufficientSearchHits(topks []int64, limit int64) bool {
 }
 
 type SearchResponse struct {
+	Report ExecutionReport
 	ExecutionMeta
 	Result        *milvuspb.SearchResults
 	ReturnedBytes uint64

@@ -207,7 +207,7 @@ func (t *QueryTask) Run(ctx context.Context, enqueue func(taskmodel.Task) error)
 	// Start every attempt from the features of the original request. A retired
 	// schema may have classified the projection differently.
 	requestFeatures := t.features
-	t.input.RetryHooks.WrapAttempt = func(ctx context.Context, run func(context.Context) error) error {
+	t.input.Admission = queryclient.AdmissionFunc(func(ctx context.Context, run func(context.Context) error) error {
 		ctx, finish := extension.BeginDQLAttempt(ctx)
 		defer finish()
 		task := &QueryTask{
@@ -222,7 +222,7 @@ func (t *QueryTask) Run(ctx context.Context, enqueue func(taskmodel.Task) error)
 			}
 			return run(ctx)
 		}})
-	}
+	})
 	if err := t.Execute(ctx); err != nil {
 		return err
 	}
@@ -334,7 +334,7 @@ func (t *QueryTask) Execute(ctx context.Context) error {
 	if t.viewQueryClient == nil {
 		return merr.WrapErrServiceInternalMsg("view query client is not initialized")
 	}
-	if t.input.RetryHooks.WrapAttempt == nil && t.collectFeatures {
+	if t.input.Admission == nil && t.collectFeatures {
 		defer t.features.HitAll()
 	}
 	response, err := t.viewQueryClient.Query(ctx, t.input)

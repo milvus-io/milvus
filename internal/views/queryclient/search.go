@@ -17,265 +17,152 @@
 package queryclient
 
 import (
-	"cmp"
 	"context"
 	"slices"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/queryclient/dag"
 	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
-	"github.com/milvus-io/milvus/internal/views/queryclient/nodes"
-	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/internal/views/queryclient/plan"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-// A successful result may require one more physical search. Keep only values
-// that belong to the current binding. A schema refresh starts from the user's
-// original inputs, while disabling optimized search is irreversible.
-type searchExecution struct {
-	client           *viewQueryClient
-	req              *SearchRequest
-	bound            *boundRead
-	routed           *searchCompiler
-	optimized        bool
-	fallback         bool
-	primary          *frame.SearchResponse
-	result           *frame.SearchResponse
-	packed, embedded *frame.PackedPlaceholder
-}
-
 func (c *viewQueryClient) Search(ctx context.Context, req *SearchRequest) (*frame.SearchResponse, error) {
-	s, err := c.newSearchExecution(req, false)
-	if err != nil {
+	if err := req.validateSearch(false); err != nil {
 		return nil, err
 	}
-	policy := readPolicy{
-		readSpec:   readSpec{ReadRequest: &req.ReadRequest, kind: searchRead, predicates: s.route},
-		RetryHooks: req.RetryHooks, build: s.build, onSuccess: s.onSuccess,
-	}
+	c = c.withTrace(req.TraceEnabled)
+	kind := searchRead
+	report := frame.ExecutionReport{PlanName: "search"}
 	if typeutil.GetSizeOfIDs(req.IDs) > 0 {
-		// The lookup selects the source vectors before the ANN predicate is
-		// applied. Route the ANN scan after packing, using the same snapshot.
-		policy.kind, policy.predicates = QueryRead, nil
+		// Resolve the source vectors before applying the ANN predicate.
+		kind, report.PlanName = QueryRead, "search_by_pk"
 	}
-	_, err = c.runWithPolicy(ctx, policy)
-	// Even a failed or budget-limited fallback counts as a retry. The normal
-	// success callback has already reported it before scheduling recall.
-	s.finishFallback(err == nil && s.result.ResultSizeInsufficient)
+	var response *frame.SearchResponse
+	var recovery plan.SearchRecovery
+	_, err := c.runWithPolicy(ctx, readPolicy{
+		readSpec: readSpec{ReadRequest: &req.ReadRequest, kind: kind},
+		build: func(ctx context.Context, _ int, b *boundRead) (dag.Attempt, error) {
+			// Policy events span the read, even when a view refresh interrupts
+			// fallback or ground truth. The page belongs to this attempt only.
+			var compact *frame.SearchResponse
+			env := c.lowerEnv(b, req.Wire)
+			env.Recovery, env.TraceEnabled = &recovery, req.TraceEnabled
+			env.OnFallback = func(short bool) {
+				report.FallbackTriggered, report.FallbackInsufficient = true, short
+			}
+			env.OnRecall = func() { report.RecallEvaluated = true }
+			if trace := req.Observer.OnTrace; env.TraceEnabled && trace != nil {
+				env.OnTrace = func(ctx context.Context, _ string, ids []dag.NodeID, values []any) {
+					trace(ctx, searchTraceName(ids), ids, values)
+				}
+			}
+			var logical *plan.LogicalGraph
+			var err error
+			if kind == QueryRead {
+				env.OnPackedSearch = func(r *frame.SearchResponse) { compact = r }
+				logical, err = c.searchByPK(b, req, &env)
+			} else {
+				logical, env, err = c.searchPlan(ctx, b, req, env)
+			}
+			if err != nil {
+				return dag.Attempt{}, err
+			}
+			physical, err := lowerPlan(logical, env, &report)
+			if err != nil {
+				return dag.Attempt{}, err
+			}
+			return dag.Attempt{Graph: physical.Graph, Decode: func(run *dag.RunResult) error {
+				r, err := dag.MustRead(run, physical.Outputs[0].Search)
+				if err != nil {
+					return err
+				}
+				response = searchResult(r, report, run.Trace, recovery.LookupCost)
+				if kind == searchRead {
+					compact = response
+				} else if compact != nil {
+					// Expose the compact ANN page with the same cost and report.
+					page := *response
+					page.Result = compact.Result
+					compact = &page
+				}
+				return nil
+			}, OnFinish: func() {
+				if observe := req.Observer.OnReport; observe != nil {
+					snapshot := report
+					if response != nil {
+						snapshot = response.Report
+						snapshot.Response = compact
+					}
+					observe(ctx, snapshot)
+				}
+			}}, nil
+		},
+	})
 	if err != nil {
 		return nil, err
-	}
-	if s.primary != nil {
-		if err := computeRecall(s.primary.Result.GetResults(), s.result.Result.GetResults()); err != nil {
-			return nil, err
-		}
-		s.result = s.primary
 	}
 	if meter := querymeter.SearchUsageFromContext(ctx); meter != nil {
-		meter.SetResultSchema(s.result.Binding.ReadSchema)
+		meter.SetResultSchema(response.Binding.ReadSchema)
 	}
-	return s.result, nil
+	return response, nil
 }
 
-func (s *searchExecution) compiler() *searchCompiler {
-	req := *s.req
-	req.SubRequests = slices.Clone(req.SubRequests)
-	return &searchCompiler{client: s.client, request: &req, analyzer: s.client.cfg.AnalyzerClient}
+// A PK lookup can produce a compact ANN page and an expanded logical
+// result. Only the selected page and lookup contribute to response cost.
+// The run cost also includes discarded candidates and ground truth.
+func searchResult(r *frame.SearchResponse, report frame.ExecutionReport, trace *dag.ExecutionTrace, lookupCost segcore.StorageCost) *frame.SearchResponse {
+	out := *r
+	out.ScanCost.ScannedTotalBytes += lookupCost.ScannedTotalBytes
+	out.ScanCost.ScannedRemoteBytes += lookupCost.ScannedRemoteBytes
+	report.FeatureBits, report.ScanCost, report.Trace = out.FeatureBits, out.ScanCost, trace
+	report.FallbackInsufficient = report.FallbackTriggered && out.ResultSizeInsufficient
+	out.Report = report
+	return &out
 }
 
-func (s *searchExecution) route(ctx context.Context, meta *CollectionMetadata) ([]*planpb.Expr, error) {
-	t := s.compiler()
-	if err := t.prepare(ctx, meta); err != nil {
-		return nil, err
-	}
-	s.routed = t
-	return t.predicates, nil
-}
-
-// Partition routing already compiled the predicates and chose their fields.
-// Reuse that exact compiler once, and only against the matching schema.
-func (s *searchExecution) prepare(ctx context.Context, meta *CollectionMetadata) (*searchCompiler, error) {
-	t := s.routed
-	s.routed = nil
-	if t != nil && t.schema == meta.Schema {
-		return t, nil
-	}
-	t = s.compiler()
-	if err := t.prepare(ctx, meta); err != nil {
-		return nil, err
-	}
-	return t, nil
-}
-
-func (s *searchExecution) build(ctx context.Context, _ int, b *boundRead) (dag.Attempt, error) {
-	if b != s.bound {
-		// A refresh invalidates all schema-dependent inputs. A successful
-		// primary page remains the reference while the ground truth retries.
-		s.bound, s.packed, s.embedded = b, nil, nil
-	}
-	if typeutil.GetSizeOfIDs(s.req.IDs) > 0 {
-		return s.buildPK(ctx, b)
-	}
-	t, err := s.prepare(ctx, b.collection)
+func (c *viewQueryClient) searchPlan(ctx context.Context, b *boundRead, req *SearchRequest, env plan.LowerEnv) (*plan.LogicalGraph, plan.LowerEnv, error) {
+	b, opt := b.forPlan(ctx)
+	t, err := c.prepareSearch(ctx, b, req)
 	if err != nil {
-		return dag.Attempt{}, err
+		return nil, env, err
 	}
-	t.bind(ctx, b, s.optimized && s.primary == nil, s.primary != nil)
-	graph, out, err := t.graph(b, s.embedded)
-	return s.attempt(ctx, graph, out, dag.Ref[*frame.PackedPlaceholder]{}), err
+	t.bind(ctx, b)
+	env.Binding, env.OptimizeContext = b.ReadBinding, opt
+	env.BuildSearchPlan, env.RequeryFunc = t.compileSearch, t.fetchFields
+	env.OnCompiled = req.Observer.OnCompiled
+	logical, err := t.logicalSearch(b, &env)
+	return logical, env, err
 }
 
-func (s *searchExecution) attempt(ctx context.Context, graph *dag.Graph, out dag.Ref[searchOutcome], pack dag.Ref[*frame.PackedPlaceholder]) dag.Attempt {
-	return dag.Attempt{Graph: graph, Decode: func(run *dag.RunResult) error {
-		value, err := dag.MustRead(run, out)
-		if err != nil {
-			return err
-		}
-		result := *value.response
-		if cost, ok := run.Cost.(segcore.StorageCost); ok {
-			result.ScanCost = cost
-		}
-		if pack.NodeID() != "" {
-			s.packed, err = dag.MustRead(run, pack)
-			if err != nil {
-				return err
+// Keep the existing Proxy diagnostic labels. These are derived from the
+// executed operators and never select or assemble a plan.
+func searchTraceName(ids []dag.NodeID) string {
+	requery := slices.Contains(ids, "requery")
+	if slices.Contains(ids, "element_best_collapse") {
+		name := "hybridSearch"
+		if requery {
+			name += "WithRequery"
+			if slices.Contains(ids, "organize_rank_data") {
+				name += "AndRerankByData"
 			}
 		}
-		s.result, s.embedded = &result, value.embedded
-		if o := s.req.Observer.OnAttempt; o != nil && (s.packed == nil || !s.packed.AllNull()) {
-			o(ctx, &result)
+		return name + "Pipe"
+	}
+	switch {
+	case slices.Contains(ids, "agg"):
+		return "searchWithAgg"
+	case slices.Contains(ids, "order_by"):
+		return "searchWithOrderBy"
+	case slices.Contains(ids, "rerank"):
+		if requery {
+			return "searchWithRerankRequery"
 		}
-		if value.expanded != nil {
-			// Physical metrics use the compact ANN page. The logical caller
-			// and recall computation see a slot for every input primary key.
-			logical := result
-			logical.Result = value.expanded
-			s.result = &logical
-		}
-		return nil
-	}}
-}
-
-func (s *searchExecution) finishFallback(insufficient bool) {
-	if !s.fallback {
-		return
+		return "searchWithRerank"
+	case requery:
+		return "searchWithRequery"
+	default:
+		return "search"
 	}
-	s.fallback = false
-	if o := s.req.Observer.OnFallback; o != nil {
-		o(insufficient)
-	}
-}
-
-func (s *searchExecution) onSuccess(_ context.Context, _ *dag.RunResult) (bool, error) {
-	if s.primary != nil {
-		return false, nil
-	}
-	s.finishFallback(s.result.ResultSizeInsufficient)
-	if s.optimized && s.result.ResultSizeInsufficient && s.result.IsTopkReduce && paramtable.Get().AutoIndexConfig.EnableResultLimitCheck.GetAsBool() {
-		s.optimized, s.fallback = false, true
-		return true, nil
-	}
-	if len(s.req.SubRequests) == 0 && (s.req.RecallEvaluation || s.result.IsRecallEvaluation) && (s.packed == nil || !s.packed.AllNull()) {
-		s.primary = s.result
-		if o := s.req.Observer.OnRecall; o != nil {
-			o()
-		}
-		return true, nil
-	}
-	return false, nil
-}
-
-type searchOutcome struct {
-	response *frame.SearchResponse
-	embedded *frame.PackedPlaceholder
-	expanded *milvuspb.SearchResults
-}
-
-func searchValue[T any](b *dag.Builder, id dag.NodeID, value T) dag.Ref[T] {
-	return dag.Add(b, dag.NewFuncNode(dag.NodeSpec{ID: id, Kind: frame.KindControl}, func(context.Context, *dag.ExecContext, dag.Inputs) (dag.Result[T], error) {
-		return dag.Continue(value), nil
-	}))
-}
-
-func (t *searchCompiler) graph(b *boundRead, cache *frame.PackedPlaceholder) (*dag.Graph, dag.Ref[searchOutcome], error) {
-	p, err := newSearchPipeline(t)
-	if err != nil {
-		return nil, dag.Ref[searchOutcome]{}, err
-	}
-	req := t.request
-	output := frame.SearchOutputSpec{
-		PrimaryField: t.schema.PkField, CollectionName: req.CollectionName,
-		UserOutputFields: t.userOutputFields, IncludePrimaryKey: t.userRequestedPkFieldExplicitly,
-	}
-	p.projection.Output = &output
-	g := &searchGraph{traceEnabled: req.TraceEnabled && req.Observer.OnTrace != nil}
-	var packed dag.Ref[*frame.PackedPlaceholder]
-	if cache != nil {
-		packed = searchValue(&g.Builder, "cached_embedding", cache)
-	} else {
-		source := searchValue(&g.Builder, "request", t.SearchRequest)
-		ids := make([]int64, len(t.queryInfos))
-		for i, info := range t.queryInfos {
-			ids[i] = info.GetQueryFieldId()
-		}
-		packed = dag.Add(&g.Builder, nodes.EmbeddingNode{ID: "embedding", Input: source, Binding: b.ReadBinding, QueryFieldIDs: ids})
-	}
-	cfg := paramtable.Get()
-	plan := frame.CompiledSearchPlan{
-		Request: t.SearchRequest, Binding: b.ReadBinding, Scores: p.layout.Scores, OrderBy: p.order != nil,
-		Reduce: p.reduce, OnScanned: req.Observer.OnScanned, ReduceStreamChunkBytes: cfg.ProxyCfg.ReduceStreamChunkBytes.GetAsInt(),
-		MaxOutputSize: cmp.Or(req.Wire.MaxOutputSize, cfg.QuotaConfig.MaxOutputSize.GetAsInt64()),
-	}
-	scan := nodes.BatchSearchScanNode{ID: "scan", Plan: plan, Placeholder: packed, Scanner: t.client.scanner}
-	var reduced dag.Ref[*frame.SearchFrame]
-	if !req.CollectReadUsage && cfg.ProxyCfg.EnableReduceStream.GetAsBool() {
-		reduced = addSearchNode(g, nodes.StreamSearchNode(scan))
-	} else {
-		batch := dag.Add(&g.Builder, scan)
-		id := dag.NodeID(searchReduceOp)
-		if p.layout.IsAdvanced {
-			id = hybridSearchReduceOp
-		}
-		reduced = addSearchNode(g, nodes.SearchReduceNode(id, batch, p.reduce))
-	}
-	final := p.suffix(g, reduced)
-	wire := frame.SearchWireSpec{
-		WireSpec: frame.WireSpec{
-			IsIterator: b.IsIterator, GuaranteeTimestamp: req.Time.GuaranteeTimestamp,
-			SessionTs: b.SessionTs, Timezone: t.resolvedTimezoneStr, TimeFields: req.Wire.TimeFields, OnReduced: req.Wire.OnReduced,
-			MeasureReturnedBytes: req.Wire.MeasureReturnedBytes,
-		}, Output: output, QueryInfos: t.queryInfos, MetricType: t.MetricType,
-		LegacyGroupByWire: req.Wire.LegacyGroupByWire, Raw: req.Wire.Raw,
-	}
-	response := dag.Add(&g.Builder, nodes.SearchWireFinalizeNode{ID: "search_wire", Input: final, Wire: wire})
-	limit := t.Topk - t.Offset
-	if t.IsAdvanced {
-		limit = t.rankParams.limit
-	}
-	spec := dag.NodeSpec{ID: "result", Kind: frame.KindControl}.WithDeps(response, packed).WithDeps(g.traceRefs...)
-	result := dag.Add(&g.Builder, dag.NewFuncNode(spec, func(ctx context.Context, _ *dag.ExecContext, in dag.Inputs) (dag.Result[searchOutcome], error) {
-		r, err := dag.MustRead(in, response)
-		if err != nil {
-			return dag.Result[searchOutcome]{}, err
-		}
-		ph, err := dag.MustRead(in, packed)
-		if err != nil {
-			return dag.Result[searchOutcome]{}, err
-		}
-		if g.traceEnabled {
-			values := make([]any, len(g.traceValues))
-			for i, read := range g.traceValues {
-				values[i] = read(in)
-			}
-			req.Observer.OnTrace(ctx, p.name, g.traceIDs, values)
-		}
-		out := *r
-		out.ResultSizeInsufficient = t.aggCtx == nil && frame.InsufficientSearchHits(r.Result.GetResults().GetTopks(), limit)
-		return dag.Continue(searchOutcome{response: &out, embedded: ph}), nil
-	}))
-	graph, err := g.Build(result.NodeID())
-	return graph, result, err
 }

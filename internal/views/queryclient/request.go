@@ -47,6 +47,7 @@ type ReadRequest struct {
 	Iterator         *IteratorSpec // nil for non-iterator reads.
 	Wire             WireOptions
 	CollectReadUsage bool
+	Admission        Admission // Overrides the client default for this read.
 }
 
 type ConsistencySpec struct {
@@ -145,7 +146,6 @@ type SearchRequest struct {
 	Highlight            *HighlightRequest
 	AllowOptimizedSearch bool
 	RecallEvaluation     bool
-	RetryHooks           RetryHooks
 	Observer             SearchObserver
 	CollectFeatureBits   bool
 	Username             string
@@ -172,12 +172,8 @@ type SearchObserver struct {
 	OnPath       func(SearchPathInfo)
 	OnCompiled   func(*frame.ReadBinding, *internalpb.SearchRequest, []*planpb.QueryInfo)
 	OnScanned    func(frame.ExecutionMeta)
-	OnFallback   func(bool)
-	OnRecall     func()
-	// OnAttempt receives the physical ANN page before nullable PK expansion.
-	// An all-null lookup has no ANN attempt to report.
-	OnAttempt func(context.Context, *frame.SearchResponse)
-	OnTrace   func(context.Context, string, []dag.NodeID, []any)
+	OnReport     func(context.Context, frame.ExecutionReport)
+	OnTrace      func(context.Context, string, []dag.NodeID, []any)
 }
 
 // RerankRequest carries the legacy ranking strategy and its JSON options.
@@ -217,7 +213,7 @@ type QueryRequest struct {
 	Purpose            ReadPurpose
 	ReadFields         []string // Additional source fields to meter, e.g. the conditional upsert version.
 	RequireComplete    bool     // Reject truncated batches before any mutation.
-	RetryHooks         RetryHooks
+	TraceEnabled       bool
 	Observer           QueryObserver
 	CollectFeatureBits bool
 	Username           string
@@ -226,8 +222,6 @@ type QueryRequest struct {
 	// A write may require a particular set of published input columns.
 	// Check before planning each attempt, against the exact read schema.
 	ValidateReadSchema func(*schemautil.SchemaInfo) error
-	// A reference lookup is part of its parent attempt and cannot rebind.
-	parent *boundRead
 }
 
 // QueryObserver receives synchronous compilation and execution events. All

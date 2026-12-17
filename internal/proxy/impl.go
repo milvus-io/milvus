@@ -2676,7 +2676,7 @@ func (node *Proxy) HybridSearch(ctx context.Context, request *milvuspb.HybridSea
 	return rsp, nil
 }
 
-// runSearch delegates logical retries to the client. Each WrapAttempt below
+// runSearch delegates logical retries to the client. Each Admission.AcquireAttempt
 // owns one scheduler admission and one set of per-attempt measurements.
 func (node *Proxy) runSearch(ctx context.Context, task *searchTask, request *milvuspb.SearchRequest, hybrid *milvuspb.HybridSearchRequest, reporting requestUsage) *milvuspb.SearchResults {
 	accesslog.SetColdSearch(ctx, false)

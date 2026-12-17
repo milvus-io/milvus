@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/schemautil"
 	searchagg "github.com/milvus-io/milvus/internal/util/searchutil/agg"
 	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
+	"github.com/milvus-io/milvus/internal/views/queryclient/plan"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -54,6 +55,7 @@ type searchCompiler struct {
 	ctx                            context.Context
 	request                        *SearchRequest
 	binding                        *frame.ReadBinding
+	plans                          []*planpb.PlanNode
 	analyzer                       frame.AnalyzerClient
 	schema                         *schemautil.SchemaInfo
 	collectionName                 string
@@ -167,21 +169,11 @@ func (t *searchCompiler) prepare(ctx context.Context, meta *CollectionMetadata) 
 	return t.validateEntries()
 }
 
-func (t *searchCompiler) bind(ctx context.Context, b *boundRead, optimized, recall bool) {
-	t.binding = b.ReadBinding
+func (t *searchCompiler) bind(ctx context.Context, b *boundRead) {
 	t.Base.Timestamp = b.BeginTs
 	if t.request.MessageID != nil {
 		t.Base.MsgID = t.request.MessageID()
 	}
-	t.PartitionIDs = b.PartitionIDs
-	for i, path := range t.SubReqs {
-		if len(b.subPartitions) != 0 {
-			path.PartitionIDs = b.subPartitions[i]
-		} else {
-			path.PartitionIDs = b.PartitionIDs
-		}
-	}
-	t.IsTopkReduce, t.IsRecallEvaluation = optimized, recall
 	t.ConsistencyLevel, t.GuaranteeTimestamp = b.ConsistencyLevel, b.GuaranteeTimestamp
 	t.CollectionTtlTimestamps, t.EntityTtlPhysicalTime = b.CollectionTTLTimestamps, b.EntityTTLPhysicalTime
 	t.IsIterator = b.IsIterator
@@ -191,9 +183,63 @@ func (t *searchCompiler) bind(ctx context.Context, b *boundRead, optimized, reca
 	if deadline, ok := ctx.Deadline(); ok {
 		t.TimeoutTimestamp = tsoutil.ComposeTSByTime(deadline)
 	}
-	if o := t.request.Observer.OnCompiled; o != nil {
-		o(t.binding, t.SearchRequest, t.queryInfos)
+}
+
+// All hybrid paths share one membership-filter budget. Only the first scan
+// collects execution features. If it did, retain the parsed plans to encode
+// one uninstrumented copy lazily for any additional scans.
+func (t *searchCompiler) encodePlans(cols []plan.ColRef) error {
+	var filterPlanSize int64
+	var instrumented bool
+	for i, expr := range t.plans {
+		if t.rerankMeta != nil {
+			expr.OutputFieldIds = t.rerankMeta.GetInputFieldIDs()
+		}
+		if !t.needRequery {
+			pk, err := t.schema.GetPkField()
+			if err != nil {
+				return err
+			}
+			fields := typeutil.NewSet(expr.OutputFieldIds...)
+			fields.Insert(pk.GetFieldID())
+			for _, col := range cols {
+				fields.Insert(col.FieldID)
+			}
+			// Aggregate inputs and the original ordered projection are
+			// part of the worker plan exposed by ExplainSearch.
+			if t.aggCtx != nil || len(t.orderByFields) > 0 {
+				fields.Insert(t.OutputFieldsId...)
+			}
+			expr.OutputFieldIds = fields.Collect()
+			expr.DynamicFields = t.userDynamicFields
+			if t.highlighter != nil && len(t.highlighter.DynamicFieldNames()) > 0 {
+				dynamic := typeutil.NewSet(expr.DynamicFields...)
+				dynamic.Insert(t.highlighter.DynamicFieldNames()...)
+				expr.DynamicFields = dynamic.Collect()
+			}
+		}
+		t.retainRerankDynamicFields(expr)
+		data, size, err := MarshalPlanWithMembershipFilterSizeLimit(expr, filterPlanSize)
+		if err != nil {
+			return err
+		}
+		filterPlanSize = size
+		if len(t.SubReqs) > 0 {
+			t.SubReqs[i].SerializedExprPlan = data
+		} else {
+			t.SerializedExprPlan = data
+		}
+		mlog.Debug(t.ctx, "compiled search request", mlog.Int64("collID", t.CollectionID),
+			mlog.Stringer("plan", planparserv2.RedactPlanForLog(expr)))
+		if expr.GetPlanOptions().GetCollectFeatureBits() {
+			expr.PlanOptions.CollectFeatureBits = false
+			instrumented = true
+		}
 	}
+	if !instrumented {
+		t.plans = nil
+	}
+	return nil
 }
 
 func (t *searchCompiler) validateEntries() error {
@@ -350,10 +396,9 @@ func (t *searchCompiler) initAdvancedSearchRequest(ctx context.Context) error {
 	log := mlog.With(mlog.Int64("collID", t.GetCollectionID()), mlog.String("collName", t.collectionName))
 
 	var err error
-	var filterPlanSize int64
 	// Every hybrid sub-request is part of one client request. Share the parser's
 	// pre-materialization occurrence/decoded-memory budget across all of them;
-	// the serialized-plan gate below also shares one filterPlanSize budget.
+	// encodePlans shares the serialized size budget.
 	membershipPreflightBudget := planparserv2.NewMembershipPreflightBudget()
 	t.rerankMeta, err = selectHybridRerankMeta(t.request, t.schema)
 	if err != nil {
@@ -515,37 +560,11 @@ func (t *searchCompiler) initAdvancedSearchRequest(ctx context.Context) error {
 		internalSubReq.AnalyzerName = subReq.Analyzer
 		internalSubReq.FieldId = queryInfo.GetQueryFieldId()
 
-		var rerankInputFieldIDs []int64
-		if t.rerankMeta != nil {
-			rerankInputFieldIDs = t.rerankMeta.GetInputFieldIDs()
-		}
-		if t.needRequery {
-			plan.OutputFieldIds = rerankInputFieldIDs
-		} else {
-			primaryFieldSchema, err := t.schema.GetPkField()
-			if err != nil {
-				return err
-			}
-			allFieldIDs := typeutil.NewSet(t.OutputFieldsId...)
-			allFieldIDs.Insert(rerankInputFieldIDs...)
-			allFieldIDs.Insert(primaryFieldSchema.FieldID)
-			plan.OutputFieldIds = allFieldIDs.Collect()
-			plan.DynamicFields = t.userDynamicFields
-		}
-		t.retainRerankDynamicFields(plan)
 		plan.QuerynodeFunctionChains = querynodeFunctionChains
-
-		internalSubReq.SerializedExprPlan, filterPlanSize, err = MarshalPlanWithMembershipFilterSizeLimit(plan, filterPlanSize)
-		if err != nil {
-			return err
-		}
-
+		t.plans = append(t.plans, plan)
 		internalSubReq.PlaceholderGroup = convertedPlaceholder
 		t.SubReqs[index] = internalSubReq
 		t.queryInfos[index] = queryInfo
-		log.Debug(ctx, "compiled search request",
-			mlog.Int64s("plan.OutputFieldIds", plan.GetOutputFieldIds()),
-			mlog.Stringer("plan", planparserv2.RedactPlanForLog(plan))) // may be very large if a large term is passed; membership blobs are redacted.
 	}
 
 	t.hybridElementLevel = frame.InferElementLevelHybrid(t.hybridSubSearchInfos)
@@ -613,8 +632,6 @@ func (t *searchCompiler) validateHybridArrayOfVectorGroupBy() error {
 }
 
 func (t *searchCompiler) initSearchRequest(ctx context.Context) error {
-	log := mlog.With(mlog.Int64("collID", t.GetCollectionID()), mlog.String("collName", t.collectionName))
-
 	plan, info, err := t.compilePath(
 		&t.request.SubSearchRequest,
 		nil,
@@ -717,33 +734,6 @@ func (t *searchCompiler) initSearchRequest(ctx context.Context) error {
 			t.needRequery = len(vectorOutputFields) > 0 || len(textOutputFields) > 0
 		}
 	}
-	var rerankInputFieldIDs []int64
-	if t.rerankMeta != nil {
-		rerankInputFieldIDs = t.rerankMeta.GetInputFieldIDs()
-	}
-	if t.needRequery {
-		plan.OutputFieldIds = rerankInputFieldIDs
-	} else {
-		primaryFieldSchema, err := t.schema.GetPkField()
-		if err != nil {
-			return err
-		}
-		allFieldIDs := typeutil.NewSet[int64](t.OutputFieldsId...)
-		allFieldIDs.Insert(rerankInputFieldIDs...)
-		allFieldIDs.Insert(primaryFieldSchema.FieldID)
-		plan.OutputFieldIds = allFieldIDs.Collect()
-		plan.DynamicFields = t.userDynamicFields
-		// Merge highlight dynamic fields into plan.DynamicFields
-		if t.highlighter != nil {
-			highlightDynFields := t.highlighter.DynamicFieldNames()
-			if len(highlightDynFields) > 0 {
-				dynFieldSet := typeutil.NewSet[string](plan.DynamicFields...)
-				dynFieldSet.Insert(highlightDynFields...)
-				plan.DynamicFields = dynFieldSet.Collect()
-			}
-		}
-	}
-	t.retainRerankDynamicFields(plan)
 	plan.QuerynodeFunctionChains = querynodeFunctionChains
 
 	// Propagate agg-path overrides into queryInfo BEFORE plan serialization so
@@ -765,11 +755,7 @@ func (t *searchCompiler) initSearchRequest(ctx context.Context) error {
 		queryInfo.StrictGroupSize = true
 	}
 
-	t.SerializedExprPlan, _, err = MarshalPlanWithMembershipFilterSizeLimit(plan, 0)
-	if err != nil {
-		return err
-	}
-
+	t.plans = append(t.plans, plan)
 	t.PkFilter = common.PkFilterNoPkFilter
 	if p := plan.GetVectorAnns().GetPredicates(); p != nil && exprutil.HasOptimizablePkPredicate(p) {
 		t.PkFilter = common.PkFilterHasPkFilter
@@ -832,10 +818,6 @@ func (t *searchCompiler) initSearchRequest(ctx context.Context) error {
 	t.GroupByFieldId = queryInfo.GroupByFieldId
 	t.GroupByFieldIds = queryInfo.GroupByFieldIds
 	t.GroupSize = queryInfo.GroupSize
-
-	log.Debug(ctx, "compiled search request",
-		mlog.Int64s("plan.OutputFieldIds", plan.GetOutputFieldIds()),
-		mlog.Stringer("plan", planparserv2.RedactPlanForLog(plan))) // may be very large if a large term is passed; membership blobs are redacted.
 
 	return nil
 }

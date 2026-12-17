@@ -53,7 +53,7 @@ func (t *queryScanFixture) createPlan(ctx context.Context) error {
 	if err := q.prepare(ctx, meta); err != nil {
 		return err
 	}
-	r, err := q.compile(ctx, &boundRead{ReadBinding: &frame.ReadBinding{ReadSchema: t.schema.CollectionSchema}, collection: meta})
+	r, err := q.compile(ctx, &boundRead{ReadBinding: &frame.ReadBinding{ReadSchema: t.schema.CollectionSchema}, collection: meta}, nil)
 	if err == nil {
 		t.RetrieveRequest, t.aggregationFieldMap = r, q.OutputMap
 	}
@@ -185,27 +185,13 @@ func (t *searchFixture) PostExecute(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	wire := frame.SearchWireSpec{
-		WireSpec:   frame.WireSpec{IsIterator: t.isIterator, GuaranteeTimestamp: t.request.GetGuaranteeTimestamp(), SessionTs: t.MvccTimestamp, Timezone: t.resolvedTimezoneStr},
-		Output:     frame.SearchOutputSpec{PrimaryField: t.schema.PkField, CollectionName: t.request.GetCollectionName(), UserOutputFields: t.userOutputFields, IncludePrimaryKey: t.userRequestedPkFieldExplicitly},
-		QueryInfos: t.queryInfos, MetricType: t.MetricType,
-	}
-	p.projection.Output = &wire.Output
-	var final *frame.SearchFrame
 	switch {
 	case t.reducedResult != nil:
-		final, _, err = p.runFromReduced(ctx, nil, []*milvuspb.SearchResults{t.reducedResult}, []frame.ScoreInfo{t.reducedScoreInfo}, t.storageCost)
+		t.result, _, err = p.RunFromReduced(ctx, nil, []*milvuspb.SearchResults{t.reducedResult}, []frame.ScoreInfo{t.reducedScoreInfo}, t.storageCost)
 	case t.reducedSubResults != nil:
-		final, _, err = p.runFromReduced(ctx, nil, t.reducedSubResults, t.reducedSubScoreInfos, t.storageCost)
+		t.result, _, err = p.RunFromReduced(ctx, nil, t.reducedSubResults, t.reducedSubScoreInfos, t.storageCost)
 	default:
-		final, _, err = p.runBatch(ctx, nil, t.resultBuf.Collect(), t.storageCost)
-	}
-	if err != nil {
-		return err
-	}
-	r, err := (nodes.SearchWireFinalizeNode{Wire: wire}).Finalize(ctx, final)
-	if err == nil {
-		t.result = r.Result
+		t.result, _, err = p.Run(ctx, nil, t.resultBuf.Collect(), t.storageCost)
 	}
 	return err
 }

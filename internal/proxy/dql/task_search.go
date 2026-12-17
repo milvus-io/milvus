@@ -166,7 +166,7 @@ func (t *SearchTask) Run(ctx context.Context, enqueue func(context.Context, *Sea
 	if err := t.PreExecute(ctx); err != nil {
 		return err
 	}
-	t.input.RetryHooks.WrapAttempt = func(ctx context.Context, run func(context.Context) error) error {
+	t.input.Admission = queryclient.AdmissionFunc(func(ctx context.Context, run func(context.Context) error) error {
 		ctx, finish := extension.BeginDQLAttempt(ctx)
 		defer finish()
 		task := &SearchTask{
@@ -180,7 +180,7 @@ func (t *SearchTask) Run(ctx context.Context, enqueue func(context.Context, *Sea
 			return err
 		}
 		return enqueue(ctx, task)
-	}
+	})
 	return t.Execute(ctx)
 }
 
@@ -332,6 +332,7 @@ func (t *SearchTask) observeSearch(ctx context.Context) {
 		label = metrics.HybridSearchLabel
 	}
 	var reduceStart time.Time
+	var retried, insufficient, recalled bool
 	families := 0
 	t.input.Observer = queryclient.SearchObserver{
 		OnParsedExpr: exprFeatureObserver(t.featureSink()),
@@ -358,7 +359,13 @@ func (t *SearchTask) observeSearch(ctx context.Context) {
 			}
 		},
 		OnCompiled: func(b *frame.ReadBinding, r *internalpb.SearchRequest, infos []*planpb.QueryInfo) {
-			t.SearchRequest = r
+			if t.scanned == nil || !r.IsRecallEvaluation {
+				t.SearchRequest = r
+			}
+			if t.scanned != nil {
+				// Fallback and recall reuse the parsed request and feature tally.
+				return
+			}
 			accesslog.SetActualConsistencyLevel(ctx, b.ConsistencyLevel)
 			if t.collectFeatures {
 				if r.IsAdvanced {
@@ -368,15 +375,32 @@ func (t *SearchTask) observeSearch(ctx context.Context) {
 			}
 			logSearchPlaceholders(ctx, mlog.With(mlog.Int64("collID", b.CollectionID), mlog.String("collName", collection)), t.request, infos)
 		},
-		OnScanned: func(meta frame.ExecutionMeta) { t.scanned = &meta; reduceStart = time.Now() },
-		OnFallback: func(short bool) {
-			metrics.ProxyRetrySearchCount.WithLabelValues(node, label, db, collection).Inc()
-			if short {
+		OnScanned: func(meta frame.ExecutionMeta) {
+			if t.scanned == nil {
+				t.scanned = &meta
+			}
+			reduceStart = time.Now()
+		},
+		OnReport: func(_ context.Context, report frame.ExecutionReport) {
+			// The report includes events before a view refresh. Count each
+			// event once, including a fallback that ultimately fails.
+			if report.FallbackTriggered && !retried {
+				metrics.ProxyRetrySearchCount.WithLabelValues(node, label, db, collection).Inc()
+				retried = true
+			}
+			if report.FallbackInsufficient && !insufficient {
 				metrics.ProxyRetrySearchResultInsufficientCount.WithLabelValues(node, label, db, collection).Inc()
+				insufficient = true
+			}
+			if report.RecallEvaluated && !recalled {
+				metrics.ProxyRecallSearchCount.WithLabelValues(node, label, db, collection).Inc()
+				recalled = true
+			}
+			if r := report.Response; r != nil {
+				// Scheduler metrics use the physical ANN page, before PK expansion.
+				t.response, t.result = r, r.Result
 			}
 		},
-		OnRecall:  func() { metrics.ProxyRecallSearchCount.WithLabelValues(node, label, db, collection).Inc() },
-		OnAttempt: func(_ context.Context, r *frame.SearchResponse) { t.response, t.result = r, r.Result },
 		OnTrace: func(ctx context.Context, name string, ids []dag.NodeID, values []any) {
 			trace := newPipelineTrace(true)
 			for i, id := range ids {
@@ -404,7 +428,7 @@ func (t *SearchTask) Execute(ctx context.Context) error {
 		}
 		return err
 	}
-	if t.input.RetryHooks.WrapAttempt == nil {
+	if t.input.Admission == nil {
 		return t.runAttempt(ctx, run)
 	}
 	return run(ctx)

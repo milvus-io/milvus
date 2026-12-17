@@ -121,9 +121,7 @@ func (l lowerer) queryBody(p path, vector []byte) (Output, error) {
 	batch := l.queryScan("query_scan", plan, s.HasRetainedPlans || complete || percentile)
 	if complete {
 		check := nodes.RequireCompleteBatchNode{ID: l.id("complete"), Input: batch, Purpose: s.CompletePurpose}
-		if notify := l.env.OnCompleteShard; notify != nil {
-			check.OnCompleteShard = func(count, _, _ int64) { notify(count) }
-		}
+		check.OnCompleteShard = l.env.OnCompleteShard
 		batch = dag.Add(l.b, check)
 		if project.IsDelete {
 			return Output{Delete: batch}, nil

@@ -20,12 +20,9 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/views/queryclient/dag"
 	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
-	"github.com/milvus-io/milvus/internal/views/queryclient/nodes"
-	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
+	"github.com/milvus-io/milvus/internal/views/queryclient/plan"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -55,9 +52,8 @@ func validateIDsType(pkField *schemapb.FieldSchema, ids *schemapb.IDs) error {
 	return nil
 }
 
-func (s *searchExecution) pkLookup(b *boundRead) (*nodes.PackPlaceholderNode, error) {
+func (request *SearchRequest) pkLookup(b *boundRead) (*plan.LogicalLookup, error) {
 	collectionInfo := b.collection
-	request := s.req
 	ids := request.IDs
 	// Check for duplicate IDs (fail fast before query)
 	inputIDsCount := typeutil.GetSizeOfIDs(ids)
@@ -124,102 +120,48 @@ func (s *searchExecution) pkLookup(b *boundRead) (*nodes.PackPlaceholderNode, er
 		return nil, err
 	}
 
-	return &nodes.PackPlaceholderNode{
-		ID: "pack", IDs: ids, PrimaryField: pkField, FieldToFetch: fieldToFetch, BM25: isBM25Search,
-		EmptyTarget: "empty", NormalTargets: []dag.NodeID{"main", "expand"},
+	return &plan.LogicalLookup{
+		Purpose: plan.LookupSearchByPK, DBName: b.DBName, CollectionName: b.ResolvedCollectionName,
+		IDs: ids, PrimaryField: pkField, TargetField: fieldToFetch, BM25: isBM25Search,
+		OutputFields: []string{pkField.GetName(), fieldToFetch}, CollectReadUsage: request.CollectReadUsage, Username: request.Username,
 	}, nil
 }
 
-func (s *searchExecution) addLookup(g *dag.Builder, b *boundRead, packer *nodes.PackPlaceholderNode) dag.Ref[*frame.PackedPlaceholder] {
-	if cached := s.packed; cached != nil {
-		spec := dag.NodeSpec{ID: packer.ID, Kind: frame.KindControl, JumpTargets: append([]dag.NodeID{packer.EmptyTarget}, packer.NormalTargets...)}
-		return dag.Add(g, dag.NewFuncNode(spec, func(context.Context, *dag.ExecContext, dag.Inputs) (dag.Result[*frame.PackedPlaceholder], error) {
-			return dag.Jump(cached, packer.NormalTargets...), nil
-		}))
-	}
-	lookup := &QueryRequest{ReadRequest: ReadRequest{
-		DBName: b.DBName, CollectionName: b.ResolvedCollectionName,
-		OutputFields: []string{packer.PrimaryField.GetName(), packer.FieldToFetch}, CollectReadUsage: s.req.CollectReadUsage,
-		Wire: WireOptions{Raw: true},
-	}, Purpose: QueryRead, Limit: typeutil.Unlimited, IDs: s.req.IDs, Username: s.req.Username, parent: b}
-	packer.Input = dag.Add(g, dag.NewFuncNode(dag.NodeSpec{ID: "lookup", Kind: frame.KindRequery}, func(ctx context.Context, _ *dag.ExecContext, _ dag.Inputs) (dag.Result[*frame.QueryResponse], error) {
-		result, err := s.client.Query(ctx, lookup)
-		if err != nil {
-			return dag.Result[*frame.QueryResponse]{}, err
-		}
-		if err = addSearchRead(ctx, result); err != nil {
-			return dag.Result[*frame.QueryResponse]{}, err
-		}
-		return dag.Continue(result, result.ScanCost), nil
-	}))
-	return dag.Add(g, *packer)
-}
-
-// Build the ordinary ANN graph only after nullable source vectors have
-// been compacted. NQ, embedding, aggregation and fallback use the dense page.
-func (s *searchExecution) packedSearch(ctx context.Context, b *boundRead, packed *frame.PackedPlaceholder) (*dag.Graph, dag.Ref[searchOutcome], error) {
-	t := s.compiler()
-	t.request.IDs = nil
-	t.request.CollectionName, t.request.DBName = b.ResolvedCollectionName, b.DBName
-	t.request.NQ, t.request.PlaceholderGroup = packed.Nq, packed.PlaceholderGroup
-	if err := t.prepare(ctx, b.collection); err != nil {
-		return nil, dag.Ref[searchOutcome]{}, err
-	}
-	if t.partitionKeyMode {
-		binding := *b.ReadBinding
-		b = &boundRead{ReadBinding: &binding, collection: b.collection}
-		spec := readSpec{ReadRequest: &t.request.ReadRequest, kind: searchRead, predicates: func(context.Context, *CollectionMetadata) ([]*planpb.Expr, error) { return t.predicates, nil }}
-		if err := b.resolvePartitions(ctx, spec); err != nil {
-			return nil, dag.Ref[searchOutcome]{}, err
-		}
-	}
-	t.bind(ctx, b, s.optimized && s.primary == nil, s.primary != nil)
-	return t.graph(b, s.embedded)
-}
-
-func (s *searchExecution) buildPK(ctx context.Context, b *boundRead) (dag.Attempt, error) {
-	packer, err := s.pkLookup(b)
+// The outer plan owns the lookup and NULL expansion. The inner plan uses
+// dense NQ and the original snapshot, including for fallback and recall.
+func (c *viewQueryClient) searchByPK(b *boundRead, req *SearchRequest, env *plan.LowerEnv) (*plan.LogicalGraph, error) {
+	lookup, err := req.pkLookup(b)
 	if err != nil {
-		return dag.Attempt{}, err
+		return nil, err
 	}
-	var g dag.Builder
-	pack := s.addLookup(&g, b, packer)
-	empty := dag.Add(&g, nodes.NewEmptySearchResponseFunc("empty", pack))
-	main := dag.Add(&g, dag.NestedQueryNode(dag.NodeSpec{ID: "main", Kind: frame.KindControl}.WithDeps(pack), s.client.executor,
-		func(ctx context.Context, in dag.Inputs) (*dag.Graph, dag.Ref[searchOutcome], error) {
-			packed, err := dag.MustRead(in, pack)
-			if err != nil {
-				return nil, dag.Ref[searchOutcome]{}, err
-			}
-			return s.packedSearch(ctx, b, packed)
-		}))
-	hits := dag.Add(&g, dag.NewFuncNode(dag.NodeSpec{ID: "hits", Kind: frame.KindShape}.WithDeps(main), func(_ context.Context, _ *dag.ExecContext, in dag.Inputs) (dag.Result[*milvuspb.SearchResults], error) {
-		value, err := dag.MustRead(in, main)
-		if err != nil {
-			return dag.Result[*milvuspb.SearchResults]{}, err
+	env.LookupQuery = func(ctx context.Context, lookup *plan.LogicalLookup) (*frame.QueryResponse, error) {
+		input := &QueryRequest{
+			ReadRequest: ReadRequest{
+				DBName: lookup.DBName, CollectionName: lookup.CollectionName, OutputFields: lookup.OutputFields,
+				CollectReadUsage: lookup.CollectReadUsage, Wire: WireOptions{Raw: true},
+			},
+			Purpose: QueryRead, Limit: typeutil.Unlimited, IDs: lookup.IDs, Username: lookup.Username,
 		}
-		return dag.Continue(value.response.Result), nil
-	}))
-	expanded := dag.Add(&g, nodes.ExpandNullVectorsNode{ID: "expand", Input: hits, Packed: pack})
-	noHits := dag.Add(&g, dag.NewFuncNode(dag.NodeSpec{ID: "no_hits", Kind: frame.KindShape}.WithDeps(empty), func(_ context.Context, _ *dag.ExecContext, in dag.Inputs) (dag.Result[searchOutcome], error) {
-		result, err := dag.MustRead(in, empty)
+		physical, err := compileQuery(ctx, b, input, c.lowerEnv(b, input.Wire), nil)
 		if err != nil {
-			return dag.Result[searchOutcome]{}, err
+			return nil, err
 		}
-		return dag.Continue(searchOutcome{response: &frame.SearchResponse{ExecutionMeta: frame.ExecutionMeta{Binding: b.ReadBinding}, Result: result}}), nil
-	}))
-	withHits := dag.Add(&g, dag.NewFuncNode(dag.NodeSpec{ID: "with_hits", Kind: frame.KindShape}.WithDeps(main, expanded), func(_ context.Context, _ *dag.ExecContext, in dag.Inputs) (dag.Result[searchOutcome], error) {
-		value, err := dag.MustRead(in, main)
+		run, err := c.executor.Run(ctx, physical.Graph)
 		if err != nil {
-			return dag.Result[searchOutcome]{}, err
+			return nil, err
 		}
-		value.expanded, err = dag.MustRead(in, expanded)
-		return dag.Continue(value), err
-	}))
-	merged := dag.Add(&g, dag.MergeExactlyOne(dag.NodeSpec{ID: "merge", Kind: frame.KindControl}, noHits, withHits))
-	graph, err := g.Build(merged.NodeID(), pack.NodeID())
-	if err != nil {
-		return dag.Attempt{}, err
+		return queryResult(run, physical.Outputs[0])
 	}
-	return s.attempt(ctx, graph, merged, pack), nil
+	env.BuildPackedSearch = func(ctx context.Context, packed *frame.PackedPlaceholder) (*plan.LogicalGraph, plan.LowerEnv, error) {
+		input := *req
+		input.IDs = nil
+		input.CollectionName, input.DBName = b.ResolvedCollectionName, b.DBName
+		input.NQ, input.PlaceholderGroup = packed.Nq, packed.PlaceholderGroup
+		return c.searchPlan(ctx, b, &input, *env)
+	}
+	var builder plan.LogicalBuilder
+	source := builder.Add(lookup)
+	embed := builder.Add(plan.LogicalEmbed{Input: source, CollectionID: b.CollectionID})
+	scan := builder.Add(plan.LogicalVectorScan{Input: embed, Schema: b.ReadSchema, CollectionID: b.CollectionID})
+	return builder.Build(builder.Add(plan.LogicalProject{Input: scan, IsSearch: true}))
 }

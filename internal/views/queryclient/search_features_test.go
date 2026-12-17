@@ -55,6 +55,14 @@ func TestStandaloneSearchGroupAndOrder(t *testing.T) {
 			if tc == "order" {
 				req.OutputFields = []string{"tenant"}
 				req.OrderBy = []OrderByField{{Name: "tenant"}}
+				cfg := &paramtable.Get().CommonCfg.SearchRequeryPolicy
+				previous := cfg.SwapTempValue("outputvector")
+				defer cfg.SwapTempValue(previous)
+				explanation, err := c.ExplainSearch(t.Context(), req)
+				require.NoError(t, err)
+				require.Len(t, explanation.OutputFields, 2)
+				require.Equal(t, "id", explanation.OutputFields[0].Name)
+				require.Equal(t, "tenant", explanation.OutputFields[1].Name)
 			} else {
 				req.GroupBy = &GroupByRequest{Fields: []string{"tenant"}, GroupSize: 1}
 				req.Wire.LegacyGroupByWire = tc == "legacy group"
@@ -193,6 +201,13 @@ func TestStandaloneSearchHighlight(t *testing.T) {
 	}
 }
 
+func tenantDecayScore() *schemapb.FunctionScore {
+	return &schemapb.FunctionScore{Functions: []*schemapb.FunctionSchema{{
+		Name: "decay", Type: schemapb.FunctionType_Rerank, InputFieldNames: []string{"tenant"},
+		Params: []*commonpb.KeyValuePair{{Key: "reranker", Value: "decay"}, {Key: "origin", Value: "100"}, {Key: "scale", Value: "10"}, {Key: "function", Value: "gauss"}},
+	}}}
+}
+
 func TestStandaloneSearchRerankFetchedField(t *testing.T) {
 	enableQueryStream(t, false)
 	meta := searchCollection(t, 9)
@@ -209,10 +224,7 @@ func TestStandaloneSearchRerankFetchedField(t *testing.T) {
 	})
 	req := booksSearch(t)
 	req.SubRequests = []SubSearchRequest{req.SubSearchRequest}
-	req.FunctionScore = &schemapb.FunctionScore{Functions: []*schemapb.FunctionSchema{{
-		Name: "decay", Type: schemapb.FunctionType_Rerank, InputFieldNames: []string{"tenant"},
-		Params: []*commonpb.KeyValuePair{{Key: "reranker", Value: "decay"}, {Key: "origin", Value: "100"}, {Key: "scale", Value: "10"}, {Key: "function", Value: "gauss"}},
-	}}}
+	req.FunctionScore = tenantDecayScore()
 	scanSearch(t, func(r *searchScanRequest) (*searchScanResult, error) {
 		assert.True(t, r.Req.IsAdvanced)
 		row := newTestSearchChunk(2, []int64{3, 4}, []float32{.9, .8})
@@ -269,6 +281,14 @@ func TestStandaloneSearchPartitionKey(t *testing.T) {
 	req.PlaceholderGroup = booksSearch(t).PlaceholderGroup
 	_, err = c.Search(t.Context(), req)
 	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.Len(t, routed, 2)
+
+	// Explain runs partition isolation on the same prepared predicate.
+	req.Expr = "id == 6"
+	explanation, err := c.ExplainSearch(t.Context(), req)
+	require.Nil(t, explanation)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, "partition key")
 	require.Len(t, routed, 2)
 }
 
@@ -369,15 +389,15 @@ func TestSearchElementScopeValidation(t *testing.T) {
 }
 
 func TestStandaloneSearchPostRankProjection(t *testing.T) {
-	for _, name := range []string{searchWithRerankPipe, searchWithRerankRequeryPipe, hybridSearchWithRequeryPipe} {
+	for _, name := range []string{"searchWithRerank", "searchWithRerankRequery", "hybridSearchWithRequeryPipe"} {
 		t.Run(name, func(t *testing.T) {
 			enableQueryStream(t, false)
 			cfg := &paramtable.Get().CommonCfg.SearchRequeryPolicy
 			policy := "always"
-			if name == hybridSearchWithRequeryPipe {
+			if name == "hybridSearchWithRequeryPipe" {
 				cfg = &paramtable.Get().CommonCfg.HybridSearchRequeryPolicy
 			}
-			if name == searchWithRerankPipe {
+			if name == "searchWithRerank" {
 				policy = "outputVector"
 			}
 			old := cfg.SwapTempValue(policy)
@@ -399,7 +419,7 @@ func TestStandaloneSearchPostRankProjection(t *testing.T) {
 				assert.Equal(t, name, pipe)
 				stages = ids
 			}
-			if name == hybridSearchWithRequeryPipe {
+			if name == "hybridSearchWithRequeryPipe" {
 				req.SubRequests = []SubSearchRequest{req.SubSearchRequest}
 				req.SubRequests[0].TopK = 0
 				req.TopK = 1
@@ -409,7 +429,7 @@ func TestStandaloneSearchPostRankProjection(t *testing.T) {
 			}
 			scanSearch(t, func(r *searchScanRequest) (*searchScanResult, error) {
 				row := newTestSearchChunk(2, []int64{3, 4}, []float32{.9, .8})
-				if name == searchWithRerankPipe {
+				if name == "searchWithRerank" {
 					row.ResultData.FieldsData = []*schemapb.FieldData{shardTestField(101, 17, 22)}
 				}
 				if r.Req.IsAdvanced {
@@ -421,16 +441,51 @@ func TestStandaloneSearchPostRankProjection(t *testing.T) {
 			})
 			out, err := client.Search(t.Context(), req)
 			require.NoError(t, err)
-			require.Contains(t, stages, dag.NodeID(rerankOp))
-			if name == searchWithRerankPipe {
+			require.Contains(t, stages, dag.NodeID("rerank"))
+			if name == "searchWithRerank" {
 				require.Zero(t, reads)
 				require.Contains(t, stages, dag.NodeID("reduced_fields"))
 			} else {
 				require.Equal(t, 1, reads)
-				require.Contains(t, stages, dag.NodeID(requeryOp))
+				require.Contains(t, stages, dag.NodeID("requery"))
 			}
 			require.Equal(t, []int64{3}, out.Result.Results.Ids.GetIntId().Data)
 			require.Equal(t, []int64{17}, queryField(out.Result.Results.FieldsData, "tenant").GetScalars().GetLongData().GetData())
 		})
 	}
+}
+
+func TestStandaloneSearchInlineRerank(t *testing.T) {
+	enableQueryStream(t, false)
+	cfg := &paramtable.Get().CommonCfg.SearchRequeryPolicy
+	previous := cfg.SwapTempValue("always")
+	defer cfg.SwapTempValue(previous)
+	c := booksClient(t, searchCollection(t, 5), func(r *queryScanRequest) (*queryScanResult, error) {
+		// The ranker has already consumed tenant. No second copy is needed.
+		assert.NotContains(t, r.Req.OutputFieldsId, int64(101))
+		return scanResult(&internalpb.RetrieveResults{
+			Ids: shardTestIDs(3, 4), FieldsData: []*schemapb.FieldData{shardTestField(100, 3, 4)},
+		}), nil
+	})
+	req := booksSearch(t)
+	req.FunctionScore = tenantDecayScore()
+	req.TraceEnabled = true
+	var stages []dag.NodeID
+	req.Observer.OnTrace = func(_ context.Context, name string, ids []dag.NodeID, _ []any) {
+		assert.Equal(t, "searchWithRerankRequery", name)
+		stages = ids
+	}
+	scanSearch(t, func(r *searchScanRequest) (*searchScanResult, error) {
+		var expr planpb.PlanNode
+		assert.NoError(t, proto.Unmarshal(r.Req.SerializedExprPlan, &expr))
+		assert.Equal(t, []int64{101}, expr.OutputFieldIds)
+		row := newTestSearchChunk(2, []int64{3, 4}, []float32{.9, .8})
+		row.ResultData.FieldsData = []*schemapb.FieldData{shardTestField(101, 5, 100)}
+		return &searchScanResult{Results: []*internalpb.SearchResults{row}, Plans: []frame.ShardPlan{{}}}, nil
+	})
+	out, err := c.Search(t.Context(), req)
+	require.NoError(t, err)
+	require.Equal(t, []int64{4, 3}, out.Result.Results.Ids.GetIntId().Data)
+	require.Empty(t, out.Result.Results.FieldsData)
+	require.Equal(t, []dag.NodeID{"search_reduce", "rerank", "requery", "organize", "end"}, stages)
 }

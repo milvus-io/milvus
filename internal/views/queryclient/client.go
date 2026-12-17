@@ -81,13 +81,6 @@ type AutoLoader interface {
 	EnsureCollectionReady(ctx context.Context, dbName, collectionName string) error
 }
 
-// RetryHooks lets a host release its execution slot for the retry loop and
-// reacquire it only around compilation, execution and decoding of each read.
-type RetryHooks struct {
-	WrapRetryLoop dag.RetryWrapper
-	WrapAttempt   dag.RetryWrapper
-}
-
 // ObservabilityHooks are optional and synchronous. Hosts key request-local
 // timing, cold-read and retry counters by the supplied context.
 type ObservabilityHooks struct {
@@ -106,6 +99,7 @@ type ViewQueryClientConfig struct {
 	LoadInfoClient   LoadInfoClient
 	AnalyzerClient   frame.AnalyzerClient
 	AutoLoader       AutoLoader
+	Admission        Admission // Default for reads without a request-specific admission.
 	Observer         ObservabilityHooks
 
 	// The host owns the query hook and supplies live replica settings.
@@ -123,6 +117,9 @@ type viewQueryClient struct {
 // NewViewQueryClient shares one shard scanner and replica directory across
 // reads. The host retains ownership of the injected services and resolver.
 func NewViewQueryClient(cfg ViewQueryClientConfig, planClient QueryPlanClient, queryClient ViewQueryServiceClient, resolver ShardResolver) ViewQueryClient {
+	if cfg.Admission == nil {
+		cfg.Admission = noopAdmission{}
+	}
 	return &viewQueryClient{
 		scanner:  newShardScanner(cfg, planClient, queryClient, resolver),
 		cfg:      cfg,

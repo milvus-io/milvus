@@ -17,17 +17,38 @@ type ViewQueryClient interface {
 }
 ```
 
-`NewViewQueryClient(cfg, planClient, queryClient, resolver)` creates one DAG
-executor and one private `shardScanner` implementing `frame.Scanner`. All reads
-share the scanner's shard client and replica router. There is no public
-`Legacy()` entry point. The `LegacySearchRequest` and retrieve payloads in
-`viewpb` remain part of the transport contract.
+`NewViewQueryClient(cfg, planClient, queryClient, resolver)` creates a shared
+DAG executor and a private `shardScanner` implementing `frame.ScanRuntime`.
+All reads share the scanner's shard client and replica router. A traced read
+uses a request-local executor, including for its nested graphs. Worker RPCs
+continue to carry `LegacySearchRequest` and retrieve payloads in `viewpb`.
+
+### Five-layer architecture
+
+Dependencies point from each package to the layers below it. The client and
+`internal/util/searchutil/agg` are independent of all Proxy packages.
+
+| Layer | Package under `internal/views/queryclient` | Responsibility |
+| --- | --- | --- |
+| 5 | `queryclient` | Public API, admission, read recovery, binding, request compilers, physical request encoding, shard transport and observers. |
+| 4 | `plan` | Logical graph, schema inference, optimization and lowering into a typed [execution DAG](query_dag.md). |
+| 3 | `nodes` | Reusable scan, reduction, model, control, projection and wire operators. |
+| 2 | `frame` | Shared read contracts, scan interfaces, immutable data frames, cost accounting and `ExecutionReport`. |
+| 1 | `dag` | Typed graphs, scheduling, branching, child execution, stream cleanup and tracing. |
+
+The request compiler parses each filter once against the bound schema.
+`plan.Optimize` eliminates dead nodes and common subexpressions, routes
+partitions and pushes down constraints, then plans columns and deferred field
+fetches. `plan.Lower` combines the optimized graph with `LowerEnv`, which
+supplies runtime dependencies such as the scanner, executor, analyzers and
+request encoders. The client submits the resulting graph to the executor.
+Neither `plan` nor `nodes` owns gRPC or View error classification.
 
 ### Request and response contracts
 
 | Input | Meaning |
 | --- | --- |
-| `ReadRequest` | Original database and collection names, optional collection ID guard, partition and output names, timezone, `TimeSpec`, `IteratorSpec`, metering and `WireOptions`. |
+| `ReadRequest` | Original database and collection names, optional collection ID guard, partition and output names, timezone, `TimeSpec`, `IteratorSpec`, metering, `WireOptions` and an optional `Admission` override. |
 | `SearchRequest` | The embedded `SubSearchRequest` describes a single ANN path. Nonempty `SubRequests` select hybrid execution, including a single path. `IDs` select Search-by-PK. Grouping, ordering, SearchAgg, `RerankRequest`, function chains and `HighlightRequest` describe the result pipeline. |
 | `QueryRequest` | Filter with template values or IDs, limit, offset, grouping, order, aggregate expressions, `CalcDistanceRequest`, `PostProcessRequest` and a read purpose. `ReadFields` adds metered source fields. `RequireComplete` guards readers that need all matches. |
 | `StatisticsRequest` | Collection ID, loaded partition IDs and a normalized scalar barrier. |
@@ -36,9 +57,23 @@ The client resolves field names and compiles expressions against the schema of
 each attempt. The request can therefore be reused after a metadata refresh.
 `frame.SearchResponse` and `frame.QueryResponse` pair the result with the
 winning read metadata. `WireOptions.Raw` preserves internal fields for secondary
-reads. `ExplainSearch` uses the same single-path compiler with a local TTL clock.
-It resolves metadata but skips admission, TSO, worker RPCs and model execution.
-It rejects hybrid paths, nonempty IDs and semantic highlighting.
+reads. Each response has a `Report` with the plan name, selected feature bits
+and scan cost, fallback status and recall status. `TraceEnabled` adds the
+optimized logical and physical explanations and a nested `dag.ExecutionTrace`.
+
+`SearchObserver.OnReport` runs once when an admitted graph finishes, before
+the slot is released. Policy flags cover the logical read across view
+refreshes. A failed fallback still reports `FallbackTriggered`, with
+`FallbackInsufficient` false. If a fresh attempt completes that fallback,
+its result determines the final insufficiency flag. A successful report carries the physical
+ANN page in `Response`, before NULL expansion. A failed run or an all-NULL PK
+lookup has no such page. The report attached to the public result omits this
+back-reference.
+
+`ExplainSearch` uses the same single-path frontend and optimizer with a local
+TTL clock. It formats the selected scan as a `planparserv2.PlanExplanation`.
+It skips admission, TSO, worker RPCs and model execution. It rejects hybrid
+paths, nonempty IDs and semantic highlighting.
 
 ## Component and integration boundary
 
@@ -60,21 +95,25 @@ shared WAL service.
 | `frame.AnalyzerClient` | Provides analyzer RPCs for highlighting. The distributed Proxy injects the WAL analyzer client. |
 | `QueryHook` and `ReplicaSelection` | The host initializes the optimizer hook and supplies live replica-selection and hedging settings. `MaxRetries` controls the per-shard attempt budget. |
 | `ObservabilityHooks` | The optional `Observer` records readiness, availability, loading, admission readiness and retry waits using the request context. Search and Query observers receive read-only events for individual operations. |
-| `RetryHooks` | Per-request `WrapRetryLoop` and `WrapAttempt` callbacks let the host manage admission and execution slots while the client decides when to retry. |
+| `Admission` | `ReadRequest.Admission` takes precedence over `ViewQueryClientConfig.Admission`. The default `noopAdmission` runs both callbacks synchronously. |
 
-Proxy `SearchTask` and `QueryTask` validate the API envelope and unpack the
-external request. Their `WrapAttempt` callbacks enqueue fresh tasks on `DqQueue`
-for compilation, execution and decoding. Readiness waits and backoff stay on
-the request goroutine. The Proxy owns access logs, feature and timing metrics,
-and final usage reporting. `ExecuteDQL` retains batch admission, isolation and
-response limits. Each item uses the same Search entry point.
+`Admission.AcquireLoop` wraps the whole read loop, including readiness and
+backoff. `AcquireAttempt` wraps one binding, compilation, execution and
+decode. `AdmissionFunc` implements the attempt callback and runs the loop
+directly. Proxy `SearchTask` and `QueryTask` use it to enqueue a fresh task
+on `DqQueue` for each attempt. The request goroutine handles readiness and
+backoff. The Proxy owns API validation, access logs, metrics and usage
+reporting. `ExecuteDQL` retains batch admission, isolation and response limits.
+Each item uses the same Search entry point.
 
 ## Read binding and recovery
 
-`resolveReadBinding` freezes the collection ID and resolved name, exact
-`ReadSchema` (including version zero), partition IDs and timestamps in
-`frame.ReadBinding`. Partition-key routing uses predicates compiled against
-that metadata generation and the provider's ordered partition names.
+`resolveReadBinding` selects the collection identity, exact `ReadSchema`
+(including version zero), explicit partition names and timestamps. For a
+partition-key collection, `PartitionRouteAndPushdownPass` gives the parsed
+predicates to the binding's `PartitionRouter`. It resolves the union and
+each hybrid path's partition IDs using the provider's ordered names before
+the binding is published to scans. Retained reads preserve their selection.
 `TimeSpec` selects one of four contracts.
 
 | Contract | Snapshot selection |
@@ -90,7 +129,7 @@ guarantee and need a clock for collection or entity TTL. A failed Strong or
 default-consistency TTL probe can fall back to TSO and a fresh metadata lookup. Collection expiry uses the begin time minus the collection TTL. Entity
 expiry uses the physical part of the normalized guarantee in microseconds.
 
-`runWithPolicy` configures `dag.Executor.RunWithRetry`. The outer allowance is
+The `readRunner` in `policy.go` configures `dag.Executor.RunWithRetry`. The outer allowance is
 ten attempts including the initial one. Failure backoff starts at 200 ms and
 doubles up to three seconds within the caller's deadline. A canceled parent
 takes precedence through `context.Cause`. A child timeout alone preserves the
@@ -104,11 +143,31 @@ failure to the owning read.
 - A transient `ErrQueryViewNotReady` can invalidate metadata and rebuild the
   read up to three times. Iterators retain the fixed binding and skip schema
   refresh. `ErrInconsistentRequery` can restart the entire DQL read.
-- A successful optimized search with insufficient results, top-k reduction
-  and result-limit checking enabled retries with optimization disabled.
-  Embeddings and packed PK placeholders are reusable only on the same binding.
-  Optional non-hybrid recall evaluation follows the winning search serially,
-  attaches recall to that result and preserves its schema.
+
+These errors are the only reasons to restart a read. A retained read cannot
+reselect a view. DML pins its collection identity and leaves mutation retries
+to the host.
+
+### Search policy within a single admission
+
+When result-limit checking is enabled, `SearchFallbackCheckNode` tests the
+final per-query hit counts of an optimized top-k scan. A short, reduced page
+selects the unoptimized branch. `MergeExactlyOne` publishes the winner.
+Search aggregation uses bucket counts and bypasses this check. An eligible
+single-path search can request recall explicitly or through the winning
+worker response. `RecallComputeNode` compares the winner with an unoptimized
+ground-truth scan and attaches recall to a copy of the winning hits.
+
+All selected branches share one immutable embedding on the same binding.
+Highlighting, user projection and wire finalization run once on the selected
+page. The branch choices consume no extra queue slots or read attempts.
+A refresh after fallback keeps optimization disabled. A refresh during
+ground truth preserves the primary hits and their output schema while
+rebuilding the reference scan with the new binding. For Search-by-PK, the
+selected lookup determines the output positions and response cost. A fresh
+lookup contributes to request usage, and recall is compared by original
+input position even if the NULL mask changes. An inconsistent retained read
+restarts the whole read.
 
 ## Planning, dispatch and retries
 
@@ -325,7 +384,7 @@ the collection. Only the read participates in client recovery.
   the original collection identity. `RequireCompleteBatchNode` rejects a
   truncated shard before any write, even if that shard returned zero rows.
 - `UpsertRead` validates each read schema against the write requirements.
-  `WrapRetryLoop` and `WrapAttempt` cooperate with `taskmodel.RunDMLReadRetry`
+  `dmlSlotAdmission` delegates to `taskmodel.RunDMLReadRetry`
   to release the DML slot during readiness waits and retry backoff, reacquire
   it for each read and resume the mutation with a slot. Partial updates use
   `ChannelSnapshots` from every winning shard for CAS, including empty shards.
@@ -409,13 +468,27 @@ The client reuses PK merge, field completion and raw wire finalization without
 a child DAG. A failed refill aborts the parent attempt. A retry must include
 the primary search to keep the snapshots consistent.
 
-Search-by-PK and expression-based `calc_distance` lookups use internal `Query`
-calls with the parent binding. Percentile rescans call `ScanRetained` with
-candidate targets and the original planned retrieve payload. These reads
-share their parent's admission. `StorageCost` accounts for net physical work.
-Request-scoped `SearchUsage` tracks secondary reads and ANN attempts, while
-`QueryReadUsage` merges data bytes and validity bits across percentile rounds
-before the host splits queried and returned bytes.
+The `LookupSearchByPK` node executes a raw query on the original binding.
+It retrieves source vectors or BM25 text before the ANN predicate is routed.
+`PackPlaceholderNode` restores input order and compacts nullable inputs.
+All-NULL input produces a zero-hit page without scanning ANN. Otherwise the
+child Search graph uses compact NQ, and `ExpandNullVectorsNode` restores
+`Topks`, `AggTopks` and `Recalls` to the original positions.
+
+Expression-based `calc_distance` uses `LookupCalcDistanceRef`. The query
+DAG runs `ref_lookup`, checks the single reference row in `extract_ref` and
+builds the `main_query` child with the extracted vector. Both scans share
+the same binding and partition selection. A literal vector is validated
+during compilation and the query runs as a flat graph. Percentile rescans
+use `ScanRetained` with candidate targets and the original planned retrieve
+payload. All secondary reads stay inside the original admission.
+
+`RunResult.Cost` sums the work of the whole graph. `SearchResponse.ScanCost`
+contains the winning ANN branch, its retained field fetch and any PK lookup.
+An executed fallback replaces the optimized cost. Ground truth leaves the
+winning cost unchanged. Request-scoped `SearchUsage` includes all ANN scans
+and secondary reads. `QueryReadUsage` merges data bytes and validity bits
+across percentile rounds before the host splits queried and returned bytes.
 
 Requery may select additional output/render/rerank fields without declaring them
 in Phase 1 or adding them to the initial search projection. The new request is
@@ -426,8 +499,9 @@ without replanning. See [plan and MVCC contracts](query_plan.md) and
 ## Key packages and tests
 
 - [Query execution DAG](query_dag.md) describes the kernel, frames and execution nodes.
-- `internal/views/queryclient/{client,request,binding,policy,error}.go` define the contracts and read policy.
-- `internal/views/queryclient/{search,search_by_pk,search_requery,explain,query}.go` compile and run the read graphs.
+- `internal/views/queryclient/{client,request,admission,binding,policy,execution,error}.go` define the contracts and read policy.
+- `internal/views/queryclient/{search,search_plan,search_by_pk,search_requery,explain,query,calc_distance}.go` compile and run the read graphs.
+- `internal/views/queryclient/plan/` defines the logical nodes, optimizer passes and physical lowering.
 - `internal/views/queryclient/{scanner,shard_scanner,shard_client,adaptive_shard_client,shard_reduce,statistics}.go` implement fan-out, reduction and runtime counts.
 - `internal/views/queryclient/{shard_scanner,shard_client,shard_reduce,adaptive_shard_client}_test.go` cover retained plans, empty shards, exact frontiers, hedging and retry cleanup.
 - `internal/streamingnode/client/handler/node_mismatch_test.go` and `internal/querynodev2/qnview/shard_retry_test.go` exercise recovery through the public client.

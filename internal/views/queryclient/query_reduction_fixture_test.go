@@ -19,7 +19,7 @@ package queryclient
 import (
 	"context"
 
-	"go.opentelemetry.io/otel"
+	"github.com/bytedance/mockey"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -30,21 +30,16 @@ import (
 	"github.com/milvus-io/milvus/internal/views/queryclient/dag"
 	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
 	"github.com/milvus-io/milvus/internal/views/queryclient/nodes"
+	"github.com/milvus-io/milvus/internal/views/queryclient/plan"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
-	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-// QueryPipeline is a compiled proxy reduction graph. Each Execute binds its
-// own batch. queryScanFixture keeps the reduced frame until wire finalization.
+// QueryPipeline uses the same logical and physical operators as Query. Only
+// the transport boundary is replaced with the supplied shard results.
 type QueryPipeline struct {
-	graph          *dag.Graph
-	input          dag.Ref[*frame.QueryBatch]
-	output         dag.Ref[*frame.QueryFrame]
-	name           string
-	purpose        frame.QueryPurpose
+	physical       *plan.LoweredGraph
 	schema         *schemapb.CollectionSchema
 	outputFieldIDs []int64
 }
@@ -58,48 +53,50 @@ func NewQueryPipeline(
 	aggregates []*planpb.Aggregate,
 	outputMap *agg.AggregationFieldMap,
 	outputFieldIDs []int64,
-	scanner frame.RetainedScanner,
+	wire *frame.QueryWireSpec,
 	postProcessPlan *chain.QueryPostProcessPlan,
 ) (*QueryPipeline, error) {
-	var b dag.Builder
-	input := dag.AddInput[*frame.QueryBatch](&b, "input")
-	p := &QueryPipeline{input: input, schema: schema, outputFieldIDs: outputFieldIDs}
+	scan := plan.LogicalScalarScan{
+		Schema: schema, Limit: limit, Offset: offset, ReduceType: reduceType, Public: true,
+		OrderByFields: orderByFields, GroupByFieldIDs: groupByFieldIDs, Aggregates: aggregates,
+		OutputFieldIDs: outputFieldIDs,
+	}
 	if agg.HasPercentile(aggregates) {
-		p.purpose = frame.QueryPercentile
+		scan.Purpose = frame.QueryPercentile
 	}
-	output, name, err := AddQueryReduction(&b, input, schema, limit, offset, reduceType, orderByFields,
-		groupByFieldIDs, aggregates, outputMap, outputFieldIDs,
-		scanner, postProcessPlan)
+	if wire == nil {
+		wire = &frame.QueryWireSpec{OutputFieldIDs: outputFieldIDs, Requery: true}
+	}
+	project := plan.LogicalProject{
+		Schema: schema, HasWire: true, QueryWire: *wire, OutputFieldIDs: outputFieldIDs, OutputMap: outputMap,
+	}
+	logical, err := buildQueryGraph(&plan.LogicalBuilder{}, scan, project, postProcessPlan)
 	if err != nil {
 		return nil, err
 	}
-	p.name = name
-	graph, err := b.Build(output.NodeID())
+	physical, err := lowerPlan(logical, plan.LowerEnv{
+		Binding: &frame.ReadBinding{ReadSchema: schema}, Scanner: &shardScanner{},
+		BuildQueryPlan: func(*plan.LogicalScalarScan, []byte) (frame.CompiledQueryPlan, error) {
+			return frame.CompiledQueryPlan{Request: &internalpb.RetrieveRequest{}}, nil
+		},
+	}, &frame.ExecutionReport{})
 	if err != nil {
 		return nil, err
 	}
-	p.graph, p.output = graph, output
-	return p, nil
+	return &QueryPipeline{physical: physical, schema: schema, outputFieldIDs: outputFieldIDs}, nil
 }
 
 func (p *QueryPipeline) Execute(ctx context.Context, results []*internalpb.RetrieveResults) (*milvuspb.QueryResults, error) {
-	batch := frame.NewQueryBatch(results, &frame.ReadBinding{ReadSchema: p.schema}, nil, p.purpose)
-	batch.Public = true
-	output, err := p.reduce(ctx, batch)
+	defer mockey.Mock((*shardScanner).QueryBatch).Return(results, nil, nil).Build().UnPatch()
+	run, err := dag.NewExecutor(dag.ExecConfig{CostMerger: frame.StorageCostMerger}).Run(ctx, p.physical.Graph)
 	if err != nil {
 		return nil, err
 	}
-	return p.queryResults(output.Result)
-}
-
-func (p *QueryPipeline) reduce(ctx context.Context, batch *frame.QueryBatch) (*frame.QueryFrame, error) {
-	ctx, span := otel.Tracer(typeutil.ProxyRole).Start(ctx, "QueryPipeline.Execute")
-	defer span.End()
-	run, err := dag.NewExecutor(dag.ExecConfig{}).Run(ctx, p.graph, p.input.Bind(batch))
+	result, err := queryResult(run, p.physical.Outputs[0])
 	if err != nil {
-		return nil, merr.Wrapf(err, "pipeline [%s]", p.name)
+		return nil, err
 	}
-	return dag.MustRead(run, p.output)
+	return result.Result, nil
 }
 
 func (p *QueryPipeline) queryResults(output *internalpb.RetrieveResults) (*milvuspb.QueryResults, error) {

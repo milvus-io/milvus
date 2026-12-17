@@ -200,12 +200,18 @@ func (s *SearchPipelineSuite) TestRunFromReducedSkipsReduceNode() {
 			Scores:     []float32{0.5},
 		},
 	}
-	pipeline := &pipelineFixture{pipeline: &pipeline{name: searchPipe, roundDecimal: -1}}
+	pk := &schemapb.FieldSchema{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}
+	task := testReductionTask(pk, 1, 1, 0, nil)
+	task.schema = mustNewSchemaInfo(&schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{pk}})
+	task.queryInfos[0] = &planpb.QueryInfo{RoundDecimal: -1}
+	pipeline, err := fixtureSearchPipeline(task)
+	s.Require().NoError(err)
 	storageCost := segcore.StorageCost{ScannedRemoteBytes: 10, ScannedTotalBytes: 20}
 	result, actualStorageCost, err := pipeline.RunFromReduced(context.Background(), s.span, []*milvuspb.SearchResults{reduced}, []searchScoreInfo{newSearchScoreInfo("L2", false)}, storageCost)
 	s.Require().NoError(err)
 	s.Equal(0, patch.Times())
-	s.Same(reduced.Results, result.Results)
+	s.Same(reduced.Results.Ids, result.Results.Ids)
+	s.Equal(reduced.Results.Scores, result.Results.Scores)
 	s.Equal(storageCost, actualStorageCost)
 }
 
@@ -1208,9 +1214,8 @@ func (s *SearchPipelineSuite) TestSearchPipeline() {
 		},
 	}
 
-	pipeline, err := fixturePipeline(searchPipe, task)
+	pipeline, err := fixtureSearchPipeline(task)
 	s.NoError(err)
-	pipeline.project = true
 
 	sr := genTestSearchResultData(2, 10, schemapb.DataType_Int64, "intField", 101, false)
 	results, storageCost, err := pipeline.Run(context.Background(), s.span, []*internalpb.SearchResults{sr}, segcore.StorageCost{ScannedRemoteBytes: 100, ScannedTotalBytes: 250})
@@ -1276,9 +1281,9 @@ func (s *SearchPipelineSuite) TestSearchPipelineWithRequery() {
 	mocker := mockTest(s.T(), (*searchCompiler).fetchFields, &frame.FieldBatch{Source: frame.FieldsFromRetainedRead, Fields: []*schemapb.FieldData{f1, f2}}, segcore.StorageCost{ScannedRemoteBytes: 100, ScannedTotalBytes: 200}, nil)
 	defer mocker.UnPatch()
 
-	pipeline, err := fixturePipeline(searchWithRequeryPipe, task)
+	task.needRequery = true
+	pipeline, err := fixtureSearchPipeline(task)
 	s.NoError(err)
-	pipeline.project = true
 
 	results, storageCost, err := pipeline.Run(context.Background(), s.span, []*internalpb.SearchResults{
 		genTestSearchResultData(2, 10, schemapb.DataType_Int64, "intField", 101, false),
@@ -1348,9 +1353,8 @@ func (s *SearchPipelineSuite) TestSearchWithRerankPipe() {
 		},
 	}
 
-	pipeline, err := fixturePipeline(searchWithRerankPipe, task)
+	pipeline, err := fixtureSearchPipeline(task)
 	s.NoError(err)
-	pipeline.project = true
 
 	searchResults := genTestSearchResultData(2, 10, schemapb.DataType_Int64, "intField", 101, false)
 	results, _, err := pipeline.Run(context.Background(), s.span, []*internalpb.SearchResults{searchResults}, segcore.StorageCost{})
@@ -1429,9 +1433,9 @@ func (s *SearchPipelineSuite) TestSearchWithRerankRequeryPipe() {
 	mocker := mockTest(s.T(), (*searchCompiler).fetchFields, &frame.FieldBatch{Source: frame.FieldsFromRetainedRead, Fields: []*schemapb.FieldData{f1, f2}}, segcore.StorageCost{}, nil)
 	defer mocker.UnPatch()
 
-	pipeline, err := fixturePipeline(searchWithRerankRequeryPipe, task)
+	task.needRequery = true
+	pipeline, err := fixtureSearchPipeline(task)
 	s.NoError(err)
-	pipeline.project = true
 
 	searchResults := genTestSearchResultData(2, 10, schemapb.DataType_Int64, "intField", 101, false)
 	results, storageCost, err := pipeline.Run(context.Background(), s.span, []*internalpb.SearchResults{searchResults}, segcore.StorageCost{})
@@ -1464,9 +1468,8 @@ func (s *SearchPipelineSuite) TestHybridSearchPipe() {
 		[]string{},
 	)
 
-	pipeline, err := fixturePipeline(hybridSearchPipe, task)
+	pipeline, err := fixtureSearchPipeline(task)
 	s.NoError(err)
-	pipeline.project = true
 
 	f1 := genTestSearchResultData(2, 10, schemapb.DataType_Int64, "intField", 101, true)
 	f2 := genTestSearchResultData(2, 10, schemapb.DataType_Int64, "intField", 101, true)
@@ -1535,10 +1538,14 @@ func (s *SearchPipelineSuite) TestFilterFieldOperatorWithStructArrayFields() {
 	s.NoError(err)
 	s.NotNil(resultData)
 	s.NotNil(resultData.Results.FieldsData)
-	s.Len(resultData.Results.FieldsData, 4)
+	fields := resultData.Results.FieldsData
+	s.Require().Len(fields, 3)
+	s.Equal("structArray", fields[2].FieldName)
+	children := fields[2].GetStructArrays().GetFields()
+	s.Require().Len(children, 2)
 
-	// Verify all fields including struct array fields got their names and types set
-	for _, field := range resultData.Results.FieldsData {
+	// Wire finalization reconstructs the two physical children into one struct.
+	for _, field := range slices.Concat(fields[:2], children) {
 		switch field.FieldId {
 		case 101:
 			s.Equal("intField", field.FieldName)
@@ -1649,9 +1656,9 @@ func (s *SearchPipelineSuite) TestHybridSearchWithRequeryAndRerankByDataPipe() {
 	mocker := mockTest(s.T(), (*searchCompiler).fetchFields, &frame.FieldBatch{Source: frame.FieldsFromRetainedRead, Fields: []*schemapb.FieldData{f1, f2}}, segcore.StorageCost{}, nil)
 	defer mocker.UnPatch()
 
-	pipeline, err := fixturePipeline(hybridSearchWithRequeryAndRerankByFieldDataPipe, task)
+	task.needRequery = true
+	pipeline, err := fixtureSearchPipeline(task)
 	s.NoError(err)
-	pipeline.project = true
 	d1 := genTestSearchResultData(2, 10, schemapb.DataType_Int64, "intField", 101, true)
 	d2 := genTestSearchResultData(2, 10, schemapb.DataType_Int64, "intField", 101, true)
 	results, _, err := pipeline.Run(context.Background(), s.span, []*internalpb.SearchResults{d1, d2}, segcore.StorageCost{})
@@ -1680,6 +1687,7 @@ func (s *SearchPipelineSuite) TestHybridSearchWithRequeryAndRerankByDataPipe_Ele
 		{"2"},
 	}, []string{"intField"})
 	task.hybridElementLevel = true
+	task.rerankMeta.(*funcScoreRerankMeta).inputFieldIDs = []int64{101}
 
 	input := &milvuspb.SearchResults{
 		Status: merr.Success(),
@@ -1746,9 +1754,9 @@ func (s *SearchPipelineSuite) TestHybridSearchWithRequeryAndRerankByDataPipe_Ele
 		})
 	}).Build()
 	defer rankPatch.UnPatch()
-	pipeline, err := fixturePipeline(hybridSearchWithRequeryAndRerankByFieldDataPipe, task)
+	task.needRequery = true
+	pipeline, err := fixtureSearchPipeline(task)
 	s.Require().NoError(err)
-	pipeline.project = true
 	results, cost, err := pipeline.RunFromReduced(s.T().Context(), s.span, []*milvuspb.SearchResults{input}, testSearchScoreInfos("IP"), segcore.StorageCost{ScannedRemoteBytes: 10, ScannedTotalBytes: 20})
 	s.Require().NoError(err)
 	s.Equal(1, queryPatch.Times())
@@ -1781,9 +1789,9 @@ func (s *SearchPipelineSuite) TestHybridSearchWithRequeryPipe() {
 	mocker := mockTest(s.T(), (*searchCompiler).fetchFields, &frame.FieldBatch{Source: frame.FieldsFromRetainedRead, Fields: []*schemapb.FieldData{f1, f2}}, segcore.StorageCost{}, nil)
 	defer mocker.UnPatch()
 
-	pipeline, err := fixturePipeline(hybridSearchWithRequeryPipe, task)
+	task.needRequery = true
+	pipeline, err := fixtureSearchPipeline(task)
 	s.NoError(err)
-	pipeline.project = true
 
 	d1 := genTestSearchResultData(2, 10, schemapb.DataType_Int64, "intField", 101, true)
 	d2 := genTestSearchResultData(2, 10, schemapb.DataType_Int64, "intField", 101, true)
@@ -2179,10 +2187,11 @@ func (s *SearchPipelineSuite) TestNewSearchReduceOperatorUsesPipelineOffsetParam
 		},
 	}
 
-	op, err := fixturePipeline(searchWithOrderByPipe, task)
+	task.orderByFields = []frame.OrderByField{{FieldID: 101, FieldName: "id"}}
+	op, err := fixtureSearchPipeline(task)
 
 	s.NoError(err)
-	s.Equal(int64(0), op.reduce.ReduceOffset)
+	s.Equal(int64(0), op.scan.ReduceOffset)
 }
 
 func (s *SearchPipelineSuite) TestNewOrderByOperatorUsesPluralGroupByFieldIDs() {
@@ -2198,7 +2207,7 @@ func (s *SearchPipelineSuite) TestNewOrderByOperatorUsesPluralGroupByFieldIDs() 
 	}
 
 	task.schema = &schemaInfo{PkField: &schemapb.FieldSchema{FieldID: 100, IsPrimaryKey: true, DataType: schemapb.DataType_Int64}}
-	op, err := fixtureBuiltInPipeline(task)
+	op, err := fixtureSearchPipeline(task)
 	s.NoError(err)
 	orderByOp := op.order
 	s.Equal(int64(101), orderByOp.GroupByFieldID)
@@ -2413,9 +2422,8 @@ func (s *SearchPipelineSuite) TestParseOrderByFieldsErrors() {
 	s.Contains(err.Error(), "JSON")
 }
 
-// TestNewSearchPipelineWithOrderBy tests that newSearchPipeline correctly routes
-// to searchWithOrderByPipe when orderByFields is set
-func (s *SearchPipelineSuite) TestNewSearchPipelineWithOrderBy() {
+// TestSearchWithOrderBy exercises retained fields used by the sort.
+func (s *SearchPipelineSuite) TestSearchWithOrderBy() {
 	collectionName := "test_collection"
 
 	// Mock requery operation
@@ -2454,7 +2462,6 @@ func (s *SearchPipelineSuite) TestNewSearchPipelineWithOrderBy() {
 			},
 			queryInfos:             []*planpb.QueryInfo{{}},
 			translatedOutputFields: []string{"intField"},
-			// Set orderByFields to trigger searchWithOrderByPipe
 			orderByFields: []frame.OrderByField{
 				{FieldName: "intField", OutputFieldName: "intField", Ascending: true},
 			},
@@ -2462,7 +2469,6 @@ func (s *SearchPipelineSuite) TestNewSearchPipelineWithOrderBy() {
 		request: &milvuspb.SearchRequest{Namespace: nil},
 	}
 
-	// Use newSearchPipeline (the actual entry point)
 	pipeline, err := fixtureSearchPipeline(task)
 	s.NoError(err)
 	s.NotNil(pipeline)
@@ -2481,6 +2487,7 @@ func (s *SearchPipelineSuite) TestNewRequeryOperator_WithHighlightDynamicFields(
 	schema := &schemaInfo{
 		CollectionSchema: &schemapb.CollectionSchema{
 			Fields: []*schemapb.FieldSchema{
+				{FieldID: 104, Name: "$meta", DataType: schemapb.DataType_JSON, IsDynamic: true},
 				{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
 				{FieldID: 101, Name: "title", DataType: schemapb.DataType_VarChar},
 			},
@@ -2514,20 +2521,22 @@ func (s *SearchPipelineSuite) TestNewRequeryOperator_WithHighlightDynamicFields(
 		},
 	}
 
-	op, err := task.compile().fieldFetchPlan()
+	task.needRequery = true
+	op, err := fixtureSearchPipeline(task)
 	s.NoError(err)
 	s.NotNil(op)
 
 	// Verify that dynamic fields from highlighter are included in output fields
-	s.Contains(op.OutputFields, "title")
-	s.Contains(op.OutputFields, "dyn_field1")
-	s.Contains(op.OutputFields, "dyn_field2")
+	s.Contains(op.fetch.Fields, "title")
+	s.Contains(op.fetch.Fields, "dyn_field1")
+	s.Contains(op.fetch.Fields, "dyn_field2")
 }
 
 func (s *SearchPipelineSuite) TestNewRequeryOperatorIncludesOrderByOutputFieldNames() {
 	schema := &schemaInfo{
 		CollectionSchema: &schemapb.CollectionSchema{
 			Fields: []*schemapb.FieldSchema{
+				{FieldID: 104, Name: "$meta", DataType: schemapb.DataType_JSON, IsDynamic: true},
 				{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
 				{FieldID: 101, Name: "title", DataType: schemapb.DataType_VarChar},
 				{FieldID: 102, Name: "metadata", DataType: schemapb.DataType_JSON},
@@ -2554,10 +2563,11 @@ func (s *SearchPipelineSuite) TestNewRequeryOperatorIncludesOrderByOutputFieldNa
 		request: &milvuspb.SearchRequest{CollectionName: "test_collection"},
 	}
 
-	op, err := task.compile().fieldFetchPlan()
+	task.needRequery = true
+	op, err := fixtureSearchPipeline(task)
 	s.NoError(err)
 
-	s.ElementsMatch([]string{"title", "price", "metadata", "dynamic_price"}, op.OutputFields)
+	s.ElementsMatch([]string{"title", "price", "metadata", "dynamic_price"}, op.fetch.Fields)
 }
 
 func (s *SearchPipelineSuite) TestNewRequeryOperator_WithoutHighlighter() {
@@ -2591,17 +2601,16 @@ func (s *SearchPipelineSuite) TestNewRequeryOperator_WithoutHighlighter() {
 		},
 	}
 
-	op, err := task.compile().fieldFetchPlan()
+	task.needRequery = true
+	op, err := fixtureSearchPipeline(task)
 	s.NoError(err)
 	s.NotNil(op)
 
 	// Verify only translated output fields are included
-	s.Equal([]string{"title"}, op.OutputFields)
+	s.Equal([]string{"title"}, op.fetch.Fields)
 }
 
-func (s *SearchPipelineSuite) TestNewBuiltInPipelineWithAggCtx() {
-	// searchWithAggPipe now chains searchReduceOp → aggregateOp, so the task
-	// needs a schema with a PK so searchReduceOp's factory can initialize.
+func (s *SearchPipelineSuite) TestLogicalSearchAggProjection() {
 	pkField := &schemapb.FieldSchema{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}
 	aggCtx, err := agg.NewContext(1, nil, nil, nil)
 	s.Require().NoError(err)
@@ -2617,13 +2626,13 @@ func (s *SearchPipelineSuite) TestNewBuiltInPipelineWithAggCtx() {
 		},
 	}
 
-	pipeline, err := fixtureBuiltInPipeline(task)
+	pipeline, err := fixtureSearchPipeline(task)
 	s.NoError(err)
 	s.NotNil(pipeline)
-	s.Equal(searchWithAggPipe, pipeline.name)
+	s.True(pipeline.project.IsSearchAgg)
 }
 
-func (s *SearchPipelineSuite) TestNewSearchPipelineWithAggCtxSkipsEndNode() {
+func (s *SearchPipelineSuite) TestLogicalSearchAggSkipsHighlight() {
 	pkField := &schemapb.FieldSchema{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}
 	aggCtx, err := agg.NewContext(1, nil, nil, nil)
 	s.Require().NoError(err)
@@ -2643,8 +2652,8 @@ func (s *SearchPipelineSuite) TestNewSearchPipelineWithAggCtxSkipsEndNode() {
 	pipeline, err := fixtureSearchPipeline(task)
 	s.NoError(err)
 	s.NotNil(pipeline)
-	s.Equal(searchWithAggPipe, pipeline.name)
-	s.False(pipeline.project)
+	s.True(pipeline.project.IsSearchAgg)
+	s.True(pipeline.scan.IsAggregation)
 	s.Nil(pipeline.highlight)
 }
 
@@ -2686,12 +2695,13 @@ func (s *SearchPipelineSuite) TestNewRequeryOperator_WithHighlighterNoDynamicFie
 		},
 	}
 
-	op, err := task.compile().fieldFetchPlan()
+	task.needRequery = true
+	op, err := fixtureSearchPipeline(task)
 	s.NoError(err)
 	s.NotNil(op)
 
 	// Verify only translated output fields are included (no dynamic fields added)
-	s.Equal([]string{"title"}, op.OutputFields)
+	s.Equal([]string{"title"}, op.fetch.Fields)
 }
 
 func (s *SearchPipelineSuite) TestFunctionScoreDuplicateInputs() {

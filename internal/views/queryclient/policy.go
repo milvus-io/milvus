@@ -35,16 +35,14 @@ const (
 
 type readPolicy struct {
 	readSpec
-	RetryHooks
-	parent    *boundRead
-	build     func(context.Context, int, *boundRead) (dag.Attempt, error)
-	onSuccess func(context.Context, *dag.RunResult) (bool, error)
+	build func(context.Context, int, *boundRead) (dag.Attempt, error)
 }
 
 // All mutable state is confined to one synchronous RunWithRetry call.
-type readExecution struct {
+type readRunner struct {
 	*viewQueryClient
 	readPolicy
+	admission   Admission
 	bound       *boundRead
 	meta        *CollectionMetadata
 	autoLoad    bool
@@ -56,43 +54,47 @@ type readExecution struct {
 }
 
 func (c *viewQueryClient) runWithPolicy(ctx context.Context, policy readPolicy) (*dag.RunResult, error) {
-	r := &readExecution{viewQueryClient: c, readPolicy: policy, backoff: 200 * time.Millisecond}
+	admission := policy.Admission
+	if admission == nil {
+		admission = c.cfg.Admission
+	}
+	if admission == nil {
+		admission = noopAdmission{}
+	}
+	r := &readRunner{viewQueryClient: c, readPolicy: policy, admission: admission, backoff: 200 * time.Millisecond}
 	attempts := maxReadAttempts
-	if policy.parent != nil || policy.Time.hasRetainedPlans() {
+	if policy.Time.hasRetainedPlans() {
 		// A rescan cannot reselect a view. Propagate failure to the parent.
 		attempts = 1
-		r.bound = policy.parent
 	} else if !policy.kind.isDML() {
 		r.autoLoad = c.cfg.AutoLoader != nil && c.cfg.AutoLoader.Enabled()
 	}
 	return c.executor.RunWithRetry(ctx, dag.RetryConfig{
 		MaxAttempts:   attempts,
-		WrapRetryLoop: policy.WrapRetryLoop,
+		WrapRetryLoop: admission.AcquireLoop,
 		WrapAttempt:   r.attempt,
 		Build:         r.buildAttempt,
 		OnError:       r.onError,
-		OnSuccess:     policy.onSuccess,
 	})
 }
 
 // DQL snapshots the switch at admission. DML checks the live switch both
 // before waiting for readiness and before retrying a failed load.
-func (r *readExecution) autoLoadEnabled() bool {
+func (r *readRunner) autoLoadEnabled() bool {
 	if r.kind.isDML() {
 		return r.cfg.AutoLoader != nil && r.cfg.AutoLoader.Enabled()
 	}
 	return r.autoLoad
 }
 
-// Readiness waits happen inside WrapRetryLoop but outside the DML slot.
-func (r *readExecution) attempt(ctx context.Context, run func(context.Context) error) error {
-	if r.parent != nil || r.Time.hasRetainedPlans() {
+// Readiness waits happen inside AcquireLoop but outside the execution slot.
+func (r *readRunner) attempt(ctx context.Context, run func(context.Context) error) error {
+	if r.Time.hasRetainedPlans() {
 		// Nested reads share the winning admission and its timing.
 		return run(ctx)
 	}
 	r.loadFailed, r.readStarted = false, false
-	// Fallback and ground truth reuse the successful binding. They need
-	// their own admission, but do not restart readiness or wait for a load.
+	// An iterator keeps its pinned binding across a restart.
 	if r.bound == nil || r.forceLoad {
 		observer := r.cfg.Observer
 		if observer.OnReadiness != nil {
@@ -107,13 +109,10 @@ func (r *readExecution) attempt(ctx context.Context, run func(context.Context) e
 			observer.OnReady(ctx)
 		}
 	}
-	if r.WrapAttempt != nil {
-		return r.WrapAttempt(ctx, run)
-	}
-	return run(ctx)
+	return r.admission.AcquireAttempt(ctx, run)
 }
 
-func (r *readExecution) ensureReady(ctx context.Context) error {
+func (r *readRunner) ensureReady(ctx context.Context) error {
 	// A confirmed release takes precedence over a stale positive watch.
 	if !r.forceLoad {
 		if r.meta == nil {
@@ -139,7 +138,7 @@ func (r *readExecution) ensureReady(ctx context.Context) error {
 		return err
 	}
 	// Readiness may have waited through a schema change. Only a pinned
-	// iterator or successful fallback can keep using its original binding.
+	// iterator can keep using its original binding.
 	if r.bound == nil {
 		r.meta = nil
 	}
@@ -147,7 +146,7 @@ func (r *readExecution) ensureReady(ctx context.Context) error {
 	return nil
 }
 
-func (r *readExecution) buildAttempt(ctx context.Context, attempt int) (dag.Attempt, error) {
+func (r *readRunner) buildAttempt(ctx context.Context, attempt int) (dag.Attempt, error) {
 	r.readStarted = true
 	if r.bound == nil {
 		bound, err := r.resolveReadBinding(ctx, r.readSpec, r.meta)
@@ -166,7 +165,7 @@ func (r *readExecution) buildAttempt(ctx context.Context, attempt int) (dag.Atte
 	return r.build(ctx, attempt, r.bound)
 }
 
-func (r *readExecution) onError(ctx context.Context, err error) (bool, error) {
+func (r *readRunner) onError(ctx context.Context, err error) (bool, error) {
 	transient := !merr.IsCanceledOrTimeout(err) && merr.GetErrorType(err) != merr.InputError
 	switch {
 	case r.loadFailed:

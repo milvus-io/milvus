@@ -27,11 +27,17 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
+	"github.com/milvus-io/milvus/internal/views/queryclient/nodes"
+	"github.com/milvus-io/milvus/internal/views/queryclient/plan"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+func packLookup(lookup *plan.LogicalLookup) nodes.PackPlaceholderNode {
+	return nodes.PackPlaceholderNode{IDs: lookup.IDs, PrimaryField: lookup.PrimaryField, FieldToFetch: lookup.TargetField, BM25: lookup.BM25}
+}
 
 func TestSearchByPKBM25Detection(t *testing.T) {
 	// Test that getBM25FunctionOfAnnsField correctly identifies BM25 functions
@@ -196,11 +202,11 @@ func TestSearchByPKPack_PreservesInputIDOrder(t *testing.T) {
 
 	// caller asks in a different order
 	req := searchByPKRequest([]int64{3, 1, 2})
-	execution := &searchExecution{req: &SearchRequest{IDs: req.GetIds(), SubSearchRequest: SubSearchRequest{AnnsField: req.SearchParams[0].Value}}}
+	input := &SearchRequest{IDs: req.GetIds(), SubSearchRequest: SubSearchRequest{AnnsField: req.SearchParams[0].Value}}
 	binding := &frame.ReadBinding{ReadSchema: metadata.CollectionSchema, CollectionID: 42}
-	packer, err := execution.pkLookup(&boundRead{collection: &CollectionMetadata{Schema: metadata}, ReadBinding: binding})
+	packer, err := input.pkLookup(&boundRead{collection: &CollectionMetadata{Schema: metadata}, ReadBinding: binding})
 	require.NoError(t, err)
-	packed, err := packer.Pack(result, binding)
+	packed, err := packLookup(packer).Pack(result, binding)
 	require.NoError(t, err)
 
 	pb := &commonpb.PlaceholderGroup{}
@@ -245,11 +251,11 @@ func TestSearchByPKPack_PreservesInputIDOrderForVarCharPK(t *testing.T) {
 			IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: []string{"c", "a", "b"}}},
 		},
 	}
-	execution := &searchExecution{req: &SearchRequest{IDs: req.GetIds(), SubSearchRequest: SubSearchRequest{AnnsField: req.SearchParams[0].Value}}}
+	input := &SearchRequest{IDs: req.GetIds(), SubSearchRequest: SubSearchRequest{AnnsField: req.SearchParams[0].Value}}
 	binding := &frame.ReadBinding{ReadSchema: metadata.CollectionSchema, CollectionID: 42}
-	packer, err := execution.pkLookup(&boundRead{collection: &CollectionMetadata{Schema: metadata}, ReadBinding: binding})
+	packer, err := input.pkLookup(&boundRead{collection: &CollectionMetadata{Schema: metadata}, ReadBinding: binding})
 	require.NoError(t, err)
-	packed, err := packer.Pack(result, binding)
+	packed, err := packLookup(packer).Pack(result, binding)
 	require.NoError(t, err)
 
 	pb := &commonpb.PlaceholderGroup{}
@@ -281,11 +287,11 @@ func TestSearchByPKPack_PreservesInputIDOrderForValidData(t *testing.T) {
 	)
 
 	req := searchByPKRequest([]int64{3, 1, 2})
-	execution := &searchExecution{req: &SearchRequest{IDs: req.GetIds(), SubSearchRequest: SubSearchRequest{AnnsField: req.SearchParams[0].Value}}}
+	input := &SearchRequest{IDs: req.GetIds(), SubSearchRequest: SubSearchRequest{AnnsField: req.SearchParams[0].Value}}
 	binding := &frame.ReadBinding{ReadSchema: metadata.CollectionSchema, CollectionID: 42}
-	packer, err := execution.pkLookup(&boundRead{collection: &CollectionMetadata{Schema: metadata}, ReadBinding: binding})
+	packer, err := input.pkLookup(&boundRead{collection: &CollectionMetadata{Schema: metadata}, ReadBinding: binding})
 	require.NoError(t, err)
-	packed, err := packer.Pack(result, binding)
+	packed, err := packLookup(packer).Pack(result, binding)
 	require.NoError(t, err)
 
 	// ids are 3, 1, 2 and only PK 1 is null
@@ -320,11 +326,11 @@ func TestSearchByPKPack_AllNullVectorsYieldEmptySearch(t *testing.T) {
 	)
 
 	req := searchByPKRequest([]int64{3, 1, 2})
-	execution := &searchExecution{req: &SearchRequest{IDs: req.GetIds(), SubSearchRequest: SubSearchRequest{AnnsField: req.SearchParams[0].Value}}}
+	input := &SearchRequest{IDs: req.GetIds(), SubSearchRequest: SubSearchRequest{AnnsField: req.SearchParams[0].Value}}
 	binding := &frame.ReadBinding{ReadSchema: metadata.CollectionSchema, CollectionID: 42}
-	packer, err := execution.pkLookup(&boundRead{collection: &CollectionMetadata{Schema: metadata}, ReadBinding: binding})
+	packer, err := input.pkLookup(&boundRead{collection: &CollectionMetadata{Schema: metadata}, ReadBinding: binding})
 	require.NoError(t, err)
-	packed, err := packer.Pack(result, binding)
+	packed, err := packLookup(packer).Pack(result, binding)
 	require.NoError(t, err)
 
 	assert.Equal(t, []bool{false, false, false}, packed.ValidData)
@@ -419,11 +425,11 @@ func TestSearchByPKPack_CompactsNullableBM25Text(t *testing.T) {
 
 	req := searchByPKRequest([]int64{3, 1, 2})
 	req.SearchParams = []*commonpb.KeyValuePair{{Key: AnnsFieldKey, Value: "sparse"}}
-	execution := &searchExecution{req: &SearchRequest{IDs: req.GetIds(), SubSearchRequest: SubSearchRequest{AnnsField: req.SearchParams[0].Value}}}
+	input := &SearchRequest{IDs: req.GetIds(), SubSearchRequest: SubSearchRequest{AnnsField: req.SearchParams[0].Value}}
 	binding := &frame.ReadBinding{ReadSchema: metadata.CollectionSchema, CollectionID: 42}
-	packer, err := execution.pkLookup(&boundRead{collection: &CollectionMetadata{Schema: metadata}, ReadBinding: binding})
+	packer, err := input.pkLookup(&boundRead{collection: &CollectionMetadata{Schema: metadata}, ReadBinding: binding})
 	require.NoError(t, err)
-	packed, err := packer.Pack(result, binding)
+	packed, err := packLookup(packer).Pack(result, binding)
 	require.NoError(t, err)
 
 	// ids are 3, 1, 2 and only PK 1 is null
@@ -450,11 +456,11 @@ func TestSearchByPKPack_AllNullBM25TextYieldsEmptySearch(t *testing.T) {
 
 	req := searchByPKRequest([]int64{2, 1})
 	req.SearchParams = []*commonpb.KeyValuePair{{Key: AnnsFieldKey, Value: "sparse"}}
-	execution := &searchExecution{req: &SearchRequest{IDs: req.GetIds(), SubSearchRequest: SubSearchRequest{AnnsField: req.SearchParams[0].Value}}}
+	input := &SearchRequest{IDs: req.GetIds(), SubSearchRequest: SubSearchRequest{AnnsField: req.SearchParams[0].Value}}
 	binding := &frame.ReadBinding{ReadSchema: metadata.CollectionSchema, CollectionID: 42}
-	packer, err := execution.pkLookup(&boundRead{collection: &CollectionMetadata{Schema: metadata}, ReadBinding: binding})
+	packer, err := input.pkLookup(&boundRead{collection: &CollectionMetadata{Schema: metadata}, ReadBinding: binding})
 	require.NoError(t, err)
-	packed, err := packer.Pack(result, binding)
+	packed, err := packLookup(packer).Pack(result, binding)
 	require.NoError(t, err)
 
 	assert.Equal(t, []bool{false, false}, packed.ValidData)
@@ -503,8 +509,8 @@ func TestSearchByPKPrecheckBeforeLookup(t *testing.T) {
 		t.Run(tc.message, func(t *testing.T) {
 			req := searchByPKRequest(tc.ids)
 			req.SearchParams[0].Value = tc.field
-			execution := &searchExecution{req: &SearchRequest{IDs: req.GetIds(), SubSearchRequest: SubSearchRequest{AnnsField: tc.field}}}
-			packed, err := execution.pkLookup(&boundRead{collection: &CollectionMetadata{Schema: mustNewSchemaInfo(tc.schema)}, ReadBinding: &frame.ReadBinding{CollectionID: 42, ReadSchema: tc.schema}})
+			input := &SearchRequest{IDs: req.GetIds(), SubSearchRequest: SubSearchRequest{AnnsField: tc.field}}
+			packed, err := input.pkLookup(&boundRead{collection: &CollectionMetadata{Schema: mustNewSchemaInfo(tc.schema)}, ReadBinding: &frame.ReadBinding{CollectionID: 42, ReadSchema: tc.schema}})
 			require.Nil(t, packed)
 			require.ErrorContains(t, err, tc.message)
 			require.NotNil(t, req.GetIds())

@@ -32,6 +32,9 @@ type RecallComputeNode struct {
 	ID          dag.NodeID
 	Primary     dag.Ref[*frame.SearchFrame]
 	GroundTruth dag.Ref[*frame.SearchFrame]
+	// Masks refer to the same original PK positions, even if the page
+	// and the ground truth were collected on different read bindings.
+	PrimaryValid, TruthValid []bool
 }
 
 func (n RecallComputeNode) Spec() dag.NodeSpec {
@@ -51,13 +54,52 @@ func (n RecallComputeNode) Run(_ context.Context, _ *dag.ExecContext, in dag.Inp
 		return dag.Result[*frame.SearchFrame]{}, merr.WrapErrServiceInternalMsg("recall requires primary and ground truth search results")
 	}
 	data := frame.CopySearchData(primary.Results[0])
-	if err := ComputeRecall(data, gt.Results[0]); err != nil {
+	if err := n.compute(data, gt.Results[0]); err != nil {
 		return dag.Result[*frame.SearchFrame]{}, err
 	}
 	out := *primary
 	out.Results = slices.Clone(primary.Results)
 	out.Results[0] = data
 	return dag.Continue(&out), nil
+}
+
+// Only query boundaries need realignment after a change in NULL positions.
+// Keep the hits flat and return recalls in the winner's compact layout.
+func (n RecallComputeNode) compute(primary, truth *schemapb.SearchResultData) error {
+	if slices.Equal(n.PrimaryValid, n.TruthValid) {
+		return ComputeRecall(primary, truth)
+	}
+	page, err := recallRows(primary, n.PrimaryValid)
+	if err != nil {
+		return err
+	}
+	gt, err := recallRows(truth, n.TruthValid)
+	if err != nil {
+		return err
+	}
+	if err := ComputeRecall(page, gt); err != nil {
+		return err
+	}
+	if len(n.PrimaryValid) > 0 {
+		primary.Recalls = page.Recalls[:0]
+		for i, valid := range n.PrimaryValid {
+			if valid {
+				primary.Recalls = append(primary.Recalls, page.Recalls[i])
+			}
+		}
+	}
+	return nil
+}
+
+func recallRows(data *schemapb.SearchResultData, valid []bool) (*schemapb.SearchResultData, error) {
+	if len(valid) == 0 {
+		return data, nil
+	}
+	topks, err := expandQueryValues(data.Topks, valid, "topks")
+	if err != nil {
+		return nil, err
+	}
+	return &schemapb.SearchResultData{NumQueries: int64(len(valid)), Topks: topks, Ids: data.Ids}, nil
 }
 
 // ComputeRecall writes per-query recall into an owned result envelope.

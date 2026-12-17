@@ -22,6 +22,8 @@ import (
 	"strconv"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/agg"
@@ -42,11 +44,12 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-// A compiler lives for one attempt. Only the expression is needed to route
-// partition keys. Compile the remaining columns once the binding is final.
+// The frontend parses each predicate once per binding. Serialization waits
+// until routing and any expression-based reference lookup have completed.
 type queryCompiler struct {
 	QueryProjection
-	client     *viewQueryClient
+	outputIDs  []int64
+	distance   *calcDistanceSpec
 	req        *QueryRequest
 	schema     *schemautil.SchemaInfo
 	pk         *schemapb.FieldSchema
@@ -116,9 +119,11 @@ func (q *queryCompiler) prepare(ctx context.Context, meta *CollectionMetadata) e
 	}
 	collectExecFeatureBits(q.plan, req.CollectFeatureBits)
 	if req.Purpose == DeleteRead {
-		return ValidateDeletePlan(q.plan, req.Expr)
+		if err := ValidateDeletePlan(q.plan, req.Expr); err != nil {
+			return err
+		}
 	}
-	return nil
+	return q.prepareProjection()
 }
 
 // ValidateDeletePlan also runs after a rebind, before a new read can produce
@@ -167,10 +172,10 @@ func (spec *IteratorSpec) cursor(pkType schemapb.DataType) (*planpb.QueryIterato
 	return cursor, nil
 }
 
-func (q *queryCompiler) compile(ctx context.Context, b *boundRead) (*internalpb.RetrieveRequest, error) {
+func (q *queryCompiler) prepareProjection() error {
 	req, plan := q.req, q.plan
 	if err := q.Prepare(req, q.schema, plan); err != nil {
-		return nil, err
+		return err
 	}
 	query := plan.GetQuery()
 	query.Limit = req.Limit + req.Offset
@@ -182,23 +187,34 @@ func (q *queryCompiler) compile(ctx context.Context, b *boundRead) (*internalpb.
 		}
 		cursor, err := req.Iterator.cursor(q.pk.GetDataType())
 		if err != nil {
-			return nil, err
+			return err
 		}
 		query.QueryIteratorCursor = cursor
 	}
 	if planparserv2.IsAlwaysTruePlan(plan) && query.Limit == typeutil.Unlimited && len(q.Aggregates) == 0 {
-		return nil, merr.WrapErrParameterInvalidMsg("empty expression should be used with limit")
+		return merr.WrapErrParameterInvalidMsg("empty expression should be used with limit")
 	}
 	// Keep the scan projection separate from the extra vector fetched only
 	// for distance calculation on the worker.
-	outputIDs := plan.OutputFieldIds
-	if err := q.prepareCalcDistance(ctx, b); err != nil {
-		return nil, err
+	q.outputIDs = plan.OutputFieldIds
+	if err := q.prepareCalcDistanceSpec(); err != nil {
+		return err
 	}
 	if q.hasCountStar() && req.Limit != typeutil.Unlimited && len(query.GroupByFieldIds) == 0 {
-		return nil, merr.WrapErrParameterInvalidMsg("count entities with pagination is not allowed")
+		return merr.WrapErrParameterInvalidMsg("count entities with pagination is not allowed")
 	}
-	return req.retrieveRequest(ctx, b.ReadBinding, q.schema, plan, outputIDs, q.reduceType)
+	return nil
+}
+
+func (q *queryCompiler) compile(ctx context.Context, b *boundRead, vector []byte) (*internalpb.RetrieveRequest, error) {
+	plan := q.plan
+	if q.distance != nil && q.distance.Expression != "" {
+		// Only the main_query node sees the extracted vector. Keep the
+		// prepared plan immutable even for an empty sparse reference.
+		plan = proto.CloneOf(plan)
+		plan.GetQuery().CalcDistance.RefVectors = [][]byte{vector}
+	}
+	return q.req.retrieveRequest(ctx, b.ReadBinding, q.schema, plan, q.outputIDs, q.reduceType)
 }
 
 // Both ordinary queries and Search refills encode a private plan against the
@@ -259,23 +275,17 @@ func (req *QueryRequest) retrieveRequest(ctx context.Context, b *frame.ReadBindi
 	return r, nil
 }
 
-func (q *queryCompiler) scanPlan(b *boundRead, r *internalpb.RetrieveRequest) frame.CompiledQueryPlan {
-	cfg := paramtable.Get()
-	plan := frame.CompiledQueryPlan{
-		Request: r, Binding: b.ReadBinding, Public: q.req.Purpose == QueryRead && !q.req.Wire.Raw,
-		OnScanned:              q.req.Observer.OnScanned,
-		ReduceStreamChunkBytes: cfg.ProxyCfg.ReduceStreamChunkBytes.GetAsInt(),
-		MaxOutputSize:          cmp.Or(q.req.Wire.MaxOutputSize, cfg.QuotaConfig.MaxOutputSize.GetAsInt64()),
-	}
+func (q *queryCompiler) purpose(b *boundRead) frame.QueryPurpose {
 	switch {
-	case agg.HasPercentile(r.Aggregates):
-		plan.Purpose = frame.QueryPercentile
+	case agg.HasPercentile(q.plan.GetQuery().GetAggregates()):
+		return frame.QueryPercentile
 	case b.RetainedPlans != nil:
-		plan.Purpose = frame.QueryRetained
+		return frame.QueryRetained
 	case q.req.Purpose.isDML():
-		plan.Purpose = frame.QueryDML
+		return frame.QueryDML
+	default:
+		return frame.QueryOrdinary
 	}
-	return plan
 }
 
 // collectExecFeatureBits asks segcore to record the execution features of a
