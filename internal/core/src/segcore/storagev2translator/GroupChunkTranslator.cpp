@@ -212,6 +212,7 @@ GroupChunkTranslator::GroupChunkTranslator(
     meta_.num_rows_until_chunk_.push_back(0);
     meta_.chunk_memory_size_.reserve(num_cells);
 
+    int64_t max_rows = 0;
     int64_t cumulative_rows = 0;
     for (size_t cell_id = 0; cell_id < num_cells; ++cell_id) {
         auto [start, end] = meta_.get_row_group_range(cell_id);
@@ -220,9 +221,13 @@ GroupChunkTranslator::GroupChunkTranslator(
             cumulative_rows += row_group_row_counts[i];
             cell_size += row_group_sizes[i];
         }
+        max_rows = std::max(
+            max_rows, cumulative_rows - meta_.num_rows_until_chunk_.back());
         meta_.num_rows_until_chunk_.push_back(cumulative_rows);
         meta_.chunk_memory_size_.push_back(cell_size);
     }
+    if (use_mmap_)
+        write_scratch_bytes_ = MmapWriteScratchBytes(field_metas_, max_rows);
 
     if (!(meta_.num_rows_until_chunk_.back() == column_group_info_.row_count)) {
         ThrowInfo(
@@ -309,7 +314,7 @@ GroupChunkTranslator::estimated_loading_usage(
         overhead_bytes += loading_overhead_bytes(size, false);
     }
     if (use_mmap_ && !cids.empty()) {
-        constexpr auto scratch = ChunkWritePlan::kMaxBufferBytes;
+        const auto scratch = write_scratch_bytes_;
         const auto sizer =
             CellBatchSizer(FieldDataLoadBatchSplitTargetBytes(), scratch);
         overhead_bytes +=
@@ -469,7 +474,7 @@ GroupChunkTranslator::get_cells_async(
         FieldDataLoadBatchSplitTargetBytes(),
         priority,
         std::move(finalize_cell),
-        use_mmap_ ? ChunkWritePlan::kMaxBufferBytes : 0);
+        write_scratch_bytes_);
 
     LOG_INFO(
         "[StorageV2] translator {} completed {} batch tasks for column group "
@@ -631,10 +636,9 @@ GroupChunkTranslator::load_group_chunk(
 int64_t
 GroupChunkTranslator::loading_overhead_bytes(int64_t cell_size,
                                              bool include_staging) const {
-    return CellLoadingOverhead(
-        cell_size,
-        has_array_field_,
-        use_mmap_ && include_staging ? ChunkWritePlan::kMaxBufferBytes : 0);
+    return CellLoadingOverhead(cell_size,
+                               has_array_field_,
+                               include_staging ? write_scratch_bytes_ : 0);
 }
 
 }  // namespace milvus::segcore::storagev2translator

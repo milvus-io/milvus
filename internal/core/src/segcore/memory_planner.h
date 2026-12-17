@@ -23,7 +23,10 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
+
+#include "common/FieldMeta.h"
 
 #include "folly/coro/Task.h"
 #include "common/Channel.h"
@@ -109,6 +112,11 @@ FieldDataLoadBatchSplitTargetBytes();
 
 int64_t
 FieldDataReadWindowBytes();
+
+// Cells finalize serially within each batch or window.
+size_t
+MmapWriteScratchBytes(const std::unordered_map<FieldId, FieldMeta>& fields,
+                      int64_t max_rows);
 
 // Includes ARRAY preparation and optionally the per-batch write buffers.
 int64_t

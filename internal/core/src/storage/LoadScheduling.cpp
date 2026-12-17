@@ -581,7 +581,8 @@ GetLoadOrder(const folly::Executor* executor,
     return {ctx && ctx->runtime_load_priority == kUrgentRuntimeLoadPriority
                 ? LoadSchedulingPriority::Urgent
                 : ResolveLoadSchedulingPriority(executor, priority),
-            ctx ? ctx->sequence_id : GetLoadSequence(executor)};
+            ctx && ctx->sequence_id != 0 ? ctx->sequence_id
+                                         : GetLoadSequence(executor)};
 }
 
 void

@@ -38,6 +38,8 @@
 
 #include "arrow/api.h"
 #include "common/EasyAssert.h"
+#include "common/ChunkWritePlan.h"
+#include "storage/LoadScheduling.h"
 #include "folly/CancellationToken.h"
 #include "folly/ExceptionWrapper.h"
 #include "folly/Executor.h"
@@ -816,6 +818,42 @@ class AsyncLoadPipelineTest : public ::testing::Test {
         storage::LoadAdmissionController::GetInstance();
     RecordingManualExecutor executor_;
 };
+
+TEST_F(AsyncLoadPipelineTest, MmapScratchIncludesAllVectorArrayTables) {
+    std::unordered_map<FieldId, FieldMeta> fields;
+    for (int i = 0; i < 4; ++i) {
+        const FieldId id(1302 + i);
+        fields.emplace(id,
+                       FieldMeta(FieldName("profile[embeddings]"),
+                                 id,
+                                 DataType::VECTOR_ARRAY,
+                                 DataType::VECTOR_FLOAT,
+                                 8,
+                                 std::nullopt,
+                                 true,
+                                 true));
+    }
+    EXPECT_EQ(MmapWriteScratchBytes(fields, 250000),
+              ChunkWritePlan::kMaxBufferBytes +
+                  4 * (3 * 250000 + 1) * sizeof(uint32_t));
+}
+
+TEST_F(AsyncLoadPipelineTest, ContextInheritsBoundSequenceUnlessSpecified) {
+    folly::ManualExecutor worker;
+    auto executor =
+        storage::ResolveLoadExecutor(folly::getKeepAliveToken(&worker),
+                                     storage::LoadSchedulingPriority::Low,
+                                     42);
+    OpContext ctx({}, 0);
+    EXPECT_EQ(storage::GetLoadOrder(executor.get(), &ctx, proto::common::LOW)
+                  .sequence,
+              42);
+    OpContext numbered({}, 17);
+    EXPECT_EQ(
+        storage::GetLoadOrder(executor.get(), &numbered, proto::common::LOW)
+            .sequence,
+        17);
+}
 
 TEST_F(AsyncLoadPipelineTest, SequentialCellBatchChargesScratchOnce) {
     std::vector<CellSpec> cells;
