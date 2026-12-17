@@ -15,9 +15,19 @@ type PublishedRecovery struct {
 }
 
 func (m *ShardViewManager) PublishedRecovery(targetSchema int32) *PublishedRecovery {
+	return m.publishedRecovery(targetSchema, false)
+}
+
+// RetainedShardRecovery returns the published placement after the source is
+// removed from the latest DataView. RequestRelease ends its read obligation.
+func (m *ShardViewManager) RetainedShardRecovery() *PublishedRecovery {
+	return m.publishedRecovery(0, true)
+}
+
+func (m *ShardViewManager) publishedRecovery(targetSchema int32, retainedShard bool) *PublishedRecovery {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.releaseRequested || m.closed || m.publishedSchema == nil || *m.publishedSchema >= targetSchema {
+	if m.releaseRequested || m.closed || m.publishedSchema == nil || (!retainedShard && *m.publishedSchema >= targetSchema) {
 		return nil
 	}
 	source := m.latestViewLocked()

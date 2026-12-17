@@ -9,6 +9,12 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
+// IsStandbySplitViewMeta reports whether meta describes a pre-cutover standby
+// split target shadowing its source shard (SplitSource present, SwitchTimetick == 0).
+func IsStandbySplitViewMeta(meta *viewpb.QueryViewMeta) bool {
+	return meta.GetSplitSource() != nil && meta.GetSplitSource().GetSwitchTimetick() == 0
+}
+
 // NewQueryViewAtCoordBuilderFromView owns a placement copy while preserving the
 // exact data, schema, load and physical metadata of its planning source.
 func NewQueryViewAtCoordBuilderFromView(view *viewpb.QueryViewOfShard) *QueryViewAtCoordBuilder {

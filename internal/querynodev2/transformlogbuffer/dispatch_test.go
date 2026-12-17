@@ -53,7 +53,7 @@ func TestDispatchPagesYieldAndPreserveConcurrentSuffix(t *testing.T) {
 			}
 			return original(s, ctx, entry)
 		}).Build()
-		a, err := buffer.RegisterSegment(ctx, first)
+		a, err := buffer.RegisterSegment(ctx, first.VChannel(), first)
 		require.NoError(t, err)
 		defer a.Unregister()
 		defer release.Do(func() { close(resume) })
@@ -62,7 +62,7 @@ func TestDispatchPagesYieldAndPreserveConcurrentSuffix(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatal("first replay did not start")
 		}
-		b, err := buffer.RegisterSegment(ctx, second)
+		b, err := buffer.RegisterSegment(ctx, second.VChannel(), second)
 		require.NoError(t, err)
 		defer b.Unregister()
 		for tick := uint64(601); tick <= 700; tick++ {
@@ -100,7 +100,7 @@ func TestDispatchUnregisterWakesParkedCatchup(t *testing.T) {
 	guard, err := buffer.Acquire(t.Context(), newTestQueryView("v", 50))
 	require.NoError(t, err)
 	defer guard.Release()
-	reg, err := buffer.RegisterSegment(t.Context(), &fakeSegment{id: 1, vchannel: "v", startAfter: 50})
+	reg, err := buffer.RegisterSegment(t.Context(), "v", &fakeSegment{id: 1, vchannel: "v", startAfter: 50})
 	require.NoError(t, err)
 	reg.Unregister()
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
@@ -122,12 +122,12 @@ func TestDispatchWaitingChannelDoesNotOccupyCatchupWorker(t *testing.T) {
 	// Register more than a worker's capacity before either channel has SyncUp.
 	var waiting []qnview.TransformRegistration
 	for i := 0; i < 20; i++ {
-		reg, err := buffer.RegisterSegment(ctx, &fakeSegment{id: int64(i), vchannel: "p_1v0", startAfter: 50})
+		reg, err := buffer.RegisterSegment(ctx, "p_1v0", &fakeSegment{id: int64(i), vchannel: "p_1v0", startAfter: 50})
 		require.NoError(t, err)
 		waiting = append(waiting, reg)
 		defer reg.Unregister()
 	}
-	ready, err := buffer.RegisterSegment(ctx, &fakeSegment{id: 100, vchannel: "p_2v0", startAfter: 50})
+	ready, err := buffer.RegisterSegment(ctx, "p_2v0", &fakeSegment{id: 100, vchannel: "p_2v0", startAfter: 50})
 	require.NoError(t, err)
 	defer ready.Unregister()
 	stream := streams.stream("p")
@@ -161,7 +161,7 @@ func TestDispatchIdleSegmentsHaveNoWorkers(t *testing.T) {
 	// requirement on race/coverage builds running on busy CI workers.
 	const batchSize = 100
 	for i := 0; i < n; i++ {
-		reg, err := buffer.RegisterSegment(t.Context(), &fakeSegment{id: int64(i), vchannel: "v", startAfter: 50})
+		reg, err := buffer.RegisterSegment(t.Context(), "v", &fakeSegment{id: int64(i), vchannel: "v", startAfter: 50})
 		require.NoError(t, err)
 		regs = append(regs, reg)
 		if len(regs)%batchSize == 0 {
@@ -210,7 +210,7 @@ func TestDispatchHonorsExclusiveSegmentCursor(t *testing.T) {
 	stream := streams.stream("v")
 	stream.emit(wal.TransformLogStreamEvent{VChannel: "v", SyncUp: &wal.TransformLogSyncUp{TimeTick: 50}})
 	segment := &fakeSegment{id: 1, vchannel: "v", startAfter: 100}
-	reg, err := buffer.RegisterSegment(t.Context(), segment)
+	reg, err := buffer.RegisterSegment(t.Context(), segment.VChannel(), segment)
 	require.NoError(t, err)
 	defer reg.Unregister()
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
@@ -243,7 +243,7 @@ func TestDispatchReplaysTransformPayload(t *testing.T) {
 			got = proto.Clone(entry).(*streamingpb.TransformLogEntry)
 			return original(s, ctx, entry)
 		}).Build()
-		registration, err := buffer.RegisterSegment(ctx, &fakeSegment{id: 1, vchannel: "v"})
+		registration, err := buffer.RegisterSegment(ctx, "v", &fakeSegment{id: 1, vchannel: "v"})
 		require.NoError(t, err)
 		defer registration.Unregister()
 		require.NoError(t, registration.WaitCatchup(ctx))

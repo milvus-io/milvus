@@ -194,7 +194,7 @@ func TestQueryViewTransformSegment_AppliesDeleteWhileBloomIsLoading(t *testing.T
 		deleteStarted: make(chan struct{}),
 		finishDelete:  make(chan struct{}),
 	}
-	reg, err := buffer.RegisterSegment(ctx, newQueryViewTransformSegment(segment, channel, startTick))
+	reg, err := buffer.RegisterSegment(ctx, channel, newQueryViewTransformSegment(segment, channel, startTick))
 	require.NoError(t, err)
 	defer reg.Unregister()
 	defer bloom.Refund()

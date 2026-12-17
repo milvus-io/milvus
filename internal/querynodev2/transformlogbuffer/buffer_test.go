@@ -501,11 +501,11 @@ func TestBufferTerminalStreamErrorFailsSharedRegistrations(t *testing.T) {
 	defer pendingGuard.Release()
 	stream := streams.stream("p")
 	stream.emit(wal.TransformLogStreamEvent{VChannel: "p_1v0", SyncUp: &wal.TransformLogSyncUp{TimeTick: 50}})
-	live, err := buffer.RegisterSegment(ctx, &fakeSegment{id: 1, vchannel: "p_1v0", startAfter: 50})
+	live, err := buffer.RegisterSegment(ctx, "p_1v0", &fakeSegment{id: 1, vchannel: "p_1v0", startAfter: 50})
 	require.NoError(t, err)
 	defer live.Unregister()
 	require.NoError(t, live.WaitCatchup(ctx))
-	pending, err := buffer.RegisterSegment(ctx, &fakeSegment{id: 2, vchannel: "p_2v0", startAfter: 50})
+	pending, err := buffer.RegisterSegment(ctx, "p_2v0", &fakeSegment{id: 2, vchannel: "p_2v0", startAfter: 50})
 	require.NoError(t, err)
 	defer pending.Unregister()
 
@@ -561,7 +561,7 @@ func TestBufferAcquireReusesVChannelSubscriptionAndRegistersFromLocalBuffer(t *t
 	require.NoError(t, guard2.WaitTransformVisible(context.Background(), 90))
 
 	segment := &fakeSegment{id: 10, vchannel: "v1", startAfter: 80}
-	reg, err := buffer.RegisterSegment(context.Background(), segment)
+	reg, err := buffer.RegisterSegment(context.Background(), segment.VChannel(), segment)
 	require.NoError(t, err)
 	require.NoError(t, reg.WaitCatchup(context.Background()))
 	assert.Equal(t, []uint64{90}, segment.appliedTicks())
@@ -569,7 +569,7 @@ func TestBufferAcquireReusesVChannelSubscriptionAndRegistersFromLocalBuffer(t *t
 
 	guard1.Release()
 	oldSegment := &fakeSegment{id: 11, vchannel: "v1", startAfter: 60}
-	_, err = buffer.RegisterSegment(context.Background(), oldSegment)
+	_, err = buffer.RegisterSegment(context.Background(), oldSegment.VChannel(), oldSegment)
 	require.Error(t, err)
 
 	guard2.Release()
@@ -589,7 +589,7 @@ func TestBufferRegistrationKeepsApplyingLiveEntriesAfterSyncUp(t *testing.T) {
 	defer guard.Release()
 
 	segment := &fakeSegment{id: 10, vchannel: "v1", startAfter: 50}
-	reg, err := buffer.RegisterSegment(context.Background(), segment)
+	reg, err := buffer.RegisterSegment(context.Background(), segment.VChannel(), segment)
 	require.NoError(t, err)
 	defer reg.Unregister()
 
@@ -639,7 +639,7 @@ func TestBufferRegisterSegmentReturnsBeforeCatchupDrainCompletes(t *testing.T) {
 	}
 	registerDone := make(chan registerResult, 1)
 	go func() {
-		reg, err := buffer.RegisterSegment(context.Background(), segment)
+		reg, err := buffer.RegisterSegment(context.Background(), segment.VChannel(), segment)
 		registerDone <- registerResult{reg: reg, err: err}
 	}()
 
@@ -687,7 +687,7 @@ func TestBufferRegisterSegmentDrainsEntriesArrivingDuringCatchupBeforeLiveAttach
 		applyStarted: applyStarted,
 		applyBlock:   applyBlock,
 	}
-	reg, err := buffer.RegisterSegment(context.Background(), segment)
+	reg, err := buffer.RegisterSegment(context.Background(), segment.VChannel(), segment)
 	require.NoError(t, err)
 	defer reg.Unregister()
 
@@ -763,7 +763,7 @@ func TestGuardWaitTransformVisibleWaitsForLiveApply(t *testing.T) {
 		applyStarted: make(chan struct{}, 1),
 		applyBlock:   make(chan struct{}),
 	}
-	reg, err := buffer.RegisterSegment(context.Background(), segment)
+	reg, err := buffer.RegisterSegment(context.Background(), segment.VChannel(), segment)
 	require.NoError(t, err)
 	defer reg.Unregister()
 
@@ -830,7 +830,7 @@ func TestBufferRegisterSegmentFailsWhenScannerFailsBeforeSyncUp(t *testing.T) {
 	stream.failStream(errors.New("truncated"))
 
 	require.Eventually(t, func() bool {
-		_, err = buffer.RegisterSegment(context.Background(), &fakeSegment{id: 10, vchannel: "v1", startAfter: 50})
+		_, err = buffer.RegisterSegment(context.Background(), "v1", &fakeSegment{id: 10, vchannel: "v1", startAfter: 50})
 		return err != nil
 	}, time.Second, 10*time.Millisecond)
 	require.ErrorContains(t, err, "truncated")
