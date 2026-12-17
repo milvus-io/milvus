@@ -288,6 +288,30 @@ func TestMixCompactionLOBFieldStrategies(t *testing.T) {
 	checkMixLOBValues(t, fix, out, 2, a, b)
 }
 
+func TestMixCompactionInlineOnlyText(t *testing.T) {
+	for _, sorted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("sorted=%t", sorted), func(t *testing.T) {
+			setupBumpUTEnv(t)
+			const body = int64(105)
+			values := []any{"", nil, "inline"}
+			fix := buildBumpFixture(t, withoutSourceText(), withRows(len(values)), withTextLOBSource(body),
+				withSourceFields(&schemapb.FieldSchema{FieldID: body, Name: "body", DataType: schemapb.DataType_Text, Nullable: true}),
+				withFillValue(func(i int, _ uint64, v map[int64]any) { v[body] = values[i] }))
+			require.Empty(t, mustManifestLobFiles(t, fix, fix.sourceManifest))
+
+			task := newMixLOBTask(fix, sorted)
+			result, err := task.Compact()
+			require.NoError(t, err)
+			require.Equal(t, compaction.LOBStrategyReuseAll, task.lobContext.GetStrategy(body))
+			require.Len(t, result.GetSegments(), 1)
+			out := result.GetSegments()[0]
+			require.EqualValues(t, len(values), out.GetNumOfRows())
+			require.Empty(t, mustManifestLobFiles(t, fix, out.GetManifest()))
+			checkMixLOBValues(t, fix, out, 0, body)
+		})
+	}
+}
+
 func TestMixCompactionNoSurvivingLOBs(t *testing.T) {
 	for _, empty := range []bool{false, true} {
 		t.Run(fmt.Sprintf("empty=%t", empty), func(t *testing.T) {
