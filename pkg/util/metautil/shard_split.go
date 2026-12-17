@@ -30,10 +30,13 @@ func ShardSplitTaskKey(collectionID, taskID int64) string {
 }
 
 // HasCommittedSplitAdoption recognizes the task root that DataCoord commits
-// in the same transaction as the adopted DataView. An aborted task sorts
-// after Done in the protocol and must never authorize an activation.
+// in the same transaction as the adopted DataView (requiring Activating..Done,
+// a non-zero FenceTimeTick, a non-nil TargetDataviewVersion, and a non-empty
+// AdoptManifestChecksum). An aborted task sorts after Done in the protocol and
+// must never authorize an activation. Local-domain fence matching and seed
+// presence are validated by the WAL activation gate in splitseed.
 func HasCommittedSplitAdoption(task *datapb.ShardSplitTaskInfo, collectionID, taskID int64, target string) bool {
-	if task.GetCollectionId() != collectionID || task.GetTaskId() != taskID || task.GetFenceTimeTick() == 0 || task.GetTargetDataviewVersion() == nil || !slices.Contains(task.GetTargetVchannels(), target) {
+	if task.GetCollectionId() != collectionID || task.GetTaskId() != taskID || task.GetFenceTimeTick() == 0 || task.GetTargetDataviewVersion() == nil || task.GetAdoptManifestChecksum() == "" || !slices.Contains(task.GetTargetVchannels(), target) {
 		return false
 	}
 	switch task.GetState() {

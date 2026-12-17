@@ -38,6 +38,7 @@ func (t RouteTarget) Preparing() bool { return t.LogicalVChannel != t.PhysicalWr
 type ShardRoutingTable struct {
 	targets []RouteTarget
 	slots   []uint16
+	known   map[string]struct{}
 }
 
 // Compile consumes a single catalog image. Preparing children are appended in
@@ -56,13 +57,17 @@ func Compile(channels []string, infos []*etcdpb.CollectionShardInfo, modulus uin
 	if modulus > MaxShardModulus {
 		return nil, merr.WrapErrDataIntegrityMsg("invalid shard modulus %d", modulus)
 	}
-	t := &ShardRoutingTable{slots: make([]uint16, modulus)}
+	t := &ShardRoutingTable{
+		slots: make([]uint16, modulus),
+		known: make(map[string]struct{}, len(channels)),
+	}
 	states := make(map[string]etcdpb.ShardState, len(channels))
 	children := make(map[string]uint32)
 	for i, name := range channels {
 		if _, duplicate := states[name]; name == "" || duplicate {
 			return nil, merr.WrapErrDataIntegrityMsg("invalid or repeated virtual channel %q", name)
 		}
+		t.known[name] = struct{}{}
 		var info *etcdpb.CollectionShardInfo
 		if len(infos) > 0 {
 			info = infos[i]
@@ -157,7 +162,9 @@ func (t *ShardRoutingTable) SplitResidues(source string, children [2]string) (ui
 		assignments[owner] = append(assignments[owner], uint32(r))
 	}
 	owned := assignments[source]
-	if len(owned) == 0 || assignments[children[0]] != nil || assignments[children[1]] != nil {
+	_, reused0 := t.known[children[0]]
+	_, reused1 := t.known[children[1]]
+	if len(owned) == 0 || reused0 || reused1 {
 		return 0, nil, merr.WrapErrServiceInternalMsg("invalid split of %q into %q", source, children)
 	}
 	modulus := uint32(len(t.slots))
