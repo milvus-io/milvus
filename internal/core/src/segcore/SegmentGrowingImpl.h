@@ -642,6 +642,7 @@ class SegmentGrowingImpl : public SegmentGrowing {
      */
     bool
     HasTextLobSpillover(FieldId field_id) const {
+        std::shared_lock lock(text_lob_mutex_);
         return text_lob_spillovers_.find(field_id) !=
                text_lob_spillovers_.end();
     }
@@ -652,6 +653,7 @@ class SegmentGrowingImpl : public SegmentGrowing {
      */
     TextLobSpillover*
     GetTextLobSpillover(FieldId field_id) const {
+        std::shared_lock lock(text_lob_mutex_);
         auto it = text_lob_spillovers_.find(field_id);
         if (it != text_lob_spillovers_.end()) {
             return it->second.get();
@@ -838,6 +840,11 @@ class SegmentGrowingImpl : public SegmentGrowing {
     std::unique_ptr<index::TextMatchIndex>
     BuildTextIndexForMeta(const FieldMeta& field_meta);
 
+    void
+    BackfillAbsentTextIndex(index::TextMatchIndex& index,
+                            const FieldMeta& field_meta,
+                            int64_t row_count);
+
     struct ArrayTextProgress {
         AckResponder ready_rows;
         int64_t next_row = 0;
@@ -852,6 +859,12 @@ class SegmentGrowingImpl : public SegmentGrowing {
                         int64_t begin,
                         int64_t count,
                         bool rebuilding = false);
+
+    /**
+     * @brief Ensure a TextLobSpillover exists for a TEXT field (idempotent)
+     */
+    void
+    EnsureTextLobSpillover(FieldId field_id);
 
     /**
      * @brief Initialize TEXT LOB spillover files for each TEXT field
@@ -979,6 +992,7 @@ class SegmentGrowingImpl : public SegmentGrowing {
     // TEXT field spillover: field_id -> TextLobSpillover
     // TEXT data is written to temporary LOB files to reduce memory usage.
     // Memory stores only 16-byte references (offset, size, flags).
+    mutable std::shared_mutex text_lob_mutex_;
     std::unordered_map<FieldId, std::unique_ptr<TextLobSpillover>>
         text_lob_spillovers_;
 
