@@ -859,6 +859,7 @@ LegacyMetadataResolver::ResolveSamples(const LoadExternalManifestOp& external) {
     };
     const auto first_sample = plan.projections.size();
     bool has_size = false;
+    auto uncovered = plan.field_sizes;
     bool whole_segment = false;
     bool excluded_samples = false;
     std::vector<std::pair<ResolvedProjection*, uint64_t>> missing;
@@ -879,6 +880,14 @@ LegacyMetadataResolver::ResolveSamples(const LoadExternalManifestOp& external) {
             plan.projections.pop_back();
             continue;
         }
+        if (!anonymous && !uncovered.empty()) {
+            if (ids.empty()) {
+                uncovered.erase(source.fieldid());
+            }
+            for (auto id : ids) {
+                uncovered.erase(id);
+            }
+        }
         const auto unsized_rows = AddSizes(sample, source);
         if (sample.bytes) {
             has_size = true;
@@ -892,12 +901,20 @@ LegacyMetadataResolver::ResolveSamples(const LoadExternalManifestOp& external) {
     // TODO: External refresh must report bytes and field coverage per projection.
     // An anonymous total cannot distinguish missing fields or split Raw and
     // Vortex costs across memory and disk.
-    if (whole_segment || (has_size && missing.empty())) {
+    if (whole_segment) {
         return;
     }
     if (has_size) {
-        // Only named projections can be supplemented without adding a
-        // second whole-segment estimate. Exclude fields left cold by the plan.
+        // A named sample may omit another selected field entirely.
+        for (const auto& [id, bytes] : uncovered) {
+            if (selected.contains(id)) {
+                auto& sample = plan.projections.emplace_back();
+                sample.group.set_fieldid(id);
+                sample.bytes = bytes;
+                sample.rows = projection_rows;
+                inspect_sample(sample);
+            }
+        }
         for (const auto& [sample, rows] : missing) {
             if (HasSizeHint(sample->group)) {
                 const auto total =

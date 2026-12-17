@@ -3197,6 +3197,12 @@ TEST_F(SegmentResourceEstimatorTest, ExternalPartialSizesKeepKnownBytes) {
         SegmentLoadInfo(info, layout), mixed, layout, {1, 1, 1, 1, hints, 2});
     EXPECT_EQ(hinted.profile.added_usage.memory_bytes, 100);
     EXPECT_EQ(hinted.profile.added_usage.disk_bytes, 240);
+    auto absent = info;
+    absent.mutable_estimate_column_groups()->RemoveLast();
+    const auto supplemented = EstimateLoadDiffResources(
+        SegmentLoadInfo(absent, layout), mixed, layout, {1, 1, 1, 1, hints, 2});
+    EXPECT_EQ(supplemented.profile.added_usage.memory_bytes, 100);
+    EXPECT_EQ(supplemented.profile.added_usage.disk_bytes, 240);
     EXPECT_EQ(bytes(), 180);
     diff.column_groups_to_load.back().defer_payload = true;
     EXPECT_EQ(bytes(), 100);
