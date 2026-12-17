@@ -55,6 +55,27 @@ Go TLS continues to follow the Go FIPS module.
 Libraries that override the OpenSSL context policy or bring their own TLS
 implementation require separate verification.
 
+## S3 HTTPS through AWS CRT
+
+Linux FIPS builds use the published
+[`s2n/1.7.13@milvus/fips` recipe](https://github.com/milvus-io/conanfiles/blob/6982772da8a50e475dc78884ed43ed805ce081a8/recipes/s2n/fips/README.md).
+By default it embeds AWS-LC FIPS 4.0.0 privately in `libs2n.so.1`, so CRT
+can initialize without enabling OpenSSL's default provider. Other native
+clients keep using OpenSSL. Ordinary builds keep the original s2n package.
+
+With both `WITH_SSL=system` and `MILVUS_FIPS_ENABLED=ON`, supply a compatible
+FIPS s2n library and headers under `/usr`, or set
+`CONAN_EXTRA="-c:h user.s2n:prebuilt=/opt/s2n-fips"` for another prefix.
+Conan stages the supplied library and rejects an invalid installation.
+The image builder must verify the module and target environment against
+the applicable Security Policy.
+
+CRT has its own TLS policy. In particular, the OpenSSL EMS check cannot
+enforce EMS on an initial s2n TLS 1.2 handshake. For endpoints supporting
+TLS 1.3, set `minio.useSSL: true` and `minio.ssl.tlsMinVersion: "1.3"` to
+exclude TLS 1.2. Verify the negotiated algorithms and endpoint policy
+separately. Enabling the build flag alone does not enable HTTPS.
+
 ## Text analyzers in FIPS builds
 
 With `MILVUS_FIPS_ENABLED=ON`, Tantivy rejects the `grpc` tokenizer before
