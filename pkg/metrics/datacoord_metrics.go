@@ -606,6 +606,129 @@ var (
 			Help:      "total latency of snapshot export jobs in milliseconds",
 			Buckets:   longTaskBuckets,
 		}, []string{statusLabelName})
+
+	/* cluster index ledger, dual-queue shuffle, 4-step refresh & GC metrics */
+
+	ClusterOpenBatchDeltaFiles = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataCoordRole,
+			Name:      "cluster_open_batch_delta_files",
+			Help:      "number of pending CompactionDelta Parquet files in open_batch across cluster scopes",
+		}, []string{})
+
+	ClusterOpenBatchChangedRows = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataCoordRole,
+			Name:      "cluster_open_batch_changed_rows",
+			Help:      "number of accumulated changed physical rows in open_batch across cluster scopes",
+		}, []string{})
+
+	ClusterRefreshAccumulatedFilesTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataCoordRole,
+			Name:      "cluster_refresh_accumulated_files_total",
+			Help:      "total number of CompactionDelta Parquet files consumed by ClusterStatsRefresh",
+		}, []string{})
+
+	ClusterRefreshCutoverLockDurationUs = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataCoordRole,
+			Name:      "cluster_refresh_cutover_lock_duration_us",
+			Help:      "duration in microseconds of the open_batch -> sealed_batch cutover lock",
+			Buckets:   []float64{1, 5, 10, 25, 50, 100, 250, 500, 1000, 5000},
+		}, []string{})
+
+	ClusterInflightMinVersion = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataCoordRole,
+			Name:      "cluster_inflight_min_version",
+			Help:      "minimum in-flight cluster snapshot version across active scopes",
+		}, []string{})
+
+	ClusterL1ShuffleInflightTasks = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataCoordRole,
+			Name:      "cluster_l1_shuffle_inflight_tasks",
+			Help:      "number of in-flight L1 ClusterShuffleCompaction tasks",
+		}, []string{})
+
+	ClusterL1ShuffleIngestedRowsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataCoordRole,
+			Name:      "cluster_l1_shuffle_ingested_rows_total",
+			Help:      "total rows ingested from L1 into L2 by L1 ClusterShuffleCompaction",
+		}, []string{})
+
+	ClusterL2ShuffleInflightTasks = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataCoordRole,
+			Name:      "cluster_l2_shuffle_inflight_tasks",
+			Help:      "number of in-flight L2 ClusterShuffleCompaction tasks",
+		}, []string{})
+
+	ClusterL2ShufflePendingGroups = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataCoordRole,
+			Name:      "cluster_l2_shuffle_pending_groups",
+			Help:      "number of cluster groups pending L2 ClusterShuffleCompaction",
+		}, []string{})
+
+	ClusterL2ShuffleSwitchedRowsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataCoordRole,
+			Name:      "cluster_l2_shuffle_switched_rows_total",
+			Help:      "total rows switched by L2 ClusterShuffleCompaction",
+		}, []string{})
+
+	ClusterRefreshTriggerTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataCoordRole,
+			Name:      "cluster_refresh_trigger_total",
+			Help:      "total number of ClusterStatsRefresh triggers by reason",
+		}, []string{"reason"})
+
+	ClusterRefreshPublishTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataCoordRole,
+			Name:      "cluster_refresh_publish_total",
+			Help:      "total number of published ClusterStatsRefresh operations by op type",
+		}, []string{"op"})
+
+	ClusterDrainingGroupsCount = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataCoordRole,
+			Name:      "cluster_draining_groups_count",
+			Help:      "number of cluster groups currently draining (disable_version > 0)",
+		}, []string{})
+
+	ClusterProtectedLineageItemsCount = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataCoordRole,
+			Name:      "cluster_protected_lineage_items_count",
+			Help:      "number of cluster groups carrying active lineage protection (from_group_ids non-empty)",
+		}, []string{})
+
+	ClusterGCReclaimedObjectsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataCoordRole,
+			Name:      "cluster_gc_reclaimed_objects_total",
+			Help:      "total number of reclaimed cluster storage objects by domain (snapshot|delta)",
+		}, []string{"domain"})
 )
 
 // RegisterDataCoord registers DataCoord metrics
@@ -661,6 +784,21 @@ func RegisterDataCoord(registry *prometheus.Registry) {
 	registry.MustRegister(DataCoordSnapshotExportJobLatency)
 	registry.MustRegister(DataCoordManifestIndexBackfillPending)
 	registry.MustRegister(DataCoordManifestIndexBackfillRecords)
+	registry.MustRegister(ClusterOpenBatchDeltaFiles)
+	registry.MustRegister(ClusterOpenBatchChangedRows)
+	registry.MustRegister(ClusterRefreshAccumulatedFilesTotal)
+	registry.MustRegister(ClusterRefreshCutoverLockDurationUs)
+	registry.MustRegister(ClusterInflightMinVersion)
+	registry.MustRegister(ClusterL1ShuffleInflightTasks)
+	registry.MustRegister(ClusterL1ShuffleIngestedRowsTotal)
+	registry.MustRegister(ClusterL2ShuffleInflightTasks)
+	registry.MustRegister(ClusterL2ShufflePendingGroups)
+	registry.MustRegister(ClusterL2ShuffleSwitchedRowsTotal)
+	registry.MustRegister(ClusterRefreshTriggerTotal)
+	registry.MustRegister(ClusterRefreshPublishTotal)
+	registry.MustRegister(ClusterDrainingGroupsCount)
+	registry.MustRegister(ClusterProtectedLineageItemsCount)
+	registry.MustRegister(ClusterGCReclaimedObjectsTotal)
 	registerStreamingCoord(registry)
 }
 

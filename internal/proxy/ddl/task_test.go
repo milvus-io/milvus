@@ -999,13 +999,12 @@ func TestAddFieldTask(t *testing.T) {
 		assert.Error(t, err)
 		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
 
-		// unsupported clustering key type (JSON, Bool, Array)
+		// unsupported clustering key type (JSON, Array)
 		// Use a fresh schema (no existing clustering key) so the type check is the only gate
 		freshSchema := constructCollectionSchemaByDataType(collectionName, fieldName2Type, int64Field, false)
 		task.oldSchema = freshSchema
 		for _, unsupportedType := range []schemapb.DataType{
 			schemapb.DataType_JSON,
-			schemapb.DataType_Bool,
 			schemapb.DataType_Array,
 		} {
 			fSchema = &schemapb.FieldSchema{
@@ -1025,19 +1024,24 @@ func TestAddFieldTask(t *testing.T) {
 			assert.ErrorIs(t, err, merr.ErrParameterInvalid)
 		}
 
-		// valid clustering key type (Int64) should be accepted
-		fSchema = &schemapb.FieldSchema{
-			Name:            "valid_ck",
-			DataType:        schemapb.DataType_Int64,
-			Nullable:        true,
-			IsClusteringKey: true,
+		// valid clustering key types (Bool, Int64) should be accepted
+		for _, validType := range []schemapb.DataType{
+			schemapb.DataType_Bool,
+			schemapb.DataType_Int64,
+		} {
+			fSchema = &schemapb.FieldSchema{
+				Name:            "valid_ck",
+				DataType:        validType,
+				Nullable:        true,
+				IsClusteringKey: true,
+			}
+			bytes, err = proto.Marshal(fSchema)
+			assert.NoError(t, err)
+			task.Schema = bytes
+			task.oldSchema = freshSchema // no existing clustering key
+			err = task.PreExecute(ctx)
+			assert.NoError(t, err, "expected no error for valid clustering key type %v", validType)
 		}
-		bytes, err = proto.Marshal(fSchema)
-		assert.NoError(t, err)
-		task.Schema = bytes
-		task.oldSchema = freshSchema // no existing clustering key
-		err = task.PreExecute(ctx)
-		assert.NoError(t, err)
 
 		// fieldName invalid
 		fSchema = &schemapb.FieldSchema{
@@ -5804,7 +5808,7 @@ func TestClusteringKey(t *testing.T) {
 		assert.Error(t, err)
 	})
 
-	t.Run("create collection with bool clustering key not supported", func(t *testing.T) {
+	t.Run("create collection with bool, fp16, and bf16 clustering key supported", func(t *testing.T) {
 		fieldName2Type := make(map[string]schemapb.DataType)
 		fieldName2Type["int64_field"] = schemapb.DataType_Int64
 		fieldName2Type["varChar_field"] = schemapb.DataType_VarChar
@@ -5829,7 +5833,7 @@ func TestClusteringKey(t *testing.T) {
 		marshaledSchema, err := proto.Marshal(schema)
 		assert.NoError(t, err)
 
-		CreateCollectionTask := &CreateCollectionTask{
+		createBoolTask := &CreateCollectionTask{
 			Condition: NewTaskCondition(ctx),
 			CreateCollectionRequest: &milvuspb.CreateCollectionRequest{
 				Base: &commonpb.MsgBase{
@@ -5846,8 +5850,42 @@ func TestClusteringKey(t *testing.T) {
 			result:   nil,
 			schema:   nil,
 		}
-		err = CreateCollectionTask.PreExecute(ctx)
-		assert.Error(t, err)
+		err = createBoolTask.PreExecute(ctx)
+		assert.NoError(t, err)
+
+		for _, vecDT := range []schemapb.DataType{
+			schemapb.DataType_Float16Vector,
+			schemapb.DataType_BFloat16Vector,
+		} {
+			vecSchema := constructCollectionSchemaByDataType(collectionName, fieldName2Type, "int64_field", false)
+			vecSchema.Fields = append(vecSchema.Fields, &schemapb.FieldSchema{
+				Name:            "vec_ck",
+				DataType:        vecDT,
+				Nullable:        true,
+				IsClusteringKey: true,
+				TypeParams: []*commonpb.KeyValuePair{
+					{Key: common.DimKey, Value: strconv.Itoa(testVecDim)},
+				},
+			})
+			marshaledVecSchema, mErr := proto.Marshal(vecSchema)
+			assert.NoError(t, mErr)
+			createVecTask := &CreateCollectionTask{
+				Condition: NewTaskCondition(ctx),
+				CreateCollectionRequest: &milvuspb.CreateCollectionRequest{
+					Base: &commonpb.MsgBase{
+						MsgID:     UniqueID(uniquegenerator.GetUniqueIntGeneratorIns().GetInt()),
+						Timestamp: Timestamp(time.Now().UnixNano()),
+					},
+					DbName:         "",
+					CollectionName: collectionName,
+					Schema:         marshaledVecSchema,
+					ShardsNum:      shardsNum,
+				},
+				ctx:      ctx,
+				mixCoord: qc,
+			}
+			assert.NoError(t, createVecTask.PreExecute(ctx), vecDT.String())
+		}
 	})
 
 	t.Run("create collection with array clustering key not supported", func(t *testing.T) {
@@ -8267,6 +8305,35 @@ func TestValidateAddFieldRequest(t *testing.T) {
 		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
 	})
 
+	t.Run("dense float vector, nullable vector, and bool clustering key allowed", func(t *testing.T) {
+		old := paramtable.Get().CommonCfg.EnableVectorClusteringKey.SwapTempValue("false")
+		defer paramtable.Get().CommonCfg.EnableVectorClusteringKey.SwapTempValue(old)
+
+		for _, field := range []*schemapb.FieldSchema{
+			{
+				Name:            "new_fp16_vec",
+				DataType:        schemapb.DataType_Float16Vector,
+				Nullable:        true,
+				IsClusteringKey: true,
+				TypeParams:      []*commonpb.KeyValuePair{{Key: "dim", Value: "32"}},
+			},
+			{
+				Name:            "new_bf16_vec",
+				DataType:        schemapb.DataType_BFloat16Vector,
+				IsClusteringKey: true,
+				TypeParams:      []*commonpb.KeyValuePair{{Key: "dim", Value: "32"}},
+			},
+			{
+				Name:            "new_bool_ck",
+				DataType:        schemapb.DataType_Bool,
+				Nullable:        true,
+				IsClusteringKey: true,
+			},
+		} {
+			assert.NoError(t, validateAddFieldRequest(baseSchema(), field), field.Name)
+		}
+	})
+
 	t.Run("timestamptz clustering key", func(t *testing.T) {
 		schema := baseSchema()
 		newField := &schemapb.FieldSchema{
@@ -8277,6 +8344,28 @@ func TestValidateAddFieldRequest(t *testing.T) {
 		}
 		err := validateAddFieldRequest(schema, newField)
 		assert.NoError(t, err)
+	})
+
+	t.Run("explicit clustering key allowed even when implicit clustering key configs are true", func(t *testing.T) {
+		oldVec := paramtable.Get().CommonCfg.UseVectorAsClusteringKey.SwapTempValue("true")
+		defer paramtable.Get().CommonCfg.UseVectorAsClusteringKey.SwapTempValue(oldVec)
+		oldPart := paramtable.Get().CommonCfg.UsePartitionKeyAsClusteringKey.SwapTempValue("true")
+		defer paramtable.Get().CommonCfg.UsePartitionKeyAsClusteringKey.SwapTempValue(oldPart)
+
+		schema := baseSchema()
+		schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
+			FieldID:        105,
+			Name:           "tenant",
+			DataType:       schemapb.DataType_Int64,
+			IsPartitionKey: true,
+		})
+		newExplicitCK := &schemapb.FieldSchema{
+			Name:            "explicit_ck",
+			DataType:        schemapb.DataType_Int64,
+			Nullable:        true,
+			IsClusteringKey: true,
+		}
+		assert.NoError(t, validateAddFieldRequest(schema, newExplicitCK))
 	})
 
 	t.Run("clustering key when schema already has one", func(t *testing.T) {

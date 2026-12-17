@@ -363,6 +363,12 @@ func classifySegcoreError(code int32, msg string) error {
 	return &segcoreErrorCode{code: code, err: err}
 }
 
+// IsSegcoreAllocationFailure reports an allocation failure raised by the native worker.
+func IsSegcoreAllocationFailure(err error) bool {
+	var native *segcoreErrorCode
+	return errors.As(err, &native) && native.code == int32(CodeMemAllocateFailed)
+}
+
 // IsSegcoreDataFormatBroken reports whether err originated from the C++
 // DataFormatBroken (2024) error. The exact identity is intentionally separate
 // from the client-visible merr code, which remains ErrSegcore for compatibility.
