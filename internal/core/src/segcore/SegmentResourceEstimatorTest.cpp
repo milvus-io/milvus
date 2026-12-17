@@ -1573,6 +1573,15 @@ TEST_F(SegmentResourceEstimatorTest, MissingFileSizesPreserveKnownBytes) {
             SegmentLoadInfo(info, layout), diff, layout);
         const auto bytes = 100 + 6 * version * sizeof(int64_t);
         EXPECT_EQ(cost.profile.added_usage.memory_bytes, bytes);
+        const CLoadFieldSizeHint hints[] = {{pk.get(), 150},
+                                            {value.get(), 240}};
+        const auto hinted =
+            EstimateLoadDiffResources(SegmentLoadInfo(info, layout),
+                                      diff,
+                                      layout,
+                                      {1, 1, 1, 1, hints, 2});
+        EXPECT_EQ(hinted.profile.added_usage.memory_bytes,
+                  version == 1 ? 150 : 390);
         if (version == 2) {
             EXPECT_EQ(cost.profile.shared_overhead.memory_bytes, 2 * bytes);
         } else {
@@ -3183,6 +3192,11 @@ TEST_F(SegmentResourceEstimatorTest, ExternalPartialSizesKeepKnownBytes) {
         EstimateLoadDiffResources(SegmentLoadInfo(info, layout), mixed, layout);
     EXPECT_EQ(mapped.profile.added_usage.memory_bytes, 100);
     EXPECT_EQ(mapped.profile.added_usage.disk_bytes, 80);
+    const CLoadFieldSizeHint hints[] = {{pk.get(), 900}, {value.get(), 240}};
+    const auto hinted = EstimateLoadDiffResources(
+        SegmentLoadInfo(info, layout), mixed, layout, {1, 1, 1, 1, hints, 2});
+    EXPECT_EQ(hinted.profile.added_usage.memory_bytes, 100);
+    EXPECT_EQ(hinted.profile.added_usage.disk_bytes, 240);
     EXPECT_EQ(bytes(), 180);
     diff.column_groups_to_load.back().defer_payload = true;
     EXPECT_EQ(bytes(), 100);

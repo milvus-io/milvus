@@ -46,6 +46,14 @@ BuildPreparedResourcePlan(const SegmentLoadInfo& target,
     }
     plan.fields = fields;
     plan.options = options;
+    plan.options.field_sizes = nullptr;
+    plan.options.field_size_count = 0;
+    for (size_t i = 0; i < options.field_size_count; ++i) {
+        const auto& hint = options.field_sizes[i];
+        if (hint.bytes > 0) {
+            plan.field_sizes.emplace(hint.field_id, hint.bytes);
+        }
+    }
     plan.ops.reserve(
         diff.binlogs_to_load.size() + diff.binlogs_to_replace.size() +
         diff.column_groups_to_load.size() +

@@ -71,6 +71,9 @@ class LegacyMetadataResolver {
     std::optional<VortexLoadEstimate>
     CaptureVortexFiles(std::optional<int> group_id, size_t count);
 
+    bool
+    HasSizeHint(const Descriptor& group) const;
+
     uint64_t
     FieldBytes(FieldId id) const;
 

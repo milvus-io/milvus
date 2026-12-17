@@ -40,10 +40,18 @@ typedef struct {
 } CLoadResourceProfile;
 
 typedef struct {
+    int64_t field_id;
+    int64_t bytes;
+} CLoadFieldSizeHint;
+
+typedef struct {
     double text_index_expansion;
     double json_stats_expansion;
     double string_json_memory_factor;
     double external_raw_data_factor;
+    // Borrowed only for the synchronous estimate. Totals are per field.
+    const CLoadFieldSizeHint* field_sizes;
+    size_t field_size_count;
 } CSegmentLoadEstimateOptions;
 
 CStatus

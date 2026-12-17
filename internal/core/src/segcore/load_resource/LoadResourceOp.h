@@ -22,6 +22,7 @@
 #include <deque>
 #include <limits>
 #include <optional>
+#include <unordered_map>
 #include <variant>
 #include <vector>
 
@@ -181,6 +182,7 @@ struct PreparedResourcePlan {
 
     SealedFieldLayoutPtr fields;
     CSegmentLoadEstimateOptions options{};
+    std::unordered_map<int64_t, uint64_t> field_sizes;
     int64_t storage_version{};
     int64_t rows{};
     std::deque<Descriptor> descriptors;

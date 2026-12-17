@@ -421,7 +421,27 @@ LegacyMetadataResolver::ResolveBinlogs() {
         for (auto id : ids) {
             input.group.add_child_fields(id.get());
         }
-        AddSizes(input, binlog, fields.get());
+        const auto& group =
+            binlog.child_fields().empty() ? input.group : binlog;
+        if (HasSizeHint(group) && std::any_of(binlog.binlogs().begin(),
+                                              binlog.binlogs().end(),
+                                              [](const auto& log) {
+                                                  return !log.memory_size() &&
+                                                         !log.log_size();
+                                              })) {
+            // A hint covers all files. Only the remainder can belong to an
+            // unsized file, even when several files have missing metadata.
+            AddSizes(input, binlog);
+            const auto total = SumProjection(
+                group, [&](int64_t id) { return FieldBytes(FieldId(id)); });
+            if (total > input.bytes) {
+                input.max_file_bytes =
+                    std::max(input.max_file_bytes, total - input.bytes);
+                input.bytes = total;
+            }
+        } else {
+            AddSizes(input, binlog, fields.get());
+        }
         Inspect(input);
         if (!fields->is_external_collection()) {
             plan.ops.emplace_back(LoadBinlogOp{&input});
@@ -511,14 +531,31 @@ LegacyMetadataResolver::CaptureVortexFiles(std::optional<int> group_id,
     return files;
 }
 
+bool
+LegacyMetadataResolver::HasSizeHint(const Descriptor& group) const {
+    if (plan.field_sizes.empty()) {
+        return false;
+    }
+    if (group.child_fields().empty()) {
+        return plan.field_sizes.contains(group.fieldid());
+    }
+    return std::any_of(group.child_fields().begin(),
+                       group.child_fields().end(),
+                       [&](auto id) { return plan.field_sizes.contains(id); });
+}
+
 // Missing fields from an older schema do not contribute payload.
 uint64_t
 LegacyMetadataResolver::FieldBytes(FieldId id) const {
     if (!fields->has_field(id)) {
         return 0;
     }
-    const auto& field = (*fields)[id];
-    return SaturatingMultiply(projection_rows, FallbackFieldWidth(field));
+    if (auto it = plan.field_sizes.find(id.get());
+        it != plan.field_sizes.end()) {
+        return it->second;
+    }
+    return SaturatingMultiply(projection_rows,
+                              FallbackFieldWidth((*fields)[id]));
 }
 
 void
@@ -862,6 +899,15 @@ LegacyMetadataResolver::ResolveSamples(const LoadExternalManifestOp& external) {
         // Only named projections can be supplemented without adding a
         // second whole-segment estimate. Exclude fields left cold by the plan.
         for (const auto& [sample, rows] : missing) {
+            if (HasSizeHint(sample->group)) {
+                const auto total =
+                    SumProjection(sample->group, [&](int64_t id) {
+                        return selected.contains(id) ? FieldBytes(FieldId(id))
+                                                     : 0;
+                    });
+                sample->bytes = std::max(sample->bytes, total);
+                continue;
+            }
             const auto width =
                 ProjectionWidth(sample->group, *fields, &selected);
             sample->bytes =
@@ -877,8 +923,9 @@ LegacyMetadataResolver::ResolveSamples(const LoadExternalManifestOp& external) {
     auto& sample = plan.projections.emplace_back();
     add_external_projection(&sample.group);
     // The segment-wide hint includes skipped columns.
-    const auto width =
-        excluded_samples ? 0 : Nonnegative(target.GetEstimatedBytesPerRow());
+    const auto width = excluded_samples || HasSizeHint(sample.group)
+                           ? 0
+                           : Nonnegative(target.GetEstimatedBytesPerRow());
     if (width) {
         sample.rows = projection_rows;
         sample.bytes = SignedSize(SaturatingMultiply(projection_rows, width));
