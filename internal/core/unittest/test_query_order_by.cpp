@@ -11,6 +11,9 @@
 
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <chrono>
+#include <numeric>
+#include <random>
 #include <set>
 #include <vector>
 #include "test_utils/DataGen.h"
@@ -18,6 +21,8 @@
 #include "plan/PlanNode.h"
 #include "plan/PlanNodeIdGenerator.h"
 #include "test_utils/storage_test_utils.h"
+#include "test_utils/index_test_utils.h"
+#include "test_utils/cachinglayer_test_utils.h"
 #include "exec/expression/function/FunctionFactory.h"
 #include "exec/QueryContext.h"
 #include "common/Consts.h"
@@ -53,6 +58,27 @@ SetInt64FieldData(GeneratedData& raw_data,
         return;
     }
     ThrowInfo(FieldIDInvalid, "field id not found");
+}
+
+void
+LoadSortedInt64(SegmentSealed& segment,
+                const GeneratedData& data,
+                FieldId key) {
+    auto scores = data.get_col<int64_t>(key);
+    auto valid = (*data.schema_)[key].is_nullable() ? data.get_col_valid(key)
+                                                    : FixedVector<bool>{};
+    auto built =
+        BuildTestScalarIndex<int64_t>(index::families::kSort,
+                                      scores.size(),
+                                      scores.data(),
+                                      valid.empty() ? nullptr : valid.data());
+    LoadIndexInfo info{};
+    info.field_id = key.get();
+    info.field_type = DataType::INT64;
+    info.index_params = GenIndexParams(built.get());
+    SetTestIndexMetadata(info, *built, index::families::kSort);
+    info.index = CreateTestIndex("score", std::move(built));
+    segment.LoadIndex(info);
 }
 
 void
@@ -413,6 +439,121 @@ TEST(QueryOrderByElementLevel, RestoresElementIndicesAfterSorting) {
     rank30_indices.insert(results->element_indices(3).indices(0));
     rank30_indices.insert(results->element_indices(4).indices(0));
     EXPECT_EQ(rank30_indices, (std::set<int32_t>{0, 1}));
+}
+
+TEST_P(QueryOrderByTest, IndexedWindowMatchesUnindexedProjection) {
+    const auto key = field_map_[int64_field];
+    const auto pk = field_map_[string_field];
+    auto run = [&](bool ascending) {
+        proto::plan::PlanNode pb;
+        pb.add_output_field_ids(pk.get());
+        pb.add_output_field_ids(key.get());
+        auto* query = pb.mutable_query();
+        query->set_limit(3);
+        auto* order = query->add_order_by_fields();
+        order->set_field_id(key.get());
+        order->set_ascending(ascending);
+        auto plan = query::ProtoParser(schema_).CreateRetrievePlan(pb);
+        auto project = std::dynamic_pointer_cast<const ProjectNode>(
+            plan->plan_node_->plannodes_->sources().front());
+        EXPECT_NE(project, nullptr);
+        if (project) {
+            EXPECT_EQ(project->GetOrderedWindow().has_value(), !GetParam());
+        }
+        // The largest scores belong to rows newer than this snapshot.
+        return segment_->Retrieve(nullptr,
+                                  plan.get(),
+                                  raw_data_.timestamps_[num_rows_ / 2],
+                                  DEFAULT_MAX_OUTPUT_SIZE,
+                                  false);
+    };
+    auto asc = run(true);
+    auto desc = run(false);
+    LoadSortedInt64(*segment_, raw_data_, key);
+    for (bool ascending : {true, false}) {
+        const auto& expected = ascending ? asc : desc;
+        auto actual = run(ascending);
+        ASSERT_EQ(actual->fields_data_size(), 2);
+        // With ties, the row identity need not match; sort-key values must.
+        EXPECT_EQ(actual->fields_data(1).SerializeAsString(),
+                  expected->fields_data(1).SerializeAsString());
+        if (!GetParam()) {
+            EXPECT_EQ(actual->ids().SerializeAsString(),
+                      expected->ids().SerializeAsString());
+        }
+    }
+}
+
+// Run explicitly with --gtest_also_run_disabled_tests. Time the segment
+// Retrieve call only: the index build, plan parse and warm-ups are not timed.
+TEST(QueryOrderByBenchmark, DISABLED_SealedIndexWalk) {
+    constexpr int64_t n = 1 << 20;
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("id", DataType::INT64);
+    auto key = schema->AddDebugField("score", DataType::INT64);
+    auto filter = schema->AddDebugField("filter", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    auto data = DataGen(schema, n);
+    std::vector<int64_t> scores(n);
+    std::iota(scores.begin(), scores.end(), int64_t{0});
+    std::shuffle(scores.begin(), scores.end(), std::mt19937{42});
+    SetInt64FieldData(data, key, scores);
+    SetInt64FieldData(data, filter, scores);
+    auto segment = CreateSealedWithFieldDataLoaded(schema, data);
+    for (bool indexed : {false, true}) {
+        if (indexed) {
+            LoadSortedInt64(*segment, data, key);
+        }
+        for (int64_t window : {15, 1500}) {
+            for (int64_t cutoff : {n, n / 2}) {
+                proto::plan::PlanNode pb;
+                pb.add_output_field_ids(pk.get());
+                pb.add_output_field_ids(key.get());
+                auto* query = pb.mutable_query();
+                query->set_limit(window);
+                auto* order = query->add_order_by_fields();
+                order->set_field_id(key.get());
+                order->set_ascending(false);
+                // Same unindexed filter on both runs. Removing the upper half
+                // forces DESC to exhaust its budget before finding any match.
+                auto* pred =
+                    query->mutable_predicates()->mutable_unary_range_expr();
+                pred->mutable_column_info()->set_field_id(filter.get());
+                pred->mutable_column_info()->set_data_type(
+                    proto::schema::Int64);
+                pred->set_op(proto::plan::LessThan);
+                pred->mutable_value()->set_int64_val(cutoff);
+                auto plan = query::ProtoParser(schema).CreateRetrievePlan(pb);
+                std::vector<double> samples;
+                for (int rep = -3; rep < 15; ++rep) {
+                    auto start = std::chrono::steady_clock::now();
+                    auto result = segment->Retrieve(nullptr,
+                                                    plan.get(),
+                                                    MAX_TIMESTAMP,
+                                                    DEFAULT_MAX_OUTPUT_SIZE,
+                                                    false);
+                    auto elapsed = std::chrono::steady_clock::now() - start;
+                    const auto& page =
+                        result->fields_data(1).scalars().long_data().data();
+                    ASSERT_EQ(page.size(), window);
+                    for (int i = 0; i < window; ++i) {
+                        ASSERT_EQ(page[i], cutoff - 1 - i);
+                    }
+                    if (rep >= 0) {
+                        samples.push_back(
+                            std::chrono::duration<double, std::milli>(elapsed)
+                                .count());
+                    }
+                }
+                std::sort(samples.begin(), samples.end());
+                fmt::print("indexed={} matches={} window={} p50_ms={:.3f}\n",
+                           indexed,
+                           cutoff,
+                           window,
+                           samples[samples.size() / 2]);
+            }
+        }
+    }
 }
 
 TEST_P(QueryOrderByTest, OrderBySingleInt64Asc) {

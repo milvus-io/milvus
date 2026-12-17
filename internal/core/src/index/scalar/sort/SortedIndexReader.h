@@ -22,6 +22,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -33,6 +34,7 @@
 #include "index/contracts/IIndex.h"
 #include "index/contracts/query/IIndexReaderBase.h"
 #include "index/contracts/query/INullReader.h"
+#include "index/contracts/query/IOrderedRowReader.h"
 #include "index/contracts/query/IPatternMatchReader.h"
 #include "index/contracts/query/IPkLookupReader.h"
 #include "index/contracts/query/IScalarPredicateReader.h"
@@ -177,6 +179,11 @@ class SortedStorageView {
     };
 
     explicit SortedStorageView(OpenArgs args);
+
+    std::span<const IndexStructure<T>>
+    Entries() const {
+        return {data_.data, data_.size};
+    }
 
     void
     ApplyMembership(TargetBitmap& result,
@@ -366,6 +373,7 @@ class SortedIndexReader final
     : public IIndexReaderBase,
       public IPkLookupReader<T>,
       public IScalarValueReader<T>,
+      public IOrderedRowReader,
       public INullReader,
       public PatternMatchReaderAdapter<SortedIndexReader<T>, T> {
  public:
@@ -391,6 +399,11 @@ class SortedIndexReader final
 
     int64_t
     Count() const override;
+
+    std::optional<std::vector<int64_t>>
+    TryTopRows(const TargetBitmapView& excluded,
+               bool ascending,
+               size_t limit) const override;
 
     DataType
     ValueType() const override;

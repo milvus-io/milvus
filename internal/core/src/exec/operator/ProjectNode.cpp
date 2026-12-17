@@ -27,6 +27,8 @@
 #include "exec/QueryContext.h"
 #include "exec/expression/Utils.h"
 #include "exec/operator/Operator.h"
+#include "index/Families.h"
+#include "index/contracts/query/IOrderedRowReader.h"
 #include "plan/PlanNode.h"
 #include "segcore/InsertRecord.h"
 #include "segcore/SegmentInterface.h"
@@ -41,11 +43,44 @@ struct SelectedOffsets {
     std::vector<int32_t> element_indices;
 };
 
+std::optional<std::vector<int64_t>>
+TryOrderedWindow(const segcore::SegmentInternalInterface* segment,
+                 OpContext* ctx,
+                 const plan::ProjectNode::OrderedWindow& window,
+                 const TargetBitmapView& excluded) {
+    if (segment->type() != SegmentType::Sealed ||
+        static_cast<size_t>(window.limit) >= excluded.size()) {
+        return std::nullopt;
+    }
+    auto caps = segment->ResolveIndexCapability(ctx, window.key);
+    for (const auto& entry : caps.entries()) {
+        if (entry.family == index::families::kSort && !entry.caps.nested &&
+            entry.json_path.empty()) {
+            auto reader = segment->CreateIndexReader(ctx, entry.key);
+            if (auto* ordered = dynamic_cast<const index::IOrderedRowReader*>(
+                    reader.get())) {
+                return ordered->TryTopRows(
+                    excluded, window.ascending, window.limit);
+            }
+        }
+    }
+    return std::nullopt;
+}
+
 SelectedOffsets
 SelectOffsets(const TargetBitmapView& raw_data_view,
               QueryContext* query_context,
-              const segcore::SegmentInternalInterface* segment) {
+              const segcore::SegmentInternalInterface* segment,
+              const std::optional<plan::ProjectNode::OrderedWindow>& window) {
     if (!query_context->bitset_is_element_level()) {
+        if (window) {
+            if (auto rows = TryOrderedWindow(segment,
+                                             query_context->get_op_context(),
+                                             *window,
+                                             raw_data_view)) {
+                return {std::move(*rows), {}};
+            }
+        }
         auto result_pair =
             segment->find_first_n(segcore::Unlimited, raw_data_view);
         return {std::move(result_pair.first), {}};
@@ -118,6 +153,7 @@ PhyProjectNode::PhyProjectNode(
                projectNode->id(),
                "Project"),
       fields_to_project_(projectNode->FieldsToProject()),
+      ordered_window_(projectNode->GetOrderedWindow()),
       query_context_(nullptr),
       op_context_(nullptr) {
     auto exec_context = operator_context_->get_exec_context();
@@ -159,7 +195,8 @@ PhyProjectNode::GetOutput() {
         return row_vector;
     }
 
-    auto selected = SelectOffsets(raw_data_view, query_context_, segment_);
+    auto selected =
+        SelectOffsets(raw_data_view, query_context_, segment_, ordered_window_);
     auto& selected_offsets = selected.row_offsets;
     auto& selected_element_indices = selected.element_indices;
     auto selected_count = selected_offsets.size();
