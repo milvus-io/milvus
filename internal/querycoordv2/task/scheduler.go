@@ -590,6 +590,9 @@ type taskScheduler struct {
 
 	segmentTaskDelta *SegmentTaskDelta
 	channelTaskDelta *ChannelTaskDelta
+
+	segmentTimeouts timeoutLadder
+	channelTimeouts timeoutLadder
 }
 
 func NewScheduler(ctx context.Context,
@@ -679,6 +682,7 @@ func (scheduler *taskScheduler) Add(task Task) error {
 	}
 
 	task.SetID(scheduler.idAllocator())
+	scheduler.applyRetryTimeout(task)
 	scheduler.waitQueue.Add(task)
 	scheduler.tasks.Insert(task.ID(), struct{}{})
 	scheduler.incExecutingTaskDelta(task)
@@ -1272,7 +1276,7 @@ func (scheduler *taskScheduler) recordSegmentTaskError(task *SegmentTask) {
 		zap.Int64("replicaID", task.ReplicaID()),
 		zap.Int64("segmentID", task.SegmentID()),
 		zap.String("status", task.Status()),
-		zap.Error(task.err),
+		zap.Error(task.Err()),
 	)
 	meta.GlobalFailedLoadCache.Put(task.collectionID, task.Err())
 }
@@ -1321,6 +1325,9 @@ func (scheduler *taskScheduler) remove(task Task) {
 	scheduler.waitQueue.Remove(task)
 	scheduler.processQueue.Remove(task)
 	if ok {
+		// Record the timeout ladder outcome once, after Cancel has frozen the
+		// task into a terminal state so status, step, and err are immutable.
+		scheduler.noteTaskDone(task)
 		scheduler.decExecutingTaskDelta(task)
 
 		if scheduler.tasks.Len() == 0 {
