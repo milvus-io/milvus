@@ -5,7 +5,6 @@ package milvus.proto.data;
 option go_package = "github.com/milvus-io/milvus/pkg/v3/proto/datapb";
 
 import "common.proto";
-import "etcd_meta.proto";
 import "internal.proto";
 import "milvus.proto";
 import "schema.proto";
@@ -829,36 +828,20 @@ message ChannelWatchInfo {
 }
 
 
-// Fencing is persisted before the source fence append. The point of no return
-// is FenceSplit becoming durable in the source WAL; Fencing without a durable
-// WAL fence can still reconcile to Aborting via a source WAL probe.
+// Forward-only shard split lifecycle. DropCollection may preempt any state.
 enum ShardSplitTaskState {
   ShardSplitPlanning = 0;
   ShardSplitPreparing = 1;
   ShardSplitPreSplitCompacting = 2;
   ShardSplitPrewarming = 3;
-  ShardSplitSyncingSecondary = 4;
-  ShardSplitFencing = 5;
-  ShardSplitActivating = 6;
-  ShardSplitCleaning = 7;
-  ShardSplitRetiringSource = 8;
-  ShardSplitDone = 9;
-  ShardSplitAborting = 10;
-  ShardSplitAborted = 11;
+  ShardSplitActivating = 4;
+  ShardSplitDraining = 5;
+  ShardSplitRetiringSource = 6;
+  ShardSplitDone = 7;
 }
 
 message Uint32List {
   repeated uint32 values = 1;
-}
-
-message Int64List {
-  repeated int64 values = 1;
-}
-
-enum ShardSplitFenceAttempt {
-  ShardSplitFenceNotIssued = 0;
-  ShardSplitFenceIssued = 1;
-  ShardSplitFenceReconciling = 2;
 }
 
 message ShardSplitTaskInfo {
@@ -871,40 +854,12 @@ message ShardSplitTaskInfo {
   map<string, Uint32List> target_residues = 7;
   ShardSplitTaskState state = 8;
   uint64 prepare_time_tick = 9;
-  uint64 fence_time_tick = 10;
+  uint64 switch_time_tick = 10;
   uint64 activate_time_tick = 11;
-  uint32 adopt_chunk_count = 12;
-  string adopt_manifest_checksum = 13;
-  view.DataVersion target_dataview_version = 14;
-  uint64 replicate_topology_version = 15;
-  // Retain the published source view through all outstanding g0 reads and recovery.
-  view.DataVersion source_dataview_version = 16;
-  int64 secondary_wait_deadline_unix_millis = 17;
-  // Immutable pre-Prepare routing projection.
-  etcd.SplitRoutingImage base_routing_image = 18;
-  bool collection_dropping = 19;
-  uint32 preflush_count = 20;
-  // Original Fence appends require Issued under the source WAL exclusive lock.
-  ShardSplitFenceAttempt fence_attempt = 21;
-  // Source consuming-acked barrier issued after disallowing delayed Fence appends.
-  uint64 fence_probe_time_tick = 22;
-  uint64 local_replication_revision = 23; // Configuration revision pinned independently at replicated Prepare.
-  uint64 preflush_time_tick = 24; // Local ManualFlush receipt for preflush_count.
-  view.DataVersion preflush_dataview_version = 25; // Frozen target prewarm version for this batch.
-}
-
-// Immutable chunks are written before publishing their count and checksum in
-// the task root. Keep ownership changes conditional on the source revision.
-message ShardSplitAdoptChunk {
-  uint32 chunk_index = 1;
-  map<string, Int64List> adopted_segment_ids = 2;
-  repeated int64 dropped_l0_segment_ids = 3;
-  map<int64, ShardSplitSegmentBase> segment_bases = 4;
-}
-
-message ShardSplitSegmentBase {
-  int32 data_version = 1;
-  string manifest_path = 2;
+  view.DataVersion target_dataview_version = 12;
+  uint64 replicate_topology_version = 13;
+  uint64 local_replication_revision = 14; // Configuration revision pinned at replicated Prepare.
+  bool collection_dropping = 15;
 }
 
 // Immutable per-plan routing projection for HashSplitCompaction workers and
@@ -1212,8 +1167,6 @@ message UpdateChannelCheckpointRequest {
   string vChannel = 2; // deprecated, keep it for compatibility
   msg.MsgPosition position = 3; // deprecated, keep it for compatibility
   repeated msg.MsgPosition channel_checkpoints = 4;
-  // A source Fence completion with durable L0 and L1 publication through position.
-  int64 split_task_id = 5;
 }
 
 message ResendSegmentStatsRequest {

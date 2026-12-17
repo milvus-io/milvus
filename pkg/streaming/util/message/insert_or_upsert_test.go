@@ -300,53 +300,44 @@ func TestWithUpsertDeleteEffectsOnInsertV2(t *testing.T) {
 			require.Equal(t, uint64(3), promoted.Header().DeleteRows)
 			require.Equal(t, int64(42), promoted.Header().CollectionId)
 			require.Equal(t, int32(3), promoted.Header().GetSchemaVersion())
-			require.Nil(t, promoted.Header().SplitTargetOrdinal)
-			require.Empty(t, promoted.Header().GetSplitTargetVchannel())
+			require.Nil(t, SplitTargetOf(promotedMsg))
 
-			// Verify split routing fields (nil, explicit 0, and 1) survive Insert V2 -> Upsert V2 promotion.
+			// Verify WAL envelope `_st` (nil, ordinal 0, and ordinal 1) survives Insert V2 -> Upsert V2 promotion
+			// under both plaintext and CMEK encryption without touching DML headers.
 			for _, tc := range []struct {
-				name     string
-				ordinal  *uint32
-				vchannel string
+				name   string
+				target *SplitTargetHeader
 			}{
-				{name: "nil_ordinal", ordinal: nil, vchannel: ""},
-				{name: "ordinal_0", ordinal: proto.Uint32(0), vchannel: "p_1v1"},
-				{name: "ordinal_1", ordinal: proto.Uint32(1), vchannel: "p_1v2"},
+				{name: "no_split_target", target: nil},
+				{name: "ordinal_0", target: &SplitTargetHeader{Ordinal: 0, Vchannel: "p_1v1"}},
+				{name: "ordinal_1", target: &SplitTargetHeader{Ordinal: 1, Vchannel: "p_1v2"}},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					tagged := NewInsertMessageBuilderV2().
 						WithVChannel("p_1v0").
 						WithHeader(&InsertMessageHeaderV2{
-							CollectionId:        42,
-							Partitions:          []*PartitionSegmentAssignment{{PartitionId: 10, Rows: 3}},
-							SchemaVersion:       &schemaVersion,
-							SplitTargetOrdinal:  tc.ordinal,
-							SplitTargetVchannel: tc.vchannel,
+							CollectionId:  42,
+							Partitions:    []*PartitionSegmentAssignment{{PartitionId: 10, Rows: 3}},
+							SchemaVersion: &schemaVersion,
 						}).
 						WithBody(&InsertMessageBody{Rows: rows}).
+						WithSplitTarget(tc.target).
 						WithCipher(config).
 						MustBuildMutable()
 
-					readHdr, err := ReadInsertOrUpsertHeader(tagged)
-					require.NoError(t, err)
-					require.Equal(t, tc.ordinal, readHdr.SplitTargetOrdinal)
-					require.Equal(t, tc.vchannel, readHdr.SplitTargetVchannel)
+					if tc.target == nil {
+						require.Nil(t, SplitTargetOf(tagged))
+					} else {
+						require.True(t, proto.Equal(tc.target, SplitTargetOf(tagged)))
+					}
 
 					outMsg, _, err := WithUpsertDeleteEffects(t.Context(), tagged, []*messagespb.UpsertDeleteEffect{effect})
 					require.NoError(t, err)
-					outHdr := MustAsMutableUpsertMessageV2(outMsg).Header()
-					if tc.ordinal == nil {
-						require.Nil(t, outHdr.SplitTargetOrdinal)
+					if tc.target == nil {
+						require.Nil(t, SplitTargetOf(outMsg))
 					} else {
-						require.NotNil(t, outHdr.SplitTargetOrdinal)
-						require.Equal(t, *tc.ordinal, *outHdr.SplitTargetOrdinal)
+						require.True(t, proto.Equal(tc.target, SplitTargetOf(outMsg)))
 					}
-					require.Equal(t, tc.vchannel, outHdr.GetSplitTargetVchannel())
-
-					outReadHdr, err := ReadInsertOrUpsertHeader(outMsg)
-					require.NoError(t, err)
-					require.Equal(t, tc.ordinal, outReadHdr.SplitTargetOrdinal)
-					require.Equal(t, tc.vchannel, outReadHdr.SplitTargetVchannel)
 				})
 			}
 

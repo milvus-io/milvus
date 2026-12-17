@@ -349,7 +349,6 @@ enum StreamingCode {
     STREAMING_CODE_HANDOFF_FORCED = 19; // Phase completed after cancelling outstanding writer operations.
     STREAMING_CODE_ROUTING_STALE = 20; // Rebuild write batches from refreshed routing.
     STREAMING_CODE_SHARD_FENCED = 21; // Await published targets and replan at the proxy.
-    STREAMING_CODE_SPLIT_ADOPTION_PENDING = 22; // Retry the same Activate after local adoption advances.
     STREAMING_CODE_UNKNOWN                   = 999;  // unknown error
 }
 
@@ -888,15 +887,8 @@ message VChannelSplitState {
     string source_vchannel = 3;
     repeated string target_vchannels = 4; // Local names in ordinal order.
     uint64 prepare_time_tick = 5;
-    uint64 fence_time_tick = 6;
+    uint64 switch_time_tick = 6; // Source cutover TimeTick assigned by ActivateSplit Stage 1.
     uint64 activate_time_tick = 7; // Activation TimeTick for this split task; Strong-read fence on source.
-    ShardSplitPreflushCheckpoint preflush = 8;
-}
-
-message ShardSplitPreflushCheckpoint {
-    uint32 round = 1;
-    uint64 time_tick = 2;
-    repeated int64 sealed_segment_ids = 3; // Filled by the local WAL shard manager.
 }
 
 message IdempotencySeedRef {
@@ -910,7 +902,7 @@ message IdempotencySeed {
     int64 collection_id = 1;
     int64 task_id = 2;
     string source_vchannel = 3;
-    uint64 fence_time_tick = 4;
+    uint64 switch_time_tick = 4;
     repeated IdempotencySeedEntry entries = 5;
 }
 
