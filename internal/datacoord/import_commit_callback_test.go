@@ -578,7 +578,9 @@ func TestImportCommitCallbackRetriesCompletionAfterRestart(t *testing.T) {
 	server, catalog, result := newLegacyImportCommitCallbackTest(t)
 	ctx := context.Background()
 	// The input was metered before publication. These segments have no logical sizes.
-	require.NoError(t, server.importMeta.UpdateJob(ctx, 1, bulkimport.UpdateJobLogicalWriteBytes(1234)))
+	require.NoError(t, server.importMeta.UpdateJob(ctx, 1, func(job bulkimport.ImportJob) {
+		job.(*bulkimport.Job).LogicalWriteBytes = 1234
+	}))
 	// All segment metadata succeeds, but the final job write fails.
 	patch := failImportJobSave(func(job *datapb.ImportJob) bool {
 		return job.GetState() == internalpb.ImportJobState_Completed

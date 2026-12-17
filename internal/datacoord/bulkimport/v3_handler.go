@@ -161,10 +161,11 @@ func (h importingHandler) Handle(jc *importV3JobContext) error {
 			return nil
 		}
 	}
-	if err := jc.transitionTo(internalpb.ImportJobState_IndexBuilding,
-		UpdateJobLogicalWriteBytes(ComputeLogicalWriteBytes(jc.ctx, jc.job, segments))); err != nil {
+	snapshot := ComputeLogicalWriteBytes(jc.job, segments)
+	if err := jc.transitionTo(internalpb.ImportJobState_IndexBuilding, snapshot.apply); err != nil {
 		return nil
 	}
+	snapshot.observe(jc.ctx, jc.job)
 	jc.log.Info(jc.ctx, "import v3 import done")
 	return nil
 }

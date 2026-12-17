@@ -310,12 +310,13 @@ var (
 			stageLabelName,
 		})
 
-	ImportLogicalWriteBytesFallbacks = prometheus.NewCounter(prometheus.CounterOpts{
-		Namespace: milvusNamespace,
-		Subsystem: typeutil.DataCoordRole,
-		Name:      "import_logical_write_bytes_fallbacks_total",
-		Help:      "number of import accounting attempts that returned zero due to unavailable logical sizes",
-	})
+	ImportLogicalWriteBytesFallbacks = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataCoordRole,
+			Name:      "import_logical_write_bytes_fallbacks_total",
+			Help:      "number of imports that persisted zero logical bytes due to unavailable sizes",
+		}, []string{reasonLabelName, jobVersionLabelName})
 
 	ImportJobLatency = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
