@@ -685,6 +685,26 @@ TEST_F(SegmentResourceEstimatorTest, JsonStatsMetadataStaysInMemoryWithMmap) {
     }
 }
 
+TEST_F(SegmentResourceEstimatorTest, LegacyJsonSharedIndexStagesOnDisk) {
+    proto::indexcgo::LoadJsonKeyIndexInfo info;
+    info.set_stats_size(1024);
+    info.set_warmup_policy("sync");
+    info.add_files("meta.json");
+    auto scratch = [&] {
+        return JsonStatsLoadPlan::Prepare(info)
+            .Estimate(info, 0, 1, false)
+            .scratch;
+    };
+    EXPECT_EQ(scratch().disk_bytes, 0);
+    info.add_files("shared_key_index/0");
+    EXPECT_EQ(scratch().disk_bytes, 1024);
+    info.set_enable_mmap(true);
+    EXPECT_EQ(scratch().disk_bytes, 0);
+    info.set_enable_mmap(false);
+    info.set_warmup_policy("disable");
+    EXPECT_EQ(scratch().disk_bytes, 0);
+}
+
 TEST_F(SegmentResourceEstimatorTest, JsonBatchWidthBoundsScratch) {
     constexpr int64_t mib = 1 << 20;
     auto schema = std::make_shared<Schema>();

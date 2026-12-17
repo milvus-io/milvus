@@ -16,6 +16,9 @@
 
 #pragma once
 
+#include <algorithm>
+#include "common/Consts.h"
+
 #include "common/EasyAssert.h"
 #include "index/LoadResource.h"
 #include "segcore/load_resource/LoadResourceFormulas.h"
@@ -76,6 +79,16 @@ struct JsonStatsLoadPlan {
                        "missing JSON stats size for field {}",
                        info.fieldid());
             cost.scratch.memory_bytes = bound;
+            if (!mmap &&
+                std::any_of(info.files().begin(),
+                            info.files().end(),
+                            [](const auto& file) {
+                                return file.find(
+                                           JSON_STATS_SHARED_INDEX_PATH) !=
+                                       std::string::npos;
+                            })) {
+                cost.scratch.disk_bytes = bound;
+            }
         } else if (policy != "async" || !background_available) {
             // The metadata buffer is released before BSON staging starts.
             cost.scratch.memory_bytes =
