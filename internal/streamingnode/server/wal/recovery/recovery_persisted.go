@@ -158,7 +158,8 @@ func (s *FrozenSnapshot) Prepare(ctx context.Context, target types.PChannelInfo,
 	if s.Checkpoint.GetRecoveryMagic() != utility.RecoveryMagicRecoveryStorageV2 {
 		return nil
 	}
-	r := newRecoveryStorage(target, utility.NewWALCheckpointFromProto(s.Checkpoint), WithQueryRetention(retention))
+	cp := utility.NewWALCheckpointFromProto(s.Checkpoint)
+	r := newRecoveryStorage(target, cp, WithQueryRetention(retention))
 	s.staged = r
 	r.SetLogger(resource.Resource().Logger().With(mlog.String("channel", target.String())))
 	r.setStaging(true)
@@ -173,6 +174,9 @@ func (s *FrozenSnapshot) Prepare(ctx context.Context, target types.PChannelInfo,
 	if err := r.initRecoveryModules(ctx, s.vchannels, s.segments, summary); err != nil {
 		return err
 	}
+	// Align the replica buffer and writer cursor with the authoritative catalog
+	// checkpoint before TakeAvailable, in case Follow lagged behind a WAL truncation.
+	cursor.AdvanceToCheckpoint(cp.TimeTick, cp.MessageID)
 	batch, err := cursor.TakeAvailable(ctx)
 	if err != nil {
 		return err

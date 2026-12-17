@@ -325,3 +325,54 @@ func TestReplicaReadRangeTruncatedStartRejected(t *testing.T) {
 	require.True(t, got[1].MessageID().EQ(chunk0ID))
 	require.Equal(t, expectedPayload, got[1].IntoImmutableMessageProto().GetPayload())
 }
+
+func TestReplicaPromoteRecoversAfterStaleCheckpointWALTruncation(t *testing.T) {
+	resource.InitForTest(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	// Writer persisted CP1 (tick=10), then CP2 (tick=20) and truncated WAL up to CP2
+	// before Follow delivered CP2 to this RO replica.
+	raw := newRecoveryTestWAL(t)
+	cp1 := appendRecoveryTestMessage(t, raw, message.MessageTypeTimeTick, 10)
+	cp2 := appendRecoveryTestMessage(t, raw, message.MessageTypeTimeTick, 20)
+	m30 := appendRecoveryTestMessage(t, raw, message.MessageTypeTimeTick, 30)
+
+	backend, err := registry.MustGetBuilder(message.WALNameTest).Build()
+	require.NoError(t, err)
+	defer backend.Close()
+	channel := raw.Channel()
+	channel.AccessMode, channel.Term = types.AccessModeRO, 0
+	read, err := backend.Open(ctx, &walimpls.OpenOption{Channel: channel})
+	require.NoError(t, err)
+	ro := adaptImplsToROWAL(&truncatedStartWAL{
+		WALImpls:       read,
+		firstAvailable: cp2.MessageID(),
+	}, func() {})
+	defer ro.Close()
+	defer ro.availableCancel()
+
+	// RO buffer still holds stale CP1 and evicted (10, 30] past L1.
+	b := replica.NewBuffer(10,
+		replica.WithCheckpointID(cp1.MessageID()),
+		replica.WithRangeReader(ro),
+		replica.WithL1MaxBytes(0),
+	)
+	defer b.Close()
+	b.Observe([]message.ImmutableMessage{cp2, m30}, 30)
+
+	cursor, _, err := b.Pin(true)
+	require.NoError(t, err)
+	defer cursor.Close()
+
+	// Before syncing catalog CP2, TakeAvailable hits the truncated CP1 start position.
+	_, err = cursor.TakeAvailable(ctx)
+	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+
+	// Once Promote aligns buffer and cursor to catalog CP2, TakeAvailable succeeds.
+	cursor.AdvanceToCheckpoint(cp2.TimeTick(), cp2.MessageID())
+	got, err := cursor.TakeAvailable(ctx)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	require.EqualValues(t, 30, got[0].TimeTick())
+}

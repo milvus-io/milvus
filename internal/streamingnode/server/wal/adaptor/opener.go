@@ -414,6 +414,9 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 	wal.viewResourceManager = rs.VChannelManager()
 	if readSide != nil {
 		readSide.stopFollowing()
+		if cp != nil {
+			readSide.replicaBuffer.TruncateWithID(cp.TimeTick, cp.MessageID)
+		}
 		readSide.replicaBuffer.SetCacheEnabled(false)
 		readSide.readQueries.SetWriter(true)
 		wal.queryViewHandler = readSide.readViews
