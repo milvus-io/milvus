@@ -51,6 +51,8 @@ TEST(ChannelProducer, ClosesOnceBeforeOrAfterEnqueueFailure) {
             ++closes;
         }
     };
+    auto& pool =
+        milvus::ThreadPools::GetThreadPool(milvus::ThreadPoolPriority::MIDDLE);
     for (auto failure : {Phase::kBeforeEnqueue, Phase::kAfterEnqueue}) {
         auto channel = std::make_shared<Probe>();
         const Pool::SubmitHook hook = [failure](Phase phase) {
@@ -61,8 +63,8 @@ TEST(ChannelProducer, ClosesOnceBeforeOrAfterEnqueueFailure) {
         Pool::SetSubmitHookForTest(&hook);
         auto reset =
             folly::makeGuard([] { Pool::SetSubmitHookForTest(nullptr); });
-        auto future =
-            SubmitChannelProducer(channel, [channel] { channel->close(); });
+        auto future = SubmitChannelProducer(
+            pool, channel, [channel] { channel->close(); });
         if (failure == Phase::kBeforeEnqueue) {
             EXPECT_EQ(channel->closes.load(), 1);
             EXPECT_THROW(future.get(), std::future_error);
