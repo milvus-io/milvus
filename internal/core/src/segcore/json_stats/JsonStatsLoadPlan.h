@@ -75,12 +75,17 @@ struct JsonStatsLoadPlan {
         const auto bytes = ArtifactBytes(memory, total, expansion, mmap);
         const auto meta = std::max<uint64_t>(
             metadata_bytes, ExpandBytes(metadata_bytes, expansion));
+        const bool has_bson =
+            metadata_bytes ? shared_index_bytes > 0
+                           : HasFiles(info, JSON_STATS_SHARED_INDEX_PATH);
+        // Legacy BSON readers use the aggregate encoded size as their payload hint.
+        const auto floor =
+            metadata_bytes || has_bson ? total - metadata_bytes : 0;
         const auto payload =
-            std::max<uint64_t>(metadata_bytes ? total - metadata_bytes : 0,
-                               bytes > meta ? bytes - meta : 0);
+            std::max<uint64_t>(floor, bytes > meta ? bytes - meta : 0);
         Cost cost{MemoryDiskBytes::ForBacking(payload, mmap), meta, {}};
         const auto& policy = info.warmup_policy();
-        if (metadata_bytes && shared_index_bytes) {
+        if (has_bson) {
             cost.resident.Add({index::kScalarIndexFixedResidentBytes, 0});
         }
         if (!info.files_size() || policy == "disable") {
@@ -92,7 +97,7 @@ struct JsonStatsLoadPlan {
                        "missing JSON stats size for field {}",
                        info.fieldid());
             cost.scratch.memory_bytes = bound;
-            if (!mmap && HasFiles(info, JSON_STATS_SHARED_INDEX_PATH)) {
+            if (!mmap && has_bson) {
                 cost.scratch.disk_bytes = bound;
             }
         } else if (policy != "async" || !background_available) {

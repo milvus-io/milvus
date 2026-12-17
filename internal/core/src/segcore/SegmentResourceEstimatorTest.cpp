@@ -711,7 +711,15 @@ TEST_F(SegmentResourceEstimatorTest, LegacyJsonSharedIndexStagesOnDisk) {
     EXPECT_EQ(scratch().disk_bytes, 0);
     info.add_files("shared_key_index/0");
     EXPECT_EQ(scratch().disk_bytes, 1024);
+    const auto plan = JsonStatsLoadPlan::Prepare(info);
+    const auto heap = plan.Estimate(info, 128, 1, false);
+    EXPECT_EQ(heap.resident.memory_bytes,
+              1024 + index::kScalarIndexFixedResidentBytes);
     info.set_enable_mmap(true);
+    const auto mapped = plan.Estimate(info, 128, 1, false);
+    EXPECT_EQ(mapped.resident.disk_bytes, 1024);
+    EXPECT_EQ(mapped.resident.memory_bytes,
+              index::kScalarIndexFixedResidentBytes);
     EXPECT_EQ(scratch().disk_bytes, 0);
     info.set_enable_mmap(false);
     info.set_warmup_policy("disable");
