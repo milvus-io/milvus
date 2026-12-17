@@ -1327,6 +1327,16 @@ def confirm_state(client, name, rows, sealed_ids, *, wait=False):
         time.sleep(0.5)
 
 
+def register_collection_cleanup(request, client, name):
+    """Register before creation in case the server creates the collection but the response times out."""
+
+    def cleanup():
+        if client.has_collection(collection_name=name, timeout=TIMEOUT):
+            client.drop_collection(collection_name=name, timeout=TIMEOUT)
+
+    request.addfinalizer(cleanup)
+
+
 def prepare_collection(
     client,
     request,
@@ -3696,10 +3706,10 @@ class TestMilvusClientGrepLifecycleIndependent(GrepBase):
         schema.add_field("content", DataType.TEXT, nullable=True)
         for field in ("repo", "path", "revision"):
             schema.add_field(field, DataType.VARCHAR, max_length=256)
+        register_collection_cleanup(request, client, name)
         client.create_collection(
             collection_name=name, schema=schema, shards_num=1, consistency_level="Strong", timeout=60
         )
-        request.addfinalizer(lambda: client.drop_collection(collection_name=name, timeout=60))
         vector_indexes = client.prepare_index_params()
         vector_indexes.add_index(field_name="vector", index_type="FLAT", metric_type="L2")
         client.create_index(collection_name=name, index_params=vector_indexes, timeout=60)
@@ -5012,7 +5022,13 @@ class TestMilvusClientGrepNgramSealedOnly(GrepNgramBase):
         )
 
         error_args = "-F -e error"
-        all_hits = {pk: [detail("error marker", 2, 8, [(0, 5)])] for pk in (128, 255, 256, 383, 384)}
+        all_hits = {
+            128: [detail("error marker 128", 2, 8, [(0, 5)])],
+            255: [detail("中error marker 255", 3, 9, [(3, 8)])],
+            256: [detail("中中error marker 256", 4, 10, [(6, 11)])],
+            383: [detail("中中中error marker 383", 5, 11, [(9, 14)])],
+            384: [detail("中中中中error marker 384", 6, 12, [(12, 17)])],
+        }
         unique_hit = {1901: [detail("中文 needle-unique 末", 2, 7, [(7, 20)])]}
         core_hits = {pk: all_hits[pk] for pk in (255, 383)}
         src_filter = 'repo == "demo" and path like "src/%"'
@@ -5087,7 +5103,14 @@ class TestMilvusClientGrepNgramSealedOnly(GrepNgramBase):
                 source_row(base + 5, "", repo=repo),
                 source_row(late_pk, multi_line, repo=repo),
             ]
-            short_fillers = [source_row(pk, filler, repo=repo) for pk in range(base + 10, late_pk)]
+            # In the 320 KiB group, reserve 64 bytes beyond the probe budget for the crossing row.
+            # The remaining suffix is 672 six-byte fillers and the 61,440-byte final hit.
+            crosses_budget = repo == "size_320_kib"
+            short_filler = "filler" if crosses_budget else filler
+            short_fillers = [source_row(pk, short_filler, repo=repo) for pk in range(base + 10, late_pk)]
+            if crosses_budget:
+                crossing_text = marker + "x" * 43 + marker
+                short_fillers[0]["content"] = crossing_text
             short_and_match_bytes = sum(
                 len(row["content"].encode("utf-8")) for row in samples + short_fillers if row["content"] is not None
             )
@@ -5096,9 +5119,15 @@ class TestMilvusClientGrepNgramSealedOnly(GrepNgramBase):
             long_fillers = [
                 source_row(base + 6 + i, "z" * (long_filler_size + (i < remainder)), repo=repo) for i in range(4)
             ]
-            middle = samples[2:-1] + long_fillers + short_fillers
+            if crosses_budget:
+                # Keep the same first ten records in insertion and primary-key order.
+                prefix = samples[:-1] + long_fillers + [short_fillers[0]]
+                middle = short_fillers[1:]
+            else:
+                prefix = samples[:2]
+                middle = samples[2:-1] + long_fillers + short_fillers
             rng.shuffle(middle)
-            group = [*samples[:2], *middle, samples[-1]]
+            group = [*prefix, *middle, samples[-1]]
             total_bytes = sum(len(row["content"].encode("utf-8")) for row in group if row["content"] is not None)
             assert len(group) == row_count and total_bytes == target_bytes
             rows.extend(group)
@@ -5111,6 +5140,16 @@ class TestMilvusClientGrepNgramSealedOnly(GrepNgramBase):
                     detail(last_line, 6, 61421, [(8, 19)]),
                 ],
             }
+            if crosses_budget:
+                # At limit=100 the byte cap must be reached before the 200-row cap.
+                budget = 256 * 1024
+                for ordered in (group, sorted(group, key=lambda row: row["id"])):
+                    before = sum(len((row["content"] or "").encode("utf-8")) for row in ordered[:9])
+                    crossing = ordered[9]
+                    assert before == budget - 1, before
+                    assert crossing["id"] == 3010 and crossing["content"] == crossing_text
+                    assert before + len(crossing_text.encode("utf-8")) == budget + 64
+                expected[3010] = [detail(crossing_text, 1, 0, [(0, 11), (54, 65)])]
             cases.append((repo, f'repo == "{repo}"', expected))
             log.info(
                 f"Grep long VARCHAR fixture repo={repo} rows={row_count} "
@@ -5245,10 +5284,10 @@ class TestMilvusClientGrepIndexStateIndependent(GrepNgramBase):
             schema.add_field("content", DataType.TEXT)
         for field in ("repo", "path", "revision"):
             schema.add_field(field, DataType.VARCHAR, max_length=256)
+        register_collection_cleanup(request, client, name)
         client.create_collection(
             collection_name=name, schema=schema, shards_num=1, consistency_level="Strong", timeout=60
         )
-        request.addfinalizer(lambda: client.drop_collection(collection_name=name, timeout=60))
         vector_index = client.prepare_index_params()
         vector_index.add_index(field_name="vector", index_name="vector", index_type="FLAT", metric_type="L2")
         client.create_index(collection_name=name, index_params=vector_index, timeout=180)
@@ -5977,10 +6016,10 @@ class TestMilvusClientGrepTextNgramSealedOnly(GrepNgramBase):
         )
 
         for name in (raw_name, indexed_name):
+            register_collection_cleanup(request, client, name)
             client.create_collection(
                 collection_name=name, schema=schema, shards_num=1, consistency_level="Strong", timeout=60
             )
-            request.addfinalizer(lambda name=name: client.drop_collection(collection_name=name, timeout=60))
             client.create_index(collection_name=name, index_params=vector_indexes, timeout=60)
             if name == indexed_name and create_before_flush:
                 # Load the vector-only collection for ordinary queries that verify Growing visibility.
@@ -6196,10 +6235,11 @@ class TestMilvusClientGrepExternalIndependent(GrepBase):
         else:
             schema.add_field("content", DataType.TEXT, nullable=True, external_field="src_text")
         schema.add_field("embedding", DataType.FLOAT_VECTOR, dim=4, external_field="src_embedding")
+        # Pytest runs finalizers in reverse order, so the external collection is dropped before the Parquet file.
+        register_collection_cleanup(request, client, name)
         client.create_collection(
             collection_name=name, schema=schema, shards_num=1, consistency_level="Strong", timeout=60
         )
-        request.addfinalizer(lambda: client.drop_collection(collection_name=name, timeout=60))
         job_id = client.refresh_external_collection(collection_name=name, timeout=60)
         deadline = time.monotonic() + 180
         while True:
@@ -6673,6 +6713,7 @@ class TestMilvusClientGrepDuplicatesSealedAndGrowing(GrepNgramBase):
         results_by_state = {}
         for state in ("growing", "sealed", "sealed_ngram"):
             name = f"{prefix}_{state}"
+            register_collection_cleanup(request, client, name)
             client.create_collection(
                 collection_name=name,
                 schema=schema,
@@ -6680,7 +6721,6 @@ class TestMilvusClientGrepDuplicatesSealedAndGrowing(GrepNgramBase):
                 consistency_level="Strong",
                 timeout=60,
             )
-            request.addfinalizer(lambda name=name: client.drop_collection(collection_name=name, timeout=60))
             for partition in samples:
                 client.create_partition(collection_name=name, partition_name=partition, timeout=60)
             client.create_index(collection_name=name, index_params=vector_index, timeout=180)

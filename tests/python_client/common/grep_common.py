@@ -52,8 +52,13 @@ def code_rows():
 
 
 def sparse_rows():
-    matches = {128, 255, 256, 383, 384}
-    rows = [source_row(i, f"row {i}\nerror marker" if i in matches else f"plain {i}") for i in range(388)]
+    # Distinguish hits by line number, line offset, text and UTF-8 byte span.
+    matches = {}
+    for i, pk in enumerate((128, 255, 256, 383, 384)):
+        blank_lines = "\n" * i
+        prefix = "中" * i
+        matches[pk] = f"row {pk}\n{blank_lines}{prefix}error marker {pk}"
+    rows = [source_row(i, matches.get(i, f"plain {i}")) for i in range(388)]
     # The approved D1 explicitly requests reproducible insertion shuffling.
     # This local RNG never modifies process-global randomness or claims scan order.
     random.Random(20261111).shuffle(rows)
