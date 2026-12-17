@@ -4,12 +4,15 @@ import (
 	"context"
 	"io"
 	"testing"
+	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func TestPinnedRecoveryAndQueryCapture(t *testing.T) {
@@ -184,4 +187,87 @@ func TestRecoveryCursorWindowRange(t *testing.T) {
 	_, ok, err = cSpill.TryWindowRangeL1(10, 12, "")
 	require.NoError(t, err)
 	require.False(t, ok)
+}
+
+func TestRecoveryCursorAdvanceToCheckpoint(t *testing.T) {
+	// Stale checkpoint=10 with evicted (10, 30]; reader rejects any replay before ID=20.
+	m20, m30 := spillMessage(20), spillMessage(30)
+	cp1 := walimplstest.NewTestMessageID(10)
+	cp2 := walimplstest.NewTestMessageID(20)
+	reader := replayLog{m20, m30}
+	patch := mockey.Mock(replayLog.ReadRange).To(func(l replayLog, ctx context.Context, start message.MessageID, after, through uint64, vc string) ([]message.ImmutableMessage, error) {
+		if start.LT(cp2) {
+			return nil, merr.WrapErrServiceUnavailable("replica replay start position was truncated")
+		}
+		var out []message.ImmutableMessage
+		for _, m := range l {
+			if m.TimeTick() > after && m.TimeTick() <= through {
+				out = append(out, m)
+			}
+		}
+		return out, nil
+	}).Build()
+	defer patch.UnPatch()
+
+	b := NewBuffer(10, WithCheckpointID(cp1), WithRangeReader(reader), WithL1MaxBytes(0))
+	defer b.Close()
+	b.Observe([]message.ImmutableMessage{m20, m30}, 30)
+	c, _, err := b.Pin(true)
+	require.NoError(t, err)
+	defer c.Close()
+
+	// Without advancing to catalog checkpoint=20, replay uses stale cp1 and fails.
+	_, err = c.TakeAvailable(t.Context())
+	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+
+	// Advancing aligns both buffer checkpoint and cursor, so TakeAvailable succeeds.
+	c.AdvanceToCheckpoint(20, cp2)
+	got, err := c.TakeAvailable(t.Context())
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	require.EqualValues(t, 30, got[0].TimeTick())
+
+	// Lagging scanner case: b.through(15) < catalog checkpoint(20).
+	// TakeAvailable must return empty without moving c.through backwards, and Next
+	// must wait until Observe advances b.through past 20.
+	bLag := NewBuffer(10, WithCheckpointID(cp1), WithRangeReader(reader), WithL1MaxBytes(0))
+	defer bLag.Close()
+	bLag.Observe([]message.ImmutableMessage{spillMessage(15)}, 15)
+	cLag, _, err := bLag.Pin(true)
+	require.NoError(t, err)
+	defer cLag.Close()
+	cLag.AdvanceToCheckpoint(20, cp2)
+	empty, err := cLag.TakeAvailable(t.Context())
+	require.NoError(t, err)
+	require.Empty(t, empty)
+	require.EqualValues(t, 20, cLag.through)
+
+	nextCh := make(chan []message.ImmutableMessage, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		msgs, nextErr := cLag.Next(t.Context())
+		if nextErr != nil {
+			errCh <- nextErr
+			return
+		}
+		nextCh <- msgs
+	}()
+	bLag.Observe([]message.ImmutableMessage{m20}, 20)
+	select {
+	case <-nextCh:
+		t.Fatal("Next returned before b.through exceeded checkpoint")
+	case err := <-errCh:
+		t.Fatalf("unexpected Next error: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+	bLag.Observe([]message.ImmutableMessage{m30}, 30)
+	select {
+	case msgs := <-nextCh:
+		require.Len(t, msgs, 1)
+		require.EqualValues(t, 30, msgs[0].TimeTick())
+	case err := <-errCh:
+		t.Fatalf("unexpected Next error: %v", err)
+	case <-time.After(time.Second):
+		t.Fatal("Next did not return after b.through advanced past checkpoint")
+	}
 }

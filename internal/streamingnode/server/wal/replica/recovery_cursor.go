@@ -260,6 +260,20 @@ func (c *RecoveryCursor) TakeTransactions(barrier message.ImmutableMessage) (*ut
 	return txns, tombstones, true
 }
 
+// AdvanceToCheckpoint aligns the buffer's published checkpoint with an
+// authoritative catalog snapshot and moves the cursor forward to at least
+// tick so Promote does not replay history already covered by the snapshot.
+func (c *RecoveryCursor) AdvanceToCheckpoint(tick uint64, id message.MessageID) {
+	b := c.buffer
+	b.mu.Lock()
+	b.updateCheckpointLocked(tick, id)
+	if _, ok := b.cursors[c]; ok && tick > c.through {
+		c.through = tick
+	}
+	b.truncateLocked()
+	b.pruneAndUnlock()
+}
+
 // TakeAvailable transfers the pinned suffix to the writer after it fenced catalog publication.
 func (c *RecoveryCursor) TakeAvailable(ctx context.Context) ([]message.ImmutableMessage, error) {
 	b := c.buffer
@@ -267,6 +281,10 @@ func (c *RecoveryCursor) TakeAvailable(ctx context.Context) ([]message.Immutable
 	if _, ok := b.cursors[c]; !ok {
 		b.mu.Unlock()
 		return nil, io.EOF
+	}
+	if b.through <= c.through {
+		b.mu.Unlock()
+		return nil, ctx.Err()
 	}
 	return c.readLocked(ctx, c.through, b.through, true, "")
 }

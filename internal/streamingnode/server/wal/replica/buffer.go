@@ -209,12 +209,16 @@ func (b *Buffer) Truncate(published uint64) {
 // An older physical ID must never be paired with a newer logical position.
 func (b *Buffer) TruncateWithID(published uint64, id message.MessageID) {
 	b.mu.Lock()
+	b.updateCheckpointLocked(published, id)
+	b.truncateLocked()
+	b.pruneAndUnlock()
+}
+
+func (b *Buffer) updateCheckpointLocked(published uint64, id message.MessageID) {
 	if published > b.checkpoint ||
 		published == b.checkpoint && id != nil && (b.checkpointID == nil || b.checkpointID.WALName() == id.WALName() && b.checkpointID.LT(id)) {
 		b.checkpoint, b.checkpointID = published, id
 	}
-	b.truncateLocked()
-	b.pruneAndUnlock()
 }
 
 func (b *Buffer) consumedLocked() uint64 {

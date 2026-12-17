@@ -607,3 +607,68 @@ func TestFrozenSnapshotStagedBroadcastAck(t *testing.T) {
 		})
 	}
 }
+
+type minStartRangeReader struct {
+	minStart message.MessageID
+	msgs     []message.ImmutableMessage
+}
+
+func (r minStartRangeReader) ReadRange(_ context.Context, start message.MessageID, after, through uint64, _ string) ([]message.ImmutableMessage, error) {
+	if start.LT(r.minStart) {
+		return nil, merr.WrapErrServiceUnavailable("replica replay start position was truncated")
+	}
+	var out []message.ImmutableMessage
+	for _, m := range r.msgs {
+		if m.TimeTick() > after && m.TimeTick() <= through {
+			out = append(out, m)
+		}
+	}
+	return out, nil
+}
+
+func TestFrozenSnapshotPrepareAdvancesStaleReplicaCheckpoint(t *testing.T) {
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	resource.InitForTest(t, resource.OptChunkManager(cm))
+	t.Cleanup(resource.Resource().TimeTickInspector().Close)
+
+	channel := types.PChannelInfo{Name: t.Name(), Term: 2}
+	cp1ID := walimplstest.NewTestMessageID(10)
+	cp2ID := walimplstest.NewTestMessageID(20)
+	cp2 := &utility.WALCheckpoint{MessageID: cp2ID, TimeTick: 20, Magic: utility.RecoveryMagicRecoveryStorageV2}
+
+	tickMsg := func(tt uint64, id int64) message.ImmutableMessage {
+		return message.NewTimeTickMessageBuilderV1().
+			WithAllVChannel().WithHeader(&message.TimeTickMessageHeader{}).WithBody(&msgpb.TimeTickMsg{}).
+			MustBuildMutable().WithTimeTick(tt).WithLastConfirmed(walimplstest.NewTestMessageID(id)).
+			IntoImmutableMessage(walimplstest.NewTestMessageID(id))
+	}
+	m20, m30 := tickMsg(20, 20), tickMsg(30, 30)
+	reader := minStartRangeReader{minStart: cp2ID, msgs: []message.ImmutableMessage{m20, m30}}
+
+	// Case 1: RO buffer lags at stale cp1 (10), evicted (10, 30], and physical WAL was
+	// truncated to cp2 (20). Prepare must advance buffer & cursor to cp2 and succeed.
+	summary, err := walsummary.ReadSnapshot(t.Context(), walsummary.NewStore(cm, channel.Name, channel.Term), channel.Term)
+	require.NoError(t, err)
+	b := replica.NewBuffer(10, replica.WithCheckpointID(cp1ID), replica.WithRangeReader(reader), replica.WithL1MaxBytes(0))
+	defer b.Close()
+	b.Observe([]message.ImmutableMessage{m20, m30}, 30)
+	cursor, _, err := b.Pin(true)
+	require.NoError(t, err)
+	defer cursor.Close()
+
+	snapshot := &FrozenSnapshot{Checkpoint: cp2.IntoProto(), summary: summary}
+	defer snapshot.Close()
+	require.NoError(t, snapshot.Prepare(t.Context(), channel, cursor, nil))
+
+	// Case 2: RO scanner lags behind catalog checkpoint (b.through=15 < cp2.TimeTick=20).
+	bLag := replica.NewBuffer(10, replica.WithCheckpointID(cp1ID), replica.WithRangeReader(reader), replica.WithL1MaxBytes(0))
+	defer bLag.Close()
+	bLag.Observe([]message.ImmutableMessage{tickMsg(15, 15)}, 15)
+	cLag, _, err := bLag.Pin(true)
+	require.NoError(t, err)
+	defer cLag.Close()
+
+	snapshotLag := &FrozenSnapshot{Checkpoint: cp2.IntoProto(), summary: summary}
+	defer snapshotLag.Close()
+	require.NoError(t, snapshotLag.Prepare(t.Context(), channel, cLag, nil))
+}
