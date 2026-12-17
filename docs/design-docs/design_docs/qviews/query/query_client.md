@@ -67,12 +67,13 @@ With one RW and K ROs each receives 1/(K+1) of initial calls. Local picker
 readiness filters unavailable SNs when any are ready. During cold startup the
 handler can retry the full set under the normal assignment watch and backoff.
 
-An unavailable connection, shutdown, lost ownership or overload tries the next
-physical WAL in that snapshot. Exhausted overload returns to the shard retry
-budget. Only permanent writer failures can trigger an assignment error report.
-A retry or hedge prefers a different WAL from its previous attempt. Each WAL
-selects its own eligible QueryView with the same handoff policy and request
-exclusions. This selection is independent of the physical WAL rotation.
+An unavailable connection, shutdown or lost ownership moves planning to the
+next physical WAL in the snapshot. Only permanent writer failures can trigger
+an assignment error report. The handler records each target before dispatch
+so a concurrent hedge can exclude it and an ordinary retry can prefer another
+WAL even if planning failed. Overload returns immediately to the shard client.
+Each WAL selects its own eligible QueryView with the same handoff policy and
+request exclusions, independently of the physical WAL rotation.
 
 Phase 2 sends `SearchOnView` or `QueryOnView` concurrently to every worker in the
 plan. The client retains the responding WAL replica with the shard plan. All SN
@@ -179,36 +180,57 @@ lower bound. The handoff window remains active for other queries. Proxy and SN u
 
 ### Overload and hedged reads
 
-Each shard request has one extra attempt across all retry rounds, shared by
-overload failover and hedging. On `ErrServiceTooManyRequests` from a selected
-replica, Proxy returns immediately if `has_alternative_replica` is false or
-the slot is spent. Otherwise it replans immediately with `bypass_handoff` and
-`excluded_replica_ids = [refusedReplica]`. A Phase 1 refusal before selection
-can spend the same slot without a replica exclusion. A retryable failure on the
-alternative preserves the overload and ends the request.
+Each shard has two independent budgets across all retry rounds. Each phase
+can spend one extra attempt on either a hedge or overload failover.
 
-A handoff mirror occupies the speculative execution slot for this shard.
+| Phase | Alternative required | Exclusion for the extra attempt |
+| --- | --- | --- |
+| 1 · `GetQueryPlan` | At least two ready physical WAL replicas (RW or RO) for the PChannel | The current or refusing `(ServerID, WALReplicaID)` in the handler |
+| 2 · Worker execution | The selected plan reports `has_alternative_replica` | The selected QueryView replica in `excluded_replica_ids` |
+
+A handoff mirror occupies the Phase 2 speculative execution slot for this shard.
 It suppresses cross-replica execution hedges. If both branches report
 overload and another replica is eligible, sequential failover remains
 available. Replans, streams and statistics request `primary_only`.
 
-With live `proxy.hedging.enabled` and an alternative, Search and Query start
-a timer after planning. The delay is the greater of `proxy.hedging.minDelay`
-and recent successful P99 for the VChannel, operation and consistency level.
-Low recent win rates suppress most hedges while allowing recovery probes.
-On dispatch the hedge spends the slot and requests a fresh plan excluding
-the primary replica with handoff bypassed. If no candidate remains, the
-primary continues. An in-flight sibling can still succeed after a terminal
-error. If both fail, input and other terminal errors take precedence, followed
-by overload and then retryable failures.
+Strong sampling requires the writer and has no Phase 1 alternative. Explicit
+MVCC pairs and fixed barriers can use either role and retain their timestamps.
+The optional availability check leaves WAL rotation unchanged. A planner
+without this capability gets no extra Phase 1 attempt.
+
+On `ErrServiceTooManyRequests`, Proxy returns immediately if that phase has
+no alternative or has spent its slot. Otherwise it replans immediately with
+`bypass_handoff` and the corresponding exclusion, even when hedging is off.
+The WAL handler stops at the first overload in each planning attempt. An
+excluded attempt can still move past transport or lifecycle failures in its
+snapshot, but never waits for a new assignment. A retryable failure or an
+empty candidate set on failover returns the original overload without an
+admission wait. Successful planning clears the WAL refusal and preserves
+the spent budget.
+
+With live `proxy.hedging.enabled` and an alternative, Search and Query can
+hedge both planning and execution in batch and Streaming Reduce. Each delay
+is the greater of `proxy.hedging.minDelay` and recent successful P99 for the
+VChannel, operation and consistency level. Planning uses `plan_search` and
+`plan_query`, keeping its latency and win rates separate from worker fanout.
+Low win rates suppress most hedges while allowing recovery probes. A Phase 2
+hedge replans once without starting a nested planning hedge.
+
+Dispatch spends the phase's slot. Each hedge builds a fresh planning request
+with handoff bypassed. If no candidate remains or the first WAL pick is still
+pending, the primary continues alone. The first success cancels and joins its
+sibling, even if that sibling reported a terminal error first. If both fail,
+input errors take precedence, followed by other terminal errors, overload
+and retryable failures. Ties keep the primary.
 
 Batch attempts isolate filter-first state and worker responses. Only the
 first successful attempt commits to the reducer. Ordinary streams race through
 setup and their first requested reduced chunk or clean EOF. The winner owns
 the retained plan and subsequent chunked output. The loser is canceled and
 joined. No shard restart or switch is allowed after any output, including
-metadata. Hybrid streams share a plan across sub-searches, so only setup
-can retry. Retained requery and statistics never hedge.
+metadata. HybridSearch can hedge its shared plan before any sub-search opens.
+Hybrid streams can retry setup but cannot hedge individual sub-searches.
+Retained requery and statistics never hedge.
 
 ### Routing exclusions
 

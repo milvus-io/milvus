@@ -134,8 +134,8 @@ func (s *shardViewQueryClient) SearchStreams(ctx context.Context, req *ShardSear
 		if err != nil {
 			return nil, nil, err
 		}
-		// The streams share a snapshot. Once opened, one sub-search cannot
-		// restart or hedge independently of its siblings.
+		// The shared plan can still hedge before any sub-search opens.
+		// Once open, sub-searches cannot hedge or restart independently.
 		params.hedgeOp = ""
 		register = req.registerCancel
 	} else {

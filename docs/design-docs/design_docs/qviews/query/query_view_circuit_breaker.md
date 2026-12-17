@@ -8,9 +8,11 @@ across multiple clients. StreamingNode retains replica/View selection and stores
 no client health state. A planning attempt carries a fresh immutable
 `QueryRoutingConstraints` containing excluded QN IDs and excluded
 `(replica_id, version)` identities scoped to the request's vchannel.
-Versions include DataVersion. A hedge or overload failover adds the original
-replica to `excluded_replica_ids` for that attempt only. Overload and these
-replica exclusions never enter the shared tables.
+Versions include DataVersion. A Phase 2 hedge or overload failover adds the
+original QueryView replica to `excluded_replica_ids` for that attempt only.
+Phase 1 excludes the physical WAL instance in the handler. Neither overload
+nor these request-local exclusions enter the shared tables.
+See [overload and hedged reads](query_client.md#overload-and-hedged-reads).
 
 This unpublished protocol replaces GetQueryPlanRequest.shard_id with string
 vchannel at field 2. QueryPlan and execution RPCs retain actual ShardID.
