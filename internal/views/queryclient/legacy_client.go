@@ -521,7 +521,7 @@ func (c *legacyClient) queryRetainedPlans(ctx context.Context, req *LegacyQueryR
 	group, groupCtx := errgroup.WithContext(ctx)
 	for i, plan := range req.Plans {
 		base := bases[i]
-		executionCtx := contextutil.WithQueryWALReplica(groupCtx, plan.walReplica)
+		executionCtx := contextutil.WithQueryWALReplica(groupCtx, plan.WALReplica)
 		for _, node := range plan.WorkNodes {
 			group.Go(func() error {
 				request := proto.Clone(base).(*internalpb.RetrieveRequest)
@@ -556,10 +556,10 @@ func (req *LegacyQueryRequest) retainedRequest(plan ShardPlan) (*internalpb.Retr
 	if !req.PercentileCandidates {
 		return req.Req, nil
 	}
-	if plan.plannedRetrieve == nil {
+	if plan.PlannedRetrieve == nil {
 		return nil, merr.WrapErrServiceInternalMsg("missing planned percentile request")
 	}
-	base := proto.Clone(plan.plannedRetrieve).(*internalpb.RetrieveRequest)
+	base := proto.Clone(plan.PlannedRetrieve).(*internalpb.RetrieveRequest)
 	expr := &planpb.PlanNode{}
 	if err := proto.Unmarshal(base.SerializedExprPlan, expr); err != nil {
 		return nil, merr.Wrap(err, "decode retained percentile plan")

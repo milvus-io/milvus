@@ -33,6 +33,7 @@ import (
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
+	searchnodes "github.com/milvus-io/milvus/internal/views/queryclient/nodes"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -184,12 +185,11 @@ func TestSearchAggregationStreamingMatchesBatch(t *testing.T) {
 					require.NoError(t, task.executeByQueryView(ctx))
 					require.Equal(t, 1, legacy.searchCalled)
 					require.Empty(t, task.resultBuf.Collect(), "streamed candidates must not enter Batch reduction")
-					candidates, err := reduceResults(ctx, batchShards, task.GetNq(), task.GetTopk(), 0,
-						metric, schemapb.DataType_Int64, task.queryInfos[0], false, true, 1, nil, false)
+					candidates, err := searchnodes.ReduceSearchPath(ctx, batchShards, info.WithPkType(schemapb.DataType_Int64).WithSearchAggregation(true), false)
 					require.NoError(t, err)
 					if !tc.allEmpty {
-						require.True(t, proto.Equal(candidates.GetResults(), task.reducedResult.GetResults()),
-							"Batch=%s\nStreaming=%s", candidates.GetResults(), task.reducedResult.GetResults())
+						require.True(t, proto.Equal(candidates, task.reducedResult.GetResults()),
+							"Batch=%s\nStreaming=%s", candidates, task.reducedResult.GetResults())
 					}
 					pipeline, err := newSearchPipeline(task)
 					require.NoError(t, err)

@@ -145,20 +145,12 @@ func TestHybridDynamicPipeline(t *testing.T) {
 						Scores: make([]float32, len(ids)), FieldsData: hybridDynamicFields(ids),
 					}}
 				}
-				original := opFactory[hybridSearchReduceOp]
-				t.Cleanup(func() { opFactory[hybridSearchReduceOp] = original })
-				opFactory[hybridSearchReduceOp] = func(*SearchTask, map[string]any) (operator, error) {
-					return searchPipelineTestOperator(func(context.Context, trace.Span, ...any) ([]any, error) {
-						return []any{[]*milvuspb.SearchResults{
-							makeResult([]int64{1, 2}, []int64{2, 0}),
-							makeResult([]int64{2, 3, 1, 3}, []int64{2, 2}),
-						}, []searchScoreInfo{
-							// Both nested chains write $score (L0 and L1 respectively).
-							newSearchScoreInfo(metric.IP, true),
-							newSearchScoreInfo(metric.IP, true),
-						}}, nil
-					}), nil
+				reduced := []*milvuspb.SearchResults{
+					makeResult([]int64{1, 2}, []int64{2, 0}),
+					makeResult([]int64{2, 3, 1, 3}, []int64{2, 2}),
 				}
+				// Both nested chains write $score (L0 and L1 respectively).
+				infos := []searchScoreInfo{newSearchScoreInfo(metric.IP, true), newSearchScoreInfo(metric.IP, true)}
 				queryMock := mockTestTo(t, (*requeryOperator).requery, func(_ *requeryOperator, _ context.Context, _ trace.Span, ids *schemapb.IDs, fields []string) (*milvuspb.QueryResults, segcore.StorageCost, error) {
 					assert.ElementsMatch(t, []int64{1, 2, 3}, ids.GetIntId().GetData())
 					for _, name := range task.rerankMeta.GetInputFieldNames() {
@@ -171,7 +163,7 @@ func TestHybridDynamicPipeline(t *testing.T) {
 				t.Cleanup(func() { queryMock.UnPatch() })
 				pipeline, err := newSearchPipeline(task)
 				require.NoError(t, err)
-				result, _, err := pipeline.Run(task.ctx, trace.SpanFromContext(task.ctx), nil, segcore.StorageCost{})
+				result, _, err := pipeline.RunFromReduced(task.ctx, trace.SpanFromContext(task.ctx), reduced, infos, segcore.StorageCost{})
 				require.NoError(t, err)
 				assert.Equal(t, []int64{3, 2}, result.Results.Topks)
 				assert.Equal(t, []int64{2, 3, 1, 3, 1}, result.Results.Ids.GetIntId().GetData())
@@ -188,6 +180,27 @@ func TestHybridDynamicPipeline(t *testing.T) {
 					assert.Empty(t, result.Results.FieldsData)
 				}
 				assert.Equal(t, 1, queryMock.Times())
+
+				// PostExecute requests a logical projection in addition to the
+				// physical fields exposed by the standalone pipeline above.
+				task.reducedSubResults, task.reducedSubScoreInfos = reduced, infos
+				require.NoError(t, task.PostExecute(t.Context()))
+				assert.Equal(t, 2, queryMock.Times())
+				assert.Equal(t, task.request.GetCollectionName(), task.result.CollectionName)
+				assert.Equal(t, "pk", task.result.Results.PrimaryFieldName)
+				assert.ElementsMatch(t, outputs, task.result.Results.OutputFields)
+				assert.True(t, proto.Equal(result.Results.Ids, task.result.Results.Ids))
+				if returnRoots {
+					require.Len(t, task.result.Results.FieldsData, len(result.Results.FieldsData))
+					for i, field := range result.Results.FieldsData {
+						assert.True(t, proto.Equal(field, task.result.Results.FieldsData[i]))
+					}
+				} else {
+					require.Len(t, task.result.Results.FieldsData, 1)
+					pk := task.result.Results.FieldsData[0]
+					assert.Equal(t, "pk", pk.GetFieldName())
+					assert.Equal(t, result.Results.Ids.GetIntId().GetData(), pk.GetScalars().GetLongData().GetData())
+				}
 			})
 		}
 	}

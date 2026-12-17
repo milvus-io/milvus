@@ -29,7 +29,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
-	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/internal/views/queryclient/nodes"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
@@ -249,34 +249,7 @@ func (t *QueryTask) applyCalcDistanceToPlan() error {
 // output_fields — and false otherwise, e.g. a mixed-version cluster whose old
 // QueryNode produced no reserved-FieldId column.
 func rewriteCalcDistanceColumn(result *milvuspb.QueryResults, outputName string) bool {
-	for i, fd := range result.GetFieldsData() {
-		if fd.GetFieldId() != common.CalcDistanceFieldID {
-			continue
-		}
-		var data *schemapb.FloatArray
-		if floatData := fd.GetScalars().GetFloatData(); floatData != nil {
-			data = floatData
-		} else {
-			data = &schemapb.FloatArray{}
-		}
-		// preserve the nullness bitmap: for a nullable vector field the
-		// QueryNode's distance column carries ValidData, and dropping it
-		// here would turn null rows (zero placeholder) into real zeros
-		rewritten := &schemapb.FieldData{
-			Type:      schemapb.DataType_Float,
-			FieldName: outputName,
-			FieldId:   common.CalcDistanceFieldID,
-			Field: &schemapb.FieldData_Scalars{
-				Scalars: &schemapb.ScalarField{
-					Data: &schemapb.ScalarField_FloatData{FloatData: data},
-				},
-			},
-		}
-		typeutil.SetFieldDataValidData(rewritten, typeutil.GetFieldDataValidData(fd))
-		result.FieldsData[i] = rewritten
-		return true
-	}
-	return false
+	return nodes.RewriteCalcDistanceColumn(result, outputName)
 }
 
 // resolveCalcDistance validates the spec against the collection schema and, for

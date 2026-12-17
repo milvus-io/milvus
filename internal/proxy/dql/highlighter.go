@@ -1,23 +1,35 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 package dql
 
 import (
 	"context"
 	"encoding/json"
 	"strconv"
-	"strings"
 
 	"github.com/samber/lo"
-	"github.com/tidwall/gjson"
-	"go.opentelemetry.io/otel/trace"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
-	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/proxy/scheduler"
 	"github.com/milvus-io/milvus/internal/util/function/highlight"
 	"github.com/milvus-io/milvus/internal/util/function/models"
-	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -40,7 +52,7 @@ const (
 )
 
 type Highlighter interface {
-	AsSearchPipelineOperator(t *SearchTask) (operator, error)
+	PipelineSpec(t *SearchTask) (frame.HighlightSpec, error)
 	FieldIDs() []int64
 	RequiredFieldIDs() []int64
 	DynamicFieldNames() []string
@@ -171,8 +183,8 @@ func (h *LexicalHighlighter) initHighlightQueries(t *SearchTask, analyzerName st
 	return nil
 }
 
-func (h *LexicalHighlighter) AsSearchPipelineOperator(t *SearchTask) (operator, error) {
-	return newLexicalHighlightOperator(t, lo.Values(h.tasks))
+func (h *LexicalHighlighter) PipelineSpec(t *SearchTask) (frame.HighlightSpec, error) {
+	return newLexicalHighlightSpec(t, lo.Values(h.tasks))
 }
 
 func (h *LexicalHighlighter) FieldIDs() []int64 {
@@ -323,148 +335,33 @@ func NewLexicalHighlighter(highlighter *commonpb.Highlighter) (*LexicalHighlight
 	return h, nil
 }
 
-type lexicalHighlightOperator struct {
-	tasks     []*highlightTask
-	schema    *schemaInfo
-	metaCache metacache.Cache
-	scheduler *scheduler.TaskScheduler
-
+// scheduledAnalyzer keeps Proxy task, cache and scheduler types out of the DAG.
+type scheduledAnalyzer struct {
+	metaCache      metacache.Cache
+	scheduler      *scheduler.TaskScheduler
+	schemaVersion  int32
 	collectionName string
 	collectionID   int64
 	dbName         string
 }
 
-func newLexicalHighlightOperator(t *SearchTask, tasks []*highlightTask) (operator, error) {
-	return &lexicalHighlightOperator{
-		tasks:          tasks,
-		metaCache:      t.GetMetaCache(),
-		scheduler:      t.sched,
-		schema:         t.schema,
-		collectionName: t.request.CollectionName,
-		collectionID:   t.CollectionID,
-		dbName:         t.request.DbName,
-	}, nil
-}
-
-func hasSearchResultHits(result *schemapb.SearchResultData) bool {
-	return searchResultHitCount(result) > 0
-}
-
-func searchResultHitCount(result *schemapb.SearchResultData) int {
-	if result == nil {
-		return 0
-	}
-
-	rowNum := 0
-	for _, topk := range result.GetTopks() {
-		rowNum += int(topk)
-	}
-	return rowNum
-}
-
-func rowAlignedStringFieldData(fieldData *schemapb.FieldData, rowNum int) ([]string, error) {
-	if fieldData == nil {
-		return nil, merr.WrapErrServiceInternalMsg("get highlight failed, field data is nil")
-	}
-
-	data := fieldData.GetScalars().GetStringData().GetData()
-	validData := typeutil.GetFieldDataValidData(fieldData)
-	if len(validData) == 0 {
-		if len(data) != rowNum {
-			return nil, merr.WrapErrServiceInternalMsg(
-				"get highlight failed, string field %s:%d has %d rows, expected %d",
-				fieldData.GetFieldName(), fieldData.GetFieldId(), len(data), rowNum)
-		}
-		return append([]string(nil), data...), nil
-	}
-
-	if len(validData) != rowNum {
-		return nil, merr.WrapErrServiceInternalMsg(
-			"get highlight failed, string field %s:%d has ValidData length %d, expected %d",
-			fieldData.GetFieldName(), fieldData.GetFieldId(), len(validData), rowNum)
-	}
-
-	validCount := lo.CountBy(validData, func(valid bool) bool { return valid })
-	if len(data) != rowNum && len(data) != validCount {
-		return nil, merr.WrapErrServiceInternalMsg(
-			"get highlight failed, string field %s:%d has %d compact rows, expected %d valid rows",
-			fieldData.GetFieldName(), fieldData.GetFieldId(), len(data), validCount)
-	}
-
-	iterator := typeutil.GetDataIterator(fieldData)
-	texts := make([]string, rowNum)
-	for i := range texts {
-		if value := iterator(i); value != nil {
-			text, ok := value.(string)
-			if !ok {
-				return nil, merr.WrapErrServiceInternalMsg(
-					"get highlight failed, string field %s:%d has non-string data at row %d",
-					fieldData.GetFieldName(), fieldData.GetFieldId(), i)
-			}
-			texts[i] = text
-		}
-	}
-	return texts, nil
-}
-
-func (op *lexicalHighlightOperator) run(ctx context.Context, span trace.Span, inputs ...any) ([]any, error) {
-	result := inputs[0].(*milvuspb.SearchResults)
-	resultData := result.GetResults()
-	// skip highlight if result has no hits. FieldsData may contain empty field templates
-	// even when Topks/Ids/Scores show zero matched rows.
-	if !hasSearchResultHits(resultData) {
-		return []any{result}, nil
-	}
-
-	datas := resultData.GetFieldsData()
-	if len(datas) == 0 {
-		return nil, merr.WrapErrServiceInternalMsg("get highlight failed, field data is empty for non-empty search result")
-	}
-
-	rowNum := searchResultHitCount(resultData)
-	req := &querypb.GetHighlightRequest{
-		Topks: result.GetResults().GetTopks(),
-		Tasks: lo.Map(op.tasks, func(task *highlightTask, _ int) *querypb.HighlightTask { return task.HighlightTask }),
-	}
-
-	for _, task := range req.GetTasks() {
-		textFieldDatas, ok := lo.Find(datas, func(data *schemapb.FieldData) bool { return data.FieldId == task.GetFieldId() })
-		if !ok {
-			return nil, merr.WrapErrParameterInvalidMsg("get highlight failed, text field not in output field %s: %d", task.GetFieldName(), task.GetFieldId())
-		}
-		texts, err := rowAlignedStringFieldData(textFieldDatas, rowNum)
+func newLexicalHighlightSpec(t *SearchTask, tasks []*highlightTask) (frame.HighlightSpec, error) {
+	spec := frame.HighlightSpec{Analyzer: &scheduledAnalyzer{
+		metaCache: t.GetMetaCache(), scheduler: t.sched, schemaVersion: t.schema.GetVersion(),
+		collectionName: t.request.GetCollectionName(), collectionID: t.GetCollectionID(), dbName: t.request.GetDbName(),
+	}}
+	for _, task := range tasks {
+		nameID, err := t.schema.GetMultiAnalyzerNameFieldID(task.GetFieldId())
 		if err != nil {
-			return nil, err
+			return frame.HighlightSpec{}, err
 		}
-		task.Texts = append(task.Texts, texts...)
-		task.CorpusTextNum = int64(len(texts))
-
-		nameFieldID, err := op.schema.GetMultiAnalyzerNameFieldID(task.GetFieldId())
-		if err != nil {
-			return nil, err
-		}
-
-		// if use multi analyzer
-		// get analyzer field data
-		if nameFieldID > 0 {
-			analyzerFieldDatas, ok := lo.Find(datas, func(data *schemapb.FieldData) bool { return data.FieldId == nameFieldID })
-			if !ok {
-				return nil, merr.WrapErrParameterInvalidMsg("get highlight failed, analyzer name field: %d for multi analyzer not in output field", nameFieldID)
-			}
-			analyzerNames, err := rowAlignedStringFieldData(analyzerFieldDatas, rowNum)
-			if err != nil {
-				return nil, err
-			}
-			for i, name := range analyzerNames {
-				if name == "" {
-					analyzerNames[i] = "default"
-				}
-			}
-			task.AnalyzerNames = append(task.AnalyzerNames, analyzerNames...)
-		}
+		spec.Tasks = append(spec.Tasks, frame.HighlightTaskSpec{HighlightTask: task.HighlightTask, PreTags: task.preTags, PostTags: task.postTags, AnalyzerNameFieldID: nameID})
 	}
+	return spec, nil
+}
 
-	readSchemaVersion := op.schema.GetVersion()
+func (op *scheduledAnalyzer) RunAnalyzer(ctx context.Context, req *querypb.GetHighlightRequest) (*querypb.GetHighlightResponse, error) {
+	readSchemaVersion := op.schemaVersion
 	task := &HighlightTask{
 		readSchemaVersion:   &readSchemaVersion,
 		ctx:                 ctx,
@@ -483,53 +380,7 @@ func (op *lexicalHighlightOperator) run(ctx context.Context, span trace.Span, in
 		return nil, err
 	}
 
-	HighlightResults := []*commonpb.HighlightResult{}
-	if rowNum != 0 {
-		if len(task.result.GetResults()) != len(req.GetTasks())*rowNum {
-			return nil, merr.WrapErrServiceInternalMsg("get highlight failed, result count %d does not match task count %d and row count %d", len(task.result.GetResults()), len(req.GetTasks()), rowNum)
-		}
-		rowDatas := lo.Map(task.result.Results, func(result *querypb.HighlightResult, i int) *commonpb.HighlightData {
-			return buildStringFragments(op.tasks[i/rowNum], i%rowNum, result.GetFragments())
-		})
-
-		for i, task := range req.GetTasks() {
-			HighlightResults = append(HighlightResults, &commonpb.HighlightResult{
-				FieldName: task.GetFieldName(),
-				Datas:     rowDatas[i*rowNum : (i+1)*rowNum],
-			})
-		}
-	}
-
-	result.Results.HighlightResults = HighlightResults
-	return []any{result}, nil
-}
-
-func buildStringFragments(task *highlightTask, idx int, frags []*querypb.HighlightFragment) *commonpb.HighlightData {
-	startOffset := int(task.GetSearchTextNum()) + len(task.Queries)
-	text := []rune(task.Texts[startOffset+idx])
-	preTagsNum := len(task.preTags)
-	postTagsNum := len(task.postTags)
-	result := &commonpb.HighlightData{Fragments: make([]string, 0)}
-	for _, frag := range frags {
-		var fragString strings.Builder
-		cursor := int(frag.GetStartOffset())
-		for i := 0; i < len(frag.GetOffsets())/2; i++ {
-			startOffset := int(frag.Offsets[i<<1])
-			endOffset := int(frag.Offsets[(i<<1)+1])
-			if cursor < startOffset {
-				fragString.WriteString(string(text[cursor:startOffset]))
-			}
-			fragString.WriteString(string(task.preTags[i%preTagsNum]))
-			fragString.WriteString(string(text[startOffset:endOffset]))
-			fragString.WriteString(string(task.postTags[i%postTagsNum]))
-			cursor = endOffset
-		}
-		if cursor < int(frag.GetEndOffset()) {
-			fragString.WriteString(string(text[cursor:frag.GetEndOffset()]))
-		}
-		result.Fragments = append(result.Fragments, fragString.String())
-	}
-	return result
+	return task.result, nil
 }
 
 type SemanticHighlighter struct {
@@ -557,151 +408,6 @@ func (h *SemanticHighlighter) DynamicFieldNames() []string {
 	return h.highlight.DynamicFieldNames()
 }
 
-func (h *SemanticHighlighter) AsSearchPipelineOperator(t *SearchTask) (operator, error) {
-	return &semanticHighlightOperator{highlight: h.highlight}, nil
-}
-
-type semanticHighlightOperator struct {
-	highlight *highlight.SemanticHighlight
-}
-
-func (op *semanticHighlightOperator) run(ctx context.Context, span trace.Span, inputs ...any) ([]any, error) {
-	result := inputs[0].(*milvuspb.SearchResults)
-	resultData := result.GetResults()
-	if !hasSearchResultHits(resultData) {
-		return []any{result}, nil
-	}
-
-	datas := resultData.GetFieldsData()
-	if len(datas) == 0 {
-		return nil, merr.WrapErrServiceInternalMsg("get highlight failed, field data is empty for non-empty search result")
-	}
-	highlightResults := []*commonpb.HighlightResult{}
-	topks := result.Results.GetTopks()
-	rowNum := searchResultHitCount(resultData)
-
-	// Process schema fields
-	for _, fieldID := range op.highlight.FieldIDs() {
-		fieldDatas, ok := lo.Find(datas, func(data *schemapb.FieldData) bool { return data.FieldId == fieldID })
-		if !ok {
-			return nil, merr.WrapErrParameterInvalidMsg("get highlight failed, text field not in output field %d", fieldID)
-		}
-		texts, err := rowAlignedStringFieldData(fieldDatas, rowNum)
-		if err != nil {
-			return nil, err
-		}
-		fieldName := op.highlight.GetFieldName(fieldID)
-
-		highlightResult, err := op.processFieldHighlight(ctx, fieldName, texts, topks)
-		if err != nil {
-			return nil, err
-		}
-		highlightResults = append(highlightResults, highlightResult)
-	}
-
-	// Process dynamic fields
-	if op.highlight.HasDynamicFields() {
-		// Find $meta field data
-		dynamicFieldID := op.highlight.DynamicFieldID()
-		metaFieldData, ok := lo.Find(datas, func(data *schemapb.FieldData) bool {
-			return data.FieldId == dynamicFieldID || data.FieldName == common.MetaFieldName
-		})
-		if !ok {
-			return nil, merr.WrapErrParameterInvalidMsg("get highlight failed, dynamic field ($meta) not in output field")
-		}
-
-		// Safely get JSON data with nil checks
-		scalars := metaFieldData.GetScalars()
-		if scalars == nil {
-			return nil, merr.WrapErrServiceInternalMsg("get highlight failed, dynamic field ($meta) has no scalar data")
-		}
-		jsonData := scalars.GetJsonData()
-		if jsonData == nil {
-			return nil, merr.WrapErrServiceInternalMsg("get highlight failed, dynamic field ($meta) has no JSON data")
-		}
-		jsonDataBytes := jsonData.GetData()
-		dynFieldNames := op.highlight.DynamicFieldNames()
-
-		// Extract all dynamic fields in one pass to avoid parsing JSON multiple times
-		allDynFieldTexts, err := extractMultipleDynamicFieldTexts(jsonDataBytes, dynFieldNames)
-		if err != nil {
-			return nil, err
-		}
-
-		for _, dynFieldName := range dynFieldNames {
-			texts := allDynFieldTexts[dynFieldName]
-			// Process slices documents by topks without checking that they sum to
-			// len(documents), so an undersized $meta payload would go out of range
-			// there. Fail with the same error the schema branch returns instead.
-			if len(texts) != rowNum {
-				return nil, merr.WrapErrServiceInternalMsg(
-					"get highlight failed, dynamic field %s has %d rows, expected %d",
-					dynFieldName, len(texts), rowNum)
-			}
-
-			highlightResult, err := op.processFieldHighlight(ctx, dynFieldName, texts, topks)
-			if err != nil {
-				return nil, err
-			}
-			highlightResults = append(highlightResults, highlightResult)
-		}
-	}
-
-	result.Results.HighlightResults = highlightResults
-	return []any{result}, nil
-}
-
-// processFieldHighlight processes highlight for a single field and returns the result
-func (op *semanticHighlightOperator) processFieldHighlight(ctx context.Context, fieldName string, texts []string, topks []int64) (*commonpb.HighlightResult, error) {
-	highlights, scores, err := op.highlight.Process(ctx, topks, texts)
-	if err != nil {
-		return nil, err
-	}
-
-	if len(highlights) != len(scores) {
-		return nil, merr.WrapErrServiceInternalMsg("Highlights size must equal to scores size, but got highlights size [%d], scores size [%d]", len(highlights), len(scores))
-	}
-
-	result := &commonpb.HighlightResult{
-		FieldName: fieldName,
-		Datas:     make([]*commonpb.HighlightData, len(highlights)),
-	}
-	for i := range highlights {
-		result.Datas[i] = &commonpb.HighlightData{Fragments: highlights[i], Scores: scores[i]}
-	}
-	return result, nil
-}
-
-// extractMultipleDynamicFieldTexts extracts text values from JSON data for multiple field names in one pass
-// This avoids parsing JSON multiple times when there are multiple dynamic fields
-func extractMultipleDynamicFieldTexts(jsonDataBytes [][]byte, fieldNames []string) (map[string][]string, error) {
-	result := make(map[string][]string, len(fieldNames))
-	for _, fieldName := range fieldNames {
-		result[fieldName] = make([]string, len(jsonDataBytes))
-	}
-
-	for i, jsonBytes := range jsonDataBytes {
-		if len(jsonBytes) == 0 {
-			// JSON is empty, all fields use empty string (graceful degradation)
-			continue
-		}
-
-		if !gjson.ValidBytes(jsonBytes) {
-			return nil, merr.WrapErrDataIntegrityMsg("failed to unmarshal JSON at index %d: invalid JSON", i)
-		}
-
-		for _, fieldName := range fieldNames {
-			r := gjson.GetBytes(jsonBytes, fieldName)
-			if !r.Exists() {
-				// field missing, use empty string (graceful degradation)
-				continue
-			}
-
-			if r.Type != gjson.String {
-				return nil, merr.WrapErrParameterInvalidMsg("dynamic field %s is not a string type, got %s", fieldName, r.Type.String())
-			}
-			result[fieldName][i] = r.String()
-		}
-	}
-	return result, nil
+func (h *SemanticHighlighter) PipelineSpec(_ *SearchTask) (frame.HighlightSpec, error) {
+	return frame.HighlightSpec{Semantic: h.highlight}, nil
 }

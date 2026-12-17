@@ -3,16 +3,11 @@ package dql
 import (
 	"context"
 	"fmt"
-	"io"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -21,20 +16,18 @@ import (
 	"github.com/milvus-io/milvus/internal/featureusage"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/internal/proxy/accesslog"
-	"github.com/milvus-io/milvus/internal/proxy/fieldvalidator"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
-	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/exprutil"
 	"github.com/milvus-io/milvus/internal/util/function/chain"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
-	"github.com/milvus-io/milvus/internal/util/queryutil"
-	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/util/reduce/orderby"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
-	"github.com/milvus-io/milvus/internal/views/viewerror"
+	"github.com/milvus-io/milvus/internal/views/queryclient/dag"
+	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
+	"github.com/milvus-io/milvus/internal/views/queryclient/nodes"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -90,6 +83,7 @@ type QueryTask struct {
 	partitionKeyMode bool
 	viewQueryClient  queryclient.Client
 	queryViewPlans   []queryclient.ShardPlan
+	scanMeta         frame.QueryMeta
 	// Output snapshots for internal partial-update reads. Only successful shard responses are recorded.
 	actualChannelsMvcc *typeutil.ConcurrentMap[string, uint64]
 	node               taskmodel.TaskNode
@@ -1147,85 +1141,56 @@ func (t *QueryTask) Execute(ctx context.Context) error {
 }
 
 func (t *QueryTask) executeByQueryView(ctx context.Context) error {
-	legacy := t.viewQueryClient.Legacy()
-	// Refresh applies to new requests, not retries. Retained-plan requery stays on Batch.
-	// Percentile also needs Batch in the first round to retain its per-shard summaries and plans.
-	enableReduceStream := !t.GetCollectQueryReadUsage() && t.queryViewPlans == nil && !agg.HasPercentile(t.Aggregates) &&
-		paramtable.Get().ProxyCfg.EnableReduceStream.GetAsBool()
-	reduceStreamChunkBytes := paramtable.Get().ProxyCfg.ReduceStreamChunkBytes.GetAsInt()
-	request := &queryclient.LegacyQueryRequest{
-		Req: t.RetrieveRequest, Plans: t.queryViewPlans, Schema: t.schema.CollectionSchema,
-		BarrierMVCC: t.MvccTimestamp, AllowStreaming: enableReduceStream,
-		ReduceStreamChunkBytes: reduceStreamChunkBytes,
+	binding := &frame.ReadBinding{
+		DBName: t.request.GetDbName(), ResolvedCollectionName: t.collectionName,
+		CollectionID: t.GetCollectionID(), ReadSchema: t.schema.CollectionSchema, PartitionIDs: t.GetPartitionIDs(),
+		ConsistencyLevel: t.GetConsistencyLevel(), GuaranteeTimestamp: t.GetGuaranteeTimestamp(),
+		BarrierMVCC: t.MvccTimestamp, RetainedPlans: t.queryViewPlans, IsIterator: t.GetIsIterator(),
+		CollectionTTLTimestamps: t.GetCollectionTtlTimestamps(), EntityTTLPhysicalTime: t.GetEntityTtlPhysicalTime(),
 	}
-	// Batch retries within each shard before returning. Streaming may fail after
-	// a shard emits a Chunk, so Proxy bounds whole-request retries here.
-	maxAttempts := 1
-	if enableReduceStream {
-		maxAttempts = max(1, legacy.MaxRetries())
+	if binding.IsIterator && t.request.GetGuaranteeTimestamp() == 0 {
+		binding.SessionTs = t.MvccTimestamp
 	}
-
-	var lastErr error
-	for attempt := 0; attempt < maxAttempts; attempt++ {
-		result, err := legacy.Query(ctx, request)
-		if err != nil {
-			if enableReduceStream && ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if enableReduceStream && viewerror.AsViewError(err).IsRetryable() {
-				lastErr = err
-				continue
-			}
-			return QueryViewLoadError(ctx, t.node, t.GetCollectionID(), t.GetPartitionIDs(), err)
-		}
-		if result == nil {
-			return merr.WrapErrServiceInternalMsg("QueryView Query returned a nil result")
-		}
-		if result.Stream == nil {
-			if agg.HasPercentile(t.Aggregates) {
-				t.queryViewPlans = result.GetPlans()
-			}
-			for _, retrieveResult := range result.Results {
-				t.resultBuf.Insert(retrieveResult)
-			}
-		} else {
-			reducedResult, recvErr := t.consumeQueryResultStream(result.Stream)
-			retryable := recvErr != nil && (viewerror.AsViewError(recvErr).IsRetryable() || status.Code(recvErr) == codes.Unavailable)
-			closeErr := result.Stream.Close()
-			if recvErr != nil {
-				if closeErr != nil {
-					mlog.Warn(ctx, "failed to close Query result stream", mlog.Err(closeErr))
-				}
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
-				if retryable {
-					// Shard-local recovery is exhausted or has emitted output; discard the whole attempt.
-					request.RetryErrors = append(request.RetryErrors, recvErr)
-					lastErr = recvErr
-					continue
-				}
-				return QueryViewLoadError(ctx, t.node, t.GetCollectionID(), t.GetPartitionIDs(), recvErr)
-			}
-			if closeErr != nil {
-				return closeErr
-			}
-			for _, plan := range result.GetPlans() {
-				reducedResult.FeatureBits |= queryclient.ExecutionSummaryFeatureBits(plan.ExecutionSummary)
-			}
-			t.resultBuf.Insert(reducedResult)
-		}
-
-		// Both frontiers belong to the final successful Strong WAL snapshot,
-		// including successful empty shards.
-		for _, plan := range result.GetPlans() {
-			if t.actualChannelsMvcc != nil {
-				t.RecordChannelMvcc(plan.ShardID.VChannel, max(plan.Mvcc.GetGrowingTimetick(), plan.Mvcc.GetTransformingTimetick()))
-			}
-		}
-		return nil
+	plan := frame.CompiledQueryPlan{
+		Request: t.RetrieveRequest, Binding: binding,
+		ReduceStreamChunkBytes: paramtable.Get().ProxyCfg.ReduceStreamChunkBytes.GetAsInt(),
+		MaxOutputSize:          paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64(),
 	}
-	return QueryViewLoadError(ctx, t.node, t.GetCollectionID(), t.GetPartitionIDs(), lastErr)
+	switch {
+	case agg.HasPercentile(t.Aggregates):
+		plan.Purpose = frame.QueryPercentile
+	case t.queryViewPlans != nil:
+		plan.Purpose = frame.QueryRetained
+	}
+	scan := nodes.BatchQueryScanNode{
+		ID: "query_scan", Plan: plan,
+		Scanner:  queryclient.LegacyScanner{LegacyClient: t.viewQueryClient.Legacy()},
+		Classify: loadErrorClassifier(t.node, t.GetCollectionID(), t.GetPartitionIDs()),
+	}
+	// Pin the selection and chunk size for the entire retry loop. Retained
+	// reads, per-shard billing and percentile rescans all require a batch.
+	var selected dag.Node[*frame.QueryBatch] = scan
+	if plan.Purpose == frame.QueryOrdinary && !t.GetCollectQueryReadUsage() && paramtable.Get().ProxyCfg.EnableReduceStream.GetAsBool() {
+		selected = nodes.StreamQueryNode(scan)
+	}
+	result, err := selected.Run(ctx, nil, nil)
+	if err != nil {
+		return err
+	}
+	batch := result.Output
+	t.scanMeta = batch.QueryMeta
+	if plan.Purpose == frame.QueryPercentile {
+		t.queryViewPlans = batch.Plans
+	}
+	for _, r := range batch.Results {
+		t.resultBuf.Insert(r)
+	}
+	if t.actualChannelsMvcc != nil {
+		for channel, ts := range batch.ChannelSnapshots {
+			t.RecordChannelMvcc(channel, ts)
+		}
+	}
+	return nil
 }
 
 func (t *QueryTask) readPercentileCandidates(ctx context.Context, scans []*planpb.Aggregate, readUsage *internalpb.QueryReadUsage) (*agg.FinalAggregationResult, error) {
@@ -1268,20 +1233,8 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 
 	var err error
 
-	toReduceResults := make([]*internalpb.RetrieveResults, 0)
+	batch := &frame.QueryBatch{QueryMeta: t.scanMeta}
 	t.allQueryCnt = 0
-	t.totalRelatedDataSize = 0
-	t.storageCost = segcore.StorageCost{}
-	var execBits uint64
-	collectResult := func(res *internalpb.RetrieveResults) {
-		toReduceResults = append(toReduceResults, res)
-		t.allQueryCnt += res.GetAllRetrieveCount()
-		t.storageCost.ScannedRemoteBytes += res.GetScannedRemoteBytes()
-		t.storageCost.ScannedTotalBytes += res.GetScannedTotalBytes()
-		t.totalRelatedDataSize += res.GetCostAggregation().GetTotalRelatedDataSize()
-		execBits |= res.GetFeatureBits()
-		log.Debug(ctx, "proxy receives one query result", mlog.Int64("sourceID", res.GetBase().GetSourceID()))
-	}
 	select {
 	case <-t.TraceCtx().Done():
 		log.Warn(ctx, "proxy", mlog.Int64("Query: wait to finish failed, timeout!, msgID:", t.ID()))
@@ -1289,20 +1242,29 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 	default:
 		log.Debug(ctx, "all queries are finished or canceled")
 		t.resultBuf.Range(func(res *internalpb.RetrieveResults) bool {
-			collectResult(res)
+			batch.Results = append(batch.Results, res)
+			t.allQueryCnt += res.GetAllRetrieveCount()
+			log.Debug(ctx, "proxy receives one query result", mlog.Int64("sourceID", res.GetBase().GetSourceID()))
 			return true
 		})
 	}
+	// Locally materialized inputs may enter PostExecute without a scan.
+	if batch.Binding == nil {
+		batch = frame.NewQueryBatch(batch.Results, &frame.ReadBinding{ReadSchema: t.schema.CollectionSchema}, t.queryViewPlans, frame.QueryOrdinary)
+	}
+	batch.Public = !t.IsInternalTask()
+	t.storageCost = batch.ScanCost
+	t.totalRelatedDataSize = batch.RelatedDataSize
 	var readUsage *internalpb.QueryReadUsage
 	if t.GetCollectQueryReadUsage() {
 		readUsage = &internalpb.QueryReadUsage{}
-		for _, result := range toReduceResults {
+		for _, result := range batch.Results {
 			if err := querymeter.AddReadUsage(readUsage, result.GetCostAggregation().GetQueryReadUsage()); err != nil {
 				return err
 			}
 		}
 	}
-	recordExecFeatures(!t.internalTask && t.plan.GetPlanOptions().GetCollectFeatureBits(), execBits, t.storageCost.ScannedRemoteBytes)
+	recordExecFeatures(!t.internalTask && t.plan.GetPlanOptions().GetCollectFeatureBits(), batch.FeatureBits, t.storageCost.ScannedRemoteBytes)
 
 	metrics.ProxyDecodeResultLatency.WithLabelValues(strconv.FormatInt(paramtable.GetNodeID(), 10), t.getQueryLabel()).Observe(0.0)
 	tr.CtxRecord(ctx, "reduceResultStart")
@@ -1352,68 +1314,43 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 		log.Warn(ctx, "fail to create query pipeline", mlog.Err(err))
 		return err
 	}
-	t.result, err = pipeline.Execute(ctx, toReduceResults)
+	output, err := pipeline.reduce(ctx, batch)
 	if err != nil {
 		log.Warn(ctx, "fail to reduce query result", mlog.Err(err))
 		return err
 	}
-
-	// FieldName/Type/IsDynamic setting and timestamp column removal are now
-	// handled by complementFieldOperator in the pipeline (for non-aggregation queries).
-	// Only geometry WKB→WKT conversion still needs to happen here.
-	for i, fieldData := range t.result.FieldsData {
-		if fieldData.Type == schemapb.DataType_Geometry {
-			if err := fieldvalidator.ValidateGeometryFieldSearchResult(&t.result.FieldsData[i]); err != nil {
-				log.Warn(ctx, "fail to validate geometry field search result", mlog.Err(err))
-				return err
-			}
-		}
-	}
-	t.result.OutputFields = t.userOutputFields
+	// The percentile rescan has now finished adding to the request-level usage.
+	var calcDistanceOutputName string
 	if t.queryParams.calcDistance != nil {
-		// Append the resolved distance column name only when the column actually
-		// survived the reduce. In a mixed-version cluster an old QueryNode drops
-		// the calc_distance plan field and produces no reserved-FieldId column;
-		// advertising the name without data would break SDK reconstruction, so
-		// the clean result is "no distance column" (design doc §Upgrade note).
-		// Zero-row results go through FillRetrieveResultIfEmpty, which classifies
-		// the reserved FieldId (a negative id) as a system field and fabricates a
-		// nameless Int64 column; rewrite it into the Float32 distance column with
-		// the resolved name, idempotently: on non-empty results the QueryNode
-		// already emits exactly this column, so the rewrite is a no-op there.
-		if rewriteCalcDistanceColumn(t.result, t.queryParams.calcDistance.distanceOutputName) {
-			t.result.OutputFields = append(t.result.OutputFields, t.queryParams.calcDistance.distanceOutputName)
-		}
+		calcDistanceOutputName = t.queryParams.calcDistance.distanceOutputName
 	}
-	if !t.reQuery {
-		reconstructStructFieldDataForQuery(t.result, t.schema.CollectionSchema)
+	var maxOutputSize int64
+	if t.postProcessPlan != nil {
+		maxOutputSize = paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64()
 	}
-
-	t.result.CollectionName = t.collectionName
-	t.result.PrimaryFieldName = primaryFieldSchema.GetName()
-	metrics.ProxyReduceResultLatency.WithLabelValues(strconv.FormatInt(paramtable.GetNodeID(), 10), t.getQueryLabel()).Observe(float64(tr.RecordSpan().Microseconds()) / 1000.0)
-
-	if t.queryParams.isIterator && t.request.GetGuaranteeTimestamp() == 0 {
-		// first page for iteration, need to set up sessionTs for iterator
-		t.result.SessionTs = t.MvccTimestamp
-	}
-	if err := t.formatTimeFields(ctx); err != nil {
+	wire := nodes.QueryWireFinalizeNode{Wire: frame.QueryWireSpec{
+		WireSpec: frame.WireSpec{
+			IsIterator: t.queryParams.isIterator, GuaranteeTimestamp: t.request.GetGuaranteeTimestamp(), SessionTs: t.MvccTimestamp,
+			Timezone: t.resolvedTimezoneStr, TimeFields: t.queryParams.extractTimeFields,
+			MeasureReturnedBytes: readUsage != nil && !t.IsInternalTask(),
+			OnReduced: func() {
+				metrics.ProxyReduceResultLatency.WithLabelValues(strconv.FormatInt(paramtable.GetNodeID(), 10), t.getQueryLabel()).Observe(float64(tr.RecordSpan().Microseconds()) / 1000.0)
+			},
+		},
+		OutputFieldIDs: pipeline.outputFieldIDs, OutputFields: t.userOutputFields,
+		CalcDistanceOutputName: calcDistanceOutputName, MaxOutputSize: maxOutputSize,
+		Requery: t.reQuery, CollectionName: t.collectionName, PrimaryFieldName: primaryFieldSchema.GetName(),
+	}}
+	final := *output
+	final.ReadUsage = readUsage
+	response, err := wire.Finalize(ctx, &final)
+	if err != nil {
 		return err
 	}
-	if t.postProcessPlan != nil {
-		maxOutputSize := paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64()
-		if maxOutputSize > 0 && int64(proto.Size(t.result)) > maxOutputSize {
-			return merr.WrapErrParameterInvalidMsg("query results exceed the maxOutputSize Limit %d", maxOutputSize)
-		}
-	}
-
-	t.readUsage = readUsage
-	if readUsage != nil && !t.internalTask {
-		returnedBytes, err := storage.LogicalQueryResultBytes(t.result, t.schema.CollectionSchema)
-		if err != nil {
-			return err
-		}
-		t.usageBytes, err = querymeter.SplitReadBytes(readUsage, returnedBytes)
+	t.result = response.Result
+	t.readUsage = response.ReadUsage
+	if wire.Wire.MeasureReturnedBytes {
+		t.usageBytes, err = querymeter.SplitReadBytes(t.readUsage, response.ReturnedBytes)
 		if err != nil {
 			return err
 		}
@@ -1424,163 +1361,6 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 	}
 	log.Debug(ctx, "Query PostExecute done")
 	return nil
-}
-
-func (t *QueryTask) formatTimeFields(ctx context.Context) error {
-	if t.reQuery {
-		return nil
-	}
-	if len(t.queryParams.extractTimeFields) > 0 {
-		mlog.Debug(ctx, "extracting fields for timestamptz", mlog.Strings("fields", t.queryParams.extractTimeFields))
-		if err := extractFieldsFromResults(t.result.GetFieldsData(), t.resolvedTimezoneStr, t.queryParams.extractTimeFields); err != nil {
-			mlog.Warn(ctx, "fail to extract fields for timestamptz", mlog.Err(err))
-			return err
-		}
-		return nil
-	}
-
-	mlog.Debug(ctx, "translate timestamp to ISO string", mlog.String("timezone", t.resolvedTimezoneStr))
-	if err := timestamptzUTC2IsoStr(t.result.GetFieldsData(), t.resolvedTimezoneStr); err != nil {
-		mlog.Warn(ctx, "fail to translate timestamp", mlog.Err(err))
-		return err
-	}
-	return nil
-}
-
-func (t *QueryTask) consumeQueryResultStream(stream queryreducestream.ReduceStream) (*internalpb.RetrieveResults, error) {
-	output := &internalpb.RetrieveResults{
-		Status: merr.Success(),
-		Ids:    &schemapb.IDs{},
-	}
-	maxOutputSize := paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64()
-	var outputSize int64
-	// For bounded Query, the internal limit includes the offset. The shared
-	// pipeline, not the stream, applies the offset when it slices the page.
-	limit := t.GetLimit()
-	if len(t.GetGroupByFieldIds()) > 0 && len(t.GetOrderByFields()) > 0 {
-		// Grouped Chunks are unordered. Retain every group for final ordering and pagination.
-		limit = typeutil.Unlimited
-	}
-	// ORDER BY can separate duplicate PKs. Drain finalized vchannel candidates
-	// so cross-vchannel integrity checks also cover rows beyond the client page.
-	drainOrderBy := len(t.GetOrderByFields()) > 0 && len(t.GetGroupByFieldIds()) == 0
-	var collected int64
-	for drainOrderBy || limit <= 0 || collected < limit {
-		chunk, err := stream.Recv()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return nil, err
-		}
-		if chunk == nil {
-			return nil, merr.WrapErrServiceInternalMsg("final Query ReduceStream returned a nil Chunk")
-		}
-		if !merr.Ok(chunk.GetStatus()) {
-			return nil, merr.Error(chunk.GetStatus())
-		}
-
-		computed, err := queryutil.PrepareComputedResults([]*internalpb.RetrieveResults{chunk})
-		if err != nil {
-			return nil, err
-		}
-		// Check only headers against accumulated output; never rescan earlier rows.
-		_, computedSources, err := queryutil.IndexComputedResults([]*internalpb.RetrieveResults{output, chunk})
-		if err != nil {
-			return nil, err
-		}
-		if len(output.GetComputedResults()) == 0 {
-			output.ComputedResults = computed
-		}
-		computedSize := queryutil.NewRowSizeCalculator(&internalpb.RetrieveResults{ComputedResults: chunk.GetComputedResults()})
-		rowCount := queryutil.GetRowCount(chunk)
-		if rowCount == 0 && len(output.GetFieldsData()) == 0 && chunk.GetElementLevel() {
-			output.ElementLevel = true
-		}
-		if rowCount > 0 {
-			if len(chunk.GetFieldsData()) == 0 {
-				return nil, merr.WrapErrServiceInternalMsg("final Query Chunk contains rows without field data")
-			}
-			idCount := typeutil.GetSizeOfIDs(chunk.GetIds())
-			if idCount > 0 && idCount != rowCount {
-				return nil, merr.WrapErrServiceInternalMsg(
-					"final Query Chunk ID count %d does not match row count %d", idCount, rowCount)
-			}
-			if chunk.GetElementLevel() && len(chunk.GetElementIndices()) != rowCount {
-				return nil, merr.WrapErrServiceInternalMsg(
-					"final Query Chunk element index count %d does not match row count %d", len(chunk.GetElementIndices()), rowCount)
-			}
-			if (len(output.GetFieldsData()) > 0 || output.GetElementLevel()) && output.GetElementLevel() != chunk.GetElementLevel() {
-				return nil, merr.WrapErrServiceInternalMsg("final Query Chunks have inconsistent element-level flags")
-			}
-			if len(output.GetFieldsData()) == 0 {
-				output.ElementLevel = chunk.GetElementLevel()
-				capacity := limit
-				if capacity <= 0 {
-					capacity = int64(rowCount)
-				}
-				output.FieldsData = typeutil.PrepareResultFieldData(chunk.GetFieldsData(), capacity)
-			}
-			if len(output.GetFieldsData()) != len(chunk.GetFieldsData()) {
-				return nil, merr.WrapErrServiceInternalMsg(
-					"final Query Chunk field count %d does not match %d", len(chunk.GetFieldsData()), len(output.GetFieldsData()))
-			}
-			indexComputer := typeutil.NewFieldDataIdxComputer(chunk.GetFieldsData())
-			// ORDER BY keeps receiving Chunks for duplicate validation after the
-			// requested window is full, but must not append rows from those Chunks.
-			for row := 0; row < rowCount && (limit <= 0 || collected < limit); row++ {
-				previous := queryutil.GetRowCount(output)
-				for _, column := range output.GetComputedResults() {
-					queryutil.AppendComputedField(column, computedSources[1][column.GetFieldName()], int64(row), previous)
-				}
-				outputSize += computedSize.RowSize(int64(row))
-				fieldIndexes := indexComputer.Compute(int64(row))
-				outputSize += typeutil.AppendFieldData(output.FieldsData, chunk.GetFieldsData(), int64(row), fieldIndexes...)
-				if idCount > 0 {
-					typeutil.AppendPKs(output.Ids, typeutil.GetPK(chunk.GetIds(), int64(row)))
-				}
-				if chunk.GetElementLevel() {
-					indices := chunk.GetElementIndices()[row]
-					output.ElementIndices = append(output.ElementIndices, indices)
-					outputSize += int64(proto.Size(indices))
-					collected += int64(len(indices.GetIndices()))
-				} else {
-					collected++
-				}
-				if outputSize > maxOutputSize {
-					return nil, merr.WrapErrParameterInvalidMsg(
-						"query results exceed the maxOutputSize Limit %d", maxOutputSize)
-				}
-				if limit > 0 && collected >= limit {
-					break
-				}
-			}
-		}
-
-		if output.GetBase() == nil && chunk.GetBase() != nil {
-			output.Base = proto.Clone(chunk.GetBase()).(*commonpb.MsgBase)
-		}
-		if output.GetReqID() == 0 {
-			output.ReqID = chunk.GetReqID()
-		}
-		output.SealedSegmentIDsRetrieved = append(output.SealedSegmentIDsRetrieved, chunk.GetSealedSegmentIDsRetrieved()...)
-		output.ChannelIDsRetrieved = append(output.ChannelIDsRetrieved, chunk.GetChannelIDsRetrieved()...)
-		output.GlobalSealedSegmentIDs = append(output.GlobalSealedSegmentIDs, chunk.GetGlobalSealedSegmentIDs()...)
-		output.AllRetrieveCount += chunk.GetAllRetrieveCount()
-		output.HasMoreResult = output.GetHasMoreResult() || chunk.GetHasMoreResult()
-		output.ScannedRemoteBytes += chunk.GetScannedRemoteBytes()
-		output.ScannedTotalBytes += chunk.GetScannedTotalBytes()
-		output.FeatureBits |= chunk.GetFeatureBits()
-		output.MvccTimestamp = max(output.GetMvccTimestamp(), chunk.GetMvccTimestamp())
-		if cost := chunk.GetCostAggregation(); cost != nil {
-			totalRelatedDataSize := output.GetCostAggregation().GetTotalRelatedDataSize() + cost.GetTotalRelatedDataSize()
-			if output.GetCostAggregation() == nil || output.GetCostAggregation().GetResponseTime() < cost.GetResponseTime() {
-				output.CostAggregation = proto.Clone(cost).(*internalpb.CostAggregation)
-			}
-			output.CostAggregation.TotalRelatedDataSize = totalRelatedDataSize
-		}
-	}
-	return output, nil
 }
 
 // IsInternalTask identifies synthesized reads, including search-by-primary-key
@@ -1700,7 +1480,7 @@ func reduceRetrieveResults(ctx context.Context, retrieveResults []*internalpb.Re
 		if isElementLevel {
 			elemIndices := validRetrieveResults[sel].GetElementIndices()[cursors[sel]]
 			elemCount = len(elemIndices.GetIndices())
-			ret.ElementIndices = append(ret.ElementIndices, convertInternalElementIndicesToMilvus(elemIndices))
+			ret.ElementIndices = append(ret.ElementIndices, nodes.ConvertInternalElementIndicesToMilvus(elemIndices))
 		}
 
 		fieldIdxs := idxComputers[sel].Compute(cursors[sel])
@@ -1716,21 +1496,6 @@ func reduceRetrieveResults(ctx context.Context, retrieveResults []*internalpb.Re
 	}
 
 	return ret, nil
-}
-
-// convertInternalElementIndicesToMilvus converts internalpb.ElementIndices (int32) to milvuspb.ElementIndices (int64)
-func convertInternalElementIndicesToMilvus(src *internalpb.ElementIndices) *milvuspb.ElementIndices {
-	if src == nil {
-		return nil
-	}
-	indices := src.GetIndices()
-	data := make([]int64, len(indices))
-	for i, v := range indices {
-		data[i] = int64(v)
-	}
-	return &milvuspb.ElementIndices{
-		Indices: &schemapb.LongArray{Data: data},
-	}
 }
 
 func (t *QueryTask) TraceCtx() context.Context {

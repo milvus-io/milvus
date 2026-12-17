@@ -8,41 +8,30 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 const (
-	elementScopeKey        = "element_scope"
-	elementCollapseMax     = "max"
-	elementCollapseSum     = "sum"
-	elementCollapseAvg     = "avg"
-	elementCollapseTopKSum = "topk_sum"
-	elementCollapseTopKAvg = "topk_avg"
+	elementScopeKey              = frame.ElementScopeKey
+	elementCollapseMax           = frame.ElementCollapseMax
+	elementCollapseSum           = frame.ElementCollapseSum
+	elementCollapseAvg           = frame.ElementCollapseAvg
+	elementCollapseTopKSum       = frame.ElementCollapseTopKSum
+	elementCollapseTopKAvg       = frame.ElementCollapseTopKAvg
+	hybridSubSearchNormal        = frame.HybridSubSearchNormal
+	hybridSubSearchStructEmbList = frame.HybridSubSearchStructEmbList
+	hybridSubSearchStructElement = frame.HybridSubSearchStructElement
 )
 
-type elementCollapseConfig struct {
-	Strategy string
-	TopK     int
-}
-
-type hybridSubSearchKind int
-
-const (
-	hybridSubSearchNormal hybridSubSearchKind = iota
-	hybridSubSearchStructEmbList
-	hybridSubSearchStructElement
+type (
+	elementCollapseConfig = frame.ElementCollapseSpec
+	hybridSubSearchKind   = frame.HybridSubSearchKind
+	hybridSubSearchInfo   = frame.HybridSubSearchInfo
 )
-
-type hybridSubSearchInfo struct {
-	Kind                  hybridSubSearchKind
-	ParentStructFieldName string
-	ElementScopeProvided  bool
-	Collapse              elementCollapseConfig
-}
 
 func defaultElementCollapseConfig() elementCollapseConfig {
 	return elementCollapseConfig{Strategy: elementCollapseMax}
@@ -148,22 +137,6 @@ func isSupportedElementCollapseStrategy(strategy string) bool {
 	}
 }
 
-func isElementCollapseSumFamily(strategy string) bool {
-	return strategy == elementCollapseSum || strategy == elementCollapseTopKSum
-}
-
-func validateElementCollapseMetricType(config elementCollapseConfig, metricType string) error {
-	if config.Strategy == "" ||
-		!isElementCollapseSumFamily(config.Strategy) ||
-		strings.TrimSpace(metricType) == "" ||
-		metric.PositivelyRelated(metricType) {
-		return nil
-	}
-	return merr.WrapErrParameterInvalidMsg(
-		"%s.collapse.strategy %s is only supported for positively related metrics",
-		elementScopeKey, config.Strategy)
-}
-
 func resolveElementCollapseMetricType(requestMetricType string, field *schemapb.FieldSchema) string {
 	if strings.TrimSpace(requestMetricType) != "" || field == nil {
 		return requestMetricType
@@ -199,24 +172,4 @@ func classifyHybridSubSearch(schema *schemapb.CollectionSchema, fieldID int64, p
 		return hybridSubSearchInfo{Kind: hybridSubSearchStructEmbList, ParentStructFieldName: parent}
 	}
 	return hybridSubSearchInfo{Kind: hybridSubSearchStructElement, ParentStructFieldName: parent}
-}
-
-func inferElementLevelHybrid(infos []hybridSubSearchInfo) bool {
-	if len(infos) == 0 {
-		return false
-	}
-	parent := ""
-	for _, info := range infos {
-		if info.Kind != hybridSubSearchStructElement {
-			return false
-		}
-		if parent == "" {
-			parent = info.ParentStructFieldName
-			continue
-		}
-		if info.ParentStructFieldName != parent {
-			return false
-		}
-	}
-	return true
 }

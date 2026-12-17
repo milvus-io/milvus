@@ -23,7 +23,6 @@ import (
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
-	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -32,8 +31,10 @@ import (
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
+	"github.com/milvus-io/milvus/internal/views/queryclient/dag"
+	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
+	"github.com/milvus-io/milvus/internal/views/queryclient/nodes"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -104,10 +105,7 @@ func runGroupedSearchComparison(t *testing.T, request *internalpb.SearchRequest,
 		require.NoError(t, err)
 		streams = append(streams, stream)
 	}
-	batch, err := reduceResults(context.Background(), batchShards, request.GetNq(), request.GetTopk(), request.GetOffset(),
-		request.GetMetricType(), pkType, &planpb.QueryInfo{
-			GroupByFieldId: request.GetGroupByFieldId(), GroupByFieldIds: request.GetGroupByFieldIds(), GroupSize: request.GetGroupSize(),
-		}, false, false, 1, nil, false)
+	batch, err := nodes.ReduceSearchPath(t.Context(), batchShards, info.WithPkType(pkType).WithOffset(request.GetOffset()), false)
 	require.NoError(t, err)
 	stream, err := searchreducestream.NewReduceStream(request, streams, chunkBytes)
 	require.NoError(t, err)
@@ -115,7 +113,7 @@ func runGroupedSearchComparison(t *testing.T, request *internalpb.SearchRequest,
 	task := &SearchTask{SearchRequest: request}
 	streamed, _, err := task.consumeSearchResultStream(stream, request, newSearchScoreInfo(request.GetMetricType(), false), func(*internalpb.SearchResults) {})
 	require.NoError(t, err)
-	require.True(t, proto.Equal(batch.GetResults(), streamed.GetResults()), "batch=%s\nstream=%s", batch.GetResults(), streamed.GetResults())
+	require.True(t, proto.Equal(batch, streamed.GetResults()), "batch=%s\nstream=%s", batch, streamed.GetResults())
 	return streamed.GetResults()
 }
 
@@ -227,10 +225,31 @@ func TestSearchGroupByStreamingOrderByAppliesOffsetAfterSorting(t *testing.T) {
 	require.NoError(t, task.executeByQueryView(context.Background()))
 	require.True(t, proto.Equal(request, task.SearchRequest), "the original request must keep its offset")
 	require.Equal(t, []int64{6}, task.reducedResult.GetResults().GetTopks())
-	op := &orderByOperator{orderByFields: task.orderByFields, groupByFieldId: 101, groupSize: 2, offset: 1, limit: 2}
-	result, err := op.run(context.Background(), trace.SpanFromContext(context.Background()), task.reducedResult)
+	f, err := runSearchStage(t.Context(), testReducedFrame([]*milvuspb.SearchResults{task.reducedResult}, nil), func(input dag.Ref[*frame.SearchFrame]) dag.Node[*frame.SearchFrame] {
+		return nodes.SearchOrderByNode("order_by", input, frame.OrderBySpec{Fields: task.orderByFields, GroupByFieldID: 101, GroupSize: 2, Offset: 1, Limit: 2})
+	})
 	require.NoError(t, err)
-	data := result[0].(*milvuspb.SearchResults).GetResults()
+	data := f.Results[0]
 	require.Equal(t, []int64{20, 21, 30, 31}, data.GetIds().GetIntId().GetData())
 	require.Equal(t, []int64{20, 20, 30, 30}, data.GetGroupByFieldValues()[0].GetScalars().GetLongData().GetData())
+}
+
+func multiGroupByTestLongField(fieldID int64, values []int64) *schemapb.FieldData {
+	return &schemapb.FieldData{
+		FieldId: fieldID,
+		Type:    schemapb.DataType_Int64,
+		Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+			Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: values}},
+		}},
+	}
+}
+
+func multiGroupByTestStringField(fieldID int64, values []string) *schemapb.FieldData {
+	return &schemapb.FieldData{
+		FieldId: fieldID,
+		Type:    schemapb.DataType_VarChar,
+		Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+			Data: &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{Data: values}},
+		}},
+	}
 }

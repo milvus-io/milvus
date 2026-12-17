@@ -21,14 +21,13 @@ import (
 	"math"
 	"strconv"
 
-	"go.opentelemetry.io/otel/trace"
-
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/function/chain"
 	"github.com/milvus-io/milvus/internal/util/function/chain/types"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
@@ -79,7 +78,7 @@ func (s *SearchPipelineSuite) TestHybridSearchPipeFunctionChainOwnsFinalCount() 
 
 			pipeline, err := newPipeline(hybridSearchPipe, task)
 			s.Require().NoError(err)
-			s.Require().NoError(pipeline.AddNodes(task, endNode))
+			pipeline.project = true
 
 			f1 := genTestSearchResultData(1, 3, schemapb.DataType_Int64, "intField", 101, true)
 			f2 := genTestSearchResultData(1, 3, schemapb.DataType_Int64, "intField", 101, true)
@@ -90,11 +89,9 @@ func (s *SearchPipelineSuite) TestHybridSearchPipeFunctionChainOwnsFinalCount() 
 				segcore.StorageCost{},
 			)
 			s.Require().NoError(err)
-			op, err := newHybridSearchReduceOperator(task, nil)
+			reduced, err := testReduce(context.Background(), task, []*internalpb.SearchResults{f1, f2})
 			s.Require().NoError(err)
-			reduced, err := op.run(context.Background(), s.span, []*internalpb.SearchResults{f1, f2})
-			s.Require().NoError(err)
-			streamed, _, err := pipeline.RunFromReduced(context.Background(), s.span, reduced[0].([]*milvuspb.SearchResults), reduced[1].([]searchScoreInfo), segcore.StorageCost{})
+			streamed, _, err := pipeline.RunFromReduced(context.Background(), s.span, testSearchResults(reduced), reduced.Scores, segcore.StorageCost{})
 			s.Require().NoError(err)
 			s.Equal(results.GetResults(), streamed.GetResults())
 
@@ -107,9 +104,6 @@ func (s *SearchPipelineSuite) TestHybridSearchPipeFunctionChainOwnsFinalCount() 
 }
 
 func (s *SearchPipelineSuite) TestHybridFunctionChainRequestLimitFallback() {
-	originalReduceFactory := opFactory[hybridSearchReduceOp]
-	defer func() { opFactory[hybridSearchReduceOp] = originalReduceFactory }()
-
 	makeResult := func(ids []int64, scores []float32, topks []int64) *milvuspb.SearchResults {
 		return &milvuspb.SearchResults{
 			Status: merr.Success(),
@@ -193,11 +187,6 @@ func (s *SearchPipelineSuite) TestHybridFunctionChainRequestLimitFallback() {
 					makeResult(nil, nil, []int64{0, 0}),
 				}
 			}
-			opFactory[hybridSearchReduceOp] = func(_ *SearchTask, _ map[string]any) (operator, error) {
-				return searchPipelineTestOperator(func(context.Context, trace.Span, ...any) ([]any, error) {
-					return []any{queryResults, testSearchScoreInfos(metric.IP, metric.IP)}, nil
-				}), nil
-			}
 			ops := append([]*schemapb.FunctionChainOp{{
 				Op: types.OpTypeMerge,
 				Params: map[string]*schemapb.FunctionParamValue{
@@ -232,8 +221,8 @@ func (s *SearchPipelineSuite) TestHybridFunctionChainRequestLimitFallback() {
 
 			pipeline, err := newPipeline(hybridSearchPipe, task)
 			s.Require().NoError(err)
-			s.Require().NoError(pipeline.AddNodes(task, endNode))
-			results, _, err := pipeline.Run(context.Background(), s.span, nil, segcore.StorageCost{})
+			pipeline.project = true
+			results, _, err := pipeline.RunFromReduced(context.Background(), s.span, queryResults, testSearchScoreInfos(metric.IP, metric.IP), segcore.StorageCost{})
 			s.Require().NoError(err)
 
 			result := results.GetResults()
@@ -289,7 +278,7 @@ func (s *SearchPipelineSuite) TestHybridFunctionChainRequeryInputDoesNotLeak() {
 
 	pipeline, err := newSearchPipeline(task)
 	s.Require().NoError(err)
-	s.Equal(hybridSearchWithRequeryAndRerankByFieldDataPipe.name, pipeline.name)
+	s.Equal(hybridSearchWithRequeryAndRerankByFieldDataPipe, pipeline.name)
 
 	f1 := genTestSearchResultData(2, 10, schemapb.DataType_Int64, "intField", 101, true)
 	f2 := genTestSearchResultData(2, 10, schemapb.DataType_Int64, "intField", 101, true)
@@ -323,9 +312,6 @@ func (s *SearchPipelineSuite) TestHybridFunctionChainElementLevelPreservesNative
 	)
 	repr, err := chain.ProtoChainToRepr(chainPB)
 	s.Require().NoError(err)
-
-	originalReduceFactory := opFactory[hybridSearchReduceOp]
-	defer func() { opFactory[hybridSearchReduceOp] = originalReduceFactory }()
 
 	tests := []struct {
 		name   string
@@ -370,14 +356,9 @@ func (s *SearchPipelineSuite) TestHybridFunctionChainElementLevelPreservesNative
 				makeResult(test.ids2, []int64{1, 0, 2}, []float32{0.95, 0.75, 0.60}, []int64{110, 200, 220}),
 			}
 
-			opFactory[hybridSearchReduceOp] = func(_ *SearchTask, _ map[string]any) (operator, error) {
-				return searchPipelineTestOperator(func(context.Context, trace.Span, ...any) ([]any, error) {
-					return []any{reduced, testSearchScoreInfos("IP", "IP")}, nil
-				}), nil
-			}
-
 			task := getHybridSearchTask("test_collection", [][]string{{"1"}, {"2"}}, []string{"intField"})
 			task.hybridElementLevel = true
+			task.hybridSubSearchInfos = []hybridSubSearchInfo{{Kind: hybridSubSearchStructElement, ParentStructFieldName: "items"}, {Kind: hybridSubSearchStructElement, ParentStructFieldName: "items"}}
 			task.Nq = 1
 			task.rerankMeta = &functionChainRerankMeta{chainPB: chainPB, repr: repr}
 			task.schema.CollectionSchema.Fields[0].DataType = test.pkType
@@ -389,8 +370,8 @@ func (s *SearchPipelineSuite) TestHybridFunctionChainElementLevelPreservesNative
 
 			pipeline, err := newPipeline(hybridSearchPipe, task)
 			s.Require().NoError(err)
-			s.Require().NoError(pipeline.AddNodes(task, endNode))
-			results, _, err := pipeline.Run(context.Background(), s.span, nil, segcore.StorageCost{})
+			pipeline.project = true
+			results, _, err := pipeline.RunFromReduced(context.Background(), s.span, reduced, testSearchScoreInfos("IP", "IP"), segcore.StorageCost{})
 			s.Require().NoError(err)
 
 			result := results.GetResults()
@@ -409,9 +390,6 @@ func (s *SearchPipelineSuite) TestHybridFunctionChainElementLevelPreservesNative
 }
 
 func (s *SearchPipelineSuite) TestHybridFunctionChainUsesRuntimeMetricsInSubRequestOrder() {
-	originalReduceFactory := opFactory[hybridSearchReduceOp]
-	defer func() { opFactory[hybridSearchReduceOp] = originalReduceFactory }()
-
 	makeResult := func(ids []int64, scores []float32) *milvuspb.SearchResults {
 		return &milvuspb.SearchResults{
 			Status: merr.Success(),
@@ -427,11 +405,6 @@ func (s *SearchPipelineSuite) TestHybridFunctionChainUsesRuntimeMetricsInSubRequ
 	reduced := []*milvuspb.SearchResults{
 		makeResult([]int64{1, 2}, []float32{10, 0}),
 		makeResult([]int64{3, 4}, []float32{0, 10}),
-	}
-	opFactory[hybridSearchReduceOp] = func(_ *SearchTask, _ map[string]any) (operator, error) {
-		return searchPipelineTestOperator(func(context.Context, trace.Span, ...any) ([]any, error) {
-			return []any{reduced, testSearchScoreInfos(metric.IP, metric.L2)}, nil
-		}), nil
 	}
 
 	tests := []struct {
@@ -473,8 +446,8 @@ func (s *SearchPipelineSuite) TestHybridFunctionChainUsesRuntimeMetricsInSubRequ
 
 			pipeline, err := newPipeline(hybridSearchPipe, task)
 			s.Require().NoError(err)
-			s.Require().NoError(pipeline.AddNodes(task, endNode))
-			results, _, err := pipeline.Run(context.Background(), s.span, nil, segcore.StorageCost{})
+			pipeline.project = true
+			results, _, err := pipeline.RunFromReduced(context.Background(), s.span, reduced, testSearchScoreInfos(metric.IP, metric.L2), segcore.StorageCost{})
 			s.Require().NoError(err)
 
 			result := results.GetResults()
@@ -485,9 +458,6 @@ func (s *SearchPipelineSuite) TestHybridFunctionChainUsesRuntimeMetricsInSubRequ
 }
 
 func (s *SearchPipelineSuite) TestHybridFunctionChainOwnsSortOffsetAndRounding() {
-	originalReduceFactory := opFactory[hybridSearchReduceOp]
-	defer func() { opFactory[hybridSearchReduceOp] = originalReduceFactory }()
-
 	reduced := []*milvuspb.SearchResults{
 		{
 			Status: merr.Success(),
@@ -509,11 +479,6 @@ func (s *SearchPipelineSuite) TestHybridFunctionChainOwnsSortOffsetAndRounding()
 				Scores:     []float32{0.734, 0.626},
 			},
 		},
-	}
-	opFactory[hybridSearchReduceOp] = func(_ *SearchTask, _ map[string]any) (operator, error) {
-		return searchPipelineTestOperator(func(context.Context, trace.Span, ...any) ([]any, error) {
-			return []any{reduced, testSearchScoreInfos(metric.IP, metric.IP)}, nil
-		}), nil
 	}
 
 	chainPB := l2FunctionChain(
@@ -564,8 +529,8 @@ func (s *SearchPipelineSuite) TestHybridFunctionChainOwnsSortOffsetAndRounding()
 
 	pipeline, err := newPipeline(hybridSearchPipe, task)
 	s.Require().NoError(err)
-	s.Require().NoError(pipeline.AddNodes(task, endNode))
-	results, _, err := pipeline.Run(context.Background(), s.span, nil, segcore.StorageCost{})
+	pipeline.project = true
+	results, _, err := pipeline.RunFromReduced(context.Background(), s.span, reduced, testSearchScoreInfos(metric.IP, metric.IP), segcore.StorageCost{})
 	s.Require().NoError(err)
 
 	result := results.GetResults()
@@ -575,9 +540,6 @@ func (s *SearchPipelineSuite) TestHybridFunctionChainOwnsSortOffsetAndRounding()
 }
 
 func (s *SearchPipelineSuite) TestHybridFunctionChainGroupByDoesNotOverrideFinalOrder() {
-	originalReduceFactory := opFactory[hybridSearchReduceOp]
-	defer func() { opFactory[hybridSearchReduceOp] = originalReduceFactory }()
-
 	makeResult := func(ids []int64, scores []float32, values []int64) *milvuspb.SearchResults {
 		return &milvuspb.SearchResults{
 			Status: merr.Success(),
@@ -599,11 +561,6 @@ func (s *SearchPipelineSuite) TestHybridFunctionChainGroupByDoesNotOverrideFinal
 	reduced := []*milvuspb.SearchResults{
 		makeResult([]int64{1, 2}, []float32{0.9, 0.7}, []int64{100, 200}),
 		makeResult([]int64{3, 4}, []float32{0.8, 0.6}, []int64{300, 400}),
-	}
-	opFactory[hybridSearchReduceOp] = func(_ *SearchTask, _ map[string]any) (operator, error) {
-		return searchPipelineTestOperator(func(context.Context, trace.Span, ...any) ([]any, error) {
-			return []any{reduced, testSearchScoreInfos(metric.IP, metric.IP)}, nil
-		}), nil
 	}
 
 	chainPB := l2FunctionChain(
@@ -645,8 +602,8 @@ func (s *SearchPipelineSuite) TestHybridFunctionChainGroupByDoesNotOverrideFinal
 
 	pipeline, err := newPipeline(hybridSearchPipe, task)
 	s.Require().NoError(err)
-	s.Require().NoError(pipeline.AddNodes(task, endNode))
-	results, _, err := pipeline.Run(context.Background(), s.span, nil, segcore.StorageCost{})
+	pipeline.project = true
+	results, _, err := pipeline.RunFromReduced(context.Background(), s.span, reduced, testSearchScoreInfos(metric.IP, metric.IP), segcore.StorageCost{})
 	s.Require().NoError(err)
 
 	result := results.GetResults()
@@ -669,12 +626,11 @@ func (s *SearchPipelineSuite) TestHybridFunctionChainRuntimeInvariantErrors() {
 	})
 	repr, err := chain.ProtoChainToRepr(chainPB)
 	s.Require().NoError(err)
-	op := &rerankOperator{
-		nq:           1,
-		topK:         2,
-		roundDecimal: -1,
-		rerankMeta:   &functionChainRerankMeta{chainPB: chainPB, repr: repr},
-	}
+	op := testRankSpec(s.T(), frame.RerankSpec{
+		NQ:           1,
+		Limit:        2,
+		RoundDecimal: -1,
+	}, &functionChainRerankMeta{chainPB: chainPB, repr: repr})
 
 	makeResult := func(ids *schemapb.IDs, scores []float32, elementIndices *schemapb.LongArray) *milvuspb.SearchResults {
 		return &milvuspb.SearchResults{
@@ -693,8 +649,7 @@ func (s *SearchPipelineSuite) TestHybridFunctionChainRuntimeInvariantErrors() {
 	valid2 := makeResult(testSearchResultIDs(2), []float32{0.8}, nil)
 
 	s.Run("runtime metric count mismatch is system error", func() {
-		_, err := op.run(context.Background(), s.span,
-			[]*milvuspb.SearchResults{valid1, valid2}, testSearchScoreInfos(metric.IP))
+		_, err := testRank(context.Background(), op, []*milvuspb.SearchResults{valid1, valid2}, testSearchScoreInfos(metric.IP))
 		s.ErrorIs(err, merr.ErrServiceInternal)
 		s.ErrorContains(err, "score info length (1) does not match results length (2)")
 	})
@@ -705,24 +660,21 @@ func (s *SearchPipelineSuite) TestHybridFunctionChainRuntimeInvariantErrors() {
 			[]float32{0.9},
 			&schemapb.LongArray{Data: []int64{int64(math.MaxInt32) + 1}},
 		)
-		_, err := op.run(context.Background(), s.span,
-			[]*milvuspb.SearchResults{outOfRange, valid2}, testSearchScoreInfos(metric.IP, metric.IP))
+		_, err := testRank(context.Background(), op, []*milvuspb.SearchResults{outOfRange, valid2}, testSearchScoreInfos(metric.IP, metric.IP))
 		s.ErrorIs(err, merr.ErrServiceInternal)
 		s.ErrorContains(err, "out of Int32 range")
 	})
 
 	s.Run("missing id inside chain input is function failure", func() {
 		missingID := makeResult(nil, []float32{0.9}, nil)
-		_, err := op.run(context.Background(), s.span,
-			[]*milvuspb.SearchResults{missingID, valid2}, testSearchScoreInfos(metric.IP, metric.IP))
+		_, err := testRank(context.Background(), op, []*milvuspb.SearchResults{missingID, valid2}, testSearchScoreInfos(metric.IP, metric.IP))
 		s.ErrorIs(err, merr.ErrFunctionFailed)
 		s.ErrorContains(err, "missing $id column")
 	})
 
 	s.Run("missing score inside chain input is function failure", func() {
 		missingScore := makeResult(testSearchResultIDs(1), nil, nil)
-		_, err := op.run(context.Background(), s.span,
-			[]*milvuspb.SearchResults{missingScore, valid2}, testSearchScoreInfos(metric.IP, metric.IP))
+		_, err := testRank(context.Background(), op, []*milvuspb.SearchResults{missingScore, valid2}, testSearchScoreInfos(metric.IP, metric.IP))
 		s.ErrorIs(err, merr.ErrFunctionFailed)
 		s.ErrorContains(err, "missing $score column")
 	})
@@ -751,16 +703,12 @@ func (s *SearchPipelineSuite) TestHybridAssembleMissingCandidatePreservesInconsi
 		},
 	}
 
-	op := &hybridAssembleOperator{collectionID: 12345}
-	_, err := op.run(context.Background(), s.span, []*milvuspb.SearchResults{reduced}, ranked)
+	_, err := testAssemble(s.T().Context(), 12345, false, []*milvuspb.SearchResults{reduced}, ranked)
 	s.ErrorIs(err, merr.ErrInconsistentRequery)
 	s.ErrorContains(err, "hybrid assemble: missing id 2")
 }
 
 func (s *SearchPipelineSuite) TestHybridFunctionChainEmptyResultValidatesDownstreamBuild() {
-	originalReduceFactory := opFactory[hybridSearchReduceOp]
-	defer func() { opFactory[hybridSearchReduceOp] = originalReduceFactory }()
-
 	emptyResult := func() *milvuspb.SearchResults {
 		return &milvuspb.SearchResults{
 			Status: merr.Success(),
@@ -772,11 +720,6 @@ func (s *SearchPipelineSuite) TestHybridFunctionChainEmptyResultValidatesDownstr
 				Scores:     []float32{},
 			},
 		}
-	}
-	opFactory[hybridSearchReduceOp] = func(_ *SearchTask, _ map[string]any) (operator, error) {
-		return searchPipelineTestOperator(func(context.Context, trace.Span, ...any) ([]any, error) {
-			return []any{[]*milvuspb.SearchResults{emptyResult(), emptyResult()}, testSearchScoreInfos(metric.IP, metric.IP)}, nil
-		}), nil
 	}
 
 	chainPB := l2FunctionChain(
@@ -808,8 +751,8 @@ func (s *SearchPipelineSuite) TestHybridFunctionChainEmptyResultValidatesDownstr
 
 	pipeline, err := newPipeline(hybridSearchPipe, task)
 	s.Require().NoError(err)
-	s.Require().NoError(pipeline.AddNodes(task, endNode))
-	results, _, err := pipeline.Run(context.Background(), s.span, nil, segcore.StorageCost{})
+	pipeline.project = true
+	results, _, err := pipeline.RunFromReduced(context.Background(), s.span, []*milvuspb.SearchResults{emptyResult(), emptyResult()}, testSearchScoreInfos(metric.IP, metric.IP), segcore.StorageCost{})
 	s.Require().Error(err)
 	s.Nil(results)
 	s.ErrorIs(err, merr.ErrParameterInvalid)
