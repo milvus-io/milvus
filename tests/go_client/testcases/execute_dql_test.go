@@ -13,10 +13,14 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/client/v3/column"
 	"github.com/milvus-io/milvus/client/v3/entity"
 	"github.com/milvus-io/milvus/client/v3/index"
@@ -376,6 +380,134 @@ func TestExecuteDQLOrderedResults(t *testing.T) {
 			require.NotNil(t, item)
 			require.Equal(t, merr.TimeoutCode, item.GetStatus().GetCode())
 			require.Nil(t, item.GetResult())
+		}
+	})
+}
+
+// Exercise inputs that the public SDK normalizes or rejects before dispatch.
+func TestExecuteDQLSearchInputIsolation(t *testing.T) {
+	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout)
+	mc := hp.CreateDefaultMilvusClient(ctx, t)
+	name := common.GenRandomString("execute_dql_inputs", 6)
+	createExecuteDQLCollection(ctx, t, mc, name, 10)
+	service := mc.GetService()
+	valid, err := client.NewSearchOption(name, 1, []entity.Vector{entity.FloatVector{1, 0}}).
+		WithANNSField("vector").WithConsistencyLevel(entity.ClStrong).Request()
+	require.NoError(t, err)
+	valid.Nq = 0 // infer one vector
+	pk := func(ids ...int64) *milvuspb.SearchRequest {
+		req := proto.CloneOf(valid)
+		req.Nq = 9 // overridden by the number of IDs
+		req.SearchInput = &milvuspb.SearchRequest_Ids{Ids: &schemapb.IDs{
+			IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: ids}},
+		}}
+		return req
+	}
+	reverse := pk(11, 10)
+	empty := proto.CloneOf(valid)
+	empty.SearchInput = &milvuspb.SearchRequest_PlaceholderGroup{}
+	vectors := make([]entity.Vector, 16385) // One above the default single-search NQ limit.
+	for i := range vectors {
+		vectors[i] = entity.FloatVector{1, 0}
+	}
+	oversized, err := client.NewSearchOption(name, 1, vectors).WithANNSField("vector").Request()
+	require.NoError(t, err)
+	t.Run("search is the only supported operation", func(t *testing.T) {
+		ops := (&milvuspb.DQLRequest{}).ProtoReflect().Descriptor().Oneofs()
+		require.Equal(t, 1, ops.Len())
+		require.Equal(t, 1, ops.Get(0).Fields().Len())
+		require.Equal(t, "search", string(ops.Get(0).Fields().Get(0).Name()))
+		future := &milvuspb.DQLRequest{}
+		require.NoError(t, proto.Unmarshal([]byte{0x12, 0}, future))
+		for _, item := range []*milvuspb.DQLRequest{{}, future} {
+			batch := executeDQLSearchRequests(valid, nil, reverse)
+			batch[1] = item
+			resp, err := service.ExecuteDQL(ctx, &milvuspb.ExecuteDQLRequest{Requests: batch})
+			require.NoError(t, err)
+			require.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrParameterInvalid)
+			require.Contains(t, resp.GetStatus().GetReason(), "requests[1]")
+			require.Empty(t, resp.GetResults())
+		}
+	})
+	badNQ := proto.CloneOf(valid)
+	badNQ.Nq = 2
+	negative := proto.CloneOf(valid)
+	negative.Nq = -1
+	nested := proto.CloneOf(valid)
+	nested.SubReqs = []*milvuspb.SubSearchRequest{{Nq: 1}}
+	malformed := proto.CloneOf(valid)
+	malformed.SearchInput = &milvuspb.SearchRequest_PlaceholderGroup{PlaceholderGroup: []byte{0xff}}
+	for _, tc := range []struct {
+		name     string
+		search   *milvuspb.SearchRequest
+		keywords []string
+	}{
+		{"empty IDs", pk(), []string{"at least one", "id"}},
+		{"duplicate IDs", pk(10, 10), []string{"duplicate", "id"}},
+		{"missing ID", pk(10, 99), []string{"missing", "99"}},
+		{"NQ mismatch", badNQ, []string{"nq", "2", "1"}},
+		{"negative NQ", negative, []string{"nq", "-1"}},
+		{"malformed placeholder", malformed, []string{"placeholder"}},
+		{"empty placeholder", empty, []string{"nq", "0"}},
+		{"NQ above limit", oversized, []string{"nq", "16385"}},
+		{"nested hybrid search", nested, []string{"ordinary search"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, err := service.ExecuteDQL(ctx, &milvuspb.ExecuteDQLRequest{
+				Requests: executeDQLSearchRequests(valid, tc.search, reverse),
+			})
+			require.NoError(t, merr.CheckRPCCall(resp, err))
+			require.Len(t, resp.Results, 3)
+			for i, want := range map[int][]int64{0: {10}, 2: {11, 10}} {
+				item := resp.Results[i]
+				require.NoError(t, merr.Error(item.GetStatus()))
+				data := item.GetSearch().GetResults()
+				require.EqualValues(t, len(want), data.GetNumQueries())
+				require.Equal(t, want, data.GetIds().GetIntId().GetData())
+			}
+			failed := resp.Results[1]
+			require.ErrorIs(t, merr.Error(failed.GetStatus()), merr.ErrParameterInvalid)
+			reason := strings.ToLower(failed.GetStatus().GetReason())
+			for _, keyword := range tc.keywords {
+				require.Contains(t, reason, keyword)
+			}
+			require.Nil(t, failed.GetResult())
+		})
+	}
+	t.Run("unsupported namespace", func(t *testing.T) {
+		for _, search := range []*milvuspb.SearchRequest{proto.CloneOf(valid), pk(10)} {
+			search.Namespace = proto.String("unsupported")
+			native, err := service.Search(ctx, search)
+			require.NoError(t, err)
+			require.ErrorContains(t, merr.Error(native.GetStatus()), "namespace is not supported")
+			resp, err := service.ExecuteDQL(ctx, &milvuspb.ExecuteDQLRequest{
+				Requests: executeDQLSearchRequests(valid, search, valid),
+			})
+			require.NoError(t, merr.CheckRPCCall(resp, err))
+			require.Len(t, resp.Results, 3)
+			require.NoError(t, merr.Error(resp.Results[0].GetStatus()))
+			require.NoError(t, merr.Error(resp.Results[2].GetStatus()))
+			require.ErrorContains(t, merr.Error(resp.Results[1].GetStatus()), "namespace is not supported")
+			require.Nil(t, resp.Results[1].GetResult())
+		}
+	})
+	t.Run("client receive limit is a transport error", func(t *testing.T) {
+		req := &milvuspb.ExecuteDQLRequest{Requests: executeDQLSearchRequests(valid, reverse)}
+		full, err := service.ExecuteDQL(ctx, req)
+		require.NoError(t, merr.CheckRPCCall(full, err))
+		require.Len(t, full.Results, 2)
+		for _, item := range full.Results {
+			require.NoError(t, merr.Error(item.GetStatus()))
+		}
+		require.Greater(t, proto.Size(full), 64)
+		short, err := service.ExecuteDQL(ctx, req, grpc.MaxCallRecvMsgSize(64))
+		require.Equal(t, codes.ResourceExhausted, status.Code(err))
+		require.Nil(t, short)
+		again, err := service.ExecuteDQL(ctx, req)
+		require.NoError(t, merr.CheckRPCCall(again, err))
+		require.Len(t, again.Results, 2)
+		for _, item := range again.Results {
+			require.NoError(t, merr.Error(item.GetStatus()))
 		}
 	})
 }

@@ -261,18 +261,21 @@ func TestExecuteDQLResultByteLimit(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		results    []*milvuspb.DQLResult
-		under      int
+		limitDelta int
 		singleItem bool
 	}{
+		{name: "one byte spare", results: []*milvuspb.DQLResult{ready, failed}, limitDelta: 1},
+		{name: "single exact", results: []*milvuspb.DQLResult{ready}},
+		{name: "single with one byte spare", results: []*milvuspb.DQLResult{ready}, limitDelta: 1},
 		{name: "exact", results: []*milvuspb.DQLResult{ready, failed}},
-		{name: "one byte over", results: []*milvuspb.DQLResult{ready, failed}, under: 1},
-		{name: "one oversized item", results: []*milvuspb.DQLResult{ready}, under: 1, singleItem: true},
+		{name: "one byte over", results: []*milvuspb.DQLResult{ready, failed}, limitDelta: -1},
+		{name: "one oversized item", results: []*milvuspb.DQLResult{ready}, limitDelta: -1, singleItem: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			expected := &milvuspb.ExecuteDQLResponse{Status: merr.Success(), Results: tc.results}
 			encoded, err := proto.Marshal(expected)
 			require.NoError(t, err)
-			limit := len(encoded) - tc.under
+			limit := len(encoded) + tc.limitDelta
 			setExecuteDQLResultLimit(t, limit)
 			p := NewExecuteDQLTestProxy(t, 1, 1)
 			items := make([]ExecuteDQLPrepare, len(tc.results))
@@ -287,7 +290,7 @@ func TestExecuteDQLResultByteLimit(t *testing.T) {
 					}
 					return &milvuspb.SearchResults{Status: tc.results[i].GetStatus(), Results: &schemapb.SearchResultData{TopK: 1}}, nil
 				})
-			if tc.under == 0 {
+			if tc.limitDelta >= 0 {
 				require.NoError(t, err)
 				require.True(t, proto.Equal(expected, &milvuspb.ExecuteDQLResponse{Status: merr.Success(), Results: results}))
 				return
