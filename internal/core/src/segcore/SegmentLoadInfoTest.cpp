@@ -4032,8 +4032,8 @@ TEST_F(SegmentLoadInfoTest, MilvusTableMissingStructColumnsDoNotFillDefaults) {
         auto schema_copy = std::make_shared<Schema>(*schema);
         Schema assigned;
         assigned = *schema;
-        EXPECT_EQ(schema_copy->GetStructFieldId("clips"), FieldId(101));
-        EXPECT_EQ(assigned.GetStructFieldId("clips"), FieldId(101));
+        EXPECT_EQ(*schema_copy->GetStructFieldId("clips"), FieldId(101));
+        EXPECT_EQ(*assigned.GetStructFieldId("clips"), FieldId(101));
         // A later physical column does not change the strict external policy.
         auto newer =
             MakeExternalColumnGroups({{{"104"}, {"/external/newer.parquet"}}});
