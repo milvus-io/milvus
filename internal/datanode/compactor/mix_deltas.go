@@ -91,14 +91,14 @@ func loadMixDeltas(ctx context.Context, plan *datapb.CompactionPlan, seg *datapb
 			return nil, err
 		}
 	} else {
-		var paths []string
+		var updateFiles []*datapb.Binlog
 		var deleteLogs []*datapb.FieldBinlog
 		var err error
 		for _, group := range seg.GetDeltalogs() {
 			del := &datapb.FieldBinlog{FieldID: group.GetFieldID()}
 			for _, file := range group.GetBinlogs() {
 				if file.GetUpdateKeys() > 0 {
-					paths = append(paths, file.GetLogPath())
+					updateFiles = append(updateFiles, file)
 				} else {
 					del.Binlogs = append(del.Binlogs, file)
 				}
@@ -111,15 +111,15 @@ func loadMixDeltas(ctx context.Context, plan *datapb.CompactionPlan, seg *datapb
 		if err != nil {
 			return nil, err
 		}
-		if len(paths) > 0 {
+		if len(updateFiles) > 0 {
 			cfg := storage.GetStorageConfig(opts...)
 			plugin, err := hookutil.GetCPluginContext(plan.GetPluginContext(), seg.GetCollectionID())
 			if err != nil {
 				return nil, err
 			}
-			for _, path := range paths {
-				if err := storage.ReadMutationDelta(ctx, path, scope, d.schema, cfg, plugin, d.addUpdates); err != nil {
-					return nil, merr.Wrapf(err, "reading segment %d delta %s", seg.GetSegmentID(), path)
+			for _, file := range updateFiles {
+				if err := storage.ReadMutationDelta(ctx, file, scope, d.schema, cfg, plugin, d.addUpdates); err != nil {
+					return nil, merr.Wrapf(err, "reading segment %d delta %s", seg.GetSegmentID(), file.GetLogPath())
 				}
 			}
 		}
