@@ -116,7 +116,7 @@ func TestMutationsRepackAfterSourceFence(t *testing.T) {
 	previous := mq.SwapTempValue("pulsar")
 	t.Cleanup(func() { mq.SwapTempValue(previous) })
 	names := []string{"s", "u", "a", "b"}
-	info := []*etcdpb.CollectionShardInfo{{State: etcdpb.ShardState_ShardPreparingSplit}, {Residues: []uint32{1, 3}}, {State: etcdpb.ShardState_ShardPreparingTarget, PhysicalWriteVchannel: "s", Residues: []uint32{0}}, {State: etcdpb.ShardState_ShardPreparingTarget, PhysicalWriteVchannel: "s", Residues: []uint32{2}}}
+	info := []*etcdpb.CollectionShardInfo{{State: etcdpb.ShardState_ShardSplitSourcePreparing}, {Residues: []uint32{1, 3}}, {State: etcdpb.ShardState_ShardSplitTargetPreparing, PhysicalWriteVchannel: "s", Residues: []uint32{0}}, {State: etcdpb.ShardState_ShardSplitTargetPreparing, PhysicalWriteVchannel: "s", Residues: []uint32{2}}}
 	table, err := routing.Compile(names, info, 4)
 	require.NoError(t, err)
 	preparing := routing.NewWriteRoute(table)
@@ -232,10 +232,10 @@ func TestMutationsRepackAfterSourceFence(t *testing.T) {
 func TestSplitRelativeUpdateHonorsCommitOutcome(t *testing.T) {
 	names := []string{"s", "u", "a", "b"}
 	preparing, err := routing.Compile(names, []*etcdpb.CollectionShardInfo{
-		{State: etcdpb.ShardState_ShardPreparingSplit},
+		{State: etcdpb.ShardState_ShardSplitSourcePreparing},
 		{Residues: []uint32{1, 3}},
-		{State: etcdpb.ShardState_ShardPreparingTarget, PhysicalWriteVchannel: "s", Residues: []uint32{0}},
-		{State: etcdpb.ShardState_ShardPreparingTarget, PhysicalWriteVchannel: "s", Residues: []uint32{2}},
+		{State: etcdpb.ShardState_ShardSplitTargetPreparing, PhysicalWriteVchannel: "s", Residues: []uint32{0}},
+		{State: etcdpb.ShardState_ShardSplitTargetPreparing, PhysicalWriteVchannel: "s", Residues: []uint32{2}},
 	}, 4)
 	require.NoError(t, err)
 	active, err := routing.Compile([]string{"u", "a", "b"}, []*etcdpb.CollectionShardInfo{
@@ -447,10 +447,10 @@ func TestSplitRouteRetryBoundsStalledAndTotalAttempts(t *testing.T) {
 	t.Run("insert delete and upsert fail fast when routing stalls", func(t *testing.T) {
 		names := []string{"s", "u", "a", "b"}
 		table, err := routing.Compile(names, []*etcdpb.CollectionShardInfo{
-			{State: etcdpb.ShardState_ShardPreparingSplit},
+			{State: etcdpb.ShardState_ShardSplitSourcePreparing},
 			{Residues: []uint32{1, 3}},
-			{State: etcdpb.ShardState_ShardPreparingTarget, PhysicalWriteVchannel: "s", Residues: []uint32{0}},
-			{State: etcdpb.ShardState_ShardPreparingTarget, PhysicalWriteVchannel: "s", Residues: []uint32{2}},
+			{State: etcdpb.ShardState_ShardSplitTargetPreparing, PhysicalWriteVchannel: "s", Residues: []uint32{0}},
+			{State: etcdpb.ShardState_ShardSplitTargetPreparing, PhysicalWriteVchannel: "s", Residues: []uint32{2}},
 		}, 4)
 		require.NoError(t, err)
 		preparing := routing.NewWriteRoute(table)

@@ -64,10 +64,10 @@ func publicSplitPlacement(coll *model.Collection, resp *milvuspb.DescribeCollect
 	}
 }
 
-func splitImage(coll *model.Collection) *etcdpb.SplitRoutingImage {
+func splitImage(coll *model.Collection) *etcdpb.ShardRoutingImage {
 	if coll.ShardModulus == 0 {
 		return nil
 	}
 	wire := model.MarshalCollectionModel(coll)
-	return &etcdpb.SplitRoutingImage{ShardModulus: wire.GetShardModulus(), NextVchannelIndex: wire.GetNextVchannelIndex(), VirtualChannelNames: wire.GetVirtualChannelNames(), PhysicalChannelNames: wire.GetPhysicalChannelNames(), ShardInfos: wire.GetShardInfos(), PublishedShardTopology: wire.GetPublishedShardTopology()}
+	return &etcdpb.ShardRoutingImage{ShardModulus: wire.GetShardModulus(), NextVchannelIndex: wire.GetNextVchannelIndex(), VirtualChannelNames: wire.GetVirtualChannelNames(), PhysicalChannelNames: wire.GetPhysicalChannelNames(), ShardInfos: wire.GetShardInfos(), PublishedShardTopology: wire.GetPublishedShardTopology()}
 }

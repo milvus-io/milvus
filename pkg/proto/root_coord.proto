@@ -13,7 +13,7 @@ import "etcd_meta.proto";
 // from a single catalog snapshot.
 message DescribeCollectionForRoutingResponse {
     milvus.DescribeCollectionResponse collection = 1;
-    etcd.SplitRoutingImage routing = 2;
+    etcd.ShardRoutingImage routing = 2;
 }
 
 service RootCoord {

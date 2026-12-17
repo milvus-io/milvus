@@ -29,7 +29,7 @@ import (
 
 func TestDescribePreparingSplitPhysicalAndLogicalOwners(t *testing.T) {
 	c := &model.Collection{VirtualChannelNames: []string{"s", "u", "a", "b"}, PhysicalChannelNames: []string{"ps", "pu", "pa", "pb"}, ShardModulus: 4, NextVChannelIndex: 4, PublishedShardTopology: &etcdpb.PublishedShardTopology{ReadShardEpoch: 1, ReadVchannels: []string{"s", "u"}}, ShardInfos: map[string]*model.ShardInfo{
-		"s": {State: etcdpb.ShardState_ShardPreparingSplit, LastTruncateTimeTick: 10}, "u": {Residues: []uint32{1, 3}}, "a": {State: etcdpb.ShardState_ShardPreparingTarget, PhysicalWriteVChannel: "s", Residues: []uint32{2}}, "b": {State: etcdpb.ShardState_ShardPreparingTarget, PhysicalWriteVChannel: "s", Residues: []uint32{0}},
+		"s": {State: etcdpb.ShardState_ShardSplitSourcePreparing, LastTruncateTimeTick: 10}, "u": {Residues: []uint32{1, 3}}, "a": {State: etcdpb.ShardState_ShardSplitTargetPreparing, PhysicalWriteVChannel: "s", Residues: []uint32{2}}, "b": {State: etcdpb.ShardState_ShardSplitTargetPreparing, PhysicalWriteVChannel: "s", Residues: []uint32{0}},
 	}}
 	result := &milvuspb.DescribeCollectionResponse{Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{Name: "key", IsPrimaryKey: true}}}}
 	publicSplitPlacement(c, result)

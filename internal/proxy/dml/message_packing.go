@@ -111,9 +111,9 @@ func packInsertOrUpsertMessages(ctx context.Context, cache Cache, channels []str
 		if err != nil {
 			return nil, err
 		}
-		var splitTarget *message.SplitTargetHeader
+		var splitTarget *message.SplitTarget
 		if target.Preparing() {
-			splitTarget = &message.SplitTargetHeader{
+			splitTarget = &message.SplitTarget{
 				Ordinal:  target.SplitTargetOrdinal,
 				Vchannel: target.LogicalVChannel,
 			}

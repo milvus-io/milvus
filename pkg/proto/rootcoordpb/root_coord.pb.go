@@ -85,7 +85,7 @@ type DescribeCollectionForRoutingResponse struct {
 	unknownFields protoimpl.UnknownFields
 
 	Collection *milvuspb.DescribeCollectionResponse `protobuf:"bytes,1,opt,name=collection,proto3" json:"collection,omitempty"`
-	Routing    *etcdpb.SplitRoutingImage            `protobuf:"bytes,2,opt,name=routing,proto3" json:"routing,omitempty"`
+	Routing    *etcdpb.ShardRoutingImage            `protobuf:"bytes,2,opt,name=routing,proto3" json:"routing,omitempty"`
 }
 
 func (x *DescribeCollectionForRoutingResponse) Reset() {
@@ -127,7 +127,7 @@ func (x *DescribeCollectionForRoutingResponse) GetCollection() *milvuspb.Describ
 	return nil
 }
 
-func (x *DescribeCollectionForRoutingResponse) GetRouting() *etcdpb.SplitRoutingImage {
+func (x *DescribeCollectionForRoutingResponse) GetRouting() *etcdpb.ShardRoutingImage {
 	if x != nil {
 		return x.Routing
 	}
@@ -1992,7 +1992,7 @@ var file_root_coord_proto_rawDesc = []byte{
 	0x73, 0x65, 0x52, 0x0a, 0x63, 0x6f, 0x6c, 0x6c, 0x65, 0x63, 0x74, 0x69, 0x6f, 0x6e, 0x12, 0x3e,
 	0x0a, 0x07, 0x72, 0x6f, 0x75, 0x74, 0x69, 0x6e, 0x67, 0x18, 0x02, 0x20, 0x01, 0x28, 0x0b, 0x32,
 	0x24, 0x2e, 0x6d, 0x69, 0x6c, 0x76, 0x75, 0x73, 0x2e, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x2e, 0x65,
-	0x74, 0x63, 0x64, 0x2e, 0x53, 0x70, 0x6c, 0x69, 0x74, 0x52, 0x6f, 0x75, 0x74, 0x69, 0x6e, 0x67,
+	0x74, 0x63, 0x64, 0x2e, 0x53, 0x68, 0x61, 0x72, 0x64, 0x52, 0x6f, 0x75, 0x74, 0x69, 0x6e, 0x67,
 	0x49, 0x6d, 0x61, 0x67, 0x65, 0x52, 0x07, 0x72, 0x6f, 0x75, 0x74, 0x69, 0x6e, 0x67, 0x22, 0x4d,
 	0x0a, 0x19, 0x4c, 0x69, 0x73, 0x74, 0x43, 0x6c, 0x69, 0x65, 0x6e, 0x74, 0x43, 0x6f, 0x6d, 0x6d,
 	0x61, 0x6e, 0x64, 0x73, 0x52, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x12, 0x30, 0x0a, 0x04, 0x62,
@@ -2956,7 +2956,7 @@ var file_root_coord_proto_goTypes = []interface{}{
 	nil,                                              // 31: milvus.proto.rootcoord.SegmentInfos.ExtraIndexInfosEntry
 	nil,                                              // 32: milvus.proto.rootcoord.DescribeSegmentsResponse.SegmentInfosEntry
 	(*milvuspb.DescribeCollectionResponse)(nil),      // 33: milvus.proto.milvus.DescribeCollectionResponse
-	(*etcdpb.SplitRoutingImage)(nil),                 // 34: milvus.proto.etcd.SplitRoutingImage
+	(*etcdpb.ShardRoutingImage)(nil),                 // 34: milvus.proto.etcd.ShardRoutingImage
 	(*commonpb.MsgBase)(nil),                         // 35: milvus.proto.common.MsgBase
 	(*commonpb.Status)(nil),                          // 36: milvus.proto.common.Status
 	(*commonpb.ClientCommand)(nil),                   // 37: milvus.proto.common.ClientCommand
@@ -3080,7 +3080,7 @@ var file_root_coord_proto_goTypes = []interface{}{
 }
 var file_root_coord_proto_depIdxs = []int32{
 	33,  // 0: milvus.proto.rootcoord.DescribeCollectionForRoutingResponse.collection:type_name -> milvus.proto.milvus.DescribeCollectionResponse
-	34,  // 1: milvus.proto.rootcoord.DescribeCollectionForRoutingResponse.routing:type_name -> milvus.proto.etcd.SplitRoutingImage
+	34,  // 1: milvus.proto.rootcoord.DescribeCollectionForRoutingResponse.routing:type_name -> milvus.proto.etcd.ShardRoutingImage
 	35,  // 2: milvus.proto.rootcoord.ListClientCommandsRequest.base:type_name -> milvus.proto.common.MsgBase
 	36,  // 3: milvus.proto.rootcoord.ListClientCommandsResponse.status:type_name -> milvus.proto.common.Status
 	37,  // 4: milvus.proto.rootcoord.ListClientCommandsResponse.commands:type_name -> milvus.proto.common.ClientCommand
