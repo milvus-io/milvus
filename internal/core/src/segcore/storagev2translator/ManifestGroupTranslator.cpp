@@ -584,6 +584,7 @@ ManifestGroupTranslator::ManifestGroupTranslator(
     meta_.num_rows_until_chunk_.push_back(0);
     meta_.chunk_memory_size_.reserve(num_cells);
 
+    int64_t max_rows = 0;
     int64_t cumulative_rows = 0;
     for (size_t cell_id = 0; cell_id < num_cells; ++cell_id) {
         auto [start, end] = meta_.get_row_group_range(cell_id);
@@ -592,9 +593,13 @@ ManifestGroupTranslator::ManifestGroupTranslator(
             cumulative_rows += static_cast<int64_t>(row_group_rows[i]);
             cell_size += static_cast<int64_t>(row_group_sizes[i]);
         }
+        max_rows = std::max(
+            max_rows, cumulative_rows - meta_.num_rows_until_chunk_.back());
         meta_.num_rows_until_chunk_.push_back(cumulative_rows);
         meta_.chunk_memory_size_.push_back(cell_size);
     }
+    if (use_mmap_)
+        write_scratch_bytes_ = MmapWriteScratchBytes(field_metas_, max_rows);
 
     LOG_DEBUG(
         "[StorageV2] translator {} merged {} row groups into {} cells "
@@ -671,7 +676,7 @@ ManifestGroupTranslator::estimated_loading_usage(
         overhead_bytes += loading_overhead_bytes(size, false);
     }
     if (use_mmap_ && !cids.empty()) {
-        constexpr auto scratch = ChunkWritePlan::kMaxBufferBytes;
+        const auto scratch = write_scratch_bytes_;
         const auto sizer =
             enable_async_load_
                 ? CellBatchSizer(async_read_window_bytes_)
@@ -774,7 +779,7 @@ ManifestGroupTranslator::get_cells_legacy(
         FieldDataLoadBatchSplitTargetBytes(),
         load_priority_,
         std::move(finalize_cell),
-        use_mmap_ ? ChunkWritePlan::kMaxBufferBytes : 0);
+        write_scratch_bytes_);
 
     LOG_DEBUG(
         "[StorageV2] translator {} completed {} batch tasks for manifest "
@@ -831,7 +836,7 @@ ManifestGroupTranslator::get_cells_via_async_pipeline(
         .read_window_bytes = static_cast<size_t>(async_read_window_bytes_),
         .load_priority = load_priority_};
     if (use_mmap_) {
-        options.finalization_scratch_bytes = ChunkWritePlan::kMaxBufferBytes;
+        options.finalization_scratch_bytes = write_scratch_bytes_;
         options.finalization_executor_provider = []() {
             return storage::LocalFileIOPool::GetInstance().GetExecutor();
         };
@@ -989,10 +994,9 @@ ManifestGroupTranslator::load_group_chunk(
 int64_t
 ManifestGroupTranslator::loading_overhead_bytes(int64_t cell_size,
                                                 bool include_staging) const {
-    return CellLoadingOverhead(
-        cell_size,
-        has_array_field_,
-        use_mmap_ && include_staging ? ChunkWritePlan::kMaxBufferBytes : 0);
+    return CellLoadingOverhead(cell_size,
+                               has_array_field_,
+                               include_staging ? write_scratch_bytes_ : 0);
 }
 
 }  // namespace milvus::segcore::storagev2translator
