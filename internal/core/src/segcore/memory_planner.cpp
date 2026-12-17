@@ -548,9 +548,12 @@ LoadCellBatchesAsync(OpContext* op_ctx,
                     OpContext prepare_ctx(token);
                     CheckCancellation(
                         &prepare_ctx, -1, "LoadCellBatchesAsync::prepare");
-                    // Issued blocking Open must finish before borrowed state unwinds.
-                    co_await folly::coro::co_withCancellation(
-                        folly::CancellationToken{},
+                    // Hoist the lambda out of the co_await full-expression:
+                    // GCC 12.3 coroutine lowering (PR101367) double-destroys
+                    // non-trivial by-value captures of temporary lambdas
+                    // constructed inside a co_await operand, corrupting
+                    // CancellationToken refcounts.
+                    auto prepare_future =
                         folly::via(
                             &pool,
                             [&prepare_file,
@@ -569,7 +572,10 @@ LoadCellBatchesAsync(OpContext* op_ctx,
                                 }
                                 prepare_file(key);
                             })
-                            .semi());
+                            .semi();
+                    // Issued blocking Open must finish before borrowed state unwinds.
+                    co_await folly::coro::co_withCancellation(
+                        folly::CancellationToken{}, std::move(prepare_future));
                     prepared_keys[batch.file_idx] = true;
                     CheckCancellation(
                         &prepare_ctx, -1, "LoadCellBatchesAsync::prepare");
