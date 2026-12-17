@@ -301,9 +301,7 @@ TEST_F(ChunkedColumnGroupTest, DeferredGroupKeepsStateProbesCold) {
     EXPECT_FALSE(column->IsMaterialized());
     EXPECT_EQ(column->NumRows(), 5);
     EXPECT_TRUE(column->IsInMultiFieldColumnGroup());
-    auto skip_metrics = column->GetSkipMetricsList();
-    ASSERT_TRUE(skip_metrics.has_value());
-    EXPECT_EQ(skip_metrics.value(), nullptr);
+    EXPECT_FALSE(column->GetSkipMetricsList().has_value());
     EXPECT_EQ(column->GetSkipMetrics(0), nullptr);
     EXPECT_FALSE(column->CellsLoaded(&offset, 1));
     EXPECT_TRUE(column->CellsLoaded(nullptr, 0));
@@ -323,6 +321,9 @@ TEST_F(ChunkedColumnGroupTest, DeferredGroupKeepsStateProbesCold) {
     EXPECT_EQ(column->num_chunks(), 1);
     EXPECT_FALSE(column->CellsLoaded(&offset, 1));
     EXPECT_EQ(factory_calls, 1);
+    const auto skip_metrics = column->GetSkipMetricsList();
+    ASSERT_TRUE(skip_metrics.has_value());
+    EXPECT_EQ(*skip_metrics, nullptr);
 
     EXPECT_NE(column->DataOfChunk(nullptr, 0).get(), nullptr);
     EXPECT_TRUE(column->CellsLoaded(&offset, 1));

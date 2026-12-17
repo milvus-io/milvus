@@ -104,6 +104,7 @@ LoonFFIPropertiesSingleton::Init(CStorageConfig c_storage_config) {
         }
         auto properties =
             MakeInternalPropertiesFromStorageConfig(c_storage_config);
+        (*properties)[PROPERTY_READER_ENABLE_OPEN_WITH_STATISTIC] = true;
         talon_config_ = {c_storage_config.talon_mode,
                          c_storage_config.talon_enabled_stages,
                          c_storage_config.talon_enable_for_external_table};

@@ -24,8 +24,10 @@
 #include <filesystem>
 #include <limits>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
@@ -34,6 +36,9 @@
 
 #include "NamedType/named_type_impl.hpp"
 #include "arrow/api.h"
+#include "arrow/scalar.h"
+#include "arrow/type_traits.h"
+#include "arrow/visit_type_inline.h"
 #include "cachinglayer/Utils.h"
 #include "common/Chunk.h"
 #include "common/ChunkWriter.h"
@@ -49,10 +54,12 @@
 #include "fmt/ranges.h"
 #include "folly/coro/BlockingWait.h"
 #include "glog/logging.h"
+#include "index/skipindex_stats/SkipIndexStats.h"
 #include "log/Log.h"
 #include "monitor/QueryMetrics.h"
 #include "milvus-storage/common/constants.h"
 #include "milvus-storage/common/extend_status.h"
+#include "milvus-storage/format/column_group_reader.h"
 #include "milvus-storage/reader.h"
 #include "segcore/Utils.h"
 #include "segcore/memory_planner.h"
@@ -631,6 +638,208 @@ ManifestGroupTranslator::ManifestGroupTranslator(
                               max_file_runtime_unit})
                     : std::nullopt};
     }
+    InstallSkipMetrics(projected_columns);
+}
+
+template <typename Scalar>
+static std::unique_ptr<index::FieldChunkMetrics>
+BuildManifestCellSkipMetrics(
+    std::span<const milvus_storage::api::ChunkInfo> chunks,
+    const std::string& column_name) {
+    const auto value_of = [](const Scalar& scalar) {
+        if constexpr (std::is_same_v<Scalar, arrow::StringScalar>) {
+            const auto value = scalar.view();
+            return std::string_view(value.data(), value.size());
+        } else {
+            return scalar.value;
+        }
+    };
+    using Value = decltype(value_of(std::declval<const Scalar&>()));
+
+    std::optional<std::pair<Value, Value>> bounds;
+    bool bounds_complete = true;
+    std::optional<uint64_t> null_count{0};
+    uint64_t rows = 0;
+    for (const auto& chunk : chunks) {
+        if (chunk.number_of_rows == 0) {
+            continue;
+        }
+        rows += chunk.number_of_rows;
+        const milvus_storage::ChunkColumnStatistics* stats = nullptr;
+        if (chunk.column_statistics) {
+            auto it = chunk.column_statistics->find(column_name);
+            if (it != chunk.column_statistics->end()) {
+                stats = &it->second;
+            }
+        }
+        const auto chunk_nulls = stats ? stats->null_count : std::nullopt;
+        if (!chunk_nulls || *chunk_nulls > chunk.number_of_rows) {
+            null_count.reset();
+        } else if (null_count) {
+            *null_count += *chunk_nulls;
+        }
+        // An all-null chunk contributes no comparable values to the bounds.
+        if (!bounds_complete || chunk_nulls == chunk.number_of_rows) {
+            continue;
+        }
+        if (!stats || !stats->min || !stats->max || !stats->min->is_valid ||
+            !stats->max->is_valid ||
+            stats->min->type->id() != Scalar::TypeClass::type_id ||
+            stats->max->type->id() != Scalar::TypeClass::type_id) {
+            bounds_complete = false;
+            continue;
+        }
+        const auto lower = value_of(static_cast<const Scalar&>(*stats->min));
+        const auto upper = value_of(static_cast<const Scalar&>(*stats->max));
+        if constexpr (std::is_same_v<Value, std::string_view>) {
+            // Parquet may decode a missing bound as a valid empty string.
+            if (lower.empty() || upper.empty()) {
+                bounds_complete = false;
+                continue;
+            }
+        }
+        if (!(lower <= upper)) {
+            bounds_complete = false;
+            continue;
+        }
+        if (bounds) {
+            bounds->first = std::min(bounds->first, lower);
+            bounds->second = std::max(bounds->second, upper);
+        } else {
+            bounds.emplace(lower, upper);
+        }
+    }
+
+    std::unique_ptr<index::FieldChunkMetrics> metrics;
+    if (bounds_complete && bounds) {
+        const auto [lower, upper] = *bounds;
+        if constexpr (std::is_same_v<Value, std::string_view>) {
+            metrics = std::make_unique<index::StringFieldChunkMetrics>(
+                std::string(lower), std::string(upper), nullptr, nullptr);
+        } else if constexpr (std::is_floating_point_v<Value>) {
+            metrics = std::make_unique<index::FloatFieldChunkMetrics<Value>>(
+                lower, upper);
+        } else {
+            metrics = std::make_unique<index::IntFieldChunkMetrics<Value>>(
+                lower, upper, nullptr);
+        }
+    }
+    if (null_count && rows != 0) {
+        if (!metrics) {
+            metrics = std::make_unique<index::NoneFieldChunkMetrics>();
+        }
+        using NullState = index::FieldChunkMetrics::NullState;
+        metrics->SetNullState(*null_count == 0 ? NullState::NoNulls
+                                               : (*null_count == rows
+                                                      ? NullState::AllNulls
+                                                      : NullState::SomeNulls));
+    }
+    return metrics;
+}
+
+void
+ManifestGroupTranslator::InstallSkipMetrics(
+    const std::vector<std::string>& projected_columns) {
+    std::vector<std::pair<const std::string*, FieldId>> skip_stats_fields;
+    for (const auto& name : projected_columns) {
+        if (struct_projections_.contains(name)) {
+            continue;
+        }
+        for (const auto field_id : physical_column_field_ids_.at(name)) {
+            const auto field = field_metas_.find(field_id);
+            if (field != field_metas_.end() &&
+                index::IsStatsSkippableType(field->second.get_data_type())) {
+                skip_stats_fields.emplace_back(&name, field_id);
+            }
+        }
+    }
+    if (skip_stats_fields.empty()) {
+        return;
+    }
+
+    const auto cell_count = num_cells();
+    std::vector<milvus_storage::api::ChunkInfo> chunk_infos;
+    chunk_infos.reserve(meta_.total_row_groups_);
+    size_t row_end = 0;
+    for (size_t i = 0; i < meta_.total_row_groups_; ++i) {
+        auto info = chunk_reader_->get_chunk_info(static_cast<int64_t>(i));
+        if (info.status().IsNotImplemented()) {
+            return;
+        }
+        if (!info.ok()) {
+            throw milvus_storage::ToSegcoreError(info.status());
+        }
+        if (info->global_row_end < row_end ||
+            info->global_row_end - row_end != info->number_of_rows) {
+            LOG_WARN("skip statistics do not match the chunk layout for {}",
+                     key_);
+            return;
+        }
+        row_end = info->global_row_end;
+        chunk_infos.push_back(std::move(info).ValueOrDie());
+    }
+
+    // Check logical coverage against the cell layout before publishing metrics.
+    for (size_t cell = 0; cell < cell_count; ++cell) {
+        const auto end = meta_.get_row_group_range(cell).second;
+        if (chunk_infos[end - 1].global_row_end !=
+            static_cast<size_t>(meta_.num_rows_until_chunk_[cell + 1])) {
+            LOG_WARN("skip statistics do not match cell {} for {}", cell, key_);
+            return;
+        }
+    }
+    if (std::none_of(
+            chunk_infos.begin(), chunk_infos.end(), [](const auto& info) {
+                return info.column_statistics != nullptr;
+            })) {
+        return;
+    }
+
+    SkipMetricsByField metrics_by_field;
+    const auto chunks =
+        std::span<const milvus_storage::api::ChunkInfo>(chunk_infos);
+    const auto collect = [&]<typename Scalar>(const std::string& name,
+                                              FieldId field_id) {
+        SkipMetricsList metrics;
+        metrics.reserve(cell_count);
+        for (size_t cell_id = 0; cell_id < cell_count; ++cell_id) {
+            const auto [start, end] = meta_.get_row_group_range(cell_id);
+            metrics.emplace_back(BuildManifestCellSkipMetrics<Scalar>(
+                chunks.subspan(start, end - start), name));
+        }
+        using NullState = index::FieldChunkMetrics::NullState;
+        if (std::any_of(metrics.begin(), metrics.end(), [](const auto& entry) {
+                return entry && (entry->HasUsableStats() ||
+                                 entry->GetNullState() == NullState::AllNulls);
+            })) {
+            metrics_by_field.emplace(field_id.get(), std::move(metrics));
+        }
+    };
+    const auto collect_for_type =
+        [&collect]<typename ArrowType>(
+            const ArrowType&, const std::string& name, FieldId field_id) {
+            // The base DataType used by VisitType's fallback has no static type ID.
+            if constexpr (requires { ArrowType::type_id; }) {
+                constexpr auto type_id = ArrowType::type_id;
+                if constexpr (arrow::is_signed_integer(type_id) ||
+                              type_id == arrow::Type::FLOAT ||
+                              type_id == arrow::Type::DOUBLE ||
+                              type_id == arrow::Type::STRING) {
+                    using Scalar =
+                        typename arrow::TypeTraits<ArrowType>::ScalarType;
+                    collect.operator()<Scalar>(name, field_id);
+                }
+            }
+        };
+    // IsStatsSkippableType selects the field types supported by the existing
+    // footer-based skip index. VisitType dispatches them to the corresponding
+    // metrics builders.
+    for (const auto& [name, field_id] : skip_stats_fields) {
+        const auto type =
+            GetArrowDataType(field_metas_.at(field_id).get_data_type());
+        arrow::VisitType(*type, collect_for_type, *name, field_id);
+    }
+    meta_.InstallSkipMetrics(std::move(metrics_by_field), cell_count, key_);
 }
 
 size_t

@@ -817,6 +817,24 @@ class StringFieldChunkMetrics : public FieldChunkMetrics {
     BloomFilterPtr ngram_bloom_filter_{nullptr};
 };
 
+// Field types handled by the Parquet footer overload of
+// SkipIndexStatsBuilder::Build and by manifest skip metrics.
+inline bool
+IsStatsSkippableType(DataType data_type) {
+    switch (data_type) {
+        case DataType::INT8:
+        case DataType::INT16:
+        case DataType::INT32:
+        case DataType::INT64:
+        case DataType::FLOAT:
+        case DataType::DOUBLE:
+        case DataType::VARCHAR:
+            return true;
+        default:
+            return false;
+    }
+}
+
 class SkipIndexStatsBuilder {
  public:
     SkipIndexStatsBuilder() = default;

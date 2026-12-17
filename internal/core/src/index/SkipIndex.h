@@ -50,12 +50,10 @@ struct IsAllowedType {
 // or dropped. Callers must bind chunk layout and data to the same generation;
 // the production request read lease protects this binding during execution.
 //
-// A provider that does not expose lists (FieldChunkMetricsProvider's original
-// per-chunk contract) is still honoured: the view then calls
-// GetSkipMetrics(chunk_id) per cell, exactly as before the view existed. A
-// provider that exposes lists but has none for this field never prunes and is
-// never called back, so the common no-metrics case costs nothing per cell. A
-// default constructed view is unbound and never skips.
+// A provider can defer its list or use the original per-chunk contract.
+// The view then calls GetSkipMetrics(chunk_id) per cell. A null list means
+// the field has no metrics, so the view skips per-cell lookups. A default
+// constructed view is unbound and never prunes.
 class FieldSkipMetricsView {
  public:
     using Predicate = std::function<bool(const FieldSkipMetricsView&, int64_t)>;
@@ -244,7 +242,7 @@ class FieldSkipMetricsView {
 
     std::shared_ptr<FieldChunkMetricsProvider> owner_;
     const SkipMetricsList* list_{nullptr};
-    // Set only for providers that do not expose lists at all.
+    // Set when the provider requests per-cell lookups.
     bool per_chunk_fallback_{false};
 };
 
