@@ -39,7 +39,7 @@ type Admission interface{ Release() }
 // return no admission. Execute joins all companion work before returning.
 // Close preserves successful results until the completion callback takes them.
 type Prepared interface {
-	Admit(context.Context) (Admission, bool, error)
+	Admit(context.Context) (admission Admission, retry bool, err error)
 	Execute(context.Context) error
 	Close()
 }
