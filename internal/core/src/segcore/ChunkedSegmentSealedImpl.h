@@ -279,6 +279,26 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         return operation_gate_.AcquireRead(cancel_token, id_);
     }
 
+    struct OpenedVectorIterators {
+        index::IIndexReaderBasePtr index_reader;
+        std::vector<knowhere::IndexNode::IteratorPtr> iterators;
+        bool used_interim_index{false};
+    };
+
+    // Opens nq Knowhere AnnIterators against a caller-pinned read snapshot for
+    // a sealed indexed (or binlog interim) vector field. Throws
+    // ErrorCode::Unsupported when the field has no vector index or the
+    // underlying Knowhere index does not support AnnIterator.
+    OpenedVectorIterators
+    OpenIndexedVectorIterators(
+        const query::Plan* plan,
+        const std::shared_ptr<const SegmentReadSnapshot>& read_snapshot,
+        const SearchInfo& search_info,
+        const knowhere::DataSetPtr& query_dataset,
+        const BitsetView& bitset,
+        milvus::OpContext* op_context,
+        bool configure_range_search = false) const;
+
     void
     check_search(const query::Plan* plan) const override;
 

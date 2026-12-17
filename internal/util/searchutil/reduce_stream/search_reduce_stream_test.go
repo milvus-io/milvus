@@ -1768,3 +1768,127 @@ func TestOrderedReduceStreamChunkMaxHitsFlushesSmallPayloads(t *testing.T) {
 	require.Equal(t, int32(1), c0.calls.Load())
 	require.Equal(t, int32(1), c1.calls.Load())
 }
+
+func TestOrderedReduceStreamPrefillToggleAndGroupBy(t *testing.T) {
+	t.Run("WithPrefill(false) disables speculative prefill", func(t *testing.T) {
+		ch0Pull2 := make(chan struct{})
+		release := make(chan struct{})
+		s0 := &hookedSearchStream{
+			chunks: []*internalpb.SearchResults{
+				newSearchChunk(1, 16, []testHit{{1, 0.99}, {2, 0.97}, {3, 0.95}, {4, 0.93}}),
+				newSearchChunk(1, 16, []testHit{{5, 0.89}, {6, 0.87}, {7, 0.85}, {8, 0.83}}),
+			},
+			onCall: func(call int) {
+				if call == 2 {
+					close(ch0Pull2)
+					<-release
+				}
+			},
+		}
+		s1 := &hookedSearchStream{
+			chunks: []*internalpb.SearchResults{
+				newSearchChunk(1, 16, []testHit{{101, 0.98}, {102, 0.96}, {103, 0.94}, {104, 0.88}}),
+				newSearchChunk(1, 16, []testHit{{105, 0.86}, {106, 0.84}, {107, 0.82}, {108, 0.80}}),
+			},
+		}
+		raw, err := NewShardReduceStream(
+			&internalpb.SearchRequest{Nq: 1, Topk: 16, MetricType: "IP"},
+			[]ReduceStream{s0, s1},
+			1<<20,
+		)
+		require.NoError(t, err)
+		stream := raw.(*OrderedReduceStream).WithPrefill(false)
+		defer stream.Close()
+
+		done := make(chan error, 1)
+		go func() {
+			_, recvErr := stream.Recv()
+			done <- recvErr
+		}()
+		<-ch0Pull2
+		time.Sleep(25 * time.Millisecond)
+		require.Equal(t, int32(1), s1.calls.Load(), "prefill disabled must not speculatively pull sibling 1")
+		close(release)
+		require.NoError(t, <-done)
+	})
+
+	t.Run("GroupBy 50% watermark prefills active sibling and skips cold sibling", func(t *testing.T) {
+		makeGroupChunk := func(topK int64, hits []testHit, groups []int64) *internalpb.SearchResults {
+			chunk := newSearchChunk(1, topK, hits)
+			chunk.ResultData.GroupByFieldValues = []*schemapb.FieldData{{
+				Type:      schemapb.DataType_Int64,
+				FieldId:   101,
+				FieldName: "grp",
+				Field: &schemapb.FieldData_Scalars{
+					Scalars: &schemapb.ScalarField{
+						Data: &schemapb.ScalarField_LongData{
+							LongData: &schemapb.LongArray{Data: groups},
+						},
+					},
+				},
+			}}
+			return chunk
+		}
+
+		// topK=16 distinct groups, groupSize=1, queryLen=4.
+		// Child 0 empties (4 hits). Child 1 has 2 of 4 consumed (remaining=2 <= 4/2) -> MUST prefill!
+		// Child 2 has 0 of 4 consumed -> must NOT prefill!
+		ch0Pull2 := make(chan struct{})
+		ch1Pull2 := make(chan struct{})
+		release := make(chan struct{})
+
+		s0 := &hookedSearchStream{
+			chunks: []*internalpb.SearchResults{
+				makeGroupChunk(16, []testHit{{1, 0.99}, {2, 0.97}, {3, 0.95}, {4, 0.93}}, []int64{1, 2, 3, 4}),
+				makeGroupChunk(16, []testHit{{5, 0.89}, {6, 0.87}, {7, 0.85}, {8, 0.83}}, []int64{5, 6, 7, 8}),
+			},
+			onCall: func(call int) {
+				if call == 2 {
+					close(ch0Pull2)
+					<-release
+				}
+			},
+		}
+		s1 := &hookedSearchStream{
+			chunks: []*internalpb.SearchResults{
+				makeGroupChunk(16, []testHit{{101, 0.98}, {102, 0.96}, {103, 0.90}, {104, 0.88}}, []int64{101, 102, 103, 104}),
+				makeGroupChunk(16, []testHit{{105, 0.86}, {106, 0.84}, {107, 0.82}, {108, 0.80}}, []int64{105, 106, 107, 108}),
+			},
+			onCall: func(call int) {
+				if call == 2 {
+					close(ch1Pull2)
+				}
+			},
+		}
+		s2 := &hookedSearchStream{
+			chunks: []*internalpb.SearchResults{
+				makeGroupChunk(16, []testHit{{201, 0.10}, {202, 0.09}, {203, 0.08}, {204, 0.07}}, []int64{201, 202, 203, 204}),
+				makeGroupChunk(16, []testHit{{205, 0.06}, {206, 0.05}, {207, 0.04}, {208, 0.03}}, []int64{205, 206, 207, 208}),
+			},
+		}
+
+		raw, err := NewShardReduceStream(
+			&internalpb.SearchRequest{Nq: 1, Topk: 16, MetricType: "IP", GroupByFieldIds: []int64{101}, GroupSize: 1},
+			[]ReduceStream{s0, s1, s2},
+			1<<20,
+		)
+		require.NoError(t, err)
+		stream := raw.(*OrderedReduceStream).WithPrefill(true)
+		defer stream.Close()
+
+		done := make(chan error, 1)
+		go func() {
+			_, recvErr := stream.Recv()
+			done <- recvErr
+		}()
+		<-ch0Pull2
+		select {
+		case <-ch1Pull2:
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected GroupBy 50% watermark to prefill sibling 1")
+		}
+		require.Equal(t, int32(1), s2.calls.Load(), "cold sibling must not prefill")
+		close(release)
+		require.NoError(t, <-done)
+	})
+}

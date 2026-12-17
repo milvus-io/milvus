@@ -351,8 +351,42 @@ func TestConsumeSearchResultStreamSortsRescuedHits(t *testing.T) {
 			}},
 			Scores: []float32{0.1, 0.2, 0.2},
 		}
-		out := sortFinalSearchResultIfNeeded(in, true)
+		out, err := sortFinalSearchResultIfNeeded(in, true)
+		require.NoError(t, err)
 		require.Same(t, in, out)
+	})
+
+	t.Run("permutes nullable GroupByFieldValues before regrouping", func(t *testing.T) {
+		in := &schemapb.SearchResultData{
+			NumQueries: 1,
+			TopK:       3,
+			Topks:      []int64{3},
+			Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{
+				IntId: &schemapb.LongArray{Data: []int64{10, 20, 30}},
+			}},
+			Scores: []float32{0.5, 0.2, 0.3},
+			GroupByFieldValues: []*schemapb.FieldData{{
+				Type:      schemapb.DataType_Int64,
+				FieldId:   101,
+				FieldName: "grp",
+				Field: &schemapb.FieldData_Scalars{
+					Scalars: &schemapb.ScalarField{
+						Data: &schemapb.ScalarField_LongData{
+							LongData: &schemapb.LongArray{Data: []int64{1, 0, 3}},
+						},
+					},
+				},
+				ValidData: []bool{true, false, true},
+			}},
+		}
+		out, err := sortFinalSearchResultIfNeeded(in, true)
+		require.NoError(t, err)
+		require.Equal(t, []int64{20, 30, 10}, out.GetIds().GetIntId().GetData())
+		require.Equal(t, []float32{0.2, 0.3, 0.5}, out.GetScores())
+		require.Len(t, out.GetGroupByFieldValues(), 1)
+		gb := out.GetGroupByFieldValues()[0]
+		require.Equal(t, []bool{false, true, true}, gb.GetValidData())
+		require.Equal(t, []int64{0, 3, 1}, gb.GetScalars().GetLongData().GetData())
 	})
 
 	t.Run("multi-query sorts each query slice independently", func(t *testing.T) {

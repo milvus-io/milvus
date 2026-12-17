@@ -46,11 +46,13 @@
 #include "common/protobuf_utils.h"
 #include "exec/QueryContext.h"
 #include "exec/expression/Utils.h"
+#include "exec/operator/search-groupby/SearchGroupByOperator.h"
 #include "futures/Executor.h"
 #include "futures/Future.h"
 #include "index/Meta.h"
 #include "index/Utils.h"
 #include "knowhere/comp/index_param.h"
+#include "knowhere/dataset.h"
 #include "pb/schema.pb.h"
 #include "plan/PlanNode.h"
 #include "query/ExecPlanNodeVisitor.h"
@@ -68,6 +70,13 @@ struct CandidateHit {
     int64_t offset;
     PkType pk;
     bool has_pk{false};
+    CompositeGroupKey group_key;
+};
+
+struct GroupByColumnMeta {
+    FieldId field_id;
+    std::string field_name;
+    DataType resolved_type;
 };
 
 void
@@ -87,6 +96,13 @@ SerializeSearchResultData(milvus::proto::schema::SearchResultData& result_data,
                           CProto* out_proto) {
     for (auto& field_data : *result_data.mutable_fields_data()) {
         milvus::SyncFieldDataRowValidData(&field_data);
+    }
+    for (auto& field_data : *result_data.mutable_group_by_field_values()) {
+        milvus::SyncFieldDataRowValidData(&field_data);
+    }
+    if (result_data.has_group_by_field_value()) {
+        milvus::SyncFieldDataRowValidData(
+            result_data.mutable_group_by_field_value());
     }
     const auto size = result_data.ByteSizeLong();
     if (size == 0) {
@@ -129,6 +145,227 @@ AppendEmptyOutputFields(const query::Plan& output_plan,
         field_data->set_field_name(field_meta.get_name().get());
         SetFieldDataElementTypeIfNeeded(field_data.get(), field_meta);
         result_data->mutable_fields_data()->AddAllocated(field_data.release());
+    }
+}
+
+DataType
+ResolveGroupByColumnType(DataType field_type,
+                         const std::optional<DataType>& json_type) {
+    switch (field_type) {
+        case DataType::INT8:
+        case DataType::INT16:
+        case DataType::INT32:
+        case DataType::INT64:
+        case DataType::TIMESTAMPTZ:
+        case DataType::BOOL:
+        case DataType::VARCHAR:
+            return field_type;
+        case DataType::JSON: {
+            if (!json_type.has_value()) {
+                return DataType::VARCHAR;
+            }
+            switch (json_type.value()) {
+                case DataType::BOOL:
+                case DataType::INT8:
+                case DataType::INT16:
+                case DataType::INT32:
+                case DataType::INT64:
+                case DataType::VARCHAR:
+                    return json_type.value();
+                default:
+                    ThrowInfo(ErrorCode::Unsupported,
+                              "unsupported json_type {} for group-by segment "
+                              "iterator",
+                              json_type.value());
+            }
+        }
+        default:
+            ThrowInfo(ErrorCode::Unsupported,
+                      "unsupported data type {} for group-by segment iterator",
+                      field_type);
+    }
+}
+
+void
+InitTypedGroupByScalar(milvus::proto::schema::FieldData* field_data,
+                       DataType dt) {
+    auto* scalars = field_data->mutable_scalars();
+    switch (dt) {
+        case DataType::BOOL:
+            scalars->mutable_bool_data();
+            break;
+        case DataType::INT8:
+        case DataType::INT16:
+        case DataType::INT32:
+            scalars->mutable_int_data();
+            break;
+        case DataType::INT64:
+            scalars->mutable_long_data();
+            break;
+        case DataType::TIMESTAMPTZ:
+            scalars->mutable_timestamptz_data();
+            break;
+        case DataType::VARCHAR:
+            scalars->mutable_string_data();
+            break;
+        default:
+            ThrowInfo(ErrorCode::Unsupported,
+                      "unsupported resolved group-by data type {}",
+                      dt);
+    }
+}
+
+void
+AppendGroupByColumns(const std::vector<GroupByColumnMeta>& columns,
+                     const std::vector<CandidateHit>& hits,
+                     milvus::proto::schema::SearchResultData* result_data) {
+    const int n = static_cast<int>(hits.size());
+    for (size_t col = 0; col < columns.size(); ++col) {
+        const auto& meta = columns[col];
+        auto* field_data = result_data->add_group_by_field_values();
+        field_data->set_field_id(meta.field_id.get());
+        field_data->set_field_name(meta.field_name);
+        field_data->set_type(
+            static_cast<milvus::proto::schema::DataType>(meta.resolved_type));
+        InitTypedGroupByScalar(field_data, meta.resolved_type);
+        if (n == 0) {
+            continue;
+        }
+        auto* valid_data = milvus::MutableFieldDataRowValidData(field_data);
+        valid_data->Reserve(n);
+        switch (meta.resolved_type) {
+            case DataType::BOOL: {
+                auto* data = field_data->mutable_scalars()
+                                 ->mutable_bool_data()
+                                 ->mutable_data();
+                data->Reserve(n);
+                for (const auto& h : hits) {
+                    const auto& val = h.group_key[col];
+                    if (!val.has_value() ||
+                        std::holds_alternative<std::monostate>(val.value())) {
+                        valid_data->Add(false);
+                        data->Add(false);
+                    } else {
+                        valid_data->Add(true);
+                        data->Add(std::get<bool>(val.value()));
+                    }
+                }
+                break;
+            }
+            case DataType::INT8: {
+                auto* data = field_data->mutable_scalars()
+                                 ->mutable_int_data()
+                                 ->mutable_data();
+                data->Reserve(n);
+                for (const auto& h : hits) {
+                    const auto& val = h.group_key[col];
+                    if (!val.has_value() ||
+                        std::holds_alternative<std::monostate>(val.value())) {
+                        valid_data->Add(false);
+                        data->Add(0);
+                    } else {
+                        valid_data->Add(true);
+                        data->Add(static_cast<int32_t>(
+                            std::get<int8_t>(val.value())));
+                    }
+                }
+                break;
+            }
+            case DataType::INT16: {
+                auto* data = field_data->mutable_scalars()
+                                 ->mutable_int_data()
+                                 ->mutable_data();
+                data->Reserve(n);
+                for (const auto& h : hits) {
+                    const auto& val = h.group_key[col];
+                    if (!val.has_value() ||
+                        std::holds_alternative<std::monostate>(val.value())) {
+                        valid_data->Add(false);
+                        data->Add(0);
+                    } else {
+                        valid_data->Add(true);
+                        data->Add(static_cast<int32_t>(
+                            std::get<int16_t>(val.value())));
+                    }
+                }
+                break;
+            }
+            case DataType::INT32: {
+                auto* data = field_data->mutable_scalars()
+                                 ->mutable_int_data()
+                                 ->mutable_data();
+                data->Reserve(n);
+                for (const auto& h : hits) {
+                    const auto& val = h.group_key[col];
+                    if (!val.has_value() ||
+                        std::holds_alternative<std::monostate>(val.value())) {
+                        valid_data->Add(false);
+                        data->Add(0);
+                    } else {
+                        valid_data->Add(true);
+                        data->Add(std::get<int32_t>(val.value()));
+                    }
+                }
+                break;
+            }
+            case DataType::INT64: {
+                auto* data = field_data->mutable_scalars()
+                                 ->mutable_long_data()
+                                 ->mutable_data();
+                data->Reserve(n);
+                for (const auto& h : hits) {
+                    const auto& val = h.group_key[col];
+                    if (!val.has_value() ||
+                        std::holds_alternative<std::monostate>(val.value())) {
+                        valid_data->Add(false);
+                        data->Add(0);
+                    } else {
+                        valid_data->Add(true);
+                        data->Add(std::get<int64_t>(val.value()));
+                    }
+                }
+                break;
+            }
+            case DataType::TIMESTAMPTZ: {
+                auto* data = field_data->mutable_scalars()
+                                 ->mutable_timestamptz_data()
+                                 ->mutable_data();
+                data->Reserve(n);
+                for (const auto& h : hits) {
+                    const auto& val = h.group_key[col];
+                    if (!val.has_value() ||
+                        std::holds_alternative<std::monostate>(val.value())) {
+                        valid_data->Add(false);
+                        data->Add(0);
+                    } else {
+                        valid_data->Add(true);
+                        data->Add(std::get<int64_t>(val.value()));
+                    }
+                }
+                break;
+            }
+            case DataType::VARCHAR: {
+                auto* str_data =
+                    field_data->mutable_scalars()->mutable_string_data();
+                str_data->mutable_data()->Reserve(n);
+                for (const auto& h : hits) {
+                    const auto& val = h.group_key[col];
+                    if (!val.has_value() ||
+                        std::holds_alternative<std::monostate>(val.value())) {
+                        valid_data->Add(false);
+                        str_data->add_data("");
+                    } else {
+                        valid_data->Add(true);
+                        str_data->add_data(std::get<std::string>(val.value()));
+                    }
+                }
+                break;
+            }
+            default:
+                ThrowInfo(ErrorCode::Unsupported,
+                          "unsupported resolved group-by data type {}",
+                          meta.resolved_type);
+        }
     }
 }
 
@@ -213,15 +450,15 @@ class SearchSegmentIterator {
         }
         const size_t query_byte_stride =
             ph.blob_.size() / static_cast<size_t>(nq);
-        if (search_info.has_group_by() ||
-            search_info.iterative_filter_execution ||
+        const bool is_group_by = search_info.has_group_by();
+        if (search_info.iterative_filter_execution ||
             search_info.iterator_v2_info_.has_value() ||
             search_info.global_refine_enable_ ||
             search_info.search_topk_ratio_ != 0.0f ||
             search_info.refine_topk_ratio_ != 0.0f ||
             search_info.element_level() || search_info.topk_ <= 0) {
             ThrowInfo(ErrorCode::Unsupported,
-                      "segment iterator supports plain ANN search only");
+                      "segment iterator does not support this search mode");
         }
         if (index::GetValueFromConfig<float>(search_info.search_params_, RADIUS)
                 .has_value() ||
@@ -231,10 +468,38 @@ class SearchSegmentIterator {
             ThrowInfo(ErrorCode::Unsupported,
                       "segment iterator does not support range search");
         }
-        if (std::dynamic_pointer_cast<const plan::VectorSearchNode>(
-                plan->plan_node_->plannodes_) == nullptr) {
-            ThrowInfo(ErrorCode::Unsupported,
-                      "segment iterator requires VectorSearchNode as root");
+
+        int64_t kept_group_size = 1;
+        std::vector<GroupByColumnMeta> group_by_columns;
+        if (is_group_by) {
+            if (std::dynamic_pointer_cast<const plan::SearchGroupByNode>(
+                    plan->plan_node_->plannodes_) == nullptr) {
+                ThrowInfo(ErrorCode::Unsupported,
+                          "group-by segment iterator requires "
+                          "SearchGroupByNode as root");
+            }
+            kept_group_size = std::max<int64_t>(1, search_info.KeptGroupSize());
+            if (search_info.strict_group_size_ && kept_group_size > 1) {
+                ThrowInfo(ErrorCode::Unsupported,
+                          "group-by segment iterator does not support "
+                          "strict_group_size with group_size > 1");
+            }
+            group_by_columns.reserve(search_info.group_by_field_ids_.size());
+            for (const auto& gb_fid : search_info.group_by_field_ids_) {
+                const auto& gb_meta = plan->schema_->operator[](gb_fid);
+                group_by_columns.push_back(GroupByColumnMeta{
+                    gb_fid,
+                    gb_meta.get_name().get(),
+                    ResolveGroupByColumnType(gb_meta.get_data_type(),
+                                             search_info.json_type_),
+                });
+            }
+        } else {
+            if (std::dynamic_pointer_cast<const plan::VectorSearchNode>(
+                    plan->plan_node_->plannodes_) == nullptr) {
+                ThrowInfo(ErrorCode::Unsupported,
+                          "segment iterator requires VectorSearchNode as root");
+            }
         }
 
         const auto pk_field_id_opt = plan->schema_->get_primary_field_id();
@@ -253,18 +518,32 @@ class SearchSegmentIterator {
                       "segment iterator supports dense vector fields only");
         }
 
+        int64_t max_hits = full_topk;
+        if (is_group_by && kept_group_size > 1) {
+            if (max_hits > (int64_t{1} << 62) / kept_group_size) {
+                max_hits = int64_t{1} << 62;
+            } else {
+                max_hits *= kept_group_size;
+            }
+        }
+        const int64_t effective_batch_size = std::min(batch_size, max_hits);
+
         auto iter = std::make_unique<SearchSegmentIterator>(
+            is_group_by ? Mode::GroupBy : Mode::PlainANN,
             sealed,
             pk_field_id,
             pk_meta,
             nq,
             query_byte_stride,
             full_topk,
-            std::min(batch_size, full_topk),
+            kept_group_size,
+            effective_batch_size,
             scale_factor,
             PositivelyRelated(search_info.metric_type_),
             timestamp,
-            search_info);
+            search_info,
+            plan->plan_node_->plan_options_.expr_use_json_stats,
+            std::move(group_by_columns));
 
         iter->output_plan_ = std::make_unique<query::Plan>(plan->schema_);
         iter->output_plan_->target_entries_ = plan->target_entries_;
@@ -374,8 +653,65 @@ class SearchSegmentIterator {
         // Own a private copy of the query vectors so PlaceholderGroup can be
         // deleted as soon as Open() returns.
         iter->query_blob_ = ph.blob_;
+        if (is_group_by) {
+            iter->iter_op_ctx_ = std::make_unique<OpContext>(
+                iter->iter_cancel_source_.getToken());
+            iter->iter_op_ctx_->runtime_load_priority =
+                milvus::proto::common::LoadPriority::HIGH;
+            iter->iter_op_ctx_->trace_span = open_ctx.trace_span;
+            DeferLambda([&]() {
+                if (iter->iter_op_ctx_ != nullptr) {
+                    iter->iter_op_ctx_->trace_span = nullptr;
+                }
+            });
+            folly::CancellationCallback open_cancel_cb(cancel_token, [&]() {
+                iter->iter_cancel_source_.requestCancellation();
+            });
+
+            auto query_ds = knowhere::GenDataSet(
+                nq, vec_meta.get_dim(), iter->query_blob_.data());
+            query_ds->SetIsSparse(false);
+
+            auto opened = sealed->OpenIndexedVectorIterators(
+                plan,
+                iter->read_snapshot_,
+                search_info,
+                query_ds,
+                iter->filter_bitset_,
+                iter->iter_op_ctx_.get(),
+                /*configure_range_search=*/false);
+            iter->used_interim_index_ = opened.used_interim_index;
+            iter->index_reader_ = std::move(opened.index_reader);
+            for (int64_t q = 0; q < nq; ++q) {
+                auto& qs = iter->queries_[static_cast<size_t>(q)];
+                qs.iterator = std::move(opened.iterators[static_cast<size_t>(q)]);
+                qs.group_map.emplace(static_cast<int>(full_topk),
+                                     static_cast<int>(kept_group_size),
+                                     /*strict_group_size=*/false,
+                                     static_cast<int>(kept_group_size));
+                if (qs.iterator == nullptr) {
+                    qs.exhausted = true;
+                }
+            }
+            iter->RecordOpenStorageCost(open_ctx);
+            iter->open_scanned_remote_bytes_ +=
+                iter->iter_op_ctx_->storage_usage.scanned_cold_bytes.exchange(0);
+            iter->open_scanned_total_bytes_ +=
+                iter->iter_op_ctx_->storage_usage.scanned_total_bytes.exchange(
+                    0);
+            return iter;
+        }
         iter->RecordOpenStorageCost(open_ctx);
         return iter;
+    }
+
+    ~SearchSegmentIterator() {
+        iter_cancel_source_.requestCancellation();
+        for (auto& qs : queries_) {
+            ReleaseQueryState(qs);
+        }
+        queries_.clear();
+        index_reader_.reset();
     }
 
     std::unique_ptr<CSearchSegmentIteratorChunk>
@@ -383,6 +719,18 @@ class SearchSegmentIterator {
          const tracer::TraceContext& trace_ctx,
          tracer::SpanPtr span,
          int64_t min_query_index) {
+        if (mode_ == Mode::GroupBy) {
+            return NextGroupBy(cancel_token, std::move(span), min_query_index);
+        }
+        return NextPlainANN(
+            cancel_token, trace_ctx, std::move(span), min_query_index);
+    }
+
+    std::unique_ptr<CSearchSegmentIteratorChunk>
+    NextPlainANN(const folly::CancellationToken& cancel_token,
+                 const tracer::TraceContext& trace_ctx,
+                 tracer::SpanPtr span,
+                 int64_t min_query_index) {
         auto chunk = std::make_unique<CSearchSegmentIteratorChunk>();
         std::memset(chunk.get(), 0, sizeof(CSearchSegmentIteratorChunk));
 
@@ -697,28 +1045,286 @@ class SearchSegmentIterator {
         return chunk;
     }
 
-    SearchSegmentIterator(const ChunkedSegmentSealedImpl* segment,
+    std::unique_ptr<CSearchSegmentIteratorChunk>
+    NextGroupBy(const folly::CancellationToken& cancel_token,
+                tracer::SpanPtr span,
+                int64_t min_query_index) {
+        auto chunk = std::make_unique<CSearchSegmentIteratorChunk>();
+        std::memset(chunk.get(), 0, sizeof(CSearchSegmentIteratorChunk));
+        chunk->used_interim_index = used_interim_index_;
+
+        AdvancePastSkippedQueries(min_query_index);
+
+        if (cur_q_ >= nq_) {
+            if (!emitted_any_chunk_) {
+                FillEmptyMetadataChunk(chunk.get());
+                emitted_any_chunk_ = true;
+                return chunk;
+            }
+            chunk->eof = true;
+            return chunk;
+        }
+
+        // Acquire SegmentReadLease strictly for this pull so long idle pauses
+        // never block sealed segment publication.
+        auto read_lease = segment_->AcquireReadLease(cancel_token);
+        folly::CancellationCallback next_cancel_cb(cancel_token, [&]() {
+            iter_cancel_source_.requestCancellation();
+        });
+        if (iter_op_ctx_ != nullptr) {
+            iter_op_ctx_->trace_span = span;
+        }
+        DeferLambda([&]() {
+            if (iter_op_ctx_ != nullptr) {
+                iter_op_ctx_->trace_span = nullptr;
+            }
+        });
+        OpContext pull_ctx(cancel_token);
+        pull_ctx.runtime_load_priority =
+            milvus::proto::common::LoadPriority::HIGH;
+        pull_ctx.trace_span = span;
+
+        // Construct MultiFieldDataGetter per pull so SealedDataGetter's
+        // OpContext pointer stays valid and chunk pins release between pulls.
+        exec::MultiFieldDataGetter data_getter(&pull_ctx,
+                                               *segment_,
+                                               search_info_.group_by_field_ids_,
+                                               search_info_.json_path_,
+                                               search_info_.json_type_,
+                                               search_info_.strict_cast_,
+                                               read_snapshot_.get(),
+                                               use_json_stats_);
+
+        int64_t pulled_count = 0;
+        int64_t emit_q = -1;
+        std::vector<CandidateHit> accepted;
+        accepted.reserve(static_cast<size_t>(batch_size_));
+        CompositeGroupKey scratch_key;
+
+        while (cur_q_ < nq_) {
+            auto& qs = queries_[static_cast<size_t>(cur_q_)];
+            if (qs.exhausted || qs.iterator == nullptr ||
+                !qs.group_map.has_value() || qs.group_map->IsGroupResEnough()) {
+                ReleaseQueryState(qs);
+                ++cur_q_;
+                continue;
+            }
+
+            accepted.clear();
+            while (static_cast<int64_t>(accepted.size()) < batch_size_ &&
+                   !qs.group_map->IsGroupResEnough()) {
+                CheckCancellation(&pull_ctx,
+                                  segment_->get_segment_id(),
+                                  "SearchSegmentIteratorNextGroupBy");
+                auto has_next = qs.iterator->HasNext();
+                if (!has_next.has_value()) {
+                    ThrowInfo(KnowhereStatusToErrorCode(has_next.error()),
+                              "group-by segment iterator HasNext failed on "
+                              "segment {}: {}",
+                              segment_->get_segment_id(),
+                              has_next.what());
+                }
+                if (!has_next.value()) {
+                    qs.exhausted = true;
+                    break;
+                }
+                auto offset_dis_pair = qs.iterator->Next();
+                if (!offset_dis_pair.has_value()) {
+                    ThrowInfo(KnowhereStatusToErrorCode(offset_dis_pair.error()),
+                              "group-by segment iterator Next failed on "
+                              "segment {}: {}",
+                              segment_->get_segment_id(),
+                              offset_dis_pair.what());
+                }
+                ++pulled_count;
+
+                const int64_t row_offset = offset_dis_pair.value().first;
+                if (row_offset < 0 || row_offset == INVALID_SEG_OFFSET) {
+                    continue;
+                }
+                const float raw_dis = offset_dis_pair.value().second;
+                const float score = positively_related_ ? raw_dis : -raw_dis;
+
+                data_getter.GetInto(row_offset, scratch_key);
+                if (qs.group_map->Push(scratch_key)) {
+                    accepted.push_back(CandidateHit{score,
+                                                    row_offset,
+                                                    std::monostate{},
+                                                    false,
+                                                    std::move(scratch_key)});
+                }
+            }
+
+            const bool query_done =
+                qs.exhausted || qs.group_map->IsGroupResEnough();
+            if (query_done) {
+                ReleaseQueryState(qs);
+                ++cur_q_;
+            }
+            if (!accepted.empty()) {
+                emit_q = query_done ? (cur_q_ - 1) : cur_q_;
+                break;
+            }
+        }
+
+        chunk->pulled_count = pulled_count;
+        const int64_t iter_remote_bytes =
+            iter_op_ctx_ != nullptr
+                ? iter_op_ctx_->storage_usage.scanned_cold_bytes.exchange(0)
+                : 0;
+        const int64_t iter_total_bytes =
+            iter_op_ctx_ != nullptr
+                ? iter_op_ctx_->storage_usage.scanned_total_bytes.exchange(0)
+                : 0;
+
+        if (emit_q < 0 || accepted.empty()) {
+            const auto remote_bytes =
+                pull_ctx.storage_usage.scanned_cold_bytes.load() +
+                iter_remote_bytes;
+            const auto total_bytes =
+                pull_ctx.storage_usage.scanned_total_bytes.load() +
+                iter_total_bytes;
+            if (!emitted_any_chunk_) {
+                FillEmptyMetadataChunk(chunk.get());
+                chunk->scanned_remote_bytes += remote_bytes;
+                chunk->scanned_total_bytes += total_bytes;
+                emitted_any_chunk_ = true;
+                return chunk;
+            }
+            chunk->scanned_remote_bytes = remote_bytes;
+            chunk->scanned_total_bytes = total_bytes;
+            chunk->eof = true;
+            return chunk;
+        }
+
+        ResolveMissingPks(accepted, &pull_ctx);
+        std::sort(accepted.begin(), accepted.end(), CompareCandidate);
+
+        const int64_t emit_n = static_cast<int64_t>(accepted.size());
+        milvus::proto::schema::SearchResultData result_data;
+        result_data.set_num_queries(nq_);
+        result_data.set_top_k(full_topk_);
+        result_data.mutable_topks()->Reserve(static_cast<int>(nq_));
+        for (int64_t q = 0; q < nq_; ++q) {
+            result_data.add_topks(q == emit_q ? emit_n : 0);
+        }
+        result_data.set_primary_field_name(pk_field_meta_.get_name().get());
+
+        auto* ids = result_data.mutable_ids();
+        const auto pk_type = pk_field_meta_.get_data_type();
+        if (pk_type == DataType::INT64) {
+            auto* int_ids = ids->mutable_int_id()->mutable_data();
+            int_ids->Reserve(static_cast<int>(emit_n));
+            for (const auto& h : accepted) {
+                int_ids->Add(std::get<int64_t>(h.pk));
+            }
+        } else {
+            auto* str_id = ids->mutable_str_id();
+            str_id->mutable_data()->Reserve(static_cast<int>(emit_n));
+            for (const auto& h : accepted) {
+                str_id->add_data(std::get<std::string>(h.pk));
+            }
+        }
+
+        auto* scores = result_data.mutable_scores();
+        scores->Reserve(static_cast<int>(emit_n));
+        for (const auto& h : accepted) {
+            scores->Add(h.score);
+        }
+
+        AppendGroupByColumns(group_by_columns_, accepted, &result_data);
+
+        int64_t fill_remote_bytes = 0;
+        int64_t fill_total_bytes = 0;
+        if (!output_plan_->target_entries_.empty()) {
+            SearchResult tmp_res;
+            tmp_res.segment_ = const_cast<ChunkedSegmentSealedImpl*>(segment_);
+            tmp_res.read_snapshot_ = read_snapshot_;
+            tmp_res.seg_offsets_.resize(static_cast<size_t>(emit_n));
+            tmp_res.distances_.resize(static_cast<size_t>(emit_n));
+            for (int64_t i = 0; i < emit_n; ++i) {
+                tmp_res.seg_offsets_[static_cast<size_t>(i)] =
+                    accepted[static_cast<size_t>(i)].offset;
+                tmp_res.distances_[static_cast<size_t>(i)] =
+                    accepted[static_cast<size_t>(i)].score;
+            }
+            static_cast<const SegmentInternalInterface*>(segment_)
+                ->FillTargetEntry(output_plan_.get(), tmp_res, &pull_ctx);
+            fill_remote_bytes =
+                tmp_res.search_storage_cost_.scanned_remote_bytes;
+            fill_total_bytes = tmp_res.search_storage_cost_.scanned_total_bytes;
+            for (auto field_id : output_plan_->target_entries_) {
+                const auto& field_meta =
+                    output_plan_->schema_->operator[](field_id);
+                auto field_data =
+                    std::move(tmp_res.output_fields_data_[field_id]);
+                AssertInfo(field_data != nullptr,
+                           "missing output field {} in group-by segment "
+                           "iterator chunk",
+                           field_id.get());
+                SetFieldDataElementTypeIfNeeded(field_data.get(), field_meta);
+                result_data.mutable_fields_data()->AddAllocated(
+                    field_data.release());
+            }
+        }
+
+        const bool is_first = !emitted_any_chunk_;
+        emitted_any_chunk_ = true;
+        chunk->is_first_chunk = is_first;
+        chunk->total_data_cnt = is_first ? total_data_cnt_ : 0;
+        if (is_first) {
+            result_data.set_all_search_count(total_data_cnt_);
+            chunk->scanned_remote_bytes = open_scanned_remote_bytes_;
+            chunk->scanned_total_bytes = open_scanned_total_bytes_;
+            open_scanned_remote_bytes_ = 0;
+            open_scanned_total_bytes_ = 0;
+        }
+        chunk->scanned_remote_bytes +=
+            pull_ctx.storage_usage.scanned_cold_bytes.load() +
+            iter_remote_bytes + fill_remote_bytes;
+        chunk->scanned_total_bytes +=
+            pull_ctx.storage_usage.scanned_total_bytes.load() +
+            iter_total_bytes + fill_total_bytes;
+
+        SerializeSearchResultData(result_data, &chunk->proto);
+        return chunk;
+    }
+
+    enum class Mode {
+        PlainANN,
+        GroupBy,
+    };
+
+    SearchSegmentIterator(Mode mode,
+                          const ChunkedSegmentSealedImpl* segment,
                           FieldId pk_field_id,
                           const FieldMeta& pk_field_meta,
                           int64_t nq,
                           size_t query_byte_stride,
                           int64_t full_topk,
+                          int64_t kept_group_size,
                           int64_t batch_size,
                           double scale_factor,
                           bool positively_related,
                           Timestamp timestamp,
-                          SearchInfo search_info)
-        : segment_(segment),
+                          SearchInfo search_info,
+                          bool use_json_stats,
+                          std::vector<GroupByColumnMeta> group_by_columns)
+        : mode_(mode),
+          segment_(segment),
           pk_field_id_(pk_field_id),
           pk_field_meta_(pk_field_meta),
           nq_(nq),
           query_byte_stride_(query_byte_stride),
           full_topk_(full_topk),
+          kept_group_size_(kept_group_size),
           batch_size_(batch_size),
           scale_factor_(scale_factor),
           positively_related_(positively_related),
           timestamp_(timestamp),
           search_info_(std::move(search_info)),
+          use_json_stats_(use_json_stats),
+          group_by_columns_(std::move(group_by_columns)),
           queries_(static_cast<size_t>(nq)) {
     }
 
@@ -731,6 +1337,8 @@ class SearchSegmentIterator {
         std::unordered_set<int64_t> emitted_offsets;
         std::vector<CandidateHit> pending;
         size_t pending_pos{0};
+        knowhere::IndexNode::IteratorPtr iterator;
+        std::optional<exec::CompositeGroupByMap> group_map;
     };
 
     static void
@@ -739,6 +1347,9 @@ class SearchSegmentIterator {
         std::unordered_set<int64_t>().swap(qs.emitted_offsets);
         qs.pending_pos = 0;
         qs.pending_sorted = false;
+        qs.iterator.reset();
+        qs.group_map.reset();
+        qs.exhausted = true;
     }
 
     void
@@ -828,6 +1439,9 @@ class SearchSegmentIterator {
         result_data.set_all_search_count(total_data_cnt_);
         InitTypedEmptyIds(result_data.mutable_ids(),
                           pk_field_meta_.get_data_type());
+        if (!group_by_columns_.empty()) {
+            AppendGroupByColumns(group_by_columns_, {}, &result_data);
+        }
         AppendEmptyOutputFields(*output_plan_, &result_data);
         SerializeSearchResultData(result_data, &chunk->proto);
         chunk->is_first_chunk = true;
@@ -839,23 +1453,33 @@ class SearchSegmentIterator {
         chunk->eof = false;
     }
 
+    Mode mode_;
     const ChunkedSegmentSealedImpl* segment_;
     FieldId pk_field_id_;
     FieldMeta pk_field_meta_;
     int64_t nq_;
     size_t query_byte_stride_;
     int64_t full_topk_;
+    int64_t kept_group_size_;
     int64_t batch_size_;
     double scale_factor_;
     bool positively_related_;
     Timestamp timestamp_;
     SearchInfo search_info_;
+    bool use_json_stats_{true};
+    std::vector<GroupByColumnMeta> group_by_columns_;
 
+    // Member declaration order enforces reverse-order RAII teardown:
+    // queries_ (Knowhere iterators) -> index_reader_ -> iter_op_ctx_ ->
+    // iter_cancel_source_ -> filter_col_owner_ -> read_snapshot_.
     std::shared_ptr<const SegmentReadSnapshot> read_snapshot_;
     aligned_vector<char> query_blob_;
     ColumnVectorPtr filter_col_owner_;
     BitsetView filter_bitset_;
     std::unique_ptr<query::Plan> output_plan_;
+    folly::CancellationSource iter_cancel_source_;
+    std::unique_ptr<OpContext> iter_op_ctx_;
+    index::IIndexReaderBasePtr index_reader_;
 
     int64_t total_data_cnt_{0};
     int64_t open_scanned_remote_bytes_{0};

@@ -343,6 +343,7 @@ type OrderedReduceStream struct {
 	topK                      int64                     // Requested candidate window, or group count for Search Group By.
 	chunkBytes                int                       // Reducible-payload byte threshold for output Chunks.
 	chunkMaxHits              int                       // Optional hit-count cap per output Chunk (0 = unlimited).
+	prefillDisabled           bool                      // Disables demand-triggered ChildStreams prefill when true.
 	metricType                string                    // Search metric carried by child and output Chunks.
 	currentQuery              int64                     // Query vector currently being reduced.
 	emittedPerQuery           []int64                   // Number of Units emitted for each query vector.
@@ -450,6 +451,12 @@ func (s *OrderedReduceStream) WithChunkMaxHits(maxHits int) *OrderedReduceStream
 	return s
 }
 
+// WithPrefill enables or disables demand-triggered 1-deep ChildStreams prefill.
+func (s *OrderedReduceStream) WithPrefill(enabled bool) *OrderedReduceStream {
+	s.prefillDisabled = !enabled
+	return s
+}
+
 // Recv returns the next ordered Search Chunk.
 func (s *OrderedReduceStream) Recv() (*internalpb.SearchResults, error) {
 	s.recvMu.Lock()
@@ -520,27 +527,64 @@ func (s *OrderedReduceStream) isChunkReady(outputBuffer *orderedOutputBuffer) bo
 
 func (s *OrderedReduceStream) getReadyBuffers() ([]*orderedChildBuffer, error) {
 	var shouldPrefill func(int) bool
-	if len(s.groupByFieldIDs) == 0 && !s.preserveCandidates && s.currentQuery < s.nq {
-		remainingNeeded := s.topK - s.emittedPerQuery[s.currentQuery]
-		shouldPrefill = func(j int) bool {
-			b := &s.childBuffers[j]
-			if !b.hasUnit() {
-				return false
+	if !s.prefillDisabled && !s.preserveCandidates && s.currentQuery < s.nq {
+		if len(s.groupByFieldIDs) == 0 {
+			remainingNeeded := s.topK - s.emittedPerQuery[s.currentQuery]
+			shouldPrefill = func(j int) bool {
+				b := &s.childBuffers[j]
+				if !b.hasUnit() {
+					return false
+				}
+				front := b.front()
+				if front.queryIndex != s.currentQuery {
+					return false
+				}
+				queryLen := front.data.GetTopks()[s.currentQuery]
+				// Final-batch guard: avoid speculative pulls within one batch of topK.
+				if queryLen <= 0 || remainingNeeded <= queryLen {
+					return false
+				}
+				// Non-grouped active watermark (<= 25% remaining, >= 1 hit consumed):
+				// tighter than 50% so siblings near binomial planTopK means do not
+				// trigger wasted progressive vector_search(scale_factor * k) calls.
+				remaining := int64(b.queryEnd - b.cursor)
+				return remaining < queryLen && remaining <= queryLen/4
 			}
-			front := b.front()
-			if front.queryIndex != s.currentQuery {
-				return false
+		} else {
+			hitLimit := (s.topK - s.groupOffset) * s.groupSize
+			remainingHits := hitLimit - s.emittedPerQuery[s.currentQuery]
+			remainingGroups := s.topK - s.groupCount
+			shouldPrefill = func(j int) bool {
+				b := &s.childBuffers[j]
+				if !b.hasUnit() {
+					return false
+				}
+				front := b.front()
+				if front.queryIndex != s.currentQuery {
+					return false
+				}
+				queryLen := front.data.GetTopks()[s.currentQuery]
+				if queryLen <= 0 {
+					return false
+				}
+				// Final-batch guard: avoid speculative pulls within one batch of completion.
+				if s.groupSize == 1 {
+					if remainingGroups <= queryLen {
+						return false
+					}
+				} else {
+					if remainingHits <= queryLen {
+						return false
+					}
+					// Clause 2: post-lock drain mode under non-strict group_size > 1.
+					if s.groupCount >= s.topK {
+						return true
+					}
+				}
+				// Clause 1: active-sibling <= 50% remaining watermark (>= 1 hit consumed).
+				remaining := int64(b.queryEnd - b.cursor)
+				return remaining < queryLen && remaining <= queryLen/2
 			}
-			queryLen := front.data.GetTopks()[s.currentQuery]
-			// Final-batch guard: avoid speculative pulls within one batch of topK.
-			if queryLen <= 0 || remainingNeeded <= queryLen {
-				return false
-			}
-			// Plain-ANN active watermark (<= 25% remaining, >= 1 hit consumed):
-			// tighter than 50% so siblings near binomial planTopK means do not
-			// trigger wasted progressive vector_search(scale_factor * k) calls.
-			remaining := int64(b.queryEnd - b.cursor)
-			return remaining < queryLen && remaining <= queryLen/4
 		}
 	}
 	err := s.childStreams.ReceiveUntilReadyWithPrefill(

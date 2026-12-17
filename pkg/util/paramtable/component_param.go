@@ -4891,20 +4891,21 @@ type queryNodeConfig struct {
 	ReadAheadPolicy     ParamItem `refreshable:"false"`
 	ChunkCacheWarmingUp ParamItem `refreshable:"true"`
 
-	MaxUnsolvedQueueSize             ParamItem `refreshable:"true"`
-	MaxQueueWaitRatio                ParamItem `refreshable:"true"`
-	MaxQueueWait                     ParamItem `refreshable:"true"`
-	SearchSegmentIteratorBatchSize   ParamItem `refreshable:"true"`
-	SearchSegmentIteratorScaleFactor ParamItem `refreshable:"true"`
-	MaxReadConcurrency               ParamItem `refreshable:"true"`
-	MaxGpuReadConcurrency            ParamItem `refreshable:"false"`
-	MaxGroupNQ                       ParamItem `refreshable:"true"`
-	NQMergeRatio                     ParamItem `refreshable:"true"`
-	MaxDeadlineMergeGap              ParamItem `refreshable:"true"`
-	TopKMergeRatio                   ParamItem `refreshable:"true"`
-	CPURatio                         ParamItem `refreshable:"true"`
-	GracefulStopTimeout              ParamItem `refreshable:"false"`
-	MigrateDataTimeout               ParamItem `refreshable:"false"`
+	MaxUnsolvedQueueSize               ParamItem `refreshable:"true"`
+	MaxQueueWaitRatio                  ParamItem `refreshable:"true"`
+	MaxQueueWait                       ParamItem `refreshable:"true"`
+	SearchSegmentIteratorBatchSize     ParamItem `refreshable:"true"`
+	SearchSegmentIteratorScaleFactor   ParamItem `refreshable:"true"`
+	SearchSegmentIteratorEnablePrefill ParamItem `refreshable:"true"`
+	MaxReadConcurrency                 ParamItem `refreshable:"true"`
+	MaxGpuReadConcurrency              ParamItem `refreshable:"false"`
+	MaxGroupNQ                         ParamItem `refreshable:"true"`
+	NQMergeRatio                       ParamItem `refreshable:"true"`
+	MaxDeadlineMergeGap                ParamItem `refreshable:"true"`
+	TopKMergeRatio                     ParamItem `refreshable:"true"`
+	CPURatio                           ParamItem `refreshable:"true"`
+	GracefulStopTimeout                ParamItem `refreshable:"false"`
+	MigrateDataTimeout                 ParamItem `refreshable:"false"`
 
 	EnableResultZeroCopy ParamItem `refreshable:"true"`
 
@@ -6067,6 +6068,15 @@ Without another eligible replica, the refusal reaches the caller. Tasks labeled 
 		Export:       true,
 	}
 	p.SearchSegmentIteratorScaleFactor.Init(base.mgr)
+
+	p.SearchSegmentIteratorEnablePrefill = ParamItem{
+		Key:          "queryNode.searchSegmentIteratorEnablePrefill",
+		Version:      "3.0.0",
+		DefaultValue: "false",
+		Doc:          "Enable demand-triggered 1-deep ChildStreams prefill inside QueryNode SearchOnViewStream segmentIterator reduction (25% remaining watermark for non-grouped searches; 50% watermark plus post-lock drain for Search Group By).",
+		Export:       true,
+	}
+	p.SearchSegmentIteratorEnablePrefill.Init(base.mgr)
 
 	p.MaxGroupNQ = ParamItem{
 		Key:          "queryNode.grouping.maxNQ",

@@ -2020,6 +2020,15 @@ func (t *SearchTask) consumeSearchResultStream(
 	} else if len(data.GetTopks()) > 0 {
 		data.TopK = data.GetTopks()[len(data.GetTopks())-1]
 	}
+	// Restore strict (score, tie-key) order before regrouping when upstream
+	// progressive pulls or unordered AnnIterators emitted rescued hits out of order.
+	if !preserveCandidates && len(t.orderByFields) == 0 {
+		var err error
+		data, err = sortFinalSearchResultIfNeeded(data, shouldRestoreDistance(scoreInfo.MetricType, scoreInfo.Rewritten))
+		if err != nil {
+			return nil, scoreInfo, err
+		}
+	}
 	// Composite-key aggregation preserves Batch's accepted-hit walk order.
 	if !preserveCandidates && len(groupByFieldIDs) > 0 && (t.aggCtx == nil || len(groupByFieldIDs) == 1) {
 		var err error
@@ -2027,8 +2036,6 @@ func (t *SearchTask) consumeSearchResultStream(
 		if err != nil {
 			return nil, scoreInfo, err
 		}
-	} else if !preserveCandidates && len(groupByFieldIDs) == 0 && len(t.orderByFields) == 0 {
-		data = sortFinalSearchResultIfNeeded(data, shouldRestoreDistance(scoreInfo.MetricType, scoreInfo.Rewritten))
 	}
 	return &milvuspb.SearchResults{
 		Status:  merr.Success(),
@@ -2154,13 +2161,14 @@ func regroupFinalSearchResult(data *schemapb.SearchResultData, groupByFieldIDs [
 }
 
 // sortFinalSearchResultIfNeeded restores per-query (score, tie-key) order when
-// an upstream progressive pull emits a rescued hit out of order. In the common
-// already-sorted case it performs one O(K) pass and returns data unchanged.
-func sortFinalSearchResultIfNeeded(data *schemapb.SearchResultData, smallerIsBetter bool) *schemapb.SearchResultData {
+// an upstream progressive pull or unordered AnnIterator emits a rescued hit out
+// of order. In the common already-sorted case it performs one O(K) pass and
+// returns data unchanged.
+func sortFinalSearchResultIfNeeded(data *schemapb.SearchResultData, smallerIsBetter bool) (*schemapb.SearchResultData, error) {
 	scores := data.GetScores()
 	total := int64(len(scores))
 	if total <= 1 || int64(typeutil.GetSizeOfIDs(data.GetIds())) != total {
-		return data
+		return data, nil
 	}
 
 	rowLess := func(a, b int64) bool {
@@ -2178,7 +2186,7 @@ func sortFinalSearchResultIfNeeded(data *schemapb.SearchResultData, smallerIsBet
 	var start int64
 	for _, count := range data.GetTopks() {
 		if count < 0 || start+count > total {
-			return data
+			return data, nil
 		}
 		for row := start + 1; row < start+count; row++ {
 			if rowLess(row, row-1) {
@@ -2192,7 +2200,7 @@ func sortFinalSearchResultIfNeeded(data *schemapb.SearchResultData, smallerIsBet
 		start += count
 	}
 	if !needsSort {
-		return data
+		return data, nil
 	}
 
 	order := make([]int64, total)
@@ -2239,7 +2247,49 @@ func sortFinalSearchResultIfNeeded(data *schemapb.SearchResultData, smallerIsBet
 			sorted.ElementIndices.Data = append(sorted.ElementIndices.Data, data.GetElementIndices().GetData()[rowIdx])
 		}
 	}
-	return sorted
+	if field := data.GetGroupByFieldValue(); field != nil {
+		reordered, err := permuteGroupByFieldData(field, order)
+		if err != nil {
+			return nil, err
+		}
+		sorted.GroupByFieldValue = reordered
+	}
+	if fields := data.GetGroupByFieldValues(); len(fields) > 0 {
+		sorted.GroupByFieldValues = make([]*schemapb.FieldData, 0, len(fields))
+		for _, field := range fields {
+			reordered, err := permuteGroupByFieldData(field, order)
+			if err != nil {
+				return nil, err
+			}
+			sorted.GroupByFieldValues = append(sorted.GroupByFieldValues, reordered)
+		}
+	}
+	return sorted, nil
+}
+
+func permuteGroupByFieldData(field *schemapb.FieldData, order []int64) (*schemapb.FieldData, error) {
+	iter := typeutil.GetDataIterator(field)
+	builder, err := typeutil.NewFieldDataBuilder(field.GetType(), true, len(order))
+	if err != nil {
+		return nil, err
+	}
+	valid := typeutil.GetFieldDataValidData(field)
+	var newValid []bool
+	if len(valid) != 0 {
+		newValid = make([]bool, len(order))
+	}
+	for i, row := range order {
+		builder.Add(iter(int(row)))
+		if len(valid) != 0 {
+			newValid[i] = valid[row]
+		}
+	}
+	out := builder.Build()
+	out.FieldId, out.FieldName = field.GetFieldId(), field.GetFieldName()
+	if len(newValid) != 0 {
+		typeutil.SetFieldDataValidData(out, newValid)
+	}
+	return out, nil
 }
 
 func isEmbeddingListPlaceholderType(pt commonpb.PlaceholderType) bool {

@@ -206,7 +206,10 @@ func (s *Server) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnViewS
 			// Registered after defer tasks.Release() so LIFO closes all native
 			// segment iterators before tasks.Release() runs.
 			defer rs.Close()
-			plainANN := legacyRequest.GetGroupByFieldId() <= 0 && len(legacyRequest.GetGroupByFieldIds()) == 0
+			groupSize := int64(1)
+			if legacyRequest.GetGroupByFieldId() > 0 || len(legacyRequest.GetGroupByFieldIds()) > 0 {
+				groupSize = max(int64(1), legacyRequest.GetGroupSize())
+			}
 			var emittedLastQuery int64
 			for {
 				if waitErr := gate.Wait(); waitErr != nil {
@@ -230,22 +233,28 @@ func (s *Server) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnViewS
 					retErr = err
 					return err
 				}
-				// OrderedReduceStream yields at the final query's topK boundary
-				// and leaves stopping to the caller (search_reduce_stream.go).
-				if plainANN {
-					nq := chunk.GetNumQueries()
-					if nq <= 0 {
-						nq = legacyRequest.GetNq()
-					}
-					topK := chunk.GetTopK()
-					if topK <= 0 {
-						topK = legacyRequest.GetTopk()
-					}
-					if topks := chunk.GetResultData().GetTopks(); nq > 0 && topK > 0 && len(topks) == int(nq) {
-						emittedLastQuery += topks[nq-1]
-						if emittedLastQuery >= topK {
-							return nil
+				// OrderedReduceStream yields at the final query's hit-limit
+				// boundary (topK * groupSize) and leaves stopping to the caller.
+				nq := chunk.GetNumQueries()
+				if nq <= 0 {
+					nq = legacyRequest.GetNq()
+				}
+				topK := chunk.GetTopK()
+				if topK <= 0 {
+					topK = legacyRequest.GetTopk()
+				}
+				if topks := chunk.GetResultData().GetTopks(); nq > 0 && topK > 0 && len(topks) == int(nq) {
+					hitLimit := topK
+					if groupSize > 1 {
+						if hitLimit > (1<<62)/groupSize {
+							hitLimit = 1 << 62
+						} else {
+							hitLimit *= groupSize
 						}
+					}
+					emittedLastQuery += topks[nq-1]
+					if emittedLastQuery >= hitLimit {
+						return nil
 					}
 				}
 			}

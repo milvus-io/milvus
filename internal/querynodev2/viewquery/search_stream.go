@@ -86,48 +86,102 @@ func (s *observedSearchReduceStream) Close() error {
 	return err
 }
 
-func parseEligiblePlainANNSegmentIteratorPlanTopK(task qnview.QNSearchSegmentTask) (int64, bool) {
+type segmentIteratorPlanMeta struct {
+	planTopK  int64
+	isGroupBy bool
+	groupSize int64
+}
+
+func parseEligibleSegmentIteratorRequest(task qnview.QNSearchSegmentTask) (segmentIteratorPlanMeta, bool) {
 	if task.Options.GetFilterOnly() {
-		return 0, false
+		return segmentIteratorPlanMeta{}, false
 	}
 	req := task.Request
 	if req == nil || req.GetIsAdvanced() || len(req.GetSubReqs()) > 0 {
-		return 0, false
+		return segmentIteratorPlanMeta{}, false
 	}
-	if req.GetNq() <= 0 || req.GetTopk() <= 0 || req.GetOffset() > 0 || len(req.GetPlaceholderGroup()) == 0 {
-		return 0, false
-	}
-	if req.GetGroupByFieldId() > 0 || len(req.GetGroupByFieldIds()) > 0 {
-		return 0, false
+	if req.GetNq() <= 0 || req.GetTopk() <= 0 || len(req.GetPlaceholderGroup()) == 0 {
+		return segmentIteratorPlanMeta{}, false
 	}
 	if req.GetIsIterator() || req.GetIsRecallEvaluation() {
-		return 0, false
+		return segmentIteratorPlanMeta{}, false
 	}
 	if len(req.GetSerializedExprPlan()) == 0 {
-		return 0, false
+		return segmentIteratorPlanMeta{}, false
 	}
 	var planNode planpb.PlanNode
 	if err := proto.Unmarshal(req.GetSerializedExprPlan(), &planNode); err != nil {
-		return 0, false
+		return segmentIteratorPlanMeta{}, false
 	}
 	if len(planNode.GetScorers()) > 0 || len(planNode.GetQuerynodeFunctionChains()) > 0 {
-		return 0, false
+		return segmentIteratorPlanMeta{}, false
 	}
-	return planNode.GetVectorAnns().GetQueryInfo().GetTopk(), true
+	vecAnns := planNode.GetVectorAnns()
+	if vecAnns == nil || vecAnns.GetQueryInfo() == nil {
+		return segmentIteratorPlanMeta{}, false
+	}
+	qi := vecAnns.GetQueryInfo()
+	if qi.GetTopk() <= 0 || qi.GetSearchTopkRatio() != 0 || qi.GetRefineTopkRatio() != 0 || qi.GetSearchIteratorV2Info() != nil {
+		return segmentIteratorPlanMeta{}, false
+	}
+	reqGroupBy := req.GetGroupByFieldId() > 0 || len(req.GetGroupByFieldIds()) > 0
+	planGroupBy := qi.GetGroupByFieldId() > 0 || len(qi.GetGroupByFieldIds()) > 0
+	if reqGroupBy != planGroupBy {
+		return segmentIteratorPlanMeta{}, false
+	}
+	if reqGroupBy {
+		groupSize := max(int64(1), req.GetGroupSize())
+		if qi.GetGroupSize() > groupSize {
+			groupSize = qi.GetGroupSize()
+		}
+		if qi.GetStrictGroupSize() && groupSize > 1 {
+			return segmentIteratorPlanMeta{}, false
+		}
+		return segmentIteratorPlanMeta{
+			planTopK:  qi.GetTopk(),
+			isGroupBy: true,
+			groupSize: groupSize,
+		}, true
+	}
+	if req.GetOffset() > 0 {
+		return segmentIteratorPlanMeta{}, false
+	}
+	return segmentIteratorPlanMeta{
+		planTopK:  qi.GetTopk(),
+		isGroupBy: false,
+		groupSize: 1,
+	}, true
 }
 
 func isEligiblePlainANNSegmentIteratorRequest(task qnview.QNSearchSegmentTask) bool {
-	_, ok := parseEligiblePlainANNSegmentIteratorPlanTopK(task)
-	return ok
+	meta, ok := parseEligibleSegmentIteratorRequest(task)
+	return ok && !meta.isGroupBy
 }
 
-func resolveSegmentIteratorBatchSize(fullTopK int64, planTopK int64, cfgBatchSize int64) int64 {
+func resolveSegmentIteratorBatchSize(fullTopK int64, meta segmentIteratorPlanMeta, cfgBatchSize int64) int64 {
 	if cfgBatchSize < 0 || fullTopK <= 0 {
 		return 0
 	}
+	if meta.isGroupBy {
+		if cfgBatchSize == 0 {
+			return 0
+		}
+		maxHits := fullTopK
+		if meta.groupSize > 1 {
+			if maxHits > (1<<62)/meta.groupSize {
+				maxHits = 1 << 62
+			} else {
+				maxHits *= meta.groupSize
+			}
+		}
+		if cfgBatchSize > maxHits {
+			return maxHits
+		}
+		return cfgBatchSize
+	}
 	var batchSize int64
-	if planTopK > 0 && planTopK < fullTopK {
-		batchSize = planTopK
+	if meta.planTopK > 0 && meta.planTopK < fullTopK {
+		batchSize = meta.planTopK
 	} else {
 		batchSize = cfgBatchSize
 	}
@@ -154,16 +208,17 @@ func (e *DirectSegmentTaskExecutor) OpenSearchStream(
 	if cfgBatchSize < 0 || chunkBytes <= 0 || len(tasks) == 0 {
 		return nil, false, nil
 	}
-	planTopK, ok := parseEligiblePlainANNSegmentIteratorPlanTopK(tasks[0])
+	meta, ok := parseEligibleSegmentIteratorRequest(tasks[0])
 	if !ok {
 		return nil, false, nil
 	}
 	fullTopK := tasks[0].Request.GetTopk()
-	batchSize := resolveSegmentIteratorBatchSize(fullTopK, planTopK, cfgBatchSize)
+	batchSize := resolveSegmentIteratorBatchSize(fullTopK, meta, cfgBatchSize)
 	if batchSize <= 0 {
 		return nil, false, nil
 	}
 	scaleFactor := paramtable.Get().QueryNodeCfg.SearchSegmentIteratorScaleFactor.GetAsFloat()
+	enablePrefill := paramtable.Get().QueryNodeCfg.SearchSegmentIteratorEnablePrefill.GetAsBool()
 
 	collection, selected, handles, err := searchExecutionScope(tasks)
 	if err != nil {
@@ -310,29 +365,38 @@ func (e *DirectSegmentTaskExecutor) OpenSearchStream(
 	}
 
 	reduceReq := &internalpb.SearchRequest{
-		Nq:         nq,
-		Topk:       fullTopK,
-		MetricType: metricType,
+		Nq:              nq,
+		Topk:            fullTopK,
+		MetricType:      metricType,
+		GroupByFieldId:  req.GetGroupByFieldId(),
+		GroupByFieldIds: req.GetGroupByFieldIds(),
+		GroupSize:       meta.groupSize,
 	}
 	stream, err := searchreducestream.NewShardReduceStream(reduceReq, children, chunkBytes)
 	if err != nil {
 		closeOpened()
 		return nil, false, err
 	}
-	if ord, ok := stream.(*searchreducestream.OrderedReduceStream); ok && reduce.SearchStreamPullGateEnabled(ctx) {
-		ord.WithChunkMaxHits(int(batchSize))
+	if ord, ok := stream.(*searchreducestream.OrderedReduceStream); ok {
+		ord.WithPrefill(enablePrefill)
+		if reduce.SearchStreamPullGateEnabled(ctx) {
+			ord.WithChunkMaxHits(int(batchSize))
+		}
 	}
 	return &observedSearchReduceStream{
 		ReduceStream: stream,
 		onClose: func(emittedChunks int64) {
-			mlog.Debug(ctx, "plain ANN segment iterator stream done",
+			mlog.Debug(ctx, "search segment iterator stream done",
 				mlog.Int64("collectionID", collID),
 				mlog.Int64("msgID", reqID),
+				mlog.Bool("groupBy", meta.isGroupBy),
+				mlog.Int64("groupSize", meta.groupSize),
 				mlog.Int("segments", len(selected)),
 				mlog.Int64("nq", nq),
 				mlog.Int64("fullTopK", fullTopK),
 				mlog.Int64("batchSize", batchSize),
 				mlog.Float64("scaleFactor", scaleFactor),
+				mlog.Bool("prefill", enablePrefill),
 				mlog.Int64("pullCalls", pullCalls.Load()),
 				mlog.Int64("pulledCandidates", pulledCandidates.Load()),
 				mlog.Int64("eofSegments", eofSegments.Load()),

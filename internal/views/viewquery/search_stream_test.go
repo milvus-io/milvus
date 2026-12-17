@@ -1355,3 +1355,105 @@ func TestSearchOnViewStreamPullCreditsPacingAndFallback(t *testing.T) {
 		require.ErrorIs(t, err, io.EOF)
 	})
 }
+
+func TestSearchOnViewStreamGroupByStopsAtTopKTimesGroupSize(t *testing.T) {
+	const topK = int64(2)
+	const groupSize = int64(2)
+	var segPulls atomic.Int32
+	leafClosed := make(chan struct{})
+	tasks := &signaledSearchTasks{
+		tasks:    []SearchSegmentTask{struct{}{}},
+		released: make(chan struct{}),
+	}
+	provider := &countingStreamTestProvider{
+		streamTestProvider: streamTestProvider{searchTasks: tasks},
+	}
+	scheduler := &fakeStreamSearchScheduler{
+		openFn: func(ctx context.Context, _ SearchSegmentTasks, chunkBytes int) (searchreducestream.ReduceStream, bool, error) {
+			leaf := reduce.NewSegmentIterator(
+				ctx,
+				func(context.Context) (*internalpb.SearchResults, error) {
+					n := segPulls.Add(1)
+					if n > 10 {
+						return nil, io.EOF
+					}
+					base := int64(n-1) * 4
+					pks := []int64{base + 1, base + 2, base + 3, base + 4}
+					scores := []float32{float32(100 - base), float32(99 - base), float32(98 - base), float32(97 - base)}
+					groups := []int64{1, 1, 2, 2}
+					return &internalpb.SearchResults{
+						Status:     merr.Success(),
+						MetricType: "IP",
+						NumQueries: 1,
+						TopK:       topK,
+						ResultData: &schemapb.SearchResultData{
+							NumQueries: 1,
+							TopK:       topK,
+							Topks:      []int64{4},
+							Ids:        &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: pks}}},
+							Scores:     scores,
+							GroupByFieldValues: []*schemapb.FieldData{{
+								Type:      schemapb.DataType_Int64,
+								FieldId:   101,
+								FieldName: "grp",
+								Field: &schemapb.FieldData_Scalars{
+									Scalars: &schemapb.ScalarField{
+										Data: &schemapb.ScalarField_LongData{
+											LongData: &schemapb.LongArray{Data: groups},
+										},
+									},
+								},
+							}},
+						},
+					}, nil
+				},
+				func() error {
+					close(leafClosed)
+					return nil
+				},
+				nil,
+			)
+			raw, err := searchreducestream.NewShardReduceStream(
+				&internalpb.SearchRequest{
+					Nq:              1,
+					Topk:            topK,
+					MetricType:      "IP",
+					GroupByFieldIds: []int64{101},
+					GroupSize:       groupSize,
+				},
+				[]searchreducestream.ReduceStream{leaf},
+				chunkBytes,
+			)
+			if err != nil {
+				return nil, false, err
+			}
+			return raw, true, nil
+		},
+	}
+
+	client, cleanup := startSearchStreamTestServer(t, NewServer(provider, scheduler))
+	defer cleanup()
+
+	req := streamTestRequest()
+	req.LegacyReq.Nq = 1
+	req.LegacyReq.Topk = topK
+	req.LegacyReq.GroupByFieldIds = []int64{101}
+	req.LegacyReq.GroupSize = groupSize
+	req.LegacyReq.IsIterator = false
+	req.StreamChunkBytes = 256 * 1024
+
+	stream, err := reduce.NewSearchGRPCReduceStream(t.Context(), client, req)
+	require.NoError(t, err)
+	defer stream.Close()
+
+	c1 := recvSearchStreamChunk(t, stream)
+	require.Equal(t, []int64{1, 2, 3, 4}, c1.GetResultData().GetIds().GetIntId().GetData())
+	_, err = stream.Recv()
+	require.ErrorIs(t, err, io.EOF)
+	select {
+	case <-leafClosed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server did not close GroupBy leaf iterator after reaching topK*groupSize")
+	}
+	require.Equal(t, int32(1), segPulls.Load(), "server must stop at topK*groupSize without pulling remaining chunks")
+}

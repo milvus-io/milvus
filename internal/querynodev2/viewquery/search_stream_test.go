@@ -85,6 +85,76 @@ func TestIsEligiblePlainANNSegmentIteratorRequest(t *testing.T) {
 	groupBy.GroupByFieldId = 102
 	assert.False(t, isEligiblePlainANNSegmentIteratorRequest(qnview.QNSearchSegmentTask{Request: groupBy}))
 
+	groupByPlan := mustMarshalPlanNode(t, &planpb.PlanNode{
+		Node: &planpb.PlanNode_VectorAnns{
+			VectorAnns: &planpb.VectorANNS{
+				VectorType: planpb.VectorType_FloatVector,
+				FieldId:    101,
+				QueryInfo: &planpb.QueryInfo{
+					Topk:           10,
+					MetricType:     "L2",
+					RoundDecimal:   -1,
+					GroupByFieldId: 102,
+					GroupSize:      2,
+				},
+			},
+		},
+	})
+	groupBy.GroupSize = 2
+	groupBy.SerializedExprPlan = groupByPlan
+	meta, ok := parseEligibleSegmentIteratorRequest(qnview.QNSearchSegmentTask{Request: groupBy})
+	assert.True(t, ok)
+	assert.True(t, meta.isGroupBy)
+	assert.Equal(t, int64(2), meta.groupSize)
+
+	strictSinglePlan := mustMarshalPlanNode(t, &planpb.PlanNode{
+		Node: &planpb.PlanNode_VectorAnns{
+			VectorAnns: &planpb.VectorANNS{
+				VectorType: planpb.VectorType_FloatVector,
+				FieldId:    101,
+				QueryInfo: &planpb.QueryInfo{
+					Topk:            10,
+					MetricType:      "L2",
+					RoundDecimal:    -1,
+					GroupByFieldId:  102,
+					GroupSize:       1,
+					StrictGroupSize: true,
+				},
+			},
+		},
+	})
+	strictSingle := baseReq()
+	strictSingle.GroupByFieldId = 102
+	strictSingle.GroupSize = 1
+	strictSingle.SerializedExprPlan = strictSinglePlan
+	meta, ok = parseEligibleSegmentIteratorRequest(qnview.QNSearchSegmentTask{Request: strictSingle})
+	assert.True(t, ok)
+	assert.True(t, meta.isGroupBy)
+	assert.Equal(t, int64(1), meta.groupSize)
+
+	strictMultiPlan := mustMarshalPlanNode(t, &planpb.PlanNode{
+		Node: &planpb.PlanNode_VectorAnns{
+			VectorAnns: &planpb.VectorANNS{
+				VectorType: planpb.VectorType_FloatVector,
+				FieldId:    101,
+				QueryInfo: &planpb.QueryInfo{
+					Topk:            10,
+					MetricType:      "L2",
+					RoundDecimal:    -1,
+					GroupByFieldId:  102,
+					GroupSize:       2,
+					StrictGroupSize: true,
+				},
+			},
+		},
+	})
+	strictMulti := baseReq()
+	strictMulti.GroupByFieldId = 102
+	strictMulti.GroupSize = 2
+	strictMulti.SerializedExprPlan = strictMultiPlan
+	_, ok = parseEligibleSegmentIteratorRequest(qnview.QNSearchSegmentTask{Request: strictMulti})
+	assert.False(t, ok)
+
 	iterReq := baseReq()
 	iterReq.IsIterator = true
 	assert.False(t, isEligiblePlainANNSegmentIteratorRequest(qnview.QNSearchSegmentTask{Request: iterReq}))
@@ -107,12 +177,21 @@ func TestIsEligiblePlainANNSegmentIteratorRequest(t *testing.T) {
 }
 
 func TestResolveSegmentIteratorBatchSize(t *testing.T) {
-	assert.Equal(t, int64(2400), resolveSegmentIteratorBatchSize(10000, 2400, 0))
-	assert.Equal(t, int64(2400), resolveSegmentIteratorBatchSize(10000, 2400, 100))
-	assert.Equal(t, int64(0), resolveSegmentIteratorBatchSize(10000, 2400, -1))
-	assert.Equal(t, int64(0), resolveSegmentIteratorBatchSize(10000, 10000, 0))
-	assert.Equal(t, int64(64), resolveSegmentIteratorBatchSize(10000, 10000, 64))
-	assert.Equal(t, int64(100), resolveSegmentIteratorBatchSize(100, 100, 500))
+	plain := func(planTopK int64) segmentIteratorPlanMeta {
+		return segmentIteratorPlanMeta{planTopK: planTopK, isGroupBy: false, groupSize: 1}
+	}
+	assert.Equal(t, int64(2400), resolveSegmentIteratorBatchSize(10000, plain(2400), 0))
+	assert.Equal(t, int64(2400), resolveSegmentIteratorBatchSize(10000, plain(2400), 100))
+	assert.Equal(t, int64(0), resolveSegmentIteratorBatchSize(10000, plain(2400), -1))
+	assert.Equal(t, int64(0), resolveSegmentIteratorBatchSize(10000, plain(10000), 0))
+	assert.Equal(t, int64(64), resolveSegmentIteratorBatchSize(10000, plain(10000), 64))
+	assert.Equal(t, int64(100), resolveSegmentIteratorBatchSize(100, plain(100), 500))
+
+	gb := segmentIteratorPlanMeta{planTopK: 50, isGroupBy: true, groupSize: 3}
+	assert.Equal(t, int64(0), resolveSegmentIteratorBatchSize(50, gb, 0))
+	assert.Equal(t, int64(0), resolveSegmentIteratorBatchSize(50, gb, -1))
+	assert.Equal(t, int64(32), resolveSegmentIteratorBatchSize(50, gb, 32))
+	assert.Equal(t, int64(150), resolveSegmentIteratorBatchSize(50, gb, 500))
 }
 
 func TestOpenSearchStreamDisabledByDefault(t *testing.T) {
@@ -120,6 +199,7 @@ func TestOpenSearchStreamDisabledByDefault(t *testing.T) {
 	cfg := paramtable.Get()
 	assert.Equal(t, int64(0), cfg.QueryNodeCfg.SearchSegmentIteratorBatchSize.GetAsInt64())
 	assert.Equal(t, 5.0, cfg.QueryNodeCfg.SearchSegmentIteratorScaleFactor.GetAsFloat())
+	assert.False(t, cfg.QueryNodeCfg.SearchSegmentIteratorEnablePrefill.GetAsBool())
 
 	handle := &releaseCountingHandle{
 		fakeSealedSegmentHandle: fakeSealedSegmentHandle{
