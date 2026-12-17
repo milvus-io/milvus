@@ -550,6 +550,50 @@ func TestUnOrderedReduceStreamMergesGroupedChunks(t *testing.T) {
 	require.Equal(t, 1, childB.closeCount())
 }
 
+func TestGroupedQueryChunkingByLevel(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "group", DataType: schemapb.DataType_Int64},
+		{FieldID: 101, Name: "value", DataType: schemapb.DataType_Int64},
+	}}
+	request := &internalpb.RetrieveRequest{
+		GroupByFieldIds: []int64{100},
+		Aggregates:      []*planpb.Aggregate{{Op: planpb.AggregateOp_count, FieldId: 101}},
+	}
+	for _, tc := range []struct {
+		name  string
+		build func(*internalpb.RetrieveRequest, *schemapb.CollectionSchema, []ReduceStream, int) (ReduceStream, error)
+		rows  []int
+	}{
+		{"ordinary", NewReduceStream, []int{1, 1, 1}},
+		{"shard", NewShardReduceStream, []int{1, 1, 1}},
+		{"final", NewFinalReduceStream, []int{3}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := newGroupQueryTestChunk([]int64{1, 2, 3}, []int64{5, 6, 7})
+			input.AllRetrieveCount, input.ScannedTotalBytes = 18, 64
+			child := &queryTestStream{recv: []queryTestRecv{{chunk: input}}}
+			stream, err := tc.build(request, schema, []ReduceStream{child}, 1)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, stream.Close()) })
+			for i, rows := range tc.rows {
+				chunk, err := stream.Recv()
+				require.NoError(t, err)
+				require.Equal(t, rows, queryutil.GetRowCount(chunk))
+				if i == 0 {
+					require.EqualValues(t, 18, chunk.GetAllRetrieveCount())
+					require.EqualValues(t, 64, chunk.GetScannedTotalBytes())
+				} else {
+					require.Zero(t, chunk.GetAllRetrieveCount())
+					require.Zero(t, chunk.GetScannedTotalBytes())
+				}
+			}
+			_, err = stream.Recv()
+			require.ErrorIs(t, err, io.EOF)
+			require.Equal(t, 1, child.closeCount())
+		})
+	}
+}
+
 func TestUnOrderedReduceStreamEmptyChildren(t *testing.T) {
 	for _, test := range []struct {
 		name        string

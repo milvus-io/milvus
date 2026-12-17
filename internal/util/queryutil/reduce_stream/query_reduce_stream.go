@@ -243,6 +243,26 @@ func NewReduceStream(
 	return stream, nil
 }
 
+// NewFinalReduceStream combines vchannel results for the in-process Proxy
+// consumer. Grouped reduction already materializes every group before the
+// first Recv. Hand off that result intact so the next reducer sees a single
+// merged input and can skip rebuilding the group map.
+func NewFinalReduceStream(
+	request *internalpb.RetrieveRequest,
+	schema *schemapb.CollectionSchema,
+	childStreams []ReduceStream,
+	chunkBytes int,
+) (ReduceStream, error) {
+	stream, err := NewReduceStream(request, schema, childStreams, chunkBytes)
+	if err != nil {
+		return nil, err
+	}
+	if grouped, ok := stream.(*UnOrderedReduceStream); ok && grouped.outputBuffer != nil {
+		grouped.emitMergedGroups = true
+	}
+	return stream, nil
+}
+
 // NewShardReduceStream resolves worker duplicate PKs by timestamp.
 // ORDER BY drains workers before sorting because a later version can change rank.
 func NewShardReduceStream(request *internalpb.RetrieveRequest, schema *schemapb.CollectionSchema, childStreams []ReduceStream, chunkBytes int) (ReduceStream, error) {
@@ -531,6 +551,8 @@ type UnOrderedReduceStream struct {
 	outputBuffer *agg.GroupAggBuffer                               // Query Group By: accumulates partials by group; nil for global aggregation.
 	chunkBytes   int                                               // Reducible-payload byte threshold for output Chunks.
 
+	emitMergedGroups bool // Only the final, local GROUP BY result bypasses chunk splitting.
+
 	outputChunks []*internalpb.RetrieveResults // Partial aggregate Chunks prepared after all children drain.
 	outputIndex  int                           // Index of the next prepared Chunk.
 	metadata     *internalpb.RetrieveResults   // Metadata accumulated from child Chunks.
@@ -628,9 +650,13 @@ func (s *UnOrderedReduceStream) Recv() (*internalpb.RetrieveResults, error) {
 		}
 		result.Status = merr.Success()
 		s.attachMetadata(result)
-		s.outputChunks, err = SplitRetrieveResult(result, s.chunkBytes)
-		if err != nil {
-			return nil, s.fail(err)
+		if s.emitMergedGroups {
+			s.outputChunks = []*internalpb.RetrieveResults{result}
+		} else {
+			s.outputChunks, err = SplitRetrieveResult(result, s.chunkBytes)
+			if err != nil {
+				return nil, s.fail(err)
+			}
 		}
 		s.reducer = nil
 		s.outputBuffer = nil

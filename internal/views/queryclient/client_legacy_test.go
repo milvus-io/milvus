@@ -661,9 +661,10 @@ func TestLegacyClientQueryReducesGroupedVChannelStreams(t *testing.T) {
 	shardA := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 	shardB := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_1_100v1"}
 	queryNode := qviews.NewQueryNode(11)
-	groupChunk := func(groups, counts []int64) *internalpb.RetrieveResults {
+	groupChunk := func(groups, counts []int64, total int64) *internalpb.RetrieveResults {
 		return &internalpb.RetrieveResults{
-			Status: merr.Success(),
+			Status:           merr.Success(),
+			AllRetrieveCount: total,
 			FieldsData: []*schemapb.FieldData{
 				{
 					Type:    schemapb.DataType_Int64,
@@ -690,8 +691,8 @@ func TestLegacyClientQueryReducesGroupedVChannelStreams(t *testing.T) {
 			shardB.VChannel: legacyQueryPlan(shardB, queryNode),
 		}},
 		&legacyServiceClient{queryResults: map[string]*internalpb.RetrieveResults{
-			shardA.VChannel: groupChunk([]int64{1, 2}, []int64{2, 3}),
-			shardB.VChannel: groupChunk([]int64{1, 3}, []int64{5, 6}),
+			shardA.VChannel: groupChunk([]int64{1, 2}, []int64{2, 3}, 5),
+			shardB.VChannel: groupChunk([]int64{1, 3}, []int64{5, 6}, 11),
 		}},
 		&legacyResolver{vchannels: []string{shardA.VChannel, shardB.VChannel}},
 	)
@@ -700,11 +701,14 @@ func TestLegacyClientQueryReducesGroupedVChannelStreams(t *testing.T) {
 		{FieldID: 101, Name: "count", DataType: schemapb.DataType_Int64},
 	}}
 
-	result, err := client.Legacy().Query(context.Background(), &LegacyQueryRequest{
-		AllowStreaming: true, ReduceStreamChunkBytes: 1 << 20,
+	// Force each shard to emit one group per chunk. The final in-process
+	// stream should still return all merged groups in a single result.
+	result, err := client.Legacy().Query(t.Context(), &LegacyQueryRequest{
+		AllowStreaming: true, ReduceStreamChunkBytes: 1,
 		Schema: schema,
 		Req: &internalpb.RetrieveRequest{
 			CollectionID:    100,
+			Limit:           typeutil.Unlimited,
 			GroupByFieldIds: []int64{100},
 			Aggregates: []*planpb.Aggregate{
 				{Op: planpb.AggregateOp_count, FieldId: 101},
@@ -715,10 +719,16 @@ func TestLegacyClientQueryReducesGroupedVChannelStreams(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, result.Results)
 	require.Len(t, result.Plans, 2)
+	require.NotNil(t, result.Stream)
+	t.Cleanup(func() { require.NoError(t, result.Stream.Close()) })
 	chunk, err := result.Stream.Recv()
 	require.NoError(t, err)
+	require.EqualValues(t, 16, chunk.GetAllRetrieveCount())
+	require.Len(t, chunk.GetFieldsData(), 2)
 	groups := chunk.GetFieldsData()[0].GetScalars().GetLongData().GetData()
 	counts := chunk.GetFieldsData()[1].GetScalars().GetLongData().GetData()
+	require.Len(t, groups, 3)
+	require.Len(t, counts, len(groups))
 	actual := make(map[int64]int64, len(groups))
 	for i, group := range groups {
 		actual[group] = counts[i]

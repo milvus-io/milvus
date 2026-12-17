@@ -60,9 +60,11 @@ retains its reducible data. The byte threshold `B` sums independently encoded
 Unit fields, excluding result metadata and transport framing; it is not exact
 message size or heap usage. Append a complete Unit before checking `B`: 80 + 30
 bytes with `B=100` emits 110 bytes. A Unit larger than `B` is emitted alone,
-flushing existing output first. gRPC message limits remain independent.
+flushing existing output first. The final in-process Query GROUP BY handoff
+keeps the merged groups together in one result, regardless of `B`. Worker
+and vchannel chunking and gRPC message limits remain unchanged.
 See [Search sizing](../../../internal/util/searchutil/reduce_stream/search_reduce_stream.go#L224) and
-[Query splitting](../../../internal/util/queryutil/reduce_stream/query_reduce_stream.go#L726).
+[Query splitting](../../../internal/util/queryutil/reduce_stream/query_reduce_stream.go#L786).
 
 ### Reduction and Lifecycle
 
@@ -228,6 +230,7 @@ searchreducestream.NewReduceStream(request, childStreams, chunkBytes)
 searchreducestream.NewShardReduceStream(request, childStreams, chunkBytes)
 queryreducestream.NewReduceStream(request, schema, childStreams, chunkBytes)
 queryreducestream.NewShardReduceStream(request, schema, childStreams, chunkBytes)
+queryreducestream.NewFinalReduceStream(request, schema, childStreams, chunkBytes)
 ```
 
 `NewShardReduceStream` enables the vchannel-level duplicate policy. The final
@@ -236,7 +239,7 @@ grouping or aggregation is requested; other eligible Query requests use `Ordered
 Eligible Search candidate reduction uses `OrderedReduceStream`, including Search
 Group By. Hybrid is decomposed before the factory, not merged as one ANN request.
 Sources: [Search factories](../../../internal/util/searchutil/reduce_stream/search_reduce_stream.go#L369),
-[Query factories](../../../internal/util/queryutil/reduce_stream/query_reduce_stream.go#L224).
+[Query factories](../../../internal/util/queryutil/reduce_stream/query_reduce_stream.go#L202).
 
 | Owner | Owned objects and responsibility |
 | --- | --- |
@@ -463,14 +466,14 @@ provides `PK=7, timestamp=10` at the end of one Chunk, while another input Chunk
 contains `PK=7, timestamp=20`. The shard reducer continues resolving that PK
 before emitting it. A replacement can change both row bytes and element indexes;
 if it becomes oversized, it is retained and emitted alone on the next call.
-Source: [Query Recv](../../../internal/util/queryutil/reduce_stream/query_reduce_stream.go#L286).
+Source: [Query Recv](../../../internal/util/queryutil/reduce_stream/query_reduce_stream.go#L284).
 
 For `element_filter`, one Unit is still one document row with all matched indexes.
 The requested page length counts elements, not document rows. Proxy assembles
 complete Units, then the existing pagination logic trims the element-index list.
 Nullable scalar/vector validity and element-level flags must survive splitting,
 merging and output assembly. Sources:
-[element validation](../../../internal/util/queryutil/reduce_stream/query_reduce_stream.go#L174),
+[element validation](../../../internal/util/queryutil/reduce_stream/query_reduce_stream.go#L150),
 [Proxy consumption](../../../internal/proxy/dql/task_query.go#L1386).
 
 QueryScan uses the same PK-ordered reduction. Computed columns stay in
@@ -491,7 +494,7 @@ add a separate correctness boundary: when `ShouldStopWhenDrained(reduceType)` is
 true and a drained child reported `HasMoreResult`, the reducer ends this page
 rather than skipping that child's unseen later rows. `HasMoreResult` describes
 rows outside the child's current result, not whether another Chunk is in flight.
-See [getReadyBuffers](../../../internal/util/queryutil/reduce_stream/query_reduce_stream.go#L407).
+See [getReadyBuffers](../../../internal/util/queryutil/reduce_stream/query_reduce_stream.go#L419).
 
 Plain Query ORDER BY cannot emit worker heads immediately. Sorting by another
 column can separate old and new versions of one PK, invalidating rows already
@@ -656,7 +659,10 @@ Recv():
             reduced = outputBuffer.Result()
         result = reducer.EncodePartial(reduced)
         attachMetadata(result)
-        outputChunks = SplitRetrieveResult(result, chunkBytes)
+        if emitMergedGroups:
+            outputChunks = [result]
+        else:
+            outputChunks = SplitRetrieveResult(result, chunkBytes)
         release reducer and outputBuffer
     if outputIndex < len(outputChunks):
         return outputChunks[outputIndex++] and release that stored reference
@@ -665,11 +671,15 @@ Recv():
 
 Every accepted Buffer's grouped rows are consumed, not just one key/value pair.
 `DecodePartial(..., 0)` avoids counting retrieval metadata again through the
-aggregate Buffer; the stream separately combines metadata. The current
-implementation materializes grouped output and its Chunk list after draining,
-so the grouped path is not bounded by one outgoing Chunk in memory.
-Sources: [group Recv](../../../internal/util/queryutil/reduce_stream/query_reduce_stream.go#L553),
-[GroupAggBuffer](../../../internal/agg/aggregate_reducer.go#L338).
+aggregate Buffer; the stream separately combines metadata. The vchannel
+reducer splits the materialized groups into Chunks after draining. Only
+`NewFinalReduceStream` sets `emitMergedGroups` for grouped queries. It passes
+the already merged columns to QueryTask in one local result. This avoids a
+copy for splitting and lets the group reducer reuse its single-input path
+when QueryTask forwards the result for finalization. The group count limit
+and Proxy output quota still apply.
+Sources: [group Recv](../../../internal/util/queryutil/reduce_stream/query_reduce_stream.go#L592),
+[GroupAggBuffer](../../../internal/agg/aggregate_reducer.go#L360).
 
 ```text
 worker partials --> vchannel map --> EncodePartial --> final map
@@ -796,7 +806,7 @@ existing aggregation rule; there is no new generic sum-every-field operation.
 Query `HasMoreResult` is retained after a child's Buffer empties. EOF terminates
 the current stream result, not necessarily the entire logical SDK iterator.
 Sources: [Search metadata](../../../internal/util/searchutil/reduce_stream/search_reduce_stream.go#L552),
-[Query metadata](../../../internal/util/queryutil/reduce_stream/query_reduce_stream.go#L453).
+[Query metadata](../../../internal/util/queryutil/reduce_stream/query_reduce_stream.go#L480).
 
 #### Close and cancellation
 
@@ -825,7 +835,7 @@ does not close the shared `grpc.ClientConn`. Natural reducer completion also
 closes its children. Sources:
 [scheduler cleanup](../../../internal/util/reduce/reduce_stream.go#L196),
 [Search Close](../../../internal/util/searchutil/reduce_stream/search_reduce_stream.go#L925),
-[Query Close](../../../internal/util/queryutil/reduce_stream/query_reduce_stream.go#L815),
+[Query Close](../../../internal/util/queryutil/reduce_stream/query_reduce_stream.go#L881),
 [RPC Close](../../../internal/util/reduce/grpc_reduce_stream.go#L163).
 
 #### Retry ownership
@@ -994,8 +1004,9 @@ Its final PK-validation set grows with received vchannel candidates. This path
 does not have a Chunk-bytes-times-child-count memory bound; it trades early output
 for correct timestamp resolution and retains Batch's intermediate output quota.
 
-Group maps grow with distinct keys; their complete encoded output and Chunk list
-are additional materialization. Group By + ORDER BY also retains every merged
+Group maps grow with distinct keys. Both reduction levels materialize the
+encoded groups, and the vchannel level also builds a Chunk list.
+Group By + ORDER BY also retains every merged
 group in QueryTask before sorting; its existing output-size guard still applies
 to that collection. Oversized Units can exceed `B`. Standard output
 quotas and gRPC message limits are independent of the Chunk threshold. Tests of
@@ -1008,7 +1019,7 @@ cap transport run-ahead. No application credit coordination, static-window tunin
 control or low-watermark prefetch is introduced by this feature. Sources:
 [worker materialization](../../../internal/views/viewquery/server.go#L155),
 [output references](../../../internal/util/searchutil/reduce_stream/search_reduce_stream.go#L46),
-[group output](../../../internal/util/queryutil/reduce_stream/query_reduce_stream.go#L553).
+[group output](../../../internal/util/queryutil/reduce_stream/query_reduce_stream.go#L592).
 
 ### 12. Validation and Deferred Work
 
