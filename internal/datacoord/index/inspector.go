@@ -507,6 +507,13 @@ func (i *IndexInspector) estimateIndexFieldSize(ctx context.Context, coll *meta.
 // segments in meta. Builds for dropped field indexes also need to reach the
 // scheduler so it can cancel them and let GC reclaim their artifacts.
 func (i *IndexInspector) reloadFromMeta() {
+	// The scheduler is already running. An Unissued build can be visited
+	// before the InProgress builds that occupy all available slots.
+	if gate, ok := i.scheduler.(interface{ BeginIndexRecovery() func() }); ok {
+		finish := gate.BeginIndexRecovery()
+		defer finish()
+	}
+
 	// Historical JSON flat tasks also reach the scheduler so it can retire
 	// pending work without admitting new physical builds.
 	i.indexMeta.rangeSegmentIndexesBySegment(func(segIndex *model.SegmentIndex) bool {

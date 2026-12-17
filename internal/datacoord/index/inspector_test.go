@@ -134,6 +134,16 @@ func TestIndexInspector_inspect(t *testing.T) {
 	})
 }
 
+type recoveryScheduler struct {
+	*task.MockGlobalScheduler
+	recovering bool
+}
+
+func (s *recoveryScheduler) BeginIndexRecovery() func() {
+	s.recovering = true
+	return func() { s.recovering = false }
+}
+
 func TestIndexInspector_ReloadFromMeta(t *testing.T) {
 	pt := paramtable.Get()
 	workerSlotKey := pt.DataNodeCfg.WorkerSlotUnit.Key
@@ -145,7 +155,7 @@ func TestIndexInspector_ReloadFromMeta(t *testing.T) {
 
 	ctx := context.Background()
 	notifyChan := make(chan int64, 1)
-	scheduler := task.NewMockGlobalScheduler(t)
+	scheduler := &recoveryScheduler{MockGlobalScheduler: task.NewMockGlobalScheduler(t)}
 	alloc := allocator.NewMockAllocator(t)
 	handler := meta.NewNMockHandler(t)
 	storage := mocks.NewChunkManager(t)
@@ -204,9 +214,11 @@ func TestIndexInspector_ReloadFromMeta(t *testing.T) {
 	}
 
 	scheduler.EXPECT().Enqueue(mock.Anything).Run(func(scheduled task.Task) {
+		assert.True(t, scheduler.recovering)
 		assert.Equal(t, int64(4), scheduled.GetTaskSlot())
 	}).Return()
 	inspector.reloadFromMeta()
+	assert.False(t, scheduler.recovering)
 }
 
 // A notification round takes only the notified segments, deduplicated; the

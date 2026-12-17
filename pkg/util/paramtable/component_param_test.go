@@ -338,6 +338,23 @@ func TestComponentParam_DataCoordBumpSchemaVersionCompactionParams(t *testing.T)
 	assert.EqualValues(t, 1, params.DataCoordCfg.BumpSchemaVersionCompactionSlotUsage.GetAsInt64())
 }
 
+func TestComponentParam_MaxInProgressIndexTasks(t *testing.T) {
+	Init()
+	params := Get()
+	limit := &params.DataCoordCfg.MaxInProgressIndexTasks
+	require.Equal(t, "dataCoord.scheduler.maxInProgressIndexTasks", limit.Key)
+	field, ok := reflect.TypeOf(params.DataCoordCfg).FieldByName("MaxInProgressIndexTasks")
+	require.True(t, ok)
+	assert.Equal(t, "true", field.Tag.Get("refreshable"))
+	t.Cleanup(func() { params.Reset(limit.Key) })
+
+	assert.Zero(t, limit.GetAsInt())
+	for _, value := range []int{8, 2, 0, -1} {
+		require.NoError(t, params.Save(limit.Key, fmt.Sprint(value)))
+		assert.Equal(t, value, limit.GetAsInt())
+	}
+}
+
 func TestComponentParam_DataCoordSnapshotExportMaxConcurrentJobs(t *testing.T) {
 	Init()
 	params := Get()
