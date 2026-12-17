@@ -36,10 +36,12 @@ type blockIndex struct {
 
 type diskSegment struct {
 	owner     *Buffer
+	budget    *DiskBudget
 	entry     *list.Element
 	file      *os.File
 	through   uint64
 	size      int64
+	charged   int64
 	blocks    []blockIndex
 	vchannels []string
 	// Only the single flush worker writes the dictionary. Readers snapshot
@@ -72,8 +74,13 @@ func endConfirmedID(msgs []message.ImmutableMessage) message.MessageID {
 }
 
 func (s *diskSegment) release() {
-	if s.refs.Add(-1) == 0 && s.file != nil {
-		_ = s.file.Close()
+	if s.refs.Add(-1) == 0 {
+		if s.file != nil {
+			_ = s.file.Close()
+		}
+		if s.budget != nil && s.charged > 0 {
+			s.budget.release(s.charged)
+		}
 	}
 }
 
@@ -253,7 +260,7 @@ func (d *diskSpillStore) retire(s *diskSegment) {
 	}
 	if s.file != nil {
 		d.size -= s.size
-		d.budget.remove(s)
+		d.budget.detach(s)
 	}
 	if s.heldBytes > 0 {
 		s.owner.memoryBytes -= s.heldBytes
@@ -261,11 +268,11 @@ func (d *diskSpillStore) retire(s *diskSegment) {
 	}
 }
 
-func (d *diskSpillStore) pruneLocked(floor uint64, discard bool) []*diskSegment {
+func (d *diskSpillStore) pruneLocked(floor uint64, discardFiles, closed bool) []*diskSegment {
 	var retired []*diskSegment
 	keep := d.segments[:0]
 	for _, s := range d.segments {
-		if !discard && s.through > floor {
+		if !closed && s.through > floor && (!discardFiles || s.file == nil) {
 			keep = append(keep, s)
 		} else {
 			d.retire(s)

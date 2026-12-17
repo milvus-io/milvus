@@ -27,15 +27,24 @@ func (d *DiskBudget) add(s *diskSegment, n int64) {
 	if s.entry == nil {
 		s.entry = d.fifo.PushBack(s)
 	}
+	s.budget = d
+	s.charged += n
 	d.used += n
 }
 
-func (d *DiskBudget) remove(s *diskSegment) {
+func (d *DiskBudget) detach(s *diskSegment) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.fifo.Remove(s.entry)
-	s.entry = nil
-	d.used -= s.size
+	if s.entry != nil {
+		d.fifo.Remove(s.entry)
+		s.entry = nil
+	}
+}
+
+func (d *DiskBudget) release(n int64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.used -= n
 }
 
 func (d *DiskBudget) evict() {

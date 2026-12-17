@@ -22,6 +22,7 @@ type RecoveryCursor struct {
 	barrier        message.ImmutableMessage
 	txns           *utility.TxnBuffer
 	tombstones     *utility.TxnTombstones
+	writer         bool
 	captureBarrier bool
 }
 
@@ -229,7 +230,7 @@ func (b *Buffer) Pin(writer bool) (*RecoveryCursor, uint64, error) {
 	if b.closed {
 		return nil, 0, io.EOF
 	}
-	c := &RecoveryCursor{buffer: b, through: b.floor, captureBarrier: writer}
+	c := &RecoveryCursor{buffer: b, through: b.floor, writer: writer, captureBarrier: writer}
 	b.cursors[c] = struct{}{}
 	return c, b.floor, nil
 }

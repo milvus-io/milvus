@@ -117,19 +117,19 @@ func (b *Buffer) Observe(batch []message.ImmutableMessage, through uint64) {
 	b.through = through
 	b.notifyLocked()
 	b.truncateLocked()
-	for b.cacheEnabled && len(b.tail) > 0 && b.memoryBytes > b.maxBytes {
-		b.spillLocked()
-	}
 	b.mu.Unlock()
 }
 
 // spillLocked hands off at most two batches, including the one being
 // encoded. A slow disk cannot backpressure the scanner.
-func (b *Buffer) spillLocked() {
+func (b *Buffer) spillLocked(limit uint64) {
 	d := &b.disk
 	var size int64
 	n := 0
 	for _, m := range b.tail {
+		if m.TimeTick() > limit {
+			break
+		}
 		next := messageBytes(m)
 		if n > 0 && size+next > blockSize {
 			break
@@ -229,6 +229,16 @@ func (b *Buffer) consumedLocked() uint64 {
 	return consumed
 }
 
+func (b *Buffer) writerConsumedLocked() uint64 {
+	consumed := b.through
+	for c := range b.cursors {
+		if c.writer {
+			consumed = min(consumed, c.through)
+		}
+	}
+	return consumed
+}
+
 func (b *Buffer) truncateLocked() {
 	consumed := b.consumedLocked()
 	floor := min(consumed, b.checkpoint)
@@ -243,6 +253,15 @@ func (b *Buffer) truncateLocked() {
 		b.releaseLocked(floor)
 	} else {
 		b.releaseLocked(consumed)
+	}
+	// Enforce the L1 memory bound both in RO cache mode and in RW mode when a
+	// lagging query cursor pins b.tail past records already drained by writers.
+	limit := b.through
+	if !b.cacheEnabled {
+		limit = b.writerConsumedLocked()
+	}
+	for len(b.tail) > 0 && b.memoryBytes > b.maxBytes && b.tail[0].TimeTick() <= limit {
+		b.spillLocked(limit)
 	}
 }
 
@@ -259,7 +278,7 @@ func (b *Buffer) releaseLocked(through uint64) {
 }
 
 func (b *Buffer) pruneAndUnlock() {
-	retired := b.disk.pruneLocked(b.floor, b.closed || !b.cacheEnabled)
+	retired := b.disk.pruneLocked(b.floor, !b.cacheEnabled, b.closed)
 	// A file straddling the checkpoint can outlive its last pin. Recheck
 	// the node quota even if this replica never receives another write.
 	recheck := b.disk.evictionDeferred && b.floor >= b.checkpoint

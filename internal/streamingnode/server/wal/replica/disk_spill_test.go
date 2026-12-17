@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"hash/crc32"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -355,4 +356,50 @@ func TestReplicaEvictionProtectsSparseBlockStraddlingCheckpoint(t *testing.T) {
 	require.EqualValues(t, 15, got[0].TimeTick())
 	require.EqualValues(t, 25, got[1].TimeTick())
 	require.EqualValues(t, 30, got[2].TimeTick())
+}
+
+func TestDiskBudgetHoldsUsedUntilReaderReleases(t *testing.T) {
+	budget := NewDiskBudget(1 << 20)
+	b := NewBuffer(10, WithL1MaxBytes(0), WithDiskBudget(t.TempDir(), 1024, budget))
+	defer b.Close()
+	flushBatch(b, spillMessage(11))
+	require.Greater(t, budget.used, int64(0))
+	charged := budget.used
+
+	c, _, err := b.Pin(false)
+	require.NoError(t, err)
+	defer c.Close()
+
+	entered, release := make(chan struct{}), make(chan struct{})
+	var original func(diskRead, context.Context) ([]message.ImmutableMessage, error)
+	patch := mockey.Mock(diskRead.read).Origin(&original).To(func(r diskRead, ctx context.Context) ([]message.ImmutableMessage, error) {
+		close(entered)
+		<-release
+		return original(r, ctx)
+	}).Build()
+	defer patch.UnPatch()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.Window(t.Context(), 11, "")
+		done <- err
+	}()
+	<-entered
+
+	// Retire and unlink the segment while the cold reader still holds an open fd ref.
+	c.Close()
+	b.TruncateWithID(11, walimplstest.NewTestMessageID(11))
+	require.Empty(t, b.disk.segments)
+	// DiskBudget.used must keep accounting for the unlinked file until refs drops to 0.
+	budget.mu.Lock()
+	usedWhileOpen := budget.used
+	budget.mu.Unlock()
+	require.Equal(t, charged, usedWhileOpen)
+
+	close(release)
+	require.ErrorIs(t, <-done, io.ErrUnexpectedEOF)
+	budget.mu.Lock()
+	usedAfterRelease := budget.used
+	budget.mu.Unlock()
+	require.Zero(t, usedAfterRelease)
 }
