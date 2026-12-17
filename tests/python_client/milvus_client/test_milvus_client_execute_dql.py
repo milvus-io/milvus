@@ -26,7 +26,7 @@ pytestmark = [
 def search(name, **options):
     params = {"anns_field": "v", "data": [[0.2, 0.0]], "limit": 2}
     params.update(options)
-    return pymilvus.DQL.search(name, **params)
+    return pymilvus.SearchRequest(name, **params)
 
 
 def ids(item):
@@ -265,20 +265,27 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
     @pytest.mark.tags(CaseLabel.L1)
     async def test_unsupported_request_types(self, api, docs):
         """S02/N04/N07/N11: reject invalid descriptors before delivering a partial list."""
-        valid = search(docs, timeout=None)
-        for method in ("query", "hybrid_search", "union", "lookup", "subquery"):
-            with pytest.raises(AttributeError):
-                getattr(pymilvus.DQL, method)
+        valid = search(docs)
+        # SearchRequest validates individual fields at construction, before batch preparation.
+        with pytest.raises(TypeError, match="abstract"):
+            pymilvus.DQLRequest(collection_name=docs)
+        with pytest.raises(ParamError, match="ids"):
+            pymilvus.SearchRequest(docs, anns_field="v", ids=[])
+        with pytest.raises(ParamError, match="limit"):
+            search(docs, limit=-1)
+        for timeout in (None, 0, 1):
+            with pytest.raises(TypeError, match="timeout"):
+                search(docs, timeout=timeout)
+
         ann = AnnSearchRequest(data=[[0.2, 0.0]], anns_field="v", param={}, limit=1)
-        empty_ids = pymilvus.DQL.search(docs, anns_field="v", ids=[])
+        missing_input = pymilvus.SearchRequest(docs, anns_field="v")
         for bad, reason in (
             ([], "reqs.*empty"),
             ("text", "reqs.*str"),
             ((i for i in [valid]), "reqs.*generator"),
             ([valid, {}], r"reqs\[1\].*dict"),
             ([valid, ann], r"reqs\[1\].*AnnSearchRequest"),
-            ([pymilvus.DQLRequest()], r"reqs\[0\].*search"),
-            ([valid, empty_ids, valid], "ids"),
+            ([valid, missing_input, valid], "ids.*data"),
         ):
             with pytest.raises(ParamError, match=reason):
                 await execute(api, bad)
@@ -286,9 +293,6 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
             await execute(api, [valid], 2)
         with pytest.raises(ParamError, match="db_name"):
             await execute(api, [valid], db_name="default")
-        for timeout in (0, 1):
-            with pytest.raises(ParamError, match="timeout.*execute_dql"):
-                search(docs, timeout=timeout)
         assert [ids(item) for item in await execute(api, [valid, valid])] == [[[1000, 1001]]] * 2
 
     @pytest.mark.tags(CaseLabel.L1)
@@ -296,7 +300,7 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
         """B05/N13/N14: reverse primary keys must survive the internal vector lookup."""
 
         def pk(*values):
-            return pymilvus.DQL.search(docs, ids=list(values), anns_field="v", limit=1)
+            return pymilvus.SearchRequest(docs, ids=list(values), anns_field="v", limit=1)
 
         valid, duplicate, missing, tail = await execute(
             api, [pk(1007, 1001), pk(1001, 1001), pk(1001, 999999), search(docs)]
@@ -435,12 +439,11 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
         with pytest.raises(MilvusException) as exc:
             main.search(name, data=[a.tobytes()], limit=1)
         assert exc.value.code == 1100 and "BinaryVector" in exc.value.message
-        untyped = pymilvus.DQL.search(name, data=[a.tobytes()], limit=1)
+        untyped = pymilvus.SearchRequest(name, data=[a.tobytes()], limit=1)
         before, bad_type, after = await execute(api, [first, untyped, second])
         assert ids(before) == [[1007]] and ids(after) == [[2003]]
         assert_failed(bad_type, exc.value.code, "Float16Vector", "BinaryVector")
         for bad, reason in (
-            (search(name, limit=-1), "limit"),
             (search(name, ids=[1000]), "ids.*data"),
             (search(name, offset=1, search_params={"offset": 2}), "offset"),
         ):
@@ -520,9 +523,10 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
         client = clients[0]
         q = dict(data=[[0.2, 0.0]], limit=2, anns_field="v", output_fields=["tag"])
         before = client.search(docs, **q)
-        good, bad = client.execute_dql([search(docs, **q), search(docs, data=[[1.0]])])
+        req = search(docs, **q)
+        good, bad = client.execute_dql([req, search(docs, data=[[1.0]])])
         assert_failed(bad, 2032, "dimension")
-        assert good.unwrap()[0] == before[0] == client.search(docs, **q)[0]
+        assert good.unwrap()[0] == before[0] == client.search(req)[0] == client.search(docs, **q)[0]
         assert client.query(docs, filter="id == 1000", output_fields=["tag"])[0]["tag"] == 0
         hits = client.search(docs, ids=[1001, 1000], anns_field="v", limit=1)
         assert [group[0]["id"] for group in hits] == [1001, 1000]
