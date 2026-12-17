@@ -689,9 +689,10 @@ func checkImportDiskQuota(ctx context.Context, job ImportJob, mt *meta.Meta, imp
 	return requestSize, nil
 }
 
-func getPendingProgress(ctx context.Context, jobID int64, importMeta ImportMeta) float32 {
+func getPendingProgress(ctx context.Context, job ImportJob, importMeta ImportMeta) float32 {
+	jobID := job.GetJobID()
 	var preImportingFiles int
-	if job := importMeta.GetJob(ctx, jobID); job != nil && isV3Job(job) {
+	if isV3Job(job) {
 		// V3 creates count-only PreImportTaskV3 tasks while the job is still
 		// Pending; each carries one ImportV3FileStats per covered file.
 		tasks := importMeta.GetTaskByJob(ctx, jobID, WithType(PreImportTaskV3Type))
@@ -704,18 +705,19 @@ func getPendingProgress(ctx context.Context, jobID int64, importMeta ImportMeta)
 			return len(task.GetFileStats())
 		})
 	}
-	totalFiles := len(importMeta.GetJob(ctx, jobID).GetFiles())
+	totalFiles := len(job.GetFiles())
 	if totalFiles == 0 {
 		return 1
 	}
 	return float32(preImportingFiles) / float32(totalFiles)
 }
 
-func getPreImportingProgress(ctx context.Context, jobID int64, importMeta ImportMeta) float32 {
-	tasks := importMeta.GetTaskByJob(ctx, jobID, WithType(PreImportTaskType))
-	if job := importMeta.GetJob(ctx, jobID); job != nil && isV3Job(job) {
-		tasks = importMeta.GetTaskByJob(ctx, jobID, WithType(PreImportTaskV3Type))
+func getPreImportingProgress(ctx context.Context, job ImportJob, importMeta ImportMeta) float32 {
+	taskType := PreImportTaskType
+	if isV3Job(job) {
+		taskType = PreImportTaskV3Type
 	}
+	tasks := importMeta.GetTaskByJob(ctx, job.GetJobID(), WithType(taskType))
 	completedTasks := lo.Filter(tasks, func(task ImportTask, _ int) bool {
 		return task.GetState() == datapb.ImportTaskStateV2_Completed
 	})
@@ -736,9 +738,9 @@ func getReshardProgress(ctx context.Context, jobID int64, importMeta ImportMeta)
 	return float32(len(completedTasks)) / float32(len(tasks))
 }
 
-func getImportRowsInfo(ctx context.Context, jobID int64, importMeta ImportMeta, mt *meta.Meta) (importedRows, totalRows int64) {
-	job := importMeta.GetJob(ctx, jobID)
-	if job != nil && isV3Job(job) {
+func getImportRowsInfo(ctx context.Context, job ImportJob, importMeta ImportMeta, mt *meta.Meta) (importedRows, totalRows int64) {
+	jobID := job.GetJobID()
+	if isV3Job(job) {
 		tasks := importMeta.GetTaskByJob(ctx, jobID, WithType(ImportTaskV3Type))
 		segmentIDs := make([]int64, 0)
 		for _, generic := range tasks {
@@ -764,8 +766,8 @@ func getImportRowsInfo(ctx context.Context, jobID int64, importMeta ImportMeta, 
 	return importedRows, totalRows
 }
 
-func getImportingProgress(ctx context.Context, jobID int64, importMeta ImportMeta, mt *meta.Meta) (float32, int64, int64) {
-	importedRows, totalRows := getImportRowsInfo(ctx, jobID, importMeta, mt)
+func getImportingProgress(ctx context.Context, job ImportJob, importMeta ImportMeta, mt *meta.Meta) (float32, int64, int64) {
+	importedRows, totalRows := getImportRowsInfo(ctx, job, importMeta, mt)
 	if totalRows == 0 {
 		return 1, importedRows, totalRows
 	}
@@ -793,8 +795,8 @@ func getStatsProgress(ctx context.Context, jobID int64, importMeta ImportMeta, m
 	return float32(doneCnt) / float32(len(targetSegmentIDs))
 }
 
-func getIndexBuildingProgress(ctx context.Context, jobID int64, importMeta ImportMeta, mt *meta.Meta, indexMeta *index.IndexMeta) float32 {
-	job := importMeta.GetJob(ctx, jobID)
+func getIndexBuildingProgress(ctx context.Context, job ImportJob, importMeta ImportMeta, mt *meta.Meta, indexMeta *index.IndexMeta) float32 {
+	jobID := job.GetJobID()
 	if !Params.DataCoordCfg.WaitForIndex.GetAsBool() {
 		return 1
 	}
@@ -851,13 +853,9 @@ func getIndexBuildingProgress(ctx context.Context, jobID int64, importMeta Impor
 // 10%: Completed
 // TODO: Wrap a function to map status to user status.
 // TODO: Save these progress to job instead of recalculating.
-func GetJobProgress(ctx context.Context, jobID int64,
+func GetJobProgress(ctx context.Context, job ImportJob,
 	importMeta ImportMeta, mt *meta.Meta, indexMeta *index.IndexMeta,
 ) (int64, internalpb.ImportJobState, int64, int64, string) {
-	job := importMeta.GetJob(ctx, jobID)
-	if job == nil {
-		return 0, internalpb.ImportJobState_Failed, 0, 0, fmt.Sprintf("import job does not exist, jobID=%d", jobID)
-	}
 	if isV3Job(job) {
 		return getV3JobProgress(ctx, job, importMeta, mt, indexMeta)
 	}
@@ -869,43 +867,43 @@ func getV2JobProgress(ctx context.Context, job ImportJob, importMeta ImportMeta,
 	jobID := job.GetJobID()
 	switch job.GetState() {
 	case internalpb.ImportJobState_Pending:
-		progress := getPendingProgress(ctx, jobID, importMeta)
+		progress := getPendingProgress(ctx, job, importMeta)
 		return int64(progress * 10), internalpb.ImportJobState_Pending, 0, 0, ""
 
 	case internalpb.ImportJobState_PreImporting, internalpb.ImportJobState_AssigningIDRange:
-		progress := getPreImportingProgress(ctx, jobID, importMeta)
+		progress := getPreImportingProgress(ctx, job, importMeta)
 		return 10 + int64(progress*30), internalpb.ImportJobState_Importing, 0, 0, ""
 
 	case internalpb.ImportJobState_Importing:
-		progress, importedRows, totalRows := getImportingProgress(ctx, jobID, importMeta, mt)
+		progress, importedRows, totalRows := getImportingProgress(ctx, job, importMeta, mt)
 		return 10 + 30 + int64(progress*30), internalpb.ImportJobState_Importing, importedRows, totalRows, ""
 
 	case internalpb.ImportJobState_Sorting:
 		progress := getStatsProgress(ctx, jobID, importMeta, mt)
-		_, totalRows := getImportRowsInfo(ctx, jobID, importMeta, mt)
+		_, totalRows := getImportRowsInfo(ctx, job, importMeta, mt)
 		return 10 + 30 + 30 + int64(progress*10), internalpb.ImportJobState_Importing, totalRows, totalRows, ""
 
 	case internalpb.ImportJobState_IndexBuilding:
-		progress := getIndexBuildingProgress(ctx, jobID, importMeta, mt, indexMeta)
-		_, totalRows := getImportRowsInfo(ctx, jobID, importMeta, mt)
+		progress := getIndexBuildingProgress(ctx, job, importMeta, mt, indexMeta)
+		_, totalRows := getImportRowsInfo(ctx, job, importMeta, mt)
 		return 10 + 30 + 30 + 10 + int64(progress*10), internalpb.ImportJobState_Importing, totalRows, totalRows, ""
 
 	case internalpb.ImportJobState_Uncommitted:
-		_, totalRows := getImportRowsInfo(ctx, jobID, importMeta, mt)
+		_, totalRows := getImportRowsInfo(ctx, job, importMeta, mt)
 		if job.GetAutoCommit() {
 			return 99, internalpb.ImportJobState_Importing, totalRows, totalRows, ""
 		}
 		return 99, internalpb.ImportJobState_Uncommitted, totalRows, totalRows, ""
 
 	case internalpb.ImportJobState_Committing:
-		_, totalRows := getImportRowsInfo(ctx, jobID, importMeta, mt)
+		_, totalRows := getImportRowsInfo(ctx, job, importMeta, mt)
 		if job.GetAutoCommit() {
 			return 99, internalpb.ImportJobState_Importing, totalRows, totalRows, ""
 		}
 		return 99, internalpb.ImportJobState_Committing, totalRows, totalRows, ""
 
 	case internalpb.ImportJobState_Completed:
-		_, totalRows := getImportRowsInfo(ctx, jobID, importMeta, mt)
+		_, totalRows := getImportRowsInfo(ctx, job, importMeta, mt)
 		return 100, internalpb.ImportJobState_Completed, totalRows, totalRows, ""
 
 	case internalpb.ImportJobState_Failed:
@@ -919,11 +917,11 @@ func getV3JobProgress(ctx context.Context, job ImportJob, importMeta ImportMeta,
 	jobID := job.GetJobID()
 	switch job.GetState() {
 	case internalpb.ImportJobState_Pending:
-		progress := getPendingProgress(ctx, jobID, importMeta)
+		progress := getPendingProgress(ctx, job, importMeta)
 		return int64(progress * 10), internalpb.ImportJobState_Pending, 0, 0, ""
 
 	case internalpb.ImportJobState_PreImporting, internalpb.ImportJobState_AssigningIDRange:
-		progress := getPreImportingProgress(ctx, jobID, importMeta)
+		progress := getPreImportingProgress(ctx, job, importMeta)
 		return 10 + int64(progress*5), internalpb.ImportJobState_Importing, 0, 0, ""
 
 	case internalpb.ImportJobState_Resharding:
@@ -934,30 +932,30 @@ func getV3JobProgress(ctx context.Context, job ImportJob, importMeta ImportMeta,
 		return 10 + 5 + 30, internalpb.ImportJobState_Importing, 0, 0, ""
 
 	case internalpb.ImportJobState_Importing:
-		progress, importedRows, totalRows := getImportingProgress(ctx, jobID, importMeta, mt)
+		progress, importedRows, totalRows := getImportingProgress(ctx, job, importMeta, mt)
 		return 10 + 5 + 30 + 5 + int64(progress*10), internalpb.ImportJobState_Importing, importedRows, totalRows, ""
 
 	case internalpb.ImportJobState_IndexBuilding:
-		progress := getIndexBuildingProgress(ctx, jobID, importMeta, mt, indexMeta)
-		_, totalRows := getImportRowsInfo(ctx, jobID, importMeta, mt)
+		progress := getIndexBuildingProgress(ctx, job, importMeta, mt, indexMeta)
+		_, totalRows := getImportRowsInfo(ctx, job, importMeta, mt)
 		return 10 + 5 + 30 + 5 + 10 + int64(progress*30), internalpb.ImportJobState_Importing, totalRows, totalRows, ""
 
 	case internalpb.ImportJobState_Uncommitted:
-		_, totalRows := getImportRowsInfo(ctx, jobID, importMeta, mt)
+		_, totalRows := getImportRowsInfo(ctx, job, importMeta, mt)
 		if job.GetAutoCommit() {
 			return 99, internalpb.ImportJobState_Importing, totalRows, totalRows, ""
 		}
 		return 99, internalpb.ImportJobState_Uncommitted, totalRows, totalRows, ""
 
 	case internalpb.ImportJobState_Committing:
-		_, totalRows := getImportRowsInfo(ctx, jobID, importMeta, mt)
+		_, totalRows := getImportRowsInfo(ctx, job, importMeta, mt)
 		if job.GetAutoCommit() {
 			return 99, internalpb.ImportJobState_Importing, totalRows, totalRows, ""
 		}
 		return 99, internalpb.ImportJobState_Committing, totalRows, totalRows, ""
 
 	case internalpb.ImportJobState_Completed:
-		_, totalRows := getImportRowsInfo(ctx, jobID, importMeta, mt)
+		_, totalRows := getImportRowsInfo(ctx, job, importMeta, mt)
 		return 100, internalpb.ImportJobState_Completed, totalRows, totalRows, ""
 
 	case internalpb.ImportJobState_Failed:
@@ -966,12 +964,12 @@ func getV3JobProgress(ctx context.Context, job ImportJob, importMeta ImportMeta,
 	return 0, internalpb.ImportJobState_None, 0, 0, "unknown import job state"
 }
 
-func GetTaskProgresses(ctx context.Context, jobID int64, importMeta ImportMeta, mt *meta.Meta) []*internalpb.ImportTaskProgress {
-	if job := importMeta.GetJob(ctx, jobID); job != nil && isV3Job(job) {
+func GetTaskProgresses(ctx context.Context, job ImportJob, importMeta ImportMeta, mt *meta.Meta) []*internalpb.ImportTaskProgress {
+	if isV3Job(job) {
 		return getV3TaskProgresses(ctx, job, importMeta)
 	}
 	progresses := make([]*internalpb.ImportTaskProgress, 0)
-	tasks := importMeta.GetTaskByJob(ctx, jobID, WithType(ImportTaskType))
+	tasks := importMeta.GetTaskByJob(ctx, job.GetJobID(), WithType(ImportTaskType))
 	for _, task := range tasks {
 		totalRows := lo.SumBy(task.GetFileStats(), func(file *datapb.ImportFileStats) int64 {
 			return file.GetTotalRows()

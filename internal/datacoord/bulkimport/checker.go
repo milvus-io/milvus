@@ -683,11 +683,14 @@ func (c *Checker) CheckImportingJob(job ImportJob) {
 			return
 		}
 	}
-	err := c.ImportMeta.UpdateJob(c.Ctx, job.GetJobID(), UpdateJobState(internalpb.ImportJobState_Sorting))
+	segments := completedImportSegments(c.Meta, tasks)
+	snapshot := ComputeLogicalWriteBytes(job, segments)
+	err := c.ImportMeta.UpdateJob(c.Ctx, job.GetJobID(), snapshot.apply, UpdateJobState(internalpb.ImportJobState_Sorting))
 	if err != nil {
-		log.Warn(c.Ctx, "failed to update job state to Stats", mlog.Err(err))
+		log.Warn(c.Ctx, "failed to update job state to Sorting", mlog.Err(err))
 		return
 	}
+	snapshot.observe(c.Ctx, job)
 	importDuration := job.GetTR().RecordSpan()
 	metrics.ImportJobLatency.WithLabelValues(metrics.ImportStageImport, job.GetVersion().String()).Observe(float64(importDuration.Milliseconds()))
 	log.Info(c.Ctx, "import job import done", mlog.Duration("jobTimeCost/import", importDuration))

@@ -1629,6 +1629,7 @@ message ImportJob {
   // Persisted immediately before attempting the CommitImport broadcast.
   // A timeout or rollback must not reclaim a job whose WAL append may have begun.
   bool commit_broadcast_started = 26;
+  int64 logical_write_bytes = 27;
 }
 
 enum ImportTaskStateV2 {
