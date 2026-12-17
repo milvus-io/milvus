@@ -12,11 +12,12 @@ source scripts/setenv.sh
 export MILVUS_WORK_DIR="$PWD"
 export MILVUS_CMEK_FIXTURE_DIR="$PWD/bin/cmek-fixtures"
 
-go test -race -tags dynamic,test -gcflags="all=-N -l" -count=1 -v \
+go test -p 1 -race -tags dynamic,test -gcflags="all=-N -l" -count=1 -v \
   ./tests/integration/cmek/... -run '^TestKeyPropagation' -timeout 90m
 ```
 
-Use a package path and an entry point from the tables below for a focused run. For example:
+Keep `-p 1` for multi-package runs because each MiniCluster uses proxy port `19530`.
+For a focused run, choose a package and an entry point from the tables below.
 
 ```bash
 go test -race -tags dynamic,test -gcflags="all=-N -l" -count=1 -v \
@@ -134,8 +135,9 @@ uses the new manifest containing the HNSW build.
 Collection cipher contexts are shared by `(EZ, collection)` across native
 collection shells, including StreamingNode growing/recovery resources and
 versioned read bindings. Releasing an older binding must not remove the context
-while another shell still needs it. The first shell acquires the required key;
-the last shell releases the context.
+while another shell still needs it. Each new shell refreshes the keyset, as does
+QueryNode when a View reuses a collection runtime. The last shell releases the
+context.
 
 ## Object discovery and encryption checks
 

@@ -50,7 +50,7 @@ func TestCollectionCipherContextFollowsNativeConsumers(t *testing.T) {
 		require.NoError(t, err)
 		nextView, err := CreateCCollection(cipherCollectionRequest(collectionID, true))
 		require.NoError(t, err)
-		require.Equal(t, 1, registered)
+		require.Equal(t, 3, registered, "each native consumer refreshes the keyset")
 		oldView.Release()
 		require.Zero(t, released)
 		growing.Release()
@@ -59,9 +59,62 @@ func TestCollectionCipherContextFollowsNativeConsumers(t *testing.T) {
 		require.Equal(t, 1, released)
 		fresh, err := CreateCCollection(cipherCollectionRequest(collectionID, false))
 		require.NoError(t, err)
-		require.Equal(t, 2, registered, "a cold reload must reacquire its key")
+		require.Equal(t, 4, registered, "a cold reload must reacquire its key")
 		fresh.Release()
 		require.Equal(t, 2, released)
+	})
+}
+
+func TestCollectionCipherContextRotationWithOverlappingViews(t *testing.T) {
+	mockey.PatchConvey("rotating keys does not change ownership of the native context", t, func() {
+		const id = int64(991907)
+		req := cipherCollectionRequest(id, true)
+		properties := req.Schema.GetProperties()
+		keys := &indexcgopb.StoragePluginContext{EncryptionKey: "K1"}
+		lookup := mockey.Mock(hookutil.GetCollectionPluginContext).Return(keys, nil).Build()
+		var updates []string
+		var updateErr error
+		mockey.Mock(PutOrRefPluginContext).To(func(ez *hookutil.EZ, keyset string) error {
+			require.Equal(t, hookutil.EZ{EzID: 19, CollectionID: id}, *ez)
+			if updateErr != nil {
+				return updateErr
+			}
+			updates = append(updates, keyset)
+			return nil
+		}).Build()
+		unref := mockey.Mock(UnRefPluginContext).Return(nil).Build()
+
+		first, err := CreateCCollection(req)
+		require.NoError(t, err)
+		require.Equal(t, []string{"K1"}, updates)
+		keys.EncryptionKey = "K1,K2"
+		second, err := CreateCCollection(req)
+		require.NoError(t, err)
+		require.Equal(t, []string{"K1", "K1,K2"}, updates)
+
+		keys.EncryptionKey = "K1,K2,K3"
+		require.NoError(t, RefreshCollectionCipherContext(properties, id))
+		require.Equal(t, 3, lookup.Times())
+		require.Equal(t, []string{"K1", "K1,K2", "K1,K2,K3"}, updates)
+
+		updateErr = merr.ErrServiceUnavailable
+		require.ErrorIs(t, RefreshCollectionCipherContext(properties, id), updateErr)
+		failed, err := CreateCCollection(req)
+		require.ErrorIs(t, err, updateErr)
+		require.Nil(t, failed)
+		require.Zero(t, unref.Times())
+		first.Release()
+		require.Zero(t, unref.Times(), "the second View still owns the context")
+		second.Release()
+		require.Equal(t, 1, unref.Times(), "refresh and failed acquire must not retain references")
+		requireNoCipherEntry(t, id)
+
+		lookups := lookup.Times()
+		require.NoError(t, RefreshCollectionCipherContext(properties, id))
+		require.NoError(t, RefreshCollectionCipherContext(nil, id))
+		require.Equal(t, lookups, lookup.Times())
+		require.Equal(t, 1, unref.Times())
+		requireNoCipherEntry(t, id)
 	})
 }
 
@@ -264,7 +317,7 @@ func TestCollectionCipherBlockedLookupAllowsOtherCollections(t *testing.T) {
 func TestCollectionCipherConcurrentFirstAcquire(t *testing.T) {
 	for _, scenario := range []string{"success", "lookup failure", "registration failure"} {
 		t.Run(scenario, func(t *testing.T) {
-			mockey.PatchConvey("a waiter observes completed registration or retries after failure", t, func() {
+			mockey.PatchConvey("a waiter refreshes after the first registration attempt finishes", t, func() {
 				const id = int64(991905)
 				gate := newCipherTestGate()
 				defer gate.finish()
@@ -291,16 +344,15 @@ func TestCollectionCipherConcurrentFirstAcquire(t *testing.T) {
 				if scenario == "success" {
 					require.NoError(t, first.err)
 					first.collection.Release()
-					require.Equal(t, 1, lookup.Times())
 				} else {
 					require.ErrorIs(t, first.err, merr.ErrServiceUnavailable)
 					require.Nil(t, first.collection)
-					require.Equal(t, 2, lookup.Times())
 				}
-				if scenario == "registration failure" {
-					require.Equal(t, 2, register.Times())
-				} else {
+				require.Equal(t, 2, lookup.Times())
+				if scenario == "lookup failure" {
 					require.Equal(t, 1, register.Times())
+				} else {
+					require.Equal(t, 2, register.Times())
 				}
 				require.Zero(t, unref.Times())
 				second.collection.Release()
