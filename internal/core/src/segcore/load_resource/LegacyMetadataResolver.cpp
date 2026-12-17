@@ -241,7 +241,8 @@ LegacyMetadataResolver::Resolve() {
 LegacyMetadataResolver::TextSources
 LegacyMetadataResolver::ResolveTextSources(const LoadDiff& diff,
                                            const Groups& sources_by_group,
-                                           const Backings& planned_raw_heap) {
+                                           const Backings& planned_raw_heap,
+                                           const SealedFieldLayout& fields) {
     const auto on_heap = [&](int64_t id) {
         const auto it = planned_raw_heap.find(FieldId(id));
         return it != planned_raw_heap.end() && it->second;
@@ -250,24 +251,27 @@ LegacyMetadataResolver::ResolveTextSources(const LoadDiff& diff,
     sources.reserve(diff.text_indexes_to_create.size());
     for (int i = 0; i < sources_by_group.size(); ++i) {
         const auto& group = sources_by_group.Get(i);
-        // A heap projection covers retained siblings sharing this descriptor.
-        const bool covered = group.child_fields().empty()
-                                 ? on_heap(group.fieldid())
-                                 : std::any_of(group.child_fields().begin(),
-                                               group.child_fields().end(),
-                                               on_heap);
-        uint64_t bytes = 0;
-        for (const auto& log : group.binlogs()) {
-            bytes = SaturatingAdd(
-                bytes,
-                Nonnegative(log.memory_size() != 0 ? log.memory_size()
-                                                   : log.log_size()));
-        }
+        std::optional<TextSource> source;
         const auto add_source = [&](FieldId id) {
-            if (diff.text_indexes_to_create.contains(id)) {
-                sources[id].push_back(
-                    {static_cast<uint64_t>(i), bytes, covered});
+            if (!diff.text_indexes_to_create.contains(id) ||
+                diff.default_field_policies.contains(id)) {
+                return;
             }
+            if (!source) {
+                ResolvedProjection input;
+                input.group.set_fieldid(group.fieldid());
+                AddSizes(input, group, &fields);
+                // A heap projection covers siblings sharing this descriptor.
+                const bool covered =
+                    group.child_fields().empty()
+                        ? on_heap(group.fieldid())
+                        : std::any_of(group.child_fields().begin(),
+                                      group.child_fields().end(),
+                                      on_heap);
+                source =
+                    TextSource{static_cast<uint64_t>(i), input.bytes, covered};
+            }
+            sources[id].push_back(*source);
         };
         if (group.child_fields().empty()) {
             add_source(FieldId(group.fieldid()));

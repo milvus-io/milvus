@@ -62,7 +62,7 @@ class LoadLocalTextIndexesAction final : public ILoadAction {
         }
         const auto rows = plan.rows;
         auto sources = LegacyMetadataResolver::ResolveTextSources(
-            diff, ctx.supplied, planned_raw_heap);
+            diff, ctx.supplied, planned_raw_heap, fields);
         for (const auto& [id, build] : diff.text_indexes_to_create) {
             const auto& field = fields[id];
             const auto docs =

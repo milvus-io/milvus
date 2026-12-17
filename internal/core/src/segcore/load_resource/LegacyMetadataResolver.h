@@ -55,7 +55,8 @@ class LegacyMetadataResolver {
     static TextSources
     ResolveTextSources(const LoadDiff& diff,
                        const Groups& sources_by_group,
-                       const Backings& planned_raw_heap);
+                       const Backings& planned_raw_heap,
+                       const SealedFieldLayout& fields);
 
  private:
     void

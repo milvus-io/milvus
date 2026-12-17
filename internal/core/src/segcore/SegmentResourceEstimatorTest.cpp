@@ -1095,6 +1095,14 @@ TEST_F(SegmentResourceEstimatorTest,
     EXPECT_EQ(estimate.non_evictable.memory_bytes,
               scratch + resident / 2 + payload);
     EXPECT_EQ(estimate.non_evictable.disk_bytes, payload);
+    auto partial = request;
+    partial.mutable_segments(0)
+        ->mutable_fields(1)
+        ->add_binlogs()
+        ->set_entries_num(6);
+    const auto normalized = EstimateFixtureDiff(partial, target, diff, layout);
+    EXPECT_EQ(normalized.non_evictable.disk_bytes, payload + 6 * 200);
+    EXPECT_EQ(normalized.profile.added_usage.disk_bytes, payload + 6 * 200);
     auto malformed = proto;
     malformed.set_num_of_rows(-1);
     EXPECT_THROW(EstimateLoadDiffResources(
