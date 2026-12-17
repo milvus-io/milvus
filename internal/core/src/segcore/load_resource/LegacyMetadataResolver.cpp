@@ -268,6 +268,8 @@ LegacyMetadataResolver::ResolveTextSources(const LoadDiff& diff,
         }
         return SaturatingMultiply(rows, FallbackFieldWidth(field));
     };
+    // TODO: Have the binlog producer report per-field text bytes and flattened
+    // element counts. A shared file size cannot isolate the indexed payload.
     TextSources sources;
     sources.reserve(diff.text_indexes_to_create.size());
     for (int i = 0; i < sources_by_group.size(); ++i) {
@@ -850,6 +852,9 @@ LegacyMetadataResolver::ResolveSamples(const LoadExternalManifestOp& external) {
                                  sample.bytes ? unsized_rows : projection_rows);
         }
     }
+    // TODO: External refresh must report bytes and field coverage per projection.
+    // An anonymous total cannot distinguish missing fields or split Raw and
+    // Vortex costs across memory and disk.
     if (whole_segment || (has_size && missing.empty())) {
         return;
     }

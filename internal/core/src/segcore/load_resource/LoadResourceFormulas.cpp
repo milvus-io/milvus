@@ -107,6 +107,9 @@ ArtifactBytes(int64_t memory, int64_t encoded, double expansion, bool mmap) {
 
 uint64_t
 FallbackFieldWidth(const FieldMeta& field) {
+    // TODO: Binlog writers and compaction must persist decoded bytes per field.
+    // Schema widths cannot tell us actual array lengths or sparse vector NNZ.
+    // Legacy estimates can understate the actual payload.
     const auto type = field.get_data_type();
     if (IsSparseFloatVectorDataType(type)) {
         return sizeof(std::string_view);
