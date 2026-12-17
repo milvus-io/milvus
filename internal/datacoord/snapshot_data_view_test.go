@@ -19,12 +19,14 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
 	"github.com/milvus-io/milvus/internal/dataview"
+	"github.com/milvus-io/milvus/internal/metastore"
 	streamingcatalog "github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/resource"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -36,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -887,4 +890,243 @@ func TestSnapshotFilesDrainBeforePin(t *testing.T) {
 	release, ok := sm.TryGuardIndexGC(-1)
 	require.True(t, ok)
 	release()
+}
+
+func TestSnapshotPinsBeforeCommitImportAckAll(t *testing.T) {
+	ctx := t.Context()
+	s, catalog, commit := newLegacyImportCommitCallbackTest(t)
+	m := s.meta
+	channels := []string{"v1", "v2"}
+	m.AddCollection(&meta.CollectionInfo{ID: 100, Schema: readinessVectorSchema(), VChannelNames: channels, Partitions: []int64{1}, PartitionIDsByName: map[string]int64{"p": 1}})
+	m.ChunkManager = storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	s.indexMeta = index.NewSegmentIndexMeta(catalog)
+	m.IndexCatalog = s.indexMeta
+	sm, err := snapshot.NewSnapshotMeta(ctx, catalog, m.ChunkManager)
+	require.NoError(t, err)
+	defer sm.Close()
+	s.snapshotMeta = sm
+	s.snapshotManager = snapshot.NewSnapshotManager(m, sm, nil, nil, &ServerHandler{s: s}, nil, nil, nil)
+	s.ddl = newDDLCallbacks(s)
+	// v1 finishes a private Sort before CommitImport. v2 commits its original segment.
+	m.Segments.DropSegment(11)
+	for _, id := range []int64{10, 20} {
+		seg := m.GetSegment(ctx, id).Clone()
+		seg.Level, seg.StorageVersion, seg.IsSorted = datapb.SegmentLevel_L1, storage.StorageV3, id == 20
+		seg.ManifestPath = packed.MarshalManifestPath(filepath.Join(m.ChunkManager.RootPath(), "insert_log", metautil.JoinIDPath(100, 1, id)), 2)
+		m.Segments.SetSegment(id, seg)
+	}
+	_, err = m.CompleteCompactionMutation(ctx, &datapb.CompactionTask{
+		PlanID: 50, Type: datapb.CompactionType_SortCompaction, CollectionID: 100, Schema: readinessVectorSchema(), InputSegments: []int64{10},
+	}, &datapb.CompactionPlanResult{
+		PlanID: 50, Segments: []*datapb.CompactionSegment{{
+			SegmentID: 11, NumOfRows: 1, IsSorted: true, InsertLogs: m.GetSegment(ctx, 10).GetBinlogs(),
+			StorageVersion: storage.StorageV3, Manifest: packed.MarshalManifestPath(filepath.Join(m.ChunkManager.RootPath(), "insert_log/100/1/11"), 2),
+		}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, commonpb.SegmentState_Dropped, m.GetSegment(ctx, 10).GetState())
+	require.Zero(t, m.GetSegment(ctx, 11).GetCommitTimestamp())
+
+	// One shard already has a committed import. The other has no pinned bases.
+	old := admissionSegment(5)
+	old.CollectionID, old.InsertChannel = 100, "v1"
+	old.StorageVersion, old.ManifestPath = storage.StorageV3, packed.MarshalManifestPath(filepath.Join(m.ChunkManager.RootPath(), "insert_log/100/1/5"), 1)
+	old.CommitTimestamp, old.TransformStartAfterTimetick = 140, 140
+	m.Segments.SetSegment(old.ID, old)
+	for i, ch := range channels {
+		tick := commit.Results[ch].TimeTick
+		l0 := anchorL0(int64(30+i), tick+1, tick+10)
+		l0.CollectionID, l0.InsertChannel = 100, ch
+		m.Segments.SetSegment(l0.ID, l0)
+	}
+
+	// Only the durable shard ACKs exist. The flush certificates would otherwise
+	// advance the empty shard past its delete before CommitImport can publish.
+	pending := mockey.Mock(broadcast.PendingCommitImportAckTimeTick).To(func(collectionID, jobID int64, channel string) uint64 {
+		require.EqualValues(t, 100, collectionID)
+		require.EqualValues(t, 1, jobID)
+		return commit.Results[channel].TimeTick
+	}).Build()
+	defer pending.UnPatch()
+	before, err := s.refreshImportDataView(ctx, 100)
+	require.NoError(t, err)
+	before.Deref()
+	view, publish, abort, err := s.dataViewManager.PrepareFlush(ctx, dataview.FlushDataViewEvent{
+		CollectionID: 100, GrowingTransformStarts: map[string]uint64{"v1": 250, "v2": 350},
+	})
+	require.NoError(t, err)
+	defer abort()
+	require.NoError(t, catalog.Update(ctx, metastore.SaveDataView(view)))
+	publish()
+	acks := make(map[string]*message.AppendResult)
+	for _, ch := range channels {
+		ref, err := s.pinBroadcastDataView(ctx, message.MessageTypeCreateSnapshotV2, 100, nil)
+		require.NoError(t, err)
+		defer ref.Deref()
+		tick := commit.Results[ch].TimeTick
+		for _, shard := range ref.DataView().GetShards() {
+			if shard.Vchannel != ch {
+				continue
+			}
+			require.Equal(t, tick, shard.GetGrowingTransformStartAfterTimetick())
+			require.LessOrEqual(t, shard.GetCompactedTransformStartAfterTimetick(), tick)
+			if ch == "v1" {
+				require.Len(t, shard.Partitions, 1)
+				require.Equal(t, []int64{5}, shard.Partitions[0].SegmentIds)
+			} else {
+				require.Empty(t, shard.Partitions)
+				require.Equal(t, tick, shard.GetCompactedTransformStartAfterTimetick())
+			}
+		}
+		acks[ch] = &message.AppendResult{TimeTick: tick + 50, LastConfirmedMessageID: rmq.NewRmqID(int64(tick)), AckDataVersion: ref.Version(), DataView: ref.DataView}
+	}
+	require.True(t, m.GetSegment(ctx, 11).GetIsImporting())
+	require.True(t, m.GetSegment(ctx, 20).GetIsImporting())
+	require.NoError(t, s.ddl.CommitImportV2AckCallback(ctx, commit))
+	sorted := m.GetSegment(ctx, 11)
+	require.Equal(t, commonpb.SegmentState_Flushed, sorted.GetState())
+	require.False(t, sorted.GetIsImporting())
+	require.False(t, sorted.GetIsInvisible())
+	require.False(t, sorted.GetCreatedByCompaction())
+	require.Equal(t, commit.Results["v1"].TimeTick, sorted.GetCommitTimestamp())
+	require.Equal(t, []int64{10}, sorted.GetCompactionFrom())
+	msg := message.NewCreateSnapshotMessageBuilderV2().
+		WithHeader(&message.CreateSnapshotMessageHeader{CollectionId: 100, Name: "after_import", SnapshotId: 42}).
+		WithBody(&message.CreateSnapshotMessageBody{}).WithBroadcast(channels, message.OptBuildBroadcastAckBarrier()).MustBuildBroadcast()
+	require.NoError(t, s.ddl.CreateSnapshotV2AckCallback(ctx, message.BroadcastResultCreateSnapshotMessageV2{
+		Message: message.MustAsBroadcastCreateSnapshotMessageV2(msg), Results: acks,
+	}))
+	data, err := sm.ReadSnapshotDataByID(ctx, 100, "after_import", true, 42)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []int64{5, 11, 20, 30, 31}, data.SegmentIDs)
+	for _, seg := range data.Segments {
+		if seg.GetSegmentLevel() == datapb.SegmentLevel_L0 {
+			require.NotEmpty(t, seg.GetDeltalogs())
+		} else if seg.GetSegmentId() != 5 {
+			require.Equal(t, commit.Results[seg.GetChannelName()].TimeTick, seg.GetCommitTimestamp())
+		}
+	}
+}
+
+func TestSnapshotLateImportEligibility(t *testing.T) {
+	ctx := t.Context()
+	h, cut := anchorFixture(t)
+	m := h.s.meta
+	ref, err := h.s.refreshBroadcastDataView(ctx, 1)
+	require.NoError(t, err)
+	defer ref.Deref()
+	add := func(id int64, edit func(*meta.SegmentInfo)) {
+		seg := admissionSegment(id)
+		seg.CommitTimestamp, seg.StorageVersion, seg.ManifestPath = 80, storage.StorageV3, packed.MarshalManifestPath("import", 3)
+		edit(seg)
+		m.Segments.SetSegment(id, seg)
+	}
+	add(11, func(seg *meta.SegmentInfo) { seg.Binlogs = nil })
+	add(10, func(seg *meta.SegmentInfo) { seg.State = commonpb.SegmentState_Flushing })
+	for i, edit := range []func(*meta.SegmentInfo){
+		func(seg *meta.SegmentInfo) { seg.CommitTimestamp = cut.Timestamp },
+		func(seg *meta.SegmentInfo) { seg.CommitTimestamp = cut.Timestamp + 1 },
+		func(seg *meta.SegmentInfo) { seg.IsImporting = true },
+		func(seg *meta.SegmentInfo) { seg.IsFake = true },
+		func(seg *meta.SegmentInfo) { seg.IsInvisible = true },
+		func(seg *meta.SegmentInfo) { seg.CreatedByCompaction = true },
+		// Public Sort and Mix both normalize the commit fence into row timestamps.
+		func(seg *meta.SegmentInfo) { seg.CommitTimestamp, seg.CompactionFrom = 0, []int64{4} },
+		func(seg *meta.SegmentInfo) {
+			seg.CommitTimestamp, seg.CompactionFrom, seg.CreatedByCompaction = 0, []int64{4, 5}, true
+		},
+		func(seg *meta.SegmentInfo) { seg.PartitionID = 2 },
+		func(seg *meta.SegmentInfo) { seg.InsertChannel = "other" },
+		func(seg *meta.SegmentInfo) { seg.CollectionID = 2 },
+		func(seg *meta.SegmentInfo) { seg.Binlogs, seg.ManifestPath = nil, "" },
+		func(seg *meta.SegmentInfo) { seg.State, seg.Compacted = commonpb.SegmentState_Dropped, true },
+	} {
+		add(int64(i+20), edit)
+	}
+	data, err := snapshotAt(t, h, cut, ref)
+	require.NoError(t, err)
+	require.Equal(t, []int64{10, 11}, data.SegmentIDs)
+	t.Run("candidate changes before locked read", func(t *testing.T) {
+		changed := m.GetSegment(ctx, 10).Clone()
+		changed.CommitTimestamp = cut.Timestamp
+		defer mockey.Mock((*meta.Meta).GetSegment).To(func(mt *meta.Meta, _ context.Context, id int64) *meta.SegmentInfo {
+			if id == 10 {
+				return changed
+			}
+			return mt.Segments.GetSegment(id)
+		}).Build().UnPatch()
+		_, err := snapshotAt(t, h, cut, ref)
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	})
+	for _, edit := range []func(*meta.SegmentInfo){
+		func(seg *meta.SegmentInfo) { seg.StorageVersion = storage.StorageV2 },
+		func(seg *meta.SegmentInfo) { seg.ManifestPath = packed.MarshalManifestPath("import", 0) },
+		func(seg *meta.SegmentInfo) { seg.ManifestPath = "bad" },
+	} {
+		add(12, edit)
+		_, err = snapshotAt(t, h, cut, ref)
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	}
+}
+
+func TestSnapshotLateImportSkipsPinnedLineage(t *testing.T) {
+	h, cut := anchorFixture(t)
+	m := h.s.meta
+	add := func(id int64, parents ...int64) {
+		seg := admissionSegment(id)
+		seg.CommitTimestamp, seg.CompactionFrom = 80, parents
+		seg.StorageVersion, seg.ManifestPath = storage.StorageV3, packed.MarshalManifestPath("import", 1)
+		m.Segments.SetSegment(id, seg)
+	}
+	add(5)
+	ref, err := h.s.refreshBroadcastDataView(t.Context(), 1)
+	require.NoError(t, err)
+	defer ref.Deref()
+	require.Equal(t, []int64{5}, ref.DataView().GetShards()[0].Partitions[0].SegmentIds)
+
+	// The pinned revision wins over both the current ID and its replacements.
+	add(6, 5)
+	add(7, 5)
+	admissionRetire(m, 7)
+	add(8, 7)
+	add(9, 4) // An unrelated import whose original segment was collected.
+	data, err := snapshotAt(t, h, cut, ref)
+	require.NoError(t, err)
+	require.Equal(t, []int64{5, 9}, data.SegmentIDs)
+}
+
+func TestSnapshotLateImportRetirement(t *testing.T) {
+	for _, operation := range []string{"DropPartition", "Truncate", "CompactedBeforePin"} {
+		t.Run(operation, func(t *testing.T) {
+			ctx := t.Context()
+			h, cut := anchorFixture(t)
+			m := h.s.meta
+			seg := admissionSegment(10)
+			seg.IsImporting = true
+			seg.StorageVersion, seg.ManifestPath = storage.StorageV3, packed.MarshalManifestPath("import", 1)
+			m.Segments.SetSegment(10, seg)
+			commit := func() {
+				require.NoError(t, m.UpdateSegmentsInfo(ctx, meta.UpdateCommitTimestamp(10, 70), meta.UpdateIsImporting(10, false)))
+			}
+			if operation == "CompactedBeforePin" {
+				commit()
+				admissionRetire(m, 10)
+			}
+			ref, err := h.s.refreshBroadcastDataView(ctx, 1)
+			require.NoError(t, err)
+			defer ref.Deref()
+			if operation != "CompactedBeforePin" {
+				commit()
+				if operation == "Truncate" {
+					require.NoError(t, m.TruncateChannelByTime(ctx, admissionChannel, 80))
+				} else {
+					require.NoError(t, m.DropPartitionSegmentsAt(ctx, admissionChannel, []int64{1}, 80))
+				}
+			}
+			require.Equal(t, commonpb.SegmentState_Dropped, m.GetSegment(ctx, 10).GetState())
+			data, err := snapshotAt(t, h, cut, ref)
+			require.NoError(t, err)
+			require.Empty(t, data.SegmentIDs)
+		})
+	}
 }

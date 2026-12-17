@@ -37,15 +37,16 @@ StorageV3 bases with positive manifest revisions. Empty shards and shards with
 only L0 are valid. The checks cover visible metadata at admission. A later
 inconsistent or unsupported pinned base prevents publication.
 
-Business ACKs complete in VChannel WAL order. CommitImport publishes the
-shard's imported segments before its ACK. A snapshot waits for a preceding
+Business ACKs complete in VChannel WAL order. CommitImport, TruncateCollection
+and CreateSnapshot have no business AckOnce callback. A coordinator-owned
+CommitImport publishes imported segments in AckAll, which can run after a
+later snapshot pins the shard on a replica. A snapshot waits for a preceding
 asynchronous Restore to publish its target before pinning. The broadcaster
 reconciles DataCoord's loadable projection and pins a collection DataVersion
 for each business channel. It persists that version with the local TimeTick
 and message IDs in the same checkpoint. CChannel schedules the final callback
-in ResourceKey order without pinning data. CreateSnapshot has no business
-AckOnce callback. Duplicate attempts on a shard serialize while other shards
-and the control channel can progress.
+in ResourceKey order without pinning data. Duplicate attempts on a shard
+serialize while other shards and the control channel can progress.
 
 ## Selecting segments in AckAll
 
@@ -58,6 +59,25 @@ If its manifest advanced, resolve indexes and BuildIDs at the pinned revision.
 Keep finished catalog indexes as explicit files only for unchanged columns
 and IDs absent from that revision. Restore recovers delete statistics from
 the copied files. Collection metadata comes from the ordered final callback.
+
+An earlier CommitImport finishes AckAll before CreateSnapshot AckAll. After
+reading the pinned bases, even on an empty shard, the snapshot adds visible
+import bases missing from that shard in ascending SegmentID order. Each must
+belong to a retained partition and have a nonzero local CommitTimestamp
+strictly before the cut. A private Sort before commit retains `CompactionFrom`
+and receives the import timestamp in AckAll. Compactions after commit fold
+that timestamp into the rows and clear `CommitTimestamp`. The scan excludes
+L0, retired inputs and segments created by compaction. A pinned base takes
+precedence over the same ID and any replacement with that pinned ancestor.
+DataCoord rechecks the segment and captures its index tasks under the same
+segment lock, then reads the committed StorageV3 revision.
+
+While the import is pending, `PendingCommitImportAckTimeTick` supplies the
+durable business ACK position. The earliest nonzero fence across the job and
+pending broadcasts bounds W and therefore A. A delete ending after the
+import commit and before the cut remains eligible even if the pinned view
+has no base yet. This requires no wait for CommitImport AckAll in the
+BARRIER or ForcePromote ACK path.
 
 Let A be the shard's pinned `CompactedTransformStartAfterTimeTick`. Include L0
 deltalogs starting before the local cut whose effective end exceeds A or is
@@ -101,11 +121,21 @@ import state, retention time and published snapshot references still apply.
 A segment can advance its manifest without changing its ID. Before selecting
 a CreateSnapshot shard version, DataCoord pins the collection's files in
 SnapshotMeta and drains admitted deletions, including V0 orphans of unknown
-ownership. Each shard holds its own pin. Compaction can still publish new
-revisions. Other barrier messages and ordinary Latest readers acquire no
-snapshot file pins. An uncertain checkpoint write keeps the original pin.
+ownership. Each shard holds its own pin. Already admitted compactions can
+still publish new revisions. Other barrier messages and ordinary Latest
+readers acquire no snapshot file pins. An uncertain checkpoint write keeps
+the original pin.
 On restart, DataCoord reinstates the pins with the exact versions before
 GC starts. Failed acquisitions release their temporary pins.
+
+`HasPendingSnapshot` checks the broadcaster's collection index from primary
+registration or the first replicated ACK through durable TOMBSTONE. During
+that interval, policy selection and admission defer new Mix, L0, clustering,
+force merge and visible segment sort work. These operations could replace
+an imported base or rewrite its manifest before the ordered read. Private
+import and staged output sorts can still prepare an earlier publication.
+Schema version bumps and recovery of in-flight work retain their existing
+paths. Overlapping snapshots keep independent entries in the index.
 
 Queued deletes check local admission at execution. Grouped segment and index
 deletions retain admission through their catalog update. Workers recheck
@@ -125,8 +155,7 @@ version for a live collection fails recovery. Replay never substitutes Latest.
 **Boundary of #56601.** When Mix selects a fallback parent, a retained compacted
 L0 overlapping its uncovered range is included even if the replacement has
 already consumed it. The scan cannot reconstruct inputs collected before the
-first shard pin. Index readiness, compaction policy and
-summary materialization remain unchanged.
+first shard pin. Index readiness and summary materialization remain unchanged.
 
 Old Snapshot WAL messages without Barrier retain their legacy interpretation.
 The deprecated `ack_sync_up` bool is decoded by the common message layer;
@@ -144,8 +173,9 @@ Restore has registered the collection. CreateSnapshot BARRIER preparation
 retries until the local collection is Created and a DataView can be
 published. This includes the asynchronous copy phase in CollectionRestoring.
 
-Truncate guards compaction in AckOnce. Truncate and DropPartition check
-restore state in ordered AckAll before retiring data. CommitImport uses
+The broadcaster's pending TruncateCollection entry guards compaction.
+Truncate and DropPartition check restore state in ordered AckAll before
+retiring data. CommitImport uses
 the local Job's preparation and commit state. Shard ACKs can advance while
 other tasks still have outstanding final callbacks. See
 [retirement and replay](broadcast_ack_module.md#truncate-and-partition-drop).

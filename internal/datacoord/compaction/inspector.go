@@ -537,12 +537,12 @@ type contextCompactionEnqueuer interface {
 }
 
 func enqueueCompaction(ctx context.Context, inspector CompactionInspector, task *datapb.CompactionTask) error {
-	// A truncate may have started since the policy selected the inputs.
+	// A truncate or snapshot can start after the policy selects its inputs.
 	// Single-segment sorts and schema rewrites can be prerequisites of earlier DDL.
 	switch task.GetType() {
 	case datapb.CompactionType_MixCompaction, datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_ClusteringCompaction:
-		if policy.HasPendingTruncate(task.GetCollectionID()) {
-			return merr.WrapErrCompactionPlanConflict("collection has a pending truncate")
+		if policy.HasPendingTruncateOrSnapshot(task.GetCollectionID()) {
+			return merr.WrapErrCompactionPlanConflict("collection has a pending truncate or snapshot")
 		}
 	}
 	if enqueuer, ok := inspector.(contextCompactionEnqueuer); ok {
@@ -635,6 +635,16 @@ func (c *Inspector) newCompactionTask(t *datapb.CompactionTask) (ctask.Compactio
 // recovery path and must never be re-stamped or have its reservations rolled back
 // by EnqueueCompaction's new-task failure handling.
 func (c *Inspector) admitCompactionTask(t *datapb.CompactionTask) (ctask.CompactionTask, error) {
+	// A public sort changes the segment ID and normalizes CommitTimestamp.
+	// Private import and staged group sorts may be needed by an earlier AckAll.
+	if t.GetType() == datapb.CompactionType_SortCompaction && policy.HasPendingSnapshot(t.GetCollectionID()) {
+		for _, id := range t.GetInputSegments() {
+			seg := c.meta.GetSegment(context.TODO(), id)
+			if seg != nil && !seg.GetIsImporting() && !seg.GetIsInvisible() {
+				return nil, merr.WrapErrCompactionPlanConflict("collection has a pending snapshot")
+			}
+		}
+	}
 	task, err := c.newCompactionTask(t)
 	if err != nil {
 		return nil, err
