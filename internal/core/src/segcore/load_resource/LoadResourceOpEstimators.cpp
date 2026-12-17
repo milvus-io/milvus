@@ -496,11 +496,8 @@ struct EstimateOp {
 
     void
     operator()(const LoadJsonStatsOp& op) const {
-        const auto bytes = ArtifactBytes(op.memory_bytes,
-                                         op.encoded_bytes,
-                                         plan.options.json_stats_expansion,
-                                         op.mmap);
-        ledger.AddResident(MemoryDiskBytes::ForBacking(bytes, op.mmap));
+        ledger.AddResident(op.resident);
+        ledger.AddPinnedResident({op.pinned, 0});
     }
 
     void
@@ -555,8 +552,8 @@ EstimatePreparedResourcePlan(const PreparedResourcePlan& plan,
                              const RuntimeLimits& limits) {
     ResourceLedger ledger;
     ledger.AddPinnedResident({plan.lob_path_bytes, 0});
-    ledger.AddPrivateOverhead({plan.json_scratch, 0});
-    ledger.AddNonEvictable({plan.json_scratch, 0});
+    ledger.AddPrivateOverhead(plan.json_scratch);
+    ledger.AddNonEvictable(plan.json_scratch);
     const EstimateOp estimate{plan, limits, ledger};
     for (const auto& op : plan.ops) {
         std::visit(estimate, op);

@@ -301,7 +301,7 @@ TEST_F(SegmentResourceEstimatorTest, EveryLoadOpPreservesLedgerInvariants) {
         LoadTextIndexOp{text, 4096, 0, false, true},
         BuildTextIndexOp{
             text, 128, false, true, false, true, {{0, 1024, false}}},
-        LoadJsonStatsOp{1024, 512, true},
+        LoadJsonStatsOp{{0, 512}, 1024},
         BuildInterimIndexOp{{pk.get()}, {&heap}},
         BuildSystemPkOp{DataType::INT64, false},
         UnknownGroupFallbackOp{&mapped, 1, true, heap.bytes},
@@ -655,6 +655,29 @@ TEST_F(SegmentResourceEstimatorTest, JsonComponentSizesRequireConsistentTotal) {
     EXPECT_EQ(JsonStatsLoadPlan::Prepare(info).shared_index_bytes, 100);
     sizes->set_shredding_bytes(-1);
     EXPECT_EQ(JsonStatsLoadPlan::Prepare(info).metadata_bytes, 0);
+}
+
+TEST_F(SegmentResourceEstimatorTest, JsonStatsMetadataStaysInMemoryWithMmap) {
+    auto entry = std::make_shared<proto::indexcgo::LoadJsonKeyIndexInfo>();
+    entry->set_enable_mmap(true);
+    entry->set_stats_size(100);
+    entry->add_files("meta.json");
+    entry->add_files("shredding_data/0/0");
+    entry->add_files("shared_key_index/0");
+    entry->mutable_sizes()->set_metadata_bytes(10);
+    entry->mutable_sizes()->set_shredding_bytes(60);
+    entry->mutable_sizes()->set_shared_index_bytes(30);
+    for (auto policy : {"sync", "async", "disable"}) {
+        entry->set_warmup_policy(policy);
+        const auto plan = JsonStatsLoadPlan::Prepare(*entry);
+        const auto cost = plan.Estimate(*entry, 0, 1, true);
+        EXPECT_EQ(plan.Estimate(*entry, 0, 1, false).scratch.memory_bytes,
+                  std::string(policy) == "disable" ? 0 : 30);
+        EXPECT_EQ(cost.pinned, 10);
+        EXPECT_EQ(cost.resident.disk_bytes, 90);
+        EXPECT_EQ(cost.scratch.memory_bytes,
+                  std::string(policy) == "sync" ? 30 : 0);
+    }
 }
 
 TEST_F(SegmentResourceEstimatorTest, JsonBatchWidthBoundsScratch) {

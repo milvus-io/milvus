@@ -139,9 +139,8 @@ struct BuildTextIndexOp {
     std::vector<TextSource> sources;
 };
 struct LoadJsonStatsOp {
-    int64_t memory_bytes{0};
-    int64_t encoded_bytes{0};
-    bool mmap{false};
+    MemoryDiskBytes resident;
+    uint64_t pinned;
 };
 struct BuildInterimIndexOp {
     FieldSet fields;
@@ -187,7 +186,7 @@ struct PreparedResourcePlan {
     std::deque<Descriptor> descriptors;
     std::deque<ResolvedProjection> projections;
     uint64_t lob_path_bytes{0};
-    uint64_t json_scratch{0};
+    MemoryDiskBytes json_scratch;
     std::vector<LoadResourceOp> ops;
 };
 

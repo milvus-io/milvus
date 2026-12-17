@@ -14,9 +14,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 #pragma once
 
+#include "common/EasyAssert.h"
+#include "index/LoadResource.h"
+#include "segcore/load_resource/LoadResourceFormulas.h"
+#include "segcore/load_resource/ResourceLedger.h"
 #include "pb/index_cgo_msg.pb.h"
 
 namespace milvus::segcore {
@@ -31,12 +34,56 @@ struct JsonStatsLoadPlan {
         const auto& sizes = info.sizes();
         const auto meta = sizes.metadata_bytes();
         const auto columns = sizes.shredding_bytes();
-        if (meta <= 0 || meta > total || columns < 0 || columns > total - meta ||
+        if (meta <= 0 || meta > total || columns < 0 ||
+            columns > total - meta ||
             sizes.shared_index_bytes() != total - meta - columns) {
             // Legacy BSON readers used the entire artifact as their size hint.
             return {0, 0, total};
         }
         return {meta, columns, sizes.shared_index_bytes()};
+    }
+    struct Cost {
+        load_resource::MemoryDiskBytes resident;
+        uint64_t pinned;
+        load_resource::MemoryDiskBytes scratch;
+    };
+
+    Cost
+    Estimate(const proto::indexcgo::LoadJsonKeyIndexInfo& info,
+             int64_t memory,
+             double expansion,
+             bool background_available) const {
+        using namespace load_resource;
+        const auto total = info.stats_size();
+        const bool mmap = info.enable_mmap();
+        const auto bytes = ArtifactBytes(memory, total, expansion, mmap);
+        const auto meta = std::max<uint64_t>(
+            metadata_bytes, ExpandBytes(metadata_bytes, expansion));
+        const auto payload =
+            std::max<uint64_t>(metadata_bytes ? total - metadata_bytes : 0,
+                               bytes > meta ? bytes - meta : 0);
+        Cost cost{MemoryDiskBytes::ForBacking(payload, mmap), meta, {}};
+        const auto& policy = info.warmup_policy();
+        if (metadata_bytes && shared_index_bytes) {
+            cost.resident.Add({index::kScalarIndexFixedResidentBytes, 0});
+        }
+        if (!info.files_size() || policy == "disable") {
+            return cost;
+        }
+        if (!metadata_bytes) {
+            const auto bound = total > 0 ? total : memory;
+            AssertInfo(bound > 0,
+                       "missing JSON stats size for field {}",
+                       info.fieldid());
+            cost.scratch.memory_bytes = bound;
+        } else if (policy != "async" || !background_available) {
+            // The metadata buffer is released before BSON staging starts.
+            cost.scratch.memory_bytes =
+                mmap ? std::max(metadata_bytes, shared_index_bytes)
+                     : metadata_bytes;
+            cost.scratch.disk_bytes = mmap ? 0 : shared_index_bytes;
+        }
+        return cost;
     }
 };
 }  // namespace milvus::segcore

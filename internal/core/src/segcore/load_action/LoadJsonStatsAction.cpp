@@ -15,8 +15,9 @@
 // limitations under the License.
 
 #include "segcore/load_action/LoadJsonStatsAction.h"
-#include "common/Utils.h"
+#include "segcore/json_stats/JsonStatsLoadPlan.h"
 #include "storage/ThreadPools.h"
+#include "cachinglayer/Manager.h"
 #include "segcore/load_action/LoadEstimateContext.h"
 #include "segcore/load_action/LoadExecutionContext.h"
 
@@ -39,27 +40,26 @@ class LoadJsonStatsAction final : public ILoadAction {
 
     void
     Estimate(LoadEstimateContext& ctx) const override {
-        uint64_t scratch = 0;
+        load_resource::MemoryDiskBytes scratch;
+        auto& cache = cachinglayer::Manager::GetInstance();
+        const bool background =
+            cache.isEvictionEnabled() && cache.GetPrefetchPool();
         const auto& logs = ctx.target.GetJsonKeyStatsLogs();
         for (const auto& [id, load] : files_) {
             const auto it = logs.find(id.get());
             const auto memory = it == logs.end() ? 0 : it->second.memory_size();
-            // An empty policy is resolved from live defaults by the translator.
-            // Only an explicit disable guarantees no staging read.
-            if (load->files_size() > 0 && load->warmup_policy() != "disable") {
-                // Until meta.json has its own size, bound the read buffer
-                // by the encoded input for this field.
-                const auto bytes =
-                    load->stats_size() > 0 ? load->stats_size() : memory;
-                AssertInfo(bytes > 0,
-                           "missing JSON stats size for field {}",
-                           id.get());
-                scratch = SaturatingAdd(scratch, static_cast<uint64_t>(bytes));
-            }
-            ctx.plan.ops.emplace_back(load_resource::LoadJsonStatsOp{
-                memory, load->stats_size(), load->enable_mmap()});
+            const auto cost = JsonStatsLoadPlan::Prepare(*load).Estimate(
+                *load,
+                memory,
+                ctx.plan.options.json_stats_expansion,
+                background);
+            scratch.Add(cost.scratch);
+            ctx.plan.ops.emplace_back(
+                load_resource::LoadJsonStatsOp{cost.resident, cost.pinned});
         }
-        ctx.plan.json_scratch = std::max(ctx.plan.json_scratch, scratch);
+        auto& peak = ctx.plan.json_scratch;
+        peak.memory_bytes = std::max(peak.memory_bytes, scratch.memory_bytes);
+        peak.disk_bytes = std::max(peak.disk_bytes, scratch.disk_bytes);
     }
 
     void
