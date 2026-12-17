@@ -21,7 +21,8 @@
 #include <unordered_map>
 #include <unordered_set>
 
-#include "segcore/SegmentResourceEstimator.h"
+#include "pb/segcore.pb.h"
+#include "segcore/load_resource/ResourceEstimate.h"
 #include "segcore/load_resource/LoadResourceFormulas.h"
 
 namespace milvus::segcore::load_resource {

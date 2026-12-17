@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "segcore/SegmentResourceEstimator.h"
+#include "segcore/load_resource/ResourceEstimate.h"
 
 #include <cstdint>
 #include <optional>

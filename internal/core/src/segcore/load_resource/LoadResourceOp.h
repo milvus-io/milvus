@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "mmap/VortexColumnGroup.h"
+#include "segcore/SegmentLoadInfo.h"
 #include "segcore/load_resource/ResourceLedger.h"
 #include "segcore/storagev1translator/DefaultValueChunkTranslator.h"
 
