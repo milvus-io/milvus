@@ -14,16 +14,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include <atomic>
+#include <functional>
 #include <future>
 #include <memory>
+#include <unordered_set>
 #include <vector>
 
+#include <folly/CancellationToken.h>
 #include <gtest/gtest.h>
 #include <arrow/api.h>
 #include <arrow/filesystem/localfs.h>
 #include <arrow/io/memory.h>
 #include <parquet/arrow/writer.h>
 
+#include "common/OpContext.h"
 #include "milvus-storage/common/constants.h"
 #include "segcore/memory_planner.h"
 #include "storage/KeyRetriever.h"
@@ -42,6 +46,7 @@ struct ReadCounts {
     std::atomic<int> data_reads{0};
     std::atomic<bool> fail_reads{false};
     std::atomic<bool> fail_opens{false};
+    std::function<void()> on_data_read;
 };
 
 class CountedInput : public arrow::io::RandomAccessFile {
@@ -121,6 +126,9 @@ class CountedInput : public arrow::io::RandomAccessFile {
             ++counts_->footer_reads;
         } else {
             ++counts_->data_reads;
+            if (counts_->on_data_read) {
+                counts_->on_data_read();
+            }
         }
         return arrow::Status::OK();
     }
@@ -133,16 +141,21 @@ class CountedInput : public arrow::io::RandomAccessFile {
 class CountedFileSystem : public arrow::fs::SubTreeFileSystem {
  public:
     CountedFileSystem(std::shared_ptr<arrow::Buffer> data, std::string key)
+        : CountedFileSystem(std::move(data),
+                            std::vector<std::string>{std::move(key)}) {
+    }
+    CountedFileSystem(std::shared_ptr<arrow::Buffer> data,
+                      std::vector<std::string> keys)
         : arrow::fs::SubTreeFileSystem(
               "", std::make_shared<arrow::fs::LocalFileSystem>()),
           counts(std::make_shared<ReadCounts>()),
           data_(std::move(data)),
-          key_(std::move(key)) {
+          keys_(keys.begin(), keys.end()) {
     }
     using arrow::fs::SubTreeFileSystem::OpenInputFile;
     arrow::Result<std::shared_ptr<arrow::io::RandomAccessFile>>
     OpenInputFile(const std::string& path) override {
-        if (counts->fail_opens || path != key_) {
+        if (counts->fail_opens || keys_.find(path) == keys_.end()) {
             return arrow::Status::IOError("missing file: ", path);
         }
         ++counts->opens;
@@ -156,7 +169,7 @@ class CountedFileSystem : public arrow::fs::SubTreeFileSystem {
 
  private:
     std::shared_ptr<arrow::Buffer> data_;
-    std::string key_;
+    std::unordered_set<std::string> keys_;
 };
 
 const std::string kKey = "footer-reuse.parquet";
@@ -305,6 +318,129 @@ TEST_F(MemoryPlannerFooterReuseTest, FactoryFailuresKeepContextReusable) {
     ExpectTables(recovered.ValueOrDie(), 2);
     EXPECT_EQ(fs_->counts->footer_reads, footer_reads_);
     EXPECT_EQ(fs_->counts->handles, 0);
+}
+
+TEST_F(MemoryPlannerFooterReuseTest, LoadWithStrategyPreCancelled) {
+    folly::CancellationSource cancel_source;
+    cancel_source.requestCancellation();
+    milvus::OpContext op_ctx(cancel_source.getToken());
+
+    const int opens_before = fs_->counts->opens.load();
+    const int data_reads_before = fs_->counts->data_reads.load();
+    auto channel = std::make_shared<ArrowReaderChannel>(2);
+
+    try {
+        LoadWithStrategy({kKey},
+                         channel,
+                         1024,
+                         std::make_unique<ParallelDegreeSplitStrategy>(1),
+                         {{0, 1, 2}},
+                         fs_,
+                         nullptr,
+                         proto::common::LoadPriority::HIGH,
+                         {prepared_},
+                         &op_ctx);
+        FAIL() << "expected ErrorCode::FollyCancel";
+    } catch (const SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), ErrorCode::FollyCancel);
+    }
+
+    std::shared_ptr<ArrowDataWrapper> wrapper;
+    EXPECT_FALSE(channel->pop(wrapper));
+    EXPECT_EQ(fs_->counts->opens.load(), opens_before);
+    EXPECT_EQ(fs_->counts->data_reads.load(), data_reads_before);
+    EXPECT_EQ(fs_->counts->handles.load(), 0);
+}
+
+TEST_F(MemoryPlannerFooterReuseTest,
+       LoadWithStrategyMidLoadCancelStopsRemainingPreparedFiles) {
+    auto data = MakePackedFile();
+    ASSERT_TRUE(data.ok()) << data.status();
+    const std::vector<std::string> keys = {
+        "file-0.parquet", "file-1.parquet", "file-2.parquet"};
+    auto multi_fs =
+        std::make_shared<CountedFileSystem>(data.ValueOrDie(), keys);
+    PreparedParquetFiles prepared;
+    prepared.reserve(keys.size());
+    for (const auto& key : keys) {
+        auto result = PreparedParquetFile::Open(
+            multi_fs, key, storage::GetReaderProperties());
+        ASSERT_TRUE(result.ok()) << result.status();
+        prepared.push_back(std::move(result).ValueOrDie());
+    }
+    const int opens_after_prepare = multi_fs->counts->opens.load();
+    ASSERT_EQ(opens_after_prepare, 3);
+
+    folly::CancellationSource cancel_source;
+    multi_fs->counts->on_data_read = [&cancel_source]() {
+        cancel_source.requestCancellation();
+    };
+    milvus::OpContext op_ctx(cancel_source.getToken());
+
+    auto channel = std::make_shared<ArrowReaderChannel>(4);
+    try {
+        LoadWithStrategy(keys,
+                         channel,
+                         1024,
+                         std::make_unique<ParallelDegreeSplitStrategy>(1),
+                         {{0}, {0}, {0}},
+                         multi_fs,
+                         nullptr,
+                         proto::common::LoadPriority::HIGH,
+                         prepared,
+                         &op_ctx);
+        FAIL() << "expected ErrorCode::FollyCancel";
+    } catch (const SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), ErrorCode::FollyCancel);
+    }
+
+    // Channel must be closed even on cancellation; only file-0 was opened for read.
+    std::shared_ptr<ArrowDataWrapper> wrapper;
+    while (channel->pop(wrapper)) {
+    }
+    EXPECT_EQ(multi_fs->counts->opens.load() - opens_after_prepare, 1);
+    EXPECT_EQ(multi_fs->counts->handles.load(), 0);
+}
+
+TEST_F(MemoryPlannerFooterReuseTest,
+       LoadWithStrategyMidLoadCancelSkipsUnpreparedFiles) {
+    auto data = MakePackedFile();
+    ASSERT_TRUE(data.ok()) << data.status();
+    const std::vector<std::string> keys = {
+        "file-0.parquet", "file-1.parquet", "file-2.parquet"};
+    auto multi_fs =
+        std::make_shared<CountedFileSystem>(data.ValueOrDie(), keys);
+
+    folly::CancellationSource cancel_source;
+    multi_fs->counts->on_data_read = [&cancel_source]() {
+        cancel_source.requestCancellation();
+    };
+    milvus::OpContext op_ctx(cancel_source.getToken());
+
+    auto channel = std::make_shared<ArrowReaderChannel>(4);
+    try {
+        LoadWithStrategy(keys,
+                         channel,
+                         1024,
+                         std::make_unique<ParallelDegreeSplitStrategy>(1),
+                         {{0}, {0}, {0}},
+                         multi_fs,
+                         nullptr,
+                         proto::common::LoadPriority::HIGH,
+                         {},
+                         &op_ctx);
+        FAIL() << "expected ErrorCode::FollyCancel";
+    } catch (const SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), ErrorCode::FollyCancel);
+    }
+
+    std::shared_ptr<ArrowDataWrapper> wrapper;
+    while (channel->pop(wrapper)) {
+    }
+    // 1 open for file-0 PreparedParquetFile::Open + 1 open for file-0 MakeReader.
+    // file-1 and file-2 must never be opened.
+    EXPECT_EQ(multi_fs->counts->opens.load(), 2);
+    EXPECT_EQ(multi_fs->counts->handles.load(), 0);
 }
 
 }  // namespace

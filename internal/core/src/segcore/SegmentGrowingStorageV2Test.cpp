@@ -41,10 +41,12 @@
 #include "common/EasyAssert.h"
 #include "common/IndexMeta.h"
 #include "common/LoadInfo.h"
+#include "common/OpContext.h"
 #include "common/Schema.h"
 #include "common/TracerBase.h"
 #include "common/Types.h"
 #include "common/protobuf_utils.h"
+#include "folly/CancellationToken.h"
 #include "folly/ScopeGuard.h"
 #include "gtest/gtest.h"
 #include "knowhere/comp/index_param.h"
@@ -578,4 +580,88 @@ TEST_F(TestGrowingStorageV2, TestAllDataTypes) {
     };
     load_info.storage_version = 2;
     segment->LoadFieldData(load_info);
+}
+
+TEST_F(TestGrowingStorageV2, LoadPreCancelledSkipsStorageV1AndV2) {
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    auto vec = schema->AddDebugField(
+        "vec", DataType::VECTOR_FLOAT, 4, knowhere::metric::L2);
+    schema->set_primary_field_id(pk);
+
+    folly::CancellationSource cancel_source;
+    cancel_source.requestCancellation();
+    milvus::OpContext op_ctx(cancel_source.getToken());
+    milvus::tracer::TraceContext trace_ctx;
+
+    // StorageV2 via SegmentGrowingImpl::Load with non-existent binlogs:
+    // cancellation must abort before opening any Parquet file or reserving rows.
+    {
+        auto segment = CreateGrowingSegment(schema, empty_index_meta, 101);
+        milvus::proto::segcore::SegmentLoadInfo load_info;
+        load_info.set_collectionid(1);
+        load_info.set_partitionid(2);
+        load_info.set_segmentid(101);
+        load_info.set_storageversion(STORAGE_V2);
+        load_info.set_num_of_rows(10);
+        auto* field_binlog = load_info.add_binlog_paths();
+        field_binlog->set_fieldid(0);
+        auto* binlog = field_binlog->add_binlogs();
+        binlog->set_entries_num(10);
+        binlog->set_log_path(path_ + "/nonexistent_v2.parquet");
+        segment->SetLoadInfo(load_info);
+
+        try {
+            segment->Load(trace_ctx, &op_ctx);
+            FAIL() << "expected ErrorCode::FollyCancel for StorageV2";
+        } catch (const SegcoreError& e) {
+            EXPECT_EQ(e.get_error_code(), ErrorCode::FollyCancel);
+        }
+        EXPECT_EQ(segment->get_row_count(), 0);
+    }
+
+    // StorageV1 via SegmentGrowingImpl::LoadFieldData with non-existent binlogs:
+    // cancellation must abort before PreInsert or touching remote chunk manager.
+    {
+        auto segment_growing =
+            CreateGrowingSegment(schema, empty_index_meta, 102);
+        auto* segment =
+            dynamic_cast<SegmentGrowingImpl*>(segment_growing.get());
+        ASSERT_NE(segment, nullptr);
+
+        LoadFieldDataInfo load_info;
+        load_info.storage_version = 0;
+        load_info.field_infos = {
+            {RowFieldID.get(),
+             FieldBinlogInfo{RowFieldID.get(),
+                             10,
+                             {10},
+                             {80},
+                             false,
+                             "",
+                             {"/nonexistent_rowid"}}},
+            {TimestampFieldID.get(),
+             FieldBinlogInfo{TimestampFieldID.get(),
+                             10,
+                             {10},
+                             {80},
+                             false,
+                             "",
+                             {"/nonexistent_ts"}}},
+            {pk.get(),
+             FieldBinlogInfo{
+                 pk.get(), 10, {10}, {80}, false, "", {"/nonexistent_pk"}}},
+            {vec.get(),
+             FieldBinlogInfo{
+                 vec.get(), 10, {10}, {160}, false, "", {"/nonexistent_vec"}}},
+        };
+
+        try {
+            segment->LoadFieldData(load_info, &op_ctx);
+            FAIL() << "expected ErrorCode::FollyCancel for StorageV1";
+        } catch (const SegcoreError& e) {
+            EXPECT_EQ(e.get_error_code(), ErrorCode::FollyCancel);
+        }
+        EXPECT_EQ(segment->get_row_count(), 0);
+    }
 }

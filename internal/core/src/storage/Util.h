@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <folly/CancellationToken.h>
 #include <future>
 #include <map>
 #include <memory>
@@ -229,7 +230,8 @@ GetObjectData(
     const std::vector<std::string>& remote_files,
     milvus::ThreadPoolPriority priority = milvus::ThreadPoolPriority::HIGH,
     bool is_field_data = true,
-    std::optional<proto::schema::TypeSchema> array_type = std::nullopt);
+    std::optional<proto::schema::TypeSchema> array_type = std::nullopt,
+    folly::CancellationToken cancel_token = {});
 
 // Helper function to wait for all futures and collect exceptions
 // This ensures all background threads complete before rethrowing exception
