@@ -387,6 +387,16 @@ class PositionedFileWriter {
                  size_t size,
                  folly::CancellationToken token = {});
 
+    // Check alignment only. WriteAt still validates file bounds and state.
+    bool
+    CanWriteWithoutCopy(size_t offset,
+                        const void* data,
+                        size_t size) const noexcept {
+        return !use_direct_io_ ||
+               ((offset | reinterpret_cast<uintptr_t>(data) | size) &
+                FileWriter::ALIGNMENT_MASK) == 0;
+    }
+
     // Resolve the pinned backend before a synchronous caller decides whether
     // to await writes or execute pwrite inline (avoids waiting on its own pool).
     bool
