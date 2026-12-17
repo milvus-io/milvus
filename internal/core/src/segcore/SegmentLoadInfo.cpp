@@ -1093,6 +1093,10 @@ SegmentLoadInfo::ComputeDiffJsonKeyStats(LoadDiff& diff,
         return;
     }
 
+    // TODO: Resolve JSON layout metadata during Prepare, like the segment
+    // manifest. Once builds preserve stable component IDs and versions, diff
+    // shredded column groups and the shared BSON index independently so adding
+    // a JSON path can reuse unchanged components without warming their data.
     const auto expected_format = CurrentJsonStatsDataFormatVersion();
     std::set<FieldId> current_fields;
     for (const auto& [field_id, stats] : GetJsonKeyStatsLogs()) {
