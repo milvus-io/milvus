@@ -309,11 +309,6 @@ class TestExecuteDQLValidation:
     def test_invalid_concurrency_and_connection_reuse(self, endpoint, token, search_targets):
         _, _, other, _ = search_targets
         body = {"requests": [{"search": search_request(other)}]}
-        for value in (-1, 0.5, "1", True, 2**32):
-            rsp = post_search(endpoint, token, "execute_dql", {**body, "maxConcurrency": value})
-            batch = rsp.json()
-            assert_error(batch, 1801, "maxConcurrency")
-            assert "data" not in batch, (value, batch)
         for value in (0, 2**32 - 1):
             items = run_batch(endpoint, token, [search_request(other)], {"maxConcurrency": value})
             assert items[0]["search"]["topks"] == [2, 2]
@@ -321,7 +316,15 @@ class TestExecuteDQLValidation:
         with requests.Session() as session:
             if token:
                 session.headers["Authorization"] = f"Bearer {token}"
+            url = f"{endpoint}/v2/vectordb/entities/execute_dql"
+            for value in (-1, 0.5, "1", True, 2**32):
+                rsp = session.post(url, json={**body, "maxConcurrency": value}, timeout=30)
+                assert rsp.status_code == 200, rsp.text
+                batch = rsp.json()
+                assert_error(batch, 1801, "maxConcurrency")
+                assert "data" not in batch, (value, batch)
             for operation, payload in [
+                ("entities/execute_dql", body),
                 ("entities/search", search_request(other)),
                 ("entities/query", {"collectionName": other, "filter": "id == 21"}),
                 ("collections/describe", {"collectionName": other}),
@@ -332,7 +335,14 @@ class TestExecuteDQLValidation:
                     error = session.post(url, data=b"{", headers={"Content-Type": "application/json"}, timeout=30)
                     assert_error(error.json(), 1801, "json")
                     response = session.post(url, json=payload, timeout=30)
-                    assert response.json()["code"] == 0, response.text
+                    assert response.status_code == 200, response.text
+                    result = response.json()
+                    assert result["code"] == 0, result
+                    if operation == "entities/execute_dql":
+                        (item,) = result["data"]
+                        assert item["code"] == item["search"]["code"] == 0, item
+                        assert item["search"]["topks"] == [2, 2]
+                        assert [int(hit["id"]) for hit in item["search"]["data"]] == [21, 22, 22, 21]
 
     @pytest.mark.tags(CaseLabel.L2)
     def test_mixed_aggregation(self, endpoint, token, search_targets):
@@ -400,7 +410,11 @@ class TestExecuteDQLValidation:
         assert hits == native["data"]
         assert [h["title"] for h in hits] == [None, "faq"]
         assert [h["source"] for h in hits] == ["docs", "faq"]
-        assert all("source" not in h and "vector" not in h for h in result[1]["search"]["data"])
+        projected = result[1]["search"]
+        assert projected["topks"] == [1, 1]
+        assert [int(h["id"]) for h in projected["data"]] == [7, 8]
+        assert [h["title"] for h in projected["data"]] == [None, "faq"]
+        assert all("source" not in h and "vector" not in h for h in projected["data"])
         for op, selector in [("get", {"id": [7, 8]}), ("query", {"filter": "id in [7,8]"})]:
             body = {"collectionName": name, "outputFields": fields, "consistencyLevel": "Strong", **selector}
             data = post_search(endpoint, token, op, body).json()
