@@ -20,7 +20,7 @@ type TransformLogBuffer interface {
 	// Close joins the owned workers after all guards and registrations are released.
 	Close()
 	Bind(view *qviews.QueryViewAtQueryNode) (TransformLogGuard, error)
-	RegisterSegment(ctx context.Context, segment TransformSegment) (TransformRegistration, error)
+	RegisterSegment(ctx context.Context, vchannel string, segment TransformSegment) (TransformRegistration, error)
 }
 
 // TransformLogGuard pins a local TransformLog buffer range for one QueryView
@@ -137,6 +137,9 @@ type SegmentLoadInfoSnapshot struct {
 type PhysicalSegmentLoader interface {
 	// LoadBase returns the physical base and its first private read together.
 	LoadBase(ctx context.Context, info *querypb.SegmentLoadInfo, collection CollectionRuntime) (TransformSegment, segments.ReadState, error)
+	// LoadFromRead initializes an independent delete record from the stored deltas
+	// while sharing a compatible prepared read's column and index handles.
+	LoadFromRead(ctx context.Context, info *querypb.SegmentLoadInfo, collection CollectionRuntime, shared segments.ReadState) (TransformSegment, segments.ReadState, error)
 	PrepareReadState(context.Context, TransformSegment, segments.ReadState, CollectionRuntime, SegmentLoadInfoSnapshot) (segments.ReadState, error)
 	AdoptReadState(TransformSegment, segments.ReadState) error
 }

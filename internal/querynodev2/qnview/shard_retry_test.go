@@ -40,6 +40,10 @@ func (*retryPlanFixture) ResolveVChannels(context.Context, int64) ([]string, err
 	return []string{"p_1v0"}, nil
 }
 
+func (*retryPlanFixture) RefreshVChannels(context.Context, int64) ([]string, error) {
+	return []string{"p_1v0"}, nil
+}
+
 type fixedSubscription struct{ qviews.ReplicaSnapshot }
 
 func (f fixedSubscription) Snapshot() qviews.ReplicaSnapshot { return f.ReplicaSnapshot }
