@@ -148,6 +148,105 @@ class ScalarBuildSessionTest : public ::testing::Test {
             ->CreateReader(nullptr);
     }
 
+    proto::indexcgo::BuildIndexInfo
+    StructScalarInfo(const char* index_type,
+                     int64_t num_rows,
+                     const std::string& name = "items[scores]",
+                     bool nullable = true) const {
+        auto info = Info(DataType::ARRAY, index_type);
+        info.set_num_rows(num_rows);
+        info.set_current_scalar_index_version(6);
+        auto* field = info.mutable_field_schema();
+        field->set_name(name);
+        field->set_nullable(nullable);
+        field->set_element_type(proto::schema::DataType::Int64);
+        field->set_element_nullable(true);
+        return info;
+    }
+
+    struct ManifestFixture {
+        std::string path;
+        std::shared_ptr<milvus_storage::api::Properties> props;
+    };
+
+    ManifestFixture
+    WriteInt64ListManifest(
+        const std::string& dir_suffix,
+        const std::vector<std::optional<std::vector<std::optional<int64_t>>>>&
+            rows,
+        int64_t batch_max_rows = 1024) const {
+        auto value_builder = std::make_shared<arrow::Int64Builder>();
+        arrow::ListBuilder list_builder(arrow::default_memory_pool(),
+                                        value_builder);
+        for (const auto& row : rows) {
+            if (!row.has_value()) {
+                EXPECT_TRUE(list_builder.AppendNull().ok());
+                continue;
+            }
+            EXPECT_TRUE(list_builder.Append().ok());
+            for (const auto& elem : *row) {
+                EXPECT_TRUE(elem.has_value()
+                                ? value_builder->Append(*elem).ok()
+                                : value_builder->AppendNull().ok());
+            }
+        }
+        std::shared_ptr<arrow::Array> list_array;
+        EXPECT_TRUE(list_builder.Finish(&list_array).ok());
+
+        const auto base = root_->Path() + dir_suffix;
+        auto schema = arrow::schema(
+            {arrow::field("101",
+                          list_array->type(),
+                          true,
+                          arrow::key_value_metadata(
+                              {milvus_storage::ARROW_FIELD_ID_KEY}, {"101"}))});
+        auto props = std::make_shared<milvus_storage::api::Properties>();
+        milvus_storage::api::SetValue(
+            *props, PROPERTY_FS_STORAGE_TYPE, LOON_FS_TYPE_LOCAL);
+        milvus_storage::api::SetValue(
+            *props, PROPERTY_FS_ROOT_PATH, kLoonLocalFSRootPath);
+        EXPECT_FALSE(milvus_storage::api::SetValue(
+                         *props,
+                         PROPERTY_READER_RECORD_BATCH_MAX_ROWS,
+                         std::to_string(batch_max_rows).c_str())
+                         .has_value());
+        milvus_storage::api::SetValue(*props,
+                                      PROPERTY_WRITER_POLICY,
+                                      LOON_COLUMN_GROUP_POLICY_SCHEMA_BASED);
+        milvus_storage::api::SetValue(
+            *props, PROPERTY_WRITER_SCHEMA_BASE_PATTERNS, "101");
+        auto policy =
+            milvus_storage::api::ColumnGroupPolicy::create_column_group_policy(
+                props, schema);
+        EXPECT_TRUE(policy.ok()) << policy.status();
+        auto writer = milvus_storage::api::Writer::create(
+            base, schema, std::move(policy).ValueOrDie(), props);
+        for (int64_t start = 0; start < list_array->length();
+             start += batch_max_rows) {
+            auto slice = list_array->Slice(start, batch_max_rows);
+            EXPECT_TRUE(writer
+                            ->write(arrow::RecordBatch::Make(
+                                schema, slice->length(), {slice}))
+                            .ok());
+        }
+        auto groups = writer->close();
+        EXPECT_TRUE(groups.ok()) << groups.status();
+
+        auto fs =
+            AdaptBuildIndexInfo(StructScalarInfo(index::BITMAP_INDEX_TYPE, 0),
+                                BuildPurpose::ScalarIndex)
+                .file_manager_context.fs;
+        auto txn_res =
+            milvus_storage::api::transaction::Transaction::Open(fs, base);
+        EXPECT_TRUE(txn_res.ok()) << txn_res.status();
+        auto txn = std::move(txn_res).ValueOrDie();
+        txn->AppendFiles(*groups.ValueOrDie());
+        auto ver = txn->Commit();
+        EXPECT_TRUE(ver.ok()) << ver.status();
+        return {Config{{"base_path", base}, {"ver", ver.ValueOrDie()}}.dump(),
+                std::move(props)};
+    }
+
     std::shared_ptr<storage::LocalDirectory> root_;
 };
 
@@ -723,13 +822,9 @@ TEST_F(ScalarBuildSessionTest, JsonIndexBuildsWithEmptyValidDocument) {
 }
 
 TEST_F(ScalarBuildSessionTest, RejectTopLevelElementNullableArray) {
-    auto info = Info(DataType::ARRAY, index::BITMAP_INDEX_TYPE);
-    info.set_current_scalar_index_version(6);
-    auto* field = info.mutable_field_schema();
-    field->set_name("scores");
-    field->set_element_type(proto::schema::DataType::Int64);
-    field->set_element_nullable(true);
-    auto prepared = AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex);
+    auto prepared = AdaptBuildIndexInfo(
+        StructScalarInfo(index::BITMAP_INDEX_TYPE, 0, "scores", false),
+        BuildPurpose::ScalarIndex);
     try {
         BuildSession session(std::move(prepared.request),
                              prepared.file_manager_context);
@@ -741,22 +836,14 @@ TEST_F(ScalarBuildSessionTest, RejectTopLevelElementNullableArray) {
 
 TEST_F(ScalarBuildSessionTest,
        MissingHistoricalElementNullableStructSubFieldSkipsEmpty) {
-    auto info = Info(DataType::ARRAY, index::BITMAP_INDEX_TYPE);
-    info.set_num_rows(5);
-    info.set_current_scalar_index_version(6);
-    auto* field = info.mutable_field_schema();
-    field->set_name("items[scores]");
-    field->set_nullable(true);
-    field->set_element_type(proto::schema::DataType::Int64);
-    field->set_element_nullable(true);
-
     // No insert files -> decoded_rows == 0 while expected_rows == 5.
-    auto prepared = AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex);
+    auto prepared =
+        AdaptBuildIndexInfo(StructScalarInfo(index::BITMAP_INDEX_TYPE, 5),
+                            BuildPurpose::ScalarIndex);
     BuildSession session(std::move(prepared.request),
                          prepared.file_manager_context);
     session.BuildFromSource();
-    const auto stats = session.Publish();
-    EXPECT_TRUE(stats.Files().empty());
+    EXPECT_TRUE(session.Publish().Files().empty());
 }
 
 TEST_F(ScalarBuildSessionTest,
@@ -778,110 +865,23 @@ TEST_F(ScalarBuildSessionTest,
     };
     std::vector<std::optional<int64_t>> expected_elements;
     for (const auto& row : rows) {
-        if (!row.has_value()) {
-            continue;
-        }
-        for (const auto& elem : *row) {
-            expected_elements.push_back(elem);
+        if (row.has_value()) {
+            expected_elements.insert(
+                expected_elements.end(), row->begin(), row->end());
         }
     }
 
-    auto value_builder = std::make_shared<arrow::Int64Builder>();
-    arrow::ListBuilder list_builder(arrow::default_memory_pool(),
-                                    value_builder);
-    for (const auto& row : rows) {
-        if (!row.has_value()) {
-            ASSERT_TRUE(list_builder.AppendNull().ok());
-            continue;
-        }
-        ASSERT_TRUE(list_builder.Append().ok());
-        for (const auto& elem : *row) {
-            if (elem.has_value()) {
-                ASSERT_TRUE(value_builder->Append(*elem).ok());
-            } else {
-                ASSERT_TRUE(value_builder->AppendNull().ok());
-            }
-        }
-    }
-    std::shared_ptr<arrow::Array> list_array;
-    ASSERT_TRUE(list_builder.Finish(&list_array).ok());
+    auto manifest = WriteInt64ListManifest(
+        "/manifest-struct-scalar", rows, /*batch_max_rows=*/4);
 
-    const auto base = root_->Path() + "/manifest-struct-scalar";
-    auto schema = arrow::schema(
-        {arrow::field("101",
-                      list_array->type(),
-                      true,
-                      arrow::key_value_metadata(
-                          {milvus_storage::ARROW_FIELD_ID_KEY}, {"101"}))});
-    milvus_storage::api::Properties properties;
-    milvus_storage::api::SetValue(
-        properties, PROPERTY_FS_STORAGE_TYPE, LOON_FS_TYPE_LOCAL);
-    milvus_storage::api::SetValue(
-        properties, PROPERTY_FS_ROOT_PATH, kLoonLocalFSRootPath);
-    ASSERT_FALSE(milvus_storage::api::SetValue(
-                     properties, PROPERTY_READER_RECORD_BATCH_MAX_ROWS, "4")
-                     .has_value());
-    milvus_storage::api::SetValue(properties,
-                                  PROPERTY_WRITER_POLICY,
-                                  LOON_COLUMN_GROUP_POLICY_SCHEMA_BASED);
-    milvus_storage::api::SetValue(
-        properties, PROPERTY_WRITER_SCHEMA_BASE_PATTERNS, "101");
-    auto writer_props =
-        std::make_shared<const milvus_storage::api::Properties>(properties);
-    auto policy =
-        milvus_storage::api::ColumnGroupPolicy::create_column_group_policy(
-            writer_props, schema);
-    ASSERT_TRUE(policy.ok()) << policy.status();
-    auto writer = milvus_storage::api::Writer::create(
-        base, schema, std::move(policy).ValueOrDie(), writer_props);
-    for (int64_t start = 0; start < list_array->length(); start += 4) {
-        auto slice = list_array->Slice(start, 4);
-        ASSERT_TRUE(writer
-                        ->write(arrow::RecordBatch::Make(
-                            schema, slice->length(), {slice}))
-                        .ok());
-    }
-    auto groups = writer->close();
-    ASSERT_TRUE(groups.ok()) << groups.status();
-
-    auto make_info = [&](const char* index_type, int64_t expected_rows) {
-        auto info = Info(DataType::ARRAY, index_type);
-        info.set_num_rows(expected_rows);
-        info.set_current_scalar_index_version(6);
-        auto* field = info.mutable_field_schema();
-        field->set_name("items[scores]");
-        field->set_nullable(true);
-        field->set_element_type(proto::schema::DataType::Int64);
-        field->set_element_nullable(true);
-        return info;
-    };
-
-    auto commit_manifest = [&](const milvus_storage::api::Properties& props,
-                               const storage::FileManagerContext& ctx) {
-        auto txn_res =
-            milvus_storage::api::transaction::Transaction::Open(ctx.fs, base);
-        EXPECT_TRUE(txn_res.ok()) << txn_res.status();
-        auto txn = std::move(txn_res).ValueOrDie();
-        txn->AppendFiles(*groups.ValueOrDie());
-        auto ver = txn->Commit();
-        EXPECT_TRUE(ver.ok()) << ver.status();
-        (void)props;
-        return Config{{"base_path", base}, {"ver", ver.ValueOrDie()}}.dump();
-    };
-
-    std::string manifest_path;
     for (const auto* index_type :
          {index::BITMAP_INDEX_TYPE, index::INVERTED_INDEX_TYPE}) {
         SCOPED_TRACE(index_type);
-        auto prepared = AdaptBuildIndexInfo(make_info(index_type, rows.size()),
-                                            BuildPurpose::ScalarIndex);
-        prepared.file_manager_context.loon_ffi_properties =
-            std::make_shared<milvus_storage::api::Properties>(properties);
-        if (manifest_path.empty()) {
-            manifest_path =
-                commit_manifest(properties, prepared.file_manager_context);
-        }
-        prepared.request.source = ManifestBuildSource{manifest_path};
+        auto prepared =
+            AdaptBuildIndexInfo(StructScalarInfo(index_type, rows.size()),
+                                BuildPurpose::ScalarIndex);
+        prepared.file_manager_context.loon_ffi_properties = manifest.props;
+        prepared.request.source = ManifestBuildSource{manifest.path};
         auto reader = BuildAndLoad(std::move(prepared));
         ASSERT_NE(reader, nullptr);
         EXPECT_EQ(reader->CoordDomain(), index::Domain::Element);
@@ -912,11 +912,10 @@ TEST_F(ScalarBuildSessionTest,
     // Partial manifest (decoded_rows < expected_rows) must throw DataFormatBroken
     // instead of prefix-padding.
     auto bad_prepared = AdaptBuildIndexInfo(
-        make_info(index::BITMAP_INDEX_TYPE, rows.size() + 3),
+        StructScalarInfo(index::BITMAP_INDEX_TYPE, rows.size() + 3),
         BuildPurpose::ScalarIndex);
-    bad_prepared.file_manager_context.loon_ffi_properties =
-        std::make_shared<milvus_storage::api::Properties>(properties);
-    bad_prepared.request.source = ManifestBuildSource{manifest_path};
+    bad_prepared.file_manager_context.loon_ffi_properties = manifest.props;
+    bad_prepared.request.source = ManifestBuildSource{manifest.path};
     bad_prepared.request.staging_parent = root_->Path() + "/build-bad";
     BuildSession bad_session(std::move(bad_prepared.request),
                              bad_prepared.file_manager_context);
@@ -930,77 +929,20 @@ TEST_F(ScalarBuildSessionTest,
 
 TEST_F(ScalarBuildSessionTest,
        UserElementNullableIndexParamDoesNotOverrideFieldSchema) {
-    auto value_builder = std::make_shared<arrow::Int64Builder>();
-    arrow::ListBuilder list_builder(arrow::default_memory_pool(),
-                                    value_builder);
-    ASSERT_TRUE(list_builder.Append().ok());
-    ASSERT_TRUE(value_builder->Append(10).ok());
-    ASSERT_TRUE(value_builder->AppendNull().ok());
-    ASSERT_TRUE(value_builder->Append(20).ok());
-    std::shared_ptr<arrow::Array> list_array;
-    ASSERT_TRUE(list_builder.Finish(&list_array).ok());
-
-    const auto base = root_->Path() + "/manifest-elem-nullable-param";
-    auto schema = arrow::schema(
-        {arrow::field("101",
-                      list_array->type(),
-                      true,
-                      arrow::key_value_metadata(
-                          {milvus_storage::ARROW_FIELD_ID_KEY}, {"101"}))});
-    milvus_storage::api::Properties properties;
-    milvus_storage::api::SetValue(
-        properties, PROPERTY_FS_STORAGE_TYPE, LOON_FS_TYPE_LOCAL);
-    milvus_storage::api::SetValue(
-        properties, PROPERTY_FS_ROOT_PATH, kLoonLocalFSRootPath);
-    milvus_storage::api::SetValue(properties,
-                                  PROPERTY_WRITER_POLICY,
-                                  LOON_COLUMN_GROUP_POLICY_SCHEMA_BASED);
-    milvus_storage::api::SetValue(
-        properties, PROPERTY_WRITER_SCHEMA_BASE_PATTERNS, "101");
-    auto writer_props =
-        std::make_shared<const milvus_storage::api::Properties>(properties);
-    auto policy =
-        milvus_storage::api::ColumnGroupPolicy::create_column_group_policy(
-            writer_props, schema);
-    ASSERT_TRUE(policy.ok()) << policy.status();
-    auto writer = milvus_storage::api::Writer::create(
-        base, schema, std::move(policy).ValueOrDie(), writer_props);
-    ASSERT_TRUE(writer
-                    ->write(arrow::RecordBatch::Make(
-                        schema, list_array->length(), {list_array}))
-                    .ok());
-    auto groups = writer->close();
-    ASSERT_TRUE(groups.ok()) << groups.status();
-
-    auto info = Info(DataType::ARRAY, index::INVERTED_INDEX_TYPE);
-    info.set_num_rows(1);
-    info.set_current_scalar_index_version(6);
-    auto* field = info.mutable_field_schema();
-    field->set_name("items[scores]");
-    field->set_nullable(true);
-    field->set_element_type(proto::schema::DataType::Int64);
-    field->set_element_nullable(true);
+    auto manifest = WriteInt64ListManifest(
+        "/manifest-elem-nullable-param",
+        {std::vector<std::optional<int64_t>>{10, std::nullopt, 20}});
+    auto info = StructScalarInfo(index::INVERTED_INDEX_TYPE, 1);
     auto* conflicting = info.add_index_params();
     conflicting->set_key(index::ELEMENT_NULLABLE);
     conflicting->set_value("false");
 
     auto prepared = AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex);
     EXPECT_EQ(prepared.request.params.at(index::ELEMENT_NULLABLE), true);
-    prepared.file_manager_context.loon_ffi_properties =
-        std::make_shared<milvus_storage::api::Properties>(properties);
-    auto txn_res = milvus_storage::api::transaction::Transaction::Open(
-        prepared.file_manager_context.fs, base);
-    ASSERT_TRUE(txn_res.ok()) << txn_res.status();
-    auto txn = std::move(txn_res).ValueOrDie();
-    txn->AppendFiles(*groups.ValueOrDie());
-    auto ver = txn->Commit();
-    ASSERT_TRUE(ver.ok()) << ver.status();
-    const auto manifest_path =
-        Config{{"base_path", base}, {"ver", ver.ValueOrDie()}}.dump();
-
+    prepared.file_manager_context.loon_ffi_properties = manifest.props;
     // Also verify BuildSession directly ignores a conflicting request param.
     prepared.request.params[index::ELEMENT_NULLABLE] = false;
-    prepared.request.source = ManifestBuildSource{manifest_path};
+    prepared.request.source = ManifestBuildSource{manifest.path};
     auto reader = BuildAndLoad(std::move(prepared));
     ASSERT_NE(reader, nullptr);
     ASSERT_EQ(reader->Count(), 3);

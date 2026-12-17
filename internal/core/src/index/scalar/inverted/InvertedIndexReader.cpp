@@ -18,7 +18,6 @@
 
 #include <algorithm>
 #include <limits>
-#include <span>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -84,69 +83,7 @@ AddUsageBytes(size_t& total, size_t bytes) {
     total += bytes;
 }
 
-InvertedNullValidity
-BuildInvertedNullValidity(std::span<const size_t> null_offsets,
-                          size_t count,
-                          bool ignore_null_offsets) {
-    size_t previous = 0;
-    bool first = true;
-    for (const auto offset : null_offsets) {
-        if ((!first && offset <= previous) ||
-            (!ignore_null_offsets && offset >= count)) {
-            ThrowInfo(DataFormatBroken,
-                      "invalid inverted null offset {} for count {}",
-                      offset,
-                      count);
-        }
-        previous = offset;
-        first = false;
-    }
-
-    InvertedNullValidity result;
-    if (ignore_null_offsets || null_offsets.empty()) {
-        result.all_valid = true;
-        return result;
-    }
-    result.all_valid = false;
-    result.valid_bitmap = TargetBitmap(count, true);
-    for (const auto offset : null_offsets) {
-        result.valid_bitmap.reset(offset);
-    }
-    return result;
-}
-
 }  // namespace
-
-template <typename T>
-InvertedIndexStorage<T>::InvertedIndexStorage(
-    std::shared_ptr<storage::LocalDirectory> directory,
-    std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> engine,
-    std::shared_ptr<const std::vector<size_t>> null_offsets,
-    DataType value_type,
-    bool nested,
-    bool mmap,
-    size_t engine_bytes,
-    size_t engine_path_bytes,
-    bool element_nullable)
-    : InvertedIndexStorage(
-          std::move(directory),
-          engine,
-          [&] {
-              AssertInfo(engine != nullptr,
-                         "inverted reader requires an engine");
-              AssertInfo(null_offsets != nullptr,
-                         "inverted reader requires immutable null offsets");
-              return BuildInvertedNullValidity(
-                  *null_offsets,
-                  static_cast<size_t>(engine->count()),
-                  nested && !element_nullable);
-          }(),
-          value_type,
-          nested,
-          mmap,
-          engine_bytes,
-          engine_path_bytes) {
-}
 
 template <typename T>
 InvertedIndexStorage<T>::InvertedIndexStorage(
@@ -186,23 +123,21 @@ template <typename T>
 InvertedIndex<T>::InvertedIndex(
     std::shared_ptr<storage::LocalDirectory> directory,
     std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> engine,
-    std::shared_ptr<const std::vector<size_t>> null_offsets,
+    InvertedNullValidity validity,
     DataType value_type,
     bool nested,
     bool mmap,
     size_t engine_bytes,
-    size_t engine_path_bytes,
-    bool element_nullable)
+    size_t engine_path_bytes)
     : InvertedIndex(
           std::make_shared<InvertedIndexStorage<T>>(std::move(directory),
                                                     std::move(engine),
-                                                    std::move(null_offsets),
+                                                    std::move(validity),
                                                     value_type,
                                                     nested,
                                                     mmap,
                                                     engine_bytes,
-                                                    engine_path_bytes,
-                                                    element_nullable)) {
+                                                    engine_path_bytes)) {
 }
 
 template <typename T>
@@ -287,23 +222,21 @@ template <typename T>
 InvertedIndexReader<T>::InvertedIndexReader(
     std::shared_ptr<storage::LocalDirectory> directory,
     std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> engine,
-    std::shared_ptr<const std::vector<size_t>> null_offsets,
+    InvertedNullValidity validity,
     DataType value_type,
     bool nested,
     bool mmap,
     size_t engine_bytes,
-    size_t engine_path_bytes,
-    bool element_nullable)
+    size_t engine_path_bytes)
     : InvertedIndexReader(
           std::make_shared<InvertedIndex<T>>(std::move(directory),
                                              std::move(engine),
-                                             std::move(null_offsets),
+                                             std::move(validity),
                                              value_type,
                                              nested,
                                              mmap,
                                              engine_bytes,
-                                             engine_path_bytes,
-                                             element_nullable),
+                                             engine_path_bytes),
           nullptr) {
 }
 

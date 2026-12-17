@@ -33,7 +33,6 @@
 #include "index/contracts/query/IScalarPredicateReader.h"
 #include "index/test_utils/ArtifactTestUtils.h"
 #include "indexbuilder/BuildInputMaterializer.h"
-#include "indexbuilder/StructScalarBuild.h"
 #include "indexbuilder/VectorBuildMaterializer.h"
 #include "indexbuilder/VectorDiskBuildMaterializer.h"
 #include "index/contracts/build/ScalarBuildInput.h"
@@ -413,54 +412,87 @@ TEST(MaterializerArrayTest, DiskElementLevelWritesElementValidity) {
 }
 
 TEST(MaterializerArrayTest, StructElementLimitAcrossBatches) {
-    StructElementCount count;
-    count.Add(std::numeric_limits<int32_t>::max() - 3);
-    count.Add(2);
-    count.Add(0);
-    EXPECT_THROW(count.Add(1), SegcoreError);
-    EXPECT_THROW(count.Add(std::numeric_limits<size_t>::max()), SegcoreError);
-}
-
-TEST(MaterializerArrayTest, PresentStructColumnMustCoverSegment) {
-    ValidateStructScalarRows(FieldId(101), false, 5, 5);
-    ValidateStructScalarRows(FieldId(101), false, 0, 0);
-    for (auto rows : {0, 2, 6}) {
-        try {
-            ValidateStructScalarRows(FieldId(101), false, rows, 5);
-            FAIL() << "accepted " << rows << " rows";
-        } catch (const SegcoreError& e) {
-            EXPECT_EQ(e.get_error_code(), DataFormatBroken);
-        }
-    }
+    size_t count = 0;
+    AddNestedElementCount(count, std::numeric_limits<int32_t>::max() - 3);
+    AddNestedElementCount(count, 2);
+    AddNestedElementCount(count, 0);
+    EXPECT_THROW(AddNestedElementCount(count, 1), SegcoreError);
+    EXPECT_THROW(
+        AddNestedElementCount(count, std::numeric_limits<size_t>::max()),
+        SegcoreError);
 }
 
 TEST(MaterializerArrayTest, NestedElementNullableNativeListArrayMaterializes) {
-    // Rows: [10, null, 20], null, [], [null, 30] -> elements [0..4]
-    // validity: {true, false, true, false, true}
+    auto make_native_list =
+        []<typename BuilderT, typename ElemT>(
+            proto::schema::DataType leaf_proto,
+            bool parent_nullable,
+            const std::vector<std::optional<std::vector<std::optional<ElemT>>>>&
+                rows) {
+            proto::schema::TypeSchema schema;
+            schema.set_nullable(parent_nullable);
+            auto* elem = schema.mutable_array_element();
+            elem->set_nullable(true);
+            elem->set_leaf_type(leaf_proto);
+
+            auto child = std::make_shared<BuilderT>();
+            arrow::ListBuilder list(arrow::default_memory_pool(), child);
+            for (const auto& row : rows) {
+                if (!row.has_value()) {
+                    EXPECT_TRUE(list.AppendNull().ok());
+                    continue;
+                }
+                EXPECT_TRUE(list.Append().ok());
+                for (const auto& v : *row) {
+                    EXPECT_TRUE((v.has_value() ? child->Append(*v)
+                                               : child->AppendNull())
+                                    .ok());
+                }
+            }
+            std::shared_ptr<arrow::Array> arr;
+            EXPECT_TRUE(list.Finish(&arr).ok());
+            auto fd = storage::CreateFieldData(
+                DataType::ARRAY, DataType::NONE, parent_nullable, 1, 0, schema);
+            fd->FillFieldData(arr);
+            return fd;
+        };
+
+    auto run_nested = []<typename InputT>(DataType elem_type,
+                                          int64_t expected_rows,
+                                          const std::string& tag,
+                                          const FieldDataPtr& fd,
+                                          auto&& inspect) {
+        bool inspected = false;
+        RegisterInspector<index::ScalarBuildInput<InputT>>(
+            tag, [&](const index::ScalarBuildInput<InputT>& input) {
+                inspected = true;
+                inspect(input);
+            });
+        auto m = MakeScalarBuildInputMaterializer(
+            DataType::ARRAY,
+            elem_type,
+            expected_rows,
+            tag,
+            {{"nested", true},
+             {"array_element_type", static_cast<int>(elem_type)},
+             {index::ELEMENT_NULLABLE, true}});
+        m->Add(fd);
+        std::move(*m).Build();
+        EXPECT_TRUE(inspected);
+    };
+
+    // Int64 native list with element nulls + null parent row + empty row.
     {
-        proto::schema::TypeSchema schema;
-        schema.set_nullable(true);
-        auto* elem = schema.mutable_array_element();
-        elem->set_nullable(true);
-        elem->set_leaf_type(proto::schema::DataType::Int64);
-
-        auto child = std::make_shared<arrow::Int64Builder>();
-        arrow::ListBuilder list(arrow::default_memory_pool(), child);
-        ASSERT_TRUE(list.Append().ok());
-        ASSERT_TRUE(child->Append(10).ok());
-        ASSERT_TRUE(child->AppendNull().ok());
-        ASSERT_TRUE(child->Append(20).ok());
-        ASSERT_TRUE(list.AppendNull().ok());
-        ASSERT_TRUE(list.Append().ok());
-        ASSERT_TRUE(list.Append().ok());
-        ASSERT_TRUE(child->AppendNull().ok());
-        ASSERT_TRUE(child->Append(30).ok());
-        std::shared_ptr<arrow::Array> arr;
-        ASSERT_TRUE(list.Finish(&arr).ok());
-
-        auto field_data = storage::CreateFieldData(
-            DataType::ARRAY, DataType::NONE, true, 1, 0, schema);
-        field_data->FillFieldData(arr);
+        using Row = std::optional<std::vector<std::optional<int64_t>>>;
+        auto fd =
+            make_native_list.template operator()<arrow::Int64Builder, int64_t>(
+                proto::schema::DataType::Int64,
+                true,
+                std::vector<Row>{
+                    std::vector<std::optional<int64_t>>{10, std::nullopt, 20},
+                    std::nullopt,
+                    std::vector<std::optional<int64_t>>{},
+                    std::vector<std::optional<int64_t>>{std::nullopt, 30}});
 
         RegisterInspector<index::ScalarBuildInput<ArrayView>>(
             "test_reject_native_array", [](const auto&) { FAIL(); });
@@ -470,13 +502,14 @@ TEST(MaterializerArrayTest, NestedElementNullableNativeListArrayMaterializes) {
             4,
             "test_reject_native_array",
             {{"array_element_type", static_cast<int>(DataType::INT64)}});
-        EXPECT_THROW(ordinary->Add(field_data), SegcoreError);
+        EXPECT_THROW(ordinary->Add(fd), SegcoreError);
 
-        using Input = index::ScalarBuildInput<int64_t>;
-        bool inspected = false;
-        RegisterInspector<Input>(
-            "test_nested_elem_null_i64", [&](const Input& input) {
-                inspected = true;
+        run_nested.template operator()<int64_t>(
+            DataType::INT64,
+            4,
+            "test_nested_elem_null_i64",
+            fd,
+            [](const auto& input) {
                 ASSERT_EQ(input.batches.size(), 1);
                 const auto& batch = input.batches[0];
                 ASSERT_EQ(batch.values.size(), 5);
@@ -484,55 +517,31 @@ TEST(MaterializerArrayTest, NestedElementNullableNativeListArrayMaterializes) {
                 EXPECT_EQ(batch.values[0], 10);
                 EXPECT_EQ(batch.values[2], 20);
                 EXPECT_EQ(batch.values[4], 30);
-                const std::vector<bool> expected_valid{
+                const std::array<bool, 5> expected{
                     true, false, true, false, true};
                 for (size_t i = 0; i < 5; ++i) {
-                    EXPECT_EQ(batch.validity[i], expected_valid[i]) << i;
+                    EXPECT_EQ(batch.validity[i], expected[i]) << i;
                 }
             });
-        auto materializer = MakeScalarBuildInputMaterializer(
-            DataType::ARRAY,
-            DataType::INT64,
-            4,
-            "test_nested_elem_null_i64",
-            {{"nested", true},
-             {"array_element_type", static_cast<int>(DataType::INT64)},
-             {index::ELEMENT_NULLABLE, true}});
-        materializer->Add(field_data);
-        std::move(*materializer).Build();
-        EXPECT_TRUE(inspected);
     }
 
-    // Bool native list with element nulls.
+    // Bool native list with element nulls crossing a packed-byte boundary.
     {
-        proto::schema::TypeSchema schema;
-        schema.set_nullable(false);
-        auto* elem = schema.mutable_array_element();
-        elem->set_nullable(true);
-        elem->set_leaf_type(proto::schema::DataType::Bool);
-
-        auto child = std::make_shared<arrow::BooleanBuilder>();
-        arrow::ListBuilder list(arrow::default_memory_pool(), child);
-        ASSERT_TRUE(list.Append().ok());
+        std::vector<std::optional<bool>> elems;
         for (int i = 0; i < 18; ++i) {
-            if (i == 9 || i == 16) {
-                ASSERT_TRUE(child->AppendNull().ok());
-            } else {
-                ASSERT_TRUE(child->Append(i % 2 == 0).ok());
-            }
+            elems.push_back((i == 9 || i == 16)
+                                ? std::nullopt
+                                : std::optional<bool>(i % 2 == 0));
         }
-        std::shared_ptr<arrow::Array> arr;
-        ASSERT_TRUE(list.Finish(&arr).ok());
-
-        auto field_data = storage::CreateFieldData(
-            DataType::ARRAY, DataType::NONE, false, 1, 0, schema);
-        field_data->FillFieldData(arr);
-
-        using Input = index::ScalarBuildInput<bool>;
-        bool inspected = false;
-        RegisterInspector<Input>(
-            "test_nested_elem_null_bool", [&](const Input& input) {
-                inspected = true;
+        auto fd =
+            make_native_list.template operator()<arrow::BooleanBuilder, bool>(
+                proto::schema::DataType::Bool, false, {elems});
+        run_nested.template operator()<bool>(
+            DataType::BOOL,
+            1,
+            "test_nested_elem_null_bool",
+            fd,
+            [](const auto& input) {
                 ASSERT_EQ(input.batches.size(), 1);
                 const auto& batch = input.batches[0];
                 ASSERT_EQ(batch.values.size(), 18);
@@ -543,47 +552,25 @@ TEST(MaterializerArrayTest, NestedElementNullableNativeListArrayMaterializes) {
                     EXPECT_EQ(batch.values[i], valid && i % 2 == 0) << i;
                 }
             });
-        auto materializer = MakeScalarBuildInputMaterializer(
-            DataType::ARRAY,
-            DataType::BOOL,
-            1,
-            "test_nested_elem_null_bool",
-            {{"nested", true},
-             {"array_element_type", static_cast<int>(DataType::BOOL)},
-             {index::ELEMENT_NULLABLE, true}});
-        materializer->Add(field_data);
-        std::move(*materializer).Build();
-        EXPECT_TRUE(inspected);
     }
 
     // VarChar native list with element nulls + null parent row.
     {
-        proto::schema::TypeSchema schema;
-        schema.set_nullable(true);
-        auto* elem = schema.mutable_array_element();
-        elem->set_nullable(true);
-        elem->set_leaf_type(proto::schema::DataType::VarChar);
-
-        auto child = std::make_shared<arrow::StringBuilder>();
-        arrow::ListBuilder list(arrow::default_memory_pool(), child);
-        ASSERT_TRUE(list.Append().ok());
-        ASSERT_TRUE(child->Append("alpha").ok());
-        ASSERT_TRUE(child->AppendNull().ok());
-        ASSERT_TRUE(list.AppendNull().ok());
-        ASSERT_TRUE(list.Append().ok());
-        ASSERT_TRUE(child->Append("beta").ok());
-        std::shared_ptr<arrow::Array> arr;
-        ASSERT_TRUE(list.Finish(&arr).ok());
-
-        auto field_data = storage::CreateFieldData(
-            DataType::ARRAY, DataType::NONE, true, 1, 0, schema);
-        field_data->FillFieldData(arr);
-
-        using Input = index::ScalarBuildInput<std::string_view>;
-        bool inspected = false;
-        RegisterInspector<Input>(
-            "test_nested_elem_null_str", [&](const Input& input) {
-                inspected = true;
+        using Row = std::optional<std::vector<std::optional<std::string>>>;
+        auto fd = make_native_list.template operator()<arrow::StringBuilder,
+                                                       std::string>(
+            proto::schema::DataType::VarChar,
+            true,
+            std::vector<Row>{
+                std::vector<std::optional<std::string>>{"alpha", std::nullopt},
+                std::nullopt,
+                std::vector<std::optional<std::string>>{"beta"}});
+        run_nested.template operator()<std::string_view>(
+            DataType::VARCHAR,
+            3,
+            "test_nested_elem_null_str",
+            fd,
+            [](const auto& input) {
                 ASSERT_EQ(input.batches.size(), 1);
                 const auto& batch = input.batches[0];
                 ASSERT_EQ(batch.values.size(), 3);
@@ -594,17 +581,6 @@ TEST(MaterializerArrayTest, NestedElementNullableNativeListArrayMaterializes) {
                 EXPECT_TRUE(batch.validity[2]);
                 EXPECT_EQ(batch.values[2], "beta");
             });
-        auto materializer = MakeScalarBuildInputMaterializer(
-            DataType::ARRAY,
-            DataType::VARCHAR,
-            3,
-            "test_nested_elem_null_str",
-            {{"nested", true},
-             {"array_element_type", static_cast<int>(DataType::VARCHAR)},
-             {index::ELEMENT_NULLABLE, true}});
-        materializer->Add(field_data);
-        std::move(*materializer).Build();
-        EXPECT_TRUE(inspected);
     }
 }
 }  // namespace

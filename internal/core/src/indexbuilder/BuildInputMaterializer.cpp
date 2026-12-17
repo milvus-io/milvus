@@ -36,7 +36,6 @@
 #include "index/scalar/ScalarIndexUtils.h"
 #include "index/scalar/text/TextIndexBuilder.h"
 #include "indexbuilder/JsonBuildMaterializer.h"
-#include "indexbuilder/StructScalarBuild.h"
 
 namespace milvus::indexbuilder {
 namespace {
@@ -472,8 +471,11 @@ class PackedElementValidity {
 template <typename T>
 class NestedArrayMaterializer final : public TypedMaterializerBase<T> {
  public:
+    using ValueBuffer = std::conditional_t<std::is_same_v<T, bool>,
+                                           FixedVector<bool>,
+                                           std::vector<T>>;
     struct Batch {
-        std::vector<T> values;
+        ValueBuffer values;
         PackedElementValidity valid;
     };
 
@@ -512,7 +514,7 @@ class NestedArrayMaterializer final : public TypedMaterializerBase<T> {
                     row,
                     view.element_type(),
                     element_type_);
-                elements_.Add(view.size());
+                AddNestedElementCount(element_count_, view.size());
                 for (size_t i = 0; i < view.size(); ++i) {
                     const bool present = view.is_valid(i);
                     append_element(
@@ -520,8 +522,9 @@ class NestedArrayMaterializer final : public TypedMaterializerBase<T> {
                 }
             } else {
                 const auto& array = batch_rows.legacy[row];
-                ValidateArrayRow(array, element_type_, row, true);
-                elements_.Add(array.length());
+                ValidateArrayRow(
+                    array, element_type_, row, !std::is_same_v<T, bool>);
+                AddNestedElementCount(element_count_, array.length());
                 for (int i = 0; i < array.length(); ++i) {
                     const bool present = array.is_element_valid(i);
                     if (!present) {
@@ -548,107 +551,15 @@ class NestedArrayMaterializer final : public TypedMaterializerBase<T> {
         std::vector<index::ScalarBuildBatch<T>> views;
         views.reserve(batches_.size());
         for (const auto& batch : batches_) {
-            views.push_back({batch->values, batch->valid.View()});
+            views.push_back({{batch->values.data(), batch->values.size()},
+                             batch->valid.View()});
         }
         return this->BuildBatches(views);
     }
 
  private:
     DataType element_type_{DataType::NONE};
-    StructElementCount elements_;
-    std::vector<std::unique_ptr<Batch>> batches_;
-};
-
-class NestedBoolMaterializer final : public TypedMaterializerBase<bool> {
- public:
-    struct Batch {
-        std::unique_ptr<bool[]> values;
-        PackedElementValidity valid;
-        size_t size{0};
-    };
-
-    NestedBoolMaterializer(int64_t expected_rows,
-                           const index::IndexFamily& family,
-                           const index::BuildParams& params)
-        : TypedMaterializerBase(expected_rows, family, params) {
-    }
-
-    void
-    Add(const FieldDataPtr& input) override {
-        AssertInfo(
-            input != nullptr && input->get_data_type() == DataType::ARRAY,
-            "nested BOOL ARRAY source has incompatible field data");
-        const auto validity = BatchValidity(input);
-        const auto batch_rows = InspectArrayBatch(input);
-        size_t size = 0;
-        for (size_t row = 0; row < batch_rows.rows; ++row) {
-            if (validity && !validity[row])
-                continue;
-            if (batch_rows.native != nullptr) {
-                const auto& value = batch_rows.native[row];
-                if (value.is_null())
-                    continue;
-                const auto view = value.View();
-                AssertInfo(CompatibleArrayElementType(view.element_type(),
-                                                      DataType::BOOL),
-                           "ARRAY row {} element type {} does not match BOOL",
-                           row,
-                           view.element_type());
-                elements_.Add(view.size());
-                size += view.size();
-            } else {
-                const auto& array = batch_rows.legacy[row];
-                ValidateArrayRow(array, DataType::BOOL, row, false);
-                elements_.Add(array.length());
-                size += array.length();
-            }
-        }
-        auto batch = std::make_unique<Batch>();
-        batch->values = size == 0 ? nullptr : std::make_unique<bool[]>(size);
-        batch->size = size;
-        size_t next = 0;
-        for (size_t row = 0; row < batch_rows.rows; ++row) {
-            if (validity && !validity[row])
-                continue;
-            if (batch_rows.native != nullptr) {
-                const auto& value = batch_rows.native[row];
-                if (value.is_null())
-                    continue;
-                const auto view = value.View();
-                for (size_t i = 0; i < view.size(); ++i) {
-                    const bool present = view.is_valid(i);
-                    batch->valid.Append(next, present);
-                    batch->values[next++] =
-                        present ? view.get_data_unchecked<bool>(i) : false;
-                }
-            } else {
-                const auto& array = batch_rows.legacy[row];
-                for (int i = 0; i < array.length(); ++i) {
-                    const bool present = array.is_element_valid(i);
-                    batch->valid.Append(next, present);
-                    batch->values[next++] =
-                        present ? array.get_data_unchecked<bool>(i) : false;
-                }
-            }
-        }
-        this->AddRows(batch_rows.rows);
-        batches_.push_back(std::move(batch));
-    }
-
-    storage::ArtifactPtr
-        Build() &&
-        override {
-        std::vector<index::ScalarBuildBatch<bool>> views;
-        views.reserve(batches_.size());
-        for (const auto& batch : batches_) {
-            views.push_back(
-                {{batch->values.get(), batch->size}, batch->valid.View()});
-        }
-        return BuildBatches(views);
-    }
-
- private:
-    StructElementCount elements_;
+    size_t element_count_{0};
     std::vector<std::unique_ptr<Batch>> batches_;
 };
 
@@ -686,12 +597,12 @@ class NestedStringMaterializer final
                 if (value.is_null())
                     continue;
                 const auto view = value.View();
-                elements_.Add(view.size());
+                AddNestedElementCount(element_count_, view.size());
                 batch->documents.Append(view);
             } else {
                 const auto& array = batch_rows.legacy[row];
                 ValidateArrayRow(array, element_type_, row, false);
-                elements_.Add(array.length());
+                AddNestedElementCount(element_count_, array.length());
                 batch->documents.Append(array);
             }
         }
@@ -714,7 +625,7 @@ class NestedStringMaterializer final
 
  private:
     DataType element_type_{DataType::NONE};
-    StructElementCount elements_;
+    size_t element_count_{0};
     std::vector<std::unique_ptr<Batch>> batches_;
 };
 
@@ -851,6 +762,20 @@ MakeNested(DataType element_type,
 
 }  // namespace
 
+void
+AddNestedElementCount(size_t& count, size_t slots) {
+    constexpr size_t limit = std::numeric_limits<int32_t>::max() - 1;
+    if (slots > limit - count) {
+        ThrowInfo(
+            Unsupported,
+            "nested scalar index supports at most {} elements, got {} + {}",
+            limit,
+            count,
+            slots);
+    }
+    count += slots;
+}
+
 BuildInputMaterializerPtr
 MakeScalarBuildInputMaterializer(DataType source_type,
                                  DataType value_type,
@@ -889,8 +814,8 @@ MakeScalarBuildInputMaterializer(DataType source_type,
                    element_type);
         switch (value_type) {
             case DataType::BOOL:
-                return std::make_unique<NestedBoolMaterializer>(
-                    expected_rows, family, params);
+                return MakeNested<bool>(
+                    element_type, expected_rows, family, params);
             case DataType::INT8:
                 return MakeNested<int8_t>(
                     element_type, expected_rows, family, params);

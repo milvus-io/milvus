@@ -15,7 +15,6 @@
 // limitations under the License.
 
 #include "indexbuilder/BuildSession.h"
-#include "indexbuilder/StructScalarBuild.h"
 
 #include <algorithm>
 #include <cctype>
@@ -52,6 +51,25 @@ namespace {
 
 constexpr int64_t kMissingBatchMaxRows = 64 * 1024;
 constexpr size_t kMissingBatchTargetBytes = 4U << 20;
+
+void
+ValidateStructScalarRows(FieldId field_id,
+                         bool field_missing,
+                         int64_t decoded_rows,
+                         int64_t expected_rows) {
+    if (field_missing && decoded_rows == 0 && expected_rows > 0) {
+        ThrowInfo(DataIsEmpty,
+                  "struct sub-field {} is absent from the segment",
+                  field_id.get());
+    }
+    if (decoded_rows != expected_rows) {
+        ThrowInfo(DataFormatBroken,
+                  "struct sub-field {} decoded {} of {} segment rows",
+                  field_id.get(),
+                  decoded_rows,
+                  expected_rows);
+    }
+}
 
 BuildFieldSpec
 AdaptBuildField(const storage::FileManagerContext& context) {
