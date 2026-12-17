@@ -271,7 +271,9 @@ without replanning. See [plan and MVCC contracts](query_plan.md) and
 
 ## Key packages and tests
 
-- `internal/views/queryclient/{shard_client,legacy_client,legacy_reduce,requery}.go`
+- [Query Execution DAG Design](query_dag.md): typed in-process DAG kernel (`dag`),
+  immutable canonical frames (`frame`), and reusable execution nodes (`nodes`).
+- `internal/views/queryclient/{shard_client,legacy_client,legacy_reduce,requery,scanner}.go`
 - `internal/streamingnode/client/handler/query_view_client.go`
 - `internal/views/qviews/query_payload.go`
 - `legacy_reduce_test.go`: reduction, fixed MVCC/barrier retries, late-response
