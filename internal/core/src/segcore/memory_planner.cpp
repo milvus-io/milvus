@@ -66,6 +66,15 @@ PositiveBytes(int64_t bytes, int64_t fallback) {
 }  // namespace
 
 int64_t
+CellLoadingOverhead(int64_t bytes, bool has_array, int64_t scratch) {
+    const int64_t multiplier = has_array ? 2 : 1;
+    if (bytes > (std::numeric_limits<int64_t>::max() - scratch) / multiplier) {
+        return std::numeric_limits<int64_t>::max();
+    }
+    return bytes * multiplier + scratch;
+}
+
+int64_t
 FieldDataLoadBatchTargetBytes() {
     return PositiveBytes(FIELD_DATA_LOAD_BATCH_TARGET_BYTES.load(),
                          kDefaultFieldDataLoadBatchTargetBytes);

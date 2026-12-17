@@ -112,6 +112,10 @@ FieldDataLoadBatchSplitTargetBytes();
 int64_t
 FieldDataReadWindowBytes();
 
+// Includes ARRAY preparation and optionally the per-batch write buffers.
+int64_t
+CellLoadingOverhead(int64_t bytes, bool has_array, int64_t scratch = 0);
+
 // A cell specification: identifies a cell's location within a specific file.
 struct CellSpec {
     int64_t cid;              // cell id
