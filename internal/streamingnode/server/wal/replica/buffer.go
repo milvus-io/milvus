@@ -184,7 +184,7 @@ func (b *Buffer) SetCacheEnabled(enabled bool) {
 		// the cache. No new RW reader can acquire these retired segments.
 		for c := range b.cursors {
 			for _, seg := range b.disk.segments {
-				if c.through < seg.through && seg.first <= b.checkpoint {
+				if c.through < seg.through && seg.after() < b.checkpoint {
 					seg.refs.Add(1)
 					c.pinned = append(c.pinned, seg)
 				}
@@ -209,7 +209,8 @@ func (b *Buffer) Truncate(published uint64) {
 // An older physical ID must never be paired with a newer logical position.
 func (b *Buffer) TruncateWithID(published uint64, id message.MessageID) {
 	b.mu.Lock()
-	if published > b.checkpoint || published == b.checkpoint && id != nil && b.checkpointID == nil {
+	if published > b.checkpoint ||
+		published == b.checkpoint && id != nil && (b.checkpointID == nil || b.checkpointID.WALName() == id.WALName() && b.checkpointID.LT(id)) {
 		b.checkpoint, b.checkpointID = published, id
 	}
 	b.truncateLocked()

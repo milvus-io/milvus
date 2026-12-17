@@ -355,15 +355,32 @@ func (q *ReplicaQueries) captureView(ctx context.Context, meta *viewpb.QueryView
 	if err != nil {
 		return err
 	}
-	q.events.Lock()
-	defer q.events.Unlock()
-	if q.through > target {
-		delta, err := cursor.WindowAfter(ctx, target, q.through, meta.Vchannel)
+	for {
+		q.events.Lock()
+		if q.through <= target {
+			break
+		}
+		delta, ok, err := cursor.TryWindowRangeL1(target, q.through, meta.Vchannel)
+		if err != nil {
+			q.events.Unlock()
+			return err
+		}
+		if ok {
+			tail = append(tail, delta...)
+			break
+		}
+		// Delta spilled past L1 during the unlocked read; catch up unlocked so
+		// q.events is never held across L2 disk I/O or L3 durable WAL replay.
+		next := q.through
+		q.events.Unlock()
+		delta, err = cursor.WindowAfter(ctx, target, next, meta.Vchannel)
 		if err != nil {
 			return err
 		}
 		tail = append(tail, delta...)
+		target = next
 	}
+	defer q.events.Unlock()
 	view, err := buildReplicaView(ctx, meta, vc, segments, tail, q.through)
 	if err != nil {
 		return err

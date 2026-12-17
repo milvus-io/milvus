@@ -32,7 +32,10 @@ func snapshotSegments(reads []diskRead, segments []*diskSegment, after, through 
 				continue
 			}
 			idx.after = max(after, idx.after)
-			idx.through = min(through, idx.through)
+			if through < idx.through {
+				idx.through = through
+				idx.endConfirmed = nil
+			}
 			s.refs.Add(1)
 			reads = append(reads, diskRead{seg: s, blockIndex: idx, held: s.held, vchannel: vc, target: target})
 		}

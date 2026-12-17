@@ -161,4 +161,27 @@ func TestRecoveryCursorWindowRange(t *testing.T) {
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	_, err = c.WindowAfter(t.Context(), 12, 16, "")
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+
+	// TryWindowRangeL1 serves ranges entirely in L1 without cold I/O.
+	l1, ok, err := c.TryWindowRangeL1(12, 14, "")
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Len(t, l1, 2)
+	l1Filtered, ok, err := c.TryWindowRangeL1(12, 14, "v1")
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Len(t, l1Filtered, 2)
+	_, _, err = c.TryWindowRangeL1(9, 14, "")
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+
+	// Once spilled past l1From, TryWindowRangeL1 reports a cold miss (ok=false).
+	bSpill := NewBuffer(10, WithL1MaxBytes(0))
+	defer bSpill.Close()
+	bSpill.Observe(observed(11, 12), 12)
+	cSpill, _, err := bSpill.Pin(false)
+	require.NoError(t, err)
+	defer cSpill.Close()
+	_, ok, err = cSpill.TryWindowRangeL1(10, 12, "")
+	require.NoError(t, err)
+	require.False(t, ok)
 }

@@ -82,6 +82,12 @@ func TestTieredReplicaWindow(t *testing.T) {
 	require.Zero(t, b.disk.size)
 	b.TruncateWithID(13, first.MessageID())
 	require.True(t, b.checkpointID.EQ(txn.MessageID()))
+	// Same TimeTick with a larger MessageID advances checkpointID; a smaller ID is ignored.
+	larger := walimplstest.NewTestMessageID(100)
+	b.TruncateWithID(15, larger)
+	require.True(t, b.checkpointID.EQ(larger))
+	b.TruncateWithID(15, txn.MessageID())
+	require.True(t, b.checkpointID.EQ(larger))
 }
 
 type replayLog []message.ImmutableMessage
@@ -413,4 +419,46 @@ func TestSpillReadSurvivesConcurrentTruncation(t *testing.T) {
 	_, err = c.Window(t.Context(), 11, "")
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	require.Zero(t, seg.refs.Load())
+}
+
+func TestReplicaReplayUsesPrefixLastConfirmedAnchor(t *testing.T) {
+	// Prefix block (10, 20] ends at tick=20 with LastConfirmedMessageID=18 > checkpointID=10.
+	// When suffix block (20, 30] fails CRC and falls back to L3, replay for (20, 30] must
+	// start at 18 instead of rescanning from global checkpointID=10.
+	m20 := message.NewMutableMessageBeforeAppend([]byte("p20"), map[string]string{"k": "v"}).
+		WithTimeTick(20).WithLastConfirmed(walimplstest.NewTestMessageID(18)).
+		IntoImmutableMessage(walimplstest.NewTestMessageID(20))
+	m30 := spillMessage(30)
+	log := replayLog{m20, m30}
+	cpID := walimplstest.NewTestMessageID(10)
+	b := NewBuffer(10, WithCheckpointID(cpID), WithRangeReader(log), WithL1MaxBytes(0), WithL2Config(t.TempDir(), 1, 1<<20))
+	defer b.Close()
+	b.Observe([]message.ImmutableMessage{m20}, 20)
+	b.disk.pending.Wait()
+	b.Observe([]message.ImmutableMessage{m30}, 30)
+	b.disk.pending.Wait()
+	require.Len(t, b.disk.segments, 2)
+	_, err := b.disk.segments[1].file.WriteAt([]byte{0xff}, 8)
+	require.NoError(t, err)
+
+	var seenStart message.MessageID
+	var original func(replayLog, context.Context, message.MessageID, uint64, uint64, string) ([]message.ImmutableMessage, error)
+	patch := mockey.Mock(replayLog.ReadRange).Origin(&original).To(func(l replayLog, ctx context.Context, start message.MessageID, after, end uint64, vc string) ([]message.ImmutableMessage, error) {
+		seenStart = start
+		require.EqualValues(t, 20, after)
+		require.EqualValues(t, 30, end)
+		return original(l, ctx, start, after, end, vc)
+	}).Build()
+	defer patch.UnPatch()
+
+	c, _, err := b.Pin(false)
+	require.NoError(t, err)
+	defer c.Close()
+	got, err := c.Window(t.Context(), 30, "")
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+	require.EqualValues(t, 20, got[0].TimeTick())
+	require.EqualValues(t, 30, got[1].TimeTick())
+	require.Equal(t, 1, patch.Times())
+	require.True(t, seenStart.EQ(walimplstest.NewTestMessageID(18)))
 }
