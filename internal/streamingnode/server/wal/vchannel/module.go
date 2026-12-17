@@ -238,9 +238,9 @@ func (m *VChannelRecoveryModule) ObserveMessage(
 		return true, nil
 	}
 	switch msg.MessageType() {
-	case message.MessageTypePrepareSplit, message.MessageTypeActivateSplit, message.MessageTypeRetireSplitShard:
+	case message.MessageTypePrepareShardSplit, message.MessageTypeSwitchShardSplit, message.MessageTypeRetireSplitSource:
 		control := splitstate.Immutable(msg)
-		if m.vchannelView == nil && msg.MessageType() == message.MessageTypePrepareSplit && msg.VChannel() != control.GetSourceVchannel() {
+		if m.vchannelView == nil && msg.MessageType() == message.MessageTypePrepareShardSplit && msg.VChannel() != control.GetSourceVchannel() {
 			m.handleCreateCollectionMessage(splitstate.TargetGenesis(msg))
 		}
 		if m.vchannelView != nil {
@@ -248,7 +248,7 @@ func (m *VChannelRecoveryModule) ObserveMessage(
 				m.pendingDrops = append(m.pendingDrops, retained.Clone())
 				m.flushAllSegmentsCreatedBefore(ctx, retained)
 			}
-			if msg.VChannel() == control.GetSourceVchannel() && (msg.MessageType() == message.MessageTypePrepareSplit || msg.MessageType() == message.MessageTypeActivateSplit) {
+			if msg.VChannel() == control.GetSourceVchannel() && (msg.MessageType() == message.MessageTypePrepareShardSplit || msg.MessageType() == message.MessageTypeSwitchShardSplit) {
 				m.flushAllSegmentsCreatedBefore(ctx, retained)
 			}
 		}

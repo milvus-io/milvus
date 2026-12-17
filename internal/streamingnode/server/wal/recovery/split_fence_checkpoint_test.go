@@ -32,9 +32,9 @@ func TestSplitSwitchSeedRequiresPersistedMetaAndSummary(t *testing.T) {
 	resource.InitForTest(t)
 	const switchTick uint64 = 150
 	source := "p_1v0"
-	msg := message.NewActivateSplitMessageBuilderV2().WithVChannel(source).
-		WithHeader(&message.ActivateSplitMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: source, TargetVchannels: []string{"a", "b"}, SwitchTimeTick: switchTick}).
-		WithBody(&message.ActivateSplitMessageBody{}).MustBuildMutable().
+	msg := message.NewSwitchShardSplitMessageBuilderV2().WithVChannel(source).
+		WithHeader(&message.SwitchShardSplitMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: source, TargetVchannels: []string{"a", "b"}, SwitchTimeTick: switchTick}).
+		WithBody(&message.SwitchShardSplitMessageBody{}).MustBuildMutable().
 		WithTimeTick(switchTick).WithLastConfirmed(rmq.NewRmqID(40)).IntoImmutableMessage(rmq.NewRmqID(50))
 	catalog := mock_metastore.NewMockStreamingNodeCataLog(t)
 	meta := &streamingpb.VChannelMeta{Vchannel: source, State: streamingpb.VChannelState_VCHANNEL_STATE_NORMAL, Split: &streamingpb.VChannelSplitState{SplitTaskId: 2}}
@@ -82,13 +82,13 @@ func TestSplitSwitchSeedRedeliveredAfterRestartWithPersistedSourceBase(t *testin
 	ctx := t.Context()
 	store := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
 	resource.InitForTest(t, resource.OptChunkManager(store))
-	activate := message.NewActivateSplitMessageBuilderV2().WithVChannel(source).
-		WithHeader(&message.ActivateSplitMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: source, TargetVchannels: []string{"a", "b"}, SwitchTimeTick: tick}).
-		WithBody(&message.ActivateSplitMessageBody{}).MustBuildMutable().
+	activate := message.NewSwitchShardSplitMessageBuilderV2().WithVChannel(source).
+		WithHeader(&message.SwitchShardSplitMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: source, TargetVchannels: []string{"a", "b"}, SwitchTimeTick: tick}).
+		WithBody(&message.SwitchShardSplitMessageBody{}).MustBuildMutable().
 		WithTimeTick(tick).WithLastConfirmed(rmq.NewRmqID(40)).IntoImmutableMessage(rmq.NewRmqID(50))
 	meta := newRecoveryTestVChannelMeta(source, 1)
 	meta.CheckpointTimeTick = tick
-	meta.Split = &streamingpb.VChannelSplitState{SplitTaskId: 2, SourceVchannel: source, TargetVchannels: []string{"a", "b"}, State: etcdpb.ShardState_ShardFenced, SwitchTimeTick: tick, ActivateTimeTick: tick}
+	meta.Split = &streamingpb.VChannelSplitState{SplitTaskId: 2, SourceVchannel: source, TargetVchannels: []string{"a", "b"}, State: etcdpb.ShardState_ShardFenced, SwitchTimeTick: tick}
 	catalog := mock_metastore.NewMockStreamingNodeCataLog(t)
 	catalog.EXPECT().GetVChannelBase(mock.Anything, "test-pchannel", source).Return(meta, nil)
 	newOwner := func(cp *utility.WALCheckpoint) *recoveryStorageImpl {

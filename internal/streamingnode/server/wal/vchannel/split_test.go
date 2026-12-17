@@ -33,7 +33,7 @@ func TestPreparedTargetAcceptsTransformSubscription(t *testing.T) {
 	require.NoError(t, err)
 	defer manager.Close()
 	id := walimplstest.NewTestMessageID(20)
-	raw := message.NewPrepareSplitMessageBuilderV2().WithVChannel(target).WithHeader(&message.PrepareSplitMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: "source_1v1", TargetVchannels: []string{target, "q_1v5"}}).WithBody(&message.PrepareSplitMessageBody{Schema: &schemapb.CollectionSchema{Name: "c"}, PartitionIds: []int64{1}}).MustBuildMutable().WithLastConfirmed(id).WithTimeTick(20).IntoImmutableMessage(id)
+	raw := message.NewPrepareShardSplitMessageBuilderV2().WithVChannel(target).WithHeader(&message.PrepareShardSplitMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: "source_1v1", TargetVchannels: []string{target, "q_1v5"}}).WithBody(&message.PrepareShardSplitMessageBody{Schema: &schemapb.CollectionSchema{Name: "c"}, PartitionIds: []int64{1}}).MustBuildMutable().WithLastConfirmed(id).WithTimeTick(20).IntoImmutableMessage(id)
 	summary.ObserveMessage(t.Context(), raw)
 	tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
 	owner := tracker.Track(raw)
@@ -42,7 +42,7 @@ func TestPreparedTargetAcceptsTransformSubscription(t *testing.T) {
 	ref.Release()
 	owner.Release()
 	got := manager.RecoverySnapshot().VChannels[target]
-	require.Equal(t, etcdpb.ShardState_ShardPreparingTarget, got.Split.State)
+	require.Equal(t, etcdpb.ShardState_ShardSplitTargetPreparing, got.Split.State)
 	require.Equal(t, "c", got.Schema.Name)
 	require.True(t, manager.Module(target).IsPreparingSplitTarget())
 	recovered, err := NewPChannelRecoveryManager(PChannelManagerConfig{PChannel: "p", VChannelMetas: map[string]*streamingpb.VChannelMeta{target: manager.Module(target).vchannelView.AssignmentMeta()}})
@@ -67,7 +67,7 @@ func TestPreparedTargetAcceptsTransformSubscription(t *testing.T) {
 
 func TestRetiredSourceRecoveryKeepsOnlySwitch(t *testing.T) {
 	const vc = "p_1v0"
-	meta := &streamingpb.VChannelMeta{Vchannel: vc, State: streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED, CheckpointTimeTick: 40, CollectionInfo: &streamingpb.CollectionInfoOfVChannel{CollectionId: 1}, Split: &streamingpb.VChannelSplitState{SplitTaskId: 5, SourceVchannel: vc, State: etcdpb.ShardState_ShardRetired, SwitchTimeTick: 20, ActivateTimeTick: 20}}
+	meta := &streamingpb.VChannelMeta{Vchannel: vc, State: streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED, CheckpointTimeTick: 40, CollectionInfo: &streamingpb.CollectionInfoOfVChannel{CollectionId: 1}, Split: &streamingpb.VChannelSplitState{SplitTaskId: 5, SourceVchannel: vc, State: etcdpb.ShardState_ShardRetired, SwitchTimeTick: 20}}
 	manager, err := NewPChannelRecoveryManager(PChannelManagerConfig{PChannel: "p", VChannelMetas: map[string]*streamingpb.VChannelMeta{vc: meta}})
 	require.NoError(t, err)
 	defer manager.Close()
@@ -110,7 +110,7 @@ func TestSeedReferenceRequiresTargetWriteAndConsumedCheckpoint(t *testing.T) {
 	state, live = b.WritePathRecoveryState()
 	require.True(t, live)
 	require.Equal(t, int64(2), state.Seed.GetTaskId())
-	for _, status := range []etcdpb.ShardState{etcdpb.ShardState_ShardPreparingSplit, etcdpb.ShardState_ShardFenced, etcdpb.ShardState_ShardNormal, etcdpb.ShardState_ShardRetired} {
+	for _, status := range []etcdpb.ShardState{etcdpb.ShardState_ShardSplitSourcePreparing, etcdpb.ShardState_ShardFenced, etcdpb.ShardState_ShardNormal, etcdpb.ShardState_ShardRetired} {
 		meta := snap
 		pinned := NewVChannelViewFromMeta(meta)
 		pinned.meta.Split = &streamingpb.VChannelSplitState{State: status, SourceVchannel: "a", SplitTaskId: 3}
@@ -165,41 +165,41 @@ func TestSplitGenesisTimeTickPreservedAcrossConsecutiveSplits(t *testing.T) {
 		owner.Release()
 	}
 
-	// First split prepares T1 at tick 20; genesis tick G_1 is assigned on ActivateSplit.
+	// First split prepares T1 at tick 20; genesis tick G_1 is assigned on SwitchShardSplit.
 	id20 := walimplstest.NewTestMessageID(20)
-	observe(message.NewPrepareSplitMessageBuilderV2().WithVChannel(t1).
-		WithHeader(&message.PrepareSplitMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: "source_1v1", TargetVchannels: []string{t1, "q_1v5"}}).
-		WithBody(&message.PrepareSplitMessageBody{Schema: &schemapb.CollectionSchema{Name: "c"}, PartitionIds: []int64{1}}).
+	observe(message.NewPrepareShardSplitMessageBuilderV2().WithVChannel(t1).
+		WithHeader(&message.PrepareShardSplitMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: "source_1v1", TargetVchannels: []string{t1, "q_1v5"}}).
+		WithBody(&message.PrepareShardSplitMessageBody{Schema: &schemapb.CollectionSchema{Name: "c"}, PartitionIds: []int64{1}}).
 		MustBuildMutable().WithLastConfirmed(id20).WithTimeTick(20).IntoImmutableMessage(id20))
 	require.Zero(t, manager.Module(t1).vchannelView.AssignmentMeta().GetSplitGenesisTimeTick())
 
 	// Activate first split on T1 at tick 30 (with switch tick 25) -> G_1 = 30.
 	id30 := walimplstest.NewTestMessageID(30)
-	observe(message.NewActivateSplitMessageBuilderV2().WithVChannel(t1).
-		WithHeader(&message.ActivateSplitMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: "source_1v1", TargetVchannels: []string{t1, "q_1v5"}, SwitchTimeTick: 25}).
-		WithBody(&message.ActivateSplitMessageBody{}).
+	observe(message.NewSwitchShardSplitMessageBuilderV2().WithVChannel(t1).
+		WithHeader(&message.SwitchShardSplitMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: "source_1v1", TargetVchannels: []string{t1, "q_1v5"}, SwitchTimeTick: 25}).
+		WithBody(&message.SwitchShardSplitMessageBody{}).
 		MustBuildMutable().WithLastConfirmed(id30).WithTimeTick(30).IntoImmutableMessage(id30))
 	require.EqualValues(t, 30, manager.Module(t1).vchannelView.AssignmentMeta().GetSplitGenesisTimeTick())
 
 	// Second split uses T1 as source at tick 50 and creates/activates T3 at ticks 51/60.
 	id50 := walimplstest.NewTestMessageID(50)
-	observe(message.NewPrepareSplitMessageBuilderV2().WithVChannel(t1).
-		WithHeader(&message.PrepareSplitMessageHeader{CollectionId: 1, SplitTaskId: 9, SourceVchannel: t1, TargetVchannels: []string{t3, "q_1v7"}}).
-		WithBody(&message.PrepareSplitMessageBody{}).
+	observe(message.NewPrepareShardSplitMessageBuilderV2().WithVChannel(t1).
+		WithHeader(&message.PrepareShardSplitMessageHeader{CollectionId: 1, SplitTaskId: 9, SourceVchannel: t1, TargetVchannels: []string{t3, "q_1v7"}}).
+		WithBody(&message.PrepareShardSplitMessageBody{}).
 		MustBuildMutable().WithLastConfirmed(id50).WithTimeTick(50).IntoImmutableMessage(id50))
 	t1Meta := manager.Module(t1).vchannelView.AssignmentMeta()
 	require.EqualValues(t, 30, t1Meta.GetSplitGenesisTimeTick(), "consecutive split on T1 must preserve T1's activation genesis tick")
 	require.EqualValues(t, 50, t1Meta.GetSplit().GetPrepareTimeTick())
 
 	id51 := walimplstest.NewTestMessageID(51)
-	observe(message.NewPrepareSplitMessageBuilderV2().WithVChannel(t3).
-		WithHeader(&message.PrepareSplitMessageHeader{CollectionId: 1, SplitTaskId: 9, SourceVchannel: t1, TargetVchannels: []string{t3, "q_1v7"}}).
-		WithBody(&message.PrepareSplitMessageBody{Schema: &schemapb.CollectionSchema{Name: "c"}, PartitionIds: []int64{1}}).
+	observe(message.NewPrepareShardSplitMessageBuilderV2().WithVChannel(t3).
+		WithHeader(&message.PrepareShardSplitMessageHeader{CollectionId: 1, SplitTaskId: 9, SourceVchannel: t1, TargetVchannels: []string{t3, "q_1v7"}}).
+		WithBody(&message.PrepareShardSplitMessageBody{Schema: &schemapb.CollectionSchema{Name: "c"}, PartitionIds: []int64{1}}).
 		MustBuildMutable().WithLastConfirmed(id51).WithTimeTick(51).IntoImmutableMessage(id51))
 	id60 := walimplstest.NewTestMessageID(60)
-	observe(message.NewActivateSplitMessageBuilderV2().WithVChannel(t3).
-		WithHeader(&message.ActivateSplitMessageHeader{CollectionId: 1, SplitTaskId: 9, SourceVchannel: t1, TargetVchannels: []string{t3, "q_1v7"}, SwitchTimeTick: 55}).
-		WithBody(&message.ActivateSplitMessageBody{}).
+	observe(message.NewSwitchShardSplitMessageBuilderV2().WithVChannel(t3).
+		WithHeader(&message.SwitchShardSplitMessageHeader{CollectionId: 1, SplitTaskId: 9, SourceVchannel: t1, TargetVchannels: []string{t3, "q_1v7"}, SwitchTimeTick: 55}).
+		WithBody(&message.SwitchShardSplitMessageBody{}).
 		MustBuildMutable().WithLastConfirmed(id60).WithTimeTick(60).IntoImmutableMessage(id60))
 	require.EqualValues(t, 60, manager.Module(t3).vchannelView.AssignmentMeta().GetSplitGenesisTimeTick())
 
@@ -222,25 +222,25 @@ func TestObserveSplitAdmissionReplayParity(t *testing.T) {
 	targets := []string{t1, t2}
 	makePrepare := func(vc string, tick uint64) (message.ImmutableMessage, splitstate.Control) {
 		id := walimplstest.NewTestMessageID(int64(tick))
-		h := &message.PrepareSplitMessageHeader{CollectionId: 1, SplitTaskId: 7, SourceVchannel: src, TargetVchannels: targets}
-		msg := message.NewPrepareSplitMessageBuilderV2().WithVChannel(vc).WithHeader(h).
-			WithBody(&message.PrepareSplitMessageBody{Schema: &schemapb.CollectionSchema{Name: "c"}, PartitionIds: []int64{1}}).
+		h := &message.PrepareShardSplitMessageHeader{CollectionId: 1, SplitTaskId: 7, SourceVchannel: src, TargetVchannels: targets}
+		msg := message.NewPrepareShardSplitMessageBuilderV2().WithVChannel(vc).WithHeader(h).
+			WithBody(&message.PrepareShardSplitMessageBody{Schema: &schemapb.CollectionSchema{Name: "c"}, PartitionIds: []int64{1}}).
 			MustBuildMutable().WithLastConfirmed(id).WithTimeTick(tick).IntoImmutableMessage(id)
 		return msg, splitstate.Immutable(msg)
 	}
 	makeActivate := func(vc string, tick, switchTick uint64) (message.ImmutableMessage, splitstate.Control) {
 		id := walimplstest.NewTestMessageID(int64(tick))
-		h := &message.ActivateSplitMessageHeader{CollectionId: 1, SplitTaskId: 7, SourceVchannel: src, TargetVchannels: targets, SwitchTimeTick: switchTick}
-		msg := message.NewActivateSplitMessageBuilderV2().WithVChannel(vc).WithHeader(h).
-			WithBody(&message.ActivateSplitMessageBody{}).
+		h := &message.SwitchShardSplitMessageHeader{CollectionId: 1, SplitTaskId: 7, SourceVchannel: src, TargetVchannels: targets, SwitchTimeTick: switchTick}
+		msg := message.NewSwitchShardSplitMessageBuilderV2().WithVChannel(vc).WithHeader(h).
+			WithBody(&message.SwitchShardSplitMessageBody{}).
 			MustBuildMutable().WithLastConfirmed(id).WithTimeTick(tick).IntoImmutableMessage(id)
 		return msg, splitstate.Immutable(msg)
 	}
 	makeRetire := func(tick uint64) (message.ImmutableMessage, splitstate.Control) {
 		id := walimplstest.NewTestMessageID(int64(tick))
-		h := &message.RetireSplitShardMessageHeader{CollectionId: 1, SplitTaskId: 7, SourceVchannel: src}
-		msg := message.NewRetireSplitShardMessageBuilderV2().WithVChannel(src).WithHeader(h).
-			WithBody(&message.RetireSplitShardMessageBody{}).
+		h := &message.RetireSplitSourceMessageHeader{CollectionId: 1, SplitTaskId: 7, SourceVchannel: src}
+		msg := message.NewRetireSplitSourceMessageBuilderV2().WithVChannel(src).WithHeader(h).
+			WithBody(&message.RetireSplitSourceMessageBody{}).
 			MustBuildMutable().WithLastConfirmed(id).WithTimeTick(tick).IntoImmutableMessage(id)
 		return msg, splitstate.Immutable(msg)
 	}
@@ -335,7 +335,7 @@ func TestObserveSplitAdmissionReplayParity(t *testing.T) {
 		require.NotNil(t, recovered)
 		msg := recovered.(string)
 		require.Contains(t, msg, src)
-		require.Contains(t, msg, "ActivateSplit")
+		require.Contains(t, msg, "SwitchShardSplit")
 		require.Contains(t, msg, "task=7")
 		require.Contains(t, msg, "persisted=")
 	})
@@ -357,14 +357,14 @@ func TestPendingDropFreezesTransformMaterializedTimeTickUntilComplete(t *testing
 		},
 		Split: &streamingpb.VChannelSplitState{
 			SplitTaskId:     7,
-			State:           etcdpb.ShardState_ShardPreparingSplit,
+			State:           etcdpb.ShardState_ShardSplitSourcePreparing,
 			SourceVchannel:  src,
 			TargetVchannels: targets,
 			PrepareTimeTick: 10,
 		},
 	})
 
-	// Simulate a pending partition drop before ActivateSplit + Transform materialization.
+	// Simulate a pending partition drop before SwitchShardSplit + Transform materialization.
 	dropID := walimplstest.NewTestMessageID(20)
 	dropMsg := message.NewDropPartitionMessageBuilderV1().WithVChannel(src).
 		WithHeader(&message.DropPartitionMessageHeader{CollectionId: 1, PartitionId: 101}).
@@ -372,11 +372,11 @@ func TestPendingDropFreezesTransformMaterializedTimeTickUntilComplete(t *testing
 		MustBuildMutable().WithLastConfirmed(dropID).WithTimeTick(20).IntoImmutableMessage(dropID)
 	require.True(t, view.ObserveDropPartitionMessageV1(message.MustAsImmutableDropPartitionMessageV1(dropMsg)))
 
-	// Observe ActivateSplit and advance TransformMaterializedTimeTick past the drop tick.
+	// Observe SwitchShardSplit and advance TransformMaterializedTimeTick past the drop tick.
 	actID := walimplstest.NewTestMessageID(30)
-	actHeader := &message.ActivateSplitMessageHeader{CollectionId: 1, SplitTaskId: 7, SourceVchannel: src, TargetVchannels: targets, SwitchTimeTick: 30}
-	actMsg := message.NewActivateSplitMessageBuilderV2().WithVChannel(src).WithHeader(actHeader).
-		WithBody(&message.ActivateSplitMessageBody{}).
+	actHeader := &message.SwitchShardSplitMessageHeader{CollectionId: 1, SplitTaskId: 7, SourceVchannel: src, TargetVchannels: targets, SwitchTimeTick: 30}
+	actMsg := message.NewSwitchShardSplitMessageBuilderV2().WithVChannel(src).WithHeader(actHeader).
+		WithBody(&message.SwitchShardSplitMessageBody{}).
 		MustBuildMutable().WithLastConfirmed(actID).WithTimeTick(30).IntoImmutableMessage(actID)
 	require.False(t, view.observeSplit(actMsg, splitstate.Immutable(actMsg)))
 	view.SetTransformMaterializedTimeTick(40)

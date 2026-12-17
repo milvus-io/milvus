@@ -42,9 +42,9 @@ type shardInterceptor struct {
 func (impl *shardInterceptor) initOpTable() {
 	impl.ops = map[message.MessageType]interceptors.AppendInterceptorCall{
 		message.MessageTypeCreateCollection:   impl.handleCreateCollection,
-		message.MessageTypePrepareSplit:       impl.handleSplit,
-		message.MessageTypeActivateSplit:      impl.handleSplit,
-		message.MessageTypeRetireSplitShard:   impl.handleSplit,
+		message.MessageTypePrepareShardSplit:  impl.handleSplit,
+		message.MessageTypeSwitchShardSplit:   impl.handleSplit,
+		message.MessageTypeRetireSplitSource:  impl.handleSplit,
 		message.MessageTypeRestoreSnapshot:    impl.handleRestoreSnapshot,
 		message.MessageTypeDropCollection:     impl.handleDropCollection,
 		message.MessageTypeCreatePartition:    impl.handleCreatePartition,
@@ -505,7 +505,7 @@ func (impl *shardInterceptor) Close() {
 type mutableInsertOrUpsert struct {
 	ctx              context.Context
 	header           *message.InsertOrUpsertHeader
-	splitTarget      *message.SplitTargetHeader
+	splitTarget      *message.SplitTarget
 	primary          *schemapb.FieldSchema
 	readRows         func(context.Context) (*message.InsertRows, error)
 	overwriteColumns func([]*schemapb.FieldData)

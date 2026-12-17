@@ -176,19 +176,19 @@ func (impl *idempotencyInterceptor) restoreReplicatedTxnBuffers(txnBuffer *utili
 func (impl *idempotencyInterceptor) DoAppend(ctx context.Context, msg message.MutableMessage, append interceptors.Append) (message.MessageID, error) {
 	if !funcutil.IsControlChannel(msg.VChannel()) {
 		switch msg.MessageType() {
-		case message.MessageTypePrepareSplit, message.MessageTypeActivateSplit, message.MessageTypeRetireSplitShard:
+		case message.MessageTypePrepareShardSplit, message.MessageTypeSwitchShardSplit, message.MessageTypeRetireSplitSource:
 			impl.replicatedMu.Lock()
 			defer impl.replicatedMu.Unlock()
 			var id message.MessageID
 			var err error
-			if msg.MessageType() == message.MessageTypeActivateSplit {
+			if msg.MessageType() == message.MessageTypeSwitchShardSplit {
 				id, err = impl.activateSplit(ctx, msg, append)
 			} else {
 				id, err = append(ctx, msg)
 			}
 			if err == nil {
 				impl.splitAdmission[msg.VChannel()] = impl.param.ShardManager.SplitState(msg.VChannel())
-				if msg.MessageType() == message.MessageTypeRetireSplitShard {
+				if msg.MessageType() == message.MessageTypeRetireSplitSource {
 					impl.cache.dropVChannel(msg.VChannel())
 				}
 				impl.topologyGeneration++

@@ -34,7 +34,7 @@ func TestLocalSeedRequiresCoverageAndSwitch(t *testing.T) {
 	summary.InitLastAcked(25)
 
 	// Before the source exports its seed, ForActivation returns a retriable error.
-	control := &messagespb.ActivateSplitMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: "s", TargetVchannels: []string{"a", "b"}, SwitchTimeTick: 25}
+	control := &messagespb.SwitchShardSplitMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: "s", TargetVchannels: []string{"a", "b"}, SwitchTimeTick: 25}
 	_, err := ForActivation(ctx, store, control, "a", false)
 	require.Error(t, err)
 	require.False(t, status.AsStreamingError(err).IsUnrecoverable())
@@ -54,21 +54,21 @@ func TestLocalSeedRequiresCoverageAndSwitch(t *testing.T) {
 
 	// Primary rejects header switch tick preceding local seed, accepts redelivery >= local seed;
 	// CDC secondary always uses local seed switch tick.
-	earlier := proto.Clone(control).(*messagespb.ActivateSplitMessageHeader)
+	earlier := proto.Clone(control).(*messagespb.SwitchShardSplitMessageHeader)
 	earlier.SwitchTimeTick = 20
 	_, err = ForActivation(ctx, store, earlier, "a", false)
 	require.Error(t, err)
 	gotReplicated, err := ForActivation(ctx, store, earlier, "a", true)
 	require.NoError(t, err)
 	require.EqualValues(t, 25, gotReplicated.SwitchTimeTick)
-	later := proto.Clone(control).(*messagespb.ActivateSplitMessageHeader)
+	later := proto.Clone(control).(*messagespb.SwitchShardSplitMessageHeader)
 	later.SwitchTimeTick = 99
 	gotRedelivered, err := ForActivation(ctx, store, later, "a", false)
 	require.NoError(t, err)
 	require.EqualValues(t, 25, gotRedelivered.SwitchTimeTick)
 
 	// A mismatched source vchannel is rejected.
-	wrongSource := proto.Clone(control).(*messagespb.ActivateSplitMessageHeader)
+	wrongSource := proto.Clone(control).(*messagespb.SwitchShardSplitMessageHeader)
 	wrongSource.SourceVchannel = "other"
 	_, err = ForActivation(ctx, store, wrongSource, "a", false)
 	require.Error(t, err)

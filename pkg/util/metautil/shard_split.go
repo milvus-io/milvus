@@ -33,7 +33,7 @@ func ShardSplitTaskKey(collectionID, taskID int64) string {
 // its sealed segment and historical schema references are still draining.
 func IsRetiredSplitSource(meta *streamingpb.VChannelMeta) bool {
 	s := meta.GetSplit()
-	return s.GetState() == etcdpb.ShardState_ShardRetired && s.GetSourceVchannel() == meta.GetVchannel() && s.GetActivateTimeTick() > 0 && s.GetSwitchTimeTick() > 0
+	return s.GetState() == etcdpb.ShardState_ShardRetired && s.GetSourceVchannel() == meta.GetVchannel() && s.GetSwitchTimeTick() > 0
 }
 
 func IsCompactSplitTombstone(meta *streamingpb.VChannelMeta) bool {

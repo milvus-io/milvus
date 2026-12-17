@@ -804,7 +804,7 @@ func (info *VChannelView) observeSplit(msg message.ImmutableMessage, control spl
 	info.mu.Lock()
 	defer info.mu.Unlock()
 	// Target creation installs the preparation record at this same tick.
-	genesis := info.meta.Split == nil && msg.MessageType() == message.MessageTypePrepareSplit && msg.VChannel() != control.GetSourceVchannel() && info.meta.CheckpointTimeTick == msg.TimeTick()
+	genesis := info.meta.Split == nil && msg.MessageType() == message.MessageTypePrepareShardSplit && msg.VChannel() != control.GetSourceVchannel() && info.meta.CheckpointTimeTick == msg.TimeTick()
 	if !genesis && !info.shouldObserveLocked(msg.TimeTick()) {
 		return false
 	}
@@ -814,8 +814,8 @@ func (info *VChannelView) observeSplit(msg message.ImmutableMessage, control spl
 			msg.VChannel(), msg.MessageType(), msg.TimeTick(), info.meta.Split,
 			control.GetCollectionId(), control.GetSplitTaskId(), control.GetSourceVchannel(), control.Targets, err))
 	}
-	if msg.MessageType() == message.MessageTypeActivateSplit && msg.VChannel() != control.GetSourceVchannel() && info.meta.GetSplit().GetActivateTimeTick() == 0 {
-		switchTick := message.MustAsImmutableActivateSplitMessageV2(msg).Header().GetSwitchTimeTick()
+	if msg.MessageType() == message.MessageTypeSwitchShardSplit && msg.VChannel() != control.GetSourceVchannel() && info.meta.GetSplit().GetSwitchTimeTick() == 0 {
+		switchTick := message.MustAsImmutableSwitchShardSplitMessageV2(msg).Header().GetSwitchTimeTick()
 		next.SwitchTimeTick = switchTick
 		if info.meta.SplitGenesisTimeTick == 0 {
 			info.meta.SplitGenesisTimeTick = msg.TimeTick()
@@ -842,7 +842,7 @@ func (m *VChannelRecoveryModule) IsPreparingSplitTarget() bool {
 	}
 	view.mu.Lock()
 	defer view.mu.Unlock()
-	return view.meta.GetSplit().GetState() == etcdpb.ShardState_ShardPreparingTarget
+	return view.meta.GetSplit().GetState() == etcdpb.ShardState_ShardSplitTargetPreparing
 }
 
 // Observe the first committed write on this target that reaches the seed's
@@ -865,7 +865,7 @@ func (info *VChannelView) seedCleanupCandidateLocked() bool {
 		return false
 	}
 	switch info.meta.GetSplit().GetState() {
-	case etcdpb.ShardState_ShardPreparingSplit, etcdpb.ShardState_ShardFenced:
+	case etcdpb.ShardState_ShardSplitSourcePreparing, etcdpb.ShardState_ShardFenced:
 		// A successor Fence exports its inherited window before exposing targets.
 		return false
 	case etcdpb.ShardState_ShardRetired:

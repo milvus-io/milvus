@@ -101,8 +101,8 @@ func (cm *MVCCManager) UpdateMVCC(msg message.MutableMessage) {
 	}
 	progress, live := cm.vchannelMVCCTimestamps[vchannel]
 	switch msgType {
-	case message.MessageTypeActivateSplit:
-		if msg.VChannel() == message.MustAsMutableActivateSplitMessageV2(msg).Header().SourceVchannel {
+	case message.MessageTypeSwitchShardSplit:
+		if msg.VChannel() == message.MustAsMutableSwitchShardSplitMessageV2(msg).Header().SourceVchannel {
 			return
 		}
 	case message.MessageTypeCreateCollection:

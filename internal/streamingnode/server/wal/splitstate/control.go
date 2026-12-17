@@ -31,12 +31,12 @@ func control(h Header) Control {
 
 func Mutable(msg message.MutableMessage) Control {
 	switch msg.MessageType() {
-	case message.MessageTypePrepareSplit:
-		return control(message.MustAsMutablePrepareSplitMessageV2(msg).Header())
-	case message.MessageTypeActivateSplit:
-		return control(message.MustAsMutableActivateSplitMessageV2(msg).Header())
-	case message.MessageTypeRetireSplitShard:
-		return control(message.MustAsMutableRetireSplitShardMessageV2(msg).Header())
+	case message.MessageTypePrepareShardSplit:
+		return control(message.MustAsMutablePrepareShardSplitMessageV2(msg).Header())
+	case message.MessageTypeSwitchShardSplit:
+		return control(message.MustAsMutableSwitchShardSplitMessageV2(msg).Header())
+	case message.MessageTypeRetireSplitSource:
+		return control(message.MustAsMutableRetireSplitSourceMessageV2(msg).Header())
 	default:
 		panic("expected split control message")
 	}
@@ -44,12 +44,12 @@ func Mutable(msg message.MutableMessage) Control {
 
 func Immutable(msg message.ImmutableMessage) Control {
 	switch msg.MessageType() {
-	case message.MessageTypePrepareSplit:
-		return control(message.MustAsImmutablePrepareSplitMessageV2(msg).Header())
-	case message.MessageTypeActivateSplit:
-		return control(message.MustAsImmutableActivateSplitMessageV2(msg).Header())
-	case message.MessageTypeRetireSplitShard:
-		return control(message.MustAsImmutableRetireSplitShardMessageV2(msg).Header())
+	case message.MessageTypePrepareShardSplit:
+		return control(message.MustAsImmutablePrepareShardSplitMessageV2(msg).Header())
+	case message.MessageTypeSwitchShardSplit:
+		return control(message.MustAsImmutableSwitchShardSplitMessageV2(msg).Header())
+	case message.MessageTypeRetireSplitSource:
+		return control(message.MustAsImmutableRetireSplitSourceMessageV2(msg).Header())
 	default:
 		panic("expected split control message")
 	}
@@ -61,63 +61,61 @@ func Immutable(msg message.ImmutableMessage) Control {
 func (c Control) Next(kind message.MessageType, local string, tt uint64, old *streamingpb.VChannelSplitState) (*streamingpb.VChannelSplitState, error) {
 	source := local == c.GetSourceVchannel()
 	if c.GetSplitTaskId() <= 0 || c.GetCollectionId() <= 0 || c.GetSourceVchannel() == "" ||
-		(kind != message.MessageTypeRetireSplitShard && (len(c.Targets) != 2 || c.Targets[0] == "" || c.Targets[1] == "" ||
+		(kind != message.MessageTypeRetireSplitSource && (len(c.Targets) != 2 || c.Targets[0] == "" || c.Targets[1] == "" ||
 			c.Targets[0] == c.Targets[1] || slices.Contains(c.Targets, c.GetSourceVchannel()))) ||
 		(!source && !slices.Contains(c.Targets, local)) {
 		return nil, status.NewInvalidArgument("invalid %s for local shard %s", kind, local)
 	}
 	state := old.GetState()
 	same := old != nil && old.SplitTaskId == c.GetSplitTaskId()
-	if kind == message.MessageTypePrepareSplit {
+	if kind == message.MessageTypePrepareShardSplit {
 		if same {
 			return old, nil
 		}
 		if state != etcdpb.ShardState_ShardNormal {
 			return nil, status.NewUnrecoverableError("shard %s already has split task %d", local, old.GetSplitTaskId())
 		}
-		state = etcdpb.ShardState_ShardPreparingTarget
+		state = etcdpb.ShardState_ShardSplitTargetPreparing
 		if source {
-			state = etcdpb.ShardState_ShardPreparingSplit
+			state = etcdpb.ShardState_ShardSplitSourcePreparing
 		}
 		return &streamingpb.VChannelSplitState{State: state, SplitTaskId: c.GetSplitTaskId(), SourceVchannel: c.GetSourceVchannel(), TargetVchannels: slices.Clone(c.Targets), PrepareTimeTick: tt}, nil
 	}
-	if !same || old.SourceVchannel != c.GetSourceVchannel() || (kind != message.MessageTypeRetireSplitShard && !slices.Equal(c.Targets, old.TargetVchannels)) {
+	if !same || old.SourceVchannel != c.GetSourceVchannel() || (kind != message.MessageTypeRetireSplitSource && !slices.Equal(c.Targets, old.TargetVchannels)) {
 		return nil, status.NewUnrecoverableError("split task %d does not own shard %s", c.GetSplitTaskId(), local)
 	}
 	next := &streamingpb.VChannelSplitState{
-		State:            state,
-		SplitTaskId:      old.SplitTaskId,
-		SourceVchannel:   old.SourceVchannel,
-		TargetVchannels:  old.TargetVchannels,
-		PrepareTimeTick:  old.PrepareTimeTick,
-		SwitchTimeTick:   old.SwitchTimeTick,
-		ActivateTimeTick: old.ActivateTimeTick,
+		State:           state,
+		SplitTaskId:     old.SplitTaskId,
+		SourceVchannel:  old.SourceVchannel,
+		TargetVchannels: old.TargetVchannels,
+		PrepareTimeTick: old.PrepareTimeTick,
+		SwitchTimeTick:  old.SwitchTimeTick,
 	}
 	switch kind {
-	case message.MessageTypeActivateSplit:
+	case message.MessageTypeSwitchShardSplit:
 		if source {
 			if old.SwitchTimeTick != 0 {
 				return old, nil
 			}
-			if state != etcdpb.ShardState_ShardPreparingSplit {
+			if state != etcdpb.ShardState_ShardSplitSourcePreparing {
 				break
 			}
 			next.State = etcdpb.ShardState_ShardFenced
 			next.SwitchTimeTick = tt
-			next.ActivateTimeTick = tt
 			return next, nil
 		}
-		if old.ActivateTimeTick != 0 {
+		if old.SwitchTimeTick != 0 {
 			return old, nil
 		}
-		if state != etcdpb.ShardState_ShardPreparingTarget {
+		if state != etcdpb.ShardState_ShardSplitTargetPreparing {
 			break
 		}
 		next.State = etcdpb.ShardState_ShardNormal
-		next.ActivateTimeTick = tt
+		next.SwitchTimeTick = tt
 		return next, nil
-	case message.MessageTypeRetireSplitShard:
-		if source && old.ActivateTimeTick != 0 {
+	case message.MessageTypeRetireSplitSource:
+		if source && old.SwitchTimeTick != 0 {
 			if state == etcdpb.ShardState_ShardRetired {
 				return old, nil
 			}
@@ -130,9 +128,9 @@ func (c Control) Next(kind message.MessageType, local string, tt uint64, old *st
 
 // Target resolves the WAL envelope `_st` header to this cluster's local target
 // name. Ordinary writes and writes to untouched siblings omit `_st`.
-func Target(state *streamingpb.VChannelSplitState, vc string, target *message.SplitTargetHeader, replicated bool) (string, error) {
+func Target(state *streamingpb.VChannelSplitState, vc string, target *message.SplitTarget, replicated bool) (string, error) {
 	switch state.GetState() {
-	case etcdpb.ShardState_ShardPreparingSplit:
+	case etcdpb.ShardState_ShardSplitSourcePreparing:
 		if target != nil && uint64(target.GetOrdinal()) < uint64(len(state.TargetVchannels)) {
 			local := state.TargetVchannels[target.GetOrdinal()]
 			if replicated || target.GetVchannel() == local {
@@ -151,7 +149,7 @@ func Target(state *streamingpb.VChannelSplitState, vc string, target *message.Sp
 }
 
 func TargetGenesis(msg message.ImmutableMessage) message.ImmutableCreateCollectionMessageV1 {
-	prepare := message.MustAsImmutablePrepareSplitMessageV2(msg)
+	prepare := message.MustAsImmutablePrepareShardSplitMessageV2(msg)
 	h, body := prepare.Header(), prepare.MustBody()
 	create := message.NewCreateCollectionMessageBuilderV1().WithVChannel(msg.VChannel()).
 		WithHeader(&message.CreateCollectionMessageHeader{CollectionId: h.CollectionId, PartitionIds: slices.Clone(body.PartitionIds)}).

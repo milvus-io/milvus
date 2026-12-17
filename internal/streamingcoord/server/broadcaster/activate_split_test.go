@@ -34,7 +34,7 @@ func (w *orderedActivateWAL) AppendMessages(_ context.Context, msgs ...message.M
 	batch := make([]recordedAppend, 0, len(msgs))
 	resps := types.NewAppendResponseN(len(msgs))
 	for i, msg := range msgs {
-		h := message.MustAsMutableActivateSplitMessageV2(msg).Header()
+		h := message.MustAsMutableSwitchShardSplitMessageV2(msg).Header()
 		batch = append(batch, recordedAppend{
 			vchannel:       msg.VChannel(),
 			switchTimeTick: h.GetSwitchTimeTick(),
@@ -46,32 +46,32 @@ func (w *orderedActivateWAL) AppendMessages(_ context.Context, msgs ...message.M
 	return resps
 }
 
-func newActivateSplitBroadcastMessage(src string, targets []string, control string) message.BroadcastMutableMessage {
+func newSwitchShardSplitBroadcastMessage(src string, targets []string, control string) message.BroadcastMutableMessage {
 	vchannels := append([]string{src}, targets...)
 	if control != "" {
 		vchannels = append(vchannels, control)
 	}
-	return message.NewActivateSplitMessageBuilderV2().
+	return message.NewSwitchShardSplitMessageBuilderV2().
 		WithBroadcast(vchannels, message.OptBuildBroadcastAckMode(message.BroadcastAckModeBarrier)).
-		WithHeader(&message.ActivateSplitMessageHeader{
+		WithHeader(&message.SwitchShardSplitMessageHeader{
 			CollectionId:    10,
 			SplitTaskId:     42,
 			SourceVchannel:  src,
 			TargetVchannels: targets,
 		}).
-		WithBody(&message.ActivateSplitMessageBody{}).
+		WithBody(&message.SwitchShardSplitMessageBody{}).
 		MustBuildBroadcast().
 		WithBroadcastID(100)
 }
 
-func TestOrderedActivateSplitTwoStageDeliveryAndRetry(t *testing.T) {
+func TestOrderedSwitchShardSplitTwoStageDeliveryAndRetry(t *testing.T) {
 	const (
 		src     = "p0_10v0"
 		t1      = "p1_10v1"
 		t2      = "p2_10v2"
 		control = "p0_control"
 	)
-	msg := newActivateSplitBroadcastMessage(src, []string{t1, t2}, control)
+	msg := newSwitchShardSplitBroadcastMessage(src, []string{t1, t2}, control)
 	protoTask := createNewWaitAckBroadcastTaskFromMessage(
 		msg,
 		streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_PENDING,
@@ -142,13 +142,13 @@ func TestOrderedActivateSplitTwoStageDeliveryAndRetry(t *testing.T) {
 	require.Equal(t, []recordedAppend{{vchannel: t2, switchTimeTick: 500, barrierTick: 500}}, wal.batches[3])
 }
 
-func TestOrderedActivateSplitRecoversSwitchTickFromPersistedAck(t *testing.T) {
+func TestOrderedSwitchShardSplitRecoversSwitchTickFromPersistedAck(t *testing.T) {
 	const (
 		src = "p0_10v0"
 		t1  = "p1_10v1"
 		t2  = "p2_10v2"
 	)
-	msg := newActivateSplitBroadcastMessage(src, []string{t1, t2}, "")
+	msg := newSwitchShardSplitBroadcastMessage(src, []string{t1, t2}, "")
 	vchannels := msg.BroadcastHeader().VChannels
 	srcIdx := slices.Index(vchannels, src)
 	require.NotEqual(t, -1, srcIdx)
@@ -189,14 +189,14 @@ func TestOrderedActivateSplitRecoversSwitchTickFromPersistedAck(t *testing.T) {
 	}, wal.batches[0])
 }
 
-func TestOrderedActivateSplitEdgeCases(t *testing.T) {
+func TestOrderedSwitchShardSplitEdgeCases(t *testing.T) {
 	const (
 		src = "p0_10v0"
 		t1  = "p1_10v1"
 		t2  = "p2_10v2"
 	)
 	// Missing persisted switch timetick on already-acked source keeps task pending.
-	msg := newActivateSplitBroadcastMessage(src, []string{t1, t2}, "")
+	msg := newSwitchShardSplitBroadcastMessage(src, []string{t1, t2}, "")
 	vchannels := msg.BroadcastHeader().VChannels
 	srcIdx := slices.Index(vchannels, src)
 	bitmap := make([]byte, len(vchannels))

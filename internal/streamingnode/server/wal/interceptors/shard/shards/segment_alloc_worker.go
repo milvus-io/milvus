@@ -54,7 +54,7 @@ type segmentAllocWorker struct {
 	partitionID  int64
 	vchannel     string
 	splitTarget  string
-	splitHeader  *message.SplitTargetHeader
+	splitHeader  *message.SplitTarget
 	wal          wal.WAL
 	// The following fields are preserved across retries to ensure the same segment
 	// configuration is used when rebuilding the message after a failed append.

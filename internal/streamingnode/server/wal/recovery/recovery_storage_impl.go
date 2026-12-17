@@ -273,10 +273,10 @@ func (rs *recoveryStorageImpl) setPersistenceAdmission(admission *replica.Persis
 }
 
 // prepareSwitchSeed exports the source shard's IdempotencySeed after Stage 1
-// ActivateSplit commits on the source WAL, without blocking on residual tail
+// SwitchShardSplit commits on the source WAL, without blocking on residual tail
 // flush or L0 materialization.
 func (r *recoveryStorageImpl) prepareSwitchSeed(ctx context.Context, msg message.ImmutableMessage) error {
-	h := message.MustAsImmutableActivateSplitMessageV2(msg).Header()
+	h := message.MustAsImmutableSwitchShardSplitMessageV2(msg).Header()
 	meta, err := r.writerCatalog.GetVChannelBase(ctx, r.channel.Name, msg.VChannel())
 	if err != nil {
 		return err

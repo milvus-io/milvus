@@ -26,9 +26,9 @@ func (impl *shardInterceptor) handleSplit(ctx context.Context, msg message.Mutab
 		return appendOp(ctx, msg)
 	}
 	isSource := msg.VChannel() == control.GetSourceVchannel()
-	creating := msg.MessageType() == message.MessageTypePrepareSplit && !isSource
+	creating := msg.MessageType() == message.MessageTypePrepareShardSplit && !isSource
 	if creating {
-		body := message.MustAsMutablePrepareSplitMessageV2(msg).MustBody()
+		body := message.MustAsMutablePrepareShardSplitMessageV2(msg).MustBody()
 		if body.GetSchema() == nil {
 			return nil, status.NewInvalidArgument("prepare split on target %s missing schema", msg.VChannel())
 		}
@@ -41,7 +41,7 @@ func (impl *shardInterceptor) handleSplit(ctx context.Context, msg message.Mutab
 	} else if err := impl.shardManager.CheckIfCollectionExists(control.GetCollectionId()); err != nil {
 		return nil, status.NewUnrecoverableError(err.Error())
 	}
-	if isSource && (msg.MessageType() == message.MessageTypePrepareSplit || msg.MessageType() == message.MessageTypeActivateSplit) {
+	if isSource && (msg.MessageType() == message.MessageTypePrepareShardSplit || msg.MessageType() == message.MessageTypeSwitchShardSplit) {
 		ids, err := impl.shardManager.FlushAndFenceSegmentAllocUntil(control.GetCollectionId(), msg.TimeTick())
 		if err != nil {
 			return nil, err
@@ -50,13 +50,13 @@ func (impl *shardInterceptor) handleSplit(ctx context.Context, msg message.Mutab
 		// refer only to the originating cluster.
 		slices.Sort(ids)
 		switch msg.MessageType() {
-		case message.MessageTypePrepareSplit:
-			m := message.MustAsMutablePrepareSplitMessageV2(msg)
+		case message.MessageTypePrepareShardSplit:
+			m := message.MustAsMutablePrepareShardSplitMessageV2(msg)
 			h := m.Header()
 			h.SealedSegmentIds = ids
 			m.OverwriteHeader(h)
-		case message.MessageTypeActivateSplit:
-			m := message.MustAsMutableActivateSplitMessageV2(msg)
+		case message.MessageTypeSwitchShardSplit:
+			m := message.MustAsMutableSwitchShardSplitMessageV2(msg)
 			h := m.Header()
 			h.SealedSegmentIds = ids
 			h.SwitchTimeTick = msg.TimeTick()
@@ -72,8 +72,8 @@ func (impl *shardInterceptor) handleSplit(ctx context.Context, msg message.Mutab
 		impl.shardManager.CreateCollection(created)
 		impl.allocFunctionRunners(control.GetCollectionId(), msg.VChannel(), impl.shardManager.GetCollectionSchemaSnapshot(control.GetCollectionId()))
 	}
-	if msg.MessageType() == message.MessageTypeActivateSplit && !isSource {
-		next.SwitchTimeTick = message.MustAsMutableActivateSplitMessageV2(msg).Header().SwitchTimeTick
+	if msg.MessageType() == message.MessageTypeSwitchShardSplit && !isSource {
+		next.SwitchTimeTick = message.MustAsMutableSwitchShardSplitMessageV2(msg).Header().SwitchTimeTick
 	}
 	impl.shardManager.SetSplitState(control.GetCollectionId(), next)
 	if next.GetState() == etcdpb.ShardState_ShardRetired {
@@ -82,7 +82,7 @@ func (impl *shardInterceptor) handleSplit(ctx context.Context, msg message.Mutab
 	return id, nil
 }
 
-func (impl *shardInterceptor) resolveReplicatedSplitTarget(msg message.MutableMessage) (*message.SplitTargetHeader, error) {
+func (impl *shardInterceptor) resolveReplicatedSplitTarget(msg message.MutableMessage) (*message.SplitTarget, error) {
 	st := message.SplitTargetOf(msg)
 	if msg.ReplicateHeader() == nil || st == nil {
 		return st, nil
@@ -90,7 +90,7 @@ func (impl *shardInterceptor) resolveReplicatedSplitTarget(msg message.MutableMe
 	return impl.resolveSplitTarget(msg)
 }
 
-func (impl *shardInterceptor) resolveSplitTarget(msg message.MutableMessage) (*message.SplitTargetHeader, error) {
+func (impl *shardInterceptor) resolveSplitTarget(msg message.MutableMessage) (*message.SplitTarget, error) {
 	st := message.SplitTargetOf(msg)
 	target, err := splitstate.Target(impl.shardManager.SplitState(msg.VChannel()), msg.VChannel(), st, msg.ReplicateHeader() != nil)
 	if err != nil {
@@ -100,7 +100,7 @@ func (impl *shardInterceptor) resolveSplitTarget(msg message.MutableMessage) (*m
 		return nil, nil
 	}
 	if msg.ReplicateHeader() != nil {
-		st = &message.SplitTargetHeader{Ordinal: st.Ordinal, Vchannel: target}
+		st = &message.SplitTarget{Ordinal: st.Ordinal, Vchannel: target}
 		message.OverwriteSplitTarget(msg, st)
 	}
 	return st, nil

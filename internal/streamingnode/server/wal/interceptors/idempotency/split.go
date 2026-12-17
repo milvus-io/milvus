@@ -33,12 +33,12 @@ func (m *windowManager) installSeed(vc string, seed *streamingpb.IdempotencySeed
 	m.mu.Unlock()
 }
 
-// activateSplit handles the single ordered ActivateSplit switch message.
+// activateSplit handles the single ordered SwitchShardSplit switch message.
 // On Stage 1 (source), the message appends directly to produce T_switch.
 // On Stage 2 (targets), it loads the source's local IdempotencySeed, enforces
 // barrier >= switch_time_tick so G_i > T_switch, appends, and installs the seed.
 func (impl *idempotencyInterceptor) activateSplit(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (message.MessageID, error) {
-	m := message.MustAsMutableActivateSplitMessageV2(msg)
+	m := message.MustAsMutableSwitchShardSplitMessageV2(msg)
 	h := m.Header()
 	vc := msg.VChannel()
 	if vc == h.SourceVchannel {
@@ -47,7 +47,7 @@ func (impl *idempotencyInterceptor) activateSplit(ctx context.Context, msg messa
 	state := impl.param.ShardManager.SplitState(vc)
 	var seed *streamingpb.IdempotencySeed
 	switchTick := h.SwitchTimeTick
-	if slices.Contains(h.TargetVchannels, vc) && (state.GetSplitTaskId() != h.SplitTaskId || state.GetActivateTimeTick() == 0) {
+	if slices.Contains(h.TargetVchannels, vc) && (state.GetSplitTaskId() != h.SplitTaskId || state.GetSwitchTimeTick() == 0) {
 		var err error
 		seed, err = splitseed.ForActivation(ctx, resource.Resource().ChunkManager(), h, vc, msg.ReplicateHeader() != nil)
 		if err != nil {
@@ -85,7 +85,7 @@ func validateSplitAdmission(msg message.MutableMessage, state *streamingpb.VChan
 		return nil
 	case message.MessageTypeCreateSegment, message.MessageTypeBeginTxn, message.MessageTypeCommitTxn:
 		switch state.GetState() {
-		case etcdpb.ShardState_ShardNormal, etcdpb.ShardState_ShardPreparingSplit:
+		case etcdpb.ShardState_ShardNormal, etcdpb.ShardState_ShardSplitSourcePreparing:
 			return nil
 		default:
 			return status.NewShardFenced("shard %s is %s", msg.VChannel(), state.GetState())

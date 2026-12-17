@@ -1157,7 +1157,7 @@ func TestRecoveredSplitOwnerRoutesDML(t *testing.T) {
 	resource.InitForTest(t)
 	const source, target = "p0_71v0", "p2_71v2"
 	split := &streamingpb.VChannelSplitState{
-		State: etcdpb.ShardState_ShardPreparingSplit, SplitTaskId: 75,
+		State: etcdpb.ShardState_ShardSplitSourcePreparing, SplitTaskId: 75,
 		SourceVchannel: source, TargetVchannels: []string{"p1_71v1", target}, PrepareTimeTick: 10,
 	}
 	schema := &schemapb.CollectionSchema{
@@ -1188,7 +1188,7 @@ func TestRecoveredSplitOwnerRoutesDML(t *testing.T) {
 	ctx := t.Context()
 	id := rmq.NewRmqID(14)
 	replica := &message.ReplicateHeader{ClusterID: "primary", VChannel: "remote_71v0", MessageID: id, LastConfirmedMessageID: id, TimeTick: 13}
-	insert := func(st *message.SplitTargetHeader) message.MutableMessage {
+	insert := func(st *message.SplitTarget) message.MutableMessage {
 		b := message.NewInsertMessageBuilderV1().WithVChannel(source).
 			WithHeader(&message.InsertMessageHeader{
 				CollectionId: 71,
@@ -1206,7 +1206,7 @@ func TestRecoveredSplitOwnerRoutesDML(t *testing.T) {
 		}
 		return b.MustBuildMutable().WithTimeTick(14)
 	}
-	del := func(st *message.SplitTargetHeader) message.MutableMessage {
+	del := func(st *message.SplitTarget) message.MutableMessage {
 		b := message.NewDeleteMessageBuilderV1().WithVChannel(source).
 			WithHeader(&message.DeleteMessageHeader{CollectionId: 71, Rows: 1}).
 			WithBody(&msgpb.DeleteRequest{CollectionID: 71, NumRows: 1, PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{101}}}}})
@@ -1216,7 +1216,7 @@ func TestRecoveredSplitOwnerRoutesDML(t *testing.T) {
 		return b.MustBuildMutable().WithTimeTick(15)
 	}
 	appendOK := func(context.Context, message.MutableMessage) (message.MessageID, error) { return id, nil }
-	remoteTarget := &message.SplitTargetHeader{Ordinal: 1, Vchannel: "remote_71v2"}
+	remoteTarget := &message.SplitTarget{Ordinal: 1, Vchannel: "remote_71v2"}
 	in := insert(remoteTarget).WithReplicateHeader(replica)
 	_, err := interceptor.DoAppend(ctx, in, appendOK)
 	require.NoError(t, err)
@@ -1237,13 +1237,13 @@ func TestRecoveredSplitOwnerRoutesDML(t *testing.T) {
 		_, err := interceptor.DoAppend(ctx, m, rejectAppend)
 		require.True(t, status.AsStreamingError(err).IsRoutingStale())
 	}
-	// ActivateSplit on source immediately fences writes on the source shard.
-	activate := message.NewActivateSplitMessageBuilderV2().WithVChannel(source).
-		WithHeader(&message.ActivateSplitMessageHeader{CollectionId: 71, SplitTaskId: 75, SourceVchannel: source, TargetVchannels: []string{"p1_71v1", target}}).
-		WithBody(&message.ActivateSplitMessageBody{}).MustBuildMutable().WithTimeTick(16)
+	// SwitchShardSplit on source immediately fences writes on the source shard.
+	activate := message.NewSwitchShardSplitMessageBuilderV2().WithVChannel(source).
+		WithHeader(&message.SwitchShardSplitMessageHeader{CollectionId: 71, SplitTaskId: 75, SourceVchannel: source, TargetVchannels: []string{"p1_71v1", target}}).
+		WithBody(&message.SwitchShardSplitMessageBody{}).MustBuildMutable().WithTimeTick(16)
 	_, err = interceptor.DoAppend(ctx, activate, appendOK)
 	require.NoError(t, err)
-	require.EqualValues(t, 16, message.MustAsMutableActivateSplitMessageV2(activate).Header().SwitchTimeTick)
+	require.EqualValues(t, 16, message.MustAsMutableSwitchShardSplitMessageV2(activate).Header().SwitchTimeTick)
 	for _, m := range []message.MutableMessage{insert(remoteTarget), del(remoteTarget)} {
 		_, err := interceptor.DoAppend(ctx, m.WithReplicateHeader(replica), rejectAppend)
 		require.True(t, status.AsStreamingError(err).IsShardFenced())
@@ -1255,9 +1255,9 @@ func TestRecoveredSplitOwnerRoutesDML(t *testing.T) {
 	_, err = interceptor.DoAppend(ctx, drop, appendOK)
 	require.NoError(t, err)
 	require.Nil(t, manager.SplitState(source))
-	prepare := message.NewPrepareSplitMessageBuilderV2().WithVChannel(source).
-		WithHeader(&message.PrepareSplitMessageHeader{CollectionId: 71, SplitTaskId: 75, SourceVchannel: source, TargetVchannels: split.TargetVchannels}).
-		WithBody(&message.PrepareSplitMessageBody{Schema: schema, PartitionIds: []int64{72}}).MustBuildMutable().WithTimeTick(18)
+	prepare := message.NewPrepareShardSplitMessageBuilderV2().WithVChannel(source).
+		WithHeader(&message.PrepareShardSplitMessageHeader{CollectionId: 71, SplitTaskId: 75, SourceVchannel: source, TargetVchannels: split.TargetVchannels}).
+		WithBody(&message.PrepareShardSplitMessageBody{Schema: schema, PartitionIds: []int64{72}}).MustBuildMutable().WithTimeTick(18)
 	_, err = interceptor.DoAppend(ctx, prepare, rejectAppend)
 	require.True(t, status.AsStreamingError(err).IsUnrecoverable())
 }
@@ -1268,7 +1268,7 @@ func TestRecoveredRetiredSourceAcceptsRetireRedelivery(t *testing.T) {
 	const source = "p0_71v0"
 	retired := &streamingpb.VChannelSplitState{
 		State: etcdpb.ShardState_ShardRetired, SplitTaskId: 75, SourceVchannel: source,
-		TargetVchannels: []string{"p1_71v1", "p2_71v2"}, PrepareTimeTick: 10, SwitchTimeTick: 15, ActivateTimeTick: 15,
+		TargetVchannels: []string{"p1_71v1", "p2_71v2"}, PrepareTimeTick: 10, SwitchTimeTick: 15,
 	}
 	recovered, err := vchannel.NewPChannelRecoveryManager(vchannel.PChannelManagerConfig{
 		PChannel: "p0", VChannelMetas: map[string]*streamingpb.VChannelMeta{
@@ -1287,9 +1287,9 @@ func TestRecoveredRetiredSourceAcceptsRetireRedelivery(t *testing.T) {
 	defer manager.Close()
 	interceptor := NewInterceptorBuilder().Build(&interceptors.InterceptorBuildParam{ShardManager: manager})
 	defer interceptor.Close()
-	retire := message.NewRetireSplitShardMessageBuilderV2().WithVChannel(source).
-		WithHeader(&message.RetireSplitShardMessageHeader{CollectionId: 71, SplitTaskId: 75, SourceVchannel: source}).
-		WithBody(&message.RetireSplitShardMessageBody{}).MustBuildMutable().WithTimeTick(26)
+	retire := message.NewRetireSplitSourceMessageBuilderV2().WithVChannel(source).
+		WithHeader(&message.RetireSplitSourceMessageHeader{CollectionId: 71, SplitTaskId: 75, SourceVchannel: source}).
+		WithBody(&message.RetireSplitSourceMessageBody{}).MustBuildMutable().WithTimeTick(26)
 	expectedID := rmq.NewRmqID(26)
 	id, err := interceptor.DoAppend(t.Context(), retire, func(context.Context, message.MutableMessage) (message.MessageID, error) { return expectedID, nil })
 	require.NoError(t, err)

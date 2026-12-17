@@ -258,12 +258,12 @@ func TestSplitAdmissionInsertV2UpsertV2AndManualFlush(t *testing.T) {
 	const src = "p_1v0"
 	const dst = "q_1v1"
 	targets := []string{dst, "r_1v2"}
-	preparingSource := &streamingpb.VChannelSplitState{State: etcdpb.ShardState_ShardPreparingSplit, SplitTaskId: 3, SourceVchannel: src, TargetVchannels: targets}
-	preparingTarget := &streamingpb.VChannelSplitState{State: etcdpb.ShardState_ShardPreparingTarget, SplitTaskId: 3, SourceVchannel: src, TargetVchannels: targets}
+	preparingSource := &streamingpb.VChannelSplitState{State: etcdpb.ShardState_ShardSplitSourcePreparing, SplitTaskId: 3, SourceVchannel: src, TargetVchannels: targets}
+	preparingTarget := &streamingpb.VChannelSplitState{State: etcdpb.ShardState_ShardSplitTargetPreparing, SplitTaskId: 3, SourceVchannel: src, TargetVchannels: targets}
 	fencedSource := &streamingpb.VChannelSplitState{State: etcdpb.ShardState_ShardFenced, SplitTaskId: 3, SourceVchannel: src, TargetVchannels: targets}
 	retiredSource := &streamingpb.VChannelSplitState{State: etcdpb.ShardState_ShardRetired, SplitTaskId: 3, SourceVchannel: src, TargetVchannels: targets}
 
-	splitTarget := &message.SplitTargetHeader{Ordinal: 0, Vchannel: dst}
+	splitTarget := &message.SplitTarget{Ordinal: 0, Vchannel: dst}
 	insertV2Untagged := message.NewInsertMessageBuilderV2().WithVChannel(src).
 		WithHeader(&message.InsertMessageHeaderV2{CollectionId: 1}).
 		WithBody(&message.InsertMessageBody{}).MustBuildMutable()

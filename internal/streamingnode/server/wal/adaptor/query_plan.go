@@ -417,7 +417,7 @@ func (w *walAdaptorImpl) GetMVCCTimestamp(ctx context.Context, req *viewpb.GetMV
 }
 
 func (w *walAdaptorImpl) resolveQueryPlanMVCC(ctx context.Context, req *viewpb.GetQueryPlanRequest, vchannel string) (*viewpb.QueryPlanMVCC, error) {
-	if w.param.MVCCManager.QueryMVCC().ReadsFenced(vchannel) {
+	if w.param != nil && w.param.MVCCManager != nil && w.param.MVCCManager.QueryMVCC().ReadsFenced(vchannel) {
 		return nil, viewerror.NewViewInvalidated("source shard %s was replaced by split targets", vchannel)
 	}
 	switch mvcc := req.GetMvcc().(type) {

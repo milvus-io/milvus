@@ -59,7 +59,7 @@ func TestQuietTargetTransformCursorUsesLocalOwner(t *testing.T) {
 	for _, vc := range []string{target, "p_1v0"} {
 		metas[vc] = &streamingpb.VChannelMeta{Vchannel: vc, State: streamingpb.VChannelState_VCHANNEL_STATE_NORMAL, CollectionInfo: &streamingpb.CollectionInfoOfVChannel{CollectionId: 1}}
 	}
-	metas[target].Split = &streamingpb.VChannelSplitState{SplitTaskId: 5, SourceVchannel: "s_1v0", State: etcdpb.ShardState_ShardPreparingTarget}
+	metas[target].Split = &streamingpb.VChannelSplitState{SplitTaskId: 5, SourceVchannel: "s_1v0", State: etcdpb.ShardState_ShardSplitTargetPreparing}
 	modules, err := vchannel.NewPChannelRecoveryManager(vchannel.PChannelManagerConfig{PChannel: "p", VChannelMetas: metas})
 	require.NoError(t, err)
 	defer modules.Close()

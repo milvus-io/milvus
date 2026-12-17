@@ -86,9 +86,9 @@ func (i *appendInterceptor) DoAppend(
 		return appendOp(ctx, msg)
 	}
 	switch msg.MessageType() {
-	case message.MessageTypeActivateSplit:
+	case message.MessageTypeSwitchShardSplit:
 		id, err := appendOp(ctx, msg)
-		if err == nil && msg.VChannel() != message.MustAsMutableActivateSplitMessageV2(msg).Header().SourceVchannel {
+		if err == nil && msg.VChannel() != message.MustAsMutableSwitchShardSplitMessageV2(msg).Header().SourceVchannel {
 			i.state.targetHistoryStart.Update(msg.VChannel(), msg.TimeTick())
 		}
 		return id, err
