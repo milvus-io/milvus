@@ -487,6 +487,15 @@ func WrapErrTooManyRequests(limit int32, msg ...string) error {
 	return err
 }
 
+// WrapErrTooManyRequestsMsg returns a retriable ErrServiceTooManyRequests error
+// (code 4) without the "queue is full[limit=...]" suffix used for queue-capacity
+// rejections, so wait-time overload refusals do not falsely report a full queue.
+func WrapErrTooManyRequestsMsg(format string, args ...any) error {
+	err := ErrServiceTooManyRequests
+	err.msg = "too many concurrent requests"
+	return wrapMsg(err, format, args...)
+}
+
 func WrapErrServiceInternal(reason string, msg ...string) error {
 	err := wrapFieldsWithDesc(ErrServiceInternal, reason)
 	if len(msg) > 0 {

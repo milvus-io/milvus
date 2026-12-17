@@ -3830,6 +3830,7 @@ type queryNodeConfig struct {
 	RequeryPoolConcurrency       ParamItem `refreshable:"false"`
 	MaxQueueWaitRatio            ParamItem `refreshable:"true"`
 	MaxQueueWait                 ParamItem `refreshable:"true"`
+	SingleReplicaMaxQueueWait    ParamItem `refreshable:"true"`
 	QueueWaitSustainWindow       ParamItem `refreshable:"true"`
 	MaxReadConcurrency           ParamItem `refreshable:"true"`
 	MaxGpuReadConcurrency        ParamItem `refreshable:"false"`
@@ -4895,12 +4896,13 @@ Max read concurrency must greater than or equal to 1, and less than or equal to 
 	p.MaxQueueWaitRatio = ParamItem{
 		Key:          "queryNode.scheduler.maxQueueWaitRatio",
 		Version:      "2.6.28",
-		DefaultValue: "0.15",
+		DefaultValue: "0.2",
 		Doc: `The share of the time a read task has left when it is queued that it may wait in the queue.
-A task that would wait longer is refused as too many requests when it is queued, so that the Proxy can turn to another replica.
+A task that would wait longer than half of this budget is refused as too many requests when it is queued (with the default 0.2, the effective enqueue admission ratio is 10% of the remaining timeout), so that the Proxy can turn to another replica.
 Once let in, a task runs even if it waits past this limit; it is dropped only after waiting four times the limit.
+The budget is capped by maxQueueWait when multiple replicas are live, and by singleReplicaMaxQueueWait when at most one replica is live.
 Without another eligible replica, a refusal is returned to the caller. Tasks labeled DeleteQueryLabel or ReQueryLabel are exempt from this wait limit; queue capacity and deadlines still apply.
-0 disables the limit: a task waits until it is executed or its deadline passes.`,
+0 disables the limit for all read tasks: a task waits until it is executed or its deadline passes.`,
 		Export: true,
 	}
 	p.MaxQueueWaitRatio.Init(base.mgr)
@@ -4909,10 +4911,19 @@ Without another eligible replica, a refusal is returned to the caller. Tasks lab
 		Key:          "queryNode.scheduler.maxQueueWait",
 		Version:      "2.6.28",
 		DefaultValue: "1s",
-		Doc:          "The longest a read task may wait in the queue when maxQueueWaitRatio is positive, whatever its deadline, and what a task without a deadline may wait. It supports duration strings such as 500ms and 1s.",
+		Doc:          "The longest a multi-replica read task may wait in the queue when maxQueueWaitRatio is positive, whatever its deadline, and what a multi-replica task without a deadline may wait. It supports duration strings such as 500ms and 1s.",
 		Export:       true,
 	}
 	p.MaxQueueWait.Init(base.mgr)
+
+	p.SingleReplicaMaxQueueWait = ParamItem{
+		Key:          "queryNode.scheduler.singleReplicaMaxQueueWait",
+		Version:      "2.6.29",
+		DefaultValue: "15s",
+		Doc:          "The longest a single-live-replica read task may wait in the queue when maxQueueWaitRatio is positive, whatever its deadline, and what a single-live-replica task without a deadline may wait. It supports duration strings such as 5s and 15s.",
+		Export:       true,
+	}
+	p.SingleReplicaMaxQueueWait.Init(base.mgr)
 
 	p.QueueWaitSustainWindow = ParamItem{
 		Key:          "queryNode.scheduler.queueWaitSustainWindow",
