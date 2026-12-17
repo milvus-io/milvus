@@ -33,6 +33,7 @@
 #include "gtest/gtest.h"
 #include "knowhere/comp/index_param.h"
 #include "pb/schema.pb.h"
+#include "storage/Util.h"
 #include "query/Utils.h"
 #include "segcore/AckResponder.h"
 #include "segcore/ConcurrentVector.h"
@@ -761,4 +762,26 @@ TEST(UtilSegcore, CheckCancellationCancelAfterCheck) {
     // Second check should throw
     EXPECT_THROW(CheckCancellation(&op_ctx, 123, "TestOperation"),
                  SegcoreError);
+}
+
+TEST(UtilSegcore, LoadFieldDatasFromRemotePreCancelled) {
+    using namespace milvus;
+    using namespace milvus::segcore;
+
+    folly::CancellationSource source;
+    source.requestCancellation();
+    auto channel = std::make_shared<FieldDataChannel>();
+
+    LoadFieldDatasFromRemote({"/nonexistent_remote_file"},
+                             channel,
+                             proto::common::LoadPriority::HIGH,
+                             std::nullopt,
+                             source.getToken());
+
+    try {
+        (void)storage::CollectFieldDataChannel(channel);
+        FAIL() << "expected ErrorCode::FollyCancel";
+    } catch (const SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), ErrorCode::FollyCancel);
+    }
 }
