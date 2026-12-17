@@ -1776,7 +1776,6 @@ IterateFieldDataFromStorageV2(
     AssertInfo(fs != nullptr,
                "[StorageV2] storage v2 arrow file system is not initialized");
 
-    auto& pool = ThreadPools::GetThreadPool(milvus::ThreadPoolPriority::MIDDLE);
     for (const auto& column_group_file : remote_chunk_files) {
         // get all row groups for each file
         auto prepared_result = milvus_storage::PreparedParquetFile::Open(
@@ -1859,29 +1858,24 @@ IterateFieldDataFromStorageV2(
                                             selected_row_groups.begin() + end);
             auto channel =
                 std::make_shared<ArrowReaderChannel>(parallel_degree);
-            auto load_future =
-                pool.Submit([channel,
-                             column_group_file,
-                             fs,
-                             prepared,
-                             parallel_degree,
-                             window_bytes,
-                             row_groups = std::move(row_groups)]() mutable {
-                    auto strategy =
-                        std::make_unique<segcore::ParallelDegreeSplitStrategy>(
-                            parallel_degree);
-                    std::vector<std::vector<int64_t>> row_group_lists;
-                    row_group_lists.emplace_back(std::move(row_groups));
-                    LoadWithStrategy(
-                        std::vector<std::string>{column_group_file},
-                        channel,
-                        window_bytes,
-                        std::move(strategy),
-                        row_group_lists,
-                        fs,
-                        nullptr,
-                        milvus::proto::common::LoadPriority::HIGH,
-                        {prepared});
+            auto strategy =
+                std::make_unique<segcore::ParallelDegreeSplitStrategy>(
+                    parallel_degree);
+            std::vector<std::vector<int64_t>> row_group_lists;
+            row_group_lists.emplace_back(std::move(row_groups));
+            const std::vector<std::string> files{column_group_file};
+            const segcore::PreparedParquetFiles prepared_files{prepared};
+            auto load_future = segcore::SubmitChannelProducer(
+                channel, [&] {
+                    LoadWithStrategy(files,
+                                     channel,
+                                     window_bytes,
+                                     std::move(strategy),
+                                     row_group_lists,
+                                     fs,
+                                     nullptr,
+                                     milvus::proto::common::LoadPriority::HIGH,
+                                     prepared_files);
                 });
 
             bool channel_exhausted = false;

@@ -23,6 +23,7 @@
 #include <memory>
 #include <numeric>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -535,6 +536,41 @@ LoadCellBatchAsync(milvus::OpContext* op_ctx,
     }
 
     return futures;
+}
+
+std::vector<std::pair<int64_t, std::unique_ptr<GroupChunk>>>
+CollectCellBatches(OpContext* ctx,
+                   int64_t segment_id,
+                   const std::string& key,
+                   const std::string& operation,
+                   const std::vector<int64_t>& cids,
+                   std::vector<CellLoadFuture>& futures) {
+    std::unordered_map<int64_t, std::unique_ptr<GroupChunk>> completed;
+    completed.reserve(cids.size());
+    for (auto& future : futures) {
+        auto batch = future.get();
+        for (auto& cell : batch) {
+            CheckCancellation(ctx, segment_id, operation);
+            AssertInfo(cell.chunk != nullptr,
+                       "[StorageV2] translator {} cell {} is not finalized by "
+                       "batch task",
+                       key,
+                       cell.cid);
+            completed[cell.cid] = std::move(cell.chunk);
+        }
+    }
+
+    std::vector<std::pair<int64_t, std::unique_ptr<GroupChunk>>> cells;
+    cells.reserve(cids.size());
+    for (auto cid : cids) {
+        auto it = completed.find(cid);
+        AssertInfo(it != completed.end(),
+                   "[StorageV2] translator {} cell {} not loaded",
+                   key,
+                   cid);
+        cells.emplace_back(cid, std::move(it->second));
+    }
+    return cells;
 }
 
 BatchReaderFactory

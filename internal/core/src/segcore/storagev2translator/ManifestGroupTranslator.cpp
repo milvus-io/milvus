@@ -648,10 +648,9 @@ ManifestGroupTranslator::get_cells(
     // Check for cancellation before loading group chunks
     CheckCancellation(ctx, segment_id_, "ManifestGroupTranslator::get_cells()");
 
-    std::vector<std::pair<milvus::cachinglayer::cid_t,
-                          std::unique_ptr<milvus::GroupChunk>>>
-        cells;
-    cells.reserve(cids.size());
+    if (cids.empty()) {
+        return {};
+    }
 
     auto max_cid = *std::max_element(cids.begin(), cids.end());
     if (max_cid >= meta_.chunk_memory_size_.size()) {
@@ -706,35 +705,12 @@ ManifestGroupTranslator::get_cells(
         load_futures.size(),
         column_group_index_);
 
-    std::unordered_map<milvus::cachinglayer::cid_t,
-                       std::unique_ptr<milvus::GroupChunk>>
-        completed_cells;
-    completed_cells.reserve(cids.size());
-
-    for (auto& future : load_futures) {
-        auto loaded_cells = future.get();
-        for (auto& loaded_cell : loaded_cells) {
-            CheckCancellation(
-                ctx, segment_id_, "ManifestGroupTranslator::get_cells()");
-            AssertInfo(loaded_cell.chunk != nullptr,
-                       "[StorageV2] translator {} cell {} is not "
-                       "finalized by batch task",
-                       key_,
-                       loaded_cell.cid);
-            completed_cells[loaded_cell.cid] = std::move(loaded_cell.chunk);
-        }
-    }
-
-    for (auto cid : cids) {
-        auto it = completed_cells.find(cid);
-        AssertInfo(
-            it != completed_cells.end(),
-            fmt::format(
-                "[StorageV2] translator {} cell {} not loaded", key_, cid));
-        cells.emplace_back(cid, std::move(it->second));
-    }
-
-    return cells;
+    return CollectCellBatches(ctx,
+                              segment_id_,
+                              key_,
+                              "ManifestGroupTranslator::get_cells()",
+                              cids,
+                              load_futures);
 }
 
 std::unique_ptr<milvus::GroupChunk>

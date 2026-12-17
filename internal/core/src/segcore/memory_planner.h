@@ -19,10 +19,12 @@
 #include <arrow/table.h>
 #include <cstddef>
 #include <cstdint>
+#include <folly/ScopeGuard.h>
 #include <functional>
 #include <future>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "common/Channel.h"
@@ -33,8 +35,24 @@
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/format/parquet/file_reader.h"
 #include "milvus-storage/reader.h"
+#include "storage/ThreadPools.h"
 
 namespace milvus::segcore {
+
+// Consumers read the channel before calling future.get(). Rejection must
+// unblock them, while a task accepted before an enqueue error still owns close.
+template <typename Channel, typename Producer>
+std::future<void>
+SubmitChannelProducer(const std::shared_ptr<Channel>& channel,
+                      Producer producer) {
+    auto& pool = ThreadPools::GetThreadPool(ThreadPoolPriority::MIDDLE);
+    return pool.Submit(
+        [rejected = folly::makeGuard([channel] { channel->close(); }),
+         producer = std::move(producer)]() mutable {
+            rejected.dismiss();
+            producer();
+        });
+}
 
 using PreparedParquetFiles =
     std::vector<std::shared_ptr<milvus_storage::PreparedParquetFile>>;
@@ -170,6 +188,16 @@ LoadCellBatchAsync(milvus::OpContext* op_ctx,
                    int64_t memory_limit,
                    milvus::proto::common::LoadPriority priority,
                    CellFinalizeFunc finalize_cell);
+
+// Return cells in request order. The caller guards outstanding futures
+// from submission through collection, including errors before this call.
+std::vector<std::pair<int64_t, std::unique_ptr<GroupChunk>>>
+CollectCellBatches(OpContext* ctx,
+                   int64_t segment_id,
+                   const std::string& key,
+                   const std::string& operation,
+                   const std::vector<int64_t>& cids,
+                   std::vector<CellLoadFuture>& futures);
 
 /**
  * Creates a BatchReaderFactory that reads from Parquet files via

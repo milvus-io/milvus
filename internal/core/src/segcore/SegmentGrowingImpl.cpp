@@ -1183,8 +1183,6 @@ SegmentGrowingImpl::load_field_data_internal(const LoadFieldDataInfo& infos) {
         storage::SortByPath(insert_files);
 
         auto channel = std::make_shared<FieldDataChannel>();
-        auto& pool =
-            ThreadPools::GetThreadPool(milvus::ThreadPoolPriority::MIDDLE);
 
         int total = 0;
         for (int num : info.entries_nums) {
@@ -1233,16 +1231,21 @@ SegmentGrowingImpl::load_field_data_internal(const LoadFieldDataInfo& infos) {
                 array_type = field_meta.get_array_type_schema();
             }
         }
-        auto load_future = pool.Submit(LoadFieldDatasFromRemote,
-                                       insert_files,
-                                       channel,
-                                       infos.load_priority,
-                                       std::move(array_type));
+        auto load_future = SubmitChannelProducer(
+            channel,
+            [files = std::move(insert_files),
+             channel,
+             priority = infos.load_priority,
+             array_type = std::move(array_type)]() mutable {
+                LoadFieldDatasFromRemote(
+                    files, channel, priority, std::move(array_type));
+            });
 
         LOG_INFO("segment {} submits load field {} task to thread pool",
                  this->get_segment_id(),
                  field_id.get());
         auto field_data = storage::CollectFieldDataChannel(channel);
+        load_future.get();
         load_field_data_common(
             field_id, reserved_offset, field_data, primary_field_id, num_rows);
         // Build geometry cache for GEOMETRY fields, matching both storage-v2
@@ -1431,9 +1434,6 @@ SegmentGrowingImpl::load_column_group_data_internal(
             column_group_id.get(),
             num_rows);
 
-        auto& pool =
-            ThreadPools::GetThreadPool(milvus::ThreadPoolPriority::MIDDLE);
-
         // Get all row groups for each file
         std::vector<std::vector<int64_t>> row_group_lists;
         row_group_lists.reserve(insert_files.size());
@@ -1461,23 +1461,18 @@ SegmentGrowingImpl::load_column_group_data_internal(
         auto strategy =
             std::make_unique<ParallelDegreeSplitStrategy>(parallel_degree);
 
-        auto load_future = pool.Submit([&]() {
-            return LoadWithStrategy(insert_files,
-                                    column_group_info.arrow_reader_channel,
-                                    DEFAULT_FIELD_MAX_MEMORY_LIMIT,
-                                    std::move(strategy),
-                                    row_group_lists,
-                                    fs,
-                                    nullptr,
-                                    infos.load_priority,
-                                    prepared_files);
-        });
-
-        LOG_INFO(
-            "[StorageV2] segment {} submits load column group {} task to "
-            "thread pool",
-            this->get_segment_id(),
-            column_group_id.get());
+        auto load_future = SubmitChannelProducer(
+            column_group_info.arrow_reader_channel, [&]() {
+                return LoadWithStrategy(insert_files,
+                                        column_group_info.arrow_reader_channel,
+                                        DEFAULT_FIELD_MAX_MEMORY_LIMIT,
+                                        std::move(strategy),
+                                        row_group_lists,
+                                        fs,
+                                        nullptr,
+                                        infos.load_priority,
+                                        prepared_files);
+            });
 
         // The load task captures this frame by reference and may be blocked
         // pushing into the bounded channel. If the consumer loop below
@@ -1496,6 +1491,12 @@ SegmentGrowingImpl::load_column_group_data_internal(
             }
             storage::DrainFuture(load_future);
         });
+
+        LOG_INFO(
+            "[StorageV2] segment {} submits load column group {} task to "
+            "thread pool",
+            this->get_segment_id(),
+            column_group_id.get());
 
         std::shared_ptr<milvus::ArrowDataWrapper> r;
 
