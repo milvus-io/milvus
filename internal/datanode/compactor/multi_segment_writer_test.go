@@ -23,6 +23,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
 	"go.uber.org/atomic"
@@ -835,4 +836,15 @@ func TestMixPreCompactEstimatesOutputsOnRows(t *testing.T) {
 	if capped.estimatedOutputSegmentCount != 3 {
 		t.Fatalf("capped: want 3 outputs, got %d", capped.estimatedOutputSegmentCount)
 	}
+}
+
+// The bloom filter of an output segment is sized for the rows the segment can
+// hold, not for the rows of the whole plan.
+func TestMultiSegmentWriterBloomFilterRows(t *testing.T) {
+	w := &MultiSegmentWriter{maxRows: 89_000_000}
+	assert.Equal(t, int64(89_000_000), w.bloomFilterRows(), "no row cut")
+	w.SetSegmentMaxRows(4_000_000)
+	assert.Equal(t, int64(4_000_000), w.bloomFilterRows())
+	w.SetSegmentMaxRows(100_000_000)
+	assert.Equal(t, int64(89_000_000), w.bloomFilterRows(), "a plan smaller than the cut")
 }

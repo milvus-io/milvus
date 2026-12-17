@@ -140,6 +140,20 @@ func (w *MultiSegmentWriter) SetSegmentMaxRows(maxRows int64) {
 	w.segmentMaxRows = max(maxRows, 0)
 }
 
+// bloomFilterRows is the row count the primary key bloom filter of a new
+// output segment is sized for. maxRows is the row count of the whole plan; a
+// writer that cuts on rows puts at most segmentMaxRows rows into one segment,
+// so sizing every output for the whole plan would multiply the bloom filter
+// bytes by the number of outputs. Only when the preallocated segment IDs run
+// out does the last segment grow past segmentMaxRows; its filter then has a
+// higher false positive rate, which costs lookups but not correctness.
+func (w *MultiSegmentWriter) bloomFilterRows() int64 {
+	if w.segmentMaxRows > 0 && w.segmentMaxRows < w.maxRows {
+		return w.segmentMaxRows
+	}
+	return w.maxRows
+}
+
 func (w *MultiSegmentWriter) closeWriter() error {
 	if w.writer != nil {
 		writer := w.writer
@@ -208,7 +222,7 @@ func (w *MultiSegmentWriter) rotateWriter() error {
 		storage.WithVersion(w.storageVersion),
 	)
 	rw, err := storage.NewBinlogRecordWriter(w.ctx, w.collectionID, w.partitionID, newSegmentID,
-		w.schema, w.allocator.logIDAlloc, chunkSize, w.maxRows, w.rwOption...,
+		w.schema, w.allocator.logIDAlloc, chunkSize, w.bloomFilterRows(), w.rwOption...,
 	)
 	if err != nil {
 		return err
