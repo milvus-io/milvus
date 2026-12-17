@@ -1655,7 +1655,14 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
         for collection in (source, target):
             self.drop_collection_field(client, collection, "clips[label]")
         segments = self._wait_for_sorted_segments(client, source, 3)
-        assert {segment.segment_id for segment in segments} == input_segment_ids, segments
+        if storage_version == 2:
+            assert {segment.segment_id for segment in segments} == input_segment_ids, segments
+        else:
+            # Storage V3 runs required BumpSchemaVersionCompaction after drop_collection_field
+            # even when collection.autocompaction.enabled is false, which replaces segment IDs.
+            assert sorted(segment.num_rows for segment in segments) == sorted(
+                segment.num_rows for segment in before_drop
+            ), segments
         assert {segment.storage_version for segment in segments} == {storage_version}, segments
 
         options = {"backup": "true"}
