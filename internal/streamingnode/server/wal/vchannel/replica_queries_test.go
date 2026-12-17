@@ -838,7 +838,7 @@ func TestPinnedReplicaTailRetainsSegmentTombstone(t *testing.T) {
 	for _, snap := range manager.ConsumeCleanupSnapshots(cleanup) {
 		require.NotEqual(t, moduleapi.ModuleNameSegment, snap.ModuleName())
 	}
-	tail, err := cursor.Window(150)
+	tail, err := cursor.Window(t.Context(), 150, "")
 	require.NoError(t, err)
 	require.Len(t, tail, 1)
 	query := &viewpb.QueryViewMeta{CollectionId: 1, Vchannel: "v1", SchemaVersion: 1, Version: &viewpb.QueryViewVersion{DataVersion: version}}
@@ -867,7 +867,7 @@ func TestPinnedReplicaTailRetainsSegmentTombstone(t *testing.T) {
 	next, _, err := buffer.Pin(false)
 	require.NoError(t, err)
 	defer next.Close()
-	tail, err = next.Window(150)
+	tail, err = next.Window(t.Context(), 150, "")
 	require.NoError(t, err)
 	require.Empty(t, tail)
 	check(tail)

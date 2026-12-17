@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"github.com/bytedance/mockey"
@@ -461,4 +462,79 @@ func TestReplicaReplayUsesPrefixLastConfirmedAnchor(t *testing.T) {
 	require.EqualValues(t, 30, got[1].TimeTick())
 	require.Equal(t, 1, patch.Times())
 	require.True(t, seenStart.EQ(walimplstest.NewTestMessageID(18)))
+}
+
+func TestPromotionBoundsTailWhileROCaptureBlocked(t *testing.T) {
+	// 1. Block an RO capture inside Window (L3 ReadRange).
+	// 2. Promote (SetCacheEnabled(false)) with a writer cursor draining inserts.
+	// 3. Observe & drain several memory capacities of inserts through writer.
+	// 4. Verify retained memoryBytes stays <= maxBytes BEFORE unblocking RO capture.
+	m11 := spillMessage(11)
+	entered, release := make(chan struct{}), make(chan struct{})
+	log := replayLog{m11}
+	var blocked atomic.Bool
+	patch := mockey.Mock(replayLog.ReadRange).To(func(l replayLog, ctx context.Context, _ message.MessageID, after, end uint64, _ string) ([]message.ImmutableMessage, error) {
+		if blocked.CompareAndSwap(false, true) {
+			close(entered)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		return []message.ImmutableMessage{m11}, nil
+	}).Build()
+	defer patch.UnPatch()
+
+	limit := int64(1 << 20)
+	b := NewBuffer(10,
+		WithCheckpointID(walimplstest.NewTestMessageID(10)),
+		WithRangeReader(log),
+		WithL1MaxBytes(0),
+	)
+	defer b.Close()
+	b.Observe([]message.ImmutableMessage{m11}, 11)
+
+	ro, _, err := b.Pin(false)
+	require.NoError(t, err)
+	defer ro.Close()
+
+	windowDone := make(chan error, 1)
+	go func() {
+		_, err := ro.Window(t.Context(), 11, "")
+		windowDone <- err
+	}()
+	<-entered
+
+	// Promote with a 1 MiB L1 cap while RO capture is still blocked in Window.
+	b.mu.Lock()
+	b.maxBytes = limit
+	b.mu.Unlock()
+	writer, _, err := b.Pin(true)
+	require.NoError(t, err)
+	defer writer.Close()
+	_, err = writer.TakeAvailable(t.Context())
+	require.NoError(t, err)
+	b.SetCacheEnabled(false)
+
+	// Drain 8x limit (8 MiB) through the writer cursor while ro is still blocked.
+	for i := int64(1); i <= 8; i++ {
+		tt := uint64(11 + i)
+		insert := message.NewInsertMessageBuilderV1().WithVChannel("p_1v0").
+			WithHeader(&message.InsertMessageHeader{CollectionId: i}).
+			WithBody(&msgpb.InsertRequest{CollectionID: i, RowData: []*commonpb.Blob{{Value: make([]byte, limit)}}}).
+			MustBuildMutable().WithTimeTick(tt).IntoImmutableMessage(walimplstest.NewTestMessageID(int64(tt)))
+		b.Observe([]message.ImmutableMessage{insert}, tt)
+		msgs, err := writer.Next(t.Context())
+		require.NoError(t, err)
+		require.Len(t, msgs, 1)
+	}
+
+	b.mu.Lock()
+	retained := b.memoryBytes
+	b.mu.Unlock()
+	require.LessOrEqual(t, retained, limit)
+
+	close(release)
+	require.NoError(t, <-windowDone)
 }
