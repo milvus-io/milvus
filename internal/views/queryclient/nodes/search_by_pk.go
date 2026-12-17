@@ -208,20 +208,20 @@ func (n ExpandNullVectorsNode) Run(_ context.Context, _ *dag.ExecContext, in dag
 	return n.Expand(resp, packed)
 }
 
-func expandQueryCounts(counts []int64, validData []bool, field string) ([]int64, error) {
-	expanded := make([]int64, len(validData))
+func expandQueryValues[T int64 | float32](values []T, validData []bool, field string) ([]T, error) {
+	expanded := make([]T, len(validData))
 	next := 0
 	for i, valid := range validData {
 		if valid {
-			if next == len(counts) {
+			if next == len(values) {
 				return nil, merr.WrapErrServiceInternalMsg("missing %s for non-null input %d", field, i)
 			}
-			expanded[i] = counts[next]
+			expanded[i] = values[next]
 			next++
 		}
 	}
-	if next != len(counts) {
-		return nil, merr.WrapErrServiceInternalMsg("search returned %d %s entries for %d non-null inputs", len(counts), field, next)
+	if next != len(values) {
+		return nil, merr.WrapErrServiceInternalMsg("search returned %d %s entries for %d non-null inputs", len(values), field, next)
 	}
 	return expanded, nil
 }
@@ -231,13 +231,13 @@ func (ExpandNullVectorsNode) Expand(resp *milvuspb.SearchResults, packed *frame.
 		return dag.Skip(resp), nil
 	}
 
-	expandedTopks, err := expandQueryCounts(resp.GetResults().GetTopks(), packed.ValidData, "topks")
+	expandedTopks, err := expandQueryValues(resp.GetResults().GetTopks(), packed.ValidData, "topks")
 	if err != nil {
 		return dag.Result[*milvuspb.SearchResults]{}, err
 	}
 	var expandedAggTopks []int64
 	if aggTopks := resp.GetResults().GetAggTopks(); len(aggTopks) > 0 {
-		expandedAggTopks, err = expandQueryCounts(aggTopks, packed.ValidData, "agg_topks")
+		expandedAggTopks, err = expandQueryValues(aggTopks, packed.ValidData, "agg_topks")
 		if err != nil {
 			return dag.Result[*milvuspb.SearchResults]{}, err
 		}
@@ -254,6 +254,12 @@ func (ExpandNullVectorsNode) Expand(resp *milvuspb.SearchResults, packed *frame.
 	out.Results.Topks = expandedTopks
 	if expandedAggTopks != nil {
 		out.Results.AggTopks = expandedAggTopks
+	}
+	if recalls := resp.Results.GetRecalls(); len(recalls) > 0 {
+		out.Results.Recalls, err = expandQueryValues(recalls, packed.ValidData, "recalls")
+		if err != nil {
+			return dag.Result[*milvuspb.SearchResults]{}, err
+		}
 	}
 	return dag.Continue(out), nil
 }

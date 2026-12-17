@@ -356,3 +356,30 @@ func TestPlaceholderNodesRejectCrossGraphInputs(t *testing.T) {
 		require.ErrorContains(t, err, "another graph")
 	}
 }
+
+func TestExpandNullVectorRecalls(t *testing.T) {
+	for _, tc := range []struct {
+		mask          []bool
+		recalls, want []float32
+	}{
+		{[]bool{false, true, false, true}, []float32{.5, 1}, []float32{0, .5, 0, 1}},
+		{[]bool{true, true}, []float32{.5, 1}, []float32{.5, 1}},
+		{nil, []float32{.5, 1}, []float32{.5, 1}},
+		{[]bool{true, false, true}, []float32{.5}, nil},
+		{[]bool{true, false, true}, []float32{.5, 1, .25}, nil},
+	} {
+		resp := &milvuspb.SearchResults{Results: &schemapb.SearchResultData{NumQueries: 2, Topks: []int64{2, 1}, Recalls: tc.recalls}}
+		packed := &frame.PackedPlaceholder{OrigNQ: int64(max(2, len(tc.mask))), ValidNQ: 2, ValidData: tc.mask}
+		before := proto.CloneOf(resp)
+		got, err := (ExpandNullVectorsNode{}).Expand(resp, packed)
+		require.True(t, proto.Equal(before, resp))
+		if tc.want == nil {
+			require.ErrorIs(t, err, merr.ErrServiceInternal)
+			require.ErrorContains(t, err, "recalls")
+			continue
+		}
+		require.NoError(t, err)
+		require.Equal(t, tc.want, got.Output.Results.Recalls)
+		require.Equal(t, packed.OrigNQ, got.Output.Results.NumQueries)
+	}
+}
