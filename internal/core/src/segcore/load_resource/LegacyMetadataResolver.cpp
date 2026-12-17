@@ -70,28 +70,33 @@ AppendSizes(Descriptor& dst, const Descriptor& src) {
 }
 
 // A split V2 read still opens the complete physical file.
+template <typename SizeField>
 uint64_t
-ProjectionWidth(const Descriptor& group,
-                const SealedFieldLayout& fields,
-                const FieldSet* selected = nullptr) {
-    const auto width = [&](int64_t id) -> uint64_t {
-        const FieldId field(id);
-        return (!selected || selected->contains(id)) && fields.has_field(field)
-                   ? FallbackFieldWidth(fields[field])
-                   : 0;
-    };
+SumProjection(const Descriptor& group, SizeField size_field) {
     if (group.child_fields().empty()) {
-        return width(group.fieldid());
+        return size_field(group.fieldid());
     }
     uint64_t bytes = 0;
     FieldSet seen;
     seen.reserve(group.child_fields_size());
     for (auto id : group.child_fields()) {
         if (seen.insert(id).second) {
-            bytes = SaturatingAdd(bytes, width(id));
+            bytes = SaturatingAdd(bytes, size_field(id));
         }
     }
     return bytes;
+}
+
+uint64_t
+ProjectionWidth(const Descriptor& group,
+                const SealedFieldLayout& fields,
+                const FieldSet* selected = nullptr) {
+    return SumProjection(group, [&](int64_t id) -> uint64_t {
+        const FieldId field(id);
+        return (!selected || selected->contains(id)) && fields.has_field(field)
+                   ? FallbackFieldWidth(fields[field])
+                   : 0;
+    });
 }
 
 // Sum each physical file once per reader, independently of resident sharing.
@@ -247,6 +252,22 @@ LegacyMetadataResolver::ResolveTextSources(const LoadDiff& diff,
         const auto it = planned_raw_heap.find(FieldId(id));
         return it != planned_raw_heap.end() && it->second;
     };
+    const auto missing_bytes = [&](int64_t raw_id, uint64_t rows) -> uint64_t {
+        const FieldId id(raw_id);
+        if (!fields.has_field(id)) {
+            return 0;
+        }
+        const auto& field = fields[id];
+        const auto it = diff.text_indexes_to_create.find(id);
+        // A text writer indexes flattened elements, not parent rows.
+        if (it != diff.text_indexes_to_create.end() &&
+            field.uses_element_text_domain()) {
+            const auto& count = it->second.element_count;
+            rows = count ? Nonnegative(*count)
+                         : TextDocumentCount(field, SignedSize(rows));
+        }
+        return SaturatingMultiply(rows, FallbackFieldWidth(field));
+    };
     TextSources sources;
     sources.reserve(diff.text_indexes_to_create.size());
     for (int i = 0; i < sources_by_group.size(); ++i) {
@@ -259,8 +280,13 @@ LegacyMetadataResolver::ResolveTextSources(const LoadDiff& diff,
             }
             if (!source) {
                 ResolvedProjection input;
-                input.group.set_fieldid(group.fieldid());
-                AddSizes(input, group, &fields);
+                const auto rows = AddSizes(input, group);
+                if (rows) {
+                    input.bytes = SaturatingAdd(
+                        input.bytes, SumProjection(group, [&](int64_t field) {
+                            return missing_bytes(field, rows);
+                        }));
+                }
                 // A heap projection covers siblings sharing this descriptor.
                 const bool covered =
                     group.child_fields().empty()

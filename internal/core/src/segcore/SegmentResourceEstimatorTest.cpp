@@ -846,6 +846,17 @@ TEST_F(SegmentResourceEstimatorTest, DefaultStructTextSourceOnlyWhenScanned) {
     EXPECT_EQ(PrivatePeak(deferred.profile).disk_bytes, 0);
     EXPECT_EQ(PrivatePeak(deferred.profile).memory_bytes, 0);
 
+    auto unsized = request;
+    auto* source = unsized.mutable_segments(0)->add_fields();
+    source->set_fieldid(id.get());
+    source->add_binlogs()->set_entries_num(1000);
+    LoadDiff retained;
+    retained.text_indexes_to_create[id].element_count = 3000;
+    const auto no_descriptor =
+        EstimateFixtureDiff(request, target, retained, layout);
+    const auto no_size = EstimateFixtureDiff(unsized, target, retained, layout);
+    EXPECT_EQ(no_size.profile.added_usage.memory_bytes,
+              no_descriptor.profile.added_usage.memory_bytes);
     auto& build = diff.text_indexes_to_create[id];
     const auto fallback = EstimateFixtureDiff(request, target, diff, layout);
     EXPECT_GE(fallback.profile.added_usage.disk_bytes,
