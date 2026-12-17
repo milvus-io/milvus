@@ -127,7 +127,8 @@ FinalizeWindow(const int64_t segment_id,
         }
 
         auto cell_batches = std::span(batches).subspan(batch_offset, rg_count);
-        consume_cell(cell_batches, cell, window.request_indices[i]);
+        consume_cell(
+            cell_batches, cell, window.request_indices[i], cancellation_token);
         for (auto& batch : cell_batches) {
             batch.reset();
         }
@@ -392,37 +393,18 @@ BuildAsyncReadWindows(const std::vector<CellSpec>& cells,
 
     std::vector<AsyncReadWindow> windows;
     AsyncReadWindow current;
-    size_t current_memory_bytes = 0;
-    int64_t current_end = 0;
-    size_t current_file = 0;
-
+    CellBatchSizer sizer(read_window_bytes);
     const auto append_window = [&]() {
         if (!current.cells.empty()) {
             windows.push_back(std::move(current));
             current = {};
-            current_memory_bytes = 0;
         }
     };
 
     for (const auto& indexed : indexed_cells) {
         const auto& cell = indexed.cell;
-        const auto cell_memory_bytes = static_cast<size_t>(cell.memory_size);
-        const bool would_exceed =
-            !current.cells.empty() &&
-            cell_memory_bytes >
-                read_window_bytes -
-                    std::min(current_memory_bytes, read_window_bytes);
-        const bool should_split =
-            !current.cells.empty() &&
-            (cell.file_idx != current_file ||
-             cell.local_rg_offset != current_end || would_exceed);
-        if (should_split) {
+        if (sizer.StartsBatch(cell, cell.memory_size))
             append_window();
-        }
-        if (current.cells.empty()) {
-            current_file = cell.file_idx;
-        }
-
         current.cells.push_back(cell);
         current.request_indices.push_back(indexed.request_index);
         const auto overhead_bytes = cell.loading_overhead_size > 0
@@ -433,9 +415,6 @@ BuildAsyncReadWindows(const std::vector<CellSpec>& cells,
         for (int64_t i = 0; i < cell.rg_count; ++i) {
             current.chunk_indices.push_back(cell.local_rg_offset + i);
         }
-        current_memory_bytes =
-            SaturatingAdd(current_memory_bytes, cell_memory_bytes);
-        current_end = cell.local_rg_offset + cell.rg_count;
     }
     append_window();
     return windows;
@@ -491,7 +470,7 @@ LoadCellsAsync(const milvus::OpContext* ctx,
                const int64_t segment_id,
                std::vector<CellSpec> cells,
                std::shared_ptr<milvus_storage::api::ChunkReader> chunk_reader,
-               CellFinalizeFunc finalize_cell,
+               AsyncCellFinalizeFunc finalize_cell,
                AsyncLoadPipelineOptions options) {
     try {
         AssertInfo(static_cast<bool>(finalize_cell),
@@ -502,7 +481,8 @@ LoadCellsAsync(const milvus::OpContext* ctx,
             [results, finalize_cell = std::move(finalize_cell)](
                 std::span<std::shared_ptr<arrow::RecordBatch>> batches,
                 const CellSpec& cell,
-                size_t request_index) {
+                size_t request_index,
+                const folly::CancellationToken& token) {
                 std::vector<std::shared_ptr<arrow::Table>> tables;
                 tables.reserve(batches.size());
                 for (auto& batch : batches) {
@@ -513,7 +493,7 @@ LoadCellsAsync(const milvus::OpContext* ctx,
                     }
                     tables.push_back(std::move(table).ValueOrDie());
                 }
-                auto chunk = finalize_cell(tables, cell.cid);
+                auto chunk = finalize_cell(tables, cell.cid, token);
                 AssertInfo(
                     chunk != nullptr,
                     "[StorageV3] async finalizer returned null for cell {}",

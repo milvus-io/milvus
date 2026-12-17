@@ -249,9 +249,12 @@ class ManifestGroupTranslator
     load_group_chunk(const std::vector<std::shared_ptr<arrow::Table>>& tables,
                      milvus::cachinglayer::cid_t cid,
                      milvus::proto::common::LoadPriority priority,
-                     const folly::CancellationToken& token) const;
+                     const ChunkWriteContext& context) const;
 
     // Returns peak transient bytes needed to materialize one cell.
+    CellSpec
+    cell_spec(int64_t cid) const;
+
     int64_t
     loading_overhead_bytes(int64_t cell_size,
                            bool include_staging = true) const;

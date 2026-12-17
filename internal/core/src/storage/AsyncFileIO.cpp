@@ -32,6 +32,7 @@
 #include "storage/FileWriter.h"
 #include "storage/IoUringExecutor.h"
 #include "storage/LocalFileIOPool.h"
+#include "storage/LoadScheduling.h"
 
 namespace milvus::storage {
 
@@ -112,7 +113,8 @@ AsyncFileIO::Write(int fd,
                    size_t bytes,
                    size_t offset,
                    io::Priority priority,
-                   folly::CancellationToken token) {
+                   folly::CancellationToken token,
+                   std::optional<LoadOrder> order) {
     AssertInfo(
         bytes <= static_cast<size_t>(std::numeric_limits<int>::max()) &&
             offset <= static_cast<size_t>(std::numeric_limits<off_t>::max()),
@@ -130,7 +132,11 @@ AsyncFileIO::Write(int fd,
             low_priority_idle.load(std::memory_order_relaxed)) {
             sqe.ioprio = IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0);
         }
-        co_return co_await ring_->Submit(sqe, token, load_priority);
+        if (!order)
+            order = GetLoadOrder(co_await folly::coro::co_current_executor,
+                                 nullptr,
+                                 load_priority);
+        co_return co_await ring_->Submit(sqe, token, *order);
     }
 #endif
     if (token.isCancellationRequested()) {

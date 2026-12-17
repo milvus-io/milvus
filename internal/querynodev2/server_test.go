@@ -500,3 +500,31 @@ func TestInitPropagatesStartupFailures(t *testing.T) {
 		})
 	}
 }
+
+func TestRetryDiskWriterRefreshAfterBackendCorrection(t *testing.T) {
+	paramtable.Init()
+	node := &QueryNode{ctx: context.Background()}
+	event := &config.Event{HasUpdated: true}
+	full, narrow := 0, 0
+	patch := mockey.Mock(initcore.InitDiskFileWriterConfig).To(func(*paramtable.ComponentParam) error {
+		full++
+		if full == 1 {
+			return errors.New("invalid disk write backend")
+		}
+		return nil
+	}).Build()
+	defer patch.UnPatch()
+	update := mockey.Mock(initcore.UpdateAsyncFileIOConfig).To(func(string, bool) error {
+		narrow++
+		return nil
+	}).Build()
+	defer update.UnPatch()
+
+	node.ReconfigDiskFileWriterParams(event)
+	node.reconfigAsyncFileIO(event)
+	require.Equal(t, 2, full)
+	require.Zero(t, narrow)
+	node.reconfigAsyncFileIO(event)
+	require.Equal(t, 2, full)
+	require.Equal(t, 1, narrow)
+}

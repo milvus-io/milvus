@@ -389,7 +389,7 @@ create_chunk_buffer(
     proto::common::LoadPriority load_priority =
         proto::common::LoadPriority::HIGH,
     MmapChunkWritebackMode writeback_mode = MmapChunkWritebackMode::Disabled,
-    const folly::CancellationToken& token = {});
+    const ChunkWriteContext& context = {});
 
 // Create a Chunk view from an existing ChunkBuffer. Multiple Chunk instances
 // created from the same buffer will share the same underlying memory via
@@ -408,7 +408,7 @@ create_chunk(
     proto::common::LoadPriority load_priority =
         proto::common::LoadPriority::HIGH,
     MmapChunkWritebackMode writeback_mode = MmapChunkWritebackMode::Disabled,
-    const folly::CancellationToken& token = {});
+    const ChunkWriteContext& context = {});
 
 std::unordered_map<FieldId, std::shared_ptr<Chunk>>
 create_group_chunk(
@@ -420,7 +420,7 @@ create_group_chunk(
     proto::common::LoadPriority load_priority =
         proto::common::LoadPriority::HIGH,
     MmapChunkWritebackMode writeback_mode = MmapChunkWritebackMode::Disabled,
-    const folly::CancellationToken& token = {});
+    const ChunkWriteContext& context = {});
 
 arrow::ArrayVector
 read_single_column_batches(std::shared_ptr<arrow::RecordBatchReader> reader);

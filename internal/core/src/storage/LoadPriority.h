@@ -47,4 +47,11 @@ namespace milvus::storage {
 // Local CPU and admission classes; distinct from the two-class wire priority.
 enum class LoadSchedulingPriority { Urgent, High, Low };
 
+// Snapshot before entering synchronous finalization, where blockingWait
+// installs an executor without the original load binding.
+struct LoadOrder {
+    LoadSchedulingPriority priority{LoadSchedulingPriority::High};
+    uint64_t sequence{0};
+};
+
 }  // namespace milvus::storage

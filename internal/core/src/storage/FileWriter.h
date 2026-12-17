@@ -110,6 +110,7 @@ class WriteRateLimiter {
             expire_periods_ = 1;
         }
         available_bytes_ = 0;
+        advance_bytes_ = 0;
         last_refill_time_ = std::chrono::steady_clock::now();
         priority_ratio_[0].store(high_priority_ratio,
                                  std::memory_order_relaxed);
@@ -165,10 +166,12 @@ class WriteRateLimiter {
         if (delta_periods == 0 && available_bytes_ < alignment_bytes) {
             return 0;
         }
-        if (delta_periods > expire_periods_) {
-            available_bytes_ += expire_periods_ * refill_bytes_per_period_;
-        } else {
-            available_bytes_ += delta_periods * refill_bytes_per_period_;
+        if (delta_periods > 0) {
+            const size_t refill = std::min(delta_periods, expire_periods_) *
+                                  refill_bytes_per_period_;
+            const auto repayment = std::min(refill, advance_bytes_);
+            advance_bytes_ -= repayment;
+            available_bytes_ += refill - repayment;
         }
         // keep the available bytes in the range of [0, refill_bytes_per_period_ *
         // expire_periods_]
@@ -198,8 +201,8 @@ class WriteRateLimiter {
         return refill_period_us_;
     }
 
-    // Waits for a partial grant, or permits all requested bytes after the
-    // existing retry/wait thresholds. Keep state for the entire logical write.
+    // After the retry threshold all writers share one advance against future
+    // refills. Keep state across partial grants for the entire logical write.
     [[nodiscard]] size_t
     AcquireWithWait(size_t bytes,
                     WaitState& state,
@@ -227,6 +230,9 @@ class WriteRateLimiter {
     friend class WriteRateLimiterTestAccessor;
     WriteRateLimiter() = default;
 
+    size_t
+    TryAdvance(size_t bytes, size_t alignment, Priority priority);
+
     // Advances the shared retry policy; no duration means force progress and
     // reset the counters, just as the synchronous writer did previously.
     std::optional<std::chrono::microseconds>
@@ -241,6 +247,7 @@ class WriteRateLimiter {
     std::chrono::steady_clock::time_point last_refill_time_ =
         std::chrono::steady_clock::now();
     size_t available_bytes_ = 0;
+    size_t advance_bytes_ = 0;
     std::array<std::atomic<int32_t>, 3> priority_ratio_ = {-1, -1, -1};
     mutable std::mutex mutex_;
 };
@@ -368,7 +375,8 @@ class PositionedFileWriter {
         std::string filename,
         size_t file_size,
         io::Priority priority = io::Priority::MIDDLE,
-        std::optional<FileWriter::WriteMode> mode = std::nullopt);
+        std::optional<FileWriter::WriteMode> mode = std::nullopt,
+        std::optional<LoadOrder> order = std::nullopt);
 
     ~PositionedFileWriter();
 
@@ -435,6 +443,7 @@ class PositionedFileWriter {
     bool finished_{false};
     bool fdatasync_on_finish_{false};
     const AsyncFileIO::Backend async_backend_;
+    const std::optional<LoadOrder> order_;
 
     io::Priority priority_;
     io::WriteRateLimiter& rate_limiter_;

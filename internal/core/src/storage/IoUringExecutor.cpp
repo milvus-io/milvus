@@ -18,6 +18,7 @@
 
 #ifdef __linux__
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <system_error>
@@ -42,11 +43,12 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
     struct Request {
         io_uring_sqe sqe;
         folly::CancellationToken token;
-        std::pair<LoadSchedulingPriority, uint64_t> order;
+        LoadOrder order;
         boost::intrusive::set_member_hook<> hook{};
         bool
         operator<(const Request& other) const noexcept {
-            return order < other.order;
+            // Sequence zero follows numbered loads.
+            return order.sequence - 1 < other.order.sequence - 1;
         }
         int result{0};
         folly::coro::Baton completed{false};
@@ -56,11 +58,16 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
     int completion_fd{-1};
     std::unique_ptr<folly::ScopedEventBaseThread> worker;
     // Waiters live in the suspended frames. Only the ring thread grants slots.
-    boost::intrusive::multiset<
+    using Queue = boost::intrusive::multiset<
         Request,
         boost::intrusive::
-            member_hook<Request, decltype(Request::hook), &Request::hook>>
-        pending;
+            member_hook<Request, decltype(Request::hook), &Request::hook>>;
+    std::array<Queue, 3> pending;
+    size_t waiting{0};
+    std::array<size_t, 3> weights{};
+    size_t next_class{2};
+    size_t remaining{0};
+    std::atomic<bool> cancellation_pending{false};
     std::array<Request*, kMaxRequests> rejected{};
     size_t rejected_count{0};
     size_t inflight{0};
@@ -155,9 +162,52 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
             Complete(request, failure);
             return;
         }
-        pending.insert(*request);
+        if (request->token.isCancellationRequested()) {
+            Complete(request, -ECANCELED);
+            return;
+        }
+        pending[static_cast<size_t>(request->order.priority)].insert(*request);
+        ++waiting;
         if (inflight < kMaxRequests && !isLoopCallbackScheduled())
             worker->getEventBase()->runInLoop(this);
+    }
+
+    // A cancellation callback may race a CQE. Only the ring thread touches
+    // queued frames, and callbacks never retain a pointer to an individual one.
+    void
+    CancelWaiters() {
+        if (cancellation_pending.exchange(true))
+            return;
+        worker->getEventBase()->runInEventBaseThreadAlwaysEnqueue([this] {
+            cancellation_pending.store(false);
+            for (auto& queue : pending) {
+                for (auto it = queue.begin(); it != queue.end();) {
+                    auto* request = &*it++;
+                    if (request->token.isCancellationRequested()) {
+                        queue.erase(queue.iterator_to(*request));
+                        --waiting;
+                        Complete(request, -ECANCELED);
+                    }
+                }
+            }
+        });
+    }
+
+    Request*
+    Pop() noexcept {
+        // Empty classes forfeit unused quota. Ties in each class are FIFO.
+        while (remaining == 0 || pending[next_class].empty()) {
+            next_class = (next_class + 1) % pending.size();
+            if (next_class == 0)
+                weights = GetLoadSchedulingWeights();
+            remaining = weights[next_class];
+        }
+        auto& queue = pending[next_class];
+        auto* request = &*queue.begin();
+        queue.erase(queue.begin());
+        --waiting;
+        --remaining;
+        return request;
     }
 
     // Stop the ring only after accepted operations have produced their CQEs.
@@ -176,9 +226,8 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
     runLoopCallback() noexcept override {
         std::array<Request*, kMaxRequests> batch;
         size_t prepared = 0;
-        while (!pending.empty() && inflight + prepared < kMaxRequests) {
-            auto* request = &*pending.begin();
-            pending.erase(pending.begin());
+        while (waiting && inflight + prepared < kMaxRequests) {
+            auto* request = Pop();
             if (request->token.isCancellationRequested()) {
                 Complete(request, -ECANCELED);
             } else {
@@ -199,8 +248,10 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
                 for (size_t i = submitted; i < prepared; ++i) {
                     rejected[rejected_count++] = batch[i];
                 }
-                pending.clear_and_dispose(
-                    [this](Request* r) { Complete(r, failure); });
+                waiting = 0;
+                for (auto& queue : pending)
+                    queue.clear_and_dispose(
+                        [this](Request* r) { Complete(r, failure); });
                 FinishFailure();
                 return;
             }
@@ -225,7 +276,7 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
         }
         io_uring_cq_advance(&ring, count);
         inflight -= count;
-        if (!pending.empty() && !isLoopCallbackScheduled())
+        if (waiting && !isLoopCallbackScheduled())
             worker->getEventBase()->runInLoop(this);
         for (size_t i = 0; i < count; ++i)
             Complete(completed[i].first, completed[i].second);
@@ -246,19 +297,16 @@ IoUringExecutor::Init(int (*register_eventfd)(io_uring*, int)) {
 folly::coro::Task<int>
 IoUringExecutor::Submit(io_uring_sqe sqe,
                         folly::CancellationToken token,
-                        proto::common::LoadPriority priority) {
+                        LoadOrder order) {
     token = folly::cancellation_token_merge(
         token, co_await folly::coro::co_current_cancellation_token);
     if (token.isCancellationRequested()) {
         ThrowInfo(ErrorCode::FollyCancel,
                   "io_uring request cancelled before submission");
     }
-    auto* executor = co_await folly::coro::co_current_executor;
-    // Unnumbered loads follow numbered loads within the same priority.
-    Impl::Request request{sqe,
-                          token,
-                          {ResolveLoadSchedulingPriority(executor, priority),
-                           GetLoadSequence(executor) - 1}};
+    Impl::Request request{sqe, token, order};
+    folly::CancellationCallback on_cancel(token,
+                                          [this] { impl_->CancelWaiters(); });
     impl_->worker->getEventBase()->runInEventBaseThread(
         [this, &request] { impl_->Enqueue(&request); });
     // Non-cancellable: data and fd remain borrowed until the kernel completes.
