@@ -16,10 +16,48 @@
 
 package metautil
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+)
 
 func TestShardSplitTaskKey(t *testing.T) {
 	if got := ShardSplitTaskKey(12, 34); got != "datacoord-meta/shard-split-task/12/34" {
 		t.Fatalf("unexpected key %q", got)
 	}
+}
+
+func TestSplitL0MustCommitAgainstItsSwitchCut(t *testing.T) {
+	draining := &datapb.ShardSplitTaskInfo{
+		TaskId:         19,
+		State:          datapb.ShardSplitTaskState_ShardSplitDraining,
+		SwitchTimeTick: 55,
+	}
+	makeJob := func(tsk *datapb.ShardSplitTaskInfo, tick uint64) *datapb.CompactionTask {
+		return &datapb.CompactionTask{
+			SplitRouting:        HashSplitRoutingFromTask(tsk),
+			SplitSwitchTimeTick: tsk.GetSwitchTimeTick(),
+			Pos:                 &msgpb.MsgPosition{Timestamp: tick},
+		}
+	}
+	job := makeJob(draining, 55)
+	require.True(t, CanCommitSplitL0(draining, job))
+	for _, change := range []func(*datapb.ShardSplitTaskInfo){
+		func(t *datapb.ShardSplitTaskInfo) { t.SwitchTimeTick++ },
+		func(t *datapb.ShardSplitTaskInfo) { t.TaskId++ },
+		func(t *datapb.ShardSplitTaskInfo) { t.CollectionDropping = true },
+		func(t *datapb.ShardSplitTaskInfo) { t.State = datapb.ShardSplitTaskState_ShardSplitSwitching },
+		func(t *datapb.ShardSplitTaskInfo) { t.State = datapb.ShardSplitTaskState_ShardSplitRetiringSource },
+	} {
+		stale := proto.CloneOf(draining)
+		change(stale)
+		require.False(t, CanCommitSplitL0(stale, job))
+	}
+	require.False(t, CanCommitSplitL0(draining, makeJob(draining, 0)))
+	require.False(t, CanCommitSplitL0(draining, makeJob(draining, 56)))
 }
