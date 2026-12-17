@@ -18,7 +18,9 @@ package adaptor_test
 
 import (
 	"context"
+	"math"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -61,6 +63,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
@@ -622,4 +625,290 @@ func TestPKIndexChainRecoveryOpenAndReopen(t *testing.T) {
 	assert.Equal(t, message.MessageTypeUpsert, persisted[1].MessageType(), "term 1 second pk=10 promoted")
 	assert.Equal(t, message.MessageTypeUpsert, persisted[2].MessageType(), "term 2 pk=10 promoted after recovery replay")
 	assert.Equal(t, message.MessageTypeInsert, persisted[3].MessageType(), "term 2 new pk=99 stays Insert V2")
+}
+
+// TestPKIndexChainRecoveryWithManifestCheckpointAndWALDelta verifies the joint
+// restart contract: Term 1 persists a committed PKIndex SST manifest and
+// advances the WAL recovery checkpoint past pk=10, then appends an uncommitted
+// WAL delta (pk=20) after the manifest checkpoint. Term 2 cold-starts from an
+// empty local PKIndex directory using the persisted checkpoint > 0, downloads
+// and installs the committed SST manifest (covering pk=10) while replaying the
+// post-checkpoint WAL delta (covering pk=20), and promotes both on new writes
+// while leaving unseen pk=99 as Insert V2.
+func TestPKIndexChainRecoveryWithManifestCheckpointAndWALDelta(t *testing.T) {
+	const (
+		pchannel = "pk-chain-manifest-delta-p0"
+		vchannel = "pk-chain-manifest-delta-p0_1v0"
+		colID    = int64(1)
+		partID   = int64(10)
+	)
+	walimplstest.Reset()
+	paramtable.Init()
+	params := paramtable.Get()
+	params.Save(params.StreamingCfg.WALWriteAheadBufferKeepalive.Key, "500ms")
+	params.Save(params.StreamingCfg.WALWriteAheadBufferCapacity.Key, "10k")
+	params.Save(params.StreamingCfg.WALRecoveryPersistInterval.Key, "50ms")
+	t.Cleanup(func() {
+		params.Reset(params.StreamingCfg.WALRecoveryPersistInterval.Key)
+	})
+
+	shared := engine.NewSharedResources(engine.SharedConfig{CacheBytes: 8 << 20})
+	t.Cleanup(shared.Release)
+	var nextID atomic.Int64
+	nextID.Store(2000)
+	store := snpkindex.NewFakeStore()
+	committer := snpkindex.NewFakeCommitter()
+	committer.SetAssignedTerm(1)
+	sched := nodescheduler.New(2)
+	t.Cleanup(sched.Close)
+	pkParams := snpkindex.Params{
+		ReuploadAfter: time.Hour,
+		ActiveBytes:   math.MaxUint64,
+		TailBytes:     math.MaxUint64,
+		SoftWatermark: math.MaxUint64,
+		BackoffBase:   time.Millisecond,
+		MaxBackoff:    10 * time.Millisecond,
+		StallTimeout:  time.Hour,
+	}
+	newMgr := func(root string) *snpkindex.Manager {
+		mgr := snpkindex.NewManager(snpkindex.ManagerConfig{
+			Root:            root,
+			Shared:          shared,
+			AllocID:         func(context.Context) (int64, error) { return nextID.Add(1), nil },
+			Store:           store,
+			StorageRootPath: "root",
+			Committer:       committer,
+			Sched:           sched,
+			Params:          func() snpkindex.Params { return pkParams },
+		})
+		t.Cleanup(mgr.Close)
+		return mgr
+	}
+
+	rc := idalloc.NewMockRootCoordClient(t)
+	rc.EXPECT().GetPChannelInfo(mock.Anything, mock.Anything).Return(&rootcoordpb.GetPChannelInfoResponse{}, nil).Maybe()
+	rc.EXPECT().AllocSegment(mock.Anything, mock.Anything).Return(&datapb.AllocSegmentResponse{Status: merr.Success()}, nil).Maybe()
+	rc.EXPECT().SaveBinlogPaths(mock.Anything, mock.Anything).Return(merr.Success(), nil).Maybe()
+
+	var catalogMu sync.Mutex
+	var savedCheckpoint *streamingpb.WALCheckpoint
+	savedVChannels := make(map[string]*streamingpb.VChannelMeta)
+	savedSegments := make(map[int64]*streamingpb.SegmentAssignmentMeta)
+	catalog := mock_metastore.NewMockStreamingNodeCataLog(t)
+	queryViewsPatch := mockey.Mock((*mock_metastore.MockStreamingNodeCataLog).ListQueryViews).Return(nil, nil).Build()
+	t.Cleanup(func() { queryViewsPatch.UnPatch() })
+	catalog.EXPECT().GetConsumeCheckpoint(mock.Anything, mock.Anything).RunAndReturn(func(context.Context, string) (*streamingpb.WALCheckpoint, error) {
+		catalogMu.Lock()
+		defer catalogMu.Unlock()
+		if savedCheckpoint == nil {
+			return nil, nil
+		}
+		return proto.Clone(savedCheckpoint).(*streamingpb.WALCheckpoint), nil
+	}).Maybe()
+	catalog.EXPECT().ListSegmentAssignment(mock.Anything, mock.Anything).RunAndReturn(func(context.Context, string) ([]*streamingpb.SegmentAssignmentMeta, error) {
+		catalogMu.Lock()
+		defer catalogMu.Unlock()
+		out := make([]*streamingpb.SegmentAssignmentMeta, 0, len(savedSegments))
+		for _, seg := range savedSegments {
+			out = append(out, proto.Clone(seg).(*streamingpb.SegmentAssignmentMeta))
+		}
+		return out, nil
+	}).Maybe()
+	catalog.EXPECT().ListVChannel(mock.Anything, mock.Anything).RunAndReturn(func(context.Context, string) ([]*streamingpb.VChannelMeta, error) {
+		catalogMu.Lock()
+		defer catalogMu.Unlock()
+		out := make([]*streamingpb.VChannelMeta, 0, len(savedVChannels))
+		for _, vc := range savedVChannels {
+			out = append(out, proto.Clone(vc).(*streamingpb.VChannelMeta))
+		}
+		return out, nil
+	}).Maybe()
+	catalog.EXPECT().GetSalvageCheckpoint(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+	catalog.EXPECT().SaveRecoverySnapshot(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, _ string, snap *metastore.WALRecoverySnapshot) error {
+		catalogMu.Lock()
+		defer catalogMu.Unlock()
+		if snap == nil {
+			return nil
+		}
+		if snap.ConsumeCheckpoint != nil {
+			savedCheckpoint = proto.Clone(snap.ConsumeCheckpoint).(*streamingpb.WALCheckpoint)
+		}
+		for k, v := range snap.VChannels {
+			savedVChannels[k] = proto.Clone(v).(*streamingpb.VChannelMeta)
+		}
+		for k, v := range snap.SegmentAssignments {
+			savedSegments[k] = proto.Clone(v).(*streamingpb.SegmentAssignmentMeta)
+		}
+		return nil
+	}).Maybe()
+
+	chunkMgr := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	initResources := func(mgr *snpkindex.Manager) {
+		fMixCoordClient := syncutil.NewFuture[internaltypes.MixCoordClient]()
+		fMixCoordClient.Set(rc)
+		resource.InitForTest(
+			t,
+			resource.OptMixCoordClient(fMixCoordClient),
+			resource.OptStreamingNodeCatalog(catalog),
+			resource.OptChunkManager(chunkMgr),
+			resource.OptPKIndexManager(mgr),
+		)
+	}
+
+	prevWAL := message.GetDefaultWALName()
+	message.RegisterDefaultWALName(message.WALNameTest)
+	t.Cleanup(func() { message.RegisterDefaultWALName(prevWAL) })
+
+	openWAL := func(term int64) (wal.Opener, wal.WAL) {
+		opener, err := registry.MustGetBuilder(
+			message.WALNameTest,
+			idempotency.NewInterceptorBuilder(),
+			redo.NewInterceptorBuilder(),
+			lock.NewInterceptorBuilder(),
+			replicate.NewInterceptorBuilder(),
+			timetick.NewInterceptorBuilder(),
+			shard.NewInterceptorBuilder(),
+			partialupdate.NewInterceptorBuilder(),
+		).Build()
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		w, err := opener.Open(ctx, &wal.OpenOption{
+			Channel:        types.PChannelInfo{Name: pchannel, Term: term},
+			DisableFlusher: true,
+		})
+		require.NoError(t, err)
+		return opener, w
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// Term 1: create collection and insert pk=10, then hand over PKIndex to
+	// commit an SST manifest covering pk=10 and persist VChannelMeta.
+	mgr1 := newMgr(t.TempDir())
+	initResources(mgr1)
+	opener1, w1 := openWAL(1)
+	createMsg := message.NewCreateCollectionMessageBuilderV1().
+		WithVChannel(vchannel).
+		WithHeader(&messagespb.CreateCollectionMessageHeader{CollectionId: colID, PartitionIds: []int64{partID}}).
+		WithBody(&msgpb.CreateCollectionRequest{CollectionName: "pk_chain_manifest_col", CollectionSchema: pkChainSchema()}).
+		MustBuildMutable()
+	_, err := w1.Append(ctx, createMsg)
+	require.NoError(t, err)
+
+	ins10Res, err := w1.Append(ctx, pkChainInsertV2(vchannel, colID, partID, []int64{10}, []int64{100}))
+	require.NoError(t, err)
+
+	// Wait for observe to apply pk=10 into Pebble and for RecoveryStorage to
+	// persist VChannelMeta, then request a PKIndex handover to commit an SST
+	// manifest covering pk=10.
+	require.Eventually(t, func() bool {
+		ch := mgr1.GetForTest(pchannel)
+		if ch == nil {
+			return false
+		}
+		idx := ch.IndexForTest(vchannel)
+		if idx == nil {
+			return false
+		}
+		vals, err := idx.EngineForTest().MultiGet(ctx, [][]byte{dedup.Int64PK(10).Encode()})
+		if err != nil || len(vals) != 1 || vals[0] == nil {
+			return false
+		}
+		catalogMu.Lock()
+		defer catalogMu.Unlock()
+		return len(savedVChannels) == 1 && savedCheckpoint != nil
+	}, 10*time.Second, 20*time.Millisecond, "observe must apply pk=10 and persist VChannelMeta")
+
+	// Request a PKIndex handover covering pk=10 and append pk=11 so the next
+	// persisted TimeTick wakes the handover driver without triggering an L1
+	// segment binlog flush (which walimplstest does not support).
+	mgr1.GetForTest(pchannel).RequestFlush(vchannel, ins10Res.TimeTick)
+	_, err = w1.Append(ctx, pkChainInsertV2(vchannel, colID, partID, []int64{11}, []int64{110}))
+	require.NoError(t, err)
+
+	var manifestTT uint64
+	require.Eventually(t, func() bool {
+		answers, err := committer.GetRecoveryManifests(ctx, []snpkindex.VChannelRef{{CollectionID: colID, VChannel: vchannel}})
+		if err != nil || len(answers) != 1 || !answers[0].Found {
+			return false
+		}
+		view, err := committer.ReadManifest(ctx, answers[0].BodyKey)
+		if err != nil || view.CheckpointTimeTick < ins10Res.TimeTick || len(view.SSTs) == 0 {
+			return false
+		}
+		manifestTT = view.CheckpointTimeTick
+		return true
+	}, 15*time.Second, 20*time.Millisecond, "handover must commit an SST manifest covering pk=10")
+
+	// Append an uncommitted WAL delta (pk=20) strictly after the manifest
+	// checkpoint. No second handover runs, so pk=20 lives only in WAL while
+	// pk=10 lives in the committed SST manifest before the checkpoint.
+	ins20Res, err := w1.Append(ctx, pkChainInsertV2(vchannel, colID, partID, []int64{20}, []int64{200}))
+	require.NoError(t, err)
+	require.Greater(t, ins20Res.TimeTick, manifestTT)
+
+	require.Eventually(t, func() bool {
+		ch := mgr1.GetForTest(pchannel)
+		if ch == nil {
+			return false
+		}
+		idx := ch.IndexForTest(vchannel)
+		if idx == nil {
+			return false
+		}
+		vals, err := idx.EngineForTest().MultiGet(ctx, [][]byte{dedup.Int64PK(20).Encode()})
+		return err == nil && len(vals) == 1 && vals[0] != nil
+	}, 10*time.Second, 20*time.Millisecond, "observe must apply post-checkpoint delta pk=20")
+
+	answers, err := committer.GetRecoveryManifests(ctx, []snpkindex.VChannelRef{{CollectionID: colID, VChannel: vchannel}})
+	require.NoError(t, err)
+	require.Len(t, answers, 1)
+	require.True(t, answers[0].Found)
+	assert.Equal(t, int64(1), answers[0].Version, "no second handover should have committed pk=20")
+
+	w1.Close()
+	opener1.Close()
+	mgr1.Close()
+
+	// Advance the persisted WAL checkpoint to manifestTT (starting at
+	// ins10Res.MessageID; RecoveryStorage skips messages with tt <= manifestTT,
+	// so Term 2 replays only the uncommitted post-checkpoint WAL delta pk=20
+	// and never replays CreateCollection or pk=10).
+	catalogMu.Lock()
+	savedCheckpoint = &streamingpb.WALCheckpoint{
+		MessageId:     ins10Res.MessageID.IntoProto(),
+		TimeTick:      manifestTT,
+		RecoveryMagic: savedCheckpoint.GetRecoveryMagic(),
+	}
+	catalogMu.Unlock()
+
+	// Term 2: cold-start with a brand-new empty local PKIndex directory so
+	// pk=10 must be downloaded and installed from the committed SST manifest
+	// while pk=20 must be recovered from the post-checkpoint WAL delta.
+	committer.SetAssignedTerm(2)
+	mgr2 := newMgr(t.TempDir())
+	initResources(mgr2)
+	opener2, w2 := openWAL(2)
+	defer opener2.Close()
+	defer w2.Close()
+
+	_, err = w2.Append(ctx, pkChainInsertV2(vchannel, colID, partID, []int64{10}, []int64{300}))
+	require.NoError(t, err)
+	_, err = w2.Append(ctx, pkChainInsertV2(vchannel, colID, partID, []int64{20}, []int64{400}))
+	require.NoError(t, err)
+	_, err = w2.Append(ctx, pkChainInsertV2(vchannel, colID, partID, []int64{99}, []int64{999}))
+	require.NoError(t, err)
+
+	// WAL contains: Term 1 Insert(10), Term 1 Insert(11), Term 1 Insert(20),
+	// Term 2 Upsert(10), Term 2 Upsert(20), Term 2 Insert(99).
+	persisted := readWALMessages(t, ctx, w2, vchannel, 6)
+	require.Len(t, persisted, 6)
+	assert.Equal(t, message.MessageTypeInsert, persisted[0].MessageType(), "term 1 pk=10")
+	assert.Equal(t, message.MessageTypeInsert, persisted[1].MessageType(), "term 1 pk=11")
+	assert.Equal(t, message.MessageTypeInsert, persisted[2].MessageType(), "term 1 uncommitted delta pk=20")
+	assert.Equal(t, message.MessageTypeUpsert, persisted[3].MessageType(), "term 2 pk=10 promoted via installed SST manifest")
+	assert.Equal(t, message.MessageTypeUpsert, persisted[4].MessageType(), "term 2 pk=20 promoted via post-checkpoint WAL delta replay")
+	assert.Equal(t, message.MessageTypeInsert, persisted[5].MessageType(), "term 2 unseen pk=99 stays Insert V2")
 }

@@ -76,13 +76,16 @@ func (r *Recovery) ObserveVolatileTimeTick(tt uint64) {
 }
 
 // fail handles an error of the observe of msg. Before Run the WAL open is
-// still running and the error fails it. After Run a closed index or a
-// canceled context means the WAL is closing, and the recovery stops: it
-// applies nothing more and does not move the observed time tick, so no
-// later handover covers a write it skipped. Every other error is fatal for
-// this WAL: the index missed a write it cannot get back, so the WAL becomes
-// unavailable and reopens from the manifest and the WAL. A corruption error
-// also marks the vchannel for a cold start, see wipe.
+// still running and the error fails it. After Run, if the WAL or observe
+// context is already closing (ctx canceled, Recovery closed, or
+// PChannelIndexManager closed), the recovery stops without calling OnFatal: it
+// applies nothing more and does not move the observed time tick, so no later
+// handover covers a write it skipped. Every other error — including a
+// cancellation, deadline, or closed error returned by a downstream dependency
+// while the WAL is still active — is fatal for this WAL: the index missed a
+// write it cannot get back, so the WAL becomes unavailable and reopens from the
+// manifest and the WAL. A corruption error also marks the vchannel for a cold
+// start, see wipe.
 func (r *Recovery) fail(ctx context.Context, msg message.ImmutableMessage, err error) {
 	class := errorClass(err)
 	if errors.Is(err, pkroot.ErrCorrupted) {
@@ -95,7 +98,7 @@ func (r *Recovery) fail(ctx context.Context, msg message.ImmutableMessage, err e
 		return
 	}
 	r.stopped = true
-	if class == errorClassClosed || class == errorClassCanceled {
+	if ctx.Err() != nil || r.closed || r.m.ctx.Err() != nil {
 		r.logger.Info(ctx, "primary key index observe stopped, the WAL is closing", mlog.FieldVChannel(msg.VChannel()), mlog.String("class", class), mlog.Err(err))
 		return
 	}

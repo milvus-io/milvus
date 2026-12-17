@@ -193,15 +193,24 @@ func TestInstallRetriesAfterAFailedDownload(t *testing.T) {
 	require.Error(t, idx.install(ctx))
 	assert.False(t, idx.Ready())
 	assert.Equal(t, int64(0), idx.sstStore.version())
+	idx.recoveredMu.Lock()
+	assert.NotNil(t, idx.recovered, "failed install must retain recovered view for retry")
+	idx.recoveredMu.Unlock()
 
 	require.NoError(t, idx.install(ctx))
 	assert.True(t, idx.Ready())
 	assert.Equal(t, int64(2), idx.sstStore.version())
+	idx.recoveredMu.Lock()
+	assert.Nil(t, idx.recovered, "successful install clears startup recovered view")
+	idx.recoveredMu.Unlock()
 	for _, ref := range refs {
 		assert.FileExists(t, sstPath(dir, ref.ID))
 	}
 	require.NoError(t, idx.install(ctx))
 	assert.True(t, idx.Ready())
+	for _, ref := range refs {
+		assert.FileExists(t, sstPath(dir, ref.ID), "idempotent second install must keep installed SSTs")
+	}
 }
 
 // committedTable builds one committed table of vchannel v1 in a first life
@@ -254,6 +263,9 @@ func TestInstallTaskRetriesAndMarksReady(t *testing.T) {
 	assert.False(t, idx.Ready(), "not before Run")
 
 	require.NoError(t, rec.Run(ctx))
+	rec.mu.Lock()
+	assert.Nil(t, rec.pending, "Run clears one-shot pending slice after submitting installs")
+	rec.mu.Unlock()
 	require.Eventually(t, idx.Ready, 10*time.Second, 10*time.Millisecond)
 	assert.Equal(t, int64(1), idx.sstStore.version())
 }
@@ -338,32 +350,87 @@ func TestInstallTaskEndsWhenTheIndexCloses(t *testing.T) {
 	require.NoError(t, err)
 	idx.setCommitted(view)
 
+	sched := nodescheduler.New(1)
+	t.Cleanup(sched.Close)
 	var mu sync.Mutex
 	var fatals []error
-	task := &installTask{
-		idx:    idx,
-		params: env.Manager.cfg.Params,
+	handle := sched.Submit(&installTask{
+		idx: idx,
 		onFatal: func(err error) {
 			mu.Lock()
 			defer mu.Unlock()
 			fatals = append(fatals, err)
 		},
 		logger: mlog.With(),
-	}
-	done := make(chan error, 1)
-	go func() { done <- task.Execute(context.Background()) }()
+	}, nodescheduler.WithBackoff(installBackoffConfig(env.Manager.cfg.Params())))
+
 	time.Sleep(50 * time.Millisecond) // let the task start its retries
 	m.remove(ctx, "v1")
-	select {
-	case err := <-done:
-		assert.NoError(t, err)
-	case <-time.After(10 * time.Second):
-		t.Fatal("Execute did not return after the Index closed")
-	}
+	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	require.NoError(t, handle.Wait(waitCtx), "installTask must end cleanly after the Index closes")
 	mu.Lock()
 	defer mu.Unlock()
 	assert.Empty(t, fatals)
 }
+
+// TestInstallTaskReleasesWorkerDuringBackoff verifies that a failing
+// installTask returns nodescheduler.ErrDelay instead of sleeping inside
+// Execute, so a single-worker shared scheduler can run independent tasks
+// while install is backing off.
+func TestInstallTaskReleasesWorkerDuringBackoff(t *testing.T) {
+	ctx := context.Background()
+	env := NewFakeEnv(t, t.TempDir())
+	view := committedTable(t, env, false)
+	env.Committer.SetManifest("v1", &FakeManifest{View: view})
+
+	baseParams := env.Manager.cfg.Params()
+	baseParams.BackoffBase = 500 * time.Millisecond
+	baseParams.MaxBackoff = time.Second
+	env.Manager.cfg.Params = func() Params { return baseParams }
+
+	store := env.Manager.cfg.Store.(*FakeStore)
+	store.FailDownloads(1 << 30)
+
+	sched := nodescheduler.New(1)
+	t.Cleanup(sched.Close)
+	rec, err := Recover(ctx, env.Manager, RecoveryParam{
+		PChannelConfig: PChannelConfig{PChannel: types.PChannelInfo{Name: "p", Term: 2}},
+		Metas:          map[string]*streamingpb.VChannelMeta{"v1": testMeta("v1", 1, schemapb.DataType_Int64, false)},
+		Sched:          sched,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { rec.Close(ctx) })
+
+	require.NoError(t, rec.Run(ctx))
+
+	// Wait until the first install attempt has actually failed and entered
+	// backoff, then verify an independent task completes promptly on the
+	// single worker (well before the 500ms backoff expires).
+	require.Eventually(t, func() bool {
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		return store.downloadFails < 1<<30
+	}, time.Second, 5*time.Millisecond)
+
+	ran := make(chan struct{})
+	other := sched.Submit(testTaskFunc(func(context.Context) error {
+		close(ran)
+		return nil
+	}))
+	waitCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer cancel()
+	require.NoError(t, other.Wait(waitCtx), "independent task must not be starved while installTask is backing off")
+	select {
+	case <-ran:
+	default:
+		t.Fatal("independent task did not execute")
+	}
+}
+
+type testTaskFunc func(context.Context) error
+
+func (f testTaskFunc) Execute(ctx context.Context) error { return f(ctx) }
 
 // TestInstallTaskCorruptionMarksWipeAtClose checks that a corruption error
 // during install marks the vchannel so Close removes its local directory for

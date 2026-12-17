@@ -167,6 +167,11 @@ func (c *FakeCommitter) ReadManifest(ctx context.Context, bodyKey string) (Manif
 	return ManifestView{}, errors.Wrapf(pkroot.ErrCorrupted, "manifest body %s does not exist", bodyKey)
 }
 
+// SetAssignedTerm makes term the term of the pchannel meta for cross-package tests.
+func (c *FakeCommitter) SetAssignedTerm(term int64) {
+	c.assign(term)
+}
+
 // assign makes term the term of the pchannel meta, as the streaming
 // coordinator does when it assigns the pchannel.
 func (c *FakeCommitter) assign(term int64) {

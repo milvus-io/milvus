@@ -654,22 +654,103 @@ func recoverV1WithFatal(t *testing.T, env *FakeEnv, onFatal func(error)) *Recove
 	return rec
 }
 
-// TestObserveStopsOnAClosedIndexAndKeepsTheObservedTimeTick checks that a
-// closed index after Run stops the observe without a fatal, and that the
-// observed time tick does not move past the write it skipped.
-func TestObserveStopsOnAClosedIndexAndKeepsTheObservedTimeTick(t *testing.T) {
-	ctx := context.Background()
-	env := NewFakeEnv(t, t.TempDir())
-	var fatals []error
-	rec := recoverV1WithFatal(t, env, func(err error) { fatals = append(fatals, err) })
-	require.NoError(t, rec.Run(ctx))
-	m := env.Manager.GetForTest("p")
-	require.NoError(t, m.get("v1").eng.Close())
+// TestObserveStopsWhenWALClosingAndKeepsTheObservedTimeTick checks that an
+// observe error while the WAL is closing (PChannelIndexManager closed or
+// observe ctx canceled) stops the observe without calling OnFatal, and that
+// the observed time tick does not move past the write it skipped.
+func TestObserveStopsWhenWALClosingAndKeepsTheObservedTimeTick(t *testing.T) {
+	t.Run("manager closed", func(t *testing.T) {
+		ctx := context.Background()
+		env := NewFakeEnv(t, t.TempDir())
+		var fatals []error
+		rec := recoverV1WithFatal(t, env, func(err error) { fatals = append(fatals, err) })
+		require.NoError(t, rec.Run(ctx))
+		m := env.Manager.GetForTest("p")
+		m.Close()
 
-	rec.ObserveMessage(ctx, insertMsg("v1", 11, 7, 1))
-	rec.ObserveMessage(ctx, timeTickMsg(12))
-	assert.Equal(t, uint64(10), m.LastObserved(), "a later rotate must not cover the write the observe skipped")
-	assert.Empty(t, fatals, "a closed index means the WAL is closing")
+		rec.ObserveMessage(ctx, insertMsg("v1", 11, 7, 1))
+		rec.ObserveMessage(ctx, timeTickMsg(12))
+		assert.Equal(t, uint64(10), m.LastObserved(), "a later rotate must not cover the write the observe skipped")
+		assert.Empty(t, fatals, "a closing WAL must not trigger OnFatal")
+	})
+
+	t.Run("observe ctx canceled", func(t *testing.T) {
+		env := NewFakeEnv(t, t.TempDir())
+		var fatals []error
+		rec := recoverV1WithFatal(t, env, func(err error) { fatals = append(fatals, err) })
+		require.NoError(t, rec.Run(context.Background()))
+		m := env.Manager.GetForTest("p")
+		idx := m.get("v1")
+
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		errCanceled := context.Canceled
+		idx.failWrites.Store(&errCanceled)
+
+		rec.ObserveMessage(canceledCtx, insertMsg("v1", 11, 7, 1))
+		rec.ObserveMessage(context.Background(), timeTickMsg(12))
+		assert.Equal(t, uint64(10), m.LastObserved(), "observe stopped after cancellation")
+		assert.Empty(t, fatals, "a canceled observe ctx means the WAL is closing")
+	})
+}
+
+// TestObserveCallsOnFatalOnDependencyCanceledOrClosedWhileActive checks that a
+// cancellation, deadline, or closed error returned while the WAL and observe
+// ctx are still active is NOT silently swallowed as shutdown, and instead
+// triggers OnFatal so the WAL becomes unavailable instead of serving a stale
+// index.
+func TestObserveCallsOnFatalOnDependencyCanceledOrClosedWhileActive(t *testing.T) {
+	cases := []struct {
+		name      string
+		class     string
+		setupFail func(t *testing.T, idx *Index)
+	}{
+		{
+			name:  "dependency context.Canceled",
+			class: errorClassCanceled,
+			setupFail: func(t *testing.T, idx *Index) {
+				err := context.Canceled
+				idx.failWrites.Store(&err)
+			},
+		},
+		{
+			name:  "dependency context.DeadlineExceeded",
+			class: errorClassCanceled,
+			setupFail: func(t *testing.T, idx *Index) {
+				err := context.DeadlineExceeded
+				idx.failWrites.Store(&err)
+			},
+		},
+		{
+			name:  "unexpectedly closed engine",
+			class: errorClassClosed,
+			setupFail: func(t *testing.T, idx *Index) {
+				require.NoError(t, idx.eng.Close())
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			env := NewFakeEnv(t, t.TempDir())
+			var fatals []error
+			rec := recoverV1WithFatal(t, env, func(err error) { fatals = append(fatals, err) })
+			require.NoError(t, rec.Run(ctx))
+			m := env.Manager.GetForTest("p")
+			idx := m.get("v1")
+			counter := metrics.StreamingNodePKIndexFatalTotal.WithLabelValues(paramtable.GetStringNodeID(), tc.class)
+			before := testutil.ToFloat64(counter)
+
+			tc.setupFail(t, idx)
+			rec.ObserveMessage(ctx, insertMsg("v1", 11, 7, 1))
+			rec.ObserveMessage(ctx, timeTickMsg(12))
+
+			require.Len(t, fatals, 1, "active WAL must report fatal instead of silently stopping observe")
+			assert.Equal(t, before+1, testutil.ToFloat64(counter))
+			assert.Equal(t, uint64(10), m.LastObserved(), "lastObserved must not advance past the failed write")
+		})
+	}
 }
 
 // TestObserveCallsOnFatalOnAnEngineError checks that an engine error after

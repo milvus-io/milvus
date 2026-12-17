@@ -26,8 +26,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
-	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -64,6 +64,9 @@ func (idx *Index) install(ctx context.Context) error {
 	if err := idx.closedOr(nil); err != nil {
 		return err
 	}
+	if idx.Ready() {
+		return nil
+	}
 	idx.recoveredMu.Lock()
 	view := idx.recovered
 	idx.recoveredMu.Unlock()
@@ -81,6 +84,9 @@ func (idx *Index) install(ctx context.Context) error {
 	if err := idx.sstStore.installIfNewer(ctx, idx.eng, *view, nil); err != nil {
 		return idx.closedOr(err)
 	}
+	idx.recoveredMu.Lock()
+	idx.recovered = nil
+	idx.recoveredMu.Unlock()
 	idx.MarkReady(ctx)
 	return nil
 }
@@ -95,49 +101,64 @@ func (idx *Index) closedOr(err error) error {
 	return err
 }
 
+// installBackoffConfig builds the nodeScheduler backoff configuration for
+// installTask retries from params, clamping invalid durations so WithBackoff
+// never panics.
+func installBackoffConfig(p Params) typeutil.BackoffConfig {
+	initial := p.BackoffBase
+	if initial <= 0 {
+		initial = defaultBackoffBase
+	}
+	maxInterval := p.MaxBackoff
+	if maxInterval < initial {
+		maxInterval = initial
+	}
+	return typeutil.BackoffConfig{
+		InitialInterval: initial,
+		Multiplier:      2,
+		MaxInterval:     maxInterval,
+	}
+}
+
 // installTask installs the committed table set of one Index and marks it
-// ready. A transient error retries with backoff until the task is canceled
-// or the Index closes; a fatal one (a missing or corrupted object) goes to
+// ready. A transient error returns nodescheduler.ErrDelay so the shared
+// scheduler worker is released during backoff until the task is canceled or
+// the Index closes; a fatal one (a missing or corrupted object) goes to
 // OnFatal, and a corruption error marks the vchannel for cold start at Close.
 type installTask struct {
 	idx      *Index
-	params   func() Params
 	markWipe func(string)
 	onFatal  func(error)
 	logger   *mlog.Logger
+	attempts int
 }
 
-// Execute implements nodescheduler.Task. The scheduler cancels ctx when the
-// handle of the task is canceled. It returns nil after a fatal error, which
-// OnFatal and the log line here report, and after the Index closed.
+// Execute implements nodescheduler.Task. Each call performs a single install
+// attempt and returns nodescheduler.ErrDelay on a retryable error. The
+// scheduler cancels ctx when the handle of the task is canceled. It returns
+// nil after success, cancellation, Index close, or a fatal error (which
+// OnFatal and the log line here report).
 func (t *installTask) Execute(ctx context.Context) error {
-	p := t.params()
-	attempts := 0
-	err := retry.Do(ctx, func() error {
-		err := t.idx.install(ctx)
-		if err != nil && (IsFatal(err) || errors.Is(err, engine.ErrClosed)) {
-			return retry.Unrecoverable(err)
-		}
-		if err != nil {
-			attempts++
-			fields := []mlog.Field{mlog.FieldVChannel(t.idx.VChannel()), mlog.Int("attempts", attempts), mlog.Err(err)}
-			if attempts == 1 {
-				t.logger.Warn(ctx, "primary key index install failed, retrying", fields...)
-			} else {
-				t.logger.Debug(ctx, "primary key index install failed, retrying", fields...)
-			}
-		}
-		return err
-	}, retry.AttemptAlways(), retry.Sleep(p.BackoffBase), retry.MaxSleepTime(p.MaxBackoff))
+	err := t.idx.install(ctx)
 	if errors.Is(err, pkroot.ErrCorrupted) && t.markWipe != nil {
 		t.markWipe(t.idx.VChannel())
 	}
 	if err == nil || ctx.Err() != nil || errors.Is(err, engine.ErrClosed) {
 		return nil
 	}
-	class := errorClass(err)
-	t.logger.Error(ctx, "primary key index install failed, the WAL becomes unavailable", mlog.FieldVChannel(t.idx.VChannel()), mlog.String("class", class), mlog.Err(err))
-	metrics.StreamingNodePKIndexFatalTotal.WithLabelValues(paramtable.GetStringNodeID(), class).Inc()
-	t.onFatal(err)
-	return nil
+	if IsFatal(err) {
+		class := errorClass(err)
+		t.logger.Error(ctx, "primary key index install failed, the WAL becomes unavailable", mlog.FieldVChannel(t.idx.VChannel()), mlog.String("class", class), mlog.Err(err))
+		metrics.StreamingNodePKIndexFatalTotal.WithLabelValues(paramtable.GetStringNodeID(), class).Inc()
+		t.onFatal(err)
+		return nil
+	}
+	t.attempts++
+	fields := []mlog.Field{mlog.FieldVChannel(t.idx.VChannel()), mlog.Int("attempts", t.attempts), mlog.Err(err)}
+	if t.attempts == 1 {
+		t.logger.Warn(ctx, "primary key index install failed, retrying", fields...)
+	} else {
+		t.logger.Debug(ctx, "primary key index install failed, retrying", fields...)
+	}
+	return nodescheduler.ErrDelay
 }

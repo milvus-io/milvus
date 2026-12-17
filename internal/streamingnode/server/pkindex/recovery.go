@@ -349,6 +349,7 @@ func (r *Recovery) Run(ctx context.Context) error {
 		return nil
 	}
 	r.finished = true
+	backoffOpt := nodescheduler.WithBackoff(installBackoffConfig(r.mgr.cfg.Params()))
 	installs := 0
 	for _, idx := range r.pending {
 		if t, ok := r.targets[idx.VChannel()]; !ok || t.idx != idx {
@@ -358,12 +359,12 @@ func (r *Recovery) Run(ctx context.Context) error {
 		installs++
 		r.handles[idx.VChannel()] = r.sched.Submit(&installTask{
 			idx:      idx,
-			params:   r.mgr.cfg.Params,
 			markWipe: r.markWipe,
 			onFatal:  r.onFatal,
 			logger:   r.logger,
-		})
+		}, backoffOpt)
 	}
+	r.pending = nil
 	r.m.Start()
 	r.logger.Info(ctx, "primary key index recovery done", mlog.Int("indexes", len(r.targets)), mlog.Int("installs", installs))
 	return nil

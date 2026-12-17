@@ -178,11 +178,15 @@ All pchannel-level recovery code lives directly in `internal/streamingnode/serve
      directory outside `r.mu`.
 4. **Background install (`Run` + `installTask`)**: at the recovery barrier,
    `Run` submits one `installTask` per surviving index with a manifest to
-   `nodeScheduler` and starts the handover driver. `Index.install` removes
+   `nodeScheduler` (configured with `nodescheduler.WithBackoff`) and starts
+   the handover driver. Each `Execute` call runs a single `Index.install`
+   attempt and returns `nodescheduler.ErrDelay` on retryable errors so the
+   shared scheduler worker is released during backoff. `Index.install` removes
    unlisted/partial files from `sst/`, reuses local SSTs whose file size
    matches `sst.Info.Size`, downloads missing or size-mismatched SSTs,
-   calls `eng.InstallCommitted`, and marks the index ready (closing the
-   `ready` channel to unblock writers waiting outside the WAL lock).
+   calls `eng.InstallCommitted`, clears the startup manifest view, and marks
+   the index ready (closing the `ready` channel to unblock writers waiting
+   outside the WAL lock).
 5. **Truncation linkage**: `consumeDirtySnapshot` bounds
    `ackTracker.CheckpointThroughWithCount` with
    `min(summaryManager.LastAcked(), pkindex.LastAcked())`.
@@ -197,10 +201,14 @@ All pchannel-level recovery code lives directly in `internal/streamingnode/serve
   opened indexes.
 - **Live observe errors (after `Run`)**: sets `stopped = true` so no
   subsequent writes are applied and `lastObserved` never advances past a
-  skipped write. `engine.ErrClosed` and context cancellation are logged at
-  Info (WAL closing). Other errors are classified (`corrupted`, `io`,
-  `unavailable`, `other`), counted in `pkindex_fatal_total{node_id, class}`,
-  and forwarded to `OnFatal` to mark the WAL unavailable.
+  skipped write. Errors observed while the WAL/observe context is already
+  closing (`ctx.Err() != nil`, `Recovery` closed, or `PChannelIndexManager`
+  closed) are logged at Info without calling `OnFatal`. All other errors —
+  including cancellation/deadline or closed errors from a downstream
+  dependency while the WAL is still active — are classified (`corrupted`,
+  `closed`, `canceled`, `io`, `unavailable`, `other`), counted in
+  `pkindex_fatal_total{node_id, class}`, and forwarded to `OnFatal` to mark
+  the WAL unavailable.
 - **Cold start after corruption**: `ErrCorrupted` during observe,
   `installTask`, or write-path `Decide` (`ReportCorrupted`) records the
   vchannel in `Recovery.wipe` and triggers `OnFatal`; `Close` removes the
