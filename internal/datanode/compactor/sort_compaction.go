@@ -22,18 +22,15 @@ import (
 	"runtime/debug"
 	"time"
 
-	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/samber/lo"
 	"go.opentelemetry.io/otel"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/compaction"
 	"github.com/milvus-io/milvus/internal/flushcommon/io"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
-	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -63,8 +60,6 @@ type sortCompactionTask struct {
 	segmentStorageVersion int64
 	manifest              string
 	useLoonFFI            bool
-
-	ttlFieldID int64
 
 	done chan struct{}
 	tr   *timerecord.TimeRecorder
@@ -137,7 +132,6 @@ func (t *sortCompactionTask) preCompact() error {
 	t.segmentStorageVersion = segment.GetStorageVersion()
 	t.manifest = segment.GetManifest()
 	t.useLoonFFI = t.compactionParams.UseLoonFFI
-	t.ttlFieldID = getTTLFieldID(t.plan.GetSchema())
 
 	mlog.Info(t.ctx, "preCompaction analyze",
 		mlog.Int64("planID", t.GetPlanID()),
@@ -256,48 +250,18 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context) (*datapb.Compactio
 	initWriterCost := time.Since(phaseStart)
 
 	phaseStart = time.Now()
-	deletePKs, err := compaction.ComposeDeleteFromDeltalogs(ctx, pkField.DataType, t.plan.SegmentBinlogs[0],
+	segment := t.plan.GetSegmentBinlogs()[0]
+	entityFilter, err := loadMixDeltas(ctx, t.plan, segment, pkField, t.plan.GetCollectionTtl(), t.currentTime,
 		storage.WithDownloader(t.binlogIO.Download),
 		storage.WithStorageConfig(t.compactionParams.StorageConfig))
 	if err != nil {
-		log.Warn(ctx, "load deletePKs failed", mlog.Err(err))
+		log.Warn(ctx, "load segment deltas failed", mlog.Err(err))
 		srw.Close()
 		return nil, err
 	}
 	loadDeltaCost := time.Since(phaseStart)
-	hasTTLField := t.ttlFieldID >= common.StartOfUserFieldID
-
-	entityFilter := compaction.NewEntityFilter(deletePKs, t.plan.GetCollectionTtl(), t.currentTime, t.plan.GetSegmentBinlogs()[0].GetCommitTimestamp())
-	var predicate func(r storage.Record, ri, i int) bool
-	switch pkField.DataType {
-	case schemapb.DataType_Int64:
-		predicate = func(r storage.Record, ri, i int) bool {
-			pk := r.Column(pkField.FieldID).(*array.Int64).Value(i)
-			ts := r.Column(common.TimeStampField).(*array.Int64).Value(i)
-			expireTs := int64(-1)
-			if hasTTLField {
-				col := r.Column(t.ttlFieldID).(*array.Int64)
-				if col.IsValid(i) {
-					expireTs = col.Value(i)
-				}
-			}
-			return !entityFilter.Filtered(pk, uint64(ts), expireTs)
-		}
-	case schemapb.DataType_VarChar:
-		predicate = func(r storage.Record, ri, i int) bool {
-			pk := r.Column(pkField.FieldID).(*array.String).Value(i)
-			ts := r.Column(common.TimeStampField).(*array.Int64).Value(i)
-			expireTs := int64(-1)
-			if hasTTLField {
-				col := r.Column(t.ttlFieldID).(*array.Int64)
-				if col.IsValid(i) {
-					expireTs = col.Value(i)
-				}
-			}
-			return !entityFilter.Filtered(pk, uint64(ts), expireTs)
-		}
-	default:
-		log.Warn(ctx, "sort task only support int64 and varchar pk field")
+	predicate := func(r storage.Record, _ int, i int) bool {
+		return !entityFilter.isFiltered(r, i)
 	}
 
 	phaseStart = time.Now()
@@ -341,10 +305,17 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context) (*datapb.Compactio
 	rr = newMaterializedRecordReader(rr, materializer)
 	initReaderCost := time.Since(phaseStart)
 
-	rr = wrapReaderWithTimestampOverwrite(rr, t.plan.GetSegmentBinlogs()[0].GetCommitTimestamp())
+	var output storage.RecordWriter = srw
+	if len(entityFilter.updates) > 0 {
+		// Sort retains all input records. PKs are immutable, so defer expansion
+		// until sorted rows are emitted and still carry their source timestamps.
+		output = &updateRecordWriter{RecordWriter: srw, deltas: entityFilter, limit: t.compactionParams.BinLogMaxSize}
+	} else {
+		rr = wrapReaderWithTimestampOverwrite(rr, segment.GetCommitTimestamp())
+	}
 	defer rr.Close()
 	rrs := []storage.RecordReader{rr}
-	numValidRows, sortTimings, err := storage.Sort(t.compactionParams.BinLogMaxSize, writerSchema, rrs, srw, predicate, t.sortByFieldIDs)
+	numValidRows, sortTimings, err := storage.Sort(t.compactionParams.BinLogMaxSize, writerSchema, rrs, output, predicate, t.sortByFieldIDs)
 	if err != nil {
 		log.Warn(ctx, "sort failed", mlog.Err(err))
 		srw.Close()
@@ -417,7 +388,7 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context) (*datapb.Compactio
 		mlog.Int("deleted rows", entityFilter.GetDeletedCount()),
 		mlog.Int("expired rows", entityFilter.GetExpiredCount()),
 		mlog.Int("deltaLogCount", len(t.plan.SegmentBinlogs[0].GetDeltalogs())),
-		mlog.Int("deletePKCount", len(deletePKs)),
+		mlog.Int("deletePKCount", entityFilter.GetDeltalogDeleteCount()),
 		mlog.Bool("useManifest", t.manifest != ""),
 		mlog.Duration("initWriterCost", initWriterCost),
 		mlog.Duration("loadDeltaCost", loadDeltaCost),

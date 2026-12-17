@@ -123,9 +123,14 @@ func FMIndex(peakBytes int64) taskcommon.Resource {
 // segment for a sort compaction, which holds every input record in memory
 // until the sort is done (storage.Sort).
 func Stats(inputSize int64) taskcommon.Resource {
+	return statsResource(inputSize, 0)
+}
+
+func statsResource(inputSize, extraBytes int64) taskcommon.Resource {
+	size := scaled(inputSize, paramtable.Get().DataCoordCfg.TaskResourceStatsMemoryFactor.GetAsFloat())
 	return taskcommon.Resource{
 		CPU:    DefaultCPU(),
-		Memory: ClampMemory(scaled(inputSize, paramtable.Get().DataCoordCfg.TaskResourceStatsMemoryFactor.GetAsFloat())),
+		Memory: ClampMemory(meta.SaturatingAdd(size, extraBytes)),
 	}
 }
 
@@ -139,17 +144,20 @@ func SortCompaction(segmentSize int64) taskcommon.Resource {
 	return Stats(segmentSize)
 }
 
+// SortCompactionWithUpdates adds only the temporary lookup. The segment
+// size already includes the delta payload.
+func SortCompactionWithUpdates(segmentSize, updateRows int64) taskcommon.Resource {
+	return statsResource(segmentSize, meta.SaturatingMul(updateRows, updateMapEntryBytes))
+}
+
 // MixCompaction budgets the streaming writer at min(input, segment.maxSize).
 // mergeSplit reads one segment at a time. MergeSort instead keeps a reader
 // window for every input alive beside the writer; readerBytes sums those
 // windows and must not be capped at one output segment.
 //
-// The delete maps are not streamed and come on top: each input's deltalogs
-// are loaded into a pk -> ts map (compaction.ComposeDeleteFromDeltalogs) that
-// lives while that input is read, and on the merge-sort path the maps of all
-// inputs live until the merge ends. deleteMapBytes is what the caller worked
-// out the worker holds at once (DeleteMapBytes per input, summed or maxed).
-func MixCompaction(inputSize, readerBytes, deleteMapBytes int64) taskcommon.Resource {
+// deltaBytes covers the resident DELETE and UPDATE maps. MergeSort holds
+// all inputs simultaneously, while mergeSplit holds one at a time.
+func MixCompaction(inputSize, readerBytes, deltaBytes int64) taskcommon.Resource {
 	bound := paramtable.Get().DataCoordCfg.SegmentMaxSize.GetAsInt64() * 1024 * 1024
 	memory := bound
 	if inputSize > 0 {
@@ -157,7 +165,7 @@ func MixCompaction(inputSize, readerBytes, deleteMapBytes int64) taskcommon.Reso
 	}
 	return taskcommon.Resource{
 		CPU:    DefaultCPU(),
-		Memory: ClampMemory(memory + readerBytes + deleteMapBytes),
+		Memory: ClampMemory(memory + readerBytes + deltaBytes),
 	}
 }
 
@@ -202,20 +210,18 @@ func CompactionReaderMemory(segment *meta.SegmentInfo, schema *schemapb.Collecti
 	return memory
 }
 
-// deleteMapEntryBytes is the in-memory cost of one entry of a compaction's
-// pk -> ts delete map (map[any]Timestamp): the interface key, the boxed int64
-// it points to, the timestamp value and the map's bucket overhead. A VarChar
-// key additionally holds its string bytes, which DeleteMapBytes adds from the
-// deltalog size.
-const deleteMapEntryBytes = 64
+const (
+	deleteMapEntryBytes = 64  // boxed PK, timestamp and map bucket overhead
+	updateMapEntryBytes = 384 // boxed PK, outer entry and an eight-cell map
+)
 
-// DeleteMapBytes estimates the delete map a compaction builds from one
-// segment's deltalogs: its delete row count times deleteMapEntryBytes, plus
-// the deltalog bytes for a VarChar primary key, whose strings the map keeps.
+// DeleteMapBytes estimates the per-segment DELETE and UPDATE lookups used
+// by MixCompaction. The aggregate delta bytes cover retained VARCHAR keys
+// and shared assignment payloads, so charge them only once.
 func DeleteMapBytes(segment *meta.SegmentInfo, pkType schemapb.DataType) int64 {
 	stats := segment.EnsureStats()
-	size := stats.GetDeleteNumRows() * deleteMapEntryBytes
-	if pkType == schemapb.DataType_VarChar {
+	size := stats.GetDeleteNumRows()*deleteMapEntryBytes + stats.GetUpdateNumRows()*updateMapEntryBytes
+	if pkType == schemapb.DataType_VarChar || stats.GetUpdateNumRows() > 0 {
 		size += stats.GetDeltaBinlogSize()
 	}
 	return max(size, 0)
