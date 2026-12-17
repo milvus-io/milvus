@@ -642,6 +642,9 @@ TEST_F(SegmentResourceEstimatorTest,
 TEST_F(SegmentResourceEstimatorTest, JsonComponentSizesRequireConsistentTotal) {
     proto::indexcgo::LoadJsonKeyIndexInfo info;
     info.set_stats_size(100);
+    info.add_files("meta.json");
+    info.add_files("shredding_data/0/0");
+    info.add_files("shared_key_index/meta.json_0");
     EXPECT_EQ(JsonStatsLoadPlan::Prepare(info).shared_index_bytes, 100);
     auto* sizes = info.mutable_sizes();
     sizes->set_metadata_bytes(10);
@@ -655,6 +658,13 @@ TEST_F(SegmentResourceEstimatorTest, JsonComponentSizesRequireConsistentTotal) {
     EXPECT_EQ(plan.shared_index_bytes, 30);
     EXPECT_EQ(plan.metadata_bytes, 10);
     EXPECT_EQ(plan.shredding_bytes, 60);
+    sizes->set_shared_index_bytes(0);
+    sizes->set_shredding_bytes(90);
+    EXPECT_EQ(JsonStatsLoadPlan::Prepare(info).shared_index_bytes, 100);
+    sizes->set_shared_index_bytes(90);
+    sizes->set_shredding_bytes(0);
+    EXPECT_EQ(JsonStatsLoadPlan::Prepare(info).shared_index_bytes, 100);
+    sizes->set_shared_index_bytes(30);
     sizes->set_shredding_bytes(INT64_MAX);
     EXPECT_EQ(JsonStatsLoadPlan::Prepare(info).shared_index_bytes, 100);
     sizes->set_shredding_bytes(-1);

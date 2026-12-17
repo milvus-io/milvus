@@ -31,6 +31,16 @@ struct JsonStatsLoadPlan {
     int64_t shredding_bytes;
     int64_t shared_index_bytes;
 
+    static bool
+    HasFiles(const proto::indexcgo::LoadJsonKeyIndexInfo& info,
+             const char* directory) {
+        return std::any_of(info.files().begin(),
+                           info.files().end(),
+                           [directory](const auto& file) {
+                               return file.find(directory) != std::string::npos;
+                           });
+    }
+
     static JsonStatsLoadPlan
     Prepare(const proto::indexcgo::LoadJsonKeyIndexInfo& info) {
         const auto total = info.stats_size();
@@ -39,7 +49,10 @@ struct JsonStatsLoadPlan {
         const auto columns = sizes.shredding_bytes();
         if (sizes.version() != proto::index::JsonStatsSizes::V1 || meta <= 0 ||
             meta > total || columns < 0 || columns > total - meta ||
-            sizes.shared_index_bytes() != total - meta - columns) {
+            sizes.shared_index_bytes() != total - meta - columns ||
+            (columns == 0 && HasFiles(info, JSON_STATS_SHREDDING_DATA_PATH)) ||
+            (sizes.shared_index_bytes() == 0 &&
+             HasFiles(info, JSON_STATS_SHARED_INDEX_PATH))) {
             // Legacy BSON readers used the entire artifact as their size hint.
             return {0, 0, total};
         }
@@ -79,14 +92,7 @@ struct JsonStatsLoadPlan {
                        "missing JSON stats size for field {}",
                        info.fieldid());
             cost.scratch.memory_bytes = bound;
-            if (!mmap &&
-                std::any_of(info.files().begin(),
-                            info.files().end(),
-                            [](const auto& file) {
-                                return file.find(
-                                           JSON_STATS_SHARED_INDEX_PATH) !=
-                                       std::string::npos;
-                            })) {
+            if (!mmap && HasFiles(info, JSON_STATS_SHARED_INDEX_PATH)) {
                 cost.scratch.disk_bytes = bound;
             }
         } else if (policy != "async" || !background_available) {
