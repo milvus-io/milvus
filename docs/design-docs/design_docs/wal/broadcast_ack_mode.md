@@ -67,7 +67,8 @@ by its VChannel. Control copies and PChannel-level broadcasts skip pinning. The
 checkpoint persists the local version with the ACK. Retry after an uncertain
 save retains the same pin. MixCoord restores exact references before GC starts.
 Pins survive AckAll retries until TOMBSTONE is durable. Each cluster
-selects its own cuts and versions. CreateSnapshot AckAll reads the pinned StorageV3 bases
+selects its own cuts and versions. CreateSnapshot AckAll reads the pinned
+StorageV3 bases, imports committed before the cut but published after the pin,
 and overlapping L0 inputs as described in [Snapshot selection](snapshot.md).
 
 Key packages: `pkg/streaming/util/message`, `streamingcoord/server/broadcaster`,

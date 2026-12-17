@@ -321,5 +321,8 @@ without the reader after a confirmed collection drop or publication of the same
 snapshot generation. Legacy checkpoints with no version retain only the original cut.
 See the [DataView pin and recovery contract](../../../design-docs/design_docs/wal/broadcast_ack_module.md#coordinator-dataview-pins).
 
-CreateSnapshot reads pinned StorageV3 bases and L0 at each local cut.
+CreateSnapshot AckAll reads pinned StorageV3 bases and overlapping L0 at
+each local cut. It also adds eligible imports that an earlier CommitImport
+published after pinning. Pending CreateSnapshot entries defer compaction of
+visible bases through durable TOMBSTONE.
 See [Snapshot selection](../../../design-docs/design_docs/wal/snapshot.md).

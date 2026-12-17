@@ -98,7 +98,7 @@ func (h *ServerHandler) readSnapshotShard(ctx context.Context, data *snapshotsto
 		if shard.GetVchannel() != cut.ChannelName {
 			continue
 		}
-		if err := h.appendSnapshotBases(ctx, data, shard, coll); err != nil {
+		if err := h.appendSnapshotBases(ctx, data, shard, coll, cut.Timestamp); err != nil {
 			return err
 		}
 		return h.appendSnapshotL0(ctx, data, cut, shard.GetCompactedTransformStartAfterTimetick(), coll.LastTruncateTimeTicks[cut.ChannelName])
@@ -106,8 +106,10 @@ func (h *ServerHandler) readSnapshotShard(ctx context.Context, data *snapshotsto
 	return merr.WrapErrDataIntegrityMsg("pinned DataView has no shard %s", cut.ChannelName)
 }
 
-func (h *ServerHandler) appendSnapshotBases(ctx context.Context, data *snapshotstorage.SnapshotData, shard *viewpb.DataViewOfShard, coll *meta.CollectionInfo) error {
+func (h *ServerHandler) appendSnapshotBases(ctx context.Context, data *snapshotstorage.SnapshotData, shard *viewpb.DataViewOfShard, coll *meta.CollectionInfo, cut uint64) error {
 	collectionID := data.SnapshotInfo.CollectionId
+	truncated := coll.LastTruncateTimeTicks[shard.Vchannel]
+	seen := make(map[int64]bool)
 	for _, part := range shard.Partitions {
 		if !slices.Contains(data.SnapshotInfo.PartitionIds, part.PartitionId) && len(part.SegmentIds) > 0 {
 			// This shard may have been pinned before the preceding
@@ -117,29 +119,98 @@ func (h *ServerHandler) appendSnapshotBases(ctx context.Context, data *snapshots
 			}
 			return merr.WrapErrDataIntegrityMsg("snapshot shard %s references missing partition %d", shard.Vchannel, part.PartitionId)
 		}
-		infos := make(map[int64]*datapb.SegmentInfo, len(part.SegmentIds))
-		indexes, tasks := h.s.indexMeta.GetQueryViewIndexSnapshot(collectionID, part.SegmentIds, func(id int64, readTasks func()) {
-			defer h.s.meta.LockSegments(id)()
-			if seg := h.s.meta.GetSegment(ctx, id); seg != nil {
-				infos[id] = seg.SegmentInfo
-				readTasks()
-			}
-		})
-		definitions := snapshotIndexDefinitions(indexes)
+		infos, definitions, tasks := h.snapshotBaseMetadata(ctx, collectionID, part.SegmentIds)
 		for i, id := range part.SegmentIds {
 			info := infos[id]
 			if info == nil || info.CollectionID != collectionID || info.InsertChannel != shard.Vchannel || info.PartitionID != part.PartitionId || info.Level == datapb.SegmentLevel_L0 {
 				return merr.WrapErrDataIntegrityMsg("missing snapshot base %d in shard %s partition %d", id, shard.Vchannel, part.PartitionId)
 			}
-			if retiredByTruncate(info, coll.LastTruncateTimeTicks[shard.Vchannel]) {
+			if retiredByTruncate(info, truncated) {
 				continue
 			}
+			seen[id] = true
 			if err := h.appendSnapshotBase(ctx, data, info, part.SegmentManifestVersions[i], definitions, tasks[id]); err != nil {
 				return err
 			}
 		}
 	}
+
+	// A replica can pin this shard before an earlier CommitImport publishes
+	// its bases in AckAll. The pending snapshot prevents new compactions from
+	// replacing those imports before this ordered read, even on an empty shard.
+	// A private Sort retains CompactionFrom and gets its commit timestamp in
+	// AckAll. Compactions after commit normalize row timestamps and clear it.
+	eligible := func(seg *datapb.SegmentInfo) bool {
+		return meta.IsFlushState(seg.GetState()) && !seg.GetIsImporting() && !seg.GetIsFake() && !seg.GetIsInvisible() &&
+			seg.GetLevel() != datapb.SegmentLevel_L0 && !seg.GetCreatedByCompaction() &&
+			seg.GetCommitTimestamp() != 0 && seg.GetCommitTimestamp() < cut &&
+			(len(seg.GetBinlogs()) > 0 || seg.GetManifestPath() != "") &&
+			slices.Contains(data.SnapshotInfo.PartitionIds, seg.GetPartitionID()) && !retiredByTruncate(seg, truncated)
+	}
+	var ids []int64
+	h.s.meta.Segments.RangeReused(func(seg *meta.SegmentInfo) bool {
+		if !seen[seg.ID] && eligible(seg.SegmentInfo) {
+			ids = append(ids, seg.ID)
+		}
+		return true
+	}, meta.WithCollection(collectionID), meta.WithChannel(shard.Vchannel))
+	if len(ids) == 0 {
+		return nil
+	}
+	slices.Sort(ids)
+	infos, definitions, tasks := h.snapshotBaseMetadata(ctx, collectionID, ids)
+	for _, id := range ids {
+		info := infos[id]
+		if !eligible(info) || info.CollectionID != collectionID || info.InsertChannel != shard.Vchannel {
+			return merr.WrapErrDataIntegrityMsg("imported snapshot base %d changed in shard %s", id, shard.Vchannel)
+		}
+		if h.hasPinnedSnapshotAncestor(info.GetCompactionFrom(), seen) {
+			continue
+		}
+		_, version, err := packed.UnmarshalManifestPath(info.ManifestPath)
+		if err != nil {
+			return merr.WrapErrDataIntegrityMsg("invalid manifest for imported snapshot base %d", id)
+		}
+		if err := h.appendSnapshotBase(ctx, data, info, version, definitions, tasks[id]); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// A pinned fallback parent already supplies the rows of its sorted replacement.
+func (h *ServerHandler) hasPinnedSnapshotAncestor(parents []int64, seen map[int64]bool) bool {
+	if len(parents) == 0 || len(seen) == 0 {
+		return false
+	}
+	visited := make(map[int64]bool)
+	queue := slices.Clone(parents)
+	for i := 0; i < len(queue); i++ {
+		id := queue[i]
+		if seen[id] {
+			return true
+		}
+		if visited[id] {
+			continue
+		}
+		visited[id] = true
+		if parent, ok := h.s.meta.MetaStore.GetSegment(id); ok {
+			queue = append(queue, parent.GetCompactionFrom()...)
+		}
+	}
+	return false
+}
+
+func (h *ServerHandler) snapshotBaseMetadata(ctx context.Context, collectionID int64, ids []int64) (map[int64]*datapb.SegmentInfo, map[int64]*indexpb.IndexInfo, map[int64]map[int64]*model.SegmentIndex) {
+	infos := make(map[int64]*datapb.SegmentInfo, len(ids))
+	indexes, tasks := h.s.indexMeta.GetQueryViewIndexSnapshot(collectionID, ids, func(id int64, readTasks func()) {
+		defer h.s.meta.LockSegments(id)()
+		if seg := h.s.meta.GetSegment(ctx, id); seg != nil {
+			infos[id] = seg.SegmentInfo
+			readTasks()
+		}
+	})
+	return infos, snapshotIndexDefinitions(indexes), tasks
 }
 
 // Truncate retires its prefix in AckAll. By Snapshot AckAll the ordered

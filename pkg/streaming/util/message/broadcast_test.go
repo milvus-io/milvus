@@ -29,6 +29,9 @@ func TestBroadcastCollectionID(t *testing.T) {
 	index := NewCreateIndexMessageBuilderV2().WithHeader(&CreateIndexMessageHeader{CollectionId: 42}).
 		WithBody(&CreateIndexMessageBody{}).WithBroadcast([]string{control}).MustBuildBroadcast()
 	assert.EqualValues(t, 42, BroadcastCollectionID(index))
+	snapshot := NewCreateSnapshotMessageBuilderV2().WithHeader(&CreateSnapshotMessageHeader{CollectionId: 44, SnapshotId: 45}).
+		WithBody(&CreateSnapshotMessageBody{}).WithBroadcast([]string{control, "p_44v0"}, OptBuildBroadcastAckBarrier()).MustBuildBroadcast()
+	assert.EqualValues(t, 44, BroadcastCollectionID(snapshot))
 	load := NewImportMessageBuilderV1().WithHeader(&ImportMessageHeader{}).
 		WithBody(&msgpb.ImportMsg{}).WithBroadcast([]string{control, "p_43v0"}).MustBuildBroadcast()
 	assert.EqualValues(t, 43, BroadcastCollectionID(load))

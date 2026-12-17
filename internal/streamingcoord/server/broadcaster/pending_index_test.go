@@ -185,3 +185,29 @@ func TestPendingCommitImportQueryDuringSave(t *testing.T) {
 	require.NoError(t, <-done)
 	require.EqualValues(t, 200, bm.PendingCommitImportAckTimeTick(42, 10, "v1"))
 }
+
+func TestPendingSnapshotUntilDurableTombstone(t *testing.T) {
+	paramtable.Init()
+	resource.InitForTest(resource.OptStreamingCatalog(&schemaTestCatalog{}))
+	ctx := t.Context()
+	msg := message.NewCreateSnapshotMessageBuilderV2().
+		WithHeader(&message.CreateSnapshotMessageHeader{CollectionId: 42, SnapshotId: 7}).
+		WithBody(&message.CreateSnapshotMessageBody{}).
+		WithBroadcast([]string{"p_42v0", "p_vcchan"}, message.OptBuildBroadcastAckBarrier()).
+		MustBuildBroadcast().WithBroadcastID(1)
+	save := mockey.Mock((*schemaTestCatalog).SaveBroadcastTask).Return(nil).Build()
+	defer save.UnPatch()
+	bm := newBroadcastTaskManager(nil)
+	defer bm.Close()
+	task, created := bm.getOrAddBroadcastTask(ctx, msg, 1, bm.resourceKeyLocker.Lock(message.NewSharedClusterResourceKey()))
+	require.True(t, created)
+	require.NoError(t, task.InitializeRecovery(ctx))
+	require.True(t, bm.HasPendingBroadcast(42, message.MessageTypeCreateSnapshot))
+	require.False(t, bm.HasPendingBroadcast(43, message.MessageTypeCreateSnapshot))
+	save.Return(context.Canceled)
+	require.ErrorIs(t, task.MarkAckCallbackDone(ctx), context.Canceled)
+	require.True(t, bm.HasPendingBroadcast(42, message.MessageTypeCreateSnapshot))
+	save.Return(nil)
+	require.NoError(t, task.MarkAckCallbackDone(ctx))
+	require.False(t, bm.HasPendingBroadcast(42, message.MessageTypeCreateSnapshot))
+}

@@ -116,6 +116,9 @@ func (policy *SingleCompactionPolicy) TriggerSegmentSortCompaction(
 		log.Warn(ctx, "fail to apply triggerSegmentSortCompaction, segment not healthy")
 		return nil
 	}
+	if !segment.GetIsInvisible() && HasPendingSnapshot(segment.GetCollectionID()) {
+		return nil
+	}
 	if policy.Meta.SegmentChangeCompactionExclusions(segment.GetCollectionID()).Contain(segmentID) && !policy.Meta.GroupSortCandidates(segment.GetCollectionID())[segmentID] {
 		return nil
 	}
@@ -262,7 +265,7 @@ func (policy *SingleCompactionPolicy) triggerSortCompaction(
 // triggerOneCollection returns the collection's single compaction views, the
 // sort views of its invisible and of its visible segments, and the trigger ID.
 func (policy *SingleCompactionPolicy) TriggerOneCollection(ctx context.Context, collectionID int64, manual bool) ([]view.CompactionView, []view.CompactionView, []view.CompactionView, int64, error) {
-	if HasPendingTruncate(collectionID) {
+	if HasPendingTruncateOrSnapshot(collectionID) {
 		return nil, nil, nil, 0, nil
 	}
 	collection, err := policy.handler.GetCollection(ctx, collectionID)
