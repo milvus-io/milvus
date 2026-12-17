@@ -337,7 +337,7 @@ func TestCatalogSaveRecoverySnapshotPreservesSplitGenesisAcrossConsecutiveSplit(
 	loaded, err := catalog.GetVChannelBase(context.Background(), "p1", meta.GetVchannel())
 	require.NoError(t, err)
 	require.Equal(t, uint64(185), loaded.GetSplitGenesisTimeTick())
-	require.Zero(t, loaded.GetSplit().GetActivateTimeTick())
+	require.Zero(t, loaded.GetSplit().GetSwitchTimeTick())
 	require.Equal(t, int64(202), loaded.GetSplit().GetSplitTaskId())
 }
 

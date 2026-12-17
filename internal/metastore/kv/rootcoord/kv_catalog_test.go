@@ -5298,23 +5298,23 @@ func TestCatalog_AlterCollectionPreservesShardSplitRouting(t *testing.T) {
 		"p0_101v0": {
 			VChannelName: "p0_101v0",
 			PChannelName: "p0",
-			State:        pb.ShardState_ShardPreparingSplit,
+			State:        pb.ShardState_ShardSplitSourcePreparing,
 		},
 		"p1_101v1": {
 			VChannelName:          "p1_101v1",
 			PChannelName:          "p1",
-			State:                 pb.ShardState_ShardPreparingTarget,
+			State:                 pb.ShardState_ShardSplitTargetPreparing,
 			Residues:              []uint32{0},
 			PhysicalWriteVChannel: "p0_101v0",
-			SplitTimeTick:         15,
+			SwitchTimeTick:        15,
 		},
 		"p2_101v2": {
 			VChannelName:          "p2_101v2",
 			PChannelName:          "p2",
-			State:                 pb.ShardState_ShardPreparingTarget,
+			State:                 pb.ShardState_ShardSplitTargetPreparing,
 			Residues:              []uint32{1},
 			PhysicalWriteVChannel: "p0_101v0",
-			SplitTimeTick:         15,
+			SwitchTimeTick:        15,
 		},
 	}
 

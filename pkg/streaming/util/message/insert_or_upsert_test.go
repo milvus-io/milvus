@@ -306,11 +306,11 @@ func TestWithUpsertDeleteEffectsOnInsertV2(t *testing.T) {
 			// under both plaintext and CMEK encryption without touching DML headers.
 			for _, tc := range []struct {
 				name   string
-				target *SplitTargetHeader
+				target *SplitTarget
 			}{
 				{name: "no_split_target", target: nil},
-				{name: "ordinal_0", target: &SplitTargetHeader{Ordinal: 0, Vchannel: "p_1v1"}},
-				{name: "ordinal_1", target: &SplitTargetHeader{Ordinal: 1, Vchannel: "p_1v2"}},
+				{name: "ordinal_0", target: &SplitTarget{Ordinal: 0, Vchannel: "p_1v1"}},
+				{name: "ordinal_1", target: &SplitTarget{Ordinal: 1, Vchannel: "p_1v2"}},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					tagged := NewInsertMessageBuilderV2().

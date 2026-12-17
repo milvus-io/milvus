@@ -643,31 +643,31 @@
         },
         {
             "MessageSpecializedType": {
-                "HeaderType": "messagespb.PrepareSplitMessageHeader",
-                "BodyType": "messagespb.PrepareSplitMessageBody"
+                "HeaderType": "messagespb.PrepareShardSplitMessageHeader",
+                "BodyType": "messagespb.PrepareShardSplitMessageBody"
             },
             "MessageTypeWithVersion": {
-                "MessageType": "MessageTypePrepareSplit",
+                "MessageType": "MessageTypePrepareShardSplit",
                 "Version": 2
             }
         },
         {
             "MessageSpecializedType": {
-                "HeaderType": "messagespb.ActivateSplitMessageHeader",
-                "BodyType": "messagespb.ActivateSplitMessageBody"
+                "HeaderType": "messagespb.SwitchShardSplitMessageHeader",
+                "BodyType": "messagespb.SwitchShardSplitMessageBody"
             },
             "MessageTypeWithVersion": {
-                "MessageType": "MessageTypeActivateSplit",
+                "MessageType": "MessageTypeSwitchShardSplit",
                 "Version": 2
             }
         },
         {
             "MessageSpecializedType": {
-                "HeaderType": "messagespb.RetireSplitShardMessageHeader",
-                "BodyType": "messagespb.RetireSplitShardMessageBody"
+                "HeaderType": "messagespb.RetireSplitSourceMessageHeader",
+                "BodyType": "messagespb.RetireSplitSourceMessageBody"
             },
             "MessageTypeWithVersion": {
-                "MessageType": "MessageTypeRetireSplitShard",
+                "MessageType": "MessageTypeRetireSplitSource",
                 "Version": 2
             }
         }

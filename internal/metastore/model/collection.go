@@ -73,7 +73,7 @@ type ShardInfo struct {
 	State                 pb.ShardState
 	Residues              []uint32
 	PhysicalWriteVChannel string
-	SplitTimeTick         uint64
+	SwitchTimeTick        uint64
 	PChannelName          string // the pchannel name of the shard, it is the same with the physical channel name.
 	VChannelName          string // the vchannel name of the shard, it is the same with the virtual channel name.
 	LastTruncateTimeTick  uint64 // the last truncate time tick of the shard, if the shard is not truncated, the value is 0.
@@ -128,7 +128,7 @@ func (c *Collection) Clone() *Collection {
 			State:                 shardInfo.State,
 			Residues:              slices.Clone(shardInfo.Residues),
 			PhysicalWriteVChannel: shardInfo.PhysicalWriteVChannel,
-			SplitTimeTick:         shardInfo.SplitTimeTick,
+			SwitchTimeTick:        shardInfo.SwitchTimeTick,
 		}
 	}
 	return &Collection{
@@ -299,7 +299,7 @@ func UnmarshalCollectionModel(coll *pb.CollectionInfo) *Collection {
 			State:                 info.GetState(),
 			Residues:              slices.Clone(info.GetResidues()),
 			PhysicalWriteVChannel: info.GetPhysicalWriteVchannel(),
-			SplitTimeTick:         info.GetSplitTimeTick(),
+			SwitchTimeTick:        info.GetSwitchTimeTick(),
 		}
 	}
 
@@ -405,7 +405,7 @@ func marshalCollectionModelWithConfig(coll *Collection, c *config) *pb.Collectio
 				State:                 shard.State,
 				Residues:              slices.Clone(shard.Residues),
 				PhysicalWriteVchannel: shard.PhysicalWriteVChannel,
-				SplitTimeTick:         shard.SplitTimeTick,
+				SwitchTimeTick:        shard.SwitchTimeTick,
 			}
 		} else {
 			shardInfos[idx] = &pb.CollectionShardInfo{

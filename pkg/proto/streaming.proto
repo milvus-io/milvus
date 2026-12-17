@@ -880,15 +880,14 @@ message VChannelMeta {
 }
 
 // Local WAL recovery state. Preparing targets and fenced/retired sources
-// reject DML. The source continues to serve g0 reads until activation.
+// reject DML. The source continues to serve g0 reads until cutover.
 message VChannelSplitState {
     int64 split_task_id = 1;
     etcd.ShardState state = 2;
     string source_vchannel = 3;
     repeated string target_vchannels = 4; // Local names in ordinal order.
     uint64 prepare_time_tick = 5;
-    uint64 switch_time_tick = 6; // Source cutover TimeTick assigned by ActivateSplit Stage 1.
-    uint64 activate_time_tick = 7; // Activation TimeTick for this split task; Strong-read fence on source.
+    uint64 switch_time_tick = 6; // Source cutover TimeTick (Stage 1) or target switch TimeTick (Stage 2).
 }
 
 message IdempotencySeedRef {

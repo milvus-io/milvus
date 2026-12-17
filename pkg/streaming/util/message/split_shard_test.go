@@ -17,9 +17,9 @@ import (
 
 func TestSplitTargetEnvelopeProperty(t *testing.T) {
 	require.Nil(t, message.SplitTargetOf(nil))
-	require.Nil(t, message.OverwriteSplitTarget(nil, &message.SplitTargetHeader{Ordinal: 0, Vchannel: "target-a"}))
+	require.Nil(t, message.OverwriteSplitTarget(nil, &message.SplitTarget{Ordinal: 0, Vchannel: "target-a"}))
 
-	for _, target := range []*message.SplitTargetHeader{
+	for _, target := range []*message.SplitTarget{
 		nil,
 		{Ordinal: 0, Vchannel: "target-a"},
 		{Ordinal: 1, Vchannel: "target-b"},
@@ -58,7 +58,7 @@ func TestSplitTargetEnvelopeProperty(t *testing.T) {
 				require.Nil(t, message.SplitTargetOf(replica))
 			} else {
 				require.True(t, proto.Equal(target, message.SplitTargetOf(replica)))
-				remapped := &message.SplitTargetHeader{Ordinal: target.Ordinal, Vchannel: "standby-" + target.Vchannel}
+				remapped := &message.SplitTarget{Ordinal: target.Ordinal, Vchannel: "standby-" + target.Vchannel}
 				message.OverwriteSplitTarget(replica, remapped)
 				require.True(t, proto.Equal(remapped, message.SplitTargetOf(replica)))
 				message.OverwriteSplitTarget(replica, nil)
@@ -70,9 +70,9 @@ func TestSplitTargetEnvelopeProperty(t *testing.T) {
 
 func TestSplitControlMessageSemantics(t *testing.T) {
 	for _, typ := range []message.MessageType{
-		message.MessageTypePrepareSplit,
-		message.MessageTypeActivateSplit,
-		message.MessageTypeRetireSplitShard,
+		message.MessageTypePrepareShardSplit,
+		message.MessageTypeSwitchShardSplit,
+		message.MessageTypeRetireSplitSource,
 	} {
 		require.True(t, typ.Valid())
 		require.True(t, typ.IsExclusiveRequired())
@@ -81,9 +81,9 @@ func TestSplitControlMessageSemantics(t *testing.T) {
 
 	source := "source"
 	channels := []string{source, "target-a", "target-b"}
-	activate := message.NewActivateSplitMessageBuilderV2().WithHeader(&message.ActivateSplitMessageHeader{
+	activate := message.NewSwitchShardSplitMessageBuilderV2().WithHeader(&message.SwitchShardSplitMessageHeader{
 		CollectionId: 5, SplitTaskId: 7, SourceVchannel: source, TargetVchannels: channels[1:],
-	}).WithBody(&message.ActivateSplitMessageBody{}).WithBroadcast(channels).MustBuildBroadcast()
+	}).WithBody(&message.SwitchShardSplitMessageBody{}).WithBroadcast(channels).MustBuildBroadcast()
 	copies := activate.WithBroadcastID(9).SplitIntoMutableMessage()
 	require.Len(t, copies, 3)
 	for _, copy := range copies {
@@ -101,21 +101,21 @@ func TestSplitControlMessageSemantics(t *testing.T) {
 		require.Equal(t, uint64(18), replica.BarrierTimeTick())
 	}
 
-	retire := message.NewRetireSplitShardMessageBuilderV2().WithHeader(&message.RetireSplitShardMessageHeader{
+	retire := message.NewRetireSplitSourceMessageBuilderV2().WithHeader(&message.RetireSplitSourceMessageHeader{
 		CollectionId: 5, SplitTaskId: 7, SourceVchannel: source,
-	}).WithBody(&message.RetireSplitShardMessageBody{}).WithVChannel(source).MustBuildMutable()
+	}).WithBody(&message.RetireSplitSourceMessageBody{}).WithVChannel(source).MustBuildMutable()
 	require.True(t, retire.IsUnreplicable())
 }
 
 func TestSplitProtoRoundTrips(t *testing.T) {
 	for _, msg := range []proto.Message{
-		&message.SplitTargetHeader{Ordinal: 0, Vchannel: "t1"},
+		&message.SplitTarget{Ordinal: 0, Vchannel: "t1"},
 		&viewpb.DataViewOfShard{
 			Vchannel: "t1",
 			SplitSource: &viewpb.SplitSource{
 				ParentVchannel:            "s0",
 				GrowingStartAfterTimetick: 88,
-				SwitchTimeTick:            100,
+				SwitchTimetick:            100,
 			},
 		},
 		&viewpb.QueryViewMeta{
@@ -124,7 +124,7 @@ func TestSplitProtoRoundTrips(t *testing.T) {
 			SplitSource: &viewpb.SplitSource{
 				ParentVchannel:            "s0",
 				GrowingStartAfterTimetick: 88,
-				SwitchTimeTick:            100,
+				SwitchTimetick:            100,
 			},
 		},
 		&datapb.ShardSplitTaskInfo{
@@ -138,13 +138,13 @@ func TestSplitProtoRoundTrips(t *testing.T) {
 			State:                 datapb.ShardSplitTaskState_ShardSplitDraining,
 			PrepareTimeTick:       50,
 			SwitchTimeTick:        100,
-			ActivateTimeTick:      120,
+			TargetSwitchTimeTick:  120,
 			TargetDataviewVersion: &viewpb.DataVersion{CompactVersion: 8},
 		},
 		&datapb.CompactionPlan{
 			PlanID: 42,
 			Type:   datapb.CompactionType_HashSplitCompaction,
-			ShardSplit: &datapb.HashSplitRouting{
+			SplitRouting: &datapb.HashSplitRouting{
 				TaskId:          17,
 				SourceVchannel:  "s0",
 				NewShardModulus: 4,
@@ -157,7 +157,7 @@ func TestSplitProtoRoundTrips(t *testing.T) {
 			SplitGenesisTimeTick: 120,
 			Split: &streamingpb.VChannelSplitState{
 				SplitTaskId:     29,
-				State:           etcdpb.ShardState_ShardPreparingSplit,
+				State:           etcdpb.ShardState_ShardSplitSourcePreparing,
 				SourceVchannel:  "t1",
 				TargetVchannels: []string{"t3", "t4"},
 				PrepareTimeTick: 240,

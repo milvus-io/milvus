@@ -24,7 +24,7 @@ const (
 	messageChunkIndex                       = "_ci"  // payload chunk index (0-based) of a chunked WAL record.
 	messageChunkTotal                       = "_ct"  // total chunk count of a chunked WAL record.
 	messageIdempotencyKey                   = "_ik"  // scoped idempotency key of an idempotent write, see `IdempotencyKey`.
-	messageSplitTarget                      = "_st"  // split target routing header during PreparingSplit, see `SplitTargetHeader`.
+	messageSplitTarget                      = "_st"  // split target routing header during PreparingSplit, see `SplitTarget`.
 )
 
 var (
