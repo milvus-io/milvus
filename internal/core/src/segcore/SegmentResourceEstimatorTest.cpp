@@ -3168,6 +3168,15 @@ TEST_F(SegmentResourceEstimatorTest,
         EstimateLoadDiffResources(SegmentLoadInfo(info, layout), diff, layout);
     EXPECT_EQ(estimate.resources.timestamp_memory_bytes, 80);
     EXPECT_EQ(estimate.profile.added_usage.memory_bytes, 80);
+    sample->clear_binlogs();
+    const auto pk = schema->get_primary_field_id().value();
+    auto* known = info.add_estimate_column_groups();
+    known->set_fieldid(pk.get());
+    known->add_binlogs()->set_memory_size(100);
+    diff.column_groups_to_load.push_back({1, {pk}});
+    auto mixed =
+        EstimateLoadDiffResources(SegmentLoadInfo(info, layout), diff, layout);
+    EXPECT_EQ(mixed.resources.timestamp_memory_bytes, 80);
 }
 
 TEST_F(SegmentResourceEstimatorTest, ExternalPartialSizesKeepKnownBytes) {

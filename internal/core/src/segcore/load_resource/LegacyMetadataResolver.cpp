@@ -926,6 +926,9 @@ LegacyMetadataResolver::ResolveSamples(const LoadExternalManifestOp& external) {
             }
         }
         for (const auto& [sample, rows] : missing) {
+            if (!sample->rows && !sample->bytes) {
+                sample->rows = projection_rows;
+            }
             const auto width =
                 ProjectionWidth(sample->group, *fields, &selected, &plan);
             sample->bytes =
