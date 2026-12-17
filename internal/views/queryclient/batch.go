@@ -16,6 +16,7 @@ func (req *ShardSearchRequest) params() *shardExecParams {
 		mvcc:             req.MVCC,
 		retryErrors:      req.retryErrors,
 		barrierMVCC:      req.BarrierMVCC,
+		planHedgeOp:      "plan_search",
 		hedgeOp:          "search",
 		buildPlanReq: func(vchannel string) *viewpb.GetQueryPlanRequest {
 			return &viewpb.GetQueryPlanRequest{
@@ -33,6 +34,7 @@ func (req *ShardQueryRequest) params() *shardExecParams {
 		mvcc:             req.MVCC,
 		retryErrors:      req.retryErrors,
 		barrierMVCC:      req.BarrierMVCC,
+		planHedgeOp:      "plan_query",
 		hedgeOp:          "query",
 		buildPlanReq: func(vchannel string) *viewpb.GetQueryPlanRequest {
 			return &viewpb.GetQueryPlanRequest{

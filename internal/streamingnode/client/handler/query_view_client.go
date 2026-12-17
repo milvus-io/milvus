@@ -66,6 +66,11 @@ func (hc *handlerClientImpl) QueryViewClient() QueryViewClient {
 	return hc.queryViewClient
 }
 
+// HasAlternativeWALReplica checks non-Strong planning capacity without advancing rotation.
+func (qvc *queryViewClient) HasAlternativeWALReplica(ctx context.Context, vchannel string) bool {
+	return len(qvc.readyRoutes(ctx, funcutil.ToPhysicalChannel(vchannel), false)) >= 2
+}
+
 func (qvc *queryViewClient) GetQueryPlan(ctx context.Context, vchannel string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 	level, samples := req.GetMvcc().(*viewpb.GetQueryPlanRequest_ConsistencyLevel)
 	strong := samples && level.ConsistencyLevel == commonpb.ConsistencyLevel_Strong
@@ -131,6 +136,7 @@ func executeQueryPlanRPC[T any](
 		if err != nil {
 			return viewRPCResult[T]{}, err
 		}
+		contextutil.RecordQueryWALReplicaAttempt(ctx, assign)
 		resp, err := call(ctx, client)
 		return viewRPCResult[T]{resp: resp, source: assign, err: err}, nil
 	})

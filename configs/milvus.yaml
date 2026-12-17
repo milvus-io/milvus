@@ -504,7 +504,7 @@ proxy:
     decay: 10s # Time constant of the exponential decay for replica latency samples and failure penalties.
     minShare: 0.001 # Minimum selection share of each eligible replica so slow or recovering replicas keep being probed.
   hedging:
-    enabled: true # Enable hedged Search/Query attempts across replicas, independent of proxy.replicaSelectionPolicy. Sends at most one hedge per shard request across all retry rounds.
+    enabled: true # Enable hedged Search/Query attempts across replicas, independent of proxy.replicaSelectionPolicy. QueryView allows at most one planning hedge and one execution hedge per shard across all retry rounds.
     minDelay: 200ms # Minimum wait before dispatching a hedged attempt; actual delay is max(minDelay, recent p99 latency).
   mustUsePartitionKey: false # switch for whether proxy must use partition key for the collection
   resolveAliasForPrivilege: true # switch for whether proxy shall resolve alias to actual collection name during RBAC privilege checks
@@ -556,7 +556,7 @@ proxy:
   queryNodePooling:
     size: 10 # the size for shardleader(querynode) client pool
   queryView:
-    enableReduceStream: true # Refreshable. Route supported new requests through Streaming Reduce. Streaming Search and Query stay on SearchOnViewStream/QueryOnViewStream without latency-weighted selection or hedging; batch requests (enableReduceStream=false) use adaptive replica selection and hedging.
+    enableReduceStream: true # Refreshable. Use Streaming Reduce (SearchOnViewStream/QueryOnViewStream) for supported requests. Both streaming and batch (SearchOnView/QueryOnView) use StreamingNode QueryViewLB replica selection and overload failover. Enable adaptive hedging for eligible requests with proxy.hedging.enabled.
     reduceStreamChunkBytes: 262144 # Refreshable. Reducible-payload byte threshold captured once per request. Invalid or non-positive values use the default of 262144 bytes.
   # The minimum data ratio required to return a partial search result instead of failing. The default of
   # 1 disables partial results: a search fails when the shard distribution is not fully serviceable.

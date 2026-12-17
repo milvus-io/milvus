@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"io"
+	"sync/atomic"
 	"testing"
 
 	"github.com/bytedance/mockey"
@@ -16,6 +17,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/balancer"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/balancer/picker"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/service/lazygrpc"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	worknodehandler "github.com/milvus-io/milvus/internal/views/worknode/handler"
@@ -578,8 +580,8 @@ func TestQueryWALReplicaFailover(t *testing.T) {
 	}{
 		{"RO retired", []error{viewerror.NewNotPrimaryError("removed"), viewerror.NewOnShutdownError("closing")}, false, nil},
 		{"RO unavailable", []error{status.Error(codes.Unavailable, "gone"), picker.ErrSubConnNotExist}, false, nil},
-		{"RO overloaded", []error{overload, merr.ErrServiceTooManyRequests}, false, nil},
-		{"all overloaded", []error{overload, overload, overload}, false, overload},
+		{"RO overloaded", []error{overload}, false, overload},
+		{"overloaded after transport failure", []error{picker.ErrSubConnNotReady, merr.ErrServiceTooManyRequests}, false, merr.ErrServiceTooManyRequests},
 		{"writer fenced", []error{picker.ErrSubConnNotReady, viewerror.NewOnShutdownError("closing"), viewerror.NewNotPrimaryError("moved")}, true, context.Canceled},
 		{"invalid", []error{context.DeadlineExceeded}, false, context.DeadlineExceeded},
 	} {
@@ -594,9 +596,14 @@ func TestQueryWALReplicaFailover(t *testing.T) {
 				return nil
 			}).Build()
 			defer reports.UnPatch()
+			var attempted atomic.Pointer[types.PChannelInfoAssigned]
 			var ids []int64
 			svc.getQueryPlan = func(ctx context.Context, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 				id, _ := contextutil.GetPickServerID(ctx)
+				require.NotNil(t, attempted.Load())
+				require.Equal(t, id, attempted.Load().Node.ServerID)
+				require.Equal(t, id+10, attempted.Load().Channel.WALReplicaID)
+				require.Zero(t, attempted.Load().Channel.Term)
 				ids = append(ids, id)
 				if len(ids) <= len(tc.failures) {
 					return nil, tc.failures[len(ids)-1]
@@ -604,6 +611,7 @@ func TestQueryWALReplicaFailover(t *testing.T) {
 				return &viewpb.GetQueryPlanResponse{}, nil
 			}
 			ctx := contextutil.WithPreviousQueryWALReplica(t.Context(), &routes[0])
+			ctx = contextutil.WithQueryWALReplicaAttemptSink(ctx, &attempted)
 			var selected *types.PChannelInfoAssigned
 			req := &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Session}}
 			_, err := owner.QueryViewClient().GetQueryPlan(contextutil.WithQueryWALReplicaSink(ctx, &selected), "p0_100v0", req)
@@ -614,11 +622,96 @@ func TestQueryWALReplicaFailover(t *testing.T) {
 			} else {
 				require.Nil(t, selected)
 			}
-			if tc.name == "invalid" {
-				require.Equal(t, []int64{2}, ids)
-			} else {
-				require.Equal(t, []int64{2, 3, 1}, ids)
+			want := []int64{2, 3, 1}
+			if tc.want != nil {
+				want = want[:len(tc.failures)]
 			}
+			require.Equal(t, want, ids)
 		})
+	}
+}
+
+func TestHasAlternativeWALReplica(t *testing.T) {
+	ctx := t.Context()
+	routes := queryTestRoutes()
+	owner := newTestHandlerClient(nil, nil, nil)
+	owner.watcher = fakeAssignmentWatcher{replicas: routes}
+	owner.availability = balancer.NewNodeAvailability()
+	client := owner.QueryViewClient().(*queryViewClient)
+	var unavailable []int64
+	defer mockey.Mock((*balancer.NodeAvailability).Snapshot).To(func(*balancer.NodeAvailability) ([]int64, <-chan struct{}) {
+		return unavailable, nil
+	}).Build().UnPatch()
+	for _, n := range []int{0, 1, 2, 3} {
+		unavailable = []int64{1, 2, 3}[:n]
+		require.Equal(t, n < 2, client.HasAlternativeWALReplica(ctx, "p0_100v0"))
+	}
+	_, advanced := client.rounds.Load("p0")
+	require.False(t, advanced)
+	excluding := contextutil.WithExcludedQueryWALReplica(ctx, &routes[0])
+	require.Empty(t, client.candidates(excluding, "p0"))
+	require.Equal(t, routes, client.candidates(ctx, "p0"))
+	unavailable = []int64{2, 3}
+	require.Empty(t, client.candidates(excluding, "p0"))
+	unavailable = nil
+	for _, id := range []int64{3, 2, 3, 2} {
+		remaining := client.candidates(excluding, "p0")
+		require.Len(t, remaining, 2)
+		require.Equal(t, id, remaining[0].Node.ServerID)
+	}
+	previous := contextutil.WithPreviousQueryWALReplica(excluding, &routes[2])
+	require.Equal(t, routes[1:], client.candidates(previous, "p0"))
+	owner.watcher = fakeAssignmentWatcher{assignment: &routes[0]}
+	require.False(t, client.HasAlternativeWALReplica(ctx, "p0_100v0"))
+	for _, other := range []types.PChannelInfoAssigned{
+		{Node: routes[0].Node, Channel: routes[1].Channel},
+		{Node: routes[1].Node, Channel: routes[0].Channel},
+	} {
+		require.Equal(t, routes[:1], client.candidates(contextutil.WithExcludedQueryWALReplica(ctx, &other), "p0"))
+	}
+}
+
+func TestExcludedWALReplicaDoesNotWait(t *testing.T) {
+	routes := queryTestRoutes()
+	svc := &fakeQueryPlanServiceClient{}
+	owner := newTestHandlerClient(svc, nil, nil)
+	client := owner.QueryViewClient()
+	ctx := contextutil.WithExcludedQueryWALReplica(t.Context(), &routes[0])
+	req := &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_BarrierMvcc{BarrierMvcc: 123}}
+	var ids []int64
+	last := viewerror.NewNotPrimaryError("retired")
+	svc.getQueryPlan = func(ctx context.Context, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+		id, _ := contextutil.GetPickServerID(ctx)
+		ids = append(ids, id)
+		if id == 2 {
+			return nil, picker.ErrSubConnNotReady
+		}
+		return nil, last
+	}
+	owner.watcher = fakeAssignmentWatcher{replicas: routes[:1]}
+	_, err := client.GetQueryPlan(ctx, "p0_100v0", req)
+	require.True(t, viewerror.AsViewError(err).IsAllCandidatesExcluded())
+	require.Empty(t, ids)
+	owner.watcher = fakeAssignmentWatcher{replicas: routes}
+	_, err = client.GetQueryPlan(ctx, "p0_100v0", req)
+	require.ErrorIs(t, err, last)
+	require.Equal(t, []int64{2, 3}, ids)
+}
+
+func TestQueryWALReplicaNoAttemptBeforeServiceReady(t *testing.T) {
+	conn := lazygrpc.NewConn(func(ctx context.Context) (*grpc.ClientConn, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	conn.Close()
+	client := newTestHandlerClient(nil, nil, nil).QueryViewClient().(*queryViewClient)
+	client.queryPlanService = lazygrpc.WithServiceCreator(conn, viewpb.NewQueryPlanServiceClient)
+	var attempt atomic.Pointer[types.PChannelInfoAssigned]
+	ctx := contextutil.WithQueryWALReplicaAttemptSink(t.Context(), &attempt)
+	for _, level := range []commonpb.ConsistencyLevel{commonpb.ConsistencyLevel_Strong, commonpb.ConsistencyLevel_Bounded} {
+		req := &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: level}}
+		_, err := client.GetQueryPlan(ctx, "p0_100v0", req)
+		require.Error(t, err)
+		require.Nil(t, attempt.Load())
 	}
 }

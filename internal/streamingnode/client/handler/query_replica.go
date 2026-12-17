@@ -10,6 +10,7 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
+	"github.com/milvus-io/milvus/internal/views/viewerror"
 	worknodehandler "github.com/milvus-io/milvus/internal/views/worknode/handler"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -25,31 +26,46 @@ func readChannel(channel types.PChannelInfo) types.PChannelInfo {
 	return channel
 }
 
-// The watcher returns a private, sorted slice. Rotate the ready subset only,
-// so an unavailable node cannot bias its successor's share of calls.
-func (qvc *queryViewClient) candidates(ctx context.Context, channel string) []types.PChannelInfoAssigned {
+// Only ordinary planning can try the full assignment while the picker warms up.
+// The watcher returns a private, sorted slice, so filtering can reuse it.
+func (qvc *queryViewClient) readyRoutes(ctx context.Context, channel string, allowColdStart bool) []types.PChannelInfoAssigned {
 	routes := qvc.owner.watcher.GetAllReplicas(ctx, channel)
+	if qvc.owner.availability == nil || (allowColdStart && len(routes) < 2) {
+		return routes
+	}
+	unavailable, _ := qvc.owner.availability.Snapshot()
+	ready := routes[:0]
+	for _, r := range routes {
+		if !slices.Contains(unavailable, r.Node.ServerID) {
+			ready = append(ready, r)
+		}
+	}
+	if len(ready) == 0 && allowColdStart {
+		return routes
+	}
+	return ready
+}
+
+func sameWALReplica(a, b types.PChannelInfoAssigned) bool {
+	return a.Node.ServerID == b.Node.ServerID && a.Channel.WALReplicaID == b.Channel.WALReplicaID
+}
+
+func (qvc *queryViewClient) candidates(ctx context.Context, channel string) []types.PChannelInfoAssigned {
+	excluded := contextutil.ExcludedQueryWALReplica(ctx)
+	routes := qvc.readyRoutes(ctx, channel, excluded == nil)
+	if excluded != nil {
+		routes = slices.DeleteFunc(routes, func(r types.PChannelInfoAssigned) bool { return sameWALReplica(r, *excluded) })
+	}
 	if len(routes) < 2 {
 		return routes
 	}
-	if availability := qvc.owner.availability; availability != nil {
-		unavailable, _ := availability.Snapshot()
-		ready := routes[:0]
-		for _, r := range routes {
-			if !slices.Contains(unavailable, r.Node.ServerID) {
-				ready = append(ready, r)
-			}
-		}
-		if len(ready) > 0 {
-			routes = ready
-		}
-	}
+	// Rotate only the remaining ready subset so a missing node cannot bias its successor.
 	counter, _ := qvc.rounds.LoadOrStore(channel, new(atomic.Uint64))
 	start := int((counter.(*atomic.Uint64).Add(1) - 1) % uint64(len(routes)))
 	routes = append(routes[start:], routes[:start]...)
 	if prev := contextutil.PreviousQueryWALReplica(ctx); prev != nil {
 		for i, r := range routes {
-			if prev.Node.ServerID == r.Node.ServerID && prev.Channel.WALReplicaID == r.Channel.WALReplicaID {
+			if sameWALReplica(r, *prev) {
 				copy(routes[i:], routes[i+1:])
 				routes[len(routes)-1] = r
 				break
@@ -68,6 +84,11 @@ func (qvc *queryViewClient) planOnReplica(ctx context.Context, channel string, r
 		return nil, ErrClientClosed
 	}
 	defer hc.lifetime.Done()
+	excluded := contextutil.ExcludedQueryWALReplica(ctx)
+	routes := qvc.candidates(ctx, channel)
+	if len(routes) == 0 && excluded != nil {
+		return nil, viewerror.NewAllCandidatesExcluded()
+	}
 	client, err := qvc.queryPlanService.GetService(ctx)
 	if err != nil {
 		return nil, err
@@ -78,8 +99,8 @@ func (qvc *queryViewClient) planOnReplica(ctx context.Context, channel string, r
 	delay.MaxElapsedTime = 0
 	delay.Reset()
 	for {
-		var overload error
-		for _, route := range qvc.candidates(ctx, channel) {
+		var lastErr error
+		for _, route := range routes {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -87,15 +108,17 @@ func (qvc *queryViewClient) planOnReplica(ctx context.Context, channel string, r
 			target.Channel = readChannel(route.Channel)
 			rpcCtx := contextutil.WithFailFastPick(contextutil.WithPickServerID(ctx, route.Node.ServerID))
 			rpcCtx = worknodehandler.EncodeQueryViewPChannelToOutgoingContext(rpcCtx, target.Channel)
+			contextutil.RecordQueryWALReplicaAttempt(ctx, &target)
 			resp, err := client.GetQueryPlan(rpcCtx, req, grpc.WaitForReady(false), grpc.MaxRetryRPCBufferSize(0))
 			if err == nil {
 				contextutil.RecordQueryWALReplica(ctx, &target)
 				return resp, nil
 			}
 			if merr.Code(err) == merr.Code(merr.ErrServiceTooManyRequests) {
-				overload = err
-				continue
+				// The shard client owns the single extra planning attempt.
+				return nil, err
 			}
+			lastErr = err
 			if isPermanentFailureUntilNewAssignment(err) {
 				if route.Channel.AccessMode == types.AccessModeRW {
 					reportCtx, cancel := context.WithTimeout(ctx, delay.InitialInterval)
@@ -109,11 +132,12 @@ func (qvc *queryViewClient) planOnReplica(ctx context.Context, channel string, r
 				return nil, err
 			}
 		}
-		if overload != nil {
-			return nil, overload
+		if excluded != nil {
+			return nil, lastErr
 		}
 		if _, err := hc.waitForNextBackoff(ctx, channel, hc.watcher.Get(ctx, channel), delay.NextBackOff()); err != nil {
 			return nil, err
 		}
+		routes = qvc.candidates(ctx, channel)
 	}
 }

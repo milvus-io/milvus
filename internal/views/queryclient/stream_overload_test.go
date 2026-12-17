@@ -27,9 +27,11 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -45,16 +47,22 @@ func TestStreamingReceiveOverloadFailover(t *testing.T) {
 			t.Run(fmt.Sprintf("query=%v/%s", query, scenario), func(t *testing.T) {
 				var selected []int64
 				var dispatched []int64
-				source := &legacyPlanClient{getQueryPlan: func(_ context.Context, vc string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+				source := &legacyPlanClient{getQueryPlan: func(ctx context.Context, vc string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 					shard := qviews.ShardID{VChannel: vc, ReplicaID: 1}
 					if len(selected) > 0 && scenario != "single" && scenario != "same_replica_new_version" {
 						shard.ReplicaID = 2
 					}
 					if len(selected) > 0 {
 						require.True(t, req.BypassHandoff)
-						if scenario == "setup_then_receive" {
+						switch {
+						case scenario == "setup_then_receive" && len(selected) == 1:
+							require.Equal(t, planTestWAL(1), contextutil.ExcludedQueryWALReplica(ctx))
 							require.Empty(t, req.GetRoutingConstraints().GetExcludedReplicaIds())
-						} else {
+						case scenario == "setup_then_receive":
+							require.Nil(t, contextutil.ExcludedQueryWALReplica(ctx))
+							require.Equal(t, []int64{2}, req.GetRoutingConstraints().GetExcludedReplicaIds())
+							shard.ReplicaID = 1
+						default:
 							require.Equal(t, []int64{1}, req.GetRoutingConstraints().GetExcludedReplicaIds())
 						}
 					}
@@ -66,6 +74,7 @@ func TestStreamingReceiveOverloadFailover(t *testing.T) {
 						return nil, viewerror.NewViewInvalidated("alternate view changed")
 					}
 					if scenario == "setup_then_receive" && len(selected) == 1 {
+						contextutil.RecordQueryWALReplicaAttempt(ctx, planTestWAL(1))
 						return nil, failure
 					}
 					plan := legacySearchPlan(shard, qviews.NewQueryNode(shard.ReplicaID))
@@ -112,6 +121,9 @@ func TestStreamingReceiveOverloadFailover(t *testing.T) {
 					},
 				}
 				client := newShardViewQueryClient(1, source, service)
+				if scenario == "setup_then_receive" {
+					client.queryPlanClient = &walPlanClient{legacyPlanClient: source, alternative: true}
+				}
 				retryRound := scenario == "view_error_phase1" || scenario == "view_error_phase2"
 				if retryRound {
 					client.maxRetries = 4
@@ -120,7 +132,7 @@ func TestStreamingReceiveOverloadFailover(t *testing.T) {
 				defer cancel()
 				var recvErr error
 				if query {
-					stream, _, err := client.QueryStream(ctx, &ShardQueryRequest{VChannel: "channel", Req: &internalpb.RetrieveRequest{Limit: 1}}, 128)
+					stream, _, err := client.QueryStream(ctx, &ShardQueryRequest{VChannel: "channel", Req: &internalpb.RetrieveRequest{Limit: 1, ConsistencyLevel: commonpb.ConsistencyLevel_Bounded}}, 128)
 					require.NoError(t, err)
 					_, recvErr = stream.Recv()
 					require.NoError(t, stream.Close())
@@ -143,6 +155,9 @@ func TestStreamingReceiveOverloadFailover(t *testing.T) {
 				case "removed", "same_replica_new_version":
 					require.Len(t, selected, 2)
 					require.Equal(t, []int64{1}, dispatched)
+				case "setup_then_receive":
+					require.Equal(t, []int64{1, 2, 1}, selected)
+					require.Equal(t, []int64{2, 1}, dispatched)
 				default:
 					require.Equal(t, []int64{1, 2}, selected)
 				}

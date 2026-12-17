@@ -200,18 +200,23 @@ func TestBatchOverloadRetryBudget(t *testing.T) {
 				}}
 				client, plans := hedgingClient(t, svc, scenario != "single")
 				if scenario == "phase1" || scenario == "phase1-twice" {
-					client.queryPlanClient = &legacyPlanClient{getQueryPlan: func(_ context.Context, vc string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+					source := &legacyPlanClient{getQueryPlan: func(ctx context.Context, vc string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 						n := plans.Add(1)
+						contextutil.RecordQueryWALReplicaAttempt(ctx, planTestWAL(n))
 						assert.Empty(t, req.GetRoutingConstraints().GetExcludedReplicaIds())
 						assert.Equal(t, n > 1, req.BypassHandoff)
+						if n > 1 {
+							assert.Equal(t, planTestWAL(1), contextutil.ExcludedQueryWALReplica(ctx))
+						}
 						if n == 1 || scenario == "phase1-twice" {
 							return nil, merr.ErrServiceTooManyRequests
 						}
 						return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: legacyQueryPlan(qviews.ShardID{VChannel: vc, ReplicaID: 2}, qviews.NewQueryNode(2))}}, nil
 					}}
+					client.queryPlanClient = &walPlanClient{legacyPlanClient: source, alternative: true}
 				}
 				started := time.Now()
-				plan, err := client.Query(t.Context(), &ShardQueryRequest{VChannel: "a", Req: &internalpb.RetrieveRequest{}, Reducer: newLegacyQueryCollector()})
+				plan, err := client.Query(t.Context(), &ShardQueryRequest{VChannel: "a", Req: &internalpb.RetrieveRequest{ConsistencyLevel: commonpb.ConsistencyLevel_Bounded}, Reducer: newLegacyQueryCollector()})
 				if scenario == "failover" || scenario == "phase1" || scenario == "in-band" {
 					require.NoError(t, err)
 					require.EqualValues(t, 2, plan.ShardID.ReplicaID)

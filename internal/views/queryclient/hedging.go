@@ -123,9 +123,19 @@ type hedgeRound struct {
 	controller *hedgeController
 	key        hedgeKey
 	delay      time.Duration
-	// Only the round coordinator spends the shard's extra attempt.
-	retry  *shardRetryState
-	replan func(context.Context) (*plannedShard, error)
+	extraUsed  *bool                                        // Only the coordinator spends this phase's extra attempt.
+	replan     func(context.Context) (*plannedShard, error) // Phase 2 only.
+}
+
+func (c *hedgeController) round(key hedgeKey, extraUsed *bool) *hedgeRound {
+	if key.op == "" || *extraUsed || c.config == nil {
+		return nil
+	}
+	cfg := c.config()
+	if !cfg.Enabled {
+		return nil
+	}
+	return &hedgeRound{controller: c, key: key, delay: c.delay(key, cfg.MinDelay), extraUsed: extraUsed}
 }
 
 type attemptResult[T any] struct {
@@ -156,14 +166,30 @@ func failurePriority(err error) int {
 	}
 }
 
-// raceAttempts joins both attempts before exposing the winning result. The
-// winning stream inherits its context until Close; batch callers cancel it
-// when executeShard returns. Only a dispatched hedge consumes the extra slot.
+// A Phase 2 hedge needs its own plan before it can dispatch workers.
 func raceAttempts[T any](ctx context.Context, primary *plannedShard, h *hedgeRound,
 	run func(context.Context, *plannedShard) attemptResult[T],
 ) attemptResult[T] {
+	return raceHedge(ctx, h, func(ctx context.Context, hedge bool) attemptResult[T] {
+		if !hedge {
+			return run(ctx, primary)
+		}
+		secondary, err := h.replan(ctx)
+		if err != nil {
+			// A speculative replan failure still belongs to the selected
+			// execution round. It cannot start a new WAL overload failover.
+			return attemptResult[T]{plan: primary.plan, err: err}
+		}
+		return run(ctx, secondary)
+	})
+}
+
+// raceHedge joins both attempts before exposing the winning result. The
+// winning stream inherits its context until Close. Only a dispatched hedge
+// consumes the extra slot for this phase.
+func raceHedge[T any](ctx context.Context, h *hedgeRound, run func(context.Context, bool) attemptResult[T]) attemptResult[T] {
 	if h == nil {
-		return run(ctx, primary)
+		return run(ctx, false)
 	}
 	started := time.Now()
 	timer := time.NewTimer(h.delay)
@@ -174,19 +200,10 @@ func raceAttempts[T any](ctx context.Context, primary *plannedShard, h *hedgeRou
 	launch := func(hedge bool) context.CancelFunc {
 		attemptCtx, cancel := context.WithCancel(ctx)
 		go func() {
-			a := primary
-			if hedge {
-				var err error
-				a, err = h.replan(attemptCtx)
-				if err != nil {
-					if viewerror.AsViewError(err).IsAllCandidatesExcluded() {
-						countHedge("skipped_no_replica")
-					}
-					results <- attemptResult[T]{err: err, hedge: true}
-					return
-				}
+			r := run(attemptCtx, hedge)
+			if hedge && r.err != nil && viewerror.AsViewError(r.err).IsAllCandidatesExcluded() {
+				countHedge("skipped_no_replica")
 			}
-			r := run(attemptCtx, a)
 			r.hedge = hedge
 			results <- r
 		}()
@@ -208,7 +225,7 @@ func raceAttempts[T any](ctx context.Context, primary *plannedShard, h *hedgeRou
 				countHedge("skipped_low_win_rate")
 				continue
 			}
-			h.retry.extraUsed = true
+			*h.extraUsed = true
 			countHedge("sent")
 			pending++
 			cancelHedge = launch(true)
