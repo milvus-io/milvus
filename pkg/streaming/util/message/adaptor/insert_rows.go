@@ -68,15 +68,16 @@ func readRowWrite(msg message.ImmutableMessage) ([]msgstream.TsMsg, error) {
 	// Nullable vectors use compact physical storage; all columns share the logical selection.
 	mappings := make([][]int64, len(rows.GetColumns()))
 	for index, column := range rows.GetColumns() {
-		if column.GetVectors() == nil || column.GetVectors().GetVectorArray() != nil || len(column.GetValidData()) == 0 {
+		validData := typeutil.GetFieldDataValidData(column)
+		if column.GetVectors() == nil || column.GetVectors().GetVectorArray() != nil || len(validData) == 0 {
 			continue
 		}
-		if len(column.GetValidData()) != count {
+		if len(validData) != count {
 			return nil, merr.WrapErrServiceInternalMsg("WAL vector validity count differs from rows")
 		}
 		mapping := make([]int64, count)
 		physical := int64(0)
-		for row, valid := range column.GetValidData() {
+		for row, valid := range validData {
 			mapping[row] = -1
 			if valid {
 				mapping[row] = physical
