@@ -270,10 +270,14 @@ PhyCompareFilterExpr::ExecCompareWithValueLookup(OpType, EvalCtx& context) {
 void
 PhyCompareFilterExpr::SetQueryTimestamp(Timestamp timestamp) {
     const auto& records = segment_->GetUpdatesRecord();
-    if (!records.Stats(left_field_).entries &&
-        !records.Stats(right_field_).entries)
+    if (!records.HasUpdates(left_field_) && !records.HasUpdates(right_field_))
         return;
-    auto bind = [&](FieldId field, DataType type) {
+    if (left_column_expr_) {
+        left_column_expr_->SetQueryTimestamp(timestamp);
+        right_column_expr_->SetQueryTimestamp(timestamp);
+        return;
+    }
+    auto bind = [&](FieldId field, DataType type, ValueLookupSource& lookup) {
         auto logical =
             std::make_shared<expr::ColumnExpr>(expr::ColumnInfo(field, type));
         auto column = std::make_unique<PhyColumnExpr>(
@@ -283,13 +287,16 @@ PhyCompareFilterExpr::SetQueryTimestamp(Timestamp timestamp) {
             op_ctx_,
             segment_,
             active_count_,
-            batch_size_);
+            batch_size_,
+            std::move(lookup));
         column->SetSnapshot(snapshot_);
         column->SetQueryTimestamp(timestamp);
         return column;
     };
-    left_column_expr_ = bind(left_field_, expr_->left_data_type_);
-    right_column_expr_ = bind(right_field_, expr_->right_data_type_);
+    left_column_expr_ =
+        bind(left_field_, expr_->left_data_type_, left_value_lookup_);
+    right_column_expr_ =
+        bind(right_field_, expr_->right_data_type_, right_value_lookup_);
 }
 
 void

@@ -172,13 +172,8 @@ SegmentInternalInterface::ApplyUpdatesWithSchema(
         mask_with_delete(view, count, timestamp);
         std::erase_if(rows, [&](int64_t row) { return deleted[row]; });
     }
-    updates_record_->Apply(fields,
-                           count,
-                           rows,
-                           timestamp,
-                           assignments,
-                           check_cancel,
-                           type() == SegmentType::Sealed);
+    updates_record_->Apply(
+        fields, count, rows, timestamp, assignments, check_cancel);
 }
 
 std::shared_ptr<milvus::exec::SimpleGeometryCache>

@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <optional>
 #include <type_traits>
 #include <unordered_set>
 #include <utility>
@@ -52,7 +53,8 @@ namespace exec {
 template <typename T>
 class ContainsAllMatcher {
  public:
-    explicit ContainsAllMatcher(const std::set<T>& targets) {
+    template <typename Set>
+    explicit ContainsAllMatcher(const Set& targets) {
         target_count_ = targets.size();
         use_small_ = (target_count_ <= 64);
         uint32_t idx = 0;
@@ -2512,18 +2514,22 @@ PhyJsonContainsFilterExpr::ExecArrayContainsForIndexSegmentImpl() {
     auto struct_element_offsets =
         GetStructElementOffsets(expr_->column_.field_id_);
 
-    // ProcessIndexChunksImpl invokes this only on an index-result cache miss,
-    // so the term list is converted here rather than on every batch: with
-    // hundreds of terms the per-batch rebuild dominated the query cost. An
-    // ExprResCache hit skips the conversion entirely.
+    // Share converted terms between index evaluation and updated rows. Keep
+    // conversion lazy so cached results still skip it.
+    std::optional<std::unordered_set<GetType>> terms;
+    auto get_terms = [&]() -> const std::unordered_set<GetType>& {
+        if (!terms) {
+            terms.emplace();
+            for (const auto& element : expr_->vals_)
+                terms->insert(GetValueWithCastNumber<GetType>(element));
+        }
+        return *terms;
+    };
     auto execute_sub_batch =
-        [this, &struct_element_offsets](
+        [this, &struct_element_offsets, &get_terms](
             const index::IScalarPredicateReader<GetType>* index_ptr)
         -> TargetBitmap {
-        std::unordered_set<GetType> elements;
-        for (const auto& element : expr_->vals_) {
-            elements.insert(GetValueWithCastNumber<GetType>(element));
-        }
+        const auto& elements = get_terms();
         boost::container::vector<GetType> vals(elements.begin(),
                                                elements.end());
         // Query helper: for nested index, convert element-level to row-level
@@ -2569,21 +2575,40 @@ PhyJsonContainsFilterExpr::ExecArrayContainsForIndexSegmentImpl() {
         }
     };
 
-    // Use WithRowLevel version since func handles element-to-row conversion for nested index
+    std::optional<ContainsAllMatcher<GetType>> matcher;
+    std::vector<uint64_t> found_large;
     auto matches = [&](const Array& row) {
-        auto contains = [&](const auto& literal) {
-            const auto wanted = GetValueWithCastNumber<GetType>(literal);
+        const auto& elements = get_terms();
+        if (expr_->op_ != proto::plan::JSONContainsExpr_JSONOp_ContainsAll) {
             for (int i = 0; i < row.length(); ++i) {
                 if (row.is_element_valid(i) &&
-                    row.template get_data_unchecked<GetType>(i) == wanted)
+                    elements.contains(
+                        row.template get_data_unchecked<GetType>(i)))
                     return true;
             }
             return false;
-        };
-        if (expr_->op_ == proto::plan::JSONContainsExpr_JSONOp_ContainsAll)
-            return std::all_of(
-                expr_->vals_.begin(), expr_->vals_.end(), contains);
-        return std::any_of(expr_->vals_.begin(), expr_->vals_.end(), contains);
+        }
+        if (!matcher) {
+            matcher.emplace(elements);
+            found_large.resize(matcher->num_words());
+        }
+        size_t remaining = matcher->target_count();
+        if (remaining == 0)
+            return true;
+        if (static_cast<size_t>(row.length()) < remaining)
+            return false;
+        uint64_t found = 0;
+        std::fill(found_large.begin(), found_large.end(), 0);
+        for (int i = 0; i < row.length(); ++i) {
+            if (!row.is_element_valid(i))
+                continue;
+            const auto value = row.template get_data_unchecked<GetType>(i);
+            if (matcher->use_small()
+                    ? matcher->set_if_found(value, found)
+                    : matcher->set_if_found(value, found_large, remaining))
+                return true;
+        }
+        return false;
     };
     auto res =
         ProcessIndexChunksWithRowLevel<GetType>(execute_sub_batch, matches);

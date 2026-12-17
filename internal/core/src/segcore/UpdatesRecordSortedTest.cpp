@@ -20,6 +20,7 @@
 #include <array>
 #include <chrono>
 #include <future>
+#include <limits>
 #include <numeric>
 #include <thread>
 #include "segcore/UpdatesRecordSorted.h"
@@ -42,6 +43,7 @@
 #include "index/contracts/query/IScalarPredicateReader.h"
 #include "index/contracts/query/INullReader.h"
 #include "exec/expression/ExprCache.h"
+#include "exec/expression/UpdatedFieldBatch.h"
 #include "query/ExecPlanNodeVisitor.h"
 #include <folly/ScopeGuard.h>
 
@@ -78,6 +80,41 @@ class UpdatesRecordSortedTest : public ::testing::Test {
         return result;
     }
 };
+TEST_F(UpdatesRecordSortedTest, SetNullClearsArithmeticOperand) {
+    Put({0}, 100, std::nullopt);
+    const int64_t offsets[]{0, 1};
+    const int64_t base[]{std::numeric_limits<int64_t>::min(), 42};
+    const auto patches = record.Gather(age, 100, offsets, 2);
+    exec::UpdatedFieldBatch<int64_t> batch(base, {}, 2, patches, schema[age]);
+    EXPECT_FALSE(batch.Validity()[0]);
+    EXPECT_EQ(batch.Data()[0], 0);
+    EXPECT_TRUE(batch.Validity()[1]);
+    EXPECT_EQ(batch.Data()[1], 42);
+}
+
+TEST_F(UpdatesRecordSortedTest, RejectMalformedArrayBeforePublishing) {
+    auto field =
+        schema.AddDebugArrayField("list", DataType::INT64, false, true);
+    auto plain = schema.AddDebugArrayField("plain", DataType::INT64, false);
+    UpdateAssignment scalar{age, {}};
+    scalar.literal.mutable_scalar_value()->set_long_data(18);
+    UpdateAssignment array{field, {}};
+    auto* row = array.literal.mutable_array_value();
+    row->mutable_long_data()->add_data(7);
+    row->mutable_long_data()->add_data(0);
+    row->add_valid_data(true);
+    EXPECT_ANY_THROW(record.Apply(schema, 8, {0}, 100, {scalar, array}));
+    EXPECT_FALSE(record.HasUpdates(age));
+    EXPECT_FALSE(record.HasUpdates(field));
+    row->add_valid_data(false);
+    record.Apply(schema, 8, {0}, 100, {scalar, array});
+    EXPECT_TRUE(record.HasUpdates(age));
+    EXPECT_TRUE(record.HasUpdates(field));
+    EXPECT_ANY_THROW(
+        record.Apply(schema, 8, {0}, 101, {{plain, array.literal}}));
+    EXPECT_FALSE(record.HasUpdates(plain));
+}
+
 TEST_F(UpdatesRecordSortedTest, CanonicalVersionsReplayAndGC) {
     Put({0, 1}, 100, 5);
     Put({0}, 200, 20);
@@ -1070,7 +1107,7 @@ TEST(UpdatesRecordPackedTest, NullableTimestampTagPreservesHistoryAndGC) {
             assignment.literal.mutable_scalar_value()->set_long_data(*value);
         else
             assignment.literal.set_set_null(true);
-        record.Apply(schema, 2, {0}, ts, {assignment}, {}, true);
+        record.Apply(schema, 2, {0}, ts, {assignment});
     };
     put(high - 2, std::nullopt);
     put(high, 42);
@@ -1108,18 +1145,18 @@ TEST(UpdatesRecordPackedTest, NonNullableKeepsFullTimestampAndAtomicRejection) {
     a.literal.mutable_scalar_value()->set_long_data(10);
     b.literal.mutable_scalar_value()->set_long_data(20);
     const Timestamp high = Timestamp{1} << 63;
-    record.Apply(schema, 4, {0}, high - 1, {a, b}, {}, true);
+    record.Apply(schema, 4, {0}, high - 1, {a, b});
     a.literal.mutable_scalar_value()->set_long_data(30);
-    EXPECT_ANY_THROW(record.Apply(schema, 4, {0, 1}, high, {a, b}, {}, true));
+    EXPECT_ANY_THROW(record.Apply(schema, 4, {0, 1}, high, {a, b}));
     EXPECT_EQ(std::get<int64_t>(*record.Lookup(plain, 0, MAX_TIMESTAMP)), 10);
     EXPECT_FALSE(record.Lookup(plain, 1, MAX_TIMESTAMP));
-    record.Apply(schema, 4, {0}, high, {a}, {}, true);
+    record.Apply(schema, 4, {0}, high, {a});
     a.literal.mutable_scalar_value()->set_long_data(40);
-    record.Apply(schema, 4, {0}, MAX_TIMESTAMP, {a}, {}, true);
+    record.Apply(schema, 4, {0}, MAX_TIMESTAMP, {a});
     EXPECT_EQ(std::get<int64_t>(*record.Lookup(plain, 0, high)), 30);
     EXPECT_EQ(std::get<int64_t>(*record.Lookup(plain, 0, MAX_TIMESTAMP)), 40);
     a.literal.set_set_null(true);
-    EXPECT_ANY_THROW(record.Apply(schema, 4, {1}, high, {a}, {}, true));
+    EXPECT_ANY_THROW(record.Apply(schema, 4, {1}, high, {a}));
     record.GC(high);
     EXPECT_EQ(std::get<int64_t>(*record.Lookup(plain, 0, high)), 30);
     EXPECT_EQ(std::get<int64_t>(*record.Lookup(plain, 0, MAX_TIMESTAMP)), 40);
@@ -1137,9 +1174,9 @@ TEST(UpdatesRecordPackedTest, TailCapacityIsIndependentOfSegmentSize) {
     std::iota(first.begin(), first.end(), 0);
     std::iota(rest.begin(), rest.end(), 1000);
     for (auto* record : {&sealed, &growing}) {
-        const bool bounded = record == &sealed;
-        record->Apply(schema, 1500, first, 100, {assignment}, {}, bounded);
-        record->Apply(schema, 1500, rest, 100, {assignment}, {}, bounded);
+        const size_t row_count = record == &sealed ? 10000000 : 1500;
+        record->Apply(schema, row_count, first, 100, {assignment});
+        record->Apply(schema, row_count, rest, 100, {assignment});
         EXPECT_EQ(record->Stats(field).entries, 1500);
         EXPECT_EQ(std::get<int64_t>(*record->Lookup(field, 1499, 100)), 10);
     }
@@ -1174,8 +1211,7 @@ TEST(UpdatesRecordPackedPrefixTest, BlockBoundariesWidthsAndCanonicalValues) {
                     value.literal.set_set_null(true);
                 else
                     value.literal.mutable_scalar_value()->set_long_data(i % 97);
-                record.Apply(
-                    schema, 5000, {i}, i % 2 ? high : 0, {value}, {}, true);
+                record.Apply(schema, 5000, {i}, i % 2 ? high : 0, {value});
             }
             executor.drain();
             record.SortedStatistics();

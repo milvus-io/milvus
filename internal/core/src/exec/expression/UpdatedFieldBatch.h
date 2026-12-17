@@ -63,8 +63,12 @@ class UpdatedFieldBatch {
         }
         for (const auto& [i, value] : patches) {
             valid_[i] = !std::holds_alternative<std::monostate>(value);
-            if (!valid_[i])
+            if (!valid_[i]) {
+                // Arithmetic kernels may read the operand before masking NULLs.
+                if constexpr (std::is_arithmetic_v<T>)
+                    values_[i] = T{};
                 continue;
+            }
             if constexpr (std::is_same_v<T, ArrayView>) {
                 auto& a =
                     arrays_.emplace_back(*std::get<segcore::UpdateArray>(value),

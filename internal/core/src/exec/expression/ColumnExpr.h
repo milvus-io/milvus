@@ -51,17 +51,19 @@ class PhyColumnExpr : public Expr {
                   milvus::OpContext* op_ctx,
                   const segcore::SegmentInternalInterface* segment,
                   int64_t active_count,
-                  int64_t batch_size)
+                  int64_t batch_size,
+                  std::optional<ValueLookupSource> lookup = std::nullopt)
         : Expr(expr->type(), std::move(input), name, op_ctx),
           segment_(segment),
           active_count_(active_count),
           batch_size_(batch_size),
           expr_(expr),
-          value_lookup_(segment,
-                        op_ctx,
-                        expr->GetColumn().field_id_,
-                        expr->GetColumn().data_type_,
-                        active_count) {
+          value_lookup_(lookup ? std::move(*lookup)
+                               : ValueLookupSource(segment,
+                                                   op_ctx,
+                                                   expr->GetColumn().field_id_,
+                                                   expr->GetColumn().data_type_,
+                                                   active_count)) {
         AssertInfo(
             batch_size_ > 0,
             fmt::format("expr batch size should greater than zero, but now: {}",
@@ -75,7 +77,7 @@ class PhyColumnExpr : public Expr {
     SetQueryTimestamp(Timestamp timestamp) override {
         const auto field = expr_->GetColumn().field_id_;
         const auto& records = segment_->GetUpdatesRecord();
-        if (records.Stats(field).entries)
+        if (records.HasUpdates(field))
             updates_.emplace(segcore::UpdateReadBinding{
                 records,
                 field,

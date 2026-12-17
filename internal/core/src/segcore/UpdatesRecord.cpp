@@ -11,6 +11,7 @@
 
 #include "segcore/UpdatesRecord.h"
 #include "segcore/UpdatesRecordSorted.h"
+#include "common/ColumnarArrayChunkBuilder.h"
 #include "storage/ThreadPools.h"
 #include <folly/futures/Future.h>
 #include <deque>
@@ -518,6 +519,15 @@ Decode(const FieldMeta& meta, const proto::schema::UpdateLiteral& literal) {
             RequireUpdate(null || (literal.has_array_value() &&
                                    ValidArray(element, literal.array_value())),
                           "expected scalar ARRAY");
+            if (!null) {
+                const auto& row = literal.array_value();
+                const auto expected = meta.is_element_nullable()
+                                          ? GetLeafElementCount(row, element)
+                                          : 0;
+                RequireUpdate(
+                    static_cast<size_t>(row.valid_data_size()) == expected,
+                    "invalid ARRAY element validity length");
+            }
             return null ? UpdateArray{}
                         : std::make_shared<const proto::schema::ScalarField>(
                               literal.array_value());
@@ -614,8 +624,7 @@ UpdatesRecord::Apply(const Schema& schema,
                      const std::vector<int64_t>& offsets,
                      Timestamp timestamp,
                      const std::vector<UpdateAssignment>& assignments,
-                     const std::function<void()>& before_publish,
-                     bool /*bounded_rows*/) {
+                     const std::function<void()>& before_publish) {
     RequireUpdate(!assignments.empty(), "empty assignment list");
     std::vector<int64_t> rows(offsets);
     std::sort(rows.begin(), rows.end());
@@ -954,6 +963,15 @@ UpdatesRecord::StoreStatistics() const {
             field);
     }
     return stats;
+}
+
+bool
+UpdatesRecord::HasUpdates(FieldId field) const {
+    auto lock = impl_->LockForRead(field);
+    auto it = impl_->fields.find(field.get());
+    return it != impl_->fields.end() &&
+           std::visit([](const auto& log) { return log.version_count != 0; },
+                      it->second);
 }
 
 UpdatesRecord::FieldStats

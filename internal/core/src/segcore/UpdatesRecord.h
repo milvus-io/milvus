@@ -71,8 +71,7 @@ class UpdatesRecord {
           const std::vector<int64_t>& offsets,
           Timestamp timestamp,
           const std::vector<UpdateAssignment>& assignments,
-          const std::function<void()>& before_publish = {},
-          bool bounded_rows = false);
+          const std::function<void()>& before_publish = {});
     std::optional<UpdateValue>
     Lookup(FieldId field, int64_t offset, Timestamp timestamp) const;
 
@@ -152,6 +151,9 @@ class UpdatesRecord {
     };
     StoreStats
     StoreStatistics() const;
+
+    bool
+    HasUpdates(FieldId field) const;
 
     struct FieldStats {
         size_t entries = 0;

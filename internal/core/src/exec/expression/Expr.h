@@ -666,7 +666,7 @@ class SegmentExpr : public Expr {
     void
     SetQueryTimestamp(Timestamp timestamp) override {
         const auto& records = segment_->GetUpdatesRecord();
-        if (records.Stats(field_id_).entries) {
+        if (records.HasUpdates(field_id_)) {
             skip_view_ = {};
             update_reader_.emplace(segcore::UpdateReadBinding{
                 records, field_id_, timestamp, field_type_, is_nullable_});
@@ -750,8 +750,7 @@ class SegmentExpr : public Expr {
                 for (const auto& [i, value] : patches) {
                     validity[i] =
                         !std::holds_alternative<std::monostate>(value);
-                    if (validity[i])
-                        data[i] = UpdateScalar<T>(value);
+                    data[i] = validity[i] ? UpdateScalar<T>(value) : T{};
                 }
                 eval.template operator()<FilterType::random>(
                     data.data(),
