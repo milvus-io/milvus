@@ -286,6 +286,9 @@ func (b *broadcastTask) pendingBroadcastMessages() []message.MutableMessage {
 	// Observed copies are awaiting consumption in their original WAL.
 	pendingMessages := make([]message.MutableMessage, 0, len(msgs))
 	for i, msg := range msgs {
+		// proto.Clone in copyAndSetAckedCheckpoints materializes nil elements
+		// in AckedCheckpoints as zero-valued structs, so TimeTick != 0 is the
+		// authoritative ack check (required for force-promote recovery).
 		if b.task.AckedVchannelBitmap[i] != 0 || (i < len(b.task.AckedCheckpoints) && b.task.AckedCheckpoints[i].GetTimeTick() != 0) ||
 			(i < len(b.task.ObservedCheckpoints) && b.task.ObservedCheckpoints[i].GetTimeTick() != 0) {
 			continue
@@ -602,6 +605,11 @@ func (b *broadcastTask) isControlChannelAcked() bool {
 
 func (b *broadcastTask) controlChannelAckedLocked() bool {
 	for idx, vc := range b.header().VChannels {
+<<<<<<< HEAD
+=======
+		// Check TimeTick != 0 rather than != nil because proto.Clone replaces
+		// nil repeated-message entries with zero-valued AckedCheckpoint structs.
+>>>>>>> 3b34d38fae (feat(replication): forward-only shard split peer readiness, CDC remapping, and live tests)
 		if funcutil.IsControlChannel(vc) && b.task.AckedCheckpoints[idx].GetTimeTick() != 0 {
 			return true
 		}

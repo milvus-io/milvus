@@ -20,6 +20,7 @@ import (
 	"context"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -35,10 +36,12 @@ import (
 	dckv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -51,7 +54,48 @@ type SplitQueryViews interface {
 
 type SplitSecondaries interface {
 	ShardSplitTopology(context.Context) (uint64, error)
+	CheckShardSplitPeersReachable(context.Context, uint64) error
 	CheckShardSplitSecondaries(context.Context, *datapb.ShardSplitTaskInfo) (bool, error)
+}
+
+var splitDeferredLogInterval = 5 * time.Minute
+
+type splitDeferredLogKey struct {
+	collectionID int64
+	source       string
+	reason       string
+}
+
+func classifySplitDeferredReason(err error) string {
+	if err == nil {
+		return "none"
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "pchannel") || strings.Contains(msg, "channel") && (strings.Contains(msg, "not enough") || strings.Contains(msg, "no available") || strings.Contains(msg, "insufficient")):
+		return "pchannel_exhausted"
+	case strings.Contains(msg, "standby") || strings.Contains(msg, "peer"):
+		return "peer_unreachable"
+	case strings.Contains(msg, "ineligible"):
+		return "ineligible"
+	default:
+		return "other"
+	}
+}
+
+func (s *Server) recordSplitAdmissionDeferred(ctx context.Context, collectionID int64, source, reason string, err error) {
+	metrics.DataCoordShardSplitAdmissionDeferredTotal.WithLabelValues(paramtable.GetStringNodeID(), reason).Inc()
+	key := splitDeferredLogKey{collectionID: collectionID, source: source, reason: reason}
+	now := time.Now()
+	if prev, ok := s.splitDeferredLog.Load(key); ok && now.Sub(prev.(time.Time)) < splitDeferredLogInterval {
+		return
+	}
+	s.splitDeferredLog.Store(key, now)
+	mlog.Warn(ctx, "shard split admission deferred",
+		mlog.FieldCollectionID(collectionID),
+		mlog.String("source", source),
+		mlog.String("reason", reason),
+		mlog.Err(err))
 }
 
 func (s *Server) SetSplitQueryViews(views SplitQueryViews) { s.splitQueryViews = views }
@@ -137,7 +181,7 @@ func (s *Server) startShardSplitLoop(ctx context.Context) {
 				}
 				if source := s.hotShard(ctx, c); source != "" {
 					if _, err := s.SplitShard(ctx, c.ID, source); err != nil {
-						mlog.Warn(ctx, "shard split admission deferred", mlog.FieldCollectionID(c.ID), mlog.String("source", source), mlog.Err(err))
+						s.recordSplitAdmissionDeferred(ctx, c.ID, source, classifySplitDeferredReason(err), err)
 					}
 				}
 			}
@@ -276,8 +320,14 @@ func (s *Server) SplitShard(ctx context.Context, collection int64, source string
 	if current != nil {
 		return nil, merr.WrapErrServiceNotReadyMsg("collection %d is already splitting", collection)
 	}
-	if _, err = s.splitTopology(ctx, repl); err != nil {
+	version, err := s.splitTopology(ctx, repl)
+	if err != nil {
 		return nil, err
+	}
+	if repl {
+		if err := s.splitSecondaries.CheckShardSplitPeersReachable(ctx, version); err != nil {
+			return nil, err
+		}
 	}
 	base := splitBaseImage(c)
 	first, err := nextSplitChannelIndex(base)
