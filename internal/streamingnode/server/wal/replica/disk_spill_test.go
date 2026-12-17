@@ -400,6 +400,97 @@ func TestDiskBudgetHoldsUsedUntilReaderReleases(t *testing.T) {
 	require.ErrorIs(t, <-done, io.ErrUnexpectedEOF)
 	budget.mu.Lock()
 	usedAfterRelease := budget.used
+	pendingAfterRelease := budget.pendingRelease
 	budget.mu.Unlock()
 	require.Zero(t, usedAfterRelease)
+	require.Zero(t, pendingAfterRelease)
+}
+
+func TestDiskBudgetEvictPreservesHealthySegmentsWhenOldestInUse(t *testing.T) {
+	frame, err := appendFrame(nil, spillMessage(11))
+	require.NoError(t, err)
+	unit := int64(len(frame) + prefixSize)
+	budget := NewDiskBudget(2 * unit)
+	b := NewBuffer(10, WithL1MaxBytes(0), WithDiskBudget(t.TempDir(), 1, budget))
+	defer b.Close()
+
+	// Write S1 (11) and S2 (12): total 2*unit == capacity.
+	flushBatch(b, spillMessage(11))
+	flushBatch(b, spillMessage(12))
+	require.Len(t, b.disk.segments, 2)
+	s1, s2 := b.disk.segments[0], b.disk.segments[1]
+
+	// Hold an active cold reader ref on S1 (oldest in FIFO).
+	s1.refs.Add(1)
+	defer s1.release()
+
+	// Writing S3 (13) exceeds capacity by 1*unit: evict() must detach ONLY S1
+	// (recording pendingRelease) and preserve healthy S2 and S3 intact.
+	flushBatch(b, spillMessage(13))
+	require.Len(t, b.disk.segments, 2)
+	require.Same(t, s2, b.disk.segments[0])
+	require.FileExists(t, s2.file.Name())
+	require.FileExists(t, b.disk.segments[1].file.Name())
+	budget.mu.Lock()
+	require.Equal(t, 3*unit, budget.used)
+	require.Equal(t, unit, budget.pendingRelease)
+	budget.mu.Unlock()
+
+	// Releasing S1's reader ref clears pendingRelease and drops used to 2*unit.
+	s1.release()
+	// Avoid double release in defer.
+	s1.refs.Add(1)
+	budget.mu.Lock()
+	require.Equal(t, 2*unit, budget.used)
+	require.Zero(t, budget.pendingRelease)
+	budget.mu.Unlock()
+}
+
+func TestStopSpillConcurrentTruncateNoPanic(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	var write func(*diskSpillStore, *diskSegment, spillBatch, []byte) (*diskSegment, blockIndex, []byte, error)
+	defer mockey.Mock((*diskSpillStore).writeBlock).Origin(&write).To(func(d *diskSpillStore, s *diskSegment, batch spillBatch, data []byte) (*diskSegment, blockIndex, []byte, error) {
+		once.Do(func() {
+			close(started)
+			<-release
+		})
+		return write(d, s, batch, data)
+	}).Build().UnPatch()
+
+	b := NewBuffer(10, WithL1MaxBytes(0), WithL2Config(t.TempDir(), 1<<20, 4<<20))
+	defer b.Close()
+	c, _, err := b.Pin(false)
+	require.NoError(t, err)
+	defer c.Close()
+
+	// Kick off an async spill that blocks inside writeBlock.
+	b.Observe([]message.ImmutableMessage{spillMessage(11)}, 11)
+	<-started
+
+	// Start SetCacheEnabled(false) which closes d.queue and waits on d.pending.Wait().
+	stopDone := make(chan struct{})
+	go func() {
+		b.SetCacheEnabled(false)
+		close(stopDone)
+	}()
+	// Wait until stopSpillLocked has cleared d.queue under b.mu.
+	require.Eventually(t, func() bool {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return b.disk.queue == nil
+	}, time.Second, time.Millisecond)
+
+	// Inject a tail message > maxBytes and trigger truncateLocked via TruncateWithID
+	// while stopSpillLocked is blocked on d.pending.Wait(). Must not panic on closed channel.
+	b.mu.Lock()
+	m12 := spillMessage(12)
+	b.tail = append(b.tail, m12)
+	b.memoryBytes += messageBytes(m12)
+	b.through = 12
+	b.mu.Unlock()
+	b.TruncateWithID(12, m12.MessageID())
+
+	close(release)
+	<-stopDone
 }

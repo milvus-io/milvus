@@ -167,8 +167,10 @@ func (s *catchupScanner) consumeWithScanner(ctx context.Context, scanner walimpl
 				return nil, scanner.Error()
 			}
 			if expectedStartID != nil {
-				if !msg.MessageID().EQ(expectedStartID) {
-					return nil, errReplayStartTruncated
+				if msg.MessageID().WALName() != expectedStartID.WALName() || !msg.MessageID().EQ(expectedStartID) {
+					if err := s.verifyInclusiveTruncation(ctx, expectedStartID, msg.MessageID()); err != nil {
+						return nil, err
+					}
 				}
 				expectedStartID = nil
 			}
@@ -283,6 +285,27 @@ func (s *catchupScanner) consumeWithScanner(ctx context.Context, scanner walimpl
 			}
 		}
 	}
+}
+
+func (s *catchupScanner) verifyInclusiveTruncation(ctx context.Context, expected, actual message.MessageID) error {
+	inspector, ok := s.innerWAL.(walimpls.TruncationInspector)
+	if !ok {
+		return errReplayStartTruncated
+	}
+	truncated, err := inspector.TruncatedMessageID(ctx, expected.WALName())
+	if err != nil || truncated == nil {
+		return errReplayStartTruncated
+	}
+	// Backends such as Woodpecker truncate inclusively through checkpoint.MessageID
+	// and start the reader at checkpoint.MessageID+1. Accept only when the reported
+	// truncation point equals expected (never when truncated past expected or before it).
+	if truncated.WALName() != expected.WALName() || !truncated.EQ(expected) {
+		return errReplayStartTruncated
+	}
+	if actual.WALName() == expected.WALName() && actual.LT(expected) {
+		return errReplayStartTruncated
+	}
+	return nil
 }
 
 func (s *catchupScanner) advanceReconnectPosition(barrier message.ImmutableMessage) {

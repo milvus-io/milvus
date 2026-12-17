@@ -376,3 +376,73 @@ func TestReplicaPromoteRecoversAfterStaleCheckpointWALTruncation(t *testing.T) {
 	require.Len(t, got, 1)
 	require.EqualValues(t, 30, got[0].TimeTick())
 }
+
+type inclusiveTruncatedWAL struct {
+	truncatedStartWAL
+	truncatedID message.MessageID
+}
+
+func (w *inclusiveTruncatedWAL) TruncatedMessageID(_ context.Context, _ message.WALName) (message.MessageID, error) {
+	return w.truncatedID, nil
+}
+
+func TestReplicaReadRangeAllowsExactInclusiveTruncation(t *testing.T) {
+	resource.InitForTest(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	raw := newRecoveryTestWAL(t)
+	m5 := appendRecoveryTestMessage(t, raw, message.MessageTypeTimeTick, 5)
+	cp1 := appendRecoveryTestMessage(t, raw, message.MessageTypeTimeTick, 10)
+	m15 := appendRecoveryTestMessage(t, raw, message.MessageTypeTimeTick, 15)
+	m20 := appendRecoveryTestMessage(t, raw, message.MessageTypeTimeTick, 20)
+
+	backend, err := registry.MustGetBuilder(message.WALNameTest).Build()
+	require.NoError(t, err)
+	defer backend.Close()
+	channel := raw.Channel()
+	channel.AccessMode, channel.Term = types.AccessModeRO, 0
+
+	openInclusive := func(firstAvailable, truncatedID message.MessageID) *roWALAdaptorImpl {
+		read, err := backend.Open(ctx, &walimpls.OpenOption{Channel: channel})
+		require.NoError(t, err)
+		return adaptImplsToROWAL(&inclusiveTruncatedWAL{
+			truncatedStartWAL: truncatedStartWAL{WALImpls: read, firstAvailable: firstAvailable},
+			truncatedID:       truncatedID,
+		}, func() {})
+	}
+
+	// Exact inclusive truncation at cp1 (Woodpecker normal state): reader starts at m15 = cp1+1.
+	exact := openInclusive(m15.MessageID(), cp1.MessageID())
+	defer exact.Close()
+	defer exact.availableCancel()
+	got, err := exact.ReadRange(ctx, cp1.MessageID(), 10, 20, "")
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+	require.EqualValues(t, 15, got[0].TimeTick())
+	require.EqualValues(t, 20, got[1].TimeTick())
+
+	// Truncation past cp1 (truncatedID = m15 > cp1): must fail with ServiceUnavailable.
+	past := openInclusive(m20.MessageID(), m15.MessageID())
+	defer past.Close()
+	defer past.availableCancel()
+	got, err = past.ReadRange(ctx, cp1.MessageID(), 10, 20, "")
+	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	require.Nil(t, got)
+
+	// Truncation strictly before cp1 (truncatedID = m5 < cp1) cannot explain skipping cp1: must fail.
+	before := openInclusive(m15.MessageID(), m5.MessageID())
+	defer before.Close()
+	defer before.availableCancel()
+	got, err = before.ReadRange(ctx, cp1.MessageID(), 10, 20, "")
+	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	require.Nil(t, got)
+
+	// Unreported truncation (truncatedID == nil): must fail.
+	none := openInclusive(m15.MessageID(), nil)
+	defer none.Close()
+	defer none.availableCancel()
+	got, err = none.ReadRange(ctx, cp1.MessageID(), 10, 20, "")
+	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	require.Nil(t, got)
+}

@@ -184,7 +184,7 @@ func (b *Buffer) SetCacheEnabled(enabled bool) {
 		// the cache. No new RW reader can acquire these retired segments.
 		for c := range b.cursors {
 			for _, seg := range b.disk.segments {
-				if c.through < seg.through && seg.after() < b.checkpoint {
+				if seg.file != nil && c.through < seg.through && seg.after() < b.checkpoint {
 					seg.refs.Add(1)
 					c.pinned = append(c.pinned, seg)
 				}
@@ -253,6 +253,9 @@ func (b *Buffer) truncateLocked() {
 		b.releaseLocked(floor)
 	} else {
 		b.releaseLocked(consumed)
+	}
+	if b.closed {
+		return
 	}
 	// Enforce the L1 memory bound both in RO cache mode and in RW mode when a
 	// lagging query cursor pins b.tail past records already drained by writers.

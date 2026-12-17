@@ -8,18 +8,19 @@ import (
 // DiskBudget accounts for all live segment files on one node. Publication
 // order, unlike TimeTicks, is comparable across independent physical WALs.
 type DiskBudget struct {
-	capacity int64
-	mu       sync.Mutex
-	used     int64
-	fifo     list.List
-	eviction sync.Mutex
+	capacity       int64
+	mu             sync.Mutex
+	used           int64
+	pendingRelease int64
+	fifo           list.List
+	eviction       sync.Mutex
 }
 
 func NewDiskBudget(capacity int64) *DiskBudget {
 	return &DiskBudget{capacity: capacity}
 }
 
-// add and remove run under the owning buffer's lock. Never take a buffer
+// add and detach run under the owning buffer's lock. Never take a buffer
 // lock while holding mu: a checkpoint may retire a file at any time.
 func (d *DiskBudget) add(s *diskSegment, n int64) {
 	d.mu.Lock()
@@ -38,6 +39,7 @@ func (d *DiskBudget) detach(s *diskSegment) {
 	if s.entry != nil {
 		d.fifo.Remove(s.entry)
 		s.entry = nil
+		d.pendingRelease += s.charged
 	}
 }
 
@@ -45,13 +47,14 @@ func (d *DiskBudget) release(n int64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.used -= n
+	d.pendingRelease -= n
 }
 
 func (d *DiskBudget) evict() {
 	d.eviction.Lock()
 	defer d.eviction.Unlock()
 	d.mu.Lock()
-	if d.used <= d.capacity {
+	if d.used-d.pendingRelease <= d.capacity {
 		d.mu.Unlock()
 		return
 	}
@@ -64,7 +67,7 @@ func (d *DiskBudget) evict() {
 		b := s.owner
 		b.mu.Lock()
 		d.mu.Lock()
-		over := d.used > d.capacity
+		over := d.used-d.pendingRelease > d.capacity
 		d.mu.Unlock()
 		if !over {
 			b.mu.Unlock()

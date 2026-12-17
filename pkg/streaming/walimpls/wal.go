@@ -45,3 +45,11 @@ type WALImpls interface {
 	// Truncate truncates the wal to the given id (inclusive).
 	Truncate(ctx context.Context, id message.MessageID) error
 }
+
+// TruncationInspector is optionally implemented by WAL backends whose
+// Truncate(id) inclusively removes id itself (such as Woodpecker).
+// TruncatedMessageID returns the latest inclusively truncated MessageID for
+// walName, or nil if the log has not been truncated.
+type TruncationInspector interface {
+	TruncatedMessageID(ctx context.Context, walName message.WALName) (message.MessageID, error)
+}

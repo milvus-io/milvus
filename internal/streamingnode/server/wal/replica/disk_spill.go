@@ -119,11 +119,12 @@ func (b *Buffer) startSpill() {
 func (b *Buffer) stopSpillLocked() {
 	d := &b.disk
 	if d.queue != nil {
-		close(d.queue)
+		queue := d.queue
+		d.queue = nil
+		close(queue)
 		b.mu.Unlock()
 		d.pending.Wait()
 		b.mu.Lock()
-		d.queue = nil
 	}
 }
 
