@@ -207,14 +207,14 @@ func (c *ChannelChecker) checkReplica(ctx context.Context, replica *meta.Replica
 	task.SetReason("collection released", tasks...)
 	ret = append(ret, tasks...)
 
-	repeated := c.findRepeatedChannels(ctx, replica.GetID())
+	repeated, pendingRedundant := c.findRepeatedChannels(ctx, replica.GetID())
 	tasks = c.createChannelReduceTasks(c.getTraceCtx(ctx, replica.GetCollectionID()), repeated, replica)
 	task.SetReason("redundancies of channel", tasks...)
 	ret = append(ret, tasks...)
 
 	// All channel related tasks should be with high priority
 	task.SetPriority(task.TaskPriorityHigh, tasks...)
-	return ret, unplaced
+	return ret, unplaced || pendingRedundant
 }
 
 // GetDmChannelDiff get channel diff between target and dist
@@ -256,15 +256,16 @@ func (c *ChannelChecker) getDmChannelDiff(ctx context.Context, collectionID int6
 	return toLoad, toRelease
 }
 
-func (c *ChannelChecker) findRepeatedChannels(ctx context.Context, replicaID int64) []*meta.DmChannel {
+func (c *ChannelChecker) findRepeatedChannels(ctx context.Context, replicaID int64) ([]*meta.DmChannel, bool) {
 	replica := c.meta.Get(ctx, replicaID)
 	dupChannels := make([]*meta.DmChannel, 0)
 
 	if replica == nil {
 		mlog.Info(ctx, "replica does not exist, skip it")
-		return dupChannels
+		return dupChannels, false
 	}
 
+	hasPending := false
 	delegatorList := c.dist.ChannelDistManager.GetByFilter(meta.WithReplica2Channel(replica))
 	for _, delegator := range delegatorList {
 		leader := c.dist.ChannelDistManager.GetShardLeader(delegator.GetChannelName(), replica)
@@ -275,10 +276,23 @@ func (c *ChannelChecker) findRepeatedChannels(ctx context.Context, replicaID int
 		// if channel's version is smaller than shard leader's version, it means that the channel is not up to date
 		if delegator.Version < leader.Version && delegator.Node != leader.Node {
 			dupChannels = append(dupChannels, delegator)
+			continue
+		}
+		// If a healthy serviceable leader already exists, a non-serviceable redundant
+		// copy on another node without an in-flight channel task is a leftover from
+		// a failed/timed-out channel move (or coordinator restart) and must be cleaned up.
+		if leader.IsServiceable() && !delegator.IsServiceable() && delegator.Node != leader.Node {
+			if c.scheduler == nil || c.scheduler.GetChannelTaskNum(func(t task.Task) bool {
+				return t.ReplicaID() == replicaID && t.Shard() == delegator.GetChannelName()
+			}) > 0 {
+				hasPending = true
+				continue
+			}
+			dupChannels = append(dupChannels, delegator)
 		}
 	}
 
-	return dupChannels
+	return dupChannels, hasPending
 }
 
 func (c *ChannelChecker) createChannelLoadTask(ctx context.Context, channels []*meta.DmChannel, replica *meta.Replica, projectedLoad map[int64]int) []task.Task {
