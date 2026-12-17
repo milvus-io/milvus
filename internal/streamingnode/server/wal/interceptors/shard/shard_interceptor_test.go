@@ -1188,11 +1188,11 @@ func TestRecoveredSplitOwnerRoutesDML(t *testing.T) {
 	ctx := t.Context()
 	id := rmq.NewRmqID(14)
 	replica := &message.ReplicateHeader{ClusterID: "primary", VChannel: "remote_71v0", MessageID: id, LastConfirmedMessageID: id, TimeTick: 13}
-	insert := func(ordinal *uint32, tag string) message.MutableMessage {
-		return message.NewInsertMessageBuilderV1().WithVChannel(source).
+	insert := func(st *message.SplitTargetHeader) message.MutableMessage {
+		b := message.NewInsertMessageBuilderV1().WithVChannel(source).
 			WithHeader(&message.InsertMessageHeader{
-				CollectionId: 71, SplitTargetOrdinal: ordinal, SplitTargetVchannel: tag,
-				Partitions: []*message.PartitionSegmentAssignment{{PartitionId: 72, Rows: 1, BinarySize: 20}},
+				CollectionId: 71,
+				Partitions:   []*message.PartitionSegmentAssignment{{PartitionId: 72, Rows: 1, BinarySize: 20}},
 			}).
 			WithBody(&msgpb.InsertRequest{
 				CollectionID: 71, PartitionID: 72, NumRows: 1, Version: msgpb.InsertDataVersion_ColumnBased,
@@ -1200,44 +1200,53 @@ func TestRecoveredSplitOwnerRoutesDML(t *testing.T) {
 					FieldId: 100, FieldName: "pk", Type: schemapb.DataType_Int64,
 					Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{101}}}}},
 				}},
-			}).MustBuildMutable().WithTimeTick(14)
+			})
+		if st != nil {
+			b = b.WithSplitTarget(st)
+		}
+		return b.MustBuildMutable().WithTimeTick(14)
 	}
-	del := func(ordinal *uint32, tag string) message.MutableMessage {
-		return message.NewDeleteMessageBuilderV1().WithVChannel(source).
-			WithHeader(&message.DeleteMessageHeader{CollectionId: 71, SplitTargetOrdinal: ordinal, SplitTargetVchannel: tag, Rows: 1}).
-			WithBody(&msgpb.DeleteRequest{CollectionID: 71, NumRows: 1, PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{101}}}}}).MustBuildMutable().WithTimeTick(15)
+	del := func(st *message.SplitTargetHeader) message.MutableMessage {
+		b := message.NewDeleteMessageBuilderV1().WithVChannel(source).
+			WithHeader(&message.DeleteMessageHeader{CollectionId: 71, Rows: 1}).
+			WithBody(&msgpb.DeleteRequest{CollectionID: 71, NumRows: 1, PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{101}}}}})
+		if st != nil {
+			b = b.WithSplitTarget(st)
+		}
+		return b.MustBuildMutable().WithTimeTick(15)
 	}
 	appendOK := func(context.Context, message.MutableMessage) (message.MessageID, error) { return id, nil }
-	ordinal := proto.Uint32(1)
-	in := insert(ordinal, "remote_71v2").WithReplicateHeader(replica)
+	remoteTarget := &message.SplitTargetHeader{Ordinal: 1, Vchannel: "remote_71v2"}
+	in := insert(remoteTarget).WithReplicateHeader(replica)
 	_, err := interceptor.DoAppend(ctx, in, appendOK)
 	require.NoError(t, err)
+	require.Equal(t, target, message.SplitTargetOf(in).GetVchannel())
 	insertHeader := message.MustAsMutableInsertMessageV1(in).Header()
-	require.Equal(t, target, insertHeader.SplitTargetVchannel)
 	require.EqualValues(t, 73, insertHeader.Partitions[0].GetSegmentAssignment().GetSegmentId())
-	deletion := del(ordinal, "remote_71v2").WithReplicateHeader(replica)
+	deletion := del(remoteTarget).WithReplicateHeader(replica)
 	_, err = interceptor.DoAppend(ctx, deletion, appendOK)
 	require.NoError(t, err)
-	require.Equal(t, target, message.MustAsMutableDeleteMessageV1(deletion).Header().SplitTargetVchannel)
+	require.Equal(t, target, message.SplitTargetOf(deletion).GetVchannel())
 
 	rejectAppend := func(context.Context, message.MutableMessage) (message.MessageID, error) {
 		t.Fatal("WAL append called for stale split route")
 		return nil, nil
 	}
-	// A proxy using the read topology from before Prepare cannot write to the
-	// untagged source. A replica may also redeliver tagged work after Abort.
-	for _, m := range []message.MutableMessage{insert(nil, ""), del(nil, "")} {
+	// A proxy using the read topology from before Prepare cannot write to the untagged source.
+	for _, m := range []message.MutableMessage{insert(nil), del(nil)} {
 		_, err := interceptor.DoAppend(ctx, m, rejectAppend)
 		require.True(t, status.AsStreamingError(err).IsRoutingStale())
 	}
-	abort := message.NewAbortSplitMessageBuilderV2().WithVChannel(source).
-		WithHeader(&message.AbortSplitMessageHeader{CollectionId: 71, SplitTaskId: 75, SourceVchannel: source, TargetVchannels: []string{"p1_71v1", target}}).
-		WithBody(&message.AbortSplitMessageBody{}).MustBuildMutable().WithTimeTick(16)
-	_, err = interceptor.DoAppend(ctx, abort, appendOK)
+	// ActivateSplit on source immediately fences writes on the source shard.
+	activate := message.NewActivateSplitMessageBuilderV2().WithVChannel(source).
+		WithHeader(&message.ActivateSplitMessageHeader{CollectionId: 71, SplitTaskId: 75, SourceVchannel: source, TargetVchannels: []string{"p1_71v1", target}}).
+		WithBody(&message.ActivateSplitMessageBody{}).MustBuildMutable().WithTimeTick(16)
+	_, err = interceptor.DoAppend(ctx, activate, appendOK)
 	require.NoError(t, err)
-	for _, m := range []message.MutableMessage{insert(ordinal, "remote_71v2"), del(ordinal, "remote_71v2")} {
+	require.EqualValues(t, 16, message.MustAsMutableActivateSplitMessageV2(activate).Header().SwitchTimeTick)
+	for _, m := range []message.MutableMessage{insert(remoteTarget), del(remoteTarget)} {
 		_, err := interceptor.DoAppend(ctx, m.WithReplicateHeader(replica), rejectAppend)
-		require.True(t, status.AsStreamingError(err).IsRoutingStale())
+		require.True(t, status.AsStreamingError(err).IsShardFenced())
 	}
 
 	drop := message.NewDropCollectionMessageBuilderV1().WithVChannel(source).
@@ -1259,7 +1268,7 @@ func TestRecoveredRetiredSourceAcceptsRetireRedelivery(t *testing.T) {
 	const source = "p0_71v0"
 	retired := &streamingpb.VChannelSplitState{
 		State: etcdpb.ShardState_ShardRetired, SplitTaskId: 75, SourceVchannel: source,
-		TargetVchannels: []string{"p1_71v1", "p2_71v2"}, PrepareTimeTick: 10, FenceTimeTick: 15, ActivateTimeTick: 20,
+		TargetVchannels: []string{"p1_71v1", "p2_71v2"}, PrepareTimeTick: 10, SwitchTimeTick: 15, ActivateTimeTick: 15,
 	}
 	recovered, err := vchannel.NewPChannelRecoveryManager(vchannel.PChannelManagerConfig{
 		PChannel: "p0", VChannelMetas: map[string]*streamingpb.VChannelMeta{

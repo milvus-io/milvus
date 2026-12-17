@@ -381,7 +381,7 @@ func TestQueryMVCCSplitReadFenceAndRetirement(t *testing.T) {
 	require.True(t, cm.ReadsFenced("s"))
 
 	activateTarget := message.NewActivateSplitMessageBuilderV2().WithVChannel("t1").
-		WithHeader(&message.ActivateSplitMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: "s", TargetVchannels: []string{"t1", "t2"}, FenceTimeTick: 15}).
+		WithHeader(&message.ActivateSplitMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: "s", TargetVchannels: []string{"t1", "t2"}, SwitchTimeTick: 15}).
 		WithBody(&message.ActivateSplitMessageBody{}).MustBuildMutable().WithTimeTick(20)
 	publishQueryTestPrefix(t, cm, 20, activateTarget)
 	targetMVCC, ready := cm.Snapshot("t1", 20)

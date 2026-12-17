@@ -134,7 +134,7 @@ func prepareRunner(ctx context.Context, preparation *function.PreparationRequire
 // waitUntilGrowingSegmentReady waits for the target of a row-bearing write.
 func (r *redoAppendInterceptor) waitUntilGrowingSegmentReady(ctx context.Context, msg message.MutableMessage) error {
 	var collectionID int64
-	var splitTarget string
+	splitTarget := message.SplitTargetOf(msg).GetVchannel()
 	var partitions []*message.PartitionSegmentAssignment
 	switch msg.MessageType() {
 	case message.MessageTypeInsert:
@@ -144,16 +144,16 @@ func (r *redoAppendInterceptor) waitUntilGrowingSegmentReady(ctx context.Context
 			if len(h.Partitions) != 1 {
 				panic("insert message should only have one partition")
 			}
-			collectionID, splitTarget, partitions = h.CollectionId, h.SplitTargetVchannel, h.Partitions
+			collectionID, partitions = h.CollectionId, h.Partitions
 		case message.VersionV2:
 			h := message.MustAsMutableInsertMessageV2(msg).Header()
-			collectionID, splitTarget, partitions = h.GetCollectionId(), h.GetSplitTargetVchannel(), h.GetPartitions()
+			collectionID, partitions = h.GetCollectionId(), h.GetPartitions()
 		default:
 			panic("unexpected Insert message version")
 		}
 	case message.MessageTypeUpsert:
 		h := message.MustAsMutableUpsertMessageV2(msg).Header()
-		collectionID, splitTarget, partitions = h.GetCollectionId(), h.GetSplitTargetVchannel(), h.GetPartitions()
+		collectionID, partitions = h.GetCollectionId(), h.GetPartitions()
 
 	default:
 		return nil

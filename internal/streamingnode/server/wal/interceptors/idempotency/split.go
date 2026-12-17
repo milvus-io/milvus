@@ -2,6 +2,7 @@ package idempotency
 
 import (
 	"context"
+	"slices"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/idempotencyview"
@@ -32,78 +33,66 @@ func (m *windowManager) installSeed(vc string, seed *streamingpb.IdempotencySeed
 	m.mu.Unlock()
 }
 
-// Resolve the local fence before timetick allocation. Keyed native writes
-// share replicatedMu, so none can take a window decision between making this
-// target writable and installing the seed.
+// activateSplit handles the single ordered ActivateSplit switch message.
+// On Stage 1 (source), the message appends directly to produce T_switch.
+// On Stage 2 (targets), it loads the source's local IdempotencySeed, enforces
+// barrier >= switch_time_tick so G_i > T_switch, appends, and installs the seed.
 func (impl *idempotencyInterceptor) activateSplit(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (message.MessageID, error) {
 	m := message.MustAsMutableActivateSplitMessageV2(msg)
 	h := m.Header()
 	vc := msg.VChannel()
+	if vc == h.SourceVchannel {
+		return appendOp(ctx, msg)
+	}
 	state := impl.param.ShardManager.SplitState(vc)
-	fence := state.GetFenceTimeTick()
 	var seed *streamingpb.IdempotencySeed
-	if vc != h.SourceVchannel && (state.GetSplitTaskId() != h.SplitTaskId || state.GetActivateTimeTick() == 0) {
+	switchTick := h.SwitchTimeTick
+	if slices.Contains(h.TargetVchannels, vc) && (state.GetSplitTaskId() != h.SplitTaskId || state.GetActivateTimeTick() == 0) {
 		var err error
-		seed, err = splitseed.ForActivation(ctx, resource.Resource().MetaKV(), resource.Resource().ChunkManager(), h, vc)
+		seed, err = splitseed.ForActivation(ctx, resource.Resource().ChunkManager(), h, vc, msg.ReplicateHeader() != nil)
 		if err != nil {
 			return nil, err
 		}
-		fence = seed.FenceTimeTick
+		switchTick = seed.SwitchTimeTick
 	}
-	if fence == 0 || (msg.ReplicateHeader() == nil && fence != h.FenceTimeTick) {
-		return nil, status.NewInner("split %d local source fence is unavailable or mismatches activation", h.SplitTaskId)
+	if switchTick == 0 {
+		return nil, status.NewInner("split %d switch timetick is unavailable for activation on %s", h.SplitTaskId, vc)
 	}
-	h.FenceTimeTick = fence
+	h.SwitchTimeTick = switchTick
 	m.OverwriteHeader(h)
 	if msg.BarrierTimeTick() == 0 {
-		msg.WithBarrierTimeTick(fence)
-	} else if msg.BarrierTimeTick() < fence {
-		return nil, status.NewInner("activation timestamp lower bound precedes local fence %d", fence)
+		msg.WithBarrierTimeTick(switchTick)
+	} else if msg.BarrierTimeTick() < switchTick {
+		return nil, status.NewInner("activation timestamp lower bound precedes local switch tick %d", switchTick)
 	}
 	id, err := appendOp(ctx, msg)
 	if err == nil && seed != nil {
-		impl.cache.installSeed(vc, seed, tsoutil.AddPhysicalDurationOnTs(fence, idempotencyview.LoadRetentionConfig().TTL))
+		impl.cache.installSeed(vc, seed, tsoutil.AddPhysicalDurationOnTs(switchTick, idempotencyview.LoadRetentionConfig().TTL))
 	}
 	return id, err
 }
 
 // Duplicate decisions and BeginTxn must respect the same physical shard gate
-// as data-bearing appends. Ordinary collection ManualFlush (round == 0) remains
-// admissible across split states so broadcast flushes never block on preparing
-// targets or fenced/retired sources; split-internal preflushes (round > 0) require
-// an active source.
+// as data-bearing appends. Ordinary collection ManualFlush remains admissible
+// across split states so broadcast flushes never block on preparing targets
+// or fenced/retired sources.
 func validateSplitAdmission(msg message.MutableMessage, state *streamingpb.VChannelSplitState) error {
 	switch msg.MessageType() {
-	case message.MessageTypeInsert:
-		switch msg.Version() {
-		case message.VersionOld, message.VersionV1:
-			h := message.MustAsMutableInsertMessageV1(msg).Header()
-			_, err := splitstate.Target(state, msg.VChannel(), h.SplitTargetOrdinal, h.SplitTargetVchannel, msg.ReplicateHeader() != nil)
-			return err
-		default:
-			h := message.MustAsMutableInsertMessageV2(msg).Header()
-			_, err := splitstate.Target(state, msg.VChannel(), h.SplitTargetOrdinal, h.SplitTargetVchannel, msg.ReplicateHeader() != nil)
-			return err
-		}
-	case message.MessageTypeUpsert:
-		h := message.MustAsMutableUpsertMessageV2(msg).Header()
-		_, err := splitstate.Target(state, msg.VChannel(), h.SplitTargetOrdinal, h.SplitTargetVchannel, msg.ReplicateHeader() != nil)
-		return err
-	case message.MessageTypeDelete:
-		h := message.MustAsMutableDeleteMessageV1(msg).Header()
-		_, err := splitstate.Target(state, msg.VChannel(), h.SplitTargetOrdinal, h.SplitTargetVchannel, msg.ReplicateHeader() != nil)
+	case message.MessageTypeInsert, message.MessageTypeUpsert, message.MessageTypeDelete:
+		_, err := splitstate.Target(state, msg.VChannel(), message.SplitTargetOf(msg), msg.ReplicateHeader() != nil)
 		return err
 	case message.MessageTypeManualFlush:
-		if message.MustAsMutableManualFlushMessageV2(msg).Header().GetSplitPreflushRound() > 0 &&
-			state.State != etcdpb.ShardState_ShardNormal && state.State != etcdpb.ShardState_ShardPreparingSplit {
-			return status.NewShardFenced("shard %s is %s", msg.VChannel(), state.State)
-		}
+		return nil
 	case message.MessageTypeCreateSegment, message.MessageTypeBeginTxn, message.MessageTypeCommitTxn:
-		if state.State != etcdpb.ShardState_ShardNormal && state.State != etcdpb.ShardState_ShardPreparingSplit {
-			return status.NewShardFenced("shard %s is %s", msg.VChannel(), state.State)
+		switch state.GetState() {
+		case etcdpb.ShardState_ShardNormal, etcdpb.ShardState_ShardPreparingSplit:
+			return nil
+		default:
+			return status.NewShardFenced("shard %s is %s", msg.VChannel(), state.GetState())
 		}
+	default:
+		return nil
 	}
-	return nil
 }
 
 // Expiration follows this target's own accepted writes, even when the clock
