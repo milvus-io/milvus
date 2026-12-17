@@ -1425,3 +1425,30 @@ func newSearchChunk(nq, topK int64, hitsByQuery ...[]testHit) *internalpb.Search
 		},
 	}
 }
+
+func TestOrderedReduceKeepsWinningPhysicalRows(t *testing.T) {
+	a := newSearchChunk(1, 3, []testHit{{id: 1, score: 1}, {id: 3, score: 0.6}})
+	b := newSearchChunk(1, 3, []testHit{{id: 1, score: 0.9}, {id: 2, score: 0.7}})
+	a.HitLocations = &internalpb.SearchHitLocations{SourceIndices: []uint32{0, 0}, SegmentIds: []int64{111, 111}, SegmentOffsets: []int64{10, 11}}
+	b.HitLocations = &internalpb.SearchHitLocations{SourceIndices: []uint32{1, 1}, SegmentIds: []int64{222, 222}, SegmentOffsets: []int64{20, 21}}
+	stream, err := NewShardReduceStream(&internalpb.SearchRequest{Nq: 1, Topk: 3, MetricType: "IP"}, []ReduceStream{
+		&fakeReduceStream{recv: []fakeStreamRecv{{chunk: a}}}, &fakeReduceStream{recv: []fakeStreamRecv{{chunk: b}}},
+	}, 1<<20)
+	require.NoError(t, err)
+	defer stream.Close()
+	got := recvChunk(t, stream)
+	require.Equal(t, []int64{1, 2, 3}, got.ResultData.Ids.GetIntId().Data)
+	loc := got.HitLocations
+	require.Equal(t, []int64{10, 21, 11}, loc.SegmentOffsets)
+	require.Equal(t, []int64{111, 222, 111}, loc.SegmentIds)
+
+	require.Equal(t, []uint32{0, 1, 0}, loc.SourceIndices)
+	chunks, err := SplitSearchResult(got, 1)
+	require.NoError(t, err)
+	require.Len(t, chunks, 3)
+	for i := range chunks {
+		require.Equal(t, loc.SegmentIds[i:i+1], chunks[i].HitLocations.SegmentIds)
+		require.Equal(t, loc.SegmentOffsets[i:i+1], chunks[i].HitLocations.SegmentOffsets)
+		require.Equal(t, loc.SourceIndices[i:i+1], chunks[i].HitLocations.SourceIndices)
+	}
+}
