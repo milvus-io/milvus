@@ -4888,6 +4888,7 @@ type queryNodeConfig struct {
 
 	// memory limit
 	LoadMemoryUsageFactor               ParamItem `refreshable:"true"`
+	LoadFieldSizeHints                  ParamItem `refreshable:"true"`
 	OverloadedMemoryThresholdPercentage ParamItem `refreshable:"false"`
 
 	// enable disk
@@ -5894,6 +5895,15 @@ Hot-updatable; a change only affects growing segments created afterwards.`,
 		Export:       true,
 	}
 	p.LoadMemoryUsageFactor.Init(base.mgr)
+
+	p.LoadFieldSizeHints = ParamItem{
+		Key:          "queryNode.loadFieldSizeHints",
+		Version:      "3.0.0",
+		DefaultValue: "",
+		Doc:          "Emergency JSON map of segment ID to field ID to total decoded bytes for missing field sizes during sealed load admission.",
+		Export:       true,
+	}
+	p.LoadFieldSizeHints.Init(base.mgr)
 
 	p.OverloadedMemoryThresholdPercentage = ParamItem{
 		Key:          "queryCoord.overloadedMemoryThresholdPercentage",

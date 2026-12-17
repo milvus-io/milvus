@@ -296,6 +296,34 @@ func TestPreparedReadStatePlanUsesCollectionScope(t *testing.T) {
 	defer plan.Close()
 	require.EqualValues(t, 160+1024, plan.AddedUsage.MemorySize)
 	require.EqualValues(t, 320+1024+10*8, plan.NativeLoading.MemoryBytes, "the plan must exclude field 102 even though its binlogs are supplied")
+
+	t.Run("missing field bytes use a segment-scoped total", func(t *testing.T) {
+		key := params.QueryNodeCfg.LoadFieldSizeHints.Key
+		old := params.QueryNodeCfg.LoadFieldSizeHints.GetValue()
+		t.Cleanup(func() { require.NoError(t, params.Save(key, old)) })
+		info.BinlogPaths[1].Binlogs = []*datapb.Binlog{
+			{EntriesNum: 4, LogPath: "/must/not/read/a"},
+			{EntriesNum: 6, LogPath: "/must/not/read/b"},
+		}
+		for _, tc := range []struct {
+			raw  string
+			want int64
+		}{
+			{`{"100":{"100":2000,"101":1237,"102":99999}}`, 1237},
+			{`{"101":{"101":1237}}`, 80},
+			{`{"100":{"101":-1}}`, 80},
+			{`invalid`, 80},
+			{"", 80},
+		} {
+			require.NoError(t, params.Save(key, tc.raw))
+			p, err := PrepareReadStateLoadPlan(context.Background(), segment, &ReopenRequest{Collection: collection, LoadInfo: info, LoadFields: []int64{100, 101}, FieldHints: []int64{100, 101}})
+			require.NoError(t, err)
+			got := p.AddedUsage.MemorySize
+			p.Close()
+			require.EqualValues(t, 1024+80+tc.want, got, tc.raw)
+		}
+		require.Zero(t, info.BinlogPaths[1].Binlogs[0].MemorySize)
+	})
 }
 
 func TestPreparedIndexEncryptionConversion(t *testing.T) {
