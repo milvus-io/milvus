@@ -28,6 +28,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
+	"github.com/milvus-io/milvus/internal/metastore/kv/generic"
 	qvcatalog "github.com/milvus-io/milvus/internal/metastore/kv/queryview"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -66,7 +67,7 @@ func (watcher *EtcdMetaWatcher) ShowReplicas() ([]*querypb.Replica, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	storage := etcdkv.NewEtcdKV(watcher.etcdCli, path.Join(watcher.rootPath, "meta"))
-	records, err := qvcatalog.NewCollectionLoadInfoCatalog(storage).List(ctx)
+	records, err := qvcatalog.NewCollectionLoadInfoCatalog(generic.NewCatalog(storage, "")).List(ctx)
 	if err != nil {
 		return nil, err
 	}

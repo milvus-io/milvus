@@ -70,7 +70,7 @@ type Server struct {
 	wg                  sync.WaitGroup
 	status              atomic.Int32
 	etcdCli             *clientv3.Client
-	metaPrefetch        *metaPrefetchKV
+	metaPrefetch        *metaPrefetch
 	tikvCli             *txnkv.Client
 	address             string
 	session             sessionutil.SessionInterface
@@ -86,11 +86,13 @@ type Server struct {
 
 	// Meta
 	store metastore.QueryCoordCatalog
-	// catalog is the generic catalog of the QueryCoord model types (resource
-	// groups), over the raw meta KV.
-	catalog metastore.GenericCatalog
-	meta    *meta.Meta
-	broker  meta.Broker
+	// catalog writes the resource groups; viewCatalog the QueryView load
+	// configs and QueryViews, retrying a failed write until its ctx is done,
+	// as their typed catalogs did. Both are over the raw meta KV.
+	catalog     metastore.GenericCatalog
+	viewCatalog metastore.GenericCatalog
+	meta        *meta.Meta
+	broker      meta.Broker
 
 	// metaView is the shared metacache.MetaView injected by MixCoord.
 	metaView metacache.MetaView
@@ -260,16 +262,12 @@ func (s *Server) initQueryCoord() error {
 	case util.MetaStoreTypeTiKV:
 		s.kv = tikv.NewTiKV(s.tikvCli, Params.TiKVCfg.MetaRootPath.GetValue(),
 			tikv.WithRequestTimeout(paramtable.Get().TiKVCfg.RequestTimeout.GetAsDuration(time.Millisecond)))
-		s.catalog = generic.NewCatalog(s.kv, Params.TiKVCfg.MetaRootPath.GetValue())
+		s.initCatalogs(Params.TiKVCfg.MetaRootPath.GetValue())
 		idAllocatorKV = tsoutil.NewTSOTiKVBase(s.tikvCli, Params.TiKVCfg.KvRootPath.GetValue(), "querycoord-id-allocator")
 	case util.MetaStoreTypeEtcd:
 		s.kv = s.newEtcdMetaKV()
-		// the raw KV: the prefetch wrapper below hides the etcd capabilities
-		s.catalog = generic.NewCatalog(s.kv, Params.EtcdCfg.MetaRootPath.GetValue())
-		if s.metaPrefetch != nil {
-			s.kv = s.metaPrefetch
-			defer s.metaPrefetch.release()
-		}
+		s.initCatalogs(Params.EtcdCfg.MetaRootPath.GetValue())
+		defer s.metaPrefetch.release()
 		idAllocatorKV = tsoutil.NewTSOKVBase(s.etcdCli, Params.EtcdCfg.KvRootPath.GetValue(), "querycoord-id-allocator")
 	default:
 		return merr.WrapErrServiceInternalMsg("unsupported meta store: %s", metaType)
@@ -295,7 +293,7 @@ func (s *Server) initQueryCoord() error {
 	s.nodeMgr = session.NewNodeManager()
 	// List QueryViews while the meta below recovers. Their only writer is the
 	// flush scheduler that registry recovery creates after consuming the list.
-	queryViewCatalog := newPrefetchedQueryViewCatalog(s.ctx, queryview.NewQueryViewCatalog(s.kv, "coord"))
+	queryViewCatalog := newPrefetchedQueryViewCatalog(s.ctx, queryview.NewQueryViewCatalog(s.viewCatalog), s.metaPrefetch)
 	err = s.initMeta()
 	if err != nil {
 		return err
@@ -317,7 +315,7 @@ func (s *Server) initQueryCoord() error {
 func (s *Server) initQViewsRuntime(queryViewCatalog queryview.QueryViewCatalog) error {
 	mlog.Info(s.ctx, "init query view runtime")
 	deps := newDefaultQViewsRuntimeDependencies(
-		s.kv,
+		&prefetchedLoadInfoCatalog{queryview.NewCollectionLoadInfoCatalog(s.viewCatalog), s.metaPrefetch},
 		queryViewCatalog,
 		s.etcdCli,
 		s.meta.ResourceManager,
@@ -488,7 +486,15 @@ func (s *Server) StartMetaPrefetch() {
 	if Params.MetaStoreCfg.MetaStoreType.GetValue() != util.MetaStoreTypeEtcd || s.etcdCli == nil {
 		return
 	}
-	s.metaPrefetch = newMetaPrefetchKV(s.ctx, s.newEtcdMetaKV())
+	s.metaPrefetch = startMetaPrefetch(s.ctx,
+		generic.NewCatalog(s.newEtcdMetaKV(), Params.EtcdCfg.MetaRootPath.GetValue()))
+}
+
+// initCatalogs builds the generic catalogs over s.kv, the raw meta KV, whose
+// root path is root.
+func (s *Server) initCatalogs(root string) {
+	s.catalog = generic.NewCatalog(s.kv, root)
+	s.viewCatalog = generic.NewCatalog(s.kv, root, generic.WithRetry())
 }
 
 func (s *Server) newEtcdMetaKV() kv.MetaKv {

@@ -9,6 +9,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
+	"github.com/milvus-io/milvus/internal/metastore/kv/generic"
 	legacycatalog "github.com/milvus-io/milvus/internal/metastore/kv/querycoord"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -34,7 +35,7 @@ func TestCollectionLoadInfoSingleRecord(t *testing.T) {
 	require.NoError(t, legacy.SaveReplica(ctx, &querypb.Replica{CollectionID: 1, ID: 88, ResourceGroup: "legacy"}))
 	keysBefore, valuesBefore, err := storage.LoadWithPrefix(ctx, "")
 	require.NoError(t, err)
-	catalog := NewCollectionLoadInfoCatalog(storage)
+	catalog := NewCollectionLoadInfoCatalog(generic.NewCatalog(storage, "", generic.WithRetry()))
 	info := &viewpb.CollectionLoadConfig{
 		CollectionID: 1, Version: 10, PartitionIds: []int64{11, 12},
 		RequiredFields: []*viewpb.LoadFieldConfig{{FieldId: 100, IndexIds: []int64{1000, 1001}}},
@@ -44,7 +45,7 @@ func TestCollectionLoadInfoSingleRecord(t *testing.T) {
 	keys, _, err := storage.LoadWithPrefix(ctx, "")
 	require.NoError(t, err)
 	require.Len(t, keys, len(keysBefore)+1, "all partitions and replicas must be in one new key")
-	value, err := storage.Load(ctx, collectionLoadInfoVersionKey(1, 10))
+	value, err := storage.Load(ctx, "coord/load_info/1/10") // the typed catalog's key
 	require.NoError(t, err)
 	decoded := new(viewpb.CollectionLoadConfig)
 	require.NoError(t, proto.Unmarshal([]byte(value), decoded))

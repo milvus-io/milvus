@@ -1,131 +1,117 @@
 package querycoordv2
 
 import (
-	"bytes"
 	"context"
 	"sync"
 
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/queryview"
-	"github.com/milvus-io/milvus/pkg/v3/kv"
-	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-// metaPrefetchPrefixes are the prefixes QueryCoord walks in full while it
-// initializes: load configs and QueryViews.
-var metaPrefetchPrefixes = []string{
-	queryview.VersionedLoadInfoPrefix + "/",
-	"coord/qv/",
-}
-
-type prefetchedKV struct {
-	key   []byte
-	value []byte
-}
-
-// metaPrefetchKV walks the QueryCoord recovery prefixes in the background
-// before QueryCoord initializes, so the cold etcd reads overlap DataCoord
-// recovery, and serves later walks of those prefixes from that read.
+// metaPrefetch lists the records QueryCoord recovers in full while it
+// initializes, load configs and QueryViews, in the background before
+// QueryCoord initializes, so the cold reads overlap DataCoord recovery. The
+// catalogs wrapped by it serve their first List from that listing.
 //
-// The prefetched state stays exact until QueryCoord writes: nothing else writes
-// these keys before MixCoord registers the DDL callbacks and serves RPCs, which
-// it does only after QueryCoord has initialized. Any write through this kv
-// therefore drops every prefetched walk, and release, called once QueryCoord
-// has initialized, makes it a plain pass-through.
-type metaPrefetchKV struct {
-	kv.MetaKv
-	mu    sync.Mutex
-	walks map[string]*conc.Future[[]prefetchedKV]
+// The listings stay exact until QueryCoord writes: nothing else writes these
+// records before MixCoord registers the DDL callbacks and serves RPCs, which
+// it does only after QueryCoord has initialized. A write through a wrapped
+// catalog therefore drops both listings, and release, called once
+// QueryCoord has initialized, makes the wrappers pass-throughs.
+type metaPrefetch struct {
+	mu          sync.Mutex
+	queryViews  *conc.Future[[]*viewpb.QueryViewOfShard]
+	loadConfigs *conc.Future[[]*viewpb.CollectionLoadConfig]
 }
 
-// newMetaPrefetchKV starts walking metaPrefetchPrefixes on base.
-func newMetaPrefetchKV(ctx context.Context, base kv.MetaKv) *metaPrefetchKV {
-	pageSize := paramtable.Get().MetaStoreCfg.PaginationSize.GetAsInt()
-	walks := make(map[string]*conc.Future[[]prefetchedKV], len(metaPrefetchPrefixes))
-	for _, prefix := range metaPrefetchPrefixes {
-		walks[prefix] = conc.Go(func() ([]prefetchedKV, error) {
-			var pairs []prefetchedKV
-			err := base.WalkWithPrefix(ctx, prefix, pageSize, func(key, value []byte) error {
-				pairs = append(pairs, prefetchedKV{key: bytes.Clone(key), value: bytes.Clone(value)})
-				return nil
-			})
-			return pairs, err
-		})
+// startMetaPrefetch starts listing the load configs and QueryViews of
+// catalog.
+func startMetaPrefetch(ctx context.Context, catalog metastore.GenericCatalog) *metaPrefetch {
+	return &metaPrefetch{
+		queryViews: conc.Go(func() ([]*viewpb.QueryViewOfShard, error) {
+			return metastore.ListCoordQueryViews(ctx, catalog)
+		}),
+		loadConfigs: conc.Go(func() ([]*viewpb.CollectionLoadConfig, error) {
+			return metastore.ListLoadConfigs(ctx, catalog)
+		}),
 	}
-	return &metaPrefetchKV{MetaKv: base, walks: walks}
 }
 
-func (p *metaPrefetchKV) prefetched(prefix string) *conc.Future[[]prefetchedKV] {
+// release stops serving the listings.
+func (p *metaPrefetch) release() {
+	if p == nil {
+		return
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.walks[prefix]
+	p.queryViews, p.loadConfigs = nil, nil
 }
 
-// release stops serving prefetched walks.
-func (p *metaPrefetchKV) release() {
+func (p *metaPrefetch) takeQueryViews() *conc.Future[[]*viewpb.QueryViewOfShard] {
+	if p == nil {
+		return nil
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.walks = nil
+	f := p.queryViews
+	p.queryViews = nil
+	return f
 }
 
-// WalkWithPrefix replays a prefetched walk of prefix if there is one and it
-// succeeded; otherwise it walks prefix now, as it would have without prefetch.
-func (p *metaPrefetchKV) WalkWithPrefix(ctx context.Context, prefix string, paginationSize int, fn func([]byte, []byte) error) error {
-	if walk := p.prefetched(prefix); walk != nil {
-		select {
-		case <-walk.Inner():
-			if pairs, err := walk.Await(); err == nil {
-				for _, pair := range pairs {
-					if err := fn(pair.key, pair.value); err != nil {
-						return err
-					}
-				}
-				return nil
-			}
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+func (p *metaPrefetch) takeLoadConfigs() *conc.Future[[]*viewpb.CollectionLoadConfig] {
+	if p == nil {
+		return nil
 	}
-	return p.MetaKv.WalkWithPrefix(ctx, prefix, paginationSize, fn)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	f := p.loadConfigs
+	p.loadConfigs = nil
+	return f
 }
 
-func (p *metaPrefetchKV) Save(ctx context.Context, key, value string) error {
-	p.release()
-	return p.MetaKv.Save(ctx, key, value)
+// awaitPrefetch returns the listing of f when it succeeded; ok is false when
+// there is none, it failed, or ctx is done first, and the caller lists
+// again, as a listing started now would have been attempted.
+func awaitPrefetch[T any](ctx context.Context, f *conc.Future[T]) (v T, ok bool) {
+	if f == nil {
+		return v, false
+	}
+	select {
+	case <-f.Inner():
+		v, err := f.Await()
+		return v, err == nil
+	case <-ctx.Done():
+		return v, false
+	}
 }
 
-func (p *metaPrefetchKV) MultiSave(ctx context.Context, kvs map[string]string) error {
-	p.release()
-	return p.MetaKv.MultiSave(ctx, kvs)
+// prefetchedLoadInfoCatalog serves its first List from the prefetched load
+// configs; any write discards the prefetch.
+type prefetchedLoadInfoCatalog struct {
+	queryview.CollectionLoadInfoCatalog
+	prefetch *metaPrefetch
 }
 
-func (p *metaPrefetchKV) Remove(ctx context.Context, key string) error {
-	p.release()
-	return p.MetaKv.Remove(ctx, key)
+func (c *prefetchedLoadInfoCatalog) List(ctx context.Context) ([]*viewpb.CollectionLoadConfig, error) {
+	if configs, ok := awaitPrefetch(ctx, c.prefetch.takeLoadConfigs()); ok {
+		return configs, nil
+	}
+	return c.CollectionLoadInfoCatalog.List(ctx)
 }
 
-func (p *metaPrefetchKV) MultiRemove(ctx context.Context, keys []string) error {
-	p.release()
-	return p.MetaKv.MultiRemove(ctx, keys)
+func (c *prefetchedLoadInfoCatalog) Save(ctx context.Context, info *viewpb.CollectionLoadConfig) error {
+	c.prefetch.release()
+	return c.CollectionLoadInfoCatalog.Save(ctx, info)
 }
 
-func (p *metaPrefetchKV) RemoveWithPrefix(ctx context.Context, key string) error {
-	p.release()
-	return p.MetaKv.RemoveWithPrefix(ctx, key)
+func (c *prefetchedLoadInfoCatalog) RemoveVersions(ctx context.Context, collectionID int64, versions []uint64) error {
+	c.prefetch.release()
+	return c.CollectionLoadInfoCatalog.RemoveVersions(ctx, collectionID, versions)
 }
 
-func (p *metaPrefetchKV) MultiSaveAndRemove(ctx context.Context, saves map[string]string, removals []string, preds ...predicates.Predicate) error {
-	p.release()
-	return p.MetaKv.MultiSaveAndRemove(ctx, saves, removals, preds...)
-}
-
-func (p *metaPrefetchKV) MultiSaveAndRemoveWithPrefix(ctx context.Context, saves map[string]string, removals []string, preds ...predicates.Predicate) error {
-	p.release()
-	return p.MetaKv.MultiSaveAndRemoveWithPrefix(ctx, saves, removals, preds...)
-}
-
-func (p *metaPrefetchKV) CompareVersionAndSwap(ctx context.Context, key string, version int64, target string) (bool, error) {
-	p.release()
-	return p.MetaKv.CompareVersionAndSwap(ctx, key, version, target)
+func (c *prefetchedLoadInfoCatalog) RemoveCollection(ctx context.Context, collectionID int64) error {
+	c.prefetch.release()
+	return c.CollectionLoadInfoCatalog.RemoveCollection(ctx, collectionID)
 }

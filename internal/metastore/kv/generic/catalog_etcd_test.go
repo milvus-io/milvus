@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -263,4 +264,43 @@ func TestCatalog_ConditionsOnEtcd(t *testing.T) {
 	require.NoError(t, catalog.Update(ctx, add))
 	err = catalog.Update(ctx, add)
 	require.True(t, errors.Is(err, predicates.ErrNotMet), "%v", err)
+}
+
+// TestCatalog_EqualsOnEtcd runs the Equals condition on etcd: a
+// compare-and-swap against the previous value applies once, a stale
+// previous conflicts, and a missing record fails it.
+func TestCatalog_EqualsOnEtcd(t *testing.T) {
+	ctx := context.Background()
+	catalog, _ := newEtcdRecordCatalog(t)
+	previous := etcdTestGroup(10, 1)
+	require.NoError(t, catalog.Update(ctx, metastore.SaveSegmentChangeGroup(previous)))
+
+	next := etcdTestGroup(10, 1)
+	next.State = model.SegmentChangeStateCommitted
+	require.NoError(t, catalog.Update(ctx, metastore.SaveSegmentChangeGroup(next).If(metastore.Equals(previous))))
+
+	// previous is stale now
+	stale := etcdTestGroup(10, 1)
+	stale.State = model.SegmentChangeStateFailed
+	err := catalog.Update(ctx, metastore.SaveSegmentChangeGroup(stale).If(metastore.Equals(previous)))
+	require.True(t, errors.Is(err, predicates.ErrNotMet), "%v", err)
+	v, _, err := catalog.Get(ctx, metastore.SegmentGroupType, []string{"10", "1"})
+	require.NoError(t, err)
+	require.Equal(t, model.SegmentChangeStateCommitted, v.(*model.SegmentChangeGroup).State)
+
+	// a delete guarded by the current value, then a missing record
+	require.NoError(t, catalog.Update(ctx, metastore.DeleteSegmentChangeGroup(10, 1).If(metastore.Equals(next))))
+	err = catalog.Update(ctx, metastore.SaveSegmentChangeGroup(next).If(metastore.Equals(next)))
+	require.True(t, errors.Is(err, predicates.ErrNotMet), "%v", err)
+
+	// programming errors, before any IO
+	for name, cond := range map[string]metastore.Condition{
+		"another type":   metastore.Equals(&indexpb.AnalyzeTask{TaskID: 1}),
+		"another record": metastore.Equals(etcdTestGroup(10, 2)),
+	} {
+		err := catalog.Update(ctx, metastore.SaveSegmentChangeGroup(next).If(cond))
+		require.ErrorIs(t, err, merr.ErrServiceInternal, name)
+	}
+	err = catalog.Update(ctx, metastore.UpdateAction{Type: metastore.ActionAdd, Entry: next}.If(metastore.Equals(next)))
+	require.ErrorIs(t, err, merr.ErrServiceInternal, "an add takes NotExist, not Equals")
 }

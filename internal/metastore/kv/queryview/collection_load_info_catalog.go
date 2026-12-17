@@ -2,23 +2,22 @@ package queryview
 
 import (
 	"context"
-	"fmt"
-	"strings"
 
-	"google.golang.org/protobuf/proto"
+	"github.com/samber/lo"
 
-	"github.com/milvus-io/milvus/internal/metastore/kv/txn"
-	"github.com/milvus-io/milvus/pkg/v3/kv"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-const VersionedLoadInfoPrefix = "coord/load_info"
+// VersionedLoadInfoPrefix is the directory of the load config records, for
+// tests that inspect the store.
+var VersionedLoadInfoPrefix = metastore.LoadConfigType.Root()
 
 // CollectionLoadInfoCatalog stores both the current intent and historical
-// requirements. The owner serializes publications and reference acquisition
-// with deletion; the catalog never decides which version is collectible.
+// requirements (metastore.LoadConfigType). The owner serializes publications
+// and reference acquisition with deletion; the catalog never decides which
+// version is collectible.
 type CollectionLoadInfoCatalog interface {
 	List(context.Context) ([]*viewpb.CollectionLoadConfig, error)
 	Save(context.Context, *viewpb.CollectionLoadConfig) error
@@ -27,61 +26,40 @@ type CollectionLoadInfoCatalog interface {
 }
 
 type collectionLoadInfoCatalog struct {
-	storage  kv.MetaKv
-	pageSize int
+	catalog metastore.GenericCatalog
 }
 
-func NewCollectionLoadInfoCatalog(storage kv.MetaKv) CollectionLoadInfoCatalog {
-	return &collectionLoadInfoCatalog{
-		storage:  kv.NewReliableWriteMetaKv(storage),
-		pageSize: paramtable.Get().MetaStoreCfg.PaginationSize.GetAsInt(),
-	}
-}
-
-func collectionLoadInfoVersionKey(collectionID int64, version uint64) string {
-	return fmt.Sprintf("%s/%d/%d", VersionedLoadInfoPrefix, collectionID, version)
+// NewCollectionLoadInfoCatalog returns the CollectionLoadInfoCatalog over
+// catalog. A catalog built with generic.WithRetry retries a failed write
+// until its ctx is done.
+func NewCollectionLoadInfoCatalog(catalog metastore.GenericCatalog) CollectionLoadInfoCatalog {
+	return &collectionLoadInfoCatalog{catalog: catalog}
 }
 
 // List reads only the independent QueryView records. Migration from legacy load
 // metadata and broader crash-recovery integration are deliberately deferred.
 func (c *collectionLoadInfoCatalog) List(ctx context.Context) ([]*viewpb.CollectionLoadConfig, error) {
-	var records []*viewpb.CollectionLoadConfig
-	err := c.storage.WalkWithPrefix(ctx, VersionedLoadInfoPrefix+"/", c.pageSize, func(key, value []byte) error {
-		info := new(viewpb.CollectionLoadConfig)
-		if err := proto.Unmarshal(value, info); err != nil {
-			return merr.Wrap(err, "decode collection load requirements")
-		}
-		expected := collectionLoadInfoVersionKey(info.GetCollectionID(), info.GetVersion())
-		if info.GetVersion() == 0 || (string(key) != expected && !strings.HasSuffix(string(key), "/"+expected)) {
-			return merr.WrapErrDataIntegrityMsg("collection load info identity does not match key %s", key)
-		}
-		records = append(records, info)
-		return nil
-	})
-	return records, err
+	return metastore.ListLoadConfigs(ctx, c.catalog)
 }
 
 // Save publishes all requirements, including partition and replica membership,
-// in one key. No legacy CollectionLoadInfo, PartitionLoadInfo or Replica is written.
+// in one record. No legacy CollectionLoadInfo, PartitionLoadInfo or Replica is written.
 func (c *collectionLoadInfoCatalog) Save(ctx context.Context, info *viewpb.CollectionLoadConfig) error {
 	if info.GetVersion() == 0 {
 		return merr.WrapErrServiceInternalMsg("cannot persist collection load info without a version")
 	}
-	value, err := proto.Marshal(info)
-	if err != nil {
-		return merr.Wrap(err, "encode collection load info")
-	}
-	return c.storage.Save(ctx, collectionLoadInfoVersionKey(info.CollectionID, info.Version), string(value))
+	return c.catalog.Update(ctx, metastore.SaveLoadConfig(info))
 }
 
+// RemoveVersions removes the versions in one write: one txn when they fit,
+// ordered chunks otherwise.
 func (c *collectionLoadInfoCatalog) RemoveVersions(ctx context.Context, collectionID int64, versions []uint64) error {
-	batch := txn.New()
-	for _, version := range versions {
-		batch.Remove(collectionLoadInfoVersionKey(collectionID, version))
-	}
-	return txn.Commit(ctx, c.storage, batch)
+	return c.catalog.Update(ctx, lo.Map(versions, func(version uint64, _ int) metastore.UpdateAction {
+		return metastore.DropLoadConfig(collectionID, version)
+	})...)
 }
 
+// RemoveCollection removes every version of the collection's load config.
 func (c *collectionLoadInfoCatalog) RemoveCollection(ctx context.Context, collectionID int64) error {
-	return c.storage.RemoveWithPrefix(ctx, fmt.Sprintf("%s/%d/", VersionedLoadInfoPrefix, collectionID))
+	return c.catalog.Update(ctx, metastore.DropLoadConfigsOfCollection(collectionID))
 }

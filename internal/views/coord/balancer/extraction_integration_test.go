@@ -66,7 +66,7 @@ func TestCoordinatorComponentsSixQNAndTwoSN(t *testing.T) {
 	require.NoError(t, err)
 	store, err := loadmgr.RecoverLoadConfigStore(ctx, loadmgrtest.Dependencies(t))
 	require.NoError(t, err)
-	catalog := queryview.NewQueryViewCatalog(nil, "coord")
+	catalog := queryview.NewQueryViewCatalog(nil)
 	var mu sync.Mutex
 	held := true
 	var pending []syncer.SyncView

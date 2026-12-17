@@ -42,7 +42,6 @@ import (
 	qvresource "github.com/milvus-io/milvus/internal/views/coord/resource"
 	"github.com/milvus-io/milvus/internal/views/coord/resourcewatermark"
 	"github.com/milvus-io/milvus/internal/views/coord/viewfeedback"
-	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
@@ -284,56 +283,44 @@ func (r *qviewsRuntime) stop() {
 	})
 }
 
-// prefetchedQueryViewCatalog serves its first ListQueryViews from a listing
-// started at construction, so QueryCoord reads its QueryViews while other
-// metadata recovers. QueryCoord writes these keys only through this catalog,
-// from the flush scheduler that registry recovery creates after listing them;
-// any write through the catalog before that discards the early listing.
+// prefetchedQueryViewCatalog serves its first ListQueryViews from an early
+// listing (see metaPrefetch), so QueryCoord reads its QueryViews while other
+// metadata recovers. QueryCoord writes these records only through this
+// catalog, from the flush scheduler that registry recovery creates after
+// listing them; any write through the catalog before that discards the
+// early listing.
 type prefetchedQueryViewCatalog struct {
 	queryview.QueryViewCatalog
-	mu       sync.Mutex
-	prefetch *conc.Future[[]*viewpb.QueryViewOfShard]
+	prefetch *metaPrefetch
 }
 
-func newPrefetchedQueryViewCatalog(ctx context.Context, catalog queryview.QueryViewCatalog) *prefetchedQueryViewCatalog {
-	return &prefetchedQueryViewCatalog{
-		QueryViewCatalog: catalog,
-		prefetch: conc.Go(func() ([]*viewpb.QueryViewOfShard, error) {
+// newPrefetchedQueryViewCatalog serves the QueryViews of prefetch, or, with
+// no prefetch, starts listing catalog now.
+func newPrefetchedQueryViewCatalog(ctx context.Context, catalog queryview.QueryViewCatalog, prefetch *metaPrefetch) *prefetchedQueryViewCatalog {
+	if prefetch == nil {
+		prefetch = &metaPrefetch{queryViews: conc.Go(func() ([]*viewpb.QueryViewOfShard, error) {
 			return catalog.ListQueryViews(ctx)
-		}),
+		})}
 	}
-}
-
-func (c *prefetchedQueryViewCatalog) takePrefetch() *conc.Future[[]*viewpb.QueryViewOfShard] {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	prefetch := c.prefetch
-	c.prefetch = nil
-	return prefetch
+	return &prefetchedQueryViewCatalog{QueryViewCatalog: catalog, prefetch: prefetch}
 }
 
 // ListQueryViews reads again when the early listing failed, as a listing
 // started now would have been attempted.
 func (c *prefetchedQueryViewCatalog) ListQueryViews(ctx context.Context) ([]*viewpb.QueryViewOfShard, error) {
-	if prefetch := c.takePrefetch(); prefetch != nil {
-		select {
-		case <-prefetch.Inner():
-			if views, err := prefetch.Await(); err == nil {
-				return views, nil
-			}
-		case <-ctx.Done():
-		}
+	if views, ok := awaitPrefetch(ctx, c.prefetch.takeQueryViews()); ok {
+		return views, nil
 	}
 	return c.QueryViewCatalog.ListQueryViews(ctx)
 }
 
 func (c *prefetchedQueryViewCatalog) SaveQueryViews(ctx context.Context, views []*viewpb.QueryViewOfShard) error {
-	c.takePrefetch()
+	c.prefetch.release()
 	return c.QueryViewCatalog.SaveQueryViews(ctx, views)
 }
 
 func newDefaultQViewsRuntimeDependencies(
-	metaKV kv.MetaKv,
+	loadInfoCatalog queryview.CollectionLoadInfoCatalog,
 	queryViewCatalog queryview.QueryViewCatalog,
 	etcdCli *clientv3.Client,
 	resourceGroupManager nodeview.ResourceGroupStatePublisher,
@@ -356,7 +343,7 @@ func newDefaultQViewsRuntimeDependencies(
 	deps := qviewsRuntimeDependencies{
 		pchannels: channel.GetClusterChannels(channel.OptIncludeUnavailableInReplication()).Channels,
 		loadConfigDependencies: loadmgr.LoadConfigStoreDependencies{
-			Catalog: queryview.NewCollectionLoadInfoCatalog(metaKV),
+			Catalog: loadInfoCatalog,
 			AllocateVersion: func(ctx context.Context) (uint64, error) {
 				response, err := mixCoord.AllocID(ctx, &rootcoordpb.AllocIDRequest{Count: 1})
 				if err = merr.CheckRPCCall(response, err); err != nil {
