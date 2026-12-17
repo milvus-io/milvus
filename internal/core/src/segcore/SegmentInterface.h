@@ -892,7 +892,9 @@ class SegmentInternalInterface : public SegmentInterface {
      * @return All candidates offsets.
      */
     virtual std::pair<std::vector<OffsetMap::OffsetType>, bool>
-    find_first_n(int64_t limit, const BitsetTypeView& bitset) const = 0;
+    find_first_n(int64_t limit,
+                 const BitsetTypeView& bitset,
+                 milvus::OpContext* op_ctx) const = 0;
 
     /**
      * Element-level version of find_first_n.
@@ -906,13 +908,14 @@ class SegmentInternalInterface : public SegmentInterface {
      *   - vector of element_indices per doc (element_indices[i] for doc_offsets[i])
      *   - has_more_result flag
      */
-    virtual std::
-        tuple<std::vector<int64_t>, std::vector<std::vector<int32_t>>, bool>
-        find_first_n_element(
-            int64_t limit,
-            const BitsetTypeView& element_bitset,
-            const IStructElementOffsets* struct_element_offsets,
-            const std::optional<QueryIteratorCursor>& cursor) const = 0;
+    virtual std::tuple<std::vector<int64_t>,
+                       std::vector<std::vector<int32_t>>,
+                       bool>
+    find_first_n_element(int64_t limit,
+                         const BitsetTypeView& element_bitset,
+                         const IStructElementOffsets* struct_element_offsets,
+                         const std::optional<QueryIteratorCursor>& cursor,
+                         milvus::OpContext* op_ctx) const = 0;
 
     void
     FillTargetEntryDirectly(

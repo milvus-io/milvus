@@ -289,7 +289,7 @@ ExecPlanNodeVisitor::visit(RetrievePlanNode& node) {
     query_context->set_read_snapshot(snapshot);
 
     // Set op context to query context
-    auto op_context = milvus::OpContext(cancel_token_);
+    auto op_context = milvus::OpContext(cancel_token_, retrieve_sequence_);
     op_context.runtime_load_priority = milvus::kUrgentRuntimeLoadPriority;
     query_context->set_op_context(&op_context);
 
@@ -302,7 +302,7 @@ ExecPlanNodeVisitor::visit(RetrievePlanNode& node) {
 void
 ExecPlanNodeVisitor::setupRetrieveResult(
     const milvus::RowVectorPtr& result,
-    const OpContext& op_context,
+    OpContext& op_context,
     const RetrievePlanNode& node,
     RetrieveResult& tmp_retrieve_result,
     const segcore::SegmentInternalInterface* segment,
@@ -345,13 +345,15 @@ ExecPlanNodeVisitor::setupRetrieveResult(
                 segment->find_first_n_element(node.limit_,
                                               view,
                                               struct_element_offsets.get(),
-                                              node.query_iterator_cursor_);
+                                              node.query_iterator_cursor_,
+                                              &op_context);
             tmp_retrieve_result.result_offsets_ = std::move(doc_offsets);
             tmp_retrieve_result.element_indices_ = std::move(element_indices);
             tmp_retrieve_result.has_more_result = has_more;
         } else {
             tracer::AutoSpan _("Find Limit Pk", tracer::GetRootSpan());
-            auto results_pair = segment->find_first_n(node.limit_, view);
+            auto results_pair =
+                segment->find_first_n(node.limit_, view, &op_context);
             tmp_retrieve_result.result_offsets_ = std::move(results_pair.first);
             tmp_retrieve_result.has_more_result = results_pair.second;
         }
