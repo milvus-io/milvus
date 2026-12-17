@@ -374,7 +374,7 @@ func TestSegmentResourceBaseReuseCoverage(t *testing.T) {
 				}
 				f.registerMock.UnPatch()
 				var registrations atomic.Int32
-				mockey.Mock((*fakeTransformLogBuffer).RegisterSegment).To(func(_ *fakeTransformLogBuffer, _ context.Context, _ TransformSegment) (TransformRegistration, error) {
+				mockey.Mock((*fakeTransformLogBuffer).RegisterSegment).To(func(_ *fakeTransformLogBuffer, _ context.Context, _ string, _ TransformSegment) (TransformRegistration, error) {
 					if registrations.Add(1) == 1 {
 						return first, nil
 					}
@@ -453,7 +453,7 @@ func TestSegmentResourceReadReuseRequiresViewCursor(t *testing.T) {
 				first := newFakeTransformRegistration()
 				first.appliedTimeTick.Store(tc.applied)
 				registered := make(chan struct{})
-				f.registerMock.To(func(_ *fakeTransformLogBuffer, _ context.Context, segment TransformSegment) (TransformRegistration, error) {
+				f.registerMock.To(func(_ *fakeTransformLogBuffer, _ context.Context, _ string, segment TransformSegment) (TransformRegistration, error) {
 					if segment.TransformStartAfterTimeTick() == 50 {
 						close(registered)
 						return first, nil
@@ -503,7 +503,7 @@ func TestSegmentResourceCursorAdvancesDuringSelection(t *testing.T) {
 		b.view.req.Meta.TransformStartAfterTimetick = 80
 		reg := newFakeTransformRegistration()
 		reg.appliedTimeTick.Store(79)
-		base := &segmentBase{segment: &fakeTransformSegment{startAfter: 50}, registration: reg, caughtUp: true}
+		base := &segmentBase{segment: &fakeTransformSegment{startAfter: 50}, vchannel: testVChannel, registration: reg, caughtUp: true}
 		read := &preparedSegmentRead{schema: 1, load: 1, manifest: 1, base: base, read: &resourceTestRead{}}
 		f.r.reads = []*preparedSegmentRead{read}
 		snapshot := f.snapshot(1)
@@ -524,7 +524,7 @@ func TestSegmentResourceRotationStillPublishesLaterReads(t *testing.T) {
 	runResourceSchedulingTest(t, "a rotating turn publishes reads beyond the selected binding", func(t *testing.T, f *resourceSchedulingFixture) {
 		ready := f.addBinding(2)
 		ready.manifest = 1
-		f.r.reads = []*preparedSegmentRead{{schema: 2, load: 1, manifest: 1, base: &segmentBase{caughtUp: true}}}
+		f.r.reads = []*preparedSegmentRead{{schema: 2, load: 1, manifest: 1, base: &segmentBase{vchannel: testVChannel, caughtUp: true}}}
 		f.r.prioritySelections = 8
 		selected, _ := f.r.nextBindingLocked()
 		require.Same(t, f.r.bindings[0], selected)
@@ -542,7 +542,7 @@ func TestSegmentResourceRefreshesBehindViewCursor(t *testing.T) {
 		first := newFakeTransformRegistration()
 		first.appliedTimeTick.Store(50)
 		close(first.waitCh)
-		f.registerMock.To(func(_ *fakeTransformLogBuffer, _ context.Context, segment TransformSegment) (TransformRegistration, error) {
+		f.registerMock.To(func(_ *fakeTransformLogBuffer, _ context.Context, _ string, segment TransformSegment) (TransformRegistration, error) {
 			start := segment.TransformStartAfterTimeTick()
 			if start < retentionStart.Load() {
 				return nil, merr.ErrServiceInternal
@@ -694,7 +694,7 @@ func TestMetadataFetchDoesNotFailCaughtUpExternalRead(t *testing.T) {
 			cached.LoadInfo.TransformStartAfterTimetick = 100
 			f.r.snapshot = &cached
 			reg := newFakeTransformRegistration()
-			base := &segmentBase{segment: &fakeTransformSegment{startAfter: 100}, registration: reg, caughtUp: !tc.publish}
+			base := &segmentBase{segment: &fakeTransformSegment{startAfter: 100}, vchannel: testVChannel, registration: reg, caughtUp: !tc.publish}
 			read := &preparedSegmentRead{schema: 1, load: 1, manifest: 7, snapshot: &cached, base: base, read: &resourceTestRead{}}
 			f.r.reads = []*preparedSegmentRead{read}
 			f.getMock.To(func(*resourceTestMetadata, context.Context, int64, int64) (SegmentLoadInfoSnapshot, error) {

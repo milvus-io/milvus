@@ -37,7 +37,13 @@ func (r *segmentResource) beginPreparationLocked(b *segmentBinding, snapshot *Se
 	a := &segmentPreparation{resource: r, binding: b, collection: b.view.collection, permit: permit}
 	a.replay = b.view.buffer.Clone()
 	// Published reads may outlive the attempt and its original binding.
-	a.target = preparedSegmentRead{schema: b.view.req.Meta.GetSchemaVersion(), load: b.view.req.Meta.GetLoadInfoVersion(), manifest: snapshotManifestVersion(*snapshot), snapshot: snapshot}
+	a.target = preparedSegmentRead{
+		vchannel: b.view.req.Meta.GetVchannel(),
+		schema:   b.view.req.Meta.GetSchemaVersion(),
+		load:     b.view.req.Meta.GetLoadInfoVersion(),
+		manifest: snapshotManifestVersion(*snapshot),
+		snapshot: snapshot,
+	}
 	r.preparing = a
 	b.view.operationRefs++
 	r.operations.Add(1)
@@ -179,7 +185,7 @@ func (a *segmentPreparation) prepare(schedulerCtx context.Context) {
 	m.mu.Lock()
 	_, viewCursor := a.updateDemandLocked()
 	if err = ctx.Err(); err == nil {
-		a.target.base, req.Reuse = r.findCompatibleBaseLocked(req.LoadInfo, a.collection, viewCursor)
+		a.target.base, req.Reuse = r.findCompatibleBaseLocked(a.target.vchannel, req.LoadInfo, a.collection, viewCursor)
 		if a.target.base != nil {
 			a.target.base.operationRefs++
 			req.Base = a.target.base.segment
@@ -290,7 +296,7 @@ func (a *segmentPreparation) completeOnce(err error) {
 			// TODO: Drop this wrapper once the loader contract guarantees the certified transform cursor.
 			segment := &transformStartSegment{TransformSegment: a.result.Base, startAfter: a.target.snapshot.LoadInfo.GetTransformStartAfterTimetick()}
 			ctx, cancel := context.WithCancel(r.ctx) // #nosec G118 -- The base owns cancellation until retirement or resource shutdown.
-			catchup = &segmentBase{segment: segment, snapshot: *a.target.snapshot, ctx: ctx, cancel: cancel, catchupRunning: true}
+			catchup = &segmentBase{vchannel: a.target.vchannel, segment: segment, snapshot: *a.target.snapshot, ctx: ctx, cancel: cancel, catchupRunning: true}
 			r.bases = append(r.bases, catchup)
 			r.operations.Add(1)
 			a.result.Base = nil

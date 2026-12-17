@@ -54,7 +54,7 @@ func (l physicalSegmentLoader) PrepareLoad(ctx context.Context, req qnview.LoadR
 	if existing != nil {
 		p.plan, err = l.loader.PrepareRead(ctx, existing, req.Reuse, info, collection)
 	} else {
-		err = l.prepareBase(ctx, collection, p)
+		err = l.prepareBase(ctx, collection, req.Reuse, p)
 	}
 	if err != nil {
 		return nil, err
@@ -62,7 +62,7 @@ func (l physicalSegmentLoader) PrepareLoad(ctx context.Context, req qnview.LoadR
 	return p, nil
 }
 
-func (l physicalSegmentLoader) prepareBase(ctx context.Context, collection *segments.Collection, p *physicalLoadPlan) error {
+func (l physicalSegmentLoader) prepareBase(ctx context.Context, collection *segments.Collection, reuse segments.ReadState, p *physicalLoadPlan) error {
 	p.cleanupCtx = context.WithoutCancel(ctx)
 	prepared := false
 	defer func() {
@@ -78,7 +78,12 @@ func (l physicalSegmentLoader) prepareBase(ctx context.Context, collection *segm
 	if err != nil {
 		return err
 	}
-	p.plan, err = l.loader.PrepareBase(ctx, p.newSegment, p.info)
+	if reuse != nil {
+		p.sharedColumns = true
+		p.plan, err = l.loader.PrepareBaseFromRead(ctx, p.newSegment, reuse, p.info)
+	} else {
+		p.plan, err = l.loader.PrepareBase(ctx, p.newSegment, p.info)
+	}
 	prepared = err == nil
 	return err
 }

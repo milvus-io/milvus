@@ -44,6 +44,7 @@ func TestProgress(t *testing.T) {
 	up := func(replica int64, channel string, version uint64) {
 		stats[qviews.ShardID{ReplicaID: replica, VChannel: channel}] = &coordview.ShardStats{UpVersion: &qviews.QueryViewVersion{}, UpLoadInfoVersion: version}
 	}
+	require.True(t, SplitReady(store, &coordview.ShardViewRegistry{}, 1, channels, qviews.DataVersion{}, true))
 	require.Nil(t, check(t, 0).Config)
 	require.NoError(t, store.Put(ctx, cfg))
 	version := store.GetConfigVersion(1)
@@ -55,6 +56,17 @@ func TestProgress(t *testing.T) {
 	check(t, 50) // Preparing, without UpVersion.
 	up(10, "v1", version)
 	check(t, 100)
+	ready := func(prewarm bool, dv qviews.DataVersion) bool {
+		return SplitReady(store, &coordview.ShardViewRegistry{}, 1, channels, dv, prewarm)
+	}
+	require.True(t, ready(false, qviews.DataVersion{}))
+	require.False(t, ready(true, qviews.DataVersion{}))
+	for _, channel := range channels {
+		stats[qviews.ShardID{ReplicaID: 10, VChannel: channel}].UpSplitPrewarm = true
+	}
+	require.True(t, ready(true, qviews.DataVersion{}))
+	require.False(t, ready(false, qviews.DataVersion{}))
+	require.False(t, ready(true, qviews.DataVersion{CompactVersion: 1}))
 	// Load completion alone must not acknowledge a schema handoff.
 	require.False(t, GetAtSchemaVersion(store, &coordview.ShardViewRegistry{}, 1, channels, 2).Ready())
 	stats[qviews.ShardID{ReplicaID: 10, VChannel: "v0"}].UpSchemaVersion = 2

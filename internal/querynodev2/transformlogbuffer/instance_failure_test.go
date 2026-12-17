@@ -51,11 +51,11 @@ func TestTransformApplyFailureIsIsolatedToPhysicalInstance(t *testing.T) {
 					emit(60)
 				}
 				stream.emit(wal.TransformLogStreamEvent{VChannel: "v1", SyncUp: &wal.TransformLogSyncUp{TimeTick: 50}})
-				a, err := buffer.RegisterSegment(ctx, broken)
+				a, err := buffer.RegisterSegment(ctx, broken.VChannel(), broken)
 				require.NoError(t, err)
 				defer a.Unregister()
 				healthy := &fakeSegment{id: 2, vchannel: "v1", startAfter: 50}
-				b, err := buffer.RegisterSegment(ctx, healthy)
+				b, err := buffer.RegisterSegment(ctx, healthy.VChannel(), healthy)
 				require.NoError(t, err)
 				defer b.Unregister()
 				require.NoError(t, b.WaitCatchup(ctx))
@@ -73,7 +73,7 @@ func TestTransformApplyFailureIsIsolatedToPhysicalInstance(t *testing.T) {
 
 				// A later instance of the same logical Segment replays independently.
 				replacement := &fakeSegment{id: 1, vchannel: "v1", startAfter: 50}
-				c, err := buffer.RegisterSegment(ctx, replacement)
+				c, err := buffer.RegisterSegment(ctx, replacement.VChannel(), replacement)
 				require.NoError(t, err)
 				defer c.Unregister()
 				require.NoError(t, c.WaitCatchup(ctx))
@@ -116,7 +116,7 @@ func TestTransformCancellationDoesNotPoisonReplacement(t *testing.T) {
 		stream := streams.stream("v1")
 		stream.emit(wal.TransformLogStreamEvent{VChannel: "v1", SyncUp: &wal.TransformLogSyncUp{TimeTick: 50}})
 		old := &fakeSegment{id: 1, vchannel: "v1", startAfter: 50}
-		reg, err := buffer.RegisterSegment(ctx, old)
+		reg, err := buffer.RegisterSegment(ctx, old.VChannel(), old)
 		require.NoError(t, err)
 		defer reg.Unregister()
 		require.NoError(t, reg.WaitCatchup(ctx))
@@ -153,7 +153,7 @@ func TestTransformCancellationDoesNotPoisonReplacement(t *testing.T) {
 			t.Fatal("released before in-flight Apply returned")
 		default:
 		}
-		next, err := buffer.RegisterSegment(ctx, &fakeSegment{id: 1, vchannel: "v1", startAfter: 50})
+		next, err := buffer.RegisterSegment(ctx, "v1", &fakeSegment{id: 1, vchannel: "v1", startAfter: 50})
 		require.NoError(t, err)
 		defer next.Unregister()
 		require.NoError(t, next.WaitCatchup(ctx))
@@ -188,7 +188,7 @@ func TestLateTransformFailureDoesNotPoisonSameIDInstance(t *testing.T) {
 		stream := streams.stream("v1")
 		stream.emit(wal.TransformLogStreamEvent{VChannel: "v1", SyncUp: &wal.TransformLogSyncUp{TimeTick: 50}})
 		old := &fakeSegment{id: 1, vchannel: "v1", startAfter: 50}
-		reg, err := buffer.RegisterSegment(ctx, old)
+		reg, err := buffer.RegisterSegment(ctx, old.VChannel(), old)
 		require.NoError(t, err)
 		defer reg.Unregister()
 		require.NoError(t, reg.WaitCatchup(ctx))
@@ -214,7 +214,7 @@ func TestLateTransformFailureDoesNotPoisonSameIDInstance(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatal("old Apply did not start")
 		}
-		next, err := buffer.RegisterSegment(ctx, &fakeSegment{id: 1, vchannel: "v1", startAfter: 50})
+		next, err := buffer.RegisterSegment(ctx, "v1", &fakeSegment{id: 1, vchannel: "v1", startAfter: 50})
 		require.NoError(t, err)
 		defer next.Unregister()
 		require.NoError(t, next.WaitCatchup(ctx))

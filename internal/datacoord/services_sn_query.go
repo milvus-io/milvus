@@ -85,13 +85,10 @@ func (s *Server) GetStreamingNodeQueryViewResources(ctx context.Context, req *da
 			resp.Status = merr.Status(merr.WrapErrSegmentNotFound(segmentID, "missing segment info for data view"))
 			return resp, nil
 		}
-		if segment.GetInsertChannel() != "" && segment.GetInsertChannel() != req.GetVchannel() {
-			resp.Status = merr.Status(merr.WrapErrServiceInternalMsg(
-				"segment channel mismatch, segmentID=%d, expected=%s, actual=%s",
-				segment.GetID(),
-				req.GetVchannel(),
-				segment.GetInsertChannel(),
-			))
+		// Membership belongs to the requested DataView. The current insert channel
+		// can name the source during prewarm or the target during source recovery.
+		if segment.GetCollectionID() != req.GetCollectionId() {
+			resp.Status = merr.Status(merr.WrapErrDataIntegrityMsg("segment %d belongs to collection %d, required %d", segmentID, segment.GetCollectionID(), req.GetCollectionId()))
 			return resp, nil
 		}
 		manifestPath := segment.GetManifestPath()

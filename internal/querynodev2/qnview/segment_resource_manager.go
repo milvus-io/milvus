@@ -101,6 +101,7 @@ type segmentBinding struct {
 }
 
 type preparedSegmentRead struct {
+	vchannel string
 	schema   int32
 	load     uint64
 	manifest int64
@@ -115,6 +116,7 @@ type segmentMetadataFetch struct {
 }
 
 type segmentBase struct {
+	vchannel       string
 	ctx            context.Context
 	cancel         context.CancelFunc
 	anchor         *preparedSegmentRead
@@ -787,6 +789,13 @@ func (r *segmentResource) nextBindingLocked() (*segmentBinding, time.Time) {
 
 func readMatchesBinding(read *preparedSegmentRead, b *segmentBinding) bool {
 	// TODO: Reject schema and load version mismatches before comparing full snapshots under the manager lock.
+	vchannel := read.vchannel
+	if read.base != nil {
+		vchannel = read.base.vchannel
+	}
+	if vchannel != b.view.req.Meta.GetVchannel() {
+		return false
+	}
 	if b.manifest == 0 {
 		if read.snapshot == nil || b.snapshot == nil ||
 			!proto.Equal(read.snapshot.LoadInfo, b.snapshot.LoadInfo) ||
@@ -855,9 +864,12 @@ func (r *segmentResource) validateSnapshot(snapshot SegmentLoadInfoSnapshot) err
 	return nil
 }
 
-// canReuseLocked checks the physical row domain and the transform prefix
-// that will remain covered when the old View releases its retention pin.
-func (base *segmentBase) canReuseLocked(info *querypb.SegmentLoadInfo, external bool, viewCursor uint64) bool {
+// canReuseLocked checks the vchannel delete domain, physical row domain, and
+// the transform prefix that remains covered when the old View releases its pin.
+func (base *segmentBase) canReuseLocked(vchannel string, info *querypb.SegmentLoadInfo, external bool, viewCursor uint64) bool {
+	if base.vchannel != vchannel {
+		return false
+	}
 	start, next := base.segment.TransformStartAfterTimeTick(), info.GetTransformStartAfterTimetick()
 	if base.catchupErr != nil || start > next {
 		return false
@@ -873,6 +885,17 @@ func (base *segmentBase) canReuseLocked(info *querypb.SegmentLoadInfo, external 
 		required = next
 	}
 	return base.coversViewCursorLocked(required)
+}
+
+// canShareColumnsLocked reports whether an existing base in another vchannel
+// can donate immutable column data while the target initializes its own delete
+// record and historical deltalogs.
+func (base *segmentBase) canShareColumnsLocked(info *querypb.SegmentLoadInfo, external bool) bool {
+	if base.segment.TransformStartAfterTimeTick() > info.GetTransformStartAfterTimetick() {
+		return false
+	}
+	sameManifest := info.GetManifestPath() != "" && packed.SameManifestPath(base.snapshot.LoadInfo.GetManifestPath(), info.GetManifestPath())
+	return sameManifest || (!external && base.snapshot.LoadInfo.GetNumOfRows() == info.GetNumOfRows())
 }
 
 // Invalid index metadata affects all consumers of this snapshot. Opening the manifest can still be retried.
@@ -943,17 +966,25 @@ func (r *segmentResource) resolveLoadInfo(ctx context.Context, collection Collec
 	return info, ownedManifest, nil
 }
 
-// findCompatibleBaseLocked selects without retaining. The caller holds
-// manager.mu and must establish any needed operation/read references before
-// unlocking if another reconcile can run while the result is in use.
-func (r *segmentResource) findCompatibleBaseLocked(info *querypb.SegmentLoadInfo, collection CollectionRuntime, viewCursor uint64) (*segmentBase, segments.ReadState) {
+// findCompatibleBaseLocked selects without retaining. When no base in vchannel
+// matches, it returns (nil, sharedColumns) if another vchannel's base can donate
+// immutable columns. The caller holds manager.mu and must establish any needed
+// operation/read references before unlocking.
+func (r *segmentResource) findCompatibleBaseLocked(vchannel string, info *querypb.SegmentLoadInfo, collection CollectionRuntime, viewCursor uint64) (*segmentBase, segments.ReadState) {
 	var base *segmentBase
-	var reuse segments.ReadState
+	var reuse, sharedColumns segments.ReadState
 	external := typeutil.IsExternalCollection(collection.Schema())
 	for _, candidate := range r.bases {
-		if candidate.canReuseLocked(info, external, viewCursor) {
+		if candidate.canReuseLocked(vchannel, info, external, viewCursor) {
 			base = candidate
 			break
+		}
+		if candidate.vchannel != vchannel && sharedColumns == nil && candidate.canShareColumnsLocked(info, external) {
+			for _, read := range r.reads {
+				if read.base == candidate {
+					sharedColumns = read.read
+				}
+			}
 		}
 	}
 	if base != nil {
@@ -962,13 +993,14 @@ func (r *segmentResource) findCompatibleBaseLocked(info *querypb.SegmentLoadInfo
 				reuse = read.read
 			}
 		}
+		return base, reuse
 	}
-	return base, reuse
+	return nil, sharedColumns
 }
 
 func (r *segmentResource) catchup(base *segmentBase, replay *typeutil.SharedReference[replayRange]) {
 	defer r.operations.Done()
-	reg, err := r.manager.buffer.RegisterSegment(base.ctx, base.segment)
+	reg, err := r.manager.buffer.RegisterSegment(base.ctx, base.vchannel, base.segment)
 	replay.Close() // A successful registration now pins its own replay cursor.
 	if err == nil {
 		err = reg.WaitCatchup(base.ctx)
@@ -1191,6 +1223,10 @@ func (m *SegmentResourceManager) WaitTransformVisible(ctx context.Context, key q
 		m.mu.Unlock()
 		return viewerror.NewViewNotFound("query view %s is not found", key.String())
 	}
+	if v.failed || qviews.IsStandbySplitViewMeta(v.req.Meta) {
+		m.mu.Unlock()
+		return viewerror.NewViewInvalidated("query view %s is unavailable for queries", key.String())
+	}
 	if v.buffer == nil {
 		m.mu.Unlock()
 		return viewerror.NewViewInvalidated("query view %s is not ready", key.String())
@@ -1238,7 +1274,7 @@ func (r *segmentResource) pruneReadsLocked() []segments.ReadState {
 			continue
 		}
 		for _, b := range r.bindings {
-			if b.prepared == nil && !b.view.failed && (b.view.collection == nil || !typeutil.IsExternalCollection(b.view.collection.Schema()) || b.manifest == 0 || b.manifest == read.manifest) {
+			if b.prepared == nil && base.vchannel == b.view.req.Meta.GetVchannel() && !b.view.failed && (b.view.collection == nil || !typeutil.IsExternalCollection(b.view.collection.Schema()) || b.manifest == 0 || b.manifest == read.manifest) {
 				keep[read] = true
 				break
 			}
@@ -1250,7 +1286,7 @@ func (r *segmentResource) pruneReadsLocked() []segments.ReadState {
 			continue
 		}
 		for _, b := range r.bindings {
-			if read.schema == b.view.req.Meta.GetSchemaVersion() && read.load == b.view.req.Meta.GetLoadInfoVersion() {
+			if read.base.vchannel == b.view.req.Meta.GetVchannel() && read.schema == b.view.req.Meta.GetSchemaVersion() && read.load == b.view.req.Meta.GetLoadInfoVersion() {
 				keep[read] = true
 			}
 		}

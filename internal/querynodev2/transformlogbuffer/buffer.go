@@ -118,15 +118,26 @@ func (b *Buffer) Bind(view *qviews.QueryViewAtQueryNode) (qnview.TransformLogGua
 	if channel == "" {
 		return nil, wal.ErrTransformLogInvalidReadOption
 	}
+	ss := meta.GetSplitSource()
+	parentVC, switchTick := ss.GetParentVchannel(), ss.GetSwitchTimetick()
+	var cleanup func()
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	buf := b.channels[channel]
 	if buf == nil {
 		buf = newVChannelBuffer(b, funcutil.ToPhysicalChannel(channel), channel, start)
+		if parentVC != "" {
+			buf.initSplitSource(parentVC, switchTick, start)
+		}
 		b.channels[channel] = buf
 	}
 	if err := buf.acquireLocked(start); err != nil {
+		b.mu.Unlock()
 		return nil, err
+	}
+	cleanup = buf.configureSplitSourceLocked(parentVC, switchTick)
+	b.mu.Unlock()
+	if cleanup != nil {
+		cleanup()
 	}
 	return &guard{buffer: buf, startFrom: start}, nil
 }
@@ -143,15 +154,15 @@ func (b *Buffer) Acquire(ctx context.Context, view *qviews.QueryViewAtQueryNode)
 	return g, nil
 }
 
-func (b *Buffer) RegisterSegment(ctx context.Context, segment qnview.TransformSegment) (qnview.TransformRegistration, error) {
-	if segment == nil || segment.VChannel() == "" {
+func (b *Buffer) RegisterSegment(ctx context.Context, vchannel string, segment qnview.TransformSegment) (qnview.TransformRegistration, error) {
+	if segment == nil || vchannel == "" {
 		return nil, wal.ErrTransformLogInvalidReadOption
 	}
 	b.mu.Lock()
-	buf := b.channels[segment.VChannel()]
+	buf := b.channels[vchannel]
 	b.mu.Unlock()
 	if buf == nil {
-		return nil, merr.WrapErrServiceInternalMsg("transform log buffer for vchannel %q is not acquired", segment.VChannel())
+		return nil, merr.WrapErrServiceInternalMsg("transform log buffer for vchannel %q is not acquired", vchannel)
 	}
 	return buf.registerSegment(ctx, segment)
 }
@@ -243,35 +254,52 @@ func (b *Buffer) getOrCreateStreamLocked(ctx context.Context, pchannel string) (
 	state := &streamState{
 		pchannel: pchannel,
 		stream:   stream,
-		refs:     make(map[string]*vchannelBuffer),
+		refs:     make(map[*vchannelBuffer]struct{}),
 	}
 	b.streamsByPChannel[pchannel] = state
 	return state, nil
 }
 
-func (b *Buffer) removeLocked(vchannel string, buf *vchannelBuffer) wal.TransformLogStream {
-	if b.channels[vchannel] == buf {
-		delete(b.channels, vchannel)
+func (b *Buffer) detachStreamRefLocked(pchannel string, buf *vchannelBuffer) wal.TransformLogStream {
+	if pchannel == "" {
+		return nil
 	}
-	if state := b.streamsByPChannel[buf.pchannel]; state != nil {
-		delete(state.refs, vchannel)
+	if state := b.streamsByPChannel[pchannel]; state != nil {
+		delete(state.refs, buf)
 		if len(state.refs) == 0 {
-			delete(b.streamsByPChannel, buf.pchannel)
+			delete(b.streamsByPChannel, pchannel)
 			return state.stream
 		}
 	}
 	return nil
 }
 
+func (b *Buffer) removeLocked(vchannel string, buf *vchannelBuffer) []wal.TransformLogStream {
+	if b.channels[vchannel] == buf {
+		delete(b.channels, vchannel)
+	}
+	var toClose []wal.TransformLogStream
+	if s := b.detachStreamRefLocked(buf.pchannel, buf); s != nil {
+		toClose = append(toClose, s)
+	}
+	if buf.sourcePChannel != "" && buf.sourcePChannel != buf.pchannel {
+		if s := b.detachStreamRefLocked(buf.sourcePChannel, buf); s != nil {
+			toClose = append(toClose, s)
+		}
+	}
+	return toClose
+}
+
 type streamState struct {
 	pchannel string
 	stream   wal.TransformLogStream
-	refs     map[string]*vchannelBuffer
+	refs     map[*vchannelBuffer]struct{}
 }
 
 type bufEventHandler struct {
 	buffer *vchannelBuffer
 	stream wal.TransformLogStream
+	source bool
 }
 
 func (h bufEventHandler) Handle(event wal.TransformLogStreamEvent) {
@@ -282,7 +310,11 @@ func (h bufEventHandler) Handle(event wal.TransformLogStreamEvent) {
 			mlog.Int64("subscriptionID", event.SubscriptionID),
 			mlog.Uint64("timeTick", event.Entry.GetTimeTick()),
 		)
-		h.buffer.onEntry(event.Entry)
+		if h.source {
+			h.buffer.onSourceEntry(event.Entry)
+		} else {
+			h.buffer.onEntry(event.Entry)
+		}
 	}
 	if event.SyncUp != nil {
 		mlog.Debug(context.TODO(), "querynode transform log buffer received sync-up",
@@ -291,7 +323,11 @@ func (h bufEventHandler) Handle(event wal.TransformLogStreamEvent) {
 			mlog.Int64("subscriptionID", event.SubscriptionID),
 			mlog.Uint64("timeTick", event.SyncUp.TimeTick),
 		)
-		h.buffer.onSyncUp(event.SyncUp.TimeTick)
+		if h.source {
+			h.buffer.onSourceSyncUp(event.SyncUp.TimeTick)
+		} else {
+			h.buffer.onSyncUp(event.SyncUp.TimeTick)
+		}
 	}
 }
 
@@ -310,36 +346,102 @@ type guard struct {
 	startFrom uint64
 }
 
-func (g *guard) Prepare(ctx context.Context) (bool, error) {
+func (g *guard) acquireStream(ctx context.Context, pchannel string) (*streamState, error) {
 	b := g.buffer.owner
 	b.streamMu.Lock()
 	b.mu.Lock()
-	stream, err := b.getOrCreateStreamLocked(ctx, g.buffer.pchannel)
+	stream, err := b.getOrCreateStreamLocked(ctx, pchannel)
 	if err == nil {
-		stream.refs[g.buffer.vchannel] = g.buffer
+		stream.refs[g.buffer] = struct{}{}
 	}
 	b.mu.Unlock()
 	b.streamMu.Unlock()
+	return stream, err
+}
+
+func (g *guard) Prepare(ctx context.Context) (bool, error) {
+	buf := g.buffer
+	buf.mu.Lock()
+	sourceVC := buf.sourceVChannel
+	sourcePC := buf.sourcePChannel
+	sourceDone := buf.sourceDone
+	bufErr := buf.err
+	buf.mu.Unlock()
+	if bufErr != nil {
+		return false, bufErr
+	}
+
+	// Stage 1: while SplitSource is active and not yet past switchTick, subscribe
+	// to parent source S's TransformLog.
+	if sourceVC != "" && !sourceDone {
+		sourceStream, err := g.acquireStream(ctx, sourcePC)
+		if err != nil {
+			return true, err
+		}
+		if err := sourceStream.stream.Error(); err != nil {
+			buf.fail(err)
+			return false, err
+		}
+		err = buf.ensureSourceSubscribed(ctx, sourceStream.stream)
+		if terminalErr := sourceStream.stream.Error(); terminalErr != nil {
+			buf.fail(terminalErr)
+		}
+		buf.mu.Lock()
+		if buf.err != nil {
+			err = buf.err
+		}
+		retryable := buf.err == nil
+		// Re-check current switch mode in case cutover arrived during subscribe.
+		switchTick := buf.switchTimeTick
+		sourceDone = buf.sourceDone
+		sourceDoneCh := buf.sourceDoneCh
+		buf.mu.Unlock()
+		if err != nil {
+			return retryable, err
+		}
+		// Standby prewarm (switchTick == 0): stay live on source S until cutover.
+		if switchTick == 0 {
+			return true, nil
+		}
+		// Post-cutover draining: wait for source S to reach switchTick before
+		// transitioning the tail subscription to target T_i.
+		if !sourceDone {
+			select {
+			case <-sourceDoneCh:
+			case <-ctx.Done():
+				return true, ctx.Err()
+			}
+			buf.mu.Lock()
+			bufErr = buf.err
+			buf.mu.Unlock()
+			if bufErr != nil {
+				return false, bufErr
+			}
+		}
+	}
+
+	// Stage 2 (or normal non-split view): subscribe to target T_i's TransformLog.
+	stream, err := g.acquireStream(ctx, buf.pchannel)
 	if err != nil {
 		return true, err
 	}
 	// A later reference must observe terminal failure even without a subscription.
 	if err := stream.stream.Error(); err != nil {
-		g.buffer.fail(err)
+		buf.fail(err)
 		return false, err
 	}
-	err = g.buffer.ensureSubscribed(ctx, stream.stream)
+	err = buf.ensureSubscribed(ctx, stream.stream)
 	// An already terminated stream can reject Subscribe without creating a
 	// subscription or invoking its handler Close callback.
 	if terminalErr := stream.stream.Error(); terminalErr != nil {
-		g.buffer.fail(terminalErr)
+		buf.fail(terminalErr)
 	}
-	g.buffer.mu.Lock()
-	if g.buffer.err != nil {
-		err = g.buffer.err
+	buf.mu.Lock()
+	if buf.err != nil {
+		err = buf.err
 	}
-	retryable := g.buffer.err == nil
-	g.buffer.mu.Unlock()
+	retryable := buf.err == nil
+	buf.mu.Unlock()
 	return retryable, err
 }
 
@@ -361,6 +463,16 @@ type vchannelBuffer struct {
 
 	subscribeAttempt *subscribeAttempt
 
+	// SplitSource stage-1 state (parent source S -> target T_i handoff).
+	sourceVChannel string
+	sourcePChannel string
+	switchTimeTick uint64
+	sourceReached  uint64
+	sourceDone     bool
+	sourceDoneCh   chan struct{}
+	sourceSub      wal.TransformLogSubscription
+	sourceAttempt  *subscribeAttempt
+
 	mu              sync.Mutex
 	retentionStart  atomic.Uint64
 	visibleTimeTick atomic.Uint64
@@ -375,17 +487,236 @@ type vchannelBuffer struct {
 
 func newVChannelBuffer(owner *Buffer, pchannel string, vchannel string, startFrom uint64) *vchannelBuffer {
 	b := &vchannelBuffer{
-		owner:    owner,
-		pchannel: pchannel,
-		vchannel: vchannel,
-		guards:   make(map[uint64]int),
-		live:     make(map[*registration]*registration),
-		pending:  make(map[*registration]*registration),
+		owner:        owner,
+		pchannel:     pchannel,
+		vchannel:     vchannel,
+		sourceDone:   true,
+		sourceDoneCh: make(chan struct{}),
+		guards:       make(map[uint64]int),
+		live:         make(map[*registration]*registration),
+		pending:      make(map[*registration]*registration),
 	}
+	close(b.sourceDoneCh)
 	b.retentionStart.Store(startFrom)
 	b.visibleTimeTick.Store(startFrom)
 	b.visibility.Advance(startFrom)
 	return b
+}
+
+func (b *vchannelBuffer) initSplitSource(sourceVChannel string, switchTimeTick uint64, startFrom uint64) {
+	b.sourceVChannel = sourceVChannel
+	b.sourcePChannel = funcutil.ToPhysicalChannel(sourceVChannel)
+	b.switchTimeTick = switchTimeTick
+	if switchTimeTick == 0 || startFrom < switchTimeTick {
+		b.sourceDone = false
+		b.sourceDoneCh = make(chan struct{})
+	}
+}
+
+// configureSplitSourceLocked updates stage-1 split-source cutover state when a
+// newer QueryView binds to the same vchannelBuffer. Caller holds b.owner.mu;
+// any returned cleanup closure must run after releasing locks.
+func (b *vchannelBuffer) configureSplitSourceLocked(parentVC string, switchTick uint64) func() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.sourceVChannel == "" {
+		return nil
+	}
+	if parentVC == "" {
+		if !b.sourceDone {
+			if b.sub == nil {
+				b.syncUp.Store(false)
+			}
+			return b.finishSourceLocked()
+		}
+		return nil
+	}
+	if switchTick > 0 && b.switchTimeTick == 0 {
+		b.switchTimeTick = switchTick
+		if b.sub == nil {
+			b.syncUp.Store(false)
+		}
+		if b.sourceReached >= switchTick || b.retentionStart.Load() >= switchTick {
+			return b.finishSourceLocked()
+		}
+	}
+	return nil
+}
+
+// finishSourceLocked marks stage-1 source S replay complete and detaches its
+// subscription so the caller can close it outside locks.
+func (b *vchannelBuffer) finishSourceLocked() func() {
+	if b.sourceDone {
+		return nil
+	}
+	b.sourceDone = true
+	close(b.sourceDoneCh)
+	sub := b.sourceSub
+	b.sourceSub = nil
+	attempt := b.sourceAttempt
+	sourcePC := b.sourcePChannel
+	samePC := sourcePC == b.pchannel
+	return func() {
+		if attempt != nil {
+			attempt.cancel()
+		}
+		if sub != nil {
+			_ = sub.Close()
+		}
+		if !samePC && sourcePC != "" {
+			b.owner.mu.Lock()
+			stream := b.owner.detachStreamRefLocked(sourcePC, b)
+			b.owner.mu.Unlock()
+			if stream != nil {
+				_ = stream.Close()
+			}
+		}
+	}
+}
+
+func (b *vchannelBuffer) ensureSourceSubscribed(ctx context.Context, stream wal.TransformLogStream) error {
+	b.mu.Lock()
+	if b.sourceSub != nil || b.sourceDone {
+		b.mu.Unlock()
+		return nil
+	}
+	if b.err != nil {
+		err := b.err
+		b.mu.Unlock()
+		return err
+	}
+	if b.sourceAttempt != nil {
+		attempt := b.sourceAttempt
+		b.mu.Unlock()
+		return b.waitSubscribe(ctx, attempt)
+	}
+	subscribeCtx, cancel := context.WithCancel(context.WithoutCancel(ctx)) //nolint:gosec // canceled on attempt completion or final guard release
+	attempt := &subscribeAttempt{done: make(chan struct{}), cancel: cancel}
+	b.sourceAttempt = attempt
+	startAfter := b.retentionStart.Load()
+	sourceVC := b.sourceVChannel
+	b.mu.Unlock()
+	go b.subscribeSource(subscribeCtx, stream, attempt, sourceVC, startAfter) //nolint:gosec // shared work must outlive individual request contexts
+	return b.waitSubscribe(ctx, attempt)
+}
+
+func (b *vchannelBuffer) subscribeSource(ctx context.Context, stream wal.TransformLogStream, attempt *subscribeAttempt, sourceVC string, startAfter uint64) {
+	defer attempt.cancel()
+	sub, err := stream.Subscribe(ctx, wal.TransformLogSubscriptionOption{
+		VChannel:           sourceVC,
+		StartAfterTimeTick: startAfter,
+		Handler:            bufEventHandler{buffer: b, stream: stream, source: true},
+	})
+	if streamErr := stream.Error(); streamErr != nil {
+		b.fail(streamErr)
+		if err != nil {
+			err = streamErr
+		}
+	}
+	if err != nil {
+		if isUnrecoverableSubscribeError(err) {
+			b.fail(err)
+		}
+		b.mu.Lock()
+		b.completeSourceSubscribeLocked(attempt, err)
+		b.mu.Unlock()
+		return
+	}
+
+	closeSub := false
+	b.mu.Lock()
+	err = b.err
+	if len(b.guards) == 0 || b.sourceDone {
+		err = context.Canceled
+	}
+	if err != nil {
+		closeSub = true
+		b.completeSourceSubscribeLocked(attempt, err)
+	} else {
+		b.sourceSub = sub
+		b.completeSourceSubscribeLocked(attempt, nil)
+	}
+	b.mu.Unlock()
+	if closeSub {
+		_ = sub.Close()
+	}
+}
+
+func (b *vchannelBuffer) completeSourceSubscribeLocked(attempt *subscribeAttempt, err error) {
+	if b.sourceAttempt == attempt {
+		attempt.err = err
+		b.sourceAttempt = nil
+		close(attempt.done)
+	}
+}
+
+func (b *vchannelBuffer) onSourceEntry(entry *streamingpb.TransformLogEntry) {
+	ts := entry.GetTimeTick()
+	b.mu.Lock()
+	if b.sourceDone {
+		b.mu.Unlock()
+		return
+	}
+	switchTick := b.switchTimeTick
+	if switchTick > 0 && ts > switchTick {
+		cleanup := b.finishSourceLocked()
+		b.mu.Unlock()
+		if cleanup != nil {
+			go cleanup()
+		}
+		return
+	}
+	if ts > b.sourceReached {
+		b.sourceReached = ts
+	}
+	b.mu.Unlock()
+
+	b.onEntry(entry)
+
+	if switchTick > 0 && ts >= switchTick {
+		b.mu.Lock()
+		cleanup := b.finishSourceLocked()
+		b.mu.Unlock()
+		if cleanup != nil {
+			go cleanup()
+		}
+	}
+}
+
+func (b *vchannelBuffer) onSourceSyncUp(timeTick uint64) {
+	b.mu.Lock()
+	if b.sourceDone {
+		b.mu.Unlock()
+		return
+	}
+	if timeTick > b.sourceReached {
+		b.sourceReached = timeTick
+	}
+	switchTick := b.switchTimeTick
+	if switchTick == 0 {
+		b.mu.Unlock()
+		b.onSyncUp(timeTick)
+		return
+	}
+	capped := min(timeTick, switchTick)
+	if capped > b.visibleTimeTick.Load() {
+		b.visibleTimeTick.Store(capped)
+	}
+	for _, reg := range b.live {
+		reg.publishProgress(capped)
+	}
+	for _, reg := range b.pending {
+		b.scheduleDrainLocked(reg)
+	}
+	b.visibility.Advance(capped)
+	var cleanup func()
+	if timeTick >= switchTick {
+		cleanup = b.finishSourceLocked()
+	}
+	b.mu.Unlock()
+	if cleanup != nil {
+		go cleanup()
+	}
 }
 
 type subscribeAttempt struct {
@@ -415,7 +746,7 @@ func (b *vchannelBuffer) ensureSubscribed(ctx context.Context, stream wal.Transf
 	subscribeCtx, cancel := context.WithCancel(context.WithoutCancel(ctx)) //nolint:gosec // canceled on attempt completion or final guard release
 	attempt := &subscribeAttempt{done: make(chan struct{}), cancel: cancel}
 	b.subscribeAttempt = attempt
-	startAfter := b.retentionStart.Load()
+	startAfter := max(b.retentionStart.Load(), b.switchTimeTick)
 	b.mu.Unlock()
 	go b.subscribe(subscribeCtx, stream, attempt, startAfter) //nolint:gosec // shared work must outlive individual request contexts
 	return b.waitSubscribe(ctx, attempt)
@@ -649,16 +980,28 @@ func (b *vchannelBuffer) releaseGuard(startFrom uint64) {
 	if len(b.guards) == 0 {
 		sub := b.sub
 		attempt := b.subscribeAttempt
-		stream := b.owner.removeLocked(b.vchannel, b)
+		sourceSub := b.sourceSub
+		sourceAttempt := b.sourceAttempt
+		if !b.sourceDone {
+			b.sourceDone = true
+			close(b.sourceDoneCh)
+		}
+		streams := b.owner.removeLocked(b.vchannel, b)
 		b.mu.Unlock()
 		b.owner.mu.Unlock()
 		if attempt != nil {
 			attempt.cancel()
 		}
+		if sourceAttempt != nil {
+			sourceAttempt.cancel()
+		}
 		if sub != nil {
 			_ = sub.Close()
 		}
-		if stream != nil {
+		if sourceSub != nil {
+			_ = sourceSub.Close()
+		}
+		for _, stream := range streams {
 			_ = stream.Close()
 		}
 		return
@@ -769,6 +1112,10 @@ func (b *vchannelBuffer) fail(err error) {
 		return
 	}
 	b.err = err
+	if !b.sourceDone {
+		b.sourceDone = true
+		close(b.sourceDoneCh)
+	}
 	b.visibility.Close(err)
 	regs := make([]*registration, 0, len(b.live)+len(b.pending))
 	for _, reg := range b.live {

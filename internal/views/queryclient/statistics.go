@@ -16,10 +16,12 @@ import (
 // barrierMVCC reuses Phase 1 barrier coverage; zero uses ordinary Strong sampling.
 func (c *legacyClient) Statistics(ctx context.Context, collectionID int64, req *viewpb.StatisticsRequest, barrierMVCC uint64) (count int64, err error) {
 	defer func() { err = ToMilvusError(err) }()
-	vchannels, err := c.shardResolver.ResolveVChannels(ctx, collectionID)
-	if err != nil {
-		return 0, err
-	}
+	return withReadTopology(ctx, c.shardResolver, collectionID, func(ctx context.Context, vchannels []string) (int64, error) {
+		return c.statisticsOnChannels(ctx, collectionID, req, barrierMVCC, vchannels)
+	})
+}
+
+func (c *legacyClient) statisticsOnChannels(ctx context.Context, collectionID int64, req *viewpb.StatisticsRequest, barrierMVCC uint64, vchannels []string) (int64, error) {
 	counts := make([]int64, len(vchannels))
 	group, groupCtx := errgroup.WithContext(ctx)
 	for i, channel := range vchannels {

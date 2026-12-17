@@ -20,6 +20,10 @@ type AcquireResource struct {
 	// Meta carries the complete view metadata required by resource preparation.
 	Meta           *viewpb.QueryViewMeta
 	PartitionStats []*viewpb.ClusteredPartitionStats
+	// SealedSegmentIDs lists segments already served as Sealed by QueryNodes in
+	// this QueryView when Meta.SplitSource is set, allowing cross-PChannel shadow
+	// growing segments to be retired immediately on cutover/draining handoff.
+	SealedSegmentIDs []int64
 
 	// OnReady is called when resource preparation completes successfully.
 	// Must NOT be called synchronously during Acquire.
