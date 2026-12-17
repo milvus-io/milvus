@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"sync"
+	"time"
 
 	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
@@ -327,14 +328,14 @@ type hedgedStream[T any] struct {
 	published *ShardPlan
 }
 
-func startStreamRace[T any](ctx context.Context, a *plannedShard, h *hedgeRound, open streamOpener[T], published *ShardPlan) (*hedgedStream[T], error) {
+func startStreamRace[T any](ctx context.Context, primary *plannedShard, h *hedgeRound, open streamOpener[T], published *ShardPlan) (*hedgedStream[T], error) {
 	pending := &hedgedStream[T]{
 		demand: make(chan struct{}), done: make(chan attemptResult[firstResult[T]], 1), published: published,
 	}
 	opened := make(chan struct{}, 2)
 	done := pending.done
 	go func() {
-		done <- raceAttempts(ctx, a, h, func(ctx context.Context, a *plannedShard) attemptResult[firstResult[T]] {
+		done <- raceAttempts(ctx, primary, h, func(ctx context.Context, a *plannedShard) attemptResult[firstResult[T]] {
 			result := attemptResult[firstResult[T]]{plan: a.plan}
 			streams, err := open(ctx, a)
 			if err != nil {
@@ -342,11 +343,20 @@ func startStreamRace[T any](ctx context.Context, a *plannedShard, h *hedgeRound,
 				return result
 			}
 			stream := streams[0]
+			// Other vchannels may still be opening. Stop before publishing
+			// readiness, and never rearm a timer that already fired.
+			openedAt := time.Now()
+			remaining := h.deadline.Sub(openedAt)
+			paused := a == primary && remaining > 0 && h.timer.Stop()
 			opened <- struct{}{}
 			select {
 			case <-ctx.Done():
 				err = ctx.Err()
 			case <-pending.demand:
+				result.idle = time.Since(openedAt)
+				if paused {
+					h.timer.Reset(remaining)
+				}
 				// Close must also wake children whose Recv waits for Close.
 				closed := make(chan struct{})
 				stop := context.AfterFunc(ctx, func() {

@@ -62,7 +62,7 @@ func hedgingClient(t *testing.T, svc *legacyServiceClient, alternative bool) (*s
 			plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: req.GetLegacySearchRequest()}
 		}
 		plan.Version.QueryVersion = id.ReplicaID
-		return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}, HasAlternativeReplica: alternative}, nil
+		return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}, RoutingHints: &viewpb.QueryRoutingHints{HasAlternativeReplica: alternative}}, nil
 	}}
 	client := newLegacyClient(ViewQueryClientConfig{HedgingConfig: testHedging}, planner, svc, nil).shardClient
 	t.Cleanup(client.Close)
@@ -260,6 +260,7 @@ func TestHedgeSuppression(t *testing.T) {
 					client.hedging.completed(key, 3*time.Second, true, false, false)
 				case "topology-change":
 					source := client.queryPlanClient.(*legacyPlanClient)
+					client.queryPlanClient = &walPlanClient{legacyPlanClient: source}
 					get := source.getQueryPlan
 					source.getQueryPlan = func(ctx context.Context, vc string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 						resp, err := get(ctx, vc, req)
@@ -269,12 +270,15 @@ func TestHedgeSuppression(t *testing.T) {
 						return resp, err
 					}
 				}
+				sent := hedgeCount("sent")
 				plan, err := client.Query(t.Context(), &ShardQueryRequest{VChannel: "a", Req: &internalpb.RetrieveRequest{}, Reducer: newLegacyQueryCollector()})
 				require.NoError(t, err)
 				require.EqualValues(t, 1, plan.ShardID.ReplicaID)
 				if scenario == "topology-change" {
 					require.EqualValues(t, 2, plans.Load())
 					require.Equal(t, 1.0, hedgeCount("skipped_no_replica")-missing)
+					require.Equal(t, sent, hedgeCount("sent"))
+					require.Nil(t, client.hedging.bucket(key).keys[key].outcomes)
 				} else {
 					require.EqualValues(t, 1, plans.Load())
 				}
@@ -330,7 +334,7 @@ func TestHedgeTwoStageIsolation(t *testing.T) {
 					resp, err := get(ctx, vc, req)
 					plan := twoStageResponse(t, qviews.FromProtoShardID(resp.Primary.Plan.ShardId))
 					plan.Primary.Plan.WorkNodes = plan.Primary.Plan.WorkNodes[:1]
-					plan.HasAlternativeReplica = true
+					plan.RoutingHints = &viewpb.QueryRoutingHints{HasAlternativeReplica: true}
 					return plan, err
 				}
 				collector := &recordingSearchResultReducer{}
@@ -359,7 +363,7 @@ func TestHedgeBudgetSurvivesRetryRounds(t *testing.T) {
 			} else {
 				assert.Empty(t, req.GetRoutingConstraints().GetExcludedReplicaIds())
 			}
-			return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: legacySearchPlan(qviews.ShardID{VChannel: vc, ReplicaID: id}, qviews.NewQueryNode(id))}, HasAlternativeReplica: true}, nil
+			return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: legacySearchPlan(qviews.ShardID{VChannel: vc, ReplicaID: id}, qviews.NewQueryNode(id))}, RoutingHints: &viewpb.QueryRoutingHints{HasAlternativeReplica: true}}, nil
 		}}
 		svc := &legacyServiceClient{searchOnView: func(_ context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
 			time.Sleep(2 * time.Second)
@@ -416,7 +420,7 @@ func TestQueryWALReplicaRetryAndHedge(t *testing.T) {
 					contextutil.RecordQueryWALReplica(ctx, &types.PChannelInfoAssigned{Node: types.StreamingNodeInfo{ServerID: id}, Channel: types.PChannelInfo{Name: "p", AccessMode: types.AccessModeRO, WALReplicaID: id + 10}})
 					plan := legacyQueryPlanWithoutWorkNodes(qviews.ShardID{VChannel: vc, ReplicaID: id})
 					plan.WorkNodes = []*viewpb.QueryPlanWorkNode{{Node: &viewpb.QueryPlanWorkNode_StreamingNode{StreamingNode: &viewpb.StreamingWorkNode{Pchannel: "p"}}}}
-					return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}, HasAlternativeReplica: true}, nil
+					return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}, RoutingHints: &viewpb.QueryRoutingHints{HasAlternativeReplica: true}}, nil
 				}}
 				svc := &legacyServiceClient{queryOnView: func(ctx context.Context, _ qviews.WorkNode, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
 					id := req.ShardId.ReplicaId

@@ -92,9 +92,14 @@ func (b *QueryViewLB) Select(ctx context.Context, req RouteRequest, admit func(*
 // cannot hide a healthy one. Check all candidates before deciding to wait.
 func (b *QueryViewLB) Acquire(ctx context.Context, req RouteRequest, skipped map[int64]struct{}) (*QueryViewLease, error) {
 	shard := req.shard()
+	waitCtx := ctx
+	var cancel context.CancelFunc
 	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+		if waitCtx.Err() != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return nil, viewerror.NewNotPrimaryError("query replica is still recovering for %s", shard.String())
 		}
 		candidates, err := b.store.ListCandidates(shard)
 		if err != nil {
@@ -167,7 +172,13 @@ func (b *QueryViewLB) Acquire(ctx context.Context, req RouteRequest, skipped map
 		if candidates.Changed != nil {
 			waits = append(waits, receive(candidates.Changed))
 		}
-		reflect.Select(append(waits, receive(ctx.Done())))
+		// Start the budget only on the first recovery wait. Membership or
+		// candidate changes must not restart it.
+		if req.RecoveryWaitBudget > 0 && cancel == nil {
+			waitCtx, cancel = context.WithTimeout(ctx, req.RecoveryWaitBudget)
+			defer cancel()
+		}
+		reflect.Select(append(waits, receive(waitCtx.Done())))
 	}
 }
 

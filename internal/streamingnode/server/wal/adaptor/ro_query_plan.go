@@ -3,6 +3,7 @@ package adaptor
 import (
 	"context"
 	"io"
+	"time"
 
 	"github.com/cockroachdb/errors"
 
@@ -14,6 +15,9 @@ import (
 )
 
 var _ provider.QueryPlanProvider = (*roWALAdaptorImpl)(nil)
+
+// Bound replica readiness waits without shortening the caller's execution deadline.
+var roQueryPlanWaitBudget = time.Second
 
 func (w *roWALAdaptorImpl) GetMVCCTimestamp(context.Context, *viewpb.GetMVCCTimestampRequest) (*viewpb.GetMVCCTimestampResponse, error) {
 	return nil, viewerror.NewNotPrimaryError("wal %s is not primary", w.Channel().String())
@@ -33,7 +37,10 @@ func (w *roWALAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQuer
 		if w.readQueries == nil {
 			return nil, viewerror.NewViewNotFound("query view read resources are unavailable")
 		}
-		planner := queryPlanner{views: w.readViews, resources: w.readQueries, resolve: w.resolveQueryPlanMVCC}
+		planner := queryPlanner{
+			views: w.readViews, resources: w.readQueries, resolve: w.resolveQueryPlanMVCC,
+			recoveryWaitBudget: roQueryPlanWaitBudget,
+		}
 		return planner.plan(ctx, req, w)
 	})
 }
@@ -60,7 +67,16 @@ func (w *roWALAdaptorImpl) resolveQueryPlanMVCC(ctx context.Context, req *viewpb
 		return nil, viewerror.NewUnknownError("query plan request misses mvcc source")
 	}
 	if floor > 0 {
-		if err := w.replicaBuffer.WaitQueryThrough(ctx, floor); err != nil {
+		waitCtx, cancel := context.WithTimeout(ctx, roQueryPlanWaitBudget)
+		err := w.replicaBuffer.WaitQueryThrough(waitCtx, floor)
+		cancel()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if errors.Is(err, context.DeadlineExceeded) {
+				return nil, viewerror.NewNotPrimaryError("query replica has not reached %d for %s", floor, vc)
+			}
 			if errors.Is(err, io.EOF) {
 				return nil, viewerror.NewOnShutdownError("query replica WAL is unavailable")
 			}

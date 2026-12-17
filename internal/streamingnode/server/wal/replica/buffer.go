@@ -65,6 +65,7 @@ type Buffer struct {
 	disk                       diskSpillStore
 	l1From                     uint64
 	maxBytes, memoryBytes      int64
+	queryThrough               uint64 // Previously proven coverage survives replacement of the empty suffix.
 	emptyAfter, emptyThrough   uint64
 	tail                       []message.ImmutableMessage
 	closed                     bool
@@ -78,6 +79,7 @@ func NewBuffer(recoveredThrough uint64, opts ...BufferOption) *Buffer {
 		queryMVCC:    mvcc.NewReplicaQueryMVCCManager(recoveredThrough),
 		floor:        recoveredThrough,
 		through:      recoveredThrough,
+		queryThrough: recoveredThrough,
 		checkpoint:   recoveredThrough,
 		l1From:       recoveredThrough,
 		maxBytes:     math.MaxInt64,
@@ -120,7 +122,8 @@ func (b *Buffer) ObserveEmptyRange(after, through uint64) {
 		return
 	}
 	b.emptyAfter, b.emptyThrough = after, through
-	if b.through >= after {
+	if through := b.effectiveThroughLocked(); through > b.queryThrough {
+		b.queryThrough = through
 		b.notifyLocked()
 	}
 }
@@ -136,7 +139,7 @@ func (b *Buffer) effectiveThroughLocked() uint64 {
 func (b *Buffer) QueryThrough() uint64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.effectiveThroughLocked()
+	return b.queryThrough
 }
 
 // Observe accepts one ordered, confirmed batch from the scanner.
@@ -159,6 +162,7 @@ func (b *Buffer) Observe(batch []message.ImmutableMessage, through uint64) {
 	}
 	b.queryMVCC.ObserveReplica(batch, through)
 	b.through = through
+	b.queryThrough = max(b.queryThrough, b.effectiveThroughLocked())
 	b.notifyLocked()
 	b.truncateLocked()
 	b.mu.Unlock()

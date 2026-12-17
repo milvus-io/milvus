@@ -572,12 +572,14 @@ func TestQueryWALReplicaRouting(t *testing.T) {
 
 func TestQueryWALReplicaFailover(t *testing.T) {
 	overload := viewerror.ConvertViewError("plan", viewerror.NewGRPCStatusFromError(merr.ErrServiceTooManyRequests).Err())
+	lagging := viewerror.ConvertViewError("GetQueryPlan", viewerror.NewGRPCStatusFromError(viewerror.NewNotPrimaryError("query replica is still recovering")).Err())
 	for _, tc := range []struct {
 		name     string
 		failures []error
 		report   bool
 		want     error
 	}{
+		{"RO wait budget without hedging", []error{lagging, lagging}, false, nil},
 		{"RO retired", []error{viewerror.NewNotPrimaryError("removed"), viewerror.NewOnShutdownError("closing")}, false, nil},
 		{"RO unavailable", []error{status.Error(codes.Unavailable, "gone"), picker.ErrSubConnNotExist}, false, nil},
 		{"RO overloaded", []error{overload}, false, overload},
@@ -616,7 +618,11 @@ func TestQueryWALReplicaFailover(t *testing.T) {
 			req := &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Session}}
 			_, err := owner.QueryViewClient().GetQueryPlan(contextutil.WithQueryWALReplicaSink(ctx, &selected), "p0_100v0", req)
 			require.ErrorIs(t, err, tc.want)
-			require.Equal(t, tc.report, reports.Times() == 1)
+			if tc.report {
+				require.Equal(t, 1, reports.Times())
+			} else {
+				require.Zero(t, reports.Times())
+			}
 			if tc.want == nil {
 				require.EqualValues(t, 1, selected.Node.ServerID)
 			} else {

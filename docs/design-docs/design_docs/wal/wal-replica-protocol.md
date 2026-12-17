@@ -38,6 +38,12 @@ Strong planning and `GetMVCCTimestamp` require the current RW and its writer ter
 
 The legacy upgrade-only access_mode, Assign/Remove workflow and its dedicated types retire from this design. CollectStatus can continue to provide node metrics.
 
+RO planning allows up to one second each for local QueryView recovery and
+for coverage of the requested WAL floor. If either wait expires while the
+caller is active, the RO returns `NotPrimary`. The client tries the next
+route without reporting a writer assignment failure. This fallback also
+works when Proxy hedging is disabled. RW waits retain their existing bounds.
+
 ## 3. Watch snapshots, changes and reports
 
 WatchWALReplicaState is a bidirectional stream for one PChannel. The RO opens with an `open` request identifying the writer instance and term it discovered in the session and its own subscriber instance. The RW verifies identity and role. When the endpoint relinquishes write ownership, callbacks and reports on its old streams expire. The first response on every connection is a `snapshot`, followed by `changes`. Both use the following fields.
@@ -48,6 +54,13 @@ WatchWALReplicaState is a bidirectional stream for one PChannel. The RO opens wi
 | query_views | Complete effective signal set for the PChannel, one entry per logical view, including targets still draining. | Both snapshot and changes carry the full QueryViewOfShard for each included view, with meta, control fields, SN resources and QN distribution. meta.state identifies a Preparing target, durable Up, Down or Dropped. An omitted view in a changes frame retains its prior state. |
 | mvcc_through, vchannel_mvcc | Atomic writer MVCC baseline. | Refresh with checkpoint changes. |
 | empty_after, empty_through | Latest confirmed [empty suffix](wal-replicas.md). | Coalesce changes. Zero empty_through supplies no proof. Only query waits use this interval. |
+
+The RO buffer keeps a monotonic `QueryThrough` for its lifetime. It starts
+at the recovered physical prefix and advances with scanner progress or a
+confirmed empty suffix whose lower bound the scanner has reached. For example,
+with physical coverage through 100, proof of (100, 500] releases a query at
+450 even after (550, 550] replaces that proof. `Through` and `WaitThrough`
+still require scanner coverage for cooperative writer handoff.
 
 After receiving the snapshot, the RO sends local QueryView state in `view_report` and the released buffer prefix in `buffer_floor`. The floor accounts for loading and recovery cursors. Floor reports can coalesce. A new connection reports again and supersedes late reports from the old one. The RW uses all members' floors to select tombstones and checks the PChannel revision in the actual GC transaction. [Tombstone collection](wal-replica-commit.md#recoverystorage-tombstone-collection)
 

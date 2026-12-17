@@ -4,19 +4,21 @@ package lb
 import (
 	"slices"
 	"sync/atomic"
+	"time"
 
 	"github.com/milvus-io/milvus/internal/views/qviews"
 )
 
 // RouteRequest selects one replica of VChannel unless ShardID names a specific one.
 type RouteRequest struct {
-	VChannel      string
-	ShardID       *qviews.ShardID
-	SchemaVersion *int32 // nil for physical statistics
-	PartitionIDs  []int64
-	BypassHandoff bool
-	PrimaryOnly   bool
-	Exclusions    *qviews.QueryRoutingExclusions
+	RecoveryWaitBudget time.Duration // Zero keeps the writer's caller-bounded recovery wait.
+	VChannel           string
+	ShardID            *qviews.ShardID
+	SchemaVersion      *int32 // nil for physical statistics
+	PartitionIDs       []int64
+	BypassHandoff      bool
+	PrimaryOnly        bool
+	Exclusions         *qviews.QueryRoutingExclusions
 }
 
 func (r RouteRequest) shard() qviews.ShardID {

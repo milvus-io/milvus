@@ -7,6 +7,9 @@ matching writer term and writer admission. For other MVCC inputs, Proxy can
 select any healthy WAL replica of the PChannel. The server checks its local
 WALReplicaID. Both roles use the same `QueryViewLB` and plan builder, including
 replica exclusions, alternative hints, handoff bypass and exact View filters.
+SN includes `QueryRoutingHints` in `GetQueryPlanResponse.routing_hints`
+only when `has_alternative_replica` is true. This advisory signal covers
+QueryView selection. Proxy determines physical WAL availability separately.
 
 The WAL adaptor applies the [handoff policy](replica_discovery.md) to Up QueryViews whose SchemaVersion exactly
 matches the legacy request. Version zero is an exact schema identity too.
@@ -15,8 +18,10 @@ It never substitutes the latest schema. The planning request supplies a vchannel
 the plan. SN checks exact View exclusions before acquisition. For node exclusions it pins
 the View for planning and checks the final WorkNodes before inline statistics
 or timed lease renewal.
-Matching UpRecovering state waits for local recovery; missing or unusable views
-return the existing View errors.
+Matching UpRecovering state waits for local recovery. Missing or unusable views
+return the existing View errors. On an RO, `QueryViewLB.Acquire` bounds the
+recovery wait to one second across candidate changes. RW recovery waits
+remain bounded by the caller and WAL lifetime.
 
 Waiting is local to SN; the Coord-facing `UpRecovering` to `Up` projection is
 unchanged. WAL shutdown stops query acquisition before draining its in-flight
@@ -103,9 +108,13 @@ late. Without a proven baseline, including during rolling upgrades, the RO retur
 
 Bounded, Session, Eventually and Customized consistency use the largest legacy
 request guarantee as the minimum. `WaitQueryThrough` waits for coverage of
-that floor, subject to caller cancellation and replica shutdown. Eventually
-usually reads immediately. A fixed B waits for coverage of B and caps each
-frontier at B. Explicit pairs pass through unchanged. All paths still wait for
+that floor for up to one second on RO. When either RO readiness wait times
+out with the caller still active, SN returns `NotPrimary` so Proxy can try
+another WAL. Caller cancellation, caller deadlines and replica shutdown keep
+their existing errors. The RO wait budget does not cap optimization or
+`WaitMVCCVisible`. Eventually usually reads immediately. A fixed B waits for
+coverage of B and caps each frontier at B. Explicit pairs pass through
+unchanged. All paths still wait for
 the selected View's `ReadRuntime` to expose the pair via `WaitMVCCVisible`.
 
 The writer can certify an [empty WAL interval](../../wal/wal-replicas.md)
@@ -114,7 +123,9 @@ physical prefix P satisfies `L <= P < E`, query waits can use E. The interval
 contains no persisted events, so the execution pair clipped to P is still
 valid through E. A heartbeat alone leaves the MVCC seed, Growing and
 Transform frontiers and TransformLog delivery unchanged. If P is below L,
-the scanner must first cover the missing writes.
+the scanner must first cover the missing writes. Replacing the interval
+retains any previously proven `QueryThrough` until physical progress catches
+up. Writer handoff always requires the physical prefix.
 
 ### Writer publication
 

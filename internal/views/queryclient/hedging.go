@@ -123,8 +123,12 @@ type hedgeRound struct {
 	controller *hedgeController
 	key        hedgeKey
 	delay      time.Duration
-	extraUsed  *bool                                        // Only the coordinator spends this phase's extra attempt.
-	replan     func(context.Context) (*plannedShard, error) // Phase 2 only.
+	extraUsed  *bool                            // Only the coordinator spends this phase's extra attempt.
+	replan     func(context.Context) planResult // Phase 2 only.
+
+	// The primary stream can pause the one-shot timer until first demand.
+	timer    *time.Timer
+	deadline time.Time
 }
 
 func (c *hedgeController) round(key hedgeKey, extraUsed *bool) *hedgeRound {
@@ -139,11 +143,13 @@ func (c *hedgeController) round(key hedgeKey, extraUsed *bool) *hedgeRound {
 }
 
 type attemptResult[T any] struct {
-	value   T
-	plan    *ShardPlan
-	err     error
-	hedge   bool
-	discard func()
+	value         T
+	plan          *ShardPlan
+	err           error
+	hedge         bool
+	discard       func()
+	notDispatched bool
+	idle, latency time.Duration
 }
 
 func countHedge(decision string) {
@@ -174,13 +180,13 @@ func raceAttempts[T any](ctx context.Context, primary *plannedShard, h *hedgeRou
 		if !hedge {
 			return run(ctx, primary)
 		}
-		secondary, err := h.replan(ctx)
-		if err != nil {
+		secondary := h.replan(ctx)
+		if secondary.err != nil {
 			// A speculative replan failure still belongs to the selected
 			// execution round. It cannot start a new WAL overload failover.
-			return attemptResult[T]{plan: primary.plan, err: err}
+			return attemptResult[T]{plan: primary.plan, err: secondary.err, notDispatched: secondary.notDispatched}
 		}
-		return run(ctx, secondary)
+		return run(ctx, secondary.plan)
 	})
 }
 
@@ -191,16 +197,18 @@ func raceHedge[T any](ctx context.Context, h *hedgeRound, run func(context.Conte
 	if h == nil {
 		return run(ctx, false)
 	}
-	started := time.Now()
-	timer := time.NewTimer(h.delay)
-	defer timer.Stop()
-	tick := timer.C
+	h.deadline = time.Now().Add(h.delay)
+	h.timer = time.NewTimer(h.delay)
+	defer h.timer.Stop()
+	tick := h.timer.C
 	results := make(chan attemptResult[T], 2)
 
 	launch := func(hedge bool) context.CancelFunc {
 		attemptCtx, cancel := context.WithCancel(ctx)
+		attemptStarted := time.Now()
 		go func() {
 			r := run(attemptCtx, hedge)
+			r.latency = time.Since(attemptStarted) - r.idle
 			if hedge && r.err != nil && viewerror.AsViewError(r.err).IsAllCandidatesExcluded() {
 				countHedge("skipped_no_replica")
 			}
@@ -208,6 +216,14 @@ func raceHedge[T any](ctx context.Context, h *hedgeRound, run func(context.Conte
 			results <- r
 		}()
 		return cancel
+	}
+	// A timer firing only starts candidate selection. Join the speculative
+	// attempt before charging it, including when it loses to the primary.
+	account := func(r attemptResult[T]) {
+		if r.hedge && !r.notDispatched {
+			*h.extraUsed = true
+			countHedge("sent")
+		}
 	}
 	cancelPrimary := launch(false)
 	var cancelHedge context.CancelFunc
@@ -225,12 +241,11 @@ func raceHedge[T any](ctx context.Context, h *hedgeRound, run func(context.Conte
 				countHedge("skipped_low_win_rate")
 				continue
 			}
-			*h.extraUsed = true
-			countHedge("sent")
 			pending++
 			cancelHedge = launch(true)
 		case r := <-results:
 			pending--
+			account(r)
 			if ctx.Err() != nil {
 				if r.discard != nil {
 					r.discard()
@@ -239,7 +254,6 @@ func raceHedge[T any](ctx context.Context, h *hedgeRound, run func(context.Conte
 				continue
 			}
 			if r.err == nil {
-				latency := time.Since(started)
 				if r.hedge {
 					cancelPrimary()
 					countHedge("won")
@@ -248,11 +262,12 @@ func raceHedge[T any](ctx context.Context, h *hedgeRound, run func(context.Conte
 				}
 				if pending != 0 {
 					loser := <-results
+					account(loser)
 					if loser.discard != nil {
 						loser.discard()
 					}
 				}
-				h.controller.completed(h.key, latency, true, cancelHedge != nil, r.hedge)
+				h.controller.completed(h.key, r.latency, true, *h.extraUsed, r.hedge)
 				return r
 			}
 			// Keep the primary on a tie so a speculative planning miss
@@ -266,6 +281,6 @@ func raceHedge[T any](ctx context.Context, h *hedgeRound, run func(context.Conte
 	if cancelHedge != nil {
 		cancelHedge()
 	}
-	h.controller.completed(h.key, time.Since(started), false, cancelHedge != nil, false)
+	h.controller.completed(h.key, 0, false, *h.extraUsed, false)
 	return failed
 }

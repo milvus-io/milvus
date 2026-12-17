@@ -338,7 +338,7 @@ func (b *Buffer) waitThrough(ctx context.Context, through uint64, query bool) er
 		b.mu.Lock()
 		prefix := b.through
 		if query {
-			prefix = b.effectiveThroughLocked()
+			prefix = b.queryThrough
 		}
 		closed, ready, changed := b.closed, prefix >= through, b.changed
 		b.mu.Unlock()

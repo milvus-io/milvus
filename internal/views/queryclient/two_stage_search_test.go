@@ -1011,7 +1011,7 @@ func TestHybridSearchTuningAcrossDispatchPaths(t *testing.T) {
 			client := newShardViewQueryClient(1, planner, service)
 			defer client.Close()
 			if path == "adaptive" {
-				response.HasAlternativeReplica = true
+				response.RoutingHints = &viewpb.QueryRoutingHints{HasAlternativeReplica: true}
 				client.hedging.config = testHedging
 			}
 			collector := &recordingSearchResultReducer{}
@@ -1063,11 +1063,13 @@ func TestHybridStreamTuningFailureStopsDispatch(t *testing.T) {
 	plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: req}
 	// An older planner may return no optimization metadata. Both children still
 	// require single-stage tuning before any worker streams can be opened.
-	client := newShardViewQueryClient(1, &fakeQueryPlanClient{plan: plan}, nil)
+	service := &fakeViewQueryServiceClient{}
+	client := newShardViewQueryClient(1, &fakeQueryPlanClient{plan: plan}, service)
 	defer client.Close()
 	streams, _, err := client.SearchStreams(t.Context(), &ShardSearchRequest{VChannel: id.VChannel, Req: req}, 4096)
 	require.ErrorIs(t, err, merr.ErrParameterInvalid)
 	require.Nil(t, streams)
+	require.Zero(t, service.searchStreamCalls)
 	require.True(t, proto.Equal(original, req))
 }
 

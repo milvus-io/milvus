@@ -47,6 +47,22 @@ func TestIdleRangeOnlyReleasesQueries(t *testing.T) {
 	})
 }
 
+func TestQueryThroughRetainsEarlierProof(t *testing.T) {
+	b := NewBuffer(100)
+	defer b.Close()
+	b.ObserveEmptyRange(100, 500)
+	b.ObserveEmptyRange(550, 550)
+	require.EqualValues(t, 500, b.QueryThrough())
+	require.EqualValues(t, 100, b.Through())
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel() // Only waits that already have coverage can succeed.
+	require.NoError(t, b.WaitQueryThrough(ctx, 450))
+	require.ErrorIs(t, b.WaitThrough(ctx, 450), context.Canceled)
+	b.Observe(nil, 200)
+	require.EqualValues(t, 500, b.QueryThrough())
+	require.ErrorIs(t, b.WaitQueryThrough(ctx, 501), context.Canceled)
+}
+
 func TestEmptyRangeWaitsForScannedLowerBound(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b := NewBuffer(100)
