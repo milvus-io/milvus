@@ -26,14 +26,14 @@ import (
 
 // valueKind is the first byte of a stored value and selects its layout:
 //
-//	| kind | name               | layout                  | meaning       |
-//	|------|--------------------|-------------------------|---------------|
-//	| 0x00 | valueKindTombstone | [0x00]                  | PK is deleted |
-//	| 0x01 | valueKindPKEntry   | [0x01][SegmentID 8B BE] | PK's live row |
+//	| kind | name               | layout                                     | meaning       |
+//	|------|--------------------|--------------------------------------------|---------------|
+//	| 0x00 | valueKindTombstone | [0x00]                                     | PK is deleted |
+//	| 0x01 | valueKindPKEntry   | [0x01][SegmentID 8B BE][PartitionID 8B BE] | PK's live row |
 //
 // These layouts are hand-encoded, not protobuf, because they sit on the probe
 // path; value_test.go pins their exact bytes. Decoding a kind 0x01 value reads
-// SegmentID at a fixed offset, with no allocation and no protobuf.
+// SegmentID and PartitionID at fixed offsets, with no allocation and no protobuf.
 //
 // Deletes are stored as valueKindTombstone values rather than as engine-native
 // tombstones, so that a recent delete in the generation layer masks an older
@@ -44,9 +44,9 @@ import (
 // part, so the common kind stays hand-encoded and an old reader skips fields
 // it does not know:
 //
-//	| kind | name                | layout                              |
-//	|------|---------------------|-------------------------------------|
-//	| 0x02 | valueKindPKEntryExt | [0x02][SegmentID 8B BE][PKEntryExt] |
+//	| kind | name                | layout                                                |
+//	|------|---------------------|-------------------------------------------------------|
+//	| 0x02 | valueKindPKEntryExt | [0x02][SegmentID 8B BE][PartitionID 8B BE][PKEntryExt] |
 //
 // with PKEntryExt defined in pkg/proto/pkindex.proto as:
 //
@@ -56,9 +56,10 @@ import (
 //	}
 //
 // PKEntryExt runs to the end of the value, so it needs no length prefix.
-// SegmentID sits at the same offset in kinds 0x01 and 0x02, so a caller that
-// only needs SegmentID never unmarshals PKEntryExt; only a caller that reads
-// the optional fields pays for protobuf decoding.
+// SegmentID and PartitionID sit at the same offsets in kinds 0x01 and 0x02,
+// so a caller that only needs SegmentID or PartitionID never unmarshals
+// PKEntryExt; only a caller that reads the optional fields pays for protobuf
+// decoding.
 //
 // A tombstone carries no fields while LWW follows WAL order. If CustomTs ever
 // decides LWW, a delete must carry it too, which takes a new tombstone kind
@@ -70,21 +71,24 @@ const (
 	valueKindPKEntry   valueKind = 0x01
 )
 
-// pkEntrySize is the encoded size of a valueKindPKEntry value.
-const pkEntrySize = 1 + 8
+// pkEntrySize is the encoded size of a valueKindPKEntry value:
+// 1B kind + 8B big-endian SegmentID + 8B big-endian PartitionID.
+const pkEntrySize = 1 + 8 + 8
 
-// PKEntry is the value stored per primary key: the segment currently holding
-// the live row for that PK.
+// PKEntry is the value stored per primary key: the segment and partition
+// currently holding the live row for that PK.
 type PKEntry struct {
-	SegmentID int64
+	SegmentID   int64
+	PartitionID int64
 }
 
-// EncodePKEntry encodes a PKEntry as a valueKindPKEntry value: the kind byte
-// followed by the 8-byte big-endian segment ID.
+// EncodePKEntry encodes a PKEntry as a 17-byte valueKindPKEntry value:
+// [0x01][SegmentID 8B BE][PartitionID 8B BE].
 func EncodePKEntry(e PKEntry) []byte {
 	b := make([]byte, pkEntrySize)
 	b[0] = byte(valueKindPKEntry)
-	binary.BigEndian.PutUint64(b[1:], uint64(e.SegmentID))
+	binary.BigEndian.PutUint64(b[1:9], uint64(e.SegmentID))
+	binary.BigEndian.PutUint64(b[9:17], uint64(e.PartitionID))
 	return b
 }
 
@@ -100,9 +104,9 @@ func IsTombstone(b []byte) bool {
 
 // DecodePKEntry decodes a value produced by EncodePKEntry.
 func DecodePKEntry(b []byte) (PKEntry, error) {
-	if len(b) < pkEntrySize {
+	if len(b) == 0 {
 		return PKEntry{}, errors.Mark(
-			errors.Newf("invalid pk entry length %d, want at least %d", len(b), pkEntrySize),
+			errors.New("invalid pk entry: empty value"),
 			pkindex.ErrCorrupted)
 	}
 	if valueKind(b[0]) != valueKindPKEntry {
@@ -110,5 +114,13 @@ func DecodePKEntry(b []byte) (PKEntry, error) {
 			errors.Newf("unknown pk value kind %d", b[0]),
 			pkindex.ErrCorrupted)
 	}
-	return PKEntry{SegmentID: int64(binary.BigEndian.Uint64(b[1:pkEntrySize]))}, nil
+	if len(b) != pkEntrySize {
+		return PKEntry{}, errors.Mark(
+			errors.Newf("invalid pk entry length %d, want %d", len(b), pkEntrySize),
+			pkindex.ErrCorrupted)
+	}
+	return PKEntry{
+		SegmentID:   int64(binary.BigEndian.Uint64(b[1:9])),
+		PartitionID: int64(binary.BigEndian.Uint64(b[9:17])),
+	}, nil
 }

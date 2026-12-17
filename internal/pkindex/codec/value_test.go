@@ -28,39 +28,56 @@ import (
 )
 
 func TestPKEntryRoundtrip(t *testing.T) {
-	for _, id := range []int64{0, 1, -1, math.MaxInt64, math.MinInt64, 445566} {
-		enc := EncodePKEntry(PKEntry{SegmentID: id})
-		dec, err := DecodePKEntry(enc)
-		assert.NoError(t, err)
-		assert.Equal(t, PKEntry{SegmentID: id}, dec)
+	ids := []int64{0, 1, -1, math.MaxInt64, math.MinInt64, 445566}
+	for _, segID := range ids {
+		for _, partID := range ids {
+			want := PKEntry{SegmentID: segID, PartitionID: partID}
+			enc := EncodePKEntry(want)
+			assert.Len(t, enc, pkEntrySize)
+			dec, err := DecodePKEntry(enc)
+			assert.NoError(t, err)
+			assert.Equal(t, want, dec)
+		}
 	}
 }
 
 func TestTombstone(t *testing.T) {
 	assert.True(t, IsTombstone(EncodeTombstone()))
-	assert.False(t, IsTombstone(EncodePKEntry(PKEntry{SegmentID: 1})))
+	assert.False(t, IsTombstone(EncodePKEntry(PKEntry{SegmentID: 1, PartitionID: 2})))
 	assert.False(t, IsTombstone(nil))
 }
 
 func TestDecodePKEntryInvalid(t *testing.T) {
-	// short buffer
-	for _, b := range [][]byte{nil, {}, {byte(valueKindPKEntry)}, make([]byte, 8)} {
+	// empty, short (including 9B legacy), and over-long 0x01 buffers
+	short9 := make([]byte, 9)
+	short9[0] = byte(valueKindPKEntry)
+	short16 := make([]byte, 16)
+	short16[0] = byte(valueKindPKEntry)
+	long18 := make([]byte, 18)
+	long18[0] = byte(valueKindPKEntry)
+
+	for _, b := range [][]byte{nil, {}, {byte(valueKindPKEntry)}, short9, short16, long18} {
 		_, err := DecodePKEntry(b)
 		assert.Error(t, err)
 		assert.True(t, errors.Is(err, pkindex.ErrCorrupted))
 	}
-	// unknown kind
-	bad := EncodePKEntry(PKEntry{SegmentID: 1})
-	bad[0] = 0x7f
-	_, err := DecodePKEntry(bad)
-	assert.Error(t, err)
-	assert.True(t, errors.Is(err, pkindex.ErrCorrupted))
+	// unknown and reserved kinds
+	for _, kind := range []byte{0x00, 0x02, 0x7f} {
+		bad := EncodePKEntry(PKEntry{SegmentID: 1, PartitionID: 2})
+		bad[0] = kind
+		_, err := DecodePKEntry(bad)
+		assert.Error(t, err)
+		assert.True(t, errors.Is(err, pkindex.ErrCorrupted))
+	}
 }
 
 // The kind byte and the fixed part are the on-disk format; pinning them keeps
-// a later kind from silently shifting SegmentID.
+// a later kind from silently shifting SegmentID or PartitionID.
 func TestValueGoldenBytes(t *testing.T) {
 	assert.Equal(t, "00", hex.EncodeToString(EncodeTombstone()))
-	assert.Equal(t, "010102030405060708",
-		hex.EncodeToString(EncodePKEntry(PKEntry{SegmentID: 0x0102030405060708})))
+	assert.Equal(t, "0101020304050607081112131415161718",
+		hex.EncodeToString(EncodePKEntry(PKEntry{
+			SegmentID:   0x0102030405060708,
+			PartitionID: 0x1112131415161718,
+		})))
 }

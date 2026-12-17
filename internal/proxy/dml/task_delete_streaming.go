@@ -8,6 +8,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -69,11 +70,33 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 		mlog.Duration("prepare duration", dt.tr.RecordSpan()))
 
 	resp := streaming.WAL().AppendMessages(ctx, msgs...)
-	if err := unwrapStreamingMutationError(resp, msgs); err != nil {
+	if err := unwrapStreamingDeleteError(resp, msgs); err != nil {
 		mlog.Warn(ctx, "append messages to wal failed", mlog.Err(err))
 		return err
 	}
 	dt.sessionTS = resp.MaxTimeTick()
+	if dt.sessionTS == 0 {
+		// All vchannels returned IgnoreOperation (0 matching PKs in target partition).
+		// Fall back to the scheduler-assigned DeleteTask timestamp so session
+		// consistency never regresses to 0.
+		dt.sessionTS = dt.ts
+	}
 	dt.count += numRows
 	return nil
+}
+
+// unwrapStreamingDeleteError ignores IgnoreOperation responses (returned when
+// primary key index verification finds zero matching PKs in the target
+// partition) while preserving index-aligned error mapping for real failures.
+func unwrapStreamingDeleteError(resp streaming.AppendResponses, msgs []message.MutableMessage) error {
+	filtered := streaming.AppendResponses{
+		Responses: make([]streaming.AppendResponse, len(resp.Responses)),
+	}
+	for i, r := range resp.Responses {
+		if r.Error != nil && status.AsStreamingError(r.Error).IsIgnoredOperation() {
+			continue
+		}
+		filtered.Responses[i] = r
+	}
+	return unwrapStreamingMutationError(filtered, msgs)
 }

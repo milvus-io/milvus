@@ -56,7 +56,7 @@ func newTestPKIndexAdapter(
 	require.NoError(t, err)
 	require.NoError(t, rec.Run(ctx))
 	t.Cleanup(func() { rec.Close(ctx) })
-	return newPKIndexWALAdapter(rec, func(err error) { t.Errorf("unexpected adapter fatal: %v", err) }), rec
+	return newPKIndexWALAdapter(rec), rec
 }
 
 func adapterTestSchema() *schemapb.CollectionSchema {
@@ -119,7 +119,7 @@ func TestPKIndexWALAdapterPendingEnableWaitAndObserveOpen(t *testing.T) {
 	)
 	var mu sync.Mutex
 	curState := snpkindex.VChannelState{
-		EverWritten: streamingpb.VChannelWriteHistory_VCHANNEL_WRITE_HISTORY_UNKNOWN,
+		EverWritten: streamingpb.VChannelWriteHistory_VCHANNEL_WRITE_HISTORY_NEVER,
 		Schema:      adapterTestSchema(),
 	}
 	adapter, rec := newTestPKIndexAdapter(t, pchannel, func(vch string) (snpkindex.VChannelState, bool) {
@@ -132,7 +132,7 @@ func TestPKIndexWALAdapterPendingEnableWaitAndObserveOpen(t *testing.T) {
 	})
 
 	ctx := context.Background()
-	adapter.OnCreateIndexAppended(ctx, vchannel, colID, indexID, schemapb.DataType_Int64, 50, curState.EverWritten)
+	adapter.OnCreateIndexPending(vchannel, indexID, 50)
 
 	_, ok, err := adapter.Lookup(vchannel)
 	require.False(t, ok)
@@ -151,7 +151,6 @@ func TestPKIndexWALAdapterPendingEnableWaitAndObserveOpen(t *testing.T) {
 
 	// Simulate vchannel observe enabling the index at tt=50, then pkindex observe running.
 	mu.Lock()
-	curState.EverWritten = streamingpb.VChannelWriteHistory_VCHANNEL_WRITE_HISTORY_NEVER
 	curState.PKIndex = &streamingpb.PKIndexOfVChannel{IndexId: indexID, CheckpointTimeTick: 50}
 	mu.Unlock()
 	if after := rec.ObserveMessage(ctx, immCreatePKIndexMsg(vchannel, colID, indexID, 50)); after != nil {
@@ -184,8 +183,7 @@ func TestPKIndexWALAdapterPendingEnableWaitAndObserveReject(t *testing.T) {
 	})
 
 	ctx := context.Background()
-	adapter.OnCreateIndexAppended(ctx, vchannel, colID, indexID, schemapb.DataType_Int64, 50,
-		streamingpb.VChannelWriteHistory_VCHANNEL_WRITE_HISTORY_WRITTEN)
+	adapter.OnCreateIndexPending(vchannel, indexID, 50)
 
 	_, ok, err := adapter.Lookup(vchannel)
 	require.False(t, ok)
@@ -230,53 +228,49 @@ func TestPKIndexWALAdapterRapidCreateDropCreateBeforeObserve(t *testing.T) {
 	})
 
 	ctx := context.Background()
-	// 1. CreateIndex(200, tt=50) opens immediately on NEVER.
-	adapter.OnCreateIndexAppended(ctx, vchannel, colID, 200, schemapb.DataType_Int64, 50,
-		streamingpb.VChannelWriteHistory_VCHANNEL_WRITE_HISTORY_NEVER)
-	target200, ok, err := adapter.Lookup(vchannel)
-	require.NoError(t, err)
-	require.True(t, ok)
+	// 1. Append Create(200, 50) -> Drop(200, 55) -> Create(201, 60) all BEFORE observe sees 50.
+	adapter.OnCreateIndexPending(vchannel, 200, 50)
+	adapter.OnDropIndexAppended(vchannel, []int64{200}, 55)
+	adapter.OnCreateIndexPending(vchannel, 201, 60)
 
-	// 2. DropIndex(200, tt=55) hides 200 immediately before observe detaches it.
-	adapter.OnDropIndexAppended(vchannel, []int64{200})
-	_, ok, err = adapter.Lookup(vchannel)
-	require.NoError(t, err)
-	assert.False(t, ok)
+	// Stale DropIndex([200], 56) must NOT clear newer pending Create(201, 60).
+	adapter.OnDropIndexAppended(vchannel, []int64{200}, 56)
 
-	// 3. CreateIndex(201, tt=60) before observe detaches 200 must defer to pending wait.
-	adapter.OnCreateIndexAppended(ctx, vchannel, colID, 201, schemapb.DataType_Int64, 60,
-		streamingpb.VChannelWriteHistory_VCHANNEL_WRITE_HISTORY_NEVER)
-	_, ok, err = adapter.Lookup(vchannel)
+	_, ok, err := adapter.Lookup(vchannel)
 	require.False(t, ok)
 	var waitErr *pendingEnableWaitError
 	require.ErrorAs(t, err, &waitErr)
+	assert.Equal(t, uint64(60), waitErr.tt)
 
 	waitDone := make(chan error, 1)
 	go func() {
 		waitDone <- waitErr.Wait(ctx)
 	}()
-	// WaitObserved must NOT wake prematurely on the old index 200 (EnableTimeTick=50 < 60).
-	select {
-	case err := <-waitDone:
-		t.Fatalf("Wait returned prematurely while old index 200 is still attached: %v", err)
-	case <-time.After(15 * time.Millisecond):
-	}
 
-	// 4. Observe processes CreateIndex(200, 50) -> DropIndex(200, 55) -> CreateIndex(201, 60).
+	// 2. Observe processes CreateIndex(200, 50): idx=200 opens briefly,
+	//    WaitObserved(vch, 60) must NOT wake, and a fresh Lookup must hide idx=200 and still wait on 60!
 	mu.Lock()
 	curState.PKIndex = &streamingpb.PKIndexOfVChannel{IndexId: 200, CheckpointTimeTick: 50}
 	mu.Unlock()
 	if after := rec.ObserveMessage(ctx, immCreatePKIndexMsg(vchannel, colID, 200, 50)); after != nil {
 		after(ctx)
 	}
+	select {
+	case err := <-waitDone:
+		t.Fatalf("Wait woke prematurely on dropped index 200: %v", err)
+	case <-time.After(15 * time.Millisecond):
+	}
+	_, ok, err = adapter.Lookup(vchannel)
+	require.False(t, ok, "dropped index 200 must be hidden from Lookup")
+	require.ErrorAs(t, err, &waitErr)
 
+	// 3. Observe processes DropIndex(200, 55) -> CreateIndex(201, 60): wakes waiters and exposes 201.
 	mu.Lock()
 	curState.PKIndex = nil
 	mu.Unlock()
 	if after := rec.ObserveMessage(ctx, immDropPKIndexMsg(vchannel, colID, []int64{200}, 55)); after != nil {
 		after(ctx)
 	}
-
 	mu.Lock()
 	curState.PKIndex = &streamingpb.PKIndexOfVChannel{IndexId: 201, CheckpointTimeTick: 60}
 	mu.Unlock()
@@ -288,5 +282,131 @@ func TestPKIndexWALAdapterRapidCreateDropCreateBeforeObserve(t *testing.T) {
 	target201, ok, err := adapter.Lookup(vchannel)
 	require.NoError(t, err)
 	require.True(t, ok)
-	assert.NotSame(t, target200.Decider, target201.Decider, "Lookup must return the newly opened index 201")
+	assert.NotNil(t, target201.Decider)
+}
+
+func TestPKIndexWALAdapterRapidCreateDropWithoutSecondCreateAndBoundedDropMap(t *testing.T) {
+	const (
+		pchannel = "adapter-drop-bounded-p0"
+		vchannel = "adapter-drop-bounded-p0_1v0"
+		colID    = int64(1)
+	)
+	var mu sync.Mutex
+	curState := snpkindex.VChannelState{
+		EverWritten: streamingpb.VChannelWriteHistory_VCHANNEL_WRITE_HISTORY_NEVER,
+		Schema:      adapterTestSchema(),
+	}
+	adapter, rec := newTestPKIndexAdapter(t, pchannel, func(vch string) (snpkindex.VChannelState, bool) {
+		if vch != vchannel {
+			return snpkindex.VChannelState{}, false
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return curState, true
+	})
+	ctx := context.Background()
+
+	// DropCollection on non-pkindex vchannels must never leak entries into a.dropped.
+	for i := 0; i < 10; i++ {
+		adapter.OnDropIndexAppended("non-pkindex-vch", nil, uint64(10+i))
+	}
+	adapter.mu.Lock()
+	assert.Empty(t, adapter.dropped)
+	adapter.mu.Unlock()
+
+	// Rapid Create(200, 50) -> Drop(200, 55) before observe sees 50.
+	adapter.OnCreateIndexPending(vchannel, 200, 50)
+	adapter.OnDropIndexAppended(vchannel, []int64{200}, 55)
+
+	// Lookup while idx == nil must NOT clear a.dropped (lastObserved <= 55).
+	_, ok, err := adapter.Lookup(vchannel)
+	require.NoError(t, err)
+	assert.False(t, ok)
+	adapter.mu.Lock()
+	assert.Contains(t, adapter.dropped, vchannel)
+	adapter.mu.Unlock()
+
+	// Observe opens 200 at 50 before seeing Drop at 55: Lookup MUST still hide 200!
+	mu.Lock()
+	curState.PKIndex = &streamingpb.PKIndexOfVChannel{IndexId: 200, CheckpointTimeTick: 50}
+	mu.Unlock()
+	if after := rec.ObserveMessage(ctx, immCreatePKIndexMsg(vchannel, colID, 200, 50)); after != nil {
+		after(ctx)
+	}
+	_, ok, err = adapter.Lookup(vchannel)
+	require.NoError(t, err)
+	assert.False(t, ok, "dropped index 200 must remain hidden until lastObserved > 55")
+
+	// Observe detaches 200 at 55 and advances persisted TimeTick to 56 -> lazy prune removes barrier.
+	mu.Lock()
+	curState.PKIndex = nil
+	mu.Unlock()
+	if after := rec.ObserveMessage(ctx, immDropPKIndexMsg(vchannel, colID, []int64{200}, 55)); after != nil {
+		after(ctx)
+	}
+	rec.ObserveMessage(ctx, immTimeTickMsg(pchannel, 56))
+	// Calling OnDropIndexAppended on another non-pkindex vchannel lazily prunes expired dropped entries.
+	adapter.OnDropIndexAppended("other-vch", nil, 57)
+	adapter.mu.Lock()
+	assert.Empty(t, adapter.dropped)
+	adapter.mu.Unlock()
+}
+
+func TestPKIndexWALAdapterOnPromoteBarrier(t *testing.T) {
+	const (
+		pchannel = "adapter-promote-p0"
+		vchannel = "adapter-promote-p0_1v0"
+		colID    = int64(1)
+	)
+	var mu sync.Mutex
+	curState := snpkindex.VChannelState{
+		EverWritten: streamingpb.VChannelWriteHistory_VCHANNEL_WRITE_HISTORY_NEVER,
+		Schema:      adapterTestSchema(),
+	}
+	adapter, rec := newTestPKIndexAdapter(t, pchannel, func(vch string) (snpkindex.VChannelState, bool) {
+		if vch != vchannel {
+			return snpkindex.VChannelState{}, false
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return curState, true
+	})
+	ctx := context.Background()
+
+	// Replicated CreateIndex(200, 100) + promotion at 105 before observe reaches 100.
+	adapter.OnCreateIndexPending(vchannel, 200, 100)
+	adapter.OnPromote(105)
+
+	_, ok, err := adapter.Lookup(vchannel)
+	require.False(t, ok)
+	var waitErr *pendingEnableWaitError
+	require.ErrorAs(t, err, &waitErr)
+	assert.Equal(t, "", waitErr.vchannel)
+	assert.Equal(t, uint64(105), waitErr.tt)
+
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- waitErr.Wait(ctx)
+	}()
+
+	// Opening index at tt=100 alone must NOT release promoteTT=105 barrier (replicated DML at 102 may follow!).
+	mu.Lock()
+	curState.PKIndex = &streamingpb.PKIndexOfVChannel{IndexId: 200, CheckpointTimeTick: 100}
+	mu.Unlock()
+	if after := rec.ObserveMessage(ctx, immCreatePKIndexMsg(vchannel, colID, 200, 100)); after != nil {
+		after(ctx)
+	}
+	select {
+	case err := <-waitDone:
+		t.Fatalf("promote barrier woke early on OpenIndex before lastObserved > 105: %v", err)
+	case <-time.After(15 * time.Millisecond):
+	}
+
+	// Advancing lastObserved past 105 releases the promotion barrier and Lookup sees idx=200.
+	rec.ObserveMessage(ctx, immTimeTickMsg(pchannel, 106))
+	require.NoError(t, <-waitDone)
+	target, ok, err := adapter.Lookup(vchannel)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.NotNil(t, target.Decider)
 }

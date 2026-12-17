@@ -147,14 +147,32 @@ func TestWaitObservedWakesOnTimeTickOpenOrClose(t *testing.T) {
 		}
 	})
 
-	t.Run("wakes when matching Index opens", func(t *testing.T) {
+	t.Run("wakes only when matching Index EnableTimeTick >= tt", func(t *testing.T) {
 		done := make(chan error, 1)
 		go func() { done <- ch.WaitObserved(ctx, "v1", 30) }()
 		time.Sleep(20 * time.Millisecond)
+		// Older index (EnableTimeTick 25 < 30) must NOT wake WaitObserved("v1", 30).
 		_, _, err := ch.OpenIndex(ctx, IndexSpec{
 			VChannel:       "v1",
 			CollectionID:   testCollectionID,
 			IndexID:        testIndexID,
+			PKDataType:     schemapb.DataType_Int64,
+			EnableTimeTick: 25,
+		})
+		require.NoError(t, err)
+		select {
+		case err := <-done:
+			t.Fatalf("woke prematurely on older index EnableTimeTick=25: %v", err)
+		case <-time.After(20 * time.Millisecond):
+		}
+		require.True(t, ch.DetachIndex("v1", testIndexID))
+		require.NoError(t, ch.DropIndex(ctx, "v1", testIndexID))
+
+		// Newer index (EnableTimeTick 30 >= 30) wakes immediately.
+		_, _, err = ch.OpenIndex(ctx, IndexSpec{
+			VChannel:       "v1",
+			CollectionID:   testCollectionID,
+			IndexID:        testIndexID + 1,
 			PKDataType:     schemapb.DataType_Int64,
 			EnableTimeTick: 30,
 		})
@@ -164,6 +182,33 @@ func TestWaitObservedWakesOnTimeTickOpenOrClose(t *testing.T) {
 			require.NoError(t, err)
 		case <-time.After(waitTimeout):
 			t.Fatal("WaitObserved did not wake after OpenIndex")
+		}
+	})
+
+	t.Run("empty vchannel waits strictly for lastObserved > tt", func(t *testing.T) {
+		done := make(chan error, 1)
+		go func() { done <- ch.WaitObserved(ctx, "", 40) }()
+		time.Sleep(20 * time.Millisecond)
+		// Opening an index on another vchannel at EnableTimeTick=45 must NOT wake vchannel=="".
+		_, _, err := ch.OpenIndex(ctx, IndexSpec{
+			VChannel:       "v3",
+			CollectionID:   testCollectionID,
+			IndexID:        testIndexID + 2,
+			PKDataType:     schemapb.DataType_Int64,
+			EnableTimeTick: 45,
+		})
+		require.NoError(t, err)
+		select {
+		case err := <-done:
+			t.Fatalf("vchannel=='' woke early on OpenIndex: %v", err)
+		case <-time.After(20 * time.Millisecond):
+		}
+		ch.ObserveTimeTick(41, WALTailSnapshot{})
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(waitTimeout):
+			t.Fatal("WaitObserved('') did not wake after ObserveTimeTick(41)")
 		}
 	})
 
