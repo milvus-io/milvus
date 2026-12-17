@@ -47,6 +47,8 @@ func postProcessTestInput(pks []int64, matches []int64) *internalpb.RetrieveResu
 func postProcessTestPlan(t *testing.T, ops []*schemapb.FunctionChainOp, outputs []string) *chain.QueryPostProcessPlan {
 	t.Helper()
 	pb := &schemapb.FunctionChain{
+		Name:          "post",
+		Stage:         schemapb.FunctionChainStage_FunctionChainStagePostProcess,
 		Ops:           ops,
 		OutputColumns: outputs,
 	}
@@ -55,24 +57,29 @@ func postProcessTestPlan(t *testing.T, ops []*schemapb.FunctionChainOp, outputs 
 	return plan
 }
 
-func TestQueryPostProcessNodeMapSortAndImmutability(t *testing.T) {
-	combine := &schemapb.FunctionChainOp{
-		Op: "map",
-		Expr: &schemapb.FunctionExpr{
+func postProcessCombineOp(output, left, right string) *schemapb.FunctionChainOp {
+	return &schemapb.FunctionChainOp{
+		Op:      "map",
+		Outputs: []string{output},
+		Expr: &schemapb.FunctionChainExpr{
 			Name: "num_combine",
-			Args: []*schemapb.FunctionArg{
-				{Arg: &schemapb.FunctionArg_Column{Column: "pk"}},
-				{Arg: &schemapb.FunctionArg_Column{Column: "matches"}},
+			Args: []*schemapb.FunctionChainExprArg{
+				{Arg: &schemapb.FunctionChainExprArg_Column{Column: &schemapb.FunctionChainColumnArg{Name: left}}},
+				{Arg: &schemapb.FunctionChainExprArg_Column{Column: &schemapb.FunctionChainColumnArg{Name: right}}},
 			},
+			Params: map[string]*schemapb.FunctionParamValue{},
 		},
-		Outputs: []string{"combined"},
 	}
+}
+
+func TestQueryPostProcessNodeMapSortAndImmutability(t *testing.T) {
+	combine := postProcessCombineOp("combined", "pk", "matches")
 	plan := postProcessTestPlan(t, []*schemapb.FunctionChainOp{
 		combine,
 		{Op: "sort", Inputs: []string{"combined"}},
 	}, []string{"combined"})
 
-	src := postProcessTestInput([]int64{1, 3, 2}, []int64{10, 5, 20})
+	src := postProcessTestInput([]int64{2, 1, 3}, []int64{20, 10, 5})
 	before := proto.Clone(src)
 	f := &frame.QueryFrame{
 		QueryMeta: frame.QueryMeta{ExecutionMeta: wireMeta()},
@@ -86,33 +93,23 @@ func TestQueryPostProcessNodeMapSortAndImmutability(t *testing.T) {
 	got, err := run(t, &b, in.Bind(f), outRef)
 	require.NoError(t, err)
 	require.NotSame(t, f, got)
-	require.Equal(t, []int64{2, 3, 1}, got.Result.GetIds().GetIntId().GetData())
+	require.Equal(t, []int64{1, 3, 2}, got.Result.GetIds().GetIntId().GetData())
 	require.Len(t, got.Result.GetComputedResults(), 2)
 	require.Equal(t, "matches", got.Result.GetComputedResults()[0].GetFieldName())
 	require.Equal(t, "combined", got.Result.GetComputedResults()[1].GetFieldName())
-	require.Equal(t, []float32{40, 15, 10}, got.Result.GetComputedResults()[1].GetScalars().GetFloatData().GetData())
+	require.Equal(t, []float32{10, 15, 40}, got.Result.GetComputedResults()[1].GetScalars().GetFloatData().GetData())
 	require.True(t, proto.Equal(before, src))
 
 	// Verify zero Arrow buffer leaks via CheckedAllocator.
 	alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
 	merged, err := executeQueryPostProcess(t.Context(), src, 3, plan, alloc)
 	require.NoError(t, err)
-	require.Equal(t, []int64{2, 3, 1}, merged.GetIds().GetIntId().GetData())
+	require.Equal(t, []int64{1, 3, 2}, merged.GetIds().GetIntId().GetData())
 	alloc.AssertSize(t, 0)
 }
 
 func TestQueryPostProcessNodeSkipAndErrors(t *testing.T) {
-	combine := &schemapb.FunctionChainOp{
-		Op: "map",
-		Expr: &schemapb.FunctionExpr{
-			Name: "num_combine",
-			Args: []*schemapb.FunctionArg{
-				{Arg: &schemapb.FunctionArg_Column{Column: "pk"}},
-				{Arg: &schemapb.FunctionArg_Column{Column: "matches"}},
-			},
-		},
-		Outputs: []string{"combined"},
-	}
+	combine := postProcessCombineOp("combined", "pk", "matches")
 	plan := postProcessTestPlan(t, []*schemapb.FunctionChainOp{combine}, []string{"combined"})
 
 	t.Run("nil plan skips", func(t *testing.T) {
@@ -167,6 +164,21 @@ func TestQueryPostProcessNodeSkipAndErrors(t *testing.T) {
 		outRef := dag.Add(&b, QueryPostProcessNode("post_process", in, plan))
 		_, err := run(t, &b, in.Bind(f), outRef)
 		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	})
+
+	t.Run("export and row-count errors", func(t *testing.T) {
+		src := postProcessTestInput([]int64{1, 2}, []int64{10, 20})
+		alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
+
+		badExport := *plan
+		badExport.OutputColumns = []string{"missing_export"}
+		_, err := executeQueryPostProcess(t.Context(), src, 2, &badExport, alloc)
+		require.Error(t, err)
+
+		// Mismatched row count triggers ExtractSourceRowIndices error.
+		_, err = executeQueryPostProcess(t.Context(), src, 1, plan, alloc)
+		require.Error(t, err)
+		alloc.AssertSize(t, 0)
 	})
 
 	t.Run("unbound input rejected", func(t *testing.T) {
