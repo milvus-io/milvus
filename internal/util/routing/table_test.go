@@ -176,6 +176,24 @@ func TestSplitExistingResiduesAndLimit(t *testing.T) {
 	if _, _, err = table.SplitResidues("missing", [2]string{"one", "two"}); !errors.Is(err, merr.ErrServiceInternal) || merr.GetErrorType(err) != merr.SystemError {
 		t.Fatalf("accepted missing source or wrong error class: %v", err)
 	}
+	withTombstones, err := Compile(
+		[]string{"old-fenced", "old-retired", "s", "u"},
+		[]*etcdpb.CollectionShardInfo{
+			{State: etcdpb.ShardState_ShardFenced},
+			{State: etcdpb.ShardState_ShardRetired},
+			{Residues: []uint32{0, 2}},
+			{Residues: []uint32{1, 3}},
+		},
+		4,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, children := range [][2]string{{"old-fenced", "t2"}, {"t1", "old-retired"}} {
+		if _, _, err = withTombstones.SplitResidues("s", children); !errors.Is(err, merr.ErrServiceInternal) || merr.GetErrorType(err) != merr.SystemError {
+			t.Fatalf("accepted fenced/retired channel reuse %q: got %v", children, err)
+		}
+	}
 	names := make([]string, MaxShardModulus)
 	for i := range names {
 		names[i] = fmt.Sprint(i)

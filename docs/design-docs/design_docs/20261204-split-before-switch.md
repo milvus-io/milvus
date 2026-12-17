@@ -82,7 +82,7 @@ Persisting `ShardSplitFencing` alone is **not** the point of no return; the poin
 
 1. **DataCoord etcd dependency on live WAL append (never on replay)**:
    - On `FenceSplit` admission (`interceptors/shard/split.go`), the source WAL reads `datacoord-meta/shard-split-task/<coll>/<task>` (and, when replication is active, `streamingcoord-meta/replicate-configuration`) under the VChannel exclusive lock to verify the Fence is armed (`Fencing`, `FenceAttempt == Issued`, not dropping, matching `ReplicateTopologyVersion`).
-   - On `ActivateSplit` admission (`splitseed/seed.go`), target WALs read the DataCoord task key to verify local adoption is durable (`Activating`, matching `AdoptManifestChecksum` and `FenceTimeTick`) and the local `IdempotencySeed` exists.
+   - On `ActivateSplit` admission (`splitseed/seed.go`), target WALs read the DataCoord task key to verify local adoption is durable (`Activating..Done`, non-zero `FenceTimeTick`, non-nil `TargetDataviewVersion`, and non-empty `AdoptManifestChecksum` via `metautil.HasCommittedSplitAdoption`) and that the local `IdempotencySeed` exists with matching source and fence tick.
    - Neither check runs during WAL recovery/replay (committed WAL entries are authoritative). Transient etcd read failures return a retriable error and immediately release the VChannel exclusive lock.
 2. **No `DropPartition` during split (`stableMetaLocked` invariant)**:
    - `CheckShardSplitOperation` rejects `DropPartition` throughout an active split. Because `VChannelView` suppresses `SetTransformMaterializedTimeTick` updates while a partition drop is pending (`closing.go`), keeping `DropPartition` blocked guarantees `probeSplitFenceBeforeAbort` can always observe `TransformMaterializedTimeTick >= probeTimeTick`.
