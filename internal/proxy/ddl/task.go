@@ -2457,6 +2457,7 @@ var allowedAlterProps = []string{
 	common.FieldDescriptionKey,
 	common.EnableAnalyzerKey,
 	common.AnalyzerParamKey,
+	common.MultiAnalyzerParamKey,
 	common.WarmupKey,
 	common.WarmupScalarFieldKey,
 	common.WarmupScalarIndexKey,
@@ -2468,6 +2469,7 @@ var allowedDropProps = []string{
 	common.MmapEnabledKey,
 	common.EnableAnalyzerKey,
 	common.AnalyzerParamKey,
+	common.MultiAnalyzerParamKey,
 	common.WarmupKey,
 	common.WarmupScalarFieldKey,
 	common.WarmupScalarIndexKey,
@@ -2522,7 +2524,7 @@ func updatePropertiesKeys(oldProps []*commonpb.KeyValuePair) []*commonpb.KeyValu
 }
 
 func isAnalyzerFieldParam(key string) bool {
-	return key == common.EnableAnalyzerKey || key == common.AnalyzerParamKey
+	return key == common.EnableAnalyzerKey || key == common.AnalyzerParamKey || key == common.MultiAnalyzerParamKey
 }
 
 func getAlterCollectionFieldTarget(schema *schemapb.CollectionSchema, fieldName string) *schemapb.FieldSchema {
@@ -2534,7 +2536,7 @@ func getAlterCollectionFieldTarget(schema *schemapb.CollectionSchema, fieldName 
 	return nil
 }
 
-func validateAlterAnalyzerFieldParam(collSchema *schemapb.CollectionSchema, fieldName string) error {
+func validateAlterAnalyzerFieldParam(collSchema *schemapb.CollectionSchema, fieldName, key string) error {
 	field := getAlterCollectionFieldTarget(collSchema, fieldName)
 	if field == nil {
 		return merr.WrapErrParameterInvalidMsg("field not found: %s", fieldName)
@@ -2544,6 +2546,9 @@ func validateAlterAnalyzerFieldParam(collSchema *schemapb.CollectionSchema, fiel
 		return merr.WrapErrParameterInvalidMsg("can not alter analyzer params for non-string field %s", fieldName)
 	}
 
+	if key == common.MultiAnalyzerParamKey && field.GetDataType() != schemapb.DataType_VarChar && field.GetDataType() != schemapb.DataType_Text {
+		return merr.WrapErrParameterInvalidMsg("%s is only supported on VARCHAR/TEXT fields, got %s", key, fieldName)
+	}
 	if typeutil.IsTextMatchEnabled(field) ||
 		typeutil.IsBm25FunctionInputField(collSchema, field) ||
 		typeutil.IsMinHashFunctionInputField(collSchema, field) {
@@ -2595,8 +2600,8 @@ func (t *AlterCollectionFieldTask) PreExecute(ctx context.Context) error {
 		}
 		// Check the value type based on the key
 		switch prop.Key {
-		case common.EnableAnalyzerKey, common.AnalyzerParamKey:
-			if err := validateAlterAnalyzerFieldParam(collSchema.CollectionSchema, t.FieldName); err != nil {
+		case common.EnableAnalyzerKey, common.AnalyzerParamKey, common.MultiAnalyzerParamKey:
+			if err := validateAlterAnalyzerFieldParam(collSchema.CollectionSchema, t.FieldName, prop.Key); err != nil {
 				return err
 			}
 			if prop.Key == common.EnableAnalyzerKey {
@@ -2676,7 +2681,7 @@ func (t *AlterCollectionFieldTask) PreExecute(ctx context.Context) error {
 			return merr.WrapErrParameterInvalidMsg("%s is not allowed to drop in collection field param", key)
 		}
 		if isAnalyzerFieldParam(updatedKey) {
-			if err := validateAlterAnalyzerFieldParam(collSchema.CollectionSchema, t.FieldName); err != nil {
+			if err := validateAlterAnalyzerFieldParam(collSchema.CollectionSchema, t.FieldName, updatedKey); err != nil {
 				return err
 			}
 		}

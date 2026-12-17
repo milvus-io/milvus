@@ -43,43 +43,62 @@ import (
 )
 
 func TestCollectAnalyzerInfosMultiAnalyzerAdmission(t *testing.T) {
+	paramtable.Init()
 	const valid = `{"by_field":"lang","analyzers":{"default":{"type":"standard"}}}`
 	for _, tc := range []struct {
-		name            string
-		params          string
-		child           bool
-		analyzer, match bool
-		bm25            bool
-		want            string
+		name     string
+		params   string
+		dataType schemapb.DataType
+		child    bool
+		marked   bool
+		analyzer bool
+		match    bool
+		bm25     bool
+		scalar   bool
+		want     string
 	}{
-		{name: "struct child valid JSON", params: valid, child: true, analyzer: true, want: "BM25 function input"},
-		{name: "struct child malformed JSON", params: "{", child: true, analyzer: true, want: "BM25 function input"},
-		{name: "struct child empty value", child: true, analyzer: true, want: "BM25 function input"},
-		{name: "struct child shares a name with a top-level BM25 input", params: valid, child: true, analyzer: true, bm25: true, want: "BM25 function input"},
-		{name: "match without BM25", params: valid, analyzer: true, match: true, want: "BM25 function input"},
-		{name: "analyzer disabled", params: valid, want: "must enable_analyzer"},
-		{name: "analyzer without BM25 or match", params: valid, analyzer: true, want: "BM25 function input"},
-		{name: "BM25 with match", params: valid, analyzer: true, match: true, bm25: true, want: "with enable_match"},
+		{name: "struct child valid JSON", params: valid, child: true, analyzer: true, marked: true, want: "top-level"},
+		{name: "unmarked struct child malformed JSON", params: "{", child: true, want: "top-level"},
+		{name: "struct child empty value", child: true, marked: true, want: "top-level"},
+		{name: "struct child shares a name with the BM25 input", params: valid, child: true, marked: true, analyzer: true, bm25: true, want: "top-level"},
+		{name: "match without BM25", params: valid, analyzer: true, match: true, want: "only support for bm25"},
+		{name: "match without analyzer", match: true, want: "only support for bm25"},
+		{name: "BM25 with match", params: valid, analyzer: true, match: true, bm25: true, want: "only support for bm25"},
+		{name: "BM25 with match and empty config", analyzer: true, match: true, bm25: true, want: "only support for bm25"},
+		{name: "BM25 with match and malformed config", params: "{", analyzer: true, match: true, bm25: true, want: "only support for bm25"},
+		{name: "unsupported numeric field", params: valid, dataType: schemapb.DataType_Int64, want: "VARCHAR/TEXT"},
+		{name: "unsupported legacy String field", dataType: schemapb.DataType_String, want: "VARCHAR/TEXT"},
+		{name: "scalar and named conflict with BM25", params: valid, analyzer: true, bm25: true, scalar: true, want: "analyzer params should be none"},
 		{name: "valid BM25", params: valid, analyzer: true, bm25: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			field := &schemapb.FieldSchema{Name: "body", DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{
-				{Key: common.EnableAnalyzerKey, Value: strconv.FormatBool(tc.analyzer)},
-				{Key: common.EnableMatchKey, Value: strconv.FormatBool(tc.match)},
-				{Key: multiAnalyzerParamsKey, Value: tc.params},
-			}}
+			dataType := tc.dataType
+			if dataType == schemapb.DataType_None {
+				dataType = schemapb.DataType_VarChar
+			}
+			field := &schemapb.FieldSchema{
+				Name: "body", DataType: dataType,
+				TypeParams: []*commonpb.KeyValuePair{
+					{Key: common.EnableAnalyzerKey, Value: strconv.FormatBool(tc.analyzer)},
+					{Key: common.EnableMatchKey, Value: strconv.FormatBool(tc.match)},
+					{Key: common.MultiAnalyzerParamKey, Value: tc.params},
+				},
+			}
+			if tc.scalar {
+				field.TypeParams = append(field.TypeParams, &commonpb.KeyValuePair{Key: common.AnalyzerParamKey, Value: `{"type":"standard"}`})
+			}
+
 			schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{Name: "lang", DataType: schemapb.DataType_VarChar}}}
+			if !tc.child || tc.bm25 {
+				schema.Fields = append(schema.Fields, proto.Clone(field).(*schemapb.FieldSchema))
+			}
 			if tc.child {
-				field.Name = "items[body]"
-				if tc.bm25 {
-					schema.Fields = append(schema.Fields, proto.Clone(field).(*schemapb.FieldSchema))
-				}
 				field.DataType = schemapb.DataType_Array
 				field.ElementType = schemapb.DataType_VarChar
-				field.TypeParams = append(field.TypeParams, &commonpb.KeyValuePair{Key: common.ArrayTextMatchKey, Value: "true"})
+				if tc.marked {
+					field.TypeParams = append(field.TypeParams, &commonpb.KeyValuePair{Key: common.ArrayTextMatchKey, Value: "true"})
+				}
 				schema.StructArrayFields = []*schemapb.StructArrayFieldSchema{{Name: "items", Fields: []*schemapb.FieldSchema{field}}}
-			} else {
-				schema.Fields = append(schema.Fields, field)
 			}
 			if tc.bm25 {
 				schema.Functions = []*schemapb.FunctionSchema{{Type: schemapb.FunctionType_BM25, InputFieldNames: []string{field.GetName()}}}
@@ -99,6 +118,105 @@ func TestCollectAnalyzerInfosMultiAnalyzerAdmission(t *testing.T) {
 	}
 }
 
+func TestDormantMultiAnalyzerDefinitions(t *testing.T) {
+	paramtable.Init()
+	for _, tc := range []struct {
+		name   string
+		params string
+	}{
+		{name: "valid", params: ` { "by_field": "lang", "analyzers": { "default": {"type":"standard"} } } `},
+		{name: "malformed", params: "{invalid"},
+		{name: "empty"},
+	} {
+		for _, enabled := range []bool{false, true} {
+			t.Run(tc.name+"/enabled="+strconv.FormatBool(enabled), func(t *testing.T) {
+				for _, dataType := range []schemapb.DataType{schemapb.DataType_VarChar, schemapb.DataType_Text} {
+					field := &schemapb.FieldSchema{
+						Name: "body", DataType: dataType,
+						TypeParams: []*commonpb.KeyValuePair{
+							{Key: common.EnableAnalyzerKey, Value: strconv.FormatBool(enabled)},
+							{Key: common.MultiAnalyzerParamKey, Value: tc.params},
+						},
+					}
+					schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{field}}
+					before := proto.Clone(field)
+					core := &Core{}
+					task := &createCollectionTask{Core: core}
+					// With no streaming or resource client configured, only dormant definitions can pass.
+					require.NoError(t, task.admitCollectionAnalyzers(context.Background(), schema))
+					require.Empty(t, schema.GetFileResourceIds())
+					ids, err := core.rebuildSchemaAnalyzers(context.Background(), &model.Collection{}, schema)
+					require.NoError(t, err)
+					require.Empty(t, ids)
+					require.True(t, proto.Equal(before, field))
+				}
+			})
+		}
+	}
+}
+
+func TestDormantMultiAnalyzerDuplicateCreateComparison(t *testing.T) {
+	paramtable.Init()
+	const stored = `{"by_field":"lang","analyzers":{"default":{"type":"standard"}}}`
+	const equivalent = ` { "analyzers": { "default":{"type":"standard"} }, "by_field":"lang" } `
+	for _, enabled := range []bool{false, true} {
+		t.Run("enabled="+strconv.FormatBool(enabled), func(t *testing.T) {
+			field := &model.Field{
+				Name: "body", DataType: schemapb.DataType_VarChar,
+				TypeParams: common.NewKeyValuePairs(map[string]string{
+					common.EnableAnalyzerKey: strconv.FormatBool(enabled), common.MultiAnalyzerParamKey: stored,
+				}),
+			}
+			coll := &model.Collection{Fields: []*model.Field{field}}
+			schema := coll.ToCollectionSchemaPB()
+			setDefinition := func(schema *schemapb.CollectionSchema, value string) {
+				for _, kv := range schema.Fields[0].TypeParams {
+					if kv.GetKey() == common.MultiAnalyzerParamKey {
+						kv.Value = value
+					}
+				}
+			}
+			for _, tc := range []struct{ updated, compared string }{
+				{updated: equivalent, compared: stored},
+				{updated: `{"by_field":"another"}`, compared: `{"by_field":"another"}`},
+				{updated: "{invalid", compared: "{invalid"},
+			} {
+				setDefinition(schema, tc.updated)
+				require.NoError(t, resolveSchemaAnalyzerPaths(schema, coll.ToCollectionSchemaPB()))
+				got, present := common.GetStringValue(schema.Fields[0].TypeParams, common.MultiAnalyzerParamKey)
+				require.True(t, present)
+				require.Equal(t, tc.compared, got)
+			}
+			setDefinition(schema, equivalent)
+			ids, err := (&Core{}).rebuildSchemaAnalyzers(context.Background(), coll, schema)
+			require.NoError(t, err)
+			require.Empty(t, ids)
+			got, present := common.GetStringValue(schema.Fields[0].TypeParams, common.MultiAnalyzerParamKey)
+			require.True(t, present)
+			require.Equal(t, equivalent, got)
+		})
+	}
+}
+
+func TestRebuildPrefersMultiAnalyzerMatchRejection(t *testing.T) {
+	paramtable.Init()
+	for _, definition := range []string{"", "{invalid"} {
+		field := &model.Field{
+			Name: "body", DataType: schemapb.DataType_VarChar,
+			TypeParams: common.NewKeyValuePairs(map[string]string{
+				common.EnableAnalyzerKey: "true", common.EnableMatchKey: "true", common.MultiAnalyzerParamKey: definition,
+			}),
+		}
+		coll := &model.Collection{Fields: []*model.Field{field}}
+		schema := coll.ToCollectionSchemaPB()
+		schema.Functions = []*schemapb.FunctionSchema{{Type: schemapb.FunctionType_BM25, InputFieldNames: []string{"body"}}}
+		ids, err := (&Core{}).rebuildSchemaAnalyzers(context.Background(), coll, schema)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "only support for bm25")
+		require.Empty(t, ids)
+	}
+}
+
 func TestAdmitCollectionAnalyzersSnapshotMultiAnalyzerAdmission(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
@@ -108,16 +226,16 @@ func TestAdmitCollectionAnalyzersSnapshotMultiAnalyzerAdmission(t *testing.T) {
 		want            string
 	}{
 		{name: "external snapshot keeps unmarked child inactive", fromSnapshot: true, preserveFieldID: true},
-		{name: "public create rejects the same child", want: "must enable_analyzer"},
-		{name: "public create with preserved IDs rejects the same child", preserveFieldID: true, want: "must enable_analyzer"},
-		{name: "external snapshot rejects active child", fromSnapshot: true, preserveFieldID: true, marked: true, want: "BM25 function input"},
+		{name: "public create rejects the same child", want: "top-level"},
+		{name: "public create with preserved IDs rejects the same child", preserveFieldID: true, want: "top-level"},
+		{name: "external snapshot rejects active child", fromSnapshot: true, preserveFieldID: true, marked: true, want: "top-level"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			child := &schemapb.FieldSchema{
 				Name: "items[body]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar,
 				TypeParams: []*commonpb.KeyValuePair{
 					{Key: common.EnableAnalyzerKey, Value: "true"},
-					{Key: multiAnalyzerParamsKey, Value: "{invalid"},
+					{Key: common.MultiAnalyzerParamKey, Value: "{invalid"},
 				},
 			}
 			if tc.marked {
@@ -151,17 +269,20 @@ func TestRebuildSchemaAnalyzersMultiAnalyzerAdmissionForNewStructChild(t *testin
 		TypeParams: []*commonpb.KeyValuePair{
 			{Key: common.EnableAnalyzerKey, Value: "true"},
 			{Key: common.ArrayTextMatchKey, Value: "true"},
-			{Key: multiAnalyzerParamsKey, Value: "{invalid"},
+			{Key: common.MultiAnalyzerParamKey, Value: "{invalid"},
 		},
 	}
 	structSchema := &schemapb.StructArrayFieldSchema{FieldID: 100, Name: "items", Fields: []*schemapb.FieldSchema{sibling}}
-	coll := &model.Collection{StructArrayFields: model.UnmarshalStructArrayFieldModels([]*schemapb.StructArrayFieldSchema{structSchema})}
+	coll := &model.Collection{
+		Fields:            []*model.Field{{FieldID: 104, Name: child.GetName(), DataType: schemapb.DataType_VarChar}},
+		StructArrayFields: model.UnmarshalStructArrayFieldModels([]*schemapb.StructArrayFieldSchema{structSchema}),
+	}
 	core := &Core{}
 	target := coll.ToCollectionSchemaPB()
 	target.StructArrayFields[0].Fields = append(target.StructArrayFields[0].Fields, child)
 	_, err := core.rebuildSchemaAnalyzers(context.Background(), coll, target)
 	require.ErrorIs(t, err, merr.ErrParameterInvalid)
-	require.ErrorContains(t, err, "BM25 function input")
+	require.ErrorContains(t, err, "top-level")
 
 	coll.StructArrayFields = model.UnmarshalStructArrayFieldModels(target.GetStructArrayFields())
 	target = coll.ToCollectionSchemaPB()
@@ -169,30 +290,6 @@ func TestRebuildSchemaAnalyzersMultiAnalyzerAdmissionForNewStructChild(t *testin
 	_, err = core.rebuildSchemaAnalyzers(context.Background(), coll, target)
 	require.NoError(t, err)
 	require.True(t, proto.Equal(child, target.StructArrayFields[0].Fields[1]))
-}
-
-func TestBuildAlterCollectionFieldSchemaRejectsImmutableAnalyzerKeys(t *testing.T) {
-	for _, key := range []string{multiAnalyzerParamsKey, common.EnableMatchKey} {
-		for _, tc := range []struct {
-			name      string
-			props     []*commonpb.KeyValuePair
-			delete    []string
-			oldParams []*commonpb.KeyValuePair
-		}{
-			{name: "set existing value", props: []*commonpb.KeyValuePair{{Key: key, Value: "true"}}, oldParams: []*commonpb.KeyValuePair{{Key: key, Value: "true"}}},
-			{name: "delete absent key", delete: []string{key}},
-		} {
-			t.Run(key+"/"+tc.name, func(t *testing.T) {
-				coll := &model.Collection{Fields: []*model.Field{{Name: "body", DataType: schemapb.DataType_VarChar, TypeParams: tc.oldParams}}}
-				schema, err := buildAlterCollectionFieldSchema(coll, &milvuspb.AlterCollectionFieldRequest{
-					FieldName: "body", Properties: tc.props, DeleteKeys: tc.delete,
-				})
-				require.ErrorIs(t, err, merr.ErrParameterInvalid)
-				require.ErrorContains(t, err, key)
-				require.Nil(t, schema)
-			})
-		}
-	}
 }
 
 // Resource-lifecycle tests replace only native validation; reservation and DDL
