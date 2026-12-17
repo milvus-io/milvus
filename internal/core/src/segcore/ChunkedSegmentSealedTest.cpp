@@ -78,6 +78,7 @@
 #include "query/PlanImpl.h"
 #include "query/SearchOnSealed.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
+#include "segcore/OutputFields.h"
 #include "segcore/SegcoreConfig.h"
 #include "segcore/SegmentSealed.h"
 #include "segcore/Types.h"
@@ -409,6 +410,27 @@ TEST(test_chunk_segment, TestSearchOnSealed) {
     for (int i = 0; i < total_row_count; i++) {
         ASSERT_TRUE(offsets.find(i) != offsets.end());
     }
+}
+
+TEST(test_chunk_segment, OutputFieldsInheritSequenceWithSeparateUsage) {
+    folly::CancellationSource source;
+    OpContext parent(source.getToken());
+    parent.runtime_load_priority = kUrgentRuntimeLoadPriority;
+    auto fields = segcore::FetchOutputFields(
+        {FieldId(101), FieldId(102)},
+        42,
+        &parent,
+        [&](FieldId, OpContext* ctx) {
+            EXPECT_EQ(ctx->sequence_id, parent.sequence_id);
+            EXPECT_EQ(ctx->cancellation_token, parent.cancellation_token);
+            EXPECT_EQ(ctx->runtime_load_priority, parent.runtime_load_priority);
+            ctx->storage_usage.scanned_total_bytes += 8;
+            return std::make_unique<DataArray>();
+        });
+    ASSERT_EQ(fields.size(), 2);
+    EXPECT_EQ(fields[0].scanned_total_bytes, 8);
+    EXPECT_EQ(fields[1].scanned_total_bytes, 8);
+    EXPECT_EQ(parent.storage_usage.scanned_total_bytes.load(), 0);
 }
 
 TEST(test_chunk_segment, PrimaryKeyReadInheritsSequenceWithSeparateUsage) {

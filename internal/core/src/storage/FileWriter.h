@@ -397,22 +397,10 @@ class FileWriteWorkerPool {
             executor_ = std::move(next);
         } else {
             // Keep one queue across resizes, including pending writes.
-            const auto previous = executor_->numThreads();
-            if (previous == threads) {
+            if (executor_->numThreads() == threads) {
                 return;
             }
-            try {
-                executor_->setNumThreads(threads);
-            } catch (...) {
-                try {
-                    executor_->setNumThreads(previous);
-                } catch (const std::exception& error) {
-                    LOG_ERROR("Failed to restore writer thread count to {}: {}",
-                              previous,
-                              error.what());
-                }
-                throw;
-            }
+            executor_->setNumThreads(threads);
         }
         LOG_INFO("Set the number of write worker to {}", nr_worker);
     }
