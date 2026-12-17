@@ -343,13 +343,26 @@ func (q *ReplicaQueries) captureView(ctx context.Context, meta *viewpb.QueryView
 		}
 	}
 	q.events.Lock()
-	defer q.events.Unlock()
 	if err := q.waitForWALLocked(ctx, max(floor, base.frontier)); err != nil {
+		q.events.Unlock()
 		return err
 	}
-	tail, err := cursor.Window(ctx, q.through, meta.Vchannel)
+	target := q.through
+	q.events.Unlock()
+	// Run potentially slow L2 disk or L3 durable WAL reads outside q.events so
+	// concurrent Observe delivery for other VChannels on this PChannel never stalls.
+	tail, err := cursor.Window(ctx, target, meta.Vchannel)
 	if err != nil {
 		return err
+	}
+	q.events.Lock()
+	defer q.events.Unlock()
+	if q.through > target {
+		delta, err := cursor.WindowAfter(ctx, target, q.through, meta.Vchannel)
+		if err != nil {
+			return err
+		}
+		tail = append(tail, delta...)
 	}
 	view, err := buildReplicaView(ctx, meta, vc, segments, tail, q.through)
 	if err != nil {

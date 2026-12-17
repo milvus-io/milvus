@@ -295,9 +295,23 @@ func TestReplicaProtectStraddlingCheckpointAndParentCleanup(t *testing.T) {
 	defer c.Close()
 	b.TruncateWithID(20, walimplstest.NewTestMessageID(20))
 	b.Observe([]message.ImmutableMessage{m15, m25}, 25)
+	require.Equal(t, messageBytes(m15), b.memoryBytes)
 	got, err := c.Window(t.Context(), 25, "v")
 	require.NoError(t, err)
 	require.Equal(t, []message.ImmutableMessage{m15, m25}, got)
+	c.Close()
+	require.Zero(t, b.memoryBytes)
+
+	// Closing a buffer with held fallback segments still returns memoryBytes to zero.
+	bHeld := NewBuffer(10, WithL1MaxBytes(messageBytes(m15)))
+	pinHeld, _, err := bHeld.Pin(false)
+	require.NoError(t, err)
+	bHeld.TruncateWithID(20, walimplstest.NewTestMessageID(20))
+	bHeld.Observe([]message.ImmutableMessage{m15, m25}, 25)
+	require.Equal(t, messageBytes(m15), bHeld.memoryBytes)
+	bHeld.Close()
+	require.Zero(t, bHeld.memoryBytes)
+	pinHeld.Close()
 
 	// Closing the last replica removes both the replica directory and empty pchannel parent.
 	parent := filepath.Join(t.TempDir(), "pchannel")

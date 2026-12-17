@@ -43,10 +43,11 @@ type diskSegment struct {
 	vchannels      []string
 	// Only the single flush worker writes the dictionary. Readers snapshot
 	// the published vchannels slice header under Buffer.mu.
-	dict  map[string]uint32
-	newVC []string
-	refs  atomic.Int32
-	held  []message.ImmutableMessage // pinned records without a safe WAL fallback
+	dict      map[string]uint32
+	newVC     []string
+	refs      atomic.Int32
+	held      []message.ImmutableMessage // pinned records without a safe WAL fallback
+	heldBytes int64
 }
 
 func (s *diskSegment) release() {
@@ -104,21 +105,24 @@ func (b *Buffer) protectLocked(batch spillBatch) {
 		return
 	}
 	held := make([]message.ImmutableMessage, 0)
+	var heldBytes int64
 	for _, m := range batch.messages {
 		if m.TimeTick() > b.checkpoint {
 			break
 		}
 		if m.TimeTick() > b.floor {
 			held = append(held, m)
+			heldBytes += messageBytes(m)
 		}
 	}
 	first := end
 	if len(held) > 0 {
 		first = held[0].TimeTick()
 	}
-	s := &diskSegment{held: held, first: first, through: end, blocks: []blockIndex{{after: batch.after, through: end}}}
+	s := &diskSegment{owner: b, held: held, heldBytes: heldBytes, first: first, through: end, blocks: []blockIndex{{after: batch.after, through: end}}}
 	s.refs.Store(1)
 	b.disk.segments = append(b.disk.segments, s)
+	b.memoryBytes += heldBytes
 }
 
 func (b *Buffer) flushLoop(queue <-chan spillBatch) {
@@ -229,6 +233,10 @@ func (d *diskSpillStore) retire(s *diskSegment) {
 	if s.file != nil {
 		d.size -= s.size
 		d.budget.remove(s)
+	}
+	if s.heldBytes > 0 {
+		s.owner.memoryBytes -= s.heldBytes
+		s.heldBytes = 0
 	}
 }
 

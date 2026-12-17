@@ -41,6 +41,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/helper"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -56,6 +57,7 @@ type scannerConfig struct {
 	replicaBuffer  *replica.Buffer
 	// RecoveryStorage observes control records; public subscriptions receive confirmations.
 	deliverWALControl bool
+	requireStartID    message.MessageID
 	writeAheadBuffer  wab.ROWriteAheadBuffer
 	startupBarrier    *scannerStartupBarrier
 }
@@ -96,6 +98,7 @@ func newScannerAdaptor(
 		replicaBuffer:     config.replicaBuffer,
 		logger:            logger,
 		deliverWALControl: config.deliverWALControl,
+		requireStartID:    config.requireStartID,
 		writeAheadBuffer:  config.writeAheadBuffer,
 		startupBarrier:    config.startupBarrier,
 		innerWAL:          l,
@@ -122,6 +125,7 @@ type scannerAdaptorImpl struct {
 	replicaPending    []message.ImmutableMessage // assembled messages awaiting a physical confirmation
 	replicaBuffer     *replica.Buffer
 	deliverWALControl bool
+	requireStartID    message.MessageID
 	startupBarrier    *scannerStartupBarrier
 	startupTxnBuffer  *utility.TxnBuffer // published by delivery of the startup barrier
 	*helper.ScannerHelper
@@ -322,6 +326,13 @@ func (s *scannerAdaptorImpl) waitUntilStartConsumption() {
 
 // handleUpstream handles the incoming message from the upstream.
 func (s *scannerAdaptorImpl) handleUpstream(msg message.ImmutableMessage) error {
+	if s.requireStartID != nil {
+		expected := s.requireStartID
+		s.requireStartID = nil
+		if !msg.MessageID().EQ(expected) {
+			return merr.WrapErrServiceUnavailable("replica replay start position was truncated")
+		}
+	}
 	confirm := message.IsTimeTickConfirmBarrier(msg)
 	// Raw transaction fragments must keep the existing input filter semantics:
 	// the commit decides the transaction's timestamp and bodies are type-filtered.

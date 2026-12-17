@@ -200,11 +200,13 @@ func TestReplicaCheckpointProtectsPinnedPrefix(t *testing.T) {
 		b.Observe(log[2:], 13)
 		b.disk.pending.Wait()
 		require.Len(t, b.disk.segments, 2)
-		require.Zero(t, b.memoryBytes)
-		require.EqualValues(t, 13, b.l1From)
 		if capacity == 0 {
+			require.Equal(t, messageBytes(log[0])+messageBytes(log[1]), b.memoryBytes)
 			require.Zero(t, b.disk.size)
+		} else {
+			require.Zero(t, b.memoryBytes)
 		}
+		require.EqualValues(t, 13, b.l1From)
 		msgs, err := c.Window(t.Context(), 13, "")
 		require.NoError(t, err)
 		require.Len(t, msgs, 3)
@@ -213,6 +215,7 @@ func TestReplicaCheckpointProtectsPinnedPrefix(t *testing.T) {
 		}
 		c.Close()
 		require.Empty(t, b.disk.segments)
+		require.Zero(t, b.memoryBytes)
 		floor, _ := b.Floor()
 		require.EqualValues(t, 12, floor)
 		b.Close()
@@ -230,18 +233,26 @@ func TestReplicaReplayRejectsUnsafeGap(t *testing.T) {
 	_, err = c.TakeAvailable(t.Context())
 	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
 	b.TruncateWithID(10, walimplstest.NewTestMessageID(10))
-	patch := mockey.Mock(replayLog.ReadRange).To(func(replayLog, context.Context, message.MessageID, uint64, uint64, string) ([]message.ImmutableMessage, error) {
+	// A checkpoint advancing while a verified ReadRange is already in flight
+	// must not discard the completed replay result.
+	patch := mockey.Mock(replayLog.ReadRange).To(func(l replayLog, ctx context.Context, id message.MessageID, after, through uint64, vc string) ([]message.ImmutableMessage, error) {
 		b.TruncateWithID(11, log[0].MessageID())
-		return log, nil
+		return l, nil
 	}).Build()
 	defer patch.UnPatch()
+	replayed, err := c.Window(t.Context(), 12, "")
+	require.NoError(t, err)
+	require.Equal(t, []message.ImmutableMessage(log), replayed)
+	require.EqualValues(t, 10, c.through)
+	patch.UnPatch()
+	// Now that b.checkpoint (11) is already ahead of after (10), a fresh replay
+	// attempt cannot safely start from the newer checkpoint and must fail.
 	_, err = c.Next(t.Context())
 	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
 	require.EqualValues(t, 10, c.through)
 	_, err = c.TakeAvailable(t.Context())
 	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
 	c.Close()
-	patch.UnPatch()
 	fresh, _, err := b.Pin(true)
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(t.Context())

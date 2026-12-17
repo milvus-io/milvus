@@ -238,3 +238,62 @@ func TestReplicaReadRangeTransactionAcrossCacheBoundary(t *testing.T) {
 	_, err = ro.ReadRange(ctx, anchor.MessageID(), 15, 16, "")
 	require.Error(t, err)
 }
+
+type truncatedStartWAL struct {
+	walimpls.WALImpls
+	firstAvailable message.MessageID
+}
+
+func (w *truncatedStartWAL) Read(ctx context.Context, opts walimpls.ReadOption) (walimpls.ScannerImpls, error) {
+	opts.DeliverPolicy = options.DeliverPolicyStartFrom(w.firstAvailable)
+	return w.WALImpls.Read(ctx, opts)
+}
+
+func TestReplicaReadRangeTruncatedStartRejected(t *testing.T) {
+	resource.InitForTest(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	raw := newRecoveryTestWAL(t)
+	begin := appendRecoveryTestMessage(t, raw, message.MessageTypeBeginTxn, 10)
+	appendRecoveryTestMessage(t, raw, message.MessageTypeInsert, 12)
+	commit := appendRecoveryTestMessage(t, raw, message.MessageTypeCommitTxn, 15)
+	appendRecoveryTestMessage(t, raw, message.MessageTypeTimeTick, 20)
+	backend, err := registry.MustGetBuilder(message.WALNameTest).Build()
+	require.NoError(t, err)
+	defer backend.Close()
+	channel := raw.Channel()
+	channel.AccessMode, channel.Term = types.AccessModeRO, 0
+	read, err := backend.Open(ctx, &walimpls.OpenOption{Channel: channel})
+	require.NoError(t, err)
+
+	// Starting from a BeginTxn message must succeed even though TxnBuffer emits
+	// the assembled transaction under CommitTxn.MessageID() != startID.
+	direct := adaptImplsToROWAL(read, func() {})
+	defer direct.Close()
+	defer direct.availableCancel()
+	got, err := direct.ReadRange(ctx, begin.MessageID(), 10, 20, "")
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+	require.True(t, got[0].MessageID().EQ(commit.MessageID()))
+	require.Equal(t, uint64(15), got[0].TimeTick())
+
+	// If the backend physically truncated begin, ReadRange must reject the scan
+	// with ServiceUnavailable even if the first retained tick <= after, because
+	// an active transaction anchored at begin would otherwise be silently lost.
+	read2, err := backend.Open(ctx, &walimpls.OpenOption{Channel: channel})
+	require.NoError(t, err)
+	ro := adaptImplsToROWAL(&truncatedStartWAL{
+		WALImpls:       read2,
+		firstAvailable: commit.MessageID(),
+	}, func() {})
+	defer ro.Close()
+	defer ro.availableCancel()
+
+	require.False(t, commit.MessageID().EQ(begin.MessageID()))
+	got, err = ro.ReadRange(ctx, begin.MessageID(), 10, 20, "")
+	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	require.Nil(t, got)
+	got, err = ro.ReadRange(ctx, begin.MessageID(), 15, 20, "")
+	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	require.Nil(t, got)
+}
