@@ -381,6 +381,9 @@ SegmentLoadInfo::ConvertJsonKeyStatsToLoadJsonKeyIndexInfo(
     info->set_partitionid(GetPartitionID());
     info->set_load_priority(GetPriority());
     info->set_stats_size(json_key_stats.log_size());
+    if (json_key_stats.has_sizes()) {
+        *info->mutable_sizes() = json_key_stats.sizes();
+    }
 
     auto& mmap_config = storage::MmapManager::GetInstance().GetMmapConfig();
     info->set_enable_mmap(mmap_config.GetJsonStatsEnableMmap());

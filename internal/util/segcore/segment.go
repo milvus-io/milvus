@@ -801,6 +801,7 @@ func convertJSONKeyStats(src map[int64]*datapb.JsonKeyStats, basePaths map[int64
 		)
 
 		result[k] = &segcorepb.JsonKeyStats{
+			Sizes:                  v.GetSizes(),
 			FieldID:                v.GetFieldID(),
 			Version:                v.GetVersion(),
 			Files:                  files,

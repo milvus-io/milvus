@@ -76,6 +76,12 @@ func JSONKeyStatEntries(jsonStats map[int64]*datapb.JsonKeyStats) []StatEntry {
 				"json_key_stats_data_format": fmt.Sprintf("%d", js.GetJsonKeyStatsDataFormat()),
 			},
 		})
+		if s := js.GetSizes(); s != nil {
+			m := entries[len(entries)-1].Metadata
+			m["metadata_bytes"] = fmt.Sprint(s.GetMetadataBytes())
+			m["shredding_bytes"] = fmt.Sprint(s.GetShreddingBytes())
+			m["shared_index_bytes"] = fmt.Sprint(s.GetSharedIndexBytes())
+		}
 	}
 	return entries
 }
