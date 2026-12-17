@@ -35,9 +35,6 @@ import (
 	datacoordkv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
-	"github.com/milvus-io/milvus/internal/storage"
-	"github.com/milvus-io/milvus/internal/storagev2/packed"
-	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/internal/views/coord/balancer/api"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -580,6 +577,8 @@ func TestImportCommitCallbackPublishesBeforeCompleted(t *testing.T) {
 func TestImportCommitCallbackRetriesCompletionAfterRestart(t *testing.T) {
 	server, catalog, result := newLegacyImportCommitCallbackTest(t)
 	ctx := context.Background()
+	// The input was metered before publication. These segments have no logical sizes.
+	require.NoError(t, server.importMeta.UpdateJob(ctx, 1, bulkimport.UpdateJobLogicalWriteBytes(1234)))
 	// All segment metadata succeeds, but the final job write fails.
 	patch := failImportJobSave(func(job *datapb.ImportJob) bool {
 		return job.GetState() == internalpb.ImportJobState_Completed
@@ -590,6 +589,7 @@ func TestImportCommitCallbackRetriesCompletionAfterRestart(t *testing.T) {
 	restored, err := bulkimport.NewImportMeta(ctx, catalog, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, internalpb.ImportJobState_Committing, restored.GetJob(ctx, 1).GetState())
+	require.Equal(t, int64(1234), restored.GetJob(ctx, 1).GetLogicalWriteBytes())
 	server.importMeta = restored
 	server.ddl = newDDLCallbacks(server)
 	// A stale timeout snapshot must not fail a partially published commit.
@@ -599,6 +599,7 @@ func TestImportCommitCallbackRetriesCompletionAfterRestart(t *testing.T) {
 	require.Equal(t, internalpb.ImportJobState_Committing, restored.GetJob(ctx, 1).GetState())
 	require.NoError(t, server.ddl.CommitImportV2AckCallback(ctx, result))
 	require.Equal(t, internalpb.ImportJobState_Completed, restored.GetJob(ctx, 1).GetState())
+	require.Equal(t, int64(1234), restored.GetJob(ctx, 1).GetLogicalWriteBytes())
 	require.Equal(t, uint64(200), server.meta.GetSegment(ctx, 10).GetCommitTimestamp())
 }
 
@@ -882,134 +883,4 @@ func failImportJobSave(fail func(job *datapb.ImportJob) bool) *mockey.Mocker {
 // writesDataView matches a kv catalog Update that saves a DataView.
 func writesDataView(_ context.Context, actions ...metastore.UpdateAction) bool {
 	return metastore.Writes(actions, metastore.DataViewType)
-}
-
-func TestImportCommitCallbackPersistsLogicalWriteBytesAndIdempotency(t *testing.T) {
-	ctx := context.Background()
-	schema := &schemapb.CollectionSchema{
-		Name: "import_logical_bytes_coll",
-		Fields: []*schemapb.FieldSchema{
-			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true, AutoID: true},
-			{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector},
-			{FieldID: 102, Name: "sparse", DataType: schemapb.DataType_SparseFloatVector, IsFunctionOutput: true},
-		},
-	}
-
-	makeV3Seg := func(id int64, channel string, state commonpb.SegmentState, vecBytes uint64) *meta.SegmentInfo {
-		manifest := packed.MarshalManifestPath("files/insert_log/100/1/seg", id)
-		return &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
-			ID:                        id,
-			CollectionID:              100,
-			PartitionID:               1,
-			InsertChannel:             channel,
-			State:                     state,
-			IsImporting:               true,
-			NumOfRows:                 10,
-			StorageVersion:            storage.StorageV3,
-			Level:                     datapb.SegmentLevel_L1,
-			ManifestPath:              manifest,
-			FieldLogicalSizesManifest: packed.ManifestPathKey(manifest),
-			Stats: &datapb.Statistics{
-				FieldLogicalSizes: &datapb.FieldLogicalSizes{
-					Version:  storage.FieldLogicalSizeVersion,
-					RowCount: 10,
-					Fields: map[int64]*datapb.FieldLogicalSize{
-						100: {PayloadBytes: 80, ValidityBits: 10},
-						101: {PayloadBytes: vecBytes, ValidityBits: 10},
-						102: {PayloadBytes: 500, ValidityBits: 10},
-					},
-				},
-			},
-		}}
-	}
-
-	t.Run("V2 sort compaction dedup and retry replay idempotency", func(t *testing.T) {
-		server, catalog, result := newLegacyImportCommitCallbackTest(t)
-		require.NoError(t, server.importMeta.UpdateJob(ctx, 1, func(job bulkimport.ImportJob) {
-			job.(*bulkimport.Job).Schema = schema
-		}))
-		// Replace task with 1:1 original/sorted pair across v1 & v2:
-		// orig 10 -> sorted 11 (10 Dropped, 11 Flushed), orig 20 -> sorted 21 (20 Dropped, 21 Flushed).
-		task := &bulkimport.Task{}
-		task.Task.Store(&datapb.ImportTaskV2{
-			JobID: 1, TaskID: 41, CollectionID: 100, State: datapb.ImportTaskStateV2_Completed,
-			Source:           datapb.ImportTaskSourceV2_Request,
-			SegmentIDs:       []int64{10, 20},
-			SortedSegmentIDs: []int64{11, 21},
-		})
-		require.NoError(t, server.importMeta.AddTask(ctx, task))
-		server.meta.Segments.SetSegment(10, makeV3Seg(10, "v1", commonpb.SegmentState_Dropped, 1000))
-		server.meta.Segments.SetSegment(11, makeV3Seg(11, "v1", commonpb.SegmentState_Flushed, 1000))
-		server.meta.Segments.SetSegment(20, makeV3Seg(20, "v2", commonpb.SegmentState_Dropped, 2000))
-		server.meta.Segments.SetSegment(21, makeV3Seg(21, "v2", commonpb.SegmentState_Flushed, 2000))
-
-		// Fail the first Completed save to force retry from Committing.
-		failCompleted := failImportJobSave(func(job *datapb.ImportJob) bool {
-			return job.GetState() == internalpb.ImportJobState_Completed
-		})
-		require.ErrorIs(t, server.ddl.CommitImportV2AckCallback(ctx, result), context.DeadlineExceeded)
-		failCompleted.UnPatch()
-		require.Equal(t, internalpb.ImportJobState_Committing, server.importMeta.GetJob(ctx, 1).GetState())
-
-		// Retry succeeds and persists exact deduplicated LogicalWriteBytes (1000 + 2000 = 3000).
-		require.NoError(t, server.ddl.CommitImportV2AckCallback(ctx, result))
-		// Replay after Completed is idempotent and does not double the value.
-		require.NoError(t, server.ddl.CommitImportV2AckCallback(ctx, result))
-
-		restored, err := bulkimport.NewImportMeta(ctx, catalog, nil, nil)
-		require.NoError(t, err)
-		job := restored.GetJob(ctx, 1)
-		require.Equal(t, internalpb.ImportJobState_Completed, job.GetState())
-		require.Equal(t, int64(3000), job.GetLogicalWriteBytes())
-	})
-
-	t.Run("V3 commit persists logical write bytes after clearing is_importing", func(t *testing.T) {
-		server, catalog, result := newLegacyImportCommitCallbackTest(t)
-		require.NoError(t, server.importMeta.RemoveTask(ctx, 41))
-		require.NoError(t, server.importMeta.UpdateJob(ctx, 1, func(job bulkimport.ImportJob) {
-			job.(*bulkimport.Job).Schema = schema
-			job.(*bulkimport.Job).Version = internalpb.ImportVersion_ImportVersionV3
-		}))
-		require.NoError(t, server.importMeta.AddTask(ctx, bulkimport.NewImportTaskV3(&datapb.ImportTaskV3{
-			JobId: 1, TaskId: 51, CollectionId: 100, State: datapb.ImportTaskStateV2_Completed, SegmentId: 10,
-		}, server.importMeta, server.meta, nil)))
-		require.NoError(t, server.importMeta.AddTask(ctx, bulkimport.NewImportTaskV3(&datapb.ImportTaskV3{
-			JobId: 1, TaskId: 52, CollectionId: 100, State: datapb.ImportTaskStateV2_Completed, SegmentId: 20,
-		}, server.importMeta, server.meta, nil)))
-		server.meta.Segments.SetSegment(10, makeV3Seg(10, "v1", commonpb.SegmentState_Flushed, 1200))
-		server.meta.Segments.SetSegment(20, makeV3Seg(20, "v2", commonpb.SegmentState_Flushed, 800))
-
-		require.NoError(t, server.ddl.CommitImportV2AckCallback(ctx, result))
-		restored, err := bulkimport.NewImportMeta(ctx, catalog, nil, nil)
-		require.NoError(t, err)
-		job := restored.GetJob(ctx, 1)
-		require.Equal(t, internalpb.ImportJobState_Completed, job.GetState())
-		require.Equal(t, int64(2000), job.GetLogicalWriteBytes())
-	})
-
-	t.Run("backup exemption and missing FieldLogicalSizes fail-open without blocking commit", func(t *testing.T) {
-		server, _, result := newLegacyImportCommitCallbackTest(t)
-		require.NoError(t, server.importMeta.UpdateJob(ctx, 1, func(job bulkimport.ImportJob) {
-			job.(*bulkimport.Job).Schema = schema
-			job.(*bulkimport.Job).Options = []*commonpb.KeyValuePair{{Key: importutilv2.BackupFlag, Value: "true"}}
-		}))
-		server.meta.Segments.SetSegment(10, makeV3Seg(10, "v1", commonpb.SegmentState_Flushed, 1000))
-		server.meta.Segments.SetSegment(11, makeV3Seg(11, "v1", commonpb.SegmentState_Flushed, 1000))
-		server.meta.Segments.SetSegment(20, makeV3Seg(20, "v2", commonpb.SegmentState_Flushed, 1000))
-
-		require.NoError(t, server.ddl.CommitImportV2AckCallback(ctx, result))
-		job := server.importMeta.GetJob(ctx, 1)
-		require.Equal(t, internalpb.ImportJobState_Completed, job.GetState())
-		require.Equal(t, int64(0), job.GetLogicalWriteBytes())
-
-		// Missing FieldLogicalSizes (StorageV2/nil stats) still completes commit and stores 0.
-		server2, _, result2 := newLegacyImportCommitCallbackTest(t)
-		require.NoError(t, server2.importMeta.UpdateJob(ctx, 1, func(job bulkimport.ImportJob) {
-			job.(*bulkimport.Job).Schema = schema
-		}))
-		require.NoError(t, server2.ddl.CommitImportV2AckCallback(ctx, result2))
-		job2 := server2.importMeta.GetJob(ctx, 1)
-		require.Equal(t, internalpb.ImportJobState_Completed, job2.GetState())
-		require.Equal(t, int64(0), job2.GetLogicalWriteBytes())
-	})
 }

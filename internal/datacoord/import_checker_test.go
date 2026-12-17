@@ -2156,9 +2156,10 @@ func (s *ImportCheckerSuite) TestIDRangeGate_AssigningIDRangeProgress() {
 	s.enableGateMocks()
 	s.setupAutoIDPreImportDone(map[int64]int64{1: 100, 2: 0, 3: 200})
 	s.checker.CheckPreImportingJob(s.importMeta.GetJob(context.TODO(), s.jobID))
-	s.Equal(internalpb.ImportJobState_AssigningIDRange, s.importMeta.GetJob(context.TODO(), s.jobID).GetState())
+	job := s.importMeta.GetJob(context.TODO(), s.jobID)
+	s.Equal(internalpb.ImportJobState_AssigningIDRange, job.GetState())
 
-	progress, state, _, _, reason := bulkimport.GetJobProgress(context.TODO(), s.jobID, s.importMeta, s.checker.Meta, s.checker.IndexMeta)
+	progress, state, _, _, reason := bulkimport.GetJobProgress(context.TODO(), job, s.importMeta, s.checker.Meta, s.checker.IndexMeta)
 	s.Equal(int64(40), progress)
 	s.Equal(internalpb.ImportJobState_Importing, state)
 	s.Empty(reason)

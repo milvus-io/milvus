@@ -2165,7 +2165,7 @@ func (s *Server) GetImportProgress(ctx context.Context, in *internalpb.GetImport
 		resp.Status = merr.Status(merr.WrapErrImportSysFailedMsg("import job does not exist, jobID=%d", jobID))
 		return resp, nil
 	}
-	progress, state, importedRows, totalRows, reason := bulkimport.GetJobProgressForJob(ctx, job, s.importMeta, s.meta, s.indexMeta)
+	progress, state, importedRows, totalRows, reason := bulkimport.GetJobProgress(ctx, job, s.importMeta, s.meta, s.indexMeta)
 	resp.State = state
 	resp.Reason = reason
 	resp.Progress = progress
@@ -2178,7 +2178,7 @@ func (s *Server) GetImportProgress(ctx context.Context, in *internalpb.GetImport
 	if job.GetState() == internalpb.ImportJobState_Completed {
 		resp.LogicalWriteBytes = job.GetLogicalWriteBytes()
 	}
-	resp.TaskProgresses = bulkimport.GetTaskProgresses(ctx, jobID, s.importMeta, s.meta)
+	resp.TaskProgresses = bulkimport.GetTaskProgresses(ctx, job, s.importMeta, s.meta)
 	mlog.Info(context.TODO(), "GetImportProgress done", mlog.String("jobState", job.GetState().String()), mlog.Any("resp", resp))
 	return resp, nil
 }
@@ -2206,7 +2206,7 @@ func (s *Server) ListImports(ctx context.Context, req *internalpb.ListImportsReq
 	}
 
 	for _, job := range jobs {
-		progress, state, _, _, reason := bulkimport.GetJobProgress(ctx, job.GetJobID(), s.importMeta, s.meta, s.indexMeta)
+		progress, state, _, _, reason := bulkimport.GetJobProgress(ctx, job, s.importMeta, s.meta, s.indexMeta)
 		resp.JobIDs = append(resp.JobIDs, fmt.Sprintf("%d", job.GetJobID()))
 		resp.States = append(resp.States, state)
 		resp.Reasons = append(resp.Reasons, reason)

@@ -683,9 +683,11 @@ func (c *Checker) CheckImportingJob(job ImportJob) {
 			return
 		}
 	}
-	err := c.ImportMeta.UpdateJob(c.Ctx, job.GetJobID(), UpdateJobState(internalpb.ImportJobState_Sorting))
+	segments := completedImportSegments(c.Meta, tasks)
+	err := c.ImportMeta.UpdateJob(c.Ctx, job.GetJobID(), UpdateJobState(internalpb.ImportJobState_Sorting),
+		UpdateJobLogicalWriteBytes(ComputeLogicalWriteBytes(c.Ctx, job, segments)))
 	if err != nil {
-		log.Warn(c.Ctx, "failed to update job state to Stats", mlog.Err(err))
+		log.Warn(c.Ctx, "failed to update job state to Sorting", mlog.Err(err))
 		return
 	}
 	importDuration := job.GetTR().RecordSpan()
@@ -844,12 +846,10 @@ func (c *Checker) CheckCommittingJob(job ImportJob) {
 	if len(job.GetCommittedVchannels()) < len(job.GetVchannels()) {
 		return // still waiting for remaining vchannels
 	}
-	logicalWriteBytes := ComputeJobLogicalWriteBytes(c.Ctx, job, c.ImportMeta, c.Meta)
 	completeTime := time.Now().Format(time.RFC3339)
 	if err := c.ImportMeta.UpdateJob(c.Ctx, job.GetJobID(),
 		UpdateJobState(internalpb.ImportJobState_Completed),
 		UpdateJobCompleteTime(completeTime),
-		UpdateJobLogicalWriteBytes(logicalWriteBytes),
 	); err != nil {
 		log.Warn(c.Ctx, "failed to transition Committing to Completed", mlog.Err(err))
 		return
@@ -857,7 +857,6 @@ func (c *Checker) CheckCommittingJob(job ImportJob) {
 	totalDuration := job.GetTR().ElapseSpan()
 	metrics.ImportJobLatency.WithLabelValues(metrics.TotalLabel, job.GetVersion().String()).Observe(float64(totalDuration.Milliseconds()))
 	log.Info(c.Ctx, "import job Committing done, all vchannels committed",
-		mlog.Int64("logicalWriteBytes", logicalWriteBytes),
 		mlog.Duration("jobTimeCost/total", totalDuration))
 }
 
