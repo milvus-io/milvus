@@ -28,8 +28,17 @@ import (
 
 func (c *Client) UseDatabase(ctx context.Context, option UseDatabaseOption) error {
 	dbName := option.DbName()
+
+	prevDB := c.getCurrentDB()
 	c.usingDatabase(dbName)
-	return c.connectInternal(ctx)
+	if err := c.connectInternal(ctx); err != nil {
+		// Roll back the in-process database switch: leaving currentDB
+		// pointing at dbName would silently route subsequent requests to
+		// a database the client never successfully connected to.
+		c.usingDatabase(prevDB)
+		return err
+	}
+	return nil
 }
 
 func (c *Client) ListDatabase(ctx context.Context, option ListDatabaseOption, callOptions ...grpc.CallOption) (databaseNames []string, err error) {
