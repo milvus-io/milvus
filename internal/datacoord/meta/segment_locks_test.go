@@ -29,12 +29,8 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/metastore"
-<<<<<<< HEAD
 	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
-||||||| parent of bdef954013 (enhance: support per-shard BARRIER DataView pins and ordered Broadcaster ACK scheduling)
-=======
 	"github.com/milvus-io/milvus/internal/metastore/model"
->>>>>>> bdef954013 (enhance: support per-shard BARRIER DataView pins and ordered Broadcaster ACK scheduling)
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 )
