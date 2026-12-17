@@ -71,10 +71,14 @@ AppendSizes(Descriptor& dst, const Descriptor& src) {
 
 // A split V2 read still opens the complete physical file.
 uint64_t
-ProjectionWidth(const Descriptor& group, const SealedFieldLayout& fields) {
+ProjectionWidth(const Descriptor& group,
+                const SealedFieldLayout& fields,
+                const FieldSet* selected = nullptr) {
     const auto width = [&](int64_t id) -> uint64_t {
         const FieldId field(id);
-        return fields.has_field(field) ? FallbackFieldWidth(fields[field]) : 0;
+        return (!selected || selected->contains(id)) && fields.has_field(field)
+                   ? FallbackFieldWidth(fields[field])
+                   : 0;
     };
     if (group.child_fields().empty()) {
         return width(group.fieldid());
@@ -748,21 +752,45 @@ LegacyMetadataResolver::ResolveSamples(const LoadExternalManifestOp& external) {
     };
     const auto first_sample = plan.projections.size();
     bool has_size = false;
+    bool whole_segment = false;
+    std::vector<ResolvedProjection*> missing;
     for (const auto& source : supplied) {
         auto& sample = plan.projections.emplace_back();
         auto* group = &sample.group;
         group->set_fieldid(source.fieldid());
         *group->mutable_child_fields() = source.child_fields();
-        if (source.child_fields().empty() &&
-            !fields->has_field(FieldId(source.fieldid()))) {
+        const bool anonymous = source.child_fields().empty() &&
+                               !fields->has_field(FieldId(source.fieldid()));
+        if (anonymous) {
             add_external_projection(group);
         }
-
         AddSizes(sample, source);
         Inspect(sample);
-        has_size |= sample.inspection.has_live_field && sample.bytes != 0;
+        if (!sample.inspection.has_live_field) {
+            continue;
+        }
+        if (sample.bytes) {
+            has_size = true;
+            whole_segment |= anonymous;
+        } else if (!anonymous) {
+            missing.push_back(&sample);
+        }
     }
-    if (external.deferred || has_size) {
+    if (external.deferred || whole_segment || (has_size && missing.empty())) {
+        return;
+    }
+    if (has_size) {
+        // Only named projections can be supplemented without adding a
+        // second whole-segment estimate. Exclude fields left cold by the plan.
+        Descriptor eager;
+        add_external_projection(&eager);
+        const FieldSet selected(eager.child_fields().begin(),
+                                eager.child_fields().end());
+        for (auto* sample : missing) {
+            const auto width =
+                ProjectionWidth(sample->group, *fields, &selected);
+            sample->bytes = SaturatingMultiply(projection_rows, width);
+        }
         return;
     }
 

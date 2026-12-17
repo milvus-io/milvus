@@ -3031,6 +3031,41 @@ TEST_F(SegmentResourceEstimatorTest,
     EXPECT_EQ(estimate.profile.added_usage.memory_bytes, 80);
 }
 
+TEST_F(SegmentResourceEstimatorTest, ExternalPartialSizesKeepKnownBytes) {
+    auto schema = std::make_shared<Schema>();
+    schema->set_external_source("s3://bucket/data");
+    schema->set_external_spec(R"({"format":"parquet"})");
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    auto value = schema->AddDebugField("value", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    auto layout = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
+    proto::segcore::SegmentLoadInfo info;
+    info.set_storageversion(3);
+    info.set_num_of_rows(10);
+    info.set_estimated_bytes_per_row(10);
+    auto* known = info.add_estimate_column_groups();
+    known->set_fieldid(pk.get());
+    known->add_binlogs()->set_memory_size(100);
+    auto* missing = info.add_estimate_column_groups();
+    missing->set_fieldid(value.get());
+    LoadDiff diff;
+    diff.load_external_manifest = true;
+    diff.column_groups_to_load.push_back({0, {pk}});
+    diff.column_groups_to_load.push_back({1, {value}});
+    auto bytes = [&] {
+        return EstimateLoadDiffResources(
+                   SegmentLoadInfo(info, layout), diff, layout)
+            .profile.added_usage.memory_bytes;
+    };
+    EXPECT_EQ(bytes(), 180);
+    diff.column_groups_to_load.back().defer_payload = true;
+    EXPECT_EQ(bytes(), 100);
+    diff.column_groups_to_load.back().defer_payload = false;
+    missing->set_fieldid(9999);
+    EXPECT_EQ(bytes(), 100);
+}
+
 TEST_F(SegmentResourceEstimatorTest, ExternalMarginRequiresRawRead) {
     auto schema = std::make_shared<Schema>();
     schema->set_external_source("s3://bucket/data");
