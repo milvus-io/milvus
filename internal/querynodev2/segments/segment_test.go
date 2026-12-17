@@ -7,11 +7,13 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"go.uber.org/atomic"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
@@ -20,11 +22,15 @@ import (
 	"github.com/milvus-io/milvus/internal/querynodev2/pkoracle"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments/state"
 	storage "github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storage/deltacodec"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -478,6 +484,117 @@ func (suite *SegmentSuite) TestDeleteSameTimestampAcrossBatches() {
 	// Verify all 8 deletes were applied.
 	suite.Equal(int64(100-8), suite.sealed.RowNum())
 	suite.Equal(int64(100), suite.sealed.InsertCount())
+}
+
+// Exercise the production file codec and native sealed segment together.
+// Only manifest discovery and the storage root are local to this test.
+func (suite *SegmentSuite) TestLoadDeltaData_HistoricalUpdates() {
+	t := suite.T()
+	ctx := t.Context()
+	local := suite.sealed.(*LocalSegment)
+	loader := &segmentLoader{manager: suite.manager, cm: suite.chunkManager}
+	info := proto.Clone(local.LoadInfo()).(*querypb.SegmentLoadInfo)
+	field := mustFindFieldByType(t, suite.collection.Schema(), schemapb.DataType_Int32)
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()}
+	defer mockey.Mock(createStorageConfig).Return(cfg).Build().UnPatch()
+	layout := deltacodec.Layout{
+		CollectionID: info.CollectionID, PartitionID: info.PartitionID, VChannel: info.InsertChannel,
+		PKType: schemapb.DataType_Int64, Fields: []deltacodec.Field{{ID: field.FieldID, Type: field.DataType}},
+	}
+	row := func(ts uint64, value int32) deltacodec.Row {
+		return deltacodec.Row{
+			Operation: deltacodec.Update, TimeTick: ts,
+			PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2, 9999}}}},
+			Assignments: []*messagespb.UpdateAssignment{{FieldId: field.FieldID, Literal: &schemapb.UpdateLiteral{
+				Value: &schemapb.UpdateLiteral_ScalarValue{ScalarValue: &schemapb.ValueField{Data: &schemapb.ValueField_IntData{IntData: value}}},
+			}}},
+		}
+	}
+	write := func(name string, rows ...deltacodec.Row) *datapb.Binlog {
+		path := filepath.Join(cfg.RootPath, name)
+		_, err := storage.WriteMutationDelta(ctx, path, storage.MutationDelta{Layout: layout, Rows: rows}, cfg, nil)
+		require.NoError(t, err)
+		return &datapb.Binlog{LogPath: path, EntriesNum: int64(len(rows)), UpdateKeys: int64(3 * len(rows)), TimestampTo: rows[len(rows)-1].TimeTick}
+	}
+	expr, err := buildArrowTestRetrievePlanExpr(suite.collection.Schema(), []int64{field.FieldID})
+	require.NoError(t, err)
+	check := func(ts uint64, want ...int32) {
+		t.Helper()
+		plan, err := segcore.NewRetrievePlan(suite.collection.GetCCollection(), expr, ts, 100, 0, 0, 0)
+		require.NoError(t, err)
+		defer plan.Delete()
+		res, err := local.RetrieveByOffsets(ctx, &segcore.RetrievePlanWithOffsets{RetrievePlan: plan, Offsets: []int64{1, 2, 3}})
+		require.NoError(t, err)
+		require.Len(t, res.GetFieldsData(), 1)
+		require.Equal(t, want, res.GetFieldsData()[0].GetScalars().GetIntData().GetData())
+	}
+	older := write("older", row(100, 18))
+	newer := write("newer", row(200, 35))
+	info.Deltalogs = []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{newer, older}}}
+	// A later DELETE for a different key must not suppress either UPDATE.
+	deletes := storage.NewInt64PrimaryKeys(1)
+	deletes.AppendRaw(80)
+	delta, err := storage.NewDeltaDataWithData(deletes, []uint64{500})
+	require.NoError(t, err)
+	require.NoError(t, local.LoadDeltaData(ctx, delta))
+	older.UpdateKeys++
+	err = loader.LoadDeltaLogsWithoutResource(ctx, local, info)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	require.ErrorContains(t, err, "expected 1 rows and 4 keys")
+	check(250, 1, 2, 3)
+	older.UpdateKeys--
+	info.CommitTimestamp = 100
+	require.NoError(t, loader.LoadDeltaLogsWithoutResource(ctx, local, info))
+	check(100, 1, 2, 3)
+	check(200, 35, 35, 3)
+	info.CommitTimestamp = 0
+	require.NoError(t, loader.LoadDeltaLogsWithoutResource(ctx, local, info))
+	check(99, 1, 2, 3)
+	check(100, 18, 18, 3)
+	check(199, 18, 18, 3)
+	check(200, 35, 35, 3)
+
+	// The TransformLog suffix can overlap the file prefix on replay.
+	apply := func(r deltacodec.Row) error {
+		return local.ApplyUpdates(ctx, r.TimeTick, &messagespb.UpdateMessageBody{PrimaryKeys: r.PrimaryKeys, Assignments: r.Assignments})
+	}
+	require.NoError(t, apply(row(200, 35)))
+	require.Error(t, apply(row(200, 99)))
+	require.NoError(t, apply(row(300, 44)))
+	require.NoError(t, loader.LoadDeltaLogsWithoutResource(ctx, local, info))
+	check(250, 35, 35, 3)
+	check(300, 44, 44, 3)
+
+	// Reload after the preparing collection has been detached. Read both
+	// kinds of deltas, including an UPDATE after a DELETE in the same manifest.
+	FinalizeLoad(local)
+	require.NoError(t, local.DetachPreparingCollection())
+	delPath := filepath.Join(cfg.RootPath, "delete")
+	writer, err := storage.NewDeltalogWriter(ctx, info.CollectionID, info.PartitionID, info.SegmentID, 1,
+		layout.PKType, delPath, storage.WithVersion(storage.StorageV2), storage.WithStorageConfig(cfg))
+	require.NoError(t, err)
+	rec, _, _, err := storage.BuildDeleteRecord([]storage.PrimaryKey{storage.NewInt64PrimaryKey(81)}, []uint64{450})
+	require.NoError(t, err)
+	defer rec.Release()
+	require.NoError(t, writer.Write(rec))
+	require.NoError(t, writer.Close())
+	parent := write("parent", row(350, 45))
+	child := write("child", row(400, 51))
+	info.Deltalogs = nil
+	info.ManifestPath = "parent"
+	info.ChildManifestPaths = []string{"child"}
+	defer mockey.Mock(packed.GetDeltaLogPathsFromManifest).To(func(path string, _ *indexpb.StorageConfig, _ ...uint32) ([]string, error) {
+		if path == "parent" {
+			return []string{newer.LogPath, delPath, parent.LogPath}, nil
+		}
+		return []string{older.LogPath, child.LogPath}, nil
+	}).Build().UnPatch()
+	require.NoError(t, loader.LoadDeltaLogsWithoutResource(ctx, local, info))
+	require.EqualValues(t, 98, local.RowNum())
+	check(349, 44, 44, 3)
+	check(399, 45, 45, 3)
+	check(400, 51, 51, 3)
+	require.EqualValues(t, 500, local.LastDeltaTimestamp())
 }
 
 // TestLoadDeltaData_LowerTsNotSkipped guards against the bug where L0-forwarded

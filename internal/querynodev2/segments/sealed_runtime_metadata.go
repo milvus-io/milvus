@@ -15,6 +15,9 @@ type sealedRuntimeMetadata struct {
 }
 
 type deltaStorageMetadata struct {
+	// Share the immutable physical schema snapshot for typed delta replay
+	// after the preparing collection has been detached.
+	schema            *schemapb.CollectionSchema
 	primaryKeyType    schemapb.DataType
 	external          bool
 	milvusTable       bool
@@ -26,6 +29,7 @@ type deltaStorageMetadata struct {
 func newDeltaStorageMetadata(schema *schemapb.CollectionSchema) deltaStorageMetadata {
 	resolver := typeutil.NewStorageColumnResolver(schema)
 	return deltaStorageMetadata{
+		schema:            schema,
 		primaryKeyType:    GetPkField(schema).GetDataType(),
 		external:          typeutil.IsExternalCollection(schema),
 		milvusTable:       resolver.IsMilvusTable(),

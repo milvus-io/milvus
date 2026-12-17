@@ -24,6 +24,7 @@ package segments
 import "C"
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -43,8 +44,10 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/querynodev2/pkoracle"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storage/deltacodec"
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
@@ -53,6 +56,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
@@ -783,18 +787,27 @@ func deltaWatermark(segment Segment, info *querypb.SegmentLoadInfo) uint64 {
 	return segment.LastDeltaTimestamp()
 }
 
-// loadDeltalogs applies historical deletes under the caller’s resource reservation.
-func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment, loadInfo *querypb.SegmentLoadInfo, watermark uint64) error {
+// loadDeltalogs applies historical deletes and typed updates before publication.
+func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment, loadInfo *querypb.SegmentLoadInfo, watermark uint64, schema *schemapb.CollectionSchema) error {
 	deltaLogs := loadInfo.GetDeltalogs()
 	ctx, sp := otel.Tracer(typeutil.QueryNodeRole).Start(ctx, fmt.Sprintf("LoadDeltalogs-%d", segment.ID()))
 	defer sp.End()
 	mlog.Debug(ctx, "loading delta...")
 
 	var rowNums int64
+	// The watermark and row count below apply only to DELETEs. Older
+	// UPDATEs can still affect historical reads or entirely different PKs.
+	var updateFiles []*datapb.Binlog
+	var deletePaths []string
 	for _, group := range deltaLogs {
-		for _, log := range group.GetBinlogs() {
-			if loadresource.DeltaLogPending(log, watermark) {
-				rowNums += log.GetEntriesNum()
+		for _, file := range group.GetBinlogs() {
+			if file.GetUpdateKeys() != 0 {
+				updateFiles = append(updateFiles, file)
+			} else if loadresource.DeltaLogPending(file, watermark) {
+				rowNums += file.GetEntriesNum()
+				if path := file.GetLogPath(); path != "" {
+					deletePaths = append(deletePaths, path)
+				}
 			}
 		}
 	}
@@ -809,9 +822,47 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 		}
 		metadata = newDeltaStorageMetadata(collection.Schema())
 	}
+	// A new QueryView can use a newer schema than the original physical load.
+	if schema == nil {
+		schema = metadata.schema
+	}
 	deltaData, err := storage.NewDeltaDataWithPkType(rowNums, metadata.primaryKeyType)
 	if err != nil {
 		return err
+	}
+
+	// Decoded rows own their PK lists and assignments. Check every file
+	// before applying updates, including the reader's final count checks.
+	var updates []deltacodec.Row
+	scope := deltacodec.Layout{
+		CollectionID: segment.Collection(), PartitionID: loadInfo.GetPartitionID(),
+		VChannel: loadInfo.GetInsertChannel(), PKType: metadata.primaryKeyType,
+	}
+	readUpdate := func(r *packed.PackedReader) error {
+		if err := scope.ValidateIdentity(); err != nil {
+			return err
+		}
+		layout, err := deltacodec.ReadLayout(scope, r.Schema(), schema)
+		if err != nil {
+			return err
+		}
+		for {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			record, err := r.ReadNext()
+			if err == io.EOF {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			rows, err := deltacodec.Decode(layout, record)
+			if err != nil {
+				return err
+			}
+			updates = append(updates, rows...)
+		}
 	}
 
 	readDeltaRecords := func(reader storage.RecordReader) error {
@@ -860,8 +911,7 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 		return readDeltaRecords(reader)
 	}
 
-	// Manifest-backed delta loading is shared by the parent segment and by
-	// compact-to child manifests carried as a load-time delete overlay.
+	// The parent and compact-to child manifests can both contain DELETE and UPDATE files.
 	readManifestDeltas := func(manifestPath string) error {
 		if isMilvusTableRealPK {
 			// Real-PK milvus-table manifests keep source deltalogs. Target-owned
@@ -886,7 +936,6 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 			if len(sourceDeltalogs) > 0 {
 				storageV3Paths := make([]string, 0)
 				legacyPaths := make([]string, 0)
-				// Manifest files are resolved separately, after admission.
 				sourceWatermark := segment.LastDeltaTimestamp()
 				for _, deltalog := range sourceDeltalogs {
 					for _, binlog := range deltalog.GetBinlogs() {
@@ -946,9 +995,18 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 					return err
 				}
 			}
+			if len(paths) == 0 {
+				return nil
+			}
+			plugin, err := hookutil.GetCollectionPluginContext(schema.GetProperties(), segment.Collection())
+			if err != nil {
+				return err
+			}
 			if err := readPaths(paths,
 				storage.WithStorageConfig(createStorageConfig()),
 				storage.WithVersion(storage.StorageV3),
+				storage.WithPluginContext(plugin),
+				storage.WithUpdateDeltaHandler(readUpdate),
 			); err != nil {
 				return err
 			}
@@ -961,19 +1019,27 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 			return err
 		}
 	} else {
-		// V1: delta data referenced by Deltalogs entries
-		paths := make([]string, 0)
-		for _, deltalog := range deltaLogs {
-			for _, binlog := range deltalog.GetBinlogs() {
-				if !loadresource.DeltaLogPending(binlog, watermark) {
-					continue
+		// Typed UPDATE files use the packed format even on a legacy parent.
+		if len(updateFiles) > 0 {
+			cfg := createStorageConfig()
+			plugin, err := hookutil.GetCollectionPluginContext(schema.GetProperties(), segment.Collection())
+			if err != nil {
+				return err
+			}
+			for _, file := range updateFiles {
+				if file.GetUpdateKeys() < 0 || file.GetLogPath() == "" {
+					return merr.WrapErrDataIntegrityMsg("invalid UPDATE delta %d", file.GetLogID())
 				}
-				if p := binlog.GetLogPath(); p != "" {
-					paths = append(paths, p)
+				err := storage.ReadMutationDelta(ctx, file, scope, schema, cfg, plugin, func(batch storage.MutationDelta) error {
+					updates = append(updates, batch.Rows...)
+					return nil
+				})
+				if err != nil {
+					return merr.Wrapf(err, "reading segment %d UPDATE delta %d", segment.ID(), file.GetLogID())
 				}
 			}
 		}
-		if err := readPaths(paths,
+		if err := readPaths(deletePaths,
 			storage.WithDownloader(func(ctx context.Context, paths []string) ([][]byte, error) {
 				return loader.cm.MultiRead(ctx, paths)
 			}),
@@ -982,8 +1048,7 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 		}
 	}
 
-	// Child manifests are loaded after the parent delete source so all delete
-	// records are folded into the same DeltaData before segcore sees the segment.
+	// Load all DELETEs before resolving UPDATE targets at their respective timestamps.
 	for _, manifestPath := range loadInfo.GetChildManifestPaths() {
 		if err := readManifestDeltas(manifestPath); err != nil {
 			return err
@@ -995,7 +1060,34 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 		return err
 	}
 
+	if len(updates) > 0 {
+		if err := replaySealedUpdates(ctx, segment, updates, loadInfo.GetCommitTimestamp()); err != nil {
+			return err
+		}
+	}
+
 	mlog.Debug(ctx, "load delta logs done", mlog.Int64("deleteCount", deltaData.DeleteRowCount()))
+	return nil
+}
+
+// Parent and child files can overlap. Keep the ordered append path and let
+// UpdatesRecord deduplicate equal (field, offset, TS) across files and live replay.
+func replaySealedUpdates(ctx context.Context, segment Segment, updates []deltacodec.Row, commitTS uint64) error {
+	local, ok := segment.(*LocalSegment)
+	if !ok || local.Type() != SegmentTypeSealed {
+		return merr.WrapErrServiceInternalMsg("historical UPDATE requires a sealed segment")
+	}
+	slices.SortStableFunc(updates, func(a, b deltacodec.Row) int { return cmp.Compare(a.TimeTick, b.TimeTick) })
+	for _, row := range updates {
+		// Imported rows only become eligible strictly after their commit TS.
+		if row.TimeTick <= commitTS {
+			continue
+		}
+		body := &messagespb.UpdateMessageBody{PrimaryKeys: row.PrimaryKeys, Assignments: row.Assignments}
+		if err := local.ApplyUpdates(ctx, row.TimeTick, body); err != nil {
+			return merr.Wrapf(err, "applying segment %d UPDATE at %d", segment.ID(), row.TimeTick)
+		}
+	}
 	return nil
 }
 
@@ -1058,7 +1150,7 @@ func readExternalFiles(
 }
 
 func (loader *segmentLoader) LoadDeltaLogsWithoutResource(ctx context.Context, segment Segment, loadInfo *querypb.SegmentLoadInfo) error {
-	return loader.loadDeltalogs(ctx, segment, loadInfo, deltaWatermark(segment, loadInfo))
+	return loader.loadDeltalogs(ctx, segment, loadInfo, deltaWatermark(segment, loadInfo), nil)
 }
 
 func createStorageConfig() *indexpb.StorageConfig {
@@ -1503,7 +1595,7 @@ func (loader *segmentLoader) PrepareReadState(ctx context.Context, segment *Loca
 				return err
 			}
 		}
-		if err := loader.loadDeltalogs(ctx, segment, prepared, watermark); err != nil {
+		if err := loader.loadDeltalogs(ctx, segment, prepared, watermark, collection.Schema()); err != nil {
 			return err
 		}
 		return plan.Execute(ctx)

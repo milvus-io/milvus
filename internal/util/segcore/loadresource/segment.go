@@ -275,9 +275,10 @@ func EstimateDeltaLoadingBytes(schema *schemapb.CollectionSchema, loadInfo *quer
 	return EstimateDeltaLoadingBytesSince(schema, loadInfo, deltaFactor, 0)
 }
 
-// DeltaLogPending matches the execution rule. Zero means the upper bound is unknown.
+// The watermark only covers DELETEs. UPDATEs must be replayed independently,
+// including files with timestamps below the latest applied DELETE.
 func DeltaLogPending(log *datapb.Binlog, watermark uint64) bool {
-	return log.GetTimestampTo() == 0 || log.GetTimestampTo() >= watermark
+	return log.GetUpdateKeys() != 0 || log.GetTimestampTo() == 0 || log.GetTimestampTo() >= watermark
 }
 
 // EstimateDeltaLoadingBytesSince filters explicit files only. A manifest
@@ -318,12 +319,13 @@ func estimateDeltaBytes(schema *schemapb.CollectionSchema, loadInfo *querypb.Seg
 				size = log.GetLogSize()
 				factor = deltaFactor
 			}
-			total = addPreparedLoadBytes(total, max(scaleLoadBytes(float64(size), factor), rowFloor(log.GetEntriesNum())))
+			keys := max(log.GetEntriesNum(), log.GetUpdateKeys())
+			total = addPreparedLoadBytes(total, max(scaleLoadBytes(float64(size), factor), rowFloor(keys)))
 		}
 	}
 	stats := manifestEstimateStats(schema, loadInfo)
 	// The manifest count includes explicit files and has no per-file watermark.
-	total = max(total, rowFloor(stats.GetDeleteNumRows()))
+	total = max(total, addPreparedLoadBytes(rowFloor(stats.GetDeleteNumRows()), rowFloor(stats.GetUpdateNumRows())))
 	// A manifest aggregate sums decoded sizes only. Legacy logs without
 	// MemorySize may be missing from it, so keep the larger estimate.
 	if size := stats.GetDeltaBinlogSize(); size > 0 {
