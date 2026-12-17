@@ -50,9 +50,9 @@ struct JsonStatsLoadPlan {
         if (sizes.version() != proto::index::JsonStatsSizes::V1 || meta <= 0 ||
             meta > total || columns < 0 || columns > total - meta ||
             sizes.shared_index_bytes() != total - meta - columns ||
-            (columns == 0 && HasFiles(info, JSON_STATS_SHREDDING_DATA_PATH)) ||
-            (sizes.shared_index_bytes() == 0 &&
-             HasFiles(info, JSON_STATS_SHARED_INDEX_PATH))) {
+            (columns > 0) != HasFiles(info, JSON_STATS_SHREDDING_DATA_PATH) ||
+            (sizes.shared_index_bytes() > 0) !=
+                HasFiles(info, JSON_STATS_SHARED_INDEX_PATH)) {
             // Legacy BSON readers used the entire artifact as their size hint.
             return {0, 0, total};
         }
