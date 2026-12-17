@@ -692,7 +692,7 @@ func TestReleasePromotesOnlyOneByteWaiter(t *testing.T) {
 				return false
 			}
 			for _, task := range s.retry.tasks {
-				task.retryAt = time.Now().Add(time.Hour)
+				task.retry.at = time.Now().Add(time.Hour)
 			}
 			return true
 		}, time.Second, time.Millisecond)

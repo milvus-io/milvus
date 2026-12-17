@@ -68,26 +68,34 @@ type oversizedRefusal interface {
 }
 
 type task struct {
+	scheduler  *Scheduler
+	ctx        context.Context
+	cancel     context.CancelFunc
+	stopCancel func() bool
+
+	state   state
+	pending bool
+	started bool
+
+	prepared  Prepared
+	complete  func(error)
+	admission Admission
+	err       error
+
+	priority int
+	sequence uint64
+	index    int
+
+	retry   retryState
+	metrics taskMetrics
+}
+
+type retryState struct {
+	attempts          int
+	at                time.Time
+	oversizedRefusals int
 	byteLimited       bool
 	maxOtherBytes     uint64
-	attempts          int
-	oversizedRefusals int
-	scheduler         *Scheduler
-	ctx               context.Context
-	cancel            context.CancelFunc
-	stopCancel        func() bool
-	state             state
-	pending           bool
-	started           bool
-	prepared          Prepared
-	complete          func(error)
-	admission         Admission
-	err               error
-	priority          int
-	sequence          uint64
-	retryAt           time.Time
-	index             int
-	metrics           taskMetrics
 }
 
 // Scheduler orders physical loading and performs admission without occupying a
@@ -291,9 +299,9 @@ func (s *Scheduler) run() {
 		var retryAt time.Time
 		if drain != nil {
 			idle = drain.AdmissionIdle()
-			retryAt = blocked.retryAt
+			retryAt = blocked.retry.at
 		} else if s.retry.Len() > 0 {
-			retryAt = s.retry.tasks[0].retryAt
+			retryAt = s.retry.tasks[0].retry.at
 		}
 		s.mu.Unlock()
 		if closed {
@@ -306,7 +314,7 @@ func (s *Scheduler) run() {
 			s.mu.Lock()
 			if s.exclusive == blocked {
 				if required {
-					blocked.retryAt = time.Now().Add(time.Second)
+					blocked.retry.at = time.Now().Add(time.Second)
 				} else {
 					s.draining = nil
 				}
@@ -339,7 +347,7 @@ func (s *Scheduler) dispatch() bool {
 		return false
 	}
 	now := time.Now()
-	for s.retry.Len() > 0 && !s.retry.tasks[0].retryAt.After(now) {
+	for s.retry.Len() > 0 && !s.retry.tasks[0].retry.at.After(now) {
 		t := heap.Pop(&s.retry).(*task)
 		t.state = waiting
 		heap.Push(&s.ready, t)
@@ -402,13 +410,13 @@ func (s *Scheduler) dispatch() bool {
 	}
 	if s.exclusive == t {
 		s.exclusive, s.draining = nil, nil
-		t.oversizedRefusals = 0
+		t.retry.oversizedRefusals = 0
 	} else if oldest {
 		s.selections = 0
 	} else {
 		s.selections++
 	}
-	t.attempts++
+	t.retry.attempts++
 	t.state = admitting
 	s.mu.Unlock()
 	var admission Admission
@@ -434,34 +442,34 @@ func (s *Scheduler) dispatch() bool {
 	}
 	if err != nil {
 		slot.Release()
-		if retry && admission == nil && !s.closed && t.attempts < maxAdmissionAttempts {
+		if retry && admission == nil && !s.closed && t.retry.attempts < maxAdmissionAttempts {
 			// Only repeated refusals of an individually oversized request
 			// justify pausing new dispatches. Ordinary pressure keeps rotating.
 			var oversized oversizedRefusal
 			if errors.As(err, &oversized) {
-				t.oversizedRefusals++
-				if t.oversizedRefusals >= 2 {
+				t.retry.oversizedRefusals++
+				if t.retry.oversizedRefusals >= 2 {
 					t.state = waiting
 					s.exclusive, s.draining = t, oversized
-					t.retryAt = time.Now().Add(time.Second)
+					t.retry.at = time.Now().Add(time.Second)
 					heap.Push(&s.ready, t)
 					s.mu.Unlock()
 					return true
 				}
 			} else {
-				t.oversizedRefusals = 0
+				t.retry.oversizedRefusals = 0
 			}
 			var limited interface{ MaxOtherInflightBytes() uint64 }
-			t.byteLimited = errors.As(err, &limited)
-			if t.byteLimited {
-				t.maxOtherBytes = limited.MaxOtherInflightBytes()
+			t.retry.byteLimited = errors.As(err, &limited)
+			if t.retry.byteLimited {
+				t.retry.maxOtherBytes = limited.MaxOtherInflightBytes()
 			}
 			t.state = delayed
 			// Rejoin behind peers already waiting, including on the fairness turn.
 			s.sequence++
 			t.sequence = s.sequence
-			delay := 100 * time.Millisecond << (t.attempts - 1)
-			t.retryAt = time.Now().Add(delay + time.Duration(rand.IntN(25))*time.Millisecond)
+			delay := 100 * time.Millisecond << (t.retry.attempts - 1)
+			t.retry.at = time.Now().Add(delay + time.Duration(rand.IntN(25))*time.Millisecond)
 			heap.Push(&s.retry, t)
 		} else {
 			s.cleanupLocked(t, err)
@@ -553,7 +561,7 @@ func (s *Scheduler) retryBytesLocked(remaining uint64) {
 	// Later heap entries retain their normal timer.
 	const maxCandidates = 128
 	for _, t := range s.retry.tasks[:min(maxCandidates, s.retry.Len())] {
-		if !t.byteLimited || remaining > t.maxOtherBytes {
+		if !t.retry.byteLimited || remaining > t.retry.maxOtherBytes {
 			continue
 		}
 		if best == nil || t.priority > best.priority ||

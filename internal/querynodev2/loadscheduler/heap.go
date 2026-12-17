@@ -25,8 +25,8 @@ func (h taskHeap) Len() int { return len(h.tasks) }
 func (h taskHeap) Less(i, j int) bool {
 	a, b := h.tasks[i], h.tasks[j]
 	if h.delayed {
-		if !a.retryAt.Equal(b.retryAt) {
-			return a.retryAt.Before(b.retryAt)
+		if !a.retry.at.Equal(b.retry.at) {
+			return a.retry.at.Before(b.retry.at)
 		}
 	} else if a.priority != b.priority {
 		return a.priority > b.priority
