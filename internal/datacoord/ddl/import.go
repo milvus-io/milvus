@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	streamingutil "github.com/milvus-io/milvus/internal/util/streamingutil/util"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -276,6 +277,9 @@ func (c *Callbacks) BroadcastImport(ctx context.Context,
 		return 0, false, merr.Wrap(err, "failed to start broadcast with collection id")
 	}
 	defer broadcaster.Close()
+	if err := c.Meta.CheckShardSplitOperation(ctx, collectionID, "Import"); err != nil {
+		return 0, false, err
+	}
 
 	// Re-check the replication state now that the broadcast holds the shared-cluster
 	// resource key. AlterReplicateConfig takes the exclusive-cluster key, so it cannot
@@ -296,6 +300,19 @@ func (c *Callbacks) BroadcastImport(ctx context.Context,
 	}
 	if coll.Schema.GetName() == "" {
 		return 0, false, merr.WrapErrServiceInternalMsg("collection %d has no canonical schema", collectionID)
+	}
+	var shardRouting *internalpb.ImportShardRouting
+	if coll.ShardModulus != 0 {
+		table, err := routing.Compile(coll.VChannelNames, coll.ShardInfos, coll.ShardModulus)
+		if err != nil {
+			return 0, false, err
+		}
+		shardRouting = table.ImportImage()
+		vchannels = routing.ImportWALChannels(shardRouting, vchannels)
+	} else if coll.NextVChannelIndex > 0 {
+		// A pre-fence abort can restore the original modulus. A delayed proxy
+		// can still hold the removed target names.
+		vchannels = coll.VChannelNames
 	}
 	// The schema is shared with the collection view; filter a copy.
 	schema := proto.Clone(coll.Schema).(*schemapb.CollectionSchema)
@@ -327,7 +344,7 @@ func (c *Callbacks) BroadcastImport(ctx context.Context,
 	msgOptions := funcutil.KeyValuePair2Map(options)
 	// Build import message without deprecated MsgBase
 	msg := message.NewImportMessageBuilderV1().
-		WithHeader(&message.ImportMessageHeader{CommitByCoordinator: true}).
+		WithHeader(&message.ImportMessageHeader{CommitByCoordinator: true, ShardRouting: shardRouting}).
 		WithBody(&msgpb.ImportMsg{
 			Base: &commonpb.MsgBase{
 				MsgType:   commonpb.MsgType_Import,

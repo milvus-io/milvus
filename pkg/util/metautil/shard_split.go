@@ -18,7 +18,9 @@ package metautil
 
 import (
 	"fmt"
+	"slices"
 
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 )
@@ -40,4 +42,34 @@ func IsCompactSplitTombstone(meta *streamingpb.VChannelMeta) bool {
 	return IsRetiredSplitSource(meta) && meta.GetSplit().GetSplitTaskId() > 0 && meta.GetCollectionInfo().GetCollectionId() > 0 &&
 		meta.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED &&
 		len(meta.GetCollectionInfo().GetSchemas()) == 0 && len(meta.GetCollectionInfo().GetPartitions()) == 0
+}
+
+func HashSplitRoutingFromTask(t *datapb.ShardSplitTaskInfo) *datapb.HashSplitRouting {
+	if t == nil {
+		return nil
+	}
+	residues := make(map[string]*datapb.Uint32List, len(t.GetTargetResidues()))
+	for k, v := range t.GetTargetResidues() {
+		residues[k] = &datapb.Uint32List{Values: slices.Clone(v.GetValues())}
+	}
+	return &datapb.HashSplitRouting{
+		TaskId:          t.GetTaskId(),
+		SourceVchannel:  t.GetSourceVchannel(),
+		NewShardModulus: t.GetNewShardModulus(),
+		TargetVchannels: slices.Clone(t.GetTargetVchannels()),
+		TargetResidues:  residues,
+	}
+}
+
+// CanCommitSplitL0 pins a draining L0 bake to the precise switch receipt that authorized it.
+func CanCommitSplitL0(active *datapb.ShardSplitTaskInfo, job *datapb.CompactionTask) bool {
+	issued := job.GetSplitRouting()
+	tick := job.GetPos().GetTimestamp()
+	if tick == 0 || active.GetCollectionDropping() || active.GetTaskId() != issued.GetTaskId() {
+		return false
+	}
+	if active.GetState() != datapb.ShardSplitTaskState_ShardSplitDraining {
+		return false
+	}
+	return tick == active.GetSwitchTimeTick() && tick == job.GetSplitSwitchTimeTick()
 }

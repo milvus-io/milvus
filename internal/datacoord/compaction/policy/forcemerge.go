@@ -118,6 +118,7 @@ func groupByPartitionChannel(segments []*meta.SegmentInfo) map[*view.CompactionG
 			CollectionID: seg.GetCollectionID(),
 			PartitionID:  seg.GetPartitionID(),
 			Channel:      seg.GetInsertChannel(),
+			SplitTarget:  seg.GetSplitTargetVchannel(),
 		}
 		groups[label] = append(groups[label], seg)
 	}
