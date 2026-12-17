@@ -6716,7 +6716,7 @@ user-task-polling:
 		Key:          "queryNode.exprCache.enabled",
 		FallbackKeys: []string{"enable_expr_cache"},
 		Version:      "3.0.0",
-		DefaultValue: "false",
+		DefaultValue: "true",
 		Doc:          "enable expression result cache",
 		Export:       true,
 	}

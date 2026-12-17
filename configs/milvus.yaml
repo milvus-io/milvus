@@ -863,7 +863,7 @@ queryNode:
   forwardBatchSize: 4194304 # the batch size delegator uses for forwarding stream delete in loading procedure
   delegatorPostLoadConcurrencyFactor: 1 # delegator post-load concurrency factor after worker LoadSegments returns. Concurrency is hardware.GetCPUNum * factor
   exprCache:
-    enabled: false # enable expression result cache
+    enabled: true # enable expression result cache
     mode: disk # cache mode: 'disk' or 'memory' (sealed segments only)
     minEvalDurationUs: 1000 # global latency filter: skip expressions that eval faster than this (0=disabled)
     admissionThreshold: 2 # per-cache-key frequency admission for memory and disk mode: cache after N+ occurrences (1=no gating)
