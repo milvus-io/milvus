@@ -208,25 +208,39 @@ func (n ExpandNullVectorsNode) Run(_ context.Context, _ *dag.ExecContext, in dag
 	return n.Expand(resp, packed)
 }
 
+func expandQueryCounts(counts []int64, validData []bool, field string) ([]int64, error) {
+	expanded := make([]int64, len(validData))
+	next := 0
+	for i, valid := range validData {
+		if valid {
+			if next == len(counts) {
+				return nil, merr.WrapErrServiceInternalMsg("missing %s for non-null input %d", field, i)
+			}
+			expanded[i] = counts[next]
+			next++
+		}
+	}
+	if next != len(counts) {
+		return nil, merr.WrapErrServiceInternalMsg("search returned %d %s entries for %d non-null inputs", len(counts), field, next)
+	}
+	return expanded, nil
+}
+
 func (ExpandNullVectorsNode) Expand(resp *milvuspb.SearchResults, packed *frame.PackedPlaceholder) (dag.Result[*milvuspb.SearchResults], error) {
 	if len(packed.ValidData) == 0 {
 		return dag.Skip(resp), nil
 	}
 
-	topks := resp.GetResults().GetTopks()
-	expanded := make([]int64, len(packed.ValidData))
-	next := 0
-	for i, valid := range packed.ValidData {
-		if valid {
-			if next == len(topks) {
-				return dag.Result[*milvuspb.SearchResults]{}, merr.WrapErrServiceInternalMsg("missing search result for non-null input %d", i)
-			}
-			expanded[i] = topks[next]
-			next++
-		}
+	expandedTopks, err := expandQueryCounts(resp.GetResults().GetTopks(), packed.ValidData, "topks")
+	if err != nil {
+		return dag.Result[*milvuspb.SearchResults]{}, err
 	}
-	if next != len(topks) {
-		return dag.Result[*milvuspb.SearchResults]{}, merr.WrapErrServiceInternalMsg("search returned %d query blocks for %d non-null inputs", len(topks), next)
+	var expandedAggTopks []int64
+	if aggTopks := resp.GetResults().GetAggTopks(); len(aggTopks) > 0 {
+		expandedAggTopks, err = expandQueryCounts(aggTopks, packed.ValidData, "agg_topks")
+		if err != nil {
+			return dag.Result[*milvuspb.SearchResults]{}, err
+		}
 	}
 
 	out := &milvuspb.SearchResults{
@@ -237,6 +251,9 @@ func (ExpandNullVectorsNode) Expand(resp *milvuspb.SearchResults, packed *frame.
 	}
 	out.ProtoReflect().SetUnknown(resp.ProtoReflect().GetUnknown())
 	out.Results.NumQueries = packed.OrigNQ
-	out.Results.Topks = expanded
+	out.Results.Topks = expandedTopks
+	if expandedAggTopks != nil {
+		out.Results.AggTopks = expandedAggTopks
+	}
 	return dag.Continue(out), nil
 }

@@ -303,6 +303,33 @@ func TestSearchByPKInvalidResultShape(t *testing.T) {
 		_, err := (ExpandNullVectorsNode{}).Expand(resp, p)
 		require.ErrorIs(t, err, merr.ErrServiceInternal)
 	}
+	for _, aggTopks := range [][]int64{{2}, {2, 1, 3}} {
+		resp := &milvuspb.SearchResults{Results: &schemapb.SearchResultData{Topks: []int64{0, 0}, AggTopks: aggTopks}}
+		_, err := (ExpandNullVectorsNode{}).Expand(resp, p)
+		require.ErrorIs(t, err, merr.ErrServiceInternal)
+	}
+}
+
+func TestExpandNullVectorsExpandsAggTopks(t *testing.T) {
+	p := &frame.PackedPlaceholder{OrigNQ: 3, ValidNQ: 2, ValidData: []bool{true, false, true}}
+	resp := &milvuspb.SearchResults{
+		Status: merr.Success(),
+		Results: &schemapb.SearchResultData{
+			NumQueries: 2,
+			Topks:      []int64{0, 0},
+			AggTopks:   []int64{2, 1},
+			AggBuckets: []*schemapb.AggBucket{{Count: 5}, {Count: 3}, {Count: 1}},
+		},
+	}
+	before := proto.CloneOf(resp)
+	got, err := (ExpandNullVectorsNode{}).Expand(resp, p)
+	require.NoError(t, err)
+	require.Equal(t, dag.ActionContinue, got.Action)
+	require.EqualValues(t, 3, got.Output.Results.NumQueries)
+	require.Equal(t, []int64{0, 0, 0}, got.Output.Results.Topks)
+	require.Equal(t, []int64{2, 0, 1}, got.Output.Results.AggTopks)
+	require.Len(t, got.Output.Results.AggBuckets, 3)
+	require.True(t, proto.Equal(before, resp))
 }
 
 func TestPlaceholderNodesRejectCrossGraphInputs(t *testing.T) {
