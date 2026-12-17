@@ -426,7 +426,8 @@ func TestExecuteDQLGRPCSearchEntry(t *testing.T) {
 		TimeoutMs:      proto.Int64(budget.Milliseconds()),
 		Requests: executeDQLSearchRequests([]*milvuspb.SearchRequest{
 			{CollectionName: collection, PartitionNames: []string{"part_.*"}, SearchInput: vectorInput},
-			{DbName: "explicit_db", CollectionName: collection, PartitionNames: []string{"part_.*"}, SearchInput: &milvuspb.SearchRequest_Ids{
+			// The three IDs determine quota even if the client declares a stale NQ.
+			{DbName: "explicit_db", CollectionName: collection, PartitionNames: []string{"part_.*"}, Nq: 9, SearchInput: &milvuspb.SearchRequest_Ids{
 				Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2, 3}}}},
 			}},
 			{DbName: "denied_db", CollectionName: collection, Nq: 2, SearchInput: vectorInput},
@@ -434,16 +435,19 @@ func TestExecuteDQLGRPCSearchEntry(t *testing.T) {
 			{CollectionName: collection, Nq: 1, SearchInput: vectorInput},
 			{CollectionName: collection, Nq: -1, SearchInput: vectorInput},
 			{CollectionName: collection, Nq: 1, SearchInput: &milvuspb.SearchRequest_PlaceholderGroup{PlaceholderGroup: []byte{0xff}}},
-			{CollectionName: collection, SearchInput: &milvuspb.SearchRequest_Ids{Ids: &schemapb.IDs{}}},
+			{CollectionName: collection, SearchInput: &milvuspb.SearchRequest_Ids{Ids: &schemapb.IDs{
+				IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{}},
+			}}},
 			{CollectionName: collection, PartitionNames: []string{"["}, Nq: 2, SearchInput: vectorInput},
 			{CollectionName: collection, Nq: 2, SearchInput: vectorInput},
 			{},
 			nil,
+			{CollectionName: collection, SearchInput: &milvuspb.SearchRequest_Ids{Ids: &schemapb.IDs{}}},
 		}...),
 	})
 	require.NoError(t, err)
 	require.NoError(t, merr.Error(response.GetStatus()))
-	require.Len(t, response.GetResults(), 12)
+	require.Len(t, response.GetResults(), 13)
 	require.Equal(t, beforeBatchMetric+1, testutil.ToFloat64(batchMetric))
 	for i, nq := range map[int]int64{0: 2, 1: 3, 9: 2} {
 		result := response.GetResults()[i]
@@ -458,7 +462,7 @@ func TestExecuteDQLGRPCSearchEntry(t *testing.T) {
 	}
 	require.ErrorIs(t, merr.Error(response.GetResults()[2].GetStatus()), merr.ErrPrivilegeNotPermitted)
 	require.Nil(t, response.GetResults()[2].GetResult())
-	for _, i := range []int{3, 4, 5, 6, 7, 8, 10, 11} {
+	for _, i := range []int{3, 4, 5, 6, 7, 8, 10, 11, 12} {
 		require.ErrorIs(t, merr.Error(response.GetResults()[i].GetStatus()), merr.ErrParameterInvalid, "item %d", i)
 		require.Nil(t, response.GetResults()[i].GetResult())
 	}
