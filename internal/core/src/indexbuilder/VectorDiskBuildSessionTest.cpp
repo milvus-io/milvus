@@ -27,11 +27,14 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include <folly/ScopeGuard.h>
 #include "common/Schema.h"
 #include "index/contracts/query/IVectorReader.h"
 #include "indexbuilder/test_utils/SourceBuildTestUtils.h"
+#include "knowhere/comp/knowhere_config.h"
 #include "knowhere/index/index_factory.h"
 #include "knowhere/sparse_utils.h"
 #include "milvus-storage/common/constants.h"
@@ -244,6 +247,61 @@ TEST_P(NullableSparseDiskBuildTest, BuildAndLoadWithUnknownDimension) {
 INSTANTIATE_TEST_SUITE_P(NullableSegments,
                          NullableSparseDiskBuildTest,
                          ::testing::Bool());
+
+TEST_F(VectorDiskBuildSessionTest,
+       CancelInFlightBuildCleansStagingAndAllowsRetry) {
+    constexpr int64_t rows = 20000;
+    auto prepared = PrepareColumnar(rows);
+    prepared.request.params[index::DISK_ANN_MAX_DEGREE] = 48;
+    prepared.request.params[index::DISK_ANN_SEARCH_LIST_SIZE] = 200;
+    prepared.request.params[index::DISK_ANN_BUILD_THREAD_NUM] = 1;
+    ASSERT_NO_FATAL_FAILURE(WriteColumnar(prepared, rows));
+    prepared.request.source = StorageV2BuildSource{{{DataPath()}}};
+
+    const auto configured_pool_size =
+        knowhere::KnowhereConfig::GetBuildThreadPoolSize();
+    const auto prev_pool_size =
+        configured_pool_size > 0
+            ? configured_pool_size
+            : std::max<size_t>(2, std::thread::hardware_concurrency());
+    knowhere::KnowhereConfig::SetBuildThreadPoolSize(1);
+    auto restore_pool = folly::makeGuard([&]() {
+        knowhere::KnowhereConfig::SetBuildThreadPoolSize(prev_pool_size);
+    });
+
+    {
+        BuildSession cancelled_session(prepared.request,
+                                       prepared.file_manager_context);
+        cancelled_session.LoadData();
+        ASSERT_TRUE(cancelled_session.TryReserveBuild());
+
+        std::exception_ptr build_err;
+        std::thread worker([&] {
+            try {
+                cancelled_session.Build();
+            } catch (...) {
+                build_err = std::current_exception();
+            }
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        cancelled_session.Cancel();
+        worker.join();
+
+        ASSERT_NE(build_err, nullptr);
+        try {
+            std::rethrow_exception(build_err);
+        } catch (const SegcoreError& err) {
+            EXPECT_EQ(err.get_error_code(), FollyCancel);
+        }
+    }
+
+    // Retry on the exact same prepared request & staging parent must succeed cleanly.
+    knowhere::KnowhereConfig::SetBuildThreadPoolSize(prev_pool_size);
+    prepared.request.params[index::DISK_ANN_BUILD_THREAD_NUM] = 2;
+    prepared.request.params[index::DISK_ANN_SEARCH_LIST_SIZE] = 64;
+    const auto stats = Publish(prepared);
+    EXPECT_FALSE(stats.Files().empty());
+}
 
 }  // namespace
 }  // namespace milvus::indexbuilder::test

@@ -306,6 +306,15 @@ BuildIndex(CIndex index) {
     CGO_CATCH_AND_RETURN_CSTATUS
 }
 
+CStatus
+CancelIndexBuild(CIndex index) {
+    try {
+        RequireBuildSession(index).Cancel();
+        return SuccessCStatus();
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
+
 // Build the JSON shredding layout through JsonKeyStats, independently of the
 // index-family builder registry. This path still uses its own Build/Upload
 // pipeline rather than storage::Artifact; typed sub-column integration remains
