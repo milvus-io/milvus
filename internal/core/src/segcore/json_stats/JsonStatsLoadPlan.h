@@ -49,11 +49,27 @@ struct JsonStatsLoadPlan {
         const auto columns = sizes.shredding_bytes();
         if (sizes.version() != proto::index::JsonStatsSizes::V1 || meta <= 0 ||
             meta > total || columns < 0 || columns > total - meta ||
-            sizes.shared_index_bytes() != total - meta - columns ||
-            (columns > 0) != HasFiles(info, JSON_STATS_SHREDDING_DATA_PATH) ||
-            (sizes.shared_index_bytes() > 0) !=
-                HasFiles(info, JSON_STATS_SHARED_INDEX_PATH)) {
+            sizes.shared_index_bytes() != total - meta - columns) {
             // Legacy BSON readers used the entire artifact as their size hint.
+            return {0, 0, total};
+        }
+        // Match JsonKeyStats::Load: shared_key_index/meta.json_0 is not layout metadata.
+        int metadata_files = 0;
+        bool shredding = false;
+        bool shared = false;
+        for (const auto& file : info.files()) {
+            if (file.find(JSON_STATS_SHARED_INDEX_PATH) != std::string::npos) {
+                shared = true;
+            } else if (file.find(JSON_STATS_SHREDDING_DATA_PATH) !=
+                       std::string::npos) {
+                shredding = true;
+            } else if (file.find(JSON_STATS_META_FILE_NAME) !=
+                       std::string::npos) {
+                ++metadata_files;
+            }
+        }
+        if (metadata_files != 1 || (columns > 0) != shredding ||
+            (sizes.shared_index_bytes() > 0) != shared) {
             return {0, 0, total};
         }
         return {meta, columns, sizes.shared_index_bytes()};

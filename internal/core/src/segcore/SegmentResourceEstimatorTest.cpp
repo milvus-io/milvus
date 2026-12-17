@@ -659,6 +659,9 @@ TEST_F(SegmentResourceEstimatorTest, JsonComponentSizesRequireConsistentTotal) {
     EXPECT_EQ(plan.metadata_bytes, 10);
     EXPECT_EQ(plan.shredding_bytes, 60);
     auto missing = info;
+    missing.mutable_files()->DeleteSubrange(0, 1);
+    EXPECT_EQ(JsonStatsLoadPlan::Prepare(missing).shared_index_bytes, 100);
+    missing = info;
     missing.mutable_files()->DeleteSubrange(1, 1);
     EXPECT_EQ(JsonStatsLoadPlan::Prepare(missing).shared_index_bytes, 100);
     sizes->set_shared_index_bytes(0);
