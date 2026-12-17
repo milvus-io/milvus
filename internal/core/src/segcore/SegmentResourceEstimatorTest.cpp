@@ -2993,6 +2993,23 @@ TEST_F(SegmentResourceEstimatorTest, ExternalMarginRequiresRawRead) {
     EXPECT_EQ(estimate(1.5).private_overhead.memory_bytes, 500);
     auto compact = target.GetProto();
     compact.clear_estimate_column_groups();
+    auto no_sizes = compact;
+    auto unsized = [&] {
+        return EstimateLoadDiffResources(SegmentLoadInfo(no_sizes, layout),
+                                         diff,
+                                         layout,
+                                         {1, 1, 1, 1.5})
+            .profile;
+    };
+    EXPECT_EQ(unsized().added_usage.memory_bytes, 10 * sizeof(int64_t));
+    EXPECT_EQ(unsized().private_overhead.memory_bytes, 5 * sizeof(int64_t));
+    no_sizes.add_estimate_column_groups()->set_fieldid(pk.get());
+    EXPECT_EQ(unsized().added_usage.memory_bytes, 10 * sizeof(int64_t));
+    no_sizes.set_estimated_bytes_per_row(100);
+    EXPECT_EQ(unsized().added_usage.memory_bytes, 1000);
+    diff.column_groups_to_lazyload.front().defer_payload = true;
+    EXPECT_EQ(unsized().added_usage.memory_bytes, 0);
+    diff.column_groups_to_lazyload.front().defer_payload = false;
     compact.set_estimated_bytes_per_row(100);
     const auto fallback =
         EstimateLoadDiffResources(SegmentLoadInfo(std::move(compact), layout),

@@ -712,17 +712,7 @@ LegacyMetadataResolver::ResolveSamples(const LoadExternalManifestOp& external) {
             }
         });
     };
-    if (supplied.empty() && !external.deferred &&
-        target.GetEstimatedBytesPerRow() > 0) {
-        auto& sample = plan.projections.emplace_back();
-        auto* group = &sample.group;
-
-        add_external_projection(group);
-        sample.rows = projection_rows;
-        sample.bytes = SignedSize(SaturatingMultiply(
-            projection_rows, Nonnegative(target.GetEstimatedBytesPerRow())));
-        Inspect(sample);
-    }
+    bool has_size = false;
     for (const auto& source : supplied) {
         auto& sample = plan.projections.emplace_back();
         auto* group = &sample.group;
@@ -735,7 +725,24 @@ LegacyMetadataResolver::ResolveSamples(const LoadExternalManifestOp& external) {
 
         AddSizes(sample, source);
         Inspect(sample);
+        has_size |= sample.inspection.has_live_field && sample.bytes != 0;
     }
+    if (external.deferred || has_size) {
+        return;
+    }
+
+    // Compaction can leave descriptors without sizes. Use the sampled row
+    // width first, then the selected schema widths as for missing groups.
+    auto& sample = plan.projections.emplace_back();
+    add_external_projection(&sample.group);
+    const auto width = Nonnegative(target.GetEstimatedBytesPerRow());
+    if (width) {
+        sample.rows = projection_rows;
+        sample.bytes = SignedSize(SaturatingMultiply(projection_rows, width));
+    } else {
+        AddSizes(sample, SizedDescriptor(sample.group));
+    }
+    Inspect(sample);
 }
 
 }  // namespace milvus::segcore::load_resource
