@@ -252,6 +252,22 @@ CStatus
 PinSealedSegmentReadState(CSegmentInterface c_segment,
                           CSegmentInterface* read_segment);
 
+// Acquire is synchronous. Cancel may run concurrently with Acquire. Release
+// follows both, including on failure, before the read segment is destroyed.
+typedef void* CSegmentCachePin;
+
+CStatus
+NewSegmentCachePin(CSegmentCachePin* pin);
+
+CStatus
+AcquireSegmentCachePin(CSegmentCachePin pin, CSegmentInterface segment);
+
+void
+CancelSegmentCachePin(CSegmentCachePin pin);
+
+void
+ReleaseSegmentCachePin(CSegmentCachePin pin);
+
 void
 DeleteSegment(CSegmentInterface c_segment);
 

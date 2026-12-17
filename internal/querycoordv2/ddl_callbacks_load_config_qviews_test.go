@@ -111,7 +111,7 @@ func TestReleaseCollectionUsesQViewsLoadConfigAsLoadedSource(t *testing.T) {
 
 	released, err := server.broadcastDropLoadConfigCollectionV2ForReleaseCollection(ctx, &querypb.ReleaseCollectionRequest{
 		CollectionID: collectionID,
-	}, false)
+	}, nil)
 	require.NoError(t, err)
 	require.True(t, released)
 	require.NotNil(t, captured)

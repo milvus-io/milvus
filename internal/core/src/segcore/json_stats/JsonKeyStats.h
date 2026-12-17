@@ -80,6 +80,10 @@ class TraverseJsonForBuildStatsAccessor;
 class JsonStatsProjectionTestAccessor;
 class JsonStatsScanTestAccessor;
 
+namespace milvus::segcore {
+class SegmentCachePin;
+}  // namespace milvus::segcore
+
 namespace milvus::index {
 
 struct JsonStatsParquetMetadata;
@@ -110,6 +114,7 @@ CreateJsonStatsRowRanges(const std::vector<FieldDataPtr>& field_datas,
 // Upload/Load pipeline rather than storage::Artifact. JSON layout routing and
 // sub-column promotion are not implemented by merely moving this class.
 class JsonKeyStats {
+    friend class milvus::segcore::SegmentCachePin;
     friend class ::JsonStatsGroupByTestAccessor;
 
  public:

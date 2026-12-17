@@ -24,10 +24,14 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "common/OpContext.h"
 #include "milvus-storage/common/lrucache.h"
 #include "milvus-storage/properties.h"
 #include "milvus-storage/lob_column/lob_column_reader.h"
@@ -41,6 +45,10 @@ inline milvus_storage::lob_column::EncodedRef
 MakeTextLobEncodedRef(const void* data, size_t size) {
     return {static_cast<const uint8_t*>(data), size};
 }
+
+// Empty and inline TEXT values have no backing LOB file.
+std::optional<std::string>
+TextLobFileId(std::string_view encoded);
 
 struct TextColumnCacheConfig {
     size_t max_file_readers = 64;  // Maximum number of cached file readers
@@ -90,6 +98,15 @@ class TextColumnCache {
     TextColumnCache(TextColumnCache&&) = delete;
     TextColumnCache&
     operator=(TextColumnCache&&) = delete;
+
+    std::shared_ptr<void>
+    PinFiles(OpContext& ctx,
+             const std::string& local_root,
+             const std::string& lob_base_path,
+             std::shared_ptr<arrow::fs::FileSystem> fs,
+             const std::shared_ptr<const milvus_storage::api::Properties>&
+                 properties,
+             std::unordered_set<std::string> file_ids);
 
     // Get or create a LobColumnReader for the given lob_base_path
     //
@@ -148,6 +165,17 @@ class TextColumnCache {
     Clear();
 
  private:
+    struct PinRegistry;
+    std::shared_ptr<PinRegistry> pins_;
+
+    std::shared_ptr<CachedTextLobReader>
+    ReaderForBatch(
+        const std::string& path,
+        const std::shared_ptr<arrow::fs::FileSystem>& fs,
+        const std::shared_ptr<const milvus_storage::api::Properties>&
+            properties,
+        const std::vector<milvus_storage::lob_column::EncodedRef>& refs);
+
     TextColumnCacheConfig config_;
     TextLobReaderFactory reader_factory_;
 

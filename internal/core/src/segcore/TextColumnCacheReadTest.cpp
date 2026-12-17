@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "cachinglayer/Utils.h"
+#include "common/EasyAssert.h"
 #include "milvus-storage/format/vortex/vortex_format_reader.h"
 #include "milvus-storage/lob_column/lob_column_manager.h"
 #include "milvus-storage/lob_column/lob_column_writer.h"
@@ -38,6 +39,33 @@
 
 namespace milvus::segcore {
 namespace {
+
+TEST(TextColumnCachePin, DecodesOnlyExternalReferences) {
+    using namespace milvus_storage::lob_column;
+    EXPECT_FALSE(TextLobFileId({}));
+    EXPECT_FALSE(TextLobFileId(std::string_view("\0text", 5)));
+
+    uint8_t uuid[UUID_BINARY_SIZE] = {0x12, 0x34};
+    const auto ref = EncodeLOBReference(uuid, 7);
+    const std::string encoded(reinterpret_cast<const char*>(ref.data()),
+                              ref.size());
+    EXPECT_EQ(TextLobFileId(encoded), "12340000-0000-0000-0000-000000000000");
+}
+
+TEST(TextColumnCachePin, RejectsMalformedReferences) {
+    using namespace milvus_storage::lob_column;
+    for (const auto& value :
+         {std::string(1, FLAG_LOB_REFERENCE),
+          std::string(LOB_REFERENCE_SIZE + 1, FLAG_LOB_REFERENCE),
+          std::string(LOB_REFERENCE_SIZE, '\x02')}) {
+        try {
+            TextLobFileId(value);
+            FAIL() << "expected a malformed TEXT LOB reference";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), ErrorCode::DataFormatBroken);
+        }
+    }
+}
 
 struct TextReadRange {
     std::string path;
@@ -342,6 +370,21 @@ TEST_P(TextColumnCacheReadTest, RepeatedLobReadsReuseReadersButReadDataAgain) {
         EXPECT_GT(BytesOutsideMetadata(again, metadata), 0)
             << "current LOB path caches readers, not previously read payload";
     }
+
+    // A pin protects the file, independently of the ordinary reader LRU.
+    OpContext ctx;
+    auto pin = cache.PinFiles(ctx,
+                              directory->Path(),
+                              config.lob_base_path,
+                              fs,
+                              config.properties,
+                              {DecodeLOBReference(refs.front().data).file_id});
+    ASSERT_NE(pin, nullptr);
+    trace->Take();
+    cache.Clear();
+    ASSERT_EQ(Read(cache, fs, config, refs), texts);
+    EXPECT_EQ(trace->Take().Bytes(), 0);
+    pin.reset();
 
     // Control: clearing the reader cache must cause the file to be opened again.
     cache.Clear();

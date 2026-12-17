@@ -39,6 +39,16 @@ message CollectionLoadConfig {
     bool user_specified_replica_mode = 8;
     // Loading intent created by AutoLoad. Boost preparation only while the shard lacks a healthy Up view.
     bool auto_load = 9;
+    CollectionPin pin = 10;
+}
+
+// The first complete warmup starts a fixed protection period. Rebalancing
+// and subsequent warmups never move that timestamp.
+message CollectionPin {
+    int64 duration_ms = 1; // -1 means never, 0 explicitly removes the pin
+    int64 ready_at_unix_ms = 2;
+    bool expired = 3;
+    int64 requested_at_unix_ms = 4;
 }
 
 // Field selection owned by immutable QueryView requirements. WAL messages use their own definition.
@@ -147,6 +157,7 @@ message QueryViewMeta {
     int64 required_streaming_version = 10;
     // Copied from the selected DataView. Absent or zero means this View's own DataVersion.
     DataVersion minimum_handoff_data_version = 11;
+    bool pin = 12;
 }
 
 // QueryViewOfStreamingNode is the StreamingNode-local part of a QueryView.
@@ -168,6 +179,9 @@ message ClusteredPartitionStats {
 message QueryViewOfQueryNode {
     int64 node_id = 1;
     repeated QueryViewOfPartition partitions = 2;
+    // Filled by the follower only. Echoing a plan cannot acknowledge a pin.
+    bool pin_ready = 3;
+    int32 pin_error_code = 4;
 }
 
 // QueryViewVersion is ordered lexicographically by

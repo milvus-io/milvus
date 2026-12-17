@@ -16,7 +16,18 @@ type SchemaUpView struct {
 	LoadInfoVersion uint64
 }
 
+// PinProgress describes only the newest pinned generation. Counts from
+// retained older views must never satisfy a replacement's preparation.
+type PinProgress struct {
+	LoadInfoVersion  uint64
+	Version          qviews.QueryViewVersion
+	Ready            bool
+	Completed, Total int64
+	ErrorCode        int32
+}
+
 type ShardStats struct {
+	Pin *PinProgress
 	// MaybeUped records whether this manager has seen or recovered evidence of Up.
 	MaybeUped  bool
 	UpBySchema map[int32]SchemaUpView

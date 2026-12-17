@@ -441,6 +441,80 @@ func (_c *MockQueryCoordClient_Close_Call) RunAndReturn(run func() error) *MockQ
 	return _c
 }
 
+// CollectionPin provides a mock function with given fields: ctx, in, opts
+func (_m *MockQueryCoordClient) CollectionPin(ctx context.Context, in *querypb.CollectionPinRequest, opts ...grpc.CallOption) (*querypb.CollectionPinResponse, error) {
+	_va := make([]interface{}, len(opts))
+	for _i := range opts {
+		_va[_i] = opts[_i]
+	}
+	var _ca []interface{}
+	_ca = append(_ca, ctx, in)
+	_ca = append(_ca, _va...)
+	ret := _m.Called(_ca...)
+
+	if len(ret) == 0 {
+		panic("no return value specified for CollectionPin")
+	}
+
+	var r0 *querypb.CollectionPinResponse
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context, *querypb.CollectionPinRequest, ...grpc.CallOption) (*querypb.CollectionPinResponse, error)); ok {
+		return rf(ctx, in, opts...)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, *querypb.CollectionPinRequest, ...grpc.CallOption) *querypb.CollectionPinResponse); ok {
+		r0 = rf(ctx, in, opts...)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*querypb.CollectionPinResponse)
+		}
+	}
+
+	if rf, ok := ret.Get(1).(func(context.Context, *querypb.CollectionPinRequest, ...grpc.CallOption) error); ok {
+		r1 = rf(ctx, in, opts...)
+	} else {
+		r1 = ret.Error(1)
+	}
+
+	return r0, r1
+}
+
+// MockQueryCoordClient_CollectionPin_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'CollectionPin'
+type MockQueryCoordClient_CollectionPin_Call struct {
+	*mock.Call
+}
+
+// CollectionPin is a helper method to define mock.On call
+//   - ctx context.Context
+//   - in *querypb.CollectionPinRequest
+//   - opts ...grpc.CallOption
+func (_e *MockQueryCoordClient_Expecter) CollectionPin(ctx interface{}, in interface{}, opts ...interface{}) *MockQueryCoordClient_CollectionPin_Call {
+	return &MockQueryCoordClient_CollectionPin_Call{Call: _e.mock.On("CollectionPin",
+		append([]interface{}{ctx, in}, opts...)...)}
+}
+
+func (_c *MockQueryCoordClient_CollectionPin_Call) Run(run func(ctx context.Context, in *querypb.CollectionPinRequest, opts ...grpc.CallOption)) *MockQueryCoordClient_CollectionPin_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		variadicArgs := make([]grpc.CallOption, len(args)-2)
+		for i, a := range args[2:] {
+			if a != nil {
+				variadicArgs[i] = a.(grpc.CallOption)
+			}
+		}
+		run(args[0].(context.Context), args[1].(*querypb.CollectionPinRequest), variadicArgs...)
+	})
+	return _c
+}
+
+func (_c *MockQueryCoordClient_CollectionPin_Call) Return(_a0 *querypb.CollectionPinResponse, _a1 error) *MockQueryCoordClient_CollectionPin_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+func (_c *MockQueryCoordClient_CollectionPin_Call) RunAndReturn(run func(context.Context, *querypb.CollectionPinRequest, ...grpc.CallOption) (*querypb.CollectionPinResponse, error)) *MockQueryCoordClient_CollectionPin_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // ComputePhraseMatchSlop provides a mock function with given fields: ctx, in, opts
 func (_m *MockQueryCoordClient) ComputePhraseMatchSlop(ctx context.Context, in *querypb.ComputePhraseMatchSlopRequest, opts ...grpc.CallOption) (*querypb.ComputePhraseMatchSlopResponse, error) {
 	_va := make([]interface{}, len(opts))

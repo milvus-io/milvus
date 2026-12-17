@@ -49,6 +49,7 @@ const (
 )
 
 type releaseCandidate struct {
+	configVersion       uint64
 	collectionID        int64
 	lastActiveUnixNanos int64
 	reason              collectionReleaseReason
@@ -258,7 +259,7 @@ func (m *collectionUsageManager) scan(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if !cfg.AutoLoad || !m.collectionReady(collectionID) {
+		if !cfg.AutoLoad || cfg.Pinned() || !m.collectionReady(collectionID) {
 			continue
 		}
 		candidate, tti, ok := m.releaseCandidate(ctx, cfg, feedback)
@@ -361,7 +362,7 @@ func (m *collectionUsageManager) releaseCandidate(ctx context.Context, cfg *load
 		m.handleLoadConfigChange(collectionID, true)
 		return releaseCandidate{}, 0, false
 	}
-	return releaseCandidate{collectionID: collectionID, lastActiveUnixNanos: lastActiveUnixNanos, reason: releaseReasonTTI}, tti, true
+	return releaseCandidate{collectionID: collectionID, configVersion: cfg.Version, lastActiveUnixNanos: lastActiveUnixNanos, reason: releaseReasonTTI}, tti, true
 }
 
 func idleFor(lastActiveUnixNanos int64, tti time.Duration) bool {
@@ -435,7 +436,7 @@ func (m *collectionUsageManager) dispatchReleasesLocked(ctx context.Context) {
 
 func (m *collectionUsageManager) runRelease(ctx context.Context, candidate releaseCandidate) {
 	defer m.wg.Done()
-	if err := m.autoReleaseCollection(ctx, candidate.collectionID, candidate.reason); err != nil {
+	if err := m.autoReleaseCollection(ctx, candidate); err != nil {
 		mlog.Warn(ctx, "failed to auto release collection",
 			mlog.FieldCollectionID(candidate.collectionID), mlog.String("releaseReason", string(candidate.reason)), mlog.Err(err))
 	}
@@ -469,11 +470,12 @@ func (m *collectionUsageManager) tti(ctx context.Context, collectionID int64) (t
 	return tti, nil
 }
 
-func (m *collectionUsageManager) autoReleaseCollection(ctx context.Context, collectionID int64, reason collectionReleaseReason) error {
+func (m *collectionUsageManager) autoReleaseCollection(ctx context.Context, candidate releaseCandidate) error {
+	collectionID, reason := candidate.collectionID, candidate.reason
 	schema := m.s.meta.GetCollectionSchema(ctx, collectionID)
 	released, err := m.s.broadcastDropLoadConfigCollectionV2ForReleaseCollection(ctx, &querypb.ReleaseCollectionRequest{
 		CollectionID: collectionID,
-	}, true)
+	}, &candidate)
 	if released {
 		mlog.Info(ctx, "broadcast auto release for collection", mlog.String("event", "collection_auto_released"),
 			mlog.FieldCollectionID(collectionID), mlog.FieldDbName(schema.GetDbName()), mlog.FieldCollectionName(schema.GetName()),

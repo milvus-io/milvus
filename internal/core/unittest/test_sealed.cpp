@@ -9,7 +9,9 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
+#include "index/scalar/sort/SortedIndexReader.h"
 #include "index/test_utils/IndexCacheTestUtils.h"
+#include "segcore/segment_c.h"
 
 #include <fmt/core.h>
 #include "test_utils/skip_metrics_test_utils.h"
@@ -131,6 +133,17 @@ using namespace milvus::query;
 using namespace milvus::segcore;
 
 using milvus::segcore::LoadIndexInfo;
+
+namespace milvus::index {
+class SortedIndexTestAccess {
+ public:
+    static auto
+    Slot(const SortedIndex<int64_t>& index) {
+        return std::get<SortedIndex<int64_t>::CachedStorage>(index.storage_)
+            .slot;
+    }
+};
+}  // namespace milvus::index
 
 namespace {
 
@@ -957,6 +970,81 @@ TEST(SealedLazyIndexSlot, SortedPrimaryKeyDoesNotRegisterLazyIndex) {
     EXPECT_TRUE(ResolvedIndexes(
                     sealed->TestGetPublishedStateSnapshot()->runtime->indexes)
                     .empty());
+}
+
+TEST(SealedLazyIndexSlot, CollectionPinKeepsDataAndIndexResident) {
+    LazyIndexSlotConfigGuard enabled(true);
+    auto [schema, scalar] = MakeLazyScalarSchema();
+    const auto payload = schema->AddDebugField("payload", DataType::INT64);
+    LazyIndexSourceFixture fixture;
+    fixture.Initialize();
+    const std::vector<int64_t> values{11, 22, 33};
+    auto prepared = fixture.Prepare(7701,
+                                    DataType::INT64,
+                                    DataType::NONE,
+                                    false,
+                                    index::ASCENDING_SORT,
+                                    values.size(),
+                                    1);
+    auto data = storage::CreateFieldData(
+        DataType::INT64, DataType::NONE, false, 1, values.size());
+    data->FillFieldData(values.data(), values.size());
+    fixture.WriteInsert(prepared, data);
+    auto info = MakeLazyLoadInfo(schema,
+                                 scalar,
+                                 7701,
+                                 index::ASCENDING_SORT,
+                                 fixture.Publish(prepared),
+                                 values.size());
+    info.enable_mmap = true;
+    auto segment = CreateSealedSegment(schema, empty_index_meta, 3);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    auto cm = storage::RemoteChunkManagerSingleton::GetInstance()
+                  .GetRemoteChunkManager();
+    auto binlog = PrepareSingleFieldInsertBinlog(
+        1, 2, 3, payload.get(), {data}, cm, TestMmapPath);
+    segment->LoadFieldData(binlog);
+    std::unordered_map<FieldId, std::vector<LoadIndexInfo>> indexes;
+    indexes[scalar].push_back(std::move(info));
+    sealed->TestLoadBatchIndexes(indexes);
+    auto runtime = sealed->TestGetPublishedStateSnapshot()->runtime;
+    ASSERT_TRUE(ResolvedIndexes(runtime->indexes).empty());
+    const auto& column = runtime->fields.at(payload);
+    const int64_t offsets[]{0, 1, 2};
+    column->ManualEvictCache();
+    ASSERT_FALSE(column->CellsLoaded(offsets, 3));
+
+    CSegmentCachePin pin = nullptr;
+    ASSERT_EQ(NewSegmentCachePin(&pin).error_code, 0);
+    auto cleanup = folly::makeGuard([&] { ReleaseSegmentCachePin(pin); });
+    auto status = AcquireSegmentCachePin(pin, segment.get());
+    ASSERT_EQ(status.error_code, 0) << status.error_msg;
+    auto owners = ResolvedIndexes(runtime->indexes);
+    ASSERT_EQ(owners.size(), 1);
+    auto* owner = dynamic_cast<index::SortedIndex<int64_t>*>(owners[0].get());
+    ASSERT_NE(owner, nullptr);
+    auto slot = index::SortedIndexTestAccess::Slot(*owner);
+    // IsCached is a non-loading probe. No query reader exists during either
+    // eviction attempt, so the collection handle is the only possible pin.
+    ASSERT_TRUE(slot->IsCached(0));
+    EXPECT_FALSE(slot->ManualEvict(0));
+    EXPECT_TRUE(slot->IsCached(0));
+    column->ManualEvictCache();
+    EXPECT_TRUE(column->CellsLoaded(offsets, 3));
+    auto reader =
+        sealed->CreateIndexReader(nullptr, OnlyIndexKey(*sealed, scalar));
+    auto* sorted =
+        dynamic_cast<index::IScalarValueReader<int64_t>*>(reader.get());
+    ASSERT_NE(sorted, nullptr);
+    EXPECT_EQ(sorted->Lookup(1), std::optional<int64_t>(22));
+    reader.reset();
+    ReleaseSegmentCachePin(pin);
+    pin = nullptr;
+    EXPECT_TRUE(slot->ManualEvict(0));
+    EXPECT_FALSE(slot->IsCached(0));
+    column->ManualEvictCache();
+    EXPECT_FALSE(column->CellsLoaded(offsets, 3));
 }
 
 TEST(SealedLazyIndexSlot, ScalarArtifactStaysColdUntilPinAndRetriesCancel) {

@@ -42,12 +42,16 @@ class Table;
 }  // namespace arrow
 
 namespace milvus {
+namespace segcore {
+class SegmentCachePin;
+}  // namespace segcore
 
 class VortexDataBatchReader;
 class VortexRowIdScanCursor;
 class VortexScanCursor;
 
 class VortexColumn final : public ChunkStorage {
+    friend class segcore::SegmentCachePin;
     friend class VortexDataBatchReader;
     friend class VortexRowIdScanCursor;
     friend class VortexScanCursor;

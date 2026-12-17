@@ -22,6 +22,7 @@ import (
 const _ = grpc.SupportPackageIsVersion7
 
 const (
+	QueryCoord_CollectionPin_FullMethodName               = "/milvus.proto.query.QueryCoord/CollectionPin"
 	QueryCoord_GetQueryViewLoadInfo_FullMethodName        = "/milvus.proto.query.QueryCoord/GetQueryViewLoadInfo"
 	QueryCoord_ShowLoadCollections_FullMethodName         = "/milvus.proto.query.QueryCoord/ShowLoadCollections"
 	QueryCoord_ShowLoadPartitions_FullMethodName          = "/milvus.proto.query.QueryCoord/ShowLoadPartitions"
@@ -72,6 +73,7 @@ const (
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 type QueryCoordClient interface {
+	CollectionPin(ctx context.Context, in *CollectionPinRequest, opts ...grpc.CallOption) (*CollectionPinResponse, error)
 	GetQueryViewLoadInfo(ctx context.Context, in *GetQueryViewLoadInfoRequest, opts ...grpc.CallOption) (*GetQueryViewLoadInfoResponse, error)
 	ShowLoadCollections(ctx context.Context, in *ShowCollectionsRequest, opts ...grpc.CallOption) (*ShowCollectionsResponse, error)
 	ShowLoadPartitions(ctx context.Context, in *ShowPartitionsRequest, opts ...grpc.CallOption) (*ShowPartitionsResponse, error)
@@ -131,6 +133,15 @@ type queryCoordClient struct {
 
 func NewQueryCoordClient(cc grpc.ClientConnInterface) QueryCoordClient {
 	return &queryCoordClient{cc}
+}
+
+func (c *queryCoordClient) CollectionPin(ctx context.Context, in *CollectionPinRequest, opts ...grpc.CallOption) (*CollectionPinResponse, error) {
+	out := new(CollectionPinResponse)
+	err := c.cc.Invoke(ctx, QueryCoord_CollectionPin_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (c *queryCoordClient) GetQueryViewLoadInfo(ctx context.Context, in *GetQueryViewLoadInfoRequest, opts ...grpc.CallOption) (*GetQueryViewLoadInfoResponse, error) {
@@ -537,6 +548,7 @@ func (c *queryCoordClient) EnsureCollectionReady(ctx context.Context, in *Ensure
 // All implementations should embed UnimplementedQueryCoordServer
 // for forward compatibility
 type QueryCoordServer interface {
+	CollectionPin(context.Context, *CollectionPinRequest) (*CollectionPinResponse, error)
 	GetQueryViewLoadInfo(context.Context, *GetQueryViewLoadInfoRequest) (*GetQueryViewLoadInfoResponse, error)
 	ShowLoadCollections(context.Context, *ShowCollectionsRequest) (*ShowCollectionsResponse, error)
 	ShowLoadPartitions(context.Context, *ShowPartitionsRequest) (*ShowPartitionsResponse, error)
@@ -594,6 +606,9 @@ type QueryCoordServer interface {
 type UnimplementedQueryCoordServer struct {
 }
 
+func (UnimplementedQueryCoordServer) CollectionPin(context.Context, *CollectionPinRequest) (*CollectionPinResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method CollectionPin not implemented")
+}
 func (UnimplementedQueryCoordServer) GetQueryViewLoadInfo(context.Context, *GetQueryViewLoadInfoRequest) (*GetQueryViewLoadInfoResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method GetQueryViewLoadInfo not implemented")
 }
@@ -736,6 +751,24 @@ type UnsafeQueryCoordServer interface {
 
 func RegisterQueryCoordServer(s grpc.ServiceRegistrar, srv QueryCoordServer) {
 	s.RegisterService(&QueryCoord_ServiceDesc, srv)
+}
+
+func _QueryCoord_CollectionPin_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CollectionPinRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(QueryCoordServer).CollectionPin(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: QueryCoord_CollectionPin_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(QueryCoordServer).CollectionPin(ctx, req.(*CollectionPinRequest))
+	}
+	return interceptor(ctx, in, info, handler)
 }
 
 func _QueryCoord_GetQueryViewLoadInfo_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
@@ -1537,6 +1570,10 @@ var QueryCoord_ServiceDesc = grpc.ServiceDesc{
 	ServiceName: "milvus.proto.query.QueryCoord",
 	HandlerType: (*QueryCoordServer)(nil),
 	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "CollectionPin",
+			Handler:    _QueryCoord_CollectionPin_Handler,
+		},
 		{
 			MethodName: "GetQueryViewLoadInfo",
 			Handler:    _QueryCoord_GetQueryViewLoadInfo_Handler,

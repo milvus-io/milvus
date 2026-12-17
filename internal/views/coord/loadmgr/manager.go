@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -39,15 +40,27 @@ func (m *CollectionLoadManager) UpdateLoadConfig(
 	ctx context.Context,
 	result message.BroadcastResultAlterLoadConfigMessageV2,
 ) error {
-	return m.ApplyLoadConfig(ctx, result.Message.Header())
+	return m.applyLoadConfig(ctx, result.Message.Header(), result.Message.MustBody().GetPin())
 }
 
 // ApplyLoadConfig applies desired state under the caller's collection DDL lock.
 func (m *CollectionLoadManager) ApplyLoadConfig(ctx context.Context, msg *messagespb.AlterLoadConfigMessageHeader) error {
+	return m.applyLoadConfig(ctx, msg, nil)
+}
+
+func (m *CollectionLoadManager) applyLoadConfig(ctx context.Context, msg *messagespb.AlterLoadConfigMessageHeader, pin *viewpb.CollectionPin) error {
 	if msg == nil {
 		return nil
 	}
-	return m.apply(ctx, FromAlterLoadConfigMessage(msg))
+	cfg := FromAlterLoadConfigMessage(msg)
+	if pin == nil {
+		if current := m.store.GetConfig(cfg.CollectionID); current != nil {
+			cfg.Pin = current.Pin
+		}
+	} else if pin.DurationMs != 0 {
+		cfg.Pin = pin
+	}
+	return m.apply(ctx, cfg)
 }
 
 // AddPartition extends an existing config under the CreatePartition DDL lock.

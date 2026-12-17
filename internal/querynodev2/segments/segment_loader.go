@@ -167,6 +167,48 @@ func configureUseTakeForOutput(loadInfo *querypb.SegmentLoadInfo, schema *schema
 	loadInfo.UseTakeForOutput = paramtable.Get().QueryNodeCfg.InternalCollectionUseTakeForOutput.GetAsBool()
 }
 
+// CheckPinCapacity probes the full cache footprint before entering the
+// physical loader. Keep the real reservations with the cache cells themselves
+// so the same bytes are never held twice while they are materialized.
+func CheckPinCapacity(ctx context.Context, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo) error {
+	options := loadresource.DefaultSegmentFinalEstimateOptions()
+	if !options.TieredEvictionEnabled {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	options.CacheOnly = true
+	usage, err := loadresource.EstimateSegmentFinalResource(ctx, schema, info, options, nil)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	resource := LoadResource{MemorySize: usage.MemoryBytes, DiskSize: usage.DiskBytes}
+	if resource.IsZero() {
+		return nil
+	}
+	// DList scales both signed counters by a C float before converting back
+	// to int64. Even MaxInt64 rounds to 2^63 when converted to double.
+	largest := max(resource.MemorySize, resource.DiskSize)
+	factor := float32(paramtable.Get().QueryNodeCfg.TieredLoadingResourceFactor.GetAsFloat())
+	scaled := float64(largest) * float64(factor)
+	if largest > math.MaxInt64 || scaled >= 1<<63 || math.IsNaN(scaled) {
+		return merr.WrapErrSegmentRequestResourceFailed("memory/disk", "pin estimate exceeds signed cache resource range")
+	}
+	if tryReserveLoadingResource(resource) {
+		releaseLoadingResource(resource)
+		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return merr.WrapErrSegmentRequestResourceFailed("memory/disk",
+		fmt.Sprintf("cannot pin segment %d with %d memory bytes and %d disk bytes", info.GetSegmentID(), resource.MemorySize, resource.DiskSize))
+}
+
 func (loader *segmentLoader) GetChunkManager() storage.ChunkManager {
 	return loader.cm
 }

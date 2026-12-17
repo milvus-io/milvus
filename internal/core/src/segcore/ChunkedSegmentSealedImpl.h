@@ -189,6 +189,7 @@ struct PublishedSegmentState {
 
 class ChunkedSegmentSealedImpl : public SegmentSealed {
     friend class CommitTimestampV2TestAccess;
+    friend class SegmentCachePin;
 
  public:
     explicit ChunkedSegmentSealedImpl(SealedFieldLayoutPtr schema,

@@ -245,7 +245,7 @@ func TestQueryViewRepeatedReleaseWaitsWithoutLoadConfig(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		_, err := s.broadcastDropLoadConfigCollectionV2ForReleaseCollection(ctx, &querypb.ReleaseCollectionRequest{CollectionID: 100}, false)
+		_, err := s.broadcastDropLoadConfigCollectionV2ForReleaseCollection(ctx, &querypb.ReleaseCollectionRequest{CollectionID: 100}, nil)
 		done <- err
 	}()
 	select {

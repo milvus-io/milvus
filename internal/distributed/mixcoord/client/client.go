@@ -2407,6 +2407,17 @@ func (c *Client) ListClientCommands(ctx context.Context, req *rootcoordpb.ListCl
 	})
 }
 
+func (c *Client) CollectionPin(ctx context.Context, req *querypb.CollectionPinRequest, opts ...grpc.CallOption) (*querypb.CollectionPinResponse, error) {
+	req = typeutil.Clone(req)
+	commonpbutil.UpdateMsgBase(
+		req.GetBase(),
+		commonpbutil.FillMsgBaseFromClient(paramtable.GetNodeID(), commonpbutil.WithTargetID(c.grpcClient.GetNodeID())),
+	)
+	return wrapGrpcCall(ctx, c, func(client MixCoordClient) (*querypb.CollectionPinResponse, error) {
+		return client.CollectionPin(ctx, req)
+	})
+}
+
 func (c *Client) GetQueryViewLoadInfo(ctx context.Context, req *querypb.GetQueryViewLoadInfoRequest, opts ...grpc.CallOption) (*querypb.GetQueryViewLoadInfoResponse, error) {
 	req = typeutil.Clone(req)
 	commonpbutil.UpdateMsgBase(

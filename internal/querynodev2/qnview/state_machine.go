@@ -42,6 +42,7 @@ type QNQueryViewStateMachine struct {
 	totalSegments int
 	readyCount    int
 
+	pinErrorCode   int32
 	pendingReport  *viewpb.QueryViewOfShard
 	pendingRelease bool
 }
@@ -246,6 +247,11 @@ func (sm *QNQueryViewStateMachine) buildReport() *viewpb.QueryViewOfShard {
 	meta.State = viewpb.QueryViewState(sm.state)
 
 	qnView := proto.Clone(sm.qnView).(*viewpb.QueryViewOfQueryNode)
+	qnView.PinReady = meta.GetPin() && sm.state == qviews.QueryViewStateReady
+	qnView.PinErrorCode = 0
+	if meta.GetPin() && !qnView.PinReady {
+		qnView.PinErrorCode = sm.pinErrorCode
+	}
 	// Populate ReadySegmentIds from tracked sets.
 	for _, p := range qnView.Partitions {
 		p.ReadySegmentIds = sm.readySegmentSlice(p.PartitionId)

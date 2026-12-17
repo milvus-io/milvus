@@ -116,7 +116,8 @@ type Server struct {
 	qviewsRuntime *qviewsRuntime
 
 	// DQL activity tracking and TTL-based collection release.
-	collectionUsage *collectionUsageManager
+	collectionUsage    *collectionUsageManager
+	stopCollectionPins func()
 
 	// One shared automatic load and readiness wait per collection across Proxies.
 	autoLoadCollectionGroup singleflight.Group
@@ -410,6 +411,7 @@ func (s *Server) startServerLoop() {
 
 	mlog.Info(s.ctx, "start query view runtime...")
 	s.qviewsRuntime.start(s.ctx)
+	s.stopCollectionPins = s.startCollectionPins(time.Second)
 	s.watchLoadConfigChanges()
 	if s.collectionUsage != nil {
 		s.collectionUsage.start(s.ctx)
@@ -417,6 +419,9 @@ func (s *Server) startServerLoop() {
 }
 
 func (s *Server) Stop() error {
+	if s.stopCollectionPins != nil {
+		s.stopCollectionPins()
+	}
 	if s.collectionUsage != nil {
 		mlog.Info(s.ctx, "stop collection usage manager...")
 		s.collectionUsage.close()

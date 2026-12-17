@@ -19,6 +19,19 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+func prepareQueryViewLoadInfo(info *querypb.SegmentLoadInfo, collection qnview.CollectionRuntime) (*querypb.SegmentLoadInfo, error) {
+	prepared, err := segments.PrepareSegmentLoadInfo(info, collection.Schema())
+	if err != nil {
+		return nil, err
+	}
+	// Take reads output columns directly from object storage and would bypass
+	// the local cache even after the pin had finished warming.
+	if runtime, ok := collection.(*queryViewCollectionRuntimeGuard); ok && runtime.pinned {
+		prepared.UseTakeForOutput = false
+	}
+	return prepared, nil
+}
+
 func (l *queryViewPhysicalSegmentLoader) LoadBase(ctx context.Context, info *querypb.SegmentLoadInfo, collection qnview.CollectionRuntime) (qnview.TransformSegment, segments.ReadState, error) {
 	if info == nil {
 		return nil, nil, merr.WrapErrServiceInternalMsg("query view segment load info is nil")
@@ -26,9 +39,15 @@ func (l *queryViewPhysicalSegmentLoader) LoadBase(ctx context.Context, info *que
 	if collection == nil {
 		return nil, nil, merr.WrapErrServiceInternalMsg("query view collection runtime is nil")
 	}
-	info, err := segments.PrepareSegmentLoadInfo(info, collection.Schema())
+	info, err := prepareQueryViewLoadInfo(info, collection)
 	if err != nil {
 		return nil, nil, err
+	}
+
+	if runtime, ok := collection.(*queryViewCollectionRuntimeGuard); ok && runtime.pinned {
+		if err := segments.CheckPinCapacity(ctx, collection.Schema(), info); err != nil {
+			return nil, nil, err
+		}
 	}
 
 	timing := segments.PhysicalLoadTimingFromContext(ctx)
@@ -273,7 +292,7 @@ func asQVLocalSegment(segment qvLoadedSegment) (*qvLocalSegment, error) {
 // PrepareReadState stages a view's exact read schema and scope on shared columns.
 func (l *queryViewPhysicalSegmentLoader) PrepareReadState(ctx context.Context, segment qnview.TransformSegment, reuse segments.ReadState, collection qnview.CollectionRuntime, snapshot qnview.SegmentLoadInfoSnapshot) (segments.ReadState, error) {
 	transform := qnview.UnwrapTransformSegment(segment).(*queryViewTransformSegment)
-	info, err := segments.PrepareSegmentLoadInfo(snapshot.LoadInfo, collection.Schema())
+	info, err := prepareQueryViewLoadInfo(snapshot.LoadInfo, collection)
 	if err != nil {
 		return nil, err
 	}

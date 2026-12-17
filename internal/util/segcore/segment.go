@@ -165,6 +165,38 @@ type cSegmentImpl struct {
 	ptr C.CSegmentInterface
 }
 
+// AcquireSegmentCachePin synchronously materializes the immutable read fork.
+// Release the returned handle before releasing the fork.
+func AcquireSegmentCachePin(ctx context.Context, source CSegment) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var pin C.CSegmentCachePin
+	status := C.NewSegmentCachePin(&pin)
+	if err := ConsumeCStatusIntoError(&status); err != nil {
+		return nil, err
+	}
+	joined := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		C.CancelSegmentCachePin(pin)
+		close(joined)
+	})
+	status = C.AcquireSegmentCachePin(pin, C.CSegmentInterface(source.RawPointer()))
+	if !stop() {
+		<-joined
+	}
+	release := func() { C.ReleaseSegmentCachePin(pin) }
+	if err := ConsumeCStatusIntoError(&status); err != nil {
+		release()
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
+}
+
 // PinSealedReadState retains the current immutable columns and indexes. The
 // caller must keep the source alive until the returned segment is released.
 func PinSealedReadState(source CSegment) (CSegment, error) {

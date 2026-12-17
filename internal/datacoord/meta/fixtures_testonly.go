@@ -1209,6 +1209,10 @@ func (s *MockMixCoord) ShowLoadCollections(ctx context.Context, req *querypb.Sho
 	panic("implement me")
 }
 
+func (s *MockMixCoord) CollectionPin(context.Context, *querypb.CollectionPinRequest) (*querypb.CollectionPinResponse, error) {
+	return &querypb.CollectionPinResponse{Status: merr.Status(merr.ErrServiceUnimplemented)}, nil
+}
+
 func (s *MockMixCoord) LoadCollection(ctx context.Context, req *querypb.LoadCollectionRequest) (*commonpb.Status, error) {
 	panic("implement me")
 }

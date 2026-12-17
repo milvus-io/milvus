@@ -20,6 +20,7 @@ import (
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 func TestQueryViewPhysicalSegmentLoader_LoadBorrowsCollectionAndWrapsSegment(t *testing.T) {
@@ -188,6 +189,55 @@ func TestQueryViewPhysicalSegmentLoaderPKCandidateErrorCancelsSegmentLoad(t *tes
 type callbackLoadReservation struct{ release func() }
 
 func (r callbackLoadReservation) Release() { r.release() }
+
+func TestQueryViewPinnedBaseProbesBeforeLoadOnly(t *testing.T) {
+	paramtable.Init()
+	take := &paramtable.Get().QueryNodeCfg.InternalCollectionUseTakeForOutput
+	old := take.SwapTempValue("true")
+	defer take.SwapTempValue(old)
+	runtime := &queryViewCollectionRuntimeGuard{pinned: true, schema: &schemapb.CollectionSchema{}}
+	info := &querypb.SegmentLoadInfo{SegmentID: 10, UseTakeForOutput: true}
+	released := 0
+	loader := &fakeQVLoader{
+		segment:   &fakeQVSegment{id: 10},
+		admission: callbackLoadReservation{release: func() { released++ }},
+	}
+	physical := newQueryViewPhysicalSegmentLoader(nil, loader)
+	var probed *querypb.SegmentLoadInfo
+	probe := mockey.Mock(segments.CheckPinCapacity).To(func(_ context.Context, schema *schemapb.CollectionSchema, prepared *querypb.SegmentLoadInfo) error {
+		require.False(t, loader.newCalled)
+		require.Same(t, runtime.schema, schema)
+		require.False(t, prepared.GetUseTakeForOutput())
+		if probed == nil {
+			probed = prepared
+			return assert.AnError
+		}
+		probed = prepared
+		return nil
+	}).Build()
+	defer probe.UnPatch()
+	base, read, err := physical.LoadBase(t.Context(), info, runtime)
+	require.ErrorIs(t, err, assert.AnError)
+	require.Nil(t, base)
+	require.Nil(t, read)
+	require.False(t, loader.newCalled)
+	require.Zero(t, released)
+
+	base, _, err = physical.LoadBase(t.Context(), info, runtime)
+	require.NoError(t, err)
+	require.Equal(t, 1, released)
+	require.Same(t, probed, loader.infos[0])
+	prepare := mockey.Mock((*fakeQVLoader).PrepareReadState).To(func(_ *fakeQVLoader, _ context.Context, _ qvLoadedSegment, _ segments.ReadState, next *querypb.SegmentLoadInfo, _ *segments.Collection, _ func(bool) error) (segments.ReadState, error) {
+		require.False(t, next.GetUseTakeForOutput())
+		return nil, nil
+	}).Build()
+	defer prepare.UnPatch()
+	_, err = physical.PrepareReadState(t.Context(), base, nil, runtime, qnview.SegmentLoadInfoSnapshot{LoadInfo: info})
+	require.NoError(t, err)
+	require.EqualValues(t, 1, prepare.Times())
+	require.EqualValues(t, 2, probe.Times())
+	require.True(t, info.GetUseTakeForOutput())
+}
 
 func TestPhysicalLoadReservationReleasedAfterCompanionAndCleanup(t *testing.T) {
 	for _, fail := range []bool{false, true} {

@@ -18,6 +18,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/stage"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 type collectionRuntimeKey struct {
@@ -66,7 +67,14 @@ func (m *queryViewCollectionRuntimeManager) Acquire(ctx context.Context, view *q
 	if err != nil {
 		return nil, isRetryableCollectionRuntimeError(err), err
 	}
-	physicalIndexes := segcore.PhysicalIndexInfos(loadInfo.IndexInfos, collection.CollectionSchema)
+	schema := collection.CollectionSchema
+	if meta.GetPin() {
+		schema = typeutil.Clone(schema)
+		for _, field := range typeutil.GetAllFieldSchemas(schema) {
+			field.TypeParams = qnview.WithPinMmap(field.TypeParams)
+		}
+	}
+	physicalIndexes := segcore.PhysicalIndexInfos(loadInfo.IndexInfos, schema)
 	// The parsed native Schema is shared by collection and SchemaVersion; each
 	// LoadInfoVersion gets its own immutable index-metadata binding. Per-channel
 	// WAL ticks do not identify either resource.
@@ -75,10 +83,16 @@ func (m *queryViewCollectionRuntimeManager) Acquire(ctx context.Context, view *q
 	defer m.mu.Unlock()
 	collections := m.collections[key]
 	if collections == nil {
-		indexMeta := segments.ComposeIndexMeta(ctx, physicalIndexes, collection.CollectionSchema)
-		collections = m.newCollections()
+		indexMeta := segments.ComposeIndexMeta(ctx, physicalIndexes, schema)
+		if meta.GetPin() {
+			// The shared parsed-schema cache is keyed by logical schema
+			// version. Keep temporary mmap overrides private to this load.
+			collections = segments.NewCollectionManager()
+		} else {
+			collections = m.newCollections()
+		}
 		if err := collections.PutOrRef(
-			meta.GetCollectionId(), collection.CollectionSchema, indexMeta,
+			meta.GetCollectionId(), schema, indexMeta,
 			&querypb.LoadMetaInfo{
 				LoadType:     querypb.LoadType_LoadCollection,
 				CollectionID: meta.GetCollectionId(),
@@ -99,11 +113,12 @@ func (m *queryViewCollectionRuntimeManager) Acquire(ctx context.Context, view *q
 	}
 	return &queryViewCollectionRuntimeGuard{
 		manager:       m,
+		pinned:        meta.GetPin(),
 		key:           key,
 		collection:    localCollection,
 		collectionID:  meta.GetCollectionId(),
 		databaseName:  collection.GetDbName(),
-		schema:        collection.CollectionSchema,
+		schema:        schema,
 		schemaVersion: int64(meta.GetSchemaVersion()),
 		ccollection:   ccollection,
 		indexes:       physicalIndexes,
@@ -138,6 +153,7 @@ func (m *queryViewCollectionRuntimeManager) loadInfo(ctx context.Context, meta *
 
 type queryViewCollectionRuntimeGuard struct {
 	manager       *queryViewCollectionRuntimeManager
+	pinned        bool
 	key           collectionRuntimeKey
 	collection    *segments.Collection
 	collectionID  int64

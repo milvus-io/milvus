@@ -1260,6 +1260,10 @@ func (s *Server) ListClientCommands(ctx context.Context, req *rootcoordpb.ListCl
 	return s.mixCoord.ListClientCommands(ctx, req)
 }
 
+func (s *Server) CollectionPin(ctx context.Context, req *querypb.CollectionPinRequest) (*querypb.CollectionPinResponse, error) {
+	return s.mixCoord.CollectionPin(ctx, req)
+}
+
 func (s *Server) GetQueryViewLoadInfo(ctx context.Context, req *querypb.GetQueryViewLoadInfoRequest) (*querypb.GetQueryViewLoadInfoResponse, error) {
 	return s.mixCoord.GetQueryViewLoadInfo(ctx, req)
 }

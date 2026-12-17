@@ -203,7 +203,8 @@ func newLRUUsageManager(t *testing.T, count int, scanRoles ...replicateutil.Role
 		setActivityTime(manager, int64(100+i), time.Now().Add(-time.Duration(count-i)*time.Second))
 	}
 	released := make(chan int64, count*2)
-	releaseMock.To(func(_ *collectionUsageManager, _ context.Context, id int64, _ collectionReleaseReason) error {
+	releaseMock.To(func(_ *collectionUsageManager, _ context.Context, candidate releaseCandidate) error {
+		id := candidate.collectionID
 		manager.s.qviewsRuntime.loadConfigStore.StopPlanning(id)
 		released <- id
 		return nil
@@ -703,7 +704,8 @@ func TestCollectionUsageBoundsLRUReleasesAcrossScans(t *testing.T) {
 	gate := make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(gate) })
 	t.Cleanup(unblock)
-	releaseMock.To(func(_ *collectionUsageManager, _ context.Context, id int64, _ collectionReleaseReason) error {
+	releaseMock.To(func(_ *collectionUsageManager, _ context.Context, candidate releaseCandidate) error {
+		id := candidate.collectionID
 		<-gate
 		manager.s.qviewsRuntime.loadConfigStore.StopPlanning(id)
 		released <- id
@@ -764,7 +766,8 @@ func TestCollectionUsageScanFinishesSelectedBatch(t *testing.T) {
 		return nil, nil
 	})
 	manager.s.broker = broker
-	releaseMock.To(func(_ *collectionUsageManager, _ context.Context, id int64, _ collectionReleaseReason) error {
+	releaseMock.To(func(_ *collectionUsageManager, _ context.Context, candidate releaseCandidate) error {
+		id := candidate.collectionID
 		firstReleaseStarted.Store(true)
 		manager.s.qviewsRuntime.loadConfigStore.StopPlanning(id)
 		released <- id
@@ -838,7 +841,7 @@ func TestCollectionUsageChecksLoadOriginAfterAcquiringReleaseLock(t *testing.T) 
 	defer lock.UnPatch()
 
 	logs := mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "info"})
-	require.NoError(t, manager.autoReleaseCollection(t.Context(), 100, releaseReasonTTI))
+	require.NoError(t, manager.autoReleaseCollection(t.Context(), releaseCandidate{collectionID: 100, reason: releaseReasonTTI, configVersion: store.GetConfig(100).Version}))
 	require.False(t, store.GetConfig(100).AutoLoad)
 	require.NotContains(t, logs.String(), "event=collection_auto_released")
 }
@@ -890,7 +893,8 @@ func TestCollectionUsageLRUFailedReleaseCanBeSelectedAgain(t *testing.T) {
 	manager, _, releaseMock, _ := newLRUUsageManager(t, 1)
 	setUsageParameter(t, &paramtable.Get().QueryCoordCfg.AutoReleaseLRUMaxEvictions, "1")
 	var calls atomic.Int32
-	releaseMock.To(func(_ *collectionUsageManager, _ context.Context, id int64, _ collectionReleaseReason) error {
+	releaseMock.To(func(_ *collectionUsageManager, _ context.Context, candidate releaseCandidate) error {
+		id := candidate.collectionID
 		if calls.Add(1) == 1 {
 			return merr.ErrServiceUnavailable
 		}
@@ -1018,7 +1022,7 @@ func TestCollectionUsageReleaseConcurrency(t *testing.T) {
 	var active atomic.Int32
 	var maxActive atomic.Int32
 	var calls atomic.Int32
-	releaseMock.To(func(*collectionUsageManager, context.Context, int64, collectionReleaseReason) error {
+	releaseMock.To(func(*collectionUsageManager, context.Context, releaseCandidate) error {
 		calls.Add(1)
 		running := active.Add(1)
 		for current := maxActive.Load(); running > current; current = maxActive.Load() {
@@ -1063,7 +1067,8 @@ func TestCollectionUsageSlowReleaseHoldsOnlyItsSlot(t *testing.T) {
 	unblock := func() { once.Do(func() { close(stuck) }) }
 	t.Cleanup(unblock)
 	var released atomic.Int32
-	releaseMock.To(func(_ *collectionUsageManager, _ context.Context, collectionID int64, _ collectionReleaseReason) error {
+	releaseMock.To(func(_ *collectionUsageManager, _ context.Context, candidate releaseCandidate) error {
+		collectionID := candidate.collectionID
 		if collectionID == 1 {
 			<-stuck
 		}
@@ -1101,7 +1106,8 @@ func TestCollectionUsageDiscardsQueuedReleaseAfterReset(t *testing.T) {
 			unblock := sync.OnceFunc(func() { close(gate) })
 			t.Cleanup(unblock)
 			calls := make(chan int64, 2)
-			releaseMock.To(func(_ *collectionUsageManager, _ context.Context, id int64, _ collectionReleaseReason) error {
+			releaseMock.To(func(_ *collectionUsageManager, _ context.Context, candidate releaseCandidate) error {
+				id := candidate.collectionID
 				calls <- id
 				<-gate
 				return nil
@@ -1141,7 +1147,8 @@ func TestCollectionUsageReleaseConcurrencyUpdatesAtDispatch(t *testing.T) {
 		}
 	})
 	started := make(chan int64, 6)
-	releaseMock.To(func(_ *collectionUsageManager, _ context.Context, id int64, _ collectionReleaseReason) error {
+	releaseMock.To(func(_ *collectionUsageManager, _ context.Context, candidate releaseCandidate) error {
+		id := candidate.collectionID
 		started <- id
 		<-gates[id]
 		return nil
@@ -1178,7 +1185,8 @@ func TestCollectionUsageCloseCancelsReleasesAndUnblocksScan(t *testing.T) {
 	setUsageParameter(t, &paramtable.Get().QueryCoordCfg.AutoReleaseConcurrency, "1")
 	manager, _, releaseMock, _ := newLRUUsageManager(t, 5)
 	started := make(chan int64, 5)
-	releaseMock.To(func(_ *collectionUsageManager, ctx context.Context, id int64, _ collectionReleaseReason) error {
+	releaseMock.To(func(_ *collectionUsageManager, ctx context.Context, candidate releaseCandidate) error {
+		id := candidate.collectionID
 		started <- id
 		<-ctx.Done()
 		return ctx.Err()

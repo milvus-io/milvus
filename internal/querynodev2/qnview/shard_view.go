@@ -10,6 +10,7 @@ import (
 	qvobserve "github.com/milvus-io/milvus/internal/views/qviews/observe"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // qnShardView manages all query view state machines for a single shard on a QueryNode.
@@ -25,6 +26,7 @@ type qnShardView struct {
 
 // qnViewEntry pairs an ApplyView (carrying the OnReport callback) with its state machine.
 type qnViewEntry struct {
+	pin *viewCachePin
 	handler.ApplyView
 	sm                *QNQueryViewStateMachine
 	queryRefs         int
@@ -88,10 +90,23 @@ func (s *qnShardView) applyOneLocked(av *handler.ApplyView) {
 
 			// Tell SegmentManager to load segments. Callbacks will drive SM progress.
 			meta := qnView.IntoProto().Meta
+			if meta.GetPin() {
+				entry.pin = newViewCachePin()
+			}
 			s.segMgr.Acquire(AcquireSegments{
+				pin:  entry.pin,
 				Key:  key,
 				Meta: proto.Clone(meta).(*viewpb.QueryViewMeta),
 				View: proto.Clone(qnView.ViewOfQueryNode()).(*viewpb.QueryViewOfQueryNode),
+				OnPinError: func(err error) {
+					s.mu.Lock()
+					defer s.mu.Unlock()
+					if s.views[key.QueryViewVersion] == entry && sm.State() == qviews.QueryViewStatePreparing {
+						sm.pinErrorCode = merr.Code(err)
+						sm.pendingReport = sm.buildReport()
+						s.consumeReportAndCleanup(key, entry)
+					}
+				},
 				OnReady: func(readySegments map[int64][]int64) {
 					s.notifySegmentsReady(key.QueryViewVersion, readySegments)
 				},
@@ -115,6 +130,13 @@ func (s *qnShardView) applyOneLocked(av *handler.ApplyView) {
 			}
 		}
 		return
+	}
+
+	// Unpin can arrive while this view still serves or prepares. Do not
+	// wait for a replacement that may need space currently held by us.
+	if entry.pin != nil && pushedState == qviews.QueryViewStatePreparing && !av.View.IntoProto().GetMeta().GetPin() {
+		entry.pin.revoke()
+		entry.sm.meta.Pin = false
 	}
 
 	// Existing view: replace callback and deliver coord push.

@@ -10,6 +10,7 @@ import (
 
 // AcquireSegments describes the segment requirements of a query view.
 type AcquireSegments struct {
+	pin *viewCachePin
 	// Key identifies the query view that holds the segment references.
 	Key qviews.QueryViewKey
 
@@ -19,6 +20,9 @@ type AcquireSegments struct {
 
 	// View carries this QueryNode's partition-to-segment assignment.
 	View *viewpb.QueryViewOfQueryNode
+
+	// OnPinError reports a failed attempt while the view is preparing.
+	OnPinError func(error)
 
 	// OnReady is called when segments become available.
 	// readySegments maps partitionID → newly loaded segment IDs.

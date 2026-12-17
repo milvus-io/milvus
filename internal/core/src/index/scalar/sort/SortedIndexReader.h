@@ -349,6 +349,7 @@ class SortedIndex final : public IIndex,
 
  private:
     friend class SortedIndexReader<T>;
+    friend class SortedIndexTestAccess;
     friend class JsonPathIndex;
     std::shared_ptr<const SortedIndexStorage<T>>
     PinStorage(milvus::OpContext* op_ctx) const;

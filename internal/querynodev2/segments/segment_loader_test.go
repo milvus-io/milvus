@@ -2464,6 +2464,62 @@ func newResourceTestLoader(t *testing.T, tiered bool) *segmentLoader {
 	}
 }
 
+func TestCheckPinCapacity(t *testing.T) {
+	paramtable.Init()
+	usage := LoadResource{MemorySize: 42, DiskSize: 71}
+	for _, tc := range []struct {
+		name                     string
+		usage                    LoadResource
+		disabled, reject, cancel bool
+		wantErr                  error
+		probes, releases         int
+	}{
+		{name: "eviction disabled", usage: usage, disabled: true},
+		{name: "empty"},
+		{name: "fits after scaling", usage: usage, probes: 1, releases: 1},
+		{name: "scaled disk overflow", usage: LoadResource{DiskSize: 1 << 62}, wantErr: merr.ErrSegmentRequestResourceFailed},
+		{name: "rounds up before scaling", usage: LoadResource{MemorySize: 1<<62 - 1}, wantErr: merr.ErrSegmentRequestResourceFailed},
+		{name: "memory overflow", usage: LoadResource{MemorySize: math.MaxInt64 + 1}, wantErr: merr.ErrSegmentRequestResourceFailed},
+		{name: "saturated disk", usage: LoadResource{DiskSize: math.MaxUint64}, wantErr: merr.ErrSegmentRequestResourceFailed},
+		{name: "insufficient capacity", usage: usage, reject: true, wantErr: merr.ErrSegmentRequestResourceFailed, probes: 1},
+		{name: "canceled during reservation", usage: usage, cancel: true, wantErr: context.Canceled, probes: 1, releases: 1},
+		{name: "canceled during rejection", usage: usage, cancel: true, reject: true, wantErr: context.Canceled, probes: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			cfg := &paramtable.Get().QueryNodeCfg
+			oldFactor := cfg.TieredLoadingResourceFactor.SwapTempValue("2")
+			defer cfg.TieredLoadingResourceFactor.SwapTempValue(oldFactor)
+			oldEviction := cfg.TieredEvictionEnabled.SwapTempValue(strconv.FormatBool(!tc.disabled))
+			defer cfg.TieredEvictionEnabled.SwapTempValue(oldEviction)
+			estimate := mockey.Mock(loadresource.EstimateSegmentFinalResource).To(func(_ context.Context, _ *schemapb.CollectionSchema, _ *querypb.SegmentLoadInfo, options loadresource.SegmentFinalEstimateOptions, _ loadresource.Runner) (loadresource.SegmentResourceUsage, error) {
+				require.True(t, options.CacheOnly)
+				return loadresource.SegmentResourceUsage{MemoryBytes: tc.usage.MemorySize, DiskBytes: tc.usage.DiskSize}, nil
+			}).Build()
+			defer estimate.UnPatch()
+			reserve := mockey.Mock(tryReserveLoadingResource).To(func(resource LoadResource) bool {
+				require.Equal(t, tc.usage, resource)
+				if tc.cancel {
+					cancel()
+				}
+				return !tc.reject
+			}).Build()
+			defer reserve.UnPatch()
+			release := mockey.Mock(releaseLoadingResource).To(func(resource LoadResource) {
+				require.Equal(t, tc.usage, resource)
+			}).Build()
+			defer release.UnPatch()
+
+			err := CheckPinCapacity(ctx, &schemapb.CollectionSchema{}, &querypb.SegmentLoadInfo{SegmentID: 7})
+			require.ErrorIs(t, err, tc.wantErr)
+			require.Equal(t, tc.disabled, estimate.Times() == 0)
+			require.EqualValues(t, tc.probes, reserve.Times())
+			require.EqualValues(t, tc.releases, release.Times())
+		})
+	}
+}
+
 func TestLoadingResourceReturnUnlocksAccounting(t *testing.T) {
 	loader := newResourceTestLoader(t, true)
 	previous := LoadResource{MemorySize: 20}

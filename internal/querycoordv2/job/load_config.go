@@ -101,6 +101,7 @@ type ExpectedLoadConfig struct {
 }
 
 type CurrentLoadConfig struct {
+	Pinned     bool
 	AutoLoad   bool
 	Collection *meta.Collection
 	Partitions map[int64]*meta.Partition

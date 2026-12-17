@@ -38,6 +38,8 @@ type SegmentResourceUsage struct {
 }
 
 type SegmentFinalEstimateOptions struct {
+	// CacheOnly returns the full cache footprint before applying eviction ratios.
+	CacheOnly                          bool
 	MmapVectorField                    bool
 	MmapScalarField                    bool
 	EnabledJSONKeyStats                bool
@@ -175,13 +177,16 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 		return SegmentResourceUsage{}, err
 	}
 	estimate := core.GetSegments()[0]
-	inevictable := SegmentResourceUsage{MemoryBytes: estimate.GetTimestampMemoryBytes()}
 	evictable := SegmentResourceUsage{MemoryBytes: estimate.GetFinalMemoryBytes(), DiskBytes: estimate.GetFinalDiskBytes()}
+	addFinalArtifactCosts(&evictable, schema, loadInfo, options)
+	if options.CacheOnly {
+		return evictable, nil
+	}
+	inevictable := SegmentResourceUsage{MemoryBytes: estimate.GetTimestampMemoryBytes()}
 	inevictable.MemoryBytes = addPreparedLoadBytes(inevictable.MemoryBytes, estimateDeltaBytes(schema, loadInfo, options.DeltaDataExpansionFactor, 1, 0))
 	for _, fieldBinlog := range loadInfo.GetStatslogs() {
 		inevictable.MemoryBytes = addPreparedLoadBytes(inevictable.MemoryBytes, uint64(fieldBinlogMemorySize(fieldBinlog)))
 	}
-	addFinalArtifactCosts(&evictable, schema, loadInfo, options)
 	return SegmentResourceUsage{
 		MemoryBytes: addPreparedLoadBytes(inevictable.MemoryBytes, applyTieredRatio(evictable.MemoryBytes, options.TieredEvictionEnabled, options.TieredEvictableMemoryCacheRatio)),
 		DiskBytes:   addPreparedLoadBytes(inevictable.DiskBytes, applyTieredRatio(evictable.DiskBytes, options.TieredEvictionEnabled, options.TieredEvictableDiskCacheRatio)),

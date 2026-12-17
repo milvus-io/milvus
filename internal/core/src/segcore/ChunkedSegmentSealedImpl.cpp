@@ -3601,16 +3601,16 @@ ChunkedSegmentSealedImpl::load_column_group_data_internal(
                             policy.timestamp_warmup_policy);
                     auto slot =
                         cachinglayer::Manager::GetInstance().CreateCacheSlot(
-                            std::move(translator));
+                            std::move(translator), op_ctx);
                     auto cell_holder = cachinglayer::SemiInlineGet(
-                        slot->PinCells(nullptr, {0}));
+                        slot->PinCells(op_ctx, {0}));
                     auto* cell = cell_holder->get_cell_of(0);
                     AssertInfo(cell != nullptr,
                                "timestamp index cache is corrupted, segment {}",
                                id_);
 
                     auto timestamps = std::make_shared<TimestampData>();
-                    auto pins = column->GetAllChunks(nullptr);
+                    auto pins = column->GetAllChunks(op_ctx);
                     timestamps->InitFromPinnedChunks(column, std::move(pins));
                     auto timestamp_index =
                         std::make_shared<const TimestampIndex>(
@@ -11564,16 +11564,16 @@ ChunkedSegmentSealedImpl::LoadColumnGroup(
                         id_, column, num_rows, policy.timestamp_warmup_policy);
                 auto slot =
                     cachinglayer::Manager::GetInstance().CreateCacheSlot(
-                        std::move(translator));
+                        std::move(translator), op_ctx);
                 auto cell_holder =
-                    cachinglayer::SemiInlineGet(slot->PinCells(nullptr, {0}));
+                    cachinglayer::SemiInlineGet(slot->PinCells(op_ctx, {0}));
                 auto* cell = cell_holder->get_cell_of(0);
                 AssertInfo(cell != nullptr,
                            "timestamp index cache is corrupted, segment {}",
                            id_);
 
                 auto timestamps = std::make_shared<TimestampData>();
-                auto pins = column->GetAllChunks(nullptr);
+                auto pins = column->GetAllChunks(op_ctx);
                 timestamps->InitFromPinnedChunks(column, std::move(pins));
                 auto timestamp_index = std::make_shared<const TimestampIndex>(
                     cell->timestamp_index());
