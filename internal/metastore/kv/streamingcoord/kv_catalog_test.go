@@ -3,6 +3,7 @@ package streamingcoord
 import (
 	"context"
 	"maps"
+	"slices"
 	"strings"
 	"testing"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mocks/mock_kv"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 const (
@@ -28,6 +30,7 @@ const (
 )
 
 func newTestCatalog(t *testing.T) (metastore.StreamingCoordCataLog, map[string]string, *mock_kv.MockMetaKv) {
+	paramtable.Init()
 	kv := mock_kv.NewMockMetaKv(t)
 	kvStorage := make(map[string]string)
 	kv.EXPECT().Load(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string) (string, error) {
@@ -85,6 +88,21 @@ func newTestCatalog(t *testing.T) (metastore.StreamingCoordCataLog, map[string]s
 		delete(kvStorage, key)
 		return nil
 	}).Maybe()
+	// what the generic catalog uses
+	kv.EXPECT().GetPath(mock.Anything).RunAndReturn(func(key string) string { return key }).Maybe()
+	kv.EXPECT().MaxTxnOps().RunAndReturn(func() int { return paramtable.Get().MetaStoreCfg.MaxEtcdTxnNum.GetAsInt() }).Maybe()
+	kv.EXPECT().WalkWithPrefix(mock.Anything, mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
+		func(ctx context.Context, prefix string, _ int, fn func([]byte, []byte) error) error {
+			keys := slices.Sorted(maps.Keys(kvStorage))
+			for _, key := range keys {
+				if strings.HasPrefix(key, prefix) {
+					if err := fn([]byte(key), []byte(kvStorage[key])); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}).Maybe()
 	return NewCataLog(kv), kvStorage, kv
 }
 
@@ -97,12 +115,8 @@ func TestCatalogMetaKeys(t *testing.T) {
 func TestCatalog(t *testing.T) {
 	catalog, kvStorage, kv := newTestCatalog(t)
 
-	metas, err := catalog.ListPChannel(context.Background())
-	assert.NoError(t, err)
-	assert.Empty(t, metas)
-
 	// Version test
-	err = catalog.SaveVersion(context.Background(), &streamingpb.StreamingVersion{
+	err := catalog.SaveVersion(context.Background(), &streamingpb.StreamingVersion{
 		Version: 1,
 	})
 	assert.NoError(t, err)
@@ -111,33 +125,14 @@ func TestCatalog(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, v.Version, int64(1))
 
-	// CChannel test
-	err = catalog.SaveCChannel(context.Background(), &streamingpb.CChannelMeta{
-		Pchannel: "test",
-	})
-	assert.NoError(t, err)
+	// CChannel test: util/streamingutil/cchannel writes the binding.
+	cchannel, err := proto.Marshal(&streamingpb.CChannelMeta{Pchannel: "test"})
+	require.NoError(t, err)
+	kvStorage[canonicalCChannelMetaKeyForTest] = string(cchannel)
 
 	assignments, err := catalog.GetCChannel(context.Background())
 	assert.NoError(t, err)
 	assert.Equal(t, assignments.Pchannel, "test")
-
-	// PChannel test
-	err = catalog.SavePChannels(context.Background(), []*streamingpb.PChannelMeta{
-		{
-			Channel: &streamingpb.PChannelInfo{Name: "test", Term: 1},
-			Node:    &streamingpb.StreamingNodeInfo{ServerId: 1},
-		},
-		{
-			Channel: &streamingpb.PChannelInfo{Name: "test2", Term: 1},
-			Node:    &streamingpb.StreamingNodeInfo{ServerId: 1},
-		},
-	})
-	assert.NoError(t, err)
-
-	metas, err = catalog.ListPChannel(context.Background())
-	assert.NoError(t, err)
-	assert.Len(t, metas, 2)
-	assert.Contains(t, kvStorage, BuildPChannelInfoPath("test"))
 
 	// BroadcastTask test
 	err = catalog.SaveBroadcastTask(context.Background(), 1, &streamingpb.BroadcastTask{
@@ -167,13 +162,13 @@ func TestCatalog(t *testing.T) {
 		assert.Equal(t, streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_PENDING, task.State)
 	}
 
-	// error path.
-	kv.EXPECT().LoadWithPrefix(mock.Anything, mock.Anything).Unset()
-	kv.EXPECT().LoadWithPrefix(mock.Anything, mock.Anything).Return(nil, nil, errors.New("load error"))
-	metas, err = catalog.ListPChannel(context.Background())
-	assert.Error(t, err)
-	assert.Nil(t, metas)
+	// the keys of the typed catalog
+	assert.Contains(t, kvStorage, "streamingcoord-meta/broadcast-task/2")
+	assert.NotContains(t, kvStorage, "streamingcoord-meta/broadcast-task/1")
 
+	// error path.
+	kv.EXPECT().WalkWithPrefix(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Unset()
+	kv.EXPECT().WalkWithPrefix(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(errors.New("load error"))
 	tasks, err = catalog.ListBroadcastTask(context.Background())
 	assert.Error(t, err)
 	assert.Nil(t, tasks)
@@ -258,21 +253,18 @@ func TestCatalog_CChannelMetaKeyCompatibility(t *testing.T) {
 		kv.AssertNotCalled(t, "MultiSaveAndRemove", mock.Anything, mock.Anything, mock.Anything)
 	})
 
-	t.Run("save writes canonical key and removes legacy key", func(t *testing.T) {
-		catalog, kvStorage, _ := newTestCatalog(t)
+	t.Run("a reader does not repair", func(t *testing.T) {
+		_, kvStorage, kv := newTestCatalog(t)
 		legacyValue, err := proto.Marshal(&streamingpb.CChannelMeta{Pchannel: "legacy-channel"})
 		require.NoError(t, err)
 		kvStorage[legacyCChannelMetaKeyForTest] = string(legacyValue)
 
-		err = catalog.SaveCChannel(ctx, &streamingpb.CChannelMeta{Pchannel: "saved-channel"})
+		cchannel, err := NewCChannelReader(kv).GetCChannel(ctx)
 
 		require.NoError(t, err)
-		assert.Contains(t, kvStorage, canonicalCChannelMetaKeyForTest)
-		assert.NotContains(t, kvStorage, legacyCChannelMetaKeyForTest)
-		cchannel, err := catalog.GetCChannel(ctx)
-		require.NoError(t, err)
-		require.NotNil(t, cchannel)
-		assert.Equal(t, "saved-channel", cchannel.GetPchannel())
+		assert.Equal(t, "legacy-channel", cchannel.GetPchannel())
+		assert.Contains(t, kvStorage, legacyCChannelMetaKeyForTest)
+		assert.NotContains(t, kvStorage, canonicalCChannelMetaKeyForTest)
 	})
 
 	t.Run("keeps legacy key when read repair value is invalid", func(t *testing.T) {
@@ -441,7 +433,7 @@ func TestCatalog_VersionMetaKeyCompatibility(t *testing.T) {
 }
 
 func TestCatalog_ReplicationCatalog(t *testing.T) {
-	catalog, _, _ := newTestCatalog(t)
+	catalog, kvStorage, _ := newTestCatalog(t)
 
 	// ReplicateConfiguration test
 	config := &commonpb.ReplicateConfiguration{
@@ -499,4 +491,21 @@ func TestCatalog_ReplicationCatalog(t *testing.T) {
 			},
 		})
 	assert.NoError(t, err)
+
+	// The CDC watches these keys: a target cluster ID with "/" keeps the
+	// typed key format.
+	task := &streamingpb.ReplicatePChannelMeta{
+		SourceChannelName: "source-channel-1",
+		TargetChannelName: "target-channel-1",
+		TargetCluster:     &commonpb.MilvusCluster{ClusterId: "region/secondary"},
+	}
+	err = catalog.SaveReplicateConfiguration(context.Background(),
+		&streamingpb.ReplicateConfigurationMeta{ReplicateConfiguration: config},
+		[]*streamingpb.ReplicatePChannelMeta{task})
+	require.NoError(t, err)
+	key := ReplicatePChannelMetaPrefix + "region/secondary-source-channel-1"
+	assert.Equal(t, key, BuildReplicatePChannelMetaKey(task))
+	stored := &streamingpb.ReplicatePChannelMeta{}
+	require.NoError(t, proto.Unmarshal([]byte(kvStorage[key]), stored))
+	assert.True(t, proto.Equal(task, stored))
 }

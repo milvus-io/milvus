@@ -21,6 +21,8 @@ import (
 	"reflect"
 	"strconv"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -115,4 +117,81 @@ func ListWALTopologies(ctx context.Context, c GenericCatalog) (map[string]*strea
 		result[t.GetPchannel()] = t
 	}
 	return result, nil
+}
+
+// The StreamingCoord singletons, proto values at fixed keys, unchanged from
+// the typed catalog.
+var (
+	// StreamingVersionType is the streaming version,
+	// streamingcoord-meta/version.
+	StreamingVersionType = registerProtoType("streamingcoord-meta/version",
+		func(*streamingpb.StreamingVersion) []string { return nil })
+	// CChannelType is the control channel binding,
+	// streamingcoord-meta/cchannel. util/streamingutil/cchannel writes it
+	// with a raw CompareVersionAndSwap, outside the catalog.
+	CChannelType = registerProtoType("streamingcoord-meta/cchannel",
+		func(*streamingpb.CChannelMeta) []string { return nil })
+	// ReplicateConfigurationType is the replicate configuration,
+	// streamingcoord-meta/replicate-configuration.
+	ReplicateConfigurationType = registerProtoType("streamingcoord-meta/replicate-configuration",
+		func(*streamingpb.ReplicateConfigurationMeta) []string { return nil })
+)
+
+// BroadcastTaskRecord is a broadcast task and its broadcast ID, which the
+// stored value does not carry: the task is stored with proto.Marshal at
+// streamingcoord-meta/broadcast-task/{broadcastID}.
+type BroadcastTaskRecord struct {
+	ID   uint64
+	Task *streamingpb.BroadcastTask
+}
+
+// BroadcastTaskType is the model type of BroadcastTaskRecord.
+var BroadcastTaskType = RegisterModelType(ModelType{
+	Layout: "streamingcoord-meta/broadcast-task/{}",
+	GoType: reflect.TypeOf((*BroadcastTaskRecord)(nil)),
+	Coordinate: func(v any) []string {
+		return []string{strconv.FormatUint(v.(*BroadcastTaskRecord).ID, 10)}
+	},
+	Marshal: func(v any) ([]byte, error) {
+		return proto.Marshal(v.(*BroadcastTaskRecord).Task)
+	},
+	Unmarshal: func(coordinate []string, value []byte) (any, error) {
+		id, err := strconv.ParseUint(coordinate[0], 10, 64)
+		if err != nil {
+			return nil, merr.WrapErrDataIntegrity(err, "invalid broadcast task id")
+		}
+		task := &streamingpb.BroadcastTask{}
+		if err := proto.Unmarshal(value, task); err != nil {
+			return nil, err
+		}
+		return &BroadcastTaskRecord{ID: id, Task: task}, nil
+	},
+})
+
+// SaveBroadcastTask returns the action that persists task: a task in state
+// DONE removes its record, any other saves it.
+func SaveBroadcastTask(id uint64, task *streamingpb.BroadcastTask) UpdateAction {
+	record := &BroadcastTaskRecord{ID: id, Task: task}
+	if task.GetState() == streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_DONE {
+		return drop(record)
+	}
+	return save(record)
+}
+
+// DropBroadcastTask returns the action that removes a broadcast task.
+func DropBroadcastTask(id uint64) UpdateAction {
+	return drop(&BroadcastTaskRecord{ID: id})
+}
+
+// ListBroadcastTasks returns every stored broadcast task.
+func ListBroadcastTasks(ctx context.Context, c GenericCatalog) ([]*streamingpb.BroadcastTask, error) {
+	records, err := ListValues[*BroadcastTaskRecord](ctx, c, BroadcastTaskType, nil)
+	if err != nil {
+		return nil, err
+	}
+	tasks := make([]*streamingpb.BroadcastTask, 0, len(records))
+	for _, r := range records {
+		tasks = append(tasks, r.Task)
+	}
+	return tasks, nil
 }

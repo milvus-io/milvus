@@ -123,7 +123,12 @@ func (r retryingMixedTxnKV) MultiSaveAndRemoveKeysAndPrefixes(ctx context.Contex
 // retries write with backoff (10ms to 1s, no limit) until it succeeds or
 // ctx is done: re-running the same unconditional write converges whether
 // or not a failed attempt landed, including a TiKV undetermined result.
+// A write whose ctx is already done is not attempted, so no chunk of the
+// fallback starts after a cancellation.
 func retryUnconditional(ctx context.Context, preds []predicates.Predicate, write func() error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if len(preds) > 0 {
 		return write()
 	}
