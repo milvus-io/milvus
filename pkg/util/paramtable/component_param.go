@@ -3652,7 +3652,9 @@ type queryCoordConfig struct {
 	AutoBalanceInterval        ParamItem `refreshable:"true"`
 	IndexCheckInterval         ParamItem `refreshable:"true"`
 	ChannelTaskTimeout         ParamItem `refreshable:"true"`
+	ChannelTaskRetryTimeout    ParamItem `refreshable:"true"`
 	SegmentTaskTimeout         ParamItem `refreshable:"true"`
+	SegmentTaskRetryTimeout    ParamItem `refreshable:"true"`
 	DistPullInterval           ParamItem `refreshable:"false"`
 	DispatchInterval           ParamItem `refreshable:"false"`
 	HeartbeatAvailableInterval ParamItem `refreshable:"true"`
@@ -4020,6 +4022,19 @@ If this parameter is set false, Milvus simply searches the growing segments with
 	}
 	p.ChannelTaskTimeout.Init(base.mgr)
 
+	p.ChannelTaskRetryTimeout = ParamItem{
+		Key:          "queryCoord.channelTaskRetryTimeout",
+		Version:      "3.0.9",
+		DefaultValue: "600000",
+		Doc: `Timeout, in milliseconds, of a channel watch retried for the same (replica, channel) after its previous
+attempt ended on the deadline (10 minutes), including retries reassigned to another node in the same
+replica, so a delegator that needs longer to catch up converges instead of being killed and retried
+forever. Completing the watch step resets it; 0 disables escalation. For initial collection/partition
+Load, ensure queryCoord.loadTimeoutSeconds covers base + retry if needed.`,
+		Export: true,
+	}
+	p.ChannelTaskRetryTimeout.Init(base.mgr)
+
 	p.SegmentTaskTimeout = ParamItem{
 		Key:          "queryCoord.segmentTaskTimeout",
 		Version:      "2.0.0",
@@ -4029,6 +4044,18 @@ If this parameter is set false, Milvus simply searches the growing segments with
 		Export:       true,
 	}
 	p.SegmentTaskTimeout.Init(base.mgr)
+
+	p.SegmentTaskRetryTimeout = ParamItem{
+		Key:          "queryCoord.segmentTaskRetryTimeout",
+		Version:      "3.0.9",
+		DefaultValue: "600000",
+		Doc: `Timeout, in milliseconds, of a segment load retried for the same (replica, segment) after its previous
+attempt ended on the deadline (10 minutes), so an oversized segment is not canceled and retried forever.
+Completing the load step resets it; 0 disables escalation. For initial collection/partition Load, ensure
+queryCoord.loadTimeoutSeconds covers base + retry if needed.`,
+		Export: true,
+	}
+	p.SegmentTaskRetryTimeout.Init(base.mgr)
 
 	p.DistPullInterval = ParamItem{
 		Key:          "queryCoord.distPullInterval",
