@@ -236,7 +236,8 @@ ChunkTranslator::get_cells_async(
                                      mmap_populate_,
                                      filepath.string(),
                                      priority,
-                                     writeback_mode_);
+                                     writeback_mode_,
+                                     context.cancellation_token);
             }
             cells.emplace_back(cid, std::move(chunk));
         } catch (...) {

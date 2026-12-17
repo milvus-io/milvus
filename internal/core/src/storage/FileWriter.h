@@ -204,7 +204,8 @@ class WriteRateLimiter {
     AcquireWithWait(size_t bytes,
                     WaitState& state,
                     size_t alignment_bytes = 1,
-                    Priority priority = Priority::MIDDLE);
+                    Priority priority = Priority::MIDDLE,
+                    const folly::CancellationToken& token = {});
 
     // Same grant policy as AcquireWithWait, but suspends instead of sleeping
     // the thread. Borrows state until completion. Cancellation throws
@@ -350,9 +351,9 @@ class FileWriter {
     std::function<void()> sync_file_data_hook_for_test_;
 
     // for global configuration
-    static WriteMode
+    static std::atomic<WriteMode>
         mode_;  // The write mode, which can be 'buffered' (default) or 'direct'.
-    static size_t buffer_size_;
+    static std::atomic<size_t> buffer_size_;
 
     // for rate limiter
     io::Priority priority_;
@@ -376,7 +377,10 @@ class PositionedFileWriter {
     operator=(const PositionedFileWriter&) = delete;
 
     void
-    WriteAt(size_t file_offset, const void* data, size_t size);
+    WriteAt(size_t file_offset,
+            const void* data,
+            size_t size,
+            const folly::CancellationToken& token = {});
 
     // Borrows this writer and data until completion, including cancellation
     // drain. Concurrent non-overlapping writes are allowed; Finish/destruction
@@ -419,12 +423,6 @@ class PositionedFileWriter {
     // Per-writer completion injection for short-write/cancellation tests.
     std::function<folly::coro::Task<int>(int, const void*, size_t, size_t)>
         write_hook_for_test_;
-
-    void
-    WriteBufferedAt(size_t file_offset, const void* data, size_t size);
-
-    void
-    WriteDirectAlignedAt(size_t file_offset, const void* data, size_t size);
 
     void
     Cleanup() noexcept;

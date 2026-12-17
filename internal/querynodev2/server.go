@@ -101,6 +101,7 @@ type QueryNode struct {
 	queryViewSegments   atomic.Pointer[qnview.SegmentResourceManager]
 	queryViewServices   atomic.Pointer[queryViewServices]
 	manager             *segments.Manager
+	diskWriterMu        sync.Mutex // serialize config reads and publication across both disk handlers
 	collectionMetricsMu sync.Mutex // serializes aggregate-mode entity gauge publications
 	serverID            int64
 
@@ -208,6 +209,8 @@ func (node *QueryNode) reconfigAsyncFileIO(evt *config.Event) {
 	if !evt.HasUpdated {
 		return
 	}
+	node.diskWriterMu.Lock()
+	defer node.diskWriterMu.Unlock()
 	cfg := &paramtable.Get().CommonCfg
 	backend := cfg.DiskWriteBackend.GetValue()
 	idle := cfg.DiskWriteLowPriorityIdle.GetAsBool()
@@ -221,6 +224,8 @@ func (node *QueryNode) reconfigAsyncFileIO(evt *config.Event) {
 
 func (node *QueryNode) ReconfigDiskFileWriterParams(evt *config.Event) {
 	if evt.HasUpdated {
+		node.diskWriterMu.Lock()
+		defer node.diskWriterMu.Unlock()
 		if err := initcore.InitDiskFileWriterConfig(paramtable.Get()); err != nil {
 			mlog.Warn(node.ctx, "QueryNode failed to reconfigure file writer params", mlog.Err(err))
 			return

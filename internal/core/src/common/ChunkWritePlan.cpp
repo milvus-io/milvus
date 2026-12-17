@@ -58,17 +58,6 @@ ChunkWritePlan::AppendView(const void* data, size_t size) {
     CheckAppend(size);
     AssertInfo(data != nullptr, "Cannot borrow null chunk data");
     const auto* bytes = static_cast<const uint8_t*>(data);
-    // Contiguous vector/sparse rows should not need one descriptor per value.
-    if (!pieces_.empty()) {
-        auto* previous =
-            std::get_if<std::span<const uint8_t>>(&pieces_.back().source);
-        if (previous && previous->data() + previous->size() == bytes) {
-            *previous = std::span(previous->data(), previous->size() + size);
-            pieces_.back().size += size;
-            size_ += size;
-            return;
-        }
-    }
     pieces_.push_back({size_, size, std::span(bytes, size)});
     size_ += size;
 }
@@ -229,7 +218,7 @@ ChunkWritePlan::WriteAsync(storage::PositionedFileWriter& writer) const {
                 writes.push_back(
                     writer.WriteAtAsync(offset, data, bytes, token));
             } else {
-                writer.WriteAt(offset, data, bytes);
+                writer.WriteAt(offset, data, bytes, token);
             }
             offset += bytes;
         }

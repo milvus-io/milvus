@@ -444,13 +444,14 @@ GroupChunkTranslator::get_cells_async(
     auto factory =
         milvus::segcore::MakeFileReaderFactory(std::move(prepared_files));
     auto finalize_cell =
-        [this, priority](
+        [this, priority, token = operation.cancellation_token](
             const std::vector<std::shared_ptr<arrow::Table>>& tables,
             int64_t cid) {
             return load_group_chunk(
                 tables,
                 static_cast<milvus::cachinglayer::cid_t>(cid),
-                priority);
+                priority,
+                token);
         };
     auto loaded_batches = co_await milvus::segcore::LoadCellBatchesAsync(
         ctx,
@@ -500,7 +501,8 @@ std::unique_ptr<milvus::GroupChunk>
 GroupChunkTranslator::load_group_chunk(
     const std::vector<std::shared_ptr<arrow::Table>>& tables,
     const milvus::cachinglayer::cid_t cid,
-    milvus::proto::common::LoadPriority priority) {
+    milvus::proto::common::LoadPriority priority,
+    const folly::CancellationToken& token) {
     assert(!tables.empty());
     // Use the first table's schema as reference for field iteration
     const auto& schema = tables[0]->schema();
@@ -610,7 +612,8 @@ GroupChunkTranslator::load_group_chunk(
                                     mmap_populate_,
                                     filepath.string(),
                                     priority,
-                                    writeback_mode_);
+                                    writeback_mode_,
+                                    token);
     }
     return std::make_unique<milvus::GroupChunk>(std::move(chunks));
 }

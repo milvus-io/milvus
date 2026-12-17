@@ -235,6 +235,7 @@ ReadCellsAsyncImpl(
     CellReadCallback consume_cell,
     const int64_t segment_id,
     const std::optional<size_t> read_window_bytes,
+    size_t finalization_scratch_bytes,
     folly::Executor::KeepAlive<> work_executor,
     std::function<folly::Executor::KeepAlive<>()>
         finalization_executor_provider,
@@ -268,6 +269,10 @@ ReadCellsAsyncImpl(
         read_window_bytes.value_or(static_cast<size_t>(
             milvus::storage::LoadFieldDataReadWindowSizeBytes()));
     auto windows = BuildAsyncReadWindows(cells, effective_read_window_bytes);
+    for (auto& window : windows) {
+        window.budget_bytes =
+            SaturatingAdd(window.budget_bytes, finalization_scratch_bytes);
+    }
     auto& admission = storage::LoadAdmissionController::GetInstance();
     const auto* const priority_name =
         admission_priority == storage::LoadSchedulingPriority::Urgent ? "urgent"
@@ -461,6 +466,7 @@ ReadCellsAsync(const milvus::OpContext* ctx,
                                std::move(consume_cell),
                                segment_id,
                                options.read_window_bytes,
+                               options.finalization_scratch_bytes,
                                std::move(executor_keep_alive),
                                std::move(finalization_executor_provider),
                                options.load_priority,

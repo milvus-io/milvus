@@ -26,9 +26,10 @@ Waiting for rate tokens suspends the coroutine.
 `AsyncFileIO` performs one write and returns bytes written or negative errno.
 On Linux it prepares write SQEs and delegates them to `IoUringExecutor`, which
 owns a liburing ring driven by a `ScopedEventBaseThread`. The ring has 128
-entries; the executor semaphore bounds queued, submitted and not-yet-resumed
-requests to 64. EventBase dispatches cross-thread arrivals, and a loop callback
-batches submissions. A nonblocking eventfd registered with io_uring delivers
+entries. Its EventBase admits up to 64 in-flight requests, freeing slots on
+completion even when the caller's worker is blocked. A loop callback batches
+waiters by load priority and sequence, with FIFO order for ties. Pool writes
+use the local executor's scheduler directly. A nonblocking eventfd registered with io_uring delivers
 completion notifications to an EventHandler. There is no custom blocking
 thread loop or cross-thread queue mutex. CQEs are consumed before coroutine
 frames resume. SQPOLL, IOPOLL and registered files are off.
@@ -49,7 +50,8 @@ Pool scheduling and final LOW fdatasync priority remain unchanged.
 
 Linux declares and links liburing 2.15 directly, independently of Folly's
 io_uring build option. Non-Linux builds use pool. ENOSYS, EPERM, EACCES and
-EOPNOTSUPP from ring setup or eventfd registration fall back to pool.
+EOPNOTSUPP from ring setup, opcode probing or eventfd registration fall back
+to pool. Kernels without the probe or IORING_OP_WRITE also use pool.
 Allocation and other resource errors propagate. After initialization, short submissions and EINTR are handled
 without duplicating accepted SQEs. A submission failure stops the backend,
 drains accepted requests, destroys the ring, and fails unaccepted work. Future
@@ -69,9 +71,11 @@ shared with the synchronous implementation. Neither path adds an fsync guarantee
 
 The caller owns the writer and input bytes until the task completes. Concurrent
 non-overlapping ranges are allowed. Finish and destruction must follow all tasks.
-Cancellation while waiting for a backend slot or rate tokens can complete immediately.
+Load cancellation reaches the chunk plan through the synchronous release call.
+Synchronous writes check it between rate-limit waits. Queued requests check
+it on dispatch.
 Cancellation after submission waits for its completion before releasing the
-buffer. Queued work checks cancellation before issuing a syscall.
+buffer.
 The ring worker consumes each CQE before posting a non-cancellable Baton. The pool helper
 likewise drains its worker operation. No kernel cancellation request is needed.
 
@@ -93,8 +97,7 @@ both backend choices with buffered/direct tail writes, short writes and EINTR,
 ENOSPC/EBADF/EIO and zero results, pre-submission and in-flight cancellation,
 alignment-buffer lifetime, backend selection, and C configuration
 validation. The real io_uring case skips only when the environment lacks support;
-when an independent native ring initialization succeeds it requires the actual
-io_uring backend. Rate limiter and FileWriter cases provide regression
+the native executor tests also exercise ring initialization independently. Rate limiter and FileWriter cases provide regression
 coverage. Go configuration has a focused parameter-table test.
 
 Validation uses a standalone executable with the production sources and cached
@@ -121,7 +124,8 @@ existing serializers then record a `ChunkWritePlan` in `MmapChunkTarget`; the
 same serializer still writes directly to memory targets. This preserves the
 existing bitmap, header, payload and padding layout without a second encoder.
 Temporary headers are copied into a coalesced metadata arena. Stable Arrow and
-prepared-writer data is borrowed while retaining its owner. Zero-fill and Arrow
+prepared-writer data is borrowed. The caller retains Arrow arrays until
+release returns. Adjacent rows are combined only within one values buffer. Zero-fill and Arrow
 boolean expansion are deferred until block assembly. Legacy ARRAY payloads use
 one plan entry per field. The plan locates the first row of each block using the
 existing offset table and reads the prepared rows directly into staging buffers.
@@ -143,13 +147,14 @@ would deadlock. No serializer needs an asynchronous counterpart.
 
 `PositionedFileWriter::Finish` preserves optional buffered fdatasync. LOW final
 sync temporarily uses IDLE I/O priority; HIGH/MIDDLE retain the worker priority.
-All source owners and temporary serialization data are released before mmap
-population. A failed write, sync or mapping leaves the target owning cleanup.
+The plan releases its staging buffers before mmap population. A failed write, sync or mapping leaves the target owning cleanup.
 
 The two-block bound covers staging buffers only, not retained Arrow inputs,
 writer preparation state, plan descriptors or copied metadata. Translator
 loading estimates additionally reserve staging memory for file-backed materialization;
 the estimate still reserves two blocks even if all writes borrow source data.
+An async manifest window charges those blocks once because its cells are
+finalized sequentially.
 Skipping the staging copy does not eliminate kernel copies or guarantee a
 throughput gain.
 

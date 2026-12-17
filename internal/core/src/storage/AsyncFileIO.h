@@ -21,7 +21,6 @@
 
 #include "folly/CancellationToken.h"
 #include "folly/coro/Task.h"
-#include "folly/fibers/Semaphore.h"
 
 struct io_uring;
 
@@ -79,9 +78,6 @@ class AsyncFileIO {
                          int (*submit)(io_uring*) = nullptr,
                          int (*register_eventfd)(io_uring*, int) = nullptr);
 
-    static constexpr size_t kMaxRequests = 64;
-    // Includes queued, submitted and not-yet-resumed requests.
-    folly::fibers::Semaphore requests_{kMaxRequests};
 #ifdef __linux__
     std::unique_ptr<IoUringExecutor> ring_;
 #endif
