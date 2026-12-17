@@ -215,3 +215,12 @@ func buildPk2TsMap(pks []storage.PrimaryKey, tss []typeutil.Timestamp) map[any]t
 	}
 	return pk2Ts
 }
+
+// ComposeDeleteFromReader drains a delta reader and keeps the latest DELETE per PK.
+func ComposeDeleteFromReader(reader storage.RecordReader, pkType schemapb.DataType) (map[any]typeutil.Timestamp, error) {
+	pks, tss, err := readFromReader(reader, pkType)
+	if err != nil {
+		return nil, err
+	}
+	return buildPk2TsMap(pks, tss), nil
+}

@@ -123,9 +123,14 @@ func FMIndex(peakBytes int64) taskcommon.Resource {
 // segment for a sort compaction, which holds every input record in memory
 // until the sort is done (storage.Sort).
 func Stats(inputSize int64) taskcommon.Resource {
+	return statsResource(inputSize, 0)
+}
+
+func statsResource(inputSize, extraBytes int64) taskcommon.Resource {
+	size := scaled(inputSize, paramtable.Get().DataCoordCfg.TaskResourceStatsMemoryFactor.GetAsFloat())
 	return taskcommon.Resource{
 		CPU:    DefaultCPU(),
-		Memory: ClampMemory(scaled(inputSize, paramtable.Get().DataCoordCfg.TaskResourceStatsMemoryFactor.GetAsFloat())),
+		Memory: ClampMemory(meta.SaturatingAdd(size, extraBytes)),
 	}
 }
 
@@ -137,6 +142,12 @@ func Stats(inputSize int64) taskcommon.Resource {
 // helper exists so that is visible at the call site instead of implied.
 func SortCompaction(segmentSize int64) taskcommon.Resource {
 	return Stats(segmentSize)
+}
+
+// SortCompactionWithUpdates adds only the temporary lookup. The segment
+// size already includes the delta payload.
+func SortCompactionWithUpdates(segmentSize, updateRows int64) taskcommon.Resource {
+	return statsResource(segmentSize, meta.SaturatingMul(updateRows, updateMapEntryBytes))
 }
 
 // MixCompaction budgets the streaming writer at min(input, segment.maxSize).
@@ -199,16 +210,17 @@ func CompactionReaderMemory(segment *meta.SegmentInfo, schema *schemapb.Collecti
 	return memory
 }
 
-// A boxed key, timestamp and map bucket overhead per DELETE.
-const deleteMapEntryBytes = 64
+const (
+	deleteMapEntryBytes = 64  // boxed PK, timestamp and map bucket overhead
+	updateMapEntryBytes = 384 // boxed PK, outer entry and an eight-cell map
+)
 
 // DeleteMapBytes estimates the per-segment DELETE and UPDATE lookups used
 // by MixCompaction. The aggregate delta bytes cover retained VARCHAR keys
 // and shared assignment payloads, so charge them only once.
 func DeleteMapBytes(segment *meta.SegmentInfo, pkType schemapb.DataType) int64 {
-	const updateEntryBytes = 384 // boxed PK, outer entry and an eight-cell map
 	stats := segment.EnsureStats()
-	size := stats.GetDeleteNumRows()*deleteMapEntryBytes + stats.GetUpdateNumRows()*updateEntryBytes
+	size := stats.GetDeleteNumRows()*deleteMapEntryBytes + stats.GetUpdateNumRows()*updateMapEntryBytes
 	if pkType == schemapb.DataType_VarChar || stats.GetUpdateNumRows() > 0 {
 		size += stats.GetDeltaBinlogSize()
 	}

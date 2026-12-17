@@ -181,34 +181,6 @@ func (pr *ffiPackedRecordReader) Close() error {
 	return pr.reader.Close()
 }
 
-// Open a manifest delta once. UPDATE files are consumed here, while the
-// iterative DELETE reader takes ownership of matching PK/timestamp files.
-func (o *rwOptions) openManifestDelta(path string, pk *schemapb.FieldSchema) (reader RecordReader, err error) {
-	r, err := packed.NewPackedReaderWithExtfs([]string{path}, nil, o.bufferSize, o.storageConfig, o.pluginContext, o.externalReader)
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		if reader == nil {
-			if closeErr := r.Close(); err == nil {
-				err = closeErr
-			}
-		}
-	}()
-	schema := r.Schema()
-	if _, update := schema.Metadata().GetValue("delta_format_version"); update {
-		return nil, o.readUpdateDelta(r)
-	}
-	typ, err := ArrowTypeForField(pk)
-	if err != nil {
-		return nil, err
-	}
-	if schema.NumFields() != 2 || !arrow.TypeEqual(schema.Field(0).Type, typ) || schema.Field(1).Type.ID() != arrow.INT64 {
-		return nil, merr.WrapErrDataIntegrityMsg("invalid DELETE delta schema")
-	}
-	return &packedRecordReader{reader: r, field2Col: map[FieldID]int{0: 0, 1: 1}}, nil
-}
-
 func newPackedRecordReader(
 	paths []string,
 	schema *schemapb.CollectionSchema,

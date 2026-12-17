@@ -83,7 +83,6 @@ type rwOptions struct {
 	presentFields     map[FieldID]struct{} // reader: caller-known physically-present field IDs, skips a manifest re-read
 	uniformFields     map[FieldID]struct{} // reader: extra field IDs that must appear at the same column position in every file of their column group
 	pkStatsConfig     *PkStatsConfig
-	readUpdateDelta   func(*packed.PackedReader) error
 }
 
 func (o *rwOptions) validate() error {
@@ -885,12 +884,6 @@ func NewDeltalogWriter(
 	}
 }
 
-// WithUpdateDeltaHandler consumes UPDATE files in a mixed manifest. The
-// handler borrows the reader for the duration of the call.
-func WithUpdateDeltaHandler(consume func(*packed.PackedReader) error) RwOption {
-	return func(o *rwOptions) { o.readUpdateDelta = consume }
-}
-
 func NewDeltalogReader(
 	ctx context.Context,
 	pkType schemapb.DataType,
@@ -928,28 +921,18 @@ func NewDeltalogReader(
 		}
 		return &IterativeRecordReader{
 			iterate: func() (RecordReader, error) {
-				for {
-					// Honor cancellation between native reads, including after the last file.
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
-					if pathPos >= len(paths) {
-						return nil, io.EOF
-					}
-					path := paths[pathPos]
-					pathPos++
-					if rwOptions.readUpdateDelta == nil {
-						return newPackedRecordReader([]string{path}, schema, rwOptions.bufferSize, rwOptions.storageConfig,
-							rwOptions.pluginContext, rwOptions.externalReader)
-					}
-					reader, err := rwOptions.openManifestDelta(path, pkField)
-					if err != nil {
-						return nil, merr.Wrapf(err, "reading manifest delta %s", path)
-					}
-					if reader != nil {
-						return reader, nil
-					}
+				// The per-file FFI read below cannot be interrupted; honor
+				// cancellation at the file boundary at least.
+				if err := ctx.Err(); err != nil {
+					return nil, err
 				}
+				if pathPos >= len(paths) {
+					return nil, io.EOF
+				}
+				path := paths[pathPos]
+				pathPos++
+				return newPackedRecordReader([]string{path}, schema, rwOptions.bufferSize, rwOptions.storageConfig,
+					rwOptions.pluginContext, rwOptions.externalReader)
 			},
 		}, nil
 	default:

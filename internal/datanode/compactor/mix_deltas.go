@@ -18,7 +18,6 @@ package compactor
 
 import (
 	"context"
-	"io"
 	"time"
 
 	"github.com/apache/arrow/go/v17/arrow"
@@ -29,7 +28,6 @@ import (
 	"github.com/milvus-io/milvus/internal/compaction"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storage/deltacodec"
-	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -83,10 +81,13 @@ func loadMixDeltas(ctx context.Context, plan *datapb.CompactionPlan, seg *datapb
 		if err != nil {
 			return nil, err
 		}
-		opts = append(opts, storage.WithPluginContext(plugin), storage.WithUpdateDeltaHandler(func(r *packed.PackedReader) error {
-			return d.readUpdateDelta(ctx, r, scope)
-		}))
-		deletes, err = compaction.ComposeDeleteFromDeltalogs(ctx, pk.GetDataType(), seg, opts...)
+		reader, err := storage.NewManifestDeltalogReader(ctx, seg.GetManifest(), scope, d.schema, d.addUpdates,
+			append(opts, storage.WithPluginContext(plugin))...)
+		if err != nil {
+			return nil, err
+		}
+		defer reader.Close()
+		deletes, err = compaction.ComposeDeleteFromReader(reader, pk.GetDataType())
 		if err != nil {
 			return nil, err
 		}
@@ -126,37 +127,6 @@ func loadMixDeltas(ctx context.Context, plan *datapb.CompactionPlan, seg *datapb
 	}
 	d.EntityFilter = compaction.NewEntityFilter(deletes, ttl, now, d.commitTS)
 	return d, nil
-}
-
-func (d *mixDeltas) readUpdateDelta(ctx context.Context, r *packed.PackedReader, scope deltacodec.Layout) error {
-	if err := scope.ValidateIdentity(); err != nil {
-		return err
-	}
-	layout, err := deltacodec.ReadLayout(scope, r.Schema(), d.schema)
-	if err != nil {
-		return err
-	}
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		rec, err := r.ReadNext()
-		if err == io.EOF {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		rows, err := deltacodec.Decode(layout, rec)
-		if err != nil {
-			return err
-		}
-		if len(rows) > 0 {
-			if err := d.addUpdates(storage.MutationDelta{Layout: layout, Rows: rows}); err != nil {
-				return err
-			}
-		}
-	}
 }
 
 // File order is immaterial. Each field keeps its own latest assignment and

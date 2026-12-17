@@ -79,7 +79,7 @@ func (t *MixCompactionTask) GetTaskResource() taskcommon.Resource {
 		if size <= 0 {
 			return taskresource.Default(), false
 		}
-		return taskresource.SortCompaction(size), true
+		return taskresource.SortCompactionWithUpdates(size, segment.EnsureStats().GetUpdateNumRows()), true
 	})
 }
 
