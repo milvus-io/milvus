@@ -1776,6 +1776,7 @@ IterateFieldDataFromStorageV2(
     AssertInfo(fs != nullptr,
                "[StorageV2] storage v2 arrow file system is not initialized");
 
+    auto& pool = ThreadPools::GetThreadPool(milvus::ThreadPoolPriority::MIDDLE);
     for (const auto& column_group_file : remote_chunk_files) {
         // get all row groups for each file
         auto prepared_result = milvus_storage::PreparedParquetFile::Open(
@@ -1865,8 +1866,8 @@ IterateFieldDataFromStorageV2(
             row_group_lists.emplace_back(std::move(row_groups));
             const std::vector<std::string> files{column_group_file};
             const segcore::PreparedParquetFiles prepared_files{prepared};
-            auto load_future = segcore::SubmitChannelProducer(
-                channel, [&] {
+            auto load_future =
+                segcore::SubmitChannelProducer(pool, channel, [&] {
                     LoadWithStrategy(files,
                                      channel,
                                      window_bytes,

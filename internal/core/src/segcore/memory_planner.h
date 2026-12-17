@@ -35,7 +35,7 @@
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/format/parquet/file_reader.h"
 #include "milvus-storage/reader.h"
-#include "storage/ThreadPools.h"
+#include "storage/ThreadPool.h"
 
 namespace milvus::segcore {
 
@@ -43,9 +43,9 @@ namespace milvus::segcore {
 // unblock them, while a task accepted before an enqueue error still owns close.
 template <typename Channel, typename Producer>
 std::future<void>
-SubmitChannelProducer(const std::shared_ptr<Channel>& channel,
+SubmitChannelProducer(ThreadPool& pool,
+                      const std::shared_ptr<Channel>& channel,
                       Producer producer) {
-    auto& pool = ThreadPools::GetThreadPool(ThreadPoolPriority::MIDDLE);
     return pool.Submit(
         [rejected = folly::makeGuard([channel] { channel->close(); }),
          producer = std::move(producer)]() mutable {

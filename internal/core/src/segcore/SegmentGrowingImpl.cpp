@@ -1155,6 +1155,8 @@ SegmentGrowingImpl::load_field_data_internal(const LoadFieldDataInfo& infos) {
                "primary field data should be included");
 
     size_t num_rows = storage::GetNumRowsForLoadInfo(infos);
+    auto& pool = ThreadPools::GetThreadPool(ThreadPoolPriority::MIDDLE);
+    storage::ScopedLoadSequence group(nullptr, &pool);
     auto reserved_offset = PreInsert(num_rows);
     for (auto& [id, info] : infos.field_infos) {
         auto field_id = FieldId(id);
@@ -1232,6 +1234,7 @@ SegmentGrowingImpl::load_field_data_internal(const LoadFieldDataInfo& infos) {
             }
         }
         auto load_future = SubmitChannelProducer(
+            pool,
             channel,
             [files = std::move(insert_files),
              channel,
@@ -1413,6 +1416,8 @@ SegmentGrowingImpl::load_column_group_data_internal(
         schema->get_primary_field_id().value_or(FieldId(-1));
 
     size_t num_rows = storage::GetNumRowsForLoadInfo(infos);
+    auto& pool = ThreadPools::GetThreadPool(ThreadPoolPriority::MIDDLE);
+    storage::ScopedLoadSequence group(nullptr, &pool);
     auto reserved_offset = PreInsert(num_rows);
     text_loaded_row_count_ = num_rows;
     auto parallel_degree =
@@ -1462,7 +1467,7 @@ SegmentGrowingImpl::load_column_group_data_internal(
             std::make_unique<ParallelDegreeSplitStrategy>(parallel_degree);
 
         auto load_future = SubmitChannelProducer(
-            column_group_info.arrow_reader_channel, [&]() {
+            pool, column_group_info.arrow_reader_channel, [&]() {
                 return LoadWithStrategy(insert_files,
                                         column_group_info.arrow_reader_channel,
                                         DEFAULT_FIELD_MAX_MEMORY_LIMIT,

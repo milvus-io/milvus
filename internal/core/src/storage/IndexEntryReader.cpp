@@ -150,6 +150,15 @@ DrainFutures(std::vector<std::future<void>>& futures,
     }
 }
 
+// Retain the reader group across refills without grouping unscoped reads.
+std::optional<ScopedLoadSequence>
+BindIndexStream(const ThreadPool& pool) {
+    if (!CurrentLoadSchedulingKey().sequence) {
+        return std::nullopt;
+    }
+    return std::optional<ScopedLoadSequence>(std::in_place, nullptr, &pool);
+}
+
 void
 ReadOrderedEntryStream(
     size_t num_slices,
@@ -172,11 +181,7 @@ ReadOrderedEntryStream(
     }
 
     auto& pool = ThreadPools::GetThreadPool(priority);
-    // Keep the same reader group across refills without grouping unscoped reads.
-    std::optional<ScopedLoadSequence> sequence;
-    if (CurrentLoadSchedulingKey().sequence) {
-        sequence.emplace(nullptr, &pool);
-    }
+    auto sequence = BindIndexStream(pool);
     auto& budget = TransientMemoryBudget::GetLoadTransientBudget();
     size_t max_active_tasks =
         std::min(num_slices, std::max<size_t>(1, pool.GetMaxThreadNum()));
@@ -1028,6 +1033,7 @@ IndexEntryReader::SubmitEntryStreamDownloadTasks(
     std::vector<std::future<void>>& futures,
     EntryStreamFailure& failure) {
     auto& pool = ThreadPools::GetThreadPool(priority_);
+    auto sequence = BindIndexStream(pool);
     auto input = input_;
     const auto cancellation_token = folly::cancellation_token_merge(
         cancellation_token_, failure.cancellation.getToken());
