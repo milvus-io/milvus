@@ -157,7 +157,7 @@ func TestDropPartitionAfterReplicatedCommitImport(t *testing.T) {
 		dc, err := meta.NewMemoryMeta(t)
 		require.NoError(t, err)
 		dc.MetaStore.SetCollectionSource(mt.CollectionSource())
-		views, err := dataview.RecoverManager(ctx, dc.Catalog.(dataview.Catalog),
+		views, err := dataview.RecoverManager(ctx, dc.Catalog,
 			func(_ context.Context, id int64) (bool, error) { return dc.GetCollection(id).IsCreated(), nil },
 			dc.LoadableProjection, nil, nil)
 		require.NoError(t, err)
