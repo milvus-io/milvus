@@ -50,6 +50,10 @@ intervals remain in their parents; these Go stages are not an exact partition.
 Do not add parent and child means. Manifest reads, native Load calls, and Go
 preparation attempts are different populations, especially on failures or retries.
 
+For asynchronous QV loads, `physical_load/execute_segment` measures the worker's
+sealed load and field validation. Unlike synchronous `load_segment`, it excludes
+planning, admission and queueing. Only a new non-L0 base records a separate `physical_load/delta` timer.
+
 ## Native Load phases and parallel tasks
 
 `internal_core_segment_load_duration_seconds{stage,result}` records one sample
