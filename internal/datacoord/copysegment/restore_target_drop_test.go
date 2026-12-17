@@ -19,13 +19,17 @@ package copysegment
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/internal/datacoord/index"
+	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metastore"
 	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -167,5 +171,87 @@ func TestRestoreCompletedJobSurvivesTargetDeletion(t *testing.T) {
 		require.NoError(t, checker.CopyMeta.FailJobForDroppedCollection(t.Context(), job.GetJobId()))
 		require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobCompleted, checker.CopyMeta.GetJob(t.Context(), job.GetJobId()).GetState())
 		require.Equal(t, 1, unpin.Times())
+	})
+}
+
+func TestFailedRestoreWaitsForTaskCleanup(t *testing.T) {
+	mockey.PatchConvey("abort only after failed workers and their segment cleanup have finished", t, func() {
+		ctx := t.Context()
+		c, job := newRestoreTargetDropChecker(t, datapb.CopySegmentJobState_CopySegmentJobFailed, false)
+		abort := mockey.Mock((*restoreCollectionTarget).AbortRestoreCollection).Return(nil).Build()
+		mark := mockey.Mock((*index.IndexMeta).MarkIndexAsDeleted).Return(merr.ErrServiceUnavailable).Build()
+		c.IndexMeta = &index.IndexMeta{}
+		require.False(t, c.CheckFailedJob(job))
+		task := c.CopyMeta.GetTasksByJobID(ctx, job.GetJobId())[0]
+		require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskFailed, task.GetState())
+		require.NoError(t, c.CopyMeta.UpdateTask(ctx, task.GetTaskId(), UpdateCopyTaskNodeID(42)))
+		c.checkGC(job)
+		require.Len(t, c.CopyMeta.GetTasksByJobID(ctx, job.GetJobId()), 1)
+		require.NoError(t, c.CopyMeta.UpdateTask(ctx, task.GetTaskId(), UpdateCopyTaskNodeID(meta.NullNodeID), UpdateCopyTaskCleanup(true)))
+		c.checkGC(job)
+		require.Len(t, c.CopyMeta.GetTasksByJobID(ctx, job.GetJobId()), 1)
+		require.NoError(t, c.CopyMeta.UpdateTask(ctx, task.GetTaskId(), UpdateCopyTaskCleanup(false)))
+		pending := mockey.Mock(broadcast.HasPendingBroadcast).Return(true).Build()
+		require.False(t, c.CheckFailedJob(job))
+		pending.UnPatch()
+		require.Zero(t, mark.Times())
+		require.False(t, c.CheckFailedJob(job))
+		require.Equal(t, 1, mark.Times())
+		require.Zero(t, abort.Times())
+		mark.Return(nil)
+		require.True(t, c.CheckFailedJob(job))
+		require.Equal(t, 1, abort.Times())
+		require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobFailed, c.CopyMeta.GetJob(ctx, job.GetJobId()).GetState())
+		// An expired job must still wait for the target segments to disappear.
+		require.NoError(t, c.Meta.AddSegment(ctx, NewTestCopySegment(2001)))
+		c.checkGC(job)
+		require.Len(t, c.CopyMeta.GetTasksByJobID(ctx, job.GetJobId()), 1)
+		require.NotNil(t, c.CopyMeta.GetJob(ctx, job.GetJobId()))
+		require.NoError(t, c.Meta.DropSegment(ctx, 2001))
+		c.checkGC(job)
+		require.Empty(t, c.CopyMeta.GetTasksByJobID(ctx, job.GetJobId()))
+		require.Nil(t, c.CopyMeta.GetJob(ctx, job.GetJobId()))
+		before := abort.Times()
+		completed, other := newRestoreTargetDropChecker(t, datapb.CopySegmentJobState_CopySegmentJobFailed, true)
+		require.False(t, completed.CheckFailedJob(other))
+		require.Equal(t, before, abort.Times())
+	})
+}
+
+func TestFailedRestoreWithoutTasksRetriesBeforeGC(t *testing.T) {
+	mockey.PatchConvey("expired failed job survives a transient abort failure", t, func() {
+		ctx := t.Context()
+		catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
+		copies, err := NewCopySegmentMeta(ctx, catalog, nil, nil, nil, nil)
+		require.NoError(t, err)
+		job := NewTestCopyJob(77, datapb.CopySegmentJobState_CopySegmentJobFailed).(*Job)
+		job.CreatesCollection = true
+		job.PinId = 42
+		job.Reason = "missing source"
+		require.NoError(t, copies.AddJob(ctx, job))
+		c := NewCopySegmentChecker(ctx, nil, nil, nil, copies).(*Checker)
+		c.CollectionRestorer = &restoreCollectionTarget{}
+		c.SnapshotSource = &restoreSnapshotSource{}
+		unpin := mockey.Mock((*restoreSnapshotSource).UnpinSnapshot).Return(int64(0), "", 0, nil).Build()
+		abort := mockey.Mock((*restoreCollectionTarget).AbortRestoreCollection).To(func(_ *restoreCollectionTarget, _ context.Context, id int64) error {
+			require.EqualValues(t, 100, id)
+			c.Close()
+			return merr.ErrServiceUnavailable
+		}).Build()
+		interval := &Params.DataCoordCfg.CopySegmentCheckInterval
+		defer interval.SwapTempValue(interval.SwapTempValue("1"))
+		stop := time.AfterFunc(5*time.Second, c.Close)
+		defer stop.Stop()
+		c.Start()
+		require.Equal(t, 1, abort.Times())
+		require.Equal(t, 1, unpin.Times())
+		require.Equal(t, "missing source", copies.GetJob(ctx, 77).GetReason())
+		abort.Return(nil)
+		require.True(t, c.CheckFailedJob(job))
+		require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobFailed, copies.GetJob(ctx, 77).GetState())
+		c.CollectionRestorer = nil
+		require.True(t, c.CheckFailedJob(job))
+		legacy := NewTestCopyJob(78, datapb.CopySegmentJobState_CopySegmentJobFailed)
+		require.True(t, c.CheckFailedJob(legacy))
 	})
 }

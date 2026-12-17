@@ -487,8 +487,13 @@ func (s *Server) initDataCoord() (initErr error) {
 		s.indexEngineVersionManager,
 	)
 	snapshotManager.CollectionRestorer = s.restoreCollectionManager
+	snapshotManager.IsReplicatingCluster = func(ctx context.Context) (bool, error) {
+		_, replicating, err := ddl.GetReplicationRole(ctx)
+		return replicating, err
+	}
 	snapshotManager.IndexMeta = s.indexMeta
 	s.copySegmentChecker.(*copysegment.Checker).CollectionRestorer = s.restoreCollectionManager
+	s.copySegmentChecker.(*copysegment.Checker).IndexMeta = s.indexMeta
 	s.copySegmentChecker.(*copysegment.Checker).Compactions = s.compactionInspector.(*compaction.Inspector)
 	s.copySegmentChecker.(*copysegment.Checker).CompactionTasks = s.compactionTaskMeta
 	s.copySegmentChecker.(*copysegment.Checker).SnapshotSource = s.snapshotMeta

@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus/internal/datacoord/ddl"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
@@ -31,7 +32,22 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
 )
+
+func TestSnapshotRestoreReplicationRoleWiring(t *testing.T) {
+	s := newTestServer(t)
+	defer closeTestServer(t, s)
+	sm := s.snapshotManager.(*snapshot.Manager)
+	role := mockey.Mock(ddl.GetReplicationRole).Return(replicateutil.RolePrimary, true, nil).Build()
+	defer role.UnPatch()
+	replicating, err := sm.IsReplicatingCluster(t.Context())
+	require.NoError(t, err)
+	require.True(t, replicating)
+	role.Return(replicateutil.RolePrimary, false, merr.ErrServiceUnavailable)
+	_, err = sm.IsReplicatingCluster(t.Context())
+	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+}
 
 func TestReplicatedSnapshotCallbackUsesLocalCutsAndPrimaryID(t *testing.T) {
 	for _, role := range []string{"primary", "secondary"} {
@@ -64,6 +80,7 @@ func TestReplicatedSnapshotCallbackUsesLocalCutsAndPrimaryID(t *testing.T) {
 				info, err := sm.GetSnapshot(t.Context(), 100, "snapshot")
 				require.NoError(t, err)
 				require.EqualValues(t, 9001, info.GetId())
+				require.True(t, info.GetReplicable())
 				require.Zero(t, allocated.Times())
 				require.Equal(t, 1, generated.Times())
 			})

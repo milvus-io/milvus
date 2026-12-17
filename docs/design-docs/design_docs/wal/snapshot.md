@@ -166,6 +166,38 @@ This protocol assumes complete source-prefix replication and does not repair
 history already lost before Snapshot. TTL evaluation and independent physical
 expiry must obey the existing retention/replication contract.
 
+## Restore admission and permanent failure
+
+CreateSnapshot records `SnapshotInfo.Replicable` with the generation in the
+catalog and snapshot object metadata. It is true only when the WAL message
+carries a primary-allocated SnapshotID and has no `_ur` property. Legacy
+callback allocation and existing metadata without this field remain local-only.
+Replaying a committed generation preserves its original flag.
+
+Restore of a named snapshot holds the shared cluster and source snapshot-name
+locks while checking the live topology. On a replicating cluster, the catalog
+ID must match the loaded generation and the catalog flag must be true.
+Otherwise admission returns `ErrOperationNotSupported` before target preparation
+or broadcast. A topology lookup error also prevents broadcast. Rejection releases
+the temporary source pin. Standalone clusters can still use local-only snapshots.
+External restore verifies its self-contained bundle using the fingerprint
+carried in the WAL header.
+
+A permanent source error during a creation-bearing restore persists a Failed
+copy Job before releasing its pin and marking the target indexes deleted.
+RootCoord serializes `AbortRestoreCollection` with completion. Only a Restoring
+target transitions to Dropping, releasing its name, quota and resource references.
+Cleanup resumes by collection ID from Dropping, deletes DataViews and virtual
+channel data, invalidates proxy caches and schedules tombstone collection.
+Published collections are protected. Callback retries find the failed Job
+before creation and retry cleanup without recreating the target or indexes.
+
+The checker retains the Failed Job while its broadcast can still replay.
+For asynchronous failures it waits until no tasks remain or all tasks are
+Failed, unassigned and free of outstanding cleanup. Transient cleanup errors
+retry. Job status remains available through the usual retention period.
+Legacy restores into an existing collection never abort that collection.
+
 ## Replica operations after Restore
 
 A fast business channel can reach a later DDL before CreateCollection or

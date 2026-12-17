@@ -2248,6 +2248,8 @@ message SnapshotInfo {
   // Per-channel snapshot boundaries. Each position records the seek point used
   // to decide which segments from that channel are included in the snapshot.
   repeated msg.MsgPosition channel_seek_positions = 13;
+  // True when this snapshot generation was created via a replicable WAL broadcast.
+  bool replicable = 14;
 }
 
 // StorageV2SegmentManifest maps a segment ID to its plain manifest object path.

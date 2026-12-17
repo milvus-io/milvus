@@ -27,11 +27,14 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/broker"
+	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
@@ -98,6 +101,7 @@ type Checker struct {
 	Compactions        RestoreCompactionScheduler
 	CompactionTasks    RestoreCompactionTasks
 	SnapshotSource     SnapshotSource
+	IndexMeta          *index.IndexMeta
 	CollectionRestorer interface {
 		CompleteRestoreCollection(context.Context, int64) error
 		IsCollectionDropped(context.Context, int64) (bool, error)
@@ -154,9 +158,8 @@ func NewCopySegmentChecker(
 //  2. For each job, run state-specific checks:
 //     - Pending: Create tasks by grouping segments
 //     - Executing: Monitor task completion and update progress
-//     - Failed: Mark associated tasks as failed
 //  3. Check for job timeout (applies to all states)
-//  4. Check for garbage collection (Completed/Failed jobs)
+//  4. Handle failed jobs and check for garbage collection (Completed/Failed jobs)
 //  5. Log job and task statistics with metrics
 //
 // Tick interval: Configured by CopySegmentCheckInterval parameter (default: 2 seconds)
@@ -182,8 +185,6 @@ func (c *Checker) Start() {
 					c.checkPendingJob(job)
 				case datapb.CopySegmentJobState_CopySegmentJobExecuting:
 					c.checkCopyingJob(job)
-				case datapb.CopySegmentJobState_CopySegmentJobFailed:
-					c.CheckFailedJob(job)
 				}
 				// Check timeout for all states
 				c.tryTimeoutJob(job)
@@ -775,7 +776,7 @@ func (c *Checker) publishRestoredCollection(job CopySegmentJob, totalRows int64)
 // State Machine: Failed Job Handling
 // ============================================================================
 
-// checkFailedJob marks all pending/in-progress tasks as failed when job fails.
+// CheckFailedJob marks unfinished tasks failed and reports whether GC may remove the job.
 //
 // This ensures that when a job fails (due to timeout or task failures),
 // all remaining tasks are also marked as failed. This prevents orphaned
@@ -790,7 +791,7 @@ func (c *Checker) publishRestoredCollection(job CopySegmentJob, totalRows int64)
 //   - Prevents orphaned tasks from continuing execution
 //   - Enables inspector to trigger cleanup (DropCopySegment)
 //   - Maintains consistent state across job and tasks
-func (c *Checker) CheckFailedJob(job CopySegmentJob) {
+func (c *Checker) CheckFailedJob(job CopySegmentJob) bool {
 	log := mlog.With(mlog.FieldJobID(job.GetJobId()))
 
 	// Find all Pending/InProgress tasks
@@ -800,7 +801,7 @@ func (c *Checker) CheckFailedJob(job CopySegmentJob) {
 			g := c.Meta.ProducerChangeGroup(model.SegmentChangeSourceCopySegment, t.GetTaskId(), "")
 			if err := c.Meta.AbortProducerChange(c.Ctx, g, "copy job failed"); err != nil {
 				log.Warn(c.Ctx, "cannot reclaim failed copy group", mlog.Err(err))
-				return
+				return false
 			}
 		}
 	}
@@ -810,7 +811,25 @@ func (c *Checker) CheckFailedJob(job CopySegmentJob) {
 	})
 
 	if len(tasks) == 0 {
-		return
+		if !isForwardRetryRestore(job) {
+			return true
+		}
+		// Keep the durable Failed record until replay can no longer recreate
+		// the target. The callback owns cleanup while its broadcast is pending.
+		if broadcast.HasPendingBroadcast(job.GetCollectionId(), message.MessageTypeRestoreSnapshot) {
+			return false
+		}
+		for _, task := range allTasks {
+			if task.GetState() != datapb.CopySegmentTaskState_CopySegmentTaskFailed ||
+				task.GetCleanupRequired() || task.GetNodeId() != meta.NullNodeID {
+				return false
+			}
+		}
+		if err := c.abortFailedRestore(job.GetCollectionId()); err != nil {
+			log.Warn(c.Ctx, "retrying failed restore cleanup", mlog.Err(err))
+			return false
+		}
+		return true
 	}
 
 	log.Warn(c.Ctx, "copy segment job has failed, marking all tasks as failed",
@@ -827,6 +846,22 @@ func (c *Checker) CheckFailedJob(job CopySegmentJob) {
 				WrapCopySegmentTaskLog(task, mlog.Err(err))...)
 		}
 	}
+	return !isForwardRetryRestore(job)
+}
+
+func (c *Checker) abortFailedRestore(collectionID int64) error {
+	restorer, ok := c.CollectionRestorer.(interface {
+		AbortRestoreCollection(context.Context, int64) error
+	})
+	if !ok {
+		return nil
+	}
+	if c.IndexMeta != nil {
+		if err := c.IndexMeta.MarkIndexAsDeleted(c.Ctx, collectionID, nil); err != nil {
+			return err
+		}
+	}
+	return restorer.AbortRestoreCollection(c.Ctx, collectionID)
 }
 
 // ============================================================================
@@ -898,6 +933,12 @@ func (c *Checker) checkGC(job CopySegmentJob) {
 		job.GetState() != datapb.CopySegmentJobState_CopySegmentJobFailed {
 		return
 	}
+	// A failed restore may still need its durable job record for replay or
+	// abort retries. Keep retrying pin release and task cleanup independently.
+	shouldRemoveJob := true
+	if job.GetState() == datapb.CopySegmentJobState_CopySegmentJobFailed {
+		shouldRemoveJob = c.CheckFailedJob(job)
+	}
 	// Retry releasing any lingering snapshot pin if the initial unpin failed
 	// or DataCoord restarted after persisting the terminal state. Already-released
 	// pins fast-path out in memory without writing to catalog.
@@ -956,7 +997,6 @@ func (c *Checker) checkGC(job CopySegmentJob) {
 			mlog.Time("cleanupTime", cleanupTime), mlog.Duration("GCRetention", GCRetention))
 
 		tasks := c.CopyMeta.GetTasksByJobID(c.Ctx, job.GetJobId())
-		shouldRemoveJob := true
 
 		for _, task := range tasks {
 			if task.GetCleanupRequired() {

@@ -359,8 +359,9 @@ type SnapshotManager interface {
 
 // Manager implements the SnapshotManager interface.
 type Manager struct {
-	CollectionRestorer RestoreCollectionManager
-	IndexMeta          *index.IndexMeta
+	CollectionRestorer   RestoreCollectionManager
+	IsReplicatingCluster func(context.Context) (bool, error)
+	IndexMeta            *index.IndexMeta
 	// Core dependencies
 	meta            *meta.Meta                  // Segment metadata management
 	snapshotMeta    *SnapshotMeta               // Snapshot metadata management
@@ -447,7 +448,7 @@ func (sm *Manager) CreateSnapshot(
 	compactionProtectionSeconds int64,
 	positions []*msgpb.MsgPosition,
 ) (int64, error) {
-	return sm.CreateSnapshotWithID(ctx, collectionID, name, description, compactionProtectionSeconds, positions, 0, nil)
+	return sm.CreateSnapshotWithID(ctx, collectionID, name, description, compactionProtectionSeconds, positions, 0, nil, false)
 }
 
 type dataViewSnapshotGenerator interface {
@@ -464,6 +465,7 @@ func (sm *Manager) CreateSnapshotWithID(
 	positions []*msgpb.MsgPosition,
 	snapshotID int64,
 	acks map[string]*message.AppendResult,
+	replicable bool,
 ) (int64, error) {
 	// Lock to prevent TOCTOU race on snapshot name uniqueness check
 	sm.createSnapshotLocks.Lock(collectionID)
@@ -511,6 +513,8 @@ func (sm *Manager) CreateSnapshotWithID(
 
 	// Allocate snapshot ID
 	if snapshotID == 0 {
+		// A callback-local ID cannot identify the same generation on a replica.
+		replicable = false
 		var err error
 		snapshotID, err = sm.Allocator.AllocID(ctx)
 		if err != nil {
@@ -534,6 +538,7 @@ func (sm *Manager) CreateSnapshotWithID(
 
 	// Set snapshot metadata
 	snapshotData.SnapshotInfo.Id = snapshotID
+	snapshotData.SnapshotInfo.Replicable = replicable
 	snapshotData.SnapshotInfo.Name = name
 	snapshotData.SnapshotInfo.Description = description
 

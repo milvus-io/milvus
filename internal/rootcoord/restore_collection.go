@@ -20,6 +20,7 @@ import (
 	"context"
 	"slices"
 
+	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -27,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/proxypb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -104,6 +106,52 @@ func (c *Core) ApplyRestoreCollection(ctx context.Context, result message.Broadc
 
 func (c *Core) CompleteRestoreCollection(ctx context.Context, collectionID int64) error {
 	return c.meta.CompleteRestoreCollection(ctx, collectionID)
+}
+
+// AbortRestoreCollection resumes cleanup by ID after a permanent restore
+// failure. A retry must not touch a published target or a replacement by name.
+func (c *Core) AbortRestoreCollection(ctx context.Context, collectionID int64) error {
+	coll, err := c.meta.GetCollectionByID(ctx, "", collectionID, typeutil.MaxTimestamp, true)
+	if err == nil && coll.State == etcdpb.CollectionState_CollectionRestoring {
+		if err := c.meta.AbortRestoreCollection(ctx, collectionID, coll.CreateTime); err != nil {
+			return err
+		}
+		// Completion may have won the lock after the initial lookup.
+		coll, err = c.meta.GetCollectionByID(ctx, "", collectionID, typeutil.MaxTimestamp, true)
+	}
+	if errors.Is(err, merr.ErrCollectionNotFound) {
+		return nil
+	}
+	if err != nil || coll.State != etcdpb.CollectionState_CollectionDropping {
+		return err
+	}
+	if dropper, ok := c.mixCoord.(collectionDataViewDropper); ok {
+		if err := dropper.DropCollectionDataView(ctx, collectionID); err != nil {
+			return err
+		}
+	}
+	if c.mixCoord != nil {
+		for _, channel := range coll.VirtualChannelNames {
+			if err := c.dropVirtualChannel(ctx, channel); err != nil {
+				return err
+			}
+		}
+	}
+	if c.proxyClientManager != nil {
+		if err := c.proxyClientManager.RefreshPolicyInfoCache(ctx, &proxypb.RefreshPolicyInfoCacheRequest{
+			OpType: int32(typeutil.CacheRefresh),
+		}); err != nil {
+			return err
+		}
+		if err := (&DDLCallback{Core: c}).expireDroppedCollection(ctx, coll.DBName, coll.Name, collectionID); err != nil {
+			return err
+		}
+	}
+	// Keep the channel names available for retries until cleanup succeeds.
+	if c.tombstoneSweeper != nil {
+		c.tombstoneSweeper.AddTombstone(newCollectionTombstone(c.meta, c.broker, collectionID))
+	}
+	return nil
 }
 
 // Restore admission includes unavailable names, which remain reserved on retry.
