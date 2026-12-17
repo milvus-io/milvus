@@ -344,13 +344,8 @@ GroupChunkTranslator::get_cells(milvus::OpContext* ctx,
     // Check for cancellation before loading group chunks
     CheckCancellation(ctx, segment_id_, "GroupChunkTranslator::get_cells()");
 
-    std::vector<std::pair<milvus::cachinglayer::cid_t,
-                          std::unique_ptr<milvus::GroupChunk>>>
-        cells;
-    cells.reserve(cids.size());
-
     if (cids.empty()) {
-        return cells;
+        return {};
     }
 
     auto max_cid = *std::max_element(cids.begin(), cids.end());
@@ -427,34 +422,12 @@ GroupChunkTranslator::get_cells(milvus::OpContext* ctx,
         load_futures.size(),
         column_group_info_.field_id);
 
-    std::unordered_map<cachinglayer::cid_t, std::unique_ptr<milvus::GroupChunk>>
-        completed_cells;
-    completed_cells.reserve(cids.size());
-
-    for (auto& future : load_futures) {
-        auto loaded_cells = future.get();
-        for (auto& loaded_cell : loaded_cells) {
-            CheckCancellation(
-                ctx, segment_id_, "GroupChunkTranslator::get_cells()");
-            AssertInfo(loaded_cell.chunk != nullptr,
-                       "[StorageV2] translator {} cell {} is not "
-                       "finalized by batch task",
-                       key_,
-                       loaded_cell.cid);
-            completed_cells[loaded_cell.cid] = std::move(loaded_cell.chunk);
-        }
-    }
-
-    for (auto cid : cids) {
-        auto it = completed_cells.find(cid);
-        AssertInfo(
-            it != completed_cells.end(),
-            fmt::format(
-                "[StorageV2] translator {} cell {} not loaded", key_, cid));
-        cells.emplace_back(cid, std::move(it->second));
-    }
-
-    return cells;
+    return CollectCellBatches(ctx,
+                              segment_id_,
+                              key_,
+                              "GroupChunkTranslator::get_cells()",
+                              cids,
+                              load_futures);
 }
 
 std::unique_ptr<milvus::GroupChunk>
