@@ -77,10 +77,8 @@ enum MessageType {
     RemoveFileResource           = 51;
     Upsert                       = 52;
     PrepareSplit                 = 53;
-    AbortSplit                   = 54;
-    FenceSplit                   = 55;
-    ActivateSplit                = 56;
-    RetireSplitShard             = 57;
+    ActivateSplit                = 54;
+    RetireSplitShard             = 55;
 
     // AlterWAL is used to alter the wal configuration to the current cluster.
     AlterWAL             = 700;
@@ -202,8 +200,6 @@ message InsertMessageHeader {
     // the message property `_ik` (see pkg/streaming/util/message/properties.go), so
     // it is readable uniformly across message types without decoding a header.
     optional IdempotentInsertResult idempotent_result = 4;
-    optional uint32 split_target_ordinal = 5; // 0 or 1 in split-task order; absent on ordinary writes.
-    string split_target_vchannel = 6; // Local name; remap the ordinal on CDC replay.
 }
 
 // Insert V2 uses the shared nested row representation, without a result copy.
@@ -211,8 +207,6 @@ message InsertMessageHeaderV2 {
     int64 collection_id = 1;
     repeated PartitionSegmentAssignment partitions = 2;
     optional int32 schema_version = 3;
-    optional uint32 split_target_ordinal = 4; // 0 or 1 in split-task order; absent on ordinary writes.
-    string split_target_vchannel = 5; // Local name; remap the ordinal on CDC replay.
 }
 
 // IdempotentInsertResult returns the original primary keys and request offsets.
@@ -254,8 +248,6 @@ message SegmentAssignment {
 message DeleteMessageHeader {
     int64 collection_id = 1;
     uint64 rows = 2;
-    optional uint32 split_target_ordinal = 3; // 0 or 1 in split-task order; absent on ordinary writes.
-    string split_target_vchannel = 4; // Local name; remap the ordinal on CDC replay.
 }
 
 // Describes one logical write for one collection and one VChannel.
@@ -278,9 +270,6 @@ message UpsertMessageHeader {
     // Total delete-key occurrences after resolving every effect's key source.
     // Zero means that the message has no delete effects.
     uint64 delete_rows = 4;
-
-    optional uint32 split_target_ordinal = 5; // 0 or 1 in split-task order; absent on ordinary writes.
-    string split_target_vchannel = 6; // Local name; remap the ordinal on CDC replay.
 }
 
 // InsertMessageBody carries only inserted rows. Insert V2 does not express deletes.
@@ -390,16 +379,19 @@ message CreateSegmentMessageHeader {
     uint64 max_rows         = 6; // the max rows of the segment.
     data.SegmentLevel level = 7; // the level of the segment.
     int32 schema_version   = 8;
-    optional uint32 split_target_ordinal = 9; // 0 or 1 in split-task order; absent on ordinary writes.
-    string split_target_vchannel = 10; // Local name; remap the ordinal on CDC replay.
 }
 
 message ManualFlushMessageHeader {
     int64 collection_id = 1;
     uint64 flush_ts     = 2;
     repeated int64 segment_ids   = 3; // the segment ids to be flushed, will be filled by wal shard manager.
-    int64 split_task_id = 4; // Local split preflush only.
-    uint32 split_preflush_round = 5;
+}
+
+// SplitTargetHeader is encoded in message property `_st` for PreparingSplit routing
+// so DML and CreateSegment headers carry zero shard-split fields.
+message SplitTargetHeader {
+    uint32 ordinal = 1;  // 0 or 1 in PrepareSplit target_vchannels order; stable across CDC replay.
+    string vchannel = 2; // Cluster-local target vchannel name; remapped via ordinal on CDC replay.
 }
 
 message PrepareSplitMessageHeader {
@@ -416,34 +408,13 @@ message PrepareSplitMessageBody {
     etcd.SplitRoutingImage routing_post_image = 3;
 }
 
-message AbortSplitMessageHeader {
-    int64 collection_id = 1;
-    int64 split_task_id = 2;
-    string source_vchannel = 3;
-    repeated string target_vchannels = 4; // Local names in stable split_target_ordinal order.
-    repeated int64 sealed_segment_ids = 5; // Filled by the local source WAL during append.
-}
-
-message AbortSplitMessageBody {
-    etcd.SplitRoutingImage routing_rollback_image = 1;
-}
-
-message FenceSplitMessageHeader {
-    int64 collection_id = 1;
-    int64 split_task_id = 2;
-    string source_vchannel = 3;
-    repeated string target_vchannels = 4; // Local names in stable split_target_ordinal order.
-    repeated int64 sealed_segment_ids = 5; // Filled by the local source WAL during append.
-}
-
-message FenceSplitMessageBody {}
-
 message ActivateSplitMessageHeader {
     int64 collection_id = 1;
     int64 split_task_id = 2;
     string source_vchannel = 3;
     repeated string target_vchannels = 4; // Local names in stable split_target_ordinal order.
-    uint64 fence_time_tick = 5; // Fence on the originating source WAL.
+    uint64 switch_time_tick = 5; // Filled by Stage 1 on source WAL; propagated as TSO sync to targets.
+    repeated int64 sealed_segment_ids = 6; // Filled by Stage 1 on source WAL when sealing residual growing segments.
 }
 
 message ActivateSplitMessageBody {

@@ -70,8 +70,6 @@ var messageTypePropertiesMap = map[MessageType]MessageTypeProperties{
 	},
 	// Split phase changes must serialize against DML and transaction commits.
 	MessageTypePrepareSplit:        {ExclusiveRequired: true},
-	MessageTypeAbortSplit:          {ExclusiveRequired: true},
-	MessageTypeFenceSplit:          {ExclusiveRequired: true},
 	MessageTypeActivateSplit:       {ExclusiveRequired: true},
 	MessageTypeRetireSplitShard:    {ExclusiveRequired: true},
 	MessageTypeBatchUpdateManifest: {},

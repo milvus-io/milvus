@@ -23,12 +23,10 @@ import (
 // InsertOrUpsertHeader contains the common append and placement facts of Insert V2
 // and Upsert V2. It borrows the decoded partition entries.
 type InsertOrUpsertHeader struct {
-	CollectionId        int64
-	Partitions          []*PartitionSegmentAssignment
-	SchemaVersion       *int32
-	DeleteRows          uint64
-	SplitTargetOrdinal  *uint32
-	SplitTargetVchannel string
+	CollectionId  int64
+	Partitions    []*PartitionSegmentAssignment
+	SchemaVersion *int32
+	DeleteRows    uint64
 }
 
 func (h *InsertOrUpsertHeader) GetCollectionId() int64                       { return h.CollectionId }
@@ -58,26 +56,13 @@ func ReadInsertOrUpsertHeader(msg BasicMessage) (*InsertOrUpsertHeader, error) {
 		if err := readMessageHeader(msg, header); err != nil {
 			return nil, err
 		}
-		return &InsertOrUpsertHeader{
-			CollectionId:        header.CollectionId,
-			Partitions:          header.Partitions,
-			SchemaVersion:       header.SchemaVersion,
-			SplitTargetOrdinal:  header.SplitTargetOrdinal,
-			SplitTargetVchannel: header.SplitTargetVchannel,
-		}, nil
+		return &InsertOrUpsertHeader{CollectionId: header.CollectionId, Partitions: header.Partitions, SchemaVersion: header.SchemaVersion}, nil
 	case MessageTypeUpsert:
 		header := &UpsertMessageHeader{}
 		if err := readMessageHeader(msg, header); err != nil {
 			return nil, err
 		}
-		return &InsertOrUpsertHeader{
-			CollectionId:        header.CollectionId,
-			Partitions:          header.Partitions,
-			SchemaVersion:       header.SchemaVersion,
-			DeleteRows:          header.DeleteRows,
-			SplitTargetOrdinal:  header.SplitTargetOrdinal,
-			SplitTargetVchannel: header.SplitTargetVchannel,
-		}, nil
+		return &InsertOrUpsertHeader{CollectionId: header.CollectionId, Partitions: header.Partitions, SchemaVersion: header.SchemaVersion, DeleteRows: header.DeleteRows}, nil
 	default:
 		panic("unexpected row-write message type")
 	}

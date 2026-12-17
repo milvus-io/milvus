@@ -16,8 +16,6 @@ func AdvancesQueryTransformMVCC(msg message.BasicMessage) bool {
 		message.MessageTypeFlush,
 		message.MessageTypeManualFlush,
 		message.MessageTypePrepareSplit,
-		message.MessageTypeAbortSplit,
-		message.MessageTypeFenceSplit,
 		message.MessageTypeActivateSplit,
 		message.MessageTypeCreateSnapshot,
 		message.MessageTypeRestoreSnapshot,

@@ -228,18 +228,11 @@ func WithUpsertDeleteEffects(ctx context.Context, msg MutableMessage, effects []
 		if err != nil {
 			return nil, 0, err
 		}
-		var splitTargetOrdinal *uint32
-		if header.SplitTargetOrdinal != nil {
-			ordinal := *header.SplitTargetOrdinal
-			splitTargetOrdinal = &ordinal
-		}
 		upsertHeader = &UpsertMessageHeader{
-			CollectionId:        header.CollectionId,
-			Partitions:          header.Partitions,
-			SchemaVersion:       header.SchemaVersion,
-			DeleteRows:          deleteRows,
-			SplitTargetOrdinal:  splitTargetOrdinal,
-			SplitTargetVchannel: header.SplitTargetVchannel,
+			CollectionId:  header.CollectionId,
+			Partitions:    header.Partitions,
+			SchemaVersion: header.SchemaVersion,
+			DeleteRows:    deleteRows,
 		}
 	}
 	derived.properties.Set(messageTypeKey, MessageTypeUpsert.marshal())

@@ -25,8 +25,6 @@ func TestQueryTransformMessageClassification(t *testing.T) {
 		{message.MessageTypeFlush, true, false},
 		{message.MessageTypeManualFlush, true, false},
 		{message.MessageTypePrepareSplit, true, false},
-		{message.MessageTypeAbortSplit, true, false},
-		{message.MessageTypeFenceSplit, true, false},
 		{message.MessageTypeActivateSplit, true, false},
 		{message.MessageTypeRetireSplitShard, false, false},
 		{message.MessageTypeCreateSnapshot, true, false},

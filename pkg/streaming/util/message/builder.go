@@ -341,6 +341,19 @@ func (b *mutableMesasgeBuilder[H, B]) WithIdempotencyKey(key IdempotencyKey) *mu
 	return b
 }
 
+// WithSplitTarget attaches a split target routing header in the WAL envelope
+// property `_st`. Ordinary writes omit this property.
+func (b *mutableMesasgeBuilder[H, B]) WithSplitTarget(target *SplitTargetHeader) *mutableMesasgeBuilder[H, B] {
+	if target != nil {
+		encoded, err := EncodeProto(target)
+		if err != nil {
+			panic("should not happen on split target header proto")
+		}
+		b.properties.Set(messageSplitTarget, encoded)
+	}
+	return b
+}
+
 // WithCipher creates a new builder with cipher property.
 func (b *mutableMesasgeBuilder[H, B]) WithCipher(cipherConfig *CipherConfig) *mutableMesasgeBuilder[H, B] {
 	b.cipherConfig = cipherConfig
@@ -378,15 +391,6 @@ func (b *mutableMesasgeBuilder[H, B]) MustBuildMutable() MutableMessage {
 func (b *mutableMesasgeBuilder[H, B]) BuildBroadcast() (BroadcastMutableMessage, error) {
 	if !b.properties.Exist(messageBroadcastHeader) {
 		panic("a broadcast message builder not ready for vchannel field")
-	}
-
-	if header, ok := any(b.header).(*ActivateSplitMessageHeader); ok && header != nil {
-		if header.GetFenceTimeTick() == 0 {
-			return nil, merr.WrapErrServiceInternalMsg("ActivateSplit requires a source fence timetick")
-		}
-		// Each split copy inherits this property. AllocateForAppend waits until
-		// the local allocator reaches the fence before assigning its next tick.
-		b.properties.Set(messageBarrierTimeTick, EncodeUint64(header.GetFenceTimeTick()))
 	}
 
 	msg, err := b.build()
