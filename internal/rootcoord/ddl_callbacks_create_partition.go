@@ -61,10 +61,7 @@ func (c *Core) broadcastCreatePartition(ctx context.Context, in *milvuspb.Create
 		return 0, merr.Wrap(err, "failed to allocate partition ID")
 	}
 
-	channels := make([]string, 0, collMeta.ShardsNum)
-	for i := 0; i < int(collMeta.ShardsNum); i++ {
-		channels = append(channels, collMeta.VirtualChannelNames[i])
-	}
+	channels := collMeta.DDLChannels()
 	msg := message.NewCreatePartitionMessageBuilderV1().
 		WithHeader(&message.CreatePartitionMessageHeader{
 			CollectionId: collMeta.CollectionID,

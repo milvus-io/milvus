@@ -14,6 +14,7 @@ type ShardResolver interface {
 	// collection still reports its vchannels. QueryViewClient confirms current
 	// load state with Coordinator when the initialized replica directory is empty.
 	ResolveVChannels(ctx context.Context, collectionID int64) ([]string, error)
+	RefreshVChannels(ctx context.Context, collectionID int64) ([]string, error)
 }
 
 // CollectionVChannelProvider supplies the collection → vchannel mapping.
@@ -21,6 +22,7 @@ type ShardResolver interface {
 type CollectionVChannelProvider interface {
 	// GetCollectionVChannels returns the vchannels of a collection.
 	GetCollectionVChannels(ctx context.Context, collectionID int64) ([]string, error)
+	RefreshCollectionVChannels(ctx context.Context, collectionID int64) ([]string, error)
 }
 
 // NewShardResolverImpl creates a ShardResolverImpl.
@@ -46,3 +48,7 @@ func (t *ShardResolverImpl) ResolveVChannels(ctx context.Context, collectionID i
 // Close releases the resolver. It is a no-op: the resolver keeps no background
 // goroutine or watcher.
 func (t *ShardResolverImpl) Close() {}
+
+func (t *ShardResolverImpl) RefreshVChannels(ctx context.Context, collectionID int64) ([]string, error) {
+	return t.vchannels.RefreshCollectionVChannels(ctx, collectionID)
+}

@@ -69,6 +69,24 @@ func (l *Loader) PrepareBase(ctx context.Context, segment *segments.LocalSegment
 	return l.prepare(ctx, collection, info, native, segment)
 }
 
+// PrepareBaseFromRead plans the first read of a new local segment that shares
+// immutable column/index handles from a compatible ReadState in another
+// vchannel while initializing its own PK candidate and historical deltalogs.
+func (l *Loader) PrepareBaseFromRead(ctx context.Context, segment *segments.LocalSegment, reuse segments.ReadState, info *querypb.SegmentLoadInfo) (*Plan, error) {
+	if l == nil || segment == nil || reuse == nil {
+		return nil, merr.WrapErrServiceInternalMsg("shared base load requires a native loader, local segment and source read state")
+	}
+	if err := segment.LoadReadState(reuse); err != nil {
+		return nil, err
+	}
+	collection := segment.GetCollection()
+	native, err := segment.PrepareReadLoad(ctx, nil, info, collection)
+	if err != nil {
+		return nil, err
+	}
+	return l.prepare(ctx, collection, info, native, segment)
+}
+
 // PrepareRead plans an incremental read of an existing base, reusing its PK and delete state.
 // It borrows the source read only until PrepareRead returns.
 func (l *Loader) PrepareRead(ctx context.Context, segment *segments.LocalSegment, reuse segments.ReadState, info *querypb.SegmentLoadInfo, collection *segments.Collection) (*Plan, error) {
