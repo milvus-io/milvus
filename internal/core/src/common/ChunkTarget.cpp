@@ -19,6 +19,7 @@
 
 #include "File.h"
 #include "folly/coro/BlockingWait.h"
+#include "folly/coro/WithCancellation.h"
 #include "common/EasyAssert.h"
 
 namespace milvus {
@@ -88,7 +89,8 @@ void
 MmapChunkTarget::flush() {
     CheckWrite(0);
     plan_->AppendZeros(cap_ - plan_->Size());
-    folly::coro::blockingWait(plan_->WriteAsync(*file_writer_));
+    folly::coro::blockingWait(folly::coro::co_withCancellation(
+        token_, plan_->WriteAsync(*file_writer_)));
     file_writer_->Finish();
     // Release serialization scratch before populating the resulting mmap.
     plan_.reset();

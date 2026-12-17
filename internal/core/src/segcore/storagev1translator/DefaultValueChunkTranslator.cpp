@@ -276,7 +276,10 @@ DefaultValueChunkTranslator::struct_row_is_valid(int64_t row) const {
 
 milvus::ChunkBuffer
 DefaultValueChunkTranslator::build_buffer_for_rows(
-    int64_t row_begin, int64_t num_rows, const std::string& suffix) const {
+    int64_t row_begin,
+    int64_t num_rows,
+    const std::string& suffix,
+    const folly::CancellationToken& token) const {
     auto data_type = field_meta_.get_data_type();
     arrow::ArrayVector array_vec;
     if (struct_offsets_) {
@@ -392,7 +395,8 @@ DefaultValueChunkTranslator::build_buffer_for_rows(
                                            mmap_populate_,
                                            filepath.string(),
                                            proto::common::LoadPriority::HIGH,
-                                           writeback_mode_);
+                                           writeback_mode_,
+                                           token);
     }
 }
 
@@ -407,6 +411,11 @@ DefaultValueChunkTranslator::get_cells(
 folly::coro::Task<DefaultValueChunkTranslator::CellResults>
 DefaultValueChunkTranslator::get_cells_async(
     milvus::OpContext* ctx, const std::vector<cachinglayer::cid_t>& cids) {
+    const auto caller_token =
+        co_await folly::coro::co_current_cancellation_token;
+    const auto token = folly::cancellation_token_merge(
+        ctx ? ctx->cancellation_token : folly::CancellationToken{},
+        caller_token);
     auto load = [&]() -> CellResults {
         std::vector<std::pair<milvus::cachinglayer::cid_t,
                               std::unique_ptr<milvus::Chunk>>>
@@ -423,7 +432,7 @@ DefaultValueChunkTranslator::get_cells_async(
             std::unique_ptr<milvus::Chunk> chunk;
             if (struct_offsets_) {
                 auto buffer = build_buffer_for_rows(
-                    rows_begin, num_rows, fmt::format("_cell_{}", cid));
+                    rows_begin, num_rows, fmt::format("_cell_{}", cid), token);
                 chunk = milvus::make_chunk_from_buffer(field_meta_, buffer, 0);
             } else if (can_share_buffer_) {
                 // Fixed-width types: share the pre-built buffer, override row count

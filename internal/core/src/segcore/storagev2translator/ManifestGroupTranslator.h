@@ -248,11 +248,13 @@ class ManifestGroupTranslator
     std::unique_ptr<milvus::GroupChunk>
     load_group_chunk(const std::vector<std::shared_ptr<arrow::Table>>& tables,
                      milvus::cachinglayer::cid_t cid,
-                     milvus::proto::common::LoadPriority priority) const;
+                     milvus::proto::common::LoadPriority priority,
+                     const folly::CancellationToken& token) const;
 
     // Returns peak transient bytes needed to materialize one cell.
     int64_t
-    loading_overhead_bytes(int64_t cell_size) const;
+    loading_overhead_bytes(int64_t cell_size,
+                           bool include_staging = true) const;
 
     int64_t segment_id_;
     GroupChunkType group_chunk_type_;

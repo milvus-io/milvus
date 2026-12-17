@@ -1512,7 +1512,18 @@ TEST_P(ManifestGroupTranslatorTest, AsyncOverheadBoundsWholeWindows) {
             ASSERT_TRUE(meta->loading_overhead_config.has_value());
             const auto& config = *meta->loading_overhead_config;
             ASSERT_TRUE(config.memory.has_value());
-            EXPECT_EQ(config.memory->max_runtime_unit, memory_bound);
+            const int64_t staging =
+                GetParam() ? ChunkWritePlan::kMaxBufferBytes : 0;
+            EXPECT_EQ(config.memory->max_runtime_unit,
+                      std::min(memory_bound,
+                               std::numeric_limits<int64_t>::max() - staging) +
+                          staging);
+            const auto first_two =
+                meta->chunk_memory_size_[0] + meta->chunk_memory_size_[1];
+            const auto usage = translator->estimated_loading_usage({1, 0});
+            EXPECT_EQ(usage.shared_overhead.memory_bytes,
+                      first_two * (group == 0 ? 2 : 1) +
+                          (first_two > window ? 2 : 1) * staging);
             if (GetParam()) {
                 ASSERT_TRUE(config.file.has_value());
                 EXPECT_EQ(config.file->max_runtime_unit, data_bound);
