@@ -1,7 +1,7 @@
 import json
 import re
 import time
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
 import pytest
@@ -24,10 +24,28 @@ class TestSnapshotOperations(TestBase):
                 super().teardown_method()
             finally:
                 # Export bundles outlive snapshots; remove only this test's unique prefixes.
-                for prefix in self._export_prefixes_to_cleanup:
+                for item in self._export_prefixes_to_cleanup:
                     storage = self.storage_client
-                    for obj in storage.client.list_objects(storage.bucket_name, prefix=prefix + "/", recursive=True):
-                        storage.client.remove_object(storage.bucket_name, obj.object_name)
+                    if isinstance(item, tuple):
+                        bucket_name, prefix = item
+                    else:
+                        bucket_name, prefix = storage.bucket_name, item
+                    for obj in storage.client.list_objects(bucket_name, prefix=prefix + "/", recursive=True):
+                        storage.client.remove_object(bucket_name, obj.object_name)
+
+    def _parse_snapshot_object_uri(self, uri, default_bucket=None):
+        """Resolve (bucket, object_key) from a snapshot object URI or bare object key."""
+        bucket = default_bucket or self.storage_client.bucket_name
+        if "://" not in uri:
+            return bucket, unquote(uri.lstrip("/"))
+        parsed = urlsplit(uri)
+        scheme = parsed.scheme.lower()
+        path = unquote(parsed.path.lstrip("/"))
+        if scheme in ("minio", "http", "https", "az", "azure") or ":" in parsed.netloc:
+            assert "/" in path, f"Expected bucket and object key in URI {uri!r}"
+            parsed_bucket, object_key = path.split("/", 1)
+            return parsed_bucket, object_key
+        return parsed.netloc or bucket, path
 
     def _flush_collection(self, collection_name, timeout=90):
         deadline = time.monotonic() + timeout
@@ -564,13 +582,33 @@ class TestSnapshotOperations(TestBase):
         restore_rsp = self._wait_restore_terminal(rsp["data"]["jobId"])
         assert restore_rsp["data"]["state"] == "RestoreSnapshotCompleted", restore_rsp
 
-        # Remove this test's unique export bundle before first load to prove the restored collection
-        # and its indexes do not reference objects inside the export prefix.
+        # Verify the export bundle exists under this test's unique prefix in the resolved bucket,
+        # then remove it before first load to prove the restored collection does not depend on it.
         storage = self.storage_client
-        for obj in storage.client.list_objects(storage.bucket_name, prefix=export_prefix + "/", recursive=True):
-            storage.client.remove_object(storage.bucket_name, obj.object_name)
-        assert not list(storage.client.list_objects(storage.bucket_name, prefix=export_prefix + "/", recursive=True)), (
-            f"Expected export bundle under {export_prefix}/ to be deleted before first load"
+        export_bucket, metadata_key = self._parse_snapshot_object_uri(snapshot_metadata_uri)
+        assert metadata_key.startswith(export_prefix + "/"), (
+            f"Expected metadata key {metadata_key!r} under {export_prefix}/ (URI={snapshot_metadata_uri!r})"
+        )
+        exported_objects = [
+            obj.object_name
+            for obj in storage.client.list_objects(export_bucket, prefix=export_prefix + "/", recursive=True)
+        ]
+        assert metadata_key in exported_objects, (
+            f"Expected metadata key {metadata_key!r} in export listing under {export_bucket}/{export_prefix}/, "
+            f"got {exported_objects}"
+        )
+        segment_data_objects = [
+            name
+            for name in exported_objects
+            if "/insert_log/" in name and not name.endswith(".json") and not name.endswith(".avro")
+        ]
+        assert segment_data_objects, (
+            f"Expected exported segment data objects under {export_bucket}/{export_prefix}/, got {exported_objects}"
+        )
+        for obj_name in exported_objects:
+            storage.client.remove_object(export_bucket, obj_name)
+        assert not list(storage.client.list_objects(export_bucket, prefix=export_prefix + "/", recursive=True)), (
+            f"Expected export bundle under {export_bucket}/{export_prefix}/ to be deleted before first load"
         )
         self._export_prefixes_to_cleanup.remove(export_prefix)
 
@@ -719,16 +757,35 @@ class TestSnapshotOperations(TestBase):
         assert "AKIA_UNSUPPORTED_KEY_SENTINEL" not in json.dumps(rsp), rsp
         assert "SECRET_UNSUPPORTED_KEY_SENTINEL" not in json.dumps(rsp), rsp
 
-        # 4. Path traversal, unsupported scheme, and non-canonical metadata anchor in snapshotMetadataURI must be rejected.
-        for bad_uri in (
-            f"s3://{self.storage_client.bucket_name}/snapshots/../../escape/meta.json",
-            "ftp://example.com/bucket/meta.json",
-            f"s3://{self.storage_client.bucket_name}/nonexistent_snapshot_{uuid4().hex}/_snapshot/metadata.json",
-        ):
-            rsp = self.snapshot_client.snapshot_restore_external(
-                {"targetCollectionName": target_collection, "snapshotMetadataURI": bad_uri}
-            )
-            assert rsp["code"] != 0, f"Expected rejection for bad URI {bad_uri}, got {rsp}"
+        # 4. Path traversal, unsupported scheme, and non-canonical metadata anchor in snapshotMetadataURI
+        # must each fail for their own distinct validation reason.
+        traversal_uri = f"s3://{self.storage_client.bucket_name}/snapshots/../../escape/snapshots/1/metadata/1.json"
+        rsp = self.snapshot_client.snapshot_restore_external(
+            {"targetCollectionName": target_collection, "snapshotMetadataURI": traversal_uri}
+        )
+        assert rsp["code"] != 0, f"Expected path traversal rejection for {traversal_uri}, got {rsp}"
+        traversal_err = (rsp.get("message") or "").lower()
+        assert "path traversal" in traversal_err and "must end with" not in traversal_err, rsp
+
+        unsupported_scheme_uri = "ftp://example.com/bucket/snapshots/1/metadata/1.json"
+        rsp = self.snapshot_client.snapshot_restore_external(
+            {"targetCollectionName": target_collection, "snapshotMetadataURI": unsupported_scheme_uri}
+        )
+        assert rsp["code"] != 0, f"Expected unsupported scheme rejection for {unsupported_scheme_uri}, got {rsp}"
+        scheme_err = (rsp.get("message") or "").lower()
+        assert "scheme" in scheme_err and "not supported" in scheme_err and "must end with" not in scheme_err, rsp
+
+        non_canonical_uri = (
+            f"s3://{self.storage_client.bucket_name}/nonexistent_snapshot_{uuid4().hex}/_snapshot/metadata.json"
+        )
+        rsp = self.snapshot_client.snapshot_restore_external(
+            {"targetCollectionName": target_collection, "snapshotMetadataURI": non_canonical_uri}
+        )
+        assert rsp["code"] != 0, f"Expected non-canonical anchor rejection for {non_canonical_uri}, got {rsp}"
+        anchor_err = (rsp.get("message") or "").lower()
+        assert "must end with" in anchor_err and "snapshots/{collectionid}/metadata/{snapshotid}.json" in anchor_err, (
+            rsp
+        )
 
         # 5. Missing external snapshot metadata object at a valid canonical URI must fail with a missing-object error.
         missing_uri = (
@@ -832,9 +889,12 @@ class TestSnapshotOperations(TestBase):
         snapshot_metadata_uri = export_rsp["data"]["snapshotMetadataURI"]
 
         storage = self.storage_client
+        export_bucket, _ = self._parse_snapshot_object_uri(snapshot_metadata_uri)
+        self._export_prefixes_to_cleanup.remove(export_prefix)
+        self._export_prefixes_to_cleanup.append((export_bucket, export_prefix))
         exported_objects = [
             obj.object_name
-            for obj in storage.client.list_objects(storage.bucket_name, prefix=export_prefix + "/", recursive=True)
+            for obj in storage.client.list_objects(export_bucket, prefix=export_prefix + "/", recursive=True)
         ]
         # Delete a segment insert_log data file (not metadata.json) so CopySegmentTask fails mid-copy.
         data_objects = [
@@ -842,9 +902,11 @@ class TestSnapshotOperations(TestBase):
             for name in exported_objects
             if "/insert_log/" in name and not name.endswith(".json") and not name.endswith(".avro")
         ]
-        assert data_objects, f"Expected exported segment data objects under {export_prefix}, got {exported_objects}"
+        assert data_objects, (
+            f"Expected exported segment data objects under {export_bucket}/{export_prefix}, got {exported_objects}"
+        )
         removed_object = data_objects[0]
-        storage.client.remove_object(storage.bucket_name, removed_object)
+        storage.client.remove_object(export_bucket, removed_object)
 
         self.collection_client.name_list.append(("default", corrupt_target_collection))
         rsp = self.snapshot_client.snapshot_restore_external(
@@ -907,15 +969,16 @@ class TestSnapshotOperations(TestBase):
 
         target_coll_id = None
         target_root = None
-        dst_match = re.search(r"\bto\s+([^\s]+)", reason)
-        if dst_match:
-            dst_path = dst_match.group(1).rstrip(".,;:\"'")
-            if "://" in dst_path:
-                parsed_dst = urlsplit(dst_path).path.lstrip("/")
-                if "/" in parsed_dst:
-                    _, dst_path = parsed_dst.split("/", 1)
-                else:
-                    dst_path = parsed_dst
+        target_bucket = export_bucket
+        copy_match = re.search(r"\bfrom\s+([^\s]+)\s+to\s+([^\s]+)", reason)
+        if copy_match:
+            src_raw = copy_match.group(1).rstrip(".,;:\"'")
+            dst_raw = copy_match.group(2).rstrip(".,;:\"'")
+            _, src_key = self._parse_snapshot_object_uri(src_raw, default_bucket=export_bucket)
+            assert src_key == removed_object or src_key.endswith("/" + removed_object), (
+                f"Expected copy failure source {src_raw!r} to match removed object {removed_object!r}: {restore_rsp}"
+            )
+            target_bucket, dst_path = self._parse_snapshot_object_uri(dst_raw, default_bucket=export_bucket)
             path_match = re.match(r"^(?:(.*?)/)?insert_log/(\d+)/", dst_path.lstrip("/"))
             if path_match:
                 target_root = (path_match.group(1) or "").strip("/")
@@ -938,12 +1001,12 @@ class TestSnapshotOperations(TestBase):
         root_prefix = None
         for cand in candidate_roots:
             source_insert_prefix = f"{cand}/insert_log/{source_coll_id}/" if cand else f"insert_log/{source_coll_id}/"
-            if any(storage.client.list_objects(storage.bucket_name, prefix=source_insert_prefix, recursive=True)):
+            if any(storage.client.list_objects(target_bucket, prefix=source_insert_prefix, recursive=True)):
                 root_prefix = cand
                 break
         assert root_prefix is not None, (
             f"Could not validate storage root prefix against live source collection {source_coll_id} "
-            f"in bucket {storage.bucket_name}; tried {candidate_roots}"
+            f"in bucket {target_bucket}; tried {candidate_roots}"
         )
 
         target_prefixes = [
@@ -956,7 +1019,7 @@ class TestSnapshotOperations(TestBase):
             remaining_objects = [
                 obj.object_name
                 for prefix in target_prefixes
-                for obj in storage.client.list_objects(storage.bucket_name, prefix=prefix, recursive=True)
+                for obj in storage.client.list_objects(target_bucket, prefix=prefix, recursive=True)
             ]
             if not remaining_objects:
                 break
