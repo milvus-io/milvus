@@ -246,14 +246,23 @@ func (r *reshardPlanExecutor) route(batch *storage.InsertData) error {
 				continue
 			}
 			key := bucketKey{vchannelOrdinal: vchannelOrdinal, partitionOrdinal: partitionOrdinal}
-			// Measure the routed chunk once; the piece carries both sizes to
-			// resident accounting and the sort-input split so the O(rows)
-			// string/JSON walk is not repeated per batch.
-			logical := int64(bucketData.GetMemorySize())
-			mem := logical + r.fragment.overhead
-			if inputs := r.buckets.add(key, bucketData, mem, logical); len(inputs) > 0 {
-				if err := r.dispatch(vchannelOrdinal, partitionOrdinal, inputs); err != nil {
-					return err
+			// A bucket is cut between chunks, so under a fragment row limit a
+			// routed chunk above the limit is split first: narrow rows put
+			// millions of rows in one read batch.
+			chunks, err := splitChunkByRows(r.write.fragmentSchema, bucketData, r.fragment.maxRows)
+			if err != nil {
+				return err
+			}
+			for _, chunk := range chunks {
+				// Measure the routed chunk once; the piece carries both sizes to
+				// resident accounting and the sort-input split so the O(rows)
+				// string/JSON walk is not repeated per batch.
+				logical := int64(chunk.GetMemorySize())
+				mem := logical + r.fragment.overhead
+				if inputs := r.buckets.add(key, chunk, mem, logical); len(inputs) > 0 {
+					if err := r.dispatch(vchannelOrdinal, partitionOrdinal, inputs); err != nil {
+						return err
+					}
 				}
 			}
 			r.counters.peakResident = max(r.counters.peakResident, r.resident())

@@ -406,7 +406,7 @@ func TestBuildReshardTaskPlanDerivesExecutionInput(t *testing.T) {
 		Files: []*internalpb.ImportFile{{Id: 1, Paths: []string{"a.json"}}, {Id: 2, Paths: []string{"b.json"}}},
 	}}
 	task := &datapb.ReshardTask{JobId: 1, TaskId: 10, CollectionId: 2, FileIds: []int64{2}}
-	plan, err := reshardPlan(job, task, getImportV3Config())
+	plan, err := reshardPlan(job, task, getImportV3Config(), 0, 0)
 	require.NoError(t, err)
 	require.Equal(t, int64(2), plan.GetCollectionId())
 	require.Len(t, plan.GetFiles(), 1)
@@ -417,7 +417,7 @@ func TestBuildReshardTaskPlanDerivesExecutionInput(t *testing.T) {
 	require.Greater(t, plan.GetFragmentSize(), int64(0))
 
 	task.FileIds = []int64{9}
-	_, err = reshardPlan(job, task, getImportV3Config())
+	_, err = reshardPlan(job, task, getImportV3Config(), 0, 0)
 	require.Error(t, err)
 }
 
@@ -443,7 +443,7 @@ func TestCreateReshardTaskRejectsInvalidFragmentSize(t *testing.T) {
 
 	for _, invalid := range []string{"0", "", "not-a-number", "-4"} {
 		paramtable.Get().Save(liveKey, invalid)
-		_, err := reshardPlan(job, task, getImportV3Config())
+		_, err := reshardPlan(job, task, getImportV3Config(), 0, 0)
 		require.Error(t, err, "value=%q", invalid)
 		require.Contains(t, err.Error(), "fragmentSizeInMB")
 
@@ -527,11 +527,11 @@ func TestBuildImportV3SegmentPlansPacksDefaultFragmentTarget(t *testing.T) {
 		}
 		return fragments
 	}
-	plans := buildImportV3SegmentPlans(newFragments(8), []string{"v0"}, 1024*mib)
+	plans := buildImportV3SegmentPlans(newFragments(8), []string{"v0"}, 1024*mib, 0)
 	require.Len(t, plans, 1)
 	require.Len(t, plans[0].fragments, 8)
 
-	plans = buildImportV3SegmentPlans(newFragments(9), []string{"v0"}, 1024*mib)
+	plans = buildImportV3SegmentPlans(newFragments(9), []string{"v0"}, 1024*mib, 0)
 	require.Len(t, plans, 2)
 	require.Len(t, plans[0].fragments, 8)
 	require.Len(t, plans[1].fragments, 1)
@@ -540,7 +540,7 @@ func TestBuildImportV3SegmentPlansPacksDefaultFragmentTarget(t *testing.T) {
 		{sourceID: 1, channelIndex: 0, partitionID: 10, seq: 0, path: "big", rows: 1, bytes: 2 * 1024 * mib},
 		{sourceID: 1, channelIndex: 0, partitionID: 10, seq: 1, path: "small", rows: 1, bytes: 128 * mib},
 	}
-	plans = buildImportV3SegmentPlans(oversized, []string{"v0"}, 1024*mib)
+	plans = buildImportV3SegmentPlans(oversized, []string{"v0"}, 1024*mib, 0)
 	require.Len(t, plans, 2)
 	require.Equal(t, "big", plans[0].fragments[0].GetPath())
 	require.Equal(t, "small", plans[1].fragments[0].GetPath())
@@ -553,7 +553,7 @@ func TestMissingImportTaskV3Specs(t *testing.T) {
 		{sourceID: 1, channelIndex: 0, partitionID: 10, seq: 3, path: "f3", rows: 100, bytes: 4},
 	}
 	existing := []*importv3pb.FragmentRef{{Path: "f1", Rows: 1}}
-	missing, err := missingImportTaskV3Specs(fragments, existing, []string{"v0"}, 10)
+	missing, err := missingImportTaskV3Specs(fragments, existing, []string{"v0"}, 10, 0)
 	require.NoError(t, err)
 	require.Len(t, missing, 1)
 	require.Equal(t, []string{"f2", "f3"}, []string{missing[0].fragments[0].GetPath(), missing[0].fragments[1].GetPath()})
@@ -562,14 +562,14 @@ func TestMissingImportTaskV3Specs(t *testing.T) {
 	// A ready ref counts even if the row count differs: the match is by path,
 	// so the mismatch is reported (as an integrity error naming both counts)
 	// rather than silently covering the fragment.
-	_, err = missingImportTaskV3Specs(fragments, []*importv3pb.FragmentRef{{Path: "f1", Rows: 999}}, []string{"v0"}, 10)
+	_, err = missingImportTaskV3Specs(fragments, []*importv3pb.FragmentRef{{Path: "f1", Rows: 999}}, []string{"v0"}, 10, 0)
 	require.ErrorContains(t, err, "row count 999 does not match the manifest row count 1")
 
 	// A ref whose path is no longer in the planning input, and two refs for one
 	// path, are integrity errors.
-	_, err = missingImportTaskV3Specs(fragments, []*importv3pb.FragmentRef{{Path: "gone", Rows: 1}}, []string{"v0"}, 10)
+	_, err = missingImportTaskV3Specs(fragments, []*importv3pb.FragmentRef{{Path: "gone", Rows: 1}}, []string{"v0"}, 10, 0)
 	require.ErrorContains(t, err, "outside current planning input")
-	_, err = missingImportTaskV3Specs(fragments, []*importv3pb.FragmentRef{{Path: "f1", Rows: 1}, {Path: "f1", Rows: 1}}, []string{"v0"}, 10)
+	_, err = missingImportTaskV3Specs(fragments, []*importv3pb.FragmentRef{{Path: "f1", Rows: 1}, {Path: "f1", Rows: 1}}, []string{"v0"}, 10, 0)
 	require.ErrorContains(t, err, "duplicate fragment")
 }
 
