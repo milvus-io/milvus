@@ -111,6 +111,13 @@ func packInsertOrUpsertMessages(ctx context.Context, cache Cache, channels []str
 		if err != nil {
 			return nil, err
 		}
+		var splitTarget *message.SplitTargetHeader
+		if target.Preparing() {
+			splitTarget = &message.SplitTargetHeader{
+				Ordinal:  target.SplitTargetOrdinal,
+				Vchannel: target.LogicalVChannel,
+			}
+		}
 		var built message.MutableMessage
 		switch typ {
 		case message.MessageTypeInsert:
@@ -119,12 +126,7 @@ func packInsertOrUpsertMessages(ctx context.Context, cache Cache, channels []str
 				return nil, err
 			}
 			header := &message.InsertMessageHeaderV2{CollectionId: source.GetCollectionID(), Partitions: assignments, SchemaVersion: &version}
-			if target.Preparing() {
-				ord := target.SplitTargetOrdinal
-				header.SplitTargetOrdinal = &ord
-				header.SplitTargetVchannel = target.LogicalVChannel
-			}
-			built, err = message.NewInsertMessageBuilderV2().WithVChannel(target.PhysicalWriteVChannel).WithHeader(header).WithBodyEncoder(encoder).WithCipher(cipher).WithIdempotencyKey(key).BuildMutable()
+			built, err = message.NewInsertMessageBuilderV2().WithVChannel(target.PhysicalWriteVChannel).WithHeader(header).WithBodyEncoder(encoder).WithCipher(cipher).WithIdempotencyKey(key).WithSplitTarget(splitTarget).BuildMutable()
 			if err != nil {
 				return nil, err
 			}
@@ -147,12 +149,7 @@ func packInsertOrUpsertMessages(ctx context.Context, cache Cache, channels []str
 				return nil, err
 			}
 			header := &message.UpsertMessageHeader{CollectionId: source.GetCollectionID(), Partitions: assignments, SchemaVersion: &version, DeleteRows: uint64(len(offsets))}
-			if target.Preparing() {
-				ord := target.SplitTargetOrdinal
-				header.SplitTargetOrdinal = &ord
-				header.SplitTargetVchannel = target.LogicalVChannel
-			}
-			builder := message.NewUpsertMessageBuilderV2().WithVChannel(target.PhysicalWriteVChannel).WithHeader(header).WithBodyEncoder(encoder).WithCipher(cipher).WithIdempotencyKey(key)
+			builder := message.NewUpsertMessageBuilderV2().WithVChannel(target.PhysicalWriteVChannel).WithHeader(header).WithBodyEncoder(encoder).WithCipher(cipher).WithIdempotencyKey(key).WithSplitTarget(splitTarget)
 			if body.PartialUpdateCas != nil {
 				builder.WithProperty("_puc", "")
 			}

@@ -143,19 +143,14 @@ func TestMutationsRepackAfterSourceFence(t *testing.T) {
 				result := types.NewAppendResponseN(len(msgs))
 				for i, msg := range msgs {
 					var pks []int64
-					var ord *uint32
-					var label string
+					splitTarget := message.SplitTargetOf(msg)
 					switch msg.MessageType() {
 					case message.MessageTypeInsert:
 						wire := message.MustAsMutableInsertMessageV2(msg)
 						pks = wire.MustBody().GetRows().GetPrimaryKeys().GetIntId().GetData()
-						ord = wire.Header().SplitTargetOrdinal
-						label = wire.Header().GetSplitTargetVchannel()
 					case message.MessageTypeUpsert:
 						wire := message.MustAsMutableUpsertMessageV2(msg)
 						pks = wire.MustBody().GetRows().GetPrimaryKeys().GetIntId().GetData()
-						ord = wire.Header().SplitTargetOrdinal
-						label = wire.Header().GetSplitTargetVchannel()
 						var delPKs []int64
 						for _, effect := range wire.MustBody().GetDeleteEffects() {
 							delPKs = append(delPKs, effect.GetPrimaryKeys().GetIntId().GetData()...)
@@ -164,8 +159,6 @@ func TestMutationsRepackAfterSourceFence(t *testing.T) {
 					case message.MessageTypeDelete:
 						wire := message.MustAsMutableDeleteMessageV1(msg)
 						pks = wire.MustBody().PrimaryKeys.GetIntId().GetData()
-						ord = wire.Header().SplitTargetOrdinal
-						label = wire.Header().GetSplitTargetVchannel()
 					}
 					require.NotEmpty(t, pks)
 					for _, pk := range pks {
@@ -175,13 +168,13 @@ func TestMutationsRepackAfterSourceFence(t *testing.T) {
 						seen[want] = true
 						if attempt == 0 && want != "u" {
 							require.Equal(t, "s", msg.VChannel())
-							require.Equal(t, want, label)
-							require.NotNil(t, ord)
-							require.Equal(t, table.LocateByHash(h).SplitTargetOrdinal, *ord)
+							require.NotNil(t, splitTarget)
+							require.Equal(t, want, splitTarget.GetVchannel())
+							require.Equal(t, table.LocateByHash(h).SplitTargetOrdinal, splitTarget.GetOrdinal())
 							result.Responses[i].Error = status.NewShardFenced("retry on active children")
 							continue
 						}
-						require.Nil(t, ord)
+						require.Nil(t, splitTarget)
 						require.Equal(t, want, msg.VChannel())
 						if attempt == 1 && want == "u" {
 							require.Equal(t, "keyed insert", operation)

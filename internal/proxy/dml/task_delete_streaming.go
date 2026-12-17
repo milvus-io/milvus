@@ -55,16 +55,19 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 				CollectionId: dt.collectionID,
 				Rows:         uint64(deleteMsg.NumRows),
 			}
+			var splitTarget *message.SplitTargetHeader
 			if target.Preparing() {
-				ord := target.SplitTargetOrdinal
-				header.SplitTargetOrdinal = &ord
-				header.SplitTargetVchannel = target.LogicalVChannel
+				splitTarget = &message.SplitTargetHeader{
+					Ordinal:  target.SplitTargetOrdinal,
+					Vchannel: target.LogicalVChannel,
+				}
 			}
 			deleteMsg.ShardName = target.PhysicalWriteVChannel
 			msg, err := message.NewDeleteMessageBuilderV1().
 				WithHeader(header).
 				WithBody(deleteMsg.DeleteRequest).
 				WithVChannel(target.PhysicalWriteVChannel).
+				WithSplitTarget(splitTarget).
 				WithCipher(ez).
 				BuildMutable()
 			if err != nil {
