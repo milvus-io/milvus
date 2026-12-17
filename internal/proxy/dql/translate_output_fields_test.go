@@ -252,14 +252,15 @@ func TestTranslateOutputFieldsDedupesAggregates(t *testing.T) {
 		{Name: "id", FieldID: 100, DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
 		{Name: "val", FieldID: 101, DataType: schemapb.DataType_Double},
 	}})
-	fields := []string{"var_pop(val)", "avg(val)", "var_pop(val)", "avg(val)"}
-	_, _, _, aggregates, _, err := translateOutputFields(fields, schema, false)
+	fields := []string{"VAR_POP( val )", "AVG(val)", "var_pop(val)", "avg( val )"}
+	_, names, _, aggregates, _, err := translateOutputFields(fields, schema, false)
 	assert.NoError(t, err)
+	assert.ElementsMatch(t, fields, names)
 	assert.Len(t, aggregates, 2)
 	compiled, err := agg.CompileAggregationPlan(aggregates)
 	assert.NoError(t, err)
 	assert.Len(t, compiled.Physical, 4)
-	fieldMap, err := agg.NewAggregationFieldMap(fields, nil, aggregates)
+	fieldMap, err := compiled.FieldMap(fields, nil)
 	assert.NoError(t, err)
 	results, err := fieldMap.Finalize([]*schemapb.FieldData{
 		testutils.NewDoubleFieldDataWithValue("mean", []float64{3}),
@@ -271,6 +272,30 @@ func TestTranslateOutputFieldsDedupesAggregates(t *testing.T) {
 		return
 	}
 	for i, want := range []float64{1, 3, 1, 3} {
+		assert.Equal(t, fields[i], results[i].GetFieldName())
+		assert.Equal(t, []float64{want}, results[i].GetScalars().GetDoubleData().GetData())
+	}
+}
+
+func TestAggregateProjectionPreservesFieldCase(t *testing.T) {
+	schema := testSchema()
+	schema.Fields = append(schema.Fields, &schemapb.FieldSchema{FieldID: 102, Name: "Val", DataType: schemapb.DataType_Int64})
+	fields := []string{"avg(val)", "AVG(Val)", "Avg ( val )", "avg(val)"}
+	_, _, _, aggregates, _, err := translateOutputFields(fields, mustNewSchemaInfo(schema), false)
+	assert.NoError(t, err)
+	assert.Len(t, aggregates, 2)
+	mapping, err := agg.NewAggregationFieldMap(fields, nil, aggregates)
+	assert.NoError(t, err)
+	results, err := mapping.Finalize([]*schemapb.FieldData{
+		makeTestInt64Field(101, "sum", []int64{6}),
+		makeTestInt64Field(101, "count", []int64{2}),
+		makeTestInt64Field(102, "sum", []int64{20}),
+		makeTestInt64Field(102, "count", []int64{4}),
+	})
+	if !assert.NoError(t, err) || !assert.Len(t, results, len(fields)) {
+		return
+	}
+	for i, want := range []float64{3, 5, 3, 3} {
 		assert.Equal(t, fields[i], results[i].GetFieldName())
 		assert.Equal(t, []float64{want}, results[i].GetScalars().GetDoubleData().GetData())
 	}

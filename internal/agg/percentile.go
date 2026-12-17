@@ -167,6 +167,15 @@ type percentileFinalizer struct {
 	percentileSlots []int
 }
 
+// All ranks on a field use the same validated bucket count.
+func (a *PercentileAggregate) resultKey() any {
+	return struct {
+		field                   int64
+		rank                    float64
+		continuous, approximate bool
+	}{a.fieldID, a.p, a.continuous, a.approximate}
+}
+
 func (*PercentileAggregate) bindDeferred(bindings []aggregateOutputBinding) (batchFinalizer, error) {
 	if len(bindings) == 0 {
 		return nil, nil

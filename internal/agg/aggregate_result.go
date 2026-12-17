@@ -20,6 +20,7 @@ type retainedColumn interface {
 }
 
 type deferredAggregate interface {
+	resultKey() any
 	bindDeferred([]aggregateOutputBinding) (batchFinalizer, error)
 }
 
@@ -31,7 +32,7 @@ func bindBatchFinalizer(b []aggregateOutputBinding) (batchFinalizer, error) {
 }
 
 type batchFinalizer interface {
-	FinalizeBatch(context.Context, *FinalAggregationResult, int, int, AggregateRescan) ([]*schemapb.FieldData, error)
+	FinalizeBatch(context.Context, *FinalAggregationResult, int, int, AggregateRescan, []int) ([]*schemapb.FieldData, error)
 }
 
 // Reject definite overflows before expansion. Proxy checks the exact response
@@ -54,7 +55,120 @@ func (m *AggregationFieldMap) FinalizeBatch(ctx context.Context, result *FinalAg
 	if err = m.checkOutputSize(rows); err != nil {
 		return nil, err
 	}
-	return m.batchFinalizer.FinalizeBatch(ctx, result, m.keyCount, rows, rescan)
+	if err := checkPercentileCells(rows, m.batchWidth, 0, 0); err != nil {
+		return nil, err
+	}
+	return m.batchFinalizer.FinalizeBatch(ctx, result, m.keyCount, rows, rescan, nil)
+}
+
+// FinalizeOrdered ranks merged groups by logical values. Only the ordering
+// step depends on the Proxy comparator. Physical state references stay here.
+func (m *AggregationFieldMap) FinalizeOrdered(ctx context.Context, r *FinalAggregationResult, order []int,
+	limit, offset int64, rescan AggregateRescan, selectRows func([]*schemapb.FieldData, int64) ([]int, error),
+) ([]*schemapb.FieldData, error) {
+	rows, err := r.rowCount()
+	if err != nil {
+		return nil, err
+	}
+	if offset >= int64(rows) {
+		page, err := r.SelectRows(nil)
+		if err != nil {
+			return nil, err
+		}
+		cols, err := m.FinalizeBatch(ctx, page, rescan)
+		if err != nil {
+			return nil, err
+		}
+		return m.Finalize(cols)
+	}
+	end := int64(rows)
+	if limit > 0 {
+		end = min(end, offset+limit)
+	}
+	pageRows := int(end - offset)
+	if err := m.checkOutputSize(pageRows); err != nil {
+		return nil, err
+	}
+
+	// Logical layout is [group keys, scalar results, batch results].
+	batchStart := m.keyCount + len(m.core.outputs)
+	sortKey := make([]bool, batchStart+m.batchWidth)
+	for _, pos := range order {
+		sortKey[pos] = true
+	}
+	var early, deferred []int
+	for i := range m.batchWidth {
+		if sortKey[batchStart+i] || pageRows == rows {
+			early = append(early, i)
+		} else {
+			deferred = append(deferred, i)
+		}
+	}
+	if err := checkPercentileCells(rows, len(early), pageRows, len(deferred)); err != nil {
+		return nil, err
+	}
+	values := make([]*schemapb.FieldData, len(sortKey))
+	copy(values, r.fieldDatas[:m.keyCount])
+	if len(early) > 0 {
+		cols, err := m.batchFinalizer.FinalizeBatch(ctx, r, m.keyCount, rows, rescan, early)
+		if err != nil {
+			return nil, err
+		}
+		copy(values[batchStart:], cols[len(r.fieldDatas):])
+	}
+	full := BatchView{columns: r.fieldDatas[m.keyCount:]}
+	keys := make([]*schemapb.FieldData, len(order))
+	for i, pos := range order {
+		if values[pos] == nil {
+			b := m.core.outputs[pos-m.keyCount]
+			values[pos], err = b.operator.Finalize(full.project(b.columns))
+			if err != nil {
+				return nil, err
+			}
+		}
+		keys[i] = values[pos]
+	}
+	indices, err := selectRows(keys, end)
+	if err != nil {
+		return nil, err
+	}
+	indices = indices[offset:]
+	page, err := r.SelectRows(indices)
+	if err != nil {
+		return nil, err
+	}
+
+	// Gather visible keys once. Defer the other results to the returned rows.
+	selected := make([]*schemapb.FieldData, len(values))
+	copy(selected, page.fieldDatas[:m.keyCount])
+	if len(deferred) > 0 {
+		cols, err := m.batchFinalizer.FinalizeBatch(ctx, page, m.keyCount, len(indices), rescan, deferred)
+		if err != nil {
+			return nil, err
+		}
+		copy(selected[batchStart:], cols[len(page.fieldDatas):])
+	}
+	rowIDs := make([]int64, len(indices))
+	for i, row := range indices {
+		rowIDs[i] = int64(row)
+	}
+	view := BatchView{columns: page.fieldDatas[m.keyCount:]}
+	for _, pos := range m.resultPositions {
+		if selected[pos] != nil {
+			continue
+		}
+		if src := values[pos]; src != nil {
+			selected[pos] = typeutil.PrepareFieldData(src, int64(len(indices)), -1)
+			typeutil.AppendFieldDataByColumn(selected[pos], src, rowIDs)
+		} else {
+			b := m.core.outputs[pos-m.keyCount]
+			selected[pos], err = b.operator.Finalize(view.project(b.columns))
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	return m.remap(selected)
 }
 
 // ReduceForFinal retains opaque batch states alongside ordinary state columns.
