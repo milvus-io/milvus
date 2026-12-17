@@ -34,7 +34,10 @@ leaves the rotation unchanged. A recovering replica must not hide a
 servable replica. When a matching UpRecovering entry requires waiting, state
 notifications from every candidate are observed, including a preparing replica
 that becomes Up later. Membership notifications also wake requests when another
-replica joins or leaves. Waits use the caller context. Selection never scans unrelated collections
+replica joins or leaves. RW waits use the caller context. RO recovery waits
+also have a one-second budget starting at the first wait. Notifications do
+not restart it. Expiry with a live caller returns `NotPrimary`, allowing
+the next WAL route to serve the request. Selection never scans unrelated collections
 and never acquires a shard mutex while holding the handler mutex.
 
 Under the shard mutex, `InspectCandidate` determines the eligible generation
@@ -58,10 +61,12 @@ The LB skips `excluded_replica_ids` before inspecting a replica. Excluding
 all candidates yields `ALL_CANDIDATES_EXCLUDED`. After admission, the LB
 checks for another eligible retry target without advancing rotation, sampling
 handoff or acquiring another lease. It skips request exclusions, rejected
-replicas and excluded target Views. SN returns the result as
-`GetQueryPlanResponse.has_alternative_replica`. A false or absent hint
-suppresses hedges and overload replans for that replica. A true hint still
-requires fresh worker admission on the next optimized plan.
+replicas and excluded target Views. SN sets
+`GetQueryPlanResponse.routing_hints.has_alternative_replica` on success
+when an alternative exists and omits `QueryRoutingHints` otherwise.
+A false or absent hint suppresses hedges and overload replans for that
+replica. A true hint still requires fresh worker admission on the next
+optimized plan.
 
 ## Retry and load intent
 

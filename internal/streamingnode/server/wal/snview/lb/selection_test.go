@@ -6,6 +6,7 @@ import (
 	"slices"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
@@ -343,7 +344,7 @@ func TestRetirementBetweenInspectionAndPin(t *testing.T) {
 
 func TestRecoveryWait(t *testing.T) {
 	paramtable.Init()
-	for _, event := range []string{"recovered", "preparing up", "joined", "cancel", "shutdown"} {
+	for _, event := range []string{"recovered", "preparing up", "joined", "cancel", "shutdown", "budget"} {
 		t.Run(event, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				persisted := view(1, 1, viewpb.QueryViewState_QueryViewStateUp)
@@ -352,6 +353,10 @@ func TestRecoveryWait(t *testing.T) {
 				if event == "preparing up" {
 					publish = f.prepare(2, 1)
 				}
+				if event == "budget" {
+					f.route.RecoveryWaitBudget = time.Second
+				}
+				start := time.Now()
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				var resp *viewpb.GetQueryPlanResponse
@@ -370,8 +375,12 @@ func TestRecoveryWait(t *testing.T) {
 				}
 				switch event {
 				case "recovered":
+					time.Sleep(2 * time.Second) // No local limit for a writer.
 					key := qviews.NewQueryViewAtWorkNodeFromProto(persisted).QueryViewKey()
 					f.resources[key].OnReady()
+				case "budget":
+					time.Sleep(500 * time.Millisecond)
+					f.prepare(2, 1) // A membership notification cannot restart the budget.
 				case "preparing up":
 					publish()
 				case "joined":
@@ -384,6 +393,10 @@ func TestRecoveryWait(t *testing.T) {
 				<-done
 				require.False(t, other)
 				switch event {
+				case "budget":
+					require.True(t, viewerror.AsViewError(err).IsNotPrimary())
+					require.Equal(t, time.Second, time.Since(start))
+					require.NoError(t, ctx.Err())
 				case "cancel":
 					require.ErrorIs(t, err, context.Canceled)
 				case "shutdown":

@@ -80,7 +80,7 @@ func TestQueryPlanReturnsAlternativeReplicaHint(t *testing.T) {
 		resp, err := w.GetQueryPlan(t.Context(), &viewpb.GetQueryPlanRequest{Vchannel: "p_1v0"})
 		patch.UnPatch()
 		require.NoError(t, err)
-		require.Equal(t, alternative, resp.HasAlternativeReplica)
+		require.Equal(t, alternative, resp.GetRoutingHints().GetHasAlternativeReplica())
 	}
 }
 

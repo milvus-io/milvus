@@ -456,15 +456,14 @@ func (s *shardViewQueryClient) executeRoutingAttempt(ctx context.Context, vchann
 	if hedge != nil {
 		// Only the replan can spend the remaining planning slot during
 		// execution. raceAttempts joins it before the next retry round.
-		hedge.replan = func(ctx context.Context) (*plannedShard, error) {
+		hedge.replan = func(ctx context.Context) planResult {
 			ctx, secondary := s.hedgeRouting(ctx, vchannel, primary.routing)
 			if planLoserWAL != nil {
 				ctx = contextutil.WithExcludedQueryWALReplica(ctx, planLoserWAL)
 			} else {
 				ctx = contextutil.WithPreviousQueryWALReplica(ctx, primary.plan.walReplica)
 			}
-			replan := s.planShardWithHedge(ctx, vchannel, params, secondary, true, primary.plan.ShardID.ReplicaID, planExtraUsed)
-			return replan.plan, replan.err
+			return s.planShardWithHedge(ctx, vchannel, params, secondary, true, primary.plan.ShardID.ReplicaID, planExtraUsed)
 		}
 	}
 	return params.execute(ctx, primary, hedge)
@@ -488,6 +487,7 @@ func isStrongPlanRequest(params *shardExecParams) bool {
 type planResult struct {
 	plan              *plannedShard
 	err               error
+	notDispatched     bool
 	hasAlternativeWAL bool
 	attemptedWAL      *types.PChannelInfoAssigned // Source of the selected error on failure.
 	loserWAL          *types.PChannelInfoAssigned // Competing WAL on success, if dispatched.
@@ -514,7 +514,7 @@ func (s *shardViewQueryClient) planShardWithHedge(
 			// A cold connection can delay the first pick past the timer.
 			// Without a target we cannot guarantee a distinct WAL.
 			if excluded == nil {
-				return attemptResult[*plannedShard]{err: viewerror.NewAllCandidatesExcluded()}
+				return attemptResult[*plannedShard]{err: viewerror.NewAllCandidatesExcluded(), notDispatched: true}
 			}
 			sink = &hedgeWAL
 			ctx = contextutil.WithExcludedQueryWALReplica(ctx, excluded)
@@ -525,14 +525,21 @@ func (s *shardViewQueryClient) planShardWithHedge(
 		}
 		ctx = contextutil.WithQueryWALReplicaAttemptSink(ctx, sink)
 		plan, err := s.planShard(ctx, req, params, route, bypass || speculative, excludeReplica)
-		return attemptResult[*plannedShard]{value: plan, err: err}
+		// The WAL handler records every RPC, even one rejected remotely with
+		// ALL_CANDIDATES_EXCLUDED. A local miss leaves the sink empty.
+		return attemptResult[*plannedShard]{value: plan, err: err, notDispatched: ok && err != nil && sink.Load() == nil}
 	})
 	selected, other := primaryWAL.Load(), hedgeWAL.Load()
 	if result.hedge {
 		selected, other = other, selected
 	}
 	if result.err != nil {
-		return planResult{err: result.err, attemptedWAL: selected, hasAlternativeWAL: hasAlternative}
+		return planResult{err: result.err, attemptedWAL: selected, hasAlternativeWAL: hasAlternative, notDispatched: result.notDispatched && other == nil}
+	}
+	// Transport failover can move the primary onto the hedge's WAL.
+	if other != nil && selected != nil && other.Node.ServerID == selected.Node.ServerID &&
+		other.Channel.WALReplicaID == selected.Channel.WALReplicaID {
+		other = nil
 	}
 	return planResult{plan: result.value, loserWAL: other, hasAlternativeWAL: hasAlternative}
 }
@@ -577,7 +584,7 @@ func (s *shardViewQueryClient) planShard(ctx context.Context, planReq *viewpb.Ge
 
 	shardID := qviews.FromProtoShardID(plan.ShardId)
 	return &plannedShard{
-		response: response.Primary, mirror: response.Mirror, hasAlternative: response.HasAlternativeReplica,
+		response: response.Primary, mirror: response.Mirror, hasAlternative: response.GetRoutingHints().GetHasAlternativeReplica(),
 		plan: retainShardPlan(response.Primary, shardID, workNodesFromPlan(plan), source), routing: routing,
 	}, nil
 }

@@ -304,7 +304,7 @@ func (x GlobalOptimizerExecutionSummary_BitOffset) Number() protoreflect.EnumNum
 
 // Deprecated: Use GlobalOptimizerExecutionSummary_BitOffset.Descriptor instead.
 func (GlobalOptimizerExecutionSummary_BitOffset) EnumDescriptor() ([]byte, []int) {
-	return file_view_proto_rawDescGZIP(), []int{38, 0}
+	return file_view_proto_rawDescGZIP(), []int{39, 0}
 }
 
 // Immutable collection loading intent, stored at coord/load_info/<collection>/<version>.
@@ -2837,6 +2837,56 @@ func (x *MirrorExecution) GetWarmupTimeoutMs() int64 {
 	return 0
 }
 
+// QueryRoutingHints carries SN-side advisory routing signals for Proxy.
+// Omitted or zero-valued hints default conservatively.
+type QueryRoutingHints struct {
+	state         protoimpl.MessageState
+	sizeCache     protoimpl.SizeCache
+	unknownFields protoimpl.UnknownFields
+
+	// Another replica has an eligible retry target. Worker admission may still fail.
+	HasAlternativeReplica bool `protobuf:"varint,1,opt,name=has_alternative_replica,json=hasAlternativeReplica,proto3" json:"has_alternative_replica,omitempty"`
+}
+
+func (x *QueryRoutingHints) Reset() {
+	*x = QueryRoutingHints{}
+	if protoimpl.UnsafeEnabled {
+		mi := &file_view_proto_msgTypes[36]
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		ms.StoreMessageInfo(mi)
+	}
+}
+
+func (x *QueryRoutingHints) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*QueryRoutingHints) ProtoMessage() {}
+
+func (x *QueryRoutingHints) ProtoReflect() protoreflect.Message {
+	mi := &file_view_proto_msgTypes[36]
+	if protoimpl.UnsafeEnabled && x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use QueryRoutingHints.ProtoReflect.Descriptor instead.
+func (*QueryRoutingHints) Descriptor() ([]byte, []int) {
+	return file_view_proto_rawDescGZIP(), []int{36}
+}
+
+func (x *QueryRoutingHints) GetHasAlternativeReplica() bool {
+	if x != nil {
+		return x.HasAlternativeReplica
+	}
+	return false
+}
+
 type GetQueryPlanResponse struct {
 	state         protoimpl.MessageState
 	sizeCache     protoimpl.SizeCache
@@ -2846,15 +2896,14 @@ type GetQueryPlanResponse struct {
 	// Optional secondary execution during handoff warmup.
 	// Callers that do not support mirroring (e.g. streaming, statistics)
 	// execute primary only.
-	Mirror *MirrorExecution `protobuf:"bytes,2,opt,name=mirror,proto3" json:"mirror,omitempty"`
-	// Another replica has an eligible retry target. Worker admission may still fail.
-	HasAlternativeReplica bool `protobuf:"varint,3,opt,name=has_alternative_replica,json=hasAlternativeReplica,proto3" json:"has_alternative_replica,omitempty"`
+	Mirror       *MirrorExecution   `protobuf:"bytes,2,opt,name=mirror,proto3" json:"mirror,omitempty"`
+	RoutingHints *QueryRoutingHints `protobuf:"bytes,3,opt,name=routing_hints,json=routingHints,proto3" json:"routing_hints,omitempty"`
 }
 
 func (x *GetQueryPlanResponse) Reset() {
 	*x = GetQueryPlanResponse{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_view_proto_msgTypes[36]
+		mi := &file_view_proto_msgTypes[37]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -2867,7 +2916,7 @@ func (x *GetQueryPlanResponse) String() string {
 func (*GetQueryPlanResponse) ProtoMessage() {}
 
 func (x *GetQueryPlanResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_view_proto_msgTypes[36]
+	mi := &file_view_proto_msgTypes[37]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2880,7 +2929,7 @@ func (x *GetQueryPlanResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetQueryPlanResponse.ProtoReflect.Descriptor instead.
 func (*GetQueryPlanResponse) Descriptor() ([]byte, []int) {
-	return file_view_proto_rawDescGZIP(), []int{36}
+	return file_view_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *GetQueryPlanResponse) GetPrimary() *PlannedQuery {
@@ -2897,11 +2946,11 @@ func (x *GetQueryPlanResponse) GetMirror() *MirrorExecution {
 	return nil
 }
 
-func (x *GetQueryPlanResponse) GetHasAlternativeReplica() bool {
+func (x *GetQueryPlanResponse) GetRoutingHints() *QueryRoutingHints {
 	if x != nil {
-		return x.HasAlternativeReplica
+		return x.RoutingHints
 	}
-	return false
+	return nil
 }
 
 // Diagnostic facts for the successful execution attempt, never execution controls.
@@ -2918,7 +2967,7 @@ type ExecutionSummary struct {
 func (x *ExecutionSummary) Reset() {
 	*x = ExecutionSummary{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_view_proto_msgTypes[37]
+		mi := &file_view_proto_msgTypes[38]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -2931,7 +2980,7 @@ func (x *ExecutionSummary) String() string {
 func (*ExecutionSummary) ProtoMessage() {}
 
 func (x *ExecutionSummary) ProtoReflect() protoreflect.Message {
-	mi := &file_view_proto_msgTypes[37]
+	mi := &file_view_proto_msgTypes[38]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2944,7 +2993,7 @@ func (x *ExecutionSummary) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExecutionSummary.ProtoReflect.Descriptor instead.
 func (*ExecutionSummary) Descriptor() ([]byte, []int) {
-	return file_view_proto_rawDescGZIP(), []int{37}
+	return file_view_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *ExecutionSummary) GetGlobalOptimizer() *GlobalOptimizerExecutionSummary {
@@ -2968,7 +3017,7 @@ type GlobalOptimizerExecutionSummary struct {
 func (x *GlobalOptimizerExecutionSummary) Reset() {
 	*x = GlobalOptimizerExecutionSummary{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_view_proto_msgTypes[38]
+		mi := &file_view_proto_msgTypes[39]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -2981,7 +3030,7 @@ func (x *GlobalOptimizerExecutionSummary) String() string {
 func (*GlobalOptimizerExecutionSummary) ProtoMessage() {}
 
 func (x *GlobalOptimizerExecutionSummary) ProtoReflect() protoreflect.Message {
-	mi := &file_view_proto_msgTypes[38]
+	mi := &file_view_proto_msgTypes[39]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2994,7 +3043,7 @@ func (x *GlobalOptimizerExecutionSummary) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GlobalOptimizerExecutionSummary.ProtoReflect.Descriptor instead.
 func (*GlobalOptimizerExecutionSummary) Descriptor() ([]byte, []int) {
-	return file_view_proto_rawDescGZIP(), []int{38}
+	return file_view_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *GlobalOptimizerExecutionSummary) GetFlags() uint32 {
@@ -3020,7 +3069,7 @@ type GrowingInlineResponse struct {
 func (x *GrowingInlineResponse) Reset() {
 	*x = GrowingInlineResponse{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_view_proto_msgTypes[39]
+		mi := &file_view_proto_msgTypes[40]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -3033,7 +3082,7 @@ func (x *GrowingInlineResponse) String() string {
 func (*GrowingInlineResponse) ProtoMessage() {}
 
 func (x *GrowingInlineResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_view_proto_msgTypes[39]
+	mi := &file_view_proto_msgTypes[40]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3046,7 +3095,7 @@ func (x *GrowingInlineResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GrowingInlineResponse.ProtoReflect.Descriptor instead.
 func (*GrowingInlineResponse) Descriptor() ([]byte, []int) {
-	return file_view_proto_rawDescGZIP(), []int{39}
+	return file_view_proto_rawDescGZIP(), []int{40}
 }
 
 func (m *GrowingInlineResponse) GetResponse() isGrowingInlineResponse_Response {
@@ -3104,7 +3153,7 @@ type QueryPlan struct {
 func (x *QueryPlan) Reset() {
 	*x = QueryPlan{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_view_proto_msgTypes[40]
+		mi := &file_view_proto_msgTypes[41]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -3117,7 +3166,7 @@ func (x *QueryPlan) String() string {
 func (*QueryPlan) ProtoMessage() {}
 
 func (x *QueryPlan) ProtoReflect() protoreflect.Message {
-	mi := &file_view_proto_msgTypes[40]
+	mi := &file_view_proto_msgTypes[41]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3130,7 +3179,7 @@ func (x *QueryPlan) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QueryPlan.ProtoReflect.Descriptor instead.
 func (*QueryPlan) Descriptor() ([]byte, []int) {
-	return file_view_proto_rawDescGZIP(), []int{40}
+	return file_view_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *QueryPlan) GetVersion() *QueryViewVersion {
@@ -3224,7 +3273,7 @@ type StatisticsRequest struct {
 func (x *StatisticsRequest) Reset() {
 	*x = StatisticsRequest{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_view_proto_msgTypes[41]
+		mi := &file_view_proto_msgTypes[42]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -3237,7 +3286,7 @@ func (x *StatisticsRequest) String() string {
 func (*StatisticsRequest) ProtoMessage() {}
 
 func (x *StatisticsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_view_proto_msgTypes[41]
+	mi := &file_view_proto_msgTypes[42]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3250,7 +3299,7 @@ func (x *StatisticsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StatisticsRequest.ProtoReflect.Descriptor instead.
 func (*StatisticsRequest) Descriptor() ([]byte, []int) {
-	return file_view_proto_rawDescGZIP(), []int{41}
+	return file_view_proto_rawDescGZIP(), []int{42}
 }
 
 func (x *StatisticsRequest) GetPartitionIds() []int64 {
@@ -3274,7 +3323,7 @@ type StatisticsOnViewRequest struct {
 func (x *StatisticsOnViewRequest) Reset() {
 	*x = StatisticsOnViewRequest{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_view_proto_msgTypes[42]
+		mi := &file_view_proto_msgTypes[43]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -3287,7 +3336,7 @@ func (x *StatisticsOnViewRequest) String() string {
 func (*StatisticsOnViewRequest) ProtoMessage() {}
 
 func (x *StatisticsOnViewRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_view_proto_msgTypes[42]
+	mi := &file_view_proto_msgTypes[43]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3300,7 +3349,7 @@ func (x *StatisticsOnViewRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StatisticsOnViewRequest.ProtoReflect.Descriptor instead.
 func (*StatisticsOnViewRequest) Descriptor() ([]byte, []int) {
-	return file_view_proto_rawDescGZIP(), []int{42}
+	return file_view_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *StatisticsOnViewRequest) GetShardId() *ShardID {
@@ -3342,7 +3391,7 @@ type StatisticsOnViewResponse struct {
 func (x *StatisticsOnViewResponse) Reset() {
 	*x = StatisticsOnViewResponse{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_view_proto_msgTypes[43]
+		mi := &file_view_proto_msgTypes[44]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -3355,7 +3404,7 @@ func (x *StatisticsOnViewResponse) String() string {
 func (*StatisticsOnViewResponse) ProtoMessage() {}
 
 func (x *StatisticsOnViewResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_view_proto_msgTypes[43]
+	mi := &file_view_proto_msgTypes[44]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3368,7 +3417,7 @@ func (x *StatisticsOnViewResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StatisticsOnViewResponse.ProtoReflect.Descriptor instead.
 func (*StatisticsOnViewResponse) Descriptor() ([]byte, []int) {
-	return file_view_proto_rawDescGZIP(), []int{43}
+	return file_view_proto_rawDescGZIP(), []int{44}
 }
 
 func (x *StatisticsOnViewResponse) GetRowCount() int64 {
@@ -3397,7 +3446,7 @@ type SearchOnViewRequest struct {
 func (x *SearchOnViewRequest) Reset() {
 	*x = SearchOnViewRequest{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_view_proto_msgTypes[44]
+		mi := &file_view_proto_msgTypes[45]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -3410,7 +3459,7 @@ func (x *SearchOnViewRequest) String() string {
 func (*SearchOnViewRequest) ProtoMessage() {}
 
 func (x *SearchOnViewRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_view_proto_msgTypes[44]
+	mi := &file_view_proto_msgTypes[45]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3423,7 +3472,7 @@ func (x *SearchOnViewRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SearchOnViewRequest.ProtoReflect.Descriptor instead.
 func (*SearchOnViewRequest) Descriptor() ([]byte, []int) {
-	return file_view_proto_rawDescGZIP(), []int{44}
+	return file_view_proto_rawDescGZIP(), []int{45}
 }
 
 func (x *SearchOnViewRequest) GetLegacyReq() *internalpb.SearchRequest {
@@ -3494,7 +3543,7 @@ type SearchOnViewResponse struct {
 func (x *SearchOnViewResponse) Reset() {
 	*x = SearchOnViewResponse{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_view_proto_msgTypes[45]
+		mi := &file_view_proto_msgTypes[46]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -3507,7 +3556,7 @@ func (x *SearchOnViewResponse) String() string {
 func (*SearchOnViewResponse) ProtoMessage() {}
 
 func (x *SearchOnViewResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_view_proto_msgTypes[45]
+	mi := &file_view_proto_msgTypes[46]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3520,7 +3569,7 @@ func (x *SearchOnViewResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SearchOnViewResponse.ProtoReflect.Descriptor instead.
 func (*SearchOnViewResponse) Descriptor() ([]byte, []int) {
-	return file_view_proto_rawDescGZIP(), []int{45}
+	return file_view_proto_rawDescGZIP(), []int{46}
 }
 
 func (x *SearchOnViewResponse) GetLegacyResults() *internalpb.SearchResults {
@@ -3545,7 +3594,7 @@ type SearchOnViewStreamRequest struct {
 func (x *SearchOnViewStreamRequest) Reset() {
 	*x = SearchOnViewStreamRequest{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_view_proto_msgTypes[46]
+		mi := &file_view_proto_msgTypes[47]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -3558,7 +3607,7 @@ func (x *SearchOnViewStreamRequest) String() string {
 func (*SearchOnViewStreamRequest) ProtoMessage() {}
 
 func (x *SearchOnViewStreamRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_view_proto_msgTypes[46]
+	mi := &file_view_proto_msgTypes[47]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3571,7 +3620,7 @@ func (x *SearchOnViewStreamRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SearchOnViewStreamRequest.ProtoReflect.Descriptor instead.
 func (*SearchOnViewStreamRequest) Descriptor() ([]byte, []int) {
-	return file_view_proto_rawDescGZIP(), []int{46}
+	return file_view_proto_rawDescGZIP(), []int{47}
 }
 
 func (m *SearchOnViewStreamRequest) GetPayload() isSearchOnViewStreamRequest_Payload {
@@ -3620,7 +3669,7 @@ type SearchOnViewInterrupt struct {
 func (x *SearchOnViewInterrupt) Reset() {
 	*x = SearchOnViewInterrupt{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_view_proto_msgTypes[47]
+		mi := &file_view_proto_msgTypes[48]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -3633,7 +3682,7 @@ func (x *SearchOnViewInterrupt) String() string {
 func (*SearchOnViewInterrupt) ProtoMessage() {}
 
 func (x *SearchOnViewInterrupt) ProtoReflect() protoreflect.Message {
-	mi := &file_view_proto_msgTypes[47]
+	mi := &file_view_proto_msgTypes[48]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3646,7 +3695,7 @@ func (x *SearchOnViewInterrupt) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SearchOnViewInterrupt.ProtoReflect.Descriptor instead.
 func (*SearchOnViewInterrupt) Descriptor() ([]byte, []int) {
-	return file_view_proto_rawDescGZIP(), []int{47}
+	return file_view_proto_rawDescGZIP(), []int{48}
 }
 
 type SearchOnViewStreamResponse struct {
@@ -3664,7 +3713,7 @@ type SearchOnViewStreamResponse struct {
 func (x *SearchOnViewStreamResponse) Reset() {
 	*x = SearchOnViewStreamResponse{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_view_proto_msgTypes[48]
+		mi := &file_view_proto_msgTypes[49]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -3677,7 +3726,7 @@ func (x *SearchOnViewStreamResponse) String() string {
 func (*SearchOnViewStreamResponse) ProtoMessage() {}
 
 func (x *SearchOnViewStreamResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_view_proto_msgTypes[48]
+	mi := &file_view_proto_msgTypes[49]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3690,7 +3739,7 @@ func (x *SearchOnViewStreamResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SearchOnViewStreamResponse.ProtoReflect.Descriptor instead.
 func (*SearchOnViewStreamResponse) Descriptor() ([]byte, []int) {
-	return file_view_proto_rawDescGZIP(), []int{48}
+	return file_view_proto_rawDescGZIP(), []int{49}
 }
 
 func (m *SearchOnViewStreamResponse) GetPayload() isSearchOnViewStreamResponse_Payload {
@@ -3747,7 +3796,7 @@ type QueryOnViewRequest struct {
 func (x *QueryOnViewRequest) Reset() {
 	*x = QueryOnViewRequest{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_view_proto_msgTypes[49]
+		mi := &file_view_proto_msgTypes[50]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -3760,7 +3809,7 @@ func (x *QueryOnViewRequest) String() string {
 func (*QueryOnViewRequest) ProtoMessage() {}
 
 func (x *QueryOnViewRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_view_proto_msgTypes[49]
+	mi := &file_view_proto_msgTypes[50]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3773,7 +3822,7 @@ func (x *QueryOnViewRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QueryOnViewRequest.ProtoReflect.Descriptor instead.
 func (*QueryOnViewRequest) Descriptor() ([]byte, []int) {
-	return file_view_proto_rawDescGZIP(), []int{49}
+	return file_view_proto_rawDescGZIP(), []int{50}
 }
 
 func (x *QueryOnViewRequest) GetLegacyReq() *internalpb.RetrieveRequest {
@@ -3830,7 +3879,7 @@ type QueryOnViewResponse struct {
 func (x *QueryOnViewResponse) Reset() {
 	*x = QueryOnViewResponse{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_view_proto_msgTypes[50]
+		mi := &file_view_proto_msgTypes[51]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -3843,7 +3892,7 @@ func (x *QueryOnViewResponse) String() string {
 func (*QueryOnViewResponse) ProtoMessage() {}
 
 func (x *QueryOnViewResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_view_proto_msgTypes[50]
+	mi := &file_view_proto_msgTypes[51]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3856,7 +3905,7 @@ func (x *QueryOnViewResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QueryOnViewResponse.ProtoReflect.Descriptor instead.
 func (*QueryOnViewResponse) Descriptor() ([]byte, []int) {
-	return file_view_proto_rawDescGZIP(), []int{50}
+	return file_view_proto_rawDescGZIP(), []int{51}
 }
 
 func (x *QueryOnViewResponse) GetLegacyResults() *internalpb.RetrieveResults {
@@ -3880,7 +3929,7 @@ type QueryPayloadReuse struct {
 func (x *QueryPayloadReuse) Reset() {
 	*x = QueryPayloadReuse{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_view_proto_msgTypes[51]
+		mi := &file_view_proto_msgTypes[52]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -3893,7 +3942,7 @@ func (x *QueryPayloadReuse) String() string {
 func (*QueryPayloadReuse) ProtoMessage() {}
 
 func (x *QueryPayloadReuse) ProtoReflect() protoreflect.Message {
-	mi := &file_view_proto_msgTypes[51]
+	mi := &file_view_proto_msgTypes[52]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3906,7 +3955,7 @@ func (x *QueryPayloadReuse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QueryPayloadReuse.ProtoReflect.Descriptor instead.
 func (*QueryPayloadReuse) Descriptor() ([]byte, []int) {
-	return file_view_proto_rawDescGZIP(), []int{51}
+	return file_view_proto_rawDescGZIP(), []int{52}
 }
 
 func (x *QueryPayloadReuse) GetPlaceholderGroup() bool {
@@ -3946,7 +3995,7 @@ type QueryPlanClientOptimizeInfo struct {
 func (x *QueryPlanClientOptimizeInfo) Reset() {
 	*x = QueryPlanClientOptimizeInfo{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_view_proto_msgTypes[52]
+		mi := &file_view_proto_msgTypes[53]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -3959,7 +4008,7 @@ func (x *QueryPlanClientOptimizeInfo) String() string {
 func (*QueryPlanClientOptimizeInfo) ProtoMessage() {}
 
 func (x *QueryPlanClientOptimizeInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_view_proto_msgTypes[52]
+	mi := &file_view_proto_msgTypes[53]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3972,7 +4021,7 @@ func (x *QueryPlanClientOptimizeInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QueryPlanClientOptimizeInfo.ProtoReflect.Descriptor instead.
 func (*QueryPlanClientOptimizeInfo) Descriptor() ([]byte, []int) {
-	return file_view_proto_rawDescGZIP(), []int{52}
+	return file_view_proto_rawDescGZIP(), []int{53}
 }
 
 func (x *QueryPlanClientOptimizeInfo) GetReusedPayloads() *QueryPayloadReuse {
@@ -4002,7 +4051,7 @@ type SearchOptimizationInfo struct {
 func (x *SearchOptimizationInfo) Reset() {
 	*x = SearchOptimizationInfo{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_view_proto_msgTypes[53]
+		mi := &file_view_proto_msgTypes[54]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -4015,7 +4064,7 @@ func (x *SearchOptimizationInfo) String() string {
 func (*SearchOptimizationInfo) ProtoMessage() {}
 
 func (x *SearchOptimizationInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_view_proto_msgTypes[53]
+	mi := &file_view_proto_msgTypes[54]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4028,7 +4077,7 @@ func (x *SearchOptimizationInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SearchOptimizationInfo.ProtoReflect.Descriptor instead.
 func (*SearchOptimizationInfo) Descriptor() ([]byte, []int) {
-	return file_view_proto_rawDescGZIP(), []int{53}
+	return file_view_proto_rawDescGZIP(), []int{54}
 }
 
 func (x *SearchOptimizationInfo) GetSealedSegmentCount() uint32 {
@@ -4064,7 +4113,7 @@ type SearchExecutionOptions struct {
 func (x *SearchExecutionOptions) Reset() {
 	*x = SearchExecutionOptions{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_view_proto_msgTypes[54]
+		mi := &file_view_proto_msgTypes[55]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -4077,7 +4126,7 @@ func (x *SearchExecutionOptions) String() string {
 func (*SearchExecutionOptions) ProtoMessage() {}
 
 func (x *SearchExecutionOptions) ProtoReflect() protoreflect.Message {
-	mi := &file_view_proto_msgTypes[54]
+	mi := &file_view_proto_msgTypes[55]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4090,7 +4139,7 @@ func (x *SearchExecutionOptions) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SearchExecutionOptions.ProtoReflect.Descriptor instead.
 func (*SearchExecutionOptions) Descriptor() ([]byte, []int) {
-	return file_view_proto_rawDescGZIP(), []int{54}
+	return file_view_proto_rawDescGZIP(), []int{55}
 }
 
 func (x *SearchExecutionOptions) GetFilterOnly() bool {
@@ -4128,7 +4177,7 @@ type RPCRequestContext struct {
 func (x *RPCRequestContext) Reset() {
 	*x = RPCRequestContext{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_view_proto_msgTypes[55]
+		mi := &file_view_proto_msgTypes[56]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -4141,7 +4190,7 @@ func (x *RPCRequestContext) String() string {
 func (*RPCRequestContext) ProtoMessage() {}
 
 func (x *RPCRequestContext) ProtoReflect() protoreflect.Message {
-	mi := &file_view_proto_msgTypes[55]
+	mi := &file_view_proto_msgTypes[56]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4154,7 +4203,7 @@ func (x *RPCRequestContext) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RPCRequestContext.ProtoReflect.Descriptor instead.
 func (*RPCRequestContext) Descriptor() ([]byte, []int) {
-	return file_view_proto_rawDescGZIP(), []int{55}
+	return file_view_proto_rawDescGZIP(), []int{56}
 }
 
 func (x *RPCRequestContext) GetMethod() string {
@@ -4213,7 +4262,7 @@ type QueryNodeRequestContext struct {
 func (x *QueryNodeRequestContext) Reset() {
 	*x = QueryNodeRequestContext{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_view_proto_msgTypes[56]
+		mi := &file_view_proto_msgTypes[57]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -4226,7 +4275,7 @@ func (x *QueryNodeRequestContext) String() string {
 func (*QueryNodeRequestContext) ProtoMessage() {}
 
 func (x *QueryNodeRequestContext) ProtoReflect() protoreflect.Message {
-	mi := &file_view_proto_msgTypes[56]
+	mi := &file_view_proto_msgTypes[57]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4239,7 +4288,7 @@ func (x *QueryNodeRequestContext) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QueryNodeRequestContext.ProtoReflect.Descriptor instead.
 func (*QueryNodeRequestContext) Descriptor() ([]byte, []int) {
-	return file_view_proto_rawDescGZIP(), []int{56}
+	return file_view_proto_rawDescGZIP(), []int{57}
 }
 
 func (x *QueryNodeRequestContext) GetNodeId() int64 {
@@ -4261,7 +4310,7 @@ type StreamingNodeRequestContext struct {
 func (x *StreamingNodeRequestContext) Reset() {
 	*x = StreamingNodeRequestContext{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_view_proto_msgTypes[57]
+		mi := &file_view_proto_msgTypes[58]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -4274,7 +4323,7 @@ func (x *StreamingNodeRequestContext) String() string {
 func (*StreamingNodeRequestContext) ProtoMessage() {}
 
 func (x *StreamingNodeRequestContext) ProtoReflect() protoreflect.Message {
-	mi := &file_view_proto_msgTypes[57]
+	mi := &file_view_proto_msgTypes[58]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4287,7 +4336,7 @@ func (x *StreamingNodeRequestContext) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StreamingNodeRequestContext.ProtoReflect.Descriptor instead.
 func (*StreamingNodeRequestContext) Descriptor() ([]byte, []int) {
-	return file_view_proto_rawDescGZIP(), []int{57}
+	return file_view_proto_rawDescGZIP(), []int{58}
 }
 
 func (x *StreamingNodeRequestContext) GetNodeId() int64 {
@@ -4313,7 +4362,7 @@ type QueryViewControl struct {
 func (x *QueryViewControl) Reset() {
 	*x = QueryViewControl{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_view_proto_msgTypes[58]
+		mi := &file_view_proto_msgTypes[59]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -4326,7 +4375,7 @@ func (x *QueryViewControl) String() string {
 func (*QueryViewControl) ProtoMessage() {}
 
 func (x *QueryViewControl) ProtoReflect() protoreflect.Message {
-	mi := &file_view_proto_msgTypes[58]
+	mi := &file_view_proto_msgTypes[59]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4339,7 +4388,7 @@ func (x *QueryViewControl) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QueryViewControl.ProtoReflect.Descriptor instead.
 func (*QueryViewControl) Descriptor() ([]byte, []int) {
-	return file_view_proto_rawDescGZIP(), []int{58}
+	return file_view_proto_rawDescGZIP(), []int{59}
 }
 
 func (x *QueryViewControl) GetPreemptServingLease() bool {
@@ -4371,7 +4420,7 @@ type QueryOnViewStreamRequest struct {
 func (x *QueryOnViewStreamRequest) Reset() {
 	*x = QueryOnViewStreamRequest{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_view_proto_msgTypes[59]
+		mi := &file_view_proto_msgTypes[60]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -4384,7 +4433,7 @@ func (x *QueryOnViewStreamRequest) String() string {
 func (*QueryOnViewStreamRequest) ProtoMessage() {}
 
 func (x *QueryOnViewStreamRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_view_proto_msgTypes[59]
+	mi := &file_view_proto_msgTypes[60]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4397,7 +4446,7 @@ func (x *QueryOnViewStreamRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QueryOnViewStreamRequest.ProtoReflect.Descriptor instead.
 func (*QueryOnViewStreamRequest) Descriptor() ([]byte, []int) {
-	return file_view_proto_rawDescGZIP(), []int{59}
+	return file_view_proto_rawDescGZIP(), []int{60}
 }
 
 func (m *QueryOnViewStreamRequest) GetPayload() isQueryOnViewStreamRequest_Payload {
@@ -4446,7 +4495,7 @@ type QueryOnViewInterrupt struct {
 func (x *QueryOnViewInterrupt) Reset() {
 	*x = QueryOnViewInterrupt{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_view_proto_msgTypes[60]
+		mi := &file_view_proto_msgTypes[61]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -4459,7 +4508,7 @@ func (x *QueryOnViewInterrupt) String() string {
 func (*QueryOnViewInterrupt) ProtoMessage() {}
 
 func (x *QueryOnViewInterrupt) ProtoReflect() protoreflect.Message {
-	mi := &file_view_proto_msgTypes[60]
+	mi := &file_view_proto_msgTypes[61]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4472,7 +4521,7 @@ func (x *QueryOnViewInterrupt) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QueryOnViewInterrupt.ProtoReflect.Descriptor instead.
 func (*QueryOnViewInterrupt) Descriptor() ([]byte, []int) {
-	return file_view_proto_rawDescGZIP(), []int{60}
+	return file_view_proto_rawDescGZIP(), []int{61}
 }
 
 type QueryOnViewStreamResponse struct {
@@ -4490,7 +4539,7 @@ type QueryOnViewStreamResponse struct {
 func (x *QueryOnViewStreamResponse) Reset() {
 	*x = QueryOnViewStreamResponse{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_view_proto_msgTypes[61]
+		mi := &file_view_proto_msgTypes[62]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -4503,7 +4552,7 @@ func (x *QueryOnViewStreamResponse) String() string {
 func (*QueryOnViewStreamResponse) ProtoMessage() {}
 
 func (x *QueryOnViewStreamResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_view_proto_msgTypes[61]
+	mi := &file_view_proto_msgTypes[62]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4516,7 +4565,7 @@ func (x *QueryOnViewStreamResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QueryOnViewStreamResponse.ProtoReflect.Descriptor instead.
 func (*QueryOnViewStreamResponse) Descriptor() ([]byte, []int) {
-	return file_view_proto_rawDescGZIP(), []int{61}
+	return file_view_proto_rawDescGZIP(), []int{62}
 }
 
 func (m *QueryOnViewStreamResponse) GetPayload() isQueryOnViewStreamResponse_Payload {
@@ -4569,7 +4618,7 @@ type QueryViewKey struct {
 func (x *QueryViewKey) Reset() {
 	*x = QueryViewKey{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_view_proto_msgTypes[62]
+		mi := &file_view_proto_msgTypes[63]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -4582,7 +4631,7 @@ func (x *QueryViewKey) String() string {
 func (*QueryViewKey) ProtoMessage() {}
 
 func (x *QueryViewKey) ProtoReflect() protoreflect.Message {
-	mi := &file_view_proto_msgTypes[62]
+	mi := &file_view_proto_msgTypes[63]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4595,7 +4644,7 @@ func (x *QueryViewKey) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QueryViewKey.ProtoReflect.Descriptor instead.
 func (*QueryViewKey) Descriptor() ([]byte, []int) {
-	return file_view_proto_rawDescGZIP(), []int{62}
+	return file_view_proto_rawDescGZIP(), []int{63}
 }
 
 func (x *QueryViewKey) GetShard() *ShardID {
@@ -5051,19 +5100,25 @@ var file_view_proto_rawDesc = []byte{
 	0x03, 0x20, 0x01, 0x28, 0x03, 0x52, 0x0f, 0x77, 0x61, 0x72, 0x6d, 0x75, 0x70, 0x54, 0x69, 0x6d,
 	0x65, 0x6f, 0x75, 0x74, 0x4d, 0x73, 0x22, 0x1a, 0x0a, 0x04, 0x4d, 0x6f, 0x64, 0x65, 0x12, 0x12,
 	0x0a, 0x0e, 0x52, 0x41, 0x43, 0x45, 0x5f, 0x46, 0x49, 0x52, 0x53, 0x54, 0x5f, 0x57, 0x49, 0x4e,
-	0x10, 0x00, 0x22, 0xc5, 0x01, 0x0a, 0x14, 0x47, 0x65, 0x74, 0x51, 0x75, 0x65, 0x72, 0x79, 0x50,
-	0x6c, 0x61, 0x6e, 0x52, 0x65, 0x73, 0x70, 0x6f, 0x6e, 0x73, 0x65, 0x12, 0x39, 0x0a, 0x07, 0x70,
-	0x72, 0x69, 0x6d, 0x61, 0x72, 0x79, 0x18, 0x01, 0x20, 0x01, 0x28, 0x0b, 0x32, 0x1f, 0x2e, 0x6d,
-	0x69, 0x6c, 0x76, 0x75, 0x73, 0x2e, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x2e, 0x76, 0x69, 0x65, 0x77,
-	0x2e, 0x50, 0x6c, 0x61, 0x6e, 0x6e, 0x65, 0x64, 0x51, 0x75, 0x65, 0x72, 0x79, 0x52, 0x07, 0x70,
-	0x72, 0x69, 0x6d, 0x61, 0x72, 0x79, 0x12, 0x3a, 0x0a, 0x06, 0x6d, 0x69, 0x72, 0x72, 0x6f, 0x72,
-	0x18, 0x02, 0x20, 0x01, 0x28, 0x0b, 0x32, 0x22, 0x2e, 0x6d, 0x69, 0x6c, 0x76, 0x75, 0x73, 0x2e,
-	0x70, 0x72, 0x6f, 0x74, 0x6f, 0x2e, 0x76, 0x69, 0x65, 0x77, 0x2e, 0x4d, 0x69, 0x72, 0x72, 0x6f,
-	0x72, 0x45, 0x78, 0x65, 0x63, 0x75, 0x74, 0x69, 0x6f, 0x6e, 0x52, 0x06, 0x6d, 0x69, 0x72, 0x72,
-	0x6f, 0x72, 0x12, 0x36, 0x0a, 0x17, 0x68, 0x61, 0x73, 0x5f, 0x61, 0x6c, 0x74, 0x65, 0x72, 0x6e,
-	0x61, 0x74, 0x69, 0x76, 0x65, 0x5f, 0x72, 0x65, 0x70, 0x6c, 0x69, 0x63, 0x61, 0x18, 0x03, 0x20,
-	0x01, 0x28, 0x08, 0x52, 0x15, 0x68, 0x61, 0x73, 0x41, 0x6c, 0x74, 0x65, 0x72, 0x6e, 0x61, 0x74,
-	0x69, 0x76, 0x65, 0x52, 0x65, 0x70, 0x6c, 0x69, 0x63, 0x61, 0x22, 0x71, 0x0a, 0x10, 0x45, 0x78,
+	0x10, 0x00, 0x22, 0x4b, 0x0a, 0x11, 0x51, 0x75, 0x65, 0x72, 0x79, 0x52, 0x6f, 0x75, 0x74, 0x69,
+	0x6e, 0x67, 0x48, 0x69, 0x6e, 0x74, 0x73, 0x12, 0x36, 0x0a, 0x17, 0x68, 0x61, 0x73, 0x5f, 0x61,
+	0x6c, 0x74, 0x65, 0x72, 0x6e, 0x61, 0x74, 0x69, 0x76, 0x65, 0x5f, 0x72, 0x65, 0x70, 0x6c, 0x69,
+	0x63, 0x61, 0x18, 0x01, 0x20, 0x01, 0x28, 0x08, 0x52, 0x15, 0x68, 0x61, 0x73, 0x41, 0x6c, 0x74,
+	0x65, 0x72, 0x6e, 0x61, 0x74, 0x69, 0x76, 0x65, 0x52, 0x65, 0x70, 0x6c, 0x69, 0x63, 0x61, 0x22,
+	0xd8, 0x01, 0x0a, 0x14, 0x47, 0x65, 0x74, 0x51, 0x75, 0x65, 0x72, 0x79, 0x50, 0x6c, 0x61, 0x6e,
+	0x52, 0x65, 0x73, 0x70, 0x6f, 0x6e, 0x73, 0x65, 0x12, 0x39, 0x0a, 0x07, 0x70, 0x72, 0x69, 0x6d,
+	0x61, 0x72, 0x79, 0x18, 0x01, 0x20, 0x01, 0x28, 0x0b, 0x32, 0x1f, 0x2e, 0x6d, 0x69, 0x6c, 0x76,
+	0x75, 0x73, 0x2e, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x2e, 0x76, 0x69, 0x65, 0x77, 0x2e, 0x50, 0x6c,
+	0x61, 0x6e, 0x6e, 0x65, 0x64, 0x51, 0x75, 0x65, 0x72, 0x79, 0x52, 0x07, 0x70, 0x72, 0x69, 0x6d,
+	0x61, 0x72, 0x79, 0x12, 0x3a, 0x0a, 0x06, 0x6d, 0x69, 0x72, 0x72, 0x6f, 0x72, 0x18, 0x02, 0x20,
+	0x01, 0x28, 0x0b, 0x32, 0x22, 0x2e, 0x6d, 0x69, 0x6c, 0x76, 0x75, 0x73, 0x2e, 0x70, 0x72, 0x6f,
+	0x74, 0x6f, 0x2e, 0x76, 0x69, 0x65, 0x77, 0x2e, 0x4d, 0x69, 0x72, 0x72, 0x6f, 0x72, 0x45, 0x78,
+	0x65, 0x63, 0x75, 0x74, 0x69, 0x6f, 0x6e, 0x52, 0x06, 0x6d, 0x69, 0x72, 0x72, 0x6f, 0x72, 0x12,
+	0x49, 0x0a, 0x0d, 0x72, 0x6f, 0x75, 0x74, 0x69, 0x6e, 0x67, 0x5f, 0x68, 0x69, 0x6e, 0x74, 0x73,
+	0x18, 0x03, 0x20, 0x01, 0x28, 0x0b, 0x32, 0x24, 0x2e, 0x6d, 0x69, 0x6c, 0x76, 0x75, 0x73, 0x2e,
+	0x70, 0x72, 0x6f, 0x74, 0x6f, 0x2e, 0x76, 0x69, 0x65, 0x77, 0x2e, 0x51, 0x75, 0x65, 0x72, 0x79,
+	0x52, 0x6f, 0x75, 0x74, 0x69, 0x6e, 0x67, 0x48, 0x69, 0x6e, 0x74, 0x73, 0x52, 0x0c, 0x72, 0x6f,
+	0x75, 0x74, 0x69, 0x6e, 0x67, 0x48, 0x69, 0x6e, 0x74, 0x73, 0x22, 0x71, 0x0a, 0x10, 0x45, 0x78,
 	0x65, 0x63, 0x75, 0x74, 0x69, 0x6f, 0x6e, 0x53, 0x75, 0x6d, 0x6d, 0x61, 0x72, 0x79, 0x12, 0x5d,
 	0x0a, 0x10, 0x67, 0x6c, 0x6f, 0x62, 0x61, 0x6c, 0x5f, 0x6f, 0x70, 0x74, 0x69, 0x6d, 0x69, 0x7a,
 	0x65, 0x72, 0x18, 0x01, 0x20, 0x01, 0x28, 0x0b, 0x32, 0x32, 0x2e, 0x6d, 0x69, 0x6c, 0x76, 0x75,
@@ -5448,7 +5503,7 @@ func file_view_proto_rawDescGZIP() []byte {
 }
 
 var file_view_proto_enumTypes = make([]protoimpl.EnumInfo, 5)
-var file_view_proto_msgTypes = make([]protoimpl.MessageInfo, 63)
+var file_view_proto_msgTypes = make([]protoimpl.MessageInfo, 64)
 var file_view_proto_goTypes = []interface{}{
 	(QueryViewState)(0),                            // 0: milvus.proto.view.QueryViewState
 	(ViewCode)(0),                                  // 1: milvus.proto.view.ViewCode
@@ -5491,153 +5546,155 @@ var file_view_proto_goTypes = []interface{}{
 	(*GetMVCCTimestampResponse)(nil),               // 38: milvus.proto.view.GetMVCCTimestampResponse
 	(*PlannedQuery)(nil),                           // 39: milvus.proto.view.PlannedQuery
 	(*MirrorExecution)(nil),                        // 40: milvus.proto.view.MirrorExecution
-	(*GetQueryPlanResponse)(nil),                   // 41: milvus.proto.view.GetQueryPlanResponse
-	(*ExecutionSummary)(nil),                       // 42: milvus.proto.view.ExecutionSummary
-	(*GlobalOptimizerExecutionSummary)(nil),        // 43: milvus.proto.view.GlobalOptimizerExecutionSummary
-	(*GrowingInlineResponse)(nil),                  // 44: milvus.proto.view.GrowingInlineResponse
-	(*QueryPlan)(nil),                              // 45: milvus.proto.view.QueryPlan
-	(*StatisticsRequest)(nil),                      // 46: milvus.proto.view.StatisticsRequest
-	(*StatisticsOnViewRequest)(nil),                // 47: milvus.proto.view.StatisticsOnViewRequest
-	(*StatisticsOnViewResponse)(nil),               // 48: milvus.proto.view.StatisticsOnViewResponse
-	(*SearchOnViewRequest)(nil),                    // 49: milvus.proto.view.SearchOnViewRequest
-	(*SearchOnViewResponse)(nil),                   // 50: milvus.proto.view.SearchOnViewResponse
-	(*SearchOnViewStreamRequest)(nil),              // 51: milvus.proto.view.SearchOnViewStreamRequest
-	(*SearchOnViewInterrupt)(nil),                  // 52: milvus.proto.view.SearchOnViewInterrupt
-	(*SearchOnViewStreamResponse)(nil),             // 53: milvus.proto.view.SearchOnViewStreamResponse
-	(*QueryOnViewRequest)(nil),                     // 54: milvus.proto.view.QueryOnViewRequest
-	(*QueryOnViewResponse)(nil),                    // 55: milvus.proto.view.QueryOnViewResponse
-	(*QueryPayloadReuse)(nil),                      // 56: milvus.proto.view.QueryPayloadReuse
-	(*QueryPlanClientOptimizeInfo)(nil),            // 57: milvus.proto.view.QueryPlanClientOptimizeInfo
-	(*SearchOptimizationInfo)(nil),                 // 58: milvus.proto.view.SearchOptimizationInfo
-	(*SearchExecutionOptions)(nil),                 // 59: milvus.proto.view.SearchExecutionOptions
-	(*RPCRequestContext)(nil),                      // 60: milvus.proto.view.RPCRequestContext
-	(*QueryNodeRequestContext)(nil),                // 61: milvus.proto.view.QueryNodeRequestContext
-	(*StreamingNodeRequestContext)(nil),            // 62: milvus.proto.view.StreamingNodeRequestContext
-	(*QueryViewControl)(nil),                       // 63: milvus.proto.view.QueryViewControl
-	(*QueryOnViewStreamRequest)(nil),               // 64: milvus.proto.view.QueryOnViewStreamRequest
-	(*QueryOnViewInterrupt)(nil),                   // 65: milvus.proto.view.QueryOnViewInterrupt
-	(*QueryOnViewStreamResponse)(nil),              // 66: milvus.proto.view.QueryOnViewStreamResponse
-	(*QueryViewKey)(nil),                           // 67: milvus.proto.view.QueryViewKey
-	(commonpb.LoadPriority)(0),                     // 68: milvus.proto.common.LoadPriority
-	(commonpb.ConsistencyLevel)(0),                 // 69: milvus.proto.common.ConsistencyLevel
-	(*internalpb.SearchRequest)(nil),               // 70: milvus.proto.internal.SearchRequest
-	(*internalpb.RetrieveRequest)(nil),             // 71: milvus.proto.internal.RetrieveRequest
-	(*internalpb.SearchResults)(nil),               // 72: milvus.proto.internal.SearchResults
-	(*internalpb.RetrieveResults)(nil),             // 73: milvus.proto.internal.RetrieveResults
+	(*QueryRoutingHints)(nil),                      // 41: milvus.proto.view.QueryRoutingHints
+	(*GetQueryPlanResponse)(nil),                   // 42: milvus.proto.view.GetQueryPlanResponse
+	(*ExecutionSummary)(nil),                       // 43: milvus.proto.view.ExecutionSummary
+	(*GlobalOptimizerExecutionSummary)(nil),        // 44: milvus.proto.view.GlobalOptimizerExecutionSummary
+	(*GrowingInlineResponse)(nil),                  // 45: milvus.proto.view.GrowingInlineResponse
+	(*QueryPlan)(nil),                              // 46: milvus.proto.view.QueryPlan
+	(*StatisticsRequest)(nil),                      // 47: milvus.proto.view.StatisticsRequest
+	(*StatisticsOnViewRequest)(nil),                // 48: milvus.proto.view.StatisticsOnViewRequest
+	(*StatisticsOnViewResponse)(nil),               // 49: milvus.proto.view.StatisticsOnViewResponse
+	(*SearchOnViewRequest)(nil),                    // 50: milvus.proto.view.SearchOnViewRequest
+	(*SearchOnViewResponse)(nil),                   // 51: milvus.proto.view.SearchOnViewResponse
+	(*SearchOnViewStreamRequest)(nil),              // 52: milvus.proto.view.SearchOnViewStreamRequest
+	(*SearchOnViewInterrupt)(nil),                  // 53: milvus.proto.view.SearchOnViewInterrupt
+	(*SearchOnViewStreamResponse)(nil),             // 54: milvus.proto.view.SearchOnViewStreamResponse
+	(*QueryOnViewRequest)(nil),                     // 55: milvus.proto.view.QueryOnViewRequest
+	(*QueryOnViewResponse)(nil),                    // 56: milvus.proto.view.QueryOnViewResponse
+	(*QueryPayloadReuse)(nil),                      // 57: milvus.proto.view.QueryPayloadReuse
+	(*QueryPlanClientOptimizeInfo)(nil),            // 58: milvus.proto.view.QueryPlanClientOptimizeInfo
+	(*SearchOptimizationInfo)(nil),                 // 59: milvus.proto.view.SearchOptimizationInfo
+	(*SearchExecutionOptions)(nil),                 // 60: milvus.proto.view.SearchExecutionOptions
+	(*RPCRequestContext)(nil),                      // 61: milvus.proto.view.RPCRequestContext
+	(*QueryNodeRequestContext)(nil),                // 62: milvus.proto.view.QueryNodeRequestContext
+	(*StreamingNodeRequestContext)(nil),            // 63: milvus.proto.view.StreamingNodeRequestContext
+	(*QueryViewControl)(nil),                       // 64: milvus.proto.view.QueryViewControl
+	(*QueryOnViewStreamRequest)(nil),               // 65: milvus.proto.view.QueryOnViewStreamRequest
+	(*QueryOnViewInterrupt)(nil),                   // 66: milvus.proto.view.QueryOnViewInterrupt
+	(*QueryOnViewStreamResponse)(nil),              // 67: milvus.proto.view.QueryOnViewStreamResponse
+	(*QueryViewKey)(nil),                           // 68: milvus.proto.view.QueryViewKey
+	(commonpb.LoadPriority)(0),                     // 69: milvus.proto.common.LoadPriority
+	(commonpb.ConsistencyLevel)(0),                 // 70: milvus.proto.common.ConsistencyLevel
+	(*internalpb.SearchRequest)(nil),               // 71: milvus.proto.internal.SearchRequest
+	(*internalpb.RetrieveRequest)(nil),             // 72: milvus.proto.internal.RetrieveRequest
+	(*internalpb.SearchResults)(nil),               // 73: milvus.proto.internal.SearchResults
+	(*internalpb.RetrieveResults)(nil),             // 74: milvus.proto.internal.RetrieveResults
 }
 var file_view_proto_depIdxs = []int32{
-	6,  // 0: milvus.proto.view.CollectionLoadConfig.required_fields:type_name -> milvus.proto.view.LoadFieldConfig
-	6,  // 1: milvus.proto.view.CollectionLoadConfig.preload_fields:type_name -> milvus.proto.view.LoadFieldConfig
-	7,  // 2: milvus.proto.view.CollectionLoadConfig.replicas:type_name -> milvus.proto.view.LoadReplicaConfig
-	68, // 3: milvus.proto.view.LoadReplicaConfig.priority:type_name -> milvus.proto.common.LoadPriority
-	10, // 4: milvus.proto.view.DataViewOfCollection.shards:type_name -> milvus.proto.view.DataViewOfShard
-	8,  // 5: milvus.proto.view.DataViewOfCollection.data_version:type_name -> milvus.proto.view.DataVersion
-	8,  // 6: milvus.proto.view.DataViewOfCollection.minimum_handoff_data_version:type_name -> milvus.proto.view.DataVersion
-	11, // 7: milvus.proto.view.DataViewOfShard.partitions:type_name -> milvus.proto.view.DataViewOfPartition
-	13, // 8: milvus.proto.view.QueryViewOfShard.meta:type_name -> milvus.proto.view.QueryViewMeta
-	16, // 9: milvus.proto.view.QueryViewOfShard.query_node:type_name -> milvus.proto.view.QueryViewOfQueryNode
-	14, // 10: milvus.proto.view.QueryViewOfShard.streaming_node:type_name -> milvus.proto.view.QueryViewOfStreamingNode
-	17, // 11: milvus.proto.view.QueryViewMeta.version:type_name -> milvus.proto.view.QueryViewVersion
-	0,  // 12: milvus.proto.view.QueryViewMeta.state:type_name -> milvus.proto.view.QueryViewState
-	63, // 13: milvus.proto.view.QueryViewMeta.control:type_name -> milvus.proto.view.QueryViewControl
-	8,  // 14: milvus.proto.view.QueryViewMeta.minimum_handoff_data_version:type_name -> milvus.proto.view.DataVersion
-	15, // 15: milvus.proto.view.QueryViewOfStreamingNode.partition_stats:type_name -> milvus.proto.view.ClusteredPartitionStats
-	18, // 16: milvus.proto.view.QueryViewOfQueryNode.partitions:type_name -> milvus.proto.view.QueryViewOfPartition
-	8,  // 17: milvus.proto.view.QueryViewVersion.data_version:type_name -> milvus.proto.view.DataVersion
-	20, // 18: milvus.proto.view.SyncRequest.views:type_name -> milvus.proto.view.SyncQueryViewsRequest
-	21, // 19: milvus.proto.view.SyncRequest.close:type_name -> milvus.proto.view.SyncCloseRequest
-	12, // 20: milvus.proto.view.SyncQueryViewsRequest.query_views:type_name -> milvus.proto.view.QueryViewOfShard
-	23, // 21: milvus.proto.view.SyncResponse.views:type_name -> milvus.proto.view.SyncQueryViewsResponse
-	24, // 22: milvus.proto.view.SyncResponse.close:type_name -> milvus.proto.view.SyncCloseResponse
-	26, // 23: milvus.proto.view.SyncResponse.view_feedback:type_name -> milvus.proto.view.ViewFeedbackReport
-	12, // 24: milvus.proto.view.SyncQueryViewsResponse.query_views:type_name -> milvus.proto.view.QueryViewOfShard
-	27, // 25: milvus.proto.view.ViewFeedback.shard_id:type_name -> milvus.proto.view.ShardID
-	25, // 26: milvus.proto.view.ViewFeedbackReport.shards:type_name -> milvus.proto.view.ViewFeedback
-	1,  // 27: milvus.proto.view.ViewError.code:type_name -> milvus.proto.view.ViewCode
-	17, // 28: milvus.proto.view.QueryViewIdentity.version:type_name -> milvus.proto.view.QueryViewVersion
-	29, // 29: milvus.proto.view.QueryRoutingConstraints.excluded_query_views:type_name -> milvus.proto.view.QueryViewIdentity
-	31, // 30: milvus.proto.view.QueryPlanWorkNode.query_node:type_name -> milvus.proto.view.QueryWorkNode
-	32, // 31: milvus.proto.view.QueryPlanWorkNode.streaming_node:type_name -> milvus.proto.view.StreamingWorkNode
-	34, // 32: milvus.proto.view.QueryPlanWorkNode.segment_selection:type_name -> milvus.proto.view.SegmentSelection
-	34, // 33: milvus.proto.view.QueryPlanWorkNode.sub_selections:type_name -> milvus.proto.view.SegmentSelection
-	2,  // 34: milvus.proto.view.SegmentSelection.mode:type_name -> milvus.proto.view.SegmentSelection.Mode
-	69, // 35: milvus.proto.view.GetQueryPlanRequest.consistency_level:type_name -> milvus.proto.common.ConsistencyLevel
-	35, // 36: milvus.proto.view.GetQueryPlanRequest.query_plan_mvcc:type_name -> milvus.proto.view.QueryPlanMVCC
-	70, // 37: milvus.proto.view.GetQueryPlanRequest.legacy_search_request:type_name -> milvus.proto.internal.SearchRequest
-	71, // 38: milvus.proto.view.GetQueryPlanRequest.legacy_retrieve_request:type_name -> milvus.proto.internal.RetrieveRequest
-	46, // 39: milvus.proto.view.GetQueryPlanRequest.statistics_request:type_name -> milvus.proto.view.StatisticsRequest
-	30, // 40: milvus.proto.view.GetQueryPlanRequest.routing_constraints:type_name -> milvus.proto.view.QueryRoutingConstraints
-	35, // 41: milvus.proto.view.GetMVCCTimestampResponse.mvcc:type_name -> milvus.proto.view.QueryPlanMVCC
-	45, // 42: milvus.proto.view.PlannedQuery.plan:type_name -> milvus.proto.view.QueryPlan
-	44, // 43: milvus.proto.view.PlannedQuery.growing_inline_response:type_name -> milvus.proto.view.GrowingInlineResponse
-	42, // 44: milvus.proto.view.PlannedQuery.execution_summary:type_name -> milvus.proto.view.ExecutionSummary
-	57, // 45: milvus.proto.view.PlannedQuery.client_optimize_info:type_name -> milvus.proto.view.QueryPlanClientOptimizeInfo
-	3,  // 46: milvus.proto.view.MirrorExecution.mode:type_name -> milvus.proto.view.MirrorExecution.Mode
-	39, // 47: milvus.proto.view.MirrorExecution.target:type_name -> milvus.proto.view.PlannedQuery
-	39, // 48: milvus.proto.view.GetQueryPlanResponse.primary:type_name -> milvus.proto.view.PlannedQuery
-	40, // 49: milvus.proto.view.GetQueryPlanResponse.mirror:type_name -> milvus.proto.view.MirrorExecution
-	43, // 50: milvus.proto.view.ExecutionSummary.global_optimizer:type_name -> milvus.proto.view.GlobalOptimizerExecutionSummary
-	48, // 51: milvus.proto.view.GrowingInlineResponse.statistics_response:type_name -> milvus.proto.view.StatisticsOnViewResponse
-	17, // 52: milvus.proto.view.QueryPlan.version:type_name -> milvus.proto.view.QueryViewVersion
-	27, // 53: milvus.proto.view.QueryPlan.shard_id:type_name -> milvus.proto.view.ShardID
-	35, // 54: milvus.proto.view.QueryPlan.mvcc:type_name -> milvus.proto.view.QueryPlanMVCC
-	33, // 55: milvus.proto.view.QueryPlan.work_nodes:type_name -> milvus.proto.view.QueryPlanWorkNode
-	70, // 56: milvus.proto.view.QueryPlan.legacy_search_request:type_name -> milvus.proto.internal.SearchRequest
-	71, // 57: milvus.proto.view.QueryPlan.legacy_retrieve_request:type_name -> milvus.proto.internal.RetrieveRequest
-	46, // 58: milvus.proto.view.QueryPlan.statistics_request:type_name -> milvus.proto.view.StatisticsRequest
-	27, // 59: milvus.proto.view.StatisticsOnViewRequest.shard_id:type_name -> milvus.proto.view.ShardID
-	17, // 60: milvus.proto.view.StatisticsOnViewRequest.version:type_name -> milvus.proto.view.QueryViewVersion
-	35, // 61: milvus.proto.view.StatisticsOnViewRequest.mvcc:type_name -> milvus.proto.view.QueryPlanMVCC
-	70, // 62: milvus.proto.view.SearchOnViewRequest.legacy_req:type_name -> milvus.proto.internal.SearchRequest
-	27, // 63: milvus.proto.view.SearchOnViewRequest.shard_id:type_name -> milvus.proto.view.ShardID
-	17, // 64: milvus.proto.view.SearchOnViewRequest.version:type_name -> milvus.proto.view.QueryViewVersion
-	35, // 65: milvus.proto.view.SearchOnViewRequest.mvcc:type_name -> milvus.proto.view.QueryPlanMVCC
-	34, // 66: milvus.proto.view.SearchOnViewRequest.segment_selection:type_name -> milvus.proto.view.SegmentSelection
-	34, // 67: milvus.proto.view.SearchOnViewRequest.sub_selections:type_name -> milvus.proto.view.SegmentSelection
-	59, // 68: milvus.proto.view.SearchOnViewRequest.execution_options:type_name -> milvus.proto.view.SearchExecutionOptions
-	72, // 69: milvus.proto.view.SearchOnViewResponse.legacy_results:type_name -> milvus.proto.internal.SearchResults
-	49, // 70: milvus.proto.view.SearchOnViewStreamRequest.request:type_name -> milvus.proto.view.SearchOnViewRequest
-	52, // 71: milvus.proto.view.SearchOnViewStreamRequest.interrupt:type_name -> milvus.proto.view.SearchOnViewInterrupt
-	72, // 72: milvus.proto.view.SearchOnViewStreamResponse.chunk:type_name -> milvus.proto.internal.SearchResults
-	72, // 73: milvus.proto.view.SearchOnViewStreamResponse.metadata:type_name -> milvus.proto.internal.SearchResults
-	71, // 74: milvus.proto.view.QueryOnViewRequest.legacy_req:type_name -> milvus.proto.internal.RetrieveRequest
-	27, // 75: milvus.proto.view.QueryOnViewRequest.shard_id:type_name -> milvus.proto.view.ShardID
-	17, // 76: milvus.proto.view.QueryOnViewRequest.version:type_name -> milvus.proto.view.QueryViewVersion
-	35, // 77: milvus.proto.view.QueryOnViewRequest.mvcc:type_name -> milvus.proto.view.QueryPlanMVCC
-	34, // 78: milvus.proto.view.QueryOnViewRequest.segment_selection:type_name -> milvus.proto.view.SegmentSelection
-	73, // 79: milvus.proto.view.QueryOnViewResponse.legacy_results:type_name -> milvus.proto.internal.RetrieveResults
-	56, // 80: milvus.proto.view.QueryPayloadReuse.sub_requests:type_name -> milvus.proto.view.QueryPayloadReuse
-	56, // 81: milvus.proto.view.QueryPlanClientOptimizeInfo.reused_payloads:type_name -> milvus.proto.view.QueryPayloadReuse
-	58, // 82: milvus.proto.view.QueryPlanClientOptimizeInfo.search_optimization:type_name -> milvus.proto.view.SearchOptimizationInfo
-	61, // 83: milvus.proto.view.RPCRequestContext.query_node:type_name -> milvus.proto.view.QueryNodeRequestContext
-	62, // 84: milvus.proto.view.RPCRequestContext.streaming_node:type_name -> milvus.proto.view.StreamingNodeRequestContext
-	54, // 85: milvus.proto.view.QueryOnViewStreamRequest.request:type_name -> milvus.proto.view.QueryOnViewRequest
-	65, // 86: milvus.proto.view.QueryOnViewStreamRequest.interrupt:type_name -> milvus.proto.view.QueryOnViewInterrupt
-	73, // 87: milvus.proto.view.QueryOnViewStreamResponse.chunk:type_name -> milvus.proto.internal.RetrieveResults
-	73, // 88: milvus.proto.view.QueryOnViewStreamResponse.metadata:type_name -> milvus.proto.internal.RetrieveResults
-	27, // 89: milvus.proto.view.QueryViewKey.shard:type_name -> milvus.proto.view.ShardID
-	17, // 90: milvus.proto.view.QueryViewKey.version:type_name -> milvus.proto.view.QueryViewVersion
-	19, // 91: milvus.proto.view.ViewSyncService.SyncQueryView:input_type -> milvus.proto.view.SyncRequest
-	36, // 92: milvus.proto.view.QueryPlanService.GetQueryPlan:input_type -> milvus.proto.view.GetQueryPlanRequest
-	37, // 93: milvus.proto.view.QueryPlanService.GetMVCCTimestamp:input_type -> milvus.proto.view.GetMVCCTimestampRequest
-	49, // 94: milvus.proto.view.ViewQueryService.SearchOnView:input_type -> milvus.proto.view.SearchOnViewRequest
-	51, // 95: milvus.proto.view.ViewQueryService.SearchOnViewStream:input_type -> milvus.proto.view.SearchOnViewStreamRequest
-	54, // 96: milvus.proto.view.ViewQueryService.QueryOnView:input_type -> milvus.proto.view.QueryOnViewRequest
-	64, // 97: milvus.proto.view.ViewQueryService.QueryOnViewStream:input_type -> milvus.proto.view.QueryOnViewStreamRequest
-	47, // 98: milvus.proto.view.ViewQueryService.StatisticsOnView:input_type -> milvus.proto.view.StatisticsOnViewRequest
-	22, // 99: milvus.proto.view.ViewSyncService.SyncQueryView:output_type -> milvus.proto.view.SyncResponse
-	41, // 100: milvus.proto.view.QueryPlanService.GetQueryPlan:output_type -> milvus.proto.view.GetQueryPlanResponse
-	38, // 101: milvus.proto.view.QueryPlanService.GetMVCCTimestamp:output_type -> milvus.proto.view.GetMVCCTimestampResponse
-	50, // 102: milvus.proto.view.ViewQueryService.SearchOnView:output_type -> milvus.proto.view.SearchOnViewResponse
-	53, // 103: milvus.proto.view.ViewQueryService.SearchOnViewStream:output_type -> milvus.proto.view.SearchOnViewStreamResponse
-	55, // 104: milvus.proto.view.ViewQueryService.QueryOnView:output_type -> milvus.proto.view.QueryOnViewResponse
-	66, // 105: milvus.proto.view.ViewQueryService.QueryOnViewStream:output_type -> milvus.proto.view.QueryOnViewStreamResponse
-	48, // 106: milvus.proto.view.ViewQueryService.StatisticsOnView:output_type -> milvus.proto.view.StatisticsOnViewResponse
-	99, // [99:107] is the sub-list for method output_type
-	91, // [91:99] is the sub-list for method input_type
-	91, // [91:91] is the sub-list for extension type_name
-	91, // [91:91] is the sub-list for extension extendee
-	0,  // [0:91] is the sub-list for field type_name
+	6,   // 0: milvus.proto.view.CollectionLoadConfig.required_fields:type_name -> milvus.proto.view.LoadFieldConfig
+	6,   // 1: milvus.proto.view.CollectionLoadConfig.preload_fields:type_name -> milvus.proto.view.LoadFieldConfig
+	7,   // 2: milvus.proto.view.CollectionLoadConfig.replicas:type_name -> milvus.proto.view.LoadReplicaConfig
+	69,  // 3: milvus.proto.view.LoadReplicaConfig.priority:type_name -> milvus.proto.common.LoadPriority
+	10,  // 4: milvus.proto.view.DataViewOfCollection.shards:type_name -> milvus.proto.view.DataViewOfShard
+	8,   // 5: milvus.proto.view.DataViewOfCollection.data_version:type_name -> milvus.proto.view.DataVersion
+	8,   // 6: milvus.proto.view.DataViewOfCollection.minimum_handoff_data_version:type_name -> milvus.proto.view.DataVersion
+	11,  // 7: milvus.proto.view.DataViewOfShard.partitions:type_name -> milvus.proto.view.DataViewOfPartition
+	13,  // 8: milvus.proto.view.QueryViewOfShard.meta:type_name -> milvus.proto.view.QueryViewMeta
+	16,  // 9: milvus.proto.view.QueryViewOfShard.query_node:type_name -> milvus.proto.view.QueryViewOfQueryNode
+	14,  // 10: milvus.proto.view.QueryViewOfShard.streaming_node:type_name -> milvus.proto.view.QueryViewOfStreamingNode
+	17,  // 11: milvus.proto.view.QueryViewMeta.version:type_name -> milvus.proto.view.QueryViewVersion
+	0,   // 12: milvus.proto.view.QueryViewMeta.state:type_name -> milvus.proto.view.QueryViewState
+	64,  // 13: milvus.proto.view.QueryViewMeta.control:type_name -> milvus.proto.view.QueryViewControl
+	8,   // 14: milvus.proto.view.QueryViewMeta.minimum_handoff_data_version:type_name -> milvus.proto.view.DataVersion
+	15,  // 15: milvus.proto.view.QueryViewOfStreamingNode.partition_stats:type_name -> milvus.proto.view.ClusteredPartitionStats
+	18,  // 16: milvus.proto.view.QueryViewOfQueryNode.partitions:type_name -> milvus.proto.view.QueryViewOfPartition
+	8,   // 17: milvus.proto.view.QueryViewVersion.data_version:type_name -> milvus.proto.view.DataVersion
+	20,  // 18: milvus.proto.view.SyncRequest.views:type_name -> milvus.proto.view.SyncQueryViewsRequest
+	21,  // 19: milvus.proto.view.SyncRequest.close:type_name -> milvus.proto.view.SyncCloseRequest
+	12,  // 20: milvus.proto.view.SyncQueryViewsRequest.query_views:type_name -> milvus.proto.view.QueryViewOfShard
+	23,  // 21: milvus.proto.view.SyncResponse.views:type_name -> milvus.proto.view.SyncQueryViewsResponse
+	24,  // 22: milvus.proto.view.SyncResponse.close:type_name -> milvus.proto.view.SyncCloseResponse
+	26,  // 23: milvus.proto.view.SyncResponse.view_feedback:type_name -> milvus.proto.view.ViewFeedbackReport
+	12,  // 24: milvus.proto.view.SyncQueryViewsResponse.query_views:type_name -> milvus.proto.view.QueryViewOfShard
+	27,  // 25: milvus.proto.view.ViewFeedback.shard_id:type_name -> milvus.proto.view.ShardID
+	25,  // 26: milvus.proto.view.ViewFeedbackReport.shards:type_name -> milvus.proto.view.ViewFeedback
+	1,   // 27: milvus.proto.view.ViewError.code:type_name -> milvus.proto.view.ViewCode
+	17,  // 28: milvus.proto.view.QueryViewIdentity.version:type_name -> milvus.proto.view.QueryViewVersion
+	29,  // 29: milvus.proto.view.QueryRoutingConstraints.excluded_query_views:type_name -> milvus.proto.view.QueryViewIdentity
+	31,  // 30: milvus.proto.view.QueryPlanWorkNode.query_node:type_name -> milvus.proto.view.QueryWorkNode
+	32,  // 31: milvus.proto.view.QueryPlanWorkNode.streaming_node:type_name -> milvus.proto.view.StreamingWorkNode
+	34,  // 32: milvus.proto.view.QueryPlanWorkNode.segment_selection:type_name -> milvus.proto.view.SegmentSelection
+	34,  // 33: milvus.proto.view.QueryPlanWorkNode.sub_selections:type_name -> milvus.proto.view.SegmentSelection
+	2,   // 34: milvus.proto.view.SegmentSelection.mode:type_name -> milvus.proto.view.SegmentSelection.Mode
+	70,  // 35: milvus.proto.view.GetQueryPlanRequest.consistency_level:type_name -> milvus.proto.common.ConsistencyLevel
+	35,  // 36: milvus.proto.view.GetQueryPlanRequest.query_plan_mvcc:type_name -> milvus.proto.view.QueryPlanMVCC
+	71,  // 37: milvus.proto.view.GetQueryPlanRequest.legacy_search_request:type_name -> milvus.proto.internal.SearchRequest
+	72,  // 38: milvus.proto.view.GetQueryPlanRequest.legacy_retrieve_request:type_name -> milvus.proto.internal.RetrieveRequest
+	47,  // 39: milvus.proto.view.GetQueryPlanRequest.statistics_request:type_name -> milvus.proto.view.StatisticsRequest
+	30,  // 40: milvus.proto.view.GetQueryPlanRequest.routing_constraints:type_name -> milvus.proto.view.QueryRoutingConstraints
+	35,  // 41: milvus.proto.view.GetMVCCTimestampResponse.mvcc:type_name -> milvus.proto.view.QueryPlanMVCC
+	46,  // 42: milvus.proto.view.PlannedQuery.plan:type_name -> milvus.proto.view.QueryPlan
+	45,  // 43: milvus.proto.view.PlannedQuery.growing_inline_response:type_name -> milvus.proto.view.GrowingInlineResponse
+	43,  // 44: milvus.proto.view.PlannedQuery.execution_summary:type_name -> milvus.proto.view.ExecutionSummary
+	58,  // 45: milvus.proto.view.PlannedQuery.client_optimize_info:type_name -> milvus.proto.view.QueryPlanClientOptimizeInfo
+	3,   // 46: milvus.proto.view.MirrorExecution.mode:type_name -> milvus.proto.view.MirrorExecution.Mode
+	39,  // 47: milvus.proto.view.MirrorExecution.target:type_name -> milvus.proto.view.PlannedQuery
+	39,  // 48: milvus.proto.view.GetQueryPlanResponse.primary:type_name -> milvus.proto.view.PlannedQuery
+	40,  // 49: milvus.proto.view.GetQueryPlanResponse.mirror:type_name -> milvus.proto.view.MirrorExecution
+	41,  // 50: milvus.proto.view.GetQueryPlanResponse.routing_hints:type_name -> milvus.proto.view.QueryRoutingHints
+	44,  // 51: milvus.proto.view.ExecutionSummary.global_optimizer:type_name -> milvus.proto.view.GlobalOptimizerExecutionSummary
+	49,  // 52: milvus.proto.view.GrowingInlineResponse.statistics_response:type_name -> milvus.proto.view.StatisticsOnViewResponse
+	17,  // 53: milvus.proto.view.QueryPlan.version:type_name -> milvus.proto.view.QueryViewVersion
+	27,  // 54: milvus.proto.view.QueryPlan.shard_id:type_name -> milvus.proto.view.ShardID
+	35,  // 55: milvus.proto.view.QueryPlan.mvcc:type_name -> milvus.proto.view.QueryPlanMVCC
+	33,  // 56: milvus.proto.view.QueryPlan.work_nodes:type_name -> milvus.proto.view.QueryPlanWorkNode
+	71,  // 57: milvus.proto.view.QueryPlan.legacy_search_request:type_name -> milvus.proto.internal.SearchRequest
+	72,  // 58: milvus.proto.view.QueryPlan.legacy_retrieve_request:type_name -> milvus.proto.internal.RetrieveRequest
+	47,  // 59: milvus.proto.view.QueryPlan.statistics_request:type_name -> milvus.proto.view.StatisticsRequest
+	27,  // 60: milvus.proto.view.StatisticsOnViewRequest.shard_id:type_name -> milvus.proto.view.ShardID
+	17,  // 61: milvus.proto.view.StatisticsOnViewRequest.version:type_name -> milvus.proto.view.QueryViewVersion
+	35,  // 62: milvus.proto.view.StatisticsOnViewRequest.mvcc:type_name -> milvus.proto.view.QueryPlanMVCC
+	71,  // 63: milvus.proto.view.SearchOnViewRequest.legacy_req:type_name -> milvus.proto.internal.SearchRequest
+	27,  // 64: milvus.proto.view.SearchOnViewRequest.shard_id:type_name -> milvus.proto.view.ShardID
+	17,  // 65: milvus.proto.view.SearchOnViewRequest.version:type_name -> milvus.proto.view.QueryViewVersion
+	35,  // 66: milvus.proto.view.SearchOnViewRequest.mvcc:type_name -> milvus.proto.view.QueryPlanMVCC
+	34,  // 67: milvus.proto.view.SearchOnViewRequest.segment_selection:type_name -> milvus.proto.view.SegmentSelection
+	34,  // 68: milvus.proto.view.SearchOnViewRequest.sub_selections:type_name -> milvus.proto.view.SegmentSelection
+	60,  // 69: milvus.proto.view.SearchOnViewRequest.execution_options:type_name -> milvus.proto.view.SearchExecutionOptions
+	73,  // 70: milvus.proto.view.SearchOnViewResponse.legacy_results:type_name -> milvus.proto.internal.SearchResults
+	50,  // 71: milvus.proto.view.SearchOnViewStreamRequest.request:type_name -> milvus.proto.view.SearchOnViewRequest
+	53,  // 72: milvus.proto.view.SearchOnViewStreamRequest.interrupt:type_name -> milvus.proto.view.SearchOnViewInterrupt
+	73,  // 73: milvus.proto.view.SearchOnViewStreamResponse.chunk:type_name -> milvus.proto.internal.SearchResults
+	73,  // 74: milvus.proto.view.SearchOnViewStreamResponse.metadata:type_name -> milvus.proto.internal.SearchResults
+	72,  // 75: milvus.proto.view.QueryOnViewRequest.legacy_req:type_name -> milvus.proto.internal.RetrieveRequest
+	27,  // 76: milvus.proto.view.QueryOnViewRequest.shard_id:type_name -> milvus.proto.view.ShardID
+	17,  // 77: milvus.proto.view.QueryOnViewRequest.version:type_name -> milvus.proto.view.QueryViewVersion
+	35,  // 78: milvus.proto.view.QueryOnViewRequest.mvcc:type_name -> milvus.proto.view.QueryPlanMVCC
+	34,  // 79: milvus.proto.view.QueryOnViewRequest.segment_selection:type_name -> milvus.proto.view.SegmentSelection
+	74,  // 80: milvus.proto.view.QueryOnViewResponse.legacy_results:type_name -> milvus.proto.internal.RetrieveResults
+	57,  // 81: milvus.proto.view.QueryPayloadReuse.sub_requests:type_name -> milvus.proto.view.QueryPayloadReuse
+	57,  // 82: milvus.proto.view.QueryPlanClientOptimizeInfo.reused_payloads:type_name -> milvus.proto.view.QueryPayloadReuse
+	59,  // 83: milvus.proto.view.QueryPlanClientOptimizeInfo.search_optimization:type_name -> milvus.proto.view.SearchOptimizationInfo
+	62,  // 84: milvus.proto.view.RPCRequestContext.query_node:type_name -> milvus.proto.view.QueryNodeRequestContext
+	63,  // 85: milvus.proto.view.RPCRequestContext.streaming_node:type_name -> milvus.proto.view.StreamingNodeRequestContext
+	55,  // 86: milvus.proto.view.QueryOnViewStreamRequest.request:type_name -> milvus.proto.view.QueryOnViewRequest
+	66,  // 87: milvus.proto.view.QueryOnViewStreamRequest.interrupt:type_name -> milvus.proto.view.QueryOnViewInterrupt
+	74,  // 88: milvus.proto.view.QueryOnViewStreamResponse.chunk:type_name -> milvus.proto.internal.RetrieveResults
+	74,  // 89: milvus.proto.view.QueryOnViewStreamResponse.metadata:type_name -> milvus.proto.internal.RetrieveResults
+	27,  // 90: milvus.proto.view.QueryViewKey.shard:type_name -> milvus.proto.view.ShardID
+	17,  // 91: milvus.proto.view.QueryViewKey.version:type_name -> milvus.proto.view.QueryViewVersion
+	19,  // 92: milvus.proto.view.ViewSyncService.SyncQueryView:input_type -> milvus.proto.view.SyncRequest
+	36,  // 93: milvus.proto.view.QueryPlanService.GetQueryPlan:input_type -> milvus.proto.view.GetQueryPlanRequest
+	37,  // 94: milvus.proto.view.QueryPlanService.GetMVCCTimestamp:input_type -> milvus.proto.view.GetMVCCTimestampRequest
+	50,  // 95: milvus.proto.view.ViewQueryService.SearchOnView:input_type -> milvus.proto.view.SearchOnViewRequest
+	52,  // 96: milvus.proto.view.ViewQueryService.SearchOnViewStream:input_type -> milvus.proto.view.SearchOnViewStreamRequest
+	55,  // 97: milvus.proto.view.ViewQueryService.QueryOnView:input_type -> milvus.proto.view.QueryOnViewRequest
+	65,  // 98: milvus.proto.view.ViewQueryService.QueryOnViewStream:input_type -> milvus.proto.view.QueryOnViewStreamRequest
+	48,  // 99: milvus.proto.view.ViewQueryService.StatisticsOnView:input_type -> milvus.proto.view.StatisticsOnViewRequest
+	22,  // 100: milvus.proto.view.ViewSyncService.SyncQueryView:output_type -> milvus.proto.view.SyncResponse
+	42,  // 101: milvus.proto.view.QueryPlanService.GetQueryPlan:output_type -> milvus.proto.view.GetQueryPlanResponse
+	38,  // 102: milvus.proto.view.QueryPlanService.GetMVCCTimestamp:output_type -> milvus.proto.view.GetMVCCTimestampResponse
+	51,  // 103: milvus.proto.view.ViewQueryService.SearchOnView:output_type -> milvus.proto.view.SearchOnViewResponse
+	54,  // 104: milvus.proto.view.ViewQueryService.SearchOnViewStream:output_type -> milvus.proto.view.SearchOnViewStreamResponse
+	56,  // 105: milvus.proto.view.ViewQueryService.QueryOnView:output_type -> milvus.proto.view.QueryOnViewResponse
+	67,  // 106: milvus.proto.view.ViewQueryService.QueryOnViewStream:output_type -> milvus.proto.view.QueryOnViewStreamResponse
+	49,  // 107: milvus.proto.view.ViewQueryService.StatisticsOnView:output_type -> milvus.proto.view.StatisticsOnViewResponse
+	100, // [100:108] is the sub-list for method output_type
+	92,  // [92:100] is the sub-list for method input_type
+	92,  // [92:92] is the sub-list for extension type_name
+	92,  // [92:92] is the sub-list for extension extendee
+	0,   // [0:92] is the sub-list for field type_name
 }
 
 func init() { file_view_proto_init() }
@@ -6079,7 +6136,7 @@ func file_view_proto_init() {
 			}
 		}
 		file_view_proto_msgTypes[36].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*GetQueryPlanResponse); i {
+			switch v := v.(*QueryRoutingHints); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -6091,7 +6148,7 @@ func file_view_proto_init() {
 			}
 		}
 		file_view_proto_msgTypes[37].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*ExecutionSummary); i {
+			switch v := v.(*GetQueryPlanResponse); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -6103,7 +6160,7 @@ func file_view_proto_init() {
 			}
 		}
 		file_view_proto_msgTypes[38].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*GlobalOptimizerExecutionSummary); i {
+			switch v := v.(*ExecutionSummary); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -6115,7 +6172,7 @@ func file_view_proto_init() {
 			}
 		}
 		file_view_proto_msgTypes[39].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*GrowingInlineResponse); i {
+			switch v := v.(*GlobalOptimizerExecutionSummary); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -6127,7 +6184,7 @@ func file_view_proto_init() {
 			}
 		}
 		file_view_proto_msgTypes[40].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*QueryPlan); i {
+			switch v := v.(*GrowingInlineResponse); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -6139,7 +6196,7 @@ func file_view_proto_init() {
 			}
 		}
 		file_view_proto_msgTypes[41].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*StatisticsRequest); i {
+			switch v := v.(*QueryPlan); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -6151,7 +6208,7 @@ func file_view_proto_init() {
 			}
 		}
 		file_view_proto_msgTypes[42].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*StatisticsOnViewRequest); i {
+			switch v := v.(*StatisticsRequest); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -6163,7 +6220,7 @@ func file_view_proto_init() {
 			}
 		}
 		file_view_proto_msgTypes[43].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*StatisticsOnViewResponse); i {
+			switch v := v.(*StatisticsOnViewRequest); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -6175,7 +6232,7 @@ func file_view_proto_init() {
 			}
 		}
 		file_view_proto_msgTypes[44].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*SearchOnViewRequest); i {
+			switch v := v.(*StatisticsOnViewResponse); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -6187,7 +6244,7 @@ func file_view_proto_init() {
 			}
 		}
 		file_view_proto_msgTypes[45].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*SearchOnViewResponse); i {
+			switch v := v.(*SearchOnViewRequest); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -6199,7 +6256,7 @@ func file_view_proto_init() {
 			}
 		}
 		file_view_proto_msgTypes[46].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*SearchOnViewStreamRequest); i {
+			switch v := v.(*SearchOnViewResponse); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -6211,7 +6268,7 @@ func file_view_proto_init() {
 			}
 		}
 		file_view_proto_msgTypes[47].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*SearchOnViewInterrupt); i {
+			switch v := v.(*SearchOnViewStreamRequest); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -6223,7 +6280,7 @@ func file_view_proto_init() {
 			}
 		}
 		file_view_proto_msgTypes[48].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*SearchOnViewStreamResponse); i {
+			switch v := v.(*SearchOnViewInterrupt); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -6235,7 +6292,7 @@ func file_view_proto_init() {
 			}
 		}
 		file_view_proto_msgTypes[49].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*QueryOnViewRequest); i {
+			switch v := v.(*SearchOnViewStreamResponse); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -6247,7 +6304,7 @@ func file_view_proto_init() {
 			}
 		}
 		file_view_proto_msgTypes[50].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*QueryOnViewResponse); i {
+			switch v := v.(*QueryOnViewRequest); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -6259,7 +6316,7 @@ func file_view_proto_init() {
 			}
 		}
 		file_view_proto_msgTypes[51].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*QueryPayloadReuse); i {
+			switch v := v.(*QueryOnViewResponse); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -6271,7 +6328,7 @@ func file_view_proto_init() {
 			}
 		}
 		file_view_proto_msgTypes[52].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*QueryPlanClientOptimizeInfo); i {
+			switch v := v.(*QueryPayloadReuse); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -6283,7 +6340,7 @@ func file_view_proto_init() {
 			}
 		}
 		file_view_proto_msgTypes[53].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*SearchOptimizationInfo); i {
+			switch v := v.(*QueryPlanClientOptimizeInfo); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -6295,7 +6352,7 @@ func file_view_proto_init() {
 			}
 		}
 		file_view_proto_msgTypes[54].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*SearchExecutionOptions); i {
+			switch v := v.(*SearchOptimizationInfo); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -6307,7 +6364,7 @@ func file_view_proto_init() {
 			}
 		}
 		file_view_proto_msgTypes[55].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*RPCRequestContext); i {
+			switch v := v.(*SearchExecutionOptions); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -6319,7 +6376,7 @@ func file_view_proto_init() {
 			}
 		}
 		file_view_proto_msgTypes[56].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*QueryNodeRequestContext); i {
+			switch v := v.(*RPCRequestContext); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -6331,7 +6388,7 @@ func file_view_proto_init() {
 			}
 		}
 		file_view_proto_msgTypes[57].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*StreamingNodeRequestContext); i {
+			switch v := v.(*QueryNodeRequestContext); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -6343,7 +6400,7 @@ func file_view_proto_init() {
 			}
 		}
 		file_view_proto_msgTypes[58].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*QueryViewControl); i {
+			switch v := v.(*StreamingNodeRequestContext); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -6355,7 +6412,7 @@ func file_view_proto_init() {
 			}
 		}
 		file_view_proto_msgTypes[59].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*QueryOnViewStreamRequest); i {
+			switch v := v.(*QueryViewControl); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -6367,7 +6424,7 @@ func file_view_proto_init() {
 			}
 		}
 		file_view_proto_msgTypes[60].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*QueryOnViewInterrupt); i {
+			switch v := v.(*QueryOnViewStreamRequest); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -6379,7 +6436,7 @@ func file_view_proto_init() {
 			}
 		}
 		file_view_proto_msgTypes[61].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*QueryOnViewStreamResponse); i {
+			switch v := v.(*QueryOnViewInterrupt); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -6391,6 +6448,18 @@ func file_view_proto_init() {
 			}
 		}
 		file_view_proto_msgTypes[62].Exporter = func(v interface{}, i int) interface{} {
+			switch v := v.(*QueryOnViewStreamResponse); i {
+			case 0:
+				return &v.state
+			case 1:
+				return &v.sizeCache
+			case 2:
+				return &v.unknownFields
+			default:
+				return nil
+			}
+		}
+		file_view_proto_msgTypes[63].Exporter = func(v interface{}, i int) interface{} {
 			switch v := v.(*QueryViewKey); i {
 			case 0:
 				return &v.state
@@ -6424,31 +6493,31 @@ func file_view_proto_init() {
 		(*GetQueryPlanRequest_LegacyRetrieveRequest)(nil),
 		(*GetQueryPlanRequest_StatisticsRequest)(nil),
 	}
-	file_view_proto_msgTypes[39].OneofWrappers = []interface{}{
+	file_view_proto_msgTypes[40].OneofWrappers = []interface{}{
 		(*GrowingInlineResponse_StatisticsResponse)(nil),
 	}
-	file_view_proto_msgTypes[40].OneofWrappers = []interface{}{
+	file_view_proto_msgTypes[41].OneofWrappers = []interface{}{
 		(*QueryPlan_LegacySearchRequest)(nil),
 		(*QueryPlan_LegacyRetrieveRequest)(nil),
 		(*QueryPlan_StatisticsRequest)(nil),
 	}
-	file_view_proto_msgTypes[46].OneofWrappers = []interface{}{
+	file_view_proto_msgTypes[47].OneofWrappers = []interface{}{
 		(*SearchOnViewStreamRequest_Request)(nil),
 		(*SearchOnViewStreamRequest_Interrupt)(nil),
 	}
-	file_view_proto_msgTypes[48].OneofWrappers = []interface{}{
+	file_view_proto_msgTypes[49].OneofWrappers = []interface{}{
 		(*SearchOnViewStreamResponse_Chunk)(nil),
 		(*SearchOnViewStreamResponse_Metadata)(nil),
 	}
-	file_view_proto_msgTypes[55].OneofWrappers = []interface{}{
+	file_view_proto_msgTypes[56].OneofWrappers = []interface{}{
 		(*RPCRequestContext_QueryNode)(nil),
 		(*RPCRequestContext_StreamingNode)(nil),
 	}
-	file_view_proto_msgTypes[59].OneofWrappers = []interface{}{
+	file_view_proto_msgTypes[60].OneofWrappers = []interface{}{
 		(*QueryOnViewStreamRequest_Request)(nil),
 		(*QueryOnViewStreamRequest_Interrupt)(nil),
 	}
-	file_view_proto_msgTypes[61].OneofWrappers = []interface{}{
+	file_view_proto_msgTypes[62].OneofWrappers = []interface{}{
 		(*QueryOnViewStreamResponse_Chunk)(nil),
 		(*QueryOnViewStreamResponse_Metadata)(nil),
 	}
@@ -6458,7 +6527,7 @@ func file_view_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: file_view_proto_rawDesc,
 			NumEnums:      5,
-			NumMessages:   63,
+			NumMessages:   64,
 			NumExtensions: 0,
 			NumServices:   3,
 		},

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -17,6 +18,83 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
+
+func TestStreamHedgeWaitsForVchannelDemand(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		channels := []string{"a", "b", "slow"}
+		planner := &legacyPlanClient{getQueryPlan: func(_ context.Context, vc string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+			id := int64(1 + len(req.GetRoutingConstraints().GetExcludedReplicaIds()))
+			plan := legacyQueryPlan(qviews.ShardID{VChannel: vc, ReplicaID: id}, qviews.NewQueryNode(id))
+			resp := &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}
+			if vc != "slow" {
+				resp.RoutingHints = &viewpb.QueryRoutingHints{HasAlternativeReplica: true}
+			}
+			return resp, nil
+		}}
+		client := newLegacyClient(ViewQueryClientConfig{HedgingConfig: testHedging}, planner, &legacyServiceClient{}, nil).shardClient
+		defer client.Close()
+		params := make([]*shardExecParams, len(channels))
+		opens := make([]atomic.Int64, len(channels))
+		sent := hedgeCount("sent")
+		const setup = 250 * time.Millisecond
+		streams, _, _, err := openVchannelStreams(t.Context(), len(channels),
+			func(ctx context.Context, register func(context.CancelFunc), i int) (queryreducestream.ReduceStream, *ShardPlan, error) {
+				params[i] = planTestQuery().params()
+				params[i].hedgeOp = "query_stream"
+				group, plan, err := streamShard(t.Context(), ctx, register, client, channels[i], params[i],
+					func(ctx context.Context, _ *plannedShard) ([]queryreducestream.ReduceStream, error) {
+						opens[i].Add(1)
+						if channels[i] == "slow" {
+							time.Sleep(4 * time.Second)
+						} else {
+							time.Sleep(setup)
+						}
+						return []queryreducestream.ReduceStream{&fakeQueryStream{ctx: ctx}}, nil
+					})
+				if err != nil {
+					return nil, nil, err
+				}
+				return group[0], plan, nil
+			}, func(s queryreducestream.ReduceStream) { closeStream(t.Context(), s) })
+		require.NoError(t, err)
+		for i, stream := range streams {
+			_, err := stream.Recv()
+			require.ErrorIs(t, err, io.EOF)
+			require.NoError(t, stream.Close())
+			require.EqualValues(t, 1, opens[i].Load())
+			require.False(t, params[i].retryState.extraUsed)
+			if channels[i] != "slow" {
+				key := hedgeKey{channel: channels[i], op: "query_stream", consistency: params[i].consistencyLevel}
+				require.Equal(t, setup, client.hedging.delay(key, 0))
+			}
+		}
+		require.Equal(t, sent, hedgeCount("sent"))
+	})
+}
+
+func TestStreamHedgeResumesRemainingDelay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const setup = 250 * time.Millisecond
+		svc := &legacyServiceClient{queryOnViewStream: func(ctx context.Context, _ qviews.WorkNode, req *viewpb.QueryOnViewRequest) (queryreducestream.ReduceStream, error) {
+			if req.ShardId.ReplicaId == 1 {
+				time.Sleep(setup)
+				return &blockingRetryTestStream{ctx: ctx, entered: make(chan struct{})}, nil
+			}
+			return &fakeQueryStream{ctx: ctx}, nil
+		}}
+		client, plans := hedgingClient(t, svc, true)
+		stream, _, err := client.QueryStream(t.Context(), planTestQuery(), 128)
+		require.NoError(t, err)
+		time.Sleep(4 * time.Second)
+		require.EqualValues(t, 1, plans.Load())
+		start := time.Now()
+		_, err = stream.Recv()
+		require.ErrorIs(t, err, io.EOF)
+		require.Equal(t, testHedging().MinDelay-setup, time.Since(start))
+		require.EqualValues(t, 2, plans.Load())
+		require.NoError(t, stream.Close())
+	})
+}
 
 func TestStreamHedgeFirstOutput(t *testing.T) {
 	for _, query := range []bool{true, false} {

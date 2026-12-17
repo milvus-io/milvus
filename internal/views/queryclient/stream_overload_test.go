@@ -86,7 +86,7 @@ func TestStreamingReceiveOverloadFailover(t *testing.T) {
 					} else {
 						plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: req.GetLegacySearchRequest()}
 					}
-					return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}, HasAlternativeReplica: scenario != "single"}, nil
+					return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}, RoutingHints: &viewpb.QueryRoutingHints{HasAlternativeReplica: scenario != "single"}}, nil
 				}}
 				var queryWorkers []*fakeQueryStream
 				var searchWorkers []*fakeSearchStream

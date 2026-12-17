@@ -19,6 +19,7 @@ type Buffer struct {
 	switchStart                message.MessageID
 	mu                         sync.Mutex
 	floor, through, checkpoint uint64
+	queryThrough               uint64 // Previously proven coverage survives replacement of the empty suffix.
 	emptyAfter, emptyThrough   uint64
 	tail                       []message.ImmutableMessage
 	closed                     bool
@@ -29,12 +30,13 @@ type Buffer struct {
 
 func NewBuffer(recoveredThrough uint64) *Buffer {
 	return &Buffer{
-		queryMVCC:  mvcc.NewReplicaQueryMVCCManager(recoveredThrough),
-		floor:      recoveredThrough,
-		through:    recoveredThrough,
-		checkpoint: recoveredThrough,
-		changed:    make(chan struct{}),
-		cursors:    make(map[*RecoveryCursor]struct{}),
+		queryMVCC:    mvcc.NewReplicaQueryMVCCManager(recoveredThrough),
+		floor:        recoveredThrough,
+		through:      recoveredThrough,
+		queryThrough: recoveredThrough,
+		checkpoint:   recoveredThrough,
+		changed:      make(chan struct{}),
+		cursors:      make(map[*RecoveryCursor]struct{}),
 	}
 }
 
@@ -55,7 +57,8 @@ func (b *Buffer) ObserveEmptyRange(after, through uint64) {
 		return
 	}
 	b.emptyAfter, b.emptyThrough = after, through
-	if b.through >= after {
+	if through := b.effectiveThroughLocked(); through > b.queryThrough {
+		b.queryThrough = through
 		b.notifyLocked()
 	}
 }
@@ -71,7 +74,7 @@ func (b *Buffer) effectiveThroughLocked() uint64 {
 func (b *Buffer) QueryThrough() uint64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.effectiveThroughLocked()
+	return b.queryThrough
 }
 
 // Observe accepts an ordered batch from the scanner. The caller transfers the
@@ -88,6 +91,7 @@ func (b *Buffer) Observe(batch []message.ImmutableMessage, through uint64) {
 	}
 	b.queryMVCC.ObserveReplica(batch, through)
 	b.through = through
+	b.queryThrough = max(b.queryThrough, b.effectiveThroughLocked())
 	b.notifyLocked()
 	b.tail = append(b.tail, batch...)
 	b.truncateLocked()

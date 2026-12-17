@@ -3,6 +3,7 @@ package adaptor
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bytedance/mockey"
@@ -297,6 +298,48 @@ func TestROQueryPlanWaitThrough(t *testing.T) {
 	}
 }
 
+func TestROQueryPlanReadinessBudget(t *testing.T) {
+	for _, stage := range []string{"recovery", "floor"} {
+		t.Run(stage, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w := newQueryReader(t, 100)
+				id := qviews.ShardID{VChannel: replicaVC, ReplicaID: 1}
+				candidate := lb.Candidate{ShardID: id, Recovering: true, Changed: make(chan struct{})}
+				if stage == "floor" {
+					candidate = lb.Candidate{ShardID: id, Target: &qviews.QueryViewVersion{QueryVersion: 1}}
+					view := newQueryShutdownTestView(replicaVC, 1, viewpb.QueryViewState_QueryViewStateUp)
+					lease := &snview.QueryViewLease{Meta: view.Meta, View: view, Release: func() {}}
+					defer mockey.Mock((*snview.SNQueryViewHandler).PinView).Return(lease, nil).Build().UnPatch()
+				}
+				defer mockey.Mock((*snview.SNQueryViewHandler).ListCandidates).Return(lb.Candidates{Shards: []qviews.ShardID{id}}, nil).Build().UnPatch()
+				defer mockey.Mock((*snview.SNQueryViewHandler).InspectCandidate).Return(candidate, nil).Build().UnPatch()
+				req := &viewpb.GetQueryPlanRequest{Vchannel: replicaVC, Mvcc: &viewpb.GetQueryPlanRequest_BarrierMvcc{BarrierMvcc: 120}}
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				start := time.Now()
+				_, err := w.GetQueryPlan(ctx, req)
+				require.True(t, viewerror.AsViewError(err).IsNotPrimary(), "%v", err)
+				require.NoError(t, ctx.Err())
+				require.Equal(t, time.Second, time.Since(start))
+
+				short, stop := context.WithTimeout(ctx, time.Millisecond)
+				defer stop()
+				_, err = w.GetQueryPlan(short, req)
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				done := make(chan error, 1)
+				go func() {
+					_, err := w.GetQueryPlan(ctx, req)
+					done <- err
+				}()
+				synctest.Wait()
+				require.Empty(t, done)
+				cancel()
+				require.ErrorIs(t, <-done, context.Canceled)
+			})
+		})
+	}
+}
+
 func TestROQueryPlanSelection(t *testing.T) {
 	w := newQueryReader(t, 100)
 	defer mockey.Mock((*snview.SNQueryViewHandler).ListCandidates).Return(lb.Candidates{Shards: []qviews.ShardID{{VChannel: replicaVC, ReplicaID: 1}, {VChannel: replicaVC, ReplicaID: 2}}}, nil).Build().UnPatch()
@@ -321,12 +364,12 @@ func TestROQueryPlanSelection(t *testing.T) {
 	req := &viewpb.GetQueryPlanRequest{Vchannel: replicaVC, Mvcc: &viewpb.GetQueryPlanRequest_QueryPlanMvcc{QueryPlanMvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 91, TransformingTimetick: 88}}, Request: &viewpb.GetQueryPlanRequest_StatisticsRequest{StatisticsRequest: &viewpb.StatisticsRequest{}}}
 	resp, err := w.GetQueryPlan(t.Context(), req)
 	require.NoError(t, err)
-	require.True(t, resp.HasAlternativeReplica)
+	require.True(t, resp.GetRoutingHints().GetHasAlternativeReplica())
 	req.RoutingConstraints = &viewpb.QueryRoutingConstraints{ExcludedReplicaIds: []int64{1}}
 	resp, err = w.GetQueryPlan(t.Context(), req)
 	require.NoError(t, err)
 	require.EqualValues(t, 2, resp.Primary.Plan.ShardId.ReplicaId)
-	require.False(t, resp.HasAlternativeReplica)
+	require.Nil(t, resp.GetRoutingHints())
 	req.RoutingConstraints.ExcludedReplicaIds = []int64{1, 2}
 	_, err = w.GetQueryPlan(t.Context(), req)
 	require.True(t, viewerror.AsViewError(err).IsAllCandidatesExcluded())
@@ -439,7 +482,8 @@ func TestROQueryPlanFollowWriterBaseline(t *testing.T) {
 	require.True(t, ok)
 	require.EqualValues(t, 100, pair.GrowingTimetick)
 	require.EqualValues(t, 100, pair.TransformingTimetick)
-	require.EqualValues(t, 100, reader.replicaBuffer.QueryThrough())
+	// The prior proof still covers 200, even though the new barrier is unscanned.
+	require.EqualValues(t, 200, reader.replicaBuffer.QueryThrough())
 	barrier := message.NewRecoveryBarrierMessageBuilderV2().
 		WithHeader(&message.RecoveryBarrierMessageHeader{}).WithBody(&message.RecoveryBarrierMessageBody{}).
 		WithAllVChannel().MustBuildMutable().WithTimeTick(250).IntoImmutableMessage(walimplstest.NewTestMessageID(250))

@@ -410,14 +410,20 @@ message MirrorExecution {
     int64 warmup_timeout_ms = 3;
 }
 
+// QueryRoutingHints carries SN-side advisory routing signals for Proxy.
+// Omitted or zero-valued hints default conservatively.
+message QueryRoutingHints {
+    // Another replica has an eligible retry target. Worker admission may still fail.
+    bool has_alternative_replica = 1;
+}
+
 message GetQueryPlanResponse {
     PlannedQuery primary = 1;
     // Optional secondary execution during handoff warmup.
     // Callers that do not support mirroring (e.g. streaming, statistics)
     // execute primary only.
     MirrorExecution mirror = 2;
-    // Another replica has an eligible retry target. Worker admission may still fail.
-    bool has_alternative_replica = 3;
+    QueryRoutingHints routing_hints = 3;
 }
 
 // Diagnostic facts for the successful execution attempt, never execution controls.

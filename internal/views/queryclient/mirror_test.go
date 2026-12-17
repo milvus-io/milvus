@@ -33,7 +33,7 @@ func mirroredTestPlan(shard qviews.ShardID, req *viewpb.GetQueryPlanRequest) *vi
 	if req.GetLegacyRetrieveRequest() != nil {
 		resp.Primary.Plan.Request = &viewpb.QueryPlan_LegacyRetrieveRequest{LegacyRetrieveRequest: proto.CloneOf(req.GetLegacyRetrieveRequest())}
 	}
-	resp.HasAlternativeReplica = true
+	resp.RoutingHints = &viewpb.QueryRoutingHints{HasAlternativeReplica: true}
 	resp.Primary.Plan.Version.QueryVersion = 1
 	mirror := proto.CloneOf(resp.Primary.Plan)
 	mirror.Version.QueryVersion = 2

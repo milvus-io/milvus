@@ -71,7 +71,10 @@ An unavailable connection, shutdown or lost ownership moves planning to the
 next physical WAL in the snapshot. Only permanent writer failures can trigger
 an assignment error report. The handler records each target before dispatch
 so a concurrent hedge can exclude it and an ordinary retry can prefer another
-WAL even if planning failed. Overload returns immediately to the shard client.
+WAL even if planning failed. An RO that exceeds its one-second wait for
+View recovery or WAL coverage returns `NotPrimary`. The handler tries the
+next route, including the RW, even with hedging disabled or suppressed.
+Overload returns immediately to the shard client.
 Each WAL selects its own eligible QueryView with the same handoff policy and
 request exclusions, independently of the physical WAL rotation.
 
@@ -98,8 +101,10 @@ zero-based ordinals `n`, SN selects the target when `floor(n * mirrorRatio)`
 increases. The default 0.01 selects plans 1, 101, 201 and so on.
 The shard lock orders these decisions before plan construction.
 Neither `primary_only` nor handoff bypass advances the rotation.
-The Phase 1 response is
-`GetQueryPlanResponse { PlannedQuery primary; MirrorExecution mirror; bool has_alternative_replica; }`.
+The Phase 1 response contains `primary`, optional `mirror` and optional
+`routing_hints` of type `QueryRoutingHints`. SN sets
+`routing_hints.has_alternative_replica` only when it finds a retry target.
+Proxy treats an absent envelope or a false hint as no known alternative.
 StreamingNode and Proxy must use the same protocol version during deployment.
 SN resolves MVCC and optimizes the request once. Both plans use that snapshot
 and independent request messages. [Payload restoration](query_plan.md#payload-ownership-and-wire-compatibility)
@@ -186,7 +191,7 @@ can spend one extra attempt on either a hedge or overload failover.
 | Phase | Alternative required | Exclusion for the extra attempt |
 | --- | --- | --- |
 | 1 · `GetQueryPlan` | At least two ready physical WAL replicas (RW or RO) for the PChannel | The current or refusing `(ServerID, WALReplicaID)` in the handler |
-| 2 · Worker execution | The selected plan reports `has_alternative_replica` | The selected QueryView replica in `excluded_replica_ids` |
+| 2 · Worker execution | The selected plan reports `routing_hints.has_alternative_replica` | The selected QueryView replica in `excluded_replica_ids` |
 
 A handoff mirror occupies the Phase 2 speculative execution slot for this shard.
 It suppresses cross-replica execution hedges. If both branches report
@@ -211,29 +216,38 @@ the spent budget.
 With live `proxy.hedging.enabled` and an alternative, Search and Query can
 hedge both planning and execution in batch and Streaming Reduce. Each delay
 is the greater of `proxy.hedging.minDelay` and recent successful P99 for the
-VChannel, operation and consistency level. Planning uses `plan_search` and
+VChannel, operation and consistency level. Each sample measures the winning
+attempt from its own launch to its first result. Time before a hedge starts
+and time spent joining the loser are excluded. Planning uses `plan_search` and
 `plan_query`, keeping its latency and win rates separate from worker fanout.
 Low win rates suppress most hedges while allowing recovery probes.
 
-A Phase 2 hedge replans with the original QueryView replica excluded. If
-two WAL replicas raced during planning, the replan excludes the losing WAL.
-Otherwise it prefers a different WAL and can use the shard's remaining
-Phase 1 slot to hedge a stalled replan. Both planning attempts keep the
-QueryView exclusion. Across all retry rounds, a shard can send at most one
+A Phase 2 hedge replans with the original QueryView replica excluded. It
+excludes the losing WAL only if the planning attempts finished on distinct
+`(ServerID, WALReplicaID)` pairs. Without a distinct loser, the replan
+prefers a different WAL and keeps the winning WAL eligible. If the shard
+still has its Phase 1 slot, it can hedge a stalled replan. Both planning
+attempts keep the QueryView exclusion. Across all retry rounds, a shard can send at most one
 planning hedge and one execution hedge.
 
 Dispatch spends the phase's slot. Each hedge builds a fresh planning request
 with handoff bypassed. If no candidate remains or the first WAL pick is still
-pending, the primary continues alone. The first success cancels and joins its
+pending, the primary continues alone. A local miss before any RPC increments
+`skipped_no_replica`, leaves the slot available for overload failover and
+contributes neither a `sent` count nor a win-rate sample. A remote rejection
+still counts as a dispatch. The first success cancels and joins its
 sibling, even if that sibling reported a terminal error first. If both fail,
 input errors take precedence, followed by other terminal errors, overload
 and retryable failures. Ties keep the primary.
 
 Batch attempts isolate filter-first state and worker responses. Only the
 first successful attempt commits to the reducer. Ordinary streams race through
-setup and their first requested reduced chunk or clean EOF. The winner owns
-the retained plan and subsequent chunked output. The loser is canceled and
-joined. No shard restart or switch is allowed after any output, including
+setup and their first requested reduced chunk or clean EOF. The hedge timer
+runs while opening the primary. Once open, the primary saves the remaining
+delay until the first `Recv`, so other VChannels can finish setup without
+triggering duplicates. Each stream's latency excludes its wait for demand.
+The winner owns the retained plan and subsequent chunked output. The client
+cancels and joins the loser. No shard restart or switch is allowed after any output, including
 metadata. HybridSearch can hedge its shared plan before any sub-search opens.
 Hybrid streams can retry setup but cannot hedge individual sub-searches.
 Retained requery and statistics never hedge.

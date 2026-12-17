@@ -3,6 +3,7 @@ package adaptor
 import (
 	"context"
 	"math"
+	"time"
 
 	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
@@ -148,9 +149,10 @@ func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryP
 }
 
 type queryPlanner struct {
-	views     *snview.SNQueryViewHandler
-	resolve   func(context.Context, *viewpb.GetQueryPlanRequest, string) (*viewpb.QueryPlanMVCC, error)
-	resources interface {
+	recoveryWaitBudget time.Duration
+	views              *snview.SNQueryViewHandler
+	resolve            func(context.Context, *viewpb.GetQueryPlanRequest, string) (*viewpb.QueryPlanMVCC, error)
+	resources          interface {
 		GetQueryReadRuntime(qviews.QueryViewKey) (*queryresource.ReadRuntime, bool)
 	}
 }
@@ -170,11 +172,12 @@ func (p queryPlanner) plan(ctx context.Context, req *viewpb.GetQueryPlanRequest,
 		}
 	})
 	route := lb.RouteRequest{
-		VChannel:      req.GetVchannel(),
-		PartitionIDs:  req.GetPartitionIds(),
-		PrimaryOnly:   req.GetPrimaryOnly(),
-		BypassHandoff: req.GetBypassHandoff() || req.GetStatisticsRequest() != nil || requestIgnoresGrowing(req),
-		Exclusions:    qviews.NewQueryRoutingExclusions(req.GetVchannel(), req.GetRoutingConstraints()),
+		RecoveryWaitBudget: p.recoveryWaitBudget,
+		VChannel:           req.GetVchannel(),
+		PartitionIDs:       req.GetPartitionIds(),
+		PrimaryOnly:        req.GetPrimaryOnly(),
+		BypassHandoff:      req.GetBypassHandoff() || req.GetStatisticsRequest() != nil || requestIgnoresGrowing(req),
+		Exclusions:         qviews.NewQueryRoutingExclusions(req.GetVchannel(), req.GetRoutingConstraints()),
 	}
 	var schemaVersion int32
 	switch request := req.GetRequest().(type) {
@@ -198,8 +201,8 @@ func (p queryPlanner) plan(ctx context.Context, req *viewpb.GetQueryPlanRequest,
 	response, hasAlternative, err := w.queryViewLB.Select(ctx, route, func(lease *snview.QueryViewLease) (*viewpb.GetQueryPlanResponse, error) {
 		return p.buildQueryPlan(ctx, req, route.SchemaVersion, lease, route.Exclusions)
 	})
-	if err == nil {
-		response.HasAlternativeReplica = hasAlternative
+	if err == nil && hasAlternative {
+		response.RoutingHints = &viewpb.QueryRoutingHints{HasAlternativeReplica: true}
 	}
 	return response, err
 }
