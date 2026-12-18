@@ -87,11 +87,16 @@ func TestMemoryNativeBuilderMatchesProto(t *testing.T) {
 	builder := result.materialize(p, id)
 	expectedData := syntheticDataView(p.ConfigForShard(id), data.DataVersion, shard)
 	expectedData.SchemaVersion = data.SchemaVersion
-	expected := qviews.NewQueryViewAtCoordBuilder(10, expectedData, id.VChannel).SetLoadInfoVersion(7).SetAssignments(builder.Assignments()).SetPreparationPriority(p.preparationPriority(id)).Build()
+	rows := make(map[int64]int64)
+	for _, segment := range shard.SegmentsBySize {
+		rows[segment.SegmentID] = segment.RowNum
+	}
+	expected := qviews.NewQueryViewAtCoordBuilder(10, expectedData, id.VChannel).SetSegmentRowCounts(rows).SetLoadInfoVersion(7).SetAssignments(builder.Assignments()).SetPreparationPriority(p.preparationPriority(id)).Build()
 	require.True(t, proto.Equal(expected, builder.Build()))
 	// Metadata maps never alias the protobuf emitted by Build.
 	built := builder.Build()
 	built.QueryNode[0].Partitions[0].SegmentManifestVersions[0] = 999
+	built.QueryNode[0].Partitions[0].SegmentRowCounts[0] = 999
 	built.StreamingNode.PartitionStats[0].Version = 999
 	require.True(t, proto.Equal(expected, builder.Build()))
 }

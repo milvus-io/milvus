@@ -171,10 +171,30 @@ runs on Proxy. The response carries fragments rather than detailed tokens.
 
 Phase 1 can omit unchanged serialized plans/placeholders using
 `GetQueryPlanResponse.client_optimize_info.reused_payloads`.
-`QueryPlanClientOptimizeInfo` also carries optional `SearchOptimizationInfo` for
-client-side filter-first ANN tuning. Both are response metadata, outside the
-reusable QueryPlan and never forwarded to workers. Payload restoration clears
-only the reuse markers and preserves the search optimization inputs.
+The same `QueryPlanClientOptimizeInfo` carries ANN tuning inputs separately
+from the reusable worker plan. After pruning, SN supplies `SearchOptimizationInfo`
+for every non-skipped regular search, including a search with zero sealed
+segments. HybridSearch uses positional `sub_search_optimizations` parallel to
+`sub_reqs`, with empty messages in skipped slots. Payload restoration clears
+only the reuse markers.
+
+Coord publishes physical row counts from the selected DataView statistics in
+`QueryViewOfPartition.segment_row_counts`, parallel to `segment_ids`. A known
+empty segment contributes zero. A partition with incomplete statistics omits
+the array. SN intersects each QN's selection with the search partition scope.
+For a hybrid subrequest it uses the corresponding `sub_selections` entry when
+available, otherwise the worker selection. IDs outside the partition scope
+never change the count. `sealed_segment_count` counts selected segments.
+`sealed_segment_row_counts` is present only if all contributing partitions
+have aligned arrays. Legacy or incomplete views therefore retain the raw
+segment count fallback.
+
+SN resolves the vector dimension and index type from the leased read resources.
+The client uses these inputs for [single-stage and filter-first ANN](query_client.md#filter-first-ann-search)
+and decides eligibility independently for each subrequest. Phase 2 carries
+only the tuned request and execution controls, including positional
+`SubExecutionOptions` on hybrid batch requests.
+
 The client restores only explicitly marked fields from its original immutable
 request. Optimized, replaced or deliberately cleared fields remain authoritative.
 Hybrid sub-request count/index checks prevent accidental cross-request reuse.

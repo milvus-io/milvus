@@ -13,6 +13,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func TestServerSearchOnViewDelegatesAndReleasesTasks(t *testing.T) {
@@ -280,4 +281,19 @@ func TestServerSearchPassesExecutionOptionsAndReleasesOwner(t *testing.T) {
 	require.NoError(t, err)
 	require.Same(t, req.ExecutionOptions, SearchOptions(scheduler.searchTasks))
 	require.Equal(t, 1, provider.searchTasks.releaseCount)
+}
+
+func TestServerHybridRejectsMismatchedSubExecutionOptions(t *testing.T) {
+	provider := &fakeTaskProvider{}
+	scheduler := &fakeScheduler{}
+	req := validSearchRequest()
+	req.LegacyReq = &internalpb.SearchRequest{
+		CollectionID: 10,
+		IsAdvanced:   true,
+		SubReqs:      []*internalpb.SubSearchRequest{{FieldId: 101}, {FieldId: 102}},
+	}
+	req.SubExecutionOptions = []*viewpb.SearchExecutionOptions{{EnableExprCache: true}}
+	_, err := NewServer(provider, scheduler).SearchOnView(t.Context(), req)
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+	require.ErrorContains(t, err, "execution options")
 }

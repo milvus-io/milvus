@@ -20,7 +20,7 @@ func TestManualBalance(t *testing.T) {
 	id := cacheShard(1, 10)
 	dv := qviews.DataVersion{StreamingVersion: 1}
 	publishTestData(c, 1, dv, map[int64]*SegmentDataView{
-		101: {SegmentID: 101, LogicalSize: 10, ManifestVersion: 8, TransformStartAfterTimetick: 55},
+		101: {SegmentID: 101, LogicalSize: 10, RowNum: 6, ManifestVersion: 8, TransformStartAfterTimetick: 55},
 		102: {SegmentID: 102, LogicalSize: 20, ManifestVersion: 9, TransformStartAfterTimetick: 56},
 		201: {SegmentID: 201, LogicalSize: 1000, ManifestVersion: 10},
 	}, &viewpb.DataViewOfShard{Vchannel: id.VChannel, Partitions: []*viewpb.DataViewOfPartition{
@@ -79,6 +79,7 @@ func TestManualBalance(t *testing.T) {
 		for _, partition := range node.Partitions {
 			if node.NodeId == 2 {
 				require.Equal(t, []int64{8}, partition.SegmentManifestVersions)
+				require.Equal(t, []int64{6}, partition.SegmentRowCounts)
 			}
 		}
 	}

@@ -165,6 +165,10 @@ func TestQueryPlanRejectsUnloadedPartitionBeforePruning(t *testing.T) {
 
 func patchQueryReadRuntime(t *testing.T) *mockey.Mocker {
 	t.Helper()
+	info := mockey.Mock((*queryresource.ReadRuntime).SearchOptimizationInfo).To(func(_ *queryresource.ReadRuntime, field int64, count uint32, rows []int64) (*viewpb.SearchOptimizationInfo, error) {
+		return &viewpb.SearchOptimizationInfo{SealedSegmentCount: count, SealedSegmentRowCounts: rows, VectorDim: field}, nil
+	}).Build()
+	t.Cleanup(func() { info.UnPatch() })
 	runtime := &queryresource.ReadRuntime{QueryRuntime: queryresource.NewQueryRuntime()}
 	patch := mockey.Mock((*vchannel.PChannelRecoveryManager).GetQueryReadRuntime).Return(runtime, true).Build()
 	t.Cleanup(func() { patch.UnPatch() })
@@ -441,7 +445,9 @@ func TestQueryPlanSealedSegmentCountRespectsPartitionAndPruning(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			plan := &viewpb.QueryPlan{Request: &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: &internalpb.SearchRequest{PartitionIDs: []int64{1}}}, WorkNodes: []*viewpb.QueryPlanWorkNode{{Node: &viewpb.QueryPlanWorkNode_QueryNode{QueryNode: &viewpb.QueryWorkNode{NodeId: 11}}, SegmentSelection: &viewpb.SegmentSelection{Mode: tc.mode, SegmentIds: tc.ids}}}}
-			require.Equal(t, tc.count, queryPlanSealedSegmentCount(plan, view))
+			count, rows := queryPlanSealedSegmentStats(plan, view, plan.GetLegacySearchRequest().GetPartitionIDs(), -1)
+			require.Equal(t, tc.count, count)
+			require.Nil(t, rows)
 		})
 	}
 }
@@ -477,7 +483,9 @@ func TestQueryPlanSealedSegmentCountWithFullNodeSelection(t *testing.T) {
 					SegmentSelection: selection,
 				}},
 			}
-			require.Equal(t, tc.count, queryPlanSealedSegmentCount(plan, view))
+			count, rows := queryPlanSealedSegmentStats(plan, view, plan.GetLegacySearchRequest().GetPartitionIDs(), -1)
+			require.Equal(t, tc.count, count)
+			require.Nil(t, rows)
 		})
 	}
 }
@@ -512,4 +520,72 @@ func TestQueryPlanFeedbackAdmissionBoundary(t *testing.T) {
 		require.EqualValues(t, 7, samples[qviews.NewShardIDFromQVMeta(meta)].ShardID.ReplicaID)
 		require.EqualValues(t, 1, samples[qviews.NewShardIDFromQVMeta(meta)].RequestCount)
 	})
+}
+func TestSearchOptimizationInfoRejectsIncompleteMetadata(t *testing.T) {
+	missing := merr.WrapErrServiceInternalMsg("missing vector field")
+	defer mockey.Mock((*queryresource.ReadRuntime).SearchOptimizationInfo).Return(nil, missing).Build().UnPatch()
+	for _, search := range []*internalpb.SearchRequest{
+		{FieldId: 101},
+		{IsAdvanced: true, SubReqs: []*internalpb.SubSearchRequest{{Skip: true}, {FieldId: 101}}},
+	} {
+		plan := &viewpb.QueryPlan{Request: &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: search}}
+		info, err := searchOptimizationInfo(plan, &viewpb.QueryViewOfShard{}, &queryresource.ReadRuntime{})
+		require.ErrorIs(t, err, missing)
+		require.Nil(t, info)
+	}
+}
+
+func TestQueryPlanSearchTuningInputs(t *testing.T) {
+	patchQueryReadRuntime(t)
+	view := &viewpb.QueryViewOfShard{
+		Meta: &viewpb.QueryViewMeta{CollectionId: 1, Vchannel: "p_1v0", ReplicaId: 1, Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{StreamingVersion: 1}, QueryVersion: 1}},
+		QueryNode: []*viewpb.QueryViewOfQueryNode{{NodeId: 11, Partitions: []*viewpb.QueryViewOfPartition{
+			{PartitionId: 10, SegmentIds: []int64{1, 2}, SegmentRowCounts: []int64{5, 7}},
+			{PartitionId: 20, SegmentIds: []int64{3, 4}, SegmentRowCounts: []int64{9}},
+		}}},
+	}
+	lease := &snview.QueryViewLease{Meta: view.Meta, View: view, Version: qviews.FromProtoQueryViewVersion(view.Meta.Version), Renew: func() {}, Release: func() {}}
+	defer mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewAtSchema).Return(lease, nil).Build().UnPatch()
+	defer mockey.Mock((*queryresource.QueryRuntime).ResolvePartitions).To(func(_ *queryresource.QueryRuntime, _ uint64, ids []int64) ([]int64, error) { return ids, nil }).Build().UnPatch()
+	defer mockey.Mock(mockey.GetMethod(optimizer.NewNoopGlobalOptimizer(), "OptimizePlan")).To(func(_ context.Context, plan *viewpb.QueryPlan, _ *viewpb.QueryViewOfShard) (*viewpb.GlobalOptimizerExecutionSummary, error) {
+		if plan.GetLegacySearchRequest().GetIsAdvanced() {
+			plan.WorkNodes[0].SubSelections = []*viewpb.SegmentSelection{
+				{Mode: viewpb.SegmentSelection_Include, SegmentIds: []int64{2}},
+				{Mode: viewpb.SegmentSelection_None},
+				{Mode: viewpb.SegmentSelection_Exclude, SegmentIds: []int64{3, 4}},
+				{},
+			}
+		}
+		return nil, nil
+	}).Build().UnPatch()
+	w := &walAdaptorImpl{roWALAdaptorImpl: &roWALAdaptorImpl{availableCtx: context.Background(), lifetime: typeutil.NewLifetime()}, queryViewHandler: &snview.SNQueryViewHandler{}, viewResourceManager: &vchannel.PChannelRecoveryManager{}}
+	planFor := func(search *internalpb.SearchRequest) *viewpb.QueryPlanClientOptimizeInfo {
+		response, err := w.GetQueryPlan(t.Context(), &viewpb.GetQueryPlanRequest{
+			ShardId: qviews.NewShardIDFromQVMeta(view.Meta).IntoProto(),
+			Mvcc:    &viewpb.GetQueryPlanRequest_QueryPlanMvcc{QueryPlanMvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 1}},
+			Request: &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: search},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, response.GetClientOptimizeInfo().GetReusedPayloads())
+		return response.GetClientOptimizeInfo()
+	}
+	info := planFor(&internalpb.SearchRequest{FieldId: 101, PartitionIDs: []int64{10}, IgnoreGrowing: true}).SearchOptimization
+	require.Equal(t, []int64{5, 7}, info.SealedSegmentRowCounts)
+	require.EqualValues(t, 2, info.SealedSegmentCount)
+	empty := planFor(&internalpb.SearchRequest{FieldId: 102, PartitionIDs: []int64{30}, IgnoreGrowing: true}).SearchOptimization
+	require.Zero(t, empty.SealedSegmentCount)
+	require.EqualValues(t, 102, empty.VectorDim)
+	subs := planFor(&internalpb.SearchRequest{IsAdvanced: true, IgnoreGrowing: true, SubReqs: []*internalpb.SubSearchRequest{
+		{FieldId: 101, PartitionIDs: []int64{10}, IgnoreGrowing: true},
+		{Skip: true},
+		{FieldId: 102, IgnoreGrowing: true},
+		{FieldId: 103, IgnoreGrowing: true},
+	}}).SubSearchOptimizations
+	require.Len(t, subs, 4)
+	require.Equal(t, []int64{7}, subs[0].SealedSegmentRowCounts)
+	require.True(t, proto.Equal(&viewpb.SearchOptimizationInfo{}, subs[1]))
+	require.Equal(t, []int64{5, 7}, subs[2].SealedSegmentRowCounts)
+	require.EqualValues(t, 102, subs[2].VectorDim)
+	require.EqualValues(t, 4, subs[3].SealedSegmentCount)
+	require.Nil(t, subs[3].SealedSegmentRowCounts)
 }

@@ -153,3 +153,19 @@ func TestQueryViewBuilderPreservesSegmentTransformStarts(t *testing.T) {
 	require.Equal(t, uint64(40), result.Meta.TransformStartAfterTimetick)
 	require.Equal(t, []int64{4, 3}, result.QueryNode[0].Partitions[0].SegmentManifestVersions)
 }
+func TestQueryViewRowCountsFollowPlacement(t *testing.T) {
+	builder := NewQueryViewAtCoordBuilderFromMetadata(ShardID{ReplicaID: 1, VChannel: "v"}, QueryViewBuilderMetadata{
+		SegmentRowCounts: map[int64]int64{10: 0, 11: 7, 20: 3},
+	}).SetAssignments(map[int64]map[int64][]int64{1: {1: {11, 10}, 2: {20, 21}}})
+	view := builder.Build()
+	node := view.QueryNode[0]
+	require.Equal(t, []int64{7, 0}, node.Partitions[0].SegmentRowCounts)
+	require.Nil(t, node.Partitions[1].SegmentRowCounts)
+	filtered := FilterSelectedSegments(node, &viewpb.SegmentSelection{Mode: viewpb.SegmentSelection_Include, SegmentIds: []int64{10}})
+	require.Equal(t, []int64{0}, filtered.Partitions[0].SegmentRowCounts)
+
+	node.Partitions[1].SegmentRowCounts = []int64{3}
+	moved := NewQueryViewAtCoordBuilderFromView(view).SetAssignments(map[int64]map[int64][]int64{2: {1: {10, 11}, 2: {20}}}).Build()
+	require.Equal(t, []int64{0, 7}, moved.QueryNode[0].Partitions[0].SegmentRowCounts)
+	require.Nil(t, moved.QueryNode[0].Partitions[1].SegmentRowCounts)
+}

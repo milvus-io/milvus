@@ -446,7 +446,7 @@ func TestAdaptiveTwoStageAndRetainedWinner(t *testing.T) {
 				return nil, ctx.Err()
 			}
 		}
-		response := twoStageResponse(shard)
+		response := twoStageResponse(t, shard)
 		response.Plan.WorkNodes = response.Plan.WorkNodes[:1]
 		response.Plan.Mvcc.TransformingTimetick = uint64(shard.ReplicaID * 100)
 		return response, nil

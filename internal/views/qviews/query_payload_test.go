@@ -15,6 +15,7 @@ func TestQueryPlanPayloadRoundTrip(t *testing.T) {
 	for _, hybrid := range []bool{false, true} {
 		input := &internalpb.SearchRequest{PlaceholderGroup: bytes.Repeat([]byte{7}, 1<<20), SerializedExprPlan: []byte("expression"), PartitionIDs: []int64{1}}
 		if hybrid {
+			input.IsAdvanced = true
 			input.SubReqs = []*internalpb.SubSearchRequest{
 				{PlaceholderGroup: bytes.Repeat([]byte{3}, 1<<20), SerializedExprPlan: []byte("unchanged")},
 				{PlaceholderGroup: []byte("BM25 input"), SerializedExprPlan: []byte("before")},
@@ -31,8 +32,12 @@ func TestQueryPlanPayloadRoundTrip(t *testing.T) {
 		want := proto.Clone(optimized)
 		before := proto.Clone(original)
 		plan := &viewpb.QueryPlan{Request: &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: optimized}}
-		info := &viewpb.SearchOptimizationInfo{SealedSegmentCount: 3, VectorDim: 128, IndexType: "HNSW"}
-		response := &viewpb.GetQueryPlanResponse{Plan: plan, ClientOptimizeInfo: &viewpb.QueryPlanClientOptimizeInfo{SearchOptimization: info}}
+		info := &viewpb.SearchOptimizationInfo{SealedSegmentCount: 3, SealedSegmentRowCounts: []int64{0, 10, 200}, VectorDim: 128, IndexType: "HNSW"}
+		metadata := &viewpb.QueryPlanClientOptimizeInfo{SearchOptimization: info}
+		if hybrid {
+			metadata = &viewpb.QueryPlanClientOptimizeInfo{SubSearchOptimizations: []*viewpb.SearchOptimizationInfo{info, {}}}
+		}
+		response := &viewpb.GetQueryPlanResponse{Plan: plan, ClientOptimizeInfo: proto.CloneOf(metadata)}
 		OmitUnchangedQueryPayloads(response, original)
 		require.Less(t, proto.Size(response), 256)
 		wire, err := proto.Marshal(response)
@@ -42,7 +47,7 @@ func TestQueryPlanPayloadRoundTrip(t *testing.T) {
 		require.NoError(t, RestoreQueryPlanPayloads(received, original))
 		require.True(t, proto.Equal(want, received.GetPlan().GetLegacySearchRequest()))
 		require.True(t, proto.Equal(before, original))
-		require.True(t, proto.Equal(info, received.GetClientOptimizeInfo().GetSearchOptimization()))
+		require.True(t, proto.Equal(metadata, received.GetClientOptimizeInfo()))
 		require.Nil(t, received.GetClientOptimizeInfo().GetReusedPayloads())
 	}
 }

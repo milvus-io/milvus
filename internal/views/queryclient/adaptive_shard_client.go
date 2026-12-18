@@ -51,7 +51,7 @@ func (s *shardViewQueryClient) searchWithReplicaSelection(ctx context.Context, r
 	return s.executeAdaptiveShard(ctx, key, req.Req.CollectionID, cfg, func(observation *replicaObservation) *adaptiveShardAttempt {
 		var mu sync.Mutex
 		var responses []*viewpb.SearchOnViewResponse
-		var stage twoStageSearch
+		var stage searchOptimization
 		client := *s
 		client.queryServiceClient = &observedViewQueryService{ViewQueryServiceClient: s.queryServiceClient, observation: observation}
 		return &adaptiveShardAttempt{
@@ -65,14 +65,16 @@ func (s *shardViewQueryClient) searchWithReplicaSelection(ctx context.Context, r
 					}
 				},
 				beforeDispatch: func(ctx context.Context, response *viewpb.GetQueryPlanResponse, shard qviews.ShardID) error {
-					return client.prepareTwoStageSearch(ctx, response, shard, req.TotalChannelNum, &stage)
+					return client.prepareSearchOptimization(ctx, response, shard, req.TotalChannelNum, &stage, nil)
 				},
 				dispatchNode: func(ctx context.Context, node qviews.WorkNode, plan *viewpb.QueryPlan, shard qviews.ShardID) error {
 					response, err := client.queryServiceClient.SearchOnView(ctx, node, &viewpb.SearchOnViewRequest{
-						ExecutionOptions: stage.options, LegacyReq: legacySearchRequestForNode(plan, node),
-						SegmentSelection: qviews.WorkNodeSelection(plan, node).GetSegmentSelection(),
-						SubSelections:    qviews.WorkNodeSelection(plan, node).GetSubSelections(),
-						ShardId:          shard.IntoProto(), Version: plan.Version, Mvcc: plan.GetMvcc(),
+						ExecutionOptions:    stage.options,
+						SubExecutionOptions: stage.subOptions,
+						LegacyReq:           legacySearchRequestForNode(plan, node),
+						SegmentSelection:    qviews.WorkNodeSelection(plan, node).GetSegmentSelection(),
+						SubSelections:       qviews.WorkNodeSelection(plan, node).GetSubSelections(),
+						ShardId:             shard.IntoProto(), Version: plan.Version, Mvcc: plan.GetMvcc(),
 					})
 					if err != nil {
 						return err
@@ -83,7 +85,7 @@ func (s *shardViewQueryClient) searchWithReplicaSelection(ctx context.Context, r
 					if err := merr.Error(response.GetLegacyResults().GetStatus()); err != nil {
 						return err
 					}
-					stage.mergeFeatures(node, response)
+					stage.merge(node, response)
 					mu.Lock()
 					responses = append(responses, response)
 					mu.Unlock()

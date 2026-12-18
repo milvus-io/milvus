@@ -411,6 +411,8 @@ func (e *DirectSegmentTaskExecutor) OpenSearchStream(
 						ScannedRemoteBytes: chunk.ScannedRemoteBytes,
 						ScannedTotalBytes:  chunk.ScannedTotalBytes,
 						FeatureBits:        segments.ColdReadFeatureBit(chunk.ScannedRemoteBytes),
+						IsTopkReduce:       req.GetIsTopkReduce(),
+						IsRecallEvaluation: req.GetIsRecallEvaluation(),
 					}
 					if chunk.IsFirstChunk {
 						res.SealedSegmentIDsSearched = []int64{segID}

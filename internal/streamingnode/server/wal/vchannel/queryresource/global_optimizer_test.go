@@ -233,7 +233,7 @@ func TestGlobalOptimizerBatchesHybridIDFRead(t *testing.T) {
 	defer function.GetManager().Release(collection, key)
 	req := testBM25SearchRequest(t, collection, 101, 102)
 	sub := &internalpb.SubSearchRequest{FieldId: 102, MetricType: metric.BM25, PlaceholderGroup: req.PlaceholderGroup, SerializedExprPlan: req.SerializedExprPlan}
-	hybrid := &internalpb.SearchRequest{CollectionID: collection, IsAdvanced: true, SubReqs: []*internalpb.SubSearchRequest{sub, proto.Clone(sub).(*internalpb.SubSearchRequest)}}
+	hybrid := &internalpb.SearchRequest{CollectionID: collection, IsAdvanced: true, SubReqs: []*internalpb.SubSearchRequest{sub, {Skip: true, FieldId: 102, MetricType: metric.BM25}, proto.Clone(sub).(*internalpb.SubSearchRequest)}}
 	calls := 0
 	patch := mockey.Mock(fakeIDFModule.BuildIDFBatch).To(func(_ fakeIDFModule, _ context.Context, requests []IDFRequest) ([]IDFResult, error) {
 		calls++
@@ -248,6 +248,13 @@ func TestGlobalOptimizerBatchesHybridIDFRead(t *testing.T) {
 	_, err := opt.OptimizeSearch(context.Background(), hybrid)
 	require.NoError(t, err)
 	require.Equal(t, 1, calls)
+	require.True(t, hybrid.SubReqs[1].Skip)
+	require.Empty(t, hybrid.SubReqs[1].SerializedExprPlan)
+	hybrid.SubReqs = hybrid.SubReqs[1:2]
+	result, err := opt.OptimizeSearch(t.Context(), hybrid)
+	require.NoError(t, err)
+	require.True(t, result.Skip)
+	require.Equal(t, 1, calls)
 }
 
 func TestGlobalOptimizerBM25InvalidRequests(t *testing.T) {
@@ -260,6 +267,13 @@ func TestGlobalOptimizerBM25InvalidRequests(t *testing.T) {
 	require.Error(t, err)
 	_, err = opt.OptimizeSearch(context.Background(), &internalpb.SearchRequest{IsAdvanced: true})
 	require.Error(t, err)
+	hybrid := &internalpb.SearchRequest{CollectionID: collection, IsAdvanced: true, SubReqs: []*internalpb.SubSearchRequest{
+		{Skip: true}, {FieldId: 102, MetricType: metric.BM25, PlaceholderGroup: []byte{0xff}},
+	}}
+	before := proto.CloneOf(hybrid)
+	_, err = opt.OptimizeSearch(t.Context(), hybrid)
+	require.Error(t, err)
+	require.True(t, proto.Equal(before, hybrid), "a failed batch must not rewrite skipped or active children")
 	require.NoError(t, opt.OptimizeRetrieve(context.Background(), nil))
 	for _, tc := range []struct {
 		name   string

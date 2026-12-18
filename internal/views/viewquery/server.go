@@ -56,7 +56,7 @@ func (s *Server) SearchOnView(ctx context.Context, req *viewpb.SearchOnViewReque
 	if req.GetLegacyReq().GetIsAdvanced() {
 		result, err = s.executeAdvancedSearch(ctx, req)
 	} else {
-		result, err = s.executeSearch(ctx, req, req.GetLegacyReq(), req.GetSegmentSelection())
+		result, err = s.executeSearch(ctx, req, req.GetLegacyReq(), req.GetSegmentSelection(), req.GetExecutionOptions())
 	}
 	if err != nil {
 		return nil, err
@@ -68,6 +68,9 @@ func (s *Server) executeAdvancedSearch(ctx context.Context, req *viewpb.SearchOn
 	legacyReq := req.GetLegacyReq()
 	if len(req.GetSubSelections()) != 0 && len(req.GetSubSelections()) != len(legacyReq.GetSubReqs()) {
 		return nil, merr.WrapErrServiceInternalMsg("hybrid segment selections do not match subrequests")
+	}
+	if len(req.GetSubExecutionOptions()) != 0 && len(req.GetSubExecutionOptions()) != len(legacyReq.GetSubReqs()) {
+		return nil, merr.WrapErrServiceInternalMsg("hybrid execution options do not match subrequests")
 	}
 	subRequests, err := BuildSubSearchRequests(legacyReq)
 	if err != nil {
@@ -82,7 +85,11 @@ func (s *Server) executeAdvancedSearch(ctx context.Context, req *viewpb.SearchOn
 				results[index] = emptySearchResults(subRequests[index])
 				return nil
 			}
-			result, err := s.executeSearch(groupCtx, req, subRequests[index], subSelection(req, index))
+			options := req.GetExecutionOptions()
+			if len(req.GetSubExecutionOptions()) > 0 && req.GetSubExecutionOptions()[index] != nil {
+				options = req.GetSubExecutionOptions()[index]
+			}
+			result, err := s.executeSearch(groupCtx, req, subRequests[index], subSelection(req, index), options)
 			if err != nil {
 				return err
 			}
@@ -102,7 +109,7 @@ func (s *Server) executeAdvancedSearch(ctx context.Context, req *viewpb.SearchOn
 	return assembleAdvancedSearchResults(results), nil
 }
 
-func (s *Server) executeSearch(ctx context.Context, req *viewpb.SearchOnViewRequest, searchReq *internalpb.SearchRequest, selection *viewpb.SegmentSelection) (retResp *internalpb.SearchResults, retErr error) {
+func (s *Server) executeSearch(ctx context.Context, req *viewpb.SearchOnViewRequest, searchReq *internalpb.SearchRequest, selection *viewpb.SegmentSelection, options *viewpb.SearchExecutionOptions) (retResp *internalpb.SearchResults, retErr error) {
 	totalTimer := workerQueryTotal.Begin()
 	defer totalTimer.EndError(&retErr)
 	acquireTimer := workerQueryAcquire.Begin()
@@ -123,8 +130,8 @@ func (s *Server) executeSearch(ctx context.Context, req *viewpb.SearchOnViewRequ
 		return emptySearchResults(searchReq), nil
 	}
 
-	if req.GetExecutionOptions() != nil {
-		tasks = &SearchTasksWithOptions{SearchSegmentTasks: tasks, Options: req.GetExecutionOptions()}
+	if options != nil {
+		tasks = &SearchTasksWithOptions{SearchSegmentTasks: tasks, Options: options}
 	}
 	executeTimer := workerQueryExecute.Begin()
 	result, err := s.scheduler.Search(ctx, tasks)

@@ -116,6 +116,11 @@ func TestPublishedRecoveryPreservesPartitionStats(t *testing.T) {
 		QueryNode:     []*viewpb.QueryViewOfQueryNode{{NodeId: 10, Partitions: []*viewpb.QueryViewOfPartition{{PartitionId: 2, SegmentIds: []int64{101}, SegmentManifestVersions: []int64{4}}}}},
 	}
 	base := newPublishedRecoveryBase(id, &coordview.PublishedRecovery{View: original})
+	require.True(t, base.shard.SegmentsBySize[0].MissingRowCount)
+	original.QueryNode[0].Partitions[0].SegmentRowCounts = []int64{42}
+	base = newPublishedRecoveryBase(id, &coordview.PublishedRecovery{View: original})
+	require.False(t, base.shard.SegmentsBySize[0].MissingRowCount)
+	require.EqualValues(t, 42, base.shard.SegmentsBySize[0].RowNum)
 	data := &viewpb.DataViewOfCollection{CollectionId: 1, DataVersion: original.Meta.Version.DataVersion, Shards: []*viewpb.DataViewOfShard{shardDataViewToProto(base.shard)}}
 	replacement := qviews.NewQueryViewAtCoordBuilder(1, data, id.VChannel).SetAssignments(map[int64]map[int64][]int64{20: {2: {101}}}).Build()
 	require.Equal(t, original.StreamingNode.PartitionStats, replacement.StreamingNode.PartitionStats)

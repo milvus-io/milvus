@@ -1808,12 +1808,14 @@ func TestExecuteMergedSubTasks_MixedTopK(t *testing.T) {
 	receiverReq, err := mock_segcore.GenQueryRequest(
 		ts.collection.GetCCollection(), ts.segIDs, totalNq, maxTopK, testCollectionID)
 	require.NoError(t, err)
+	receiverReq.Req.IsTopkReduce = true
 	receiver := NewSearchTask(ctx, ts.collection, ts.manager, receiverReq, 1)
 
 	// Second sub-task exists only so subTaskAt(1) can write its result.
 	otherReq, err := mock_segcore.GenQueryRequest(
 		ts.collection.GetCCollection(), ts.segIDs, subTaskNqs[1], subTaskTopks[1], testCollectionID)
 	require.NoError(t, err)
+	otherReq.Req.IsRecallEvaluation = true
 	other := NewSearchTask(ctx, ts.collection, ts.manager, otherReq, 1)
 	other.merged = true
 
@@ -1863,6 +1865,8 @@ func TestExecuteMergedSubTasks_MixedTopK(t *testing.T) {
 		sub := receiver.subTaskAt(i)
 		res := sub.SearchResult()
 		require.NotNil(t, res, "sub %d: result must be populated", i)
+		assert.Equal(t, i == 0, res.GetIsTopkReduce())
+		assert.Equal(t, i == 1, res.GetIsRecallEvaluation())
 		// The shared plan's feature bits reach every merged request whole.
 		assert.Equal(t, uint64(0b101), res.GetFeatureBits()&0b111, "sub %d feature bits", i)
 
