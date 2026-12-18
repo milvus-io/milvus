@@ -33,7 +33,6 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/compaction"
-	"github.com/milvus-io/milvus/internal/datanode/taskcost"
 	binlogio "github.com/milvus-io/milvus/internal/flushcommon/io"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -375,8 +374,7 @@ func TestMixCompactionLOBFailures(t *testing.T) {
 			case "write after successful batch":
 				// Flush each sorted row separately into the same output. Let
 				// the first write through so the writer has a live LOB to discard.
-				budget := mockey.Mock(taskcost.Budget.WriteBufferBytes).Return(int64(1)).Build()
-				defer budget.UnPatch()
+				task.plan.ReadBasisBytes = 1
 				var first *storage.PackedManifestRecordWriter
 				failNext := func(w *storage.PackedManifestRecordWriter, _ storage.Record) bool {
 					if first == nil {
