@@ -962,6 +962,74 @@ INSTANTIATE_TYPED_TEST_SUITE_P(BitmapIndexE2ECheck_Mmap,
                                BitmapIndexTestV6,
                                BitmapType);
 
+TEST(BitmapIndexNaNTest, FloatInNotInAndRangeSkipNaN) {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const std::vector<double> mixed{1.0, nan};
+    const std::vector<double> all_nan{nan, nan};
+
+    auto check_mode = [&](size_t n) {
+        SCOPED_TRACE(n);
+        std::vector<double> data(n);
+        auto valid = std::make_unique<bool[]>(n);
+        for (size_t i = 0; i < n; ++i) {
+            data[i] = static_cast<double>(i + 1);
+            valid[i] = (i != 2);  // row 2 is NULL
+        }
+
+        storage::FileManagerContext ctx;
+        ctx.fieldDataMeta.field_schema.set_data_type(
+            proto::schema::DataType::Double);
+        ctx.fieldDataMeta.field_schema.set_nullable(true);
+        auto index = std::make_shared<index::BitmapIndex<double>>(ctx);
+        index->Build(data.size(), data.data(), valid.get());
+
+        auto in_mixed = index->In(mixed.size(), mixed.data());
+        ASSERT_EQ(in_mixed.size(), n);
+        EXPECT_TRUE(in_mixed[0]);
+        for (size_t i = 1; i < n; ++i) {
+            EXPECT_FALSE(in_mixed[i]) << "row " << i;
+        }
+
+        auto in_all_nan = index->In(all_nan.size(), all_nan.data());
+        for (size_t i = 0; i < n; ++i) {
+            EXPECT_FALSE(in_all_nan[i]) << "row " << i;
+        }
+
+        auto not_in_mixed = index->NotIn(mixed.size(), mixed.data());
+        ASSERT_EQ(not_in_mixed.size(), n);
+        for (size_t i = 0; i < n; ++i) {
+            EXPECT_EQ(not_in_mixed[i], i != 0 && i != 2) << "row " << i;
+        }
+
+        auto not_in_all_nan = index->NotIn(all_nan.size(), all_nan.data());
+        ASSERT_EQ(not_in_all_nan.size(), n);
+        for (size_t i = 0; i < n; ++i) {
+            EXPECT_EQ(not_in_all_nan[i], i != 2) << "row " << i;
+        }
+
+        for (auto op : {OpType::LessThan,
+                        OpType::LessEqual,
+                        OpType::GreaterThan,
+                        OpType::GreaterEqual}) {
+            auto res = index->Range(nan, op);
+            for (size_t i = 0; i < n; ++i) {
+                EXPECT_FALSE(res[i]) << "op=" << op << " row=" << i;
+            }
+        }
+        for (const auto& [lo, hi] : std::vector<std::pair<double, double>>{
+                 {1.0, nan}, {nan, 4.0}, {nan, nan}}) {
+            auto res = index->Range(lo, true, hi, true);
+            for (size_t i = 0; i < n; ++i) {
+                EXPECT_FALSE(res[i]) << "row=" << i;
+            }
+        }
+    };
+
+    // Exercise both BITSET (< 500 distinct keys) and ROARING (>= 500 keys).
+    check_mode(4);
+    check_mode(static_cast<size_t>(DEFAULT_BITMAP_INDEX_BUILD_MODE_BOUND + 5));
+}
+
 TEST(BitmapIndexSharingTest, ValiditySurvivesIndexRelease) {
     const int64_t data[] = {1, 2, 3};
     const bool valid[] = {true, false, true};
@@ -975,4 +1043,17 @@ TEST(BitmapIndexSharingTest, ValiditySurvivesIndexRelease) {
     index.reset();
     EXPECT_EQ(shared->bits->count(), 2);
     EXPECT_FALSE((*shared->bits)[1]);
+}
+
+TEST(BitmapIndexSharingTest, DenseUnionAcrossBlocksAndTail) {
+    std::vector<int64_t> data(1025);
+    for (size_t i = 0; i < data.size(); ++i) data[i] = i % 4;
+    milvus::index::BitmapIndex<int64_t> index;
+    index.Build(data.size(), data.data(), nullptr);
+    const int64_t keys[] = {8, 1, 1, 2, 3};
+    EXPECT_TRUE(index.In(1, keys).none());
+    auto matches = index.In(5, keys);
+    for (size_t i = 0; i < data.size(); ++i) {
+        EXPECT_EQ(bool(matches[i]), i % 4 != 0);
+    }
 }
