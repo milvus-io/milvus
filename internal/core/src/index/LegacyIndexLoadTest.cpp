@@ -16,6 +16,9 @@
 
 #include "storage/AsyncLoadExecutor.h"
 #include "index/test_utils/IndexCacheTestUtils.h"
+#include "index/test_utils/TestArtifactIO.h"
+#include "index/vector/VectorLoadExecution.h"
+#include "folly/system/ThreadName.h"
 
 #include <gtest/gtest.h>
 #include <array>
@@ -1703,6 +1706,67 @@ TEST_F(LegacyIndexLoadTest, MidReadCancellationDrainsThenRetriesSameSlot) {
         reader.reset();
         index.reset();
         EXPECT_TRUE(std::filesystem::is_empty(staging_));
+    }
+}
+
+TEST(VectorLoadExecutionTest, SkipOperationCancelledWhileQueued) {
+    struct CancelOnDispatch : folly::Executor {
+        folly::CancellationSource source;
+
+        void
+        add(folly::Func task) override {
+            source.requestCancellation();
+            task();
+        }
+    } executor;
+    bool called = false;
+    auto task = RunVectorEngineTask(&executor, [&] { called = true; });
+    EXPECT_THROW(folly::coro::blockingWait(folly::coro::co_withCancellation(
+                     executor.source.getToken(), std::move(task))),
+                 SegcoreError);
+    EXPECT_FALSE(called);
+}
+
+TEST(VectorLoadExecutionTest, SyncWarmupReusesCallerAndLazyPinUsesMiddle) {
+    TestArtifactData data;
+    for (bool warmup : {true, false}) {
+        auto cache = TestIndexCacheConfig();
+        if (!warmup) {
+            cache.meta.cache_warmup_policy =
+                CacheWarmupPolicy::CacheWarmupPolicy_Disable;
+        }
+        const auto caller = std::this_thread::get_id();
+        std::thread::id worker;
+        std::string name;
+        auto load = [&](storage::FileSource&,
+                        const storage::LoadOptions&,
+                        bool async,
+                        folly::Executor* executor)
+            -> folly::coro::Task<std::unique_ptr<KnowhereEngine>> {
+            EXPECT_TRUE(async);
+            auto deserialize = [&] {
+                worker = std::this_thread::get_id();
+                name = folly::getCurrentThreadName().value_or("");
+                throw std::runtime_error("deserialize failed");
+            };
+            co_await RunVectorEngineTask(executor, deserialize);
+            co_return nullptr;
+        };
+        auto attempt = [&] {
+            auto slot = CreateVectorSlot(
+                {std::make_shared<TestArtifactSource>(data), true},
+                {},
+                cache,
+                nullptr,
+                load);
+            slot->PinAllCells(nullptr).get();
+        };
+        EXPECT_THROW(attempt(), std::runtime_error);
+        if (warmup) {
+            EXPECT_EQ(worker, caller);
+        } else {
+            EXPECT_TRUE(name.starts_with("MIDD_SEGC_POOL")) << name;
+        }
     }
 }
 

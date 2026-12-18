@@ -538,36 +538,45 @@ func UpdateTieredStorageConfig(params *paramtable.ComponentParam) error {
 	return nil
 }
 
-func InitDiskFileWriterConfig(params *paramtable.ComponentParam) error {
-	mode := params.CommonCfg.DiskWriteMode.GetValue()
-	bufferSize := params.CommonCfg.DiskWriteBufferSizeKb.GetAsUint64()
-	numThreads := params.CommonCfg.DiskWriteNumThreads.GetAsInt()
-	refillPeriodUs := params.CommonCfg.DiskWriteRateLimiterRefillPeriodUs.GetAsInt64()
-	maxBurstKBps := params.CommonCfg.DiskWriteRateLimiterMaxBurstKBps.GetAsInt64()
-	avgKBps := params.CommonCfg.DiskWriteRateLimiterAvgKBps.GetAsInt64()
-	highPriorityRatio := params.CommonCfg.DiskWriteRateLimiterHighPriorityRatio.GetAsInt()
-	middlePriorityRatio := params.CommonCfg.DiskWriteRateLimiterMiddlePriorityRatio.GetAsInt()
-	lowPriorityRatio := params.CommonCfg.DiskWriteRateLimiterLowPriorityRatio.GetAsInt()
-	cMode := C.CString(mode)
-	cBufferSize := C.uint64_t(bufferSize)
-	cNumThreads := C.int(numThreads)
+// Serialize reads with the native apply so a delayed watcher cannot reinstall stale settings.
+var diskFileWriterConfigMu sync.Mutex
+
+func InitDiskFileWriterConfig(ctx context.Context, params *paramtable.ComponentParam) error {
+	diskFileWriterConfigMu.Lock()
+	defer diskFileWriterConfigMu.Unlock()
+
+	cfg := params.QueryNodeCfg.ResolveDiskWriterSettings()
+	cMode := C.CString(cfg.Mode)
 	defer C.free(unsafe.Pointer(cMode))
 	diskWriteRateLimiterConfig := C.CDiskWriteRateLimiterConfig{
-		refill_period_us:      C.int64_t(refillPeriodUs),
-		avg_bps:               C.int64_t(avgKBps * 1024),
-		max_burst_bps:         C.int64_t(maxBurstKBps * 1024),
-		high_priority_ratio:   C.int32_t(highPriorityRatio),
-		middle_priority_ratio: C.int32_t(middlePriorityRatio),
-		low_priority_ratio:    C.int32_t(lowPriorityRatio),
+		refill_period_us:      C.int64_t(cfg.RefillPeriodUs),
+		avg_bps:               C.int64_t(cfg.AvgKBps * 1024),
+		max_burst_bps:         C.int64_t(cfg.MaxBurstKBps * 1024),
+		high_priority_ratio:   C.int32_t(cfg.HighPriorityRatio),
+		middle_priority_ratio: C.int32_t(cfg.MiddlePriorityRatio),
+		low_priority_ratio:    C.int32_t(cfg.LowPriorityRatio),
 	}
 	diskWriteConfig := C.CDiskWriteConfig{
 		mode:                cMode,
-		buffer_size_kb:      cBufferSize,
-		nr_threads:          cNumThreads,
+		buffer_size_kb:      C.uint64_t(cfg.BufferSizeKb),
+		nr_threads:          C.int(cfg.Workers),
 		rate_limiter_config: diskWriteRateLimiterConfig,
 	}
 	status := C.InitDiskFileWriterConfig(diskWriteConfig)
-	return HandleCStatus(&status, "InitDiskFileWriterConfig failed")
+	if err := HandleCStatus(&status, "InitDiskFileWriterConfig failed"); err != nil {
+		return err
+	}
+	mlog.Info(ctx, "QueryNode applied file writer configuration",
+		mlog.String("mode", cfg.Mode),
+		mlog.Uint64("bufferSize", cfg.BufferSizeKb),
+		mlog.Int("requestedWorkers", cfg.Workers),
+		mlog.Int64("refillPeriodUs", cfg.RefillPeriodUs),
+		mlog.Int64("maxBurstKBps", cfg.MaxBurstKBps),
+		mlog.Int64("avgKBps", cfg.AvgKBps),
+		mlog.Int("highPriorityRatio", cfg.HighPriorityRatio),
+		mlog.Int("middlePriorityRatio", cfg.MiddlePriorityRatio),
+		mlog.Int("lowPriorityRatio", cfg.LowPriorityRatio))
+	return nil
 }
 
 // maxStorageReaderThreadPoolSize bounds common.storage.readerThreadPoolSize.

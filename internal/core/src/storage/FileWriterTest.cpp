@@ -48,6 +48,11 @@ namespace milvus::storage {
 
 class FileWriterTestAccessor {
  public:
+    static size_t
+    BufferSize(const FileWriter& writer) {
+        return writer.capacity_;
+    }
+
     static bool
     ShouldFdatasyncOnFinish(const FileWriter& writer) {
         return writer.fdatasync_on_finish_ && !writer.use_direct_io_;
@@ -109,6 +114,22 @@ ReadFile(const std::string& filename) {
 }
 
 }  // namespace
+
+TEST_F(FileWriterTest, BufferedConfigResetsDirectBufferSize) {
+    const CDiskWriteRateLimiterConfig limits{100000, 81920, 327680, -1, -1, -1};
+    ASSERT_EQ(InitDiskFileWriterConfig({"direct", 1024, 0, limits}).error_code,
+              0);
+    EXPECT_EQ(FileWriter::GetMode(), FileWriter::WriteMode::DIRECT);
+    EXPECT_EQ(FileWriter::GetBufferSize(), 1024 * 1024);
+    FileWriter writer((test_dir_ / "high_priority").string(),
+                      io::Priority::HIGH);
+    EXPECT_EQ(FileWriterTestAccessor::BufferSize(writer),
+              FileWriter::GetBufferSize());
+    ASSERT_EQ(
+        InitDiskFileWriterConfig({"buffered", 1024, 0, limits}).error_code, 0);
+    EXPECT_EQ(FileWriter::GetMode(), FileWriter::WriteMode::BUFFERED);
+    EXPECT_EQ(FileWriter::GetBufferSize(), FileWriter::DEFAULT_BUFFER_SIZE);
+}
 
 TEST_F(FileWriterTest, InvalidDiskConfigDoesNotPublishState) {
     const auto previous_mode = FileWriter::GetMode();
@@ -828,6 +849,9 @@ TEST_F(FileWriterTest, RateLimiterAlignmentAndPeriods) {
     // Wait one period to accumulate credits
     std::this_thread::sleep_for(std::chrono::milliseconds(120));
 
+    // Reapplying identical limits must preserve the accrued credits.
+    limiter.Configure(100000, 8192 * 10, 8192 * 40, 1, 1, 1);
+
     // Request 8KB with 4KB alignment → expect a multiple of 4KB, <= 8KB
     size_t allowed = limiter.Acquire(/*bytes*/ 8192,
                                      /*alignment*/ 4096,
@@ -1447,6 +1471,8 @@ TEST_F(FileWriterTest, LocalFileIOConfigurationChanges) {
 
     // Change local file I/O configuration
     LocalFileIOPool::GetInstance().Configure(4);
+
+    EXPECT_EQ(LocalFileIOPool::GetInstance().GetWorkerCount(), 4);
 
     // Verify the change doesn't break functionality
     FileWriter::SetMode(FileWriter::WriteMode::BUFFERED);

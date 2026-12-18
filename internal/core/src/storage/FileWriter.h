@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -62,7 +63,7 @@ class WriteRateLimiter {
                    int64_t max_burst_bps) {
         if (refill_period_us <= 0 || avg_bps <= 0 || max_burst_bps <= 0 ||
             avg_bps > max_burst_bps) {
-            // These come from milvus.yaml via initcore (common.diskWriteRate*),
+            // These come from milvus.yaml via initcore (queryNode.segcore.load.localFileIO.rateLimiter.*),
             // never from a request, so this is a server misconfiguration --
             // ConfigInvalid, the same code storage_c.cpp already uses for a bad
             // write-mode string. InvalidParameter carries InputError, which
@@ -86,22 +87,30 @@ class WriteRateLimiter {
               int32_t middle_priority_ratio,
               int32_t low_priority_ratio) {
         ValidateConfig(refill_period_us, avg_bps, max_burst_bps);
-        std::unique_lock<std::mutex> lock(mutex_);
-        // avoid too small refill period, 1ms is used as the minimum refill period
-        refill_period_us_ = std::max<int64_t>(1000, refill_period_us);
-        refill_bytes_per_period_ = avg_bps * refill_period_us_ / 1000000;
-        if (refill_bytes_per_period_ <= 0) {
-            refill_bytes_per_period_ = 1;
+        refill_period_us = std::max<int64_t>(1000, refill_period_us);
+        const auto refill_bytes =
+            std::max<int64_t>(1, avg_bps * refill_period_us / 1000000);
+        const auto expire_periods = std::max<int64_t>(
+            1, max_burst_bps * refill_period_us / 1000000 / refill_bytes);
+        const std::array<int32_t, 3> ratios = {
+            high_priority_ratio, middle_priority_ratio, low_priority_ratio};
+
+        std::lock_guard lock(mutex_);
+        // Pool resizes and watcher registration also apply the limiter settings.
+        if (refill_period_us_ == refill_period_us &&
+            refill_bytes_per_period_ == refill_bytes &&
+            expire_periods_ == expire_periods &&
+            std::equal(ratios.begin(), ratios.end(), priority_ratio_.begin())) {
+            return;
         }
-        expire_periods_ = max_burst_bps * refill_period_us_ / 1000000 /
-                          refill_bytes_per_period_;
-        if (expire_periods_ <= 0) {
-            expire_periods_ = 1;
-        }
+        refill_period_us_ = refill_period_us;
+        refill_bytes_per_period_ = refill_bytes;
+        expire_periods_ = expire_periods;
         available_bytes_ = 0;
         last_refill_time_ = std::chrono::steady_clock::now();
-        priority_ratio_ = {
-            high_priority_ratio, middle_priority_ratio, low_priority_ratio};
+        for (size_t i = 0; i < ratios.size(); ++i) {
+            priority_ratio_[i].store(ratios[i], std::memory_order_relaxed);
+        }
         LOG_INFO(
             "Disk rate limiter configured with refill_period_us: {}, "
             "refill_bytes_per_period: {},avg_bps: {}, max_burst_bps: {}, "
@@ -121,15 +130,15 @@ class WriteRateLimiter {
     Acquire(size_t bytes,
             size_t alignment_bytes = 1,
             Priority priority = Priority::MIDDLE) {
-        // if priority ratio is <= 0, no rate limit is applied, return the original
-        // bytes
-        if (priority_ratio_[static_cast<int>(priority)] <= 0) {
+        // Disabled priorities read no bucket state. Recheck under the lock
+        // before consuming credit from a possibly reconfigured bucket.
+        const auto& ratio = priority_ratio_[static_cast<size_t>(priority)];
+        if (ratio.load(std::memory_order_relaxed) <= 0) {
             return bytes;
         }
 
-        std::unique_lock<std::mutex> lock(mutex_);
-        // recheck the amplification ratio after taking the lock
-        auto amplification_ratio = priority_ratio_[static_cast<int>(priority)];
+        std::lock_guard lock(mutex_);
+        const auto amplification_ratio = ratio.load(std::memory_order_relaxed);
         if (amplification_ratio <= 0) {
             return bytes;
         }
@@ -177,6 +186,7 @@ class WriteRateLimiter {
 
     size_t
     GetRateLimitPeriod() const {
+        std::lock_guard lock(mutex_);
         return refill_period_us_;
     }
 
@@ -194,12 +204,12 @@ class WriteRateLimiter {
     // if not, the default can still serve as a reasonable "no-limit" fallback.
     int64_t refill_period_us_ = 100000;                       // 100ms
     int64_t refill_bytes_per_period_ = 1024ll * 1024 * 1024;  // 1GB
-    int32_t expire_periods_ = 10;                             // 10 periods
+    int64_t expire_periods_ = 10;                             // 10 periods
     std::chrono::steady_clock::time_point last_refill_time_ =
         std::chrono::steady_clock::now();
     size_t available_bytes_ = 0;
-    std::array<int32_t, 3> priority_ratio_ = {-1, -1, -1};
-    std::mutex mutex_;
+    std::array<std::atomic<int32_t>, 3> priority_ratio_ = {-1, -1, -1};
+    mutable std::mutex mutex_;
 };
 
 }  // namespace io
@@ -252,7 +262,7 @@ class FileWriter {
 
     // static functions for global configuration
     static void
-    SetMode(WriteMode mode);
+    SetMode(WriteMode mode, std::optional<size_t> buffer_size = std::nullopt);
 
     static void
     SetBufferSize(size_t buffer_size);
@@ -305,7 +315,10 @@ class FileWriter {
     // Used by FileWriterTestAccessor to block the sync point deterministically.
     std::function<void()> sync_file_data_hook_for_test_;
 
-    // for global configuration
+    static size_t
+    NormalizeBufferSize(size_t buffer_size);
+
+    static std::mutex config_mutex_;
     static WriteMode
         mode_;  // The write mode, which can be 'buffered' (default) or 'direct'.
     static size_t buffer_size_;
