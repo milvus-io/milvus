@@ -7,6 +7,18 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 )
 
+type failFastQueryPlanKey struct{}
+
+// WithFailFastQueryPlan limits a replan to one pass over the WAL routes.
+func WithFailFastQueryPlan(ctx context.Context) context.Context {
+	return context.WithValue(ctx, failFastQueryPlanKey{}, true)
+}
+
+func FailFastQueryPlan(ctx context.Context) bool {
+	enabled, _ := ctx.Value(failFastQueryPlanKey{}).(bool)
+	return enabled
+}
+
 type queryReplicaKey struct{}
 
 // WithQueryWALReplica routes the growing part of a shard plan to its MVCC source.

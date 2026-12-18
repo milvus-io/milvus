@@ -68,7 +68,8 @@ func (hc *handlerClientImpl) QueryViewClient() QueryViewClient {
 
 // HasAlternativeWALReplica checks non-Strong planning capacity without advancing rotation.
 func (qvc *queryViewClient) HasAlternativeWALReplica(ctx context.Context, vchannel string) bool {
-	return len(qvc.readyRoutes(ctx, funcutil.ToPhysicalChannel(vchannel), false)) >= 2
+	routes := qvc.owner.watcher.GetAllReplicas(ctx, funcutil.ToPhysicalChannel(vchannel))
+	return len(qvc.readyRoutes(routes, false)) >= 2
 }
 
 func (qvc *queryViewClient) GetQueryPlan(ctx context.Context, vchannel string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {

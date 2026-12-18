@@ -5,19 +5,27 @@ import (
 	"io"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/bytedance/mockey"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/resolver"
 	"google.golang.org/grpc/status"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus/internal/streamingnode/client/handler/assignment"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/service/attributes"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/balancer"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/balancer/picker"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/service/discoverer"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/lazygrpc"
+	serviceresolver "github.com/milvus-io/milvus/internal/util/streamingutil/service/resolver"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	worknodehandler "github.com/milvus-io/milvus/internal/views/worknode/handler"
@@ -276,6 +284,14 @@ func (w fakeAssignmentWatcher) HasReplica(ctx context.Context, channel string, n
 }
 
 func (w fakeAssignmentWatcher) Watch(context.Context, string, *types.PChannelInfoAssigned) error {
+	return context.Canceled
+}
+
+func (w fakeAssignmentWatcher) SnapshotReplicas(ctx context.Context, channel string) ([]types.PChannelInfoAssigned, uint64) {
+	return w.GetAllReplicas(ctx, channel), 0
+}
+
+func (w fakeAssignmentWatcher) WatchRevision(context.Context, uint64) error {
 	return context.Canceled
 }
 
@@ -654,26 +670,30 @@ func TestHasAlternativeWALReplica(t *testing.T) {
 	}
 	_, advanced := client.rounds.Load("p0")
 	require.False(t, advanced)
+	candidates := func(ctx context.Context) []types.PChannelInfoAssigned {
+		remaining, _ := client.candidates(ctx, "p0")
+		return remaining
+	}
 	excluding := contextutil.WithExcludedQueryWALReplica(ctx, &routes[0])
-	require.Empty(t, client.candidates(excluding, "p0"))
-	require.Equal(t, routes, client.candidates(ctx, "p0"))
+	require.Empty(t, candidates(excluding))
+	require.Equal(t, routes, candidates(ctx))
 	unavailable = []int64{2, 3}
-	require.Empty(t, client.candidates(excluding, "p0"))
+	require.Empty(t, candidates(excluding))
 	unavailable = nil
 	for _, id := range []int64{3, 2, 3, 2} {
-		remaining := client.candidates(excluding, "p0")
+		remaining := candidates(excluding)
 		require.Len(t, remaining, 2)
 		require.Equal(t, id, remaining[0].Node.ServerID)
 	}
 	previous := contextutil.WithPreviousQueryWALReplica(excluding, &routes[2])
-	require.Equal(t, routes[1:], client.candidates(previous, "p0"))
+	require.Equal(t, routes[1:], candidates(previous))
 	owner.watcher = fakeAssignmentWatcher{assignment: &routes[0]}
 	require.False(t, client.HasAlternativeWALReplica(ctx, "p0_100v0"))
 	for _, other := range []types.PChannelInfoAssigned{
 		{Node: routes[0].Node, Channel: routes[1].Channel},
 		{Node: routes[1].Node, Channel: routes[0].Channel},
 	} {
-		require.Equal(t, routes[:1], client.candidates(contextutil.WithExcludedQueryWALReplica(ctx, &other), "p0"))
+		require.Equal(t, routes[:1], candidates(contextutil.WithExcludedQueryWALReplica(ctx, &other)))
 	}
 }
 
@@ -719,5 +739,103 @@ func TestQueryWALReplicaNoAttemptBeforeServiceReady(t *testing.T) {
 		_, err := client.GetQueryPlan(ctx, "p0_100v0", req)
 		require.Error(t, err)
 		require.Nil(t, attempt.Load())
+	}
+}
+
+func TestFailFastQueryPlanWithoutExcludedWAL(t *testing.T) {
+	routes := queryTestRoutes()
+	failures := []error{status.Error(codes.Unavailable, "gone"), viewerror.NewNotPrimaryError("lag"), viewerror.NewOnShutdownError("closing")}
+	var ids []int64
+	owner := newTestHandlerClient(&fakeQueryPlanServiceClient{getQueryPlan: func(ctx context.Context, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+		id, _ := contextutil.GetPickServerID(ctx)
+		ids = append(ids, id)
+		return nil, failures[id-1]
+	}}, nil, nil)
+	ctx := contextutil.WithFailFastQueryPlan(t.Context())
+	req := &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_BarrierMvcc{BarrierMvcc: 123}}
+	owner.watcher = fakeAssignmentWatcher{}
+	resp, err := owner.QueryViewClient().GetQueryPlan(ctx, "p0_100v0", req)
+	require.Nil(t, resp)
+	require.True(t, viewerror.AsViewError(err).IsAllCandidatesExcluded())
+	require.Empty(t, ids)
+	owner.watcher = fakeAssignmentWatcher{replicas: routes}
+	_, err = owner.QueryViewClient().GetQueryPlan(ctx, "p0_100v0", req)
+	require.ErrorIs(t, err, failures[2])
+	require.Equal(t, []int64{1, 2, 3}, ids)
+}
+
+type queryRouteResolver struct{ serviceresolver.Resolver }
+
+func (*queryRouteResolver) Watch(context.Context, func(discoverer.VersionedState) error) error {
+	panic("unpatched")
+}
+
+func TestQueryPlanWakesOnRouteUpdate(t *testing.T) {
+	for _, scenario := range []string{"move during RPC", "add RO during backoff", "backoff expires", "watcher closed"} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var publish func(discoverer.VersionedState) error
+				defer mockey.Mock((*queryRouteResolver).Watch).To(func(ctx context.Context, cb func(discoverer.VersionedState) error) error {
+					publish = cb
+					<-ctx.Done()
+					return ctx.Err()
+				}).Build().UnPatch()
+				w := assignment.NewWatcher(&queryRouteResolver{})
+				defer w.Close()
+				synctest.Wait()
+				update := func(routes ...types.PChannelInfoAssigned) {
+					var state discoverer.VersionedState
+					for _, r := range routes {
+						node := types.StreamingNodeAssignment{NodeInfo: r.Node}
+						if r.Channel.AccessMode == types.AccessModeRW {
+							node.Channels = map[string]types.PChannelInfo{"p0": r.Channel}
+						} else {
+							node.ReadOnlyChannels = map[string]types.PChannelInfo{"p0": r.Channel}
+						}
+						state.State.Addresses = append(state.State.Addresses, resolver.Address{BalancerAttributes: attributes.WithChannelAssignmentInfo(new(attributes.Attributes), &node)})
+					}
+					assert.NoError(t, publish(state))
+				}
+				routes := queryTestRoutes()
+				update(routes[0])
+				start := time.Now()
+				var ids []int64
+				owner := newTestHandlerClient(&fakeQueryPlanServiceClient{getQueryPlan: func(ctx context.Context, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+					id, _ := contextutil.GetPickServerID(ctx)
+					ids = append(ids, id)
+					if id == 2 || (scenario == "backoff expires" && len(ids) == 2) {
+						return &viewpb.GetQueryPlanResponse{}, nil
+					}
+					if scenario == "move during RPC" {
+						next := routes[1]
+						next.Channel.Term, next.Channel.AccessMode = 10, types.AccessModeRW
+						update(next)
+					}
+					return nil, status.Error(codes.Unavailable, "offline")
+				}}, nil, nil)
+				owner.watcher = w
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				switch scenario {
+				case "add RO during backoff":
+					time.AfterFunc(time.Millisecond, func() { update(routes[0], routes[1]) })
+				case "watcher closed":
+					time.AfterFunc(time.Millisecond, w.Close)
+				}
+				_, err := owner.QueryViewClient().GetQueryPlan(ctx, "p0_100v0", &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_BarrierMvcc{BarrierMvcc: 123}})
+				if scenario == "watcher closed" {
+					require.ErrorIs(t, err, context.Canceled)
+					return
+				}
+				require.NoError(t, err)
+				if scenario == "backoff expires" {
+					require.Equal(t, []int64{1, 1}, ids)
+					require.GreaterOrEqual(t, time.Since(start), 50*time.Millisecond)
+				} else {
+					require.Equal(t, int64(2), ids[len(ids)-1])
+					require.LessOrEqual(t, time.Since(start), time.Millisecond)
+				}
+			})
+		})
 	}
 }

@@ -50,3 +50,11 @@ func TestExcludedQueryWALReplica(t *testing.T) {
 	require.Nil(t, ExcludedQueryWALReplica(ctx))
 	require.Nil(t, QueryWALReplica(hedge))
 }
+
+func TestFailFastQueryPlan(t *testing.T) {
+	ctx := WithPreviousQueryWALReplica(t.Context(), &types.PChannelInfoAssigned{})
+	plan := WithFailFastQueryPlan(ctx)
+	require.True(t, FailFastQueryPlan(plan))
+	require.Nil(t, ExcludedQueryWALReplica(plan))
+	require.False(t, FailFastQueryPlan(ctx))
+}

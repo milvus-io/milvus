@@ -64,6 +64,18 @@ func NewReplicaQueryMVCCManager(checkpoint uint64) *QueryMVCCManager {
 	return cm
 }
 
+// RefreshReplicaAfterDrops replaces the remote seed while the local writer is
+// active. Avoid copying all live channels on checkpoints with no drops, and
+// never hold the reader and writer locks together.
+func (cm *QueryMVCCManager) RefreshReplicaAfterDrops(writer *QueryMVCCManager) {
+	cm.mu.RLock()
+	pending := len(cm.replica.dropped) != 0
+	cm.mu.RUnlock()
+	if pending {
+		cm.SeedReplica(writer.SnapshotAll())
+	}
+}
+
 // SeedReplica takes ownership of an immutable map. A legacy writer supplies
 // no proof for channels whose creation predates the local replay range.
 func (cm *QueryMVCCManager) SeedReplica(through uint64, seed map[string]*viewpb.QueryPlanMVCC) {

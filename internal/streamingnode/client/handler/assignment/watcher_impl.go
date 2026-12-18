@@ -33,6 +33,7 @@ type watcherImpl struct {
 	cancel      context.CancelFunc
 	r           resolver.Resolver
 	cond        syncutil.ContextCond
+	revision    uint64
 	replicas    map[string][]types.PChannelInfoAssigned
 	assignments map[string]types.PChannelInfoAssigned // map pchannel to node.
 }
@@ -78,6 +79,7 @@ func (w *watcherImpl) updateAssignment(state discoverer.VersionedState) {
 		})
 	}
 	w.cond.LockAndBroadcast()
+	w.revision++
 	w.replicas = replicas
 	w.assignments = newAssignments
 	w.cond.L.Unlock()
@@ -94,10 +96,30 @@ func (w *watcherImpl) Get(ctx context.Context, channel string) *types.PChannelIn
 	return nil
 }
 
-func (w *watcherImpl) GetAllReplicas(_ context.Context, channel string) []types.PChannelInfoAssigned {
+func (w *watcherImpl) GetAllReplicas(ctx context.Context, channel string) []types.PChannelInfoAssigned {
+	routes, _ := w.SnapshotReplicas(ctx, channel)
+	return routes
+}
+
+func (w *watcherImpl) SnapshotReplicas(_ context.Context, channel string) ([]types.PChannelInfoAssigned, uint64) {
 	w.cond.L.Lock()
 	defer w.cond.L.Unlock()
-	return slices.Clone(w.replicas[channel])
+	return slices.Clone(w.replicas[channel]), w.revision
+}
+
+func (w *watcherImpl) WatchRevision(ctx context.Context, revision uint64) error {
+	w.cond.L.Lock()
+	for !w.closed && w.revision == revision {
+		if err := w.cond.Wait(ctx); err != nil {
+			return err // Wait unlocks on error.
+		}
+	}
+	closed := w.closed
+	w.cond.L.Unlock()
+	if closed {
+		return context.Canceled
+	}
+	return nil
 }
 
 func (w *watcherImpl) HasReplica(_ context.Context, channel string, serverID, replicaID int64) bool {

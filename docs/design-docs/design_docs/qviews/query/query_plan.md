@@ -110,7 +110,10 @@ Bounded, Session, Eventually and Customized consistency use the largest legacy
 request guarantee as the minimum. `WaitQueryThrough` waits for coverage of
 that floor for up to one second on RO. When either RO readiness wait times
 out with the caller still active, SN returns `NotPrimary` so Proxy can try
-another WAL. Caller cancellation, caller deadlines and replica shutdown keep
+another WAL. For `BarrierMVCC`, the RO waits passively for up to one second
+without asking the writer to `TriggerSync`, so an uncovered barrier on an idle
+writer can fall back via `NotPrimary` to the RW, which calls `EnsureBarrier`.
+Caller cancellation, caller deadlines and replica shutdown keep
 their existing errors. The RO wait budget does not cap optimization or
 `WaitMVCCVisible`. Eventually usually reads immediately. A fixed B waits for
 coverage of B and caps each frontier at B. Explicit pairs pass through

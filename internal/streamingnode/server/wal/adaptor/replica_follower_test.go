@@ -4,6 +4,7 @@ import (
 	"context"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -604,6 +605,55 @@ func (g *migrationCommitGate) MultiSaveAndRemove(ctx context.Context, saves map[
 		}
 	}
 	return g.MetaKv.MultiSaveAndRemove(ctx, saves, removals, preds...)
+}
+
+func TestPromotedWriterRefreshesReaderAfterDrops(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	opener, _, _ := coldReplicaTestOpener(t)
+	cfg := &paramtable.Get().StreamingCfg
+	interval := cfg.WALRecoveryPersistInterval.SwapTempValue("100ms")
+	threshold := cfg.WALRecoveryFlushMessageThreshold.SwapTempValue("1")
+	t.Cleanup(func() {
+		cfg.WALRecoveryPersistInterval.SwapTempValue(interval)
+		cfg.WALRecoveryFlushMessageThreshold.SwapTempValue(threshold)
+	})
+	opener.interceptorBuilders = []interceptors.InterceptorBuilder{timetick.NewInterceptorBuilder()}
+	defer mockey.Mock((*openerAdaptorImpl).determineWALName).Return(message.WALNameTest, nil).Build().UnPatch()
+	channel := types.PChannelInfo{Name: t.Name() + uuid.NewString(), Term: 1, AccessMode: types.AccessModeRW, WALReplicaID: 1}
+	first, err := opener.Open(ctx, &wal.OpenOption{Channel: channel})
+	require.NoError(t, err)
+	original := first.(*walAdaptorImpl)
+	require.NoError(t, original.PrepareHandoff(ctx))
+	require.NoError(t, original.SealHandoff(ctx))
+	reader := original.Demote().(*roWALAdaptorImpl)
+	channel.Term++
+	writer, err := reader.Promote(ctx, channel, func(context.Context) error { return nil })
+	require.NoError(t, err)
+	defer writer.Close()
+	require.Same(t, reader, writer.(*walAdaptorImpl).readSide)
+
+	var lastDrop uint64
+	for id := int64(1); id <= 4; id++ {
+		vc := channel.Name + "_" + strconv.FormatInt(id, 10) + "v0"
+		_, err := writer.Append(ctx, message.NewCreateCollectionMessageBuilderV1().WithVChannel(vc).
+			WithHeader(&message.CreateCollectionMessageHeader{CollectionId: id, PartitionIds: []int64{2}}).
+			WithBody(&msgpb.CreateCollectionRequest{CollectionSchema: &schemapb.CollectionSchema{Name: "test"}}).MustBuildMutable())
+		require.NoError(t, err)
+		drop, err := writer.Append(ctx, message.NewDropCollectionMessageBuilderV1().WithVChannel(vc).
+			WithHeader(&message.DropCollectionMessageHeader{CollectionId: id}).WithBody(&msgpb.DropCollectionRequest{}).MustBuildMutable())
+		require.NoError(t, err)
+		lastDrop = drop.TimeTick
+	}
+	resource.Resource().TimeTickInspector().TriggerSync(channel, true)
+	require.Eventually(t, func() bool {
+		floor, _ := reader.replicaBuffer.Floor()
+		return floor >= lastDrop
+	}, 20*time.Second, 10*time.Millisecond)
+	// An older seed must not replace the complete local snapshot covering Drop.
+	reader.queryMVCC.SeedReplica(lastDrop-1, map[string]*viewpb.QueryPlanMVCC{"stale": {GrowingTimetick: 1}})
+	_, ok := reader.queryMVCC.ReplicaSnapshot("stale", 0)
+	require.False(t, ok)
 }
 
 func TestReplicaWriterRetriesRecoveredCommit(t *testing.T) {
