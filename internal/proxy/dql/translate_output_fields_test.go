@@ -190,6 +190,9 @@ func TestTranslateOutputFields(t *testing.T) {
 	_, _, _, _, _, err = translateOutputFields([]string{"A"}, schema, true)
 	assert.Error(t, err)
 
+	_, _, _, _, _, err = translateOutputFields([]string{"count(**)"}, schema, false)
+	assert.ErrorContains(t, err, "target field ** for aggregation:count does not exist")
+
 	t.Run("enable dynamic schema", func(t *testing.T) {
 		collSchema := &schemapb.CollectionSchema{
 			Name:               "TestTranslateOutputFields",

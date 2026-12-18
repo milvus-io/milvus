@@ -119,6 +119,7 @@ type QueryTask struct {
 	readUsage            *internalpb.QueryReadUsage
 	usageBytes           querymeter.ReadBytes
 	aggregationFieldMap  *agg.AggregationFieldMap
+	resultOrder          *aggregateOrder
 }
 
 // NewQueryTask constructs a query task. The retrieve request carries the
@@ -262,7 +263,7 @@ func validateGroupByFieldSchema(field *schemapb.FieldSchema) error {
 	if field == nil {
 		return merr.WrapErrParameterInvalidMsg("group by field schema is nil")
 	}
-	if !isSupportedGroupByFieldType(field.GetDataType()) {
+	if !isSupportedGroupByFieldType(agg.ProjectionType(field)) {
 		return merr.WrapErrParameterInvalidMsg(
 			"group by field %s has unsupported data type %s", field.GetName(), field.GetDataType().String(),
 		)
@@ -276,7 +277,7 @@ func translateGroupByFieldIds(groupByFieldNames []string, schema *schemapb.Colle
 	}
 
 	fieldNameToSchema := make(map[string]*schemapb.FieldSchema, len(schema.Fields))
-	for _, field := range schema.Fields {
+	for _, field := range typeutil.GetAllFieldSchemas(schema) {
 		fieldNameToSchema[field.Name] = field
 	}
 
@@ -297,8 +298,7 @@ func translateGroupByFieldIds(groupByFieldNames []string, schema *schemapb.Colle
 
 // validateOrderByFieldsWithGroupBy validates that ORDER BY fields are compatible with GROUP BY.
 // When GROUP BY is used, ORDER BY can only reference columns in the GROUP BY clause.
-// ORDER BY on aggregate expressions (e.g., count(*)) is not yet supported and is
-// explicitly rejected. This restriction may be lifted in a future release.
+// Aggregate-result ordering is bound separately, after scalar finalization.
 func validateOrderByFieldsWithGroupBy(
 	orderByFieldSpecs []string,
 	groupByFields []string,
@@ -335,7 +335,7 @@ func validateOrderByFieldsWithGroupBy(
 		parts := strings.Split(spec, ":")
 		fieldName := strings.ToLower(strings.TrimSpace(parts[0]))
 
-		// Reject aggregate expressions — not yet supported
+		// A physical ORDER BY cannot reference a final aggregate.
 		if isAgg, _, _ := agg.MatchAggregationExpression(fieldName); isAgg {
 			return merr.WrapErrParameterInvalidMsg(
 				"ORDER BY on aggregate expression '%s' is not yet supported",
@@ -693,7 +693,7 @@ func (t *QueryTask) createPlanArgs(ctx context.Context, visitorArgs *planparserv
 		metrics.ProxyParseExpressionLatency.WithLabelValues(strconv.FormatInt(paramtable.GetNodeID(), 10), metrics.QueryLabel, metrics.SuccessLabel).Observe(float64(time.Since(start).Microseconds()) / 1000.0)
 	}
 	// parse output fields names
-	originalOuputFields := t.request.GetOutputFields()
+	originalOutputFields := t.request.GetOutputFields()
 	t.translatedOutputFields, t.userOutputFields, t.userDynamicFields, t.userAggregates, _, err = translateOutputFields(t.request.GetOutputFields(), t.schema, false)
 	collectOutputFieldFeatures(t.userDynamicFields, t.translatedOutputFields, t.schema, t.featureSink())
 	collectQueryAggregationFeatures(t.userAggregates, t.featureSink())
@@ -711,26 +711,13 @@ func (t *QueryTask) createPlanArgs(ctx context.Context, visitorArgs *planparserv
 	}
 	t.plan.GetQuery().GroupByFieldIds = groupByFieldsIDs
 	t.GroupByFieldIds = groupByFieldsIDs
-
-	// Validate ORDER BY fields compatibility with GROUP BY
-	// When GROUP BY is used, ORDER BY can only reference groupBy columns or aggregate results
-	if err := validateOrderByFieldsWithGroupBy(
-		t.queryParams.orderByFields,
-		t.queryParams.groupByFields,
-		t.userAggregates,
-	); err != nil {
+	if err := agg.ValidateElementScope(t.schema.CollectionSchema, t.plan.GetQuery()); err != nil {
 		return err
 	}
 
-	// parse order by fields
-	orderByFields, err := translateOrderByFields(t.queryParams.orderByFields, groupByFieldsIDs, t.schema.CollectionSchema)
-	if err != nil {
+	if err := t.bindQueryOrder(); err != nil {
 		return err
 	}
-	t.plan.GetQuery().OrderByFields = orderByFields
-	// Also populate on RetrieveRequest so QN/Delegator can read directly
-	// without re-parsing serialized_expr_plan.
-	t.OrderByFields = orderByFields
 	if agg.HasPercentile(t.Aggregates) {
 		if t.viewQueryClient == nil {
 			return merr.Wrap(merr.ErrServiceUnimplemented, "percentile requires QueryView")
@@ -775,11 +762,14 @@ func (t *QueryTask) createPlanArgs(ctx context.Context, visitorArgs *planparserv
 		emptyOutputFields := make([]UniqueID, 0)
 		t.OutputFieldsId = emptyOutputFields
 		t.plan.OutputFieldIds = emptyOutputFields
-		aggFieldMap, err := agg.NewAggregationFieldMap(originalOuputFields, t.queryParams.groupByFields, t.userAggregates)
-		if err != nil {
-			return merr.WrapErrParameterInvalidMsg(err.Error())
+		if t.resultOrder != nil {
+			t.aggregationFieldMap = t.resultOrder.projection
+		} else {
+			t.aggregationFieldMap, err = agg.NewAggregationFieldMap(originalOutputFields, t.queryParams.groupByFields, t.userAggregates)
+			if err != nil {
+				return merr.WrapErrParameterInvalidMsg(err.Error())
+			}
 		}
-		t.aggregationFieldMap = aggFieldMap
 	} else {
 		outputFieldIDs, err := translateToOutputFieldIDs(t.translatedOutputFields, schema.CollectionSchema)
 		if err != nil {
@@ -994,7 +984,7 @@ func (t *QueryTask) PreExecute(ctx context.Context) error {
 	// Both are safe without a limit, so exempt them from the limit requirement.
 	hasAgg := len(t.userAggregates) > 0
 
-	if userPlanAlwaysTrue && t.Limit == typeutil.Unlimited && !hasAgg {
+	if userPlanAlwaysTrue && queryParams.limit == typeutil.Unlimited && !hasAgg {
 		return merr.WrapErrParameterInvalidMsg("empty expression should be used with limit")
 	}
 
@@ -1323,34 +1313,39 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 		return err
 	}
 
-	// calc_distance: keep the synthetic distance column through the ORDER BY
-	// remap. The ORDER BY pipeline rebuilds FieldsData from this id list
-	// (FieldIDRemapOperator) and would otherwise drop the QueryNode's synthetic
-	// distance column (FieldId common.CalcDistanceFieldID) while PostExecute
-	// still advertises its name in output_fields. Appending it last keeps the
-	// column position aligned with the output_fields order.
-	outputFieldIDs := filterSystemFields(t.GetOutputFieldsId())
-	if t.queryParams.calcDistance != nil {
-		outputFieldIDs = append(outputFieldIDs, common.CalcDistanceFieldID)
-	}
-	pipeline, err := NewQueryPipeline(
-		t.schema.CollectionSchema,
-		t.queryParams.limit,
-		t.queryParams.offset,
-		t.queryParams.reduceType,
-		orderByFields,
-		t.GetGroupByFieldIds(),
-		t.GetAggregates(),
-		t.aggregationFieldMap,
-		outputFieldIDs,
-		func(ctx context.Context, scans []*planpb.Aggregate) (*agg.FinalAggregationResult, error) {
-			return t.readPercentileCandidates(ctx, scans, readUsage)
-		},
-		t.postProcessPlan,
-	)
-	if err != nil {
-		log.Warn(ctx, "fail to create query pipeline", mlog.Err(err))
-		return err
+	var pipeline *QueryPipeline
+	if t.resultOrder != nil {
+		pipeline = buildOrderedAggregatePipeline(t.schema.CollectionSchema, t.queryParams.limit, t.queryParams.offset, t.GetGroupByFieldIds(), t.GetAggregates(), t.resultOrder)
+	} else {
+		// calc_distance: keep the synthetic distance column through the ORDER BY
+		// remap. The ORDER BY pipeline rebuilds FieldsData from this id list
+		// (FieldIDRemapOperator) and would otherwise drop the QueryNode's synthetic
+		// distance column (FieldId common.CalcDistanceFieldID) while PostExecute
+		// still advertises its name in output_fields. Appending it last keeps the
+		// column position aligned with the output_fields order.
+		outputFieldIDs := filterSystemFields(t.GetOutputFieldsId())
+		if t.queryParams.calcDistance != nil {
+			outputFieldIDs = append(outputFieldIDs, common.CalcDistanceFieldID)
+		}
+		pipeline, err = NewQueryPipeline(
+			t.schema.CollectionSchema,
+			t.queryParams.limit,
+			t.queryParams.offset,
+			t.queryParams.reduceType,
+			orderByFields,
+			t.GetGroupByFieldIds(),
+			t.GetAggregates(),
+			t.aggregationFieldMap,
+			outputFieldIDs,
+			func(ctx context.Context, scans []*planpb.Aggregate) (*agg.FinalAggregationResult, error) {
+				return t.readPercentileCandidates(ctx, scans, readUsage)
+			},
+			t.postProcessPlan,
+		)
+		if err != nil {
+			log.Warn(ctx, "fail to create query pipeline", mlog.Err(err))
+			return err
+		}
 	}
 	t.result, err = pipeline.Execute(ctx, toReduceResults)
 	if err != nil {
@@ -1385,7 +1380,10 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 			t.result.OutputFields = append(t.result.OutputFields, t.queryParams.calcDistance.distanceOutputName)
 		}
 	}
-	if !t.reQuery {
+	if t.aggregationFieldMap != nil {
+		// Aggregation has already produced scalar columns in user order.
+		t.result.OutputFields = t.request.GetOutputFields()
+	} else if !t.reQuery {
 		reconstructStructFieldDataForQuery(t.result, t.schema.CollectionSchema)
 	}
 

@@ -49,6 +49,7 @@
 #include "nlohmann/json.hpp"
 #include "nlohmann/json_fwd.hpp"
 #include "pb/plan.pb.h"
+#include "segcore/SegcoreConfig.h"
 #include "pb/schema.pb.h"
 #include "plan/PlanNode.h"
 #include "plan/PlanNodeIdGenerator.h"
@@ -386,6 +387,18 @@ CollectAccessFieldIDs(const proto::plan::PlanNode& plan_node_proto) {
     return field_ids;
 }
 
+// A StructArray contributes one scalar per selected element to aggregation.
+// Keep the physical column type for ordinary projections and ORDER BY.
+static DataType
+AggregationInputType(const SchemaPtr& schema, FieldId id) {
+    const auto& field = (*schema)[id];
+    if (field.get_data_type() == DataType::ARRAY &&
+        GetStructNameForArrayField(field).has_value()) {
+        return field.get_element_type();
+    }
+    return field.get_data_type();
+}
+
 // Helper function to process group_by fields
 void
 ProcessGroupByFields(const proto::plan::QueryPlanNode& query,
@@ -419,13 +432,39 @@ ProcessGroupByFields(const proto::plan::QueryPlanNode& query,
                    "but is:{}",
                    input_field_id);
         auto field_id = FieldId(input_field_id);
-        auto field_type = schema->GetFieldType(field_id);
+        auto field_type = AggregationInputType(schema, field_id);
         auto field_name = schema->GetFieldName(field_id);
         groupingKeys.emplace_back(
             std::make_shared<const expr::FieldAccessTypeExpr>(
                 field_type, field_name, field_id));
         insert_project_field_if_not_exist(field_id, field_name, field_type);
     }
+}
+
+// Only the planner may request this order. Recheck the physical layout here
+// because a worker may see a different schema version or group quota.
+static int64_t
+ExtremaBudget(const proto::plan::QueryPlanNode& query,
+              const SchemaPtr& schema,
+              const proto::plan::Aggregate& aggregate) {
+    const auto k = aggregate.extrema_topk();
+    if (k <= 0 || query.group_by_field_ids_size() != 1 ||
+        query.aggregates_size() != 1 || query.order_by_fields_size() != 0 ||
+        (aggregate.op() != planpb::max && aggregate.op() != planpb::min) ||
+        k > segcore::SegcoreConfig::default_config()
+                .get_max_group_by_groups()) {
+        return 0;
+    }
+    const auto key = FieldId(query.group_by_field_ids(0));
+    const auto value = FieldId(aggregate.field_id());
+    const auto& field = (*schema)[value];
+    if (schema->get_primary_field_id() != key ||
+        schema->GetFieldType(key) != DataType::INT64 || field.is_nullable() ||
+        field.is_element_nullable()) {
+        return 0;
+    }
+    const auto type = AggregationInputType(schema, value);
+    return type == DataType::FLOAT || type == DataType::DOUBLE ? k : 0;
 }
 
 // Helper function to process aggregates
@@ -475,7 +514,7 @@ ProcessAggregates(const proto::plan::QueryPlanNode& query,
                        "positive or zero, but is:{}",
                        input_agg_field_id);
             auto field_id = FieldId(input_agg_field_id);
-            auto field_type = schema->GetFieldType(field_id);
+            auto field_type = AggregationInputType(schema, field_id);
             auto field_name = schema->GetFieldName(field_id);
             auto agg_input = std::make_shared<const expr::FieldAccessTypeExpr>(
                 field_type, field_name, field_id);
@@ -495,6 +534,8 @@ ProcessAggregates(const proto::plan::QueryPlanNode& query,
                 agg_name, std::move(inputs), nullptr);
             aggregates.emplace_back(plan::AggregationNode::Aggregate(call));
             aggregates.back().rawInputTypes_.emplace_back(field_type);
+            aggregates.back().extrema_topk_ =
+                ExtremaBudget(query, schema, aggregate);
             if (aggregate.op() == planpb::percentile) {
                 if (aggregate.input_type() !=
                     static_cast<proto::schema::DataType>(field_type)) {
@@ -520,6 +561,7 @@ ProcessAggregates(const proto::plan::QueryPlanNode& query,
 plan::PlanNodePtr
 BuildProjectAndAggregationNodes(
     const proto::plan::QueryPlanNode& query,
+    const SchemaPtr& schema,
     const std::vector<plan::PlanNodePtr>& sources,
     std::vector<expr::FieldAccessTypeExprPtr> groupingKeys,
     std::vector<std::string> agg_names,
@@ -534,12 +576,20 @@ BuildProjectAndAggregationNodes(
     // filtered rows, so AggregationNode always receives input where
     // size() == number of existing rows (needed for count(*)).
     {
+        std::optional<FieldId> element_field;
+        for (auto id : project_id_list) {
+            if (AggregationInputType(schema, id) != schema->GetFieldType(id)) {
+                element_field = id;
+                break;
+            }
+        }
         plannode = std::make_shared<plan::ProjectNode>(
             milvus::plan::GetNextPlanNodeId(),
             std::move(project_id_list),
             std::move(project_name_list),
             std::move(project_type_list),
-            sources);
+            sources,
+            element_field);
     }
 
     // Build AggregationNode
@@ -1010,6 +1060,7 @@ ProtoParser::RetrievePlanNodeFromProto(
             // Build ProjectNode and AggregationNode
             plannode =
                 BuildProjectAndAggregationNodes(query,
+                                                schema,
                                                 sources,
                                                 std::move(groupingKeys),
                                                 std::move(agg_names),

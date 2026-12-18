@@ -965,6 +965,7 @@ field	milvus.proto.msg.MsgPosition.channel_name
 field	milvus.proto.msg.MsgPosition.msgGroup
 field	milvus.proto.msg.MsgPosition.msgID
 field	milvus.proto.msg.MsgPosition.timestamp
+field	milvus.proto.plan.Aggregate.extrema_topk
 field	milvus.proto.plan.Aggregate.field_id
 field	milvus.proto.plan.Aggregate.input_type
 field	milvus.proto.plan.Aggregate.op

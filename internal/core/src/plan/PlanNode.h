@@ -19,6 +19,7 @@
 #include <stdint.h>
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -319,10 +320,12 @@ class ProjectNode : public PlanNode {
                 std::vector<FieldId>&& field_ids,
                 std::vector<std::string>&& field_names,
                 std::vector<milvus::DataType>&& field_types,
-                std::vector<PlanNodePtr> sources = std::vector<PlanNodePtr>{})
+                std::vector<PlanNodePtr> sources = {},
+                std::optional<FieldId> element_field = std::nullopt)
         : PlanNode(id),
           sources_(std::move(sources)),
           field_ids_(std::move(field_ids)),
+          element_field_(element_field),
           output_type_(std::make_shared<RowType>(std::move(field_names),
                                                  std::move(field_types))) {
     }
@@ -348,6 +351,11 @@ class ProjectNode : public PlanNode {
                            SourceToString());
     }
 
+    std::optional<FieldId>
+    ElementField() const {
+        return element_field_;
+    }
+
     const std::vector<FieldId>&
     FieldsToProject() const {
         return field_ids_;
@@ -356,6 +364,7 @@ class ProjectNode : public PlanNode {
  private:
     const std::vector<PlanNodePtr> sources_;
     const std::vector<FieldId> field_ids_;
+    const std::optional<FieldId> element_field_;
     const RowTypePtr output_type_;
 };
 
@@ -558,6 +567,7 @@ class AggregationNode : public PlanNode {
         DataType resultType_;
         DataType resultElementType_ = DataType::NONE;
         std::shared_ptr<const proto::plan::PercentileScan> percentile_;
+        int64_t extrema_topk_ = 0;
 
         Aggregate(expr::CallExprPtr call) : call_(call) {
         }

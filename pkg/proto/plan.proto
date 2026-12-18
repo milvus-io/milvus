@@ -399,6 +399,9 @@ message Aggregate {
   int64 field_id = 2;
   schema.DataType input_type = 4;
   PercentileScan percentile = 5;
+  // Optional candidate count for MAX DESC or MIN ASC, with one ascending
+  // group key as the tie-breaker. Zero or an unsupported layout disables it.
+  int64 extrema_topk = 6;
 }
 
 // OrderByField specifies a single field for ORDER BY sorting

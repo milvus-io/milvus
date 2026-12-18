@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -1358,6 +1359,104 @@ class ElementFilterRetrieve
  private:
     int64_t saved_batch_size_;
 };
+
+TEST_P(ElementFilterRetrieve, AggregateChildExtrema) {
+    auto schema = std::make_shared<Schema>();
+    const auto score =
+        schema->AddDebugArrayField("items[score]", DataType::FLOAT, false);
+    const auto id = schema->AddDebugField("id", DataType::INT64);
+    schema->set_primary_field_id(id);
+    constexpr int n = 4;
+    auto data = DataGen(schema, n, 42, 0, 1, 3);
+    for (auto& field : *data.raw_->mutable_fields_data()) {
+        if (field.field_id() == score.get()) {
+            auto* rows = field.mutable_scalars()->mutable_array_data();
+            rows->clear_data();
+            for (int i = 0; i < n; ++i) {
+                auto* values = rows->add_data()->mutable_float_data();
+                values->add_data(
+                    i == 0 ? std::numeric_limits<float>::quiet_NaN() : -1.0f);
+                values->add_data(10 + i);
+                values->add_data(100);
+            }
+        } else if (field.field_id() == id.get()) {
+            auto* keys = field.mutable_scalars()->mutable_long_data();
+            keys->clear_data();
+            for (int i = 0; i < n; ++i) {
+                keys->add_data(i);
+            }
+        }
+    }
+
+    std::shared_ptr<SegmentInterface> segment;
+    if (is_sealed()) {
+        segment = CreateSealedWithFieldDataLoaded(schema, data);
+    } else {
+        auto growing = CreateGrowingSegment(schema, empty_index_meta);
+        growing->PreInsert(n);
+        growing->Insert(0,
+                        n,
+                        data.row_ids_.data(),
+                        data.timestamps_.data(),
+                        data.SharedRaw());
+        segment = std::move(growing);
+    }
+
+    proto::plan::PlanNode node;
+    auto* query = node.mutable_query();
+    query->set_limit(-1);
+    query->add_group_by_field_ids(id.get());
+    auto* aggregate = query->add_aggregates();
+    aggregate->set_op(proto::plan::AggregateOp::max);
+    aggregate->set_field_id(score.get());
+    if (use_predicate()) {
+        auto* filter =
+            query->mutable_predicates()->mutable_element_filter_expr();
+        filter->set_struct_name("items");
+        auto* range =
+            filter->mutable_element_expr()->mutable_unary_range_expr();
+        auto* column = range->mutable_column_info();
+        column->set_field_id(score.get());
+        column->set_data_type(proto::schema::DataType::Float);
+        column->set_element_type(proto::schema::DataType::Float);
+        column->set_is_element_level(true);
+        range->set_op(proto::plan::OpType::LessThan);
+        range->mutable_value()->set_float_val(100);
+    }
+
+    // Without a filter all four scores tie at 100. Excluding 100 reverses
+    // which IDs win, so a pre-filter on small IDs would fail this test.
+    for (int budget : {0, 2}) {
+        aggregate->set_extrema_topk(budget);
+        auto plan = ProtoParser(schema).CreateRetrievePlan(node);
+        auto result = segment->Retrieve(nullptr,
+                                        plan.get(),
+                                        1UL << 63,
+                                        INT64_MAX,
+                                        false,
+                                        folly::CancellationToken(),
+                                        0,
+                                        0);
+        ASSERT_EQ(result->fields_data_size(), 2);
+        const auto& ids = result->fields_data(0).scalars().long_data();
+        const auto& scores = result->fields_data(1).scalars().float_data();
+        ASSERT_EQ(ids.data_size(), budget == 0 ? n : budget);
+        ASSERT_EQ(scores.data_size(), ids.data_size());
+        std::set<int64_t> actual;
+        for (int i = 0; i < ids.data_size(); ++i) {
+            actual.insert(ids.data(i));
+            EXPECT_FLOAT_EQ(scores.data(i),
+                            use_predicate() ? 10 + ids.data(i) : 100);
+        }
+        if (budget == 0) {
+            EXPECT_EQ(actual, (std::set<int64_t>{0, 1, 2, 3}));
+        } else if (use_predicate()) {
+            EXPECT_EQ(actual, (std::set<int64_t>{2, 3}));
+        } else {
+            EXPECT_EQ(actual, (std::set<int64_t>{0, 1}));
+        }
+    }
+}
 
 TEST_P(ElementFilterRetrieve, RangeExpr) {
     bool with_sealed = is_sealed();
