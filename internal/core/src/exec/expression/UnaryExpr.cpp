@@ -1665,6 +1665,11 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplForIndex() {
         return res;
     };
     const IndexInnerType& val = value_arg_.GetValue<IndexInnerType>();
+    if (op_type == proto::plan::Equal) {
+        if (auto shared = TrySharedPosting<ReaderType>(val)) {
+            return shared;
+        }
+    }
     auto res = ProcessIndexChunks<T>(execute_sub_batch, val);
     AssertInfo(res->size() == real_batch_size,
                "internal error: expr processed rows {} not equal "

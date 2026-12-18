@@ -300,6 +300,10 @@ TEST(BitmapIndexReaderTest, DenseUnionHandlesMissingAndDuplicateKeys) {
         dynamic_cast<const IScalarPredicateReader<int64_t>*>(reader.get());
     ASSERT_NE(predicate, nullptr);
     const int64_t keys[] = {9, 1, 1, 2, 3};
+    EXPECT_FALSE(predicate->SharedPosting(9));
+    auto posting = predicate->SharedPosting(1);
+    ASSERT_TRUE(posting);
+    EXPECT_EQ(posting, predicate->SharedPosting(1));
     EXPECT_TRUE(predicate->In(0, nullptr).none());
     EXPECT_TRUE(predicate->In(1, keys).none());
     EXPECT_EQ(predicate->In(3, keys).count(), 2);
@@ -307,6 +311,10 @@ TEST(BitmapIndexReaderTest, DenseUnionHandlesMissingAndDuplicateKeys) {
     EXPECT_EQ(hits.count(), 4);
     EXPECT_TRUE(hits[64]);
     EXPECT_EQ(predicate->NotIn(5, keys).count(), 61);
+    reader.reset();
+    index.reset();
+    EXPECT_EQ(posting->count(), 2);
+    EXPECT_TRUE((*posting)[64]);
 }
 
 TEST(BitmapIndexReaderTest, SingleRoaringPostingRequiresExactValidityCoverage) {
@@ -326,6 +334,7 @@ TEST(BitmapIndexReaderTest, SingleRoaringPostingRequiresExactValidityCoverage) {
             dynamic_cast<const IScalarPredicateReader<int64_t>*>(reader.get());
         ASSERT_NE(predicate, nullptr);
         const int64_t keys[] = {9, 1};
+        EXPECT_EQ(bool(predicate->SharedPosting(1)), covers);
         EXPECT_TRUE(predicate->In(1, keys).none());
         EXPECT_EQ(predicate->In(2, keys).count(), 1);
         EXPECT_EQ(predicate->NotIn(2, keys).count(), covers ? 0 : 1);
@@ -567,6 +576,8 @@ TEST(BitmapIndexReaderTest, SinglePostingIgnoresNaN) {
                              .value_type = DataType::DOUBLE});
     const std::array<double, 2> mixed{std::numeric_limits<double>::quiet_NaN(),
                                       1.0};
+    EXPECT_FALSE(reader->SharedPosting(mixed[0]));
+    EXPECT_TRUE(reader->SharedPosting(1.0));
     EXPECT_TRUE(reader->In(1, mixed.data()).none());
     EXPECT_TRUE(reader->In(2, mixed.data()) == valid);
     EXPECT_TRUE(reader->NotIn(1, mixed.data()) == valid);
@@ -587,6 +598,7 @@ TEST(BitmapIndexReaderTest, NaNQueriesFollowIEEE754Semantics) {
     auto check_reader = [&](const BitmapIndexReader<double>& reader) {
         const std::array<double, 2> mixed{1.0, nan};
         const std::array<double, 2> all_nan{nan, nan};
+        EXPECT_FALSE(reader.SharedPosting(nan));
         EXPECT_TRUE(reader.In(mixed.size(), mixed.data()) == row0);
         EXPECT_TRUE(reader.In(all_nan.size(), all_nan.data()) == empty);
         EXPECT_TRUE(reader.NotIn(mixed.size(), mixed.data()) ==

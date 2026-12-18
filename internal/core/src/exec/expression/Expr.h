@@ -2496,6 +2496,27 @@ class SegmentExpr : public Expr {
         return valid_result;
     }
 
+    template <typename T>
+    VectorPtr
+    TrySharedPosting(const T& value) {
+        if (cached_index_chunk_id_ == 0 || num_index_chunk_ != 1) {
+            return nullptr;
+        }
+        auto validity = FullIndexValidity();
+        if (!validity) {
+            return nullptr;
+        }
+        auto posting = PredicateReader<T>()->SharedPosting(value);
+        if (!posting) {
+            return nullptr;
+        }
+        AssertInfo(posting->size() == active_count_, "unexpected posting size");
+        auto result = std::make_shared<ColumnVector>(std::move(posting),
+                                                     std::move(*validity));
+        current_index_chunk_pos_ += active_count_;
+        return result;
+    }
+
     // Partial batches, element coordinates and cache flights retain their
     // existing ownership and slicing protocol.
     std::optional<BitmapValidity>

@@ -297,6 +297,21 @@ class BitmapIndexReaderImplCommon : public BitmapIndexReader<T> {
         return InStorage(*pin, n, values);
     }
 
+    std::shared_ptr<const TargetBitmap>
+    SharedPosting(const T& value) const override {
+        const auto& pin = GetStorage();
+        if constexpr (std::is_same_v<Posting, TargetBitmap>) {
+            const auto it = FindPosting(*pin, value);
+            if (it != pin->postings.end()) {
+                return {pin, &it->second};
+            }
+        } else if (pin->single_posting_covers_valid_rows &&
+                   FindPosting(*pin, value) != pin->postings.end()) {
+            return {pin, &pin->options.valid_bitset};
+        }
+        return nullptr;
+    }
+
     TargetBitmap
     NotIn(size_t n, const T* values) const override {
         const auto& pin = GetStorage();

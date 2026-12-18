@@ -976,6 +976,11 @@ PhyTermFilterExpr::ExecVisitorImplForIndex() {
             TargetBitmap(real_batch_size, false),
             TargetBitmap(real_batch_size, true));
     }
+    if (args->values_.size() == 1) {
+        if (auto shared = TrySharedPosting<ReaderType>(args->values_.front())) {
+            return shared;
+        }
+    }
     auto res = ProcessIndexChunks<ReaderType>(execute_sub_batch, args->values_);
     AssertInfo(res->size() == real_batch_size,
                "internal error: expr processed rows {} not equal "
@@ -1021,6 +1026,11 @@ PhyTermFilterExpr::ExecVisitorImplForIndex<bool>() {
         return std::make_shared<ColumnVector>(
             TargetBitmap(real_batch_size, false),
             TargetBitmap(real_batch_size, true));
+    }
+    if (args->values_.size() == 1) {
+        if (auto shared = TrySharedPosting<bool>(bool(args->values_.front()))) {
+            return shared;
+        }
     }
     auto res = ProcessIndexChunks<bool>(execute_sub_batch, args->values_);
     return res;

@@ -64,7 +64,7 @@ PhyConjunctFilterExpr::BuildActiveBitmap(const ColumnVectorPtr& vec) {
     //   can stop. A NULL row can still become TRUE (NULL OR TRUE = TRUE),
     //   so null-rejection does not shrink the active set for OR.
     const size_t size = vec->size();
-    const auto* data = static_cast<const uint64_t*>(vec->GetRawData());
+    const auto* data = vec->BitmapWords();
     TargetBitmap active(size);
     for (size_t i = 0; i < active.size_in_elements(); ++i) {
         const auto valid = vec->ValidityWord(i);
