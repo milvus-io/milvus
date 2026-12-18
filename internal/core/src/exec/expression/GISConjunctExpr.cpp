@@ -99,12 +99,6 @@ GISGroupState::~GISGroupState() {
 PhyGISCoarseConjunctExpr::CoarseOutcome
 PhyGISCoarseConjunctExpr::RunRTreeQuery(GISGroupState::Pred& p) {
     if (spatial_reader_ == nullptr) {
-        auto req = MakeIndexRequirement(RequiredReader::Spatial);
-        req.value_type = DataType::GEOMETRY;
-        SelectAndCreateIndexReader(req);
-        exec_path_ = ExprExecPath::RawData;
-    }
-    if (spatial_reader_ == nullptr) {
         // Degrade to an all-set coarse: results stay correct (Refine still
         // evaluates the exact predicate) but this segment loses R-Tree pruning.
         // The caller aggregates this across the group's predicates and warns
@@ -161,10 +155,12 @@ PhyGISCoarseConjunctExpr::RunRTreeQuery(GISGroupState::Pred& p) {
 
 void
 PhyGISCoarseConjunctExpr::Eval(EvalCtx& context, VectorPtr& result) {
-    // Join this leaf's prefetch before RunRTreeQuery selects the spatial entry.
+    // Join this leaf's prefetch before RunRTreeQuery reads spatial_reader_.
     WaitPrefetch();
+    EnsureExecPathDetermined();
     auto real_batch_size = NextBatchSize();
     if (real_batch_size == 0) {
+        EnsureExplainDecisionRecorded();
         result = nullptr;
         return;
     }
@@ -200,11 +196,23 @@ PhyGISCoarseConjunctExpr::Eval(EvalCtx& context, VectorPtr& result) {
             } else {
                 cand |= p.coarse;
             }
-            // p.coarse has been merged into cand and is never read again; the
-            // Refine node consumes the combined coarse_candidates, not the
-            // per-predicate bitmaps. Release it now so we don't hold one extra
-            // active_count_-bit bitmap per predicate for the whole query life.
+            // Release p.coarse immediately so we never hold N segment-wide
+            // bitmaps in memory across the predicate loop or query lifetime.
             p.coarse = TargetBitmap{};
+        }
+        coarse_index_degraded_ = (unusable_index > 0 || short_index > 0);
+        EnsureExplainDecisionRecorded();
+        if (explain_ != nullptr && st_->explain_used_index) {
+            for (auto& p : st_->preds) {
+                if (p.expr_id != 0) {
+                    if (p.explain_slot != nullptr) {
+                        ExplainRecorder::AddSlotPhase1IdxScan(p.explain_slot,
+                                                              active_count_);
+                    } else {
+                        explain_->AddPhase1IdxScan(p.expr_id, active_count_);
+                    }
+                }
+            }
         }
         // One log per segment per query (this block is guarded by coarse_done),
         // NOT one per predicate. The unusable-index case is unexpected and
@@ -358,6 +366,8 @@ PhyGISRefineConjunctExpr::PrefetchRawData() {
 void
 PhyGISRefineConjunctExpr::Eval(EvalCtx& context, VectorPtr& result) {
     WaitPrefetch();
+    EnsureExecPathDetermined();
+    EnsureExplainDecisionRecorded();
     auto real_batch_size = NextBatchSize();
     if (real_batch_size == 0) {
         result = nullptr;
@@ -413,11 +423,42 @@ PhyGISRefineConjunctExpr::Eval(EvalCtx& context, VectorPtr& result) {
             preps.emplace_back(qctx, qgeoms.back());
         }
 
+        // shared_ptr: an in-flight query keeps the published cache snapshot
+        // alive across a concurrent sealed-segment reopen/drop.
+        auto geometry_cache = segment_->GetGeometryCache(st_->field_id);
+        const bool track_explain = explain_ != nullptr;
+        std::vector<int64_t> in_cnt;
+        std::vector<int64_t> out_cnt;
+        if (track_explain) {
+            const size_t n = st_->preds.size();
+            in_cnt.assign(n, 0);
+            out_cnt.assign(n, 0);
+        }
+
+        auto record_invalid_row = [&]() {
+            if (!track_explain || st_->preds.empty()) {
+                return;
+            }
+            if (st_->is_and) {
+                ++in_cnt[0];
+            } else {
+                for (size_t j = 0; j < st_->preds.size(); ++j) {
+                    ++in_cnt[j];
+                }
+            }
+        };
+
         auto eval_all = [&](const Geometry& left) -> bool {
             bool bit = st_->is_and;
             for (size_t j = 0; j < st_->preds.size(); ++j) {
+                if (track_explain) {
+                    ++in_cnt[j];
+                }
                 bool r = EvalPrepared(
                     st_->preds[j].op, preps[j], qgeoms[j], left, qctx);
+                if (track_explain && r) {
+                    ++out_cnt[j];
+                }
                 bit = st_->is_and ? (bit && r) : (bit || r);
                 if (st_->is_and != bit) {
                     break;  // short-circuit
@@ -442,14 +483,11 @@ PhyGISRefineConjunctExpr::Eval(EvalCtx& context, VectorPtr& result) {
             }
         }
 
-        // shared_ptr: an in-flight query keeps the published cache snapshot
-        // alive across a concurrent sealed-segment reopen/drop.
-        auto geometry_cache = segment_->GetGeometryCache(st_->field_id);
-
         if (geometry_cache) {
             for (size_t k = 0; k < hit_abs.size(); ++k) {
                 auto cached = geometry_cache->GetByOffset(hit_abs[k]);
                 if (cached == nullptr) {
+                    record_invalid_row();
                     continue;  // null/invalid geometry -> false
                 }
                 if (eval_all(*cached)) {
@@ -470,6 +508,7 @@ PhyGISRefineConjunctExpr::Eval(EvalCtx& context, VectorPtr& result) {
             GEOSContextHandle_t local_ctx = GetThreadLocalGEOSContext();
             for (size_t k = 0; k < hit_abs.size(); ++k) {
                 if (!vd.empty() && !vd[k]) {
+                    record_invalid_row();
                     continue;
                 }
                 const auto& wkb = geometry_array->data(k);
@@ -482,10 +521,29 @@ PhyGISRefineConjunctExpr::Eval(EvalCtx& context, VectorPtr& result) {
                 // evaluate it to false instead.
                 Geometry left;
                 if (!left.TryParseFromWkb(local_ctx, wkb.data(), wkb.size())) {
+                    record_invalid_row();
                     continue;
                 }
                 if (eval_all(left)) {
                     res.set(hit_local[k]);
+                }
+            }
+        }
+
+        if (track_explain) {
+            for (size_t j = 0; j < st_->preds.size(); ++j) {
+                auto& p = st_->preds[j];
+                if (p.expr_id != 0 && in_cnt[j] > 0) {
+                    st_->RecordPredDecision(explain_, p);
+                    if (p.explain_slot != nullptr) {
+                        ExplainRecorder::AddSlotRawScan(p.explain_slot,
+                                                        in_cnt[j]);
+                        ExplainRecorder::AddSlotRows(
+                            p.explain_slot, in_cnt[j], out_cnt[j]);
+                    } else {
+                        explain_->AddRawScan(p.expr_id, in_cnt[j]);
+                        explain_->AddRows(p.expr_id, in_cnt[j], out_cnt[j]);
+                    }
                 }
             }
         }

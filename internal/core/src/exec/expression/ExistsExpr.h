@@ -100,6 +100,9 @@ class PhyExistsFilterExpr : public SegmentExpr {
         return true;
     }
 
+    IndexRequirementResult
+    GetIndexRequirement() const override;
+
     void
     SetFilterNegated(bool negated) override {
         filter_negated_ = negated;
@@ -122,7 +125,7 @@ class PhyExistsFilterExpr : public SegmentExpr {
     VectorPtr
     EvalJsonExistsForDataSegmentByStats();
 
-    void
+    int64_t
     RecheckLegacyJsonStatsExists(TargetBitmapView result);
 
  private:

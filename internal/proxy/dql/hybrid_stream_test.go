@@ -191,7 +191,7 @@ func TestHybridStreamFailureUnblocksSibling(t *testing.T) {
 	task.SubReqs = []*internalpb.SubSearchRequest{{Nq: 1, Topk: 2}, {Nq: 1, Topk: 2}}
 	done := make(chan error, 1)
 	go func() {
-		_, _, err := task.consumeHybridResultStreams([]searchreducestream.ReduceStream{failed, blocked}, func(*internalpb.SearchResults) {})
+		_, _, _, err := task.consumeHybridResultStreams([]searchreducestream.ReduceStream{failed, blocked}, func(*internalpb.SearchResults) {})
 		done <- err
 	}()
 	select {
@@ -344,7 +344,7 @@ func (s *SearchPipelineSuite) TestHybridElementStreamingMatchesBatch() {
 								streams[index], err = searchreducestream.NewReduceStream(request, children, 20)
 								s.Require().NoError(err)
 							}
-							streamed, scoreInfos, err := task.consumeHybridResultStreams(streams, func(*internalpb.SearchResults) {})
+							streamed, scoreInfos, _, err := task.consumeHybridResultStreams(streams, func(*internalpb.SearchResults) {})
 							s.Require().NoError(err)
 							for i := range batch {
 								s.Equal(newSearchScoreInfo(metric, scoreRewrittenAt(rewritten, i)), scoreInfos[i])

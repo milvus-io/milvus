@@ -19,6 +19,7 @@
 #include <folly/FBVector.h>
 #include <stddef.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -41,12 +42,15 @@
 #include "common/Types.h"
 #include "common/Vector.h"
 #include "common/protobuf_utils.h"
+#include "exec/ExplainRecorder.h"
 #include "exec/expression/EvalCtx.h"
+#include "exec/expression/ValueLookupSource.h"
 #include "exec/expression/function/FunctionFactory.h"
 #include "expr/ITypeExpr.h"
 #include "gtest/gtest.h"
 #include "index/Meta.h"
 #include "knowhere/comp/index_param.h"
+#include "pb/explain.pb.h"
 #include "pb/plan.pb.h"
 #include "plan/PlanNode.h"
 #include "query/ExecPlanNodeVisitor.h"
@@ -1572,6 +1576,188 @@ TEST_P(ExprTest, TestCompareExprNullable2) {
     final = ExecuteQueryExpr(plan, seg.get(), N, MAX_TIMESTAMP);
 }
 
+TEST(SortedInt64PkValueLookupTest, SkipsColdUserIndexesAndReadsRawColumn) {
+    auto schema = std::make_shared<Schema>();
+    auto pk_fid = schema->AddDebugField("pk", DataType::INT64);
+    auto other_fid = schema->AddDebugField("other_int", DataType::INT64);
+    schema->set_primary_field_id(pk_fid);
+
+    constexpr int64_t N = 16;
+    auto raw_data = DataGen(schema, N);
+    auto pk_col = raw_data.get_col<int64_t>(pk_fid);
+    auto other_col = raw_data.get_col<int64_t>(other_fid);
+
+    auto make_cold_pk_index = [&](int64_t index_id,
+                                  const std::string& index_type,
+                                  std::atomic<int>& calls) {
+        LoadIndexInfo info{};
+        info.field_id = pk_fid.get();
+        info.field_type = DataType::INT64;
+        info.index_id = index_id;
+        info.index_engine_version = 5;
+        info.index_params = {{index::INDEX_TYPE, index_type}};
+        info.schema = (*schema)[pk_fid].ToProto();
+        info.lazy_index_factory =
+            [&calls](
+                milvus::OpContext*) -> segcore::IndexInventory::ResolvedData {
+            ++calls;
+            ThrowInfo(ErrorCode::UnexpectedError,
+                      "cold PK lazy slot must not be resolved");
+        };
+        return info;
+    };
+
+    // Sorted INT64 PK segment: both HYBRID (no static_capability) and STL_SORT
+    // (static value_lookup) cold slots must stay untouched across ValueLookup
+    // consumers while raw column reads produce exact results.
+    auto sorted_seg = CreateSealedSegment(schema,
+                                          empty_index_meta,
+                                          -1,
+                                          SegcoreConfig::default_config(),
+                                          /*is_sorted_by_pk=*/true);
+    LoadGeneratedDataIntoSegment(raw_data, sorted_seg.get(), false);
+    auto* sorted_sealed =
+        dynamic_cast<ChunkedSegmentSealedImpl*>(sorted_seg.get());
+    ASSERT_NE(sorted_sealed, nullptr);
+    EXPECT_TRUE(sorted_sealed->is_sorted_by_pk());
+    EXPECT_TRUE(sorted_sealed->HasFieldData(pk_fid));
+    EXPECT_TRUE(
+        sorted_sealed->PreferRawColumnForValueLookup(pk_fid, DataType::INT64));
+    EXPECT_FALSE(sorted_sealed->PreferRawColumnForValueLookup(other_fid,
+                                                              DataType::INT64));
+
+    std::atomic<int> sorted_factory_calls{0};
+    auto hybrid_info = make_cold_pk_index(
+        9001, index::HYBRID_INDEX_TYPE, sorted_factory_calls);
+    auto sort_info =
+        make_cold_pk_index(9002, index::ASCENDING_SORT, sorted_factory_calls);
+    sorted_sealed->LoadIndex(hybrid_info);
+    sorted_sealed->LoadIndex(sort_info);
+    EXPECT_EQ(sorted_factory_calls.load(), 0);
+
+    // 1. Direct ValueLookupSource skips user indexes on sorted INT64 PK.
+    exec::ValueLookupSource pk_lookup(
+        sorted_sealed, nullptr, pk_fid, DataType::INT64, N);
+    EXPECT_FALSE(pk_lookup.HasReader());
+    EXPECT_EQ(sorted_factory_calls.load(), 0);
+
+    // 2. CompareExpr (pk > other_int) uses raw column without waking cold slots.
+    {
+        auto cmp_expr =
+            std::make_shared<expr::CompareExpr>(pk_fid,
+                                                other_fid,
+                                                DataType::INT64,
+                                                DataType::INT64,
+                                                OpType::GreaterThan);
+        auto plan = std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID,
+                                                           cmp_expr);
+        auto res = ExecuteQueryExpr(plan, sorted_seg.get(), N, MAX_TIMESTAMP);
+        ASSERT_EQ(res.size(), static_cast<size_t>(N));
+        for (int64_t i = 0; i < N; ++i) {
+            EXPECT_EQ(res[i], pk_col[i] > other_col[i]) << "@" << i;
+        }
+        EXPECT_EQ(sorted_factory_calls.load(), 0);
+    }
+
+    // 3. BinaryArithOpEvalRangeExpr (pk + 1 > threshold) uses raw column
+    // without waking cold slots.
+    {
+        const int64_t threshold = pk_col[N / 2] + 1;
+        proto::plan::GenericValue right_op;
+        right_op.set_int64_val(1);
+        proto::plan::GenericValue val;
+        val.set_int64_val(threshold);
+        auto arith_expr = std::make_shared<expr::BinaryArithOpEvalRangeExpr>(
+            expr::ColumnInfo(pk_fid, DataType::INT64),
+            proto::plan::OpType::GreaterThan,
+            proto::plan::ArithOpType::Add,
+            val,
+            right_op);
+        auto plan = std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID,
+                                                           arith_expr);
+        auto res = ExecuteQueryExpr(plan, sorted_seg.get(), N, MAX_TIMESTAMP);
+        ASSERT_EQ(res.size(), static_cast<size_t>(N));
+        for (int64_t i = 0; i < N; ++i) {
+            EXPECT_EQ(res[i], (pk_col[i] + 1) > threshold) << "@" << i;
+        }
+        EXPECT_EQ(sorted_factory_calls.load(), 0);
+    }
+
+    // Unsorted pk_indexed INT64 PK segment: system STL_SORT PK lookup index
+    // enables PreferRawColumnForValueLookup so cold user PK slots stay untouched.
+    {
+        auto pk_indexed_seg =
+            CreateSealedSegment(schema,
+                                empty_index_meta,
+                                -1,
+                                SegcoreConfig::default_config(),
+                                /*is_sorted_by_pk=*/false);
+        LoadGeneratedDataIntoSegment(raw_data, pk_indexed_seg.get(), false);
+        auto* pk_indexed_sealed =
+            dynamic_cast<ChunkedSegmentSealedImpl*>(pk_indexed_seg.get());
+        ASSERT_NE(pk_indexed_sealed, nullptr);
+        EXPECT_FALSE(pk_indexed_sealed->is_sorted_by_pk());
+        EXPECT_FALSE(pk_indexed_sealed->HasPkIndex());
+
+        std::atomic<int> pk_indexed_factory_calls{0};
+        auto system_pk_info = make_cold_pk_index(
+            9010, index::ASCENDING_SORT, pk_indexed_factory_calls);
+        system_pk_info.index_params[index::PK_INDEX_TYPE] =
+            index::PK_INDEX_TYPE_STL_SORT;
+        auto user_hybrid_info = make_cold_pk_index(
+            9011, index::HYBRID_INDEX_TYPE, pk_indexed_factory_calls);
+        pk_indexed_sealed->LoadIndex(system_pk_info);
+        pk_indexed_sealed->LoadIndex(user_hybrid_info);
+        EXPECT_TRUE(pk_indexed_sealed->HasPkIndex());
+        EXPECT_TRUE(pk_indexed_sealed->PreferRawColumnForValueLookup(
+            pk_fid, DataType::INT64));
+
+        exec::ValueLookupSource pk_lookup(
+            pk_indexed_sealed, nullptr, pk_fid, DataType::INT64, N);
+        EXPECT_FALSE(pk_lookup.HasReader());
+
+        auto cmp_expr =
+            std::make_shared<expr::CompareExpr>(pk_fid,
+                                                other_fid,
+                                                DataType::INT64,
+                                                DataType::INT64,
+                                                OpType::GreaterThan);
+        auto plan = std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID,
+                                                           cmp_expr);
+        auto res =
+            ExecuteQueryExpr(plan, pk_indexed_seg.get(), N, MAX_TIMESTAMP);
+        ASSERT_EQ(res.size(), static_cast<size_t>(N));
+        for (int64_t i = 0; i < N; ++i) {
+            EXPECT_EQ(res[i], pk_col[i] > other_col[i]) << "@" << i;
+        }
+        EXPECT_EQ(pk_indexed_factory_calls.load(), 0);
+    }
+
+    // Control: unsorted sealed segment without a PK lookup index still resolves
+    // cold PK index normally.
+    auto unsorted_seg = CreateSealedSegment(schema,
+                                            empty_index_meta,
+                                            -1,
+                                            SegcoreConfig::default_config(),
+                                            /*is_sorted_by_pk=*/false);
+    LoadGeneratedDataIntoSegment(raw_data, unsorted_seg.get(), false);
+    auto* unsorted_sealed =
+        dynamic_cast<ChunkedSegmentSealedImpl*>(unsorted_seg.get());
+    ASSERT_NE(unsorted_sealed, nullptr);
+    EXPECT_FALSE(unsorted_sealed->is_sorted_by_pk());
+    EXPECT_FALSE(unsorted_sealed->PreferRawColumnForValueLookup(
+        pk_fid, DataType::INT64));
+
+    std::atomic<int> unsorted_factory_calls{0};
+    auto unsorted_hybrid = make_cold_pk_index(
+        9003, index::HYBRID_INDEX_TYPE, unsorted_factory_calls);
+    unsorted_sealed->LoadIndex(unsorted_hybrid);
+    EXPECT_THROW(exec::ValueLookupSource(
+                     unsorted_sealed, nullptr, pk_fid, DataType::INT64, N),
+                 SegcoreError);
+    EXPECT_EQ(unsorted_factory_calls.load(), 1);
+}
+
 TEST_P(ExprTest, TestCompareNullableLeftWithOffsetInputSealed) {
     auto schema = std::make_shared<Schema>();
     schema->AddDebugField("fakevec", data_type, 16, metric_type);
@@ -1614,5 +1800,388 @@ TEST_P(ExprTest, TestCompareNullableLeftWithOffsetInputSealed) {
         auto ref = valid_data_col[i] && nullable_col[i] >= pk_col[i];
         ASSERT_EQ(view[i], ref) << "@" << i;
         ASSERT_EQ(valid_view[i], valid_data_col[i]) << "@" << i;
+    }
+}
+
+TEST(CompareExplainTest, ExplainRecordsValueReaderAndRawScanCounts) {
+    auto schema = std::make_shared<Schema>();
+    auto i32_fid = schema->AddDebugField("age32", DataType::INT32);
+    auto i64_fid = schema->AddDebugField("age64", DataType::INT64);
+    schema->set_primary_field_id(i64_fid);
+
+    constexpr int N = 64;
+    auto raw_data = DataGen(schema, N);
+    auto age32_col = raw_data.get_col<int32_t>(i32_fid);
+    auto age64_col = raw_data.get_col<int64_t>(i64_fid);
+    int64_t expected_matches = 0;
+    for (int i = 0; i < N; ++i) {
+        age32_col[i] = (i % 4 == 0) ? 10 : 100;
+        age64_col[i] = 50;
+        if (age32_col[i] < age64_col[i]) {
+            ++expected_matches;
+        }
+    }
+
+    auto cmp_expr = std::make_shared<expr::CompareExpr>(
+        i32_fid, i64_fid, DataType::INT32, DataType::INT64, OpType::LessThan);
+    cmp_expr->SetExprId(99001);
+    auto plan =
+        std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, cmp_expr);
+
+    // 1. Both columns served by STL_SORT value readers: single condition with
+    // both operand index uses recorded, idx_scan=N, raw_scan=0, no secondary_operand.
+    {
+        auto seg = CreateSealedSegment(schema);
+        test::expr_index::InstallIndex(
+            *seg,
+            i32_fid,
+            DataType::INT32,
+            test::consumer::BuildScalarReader<int32_t>(i32_fid,
+                                                       DataType::INT32,
+                                                       index::ASCENDING_SORT,
+                                                       N,
+                                                       age32_col.data()));
+        test::expr_index::InstallIndex(
+            *seg,
+            i64_fid,
+            DataType::INT64,
+            test::consumer::BuildScalarReader<int64_t>(i64_fid,
+                                                       DataType::INT64,
+                                                       index::ASCENDING_SORT,
+                                                       N,
+                                                       age64_col.data()));
+
+        auto explain = std::make_shared<exec::ExplainRecorder>(N);
+        auto res = milvus::test::gen_filter_res(
+            plan.get(), seg.get(), N, MAX_TIMESTAMP, nullptr, explain);
+        ASSERT_NE(res, nullptr);
+
+        proto::explain::ExecutionExplain node;
+        ASSERT_TRUE(node.ParseFromString(explain->Finish()));
+        ASSERT_EQ(node.group().operators_size(), 1);
+        ASSERT_EQ(node.group().operators(0).conditions_size(), 1);
+        const auto& cond = node.group().operators(0).conditions(0);
+        EXPECT_EQ(cond.expr_id(), 99001);
+        EXPECT_EQ(cond.rows_in(), N);
+        EXPECT_EQ(cond.idx_scan(), N);
+        EXPECT_EQ(cond.raw_scan(), 0);
+        EXPECT_EQ(cond.rows_out(), expected_matches);
+        ASSERT_EQ(cond.used_size(), 2);
+        EXPECT_EQ(cond.reasons_size(), 0);
+        for (int i = 0; i < cond.used_size(); ++i) {
+            EXPECT_EQ(cond.used(i).family(), index::families::kSort);
+            EXPECT_EQ(cond.used(i).idx_scan(), N);
+            EXPECT_EQ(cond.used(i).raw_scan(), 0);
+        }
+    }
+
+    // 2. Both columns raw with no index: deduplicated on the segment to a
+    // single no_index reason bucket without double-counting rows.
+    {
+        test::expr_index::RawFieldFiles files;
+        auto seg = CreateSealedSegment(schema);
+        auto i32_field =
+            std::make_shared<FieldData<int32_t>>(DataType::INT32, false);
+        i32_field->FillFieldData(age32_col.data(), N);
+        auto i64_field =
+            std::make_shared<FieldData<int64_t>>(DataType::INT64, false);
+        i64_field->FillFieldData(age64_col.data(), N);
+        seg->LoadFieldData(files.Prepare(i32_fid, {i32_field}));
+        seg->LoadFieldData(files.Prepare(i64_fid, {i64_field}));
+
+        auto explain = std::make_shared<exec::ExplainRecorder>(N);
+        auto res = milvus::test::gen_filter_res(
+            plan.get(), seg.get(), N, MAX_TIMESTAMP, nullptr, explain);
+        ASSERT_NE(res, nullptr);
+
+        proto::explain::ExecutionExplain node;
+        ASSERT_TRUE(node.ParseFromString(explain->Finish()));
+        ASSERT_EQ(node.group().operators_size(), 1);
+        ASSERT_EQ(node.group().operators(0).conditions_size(), 1);
+        const auto& cond = node.group().operators(0).conditions(0);
+        EXPECT_EQ(cond.expr_id(), 99001);
+        EXPECT_EQ(cond.rows_in(), N);
+        EXPECT_EQ(cond.idx_scan(), 0);
+        EXPECT_EQ(cond.raw_scan(), N);
+        EXPECT_EQ(cond.rows_out(), expected_matches);
+        EXPECT_EQ(cond.raw_scan_segments(), 1);
+        EXPECT_EQ(cond.used_size(), 0);
+        ASSERT_EQ(cond.reasons_size(), 1);
+        EXPECT_EQ(cond.reasons(0).reason(), "no_index");
+        EXPECT_EQ(cond.reasons(0).segments(), 1);
+        EXPECT_EQ(cond.reasons(0).raw_scan(), N);
+    }
+
+    // 3. Inverted index (no IScalarValueReader) on s1 + no index on s2:
+    // single condition with both unsupported_op and no_index reason buckets.
+    {
+        auto str_schema = std::make_shared<Schema>();
+        auto s1_fid = str_schema->AddDebugField("s1", DataType::VARCHAR);
+        auto s2_fid = str_schema->AddDebugField("s2", DataType::VARCHAR);
+        const std::vector<std::string> s1_vals{"a", "z", "b", "y"};
+        const std::vector<std::string> s2_vals{"m", "m", "m", "m"};
+        auto s1_field = test::expr_index::StringField(s1_vals);
+        auto s2_field = test::expr_index::StringField(s2_vals);
+
+        test::expr_index::RawFieldFiles files;
+        auto seg = CreateSealedSegment(str_schema);
+        seg->LoadFieldData(files.Prepare(s1_fid, {s1_field}));
+        seg->LoadFieldData(files.Prepare(s2_fid, {s2_field}));
+        test::expr_index::InstallIndex(
+            *seg,
+            s1_fid,
+            DataType::VARCHAR,
+            test::expr_index::BuildIndex(s1_fid,
+                                         DataType::VARCHAR,
+                                         index::INVERTED_INDEX_TYPE,
+                                         {s1_field}));
+
+        auto str_cmp = std::make_shared<expr::CompareExpr>(s1_fid,
+                                                           s2_fid,
+                                                           DataType::VARCHAR,
+                                                           DataType::VARCHAR,
+                                                           OpType::LessThan);
+        str_cmp->SetExprId(99002);
+        auto str_plan = std::make_shared<plan::FilterBitsNode>(
+            DEFAULT_PLANNODE_ID, str_cmp);
+
+        auto explain_unusable = std::make_shared<exec::ExplainRecorder>(4);
+        auto res = milvus::test::gen_filter_res(str_plan.get(),
+                                                seg.get(),
+                                                4,
+                                                MAX_TIMESTAMP,
+                                                nullptr,
+                                                explain_unusable);
+        ASSERT_NE(res, nullptr);
+
+        proto::explain::ExecutionExplain unusable_node;
+        ASSERT_TRUE(unusable_node.ParseFromString(explain_unusable->Finish()));
+        ASSERT_EQ(unusable_node.group().operators_size(), 1);
+        ASSERT_EQ(unusable_node.group().operators(0).conditions_size(), 1);
+        const auto& cond = unusable_node.group().operators(0).conditions(0);
+        EXPECT_EQ(cond.expr_id(), 99002);
+        EXPECT_EQ(cond.rows_in(), 4);
+        EXPECT_EQ(cond.idx_scan(), 0);
+        EXPECT_EQ(cond.raw_scan(), 4);
+        EXPECT_EQ(cond.rows_out(), 2);
+        ASSERT_EQ(cond.reasons_size(), 2);
+        EXPECT_EQ(cond.reasons(0).reason(), "no_index");
+        EXPECT_EQ(cond.reasons(1).reason(), "unsupported_op");
+    }
+
+    // 4. One STL_SORT value reader (raw_scan=0) + one raw column (raw_scan=N).
+    {
+        test::expr_index::RawFieldFiles files;
+        auto seg = CreateSealedSegment(schema);
+        test::expr_index::InstallIndex(
+            *seg,
+            i32_fid,
+            DataType::INT32,
+            test::consumer::BuildScalarReader<int32_t>(i32_fid,
+                                                       DataType::INT32,
+                                                       index::ASCENDING_SORT,
+                                                       N,
+                                                       age32_col.data()));
+        auto i64_field =
+            std::make_shared<FieldData<int64_t>>(DataType::INT64, false);
+        i64_field->FillFieldData(age64_col.data(), N);
+        seg->LoadFieldData(files.Prepare(i64_fid, {i64_field}));
+
+        auto explain = std::make_shared<exec::ExplainRecorder>(N);
+        auto res = milvus::test::gen_filter_res(
+            plan.get(), seg.get(), N, MAX_TIMESTAMP, nullptr, explain);
+        ASSERT_NE(res, nullptr);
+
+        proto::explain::ExecutionExplain node;
+        ASSERT_TRUE(node.ParseFromString(explain->Finish()));
+        ASSERT_EQ(node.group().operators_size(), 1);
+        ASSERT_EQ(node.group().operators(0).conditions_size(), 1);
+        const auto& cond = node.group().operators(0).conditions(0);
+        EXPECT_EQ(cond.rows_in(), N);
+        EXPECT_EQ(cond.idx_scan(), N);
+        EXPECT_EQ(cond.raw_scan(), N);
+        EXPECT_EQ(cond.rows_out(), expected_matches);
+        ASSERT_EQ(cond.used_size(), 1);
+        EXPECT_EQ(cond.used(0).family(), index::families::kSort);
+        EXPECT_EQ(cond.used(0).idx_scan(), N);
+        EXPECT_EQ(cond.used(0).raw_scan(), 0);
+        ASSERT_EQ(cond.reasons_size(), 1);
+        EXPECT_EQ(cond.reasons(0).reason(), "no_index");
+        EXPECT_EQ(cond.reasons(0).raw_scan(), N);
+    }
+
+    // 5. Same-column compare (i32 == i32) emits a single condition with raw_scan=N.
+    {
+        test::expr_index::RawFieldFiles files;
+        auto seg = CreateSealedSegment(schema);
+        auto i32_field =
+            std::make_shared<FieldData<int32_t>>(DataType::INT32, false);
+        i32_field->FillFieldData(age32_col.data(), N);
+        seg->LoadFieldData(files.Prepare(i32_fid, {i32_field}));
+
+        auto self_cmp = std::make_shared<expr::CompareExpr>(
+            i32_fid, i32_fid, DataType::INT32, DataType::INT32, OpType::Equal);
+        self_cmp->SetExprId(99003);
+        auto self_plan = std::make_shared<plan::FilterBitsNode>(
+            DEFAULT_PLANNODE_ID, self_cmp);
+
+        auto explain = std::make_shared<exec::ExplainRecorder>(N);
+        auto res = milvus::test::gen_filter_res(
+            self_plan.get(), seg.get(), N, MAX_TIMESTAMP, nullptr, explain);
+        ASSERT_NE(res, nullptr);
+
+        proto::explain::ExecutionExplain node;
+        ASSERT_TRUE(node.ParseFromString(explain->Finish()));
+        ASSERT_EQ(node.group().operators_size(), 1);
+        ASSERT_EQ(node.group().operators(0).conditions_size(), 1);
+        const auto& cond = node.group().operators(0).conditions(0);
+        EXPECT_EQ(cond.rows_in(), N);
+        EXPECT_EQ(cond.raw_scan(), N);
+        EXPECT_EQ(cond.rows_out(), N);
+    }
+
+    // 6. CompareExpr under upstream AND mask reports active rows_in == raw_scan,
+    // and partial-coverage operand scan preserves effective_used_index=true
+    // whenever operand_idx > 0 even if un-indexed tail rows exceed idx_scan.
+    {
+        test::expr_index::RawFieldFiles files;
+        auto seg = CreateSealedSegment(schema);
+        auto i32_field =
+            std::make_shared<FieldData<int32_t>>(DataType::INT32, false);
+        i32_field->FillFieldData(age32_col.data(), N);
+        auto i64_field =
+            std::make_shared<FieldData<int64_t>>(DataType::INT64, false);
+        i64_field->FillFieldData(age64_col.data(), N);
+        seg->LoadFieldData(files.Prepare(i32_fid, {i32_field}));
+        seg->LoadFieldData(files.Prepare(i64_fid, {i64_field}));
+
+        proto::plan::GenericValue val10;
+        val10.set_int64_val(10);
+        auto pre_eq = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(i32_fid, DataType::INT32),
+            OpType::Equal,
+            val10,
+            std::vector<proto::plan::GenericValue>());
+        pre_eq->SetExprId(99004);
+        auto masked_cmp = std::make_shared<expr::CompareExpr>(i32_fid,
+                                                              i64_fid,
+                                                              DataType::INT32,
+                                                              DataType::INT64,
+                                                              OpType::LessThan);
+        masked_cmp->SetExprId(99005);
+        auto and_expr = std::make_shared<expr::LogicalBinaryExpr>(
+            expr::LogicalBinaryExpr::OpType::And, pre_eq, masked_cmp);
+        auto and_plan = std::make_shared<plan::FilterBitsNode>(
+            DEFAULT_PLANNODE_ID, and_expr);
+
+        auto explain = std::make_shared<exec::ExplainRecorder>(N);
+        auto res = milvus::test::gen_filter_res(
+            and_plan.get(), seg.get(), N, MAX_TIMESTAMP, nullptr, explain);
+        ASSERT_NE(res, nullptr);
+
+        proto::explain::ExecutionExplain node;
+        ASSERT_TRUE(node.ParseFromString(explain->Finish()));
+        ASSERT_EQ(node.group().operators_size(), 1);
+        const auto& op = node.group().operators(0);
+        bool found_cmp = false;
+        for (int i = 0; i < op.conditions_size(); ++i) {
+            const auto& cond = op.conditions(i);
+            if (cond.expr_id() != 99005) {
+                continue;
+            }
+            found_cmp = true;
+            EXPECT_EQ(cond.rows_in(), expected_matches);
+            EXPECT_EQ(cond.raw_scan(), expected_matches);
+            EXPECT_EQ(cond.idx_scan(), 0);
+            EXPECT_EQ(cond.rows_out(), expected_matches);
+        }
+        EXPECT_TRUE(found_cmp);
+
+        exec::ExplainRecorder partial_rec(200);
+        partial_rec.RecordDecision(i32_fid,
+                                   99006,
+                                   true,
+                                   7001,
+                                   "sort",
+                                   false,
+                                   "",
+                                   exec::DeclineReason::None);
+        partial_rec.AddRows(99006, 60, 15);
+        partial_rec.AddOperandScan(i32_fid,
+                                   99006,
+                                   true,
+                                   7001,
+                                   "sort",
+                                   false,
+                                   "",
+                                   exec::DeclineReason::None,
+                                   10,
+                                   50);
+        partial_rec.AddRawScan(99006, 50);
+        proto::explain::ExecutionExplain partial_node;
+        ASSERT_TRUE(partial_node.ParseFromString(partial_rec.Finish()));
+        ASSERT_EQ(partial_node.group().operators_size(), 1);
+        ASSERT_EQ(partial_node.group().operators(0).conditions_size(), 1);
+        const auto& p_cond = partial_node.group().operators(0).conditions(0);
+        ASSERT_EQ(p_cond.used_size(), 1);
+        EXPECT_EQ(p_cond.used(0).index_id(), 7001);
+        EXPECT_EQ(p_cond.used(0).rows_segments(), 1);
+        EXPECT_EQ(p_cond.used(0).rows_in(), 60);
+        EXPECT_EQ(p_cond.used(0).rows_out(), 15);
+        EXPECT_EQ(p_cond.reasons_size(), 0);
+        EXPECT_EQ(p_cond.rows_in(), 60);
+        EXPECT_EQ(p_cond.idx_scan(), 10);
+        EXPECT_EQ(p_cond.raw_scan(), 50);
+
+        // Two distinct access paths on the same leaf omit sub-item rows so
+        // cross-segment reduction never double-counts or under-counts rows_in.
+        exec::ExplainRecorder multi_rec(200);
+        multi_rec.RecordDecision(i32_fid,
+                                 99007,
+                                 true,
+                                 7001,
+                                 "sort",
+                                 false,
+                                 "",
+                                 exec::DeclineReason::None);
+        multi_rec.RecordDecision(i64_fid,
+                                 99007,
+                                 false,
+                                 0,
+                                 "",
+                                 false,
+                                 "",
+                                 exec::DeclineReason::NoIndexOnField);
+        multi_rec.AddRows(99007, 60, 15);
+        multi_rec.AddOperandScan(i32_fid,
+                                 99007,
+                                 true,
+                                 7001,
+                                 "sort",
+                                 false,
+                                 "",
+                                 exec::DeclineReason::None,
+                                 60,
+                                 0);
+        multi_rec.AddOperandScan(i64_fid,
+                                 99007,
+                                 false,
+                                 0,
+                                 "",
+                                 false,
+                                 "",
+                                 exec::DeclineReason::NoIndexOnField,
+                                 0,
+                                 60);
+        multi_rec.AddRawScan(99007, 60);
+        proto::explain::ExecutionExplain multi_node;
+        ASSERT_TRUE(multi_node.ParseFromString(multi_rec.Finish()));
+        const auto& m_cond = multi_node.group().operators(0).conditions(0);
+        ASSERT_EQ(m_cond.used_size(), 1);
+        ASSERT_EQ(m_cond.reasons_size(), 1);
+        EXPECT_EQ(m_cond.used(0).rows_segments(), 0);
+        EXPECT_EQ(m_cond.used(0).rows_in(), 0);
+        EXPECT_EQ(m_cond.reasons(0).rows_segments(), 0);
+        EXPECT_EQ(m_cond.reasons(0).rows_in(), 0);
     }
 }
