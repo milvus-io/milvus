@@ -114,7 +114,11 @@ SupplementMissingRows(const Descriptor& group,
             return 0;
         }
         const auto bytes = FallbackFieldWidth(fields[field]);
-        if (IsFixedSizeType(fields[field].get_data_type())) {
+        const auto type = fields[field].get_data_type();
+        const bool dense = IsDenseFloatVectorDataType(type) ||
+                           IsBinaryVectorDataType(type) ||
+                           IsIntVectorDataType(type);
+        if (dense ? !fields[field].is_nullable() : IsFixedSizeType(type)) {
             fixed_width = SaturatingAdd(fixed_width, bytes);
         }
         return bytes;
