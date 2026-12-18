@@ -4,7 +4,7 @@ import time
 
 import pytest
 from api.milvus import CollectionClient, VectorClient
-from pymilvus import connections, db
+from pymilvus import db
 from utils.util_log import test_log as logger
 from utils.utils import get_data_by_payload
 
@@ -42,7 +42,7 @@ class TestBase(Base):
                 logger.error(e)
 
     @pytest.fixture(scope="function", autouse=True)
-    def init_client(self, endpoint, token):
+    def init_client(self, endpoint, token, ensure_pymilvus_connection):
         self.url = f"{endpoint}/v1"
         self.api_key = f"{token}"
         self.invalid_api_key = "invalid_token"
@@ -51,7 +51,7 @@ class TestBase(Base):
         if token is None:
             self.vector_client.api_key = None
             self.collection_client.api_key = None
-        connections.connect(uri=endpoint, token=token)
+        ensure_pymilvus_connection(endpoint, token)
 
     def init_collection(self, collection_name, pk_field="id", metric_type="L2", dim=128, nb=100, batch_size=1000):
         # create collection

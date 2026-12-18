@@ -336,6 +336,8 @@ struct EstimateOp {
         ledger.AddPinnedResident(
             {SaturatingAdd(SaturatingMultiply(op.schema_bytes, 2u),
                            op.vortex_metadata_bytes)});
+        ledger.AddPrivateOverhead({op.coverage_scratch});
+        ledger.AddNonEvictable({op.coverage_scratch});
         for (auto count : op.lazy_field_counts) {
             // shortcut: refine the per-projection allowance with measured allocations.
             ledger.AddPinnedResident({SaturatingAdd(

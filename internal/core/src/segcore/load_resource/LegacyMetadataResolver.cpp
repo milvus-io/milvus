@@ -33,28 +33,6 @@ namespace milvus::segcore::load_resource {
 
 namespace {
 
-// Opening Vortex footers and constructing planners precede payload warmup.
-// External samples may understate the physical backing of warmed files.
-std::optional<VortexLoadEstimate>
-EstimateVortexFiles(const SegmentLoadInfo& target,
-                    const LoadDiff& diff,
-                    std::optional<int> group_id,
-                    size_t field_count) {
-    std::optional<VortexLoadEstimate> result;
-    if (group_id &&
-        static_cast<size_t>(*group_id) < diff.column_group_formats.size() &&
-        diff.column_group_formats[*group_id] ==
-            VortexColumnGroupLocalFormat::Vortex) {
-        const auto groups = target.GetCachedColumnGroups();
-        const auto* group =
-            groups && static_cast<size_t>(*group_id) < groups->size()
-                ? groups->at(*group_id).get()
-                : nullptr;
-        result = VortexColumnGroup::EstimateLoadCost(group, field_count);
-    }
-    return result;
-}
-
 // Only sizes and membership enter the plan. Never copy file paths.
 void
 AppendSizes(Descriptor& dst, const Descriptor& src) {
@@ -247,8 +225,7 @@ LegacyMetadataResolver::Resolve() {
         if (diff.load_external_manifest) {
             // PrepareExternalColumnGroups emits one action per physical
             // Vortex group, even for mixed warmup policies.
-            const auto files =
-                CaptureVortexFiles(action.group_id, action.field_ids.size());
+            const auto files = CaptureVortexFiles(action);
             if (files && !action.defer_payload) {
                 external.vortex_floor.Add(MemoryDiskBytes::ForBacking(
                     files->file_bytes, action.policy.fields.enable_mmap));
@@ -543,8 +520,9 @@ LegacyMetadataResolver::ResolveGroups() {
     }
     auto add_groups = [&](const auto& entries) {
         for (const auto& entry : entries) {
+            const auto files = CaptureVortexFiles(entry);
             if (!entry.defer_payload) {
-                AddProjection(entry.group_id, entry.field_ids);
+                AddProjection(entry.group_id, entry.field_ids, files);
             }
         }
     };
@@ -563,14 +541,30 @@ LegacyMetadataResolver::ResolveGroups() {
 
 // Account for planner metadata even when no payload is warmed.
 std::optional<VortexLoadEstimate>
-LegacyMetadataResolver::CaptureVortexFiles(std::optional<int> group_id,
-                                           size_t count) {
-    auto files = EstimateVortexFiles(target, diff, group_id, count);
-    if (files) {
-        needs_proxy_schema = true;
-        proxy.vortex_metadata_bytes =
-            SaturatingAdd(proxy.vortex_metadata_bytes, files->metadata_bytes);
+LegacyMetadataResolver::CaptureVortexFiles(
+    const ColumnGroupLoadAction& action) {
+    const auto id = static_cast<size_t>(action.group_id);
+    if (id >= diff.column_group_formats.size() ||
+        diff.column_group_formats[id] != VortexColumnGroupLocalFormat::Vortex) {
+        return std::nullopt;
     }
+    const auto& reused = action.policy.reuse_vortex;
+    const auto groups = target.GetCachedColumnGroups();
+    const auto* group =
+        groups && id < groups->size() ? groups->at(id).get() : nullptr;
+    auto files = VortexColumnGroup::EstimateLoadCost(
+        group,
+        action.field_ids.size(),
+        reused ? std::optional<size_t>(reused->file_count) : std::nullopt);
+    if (reused) {
+        files.file_bytes = reused->file_bytes;
+        files.rows = projection_rows;
+    }
+    needs_proxy_schema = true;
+    proxy.vortex_metadata_bytes =
+        SaturatingAdd(proxy.vortex_metadata_bytes, files.metadata_bytes);
+    proxy.coverage_scratch =
+        SaturatingAdd(proxy.coverage_scratch, files.coverage_scratch);
     return files;
 }
 
@@ -725,10 +719,11 @@ LegacyMetadataResolver::FindGroup(std::optional<int> group_id,
 
 // Fall back to field keys and synthesize only uncovered children.
 void
-LegacyMetadataResolver::AddProjection(std::optional<int> group_id,
-                                      std::span<const FieldId> ids) {
+LegacyMetadataResolver::AddProjection(
+    std::optional<int> group_id,
+    std::span<const FieldId> ids,
+    std::optional<VortexLoadEstimate> vortex) {
     const auto* source = FindGroup(group_id, ids);
-    const auto vortex = CaptureVortexFiles(group_id, ids.size());
     auto& projection = plan.projections.emplace_back();
     auto& descriptors = projection.descriptors;
     if (source) {

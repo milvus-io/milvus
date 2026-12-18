@@ -69,7 +69,7 @@ class LegacyMetadataResolver {
     ResolveGroups();
 
     std::optional<VortexLoadEstimate>
-    CaptureVortexFiles(std::optional<int> group_id, size_t count);
+    CaptureVortexFiles(const ColumnGroupLoadAction& action);
 
     bool
     HasSizeHint(const Descriptor& group) const;
@@ -87,7 +87,9 @@ class LegacyMetadataResolver {
     FindGroup(std::optional<int> group_id, std::span<const FieldId> ids);
 
     void
-    AddProjection(std::optional<int> group_id, std::span<const FieldId> ids);
+    AddProjection(std::optional<int> group_id,
+                  std::span<const FieldId> ids,
+                  std::optional<VortexLoadEstimate> vortex = std::nullopt);
 
     void
     RememberUnknown(std::span<const FieldId> ids);

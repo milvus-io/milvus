@@ -103,6 +103,7 @@ struct LoadProxyMetadataOp {
     uint64_t schema_bytes{};
     uint64_t vortex_metadata_bytes{};
     std::vector<size_t> lazy_field_counts;
+    uint64_t coverage_scratch{};
 };
 struct FillDefaultFieldOp {
     FieldId id{0};

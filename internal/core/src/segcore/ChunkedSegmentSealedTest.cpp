@@ -2290,29 +2290,45 @@ TEST(test_chunk_segment, VortexReplacementRebuildsSiblingOffsets) {
     auto* sealed =
         dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
     ASSERT_NE(sealed, nullptr);
-    auto layout = sealed->TestGetPublishedStateSnapshot()->fields;
     proto::segcore::SegmentLoadInfo info;
     info.set_storageversion(3);
     info.set_manifest_path("manifest");
     info.set_num_of_rows(5);
-    segcore::SegmentLoadInfo target(info, layout);
     auto groups = std::make_shared<milvus_storage::api::ColumnGroups>();
     auto group = std::make_shared<milvus_storage::api::ColumnGroup>();
     group->format = LOON_FORMAT_VORTEX;
     group->columns = {"101", "102"};
     groups->push_back(group);
-    target.SetCachedManifestMetadata({groups, {}});
     segcore::LoadDiffInputState existing;
-    existing.fields = layout;
     existing.struct_element_counts["items"] = {5, 12};
     existing.stored_fields.insert(child);
+    existing.vortex_sources.emplace(
+        child, segcore::RetainedVortexSource{child, 4096, false, 2});
+    const std::vector<int64_t> fields{scalar.get(), child.get()};
     for (bool lazy : {false, true}) {
+        SCOPED_TRACE(lazy);
+        // A preload hint on either sibling makes the entire group eager.
+        const auto layout = std::make_shared<const segcore::SealedFieldLayout>(
+            schema,
+            lazy ? segcore::LoadScope(fields)
+                 : segcore::LoadScope(fields, fields));
+        segcore::SegmentLoadInfo target(info, layout);
+        target.SetCachedManifestMetadata({groups, {}});
+        existing.fields = layout;
+        segcore::LoadDiff rebind;
+        auto& loads = lazy ? rebind.column_groups_to_lazyload
+                           : rebind.column_groups_to_load;
+        loads.push_back({0, {child}});
+        const auto rebound =
+            sealed->TestPrepareLoadActions(target, rebind, layout, existing);
+        EXPECT_TRUE(rebound.struct_offsets_to_build.empty());
+
         segcore::LoadDiff diff;
         auto& replacements = lazy ? diff.column_groups_to_lazyreplace
                                   : diff.column_groups_to_replace;
         replacements.push_back({0, {scalar}});
         auto plan =
-            sealed->TestPrepareLoadActions(target, diff, schema, existing);
+            sealed->TestPrepareLoadActions(target, diff, layout, existing);
         const auto& actions = lazy ? plan.column_groups_to_lazyreplace
                                    : plan.column_groups_to_replace;
         ASSERT_EQ(actions.size(), 1);
@@ -2366,7 +2382,8 @@ TEST(test_chunk_segment, PlanStructOffsetsOncePerChangedParent) {
     diff.loaded_column_fields.clear();
     existing.struct_element_counts.clear();
     existing.stored_fields.insert(label);
-    existing.proxy_mmap.emplace(label, false);
+    existing.raw_proxies.emplace(
+        label, segcore::LoadDiffInputState::RawProjection{label, false});
     const auto prepared =
         sealed->TestPrepareLoadActions(retained, diff, schema, existing);
     const auto estimate =
@@ -2374,14 +2391,14 @@ TEST(test_chunk_segment, PlanStructOffsetsOncePerChangedParent) {
     EXPECT_EQ(estimate.profile.added_usage.memory_bytes, 4096 + 32);
     EXPECT_EQ(estimate.non_evictable.memory_bytes, 32);
     EXPECT_GT(estimate.profile.shared_overhead.memory_bytes, 0);
-    existing.proxy_mmap[label] = true;
+    existing.raw_proxies.at(label).mmap = true;
     const auto mapped =
         sealed->TestPrepareLoadActions(retained, diff, schema, existing);
     const auto mapped_estimate =
         segcore::EstimateLoadDiffResources(retained, mapped, layout);
     EXPECT_EQ(mapped_estimate.profile.added_usage.disk_bytes, 4096);
     EXPECT_EQ(mapped_estimate.profile.added_usage.memory_bytes, 32);
-    existing.proxy_mmap.clear();
+    existing.raw_proxies.clear();
     const auto warm =
         sealed->TestPrepareLoadActions(retained, diff, schema, existing);
     EXPECT_EQ(segcore::EstimateLoadDiffResources(retained, warm, layout)
@@ -3782,7 +3799,6 @@ VortexColumn::FileInfo
 WriteArrowVortexFile(const std::filesystem::path& path,
                      FieldId field_id,
                      const std::shared_ptr<arrow::Array>& array,
-                     int64_t start_index,
                      const milvus_storage::api::Properties& properties) {
     auto schema = arrow::schema(
         {arrow::field(std::to_string(field_id.get()), array->type(), true)});
@@ -3805,15 +3821,8 @@ WriteArrowVortexFile(const std::filesystem::path& path,
     if (!close_result.ok()) {
         return {};
     }
-    auto cg_file = close_result.ValueOrDie();
-    VortexColumn::FileInfo info;
+    auto info = std::move(close_result).ValueOrDie();
     info.path = path.string();
-    info.start_index = start_index;
-    info.end_index = start_index + array->length();
-    info.file_size =
-        cg_file.Get<uint64_t>(milvus_storage::api::kPropertyFileSize, 0);
-    info.footer_size =
-        cg_file.Get<uint64_t>(milvus_storage::api::kPropertyFooterSize, 0);
     return info;
 }
 
@@ -3821,13 +3830,9 @@ VortexColumn::FileInfo
 WriteInt64ListVortexFile(const std::filesystem::path& path,
                          FieldId field_id,
                          const std::vector<VortexInt64ListRow>& rows,
-                         int64_t start_index,
                          const milvus_storage::api::Properties& properties) {
-    return WriteArrowVortexFile(path,
-                                field_id,
-                                BuildVortexInt64ListArray(rows),
-                                start_index,
-                                properties);
+    return WriteArrowVortexFile(
+        path, field_id, BuildVortexInt64ListArray(rows), properties);
 }
 
 }  // namespace
@@ -3873,7 +3878,6 @@ TEST(test_chunk_segment, VortexElementNullableArrayOutput) {
         {std::vector<std::optional<int64_t>>{10, std::nullopt, 30},
          std::vector<std::optional<int64_t>>{std::nullopt},
          std::nullopt},
-        0,
         *properties);
     auto second = WriteInt64ListVortexFile(
         dir / "second.vx",
@@ -3881,7 +3885,6 @@ TEST(test_chunk_segment, VortexElementNullableArrayOutput) {
         {std::vector<std::optional<int64_t>>{50, std::nullopt},
          std::vector<std::optional<int64_t>>{},
          std::vector<std::optional<int64_t>>{60}},
-        3,
         *properties);
     std::vector<std::string> field_names{std::to_string(field.get())};
     auto column_group = std::make_shared<VortexColumnGroup>(
@@ -3891,11 +3894,8 @@ TEST(test_chunk_segment, VortexElementNullableArrayOutput) {
         field_names.size(),
         CacheWarmupPolicy::CacheWarmupPolicy_Disable,
         nullptr);
-    auto column = std::make_shared<VortexColumn>(field,
-                                                 field_meta,
-                                                 std::to_string(field.get()),
-                                                 properties,
-                                                 column_group);
+    auto column = std::make_shared<VortexColumn>(
+        field, field_meta, std::to_string(field.get()), column_group);
 
     auto current = sealed->TestGetPublishedStateSnapshot();
     auto runtime = sealed->TestCloneMutableRuntimeResourceState();
@@ -4024,14 +4024,12 @@ TEST(test_chunk_segment, VortexNestedArrayOutputMatchesSourceRows) {
         field,
         BuildVortexInt64NestedArray(
             {Row{Leaf{1, std::nullopt}, std::nullopt, Leaf{}}, std::nullopt}),
-        0,
         *properties);
     auto second = WriteArrowVortexFile(
         dir / "second.vx",
         field,
         BuildVortexInt64NestedArray(
             {Row{}, Row{Leaf{std::nullopt}, Leaf{4, 5}}, Row{Leaf{6}}}),
-        2,
         *properties);
     std::vector<std::string> field_names{std::to_string(field.get())};
     auto column_group = std::make_shared<VortexColumnGroup>(
@@ -4041,11 +4039,8 @@ TEST(test_chunk_segment, VortexNestedArrayOutputMatchesSourceRows) {
         field_names.size(),
         CacheWarmupPolicy::CacheWarmupPolicy_Disable,
         nullptr);
-    auto column = std::make_shared<VortexColumn>(field,
-                                                 field_meta,
-                                                 std::to_string(field.get()),
-                                                 properties,
-                                                 column_group);
+    auto column = std::make_shared<VortexColumn>(
+        field, field_meta, std::to_string(field.get()), column_group);
 
     auto current = sealed->TestGetPublishedStateSnapshot();
     auto runtime = sealed->TestCloneMutableRuntimeResourceState();
