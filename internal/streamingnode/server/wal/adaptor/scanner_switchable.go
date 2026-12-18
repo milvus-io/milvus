@@ -13,15 +13,13 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/options"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls"
-	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 var (
-	_                       switchableScanner = (*tailingScanner)(nil)
-	_                       switchableScanner = (*catchupScanner)(nil)
-	errReplayStartTruncated                   = merr.WrapErrServiceUnavailable("replica replay start position was truncated")
+	_ switchableScanner = (*tailingScanner)(nil)
+	_ switchableScanner = (*catchupScanner)(nil)
 )
 
 // newSwitchableScanner creates a new switchable scanner.
@@ -136,7 +134,7 @@ func (s *catchupScanner) Do(ctx context.Context) (switchableScanner, error) {
 		s.oldVersionLastConfirmedTracker = nil
 		switchedScanner, err := s.consumeWithScanner(ctx, scanner)
 		if err != nil {
-			if errors.IsAny(err, message.ErrCorruptedChunk, message.ErrCorruptedFrame, errReplayStartTruncated) {
+			if errors.IsAny(err, message.ErrCorruptedChunk, message.ErrCorruptedFrame, walimpls.ErrReplayStartTruncated) {
 				return nil, err
 			}
 			s.logger.Warn(ctx, "scanner consuming was interrpurted with error, start a backoff", mlog.Err(err))
@@ -167,10 +165,8 @@ func (s *catchupScanner) consumeWithScanner(ctx context.Context, scanner walimpl
 				return nil, scanner.Error()
 			}
 			if expectedStartID != nil {
-				if msg.MessageID().WALName() != expectedStartID.WALName() || !msg.MessageID().EQ(expectedStartID) {
-					if err := s.verifyInclusiveTruncation(ctx, expectedStartID, msg.MessageID()); err != nil {
-						return nil, err
-					}
+				if err := walimpls.VerifyStartPosition(ctx, s.innerWAL, expectedStartID, msg.MessageID()); err != nil {
+					return nil, err
 				}
 				expectedStartID = nil
 			}
@@ -287,27 +283,6 @@ func (s *catchupScanner) consumeWithScanner(ctx context.Context, scanner walimpl
 	}
 }
 
-func (s *catchupScanner) verifyInclusiveTruncation(ctx context.Context, expected, actual message.MessageID) error {
-	inspector, ok := s.innerWAL.(walimpls.TruncationInspector)
-	if !ok {
-		return errReplayStartTruncated
-	}
-	truncated, err := inspector.TruncatedMessageID(ctx, expected.WALName())
-	if err != nil || truncated == nil {
-		return errReplayStartTruncated
-	}
-	// Backends such as Woodpecker truncate inclusively through checkpoint.MessageID
-	// and start the reader at checkpoint.MessageID+1. Accept only when the reported
-	// truncation point equals expected (never when truncated past expected or before it).
-	if truncated.WALName() != expected.WALName() || !truncated.EQ(expected) {
-		return errReplayStartTruncated
-	}
-	if actual.WALName() == expected.WALName() && actual.LT(expected) {
-		return errReplayStartTruncated
-	}
-	return nil
-}
-
 func (s *catchupScanner) advanceReconnectPosition(barrier message.ImmutableMessage) {
 	// A linked AlterWAL confirms the old leg through the target leg's anchor.
 	start, err := message.WALSwitchStart(barrier)
@@ -339,6 +314,7 @@ func (s *catchupScanner) createReaderWithBackoff(ctx context.Context, deliverPol
 			Name:                s.scannerName,
 			DeliverPolicy:       deliverPolicy,
 			ReadAheadBufferSize: bufSize,
+			VerifyStartPosition: s.verifyStartPosition,
 		})
 		if err == nil {
 			return innerScanner, nil
