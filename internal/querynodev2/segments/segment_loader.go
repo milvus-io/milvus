@@ -1327,6 +1327,33 @@ func (loader *segmentLoader) loadBloomFilter(ctx context.Context, segmentID int6
 	return nil
 }
 
+func isDeltaBinlogApplied(binlog *datapb.Binlog, segment Segment) bool {
+	// the segment has applied the delta logs, skip it
+	return binlog.GetTimestampTo() > 0 && // this field may be missed in legacy versions
+		binlog.GetTimestampTo() < segment.LastDeltaTimestamp()
+}
+
+func filterPendingDeltaLogs(deltaLogs []*datapb.FieldBinlog, segment Segment) []*datapb.FieldBinlog {
+	pending := make([]*datapb.FieldBinlog, 0, len(deltaLogs))
+	for _, deltaLog := range deltaLogs {
+		binlogs := make([]*datapb.Binlog, 0, len(deltaLog.GetBinlogs()))
+		for _, bLog := range deltaLog.GetBinlogs() {
+			if isDeltaBinlogApplied(bLog, segment) {
+				continue
+			}
+			binlogs = append(binlogs, bLog)
+		}
+		if len(binlogs) > 0 {
+			pending = append(pending, &datapb.FieldBinlog{
+				FieldID:     deltaLog.GetFieldID(),
+				ChildFields: deltaLog.GetChildFields(),
+				Binlogs:     binlogs,
+			})
+		}
+	}
+	return pending
+}
+
 // loadDeltalogs performs the internal actions of `LoadDeltaLogs`
 // this function does not perform resource check and is meant be used among other load APIs.
 func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment, deltaLogs []*datapb.FieldBinlog) error {
@@ -1343,9 +1370,7 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 	for _, deltaLog := range deltaLogs {
 		for _, bLog := range deltaLog.GetBinlogs() {
 			bLog := bLog
-			// the segment has applied the delta logs, skip it
-			if bLog.GetTimestampTo() > 0 && // this field may be missed in legacy versions
-				bLog.GetTimestampTo() < segment.LastDeltaTimestamp() {
+			if isDeltaBinlogApplied(bLog, segment) {
 				continue
 			}
 			future := GetLoadPool().Submit(func() (any, error) {
@@ -1419,19 +1444,24 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 // LoadDeltaLogs load deltalog and write delta data into provided segment.
 // it also executes resource protection logic in case of OOM.
 func (loader *segmentLoader) LoadDeltaLogs(ctx context.Context, segment Segment, deltaLogs []*datapb.FieldBinlog) (err error) {
+	pendingDeltaLogs := filterPendingDeltaLogs(deltaLogs, segment)
+	if len(pendingDeltaLogs) == 0 {
+		return nil
+	}
+
 	loadInfo := &querypb.SegmentLoadInfo{
 		SegmentID:    segment.ID(),
 		CollectionID: segment.Collection(),
-		Deltalogs:    deltaLogs,
+		Deltalogs:    pendingDeltaLogs,
 	}
 	// Check memory & storage limit
 	requestResourceResult, err := loader.requestResource(ctx, loadInfo)
 	if err != nil {
-		log.Warn("request resource failed", zap.Error(err))
+		log.Ctx(ctx).Warn("request resource failed", zap.Error(err))
 		return err
 	}
 	defer func() { loader.freeRequestResource(requestResourceResult, err) }()
-	return loader.loadDeltalogs(ctx, segment, deltaLogs)
+	return loader.loadDeltalogs(ctx, segment, pendingDeltaLogs)
 }
 
 func (loader *segmentLoader) patchEntryNumber(ctx context.Context, segment *LocalSegment, loadInfo *querypb.SegmentLoadInfo) error {

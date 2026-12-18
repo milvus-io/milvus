@@ -177,10 +177,9 @@ type shardDelegator struct {
 	deleteMut    sync.RWMutex
 	deleteBuffer deletebuffer.DeleteBuffer[*deletebuffer.Item]
 
-	sf          conc.Singleflight[int64]
-	loader      segments.Loader
-	tsCond      *syncutil.ContextCond
-	latestTsafe *atomic.Uint64
+	sf            conc.Singleflight[int64]
+	loader        segments.Loader
+	tsafeNotifier syncutil.WatermarkNotifier
 	// queryHook
 	queryHook      optimizers.QueryHook
 	partitionStats map[UniqueID]*storage.PartitionStatsSnapshot
@@ -362,9 +361,10 @@ func (sd *shardDelegator) modifyQueryRequest(req *querypb.QueryRequest, scope qu
 
 // workerReadContext retries one transient RPC error on a pinned worker, but
 // returns immediately on a failed connection so Proxy can try another replica,
-// and on a worker that refuses the request as overloaded.
+// and on a worker that refuses the request as overloaded. It also forwards any
+// single-replica queue-wait marker onto outgoing gRPC metadata.
 func workerReadContext(ctx context.Context) context.Context {
-	return grpcclient.WithFailFastOnOverload(grpcclient.WithFailFastOnConnectionError(retry.WithMaxAttemptsContext(ctx, 2)))
+	return contextutil.PropagateSingleReplica(grpcclient.WithFailFastOnOverload(grpcclient.WithFailFastOnConnectionError(retry.WithMaxAttemptsContext(ctx, 2))))
 }
 
 // Search preforms search operation on shard.
@@ -420,7 +420,22 @@ func (sd *shardDelegator) search(ctx context.Context, req *querypb.SearchRequest
 		log.Warn("Search organizeSubTask failed", zap.Error(err))
 		return nil, err
 	}
-	results, err := executeSubTasks(ctx, tasks, NewRowCountBasedEvaluator(sealedRowCount), func(ctx context.Context, req *querypb.SearchRequest, worker cluster.Worker) (*internalpb.SearchResults, error) {
+	// executeSubTasks only evaluates coverage after a task fails. Build the
+	// scoped denominator there so successful searches do not allocate the map.
+	evaluator := func(taskType string, successSegments typeutil.Set[int64], failureSegments []int64, errors []error) (bool, float64) {
+		effectiveSealedRowCount := make(map[int64]int64)
+		for _, item := range sealed {
+			for _, seg := range item.Segments {
+				if cnt, ok := sealedRowCount[seg.SegmentID]; ok {
+					effectiveSealedRowCount[seg.SegmentID] = cnt
+				}
+			}
+		}
+		// Keep required offline/unloaded segments in scope. An empty map rejects
+		// partial results, so a growing-only failure still fails the search.
+		return NewRowCountBasedEvaluator(effectiveSealedRowCount)(taskType, successSegments, failureSegments, errors)
+	}
+	results, err := executeSubTasks(ctx, tasks, evaluator, func(ctx context.Context, req *querypb.SearchRequest, worker cluster.Worker) (*internalpb.SearchResults, error) {
 		ctx = workerReadContext(ctx)
 		resp, err := worker.SearchSegments(ctx, req)
 		if grpcclient.IsServerIDMismatchErr(err) {
@@ -538,7 +553,8 @@ func (sd *shardDelegator) Search(ctx context.Context, req *querypb.SearchRequest
 					searchReq.GetReq().MvccTimestamp = tSafe
 				}
 				searchReq.Req.CollectionTtlTimestamps = req.GetReq().GetCollectionTtlTimestamps()
-				results, err := sd.search(ctx, searchReq, sealed, growing, sealedRowCount)
+				subSealed, subGrowing := filterSegmentsByPartition(sealed, growing, subReq.GetPartitionIDs())
+				results, err := sd.search(ctx, searchReq, subSealed, subGrowing, sealedRowCount)
 				if err != nil {
 					return nil, err
 				}
@@ -872,14 +888,19 @@ func organizeSubTask[T any](ctx context.Context,
 		// update request
 		req := modify(req, scope, segmentIDs, workerID)
 
-		// for partial search, tolerate some worker are offline
-		worker, err := sd.workerManager.GetWorker(ctx, workerID)
-		if err != nil {
-			log.Warn("failed to get worker for sub task",
-				zap.Int64("nodeID", workerID),
-				zap.Int64s("segments", segmentIDs),
-				zap.Error(err),
-			)
+		// Unavailable-segment placeholders have no worker. Looking up node -1
+		// would unnecessarily query the session registry before failing.
+		var worker cluster.Worker
+		if workerID != -1 {
+			var err error
+			worker, err = sd.workerManager.GetWorker(ctx, workerID)
+			if err != nil {
+				log.Warn("failed to get worker for sub task",
+					zap.Int64("nodeID", workerID),
+					zap.Int64s("segments", segmentIDs),
+					zap.Error(err),
+				)
+			}
 		}
 
 		result = append(result, subTask[T]{
@@ -937,7 +958,12 @@ func executeSubTasks[T any, R interface {
 				} else {
 					segments = []int64{}
 				}
-				err = merr.WrapErrServiceInternalMsg("segments not loaded in any worker: %v", segments[:min(len(segments), 10)])
+				if task.targetID == -1 {
+					// Loading or target sync can make these segments readable again.
+					err = merr.WrapErrServiceUnavailableMsg("segments not ready for query: %v", segments[:min(len(segments), 10)])
+				} else {
+					err = merr.WrapErrServiceInternalMsg("segments not loaded in any worker: %v", segments[:min(len(segments), 10)])
+				}
 			} else {
 				result, err = execute(ctx, task.req, task.worker)
 				if result.GetStatus().GetErrorCode() != commonpb.ErrorCode_Success {
@@ -1051,13 +1077,13 @@ func (sd *shardDelegator) waitTSafe(ctx context.Context, ts uint64) (uint64, err
 	log := sd.getLogger(ctx)
 
 	// Fast path: tSafe already meets the guarantee timestamp.
-	latestTSafe := sd.latestTsafe.Load()
+	latestTSafe := sd.tsafeNotifier.Current()
 	if latestTSafe >= ts {
 		return latestTSafe, nil
 	}
 
 	// Slow path: tSafe has not yet reached the guarantee timestamp,
-	// need to wait for tSafe to advance via condition variable.
+	// wait for tSafe to advance.
 
 	// check whether tsafe downgraded
 	if paramtable.Get().QueryNodeCfg.DowngradeTsafe.GetAsBool() {
@@ -1085,32 +1111,32 @@ func (sd *shardDelegator) waitTSafe(ctx context.Context, ts uint64) (uint64, err
 	// (e.g. forward delete retrying against a dead QueryNode).
 	stallTimeout := paramtable.Get().QueryNodeCfg.WaitTsafeStallTimeout.GetAsDurationByParse()
 
-	// Standard condition variable pattern: Lock → for !condition { Wait } → Unlock
-	sd.tsCond.L.Lock()
-	for sd.latestTsafe.Load() < ts && sd.Serviceable() {
-		stallCtx, stallCancel := context.WithTimeout(ctx, stallTimeout)
-		err := sd.tsCond.Wait(stallCtx)
-		stallCancel()
-		if err != nil {
-			// Wait returned without holding the lock.
-			if ctx.Err() != nil {
-				return 0, ctx.Err()
-			}
-			// No broadcast within stallTimeout — tSafe is stalled.
-			log.Warn("tsafe stall detected, fast-fail to allow proxy failover",
-				zap.Uint64("currentTsafe", sd.latestTsafe.Load()),
-				zap.Uint64("targetTs", ts),
-				zap.Duration("stallTimeout", stallTimeout),
-			)
-			return 0, WrapErrTsLagTooLarge(sd.vchannelName, gt.Sub(st), stallTimeout)
-		}
-		// Woken by broadcast with lock re-acquired, loop back to re-check condition.
+	if !sd.Serviceable() {
+		return 0, merr.WrapErrChannelNotAvailable(sd.vchannelName, "delegator closed during wait tsafe")
 	}
-	current := sd.latestTsafe.Load()
-	serviceable := sd.Serviceable()
-	sd.tsCond.L.Unlock()
-
-	if !serviceable {
+	var err error
+	current := sd.tsafeNotifier.Current()
+	if stallTimeout <= 0 && current < ts {
+		// The legacy configuration treats a nonpositive timeout as already expired.
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		err = syncutil.ErrWatermarkStalled
+	} else {
+		current, err = sd.tsafeNotifier.WaitWithStallTimeout(ctx, ts, stallTimeout)
+	}
+	if errors.Is(err, syncutil.ErrWatermarkStalled) {
+		log.Warn("tsafe stall detected, fast-fail to allow proxy failover",
+			zap.Uint64("currentTsafe", current),
+			zap.Uint64("targetTs", ts),
+			zap.Duration("stallTimeout", stallTimeout),
+		)
+		return 0, WrapErrTsLagTooLarge(sd.vchannelName, gt.Sub(st), stallTimeout)
+	}
+	if err != nil {
+		return 0, err
+	}
+	if !sd.Serviceable() {
 		return 0, merr.WrapErrChannelNotAvailable(sd.vchannelName, "delegator closed during wait tsafe")
 	}
 	return current, nil
@@ -1144,16 +1170,9 @@ func (sd *shardDelegator) updateLatestRequiredMVCCTimestamp(ts uint64) {
 // updateTSafe read current tsafe value from tsafeManager.
 func (sd *shardDelegator) UpdateTSafe(tsafe uint64) {
 	log := sd.getLogger(context.Background()).WithRateGroup(fmt.Sprintf("UpdateTSafe-%s", sd.vchannelName), 1, 60)
-	if tsafe <= sd.latestTsafe.Load() {
+	if !sd.tsafeNotifier.Advance(tsafe) {
 		return
 	}
-
-	// Store and broadcast under lock to prevent lost wakeups:
-	// without the lock, a waiter could observe the old tSafe, then enter
-	// Wait() after the broadcast has already fired, missing the notification.
-	sd.tsCond.LockAndBroadcast()
-	sd.latestTsafe.Store(tsafe)
-	sd.tsCond.L.Unlock()
 
 	// Check if caught up with streaming data (all fields are atomic, no lock needed)
 	if sd.catchingUpStreamingData.Load() {
@@ -1176,7 +1195,7 @@ func (sd *shardDelegator) UpdateTSafe(tsafe uint64) {
 }
 
 func (sd *shardDelegator) GetTSafe() uint64 {
-	return sd.latestTsafe.Load()
+	return sd.tsafeNotifier.Current()
 }
 
 // CatchingUpStreamingData returns true if delegator is still catching up with streaming data.
@@ -1442,9 +1461,8 @@ func (sd *shardDelegator) Close() {
 	}
 	sd.lifetime.SetState(lifetime.Stopped)
 	sd.lifetime.Close()
-	// broadcast to all waitTsafe to quit
-	sd.tsCond.LockAndBroadcast()
-	sd.tsCond.L.Unlock()
+	// wake all waitTSafe callers so they observe the closed delegator
+	sd.tsafeNotifier.Close(merr.WrapErrChannelNotAvailable(sd.vchannelName, "delegator closed during wait tsafe"))
 	sd.lifetime.Wait()
 
 	// Mark distribution closed before refunding candidates so stale updates are ignored.
@@ -1574,7 +1592,6 @@ func NewShardDelegator(ctx context.Context, collectionID UniqueID, replicaID Uni
 		distribution:   NewDistribution(channel, queryView),
 		deleteBuffer: deletebuffer.NewListDeleteBuffer[*deletebuffer.Item](startTs, sizePerBlock,
 			[]string{fmt.Sprint(paramtable.GetNodeID()), channel}),
-		latestTsafe:                atomic.NewUint64(startTs),
 		loader:                     loader,
 		queryHook:                  queryHook,
 		chunkManager:               chunkManager,
@@ -1615,7 +1632,7 @@ func NewShardDelegator(ctx context.Context, collectionID UniqueID, replicaID Uni
 		sd.idfOracle.Start()
 	}
 
-	sd.tsCond = syncutil.NewContextCond(&sync.Mutex{})
+	sd.tsafeNotifier.Advance(startTs)
 	paramtable.Get().Watch(paramtable.Get().QueryNodeCfg.DelegatorPostLoadConcurrencyFactor.Key, postLoadConfigHandler)
 	log.Info("finish build new shardDelegator")
 	return sd, nil

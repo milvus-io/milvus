@@ -19,6 +19,8 @@ package scheduler
 import (
 	"context"
 	"time"
+
+	"github.com/milvus-io/milvus/pkg/v2/util/contextutil"
 )
 
 // QueueBudget belongs to one original request, even after its task is merged.
@@ -40,7 +42,7 @@ func (b QueueBudget) ExpiryError(ctx context.Context, now time.Time) error {
 		}
 	}
 	if limit := admittedWaitLimit(b.MaxWait); limit > 0 && now.Sub(b.EnqueueTime) > limit {
-		return queueOverloadedError(limit, now.Sub(b.EnqueueTime))
+		return queueOverloadedError(now.Sub(b.EnqueueTime), ctx != nil && contextutil.IsSingleReplica(ctx))
 	}
 	return nil
 }

@@ -2886,7 +2886,9 @@ type queryCoordConfig struct {
 	AutoBalanceInterval        ParamItem `refreshable:"true"`
 	IndexCheckInterval         ParamItem `refreshable:"true"`
 	ChannelTaskTimeout         ParamItem `refreshable:"true"`
+	ChannelTaskRetryTimeout    ParamItem `refreshable:"true"`
 	SegmentTaskTimeout         ParamItem `refreshable:"true"`
+	SegmentTaskRetryTimeout    ParamItem `refreshable:"true"`
 	DistPullInterval           ParamItem `refreshable:"false"`
 	DispatchInterval           ParamItem `refreshable:"false"`
 	HeartbeatAvailableInterval ParamItem `refreshable:"true"`
@@ -3258,6 +3260,19 @@ If this parameter is set false, Milvus simply searches the growing segments with
 	}
 	p.ChannelTaskTimeout.Init(base.mgr)
 
+	p.ChannelTaskRetryTimeout = ParamItem{
+		Key:          "queryCoord.channelTaskRetryTimeout",
+		Version:      "2.6.29",
+		DefaultValue: "600000",
+		Doc: `Timeout, in milliseconds, of a channel watch retried for the same (replica, channel) after its previous
+attempt ended on the deadline (10 minutes), including retries reassigned to another node in the same
+replica, so a delegator that needs longer to catch up converges instead of being killed and retried
+forever. Completing the watch step resets it; 0 disables escalation. For initial collection/partition
+Load, ensure queryCoord.loadTimeoutSeconds covers base + retry if needed.`,
+		Export: true,
+	}
+	p.ChannelTaskRetryTimeout.Init(base.mgr)
+
 	p.SegmentTaskTimeout = ParamItem{
 		Key:          "queryCoord.segmentTaskTimeout",
 		Version:      "2.0.0",
@@ -3267,6 +3282,18 @@ If this parameter is set false, Milvus simply searches the growing segments with
 		Export:       true,
 	}
 	p.SegmentTaskTimeout.Init(base.mgr)
+
+	p.SegmentTaskRetryTimeout = ParamItem{
+		Key:          "queryCoord.segmentTaskRetryTimeout",
+		Version:      "2.6.29",
+		DefaultValue: "600000",
+		Doc: `Timeout, in milliseconds, of a segment load retried for the same (replica, segment) after its previous
+attempt ended on the deadline (10 minutes), so an oversized segment is not canceled and retried forever.
+Completing the load step resets it; 0 disables escalation. For initial collection/partition Load, ensure
+queryCoord.loadTimeoutSeconds covers base + retry if needed.`,
+		Export: true,
+	}
+	p.SegmentTaskRetryTimeout.Init(base.mgr)
 
 	p.DistPullInterval = ParamItem{
 		Key:          "queryCoord.distPullInterval",
@@ -3830,6 +3857,8 @@ type queryNodeConfig struct {
 	RequeryPoolConcurrency       ParamItem `refreshable:"false"`
 	MaxQueueWaitRatio            ParamItem `refreshable:"true"`
 	MaxQueueWait                 ParamItem `refreshable:"true"`
+	SingleReplicaMaxQueueWait    ParamItem `refreshable:"true"`
+	QueueWaitSustainWindow       ParamItem `refreshable:"true"`
 	MaxReadConcurrency           ParamItem `refreshable:"true"`
 	MaxGpuReadConcurrency        ParamItem `refreshable:"false"`
 	MaxGroupNQ                   ParamItem `refreshable:"true"`
@@ -4894,12 +4923,13 @@ Max read concurrency must greater than or equal to 1, and less than or equal to 
 	p.MaxQueueWaitRatio = ParamItem{
 		Key:          "queryNode.scheduler.maxQueueWaitRatio",
 		Version:      "2.6.28",
-		DefaultValue: "0.15",
+		DefaultValue: "0.2",
 		Doc: `The share of the time a read task has left when it is queued that it may wait in the queue.
-A task that would wait longer is refused as too many requests when it is queued, so that the Proxy can turn to another replica.
+A task that would wait longer than half of this budget is refused as too many requests when it is queued (with the default 0.2, the effective enqueue admission ratio is 10% of the remaining timeout), so that the Proxy can turn to another replica.
 Once let in, a task runs even if it waits past this limit; it is dropped only after waiting four times the limit.
-Without another eligible replica, a refusal is returned to the caller. Delete-by-expression is exempt from this wait limit; queue capacity and deadlines still apply.
-0 disables the limit: a task waits until it is executed or its deadline passes.`,
+The budget is capped by maxQueueWait when multiple replicas are live, and by singleReplicaMaxQueueWait when at most one replica is live.
+Without another eligible replica, a refusal is returned to the caller. Tasks labeled DeleteQueryLabel or ReQueryLabel are exempt from this wait limit; queue capacity and deadlines still apply.
+0 disables the limit for all read tasks: a task waits until it is executed or its deadline passes.`,
 		Export: true,
 	}
 	p.MaxQueueWaitRatio.Init(base.mgr)
@@ -4908,10 +4938,29 @@ Without another eligible replica, a refusal is returned to the caller. Delete-by
 		Key:          "queryNode.scheduler.maxQueueWait",
 		Version:      "2.6.28",
 		DefaultValue: "1s",
-		Doc:          "The longest a read task may wait in the queue when maxQueueWaitRatio is positive, whatever its deadline, and what a task without a deadline may wait. It supports duration strings such as 500ms and 1s.",
+		Doc:          "The longest a multi-replica read task may wait in the queue when maxQueueWaitRatio is positive, whatever its deadline, and what a multi-replica task without a deadline may wait. It supports duration strings such as 500ms and 1s.",
 		Export:       true,
 	}
 	p.MaxQueueWait.Init(base.mgr)
+
+	p.SingleReplicaMaxQueueWait = ParamItem{
+		Key:          "queryNode.scheduler.singleReplicaMaxQueueWait",
+		Version:      "2.6.29",
+		DefaultValue: "15s",
+		Doc:          "The longest a single-live-replica read task may wait in the queue when maxQueueWaitRatio is positive, whatever its deadline, and what a single-live-replica task without a deadline may wait. It supports duration strings such as 5s and 15s.",
+		Export:       true,
+	}
+	p.SingleReplicaMaxQueueWait.Init(base.mgr)
+
+	p.QueueWaitSustainWindow = ParamItem{
+		Key:          "queryNode.scheduler.queueWaitSustainWindow",
+		Version:      "2.6.29",
+		DefaultValue: "100ms",
+		Doc:          "How long the queue wait must stay above half of a read task's queue wait limit before the task is refused when it is queued. Admission judges by the shortest wait seen over this trailing window and the wait of the task at the head of the queue, so that a short burst that drains quickly does not refuse healthy requests. 0 judges by the wait of the task at the head of the queue alone. It supports duration strings such as 50ms and 100ms. A bare number is interpreted as milliseconds.",
+		Formatter:    formatDurationWithMillisecondFallback,
+		Export:       true,
+	}
+	p.QueueWaitSustainWindow.Init(base.mgr)
 
 	p.MaxGroupNQ = ParamItem{
 		Key:          "queryNode.grouping.maxNQ",

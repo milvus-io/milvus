@@ -1963,7 +1963,7 @@ func (suite *TaskSuite) TestBalanceChannelTask() {
 
 	// new delegator distribution hasn't updated, block balance
 	suite.scheduler.preProcess(task)
-	suite.Equal(0, task.step)
+	suite.Equal(0, task.Step())
 
 	suite.dist.ChannelDistManager.Update(1, &meta.DmChannel{
 		VchannelInfo: &datapb.VchannelInfo{
@@ -1983,12 +1983,12 @@ func (suite *TaskSuite) TestBalanceChannelTask() {
 
 	// new delegator distribution updated, task step up
 	suite.scheduler.preProcess(task)
-	suite.Equal(1, task.step)
+	suite.Equal(1, task.Step())
 
 	suite.dist.ChannelDistManager.Update(2)
 	// old delegator removed
 	suite.scheduler.preProcess(task)
-	suite.Equal(2, task.step)
+	suite.Equal(2, task.Step())
 }
 
 func (suite *TaskSuite) TestGetTasksJSON() {
