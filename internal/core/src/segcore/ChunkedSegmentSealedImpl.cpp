@@ -8662,9 +8662,14 @@ ChunkedSegmentSealedImpl::resolve_field_data_warmup_policy(
     const bool is_vector = IsVectorDataType(field_meta.get_data_type());
     bool has_index = is_vector && segment_load_info.HasPersistedIndex(field_id);
     if (is_vector && !has_index && !schema_snapshot->is_external_collection()) {
-        const auto snapshot = CapturePublishedState();
-        has_index = snapshot &&
-                    get_bit_if_present(snapshot->binlog_index_bitset, field_id);
+        if (interim_ready) {
+            has_index = get_bit_if_present(*interim_ready, field_id);
+        } else {
+            const auto snapshot = CapturePublishedState();
+            has_index =
+                snapshot &&
+                get_bit_if_present(snapshot->binlog_index_bitset, field_id);
+        }
     }
 
     // explicit_warmup_policy is the field-data override carried by the current
@@ -9503,7 +9508,6 @@ ChunkedSegmentSealedImpl::PrepareExternalColumnGroups(
     diff.column_groups_to_load.reserve(column_groups->size());
     diff.column_groups_to_lazyload.reserve(column_groups->size());
     const auto defaults = CaptureFieldDataPolicyDefaults();
-    const auto snapshot = CapturePublishedState();
     FieldWarmups resolved_fields;
     resolved_fields.reserve(stored.size());
     std::vector<FieldId> lazy_projection;
@@ -9576,7 +9580,7 @@ ChunkedSegmentSealedImpl::PrepareExternalColumnGroups(
                     segment_load_info,
                     schema_snapshot,
                     {},
-                    snapshot ? &snapshot->binlog_index_bitset : nullptr,
+                    nullptr,
                     defaults.vector_index_warmup);
                 it->second = ResolveFieldDataCachePolicy(
                     schema_snapshot, field_id, setting, defaults);
@@ -10294,7 +10298,7 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupPolicies(
                         segment_load_info,
                         schema_snapshot,
                         {},
-                        nullptr,
+                        prior ? &prior->binlog_index_bitset : nullptr,
                         defaults.vector_index_warmup);
                     it->second = ResolveFieldDataCachePolicy(
                         schema_snapshot, id, warmup, defaults);
