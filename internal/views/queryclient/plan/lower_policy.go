@@ -19,7 +19,6 @@ package plan
 import (
 	"context"
 
-	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -30,35 +29,23 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-// SearchRecovery is scoped to one serial ReadRunner. Only a real read error
-// can carry state into another graph. Never retain schema-bound placeholders
-// or re-run a successful branch to make a policy decision.
+// SearchRecovery remembers only whether fallback has already ruled out
+// optimization for this read. Each attempt builds its own primary and truth.
 type SearchRecovery struct {
-	// LookupCost belongs to the selected page, even when ground truth
-	// requires a new PK lookup on a refreshed binding.
-	LookupCost segcore.StorageCost
-
 	disableOptimization bool
-	recall              *recallCheckpoint
-}
-
-type recallCheckpoint struct {
-	winner *frame.SearchFrame
-	output searchOutput
-	valid  []bool
 }
 
 // Snapshot the compact page before dropping it. Only the winner goes through
 // highlighting, projection and wire conversion.
-func (output searchOutput) pageStats(hits *frame.SearchFrame) *frame.SearchPageStats {
+func pageStats(output frame.SearchOutputSpec, hits *frame.SearchFrame) *frame.SearchPageStats {
 	if len(hits.Results) == 0 || hits.Results[0] == nil {
 		// RecallComputeNode owns validation of missing ground truth.
 		return nil
 	}
 	data := frame.CopySearchData(hits.Results[0])
 	data.AllSearchCount = hits.AllSearchCount
-	data.PrimaryFieldName = output.wire.Output.PrimaryField.GetName()
-	page := &milvuspb.SearchResults{Status: merr.Success(), Results: data, CollectionName: output.wire.Output.CollectionName}
+	data.PrimaryFieldName = output.PrimaryField.GetName()
+	page := &milvuspb.SearchResults{Status: merr.Success(), Results: data, CollectionName: output.CollectionName}
 	return &frame.SearchPageStats{
 		ResultDataSize: proto.Size(page), RelatedDataSize: hits.RelatedDataSize, AllSearchCount: hits.AllSearchCount,
 	}
@@ -79,7 +66,7 @@ func (l lowerer) withFallback(p path, plan frame.CompiledSearchPlan, packed dag.
 			if err != nil {
 				return dag.Result[*frame.SearchFrame]{}, err
 			}
-			pages.Optimized = output.pageStats(hits)
+			pages.Optimized = pageStats(output.wire.Output, hits)
 		}
 		if r := l.env.Recovery; r != nil {
 			r.disableOptimization = true
@@ -100,7 +87,7 @@ func (l lowerer) withFallback(p path, plan frame.CompiledSearchPlan, packed dag.
 	return dag.Add(l.b, dag.MergeExactlyOne(dag.NodeSpec{ID: l.id("merge"), Kind: frame.KindControl}, checked, retried))
 }
 
-func (l lowerer) withRecall(p path, primary dag.Ref[*frame.SearchFrame], packed dag.Ref[*frame.PackedPlaceholder], requested bool, output searchOutput) dag.Ref[*frame.SearchFrame] {
+func (l lowerer) withRecall(p path, primary dag.Ref[*frame.SearchFrame], packed dag.Ref[*frame.PackedPlaceholder], requested bool, output frame.SearchOutputSpec) dag.Ref[*frame.SearchFrame] {
 	gtID, computeID, mergeID := l.id("recall_gt"), l.id("recall_compute"), l.id("recall_merge")
 	spec := dag.NodeSpec{ID: l.id("recall_check"), Kind: frame.KindControl, JumpTargets: []dag.NodeID{gtID, computeID, mergeID}}.WithDeps(primary)
 	checked := dag.Add(l.b, dag.NewFuncNode(spec, func(_ context.Context, _ *dag.ExecContext, in dag.Inputs) (dag.Result[*frame.SearchFrame], error) {
@@ -113,51 +100,25 @@ func (l lowerer) withRecall(p path, primary dag.Ref[*frame.SearchFrame], packed 
 		}
 		return dag.Jump(hits, mergeID), nil
 	}))
-	computed := l.evaluateRecall(p, checked, packed, output, nil)
-	return dag.Add(l.b, dag.MergeExactlyOne(dag.NodeSpec{ID: mergeID, Kind: frame.KindControl}, checked, computed))
-}
 
-func (l lowerer) resumeRecall(p path, saved *recallCheckpoint) (dag.Ref[*frame.SearchResponse], error) {
-	plan, err := l.env.compileSearch(p, false, true)
-	if err != nil {
-		return dag.Ref[*frame.SearchResponse]{}, err
-	}
-	packed := l.embedding(p, plan)
-	winner := constant(l.b, l.id("recall_primary"), saved.winner)
-	hits := l.evaluateRecall(p, winner, packed, saved.output, &plan)
-	return l.finishSearch(saved.output, hits), nil
-}
-
-func (l lowerer) evaluateRecall(p path, primary dag.Ref[*frame.SearchFrame], packed dag.Ref[*frame.PackedPlaceholder], output searchOutput, initial *frame.CompiledSearchPlan) dag.Ref[*frame.SearchFrame] {
-	spec := dag.NodeSpec{ID: l.id("recall_gt"), Kind: frame.KindControl}.WithDeps(primary, packed)
-	gt := l.branch(spec, p, packed, initial, true)
-	valid := l.env.pkValid
-	if initial != nil {
-		valid = l.env.Recovery.recall.valid
-	}
-	truth := dag.Add(l.b, dag.NewFuncNode(spec, func(ctx context.Context, ec *dag.ExecContext, in dag.Inputs) (dag.Result[*frame.SearchFrame], error) {
-		if initial == nil && l.env.OnRecall != nil {
+	gtSpec := dag.NodeSpec{ID: gtID, Kind: frame.KindControl}.WithDeps(checked, packed)
+	gt := l.branch(gtSpec, p, packed, nil, true)
+	truth := dag.Add(l.b, dag.NewFuncNode(gtSpec, func(ctx context.Context, ec *dag.ExecContext, in dag.Inputs) (dag.Result[*frame.SearchFrame], error) {
+		if l.env.OnRecall != nil {
 			l.env.OnRecall()
 		}
 		result, err := gt.Run(ctx, ec, in)
-		if err == nil && l.env.Discarded != nil {
-			l.env.Discarded.GroundTruth = output.pageStats(result.Output)
-		}
-		if recovery := l.env.Recovery; recovery != nil {
-			recovery.recall = nil
-			// Inconsistent requery must restart the entire read. A refresh of
-			// ground truth alone must preserve the already selected page.
-			if errors.IsAny(err, merr.ErrQueryViewNotReady, merr.ErrCollectionNotLoaded) {
-				winner, _ := dag.MustRead(in, primary)
-				recovery.recall = &recallCheckpoint{winner: winner, output: output, valid: valid}
+		if pages := l.env.Discarded; pages != nil {
+			if err == nil {
+				pages.GroundTruth = pageStats(output, result.Output)
+			} else if hits, readErr := dag.MustRead(in, checked); readErr == nil {
+				pages.Primary = pageStats(output, hits)
 			}
 		}
 		return result, err
 	}))
-	return dag.Add(l.b, nodes.RecallComputeNode{
-		ID: l.id("recall_compute"), Primary: primary, GroundTruth: truth,
-		PrimaryValid: valid, TruthValid: l.env.pkValid,
-	})
+	computed := dag.Add(l.b, nodes.RecallComputeNode{ID: computeID, Primary: checked, GroundTruth: truth})
+	return dag.Add(l.b, dag.MergeExactlyOne(dag.NodeSpec{ID: mergeID, Kind: frame.KindControl}, checked, computed))
 }
 
 // The optimized request is already available to embedding. Other requests

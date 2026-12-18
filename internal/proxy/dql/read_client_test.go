@@ -211,7 +211,7 @@ func TestSearchTaskAdmissionReport(t *testing.T) {
 		{name: "short", short: true, scans: 3, retries: 1, insufficient: 1, recalls: 1},
 		{name: "error", fail: true, scans: 2, retries: 1},
 		{name: "refresh_fallback", refreshAt: 2, short: true, scans: 4, retries: 1, insufficient: 1, recalls: 1},
-		{name: "refresh_recall", refreshAt: 3, scans: 4, retries: 1, recalls: 1},
+		{name: "refresh_recall", refreshAt: 3, scans: 5, retries: 1, recalls: 1},
 		{name: "null", null: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -248,11 +248,13 @@ func TestSearchTaskAdmissionReport(t *testing.T) {
 				i := shards.SearchCalls.Load()
 				assert.EqualValues(t, 2, r.GetLegacyReq().GetNq())
 				assert.Equal(t, i == 1, r.GetLegacyReq().IsTopkReduce)
-				fallback := int32(2)
-				if tc.refreshAt == 2 {
-					fallback++
+				// Fallback disables optimization. After a refresh the new
+				// primary runs directly, then requests ground truth again.
+				recallAt := int32(3)
+				if tc.refreshAt != 0 && i > tc.refreshAt {
+					recallAt = tc.refreshAt + 2
 				}
-				assert.Equal(t, i > fallback, r.GetLegacyReq().IsRecallEvaluation)
+				assert.Equal(t, i == recallAt, r.GetLegacyReq().IsRecallEvaluation)
 				if i == tc.refreshAt {
 					return nil, merr.ErrQueryViewNotReady
 				}
@@ -260,7 +262,7 @@ func TestSearchTaskAdmissionReport(t *testing.T) {
 					return nil, merr.ErrServiceInternal
 				}
 				page := &schemapb.SearchResultData{NumQueries: 2, TopK: 2, Topks: []int64{2, 2}, Ids: ids(5, 6, 7, 8), Scores: []float32{.9, .8, .7, .6}}
-				if i == 1 || tc.short && i == fallback {
+				if i == 1 || tc.short && i == tc.scans-1 {
 					page.Topks, page.Ids, page.Scores = []int64{1, 1}, ids(5, 7), []float32{.9, .7}
 				}
 				return &internalpb.SearchResults{
@@ -313,10 +315,7 @@ func TestSearchTaskAdmissionReport(t *testing.T) {
 			require.Equal(t, []float32{1, 1}, queued.Result().Results.Recalls)
 			require.Equal(t, []float32{1, 0, 1}, task.Result().Results.Recalls)
 			require.Equal(t, queued.StorageCost(), task.StorageCost())
-			winningScan := int64(2)
-			if tc.refreshAt == 2 {
-				winningScan++
-			}
+			winningScan := int64(tc.scans - 1)
 			require.True(t, task.response.Report.FallbackTriggered)
 			require.Equal(t, tc.short, task.response.Report.FallbackInsufficient)
 			require.True(t, task.response.Report.RecallEvaluated)

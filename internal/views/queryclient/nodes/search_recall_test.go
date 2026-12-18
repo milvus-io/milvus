@@ -56,21 +56,6 @@ func TestComputeRecall(t *testing.T) {
 	require.ErrorIs(t, ComputeRecall(missing, missing), merr.ErrServiceInternal)
 }
 
-func TestRecallAfterPKRefresh(t *testing.T) {
-	primary := &schemapb.SearchResultData{NumQueries: 2, Topks: []int64{1, 1}, Ids: testSearchResultIDs(1, 2)}
-	truth := &schemapb.SearchResultData{NumQueries: 1, Topks: []int64{1}, Ids: testSearchResultIDs(2)}
-	n := RecallComputeNode{TruthValid: []bool{false, true}}
-	require.NoError(t, n.compute(primary, truth))
-	require.Equal(t, []float32{0, 1}, primary.Recalls)
-	require.Empty(t, truth.Recalls)
-	n.PrimaryValid = []bool{true}
-	require.ErrorIs(t, n.compute(primary, truth), merr.ErrServiceInternal)
-	n.PrimaryValid, n.TruthValid = nil, []bool{true, true}
-	require.ErrorIs(t, n.compute(primary, truth), merr.ErrServiceInternal)
-	n.TruthValid = []bool{false, false, true}
-	require.ErrorIs(t, n.compute(primary, truth), merr.ErrParameterInvalid)
-}
-
 func TestRecallComputeNode(t *testing.T) {
 	var b, other dag.Builder
 	primary := dag.AddInput[*frame.SearchFrame](&b, "primary")
@@ -79,8 +64,8 @@ func TestRecallComputeNode(t *testing.T) {
 	f := &frame.SearchFrame{ExecutionMeta: frame.ExecutionMeta{
 		Binding: &frame.ReadBinding{CollectionID: 42}, ScanCost: segcore.StorageCost{ScannedRemoteBytes: 3, ScannedTotalBytes: 19},
 		ChannelSnapshots: map[string]uint64{"vc": 13}, Plans: []frame.ShardPlan{{}}, FeatureBits: 7, ResultSizeInsufficient: true, IsRecallEvaluation: true,
-	}, Results: []*schemapb.SearchResultData{{NumQueries: 1, Topks: []int64{2}, Ids: testSearchResultIDs(1, 2), Recalls: []float32{1}}, {TopK: 7}}}
-	truth := &frame.SearchFrame{Results: []*schemapb.SearchResultData{{NumQueries: 1, Topks: []int64{2}, Ids: testSearchResultIDs(2, 3)}}}
+	}, Results: []*schemapb.SearchResultData{{NumQueries: 2, Topks: []int64{2, 1}, Ids: testSearchResultIDs(1, 2, 4), Recalls: []float32{1, 0}}, {TopK: 7}}}
+	truth := &frame.SearchFrame{Results: []*schemapb.SearchResultData{{NumQueries: 2, Topks: []int64{2, 1}, Ids: testSearchResultIDs(2, 3, 4)}}}
 	before, gtBefore := proto.CloneOf(f.Results[0]), proto.CloneOf(truth.Results[0])
 	n := RecallComputeNode{ID: "recall", Primary: primary, GroundTruth: gt}
 	require.Equal(t, frame.KindCompute, n.Spec().Kind)
@@ -91,7 +76,7 @@ func TestRecallComputeNode(t *testing.T) {
 	result, err := exec.Run(t.Context(), g, primary.Bind(f), gt.Bind(truth))
 	require.NoError(t, err)
 	out := result.Outputs[0].(*frame.SearchFrame)
-	require.Equal(t, []float32{.5}, out.Results[0].Recalls)
+	require.Equal(t, []float32{.5, 1}, out.Results[0].Recalls)
 	require.Same(t, f.Results[1], out.Results[1])
 	require.NotSame(t, f.Results[0], out.Results[0])
 	require.Equal(t, f.ExecutionMeta, out.ExecutionMeta)
@@ -106,6 +91,6 @@ func TestRecallComputeNode(t *testing.T) {
 	require.ErrorIs(t, err, merr.ErrServiceInternal)
 	_, err = exec.Run(t.Context(), g, primary.Bind(f), gt.Bind(&frame.SearchFrame{}))
 	require.ErrorIs(t, err, merr.ErrServiceInternal)
-	_, err = exec.Run(t.Context(), g, primary.Bind(f), gt.Bind(&frame.SearchFrame{Results: []*schemapb.SearchResultData{{NumQueries: 2}}}))
+	_, err = exec.Run(t.Context(), g, primary.Bind(f), gt.Bind(&frame.SearchFrame{Results: []*schemapb.SearchResultData{{NumQueries: 1}}}))
 	require.ErrorIs(t, err, merr.ErrParameterInvalid)
 }

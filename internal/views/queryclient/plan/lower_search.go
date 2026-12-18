@@ -32,8 +32,7 @@ func (l lowerer) search(p path) (dag.Ref[*frame.SearchResponse], error) {
 	var zero dag.Ref[*frame.SearchResponse]
 	policy := p.vector.ExecutionPolicy()
 	optimized := p.vector.AllowOptimizedSearch || policy.Fallback.Enabled
-	recovery := l.env.Recovery
-	if recovery != nil && recovery.disableOptimization {
+	if recovery := l.env.Recovery; recovery != nil && recovery.disableOptimization {
 		policy.Fallback.Enabled, optimized = false, false
 	}
 	limit := p.expectedLimit()
@@ -48,9 +47,6 @@ func (l lowerer) search(p path) (dag.Ref[*frame.SearchResponse], error) {
 	}
 	if p.highlight != nil && l.env.Analyzer == nil && l.env.Semantic == nil {
 		return zero, merr.WrapErrServiceInternalMsg("highlight requires an analyzer or semantic highlighter")
-	}
-	if recovery != nil && recovery.recall != nil {
-		return l.resumeRecall(p, recovery.recall)
 	}
 	plan, err := l.env.compileSearch(p, optimized, false)
 	if err != nil {
@@ -68,7 +64,7 @@ func (l lowerer) search(p path) (dag.Ref[*frame.SearchResponse], error) {
 		hits = l.searchCore(p, plan, packed)
 	}
 	if policy.Recall.Allowed {
-		hits = l.withRecall(p, hits, packed, policy.Recall.Requested, final)
+		hits = l.withRecall(p, hits, packed, policy.Recall.Requested, final.wire.Output)
 	}
 	return l.finishSearch(final, hits), nil
 }
@@ -350,8 +346,6 @@ func (l lowerer) projection(p path, plan frame.CompiledSearchPlan) (frame.Search
 	return spec, wire
 }
 
-// Output descriptors belong to the selected candidate page, even if a
-// ground-truth read subsequently needs a refreshed schema.
 type searchOutput struct {
 	project               frame.SearchProjectSpec
 	wire                  frame.SearchWireSpec

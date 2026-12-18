@@ -356,11 +356,12 @@ winning page once. Only the first scan asks workers to collect execution
 feature bits. The graph cost includes all executed branches. The result cost
 excludes discarded candidates and ground truth.
 
-A serial read can carry a `SearchRecovery` checkpoint across a genuine error.
-Once fallback is selected, a new binding keeps optimization disabled. A
-refresh or reload during ground truth preserves the winner and its output
-descriptors while compiling a fresh reference scan. An inconsistent retained
-read discards the selection and restarts the read.
+`SearchRecovery` remembers only whether fallback has disabled optimization
+for this serial read. Errors propagate to the read runner. A refresh or
+reload during ground truth restarts the whole graph, as does an inconsistent
+retained read. Each attempt builds its own primary, embedding and output
+descriptors. The recall check runs on that attempt's winner, so both inputs
+to `RecallComputeNode` use the same binding and query layout.
 
 ### 7.2 Secondary reads
 
@@ -370,11 +371,9 @@ read discards the selection and restarts the read.
   ANN work. Otherwise `NestedQueryNode(main)` executes the optimized compact
   Search graph, including any fallback and recall. `ExpandNullVectorsNode`
   restores `Topks`, `AggTopks` and `Recalls` before the exclusive merge.
-  If ground truth needs a new binding, the checkpoint retains the selected
-  page's NULL mask and lookup cost. `RecallComputeNode` aligns hit counts
-  by original input position and produces recalls in the selected page's
-  compact order. An all-NULL reference lookup supplies empty ground truth
-  without an ANN scan. Expansion always uses the selected page's mask.
+  A retry repeats the lookup and packing. Primary and ground truth share
+  the resulting compact query order. Expansion uses that same NULL mask.
+  Only the successful attempt's lookup cost contributes to the response.
 - `LookupCalcDistanceRef` lowers to `ref_lookup → extract_ref → main_query`.
   The reference scan is limited to two rows. Extraction merges the batch,
   requires exactly one non-NULL vector and validates its type and dimension.

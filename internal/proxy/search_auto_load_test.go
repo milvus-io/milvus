@@ -959,8 +959,9 @@ func TestDQLAutoLoadRetryPreservesSearchFallbackAndRecall(t *testing.T) {
 				assert.NoError(t, proto.Unmarshal(r.GetLegacyReq().SerializedExprPlan, &plan))
 				assert.Equal(t, calls == 1, plan.GetPlanOptions().GetCollectFeatureBits())
 				assert.True(t, plan.GetPlanOptions().GetExprUseJsonStats())
-				if calls == 1 {
+				if calls == 1 || mode == "recall" && calls == 3 {
 					assert.True(t, r.GetLegacyReq().IsTopkReduce)
+					assert.False(t, r.GetLegacyReq().IsRecallEvaluation)
 					return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success(), IsTopkReduce: mode == "fallback", IsRecallEvaluation: mode == "recall"}}, nil
 				}
 				assert.False(t, r.GetLegacyReq().IsTopkReduce)
@@ -983,7 +984,11 @@ func TestDQLAutoLoadRetryPreservesSearchFallbackAndRecall(t *testing.T) {
 			resp, err := node.Search(t.Context(), request)
 			require.NoError(t, err)
 			require.NoError(t, merr.Error(resp.GetStatus()))
-			require.Equal(t, 3, calls)
+			if mode == "recall" {
+				require.Equal(t, 4, calls)
+			} else {
+				require.Equal(t, 3, calls)
+			}
 			require.Equal(t, initial+1, testutil.ToFloat64(count))
 			require.Zero(t, checks, "a View refresh must not trigger AutoLoad")
 		})

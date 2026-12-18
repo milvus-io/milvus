@@ -495,70 +495,118 @@ func TestStandaloneSearchFallbackError(t *testing.T) {
 }
 
 func TestStandaloneSearchRefreshDuringRecall(t *testing.T) {
-	enableQueryStream(t, false)
-	early, late := searchCollection(t, 1), searchCollection(t, 2)
-	lookup := mockey.Mock((*testReadHost).ResolveCollection).Return(mockey.Sequence(early, nil).Then(late, nil)).Build()
-	defer lookup.UnPatch()
-	invalidate := mockey.Mock((*testReadHost).InvalidateCollection).Return().Build()
-	defer invalidate.UnPatch()
-	c := testViewClient(t, ViewQueryClientConfig{MetadataProvider: &testReadHost{}})
-	req := booksSearch(t)
-	req.AllowOptimizedSearch = true
-	req.RecallEvaluation = true
-	req.CollectReadUsage = true
-	var pages []frame.DiscardedSearchPages
-	req.Observer.OnReport = func(_ context.Context, r frame.ExecutionReport) { pages = append(pages, r.Discarded) }
-	var embedded, scanned []int32
-	patch := mockey.Mock(nodes.EmbeddingNode.Embed).To(func(_ context.Context, r *internalpb.SearchRequest) (dag.Result[*frame.PackedPlaceholder], error) {
-		embedded = append(embedded, r.SchemaVersion)
-		return dag.Continue(&frame.PackedPlaceholder{Source: frame.PlaceholderFromEmbedding, CollectionID: r.CollectionID, SchemaVersion: r.SchemaVersion, Nq: 1, ValidNQ: 1, OrigNQ: 1, PlaceholderGroup: []byte{byte(r.SchemaVersion)}}), nil
-	}).Build()
-	defer patch.UnPatch()
-	scanSearch(t, func(r *searchScanRequest) (*searchScanResult, error) {
-		scanned = append(scanned, r.Req.SchemaVersion)
-		assert.Equal(t, []byte{byte(r.Req.SchemaVersion)}, r.Req.PlaceholderGroup)
-		assert.Equal(t, len(scanned) == 1, r.Req.IsTopkReduce)
-		assert.Equal(t, len(scanned) > 1, r.Req.IsRecallEvaluation)
-		if len(scanned) == 2 {
-			return nil, merr.ErrQueryViewNotReady
-		}
-		row := newTestSearchChunk(2, []int64{3, 4}, []float32{.9, .8})
-		if len(scanned) > 1 {
-			row.ResultData.Ids = booksRows(3, 1).Ids
-		}
-		row.SearchReadUsage = &internalpb.QueryReadUsage{DataBytes: 7}
-		return searchRows(row), nil
-	})
-	ctx, usage := querymeter.WithSearchUsage(t.Context())
-	out, err := c.Search(ctx, req)
-	require.NoError(t, err)
-	require.Equal(t, 1, invalidate.Times())
-	require.Equal(t, []int32{1, 2}, embedded)
-	require.Equal(t, []int32{1, 1, 2}, scanned)
-	require.Len(t, pages, 2)
-	require.Empty(t, pages[0])
-	require.Nil(t, pages[1].Optimized)
-	require.NotNil(t, pages[1].GroundTruth)
-	require.Same(t, early.Schema.CollectionSchema, out.Binding.ReadSchema)
-	require.Same(t, early.Schema.CollectionSchema, usage.ResultSchema())
-	require.Equal(t, []int64{3, 4}, out.Result.Results.Ids.GetIntId().Data)
-	require.Equal(t, []float32{.5}, out.Result.Results.Recalls)
-	require.True(t, out.Report.RecallEvaluated)
-	bill, err := usage.Bytes(0)
-	require.NoError(t, err)
-	require.EqualValues(t, 14, bill.Queried)
+	for _, tc := range []struct {
+		name                 string
+		failure              error
+		workerOnly           bool
+		invalidations, loads int
+	}{
+		{name: "refresh", failure: merr.ErrQueryViewNotReady, invalidations: 1},
+		{name: "reload", failure: merr.ErrCollectionNotLoaded, loads: 1},
+		{name: "only first worker requests recall", failure: merr.ErrQueryViewNotReady, workerOnly: true, invalidations: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			enableQueryStream(t, false)
+			early, late := searchCollection(t, 1), searchCollection(t, 2)
+			lookup := mockey.Mock((*testReadHost).ResolveCollection).Return(mockey.Sequence(early, nil).Then(late, nil)).Build()
+			defer lookup.UnPatch()
+			invalidate := mockey.Mock((*testReadHost).InvalidateCollection).Return().Build()
+			defer invalidate.UnPatch()
+			defer mockey.Mock((*viewQueryClient).HasAvailableReplicas).Return(true, nil).Build().UnPatch()
+			load := mockey.Mock((*testReadHost).EnsureCollectionReady).Return(nil).Build()
+			defer load.UnPatch()
+			host := &testReadHost{}
+			c := testViewClient(t, ViewQueryClientConfig{MetadataProvider: host, AutoLoader: host})
+			req := booksSearch(t)
+			req.AllowOptimizedSearch, req.RecallEvaluation, req.CollectReadUsage = true, !tc.workerOnly, true
+			var reports []frame.ExecutionReport
+			req.Observer.OnReport = func(_ context.Context, r frame.ExecutionReport) { reports = append(reports, r) }
+			var bindings []*frame.ReadBinding
+			req.Observer.OnCompiled = func(b *frame.ReadBinding, _ *internalpb.SearchRequest, _ []*planpb.QueryInfo) {
+				bindings = append(bindings, b)
+			}
+			var embedded, scanned []int32
+			patch := mockey.Mock(nodes.EmbeddingNode.Embed).To(func(_ context.Context, r *internalpb.SearchRequest) (dag.Result[*frame.PackedPlaceholder], error) {
+				embedded = append(embedded, r.SchemaVersion)
+				return dag.Continue(&frame.PackedPlaceholder{Source: frame.PlaceholderFromEmbedding, CollectionID: r.CollectionID, SchemaVersion: r.SchemaVersion, Nq: 1, ValidNQ: 1, OrigNQ: 1, PlaceholderGroup: []byte{byte(r.SchemaVersion)}}), nil
+			}).Build()
+			defer patch.UnPatch()
+			scanSearch(t, func(r *searchScanRequest) (*searchScanResult, error) {
+				scanned = append(scanned, r.Req.SchemaVersion)
+				assert.Equal(t, []byte{byte(r.Req.SchemaVersion)}, r.Req.PlaceholderGroup)
+				assert.Equal(t, len(scanned)%2 == 1, r.Req.IsTopkReduce)
+				assert.Equal(t, len(scanned)%2 == 0, r.Req.IsRecallEvaluation)
+				keys := []int64{3, 4}
+				switch len(scanned) {
+				case 2:
+					return nil, tc.failure
+				case 3:
+					keys = []int64{7, 8}
+				case 4:
+					keys = []int64{7, 1}
+				}
+				row := newTestSearchChunk(2, keys, []float32{.9, .8})
+				row.IsRecallEvaluation = tc.workerOnly && len(scanned) == 1
+				row.SearchReadUsage = &internalpb.QueryReadUsage{DataBytes: 7}
+				row.ScannedTotalBytes = int64(len(scanned))
+				row.FeatureBits = 1 << len(scanned)
+				return searchRows(row), nil
+			})
+			ctx, usage := querymeter.WithSearchUsage(t.Context())
+			out, err := c.Search(ctx, req)
+			require.NoError(t, err)
+			require.Equal(t, tc.invalidations, invalidate.Times())
+			require.Equal(t, tc.loads, load.Times())
+			require.Equal(t, []int32{1, 2}, embedded)
+			require.Len(t, bindings, len(scanned))
+			require.Len(t, reports, 2)
+			if tc.workerOnly {
+				require.Equal(t, []int32{1, 1, 2}, scanned)
+				require.Nil(t, reports[1].Discarded.GroundTruth)
+				require.Empty(t, out.Result.Results.Recalls)
+			} else {
+				require.Equal(t, []int32{1, 1, 2, 2}, scanned)
+				require.Same(t, bindings[2], bindings[3])
+				require.NotNil(t, reports[1].Discarded.GroundTruth)
+				require.Equal(t, []float32{.5}, out.Result.Results.Recalls)
+			}
+			require.Same(t, bindings[0], bindings[1])
+			require.NotSame(t, bindings[0], bindings[2])
+			require.Same(t, bindings[2], out.Binding)
+			require.Nil(t, reports[0].Response)
+			require.NotNil(t, reports[0].Discarded.Primary)
+			require.Nil(t, reports[0].Discarded.GroundTruth)
+			require.True(t, reports[0].RecallEvaluated)
+			require.Same(t, out, reports[1].Response)
+			require.Nil(t, reports[1].Discarded.Optimized)
+			require.Nil(t, reports[1].Discarded.Primary)
+			require.Same(t, late.Schema.CollectionSchema, out.Binding.ReadSchema)
+			require.Same(t, late.Schema.CollectionSchema, usage.ResultSchema())
+			require.Equal(t, []int64{7, 8}, out.Result.Results.Ids.GetIntId().Data)
+			require.True(t, out.Report.RecallEvaluated)
+			require.EqualValues(t, 3, out.Report.ScanCost.ScannedTotalBytes)
+			require.EqualValues(t, 8, out.Report.FeatureBits)
+			bill, err := usage.Bytes(0)
+			require.NoError(t, err)
+			require.EqualValues(t, 7*(len(scanned)-1), bill.Queried) // Only the first ground truth failed.
+		})
+	}
 }
 
 func TestStandaloneSearchByPKRecallRefresh(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		valid   []bool
-		recalls []float32
+		name      string
+		valid     []bool
+		topks     []int64
+		recalls   []float32
+		lookupErr error
 	}{
-		{"same", []bool{true, false, true}, []float32{1, 0, 1}},
-		{"moved", []bool{false, true, true}, []float32{0, 0, 1}},
-		{"shorter", []bool{false, false, true}, []float32{0, 0, 1}},
-		{"empty", []bool{false, false, false}, []float32{0, 0, 0}},
+		{"same", []bool{true, false, true}, []int64{1, 0, 1}, []float32{1, 0, 1}, nil},
+		{"moved", []bool{false, true, true}, []int64{0, 1, 1}, []float32{0, 1, 1}, nil},
+		{"shorter", []bool{false, false, true}, []int64{0, 0, 1}, []float32{0, 0, 1}, nil},
+		{"longer", []bool{true, true, true}, []int64{1, 1, 1}, []float32{1, 1, 1}, nil},
+		{"empty", []bool{false, false, false}, []int64{0, 0, 0}, nil, nil},
+		{name: "lookup failed", lookupErr: merr.ErrServiceUnavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			enableQueryStream(t, false)
@@ -571,20 +619,16 @@ func TestStandaloneSearchByPKRecallRefresh(t *testing.T) {
 			req.CollectReadUsage, req.TraceEnabled = true, true
 			traces := 0
 			req.Observer.OnTrace = func(context.Context, string, []dag.NodeID, []any) { traces++ }
-			var pages []int64
-			req.Observer.OnReport = func(_ context.Context, report frame.ExecutionReport) {
-				if page := report.Response; page != nil {
-					pages = append(pages, page.Result.Results.NumQueries)
-					assert.Equal(t, []float32{tc.recalls[0], tc.recalls[2]}, page.Result.Results.Recalls)
-					assert.EqualValues(t, 25, page.ScanCost.ScannedTotalBytes)
-				}
-			}
-			var truth []int64
+			var reports []frame.ExecutionReport
+			req.Observer.OnReport = func(_ context.Context, report frame.ExecutionReport) { reports = append(reports, report) }
+			var keys []int64
 			var vectors []float32
+			var compact [][]float32
 			for i, valid := range tc.valid {
 				if valid {
-					vectors = append(vectors, float32(i+1), 10)
-					truth = append(truth, 11*int64(i+1))
+					vectors = append(vectors, float32(i+1), 20)
+					compact = append(compact, []float32{float32(i + 1), 20})
+					keys = append(keys, 100+int64(i+1))
 				}
 			}
 			first := lookupVectors([]bool{true, false, true}, 1, 10, 3, 10)
@@ -592,46 +636,90 @@ func TestStandaloneSearchByPKRecallRefresh(t *testing.T) {
 			first.CostAggregation = &internalpb.CostAggregation{QueryReadUsage: &internalpb.QueryReadUsage{DataBytes: 5}}
 			second.CostAggregation = &internalpb.CostAggregation{QueryReadUsage: &internalpb.QueryReadUsage{DataBytes: 7}}
 			second.ScannedTotalBytes = 88
-			defer mockey.Mock((*shardScanner).scanQuery).Return(mockey.Sequence(scanResult(first), nil).Then(scanResult(second), nil)).Build().UnPatch()
-			scans := 0
+			var lookups, scans []int32
+			defer mockey.Mock((*shardScanner).scanQuery).To(func(_ context.Context, r *queryScanRequest) (*queryScanResult, error) {
+				lookups = append(lookups, r.Req.SchemaVersion)
+				if len(lookups) == 1 {
+					return scanResult(first), nil
+				}
+				if tc.lookupErr != nil {
+					return nil, tc.lookupErr
+				}
+				return scanResult(second), nil
+			}).Build().UnPatch()
 			scanSearch(t, func(r *searchScanRequest) (*searchScanResult, error) {
-				scans++
-				assert.Equal(t, scans > 1, r.Req.IsRecallEvaluation)
-				if scans == 2 {
+				scans = append(scans, r.Req.SchemaVersion)
+				assert.Equal(t, len(scans)%2 == 0, r.Req.IsRecallEvaluation)
+				hits, inputs := keys, compact
+				if r.Req.SchemaVersion == 1 {
+					hits, inputs = []int64{11, 33}, [][]float32{{1, 10}, {3, 10}}
+				}
+				assert.EqualValues(t, len(inputs), r.Req.Nq)
+				ph := &commonpb.PlaceholderGroup{}
+				assert.NoError(t, proto.Unmarshal(r.Req.PlaceholderGroup, ph))
+				assert.True(t, proto.Equal(funcutil.Float32VectorsToPlaceholderGroup(inputs), ph))
+				if len(scans) == 2 {
 					return nil, merr.ErrQueryViewNotReady
 				}
-				keys := []int64{11, 33}
-				if scans == 3 {
-					keys = truth
-				}
-				assert.EqualValues(t, len(keys), r.Req.Nq)
-				row := newTestSearchChunk(2, keys, make([]float32, len(keys)))
+				row := newTestSearchChunk(2, hits, make([]float32, len(hits)))
 				row.NumQueries, row.ResultData.NumQueries = r.Req.Nq, r.Req.Nq
-				row.ResultData.Topks = make([]int64, len(keys))
-				for i := range keys {
+				row.ResultData.Topks = make([]int64, len(hits))
+				for i := range hits {
 					row.ResultData.Topks[i] = 1
 				}
 				row.SearchReadUsage = &internalpb.QueryReadUsage{DataBytes: 11}
-				row.ScannedTotalBytes = 4
+				row.ScannedTotalBytes = int64(len(scans))
 				return searchRows(row), nil
 			})
 			ctx, usage := querymeter.WithSearchUsage(t.Context())
 			out, err := c.Search(ctx, req)
-			require.NoError(t, err)
-			require.Same(t, early.Schema.CollectionSchema, out.Binding.ReadSchema)
-			require.Equal(t, []int64{11, 33}, out.Result.Results.Ids.GetIntId().Data)
-			require.Equal(t, []int64{1, 0, 1}, out.Result.Results.Topks)
+			require.ErrorIs(t, err, tc.lookupErr)
+			require.Equal(t, []int32{1, 2}, lookups)
+			require.Len(t, reports, 2)
+			require.Nil(t, reports[0].Response)
+			require.NotNil(t, reports[0].Discarded.Primary)
+			require.Nil(t, reports[0].Discarded.GroundTruth)
+			require.Nil(t, reports[1].Discarded.Primary)
+			if tc.lookupErr != nil {
+				require.Nil(t, out)
+				require.Equal(t, []int32{1, 1}, scans)
+				require.Nil(t, reports[1].Response)
+				require.Empty(t, reports[1].Discarded)
+				require.Zero(t, reports[1].ScanCost)
+				require.Nil(t, usage.ResultSchema())
+				return
+			}
+			require.Same(t, late.Schema.CollectionSchema, out.Binding.ReadSchema)
+			require.Same(t, late.Schema.CollectionSchema, usage.ResultSchema())
+			require.Equal(t, tc.topks, out.Result.Results.Topks)
 			require.Equal(t, tc.recalls, out.Result.Results.Recalls)
-			require.EqualValues(t, 25, out.ScanCost.ScannedTotalBytes)
 			require.Equal(t, out.ScanCost, out.Report.ScanCost)
 			require.True(t, out.Report.RecallEvaluated)
-			require.Equal(t, 2+min(1, len(truth)), scans)
-			require.Equal(t, 1, traces)
-			require.Equal(t, []int64{2}, pages)
-			require.Same(t, early.Schema.CollectionSchema, usage.ResultSchema())
+			page := reports[1].Response
+			if len(keys) == 0 {
+				require.Equal(t, []int32{1, 1}, scans)
+				require.Empty(t, out.Result.Results.Ids.GetIntId().Data)
+				require.EqualValues(t, 88, out.ScanCost.ScannedTotalBytes)
+				require.Zero(t, traces)
+				require.Nil(t, page)
+				require.Empty(t, reports[1].Discarded)
+			} else {
+				require.Equal(t, []int32{1, 1, 2, 2}, scans)
+				require.Equal(t, keys, out.Result.Results.Ids.GetIntId().Data)
+				require.EqualValues(t, 88+3, out.ScanCost.ScannedTotalBytes)
+				require.Equal(t, 1, traces)
+				require.NotNil(t, page)
+				require.EqualValues(t, len(keys), page.Result.Results.NumQueries)
+				require.Equal(t, out.ScanCost, page.ScanCost)
+				require.Len(t, page.Result.Results.Recalls, len(keys))
+				for _, recall := range page.Result.Results.Recalls {
+					require.EqualValues(t, 1, recall)
+				}
+				require.NotNil(t, reports[1].Discarded.GroundTruth)
+			}
 			bill, err := usage.Bytes(0)
 			require.NoError(t, err)
-			require.EqualValues(t, 5+7+11*(scans-1), bill.Queried)
+			require.EqualValues(t, 5+7+11*(len(scans)-1), bill.Queried)
 		})
 	}
 }

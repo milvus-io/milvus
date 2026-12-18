@@ -2738,10 +2738,14 @@ func (node *Proxy) runSearch(ctx context.Context, task *searchTask, request *mil
 		tr.CtxRecord(ctx, "search request enqueue")
 		mlog.Debug(ctx, rpcEnqueued(method))
 		err := qt.WaitToFinish()
-		// An optimized page completed even if the fallback failed. A canceled
-		// wait can return before the worker publishes any of its results.
-		if reporting.reporter == nil && qt.Ctx().Err() == nil && qt.Discarded.Optimized != nil {
-			reportSearchPage(ctx, op, request.GetDbName(), *qt.Discarded.Optimized, nil)
+		// Fallback or ground truth can fail after earlier pages completed.
+		// A canceled wait may return before the worker publishes its results.
+		if reporting.reporter == nil && qt.Ctx().Err() == nil {
+			for _, page := range []*frame.SearchPageStats{qt.Discarded.Optimized, qt.Discarded.Primary} {
+				if page != nil {
+					reportSearchPage(ctx, op, request.GetDbName(), *page, nil)
+				}
+			}
 		}
 		if err != nil {
 			mlog.Warn(ctx, rpcFailedToWaitToFinish(method), mlog.Err(err))

@@ -47,6 +47,7 @@ func (c *viewQueryClient) Search(ctx context.Context, req *SearchRequest) (*fram
 			// Policy events span the read, even when a view refresh interrupts
 			// fallback or ground truth. The page belongs to this attempt only.
 			var compact *frame.SearchResponse
+			var lookupCost segcore.StorageCost
 			env := c.lowerEnv(b, req.Wire)
 			var discarded frame.DiscardedSearchPages
 			if req.Observer.OnReport != nil {
@@ -66,7 +67,7 @@ func (c *viewQueryClient) Search(ctx context.Context, req *SearchRequest) (*fram
 			var err error
 			if kind == QueryRead {
 				env.OnPackedSearch = func(r *frame.SearchResponse) { compact = r }
-				logical, err = c.searchByPK(b, req, &env)
+				logical, err = c.searchByPK(b, req, &env, &lookupCost)
 			} else {
 				logical, env, err = c.searchPlan(ctx, b, req, env)
 			}
@@ -82,7 +83,7 @@ func (c *viewQueryClient) Search(ctx context.Context, req *SearchRequest) (*fram
 				if err != nil {
 					return err
 				}
-				response = searchResult(r, report, run.Trace, recovery.LookupCost)
+				response = searchResult(r, report, run.Trace, lookupCost)
 				if kind == searchRead {
 					compact = response
 				} else if compact != nil {

@@ -58,7 +58,6 @@ type LowerEnv struct {
 	LookupQuery       func(context.Context, *LogicalLookup) (*frame.QueryResponse, error)
 	BuildPackedSearch func(context.Context, *frame.PackedPlaceholder) (*LogicalGraph, LowerEnv, error)
 	OptimizeContext   OptimizeContext
-	pkValid           []bool // Original input positions for a compact search.
 
 	BuildQueryPlan         func(scan *LogicalScalarScan, refVector []byte) (frame.CompiledQueryPlan, error)
 	BuildLookupQueryPlan   func(*LogicalLookup) (frame.CompiledQueryPlan, error)

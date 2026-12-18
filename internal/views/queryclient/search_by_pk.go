@@ -21,6 +21,7 @@ import (
 	"fmt"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
 	"github.com/milvus-io/milvus/internal/views/queryclient/plan"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -129,7 +130,7 @@ func (request *SearchRequest) pkLookup(b *boundRead) (*plan.LogicalLookup, error
 
 // The outer plan owns the lookup and NULL expansion. The inner plan uses
 // dense NQ and the original snapshot, including for fallback and recall.
-func (c *viewQueryClient) searchByPK(b *boundRead, req *SearchRequest, env *plan.LowerEnv) (*plan.LogicalGraph, error) {
+func (c *viewQueryClient) searchByPK(b *boundRead, req *SearchRequest, env *plan.LowerEnv, lookupCost *segcore.StorageCost) (*plan.LogicalGraph, error) {
 	lookup, err := req.pkLookup(b)
 	if err != nil {
 		return nil, err
@@ -150,7 +151,12 @@ func (c *viewQueryClient) searchByPK(b *boundRead, req *SearchRequest, env *plan
 		if err != nil {
 			return nil, err
 		}
-		return queryResult(run, physical.Outputs[0])
+		result, err := queryResult(run, physical.Outputs[0])
+		if err != nil {
+			return nil, err
+		}
+		*lookupCost = result.ScanCost
+		return result, nil
 	}
 	env.BuildPackedSearch = func(ctx context.Context, packed *frame.PackedPlaceholder) (*plan.LogicalGraph, plan.LowerEnv, error) {
 		input := *req

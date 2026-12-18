@@ -20,7 +20,6 @@ import (
 	"context"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
-	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/views/queryclient/dag"
 	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
@@ -43,9 +42,6 @@ func (l lowerer) pkLookup(lookup *LogicalLookup) dag.Ref[*frame.QueryResponse] {
 				return dag.Result[*frame.QueryResponse]{}, err
 			}
 		}
-		if recovery := l.env.Recovery; recovery != nil && recovery.recall == nil {
-			recovery.LookupCost = result.ScanCost
-		}
 		return dag.Continue(result, result.ScanCost), nil
 	}))
 	l.lookups[lookup.ID()] = ref
@@ -56,17 +52,10 @@ func (l lowerer) searchByPK(lookup *LogicalLookup) (dag.Ref[*frame.SearchRespons
 	if l.env.Executor == nil || l.env.LookupQuery == nil || l.env.BuildPackedSearch == nil {
 		return dag.Ref[*frame.SearchResponse]{}, merr.WrapErrServiceInternalMsg("search by PK requires lookup, packed search builder and executor")
 	}
-	var saved *recallCheckpoint
-	if r := l.env.Recovery; r != nil {
-		saved = r.recall
-	}
-	targets := []dag.NodeID{l.id("main")}
-	if saved == nil {
-		targets = append(targets, l.id("expand"))
-	}
 	pack := dag.Add(l.b, nodes.PackPlaceholderNode{
 		ID: l.id("pack"), Input: l.pkLookup(lookup), IDs: lookup.IDs, PrimaryField: lookup.PrimaryField,
-		FieldToFetch: lookup.TargetField, BM25: lookup.BM25, EmptyTarget: l.id("empty"), NormalTargets: targets,
+		FieldToFetch: lookup.TargetField, BM25: lookup.BM25, EmptyTarget: l.id("empty"),
+		NormalTargets: []dag.NodeID{l.id("main"), l.id("expand")},
 	})
 	empty := dag.Add(l.b, nodes.NewEmptySearchResponseFunc(l.id("empty"), pack))
 	main := dag.Add(l.b, dag.NestedQueryNode(dag.NodeSpec{ID: l.id("main"), Kind: frame.KindControl}.WithDeps(pack), l.env.Executor,
@@ -77,16 +66,8 @@ func (l lowerer) searchByPK(lookup *LogicalLookup) (dag.Ref[*frame.SearchRespons
 			}
 			return l.env.packedSearch(ctx, packed)
 		}))
-	layout := pack
-	if saved != nil {
-		// A fresh lookup affects only ground truth. Even if it finds no
-		// vectors, finish and expand the original winner in its own layout.
-		page := l.emptyRecall(saved, empty)
-		main = dag.Add(l.b, dag.MergeExactlyOne(dag.NodeSpec{ID: l.id("recall_page"), Kind: frame.KindControl}, page, main))
-		layout = constant(l.b, l.id("primary_layout"), &frame.PackedPlaceholder{OrigNQ: int64(len(saved.valid)), ValidData: saved.valid})
-	}
 	hits := dag.Add(l.b, mapNode(l.id("hits"), main, func(r *frame.SearchResponse) *milvuspb.SearchResults { return r.Result }))
-	expanded := dag.Add(l.b, nodes.ExpandNullVectorsNode{ID: l.id("expand"), Input: hits, Packed: layout})
+	expanded := dag.Add(l.b, nodes.ExpandNullVectorsNode{ID: l.id("expand"), Input: hits, Packed: pack})
 	spec := dag.NodeSpec{ID: l.id("with_hits"), Kind: frame.KindShape}.WithDeps(main, expanded)
 	withHits := dag.Add(l.b, dag.NewFuncNode(spec, func(_ context.Context, _ *dag.ExecContext, in dag.Inputs) (dag.Result[*frame.SearchResponse], error) {
 		resp, err := dag.MustRead(in, main)
@@ -100,24 +81,10 @@ func (l lowerer) searchByPK(lookup *LogicalLookup) (dag.Ref[*frame.SearchRespons
 		}
 		return dag.Continue(&out), err
 	}))
-	if saved != nil {
-		return withHits, nil
-	}
 	noHits := dag.Add(l.b, mapNode(l.id("no_hits"), empty, func(r *milvuspb.SearchResults) *frame.SearchResponse {
 		return &frame.SearchResponse{ExecutionMeta: frame.ExecutionMeta{Binding: l.env.Binding}, Result: r}
 	}))
 	return dag.Add(l.b, dag.MergeExactlyOne(dag.NodeSpec{ID: l.id("merge"), Kind: frame.KindControl}, noHits, withHits)), nil
-}
-
-func (l lowerer) emptyRecall(saved *recallCheckpoint, empty dag.Ref[*milvuspb.SearchResults]) dag.Ref[*frame.SearchResponse] {
-	truth := dag.Add(l.b, mapNode(l.id("empty_truth"), empty, func(r *milvuspb.SearchResults) *frame.SearchFrame {
-		return &frame.SearchFrame{Results: []*schemapb.SearchResultData{r.Results}}
-	}))
-	primary := constant(l.b, l.id("recall_primary"), saved.winner)
-	annotated := dag.Add(l.b, nodes.RecallComputeNode{
-		ID: l.id("recall_compute"), Primary: primary, GroundTruth: truth, PrimaryValid: saved.valid,
-	})
-	return l.finishSearch(saved.output, annotated)
 }
 
 // Only the packed placeholder knows the actual NQ. The inner plan therefore
@@ -134,7 +101,6 @@ func (e LowerEnv) packedSearch(ctx context.Context, packed *frame.PackedPlacehol
 	if inner.Binding == nil {
 		inner.Binding = e.Binding
 	}
-	inner.pkValid = packed.ValidData
 	inner.OptimizeContext.Context = ctx
 	optimized, err := Optimize(logical, inner.OptimizeContext)
 	if err != nil {

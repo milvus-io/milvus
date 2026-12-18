@@ -282,15 +282,36 @@ func TestOrderedFallbackWithRetainedRead(t *testing.T) {
 	}
 }
 
-func TestResumeRecallCompileError(t *testing.T) {
+func TestDiscardedPageStats(t *testing.T) {
+	output := frame.SearchOutputSpec{CollectionName: "items", PrimaryField: schema().Fields[0]}
+	hits := &frame.SearchFrame{AllSearchCount: 9}
+	require.Nil(t, pageStats(output, hits))
+
+	// A completed scan with zero hits still has a page to report.
+	data := &schemapb.SearchResultData{NumQueries: 1, Topks: []int64{0}}
+	hits.Results = []*schemapb.SearchResultData{data}
+	stats := pageStats(output, hits)
+	require.NotNil(t, stats)
+	require.Positive(t, stats.ResultDataSize)
+	require.EqualValues(t, 9, stats.AllSearchCount)
+	require.Zero(t, data.AllSearchCount)
+	require.Empty(t, data.PrimaryFieldName)
+}
+
+func TestRestartAfterFallbackCompilesUnoptimizedPrimary(t *testing.T) {
 	env := testEnv()
 	env.Analyzer = &analyzer{}
-	env.Recovery = &SearchRecovery{recall: &recallCheckpoint{}}
-	env.BuildSearchPlan = func(optimized, recall bool, _ *LogicalVectorScan) (frame.CompiledSearchPlan, error) {
-		assert.False(t, optimized)
-		assert.True(t, recall)
-		return frame.CompiledSearchPlan{}, merr.ErrQueryViewNotReady
+	env.Recovery = &SearchRecovery{disableOptimization: true}
+	compiled := 0
+	env.OnCompiled = func(_ *frame.ReadBinding, req *internalpb.SearchRequest, _ []*planpb.QueryInfo) {
+		compiled++
+		assert.False(t, req.IsTopkReduce)
+		assert.False(t, req.IsRecallEvaluation)
 	}
-	_, err := Lower(optimize(t, policySearch(t, true, true)), env)
-	require.ErrorIs(t, err, merr.ErrQueryViewNotReady)
+	physical := lower(t, policySearch(t, true, true), env)
+	require.Equal(t, 1, compiled)
+	explain := physical.Graph.Explain()
+	require.NotContains(t, explain, "opt_search")
+	require.NotContains(t, explain, "fallback")
+	require.Contains(t, explain, "recall_gt")
 }

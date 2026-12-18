@@ -259,11 +259,13 @@ func checkByteUsageFallback(t *testing.T, node *Proxy, req *milvuspb.SearchReque
 
 func TestProxyByteUsageExtraSearches(t *testing.T) {
 	for _, tc := range []struct {
-		name            string
-		dedicated, fail bool
+		name                     string
+		dedicated, refresh, fail bool
 	}{
 		{name: "ordinary hook with recall"},
 		{name: "dedicated reporter with recall", dedicated: true},
+		{name: "ordinary hook with recall refresh", refresh: true},
+		{name: "dedicated reporter with recall refresh", dedicated: true, refresh: true},
 		{name: "failed fallback", fail: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -273,6 +275,9 @@ func TestProxyByteUsageExtraSearches(t *testing.T) {
 			defer limit.SwapTempValue(old)
 			node := NewExecuteDQLTestProxy(t, 1, 1)
 			client := attachProxySearch(t, node, searchByPKTestSchema(false))
+			if tc.refresh {
+				defer mockey.Mock(viewReadHost.InvalidateCollection).Return().Build().UnPatch()
+			}
 			req := retrySearchRequest()
 			req.DbName, req.SearchParams[0].Value, req.SearchParams[1].Value = t.Name(), "vec", "2"
 			t.Cleanup(func() { metrics.CleanupProxyDBMetrics(paramtable.GetNodeID(), req.DbName) })
@@ -280,12 +285,15 @@ func TestProxyByteUsageExtraSearches(t *testing.T) {
 			client.Search = func(_ context.Context, r *viewpb.SearchOnViewRequest) (*internalpb.SearchResults, error) {
 				calls++
 				assert.Equal(t, calls == 1, r.GetLegacyReq().GetIsTopkReduce())
-				assert.Equal(t, calls == 3, r.GetLegacyReq().GetIsRecallEvaluation())
+				assert.Equal(t, calls == 3 || calls == 5, r.GetLegacyReq().GetIsRecallEvaluation())
 				if tc.fail && calls == 2 {
 					return nil, merr.ErrServiceInternal
 				}
+				if tc.refresh && calls == 3 {
+					return nil, merr.ErrQueryViewNotReady
+				}
 				return &internalpb.SearchResults{
-					MetricType: "IP", NumQueries: 1, TopK: 2, IsTopkReduce: calls == 1, IsRecallEvaluation: calls == 2,
+					MetricType: "IP", NumQueries: 1, TopK: 2, IsTopkReduce: calls == 1, IsRecallEvaluation: calls == 2 || calls == 4,
 					SearchReadUsage: &internalpb.QueryReadUsage{DataBytes: 40},
 					ResultData: &schemapb.SearchResultData{
 						NumQueries: 1, TopK: 2, Topks: []int64{1}, Scores: []float32{1}, AllSearchCount: int64(calls),
@@ -305,20 +313,25 @@ func TestProxyByteUsageExtraSearches(t *testing.T) {
 				return
 			}
 			require.NoError(t, merr.Error(result.GetStatus()))
-			require.Equal(t, 3, calls)
+			completed := []int{1, 2, 3}
+			if tc.refresh {
+				completed = []int{1, 2, 4, 5} // Only the first ground-truth scan failed.
+			}
+			require.Equal(t, completed[len(completed)-1], calls)
 			require.Equal(t, []float32{1}, result.GetResults().GetRecalls())
 			// The winning page contains an int64 ID, a float32 score and a float32 recall.
-			assertReadUsageBytes(t, hookutil.OpTypeSearch, req.DbName, 120, 16)
+			queried := 40 * len(completed)
+			assertReadUsageBytes(t, hookutil.OpTypeSearch, req.DbName, float64(queried), 16)
 			if tc.dedicated {
 				require.Empty(t, legacy.reports)
 				require.Len(t, reporter.reports, 1)
-				require.EqualValues(t, 136, reporter.reports[0].(map[string]any)[hookutil.BytesKey])
+				require.EqualValues(t, queried+16, reporter.reports[0].(map[string]any)[hookutil.BytesKey])
 				require.Equal(t, reporter.value, GetCostValue(result.GetStatus()))
 			} else {
 				require.Empty(t, reporter.reports)
-				require.Len(t, legacy.reports, 3)
+				require.Len(t, legacy.reports, len(completed))
 				for i, report := range legacy.reports {
-					require.EqualValues(t, i+1, report.(map[string]any)[hookutil.RelatedCntKey])
+					require.EqualValues(t, completed[i], report.(map[string]any)[hookutil.RelatedCntKey])
 				}
 				require.Equal(t, legacy.value, GetCostValue(result.GetStatus()))
 			}

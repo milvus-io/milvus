@@ -28,10 +28,11 @@ type SearchPageStats struct {
 	AllSearchCount  int64
 }
 
-// DiscardedSearchPages belongs to one admission. Neither page is returned to
-// the caller or counted as returned bytes.
+// DiscardedSearchPages describes completed pages from one admission that
+// do not contribute returned bytes.
 type DiscardedSearchPages struct {
 	Optimized   *SearchPageStats
+	Primary     *SearchPageStats // Discarded when the ground-truth branch fails.
 	GroundTruth *SearchPageStats
 }
 

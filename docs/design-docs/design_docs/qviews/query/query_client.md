@@ -70,10 +70,11 @@ ANN page in `Response`, before NULL expansion. A failed run or an all-NULL PK
 lookup has no such page. The report attached to the public result omits this
 back-reference.
 
-The observer also receives `Discarded` statistics for completed optimized
-pages replaced by fallback and for completed ground-truth pages. Each
-admission starts with empty statistics. The ordinary Proxy hook receives a
-report per completed search, with the selected page determining client cost.
+The observer also receives `Discarded` statistics for optimized pages replaced
+by fallback, primary pages discarded when ground truth fails, and completed
+ground-truth pages. Each admission starts with empty statistics. The ordinary
+Proxy hook receives a report per completed search, with the selected page
+determining client cost.
 Only the selected page contributes returned bytes. A dedicated usage reporter
 receives one report for the successful RPC, including all measured reads.
 
@@ -168,13 +169,18 @@ ground-truth scan and attaches recall to a copy of the winning hits.
 All selected branches share one immutable embedding on the same binding.
 Highlighting, user projection and wire finalization run once on the selected
 page. The branch choices consume no extra queue slots or read attempts.
-A refresh after fallback keeps optimization disabled. A refresh during
-ground truth preserves the primary hits and their output schema while
-rebuilding the reference scan with the new binding. For Search-by-PK, the
-selected lookup determines the output positions and response cost. A fresh
-lookup contributes to request usage, and recall is compared by original
-input position even if the NULL mask changes. An inconsistent retained read
-restarts the whole read.
+
+If a view refresh or reload interrupts ground truth, the read runner
+restarts the entire Search graph. The new primary and any ground truth
+share the refreshed binding and embedding. The new primary determines
+worker-requested recall. Once fallback starts, optimization stays disabled
+for the rest of the read. An inconsistent retained read also restarts the
+whole graph.
+
+Search-by-PK repeats the lookup and packs the new vectors on each attempt.
+Only the successful attempt's NULL mask and lookup cost contribute to the
+response. An all-NULL lookup returns an empty result without an ANN scan.
+Request usage includes completed reads from earlier attempts.
 
 ## Planning, dispatch and retries
 
