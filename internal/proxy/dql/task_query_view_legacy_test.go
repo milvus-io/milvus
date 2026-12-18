@@ -1113,7 +1113,7 @@ func TestQueryTaskGroupedOrderByBatchParity(t *testing.T) {
 							require.NoError(t, err)
 							shards = append(shards, stream)
 						}
-						stream, err := queryreducestream.NewReduceStream(request, schema, shards, chunkBytes)
+						stream, err := queryreducestream.NewFinalReduceStream(request, schema, shards, chunkBytes)
 						require.NoError(t, err)
 						t.Cleanup(func() { require.NoError(t, stream.Close()) })
 						legacy := &fakeLegacyQueryClient{queryResult: &queryclient.LegacyQueryResult{Stream: stream}}
@@ -1144,6 +1144,36 @@ func TestQueryTaskGroupedOrderByBatchParity(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestQueryTaskFinalGroupedStreamQuota(t *testing.T) {
+	params := paramtable.Get()
+	key, old := params.QuotaConfig.MaxOutputSize.Key, params.QuotaConfig.MaxOutputSize.GetValue()
+	t.Cleanup(func() { require.NoError(t, params.Save(key, old)) })
+	require.NoError(t, params.Save(key, "8")) // One INT64 group fits.
+	for _, ordered := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ordered=%t", ordered), func(t *testing.T) {
+			task := newQueryViewQueryTask(t, nil, 1)
+			task.GroupByFieldIds = []int64{101}
+			if ordered {
+				task.OrderByFields = []*planpb.OrderByField{{FieldId: 101, Ascending: true}}
+			}
+			child := &fakeLegacyQueryStream{recv: []fakeLegacyQueryRecv{{chunk: &internalpb.RetrieveResults{
+				Status: merr.Success(), FieldsData: []*schemapb.FieldData{makeTestInt64Field(101, "val", []int64{1, 2})},
+			}}}}
+			stream, err := queryreducestream.NewFinalReduceStream(task.RetrieveRequest, testSchema(), []queryreducestream.ReduceStream{child}, 1)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, stream.Close()) })
+			output, err := task.consumeQueryResultStream(stream)
+			if ordered {
+				// Sorting by group key still drains and charges both groups.
+				require.ErrorContains(t, err, "maxOutputSize")
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, 1, queryutil.GetRowCount(output))
+			}
+		})
 	}
 }
 
@@ -1185,7 +1215,7 @@ func TestQueryTaskGroupedOrderByEmptyStream(t *testing.T) {
 	task := newQueryViewQueryTask(t, nil, 1)
 	task.GroupByFieldIds = []int64{101}
 	task.OrderByFields = []*planpb.OrderByField{{FieldId: 101, Ascending: true}}
-	stream, err := queryreducestream.NewReduceStream(task.RetrieveRequest, testSchema(), nil, 1)
+	stream, err := queryreducestream.NewFinalReduceStream(task.RetrieveRequest, testSchema(), nil, 1)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, stream.Close()) })
 	output, err := task.consumeQueryResultStream(stream)
