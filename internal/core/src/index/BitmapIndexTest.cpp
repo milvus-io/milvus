@@ -1044,3 +1044,16 @@ TEST(BitmapIndexSharingTest, ValiditySurvivesIndexRelease) {
     EXPECT_EQ(shared->bits->count(), 2);
     EXPECT_FALSE((*shared->bits)[1]);
 }
+
+TEST(BitmapIndexSharingTest, DenseUnionAcrossBlocksAndTail) {
+    std::vector<int64_t> data(1025);
+    for (size_t i = 0; i < data.size(); ++i) data[i] = i % 4;
+    milvus::index::BitmapIndex<int64_t> index;
+    index.Build(data.size(), data.data(), nullptr);
+    const int64_t keys[] = {8, 1, 1, 2, 3};
+    EXPECT_TRUE(index.In(1, keys).none());
+    auto matches = index.In(5, keys);
+    for (size_t i = 0; i < data.size(); ++i) {
+        EXPECT_EQ(bool(matches[i]), i % 4 != 0);
+    }
+}

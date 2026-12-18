@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <cmath>
 #include <map>
 #include <memory>
 #include <string>
@@ -336,6 +337,17 @@ class BitmapIndex : public ScalarIndex<T> {
     }
 
  private:
+    template <typename Map>
+    static auto
+    FindPosting(const Map& postings, const T& value) {
+        if constexpr (std::is_floating_point_v<T>) {
+            if (std::isnan(value)) {
+                return postings.end();
+            }
+        }
+        return postings.find(value);
+    }
+
     void
     BuildPrimitiveField(const std::vector<FieldDataPtr>& datas);
 
@@ -448,7 +460,11 @@ class BitmapIndex : public ScalarIndex<T> {
 
  public:
     bool is_built_{false};
-    BitmapIndexBuildMode build_mode_;
+    void
+    FinalizeValidity();
+
+    bool single_posting_covers_valid_rows_{false};
+    BitmapIndexBuildMode build_mode_{BitmapIndexBuildMode::ROARING};
     std::map<T, roaring::Roaring> data_;
     std::map<T, TargetBitmap> bitsets_;
     bool is_mmap_{false};
