@@ -5573,6 +5573,13 @@ TEST_F(SegmentLoadInfoTest, ExternalInterimGroupsFollowVectorIndexWarmup) {
         for (const auto& group : split_plan.interim_indexes_to_build) {
             EXPECT_EQ(group.size(), 1);
         }
+        auto pinned = schema_proto;
+        auto* setting = pinned.add_properties();
+        setting->set_key("evictable.vectorField");
+        setting->set_value("false");
+        SealedFieldLayout pinned_fields(Schema::ParseFrom(pinned),
+                                        LoadScope({101, 111}, {101, 111}));
+        EXPECT_FALSE(fields->SameVortexLoadPolicy(FieldId(101), pinned_fields));
         // Raw fallback may follow either vector policy on reopen.
         for (const auto* key : {"warmup.vectorIndex", "warmup.vectorField"}) {
             auto changed = schema_proto;

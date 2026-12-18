@@ -2405,15 +2405,14 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
 
     // External projections resolve storage settings only after retention.
     FieldLoadPolicy
-    PrepareFieldLoadPolicy(
-        const std::vector<FieldId>& ids,
-        const SegmentLoadInfo& info,
-        const SealedFieldLayoutPtr& fields,
-        const storage::MmapConfig& config,
-        bool eager,
-        bool vortex = false,
-        const std::string& warmup_override = {},
-        const FieldWarmups* warmups = nullptr) const;
+    PrepareFieldLoadPolicy(const std::vector<FieldId>& ids,
+                           const SegmentLoadInfo& info,
+                           const SealedFieldLayoutPtr& fields,
+                           const storage::MmapConfig& config,
+                           bool eager,
+                           bool vortex = false,
+                           const std::string& warmup_override = {},
+                           const FieldWarmups* warmups = nullptr) const;
 
     void
     PrepareLoadActions(const SegmentLoadInfo& info,

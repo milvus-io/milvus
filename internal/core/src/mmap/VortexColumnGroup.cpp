@@ -497,6 +497,7 @@ VortexColumnGroup::CanReproject(CacheWarmupPolicy warmup,
     // The group index names a newly created file; a reorder does not move it.
     const auto& current = physical_->options;
     return physical_->warmup == warmup &&
+           current.support_eviction == options.support_eviction &&
            current.sparse_file_backing == options.sparse_file_backing &&
            current.mmap_populate == options.mmap_populate &&
            current.mmap_dir_path == options.mmap_dir_path &&

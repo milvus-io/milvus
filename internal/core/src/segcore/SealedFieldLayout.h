@@ -168,6 +168,8 @@ class SealedFieldLayout {
         // resolves usable indexes, either vector warmup policy may apply.
         const bool vector = has_field(id) && (*schema_)[id].is_vector();
         return MmapEnabled(id) == other.MmapEnabled(id) &&
+               EvictableEnabled(id, vector, false) ==
+                   other.EvictableEnabled(id, vector, false) &&
                WarmupPolicy(id, vector, false) ==
                    other.WarmupPolicy(id, vector, false) &&
                (!vector || (ShouldPreload(id) == other.ShouldPreload(id) &&

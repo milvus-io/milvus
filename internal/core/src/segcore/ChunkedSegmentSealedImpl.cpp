@@ -248,10 +248,12 @@ ResolveFieldDataCachePolicy(const SealedFieldLayoutPtr& schema,
                             FieldId id,
                             const std::string& warmup_setting,
                             const FieldDataPolicyDefaults& defaults) {
-    const bool is_vector = IsVectorDataType((*schema)[id].get_data_type());
-    const auto warmup = warmup_setting.empty()
-                            ? (is_vector ? defaults.vector_warmup : defaults.scalar_warmup)
-                            : getCacheWarmupPolicy(warmup_setting, is_vector, false, true);
+    const bool is_vector = schema->has_field(id) &&
+                           IsVectorDataType((*schema)[id].get_data_type());
+    const auto warmup =
+        warmup_setting.empty()
+            ? (is_vector ? defaults.vector_warmup : defaults.scalar_warmup)
+            : getCacheWarmupPolicy(warmup_setting, is_vector, false, true);
     // Keep one projection for equally warmed fields when eviction is off.
     // The schema retains the overrides for subsequent planning passes.
     if (!defaults.eviction_enabled) {
@@ -267,8 +269,9 @@ ResolveFieldDataCachePolicy(const SealedFieldLayoutPtr& schema,
 
 // Keep the original field vector for the common uniform-policy case.
 std::vector<std::vector<FieldId>>
-SplitEagerProjection(const std::vector<FieldId>& ids,
-                     const std::unordered_map<FieldId, FieldDataCachePolicy>& settings) {
+SplitEagerProjection(
+    const std::vector<FieldId>& ids,
+    const std::unordered_map<FieldId, FieldDataCachePolicy>& settings) {
     if (ids.size() < 2) {
         return {};
     }
@@ -283,9 +286,10 @@ SplitEagerProjection(const std::vector<FieldId>& ids,
     parts.emplace_back(ids.begin(), different);
     for (auto it = different; it != ids.end(); ++it) {
         const auto& policy = settings.at(*it);
-        auto part = std::find_if(parts.begin(), parts.end(), [&](const auto& fields) {
-            return settings.at(fields.front()) == policy;
-        });
+        auto part =
+            std::find_if(parts.begin(), parts.end(), [&](const auto& fields) {
+                return settings.at(fields.front()) == policy;
+            });
         if (part == parts.end()) {
             parts.push_back({*it});
         } else {
@@ -9584,7 +9588,8 @@ ChunkedSegmentSealedImpl::PrepareExternalColumnGroups(
                 eager_fields.push_back(field_id);
                 continue;
             }
-            if (it->second.warmup != CacheWarmupPolicy::CacheWarmupPolicy_Disable) {
+            if (it->second.warmup !=
+                CacheWarmupPolicy::CacheWarmupPolicy_Disable) {
                 eager_fields.push_back(field_id);
             } else {
                 lazy_fields.push_back(field_id);
@@ -9624,6 +9629,8 @@ ChunkedSegmentSealedImpl::PrepareExternalColumnGroups(
                         it->second.mmap == policy.enable_mmap &&
                         it->second.warmup == policy.warmup_policy &&
                         existing.fields->has_field(id) &&
+                        existing.fields->SameVortexLoadPolicy(
+                            id, *schema_snapshot) &&
                         existing.fields->get_storage_column_name(id) ==
                             schema_snapshot->get_storage_column_name(id);
                     return matches ? &it->second : nullptr;
@@ -9743,7 +9750,9 @@ ChunkedSegmentSealedImpl::PrepareFieldLoadPolicy(
                              : (vector ? config.GetVectorFieldEnableMmap()
                                        : config.GetScalarFieldEnableMmap());
     policy.warmup_policy = WarmupPolicyToString(
-        warmups && eager ? group_warmup : getCacheWarmupPolicy(warmup, vector && !vortex, false, eager));
+        warmups && eager
+            ? group_warmup
+            : getCacheWarmupPolicy(warmup, vector && !vortex, false, eager));
     policy.support_eviction = support_eviction;
     if (!warmups) {
         SetLoadStorageSettings(policy, config);
@@ -10281,9 +10290,14 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupPolicies(
                 auto [it, inserted] = settings.try_emplace(id);
                 if (inserted) {
                     const auto warmup = resolve_field_data_warmup_policy(
-                        id, segment_load_info, schema_snapshot, {}, nullptr,
+                        id,
+                        segment_load_info,
+                        schema_snapshot,
+                        {},
+                        nullptr,
                         defaults.vector_index_warmup);
-                    it->second = ResolveFieldDataCachePolicy(schema_snapshot, id, warmup, defaults);
+                    it->second = ResolveFieldDataCachePolicy(
+                        schema_snapshot, id, warmup, defaults);
                 }
             }
         });
@@ -10295,10 +10309,12 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupPolicies(
             const auto count = groups.size();
             for (size_t i = 0; i < count; ++i) {
                 const auto group = groups[i].group_id;
-                if (diff.column_group_formats.at(group) == VortexColumnGroupLocalFormat::Vortex) {
+                if (diff.column_group_formats.at(group) ==
+                    VortexColumnGroupLocalFormat::Vortex) {
                     continue;
                 }
-                auto parts = SplitEagerProjection(groups[i].field_ids, settings);
+                auto parts =
+                    SplitEagerProjection(groups[i].field_ids, settings);
                 if (!parts.empty()) {
                     groups[i].field_ids = std::move(parts.front());
                     for (size_t j = 1; j < parts.size(); ++j) {
@@ -10319,7 +10335,9 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupPolicies(
                                                        schema_snapshot,
                                                        config,
                                                        eager,
-                                                       vortex, {}, &settings);
+                                                       vortex,
+                                                       {},
+                                                       &settings);
             if (!diff.load_external_manifest) {
                 SetLoadStorageSettings(policy, config);
             }
@@ -11866,7 +11884,8 @@ ChunkedSegmentSealedImpl::LoadColumnGroup(
     const auto& mmap_dir_path = policy.mmap_dir_path;
 
     std::string cache_key_suffix;
-    if (!task.eager_load || needed_columns->size() != column_group->columns.size() ||
+    if (!task.eager_load ||
+        needed_columns->size() != column_group->columns.size() ||
         !struct_projections.empty()) {
         cache_key_suffix = FieldDataProjectionKeySuffix(milvus_field_ids);
     }
@@ -11886,7 +11905,8 @@ ChunkedSegmentSealedImpl::LoadColumnGroup(
             mmap_dir_path,
             milvus_field_ids.size(),
             segment_load_info.GetPriority(),
-            getCacheWarmupPolicy(policy.warmup_policy, false, false, task.eager_load),
+            getCacheWarmupPolicy(
+                policy.warmup_policy, false, false, task.eager_load),
             policy.support_eviction,
             cache_key_suffix,
             segment_load_info.GetEstimatedBytesPerRow(),

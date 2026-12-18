@@ -1419,6 +1419,9 @@ TEST(VortexColumnTest, MmapScanTakeReloadAndCleanup) {
             CacheWarmupPolicy::CacheWarmupPolicy_Disable, options));
         EXPECT_FALSE(group->CanReproject(
             CacheWarmupPolicy::CacheWarmupPolicy_Sync, options));
+        options.support_eviction = false;
+        EXPECT_FALSE(group->CanReproject(
+            CacheWarmupPolicy::CacheWarmupPolicy_Disable, options));
         auto moved = group->Reproject(1);
         ASSERT_NE(moved, nullptr);
         EXPECT_EQ(moved->files().front().slot, group->files().front().slot);
