@@ -207,19 +207,6 @@ func (m *collectionManager) UpdateIndexMeta(ctx context.Context, collectionID in
 	return collection.updateIndexMeta(ComposeIndexMeta(ctx, indexInfos, collection.Schema()), version)
 }
 
-// ShouldUpdateCollectionSchema reports whether an UpdateSchema payload would
-// change the collection snapshot. Callers that have side effects outside the
-// collection manager use this to skip stale/no-op schema messages before those
-// side effects run.
-func ShouldUpdateCollectionSchema(collection *Collection, schema *schemapb.CollectionSchema, schemaBarrierTs uint64) bool {
-	if collection == nil {
-		return false
-	}
-	logicalSchemaVersion := getUpdateSchemaVersion(schema, schemaBarrierTs)
-	_, shouldUpdate := prepareCollectionSchemaUpdate(collection, logicalSchemaVersion, schemaBarrierTs)
-	return shouldUpdate
-}
-
 func prepareCollectionSchemaUpdate(collection *Collection, logicalSchemaVersion uint64, schemaBarrierTs uint64) (collectionSchemaUpdatePlan, bool) {
 	_, currentVersion, currentBarrierTs, currentSegcoreSchemaVersion := collection.schemaSnapshotWithSegcoreSchemaVersion()
 	// Never allow logical schema version rollback, even if the incoming message

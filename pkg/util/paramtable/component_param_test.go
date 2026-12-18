@@ -34,6 +34,41 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 )
 
+func TestKnowhereFetchThreadPoolSize(t *testing.T) {
+	patch := mockey.Mock(hardware.GetCPUNum).Return(2).Build()
+	defer patch.UnPatch()
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
+	t.Cleanup(base.mgr.Close)
+	params := &ComponentParam{}
+	params.Init(base)
+	size := &params.QueryNodeCfg.KnowhereFetchThreadPoolSize
+	limit := &params.QueryNodeCfg.KnowhereFetchThreadPoolMaxSize
+	assert.EqualValues(t, 100, limit.GetAsUint32())
+	assert.EqualValues(t, 32, size.GetAsUint32())
+
+	for _, tc := range []struct {
+		ratio, limit string
+		want         uint32
+	}{
+		{"40", "100", 80},
+		{"64", "200", 128},
+		{"64", "12", 12},
+		{"1e100", "250", 250},
+		{"1.75", "250", 3},
+		{"0.1", "250", 1},
+		{"0", "250", 2},
+		{"NaN", "250", 2},
+		{"+Inf", "250", 2},
+		{"64", "0", 100},
+		{"64", "-1", 100},
+		{"64", "4294967296", 100},
+	} {
+		require.NoError(t, params.Save(size.Key, tc.ratio))
+		require.NoError(t, params.Save(limit.Key, tc.limit))
+		assert.Equal(t, tc.want, size.GetAsUint32(), "ratio=%s limit=%s", tc.ratio, tc.limit)
+	}
+}
+
 func TestSearchFanoutPoolSizeRatio(t *testing.T) {
 	params := &ComponentParam{}
 	base := NewBaseTable(SkipRemote(true))
@@ -172,6 +207,7 @@ func TestComponentParamDerivedLocalStoragePathsUseCanonicalFrozenValue(t *testin
 	wantRoot := filepath.Clean(root)
 	require.Equal(t, wantRoot, params.LocalStorageCfg.Path.GetValue())
 	require.Equal(t, filepath.Join(wantRoot, "pprof"), params.ProfileCfg.PprofPath.GetValue())
+	require.Equal(t, filepath.Join(wantRoot, "analyzer"), params.FunctionCfg.LocalResourcePath.GetValue())
 	require.Equal(t, filepath.Join(wantRoot, "mmap"), params.QueryNodeCfg.MmapDirPath.GetValue())
 	initialDiskCapacity := params.QueryNodeCfg.DiskCapacityLimit.GetValue()
 
@@ -184,6 +220,7 @@ func TestComponentParamDerivedLocalStoragePathsUseCanonicalFrozenValue(t *testin
 	}, time.Second, 10*time.Millisecond)
 	require.Equal(t, wantRoot, params.LocalStorageCfg.Path.GetValue())
 	require.Equal(t, filepath.Join(wantRoot, "pprof"), params.ProfileCfg.PprofPath.GetValue())
+	require.Equal(t, filepath.Join(wantRoot, "analyzer"), params.FunctionCfg.LocalResourcePath.GetValue())
 	require.Equal(t, filepath.Join(wantRoot, "mmap"), params.QueryNodeCfg.MmapDirPath.GetValue())
 	require.Equal(t, initialDiskCapacity, params.QueryNodeCfg.DiskCapacityLimit.GetValue())
 	require.NoDirExists(t, filepath.Join(workingDir, "relative"))
@@ -219,21 +256,21 @@ func TestComponentParam_DataCoordBumpSchemaVersionCompactionParams(t *testing.T)
 	assert.EqualValues(t, 1, params.DataCoordCfg.BumpSchemaVersionCompactionSlotUsage.GetAsInt64())
 }
 
-func TestComponentParam_DataCoordSnapshotExportCopyConcurrency(t *testing.T) {
+func TestComponentParam_DataCoordSnapshotExportMaxConcurrentJobs(t *testing.T) {
 	Init()
 	params := Get()
-	key := params.DataCoordCfg.SnapshotExportCopyConcurrency.Key
+	key := params.DataCoordCfg.SnapshotExportMaxConcurrentJobs.Key
 	params.Reset(key)
 	t.Cleanup(func() { params.Reset(key) })
 
-	assert.Equal(t, 16, params.DataCoordCfg.SnapshotExportCopyConcurrency.GetAsInt())
+	assert.Equal(t, 1, params.DataCoordCfg.SnapshotExportMaxConcurrentJobs.GetAsInt())
 
-	params.Save(key, "3")
-	assert.Equal(t, 3, params.DataCoordCfg.SnapshotExportCopyConcurrency.GetAsInt())
+	params.Save(key, "4")
+	assert.Equal(t, 4, params.DataCoordCfg.SnapshotExportMaxConcurrentJobs.GetAsInt())
 
 	for _, invalid := range []string{"0", "-1", "invalid"} {
 		params.Save(key, invalid)
-		assert.Equal(t, 16, params.DataCoordCfg.SnapshotExportCopyConcurrency.GetAsInt())
+		assert.Equal(t, 1, params.DataCoordCfg.SnapshotExportMaxConcurrentJobs.GetAsInt(), invalid)
 	}
 }
 
@@ -288,6 +325,33 @@ func TestExprCacheConfig(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestExecuteDQLLimitsConfig(t *testing.T) {
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true))
+	t.Cleanup(base.mgr.Close)
+	params := proxyConfig{}
+	params.init(base)
+
+	for _, tc := range []struct {
+		item     *ParamItem
+		fallback int64
+	}{
+		{&params.ExecuteDQLMaxTaskNum, 64},
+	} {
+		t.Run(tc.item.Key, func(t *testing.T) {
+			require.Equal(t, tc.fallback, tc.item.GetAsInt64())
+			require.NoError(t, base.Save(tc.item.Key, "1"))
+			require.EqualValues(t, 1, tc.item.GetAsInt64())
+			for _, invalid := range []string{"0", "-1", "invalid", "1.5", "9223372036854775808"} {
+				require.NoError(t, base.Save(tc.item.Key, invalid))
+				require.Equal(t, tc.fallback, tc.item.GetAsInt64(), invalid)
+			}
+		})
+	}
+	require.EqualValues(t, 16, params.ExecuteDQLMaxConcurrencyPerTask.GetAsInt64())
+	require.NoError(t, base.Save(params.ExecuteDQLMaxConcurrencyPerTask.Key, "3"))
+	require.EqualValues(t, 3, params.ExecuteDQLMaxConcurrencyPerTask.GetAsInt64())
 }
 
 func TestMembershipFilterConfig(t *testing.T) {
@@ -664,11 +728,11 @@ func TestComponentParam(t *testing.T) {
 		assert.Equal(t, "close", params.CommonCfg.ProxyFileResourceMode.GetValue())
 		params.Save("common.fileResource.mode.proxy", "sync")
 		assert.Equal(t, "sync", params.CommonCfg.ProxyFileResourceMode.GetValue())
-		assert.Equal(t, int64(0), params.CommonCfg.FileResourceMaxFileSize.GetAsSize())
+		assert.Equal(t, int64(64*1024*1024), params.CommonCfg.FileResourceMaxFileSize.GetAsSize())
 		params.Save("common.fileResource.maxFileSize", "2g")
 		assert.Equal(t, int64(2*1024*1024*1024), params.CommonCfg.FileResourceMaxFileSize.GetAsSize())
 		params.Save("common.fileResource.maxFileSize", "-1")
-		assert.Equal(t, int64(0), params.CommonCfg.FileResourceMaxFileSize.GetAsSize())
+		assert.Equal(t, int64(64*1024*1024), params.CommonCfg.FileResourceMaxFileSize.GetAsSize())
 		assert.Equal(t, 5*time.Minute, params.CommonCfg.FileResourceDownloadTimeout.GetAsDurationByParse())
 		params.Save("common.fileResource.downloadTimeout", "30s")
 		assert.Equal(t, 30*time.Second, params.CommonCfg.FileResourceDownloadTimeout.GetAsDurationByParse())
@@ -1113,6 +1177,13 @@ func TestComponentParam(t *testing.T) {
 
 		nprobe = Params.InterimIndexNProbe.GetAsInt64()
 		assert.Equal(t, int64(16), nprobe)
+
+		assert.Equal(t, false, Params.InterimIndexAsyncBuild.GetAsBool())
+		assert.Equal(t, "queryNode.segcore.interimIndex.asyncGrowingBuild", Params.InterimIndexAsyncBuild.Key)
+		assert.Equal(t, int64(20), Params.InterimIndexAsyncFinalizeBudgetMs.GetAsInt64())
+		assert.Equal(t, "queryNode.segcore.interimIndex.asyncGrowingFinalizeBudgetMs", Params.InterimIndexAsyncFinalizeBudgetMs.Key)
+		assert.Equal(t, int64(30000), Params.InterimIndexAsyncCatchupDeadlineMs.GetAsInt64())
+		assert.Equal(t, "queryNode.segcore.interimIndex.asyncGrowingCatchupDeadlineMs", Params.InterimIndexAsyncCatchupDeadlineMs.Key)
 
 		params.Remove("queryNode.segcore.growing.nlist")
 		params.Remove("queryNode.segcore.growing.nprobe")
@@ -1806,6 +1877,29 @@ func TestCredentialBrokerStartupPolicy(t *testing.T) {
 	require.Panics(t, func() { var invalid ComponentParam; invalid.Init(bad) })
 }
 
+func TestExternalTableServerIdentityStartupPolicy(t *testing.T) {
+	const key = "common.security.allowExternalTableServerIdentity"
+	nodeIAM := map[string]string{specutil.ExtfsKeyUseIAM: "true"}
+	bt := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
+	defer bt.mgr.Close()
+	var params ComponentParam
+	params.Init(bt)
+	require.False(t, params.CommonCfg.AllowExternalTableServerIdentity.GetAsBool())
+	require.False(t, params.CommonCfg.CredentialBrokerPolicy().AllowsServerIdentity())
+	require.Error(t, params.CommonCfg.CredentialBrokerPolicy().Validate(nodeIAM))
+
+	allowed := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
+	defer allowed.mgr.Close()
+	require.NoError(t, allowed.Save(key, "true"))
+	var allowedParams ComponentParam
+	allowedParams.Init(allowed)
+	require.True(t, allowedParams.CommonCfg.CredentialBrokerPolicy().AllowsServerIdentity())
+	require.NoError(t, allowedParams.CommonCfg.CredentialBrokerPolicy().Validate(nodeIAM))
+	// Runtime updates cannot change the startup policy.
+	require.NoError(t, allowed.Save(key, "false"))
+	require.True(t, allowedParams.CommonCfg.CredentialBrokerPolicy().AllowsServerIdentity())
+}
+
 func TestCredentialBrokerStartupPolicyJSON(t *testing.T) {
 	const key = "common.security.credentialBrokerAllowedEndpoints"
 	for _, raw := range []string{"", "  ", "[]"} {
@@ -1859,5 +1953,52 @@ func TestCredentialBrokerRejectsInvalidStartupQuery(t *testing.T) {
 		require.NoError(t, bt.Save("common.security.credentialBrokerAllowedEndpoints", `["`+endpoint+`"]`))
 		require.Panics(t, func() { var params ComponentParam; params.Init(bt) })
 		bt.mgr.Close()
+	}
+}
+
+func TestSnapshotCopyConcurrency(t *testing.T) {
+	params := &ComponentParam{}
+	params.Init(NewBaseTable())
+	for _, tc := range []struct {
+		cfg      *ParamItem
+		fallback int64
+		overflow string
+	}{
+		{&params.DataCoordCfg.SnapshotTaskSlotUsage, 1, "9223372036854775808"},
+		{&params.DataNodeCfg.SnapshotCopyConcurrencyPerCPUCore, 8, "2147483648"},
+	} {
+		t.Run(tc.cfg.Key, func(t *testing.T) {
+			assert.False(t, tc.cfg.Export)
+			assert.Equal(t, tc.fallback, tc.cfg.GetAsInt64())
+			for _, value := range []string{"16", "0", "-1", "invalid", tc.overflow} {
+				params.Save(tc.cfg.Key, value)
+				want := tc.fallback
+				if value == "16" {
+					want = 16
+				}
+				assert.Equal(t, want, tc.cfg.GetAsInt64())
+			}
+		})
+	}
+}
+
+func TestStorageRuntimeThreadPoolsRequireRestart(t *testing.T) {
+	params := &ComponentParam{}
+	params.Init(NewBaseTable(SkipRemote(true)))
+	for _, item := range []*ParamItem{
+		&params.CommonCfg.ArrowCPUThreadPoolCoefficient,
+		&params.CommonCfg.ArrowCPUThreadPoolMaxCapacity,
+		&params.CommonCfg.ArrowIOThreadPoolCoefficient,
+		&params.CommonCfg.ArrowIOThreadPoolMaxCapacity,
+	} {
+		t.Run(item.Key, func(t *testing.T) {
+			initial := item.GetValue()
+			params.baseTable.mgr.OnEvent(&config.Event{
+				EventType: config.UpdateType,
+				Key:       item.Key,
+				Value:     "7",
+			})
+			assert.Equal(t, initial, item.GetValue())
+		})
 	}
 }

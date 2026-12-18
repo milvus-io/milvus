@@ -42,9 +42,27 @@ func (v *visitor) visitExpr(expr *planpb.Expr) interface{} {
 	case *planpb.Expr_RandomSampleExpr:
 		real.RandomSampleExpr.Predicate = v.visitExpr(real.RandomSampleExpr.GetPredicate()).(*planpb.Expr)
 		return expr
+	case *planpb.Expr_MatchExpr:
+		if v.optimizeEnabled {
+			m := real.MatchExpr
+			// Keep MATCH_ANY(arr, FALSE). Both [] and [NULL] have zero hits,
+			// but a NULL array yields UNKNOWN. Folding the whole MATCH to FALSE
+			// would make NOT MATCH_ANY select NULL arrays. MATCH_ALL also needs
+			// the array length: with zero hits, only an empty array matches.
+			m.Predicate = v.rewriteMatchPredicate(m.GetPredicate(), true)
+		}
+		return expr
 	case *planpb.Expr_ElementFilterExpr:
-		real.ElementFilterExpr.ElementExpr = v.visitExpr(real.ElementFilterExpr.GetElementExpr()).(*planpb.Expr)
-		real.ElementFilterExpr.Predicate = v.visitExpr(real.ElementFilterExpr.GetPredicate()).(*planpb.Expr)
+		ef := real.ElementFilterExpr
+		ef.Predicate = v.visitExpr(ef.GetPredicate()).(*planpb.Expr)
+		ef.ElementExpr = v.visitExpr(ef.GetElementExpr()).(*planpb.Expr)
+		// Keep the usual element_filter rewrites (including IN and text rules).
+		// Only at the root may a contradiction on a nullable element become
+		// FALSE: the filter selects definite TRUE hits, just like MATCH.
+		b := ef.ElementExpr.GetBinaryExpr()
+		if v.optimizeEnabled && b != nil && b.GetOp() == planpb.BinaryExpr_LogicalAnd {
+			ef.ElementExpr = v.mergeElementComparisons(b.GetOp(), flattenLogicalExpr(b), true)
+		}
 		return expr
 	// no optimization for other types
 	default:
@@ -53,6 +71,9 @@ func (v *visitor) visitExpr(expr *planpb.Expr) interface{} {
 }
 
 func (v *visitor) visitBinaryExpr(expr *planpb.BinaryExpr) interface{} {
+	if v.optimizeEnabled && expr.GetOp() == planpb.BinaryExpr_LogicalOr {
+		return v.visitOrExpr(expr)
+	}
 	left := v.visitExpr(expr.GetLeft()).(*planpb.Expr)
 	right := v.visitExpr(expr.GetRight()).(*planpb.Expr)
 	if !v.optimizeEnabled {
@@ -67,17 +88,6 @@ func (v *visitor) visitBinaryExpr(expr *planpb.BinaryExpr) interface{} {
 		}
 	}
 	switch expr.GetOp() {
-	case planpb.BinaryExpr_LogicalOr:
-		parts := flattenOr(left, right)
-		parts = combineArrayContains(parts, planpb.JSONContainsExpr_ContainsAny)
-		parts = v.combineOrEqualsToIn(parts)
-		parts = v.combineOrTextMatchToMerged(parts)
-		parts = v.combineOrRangePredicates(parts)
-		parts = v.combineOrBinaryRanges(parts)
-		parts = v.combineOrInWithNotEqual(parts)
-		parts = v.combineOrInWithIn(parts)
-		parts = v.combineOrInWithEqual(parts)
-		return foldBinary(planpb.BinaryExpr_LogicalOr, parts)
 	case planpb.BinaryExpr_LogicalAnd:
 		return v.mergeAnd(left, right)
 	default:
@@ -93,10 +103,75 @@ func (v *visitor) visitBinaryExpr(expr *planpb.BinaryExpr) interface{} {
 	}
 }
 
+func (v *visitor) visitOrExpr(expr *planpb.BinaryExpr) *planpb.Expr {
+	parts := flattenOr(expr.GetLeft(), expr.GetRight())
+	for i, part := range parts {
+		parts[i] = v.visitExpr(part).(*planpb.Expr)
+	}
+	// See equality points before a lower OR node converts them to an IN list.
+	if combined := combineOrPointRanges(parts); len(combined) < len(parts) {
+		if len(combined) == 1 {
+			return combined[0]
+		}
+		optimized := v.mergeOrParts(combined)
+		preserveOrOperandOrder(combined, optimized)
+		return foldBinary(planpb.BinaryExpr_LogicalOr, optimized)
+	}
+
+	// Replay the existing bottom-up merges on the original tree when the
+	// point-range rule does not change it. The leaves have already been visited.
+	next := 0
+	var mergeChild func(*planpb.Expr) *planpb.Expr
+	mergeChild = func(e *planpb.Expr) *planpb.Expr {
+		if be := e.GetBinaryExpr(); be != nil && be.GetOp() == planpb.BinaryExpr_LogicalOr {
+			left, right := mergeChild(be.GetLeft()), mergeChild(be.GetRight())
+			return foldBinary(planpb.BinaryExpr_LogicalOr, v.mergeOrParts(flattenOr(left, right)))
+		}
+		part := parts[next]
+		next++
+		return part
+	}
+	left, right := mergeChild(expr.GetLeft()), mergeChild(expr.GetRight())
+	return foldBinary(planpb.BinaryExpr_LogicalOr, v.mergeOrParts(flattenOr(left, right)))
+}
+
+func (v *visitor) mergeOrParts(parts []*planpb.Expr) []*planpb.Expr {
+	parts = combineArrayContains(parts, planpb.JSONContainsExpr_ContainsAny)
+	parts = v.combineOrEqualsToIn(parts)
+	parts = v.combineOrTextMatchToMerged(parts)
+	parts = v.combineOrRangePredicates(parts)
+	parts = v.combineOrBinaryRanges(parts)
+	parts = v.combineOrInWithIn(parts)
+	parts = v.combineOrInWithNotEqual(parts)
+	return v.combineOrInWithEqual(parts)
+}
+
+// Restore the relative order of operands that the legacy OR rules kept.
+func preserveOrOperandOrder(source, rewritten []*planpb.Expr) {
+	counts := make(map[*planpb.Expr]int, len(rewritten))
+	for _, part := range rewritten {
+		counts[part]++
+	}
+	survivors := make([]*planpb.Expr, 0, len(rewritten))
+	for _, part := range source {
+		if counts[part] > 0 {
+			survivors = append(survivors, part)
+			counts[part]--
+		}
+	}
+	next := 0
+	for i, part := range rewritten {
+		if counts[part] == 0 {
+			rewritten[i] = survivors[next]
+			next++
+		}
+	}
+}
+
 func (v *visitor) mergeAnd(left, right *planpb.Expr) *planpb.Expr {
 	parts := flattenAnd(left, right)
 	parts = combineArrayContains(parts, planpb.JSONContainsExpr_ContainsAll)
-	parts = v.combineAndRangePredicates(parts)
+	parts = combineAndRangePredicates(parts, canFoldPredicateToBoolConstant)
 	parts = v.combineAndBinaryRanges(parts)
 	parts = v.combineAndInWithIn(parts)
 	parts = v.combineAndInWithNotEqual(parts)

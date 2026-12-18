@@ -485,6 +485,79 @@ TEST(SearchResultExport, SortEqualScoresByPks_MixedScores) {
     EXPECT_FLOAT_EQ(sr.distances_[3], 3.0f);
 }
 
+TEST(SearchResultExport, SortEqualScoresByPks_CloseScoresKeepRowAssociation) {
+    const float low = 0.042794593f;
+    const float high =
+        std::nextafter(low, std::numeric_limits<float>::infinity());
+    ASSERT_GT(high, low);
+
+    for (bool string_pk : {false, true}) {
+        SCOPED_TRACE(string_pk);
+        SearchResult sr;
+        sr.total_nq_ = 1;
+        sr.unity_topK_ = 4;
+        sr.distances_ = {high, high, low, low};
+        sr.seg_offsets_ = {40, 30, 20, 10};
+        sr.element_level_ = true;
+        sr.element_indices_ = {4, 3, 2, 1};
+        sr.topk_per_nq_prefix_sum_ = {0, 4};
+        auto make_pk = [string_pk](int64_t id) -> PkType {
+            if (string_pk) {
+                return std::to_string(id);
+            }
+            return id;
+        };
+        sr.primary_keys_ = {
+            make_pk(7176), make_pk(7175), make_pk(5990), make_pk(5989)};
+        sr.composite_group_by_values_.emplace();
+        for (int64_t value : {4, 3, 2, 1}) {
+            milvus::CompositeGroupKey key;
+            key.Add(GroupByValueType(value));
+            sr.composite_group_by_values_->push_back(std::move(key));
+        }
+
+        SortEqualScoresByPks(&sr);
+
+        // Exact ties still use PK ASC, but distinct adjacent float32 scores
+        // must keep their original PK/offset/element/group-by association.
+        const std::vector<PkType> expected_pks = {
+            make_pk(7175), make_pk(7176), make_pk(5989), make_pk(5990)};
+        EXPECT_EQ(sr.primary_keys_, expected_pks);
+        EXPECT_EQ(sr.seg_offsets_, std::vector<int64_t>({30, 40, 10, 20}));
+        EXPECT_EQ(sr.element_indices_, std::vector<int32_t>({3, 4, 1, 2}));
+        const std::vector<float> expected_scores = {high, high, low, low};
+        const std::vector<int64_t> expected_groups = {3, 4, 1, 2};
+        for (size_t i = 0; i < expected_scores.size(); ++i) {
+            // EXPECT_FLOAT_EQ tolerates several ULPs and would miss this bug.
+            EXPECT_EQ(sr.distances_[i], expected_scores[i]);
+            EXPECT_EQ(std::get<int64_t>(
+                          sr.composite_group_by_values_->at(i)[0].value()),
+                      expected_groups[i]);
+        }
+    }
+}
+
+TEST(SearchResultExport, SortEqualScoresByPks_EqualInfiniteScores) {
+    SearchResult sr;
+    sr.total_nq_ = 2;
+    sr.unity_topK_ = 2;
+    const float inf = std::numeric_limits<float>::infinity();
+    sr.distances_ = {inf, inf, -inf, -inf};
+    sr.seg_offsets_ = {20, 10, 40, 30};
+    sr.primary_keys_ = {PkType(int64_t(2)),
+                        PkType(int64_t(1)),
+                        PkType(int64_t(4)),
+                        PkType(int64_t(3))};
+    sr.topk_per_nq_prefix_sum_ = {0, 2, 4};
+
+    SortEqualScoresByPks(&sr);
+
+    EXPECT_EQ(
+        sr.primary_keys_,
+        std::vector<PkType>({int64_t(1), int64_t(2), int64_t(3), int64_t(4)}));
+    EXPECT_EQ(sr.seg_offsets_, std::vector<int64_t>({10, 20, 30, 40}));
+}
+
 TEST(SearchResultExport, SortEqualScoresByPks_WithElementIndices) {
     SearchResult sr;
     sr.total_nq_ = 1;
@@ -797,6 +870,128 @@ TEST(
     EXPECT_EQ((*batch_result)->schema()->field(3)->name(), "$element_indices");
     EXPECT_TRUE(
         (*batch_result)->schema()->field(3)->type()->Equals(arrow::int32()));
+}
+
+TEST(
+    SearchResultExport,
+    ExportSearchResultAsArrowRecordBatchWithInputPlan_TieElementOrderAndCloseScores) {
+    const float low = 0.042794593f;
+    const float high =
+        std::nextafter(low, std::numeric_limits<float>::infinity());
+    ASSERT_GT(high, low);
+
+    for (bool string_pk : {false, true}) {
+        SCOPED_TRACE(string_pk);
+        auto schema = std::make_shared<Schema>();
+        auto pk_fid = schema->AddDebugField(
+            "pk", string_pk ? DataType::VARCHAR : DataType::INT64);
+        schema->set_primary_field_id(pk_fid);
+        Plan plan(schema);
+        plan.plan_node_ = std::make_unique<VectorPlanNode>();
+
+        auto make_pk = [string_pk](int64_t id) -> PkType {
+            if (string_pk) {
+                return std::to_string(id);
+            }
+            return id;
+        };
+
+        // 2 near-epsilon distinct-score hits followed by > 16 tied hits on the
+        // same PK (exceeding libstdc++'s 16-element insertion-sort threshold)
+        // plus a smaller PK at the same tied score. Use 4-digit IDs so int64
+        // and lexicographic string ordering agree (1050 < 1100 < 1200).
+        SearchResult sr;
+        sr.total_nq_ = 1;
+        sr.element_level_ = true;
+        sr.pk_type_ = string_pk ? DataType::VARCHAR : DataType::INT64;
+
+        // Higher close score (larger PK 1200) must remain ahead of `low`.
+        for (int32_t elem : {2, 0}) {
+            sr.distances_.push_back(high);
+            sr.primary_keys_.push_back(make_pk(1200));
+            sr.seg_offsets_.push_back(2000 + elem);
+            sr.element_indices_.push_back(elem);
+        }
+        // 20 tied elements for PK 1100 in descending element_index order.
+        for (int32_t elem = 19; elem >= 0; --elem) {
+            sr.distances_.push_back(low);
+            sr.primary_keys_.push_back(make_pk(1100));
+            sr.seg_offsets_.push_back(1000 + elem);
+            sr.element_indices_.push_back(elem);
+        }
+        // 2 tied elements for smaller PK 1050 at the same score `low`.
+        for (int32_t elem : {3, 1}) {
+            sr.distances_.push_back(low);
+            sr.primary_keys_.push_back(make_pk(1050));
+            sr.seg_offsets_.push_back(500 + elem);
+            sr.element_indices_.push_back(elem);
+        }
+
+        const size_t total_rows = sr.distances_.size();
+        sr.unity_topK_ = static_cast<int64_t>(total_rows);
+        sr.topk_per_nq_prefix_sum_ = {0, total_rows};
+
+        ArrowSchema stream_schema{};
+        ArrowArray stream_array{};
+        int64_t* stream_chunk_sizes = nullptr;
+        int64_t stream_num_chunks = 0;
+        auto status = ExportSearchResultAsArrowRecordBatchWithInputPlan(
+            reinterpret_cast<CSearchResult>(&sr),
+            reinterpret_cast<CSearchPlan>(&plan),
+            nullptr,
+            0,
+            &stream_schema,
+            &stream_array,
+            &stream_chunk_sizes,
+            &stream_num_chunks,
+            nullptr);
+        [[maybe_unused]] auto stream_chunk_sizes_guard =
+            AdoptChunkSizes(stream_chunk_sizes);
+        ASSERT_EQ(status.error_code, 0) << status.error_msg;
+
+        auto batch_result =
+            ImportExportedRecordBatch(&stream_array, &stream_schema);
+        ASSERT_TRUE(batch_result.ok()) << batch_result.status().ToString();
+        auto batch = *batch_result;
+        ASSERT_EQ(batch->num_rows(), static_cast<int64_t>(total_rows));
+        ASSERT_EQ(batch->num_columns(), 4);
+
+        auto scores =
+            std::static_pointer_cast<arrow::FloatArray>(batch->column(1));
+        auto offsets =
+            std::static_pointer_cast<arrow::Int64Array>(batch->column(2));
+        auto elem_indices =
+            std::static_pointer_cast<arrow::Int32Array>(batch->column(3));
+
+        auto check_row = [&](int64_t row,
+                             float exp_score,
+                             int64_t exp_pk,
+                             int32_t exp_elem,
+                             int64_t exp_offset) {
+            EXPECT_EQ(scores->Value(row), exp_score);
+            if (string_pk) {
+                auto ids = std::static_pointer_cast<arrow::StringArray>(
+                    batch->column(0));
+                EXPECT_EQ(ids->GetString(row), std::to_string(exp_pk));
+            } else {
+                auto ids = std::static_pointer_cast<arrow::Int64Array>(
+                    batch->column(0));
+                EXPECT_EQ(ids->Value(row), exp_pk);
+            }
+            EXPECT_EQ(elem_indices->Value(row), exp_elem);
+            EXPECT_EQ(offsets->Value(row), exp_offset);
+        };
+
+        // Exact `high` run: (1200, 0), (1200, 2)
+        check_row(0, high, 1200, 0, 2000);
+        check_row(1, high, 1200, 2, 2002);
+        // Exact `low` run: (1050, 1), (1050, 3), then (1100, 0..19)
+        check_row(2, low, 1050, 1, 501);
+        check_row(3, low, 1050, 3, 503);
+        for (int32_t elem = 0; elem < 20; ++elem) {
+            check_row(4 + elem, low, 1100, elem, 1000 + elem);
+        }
+    }
 }
 
 TEST(
@@ -4541,6 +4736,50 @@ TEST(SearchResultExport, GlobalRefineTruncate_MergesBeforeSegmentPruning) {
     ASSERT_TRUE(seg1.distances_.empty());
     ASSERT_TRUE(seg1.seg_offsets_.empty());
     EXPECT_EQ(seg1.topk_per_nq_prefix_sum_, std::vector<size_t>({0, 0}));
+}
+
+TEST(SearchResultExport, GlobalRefineTruncate_PrefersHigherCloseScore) {
+    const float low = 0.042794593f;
+    const float high =
+        std::nextafter(low, std::numeric_limits<float>::infinity());
+    for (bool reverse_inputs : {false, true}) {
+        SCOPED_TRACE(reverse_inputs);
+        auto schema = std::make_shared<Schema>();
+        Plan plan(schema);
+        plan.plan_node_ = std::make_unique<VectorPlanNode>();
+        plan.plan_node_->search_info_.refine_topk_ratio_ = 1.0;
+
+        SearchResult lower;
+        lower.total_nq_ = 1;
+        lower.unity_topK_ = 1;
+        lower.distances_ = {low};
+        lower.seg_offsets_ = {100};
+        lower.topk_per_nq_prefix_sum_ = {0, 1};
+
+        SearchResult higher;
+        higher.total_nq_ = 1;
+        higher.unity_topK_ = 1;
+        higher.distances_ = {high};
+        higher.seg_offsets_ = {200};
+        higher.topk_per_nq_prefix_sum_ = {0, 1};
+
+        std::vector<SearchResult*> search_results{&lower, &higher};
+        if (reverse_inputs) {
+            std::reverse(search_results.begin(), search_results.end());
+        }
+        int64_t slice_nqs[] = {1};
+        int64_t slice_topks[] = {1};
+        TestReduceHelper helper(
+            search_results, &plan, nullptr, slice_nqs, slice_topks, 1, nullptr);
+
+        helper.TruncateForTest();
+
+        EXPECT_TRUE(lower.distances_.empty());
+        EXPECT_TRUE(lower.seg_offsets_.empty());
+        ASSERT_EQ(higher.distances_.size(), 1u);
+        EXPECT_EQ(higher.distances_[0], high);
+        EXPECT_EQ(higher.seg_offsets_, std::vector<int64_t>({200}));
+    }
 }
 
 // TruncateToRefineTopk with mixed per-segment result sizes and ef=3:

@@ -48,6 +48,7 @@ const (
 
 // ServiceParam is used to quickly and easily access all basic service configurations.
 type ServiceParam struct {
+	TLSAllowedPath  ParamItem `refreshable:"false"`
 	LocalStorageCfg LocalStorageConfig
 	MetaStoreCfg    MetaStoreConfig
 	EtcdCfg         EtcdConfig
@@ -63,6 +64,25 @@ type ServiceParam struct {
 
 func (p *ServiceParam) init(bt *BaseTable) {
 	p.LocalStorageCfg.Init(bt)
+	localStoragePath := p.LocalStorageCfg.Path.GetValue()
+	p.TLSAllowedPath = ParamItem{
+		Key:          "tls.allowedPath",
+		Version:      "2.6.0",
+		DefaultValue: "",
+		Forbidden:    true,
+		Export:       true,
+		Doc:          "Admission base for request-selected TLS files, used by the gRPC tokenizer. Empty uses localStorage.path/tls. Existing schemas retain their paths. Keep separate from dictionary and file-resource directories. Restart required.",
+		Formatter: func(value string) string {
+			if value == "" {
+				value = filepath.Join(localStoragePath, "tls")
+			}
+			if !filepath.IsAbs(value) || filepath.Clean(value) == "/" {
+				panic(merr.WrapErrParameterInvalidMsg("tls.allowedPath must be an absolute non-root directory"))
+			}
+			return filepath.Clean(value)
+		},
+	}
+	p.TLSAllowedPath.Init(bt.mgr)
 	p.MetaStoreCfg.Init(bt)
 	p.EtcdCfg.Init(bt)
 	p.TiKVCfg.Init(bt)
@@ -1888,7 +1908,10 @@ type MinioConfig struct {
 	ListObjectsMaxKeys ParamItem `refreshable:"true"`
 	UseCRC32C          ParamItem `refreshable:"false"`
 
+	AzureForceFlatNamespace ParamItem `refreshable:"false"`
+
 	MultipartCopyThreshold    ParamItem `refreshable:"true"`
+	MultipartCopyPartSize     ParamItem `refreshable:"true"`
 	DisableAWSChunkedEncoding ParamItem `refreshable:"false"`
 }
 
@@ -2136,13 +2159,15 @@ Leave it empty if you want to use AWS default endpoint`,
 		Version:      "2.6.6",
 		DefaultValue: DefaultMinioMaxConnections,
 		Doc:          "Maximum concurrent HTTP connections to object storage",
+		Export:       true,
 	}
 	p.MaxConnections.Init(base.mgr)
 
 	p.CRTQueueSizes = ParamItem{
 		Key:          "minio.crt_queue_sizes",
+		FallbackKeys: []string{"minio.crt_queues_size"},
 		Version:      "3.0.0",
-		DefaultValue: "125",
+		DefaultValue: "250",
 		Doc:          "S3 CRT queue sizes, converted to the SDK throughput target as value * 0.4 Gbps. Requires restart.",
 		Export:       true,
 	}
@@ -2163,7 +2188,7 @@ Leave it empty if you want to use AWS default endpoint`,
 		Version:      "3.0.3",
 		DefaultValue: "1073741824",
 		Doc: "Object size threshold in bytes for switching from a single CopyObject request to multipart copy. " +
-			"Larger objects use multipart copy. Default is 1 GiB (1073741824 bytes). " +
+			"Objects at or above the threshold use multipart copy (minimum 10 MiB). Default is 1 GiB (1073741824 bytes). " +
 			"Must be a positive integer; invalid values fall back to the default. " +
 			"Single CopyObject requests remain capped at 5 GiB regardless of this threshold. " +
 			"Changes apply to subsequent copies, not copies already in progress. " +
@@ -2179,6 +2204,25 @@ Leave it empty if you want to use AWS default endpoint`,
 	}
 	p.MultipartCopyThreshold.Init(base.mgr)
 
+	p.MultipartCopyPartSize = ParamItem{
+		Key:          "minio.multipartCopyPartSize",
+		Version:      "3.0.7",
+		DefaultValue: "10485760",
+		Doc: "Target part size in bytes for S3 multipart copy. Default is 10 MiB (10485760 bytes). " +
+			"Valid range is 10 MiB to 5 GiB; invalid values fall back to the default. " +
+			"Larger objects automatically use larger parts to stay within 10000 parts. " +
+			"Changes apply to subsequent copies, not copies already in progress. Does not apply to GCP or Azure.",
+		Formatter: func(v string) string {
+			size, err := strconv.ParseInt(v, 10, 64)
+			if err != nil || size < 10*1024*1024 || size > 5*1024*1024*1024 {
+				return "10485760"
+			}
+			return v
+		},
+		Export: false,
+	}
+	p.MultipartCopyPartSize.Init(base.mgr)
+
 	p.UseCRC32C = ParamItem{
 		Key:          "minio.ssl.useCRC32C",
 		Version:      "2.6.11",
@@ -2187,6 +2231,23 @@ Leave it empty if you want to use AWS default endpoint`,
 		Export:       true,
 	}
 	p.UseCRC32C.Init(base.mgr)
+
+	p.AzureForceFlatNamespace = ParamItem{
+		Key:          "minio.azure.forceFlatNamespace",
+		Version:      "3.0.8",
+		DefaultValue: "false",
+		Doc: "Azure only. Treat storage accounts as flat namespace accounts (Hierarchical Namespace disabled) " +
+			"without checking, so Milvus uses only the Blob endpoint and never calls the DFS endpoint " +
+			"(<account>.dfs.core.windows.net). It applies to every Azure account Milvus accesses, including " +
+			"external tables. Enable it when the DFS endpoint is not reachable, for example with a private " +
+			"endpoint only for blob. Do not enable it for storage accounts with Hierarchical Namespace. " +
+			"Requires restart.",
+		// C++ reads it once at startup (InitAzureForceFlatNamespace); freeze it so
+		// the Go builders cannot see a different runtime value.
+		Forbidden: true,
+		Export:    true,
+	}
+	p.AzureForceFlatNamespace.Init(base.mgr)
 }
 
 // profile config

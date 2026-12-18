@@ -404,6 +404,21 @@ func (s *Server) initDataCoord() error {
 		return err
 	}
 
+	s.meta.HasActiveCopySegmentJob = func(collectionID int64) bool {
+		return s.copySegmentMeta.CountJobBy(s.ctx, copysegment.WithCopyJobCollectionID(collectionID),
+			copysegment.WithoutCopyJobStates(datapb.CopySegmentJobState_CopySegmentJobCompleted, datapb.CopySegmentJobState_CopySegmentJobFailed)) > 0
+	}
+	s.meta.HasRestoreCompletedAfter = func(collectionID int64, startTimeSec int64) bool {
+		jobs := s.copySegmentMeta.GetJobBy(s.ctx,
+			copysegment.WithCopyJobCollectionID(collectionID),
+			copysegment.WithCopyJobStates(datapb.CopySegmentJobState_CopySegmentJobCompleted))
+		for _, job := range jobs {
+			if startTimeSec <= 0 || int64(job.GetCompleteTs()/uint64(time.Second)) >= startTimeSec {
+				return true
+			}
+		}
+		return false
+	}
 	s.importInspector = bulkimport.NewImportInspector(s.ctx, s.meta, s.importMeta, s.globalScheduler, s.copySegmentMeta)
 	s.copySegmentInspector = copysegment.NewCopySegmentInspector(
 		s.ctx,
@@ -419,6 +434,7 @@ func (s *Server) initDataCoord() error {
 		s.allocator,
 		s.copySegmentMeta,
 	)
+	s.copySegmentChecker.(*copysegment.Checker).SnapshotSource = snapshotSource
 	mlog.Info(s.ctx, "init copy segment inspector and checker done")
 
 	// Initialize snapshot manager
@@ -437,7 +453,8 @@ func (s *Server) initDataCoord() error {
 	if err != nil {
 		return err
 	}
-	s.snapshotExportManager = snapshot.NewSnapshotExportManager(s.ctx, snapshotExportMeta, snapshotManager)
+	exportCluster, _ := s.cluster2.(session.SnapshotExportCluster)
+	s.snapshotExportManager = snapshot.NewSnapshotExportManager(s.ctx, snapshotExportMeta, snapshotManager, s.globalScheduler, exportCluster)
 	snapshotManager.ExportManager = s.snapshotExportManager
 	mlog.Info(s.ctx, "init snapshot manager done")
 

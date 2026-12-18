@@ -64,6 +64,12 @@ type tsoAllocator struct {
 	nodeID int64
 }
 
+// AllocateFreshTimestamp obtains a single TSO directly from the coordinator.
+func AllocateFreshTimestamp(ctx context.Context, mix *syncutil.Future[types.MixCoordClient]) (uint64, error) {
+	ts, _, err := newTSOAllocator(mix).batchAllocate(ctx, 1)
+	return ts, err
+}
+
 // newTSOAllocator creates a new remote allocator.
 func newTSOAllocator(mix *syncutil.Future[types.MixCoordClient]) *tsoAllocator {
 	a := &tsoAllocator{

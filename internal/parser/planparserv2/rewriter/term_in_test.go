@@ -43,6 +43,7 @@ func buildSchemaHelperForRewriteT(t *testing.T) *typeutil.SchemaHelper {
 func buildSchemaHelperForRewriteNullableT(t *testing.T) *typeutil.SchemaHelper {
 	fields := []*schemapb.FieldSchema{
 		{FieldID: 101, Name: "Int64Field", DataType: schemapb.DataType_Int64},
+		{FieldID: 102, Name: "VarCharField", DataType: schemapb.DataType_VarChar},
 		{FieldID: 106, Name: "NullableBoolField", DataType: schemapb.DataType_Bool, Nullable: true},
 		{FieldID: 107, Name: "NullableInt64Field", DataType: schemapb.DataType_Int64, Nullable: true},
 		{FieldID: 108, Name: "NullableVarCharField", DataType: schemapb.DataType_VarChar, Nullable: true},
@@ -687,44 +688,6 @@ func TestRewrite_Or_In_Or_NotEqual_VNotInSet_ToNotEqual(t *testing.T) {
 
 // Test contradictory equals: (a == 1) AND (a == 2) → false
 // NOTE: This is a known limitation - currently NOT optimized
-func TestRewrite_And_Equal_And_Equal_Contradiction_CurrentLimitation(t *testing.T) {
-	helper := buildSchemaHelperForRewriteT(t)
-	expr, err := parser.ParseExpr(helper, `Int64Field == 1 and Int64Field == 2`, nil)
-	require.NoError(t, err)
-	require.NotNil(t, expr)
-	be := expr.GetBinaryExpr()
-	require.NotNil(t, be, "should remain as AND (not optimized)")
-	require.Equal(t, planpb.BinaryExpr_LogicalAnd, be.GetOp())
-}
-
-func TestRewrite_And_Equal_ThreeWay_Contradiction_CurrentLimitation(t *testing.T) {
-	helper := buildSchemaHelperForRewriteT(t)
-	expr, err := parser.ParseExpr(helper, `Int64Field == 1 and Int64Field == 2 and Int64Field == 3`, nil)
-	require.NoError(t, err)
-	require.NotNil(t, expr)
-	be := expr.GetBinaryExpr()
-	require.NotNil(t, be, "should remain as AND chain (not optimized)")
-	require.Equal(t, planpb.BinaryExpr_LogicalAnd, be.GetOp())
-}
-
-func TestRewrite_And_Range_And_Equal_Contradiction_CurrentLimitation(t *testing.T) {
-	helper := buildSchemaHelperForRewriteT(t)
-	expr, err := parser.ParseExpr(helper, `Int64Field > 10 and Int64Field == 5`, nil)
-	require.NoError(t, err)
-	require.NotNil(t, expr)
-	_ = expr
-}
-
-func TestRewrite_And_Range_And_Equal_NonContradiction_CurrentLimitation(t *testing.T) {
-	helper := buildSchemaHelperForRewriteT(t)
-	expr, err := parser.ParseExpr(helper, `Int64Field > 10 and Int64Field == 15`, nil)
-	require.NoError(t, err)
-	require.NotNil(t, expr)
-	be := expr.GetBinaryExpr()
-	require.NotNil(t, be, "should remain as AND (not optimized)")
-	require.Equal(t, planpb.BinaryExpr_LogicalAnd, be.GetOp())
-}
-
 func TestRewrite_And_Equal_String_Contradiction_CurrentLimitation(t *testing.T) {
 	helper := buildSchemaHelperForRewriteT(t)
 	expr, err := parser.ParseExpr(helper, `VarCharField == "apple" and VarCharField == "banana"`, nil)
@@ -901,4 +864,78 @@ func TestGeometryAndText_BlockedAtParser(t *testing.T) {
 
 	_, err = parser.ParseExpr(helper, `txt != "hello"`, nil)
 	require.Error(t, err, "Text != should be rejected by parser")
+}
+
+func collectAndTermsAndRanges(expr *planpb.Expr) ([]*planpb.TermExpr, []*planpb.UnaryRangeExpr, bool) {
+	if expr == nil {
+		return nil, nil, false
+	}
+	if be := expr.GetBinaryExpr(); be != nil && be.GetOp() == planpb.BinaryExpr_LogicalAnd {
+		lt, lr, lok := collectAndTermsAndRanges(be.GetLeft())
+		rt, rr, rok := collectAndTermsAndRanges(be.GetRight())
+		return append(lt, rt...), append(lr, rr...), lok && rok
+	}
+	if te := expr.GetTermExpr(); te != nil {
+		return []*planpb.TermExpr{te}, nil, true
+	}
+	if ure := expr.GetUnaryRangeExpr(); ure != nil {
+		return nil, []*planpb.UnaryRangeExpr{ure}, true
+	}
+	return nil, nil, false
+}
+
+func TestRewrite_And_MultipleInWithEqual_Nullable_PreservesAllTerms(t *testing.T) {
+	helper := buildSchemaHelperForRewriteNullableT(t)
+
+	for _, filter := range []string{
+		`NullableInt64Field in [1,2] && (NullableInt64Field == 3 && NullableInt64Field in [3,4])`,
+		`NullableInt64Field in [1,2] && NullableInt64Field == 3 && NullableInt64Field in [3,4]`,
+		`NullableVarCharField in ["a","b"] && (NullableVarCharField == "c" && NullableVarCharField in ["c","d"])`,
+	} {
+		expr, err := parser.ParseExpr(helper, filter, nil)
+		require.NoError(t, err, filter)
+		require.NotNil(t, expr.GetBinaryExpr(), filter)
+		require.Equal(t, planpb.BinaryExpr_LogicalAnd, expr.GetBinaryExpr().GetOp(), filter)
+
+		terms, ranges, ok := collectAndTermsAndRanges(expr)
+		require.True(t, ok, filter)
+		require.Len(t, terms, 2, filter)
+		require.Len(t, ranges, 1, filter)
+		require.Equal(t, planpb.OpType_Equal, ranges[0].GetOp(), filter)
+	}
+
+	for _, filter := range []string{
+		`not (NullableInt64Field in [1,2] && (NullableInt64Field == 3 && NullableInt64Field in [3,4]))`,
+		`not (NullableVarCharField in ["a","b"] && (NullableVarCharField == "c" && NullableVarCharField in ["c","d"]))`,
+	} {
+		expr, err := parser.ParseExpr(helper, filter, nil)
+		require.NoError(t, err, filter)
+		ue := expr.GetUnaryExpr()
+		require.NotNil(t, ue, filter)
+		require.Equal(t, planpb.UnaryExpr_Not, ue.GetOp(), filter)
+		be := ue.GetChild().GetBinaryExpr()
+		require.NotNil(t, be, filter)
+		require.Equal(t, planpb.BinaryExpr_LogicalAnd, be.GetOp(), filter)
+
+		terms, ranges, ok := collectAndTermsAndRanges(ue.GetChild())
+		require.True(t, ok, filter)
+		require.Len(t, terms, 2, filter)
+		require.Len(t, ranges, 1, filter)
+		require.Equal(t, planpb.OpType_Equal, ranges[0].GetOp(), filter)
+	}
+
+	expr, err := parser.ParseExpr(helper, `Int64Field > 0 && (NullableInt64Field in [1,2] && (NullableInt64Field == 3 && NullableInt64Field in [3,4]))`, nil)
+	require.NoError(t, err)
+	require.NotNil(t, expr.GetBinaryExpr())
+	require.Equal(t, planpb.BinaryExpr_LogicalAnd, expr.GetBinaryExpr().GetOp())
+	terms, ranges, ok := collectAndTermsAndRanges(expr)
+	require.True(t, ok)
+	require.Len(t, terms, 2)
+	require.Len(t, ranges, 2)
+	ops := []planpb.OpType{ranges[0].GetOp(), ranges[1].GetOp()}
+	require.ElementsMatch(t, []planpb.OpType{planpb.OpType_GreaterThan, planpb.OpType_Equal}, ops)
+
+	expr, err = parser.ParseExpr(helper, `Int64Field in [1,2] && (Int64Field == 3 && Int64Field in [3,4])`, nil)
+	require.NoError(t, err)
+	require.True(t, rewriter.IsAlwaysFalseExpr(expr))
 }

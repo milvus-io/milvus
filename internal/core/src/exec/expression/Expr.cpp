@@ -41,6 +41,7 @@
 #include "exec/expression/MatchExpr.h"
 #include "exec/expression/MembershipFilterExpr.h"
 #include "exec/expression/NullExpr.h"
+#include "exec/expression/RawExprCacheAdapter.h"
 #include "exec/expression/TermExpr.h"
 #include "exec/expression/TimestamptzArithCompareExpr.h"
 #include "exec/expression/UnaryExpr.h"
@@ -135,6 +136,12 @@ CreateTTLFieldFilterExpression(QueryContext* query_context) {
         ttl_is_null_expr,
         ttl_greater_expr);
 
+    // The comparison and its enclosing OR depend on the request's physical
+    // time. Skip their result-cache work, but leave the stable IS NULL child
+    // and the user filter under their normal cache policies.
+    ttl_greater_expr->SetResultCacheAllowed(false);
+    ttl_or_expr->SetResultCacheAllowed(false);
+
     return ttl_or_expr;
 }
 
@@ -142,13 +149,16 @@ std::vector<ExprPtr>
 CompileExpressions(const std::vector<expr::TypedExprPtr>& sources,
                    ExecContext* context,
                    const std::unordered_set<std::string>& flatten_candidate,
-                   bool enable_constant_folding) {
+                   bool enable_constant_folding,
+                   ExprScope scope) {
     std::vector<std::shared_ptr<Expr>> exprs;
     exprs.reserve(sources.size());
 
-    // Create TTL filter expression if schema has TTL field
+    // Entity TTL is a parent-row predicate, never an element predicate.
     auto ttl_expr =
-        CreateTTLFieldFilterExpression(context->get_query_context());
+        scope == ExprScope::Row
+            ? CreateTTLFieldFilterExpression(context->get_query_context())
+            : nullptr;
 
     // Merge TTL expression with the first source expression if TTL exists
     for (size_t i = 0; i < sources.size(); ++i) {
@@ -166,6 +176,13 @@ CompileExpressions(const std::vector<expr::TypedExprPtr>& sources,
 
     if (OPTIMIZE_EXPR_ENABLED.load()) {
         OptimizeCompiledExprs(context, exprs);
+    }
+
+    if (ExprResCacheManager::IsEnabled()) {
+        auto* query_context = context->get_query_context();
+        DecorateRawExprCache(exprs,
+                             query_context->get_op_context(),
+                             query_context->get_enable_sub_expr_cache_write());
     }
 
     return exprs;
@@ -491,6 +508,8 @@ CompileExpression(const expr::TypedExprPtr& expr,
     // non-pinned paths) to this expression. Runs for the whole compiled tree
     // because CompileExpression is recursive over inputs.
     result->SetSnapshot(context->get_read_snapshot().get());
+    result->SetResultCacheAllowed(expr->IsResultCacheAllowed());
+    result->SetLogicalExpression(expr);
     return result;
 }
 

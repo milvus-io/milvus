@@ -135,33 +135,29 @@ func (g *ProduceGuard) commit(ctx context.Context) (*types.AppendResult, error) 
 	return g.produceTxn(ctx, g.msgs...)
 }
 
-// produceTxn produces the messages with a transaction, retry if the transaction is expired.
+// produceTxn retries this VChannel's transaction only when the attempt could not have committed.
 func (g *ProduceGuard) produceTxn(ctx context.Context, msgs ...message.MutableMessage) (*types.AppendResult, error) {
 	for {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		result, err := g.produceWithTxnOnce(ctx, msgs...)
-		if streamingErr := status.AsStreamingError(err); streamingErr != nil && streamingErr.IsTxnExpired() {
-			for _, msg := range msgs {
-				if message.HasPartialUpdateCAS(msg) {
-					return nil, status.NewPartialUpdateRetryable("partial update transaction expired before commit")
-				}
-			}
-			// if the transaction is expired,
-			// there may be wal is transferred to another streaming node,
-			// retry it with new transaction.
-			g.producer.Logger().Warn(ctx, "transaction expired, retrying", mlog.FieldVChannel(msgs[0].VChannel()), mlog.Err(err))
-			continue
+		if err == nil {
+			return result, nil
 		}
-		if err != nil {
+		if !status.AsStreamingError(err).IsTxnExpired() {
 			return nil, err
 		}
-		return result, err
+		for _, msg := range msgs {
+			if message.HasPartialUpdateCAS(msg) {
+				return nil, status.NewPartialUpdateRetryable("partial update transaction must be rebuilt before commit")
+			}
+		}
+		g.producer.Logger().Warn(ctx, "retrying with a new transaction", mlog.FieldVChannel(msgs[0].VChannel()), mlog.Err(err))
 	}
 }
 
-// produceWithTxnOnce produces the messages with a transaction once.
+// produceWithTxnOnce appends Begin, body messages and Commit for one transaction.
 func (g *ProduceGuard) produceWithTxnOnce(ctx context.Context, msgs ...message.MutableMessage) (*types.AppendResult, error) {
 	partialUpdateCAS := false
 	for _, msg := range msgs {

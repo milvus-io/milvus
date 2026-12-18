@@ -32,6 +32,7 @@ import (
 	"go.uber.org/atomic"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/time/rate"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -131,6 +132,16 @@ var _ ShardDelegator = (*shardDelegator)(nil)
 // ShardDelegatorOption customizes shard delegator creation.
 type ShardDelegatorOption func(*shardDelegator)
 
+// WithGrowingTombstones protects retired segments before channel replay starts.
+func WithGrowingTombstones(ctx context.Context, allocate func(context.Context) (uint64, error), flushed, dropped []int64) ShardDelegatorOption {
+	return func(sd *shardDelegator) {
+		sd.tombstones.retireTarget(flushed, dropped)
+		if allocate != nil {
+			sd.stopTombstones = sd.tombstones.start(ctx, sd.vchannelName, sd.excludedSegments.cleanInterval, sd.GetTSafe, allocate)
+		}
+	}
+}
+
 // WithInitialIndexMeta seeds the shard requirement from the successful local
 // collection load in WatchDmChannels, before its first worker route is visible.
 func WithInitialIndexMeta(infos []*indexpb.IndexInfo, version int64) ShardDelegatorOption {
@@ -180,16 +191,17 @@ type shardDelegator struct {
 	deleteMut    sync.RWMutex
 	deleteBuffer deletebuffer.DeleteBuffer[*deletebuffer.Item]
 
-	sf          conc.Singleflight[int64]
-	loader      segments.Loader
-	tsCond      *syncutil.ContextCond
-	latestTsafe *atomic.Uint64
+	sf            conc.Singleflight[int64]
+	loader        segments.Loader
+	tsafeNotifier syncutil.WatermarkNotifier
 	// queryHook
 	queryHook      optimizers.QueryHook
 	partitionStats map[UniqueID]*storage.PartitionStatsSnapshot
 	chunkManager   storage.ChunkManager
 
 	excludedSegments *ExcludedSegments
+	tombstones       growingTombstones
+	stopTombstones   func()
 	// cause growing segment meta has been stored in segmentManager/distribution/excludeSegments
 	// in order to make add/remove growing be atomic, need lock before modify these meta info
 	growingSegmentLock sync.RWMutex
@@ -218,10 +230,6 @@ type shardDelegator struct {
 
 	// streaming data catch-up state
 	catchingUpStreamingData *atomic.Bool
-
-	// skipStreamingForExternalTable is true for read-only external table collections.
-	// Such collections do not need DML stream replay before becoming searchable.
-	skipStreamingForExternalTable bool
 
 	// latest required mvcc timestamp for the delegator
 	// for slow down the delegator consumption and reduce the timetick dispatch frequency.
@@ -470,9 +478,62 @@ func (sd *shardDelegator) modifyQueryRequest(req *querypb.QueryRequest, scope qu
 
 // workerReadContext retries one transient RPC error on a pinned worker, but
 // returns immediately on a failed connection so Proxy can try another replica,
-// and on a worker that refuses the request as overloaded.
+// and on a worker that refuses the request as overloaded. It also forwards any
+// single-replica queue-wait marker onto outgoing gRPC metadata.
 func workerReadContext(ctx context.Context) context.Context {
-	return grpcclient.WithFailFastOnOverload(grpcclient.WithFailFastOnConnectionError(retry.WithMaxAttemptsContext(ctx, 2)))
+	return contextutil.PropagateSingleReplica(grpcclient.WithFailFastOnOverload(grpcclient.WithFailFastOnConnectionError(retry.WithMaxAttemptsContext(ctx, 2))))
+}
+
+// shouldProbeWorkerOffline reports whether err is a transport/timeout/missing-node
+// failure that warrants an asynchronous session check for the target worker.
+// Explicit remote transport/dial/missing-node failures always trigger a probe
+// even if the caller context was concurrently canceled (for example, by Proxy
+// hedged reads succeeding on another replica). Pure caller cancellations and
+// worker-returned Milvus application errors never trigger a session probe.
+func shouldProbeWorkerOffline(ctx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, grpcclient.ErrConnect) ||
+		errors.Is(err, merr.ErrNodeNotFound) ||
+		grpcclient.IsConnectionClosingErr(err) ||
+		funcutil.IsGrpcErr(err, codes.Unavailable) {
+		return true
+	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return false
+	}
+	return errors.Is(err, context.DeadlineExceeded) ||
+		funcutil.IsGrpcErr(err, codes.DeadlineExceeded)
+}
+
+func (sd *shardDelegator) markNodeOffline(nodeID int64) {
+	sd.distribution.MarkOfflineNode(nodeID)
+}
+
+func (sd *shardDelegator) evictWorker(nodeID int64) {
+	sd.markNodeOffline(nodeID)
+	if notifier, ok := sd.workerManager.(cluster.WorkerOfflineNotifier); ok {
+		notifier.RemoveWorker(nodeID)
+	}
+}
+
+// handleWorkerReadError marks segments offline immediately on ServerID mismatch,
+// and triggers a non-blocking async session probe on transport/timeout errors so
+// dead workers do not remain cached and serviceable after their etcd lease expires.
+func (sd *shardDelegator) handleWorkerReadError(ctx context.Context, scope querypb.DataScope, targetID int64, err error) {
+	if err == nil || scope != querypb.DataScope_Historical || targetID == paramtable.GetNodeID() {
+		return
+	}
+	if grpcclient.IsServerIDMismatchErr(err) {
+		sd.evictWorker(targetID)
+		return
+	}
+	if shouldProbeWorkerOffline(ctx, err) {
+		if notifier, ok := sd.workerManager.(cluster.WorkerOfflineNotifier); ok {
+			notifier.ProbeWorkerOffline(targetID, sd, sd.markNodeOffline)
+		}
+	}
 }
 
 // executeSearchSubTasks is a helper that encapsulates the common pattern of
@@ -492,13 +553,26 @@ func (sd *shardDelegator) executeSearchSubTasks(
 		return nil, err
 	}
 
-	results, err := executeSubTasks(ctx, tasks, NewRowCountBasedEvaluator(sealedRowCount),
+	// executeSubTasks only evaluates coverage after a task fails. Build the
+	// scoped denominator there so successful searches do not allocate the map.
+	evaluator := func(taskType string, successSegments typeutil.Set[int64], failureSegments []int64, errors []error) (bool, float64) {
+		effectiveSealedRowCount := make(map[int64]int64)
+		for _, item := range sealed {
+			for _, seg := range item.Segments {
+				if cnt, ok := sealedRowCount[seg.SegmentID]; ok {
+					effectiveSealedRowCount[seg.SegmentID] = cnt
+				}
+			}
+		}
+		// Keep required offline/unloaded segments in scope. An empty map rejects
+		// partial results, so a growing-only failure still fails the search.
+		return NewRowCountBasedEvaluator(effectiveSealedRowCount)(taskType, successSegments, failureSegments, errors)
+	}
+	results, err := executeSubTasks(ctx, tasks, evaluator,
 		func(ctx context.Context, req *querypb.SearchRequest, worker cluster.Worker) (*internalpb.SearchResults, error) {
 			ctx = workerReadContext(ctx)
 			resp, err := worker.SearchSegments(ctx, req)
-			if grpcclient.IsServerIDMismatchErr(err) && req.GetScope() == querypb.DataScope_Historical {
-				sd.distribution.MarkOfflineSegments(req.GetReq().GetBase().GetTargetID(), req.GetSegmentIDs())
-			}
+			sd.handleWorkerReadError(ctx, req.GetScope(), req.GetReq().GetBase().GetTargetID(), err)
 			return resp, err
 		}, "Search", log)
 	if err != nil {
@@ -622,16 +696,11 @@ func (sd *shardDelegator) Search(ctx context.Context, req *querypb.SearchRequest
 	)
 
 	partialResultRequiredDataRatio := paramtable.Get().QueryNodeCfg.PartialResultRequiredDataRatio.GetAsFloat()
-	// Resolve the MVCC timestamp used by this search.
+	// wait tsafe
 	waitTr := timerecord.NewTimeRecorder("wait tSafe")
 	var tSafe uint64
 	var err error
-	if sd.skipStreamingForExternalTable {
-		// External collections read a materialized snapshot instead of the WAL.
-		// Use the full MVCC range even when partial search skips tSafe waiting, so
-		// a stale channel checkpoint does not hide snapshot rows or deltalog deletes.
-		tSafe = typeutil.MaxTimestamp
-	} else if partialResultRequiredDataRatio >= 1.0 {
+	if partialResultRequiredDataRatio >= 1.0 {
 		tSafe, err = sd.waitTSafe(ctx, req.Req.GuaranteeTimestamp)
 	} else {
 		// partial search enabled, could ignore streaming data
@@ -647,9 +716,8 @@ func (sd *shardDelegator) Search(ctx context.Context, req *querypb.SearchRequest
 		return nil, err
 	}
 
-	// External reads always use the full snapshot MVCC timestamp. Normal reads
-	// use tSafe only when the request does not provide an MVCC timestamp.
-	if sd.skipStreamingForExternalTable || req.GetReq().GetMvccTimestamp() == 0 {
+	// use tsafe as mvcc timestamp if request not provide it
+	if req.GetReq().GetMvccTimestamp() == 0 {
 		req.Req.MvccTimestamp = tSafe
 	}
 
@@ -707,7 +775,8 @@ func (sd *shardDelegator) Search(ctx context.Context, req *querypb.SearchRequest
 					searchReq.GetReq().MvccTimestamp = tSafe
 				}
 				searchReq.Req.CollectionTtlTimestamps = req.GetReq().GetCollectionTtlTimestamps()
-				results, err := sd.search(ctx, searchReq, sealed, growing, sealedRowCount)
+				subSealed, subGrowing := filterSegmentsByPartition(sealed, growing, subReq.GetPartitionIDs())
+				results, err := sd.search(ctx, searchReq, subSealed, subGrowing, sealedRowCount)
 				if err != nil {
 					return nil, err
 				}
@@ -778,9 +847,8 @@ func (sd *shardDelegator) QueryStream(ctx context.Context, req *querypb.QueryReq
 		return err
 	}
 
-	// External reads always use the full snapshot MVCC timestamp. Normal reads
-	// use tSafe only when the request does not provide an MVCC timestamp.
-	if sd.skipStreamingForExternalTable || req.GetReq().GetMvccTimestamp() == 0 {
+	// use tsafe as mvcc timestamp if request not provide it
+	if req.GetReq().GetMvccTimestamp() == 0 {
 		req.Req.MvccTimestamp = tSafe
 	}
 
@@ -819,9 +887,7 @@ func (sd *shardDelegator) QueryStream(ctx context.Context, req *querypb.QueryReq
 		// ClientBase only retries stream creation; it never replays received data.
 		ctx = workerReadContext(ctx)
 		err := worker.QueryStreamSegments(ctx, req, srv)
-		if grpcclient.IsServerIDMismatchErr(err) && req.GetScope() == querypb.DataScope_Historical {
-			sd.distribution.MarkOfflineSegments(req.GetReq().GetBase().GetTargetID(), req.GetSegmentIDs())
-		}
+		sd.handleWorkerReadError(ctx, req.GetScope(), req.GetReq().GetBase().GetTargetID(), err)
 		return nil, err
 	}, "QueryStream", log)
 	if err != nil {
@@ -870,9 +936,8 @@ func (sd *shardDelegator) Query(ctx context.Context, req *querypb.QueryRequest) 
 		return nil, err
 	}
 
-	// External reads always use the full snapshot MVCC timestamp. Normal reads
-	// use tSafe only when the request does not provide an MVCC timestamp.
-	if sd.skipStreamingForExternalTable || req.GetReq().GetMvccTimestamp() == 0 {
+	// use tsafe as mvcc timestamp if request not provide it
+	if req.GetReq().GetMvccTimestamp() == 0 {
 		req.Req.MvccTimestamp = tSafe
 	}
 
@@ -920,9 +985,7 @@ func (sd *shardDelegator) Query(ctx context.Context, req *querypb.QueryRequest) 
 	results, err := executeSubTasks(ctx, tasks, NewRowCountBasedEvaluator(sealedRowCount), func(ctx context.Context, req *querypb.QueryRequest, worker cluster.Worker) (*internalpb.RetrieveResults, error) {
 		ctx = workerReadContext(ctx)
 		resp, err := worker.QuerySegments(ctx, req)
-		if grpcclient.IsServerIDMismatchErr(err) && req.GetScope() == querypb.DataScope_Historical {
-			sd.distribution.MarkOfflineSegments(req.GetReq().GetBase().GetTargetID(), req.GetSegmentIDs())
-		}
+		sd.handleWorkerReadError(ctx, req.GetScope(), req.GetReq().GetBase().GetTargetID(), err)
 		return resp, err
 	}, "Query", log)
 	if err != nil {
@@ -1007,7 +1070,9 @@ func (sd *shardDelegator) GetStatistics(ctx context.Context, req *querypb.GetSta
 
 	results, err := executeSubTasks(ctx, tasks, NewRowCountBasedEvaluator(sealedRowCount), func(ctx context.Context, req *querypb.GetStatisticsRequest, worker cluster.Worker) (*internalpb.GetStatisticsResponse, error) {
 		ctx = retry.WithMaxAttemptsContext(ctx, 1)
-		return worker.GetStatistics(ctx, req)
+		resp, err := worker.GetStatistics(ctx, req)
+		sd.handleWorkerReadError(ctx, req.GetScope(), req.GetReq().GetBase().GetTargetID(), err)
+		return resp, err
 	}, "GetStatistics", log)
 	if err != nil {
 		mlog.Warn(ctx, "Delegator get statistics failed", mlog.Err(err))
@@ -1022,9 +1087,10 @@ func (sd *shardDelegator) GetDeleteBufferSize() (entryNum int64, memorySize int6
 }
 
 type subTask[T any] struct {
-	req      T
-	targetID int64
-	worker   cluster.Worker
+	req          T
+	targetID     int64
+	worker       cluster.Worker
+	nodeNotFound bool
 }
 
 func organizeSubTask[T any](ctx context.Context,
@@ -1048,20 +1114,31 @@ func organizeSubTask[T any](ctx context.Context,
 		// update request
 		req := modify(req, scope, segmentIDs, workerID)
 
-		// for partial search, tolerate some worker are offline
-		worker, err := sd.workerManager.GetWorker(ctx, workerID)
-		if err != nil {
-			log.Warn(ctx, "failed to get worker for sub task",
-				mlog.Int64("nodeID", workerID),
-				mlog.Int64s("segments", segmentIDs),
-				mlog.Err(err),
-			)
+		// Unavailable-segment placeholders have no worker. Looking up node -1
+		// would unnecessarily query the session registry before failing.
+		var worker cluster.Worker
+		var nodeNotFound bool
+		if workerID != -1 {
+			var err error
+			worker, err = sd.workerManager.GetWorker(ctx, workerID)
+			if err != nil {
+				log.Warn(ctx, "failed to get worker for sub task",
+					mlog.Int64("nodeID", workerID),
+					mlog.Int64s("segments", segmentIDs),
+					mlog.Err(err),
+				)
+				if scope == querypb.DataScope_Historical && workerID != paramtable.GetNodeID() && errors.Is(err, merr.ErrNodeNotFound) {
+					sd.markNodeOffline(workerID)
+					nodeNotFound = true
+				}
+			}
 		}
 
 		result = append(result, subTask[T]{
-			req:      req,
-			targetID: workerID,
-			worker:   worker,
+			req:          req,
+			targetID:     workerID,
+			worker:       worker,
+			nodeNotFound: nodeNotFound,
 		})
 		return nil
 	}
@@ -1113,7 +1190,12 @@ func executeSubTasks[T any, R interface {
 				} else {
 					segments = []int64{}
 				}
-				err = merr.WrapErrServiceInternalMsg("segments not loaded in any worker: %v", segments[:min(len(segments), 10)])
+				if task.targetID == -1 {
+					// Loading or target sync can make these segments readable again.
+					err = merr.WrapErrServiceUnavailableMsg("segments not ready for query: %v", segments[:min(len(segments), 10)])
+				} else {
+					err = merr.WrapErrServiceInternalMsg("segments not loaded in any worker: %v", segments[:min(len(segments), 10)])
+				}
 			} else {
 				result, err = execute(ctx, task.req, task.worker)
 				if result.GetStatus().GetErrorCode() != commonpb.ErrorCode_Success {
@@ -1201,9 +1283,6 @@ func (sd *shardDelegator) speedupGuranteeTS(
 	mvccTS uint64,
 	isIterator bool,
 ) uint64 {
-	if sd.skipStreamingForExternalTable {
-		return guaranteeTS
-	}
 	// because the mvcc speed up will make the guarantee timestamp smaller.
 	// and the update latest required mvcc timestamp and mvcc speed up are executed concurrently.
 	// so we update the latest required mvcc timestamp first, then the mvcc speed up will not affect the latest required mvcc timestamp.
@@ -1225,25 +1304,18 @@ func (sd *shardDelegator) speedupGuranteeTS(
 
 // waitTSafe returns when tsafe listener notifies a timestamp which meet the guarantee ts.
 func (sd *shardDelegator) waitTSafe(ctx context.Context, ts uint64) (uint64, error) {
-	if sd.skipStreamingForExternalTable {
-		// External collection data is materialized by refresh/load manifests,
-		// not by this WAL. Use a full snapshot timestamp so low guarantee
-		// placeholders such as Eventually(1) do not hide loaded deltalog deletes.
-		return typeutil.MaxTimestamp, nil
-	}
-
 	ctx, sp := otel.Tracer(typeutil.QueryNodeRole).Start(ctx, "Delegator-waitTSafe")
 	defer sp.End()
 	log := sd.getLogger(ctx)
 
 	// Fast path: tSafe already meets the guarantee timestamp.
-	latestTSafe := sd.latestTsafe.Load()
+	latestTSafe := sd.tsafeNotifier.Current()
 	if latestTSafe >= ts {
 		return latestTSafe, nil
 	}
 
 	// Slow path: tSafe has not yet reached the guarantee timestamp,
-	// need to wait for tSafe to advance via condition variable.
+	// wait for tSafe to advance.
 
 	// check whether tsafe downgraded
 	if paramtable.Get().QueryNodeCfg.DowngradeTsafe.GetAsBool() {
@@ -1271,32 +1343,32 @@ func (sd *shardDelegator) waitTSafe(ctx context.Context, ts uint64) (uint64, err
 	// (e.g. forward delete retrying against a dead QueryNode).
 	stallTimeout := paramtable.Get().QueryNodeCfg.WaitTsafeStallTimeout.GetAsDurationByParse()
 
-	// Standard condition variable pattern: Lock → for !condition { Wait } → Unlock
-	sd.tsCond.L.Lock()
-	for sd.latestTsafe.Load() < ts && sd.Serviceable() {
-		stallCtx, stallCancel := context.WithTimeout(ctx, stallTimeout)
-		err := sd.tsCond.Wait(stallCtx)
-		stallCancel()
-		if err != nil {
-			// Wait returned without holding the lock.
-			if ctx.Err() != nil {
-				return 0, ctx.Err()
-			}
-			// No broadcast within stallTimeout — tSafe is stalled.
-			log.Warn(ctx, "tsafe stall detected, fast-fail to allow proxy failover",
-				mlog.Uint64("currentTsafe", sd.latestTsafe.Load()),
-				mlog.Uint64("targetTs", ts),
-				mlog.Duration("stallTimeout", stallTimeout),
-			)
-			return 0, WrapErrTsLagTooLarge(sd.vchannelName, gt.Sub(st), stallTimeout)
-		}
-		// Woken by broadcast with lock re-acquired, loop back to re-check condition.
+	if !sd.Serviceable() {
+		return 0, merr.WrapErrChannelNotAvailable(sd.vchannelName, "delegator closed during wait tsafe")
 	}
-	current := sd.latestTsafe.Load()
-	serviceable := sd.Serviceable()
-	sd.tsCond.L.Unlock()
-
-	if !serviceable {
+	var err error
+	current := sd.tsafeNotifier.Current()
+	if stallTimeout <= 0 && current < ts {
+		// The legacy configuration treats a nonpositive timeout as already expired.
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		err = syncutil.ErrWatermarkStalled
+	} else {
+		current, err = sd.tsafeNotifier.WaitWithStallTimeout(ctx, ts, stallTimeout)
+	}
+	if errors.Is(err, syncutil.ErrWatermarkStalled) {
+		log.Warn(ctx, "tsafe stall detected, fast-fail to allow proxy failover",
+			mlog.Uint64("currentTsafe", current),
+			mlog.Uint64("targetTs", ts),
+			mlog.Duration("stallTimeout", stallTimeout),
+		)
+		return 0, WrapErrTsLagTooLarge(sd.vchannelName, gt.Sub(st), stallTimeout)
+	}
+	if err != nil {
+		return 0, err
+	}
+	if !sd.Serviceable() {
 		return 0, merr.WrapErrChannelNotAvailable(sd.vchannelName, "delegator closed during wait tsafe")
 	}
 	return current, nil
@@ -1304,12 +1376,6 @@ func (sd *shardDelegator) waitTSafe(ctx context.Context, ts uint64) (uint64, err
 
 // GetLatestRequiredMVCCTimeTick returns the latest required mvcc timestamp for the delegator.
 func (sd *shardDelegator) GetLatestRequiredMVCCTimeTick() uint64 {
-	if sd.skipStreamingForExternalTable {
-		// External reads do not require WAL tSafe advancement. Returning zero
-		// prevents the empty-timetick slowdowner from treating read timestamps
-		// as a WAL catch-up target.
-		return 0
-	}
 	if sd.catchingUpStreamingData.Load() {
 		// delegator need to catch up the streaming data when startup,
 		// If the empty timetick is filtered, the load operation will be blocked.
@@ -1341,17 +1407,10 @@ func (sd *shardDelegator) UpdateTSafe(tsafe uint64) {
 		mlog.Int64("collectionID", sd.collectionID),
 		mlog.String("vchannel", sd.vchannelName),
 		mlog.Time("tsafe", tsoutil.PhysicalTime(tsafe)),
-		mlog.Time("latestTSafe", tsoutil.PhysicalTime(sd.latestTsafe.Load())))
-	if tsafe <= sd.latestTsafe.Load() {
+		mlog.Time("latestTSafe", tsoutil.PhysicalTime(sd.tsafeNotifier.Current())))
+	if !sd.tsafeNotifier.Advance(tsafe) {
 		return
 	}
-
-	// Store and broadcast under lock to prevent lost wakeups:
-	// without the lock, a waiter could observe the old tSafe, then enter
-	// Wait() after the broadcast has already fired, missing the notification.
-	sd.tsCond.LockAndBroadcast()
-	sd.latestTsafe.Store(tsafe)
-	sd.tsCond.L.Unlock()
 
 	// Check if caught up with streaming data (all fields are atomic, no lock needed)
 	if sd.catchingUpStreamingData.Load() {
@@ -1374,7 +1433,7 @@ func (sd *shardDelegator) UpdateTSafe(tsafe uint64) {
 }
 
 func (sd *shardDelegator) GetTSafe() uint64 {
-	return sd.latestTsafe.Load()
+	return sd.tsafeNotifier.Current()
 }
 
 // CatchingUpStreamingData returns true if delegator is still catching up with streaming data.
@@ -1398,16 +1457,14 @@ func (sd *shardDelegator) UpdateSchema(ctx context.Context, schema *schemapb.Col
 	sd.schemaChangeMutex.Lock()
 	defer sd.schemaChangeMutex.Unlock()
 
-	if !segments.ShouldUpdateCollectionSchema(sd.collection, schema, schemaBarrierTs) {
-		mlog.Info(ctx, "delegator skip stale or no-op schema event",
-			mlog.Uint64("schemaVersion", schemaVersion),
-			mlog.Uint64("schemaBarrierTs", schemaBarrierTs),
-		)
-		return sd.updateDelegatorSchemaLocked(ctx)
-	}
-
+	// A load or a sibling shard may have updated our shared collection without
+	// reaching this shard's workers. Each worker checks freshness on receipt.
 	sealed, growing, version := sd.distribution.PinOnlineSegments()
 	defer sd.distribution.Unpin(version)
+
+	// PinOnlineSegments can leave an empty group for an offline sealed worker.
+	// Keep the local streaming worker as a target even when it has no segments.
+	sealed = lo.Filter(sealed, func(item SnapshotItem, _ int) bool { return len(item.Segments) > 0 && item.NodeID > 0 })
 
 	mlog.Info(ctx, "update schema targets...",
 		mlog.Int("sealedNum", len(sealed)),
@@ -1436,14 +1493,64 @@ func (sd *shardDelegator) UpdateSchema(ctx context.Context, schema *schemapb.Col
 	if err != nil {
 		return err
 	}
+	// Skip gone historical workers that were just marked offline above; their
+	// segments will reload with the new schema on a live worker.
+	tasks = lo.Filter(tasks, func(task subTask[*querypb.UpdateSchemaRequest], _ int) bool {
+		return !task.nodeNotFound
+	})
 
 	_, err = executeSubTasks(ctx, tasks, nil, func(ctx context.Context, req *querypb.UpdateSchemaRequest, worker cluster.Worker) (*StatusWrapper, error) {
+		targetID := req.GetBase().GetTargetID()
 		var status *commonpb.Status
+		refreshWorker := false
 		err := retry.Do(ctx, func() error {
+			if refreshWorker && targetID != paramtable.GetNodeID() {
+				freshWorker, getErr := sd.workerManager.GetWorker(ctx, targetID)
+				if getErr != nil {
+					if errors.Is(getErr, merr.ErrNodeNotFound) {
+						sd.markNodeOffline(targetID)
+						status = merr.Success()
+						return nil
+					}
+					return getErr
+				}
+				worker = freshWorker
+				refreshWorker = false
+			}
 			rpcCtx := retry.WithMaxAttemptsContext(ctx, 1)
 			var err error
 			status, err = worker.UpdateSchema(rpcCtx, req)
-			return merr.CheckRPCCall(status, err)
+			err = merr.CheckRPCCall(status, err)
+			if err == nil || targetID == paramtable.GetNodeID() {
+				return err
+			}
+			if grpcclient.IsConnectionClosingErr(err) && ctx.Err() == nil {
+				freshWorker, getErr := sd.workerManager.GetWorker(ctx, targetID)
+				if getErr == nil {
+					worker = freshWorker
+					return err
+				}
+				err = getErr
+			}
+			switch {
+			case grpcclient.IsServerIDMismatchErr(err):
+				sd.evictWorker(targetID)
+			case errors.Is(err, merr.ErrNodeNotFound):
+				sd.markNodeOffline(targetID)
+			default:
+				if shouldProbeWorkerOffline(ctx, err) {
+					// Probe the worker session asynchronously and re-fetch on the next retry.
+					// Once etcd confirms the session is gone, GetWorker returns ErrNodeNotFound
+					// and this worker is marked offline and skipped; while its lease is still
+					// alive it cannot be distinguished from a live partitioned node and keeps
+					// retrying per existing contract.
+					sd.handleWorkerReadError(ctx, querypb.DataScope_Historical, targetID, err)
+					refreshWorker = true
+				}
+				return err
+			}
+			status = merr.Success()
+			return nil
 		},
 			retry.Attempts(updateSchemaWorkerRetryCount+1),
 			retry.Sleep(updateSchemaWorkerRetryInitialBackoff),
@@ -1538,6 +1645,10 @@ func (sd *shardDelegator) SyncIndexMeta(ctx context.Context, indexInfos []*index
 		group.Go(func() error {
 			worker, err := sd.workerManager.GetWorker(gctx, nodeID)
 			if err != nil {
+				if errors.Is(err, merr.ErrNodeNotFound) {
+					gone[i] = true
+					return nil
+				}
 				return err
 			}
 			nodeReq := typeutil.Clone(req)
@@ -1550,6 +1661,11 @@ func (sd *shardDelegator) SyncIndexMeta(ctx context.Context, indexInfos []*index
 				case errors.Is(err, merr.ErrNodeNotFound) || grpcclient.IsServerIDMismatchErr(err):
 					gone[i] = true
 					return nil
+				case grpcclient.IsConnectionClosingErr(err) && gctx.Err() == nil:
+					if _, getErr := sd.workerManager.GetWorker(gctx, nodeID); errors.Is(getErr, merr.ErrNodeNotFound) {
+						gone[i] = true
+						return nil
+					}
 				}
 				return merr.Wrapf(err, "failed to sync index meta to node %d", nodeID)
 			}
@@ -1673,11 +1789,13 @@ func (w *StatusWrapper) GetStatus() *commonpb.Status {
 
 // Close closes the delegator.
 func (sd *shardDelegator) Close() {
+	if sd.stopTombstones != nil {
+		sd.stopTombstones()
+	}
 	sd.lifetime.SetState(lifetime.Stopped)
 	sd.lifetime.Close()
-	// broadcast to all waitTsafe to quit
-	sd.tsCond.LockAndBroadcast()
-	sd.tsCond.L.Unlock()
+	// wake all waitTSafe callers so they observe the closed delegator
+	sd.tsafeNotifier.Close(merr.WrapErrChannelNotAvailable(sd.vchannelName, "delegator closed during wait tsafe"))
 	sd.lifetime.Wait()
 
 	if sd.growingSourceProvider != nil {
@@ -1778,13 +1896,6 @@ func NewShardDelegator(ctx context.Context, collectionID UniqueID, replicaID Uni
 		return nil, err
 	}
 
-	skipStreamingForExternalTable := typeutil.IsExternalCollection(schema)
-	catchingUpStreamingData := !skipStreamingForExternalTable
-	if skipStreamingForExternalTable {
-		log.Info(ctx, "skip streaming data catchup for read-only external collection",
-			mlog.Time("initialTSafe", tsoutil.PhysicalTime(startTs)))
-	}
-
 	sizePerBlock := paramtable.Get().QueryNodeCfg.DeleteBufferBlockSize.GetAsInt64()
 	log.Info(ctx, "Init delete cache with list delete buffer", mlog.Int64("sizePerBlock", sizePerBlock), mlog.Time("startTime", tsoutil.PhysicalTime(startTs)))
 
@@ -1813,21 +1924,20 @@ func NewShardDelegator(ctx context.Context, collectionID UniqueID, replicaID Uni
 		distribution:      NewDistribution(channel, queryView),
 		deleteBuffer: deletebuffer.NewListDeleteBuffer[*deletebuffer.Item](startTs, sizePerBlock,
 			[]string{paramtable.GetStringNodeID(), channel}),
-		latestTsafe:                   atomic.NewUint64(startTs),
-		loader:                        loader,
-		queryHook:                     queryHook,
-		chunkManager:                  chunkManager,
-		partitionStats:                make(map[UniqueID]*storage.PartitionStatsSnapshot),
-		excludedSegments:              excludedSegments,
-		l0ForwardPolicy:               policy,
-		postLoadSem:                   postLoadSem,
-		postLoadConfigHandler:         postLoadConfigHandler,
-		catchingUpStreamingData:       atomic.NewBool(catchingUpStreamingData),
-		skipStreamingForExternalTable: skipStreamingForExternalTable,
-		latestRequiredMVCCTimeTick:    atomic.NewUint64(0),
-		schemaBarrierTs:               schemaBarrierTs,
+		loader:                     loader,
+		queryHook:                  queryHook,
+		chunkManager:               chunkManager,
+		partitionStats:             make(map[UniqueID]*storage.PartitionStatsSnapshot),
+		excludedSegments:           excludedSegments,
+		l0ForwardPolicy:            policy,
+		postLoadSem:                postLoadSem,
+		postLoadConfigHandler:      postLoadConfigHandler,
+		catchingUpStreamingData:    atomic.NewBool(true),
+		latestRequiredMVCCTimeTick: atomic.NewUint64(0),
+		schemaBarrierTs:            schemaBarrierTs,
 	}
 	sd.version.Store(version)
+	sd.tsafeNotifier.Advance(startTs)
 	for _, opt := range opts {
 		opt(sd)
 	}
@@ -1854,7 +1964,6 @@ func NewShardDelegator(ctx context.Context, collectionID UniqueID, replicaID Uni
 		log.Info(ctx, "registered growing-source source support")
 	}
 
-	sd.tsCond = syncutil.NewContextCond(&sync.Mutex{})
 	paramtable.Get().Watch(paramtable.Get().QueryNodeCfg.DelegatorPostLoadConcurrencyFactor.Key, postLoadConfigHandler)
 	log.Info(ctx, "finish build new shardDelegator")
 	return sd, nil

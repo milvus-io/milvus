@@ -9,6 +9,7 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
+#include <arrow/api.h>
 #include <arrow/result.h>
 #include <boost/filesystem/operations.hpp>
 #include <boost/filesystem/path.hpp>
@@ -42,14 +43,17 @@
 #include <utility>
 #include <vector>
 
+#include "common/ArrayValue.h"
 #include "common/Common.h"
 #include "common/Consts.h"
 #include "common/BitsetView.h"
 #include "common/EasyAssert.h"
 #include "common/FieldData.h"
 #include "common/FieldDataInterface.h"
+#include "common/FieldMeta.h"
 #include "common/QueryInfo.h"
 #include "common/QueryResult.h"
+#include "common/Schema.h"
 #include "common/TypeTraits.h"
 #include "common/Types.h"
 #include "common/VectorTrait.h"
@@ -71,7 +75,9 @@
 #include "knowhere/index/index_factory.h"
 #include "knowhere/operands.h"
 #include "knowhere/sparse_utils.h"
+#include "milvus-storage/common/constants.h"
 #include "milvus-storage/filesystem/fs.h"
+#include "milvus-storage/packed/writer.h"
 #include "pb/cgo_msg.pb.h"
 #include "pb/common.pb.h"
 #include "pb/index_coord.pb.h"
@@ -3143,4 +3149,109 @@ TEST_F(DiskAnnFileManagerTest, StringIndexSortV3Roundtrip) {
         ASSERT_TRUE(val.has_value());
         EXPECT_EQ(val.value(), "str_000");
     }
+}
+
+TEST_F(DiskAnnFileManagerTest,
+       GetFieldDatasFromStorageV2ElementNullableRequiresArrayType) {
+    const std::string root =
+        "/tmp/storage-v2-elem-null-" + std::to_string(getpid()) + "-" +
+        std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+    auto cleanup = folly::makeGuard([&] { std::filesystem::remove_all(root); });
+    std::filesystem::create_directories(root + "/102");
+
+    auto cfg = get_default_local_storage_config();
+    cfg.root_path = root;
+    auto fs = storage::InitArrowFileSystem(cfg);
+
+    FieldMeta meta(FieldName("reviews[body]"),
+                   FieldId(102),
+                   DataType::ARRAY,
+                   DataType::VARCHAR,
+                   /*nullable=*/true,
+                   /*element_nullable=*/true,
+                   std::nullopt);
+
+    auto strings = std::make_shared<arrow::StringBuilder>();
+    auto list_type = arrow::list(arrow::field("item", arrow::utf8(), true));
+    arrow::ListBuilder builder(
+        arrow::default_memory_pool(), strings, list_type);
+    ASSERT_TRUE(builder.Append().ok());
+    ASSERT_TRUE(strings->Append("new york").ok());
+    ASSERT_TRUE(strings->AppendNull().ok());
+    ASSERT_TRUE(builder.Append().ok());
+    ASSERT_TRUE(strings->AppendNull().ok());
+    ASSERT_TRUE(builder.Append().ok());
+    ASSERT_TRUE(builder.AppendNull().ok());
+    std::shared_ptr<arrow::Array> array;
+    ASSERT_TRUE(builder.Finish(&array).ok());
+
+    auto arrow_field = arrow::field("102", array->type(), true)
+                           ->WithMetadata(arrow::key_value_metadata(
+                               {milvus_storage::ARROW_FIELD_ID_KEY}, {"102"}));
+    auto arrow_schema = arrow::schema({arrow_field});
+    const std::string file_path = root + "/102/0";
+    std::vector<std::string> paths{file_path};
+    std::vector<std::vector<int>> column_groups{{0}};
+    milvus_storage::StorageConfig storage_config;
+    auto writer_res = milvus_storage::PackedRecordBatchWriter::Make(
+        fs, paths, arrow_schema, storage_config, column_groups);
+    ASSERT_TRUE(writer_res.ok()) << writer_res.status().ToString();
+    auto writer = writer_res.ValueOrDie();
+    ASSERT_TRUE(
+        writer->Write(arrow::RecordBatch::Make(arrow_schema, 4, {array})).ok());
+    ASSERT_TRUE(writer->Close().ok());
+
+    std::vector<std::vector<std::string>> remote_files{{file_path}};
+
+    // Without array_type, scalar index build still rejects element-nullable
+    // arrays with NotImplemented.
+    bool threw_not_implemented = false;
+    try {
+        (void)GetFieldDatasFromStorageV2(
+            remote_files, 102, DataType::ARRAY, DataType::VARCHAR, 1, fs);
+    } catch (const SegcoreError& e) {
+        threw_not_implemented = e.get_error_code() == ErrorCode::NotImplemented;
+    }
+    EXPECT_TRUE(threw_not_implemented);
+
+    // With array_type supplied, StorageV2 decodes FieldData<ArrayValue>.
+    auto batches = GetFieldDatasFromStorageV2(remote_files,
+                                              102,
+                                              DataType::ARRAY,
+                                              DataType::VARCHAR,
+                                              1,
+                                              fs,
+                                              meta.get_array_type_schema());
+    ASSERT_EQ(batches.size(), 1);
+    const auto& batch = batches[0];
+    ASSERT_EQ(batch->get_num_rows(), 4);
+    EXPECT_TRUE(batch->IsNullable());
+    EXPECT_TRUE(batch->is_valid(0));
+    EXPECT_TRUE(batch->is_valid(1));
+    EXPECT_TRUE(batch->is_valid(2));
+    EXPECT_FALSE(batch->is_valid(3));
+
+    const auto* row0 = static_cast<const ArrayValue*>(batch->RawValue(0));
+    ASSERT_NE(row0, nullptr);
+    const auto proto0 = row0->output_data();
+    ASSERT_EQ(proto0.string_data().data_size(), 2);
+    EXPECT_EQ(proto0.string_data().data(0), "new york");
+    ASSERT_EQ(proto0.valid_data_size(), 2);
+    EXPECT_TRUE(proto0.valid_data(0));
+    EXPECT_FALSE(proto0.valid_data(1));
+
+    const auto* row1 = static_cast<const ArrayValue*>(batch->RawValue(1));
+    ASSERT_NE(row1, nullptr);
+    const auto proto1 = row1->output_data();
+    ASSERT_EQ(proto1.string_data().data_size(), 1);
+    ASSERT_EQ(proto1.valid_data_size(), 1);
+    EXPECT_FALSE(proto1.valid_data(0));
+
+    const auto* row2 = static_cast<const ArrayValue*>(batch->RawValue(2));
+    ASSERT_NE(row2, nullptr);
+    EXPECT_EQ(row2->size(), 0);
+    const auto* row3 = static_cast<const ArrayValue*>(batch->RawValue(3));
+    ASSERT_NE(row3, nullptr);
+    EXPECT_TRUE(row3->is_null());
 }

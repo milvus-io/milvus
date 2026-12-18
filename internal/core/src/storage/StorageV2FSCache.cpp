@@ -67,6 +67,9 @@ StorageV2FSCache::Get(const Key& key) {
         props[PROPERTY_FS_TLS_MIN_VERSION] = key.tls_min_version;
     }
     props[PROPERTY_FS_USE_CRC32C_CHECKSUM] = key.use_crc32c_checksum;
+    // Node-local, like the CRT queue sizes: job messages do not carry it.
+    props[PROPERTY_FS_AZURE_FORCE_FLAT_NAMESPACE] =
+        LoonFFIPropertiesSingleton::GetInstance().GetAzureForceFlatNamespace();
     if (key.storage_type != "local") {
         // This shared FS serves arbitrary operations. Restricted policies are
         // selected only at the corresponding operation's reader entry point.

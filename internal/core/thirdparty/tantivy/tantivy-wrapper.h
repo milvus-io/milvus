@@ -3,6 +3,7 @@
 #include <sstream>
 #include <fmt/format.h>
 #include <set>
+#include <string_view>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -987,46 +988,49 @@ struct TantivyIndexWrapper {
             "TantivyIndexWrapper.regex_match_query: invalid result type");
     }
 
-    void
-    match_query(const std::string& query,
+    uint32_t
+    match_query(std::string_view query,
                 uintptr_t min_should_match,
                 void* bitset) {
         auto array = tantivy_match_query(
-            reader_, query.c_str(), min_should_match, bitset);
+            reader_, query.data(), query.size(), min_should_match, bitset);
         auto res = RustResultWrapper(array);
         AssertInfo(res.result_->success,
                    "TantivyIndexWrapper.match_query: {}",
                    res.result_->error);
-        AssertInfo(res.result_->value.tag == Value::Tag::None,
+        AssertInfo(res.result_->value.tag == Value::Tag::U32,
                    "TantivyIndexWrapper.match_query: invalid result type");
+        return res.result_->value.u32._0;
     }
 
-    void
-    phrase_match_query(const std::string& query, uint32_t slop, void* bitset) {
-        auto array =
-            tantivy_phrase_match_query(reader_, query.c_str(), slop, bitset);
+    uint32_t
+    phrase_match_query(std::string_view query, uint32_t slop, void* bitset) {
+        auto array = tantivy_phrase_match_query(
+            reader_, query.data(), query.size(), slop, bitset);
         auto res = RustResultWrapper(array);
         AssertInfo(res.result_->success,
                    "TantivyIndexWrapper.phrase_match_query: {}",
                    res.result_->error);
         AssertInfo(
-            res.result_->value.tag == Value::Tag::None,
+            res.result_->value.tag == Value::Tag::U32,
             "TantivyIndexWrapper.phrase_match_query: invalid result type");
+        return res.result_->value.u32._0;
     }
 
-    void
-    fuzzy_match_query(const std::string& query,
+    uint32_t
+    fuzzy_match_query(std::string_view query,
                       uint32_t max_edit_distance,
                       void* bitset) {
         auto array = tantivy_fuzzy_match_query(
-            reader_, query.c_str(), max_edit_distance, bitset);
+            reader_, query.data(), query.size(), max_edit_distance, bitset);
         auto res = RustResultWrapper(array);
         AssertInfo(res.result_->success,
                    "TantivyIndexWrapper.fuzzy_match_query: {}",
                    res.result_->error);
         AssertInfo(
-            res.result_->value.tag == Value::Tag::None,
+            res.result_->value.tag == Value::Tag::U32,
             "TantivyIndexWrapper.fuzzy_match_query: invalid result type");
+        return res.result_->value.u32._0;
     }
 
     void

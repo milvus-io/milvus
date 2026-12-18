@@ -1042,6 +1042,7 @@ func (t *QueryTask) Execute(ctx context.Context) error {
 		StatsClass:     "query/" + t.resolvedConsistencyLevel.String(),
 		Hedgeable:      true,
 		PreferredNodes: t.preferredNodes,
+		ReadOnly:       true,
 	}
 	if NamespacePartitionKeyModeEnabled(t.schema.CollectionSchema) && t.request.Namespace != nil {
 		channelNames, err := t.chMgr.GetVChannels(t.CollectionID)

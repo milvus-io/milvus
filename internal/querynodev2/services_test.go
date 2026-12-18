@@ -20,7 +20,9 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"sync"
@@ -3130,6 +3132,60 @@ func (suite *ServiceSuite) TestUpdateSchema() {
 	})
 }
 
+func TestRunAnalyzerEmbeddedNUL(t *testing.T) {
+	node := &QueryNode{}
+	const input = "\x00é\x00\x00z\x00"
+	for _, tc := range []struct {
+		params       string
+		tokens       []string
+		starts, ends []int64
+	}{
+		{`{"tokenizer":"standard"}`, []string{"é", "z"}, []int64{1, 5}, []int64{3, 6}},
+		{`{"tokenizer":"whitespace"}`, []string{input}, []int64{0}, []int64{7}},
+	} {
+		for _, detail := range []bool{false, true} {
+			results, err := node.runAnalyzer(&querypb.RunAnalyzerRequest{
+				AnalyzerParams: tc.params, Placeholder: [][]byte{[]byte(input)}, WithDetail: detail, WithHash: true,
+			})
+			require.NoError(t, err)
+			tokens := results[0].GetTokens()
+			require.Len(t, tokens, len(tc.tokens))
+			for i, want := range tc.tokens {
+				require.Equal(t, want, tokens[i].GetToken())
+				require.Equal(t, typeutil.HashString2LessUint32(want), tokens[i].GetHash())
+				if detail {
+					require.Equal(t, tc.starts[i], tokens[i].GetStartOffset())
+					require.Equal(t, tc.ends[i], tokens[i].GetEndOffset())
+					require.Equal(t, int64(i), tokens[i].GetPosition())
+				}
+			}
+		}
+	}
+	_, err := node.runAnalyzer(&querypb.RunAnalyzerRequest{AnalyzerParams: "{}", Placeholder: [][]byte{{'a', 0, 0xff}}})
+	require.ErrorContains(t, err, "invalid utf-8")
+}
+
+func TestComputePhraseMatchSlopEmbeddedNUL(t *testing.T) {
+	node := &QueryNode{}
+	for _, tc := range []struct {
+		query, data string
+		match       bool
+		slop        int64
+	}{
+		{"alpha\x00beta", "alpha middle beta", true, 1},
+		{"beta", "alpha\x00beta", true, 0},
+		{"alpha\x00beta", "alpha", false, -1},
+	} {
+		resp, err := node.computePhraseMatchSlopByParams(&querypb.ComputePhraseMatchSlopRequest{
+			AnalyzerParams: "{}", QueryText: tc.query, DataTexts: []string{tc.data},
+		})
+		require.NoError(t, err)
+		require.NoError(t, merr.Error(resp.GetStatus()))
+		require.Equal(t, []bool{tc.match}, resp.GetIsMatch())
+		require.Equal(t, []int64{tc.slop}, resp.GetSlops())
+	}
+}
+
 func (suite *ServiceSuite) TestRunAnalyzer() {
 	ctx := context.Background()
 	suite.Run("delegator not exist", func() {
@@ -3182,7 +3238,9 @@ func (suite *ServiceSuite) TestRunAnalyzer() {
 func (suite *ServiceSuite) TestValidateAnalyzer() {
 	ctx := context.Background()
 
-	suite.Run("normal validate", func() {
+	suite.Run("validate new and stored definitions together", func() {
+		dictionary := filepath.Join(suite.T().TempDir(), "stop.txt")
+		suite.Require().NoError(os.WriteFile(dictionary, []byte("the\n"), 0o600))
 		req := &querypb.ValidateAnalyzerRequest{
 			AnalyzerInfos: []*querypb.AnalyzerInfo{
 				{
@@ -3190,12 +3248,20 @@ func (suite *ServiceSuite) TestValidateAnalyzer() {
 					Name:   "test_analyzer",
 					Params: `{}`,
 				},
+				{
+					Field: "stored", PreviouslyAdmitted: true,
+					Params: fmt.Sprintf(`{"tokenizer":"standard","filter":[{"type":"stop","stop_words_file":{"type":"local","path":%q}}]}`, dictionary),
+				},
 			},
 		}
 
 		resp, err := suite.node.ValidateAnalyzer(ctx, req)
 		suite.Require().NoError(err)
 		suite.Require().Equal(commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
+		req.AnalyzerInfos[1].PreviouslyAdmitted = false
+		resp, err = suite.node.ValidateAnalyzer(ctx, req)
+		suite.Require().NoError(err)
+		suite.Require().Error(merr.Error(resp.GetStatus()))
 	})
 
 	suite.Run("invalid analyzer params", func() {
@@ -3620,6 +3686,57 @@ func (m *gatedChannelPipelineManager) Add(collectionID int64, channel string) (p
 		return nil, err
 	}
 	return m.Manager.Add(collectionID, channel)
+}
+
+func (suite *ServiceSuite) TestWatchDmChannelsTombstonesOnRetry() {
+	interval := &paramtable.Get().QueryNodeCfg.CleanExcludeSegInterval
+	previous := interval.SwapTempValue("1")
+	defer interval.SwapTempValue(previous)
+
+	started, stopped := make(chan struct{}), make(chan struct{})
+	suite.node.SetTimestampAllocator(func(ctx context.Context) (uint64, error) {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		close(started)
+		<-ctx.Done()
+		close(stopped)
+		return 0, ctx.Err()
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	manager := suite.node.pipelineManager
+	suite.node.pipelineManager = &gatedChannelPipelineManager{
+		Manager: manager,
+		beforeAdd: func() error {
+			select {
+			case <-started:
+				cancel()
+			case <-time.After(10 * time.Second):
+				suite.T().Fatal("watch did not start tombstone maintenance")
+			}
+			return nil
+		},
+	}
+	const retiredID = int64(901)
+	first := suite.channelWatchRequest(100)
+	first.Infos[0].DroppedSegmentIds = []int64{retiredID}
+	status, err := suite.node.WatchDmChannels(ctx, first)
+	suite.Require().Error(merr.CheckRPCCall(status, err))
+	select {
+	case <-stopped:
+	default:
+		suite.T().Fatal("watch returned before stopping its tombstone worker")
+	}
+
+	suite.node.pipelineManager = manager
+	suite.node.SetTimestampAllocator(func(context.Context) (uint64, error) { return 1000, nil })
+	status, err = suite.node.WatchDmChannels(context.Background(), suite.channelWatchRequest(200))
+	suite.Require().NoError(merr.CheckRPCCall(status, err))
+	current, found := suite.node.delegators.Get(suite.vchannel)
+	suite.Require().True(found)
+	suite.True(current.VerifyExcludedSegments(retiredID, 2000))
 }
 
 func (suite *ServiceSuite) TestWatchWaitsForInitialWatchSuccess() {

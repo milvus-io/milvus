@@ -914,6 +914,8 @@ InvertedIndexTantivy<T>::build_index_for_array_nested(
             // FieldData is read correctly (Data()[i] would overrun).
             auto* array = reinterpret_cast<const Array*>(data->RawValue(i));
             auto length = array->length();
+            CheckNestedIndexElementCount(offset + length,
+                                         "InvertedIndexTantivy");
             wrapper_->template add_data<ElementType>(
                 reinterpret_cast<const ElementType*>(array->data()),
                 length,
@@ -947,6 +949,8 @@ InvertedIndexTantivy<std::string>::build_index_for_array_nested(
 
             output.clear();
             auto length = array->length();
+            CheckNestedIndexElementCount(offset + length,
+                                         "InvertedIndexTantivy");
             for (int64_t j = 0; j < length; j++) {
                 output.push_back(array->get_data_unchecked<std::string>(j));
             }

@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -33,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
@@ -95,6 +97,10 @@ type CollectionWorkLoad struct {
 	// than vanishing from the answer. See ChannelWorkload.ResourceGroup.
 	ResourceGroup  string
 	PreferredNodes map[string]int64
+	// ReadOnly tells that the channels only read. Once one channel of a
+	// read-only workload has failed, Execute cancels the others; a workload
+	// that writes keeps every channel running, see Execute.
+	ReadOnly bool
 }
 
 // ForChannel derives the ChannelWorkload for one shard of w, carrying every
@@ -480,10 +486,12 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 			return true, err
 		}
 		start := time.Now()
+		blacklistSet := typeutil.NewUniqueSet(blacklist...)
+		execCtx := contextutil.WithSingleReplica(ctx, isSingleLiveReplica(attemptLeaders, &blacklistSet, balancer, nil))
 		canHedge := hasAlternativeLeader(attemptLeaders, targetNode.NodeID, &excludeNodes, balancer, nil, workload.PreferredNodeID)
 		if workload.Hedgeable && !extraUsed && canHedge {
 			if delay, enabled := lb.hedging.HedgeDelay(hedgeStatsKey(workload)); enabled {
-				again, hedged, err := lb.executeHedged(ctx, workload, balancer, nil, targetNode, selectedByBalancer, start, delay, &requestExcludedNodes, &excludeNodes)
+				again, hedged, err := lb.executeHedged(execCtx, workload, balancer, nil, targetNode, selectedByBalancer, start, delay, &requestExcludedNodes, &excludeNodes)
 				if hedged {
 					extraUsed = true
 				}
@@ -516,11 +524,16 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 			return true, lastErr
 		}
 
-		err = workload.Exec(ctx, targetNode.NodeID, client, workload.Channel)
+		err = workload.Exec(execCtx, targetNode.NodeID, client, workload.Channel)
 		if err != nil {
 			log.Warn(ctx, "search/query channel failed",
 				mlog.Int64("nodeID", targetNode.NodeID),
 				mlog.Err(err))
+			// A write with an unknown result must not be replayed or blamed on
+			// the delegator that served the read preceding it.
+			if errors.Is(err, merr.ErrServiceWriteOutcomeUnknown) {
+				return false, err
+			}
 			// Check the caller context: a gRPC cancellation error does not
 			// unwrap to context.Canceled. Internal cancellation and deadline
 			// expiry keep the existing blacklist policy.
@@ -607,15 +620,39 @@ func (lb *LBPolicyImpl) Execute(ctx context.Context, workload CollectionWorkLoad
 		return lb.ExecuteWithRetry(ctx, workload.ForChannel(channelList[0], preferredNodeID(workload, channelList[0])))
 	}
 
-	// Keep dispatched RPCs on the caller context during mixed-version upgrades.
-	// Older QueryNodes share cancellation across merged Search requests.
-	var wg errgroup.Group
+	// A read fails as soon as one channel has failed, so cancel the other
+	// channels then: otherwise they keep their QueryNodes busy with work whose
+	// result is discarded, and the error returns only after the slowest of
+	// them. A canceled attempt is neither retried nor held against its
+	// replica. A workload that writes keeps every channel on the caller's
+	// context: stopping a channel midway would leave its writes partly applied
+	// while the request reports another channel's error.
+	// QueryNodes isolate cancellation inside a merged search group from 3.0.7;
+	// on older ones a cancel also fails the other requests of the group, which
+	// then retry like any failed attempt.
+	wg, gCtx := errgroup.WithContext(ctx)
+	channelCtx := ctx
+	if workload.ReadOnly {
+		channelCtx = gCtx
+	}
+	var unknownOnce sync.Once
+	var unknownErr error
 	for _, channel := range channelList {
 		wg.Go(func() error {
-			return lb.ExecuteWithRetry(ctx, workload.ForChannel(channel, preferredNodeID(workload, channel)))
+			err := lb.ExecuteWithRetry(channelCtx, workload.ForChannel(channel, preferredNodeID(workload, channel)))
+			if errors.Is(err, merr.ErrServiceWriteOutcomeUnknown) {
+				unknownOnce.Do(func() { unknownErr = err })
+			}
+			return err
 		})
 	}
-	return wg.Wait()
+	err = wg.Wait()
+	// A prior shard error must not make a possibly committed write look safe
+	// to replay. Keep the original error, including its VChannel context.
+	if unknownErr != nil {
+		return unknownErr
+	}
+	return err
 }
 
 // ExecuteOneChannel will execute at any one channel in collection

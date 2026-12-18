@@ -118,8 +118,10 @@ func (c *SegmentChecker) Check(ctx context.Context) []task.Task {
 
 			replicas := c.meta.GetByCollection(ctx, cid)
 			hasTask := false
+			unplaced := false
 			for _, r := range replicas {
-				tasks := c.checkReplica(ctx, r)
+				tasks, replicaUnplaced := c.checkReplica(ctx, r)
+				unplaced = unplaced || replicaUnplaced
 				// Add tasks immediately after checking each replica to reduce
 				// the time window between task generation and addition.
 				// This prevents duplicate segment loading when dist updates
@@ -132,9 +134,7 @@ func (c *SegmentChecker) Check(ctx context.Context) []task.Task {
 				}
 			}
 
-			// Only update version cache if no tasks were generated
-			// If tasks were generated, we need to re-check next time
-			if !hasTask {
+			if !hasTask && !unplaced {
 				c.updateVersionCache(cid, currentTargetVersion, currentSegmentDistVersion, currentChannelDistVersion)
 			}
 		}
@@ -208,7 +208,7 @@ func (c *SegmentChecker) cleanVersionCache(activeCollections []int64) {
 	}
 }
 
-func (c *SegmentChecker) checkReplica(ctx context.Context, replica *meta.Replica) []task.Task {
+func (c *SegmentChecker) checkReplica(ctx context.Context, replica *meta.Replica) ([]task.Task, bool) {
 	ret := make([]task.Task, 0)
 
 	replicaSegmentDist := c.dist.SegmentDistManager.GetByFilter(meta.WithCollectionID(replica.GetCollectionID()), meta.WithReplica(replica))
@@ -220,6 +220,7 @@ func (c *SegmentChecker) checkReplica(ctx context.Context, replica *meta.Replica
 	// compare with targets to find the lack and redundancy of segments
 	lacks, loadPriorities, redundancies, toUpdate := c.getSealedSegmentDiff(ctx, replica.GetCollectionID(), replica, replicaSegmentDist)
 	tasks := c.createSegmentLoadTasks(c.getTraceCtx(ctx, replica.GetCollectionID()), lacks, loadPriorities, replica)
+	unplaced := len(tasks) < len(lacks)
 	task.SetReason("lacks of segment", tasks...)
 	task.SetPriority(task.TaskPriorityNormal, tasks...)
 	ret = append(ret, tasks...)
@@ -251,7 +252,7 @@ func (c *SegmentChecker) checkReplica(ctx context.Context, replica *meta.Replica
 	task.SetPriority(task.TaskPriorityNormal, tasks...)
 	ret = append(ret, tasks...)
 
-	return ret
+	return ret, unplaced
 }
 
 // GetGrowingSegmentDiff get streaming segment diff between leader view and target
@@ -527,13 +528,9 @@ func (c *SegmentChecker) createSegmentLoadTasks(ctx context.Context, segments []
 		plans = append(plans, shardPlans...)
 	}
 
-	// TODO: this assumes a single segment always finishes loading within
-	// SegmentTaskTimeout (5min default). If a segment's real load time is
-	// consistently longer (large disk-index segment, throttled cold storage),
-	// the task is killed by its deadline every round and rebuilt here with
-	// the same budget on the next check tick -- it never converges. Needs
-	// either backoff/a retry cap on repeated DeadlineExceeded rebuilds, or a
-	// no-progress timeout instead of a flat per-task wall-clock budget.
+	// The first attempt runs under SegmentTaskTimeout; if it ends on
+	// DeadlineExceeded, the scheduler escalates retries for (replica, segment)
+	// to SegmentTaskRetryTimeout until the load step completes.
 	return balance.CreateSegmentTasksFromPlans(ctx, c.ID(), Params.QueryCoordCfg.SegmentTaskTimeout.GetAsDuration(time.Millisecond), plans)
 }
 

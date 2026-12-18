@@ -102,9 +102,9 @@ func ProjectDescribeCollectionSchema(source *schemapb.CollectionSchema, sourceSh
 	// detached from both RootCoord's response and MetaCache's canonical schema.
 	for _, field := range source.GetStructArrayFields() {
 		cloned := proto.Clone(field).(*schemapb.StructArrayFieldSchema)
-		// The struct sub-field origin marker is internal to Milvus.
+		// Strip internal added-child provenance while keeping ArrayTextMatchKey so backups retain text-match admission.
 		for _, sub := range cloned.GetFields() {
-			sub.TypeParams = schemautil.StripStructSubFieldOriginMarker(sub.GetTypeParams())
+			sub.TypeParams = schemautil.StripInternalStructSubFieldParams(sub.GetTypeParams())
 		}
 		projected.StructArrayFields = append(projected.StructArrayFields, cloned)
 	}

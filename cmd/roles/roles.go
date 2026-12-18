@@ -46,6 +46,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/dependency"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/internal/util/fileresource"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	internalmetrics "github.com/milvus-io/milvus/internal/util/metrics"
 	"github.com/milvus-io/milvus/internal/util/pathutil"
@@ -277,6 +278,10 @@ func (mr *MilvusRoles) resolveFileResourceMode() fileresource.Mode {
 		modes = append(modes, fileresource.ParseMode(params.CommonCfg.ProxyFileResourceMode.GetValue()))
 	}
 	return fileresource.ResolveMode(modes...)
+}
+
+func (mr *MilvusRoles) shouldInitCipherAtStartup() bool {
+	return mr.Local || mr.EnableQueryNode || mr.EnableStreamingNode || mr.EnableProxy || mr.EnableDataNode
 }
 
 // waitForAllComponentsReady waits for all components to be ready.
@@ -540,6 +545,13 @@ func (mr *MilvusRoles) Run() error {
 	mr.setupLogger()
 	defer mlog.Cleanup()
 
+	// All components, including coordinator manifest readers, must see the
+	// configured runtime before any Rust bridge can initialize Tokio lazily.
+	if err := initcore.InitStorageRuntime(); err != nil {
+		mlog.Error(ctx, "failed to initialize storage runtime", mlog.Err(err))
+		return err
+	}
+
 	// Worker nodes (querynode, datanode, streamingnode) host no credential
 	// metadata, so without this their management plane and pprof would answer
 	// 503 to root as well as to attackers once adminAuthEnabled is on. It takes
@@ -588,6 +600,12 @@ func (mr *MilvusRoles) Run() error {
 	// role becomes ready must leave its context usable for graceful Stop.
 	if !stopStartupCancellation() || shutdownCtx.Err() != nil {
 		return nil
+	}
+	if mr.shouldInitCipherAtStartup() {
+		// Initialize cipher before starting any component so disk encryption
+		// mounts localStorage.path ahead of component I/O and Proxy fails fast
+		// on invalid cipher config, while pure standby MixCoord stays lazy.
+		hookutil.InitOnceCipher()
 	}
 	local := mr.Local
 	componentFutureMap := make(map[string]*conc.Future[component])

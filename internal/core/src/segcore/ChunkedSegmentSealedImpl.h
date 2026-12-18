@@ -378,6 +378,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     };
 
     struct PublishedSegmentState {
+        exec::ExprCacheGenerationPtr expr_cache_generation =
+            std::make_shared<exec::ExprCacheGeneration>();
         SchemaPtr schema;
         std::shared_ptr<const SegmentLoadInfo> load_info;
         std::shared_ptr<const RuntimeResourceState> runtime;
@@ -573,6 +575,18 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         const int64_t* seg_offsets,
         int64_t count,
         const std::vector<std::string>& dynamic_field_names) const;
+
+    void
+    bulk_subscript_from_state(
+        const std::shared_ptr<const PublishedSegmentState>& snapshot,
+        milvus::OpContext* op_ctx,
+        FieldId field_id,
+        DataType data_type,
+        const int64_t* seg_offsets,
+        int64_t count,
+        void* data,
+        TargetBitmap& valid_map,
+        bool small_int_raw_type) const;
 
     // Rebind a request-scoped SegmentReadSnapshot to the concrete published
     // state, sharing the snapshot's shared_ptr ownership (one ref-count bump)
@@ -1378,11 +1392,11 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         int64_t count,
         google::protobuf::RepeatedPtrField<std::string>* dst) const;
 
-    std::unique_ptr<DataArray>
-    fill_with_empty(FieldId field_id,
+    static std::unique_ptr<DataArray>
+    fill_with_empty(const FieldMeta& field_meta,
                     int64_t count,
                     int64_t valid_count = 0,
-                    const void* valid_data = nullptr) const;
+                    const void* valid_data = nullptr);
 
     std::unique_ptr<DataArray>
     get_raw_data(milvus::OpContext* op_ctx,
@@ -1390,6 +1404,11 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                  const FieldMeta& field_meta,
                  const int64_t* seg_offsets,
                  int64_t count) const;
+
+    cachinglayer::PinWrapper<const index::IndexBase*>
+    PinScalarValueIndexFromState(const PublishedSegmentState& state,
+                                 milvus::OpContext* op_ctx,
+                                 FieldId field_id) const;
 
     // State-parameterized twins of get_raw_data / get_vector / get_emb_list
     // (Phase 4): the per-field fill chain reads one pinned snapshot end to
@@ -2412,6 +2431,12 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         CheckStructProviderNotDropped(schema, load_info, struct_name, 0);
     }
 
+    // Holds the shared side of mutex_, as Search and Retrieve do.
+    std::shared_lock<std::shared_mutex>
+    TestAcquireSharedLock() const {
+        return std::shared_lock<std::shared_mutex>(mutex_);
+    }
+
     bool
     TestReadGateWriterPending() const {
         return operation_gate_.WriterPending();
@@ -2640,7 +2665,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         PublishedSegmentState* staged_state,
         const std::shared_ptr<const PublishedSegmentState>& current,
         StateDelta& final_delta,
-        Verifier&& verifier) {
+        Verifier&& verifier,
+        bool is_proxy_column = false) {
         std::lock_guard<std::mutex> reopen_guard(reopen_mutex_);
         StagedStateCommitter committer(*this, runtime.get(), staged_state);
         load_field_data_common(field_id,
@@ -2648,7 +2674,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                                num_rows,
                                data_type,
                                /*enable_mmap=*/false,
-                               /*is_proxy_column=*/false,
+                               is_proxy_column,
                                *current->load_info,
                                schema_snapshot,
                                std::nullopt,

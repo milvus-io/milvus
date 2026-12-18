@@ -58,7 +58,8 @@ SearchOnSealedIndex(const Schema& schema,
                     int64_t num_queries,
                     const BitsetView& bitset,
                     milvus::OpContext* op_context,
-                    SearchResult& search_result) {
+                    SearchResult& search_result,
+                    PkAccessor pk_accessor) {
     const auto* schema_ptr = &schema;
     const auto* entry_ptr = &entry;
     auto register_vector_search_provider = [&] {
@@ -141,8 +142,12 @@ SearchOnSealedIndex(const Schema& schema,
     BitsetView search_bitset = bitset;
 
     if (search_info.iterator_v2_info_.has_value()) {
-        CachedSearchIterator cached_iter(
-            *vec_index, dataset, search_info, search_bitset, op_context);
+        CachedSearchIterator cached_iter(*vec_index,
+                                         dataset,
+                                         search_info,
+                                         search_bitset,
+                                         op_context,
+                                         std::move(pk_accessor));
         cached_iter.NextBatch(search_info, search_result);
         FinalizeVectorSearchOffsets(search_result,
                                     search_info.struct_element_offsets_.get());
@@ -192,7 +197,8 @@ SearchOnSealedColumn(const Schema& schema,
                      int64_t row_count,
                      const BitsetView& bitview,
                      milvus::OpContext* op_context,
-                     SearchResult& result) {
+                     SearchResult& result,
+                     PkAccessor pk_accessor) {
     const auto* schema_ptr = &schema;
     auto register_vector_search_provider = [&] {
         if (!result.allow_filtered_vector_search_ ||
@@ -308,7 +314,8 @@ SearchOnSealedColumn(const Schema& schema,
                                          index_info,
                                          search_bitview,
                                          data_type,
-                                         op_context);
+                                         op_context,
+                                         std::move(pk_accessor));
         cached_iter.NextBatch(search_info, result);
         FinalizeVectorSearchOffsets(result,
                                     search_info.struct_element_offsets_.get());

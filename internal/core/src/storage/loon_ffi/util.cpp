@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <atomic>
 #include <mutex>
 #include <regex>
 #include <cctype>
@@ -62,6 +63,7 @@ using json = nlohmann::json;
 namespace {
 std::mutex broker_policy_mutex;
 std::optional<std::unordered_set<std::string>> broker_allowed_endpoints;
+std::atomic<bool> server_identity_allowed{false};
 }  // namespace
 
 std::optional<int64_t>
@@ -118,6 +120,84 @@ ParseFieldIDMappingJSON(const std::string& text) {
     }
 }
 }  // namespace
+
+namespace {
+void
+AddExternalStructBinding(ExternalStructBindings& bindings,
+                         const std::string& key,
+                         const std::string& path) {
+    const auto id = ParseCanonicalFieldID(key);
+    if (path.empty() || !bindings.field_bindings.emplace(id, path).second) {
+        ThrowInfo(milvus::ErrorCode::DataFormatBroken,
+                  "Invalid external Struct binding for field {}",
+                  id);
+    }
+}
+}  // namespace
+
+std::shared_ptr<const ExternalStructBindings>
+ReadExternalStructBindings(const milvus_storage::api::Manifest& manifest) {
+    const auto& stats = manifest.stats();
+    const auto it = stats.find(kExternalStructBindingsStatKey);
+    if (it == stats.end()) {
+        return nullptr;
+    }
+    auto bindings = std::make_shared<ExternalStructBindings>();
+    for (const auto& [key, path] : it->second.metadata) {
+        AddExternalStructBinding(*bindings, key, path);
+    }
+    return bindings;
+}
+
+std::shared_ptr<const ExternalStructBindings>
+ReadExternalStructBindings(const LoonManifest& manifest) {
+    const auto& stats = manifest.stats;
+    for (size_t i = 0; i < stats.num_stats; ++i) {
+        if (!stats.stat_keys || !stats.stat_keys[i]) {
+            ThrowInfo(milvus::ErrorCode::DataFormatBroken,
+                      "Missing manifest stat key");
+        }
+        if (std::string_view(stats.stat_keys[i]) !=
+            kExternalStructBindingsStatKey) {
+            continue;
+        }
+        if (!stats.stat_metadata_counts) {
+            ThrowInfo(milvus::ErrorCode::DataFormatBroken,
+                      "Missing Struct binding count");
+        }
+        auto bindings = std::make_shared<ExternalStructBindings>();
+        for (size_t j = 0; j < stats.stat_metadata_counts[i]; ++j) {
+            if (!stats.stat_metadata_keys || !stats.stat_metadata_values ||
+                !stats.stat_metadata_keys[i] ||
+                !stats.stat_metadata_values[i] ||
+                !stats.stat_metadata_keys[i][j] ||
+                !stats.stat_metadata_values[i][j]) {
+                ThrowInfo(milvus::ErrorCode::DataFormatBroken,
+                          "Incomplete external Struct binding");
+            }
+            AddExternalStructBinding(*bindings,
+                                     stats.stat_metadata_keys[i][j],
+                                     stats.stat_metadata_values[i][j]);
+        }
+        return bindings;
+    }
+    return nullptr;
+}
+
+bool
+IsOrdinaryExternalStructChildBound(const milvus::FieldMeta& field,
+                                   bool ordinary_child,
+                                   const ExternalStructBindings* bindings) {
+    if (!ordinary_child) {
+        return true;
+    }
+    if (!bindings) {
+        return !field.is_added_struct_sub_field();
+    }
+    const auto it = bindings->field_bindings.find(field.get_id().get());
+    return it != bindings->field_bindings.end() &&
+           it->second == field.get_external_field();
+}
 
 MilvusTableFieldIdMapping
 ParseMilvusTableFieldIdMapping(const std::string& encoded) {
@@ -381,6 +461,11 @@ CheckCredentialBrokerEndpoint(const std::string& endpoint) {
     return arrow::Status::OK();
 }
 
+void
+SetExternalServerIdentityAllowed(bool allowed) {
+    server_identity_allowed.store(allowed);
+}
+
 std::shared_ptr<milvus_storage::api::Properties>
 MakeInternalPropertiesFromStorageConfig(CStorageConfig c_storage_config) {
     auto properties_map = std::make_shared<milvus_storage::api::Properties>();
@@ -500,6 +585,14 @@ MakeInternalPropertiesFromStorageConfig(CStorageConfig c_storage_config) {
         *properties_map,
         PROPERTY_FS_USE_CRC32C_CHECKSUM,
         c_storage_config.use_crc32c_checksum ? "true" : "false");
+    // Node-local, like the CRT queue sizes: job messages do not carry it.
+    milvus_storage::api::SetValue(
+        *properties_map,
+        PROPERTY_FS_AZURE_FORCE_FLAT_NAMESPACE,
+        milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
+                .GetAzureForceFlatNamespace()
+            ? "true"
+            : "false");
 
     const bool is_local =
         c_storage_config.storage_type != nullptr &&
@@ -784,6 +877,9 @@ ExternalFsPropertyKey(const std::string& extfs_prefix,
 static const std::vector<const char*> kExtfsInheritedFsFields = {
     PROPERTY_FS_MAX_CONNECTIONS,
     PROPERTY_FS_S3_CRT_QUEUE_SIZES,
+    // A blocked DFS endpoint is a property of the cluster's network, so
+    // external Azure sources skip the Hierarchical Namespace check too.
+    PROPERTY_FS_AZURE_FORCE_FLAT_NAMESPACE,
 };
 
 // PropertyValueAsString renders a PropertyVariant back to the string form
@@ -1116,6 +1212,12 @@ InjectExternalSpecProperties(
                         if (val.empty()) {
                             continue;
                         }
+                        // External Tables read object storage only. Layer 1
+                        // already selected it.
+                        if (key == "storage_type" && val != "remote") {
+                            return arrow::Status::Invalid(
+                                "extfs.storage_type must be \"remote\"");
+                        }
                         if (key == "credential_endpoint" ||
                             key == "azure_credential_endpoint") {
                             ARROW_ASSIGN_OR_RAISE(auto endpoint,
@@ -1182,6 +1284,16 @@ InjectExternalSpecProperties(
     const bool use_iam =
         arrow::internal::AsciiEqualsCaseInsensitive(value("use_iam"), "true");
     const bool has_target = !value("gcp_target_service_account").empty();
+    // Without a Broker, use_iam, role_arn and a GCP target all read with this
+    // process's own cloud identity. Keep in sync with Go BrokerPolicy.Validate.
+    if (broker_endpoint.empty() &&
+        (use_iam || has_target || !value("role_arn").empty()) &&
+        !server_identity_allowed.load()) {
+        return arrow::Status::Invalid(
+            "extfs.use_iam=true, extfs.role_arn and "
+            "extfs.gcp_target_service_account require a credential broker "
+            "unless common.security.allowExternalTableServerIdentity is true");
+    }
     const auto validate_token_lifetime = [&](const char* mode) {
         const auto lifetime = value("load_frequency");
         if (lifetime.empty()) {
@@ -1471,7 +1583,6 @@ InjectExternalSpecProperties(
         ARROW_RETURN_NOT_OK(validate_token_lifetime("GCP Bearer credentials"));
     }
 
-    const bool origin_only = value("storage_type") == "local";
     for (const auto* key : {PROPERTY_FS_TALON_MODE,
                             PROPERTY_FS_TALON_OPEN_ONLY,
                             PROPERTY_FS_TALON_SMALL_READ_THRESHOLD,
@@ -1484,9 +1595,7 @@ InjectExternalSpecProperties(
                                      : key;
         const auto value = PropertyValueAsString(properties, source_key);
         const auto extfs_key = ExternalFsPropertyKey(extfs_prefix, key);
-        if (origin_only) {
-            properties.erase(extfs_key);
-        } else if (value.has_value()) {
+        if (value.has_value()) {
             properties[extfs_key] = *value;
         }
     }

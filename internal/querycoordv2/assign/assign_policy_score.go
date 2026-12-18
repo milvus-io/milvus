@@ -130,11 +130,8 @@ func (p *ScoreBasedAssignPolicy) AssignSegment(
 ) []SegmentAssignPlan {
 	balanceBatchSize := math.MaxInt64
 
-	// Filter nodes
+	nodes = newCommonSegmentNodeFilter(p.nodeManager).FilterNodes(ctx, nodes, forceAssign)
 	if !forceAssign {
-		nodeFilter := newCommonSegmentNodeFilter(p.nodeManager)
-		filteredNodes := nodeFilter.FilterNodes(ctx, nodes, forceAssign)
-		nodes = filteredNodes
 		balanceBatchSize = paramtable.Get().QueryCoordCfg.BalanceSegmentBatchSize.GetAsInt()
 	}
 
@@ -311,12 +308,7 @@ func (p *ScoreBasedAssignPolicy) AssignChannel(
 	nodes []int64,
 	forceAssign bool,
 ) []ChannelAssignPlan {
-	// Filter nodes
-	if !forceAssign {
-		nodeFilter := newCommonChannelNodeFilter(p.nodeManager)
-		filteredNodes := nodeFilter.FilterNodes(ctx, nodes, forceAssign)
-		nodes = filteredNodes
-	}
+	nodes = newCommonChannelNodeFilter(p.nodeManager).FilterNodes(ctx, nodes, forceAssign)
 
 	if len(nodes) == 0 {
 		return nil

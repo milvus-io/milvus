@@ -217,6 +217,8 @@ ScalarIndexSort<T>::BuildWithArrayDataNested(
     if (total_num_rows_ == 0) {
         ThrowInfo(DataIsEmpty, "ScalarIndexSort cannot build null values!");
     }
+    // IndexStructure::idx_ and idx_to_offsets_ hold element ids as int32.
+    CheckNestedIndexElementCount(total_num_rows_, "ScalarIndexSort");
 
     data_.reserve(total_num_rows_);
     // all values are valid for nested index because any given slot in a valid_bitset_ denotes one element in a valid row
@@ -647,6 +649,18 @@ ScalarIndexSort<T>::Reverse_Lookup(size_t idx) const {
     }
     auto offset = idx_to_offsets_ptr_[idx];
     return operator[](offset).a_;
+}
+
+template <typename T>
+bool
+ScalarIndexSort<T>::Reverse_Lookup(size_t idx, T& output) const {
+    AssertInfo(idx < idx_to_offsets_size_, "out of range of total count");
+    AssertInfo(is_built_, "index has not been built");
+    if (!valid_bitset_[idx]) {
+        return false;
+    }
+    output = operator[](idx_to_offsets_ptr_[idx]).a_;
+    return true;
 }
 
 template <typename T>

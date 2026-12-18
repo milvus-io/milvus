@@ -47,6 +47,9 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	sharedsnapshot "github.com/milvus-io/milvus/pkg/v3/snapshotio"
+	snapshotformat "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -433,12 +436,25 @@ func GetManifestHandleWithExtfs(
 	extfs ExternalSpecContext,
 	talonStages ...uint32,
 ) (loonManifestHandle *C.LoonManifest, err error) {
+	return getManifestHandleWithExtfs(context.Background(), manifestPath, storageConfig, extfs, talonStages...)
+}
+
+func getManifestHandleWithExtfs(
+	ctx context.Context,
+	manifestPath string,
+	storageConfig *indexpb.StorageConfig,
+	extfs ExternalSpecContext,
+	talonStages ...uint32,
+) (loonManifestHandle *C.LoonManifest, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var cManifestHandle *C.LoonManifest
 	basePath, version, err := UnmarshalManifestPath(manifestPath)
 	if err != nil {
 		return cManifestHandle, err
 	}
-	mlog.Debug(context.TODO(), "GetManifest", mlog.String("manifestPath", manifestPath), mlog.String("basePath", basePath), mlog.Int64("version", version))
+	mlog.Debug(ctx, "GetManifest", mlog.String("manifestPath", manifestPath), mlog.String("basePath", basePath), mlog.Int64("version", version))
 
 	cProperties, err := MakePropertiesFromStorageConfig(storageConfig, nil, talonStages...)
 	if err != nil {
@@ -455,7 +471,9 @@ func GetManifestHandleWithExtfs(
 	// The open reads the manifest revision from storage and blocks the calling
 	// goroutine's OS thread; bound it process-wide like every other blocking
 	// manifest FFI call so concurrent commits cannot explode thread count.
-	acquireManifestFFI(context.Background())
+	if err := acquireManifestFFI(ctx); err != nil {
+		return cManifestHandle, err
+	}
 	result := C.loon_transaction_begin(cBasePath, cProperties, C.int64_t(version), C.int32_t(0) /* resolve_id */, C.uint32_t(1) /* retry_limit */, &cTransactionHandle)
 	releaseManifestFFI()
 	err = HandleLoonFFIResult(result)
@@ -471,6 +489,43 @@ func GetManifestHandleWithExtfs(
 	}
 
 	return cManifestHandle, nil
+}
+
+// ReadManifestFiles opens the pinned StorageV3 manifest revision through the
+// server transaction path (retaining process-wide manifestFFI CGO limits and
+// stage-aware Talon properties) and projects its paths into Go-owned inventory
+// before freeing the native handle.
+func ReadManifestFiles(ctx context.Context, manifestPath string, config *indexpb.StorageConfig) (*snapshotformat.NativeManifestFiles, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	base, version, err := UnmarshalManifestPath(manifestPath)
+	if err != nil {
+		return nil, merr.WrapErrDataIntegrity(err, "invalid manifest descriptor")
+	}
+	if base == "" || version < 0 {
+		return nil, merr.WrapErrDataIntegrityMsg("manifest inventory requires a base and pinned revision")
+	}
+	if version == ManifestEarliest {
+		return &snapshotformat.NativeManifestFiles{}, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	manifest, err := getManifestHandleWithExtfs(ctx, manifestPath, config, ExternalSpecContext{})
+	if err != nil {
+		return nil, err
+	}
+	if manifest == nil {
+		return nil, merr.WrapErrDataIntegrityMsg("manifest inventory returned nil handle")
+	}
+	defer C.loon_manifest_destroy(manifest)
+	files, err := sharedsnapshot.ProjectNativeManifestFiles(unsafe.Pointer(manifest), manifestPath)
+	if err != nil {
+		return nil, err
+	}
+	files.ManifestFile = storagev2.ManifestObjectPath(base, version)
+	return files, nil
 }
 
 // Ensure FFIPackedReader implements array.RecordReader interface

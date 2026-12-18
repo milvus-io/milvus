@@ -382,7 +382,11 @@ func (m *Manager) applyFinishedJobSegments(ctx context.Context, job *datapb.Exte
 	createdSegmentCount := 0
 	keptSegments := make([]int64, 0)
 	updatedSegments := make([]*datapb.SegmentInfo, 0)
+	baseManifests := make(map[int64]string)
 	for _, task := range tasks {
+		for segID, manifestPath := range task.GetOwnedSegmentBaseManifests() {
+			baseManifests[segID] = manifestPath
+		}
 		if task.GetState() != indexpb.JobState_JobStateFinished {
 			return merr.WrapErrServiceInternalMsg("job %d has non-finished task %d in state %s",
 				job.GetJobId(), task.GetTaskId(), task.GetState().String())
@@ -484,13 +488,15 @@ func (m *Manager) applyFinishedJobSegments(ctx context.Context, job *datapb.Exte
 	// self-heals them. Segment-level validation still rejects schema-version
 	// rollback, but drop, rename, or type changes need a schema gate or lock
 	// before they are supported.
-	return applyExternalCollectionSegmentUpdateForBaseline(
+	return applyExternalCollectionSegmentUpdateWithBase(
 		ctx,
 		m.mt,
 		job.GetCollectionId(),
+		job.GetJobId(),
 		baselineSegmentIDs,
 		keptSegments,
 		updatedSegments,
+		baseManifests,
 		mlog.FieldJobID(job.GetJobId()),
 	)
 }

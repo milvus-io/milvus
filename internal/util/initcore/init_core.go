@@ -153,6 +153,14 @@ func InitS3CrtQueueSizes(params *paramtable.ComponentParam) error {
 	return HandleCStatus(&status, "InitS3CrtQueueSizes failed")
 }
 
+// InitAzureForceFlatNamespace publishes minio.azure.forceFlatNamespace to C++.
+// Like the CRT queue sizes, it is node-local: job messages do not carry it, so
+// it must be published before the node builds any storage properties.
+func InitAzureForceFlatNamespace(params *paramtable.ComponentParam) error {
+	status := C.InitAzureForceFlatNamespace(C.bool(params.MinioCfg.AzureForceFlatNamespace.GetAsBool()))
+	return HandleCStatus(&status, "InitAzureForceFlatNamespace failed")
+}
+
 // InitStorageV2FileSystem preserves QueryNode's Talon mode and stage mask for
 // reader-open metadata. The native filesystem routes ordinary IO separately.
 func InitStorageV2FileSystem(params *paramtable.ComponentParam) error {
@@ -465,8 +473,6 @@ func InitTieredStorage(params *paramtable.ComponentParam) error {
 	rejectRemoteVectorOutput := C.bool(params.QueryNodeCfg.TieredRejectRemoteVectorOutput.GetAsBool())
 	overloadedMemoryThresholdPercentage := C.float(memoryMaxRatio)
 	maxDiskUsagePercentage := C.float(diskMaxRatio)
-	diskPath := C.CString(params.LocalStorageCfg.Path.GetValue())
-	defer C.free(unsafe.Pointer(diskPath))
 
 	prefetchPoolThreads := C.uint32_t(hardware.GetCPUNum() * params.CommonCfg.LowPriorityThreadCoreCoefficient.GetAsInt())
 
@@ -480,7 +486,7 @@ func InitTieredStorage(params *paramtable.ComponentParam) error {
 		storageUsageTrackingEnabled,
 		evictionEnabled, cacheTouchWindowMs,
 		backgroundEvictionEnabled, evictionIntervalMs, cacheCellUnaccessedSurvivalTime,
-		overloadedMemoryThresholdPercentage, loadingResourceFactor, maxDiskUsagePercentage, diskPath,
+		overloadedMemoryThresholdPercentage, loadingResourceFactor, maxDiskUsagePercentage,
 		loadingTimeoutMs, warmupLoadingTimeoutMs, rejectRemoteVectorOutput, prefetchPoolThreads)
 
 	tieredEvictableMemoryCacheRatio := params.QueryNodeCfg.TieredEvictableMemoryCacheRatio.GetAsFloat()
@@ -694,6 +700,22 @@ func externalVectorPartialNullAsRowNullEnabled() bool {
 	return bool(C.GetExternalVectorPartialNullAsRowNull())
 }
 
+func watchKnowhereFetchThreadPoolSize(pt *paramtable.ComponentParam, apply func(uint32)) {
+	cfg := &pt.QueryNodeCfg
+	var mu sync.Mutex
+	handler := config.NewHandler("querynode.knowhere.fetchThreadPoolSize", func(event *config.Event) {
+		if !event.HasUpdated {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		// Both keys affect the effective size, including when an override is removed.
+		apply(cfg.KnowhereFetchThreadPoolSize.GetAsUint32())
+	})
+	pt.Watch(cfg.KnowhereFetchThreadPoolSize.Key, handler)
+	pt.Watch(cfg.KnowhereFetchThreadPoolMaxSize.Key, handler)
+}
+
 var coreParamCallbackInitOnce sync.Once
 
 func SetupCoreConfigChangelCallback() {
@@ -728,20 +750,9 @@ func SetupCoreConfigChangelCallback() {
 			return nil
 		})
 
-		paramtable.Get().QueryNodeCfg.KnowhereFetchThreadPoolSize.RegisterCallback(func(ctx context.Context, key, oldValue, newValue string) error {
-			factor, err := strconv.ParseFloat(newValue, 64)
-			if err != nil {
-				return err
-			}
-			if factor <= 0 {
-				factor = 1
-			} else if factor > 32 {
-				factor = 32
-			}
-			knowhereFetchThreadPoolSize := uint32(float64(hardware.GetCPUNum()) * factor)
-			mlog.Info(context.TODO(), "UpdateKnowhereFetchThreadPoolSize", mlog.Uint32("knowhereFetchThreadPoolSize", knowhereFetchThreadPoolSize))
-			C.SegcoreSetKnowhereFetchThreadPoolNum(C.uint32_t(knowhereFetchThreadPoolSize))
-			return nil
+		watchKnowhereFetchThreadPoolSize(paramtable.Get(), func(size uint32) {
+			mlog.Info(context.TODO(), "UpdateKnowhereFetchThreadPoolSize", mlog.Uint32("knowhereFetchThreadPoolSize", size))
+			C.SegcoreSetKnowhereFetchThreadPoolNum(C.uint32_t(size))
 		})
 
 		paramtable.Get().CommonCfg.HighPriorityThreadCoreCoefficient.RegisterCallback(func(ctx context.Context, key, oldValue, newValue string) error {
@@ -883,9 +894,11 @@ func SetupCoreConfigChangelCallback() {
 			if err != nil {
 				return err
 			}
-			UpdateExprResCacheEnable(enable)
 			if enable {
+				// Applying the configuration enables the cache only on success.
 				UpdateExprResCacheConfig()
+			} else {
+				UpdateExprResCacheEnable(false)
 			}
 			return nil
 		})
@@ -899,6 +912,8 @@ func SetupCoreConfigChangelCallback() {
 		paramtable.Get().QueryNodeCfg.ExprResCacheMode.RegisterCallback(updateExprResCacheConfigCallback)
 		paramtable.Get().QueryNodeCfg.ExprResCacheMinEvalDurationUs.RegisterCallback(updateExprResCacheConfigCallback)
 		paramtable.Get().QueryNodeCfg.ExprResCacheAdmissionThreshold.RegisterCallback(updateExprResCacheConfigCallback)
+		paramtable.Get().QueryNodeCfg.ExprResCacheAdmissionDecayInterval.RegisterCallback(updateExprResCacheConfigCallback)
+		paramtable.Get().QueryNodeCfg.ExprResCacheMaterializationMaxBytes.RegisterCallback(updateExprResCacheConfigCallback)
 		paramtable.Get().QueryNodeCfg.ExprResCacheMemMaxBytes.RegisterCallback(updateExprResCacheConfigCallback)
 		paramtable.Get().QueryNodeCfg.ExprResCacheMemCompressionEnabled.RegisterCallback(updateExprResCacheConfigCallback)
 		paramtable.Get().QueryNodeCfg.ExprResCacheDiskMaxBytes.RegisterCallback(updateExprResCacheConfigCallback)
@@ -1051,14 +1066,21 @@ func CleanPluginLoader() {
 	C.CleanPluginLoader()
 }
 
-// InitCredentialBrokerPolicy publishes the immutable startup allowlist to native readers.
+// InitCredentialBrokerPolicy publishes the immutable startup credential policy
+// to native readers: the Broker allowlist and whether External Tables may read
+// with the server's own identity.
 func InitCredentialBrokerPolicy(params *paramtable.ComponentParam) error {
-	data, err := json.Marshal(params.CommonCfg.CredentialBrokerPolicy().Endpoints())
+	policy := params.CommonCfg.CredentialBrokerPolicy()
+	data, err := json.Marshal(policy.Endpoints())
 	if err != nil {
 		return merr.WrapErrServiceInternalErr(err, "encode credential broker policy")
 	}
 	value := C.CString(string(data))
 	defer C.free(unsafe.Pointer(value))
 	status := C.InitCredentialBrokerPolicy(value)
-	return HandleCStatus(&status, "InitCredentialBrokerPolicy failed")
+	if err := HandleCStatus(&status, "InitCredentialBrokerPolicy failed"); err != nil {
+		return err
+	}
+	status = C.InitExternalServerIdentityPolicy(C.bool(policy.AllowsServerIdentity()))
+	return HandleCStatus(&status, "InitExternalServerIdentityPolicy failed")
 }

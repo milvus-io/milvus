@@ -37,6 +37,7 @@ import (
 	"google.golang.org/api/googleapi"
 
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
+	objectstore "github.com/milvus-io/milvus/pkg/v3/objectstorage/store"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -77,19 +78,20 @@ func TestInitRemoteChunkManager(t *testing.T) {
 	assert.NotNil(t, client)
 }
 
-func TestRemoteChunkManagerImplementsCrossBucketCopier(t *testing.T) {
-	var _ CrossBucketCopier = (*RemoteChunkManager)(nil)
+func TestServerObjectStoreInterface(t *testing.T) {
+	var _ objectstore.ObjectStore = (*chunkObjectStore)(nil)
 }
 
 type objectStorageTarget struct {
 	ObjectStorage
 }
 
-func TestRemoteChunkManagerCopyCrossBucket(t *testing.T) {
+func TestServerObjectStoreCopy(t *testing.T) {
 	ctx := context.Background()
 	copyErr := errors.New("copy failed")
 
 	t.Run("copy object across buckets successfully", func(t *testing.T) {
+		defer mockey.Mock((*objectStorageTarget).StatObject).Return(int64(7), nil).Build().UnPatch()
 		client := &objectStorageTarget{}
 		called := false
 		mockCopy := mockey.Mock((*objectStorageTarget).CopyObjectCrossBucket).To(
@@ -105,7 +107,7 @@ func TestRemoteChunkManagerCopyCrossBucket(t *testing.T) {
 		defer mockCopy.UnPatch()
 		mcm := &RemoteChunkManager{client: client}
 
-		err := mcm.CopyCrossBucket(ctx, "src-bucket", "src-object", "dst-bucket", "dst-object")
+		_, err := NewObjectStore(mcm).Copy(ctx, objectstore.CopyRequest{Source: objectstore.Object{Bucket: "src-bucket", Key: "src-object"}, Destination: objectstore.Object{Bucket: "dst-bucket", Key: "dst-object"}})
 		require.NoError(t, err)
 		assert.True(t, called)
 	})
@@ -116,7 +118,7 @@ func TestRemoteChunkManagerCopyCrossBucket(t *testing.T) {
 		defer mockCopy.UnPatch()
 		mcm := &RemoteChunkManager{client: client}
 
-		err := mcm.CopyCrossBucket(ctx, "src-bucket", "src-object", "dst-bucket", "dst-object")
+		_, err := NewObjectStore(mcm).Copy(ctx, objectstore.CopyRequest{Source: objectstore.Object{Bucket: "src-bucket", Key: "src-object"}, Destination: objectstore.Object{Bucket: "dst-bucket", Key: "dst-object"}})
 		require.ErrorIs(t, err, copyErr)
 	})
 }
@@ -1555,4 +1557,162 @@ func TestRemoteChunkManagerTLSVersion(t *testing.T) {
 		require.NotNil(t, cm)
 		t.Logf("NewRemoteChunkManager(SslTLSMinVersion=<empty>, CloudProvider=%s): OK (default)", cloudProvider)
 	})
+}
+
+type sizedObjectStorageTarget struct{ ObjectStorage }
+
+func (*sizedObjectStorageTarget) CopyObjectCrossBucketAndGetSize(context.Context, string, string, string, string) (int64, error) {
+	panic("must be mocked")
+}
+
+func TestServerObjectStoreCopySize(t *testing.T) {
+	t.Run("legacy MinIO stats source once", func(t *testing.T) {
+		var stats int
+		stat := mockey.Mock((*minio.Client).StatObject).To(func(_ *minio.Client, _ context.Context, bucket, key string, _ minio.StatObjectOptions) (minio.ObjectInfo, error) {
+			stats++
+			require.Equal(t, "source", bucket)
+			require.Equal(t, "src", key)
+			return minio.ObjectInfo{Size: 9}, nil
+		}).Build()
+		defer stat.UnPatch()
+		copy := mockey.Mock(minio.Core.CopyObject).Return(minio.ObjectInfo{ETag: "copied"}, nil).Build()
+		defer copy.UnPatch()
+		client := &MinioObjectStorage{Client: &minio.Client{}}
+		_, err := NewObjectStore(&RemoteChunkManager{client: client}).Copy(context.Background(), objectstore.CopyRequest{Source: objectstore.Object{Bucket: "source", Key: "src"}, Destination: objectstore.Object{Bucket: "target", Key: "dst"}})
+		require.NoError(t, err)
+		require.Equal(t, 1, stats)
+	})
+	// Provider routing is exercised by TestMinioObjectStorageCopyObjectCrossBucket;
+	// this boundary must select the sized capability and preserve its result.
+	for _, tc := range []struct {
+		name string
+		size int64
+		err  error
+	}{
+		{name: "success", size: 9},
+		{name: "empty"},
+		{name: "negative", size: -1},
+		{name: "failure", err: context.Canceled},
+	} {
+		t.Run("sized backend/"+tc.name, func(t *testing.T) {
+			copy := mockey.Mock((*sizedObjectStorageTarget).CopyObjectCrossBucketAndGetSize).To(func(_ *sizedObjectStorageTarget, _ context.Context, srcBucket, src, dstBucket, dst string) (int64, error) {
+				require.Equal(t, []string{"source", "src", "target", "dst"}, []string{srcBucket, src, dstBucket, dst})
+				return tc.size, tc.err
+			}).Build()
+			defer copy.UnPatch()
+			result, err := NewObjectStore(&RemoteChunkManager{client: &sizedObjectStorageTarget{}}).Copy(context.Background(), objectstore.CopyRequest{Source: objectstore.Object{Bucket: "source", Key: "src"}, Destination: objectstore.Object{Bucket: "target", Key: "dst"}})
+			size := result
+			if tc.size < 0 {
+				require.ErrorIs(t, err, merr.ErrDataIntegrity)
+			} else {
+				require.ErrorIs(t, err, tc.err)
+			}
+			if err != nil {
+				require.Zero(t, size)
+			} else {
+				require.Equal(t, tc.size, size)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name             string
+		size             int64
+		copyErr, statErr error
+	}{
+		{name: "success", size: 9},
+		{name: "empty"},
+		{name: "copy failure", copyErr: context.Canceled},
+		{name: "stat failure", statErr: context.Canceled},
+		{name: "negative size", size: -1},
+	} {
+		t.Run("backend fallback/"+tc.name, func(t *testing.T) {
+			client := &objectStorageTarget{}
+			var calls, stats int
+			copy := mockey.Mock((*objectStorageTarget).CopyObjectCrossBucket).To(func(context.Context, string, string, string, string) error { calls++; return tc.copyErr }).Build()
+			defer copy.UnPatch()
+			stat := mockey.Mock((*objectStorageTarget).StatObject).To(func(_ *objectStorageTarget, _ context.Context, bucket, key string) (int64, error) {
+				require.Equal(t, 1, calls, "query destination only after copy")
+				require.Equal(t, "target", bucket)
+				require.Equal(t, "dst", key)
+				stats++
+				return tc.size, tc.statErr
+			}).Build()
+			defer stat.UnPatch()
+			result, err := NewObjectStore(&RemoteChunkManager{client: client}).Copy(context.Background(), objectstore.CopyRequest{Source: objectstore.Object{Bucket: "source", Key: "src"}, Destination: objectstore.Object{Bucket: "target", Key: "dst"}})
+			size := result
+			require.Equal(t, 1, calls)
+			if tc.copyErr != nil {
+				require.ErrorIs(t, err, tc.copyErr)
+				require.Zero(t, stats)
+			} else {
+				require.Equal(t, 1, stats)
+				if tc.statErr != nil {
+					require.ErrorIs(t, err, tc.statErr)
+				} else if tc.size < 0 {
+					require.ErrorIs(t, err, merr.ErrDataIntegrity)
+				} else {
+					require.NoError(t, err)
+					require.Equal(t, tc.size, size)
+				}
+			}
+			if err != nil {
+				require.Zero(t, size)
+			}
+			var sizeErr *objectstore.CopySizeError
+			require.Equal(t, tc.copyErr == nil && (tc.statErr != nil || tc.size < 0), errors.As(err, &sizeErr))
+		})
+	}
+}
+
+func TestServerObjectStoreLocalAndBucketRouting(t *testing.T) {
+	ctx := context.Background()
+	cm := NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	target := NewObjectStore(cm)
+	src := objectstore.Object{Key: path.Join(cm.RootPath(), "src")}
+	dst := objectstore.Object{Key: path.Join(cm.RootPath(), "dst")}
+	require.NoError(t, target.Write(ctx, src, []byte("snapshot")))
+	data, err := target.Read(ctx, src)
+	require.NoError(t, err)
+	require.Equal(t, []byte("snapshot"), data)
+	size, err := target.Copy(ctx, objectstore.CopyRequest{Source: src, Destination: dst})
+	require.NoError(t, err)
+	require.EqualValues(t, len(data), size)
+	_, err = target.Copy(ctx, objectstore.CopyRequest{Source: objectstore.Object{Bucket: "other", Key: src.Key}, Destination: dst})
+	require.ErrorIs(t, err, merr.ErrServiceUnimplemented)
+	_, err = target.Copy(ctx, objectstore.CopyRequest{Source: objectstore.Object{Key: src.Key + "missing"}, Destination: dst})
+	require.Error(t, err)
+	_, err = NewObjectStore(nil).Read(ctx, objectstore.Object{Key: "k"})
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+	err = NewObjectStore(nil).Write(ctx, objectstore.Object{Key: "k"}, []byte("v"))
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+	_, err = NewObjectStore(nil).Copy(ctx, objectstore.CopyRequest{})
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+	stat := mockey.Mock((*LocalChunkManager).Size).Return(int64(0), merr.ErrIoPermissionDenied).Build()
+	_, err = target.Copy(ctx, objectstore.CopyRequest{Source: src, Destination: dst})
+	stat.UnPatch()
+	require.ErrorIs(t, err, merr.ErrIoPermissionDenied)
+	var sizeErr *objectstore.CopySizeError
+	require.ErrorAs(t, err, &sizeErr)
+	require.Contains(t, err.Error(), "copy completed but size unavailable")
+
+	remote := &RemoteChunkManager{bucketName: "original"}
+	var readBucket, writeBucket string
+	defer mockey.Mock((*RemoteChunkManager).Read).To(func(cm *RemoteChunkManager, _ context.Context, key string) ([]byte, error) {
+		readBucket = cm.bucketName
+		require.Equal(t, "key", key)
+		return []byte("remote"), nil
+	}).Build().UnPatch()
+	defer mockey.Mock((*RemoteChunkManager).Write).To(func(cm *RemoteChunkManager, _ context.Context, key string, data []byte) error {
+		writeBucket = cm.bucketName
+		require.Equal(t, "key", key)
+		require.Equal(t, []byte("remote"), data)
+		return nil
+	}).Build().UnPatch()
+	remoteStore := NewObjectStore(remote)
+	data, err = remoteStore.Read(ctx, objectstore.Object{Bucket: "read-bucket", Key: "key"})
+	require.NoError(t, err)
+	require.NoError(t, remoteStore.Write(ctx, objectstore.Object{Bucket: "write-bucket", Key: "key"}, data))
+	require.Equal(t, "read-bucket", readBucket)
+	require.Equal(t, "write-bucket", writeBucket)
+	require.Equal(t, "original", remote.bucketName)
 }

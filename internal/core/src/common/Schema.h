@@ -574,10 +574,12 @@ class Schema {
     }
 
     bool
+    IsBM25FunctionOutput(FieldId field_id) const {
+        return bm25_function_output_fields_.count(field_id) > 0;
+    }
+
+    bool
     ShouldLoadField(FieldId field_id) {
-        if (bm25_function_output_fields_.count(field_id) > 0) {
-            return false;
-        }
         auto it = fields_.find(field_id);
         if (it != fields_.end() && !it->second.NeedLoad()) {
             return false;

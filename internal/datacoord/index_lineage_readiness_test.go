@@ -206,7 +206,7 @@ func TestIndexLineageReadinessGraphs(t *testing.T) {
 					newIndexLineageSegment(4, 150, commonpb.SegmentState_Flushed, 3),
 				},
 				states:    map[int64]commonpb.IndexState{1: commonpb.IndexState_Finished, 2: commonpb.IndexState_Finished, 3: commonpb.IndexState_Failed},
-				wantState: commonpb.IndexState_Finished,
+				wantState: commonpb.IndexState_InProgress,
 			},
 			{
 				name: "multiple levels partially covered",
@@ -238,7 +238,7 @@ func TestIndexLineageReadinessGraphs(t *testing.T) {
 					newIndexLineageSegment(4, 80, commonpb.SegmentState_Flushed, 2, 3),
 				},
 				states:    map[int64]commonpb.IndexState{1: commonpb.IndexState_Finished},
-				wantState: commonpb.IndexState_Finished,
+				wantState: commonpb.IndexState_InProgress,
 			},
 			{
 				name: "shared ancestor DAG has an uncovered branch",

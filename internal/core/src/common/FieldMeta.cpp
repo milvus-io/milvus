@@ -19,6 +19,7 @@
 #include <optional>
 
 #include "Consts.h"
+#include "common/Utils.h"
 #include "NamedType/named_type_impl.hpp"
 #include "boost/cstdint.hpp"
 #include "common/Common.h"
@@ -160,8 +161,41 @@ ParseTokenizerParams(const TypeParams& params) {
     return iter->second;
 }
 
+namespace {
+bool
+ArrayTextFlag(const TypeParams& params, const char* key) {
+    auto it = params.find(key);
+    if (it == params.end()) {
+        return false;
+    }
+    const auto& value = it->second;
+    return value == "true" || value == "TRUE" || value == "True" ||
+           value == "1" || value == "t" || value == "T";
+}
+}  // namespace
+
+bool
+FieldMeta::is_struct_varchar() const {
+    return type_ == DataType::ARRAY && element_type_ == DataType::VARCHAR &&
+           IsStructSubField(name_.get());
+}
+
+bool
+FieldMeta::is_array_text_field() const {
+    return is_struct_varchar();
+}
+
+bool
+FieldMeta::uses_element_text_domain() const {
+    return is_struct_varchar();
+}
+
 bool
 FieldMeta::enable_match() const {
+    if (is_array_text_field()) {
+        return enable_analyzer() &&
+               ArrayTextFlag(array_type_params_, "enable_match");
+    }
     if (!IsStringDataType(type_)) {
         return false;
     }
@@ -173,6 +207,11 @@ FieldMeta::enable_match() const {
 
 bool
 FieldMeta::enable_analyzer() const {
+    if (is_array_text_field()) {
+        const auto marker = array_type_params_.find("__array_text_match__");
+        return marker != array_type_params_.end() && marker->second == "true" &&
+               ArrayTextFlag(array_type_params_, "enable_analyzer");
+    }
     if (!IsStringDataType(type_)) {
         return false;
     }
@@ -189,8 +228,8 @@ FieldMeta::get_analyzer_params() const {
             Unsupported,
             fmt::format("unsupported text index when not enable analyzer"));
     }
-    auto params = string_info_->params;
-    return ParseTokenizerParams(params);
+    return ParseTokenizerParams(is_array_text_field() ? array_type_params_
+                                                      : string_info_->params);
 }
 
 milvus::proto::schema::FieldSchema
@@ -227,6 +266,9 @@ FieldMeta::ToProto() const {
     };
 
     if (type_ == DataType::VECTOR_ARRAY) {
+        if (is_added_struct_sub_field()) {
+            add_type_param(kAddedStructSubFieldKey, "true");
+        }
         add_type_param("dim", std::to_string(get_dim()));
         if (auto metric = get_metric_type(); metric.has_value()) {
             add_index_param("metric_type", metric.value());
@@ -317,7 +359,8 @@ FieldMeta::ParseFrom(const milvus::proto::schema::FieldSchema& schema_proto) {
                          std::nullopt,
                          nullable,
                          schema_proto.element_nullable(),
-                         external_field_mapping};
+                         external_field_mapping,
+                         type_map.count(kAddedStructSubFieldKey) != 0};
     }
 
     if (IsVectorDataType(data_type)) {
