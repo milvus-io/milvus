@@ -239,6 +239,14 @@ var (
 			Help:      "querynode memory high water level",
 		})
 
+	QueryNodeMemoryAvgHighWaterLevel = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.RootCoordRole,
+			Name:      "qn_mem_avg_high_water_level",
+			Help:      "querynode average memory high water level",
+		})
+
 	DiskQuota = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: milvusNamespace,
@@ -286,6 +294,7 @@ func RegisterMixCoord(registry *prometheus.Registry) {
 	registry.MustRegister(RootCoordIndexedNumEntities)
 
 	registry.MustRegister(QueryNodeMemoryHighWaterLevel)
+	registry.MustRegister(QueryNodeMemoryAvgHighWaterLevel)
 	registry.MustRegister(DiskQuota)
 
 	RegisterStreamingServiceClient(registry)
