@@ -78,7 +78,7 @@ ConvertPredicateToFilteredBitset(TargetBitmapView data,
 // exclusion mask without scanning for all-valid or materializing validity.
 void
 ConvertPredicateToFilteredBitset(ColumnVector& column) {
-    TargetBitmapView data(column.GetRawData(), column.size());
+    TargetBitmapView data(column.MutableRawData(), column.size());
     if (column.GetValidityKind() == ValidityKind::AllValid) {
         data.flip();
         return;

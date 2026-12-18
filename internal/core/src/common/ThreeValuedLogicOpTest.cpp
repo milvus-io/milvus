@@ -792,3 +792,27 @@ TEST(ThreeValuedLogicOpTest, FilterAccumulatesMixedInputsAfterFirstMerge) {
     EXPECT_FALSE(data[1]);
     EXPECT_TRUE(data[2]);
 }
+
+TEST(ThreeValuedLogicOpTest, RightPostingRemainsSharedUntilFirstWrite) {
+    auto posting = std::make_shared<TargetBitmap>(65, true);
+    posting->reset(63);
+    auto right = std::make_shared<ColumnVector>(
+        posting, BitmapValidity{ValidityKind::AllValid});
+    auto left = std::make_shared<ColumnVector>(
+        TargetBitmap(65, true), BitmapValidity{ValidityKind::AllValid});
+    ThreeValuedLogicOp::And(left, right);
+    const ColumnVector& reader = *right;
+    static_assert(std::is_same_v<decltype(reader.GetRawData()), const void*>);
+    EXPECT_EQ(reader.GetRawData(), posting->data());
+    EXPECT_EQ(reader.RawAsValues<uint64_t>(), posting->data());
+    EXPECT_EQ(right->BitmapWords(), posting->data());
+    EXPECT_FALSE(left->AllTrue());
+    ThreeValuedLogicOp::Not(right);
+    EXPECT_NE(right->BitmapWords(), posting->data());
+    EXPECT_EQ(reader.GetRawData(), right->MutableRawData());
+    EXPECT_FALSE((*posting)[63]);
+    EXPECT_TRUE((*posting)[64]);
+    TargetBitmapView data(right->GetRawData(), 65);
+    EXPECT_TRUE(data[63]);
+    EXPECT_FALSE(data[64]);
+}
