@@ -70,6 +70,13 @@ ANN page in `Response`, before NULL expansion. A failed run or an all-NULL PK
 lookup has no such page. The report attached to the public result omits this
 back-reference.
 
+The observer also receives `Discarded` statistics for completed optimized
+pages replaced by fallback and for completed ground-truth pages. Each
+admission starts with empty statistics. The ordinary Proxy hook receives a
+report per completed search, with the selected page determining client cost.
+Only the selected page contributes returned bytes. A dedicated usage reporter
+receives one report for the successful RPC, including all measured reads.
+
 `ExplainSearch` uses the same single-path frontend and optimizer with a local
 TTL clock. It formats the selected scan as a `planparserv2.PlanExplanation`.
 It skips admission, TSO, worker RPCs and model execution. It rejects hybrid

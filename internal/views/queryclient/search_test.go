@@ -407,6 +407,7 @@ func TestStandaloneSearchFallbackRecall(t *testing.T) {
 		row.IsTopkReduce = true
 		row.IsRecallEvaluation = true
 		row.SearchReadUsage = &internalpb.QueryReadUsage{DataBytes: 11}
+		row.CostAggregation = &internalpb.CostAggregation{TotalRelatedDataSize: 10 * int64(len(bindings))}
 		row.ScannedTotalBytes = int64(len(bindings))
 		row.FeatureBits = 1 << len(bindings)
 		return searchRows(row), nil
@@ -423,6 +424,12 @@ func TestStandaloneSearchFallbackRecall(t *testing.T) {
 	require.Equal(t, 1, attempts)
 	require.Len(t, reports, 1)
 	require.Same(t, out, reports[0].Response)
+	require.NotNil(t, reports[0].Discarded.Optimized)
+	require.NotNil(t, reports[0].Discarded.GroundTruth)
+	require.EqualValues(t, 10, reports[0].Discarded.Optimized.RelatedDataSize)
+	require.EqualValues(t, 20, out.RelatedDataSize)
+	require.EqualValues(t, 30, reports[0].Discarded.GroundTruth.RelatedDataSize)
+	require.Empty(t, out.Report.Discarded)
 	require.Nil(t, out.Report.Response)
 	require.True(t, out.Report.FallbackTriggered)
 	require.False(t, out.Report.FallbackInsufficient)
@@ -468,6 +475,8 @@ func TestStandaloneSearchFallbackError(t *testing.T) {
 		assert.False(t, report.FallbackInsufficient)
 		assert.False(t, report.RecallEvaluated)
 		assert.Nil(t, report.Response)
+		assert.NotNil(t, report.Discarded.Optimized)
+		assert.Nil(t, report.Discarded.GroundTruth)
 	}
 	scanSearch(t, func(r *searchScanRequest) (*searchScanResult, error) {
 		if !r.Req.IsTopkReduce {
@@ -497,6 +506,8 @@ func TestStandaloneSearchRefreshDuringRecall(t *testing.T) {
 	req.AllowOptimizedSearch = true
 	req.RecallEvaluation = true
 	req.CollectReadUsage = true
+	var pages []frame.DiscardedSearchPages
+	req.Observer.OnReport = func(_ context.Context, r frame.ExecutionReport) { pages = append(pages, r.Discarded) }
 	var embedded, scanned []int32
 	patch := mockey.Mock(nodes.EmbeddingNode.Embed).To(func(_ context.Context, r *internalpb.SearchRequest) (dag.Result[*frame.PackedPlaceholder], error) {
 		embedded = append(embedded, r.SchemaVersion)
@@ -524,6 +535,10 @@ func TestStandaloneSearchRefreshDuringRecall(t *testing.T) {
 	require.Equal(t, 1, invalidate.Times())
 	require.Equal(t, []int32{1, 2}, embedded)
 	require.Equal(t, []int32{1, 1, 2}, scanned)
+	require.Len(t, pages, 2)
+	require.Empty(t, pages[0])
+	require.Nil(t, pages[1].Optimized)
+	require.NotNil(t, pages[1].GroundTruth)
 	require.Same(t, early.Schema.CollectionSchema, out.Binding.ReadSchema)
 	require.Same(t, early.Schema.CollectionSchema, usage.ResultSchema())
 	require.Equal(t, []int64{3, 4}, out.Result.Results.Ids.GetIntId().Data)

@@ -47,6 +47,7 @@ type LowerEnv struct {
 	Semantic        *highlight.SemanticHighlight
 	OnCompiled      func(*frame.ReadBinding, *internalpb.SearchRequest, []*planpb.QueryInfo)
 	Recovery        *SearchRecovery
+	Discarded       *frame.DiscardedSearchPages
 	OnPackedSearch  func(*frame.SearchResponse)
 	OnFallback      func(insufficient bool)
 	OnRecall        func()

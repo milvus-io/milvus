@@ -42,6 +42,7 @@ type SearchTask struct {
 	Condition
 	ctx context.Context
 	*internalpb.SearchRequest
+	Discarded frame.DiscardedSearchPages
 
 	result  *milvuspb.SearchResults
 	request *milvuspb.SearchRequest
@@ -176,6 +177,7 @@ func (t *SearchTask) Run(ctx context.Context, enqueue func(context.Context, *Sea
 		task.run = func(ctx context.Context) error {
 			t.SearchRequest = &internalpb.SearchRequest{Base: &commonpb.MsgBase{MsgID: task.ID()}}
 			err := t.runAttempt(ctx, run)
+			task.Discarded = t.Discarded
 			task.SearchRequest, task.response, task.result = t.SearchRequest, t.response, t.result
 			return err
 		}
@@ -186,6 +188,7 @@ func (t *SearchTask) Run(ctx context.Context, enqueue func(context.Context, *Sea
 
 func (t *SearchTask) runAttempt(ctx context.Context, run func(context.Context) error) error {
 	t.response, t.scanned, t.result = nil, nil, nil
+	t.Discarded = frame.DiscardedSearchPages{}
 	defer func() {
 		if t.collectFeatures {
 			t.features.HitAll()
@@ -382,6 +385,7 @@ func (t *SearchTask) observeSearch(ctx context.Context) {
 			reduceStart = time.Now()
 		},
 		OnReport: func(_ context.Context, report frame.ExecutionReport) {
+			t.Discarded = report.Discarded
 			// The report includes events before a view refresh. Count each
 			// event once, including a fallback that ultimately fails.
 			if report.FallbackTriggered && !retried {

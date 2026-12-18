@@ -48,6 +48,10 @@ func (c *viewQueryClient) Search(ctx context.Context, req *SearchRequest) (*fram
 			// fallback or ground truth. The page belongs to this attempt only.
 			var compact *frame.SearchResponse
 			env := c.lowerEnv(b, req.Wire)
+			var discarded frame.DiscardedSearchPages
+			if req.Observer.OnReport != nil {
+				env.Discarded = &discarded
+			}
 			env.Recovery, env.TraceEnabled = &recovery, req.TraceEnabled
 			env.OnFallback = func(short bool) {
 				report.FallbackTriggered, report.FallbackInsufficient = true, short
@@ -95,6 +99,7 @@ func (c *viewQueryClient) Search(ctx context.Context, req *SearchRequest) (*fram
 						snapshot = response.Report
 						snapshot.Response = compact
 					}
+					snapshot.Discarded = discarded
 					observe(ctx, snapshot)
 				}
 			}}, nil

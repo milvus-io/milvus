@@ -60,13 +60,13 @@ func (l lowerer) search(p path) (dag.Ref[*frame.SearchResponse], error) {
 	if p.embed != nil || l.env.CachedEmbedding != nil || policy.Fallback.Enabled || policy.Recall.Allowed {
 		packed = l.embedding(p, plan)
 	}
+	final := l.searchOutput(p, plan, limit)
 	var hits dag.Ref[*frame.SearchFrame]
 	if policy.Fallback.Enabled {
-		hits = l.withFallback(p, plan, packed, limit)
+		hits = l.withFallback(p, plan, packed, final)
 	} else {
 		hits = l.searchCore(p, plan, packed)
 	}
-	final := l.searchOutput(p, plan, limit)
 	if policy.Recall.Allowed {
 		hits = l.withRecall(p, hits, packed, policy.Recall.Requested, final)
 	}

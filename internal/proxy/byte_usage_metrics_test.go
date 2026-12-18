@@ -227,10 +227,13 @@ func checkByteUsageFallback(t *testing.T, node *Proxy, req *milvuspb.SearchReque
 		}
 		attempts++
 		assert.Equal(t, attempts == 1, r.GetLegacyReq().GetIsTopkReduce())
+		row.CostAggregation = &internalpb.CostAggregation{TotalRelatedDataSize: 100 * int64(attempts)}
+		row.ResultData.AllSearchCount = 10 * int64(attempts)
 		if attempts == 1 {
 			Params.ProxyCfg.EnableByteUsageMetrics.SwapTempValue("false")
 			extension.SetRequestUsageReporter(reporter)
 			row.IsTopkReduce = true
+			row.ResultData.Ids.GetStrId().Data[0] = "discarded optimized hit"
 		}
 		return row, nil
 	}
@@ -240,9 +243,87 @@ func checkByteUsageFallback(t *testing.T, node *Proxy, req *milvuspb.SearchReque
 	require.NoError(t, merr.Error(result.GetStatus()))
 	require.Equal(t, 2, attempts)
 	require.Len(t, legacy.reports, before+2)
+	for i, raw := range legacy.reports[before:] {
+		report := raw.(map[string]any)
+		require.EqualValues(t, 100*(i+1), report[hookutil.RelatedDataSizeKey])
+		require.EqualValues(t, 10*(i+1), report[hookutil.RelatedCntKey])
+		require.NotContains(t, report, hookutil.BytesKey)
+	}
+	first := legacy.reports[before].(map[string]any)
+	last := legacy.reports[before+1].(map[string]any)
+	require.Greater(t, first[hookutil.ResultDataSizeKey], last[hookutil.ResultDataSizeKey])
 	require.Empty(t, reporter.reports)
 	require.Equal(t, legacy.value, GetCostValue(result.GetStatus()))
 	assertReadUsageBytes(t, hookutil.OpTypeSearch, req.GetDbName(), 40+80, 8+8)
+}
+
+func TestProxyByteUsageExtraSearches(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		dedicated, fail bool
+	}{
+		{name: "ordinary hook with recall"},
+		{name: "dedicated reporter with recall", dedicated: true},
+		{name: "failed fallback", fail: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			legacy, reporter := configureByteUsage(t, true, tc.dedicated)
+			limit := &Params.AutoIndexConfig.EnableResultLimitCheck
+			old := limit.SwapTempValue("true")
+			defer limit.SwapTempValue(old)
+			node := NewExecuteDQLTestProxy(t, 1, 1)
+			client := attachProxySearch(t, node, searchByPKTestSchema(false))
+			req := retrySearchRequest()
+			req.DbName, req.SearchParams[0].Value, req.SearchParams[1].Value = t.Name(), "vec", "2"
+			t.Cleanup(func() { metrics.CleanupProxyDBMetrics(paramtable.GetNodeID(), req.DbName) })
+			calls := 0
+			client.Search = func(_ context.Context, r *viewpb.SearchOnViewRequest) (*internalpb.SearchResults, error) {
+				calls++
+				assert.Equal(t, calls == 1, r.GetLegacyReq().GetIsTopkReduce())
+				assert.Equal(t, calls == 3, r.GetLegacyReq().GetIsRecallEvaluation())
+				if tc.fail && calls == 2 {
+					return nil, merr.ErrServiceInternal
+				}
+				return &internalpb.SearchResults{
+					MetricType: "IP", NumQueries: 1, TopK: 2, IsTopkReduce: calls == 1, IsRecallEvaluation: calls == 2,
+					SearchReadUsage: &internalpb.QueryReadUsage{DataBytes: 40},
+					ResultData: &schemapb.SearchResultData{
+						NumQueries: 1, TopK: 2, Topks: []int64{1}, Scores: []float32{1}, AllSearchCount: int64(calls),
+						Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{7}}}},
+					},
+				}, nil
+			}
+
+			result, err := node.Search(t.Context(), req)
+			require.NoError(t, err)
+			if tc.fail {
+				require.ErrorIs(t, merr.Error(result.GetStatus()), merr.ErrServiceInternal)
+				require.Equal(t, 2, calls)
+				require.Len(t, legacy.reports, 1)
+				require.Empty(t, reporter.reports)
+				assertReadUsageBytes(t, hookutil.OpTypeSearch, req.DbName, 0, 0)
+				return
+			}
+			require.NoError(t, merr.Error(result.GetStatus()))
+			require.Equal(t, 3, calls)
+			require.Equal(t, []float32{1}, result.GetResults().GetRecalls())
+			// The winning page contains an int64 ID, a float32 score and a float32 recall.
+			assertReadUsageBytes(t, hookutil.OpTypeSearch, req.DbName, 120, 16)
+			if tc.dedicated {
+				require.Empty(t, legacy.reports)
+				require.Len(t, reporter.reports, 1)
+				require.EqualValues(t, 136, reporter.reports[0].(map[string]any)[hookutil.BytesKey])
+				require.Equal(t, reporter.value, GetCostValue(result.GetStatus()))
+			} else {
+				require.Empty(t, reporter.reports)
+				require.Len(t, legacy.reports, 3)
+				for i, report := range legacy.reports {
+					require.EqualValues(t, i+1, report.(map[string]any)[hookutil.RelatedCntKey])
+				}
+				require.Equal(t, legacy.value, GetCostValue(result.GetStatus()))
+			}
+		})
+	}
 }
 
 func TestProxyByteUsageMutations(t *testing.T) {

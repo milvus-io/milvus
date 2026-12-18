@@ -41,7 +41,8 @@ import (
 func embeddingBinding() *frame.ReadBinding {
 	return &frame.ReadBinding{
 		DBName: "db", CollectionID: 42,
-		ReadSchema: &schemapb.CollectionSchema{Version: 3,
+		ReadSchema: &schemapb.CollectionSchema{
+			Version: 3,
 			Fields: []*schemapb.FieldSchema{{
 				FieldID: 103, Name: "embedding", DataType: schemapb.DataType_FloatVector,
 				TypeParams: []*commonpb.KeyValuePair{{Key: "dim", Value: "1"}},
@@ -50,7 +51,8 @@ func embeddingBinding() *frame.ReadBinding {
 				{Type: schemapb.FunctionType_BM25, OutputFieldIds: []int64{101}},
 				{Type: schemapb.FunctionType_MinHash, OutputFieldIds: []int64{102}},
 				{Type: schemapb.FunctionType_TextEmbedding, OutputFieldIds: []int64{103}},
-			}},
+			},
+		},
 	}
 }
 

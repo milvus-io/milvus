@@ -56,6 +56,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/extension"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -2676,6 +2677,27 @@ func (node *Proxy) HybridSearch(ctx context.Context, request *milvuspb.HybridSea
 	return rsp, nil
 }
 
+// The ordinary hook accounts for every completed search. Only the selected
+// page has a client status to update. The dedicated reporter runs once per RPC.
+func reportSearchPage(ctx context.Context, op, dbName string, page frame.SearchPageStats, status *commonpb.Status) {
+	username := GetCurUserFromContextOrDefault(ctx)
+	v := hookutil.GetExtension().Report(map[string]any{
+		hookutil.OpTypeKey:          op,
+		hookutil.DatabaseKey:        dbName,
+		hookutil.UsernameKey:        username,
+		hookutil.ResultDataSizeKey:  page.ResultDataSize,
+		hookutil.RelatedDataSizeKey: page.RelatedDataSize,
+		hookutil.RelatedCntKey:      page.AllSearchCount,
+	})
+	if status != nil {
+		SetReportValue(status, v)
+		if !merr.Ok(status) {
+			return
+		}
+	}
+	metrics.ProxyReportValue.WithLabelValues(paramtable.GetStringNodeID(), op, dbName, username).Add(float64(v))
+}
+
 // runSearch delegates logical retries to the client. Each Admission.AcquireAttempt
 // owns one scheduler admission and one set of per-attempt measurements.
 func (node *Proxy) runSearch(ctx context.Context, task *searchTask, request *milvuspb.SearchRequest, hybrid *milvuspb.HybridSearchRequest, reporting requestUsage) *milvuspb.SearchResults {
@@ -2715,7 +2737,13 @@ func (node *Proxy) runSearch(ctx context.Context, task *searchTask, request *mil
 		}
 		tr.CtxRecord(ctx, "search request enqueue")
 		mlog.Debug(ctx, rpcEnqueued(method))
-		if err := qt.WaitToFinish(); err != nil {
+		err := qt.WaitToFinish()
+		// An optimized page completed even if the fallback failed. A canceled
+		// wait can return before the worker publishes any of its results.
+		if reporting.reporter == nil && qt.Ctx().Err() == nil && qt.Discarded.Optimized != nil {
+			reportSearchPage(ctx, op, request.GetDbName(), *qt.Discarded.Optimized, nil)
+		}
+		if err != nil {
 			mlog.Warn(ctx, rpcFailedToWaitToFinish(method), mlog.Err(err))
 			return err
 		}
@@ -2765,19 +2793,13 @@ func (node *Proxy) runSearch(ctx context.Context, task *searchTask, request *mil
 
 		SetStorageCost(qt.Result().GetStatus(), qt.StorageCost())
 		if reporting.reporter == nil {
-			username := GetCurUserFromContextOrDefault(ctx)
-			sentSize := proto.Size(qt.Result())
-			v := hookutil.GetExtension().Report(map[string]any{
-				hookutil.OpTypeKey:          op,
-				hookutil.DatabaseKey:        dbName,
-				hookutil.UsernameKey:        username,
-				hookutil.ResultDataSizeKey:  sentSize,
-				hookutil.RelatedDataSizeKey: qt.RelatedDataSize(),
-				hookutil.RelatedCntKey:      qt.Result().GetResults().GetAllSearchCount(),
-			})
-			SetReportValue(qt.Result().GetStatus(), v)
-			if merr.Ok(qt.Result().GetStatus()) {
-				metrics.ProxyReportValue.WithLabelValues(nodeID, op, dbName, username).Add(float64(v))
+			reportSearchPage(ctx, op, dbName, frame.SearchPageStats{
+				ResultDataSize:  proto.Size(qt.Result()),
+				RelatedDataSize: qt.RelatedDataSize(),
+				AllSearchCount:  qt.Result().GetResults().GetAllSearchCount(),
+			}, qt.Result().GetStatus())
+			if truth := qt.Discarded.GroundTruth; truth != nil {
+				reportSearchPage(ctx, op, dbName, *truth, nil)
 			}
 		}
 

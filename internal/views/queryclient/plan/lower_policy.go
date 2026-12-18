@@ -20,7 +20,9 @@ import (
 	"context"
 
 	"github.com/cockroachdb/errors"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/queryclient/dag"
 	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
@@ -46,7 +48,24 @@ type recallCheckpoint struct {
 	valid  []bool
 }
 
-func (l lowerer) withFallback(p path, plan frame.CompiledSearchPlan, packed dag.Ref[*frame.PackedPlaceholder], limit int64) dag.Ref[*frame.SearchFrame] {
+// Snapshot the compact page before dropping it. Only the winner goes through
+// highlighting, projection and wire conversion.
+func (output searchOutput) pageStats(hits *frame.SearchFrame) *frame.SearchPageStats {
+	if len(hits.Results) == 0 || hits.Results[0] == nil {
+		// RecallComputeNode owns validation of missing ground truth.
+		return nil
+	}
+	data := frame.CopySearchData(hits.Results[0])
+	data.AllSearchCount = hits.AllSearchCount
+	data.PrimaryFieldName = output.wire.Output.PrimaryField.GetName()
+	page := &milvuspb.SearchResults{Status: merr.Success(), Results: data, CollectionName: output.wire.Output.CollectionName}
+	return &frame.SearchPageStats{
+		ResultDataSize: proto.Size(page), RelatedDataSize: hits.RelatedDataSize, AllSearchCount: hits.AllSearchCount,
+	}
+}
+
+func (l lowerer) withFallback(p path, plan frame.CompiledSearchPlan, packed dag.Ref[*frame.PackedPlaceholder], output searchOutput) dag.Ref[*frame.SearchFrame] {
+	limit := output.limit
 	opt := dag.NodeSpec{ID: l.id("opt_search"), Kind: frame.KindControl}.WithDeps(packed)
 	primary := dag.Add(l.b, l.branch(opt, p, packed, &plan, false))
 	checked := dag.Add(l.b, nodes.SearchFallbackCheckNode{
@@ -55,6 +74,13 @@ func (l lowerer) withFallback(p path, plan frame.CompiledSearchPlan, packed dag.
 	spec := dag.NodeSpec{ID: l.id("fallback"), Kind: frame.KindControl}.WithDeps(checked, packed)
 	fallback := l.branch(spec, p, packed, nil, false)
 	retried := dag.Add(l.b, dag.NewFuncNode(spec, func(ctx context.Context, ec *dag.ExecContext, in dag.Inputs) (dag.Result[*frame.SearchFrame], error) {
+		if pages := l.env.Discarded; pages != nil {
+			hits, err := dag.MustRead(in, checked)
+			if err != nil {
+				return dag.Result[*frame.SearchFrame]{}, err
+			}
+			pages.Optimized = output.pageStats(hits)
+		}
 		if r := l.env.Recovery; r != nil {
 			r.disableOptimization = true
 		}
@@ -114,6 +140,9 @@ func (l lowerer) evaluateRecall(p path, primary dag.Ref[*frame.SearchFrame], pac
 			l.env.OnRecall()
 		}
 		result, err := gt.Run(ctx, ec, in)
+		if err == nil && l.env.Discarded != nil {
+			l.env.Discarded.GroundTruth = output.pageStats(result.Output)
+		}
 		if recovery := l.env.Recovery; recovery != nil {
 			recovery.recall = nil
 			// Inconsistent requery must restart the entire read. A refresh of

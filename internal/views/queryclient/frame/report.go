@@ -21,6 +21,20 @@ import (
 	"github.com/milvus-io/milvus/internal/views/queryclient/dag"
 )
 
+// SearchPageStats describes a completed ANN page without retaining its hits.
+type SearchPageStats struct {
+	ResultDataSize  int
+	RelatedDataSize int64
+	AllSearchCount  int64
+}
+
+// DiscardedSearchPages belongs to one admission. Neither page is returned to
+// the caller or counted as returned bytes.
+type DiscardedSearchPages struct {
+	Optimized   *SearchPageStats
+	GroundTruth *SearchPageStats
+}
+
 // ExecutionReport is a read-only snapshot at graph completion. Policy flags
 // include earlier attempts of the same read. Cost and features describe the
 // selected result. Tracing is opt-in.
@@ -37,5 +51,6 @@ type ExecutionReport struct {
 
 	// Only the observer copy carries the compact ANN page. It is nil on
 	// failure and for an all-NULL PK lookup. Responses never reference themselves.
-	Response *SearchResponse
+	Response  *SearchResponse
+	Discarded DiscardedSearchPages
 }
