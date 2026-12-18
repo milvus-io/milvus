@@ -138,7 +138,7 @@ func (a *physicalPreparation) prepare(schedulerCtx context.Context) {
 		return
 	}
 	infoSnapshot := *a.target.snapshot
-	infoSnapshot.LoadInfo, a.manifest, err = r.prepareLoadInfo(ctx, a.binding, a.collection, infoSnapshot)
+	infoSnapshot.LoadInfo, a.manifest, err = r.resolveLoadInfo(ctx, a.binding, a.collection, infoSnapshot)
 	if err != nil {
 		return
 	}

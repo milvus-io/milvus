@@ -649,11 +649,11 @@ func (r *segmentResource) validateSnapshot(snapshot SegmentLoadInfoSnapshot) err
 	return nil
 }
 
-// prepareLoadInfo returns a filtered copy and an owned manifest, if opened here.
+// resolveLoadInfo returns a filtered copy and an owned manifest, if opened here.
 // Failure closes that manifest. On success the caller closes it after all users
 // finish and installs it in the context passed to physical loading. A manifest
 // already present in ctx remains borrowed, preserving the synchronous path.
-func (r *segmentResource) prepareLoadInfo(ctx context.Context, b *segmentBinding, collection CollectionRuntime, snapshot SegmentLoadInfoSnapshot) (*querypb.SegmentLoadInfo, *packed.LoadManifest, error) {
+func (r *segmentResource) resolveLoadInfo(ctx context.Context, b *segmentBinding, collection CollectionRuntime, snapshot SegmentLoadInfoSnapshot) (*querypb.SegmentLoadInfo, *packed.LoadManifest, error) {
 	m := r.manager
 	var ownedManifest *packed.LoadManifest
 	transferred := false
@@ -742,7 +742,7 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 		recordSQNSegmentLoadTiming(ctx, timing)
 		totalTimer.EndResult(timing.result)
 	}()
-	info, manifest, err := r.prepareLoadInfo(ctx, b, collection, snapshot)
+	info, manifest, err := r.resolveLoadInfo(ctx, b, collection, snapshot)
 	if err != nil {
 		return nil, err
 	}
