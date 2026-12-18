@@ -4985,7 +4985,7 @@ type queryNodeConfig struct {
 	// as CPUNum * factor.
 	DeletePoolSizeFactor ParamItem `refreshable:"true"`
 
-	LoadMaxInflightMemoryPercentage ParamItem `refreshable:"true"`
+	LoadMaxInflightRatio ParamItem `refreshable:"true"`
 
 	// LoadMaxPendingPlans bounds Go physical preparation until execution starts.
 	LoadMaxPendingPlans ParamItem `refreshable:"false"`
@@ -6516,20 +6516,20 @@ user-task-polling:
 	}
 	p.DeletePoolSizeFactor.Init(base.mgr)
 
-	p.LoadMaxInflightMemoryPercentage = ParamItem{
-		Key:          "queryNode.load.maxInflightMemoryPercentage",
+	p.LoadMaxInflightRatio = ParamItem{
+		Key:          "queryNode.load.maxInflightRatio",
 		Version:      "3.1.0",
-		DefaultValue: "20",
+		DefaultValue: "0.2",
 		Export:       true,
-		Doc:          "Maximum added loading volume across pending cache reservations and executing loads, as an integer percentage of QueryNode memory capacity (0-100). Includes mmap disk volume but excludes temporary overhead. Zero disables throttling while retaining accounting. An indivisible oversized request may run only when idle and still passes resource safety checks. Changes do not cancel executing tasks. Invalid values use 20%.",
+		Doc:          "Maximum added loading volume across pending cache reservations and executing loads, as a ratio of QueryNode memory capacity (0.2 for 20%, 2.0 for 200%). Includes mmap disk volume but excludes temporary overhead. Zero disables throttling while retaining accounting. An indivisible oversized request may run only when idle and still passes resource safety checks. Changes do not cancel executing tasks. Invalid values use 0.2.",
 		Formatter: func(value string) string {
-			if percentage, err := strconv.ParseUint(value, 10, 8); err != nil || percentage > 100 {
-				return "20"
+			if ratio, err := strconv.ParseFloat(value, 64); err != nil || ratio < 0 || math.IsNaN(ratio) || math.IsInf(ratio, 0) {
+				return "0.2"
 			}
 			return value
 		},
 	}
-	p.LoadMaxInflightMemoryPercentage.Init(base.mgr)
+	p.LoadMaxInflightRatio.Init(base.mgr)
 
 	p.LoadMaxPendingPlans = ParamItem{
 		Key:          "queryNode.load.maxPendingPlans",

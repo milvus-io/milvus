@@ -99,26 +99,29 @@ func (e *oversizedLoadError) Unwrap() error                  { return e.error }
 func (e *oversizedLoadError) AdmissionIdle() <-chan struct{} { return e.idle }
 
 func (e *oversizedLoadError) StillOversized() bool {
-	percentage := inflightPercentage()
-	return percentage != 0 && e.weight > inflightLimit(hardware.GetMemoryCount(), percentage)
+	ratio := inflightRatio()
+	return ratio != 0 && e.weight > inflightLimit(hardware.GetMemoryCount(), ratio)
 }
 
-func inflightPercentage() uint64 {
-	return paramtable.Get().QueryNodeCfg.LoadMaxInflightMemoryPercentage.GetAsUint64()
+func inflightRatio() float64 {
+	return paramtable.Get().QueryNodeCfg.LoadMaxInflightRatio.GetAsFloat()
 }
 
-func inflightLimit(totalMemory, percentage uint64) uint64 {
-	// Round down to whole bytes without overflowing totalMemory * percentage.
-	return totalMemory/100*percentage + totalMemory%100*percentage/100
+func inflightLimit(totalMemory uint64, ratio float64) uint64 {
+	limit := float64(totalMemory) * ratio
+	if limit >= float64(math.MaxUint64) {
+		return math.MaxUint64
+	}
+	return uint64(limit)
 }
 
 // check runs under the pacer mutex. The candidate includes the new request,
 // but the notification belongs to the live counter, even on rollback.
-func (l *inflightLoads) check(candidate inflightLoads, weight, totalMemory, percentage uint64) error {
-	if percentage == 0 || candidate.count <= 1 {
+func (l *inflightLoads) check(candidate inflightLoads, weight, totalMemory uint64, ratio float64) error {
+	if ratio == 0 || candidate.count <= 1 {
 		return nil
 	}
-	limit := inflightLimit(totalMemory, percentage)
+	limit := inflightLimit(totalMemory, ratio)
 	if candidate.carry == 0 && candidate.bytes <= limit {
 		return nil
 	}
@@ -270,8 +273,8 @@ func (p *segmentLoadPacer) admit(ctx context.Context, duf *diskUsageFetcher, seg
 		// Only the cache wait needs a provisional charge. Non-tiered loads
 		// sample capacity and commit both counters in one critical section.
 		var capacity uint64
-		percentage := inflightPercentage()
-		if percentage != 0 {
+		ratio := inflightRatio()
+		if ratio != 0 {
 			capacity = hardware.GetMemoryCount()
 			if capacity == 0 {
 				return nil, false, merr.WrapErrServiceInternalMsg("invalid node memory capacity")
@@ -284,7 +287,7 @@ func (p *segmentLoadPacer) admit(ctx context.Context, duf *diskUsageFetcher, seg
 		p.mu.Lock()
 		pending := p.inflight
 		pending.add(record.weight)
-		if err := p.inflight.check(pending, record.weight, capacity, percentage); err != nil {
+		if err := p.inflight.check(pending, record.weight, capacity, ratio); err != nil {
 			p.mu.Unlock()
 			return nil, true, err
 		}
@@ -341,7 +344,7 @@ func (p *segmentLoadPacer) admit(ctx context.Context, duf *diskUsageFetcher, seg
 	if !tieredEvictionEnabled {
 		pending.add(record.weight)
 	}
-	if err := p.inflight.check(pending, record.weight, totalMemory, inflightPercentage()); err != nil {
+	if err := p.inflight.check(pending, record.weight, totalMemory, inflightRatio()); err != nil {
 		return nil, true, err
 	}
 

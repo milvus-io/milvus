@@ -433,11 +433,11 @@ func TestSegmentLoadPacerCPUAdmissionSkipsGPUProbe(t *testing.T) {
 	require.False(t, retry)
 }
 
-func setInflightPercentage(t *testing.T, value string) {
+func setInflightRatio(t *testing.T, value string) {
 	t.Helper()
 	params := paramtable.Get()
-	require.NoError(t, params.Save(params.QueryNodeCfg.LoadMaxInflightMemoryPercentage.Key, value))
-	t.Cleanup(func() { require.NoError(t, params.Reset(params.QueryNodeCfg.LoadMaxInflightMemoryPercentage.Key)) })
+	require.NoError(t, params.Save(params.QueryNodeCfg.LoadMaxInflightRatio.Key, value))
+	t.Cleanup(func() { require.NoError(t, params.Reset(params.QueryNodeCfg.LoadMaxInflightRatio.Key)) })
 }
 
 type requestResourceResult struct {
@@ -456,7 +456,7 @@ func admitInflight(ctx context.Context, loader *segmentLoader, bytes uint64) (re
 
 func TestSegmentLoadPacerInflightLimitAndOversize(t *testing.T) {
 	loader := newResourceTestLoader(t, false)
-	setInflightPercentage(t, "10")
+	setInflightRatio(t, "0.1")
 	zero, err := admitInflight(context.Background(), loader, 0)
 	require.NoError(t, err)
 	rejected, err := admitInflight(context.Background(), loader, 101)
@@ -483,15 +483,29 @@ func TestSegmentLoadPacerInflightLimitAndOversize(t *testing.T) {
 	second.admission.Release()
 }
 
+func TestSegmentLoadPacerInflightRatioAboveOne(t *testing.T) {
+	loader := newResourceTestLoader(t, false)
+	setInflightRatio(t, "2.0")
+	first, err := admitInflight(t.Context(), loader, 1500)
+	require.NoError(t, err)
+	defer first.admission.Release()
+	_, err = admitInflight(t.Context(), loader, 501)
+	require.Error(t, err)
+	second, err := admitInflight(t.Context(), loader, 500)
+	require.NoError(t, err)
+	second.admission.Release()
+	require.Equal(t, uint64(math.MaxUint64), inflightLimit(1000, math.MaxFloat64))
+}
+
 func TestSegmentLoadPacerDisabledInflightAndOverflowRecovery(t *testing.T) {
 	loader := newResourceTestLoader(t, false)
-	setInflightPercentage(t, "0")
+	setInflightRatio(t, "0")
 	first, err := admitInflight(context.Background(), loader, math.MaxUint64)
 	require.NoError(t, err)
 	second, err := admitInflight(context.Background(), loader, 10)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, loader.pacer.inflight.carry)
-	require.NoError(t, paramtable.Get().Save(paramtable.Get().QueryNodeCfg.LoadMaxInflightMemoryPercentage.Key, "100"))
+	require.NoError(t, paramtable.Get().Save(paramtable.Get().QueryNodeCfg.LoadMaxInflightRatio.Key, "1"))
 	_, err = admitInflight(context.Background(), loader, 0)
 	require.Error(t, err)
 	first.admission.Release()
@@ -502,7 +516,7 @@ func TestSegmentLoadPacerDisabledInflightAndOverflowRecovery(t *testing.T) {
 
 func TestSegmentLoadPacerProvisionalAdmissionBlocksConcurrentCacheWait(t *testing.T) {
 	loader := newResourceTestLoader(t, true)
-	setInflightPercentage(t, "10")
+	setInflightRatio(t, "0.1")
 	entered, resume := make(chan struct{}), make(chan struct{})
 	defer mockey.Mock(tryReserveLoadingResource).To(func(context.Context, LoadResource, time.Duration) (bool, error) {
 		close(entered)
@@ -539,7 +553,7 @@ func TestSegmentLoadPacerProvisionalRollback(t *testing.T) {
 	for _, reason := range []string{"false", "error", "cancel", "shrink"} {
 		t.Run(reason, func(t *testing.T) {
 			loader := newResourceTestLoader(t, true)
-			setInflightPercentage(t, "10")
+			setInflightRatio(t, "0.1")
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			var releases int
@@ -558,7 +572,7 @@ func TestSegmentLoadPacerProvisionalRollback(t *testing.T) {
 				case "cancel":
 					cancel()
 				case "shrink":
-					require.NoError(t, paramtable.Get().Save(paramtable.Get().QueryNodeCfg.LoadMaxInflightMemoryPercentage.Key, "5"))
+					require.NoError(t, paramtable.Get().Save(paramtable.Get().QueryNodeCfg.LoadMaxInflightRatio.Key, "0.05"))
 				}
 				return true, nil
 			}).Build().UnPatch()
@@ -599,7 +613,7 @@ func TestSegmentLoadPacerTieredEvictionBeforeRSSCheck(t *testing.T) {
 
 func TestSegmentLoadPacerProvisionalNonlinearRollback(t *testing.T) {
 	loader := newResourceTestLoader(t, true)
-	setInflightPercentage(t, "10")
+	setInflightRatio(t, "0.1")
 	limit := mockSharedLimit(t, 100)
 	firstUsage := profileUsage(10, 400)
 	firstUsage.InflightBytes = 40
@@ -695,7 +709,7 @@ func TestSegmentLoadPacerRechecksCapacityAfterCacheWait(t *testing.T) {
 	paramtable.InitWithBaseTable(paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files([]string{})))
 	params := paramtable.Get()
 	require.NoError(t, params.Save(params.QueryNodeCfg.TieredEvictionEnabled.Key, "true"))
-	setInflightPercentage(t, "20")
+	setInflightRatio(t, "0.2")
 	loader := &segmentLoader{duf: &diskUsageFetcher{usage: atomic.NewInt64(0), err: atomic.NewError(nil)}}
 	capacity := uint64(1000)
 	defer mockey.Mock(hardware.GetMemoryCount).To(func() uint64 { return capacity }).Build().UnPatch()
@@ -738,7 +752,7 @@ func TestPacerRechecksDiskThresholdAtAdmission(t *testing.T) {
 
 func TestOversizedRefusalNotifiesOnlyWhenIdle(t *testing.T) {
 	loader := newResourceTestLoader(t, false)
-	setInflightPercentage(t, "10")
+	setInflightRatio(t, "0.1")
 	a, err := admitInflight(t.Context(), loader, 40)
 	require.NoError(t, err)
 	b, err := admitInflight(t.Context(), loader, 30)
@@ -775,7 +789,7 @@ func TestOversizedRefusalNotifiesOnlyWhenIdle(t *testing.T) {
 func TestStandalonePeakRefusedBeforeDraining(t *testing.T) {
 	loader := newResourceTestLoader(t, false)
 	mockSharedLimit(t, 400)
-	setInflightPercentage(t, "10")
+	setInflightRatio(t, "0.1")
 	active, err := admitInflight(t.Context(), loader, 40)
 	require.NoError(t, err)
 	defer active.admission.Release()
@@ -790,7 +804,7 @@ func TestStandalonePeakRefusedBeforeDraining(t *testing.T) {
 func TestDisabledThrottleSamplesCapacityOnlyAfterCacheWait(t *testing.T) {
 	paramtable.InitWithBaseTable(paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files([]string{})))
 	require.NoError(t, paramtable.Get().Save(paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.Key, "true"))
-	setInflightPercentage(t, "0")
+	setInflightRatio(t, "0")
 	loader := &segmentLoader{duf: &diskUsageFetcher{usage: atomic.NewInt64(0), err: atomic.NewError(nil)}}
 	samples := 0
 	defer mockey.Mock(hardware.GetMemoryCount).To(func() uint64 { samples++; return 1000 }).Build().UnPatch()
@@ -806,14 +820,14 @@ func TestDisabledThrottleSamplesCapacityOnlyAfterCacheWait(t *testing.T) {
 
 func TestTieredImpossiblePeakDoesNotDrainActiveLoads(t *testing.T) {
 	loader := newResourceTestLoader(t, true)
-	setInflightPercentage(t, "10")
+	setInflightRatio(t, "0.1")
 	defer mockey.Mock(tryReserveLoadingResource).Return(true, nil).Build().UnPatch()
 	defer mockey.Mock(releaseLoadingResource).To(func(LoadResource) {}).Build().UnPatch()
 	active, err := admitInflight(t.Context(), loader, 40)
 	require.NoError(t, err)
 	defer active.admission.Release()
-	for _, percentage := range []string{"10", "0"} {
-		setInflightPercentage(t, percentage)
+	for _, ratio := range []string{"0.1", "0"} {
+		setInflightRatio(t, ratio)
 		_, retry, err := loader.pacer.admit(t.Context(), loader.duf, 1, &ResourceUsage{MemorySize: 1001, InflightBytes: 600})
 		require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
 		require.False(t, retry)

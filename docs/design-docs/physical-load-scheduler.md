@@ -167,12 +167,13 @@ measurements remain necessary to explain user-visible readiness.
 
 ## Shared added-byte admission
 
-`queryNode.load.maxInflightMemoryPercentage` limits estimated added loading volume across
-all callers of the shared pacer. The default is 20% of QueryNode memory
+`queryNode.load.maxInflightRatio` limits estimated added loading volume across
+all callers of the shared pacer. The default ratio of `0.2` allows 20% of QueryNode memory
 capacity, using the smaller of host memory and the container memory limit.
 For example, a 40 GiB container allows 8 GiB of added loading volume.
-The setting accepts whole percentages from 0 to 100. Zero disables throttling
-while preserving accounting. Invalid values fall back to 20%.
+Ratios above 1 are allowed. For example, `2.0` allows 80 GiB on the same node.
+Zero disables throttling while preserving accounting. Negative, non-finite or
+invalid values fall back to `0.2`.
 The value is refreshable. Reducing it never cancels already admitted work.
 
 Each immutable admission record holds its added-byte estimate separately from

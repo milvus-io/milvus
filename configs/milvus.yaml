@@ -862,7 +862,7 @@ queryNode:
   forwardBatchSize: 4194304 # the batch size delegator uses for forwarding stream delete in loading procedure
   delegatorPostLoadConcurrencyFactor: 1 # delegator post-load concurrency factor after worker LoadSegments returns. Concurrency is hardware.GetCPUNum * factor
   load:
-    maxInflightMemoryPercentage: 20 # Maximum added loading volume across pending cache reservations and executing loads, as an integer percentage of QueryNode memory capacity (0-100). Includes mmap disk volume but excludes temporary overhead. Zero disables throttling while retaining accounting. An indivisible oversized request may run only when idle and still passes resource safety checks. Changes do not cancel executing tasks. Invalid values use 20%.
+    maxInflightRatio: 0.2 # Maximum added loading volume across pending cache reservations and executing loads, as a ratio of QueryNode memory capacity (0.2 for 20%, 2.0 for 200%). Includes mmap disk volume but excludes temporary overhead. Zero disables throttling while retaining accounting. An indivisible oversized request may run only when idle and still passes resource safety checks. Changes do not cancel executing tasks. Invalid values use 0.2.
     maxPendingPlans: 128 # Static limit on pending physical loads per QueryNode (1 to 65536). Covers metadata RPC, plan generation, waiting/admitting and accepted tasks not yet started. Execution start returns the slot; queued cancellation returns it after cleanup. This is a task count, not a byte budget or native transient slot limit. Invalid values use 128; restart to apply changes.
   exprCache:
     enabled: false # enable expression result cache

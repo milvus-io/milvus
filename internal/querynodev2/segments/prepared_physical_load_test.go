@@ -406,7 +406,7 @@ func TestPreparedPhysicalReadPanicReleasesOwnership(t *testing.T) {
 
 func TestPreparedInflightOnlyAdmission(t *testing.T) {
 	loader := newResourceTestLoader(t, false)
-	setInflightPercentage(t, "10")
+	setInflightRatio(t, "0.1")
 	first, err := admitInflight(t.Context(), loader, 60)
 	require.NoError(t, err)
 	defer first.admission.Release()

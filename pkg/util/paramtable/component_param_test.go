@@ -2775,23 +2775,23 @@ func TestQueryNodeLoadMaxPendingPlans(t *testing.T) {
 	require.Equal(t, "false", field.Tag.Get("refreshable"))
 }
 
-func TestQueryNodeLoadMaxInflightMemoryPercentage(t *testing.T) {
+func TestQueryNodeLoadMaxInflightRatio(t *testing.T) {
 	params := &ComponentParam{}
 	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files([]string{}))
 	t.Cleanup(base.mgr.Close)
 	params.Init(base)
-	item := &params.QueryNodeCfg.LoadMaxInflightMemoryPercentage
-	require.Equal(t, "queryNode.load.maxInflightMemoryPercentage", item.Key)
-	require.EqualValues(t, 20, item.GetAsUint64())
-	for _, value := range []string{"-1", "bad", "1.5", "101", "18446744073709551616", ""} {
+	item := &params.QueryNodeCfg.LoadMaxInflightRatio
+	require.Equal(t, "queryNode.load.maxInflightRatio", item.Key)
+	require.EqualValues(t, 0.2, item.GetAsFloat())
+	for _, value := range []string{"-0.1", "bad", "NaN", "+Inf", "-Inf", "1e309", ""} {
 		require.NoError(t, params.Save(item.Key, value))
-		require.EqualValues(t, 20, item.GetAsUint64(), value)
+		require.EqualValues(t, 0.2, item.GetAsFloat(), value)
 	}
-	for _, value := range []string{"0", "32", "100"} {
+	for _, value := range []string{"0", "0.25", "1", "2.0"} {
 		require.NoError(t, params.Save(item.Key, value))
 		require.Equal(t, value, item.GetValue())
 	}
-	field, ok := reflect.TypeOf(&params.QueryNodeCfg).Elem().FieldByName("LoadMaxInflightMemoryPercentage")
+	field, ok := reflect.TypeOf(&params.QueryNodeCfg).Elem().FieldByName("LoadMaxInflightRatio")
 	require.True(t, ok)
 	require.Equal(t, "true", field.Tag.Get("refreshable"))
 }
