@@ -142,7 +142,7 @@ func (m *clientManager) GetConn(clientConf *clientConfig) (*grpc.ClientConn, err
 				Jitter:     0.2,
 				MaxDelay:   3 * time.Second,
 			},
-			MinConnectTimeout: 10 * time.Millisecond,
+			MinConnectTimeout: clientConf.Timeout,
 		}),
 	)
 	if err != nil {

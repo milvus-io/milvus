@@ -21,6 +21,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,6 +30,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	_ "google.golang.org/grpc/encoding/gzip"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/test/bufconn"
 
@@ -210,6 +213,97 @@ func TestGetClientManager(t *testing.T) {
 
 	assert.NotNil(t, manager1)
 	assert.Equal(t, manager1, manager2)
+}
+
+type delayedAcceptListener struct {
+	net.Listener
+	delay       time.Duration
+	acceptCount atomic.Int32
+	closeOnce   sync.Once
+	closed      chan struct{}
+}
+
+func newDelayedAcceptListener(lis net.Listener, delay time.Duration) *delayedAcceptListener {
+	return &delayedAcceptListener{
+		Listener: lis,
+		delay:    delay,
+		closed:   make(chan struct{}),
+	}
+}
+
+func (l *delayedAcceptListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	l.acceptCount.Add(1)
+	timer := time.NewTimer(l.delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return conn, nil
+	case <-l.closed:
+		_ = conn.Close()
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *delayedAcceptListener) Close() error {
+	l.closeOnce.Do(func() {
+		close(l.closed)
+	})
+	return l.Listener.Close()
+}
+
+func TestClientManager_GetConn_SlowServerPreface(t *testing.T) {
+	rawLis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	// Delay handing accepted connections to grpc.Server beyond the legacy ~100ms
+	// first-attempt connect budget (MinConnectTimeout: 10ms, BaseDelay: 100ms).
+	lis := newDelayedAcceptListener(rawLis, 150*time.Millisecond)
+	s := grpc.NewServer()
+	defer s.Stop()
+	defer lis.Close()
+
+	embeddingData := make([]byte, 8)
+	binary.LittleEndian.PutUint32(embeddingData[0:4], 0x3f800000) // 1.0
+	binary.LittleEndian.PutUint32(embeddingData[4:8], 0x40000000) // 2.0
+
+	modelservicepb.RegisterTextEmbeddingServiceServer(s, &mockTextEmbeddingServer{
+		response: &modelservicepb.TextEmbeddingResponse{
+			Status: &modelservicepb.Status{Code: 0, Msg: "success"},
+			Results: []*modelservicepb.EmbeddingResult{
+				{
+					Dense: &modelservicepb.DenseVector{
+						Dtype: modelservicepb.DenseVector_DTYPE_FLOAT,
+						Data:  embeddingData,
+						Dim:   2,
+					},
+				},
+			},
+		},
+	})
+
+	go func() {
+		_ = s.Serve(lis)
+	}()
+
+	clientConf, err := loadConfig(map[string]string{
+		"endpoint": rawLis.Addr().String(),
+	})
+	require.NoError(t, err)
+
+	mgr := &clientManager{}
+	conn, err := mgr.GetConn(clientConf)
+	require.NoError(t, err)
+	defer mgr.Close()
+
+	client := NewZilliClientForTests("test-deployment", "test-cluster", "test-db", conn, 5000)
+	embeddings, err := client.Embedding(context.Background(), []string{"hello"}, nil)
+	require.NoError(t, err)
+	assert.Equal(t, [][]float32{{1.0, 2.0}}, embeddings)
+	assert.Equal(t, int32(1), lis.acceptCount.Load())
 }
 
 func setupMockServer(t *testing.T) (*grpc.Server, *bufconn.Listener, func(context.Context, string) (net.Conn, error)) {
