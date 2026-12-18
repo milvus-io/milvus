@@ -1110,6 +1110,9 @@ SortedIndexLoader::LoadBlocks(OpContext* context,
             reads.AddEntry(
                 entry, use_async, !use_async || options_.enable_mmap);
         }
+        if (options_.enable_mmap) {
+            size.largest_file = std::max(data, offsets);
+        }
         const auto payload = static_cast<int64_t>(data + offsets);
         size.resident =
             options_.enable_mmap
@@ -1126,6 +1129,9 @@ SortedIndexLoader::LoadBlocks(OpContext* context,
                 const auto& entry =
                     directory.At(INDEX_NON_EXIST_OFFSET_FILE_NAME);
                 size.staging = entry.plaintext_size;
+                size.encrypted |=
+                    std::holds_alternative<storage::EncryptedEntrySource>(
+                        entry.source);
                 reads.AddEntry(entry, use_async, !use_async);
             }
         }

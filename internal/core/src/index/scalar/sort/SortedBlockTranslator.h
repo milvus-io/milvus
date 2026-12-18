@@ -27,6 +27,7 @@
 #include "index/IndexLoadContext.h"
 #include "index/scalar/sort/SortedIndexReader.h"
 #include "index/scalar/sort/SortedIndexFormat.h"
+#include "storage/EntryStreamUtils.h"
 #include "storage/LoadScheduling.h"
 #include "storage/ThreadPools.h"
 
@@ -48,6 +49,7 @@ class SortedBlockTranslator final
         int64_t read_scratch{0};
         int64_t staging{0};
         bool encrypted{false};
+        int64_t largest_file{0};
     };
     using Batch = std::vector<std::unique_ptr<Storage>>;
     using Load = std::function<folly::coro::Task<std::unique_ptr<Batch>>(
@@ -63,6 +65,14 @@ class SortedBlockTranslator final
           load_(std::move(load)) {
         cache_.meta.cell_id_mapping_mode =
             cachinglayer::CellIdMappingMode::IDENTICAL;
+        // The generic packed estimate covers slice fallback. This translator
+        // can also lease one slot for an entire coalesced read, in either mode.
+        auto& overhead = cache_.meta.loading_overhead_config;
+        if (overhead && overhead->memory &&
+            overhead->memory->max_runtime_unit) {
+            auto& unit = *overhead->memory->max_runtime_unit;
+            unit = std::max(unit, MaxBatchScratch());
+        }
     }
     size_t
     num_cells() const override {
@@ -168,13 +178,48 @@ class SortedBlockTranslator final
     }
 
  private:
+    bool
+    FitsBatch(size_t first, size_t last, size_t bytes) const {
+        constexpr size_t kMaxMappedBlocks = 64;
+        return bytes <= sort_format::kReadBatchBytes &&
+               (!sizes_[first].resident.file_bytes ||
+                last - first < kMaxMappedBlocks);
+    }
+
+    // Any cell can start a batch after pruning or cache hits. Slide over
+    // consecutive plain blocks rather than just the full warmup partition.
+    // TryReadContiguous leases the buffer plus one file target at a time.
+    // The two independent maxima give a conservative bound for any subset.
+    int64_t
+    MaxBatchScratch() const {
+        const int64_t slice = storage::DefaultStreamSliceSize();
+        int64_t bytes = 0, max_bytes = 0, max_file = 0;
+        size_t first = 0;
+        for (size_t i = 0; i < sizes_.size(); ++i) {
+            const auto& block = sizes_[i];
+            if (block.encrypted || block.bytes > slice) {
+                first = i + 1;
+                bytes = 0;
+                continue;
+            }
+            bytes += block.bytes;
+            // A single oversized block can still fit in a stream slice.
+            while (first < i &&
+                   (bytes > slice || !FitsBatch(first, i, bytes))) {
+                bytes -= sizes_[first++].bytes;
+            }
+            max_bytes = std::max(max_bytes, bytes);
+            max_file = std::max(max_file, block.largest_file);
+        }
+        return max_bytes + max_file;
+    }
+
     // CacheSlot supplies an unordered set. Bound staging descriptors even
     // when the caller selects very small row blocks. Encrypted entries keep
     // their independently authenticated stream slices.
     using Wave = std::vector<std::pair<size_t, size_t>>;
     std::vector<Wave>
     Waves(std::vector<cachinglayer::cid_t> ids) const {
-        constexpr size_t kMaxMappedBlocks = 64;
         std::sort(ids.begin(), ids.end());
         const size_t width = async_ ? sort_format::kMaxConcurrentBatches : 1;
         std::vector<Wave> waves;
@@ -183,11 +228,9 @@ class SortedBlockTranslator final
             const auto& size = sizes_.at(first);
             size_t end = first + 1;
             size_t bytes = size.bytes;
-            while (
-                i < ids.size() && static_cast<size_t>(ids[i]) == end &&
-                !size.encrypted && !sizes_.at(end).encrypted &&
-                (!size.resident.file_bytes || end - first < kMaxMappedBlocks) &&
-                bytes + sizes_[end].bytes <= sort_format::kReadBatchBytes) {
+            while (i < ids.size() && static_cast<size_t>(ids[i]) == end &&
+                   !size.encrypted && !sizes_.at(end).encrypted &&
+                   FitsBatch(first, end, bytes + sizes_[end].bytes)) {
                 bytes += sizes_[end].bytes;
                 ++end;
                 ++i;

@@ -149,6 +149,17 @@ class BlockedSortedReader final
             }
             return;
         }
+        if (count == 0) {
+            return;
+        }
+        if (blocks_->size() == 1) {
+            // Global and local offsets coincide. Let the child validate the
+            // offsets and pin its storage once for the entire gather.
+            auto reader = blocks_->front().index->CreateReader(ctx_);
+            static_cast<const SortedIndexReader<T>&>(*reader).Gather(
+                rows, count, out);
+            return;
+        }
         // Preserve callback order and the synchronous lifetime of string views.
         // Batch whole runs in input order so callbacks retain their ordering
         // and string views stay pinned for the entire callback.

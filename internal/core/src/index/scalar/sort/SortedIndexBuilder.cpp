@@ -17,6 +17,7 @@
 #include "index/scalar/sort/SortedIndexBuilder.h"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <map>
 #include <optional>
@@ -394,14 +395,29 @@ class SortedArrayIndexBuilder::Impl {
 
 namespace {
 
+// NaNs have no position in the sorted order. Omit the posting, never
+// the row: validity is independent of the number of matching elements.
+template <typename T, typename Visitor>
+void
+VisitArrayPostings(const ArrayView& array, Visitor visit) {
+    for (int i = 0; i < array.length(); ++i) {
+        const auto element = ArrayValue<T>(array, i);
+        if constexpr (std::is_floating_point_v<T>) {
+            if (std::isnan(element)) {
+                continue;
+            }
+        }
+        visit(element);
+    }
+}
+
 template <typename T>
 class NumericArrayBuilderImpl final : public SortedArrayIndexBuilder::Impl {
  public:
     void
     AddRow(const ArrayView& value, int32_t coordinate) override {
-        for (int i = 0; i < value.length(); ++i) {
-            data_.emplace_back(ArrayValue<T>(value, i), coordinate);
-        }
+        VisitArrayPostings<T>(
+            value, [&](T element) { data_.emplace_back(element, coordinate); });
     }
 
     storage::ArtifactPtr
@@ -689,6 +705,12 @@ class BlockSizer {
                     for (int i = 0; i < value.length(); ++i) {
                         AddString(ArrayValue<std::string_view>(value, i));
                     }
+                } else if (type_ == DataType::FLOAT) {
+                    VisitArrayPostings<float>(
+                        value, [&](float) { data_bytes_ += pair_bytes_; });
+                } else if (type_ == DataType::DOUBLE) {
+                    VisitArrayPostings<double>(
+                        value, [&](double) { data_bytes_ += pair_bytes_; });
                 } else {
                     data_bytes_ += pair_bytes_ * value.length();
                 }

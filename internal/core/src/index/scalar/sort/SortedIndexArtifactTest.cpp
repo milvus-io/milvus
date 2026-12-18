@@ -279,6 +279,74 @@ TEST(SortedIndexArtifactTest, BlockedEstimatesConcurrentBatches) {
     }
 }
 
+TEST(SortedIndexArtifactTest, BlockedSingleSlotCoversCoalescedReads) {
+    using Translator = SortedBlockTranslator<int64_t>;
+    auto cache = TestIndexCacheConfig();
+    auto& overhead = cache.meta.loading_overhead_config.emplace();
+    overhead.memory.emplace().max_runtime_unit = 65536;
+    auto bound = [&](const std::vector<Translator::Size>& blocks, bool async) {
+        Translator translator(cache, blocks, async, {});
+        return *translator.meta()
+                    ->loading_overhead_config->memory->max_runtime_unit;
+    };
+
+    constexpr int64_t bytes =
+        4096 * (sizeof(IndexStructure<int64_t>) + sizeof(int32_t)) + 512;
+    for (bool async : {false, true}) {
+        std::vector<Translator::Size> blocks(64, {bytes, {bytes, 0}, bytes});
+        EXPECT_EQ(bound(blocks, async), 64 * bytes);
+        for (auto& block : blocks) {
+            block.resident.file_bytes = bytes - 512;
+            block.largest_file = 65536;
+        }
+        EXPECT_EQ(bound(blocks, async), 64 * bytes + 65536);
+        blocks.push_back(blocks.back());
+        EXPECT_EQ(bound(blocks, async), 64 * bytes + 65536);
+        blocks.pop_back();
+        blocks.front().encrypted = true;
+        EXPECT_EQ(bound(blocks, async), 63 * bytes + 65536);
+        for (auto& block : blocks) {
+            block.encrypted = true;
+        }
+        EXPECT_EQ(bound(blocks, async), 65536);
+        // Missing the first cell can produce a larger batch than warmup.
+        constexpr int64_t mib = 1 << 20;
+        EXPECT_EQ(bound({{2 * mib, {}}, {5 * mib, {}}, {3 * mib, {}}}, async),
+                  8 * mib);
+        EXPECT_EQ(bound({{9 * mib, {}}}, async), 9 * mib);
+        EXPECT_EQ(bound({{17 * mib, {}}}, async), 65536);
+    }
+}
+
+TEST(SortedIndexArtifactTest, SingleBlockGatherReadsOnceInInputOrder) {
+    ScalarTestData<int64_t> data({11, 22, 33});
+    data.validity.reset(1);
+    auto params = ScalarReaderBackends()
+                      .Get<int64_t>("SortedInt64")
+                      .LoadParams({.row_count = 3});
+    params[SCALAR_INDEX_ENGINE_VERSION] = 6;
+    auto stream = std::make_shared<CountingSortedStream>(
+        std::make_shared<arrow::io::BufferReader>(
+            MakePackedArtifactBuffer(BuildRows(data, 6, params))));
+    auto reader =
+        OpenSortedStream(stream, params, true, false)->CreateReader(nullptr);
+    auto& lookup = dynamic_cast<IScalarValueReader<int64_t>&>(*reader);
+    stream->calls = 0;
+    lookup.Gather(nullptr, 0, {});
+    EXPECT_EQ(stream->calls.load(), 0);
+    const int64_t offsets[] = {2, 1, 2, 0};
+    int64_t next = 0;
+    lookup.Gather(offsets, 4, [&](int64_t i, const int64_t* value, bool valid) {
+        EXPECT_EQ(i, next++);
+        ASSERT_EQ(valid, i != 1);
+        if (valid) {
+            EXPECT_EQ(*value, data.values[offsets[i]]);
+        }
+    });
+    EXPECT_EQ(next, 4);
+    EXPECT_EQ(stream->calls.load(), 1);
+}
+
 TEST(SortedIndexArtifactTest, BlockedDefaultBudgetAndVariableCoordinates) {
     constexpr size_t rows = 420000;
     auto params = ScalarReaderBackends()
@@ -409,6 +477,68 @@ TEST(SortedIndexArtifactTest, BlockedSizePreservesWholeArrayAndEmptyRows) {
     EXPECT_TRUE(hits[1]);
     EXPECT_EQ(nulls.IsNotNull().count(), 3);
     EXPECT_TRUE(nulls.IsNull()[2]);
+}
+
+TEST(SortedIndexArtifactTest, ArrayNaNsDoNotMatchOrInvalidateRows) {
+    const auto nan = std::numeric_limits<double>::quiet_NaN();
+    const auto empty = OwnedArrayValue::FromFixed<double>(DataType::DOUBLE, {});
+    std::vector<OwnedArrayValue> rows(1025, empty);
+    rows[0] = OwnedArrayValue::FromFixed<double>(DataType::DOUBLE,
+                                                 std::vector<double>{1});
+    rows[1024] = OwnedArrayValue::FromFixed<double>(DataType::DOUBLE,
+                                                    std::vector<double>{nan});
+    ScalarTestData<ArrayView> data(std::move(rows));
+    auto params = ScalarReaderBackends()
+                      .Get<ArrayView>("SortedDoubleArray")
+                      .LoadParams({.row_count = 1025});
+    for (int version : {5, 6}) {
+        params[SCALAR_INDEX_ENGINE_VERSION] = version;
+        for (int block : {1024, 1025}) {
+            params["sort_block_rows"] = std::to_string(block);
+            const auto artifact = BuildRows(data, version, params);
+            for (bool mmap : {false, true}) {
+                auto reader =
+                    OpenSortedRows(
+                        MakePackedArtifactBuffer(artifact), params, false, mmap)
+                        ->CreateReader(nullptr);
+                auto& pred =
+                    dynamic_cast<IScalarPredicateReader<double>&>(*reader);
+                auto& nulls = dynamic_cast<INullReader&>(*reader);
+                const double zero = 0;
+                EXPECT_EQ(pred.In(1, &zero).count(), 0);
+                EXPECT_EQ(pred.NotIn(1, &zero).count(), 1025);
+                EXPECT_EQ(pred.Range(zero, CompareOp::GreaterThan).count(), 1);
+                EXPECT_EQ(nulls.IsNull().count(), 0);
+                EXPECT_TRUE(nulls.IsNotNull()[1024]);
+            }
+        }
+    }
+}
+
+TEST(SortedIndexArtifactTest, BlockedArraySizeCountsOnlyComparableElements) {
+    const auto nan = std::numeric_limits<float>::quiet_NaN();
+    const auto inf = std::numeric_limits<float>::infinity();
+    std::vector<float> values(8192, nan);
+    values.insert(values.end(), {2, inf, -inf});
+    const auto row = OwnedArrayValue::FromFixed<float>(DataType::FLOAT, values);
+    ScalarTestData<ArrayView> data({row, row, row});
+    data.validity.reset(1);
+    auto params = ScalarReaderBackends()
+                      .Get<ArrayView>("SortedFloatArray")
+                      .LoadParams({.row_count = 3});
+    params[SCALAR_INDEX_ENGINE_VERSION] = 6;
+    params["sort_block_bytes"] = "65536";
+    const auto artifact = BuildRows(data, 6, params);
+    EXPECT_EQ(artifact.metadata.at("sort_blocks").size(), 1);
+    auto reader =
+        OpenSortedRows(MakePackedArtifactBuffer(artifact), params, true)
+            ->CreateReader(nullptr);
+    auto& pred = dynamic_cast<IScalarPredicateReader<float>&>(*reader);
+    for (float key : {-inf, 2.0f, inf}) {
+        EXPECT_EQ(pred.In(1, &key).count(), 2);
+        EXPECT_EQ(pred.NotIn(1, &key).count(), 0);
+    }
+    EXPECT_TRUE(dynamic_cast<INullReader&>(*reader).IsNull()[1]);
 }
 
 TEST(SortedIndexArtifactTest, BlockedRejectsInvalidBuildConfig) {
