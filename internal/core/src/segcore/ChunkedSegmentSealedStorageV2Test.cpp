@@ -6137,6 +6137,8 @@ TEST(LazyManifest, OrdinaryStructAddedChildRequiresRefreshedManifest) {
     ASSERT_TRUE(segment.HasFieldInLoadedManifest(FieldId(201)));
     ASSERT_FALSE(segment.HasFieldInLoadedManifest(FieldId(202)));
     ASSERT_FALSE(segment.HasFieldInLoadedManifest(FieldId(203)));
+    auto before_refresh =
+        segment.ToPublishedState(segment.CaptureReadSnapshot());
     auto expect_child = [&](int64_t id, int64_t expected) {
         int64_t offset = 0;
         auto result = segment.bulk_subscript(nullptr, FieldId(id), &offset, 1);
@@ -6232,6 +6234,12 @@ TEST(LazyManifest, OrdinaryStructAddedChildRequiresRefreshedManifest) {
     segment.Reopen(&ctx, info);
     EXPECT_TRUE(segment.HasFieldInLoadedManifest(FieldId(202)));
     EXPECT_TRUE(segment.HasFieldInLoadedManifest(FieldId(203)));
+    EXPECT_TRUE(segment.HasFieldInLoadedManifestFromState(*before_refresh,
+                                                          FieldId(201)));
+    EXPECT_FALSE(segment.HasFieldInLoadedManifestFromState(*before_refresh,
+                                                           FieldId(202)));
+    EXPECT_FALSE(segment.HasFieldInLoadedManifestFromState(*before_refresh,
+                                                           FieldId(203)));
     expect_child(201, 11);
     expect_child(202, 12);
 
