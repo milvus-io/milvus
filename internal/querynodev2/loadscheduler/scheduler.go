@@ -102,15 +102,13 @@ type retryState struct {
 // worker. A separate bounded cleanup executor keeps canceled plan destruction
 // out of the dispatch loop and caller locks. The supplied pool remains caller-owned.
 type Scheduler struct {
-	mu           sync.Mutex
-	pool         *conc.Pool[any]
-	maxPending   int
-	maxExecuting int
-	executing    int
-	pending      int
-	closed       bool
-	tasks        map[*task]struct{}
-	ready        taskHeap
+	mu         sync.Mutex
+	pool       *conc.Pool[any]
+	maxPending int
+	pending    int
+	closed     bool
+	tasks      map[*task]struct{}
+	ready      taskHeap
 	// The preferred task stays in ready so cancellation and priority updates
 	// follow the normal queue path. No execution slot is held while draining.
 	exclusive   *task
@@ -129,12 +127,11 @@ type Scheduler struct {
 
 // New starts a scheduler. The pool must enable conc.WithReservation; maxPending
 // bounds preparation, queued plans and cleanup that has not released its plan.
-// maxExecuting limits physical loads from handoff through cleanup, independently of other pool users.
-func New(pool *conc.Pool[any], maxPending, maxExecuting int) *Scheduler {
-	if pool == nil || pool.Changes() == nil || maxPending <= 0 || maxExecuting <= 0 {
-		panic(merr.WrapErrServiceInternalMsg("load scheduler requires a reservation pool and positive preparation and execution limits"))
+func New(pool *conc.Pool[any], maxPending int) *Scheduler {
+	if pool == nil || pool.Changes() == nil || maxPending <= 0 {
+		panic(merr.WrapErrServiceInternalMsg("load scheduler requires a reservation pool and a positive preparation limit"))
 	}
-	s := &Scheduler{pool: pool, maxPending: maxPending, maxExecuting: maxExecuting, tasks: make(map[*task]struct{}), retry: taskHeap{delayed: true}, wake: make(chan struct{}, 1), cleanup: make(chan *task, maxPending), loopDone: make(chan struct{}), cleanupDone: make(chan struct{})}
+	s := &Scheduler{pool: pool, maxPending: maxPending, tasks: make(map[*task]struct{}), retry: taskHeap{delayed: true}, wake: make(chan struct{}, 1), cleanup: make(chan *task, maxPending), loopDone: make(chan struct{}), cleanupDone: make(chan struct{})}
 	go s.run()
 	go s.clean()
 	return s
@@ -378,10 +375,7 @@ func (s *Scheduler) dispatch() bool {
 			}
 		}
 	}
-	var slot *conc.PoolSlot[any]
-	if s.executing < s.maxExecuting {
-		slot, _ = s.pool.TryAcquireSlot()
-	}
+	slot, _ := s.pool.TryAcquireSlot()
 	if slot == nil {
 		if s.pool.IsClosed() {
 			t := heap.Remove(&s.ready, index).(*task)
@@ -464,7 +458,6 @@ func (s *Scheduler) dispatch() bool {
 		slot.Release()
 		s.cleanupLocked(t, err)
 	} else {
-		s.executing++
 		s.drain.Add(1)
 		go s.observeStart(t, future)
 	}
@@ -505,7 +498,6 @@ func (s *Scheduler) observeStart(t *task, future *conc.Future[any]) {
 		if err == nil {
 			err = merr.WrapErrServiceInternalMsg("load pool worker exited before starting the task")
 		}
-		// Keep the execution slot until failed-start cleanup finishes.
 		t.err = err
 	}
 	s.mu.Unlock()
@@ -649,9 +641,6 @@ func invoke(ctx context.Context, phase string, fn func() error) (err error) {
 }
 
 func (s *Scheduler) removeLocked(t *task) {
-	if t.state == running {
-		s.executing--
-	}
 	t.state = finished
 	delete(s.tasks, t)
 	if t.pending {

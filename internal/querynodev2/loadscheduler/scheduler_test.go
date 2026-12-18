@@ -67,7 +67,7 @@ func (p *testPrepared) Close() {
 func newTestScheduler(t *testing.T, workers, pending int) (*Scheduler, *conc.Pool[any]) {
 	t.Helper()
 	pool := conc.NewPool[any](workers, conc.WithReservation(true))
-	s := New(pool, pending, pool.Cap())
+	s := New(pool, pending)
 	t.Cleanup(func() { s.Close(); pool.Release() })
 	return s, pool
 }
@@ -434,7 +434,7 @@ func TestPreHandlerFailureKeepsWindowUntilCleanupAndJoins(t *testing.T) {
 		panic("worker initialization failed")
 	}))
 	defer pool.Release()
-	s := New(pool, 1, pool.Cap())
+	s := New(pool, 1)
 	cleanupEntered := make(chan struct{})
 	finishCleanup := make(chan struct{})
 	var closed, completed, released atomic.Int32
@@ -480,7 +480,7 @@ func TestPreHandlerFailureKeepsWindowUntilCleanupAndJoins(t *testing.T) {
 func TestPreHandlerGoexitStillCleansTask(t *testing.T) {
 	pool := conc.NewPool[any](1, conc.WithReservation(true), conc.WithPreHandler(runtime.Goexit))
 	defer pool.Release()
-	s := New(pool, 1, pool.Cap())
+	s := New(pool, 1)
 	var closed atomic.Int32
 	_, done := submit(t, s, 0, &testPrepared{close: func() { closed.Add(1) }})
 	require.ErrorIs(t, receive(t, done), merr.ErrServiceInternal)
@@ -662,11 +662,8 @@ func TestExecuteGoexitReportsFailure(t *testing.T) {
 	require.ErrorIs(t, receive(t, done), merr.ErrServiceInternal)
 }
 
-func TestExecutionLimitLeavesSharedWorkersAvailable(t *testing.T) {
-	pool := conc.NewPool[any](2, conc.WithReservation(true))
-	defer pool.Release()
-	s := New(pool, 2, 1)
-	defer s.Close()
+func TestDispatchUsesNewCapacityAfterPoolResize(t *testing.T) {
+	s, pool := newTestScheduler(t, 1, 2)
 	started, release := make(chan struct{}), make(chan struct{})
 	_, first := submit(t, s, 0, &testPrepared{execute: func(ctx context.Context) error {
 		close(started)
@@ -684,12 +681,10 @@ func TestExecutionLimitLeavesSharedWorkersAvailable(t *testing.T) {
 		defer s.mu.Unlock()
 		return s.poolBlocked != nil && h.task.state == waiting
 	}, time.Second, time.Millisecond)
-	slot, ok := pool.TryAcquireSlot()
-	require.True(t, ok)
-	slot.Release()
+	require.NoError(t, pool.Resize(2))
+	require.NoError(t, receive(t, second))
 	close(release)
 	require.NoError(t, receive(t, first))
-	require.NoError(t, receive(t, second))
 }
 
 type byteRefusal struct{ error }
@@ -701,7 +696,7 @@ type byteAdmission struct{ testAdmission }
 func (*byteAdmission) InflightAfterRelease() (uint64, bool) { return 3, true }
 
 func TestReleasePromotesOnlyOneByteWaiter(t *testing.T) {
-	s, _ := newTestScheduler(t, 2, 5)
+	s, pool := newTestScheduler(t, 2, 5)
 	block := make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(block) })
 	defer unblock()
@@ -735,9 +730,13 @@ func TestReleasePromotesOnlyOneByteWaiter(t *testing.T) {
 	s.retryBytesLocked(4)
 	s.retryBytesLocked(4)
 	pending := s.retry.Len()
-	s.maxExecuting = 0
 	s.mu.Unlock()
 	require.Equal(t, 3, pending)
+	// Keep the promoted task queued while inspecting the release notification.
+	slot, ok := pool.TryAcquireSlot()
+	require.True(t, ok)
+	defer slot.Release()
+	require.NoError(t, pool.Resize(1))
 	unblock()
 	require.NoError(t, <-done)
 	require.Eventually(t, func() bool {

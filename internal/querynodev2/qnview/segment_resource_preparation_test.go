@@ -96,7 +96,7 @@ func (p *asyncResourcePreparer) PrepareRead(context.Context, TransformSegment, s
 func setupAsyncResourceTest(t *testing.T, p *asyncResourcePreparer, window int) (*resourceTestFixture, *conc.Pool[any]) {
 	f := setupResourceTest(t, nil)
 	pool := conc.NewPool[any](1, conc.WithReservation(true))
-	scheduler := loadscheduler.New(pool, window, pool.Cap())
+	scheduler := loadscheduler.New(pool, window)
 	old := f.manager
 	f.manager = NewSegmentResourceManager(t.Context(), old.scheduler, old.loader, old.metadata, old.buffer, old.collections, old.openManifest, WithPhysicalLoadScheduler(scheduler, p))
 	t.Cleanup(func() {
@@ -726,7 +726,7 @@ func TestMetadataFailureYieldsPreparationPermit(t *testing.T) {
 	runResourceSchedulingTest(t, "failed metadata fetch yields before another binding", func(t *testing.T, f *resourceSchedulingFixture) {
 		pool := conc.NewPool[any](1, conc.WithReservation(true))
 		defer pool.Release()
-		scheduler := loadscheduler.New(pool, 1, pool.Cap())
+		scheduler := loadscheduler.New(pool, 1)
 		defer scheduler.Close()
 		f.r.manager.physicalScheduler = scheduler
 		f.addBinding(2)

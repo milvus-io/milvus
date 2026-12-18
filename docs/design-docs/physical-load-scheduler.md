@@ -74,12 +74,11 @@ Submit. After Submit it remains occupied until the execution closure actually
 starts, including the pool preHandler interval. Failed startup therefore cannot
 create unlimited unaccounted cleanup.
 
-Each QN limits concurrent physical loads to its CPU count at startup (minimum
-one). This bounds concurrent column reads even when the byte limit is idle.
-The limit covers worker startup through cleanup. Other pool users can still
-use the remaining workers. Pool slots are acquired through the same
-capacity gate used by legacy pool callers, so capacity cannot be inferred from a
-separate, stale count of idle workers. Resize and slot release notify dispatch.
+Physical loads compete with legacy callers for all slots in the shared Go
+LoadPool. Its capacity is the CPU count times `common.threadCoreCoefficient.middlePriority`.
+Resizing the pool or releasing a slot wakes the dispatcher. Shrinking the pool
+leaves running tasks in place and blocks new reservations until capacity is
+available. Each load still passes the byte limit and resource checks.
 
 Larger preparation_priority values run first; equal priorities preserve enqueue
 order. After eight priority attempts, the oldest eligible task gets a turn.
@@ -149,7 +148,7 @@ segment IDs, raw priority integers, paths and error strings are not metric label
 | `physical_load_scheduler / admission` | Each actual Admit call. Retriable capacity refusals use `not_ready`; cancellation and other failures retain their existing outcome categories. |
 | `physical_load_scheduler / worker` | Actual execution closure entry through cleanup and reservation release; absent for preHandler failures and queued cancellations. |
 | `physical_load_scheduler / cleanup` | Prepared.Close through completion callback and admission release, including tasks that never execute. |
-| `physical_load_scheduler / pool_blocked` | Scheduler interval beginning when the physical load limit or shared pool prevents dispatch, ending when a slot is acquired, no eligible task remains, or the scheduler closes. This is not per-task pool waiting. |
+| `physical_load_scheduler / pool_blocked` | Scheduler interval beginning when the shared LoadPool has no available slot, ending when a slot is acquired, no eligible task remains, or the scheduler closes. This is not per-task pool waiting. |
 
 Queue retries do not restart queue or total timers. Active timers cover unfinished
 work, while completed histograms alone cannot show a permanently blocked task.

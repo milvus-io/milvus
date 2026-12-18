@@ -105,7 +105,7 @@ func TestMetricsRetryAndWorkerCleanup(t *testing.T) {
 func TestMetricsStartupFailureAndClose(t *testing.T) {
 	pool := conc.NewPool[any](1, conc.WithReservation(true), conc.WithConcealPanic(true), conc.WithPreHandler(func() { panic("startup") }))
 	defer pool.Release()
-	s := New(pool, 2, pool.Cap())
+	s := New(pool, 2)
 	worker := metricCount(t, "worker", "success") + metricCount(t, "worker", "error")
 	queued := metricCount(t, "queue_high", "error")
 	_, done := submit(t, s, 0, &testPrepared{})
