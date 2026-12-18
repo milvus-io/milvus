@@ -123,28 +123,6 @@ func (d *Decoder) Layout() Layout {
 	return d.layout
 }
 
-// ReadLayout supports callers that only need the projected layout.
-func ReadLayout(scope Layout, stored *arrow.Schema, task *schemapb.CollectionSchema) (Layout, error) {
-	d, err := NewDecoder(scope, stored, task)
-	if err != nil {
-		return Layout{}, err
-	}
-	return d.Layout(), nil
-}
-
-// Decode handles a standalone record. File readers should reuse NewDecoder.
-func Decode(l Layout, record arrow.Record) ([]Row, error) {
-	_, columns, err := columnIDs(record.Schema())
-	if err != nil {
-		return nil, err
-	}
-	d, err := newDecoder(l, record.Schema(), columns)
-	if err != nil {
-		return nil, err
-	}
-	return d.Decode(record)
-}
-
 // Decode returns owned values. No returned PK, string or array aliases the record.
 func (d *Decoder) Decode(record arrow.Record) ([]Row, error) {
 	schema := record.Schema()

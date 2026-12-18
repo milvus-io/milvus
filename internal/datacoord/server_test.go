@@ -1710,15 +1710,16 @@ func TestManualCompaction(t *testing.T) {
 			return req.GetCollectionID() == 1 && req.GetL0Compaction()
 		})).Return(1, nil)
 
-		mockHandler := compaction.NewMockCompactionInspector(t)
-		mockHandler.EXPECT().GetCompactionTasksNumBySignalID(mock.Anything).Return(1)
-		svr.compactionInspector = mockHandler
+		svr.compactionTaskMeta = ctask.NewCompactionTaskMetaOverCatalog(nil)
+		svr.compactionTaskMeta.CompactionTasks[1] = map[int64]*datapb.CompactionTask{10: {TriggerID: 1, PlanID: 10}}
 		resp, err := svr.ManualCompaction(context.TODO(), &milvuspb.ManualCompactionRequest{
 			CollectionID: 1,
 			Timetravel:   1,
 			L0Compaction: true,
 		})
 		assert.NoError(t, err)
+		assert.EqualValues(t, 1, resp.GetCompactionID())
+		assert.EqualValues(t, 1, resp.GetCompactionPlanCount())
 		assert.Equal(t, commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
 	})
 

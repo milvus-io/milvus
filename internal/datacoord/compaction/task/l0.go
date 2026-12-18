@@ -536,8 +536,9 @@ func (t *L0CompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, err
 		if enabled {
 			inputs := typeutil.NewUniqueSet(taskProto.GetInputSegments()...)
 			part := taskProto.GetPartitionID()
-			holes := t.meta.SelectSegments(t.context(), meta.WithCollection(taskProto.GetCollectionID()), meta.WithChannel(taskProto.GetChannel()), meta.SegmentFilterFunc(func(s *meta.SegmentInfo) bool {
-				return s.GetLevel() == datapb.SegmentLevel_L0 && meta.IsSegmentHealthy(s) && !inputs.Contain(s.GetID()) &&
+			holes := t.meta.SelectSegments(t.context(), meta.WithChannel(taskProto.GetChannel()), meta.SegmentFilterFunc(func(s *meta.SegmentInfo) bool {
+				return s.GetCollectionID() == taskProto.GetCollectionID() && s.GetLevel() == datapb.SegmentLevel_L0 &&
+					meta.IsSegmentHealthy(s) && !inputs.Contain(s.GetID()) &&
 					(part == common.AllPartitionsID || s.GetPartitionID() == common.AllPartitionsID || part == s.GetPartitionID()) &&
 					(s.GetIsImporting() || meta.SegmentEffectiveTs(s.SegmentInfo) <= taskProto.GetL0DispatchThrough())
 			}))

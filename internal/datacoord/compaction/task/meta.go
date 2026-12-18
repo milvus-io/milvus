@@ -145,6 +145,12 @@ func (csm *CompactionTaskMeta) GetCompactionTasksByCollection(collectionID int64
 	return res
 }
 
+func (csm *CompactionTaskMeta) CountCompactionTasksByTriggerID(triggerID int64) int {
+	csm.RLock()
+	defer csm.RUnlock()
+	return len(csm.CompactionTasks[triggerID])
+}
+
 func (csm *CompactionTaskMeta) GetCompactionTasksByTriggerID(triggerID int64) []*datapb.CompactionTask {
 	csm.RLock()
 	defer csm.RUnlock()

@@ -33,12 +33,12 @@ import (
 )
 
 func TestL0ProcessReturnsCheckedNoMatchTargets(t *testing.T) {
-	task := &LevelZeroCompactionTask{BinlogIO: io.NewBinlogIO(nil), plan: &datapb.CompactionPlan{Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, IsPrimaryKey: true, DataType: schemapb.DataType_Int64}}}}}
+	task := &LevelZeroCompactionTask{BinlogIO: io.NewBinlogIO(nil), compactionParams: compaction.GenParams(), plan: &datapb.CompactionPlan{SegmentBinlogs: []*datapb.CompactionSegmentBinlogs{{CollectionID: 100}}, Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, IsPrimaryKey: true, DataType: schemapb.DataType_Int64}}}}}
 	deletes := mockey.Mock(compaction.ComposeDeleteDataFromSegments).Return(storage.NewDeleteData([]storage.PrimaryKey{storage.NewInt64PrimaryKey(1)}, []uint64{100}), nil).Build()
 	defer deletes.UnPatch()
-	batch := mockey.Mock(getMaxBatchSize).Return(2).Build()
+	batch := mockey.Mock(getMaxBatchSize).To(func(targets []l0Target, _ map[int64]l0ScopeBudget, _, _ uint64) int { return min(2, len(targets)) }).Build()
 	defer batch.UnPatch()
-	bloom := mockey.Mock((*LevelZeroCompactionTask).loadBF).To(func(_ *LevelZeroCompactionTask, _ context.Context, targets []*datapb.CompactionSegmentBinlogs) (map[int64]*pkoracle.BloomFilterSet, error) {
+	bloom := mockey.Mock((*LevelZeroCompactionTask).loadBF).To(func(_ *LevelZeroCompactionTask, _ context.Context, targets []l0Target) (map[int64]*pkoracle.BloomFilterSet, error) {
 		out := make(map[int64]*pkoracle.BloomFilterSet)
 		for _, target := range targets {
 			out[target.GetSegmentID()] = pkoracle.NewBloomFilterSet()
@@ -46,28 +46,29 @@ func TestL0ProcessReturnsCheckedNoMatchTargets(t *testing.T) {
 		return out, nil
 	}).Build()
 	defer bloom.UnPatch()
-	write := mockey.Mock((*LevelZeroCompactionTask).splitAndWrite).To(func(_ *LevelZeroCompactionTask, _ context.Context, _ *storage.DeleteData, targets map[int64]*pkoracle.BloomFilterSet) ([]*datapb.CompactionSegment, error) {
+	write := mockey.Mock((*LevelZeroCompactionTask).distributeDeletes).To(func(_ *LevelZeroCompactionTask, _ context.Context, _ *storage.DeleteData, targets map[int64]*pkoracle.BloomFilterSet, out map[int64]*l0Output, _ schemapb.DataType) error {
 		if _, exists := targets[20]; exists {
-			return []*datapb.CompactionSegment{{SegmentID: 20, Deltalogs: []*datapb.FieldBinlog{{FieldID: 100}}}}, nil
+			out[20].addLog(&datapb.Binlog{LogID: 30, EntriesNum: 1})
 		}
-		return nil, nil
+		return nil
 	}).Build()
 	defer write.UnPatch()
-	results, err := task.process(t.Context(), 0, []*datapb.CompactionSegmentBinlogs{{SegmentID: 20}, {SegmentID: 21}, {SegmentID: 22}}, nil)
+	results, err := task.process(t.Context(), []*datapb.CompactionSegmentBinlogs{{SegmentID: 20}, {SegmentID: 21}, {SegmentID: 22}}, []*datapb.CompactionSegmentBinlogs{{Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogPath: "input"}}}}}})
 	require.NoError(t, err)
 	byID := make(map[int64]*datapb.CompactionSegment)
 	for _, result := range results {
 		byID[result.GetSegmentID()] = result
 	}
 	require.Len(t, byID, 3)
+	require.Equal(t, 1, deletes.Times())
 	require.NotEmpty(t, byID[20].GetDeltalogs())
 	require.Empty(t, byID[21].GetDeltalogs())
 	require.Empty(t, byID[22].GetDeltalogs())
 	write.UnPatch()
 	failure := merr.WrapErrServiceUnavailableMsg("injected delta write failure")
-	failed := mockey.Mock((*LevelZeroCompactionTask).splitAndWrite).Return(nil, failure).Build()
+	failed := mockey.Mock((*LevelZeroCompactionTask).distributeDeletes).Return(failure).Build()
 	defer failed.UnPatch()
-	results, err = task.process(t.Context(), 0, []*datapb.CompactionSegmentBinlogs{{SegmentID: 20}}, nil)
+	results, err = task.process(t.Context(), []*datapb.CompactionSegmentBinlogs{{SegmentID: 20}}, []*datapb.CompactionSegmentBinlogs{{Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogPath: "input"}}}}}})
 	require.ErrorIs(t, err, failure)
 	require.Empty(t, results, "failure must not certify no-match targets")
 }

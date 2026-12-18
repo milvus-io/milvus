@@ -381,7 +381,7 @@ func (m *CompactionTriggerManager) ManualTrigger(ctx context.Context, req *milvu
 	if len(events) > 0 {
 		for triggerType, views := range events {
 			submitted, submitErr := m.notify(ctx, triggerType, views, false)
-			if submitErr != nil && ctx.Err() == nil {
+			if submitErr != nil && !submitted && ctx.Err() == nil {
 				return triggerID, submitErr
 			}
 			if submitted {
@@ -492,9 +492,12 @@ func (m *CompactionTriggerManager) notify(ctx context.Context, eventType policy.
 				case policy.TriggerTypeLevelZeroViewChange, policy.TriggerTypeLevelZeroViewIDLE, policy.TriggerTypeLevelZeroViewManual:
 					if submitErr := m.SubmitL0ViewToScheduler(ctx, outView); submitErr == nil {
 						enqueued = true
-					} else if eventType == policy.TriggerTypeLevelZeroViewManual && outView.(*view.LevelZeroCompactionView).DispatchThrough != 0 {
-						// Never acknowledge a partial manual snapshot or submit past a gap.
-						return enqueued, submitErr
+					} else if eventType == policy.TriggerTypeLevelZeroViewManual {
+						err = submitErr
+						if outView.(*view.LevelZeroCompactionView).DispatchThrough != 0 {
+							// Stop at the first gap. Earlier plans still belong to this trigger.
+							return enqueued, err
+						}
 					}
 				case policy.TriggerTypeClustering:
 					if m.SubmitClusteringViewToScheduler(ctx, outView) {
@@ -516,7 +519,7 @@ func (m *CompactionTriggerManager) notify(ctx context.Context, eventType policy.
 			}
 		}
 	}
-	return enqueued, nil
+	return enqueued, err
 }
 
 func (m *CompactionTriggerManager) SubmitL0ViewToScheduler(ctx context.Context, cv view.CompactionView) error {

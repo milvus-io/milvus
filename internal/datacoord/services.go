@@ -1395,7 +1395,16 @@ func (s *Server) ManualCompaction(ctx context.Context, req *milvuspb.ManualCompa
 		return resp, nil
 	}
 
-	taskCnt := s.compactionInspector.GetCompactionTasksNumBySignalID(id)
+	var taskCnt int
+	if req.GetL0Compaction() && req.GetTargetSize() == 0 {
+		// A submitted prefix may already be running, finished, or temporarily
+		// outside the queue during scheduling.
+		if id > 0 {
+			taskCnt = s.compactionTaskMeta.CountCompactionTasksByTriggerID(id)
+		}
+	} else {
+		taskCnt = s.compactionInspector.GetCompactionTasksNumBySignalID(id)
+	}
 	if taskCnt == 0 {
 		resp.CompactionID = -1
 		resp.CompactionPlanCount = 0

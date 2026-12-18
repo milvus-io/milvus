@@ -153,7 +153,11 @@ func (s *LevelZeroCompactionTaskSuite) TestGetMaxBatchSize() {
 			paramtable.Get().Save(maxSizeK, test.batchSizeLimit)
 			defer paramtable.Get().Reset(maxSizeK)
 
-			actual := getMaxBatchSize(test.baseMem, test.memLimit)
+			targets := make([]l0Target, 12)
+			for i := range targets {
+				targets[i].bfBytes = int64(test.baseMem)
+			}
+			actual := getMaxBatchSize(targets, nil, uint64(test.memLimit), 0)
 			s.Equal(test.expected, actual)
 		})
 	}
@@ -228,7 +232,7 @@ func (s *LevelZeroCompactionTaskSuite) TestProcessUploadByCheckFail() {
 		},
 	}
 
-	segments, err := s.task.process(context.Background(), 2, targetSegments, l0Segments)
+	segments, err := s.task.process(context.Background(), targetSegments, l0Segments)
 	s.Error(err)
 	s.Empty(segments)
 }
@@ -321,7 +325,7 @@ func (s *LevelZeroCompactionTaskSuite) TestCompactLinear() {
 		return s.Level == datapb.SegmentLevel_L1
 	})
 
-	segments, err := s.task.process(context.Background(), 1, targetSegments, l0Segments)
+	segments, err := s.task.process(context.Background(), targetSegments, l0Segments)
 	s.NoError(err)
 	s.NotEmpty(segments)
 	s.Equal(2, len(segments))
@@ -412,7 +416,7 @@ func (s *LevelZeroCompactionTaskSuite) TestCompactBatch() {
 		return s.Level == datapb.SegmentLevel_L1
 	})
 
-	segments, err := s.task.process(context.TODO(), 2, targetSegments, l0Segments)
+	segments, err := s.task.process(context.TODO(), targetSegments, l0Segments)
 	s.NoError(err)
 	s.NotEmpty(segments)
 	s.Equal(2, len(segments))
@@ -584,6 +588,19 @@ func (s *LevelZeroCompactionTaskSuite) TestSplitAndWriteV3ReturnsDeltaSummaryWit
 	s.Equal(path.Join(basePath, "_delta", "200"), segments[0].GetDeltalogs()[0].GetBinlogs()[0].GetLogPath())
 }
 
+func (s *LevelZeroCompactionTaskSuite) loadTargetBF(segments []*datapb.CompactionSegmentBinlogs) (map[int64]*pkoracle.BloomFilterSet, error) {
+	ctx := s.T().Context()
+	pk, err := typeutil.GetPrimaryFieldSchema(s.task.plan.GetSchema())
+	if err != nil {
+		return nil, err
+	}
+	targets, err := s.task.resolveTargets(ctx, segments, pk.GetFieldID())
+	if err != nil {
+		return nil, err
+	}
+	return s.task.loadBF(ctx, targets)
+}
+
 func (s *LevelZeroCompactionTaskSuite) TestLoadBF() {
 	plan := &datapb.CompactionPlan{
 		PlanID: 19530,
@@ -619,7 +636,7 @@ func (s *LevelZeroCompactionTaskSuite) TestLoadBF() {
 	cm.EXPECT().MultiRead(mock.Anything, mock.Anything).Return([][]byte{sw.GetBuffer()}, nil)
 	s.task.cm = cm
 
-	bfs, err := s.task.loadBF(context.Background(), plan.SegmentBinlogs)
+	bfs, err := s.loadTargetBF(plan.SegmentBinlogs)
 	s.NoError(err)
 
 	s.Len(bfs, 1)
@@ -651,10 +668,12 @@ func (s *LevelZeroCompactionTaskSuite) TestLoadBFManifestMissingBloomFilterFails
 	}
 
 	s.task.plan = plan
+	patchSize := mockey.Mock((*packed.StatsResolver).BloomFilterMemorySize).Return(int64(0), nil).Build()
+	defer patchSize.UnPatch()
 	patchStats := mockey.Mock((*packed.StatsResolver).BloomFilterPaths).Return(nil, nil).Build()
 	defer patchStats.UnPatch()
 
-	_, err := s.task.loadBF(context.Background(), plan.SegmentBinlogs)
+	_, err := s.loadTargetBF(plan.SegmentBinlogs)
 	s.Error(err)
 	s.Contains(err.Error(), "missing bloom filter stats")
 }
@@ -685,7 +704,7 @@ func (s *LevelZeroCompactionTaskSuite) TestFailed() {
 
 		s.task.plan = plan
 
-		_, err := s.task.loadBF(context.Background(), plan.SegmentBinlogs)
+		_, err := s.loadTargetBF(plan.SegmentBinlogs)
 		s.Error(err)
 	})
 
@@ -751,14 +770,14 @@ func (s *LevelZeroCompactionTaskSuite) TestLoadBFWithDecompression() {
 			Data: []int64{1, 2, 3, 4, 5},
 		}
 		sw := &storage.StatsWriter{}
-		err := sw.GenerateByData(common.RowIDField, schemapb.DataType_Int64, data)
+		err := sw.GenerateByData(1, schemapb.DataType_Int64, data)
 		s.NoError(err)
 
 		cm := mocks.NewChunkManager(s.T())
 		cm.EXPECT().MultiRead(mock.Anything, mock.Anything).Return([][]byte{sw.GetBuffer()}, nil)
 		s.task.cm = cm
 
-		bfs, err := s.task.loadBF(context.Background(), plan.SegmentBinlogs)
+		bfs, err := s.loadTargetBF(plan.SegmentBinlogs)
 		s.NoError(err)
 		s.Len(bfs, 1)
 		s.Contains(bfs, int64(300))
@@ -818,10 +837,10 @@ func (s *LevelZeroCompactionTaskSuite) TestLoadBFWithDecompression() {
 			Data: []int64{4, 5, 6},
 		}
 		sw1 := &storage.StatsWriter{}
-		err := sw1.GenerateByData(common.RowIDField, schemapb.DataType_Int64, data1)
+		err := sw1.GenerateByData(1, schemapb.DataType_Int64, data1)
 		s.NoError(err)
 		sw2 := &storage.StatsWriter{}
-		err = sw2.GenerateByData(common.RowIDField, schemapb.DataType_Int64, data2)
+		err = sw2.GenerateByData(1, schemapb.DataType_Int64, data2)
 		s.NoError(err)
 
 		cm := mocks.NewChunkManager(s.T())
@@ -829,7 +848,7 @@ func (s *LevelZeroCompactionTaskSuite) TestLoadBFWithDecompression() {
 		cm.EXPECT().MultiRead(mock.Anything, mock.Anything).Return([][]byte{sw2.GetBuffer()}, nil).Once()
 		s.task.cm = cm
 
-		bfs, err := s.task.loadBF(context.Background(), plan.SegmentBinlogs)
+		bfs, err := s.loadTargetBF(plan.SegmentBinlogs)
 		s.NoError(err)
 		s.Len(bfs, 2)
 		s.Contains(bfs, int64(301))
@@ -866,11 +885,9 @@ func (s *LevelZeroCompactionTaskSuite) TestLoadBFWithDecompression() {
 		// Expect no calls since there are no stats log paths
 		s.task.cm = cm
 
-		bfs, err := s.task.loadBF(context.Background(), plan.SegmentBinlogs)
-		s.NoError(err)
-		s.Len(bfs, 1)
-		s.Contains(bfs, int64(303))
-		// Bloom filter should be empty since no stats were loaded
+		bfs, err := s.loadTargetBF(plan.SegmentBinlogs)
+		s.ErrorContains(err, "missing bloom filter stats")
+		s.Empty(bfs)
 	})
 
 	s.Run("verify root path parameter usage", func() {
@@ -913,7 +930,7 @@ func (s *LevelZeroCompactionTaskSuite) TestLoadBFWithDecompression() {
 			Data: []int64{1, 2, 3},
 		}
 		sw := &storage.StatsWriter{}
-		err := sw.GenerateByData(common.RowIDField, schemapb.DataType_Int64, data)
+		err := sw.GenerateByData(1, schemapb.DataType_Int64, data)
 		s.NoError(err)
 
 		cm := mocks.NewChunkManager(s.T())
@@ -923,9 +940,35 @@ func (s *LevelZeroCompactionTaskSuite) TestLoadBFWithDecompression() {
 		})).Return([][]byte{sw.GetBuffer()}, nil)
 		s.task.cm = cm
 
-		bfs, err := s.task.loadBF(context.Background(), plan.SegmentBinlogs)
+		bfs, err := s.loadTargetBF(plan.SegmentBinlogs)
 		s.NoError(err)
 		s.Len(bfs, 1)
 		s.Contains(bfs, int64(304))
 	})
+}
+
+// Run the legacy single-batch cases through the shared dispatch path.
+func (t *LevelZeroCompactionTask) splitAndWrite(ctx context.Context, data *storage.DeleteData, bfs map[int64]*pkoracle.BloomFilterSet) ([]*datapb.CompactionSegment, error) {
+	targets := make([]*datapb.CompactionSegmentBinlogs, 0, len(bfs))
+	for id := range bfs {
+		target := &datapb.CompactionSegmentBinlogs{SegmentID: id, PartitionID: 1, CollectionID: 1}
+		for _, seg := range t.plan.GetSegmentBinlogs() {
+			if seg.GetSegmentID() == id {
+				target = seg
+			}
+		}
+		targets = append(targets, target)
+	}
+	if len(t.plan.SegmentBinlogs) == 0 {
+		t.plan.SegmentBinlogs = targets
+	}
+	patchPaths := mockey.Mock((*packed.StatsResolver).BloomFilterPaths).Return([]string{"stats/10"}, nil).Build()
+	defer patchPaths.UnPatch()
+	patchSize := mockey.Mock((*packed.StatsResolver).BloomFilterMemorySize).Return(int64(128), nil).Build()
+	defer patchSize.UnPatch()
+	patch := mockey.Mock((*LevelZeroCompactionTask).loadBF).Return(bfs, nil).Build()
+	defer patch.UnPatch()
+	reader := mockey.Mock(compaction.ComposeDeleteDataFromSegments).Return(data, nil).Build()
+	defer reader.UnPatch()
+	return t.process(ctx, targets, []*datapb.CompactionSegmentBinlogs{{PartitionID: common.AllPartitionsID, Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogPath: "test"}}}}}})
 }

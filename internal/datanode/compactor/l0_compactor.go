@@ -22,6 +22,7 @@ import (
 	"math"
 	"slices"
 	"sync"
+	"unsafe"
 
 	"github.com/samber/lo"
 	"go.opentelemetry.io/otel"
@@ -167,22 +168,41 @@ func (t *LevelZeroCompactionTask) Compact() (*datapb.CompactionPlanResult, error
 	return result, nil
 }
 
-// BatchSize refers to the L1/L2 segments count that in one batch, batchSize controls the expansion ratio
-// of deltadata in memory.
-func getMaxBatchSize(baseMemSize, memLimit float64) int {
-	batchSize := 1
-	if memLimit > baseMemSize {
-		batchSize = int(memLimit / baseMemSize)
-	}
+// A target needs both the stats paths and their size. Keep only those values
+// from a V3 manifest so loading the batch does not have to reopen it.
+type l0Target struct {
+	*datapb.CompactionSegmentBinlogs
+	paths   []string
+	bfBytes int64
+}
 
-	maxSizeLimit := paramtable.Get().DataNodeCfg.L0CompactionMaxBatchSize.GetAsInt()
-	// Set batch size to maxSizeLimit if it is larger than maxSizeLimit.
-	// When maxSizeLimit <= 0, it means no limit.
-	if maxSizeLimit > 0 && batchSize > maxSizeLimit {
-		return maxSizeLimit
-	}
+type l0ScopeBudget struct {
+	deletes, updates uint64
+	probeKeys        uint64
+}
 
-	return batchSize
+// Only one probe's hit masks are live at a time. Both output buffers may
+// survive until the end of the batch, even across input files.
+func (b l0ScopeBudget) targetBytes(all l0ScopeBudget, limit uint64) uint64 {
+	return max(b.probeKeys, all.probeKeys) +
+		min(b.deletes+all.deletes, limit) + min(b.updates+all.updates, limit)
+}
+
+func getMaxBatchSize(targets []l0Target, budgets map[int64]l0ScopeBudget, available, limit uint64) int {
+	if maxBatch := paramtable.Get().DataNodeCfg.L0CompactionMaxBatchSize.GetAsInt(); maxBatch > 0 && len(targets) > maxBatch {
+		targets = targets[:maxBatch]
+	}
+	all := budgets[common.AllPartitionsID]
+	for i, target := range targets {
+		// Unknown BF sizes are not free. Isolate them and allow a single
+		// oversized target, as the output estimates assume every key hits.
+		cost := budgets[target.GetPartitionID()].targetBytes(all, limit)
+		if target.bfBytes <= 0 || cost > available || uint64(target.bfBytes) > available-cost {
+			return max(i, 1)
+		}
+		available -= cost + uint64(target.bfBytes)
+	}
+	return len(targets)
 }
 
 // Each target owns two independent buffers for the lifetime of its input scan.
@@ -344,18 +364,50 @@ func (t *LevelZeroCompactionTask) process(ctx context.Context, targetSegments []
 	if err != nil {
 		return nil, err
 	}
-	// Legacy input metadata may omit the memory size.
-	var deleteBytes int64
-	for _, data := range deletes {
-		deleteBytes += data.Size()
+	// Charge decoded inputs once for the whole task. A legacy DELETE may
+	// have only a compressed log size in its metadata.
+	budgets := make(map[int64]l0ScopeBudget, len(deletes))
+	var resident uint64
+	for part, data := range deletes {
+		if len(data.Pks) == 0 {
+			continue
+		}
+		size := uint64(data.Size())
+		resident += size
+		budgets[part] = l0ScopeBudget{deletes: size, probeKeys: uint64(len(data.Pks))}
 	}
-	batchSize := getMaxBatchSize(float64(max(inputBytes, deleteBytes, 1)), memLimit)
-	var results []*datapb.CompactionSegment
-	for begin := 0; begin < len(targetSegments); begin += batchSize {
+	for _, d := range updates {
+		b := budgets[d.Layout.PartitionID]
+		b.updates += uint64(d.bytes)
+		b.probeKeys = max(b.probeKeys, uint64(len(d.keys)))
+		budgets[d.Layout.PartitionID] = b
+		resident += uint64(d.bytes) + uint64(len(d.keys))*uint64(unsafe.Sizeof(storage.PrimaryKey(nil))) +
+			uint64(len(d.offsets))*uint64(unsafe.Sizeof(int(0)))
+	}
+	results := make([]*datapb.CompactionSegment, 0, len(targetSegments))
+	if len(budgets) == 0 {
+		// EOF validation succeeded, but every assignment was dropped.
+		for _, target := range targetSegments {
+			results = append(results, &datapb.CompactionSegment{SegmentID: target.GetSegmentID(), Channel: t.plan.GetChannel(),
+				Stats: buildCompactionOutputStats(nil, nil, nil, 0)})
+		}
+		return results, nil
+	}
+	if float64(resident) >= memLimit {
+		return nil, merr.Wrapf(merr.ErrServiceMemoryLimitExceeded, "decoded L0 inputs require %d bytes, limit %.0f", resident, memLimit)
+	}
+	targets, err := t.resolveTargets(ctx, targetSegments, pkField.GetFieldID())
+	if err != nil {
+		return nil, err
+	}
+	available := uint64(memLimit) - resident
+	for len(targets) > 0 {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		batch := targetSegments[begin:min(begin+batchSize, len(targetSegments))]
+		n := getMaxBatchSize(targets, budgets, available, t.compactionParams.BinLogMaxSize)
+		batch := targets[:n]
+		targets = targets[n:]
 		bfs, err := t.loadBF(ctx, batch)
 		if err != nil {
 			return nil, err
@@ -364,7 +416,7 @@ func (t *LevelZeroCompactionTask) process(ctx context.Context, targetSegments []
 		scoped := map[int64]map[int64]*pkoracle.BloomFilterSet{common.AllPartitionsID: bfs}
 		for _, target := range batch {
 			id, part := target.GetSegmentID(), target.GetPartitionID()
-			outputs[id] = newL0Output(target, t.plan.GetChannel())
+			outputs[id] = newL0Output(target.CompactionSegmentBinlogs, t.plan.GetChannel())
 			if scoped[part] == nil {
 				scoped[part] = make(map[int64]*pkoracle.BloomFilterSet)
 			}
@@ -455,11 +507,13 @@ type l0UpdateBatch struct {
 	keys    []storage.PrimaryKey
 	offsets []int
 	fields  map[int64]deltacodec.Field
+	bytes   int64
 }
 
 func prepareL0Updates(d storage.MutationDelta) *l0UpdateBatch {
 	b := &l0UpdateBatch{
 		MutationDelta: d,
+		bytes:         d.MemorySize(),
 		offsets:       make([]int, len(d.Rows)+1),
 		fields:        make(map[int64]deltacodec.Field, len(d.Layout.Fields)),
 	}
@@ -471,7 +525,7 @@ func prepareL0Updates(d storage.MutationDelta) *l0UpdateBatch {
 	}
 	b.keys = make([]storage.PrimaryKey, 0, b.offsets[len(d.Rows)])
 	for i, row := range d.Rows {
-		b.keys = append(b.keys, storage.ParseIDs2PrimaryKeys(row.PrimaryKeys)...)
+		b.keys = storage.AppendPrimaryKeys(b.keys, row.PrimaryKeys)
 		// The reader transferred ownership. Retain just the BF representation.
 		b.Rows[i].PrimaryKeys = nil
 	}
@@ -573,49 +627,80 @@ func (t *LevelZeroCompactionTask) deltaPath(segment *datapb.CompactionSegmentBin
 	return metautil.BuildDeltaLogPath(t.compactionParams.StorageConfig.GetRootPath(), segment.GetCollectionID(), segment.GetPartitionID(), segment.GetSegmentID(), id), nil
 }
 
-func (t *LevelZeroCompactionTask) loadBF(ctx context.Context, targetSegments []*datapb.CompactionSegmentBinlogs,
-) (map[int64]*pkoracle.BloomFilterSet, error) {
+func (t *LevelZeroCompactionTask) resolveTargets(ctx context.Context, segments []*datapb.CompactionSegmentBinlogs, pkID int64) ([]l0Target, error) {
+	targets := make([]l0Target, len(segments))
+	var futures []*conc.Future[any]
+	for i, segment := range segments {
+		target := &targets[i]
+		target.CompactionSegmentBinlogs = segment
+		if segment.GetManifest() == "" {
+			// V2 carries the stats metadata in the plan.
+			resolver := packed.NewStatsResolver("", nil).WithStatslogs(segment.GetField2StatslogPaths())
+			size, err := resolver.BloomFilterMemorySize(ctx, pkID)
+			if err != nil {
+				conc.BlockOnAll(futures...)
+				return nil, err
+			}
+			if size > 0 {
+				target.bfBytes = size
+			} else {
+				for _, field := range segment.GetField2StatslogPaths() {
+					if field.GetFieldID() == pkID {
+						for _, file := range field.GetBinlogs() {
+							target.bfBytes += file.GetLogSize()
+						}
+					}
+				}
+			}
+			continue
+		}
+		futures = append(futures, io.GetOrCreateStatsPool().Submit(func() (any, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			resolver := packed.NewStatsResolver(segment.GetManifest(), t.compactionParams.StorageConfig)
+			var err error
+			target.paths, err = resolver.BloomFilterPaths(ctx, pkID)
+			if err != nil {
+				return nil, err
+			}
+			target.bfBytes, err = resolver.BloomFilterMemorySize(ctx, pkID)
+			return nil, err
+		}))
+	}
+	return targets, conc.BlockOnAll(futures...)
+}
+
+func (t *LevelZeroCompactionTask) loadBF(ctx context.Context, targets []l0Target) (map[int64]*pkoracle.BloomFilterSet, error) {
 	_, span := otel.Tracer(typeutil.DataNodeRole).Start(ctx, "L0Compact loadBF")
 	defer span.End()
 
+	pkField, err := typeutil.GetPrimaryFieldSchema(t.plan.GetSchema())
+	if err != nil {
+		return nil, err
+	}
 	var (
-		futures = make([]*conc.Future[any], 0, len(targetSegments))
+		futures = make([]*conc.Future[any], 0, len(targets))
 		pool    = io.GetOrCreateStatsPool()
-
-		mu  = &sync.Mutex{}
-		bfs = make(map[int64]*pkoracle.BloomFilterSet)
+		mu      sync.Mutex
+		bfs     = make(map[int64]*pkoracle.BloomFilterSet, len(targets))
 	)
 
-	for _, segment := range targetSegments {
-		segment := segment
-		innerCtx := ctx
+	for i := range targets {
+		segment := &targets[i]
 		future := pool.Submit(func() (any, error) {
-			// Decompress fills in LogPath from LogID for legacy segments; no-op for V3.
-			err := binlog.DecompressBinLogWithRootPath(
-				t.compactionParams.StorageConfig.GetRootPath(),
-				storage.StatsBinlog,
-				segment.GetCollectionID(),
-				segment.GetPartitionID(),
-				segment.GetSegmentID(),
-				segment.GetField2StatslogPaths())
-			if err != nil {
-				mlog.Warn(context.TODO(), "failed to decompress segment stats log",
-					mlog.Int64("planID", t.plan.GetPlanID()),
-					mlog.String("type", t.plan.GetType().String()),
-					mlog.Err(err))
-				return err, err
-			}
-
-			pkField, err := typeutil.GetPrimaryFieldSchema(t.plan.GetSchema())
-			if err != nil {
-				return err, err
-			}
-
-			resolver := packed.NewStatsResolver(segment.GetManifest(), t.compactionParams.StorageConfig).
-				WithStatslogs(segment.GetField2StatslogPaths())
-			paths, err := resolver.BloomFilterPaths(innerCtx, pkField.GetFieldID())
-			if err != nil {
-				return err, err
+			paths := segment.paths
+			if segment.GetManifest() == "" {
+				err := binlog.DecompressBinLogWithRootPath(t.compactionParams.StorageConfig.GetRootPath(),
+					storage.StatsBinlog, segment.GetCollectionID(), segment.GetPartitionID(), segment.GetSegmentID(), segment.GetField2StatslogPaths())
+				if err != nil {
+					return nil, err
+				}
+				resolver := packed.NewStatsResolver("", nil).WithStatslogs(segment.GetField2StatslogPaths())
+				paths, err = resolver.BloomFilterPaths(ctx, pkField.GetFieldID())
+				if err != nil {
+					return nil, err
+				}
 			}
 			if len(paths) == 0 {
 				err := merr.WrapErrDataIntegrityMsg(
@@ -624,9 +709,9 @@ func (t *LevelZeroCompactionTask) loadBF(ctx context.Context, targetSegments []*
 				return err, err
 			}
 
-			pkStats, err := compaction.LoadStatsFromPaths(innerCtx, t.cm, segment.GetSegmentID(), paths)
+			pkStats, err := compaction.LoadStatsFromPaths(ctx, t.cm, segment.GetSegmentID(), paths, pkField)
 			if err != nil {
-				mlog.Warn(context.TODO(), "failed to load segment stats log",
+				mlog.Warn(ctx, "failed to load segment stats log",
 					mlog.Int64("planID", t.plan.GetPlanID()),
 					mlog.String("type", t.plan.GetType().String()),
 					mlog.Int64("segmentID", segment.GetSegmentID()),
@@ -642,8 +727,7 @@ func (t *LevelZeroCompactionTask) loadBF(ctx context.Context, targetSegments []*
 		futures = append(futures, future)
 	}
 
-	err := conc.AwaitAll(futures...)
-	return bfs, err
+	return bfs, conc.BlockOnAll(futures...)
 }
 
 func (t *LevelZeroCompactionTask) GetSlotUsage() int64 {

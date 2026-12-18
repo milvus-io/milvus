@@ -57,6 +57,15 @@ type L0CompactionTaskSuite struct {
 
 func (s *L0CompactionTaskSuite) SetupTest() {
 	s.mockMeta = ctask.NewDefaultMockCompactionMeta(s.T())
+	// Distinguish the pending UPDATE check from the sealed target lookup.
+	s.mockMeta.EXPECT().SelectSegments(mock.Anything, mock.Anything, mock.MatchedBy(func(f meta.SegmentFilter) bool {
+		return f.Match(&meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+			CollectionID: 1,
+			Level:        datapb.SegmentLevel_L0,
+			State:        commonpb.SegmentState_Flushed,
+			Deltalogs:    []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{UpdateKeys: 1}}}},
+		}})
+	})).Return(nil).Maybe()
 	s.mockCatalog = mocks.NewDataCoordCatalog(s.T())
 	s.compactionTaskMeta = ctask.NewCompactionTaskMetaOverCatalog(s.mockCatalog)
 	s.mockAlloc = allocator.NewMockAllocator(s.T())

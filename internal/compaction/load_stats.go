@@ -21,6 +21,7 @@ import (
 	"path"
 	"time"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -80,7 +81,7 @@ func LoadBM25StatsFromPaths(ctx context.Context, chunkManager storage.ChunkManag
 // LoadStatsFromPaths loads bloom filter stats from resolved file paths.
 // It handles CompoundStatsType detection based on the last path component,
 // similar to LoadStats but accepts pre-resolved paths instead of FieldBinlog.
-func LoadStatsFromPaths(ctx context.Context, chunkManager storage.ChunkManager, segmentID int64, paths []string) ([]*storage.PkStatistics, error) {
+func LoadStatsFromPaths(ctx context.Context, chunkManager storage.ChunkManager, segmentID int64, paths []string, pkField *schemapb.FieldSchema) ([]*storage.PkStatistics, error) {
 	if len(paths) == 0 {
 		return nil, nil
 	}
@@ -136,6 +137,10 @@ func LoadStatsFromPaths(ctx context.Context, chunkManager storage.ChunkManager, 
 	for i, stat := range stats {
 		if stat == nil || stat.BF == nil || stat.BF.Cap() == 0 || stat.BF.K() == 0 {
 			return nil, merr.WrapErrDataIntegrityMsg("segment %d has invalid bloom filter stats at index %d", segmentID, i)
+		}
+		if stat.FieldID != pkField.GetFieldID() || stat.PkType != int64(pkField.GetDataType()) {
+			return nil, merr.WrapErrDataIntegrityMsg("segment %d bloom filter %d has field %d type %d, expected field %d type %d",
+				segmentID, i, stat.FieldID, stat.PkType, pkField.GetFieldID(), pkField.GetDataType())
 		}
 		pkStat := &storage.PkStatistics{
 			PkFilter: stat.BF,
