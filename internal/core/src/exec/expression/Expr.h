@@ -2717,6 +2717,20 @@ class SegmentExpr : public Expr {
             auto* index_ptr = const_cast<Index*>(scalar_index);
             cached_is_nested_index_ = index_ptr->IsNestedIndex();
 
+            if (execute_all_at_once_ && !cached_is_nested_index_ &&
+                index_ptr->Count() == active_count_ &&
+                !(ExprResCacheManager::IsEnabled() && HasExprCacheIdentity())) {
+                if (auto validity = index_ptr->SharedValidity()) {
+                    auto result = func(index_ptr, values...);
+                    AssertInfo(result.size() == active_count_,
+                               "unexpected index result size");
+                    auto column = std::make_shared<ColumnVector>(
+                        std::move(result), std::move(*validity));
+                    current_index_chunk_pos_ += active_count_;
+                    return column;
+                }
+            }
+
             // Only a complete row-domain result may join a flight. A nested
             // reader is eligible when func performs the element-to-row fold
             // itself; equal element and row counts do not establish this.

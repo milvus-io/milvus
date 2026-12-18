@@ -418,6 +418,7 @@ InvertedIndexTantivy<T>::MaterializeValidBitmap() {
         // control block for every all-valid index.
         static const auto all_valid_bitmap =
             std::make_shared<const TargetBitmap>();
+        validity_kind_ = ValidityKind::AllValid;
         valid_bitmap_ = all_valid_bitmap;
         return;
     }
@@ -427,6 +428,7 @@ InvertedIndexTantivy<T>::MaterializeValidBitmap() {
     for (auto iter = null_offset_.begin(); iter != end; ++iter) {
         bitmap->reset(*iter);
     }
+    validity_kind_ = BitmapValidity::Classify(*bitmap);
     valid_bitmap_ = std::move(bitmap);
 }
 

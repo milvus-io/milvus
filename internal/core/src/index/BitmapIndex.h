@@ -110,6 +110,12 @@ class BitmapIndex : public ScalarIndex<T> {
     TargetBitmap
     IsNotNull() override;
 
+    std::optional<BitmapValidity>
+    SharedValidity() const override {
+        AssertInfo(is_built_, "index has not been built");
+        return BitmapValidity::Share(validity_kind_, valid_bitset_);
+    }
+
     const TargetBitmap
     Range(const T& value, OpType op) override;
 
@@ -133,7 +139,7 @@ class BitmapIndex : public ScalarIndex<T> {
         int64_t total = this->cached_byte_size_;
 
         // valid_bitset_
-        total += valid_bitset_.size_in_bytes();
+        total += valid_bitset_->size_in_bytes();
 
         if (is_mmap_) {
             // mmap mode
@@ -461,7 +467,9 @@ class BitmapIndex : public ScalarIndex<T> {
         mmap_offsets_cache_;
 
     // generate valid_bitset to speed up NotIn and IsNull and IsNotNull operate
-    TargetBitmap valid_bitset_;
+    std::shared_ptr<TargetBitmap> valid_bitset_{
+        std::make_shared<TargetBitmap>()};
+    ValidityKind validity_kind_{ValidityKind::AllValid};
 };
 
 }  // namespace index

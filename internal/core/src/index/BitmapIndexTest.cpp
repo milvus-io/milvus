@@ -961,3 +961,18 @@ REGISTER_TYPED_TEST_SUITE_P(BitmapIndexTestV6,
 INSTANTIATE_TYPED_TEST_SUITE_P(BitmapIndexE2ECheck_Mmap,
                                BitmapIndexTestV6,
                                BitmapType);
+
+TEST(BitmapIndexSharingTest, ValiditySurvivesIndexRelease) {
+    const int64_t data[] = {1, 2, 3};
+    const bool valid[] = {true, false, true};
+    auto index = std::make_unique<milvus::index::BitmapIndex<int64_t>>();
+    index->Build(3, data, valid);
+    auto shared = index->SharedValidity();
+    ASSERT_TRUE(shared);
+    EXPECT_EQ(shared->kind, milvus::ValidityKind::Mixed);
+    ASSERT_TRUE(shared->bits);
+    EXPECT_EQ(shared->bits, index->SharedValidity()->bits);
+    index.reset();
+    EXPECT_EQ(shared->bits->count(), 2);
+    EXPECT_FALSE((*shared->bits)[1]);
+}
