@@ -618,14 +618,21 @@ LegacyMetadataResolver::SizedDescriptor(const Descriptor& src) {
         return *it->second;
     }
     bool missing = src.binlogs().empty();
+    bool complete_rows = true;
+    uint64_t missing_rows = 0;
     uint64_t known = 0;
     uint64_t rows = 0;
     for (const auto& log : src.binlogs()) {
         const auto size =
             log.memory_size() != 0 ? log.memory_size() : log.log_size();
-        missing |= size <= 0;
+        const auto count = Nonnegative(log.entries_num());
+        complete_rows &= count > 0;
+        rows = SaturatingAdd(rows, count);
         known = SaturatingAdd(known, Nonnegative(size));
-        rows = SaturatingAdd(rows, Nonnegative(log.entries_num()));
+        if (!size) {
+            missing = true;
+            missing_rows = SaturatingAdd(missing_rows, count);
+        }
     }
     // V2 needs per-file maxima. Keep the original if a signed proto
     // counter cannot represent the sum losslessly.
@@ -650,10 +657,13 @@ LegacyMetadataResolver::SizedDescriptor(const Descriptor& src) {
         });
     }
     const auto* selected = payload_fields ? &*payload_fields : nullptr;
-    if (supplement) {
-        const auto total =
-            SupplementMissingRows(src, *fields, plan, known, 0, selected);
-        if (total > known) {
+    // File counts must cover the projection before we replace the whole-field fallback.
+    const bool partial = plan.storage_version == 3 && missing_rows &&
+                         complete_rows && rows == projection_rows;
+    if (supplement || partial) {
+        const auto total = SupplementMissingRows(
+            src, *fields, plan, known, missing_rows, selected);
+        if (partial || total > known) {
             *dst.mutable_child_fields() = src.child_fields();
             SetProjectionSize(dst, total);
             return dst;
