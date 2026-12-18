@@ -72,7 +72,6 @@ func TestCalculateTaskSlotSnapshotBudgets(t *testing.T) {
 	paramtable.Init()
 	params := paramtable.Get()
 	for item, value := range map[*paramtable.ParamItem]string{
-		&params.DataNodeCfg.ImportBaseBufferSize:      "16777216",
 		&params.DataNodeCfg.ImportDeleteBufferSize:    "134217728",
 		&params.DataCoordCfg.ImportMemoryLimitPerSlot: "167772160",
 		&params.DataCoordCfg.ImportFileNumPerSlot:     "4",
@@ -88,8 +87,8 @@ func TestCalculateTaskSlotSnapshotBudgets(t *testing.T) {
 		preSlots, importSlots       int
 	}{
 		{"empty", 0, 0, 1, 1, false, false, 1, 1},
-		{"ordinary_cpu", 0, 8, 2, 3, false, false, 2, 2},
-		{"ordinary_memory", 0, 1, 20, 1, false, false, 1, 2},
+		{"ordinary_cpu", 0, 8, 2, 3, false, false, 2, max(2, int(importV2Slot(0, 0)))},
+		{"ordinary_memory", 0, 1, 20, 1, false, false, 1, int(importV2Slot(0, 0))},
 		{"legacy_l0", 0, 8, 20, 3, false, true, 2, 2},
 		{"no_shared_l0", 1, 3, 2, 3, false, false, 3, 5},
 		{"external_only", 2, 3, 2, 3, false, false, 3, 5},
@@ -124,6 +123,10 @@ func TestCalculateTaskSlotSnapshotBudgets(t *testing.T) {
 			pre.Task.Store(&datapb.PreImportTask{JobID: 1, FileStats: files})
 			imp := &Task{ImportMeta: mt}
 			imp.Task.Store(&datapb.ImportTaskV2{JobID: 1, FileStats: files})
+			if tc.version != 0 {
+				tc.preSlots = int(meta.CeilDiv(pre.GetTaskResource().Memory, 160<<20))
+				tc.importSlots = int(meta.CeilDiv(imp.GetTaskResource().Memory, 160<<20))
+			}
 			require.EqualValues(t, tc.preSlots, pre.GetTaskSlot())
 			require.EqualValues(t, tc.importSlots, imp.GetTaskSlot())
 		})
@@ -163,9 +166,12 @@ func TestImportUtil_NewPreImportTasks(t *testing.T) {
 		id := rand.Int63()
 		return id, id + n, nil
 	})
-	tasks, err := NewPreImportTasks(fileGroups, job, alloc, nil)
+	tasks, err := NewPreImportTasks(fileGroups, job, alloc, nil, 128<<20)
 	assert.NoError(t, err)
 	assert.Equal(t, 2, len(tasks))
+	for _, task := range tasks {
+		require.EqualValues(t, 128<<20, task.(*PreImportTask).Task.Load().GetSegmentTargetBytes())
+	}
 }
 
 func TestImportUtil_NewImportTasks(t *testing.T) {
@@ -245,6 +251,7 @@ func TestImportUtil_NewImportTasks(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, 2, len(tasks))
 	for _, task := range tasks {
+		require.EqualValues(t, 1<<30, task.(*Task).Task.Load().GetSegmentTargetBytes())
 		segmentIDs := task.(*Task).GetSegmentIDs()
 		assert.Equal(t, 3, len(segmentIDs))
 		for _, id := range segmentIDs {
@@ -325,6 +332,7 @@ func TestImportUtil_NewImportTasksWithDataTt(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, 2, len(tasks))
 	for _, task := range tasks {
+		require.EqualValues(t, 1<<30, task.(*Task).Task.Load().GetSegmentTargetBytes())
 		segmentIDs := task.(*Task).GetSegmentIDs()
 		assert.Equal(t, 3, len(segmentIDs))
 	}
@@ -1081,16 +1089,14 @@ func TestImportUtil_GetImportProgress(t *testing.T) {
 	})
 	assert.NoError(t, err)
 
-	// job does not exist
-	progress, state, _, _, reason := GetJobProgress(ctx, -1, importMeta, mt, dm.IndexMeta)
-	assert.Equal(t, int64(0), progress)
-	assert.Equal(t, internalpb.ImportJobState_Failed, state)
-	assert.NotEqual(t, "", reason)
+	progressForJob := func() (int64, internalpb.ImportJobState, int64, int64, string) {
+		return GetJobProgress(ctx, importMeta.GetJob(ctx, job.GetJobID()), importMeta, mt, dm.IndexMeta)
+	}
 
 	// pending state
 	err = importMeta.UpdateJob(context.TODO(), job.GetJobID(), UpdateJobState(internalpb.ImportJobState_Pending))
 	assert.NoError(t, err)
-	progress, state, _, _, reason = GetJobProgress(ctx, job.GetJobID(), importMeta, mt, dm.IndexMeta)
+	progress, state, _, _, reason := progressForJob()
 	assert.Equal(t, int64(10), progress)
 	assert.Equal(t, internalpb.ImportJobState_Pending, state)
 	assert.Equal(t, "", reason)
@@ -1098,7 +1104,7 @@ func TestImportUtil_GetImportProgress(t *testing.T) {
 	// preImporting state
 	err = importMeta.UpdateJob(context.TODO(), job.GetJobID(), UpdateJobState(internalpb.ImportJobState_PreImporting))
 	assert.NoError(t, err)
-	progress, state, _, _, reason = GetJobProgress(ctx, job.GetJobID(), importMeta, mt, dm.IndexMeta)
+	progress, state, _, _, reason = progressForJob()
 	assert.Equal(t, int64(10+30), progress)
 	assert.Equal(t, internalpb.ImportJobState_Importing, state)
 	assert.Equal(t, "", reason)
@@ -1106,7 +1112,7 @@ func TestImportUtil_GetImportProgress(t *testing.T) {
 	// importing state, segmentImportedRows/totalRows = 0.5
 	err = importMeta.UpdateJob(context.TODO(), job.GetJobID(), UpdateJobState(internalpb.ImportJobState_Importing))
 	assert.NoError(t, err)
-	progress, state, _, _, reason = GetJobProgress(ctx, job.GetJobID(), importMeta, mt, dm.IndexMeta)
+	progress, state, _, _, reason = progressForJob()
 	assert.Equal(t, int64(10+30+30*0.5), progress)
 	assert.Equal(t, internalpb.ImportJobState_Importing, state)
 	assert.Equal(t, "", reason)
@@ -1124,7 +1130,7 @@ func TestImportUtil_GetImportProgress(t *testing.T) {
 	assert.NoError(t, err)
 	err = mt.UpdateSegmentsInfo(context.TODO(), meta.UpdateImportedRows(22, 100))
 	assert.NoError(t, err)
-	progress, state, _, _, reason = GetJobProgress(ctx, job.GetJobID(), importMeta, mt, dm.IndexMeta)
+	progress, state, _, _, reason = progressForJob()
 	assert.Equal(t, int64(float32(10+30+30)), progress)
 	assert.Equal(t, internalpb.ImportJobState_Importing, state)
 	assert.Equal(t, "", reason)
@@ -1163,7 +1169,7 @@ func TestImportUtil_GetImportProgress(t *testing.T) {
 			CompactionFrom: []int64{12},
 		},
 	})
-	progress, state, _, _, reason = GetJobProgress(ctx, job.GetJobID(), importMeta, mt, dm.IndexMeta)
+	progress, state, _, _, reason = progressForJob()
 	assert.Equal(t, int64(10+30+30+10*0.5), progress)
 	assert.Equal(t, internalpb.ImportJobState_Importing, state)
 	assert.Equal(t, "", reason)
@@ -1198,24 +1204,31 @@ func TestImportUtil_GetImportProgress(t *testing.T) {
 			CompactionFrom: []int64{22},
 		},
 	})
-	progress, state, _, _, reason = GetJobProgress(ctx, job.GetJobID(), importMeta, mt, dm.IndexMeta)
+	progress, state, _, _, reason = progressForJob()
 	assert.Equal(t, int64(10+30+30+10), progress)
 	assert.Equal(t, internalpb.ImportJobState_Importing, state)
 	assert.Equal(t, "", reason)
+
+	require.NoError(t, importMeta.UpdateJob(ctx, job.GetJobID(), UpdateJobState(internalpb.ImportJobState_IndexBuilding)))
+	progress, state, _, _, reason = progressForJob()
+	assert.Equal(t, int64(90), progress)
+	assert.Equal(t, internalpb.ImportJobState_Importing, state)
+	assert.Empty(t, reason)
+	assert.Len(t, GetTaskProgresses(ctx, importMeta.GetJob(ctx, job.GetJobID()), importMeta, mt), 3)
 
 	// auto-commit jobs should not expose transient commit states to progress callers.
 	err = importMeta.UpdateJob(context.TODO(), job.GetJobID(), func(job ImportJob) {
 		job.(*Job).AutoCommit = true
 	}, UpdateJobState(internalpb.ImportJobState_Uncommitted))
 	assert.NoError(t, err)
-	progress, state, _, _, reason = GetJobProgress(ctx, job.GetJobID(), importMeta, mt, dm.IndexMeta)
+	progress, state, _, _, reason = progressForJob()
 	assert.Equal(t, int64(99), progress)
 	assert.Equal(t, internalpb.ImportJobState_Importing, state)
 	assert.Equal(t, "", reason)
 
 	err = importMeta.UpdateJob(context.TODO(), job.GetJobID(), UpdateJobState(internalpb.ImportJobState_Committing))
 	assert.NoError(t, err)
-	progress, state, _, _, reason = GetJobProgress(ctx, job.GetJobID(), importMeta, mt, dm.IndexMeta)
+	progress, state, _, _, reason = progressForJob()
 	assert.Equal(t, int64(99), progress)
 	assert.Equal(t, internalpb.ImportJobState_Importing, state)
 	assert.Equal(t, "", reason)
@@ -1224,14 +1237,14 @@ func TestImportUtil_GetImportProgress(t *testing.T) {
 		job.(*Job).AutoCommit = false
 	}, UpdateJobState(internalpb.ImportJobState_Uncommitted))
 	assert.NoError(t, err)
-	progress, state, _, _, reason = GetJobProgress(ctx, job.GetJobID(), importMeta, mt, dm.IndexMeta)
+	progress, state, _, _, reason = progressForJob()
 	assert.Equal(t, int64(99), progress)
 	assert.Equal(t, internalpb.ImportJobState_Uncommitted, state)
 	assert.Equal(t, "", reason)
 
 	err = importMeta.UpdateJob(context.TODO(), job.GetJobID(), UpdateJobState(internalpb.ImportJobState_Committing))
 	assert.NoError(t, err)
-	progress, state, _, _, reason = GetJobProgress(ctx, job.GetJobID(), importMeta, mt, dm.IndexMeta)
+	progress, state, _, _, reason = progressForJob()
 	assert.Equal(t, int64(99), progress)
 	assert.Equal(t, internalpb.ImportJobState_Committing, state)
 	assert.Equal(t, "", reason)
@@ -1239,7 +1252,7 @@ func TestImportUtil_GetImportProgress(t *testing.T) {
 	// completed state
 	err = importMeta.UpdateJob(context.TODO(), job.GetJobID(), UpdateJobState(internalpb.ImportJobState_Completed))
 	assert.NoError(t, err)
-	progress, state, _, _, reason = GetJobProgress(ctx, job.GetJobID(), importMeta, mt, dm.IndexMeta)
+	progress, state, _, _, reason = progressForJob()
 	assert.Equal(t, int64(100), progress)
 	assert.Equal(t, internalpb.ImportJobState_Completed, state)
 	assert.Equal(t, "", reason)
@@ -1300,10 +1313,12 @@ func TestImportUtil_GetV3ImportProgress(t *testing.T) {
 		{internalpb.ImportJobState_Planning, 10 + 5 + 30, internalpb.ImportJobState_Importing},
 		{internalpb.ImportJobState_Importing, 10 + 5 + 30 + 5 + 10, internalpb.ImportJobState_Importing},
 		{internalpb.ImportJobState_IndexBuilding, 10 + 5 + 30 + 5 + 10 + 30, internalpb.ImportJobState_Importing},
+		{internalpb.ImportJobState_Uncommitted, 99, internalpb.ImportJobState_Uncommitted},
+		{internalpb.ImportJobState_Committing, 99, internalpb.ImportJobState_Committing},
 	} {
 		t.Run(tc.state.String(), func(t *testing.T) {
 			assert.NoError(t, importMeta.UpdateJob(ctx, job.GetJobID(), UpdateJobState(tc.state)))
-			progress, state, _, _, reason := GetJobProgress(ctx, job.GetJobID(), importMeta, mt, dm.IndexMeta)
+			progress, state, _, _, reason := GetJobProgress(ctx, importMeta.GetJob(ctx, job.GetJobID()), importMeta, mt, dm.IndexMeta)
 			assert.Equal(t, tc.progress, progress)
 			assert.Equal(t, tc.userState, state)
 			assert.Equal(t, "", reason)
@@ -1313,7 +1328,7 @@ func TestImportUtil_GetV3ImportProgress(t *testing.T) {
 	// Terminal states. UpdateJob refuses to leave Completed/Failed, so drive
 	// each on its own job.
 	assert.NoError(t, importMeta.UpdateJob(ctx, job.GetJobID(), UpdateJobState(internalpb.ImportJobState_Completed)))
-	progress, state, _, _, reason := GetJobProgress(ctx, job.GetJobID(), importMeta, mt, dm.IndexMeta)
+	progress, state, _, _, reason := GetJobProgress(ctx, importMeta.GetJob(ctx, job.GetJobID()), importMeta, mt, dm.IndexMeta)
 	assert.Equal(t, int64(100), progress)
 	assert.Equal(t, internalpb.ImportJobState_Completed, state)
 	assert.Equal(t, "", reason)
@@ -1324,7 +1339,7 @@ func TestImportUtil_GetV3ImportProgress(t *testing.T) {
 	}}
 	assert.NoError(t, importMeta.AddJob(ctx, failed))
 	assert.NoError(t, importMeta.UpdateJob(ctx, failed.GetJobID(), UpdateJobState(internalpb.ImportJobState_Failed), UpdateJobReason("boom")))
-	progress, state, _, _, reason = GetJobProgress(ctx, failed.GetJobID(), importMeta, mt, dm.IndexMeta)
+	progress, state, _, _, reason = GetJobProgress(ctx, importMeta.GetJob(ctx, failed.GetJobID()), importMeta, mt, dm.IndexMeta)
 	assert.Equal(t, int64(0), progress)
 	assert.Equal(t, internalpb.ImportJobState_Failed, state)
 	assert.Equal(t, "boom", reason)
@@ -2308,7 +2323,6 @@ func TestGetV3TaskProgressesFromReshardHashedRows(t *testing.T) {
 
 	reshardProbe := newReshardTask(&datapb.ReshardTask{}, importMeta, nil, nil)
 	preimportProbe := newPreImportTaskV3(&datapb.PreImportTaskV3{}, importMeta)
-	importMeta.EXPECT().GetJob(mock.Anything, int64(1)).Return(job).Once()
 	importMeta.EXPECT().GetTaskByJob(mock.Anything, int64(1), mock.Anything).RunAndReturn(
 		func(_ context.Context, _ int64, filters ...ImportTaskFilter) []ImportTask {
 			if len(filters) == 1 && filters[0](reshardProbe) {
@@ -2320,7 +2334,7 @@ func TestGetV3TaskProgressesFromReshardHashedRows(t *testing.T) {
 			return nil
 		}).Twice()
 
-	progresses := GetTaskProgresses(ctx, 1, importMeta, nil)
+	progresses := GetTaskProgresses(ctx, job, importMeta, nil)
 	require.Len(t, progresses, 2)
 	byName := make(map[string]*internalpb.ImportTaskProgress)
 	for _, p := range progresses {

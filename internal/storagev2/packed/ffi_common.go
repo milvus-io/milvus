@@ -74,6 +74,7 @@ var (
 	PropertyFSAzureForceFlatNamespace = C.GoString(C.loon_properties_fs_azure_force_flat_namespace)
 
 	PropertyWriterPolicy             = C.GoString(C.loon_properties_writer_policy)
+	PropertyWriterBufferSize         = C.GoString(C.loon_properties_writer_buffer_size)
 	PropertyWriterFormat             = C.GoString(C.loon_properties_writer_format)
 	PropertyWriterSchemaBasedPattern = C.GoString(C.loon_properties_writer_schema_base_patterns)
 	PropertyWriterSchemaBasedFormats = "writer.split.schema_based.formats"
@@ -122,7 +123,8 @@ func ExtfsPrefixForCollection(collectionID int64) string {
 
 // Publish the server-owned policy for Go FFI readers.
 func initCredentialBrokerPolicy(params *paramtable.ComponentParam) error {
-	policyJSON, err := json.Marshal(params.CommonCfg.CredentialBrokerPolicy().Endpoints())
+	policy := params.CommonCfg.CredentialBrokerPolicy()
+	policyJSON, err := json.Marshal(policy.Endpoints())
 	if err != nil {
 		return merr.WrapErrServiceInternalErr(err, "encode credential broker policy")
 	}
@@ -132,6 +134,11 @@ func initCredentialBrokerPolicy(params *paramtable.ComponentParam) error {
 	if policyStatus.error_code != 0 {
 		defer C.free(unsafe.Pointer(policyStatus.error_msg))
 		return merr.WrapErrServiceInternalMsg("credential broker policy initialization failed")
+	}
+	identityStatus := C.InitExternalServerIdentityPolicy(C.bool(policy.AllowsServerIdentity()))
+	if identityStatus.error_code != 0 {
+		defer C.free(unsafe.Pointer(identityStatus.error_msg))
+		return merr.WrapErrServiceInternalMsg("external server identity policy initialization failed")
 	}
 	return nil
 }
@@ -665,6 +672,7 @@ func AddLobFilesToTransaction(manifestPath string, storageConfig *indexpb.Storag
 			total_rows:      C.int64_t(lobFile.TotalRows),
 			valid_rows:      C.int64_t(lobFile.ValidRows),
 			file_size_bytes: C.int64_t(lobFile.FileSizeBytes),
+			total_bytes:     C.int64_t(lobFile.TotalBytes),
 		}
 
 		result := C.loon_transaction_add_lob_file(cTransactionHandle, &cLobFile)
@@ -709,6 +717,7 @@ func manifestLobFiles(cManifest *C.LoonManifest) []LobFileInfo {
 				TotalRows:     int64(cFile.total_rows),
 				ValidRows:     int64(cFile.valid_rows),
 				FileSizeBytes: int64(cFile.file_size_bytes),
+				TotalBytes:    int64(cFile.total_bytes),
 			})
 		}
 	}

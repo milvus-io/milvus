@@ -5,6 +5,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 )
 
@@ -48,21 +49,22 @@ type SQMeta struct {
 // transitions under scheduler.mu so changing readiness and publishing a lane
 // are atomic. Operators run outside that lock on disjoint entries.
 type SQHandle struct {
-	scheduler      *SQScheduler
-	ctx            context.Context
-	cancel         context.CancelCauseFunc
-	meta           SQMeta
-	closed         bool
-	rank           uint64
-	cpu, gpu       handleLane
-	run            *handleExecution
-	stages         []*stageRequest // current stage per independent branch
-	releases       []func()        // completed branches owned by the RPC until Close
-	queueExpires   time.Time
-	queueTimer     *time.Timer
-	initialPending int
-	admission      *admissionQueue
-	waiter         *list.Element
+	scheduler         *SQScheduler
+	ctx               context.Context
+	cancel            context.CancelCauseFunc
+	meta              SQMeta
+	closed            bool
+	rank              uint64
+	cpu, gpu          handleLane
+	run               *handleExecution
+	stages            []*stageRequest // current stage per independent branch
+	releases          []func()        // completed branches owned by the RPC until Close
+	admissionDeadline time.Time
+	queueExpires      time.Time
+	queueTimer        *time.Timer
+	initialPending    int
+	admission         *admissionQueue
+	waiter            *list.Element
 }
 
 // Future reads only the published result. Canceled physical work may still drain.
@@ -98,6 +100,7 @@ func (h *SQHandle) clearQueueBudget() {
 }
 
 func (s *SQScheduler) BeginSQ(ctx context.Context, in SQInput[SQMeta]) (SQOutput[*SQHandle], error) {
+	deadline := contextutil.QueryQueueDeadline(ctx)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -107,7 +110,7 @@ func (s *SQScheduler) BeginSQ(ctx context.Context, in SQInput[SQMeta]) (SQOutput
 		return SQOutput[*SQHandle]{}, err
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
-	h := &SQHandle{scheduler: s, ctx: ctx, cancel: cancel, meta: in.Payload}
+	h := &SQHandle{scheduler: s, ctx: ctx, cancel: cancel, meta: in.Payload, admissionDeadline: deadline}
 	s.handles[h] = struct{}{}
 	s.observeHandles()
 	s.wg.Add(1)

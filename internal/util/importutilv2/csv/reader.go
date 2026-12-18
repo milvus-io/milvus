@@ -88,7 +88,7 @@ func NewReader(ctx context.Context, cm storage.ChunkManager, schema *schemapb.Co
 }
 
 func (r *reader) Read() (*storage.InsertData, error) {
-	insertData, err := storage.NewInsertDataBuilder(r.schema).WithFunctionOutputFields().Build()
+	insertData, err := storage.NewInsertDataBuilder(r.schema).WithFunctionOutputFields().WithMemoryTracking().Build()
 	if err != nil {
 		return nil, err
 	}
@@ -115,7 +115,7 @@ func (r *reader) Read() (*storage.InsertData, error) {
 		cnt++
 		if cnt >= r.count {
 			cnt = 0
-			if insertData.GetMemorySize() >= r.bufferSize {
+			if common.ReadBatchFull(r.schema, insertData, r.bufferSize) {
 				break
 			}
 		}
