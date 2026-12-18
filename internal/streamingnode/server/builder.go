@@ -16,7 +16,6 @@ import (
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
 
@@ -76,23 +75,21 @@ func (b *ServerBuilder) WithMetaKV(kv kv.MetaKv) *ServerBuilder {
 func (b *ServerBuilder) Build() *Server {
 	// The index manager uses the same chunk manager as the resource. It reads
 	// the ID allocator from the resource only when a WAL opens, which is after
-	// resource.Init.
-	var pkindexMgr *snpkindex.Manager
-	var pkindexManifestClient pkindexclient.Client
-	if paramtable.Get().StreamingCfg.PKIndexEnabled.GetAsBool() {
-		store := objstore.New(b.chunkManager)
-		pkindexManifestClient = pkindexclient.NewClient(b.etcdClient)
-		pkindexMgr = snpkindex.Open(context.TODO(), snpkindex.OpenDeps{
-			Store:           store,
-			StorageRootPath: b.chunkManager.RootPath(),
-			AllocID: func(ctx context.Context) (int64, error) {
-				id, err := resource.Resource().IDAllocator().Allocate(ctx)
-				return int64(id), err
-			},
-			SyncIDAllocator: func() { resource.Resource().IDAllocator().Sync() },
-			Committer:       snpkindex.NewManifestServiceCommitter(pkindexManifestClient, store),
-		})
-	}
+	// resource.Init. Always initialize it regardless of streaming.pkindex.enabled
+	// (which only gates creating new PRIMARY_KEY indexes) so existing indexes
+	// keep recovering and deduplicating across restarts and migrations.
+	store := objstore.New(b.chunkManager)
+	pkindexManifestClient := pkindexclient.NewClient(b.etcdClient)
+	pkindexMgr := snpkindex.Open(context.TODO(), snpkindex.OpenDeps{
+		Store:           store,
+		StorageRootPath: b.chunkManager.RootPath(),
+		AllocID: func(ctx context.Context) (int64, error) {
+			id, err := resource.Resource().IDAllocator().Allocate(ctx)
+			return int64(id), err
+		},
+		SyncIDAllocator: func() { resource.Resource().IDAllocator().Sync() },
+		Committer:       snpkindex.NewManifestServiceCommitter(pkindexManifestClient, store),
+	})
 	resource.Init(
 		resource.OptETCD(b.etcdClient),
 		resource.OptReplicaClient(b.etcdClient),

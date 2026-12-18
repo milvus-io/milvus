@@ -21,11 +21,11 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/anypb"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus/internal/metastore"
 	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -52,9 +52,8 @@ func newPKIndexModel(collID, fieldID, indexID int64, name string, state commonpb
 }
 
 func newTestPKIndexMeta(t *testing.T, indexes ...*model.Index) *IndexMeta {
-	catalog := catalogmocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().CreateIndex(mock.Anything, mock.Anything).Return(nil).Maybe()
-	catalog.EXPECT().AlterIndexes(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog := catalogmocks.NewGenericCatalog(t)
+	catalogmocks.ExpectSaves(catalog, metastore.IndexType, nil)
 	m := NewSegmentIndexMeta(catalog)
 	for _, idx := range indexes {
 		require.NoError(t, m.CreateIndex(context.Background(), idx))

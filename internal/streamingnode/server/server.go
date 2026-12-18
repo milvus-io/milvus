@@ -49,7 +49,6 @@ type Server struct {
 	replicaControl *walmanager.ReplicaControl
 	sqScheduler    *sqscheduler.SQScheduler
 
-	// pkindexManager and pkindexManifestClient are nil when the primary key index is off.
 	pkindexManager        *snpkindex.Manager
 	pkindexManifestClient pkindexclient.Client
 }

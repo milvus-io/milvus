@@ -31,12 +31,14 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/datacoord/bulkimport"
 	"github.com/milvus-io/milvus/internal/datacoord/copysegment"
 	"github.com/milvus-io/milvus/internal/datacoord/ddl"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_broadcaster"
@@ -95,21 +97,31 @@ func initPKIndexStreamingSystem(t *testing.T) *pkTestBroadcasts {
 		rec.msgs = append(rec.msgs, msg)
 		rec.mu.Unlock()
 		results := make(map[string]*message.AppendResult)
+		appendResults := make(map[string]*types.AppendResult)
 		for _, vchannel := range msg.BroadcastHeader().VChannels {
-			result := &message.AppendResult{
-				MessageID:              rmq.NewRmqID(1),
-				TimeTick:               tsoutil.ComposeTSByTime(time.Now()),
-				LastConfirmedMessageID: rmq.NewRmqID(1),
-			}
+			msgID := rmq.NewRmqID(1)
+			tt := tsoutil.ComposeTSByTime(time.Now())
+			var extra *anypb.Any
 			if !funcutil.IsControlChannel(vchannel) {
-				result.Extra = rec.outcomeOf(vchannel)
+				extra = rec.outcomeOf(vchannel)
 			}
-			results[vchannel] = result
+			results[vchannel] = &message.AppendResult{
+				MessageID:              msgID,
+				TimeTick:               tt,
+				LastConfirmedMessageID: msgID,
+				Extra:                  extra,
+			}
+			appendResults[vchannel] = &types.AppendResult{
+				MessageID:              msgID,
+				TimeTick:               tt,
+				LastConfirmedMessageID: msgID,
+				Extra:                  extra,
+			}
 		}
 		if err := registry.CallMessageAckCallback(context.Background(), msg, results); err != nil {
 			return nil, err
 		}
-		return &types.BroadcastAppendResult{}, nil
+		return &types.BroadcastAppendResult{AppendResults: appendResults}, nil
 	}).Maybe()
 	bapi.EXPECT().Close().Return().Maybe()
 
@@ -172,9 +184,9 @@ func newPKIndexTestServer(t *testing.T, schema *schemapb.CollectionSchema) (*Ser
 	t.Cleanup(func() { params.Reset(params.StreamingCfg.PKIndexEnabled.Key) })
 	rec := initPKIndexStreamingSystem(t)
 
-	catalog := catalogmocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().CreateIndex(mock.Anything, mock.Anything).Return(nil).Maybe()
-	catalog.EXPECT().AlterIndexes(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog := catalogmocks.NewGenericCatalog(t)
+	catalogmocks.ExpectSaves(catalog, metastore.IndexType, nil)
+	catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.IndexType)).Return(nil).Maybe()
 	metaStore := metacache.NewMetaStore(catalog)
 	metaStore.PutCollection(&meta.CollectionInfo{
 		ID:            pkTestCollectionID,
@@ -275,6 +287,18 @@ func TestPKIndexCreateRejections(t *testing.T) {
 		assert.ErrorIs(t, merr.Error(status), merr.ErrParameterInvalid)
 		assert.Empty(t, rec.list())
 	})
+
+	t.Run("unfinished import job is running", func(t *testing.T) {
+		s, rec := newPKIndexTestServer(t, pkTestSchema(false))
+		importMeta := bulkimport.NewMockImportMeta(t)
+		importMeta.EXPECT().CountJobBy(mock.Anything, mock.Anything, mock.Anything).Return(1)
+		s.importMeta = importMeta
+		status, err := s.CreateIndex(ctx, pkCreateRequest(common.PrimaryKeyIndexType))
+		require.NoError(t, err)
+		assert.ErrorIs(t, merr.Error(status), merr.ErrParameterInvalid)
+		assert.Contains(t, status.GetReason(), "unfinished import")
+		assert.Empty(t, rec.list())
+	})
 }
 
 func TestPKIndexCreateOfAnEmptyCollection(t *testing.T) {
@@ -307,7 +331,11 @@ func TestPKIndexCreateOfAnEmptyCollection(t *testing.T) {
 	default:
 	}
 
-	// Idempotent duplicate request is ignored without broadcasting again.
+	// Idempotent duplicate request is ignored without broadcasting again,
+	// even after data has been written to the collection.
+	s.meta.Segments.SetSegment(10, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+		ID: 10, CollectionID: pkTestCollectionID, State: commonpb.SegmentState_Flushed,
+	}})
 	status, err = s.CreateIndex(ctx, pkCreateRequest(common.PrimaryKeyIndexType))
 	require.NoError(t, err)
 	require.NoError(t, merr.Error(status))
@@ -425,6 +453,21 @@ func TestPKIndexRejectsImportAndSnapshot(t *testing.T) {
 		assert.Len(t, rec.list(), 1)
 	})
 
+	t.Run("import commit rejected", func(t *testing.T) {
+		importMeta := bulkimport.NewMockImportMeta(t)
+		job := &bulkimport.Job{ImportJob: &datapb.ImportJob{
+			JobID:        77,
+			CollectionID: pkTestCollectionID,
+			Vchannels:    []string{pkTestVChannel0},
+			State:        internalpb.ImportJobState_Uncommitted,
+		}}
+		importMeta.EXPECT().GetJob(mock.Anything, int64(77)).Return(job)
+		s.importMeta = importMeta
+		err := s.broadcastCommitImportMessage(ctx, job)
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.Len(t, rec.list(), 1)
+	})
+
 	t.Run("create snapshot rejected", func(t *testing.T) {
 		patchGet := mockey.Mock((*snapshot.Manager).GetSnapshot).
 			Return(nil, merr.WrapErrSnapshotNotFound("snap", "not found")).Build()
@@ -476,7 +519,21 @@ func TestPKIndexCreateResultSurvivesFastCompensationDelete(t *testing.T) {
 	// Even after compensating DropIndex marks the Failed index logically deleted,
 	// pkIndexCreateResult must still surface its Failed reason instead of nil.
 	require.NoError(t, s.indexMeta.MarkIndexAsDeleted(ctx, pkTestCollectionID, []int64{indexID}))
-	err = s.pkIndexCreateResult(pkTestCollectionID, indexID)
+	err = s.pkIndexCreateResult(pkTestCollectionID, indexID, nil)
 	require.ErrorIs(t, err, merr.ErrParameterInvalid)
 	assert.Contains(t, err.Error(), failed[0].FailReason)
+
+	// Even after recycleUnusedIndexes physically removes the Failed index,
+	// pkIndexCreateResult must never return nil (both with broadcast acks and on fallback).
+	require.NoError(t, s.indexMeta.RemoveIndex(ctx, pkTestCollectionID, indexID))
+	err = s.pkIndexCreateResult(pkTestCollectionID, indexID, &types.BroadcastAppendResult{
+		AppendResults: map[string]*types.AppendResult{
+			pkTestVChannel0: {Extra: pkAck(t, pkindexpb.CreateIndexAckResult_NOT_EMPTY)},
+		},
+	})
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	assert.Contains(t, err.Error(), pkTestVChannel0)
+
+	err = s.pkIndexCreateResult(pkTestCollectionID, indexID, nil)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
 }

@@ -158,8 +158,8 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 
 	isPKIndexType := common.GetIndexType(req.GetIndexParams()) == common.PrimaryKeyIndexType
 	if isPKIndexType {
-		if err := s.checkPKIndexCreate(ctx, coll, req); err != nil {
-			mlog.Warn(ctx, "primary key index can not be created", mlog.FieldCollectionID(req.GetCollectionID()), mlog.Err(err))
+		if err := s.checkPKIndexCreateRequest(coll, req); err != nil {
+			mlog.Warn(ctx, "primary key index request is invalid", mlog.FieldCollectionID(req.GetCollectionID()), mlog.Err(err))
 			metrics.IndexRequestCounter.WithLabelValues(metrics.FailLabel).Inc()
 			return merr.Status(err), nil
 		}
@@ -306,6 +306,17 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 	req.IndexName = resolvedName
 	idx.IndexName = resolvedName
 
+	// Run creation preconditions (switch, streaming node versions, empty
+	// collection) AFTER PlanCreateIndex so idempotent re-sends of an already
+	// existing PRIMARY_KEY index succeed even after data has been written.
+	if isPKIndexType {
+		if err := s.checkPKIndexCreatePreconditions(ctx, req); err != nil {
+			mlog.Warn(ctx, "primary key index can not be created", mlog.FieldCollectionID(req.GetCollectionID()), mlog.Err(err))
+			metrics.IndexRequestCounter.WithLabelValues(metrics.FailLabel).Inc()
+			return merr.Status(err), nil
+		}
+	}
+
 	// Allocate or use provided index ID
 	var indexID int64
 	if req.GetPreserveIndexId() {
@@ -343,14 +354,17 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 	} else {
 		msg = builder.WithControlChannelBroadcast().MustBuildBroadcast()
 	}
-	if _, err = broadcaster.Broadcast(ctx, msg); err != nil {
+	broadcastRes, err := broadcaster.Broadcast(ctx, msg)
+	if err != nil {
 		mlog.Error(ctx, "CreateIndex fail", mlog.Err(err))
 		metrics.IndexRequestCounter.WithLabelValues(metrics.FailLabel).Inc()
 		return merr.Status(err), nil
 	}
 	if isPKIndexType {
-		// The broadcast returns after the callback wrote the index state.
-		if err := s.pkIndexCreateResult(req.GetCollectionID(), indexID); err != nil {
+		// Derive the RPC result directly from the broadcast acks (same rule as
+		// the callback) so fast compensating DropIndex + physical GC cannot hide
+		// a Failed state.
+		if err := s.pkIndexCreateResult(req.GetCollectionID(), indexID, broadcastRes); err != nil {
 			mlog.Warn(ctx, "primary key index creation failed", mlog.FieldCollectionID(req.GetCollectionID()), mlog.Err(err))
 			metrics.IndexRequestCounter.WithLabelValues(metrics.FailLabel).Inc()
 			return merr.Status(err), nil

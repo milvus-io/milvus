@@ -23,7 +23,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/pkindexpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 // broadcastAckExtraLocked returns the result that the ack of msg carries, nil
@@ -46,9 +45,7 @@ func (r *recoveryStorageImpl) broadcastAckExtraLocked(msg message.ImmutableMessa
 		return nil
 	}
 	outcome := pkindexpb.CreateIndexAckResult_NOT_EMPTY
-	if !paramtable.Get().StreamingCfg.PKIndexEnabled.GetAsBool() {
-		outcome = pkindexpb.CreateIndexAckResult_DISABLED
-	} else if state, ok := r.vchannelManager.PKIndexState(msg.VChannel()); ok &&
+	if state, ok := r.vchannelManager.PKIndexState(msg.VChannel()); ok &&
 		state.PKIndex.GetIndexId() == header.GetIndexId() &&
 		state.PKIndex.GetCheckpointTimeTick() == msg.TimeTick() {
 		outcome = pkindexpb.CreateIndexAckResult_ENABLED

@@ -23,6 +23,7 @@ import (
 	"github.com/cockroachdb/errors"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus/internal/datacoord/bulkimport"
 	"github.com/milvus-io/milvus/internal/datacoord/copysegment"
 	"github.com/milvus-io/milvus/internal/datacoord/ddl"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
@@ -33,7 +34,9 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
@@ -51,17 +54,10 @@ import (
 // index Failed, and the index inspector drops it.
 var pkIndexStreamingNodeVersions = semver.MustParseRange(">=3.0.0-beta")
 
-// checkPKIndexCreate checks a PRIMARY_KEY create request before the
-// broadcast: the switch, the field, the collection kind, the streaming node
-// versions, and the precheck that the collection is empty. It runs under the
-// collection lock of the broadcast, so no other DDL of the collection runs
-// at the same time. Writes still can: each streaming node decides again at
-// the position of the CreateIndex.
-func (s *Server) checkPKIndexCreate(ctx context.Context, coll *meta.CollectionInfo, req *indexpb.CreateIndexRequest) error {
-	if !paramtable.Get().StreamingCfg.PKIndexEnabled.GetAsBool() {
-		return merr.WrapErrParameterInvalidMsg("%s index is disabled, set %s to true to enable it",
-			common.PrimaryKeyIndexType, paramtable.Get().StreamingCfg.PKIndexEnabled.Key)
-	}
+// checkPKIndexCreateRequest validates the static schema properties of a
+// PRIMARY_KEY create request before planning so invalid requests cannot
+// match an existing index.
+func (s *Server) checkPKIndexCreateRequest(coll *meta.CollectionInfo, req *indexpb.CreateIndexRequest) error {
 	schema := coll.Schema
 	field := typeutil.GetField(schema, req.GetFieldID())
 	checker, err := indexparamcheck.GetIndexCheckerMgrInstance().GetChecker(common.PrimaryKeyIndexType)
@@ -76,6 +72,21 @@ func (s *Server) checkPKIndexCreate(ctx context.Context, coll *meta.CollectionIn
 	if typeutil.IsExternalCollection(schema) {
 		return merr.WrapErrParameterInvalidMsg("%s index is not supported on the external collection %d",
 			common.PrimaryKeyIndexType, req.GetCollectionID())
+	}
+	return nil
+}
+
+// checkPKIndexCreatePreconditions checks the dynamic preconditions for creating
+// a new PRIMARY_KEY index: the switch, the streaming node versions, and the
+// precheck that the collection is empty. It runs AFTER PlanCreateIndex under
+// the collection lock of the broadcast, so an idempotent retry for an already
+// existing PRIMARY_KEY index succeeds even on a populated collection. Writes
+// still can race: each streaming node decides again at the position of the
+// CreateIndex.
+func (s *Server) checkPKIndexCreatePreconditions(ctx context.Context, req *indexpb.CreateIndexRequest) error {
+	if !paramtable.Get().StreamingCfg.PKIndexEnabled.GetAsBool() {
+		return merr.WrapErrParameterInvalidMsg("%s index is disabled, set %s to true to enable it",
+			common.PrimaryKeyIndexType, paramtable.Get().StreamingCfg.PKIndexEnabled.Key)
 	}
 	if err := s.checkPKIndexStreamingNodeVersions(ctx); err != nil {
 		return err
@@ -130,6 +141,14 @@ func (s *Server) checkPKIndexCollectionEmpty(ctx context.Context, collectionID i
 				common.PrimaryKeyIndexType, collectionID)
 		}
 	}
+	if s.importMeta != nil {
+		unfinished := s.importMeta.CountJobBy(ctx, bulkimport.WithCollectionID(collectionID),
+			bulkimport.WithoutJobStates(internalpb.ImportJobState_Completed, internalpb.ImportJobState_Failed))
+		if unfinished > 0 {
+			return merr.WrapErrParameterInvalidMsg("%s index can only be created on an empty collection, collection %d has %d unfinished import jobs",
+				common.PrimaryKeyIndexType, collectionID, unfinished)
+		}
+	}
 	return nil
 }
 
@@ -145,19 +164,41 @@ func (s *Server) notifyPKIndexFailed(ctx context.Context, collectionID, indexID 
 }
 
 // pkIndexCreateResult returns the error of the create RPC of the primary key
-// index indexID, after the callback of its CreateIndex wrote its state.
-// It looks up by ID (including logically deleted definitions) so a fast
-// compensating DropIndex cannot hide the Failed state before the RPC returns.
-// A streaming node decided at the position of the CreateIndex, so a vchannel
-// that was not empty there is not a race: the rows were written by the user
-// before the create, and a retry fails the same way.
-func (s *Server) pkIndexCreateResult(collectionID, indexID int64) error {
-	for _, idx := range s.indexMeta.GetIndexesByID(collectionID, []int64{indexID}) {
-		if idx.IndexID == indexID && idx.State == commonpb.IndexState_Failed {
-			return merr.WrapErrParameterInvalidMsg("%s", idx.FailReason)
+// index indexID, after the broadcast returns. It evaluates the broadcast ack
+// results directly using the same PKIndexStateOf rule as the callback so a fast
+// compensating DropIndex + physical index GC removal cannot hide a Failed state.
+// When AppendResults are absent (e.g. legacy test stubs), it falls back to meta
+// lookup and treats a missing index as an error rather than success.
+func (s *Server) pkIndexCreateResult(collectionID, indexID int64, broadcastRes *types.BroadcastAppendResult) error {
+	if broadcastRes != nil && len(broadcastRes.AppendResults) > 0 {
+		results := make(map[string]*message.AppendResult, len(broadcastRes.AppendResults))
+		for vchannel, res := range broadcastRes.AppendResults {
+			if res == nil {
+				results[vchannel] = nil
+				continue
+			}
+			results[vchannel] = &message.AppendResult{
+				MessageID:              res.MessageID,
+				LastConfirmedMessageID: res.LastConfirmedMessageID,
+				TimeTick:               res.TimeTick,
+				Extra:                  res.Extra,
+			}
+		}
+		if state, reason := index.PKIndexStateOf(results); state == commonpb.IndexState_Failed {
+			return merr.WrapErrParameterInvalidMsg("%s", reason)
+		}
+		return nil
+	}
+	indexes := s.indexMeta.GetIndexesByID(collectionID, []int64{indexID})
+	for _, idx := range indexes {
+		if idx.IndexID == indexID {
+			if idx.State == commonpb.IndexState_Failed {
+				return merr.WrapErrParameterInvalidMsg("%s", idx.FailReason)
+			}
+			return nil
 		}
 	}
-	return nil
+	return merr.WrapErrParameterInvalidMsg("primary key index %d of collection %d was not created", indexID, collectionID)
 }
 
 // buildDropIndexMessage builds the DropIndex of indexIDs of a collection.
