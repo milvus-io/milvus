@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 
+	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -33,7 +34,10 @@ func TestPreparedQVNativeExecutesOnLoadWorkerThread(t *testing.T) {
 			nativeThread = unix.Gettid()
 			return nil
 		}).Build()
-		task, err := realQVSegmentLoader{}.PrepareBase(context.Background(), &querypb.SegmentLoadInfo{Level: datapb.SegmentLevel_L1}, collection)
+		task, err := realQVSegmentLoader{}.PrepareLoad(context.Background(), qnview.LoadRequest{
+			Collection: collection,
+			LoadInfo:   &querypb.SegmentLoadInfo{Level: datapb.SegmentLevel_L1},
+		}, &qnview.LoadResult{})
 		require.NoError(t, err)
 		pool := conc.NewPool[any](1)
 		defer pool.Release()
@@ -41,7 +45,7 @@ func TestPreparedQVNativeExecutesOnLoadWorkerThread(t *testing.T) {
 			runtime.LockOSThread()
 			defer runtime.UnlockOSThread()
 			workerThread = unix.Gettid()
-			_, _, err := task.Execute(context.Background())
+			err := task.Execute(context.Background())
 			return nil, err
 		}).Await()
 		require.NoError(t, err)

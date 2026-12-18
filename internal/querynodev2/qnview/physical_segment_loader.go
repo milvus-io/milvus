@@ -8,29 +8,25 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 )
 
-// PhysicalSegmentLoader prepares an executable plan without loading payloads.
-// The caller retains collection, manifest and source references through Close.
-// PrepareBase includes the initial read. PrepareRead updates an existing base.
+// LoadRequest uses the resolved load info for one attempt. A nil Base requests
+// a new segment and its first read. An existing Base can have a nil Reuse.
+type LoadRequest struct {
+	Collection CollectionRuntime
+	LoadInfo   *querypb.SegmentLoadInfo
+	Base       TransformSegment
+	Reuse      segments.ReadState
+}
+
+// LoadResult receives a new Base only on initial load. Execute transfers the
+// successful result to the caller, which may publish or discard it after Close.
+type LoadResult struct {
+	Base TransformSegment
+	Read segments.ReadState
+}
+
+// PhysicalSegmentLoader prepares a task without loading payloads. The caller
+// retains the collection, manifest and source references through task cleanup.
 type PhysicalSegmentLoader interface {
-	PrepareBase(context.Context, *querypb.SegmentLoadInfo, CollectionRuntime) (PreparedBaseLoad, error)
-	PrepareRead(context.Context, TransformSegment, segments.ReadState, CollectionRuntime, SegmentLoadInfoSnapshot) (PreparedReadLoad, error)
+	PrepareLoad(context.Context, LoadRequest, *LoadResult) (loadscheduler.Prepared, error)
 	AdoptReadState(TransformSegment, segments.ReadState) error
-}
-
-// PreparedBaseLoad is single-use and not concurrent-safe. Execute joins all
-// companion work. The caller owns a successful result and keeps it alive through
-// Close; on failure Close destroys the unpublished segment before admission is released.
-type PreparedBaseLoad interface {
-	Admit(context.Context) (loadscheduler.Admission, bool, error)
-	Execute(context.Context) (TransformSegment, segments.ReadState, error)
-	Close()
-}
-
-// PreparedReadLoad transfers a validated private read only on success. The
-// caller keeps the returned read alive through Close before publishing or
-// discarding it. Close destroys an untransferred read.
-type PreparedReadLoad interface {
-	Admit(context.Context) (segments.LoadResourceReservation, bool, error)
-	Execute(context.Context) (segments.ReadState, error)
-	Close()
 }

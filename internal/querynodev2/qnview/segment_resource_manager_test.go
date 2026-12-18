@@ -31,47 +31,44 @@ import (
 
 type resourceTestLoader struct{}
 
-type testBasePlan func(context.Context) (TransformSegment, segments.ReadState, error)
+type resourceTestPlan struct {
+	ctx     context.Context
+	execute func() error
+}
 
-func (testBasePlan) Admit(context.Context) (loadscheduler.Admission, bool, error) {
+func (*resourceTestPlan) Admit(context.Context) (loadscheduler.Admission, bool, error) {
 	return nil, false, nil
 }
-func (p testBasePlan) Execute(ctx context.Context) (TransformSegment, segments.ReadState, error) {
-	return p(ctx)
-}
-func (testBasePlan) Close() {}
-
-type testReadPlan func(context.Context) (segments.ReadState, error)
-
-func (testReadPlan) Admit(context.Context) (segments.LoadResourceReservation, bool, error) {
-	return nil, false, nil
-}
-func (p testReadPlan) Execute(ctx context.Context) (segments.ReadState, error) { return p(ctx) }
-func (testReadPlan) Close()                                                    {}
-
-func (l *resourceTestLoader) PrepareRead(_ context.Context, s TransformSegment, reuse segments.ReadState, c CollectionRuntime, snapshot SegmentLoadInfoSnapshot) (PreparedReadLoad, error) {
-	return testReadPlan(func(ctx context.Context) (segments.ReadState, error) {
-		return l.PrepareReadState(ctx, s, reuse, c, snapshot)
-	}), nil
-}
+func (p *resourceTestPlan) Execute(context.Context) error { return p.execute() }
+func (*resourceTestPlan) Close()                          {}
 
 func (*resourceTestLoader) AdoptReadState(TransformSegment, segments.ReadState) error {
 	panic("unpatched")
 }
 
-func (l *resourceTestLoader) PrepareBase(_ context.Context, info *querypb.SegmentLoadInfo, c CollectionRuntime) (PreparedBaseLoad, error) {
-	return testBasePlan(func(ctx context.Context) (TransformSegment, segments.ReadState, error) {
-		s, err := l.Load(ctx, info, c)
-		if err != nil {
-			return nil, nil, err
+func (l *resourceTestLoader) PrepareLoad(ctx context.Context, req LoadRequest, result *LoadResult) (loadscheduler.Prepared, error) {
+	return &resourceTestPlan{ctx: ctx, execute: func() error {
+		base := req.Base
+		var err error
+		if base == nil {
+			base, err = l.Load(ctx, req.LoadInfo, req.Collection)
+			if err != nil {
+				return err
+			}
 		}
-		read, err := l.PrepareReadState(ctx, s, nil, c, SegmentLoadInfoSnapshot{LoadInfo: info})
+		read, err := l.PrepareReadState(ctx, base, req.Reuse, req.Collection, SegmentLoadInfoSnapshot{LoadInfo: req.LoadInfo})
 		if err != nil {
-			_ = s.Release(ctx)
-			return nil, nil, err
+			if req.Base == nil {
+				_ = base.Release(ctx)
+			}
+			return err
 		}
-		return s, read, nil
-	}), nil
+		if req.Base == nil {
+			result.Base = base
+		}
+		result.Read = read
+		return nil
+	}}, nil
 }
 
 func (*resourceTestLoader) Load(context.Context, *querypb.SegmentLoadInfo, CollectionRuntime) (TransformSegment, error) {
@@ -694,7 +691,7 @@ func TestSegmentResourceClosesManifestOnRejectedReservation(t *testing.T) {
 			return snapshot, nil
 		})
 		var admitted []*packed.LoadManifest
-		mockey.Mock((*physicalPreparation).Admit).To(func(a *physicalPreparation, _ context.Context) (loadscheduler.Admission, bool, error) {
+		mockey.Mock((*resourceTestPlan).Admit).To(func(a *resourceTestPlan, _ context.Context) (loadscheduler.Admission, bool, error) {
 			admitted = append(admitted, packed.LoadManifestFromContext(a.ctx, path))
 			if len(admitted) == 1 {
 				return nil, false, merr.ErrServiceUnavailable

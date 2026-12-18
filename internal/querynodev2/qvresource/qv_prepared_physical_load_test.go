@@ -4,6 +4,7 @@ package qvresource
 
 import (
 	"context"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 
@@ -14,7 +15,9 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -88,32 +91,35 @@ func TestPreparedQVBaseHandoff(t *testing.T) {
 					return nil
 				}).Build()
 				physical := realQVSegmentLoader{}
-				task, err := physical.PrepareBase(context.Background(), &querypb.SegmentLoadInfo{Level: datapb.SegmentLevel_L1, InsertChannel: "v1", TransformStartAfterTimetick: 10}, runtime)
+				var result qnview.LoadResult
+				task, err := physical.PrepareLoad(context.Background(), qnview.LoadRequest{
+					Collection: runtime,
+					LoadInfo:   &querypb.SegmentLoadInfo{Level: datapb.SegmentLevel_L1, InsertChannel: "v1", TransformStartAfterTimetick: 10},
+				}, &result)
 				require.NoError(t, err)
 				require.Zero(t, pk.Load())
 				require.Zero(t, executed.Load())
 				pool := conc.NewPool[any](1)
 				defer pool.Release()
-				var result qnview.TransformSegment
-				_, err = pool.Submit(func() (any, error) { var e error; result, _, e = task.Execute(context.Background()); return nil, e }).Await()
+				_, err = pool.Submit(func() (any, error) { return nil, task.Execute(context.Background()) }).Await()
 				require.True(t, pkJoined.Load())
 				if failure && mode != "payload_panic" {
 					require.ErrorIs(t, err, failureCause)
 				}
 				if failure {
 					require.Error(t, err)
-					require.Nil(t, result)
+					require.Zero(t, result)
 				} else {
 					require.NoError(t, err)
-					require.Equal(t, "v1", result.VChannel())
-					require.Equal(t, uint64(10), result.TransformStartAfterTimeTick())
+					require.Equal(t, "v1", result.Base.VChannel())
+					require.Equal(t, uint64(10), result.Base.TransformStartAfterTimeTick())
 				}
 				if loadFailed {
 					require.Zero(t, finalized.Load())
 				} else {
 					require.Equal(t, int32(1), finalized.Load())
 				}
-				_, _, err = task.Execute(context.Background())
+				err = task.Execute(context.Background())
 				require.Error(t, err)
 				task.Close()
 				task.Close()
@@ -136,7 +142,10 @@ func TestPreparedQVBasePrepareFailureClosesSegment(t *testing.T) {
 		mockey.Mock(realQVSegmentLoader.NewSegment).Return(local, nil).Build()
 		mockey.Mock(segments.PreparePhysicalLoad).Return(nil, merr.WrapErrServiceInternalMsg("prepare failed")).Build()
 		mockey.Mock((*qvLocalSegment).Release).To(func(_ *qvLocalSegment, _ context.Context) error { released++; return nil }).Build()
-		task, err := realQVSegmentLoader{}.PrepareBase(context.Background(), &querypb.SegmentLoadInfo{Level: datapb.SegmentLevel_L1}, runtime)
+		task, err := realQVSegmentLoader{}.PrepareLoad(context.Background(), qnview.LoadRequest{
+			Collection: runtime,
+			LoadInfo:   &querypb.SegmentLoadInfo{Level: datapb.SegmentLevel_L1},
+		}, &qnview.LoadResult{})
 		require.Error(t, err)
 		require.Nil(t, task)
 		require.Equal(t, 1, released)
@@ -150,24 +159,39 @@ func TestPreparedQVReadHandoff(t *testing.T) {
 		runtime := preparedQVRuntime()
 		local := &qvLocalSegment{segment: &segments.LocalSegment{}, collection: runtime.collection}
 		transform := newQueryViewTransformSegment(local, "v1", 10)
+		dir := t.TempDir()
+		config := &indexpb.StorageConfig{StorageType: "local", RootPath: dir}
+		path, err := packed.CreateManifestForSegment(filepath.Join(dir, "segment"), []string{"100"}, "parquet",
+			[]packed.Fragment{{FilePath: filepath.Join(dir, "data.parquet"), EndRow: 10}}, config)
+		require.NoError(t, err)
+		manifest, err := packed.OpenLoadManifest(t.Context(), path, config)
+		require.NoError(t, err)
+		defer manifest.Close()
 		plan := &segments.PreparedPhysicalRead{}
 		result := &preparedQVRead{}
 		executions, closed := 0, 0
 		mockey.Mock(segments.PreparePhysicalRead).Return(plan, nil).Build()
-		mockey.Mock((*segments.PreparedPhysicalRead).Execute).To(func(_ *segments.PreparedPhysicalRead, _ context.Context) (segments.ReadState, error) {
+		mockey.Mock((*segments.PreparedPhysicalRead).Execute).To(func(_ *segments.PreparedPhysicalRead, ctx context.Context) (segments.ReadState, error) {
+			require.Same(t, manifest, packed.LoadManifestFromContext(ctx, path))
 			executions++
 			return result, nil
 		}).Build()
 		mockey.Mock((*segments.PreparedPhysicalRead).Close).To(func(*segments.PreparedPhysicalRead) { closed++ }).Build()
 		physical := realQVSegmentLoader{}
-		task, err := physical.PrepareRead(context.Background(), transform, nil, runtime, qnview.SegmentLoadInfoSnapshot{LoadInfo: &querypb.SegmentLoadInfo{Level: datapb.SegmentLevel_L1}})
+		var loaded qnview.LoadResult
+		task, err := physical.PrepareLoad(packed.WithLoadManifest(t.Context(), manifest), qnview.LoadRequest{
+			Collection: runtime, Base: transform,
+			LoadInfo: &querypb.SegmentLoadInfo{Level: datapb.SegmentLevel_L1, ManifestPath: path},
+		}, &loaded)
 		require.NoError(t, err)
 		require.Zero(t, executions)
-		got, err := task.Execute(context.Background())
+		err = task.Execute(context.Background())
 		require.NoError(t, err)
-		require.Same(t, result, got)
+		require.Nil(t, loaded.Base)
+		require.Same(t, result, loaded.Read)
 		task.Close()
 		require.Equal(t, 1, closed)
+		require.NotNil(t, manifest.Native(), "the manager owns the manifest through completion")
 	})
 }
 
@@ -182,12 +206,16 @@ func TestPreparedQVL0UsesReadPlan(t *testing.T) {
 		mockey.Mock(realQVSegmentLoader.LoadPKCandidate).Return(nil).Build()
 		mockey.Mock((*segments.PreparedPhysicalRead).Execute).Return(read, nil).Build()
 		mockey.Mock(realQVSegmentLoader.FinalizeLoad).Return(nil).Build()
-		p, err := physical.PrepareBase(t.Context(), &querypb.SegmentLoadInfo{Level: datapb.SegmentLevel_L0}, runtime)
+		var loaded qnview.LoadResult
+		p, err := physical.PrepareLoad(t.Context(), qnview.LoadRequest{
+			Collection: runtime,
+			LoadInfo:   &querypb.SegmentLoadInfo{Level: datapb.SegmentLevel_L0},
+		}, &loaded)
 		require.NoError(t, err)
-		base, got, err := p.Execute(t.Context())
+		err = p.Execute(t.Context())
 		require.NoError(t, err)
-		require.NotNil(t, base)
-		require.Same(t, read, got)
+		require.NotNil(t, loaded.Base)
+		require.Same(t, read, loaded.Read)
 		p.Close()
 	})
 }
@@ -208,7 +236,10 @@ func TestPreparedQVAdmissionAndQueuedClose(t *testing.T) {
 		mockey.Mock(mockey.GetNestedMethod(plan, "Admit")).Return(reservation, false, nil).Build()
 		mockey.Mock((*segments.PreparedPhysicalLoad).Close).To(func(*segments.PreparedPhysicalLoad) { order = append(order, "plan") }).Build()
 		mockey.Mock((*qvLocalSegment).Release).To(func(_ *qvLocalSegment, _ context.Context) error { order = append(order, "segment"); return nil }).Build()
-		task, err := realQVSegmentLoader{}.PrepareBase(context.Background(), &querypb.SegmentLoadInfo{Level: datapb.SegmentLevel_L1}, runtime)
+		task, err := realQVSegmentLoader{}.PrepareLoad(context.Background(), qnview.LoadRequest{
+			Collection: runtime,
+			LoadInfo:   &querypb.SegmentLoadInfo{Level: datapb.SegmentLevel_L1},
+		}, &qnview.LoadResult{})
 		require.NoError(t, err)
 		admission, retry, err := task.Admit(context.Background())
 		require.NoError(t, err)
@@ -235,7 +266,10 @@ func TestPreparedQVReadAdmissionFailureAndClose(t *testing.T) {
 		mockey.Mock(segments.PreparePhysicalRead).Return(plan, nil).Build()
 		mockey.Mock(mockey.GetNestedMethod(plan, "Admit")).Return(nil, true, failure).Build()
 		mockey.Mock((*segments.PreparedPhysicalRead).Close).To(func(*segments.PreparedPhysicalRead) { closes++ }).Build()
-		task, err := realQVSegmentLoader{}.PrepareRead(context.Background(), newQueryViewTransformSegment(local, "", 0), nil, runtime, qnview.SegmentLoadInfoSnapshot{LoadInfo: &querypb.SegmentLoadInfo{Level: datapb.SegmentLevel_L1}})
+		task, err := realQVSegmentLoader{}.PrepareLoad(context.Background(), qnview.LoadRequest{
+			Collection: runtime, Base: newQueryViewTransformSegment(local, "", 0),
+			LoadInfo: &querypb.SegmentLoadInfo{Level: datapb.SegmentLevel_L1},
+		}, &qnview.LoadResult{})
 		require.NoError(t, err)
 		admission, retry, err := task.Admit(context.Background())
 		require.ErrorIs(t, err, failure)
@@ -257,7 +291,10 @@ func TestPreparedQVBasePreparePanicClosesSegment(t *testing.T) {
 		}).Build()
 		mockey.Mock((*qvLocalSegment).Release).To(func(_ *qvLocalSegment, _ context.Context) error { released++; return nil }).Build()
 		require.PanicsWithValue(t, "prepare panic", func() {
-			_, _ = realQVSegmentLoader{}.PrepareBase(context.Background(), &querypb.SegmentLoadInfo{Level: datapb.SegmentLevel_L1}, runtime)
+			_, _ = realQVSegmentLoader{}.PrepareLoad(context.Background(), qnview.LoadRequest{
+				Collection: runtime,
+				LoadInfo:   &querypb.SegmentLoadInfo{Level: datapb.SegmentLevel_L1},
+			}, &qnview.LoadResult{})
 		})
 		require.Equal(t, 1, released)
 	})

@@ -89,7 +89,7 @@ func setupResourceSchedulingTest(t *testing.T) *resourceSchedulingFixture {
 		}
 		if err == nil {
 			a.base = &segmentBase{segment: &fakeTransformSegment{id: a.resource.id}, operationRefs: 1, caughtUp: f.caughtUp, registration: instantTransformRegistration{}}
-			a.loadedRead = &resourceTestRead{}
+			a.result.Read = &resourceTestRead{}
 		}
 		a.complete(err)
 	}).Build()

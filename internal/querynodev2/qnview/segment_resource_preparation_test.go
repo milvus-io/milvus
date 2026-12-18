@@ -19,7 +19,6 @@ import (
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -38,60 +37,47 @@ type asyncResourceAdmission struct{ releases *atomic.Int32 }
 
 func (a asyncResourceAdmission) Release() { a.releases.Add(1) }
 
-type asyncResourceBase struct {
-	owner *asyncResourcePreparer
-	id    int64
+type asyncResourcePlan struct {
+	owner   *asyncResourcePreparer
+	execute func() error
 }
 
-func (p *asyncResourceBase) Admit(context.Context) (loadscheduler.Admission, bool, error) {
+func (p *asyncResourcePlan) Admit(context.Context) (loadscheduler.Admission, bool, error) {
 	return asyncResourceAdmission{&p.owner.releases}, false, nil
 }
 
-func (p *asyncResourceBase) Execute(ctx context.Context) (TransformSegment, segments.ReadState, error) {
-	if p.owner.baseExecute != nil {
-		if err := p.owner.baseExecute(ctx); err != nil {
-			return nil, nil, err
+func (p *asyncResourcePlan) Execute(context.Context) error { return p.execute() }
+func (p *asyncResourcePlan) Close()                        { p.owner.closes.Add(1) }
+
+func (p *asyncResourcePreparer) PrepareLoad(ctx context.Context, req LoadRequest, result *LoadResult) (loadscheduler.Prepared, error) {
+	execute := p.readExecute
+	if req.Base == nil {
+		p.bases.Add(1)
+		if p.basePrepare != nil {
+			if err := p.basePrepare(ctx); err != nil {
+				return nil, err
+			}
 		}
+		execute = p.baseExecute
+	} else {
+		p.reads.Add(1)
 	}
-	var initial segments.ReadState = &resourceTestRead{}
-	if p.owner.readResult != nil {
-		initial = p.owner.readResult()
-	}
-	return &fakeTransformSegment{id: p.id}, initial, nil
-}
-func (p *asyncResourceBase) Close() { p.owner.closes.Add(1) }
-
-type asyncResourceRead struct{ owner *asyncResourcePreparer }
-
-func (p *asyncResourceRead) Admit(context.Context) (segments.LoadResourceReservation, bool, error) {
-	return asyncResourceAdmission{&p.owner.releases}, false, nil
-}
-
-func (p *asyncResourceRead) Execute(ctx context.Context) (segments.ReadState, error) {
-	if p.owner.readExecute != nil {
-		if err := p.owner.readExecute(ctx); err != nil {
-			return nil, err
+	return &asyncResourcePlan{owner: p, execute: func() error {
+		if execute != nil {
+			if err := execute(ctx); err != nil {
+				return err
+			}
 		}
-	}
-	if p.owner.readResult != nil {
-		return p.owner.readResult(), nil
-	}
-	return &resourceTestRead{}, nil
-}
-func (p *asyncResourceRead) Close() { p.owner.closes.Add(1) }
-func (p *asyncResourcePreparer) PrepareBase(ctx context.Context, info *querypb.SegmentLoadInfo, _ CollectionRuntime) (PreparedBaseLoad, error) {
-	p.bases.Add(1)
-	if p.basePrepare != nil {
-		if err := p.basePrepare(ctx); err != nil {
-			return nil, err
+		if req.Base == nil {
+			result.Base = &fakeTransformSegment{id: req.LoadInfo.SegmentID}
 		}
-	}
-	return &asyncResourceBase{owner: p, id: info.SegmentID}, nil
-}
-
-func (p *asyncResourcePreparer) PrepareRead(context.Context, TransformSegment, segments.ReadState, CollectionRuntime, SegmentLoadInfoSnapshot) (PreparedReadLoad, error) {
-	p.reads.Add(1)
-	return &asyncResourceRead{owner: p}, nil
+		if p.readResult != nil {
+			result.Read = p.readResult()
+		} else {
+			result.Read = &resourceTestRead{}
+		}
+		return nil
+	}}, nil
 }
 
 func setupAsyncResourceTest(t *testing.T, p *asyncResourcePreparer, window int) (*resourceTestFixture, *conc.Pool[any]) {
@@ -455,7 +441,7 @@ func TestAsyncResourceStaleCompletionDoesNotReplaceAttempt(t *testing.T) {
 		current := &physicalPreparation{}
 		r.preparing = current
 		r.operations.Add(1)
-		attempt := &physicalPreparation{resource: r, binding: &segmentBinding{view: view}, ctx: ctx, cancel: cancel, loadedBase: &fakeTransformSegment{}}
+		attempt := &physicalPreparation{resource: r, binding: &segmentBinding{view: view}, ctx: ctx, cancel: cancel, result: LoadResult{Base: &fakeTransformSegment{}}}
 		attempt.complete(nil)
 		attempt.complete(nil)
 		require.Same(t, current, r.preparing)
@@ -593,7 +579,9 @@ func TestAsyncResourceNodeTaskCancellationBoundary(t *testing.T) {
 				entered := make(chan struct{})
 				p := &asyncResourcePreparer{}
 				if duringPrepare {
-					p.basePrepare = func(ctx context.Context) error { close(entered); <-ctx.Done(); return ctx.Err() }
+					// Native preparation can succeed after cancellation. The caller
+					// still owns the unsubmitted plan and must close it.
+					p.basePrepare = func(ctx context.Context) error { close(entered); <-ctx.Done(); return nil }
 				} else {
 					p.baseExecute = func(ctx context.Context) error { close(entered); return ctx.Err() }
 				}
@@ -624,6 +612,8 @@ func TestAsyncResourceNodeTaskCancellationBoundary(t *testing.T) {
 					<-entered
 					cancel()
 					require.NoError(t, <-done)
+					require.EqualValues(t, 1, p.closes.Load())
+					require.Zero(t, p.releases.Load())
 					require.True(t, asyncResourceState(f, func(r *segmentResource) bool { return r.preparing == nil }))
 				} else {
 					require.NoError(t, <-done)

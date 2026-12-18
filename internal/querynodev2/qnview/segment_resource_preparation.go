@@ -5,7 +5,6 @@ import (
 	"sync"
 
 	"github.com/milvus-io/milvus/internal/querynodev2/loadscheduler"
-	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -14,9 +13,8 @@ import (
 )
 
 // physicalPreparation is one resource incarnation's outstanding physical work.
-// manager.mu protects its demand, handle and source references. Prepared objects
-// and result fields pass from the preparing goroutine to scheduler execution and
-// then completion; no other goroutine accesses them during that ownership.
+// manager.mu protects its demand, handle and source references. Only the task
+// writes result, and only completion reads it after task cleanup.
 type physicalPreparation struct {
 	resource     *segmentResource
 	binding      *segmentBinding
@@ -28,12 +26,8 @@ type physicalPreparation struct {
 	handle       *loadscheduler.Handle
 	manifest     *packed.LoadManifest
 	base         *segmentBase
-	reuse        segments.ReadState
 	releaseReuse func()
-	baseLoad     PreparedBaseLoad
-	readLoad     PreparedReadLoad
-	loadedBase   TransformSegment
-	loadedRead   segments.ReadState
+	result       LoadResult
 	finishOnce   sync.Once
 }
 
@@ -104,6 +98,7 @@ func (a *physicalPreparation) prepare(schedulerCtx context.Context) {
 	defer stopSchedulerCancel()
 	r, m := a.resource, a.resource.manager
 	var err error
+	var plan loadscheduler.Prepared
 	transferred := false
 	defer func() {
 		if value := recover(); value != nil {
@@ -118,43 +113,40 @@ func (a *physicalPreparation) prepare(schedulerCtx context.Context) {
 				}
 				a.complete(err)
 			}()
-			a.Close()
+			if plan != nil {
+				plan.Close()
+			}
 		}
 	}()
-	ctx := a.permit.Context()
+	ctx := a.ctx
 	if err = ctx.Err(); err != nil {
 		return
 	}
-	infoSnapshot := *a.target.snapshot
-	infoSnapshot.LoadInfo, a.manifest, err = r.resolveLoadInfo(ctx, a.binding, a.collection, infoSnapshot)
+	req := LoadRequest{Collection: a.collection}
+	req.LoadInfo, a.manifest, err = r.resolveLoadInfo(ctx, a.binding, a.collection, *a.target.snapshot)
 	if err != nil {
 		return
 	}
 	if a.manifest != nil {
 		ctx = packed.WithLoadManifest(ctx, a.manifest)
 	}
-	// Keep the same manifest-bearing context for Execute and its companion reads.
-	a.ctx = ctx
 	m.mu.Lock()
 	a.updateDemandLocked()
 	if err = ctx.Err(); err == nil {
-		a.base, a.reuse = r.findCompatibleBaseLocked(infoSnapshot.LoadInfo, a.collection)
+		a.base, req.Reuse = r.findCompatibleBaseLocked(req.LoadInfo, a.collection)
 		if a.base != nil {
 			a.base.operationRefs++
+			req.Base = a.base.segment
 		}
-		if a.reuse != nil {
-			a.releaseReuse = a.reuse.RetainReadState()
+		if req.Reuse != nil {
+			a.releaseReuse = req.Reuse.RetainReadState()
 		}
 	}
 	m.mu.Unlock()
 	if err != nil {
 		return
 	}
-	if a.base == nil {
-		a.baseLoad, err = m.loader.PrepareBase(ctx, infoSnapshot.LoadInfo, a.collection)
-	} else {
-		a.readLoad, err = m.loader.PrepareRead(ctx, a.base.segment, a.reuse, a.collection, infoSnapshot)
-	}
+	plan, err = m.loader.PrepareLoad(ctx, req, &a.result)
 	if err != nil {
 		return
 	}
@@ -165,36 +157,10 @@ func (a *physicalPreparation) prepare(schedulerCtx context.Context) {
 	m.mu.Lock()
 	priority := a.updateDemandLocked()
 	if err = ctx.Err(); err == nil {
-		a.handle, err = a.permit.Submit(priority, a, a.complete)
+		a.handle, err = a.permit.Submit(priority, plan, a.complete)
 		transferred = err == nil
 	}
 	m.mu.Unlock()
-}
-
-func (a *physicalPreparation) Admit(ctx context.Context) (loadscheduler.Admission, bool, error) {
-	if a.baseLoad != nil {
-		return a.baseLoad.Admit(ctx)
-	}
-	return a.readLoad.Admit(ctx)
-}
-
-func (a *physicalPreparation) Execute(context.Context) (err error) {
-	ctx := a.ctx
-	if a.baseLoad != nil {
-		a.loadedBase, a.loadedRead, err = a.baseLoad.Execute(ctx)
-	} else {
-		a.loadedRead, err = a.readLoad.Execute(ctx)
-	}
-	return err
-}
-
-func (a *physicalPreparation) Close() {
-	if a.baseLoad != nil {
-		a.baseLoad.Close()
-	}
-	if a.readLoad != nil {
-		a.readLoad.Close()
-	}
 }
 
 // complete runs after Prepared.Close and before admission release. It must
@@ -238,22 +204,22 @@ func (a *physicalPreparation) completeOnce(err error) {
 	consumers := a.consumersLocked()
 	keep := current && !r.closing && len(consumers) > 0 && a.ctx.Err() == nil
 	if keep && err == nil {
-		if a.loadedBase != nil {
-			segment := &transformStartSegment{TransformSegment: a.loadedBase, startAfter: a.target.snapshot.LoadInfo.GetTransformStartAfterTimetick()}
+		if a.result.Base != nil {
+			segment := &transformStartSegment{TransformSegment: a.result.Base, startAfter: a.target.snapshot.LoadInfo.GetTransformStartAfterTimetick()}
 			ctx, cancel := context.WithCancel(r.ctx) // #nosec G118 -- The base owns cancellation until retirement or resource shutdown.
 			catchup = &segmentBase{segment: segment, snapshot: *a.target.snapshot, ctx: ctx, cancel: cancel, catchupRunning: true}
 			r.bases = append(r.bases, catchup)
 			r.operations.Add(1)
-			a.loadedBase = nil
+			a.result.Base = nil
 		}
-		if a.loadedRead != nil {
-			result := a.target
-			result.base, result.read = a.base, a.loadedRead
+		if a.result.Read != nil {
+			prepared := a.target
+			prepared.base, prepared.read = a.base, a.result.Read
 			if catchup != nil {
-				result.base = catchup
+				prepared.base = catchup
 			}
-			r.reads = append(r.reads, &result)
-			a.loadedRead = nil
+			r.reads = append(r.reads, &prepared)
+			a.result.Read = nil
 			if a.base != nil && a.base.caughtUp {
 				r.publishReadyLocked()
 			}
@@ -277,11 +243,11 @@ func (a *physicalPreparation) completeOnce(err error) {
 	if catchup != nil {
 		go r.catchup(catchup)
 	}
-	if a.loadedRead != nil {
-		a.loadedRead.ReleaseReadState()
+	if a.result.Read != nil {
+		a.result.Read.ReleaseReadState()
 	}
-	if a.loadedBase != nil {
-		_ = a.loadedBase.Release(context.WithoutCancel(r.ctx))
+	if a.result.Base != nil {
+		_ = a.result.Base.Release(context.WithoutCancel(r.ctx))
 	}
 	for _, view := range failedViews {
 		m.failView(view, err)
