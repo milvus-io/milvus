@@ -26,7 +26,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
-	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 )
 
 func TestJobIDRangesSet_NilCheckNotEmptyCheck(t *testing.T) {
@@ -50,7 +49,6 @@ func TestUpdateJobIDRanges_SetsRangesAndPersists(t *testing.T) {
 			State: internalpb.ImportJobState_PreImporting,
 			Files: []*internalpb.ImportFile{{Id: 10}, {Id: 11}},
 		},
-		Tr: timerecord.NewTimeRecorder("test"),
 	}
 	require.NoError(t, importMeta.AddJob(ctx, job))
 

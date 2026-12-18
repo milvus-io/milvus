@@ -289,7 +289,7 @@ func TestSnapshotPreparationPersistence(t *testing.T) {
 			payload, err := protojson.Marshal(metadata)
 			require.NoError(t, err)
 			objects["root/snapshots/1/metadata/2.json"] = payload
-			m := &Meta{Jobs: make(map[int64]ImportJob), tasks: newImportTasks(), Catalog: &catalog{}}
+			m := NewMetaForTest(&catalog{})
 			reads := 0
 			read := mockey.Mock((*sourceCM).Read).To(func(_ *sourceCM, _ context.Context, key string) ([]byte, error) {
 				reads++
@@ -334,7 +334,7 @@ func TestSnapshotPreparationPersistence(t *testing.T) {
 				job = &Job{ImportJob: &datapb.ImportJob{}}
 				require.NoError(t, proto.Unmarshal(encoded, job.ImportJob))
 			}
-			m.Jobs[10] = job
+			m.SetJobForTest(job)
 			failSave := mode == "save_retry" || mode == "fail_save"
 			save := mockey.Mock((*catalog).SaveImportJob).To(func(_ *catalog, _ context.Context, _ *datapb.ImportJob) error {
 				if failSave {
@@ -489,7 +489,7 @@ func TestSnapshotPreparationFinalPlanLimit(t *testing.T) {
 				JobID: 10, State: internalpb.ImportJobState_Pending, PartitionIDs: []int64{200},
 				Files: files, Options: options, Schema: SnapshotImportTestSchema(),
 			}}
-			m := &Meta{Jobs: map[int64]ImportJob{10: job}, tasks: newImportTasks(), Catalog: &catalog{}}
+			m := NewMetaForTest(&catalog{}, job)
 			failSave := mode == "save_retry"
 			save := mockey.Mock((*catalog).SaveImportJob).To(func(_ *catalog, _ context.Context, saved *datapb.ImportJob) error {
 				if failSave {
@@ -553,7 +553,7 @@ func TestSnapshotPreparationBoundedAndCanceled(t *testing.T) {
 	defer read.UnPatch()
 	options := append(SnapshotImportTestOptions(), &commonpb.KeyValuePair{Key: importutilv2.SnapshotSourceURI, Value: "s3://source/root/snapshots/1/metadata/2.json"},
 		&commonpb.KeyValuePair{Key: importutilv2.SnapshotLayout, Value: "referenced"})
-	m := &Meta{Jobs: make(map[int64]ImportJob), tasks: newImportTasks()}
+	m := NewMetaForTest(nil)
 	checker := &Checker{ctx: context.Background(), Meta: &meta.Meta{ChunkManager: &sourceCM{}}, importMeta: m, closeChan: make(chan struct{})}
 	defer checker.Close()
 	for i := int64(1); i <= 5; i++ {
@@ -563,7 +563,7 @@ func TestSnapshotPreparationBoundedAndCanceled(t *testing.T) {
 				Version: importutilv2.SnapshotPreparationVersion,
 			}}},
 		}}
-		m.Jobs[i] = job
+		m.SetJobForTest(job)
 		checker.CheckPendingJob(job)
 		checker.CheckPendingJob(job) // Repeated ticks cannot duplicate an attempt.
 	}
