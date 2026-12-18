@@ -514,10 +514,7 @@ LegacyMetadataResolver::ResolveBinlogs() {
 // Preserve the original load/replace order for shared projections.
 void
 LegacyMetadataResolver::ResolveGroups() {
-    if (!diff.column_groups_to_load.empty() ||
-        !diff.column_groups_to_replace.empty() ||
-        !diff.column_groups_to_lazyload.empty() ||
-        !diff.column_groups_to_lazyreplace.empty()) {
+    if (diff.HasColumnGroupActions()) {
         groups_by_id.reserve(supplied.size());
         for (const auto& group : supplied) {
             // Preserve the first matching descriptor for duplicate IDs.

@@ -111,11 +111,7 @@ void
 PrepareColumnGroups(const SegmentLoadInfo& info,
                     const LoadDiff& diff,
                     LoadActions& out) {
-    if (!diff.load_external_manifest &&
-        (!diff.column_groups_to_load.empty() ||
-         !diff.column_groups_to_replace.empty() ||
-         !diff.column_groups_to_lazyload.empty() ||
-         !diff.column_groups_to_lazyreplace.empty())) {
+    if (!diff.load_external_manifest && diff.HasColumnGroupActions()) {
         out.push_back(std::make_unique<LoadColumnGroupsAction>());
     }
 }
