@@ -221,6 +221,11 @@ class StringIndexSort : public StringIndex {
     int64_t
     CalculateTotalSize() const;
 
+    // The row -> unique value ordinal map, or nullptr when it does not cover
+    // every row.
+    const int32_t*
+    RowPositions() const;
+
     // Common fields
     int64_t field_id_ = 0;
     bool is_built_ = false;
@@ -290,13 +295,18 @@ class StringIndexSortImpl {
     ParseBinaryData(const uint8_t* data, size_t data_size);
 
     virtual const TargetBitmap
-    In(size_t n, const std::string* values, size_t total_num_rows) = 0;
+    In(size_t n,
+       const std::string* values,
+       size_t total_num_rows,
+       const TargetBitmap& valid_bitset,
+       const int32_t* positions) = 0;
 
     virtual const TargetBitmap
     NotIn(size_t n,
           const std::string* values,
           size_t total_num_rows,
-          const TargetBitmap& valid_bitset) = 0;
+          const TargetBitmap& valid_bitset,
+          const int32_t* positions) = 0;
 
     virtual const TargetBitmap
     IsNull(size_t total_num_rows, const TargetBitmap& valid_bitset) = 0;
@@ -305,14 +315,20 @@ class StringIndexSortImpl {
     IsNotNull(const TargetBitmap& valid_bitset) = 0;
 
     virtual const TargetBitmap
-    Range(const std::string& value, OpType op, size_t total_num_rows) = 0;
+    Range(const std::string& value,
+          OpType op,
+          size_t total_num_rows,
+          const TargetBitmap& valid_bitset,
+          const int32_t* positions) = 0;
 
     virtual const TargetBitmap
     Range(const std::string& lower_bound_value,
           bool lb_inclusive,
           const std::string& upper_bound_value,
           bool ub_inclusive,
-          size_t total_num_rows) = 0;
+          size_t total_num_rows,
+          const TargetBitmap& valid_bitset,
+          const int32_t* positions) = 0;
 
     virtual const TargetBitmap
     PrefixMatch(const std::string_view prefix, size_t total_num_rows) = 0;
@@ -395,13 +411,18 @@ class StringIndexSortMemoryImpl : public StringIndexSortImpl {
                  std::vector<int32_t>& idx_to_offsets) override;
 
     const TargetBitmap
-    In(size_t n, const std::string* values, size_t total_num_rows) override;
+    In(size_t n,
+       const std::string* values,
+       size_t total_num_rows,
+       const TargetBitmap& valid_bitset,
+       const int32_t* positions) override;
 
     const TargetBitmap
     NotIn(size_t n,
           const std::string* values,
           size_t total_num_rows,
-          const TargetBitmap& valid_bitset) override;
+          const TargetBitmap& valid_bitset,
+          const int32_t* positions) override;
 
     const TargetBitmap
     IsNull(size_t total_num_rows, const TargetBitmap& valid_bitset) override;
@@ -410,14 +431,20 @@ class StringIndexSortMemoryImpl : public StringIndexSortImpl {
     IsNotNull(const TargetBitmap& valid_bitset) override;
 
     const TargetBitmap
-    Range(const std::string& value, OpType op, size_t total_num_rows) override;
+    Range(const std::string& value,
+          OpType op,
+          size_t total_num_rows,
+          const TargetBitmap& valid_bitset,
+          const int32_t* positions) override;
 
     const TargetBitmap
     Range(const std::string& lower_bound_value,
           bool lb_inclusive,
           const std::string& upper_bound_value,
           bool ub_inclusive,
-          size_t total_num_rows) override;
+          size_t total_num_rows,
+          const TargetBitmap& valid_bitset,
+          const int32_t* positions) override;
 
     const TargetBitmap
     PrefixMatch(const std::string_view prefix, size_t total_num_rows) override;
@@ -449,11 +476,9 @@ class StringIndexSortMemoryImpl : public StringIndexSortImpl {
     ByteSize() const override;
 
  private:
-    void
-    ApplyMembership(size_t n,
-                    const std::string* values,
-                    TargetBitmap& bitset,
-                    bool in) const;
+    // Ordinals of the unique values equal to any of `values`, ascending.
+    std::vector<size_t>
+    MatchedOrdinals(size_t n, const std::string* values) const;
 
     // Helper to find the range of unique values that start with a prefix
     std::pair<size_t, size_t>
@@ -561,13 +586,18 @@ class StringIndexSortMmapImpl : public StringIndexSortImpl {
     }
 
     const TargetBitmap
-    In(size_t n, const std::string* values, size_t total_num_rows) override;
+    In(size_t n,
+       const std::string* values,
+       size_t total_num_rows,
+       const TargetBitmap& valid_bitset,
+       const int32_t* positions) override;
 
     const TargetBitmap
     NotIn(size_t n,
           const std::string* values,
           size_t total_num_rows,
-          const TargetBitmap& valid_bitset) override;
+          const TargetBitmap& valid_bitset,
+          const int32_t* positions) override;
 
     const TargetBitmap
     IsNull(size_t total_num_rows, const TargetBitmap& valid_bitset) override;
@@ -576,14 +606,20 @@ class StringIndexSortMmapImpl : public StringIndexSortImpl {
     IsNotNull(const TargetBitmap& valid_bitset) override;
 
     const TargetBitmap
-    Range(const std::string& value, OpType op, size_t total_num_rows) override;
+    Range(const std::string& value,
+          OpType op,
+          size_t total_num_rows,
+          const TargetBitmap& valid_bitset,
+          const int32_t* positions) override;
 
     const TargetBitmap
     Range(const std::string& lower_bound_value,
           bool lb_inclusive,
           const std::string& upper_bound_value,
           bool ub_inclusive,
-          size_t total_num_rows) override;
+          size_t total_num_rows,
+          const TargetBitmap& valid_bitset,
+          const int32_t* positions) override;
 
     const TargetBitmap
     PrefixMatch(const std::string_view prefix, size_t total_num_rows) override;
@@ -615,11 +651,31 @@ class StringIndexSortMmapImpl : public StringIndexSortImpl {
     ByteSize() const override;
 
  private:
-    void
-    ApplyMembership(size_t n,
-                    const std::string* values,
-                    TargetBitmap& bitset,
-                    bool in) const;
+    // Ordinals of the unique values equal to any of `values`, ascending.
+    std::vector<size_t>
+    MatchedOrdinals(size_t n, const std::string* values) const;
+
+    // Posting accessors for selecting the rows of unique value ordinals.
+    auto
+    PostingSize() const {
+        return [this](size_t i) {
+            return static_cast<size_t>(GetEntry(i).get_posting_list_len());
+        };
+    }
+
+    auto
+    SetRows() const {
+        return [this](TargetBitmap& bitset, size_t i, bool value) {
+            // Literal values keep the per-row write a plain set or reset.
+            if (value) {
+                GetEntry(i).for_each_row_id(
+                    [&](uint32_t row) { bitset[row] = true; });
+            } else {
+                GetEntry(i).for_each_row_id(
+                    [&](uint32_t row) { bitset[row] = false; });
+            }
+        };
+    }
 
     // Check if value matches pattern based on op type
     bool

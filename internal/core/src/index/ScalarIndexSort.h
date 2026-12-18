@@ -187,6 +187,20 @@ class ScalarIndexSort : public ScalarIndex<T> {
     bool
     ShouldSkip(const T lower_value, const T upper_value, const OpType op);
 
+    // The row -> sorted position map, or nullptr when it does not cover
+    // every row.
+    const int32_t*
+    RowPositions() const;
+
+    // IN (match) or NOT IN (!match) over `values`.
+    TargetBitmap
+    Membership(size_t n, const T* values, bool match) const;
+
+    // Rows holding the entries in [first, last).
+    TargetBitmap
+    SelectPositions(const IndexStructure<T>* first,
+                    const IndexStructure<T>* last) const;
+
  public:
     void
     LoadWithoutAssemble(const BinarySet& binary_set,
