@@ -19,16 +19,20 @@ package index
 import (
 	"context"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/datacoord/session"
+	"github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
@@ -40,6 +44,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
+	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -1063,4 +1068,87 @@ func TestCommitSegmentManifestClearsDroppedColumnStats(t *testing.T) {
 	require.Nil(t, updated.GetJsonKeyStats()[100])
 	// Entries for fields the commit does NOT drop are preserved.
 	require.Equal(t, int64(21), updated.GetTextStatsLogs()[101].GetBuildID())
+}
+
+// Block the actual commit boundary reached through QueryIndex. A compaction
+// enqueued after that point needs a new check round to reach its worker.
+func TestIndexPublicationDoesNotBlockCompactionQuery(t *testing.T) {
+	meta.WithSegmentIndexManifestWrites(t, true)
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	mt, dm := BootMetaForRestart(t, catalog, meta.RestartCollID)
+	SeedRestartTask(t, mt, dm.IndexMeta)
+	record, ok := dm.IndexMeta.GetIndexJob(meta.RestartBuildID)
+	require.True(t, ok)
+	build := NewIndexBuildTask(record, 1, mt, dm.IndexMeta, nil, nil, nil)
+	original := mt.GetSegment(t.Context(), record.SegmentID).GetManifestPath()
+	next, err := meta.AdvanceManifest(original, 1)
+	require.NoError(t, err)
+
+	entered, queried, dropped := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	blocked, release := context.WithCancel(t.Context())
+	var attempts atomic.Int32
+	commit := mockey.Mock(packed.CommitManifestUpdatesWithResultAsync).To(
+		func(_ context.Context, _ *packed.ManifestIOContext, base string, _ *indexpb.StorageConfig, updates *packed.ManifestUpdates) (packed.ManifestUpdateResult, error) {
+			assert.Equal(t, original, base)
+			if attempts.Add(1) == 1 {
+				close(entered)
+				<-blocked.Done()
+				return packed.ManifestUpdateResult{}, merr.ErrServiceUnavailable
+			}
+			return meta.MockManifestUpdateResult(next, updates), nil
+		}).Build()
+	defer commit.UnPatch()
+
+	cluster := session.NewMockCluster(t)
+	cluster.EXPECT().QueryIndex(record.NodeID, mock.Anything).Return(&workerpb.IndexJobResults{
+		Results: []*workerpb.IndexTaskInfo{{
+			BuildID: record.BuildID, State: commonpb.IndexState_Finished,
+			IndexFileKeys: []string{"0", "1"}, IndexStorePathVersion: record.IndexStorePathVersion,
+		}},
+	}, nil).Twice()
+	cluster.EXPECT().DropIndex(record.NodeID, record.BuildID).RunAndReturn(func(int64, int64) error {
+		assert.Equal(t, next, mt.GetSegment(t.Context(), record.SegmentID).GetManifestPath())
+		assert.False(t, dm.IndexMeta.HasBuildInfo(record.BuildID))
+		close(dropped)
+		return nil
+	}).Once()
+
+	const planID = int64(42)
+	cluster.EXPECT().QueryCompaction(int64(1), mock.Anything).RunAndReturn(func(_ int64, req *datapb.CompactionStateRequest) (*datapb.CompactionPlanResult, error) {
+		assert.Equal(t, planID, req.GetPlanID())
+		close(queried)
+		return &datapb.CompactionPlanResult{PlanID: planID, State: datapb.CompactionTaskState_executing}, nil
+	}).Once()
+	compaction := task.NewMockTask(t)
+	compaction.EXPECT().GetTaskID().Return(planID)
+	compaction.EXPECT().GetTaskType().Return(taskcommon.Compaction)
+	compaction.EXPECT().GetTaskState().Return(taskcommon.InProgress)
+	compaction.EXPECT().SetTaskTime(mock.Anything, mock.Anything).Return()
+	compaction.EXPECT().QueryTaskOnWorker(cluster).Run(func(c session.Cluster) {
+		_, _ = c.QueryCompaction(1, &datapb.CompactionStateRequest{PlanID: planID})
+	}).Once()
+
+	scheduler := task.NewGlobalTaskScheduler(t.Context(), cluster)
+	scheduler.Enqueue(build)
+	scheduler.Start()
+	defer scheduler.Stop()
+	defer release()
+	await := func(ch <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for scheduler progress")
+		}
+	}
+	await(entered)
+	scheduler.Enqueue(compaction)
+	await(queried)
+	scheduler.RemoveTask(planID)
+	cluster.AssertNotCalled(t, "DropIndex", mock.Anything, mock.Anything)
+	require.Equal(t, original, mt.GetSegment(t.Context(), record.SegmentID).GetManifestPath())
+	require.True(t, dm.IndexMeta.HasBuildInfo(record.BuildID))
+	release()
+	await(dropped)
+	require.EqualValues(t, 2, attempts.Load())
 }

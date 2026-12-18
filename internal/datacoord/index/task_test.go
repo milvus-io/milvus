@@ -24,6 +24,7 @@ import (
 
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -43,6 +44,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 )
 
 type indexTaskSuite struct {
@@ -1026,6 +1028,136 @@ func (s *indexTaskSuite) newInProgressTaskWithMeta(catalog *catalogmocks.Generic
 	job.NodeID = 1
 	it := NewIndexBuildTask(model.CloneSegmentIndex(job), 1, mt, im, nil, nil, nil)
 	return it, mt
+}
+
+func (s *indexTaskSuite) TestPublishFailedWorkerResultAfterRecovery() {
+	catalog := catalogmocks.NewDataCoordCatalog(s.T())
+	build, _ := s.newInProgressTaskWithMeta(catalog)
+	build.SetState(taskcommon.Retry, "")
+	cluster := session.NewMockCluster(s.T())
+	cluster.EXPECT().QueryIndex(build.NodeID, mock.Anything).Return(&workerpb.IndexJobResults{
+		Results: []*workerpb.IndexTaskInfo{{
+			BuildID: s.taskID, State: commonpb.IndexState_Failed, FailReason: "build failed",
+		}},
+	}, nil).Twice()
+	catalog.EXPECT().AlterSegmentIndexes(mock.Anything, mock.Anything).Return(merr.ErrServiceUnavailable).Once()
+	catalog.EXPECT().AlterSegmentIndexes(mock.Anything, mock.Anything).Return(nil).Once()
+
+	publish := build.QueryTaskForPublication(cluster)
+	s.Require().NotNil(publish)
+	catalog.AssertNotCalled(s.T(), "AlterSegmentIndexes", mock.Anything, mock.Anything)
+	publish()
+	s.Equal(taskcommon.InProgress, build.GetTaskState())
+	publish = build.QueryTaskForPublication(cluster)
+	s.Require().NotNil(publish)
+	publish()
+	s.Equal(taskcommon.Failed, build.GetTaskState())
+	s.Equal("build failed", build.FailReason)
+}
+
+func (s *indexTaskSuite) TestPublishRetryErrorClassification() {
+	cases := []struct {
+		name          string
+		err           error
+		expectedState taskcommon.State
+	}{
+		{
+			name:          "transient service unavailable flips Retry to InProgress",
+			err:           merr.ErrServiceUnavailable,
+			expectedState: taskcommon.InProgress,
+		},
+		{
+			name:          "transient etcd leader changed flips Retry to InProgress",
+			err:           merr.WrapErrIoFailedErr(rpctypes.ErrLeaderChanged, "execute etcd txn failed"),
+			expectedState: taskcommon.InProgress,
+		},
+		{
+			name:          "transient deadline exceeded flips Retry to InProgress",
+			err:           context.DeadlineExceeded,
+			expectedState: taskcommon.InProgress,
+		},
+		{
+			name:          "transient io throttle flips Retry to InProgress",
+			err:           merr.ErrIoTooManyRequests,
+			expectedState: taskcommon.InProgress,
+		},
+		{
+			name:          "unrecoverable wrapped error preserves Retry",
+			err:           retry.Unrecoverable(merr.ErrServiceUnavailable),
+			expectedState: taskcommon.Retry,
+		},
+		{
+			name:          "permanent service internal preserves Retry",
+			err:           merr.WrapErrServiceInternalMsg("unusable manifest index entry"),
+			expectedState: taskcommon.Retry,
+		},
+		{
+			name:          "input error preserves Retry",
+			err:           merr.WrapErrParameterInvalidMsg("invalid path version"),
+			expectedState: taskcommon.Retry,
+		},
+		{
+			name:          "data integrity error preserves Retry",
+			err:           merr.WrapErrDataIntegrityMsg("manifest required"),
+			expectedState: taskcommon.Retry,
+		},
+		{
+			name:          "non-retryable io permission denied preserves Retry",
+			err:           merr.ErrIoPermissionDenied,
+			expectedState: taskcommon.Retry,
+		},
+	}
+
+	for _, tc := range cases {
+		s.Run(tc.name, func() {
+			catalog := catalogmocks.NewDataCoordCatalog(s.T())
+			build, _ := s.newInProgressTaskWithMeta(catalog)
+			build.SetState(taskcommon.Retry, "")
+
+			cluster := session.NewMockCluster(s.T())
+			cluster.EXPECT().QueryIndex(build.NodeID, mock.Anything).Return(&workerpb.IndexJobResults{
+				Results: []*workerpb.IndexTaskInfo{{
+					BuildID: s.taskID, State: commonpb.IndexState_Failed, FailReason: "build failed",
+				}},
+			}, nil).Once()
+			catalog.EXPECT().AlterSegmentIndexes(mock.Anything, mock.Anything).Return(tc.err).Once()
+
+			publish := build.QueryTaskForPublication(cluster)
+			s.Require().NotNil(publish)
+			publish()
+			s.Equal(tc.expectedState, build.GetTaskState())
+		})
+	}
+
+	s.Run("indexUnknown during async publish preserves Retry", func() {
+		catalog := catalogmocks.NewDataCoordCatalog(s.T())
+		build, _ := s.newInProgressTaskWithMeta(catalog)
+		build.SetState(taskcommon.Retry, "")
+		// Configure a JSON-cast index definition so indexKindByID inspects collection schema.
+		build.indexMeta.Indexes[s.collID][s.indexID].IndexParams = []*commonpb.KeyValuePair{
+			{Key: common.IndexTypeKey, Value: "INVERTED"},
+			{Key: common.JSONCastTypeKey, Value: "JSON"},
+		}
+		schema := &schemapb.CollectionSchema{
+			Fields: []*schemapb.FieldSchema{{FieldID: s.fieldID, DataType: schemapb.DataType_VarChar}},
+		}
+		build.indexMeta.SetCollectionSchemaGetter(func(int64) *schemapb.CollectionSchema { return schema })
+
+		cluster := session.NewMockCluster(s.T())
+		cluster.EXPECT().QueryIndex(build.NodeID, mock.Anything).Return(&workerpb.IndexJobResults{
+			Results: []*workerpb.IndexTaskInfo{{
+				BuildID: s.taskID, State: commonpb.IndexState_Finished, IndexFileKeys: []string{"file1"},
+			}},
+		}, nil).Once()
+
+		publish := build.QueryTaskForPublication(cluster)
+		s.Require().NotNil(publish)
+
+		// Schema becomes unavailable before async publish runs, triggering indexUnknown.
+		schema = nil
+		publish()
+		s.Equal(taskcommon.Retry, build.GetTaskState())
+	})
 }
 
 func (s *indexTaskSuite) TestQueryTaskOnWorkerAbortsWhenTargetDropped() {
