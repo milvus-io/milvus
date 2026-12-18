@@ -200,3 +200,65 @@ func GetQueryLabel(ctx context.Context) string {
 	}
 	return metrics.QueryLabel
 }
+
+type singleReplicaKey struct{}
+
+const singleReplicaMetadataKey = "milvus-single-replica"
+
+// WithSingleReplica marks whether the target channel currently has at most one
+// live replica. In-process callers read the context value directly (overriding
+// any spoofed incoming metadata); cross-process gRPC calls propagate the flag
+// via outgoing metadata.
+func WithSingleReplica(ctx context.Context, single bool) context.Context {
+	ctx = context.WithValue(ctx, singleReplicaKey{}, single)
+	if single {
+		return appendSingleReplicaOutgoing(ctx)
+	}
+	return stripSingleReplicaOutgoing(ctx)
+}
+
+// IsSingleReplica reports whether ctx is marked as targeting a single live
+// replica. An explicit in-process context value takes precedence over incoming
+// gRPC metadata.
+func IsSingleReplica(ctx context.Context) bool {
+	if single, ok := ctx.Value(singleReplicaKey{}).(bool); ok {
+		return single
+	}
+	for _, v := range metadata.ValueFromIncomingContext(ctx, singleReplicaMetadataKey) {
+		if v == "1" {
+			return true
+		}
+	}
+	return false
+}
+
+// PropagateSingleReplica forwards an incoming single-replica marker onto
+// outgoing gRPC metadata for downstream worker RPCs. It is a no-op when ctx is
+// not marked single-replica.
+func PropagateSingleReplica(ctx context.Context) context.Context {
+	if !IsSingleReplica(ctx) {
+		return ctx
+	}
+	return appendSingleReplicaOutgoing(ctx)
+}
+
+func appendSingleReplicaOutgoing(ctx context.Context) context.Context {
+	if md, ok := metadata.FromOutgoingContext(ctx); ok {
+		for _, v := range md.Get(singleReplicaMetadataKey) {
+			if v == "1" {
+				return ctx
+			}
+		}
+	}
+	return metadata.AppendToOutgoingContext(ctx, singleReplicaMetadataKey, "1")
+}
+
+func stripSingleReplicaOutgoing(ctx context.Context) context.Context {
+	md, ok := metadata.FromOutgoingContext(ctx)
+	if !ok || len(md.Get(singleReplicaMetadataKey)) == 0 {
+		return ctx
+	}
+	cloned := md.Copy()
+	delete(cloned, singleReplicaMetadataKey)
+	return metadata.NewOutgoingContext(ctx, cloned)
+}
