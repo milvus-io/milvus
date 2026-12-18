@@ -174,18 +174,26 @@ func artifactBytes(memory, encoded int64, expansion float64, mmap bool) uint64 {
 
 // SegmentFinalEstimator reuses one immutable schema for a batch of segments.
 type SegmentFinalEstimator struct {
-	schema       *schemapb.CollectionSchema
-	helper       *typeutil.SchemaHelper
-	options      SegmentFinalEstimateOptions
-	nonEvictable []int64
+	schema               *schemapb.CollectionSchema
+	helper               *typeutil.SchemaHelper
+	options              SegmentFinalEstimateOptions
+	nonEvictable         []int64
+	scalarIndexEvictable bool
+	vectorIndexEvictable bool
 }
 
 func NewSegmentFinalEstimator(schema *schemapb.CollectionSchema, options SegmentFinalEstimateOptions) (*SegmentFinalEstimator, error) {
 	if schema == nil {
 		return nil, merr.WrapErrServiceInternalMsg("collection schema is nil")
 	}
-	if options.TieredEvictionEnabled {
-		schema = schemautil.MaterializeFieldCachePolicy(schema)
+	// Struct children inherit warmup even when eviction is off. For ordinary
+	// fields the native estimator already reads the collection warmup.
+	policySchema := schema
+	if options.TieredEvictionEnabled || len(schema.GetStructArrayFields()) > 0 {
+		policySchema = schemautil.MaterializeFieldCachePolicy(schema)
+	}
+	if len(schema.GetStructArrayFields()) > 0 {
+		schema = policySchema
 	}
 	// Stateless V3 estimates need the scalar warmup default to distinguish
 	// eager groups from independently loaded lazy fields.
@@ -201,7 +209,10 @@ func NewSegmentFinalEstimator(schema *schemapb.CollectionSchema, options Segment
 	}
 	e := &SegmentFinalEstimator{schema: schema, helper: helper, options: options.normalized()}
 	if options.TieredEvictionEnabled {
-		for _, field := range typeutil.GetAllFieldSchemas(schema) {
+		cfg := &paramtable.Get().QueryNodeCfg
+		e.scalarIndexEvictable = indexEvictionDefault(schema, common.EvictableScalarIndexKey, &cfg.TieredEvictableScalarIndex)
+		e.vectorIndexEvictable = indexEvictionDefault(schema, common.EvictableVectorIndexKey, &cfg.TieredEvictableVectorIndex)
+		for _, field := range typeutil.GetAllFieldSchemas(policySchema) {
 			if !DataEvictionEnabled(field) {
 				e.nonEvictable = append(e.nonEvictable, field.GetFieldID())
 			}
@@ -487,19 +498,19 @@ func DataEvictionEnabled(fieldSchema *schemapb.FieldSchema) bool {
 	return paramtable.Get().QueryNodeCfg.TieredEvictableScalarField.GetAsBool()
 }
 
-// IndexEvictionEnabled resolves an explicit index setting before collection and node defaults.
-func IndexEvictionEnabled(fieldSchema *schemapb.FieldSchema, indexInfo *querypb.FieldIndexInfo, properties ...*commonpb.KeyValuePair) bool {
-	if enabled, exists := common.IsEvictableEnabled(indexInfo.GetIndexParams()...); exists {
+func indexEvictionDefault(schema *schemapb.CollectionSchema, key string, fallback *paramtable.ParamItem) bool {
+	if enabled, exists := common.GetEvictableByKey(key, schema.GetProperties()...); exists {
 		return enabled
 	}
-	if typeutil.IsVectorType(fieldSchema.GetDataType()) {
-		if enabled, exists := common.GetEvictableByKey(common.EvictableVectorIndexKey, properties...); exists {
-			return enabled
-		}
-		return paramtable.Get().QueryNodeCfg.TieredEvictableVectorIndex.GetAsBool()
-	}
-	if enabled, exists := common.GetEvictableByKey(common.EvictableScalarIndexKey, properties...); exists {
+	return fallback.GetAsBool()
+}
+
+func (e *SegmentFinalEstimator) indexEvictionEnabled(field *schemapb.FieldSchema, index *querypb.FieldIndexInfo) bool {
+	if enabled, exists := common.IsEvictableEnabled(index.GetIndexParams()...); exists {
 		return enabled
 	}
-	return paramtable.Get().QueryNodeCfg.TieredEvictableScalarIndex.GetAsBool()
+	if typeutil.IsVectorType(field.GetDataType()) {
+		return e.vectorIndexEvictable
+	}
+	return e.scalarIndexEvictable
 }

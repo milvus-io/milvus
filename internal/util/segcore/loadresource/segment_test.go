@@ -29,6 +29,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/cgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -177,6 +178,65 @@ func TestBM25RawGroupEstimates(t *testing.T) {
 			require.Equal(t, indexFinal+tc.wantDisk, final)
 		})
 	}
+}
+
+func TestEstimateManifestStructWarmupWithoutEviction(t *testing.T) {
+	paramtable.Init()
+	schema := &schemapb.CollectionSchema{
+		Properties: []*commonpb.KeyValuePair{{Key: common.WarmupScalarFieldKey, Value: common.WarmupSync}},
+		Fields:     []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}},
+		StructArrayFields: []*schemapb.StructArrayFieldSchema{{
+			FieldID: 101, Name: "items",
+			TypeParams: []*commonpb.KeyValuePair{{Key: common.WarmupKey, Value: common.WarmupAsync}},
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 102, Name: "items[a]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64},
+				{
+					FieldID: 103, Name: "items[b]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64,
+					TypeParams: []*commonpb.KeyValuePair{{Key: common.WarmupKey, Value: common.WarmupSync}, {Key: common.MmapEnabledKey, Value: "true"}},
+				},
+			},
+		}},
+	}
+	info := &querypb.SegmentLoadInfo{
+		StorageVersion: storage.StorageV3, ManifestPath: "files/manifest", NumOfRows: 10,
+		BinlogPaths: []*datapb.FieldBinlog{{ChildFields: []int64{102, 103}, Binlogs: []*datapb.Binlog{{MemorySize: 1000, LogSize: 1000}}}},
+	}
+	usage, err := EstimateSegmentFinalResource(t.Context(), schema, info, SegmentFinalEstimateOptions{}, nil)
+	require.NoError(t, err)
+	require.EqualValues(t, 1000, usage.MemoryBytes)
+	require.EqualValues(t, 1000, usage.DiskBytes)
+	require.Empty(t, schema.GetStructArrayFields()[0].GetFields()[0].GetTypeParams())
+}
+
+func TestEstimateIndexEvictionDefaults(t *testing.T) {
+	paramtable.Init()
+	cfg := &paramtable.Get().QueryNodeCfg
+	oldScalar := cfg.TieredEvictableScalarIndex.SwapTempValue("false")
+	defer cfg.TieredEvictableScalarIndex.SwapTempValue(oldScalar)
+	oldVector := cfg.TieredEvictableVectorIndex.SwapTempValue("true")
+	defer cfg.TieredEvictableVectorIndex.SwapTempValue(oldVector)
+	scalar := &schemapb.FieldSchema{FieldID: 100, Name: "scalar", DataType: schemapb.DataType_Int64}
+	vector := &schemapb.FieldSchema{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector}
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{scalar, vector}}
+	options := SegmentFinalEstimateOptions{TieredEvictionEnabled: true}
+	e, err := NewSegmentFinalEstimator(schema, options)
+	require.NoError(t, err)
+	cfg.TieredEvictableScalarIndex.SwapTempValue("true")
+	cfg.TieredEvictableVectorIndex.SwapTempValue("false")
+	index := &querypb.FieldIndexInfo{}
+	require.False(t, e.indexEvictionEnabled(scalar, index))
+	require.True(t, e.indexEvictionEnabled(vector, index))
+
+	schema = &schemapb.CollectionSchema{Fields: schema.Fields, Properties: []*commonpb.KeyValuePair{
+		{Key: common.EvictableScalarIndexKey, Value: "false"},
+		{Key: common.EvictableVectorIndexKey, Value: "true"},
+	}}
+	e, err = NewSegmentFinalEstimator(schema, options)
+	require.NoError(t, err)
+	require.False(t, e.indexEvictionEnabled(scalar, index))
+	require.True(t, e.indexEvictionEnabled(vector, index))
+	index.IndexParams = []*commonpb.KeyValuePair{{Key: common.EvictableKey, Value: "false"}}
+	require.False(t, e.indexEvictionEnabled(vector, index))
 }
 
 func TestEstimateStatsReuseFieldPolicy(t *testing.T) {

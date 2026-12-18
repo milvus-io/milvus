@@ -2080,7 +2080,7 @@ func TestColumnGroupEstimateMatchesSegcoreMmapAggregation(t *testing.T) {
 			expectedDisk:    1000,
 		},
 		{
-			name:            "storage v3 lazy fields reserve both resource classes",
+			name:            "storage v3 disabled warmup keeps selected scalars together",
 			warmup:          common.WarmupDisable,
 			manifestPath:    "files/manifest",
 			scalarMmap:      "false",
@@ -2090,7 +2090,6 @@ func TestColumnGroupEstimateMatchesSegcoreMmapAggregation(t *testing.T) {
 			secondType:      schemapb.DataType_Int32,
 			secondFieldMmap: "true",
 			storageVersion:  storage.StorageV3,
-			expectedMemory:  1000,
 			expectedDisk:    1000,
 		},
 	}

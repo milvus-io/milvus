@@ -840,10 +840,10 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
         manifest ? GetStringFromRepeatedKVs(input.schema().properties(),
                                             WARMUP_SCALAR_FIELD_KEY)
                  : std::nullopt;
-    std::unordered_set<int64_t> skip_fields;
+    std::unordered_set<int64_t> index_serves_raw;
     std::unordered_set<int64_t> bm25_outputs;
     if (!options.prefer_field_data) {
-        skip_fields.reserve(input.indexes_size());
+        index_serves_raw.reserve(input.indexes_size());
         std::unordered_set<std::string_view> bm25_output_names;
         for (const auto& function : input.schema().functions()) {
             if (function.type() == proto::schema::BM25) {
@@ -893,13 +893,11 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
                 std::max(resource.max_disk_cost, resource.final_disk_cost));
         }
         const auto field_id = info.field().fieldid();
-        if (resource.has_raw_data && !options.prefer_field_data &&
-            (IsVector(info.field()) || !input.has_manifest())) {
-            skip_fields.insert(field_id);
-        } else if (!options.prefer_field_data &&
-                   fields.at(field_id)->is_function_output() &&
-                   IsVector(info.field()) && bm25_outputs.contains(field_id)) {
-            skip_fields.insert(field_id);
+        if (!options.prefer_field_data &&
+            (resource.has_raw_data ||
+             (fields.at(field_id)->is_function_output() &&
+              IsVector(info.field()) && bm25_outputs.contains(field_id)))) {
+            index_serves_raw.insert(field_id);
         }
     }
 
@@ -985,7 +983,12 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
             }
             const auto& field = *it->second;
             has_live_field = true;
-            all_skipped = all_skipped && skip_fields.count(field_id) != 0;
+            // ComputeDiffColumnGroups retains index-backed scalar columns
+            // as individual lazy readers even when their warmup is sync.
+            const bool indexed = index_serves_raw.contains(field_id);
+            const bool lazy_scalar =
+                indexed && input.has_manifest() && !IsVector(field);
+            all_skipped = all_skipped && indexed && !lazy_scalar;
             auto field_mmap =
                 GetBoolFromRepeatedKVs(field.type_params(), "mmap.enabled");
             if (const auto old =
@@ -1004,18 +1007,19 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
             const bool field_pinned =
                 !pinned.empty() && pinned.contains(field_id);
             if (manifest && !may_split && group.child_fields_size() > 1) {
-                // Equally warmed eager scalars with one eviction policy share
-                // a projection. Lazy fields load individually. Vector warmup
-                // can depend on index availability at the worker.
+                // Only external manifests use disabled warmup to schedule
+                // individual lazy readers. Vector warmup can depend on
+                // index availability at the worker.
                 auto warmup =
                     GetStringFromRepeatedKVs(field.type_params(), WARMUP_KEY);
                 if (!warmup) {
                     warmup = scalar_warmup;
                 }
-                may_split = IsVector(field) || !warmup ||
-                            (*warmup != "sync" && *warmup != "async") ||
-                            (eager_warmup && (warmup != eager_warmup ||
-                                              field_pinned != any_pinned));
+                may_split =
+                    IsVector(field) || lazy_scalar || !warmup ||
+                    (input.external_collection() && *warmup == "disable") ||
+                    (eager_warmup &&
+                     (warmup != eager_warmup || field_pinned != any_pinned));
                 eager_warmup = std::move(warmup);
             }
             any_pinned |= field_pinned;

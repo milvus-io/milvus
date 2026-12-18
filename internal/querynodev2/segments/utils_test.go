@@ -287,41 +287,6 @@ func TestIsDataEvictableEnable(t *testing.T) {
 	})
 }
 
-func TestIsIndexEvictableEnable(t *testing.T) {
-	paramtable.Init()
-
-	t.Run("index params take priority", func(t *testing.T) {
-		paramtable.Get().QueryNodeCfg.TieredEvictableScalarIndex.SwapTempValue("true")
-		defer paramtable.Get().QueryNodeCfg.TieredEvictableScalarIndex.SwapTempValue("true")
-		enable := loadresource.IndexEvictionEnabled(&schemapb.FieldSchema{DataType: schemapb.DataType_Int64}, &querypb.FieldIndexInfo{
-			IndexParams: []*commonpb.KeyValuePair{{Key: common.EvictableKey, Value: "false"}},
-		}, &commonpb.KeyValuePair{Key: common.EvictableScalarIndexKey, Value: "true"})
-		assert.False(t, enable)
-	})
-
-	t.Run("collection property takes priority over node config", func(t *testing.T) {
-		paramtable.Get().QueryNodeCfg.TieredEvictableVectorIndex.SwapTempValue("true")
-		defer paramtable.Get().QueryNodeCfg.TieredEvictableVectorIndex.SwapTempValue("true")
-		enable := loadresource.IndexEvictionEnabled(&schemapb.FieldSchema{DataType: schemapb.DataType_FloatVector},
-			&querypb.FieldIndexInfo{}, &commonpb.KeyValuePair{Key: common.EvictableVectorIndexKey, Value: "false"})
-		assert.False(t, enable)
-	})
-
-	t.Run("fallback to scalar index config", func(t *testing.T) {
-		paramtable.Get().QueryNodeCfg.TieredEvictableScalarIndex.SwapTempValue("false")
-		defer paramtable.Get().QueryNodeCfg.TieredEvictableScalarIndex.SwapTempValue("true")
-		enable := loadresource.IndexEvictionEnabled(&schemapb.FieldSchema{DataType: schemapb.DataType_Int64}, &querypb.FieldIndexInfo{})
-		assert.False(t, enable)
-	})
-
-	t.Run("fallback to vector index config", func(t *testing.T) {
-		paramtable.Get().QueryNodeCfg.TieredEvictableVectorIndex.SwapTempValue("false")
-		defer paramtable.Get().QueryNodeCfg.TieredEvictableVectorIndex.SwapTempValue("true")
-		enable := loadresource.IndexEvictionEnabled(&schemapb.FieldSchema{DataType: schemapb.DataType_FloatVector}, &querypb.FieldIndexInfo{})
-		assert.False(t, enable)
-	})
-}
-
 func TestGetScalarDataWarmupPolicy(t *testing.T) {
 	paramtable.Init()
 

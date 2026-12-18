@@ -6925,6 +6925,24 @@ func TestAlterCollectionFieldCheckLoaded(t *testing.T) {
 	}
 	err = task.PreExecute(context.Background())
 	assert.Equal(t, merr.Code(merr.ErrCollectionLoaded), merr.Code(err))
+
+	calls := 0
+	qc.ShowLoadCollectionsFunc = func(ctx context.Context, req *querypb.ShowCollectionsRequest, opts ...grpc.CallOption) (*querypb.ShowCollectionsResponse, error) {
+		calls++
+		return &querypb.ShowCollectionsResponse{Status: merr.Success()}, nil
+	}
+	task.DeleteKeys = nil
+	task.Properties = []*commonpb.KeyValuePair{
+		{Key: common.MmapEnabledKey, Value: "true"},
+		{Key: common.WarmupKey, Value: common.WarmupSync},
+		{Key: common.EvictableKey, Value: "false"},
+	}
+	assert.NoError(t, task.PreExecute(t.Context()))
+	assert.Equal(t, 1, calls)
+	task.Properties = nil
+	task.DeleteKeys = []string{common.MmapEnabledKey, common.WarmupKey, common.EvictableKey}
+	assert.NoError(t, task.PreExecute(t.Context()))
+	assert.Equal(t, 2, calls)
 }
 
 func TestAlterCollectionFieldOnStruct(t *testing.T) {

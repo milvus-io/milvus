@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
@@ -2690,17 +2691,13 @@ func (t *AlterCollectionFieldTask) PreExecute(ctx context.Context) error {
 		return err
 	}
 
-	isCollectionLoadedFn := func() (bool, error) {
+	isCollectionLoadedFn := sync.OnceValues(func() (bool, error) {
 		collectionID, err := t.GetMetaCache().GetCollectionID(ctx, t.GetDbName(), t.CollectionName)
 		if err != nil {
 			return false, err
 		}
-		loaded, err1 := isCollectionLoaded(ctx, t.mixCoord, collectionID)
-		if err1 != nil {
-			return false, err1
-		}
-		return loaded, nil
-	}
+		return isCollectionLoaded(ctx, t.mixCoord, collectionID)
+	})
 
 	t.Properties = updatePropertiesKeys(t.Properties)
 	keys := make([]string, 0, len(t.Properties)+len(t.DeleteKeys))

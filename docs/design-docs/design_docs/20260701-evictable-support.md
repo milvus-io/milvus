@@ -186,15 +186,19 @@ Storage V2 column groups use a conservative aggregation rule: a group is marked
 evictable only when every child field in that group is evictable.
 
 Storage V3 keeps the existing load/reopen planner boundaries, then partitions
-each planned entry by the fields' effective `(warmup, evictable)` values.
+each non-Vortex entry by the fields' effective `(warmup, evictable)` values.
 When global eviction is disabled, the planner uses `false` for every field's
 effective evictability without changing the stored settings. Fields with the
 same pair share one projected reader and cache slot. Fields with different
 pairs use independent projections and cache keys. For each
 physical column group, the planner fetches one complete physical-column size
-matrix and shares that immutable estimate across all projected tasks; each
+matrix and shares that immutable estimate across all projected tasks. Each
 translator selects the columns in its own projection. `mmap` does not
 participate in this partitioning and keeps its existing entry-level behavior.
+
+Vortex keeps one shared cache slot per physical file. If any child in the
+group disables eviction, the shared slots remain resident for all siblings.
+Budget for the whole group when pinning a field in a Vortex group.
 
 The planner also stores the resolved `(warmup, evictable)` policy in every
 column-group load task. Translator construction consumes that stored policy

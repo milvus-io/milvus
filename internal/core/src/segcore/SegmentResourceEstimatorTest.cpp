@@ -2278,6 +2278,52 @@ TEST_F(SegmentResourceEstimatorTest, MixedColumnGroupUsesAnyExplicitMmap) {
     EXPECT_EQ(usage.final_disk_bytes, 1024);
 }
 
+TEST_F(SegmentResourceEstimatorTest,
+       ManifestScalarLazyReadersRespectIndexPolicy) {
+    proto::cgo::BatchLoadResourceRequest request;
+    auto* segment = AddFieldSegment(request, proto::schema::Int64, 1024);
+    segment->set_has_manifest(true);
+    auto* group = segment->mutable_fields(0);
+    group->add_child_fields(100);
+    group->add_child_fields(101);
+    auto* schema = segment->mutable_schema();
+    auto* sibling = schema->add_fields();
+    sibling->set_fieldid(101);
+    sibling->set_data_type(proto::schema::Int64);
+    auto* mmap = sibling->add_type_params();
+    mmap->set_key("mmap.enabled");
+    mmap->set_value("true");
+    auto* warmup = schema->add_properties();
+    warmup->set_key("warmup.scalarField");
+    warmup->set_value("disable");
+    auto usage = EstimateSegmentResources(request)[0];
+    EXPECT_EQ(usage.final_memory_bytes, 0);
+    EXPECT_EQ(usage.final_disk_bytes, 1024);
+
+    segment->set_external_collection(true);
+    usage = EstimateSegmentResources(request)[0];
+    EXPECT_EQ(usage.final_memory_bytes, 1024);
+    EXPECT_EQ(usage.final_disk_bytes, 1024);
+    segment->set_external_collection(false);
+
+    warmup->set_value("sync");
+    segment->add_non_evictable_field_ids(100);
+    segment->add_non_evictable_field_ids(101);
+    auto* index = segment->add_indexes();
+    *index->mutable_field() = *sibling;
+    index->set_index_file_size(4096);
+    index->set_num_rows(10);
+    index->set_current_scalar_index_version(3);
+    (*index->mutable_index_params())["index_type"] = "STL_SORT";
+    const auto lazy = EstimateSegmentResources(request)[0];
+    request.set_prefer_field_data_when_index_has_raw_data(true);
+    const auto eager = EstimateSegmentResources(request)[0];
+    EXPECT_EQ(lazy.final_memory_bytes, eager.final_memory_bytes + 1024);
+    EXPECT_EQ(lazy.non_evictable_memory_bytes,
+              eager.non_evictable_memory_bytes + 1024);
+    EXPECT_EQ(lazy.final_disk_bytes, eager.final_disk_bytes);
+}
+
 TEST_F(SegmentResourceEstimatorTest, SparseWriterScratchSurvivesSmallBudget) {
     proto::cgo::BatchLoadResourceRequest request;
     AddFieldSegment(request, proto::schema::SparseFloatVector, 1000, 10);

@@ -145,7 +145,7 @@ func marshalResourceEstimateRequest(ctx context.Context, estimator *SegmentFinal
 				return nil, merr.Wrapf(err, "prepare index resource estimate, collection %d, segment %d, indexBuildID %d", loadInfo.GetCollectionID(), loadInfo.GetSegmentID(), index.GetBuildID())
 			}
 			if e.options.TieredEvictionEnabled {
-				info.SupportEviction = IndexEvictionEnabled(field, index, schema.GetProperties()...)
+				info.SupportEviction = e.indexEvictionEnabled(field, index)
 			}
 			segment.Indexes = append(segment.Indexes, info)
 		}
