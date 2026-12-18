@@ -1179,14 +1179,13 @@ dataCoord:
     importV3MemoryFactor: 2 # Import V3 fragment merge memory multiplier for task admission.
     copySegmentMemoryFactor: 1 # Segment copy reservation memory multiplier for task admission.
     externalRefreshMemoryFactor: 1 # External refresh reservation memory multiplier for task admission.
-  # Explicit PK-lookup readiness policy for segments (design: segment-local PK lookup index).
-  # Valid values: [auto, sorted, pk_indexed, either, none].
-  # auto (default): pk_indexed-preferred (decision 2026-12-03) — sortCompaction.enable=true -> either (a persisted pk_indexed artifact is accepted; legacy sorted segments still tolerated through the migration window), false -> none.
-  # sorted: a segment is PK-ready only when physically PK-ordered (data_sorted); a pk_indexed artifact does not exempt.
-  # pk_indexed: a segment is PK-ready only when a PK lookup index artifact is persisted; data_sorted alone does not exempt.
-  # either: a segment is PK-ready when physically PK-ordered OR a persisted PK lookup index exists (accepts segments upgraded from the legacy sorted layout).
-  # none: no PK-lookup readiness gate — every segment is ready.
-  # Only the PK-lookup readiness gate (segmentReadiness.PKLookupReady) is governed by this policy; sort-compaction scheduling keeps following dataCoord.sortCompaction.enable.
+  # PK lookup scheduling and readiness for sealed segments.
+  # auto (default) uses either when sort compaction is enabled and none otherwise.
+  # either builds STL_SORT for eligible unsorted L1 segments and accepts existing sorted segments.
+  # pk_indexed requires a persisted lookup even on eligible sorted segments.
+  # Both lookup policies use physical ordering for unsupported schemas such as namespace collections.
+  # sorted requires physical ordering and uses the existing sort scheduler.
+  # none disables the PK readiness gate and keeps existing sort scheduling.
   segmentPKReadyPolicy: auto
   jsonShreddingMaxColumns: 1024 # the max number of columns to shred
   jsonShreddingRatioThreshold: 0.3 # the ratio threshold to shred

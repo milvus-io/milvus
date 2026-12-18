@@ -14,6 +14,7 @@ import requests
 from base.client_v2_base import TestMilvusClientV2Base
 from common import common_func as cf
 from common.common_type import CaseLabel, CheckTasks
+from common.compaction_utils import wait_for_stable_flushed_segments
 from common.text_lob_utils import new_minio_client
 from minio import Minio
 from minio.commonconfig import CopySource
@@ -1321,11 +1322,11 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
         for object_name in copied_objects:
             storage_client.remove_object(minio_bucket, object_name)
 
-    def _wait_for_sorted_segments(self, client, collection_name, row_count, timeout=120):
-        return self.wait_for_compaction_eligible_segments(
-            client,
+    def _wait_for_flushed_segments(self, client, collection_name, row_count, timeout=120):
+        return wait_for_stable_flushed_segments(
+            client._get_connection(),
             collection_name,
-            minimum_segment_count=1,
+            context=client._generate_call_context(),
             expected_rows=row_count,
             timeout=timeout,
         )
@@ -1351,7 +1352,7 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
         old_rows = [{"id": i, "vector": [i / 8] * 8, "label": None if i % 3 == 0 else str(i)} for i in range(8)]
         self.insert(client, source, old_rows)
         self.flush(client, source)
-        old_segments = self._wait_for_sorted_segments(client, source, len(old_rows))
+        old_segments = self._wait_for_flushed_segments(client, source, len(old_rows))
         versions = {segment.storage_version for segment in old_segments}
         if versions == {3}:
             pytest.skip("Native StorageV3 backup requires snapshot export/restore coverage")
@@ -1380,7 +1381,7 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
         self.insert(client, source, new_rows)
         self.flush(client, source)
         old_ids = {segment.segment_id for segment in old_segments}
-        all_segments = self._wait_for_sorted_segments(client, source, len(old_rows) + len(new_rows))
+        all_segments = self._wait_for_flushed_segments(client, source, len(old_rows) + len(new_rows))
         assert old_ids.issubset({segment.segment_id for segment in all_segments}), all_segments
         new_segments = [segment for segment in all_segments if segment.segment_id not in old_ids]
         assert new_segments and sum(segment.num_rows for segment in new_segments) == len(new_rows), new_segments
@@ -1615,7 +1616,7 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
         )
         self.flush(client, source)
         # Sort compaction may replace the flushed segment even with collection auto-compaction off.
-        old_segments = self._wait_for_sorted_segments(client, source, 2)
+        old_segments = self._wait_for_flushed_segments(client, source, 2)
         assert len(old_segments) == 1, old_segments
         actual_version = old_segments[0].storage_version
         assert actual_version in (2, 3), old_segments
@@ -1648,13 +1649,13 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
             ],
         )
         self.flush(client, source)
-        before_drop = self._wait_for_sorted_segments(client, source, 3)
+        before_drop = self._wait_for_flushed_segments(client, source, 3)
         input_segment_ids = {segment.segment_id for segment in before_drop}
         assert {old_segment_id} < input_segment_ids, before_drop
 
         for collection in (source, target):
             self.drop_collection_field(client, collection, "clips[label]")
-        segments = self._wait_for_sorted_segments(client, source, 3)
+        segments = self._wait_for_flushed_segments(client, source, 3)
         assert {segment.segment_id for segment in segments} == input_segment_ids, segments
         assert {segment.storage_version for segment in segments} == {storage_version}, segments
 

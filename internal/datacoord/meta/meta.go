@@ -3721,20 +3721,36 @@ func (m *Meta) GetSegmentsMetrics(collectionID int64) []*metricsinfo.Segment {
 	}
 	// Non-nil: an empty result marshals as [].
 	segments := make([]*metricsinfo.Segment, 0)
+	readiness := make(map[int64]*segmentReadiness)
 	m.Segments.RangeReused(func(s *SegmentInfo) bool {
+		// Ordinary flush can publish a segment before the PK artifact arrives.
+		// Resolve the policy once per collection and keep physical order separate.
+		var pkReady *bool
+		if s.GetState() == commonpb.SegmentState_Flushed && m.MetaStore != nil {
+			r, ok := readiness[s.CollectionID]
+			if !ok {
+				r = m.PrepareReadiness(m.GetCollection(s.CollectionID))
+				readiness[s.CollectionID] = r
+			}
+			if r != nil {
+				pkReady = lo.ToPtr(r.PKLookupReady(s))
+			}
+		}
 		segments = append(segments, &metricsinfo.Segment{
-			SegmentID:    s.ID,
-			CollectionID: s.CollectionID,
-			PartitionID:  s.PartitionID,
-			Channel:      s.InsertChannel,
-			NumOfRows:    s.NumOfRows,
-			State:        s.State.String(),
-			MemSize:      s.GetSegmentSize(),
-			Level:        s.Level.String(),
-			IsImporting:  s.IsImporting,
-			Compacted:    s.Compacted,
-			IsSorted:     s.IsSorted,
-			NodeID:       paramtable.GetNodeID(),
+			SegmentID:     s.ID,
+			CollectionID:  s.CollectionID,
+			PartitionID:   s.PartitionID,
+			Channel:       s.InsertChannel,
+			NumOfRows:     s.NumOfRows,
+			State:         s.State.String(),
+			MemSize:       s.GetSegmentSize(),
+			Level:         s.Level.String(),
+			IsImporting:   s.IsImporting,
+			Compacted:     s.Compacted,
+			IsSorted:      s.IsSorted,
+			IsInvisible:   s.IsInvisible,
+			PKLookupReady: pkReady,
+			NodeID:        paramtable.GetNodeID(),
 		})
 		return true
 	}, filters...)

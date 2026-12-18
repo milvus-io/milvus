@@ -1,11 +1,14 @@
+import os
 import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from inspect import unwrap
+from urllib.parse import urlsplit
 
 import grpc
+import requests
 from pymilvus.client.call_context import _api_level_md
 from pymilvus.client.grpc_handler import GrpcHandler
 from pymilvus.client.prepare import Prepare
@@ -375,6 +378,50 @@ def _index_coverage(descriptions, names, required_rows, collection_name):
     return ready and progress.keys() == names, progress
 
 
+def _pk_ready_segment_ids(collection_id, timeout):
+    """Read DataCoord's PK gate for this collection. User index progress excludes system indexes."""
+    from common.common_func import param_info
+
+    endpoint = os.environ.get("MILVUS_MANAGEMENT_URI")
+    if not endpoint:
+        uri = param_info.param_uri or f"http://{param_info.param_host}:{param_info.param_port}"
+        address = urlsplit(uri if "://" in uri else f"//{uri}")
+        host = address.hostname
+        assert host, "Set MILVUS_MANAGEMENT_URI to the Proxy management endpoint"
+        host = f"[{host}]" if ":" in host else host
+        scheme = "https" if address.scheme == "https" or param_info.param_secure else "http"
+        endpoint = f"{scheme}://{host}:9091"
+    token = param_info.param_token
+    response = requests.get(
+        endpoint.rstrip("/") + "/api/v1/_dc/segments",
+        params={"in": "dc", "collection_id": collection_id},
+        headers={"X-Milvus-Admin-Request": "true"},
+        auth=tuple(token.split(":", 1)) if token and ":" in token else None,
+        allow_redirects=False,
+        timeout=timeout,
+    )
+    response.raise_for_status()
+    return {
+        int(s["segment_id"])
+        for s in response.json()
+        if int(s["collection_id"]) == collection_id
+        and s.get("state") == "Flushed"
+        and s.get("level") == "L1"
+        and not s.get("is_invisible")
+        and not s.get("is_importing")
+        and s.get("pk_lookup_ready") is True
+    }
+
+
+def wait_for_stable_flushed_segments(
+    handler, collection_name, expected_rows, timeout=120, poll_interval=2, context=None
+):
+    """A backup needs a stable set of flushed files, independent of asynchronous PK indexing."""
+    return _wait_for_segments(
+        handler, collection_name, 1, timeout, poll_interval, context, expected_rows, require_pk=False
+    )
+
+
 def wait_for_compaction_eligible_segments(
     handler,
     collection_name,
@@ -387,16 +434,37 @@ def wait_for_compaction_eligible_segments(
     index_names=(),
     expected_rows=None,
 ):
-    """Wait for stable sorted sources, optionally including their index readiness.
-
-    A manual compaction may skip sorted sources while their vector index is still
-    building. The opt-in index check shares this waiter's deadline and requires
-    row coverage for the latest source snapshot before counting a stable poll.
-    """
-    deadline = time.monotonic() + timeout
+    """Wait for stable PK-ready sources and any requested user indexes under one deadline."""
     required_indexes = set(index_names)
     if index_name is not None:
         required_indexes.add(index_name)
+    return _wait_for_segments(
+        handler,
+        collection_name,
+        minimum_segment_count,
+        timeout,
+        poll_interval,
+        context,
+        expected_rows,
+        require_pk=True,
+        required_indexes=required_indexes,
+    )
+
+
+def _wait_for_segments(
+    handler,
+    collection_name,
+    minimum_segment_count,
+    timeout,
+    poll_interval,
+    context,
+    expected_rows,
+    *,
+    require_pk,
+    required_indexes=(),
+):
+    deadline = time.monotonic() + timeout
+    pending_pk = set()
     # DescribeIndex with an empty name returns all indexes for the same DataCoord view.
     request_name = next(iter(required_indexes)) if len(required_indexes) == 1 else ""
     previous_snapshot = None
@@ -416,8 +484,17 @@ def wait_for_compaction_eligible_segments(
             all_segments_eligible = (
                 len(snapshot) >= minimum_segment_count
                 and (expected_rows is None or required_rows == expected_rows)
-                and all(s.state_name == "Flushed" and s.level_name == "L1" and s.is_sorted for s in latest_segments)
+                and all(s.state_name == "Flushed" and s.level_name == "L1" for s in latest_segments)
             )
+            # The manual selector accepts sorted inputs directly. For unsorted
+            # sources, verify the exact IDs on every poll, including mixed layouts.
+            pending_pk = {s.segment_id for s in latest_segments if not s.is_sorted} if require_pk else set()
+            if all_segments_eligible and pending_pk:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                pending_pk -= _pk_ready_segment_ids(latest_segments[0].collection_id, remaining)
+                all_segments_eligible = not pending_pk
             if all_segments_eligible and required_indexes:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -496,10 +573,12 @@ def wait_for_compaction_eligible_segments(
         if remaining > 0:
             time.sleep(min(poll_interval, remaining))
 
+    target = "compaction candidates" if require_pk else "flushed sources"
     raise AssertionError(
-        f"Segments for {collection_name} did not become stable compaction candidates "
-        f"(Flushed, L1, sorted) within {timeout} seconds; "
+        f"Segments for {collection_name} did not become stable {target} "
+        f"(Flushed, L1) within {timeout} seconds; "
         f"last snapshot: {previous_snapshot}"
+        + (f"; pending PK lookup: {sorted(pending_pk)}" if pending_pk else "")
         + (f"; expected rows: {expected_rows}" if expected_rows is not None else "")
         + (f"; index {request_name or sorted(required_indexes)}: {latest_index}" if required_indexes else "")
     )
