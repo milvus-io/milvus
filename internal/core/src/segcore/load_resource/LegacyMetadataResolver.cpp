@@ -807,7 +807,9 @@ LegacyMetadataResolver::ResolveUnknown() {
     auto& input = plan.projections.emplace_back();
     auto* group = &input.group;
     for (const auto& descriptor : supplied) {
-        AddSizes(input, SizedDescriptor(descriptor));
+        // No field matched this descriptor. Keep measured bytes as a bound,
+        // but synthesize sizes only for the unresolved fields below.
+        AddSizes(input, descriptor);
     }
     uint64_t unknown_bytes = input.bytes;
     std::sort(unknown_group_fields.begin(), unknown_group_fields.end());

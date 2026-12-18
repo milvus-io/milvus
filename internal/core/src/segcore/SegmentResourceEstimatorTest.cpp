@@ -1546,6 +1546,30 @@ TEST_F(SegmentResourceEstimatorTest, DiffInterimEstimateFollowsPlannedBuilds) {
               1000);
 }
 
+TEST_F(SegmentResourceEstimatorTest, UnresolvedFieldsIgnoreUnrelatedHints) {
+    auto schema = std::make_shared<Schema>();
+    const auto pk = schema->AddDebugField("pk", DataType::INT64);
+    const auto cold = schema->AddDebugField("cold", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    auto layout = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
+    proto::segcore::SegmentLoadInfo info;
+    info.set_storageversion(3);
+    info.set_num_of_rows(10);
+    info.add_estimate_column_groups()->set_fieldid(cold.get());
+    LoadDiff diff;
+    diff.column_groups_to_load.push_back({0, {pk}});
+    const CLoadFieldSizeHint hints[] = {{cold.get(), 4096}, {pk.get(), 120}};
+    for (size_t count : {1, 2}) {
+        const auto cost =
+            EstimateLoadDiffResources(SegmentLoadInfo(info, layout),
+                                      diff,
+                                      layout,
+                                      {1, 1, 1, 1, hints, count});
+        EXPECT_EQ(cost.profile.added_usage.memory_bytes, count == 1 ? 80 : 120);
+    }
+}
+
 TEST_F(SegmentResourceEstimatorTest, MissingFileSizesPreserveKnownBytes) {
     auto schema = std::make_shared<Schema>();
     auto pk = schema->AddDebugField("pk", DataType::INT64);
