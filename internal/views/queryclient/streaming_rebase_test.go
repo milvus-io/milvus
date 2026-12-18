@@ -35,6 +35,7 @@ import (
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/balancer/picker"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -77,30 +78,17 @@ func TestStreamingReceiveFailureRetryBoundary(t *testing.T) {
 				if stage == "buffered" {
 					chunkBytes = 1 << 20
 				}
-				router, directory := newTestReplicaRouter(t)
 				channels := []string{"p_1v0", "p_1v1"}
-				version := qviews.QueryViewVersion{QueryVersion: 1}
-				for index, channel := range channels {
-					directory.Set(channel, 1, &version, false)
-					replicas := 1
-					if index == 0 {
-						directory.Set(channel, 2, &version, false)
-						replicas++
-					}
-					route, err := router.route(channel)
-					require.NoError(t, err)
-					require.Eventually(t, func() bool {
-						route.mu.Lock()
-						defer route.mu.Unlock()
-						return len(route.snapshot.Replicas) == replicas
-					}, time.Second, time.Millisecond)
-				}
 				var mu sync.Mutex
 				selected := make(map[string][]int64)
 				var queryWorkers []*fakeQueryStream
 				var searchWorkers []*fakeSearchStream
-				source := &legacyPlanClient{getQueryPlan: func(_ context.Context, shard qviews.ShardID, request *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+				source := &legacyPlanClient{getQueryPlan: func(_ context.Context, vc string, request *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+					shard := qviews.ShardID{VChannel: vc, ReplicaID: 1}
 					mu.Lock()
+					if shard.VChannel == channels[0] && len(selected[shard.VChannel]) > 0 {
+						shard.ReplicaID = 2
+					}
 					selected[shard.VChannel] = append(selected[shard.VChannel], shard.ReplicaID)
 					attempt := len(selected[shard.VChannel])
 					mu.Unlock()
@@ -164,7 +152,6 @@ func TestStreamingReceiveFailureRetryBoundary(t *testing.T) {
 					},
 				}
 				client := NewLegacyViewQueryClient(ViewQueryClientConfig{MaxRetries: 2}, source, service, &legacyResolver{vchannels: channels}).(*legacyOnlyClient)
-				client.legacy.shardClient.replicas = router
 				defer client.Close()
 				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 				defer cancel()
@@ -287,12 +274,12 @@ func TestStreamingReceiveFailureRetryBoundary(t *testing.T) {
 }
 
 func TestStreamingShardRetryBudget(t *testing.T) {
-	setupTestReplicaRouting(t)
 	for _, query := range []bool{false, true} {
 		for _, scenario := range []string{"receive", "open_then_receive", "terminal", "eof"} {
 			t.Run(fmt.Sprintf("query_%t/%s", query, scenario), func(t *testing.T) {
 				var plans atomic.Int32
-				source := &legacyPlanClient{getQueryPlan: func(_ context.Context, shard qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+				source := &legacyPlanClient{getQueryPlan: func(_ context.Context, vc string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+					shard := qviews.ShardID{VChannel: vc, ReplicaID: 1}
 					attempt := plans.Add(1)
 					require.True(t, req.GetPrimaryOnly())
 					require.Equal(t, attempt > 1, req.GetBypassHandoff())
@@ -335,7 +322,6 @@ func TestStreamingShardRetryBudget(t *testing.T) {
 					},
 				}
 				client := newShardViewQueryClient(2, source, service)
-				defer client.replicas.Close()
 				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 				defer cancel()
 				var err, again error
@@ -445,29 +431,17 @@ func TestShardReduceStreamCloseDuringReceiveOrReplan(t *testing.T) {
 	}
 }
 
-func TestStreamingProxyRetryPrefersUntriedReplica(t *testing.T) {
+func TestStreamingProxyRetryUsesStreamingNodePlan(t *testing.T) {
 	for _, query := range []bool{false, true} {
 		for _, alternative := range []bool{false, true} {
 			t.Run(fmt.Sprintf("query_%t/alternative_%t", query, alternative), func(t *testing.T) {
-				router, directory := newTestReplicaRouter(t)
-				version := qviews.QueryViewVersion{QueryVersion: 1}
-				directory.Set("p_1v0", 1, &version, false)
-				if alternative {
-					directory.Set("p_1v0", 2, &version, false)
-				}
-				route, err := router.route("p_1v0")
-				require.NoError(t, err)
-				wantCount := 1
-				if alternative {
-					wantCount = 2
-				}
-				require.Eventually(t, func() bool {
-					route.mu.Lock()
-					defer route.mu.Unlock()
-					return len(route.snapshot.Replicas) == wantCount
-				}, time.Second, time.Millisecond)
 				var selected []int64
-				source := &legacyPlanClient{getQueryPlan: func(_ context.Context, shard qviews.ShardID, request *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+				source := &legacyPlanClient{getQueryPlan: func(_ context.Context, vc string, request *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+					require.True(t, request.GetBypassHandoff())
+					shard := qviews.ShardID{VChannel: vc, ReplicaID: 1}
+					if qviews.NewQueryRoutingExclusions(vc, request.GetRoutingConstraints()).ExcludesNode(11) {
+						shard.ReplicaID = 2
+					}
 					selected = append(selected, shard.ReplicaID)
 					plan := legacySearchPlan(shard, qviews.NewQueryNode(10+shard.ReplicaID))
 					if query {
@@ -486,8 +460,10 @@ func TestStreamingProxyRetryPrefersUntriedReplica(t *testing.T) {
 					},
 				}
 				failure := &workNodeFailure{node: qviews.NewQueryNode(11), shardID: qviews.ShardID{ReplicaID: 1, VChannel: "p_1v0"}, err: status.Error(codes.Unavailable, "worker unavailable")}
+				if alternative {
+					failure.err = &viewerror.NodeSessionUnavailable{Cause: failure.err, Changed: make(chan struct{})}
+				}
 				client := newShardViewQueryClient(1, source, service)
-				client.replicas = router
 				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 				defer cancel()
 				var plan *ShardPlan
@@ -514,13 +490,13 @@ func TestStreamingProxyRetryPrefersUntriedReplica(t *testing.T) {
 }
 
 func TestStreamingShardFailureAfterFirstChunkRetainsWorker(t *testing.T) {
-	setupTestReplicaRouting(t)
 	for _, query := range []bool{false, true} {
 		t.Run(fmt.Sprintf("query_%t", query), func(t *testing.T) {
 			shard := qviews.ShardID{ReplicaID: 1, VChannel: "p_1v0"}
 			node := qviews.NewQueryNode(11)
 			var plans atomic.Int32
-			source := &legacyPlanClient{getQueryPlan: func(_ context.Context, shard qviews.ShardID, request *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+			source := &legacyPlanClient{getQueryPlan: func(_ context.Context, vc string, request *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+				shard := qviews.ShardID{VChannel: vc, ReplicaID: 1}
 				plans.Add(1)
 				plan := legacySearchPlan(shard, node)
 				if query {
@@ -569,14 +545,14 @@ func TestStreamingShardFailureAfterFirstChunkRetainsWorker(t *testing.T) {
 }
 
 func TestHybridReceiveFailureDoesNotReplanShard(t *testing.T) {
-	setupTestReplicaRouting(t)
 	var plans atomic.Int32
 	request := hybridStreamRequest()
-	source := &legacyPlanClient{getQueryPlan: func(_ context.Context, shard qviews.ShardID, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+	source := &legacyPlanClient{getQueryPlan: func(_ context.Context, vc string, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+		shard := qviews.ShardID{VChannel: vc, ReplicaID: 1}
 		plans.Add(1)
 		plan := legacySearchPlan(shard, qviews.NewQueryNode(11))
 		plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: request}
-		return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
+		return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}, RoutingHints: &viewpb.QueryRoutingHints{HasAlternativeReplica: true}}, nil
 	}}
 	var children []*fakeSearchStream
 	service := &legacyServiceClient{searchOnViewStream: func(context.Context, qviews.WorkNode, *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {
@@ -585,7 +561,8 @@ func TestHybridReceiveFailureDoesNotReplanShard(t *testing.T) {
 		return child, nil
 	}}
 	client := newShardViewQueryClient(3, source, service)
-	defer client.replicas.Close()
+	// Independent receive races could mix snapshots across sub-searches.
+	client.hedging.config = func() HedgingConfig { return HedgingConfig{Enabled: true} }
 	streams, _, err := client.SearchStreams(t.Context(), &ShardSearchRequest{VChannel: "p_1v0", Req: request}, 128)
 	require.NoError(t, err)
 	_, err = streams[0].Recv()
@@ -600,9 +577,9 @@ func TestHybridReceiveFailureDoesNotReplanShard(t *testing.T) {
 }
 
 func TestHybridClosingOneStreamKeepsSiblingAlive(t *testing.T) {
-	setupTestReplicaRouting(t)
 	request := hybridStreamRequest()
-	source := &legacyPlanClient{getQueryPlan: func(_ context.Context, shard qviews.ShardID, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+	source := &legacyPlanClient{getQueryPlan: func(_ context.Context, vc string, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+		shard := qviews.ShardID{VChannel: vc, ReplicaID: 1}
 		plan := legacySearchPlan(shard, qviews.NewQueryNode(11))
 		plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: request}
 		return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
@@ -615,7 +592,6 @@ func TestHybridClosingOneStreamKeepsSiblingAlive(t *testing.T) {
 		return &fakeSearchStream{ctx: ctx, recv: []fakeSearchStreamRecv{{chunk: chunk}}}, nil
 	}}
 	client := newShardViewQueryClient(1, source, service)
-	defer client.replicas.Close()
 	streams, _, err := client.SearchStreams(t.Context(), &ShardSearchRequest{VChannel: "p_1v0", Req: request}, 128)
 	require.NoError(t, err)
 	require.Len(t, streams, 2)
@@ -647,9 +623,9 @@ func (*blockingHybridSearchStream) Interrupt() (*internalpb.SearchResults, error
 }
 
 func TestHybridCloseUnblocksReceiveWithoutCancelingSibling(t *testing.T) {
-	setupTestReplicaRouting(t)
 	request := hybridStreamRequest()
-	source := &legacyPlanClient{getQueryPlan: func(_ context.Context, shard qviews.ShardID, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+	source := &legacyPlanClient{getQueryPlan: func(_ context.Context, vc string, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+		shard := qviews.ShardID{VChannel: vc, ReplicaID: 1}
 		plan := legacySearchPlan(shard, qviews.NewQueryNode(11))
 		plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: request}
 		return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
@@ -666,7 +642,6 @@ func TestHybridCloseUnblocksReceiveWithoutCancelingSibling(t *testing.T) {
 		return &fakeSearchStream{ctx: ctx, recv: []fakeSearchStreamRecv{{chunk: chunk}}}, nil
 	}}
 	client := newShardViewQueryClient(1, source, service)
-	defer client.replicas.Close()
 	streams, _, err := client.SearchStreams(t.Context(), &ShardSearchRequest{VChannel: "p_1v0", Req: request}, 128)
 	require.NoError(t, err)
 	received := make(chan error, 1)
@@ -694,21 +669,11 @@ func TestHybridCloseUnblocksReceiveWithoutCancelingSibling(t *testing.T) {
 func TestStreamingSetupRetryUsesFreshContext(t *testing.T) {
 	for _, query := range []bool{false, true} {
 		t.Run(fmt.Sprintf("query=%t", query), func(t *testing.T) {
-			router, directory := newTestReplicaRouter(t)
-			version := qviews.QueryViewVersion{QueryVersion: 1}
-			for _, replica := range []int64{1, 2} {
-				directory.Set("p_1v0", replica, &version, false)
-			}
-			route, err := router.route("p_1v0")
-			require.NoError(t, err)
-			require.Eventually(t, func() bool {
-				route.mu.Lock()
-				defer route.mu.Unlock()
-				return len(route.snapshot.Replicas) == 2
-			}, time.Second, time.Millisecond)
 			var plans atomic.Int32
-			source := &legacyPlanClient{getQueryPlan: func(_ context.Context, shard qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+			source := &legacyPlanClient{getQueryPlan: func(_ context.Context, vc string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+				shard := qviews.ShardID{VChannel: vc, ReplicaID: 1}
 				attempt := plans.Add(1)
+				shard.ReplicaID = int64(attempt)
 				plan := legacySearchPlan(shard, qviews.NewQueryNode(int64(attempt*100)))
 				if query {
 					plan.Request = &viewpb.QueryPlan_LegacyRetrieveRequest{LegacyRetrieveRequest: req.GetLegacyRetrieveRequest()}
@@ -738,8 +703,6 @@ func TestStreamingSetupRetryUsesFreshContext(t *testing.T) {
 				},
 			}
 			client := newShardViewQueryClient(2, source, service)
-			client.replicas = router
-			defer client.replicas.Close()
 			if query {
 				stream, _, err := client.QueryStream(t.Context(), &ShardQueryRequest{VChannel: "p_1v0", Req: &internalpb.RetrieveRequest{Limit: 1}}, 128)
 				require.NoError(t, err)
@@ -759,13 +722,13 @@ func TestStreamingSetupRetryUsesFreshContext(t *testing.T) {
 }
 
 func TestStreamingPreservesPlanSelectionsAndSummary(t *testing.T) {
-	setupTestReplicaRouting(t)
 	for _, kind := range []string{"Search", "Hybrid", "Query"} {
 		t.Run(kind, func(t *testing.T) {
 			selection := &viewpb.SegmentSelection{SegmentIds: []int64{123}, Mode: viewpb.SegmentSelection_Include}
 			subSelections := []*viewpb.SegmentSelection{{SegmentIds: []int64{456}, Mode: viewpb.SegmentSelection_Include}, {Mode: viewpb.SegmentSelection_All}}
 			summary := &viewpb.ExecutionSummary{GlobalOptimizer: &viewpb.GlobalOptimizerExecutionSummary{Flags: 1 << viewpb.GlobalOptimizerExecutionSummary_PrunedByScalarFiltering}}
-			source := &legacyPlanClient{getQueryPlan: func(_ context.Context, shard qviews.ShardID, request *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+			source := &legacyPlanClient{getQueryPlan: func(_ context.Context, vc string, request *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+				shard := qviews.ShardID{VChannel: vc, ReplicaID: 1}
 				require.EqualValues(t, 1, shard.ReplicaID)
 				plan := legacySearchPlan(shard, qviews.NewQueryNode(11))
 				if kind == "Query" {
@@ -830,19 +793,14 @@ func TestStreamingPreservesPlanSelectionsAndSummary(t *testing.T) {
 	}
 }
 
-func TestStreamingShardFailsOverDiscoveredReplicas(t *testing.T) {
+func TestStreamingShardReplansOnStreamingNode(t *testing.T) {
 	for _, scenario := range []struct{ query, receive bool }{{false, false}, {true, false}, {false, true}, {true, true}} {
 		t.Run(fmt.Sprintf("query_%t/receive_%t", scenario.query, scenario.receive), func(t *testing.T) {
 			query := scenario.query
-			router, directory := newTestReplicaRouter(t)
-			version := qviews.QueryViewVersion{QueryVersion: 1}
-			directory.Set("p_1v0", 1, &version, false)
-			directory.Set("p_1v0", 2, &version, false)
-			route, err := router.route("p_1v0")
-			require.NoError(t, err)
-			require.Eventually(t, func() bool { route.mu.Lock(); defer route.mu.Unlock(); return len(route.snapshot.Replicas) == 2 }, time.Second, time.Millisecond)
 			var selected []int64
-			source := &legacyPlanClient{getQueryPlan: func(_ context.Context, shard qviews.ShardID, request *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+			source := &legacyPlanClient{getQueryPlan: func(_ context.Context, vc string, request *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+				shard := qviews.ShardID{VChannel: vc, ReplicaID: 1}
+				shard.ReplicaID = int64(len(selected) + 1)
 				selected = append(selected, shard.ReplicaID)
 				plan := legacySearchPlan(shard, qviews.NewQueryNode(10+shard.ReplicaID))
 				if query {
@@ -872,8 +830,7 @@ func TestStreamingShardFailsOverDiscoveredReplicas(t *testing.T) {
 					return &fakeQueryStream{ctx: ctx}, nil
 				},
 			}
-			client := newShardViewQueryClient(1, source, service)
-			client.replicas = router
+			client := newShardViewQueryClient(2, source, service)
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			var retained *ShardPlan

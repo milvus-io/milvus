@@ -2,12 +2,26 @@
 
 ## Phase 1 binding
 
-The WAL adaptor selects the highest Up QueryView whose SchemaVersion exactly
+Strong planning and `GetMVCCTimestamp` require the advertised RW, a positive
+matching writer term and writer admission. For other MVCC inputs, Proxy can
+select any healthy WAL replica of the PChannel. The server checks its local
+WALReplicaID. Both roles use the same `QueryViewLB` and plan builder, including
+replica exclusions, alternative hints, handoff bypass and exact View filters.
+SN includes `QueryRoutingHints` in `GetQueryPlanResponse.routing_hints`
+only when `has_alternative_replica` is true. This advisory signal covers
+QueryView selection. Proxy determines physical WAL availability separately.
+
+The WAL adaptor applies the [handoff policy](replica_discovery.md) to Up QueryViews whose SchemaVersion exactly
 matches the legacy request. Version zero is an exact schema identity too.
-It never substitutes the latest schema. For an unknown replica ID, the handler
-locates the local shard by vchannel and returns its real identity in the plan.
-Matching UpRecovering state waits for local recovery; missing or unusable views
-return the existing View errors.
+It never substitutes the latest schema. The planning request supplies a vchannel.
+`QueryViewLB` selects a replica and the adaptor returns its real identity in
+the plan. SN checks exact View exclusions before acquisition. For node exclusions it pins
+the View for planning and checks the final WorkNodes before inline statistics
+or timed lease renewal.
+Matching UpRecovering state waits for local recovery. Missing or unusable views
+return the existing View errors. On an RO, `QueryViewLB.Acquire` bounds the
+recovery wait to one second across candidate changes. RW recovery waits
+remain bounded by the caller and WAL lifetime.
 
 Waiting is local to SN; the Coord-facing `UpRecovering` to `Up` projection is
 unchanged. WAL shutdown stops query acquisition before draining its in-flight
@@ -37,7 +51,7 @@ the corresponding request is planned/executed against the selected resources.
 
 | Input | Meaning | Retry behavior |
 | --- | --- | --- |
-| Consistency level | Obtain paired frontiers from a complete published primary-WAL prefix | May select a new prefix when replanning |
+| Consistency level | Obtain paired frontiers from a complete prefix of the selected WAL | May select a new prefix when replanning |
 | Explicit `QueryPlanMVCC` | Caller fixes Growing and Transform frontiers | Preserve both frontiers |
 | `BarrierMVCC=B` | Establish WAL coverage for a scalar snapshot B | Preserve logical B; execution frontiers may be smaller where the covered prefix proves no intervening events |
 
@@ -48,7 +62,7 @@ serialized sync operator applies successful ACK messages in TimeTick order and
 atomically publishes both frontiers with the complete ACK-prefix position. A pair
 is never assembled from append-time maxima sampled at different stages.
 
-For ordinary Strong, Bounded, Session and Eventually queries the writer fixes
+When planning Strong, Bounded, Session or Eventually on RW, the writer fixes
 its minimum once from completed query-relevant writes of this VChannel and
 global publication operations. Later appends do not move the attempt's target.
 A sufficient published snapshot returns immediately on an idle channel. Pending
@@ -61,16 +75,62 @@ callbacks cannot register or revive channels. Recovery initializes live channels
 at its complete opening fence before append admission opens.
 
 For a Customized read, the query client puts the effective nonzero guarantee B
-in `barrier_mvcc`. The writer returns a snapshot at B, including when newer
+in `barrier_mvcc`. The selected replica returns a snapshot at B, including when newer
 writes are already visible. A zero effective timestamp selects the latest
-writer snapshot. Retained execution MVCC and iterator snapshots take precedence.
+local snapshot. Retained execution MVCC and iterator snapshots take precedence.
 
 The manager logically owns (G,T,P): per-channel Growing/Transform frontiers and
 the shared PChannel complete-prefix boundary P (`through`). All three are read
-atomically; P is not a per-View version or a new wire field. `SnapshotAt(B)`
+atomically. The RW publishes its prefix to ROs as `mvcc_through`. `SnapshotAt(B)`
 requires P >= B and returns (min(G,B), min(T,B)). A zero pair denotes a missing
 channel and is rejected by planning. This reads at logical B without creating
 Transform progress solely because Growing writes or idle confirmations advanced.
+
+### RO execution frontiers
+
+The replica scanner feeds confirmed, transaction-assembled batches to
+`QueryMVCCManager` before publishing the buffer prefix P. It uses the writer's
+classification. Inserts, insert-only transactions and Upserts without deletes
+advance G alone. Deletes, mixed transactions and transforming Upserts advance
+both frontiers. Transform barriers advance T at their VChannel or PChannel scope.
+A persisted MVCCBarrier advances both for its named VChannels. Ordinary TimeTicks
+advance P alone. An already subscribed QN can therefore satisfy T even if no
+TransformLog event follows an Insert.
+
+The writer's initial watch frame and checkpoint updates carry one atomic
+`(mvcc_through, vchannel_mvcc)` snapshot. For each frontier F, the RO uses
+`max(min(seed.F, P), local.F)`. This covers history before the scanner's
+checkpoint and the local suffix, including when the writer is ahead. Local
+CreateCollection, RestoreSnapshot or RecoveryBarrier establishes a baseline.
+A later local DropCollection invalidates the channel even if an older seed arrives
+late. Without a proven baseline, including during rolling upgrades, the RO returns
+`NotPrimary` so Proxy can try the writer.
+
+Bounded, Session, Eventually and Customized consistency use the largest legacy
+request guarantee as the minimum. `WaitQueryThrough` waits for coverage of
+that floor for up to one second on RO. When either RO readiness wait times
+out with the caller still active, SN returns `NotPrimary` so Proxy can try
+another WAL. For `BarrierMVCC`, the RO waits passively for up to one second
+without asking the writer to `TriggerSync`, so an uncovered barrier on an idle
+writer can fall back via `NotPrimary` to the RW, which calls `EnsureBarrier`.
+Caller cancellation, caller deadlines and replica shutdown keep
+their existing errors. The RO wait budget does not cap optimization or
+`WaitMVCCVisible`. Eventually usually reads immediately. A fixed B waits for
+coverage of B and caps each frontier at B. Explicit pairs pass through
+unchanged. All paths still wait for
+the selected View's `ReadRuntime` to expose the pair via `WaitMVCCVisible`.
+
+The writer can certify an [empty WAL interval](../../wal/wal-replicas.md)
+`(L, E] = (empty_after, empty_through]` on the replica watch. When the
+physical prefix P satisfies `L <= P < E`, query waits can use E. The interval
+contains no persisted events, so the execution pair clipped to P is still
+valid through E. A heartbeat alone leaves the MVCC seed, Growing and
+Transform frontiers and TransformLog delivery unchanged. If P is below L,
+the scanner must first cover the missing writes. Replacing the interval
+retains any previously proven `QueryThrough` until physical progress catches
+up. Writer handoff always requires the physical prefix.
+
+### Writer publication
 
 WAL initialization constructs the MVCCManager at the opening fence. After
 bounded recovery, the opener registers recovered live channels before append
@@ -211,7 +271,8 @@ peers must understand the primary and mirror envelopes before queries resume.
 ## Key packages
 
 - `internal/streamingnode/server/wal/adaptor/{query_plan,analyzer}.go`
-- `internal/streamingnode/server/wal/snview/{handler,query_lease,query_task_provider}.go`
+- `internal/streamingnode/server/wal/snview/{handler,shard_view,handoff,query_lease}.go`
+- `internal/streamingnode/server/wal/snview/lb/{policy,selection}.go`
 - `internal/streamingnode/server/wal/vchannel/queryresource/read_schema.go`
 - `internal/streamingnode/server/wal/vchannel/{schema,query_resource_module}.go`
 - `internal/streamingnode/server/wal/interceptors/timetick/mvcc/query_mvcc.go`

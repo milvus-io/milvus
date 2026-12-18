@@ -27,9 +27,11 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -44,26 +46,53 @@ func TestStreamingReceiveOverloadFailover(t *testing.T) {
 		for _, scenario := range []string{"success", "twice", "single", "removed", "same_replica_new_version", "setup_then_receive", "view_error_phase1", "view_error_phase2"} {
 			t.Run(fmt.Sprintf("query=%v/%s", query, scenario), func(t *testing.T) {
 				var selected []int64
-				source := &legacyPlanClient{getQueryPlan: func(_ context.Context, shard qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+				var dispatched []int64
+				source := &legacyPlanClient{getQueryPlan: func(ctx context.Context, vc string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+					shard := qviews.ShardID{VChannel: vc, ReplicaID: 1}
+					if len(selected) > 0 && scenario != "single" && scenario != "same_replica_new_version" {
+						shard.ReplicaID = 2
+					}
+					if len(selected) > 0 {
+						require.True(t, req.BypassHandoff)
+						switch {
+						case scenario == "setup_then_receive" && len(selected) == 1:
+							require.Equal(t, planTestWAL(1), contextutil.ExcludedQueryWALReplica(ctx))
+							require.Empty(t, req.GetRoutingConstraints().GetExcludedReplicaIds())
+						case scenario == "setup_then_receive":
+							require.Nil(t, contextutil.ExcludedQueryWALReplica(ctx))
+							require.Equal(t, []int64{2}, req.GetRoutingConstraints().GetExcludedReplicaIds())
+							shard.ReplicaID = 1
+						default:
+							require.Equal(t, []int64{1}, req.GetRoutingConstraints().GetExcludedReplicaIds())
+						}
+					}
 					selected = append(selected, shard.ReplicaID)
+					if scenario == "removed" && len(selected) == 2 {
+						return nil, viewerror.NewViewNotFound("no remaining replicas")
+					}
 					if scenario == "view_error_phase1" && len(selected) == 2 {
 						return nil, viewerror.NewViewInvalidated("alternate view changed")
 					}
 					if scenario == "setup_then_receive" && len(selected) == 1 {
+						contextutil.RecordQueryWALReplicaAttempt(ctx, planTestWAL(1))
 						return nil, failure
 					}
 					plan := legacySearchPlan(shard, qviews.NewQueryNode(shard.ReplicaID))
+					if scenario == "same_replica_new_version" || scenario == "view_error_phase2" {
+						plan.Version.QueryVersion = int64(len(selected))
+					}
 					if query {
 						plan.Request = &viewpb.QueryPlan_LegacyRetrieveRequest{LegacyRetrieveRequest: req.GetLegacyRetrieveRequest()}
 					} else {
 						plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: req.GetLegacySearchRequest()}
 					}
-					return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
+					return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}, RoutingHints: &viewpb.QueryRoutingHints{HasAlternativeReplica: scenario != "single"}}, nil
 				}}
 				var queryWorkers []*fakeQueryStream
 				var searchWorkers []*fakeSearchStream
 				service := &legacyServiceClient{
 					queryOnViewStream: func(_ context.Context, node qviews.WorkNode, _ *viewpb.QueryOnViewRequest) (queryreducestream.ReduceStream, error) {
+						dispatched = append(dispatched, node.(qviews.QueryNode).ID)
 						if scenario == "view_error_phase2" && len(selected) == 2 {
 							return nil, viewerror.NewViewInvalidated("alternate view changed")
 						}
@@ -77,6 +106,7 @@ func TestStreamingReceiveOverloadFailover(t *testing.T) {
 						return worker, nil
 					},
 					searchOnViewStream: func(_ context.Context, node qviews.WorkNode, _ *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {
+						dispatched = append(dispatched, node.(qviews.QueryNode).ID)
 						if scenario == "view_error_phase2" && len(selected) == 2 {
 							return nil, viewerror.NewViewInvalidated("alternate view changed")
 						}
@@ -91,56 +121,44 @@ func TestStreamingReceiveOverloadFailover(t *testing.T) {
 					},
 				}
 				client := newShardViewQueryClient(1, source, service)
-				route := &replicaRoute{changed: make(chan struct{}), snapshot: qviews.ReplicaSnapshot{Valid: true, Replicas: []qviews.Replica{{ReplicaID: 1}, {ReplicaID: 2}, {ReplicaID: 3}}}}
+				if scenario == "setup_then_receive" {
+					client.queryPlanClient = &walPlanClient{legacyPlanClient: source, alternative: true}
+				}
 				retryRound := scenario == "view_error_phase1" || scenario == "view_error_phase2"
 				if retryRound {
 					client.maxRetries = 4
-					route.snapshot.Replicas = route.snapshot.Replicas[:2]
-				}
-				if scenario == "single" {
-					route.snapshot.Replicas = route.snapshot.Replicas[:1]
-				}
-				client.replicas.channels["channel"] = route
-				// Update topology after the stream opens, before its first Recv.
-				update := func() {
-					route.mu.Lock()
-					defer route.mu.Unlock()
-					if scenario == "removed" {
-						route.snapshot.Replicas = nil
-					}
-					if scenario == "same_replica_new_version" {
-						candidate := route.snapshot.Replicas[0]
-						candidate.MaxUpViewVersion.QueryVersion++
-						route.snapshot.Replicas = []qviews.Replica{candidate}
-					}
 				}
 				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 				defer cancel()
 				var recvErr error
 				if query {
-					stream, _, err := client.QueryStream(ctx, &ShardQueryRequest{VChannel: "channel", Req: &internalpb.RetrieveRequest{Limit: 1}}, 128)
+					stream, _, err := client.QueryStream(ctx, &ShardQueryRequest{VChannel: "channel", Req: &internalpb.RetrieveRequest{Limit: 1, ConsistencyLevel: commonpb.ConsistencyLevel_Bounded}}, 128)
 					require.NoError(t, err)
-					update()
 					_, recvErr = stream.Recv()
 					require.NoError(t, stream.Close())
 				} else {
 					streams, _, err := client.SearchStreams(ctx, &ShardSearchRequest{VChannel: "channel", Req: newTestSearchRequest(1)}, 128)
 					require.NoError(t, err)
-					update()
 					_, recvErr = streams[0].Recv()
 					require.NoError(t, streams[0].Close())
 				}
-				if scenario == "success" || retryRound {
+				if scenario == "success" {
 					require.NoError(t, recvErr)
 				} else {
 					require.True(t, isOverloadErr(recvErr), "%v", recvErr)
 				}
 				require.NoError(t, ctx.Err(), "overload must not wait for directory refresh")
-				if scenario == "single" || scenario == "removed" || scenario == "same_replica_new_version" {
+				switch scenario {
+				case "single":
 					require.Equal(t, []int64{1}, selected)
-				} else if retryRound {
-					require.Equal(t, []int64{1, 2, 2}, selected, "a ViewError on the alternative must not re-enable the refusing version")
-				} else {
+					require.Equal(t, []int64{1}, dispatched)
+				case "removed", "same_replica_new_version":
+					require.Len(t, selected, 2)
+					require.Equal(t, []int64{1}, dispatched)
+				case "setup_then_receive":
+					require.Equal(t, []int64{1, 2, 1}, selected)
+					require.Equal(t, []int64{2, 1}, dispatched)
+				default:
 					require.Equal(t, []int64{1, 2}, selected)
 				}
 				for _, worker := range queryWorkers {

@@ -75,16 +75,10 @@ func (h *hedgeOutcomes) winRate(now time.Time) (float64, bool) {
 	return float64(won) / float64(n), true
 }
 
-func (h *hedgeOutcomes) lastUsedNs() int64 {
-	if h.count == 0 {
-		return 0
-	}
-	return h.ring[(h.next-1+len(h.ring))%len(h.ring)].atNs
-}
-
 func (h *hedgeOutcomes) lastUsed() time.Time {
 	if h.count == 0 {
 		return time.Time{}
 	}
-	return sampleEpoch.Add(time.Duration(h.lastUsedNs()))
+	last := h.ring[(h.next-1+len(h.ring))%len(h.ring)]
+	return sampleEpoch.Add(time.Duration(last.atNs))
 }

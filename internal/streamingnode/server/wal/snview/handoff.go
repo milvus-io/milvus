@@ -1,10 +1,11 @@
 package snview
 
 import (
+	"context"
 	"math"
-	"math/rand/v2"
 	"time"
 
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview/lb"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -138,12 +139,11 @@ func (s *snShardView) startHandoffLocked(version qviews.QueryViewVersion, target
 	mlog.Info(s.ctx, "query view handoff started", mlog.String("shard", s.shardID.String()), mlog.String("source", target.handoff.source.String()), mlog.String("target", version.String()), mlog.Duration("duration", handoff.totalDuration()), mlog.Float64("initialRatio", initial))
 }
 
-// Caller has advanced all pending Down entries under shard.mu.
-// Explicit-version execution bypasses this selector.
-func (s *snShardView) selectHandoffLocked(version qviews.QueryViewVersion, target *snViewEntry, opts PlanningOptions) (qviews.QueryViewVersion, *snViewEntry, qviews.QueryViewVersion, *snViewEntry) {
+// Advance the mirror rotation under shard.mu only for eligible planning requests.
+func (s *snShardView) activeHandoffLocked(ctx context.Context, version qviews.QueryViewVersion, target *snViewEntry, req lb.RouteRequest) (*qviews.QueryViewVersion, float64, bool) {
 	w := target.handoff
-	if w == nil || opts.BypassHandoff {
-		return version, target, qviews.QueryViewVersion{}, nil
+	if w == nil {
+		return nil, 0, false
 	}
 	source := s.views[w.source]
 	policy := paramtable.Get().QueryViewCfg.GetHandoffPolicy()
@@ -163,21 +163,15 @@ func (s *snShardView) selectHandoffLocked(version qviews.QueryViewVersion, targe
 	}
 	if reason != "" {
 		metrics.QVHandoffWindows.WithLabelValues(reason).Inc()
-		mlog.Info(s.ctx, "query view handoff ended", mlog.String("shard", s.shardID.String()), mlog.String("target", version.String()), mlog.String("reason", reason))
+		mlog.Info(ctx, "query view handoff ended", mlog.String("shard", s.shardID.String()), mlog.String("target", version.String()), mlog.String("reason", reason))
 		target.handoff = nil
-		return version, target, qviews.QueryViewVersion{}, nil
+		return nil, 0, false
 	}
+	sourceVersion := w.source
 	if elapsed < w.mirrorDuration {
-		metrics.QVHandoffPlans.WithLabelValues("source").Inc()
-		if !opts.PrimaryOnly && w.nextMirror() {
-			return w.source, source, version, target
-		}
-		return w.source, source, qviews.QueryViewVersion{}, nil
+		mirror := !req.PrimaryOnly && !req.Exclusions.ExcludesView(source.View.QueryViewKey()) &&
+			!req.Exclusions.ExcludesView(target.View.QueryViewKey()) && w.nextMirror()
+		return &sourceVersion, 0, mirror
 	}
-	if rand.Float64() >= w.targetWeight(now) {
-		metrics.QVHandoffPlans.WithLabelValues("source").Inc()
-		return w.source, source, qviews.QueryViewVersion{}, nil
-	}
-	metrics.QVHandoffPlans.WithLabelValues("target").Inc()
-	return version, target, qviews.QueryViewVersion{}, nil
+	return &sourceVersion, w.targetWeight(now), false
 }

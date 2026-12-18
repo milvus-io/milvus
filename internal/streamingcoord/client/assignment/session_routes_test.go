@@ -71,11 +71,14 @@ func TestSessionRoutesFollowAdvertisements(t *testing.T) {
 	s := at(revision)
 	require.EqualValues(t, 7, s.Assignments[1].Channels["p"].Term)
 	require.Empty(t, s.Assignments[2].Channels)
+	require.Equal(t, types.PChannelInfo{Name: "p", WALReplicaID: 22, AccessMode: types.AccessModeRO}, s.Assignments[2].ReadOnlyChannels["p"])
 	// Across Seal the only live advertisements can be read-only.
 	a.WALReplicas[0].WriterTerm = nil
 	s = at(put("a", a))
 	require.Empty(t, s.Assignments[1].Channels)
 	require.Empty(t, s.Assignments[2].Channels)
+	require.EqualValues(t, 11, s.Assignments[1].ReadOnlyChannels["p"].WALReplicaID)
+	require.EqualValues(t, 22, s.Assignments[2].ReadOnlyChannels["p"].WALReplicaID)
 	a.WALReplicas[0].WriterTerm = proto.Int64(7)
 	s = at(put("a", a))
 	require.EqualValues(t, 7, s.Assignments[1].Channels["p"].Term)
@@ -99,6 +102,11 @@ func TestSessionRoutesFollowAdvertisements(t *testing.T) {
 	b.WALReplicas = append(b.WALReplicas, nil, &streamingpb.WALAdvertisement{Pchannel: "invalid", WalReplicaId: 23, WriterTerm: proto.Int64(0)})
 	s = at(put("b", b, clientv3.WithLease(lease.ID)))
 	require.Len(t, s.Assignments[2].Channels, 1)
+	require.Empty(t, s.Assignments[2].ReadOnlyChannels)
+	b.WALReplicas = append(b.WALReplicas, &streamingpb.WALAdvertisement{Pchannel: "p", WalReplicaId: 22}, &streamingpb.WALAdvertisement{Pchannel: "bad"}, &streamingpb.WALAdvertisement{WalReplicaId: 24})
+	s = at(put("b", b, clientv3.WithLease(lease.ID)))
+	require.Empty(t, s.Assignments[2].ReadOnlyChannels)
+	require.EqualValues(t, 8, s.Assignments[2].Channels["p"].Term)
 	a.WALReplicas[0].WriterTerm = proto.Int64(7)
 	a.Stopping = true
 	s = at(put("a", a))

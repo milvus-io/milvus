@@ -17,6 +17,9 @@ func NewPChannelSegmentProvider(manager provider.WALManager) *PChannelSegmentPro
 
 func (p *PChannelSegmentProvider) OpenScope(ctx context.Context, scope viewquery.ReadScope) (*viewquery.OpenedReadScope, error) {
 	raw, err := resolveViewWAL(ctx, p.manager, scope.ShardID.VChannel)
+	if err != nil && viewerror.AsViewError(err).IsNotPrimary() {
+		return nil, viewerror.NewViewInvalidated("WAL replica removed after query planning")
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -31,5 +34,5 @@ func resolveViewWAL(ctx context.Context, manager provider.WALManager, vchannel s
 	if manager == nil {
 		return nil, viewerror.NewOnShutdownError("view query service is unavailable")
 	}
-	return provider.QueryWriter(ctx, manager, vchannel, false)
+	return provider.QueryTarget(ctx, manager, vchannel, false)
 }

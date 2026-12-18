@@ -23,6 +23,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+var testEpoch = time.Unix(1_800_000_000, 0)
+
 func TestLatencySamplesQuantile(t *testing.T) {
 	l := &latencySamples{}
 	_, ok := l.quantile(testEpoch, 0.99)

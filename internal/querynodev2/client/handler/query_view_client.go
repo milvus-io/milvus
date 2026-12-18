@@ -16,6 +16,7 @@ import (
 
 // QueryViewClient is the QueryView domain client under the QueryNode handler client.
 type QueryViewClient interface {
+	UnavailableNodes() ([]int64, <-chan struct{})
 	StatisticsOnView(ctx context.Context, nodeID int64, req *viewpb.StatisticsOnViewRequest) (*viewpb.StatisticsOnViewResponse, error)
 
 	SearchOnView(ctx context.Context, nodeID int64, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error)
@@ -81,19 +82,21 @@ func executeViewQueryRPC[T any](
 		var zero T
 		return zero, err
 	}
-	var changed <-chan struct{}
-	if qvc.owner.sessionChanges != nil {
-		changed = qvc.owner.sessionChanges.Changed()
-	}
+	_, changed := qvc.UnavailableNodes()
 	resp, err := call(contextutil.WithFailFastPick(contextutil.WithPickServerID(ctx, nodeID)), client)
 	// A replacement process can reuse the old session's address before the
 	// resolver observes its removal. Retrying that NodeID cannot reach the old
 	// incarnation; replan as for a missing session and retain the revision
 	// captured before dispatch so a racing resolver update is not lost.
 	if err != nil && (picker.IsErrSubConnNoExist(err) || viewerror.AsViewError(err).IsNotPrimary()) {
-		err = &viewerror.NodeSessionUnavailable{Cause: err, Changed: changed}
+		gone := qvc.owner.sessionChanges != nil && qvc.owner.sessionChanges.Gone(nodeID)
+		err = &viewerror.NodeSessionUnavailable{Cause: err, Changed: changed, Gone: gone}
 	}
 	return resp, err
+}
+
+func (qvc *queryViewClient) UnavailableNodes() ([]int64, <-chan struct{}) {
+	return qvc.owner.availability.Snapshot()
 }
 
 func (qvc *queryViewClient) close() {

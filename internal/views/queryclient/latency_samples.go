@@ -18,7 +18,6 @@ package queryclient
 import (
 	"math"
 	"slices"
-	"sort"
 	"time"
 )
 
@@ -116,18 +115,8 @@ func (l *latencySamples) p99(now time.Time, scratch *[]time.Duration) (time.Dura
 	}
 	picked := l.collectWindow(nowNs, *scratch)
 	*scratch = picked
-	if len(picked) == 0 {
-		return 0, false
-	}
-	slices.Sort(picked)
-	rank := int(math.Ceil(0.99 * float64(len(picked))))
-	if rank < 1 {
-		rank = 1
-	}
-	if rank > len(picked) {
-		rank = len(picked)
-	}
-	l.cachedP99 = picked[rank-1]
+	// collectWindow always includes the newest sample of a nonempty ring.
+	l.cachedP99 = sampleQuantile(picked, 0.99)
 	l.cachedAtNs = nowNs
 	l.cachedValid = true
 	return l.cachedP99, true
@@ -142,13 +131,11 @@ func (l *latencySamples) quantile(now time.Time, q float64) (time.Duration, bool
 		return 0, false
 	}
 	picked := l.collectWindow(now.Sub(sampleEpoch).Nanoseconds(), make([]time.Duration, 0, len(l.ring)))
-	sort.Slice(picked, func(i, j int) bool { return picked[i] < picked[j] })
-	rank := int(math.Ceil(q * float64(len(picked))))
-	if rank < 1 {
-		rank = 1
-	}
-	if rank > len(picked) {
-		rank = len(picked)
-	}
-	return picked[rank-1], true
+	return sampleQuantile(picked, q), true
+}
+
+func sampleQuantile(samples []time.Duration, q float64) time.Duration {
+	slices.Sort(samples)
+	rank := int(math.Ceil(q * float64(len(samples))))
+	return samples[rank-1]
 }

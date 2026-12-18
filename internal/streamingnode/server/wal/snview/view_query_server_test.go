@@ -95,6 +95,7 @@ func (m *fakeViewQueryWALManager) GetAvailableRawWALByPChannel(string) (wal.WAL,
 
 type fakeViewQueryWAL struct {
 	wal.WAL
+	channel  types.PChannelInfo
 	scope    viewquery.ReadScope
 	releases int
 }
@@ -126,4 +127,24 @@ func TestPChannelSegmentProviderUnavailable(t *testing.T) {
 		_, err := provider.OpenScope(tc.ctx, tc.scope)
 		require.ErrorContains(t, err, tc.cause)
 	}
+}
+
+func (w *fakeViewQueryWAL) Channel() types.PChannelInfo { return w.channel }
+
+func TestQueryScopePinsReplicaAcrossRoleChanges(t *testing.T) {
+	route := types.PChannelInfo{Name: "p0", Term: 3, WALReplicaID: 5, AccessMode: types.AccessModeRW}
+	raw := &fakeViewQueryWAL{channel: route}
+	provider := NewPChannelSegmentProvider(&fakeViewQueryWALManager{wal: raw})
+	scope := viewquery.ReadScope{ShardID: qviews.ShardID{VChannel: "p0_100v0"}}
+	for _, mode := range []types.AccessMode{types.AccessModeRO, types.AccessModeRW} {
+		raw.channel.AccessMode = mode
+		opened, err := provider.OpenScope(newIncomingViewSyncContext(route), scope)
+		require.NoError(t, err)
+		opened.Release()
+		route = raw.channel
+		route.Term = 0
+	}
+	raw.channel.WALReplicaID++
+	_, err := provider.OpenScope(newIncomingViewSyncContext(route), scope)
+	require.True(t, viewerror.AsViewError(err).IsViewInvalidated())
 }

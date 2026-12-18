@@ -3,7 +3,6 @@ package queryclient
 import (
 	"context"
 	"sync"
-	"time"
 
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
@@ -31,8 +30,6 @@ type Client interface {
 // LegacyClient returns batch results or the final ReduceStream.
 // Errors are business merr errors; ViewError and StreamingError remain internal.
 type LegacyClient interface {
-	// HasAvailableReplicas waits for replica discovery and checks that every VChannel has a candidate.
-	HasAvailableReplicas(ctx context.Context, vchannels []string) (bool, error)
 
 	// Statistics uses the outer BarrierMVCC; zero selects ordinary Strong sampling.
 	Statistics(ctx context.Context, collectionID int64, req *viewpb.StatisticsRequest, barrierMVCC uint64) (int64, error)
@@ -124,7 +121,7 @@ type legacyOnlyClient struct {
 	legacy *legacyClient
 }
 
-func (c *legacyOnlyClient) Close() { c.legacy.shardClient.replicas.Close() }
+func (c *legacyOnlyClient) Close() { c.legacy.shardClient.Close() }
 
 func (c *legacyOnlyClient) Legacy() LegacyClient {
 	return c.legacy
@@ -133,20 +130,6 @@ func (c *legacyOnlyClient) Legacy() LegacyClient {
 type legacyClient struct {
 	shardClient   *shardViewQueryClient
 	shardResolver resolver.ShardResolver
-}
-
-func (c *legacyClient) HasAvailableReplicas(ctx context.Context, vchannels []string) (bool, error) {
-	for _, channel := range vchannels {
-		route, err := c.shardClient.replicas.route(channel)
-		if err != nil {
-			return false, ToMilvusError(err)
-		}
-		available, err := route.hasAvailableReplica(ctx)
-		if err != nil || !available {
-			return false, err
-		}
-	}
-	return true, nil
 }
 
 func NewLegacyViewQueryClient(
@@ -170,8 +153,11 @@ func newLegacyClient(
 		cfg.MaxRetries = defaultMaxRetries
 	}
 	shardClient := newShardViewQueryClient(cfg.MaxRetries, queryPlanClient, queryServiceClient)
+	if cfg.CircuitBreaker != nil {
+		shardClient.breaker = cfg.CircuitBreaker
+	}
 	shardClient.queryHook = cfg.QueryHook
-	shardClient.selectionConfig = cfg.ReplicaSelection
+	shardClient.hedging.config = cfg.HedgingConfig
 	shardClient.loadChecks = newCollectionLoadChecks(cfg.LoadInfoClient)
 	return &legacyClient{
 		shardClient:   shardClient,
@@ -186,7 +172,6 @@ func (c *legacyClient) MaxRetries() int {
 func (c *legacyClient) Search(ctx context.Context, req *LegacySearchRequest) (result *LegacySearchResult, err error) {
 	defer func() { err = ToMilvusError(err) }()
 	if req.AllowStreaming {
-		c.shardClient.selection.maybeCleanup(time.Now())
 		return c.searchStream(ctx, req, req.ReduceStreamChunkBytes)
 	}
 
@@ -348,7 +333,6 @@ func (c *legacyClient) Query(ctx context.Context, req *LegacyQueryRequest) (resu
 		return c.queryRetainedPlans(ctx, req)
 	}
 	if req.AllowStreaming {
-		c.shardClient.selection.maybeCleanup(time.Now())
 		return c.queryStream(ctx, req, req.ReduceStreamChunkBytes)
 	}
 	vchannels, err := c.shardResolver.ResolveVChannels(ctx, req.Req.CollectionID)

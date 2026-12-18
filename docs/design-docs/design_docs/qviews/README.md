@@ -31,15 +31,17 @@ per-worker/subquery selection, and empty-shard MVCC/result normalization.
 
 For the detailed query-path flow, service boundary, client orchestration, and
 shard discovery design, see [Query Client Design](query/query_client.md).
-For VChannel replica discovery from StreamingNode, see
-[Replica Discovery](query/replica_discovery.md).
+For VChannel-scoped replica selection on StreamingNode, see
+[Replica Selection](query/replica_discovery.md).
+For Proxy-owned node and View exclusions, see
+[QueryView Circuit Breaker](query/query_view_circuit_breaker.md).
 For node-side Phase 1 planning and Phase 2 execution, see
 [Query Plan Node-Side Design](query/query_plan.md) and
 [Query Execution Node-Side Design](query/query_execution.md).
 The [SQScheduler design](query/sq_scheduler.md) covers Phase 2 RPC admission,
 segment concurrency, queue budgets, Search batching and pinned-read lifetime on both workers.
 
-1. **Phase One**: Proxy generates a Shard-level query plan from StreamingNode using the highest Up QueryView matching the request schema:
+1. **Phase One**: Proxy generates a Shard-level query plan from StreamingNode using an eligible Up QueryView matching the request schema under the handoff policy:
    - Includes MVCC
    - Query optimization (BM25, Segment filtering, etc.)
    - Query view version
@@ -50,7 +52,7 @@ segment concurrency, queue budgets, Search batching and pinned-read lifetime on 
 
 ### Current SN implementation
 
-- **Phase 1:** `GetQueryPlan` acquires the highest available Up view at the exact request
+- **Phase 1:** `GetQueryPlan` acquires an eligible Up view at the exact request
   SchemaVersion, resolves
   query MVCC, performs request/BM25 optimization and selects the plan's workers.
   `GetMVCCTimestamp` exposes primary-WAL query frontiers. See the
@@ -461,10 +463,11 @@ For detailed per-node state machine analysis (entry conditions, automatic behavi
 
 ### StreamingNode session routing
 
-The query client watches StreamingNode sessions for the physical WAL replicas of each PChannel.
-It subscribes to the writer's [directory](query/replica_discovery.md) for locally Up logical QueryView replicas.
+The query client requests a plan by VChannel with request-local routing constraints. The selected
+WAL replica performs [replica selection](query/replica_discovery.md) and returns
+the actual ShardID and View version.
 Strong sampling and `GetMVCCTimestamp` use the advertised writer and its term.
-Bounded sampling also goes to the writer. Routing queries to RO replicas is deferred.
+Non-Strong planning rotates evenly among healthy RW and RO replicas of the PChannel.
 The selected endpoint must cover the guarantee timestamp. Growing-segment execution and requery
 stay on the WAL replica that supplied the plan's MVCC. The next shard plan can select a new endpoint after handoff.
 

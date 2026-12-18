@@ -3465,7 +3465,7 @@ please adjust in embedded Milvus: false`,
 
 	p.HedgingEnabled = ParamItem{
 		Key: "proxy.hedging.enabled", DefaultValue: "true", Version: "3.0.0",
-		Doc: "Enable hedged Search/Query attempts across replicas, independent of proxy.replicaSelectionPolicy. Sends at most one hedge per shard request across all retry rounds.", Export: true,
+		Doc: "Enable hedged Search/Query attempts across replicas, independent of proxy.replicaSelectionPolicy. QueryView allows at most one planning hedge and one execution hedge per shard across all retry rounds.", Export: true,
 	}
 	p.HedgingEnabled.Init(base.mgr)
 
@@ -3819,7 +3819,7 @@ Disabled if the value is less or equal to 0.`,
 		Key:          "proxy.queryView.enableReduceStream",
 		Version:      "3.1.0",
 		DefaultValue: "true",
-		Doc:          "Refreshable. Route supported new requests through Streaming Reduce. Streaming Search and Query stay on SearchOnViewStream/QueryOnViewStream without latency-weighted selection or hedging; batch requests (enableReduceStream=false) use adaptive replica selection and hedging.",
+		Doc:          "Refreshable. Use Streaming Reduce (SearchOnViewStream/QueryOnViewStream) for supported requests. Both streaming and batch (SearchOnView/QueryOnView) use StreamingNode QueryViewLB replica selection and overload failover. Enable adaptive hedging for eligible requests with proxy.hedging.enabled.",
 		Export:       true,
 	}
 	p.EnableReduceStream.Init(base.mgr)

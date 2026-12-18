@@ -3,12 +3,14 @@ package adaptor
 import (
 	"context"
 	"math"
+	"time"
 
 	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview/lb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/queryresource"
 	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
@@ -137,67 +139,101 @@ func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryP
 		}
 	}()
 
-	if req == nil || req.GetShardId() == nil {
-		return nil, viewerror.NewUnknownError("query plan request misses shard id")
+	planner := queryPlanner{views: w.queryViewHandler, resolve: w.resolveQueryPlanMVCC}
+	if w.readSide != nil {
+		planner.resources = w.readSide.readQueries
+	} else if w.viewResourceManager != nil {
+		planner.resources = w.viewResourceManager
 	}
-	views := w.queryViewHandler
+	return planner.plan(ctx, req, w.roWALAdaptorImpl)
+}
+
+type queryPlanner struct {
+	recoveryWaitBudget time.Duration
+	views              *snview.SNQueryViewHandler
+	resolve            func(context.Context, *viewpb.GetQueryPlanRequest, string) (*viewpb.QueryPlanMVCC, error)
+	resources          interface {
+		GetQueryReadRuntime(qviews.QueryViewKey) (*queryresource.ReadRuntime, bool)
+	}
+}
+
+func (p queryPlanner) plan(ctx context.Context, req *viewpb.GetQueryPlanRequest, w *roWALAdaptorImpl) (*viewpb.GetQueryPlanResponse, error) {
+	if req.GetVchannel() == "" {
+		return nil, viewerror.NewUnknownError("query plan request misses vchannel")
+	}
+	views := p.views
 	if views == nil {
 		return nil, viewerror.NewViewNotFound("query view handler is unavailable")
 	}
 
-	shardID := qviews.FromProtoShardID(req.GetShardId())
+	w.queryViewLBOnce.Do(func() {
+		if w.queryViewLB == nil {
+			w.queryViewLB = lb.New(views, nil)
+		}
+	})
+	route := lb.RouteRequest{
+		RecoveryWaitBudget: p.recoveryWaitBudget,
+		VChannel:           req.GetVchannel(),
+		PartitionIDs:       req.GetPartitionIds(),
+		PrimaryOnly:        req.GetPrimaryOnly(),
+		BypassHandoff:      req.GetBypassHandoff() || req.GetStatisticsRequest() != nil || requestIgnoresGrowing(req),
+		Exclusions:         qviews.NewQueryRoutingExclusions(req.GetVchannel(), req.GetRoutingConstraints()),
+	}
 	var schemaVersion int32
 	switch request := req.GetRequest().(type) {
 	case *viewpb.GetQueryPlanRequest_LegacySearchRequest:
 		schemaVersion = request.LegacySearchRequest.GetSchemaVersion()
+		if ids := request.LegacySearchRequest.GetPartitionIDs(); len(ids) > 0 {
+			route.PartitionIDs = ids
+		}
 	case *viewpb.GetQueryPlanRequest_LegacyRetrieveRequest:
 		schemaVersion = request.LegacyRetrieveRequest.GetSchemaVersion()
+		if ids := request.LegacyRetrieveRequest.GetPartitionIDs(); len(ids) > 0 {
+			route.PartitionIDs = ids
+		}
+	case *viewpb.GetQueryPlanRequest_StatisticsRequest:
+		route.PartitionIDs = request.StatisticsRequest.GetPartitionIds()
 	}
-	leaseTimer := planLease.Begin()
-	var lease *snview.QueryViewLease
-	if req.GetStatisticsRequest() != nil {
-		// Statistics sums physical segment row counts, which layout-only
-		// compaction can change within a handoff window. Always use the latest View.
-		lease, err = views.AcquireUpViewForPlanning(ctx, shardID, nil, snview.PlanningOptions{BypassHandoff: true})
-	} else {
-		lease, err = views.AcquireUpViewForPlanning(ctx, shardID, &schemaVersion, snview.PlanningOptions{
-			BypassHandoff: req.GetBypassHandoff() || requestIgnoresGrowing(req),
-			PrimaryOnly:   req.GetPrimaryOnly(),
-		})
+	if req.GetStatisticsRequest() == nil {
+		route.SchemaVersion = &schemaVersion
 	}
-	leaseTimer.End(err)
-	if err != nil {
-		return nil, err
+
+	response, hasAlternative, err := w.queryViewLB.Select(ctx, route, func(lease *snview.QueryViewLease) (*viewpb.GetQueryPlanResponse, error) {
+		return p.buildQueryPlan(ctx, req, route.SchemaVersion, lease, route.Exclusions)
+	})
+	if err == nil && hasAlternative {
+		response.RoutingHints = &viewpb.QueryRoutingHints{HasAlternativeReplica: true}
 	}
-	defer lease.Release()
-	if req.GetStatisticsRequest() == nil && schemaVersion != lease.Meta.GetSchemaVersion() {
-		return nil, viewerror.NewViewNotFound("query view schema is not ready")
+	return response, err
+}
+
+func (p queryPlanner) buildQueryPlan(ctx context.Context, req *viewpb.GetQueryPlanRequest, schema *int32, lease *snview.QueryViewLease, exclusions *qviews.QueryRoutingExclusions) (*viewpb.GetQueryPlanResponse, error) {
+	if schema != nil && *schema != lease.Meta.GetSchemaVersion() {
+		return nil, viewerror.NewSchemaMismatch("requested schema %d, selected schema %d", *schema, lease.Meta.GetSchemaVersion())
 	}
 	if req.GetCollectionId() != 0 && lease.Meta.GetCollectionId() != req.GetCollectionId() {
 		return nil, viewerror.NewViewNotFound("query view collection mismatch, expected %d, got %d", req.GetCollectionId(), lease.Meta.GetCollectionId())
 	}
 
-	// The request may carry an unknown replica ID (resolved by vchannel only);
-	// the plan always echoes the actual view's shard ID so Phase 2 targets the
-	// real replica.
+	// Phase 2 targets the replica selected for this VChannel.
 	viewShardID := qviews.NewShardIDFromQVMeta(lease.Meta)
-	views.RecordShardAccess(viewShardID)
+	p.views.RecordShardAccess(viewShardID)
 
 	mvccTimer := planMVCC.Begin()
-	mvcc, err := w.resolveQueryPlanMVCC(ctx, req, shardID.VChannel)
+	mvcc, err := p.resolve(ctx, req, viewShardID.VChannel)
 	mvccTimer.End(err)
 	if err != nil {
 		return nil, err
 	}
 
 	var skipSearch bool // Per-View pruning can also leave an empty topology. Only an optimizer skip applies to both Views.
-	primary, err := w.buildPlannedQueryForLease(ctx, req, lease, viewShardID, mvcc, nil, &skipSearch)
+	primary, err := p.buildPlannedQueryForLease(ctx, req, lease, viewShardID, mvcc, nil, &skipSearch, exclusions)
 	if err != nil {
 		return nil, err
 	}
-	response = &viewpb.GetQueryPlanResponse{Primary: primary}
-	if mirror := lease.Mirror; mirror != nil && mirror.Meta.GetSchemaVersion() == schemaVersion && mirror.Meta.GetCollectionId() == lease.Meta.GetCollectionId() {
-		target, err := w.buildPlannedQueryForLease(ctx, req, mirror, viewShardID, mvcc, primary.Plan, &skipSearch)
+	response := &viewpb.GetQueryPlanResponse{Primary: primary}
+	if mirror := lease.Mirror; mirror != nil && mirror.Meta.GetSchemaVersion() == lease.Meta.GetSchemaVersion() && mirror.Meta.GetCollectionId() == lease.Meta.GetCollectionId() {
+		target, err := p.buildPlannedQueryForLease(ctx, req, mirror, viewShardID, mvcc, primary.Plan, &skipSearch, exclusions)
 		// Only a failure local to the mirror may fall back to the source.
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
@@ -223,14 +259,12 @@ func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryP
 	return response, nil
 }
 
-func (w *walAdaptorImpl) buildPlannedQueryForLease(ctx context.Context, req *viewpb.GetQueryPlanRequest, lease *snview.QueryViewLease, viewShardID qviews.ShardID, mvcc *viewpb.QueryPlanMVCC, optimizedBase *viewpb.QueryPlan, skipSearch *bool) (*viewpb.PlannedQuery, error) {
+func (p queryPlanner) buildPlannedQueryForLease(ctx context.Context, req *viewpb.GetQueryPlanRequest, lease *snview.QueryViewLease, viewShardID qviews.ShardID, mvcc *viewpb.QueryPlanMVCC, optimizedBase *viewpb.QueryPlan, skipSearch *bool, exclusions *qviews.QueryRoutingExclusions) (*viewpb.PlannedQuery, error) {
 	var err error
 	var readRuntime *queryresource.ReadRuntime
 	key := qviews.QueryViewKey{ShardID: viewShardID, QueryViewVersion: lease.Version}
-	if w.readSide != nil {
-		readRuntime, _ = w.readSide.readQueries.GetQueryReadRuntime(key)
-	} else if w.viewResourceManager != nil {
-		readRuntime, _ = w.viewResourceManager.GetQueryReadRuntime(key)
+	if p.resources != nil {
+		readRuntime, _ = p.resources.GetQueryReadRuntime(key)
 	}
 	if readRuntime == nil {
 		return nil, viewerror.NewViewNotFound("query view read resources are unavailable")
@@ -254,20 +288,6 @@ func (w *walAdaptorImpl) buildPlannedQueryForLease(ctx context.Context, req *vie
 		statistics.PartitionIds, err = runtime.ResolvePartitions(lease.Meta.GetLoadInfoVersion(), statistics.GetPartitionIds())
 		if err != nil {
 			return nil, err
-		}
-		// Count growing data while the chosen View is still leased. The returned
-		// routing contains QNs only, so no second SN request is necessary.
-		rows, countErr := w.queryViewHandler.Statistics(ctx, &viewpb.StatisticsOnViewRequest{
-			ShardId: viewShardID.IntoProto(), Version: lease.Version.IntoProto(),
-			Mvcc: mvcc, PartitionIds: statistics.PartitionIds,
-		})
-		if countErr != nil {
-			return nil, countErr
-		}
-		planned.GrowingInlineResponse = &viewpb.GrowingInlineResponse{
-			Response: &viewpb.GrowingInlineResponse_StatisticsResponse{
-				StatisticsResponse: &viewpb.StatisticsOnViewResponse{RowCount: rows},
-			},
 		}
 		plan.Request = &viewpb.QueryPlan_StatisticsRequest{StatisticsRequest: statistics}
 		plan.WorkNodes, _ = buildQueryPlanWorkNodes(lease.View, queryPlanWorkNodeOptions{
@@ -366,6 +386,25 @@ func (w *walAdaptorImpl) buildPlannedQueryForLease(ctx context.Context, req *vie
 			planned.ExecutionSummary = &viewpb.ExecutionSummary{GlobalOptimizer: summary}
 		}
 	}
+	if exclusions.ExcludesPlan(plan) {
+		return nil, viewerror.NewAllCandidatesExcluded()
+	}
+	if statistics := plan.GetStatisticsRequest(); statistics != nil {
+		// Count growing data while the chosen View is still leased. The returned
+		// routing contains QNs only, so no second SN request is necessary.
+		rows, countErr := p.views.Statistics(ctx, &viewpb.StatisticsOnViewRequest{
+			ShardId: viewShardID.IntoProto(), Version: lease.Version.IntoProto(),
+			Mvcc: mvcc, PartitionIds: statistics.GetPartitionIds(),
+		})
+		if countErr != nil {
+			return nil, countErr
+		}
+		planned.GrowingInlineResponse = &viewpb.GrowingInlineResponse{
+			Response: &viewpb.GrowingInlineResponse_StatisticsResponse{
+				StatisticsResponse: &viewpb.StatisticsOnViewResponse{RowCount: rows},
+			},
+		}
+	}
 	search := plan.GetLegacySearchRequest()
 	if search != nil && !search.GetIsAdvanced() && optimizers.ShouldUseTwoStageSearch(&querypb.SearchRequest{Req: search}, math.MaxInt) {
 		count := queryPlanSealedSegmentCount(plan, lease.View)
@@ -390,7 +429,6 @@ func (w *walAdaptorImpl) buildPlannedQueryForLease(ctx context.Context, req *vie
 
 var (
 	planTotal    = stage.New("streamingNode", "query_plan", "total")
-	planLease    = stage.New("streamingNode", "query_plan", "lease")
 	planMVCC     = stage.New("streamingNode", "query_plan", "mvcc")
 	planOptimize = stage.New("streamingNode", "query_plan", "global_optimize")
 	planNodes    = stage.New("streamingNode", "query_plan", "build_nodes")

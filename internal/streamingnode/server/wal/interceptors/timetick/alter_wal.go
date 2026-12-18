@@ -26,7 +26,8 @@ func (impl *timeTickAppendInterceptor) appendAlterWAL(ctx context.Context, msg m
 		return true
 	})
 	// Query targets precede physical visibility, as in the ordinary Sync path.
-	op.MVCCManager().QueryMVCC().Publish(func(yield func(message.ImmutableMessage, bool) bool) {
+	query := op.MVCCManager().QueryMVCC()
+	query.Publish(func(yield func(message.ImmutableMessage, bool) bool) {
 		op.ackDetails.Range(func(d *ack.AckDetail) bool {
 			if d.IsSync || d.Err != nil {
 				return true
@@ -47,6 +48,7 @@ func (impl *timeTickAppendInterceptor) appendAlterWAL(ctx context.Context, msg m
 	} // the wrapper wrote this property under this lock
 	impl.txnManager.FailTxnAtVChannel("", msg.TimeTick())
 	op.interceptorBuildParam.WriteAheadBuffer.Append(batch, immutable)
+	query.Confirm(msg.TimeTick(), true)
 	op.ackDetails.Clear()
 	manager.CompleteWALSwitch(boundary, start)
 	op.lastPublishedTick = msg.TimeTick()
