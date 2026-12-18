@@ -836,3 +836,57 @@ func TestMirroredPlannedQuery(t *testing.T) {
 		})
 	}
 }
+
+func TestQueryPlanFilteredSearchPopulatesOptimizeInfoWhenAutoIndexDisabled(t *testing.T) {
+	patchQueryReadRuntime(t)
+	paramtable.Init()
+	key := paramtable.Get().AutoIndexConfig.Enable.Key
+	require.NoError(t, paramtable.Get().Save(key, "false"))
+	t.Cleanup(func() { paramtable.Get().Reset(key) })
+
+	twoStage := mockey.Mock(optimizers.ShouldUseTwoStageSearch).Return(false).Build()
+	defer twoStage.UnPatch()
+	hints := mockey.Mock((*queryresource.ReadRuntime).SearchOptimizationInfo).To(func(_ *queryresource.ReadRuntime, fieldID int64, count uint32) (*viewpb.SearchOptimizationInfo, error) {
+		return &viewpb.SearchOptimizationInfo{
+			SealedSegmentCount: count,
+			IndexType:          "HNSW",
+			FieldIndexTypes:    map[int64]*viewpb.FieldIndexTypes{103: {IndexTypes: []string{"STL_SORT"}}},
+		}, nil
+	}).Build()
+	defer hints.UnPatch()
+
+	meta := &viewpb.QueryViewMeta{CollectionId: 1, Vchannel: "p_1v0", ReplicaId: 1, Version: &viewpb.QueryViewVersion{QueryVersion: 1}}
+	view := &viewpb.QueryViewOfShard{
+		Meta:      meta,
+		QueryNode: []*viewpb.QueryViewOfQueryNode{{NodeId: 1, Partitions: []*viewpb.QueryViewOfPartition{{PartitionId: 10, SegmentIds: []int64{100}}}}},
+	}
+	lease := &snview.QueryViewLease{Meta: meta, View: view, Version: qviews.FromProtoQueryViewVersion(meta.Version), Renew: func() {}, Release: func() {}}
+	acquire := mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForPlanning).Return(lease, nil).Build()
+	defer acquire.UnPatch()
+
+	w := &walAdaptorImpl{
+		roWALAdaptorImpl:    &roWALAdaptorImpl{availableCtx: t.Context(), lifetime: typeutil.NewLifetime()},
+		queryViewHandler:    &snview.SNQueryViewHandler{},
+		viewResourceManager: &vchannel.PChannelRecoveryManager{},
+	}
+	req := &viewpb.GetQueryPlanRequest{
+		CollectionId: 1,
+		ShardId:      qviews.NewShardIDFromQVMeta(meta).IntoProto(),
+		Mvcc:         &viewpb.GetQueryPlanRequest_QueryPlanMvcc{QueryPlanMvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 1}},
+		Request: &viewpb.GetQueryPlanRequest_LegacySearchRequest{
+			LegacySearchRequest: &internalpb.SearchRequest{
+				CollectionID: 1,
+				FieldId:      101,
+				Topk:         5,
+				SearchType:   internalpb.SearchType_PURE_ANN_SEARCH_WITH_FILTER,
+			},
+		},
+	}
+	resp, err := w.GetQueryPlan(t.Context(), req)
+	require.NoError(t, err)
+	opt := resp.GetPrimary().GetClientOptimizeInfo().GetSearchOptimization()
+	require.NotNil(t, opt)
+	require.EqualValues(t, 1, opt.GetSealedSegmentCount())
+	require.Equal(t, "HNSW", opt.GetIndexType())
+	require.Equal(t, []string{"STL_SORT"}, opt.GetFieldIndexTypes()[103].GetIndexTypes())
+}

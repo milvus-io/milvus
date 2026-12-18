@@ -54,15 +54,25 @@ func LoadQueryHook() (QueryHook, error) {
 }
 
 func InitQueryHook(hook QueryHook) error {
+	iterHook, isIter := hook.(extension.IterativeFilterQueryHook)
+	autoIndexEnabled := paramtable.Get().AutoIndexConfig.Enable.GetAsBool()
 	if err := hook.Init(paramtable.Get().AutoIndexConfig.AutoIndexSearchConfig.GetValue()); err != nil {
-		activeIterativeHook.Store(nil)
+		if isIter && !autoIndexEnabled {
+			activeIterativeHook.Store(&iterativeHookHolder{hook: iterHook})
+		} else {
+			activeIterativeHook.Store(nil)
+		}
 		return merr.Wrap(err, "fail to init configs for the hook")
 	}
 	if err := hook.InitTuningConfig(paramtable.Get().AutoIndexConfig.AutoIndexTuningConfig.GetValue()); err != nil {
-		activeIterativeHook.Store(nil)
+		if isIter && !autoIndexEnabled {
+			activeIterativeHook.Store(&iterativeHookHolder{hook: iterHook})
+		} else {
+			activeIterativeHook.Store(nil)
+		}
 		return merr.Wrap(err, "fail to init tuning configs for the hook")
 	}
-	if iterHook, ok := hook.(extension.IterativeFilterQueryHook); ok {
+	if isIter {
 		activeIterativeHook.Store(&iterativeHookHolder{hook: iterHook})
 	} else {
 		activeIterativeHook.Store(nil)
@@ -80,6 +90,8 @@ func WatchQueryHook(ctx context.Context, hook QueryHook, name string) func() {
 		if hook != nil {
 			if err := hook.Init(event.Value); err != nil {
 				mlog.Error(ctx, "failed to refresh hook config", mlog.Err(err))
+			} else if iterHook, ok := hook.(extension.IterativeFilterQueryHook); ok {
+				activeIterativeHook.Store(&iterativeHookHolder{hook: iterHook})
 			}
 		}
 	})

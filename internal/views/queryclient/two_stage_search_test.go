@@ -567,7 +567,7 @@ func TestTwoStageSearchBypassesFilterStageWhenAutoIterativeHits(t *testing.T) {
 	require.NoError(t, err)
 
 	id := qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}
-	planResponse := twoStageResponse(id)
+	planResponse := twoStageResponse(id).Primary
 	planResponse.ClientOptimizeInfo.SearchOptimization.FieldIndexTypes = map[int64]*viewpb.FieldIndexTypes{
 		103: {IndexTypes: []string{"STL_SORT"}},
 	}
@@ -596,6 +596,36 @@ func TestTwoStageSearchBypassesFilterStageWhenAutoIterativeHits(t *testing.T) {
 	require.NotNil(t, hook.gotInput.Anns)
 	require.True(t, hook.runCalled)
 
+	// When AutoIndexConfig.Enable=false and client.queryHook is nil, ActiveIterativeFilterHook
+	// still resolves auto-iterative strategy and skips Two-Stage Search without invoking hook.Run.
+	require.NoError(t, paramtable.Get().Save(cfg.Enable.Key, "false"))
+	activeHook := &testFilterPolicyHook{decision: true}
+	optimizers.SetActiveIterativeFilterHookForTest(activeHook)
+	t.Cleanup(func() { optimizers.SetActiveIterativeFilterHookForTest(nil) })
+	autoOffResp := twoStageResponse(id).Primary
+	autoOffResp.ClientOptimizeInfo.SearchOptimization.FieldIndexTypes = map[int64]*viewpb.FieldIndexTypes{
+		103: {IndexTypes: []string{"STL_SORT"}},
+	}
+	autoOffResp.Plan.Request = &viewpb.QueryPlan_LegacySearchRequest{
+		LegacySearchRequest: &internalpb.SearchRequest{
+			CollectionID:       77,
+			FieldId:            101,
+			Topk:               100,
+			SearchType:         internalpb.SearchType_PURE_ANN_SEARCH_WITH_FILTER,
+			SerializedExprPlan: serializedPlan,
+		},
+	}
+	client.queryHook = nil
+	stage = twoStageSearch{}
+	require.NoError(t, client.prepareTwoStageSearch(t.Context(), autoOffResp, id, 1, &stage))
+	require.False(t, stage.completed)
+	require.Equal(t, "HNSW", activeHook.gotInput.IndexType)
+	require.Equal(t, []string{"STL_SORT"}, activeHook.gotInput.ScalarIndexTypes(103))
+	require.False(t, activeHook.runCalled)
+	var autoOffPlan planpb.PlanNode
+	require.NoError(t, proto.Unmarshal(autoOffResp.GetPlan().GetLegacySearchRequest().GetSerializedExprPlan(), &autoOffPlan))
+	require.Contains(t, autoOffPlan.GetVectorAnns().GetQueryInfo().GetSearchParams(), "__auto_iterative_filter")
+
 	// Nil SearchOptimization or Hybrid IsAdvanced requests skip queryHook and sanitize spoofed flags.
 	spoofedPlan, err := proto.Marshal(&planpb.PlanNode{
 		Node: &planpb.PlanNode_VectorAnns{
@@ -608,7 +638,7 @@ func TestTwoStageSearchBypassesFilterStageWhenAutoIterativeHits(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	nilOptResp := twoStageResponse(id)
+	nilOptResp := twoStageResponse(id).Primary
 	nilOptResp.ClientOptimizeInfo.SearchOptimization = nil
 	nilOptResp.Plan.Request = &viewpb.QueryPlan_LegacySearchRequest{
 		LegacySearchRequest: &internalpb.SearchRequest{CollectionID: 77, FieldId: 101, Topk: 100, SerializedExprPlan: spoofedPlan},
@@ -621,7 +651,7 @@ func TestTwoStageSearchBypassesFilterStageWhenAutoIterativeHits(t *testing.T) {
 	require.NoError(t, proto.Unmarshal(nilOptResp.GetPlan().GetLegacySearchRequest().GetSerializedExprPlan(), &outPlan))
 	require.NotContains(t, outPlan.GetVectorAnns().GetQueryInfo().GetSearchParams(), "__auto_iterative_")
 
-	hybridResp := twoStageResponse(id)
+	hybridResp := twoStageResponse(id).Primary
 	hybridResp.Plan.Request = &viewpb.QueryPlan_LegacySearchRequest{
 		LegacySearchRequest: &internalpb.SearchRequest{
 			CollectionID: 77,

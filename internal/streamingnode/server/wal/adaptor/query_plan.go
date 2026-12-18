@@ -367,13 +367,12 @@ func (w *walAdaptorImpl) buildPlannedQueryForLease(ctx context.Context, req *vie
 		}
 	}
 	search := plan.GetLegacySearchRequest()
-	needsFilteredAutoIndexInfo := search != nil && !search.GetIsAdvanced() &&
-		paramtable.Get().AutoIndexConfig.Enable.GetAsBool() &&
+	needsFilteredSearchInfo := search != nil && !search.GetIsAdvanced() &&
 		search.GetSearchType() == internalpb.SearchType_PURE_ANN_SEARCH_WITH_FILTER
 	if search != nil && !search.GetIsAdvanced() &&
-		(needsFilteredAutoIndexInfo || optimizers.ShouldUseTwoStageSearch(&querypb.SearchRequest{Req: search}, math.MaxInt)) {
+		(needsFilteredSearchInfo || optimizers.ShouldUseTwoStageSearch(&querypb.SearchRequest{Req: search}, math.MaxInt)) {
 		count := queryPlanSealedSegmentCount(plan, lease.View)
-		if count > 0 && (needsFilteredAutoIndexInfo || optimizers.ShouldUseTwoStageSearch(&querypb.SearchRequest{Req: search}, int(count))) {
+		if count > 0 && (needsFilteredSearchInfo || optimizers.ShouldUseTwoStageSearch(&querypb.SearchRequest{Req: search}, int(count))) {
 			planned.ClientOptimizeInfo = &viewpb.QueryPlanClientOptimizeInfo{}
 			planned.ClientOptimizeInfo.SearchOptimization, err = readRuntime.SearchOptimizationInfo(search.GetFieldId(), count)
 			if err != nil {

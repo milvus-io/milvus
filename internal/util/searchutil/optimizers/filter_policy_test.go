@@ -19,6 +19,7 @@ package optimizers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -37,6 +38,7 @@ import (
 type fakePolicyQueryHook struct {
 	allowAutoIterative bool
 	sampleRows         int32
+	initErr            error
 	observedInput      *extension.FilterStrategyInput
 	lastRunParams      map[string]any
 }
@@ -46,7 +48,7 @@ func (f *fakePolicyQueryHook) Run(params map[string]any) error {
 	params[common.SearchParamKey] = `{"ef":120}`
 	return nil
 }
-func (f *fakePolicyQueryHook) Init(string) error                        { return nil }
+func (f *fakePolicyQueryHook) Init(string) error                        { return f.initErr }
 func (f *fakePolicyQueryHook) InitTuningConfig(map[string]string) error { return nil }
 func (f *fakePolicyQueryHook) DeleteTuningConfig(string) error          { return nil }
 func (f *fakePolicyQueryHook) CalculateEffectiveSegmentNum(rowCounts []int64, _ int64) int {
@@ -231,17 +233,34 @@ func TestResolveSearchFilterStrategyAndTwoStageInteraction(t *testing.T) {
 		hook := &fakePolicyQueryHook{allowAutoIterative: true}
 		require.NoError(t, InitQueryHook(hook))
 		assert.Equal(t, extension.IterativeFilterQueryHook(hook), ActiveIterativeFilterHook())
-		// Iterative policy remains independent of AutoIndexConfig.Enable.
+		// Iterative policy remains active even when AutoIndexConfig.Enable=false and
+		// AutoIndex search config is empty/unconfigured (causing hook.Init to fail and
+		// callers to pass a nil tuning queryHook).
 		require.NoError(t, pt.Save(pt.AutoIndexConfig.Enable.Key, "false"))
-		assert.Equal(t, extension.IterativeFilterQueryHook(hook), ActiveIterativeFilterHook())
+		unconfiguredHook := &fakePolicyQueryHook{
+			allowAutoIterative: true,
+			sampleRows:         24,
+			initErr:            errors.New("empty autoindex search config"),
+		}
+		require.Error(t, InitQueryHook(unconfiguredHook))
+		assert.Equal(t, extension.IterativeFilterQueryHook(unconfiguredHook), ActiveIterativeFilterHook())
+
 		standaloneReq := makeSearchReqWithPlan(t, &planpb.VectorANNS{
 			VectorType: planpb.VectorType_FloatVector,
 			FieldId:    101,
 			Predicates: pred,
 			QueryInfo:  &planpb.QueryInfo{Topk: 50, GroupByFieldId: -1, SearchParams: `{"ef":64}`},
 		})
-		skipWhenAutoIndexOff, err := ResolveSearchFilterStrategy(context.Background(), standaloneReq, hook, "HNSW", nil)
+		skipWhenAutoIndexOff, err := ResolveSearchFilterStrategy(context.Background(), standaloneReq, nil, "HNSW", nil)
 		require.NoError(t, err)
 		assert.True(t, skipWhenAutoIndexOff)
+		var standalonePlan planpb.PlanNode
+		require.NoError(t, proto.Unmarshal(standaloneReq.GetReq().GetSerializedExprPlan(), &standalonePlan))
+		assert.Contains(t, standalonePlan.GetVectorAnns().GetQueryInfo().GetSearchParams(), common.AutoIterativeFilterKey)
+
+		// When AutoIndexConfig.Enable=true, an Init failure clears ActiveIterativeFilterHook.
+		require.NoError(t, pt.Save(pt.AutoIndexConfig.Enable.Key, "true"))
+		require.Error(t, InitQueryHook(unconfiguredHook))
+		assert.Nil(t, ActiveIterativeFilterHook())
 	})
 }

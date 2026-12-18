@@ -85,25 +85,27 @@ func ResolveSearchFilterStrategy(
 
 	var autoIterative bool
 	var sampleRows int32
-	if queryHook != nil && anns.GetPredicates() != nil {
-		if policyHook, ok := queryHook.(extension.IterativeFilterQueryHook); ok {
-			effectiveIndexType := indexType
-			if effectiveIndexType == "" || effectiveIndexType == common.AutoIndexName {
-				if paramtable.Get().AutoIndexConfig.Enable.GetAsBool() {
-					if configured := paramtable.Get().AutoIndexConfig.IndexType.GetValue(); configured != "" {
-						effectiveIndexType = configured
-					}
+	policyHook, _ := queryHook.(extension.IterativeFilterQueryHook)
+	if policyHook == nil {
+		policyHook = ActiveIterativeFilterHook()
+	}
+	if policyHook != nil && anns.GetPredicates() != nil {
+		effectiveIndexType := indexType
+		if effectiveIndexType == "" || effectiveIndexType == common.AutoIndexName {
+			if paramtable.Get().AutoIndexConfig.Enable.GetAsBool() {
+				if configured := paramtable.Get().AutoIndexConfig.IndexType.GetValue(); configured != "" {
+					effectiveIndexType = configured
 				}
 			}
-			_, isRange := params[searchRadiusKey]
-			autoIterative, sampleRows = policyHook.ShouldUseAutoIterative(extension.FilterStrategyInput{
-				IndexType:        effectiveIndexType,
-				ExplicitHint:     explicitHint,
-				IsRangeSearch:    isRange,
-				ScalarIndexTypes: scalarIndexTypes,
-				Anns:             anns,
-			})
 		}
+		_, isRange := params[searchRadiusKey]
+		autoIterative, sampleRows = policyHook.ShouldUseAutoIterative(extension.FilterStrategyInput{
+			IndexType:        effectiveIndexType,
+			ExplicitHint:     explicitHint,
+			IsRangeSearch:    isRange,
+			ScalarIndexTypes: scalarIndexTypes,
+			Anns:             anns,
+		})
 	}
 
 	if autoIterative {

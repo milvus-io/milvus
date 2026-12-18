@@ -597,6 +597,9 @@ func (node *QueryNode) initHook() error {
 // distribution compiled in must not be a second-class one.
 func (node *QueryNode) useQueryHook(hoo optimizers.QueryHook) error {
 	if err := optimizers.InitQueryHook(hoo); err != nil {
+		if !paramtable.Get().AutoIndexConfig.Enable.GetAsBool() && optimizers.ActiveIterativeFilterHook() != nil {
+			optimizers.WatchQueryHook(node.ctx, hoo, "queryHook")
+		}
 		return err
 	}
 

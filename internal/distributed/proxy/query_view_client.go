@@ -66,15 +66,19 @@ func newDefaultProxyViewQueryClient(etcdCli *clientv3.Client, vchannelProvider r
 		return nil, nil, err
 	}
 	closeHook := func() {}
-	if hook != nil {
-		if err := optimizers.InitQueryHook(hook); err != nil {
+	if loadedHook := hook; loadedHook != nil {
+		if err := optimizers.InitQueryHook(loadedHook); err != nil {
 			if paramtable.Get().AutoIndexConfig.Enable.GetAsBool() {
 				return nil, nil, err
 			}
-			// Match QueryNode: a disabled AutoIndex does not require a usable hook.
+			// Match QueryNode: a disabled AutoIndex does not require a usable tuning hook,
+			// while an IterativeFilterQueryHook still tracks dynamic policy updates.
 			hook = nil
+			if optimizers.ActiveIterativeFilterHook() != nil {
+				closeHook = optimizers.WatchQueryHook(context.TODO(), loadedHook, "queryViewClientHook")
+			}
 		} else {
-			closeHook = optimizers.WatchQueryHook(context.TODO(), hook, "queryViewClientHook")
+			closeHook = optimizers.WatchQueryHook(context.TODO(), loadedHook, "queryViewClientHook")
 		}
 	}
 	shardResolver := resolver.NewShardResolverImpl(vchannelProvider)

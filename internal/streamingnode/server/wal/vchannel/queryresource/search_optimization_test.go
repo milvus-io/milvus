@@ -37,6 +37,8 @@ func TestSearchOptimizationUsesViewMetadata(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, sparse.VectorDim)
 	require.Empty(t, sparse.IndexType)
+	require.Equal(t, []string{"STL_SORT", "NGRAM"}, sparse.GetFieldIndexTypes()[10].GetIndexTypes())
+	require.Equal(t, 1, indexPatch.Times())
 	_, err = runtime.SearchOptimizationInfo(3, 1)
 	require.Error(t, err)
 }
