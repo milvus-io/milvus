@@ -112,3 +112,33 @@ func TestStatsInspectorSkipsCollectionsWithoutStatsFields(t *testing.T) {
 	assert.Equal(t, 1, selectCalls)
 	assert.Equal(t, []UniqueID{20}, got)
 }
+
+func TestResetTickerDrainsStaleTick(t *testing.T) {
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+
+	// Confirm the ticker is active, then allow at least one period to elapse
+	// unconsumed before resetting to a long interval.
+	select {
+	case <-ticker.C:
+	case <-time.After(time.Second):
+		t.Fatal("expected initial tick")
+	}
+	<-time.After(5 * time.Millisecond)
+
+	// Resetting to a long interval must stop and drain any pending/stale tick.
+	resetTicker(ticker, time.Hour)
+	select {
+	case <-ticker.C:
+		t.Fatal("expected stale tick to be drained on resetTicker")
+	default:
+	}
+
+	// Resetting an idle ticker to a short interval must not block and must deliver a fresh tick.
+	resetTicker(ticker, time.Millisecond)
+	select {
+	case <-ticker.C:
+	case <-time.After(time.Second):
+		t.Fatal("expected ticker to fire after resetTicker")
+	}
+}

@@ -52,6 +52,12 @@ type dcSegmentState struct {
 // whole. The shared store may be read directly by other components
 // (QueryCoord, through metacache.MetaView); they see segment protos but never
 // dcState, and must not touch compactionTo.
+//
+// Write-path invariant: all segment mutations MUST go through SegmentsInfo
+// write entry points (PublishSegments/SetSegment, ModifyProto/SetLevel,
+// DropSegment) or bulk recovery followed by RebuildFromStore. Callers MUST NOT
+// bypass SegmentsInfo to mutate the underlying MetaStore directly, or dcState,
+// compactionTo, quota, and secondaryIndexes will drift out of sync.
 type SegmentsInfo struct {
 	// store is the primary proto storage. Self-synchronized.
 	store metacache.MetaStore

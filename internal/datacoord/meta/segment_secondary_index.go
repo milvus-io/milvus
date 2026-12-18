@@ -124,6 +124,12 @@ func (idx *collectionSegIndex) hasCollection(collID UniqueID) bool {
 // CompactionTriggerManager policies so steady-state scans are O(|minority|)
 // instead of scanning all collections and segments.
 //
+// Write-path invariant: every segment add, update, or drop MUST go through
+// SegmentsInfo write entry points (PublishSegments, ModifyProto, DropSegment)
+// or RebuildFromStore after recovery load. Bypassing SegmentsInfo to mutate the
+// underlying MetaStore directly skips these hooks and leaves secondary indexes
+// inconsistent with MetaStore.
+//
 // Locking rule: mu is strictly a leaf lock. Writers acquire mu inside
 // MetaStore.ApplySegments hooks; readers copy IDs out under RLock and release
 // mu before touching MetaStore or dcState.

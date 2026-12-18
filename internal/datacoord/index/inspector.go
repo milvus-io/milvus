@@ -170,7 +170,7 @@ func (i *IndexInspector) createIndexForSegmentLoop(ctx context.Context) {
 			i.processIndexSegments(ctx, true)
 			if nextInterval := getIndexReconcileInterval(); nextInterval != reconcileInterval {
 				reconcileInterval = nextInterval
-				reconcileTicker.Reset(reconcileInterval)
+				resetTicker(reconcileTicker, reconcileInterval)
 				if time.Since(lastReconcileAt) >= reconcileInterval {
 					i.notifyIndexSegments(i.getUnIndexTaskSegments(ctx)...)
 					lastReconcileAt = time.Now()
@@ -183,7 +183,7 @@ func (i *IndexInspector) createIndexForSegmentLoop(ctx context.Context) {
 			lastReconcileAt = time.Now()
 			if nextInterval := getIndexReconcileInterval(); nextInterval != reconcileInterval {
 				reconcileInterval = nextInterval
-				reconcileTicker.Reset(reconcileInterval)
+				resetTicker(reconcileTicker, reconcileInterval)
 			}
 		case collectionID := <-i.notifyIndexChan:
 			mlog.Info(ctx, "receive create index notify", mlog.FieldCollectionID(collectionID))
@@ -235,6 +235,15 @@ func getIndexReconcileInterval() time.Duration {
 		return checkInterval * 10
 	}
 	return defaultIndexReconcileFallbackInterval
+}
+
+func resetTicker(t *time.Ticker, d time.Duration) {
+	t.Stop()
+	select {
+	case <-t.C:
+	default:
+	}
+	t.Reset(d)
 }
 
 // getUnIndexTaskSegments returns the IDs of the segments that can build index

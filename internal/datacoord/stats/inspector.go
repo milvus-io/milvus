@@ -250,7 +250,7 @@ func (si *Inspector) triggerStatsTaskLoop() {
 			si.processStatsSegments(si.ctx, true)
 			if nextInterval := getStatsReconcileInterval(); nextInterval != reconcileInterval {
 				reconcileInterval = nextInterval
-				reconcileTicker.Reset(reconcileInterval)
+				resetTicker(reconcileTicker, reconcileInterval)
 				if time.Since(lastReconcileAt) >= reconcileInterval {
 					si.notifyStatsSegments(si.getStatsCandidateSegments(si.ctx, si.mt.GetCollections()...)...)
 					lastReconcileAt = time.Now()
@@ -263,7 +263,7 @@ func (si *Inspector) triggerStatsTaskLoop() {
 			lastReconcileAt = time.Now()
 			if nextInterval := getStatsReconcileInterval(); nextInterval != reconcileInterval {
 				reconcileInterval = nextInterval
-				reconcileTicker.Reset(reconcileInterval)
+				resetTicker(reconcileTicker, reconcileInterval)
 			}
 		case collectionID := <-si.notifyStatsChan:
 			mlog.Info(si.ctx, "receive stats notify", mlog.FieldCollectionID(collectionID))
@@ -316,6 +316,15 @@ func getStatsReconcileInterval() time.Duration {
 		return checkInterval * 10
 	}
 	return defaultStatsReconcileFallbackInterval
+}
+
+func resetTicker(t *time.Ticker, d time.Duration) {
+	t.Stop()
+	select {
+	case <-t.C:
+	default:
+	}
+	t.Reset(d)
 }
 
 var statsSubJobs = []indexpb.StatsSubJob{indexpb.StatsSubJob_TextIndexJob, indexpb.StatsSubJob_JsonKeyIndexJob}
