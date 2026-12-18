@@ -75,6 +75,21 @@ ConvertPredicateToFilteredBitset(TargetBitmapView data,
     return false;
 }
 
+// A complete column starts on a word boundary. Fold UNKNOWN into the
+// exclusion mask without scanning for all-valid or materializing validity.
+void
+ConvertPredicateToFilteredBitset(ColumnVector& column) {
+    TargetBitmapView data(column.GetRawData(), column.size());
+    if (column.GetValidityKind() == ValidityKind::AllValid) {
+        data.flip();
+        return;
+    }
+    for (size_t i = 0; i < data.size_in_elements(); ++i) {
+        data.data()[i] = ~(data.data()[i] & column.ValidityWord(i));
+    }
+    column.SetValidity({ValidityKind::AllValid});
+}
+
 PhyFilterBitsNode::PhyFilterBitsNode(
     int32_t operator_id,
     DriverContext* driverctx,
@@ -260,8 +275,7 @@ PhyFilterBitsNode::GetOutput() {
 
         auto col_vec_size = col_vec->size();
         TargetBitmapView view(col_vec->GetRawData(), col_vec_size);
-        TargetBitmapView valid_view(col_vec->GetValidRawData(), col_vec_size);
-        ConvertPredicateToFilteredBitset(view, valid_view, col_vec_size);
+        ConvertPredicateToFilteredBitset(*col_vec);
         num_processed_rows_ = col_vec_size;
 
         AssertInfo(col_vec_size == need_process_rows_,
@@ -277,7 +291,8 @@ PhyFilterBitsNode::GetOutput() {
                     *expr_cache_key_);
                 ExprResCacheManager::Value v;
                 v.result = std::make_shared<TargetBitmap>(view);
-                v.valid_result = std::make_shared<TargetBitmap>(valid_view);
+                v.valid_result =
+                    std::make_shared<TargetBitmap>(col_vec_size, true);
                 v.active_count = need_process_rows_;
                 ExprResCacheManager::Instance().Put(key, v);
             });
