@@ -39,33 +39,11 @@
 #include "storage/FileWriter.h"
 #include "storage/LocalFileIOPool.h"
 #include "storage/storage_c.h"
+#include "storage/test_utils/FileWriterTestAccessor.h"
 #include "test_utils/Constants.h"
 
 using namespace milvus;
 using namespace milvus::storage;
-
-namespace milvus::storage {
-
-class FileWriterTestAccessor {
- public:
-    static bool
-    ShouldFdatasyncOnFinish(const FileWriter& writer) {
-        return writer.fdatasync_on_finish_ && !writer.use_direct_io_;
-    }
-
-    static void
-    SetSyncFileDataHook(FileWriter& writer, std::function<void()> hook) {
-        writer.sync_file_data_hook_for_test_ = std::move(hook);
-    }
-
-    static void
-    InvalidateFd(FileWriter& writer, int invalid_fd = -1) {
-        close(writer.fd_);
-        writer.fd_ = invalid_fd;
-    }
-};
-
-}  // namespace milvus::storage
 
 class FileWriterTest : public testing::Test {
  protected:
@@ -1602,6 +1580,19 @@ TEST_F(FileWriterTest, ConcurrentAccessToFileWriterConfig) {
     writer.Write(test_data.data(), test_data.size());
     writer.Finish();
 }
+
+TEST_F(FileWriterTest, ReservedBufferSurvivesConfigRefresh) {
+    FileWriter::SetBufferSize(4097);
+    const auto reserved = FileWriter::GetBufferSize();
+    FileWriter::SetBufferSize(16384);
+
+    FileWriter pinned(
+        (test_dir_ / "pinned").string(), io::Priority::HIGH, reserved);
+    FileWriter current((test_dir_ / "current").string(), io::Priority::HIGH);
+    EXPECT_EQ(FileWriterTestAccessor::BufferSize(pinned), 8192);
+    EXPECT_EQ(FileWriterTestAccessor::BufferSize(current), 16384);
+}
+
 // Test that changing FileWriterConfig during FileWriter operations doesn't affect existing instances
 TEST_F(FileWriterTest, ConfigChangeDuringFileWriterOperations) {
     // Start with buffered mode

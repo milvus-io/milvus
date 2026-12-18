@@ -20,6 +20,7 @@
 #include <optional>
 #include <utility>
 
+#include "common/resource_c.h"
 #include "index/Families.h"
 #include "index/IndexLoader.h"
 #include "index/IndexLoadInput.h"
@@ -50,6 +51,26 @@ class BitmapIndexLoader final : public IndexLoader {
     /** @brief Derive capabilities from runtime parameters without I/O. */
     static ReaderCaps
     DeriveCaps(const Config& index_meta);
+
+    /** @brief Base estimate when no bitmap metadata is available. */
+    static LoadResourceRequest
+    EstimateResource(uint64_t index_size,
+                     bool mmap,
+                     int64_t rows,
+                     uint64_t stream_overhead);
+
+    // File-aware estimates include private construction costs. The caller
+    // accounts for transport buffers and shared admission separately.
+    static folly::coro::Task<LoadResourceRequest>
+    EstimateLegacyResource(storage::FileSource& source,
+                           const storage::LoadOptions& options,
+                           uint64_t payload_bytes,
+                           uint64_t sidecar_bytes);
+
+    static LoadResourceRequest
+    EstimatePackedResource(const PackedIndexSource& source,
+                           const storage::LoadOptions& options,
+                           bool use_async_load);
 
     /**
      * @brief Check whether persisted nested metadata matches runtime params

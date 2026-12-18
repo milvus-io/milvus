@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -176,6 +177,20 @@ TEST(BitmapIndexArtifactTest, CachedStorageLoadsWithRequestContext) {
     ScalarTestData<int64_t> roaring(std::move(distinct));
     roaring.validity.reset(roaring.values.size() - 1);
     CheckCachedBitmap<int64_t>("BitmapInt64", std::move(roaring), 1);
+}
+
+TEST(BitmapIndexArtifactTest, FrozenPostingsPreserveLongStringKeys) {
+    const std::string prefix(128, 'x');
+    std::vector<std::string> keys;
+    // Keep more than 500 distinct keys after one duplicate and one null.
+    for (size_t i = 0; i < DEFAULT_BITMAP_INDEX_BUILD_MODE_BOUND + 3; ++i) {
+        keys.push_back(prefix + std::to_string(i));
+    }
+    keys[2] = keys[1];
+    ScalarTestData<std::string_view> data(std::move(keys));
+    data.validity.reset(data.values.size() - 1);
+    CheckCachedBitmap<std::string_view>(
+        "BitmapVarchar", std::move(data), prefix + "1");
 }
 
 TEST(BitmapIndexArtifactTest, LegacyNumericRoundTrip) {
