@@ -123,6 +123,7 @@ class LegacyMetadataResolver {
     bool unknown_heap = false;
 
     uint64_t unknown_mmap_count{};
+    std::optional<FieldSet> payload_fields;
     std::unordered_map<const Descriptor*, const Descriptor*> summaries;
     std::unordered_map<FieldId, Descriptor*> missing_fields;
 };

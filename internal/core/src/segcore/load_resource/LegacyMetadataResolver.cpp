@@ -638,8 +638,27 @@ LegacyMetadataResolver::SizedDescriptor(const Descriptor& src) {
     auto& dst = plan.descriptors.emplace_back();
     summaries.emplace(&src, &dst);
     dst.set_fieldid(src.fieldid());
-    if (!missing && HasSizeHint(src) && MissingDecodedSize(src)) {
-        const auto total = SupplementMissingRows(src, *fields, plan, known, 0);
+    const bool supplement =
+        !missing && HasSizeHint(src) && MissingDecodedSize(src);
+    // Split projections share a summary, so use the union of actual readers.
+    if ((missing || supplement) && src.child_fields_size() > 1 &&
+        plan.storage_version == 3 && !payload_fields) {
+        auto& active = payload_fields.emplace();
+        for (const auto& [id, mmap] : retained) {
+            active.insert(id.get());
+        }
+        diff.ForEachColumnGroup([&](const auto& action) {
+            if (!action.defer_payload) {
+                for (auto id : action.field_ids) {
+                    active.insert(id.get());
+                }
+            }
+        });
+    }
+    const auto* selected = payload_fields ? &*payload_fields : nullptr;
+    if (supplement) {
+        const auto total =
+            SupplementMissingRows(src, *fields, plan, known, 0, selected);
         if (total > known) {
             *dst.mutable_child_fields() = src.child_fields();
             SetProjectionSize(dst, total);
@@ -660,18 +679,11 @@ LegacyMetadataResolver::SizedDescriptor(const Descriptor& src) {
         log->set_memory_size(known);
         return dst;
     }
-    uint64_t bytes = 0;
-    if (src.child_fields().empty()) {
-        bytes = FieldBytes(FieldId(src.fieldid()));
-    } else {
-        std::unordered_set<int64_t> seen;
-        for (auto id : src.child_fields()) {
-            if (seen.insert(id).second) {
-                dst.add_child_fields(id);
-                bytes = SaturatingAdd(bytes, FieldBytes(FieldId(id)));
-            }
-        }
-    }
+    *dst.mutable_child_fields() = src.child_fields();
+    const auto bytes = SumProjection(src, [&](int64_t id) {
+        return !selected || selected->contains(id) ? FieldBytes(FieldId(id))
+                                                   : 0;
+    });
     SetProjectionSize(dst, std::max(known, bytes));
     return dst;
 }

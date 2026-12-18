@@ -1568,6 +1568,15 @@ TEST_F(SegmentResourceEstimatorTest, UnresolvedFieldsIgnoreUnrelatedHints) {
                                       {1, 1, 1, 1, hints, count});
         EXPECT_EQ(cost.profile.added_usage.memory_bytes, count == 1 ? 80 : 120);
     }
+    auto* shared = info.mutable_estimate_column_groups(0);
+    shared->set_fieldid(0);
+    shared->add_child_fields(pk.get());
+    shared->add_child_fields(cold.get());
+    diff.column_groups_to_lazyload.push_back({0, {cold}});
+    diff.column_groups_to_lazyload.back().defer_payload = true;
+    const auto active = EstimateLoadDiffResources(
+        SegmentLoadInfo(info, layout), diff, layout, {1, 1, 1, 1, hints, 2});
+    EXPECT_EQ(active.profile.added_usage.memory_bytes, 120);
 }
 
 TEST_F(SegmentResourceEstimatorTest,
