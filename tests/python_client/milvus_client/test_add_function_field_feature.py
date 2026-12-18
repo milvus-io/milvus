@@ -33,6 +33,9 @@ class TestMilvusClientAddFunctionFieldFeature(TestMilvusClientV2Base):
         if expected_ids is not None:
             if exact_ids:
                 return hit_ids == expected_ids
+            # Full coverage must not let a duplicate hit stand in for a missing primary key.
+            if expected_count == len(expected_ids):
+                return set(hit_ids) == set(expected_ids)
             return bool(hit_ids) and all(hit_id in expected_ids for hit_id in hit_ids)
         if exact_ids:
             return hit_ids == [expected_id]
@@ -83,6 +86,7 @@ class TestMilvusClientAddFunctionFieldFeature(TestMilvusClientV2Base):
                     f"{label} post-hit search failed on round={round_no}/{rounds}, category={category}: {exc}"
                 ) from exc
 
+            assert len(last_search_res) == len(search_kwargs["data"]), (label, round_no, len(last_search_res))
             hit_ids = [hit["id"] for hit in last_search_res[0]]
             matched = self._search_hit_ids_match(
                 hit_ids,
@@ -165,6 +169,7 @@ class TestMilvusClientAddFunctionFieldFeature(TestMilvusClientV2Base):
                         f"{label} search error category={category}, count={count}, elapsed={elapsed:.2f}s: {exc}"
                     )
             else:
+                assert len(search_res) == len(data), (label, attempts, len(search_res))
                 hit_ids = [hit["id"] for hit in search_res[0]]
                 if self._search_hit_ids_match(
                     hit_ids,
@@ -2061,7 +2066,8 @@ class TestMilvusClientAddFunctionFieldFeature(TestMilvusClientV2Base):
                 output_field_names=["generated"],
             )
         )
-        self.create_collection(client, name, schema=schema, consistency_level="Strong")
+        self.tear_down_collection_names.append(name)
+        self.create_collection(client, name, schema=schema, consistency_level="Strong", force_teardown=False)
         assert not client.list_indexes(name)
         with pytest.raises(MilvusException) as missing:
             client.load_collection(name)
@@ -2156,9 +2162,9 @@ class TestMilvusClientAddFunctionFieldFeature(TestMilvusClientV2Base):
         client.load_collection(collection_name)
 
         # Check that the last batch is readable and has not been sealed.
-        growing_ids = set(range(6010, 6060))
+        growing_ids = list(range(6010, 6060))
         query = {"filter": "id >= 6010", "output_fields": ["id"], "consistency_level": "Strong"}
-        assert {row["id"] for row in client.query(collection_name, **query)} == growing_ids
+        assert sorted(row["id"] for row in client.query(collection_name, **query)) == growing_ids
         assert client.query(collection_name, ignore_growing=True, **query) == []
 
         # Step 2: Add the BM25 function field with its bound index while the collection is loaded.
@@ -2185,14 +2191,21 @@ class TestMilvusClientAddFunctionFieldFeature(TestMilvusClientV2Base):
             assert original.items() <= current.items(), (original, current)
         expected = rows(range(10, 6060))
         expected[0]["text"] = "common updatedtoken document"
-        actual = client.query(
-            collection_name, filter="id >= 0", output_fields=["id", "text"], consistency_level="Strong"
-        )
-        assert sorted(actual, key=lambda row: row["id"]) == expected
+
+        def check_live_rows():
+            actual = client.query(
+                collection_name, filter="id >= 0", output_fields=["id", "text"], consistency_level="Strong"
+            )
+            assert sorted(actual, key=lambda row: row["id"]) == expected
+
+        check_live_rows()
 
         # Step 3: Rows written after the add get their output at write time.
-        client.insert(collection_name, rows(range(6060, 6110)))
-        live_ids = list(range(10, 6110))
+        post_add_ids = range(6060, 6110)
+        assert client.insert(collection_name, rows(post_add_ids))["insert_count"] == len(post_add_ids)
+        expected.extend(rows(post_add_ids))
+        check_live_rows()
+        live_ids = {row["id"] for row in expected}
 
         # Step 4: Without reload, the word in every row returns exactly the live rows.
         self.wait_for_search_hit(
@@ -2204,17 +2217,21 @@ class TestMilvusClientAddFunctionFieldFeature(TestMilvusClientV2Base):
             label="BM25 added to a collection without a vector field",
             search_params={"metric_type": "BM25"},
             limit=len(live_ids) + 10,
-            expected_ids=set(live_ids),
+            expected_ids=live_ids,
             expected_count=len(live_ids),
             timeout=60,
         )
         assert str(self.get_load_state(client, collection_name)[0]["state"]) == "Loaded"
-        hits = client.search(
-            collection_name, data=["row5"], anns_field="sparse", limit=3, search_params={"metric_type": "BM25"}
-        )
-        assert [hit["id"] for hit in hits[0]] == [], "a deleted row was returned"
-
-        for token, expected in [("row10", []), ("updatedtoken", [10])]:
+        # The shared token cannot detect postings assigned to the wrong live row.
+        for token, expected_hits in [
+            ("row5", []),
+            ("row10", []),
+            ("updatedtoken", [10]),
+            ("row11", [11]),  # first sealed segment
+            ("row3010", [3010]),  # second sealed segment
+            ("row6010", [6010]),  # growing at backfill
+            ("row6060", [6060]),  # inserted after backfill
+        ]:
             hits = client.search(
                 collection_name,
                 data=[token],
@@ -2223,12 +2240,23 @@ class TestMilvusClientAddFunctionFieldFeature(TestMilvusClientV2Base):
                 search_params={"metric_type": "BM25"},
                 consistency_level="Strong",
             )
-            assert [hit["id"] for hit in hits[0]] == expected, token
+            assert len(hits) == 1, hits
+            assert [hit["id"] for hit in hits[0]] == expected_hits, token
 
         # Step 5: Drop the function field: the collection has no vector field again.
         client.drop_function_field(collection_name, "bm25_fn")
-        desc = client.describe_collection(collection_name)
-        assert [f["name"] for f in desc["fields"] if "VECTOR" in DataType(f["type"]).name] == []
+
+        def check_dropped():
+            desc = client.describe_collection(collection_name)
+            assert sorted((f["name"], f["type"]) for f in desc["fields"]) == [
+                ("id", DataType.INT64),
+                ("text", DataType.VARCHAR),
+            ]
+            assert not desc.get("functions")
+            assert not client.list_indexes(collection_name)
+            check_live_rows()
+
+        check_dropped()
         self.search(
             client,
             collection_name,
@@ -2240,8 +2268,9 @@ class TestMilvusClientAddFunctionFieldFeature(TestMilvusClientV2Base):
         )
         client.release_collection(collection_name)
         client.load_collection(collection_name)
-        res = client.query(collection_name, filter="", output_fields=["count(*)"])
-        assert res[0]["count(*)"] == len(live_ids)
+        check_dropped()
+        res = client.query(collection_name, filter="", output_fields=["count(*)"], consistency_level="Strong")
+        assert res == [{"count(*)": len(live_ids)}]
 
         self.drop_collection(client, collection_name)
 

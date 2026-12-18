@@ -47,6 +47,19 @@ class TestVectorlessRestContract(TestBase):
             assert state.status_code == 200, state.text
             assert state.json()["code"] == 0 and state.json()["data"]["loadState"] == "LoadStateLoaded", state.text
 
+        # VectorClient requests JSON numbers for Int64. Casting would hide fractional IDs and booleans.
+        def row_values(row):
+            pk, score = row["id"], row["score"]
+            assert type(pk) is int and (score is None or type(score) is int), row
+            return pk, score
+
+        def verify_write(response, operation, expected_ids):
+            assert response["code"] == 0, response
+            count = response["data"][f"{operation}Count"]
+            assert type(count) is int and count == len(expected_ids), response
+            ids = response["data"][f"{operation}Ids"]
+            assert ids == expected_ids and all(type(pk) is int for pk in ids), response
+
         def verify_rows(expected):
             scope = {"collectionName": name, "consistencyLevel": "Strong", "filter": "id >= 0"}
 
@@ -60,18 +73,17 @@ class TestVectorlessRestContract(TestBase):
                 return result["data"]
 
             filtered = query(filter="score >= 5", outputFields=["id", "score"])
-            assert sorted((int(r["id"]), r["score"]) for r in filtered) == [
+            assert sorted(row_values(r) for r in filtered) == [
                 (pk, value) for pk, value in expected if value is not None and value >= 5
             ]
             nulls = query(filter="score IS NULL", outputFields=["id", "score"])
-            assert sorted((int(r["id"]), r["score"]) for r in nulls) == [
-                (pk, None) for pk, value in expected if value is None
-            ]
-            assert query(outputFields=["count(*)"]) == [{"count(*)": len(expected)}]
+            assert sorted(row_values(r) for r in nulls) == [(pk, None) for pk, value in expected if value is None]
+            counts = query(outputFields=["count(*)"])
+            assert counts == [{"count(*)": len(expected)}] and type(counts[0]["count(*)"]) is int, counts
             seen = []
             for offset in range(0, len(expected) + 3, 3):
                 page = query(outputFields=["id", "score"], offset=offset, limit=3, orderByFields=["id:asc"])
-                actual = [(int(row["id"]), row["score"]) for row in page]
+                actual = [row_values(row) for row in page]
                 assert actual == expected[offset : offset + 3]
                 seen.extend(actual)
             assert seen == expected
@@ -84,7 +96,7 @@ class TestVectorlessRestContract(TestBase):
                 }
             )
             assert got["code"] == 0, got
-            assert sorted((int(row["id"]), row["score"]) for row in got["data"]) == expected
+            assert sorted(row_values(row) for row in got["data"]) == expected
 
         expected_index = "emb" if with_vector else None
 
@@ -99,6 +111,7 @@ class TestVectorlessRestContract(TestBase):
             assert desc["load"] == "LoadStateLoaded", desc
             assert desc["autoId"] is False and desc["enableDynamicField"] is False, desc
             actual = {field["name"]: field for field in desc["fields"]}
+            assert len(actual) == len(desc["fields"]), desc["fields"]
             assert {key: field["type"] for key, field in actual.items()} == {
                 field["fieldName"]: field["dataType"] for field in fields
             }
@@ -128,9 +141,10 @@ class TestVectorlessRestContract(TestBase):
                 result = response.json()
                 if with_vector:
                     assert result["code"] == 0, result
-                    assert [(int(hit["id"]), hit["score"]) for hit in result["data"]] == [(7, 7)], result
+                    assert [row_values(hit) for hit in result["data"]] == [(7, 7)], result
                     if route == "search":
-                        assert result["data"][0]["distance"] == pytest.approx(0.0), result
+                        distance = result["data"][0]["distance"]
+                        assert type(distance) in (int, float) and distance == pytest.approx(0.0), result
                 else:
                     assert result["code"] == 1100, result
                     assert f"collection {name} has no vector field, search is not supported" in result["message"]
@@ -159,12 +173,12 @@ class TestVectorlessRestContract(TestBase):
             search_contract()
             verify_rows([])
         resp = self.vector_client.vector_insert({"collectionName": name, "data": rows})
-        assert resp["code"] == 0 and resp["data"]["insertCount"] == 10, resp
+        verify_write(resp, "insert", list(range(10)))
         verify_rows(expected)
         if not with_vector:
             sentinel = {"id": 10, "score": None}
             resp = self.vector_client.vector_insert({"collectionName": name, "data": [sentinel]})
-            assert resp["code"] == 0 and resp["data"]["insertCount"] == 1, resp
+            verify_write(resp, "insert", [10])
             expected.append((10, None))
             verify_rows(expected)
 
@@ -176,8 +190,7 @@ class TestVectorlessRestContract(TestBase):
                     result = self.vector_client.vector_upsert(
                         {"collectionName": name, "data": [{"id": 7, "score": score}]}
                     )
-                    assert result["code"] == 0 and result["data"]["upsertCount"] == 1, result
-                    assert [int(pk) for pk in result["data"]["upsertIds"]] == [7], result
+                    verify_write(result, "upsert", [7])
                     verify_rows(expected[:7] + [(7, score)] + expected[8:])
 
         verify_stage()
@@ -222,17 +235,18 @@ class TestVectorlessRestContract(TestBase):
                 assert snapshot() == before
                 verify_rows(expected)
             result = self.vector_client.vector_upsert({"collectionName": name, "data": [{"id": 7, "score": 42}]})
-            assert result["code"] == 0 and result["data"]["upsertCount"] == 1, result
-            assert [int(pk) for pk in result["data"]["upsertIds"]] == [7], result
+            verify_write(result, "upsert", [7])
             verify_rows(expected[:7] + [(7, 42)] + expected[8:])
             payload = {"collectionName": name, "id": [7], "outputFields": ["id", "score"], "consistencyLevel": "Strong"}
             result = self.vector_client.vector_get(payload)
-            assert result["code"] == 0 and [(int(r["id"]), r["score"]) for r in result["data"]] == [(7, 42)], result
+            assert result["code"] == 0 and [row_values(r) for r in result["data"]] == [(7, 42)], result
             result = self.vector_client.vector_delete({"collectionName": name, "filter": "id == 7"})
-            assert result["code"] == 0 and result["data"]["deleteCount"] == 1, result
+            assert result["code"] == 0, result
+            deleted = result["data"]["deleteCount"]
+            assert type(deleted) is int and deleted == 1, result
             result = self.vector_client.vector_get(payload)
             assert result["code"] == 0 and result["data"] == [], result
             verify_rows(expected[:7] + expected[8:])
             result = self.vector_client.vector_insert({"collectionName": name, "data": [{"id": 7, "score": None}]})
-            assert result["code"] == 0 and result["data"]["insertCount"] == 1, result
+            verify_write(result, "insert", [7])
             verify_rows(expected[:7] + [(7, None)] + expected[8:])

@@ -18,10 +18,12 @@ package testcases
 
 import (
 	"context"
-	"errors"
 	"io"
 	"testing"
 	"time"
+
+	"github.com/cockroachdb/errors"
+	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/client/v3/column"
 	"github.com/milvus-io/milvus/client/v3/entity"
@@ -29,7 +31,6 @@ import (
 	client "github.com/milvus-io/milvus/client/v3/milvusclient"
 	"github.com/milvus-io/milvus/tests/go_client/common"
 	hp "github.com/milvus-io/milvus/tests/go_client/testcases/helper"
-	"github.com/stretchr/testify/require"
 )
 
 func TestVectorlessQueryAndSearchContract(t *testing.T) {
@@ -124,6 +125,17 @@ func testVectorlessQueryAndSearchContract(t *testing.T, withVector bool) {
 			})
 		}
 	}
+	checkIDs := func(actual column.Column, expected []int64) {
+		t.Helper()
+		require.NotNil(t, actual)
+		require.Equal(t, entity.FieldTypeInt64, actual.Type())
+		require.Equal(t, len(expected), actual.Len())
+		for i, want := range expected {
+			id, err := actual.GetAsInt64(i)
+			require.NoError(t, err)
+			require.Equal(t, want, id, "primary key at position %d", i)
+		}
+	}
 	// Keep the 0..9 template intact and track a separate nullable sentinel.
 	probeIDs := append(append([]int64(nil), ids...), 10)
 	collect := func(result client.ResultSet, actual map[int64]any) {
@@ -189,6 +201,7 @@ func testVectorlessQueryAndSearchContract(t *testing.T, withVector bool) {
 	insert, err := mc.Insert(ctx, client.NewColumnBasedInsertOption(name, columns...))
 	require.NoError(t, err)
 	require.EqualValues(t, 10, insert.InsertCount)
+	checkIDs(insert.IDs, ids)
 	for _, id := range ids {
 		expected[id] = id
 	}
@@ -204,6 +217,7 @@ func testVectorlessQueryAndSearchContract(t *testing.T, withVector bool) {
 		result, err := mc.Insert(ctx, client.NewColumnBasedInsertOption(name, fields...))
 		require.NoError(t, err)
 		require.EqualValues(t, 1, result.InsertCount)
+		checkIDs(result.IDs, []int64{id})
 		expected[id] = nil
 	}
 	insertNull(10)
@@ -224,9 +238,10 @@ func testVectorlessQueryAndSearchContract(t *testing.T, withVector bool) {
 			got = append(got, id)
 		}
 		require.ElementsMatch(t, []int64{5, 6, 7, 8, 9}, got)
-		point, err := mc.Get(ctx, client.NewQueryOption(name).WithIDs(column.NewColumnInt64("id", []int64{7})).WithOutputFields("score").WithConsistencyLevel(entity.ClStrong))
+		point, err := mc.Get(ctx, client.NewQueryOption(name).WithIDs(column.NewColumnInt64("id", []int64{7})).WithOutputFields("id", "score").WithConsistencyLevel(entity.ClStrong))
 		require.NoError(t, err)
 		require.Equal(t, 1, point.ResultCount)
+		checkIDs(point.GetColumn("id"), []int64{7})
 		score, err := point.GetColumn("score").GetAsInt64(0)
 		require.NoError(t, err)
 		require.EqualValues(t, 7, score)
@@ -255,11 +270,7 @@ func testVectorlessQueryAndSearchContract(t *testing.T, withVector bool) {
 			require.Len(t, hits, 1)
 			require.NoError(t, hits[0].Err)
 			require.Equal(t, 1, hits[0].ResultCount)
-			require.NotNil(t, hits[0].IDs)
-			require.Equal(t, 1, hits[0].IDs.Len())
-			id, err := hits[0].IDs.GetAsInt64(0)
-			require.NoError(t, err)
-			require.EqualValues(t, 7, id)
+			checkIDs(hits[0].IDs, []int64{7})
 			require.Equal(t, []float32{0}, hits[0].Scores)
 			scores := hits[0].GetColumn("score")
 			require.NotNil(t, scores)
@@ -293,14 +304,12 @@ func testVectorlessQueryAndSearchContract(t *testing.T, withVector bool) {
 	upsert, err := mc.Upsert(ctx, client.NewColumnBasedInsertOption(name, column.NewColumnInt64("id", []int64{7}), column.NewColumnInt32("score", []int32{42})))
 	require.NoError(t, err)
 	require.EqualValues(t, 1, upsert.UpsertCount)
-	require.NotNil(t, upsert.IDs)
-	require.Equal(t, 1, upsert.IDs.Len())
-	key, err := upsert.IDs.GetAsInt64(0)
-	require.NoError(t, err)
-	require.EqualValues(t, 7, key)
+	checkIDs(upsert.IDs, []int64{7})
 	updated, err := mc.Query(ctx, client.NewQueryOption(name).WithFilter("id == 7 && score == 42").WithOutputFields("id").WithConsistencyLevel(entity.ClStrong))
 	require.NoError(t, err)
+	require.NoError(t, updated.Err)
 	require.Equal(t, 1, updated.ResultCount)
+	checkIDs(updated.GetColumn("id"), []int64{7})
 	expected[7] = int64(42)
 	checkRows(expected)
 	removed, err := mc.Delete(ctx, client.NewDeleteOption(name).WithExpr("id == 7"))

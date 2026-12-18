@@ -22,6 +22,7 @@ from base.client_v2_base import TestMilvusClientV2Base
 from common import common_func as cf
 from common.common_type import CaseLabel
 from common.external_table_common import (
+    REFRESH_TIMEOUT,
     build_external_source,
     build_external_spec,
     cleanup_minio_prefix,
@@ -39,7 +40,7 @@ from pymilvus import (
     connections,
 )
 from pymilvus.client.types import LoadState
-from pymilvus.exceptions import ParamError, SchemaNotReadyException
+from pymilvus.exceptions import ParamError, PrimaryKeyException, SchemaNotReadyException
 from pymilvus.grpc_gen import common_pb2
 
 
@@ -134,6 +135,12 @@ class VectorlessTestBase(TestMilvusClientV2Base):
 
             yield get
 
+    def _create_for_test(self, client, name, *, force_teardown=True, **options):
+        # The server may have created the collection even when the RPC times out.
+        if force_teardown:
+            self.tear_down_collection_names.append(name)
+        return self.create_collection(client, name, force_teardown=False, **options)
+
     def _create(self, client, name, *, dynamic=False, indexed=False, **options):
         schema = client.create_schema(auto_id=False, enable_dynamic_field=dynamic)
         schema.add_field("id", DataType.INT64, is_primary=True)
@@ -143,7 +150,7 @@ class VectorlessTestBase(TestMilvusClientV2Base):
         if indexed:
             indexes = client.prepare_index_params()
             indexes.add_index("score", index_type="INVERTED")
-        self.create_collection(client, name, schema=schema, index_params=indexes, consistency_level="Strong", **options)
+        self._create_for_test(client, name, schema=schema, index_params=indexes, consistency_level="Strong", **options)
 
     def _check_sealed_index(self, client, name, field, total, historical_ids=()):
         segments = self.wait_for_compaction_eligible_segments(
@@ -197,9 +204,11 @@ class TestVectorlessLifecycle(VectorlessTestBase):
         assert (
             sorted(client.get(name, ids=[2399, 2400], output_fields=fields), key=lambda r: r["id"]) == rows[2399:2401]
         )
-        with closing(client.query_iterator(name, batch_size=127, output_fields=fields)) as iterator:
+        batch_size = 127
+        with closing(client.query_iterator(name, batch_size=batch_size, output_fields=fields)) as iterator:
             seen = []
             while batch := iterator.next():
+                assert len(batch) <= batch_size
                 seen.extend(batch)
                 assert len(seen) <= len(rows)
         assert sorted(seen, key=lambda r: r["id"]) == rows
@@ -336,7 +345,7 @@ class TestVectorlessLifecycle(VectorlessTestBase):
         schema.add_field("id", DataType.INT64, is_primary=True)
         schema.add_field("score", DataType.INT32, nullable=True)
         schema.add_field("grp", DataType.VARCHAR, max_length=32)
-        self.create_collection(client, name, schema=schema, num_shards=1, consistency_level="Strong")
+        self._create_for_test(client, name, schema=schema, num_shards=1, consistency_level="Strong")
         assert client.get_load_state(name)["state"] == LoadState.NotLoad
         assert client.list_indexes(name) == []
         rows = [
@@ -368,15 +377,28 @@ class TestVectorlessLifecycle(VectorlessTestBase):
             assert read_rows(client, name, ["id", "score", "grp"]) == sorted(rows, key=lambda row: row["id"])
             for expr, expected in [("score is null", [5]), ("score is not null", [1, 2, 3, 4, 6]), ("score == 0", [6])]:
                 assert read_rows(client, name, ["id"], f"id <= 6 and ({expr})") == [{"id": i} for i in expected]
-        result = client.query(
-            name,
-            filter='grp == "A"',
-            output_fields=["id", "score"],
-            order_by=["score:desc", "id:asc"],
-            limit=2,
-            consistency_level="Strong",
-        )
-        assert result == [{"id": 2, "score": 20}, {"id": 3, "score": 20}]
+            # A fixed primary-key tie break must not pass when the secondary direction changes.
+            for direction, expected_ids in (("asc", [2, 3]), ("desc", [3, 2])):
+                result = client.query(
+                    name,
+                    filter='grp == "A"',
+                    output_fields=["id", "score"],
+                    order_by=["score:desc", f"id:{direction}"],
+                    limit=2,
+                    consistency_level="Strong",
+                )
+                assert result == [{"id": pk, "score": 20} for pk in expected_ids], (direction, result)
+            result = client.query(
+                name,
+                filter="id <= 6",
+                group_by_fields=["grp"],
+                consistency_level="Strong",
+                output_fields=["grp", "sum(score)", "count(*)", "count(score)"],
+            )
+            assert sorted(result, key=lambda row: row["grp"]) == [
+                {"grp": "A", "sum(score)": 50, "count(*)": 3, "count(score)": 3},
+                {"grp": "B", "sum(score)": 100, "count(*)": 3, "count(score)": 2},
+            ]
         result = client.query(
             name,
             filter='grp == "A"',
@@ -397,7 +419,7 @@ class TestVectorlessLifecycle(VectorlessTestBase):
         schema = client.create_schema(auto_id=False, enable_dynamic_field=False)
         schema.add_field("id", DataType.INT64, is_primary=True)
         schema.add_field("value", DataType.INT64, nullable=True)
-        self.create_collection(client, name, schema=schema, consistency_level="Strong")
+        self._create_for_test(client, name, schema=schema, consistency_level="Strong")
         rows = [{"id": i, "value": value} for i, value in enumerate([None, 0, 7], 1)]
         padding = [{"id": i, "value": -1} for i in range(4, INDEX_ROWS + 1)]
         client.insert(name, rows + padding)
@@ -434,7 +456,7 @@ class TestVectorlessLifecycle(VectorlessTestBase):
         schema = client.create_schema(auto_id=False, enable_dynamic_field=False)
         schema.add_field("id", DataType.INT64, is_primary=True)
         schema.add_field("payload", DataType.JSON)
-        self.create_collection(client, name, schema=schema, num_shards=1, consistency_level="Strong")
+        self._create_for_test(client, name, schema=schema, num_shards=1, consistency_level="Strong")
         values = [{}, {"arr": None}, {"arr": []}, {"arr": [None, None]}, {"arr": [7, 8]}]
         rows = [{"id": i, "payload": value} for i, value in enumerate(values, 1)]
         client.insert(name, rows + [{"id": i, "payload": {"arr": [0]}} for i in range(6, INDEX_ROWS + 1)])
@@ -449,7 +471,9 @@ class TestVectorlessLifecycle(VectorlessTestBase):
             'json_contains(payload["arr"], 8)': [5],
         }
         for stage in ("raw", "indexed", "reloaded"):
-            if stage != "raw":
+            if stage == "raw":
+                assert client.list_indexes(name) == []
+            else:
                 client.release_collection(name)
                 if stage == "indexed":
                     idx = client.prepare_index_params()
@@ -463,6 +487,11 @@ class TestVectorlessLifecycle(VectorlessTestBase):
                     assert self.wait_for_index_ready(client, name, "arr_idx", timeout=180)
                 info = client.describe_index(name, "arr_idx")
                 assert info["index_type"] == "INVERTED" and info["state"] == "Finished", info
+                assert info["field_name"] == "payload" and info["index_name"] == "arr_idx", info
+                assert info["json_path"] in ("payload['arr']", 'payload["arr"]'), info
+                assert info["json_cast_type"] == "ARRAY_DOUBLE", info
+                assert info["indexed_rows"] == info["total_rows"] == INDEX_ROWS, info
+                assert info["pending_index_rows"] == 0, info
                 record_property(stage, repr(info))
                 client.load_collection(name)
             assert read_rows(client, name, ["id", "payload"], "id <= 5") == rows
@@ -492,8 +521,17 @@ class TestVectorlessLifecycle(VectorlessTestBase):
         """Read the same flushed rows through all four explicit consistency levels."""
         rows = self._baseline_rows()
         client, name = readonly_table(rows)
+        # Flushed rows alone cannot distinguish an explicit level from the collection default.
+        stub = client._get_connection()._stub
         for level in ("Strong", "Bounded", "Session", "Eventually"):
-            result = client.query(name, filter="id >= 0", output_fields=list(rows[0]), consistency_level=level)
+            with patch.object(stub, "Query", wraps=stub.Query) as query:
+                result = client.query(name, filter="id >= 0", output_fields=list(rows[0]), consistency_level=level)
+            assert query.called, level
+            for call in query.call_args_list:
+                rpc = call.args[0]
+                assert rpc.collection_name == name
+                assert not rpc.use_default_consistency, level
+                assert rpc.consistency_level == common_pb2.ConsistencyLevel.Value(level), level
             assert sorted(result, key=lambda row: row["id"]) == rows, level
 
     @pytest.mark.tags(CaseLabel.L1)
@@ -509,12 +547,14 @@ class TestVectorlessLifecycle(VectorlessTestBase):
             {"count(*)": 5}
         ]
         seen = []
+        batch_size = 3
         with closing(
             client.query_iterator(
-                name, filter="id >= 0", output_fields=fields, batch_size=3, consistency_level="Strong"
+                name, filter="id >= 0", output_fields=fields, batch_size=batch_size, consistency_level="Strong"
             )
         ) as iterator:
             while page := iterator.next():
+                assert len(page) <= batch_size
                 seen.extend(page)
                 assert len(seen) <= len(rows)
         assert sorted(seen, key=lambda r: r["id"]) == rows
@@ -527,22 +567,24 @@ class TestVectorlessLifecycle(VectorlessTestBase):
         schema = client.create_schema(auto_id=False, enable_dynamic_field=False)
         schema.add_field("id", DataType.INT64, is_primary=True)
         schema.add_field("payload", DataType.JSON, nullable=True)
-        self.create_collection(client, name, schema=schema, consistency_level="Strong")
+        self._create_for_test(client, name, schema=schema, consistency_level="Strong")
         rows = [{"id": i, "payload": value} for i, value in enumerate([None, {}, {"key": 7}, {"key": 8}])]
         client.insert(name, rows)
         client.flush(name)
         client.load_collection(name)
         result = client.get(name, ids=list(range(4)), output_fields=["id", "payload"], consistency_level="Strong")
         assert sorted(result, key=lambda row: row["id"]) == rows
+        batch_size = 2
         for count in (0, 2, 3, 4):
             for projection in (
                 [{}, {"output_fields": ["id", "payload"]}] if count == 0 else [{"output_fields": ["id", "payload"]}]
             ):
                 options = dict(filter=f"id < {count}", limit=3, consistency_level="Strong", **projection)
                 result = client.query(name, **options)
-                with closing(client.query_iterator(name, batch_size=2, **options)) as iterator:
+                with closing(client.query_iterator(name, batch_size=batch_size, **options)) as iterator:
                     seen = []
                     while page := iterator.next():
+                        assert len(page) <= batch_size
                         seen.extend(page)
                         assert len(seen) <= 3
                 for actual in (result, seen):
@@ -1112,7 +1154,7 @@ class TestVectorlessSDK(VectorlessTestBase):
                 return rpc
 
             with patch.object(sdk_stub.CreateCollection, "future", side_effect=traced_create) as create:
-                result, _ = self.create_collection(client, sdk_name, schema=sdk_schema, consistency_level="Strong")
+                result, _ = self._create_for_test(client, sdk_name, schema=sdk_schema, consistency_level="Strong")
                 requests_seen = [call.args[0].collection_name for call in create.call_args_list]
                 record_property("sdk_create_calls", json.dumps(requests_seen))
                 assert requests_seen == [sdk_name], requests_seen
@@ -1173,9 +1215,14 @@ class TestVectorlessSDK(VectorlessTestBase):
                 published.append(int(client.describe_collection(name)["update_timestamp"]))
                 in_ddl = False
                 assert request.schema_timestamp < published[-1]
+            # A transport failure followed by a retry must not disappear from the attempt count.
+            attempts.append((request.schema_timestamp, None, "no response"))
             response = send(request, *args, **kwargs)
-            attempts.append((request.schema_timestamp, response.status.code, response.status.reason))
+            attempts[-1] = (request.schema_timestamp, response.status.code, response.status.reason)
             return response
+
+        def check_ack(ack, pk):
+            assert ack[f"{method}_count"] == 1 and list(ack["ids"]) == [pk], ack
 
         failure = None
         with (
@@ -1183,7 +1230,7 @@ class TestVectorlessSDK(VectorlessTestBase):
             patch.object(handler, "_invalidate_schema", side_effect=observe_invalidation),
         ):
             try:
-                getattr(client, method)(name, [update], timeout=60)
+                ack = getattr(client, method)(name, [update], timeout=60)
             except MilvusException as exc:
                 failure = exc
             record_property("write_attempts", repr((method, attempts, published)))
@@ -1199,13 +1246,14 @@ class TestVectorlessSDK(VectorlessTestBase):
         expected = [baseline] if changes == 2 else ([baseline, update] if method == "insert" else [update])
         assert read_rows(client, name, list(baseline)) == expected
         fresh = dict(baseline, id=3, score=3)
-        assert getattr(client, method)(name, [fresh], timeout=30)[f"{method}_count"] == 1
+        check_ack(getattr(client, method)(name, [fresh], timeout=30), fresh["id"])
         assert read_rows(client, name, list(baseline)) == expected + [fresh]
         if changes == 2:
             assert failure is not None and failure.code == 109, failure
             assert failure.message == attempts[-1][2] and failure.message, failure
         else:
             assert failure is None, failure
+            check_ack(ack, update["id"])
 
     @pytest.mark.asyncio
     @pytest.mark.tags(CaseLabel.L1)
@@ -1241,7 +1289,7 @@ class TestVectorlessSDK(VectorlessTestBase):
                     row for row in expected if row["score"] is not None and row["score"] >= 5
                 ]
                 count = await client.query(name, output_fields=["count(*)"], consistency_level="Strong")
-                assert count == [{"count(*)": len(expected)}]
+                assert count == [{"count(*)": len(expected)}] and type(count[0]["count(*)"]) is int, count
                 got = await client.get(name, ids=list(range(11)), output_fields=fields, consistency_level="Strong")
                 assert sorted(got, key=lambda row: row["id"]) == expected
                 nulls = await client.query(
@@ -1264,23 +1312,29 @@ class TestVectorlessSDK(VectorlessTestBase):
                     pages.extend(page)
                 assert pages == expected
 
+            def check_write(ack, operation, expected_ids):
+                count = ack[f"{operation}_count"]
+                assert type(count) is int and count == len(expected_ids), ack
+                ids = list(ack["ids"])
+                assert ids == expected_ids and all(type(pk) is int for pk in ids), ack
+
             async def verify_stage():
                 assert (await client.get_load_state(name))["state"] == LoadState.Loaded
                 await verify_rows(rows)
                 await check_rejection()
                 await verify_rows(rows)
-                assert (await client.upsert(name, [{"id": 7, "score": 42}]))["upsert_count"] == 1
+                check_write(await client.upsert(name, [{"id": 7, "score": 42}]), "upsert", [7])
                 await verify_rows(rows[:7] + [{"id": 7, "score": 42}] + rows[8:])
-                assert (await client.upsert(name, [rows[7]]))["upsert_count"] == 1
+                check_write(await client.upsert(name, [rows[7]]), "upsert", [7])
                 await verify_rows(rows)
 
             await verify_rows([])
             await check_rejection()
             await verify_rows([])
-            assert (await client.insert(name, rows))["insert_count"] == 10
+            check_write(await client.insert(name, rows), "insert", list(range(10)))
             await verify_rows(rows)
             sentinel = {"id": 10, "score": None}
-            assert (await client.insert(name, [sentinel]))["insert_count"] == 1
+            check_write(await client.insert(name, [sentinel]), "insert", [10])
             rows.append(sentinel)
 
             async def sealed_rows():
@@ -1312,10 +1366,11 @@ class TestVectorlessSDK(VectorlessTestBase):
                 await client.load_collection(name)
                 assert await client.list_indexes(name) == (["score"] if indexed else [])
                 await verify_stage()
-            assert (await client.delete(name, ids=[7]))["delete_count"] == 1
+            deleted = await client.delete(name, ids=[7])
+            assert type(deleted["delete_count"]) is int and deleted["delete_count"] == 1, deleted
             await verify_rows(rows[:7] + rows[8:])
             null_row = {"id": 7, "score": None}
-            assert (await client.insert(name, [null_row]))["insert_count"] == 1
+            check_write(await client.insert(name, [null_row]), "insert", [7])
             await verify_rows(rows[:7] + [null_row] + rows[8:])
         finally:
             await client.close()
@@ -1340,6 +1395,14 @@ class TestVectorlessSnapshot(VectorlessTestBase):
         client.flush(name)
         assert read_rows(client, name, list(rows[0])) == rows[:2]
 
+        def schema_fields(collection):
+            return [
+                (f["name"], f["type"], f.get("nullable", False), f.get("is_primary", False), f.get("params"))
+                for f in client.describe_collection(collection)["fields"]
+            ]
+
+        snapshot_fields = schema_fields(name)
+
         def cleanup_snapshot():
             if snap in client.list_snapshots(collection_name=name, timeout=30):
                 client.drop_snapshot(snap, name, timeout=30)
@@ -1348,7 +1411,8 @@ class TestVectorlessSnapshot(VectorlessTestBase):
         record_property("snapshot", repr((snap, rows[:2])))
         client.create_snapshot(snap, name)
         assert snap in client.list_snapshots(collection_name=name)
-        assert client.describe_snapshot(snap, name).collection_name == name
+        info = client.describe_snapshot(snap, name)
+        assert (info.name, info.collection_name) == (snap, name)
         later = {"id": 4, "score": 4, "tag": "later"}
         assert client.insert(name, [later])["insert_count"] == 1
         source = read_rows(client, name, list(later))
@@ -1356,9 +1420,13 @@ class TestVectorlessSnapshot(VectorlessTestBase):
         assert source == rows[:2] + [later]
         self.tear_down_collection_names.append(dest)
         job = client.restore_snapshot(snap, name, dest)
+        assert job > 0, job
         deadline = time.monotonic() + 180
         while (remaining := deadline - time.monotonic()) > 0:
             state = client.get_restore_snapshot_state(job, timeout=min(10, remaining))
+            assert (state.job_id, state.snapshot_name) == (job, snap), state
+            # Proxy resolves the destination name on a best-effort basis.
+            assert state.collection_name in ("", dest), state
             if state.state == "RestoreSnapshotCompleted":
                 break
             assert state.state != "RestoreSnapshotFailed", state.reason
@@ -1372,13 +1440,8 @@ class TestVectorlessSnapshot(VectorlessTestBase):
                 definition = client.describe_index(collection, "score")
                 assert definition["field_name"] == "score"
                 assert definition["index_type"] == "INVERTED"
-        assert [
-            (f["name"], f["type"], f.get("nullable", False), f.get("is_primary", False), f.get("params"))
-            for f in client.describe_collection(dest)["fields"]
-        ] == [
-            (f["name"], f["type"], f.get("nullable", False), f.get("is_primary", False), f.get("params"))
-            for f in client.describe_collection(name)["fields"]
-        ]
+        assert schema_fields(name) == snapshot_fields
+        assert schema_fields(dest) == snapshot_fields
         for reload in (False, True):
             if reload:
                 client.release_collection(dest)
@@ -1406,7 +1469,7 @@ class TestVectorlessScalarTypes(VectorlessTestBase):
         schema = client.create_schema(auto_id=False, enable_dynamic_field=False)
         schema.add_field("id", DataType.INT64, is_primary=True)
         schema.add_field("content", DataType.TEXT, nullable=True, enable_analyzer=match, enable_match=match)
-        self.create_collection(client, name, schema=schema, num_shards=1, consistency_level="Strong")
+        self._create_for_test(client, name, schema=schema, num_shards=1, consistency_level="Strong")
         fields = client.describe_collection(name)["fields"]
         assert {f["name"]: DataType(f["type"]) for f in fields} == {"id": DataType.INT64, "content": DataType.TEXT}
         content = next(f for f in fields if f["name"] == "content")
@@ -1487,7 +1550,7 @@ class TestVectorlessScalarTypes(VectorlessTestBase):
             idx.add_index("emb", index_type="FLAT", metric_type="L2")
             for row in rows:
                 row["emb"] = [1.0, 0.0]
-        self.create_collection(client, name, schema=schema, index_params=idx, consistency_level="Strong")
+        self._create_for_test(client, name, schema=schema, index_params=idx, consistency_level="Strong")
         assert client.insert(name, rows)["insert_count"] == len(rows)
         client.flush(name)
         client.load_collection(name)
@@ -1524,6 +1587,16 @@ class TestVectorlessScalarTypes(VectorlessTestBase):
 
 
 class TestVectorlessExternal(ExternalTableTestBase):
+    def _refresh_job(self, client, name, *, timeout=REFRESH_TIMEOUT):
+        job, progress = self.refresh_and_poll_terminal(client, name, timeout=timeout)
+        assert job > 0 and (progress.job_id, progress.collection_name) == (job, name), (
+            job,
+            name,
+            progress.job_id,
+            progress.collection_name,
+        )
+        return job, progress
+
     def _admit_external(self, client, name, schema, vector, record_property):
         declared = evidence_setting("VECTORLESS_EXTERNAL_CONTRACT")
         actual = (
@@ -1590,7 +1663,7 @@ class TestVectorlessExternal(ExternalTableTestBase):
         def upload_part(version, ids):
             cols = {
                 "id": pa.array(ids, type=pa.int64()),
-                "score": pa.array(ids, type=pa.int32()),
+                "score": pa.array([100 + i for i in ids], type=pa.int32()),
                 "body": [f"external row {i}" for i in ids],
                 "tag": [f"r{i}" for i in ids],
             }
@@ -1610,8 +1683,11 @@ class TestVectorlessExternal(ExternalTableTestBase):
             record_property("refresh_state", repr((name, ids, state)))
             assert state["state"] == LoadState.Loaded
             mapping = {}
-            expected = [{"id": i, "score": i, "tag": f"r{i}", "body": f"external row {i}"} for i in ids]
-            for expr, truth in [("id >= 1", expected), ("score == 2", expected[1:2])]:
+            expected = [{"id": i, "score": 100 + i, "tag": f"r{i}", "body": f"external row {i}"} for i in ids]
+            assert client.query(name, filter="", output_fields=["count(*)"], consistency_level="Strong") == [
+                {"count(*)": len(expected)}
+            ]
+            for expr, truth in [("id >= 1", expected), ("score == 102", expected[1:2])]:
                 rows = client.query(
                     name,
                     filter=expr,
@@ -1627,10 +1703,28 @@ class TestVectorlessExternal(ExternalTableTestBase):
                 record_property(f"virtual_pk_{len(ids)}", repr(mapping))
                 projected = [{k: row[k] for k in ("id", "score", "tag", "body")} for row in rows]
                 assert sorted(projected, key=lambda r: r["id"]) == truth
+            if vector:
+                hits = client.search(
+                    name,
+                    data=[[float(i), 1.0] for i in ids],
+                    anns_field="emb",
+                    output_fields=["id", "score"],
+                    limit=1,
+                    consistency_level="Strong",
+                )
+                assert len(hits) == len(ids), hits
+                for row, group in zip(expected, hits, strict=True):
+                    [hit] = group
+                    assert hit["__virtual_pk__"] == mapping[row["id"]], hit
+                    assert hit["distance"] == pytest.approx(0.0), hit
+                    assert (hit["entity"]["id"], hit["entity"]["score"]) == (row["id"], row["score"]), hit
+            return mapping
 
         # Step 1: Refresh the initial file and load the collection.
         upload_part(0, [1, 2])
-        record_property("refresh_job_0", str(self.refresh_and_wait(client, name)))
+        initial_job, progress = self._refresh_job(client, name)
+        record_property("refresh_job_0", str(initial_job))
+        assert progress.state == "RefreshCompleted", progress.reason
         if vector:
             self.add_vector_index(client, name, "emb")
         client.load_collection(name)
@@ -1638,13 +1732,17 @@ class TestVectorlessExternal(ExternalTableTestBase):
 
         # Step 2: Append a file and verify both old and new rows after refresh.
         upload_part(1, [3])
-        record_property("refresh_job_1", str(self.refresh_and_wait(client, name)))
-        check_rows([1, 2, 3])
+        append_job, progress = self._refresh_job(client, name)
+        record_property("refresh_job_1", str(append_job))
+        assert append_job != initial_job, append_job
+        assert progress.state == "RefreshCompleted", progress.reason
+        refreshed_ids = [1, 2, 3]
+        refreshed_keys = check_rows(refreshed_ids)
         assert client.get_load_state(name)["state"] == LoadState.Loaded
 
         # Step 3: Verify the scalar external collection rejects unsupported operations.
         if not vector:
-            row = {"id": 4, "score": 4, "tag": "r4"}
+            row = {"id": 4, "score": 104, "tag": "r4"}
             for operation, write, kwargs in (
                 ("insert", client.insert, {"data": [row]}),
                 ("upsert", client.upsert, {"data": [dict(row, __virtual_pk__=0)]}),
@@ -1656,11 +1754,13 @@ class TestVectorlessExternal(ExternalTableTestBase):
                 assert exc.value.code == 1100, exc.value
                 expected = f"{operation} operation is not supported for external collection {name}"
                 assert expected in exc.value.message, exc.value
+                assert check_rows(refreshed_ids) == refreshed_keys, operation
             with pytest.raises(MilvusException) as exc:
                 client.search(name, data=[[1.0, 0.0]], limit=1)
             assert exc.value.code == 1100, exc.value
             record_property("external_search_rejection", repr((exc.value.code, exc.value.message)))
             assert f"collection {name} has no vector field, search is not supported" in exc.value.message
+            assert check_rows(refreshed_ids) == refreshed_keys
 
     @pytest.mark.tags(CaseLabel.L1)
     @pytest.mark.parametrize("vector", [False, True], ids=["scalar", "vector"])
@@ -1695,7 +1795,7 @@ class TestVectorlessExternal(ExternalTableTestBase):
             buffer = pa.BufferOutputStream()
             pq.write_table(pa.table(columns), buffer)
             upload_parquet(storage, config["bucket"], prefix + path + ".parquet", buffer.getvalue().to_pybytes())
-        job, progress = self.refresh_and_poll_terminal(client, name)
+        job, progress = self._refresh_job(client, name, timeout=60)
         record_property("directory_refresh", repr((job, source, paths, progress.state, progress.reason)))
         if layout == "nested_parent":
             assert progress.state == "RefreshFailed" and "no files found" in progress.reason.lower(), job
@@ -1780,6 +1880,7 @@ class TestVectorlessFieldContracts(VectorlessTestBase):
                     limit=1,
                     search_params={"metric_type": "L2", "params": {}},
                 )
+                assert len(hits) == 1, hits
                 assert [hit["id"] for hit in hits[0]] == [1]
             else:
                 with pytest.raises(MilvusException) as error:
@@ -1830,14 +1931,32 @@ class TestVectorlessFieldContracts(VectorlessTestBase):
     )
     def test_invalid_vector_atomicity(self, client, name, kind, options):
         self._create_scalar(client, name)
+        rows = [{"id": 1, "score": 42}]
+        assert client.insert(name, rows)["insert_count"] == 1
         before = client.describe_collection(name)
-        with pytest.raises(MilvusException):
+        reason = {
+            (DataType.FLOAT_VECTOR, None): "vector field must have dimension specified",
+            (DataType.FLOAT_VECTOR, 1): "invalid dimension: 1.",
+            (DataType.BINARY_VECTOR, 7): "binary vector dimension should be multiple of 8",
+            (DataType.SPARSE_FLOAT_VECTOR, 8): "dim should not be specified for sparse vector field",
+        }[kind, options.get("dim")]
+        with pytest.raises(MilvusException) as refusal:
             client.add_collection_field(name, field_name="bad", data_type=kind, nullable=True, **options)
+        assert refusal.value.code == 1100 and reason in refusal.value.message, refusal.value
         after = client.describe_collection(name)
         assert after["fields"] == before["fields"]
         assert after["collection_id"] == before["collection_id"]
+        assert client.get_load_state(name)["state"] == LoadState.NotLoad
+        client.load_collection(name)
+        assert read_rows(client, name, ["id", "score"]) == rows
+        client.release_collection(name)
+
         client.add_collection_field(name, field_name="valid", data_type=DataType.FLOAT_VECTOR, nullable=True, dim=4)
-        assert {f["name"] for f in client.describe_collection(name)["fields"]} == {"id", "score", "valid"}
+        recovered = client.describe_collection(name)
+        assert recovered["collection_id"] == before["collection_id"]
+        assert sorted(f["name"] for f in recovered["fields"]) == ["id", "score", "valid"]
+        field = next(f for f in recovered["fields"] if f["name"] == "valid")
+        assert field["type"] == DataType.FLOAT_VECTOR and field["nullable"] and int(field["params"]["dim"]) == 4, field
 
     @pytest.mark.tags(CaseLabel.L1)
     @pytest.mark.parametrize("populated", [False, True])
@@ -1911,9 +2030,13 @@ class TestVectorlessFieldContracts(VectorlessTestBase):
         client.load_collection(name)
         client.insert(name, [{"id": 1, "score": 42}])
         before = client.describe_collection(name)
-        with pytest.raises(MilvusException):
+        with pytest.raises(MilvusException) as refusal:
             client.add_collection_field(name, field_name="score", data_type=DataType.FLOAT_VECTOR, dim=4, nullable=True)
-        assert client.describe_collection(name)["fields"] == before["fields"]
+        assert refusal.value.code == 1100 and "duplicated field name score" in refusal.value.message, refusal.value
+        after = client.describe_collection(name)
+        assert after["collection_id"] == before["collection_id"]
+        assert after["fields"] == before["fields"]
+        assert client.get_load_state(name)["state"] == LoadState.Loaded
         assert list(client.get(name, ids=[1], output_fields=["id", "score"], consistency_level="Strong")) == [
             {"id": 1, "score": 42}
         ]
@@ -1944,11 +2067,12 @@ class TestVectorlessFieldContracts(VectorlessTestBase):
         if scalar_index:
             idx.add_index("score", index_name="score_idx", index_type="INVERTED")
         client.create_index(name, idx)
+        # Reverse the vector order so the same probe identifies a different row in each field.
         expected = {pk: 41 + pk for pk in range(100)}
         response = client.insert(
             name,
             [
-                {"id": pk, "score": score, "a": [float(pk), 0.0, 0.0, 0.0], "b": [float(pk), 0.0, 0.0, 0.0]}
+                {"id": pk, "score": score, "a": [float(pk), 0.0, 0.0, 0.0], "b": [float(99 - pk), 0.0, 0.0, 0.0]}
                 for pk, score in expected.items()
             ],
         )
@@ -1976,7 +2100,7 @@ class TestVectorlessFieldContracts(VectorlessTestBase):
             assert len(rows) == len(expected) and actual == expected, stage
 
         ledger("baseline")
-        for field in ("a", "b"):
+        for field, expected_id in (("a", 7), ("b", 92)):
             spec = client.describe_index(name, field)
             assert spec["field_name"] == field and spec["state"] == "Finished"
             assert spec["index_type"] == "FLAT" and spec["metric_type"] == "L2"
@@ -1984,11 +2108,12 @@ class TestVectorlessFieldContracts(VectorlessTestBase):
                 name,
                 data=[[7.0, 0.0, 0.0, 0.0]],
                 anns_field=field,
-                filter="id == 7",
+                filter="id in [7, 92]",
                 limit=1,
                 consistency_level="Strong",
             )
-            assert [hit["id"] for hit in hits[0]] == [7]
+            assert len(hits) == 1, hits
+            assert [hit["id"] for hit in hits[0]] == [expected_id], field
             assert hits[0][0]["distance"] == pytest.approx(0.0)
         for field, remaining in (("a", {"b"}), ("b", set())):
             if released:
@@ -2011,7 +2136,9 @@ class TestVectorlessFieldContracts(VectorlessTestBase):
                     name, data=[[1.0, 0.0, 0.0, 0.0]], anns_field="b", limit=1, consistency_level="Strong"
                 )
                 record_property("remaining_vector_search", repr((field, hits)))
-                assert [hit["id"] for hit in hits[0]] == [1]
+                assert len(hits) == 1, hits
+                assert [hit["id"] for hit in hits[0]] == [98]
+                assert hits[0][0]["distance"] == pytest.approx(0.0)
             else:
                 with pytest.raises(MilvusException) as exc:
                     client.search(name, data=[[1.0, 0.0, 0.0, 0.0]], limit=1)
@@ -2054,37 +2181,60 @@ class TestVectorlessFieldContracts(VectorlessTestBase):
             idx.add_index("id", index_type="INVERTED", index_name="id_idx")
         options = {"index_params": idx} if inline else {}
         client.create_collection(name, schema=schema, consistency_level="Strong", **options)
-        record_property("creation_load_state", repr((indexes, inline, client.get_load_state(name))))
-        if inline and client.get_load_state(name)["state"] == LoadState.Loaded:
+        state = client.get_load_state(name)
+        record_property("creation_load_state", repr((indexes, inline, state)))
+        assert state["state"] == (LoadState.Loaded if inline else LoadState.NotLoad), state
+        if inline:
             client.release_collection(name)
         client.create_partition(name, "p")
+        client.create_partition(name, "q")
         rows = [{"id": i, "score": i + 41} for i in range(INDEX_ROWS)]
+        # Both partitions match the same predicate, so ignoring partition_names changes the result.
+        control = {"id": len(rows), "score": 42}
         assert client.insert(name, rows, partition_name="p")["insert_count"] == len(rows)
+        assert client.insert(name, [control], partition_name="q")["insert_count"] == 1
         client.flush(name)
         if indexes and not inline:
             client.create_index(name, idx)
         expected_indexes = ("score_idx", "id_idx")[:indexes]
-        assert set(client.list_indexes(name)) == set(expected_indexes)
+        assert sorted(client.list_indexes(name)) == sorted(expected_indexes)
         for index in expected_indexes:
             assert self.wait_for_index_ready(client, name, index, timeout=180)
             info = client.describe_index(name, index)
+            assert info["field_name"] == index.removesuffix("_idx"), info
             assert info["state"] == "Finished" and info["index_type"] == "INVERTED", info
             record_property("loaded_scalar_index", repr(info))
         client.load_collection(name)
         assert client.get_load_state(name)["state"] == LoadState.Loaded
-        assert read_rows(client, name, ["id", "score"]) == rows
-        client.release_collection(name)
-        client.load_partitions(name, partition_names=["p"])
-        assert list(
-            client.query(
+        assert read_rows(client, name, ["id", "score"]) == rows + [control]
+
+        def matching_rows(partition):
+            return client.query(
                 name,
                 filter="score == 42",
-                partition_names=["p"],
+                partition_names=[partition],
                 output_fields=["id", "score"],
                 consistency_level="Strong",
             )
-        ) == [{"id": 1, "score": 42}]
+
+        assert matching_rows("p") == [{"id": 1, "score": 42}]
+        assert matching_rows("q") == [control]
+        client.release_collection(name)
+        client.load_partitions(name, partition_names=["p"])
+        assert client.get_load_state(name, partition_name="p")["state"] == LoadState.Loaded
+        assert client.get_load_state(name, partition_name="q")["state"] == LoadState.NotLoad
+        assert matching_rows("p") == [{"id": 1, "score": 42}]
+        # A point predicate cannot detect missing rows elsewhere in the loaded partition.
+        loaded = client.query(
+            name,
+            filter="id >= 0",
+            partition_names=["p"],
+            output_fields=["id", "score"],
+            consistency_level="Strong",
+        )
+        assert sorted(loaded, key=lambda row: row["id"]) == rows
         client.release_partitions(name, partition_names=["p"])
+        assert client.get_load_state(name, partition_name="p")["state"] == LoadState.NotLoad
 
     @pytest.mark.tags(CaseLabel.L1)
     @pytest.mark.parametrize("primary", [DataType.INT64, DataType.VARCHAR])
@@ -2097,10 +2247,15 @@ class TestVectorlessFieldContracts(VectorlessTestBase):
         schema.add_field("payload", DataType.JSON, nullable=True)
         client.create_collection(name, schema=schema, consistency_level="Strong")
         row = {"unknown": {"k": 1}, "payload": {"a": None, "b": []}}
+        expected_pk = "pk" if primary == DataType.VARCHAR else 7
         if not auto_id:
-            row["id"] = "pk" if primary == DataType.VARCHAR else 7
+            row["id"] = expected_pk
         result = client.insert(name, [row])
-        pk = result["ids"][0]
+        assert result["insert_count"] == 1, result
+        [pk] = result["ids"]
+        assert type(pk) is type(expected_pk), result
+        if not auto_id:
+            assert pk == expected_pk, result
         client.load_collection(name)
         rows = list(
             client.get(
@@ -2194,13 +2349,20 @@ class TestVectorlessFieldContracts(VectorlessTestBase):
         ]
         update = {"id": 1, "score": 42, "a": [1.0, 0.0, 0.0, 0.0], "b": [1.0, 0.0, 0.0, 0.0]}
         assert client.upsert(name, [update])["upsert_count"] == 1
+        # Only the upserted row appears in both top-two lists. Either field alone ranks a different row first.
+        near = [0.0, 0.0, 0.0, 0.0]
+        far = [3.0, 0.0, 0.0, 0.0]
+        controls = [
+            {"id": 2, "score": 43, "a": near, "b": far},
+            {"id": 3, "score": 44, "a": far, "b": near},
+        ]
+        assert client.insert(name, controls)["insert_count"] == len(controls)
         requests = [
-            AnnSearchRequest(
-                data=[[1.0, 0.0, 0.0, 0.0]], anns_field=field, param={"metric_type": "L2", "params": {}}, limit=1
-            )
+            AnnSearchRequest(data=[near], anns_field=field, param={"metric_type": "L2", "params": {}}, limit=2)
             for field in ("a", "b")
         ]
         hits = client.hybrid_search(name, reqs=requests, ranker=RRFRanker(), limit=1, consistency_level="Strong")
+        assert len(hits) == 1, hits
         assert [hit["id"] for hit in hits[0]] == [1]
         assert list(client.get(name, ids=[1], output_fields=["id", "score"], consistency_level="Strong")) == [
             {"id": 1, "score": 42}
@@ -2233,15 +2395,23 @@ class TestVectorlessFieldContracts(VectorlessTestBase):
         client.insert(name, [{"id": 2, "score": 43, "emb": vector}])
         client.flush(name)
         client.load_collection(name)
-        hits = client.search(
-            name,
-            data=[vector],
-            anns_field="emb",
-            limit=2,
-            search_params={"metric_type": metric, "params": {}},
-            consistency_level="Strong",
-        )
-        assert [hit["id"] for hit in hits[0]] == [2]
+        # A single non-null row always wins, even if the metric is wrong.
+        if kind == DataType.BINARY_VECTOR:
+            probes = [(vector, 0), (bytes([3]), 1)]
+        else:
+            probes = [(vector, 1.25), ({3: 1.0}, 0.5)]
+        for probe, expected_distance in probes:
+            hits = client.search(
+                name,
+                data=[probe],
+                anns_field="emb",
+                limit=2,
+                search_params={"metric_type": metric, "params": {}},
+                consistency_level="Strong",
+            )
+            assert len(hits) == 1, hits
+            assert [hit["id"] for hit in hits[0]] == [2]
+            assert hits[0][0]["distance"] == pytest.approx(expected_distance), (metric, probe, hits)
         assert list(client.get(name, ids=[1], output_fields=["id", "emb"], consistency_level="Strong")) == [
             {"id": 1, "emb": None}
         ]
@@ -2299,7 +2469,8 @@ class TestVectorlessFieldContracts(VectorlessTestBase):
         schema.add_field("bucket", DataType.INT64, is_partition_key=True)
         schema.add_field("score", DataType.INT64)
         client.create_collection(name, schema=schema, num_partitions=2)
-        client.insert(name, [{"id": 1, "bucket": 7, "score": 42}])
+        rows = [{"id": 1, "bucket": 7, "score": 42}, {"id": 2, "bucket": 8, "score": 42}]
+        assert client.insert(name, rows)["insert_count"] == len(rows)
         with pytest.raises(MilvusException) as refusal:
             client.load_collection(name, load_fields=["id", "score"])
         assert refusal.value.code == 1100 and "does not contain partition key field" in refusal.value.message
@@ -2311,22 +2482,40 @@ class TestVectorlessFieldContracts(VectorlessTestBase):
         assert refusal.value.code == 1100 and "cannot drop partition key field" in refusal.value.message
         assert client.describe_collection(name)["fields"] == before
         assert client.get_load_state(name)["state"] == LoadState.Loaded
-        assert list(
-            client.query(name, filter="bucket == 7", output_fields=["id", "score"], consistency_level="Strong")
-        ) == [{"id": 1, "score": 42}]
+        assert read_rows(client, name, ["id", "bucket", "score"]) == rows
+        for row in rows:
+            result = client.query(
+                name, filter=f"bucket == {row['bucket']}", output_fields=["id", "score"], consistency_level="Strong"
+            )
+            assert result == [{"id": row["id"], "score": row["score"]}], (row, result)
 
     @pytest.mark.tags(CaseLabel.L1)
     @pytest.mark.parametrize("invalid", ["no_primary", "duplicate", "invalid_primary_type"])
     def test_create_rejection(self, client, name, invalid):
-        with pytest.raises(MilvusException):
-            schema = client.create_schema(auto_id=False)
-            primary = DataType.FLOAT if invalid == "invalid_primary_type" else DataType.INT64
-            schema.add_field("id", primary, is_primary=invalid != "no_primary")
-            schema.add_field("id" if invalid == "duplicate" else "score", DataType.INT64)
+        schema = client.create_schema(auto_id=False)
+        primary = DataType.FLOAT if invalid == "invalid_primary_type" else DataType.INT64
+        schema.add_field("id", primary, is_primary=invalid != "no_primary")
+        schema.add_field("score", DataType.INT64)
+        if invalid == "duplicate":
+            # PyMilvus marks both copies of a repeated primary field as primary keys.
+            schema.add_field("score", DataType.INT64)
+        error, code, reason = {
+            "duplicate": (MilvusException, 1100, "duplicated field name score"),
+            "no_primary": (PrimaryKeyException, 1, "Schema must have a primary key field"),
+            "invalid_primary_type": (
+                PrimaryKeyException,
+                1,
+                "Primary key type must be DataType.INT64 or DataType.VARCHAR",
+            ),
+        }[invalid]
+        with pytest.raises(error) as refusal:
             client.create_collection(name, schema=schema, consistency_level="Strong")
+        assert refusal.value.code == code and reason in refusal.value.message, refusal.value
         assert not client.has_collection(name)
         self._create_scalar(client, name)
-        assert {f["name"] for f in client.describe_collection(name)["fields"]} == {"id", "score"}
+        fields = client.describe_collection(name)["fields"]
+        assert sorted(f["name"] for f in fields) == ["id", "score"]
+        assert [f["name"] for f in fields if f.get("is_primary")] == ["id"]
 
     @pytest.mark.tags(CaseLabel.L1)
     def test_vectorless_search_iterator_consistency(self, client, name, record_property):
@@ -2370,7 +2559,7 @@ class TestVectorlessFieldContracts(VectorlessTestBase):
         client.create_collection(name, schema=schema, consistency_level="Eventually")
         partitions = {
             "first": [{"id": 0, "score": 0}, {"id": 1, "score": 1}],
-            "second": [{"id": 2, "score": 1}, {"id": 3, "score": 1}],
+            "second": [{"id": 2, "score": 1}, {"id": 3, "score": 1}, {"id": 4, "score": 0}],
         }
         for partition, rows in partitions.items():
             client.create_partition(name, partition)
@@ -2378,10 +2567,11 @@ class TestVectorlessFieldContracts(VectorlessTestBase):
         client.load_collection(name)
         stub = client._get_connection()._stub
         for expr, selected, keys in [
-            ("", [], [0, 1, 2, 3]),
+            ("", [], [0, 1, 2, 3, 4]),
             ("score == 1", [], [1, 2, 3]),
             ("score == 1", ["first"], [1]),
             ("score == 1", ["second"], [2, 3]),
+            ("score == 2", ["second"], []),
         ]:
             options = {"partition_names": selected, "consistency_level": "Strong"}
             actual = client.query(name, filter=expr or "id >= 0", output_fields=["id"], **options)
@@ -2389,7 +2579,7 @@ class TestVectorlessFieldContracts(VectorlessTestBase):
             for timeout in (10, 30):
                 with patch.object(stub, "Query", wraps=stub.Query) as query:
                     result = client.query(name, filter=expr, output_fields=["count(*)"], timeout=timeout, **options)
-                assert result == [{"count(*)": len(keys)}]
+                assert result == [{"count(*)": len(keys)}] and type(result[0]["count(*)"]) is int, result
                 assert query.called
                 for call in query.call_args_list:
                     rpc = call.args[0]
@@ -2487,6 +2677,16 @@ class TestVectorlessFieldContracts(VectorlessTestBase):
                 assert client.list_indexes(name) == (["score"] if indexed else [])
                 assert client.get_load_state(name)["state"] == LoadState.Loaded
 
+    @staticmethod
+    def _check_transition_indexes(client, name, expected):
+        """Check all surviving indexes, including those unrelated to the DDL operation."""
+        assert sorted(client.list_indexes(name)) == sorted(expected)
+        for field, kind in expected.items():
+            info = client.describe_index(name, field)
+            assert info and info["field_name"] == field and info["index_type"] == kind, info
+            if field == "emb":
+                assert info["metric_type"] == "L2", info
+
     @pytest.mark.tags(CaseLabel.L2)
     def test_vector_index_replacement(self, client, name, record_property):
         """Check that rejected online drop preserves search, then replace the index while released."""
@@ -2502,17 +2702,20 @@ class TestVectorlessFieldContracts(VectorlessTestBase):
             client.create_index(name, idx)
             assert self.wait_for_index_ready(client, name, "emb", timeout=120)
             client.load_collection(name)
-            assert client.describe_index(name, "emb")["index_type"] == kind
+            self._check_transition_indexes(client, name, {"emb": kind})
             assert client.get_load_state(name)["state"] == LoadState.Loaded
             if kind == "FLAT":
                 before = client.search(name, data=[[7.0, 0.0]], anns_field="emb", limit=1, consistency_level="Strong")
+                assert len(before) == 1, before
                 assert [(hit["id"], hit["distance"]) for hit in before[0]] == [(7, 0.0)]
                 with pytest.raises(MilvusException) as error:
                     client.drop_index(name, index_name="emb")
-                assert "load" in error.value.message.lower()
+                assert error.value.code == 1100, error.value
+                assert "vector index cannot be dropped on loaded collection" in error.value.message, error.value
                 assert client.get_load_state(name)["state"] == LoadState.Loaded
-                assert client.describe_index(name, "emb")["index_type"] == kind
+                self._check_transition_indexes(client, name, {"emb": kind})
             hits = client.search(name, data=[[7.0, 0.0]], anns_field="emb", limit=1, consistency_level="Strong")
+            assert len(hits) == 1, hits
             assert [(hit["id"], hit["distance"]) for hit in hits[0]] == [(7, 0.0)]
             if kind == "FLAT":
                 client.release_collection(name)
@@ -2537,17 +2740,19 @@ class TestVectorlessFieldContracts(VectorlessTestBase):
             assert self.wait_for_index_ready(client, name, "emb", timeout=180)
         client.add_collection_field(name, field_name="note", data_type=DataType.INT64, nullable=True)
         expected = [dict(row, note=None) for row in rows if row["score"] == 3]
+        expected_indexes = {"emb": "FLAT"} if converted else {}
         for stage in ("create", "drop", "rebuild"):
             if stage == "drop":
                 client.drop_index(name, index_name="score")
-                assert "score" not in client.list_indexes(name)
+                del expected_indexes["score"]
             else:
                 scalar = client.prepare_index_params()
                 scalar.add_index("score", index_type="INVERTED")
                 client.create_index(name, scalar)
                 assert self.wait_for_index_ready(client, name, "score", timeout=180)
                 self._check_sealed_index(client, name, "score", len(rows))
-                assert client.describe_index(name, "score")["index_type"] == "INVERTED"
+                expected_indexes["score"] = "INVERTED"
+            self._check_transition_indexes(client, name, expected_indexes)
             deadline = time.monotonic() + 60
             state = client.get_load_state(name)["state"]
             while state == LoadState.Loading and time.monotonic() < deadline:
@@ -2556,6 +2761,7 @@ class TestVectorlessFieldContracts(VectorlessTestBase):
             assert state == LoadState.Loaded
             assert read_rows(client, name, ["id", "score", "note"], "score == 3") == expected
         client.drop_collection_field(name, field_name="note")
+        self._check_transition_indexes(client, name, expected_indexes)
         assert "note" not in {field["name"] for field in client.describe_collection(name)["fields"]}
         assert read_rows(client, name, ["id", "score"]) == rows
         if converted:
@@ -2680,6 +2886,7 @@ class TestVectorlessFieldContracts(VectorlessTestBase):
         assert time.monotonic() <= deadline, "Search exceeded the 120-second readiness window"
         record_property("first_search_seconds", time.monotonic() - started)
         snapshot("searchable")
+        assert len(hits) == 1, hits
         assert [(hit["id"], hit["distance"]) for hit in hits[0]] == [(1000, 0.0)]
         assert read_rows(client, name, fields) == expected[200:]
         assert client.get_load_state(name)["state"] == LoadState.Loaded
@@ -2749,7 +2956,7 @@ class TestVectorlessDiagnostics(VectorlessTestBase):
         schema.add_field("emb", DataType.FLOAT_VECTOR, dim=2, nullable=True)
         indexes = client.prepare_index_params()
         indexes.add_index("emb", index_type="FLAT", metric_type="L2")
-        self.create_collection(client, name, schema=schema, index_params=indexes, consistency_level="Strong")
+        self._create_for_test(client, name, schema=schema, index_params=indexes, consistency_level="Strong")
         client.load_collection(name)
         seed = {"id": 1, "score": 1, "emb": [1.0, 0.0]}
         assert client.insert(name, [seed])["insert_count"] == 1
@@ -2793,6 +3000,7 @@ class TestVectorlessDiagnostics(VectorlessTestBase):
             client.flush(name)
         client.load_collection(name)
         client.add_collection_field(name, field_name="emb_0", data_type=DataType.FLOAT_VECTOR, dim=8, nullable=True)
+        rounds = 12
         stop = Event()
         ddl_started = Event()
         writer_ready = Event()
@@ -2845,7 +3053,7 @@ class TestVectorlessDiagnostics(VectorlessTestBase):
             try:
                 assert writer_ready.wait(25), "Stable Full Upsert did not complete"
                 ddl_started.set()
-                for i in range(12):
+                for i in range(rounds):
                     barrier = Barrier(2)
                     added = pool.submit(change, True, f"emb_{i + 1}", barrier)
                     dropped = pool.submit(change, False, f"emb_{i}", barrier)
@@ -2856,13 +3064,17 @@ class TestVectorlessDiagnostics(VectorlessTestBase):
             successful, conflicts = writer.result(timeout=30)
         assert successful + conflicts == len(writes)
         assert any(w0 < d1 and d0 < w1 for w0, w1 in writes for d0, d1 in changes), "No Upsert overlapped a DDL call"
-        row = read_rows(client, name, ["id", "score"], "id == 20000")
-        assert row == [{"id": 20000, "score": successful}]
+        fields = client.describe_collection(name)["fields"]
+        assert sorted(field["name"] for field in fields) == sorted(["id", "score", "tag", f"emb_{rounds}"])
+        # Cover the entire key space, including unexpected writes between the baseline and the probe.
+        assert read_rows(client, name, ["id", "score", "tag"], "id >= 10000") == [
+            {"id": 20000, "score": successful, "tag": "during" if successful else "stable"}
+        ]
         assert read_rows(client, name, ["id", "score", "tag"], "id < 10000") == [
             {"id": i, "score": i, "tag": "baseline"} for i in range(10000)
         ]
         check_ack(client.upsert(name, [{"id": 20000, "score": -1, "tag": "fresh"}], timeout=20))
-        assert read_rows(client, name, ["id", "score", "tag"], "id == 20000") == [
+        assert read_rows(client, name, ["id", "score", "tag"], "id >= 10000") == [
             {"id": 20000, "score": -1, "tag": "fresh"}
         ]
 
