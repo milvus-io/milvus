@@ -32,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -194,7 +195,7 @@ func (c *PChannelIndexManager) OpenIndex(ctx context.Context, spec IndexSpec) (*
 		if idx.indexID == spec.IndexID {
 			return idx, false, nil
 		}
-		return nil, false, errors.Errorf("vchannel %s already has primary key index %d open, cannot open %d",
+		return nil, false, merr.WrapErrServiceInternalMsg("vchannel %s already has primary key index %d open, cannot open %d",
 			spec.VChannel, idx.indexID, spec.IndexID)
 	}
 	idx, err := openIndex(ctx, c, spec)
