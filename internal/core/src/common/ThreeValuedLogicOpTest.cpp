@@ -718,3 +718,42 @@ TEST(ThreeValuedLogicOpTest, SharedValidityDetachesOnWrite) {
     EXPECT_TRUE((*bits)[0]);
     EXPECT_FALSE((*bits)[64]);
 }
+
+TEST(ThreeValuedLogicOpTest, FusedLogicAcrossWordBoundaries) {
+    for (int n : {0, 1, 63, 64, 65, 127, 128, 129, 1025}) {
+        std::vector<bool> a(n), b(n), av(n), bv(n);
+        for (int i = 0; i < n; ++i) {
+            a[i] = i & 1;
+            b[i] = i & 2;
+            av[i] = i & 4;
+            bv[i] = i & 8;
+        }
+        auto right = CreateColumnVector(b, bv);
+        for (bool is_and : {false, true}) {
+            auto left = CreateColumnVector(a, av);
+            if (is_and) {
+                ThreeValuedLogicOp::And(left, right);
+            } else {
+                ThreeValuedLogicOp::Or(left, right);
+            }
+            TargetBitmapView result(left->GetRawData(), n);
+            TargetBitmapView original(right->GetRawData(), n);
+            for (int i = 0; i < n; ++i) {
+                const bool t = is_and ? (av[i] && a[i] && bv[i] && b[i])
+                                      : ((av[i] && a[i]) || (bv[i] && b[i]));
+                const bool f = is_and ? ((av[i] && !a[i]) || (bv[i] && !b[i]))
+                                      : (av[i] && !a[i] && bv[i] && !b[i]);
+                EXPECT_EQ(left->ValidAt(i), t || f);
+                EXPECT_EQ(result[i] && left->ValidAt(i), t);
+                EXPECT_EQ(right->ValidAt(i), bv[i]);
+                EXPECT_EQ(bool(original[i]), bool(b[i]));
+            }
+            ThreeValuedLogicOp::Not(left);
+            for (int i = 0; i < n; ++i) {
+                EXPECT_EQ(bool(result[i]),
+                          left->ValidAt(i) &&
+                              !(is_and ? a[i] && b[i] : a[i] || b[i]));
+            }
+        }
+    }
+}
