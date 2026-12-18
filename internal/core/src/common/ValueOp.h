@@ -31,13 +31,17 @@ class ThreeValuedLogicOp {
     }
 
     static void
-    And(const ColumnVectorPtr& left, const ColumnVectorPtr& right) {
-        Combine<true>(*left, *right);
+    And(const ColumnVectorPtr& left,
+        const ColumnVectorPtr& right,
+        bool null_rejecting = false) {
+        Combine<true>(*left, *right, null_rejecting);
     }
 
     static void
-    Or(const ColumnVectorPtr& left, const ColumnVectorPtr& right) {
-        Combine<false>(*left, *right);
+    Or(const ColumnVectorPtr& left,
+       const ColumnVectorPtr& right,
+       bool null_rejecting = false) {
+        Combine<false>(*left, *right, null_rejecting);
     }
 
  private:
@@ -50,7 +54,9 @@ class ThreeValuedLogicOp {
 
     template <bool IsAnd>
     static void
-    Combine(ColumnVector& left, const ColumnVector& right) {
+    Combine(ColumnVector& left,
+            const ColumnVector& right,
+            bool null_rejecting) {
         AssertInfo(left.size() == right.size(), "bitmap sizes differ");
         auto* dst = static_cast<uint64_t*>(left.GetRawData());
         const auto* rhs = static_cast<const uint64_t*>(right.GetRawData());
@@ -59,6 +65,27 @@ class ThreeValuedLogicOp {
             for (size_t i = 0; i < WordCount(left); ++i) {
                 dst[i] = IsAnd ? dst[i] & rhs[i] : dst[i] | rhs[i];
             }
+            return;
+        }
+
+        // A filter observes only TRUE. AND and OR compose TRUE sets by
+        // intersection and union. MarkNullRejecting stops at NOT.
+        if (null_rejecting) {
+            // After the first merge the accumulator already represents
+            // exactly the TRUE rows. Keep that loop free of mask dispatch.
+            if (left.GetValidityKind() == ValidityKind::AllValid) {
+                for (size_t i = 0; i < WordCount(left); ++i) {
+                    const auto b = rhs[i] & right.ValidityWord(i);
+                    dst[i] = IsAnd ? dst[i] & b : dst[i] | b;
+                }
+                return;
+            }
+            for (size_t i = 0; i < WordCount(left); ++i) {
+                const auto a = dst[i] & left.ValidityWord(i);
+                const auto b = rhs[i] & right.ValidityWord(i);
+                dst[i] = IsAnd ? a & b : a | b;
+            }
+            left.SetValidity({ValidityKind::AllValid});
             return;
         }
 

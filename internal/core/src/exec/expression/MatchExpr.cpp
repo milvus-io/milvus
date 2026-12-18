@@ -27,12 +27,26 @@
 #include "common/Tracer.h"
 #include "common/Types.h"
 #include "exec/expression/EvalCtx.h"
+#include "exec/expression/Utils.h"
 #include "folly/FBVector.h"
 
 namespace milvus {
 namespace exec {
 
 using MatchType = milvus::expr::MatchType;
+
+bool
+PhyMatchFilterExpr::HasTextPredicate(const expr::TypedExprPtr& predicate) {
+    if (!predicate) {
+        return false;
+    }
+    if (auto* unary =
+            dynamic_cast<const expr::UnaryRangeFilterExpr*>(predicate.get())) {
+        return IsTextIndexOpType(unary->op_type_);
+    }
+    const auto& inputs = predicate->inputs();
+    return std::any_of(inputs.begin(), inputs.end(), HasTextPredicate);
+}
 
 // Core matching logic for a single row's elements
 // Returns true if the row matches the condition
