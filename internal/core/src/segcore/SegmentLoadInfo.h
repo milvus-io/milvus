@@ -237,14 +237,10 @@ struct LoadDiff {
     std::vector<FieldId> schema_fields_to_drop;
     std::vector<IndexKey> schema_text_indexes_to_drop;
 
-    // Indexes that need to be dropped (field_id set)
-    std::set<FieldId> indexes_to_drop;
-
-    // JSON indexes that need to be dropped, keyed by field and nested path.
-    // JSON fields may have multiple indexes, so a field-only drop loses the
-    // identity needed to preserve sibling paths.
-    std::unordered_map<FieldId, std::unordered_set<std::string>>
-        json_indexes_to_drop;
+    // Indexes that need to be dropped, by (field, indexID). A field may keep
+    // some of its indexes, so the indexID -- not the field, and not the JSON
+    // path -- is what identifies the single one to remove.
+    std::unordered_map<FieldId, std::unordered_set<int64_t>> indexes_to_drop;
 
     // Field data that need to be dropped (field_id set)
     // Only populated when both current and new use binlog mode
@@ -297,8 +293,8 @@ struct LoadDiff {
                !interim_indexes_to_retire.empty() ||
                !schema_fields_to_drop.empty() ||
                !schema_text_indexes_to_drop.empty() ||
-               !indexes_to_drop.empty() || !json_indexes_to_drop.empty() ||
-               !field_data_to_drop.empty() || !fields_to_fill_default.empty() ||
+               !indexes_to_drop.empty() || !field_data_to_drop.empty() ||
+               !fields_to_fill_default.empty() ||
                !default_fields_to_mark_only.empty() ||
                !text_indexes_to_load.empty() || !json_stats_to_load.empty() ||
                !json_stats_to_replace.empty() || !json_stats_to_drop.empty() ||
@@ -393,23 +389,12 @@ struct LoadDiff {
         // indexes_to_drop
         oss << "indexes_to_drop=[";
         first = true;
-        for (const auto& field_id : indexes_to_drop) {
-            if (!first)
-                oss << ", ";
-            first = false;
-            oss << field_id.get();
-        }
-        oss << "], ";
-
-        // json_indexes_to_drop
-        oss << "json_indexes_to_drop=[";
-        first = true;
-        for (const auto& [field_id, paths] : json_indexes_to_drop) {
-            for (const auto& path : paths) {
+        for (const auto& [field_id, index_ids] : indexes_to_drop) {
+            for (const auto& index_id : index_ids) {
                 if (!first)
                     oss << ", ";
                 first = false;
-                oss << field_id.get() << ":" << path;
+                oss << field_id.get() << ":" << index_id;
             }
         }
         oss << "], ";
@@ -594,7 +579,6 @@ class SegmentLoadInfo {
           restrict_load_fields_(other.restrict_load_fields_),
           converted_field_index_cache_(other.converted_field_index_cache_),
           field_index_id_cache_(other.field_index_id_cache_),
-          json_index_path_cache_(other.json_index_path_cache_),
           field_index_has_raw_data_(other.field_index_has_raw_data_),
           fields_filled_with_default_(other.fields_filled_with_default_),
           manifest_metadata_(other.manifest_metadata_),
@@ -613,7 +597,6 @@ class SegmentLoadInfo {
           converted_field_index_cache_(
               std::move(other.converted_field_index_cache_)),
           field_index_id_cache_(std::move(other.field_index_id_cache_)),
-          json_index_path_cache_(std::move(other.json_index_path_cache_)),
           field_index_has_raw_data_(std::move(other.field_index_has_raw_data_)),
           fields_filled_with_default_(
               std::move(other.fields_filled_with_default_)),
@@ -636,7 +619,6 @@ class SegmentLoadInfo {
             restrict_load_fields_ = other.restrict_load_fields_;
             converted_field_index_cache_ = other.converted_field_index_cache_;
             field_index_id_cache_ = other.field_index_id_cache_;
-            json_index_path_cache_ = other.json_index_path_cache_;
             field_index_has_raw_data_ = other.field_index_has_raw_data_;
             manifest_metadata_ = other.manifest_metadata_;
             fields_filled_with_default_ = other.fields_filled_with_default_;
@@ -659,7 +641,6 @@ class SegmentLoadInfo {
             converted_field_index_cache_ =
                 std::move(other.converted_field_index_cache_);
             field_index_id_cache_ = std::move(other.field_index_id_cache_);
-            json_index_path_cache_ = std::move(other.json_index_path_cache_);
             field_index_has_raw_data_ =
                 std::move(other.field_index_has_raw_data_);
             fields_filled_with_default_ =
@@ -788,7 +769,6 @@ class SegmentLoadInfo {
     IsInterimIndexCandidate(FieldId field_id,
                             const SealedFieldLayoutPtr& fields,
                             const LoadDiff& diff) const;
-
     // Whether an index of the field provides its raw data.
     [[nodiscard]] bool
     FieldIndexHasRawData(FieldId field_id) const {
@@ -1409,7 +1389,6 @@ class SegmentLoadInfo {
 
         prune_map(converted_field_index_cache_);
         prune_map(field_index_id_cache_);
-        prune_map(json_index_path_cache_);
         prune_set(field_index_has_raw_data_);
         prune_set(fields_filled_with_default_);
         prune_set(created_text_indexes_);
@@ -1427,53 +1406,7 @@ class SegmentLoadInfo {
     }
 
     void
-    BuildCache(const SealedFieldLayoutPtr& fields) {
-        BuildFieldBinlogCache();
-
-        // Convert index infos to LoadIndexInfo and build per-field cache
-        converted_field_index_cache_.clear();
-        field_index_id_cache_.clear();
-        json_index_path_cache_.clear();
-        field_index_has_raw_data_.clear();
-        for (int i = 0; i < info_.index_infos_size(); i++) {
-            const auto& index_info = info_.index_infos(i);
-            if (index_info.index_file_paths_size() == 0) {
-                continue;
-            }
-            auto field_id = FieldId(index_info.fieldid());
-            if (!HasFieldInSchema(field_id)) {
-                continue;
-            }
-            field_index_id_cache_[field_id].push_back(index_info.indexid());
-            auto load_index_info = ConvertFieldIndexInfoToLoadIndexInfo(
-                &index_info, info_.segmentid(), fields);
-            // Use metadata-only estimates for capabilities, not as an override
-            // of the translator's file-aware loading resource estimate.
-            auto request = milvus::index::IndexLoadResource(
-                load_index_info.field_type,
-                load_index_info.element_type,
-                load_index_info.index_engine_version,
-                load_index_info.index_size,
-                load_index_info.index_params,
-                load_index_info.enable_mmap,
-                load_index_info.num_rows,
-                load_index_info.dim,
-                load_index_info.encrypted);
-            if (milvus::index::CanUseIndexRawDataForField(
-                    load_index_info.field_type, request.has_raw_data)) {
-                field_index_has_raw_data_.insert(field_id);
-            }
-            if (load_index_info.field_type == DataType::JSON) {
-                auto path_it = load_index_info.index_params.find(JSON_PATH);
-                if (path_it != load_index_info.index_params.end()) {
-                    json_index_path_cache_[field_id][index_info.indexid()] =
-                        path_it->second;
-                }
-            }
-            converted_field_index_cache_[field_id].push_back(
-                std::move(load_index_info));
-        }
-    }
+    BuildCache(const SealedFieldLayoutPtr& fields);
 
     bool
     IndexSkipsRawFieldData(FieldId field_id,
@@ -1548,12 +1481,6 @@ class SegmentLoadInfo {
     // can drop converted_field_index_cache_ after load, but reopen diff still
     // needs to know which index ids are already present per field.
     std::unordered_map<FieldId, std::vector<int64_t>> field_index_id_cache_;
-
-    // Lightweight JSON index identity retained after manifest load-info
-    // compaction so reopen can drop one nested path without affecting sibling
-    // indexes on the same JSON field.
-    std::unordered_map<FieldId, std::unordered_map<int64_t, std::string>>
-        json_index_path_cache_;
 
     // set of field ids that corresponding index has raw data
     std::set<FieldId> field_index_has_raw_data_;

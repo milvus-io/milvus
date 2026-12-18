@@ -204,6 +204,27 @@ class PhyCompareFilterExpr : public Expr {
     Eval(EvalCtx& context, VectorPtr& result) override;
 
     void
+    CollectIndexAccesses(std::vector<IndexAccess>& out) const override {
+        if (index_hints_ != nullptr && !index_hints_->empty()) {
+            out.push_back(IndexAccess{
+                .target =
+                    HintTarget{
+                        .field_id = left_field_,
+                        .is_json = expr_->left_data_type_ == DataType::JSON,
+                    },
+            });
+            out.push_back(IndexAccess{
+                .target =
+                    HintTarget{
+                        .field_id = right_field_,
+                        .is_json = expr_->right_data_type_ == DataType::JSON,
+                    },
+            });
+        }
+        Expr::CollectIndexAccesses(out);
+    }
+
+    void
     SetSnapshot(const segcore::SegmentReadSnapshot* snapshot) override {
         snapshot_ = snapshot;
     }
