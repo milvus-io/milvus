@@ -311,6 +311,7 @@ func (q *QuotaCenter) SetKeyManager(km *KeyManager) {
 func (q *QuotaCenter) watchQuotaAndLimit() {
 	pt := paramtable.Get()
 	metrics.QueryNodeMemoryHighWaterLevel.Set(pt.QuotaConfig.QueryNodeMemoryHighWaterLevel.GetAsFloat())
+	metrics.QueryNodeMemoryAvgHighWaterLevel.Set(pt.QuotaConfig.QueryNodeMemoryAvgHighWaterLevel.GetAsFloat())
 	metrics.DiskQuota.WithLabelValues(paramtable.GetStringNodeID(), "cluster").Set(pt.QuotaConfig.DiskQuota.GetAsFloat())
 	metrics.DiskQuota.WithLabelValues(paramtable.GetStringNodeID(), "db").Set(pt.QuotaConfig.DiskQuotaPerDB.GetAsFloat())
 	metrics.DiskQuota.WithLabelValues(paramtable.GetStringNodeID(), "collection").Set(pt.QuotaConfig.DiskQuotaPerCollection.GetAsFloat())
@@ -318,6 +319,13 @@ func (q *QuotaCenter) watchQuotaAndLimit() {
 	pt.Watch(pt.QuotaConfig.QueryNodeMemoryHighWaterLevel.Key, config.NewHandler(pt.QuotaConfig.QueryNodeMemoryHighWaterLevel.Key, func(event *config.Event) {
 		metrics.QueryNodeMemoryHighWaterLevel.Set(pt.QuotaConfig.QueryNodeMemoryHighWaterLevel.GetAsFloat())
 	}))
+	// The avg high water level falls back to its default when it is below
+	// the avg low water level, so refresh it on changes of either key.
+	for _, key := range []string{pt.QuotaConfig.QueryNodeMemoryAvgLowWaterLevel.Key, pt.QuotaConfig.QueryNodeMemoryAvgHighWaterLevel.Key} {
+		pt.Watch(key, config.NewHandler(key, func(event *config.Event) {
+			metrics.QueryNodeMemoryAvgHighWaterLevel.Set(pt.QuotaConfig.QueryNodeMemoryAvgHighWaterLevel.GetAsFloat())
+		}))
+	}
 	pt.Watch(pt.QuotaConfig.DiskQuota.Key, config.NewHandler(pt.QuotaConfig.DiskQuota.Key, func(event *config.Event) {
 		metrics.DiskQuota.WithLabelValues(paramtable.GetStringNodeID(), "cluster").Set(pt.QuotaConfig.DiskQuota.GetAsFloat())
 		// cause db/collection/partition quota will use cluster quota as default, so we need to update them when cluster quota is updated
