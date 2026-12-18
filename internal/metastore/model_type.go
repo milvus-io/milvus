@@ -75,6 +75,10 @@ type ModelType struct {
 	// failing the list, for a type whose loss of one record must not block
 	// startup. Get and Watch still fail on it.
 	SkipUndecodable bool
+	// SkipMalformedKeys makes List log and skip a key under the type's
+	// directory that is not a record of it, while a record that does not
+	// decode still fails the list, for a type whose typed list did so.
+	SkipMalformedKeys bool
 
 	// Set by RegisterModelType.
 	segments []string
