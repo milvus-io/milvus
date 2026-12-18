@@ -9624,11 +9624,10 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
         bool ready;
         bool has_raw;
     };
+    const auto pk = schema_snapshot->get_primary_field_id();
     const auto target_index = [&](FieldId field) -> IndexState {
         // LoadScalarIndex ignores user indexes on a sorted primary key.
-        if (!(is_sorted_by_pk_ &&
-              schema_snapshot->get_primary_field_id().value_or(FieldId(-1)) ==
-                  field) &&
+        if (!(is_sorted_by_pk_ && pk && pk->get() == field.get()) &&
             (diff.indexes_to_load.contains(field) ||
              diff.indexes_to_replace.contains(field))) {
             // Legacy nested scalar indexes can be skipped after inspection.
@@ -9642,7 +9641,6 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
     const bool prefer_field_data =
         SegcoreConfig::default_config()
             .get_prefer_field_data_when_index_has_raw_data();
-    const auto pk = schema_snapshot->get_primary_field_id();
     const auto capture_pk = [&](const auto& ids) {
         if (pk && std::find(ids.begin(), ids.end(), *pk) != ids.end()) {
             diff.pk_index_sorted = is_sorted_by_pk_;
@@ -10189,7 +10187,7 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupPolicies(
                         diff.struct_offsets_to_build.find(*parent);
                     return build != diff.struct_offsets_to_build.end() &&
                            (!build->second.source ||
-                            *build->second.source == id);
+                            build->second.source->get() == id.get());
                 });
             action.policy = {std::move(policy), lazy, reuse};
         }
