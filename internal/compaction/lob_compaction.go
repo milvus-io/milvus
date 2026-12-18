@@ -17,13 +17,11 @@
 package compaction
 
 import (
-	"context"
 	"fmt"
 	"path"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
-	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -50,10 +48,11 @@ const (
 //     non-LOB output column + bumps schema version; existing TEXT LOB data is
 //     unchanged). Compactors must override this to REWRITE_ALL when a full
 //     rewrite moves the output to a different partition base.
-//   - mix compaction with multiple outputs (N->M, M>1): always REWRITE_ALL
-//     (LOB refs cannot be duplicated across output manifests without inflating ValidRows)
 //   - L0 delete compaction: always SKIP (only applies delete logs, segment LOB refs unchanged)
-func GetForcedStrategy(compactionType datapb.CompactionType, sourceSegmentCount, targetSegmentCount int) (LOBCompactionStrategy, bool) {
+//
+// Mix uses the hole ratio for any output count. The count arguments are
+// retained for callers that also handle other compaction types.
+func GetForcedStrategy(compactionType datapb.CompactionType, _, _ int) (LOBCompactionStrategy, bool) {
 	switch compactionType {
 	case datapb.CompactionType_ClusteringCompaction,
 		datapb.CompactionType_ClusteringPartitionKeySortCompaction:
@@ -65,12 +64,6 @@ func GetForcedStrategy(compactionType datapb.CompactionType, sourceSegmentCount,
 
 	case datapb.CompactionType_BumpSchemaVersionCompaction:
 		return LOBStrategyReuseAll, true
-
-	case datapb.CompactionType_MixCompaction:
-		if targetSegmentCount > 1 {
-			return LOBStrategyRewriteAll, true
-		}
-		return LOBStrategyReuseAll, false
 
 	case datapb.CompactionType_Level0DeleteCompaction:
 		return LOBStrategySkip, true
@@ -139,7 +132,7 @@ func getTextFlushThresholdBytes() int64 {
 //   - valid_rows: number of valid (non-deleted) rows in each LOB file
 //   - total_rows: total rows in each LOB file
 //
-// both values are tracked per LOB file in the manifest and are deduplicated by file path.
+// valid_rows is per manifest; total_rows is deduplicated by file path.
 func DecideLOBStrategyFromManifest(lobFiles []packed.LobFileInfo, fieldID int64, threshold float64) LOBCompactionDecision {
 	var totalValidRows int64
 	seenFiles := make(map[string]int64) // filePath -> totalRows (deduplicated)
@@ -151,14 +144,9 @@ func DecideLOBStrategyFromManifest(lobFiles []packed.LobFileInfo, fieldID int64,
 
 		totalValidRows += file.ValidRows
 
-		// only count totalRows once per unique file
-		if _, seen := seenFiles[file.Path]; !seen {
-			seenFiles[file.Path] = file.TotalRows
-		} else {
-			mlog.Warn(context.TODO(), "LOB file referenced by multiple segments, invariant violation",
-				mlog.String("path", file.Path),
-				mlog.FieldFieldID(fieldID))
-		}
+		// A Mix split can share one file across outputs. Sum their
+		// references above, but count the physical rows only once.
+		seenFiles[file.Path] = file.TotalRows
 	}
 
 	var totalRows int64
@@ -549,12 +537,8 @@ func CollectLobFilesFromManifests(
 	return result, nil
 }
 
-// WriteLobFilesToManifest writes merged LOB files to the output segment manifest.
-// this is called after compaction completes for REUSE_ALL TEXT fields.
-// manifestPath: the output segment's manifest path (JSON format with basePath and version)
-// lobFiles: the merged LOB files to write
-// storageConfig: storage configuration
-// returns the new manifestPath with updated version after commit
+// WriteLobFilesToManifest registers reused LOB files for one output segment
+// and returns its updated manifest path.
 func WriteLobFilesToManifest(
 	manifestPath string,
 	lobFiles []packed.LobFileInfo,
@@ -566,8 +550,8 @@ func WriteLobFilesToManifest(
 	return packed.AddLobFilesToTransaction(manifestPath, storageConfig, lobFiles)
 }
 
-// ApplyLobCompactionToManifests updates output segment manifests with merged LOB files.
-// this should be called after compaction completes for TEXT fields using REUSE_ALL strategy.
+// ApplyLobCompactionToManifests updates the single output of sort and schema
+// bump compactions. Mix registers exact references as each writer closes.
 //
 // IMPORTANT: SetSegmentRowStats() must be called before this function to ensure
 // LOB file valid_rows are updated correctly based on actual compacted row count.
