@@ -616,7 +616,8 @@ SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
                     lazy_fields.emplace_back(field_id);
                 }
             } else if (is_replace_field) {
-                // Field was default-filled or moved between groups → replace
+                // A default-filled field has no previous files to invalidate.
+                diff.column_group_files_changed |= files_changed;
                 if (should_eager_load) {
                     replace_fields.emplace_back(field_id);
                 } else {

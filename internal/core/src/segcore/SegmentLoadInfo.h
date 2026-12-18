@@ -88,6 +88,9 @@ struct LoadDiff {
     std::vector<std::pair<int, std::vector<FieldId>>>
         column_groups_to_lazyreplace;
 
+    // A planned raw read replaces files or row ranges for an existing field.
+    bool column_group_files_changed = false;
+
     std::vector<FieldId> fields_to_reload;
 
     // Indexes that need to be dropped (field_id set)

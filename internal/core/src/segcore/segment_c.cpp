@@ -238,6 +238,13 @@ milvus::segcore::ChunkedSegmentSealedImpl::ReopenPlan::Describe(
                     {"manifestBytes", manifest_bytes}}
             .dump();
     }
+    // V3 backfill can replace files without refreshing the size reported
+    // for the same field IDs. Use ordinary full admission for this segment.
+    if (diff.column_group_files_changed) {
+        return Json{{"fallback", "column group files changed"},
+                    {"manifestBytes", manifest_bytes}}
+            .dump();
+    }
     Json result{{"manifestBytes", manifest_bytes},
                 {"indexes", Json::array()},
                 {"binlogs", Json::array()},

@@ -3798,6 +3798,7 @@ TEST_F(SegmentLoadInfoTest,
     new_info.SetColumnGroupsForTesting(new_cgs);
 
     auto diff = current_info.ComputeDiff(new_info);
+    EXPECT_TRUE(diff.column_group_files_changed);
 
     EXPECT_TRUE(diff.manifest_updated);
     // User fields (105, 106) at the unchanged index 1 must be replaced
@@ -3821,6 +3822,29 @@ TEST_F(SegmentLoadInfoTest,
     EXPECT_TRUE(diff.column_groups_to_load.empty());
 }
 
+TEST_F(SegmentLoadInfoTest, ComputeDiffColumnGroupLazyBackfill) {
+    schema_->UpdateLoadFields({100});
+    SegmentLoadInfo source(MakeManifestProto("/manifest/old"), schema_);
+    source.SetColumnGroupsForTesting(MakeColumnGroups({}));
+    SegmentLoadInfo first(MakeManifestProto("/manifest/first"), schema_);
+    first.SetColumnGroupsForTesting(MakeColumnGroups({{{105}, {"a"}}}));
+
+    auto added = source.ComputeDiff(first);
+    EXPECT_EQ(added.column_groups_to_lazyload.size(), 1);
+    EXPECT_FALSE(added.column_group_files_changed);
+
+    source.SetFieldsFilledWithDefault({FieldId(105)});
+    auto materialized = source.ComputeDiff(first);
+    EXPECT_EQ(materialized.column_groups_to_lazyreplace.size(), 1);
+    EXPECT_FALSE(materialized.column_group_files_changed);
+
+    SegmentLoadInfo next(MakeManifestProto("/manifest/next"), schema_);
+    next.SetColumnGroupsForTesting(MakeColumnGroups({{{105}, {"b"}}}));
+    auto replaced = first.ComputeDiff(next);
+    EXPECT_EQ(replaced.column_groups_to_lazyreplace.size(), 1);
+    EXPECT_TRUE(replaced.column_group_files_changed);
+}
+
 TEST_F(SegmentLoadInfoTest,
        ComputeDiffColumnGroupSameIndexIdenticalFilesNoReplace) {
     auto cgs = MakeColumnGroups(
@@ -3832,6 +3856,7 @@ TEST_F(SegmentLoadInfoTest,
     new_info.SetColumnGroupsForTesting(cgs);
 
     auto diff = current_info.ComputeDiff(new_info);
+    EXPECT_FALSE(diff.column_group_files_changed);
 
     EXPECT_FALSE(diff.manifest_updated);
     EXPECT_TRUE(diff.column_groups_to_load.empty());
@@ -3953,6 +3978,7 @@ TEST_F(SegmentLoadInfoTest,
     new_info.SetColumnGroupsForTesting(new_cgs);
 
     auto diff = current_info.ComputeDiff(new_info);
+    EXPECT_TRUE(diff.column_group_files_changed);
 
     bool saw_user_group = false;
     for (const auto& [idx, fields] : diff.column_groups_to_replace) {
@@ -4238,6 +4264,7 @@ TEST_F(SegmentLoadInfoTest, SparseColumnRequiresRawDataUntilBM25IndexExists) {
     without_index.SetColumnGroupsForTesting(group);
     indexed.CompactRuntimeInfoForManifest();
     auto restore = indexed.ComputeDiff(without_index);
+    EXPECT_FALSE(restore.column_group_files_changed);
     EXPECT_TRUE(ColumnGroupFieldPresent(restore.column_groups_to_replace,
                                         sparse.get()));
 
