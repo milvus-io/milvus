@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -98,8 +99,14 @@ class SortedStringOffsetTable {
     Scan(const uint8_t* table, size_t count);
 
     // Returns the true section offset of entry `index` from its stored value.
+    // Defined inline: queries unwrap one offset per value they visit.
     uint64_t
-    Unwrap(size_t index, uint32_t stored) const;
+    Unwrap(size_t index, uint32_t stored) const {
+        const auto wraps = static_cast<uint64_t>(
+            std::upper_bound(wraps_.begin(), wraps_.end(), index) -
+            wraps_.begin());
+        return static_cast<uint64_t>(stored) + (wraps << 32);
+    }
 
     size_t
     WrapCount() const {
@@ -311,13 +318,6 @@ class SortedStorageView<std::string_view> {
     PatternMatch(size_t count, std::string_view pattern, PatternOp op) const;
 
  private:
-    // Rows whose values have unique ordinals [begin, end).
-    TargetBitmap
-    SelectValues(size_t count,
-                 const int32_t* positions,
-                 size_t begin,
-                 size_t end) const;
-
     std::shared_ptr<const SortedStringLayout> layout_;
 };
 
