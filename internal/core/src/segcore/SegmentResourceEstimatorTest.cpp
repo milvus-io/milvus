@@ -1570,6 +1570,42 @@ TEST_F(SegmentResourceEstimatorTest, UnresolvedFieldsIgnoreUnrelatedHints) {
     }
 }
 
+TEST_F(SegmentResourceEstimatorTest,
+       DecodedHintOverridesOnlyIncompleteMemorySizes) {
+    auto schema = std::make_shared<Schema>();
+    const auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    auto layout = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
+    const CLoadFieldSizeHint hint{pk.get(), 240};
+    for (int version : {1, 2, 3}) {
+        for (int memory : {0, 80}) {
+            proto::segcore::SegmentLoadInfo info;
+            info.set_storageversion(version);
+            info.set_num_of_rows(10);
+            auto* group = info.add_estimate_column_groups();
+            group->set_fieldid(pk.get());
+            auto* log = group->add_binlogs();
+            log->set_entries_num(10);
+            log->set_memory_size(memory);
+            log->set_log_size(32);
+            LoadDiff diff;
+            if (version == 3) {
+                diff.column_groups_to_load.push_back({0, {pk}});
+            } else {
+                diff.binlogs_to_load.emplace_back(std::vector<FieldId>{pk},
+                                                  *group);
+            }
+            const auto cost =
+                EstimateLoadDiffResources(SegmentLoadInfo(info, layout),
+                                          diff,
+                                          layout,
+                                          {1, 1, 1, 1, &hint, 1});
+            EXPECT_EQ(cost.profile.added_usage.memory_bytes, memory ? 80 : 240);
+        }
+    }
+}
+
 TEST_F(SegmentResourceEstimatorTest, MissingFileSizesPreserveKnownBytes) {
     auto schema = std::make_shared<Schema>();
     auto pk = schema->AddDebugField("pk", DataType::INT64);
@@ -3241,6 +3277,15 @@ TEST_F(SegmentResourceEstimatorTest, ExternalPartialSizesKeepKnownBytes) {
         SegmentLoadInfo(info, layout), mixed, layout, {1, 1, 1, 1, hints, 2});
     EXPECT_EQ(hinted.profile.added_usage.memory_bytes, 100);
     EXPECT_EQ(hinted.profile.added_usage.disk_bytes, 240);
+    auto serialized = info;
+    serialized.mutable_estimate_column_groups(1)->add_binlogs()->set_log_size(
+        20);
+    const auto decoded =
+        EstimateLoadDiffResources(SegmentLoadInfo(serialized, layout),
+                                  mixed,
+                                  layout,
+                                  {1, 1, 1, 1, hints, 2});
+    EXPECT_EQ(decoded.profile.added_usage.disk_bytes, 240);
     auto sampled = info;
     sampled.clear_estimate_column_groups();
     sampled.set_estimated_bytes_per_row(200);

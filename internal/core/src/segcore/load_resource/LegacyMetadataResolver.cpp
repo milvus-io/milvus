@@ -87,6 +87,14 @@ SumProjection(const Descriptor& group, SizeField size_field) {
     return bytes;
 }
 
+// log_size bounds encoded storage, not the decoded field payload.
+bool
+MissingDecodedSize(const Descriptor& group) {
+    return std::any_of(group.binlogs().begin(),
+                       group.binlogs().end(),
+                       [](const auto& log) { return log.memory_size() <= 0; });
+}
+
 uint64_t
 SupplementMissingRows(const Descriptor& group,
                       const SealedFieldLayout& fields,
@@ -440,20 +448,20 @@ LegacyMetadataResolver::ResolveBinlogs() {
         }
         const auto& group =
             binlog.child_fields().empty() ? input.group : binlog;
-        if (HasSizeHint(group) && std::any_of(binlog.binlogs().begin(),
-                                              binlog.binlogs().end(),
-                                              [](const auto& log) {
-                                                  return !log.memory_size() &&
-                                                         !log.log_size();
-                                              })) {
+        if (HasSizeHint(group) && MissingDecodedSize(binlog)) {
             // A hint covers all files. Only the remainder can belong to an
             // unsized file, even when several files have missing metadata.
             const auto rows = AddSizes(input, binlog);
             const auto total =
                 SupplementMissingRows(group, *fields, plan, input.bytes, rows);
             if (total > input.bytes) {
+                uint64_t decoded = 0;
+                for (const auto& log : binlog.binlogs()) {
+                    decoded =
+                        SaturatingAdd(decoded, Nonnegative(log.memory_size()));
+                }
                 input.max_file_bytes =
-                    std::max(input.max_file_bytes, total - input.bytes);
+                    std::max(input.max_file_bytes, total - decoded);
                 input.bytes = total;
             }
         } else {
@@ -612,6 +620,14 @@ LegacyMetadataResolver::SizedDescriptor(const Descriptor& src) {
     auto& dst = plan.descriptors.emplace_back();
     summaries.emplace(&src, &dst);
     dst.set_fieldid(src.fieldid());
+    if (!missing && HasSizeHint(src) && MissingDecodedSize(src)) {
+        const auto total = SupplementMissingRows(src, *fields, plan, known, 0);
+        if (total > known) {
+            *dst.mutable_child_fields() = src.child_fields();
+            SetProjectionSize(dst, total);
+            return dst;
+        }
+    }
     if (!missing && (plan.storage_version != 3 || src.binlogs_size() == 1 ||
                      known > std::numeric_limits<int64_t>::max() ||
                      rows > std::numeric_limits<int64_t>::max())) {
@@ -912,7 +928,9 @@ LegacyMetadataResolver::ResolveSamples(const LoadExternalManifestOp& external) {
             has_size = true;
             whole_segment |= anonymous;
         }
-        if (!anonymous && (!sample.bytes || unsized_rows)) {
+        if (!anonymous &&
+            (!sample.bytes || unsized_rows ||
+             (HasSizeHint(source) && MissingDecodedSize(source)))) {
             missing.emplace_back(&sample,
                                  sample.bytes ? unsized_rows : projection_rows);
         }
