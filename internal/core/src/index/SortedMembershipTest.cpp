@@ -135,6 +135,23 @@ TYPED_TEST(SortedMembershipTest, RandomizedScanOracle) {
                         hits += valid[row] && hit;
                     }
                     EXPECT_EQ(validations, hits);
+                    // The ranges cover exactly the visited entries, in
+                    // order, and merge whenever two of them touch.
+                    detail::SortedRanges ranges{{0, 0}};
+                    ASSERT_TRUE(detail::CollectSortedMatchRanges(
+                        first, last, n, n ? queries.get() : nullptr, ranges));
+                    std::vector<int> covered(row_count, 0);
+                    for (size_t i = 0; i < ranges.size(); ++i) {
+                        const auto [lo, hi] = ranges[i];
+                        EXPECT_LT(lo, hi);
+                        EXPECT_LE(hi, entries.size());
+                        if (i > 0) {
+                            EXPECT_LT(ranges[i - 1].second, lo);
+                        }
+                        for (auto e = lo; e < hi && hi <= entries.size(); ++e)
+                            ++covered[entries[e].idx_];
+                    }
+                    EXPECT_EQ(covered, visits);
                     if (n)
                         EXPECT_EQ(std::memcmp(original.data(),
                                               queries.get(),
@@ -202,6 +219,14 @@ TYPED_TEST(SortedFloatingMembershipTest, NaNIsSkippedInSortedMembership) {
             });
         EXPECT_EQ(actual, expected);
         EXPECT_EQ(validations, expected.size());
+        // Ranges are not defined for NaN; callers keep the visit above.
+        detail::SortedRanges ranges{{0, 1}};
+        EXPECT_FALSE(detail::CollectSortedMatchRanges(entries.begin(),
+                                                      entries.end(),
+                                                      queries.size(),
+                                                      queries.data(),
+                                                      ranges));
+        EXPECT_TRUE(ranges.empty());
         EXPECT_EQ(
             std::memcmp(
                 queries.data(), original.data(), queries.size() * sizeof(T)),
