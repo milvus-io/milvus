@@ -1649,6 +1649,65 @@ func (suite *ResourceManagerSuite) TestSetupInMemResourceGroup_NodeIDMapCleanup(
 	suite.False(exists, "nodeIDMap should not contain node 2 after it was removed from rg1")
 }
 
+func TestDropPrecheckWithOnlyOfflineNodes(t *testing.T) {
+	paramtable.Init()
+	ctx := t.Context()
+	catalog := metastoremocks.NewQueryCoordCatalog(t)
+	manager := NewResourceManager(catalog, session.NewNodeManager())
+	group := &querypb.ResourceGroup{Name: "draining", Config: newResourceGroupConfig(0, 0), Nodes: []int64{10}}
+	catalog.EXPECT().GetResourceGroups(ctx).Return([]*querypb.ResourceGroup{group}, nil).Once()
+	require.NoError(t, manager.Recover(ctx))
+
+	catalog.EXPECT().SaveResourceGroup(ctx, mock.Anything).Return(context.DeadlineExceeded).Once()
+	require.ErrorIs(t, manager.ReconcileNodes(ctx), context.DeadlineExceeded)
+	ignored, err := manager.CheckIfResourceGroupDropable(ctx, group.Name)
+	require.NoError(t, err)
+	require.False(t, ignored)
+	require.Equal(t, group.Name, manager.GetResourceGroupByNodeID(10))
+
+	catalog.EXPECT().RemoveResourceGroup(ctx, group.Name).Return(nil).Once()
+	require.NoError(t, manager.DropResourceGroup(ctx, group.Name))
+	require.Empty(t, manager.GetResourceGroupByNodeID(10))
+}
+
+func TestResumeAfterTwoUnconfirmedWrites(t *testing.T) {
+	paramtable.Init()
+	ctx := t.Context()
+	nodes := session.NewNodeManager()
+	catalog := metastoremocks.NewQueryCoordCatalog(t)
+	manager := NewResourceManager(catalog, nodes)
+	persisted := make(map[string]*querypb.ResourceGroup)
+	save := func(_ context.Context, groups ...*querypb.ResourceGroup) {
+		for _, group := range groups {
+			persisted[group.Name] = group
+		}
+	}
+	// The suspended node first resumes into rg1. Only the reply is lost.
+	catalog.EXPECT().SaveResourceGroup(ctx, mock.Anything).Run(save).Return(nil).Once()
+	_, err := manager.AddResourceGroup(ctx, "rg1", newResourceGroupConfig(1, 1))
+	require.NoError(t, err)
+	nodes.Add(session.NewNodeInfo(session.ImmutableNodeInfo{NodeID: 10}))
+	require.NoError(t, manager.SetNodeSuspended(ctx, 10, true))
+	catalog.EXPECT().SaveResourceGroup(ctx, mock.Anything).Run(save).Return(context.DeadlineExceeded).Once()
+	require.ErrorIs(t, manager.SetNodeSuspended(ctx, 10, false), context.DeadlineExceeded)
+	require.True(t, manager.IsNodeSuspended(10))
+	require.Equal(t, []int64{10}, persisted["rg1"].Nodes)
+
+	// The repair write never commits. A new group now has a larger deficit.
+	catalog.EXPECT().SaveResourceGroup(ctx, mock.Anything).Return(context.DeadlineExceeded).Once()
+	require.ErrorIs(t, manager.ReconcileNodes(ctx), context.DeadlineExceeded)
+	catalog.EXPECT().SaveResourceGroup(ctx, mock.Anything).Run(save).Return(nil).Twice()
+	_, err = manager.AddResourceGroup(ctx, "rg2", newResourceGroupConfig(2, 2))
+	require.NoError(t, err)
+	require.NoError(t, manager.SetNodeSuspended(ctx, 10, false))
+
+	require.Empty(t, persisted["rg2"].Nodes)
+	catalog.EXPECT().GetResourceGroups(ctx).Return([]*querypb.ResourceGroup{persisted["rg1"], persisted["rg2"]}, nil).Once()
+	restarted := NewResourceManager(catalog, nodes)
+	require.NoError(t, restarted.Recover(ctx))
+	require.Equal(t, "rg1", restarted.GetResourceGroupByNodeID(10))
+}
+
 func TestDropPrecheckSerializesWithNodeReconciliation(t *testing.T) {
 	paramtable.Init()
 	ctx := t.Context()

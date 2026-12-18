@@ -878,13 +878,6 @@ func TestRewatchNodes(t *testing.T) {
 	mockHandleNodeDown := mockey.Mock((*Server).handleNodeDown).Return().Build()
 	defer mockHandleNodeDown.UnPatch()
 
-	mockHandleNodeStopping := mockey.Mock((*Server).handleNodeStopping).Return().Build()
-	defer mockHandleNodeStopping.UnPatch()
-
-	server.meta = &meta.Meta{
-		ResourceManager: meta.NewResourceManager(nil, nil),
-	}
-
 	// Act: Call rewatchNodes
 	err := server.rewatchNodes(sessions)
 
@@ -897,7 +890,8 @@ func TestRewatchNodes(t *testing.T) {
 	// Verify nodes 1001, 1002 exist
 	assert.NotNil(t, server.nodeMgr.Get(1001), "Online node should exist")
 	assert.NotNil(t, server.nodeMgr.Get(1002), "Online node should exist")
-	assert.NotNil(t, server.nodeMgr.Get(1003), "Stopping node should exist")
+	require.NotNil(t, server.nodeMgr.Get(1003), "Stopping node should exist")
+	assert.True(t, server.nodeMgr.Get(1003).IsStoppingState())
 }
 
 // TestRewatchNodesWithEmptySessions tests rewatchNodes with empty sessions
@@ -920,10 +914,6 @@ func TestRewatchNodesWithEmptySessions(t *testing.T) {
 	// Mock external calls
 	mockHandleNodeDown := mockey.Mock((*Server).handleNodeDown).Return().Build()
 	defer mockHandleNodeDown.UnPatch()
-
-	server.meta = &meta.Meta{
-		ResourceManager: meta.NewResourceManager(nil, nil),
-	}
 
 	// Act: Call rewatchNodes with empty sessions
 	err := server.rewatchNodes(nil)
@@ -1057,12 +1047,13 @@ func TestNodeManagerStopping(t *testing.T) {
 
 // Helper function to create a simple test server
 func createSimpleTestServer() *Server {
-	ctx := context.Background()
-	server := &Server{
-		ctx:     ctx,
-		nodeMgr: session.NewNodeManager(),
+	nodes := session.NewNodeManager()
+	return &Server{
+		ctx:               context.Background(),
+		nodeMgr:           nodes,
+		meta:              &meta.Meta{ResourceManager: meta.NewResourceManager(nil, nodes)},
+		checkerController: &checkers.CheckerController{},
 	}
-	return server
 }
 
 // Helper function to create a test session
@@ -1531,11 +1522,8 @@ func (f *fakeSessionWatcher) Stop() {}
 func TestWatchNodesEvictStaleSameAddress(t *testing.T) {
 	t.Run("SessionAddEvent evicts older same-address node before adding newer node", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
-		server := &Server{
-			ctx:     ctx,
-			cancel:  cancel,
-			nodeMgr: session.NewNodeManager(),
-		}
+		server := createSimpleTestServer()
+		server.ctx, server.cancel = ctx, cancel
 		server.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
 			NodeID:   10,
 			Address:  "10.0.0.1:21123",
@@ -1711,15 +1699,13 @@ func TestWatchNodesEvictStaleSameAddress(t *testing.T) {
 			Hostname: "pod-0",
 		}))
 
-		var downCalled, stoppingCalled []int64
+		var downCalled []int64
 		mockDown := mockey.Mock((*Server).handleNodeDown).To(func(_ *Server, node int64) {
 			downCalled = append(downCalled, node)
 		}).Build()
 		defer mockDown.UnPatch()
-		mockStopping := mockey.Mock((*Server).handleNodeStopping).To(func(_ *Server, node int64) {
-			stoppingCalled = append(stoppingCalled, node)
-		}).Build()
-		defer mockStopping.UnPatch()
+		listener := server.meta.ListenResourceGroupChanged(server.ctx)
+		listener.Sync()
 
 		server.handleSessionEvent(&sessionutil.SessionEvent{
 			EventType: sessionutil.SessionUpdateEvent,
@@ -1730,7 +1716,11 @@ func TestWatchNodesEvictStaleSameAddress(t *testing.T) {
 			Session:   createTestSession(10, "10.0.0.1:21123", false),
 		})
 
-		assert.Empty(t, stoppingCalled)
+		select {
+		case <-listener.WaitChan():
+			t.Fatal("delayed events for an evicted node triggered reconciliation")
+		default:
+		}
 		assert.Empty(t, downCalled)
 		assert.NotNil(t, server.nodeMgr.Get(20))
 		assert.False(t, server.nodeMgr.Get(20).IsStoppingState())
@@ -1781,10 +1771,6 @@ func TestRewatchNodesDedupSameAddress(t *testing.T) {
 				Address:  "10.0.0.1:21123",
 				Hostname: "pod-0",
 			}))
-			server.meta = &meta.Meta{
-				ResourceManager: meta.NewResourceManager(nil, nil),
-			}
-
 			var events []string
 			mockDown := mockey.Mock((*Server).handleNodeDown).To(func(_ *Server, node int64) {
 				events = append(events, fmt.Sprintf("down:%d", node))
@@ -1817,10 +1803,6 @@ func TestRewatchNodesDedupSameAddress(t *testing.T) {
 
 	t.Run("cold start with two same-address sessions adds only highest ServerID", func(t *testing.T) {
 		server := createSimpleTestServer()
-		server.meta = &meta.Meta{
-			ResourceManager: meta.NewResourceManager(nil, nil),
-		}
-
 		var downCalled, upCalled []int64
 		mockDown := mockey.Mock((*Server).handleNodeDown).To(func(_ *Server, node int64) {
 			downCalled = append(downCalled, node)
@@ -1846,10 +1828,6 @@ func TestRewatchNodesDedupSameAddress(t *testing.T) {
 
 	t.Run("empty addresses are not deduplicated", func(t *testing.T) {
 		server := createSimpleTestServer()
-		server.meta = &meta.Meta{
-			ResourceManager: meta.NewResourceManager(nil, nil),
-		}
-
 		mockUp := mockey.Mock((*Server).handleNodeUp).Return().Build()
 		defer mockUp.UnPatch()
 
@@ -1883,6 +1861,50 @@ func newTestServerForRG(t *testing.T, ctx context.Context, nodeMgr *session.Node
 		distController:      distCtrl,
 		checkerController:   &checkers.CheckerController{},
 		metricsCacheManager: metricsinfo.NewMetricsCacheManager(),
+	}
+}
+
+func TestReplacementKeepsSpareInDefaultGroup(t *testing.T) {
+	for _, event := range []string{"add", "rewatch"} {
+		t.Run(event, func(t *testing.T) {
+			ctx := t.Context()
+			catalog := metastoreMocks.NewQueryCoordCatalog(t)
+			catalog.EXPECT().SaveResourceGroup(mock.Anything, mock.Anything).Return(nil)
+			catalog.EXPECT().SaveResourceGroup(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
+			nodes := session.NewNodeManager()
+			rm := meta.NewResourceManager(catalog, nodes)
+			_, err := rm.AddResourceGroup(ctx, "rg1", &rgpb.ResourceGroupConfig{
+				Requests: &rgpb.ResourceGroupLimit{NodeNum: 1},
+				Limits:   &rgpb.ResourceGroupLimit{NodeNum: 1},
+			})
+			require.NoError(t, err)
+			server := newTestServerForRG(t, ctx, nodes, rm)
+			const address = "10.0.0.1:21123"
+			nodes.Add(session.NewNodeInfo(session.ImmutableNodeInfo{NodeID: 10, Address: address}))
+			require.NoError(t, rm.ReconcileNodes(ctx))
+			spare := createTestSession(30, "10.0.0.2:21123", false)
+			nodes.Add(session.NewNodeInfo(session.ImmutableNodeInfo{NodeID: 30, Address: spare.Address}))
+			require.NoError(t, rm.ReconcileNodes(ctx))
+			require.Equal(t, "rg1", rm.GetResourceGroupByNodeID(10))
+			require.Equal(t, meta.DefaultResourceGroupName, rm.GetResourceGroupByNodeID(30))
+
+			// Run recovery at the first possible notification, before the watch can continue.
+			notifications := 0
+			defer mockey.Mock((*meta.ResourceManager).NotifyNodeChange).To(func(manager *meta.ResourceManager) {
+				notifications++
+				require.NoError(t, manager.ReconcileNodes(ctx))
+				require.NoError(t, manager.AutoRecoverResourceGroup(ctx, "rg1"))
+			}).Build().UnPatch()
+			replacement := createTestSession(20, address, false)
+			if event == "add" {
+				server.handleSessionEvent(&sessionutil.SessionEvent{EventType: sessionutil.SessionAddEvent, Session: replacement})
+			} else {
+				require.NoError(t, server.rewatchNodes(map[string]*sessionutil.Session{"querynode-20": replacement, "querynode-30": spare}))
+			}
+			require.Equal(t, "rg1", rm.GetResourceGroupByNodeID(20))
+			require.Equal(t, meta.DefaultResourceGroupName, rm.GetResourceGroupByNodeID(30))
+			require.Equal(t, 1, notifications)
+		})
 	}
 }
 
