@@ -122,6 +122,28 @@ func TestReusedLOBs(t *testing.T) {
 		require.Empty(t, files)
 	})
 
+	t.Run("files ordered by field then path", func(t *testing.T) {
+		refs := make(reusedLOBs)
+		var want []packed.LobFileInfo
+		for _, fieldID := range []int64{99, 105} {
+			field := reusedLOBField{files: make(map[string]packed.LobFileInfo), counts: make(map[uuid.UUID]int64)}
+			for _, n := range []byte{1, 2, 3, 4} {
+				id := uuid.UUID{n}
+				name := id.String() + ".vx"
+				file := packed.LobFileInfo{FieldID: fieldID, Path: fmt.Sprintf("lobs/%d/%s", fieldID, name), ValidRows: 1}
+				field.files[name] = file
+				want = append(want, file)
+			}
+			for _, n := range []byte{3, 1, 4, 2} {
+				field.counts[uuid.UUID{n}] = 1
+			}
+			refs[fieldID] = field
+		}
+		files, err := refs.takeFiles()
+		require.NoError(t, err)
+		require.Equal(t, want, files)
+	})
+
 	badTag := ref
 	badTag[0] = 2
 	for name, value := range map[string][]byte{"empty": {}, "truncated": ref[:23], "unknown tag": badTag[:]} {

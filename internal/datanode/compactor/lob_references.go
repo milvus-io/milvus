@@ -17,7 +17,9 @@
 package compactor
 
 import (
+	"cmp"
 	"path"
+	"slices"
 
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/google/uuid"
@@ -101,5 +103,8 @@ func (refs reusedLOBs) takeFiles() ([]packed.LobFileInfo, error) {
 		}
 		clear(field.counts)
 	}
+	slices.SortFunc(files, func(a, b packed.LobFileInfo) int {
+		return cmp.Or(cmp.Compare(a.FieldID, b.FieldID), cmp.Compare(a.Path, b.Path))
+	})
 	return files, nil
 }
