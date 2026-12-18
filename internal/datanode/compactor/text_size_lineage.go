@@ -21,6 +21,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/compaction"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -212,6 +213,9 @@ func (w *mergeTextSizeWriter) RecordSourceRow(readerIndex int) {
 
 func (w *mergeTextSizeWriter) Write(r storage.Record) error {
 	if len(w.batch) != r.Len() {
+		// Keep the rows. The incomplete routing prevents fill from inheriting a size.
+		mlog.RatedWarn(w.ctx, 1.0, "merge sort TEXT lineage row count mismatch",
+			mlog.Int("sourceRows", len(w.batch)), mlog.Int("recordRows", r.Len()))
 		w.batch = w.batch[:0]
 		return w.MultiSegmentWriter.Write(r)
 	}
