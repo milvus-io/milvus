@@ -37,6 +37,20 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
+const (
+	// defaultConnectTimeout bounds one connection attempt: DNS, TCP, TLS and the
+	// HTTP/2 preface exchange. The model service sits across the network behind
+	// TLS, so this is far above the 200ms the internal gRPC clients use, and
+	// matches the Go SDK.
+	defaultConnectTimeout = 3 * time.Second
+	// defaultKeepAliveTime is the idle interval between keepalive pings. It stays
+	// well below cloud load balancer idle timeouts, which are minutes long.
+	defaultKeepAliveTime = 30 * time.Second
+	// defaultKeepAliveTimeout is how long to wait for a ping ack before the
+	// connection is considered dead. It matches the Go SDK and the Milvus servers.
+	defaultKeepAliveTimeout = 10 * time.Second
+)
+
 type clientConfig struct {
 	endpoint           string
 	enableTLS          bool
@@ -44,8 +58,11 @@ type clientConfig struct {
 	serverNameOverride string
 	MaxRecvMsgSize     int
 	MaxSendMsgSize     int
-	Timeout            time.Duration
-	KeepAliveTime      time.Duration
+	// ConnectTimeout bounds each connection attempt of the shared connection. It
+	// does not bound requests: each request keeps its own deadline.
+	ConnectTimeout   time.Duration
+	KeepAliveTime    time.Duration
+	KeepAliveTimeout time.Duration
 }
 
 func defaultClientConfig(endpoint string, enableTLS bool, caPemPath string, serverNameOverride string) *clientConfig {
@@ -56,8 +73,9 @@ func defaultClientConfig(endpoint string, enableTLS bool, caPemPath string, serv
 		serverNameOverride: serverNameOverride,
 		MaxRecvMsgSize:     1024 * 1024 * 100, // 100MB
 		MaxSendMsgSize:     1024 * 1024 * 100, // 100MB
-		Timeout:            10 * time.Second,
-		KeepAliveTime:      30 * time.Second,
+		ConnectTimeout:     defaultConnectTimeout,
+		KeepAliveTime:      defaultKeepAliveTime,
+		KeepAliveTimeout:   defaultKeepAliveTimeout,
 	}
 }
 
@@ -118,11 +136,10 @@ func (m *clientManager) GetConn(clientConf *clientConfig) (*grpc.ClientConn, err
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), clientConf.Timeout)
-	defer cancel()
-
+	// The dial does not block, so its context never bounds the connection.
+	// ConnectTimeout bounds each connection attempt instead.
 	conn, err := grpc.DialContext(
-		ctx,
+		context.Background(),
 		clientConf.endpoint,
 		grpc.WithTransportCredentials(creds),
 		grpc.WithDefaultCallOptions(
@@ -132,7 +149,7 @@ func (m *clientManager) GetConn(clientConf *clientConfig) (*grpc.ClientConn, err
 		),
 		grpc.WithKeepaliveParams(keepalive.ClientParameters{
 			Time:                clientConf.KeepAliveTime,
-			Timeout:             clientConf.Timeout,
+			Timeout:             clientConf.KeepAliveTimeout,
 			PermitWithoutStream: true,
 		}),
 		grpc.WithConnectParams(grpc.ConnectParams{
@@ -142,7 +159,7 @@ func (m *clientManager) GetConn(clientConf *clientConfig) (*grpc.ClientConn, err
 				Jitter:     0.2,
 				MaxDelay:   3 * time.Second,
 			},
-			MinConnectTimeout: clientConf.Timeout,
+			MinConnectTimeout: clientConf.ConnectTimeout,
 		}),
 	)
 	if err != nil {
@@ -195,10 +212,7 @@ func NewZilliClient(modelDeploymentID string, clusterID string, dbName string, i
 		// failing to connect to the model serving backend is transient
 		return nil, merr.WrapErrServiceUnavailable(err.Error(), "connect model serving failed")
 	}
-	timeout := clientConf.Timeout
-	if timeoutMs > 0 {
-		timeout = time.Duration(timeoutMs) * time.Millisecond
-	}
+	timeout := time.Duration(timeoutMs) * time.Millisecond
 	if timeout <= 0 {
 		timeout = 30000 * time.Millisecond
 	}

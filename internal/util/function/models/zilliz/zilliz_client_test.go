@@ -100,8 +100,9 @@ func TestLoadConfig(t *testing.T) {
 				serverNameOverride: "",
 				MaxRecvMsgSize:     1024 * 1024 * 100,
 				MaxSendMsgSize:     1024 * 1024 * 100,
-				Timeout:            10 * time.Second,
+				ConnectTimeout:     3 * time.Second,
 				KeepAliveTime:      30 * time.Second,
+				KeepAliveTimeout:   10 * time.Second,
 			},
 		},
 		{
@@ -120,8 +121,9 @@ func TestLoadConfig(t *testing.T) {
 				serverNameOverride: "example.com",
 				MaxRecvMsgSize:     1024 * 1024 * 100,
 				MaxSendMsgSize:     1024 * 1024 * 100,
-				Timeout:            10 * time.Second,
+				ConnectTimeout:     3 * time.Second,
 				KeepAliveTime:      30 * time.Second,
+				KeepAliveTimeout:   10 * time.Second,
 			},
 		},
 		{
@@ -153,8 +155,9 @@ func TestLoadConfig(t *testing.T) {
 				serverNameOverride: "",
 				MaxRecvMsgSize:     1024 * 1024 * 100,
 				MaxSendMsgSize:     1024 * 1024 * 100,
-				Timeout:            10 * time.Second,
+				ConnectTimeout:     3 * time.Second,
 				KeepAliveTime:      30 * time.Second,
+				KeepAliveTimeout:   10 * time.Second,
 			},
 		},
 	}
@@ -186,8 +189,9 @@ func TestDefaultClientConfig(t *testing.T) {
 	assert.Equal(t, serverNameOverride, config.serverNameOverride)
 	assert.Equal(t, 1024*1024*100, config.MaxRecvMsgSize)
 	assert.Equal(t, 1024*1024*100, config.MaxSendMsgSize)
-	assert.Equal(t, 10*time.Second, config.Timeout)
+	assert.Equal(t, 3*time.Second, config.ConnectTimeout)
 	assert.Equal(t, 30*time.Second, config.KeepAliveTime)
+	assert.Equal(t, 10*time.Second, config.KeepAliveTimeout)
 }
 
 func TestClientManager_GetConn(t *testing.T) {
