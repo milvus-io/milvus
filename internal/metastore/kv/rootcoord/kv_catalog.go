@@ -14,8 +14,8 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/metastore/kv/generic"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
@@ -38,15 +38,26 @@ import (
 // prefix/fields/collection_id/field_id				-> FieldSchema
 // prefix/file_resource/resource_id             -> Resource
 
+// Catalog adapts the generic catalog to metastore.RootCoordCatalog. The
+// databases, credentials, privilege groups, file resources and aliases go
+// through catalog; the other records still use Txn directly until they
+// migrate.
 type Catalog struct {
-	Txn kv.TxnKV
+	Txn     kv.MetaKv
+	catalog metastore.GenericCatalog
 
 	pool *conc.Pool[any]
 }
 
-func NewCatalog(metaKV kv.TxnKV) metastore.RootCoordCatalog {
+// NewCatalog returns the RootCoord catalog over metaKV, rooted at its own
+// root path.
+func NewCatalog(metaKV kv.MetaKv) metastore.RootCoordCatalog {
 	ioPool := conc.NewPool[any](paramtable.Get().MetaStoreCfg.ReadConcurrency.GetAsInt())
-	return &Catalog{Txn: metaKV, pool: ioPool}
+	return &Catalog{
+		Txn:     metaKV,
+		catalog: generic.NewCatalog(metaKV, metaKV.GetPath("")),
+		pool:    ioPool,
+	}
 }
 
 func BuildCollectionKey(dbID typeutil.UniqueID, collectionID typeutil.UniqueID) string {
@@ -126,51 +137,31 @@ func batchMultiSaveAndRemove(ctx context.Context, txn kv.TxnKV, limit int, saves
 }
 
 func (kc *Catalog) CreateDatabase(ctx context.Context, db *model.Database, ts typeutil.Timestamp) error {
-	key := BuildDatabaseKey(db.ID)
-	dbInfo := model.MarshalDatabaseModel(db)
-	v, err := proto.Marshal(dbInfo)
-	if err != nil {
-		return err
-	}
-	return kc.Txn.Save(ctx, key, string(v))
+	return kc.catalog.Update(ctx, metastore.SaveDatabase(db))
 }
 
 func (kc *Catalog) AlterDatabase(ctx context.Context, newColl *model.Database, ts typeutil.Timestamp) error {
-	key := BuildDatabaseKey(newColl.ID)
-	dbInfo := model.MarshalDatabaseModel(newColl)
-	v, err := proto.Marshal(dbInfo)
-	if err != nil {
-		return err
-	}
-	return kc.Txn.Save(ctx, key, string(v))
+	return kc.catalog.Update(ctx, metastore.SaveDatabase(newColl))
 }
 
 func (kc *Catalog) DropDatabase(ctx context.Context, dbID int64, ts typeutil.Timestamp) error {
-	key := BuildDatabaseKey(dbID)
-	return kc.Txn.MultiSaveAndRemove(ctx, nil, []string{key})
+	return kc.catalog.Update(ctx, metastore.DropDatabase(dbID))
 }
 
-func (kc *Catalog) ListDatabases(ctx context.Context, ts typeutil.Timestamp) ([]*model.Database, error) {
-	_, vals, err := kc.Txn.LoadWithPrefix(ctx, DBInfoMetaPrefix+"/")
+// listLive lists the records of t under coordinate, skipping the
+// tombstones the removed SuffixSnapshot wrote instead of deleting a key
+// (such as DropDatabase with ts != 0): the RootCoord types decode one to
+// nil.
+func listLive[T any](ctx context.Context, catalog metastore.GenericCatalog, t *metastore.ModelType, coordinate []string) ([]*T, error) {
+	values, err := metastore.ListValues[*T](ctx, catalog, t, coordinate)
 	if err != nil {
 		return nil, err
 	}
+	return lo.Filter(values, func(v *T, _ int) bool { return v != nil }), nil
+}
 
-	dbs := make([]*model.Database, 0, len(vals))
-	for _, val := range vals {
-		// Skip tombstone values left by old SuffixSnapshot (DropDatabase with ts!=0
-		// wrote a 3-byte tombstone instead of deleting the key).
-		if IsTombstone(val) {
-			continue
-		}
-		dbMeta := &pb.DatabaseInfo{}
-		err := proto.Unmarshal([]byte(val), dbMeta)
-		if err != nil {
-			return nil, err
-		}
-		dbs = append(dbs, model.UnmarshalDatabaseModel(dbMeta))
-	}
-	return dbs, nil
+func (kc *Catalog) ListDatabases(ctx context.Context, ts typeutil.Timestamp) ([]*model.Database, error) {
+	return listLive[model.Database](ctx, kc.catalog, metastore.DatabaseType, nil)
 }
 
 func (kc *Catalog) CreateCollection(ctx context.Context, coll *model.Collection, ts typeutil.Timestamp) error {
@@ -371,33 +362,17 @@ func (kc *Catalog) CreatePartition(ctx context.Context, dbID int64, partition *m
 	return kc.Txn.Save(ctx, k, string(v))
 }
 
+// CreateAlias saves alias in its layout and removes it from the older
+// layouts, in one txn.
 func (kc *Catalog) CreateAlias(ctx context.Context, alias *model.Alias, ts typeutil.Timestamp) error {
-	oldKBefore210 := BuildAliasKey210(alias.Name)
-	oldKeyWithoutDb := BuildAliasKey(alias.Name)
-	k := BuildAliasKeyWithDB(alias.DbID, alias.Name)
-	aliasInfo := model.MarshalAliasModel(alias)
-	v, err := proto.Marshal(aliasInfo)
-	if err != nil {
-		return err
-	}
-	kvs := map[string]string{k: string(v)}
-	return kc.Txn.MultiSaveAndRemove(ctx, kvs, []string{oldKBefore210, oldKeyWithoutDb})
+	return kc.catalog.Update(ctx, metastore.SaveAlias(alias)...)
 }
 
+// AlterCredential saves credential; the stored value carries neither the
+// username, which is the key, nor the cache-only SHA-256 password.
 func (kc *Catalog) AlterCredential(ctx context.Context, credential *model.Credential) error {
-	k := fmt.Sprintf("%s/%s", CredentialPrefix, credential.Username)
-	credentialInfo := model.MarshalCredentialModel(credential)
-	credentialInfo.Username = ""       // Username is already save in the key, remove it from the value.
-	credentialInfo.Sha256Password = "" // Sha256Password is cache-only, do not persist it.
-	v, err := json.Marshal(credentialInfo)
-	if err != nil {
-		mlog.Error(ctx, "create credential marshal fail", mlog.String("key", k), mlog.Err(err))
-		return err
-	}
-
-	err = kc.Txn.Save(ctx, k, string(v))
-	if err != nil {
-		mlog.Error(ctx, "create credential persist meta fail", mlog.String("key", k), mlog.Err(err))
+	if err := kc.catalog.Update(ctx, metastore.SaveCredential(credential)); err != nil {
+		mlog.Error(ctx, "create credential persist meta fail", mlog.String("username", credential.Username), mlog.Err(err))
 		return err
 	}
 	return nil
@@ -587,25 +562,16 @@ func (kc *Catalog) CollectionExists(ctx context.Context, dbID int64, collectionI
 }
 
 func (kc *Catalog) GetCredential(ctx context.Context, username string) (*model.Credential, error) {
-	k := fmt.Sprintf("%s/%s", CredentialPrefix, username)
-	v, err := kc.Txn.Load(ctx, k)
+	v, _, err := kc.catalog.Get(ctx, metastore.CredentialType, []string{username})
 	if err != nil {
 		if errors.Is(err, merr.ErrIoKeyNotFound) {
-			mlog.Debug(ctx, "not found the user", mlog.String("key", k))
+			mlog.Debug(ctx, "not found the user", mlog.String("username", username))
 		} else {
-			mlog.Warn(ctx, "get credential meta fail", mlog.String("key", k), mlog.Err(err))
+			mlog.Warn(ctx, "get credential meta fail", mlog.String("username", username), mlog.Err(err))
 		}
 		return nil, err
 	}
-
-	credentialInfo := internalpb.CredentialInfo{}
-	err = json.Unmarshal([]byte(v), &credentialInfo)
-	if err != nil {
-		return nil, merr.WrapErrDataIntegrity(err, "unmarshal credential info")
-	}
-	// we don't save the username in the credential info, so we need to set it manually from path.
-	credentialInfo.Username = username
-	return model.UnmarshalCredentialModel(&credentialInfo), nil
+	return v.(*model.Credential), nil
 }
 
 func (kc *Catalog) AlterAlias(ctx context.Context, alias *model.Alias, ts typeutil.Timestamp) error {
@@ -881,11 +847,9 @@ func (kc *Catalog) DropCredential(ctx context.Context, username string) error {
 	return nil
 }
 
+// DropAlias removes the alias from every layout, in one txn.
 func (kc *Catalog) DropAlias(ctx context.Context, dbID int64, alias string, ts typeutil.Timestamp) error {
-	oldKBefore210 := BuildAliasKey210(alias)
-	oldKeyWithoutDb := BuildAliasKey(alias)
-	k := BuildAliasKeyWithDB(dbID, alias)
-	return kc.Txn.MultiSaveAndRemove(ctx, nil, []string{k, oldKeyWithoutDb, oldKBefore210})
+	return kc.catalog.Update(ctx, metastore.DropAlias(dbID, alias)...)
 }
 
 func (kc *Catalog) GetCollectionByName(ctx context.Context, dbID int64, dbName string, collectionName string, ts typeutil.Timestamp) (*model.Collection, error) {
@@ -986,57 +950,27 @@ func (kc *Catalog) fixDefaultDBIDConsistency(ctx context.Context, collMeta *pb.C
 	return nil
 }
 
+// listAliasesBefore210 lists the aliases stored as a CollectionInfo before
+// 2.1.0; their creation time is unknown.
 func (kc *Catalog) listAliasesBefore210(ctx context.Context, ts typeutil.Timestamp) ([]*model.Alias, error) {
-	_, values, err := kc.Txn.LoadWithPrefix(ctx, CollectionAliasMetaPrefix210+"/")
+	legacy, err := listLive[metastore.Alias210](ctx, kc.catalog, metastore.Alias210Type, nil)
 	if err != nil {
 		return nil, err
 	}
-	// aliases before 210 stored by CollectionInfo.
-	aliases := make([]*model.Alias, 0, len(values))
-	for _, value := range values {
-		if IsTombstone(value) {
-			continue
-		}
-		coll := &pb.CollectionInfo{}
-		err := proto.Unmarshal([]byte(value), coll)
-		if err != nil {
-			return nil, err
-		}
-		aliases = append(aliases, &model.Alias{
-			Name:         coll.GetSchema().GetName(),
-			CollectionID: coll.GetID(),
-			CreatedTime:  0, // not accurate.
-			DbID:         coll.DbId,
-		})
-	}
-	return aliases, nil
+	return lo.Map(legacy, func(a *metastore.Alias210, _ int) *model.Alias { return (*model.Alias)(a) }), nil
 }
 
+// listAliasesAfter210WithDb lists the aliases of dbID, stored as an
+// AliasInfo since 2.1.0; util.NonDBID selects those stored without one.
 func (kc *Catalog) listAliasesAfter210WithDb(ctx context.Context, dbID int64, ts typeutil.Timestamp) ([]*model.Alias, error) {
-	prefix := BuildAliasPrefixWithDB(dbID)
-	_, values, err := kc.Txn.LoadWithPrefix(ctx, prefix)
-	if err != nil {
-		return nil, err
-	}
-	// aliases after 210 stored by AliasInfo.
-	aliases := make([]*model.Alias, 0, len(values))
-	for _, value := range values {
-		if IsTombstone(value) {
-			continue
-		}
-		info := &pb.AliasInfo{}
-		err := proto.Unmarshal([]byte(value), info)
+	if dbID == util.NonDBID {
+		aliases, err := listLive[metastore.NonDBAlias](ctx, kc.catalog, metastore.NonDBAliasType, nil)
 		if err != nil {
 			return nil, err
 		}
-		aliases = append(aliases, &model.Alias{
-			Name:         info.GetAliasName(),
-			CollectionID: info.GetCollectionId(),
-			CreatedTime:  info.GetCreatedTime(),
-			DbID:         dbID,
-		})
+		return lo.Map(aliases, func(a *metastore.NonDBAlias, _ int) *model.Alias { return (*model.Alias)(a) }), nil
 	}
-	return aliases, nil
+	return listLive[model.Alias](ctx, kc.catalog, metastore.AliasType, []string{strconv.FormatInt(dbID, 10)})
 }
 
 func (kc *Catalog) listAliasesInDefaultDb(ctx context.Context, ts typeutil.Timestamp) ([]*model.Alias, error) {
@@ -1075,34 +1009,11 @@ func (kc *Catalog) ListCredentials(ctx context.Context) ([]string, error) {
 }
 
 func (kc *Catalog) listCredentials(ctx context.Context) ([]*model.Credential, error) {
-	keys, values, err := kc.Txn.LoadWithPrefix(ctx, CredentialPrefix+"/")
+	credentials, err := metastore.ListValues[*model.Credential](ctx, kc.catalog, metastore.CredentialType, nil)
 	if err != nil {
 		mlog.Error(ctx, "list all credentials fail", mlog.String("prefix", CredentialPrefix), mlog.Err(err))
 		return nil, err
 	}
-
-	credentials := make([]*model.Credential, 0, len(keys))
-	prefix := CredentialPrefix + "/"
-	for i := range keys {
-		prefixPos := strings.Index(keys[i], prefix)
-		if prefixPos < 0 {
-			mlog.Warn(ctx, "invalid credential key", mlog.String("path", keys[i]), mlog.String("prefix", prefix))
-			continue
-		}
-		username := keys[i][prefixPos+len(prefix):]
-		if len(username) == 0 || strings.Contains(username, "/") {
-			mlog.Warn(ctx, "invalid credential key", mlog.String("path", keys[i]), mlog.String("prefix", prefix))
-			continue
-		}
-		credentialInfo := &internalpb.CredentialInfo{}
-		if err := json.Unmarshal([]byte(values[i]), credentialInfo); err != nil {
-			mlog.Error(ctx, "credential unmarshal fail", mlog.String("key", keys[i]), mlog.Err(err))
-			return nil, err
-		}
-		credentialInfo.Username = username
-		credentials = append(credentials, model.UnmarshalCredentialModel(credentialInfo))
-	}
-
 	return credentials, nil
 }
 
@@ -2268,8 +2179,7 @@ func (kc *Catalog) RestoreRBAC(ctx context.Context, tenant string, meta *milvusp
 }
 
 func (kc *Catalog) GetPrivilegeGroup(ctx context.Context, groupName string) (*milvuspb.PrivilegeGroupInfo, error) {
-	k := BuildPrivilegeGroupkey(groupName)
-	val, err := kc.Txn.Load(ctx, k)
+	v, _, err := kc.catalog.Get(ctx, metastore.PrivilegeGroupType, []string{groupName})
 	if err != nil {
 		if errors.Is(err, merr.ErrIoKeyNotFound) {
 			return nil, merr.WrapErrParameterInvalidMsg("privilege group [%s] does not exist", groupName)
@@ -2277,125 +2187,73 @@ func (kc *Catalog) GetPrivilegeGroup(ctx context.Context, groupName string) (*mi
 		mlog.Error(ctx, "failed to load privilege group", mlog.String("group", groupName), mlog.Err(err))
 		return nil, err
 	}
-	privGroupInfo := &milvuspb.PrivilegeGroupInfo{}
-	err = proto.Unmarshal([]byte(val), privGroupInfo)
-	if err != nil {
-		mlog.Error(ctx, "failed to unmarshal privilege group info", mlog.Err(err))
-		return nil, err
-	}
-	return privGroupInfo, nil
+	return v.(*milvuspb.PrivilegeGroupInfo), nil
 }
 
 func (kc *Catalog) DropPrivilegeGroup(ctx context.Context, groupName string) error {
-	k := BuildPrivilegeGroupkey(groupName)
-	err := kc.Txn.Remove(ctx, k)
-	if err != nil {
-		mlog.Warn(ctx, "fail to drop privilege group", mlog.String("key", k), mlog.Err(err))
+	if err := kc.catalog.Update(ctx, metastore.DropPrivilegeGroup(groupName)); err != nil {
+		mlog.Warn(ctx, "fail to drop privilege group", mlog.String("group", groupName), mlog.Err(err))
 		return err
 	}
 	return nil
 }
 
+// SavePrivilegeGroup saves the group with its privileges deduplicated.
 func (kc *Catalog) SavePrivilegeGroup(ctx context.Context, data *milvuspb.PrivilegeGroupInfo) error {
-	k := BuildPrivilegeGroupkey(data.GroupName)
 	groupInfo := &milvuspb.PrivilegeGroupInfo{
 		GroupName:  data.GroupName,
 		Privileges: lo.Uniq(data.Privileges),
 	}
-	v, err := proto.Marshal(groupInfo)
-	if err != nil {
-		mlog.Error(ctx, "failed to marshal privilege group info", mlog.Err(err))
-		return err
-	}
-	if err = kc.Txn.Save(ctx, k, string(v)); err != nil {
-		mlog.Warn(ctx, "fail to put privilege group", mlog.String("key", k), mlog.Err(err))
+	if err := kc.catalog.Update(ctx, metastore.SavePrivilegeGroup(groupInfo)); err != nil {
+		mlog.Warn(ctx, "fail to put privilege group", mlog.String("group", data.GroupName), mlog.Err(err))
 		return err
 	}
 	return nil
 }
 
 func (kc *Catalog) ListPrivilegeGroups(ctx context.Context) ([]*milvuspb.PrivilegeGroupInfo, error) {
-	_, vals, err := kc.Txn.LoadWithPrefix(ctx, PrivilegeGroupPrefix+"/")
+	groups, err := metastore.ListValues[*milvuspb.PrivilegeGroupInfo](ctx, kc.catalog, metastore.PrivilegeGroupType, nil)
 	if err != nil {
 		mlog.Error(ctx, "failed to list privilege groups", mlog.String("prefix", PrivilegeGroupPrefix), mlog.Err(err))
 		return nil, err
 	}
-	privGroups := make([]*milvuspb.PrivilegeGroupInfo, 0, len(vals))
-	for _, val := range vals {
-		privGroupInfo := &milvuspb.PrivilegeGroupInfo{}
-		err = proto.Unmarshal([]byte(val), privGroupInfo)
-		if err != nil {
-			mlog.Error(ctx, "failed to unmarshal privilege group info", mlog.Err(err))
-			return nil, err
-		}
-		privGroups = append(privGroups, privGroupInfo)
-	}
-	return privGroups, nil
+	return groups, nil
 }
 
+// SaveFileResource saves resource and the new version in one txn.
 func (kc *Catalog) SaveFileResource(ctx context.Context, resource *internalpb.FileResourceInfo, version uint64) error {
-	kvs := make(map[string]string)
-
-	k := BuildFileResourceKey(resource.Id)
-	v, err := proto.Marshal(resource)
-	if err != nil {
-		mlog.Error(ctx, "failed to marshal resource info", mlog.Err(err))
-		return err
-	}
-	kvs[k] = string(v)
-	kvs[FileResourceVersionKey] = fmt.Sprint(version)
-
-	if err = kc.Txn.MultiSave(ctx, kvs); err != nil {
-		mlog.Warn(ctx, "fail to save resource info", mlog.String("key", k), mlog.Err(err))
+	if err := kc.catalog.UpdateAtomic(ctx, metastore.SaveFileResource(resource, version)...); err != nil {
+		mlog.Warn(ctx, "fail to save resource info", mlog.Int64("resourceID", resource.GetId()), mlog.Err(err))
 		return err
 	}
 	return nil
 }
 
+// RemoveFileResource removes the resource and saves the new version in one
+// txn.
 func (kc *Catalog) RemoveFileResource(ctx context.Context, resourceID int64, version uint64) error {
-	k := BuildFileResourceKey(resourceID)
-	if err := kc.Txn.MultiSaveAndRemove(ctx, map[string]string{FileResourceVersionKey: fmt.Sprint(version)}, []string{k}); err != nil {
-		mlog.Warn(ctx, "fail to remove resource info", mlog.String("key", k), mlog.Err(err))
+	if err := kc.catalog.UpdateAtomic(ctx, metastore.RemoveFileResource(resourceID, version)...); err != nil {
+		mlog.Warn(ctx, "fail to remove resource info", mlog.Int64("resourceID", resourceID), mlog.Err(err))
 		return err
 	}
 	return nil
 }
 
+// ListFileResource returns every file resource and the version, 0 when none
+// was saved.
 func (kc *Catalog) ListFileResource(ctx context.Context) ([]*internalpb.FileResourceInfo, uint64, error) {
-	_, values, err := kc.Txn.LoadWithPrefix(ctx, FileResourceMetaPrefix+"/")
+	infos, err := metastore.ListValues[*internalpb.FileResourceInfo](ctx, kc.catalog, metastore.FileResourceType, nil)
 	if err != nil {
 		return nil, 0, err
 	}
-
-	var version uint64 = 0
-	exist, err := kc.Txn.Has(ctx, FileResourceVersionKey)
-	if err != nil {
+	v, _, err := kc.catalog.Get(ctx, metastore.FileResourceVersionType, nil)
+	switch {
+	case errors.Is(err, merr.ErrIoKeyNotFound):
+		return infos, 0, nil
+	case err != nil:
 		return nil, 0, err
 	}
-
-	if exist {
-		strVersion, err := kc.Txn.Load(ctx, FileResourceVersionKey)
-		if err != nil {
-			return nil, 0, err
-		}
-		v, err := strconv.ParseUint(strVersion, 10, 64)
-		if err != nil {
-			return nil, 0, err
-		}
-		version = v
-	}
-
-	infos := make([]*internalpb.FileResourceInfo, 0, len(values))
-	for _, v := range values {
-		info := &internalpb.FileResourceInfo{}
-		err := proto.Unmarshal([]byte(v), info)
-		if err != nil {
-			return nil, 0, err
-		}
-		infos = append(infos, info)
-	}
-
-	return infos, version, nil
+	return infos, v.(*metastore.FileResourceVersion).Version, nil
 }
 
 func BuildFileResourceKey(resourceID typeutil.UniqueID) string {

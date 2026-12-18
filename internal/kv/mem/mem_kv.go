@@ -32,7 +32,7 @@ import (
 )
 
 // implementation assertion
-var _ kv.TxnKV = (*MemoryKV)(nil)
+var _ kv.MetaKv = (*MemoryKV)(nil)
 
 // MemoryKV implements BaseKv interface and relies on underling btree.BTree.
 // As its name implies, all data is stored in memory.
@@ -45,6 +45,16 @@ type MemoryKV struct {
 // so any batch commits "atomically" in one shot.
 func (kv *MemoryKV) MaxTxnOps() int {
 	return math.MaxInt32
+}
+
+// GetPath returns key: a MemoryKV has no root path.
+func (kv *MemoryKV) GetPath(key string) string {
+	return key
+}
+
+// CompareVersionAndSwap is unsupported: a MemoryKV keeps no versions.
+func (kv *MemoryKV) CompareVersionAndSwap(context.Context, string, int64, string) (bool, error) {
+	return false, merr.Wrap(merr.ErrServiceUnimplemented, "MemoryKV keeps no versions")
 }
 
 // NewMemoryKV returns an in-memory kvBase for testing.
