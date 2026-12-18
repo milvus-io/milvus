@@ -8816,7 +8816,8 @@ ChunkedSegmentSealedImpl::generate_interim_index(
                 build_config,
                 dim,
                 is_sparse,
-                field_meta.get_data_type());
+                field_meta.get_data_type(),
+                field_binlog_config->GetBuildThreshold());
         index::IndexFamily family{index::families::kVectorMem};
         const auto value_type = field_meta.get_data_type();
         const index::ReaderCaps caps{};
