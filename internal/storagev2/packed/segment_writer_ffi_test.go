@@ -31,6 +31,17 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
+func TestSegmentWriterBufferLimit(t *testing.T) {
+	cfg := &SegmentWriterConfig{BufferSize: 8 << 20}
+	require.Equal(t, "8388608", segmentWriterProperties(nil, cfg)[PropertyWriterBufferSize])
+	cfg.BufferSize = 64 << 20
+	require.Equal(t, "67108864", segmentWriterProperties(nil, cfg)[PropertyWriterBufferSize])
+	cfg.BufferSize = 1 << 32
+	require.Equal(t, "2147483647", segmentWriterProperties(nil, cfg)[PropertyWriterBufferSize])
+	cfg.BufferSize = 0
+	require.NotContains(t, segmentWriterProperties(nil, cfg), PropertyWriterBufferSize)
+}
+
 func TestFFISegmentWriterTextLogicalBytes(t *testing.T) {
 	paramtable.Init()
 	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()}
@@ -118,7 +129,6 @@ func TestFFISegmentWriterTextLogicalBytes(t *testing.T) {
 	defer r.Close()
 	refs, err := r.ReadNext()
 	require.NoError(t, err)
-	defer refs.Release()
 	require.EqualValues(t, 7, refs.NumRows())
 	encoded := refs.Column(0).(*array.Binary)
 	require.Len(t, encoded.Value(3), 24) // 23-byte inline body

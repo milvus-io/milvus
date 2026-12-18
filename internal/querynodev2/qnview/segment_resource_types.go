@@ -135,15 +135,8 @@ type SegmentLoadInfoSnapshot struct {
 }
 
 type PhysicalSegmentLoader interface {
-	Load(ctx context.Context, info *querypb.SegmentLoadInfo, collection CollectionRuntime) (TransformSegment, error)
+	// LoadBase returns the physical base and its first private read together.
+	LoadBase(ctx context.Context, info *querypb.SegmentLoadInfo, collection CollectionRuntime) (TransformSegment, segments.ReadState, error)
 	PrepareReadState(context.Context, TransformSegment, segments.ReadState, CollectionRuntime, SegmentLoadInfoSnapshot) (segments.ReadState, error)
 	AdoptReadState(TransformSegment, segments.ReadState) error
-}
-
-type SegmentResourceEstimator interface {
-	Reserve(ctx context.Context, info *querypb.SegmentLoadInfo, collection CollectionRuntime) (ResourceReservation, error)
-}
-
-type ResourceReservation interface {
-	Release()
 }

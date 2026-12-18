@@ -30,10 +30,10 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/compaction"
+	"github.com/milvus-io/milvus/internal/datanode/taskcost"
 	"github.com/milvus-io/milvus/internal/flushcommon/io"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
-	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -176,13 +176,7 @@ func (t *mixCompactionTask) buildWriterOptions(ctx context.Context) []storage.Rw
 		storage.WithUseLoonFFI(t.compactionParams.UseLoonFFI),
 		storage.WithWriterFormat(t.compactionParams.GetStorageFormat()),
 	}
-	// Enable deferred sizing only when multiple outputs are expected to avoid hash caching overhead for single-output compactions.
-	// An inaccurate estimate affects memory usage, not correctness.
-	if t.compactionParams.EnableDeferredBloomFilter && t.estimatedOutputSegmentCount > 1 {
-		pkStatsConfig := storage.DefaultPkStatsConfig(t.maxRows)
-		pkStatsConfig.UseDeferredBloomFilter = true
-		writerOpts = append(writerOpts, storage.WithPkStatsConfig(pkStatsConfig))
-	}
+	writerOpts = withDeferredBloomFilter(writerOpts, t.compactionParams.EnableDeferredBloomFilter, t.maxRows)
 
 	if t.lobContext != nil && t.lobContext.ShouldRewriteAnyField() {
 		// LOB base path at partition level, sharing the manifest root rule so
@@ -250,20 +244,33 @@ func (t *mixCompactionTask) mergeSplit(
 	}
 
 	lineage := newTextSizeLineage(writerSchema, t.lobContext, t.plan.GetSegmentBinlogs())
+	readBasis := compactionReadBasis(t.plan)
+	budget := taskcost.NewBudget(readBasis)
+	mWriter.setWriteBudget(budget.WriteBufferBytes(1))
+	abort := func() {
+		if abortErr := mWriter.Abort(); abortErr != nil {
+			mlog.Warn(ctx, "failed to abort writer after merge split error",
+				mlog.Int64("planID", t.GetPlanID()), mlog.Err(abortErr))
+		}
+	}
+	readBufferSize := budget.ReadBatchBytes(1)
 	for i, seg := range t.plan.GetSegmentBinlogs() {
-		del, exp, err := t.writeSegment(ctx, seg, mWriter, pkField, writerSchema, lineage, i)
+		input, err := t.prepareMixSegment(ctx, seg, pkField, readBufferSize)
 		if err != nil {
-			if closeErr := mWriter.discardWriter(); closeErr != nil {
-				mlog.Warn(ctx, "failed to close writer after merge split error",
-					mlog.Int64("planID", t.GetPlanID()), mlog.Err(closeErr))
-			}
+			abort()
+			return nil, err
+		}
+		del, exp, err := t.writeSegment(ctx, seg, input, mWriter, pkField, writerSchema, lineage, i)
+		input.close()
+		if err != nil {
+			abort()
 			return nil, err
 		}
 		deletedRowCount += del
 		expiredRowCount += exp
 	}
 	if err := mWriter.Close(); err != nil {
-		mlog.Warn(context.TODO(), "compact wrong, failed to finish writer", mlog.Err(err))
+		mlog.Warn(ctx, "compact wrong, failed to finish writer", mlog.Err(err))
 		return nil, err
 	}
 	res := mWriter.GetCompactionSegments()
@@ -294,57 +301,115 @@ func (t *mixCompactionTask) mergeSplit(
 	return res, nil
 }
 
-func (t *mixCompactionTask) writeSegment(ctx context.Context,
-	seg *datapb.CompactionSegmentBinlogs,
-	mWriter *MultiSegmentWriter, pkField *schemapb.FieldSchema,
-	writerSchema *schemapb.CollectionSchema, lineage *textSizeLineage, source int,
-) (deletedRowCount, expiredRowCount int64, err error) {
+// rebuildPKLookupIndex reads the pk_indexed strategy from the plan-level
+// directive CompactionPlan.build_pk_index (design R3: DataNode has no catalog
+// access and cannot infer the collection's PK index type from segment index
+// meta, so DataCoord issues one directive per plan) and rebuilds the PK lookup
+// index artifact for pk_indexed outputs (design §Compaction). The
+// implementation is fixed to STL_SORT (fixed-type decision 2026-12-08); false
+// (the zero value) means "do not build": the plan's outputs are data_sorted or
+// carry no lookup index, and the legacy path stays untouched. A nil builder
+// leaves the output with no artifact; the pk_indexed fact is the Finished
+// system SegmentIndex row DataCoord registers from the artifact identity the
+// builder returns (design R1/R3 — the DataNode -> DataCoord direction carries
+// no handshake bit). The artifact build integration is a follow-up (design
+// Open question 1).
+func (t *mixCompactionTask) rebuildPKLookupIndex(
+	ctx context.Context,
+	res []*datapb.CompactionSegment,
+) error {
+	if !t.plan.GetBuildPkIndex() {
+		return nil
+	}
+	for _, seg := range res {
+		builder := compaction.NewPKIndexBuilder()
+		if builder == nil {
+			continue
+		}
+		artifact, err := builder.Build(ctx, seg)
+		if err != nil {
+			return err
+		}
+		// The artifact identity (PKIndexArtifact.FileKeys) is carried back to
+		// DataCoord by the follow-up wire field, which registers the Finished
+		// system SegmentIndex row the readiness gate reads (design R1/R3).
+		// Until that wire lands the build is a no-op seam.
+		_ = artifact
+	}
+	return nil
+}
+
+type mixSegmentInput struct {
+	reader         storage.RecordReader
+	existingFields map[int64]struct{}
+	delta          map[any]typeutil.Timestamp
+}
+
+func (input *mixSegmentInput) close() {
+	if input.reader != nil {
+		_ = input.reader.Close()
+		input.reader = nil
+	}
+}
+
+func (t *mixCompactionTask) prepareMixSegment(ctx context.Context,
+	seg *datapb.CompactionSegmentBinlogs, pkField *schemapb.FieldSchema, readBufferSize int64,
+) (*mixSegmentInput, error) {
 	delta, err := compaction.ComposeDeleteFromDeltalogs(ctx, pkField.DataType, seg,
+		storage.WithBufferSize(readBufferSize),
 		storage.WithDownloader(t.binlogIO.Download),
 		storage.WithStorageConfig(t.compactionParams.StorageConfig))
 	if err != nil {
 		mlog.Warn(context.TODO(), "compact wrong, fail to merge deltalogs", mlog.Err(err))
-		return
+		return nil, err
 	}
-	entityFilter := compaction.NewEntityFilter(delta, t.plan.GetCollectionTtl(), t.currentTime, seg.GetCommitTimestamp())
 
 	textDecodeConfigs, err := t.lobContext.GetSourceTextColumnConfigs(seg.GetManifest())
 	if err != nil {
-		return 0, 0, err
+		return nil, err
 	}
 	reader, existingFields, err := newTextDecodedCompactionSegmentRecordReader(ctx, seg, t.plan.GetSchema(), t.compactionParams.StorageConfig, textDecodeConfigs,
 		storage.WithCollectionID(t.collectionID),
 		storage.WithDownloader(t.binlogIO.Download),
 		storage.WithVersion(seg.GetStorageVersion()),
+		storage.WithBufferSize(readBufferSize),
 		storage.WithStorageConfig(t.compactionParams.StorageConfig),
 	)
 	if err != nil {
 		mlog.Warn(context.TODO(), "compact wrong, failed to new insert binlogs reader", mlog.Err(err))
-		return
+		return nil, err
 	}
-	defer reader.Close()
+	return &mixSegmentInput{reader: reader, existingFields: existingFields, delta: delta}, nil
+}
 
-	materializer, err := NewRecordMaterializer(writerSchema, writerSchema.GetFunctions(), existingFields)
+func (t *mixCompactionTask) writeSegment(ctx context.Context,
+	seg *datapb.CompactionSegmentBinlogs, input *mixSegmentInput,
+	mWriter *MultiSegmentWriter, pkField *schemapb.FieldSchema,
+	writerSchema *schemapb.CollectionSchema, lineage *textSizeLineage, source int,
+) (deletedRowCount, expiredRowCount int64, err error) {
+	entityFilter := compaction.NewEntityFilter(input.delta, t.plan.GetCollectionTtl(), t.currentTime, seg.GetCommitTimestamp())
+
+	materializer, err := NewRecordMaterializer(writerSchema, writerSchema.GetFunctions(), input.existingFields)
 	if err != nil {
 		mlog.Warn(ctx, "compact wrong, failed to init record materializer", mlog.Err(err))
 		return
 	}
 	defer materializer.Close()
 
-	write := mWriter.Write
+	var onWritten onSegmentWrite
 	if lineage != nil {
-		lineage.sources[source].present = existingFields
-		write = func(r storage.Record) error {
-			return mWriter.writeBatch(r, func(segmentID int64, start, end int) {
-				lineage.recordRange(segmentID, source, r, start, end)
-			})
+		lineage.sources[source].present = input.existingFields
+		onWritten = func(segmentID int64, r storage.Record, _ int) {
+			lineage.recordRange(segmentID, source, r, 0, r.Len())
 		}
 	}
 	hasTTLField := t.ttlFieldID >= common.StartOfUserFieldID
 
+	records := storage.NewRecordIterator(input.reader)
+	defer records.Release()
 	for {
 		var r storage.Record
-		r, err = reader.Next()
+		r, err = records.Next()
 		if err != nil {
 			if err == sio.EOF {
 				err = nil
@@ -433,7 +498,7 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 					if out != rec {
 						defer out.Release()
 					}
-					return write(out)
+					return mWriter.write(out, onWritten)
 				}()
 				if err != nil {
 					rb.Release()
@@ -444,7 +509,7 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 			rb.Release()
 		} else {
 			out := overwriteRecordTimestamps(r, seg.GetCommitTimestamp())
-			err := write(out)
+			err := mWriter.write(out, onWritten)
 			if out != r {
 				out.Release()
 			}
@@ -456,7 +521,7 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 		cleanupMaterializedRecord(r)
 	}
 
-	deltalogDeleteEntriesCount := len(delta)
+	deltalogDeleteEntriesCount := len(input.delta)
 	deletedRowCount = int64(entityFilter.GetDeletedCount())
 	expiredRowCount = int64(entityFilter.GetExpiredCount())
 
@@ -502,12 +567,10 @@ func (t *mixCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 
 	var res []*datapb.CompactionSegment
 	var err error
+	indexes := newCompactionTextIndexes(t.cm, t.plan, t.compactionParams, t.collectionID, t.partitionID)
 	if useMergeSort {
 		mlog.Info(context.TODO(), "compact by merge sort")
-		writerOpts := t.buildWriterOptions(ctx)
-		res, err = mergeSortMultipleSegments(ctxTimeout, t.plan, t.collectionID, t.partitionID, t.maxRows, t.binlogIO,
-			t.plan.GetSegmentBinlogs(), t.tr, t.currentTime, t.plan.GetCollectionTtl(), t.compactionParams,
-			writerOpts, t.lobContext, t.sortByFieldIDs)
+		res, err = t.mergeSortMultipleSegments(ctxTimeout, indexes)
 		if err != nil {
 			// Compactor-boundary catch-all: mergeSortMultipleSegments can fail
 			// before it ever reaches the merge sort step (reader/writer
@@ -527,54 +590,30 @@ func (t *mixCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 		}
 	}
 
+	// Carry the pk_indexed strategy from the plan-level directive onto the
+	// outputs and rebuild the PK lookup index artifact for pk_indexed outputs.
+	// data_sorted outputs (merge sort path, and the default plan) need no
+	// artifact — the PK column is the access path. The build integration lands
+	// with the in-repo indexbuild scalar channel (design Open question 1); until
+	// then a pk_indexed output carries no artifact (and no Finished system
+	// SegmentIndex row) and never satisfies the readiness gate.
+	if err := t.rebuildPKLookupIndex(ctx, res); err != nil {
+		return nil, err
+	}
+
 	mlog.Info(context.TODO(), "compact done", mlog.Duration("compact elapse", time.Since(compactStart)), mlog.Any("res", res))
 
-	// Build text index inline for each output segment so the segment arrives at
-	// QueryNode with TextStatsLogs populated, avoiding the CGO_LOAD CreateTextIndex
-	// fallback at load time. Mirrors sortCompaction.
-	//
-	// Only sorted outputs get an inline text index. Unsorted mix-compaction outputs
-	// (from mergeSplit) are interim: a later sortcompaction will re-emit them as
-	// sorted and build the text index inline at that step. Building here would be
-	// discarded work. For non-external collections, stats_inspector also skips
-	// unsorted segments in its TextIndexJob filter, so the index would never be
-	// promoted to text_stats_logs in datacoord either. External collections are the
-	// exception (allowUnsorted = collection.IsExternal() in stats_inspector.go),
-	// where the async TextIndexJob still covers unsorted segments as a fallback.
+	// Unsorted outputs are intermediate segments. Their final sort builds the index.
 	textIndexStart := time.Now()
-	for _, resultSegment := range res {
-		if resultSegment.GetNumOfRows() == 0 {
+	for _, segment := range res {
+		if segment.GetNumOfRows() == 0 || !segment.GetIsSorted() {
 			continue
 		}
-		if !resultSegment.GetIsSorted() {
-			continue
-		}
-		textStatsLogs, err := t.createTextIndex(ctx, resultSegment)
-		if err != nil {
-			mlog.Warn(context.TODO(), "failed to create text indexes",
-				mlog.Int64("targetSegmentID", resultSegment.GetSegmentID()), mlog.Err(err))
+		if err := indexes.finish(ctx, segment, nil); err != nil {
 			return nil, err
 		}
-		// For V3 segments, register text index stats in manifest.
-		// TextStatsLogs already carries full object keys for mixed-version compatibility;
-		// AddStatsToManifest stores the manifest-relative representation at commit time.
-		if resultSegment.GetManifest() != "" && len(textStatsLogs) > 0 {
-			statEntries := packed.TextIndexStatEntries(textStatsLogs, t.plan.GetCurrentScalarIndexVersion())
-			newManifest, mErr := packed.AddStatsToManifest(
-				resultSegment.GetManifest(), t.compactionParams.StorageConfig, statEntries)
-			if mErr != nil {
-				mlog.Warn(context.TODO(), "failed to add text index stats to manifest",
-					mlog.Int64("targetSegmentID", resultSegment.GetSegmentID()), mlog.Err(mErr))
-				return nil, mErr
-			}
-			resultSegment.Manifest = newManifest
-			// Dual-write: V3 segments store text index stats in both manifest and segment metadata.
-			// Manifest is the source of truth at load time; metadata acts as a placeholder so that
-			// needDoTextIndex() in stats_inspector.go won't trigger a redundant TextIndexJob.
-		}
-		resultSegment.TextStatsLogs = textStatsLogs
 	}
-	createTextIndexCost := time.Since(textIndexStart)
+	createTextIndexCost := indexes.elapsed + time.Since(textIndexStart)
 	metrics.DataNodeCompactionStageLatency.
 		WithLabelValues(paramtable.GetStringNodeID(), t.plan.GetType().String(), "create_text_index").
 		Observe(float64(createTextIndexCost.Milliseconds()))
@@ -630,16 +669,6 @@ func GetBM25FieldIDs(coll *schemapb.CollectionSchema) []int64 {
 		}
 		return 0, false
 	})
-}
-
-// createTextIndex delegates to the shared package-level createTextIndex helper,
-// sourcing collection/partition from the task and segment-specific fields from the
-// output segment. Mirrors sortCompactionTask.createTextIndex.
-func (t *mixCompactionTask) createTextIndex(ctx context.Context,
-	segment *datapb.CompactionSegment,
-) (map[int64]*datapb.TextIndexStats, error) {
-	return createTextIndex(ctx, t.cm, t.plan, t.compactionParams, segment.GetStorageVersion(),
-		t.collectionID, t.partitionID, segment.GetSegmentID(), t.GetPlanID(), segment)
 }
 
 // initLOBCompactionContext initializes the LOB compaction context for TEXT columns.

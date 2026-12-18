@@ -94,6 +94,12 @@ InitS3CrtQueueSizes(uint32_t crt_queue_sizes) {
     CGO_CATCH_AND_RETURN_CSTATUS
 }
 
+uint32_t
+GetS3CrtQueueSizes() {
+    return milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
+        .GetS3CrtQueueSizes();
+}
+
 CStatus
 InitAzureForceFlatNamespace(bool enabled) {
     try {
@@ -271,31 +277,6 @@ GetLoonReaderThreadPoolSize() {
 }
 
 CStatus
-InitIndexBuildReadWindow(int64_t window_bytes) {
-    try {
-        if (window_bytes < 0) {
-            return milvus::FailureCStatus(
-                milvus::ConfigInvalid,
-                "index build read window must be non-negative");
-        }
-        // milvus-storage validates reader.record_batch_max_size in
-        // [1, 4GB]; reject out-of-range here so a bad config fails at
-        // init/update time instead of at the first build task.
-        constexpr int64_t kMaxWindowBytes = 4LL * 1024 * 1024 * 1024;
-        if (window_bytes > kMaxWindowBytes) {
-            return milvus::FailureCStatus(
-                milvus::ConfigInvalid,
-                "index build read window must not exceed 4GB");
-        }
-        milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
-            .SetIndexBuildReadWindow(window_bytes);
-        return milvus::SuccessCStatus();
-    } catch (std::exception& e) {
-        return milvus::FailureCStatus(&e);
-    }
-}
-
-CStatus
 InitExternalIopsConfig(uint32_t initial_rate, uint32_t max_rate) {
     try {
         if (initial_rate == 0) {
@@ -413,4 +394,10 @@ InitCredentialBrokerPolicy(const char* endpoints_json) {
     } catch (std::exception& e) {
         return milvus::FailureCStatus(&e);
     }
+}
+
+CStatus
+InitExternalServerIdentityPolicy(bool allowed) {
+    ::SetExternalServerIdentityAllowed(allowed);
+    return milvus::SuccessCStatus();
 }

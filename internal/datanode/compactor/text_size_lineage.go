@@ -211,20 +211,23 @@ func (w *mergeTextSizeWriter) RecordSourceRow(readerIndex int) {
 }
 
 func (w *mergeTextSizeWriter) Write(r storage.Record) error {
-	batch := w.batch
-	w.batch = w.batch[:0]
-	if len(batch) != r.Len() {
+	if len(w.batch) != r.Len() {
+		w.batch = w.batch[:0]
 		return w.MultiSegmentWriter.Write(r)
 	}
-	return w.writeBatch(r, func(segmentID int64, start, end int) {
-		// A run of rows from one reader can straddle the output boundary.
-		for start < end {
-			next := start + 1
-			for next < end && batch[next] == batch[start] {
-				next++
-			}
-			w.lineage.recordRange(segmentID, int(batch[start]), r, start, next)
-			start = next
+	err := w.write(r, w.recordWritten)
+	w.batch = w.batch[:0]
+	return err
+}
+
+func (w *mergeTextSizeWriter) recordWritten(segmentID int64, r storage.Record, offset int) {
+	sources := w.batch[offset : offset+r.Len()]
+	for start := 0; start < len(sources); {
+		end := start + 1
+		for end < len(sources) && sources[end] == sources[start] {
+			end++
 		}
-	})
+		w.lineage.recordRange(segmentID, int(sources[start]), r, start, end)
+		start = end
+	}
 }

@@ -33,6 +33,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/compaction"
+	"github.com/milvus-io/milvus/internal/datanode/taskcost"
 	binlogio "github.com/milvus-io/milvus/internal/flushcommon/io"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -359,18 +360,23 @@ func TestMixCompactionLOBFailures(t *testing.T) {
 			defer commit.UnPatch()
 			task := newMixLOBTask(fix, step != "write")
 			var want error = merr.ErrIoTooManyRequests
-			var closeLog *mlog.TestSink
+			var abortLog *mlog.TestSink
 			switch step {
 			case "write":
-				closeLog = mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "warn"})
+				abortLog = mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "warn"})
 				write := mockey.Mock((*storage.PackedManifestRecordWriter).Write).Return(merr.ErrIoTooManyRequests).Build()
 				defer write.UnPatch()
-				closeWriter := mockey.Mock((*storage.PackedManifestRecordWriter).Close).Return(io.ErrClosedPipe).Build()
-				defer closeWriter.UnPatch()
+				var abort func(*MultiSegmentWriter) error
+				abortWriter := mockey.Mock((*MultiSegmentWriter).Abort).To(func(w *MultiSegmentWriter) error {
+					require.NoError(t, abort(w))
+					return io.ErrClosedPipe
+				}).Origin(&abort).Build()
+				defer abortWriter.UnPatch()
 			case "write after successful batch":
 				// Flush each sorted row separately into the same output. Let
 				// the first write through so the writer has a live LOB to discard.
-				task.compactionParams.BinLogMaxSize = 1
+				budget := mockey.Mock(taskcost.Budget.WriteBufferBytes).Return(int64(1)).Build()
+				defer budget.UnPatch()
 				var first *storage.PackedManifestRecordWriter
 				failNext := func(w *storage.PackedManifestRecordWriter, _ storage.Record) bool {
 					if first == nil {
@@ -392,8 +398,8 @@ func TestMixCompactionLOBFailures(t *testing.T) {
 			require.Equal(t, merr.Code(want), merr.Code(err))
 			require.Equal(t, merr.IsRetryableErr(want), merr.IsRetryableErr(err))
 			require.Nil(t, result)
-			if closeLog != nil {
-				require.Contains(t, closeLog.String(), io.ErrClosedPipe.Error())
+			if abortLog != nil {
+				require.Contains(t, abortLog.String(), io.ErrClosedPipe.Error())
 			}
 			if step == "commit" {
 				require.EqualValues(t, 1, commit.Times())

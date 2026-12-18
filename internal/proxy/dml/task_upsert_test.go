@@ -1573,6 +1573,8 @@ func TestPartialUpdateAppendPacksMessagesAndAttachesCASMetadata(t *testing.T) {
 }
 
 func TestPartialUpdateRetriesAfterCASConflict(t *testing.T) {
+	mockTest(t, (*metacache.MetaCache).GetCollectionID, int64(1001), nil)
+	mockTest(t, (*metacache.MetaCache).GetCollectionInfo, &collectionInfo{Schema: createTestSchema()}, nil)
 	readSchema := mockey.Mock((*UpsertTask).upsertReadSchema).To(func(task *UpsertTask, _ context.Context, _ []string) (*metacache.SchemaInfo, error) {
 		return task.schema, nil
 	}).Build()
@@ -1618,13 +1620,13 @@ func TestPartialUpdateRetriesAfterCASConflict(t *testing.T) {
 	defer m.UnPatch()
 
 	task.partitionKeyMode = true
-	// The retry must not allocate a separate fixed timestamp before querying.
+	// The retry takes its CAS snapshot from Strong planning without a Proxy TSO.
 	task.node.(*mockUpsertNode).tsoAllocator = nil
 	queryPatch := mockey.Mock((*mockUpsertNode).query).To(func(_ *mockUpsertNode, _ context.Context, qt *dql.QueryTask, _ trace.Span) (*milvuspb.QueryResults, segcore.StorageCost, error) {
 		require.Equal(t, commonpb.ConsistencyLevel_Strong, qt.Request().GetConsistencyLevel())
 		require.Zero(t, qt.Request().GetGuaranteeTimestamp())
 		require.Zero(t, qt.GetMvccTimestamp())
-		require.False(t, qt.CanSkipAllocTimestamp())
+		require.True(t, qt.CanSkipAllocTimestamp())
 		for channel, meta := range task.partialUpdateCASGroups {
 			require.EqualValues(t, 10, meta.GetObservedPchannelTerm())
 			qt.RecordChannelMvcc(channel, 2000)
@@ -2253,6 +2255,8 @@ func TestRetrieveByPKs_Success(t *testing.T) {
 }
 
 func TestRetrieveByPKsUsesStrongQueryForFullAutoID(t *testing.T) {
+	mockTest(t, (*metacache.MetaCache).GetCollectionID, int64(1001), nil)
+	mockTest(t, (*metacache.MetaCache).GetCollectionInfo, &collectionInfo{Schema: createTestSchema()}, nil)
 	readSchema := mockey.Mock((*UpsertTask).upsertReadSchema).To(func(task *UpsertTask, _ context.Context, _ []string) (*metacache.SchemaInfo, error) {
 		return task.schema, nil
 	}).Build()
@@ -2300,7 +2304,7 @@ func TestRetrieveByPKsUsesStrongQueryForFullAutoID(t *testing.T) {
 	require.Zero(t, captured.Request().GetGuaranteeTimestamp())
 	require.Zero(t, captured.GetGuaranteeTimestamp())
 	require.Zero(t, captured.Request().GetBase().GetTimestamp())
-	require.False(t, captured.CanSkipAllocTimestamp(), "the Query must obtain its own Strong-read timestamp")
+	require.True(t, captured.CanSkipAllocTimestamp(), "Strong reads use the WAL snapshot")
 	require.Equal(t, []string{"id"}, captured.Request().GetOutputFields())
 	require.True(t, captured.GetCollectQueryReadUsage())
 	require.Empty(t, captured.GetQueryReadFieldIds())
@@ -3059,6 +3063,8 @@ func TestPrepareUpsertFullAutoIDRejectsAllocatedIDCollision(t *testing.T) {
 }
 
 func TestRetrieveByPKsStrongReadBindsActualSnapshots(t *testing.T) {
+	mockTest(t, (*metacache.MetaCache).GetCollectionID, int64(1001), nil)
+	mockTest(t, (*metacache.MetaCache).GetCollectionInfo, &collectionInfo{Schema: createTestSchema()}, nil)
 	readSchema := mockey.Mock((*UpsertTask).upsertReadSchema).To(func(task *UpsertTask, _ context.Context, _ []string) (*metacache.SchemaInfo, error) {
 		return task.schema, nil
 	}).Build()
@@ -3077,7 +3083,7 @@ func TestRetrieveByPKsStrongReadBindsActualSnapshots(t *testing.T) {
 		require.Equal(t, commonpb.ConsistencyLevel_Strong, qt.Request().GetConsistencyLevel())
 		require.Zero(t, qt.Request().GetGuaranteeTimestamp())
 		require.Zero(t, qt.GetMvccTimestamp())
-		require.False(t, qt.CanSkipAllocTimestamp())
+		require.True(t, qt.CanSkipAllocTimestamp())
 		for i, ch := range partialUpdateCASTestVChannels {
 			qt.RecordChannelMvcc(ch, uint64(70+i*20))
 		}

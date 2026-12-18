@@ -149,9 +149,12 @@ func (s *ClusteringCompactionTaskStorageV3Suite) TestScalarAnalyzeManifestWithRo
 	s.Require().NoError(err)
 	defer s.task.cleanUp(context.Background())
 
-	analyzeResult, err := s.task.scalarAnalyzeSegment(context.Background(), s.task.plan.SegmentBinlogs[0])
-	s.Require().NoError(err)
-	s.Len(analyzeResult, 10240)
+	frequencies := &scalarFrequencies{counts: make(map[any]int64)}
+	s.Require().NoError(s.task.scalarAnalyzeSegment(context.Background(), s.task.plan.SegmentBinlogs[0], frequencies))
+	s.Require().Len(frequencies.counts, 10240)
+	for _, count := range frequencies.counts {
+		s.Require().EqualValues(1, count)
+	}
 }
 
 func (s *ClusteringCompactionTaskStorageV3Suite) TestScalarCompactionWithManifest() {

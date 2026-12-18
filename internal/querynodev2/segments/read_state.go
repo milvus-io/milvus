@@ -72,12 +72,15 @@ func (s *sealedReadState) RowNum() int64 {
 	return s.native.RowNum()
 }
 
-// PrepareReadState builds a private successor, sharing unchanged native resources.
-// Neither the source read state nor the Collection Schema is modified.
+// PinInitialReadState forks a freshly loaded base with the same schema and load scope.
+func (s *LocalSegment) PinInitialReadState(ctx context.Context, info *querypb.SegmentLoadInfo, collection *Collection) (ReadState, error) {
+	return s.prepareReadState(ctx, nil, info, collection, nil)
+}
+
+// prepareReadState retains and validates the private state around its physical operation.
 // The caller pins reuse and collection until this operation completes, including
 // waiting for native execution to finish after cancellation.
-func (s *LocalSegment) PrepareReadState(ctx context.Context, reuse ReadState, info *querypb.SegmentLoadInfo, collection *Collection) (ReadState, error) {
-	info = withoutJSONFlatIndexes(info, collection.Schema())
+func (s *LocalSegment) prepareReadState(ctx context.Context, reuse ReadState, info *querypb.SegmentLoadInfo, collection *Collection, execute func(segcore.CSegment, *querypb.SegmentLoadInfo) error) (ReadState, error) {
 	if err := s.PinIfNotReleased(); err != nil {
 		return nil, err
 	}
@@ -97,11 +100,10 @@ func (s *LocalSegment) PrepareReadState(ctx context.Context, reuse ReadState, in
 	}
 	read := &sealedReadState{Segment: s, parent: s, native: native}
 	read.refs.Store(1)
-	if err := prepareIndexLoadParams(info.GetIndexInfos()); err != nil {
-		read.ReleaseReadState()
-		return nil, err
+	if execute != nil {
+		err = execute(native, info)
 	}
-	if err := native.Reopen(ctx, &segcore.ReopenRequest{LoadInfo: info, Collection: collection.GetCCollection(), LoadFields: collection.loadFields.Collect(), FieldHints: collection.fieldHints}); err != nil {
+	if err != nil {
 		read.ReleaseReadState()
 		return nil, err
 	}

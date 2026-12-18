@@ -187,7 +187,7 @@ func (r *SnapshotRefIndex) GetBuildIDs() []int64 {
 //   - snapshotID2Info: snapshot metadata from etcd (immediately available)
 //   - snapshotID2RefIndex: segment/index references from S3 (async loaded)
 type SnapshotMeta struct {
-	catalog metastore.DataCoordCatalog // Persistent storage in etcd/KV store for snapshot metadata
+	catalog metastore.GenericCatalog // Persistent storage in etcd/KV store for snapshot metadata
 
 	// Primary indexes: snapshot ID -> data
 	// Split into two maps for different data sources and availability
@@ -314,7 +314,7 @@ func (sm *SnapshotMeta) SetManifestIndexReader(read snapshotstorage.ManifestInde
 // Returns:
 //   - *SnapshotMeta: Initialized snapshot manager with populated cache
 //   - error: Error if catalog reload or S3 verification fails
-func NewSnapshotMeta(ctx context.Context, catalog metastore.DataCoordCatalog, chunkManager storage.ChunkManager) (*SnapshotMeta, error) {
+func NewSnapshotMeta(ctx context.Context, catalog metastore.GenericCatalog, chunkManager storage.ChunkManager) (*SnapshotMeta, error) {
 	loaderCtx, loaderCancel := context.WithCancel(context.Background())
 	sm := &SnapshotMeta{
 		catalog:                      catalog,
@@ -389,7 +389,7 @@ func NewSnapshotMeta(ctx context.Context, catalog metastore.DataCoordCatalog, ch
 // Returns:
 //   - error: Error if catalog list fails
 func (sm *SnapshotMeta) reload(ctx context.Context) error {
-	snapshots, err := sm.catalog.ListSnapshots(ctx)
+	snapshots, err := metastore.ListValues[*datapb.SnapshotInfo](ctx, sm.catalog, metastore.SnapshotType, nil)
 	if err != nil {
 		mlog.Info(context.TODO(), "failed to list snapshots from kv", mlog.Err(err))
 		return err
@@ -600,7 +600,7 @@ func (sm *SnapshotMeta) SaveSnapshot(ctx context.Context, snapshot *snapshotstor
 	snapshot.SnapshotInfo.State = datapb.SnapshotState_SnapshotStatePending
 	snapshot.SnapshotInfo.PendingStartTime = time.Now().UnixMilli()
 
-	if err := sm.catalog.SaveSnapshot(ctx, snapshot.SnapshotInfo); err != nil {
+	if err := sm.catalog.Update(ctx, metastore.SaveSnapshot(snapshot.SnapshotInfo)); err != nil {
 		mlog.Error(context.TODO(), "failed to save pending snapshot to catalog", mlog.Err(err))
 		return merr.Wrap(err, "failed to save pending snapshot to catalog")
 	}
@@ -623,7 +623,7 @@ func (sm *SnapshotMeta) SaveSnapshot(ctx context.Context, snapshot *snapshotstor
 	// Update catalog first (catalog is source of truth). Memory cache and
 	// protection state are only populated after the catalog write succeeds, so
 	// a failed commit leaves no in-memory residue to roll back.
-	if err := sm.catalog.SaveSnapshot(ctx, snapshot.SnapshotInfo); err != nil {
+	if err := sm.catalog.Update(ctx, metastore.SaveSnapshot(snapshot.SnapshotInfo)); err != nil {
 		// Phase 2 failed, but S3 data and PENDING record are already written.
 		// GC will eventually cleanup via the PENDING marker.
 		mlog.Error(context.TODO(), "failed to update snapshot to committed state, pending record left for GC cleanup",
@@ -711,7 +711,7 @@ func (sm *SnapshotMeta) DropSnapshot(ctx context.Context, collectionID int64, sn
 	updated.PinExpireAtMs = nil
 	updated.State = datapb.SnapshotState_SnapshotStateDeleting
 
-	if err := sm.catalog.SaveSnapshot(ctx, updated); err != nil {
+	if err := sm.catalog.Update(ctx, metastore.SaveSnapshot(updated)); err != nil {
 		mlog.Error(context.TODO(), "failed to mark snapshot as deleting", mlog.Err(err))
 		return err
 	}
@@ -757,7 +757,7 @@ func (sm *SnapshotMeta) DropSnapshot(ctx context.Context, collectionID int64, sn
 	}
 
 	// Step 6: Delete catalog record (final cleanup)
-	if err := sm.catalog.DropSnapshot(ctx, snapshot.GetCollectionId(), snapshot.GetId()); err != nil {
+	if err := sm.catalog.Update(ctx, metastore.DropSnapshot(snapshot.GetCollectionId(), snapshot.GetId())); err != nil {
 		mlog.Warn(context.TODO(), "failed to drop snapshot from catalog after S3 cleanup",
 			mlog.Int64("snapshotID", snapshot.GetId()),
 			mlog.Err(err))
@@ -1109,7 +1109,7 @@ func (sm *SnapshotMeta) getSnapshotByName(ctx context.Context, collectionID int6
 //   - error: Error if catalog list fails
 func (sm *SnapshotMeta) GetPendingSnapshots(ctx context.Context, pendingTimeout time.Duration) ([]*datapb.SnapshotInfo, error) {
 	// Get all snapshots from catalog (etcd)
-	snapshots, err := sm.catalog.ListSnapshots(ctx)
+	snapshots, err := metastore.ListValues[*datapb.SnapshotInfo](ctx, sm.catalog, metastore.SnapshotType, nil)
 	if err != nil {
 		return nil, merr.Wrap(err, "failed to list snapshots from catalog")
 	}
@@ -1144,7 +1144,7 @@ func (sm *SnapshotMeta) GetPendingSnapshots(ctx context.Context, pendingTimeout 
 // Returns:
 //   - error: Error if catalog delete fails
 func (sm *SnapshotMeta) CleanupPendingSnapshot(ctx context.Context, snapshot *datapb.SnapshotInfo) error {
-	return sm.catalog.DropSnapshot(ctx, snapshot.GetCollectionId(), snapshot.GetId())
+	return sm.catalog.Update(ctx, metastore.DropSnapshot(snapshot.GetCollectionId(), snapshot.GetId()))
 }
 
 // GetDeletingSnapshots returns all snapshots in DELETING state.
@@ -1160,7 +1160,7 @@ func (sm *SnapshotMeta) CleanupPendingSnapshot(ctx context.Context, snapshot *da
 //   - []*datapb.SnapshotInfo: List of snapshots in DELETING state
 //   - error: Error if catalog query fails
 func (sm *SnapshotMeta) GetDeletingSnapshots(ctx context.Context) ([]*datapb.SnapshotInfo, error) {
-	snapshots, err := sm.catalog.ListSnapshots(ctx)
+	snapshots, err := metastore.ListValues[*datapb.SnapshotInfo](ctx, sm.catalog, metastore.SnapshotType, nil)
 	if err != nil {
 		return nil, merr.Wrap(err, "failed to list snapshots from catalog")
 	}
@@ -1185,7 +1185,7 @@ func (sm *SnapshotMeta) GetDeletingSnapshots(ctx context.Context) ([]*datapb.Sna
 // Returns:
 //   - error: Error if catalog delete fails
 func (sm *SnapshotMeta) CleanupDeletingSnapshot(ctx context.Context, snapshot *datapb.SnapshotInfo) error {
-	return sm.catalog.DropSnapshot(ctx, snapshot.GetCollectionId(), snapshot.GetId())
+	return sm.catalog.Update(ctx, metastore.DropSnapshot(snapshot.GetCollectionId(), snapshot.GetId()))
 }
 
 // addToSecondaryIndexes adds a snapshot to the secondary indexes (name and collection).
@@ -1734,7 +1734,7 @@ func (sm *SnapshotMeta) PinSnapshot(ctx context.Context, collectionID int64, nam
 		updated.PinExpireAtMs[pinID] = time.Now().UnixMilli() + ttlSeconds*1000
 	}
 
-	if err := sm.catalog.SaveSnapshot(ctx, updated); err != nil {
+	if err := sm.catalog.Update(ctx, metastore.SaveSnapshot(updated)); err != nil {
 		return 0, 0, err
 	}
 
@@ -1858,7 +1858,7 @@ func (sm *SnapshotMeta) UnpinSnapshot(ctx context.Context, pinID int64) (int64, 
 	updated.PinIds = newPinIds
 	delete(updated.PinExpireAtMs, pinID)
 
-	if err := sm.catalog.SaveSnapshot(ctx, updated); err != nil {
+	if err := sm.catalog.Update(ctx, metastore.SaveSnapshot(updated)); err != nil {
 		return current.GetCollectionId(), current.GetName(), 0, err
 	}
 
@@ -1952,7 +1952,7 @@ func (sm *SnapshotMeta) cleanExpiredPinsForSnapshot(ctx context.Context, snapsho
 		delete(updated.PinExpireAtMs, pid)
 	}
 
-	if err := sm.catalog.SaveSnapshot(ctx, updated); err != nil {
+	if err := sm.catalog.Update(ctx, metastore.SaveSnapshot(updated)); err != nil {
 		mlog.Warn(context.TODO(), "failed to persist expired pin cleanup, will retry",
 			mlog.String("name", current.GetName()), mlog.Err(err))
 		return current, false

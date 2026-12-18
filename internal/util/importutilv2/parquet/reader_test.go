@@ -246,6 +246,11 @@ func (s *ReaderSuite) run(dataType schemapb.DataType, elemType schemapb.DataType
 	res, err := reader.Read()
 	s.NoError(err)
 	checkFn(res, 0, s.numRows)
+	s.Zero(testing.AllocsPerRun(2, func() {
+		res, err = reader.Read()
+	}))
+	s.ErrorIs(err, io.EOF)
+	s.Nil(res)
 }
 
 func (s *ReaderSuite) failRun(dt schemapb.DataType, isDynamic bool) {
@@ -861,7 +866,7 @@ func TestParquetReaderMissingNullableStructArray(t *testing.T) {
 func TestParquetReaderError(t *testing.T) {
 	ctx := context.Background()
 	cm := mocks.NewChunkManager(t)
-	cm.EXPECT().Reader(mock.Anything, mock.Anything).Return(nil, merr.WrapErrImportFailed("read error"))
+	cm.EXPECT().Size(mock.Anything, mock.Anything).Return(int64(0), merr.WrapErrImportFailed("read error"))
 
 	// io error
 	schema := &schemapb.CollectionSchema{
