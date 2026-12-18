@@ -41,6 +41,7 @@
 #include "common/Types.h"
 #include "fmt/core.h"
 #include "glog/logging.h"
+#include "index/ArrayIndexElements.h"
 #include "index/ScalarIndex.h"
 #include "index/ScalarIndexSort.h"
 #include "index/SortedMembership.h"
@@ -203,47 +204,22 @@ template <typename T>
 void
 ScalarIndexSort<T>::BuildWithArrayDataNested(
     const std::vector<FieldDataPtr>& datas) {
-    // calculate total_num_rows_
-    for (const auto& data : datas) {
-        auto n = data->get_num_rows();
-        for (int64_t i = 0; i < n; i++) {
-            if (data->is_valid(i)) {
-                // RawValue maps logical->physical so compact nullable array
-                // FieldData is read correctly (Data()[i] would overrun).
-                total_num_rows_ +=
-                    reinterpret_cast<const Array*>(data->RawValue(i))->length();
-            }
-        }
-    }
-
+    total_num_rows_ = CountNestedElements(datas);
     if (total_num_rows_ == 0) {
-        ThrowInfo(DataIsEmpty, "ScalarIndexSort cannot build null values!");
+        ThrowInfo(DataIsEmpty, "nested sort index has no elements");
     }
-    // IndexStructure::idx_ and idx_to_offsets_ hold element ids as int32.
-    CheckNestedIndexElementCount(total_num_rows_, "ScalarIndexSort");
-
     data_.reserve(total_num_rows_);
-    // all values are valid for nested index because any given slot in a valid_bitset_ denotes one element in a valid row
-    valid_bitset_ = TargetBitmap(total_num_rows_, true);
-    int64_t offset = 0;
-    for (const auto& data : datas) {
-        auto n = data->get_num_rows();
-        for (int64_t i = 0; i < n; i++) {
-            if (!data->is_valid(i)) {
-                continue;
-            }
-            auto* array = reinterpret_cast<const Array*>(data->RawValue(i));
-            auto length = array->length();
-            for (int64_t j = 0; j < length; j++) {
-                data_.emplace_back(
-                    IndexStructure(array->get_data_unchecked<T>(j), offset));
-                offset++;
-            }
+    valid_bitset_ = TargetBitmap(total_num_rows_, false);
+    VisitArrayElements<T>(datas, [&](int64_t id, const T* value) {
+        if (value) {
+            data_.emplace_back(IndexStructure(*value, id));
+            valid_bitset_.set(id);
         }
-    }
+        return true;
+    });
     std::sort(data_.begin(), data_.end());
-    idx_to_offsets_.resize(total_num_rows_);
-    for (size_t i = 0; i < total_num_rows_; ++i) {
+    idx_to_offsets_.assign(total_num_rows_, -1);
+    for (size_t i = 0; i < data_.size(); ++i) {
         idx_to_offsets_[data_[i].idx_] = i;
     }
     idx_to_offsets_ptr_ = idx_to_offsets_.data();

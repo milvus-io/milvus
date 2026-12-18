@@ -339,6 +339,10 @@ DrainFuture(std::future<T>& future) noexcept {
     }
 }
 
+// Some indexes cannot reconstruct the coordinates of an absent column.
+// Skip only on confirmed absence, never on a present column with zero rows.
+enum class MissingFieldPolicy { ReturnEmpty, SkipIndex };
+
 void
 SortBinlogPaths(std::vector<std::string>& paths);
 
@@ -354,7 +358,8 @@ IterateFieldDataFromStorageV2(
     milvus_storage::ArrowFileSystemPtr fs,
     const std::function<void(FieldDataPtr)>& consumer,
     size_t window_bytes = DEFAULT_FIELD_MAX_MEMORY_LIMIT,
-    const std::optional<proto::schema::TypeSchema>& array_type = std::nullopt);
+    const std::optional<proto::schema::TypeSchema>& array_type = std::nullopt,
+    MissingFieldPolicy missing_policy = MissingFieldPolicy::ReturnEmpty);
 
 std::vector<FieldDataPtr>
 GetFieldDatasFromStorageV2(
@@ -364,7 +369,8 @@ GetFieldDatasFromStorageV2(
     DataType element_type,
     int64_t dim,
     milvus_storage::ArrowFileSystemPtr fs,
-    std::optional<proto::schema::TypeSchema> array_type = std::nullopt);
+    std::optional<proto::schema::TypeSchema> array_type = std::nullopt,
+    MissingFieldPolicy missing_policy = MissingFieldPolicy::ReturnEmpty);
 
 std::optional<size_t>
 ReadFieldDataFromManifestInto(const std::string& manifest_path,
@@ -388,7 +394,8 @@ IterateFieldDataFromManifest(
     int64_t read_batch_bytes = 0,
     size_t max_rows = 0,
     size_t offset = 0,
-    std::optional<proto::schema::TypeSchema> array_type = std::nullopt);
+    std::optional<proto::schema::TypeSchema> array_type = std::nullopt,
+    MissingFieldPolicy missing_policy = MissingFieldPolicy::ReturnEmpty);
 
 std::vector<FieldDataPtr>
 GetFieldDatasFromManifest(
@@ -399,7 +406,8 @@ GetFieldDatasFromManifest(
     int64_t dim,
     std::optional<DataType> element_type,
     std::optional<StorageColumnMapping> storage_column_mapping = std::nullopt,
-    std::optional<proto::schema::TypeSchema> array_type = std::nullopt);
+    std::optional<proto::schema::TypeSchema> array_type = std::nullopt,
+    MissingFieldPolicy missing_policy = MissingFieldPolicy::ReturnEmpty);
 
 std::vector<FieldDataPtr>
 GetTextFieldDatasFromManifest(

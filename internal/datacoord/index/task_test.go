@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -852,6 +853,50 @@ func (s *indexTaskSuite) TestEstimateVectorArrayElementCountForAddedNullableStru
 	_, err = estimateVectorArrayElementCountForIndexBuild(current, schema, child)
 	s.ErrorIs(err, errVectorArrayFieldBinlogNotFound)
 	s.False(isMissingVectorArrayFieldOnStaleSchema(fmt.Errorf("other failure"), stale, schema, child))
+}
+
+func (s *indexTaskSuite) TestPrepareJobRequestElementNullableVersionChange() {
+	im := createIndexMetaWithSegment(catalogmocks.NewDataCoordCatalog(s.T()), s.collID, s.partID, s.segID, s.indexID, s.fieldID, s.taskID)
+	job, ok := im.SegmentBuildInfo.Get(s.taskID)
+	s.Require().True(ok)
+	child := &schemapb.FieldSchema{
+		Name: "events[score]", FieldID: s.fieldID,
+		DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64,
+		ElementNullable: true,
+	}
+	handler := meta.NewNMockHandler(s.T())
+	handler.EXPECT().GetCollection(mock.Anything, s.collID).Return(&meta.CollectionInfo{
+		ID: s.collID,
+		Schema: &schemapb.CollectionSchema{
+			StructArrayFields: []*schemapb.StructArrayFieldSchema{
+				{Name: "events", Fields: []*schemapb.FieldSchema{child}},
+			},
+		},
+	}, nil)
+	cm := mocks.NewChunkManager(s.T())
+	cm.EXPECT().RootPath().Return("root")
+	versions := NewIndexEngineVersionManager()
+	it := newIndexBuildTask(job, 1, &meta.Meta{IndexCatalog: im}, im, handler, cm, versions)
+	segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{ID: s.segID, CollectionID: s.collID, PartitionID: s.partID, NumOfRows: 4}}
+	params := []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "BITMAP"}}
+	const minVersion = common.MinScalarIndexVersionForElementNullable
+	for _, version := range []int32{minVersion, minVersion - 1, minVersion} {
+		versions.AddNode(&sessionutil.Session{SessionRaw: sessionutil.SessionRaw{
+			ServerID: 1,
+			ScalarIndexEngineVersion: sessionutil.IndexEngineVersion{
+				CurrentIndexVersion: version, MaximumIndexVersion: version,
+			},
+		}})
+		req, err := it.prepareJobRequest(context.Background(), segment, job, params, "BITMAP")
+		if version < minVersion {
+			s.ErrorIs(err, merr.ErrServiceNotReady)
+			s.Nil(req)
+			continue
+		}
+		s.Require().NoError(err)
+		s.Equal(version, req.GetCurrentScalarIndexVersion())
+		s.True(req.GetField().GetElementNullable())
+	}
 }
 
 func (s *indexTaskSuite) TestPrepareJobRequestUsesNullableStructArrayParentForSubField() {

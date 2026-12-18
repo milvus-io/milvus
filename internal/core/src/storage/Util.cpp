@@ -1629,6 +1629,13 @@ FetchFieldData(ChunkManager* cm, const std::vector<std::string>& remote_files) {
     return field_datas;
 }
 
+static void
+HandleMissingField(int64_t field_id, MissingFieldPolicy policy) {
+    if (policy == MissingFieldPolicy::SkipIndex) {
+        ThrowInfo(DataIsEmpty, "field {} is absent from the segment", field_id);
+    }
+}
+
 namespace {
 
 int64_t
@@ -1681,7 +1688,11 @@ IterateFieldDataFromStorageV2(
     milvus_storage::ArrowFileSystemPtr fs,
     const std::function<void(FieldDataPtr)>& consumer,
     size_t window_bytes,
-    const std::optional<proto::schema::TypeSchema>& array_type) {
+    const std::optional<proto::schema::TypeSchema>& array_type,
+    MissingFieldPolicy missing_policy) {
+    if (remote_files.empty()) {
+        HandleMissingField(field_id, missing_policy);
+    }
     if (!(remote_files.size() > 0)) {
         ThrowInfo(ErrorCode::DataFormatBroken,
                   "[StorageV2] remote files size is 0");
@@ -1740,6 +1751,7 @@ IterateFieldDataFromStorageV2(
     }
 
     if (column_group_id == -1) {
+        HandleMissingField(field_id, missing_policy);
         LOG_INFO(
             "[StorageV2] field {} not found in any column group, return "
             "empty result set",
@@ -1765,6 +1777,7 @@ IterateFieldDataFromStorageV2(
     }
     // field not found, must be newly added field, return empty resultset
     if (col_offset == -1) {
+        HandleMissingField(field_id, missing_policy);
         LOG_INFO(
             "[StorageV2] field {} not found in column group {}, return empty "
             "result set",
@@ -1934,14 +1947,14 @@ IterateFieldDataFromStorageV2(
 }
 
 std::vector<FieldDataPtr>
-GetFieldDatasFromStorageV2(
-    std::vector<std::vector<std::string>>& remote_files,
-    int64_t field_id,
-    DataType data_type,
-    DataType element_type,
-    int64_t dim,
-    milvus_storage::ArrowFileSystemPtr fs,
-    std::optional<proto::schema::TypeSchema> array_type) {
+GetFieldDatasFromStorageV2(std::vector<std::vector<std::string>>& remote_files,
+                           int64_t field_id,
+                           DataType data_type,
+                           DataType element_type,
+                           int64_t dim,
+                           milvus_storage::ArrowFileSystemPtr fs,
+                           std::optional<proto::schema::TypeSchema> array_type,
+                           MissingFieldPolicy missing_policy) {
     std::vector<FieldDataPtr> field_data_list;
     IterateFieldDataFromStorageV2(
         remote_files,
@@ -1954,7 +1967,8 @@ GetFieldDatasFromStorageV2(
             field_data_list.push_back(std::move(field_data));
         },
         DEFAULT_FIELD_MAX_MEMORY_LIMIT,
-        array_type);
+        array_type,
+        missing_policy);
     return field_data_list;
 }
 
@@ -2147,7 +2161,8 @@ IterateFieldDataFromManifest(
     int64_t read_batch_bytes,
     size_t max_rows,
     size_t offset,
-    std::optional<proto::schema::TypeSchema> array_type) {
+    std::optional<proto::schema::TypeSchema> array_type,
+    MissingFieldPolicy missing_policy) {
     AssertInfo(read_batch_bytes >= 0,
                "negative read_batch_bytes: {}",
                read_batch_bytes);
@@ -2180,7 +2195,7 @@ IterateFieldDataFromManifest(
                       field_meta.field_id,
                       ext_field);
         }
-        return;
+        HandleMissingField(field_meta.field_id, missing_policy);
     };
 
     if (field_id_mapping != nullptr) {
@@ -2540,7 +2555,8 @@ GetFieldDatasFromManifest(
     int64_t dim,
     std::optional<DataType> element_type,
     std::optional<StorageColumnMapping> storage_column_mapping,
-    std::optional<proto::schema::TypeSchema> array_type) {
+    std::optional<proto::schema::TypeSchema> array_type,
+    MissingFieldPolicy missing_policy) {
     std::vector<FieldDataPtr> field_datas;
     IterateFieldDataFromManifest(
         manifest_path,
@@ -2556,7 +2572,8 @@ GetFieldDatasFromManifest(
         0,
         0,
         0,
-        std::move(array_type));
+        std::move(array_type),
+        missing_policy);
     return field_datas;
 }
 
@@ -2871,28 +2888,32 @@ CacheRawDataAndFillMissing(const MemFileManagerImplPtr& file_manager,
     // download field data
     auto field_datas = file_manager->CacheRawDataToMemory(config);
 
-    int64_t lack_binlog_rows =
+    const auto expected_rows =
         index::GetValueFromConfig<int64_t>(config, INDEX_NUM_ROWS_KEY)
             .value_or(0);
-    for (auto& field_data : field_datas) {
-        lack_binlog_rows -= field_data->get_num_rows();
+    int64_t decoded_rows = 0;
+    for (const auto& batch : field_datas) {
+        decoded_rows += batch->get_num_rows();
     }
-
+    const auto lack_binlog_rows = expected_rows - decoded_rows;
     const auto& field_schema = file_manager->GetFieldDataMeta().field_schema;
-    if (index::GetValueFromConfig<bool>(config, "is_text_match")
-            .value_or(false) &&
+    if (lack_binlog_rows != 0 &&
         field_schema.data_type() == proto::schema::DataType::Array &&
-        IsStructSubField(field_schema.name()) && lack_binlog_rows != 0) {
+        IsStructSubField(field_schema.name()) &&
+        (field_schema.element_nullable() ||
+         index::GetValueFromConfig<bool>(config, "is_text_match")
+             .value_or(false))) {
         ThrowInfo(DataFormatBroken,
-                  "struct text field {} does not cover every segment row; "
+                  "struct sub-field {} decoded {} of {} segment rows; "
                   "missing row positions are unknown",
-                  field_schema.fieldid());
+                  field_schema.fieldid(),
+                  decoded_rows,
+                  expected_rows);
     }
 
     if (lack_binlog_rows > 0) {
         LOG_INFO("create index lack binlog detected, lack row num: {}",
                  lack_binlog_rows);
-        auto field_schema = file_manager->GetFieldDataMeta().field_schema;
         auto default_value = [&]() -> std::optional<DefaultValueType> {
             if (!field_schema.has_default_value()) {
                 return std::nullopt;
