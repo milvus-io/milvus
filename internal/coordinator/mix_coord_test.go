@@ -34,9 +34,11 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord"
+	internalhttp "github.com/milvus-io/milvus/internal/http"
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/querycoordv2"
 	"github.com/milvus-io/milvus/internal/rootcoord"
+	streamingcoord "github.com/milvus-io/milvus/internal/streamingcoord/server"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/util/dependency"
@@ -163,6 +165,44 @@ func TestMixcoord_EnableActiveStandby(t *testing.T) {
 	assert.NotEqual(t, commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
 	err = core.Stop()
 	assert.NoError(t, err)
+}
+
+func TestMixCoord_StopMarksAbnormalBeforeCleanup(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	core := &mixCoordImpl{
+		ctx:              ctx,
+		cancel:           cancel,
+		streamingCoord:   &streamingcoord.Server{},
+		queryCoordServer: &querycoordv2.Server{},
+		rootcoordServer:  &rootcoord.Core{},
+		session:          &sessionutil.Session{},
+	}
+	checkAbnormal := func() {
+		states, err := core.GetComponentStates(t.Context(), &milvuspb.GetComponentStatesRequest{})
+		require.NoError(t, err)
+		assert.Equal(t, commonpb.StateCode_Abnormal, states.GetState().GetStateCode())
+	}
+	streamStop := mockey.Mock((*streamingcoord.Server).Stop).To(func(*streamingcoord.Server) {
+		checkAbnormal()
+	}).Build()
+	defer streamStop.UnPatch()
+	queryStop := mockey.Mock((*querycoordv2.Server).Stop).Return(nil).Build()
+	defer queryStop.UnPatch()
+	rootStop := mockey.Mock((*rootcoord.Core).Stop).Return(nil).Build()
+	defer rootStop.UnPatch()
+	verifier := mockey.Mock(internalhttp.RegisterManagementVerifier).Return().Build()
+	defer verifier.UnPatch()
+
+	core.UpdateStateCode(commonpb.StateCode_Healthy)
+	core.GracefulStop()
+	assert.Equal(t, commonpb.StateCode_Abnormal, core.GetStateCode())
+
+	core.UpdateStateCode(commonpb.StateCode_Healthy)
+	// Stop must mark the component unhealthy before it reaches GracefulStop.
+	core.posixCleanupCancel = checkAbnormal
+	require.NoError(t, core.Stop())
+	assert.Equal(t, commonpb.StateCode_Abnormal, core.GetStateCode())
 }
 
 // A mixcoord that is still STANDBY when it is stopped never ran initInternal,
