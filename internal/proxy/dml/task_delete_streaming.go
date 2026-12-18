@@ -68,12 +68,38 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 		mlog.Int64("taskID", dt.ID()),
 		mlog.Duration("prepare duration", dt.tr.RecordSpan()))
 
-	resp := streaming.WAL().AppendMessages(ctx, msgs...)
-	if err := unwrapStreamingMutationError(resp, msgs); err != nil {
-		mlog.Warn(ctx, "append messages to wal failed", mlog.Err(err))
-		return err
+	var maxTS uint64
+	for _, wave := range splitMessagesIntoWaves(msgs) {
+		resp := streaming.WAL().AppendMessages(ctx, wave...)
+		if err := unwrapStreamingMutationError(resp, wave); err != nil {
+			mlog.Warn(ctx, "append messages to wal failed", mlog.Err(err))
+			return err
+		}
+		maxTS = max(maxTS, resp.MaxTimeTick())
 	}
-	dt.sessionTS = resp.MaxTimeTick()
+	dt.sessionTS = maxTS
 	dt.count += numRows
 	return nil
+}
+
+// splitMessagesIntoWaves partitions msgs into sequential waves where each wave
+// contains at most one message per vchannel, preserving per-vchannel order.
+// Appending one wave at a time keeps every Delete message an independent
+// autocommit write instead of grouping same-vchannel messages into a WAL txn.
+func splitMessagesIntoWaves(msgs []message.MutableMessage) [][]message.MutableMessage {
+	if len(msgs) == 0 {
+		return nil
+	}
+	vchannelWave := make(map[string]int, len(msgs))
+	var waves [][]message.MutableMessage
+	for _, msg := range msgs {
+		vc := msg.VChannel()
+		waveIdx := vchannelWave[vc]
+		vchannelWave[vc] = waveIdx + 1
+		if waveIdx == len(waves) {
+			waves = append(waves, nil)
+		}
+		waves[waveIdx] = append(waves[waveIdx], msg)
+	}
+	return waves
 }
