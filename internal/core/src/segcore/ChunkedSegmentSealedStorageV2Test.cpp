@@ -6735,10 +6735,10 @@ TEST(LazyManifest, VortexSliceReopensWithAlias) {
     auto* alias_mmap = other->add_type_params();
     alias_mmap->set_key(MMAP_ENABLED_KEY);
     alias_mmap->set_value("false");
-    // Expanding the async alias with a sync sibling forces a Raw group rebind.
     other->mutable_type_params(1)->set_value("async");
-    const auto mapped = Schema::ParseFrom(source);
+    const auto mixed_warmup = Schema::ParseFrom(source);
     other->mutable_type_params(1)->set_value("sync");
+    const auto mapped = Schema::ParseFrom(source);
     mmap->set_value("false");
     const auto in_memory = Schema::ParseFrom(source);
     other->mutable_type_params()->RemoveLast();
@@ -6889,6 +6889,14 @@ TEST(LazyManifest, VortexSliceReopensWithAlias) {
     // Both eager aliases fall back to Raw. Only one requires mmap.
     auto fallback = segment.PinReadState();
     const LoadScope both({text.get(), alias.get()}, {text.get(), alias.get()});
+    // Raw fallback splits the same physical column by warmup policy.
+    auto split = segment.PinReadState();
+    split->Reopen(&ctx, info, mixed_warmup, both);
+    const auto separate = split->TestGetPublishedStateSnapshot()->runtime;
+    EXPECT_TRUE(separate->mmap_field_ids.contains(text));
+    EXPECT_FALSE(separate->mmap_field_ids.contains(alias));
+    EXPECT_FALSE(separate->fields.at(alias)->IsInMultiFieldColumnGroup());
+
     auto grouped = segment.PinReadState();
     grouped->Reopen(&ctx, info, in_memory, both);
     // Both names refer to the same physical values, not a share of the group.
@@ -6931,7 +6939,7 @@ TEST(LazyManifest, VortexSliceReopensWithAlias) {
     EXPECT_TRUE(expanded_raw->mmap_field_ids.contains(alias));
     EXPECT_EQ(fallback->get_field_avg_size(text), avg);
     fallback->Reopen(
-        &ctx, info, mapped, LoadScope({alias.get()}, {alias.get()}));
+        &ctx, info, mixed_warmup, LoadScope({alias.get()}, {alias.get()}));
     const auto single = fallback->TestGetPublishedStateSnapshot()->runtime;
     EXPECT_FALSE(single->mmap_field_ids.contains(alias));
     EXPECT_NE(single->fields.at(alias), shared->fields.at(alias));
