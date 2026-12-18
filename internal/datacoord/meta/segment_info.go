@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"sync"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -51,6 +52,12 @@ type dcSegmentState struct {
 // whole. The shared store may be read directly by other components
 // (QueryCoord, through metacache.MetaView); they see segment protos but never
 // dcState, and must not touch compactionTo.
+//
+// Write-path invariant: all segment mutations MUST go through SegmentsInfo
+// write entry points (PublishSegments/SetSegment, ModifyProto/SetLevel,
+// DropSegment) or bulk recovery followed by RebuildFromStore. Callers MUST NOT
+// bypass SegmentsInfo to mutate the underlying MetaStore directly, or dcState,
+// compactionTo, quota, and secondaryIndexes will drift out of sync.
 type SegmentsInfo struct {
 	// store is the primary proto storage. Self-synchronized.
 	store metacache.MetaStore
@@ -62,8 +69,35 @@ type SegmentsInfo struct {
 	// now segment could be compacted to multiple segments.
 	// It changes together with the segments, while their write holds the
 	// store (see PublishSegments), and is read under store.ViewCollection.
-	compactionTo *typeutil.ConcurrentMap[UniqueID, []UniqueID]
-	quota        collectionQuotaCache
+	compactionTo     *typeutil.ConcurrentMap[UniqueID, []UniqueID]
+	quota            collectionQuotaCache
+	secondaryIndexes segmentSecondaryIndexes
+
+	changeCallbackMu sync.RWMutex
+	changeCallbacks  []func(collectionID UniqueID)
+}
+
+// RegisterSegmentChangeCallback registers fn to be called whenever a segment of
+// a collection is published, modified, dropped, or finishes compacting.
+func (s *SegmentsInfo) RegisterSegmentChangeCallback(fn func(collectionID UniqueID)) {
+	if s == nil || fn == nil {
+		return
+	}
+	s.changeCallbackMu.Lock()
+	s.changeCallbacks = append(s.changeCallbacks, fn)
+	s.changeCallbackMu.Unlock()
+}
+
+func (s *SegmentsInfo) notifyCollectionChanged(collectionID UniqueID) {
+	if s == nil || collectionID <= 0 {
+		return
+	}
+	s.changeCallbackMu.RLock()
+	cbs := s.changeCallbacks
+	s.changeCallbackMu.RUnlock()
+	for _, fn := range cbs {
+		fn(collectionID)
+	}
 }
 
 // SegmentInfo wraps datapb.SegmentInfo and patches some extra info on it
@@ -175,13 +209,15 @@ func (s *SegmentsInfo) watchCollectionQuotaChanges() {
 // empty until each segment happens to be written again.
 func (s *SegmentsInfo) RebuildFromStore() {
 	var compacted []*datapb.SegmentInfo
-	for id, segProto := range s.store.GetAllSegments() {
+	all := s.store.GetAllSegments()
+	for id, segProto := range all {
 		if len(segProto.GetCompactionFrom()) > 0 {
 			compacted = append(compacted, segProto)
 		}
 		s.dcState.Insert(id, newDCSegmentState(segProto))
 	}
 	s.updateCompactionTo(nil, compacted)
+	s.secondaryIndexes.rebuild(all)
 }
 
 // newDCSegmentState seeds the transient state of a segment read back from the
@@ -376,8 +412,10 @@ func (s *SegmentsInfo) DropSegment(segmentID UniqueID) {
 	s.store.ApplySegments(nil, []int64{segmentID}, func() {
 		s.deleteCompactFrom(seg.GetCompactionFrom())
 		s.invalidateQuota(seg, nil)
+		s.secondaryIndexes.update(seg, nil)
 	})
 	s.dcState.Remove(segmentID)
+	s.notifyCollectionChanged(seg.GetCollectionID())
 }
 
 // normalizeSegmentRowCount reconciles a V1/V2 segment's NumOfRows with its
@@ -416,6 +454,7 @@ func (s *SegmentsInfo) PublishSegments(segments []*SegmentInfo) {
 		for i, segment := range protos {
 			s.invalidateQuota(olds[i], segment)
 		}
+		s.secondaryIndexes.updateBatch(olds, protos)
 	})
 	for _, segment := range segments {
 		s.dcState.Insert(segment.GetID(), &dcSegmentState{
@@ -423,6 +462,31 @@ func (s *SegmentsInfo) PublishSegments(segments []*SegmentInfo) {
 			isCompacting:    segment.IsCompacting,
 			lastWrittenTime: segment.LastWrittenTime,
 		})
+	}
+	if len(protos) == 1 {
+		s.notifyCollectionChanged(protos[0].GetCollectionID())
+	} else if len(protos) > 1 {
+		var lastColl UniqueID
+		var notified map[UniqueID]struct{}
+		for i, seg := range protos {
+			collID := seg.GetCollectionID()
+			if i == 0 {
+				lastColl = collID
+				s.notifyCollectionChanged(collID)
+				continue
+			}
+			if collID == lastColl {
+				continue
+			}
+			if notified == nil {
+				notified = map[UniqueID]struct{}{lastColl: {}}
+			}
+			if _, ok := notified[collID]; ok {
+				continue
+			}
+			notified[collID] = struct{}{}
+			s.notifyCollectionChanged(collID)
+		}
 	}
 }
 
@@ -442,7 +506,9 @@ func (s *SegmentsInfo) ModifyProto(segmentID UniqueID, fn func(*datapb.SegmentIn
 			!proto.Equal(seg.GetStats(), cloned.GetStats()) {
 			s.invalidateQuota(seg, cloned)
 		}
+		s.secondaryIndexes.update(seg, cloned)
 	})
+	s.notifyCollectionChanged(cloned.GetCollectionID())
 }
 
 func (s *SegmentsInfo) SetLastWrittenTime(segmentID UniqueID) {
@@ -467,6 +533,11 @@ func (s *SegmentsInfo) SetIsCompacting(segmentID UniqueID, isCompacting bool) {
 	s.updateDCState(segmentID, func(dc *dcSegmentState) {
 		dc.isCompacting = isCompacting
 	})
+	if !isCompacting {
+		if segProto, ok := s.store.GetSegment(segmentID); ok {
+			s.notifyCollectionChanged(segProto.GetCollectionID())
+		}
+	}
 }
 
 func (s *SegmentInfo) IsDeltaLogExists(logID int64) bool {

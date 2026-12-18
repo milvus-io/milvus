@@ -85,6 +85,50 @@ type CollectionInfo struct {
 	UpdateTimestamp  uint64
 	ShardsNum        int32
 	ConsistencyLevel commonpb.ConsistencyLevel
+	// schemaFlags caches immutable schema-derived booleans (external, text-match,
+	// JSON) computed via CacheSchemaFlags on publication.
+	schemaFlags uint8
+}
+
+const (
+	collectionSchemaFlagsCached uint8 = 1 << iota
+	collectionSchemaFlagExternal
+	collectionSchemaFlagHasTextMatch
+	collectionSchemaFlagHasJSON
+)
+
+// CacheSchemaFlags precomputes schema-derived flags for this CollectionInfo
+// snapshot. Callers that construct or replace Schema before publishing the
+// snapshot should call CacheSchemaFlags.
+func (c *CollectionInfo) CacheSchemaFlags() {
+	if c == nil {
+		return
+	}
+	flags := collectionSchemaFlagsCached
+	if c.Schema != nil {
+		if typeutil.IsExternalCollection(c.Schema) {
+			flags |= collectionSchemaFlagExternal
+		}
+		for _, field := range c.Schema.GetFields() {
+			if typeutil.IsTextMatchEnabled(field) {
+				flags |= collectionSchemaFlagHasTextMatch
+			}
+			if typeutil.IsJSONType(field.GetDataType()) {
+				flags |= collectionSchemaFlagHasJSON
+			}
+		}
+		for _, structField := range c.Schema.GetStructArrayFields() {
+			for _, field := range structField.GetFields() {
+				if typeutil.IsTextMatchEnabled(field) {
+					flags |= collectionSchemaFlagHasTextMatch
+				}
+				if typeutil.IsJSONType(field.GetDataType()) {
+					flags |= collectionSchemaFlagHasJSON
+				}
+			}
+		}
+	}
+	c.schemaFlags = flags
 }
 
 // DatabaseInfo is the database metadata RootCoord publishes alongside its
@@ -115,7 +159,56 @@ func (c *CollectionInfo) IsExternal() bool {
 	if c == nil || c.Schema == nil {
 		return false
 	}
+	if c.schemaFlags&collectionSchemaFlagsCached != 0 {
+		return c.schemaFlags&collectionSchemaFlagExternal != 0
+	}
 	return typeutil.IsExternalCollection(c.Schema)
+}
+
+// HasTextMatchField returns true when any field in the collection schema has text match enabled.
+func (c *CollectionInfo) HasTextMatchField() bool {
+	if c == nil || c.Schema == nil {
+		return false
+	}
+	if c.schemaFlags&collectionSchemaFlagsCached != 0 {
+		return c.schemaFlags&collectionSchemaFlagHasTextMatch != 0
+	}
+	for _, field := range c.Schema.GetFields() {
+		if typeutil.IsTextMatchEnabled(field) {
+			return true
+		}
+	}
+	for _, structField := range c.Schema.GetStructArrayFields() {
+		for _, field := range structField.GetFields() {
+			if typeutil.IsTextMatchEnabled(field) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// HasJSONField returns true when any field in the collection schema has JSON data type.
+func (c *CollectionInfo) HasJSONField() bool {
+	if c == nil || c.Schema == nil {
+		return false
+	}
+	if c.schemaFlags&collectionSchemaFlagsCached != 0 {
+		return c.schemaFlags&collectionSchemaFlagHasJSON != 0
+	}
+	for _, field := range c.Schema.GetFields() {
+		if typeutil.IsJSONType(field.GetDataType()) {
+			return true
+		}
+	}
+	for _, structField := range c.Schema.GetStructArrayFields() {
+		for _, field := range structField.GetFields() {
+			if typeutil.IsJSONType(field.GetDataType()) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // MetaView is the read-only view over the metacache, used by components

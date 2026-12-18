@@ -117,8 +117,52 @@ func (policy *StorageVersionUpgradePolicy) Trigger(ctx context.Context) (map[Com
 		return map[CompactionTriggerType][]view.CompactionView{TriggerTypeStorageVersionUpgrade: nil}, nil
 	}
 
-	collections := policy.meta.CollectionsForPreparation(ctx)
+	targetVersion := policy.targetVersion()
+	versionEnabled := paramtable.Get().DataCoordCfg.StorageVersionCompactionEnabled.GetAsBool()
+	formatEnabled := paramtable.Get().DataCoordCfg.StorageFormatCompactionEnabled.GetAsBool()
+
 	views := make([]view.CompactionView, 0)
+	if !formatEnabled && versionEnabled && targetVersion == storage.StorageV3 {
+		collIDs := policy.meta.Segments.GetLegacyStorageVersionCollectionIDs()
+		for _, collID := range collIDs {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if policy.currentCount >= maxCount {
+				break
+			}
+			rawColl := policy.meta.GetCollection(collID)
+			if rawColl == nil || !rawColl.IsCreated() {
+				continue
+			}
+			collection, err := policy.meta.CollectionForPreparation(ctx, rawColl)
+			if err != nil {
+				mlog.Debug(ctx, "collection schema target is not ready for compaction planning", mlog.FieldCollectionID(collID), mlog.Err(err))
+				continue
+			}
+			if collection == nil {
+				continue
+			}
+			if policy.meta.IsCollectionCompactionBlocked(collection.ID) {
+				mlog.Info(ctx, "skip storage version compaction for collection due to unloaded protected snapshot RefIndex",
+					mlog.FieldCollectionID(collection.ID))
+				continue
+			}
+			collectionViews, err := policy.TriggerOneCollection(ctx, collection.ID, maxCount)
+			if err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return nil, ctxErr
+				}
+				// not throw this error because no need to fail because of one collection
+				mlog.Warn(ctx, "fail to trigger storage version compaction", mlog.FieldCollectionID(collection.ID), mlog.Err(err))
+				continue
+			}
+			views = append(views, collectionViews...)
+		}
+		return map[CompactionTriggerType][]view.CompactionView{TriggerTypeStorageVersionUpgrade: views}, nil
+	}
+
+	collections := policy.meta.CollectionsForPreparation(ctx)
 	for _, collection := range collections {
 		if err := ctx.Err(); err != nil {
 			return nil, err

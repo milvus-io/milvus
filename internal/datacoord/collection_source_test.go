@@ -37,10 +37,12 @@ import (
 
 func TestServerHandler_GetCollectionReadsSource(t *testing.T) {
 	ms := metacache.NewMetaStore(nil)
-	live := &meta.CollectionInfo{ID: 1}
-	dropping := &meta.CollectionInfo{ID: 2, State: etcdpb.CollectionState_CollectionDropping}
-	ms.PutCollection(live)
-	ms.PutCollection(dropping)
+	ms.PutCollection(&meta.CollectionInfo{ID: 1})
+	ms.PutCollection(&meta.CollectionInfo{ID: 2, State: etcdpb.CollectionState_CollectionDropping})
+	live, ok := ms.GetCollection(1)
+	require.True(t, ok)
+	dropping, ok := ms.GetCollection(2)
+	require.True(t, ok)
 	h := newServerHandler(&Server{meta: &meta.Meta{MetaStore: ms}})
 
 	tests := []struct {
