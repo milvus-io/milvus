@@ -20,7 +20,7 @@ class ThreeValuedLogicOp {
  public:
     static void
     Not(const ColumnVectorPtr& left) {
-        auto* data = static_cast<uint64_t*>(left->GetRawData());
+        auto* data = static_cast<uint64_t*>(left->MutableRawData());
         if (left->GetValidityKind() == ValidityKind::AllValid) {
             TargetBitmapView(data, left->size()).flip();
             return;
@@ -58,8 +58,8 @@ class ThreeValuedLogicOp {
             const ColumnVector& right,
             bool null_rejecting) {
         AssertInfo(left.size() == right.size(), "bitmap sizes differ");
-        auto* dst = static_cast<uint64_t*>(left.GetRawData());
-        const auto* rhs = static_cast<const uint64_t*>(right.GetRawData());
+        auto* dst = static_cast<uint64_t*>(left.MutableRawData());
+        const auto* rhs = right.BitmapWords();
         if (left.GetValidityKind() == ValidityKind::AllValid &&
             right.GetValidityKind() == ValidityKind::AllValid) {
             for (size_t i = 0; i < WordCount(left); ++i) {

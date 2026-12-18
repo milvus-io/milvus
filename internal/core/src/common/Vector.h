@@ -143,6 +143,14 @@ class ColumnVector final : public SimpleVector {
         SetValidity(std::move(validity));
     }
 
+    ColumnVector(std::shared_ptr<const TargetBitmap> posting,
+                 BitmapValidity validity)
+        : SimpleVector(DataType::INT8, posting->size()),
+          is_bitmap_(true),
+          posting_(std::move(posting)) {
+        SetValidity(std::move(validity));
+    }
+
     ColumnVector(FieldDataPtr&& value,
                  TargetBitmap&& valid_bitmap,
                  size_t null_count)
@@ -195,7 +203,7 @@ class ColumnVector final : public SimpleVector {
     void
     SetValueAt(size_t index, const T& value) {
         AssertInfo(index < length_, "SetValueAt index out of range");
-        *(reinterpret_cast<T*>(values_->Data()) + index) = value;
+        *(reinterpret_cast<T*>(GetRawData()) + index) = value;
     }
 
     void
@@ -232,8 +240,31 @@ class ColumnVector final : public SimpleVector {
                                : validity_->kind == ValidityKind::AllValid;
     }
 
-    void*
+    const uint64_t*
+    BitmapWords() const {
+        return posting_ ? posting_->data()
+                        : static_cast<const uint64_t*>(values_->Data());
+    }
+
+    // Read-only pointers (including BitmapWords) are valid until the next
+    // mutation or detach. Writers must have exclusive access to this column.
+    const void*
     GetRawData() const {
+        return posting_ ? posting_->data() : values_->Data();
+    }
+
+    void*
+    GetRawData() {
+        return MutableRawData();
+    }
+
+    void*
+    MutableRawData() {
+        if (posting_) {
+            values_ = std::make_shared<FieldBitsetImpl<uint8_t>>(
+                DataType::INT8, posting_->clone());
+            posting_.reset();
+        }
         return values_->Data();
     }
 
@@ -274,9 +305,15 @@ class ColumnVector final : public SimpleVector {
     }
 
     template <typename As>
-    As*
+    const As*
     RawAsValues() const {
-        return reinterpret_cast<As*>(values_->Data());
+        return static_cast<const As*>(GetRawData());
+    }
+
+    template <typename As>
+    As*
+    RawAsValues() {
+        return static_cast<As*>(MutableRawData());
     }
 
     bool
@@ -335,6 +372,8 @@ class ColumnVector final : public SimpleVector {
                    static_cast<int>(type()),
                    static_cast<int>(other.type()));
 
+        AssertInfo(!is_bitmap_ && !other.is_bitmap_,
+                   "Cannot append bitmap vectors");
         auto old_size = length_;
         values_->FillFieldData(other.GetRawData(), other.size());
 
@@ -388,8 +427,7 @@ class ColumnVector final : public SimpleVector {
             return true;
         }
 
-        const uint64_t* data =
-            reinterpret_cast<const uint64_t*>(values_->Data());
+        const uint64_t* data = BitmapWords();
 
         const size_t num_full_words = len / 64;
         const size_t tail_bits = len % 64;
@@ -428,8 +466,7 @@ class ColumnVector final : public SimpleVector {
             return true;
         }
 
-        const uint64_t* data =
-            reinterpret_cast<const uint64_t*>(values_->Data());
+        const uint64_t* data = BitmapWords();
 
         const size_t num_full_words = len / 64;
         const size_t tail_bits = len % 64;
@@ -473,6 +510,7 @@ class ColumnVector final : public SimpleVector {
     std::optional<BitmapValidity> validity_;
     bool is_bitmap_;  // TODO: remove the field after implementing BitmapVector
     FieldDataPtr values_;
+    std::shared_ptr<const TargetBitmap> posting_;
     TargetBitmap valid_values_;  // false means the value is null
 };
 

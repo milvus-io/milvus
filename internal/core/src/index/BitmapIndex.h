@@ -111,6 +111,23 @@ class BitmapIndex : public ScalarIndex<T> {
     TargetBitmap
     IsNotNull() override;
 
+    std::shared_ptr<const TargetBitmap>
+    SharedPosting(const T& value) const override {
+        AssertInfo(is_built_, "index has not been built");
+        if (!is_mmap_ && build_mode_ == BitmapIndexBuildMode::BITSET) {
+            auto it = FindPosting(*bitsets_, value);
+            if (it != bitsets_->end()) {
+                return {bitsets_, &it->second};
+            }
+        } else if (single_posting_covers_valid_rows_) {
+            const auto& postings = is_mmap_ ? bitmap_info_map_ : data_;
+            if (FindPosting(postings, value) != postings.end()) {
+                return valid_bitset_;
+            }
+        }
+        return nullptr;
+    }
+
     std::optional<BitmapValidity>
     SharedValidity() const override {
         AssertInfo(is_built_, "index has not been built");
@@ -170,12 +187,12 @@ class BitmapIndex : public ScalarIndex<T> {
             }
         } else {
             // bitsets_: map<T, TargetBitmap>
-            size_t num_entries = bitsets_.size();
+            size_t num_entries = bitsets_->size();
             if (num_entries > 0) {
-                size_t bitset_bytes = bitsets_.begin()->second.size_in_bytes();
+                size_t bitset_bytes = bitsets_->begin()->second.size_in_bytes();
                 total += num_entries * bitset_bytes;
                 if constexpr (std::is_same_v<T, std::string>) {
-                    for (const auto& [key, bitset] : bitsets_) {
+                    for (const auto& [key, bitset] : *bitsets_) {
                         total += key.capacity();
                     }
                 } else {
@@ -267,7 +284,7 @@ class BitmapIndex : public ScalarIndex<T> {
                             }
                         }
                     } else {
-                        for (const auto& [key, bitset] : bitsets_) {
+                        for (const auto& [key, bitset] : *bitsets_) {
                             if (matcher(key)) {
                                 res |= bitset;
                             }
@@ -313,7 +330,7 @@ class BitmapIndex : public ScalarIndex<T> {
                 }
             }
         } else {
-            for (const auto& [key, bitset] : bitsets_) {
+            for (const auto& [key, bitset] : *bitsets_) {
                 if (matcher(key)) {
                     res |= bitset;
                 }
@@ -332,7 +349,7 @@ class BitmapIndex : public ScalarIndex<T> {
         if (build_mode_ == BitmapIndexBuildMode::ROARING) {
             return data_.size();
         } else {
-            return bitsets_.size();
+            return bitsets_->size();
         }
     }
 
@@ -466,7 +483,8 @@ class BitmapIndex : public ScalarIndex<T> {
     bool single_posting_covers_valid_rows_{false};
     BitmapIndexBuildMode build_mode_{BitmapIndexBuildMode::ROARING};
     std::map<T, roaring::Roaring> data_;
-    std::map<T, TargetBitmap> bitsets_;
+    std::shared_ptr<std::map<T, TargetBitmap>> bitsets_{
+        std::make_shared<std::map<T, TargetBitmap>>()};
     bool is_mmap_{false};
     bool is_nested_index_{false};
     char* mmap_data_;
