@@ -19,8 +19,6 @@ package cmek
 import (
 	"context"
 	"fmt"
-	"os"
-	"path/filepath"
 	"plugin"
 	"strconv"
 	"testing"
@@ -45,101 +43,9 @@ import (
 const (
 	fixtureFieldName  = "scalar_value"
 	fixtureVectorName = "embedding"
-	fixturePrimaryKey = "id"
 	fixtureVectorDim  = 4
 	fixtureRowCount   = 2048
-	fixturePluginEnv  = "MILVUS_CMEK_FIXTURE_DIR"
 )
-
-var (
-	fixtureGoPluginPath     string
-	fixtureGoPluginRacePath string
-	fixtureCppPluginPath    string
-)
-
-func TestMain(m *testing.M) {
-	tmpDir, err := os.MkdirTemp("", "milvus-cmek-fixture-")
-	if err != nil {
-		_, _ = fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
-	}
-
-	cmekDir, err := filepath.Abs(".")
-	if err != nil {
-		_, _ = fmt.Fprintln(os.Stderr, err)
-		_ = os.RemoveAll(tmpDir)
-		os.Exit(1)
-	}
-	repoRoot, err := filepath.Abs(filepath.Join(cmekDir, "../../../"))
-	if err != nil {
-		_, _ = fmt.Fprintln(os.Stderr, err)
-		_ = os.RemoveAll(tmpDir)
-		os.Exit(1)
-	}
-	fixtureDir := os.Getenv(fixturePluginEnv)
-	if fixtureDir == "" {
-		fixtureDir = filepath.Join(repoRoot, "bin", "cmek-fixtures")
-	}
-	fixtureGoPluginPath, fixtureGoPluginRacePath, fixtureCppPluginPath, err = fixturePluginPaths(fixtureDir)
-	if err != nil {
-		_, _ = fmt.Fprintln(os.Stderr, err)
-		_ = os.RemoveAll(tmpDir)
-		os.Exit(1)
-	}
-
-	if err := configureFixtureConfig(tmpDir, repoRoot, fixtureGoPluginPath, fixtureCppPluginPath); err != nil {
-		_, _ = fmt.Fprintln(os.Stderr, err)
-		_ = os.RemoveAll(tmpDir)
-		os.Exit(1)
-	}
-	if _, err := os.Stat(filepath.Join(os.Getenv("MILVUSCONF"), "hook.yaml")); err != nil { //nolint:gosec // MILVUSCONF is the test-owned fixture directory.
-		_, _ = fmt.Fprintln(os.Stderr, "fixture hook config is not visible:", err)
-		os.Exit(1)
-	}
-
-	code := m.Run()
-	_ = os.RemoveAll(tmpDir)
-	os.Exit(code)
-}
-
-func configureFixtureConfig(tmpDir, repoRoot, goPluginPath, cppPluginPath string) error {
-	configDir := filepath.Join(tmpDir, "configs")
-	if err := os.Mkdir(configDir, 0o755); err != nil {
-		return fmt.Errorf("create fixture config directory: %w", err)
-	}
-
-	for _, configFile := range []string{"milvus.yaml", "glog.conf"} {
-		defaultConfig, err := os.ReadFile(filepath.Join(repoRoot, "configs", configFile))
-		if err != nil {
-			return fmt.Errorf("read default %s: %w", configFile, err)
-		}
-		if err := os.WriteFile(filepath.Join(configDir, configFile), defaultConfig, 0o600); err != nil { //nolint:gosec // configFile is selected from a fixed test-owned list.
-			return fmt.Errorf("write fixture %s: %w", configFile, err)
-		}
-	}
-
-	hookConfig := fmt.Sprintf("cipherPlugin:\n  soPathGo: %q\n  soPathCpp: %q\n", goPluginPath, cppPluginPath)
-	if err := os.WriteFile(filepath.Join(configDir, "hook.yaml"), []byte(hookConfig), 0o600); err != nil {
-		return fmt.Errorf("write fixture hook config: %w", err)
-	}
-	return os.Setenv("MILVUSCONF", configDir)
-}
-
-func fixturePluginPaths(directory string) (string, string, string, error) {
-	goPlugin := filepath.Join(directory, "libGoCipherPlugin.so")
-	goRacePlugin := filepath.Join(directory, "libGoCipherPluginRace.so")
-	cppPlugin := filepath.Join(directory, "libCipherPlugin.so")
-	for _, artifact := range []string{goPlugin, goRacePlugin, cppPlugin} {
-		info, err := os.Stat(artifact) //nolint:gosec // The path selects test-only artifacts built by the repository target.
-		if err != nil {
-			return "", "", "", fmt.Errorf("CMEK fixture artifact %s is unavailable; run make build-cmek-fixtures: %w", artifact, err)
-		}
-		if !info.Mode().IsRegular() {
-			return "", "", "", fmt.Errorf("CMEK fixture artifact %s is not a regular file; run make build-cmek-fixtures", artifact)
-		}
-	}
-	return goPlugin, goRacePlugin, cppPlugin, nil
-}
 
 func TestFixtureGoPluginABI(t *testing.T) {
 	loaded, err := plugin.Open(testGoPluginPath())
@@ -222,8 +128,8 @@ func (s *scalarIndexSuite) setup(c campaign) {
 	s.Require().NoError(merr.CheckRPCCall(describe, err))
 	s.Require().NotEmpty(describe.GetDbID())
 	s.ezID = describe.GetDbID()
-	s.Require().Equal(strconv.FormatInt(s.ezID, 10), propertyValue(describe.GetProperties(), common.EncryptionEzIDKey))
-	s.Require().Equal("fixture-root-key", propertyValue(describe.GetProperties(), common.EncryptionRootKeyKey))
+	s.Require().Equal(strconv.FormatInt(s.ezID, 10), PropertyValue(describe.GetProperties(), common.EncryptionEzIDKey))
+	s.Require().Equal("fixture-root-key", PropertyValue(describe.GetProperties(), common.EncryptionRootKeyKey))
 }
 
 func (s *scalarIndexSuite) tearDown() {
@@ -244,7 +150,7 @@ func (s *scalarIndexSuite) runCell(cell scalarCell) {
 	schema := &schemapb.CollectionSchema{
 		Name: collectionName,
 		Fields: []*schemapb.FieldSchema{
-			{FieldID: 100, Name: fixturePrimaryKey, IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
+			{FieldID: 100, Name: FixturePrimaryKey, IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
 			{FieldID: fieldID, Name: fixtureFieldName, DataType: cell.dataType},
 			{
 				FieldID: 102, Name: fixtureVectorName, DataType: schemapb.DataType_FloatVector,
@@ -276,8 +182,8 @@ func (s *scalarIndexSuite) runCell(cell scalarCell) {
 		DbName: s.dbName, CollectionName: collectionName,
 	})
 	s.Require().NoError(merr.CheckRPCCall(describeCollection, err))
-	s.Require().Equal(strconv.FormatInt(s.ezID, 10), propertyValue(describeCollection.GetProperties(), common.EncryptionEzIDKey))
-	s.Require().Equal(strconv.FormatInt(s.ezID, 10), propertyValue(describeCollection.GetSchema().GetProperties(), common.EncryptionEzIDKey))
+	s.Require().Equal(strconv.FormatInt(s.ezID, 10), PropertyValue(describeCollection.GetProperties(), common.EncryptionEzIDKey))
+	s.Require().Equal(strconv.FormatInt(s.ezID, 10), PropertyValue(describeCollection.GetSchema().GetProperties(), common.EncryptionEzIDKey))
 	defer s.cleanupCollection(collectionName)
 
 	primaryKeys := make([]int64, fixtureRowCount)
@@ -285,7 +191,7 @@ func (s *scalarIndexSuite) runCell(cell scalarCell) {
 		primaryKeys[i] = int64(i)
 	}
 	fields := []*schemapb.FieldData{
-		newInt64FieldData(fixturePrimaryKey, primaryKeys),
+		newInt64FieldData(FixturePrimaryKey, primaryKeys),
 		cell.data(fixtureFieldName, fixtureRowCount),
 		integration.NewFloatVectorFieldData(fixtureVectorName, fixtureRowCount, fixtureVectorDim),
 	}
@@ -452,15 +358,6 @@ func (s *scalarIndexSuite) cleanupCollection(collectionName string) {
 		DbName: s.dbName, CollectionName: collectionName,
 	})
 	s.NoError(merr.CheckRPCCall(status, err))
-}
-
-func propertyValue(properties []*commonpb.KeyValuePair, key string) string {
-	for _, property := range properties {
-		if property.GetKey() == key {
-			return property.GetValue()
-		}
-	}
-	return ""
 }
 
 func newInt64FieldData(fieldName string, values []int64) *schemapb.FieldData {

@@ -24,17 +24,15 @@ import (
 	"github.com/stretchr/testify/suite"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/tests/integration/cmek/inspector"
 )
 
 type RawDataV2Suite struct {
-	rawDataSuite
+	RawDataSuite
 }
 
 func (s *RawDataV2Suite) SetupSuite() {
-	s.setupRawData(2)
+	s.SetupRawData(2)
 }
 
 func (s *RawDataV2Suite) TestRawScalar() {
@@ -58,32 +56,16 @@ func (s *RawDataV2Suite) runRawDataCampaign(c rawDataCampaign) {
 	defer cancel()
 	description, segments := s.prepareRawDataCampaign(ctx, c)
 	collection, collectionID := description.GetCollectionName(), description.GetCollectionID()
-	s.inspectRawObjects(ctx, segments, collectionID)
+	s.InspectRawObjects(ctx, segments, collectionID)
 	s.assertNoPhysicalVectorIndex(ctx, segments, description.GetSchema())
-	release, err := s.Cluster.MilvusClient.ReleaseCollection(ctx, &milvuspb.ReleaseCollectionRequest{DbName: s.dbName, CollectionName: collection})
+	release, err := s.Cluster.MilvusClient.ReleaseCollection(ctx, &milvuspb.ReleaseCollectionRequest{DbName: s.DBName, CollectionName: collection})
 	s.Require().NoError(merr.CheckRPCCall(release, err))
 	s.CheckCollectionCacheReleased(collectionID)
-	load, err := s.Cluster.MilvusClient.LoadCollection(ctx, &milvuspb.LoadCollectionRequest{DbName: s.dbName, CollectionName: collection, ReplicaNumber: 1, LoadFields: c.loadFields})
+	load, err := s.Cluster.MilvusClient.LoadCollection(ctx, &milvuspb.LoadCollectionRequest{DbName: s.DBName, CollectionName: collection, ReplicaNumber: 1, LoadFields: c.LoadFields})
 	s.Require().NoError(merr.CheckRPCCall(load, err))
-	s.WaitForLoadWithDB(ctx, s.dbName, collection)
-	s.assertLoadedFields(ctx, collectionID, requestedFieldIDs(description.GetSchema(), c.loadFields))
-	s.assertRawLoadedSegments(ctx, collectionID, segments)
+	s.WaitForLoadWithDB(ctx, s.DBName, collection)
+	s.assertLoadedFields(ctx, collectionID, RequestedFieldIDs(description.GetSchema(), c.LoadFields))
+	s.AssertRawLoadedSegments(ctx, collectionID, segments)
 	s.assertRawDataOracle(ctx, collection, c)
 	s.assertNoPhysicalVectorIndex(ctx, segments, description.GetSchema())
-}
-
-func (s *rawDataSuite) inspectRawObjects(ctx context.Context, segments []*datapb.SegmentInfo, collectionID int64) {
-	objects, err := inspector.LocateRawDataV2(s.Cluster.RootPath(), segments)
-	s.Require().NoError(err)
-	s.Require().NotEmpty(objects)
-	reader := inspector.ObjectReader{ChunkManager: s.Cluster.ChunkManager}
-	for _, object := range objects {
-		raw, readErr := reader.Read(ctx, inspector.Object{Path: object.Path})
-		s.Require().NoError(readErr, "collection=%d segment=%d field=%d path=%s storage_version=%d",
-			object.CollectionID, object.SegmentID, object.FieldID, object.Path, object.StorageVersion)
-		_, inspectErr := inspector.InspectEncryptedParquet(raw, s.ezID, collectionID)
-		s.Require().NoError(inspectErr,
-			"collection=%d segment=%d field=%d path=%s storage_version=%d",
-			object.CollectionID, object.SegmentID, object.FieldID, object.Path, object.StorageVersion)
-	}
 }

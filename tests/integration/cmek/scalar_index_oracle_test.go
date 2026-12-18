@@ -42,14 +42,14 @@ func (s *scalarIndexSuite) assertOracle(cell scalarCell, collectionName string) 
 	expr := cell.expr(fixtureFieldName)
 	response, err := s.Cluster.MilvusClient.Query(ctx, &milvuspb.QueryRequest{
 		DbName: s.dbName, CollectionName: collectionName, Expr: expr,
-		OutputFields:     []string{fixturePrimaryKey},
+		OutputFields:     []string{FixturePrimaryKey},
 		ConsistencyLevel: commonpb.ConsistencyLevel_Strong,
 	})
 	s.Require().NoError(merr.CheckRPCCall(response, err))
 
 	actual := make(map[int64]struct{})
 	for _, field := range response.GetFieldsData() {
-		if field.GetFieldName() != fixturePrimaryKey {
+		if field.GetFieldName() != FixturePrimaryKey {
 			continue
 		}
 		for _, id := range field.GetScalars().GetLongData().GetData() {

@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/bytedance/mockey"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -139,6 +140,33 @@ func TestQueryViewCollectionRuntimeManager_AcquireClassifiesRetryability(t *test
 		assert.False(t, retryable)
 		require.ErrorIs(t, err, merr.ErrCollectionNotFound)
 	})
+}
+
+func TestQueryViewCollectionRuntimePutOrRefErrors(t *testing.T) {
+	view := qviews.NewQueryViewAtQueryNode(&viewpb.QueryViewMeta{CollectionId: 1, LoadInfoVersion: 7}, &viewpb.QueryViewOfQueryNode{}).(*qviews.QueryViewAtQueryNode)
+	for _, tc := range []struct {
+		name      string
+		err       error
+		retryable bool
+	}{
+		{"key unavailable", merr.WrapErrServiceUnavailableMsg("key unavailable"), true},
+		{"service not ready", merr.WrapErrServiceNotReadyMsg("service not ready"), true},
+		{"native initialization", merr.WrapErrSegcoreMsg("invalid index metadata"), false},
+		{"invalid parameter", merr.ErrParameterInvalid, false},
+		{"unavailable marked as input", merr.WrapErrAsInputError(merr.ErrServiceUnavailable), false},
+		{"plain error", errors.New("native initialization failed"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			collection := &fakeQVCollectionManager{err: tc.err}
+			manager := newTestQueryViewCollectionRuntimeManager(&fakeQVLoadMetadataProvider{}, collection, mockQueryViewSchemaClient(t))
+			guard, retryable, err := manager.Acquire(t.Context(), view)
+			require.Equal(t, 1, collection.putCount)
+			require.ErrorIs(t, err, tc.err)
+			require.Equal(t, tc.retryable, retryable)
+			require.Nil(t, guard)
+			require.Empty(t, manager.collections)
+		})
+	}
 }
 
 // Patch points use mockey so requests are checked at the streaming boundary.
