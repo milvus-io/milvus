@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/pprof"
+	"sync/atomic"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -16,39 +17,80 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-var errStopTimeout = errors.New("stop timeout")
+const defaultDumpPprofTimeout = 3 * time.Second
 
-// exitWhenStopTimeout stops a component with timeout and exit progress when timeout.
+var (
+	errStopTimeout   = errors.New("stop timeout")
+	dumpPprofTimeout = defaultDumpPprofTimeout
+	dumpPprofRunning atomic.Bool
+	forceExit        = os.Exit
+)
+
+// exitWhenStopTimeout forces an exit only if stop is still pending after diagnostics.
 func exitWhenStopTimeout(stop func() error, timeout time.Duration) error {
-	err := stopWithTimeout(stop, timeout)
-	if errors.Is(err, errStopTimeout) {
-		start := time.Now()
-		dumpPprof()
-		mlog.Info(context.TODO(), "stop progress timeout, force exit",
+	future, err := stopWithTimeout(stop, timeout)
+	if !errors.Is(err, errStopTimeout) {
+		return err
+	}
+
+	start := time.Now()
+	stopped, dumpCompleted := waitForStop(future, dumpPprofTimeout, startDumpPprofAsync())
+	if stopped {
+		stopErr := future.Err()
+		mlog.Info(context.TODO(), "stop finished during timeout diagnostics",
 			mlog.FieldComponent(paramtable.GetRole()),
 			mlog.Duration("cost", time.Since(start)),
-			mlog.Err(err))
-		sessionutil.RevokeLeasesBeforeExit(time.Second)
-		mlog.Cleanup()
-		os.Exit(1)
+			mlog.Err(stopErr))
+		return errors.Wrap(stopErr, "failed to stop component")
 	}
+
+	mlog.Info(context.TODO(), "stop progress timeout, force exit",
+		mlog.FieldComponent(paramtable.GetRole()),
+		mlog.Duration("cost", time.Since(start)),
+		mlog.Bool("dumpCompleted", dumpCompleted),
+		mlog.Err(err))
+	sessionutil.RevokeLeasesBeforeExit(time.Second)
+	mlog.Cleanup()
+	forceExit(1)
 	return err
 }
 
-// stopWithTimeout stops a component with timeout.
-func stopWithTimeout(stop func() error, timeout time.Duration) error {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-
+func stopWithTimeout(stop func() error, timeout time.Duration) (*conc.Future[struct{}], error) {
 	future := conc.Go(func() (struct{}, error) {
 		return struct{}{}, stop()
 	})
+	if stopped, _ := waitForStop(future, timeout, nil); !stopped {
+		return future, errStopTimeout
+	}
+	return future, errors.Wrap(future.Err(), "failed to stop component")
+}
+
+func waitForStop(future *conc.Future[struct{}], timeout time.Duration, dumpDone <-chan struct{}) (stopped, dumpCompleted bool) {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
 	case <-future.Inner():
-		return errors.Wrap(future.Err(), "failed to stop component")
-	case <-ctx.Done():
-		return errStopTimeout
+	case <-dumpDone:
+		dumpCompleted = true
+	case <-timer.C:
 	}
+	// Recheck without blocking: select may have picked another ready case.
+	return future.Done(), dumpCompleted
+}
+
+func startDumpPprofAsync() <-chan struct{} {
+	// All components clean and write the same directory. If a dump is already
+	// running, wait only for this component's stop or its diagnostic deadline.
+	if !dumpPprofRunning.CompareAndSwap(false, true) {
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer dumpPprofRunning.Store(false)
+		dumpPprof()
+	}()
+	return done
 }
 
 // profileType defines the structure for each type of profile to be collected
