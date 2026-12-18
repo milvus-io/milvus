@@ -27,9 +27,10 @@
 #include <fstream>
 #include <functional>
 #include <optional>
-#include <stdexcept>
 #include <string>
 #include <thread>
+
+#include "common/EasyAssert.h"
 
 namespace milvus::exec::rrtest {
 class ComputeCheckpoint {
@@ -52,7 +53,8 @@ class ComputeCheckpoint {
             return std::nullopt;
         int64_t expected_nq = 0, expires = 0;
         if (!(config >> expected_nq >> expires))
-            throw std::runtime_error("Malformed T14 native checkpoint config");
+            ThrowInfo(ErrorCode::ConfigInvalid,
+                      "Malformed T14 native checkpoint config");
         auto now = std::chrono::system_clock::to_time_t(
             std::chrono::system_clock::now());
         if (expected_nq != nq || expires <= now)
@@ -64,8 +66,8 @@ class ComputeCheckpoint {
             if (mode != "hybrid" || span.size() != 16 ||
                 span == "0000000000000000" ||
                 span.find_first_not_of("0123456789abcdef") != std::string::npos)
-                throw std::runtime_error(
-                    "Invalid hybrid checkpoint or branch span");
+                ThrowInfo(ErrorCode::ConfigInvalid,
+                          "Invalid hybrid checkpoint or branch span");
         }
         return ComputeCheckpoint(
             root,
@@ -91,7 +93,8 @@ class ComputeCheckpoint {
                 return;
             }
             if (std::chrono::steady_clock::now() >= deadline_)
-                throw std::runtime_error("T14 native checkpoint lease expired");
+                ThrowInfo(ErrorCode::ConfigInvalid,
+                          "T14 native checkpoint lease expired");
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
     }
@@ -118,7 +121,8 @@ class ComputeCheckpoint {
         const auto temporary = path + ".tmp";
         std::ofstream out(temporary, std::ios::trunc);
         if (!out)
-            throw std::runtime_error("Cannot write T14 native evidence");
+            ThrowInfo(ErrorCode::FileOpenFailed,
+                      "Cannot write T14 native evidence");
         out << "{\"branch\":\"" << branch_ << "\",";
         out << "\"trace_id\":\"" << trace_ << "\",\"segment_id\":" << segment_
             << ",\"position\":\"between_vector_batches\",\"completed_queries\":"
@@ -127,7 +131,8 @@ class ComputeCheckpoint {
             << ",\"canceled\":" << (canceled ? "true" : "false") << "}\n";
         out.close();
         if (!out)
-            throw std::runtime_error("Cannot flush T14 native evidence");
+            ThrowInfo(ErrorCode::FileWriteFailed,
+                      "Cannot flush T14 native evidence");
         std::filesystem::rename(temporary, path);
     }
     std::string trace_, prefix_;
