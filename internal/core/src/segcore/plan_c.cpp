@@ -161,6 +161,12 @@ GetMetricType(CSearchPlan plan) {
 }
 
 bool
+HasGroupBy(CSearchPlan plan) {
+    auto search_plan = static_cast<milvus::query::Plan*>(plan);
+    return search_plan->plan_node_->search_info_.has_group_by();
+}
+
+bool
 HasTargetEntries(CSearchPlan plan) {
     auto search_plan = static_cast<milvus::query::Plan*>(plan);
     return !search_plan->target_entries_.empty();

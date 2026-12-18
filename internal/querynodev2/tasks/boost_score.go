@@ -21,8 +21,10 @@ import (
 	"fmt"
 
 	"github.com/apache/arrow/go/v17/arrow"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/util/function/chain"
 	"github.com/milvus-io/milvus/internal/util/function/chain/expr"
@@ -49,13 +51,68 @@ func extractPlanScorers(serializedPlan []byte) ([]*planpb.ScoreFunction, error) 
 	return plan.GetScorers(), nil
 }
 
-func extractPlanWithScorers(serializedPlan []byte) (*planpb.PlanNode, error) {
-	if len(serializedPlan) == 0 {
-		return nil, nil
-	}
+const (
+	planNodeFieldScorers                 = 6
+	planNodeFieldScoreOption             = 8
+	planNodeFieldQuerynodeFunctionChains = 10
+)
 
-	plan := &planpb.PlanNode{}
-	if err := proto.Unmarshal(serializedPlan, plan); err != nil {
+// visitPlanFields skips length-delimited expression trees without decoding them.
+func visitPlanFields(data []byte, visit func(protowire.Number, []byte) error) error {
+	for len(data) > 0 {
+		num, typ, n := protowire.ConsumeTag(data)
+		if n < 0 {
+			return protowire.ParseError(n)
+		}
+		// ConsumeTag also accepts MessageSet field numbers, which exceed
+		// the maximum for an ordinary PlanNode field.
+		if num > protowire.MaxValidNumber {
+			return protowire.ParseError(-2) // invalid field number
+		}
+		data = data[n:]
+		if typ == protowire.BytesType && (num == planNodeFieldScorers || num == planNodeFieldScoreOption || num == planNodeFieldQuerynodeFunctionChains) {
+			value, size := protowire.ConsumeBytes(data)
+			if size < 0 {
+				return protowire.ParseError(size)
+			}
+			if err := visit(num, value); err != nil {
+				return err
+			}
+			data = data[size:]
+		} else {
+			size := protowire.ConsumeFieldValue(num, typ, data)
+			if size < 0 {
+				return protowire.ParseError(size)
+			}
+			data = data[size:]
+		}
+	}
+	return nil
+}
+
+func extractPlanWithScorers(serializedPlan []byte) (*planpb.PlanNode, error) {
+	var plan *planpb.PlanNode
+	err := visitPlanFields(serializedPlan, func(num protowire.Number, value []byte) error {
+		if plan == nil {
+			plan = &planpb.PlanNode{}
+		}
+		switch num {
+		case planNodeFieldScorers:
+			scorer := &planpb.ScoreFunction{}
+			plan.Scorers = append(plan.Scorers, scorer)
+			return proto.Unmarshal(value, scorer)
+		case planNodeFieldScoreOption:
+			if plan.ScoreOption == nil {
+				plan.ScoreOption = &planpb.ScoreOption{}
+			}
+			return proto.UnmarshalOptions{Merge: true}.Unmarshal(value, plan.ScoreOption)
+		default:
+			fc := &schemapb.FunctionChain{}
+			plan.QuerynodeFunctionChains = append(plan.QuerynodeFunctionChains, fc)
+			return proto.Unmarshal(value, fc)
+		}
+	})
+	if err != nil {
 		return nil, err
 	}
 	return plan, nil
