@@ -74,11 +74,6 @@ SimdjsonParseErrorToErrorCode(simdjson::error_code err) {
     }
 }
 
-bool
-isObjectEmpty(simdjson::ondemand::value value);
-bool
-isDocEmpty(simdjson::ondemand::document document);
-
 // Extract specific top-level keys from a JSON string using simdjson ondemand.
 // Uses raw_json() to copy value fragments directly from the source without
 // re-parsing or re-serializing, which is faster than rapidjson or nlohmann.
@@ -278,15 +273,26 @@ class Json {
 
     bool
     exist(std::string_view pointer) const {
-        auto doc = this->doc();
-        if (pointer.empty()) {
-            return doc.error() == simdjson::SUCCESS &&
-                   !isDocEmpty(std::move(doc));
-        } else {
-            auto res = doc.at_pointer(pointer);
-            return res.error() == simdjson::SUCCESS &&
-                   !isObjectEmpty(res.value());
+        auto document = doc();
+        return document.error() == simdjson::SUCCESS &&
+               (pointer.empty() ||
+                document.at_pointer(pointer).error() == simdjson::SUCCESS);
+    }
+
+    bool
+    is_null(std::string_view pointer) const {
+        auto document = doc();
+        if (document.error() != simdjson::SUCCESS) {
+            return false;
         }
+        if (pointer.empty()) {
+            return document.is_null().value();
+        }
+        auto value = document.at_pointer(pointer);
+        if (value.error() != simdjson::SUCCESS) {
+            return false;
+        }
+        return value.value().is_null().value();
     }
 
     // construct JSON pointer with provided path
@@ -449,60 +455,4 @@ class Json {
     simdjson::padded_string_view data_{};
 };
 
-inline bool
-isObjectEmpty(simdjson::ondemand::value value) {
-    if (value.is_null()) {
-        return true;
-    }
-
-    if (value.type().value() == simdjson::ondemand::json_type::object) {
-        auto object = value.get_object();
-        for (auto field : object) {
-            if (!isObjectEmpty(field.value())) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    if (value.type().value() == simdjson::ondemand::json_type::array) {
-        auto array = value.get_array();
-        for (auto element : array) {
-            if (!isObjectEmpty(std::move(element))) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    return false;
-}
-
-inline bool
-isDocEmpty(simdjson::ondemand::document document) {
-    if (document.is_null()) {
-        return true;
-    }
-
-    if (document.type().value() == simdjson::ondemand::json_type::object) {
-        auto object = document.get_object();
-        for (auto field : object) {
-            if (!isObjectEmpty(field.value())) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    if (document.type().value() == simdjson::ondemand::json_type::array) {
-        auto array = document.get_array();
-        for (auto element : array) {
-            if (!isObjectEmpty(std::move(element))) {
-                return false;
-            }
-        }
-        return true;
-    }
-    return false;
-}
 }  // namespace milvus

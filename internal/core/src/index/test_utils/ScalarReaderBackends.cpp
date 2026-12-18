@@ -86,9 +86,23 @@ WrapJsonProjection(std::string cast, std::string default_path = "/a") {
                storage::ArtifactPtr inner,
                const BackendCaseMetadata& metadata) mutable {
         std::vector<size_t> non_exist_offsets;
+        std::optional<JsonPresentEmptyOffsets> present_empty_offsets;
         if (metadata.values.contains("non_exist_offsets")) {
             non_exist_offsets = metadata.values.at("non_exist_offsets")
                                     .get<std::vector<size_t>>();
+        }
+        if (metadata.values.contains("json_null_value_offsets")) {
+            present_empty_offsets.emplace().null_values =
+                metadata.values.at("json_null_value_offsets")
+                    .get<std::vector<size_t>>();
+        }
+        if (metadata.values.contains("json_empty_container_offsets")) {
+            if (!present_empty_offsets) {
+                present_empty_offsets.emplace();
+            }
+            present_empty_offsets->empty_containers =
+                metadata.values.at("json_empty_container_offsets")
+                    .get<std::vector<size_t>>();
         }
         return std::make_unique<JsonProjectedIndexArtifact>(
             std::move(inner),
@@ -96,7 +110,8 @@ WrapJsonProjection(std::string cast, std::string default_path = "/a") {
             cast,
             static_cast<int64_t>(metadata.row_count),
             std::move(non_exist_offsets),
-            true);
+            true,
+            std::move(present_empty_offsets));
     };
 }
 

@@ -17,6 +17,9 @@ func extractColumnInfo(info *planpb.ColumnInfo) interface{} {
 	js["auto_id"] = info.GetIsAutoID()
 	js["is_pk"] = info.GetIsPrimaryKey()
 	js["nullable"] = info.GetNullable()
+	if path := info.GetNestedPath(); len(path) > 0 {
+		js["nested_path"] = path
+	}
 	return js
 }
 
@@ -67,6 +70,8 @@ func (v *ShowExprVisitor) VisitExpr(expr *planpb.Expr) interface{} {
 		js["expr"] = v.VisitColumnExpr(realExpr.ColumnExpr)
 	case *planpb.Expr_NullExpr:
 		js["expr"] = v.VisitNullExpr(realExpr.NullExpr)
+	case *planpb.Expr_ExistsExpr:
+		js["expr"] = v.VisitExistsExpr(realExpr.ExistsExpr)
 	default:
 		js["expr"] = ""
 	}
@@ -186,6 +191,13 @@ func (v *ShowExprVisitor) VisitNullExpr(expr *planpb.NullExpr) interface{} {
 	js["op"] = expr.Op.String()
 	js["column_info"] = extractColumnInfo(expr.GetColumnInfo())
 	return js
+}
+
+func (v *ShowExprVisitor) VisitExistsExpr(expr *planpb.ExistsExpr) interface{} {
+	return map[string]interface{}{
+		"expr_type":   "exists",
+		"column_info": extractColumnInfo(expr.GetInfo()),
+	}
 }
 
 func NewShowExprVisitor() LogicalExprVisitor {

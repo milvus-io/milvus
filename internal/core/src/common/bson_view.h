@@ -158,8 +158,8 @@ class BsonView {
         : data_(data.data()), size_(data.size()) {
     }
 
-    // Core implementation: check if a BSON value is "empty" (null or recursively contains only nulls/empties)
-    // Following the same semantics as Json::isObjectEmpty/isDocEmpty in Json.h
+    // Legacy BSON postings omit nulls and containers containing only empty
+    // values. A missing posting alone cannot establish that a path is absent.
     static bool
     IsBsonValueEmpty(const milvus::bson::value_view& val) {
         switch (val.type()) {

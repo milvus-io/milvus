@@ -269,12 +269,6 @@ CompileExpressions(const std::vector<expr::TypedExprPtr>& sources,
         OptimizeCompiledExprs(context, exprs);
     }
 
-    // Apply polarity to the final tree before execution so EXISTS knows
-    // whether legacy stats need an exact recheck.
-    for (const auto& expr : exprs) {
-        expr->SetFilterNegated(false);
-    }
-
     if (ExprResCacheManager::IsEnabled()) {
         auto* query_context = context->get_query_context();
         DecorateRawExprCache(exprs,
@@ -544,15 +538,30 @@ CompileExpression(const expr::TypedExprPtr& expr,
     } else if (auto column_expr =
                    std::dynamic_pointer_cast<const milvus::expr::NullExpr>(
                        expr)) {
-        result = std::make_shared<PhyNullExpr>(
-            std::move(compiled_inputs),
-            column_expr,
-            "PhyNullExpr",
-            op_ctx,
-            context->get_segment(),
-            context->get_active_count(),
-            context->query_config()->get_expr_batch_size(),
-            context->get_consistency_level());
+        if (column_expr->op_ == proto::plan::NullExpr_NullOp_IsJsonNull) {
+            result = std::make_shared<PhyExistsFilterExpr>(
+                std::move(compiled_inputs),
+                std::make_shared<milvus::expr::ExistsExpr>(
+                    column_expr->column_),
+                "PhyJsonNullExpr",
+                op_ctx,
+                context->get_segment(),
+                context->get_active_count(),
+                context->query_config()->get_expr_batch_size(),
+                context->get_consistency_level(),
+                plan_options,
+                /*is_json_null=*/true);
+        } else {
+            result = std::make_shared<PhyNullExpr>(
+                std::move(compiled_inputs),
+                column_expr,
+                "PhyNullExpr",
+                op_ctx,
+                context->get_segment(),
+                context->get_active_count(),
+                context->query_config()->get_expr_batch_size(),
+                context->get_consistency_level());
+        }
     } else if (auto casted_expr = std::dynamic_pointer_cast<
                    const milvus::expr::GISFunctionFilterExpr>(expr)) {
         result = std::make_shared<PhyGISFunctionFilterExpr>(

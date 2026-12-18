@@ -283,13 +283,18 @@ func (v *visitor) visitUnaryExpr(expr *planpb.UnaryExpr) interface{} {
 		if IsAlwaysTrueExpr(child) {
 			return newAlwaysFalseExpr()
 		}
-		// NOT (IS NOT NULL) → IS NULL
+		// Negate paired NULL predicates without changing their operand.
+		// IS JSON_NULL has no inverse opcode and keeps its outer NOT.
 		if ne := child.GetNullExpr(); ne != nil {
-			if ne.GetOp() == planpb.NullExpr_IsNotNull {
+			switch ne.GetOp() {
+			case planpb.NullExpr_IsNotNull:
 				return newNullExpr(ne.GetColumnInfo(), planpb.NullExpr_IsNull)
-			}
-			if ne.GetOp() == planpb.NullExpr_IsNull {
+			case planpb.NullExpr_IsNull:
 				return newNullExpr(ne.GetColumnInfo(), planpb.NullExpr_IsNotNull)
+			case planpb.NullExpr_SubscriptIsNotNull:
+				return newNullExpr(ne.GetColumnInfo(), planpb.NullExpr_SubscriptIsNull)
+			case planpb.NullExpr_SubscriptIsNull:
+				return newNullExpr(ne.GetColumnInfo(), planpb.NullExpr_SubscriptIsNotNull)
 			}
 		}
 		// NOT (col == val) → col != val

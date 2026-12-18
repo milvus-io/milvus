@@ -288,9 +288,12 @@ MarisaIndexReader::ValueType() const {
 cachinglayer::ResourceUsage
 MarisaIndexStorage::CellByteSize() const {
     size_t bytes = sizeof(MarisaIndexStorage);
-    if (json_exists) {
+    for (const auto* bitmap : {json_exists.get(), json_null_values.get()}) {
+        if (!bitmap) {
+            continue;
+        }
         AddUsageBytes(bytes, sizeof(TargetBitmap));
-        AddUsageBytes(bytes, json_exists->size_in_bytes());
+        AddUsageBytes(bytes, bitmap->size_in_bytes());
     }
     if (!mmap_owner) {
         AddUsageBytes(bytes, trie->total_size());

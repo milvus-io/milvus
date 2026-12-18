@@ -203,6 +203,9 @@ message NullExpr {
     Invalid = 0;
     IsNull = 1;
     IsNotNull = 2;
+    IsJsonNull = 3;
+    SubscriptIsNull = 4;
+    SubscriptIsNotNull = 5;
   }
   NullOp op = 2;
 }

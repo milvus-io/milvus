@@ -1394,6 +1394,23 @@ ProtoParser::ParseNullExprs(const proto::plan::NullExpr& expr_pb) {
     auto& field = schema->operator[](field_id);
     auto data_type = field.get_data_type();
 
+    switch (expr_pb.op()) {
+        case proto::plan::NullExpr_NullOp_IsJsonNull:
+            AssertInfo(
+                data_type == DataType::JSON && !column_info.is_element_level(),
+                "IS JSON_NULL plan requires a JSON column or path");
+            break;
+        case proto::plan::NullExpr_NullOp_SubscriptIsNull:
+        case proto::plan::NullExpr_NullOp_SubscriptIsNotNull:
+            AssertInfo(data_type == DataType::ARRAY &&
+                           !column_info.is_element_level() &&
+                           column_info.nested_path_size() == 1,
+                       "ARRAY null check plan requires a single subscript");
+            break;
+        default:
+            break;
+    }
+
     if (column_info.is_element_level()) {
         // `$[x] IS NULL` checks one struct element of a scalar, nested Array
         // or vector sub-field.

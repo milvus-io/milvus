@@ -44,6 +44,7 @@ namespace {
 constexpr std::string_view kCompletenessRuntimeKey =
     "__milvus_json_projection_completeness";
 constexpr std::string_view kComplete = "complete";
+constexpr std::string_view kExactPathPredicates = "exact_path_predicates";
 constexpr std::string_view kLegacyUnknown = "legacy_unknown";
 constexpr std::string_view kHasNonExistMeta = "has_non_exist";
 
@@ -59,6 +60,8 @@ struct ObservedCompleteness {
         JsonProjectionCompleteness::LegacyUnknown};
     bool has_non_exist_entry{false};
     std::optional<size_t> declared_non_exist_bytes;
+    std::optional<size_t> declared_json_null_value_bytes;
+    std::optional<size_t> declared_empty_container_bytes;
 };
 
 // Detect JSON candidates in textual or numeric input before strict normalized
@@ -311,38 +314,73 @@ InspectCompleteness(storage::FileSource& source) {
     return result;
 }
 
-// Cross-check packed completeness metadata with sidecar presence and declared
-// size.
+std::optional<size_t>
+PackedOffsetBytes(const storage::IndexEntryDirectory& directory,
+                  const nlohmann::json& metadata,
+                  const char* key,
+                  const char* entry) {
+    const auto flag = metadata.find(key);
+    const bool has_entry = directory.HasEntry(entry);
+    if (flag == metadata.end() || !flag->is_boolean() ||
+        flag->get<bool>() != has_entry) {
+        ThrowInfo(DataFormatBroken,
+                  "typed JSON metadata {} disagrees with entry {}",
+                  key,
+                  entry);
+    }
+    if (!has_entry) {
+        return std::nullopt;
+    }
+    const auto bytes = directory.At(entry).plaintext_size;
+    if (bytes == 0 || bytes % sizeof(size_t) != 0 ||
+        bytes > std::numeric_limits<size_t>::max()) {
+        ThrowInfo(DataFormatBroken,
+                  "invalid typed JSON entry {} size {}",
+                  entry,
+                  bytes);
+    }
+    return static_cast<size_t>(bytes);
+}
+
 ObservedCompleteness
 InspectPackedCompleteness(const storage::IndexEntryDirectory& directory,
                           const nlohmann::json& metadata) {
     ObservedCompleteness result;
-    const auto value = metadata.find(kHasNonExistMeta);
-    if (value == metadata.end()) {
+    const bool has_exact_metadata =
+        metadata.contains(JSON_INDEX_HAS_NULL_VALUES) ||
+        metadata.contains(JSON_INDEX_HAS_EMPTY_CONTAINERS) ||
+        directory.HasEntry(INDEX_JSON_NULL_VALUE_OFFSET_FILE_NAME) ||
+        directory.HasEntry(INDEX_JSON_EMPTY_CONTAINER_OFFSET_FILE_NAME);
+    if (!has_exact_metadata && !metadata.contains(kHasNonExistMeta)) {
         return result;
     }
-    if (!value->is_boolean()) {
-        ThrowInfo(DataFormatBroken,
-                  "typed JSON has_non_exist metadata must be boolean");
-    }
-    const bool has_entry = directory.HasEntry(INDEX_NON_EXIST_OFFSET_FILE_NAME);
-    if (has_entry != value->get<bool>()) {
-        ThrowInfo(DataFormatBroken,
-                  "typed JSON metadata disagrees with non-exist sidecar");
-    }
+    result.declared_non_exist_bytes =
+        PackedOffsetBytes(directory,
+                          metadata,
+                          kHasNonExistMeta.data(),
+                          INDEX_NON_EXIST_OFFSET_FILE_NAME);
+    result.has_non_exist_entry = result.declared_non_exist_bytes.has_value();
     result.completeness = JsonProjectionCompleteness::Complete;
-    result.has_non_exist_entry = has_entry;
-    if (has_entry) {
-        const auto bytes =
-            directory.At(INDEX_NON_EXIST_OFFSET_FILE_NAME).plaintext_size;
-        if (bytes == 0 || bytes % sizeof(size_t) != 0) {
-            ThrowInfo(DataFormatBroken,
-                      "invalid typed JSON non-exist sidecar size {}",
-                      bytes);
-        }
-        result.declared_non_exist_bytes = bytes;
+    if (has_exact_metadata) {
+        result.declared_json_null_value_bytes =
+            PackedOffsetBytes(directory,
+                              metadata,
+                              JSON_INDEX_HAS_NULL_VALUES,
+                              INDEX_JSON_NULL_VALUE_OFFSET_FILE_NAME);
+        result.declared_empty_container_bytes =
+            PackedOffsetBytes(directory,
+                              metadata,
+                              JSON_INDEX_HAS_EMPTY_CONTAINERS,
+                              INDEX_JSON_EMPTY_CONTAINER_OFFSET_FILE_NAME);
+        result.completeness = JsonProjectionCompleteness::ExactPathPredicates;
     }
     return result;
+}
+
+bool
+HasExistenceBitmap(JsonProjectionCompleteness completeness) {
+    return completeness == JsonProjectionCompleteness::Complete ||
+           completeness == JsonProjectionCompleteness::ExactPathPredicates;
 }
 
 // Require a recognized runtime annotation produced during cold-load planning.
@@ -356,6 +394,9 @@ ReadAnnotation(const Config& params) {
         params.at(kCompletenessRuntimeKey).get_ref<const std::string&>();
     if (state == kComplete) {
         return JsonProjectionCompleteness::Complete;
+    }
+    if (state == kExactPathPredicates) {
+        return JsonProjectionCompleteness::ExactPathPredicates;
     }
     if (state == kLegacyUnknown) {
         return JsonProjectionCompleteness::LegacyUnknown;
@@ -526,8 +567,7 @@ DeriveJsonProjectedCaps(std::string_view family,
     if (!projected.has_value()) {
         return inner_caps;
     }
-    if (ReadAnnotation(annotated_params) ==
-        JsonProjectionCompleteness::Complete) {
+    if (HasExistenceBitmap(ReadAnnotation(annotated_params))) {
         AssertInfo(!inner_caps.json_paths,
                    "typed JSON projection cannot wrap JSON-path caps");
         inner_caps.json_paths = true;
@@ -565,12 +605,18 @@ PrepareJsonProjectedOpen(std::string_view family,
 std::optional<JsonProjectedIndexSpec>
 JsonProjectedSpec(const Config& params, std::optional<int64_t> row_count) {
     const auto projected = ParseProjectedParams({}, params);
-    if (!projected ||
-        ReadAnnotation(params) != JsonProjectionCompleteness::Complete) {
+    if (!projected) {
+        return std::nullopt;
+    }
+    const auto completeness = ReadAnnotation(params);
+    if (!HasExistenceBitmap(completeness)) {
         return std::nullopt;
     }
     return JsonProjectedIndexSpec(
-        projected->json_path, projected->cast_type, row_count);
+        projected->json_path,
+        projected->cast_type,
+        row_count,
+        completeness == JsonProjectionCompleteness::ExactPathPredicates);
 }
 
 folly::coro::Task<std::shared_ptr<const TargetBitmap>>
@@ -606,10 +652,14 @@ AnnotateJsonProjectionCompleteness(
         return params;
     }
     const auto observed = InspectPackedCompleteness(directory, metadata);
-    params[std::string(kCompletenessRuntimeKey)] = std::string(
-        observed.completeness == JsonProjectionCompleteness::Complete
-            ? kComplete
-            : kLegacyUnknown);
+    auto state = kLegacyUnknown;
+    if (observed.completeness ==
+        JsonProjectionCompleteness::ExactPathPredicates) {
+        state = kExactPathPredicates;
+    } else if (observed.completeness == JsonProjectionCompleteness::Complete) {
+        state = kComplete;
+    }
+    params[std::string(kCompletenessRuntimeKey)] = std::string(state);
     return params;
 }
 
@@ -633,85 +683,127 @@ PreparePackedJsonProjectedOpen(std::string_view family,
     result.cast_type = projected->cast_type;
     result.has_non_exist_entry = observed.has_non_exist_entry;
     result.declared_non_exist_bytes = observed.declared_non_exist_bytes;
-    if (observed.has_non_exist_entry) {
-        const auto bytes = *observed.declared_non_exist_bytes;
+    std::shared_ptr<StagingDirectory> staging;
+    const auto plan_offsets = [&](const char* entry,
+                                  std::optional<size_t> bytes,
+                                  PackedJsonOffsets& offsets) {
+        if (!bytes) {
+            return;
+        }
         if (row_count) {
-            if (bytes / sizeof(size_t) > *row_count) {
+            const auto count = *bytes / sizeof(size_t);
+            if (count > *row_count) {
                 ThrowInfo(DataFormatBroken,
-                          "typed JSON non-exist offsets exceed row count");
+                          "typed JSON entry {} exceeds row count",
+                          entry);
             }
-            result.packed_non_exist_offsets =
-                std::make_shared<std::vector<size_t>>(bytes / sizeof(size_t));
+            offsets.memory = std::make_shared<std::vector<size_t>>(count);
             targets.entries.push_back(
-                {INDEX_NON_EXIST_OFFSET_FILE_NAME,
+                {entry,
                  storage::MemoryEntryTarget{
-                     result.packed_non_exist_offsets,
-                     reinterpret_cast<uint8_t*>(
-                         result.packed_non_exist_offsets->data()),
-                     bytes}});
-        } else {
-            // Without an engine row bound, stage the sidecar instead of trusting
-            // its declared length for an unbounded heap allocation.
+                     offsets.memory,
+                     reinterpret_cast<uint8_t*>(offsets.memory->data()),
+                     *bytes}});
+            return;
+        }
+        // Without an engine row bound, stage offsets before allocating memory.
+        if (!staging) {
             const auto parent =
                 opts.mmap_dir_path.empty() && opts.params.contains("local_dir")
                     ? ParseString(opts.params, "local_dir")
                     : opts.mmap_dir_path;
-            auto staging = std::make_shared<StagingDirectory>(
+            staging = std::make_shared<StagingDirectory>(
                 StagingDirectory::Create(parent));
-            const auto path = (std::filesystem::path(staging->Path()) /
-                               INDEX_NON_EXIST_OFFSET_FILE_NAME)
-                                  .string();
             result.packed_directory = staging;
-            result.packed_non_exist_file =
-                std::make_shared<storage::IndexFileTarget>(path, bytes, false);
-            targets.entries.push_back(
-                {INDEX_NON_EXIST_OFFSET_FILE_NAME,
-                 storage::FileEntryTarget{
-                     result.packed_non_exist_file, 0, bytes}});
         }
-    }
+        const auto path =
+            (std::filesystem::path(staging->Path()) / entry).string();
+        offsets.file =
+            std::make_shared<storage::IndexFileTarget>(path, *bytes, false);
+        targets.entries.push_back(
+            {entry, storage::FileEntryTarget{offsets.file, 0, *bytes}});
+    };
+    plan_offsets(INDEX_NON_EXIST_OFFSET_FILE_NAME,
+                 observed.declared_non_exist_bytes,
+                 result.packed_non_exist);
+    plan_offsets(INDEX_JSON_NULL_VALUE_OFFSET_FILE_NAME,
+                 observed.declared_json_null_value_bytes,
+                 result.packed_json_null);
+    plan_offsets(INDEX_JSON_EMPTY_CONTAINER_OFFSET_FILE_NAME,
+                 observed.declared_empty_container_bytes,
+                 result.packed_empty_containers);
     return result;
 }
 
-std::shared_ptr<const TargetBitmap>
-FinishPackedJsonExists(JsonProjectedOpenPlan plan, int64_t rows) {
-    if (plan.completeness != JsonProjectionCompleteness::Complete) {
-        return nullptr;
+namespace {
+
+std::vector<size_t>
+ReadPackedOffsets(PackedJsonOffsets& source, size_t rows) {
+    if (source.memory) {
+        if (source.memory->size() > rows) {
+            ThrowInfo(DataFormatBroken, "typed JSON offsets exceed row count");
+        }
+        return std::move(*source.memory);
+    }
+    if (!source.file) {
+        return {};
+    }
+    const auto bytes = source.file->file_size;
+    const auto& path = source.file->path;
+    if (bytes / sizeof(size_t) > rows) {
+        ThrowInfo(DataFormatBroken, "typed JSON offsets exceed row count");
+    }
+    std::vector<size_t> offsets(bytes / sizeof(size_t));
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        ThrowInfo(FileOpenFailed,
+                  "failed to open typed JSON sidecar {}: {}",
+                  path,
+                  std::strerror(errno));
+    }
+    FileDescriptorGuard descriptor(fd);
+    storage::ReadAll(fd, offsets.data(), bytes, path, "typed JSON sidecar");
+    descriptor.CloseChecked(path, "typed JSON sidecar");
+    return offsets;
+}
+
+}  // namespace
+
+JsonPathPredicateBitmaps
+FinishPackedJsonPathPredicates(JsonProjectedOpenPlan plan, int64_t rows) {
+    if (!HasExistenceBitmap(plan.completeness)) {
+        return {};
     }
     AssertInfo(plan.cast_type.has_value(),
                "typed JSON projection lacks cast type");
-    AssertInfo(rows >= 0, "typed JSON inner reader reported negative count");
-    std::vector<size_t> staged_offsets;
-    if (plan.packed_non_exist_file) {
-        const auto bytes = plan.packed_non_exist_file->file_size;
-        if (bytes / sizeof(size_t) > static_cast<uint64_t>(rows)) {
-            ThrowInfo(DataFormatBroken,
-                      "typed JSON non-exist offsets exceed row count");
-        }
-        staged_offsets.resize(bytes / sizeof(size_t));
-        const auto& path = plan.packed_non_exist_file->path;
-        const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-        if (fd < 0) {
-            ThrowInfo(FileOpenFailed,
-                      "failed to open typed JSON sidecar {}: {}",
-                      path,
-                      std::strerror(errno));
-        }
-        FileDescriptorGuard descriptor(fd);
-        storage::ReadAll(
-            fd, staged_offsets.data(), bytes, path, "typed JSON sidecar");
-        descriptor.CloseChecked(path, "typed JSON sidecar");
+    const JsonProjectedIndexSpec spec(
+        std::move(plan.json_path), *plan.cast_type, rows);
+    const auto row_count = static_cast<size_t>(spec.RowCount());
+    auto exists =
+        spec.MakeExists(ReadPackedOffsets(plan.packed_non_exist, row_count));
+    if (plan.completeness != JsonProjectionCompleteness::ExactPathPredicates) {
+        return {std::move(exists), nullptr};
     }
-    const auto& offsets = plan.packed_non_exist_offsets
-                              ? *plan.packed_non_exist_offsets
-                              : staged_offsets;
-    if (offsets.size() > static_cast<uint64_t>(rows)) {
-        ThrowInfo(DataFormatBroken,
-                  "typed JSON non-exist offsets exceed row count");
-    }
-    return JsonProjectedIndexSpec(
-               std::move(plan.json_path), *plan.cast_type, rows)
-        .MakeExists(offsets);
+    auto json_null = std::make_shared<TargetBitmap>(row_count, false);
+    const auto restore_presence = [&](PackedJsonOffsets& source, bool is_null) {
+        std::optional<size_t> previous;
+        for (const auto offset : ReadPackedOffsets(source, row_count)) {
+            if (offset >= row_count || (*exists)[offset] ||
+                (previous && offset <= *previous)) {
+                ThrowInfo(DataFormatBroken,
+                          "invalid typed JSON presence offset {}",
+                          offset);
+            }
+            exists->set(offset);
+            if (is_null) {
+                json_null->set(offset);
+            }
+            previous = offset;
+        }
+    };
+    restore_presence(plan.packed_json_null, true);
+    restore_presence(plan.packed_empty_containers, false);
+    return {std::move(exists), std::move(json_null)};
 }
 
 }  // namespace milvus::index

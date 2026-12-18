@@ -25,6 +25,7 @@
 #include "exec/QueryContext.h"
 #include "exec/expression/EvalCtx.h"
 #include "exec/expression/Expr.h"
+#include "query/ExecPlanNodeVisitor.h"
 
 namespace milvus::test {
 
@@ -73,7 +74,7 @@ EvalExprInBatches(const expr::TypedExprPtr& logical_expr,
                    "expression evaluation stopped after {} of {} rows",
                    processed_rows,
                    active_count);
-        auto column = std::dynamic_pointer_cast<ColumnVector>(result);
+        auto column = query::GetColumnVectorForTest(result);
         AssertInfo(column != nullptr && column->IsBitmap(),
                    "expected bitmap column result");
         const auto batch_size = column->size();

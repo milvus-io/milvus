@@ -54,7 +54,8 @@ expr:
 	| expr AND expr											                                                # LogicalAnd
 	| expr OR expr											                                                # LogicalOr
 	| (fieldName | JSONIdentifier | StructFieldIdentifier | StructIndexFieldIdentifier | StructSubFieldIdentifier) ISNULL             # IsNull
-	| (fieldName | JSONIdentifier | StructFieldIdentifier | StructIndexFieldIdentifier | StructSubFieldIdentifier) ISNOTNULL          # IsNotNull;
+	| (fieldName | JSONIdentifier | StructFieldIdentifier | StructIndexFieldIdentifier | StructSubFieldIdentifier) ISNOTNULL          # IsNotNull
+	| (fieldName | JSONIdentifier) ISJSONNULL                                                                                         # IsJsonNull;
 
 // These keywords retain their specialized syntax while also naming fields.
 // Operators and constants remain reserved, and generic function names and
@@ -147,6 +148,7 @@ OR: '||' | 'or' | 'OR';
 
 ISNULL: 'is null' | 'IS NULL';
 ISNOTNULL: 'is not null' | 'IS NOT NULL';
+ISJSONNULL: [iI][sS] [ \t\r\n]+ [jJ][sS][oO][nN] '_' [nN][uU][lL][lL];
 
 BNOT: '~';
 NOT: '!' | 'not' | 'NOT';

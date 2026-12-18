@@ -25,8 +25,117 @@
 #include "expr/ITypeExpr.h"
 #include "plan/PlanNode.h"
 #include "query/ExecPlanNodeVisitor.h"
+#include "test_utils/GenExprProto.h"
 
 using namespace milvus;
+
+TEST(JsonProjectedExpressionTest, NullPredicatesMatchRawAndPackedIndexes) {
+    milvus::test::ExprBatchSizeGuard batch_size_guard(3);
+    const std::vector<std::string> rows = {
+        R"({"a":"sql-null payload"})",
+        "null",
+        "{}",
+        R"({"a":null})",
+        R"({"a":{}})",
+        R"({"a":[]})",
+        R"({"a":[null]})",
+        R"({"a":1})",
+        R"({"a":"value"})",
+        R"({"a":""})",
+    };
+    const std::vector<uint8_t> validity{0xfe, 0x03};
+    const auto data = test::expr_index::JsonField(rows, true, validity.data());
+    auto schema = std::make_shared<Schema>();
+    const auto field = schema->AddDebugField("json", DataType::JSON, true);
+    const expr::ColumnInfo column(field, DataType::JSON, {}, true);
+    const expr::ColumnInfo path(field, DataType::JSON, {"a"}, true);
+    const auto exists = std::make_shared<expr::ExistsExpr>(path);
+    const auto negate = [](const expr::TypedExprPtr& operand) {
+        return std::make_shared<expr::LogicalUnaryExpr>(
+            expr::LogicalUnaryExpr::OpType::LogicalNot, operand);
+    };
+    const auto path_json_null = std::make_shared<expr::NullExpr>(
+        path, proto::plan::NullExpr_NullOp_IsJsonNull);
+    const auto root_json_null = std::make_shared<expr::NullExpr>(
+        column, proto::plan::NullExpr_NullOp_IsJsonNull);
+    const auto field_sql_null = std::make_shared<expr::NullExpr>(
+        column, proto::plan::NullExpr_NullOp_IsNull);
+    test::expr_index::RawFieldFiles raw_files;
+
+    const auto check = [&](segcore::SegmentSealed& segment,
+                           const expr::TypedExprPtr& predicate,
+                           std::initializer_list<int> hits) {
+        TargetBitmap expected(rows.size(), false);
+        for (const auto row : hits) {
+            expected.set(row);
+        }
+        const auto plan = std::make_shared<plan::FilterBitsNode>(
+            DEFAULT_PLANNODE_ID, predicate);
+        const auto dense =
+            query::ExecuteQueryExpr(plan, &segment, rows.size(), MAX_TIMESTAMP);
+        ASSERT_EQ(dense.size(), expected.size());
+        for (size_t i = 0; i < dense.size(); ++i) {
+            EXPECT_EQ(dense[i], bool(expected[i])) << predicate->ToString();
+        }
+
+        exec::OffsetVector offsets{9, 0, 3, 1, 5, 3, 2, 4, 7};
+        const auto selected = test::gen_filter_res(
+            plan.get(), &segment, rows.size(), MAX_TIMESTAMP, &offsets);
+        ASSERT_EQ(selected->size(), offsets.size());
+        TargetBitmapView values(selected->GetRawData(), selected->size());
+        TargetBitmapView valid(selected->GetValidRawData(), selected->size());
+        for (size_t i = 0; i < offsets.size(); ++i) {
+            EXPECT_TRUE(valid[i]);
+            EXPECT_EQ(bool(values[i]), bool(expected[offsets[i]]))
+                << predicate->ToString();
+        }
+    };
+
+    for (const std::string index_type : {"",
+                                         index::BITMAP_INDEX_TYPE,
+                                         index::INVERTED_INDEX_TYPE,
+                                         index::ASCENDING_SORT,
+                                         index::HYBRID_INDEX_TYPE,
+                                         index::NGRAM_INDEX_TYPE}) {
+        SCOPED_TRACE(index_type);
+        auto segment = segcore::CreateSealedSegment(schema);
+        segment->LoadFieldData(raw_files.Prepare(field, {data}));
+        if (!index_type.empty()) {
+            Config params{{JSON_PATH, "/a"}, {JSON_CAST_TYPE, "VARCHAR"}};
+            if (index_type == index::HYBRID_INDEX_TYPE) {
+                params[index::BITMAP_INDEX_CARDINALITY_LIMIT] = 64;
+            } else if (index_type == index::NGRAM_INDEX_TYPE) {
+                params[index::MIN_GRAM] = 2;
+                params[index::MAX_GRAM] = 4;
+            }
+            auto opened = test::expr_index::BuildIndex(
+                field, DataType::JSON, index_type, {data}, std::move(params));
+            const auto* reader = dynamic_cast<const index::IJsonIndexReader*>(
+                opened.reader.get());
+            ASSERT_NE(reader, nullptr);
+            ASSERT_TRUE(reader->SupportsPathPredicates("/a"));
+            test::expr_index::InstallIndex(
+                *segment, field, DataType::JSON, std::move(opened));
+            EXPECT_TRUE(test::CanExprExecuteAllAtOnce(
+                exists, segment.get(), rows.size()));
+            EXPECT_TRUE(test::CanExprExecuteAllAtOnce(
+                path_json_null, segment.get(), rows.size()));
+        }
+        check(*segment, exists, {3, 4, 5, 6, 7, 8, 9});
+        check(*segment, negate(exists), {0, 1, 2});
+        check(*segment, path_json_null, {3});
+        check(*segment, root_json_null, {1});
+        check(*segment, field_sql_null, {0});
+        if (!index_type.empty()) {
+            // Neither dense evaluation nor a sparse candidate batch needs a
+            // reverse lookup of the original document for an exact path.
+            segment->DropFieldData(field);
+            ASSERT_FALSE(segment->HasFieldData(field));
+            check(*segment, exists, {3, 4, 5, 6, 7, 8, 9});
+            check(*segment, path_json_null, {3});
+        }
+    }
+}
 
 static void
 CheckContainsUsesIndexAndExactRawFallback(const std::string& index_type,
