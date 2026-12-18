@@ -275,6 +275,10 @@ func (l *lister) visit(ctx context.Context, res *metastore.ListResult, key strin
 	var err error
 	if match == metastore.KeyMalformed {
 		err = malformedKey(l.kc.metaRootpath, l.typ, key)
+		if l.typ.SkipMalformedKeys {
+			mlog.Warn(ctx, "catalog: skip a key that is not a record", mlog.String("type", l.typ.Layout), mlog.Err(err))
+			return nil
+		}
 	} else {
 		v, err = decodeRecord(l.kc.metaRootpath, l.typ, key, coord, value)
 	}

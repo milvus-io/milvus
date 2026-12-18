@@ -75,6 +75,15 @@ type ModelType struct {
 	// failing the list, for a type whose loss of one record must not block
 	// startup. Get and Watch still fail on it.
 	SkipUndecodable bool
+	// SkipMalformedKeys makes List log and skip a key under the type's
+	// directory that is not a record of it, while a record that does not
+	// decode still fails the list, for a type whose typed list did so.
+	SkipMalformedKeys bool
+	// SlashInLastComponent makes a key with more components than the
+	// layout a record whose last coordinate component is the rest of the
+	// key, for a type whose layout ends with a component and whose older
+	// versions wrote names holding "/". Writes still reject such names.
+	SlashInLastComponent bool
 
 	// Set by RegisterModelType.
 	segments []string
@@ -272,6 +281,10 @@ func (t *ModelType) MatchKey(key string) ([]string, KeyMatch) {
 // matchRecord returns the coordinate of key if it is a record of t.
 func (t *ModelType) matchRecord(key string) ([]string, bool) {
 	parts := strings.Split(key, "/")
+	if n := len(t.segments); t.SlashInLastComponent && len(parts) > n &&
+		t.segments[n-1] == LayoutComponent {
+		parts = strings.SplitN(key, "/", n)
+	}
 	if len(parts) != len(t.segments) {
 		return nil, false
 	}

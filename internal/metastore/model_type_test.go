@@ -201,6 +201,8 @@ func TestModelType_MatchKey(t *testing.T) {
 		{"unknown sibling directory", probeTrailingType, "probe-test/x/p/newer-kind/1", KeyOther, nil},
 		{"malformed trailing record", probeTrailingType, "probe-test/x/p/trailing/1", KeyMalformed, nil},
 		{"singleton", probeSingletonType, "probe-test/singleton", KeyRecord, []string{}},
+		{"slash in last component", PrivilegeGroupType, "root-coord/privilege-group/historical/group", KeyRecord, []string{"historical/group"}},
+		{"empty last component", PrivilegeGroupType, "root-coord/privilege-group/", KeyMalformed, nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
