@@ -2,6 +2,7 @@ package channel
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -38,15 +39,19 @@ type (
 	AllocVChannelParam struct {
 		CollectionID int64
 		Num          int
+		// A split cannot share a PChannel with any existing shard of the collection.
+		ExcludePChannels []string
+		FirstIndex       uint32
 	}
 
 	WatchChannelAssignmentsCallbackParam struct {
-		StreamingVersion       *streamingpb.StreamingVersion
-		Version                typeutil.VersionInt64Pair
-		CChannelAssignment     *streamingpb.CChannelAssignment
-		PChannelView           *PChannelView // channel metas only, Stats is nil
-		Relations              []types.PChannelInfoAssigned
-		ReplicateConfiguration *commonpb.ReplicateConfiguration
+		StreamingVersion               *streamingpb.StreamingVersion
+		Version                        typeutil.VersionInt64Pair
+		CChannelAssignment             *streamingpb.CChannelAssignment
+		PChannelView                   *PChannelView // channel metas only, Stats is nil
+		Relations                      []types.PChannelInfoAssigned
+		ReplicateConfiguration         *commonpb.ReplicateConfiguration
+		ReplicateConfigurationRevision uint64
 	}
 	WatchChannelAssignmentsCallback func(param WatchChannelAssignmentsCallbackParam) error
 )
@@ -63,10 +68,11 @@ func RecoverChannelManager(ctx context.Context, incomingChannel ...string) (*Cha
 	if err != nil {
 		return nil, err
 	}
-	replicateConfig, err := recoverReplicateConfiguration(ctx)
+	configMeta, err := resource.Resource().StreamingCatalog().GetReplicateConfiguration(ctx)
 	if err != nil {
 		return nil, err
 	}
+	replicateConfig := replicateutil.MustNewConfigHelper(paramtable.Get().CommonCfg.ClusterPrefix.GetValue(), configMeta.GetReplicateConfiguration())
 	channels, metrics := recoverChannelNames(replicateConfig, incomingChannel)
 
 	globalVersion := resource.Resource().Session().GetRegisteredRevision()
@@ -77,10 +83,11 @@ func RecoverChannelManager(ctx context.Context, incomingChannel ...string) (*Cha
 			Global: globalVersion, // global version should be keep increasing globally, use revision of session to promise it.
 			Local:  0,
 		},
-		metrics:          metrics,
-		cchannelMeta:     cchannelMeta,
-		streamingVersion: streamingVersion,
-		replicateConfig:  replicateConfig,
+		metrics:                 metrics,
+		cchannelMeta:            cchannelMeta,
+		streamingVersion:        streamingVersion,
+		replicateConfig:         replicateConfig,
+		replicateConfigRevision: configMeta.GetLocalRevision(),
 	}
 	replicateRole := replicateutil.RolePrimary
 	if replicateConfig != nil {
@@ -133,17 +140,6 @@ func recoverChannelNames(config *replicateutil.ConfigHelper, names []string) (ma
 	return channels, metrics
 }
 
-func recoverReplicateConfiguration(ctx context.Context) (*replicateutil.ConfigHelper, error) {
-	config, err := resource.Resource().StreamingCatalog().GetReplicateConfiguration(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return replicateutil.MustNewConfigHelper(
-		paramtable.Get().CommonCfg.ClusterPrefix.GetValue(),
-		config.GetReplicateConfiguration(),
-	), nil
-}
-
 // isChannelAvailableInReplication returns whether a channel is available for replication.
 // A channel is unavailable only when there's a multi-cluster replication topology
 // AND the channel is not in the current cluster's PChannel list.
@@ -178,6 +174,7 @@ type ChannelManager struct {
 	// 1 if streaming service has been run once.
 	streamingEnableNotifiers []*syncutil.AsyncTaskNotifier[struct{}]
 	replicateConfig          *replicateutil.ConfigHelper
+	replicateConfigRevision  uint64
 	replicateRole            atomic.Int32 // lock-free snapshot published after replicateConfig is persisted
 }
 
@@ -338,6 +335,13 @@ func (cm *ChannelManager) AllocVirtualChannels(ctx context.Context, param AllocV
 	defer cm.cond.L.Unlock()
 
 	availableChannels := cm.sortAvailableChannelsByVChannelCount()
+	if len(param.ExcludePChannels) > 0 {
+		excluded := typeutil.NewSet(param.ExcludePChannels...)
+		availableChannels = slices.DeleteFunc(availableChannels, func(candidate withVChannelCount) bool {
+			meta := cm.channels[candidate.id]
+			return excluded.Contain(candidate.id.Name) || !meta.IsAssigned() || meta.ChannelInfo().AccessMode != types.AccessModeRW
+		})
+	}
 	if len(availableChannels) < param.Num {
 		return nil, status.NewInner("not enough pchannels to allocate, expected: %d, got: %d", param.Num, len(availableChannels))
 	}
@@ -347,7 +351,7 @@ func (cm *ChannelManager) AllocVirtualChannels(ctx context.Context, param AllocV
 		if len(vchannels) >= param.Num {
 			break
 		}
-		vchannels = append(vchannels, funcutil.GetVirtualChannel(channel.id.Name, param.CollectionID, len(vchannels)))
+		vchannels = append(vchannels, funcutil.GetVirtualChannel(channel.id.Name, param.CollectionID, int(param.FirstIndex)+len(vchannels)))
 	}
 	return vchannels, nil
 }
@@ -476,27 +480,14 @@ func (cm *ChannelManager) UpdateReplicateConfiguration(ctx context.Context, resu
 	})
 	newIncomingCDCTasks := cm.getNewIncomingTask(config, appendResults)
 
-	// Check if this is a force promote based on message header
-	isForcePromote := msg.Header().ForcePromote
-
-	var configMeta *streamingpb.ReplicateConfigurationMeta
-	if isForcePromote {
-		// For force promotes, mark the config with force flags
-		configMeta = &streamingpb.ReplicateConfigurationMeta{
-			ReplicateConfiguration: config.GetReplicateConfiguration(),
-			ForcePromoted:          true,
-		}
-		cm.Logger().Info(ctx, "Applying force promote to replicate configuration",
-			replicateutil.ConfigLogField(config.GetReplicateConfiguration()),
-		)
-	} else {
-		// For normal replicate configuration updates, don't set force flags
-		configMeta = &streamingpb.ReplicateConfigurationMeta{
-			ReplicateConfiguration: config.GetReplicateConfiguration(),
-			ForcePromoted:          false,
-		}
+	configMeta := &streamingpb.ReplicateConfigurationMeta{
+		ReplicateConfiguration: config.GetReplicateConfiguration(),
+		ForcePromoted:          msg.Header().GetForcePromote(),
+		LocalRevision:          cm.replicateConfigRevision + 1,
 	}
-
+	if configMeta.ForcePromoted {
+		cm.Logger().Info(ctx, "Applying force promote to replicate configuration", replicateutil.ConfigLogField(config.GetReplicateConfiguration()))
+	}
 	if err := resource.Resource().StreamingCatalog().SaveReplicateConfiguration(ctx, configMeta, newIncomingCDCTasks); err != nil {
 		cm.Logger().Error(ctx, "failed to save replicate configuration", mlog.Err(err))
 		return err
@@ -505,6 +496,7 @@ func (cm *ChannelManager) UpdateReplicateConfiguration(ctx context.Context, resu
 	cm.Logger().Info(ctx, "Saved replicate configuration", replicateutil.ConfigLogField(config.GetReplicateConfiguration()))
 
 	cm.replicateConfig = config
+	cm.replicateConfigRevision = configMeta.GetLocalRevision()
 	// Recompute availableInReplication for all channels after config update
 	for _, ch := range cm.channels {
 		ch.availableInReplication = isChannelAvailableInReplication(ch.Name(), cm.replicateConfig)
@@ -589,21 +581,20 @@ func (cm *ChannelManager) applyAssignments(cb WatchChannelAssignmentsCallback) (
 	version := cm.version
 	cchannelAssignment := proto.Clone(cm.cchannelMeta).(*streamingpb.CChannelMeta)
 	pchannelViews := newPChannelMetaView(cm.channels)
+	replicateConfig := cm.replicateConfig.GetReplicateConfiguration()
+	replicateRevision := cm.replicateConfigRevision
 	cm.cond.L.Unlock()
 
-	var replicateConfig *commonpb.ReplicateConfiguration
-	if cm.replicateConfig != nil {
-		replicateConfig = cm.replicateConfig.GetReplicateConfiguration()
-	}
 	return version, cb(WatchChannelAssignmentsCallbackParam{
 		StreamingVersion: cm.streamingVersion,
 		Version:          version,
 		CChannelAssignment: &streamingpb.CChannelAssignment{
 			Meta: cchannelAssignment,
 		},
-		PChannelView:           pchannelViews,
-		Relations:              assignments,
-		ReplicateConfiguration: replicateConfig,
+		PChannelView:                   pchannelViews,
+		Relations:                      assignments,
+		ReplicateConfiguration:         replicateConfig,
+		ReplicateConfigurationRevision: replicateRevision,
 	})
 }
 

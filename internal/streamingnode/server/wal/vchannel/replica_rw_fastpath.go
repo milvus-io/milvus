@@ -75,6 +75,12 @@ func (m *VChannelRecoveryModule) snapshotForReplica(prefix, floor uint64, includ
 }
 
 func (q *ReplicaQueries) tryCaptureFromWriter(ctx context.Context, meta *viewpb.QueryViewMeta, scope captureScope, install func(walview.VChannelWALView)) (bool, error) {
+	// While a split target still anchors a parent SplitSource, growing/metadata
+	// capture must merge parent segments and chain parent->target TransformLog
+	// streams via the catalog path instead of reading only the local writer.
+	if meta.GetSplitSource() != nil && scope != captureSchema {
+		return false, nil
+	}
 	cursor, floor, err := q.buffer.Pin(false)
 	if err != nil {
 		return true, err

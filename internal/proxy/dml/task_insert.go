@@ -16,6 +16,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/proxy/fieldvalidator"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -28,6 +29,8 @@ import (
 )
 
 type InsertTask struct {
+	generatedPK *schemapb.FieldSchema
+	writeRoute  *routing.WriteRoute
 	baseTask
 	// req *milvuspb.InsertRequest
 	Condition
@@ -204,6 +207,8 @@ func (it *InsertTask) PreExecute(ctx context.Context) error {
 		log.Warn(ctx, "fail to get collection info", mlog.Err(err))
 		return err
 	}
+	it.writeRoute = colInfo.WriteRoute
+	it.vChannels = colInfo.VChannels
 	canonicalDBName := colInfo.DBName
 	if canonicalDBName == "" {
 		canonicalDBName = it.insertMsg.GetDbName()
@@ -225,10 +230,12 @@ func (it *InsertTask) PreExecute(ctx context.Context) error {
 		}
 	}
 
-	schema, err := colInfo.GetWriteSchema(ctx)
+	colInfo, schema, err := resolveWriteSchemaWithSplitRefresh(ctx, it.GetMetaCache(), canonicalDBName, collID, colInfo)
 	if err != nil {
 		return err
 	}
+	it.writeRoute = colInfo.WriteRoute
+	it.vChannels = colInfo.VChannels
 	it.schema = schema.CollectionSchema
 	it.schemaVersion = schema.Version
 	if err := common.CheckNamespaceUnsupported(it.insertMsg.Namespace); err != nil {

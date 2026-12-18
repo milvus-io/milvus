@@ -20,6 +20,14 @@ import (
 )
 
 func (l *queryViewPhysicalSegmentLoader) LoadBase(ctx context.Context, info *querypb.SegmentLoadInfo, collection qnview.CollectionRuntime) (qnview.TransformSegment, segments.ReadState, error) {
+	return l.loadBase(ctx, info, collection, nil)
+}
+
+func (l *queryViewPhysicalSegmentLoader) LoadFromRead(ctx context.Context, info *querypb.SegmentLoadInfo, collection qnview.CollectionRuntime, columns segments.ReadState) (qnview.TransformSegment, segments.ReadState, error) {
+	return l.loadBase(ctx, info, collection, columns)
+}
+
+func (l *queryViewPhysicalSegmentLoader) loadBase(ctx context.Context, info *querypb.SegmentLoadInfo, collection qnview.CollectionRuntime, columns segments.ReadState) (qnview.TransformSegment, segments.ReadState, error) {
 	if info == nil {
 		return nil, nil, merr.WrapErrServiceInternalMsg("query view segment load info is nil")
 	}
@@ -79,10 +87,15 @@ func (l *queryViewPhysicalSegmentLoader) LoadBase(ctx context.Context, info *que
 		g.Go(func() error {
 			startedAt := time.Now()
 			var err error
-			startPK := func(lazy bool) {
-				g.Go(func() error { return loadPK(gctx, lazy) })
+			if columns == nil {
+				startPK := func(lazy bool) {
+					g.Go(func() error { return loadPK(gctx, lazy) })
+				}
+				admission, err = l.loader.LoadSegment(gctx, loaded, info, startPK)
+			} else {
+				g.Go(func() error { return loadPK(gctx, false) })
+				err = l.loader.LoadReadState(loaded, columns)
 			}
-			admission, err = l.loader.LoadSegment(gctx, loaded, info, startPK)
 			physicalloadsegmentStage.Observe(time.Since(startedAt), stage.Outcome(err))
 			if timing != nil {
 				timing.LoadSegment = time.Since(startedAt)
@@ -159,6 +172,14 @@ func (l realQVSegmentLoader) LoadSegment(ctx context.Context, segment qvLoadedSe
 		return admission, err
 	}
 	return admission, local.segment.(*segments.LocalSegment).ValidateQueryViewFields(local.collection)
+}
+
+func (l realQVSegmentLoader) LoadReadState(segment qvLoadedSegment, columns segments.ReadState) error {
+	local, err := asQVLocalSegment(segment)
+	if err != nil {
+		return err
+	}
+	return local.segment.(*segments.LocalSegment).LoadReadState(columns)
 }
 
 func (l realQVSegmentLoader) LoadDeltaLogs(ctx context.Context, segment qvLoadedSegment, info *querypb.SegmentLoadInfo) error {

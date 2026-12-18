@@ -80,13 +80,12 @@ func TestSegmentResourceCatchupPublishesReadyWithFullScheduler(t *testing.T) {
 		f.r.manager.mu.Lock()
 		f.r.manager.scheduler = scheduler
 		f.r.manager.buffer = &fakeTransformLogBuffer{}
-		base := f.r.reads[0].base
-		base.ctx, base.catchupRunning = f.r.ctx, true
+		binding.transform = &bindingTransform{done: make(chan struct{}), catchupRunning: true}
 		f.r.operations.Add(1)
 		f.r.wakeLocked()
 		load := f.r.taskHandle
 		f.r.manager.mu.Unlock()
-		f.r.catchup(base)
+		f.r.catchupBinding(binding, binding.prepared, binding.transform)
 		synctest.Wait()
 		require.True(t, binding.reported)
 		select {

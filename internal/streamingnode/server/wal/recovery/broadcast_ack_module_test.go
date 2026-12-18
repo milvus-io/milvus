@@ -403,3 +403,40 @@ func TestBroadcastAckPersistenceDrain(t *testing.T) {
 		})
 	}
 }
+
+func TestSourceSwitchShardSplitRetainsOwnerUntilLocalSeedCompletes(t *testing.T) {
+	module := newBroadcastAckModule(moduleapi.Runtime{})
+	module.retryDelay = time.Millisecond
+	t.Cleanup(module.Close)
+	var acked atomic.Int32
+	module.ack = func(context.Context, message.ImmutableMessage) error {
+		acked.Add(1)
+		return nil
+	}
+	var prepared atomic.Int32
+	firstAttempt := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	module.prepareSwitch = func(context.Context, message.ImmutableMessage) error {
+		if prepared.Add(1) == 1 {
+			close(firstAttempt)
+			<-releaseFirst
+			return nodescheduler.ErrDelay
+		}
+		return nil
+	}
+	id := walimplstest.NewTestMessageID(3)
+	raw := message.NewSwitchShardSplitMessageBuilderV2().WithBroadcast([]string{"s", "a", "b"}).
+		WithHeader(&message.SwitchShardSplitMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: "s", TargetVchannels: []string{"a", "b"}, SwitchTimeTick: 4}).
+		WithBody(&message.SwitchShardSplitMessageBody{}).MustBuildBroadcast().
+		WithBroadcastID(7).SplitIntoMutableMessage()[0].
+		WithTimeTick(4).WithLastConfirmed(id).IntoImmutableMessage(id)
+	tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
+	module.Accept(tracker.Track(raw))
+	<-firstAttempt
+	require.Zero(t, tracker.CompletedPoint().TimeTick)
+	require.Zero(t, acked.Load())
+	close(releaseFirst)
+	require.Eventually(t, func() bool { return tracker.CompletedPoint().TimeTick == 4 }, time.Second, time.Millisecond)
+	require.EqualValues(t, 2, prepared.Load())
+	require.EqualValues(t, 1, acked.Load())
+}

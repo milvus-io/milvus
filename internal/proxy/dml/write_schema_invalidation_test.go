@@ -10,10 +10,12 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mq/msgstream"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 )
 
@@ -24,13 +26,18 @@ func TestInsertAppendReturnsMixedOutcomeWithoutReplay(t *testing.T) {
 	task := &InsertTask{
 		baseTask: baseTask{MetaCache: cache}, ctx: t.Context(), collectionID: 10,
 		vChannels: []string{"p_10v0", "p_10v1", "p_10v2"},
+		schema:    &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}}},
 		insertMsg: &msgstream.InsertMsg{InsertRequest: &msgpb.InsertRequest{Base: &commonpb.MsgBase{}}},
 		result:    &milvuspb.MutationResult{},
 	}
 	wal := &invalidationTestWAL{}
 	patch := mockey.Mock(streaming.WAL).Return(wal).Build()
 	defer patch.UnPatch()
-	patch = mockey.Mock(repackInsertMessages).Return([]message.MutableMessage{}, nil).Build()
+	var msgs []message.MutableMessage
+	for _, channel := range task.vChannels {
+		msgs = append(msgs, message.NewInsertMessageBuilderV2().WithHeader(&message.InsertMessageHeaderV2{}).WithBody(&messagespb.InsertMessageBody{}).WithVChannel(channel).MustBuildMutable())
+	}
+	patch = mockey.Mock(packInsertOrUpsertMessages).Return(msgs, nil).Build()
 	defer patch.UnPatch()
 	appends, invalidations := 0, 0
 	patch = mockey.Mock((*invalidationTestWAL).AppendMessagesWithOptions).To(func(_ *invalidationTestWAL, _ context.Context, _ []message.MutableMessage, _ ...streaming.AppendOption) streaming.AppendResponses {

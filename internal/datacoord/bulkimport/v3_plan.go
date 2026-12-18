@@ -21,6 +21,7 @@ package bulkimport
 
 import (
 	"math"
+	"slices"
 
 	"github.com/samber/lo"
 
@@ -30,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	importv3pb "github.com/milvus-io/milvus/pkg/v3/proto/importv3pb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -138,7 +140,8 @@ func reshardPlan(job ImportJob, p *datapb.ReshardTask, cfg importV3Config) (*imp
 	return &importv3pb.ReshardTaskPlan{
 		CollectionId:     job.GetCollectionID(),
 		CollectionSchema: job.GetSchema(),
-		Vchannels:        append([]string(nil), job.GetVchannels()...),
+		Vchannels:        slices.Clone(routing.ImportChannels(job.GetShardRouting(), job.GetVchannels())),
+		ShardRouting:     job.GetShardRouting(),
 		PartitionIds:     append([]int64(nil), job.GetPartitionIDs()...),
 		Files:            append([]*internalpb.ImportFile(nil), files...),
 		Options:          append([]*commonpb.KeyValuePair(nil), job.GetOptions()...),

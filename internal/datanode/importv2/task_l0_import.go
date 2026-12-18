@@ -232,7 +232,7 @@ func (t *L0ImportTask) importL0(reader binlog.L0Reader, outputs *importOutputs) 
 		if err != nil {
 			return err
 		}
-		delData, err := HashDeleteData(t, data)
+		delData, err := HashDeleteDataWithRouting(t, data, t.req.GetShardRouting())
 		if err != nil {
 			return err
 		}
@@ -270,5 +270,5 @@ func (t *L0ImportTask) syncDelete(delData []*storage.DeleteData, outputs *import
 
 func (t *L0ImportTask) deleteTask(segment *datapb.ImportRequestSegment, batch storage.OutputBatch) (*syncmgr.SyncTask, error) {
 	pack := new(syncmgr.SyncPack).WithLevel(datapb.SegmentLevel_L0).WithDeleteBatch(batch)
-	return NewSyncTask(t.allocator, t.metaCaches, segment, t.GetCollectionID(), pack, t.req.GetStorageConfig(), t.importCipher.Target)
+	return NewSyncTaskForChannel(t.allocator, t.metaCaches, segment, physicalImportChannel(t.req.GetShardRouting(), segment.GetVchannel()), t.GetCollectionID(), pack, t.req.GetStorageConfig(), t.importCipher.Target)
 }

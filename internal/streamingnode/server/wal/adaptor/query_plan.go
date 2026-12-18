@@ -62,6 +62,9 @@ func (w *walAdaptorImpl) admitQuery(ctx context.Context) (context.Context, func(
 
 func (w *walAdaptorImpl) latestQueryPlanMVCC(ctx context.Context, vchannel string) (*viewpb.QueryPlanMVCC, error) {
 	manager := w.param.MVCCManager.QueryMVCC()
+	if manager.ReadsFenced(vchannel) {
+		return nil, viewerror.NewSplitReadFenced(vchannel)
+	}
 	minimum := manager.Minimum(vchannel, true)
 	currentMVCC, ready := manager.Snapshot(vchannel, minimum)
 	if !ready {
@@ -74,6 +77,9 @@ func (w *walAdaptorImpl) latestQueryPlanMVCC(ctx context.Context, vchannel strin
 			}
 			return nil, err
 		}
+	}
+	if manager.ReadsFenced(vchannel) {
+		return nil, viewerror.NewSplitReadFenced(vchannel)
 	}
 	if currentMVCC.GrowingTimetick == 0 && currentMVCC.TransformingTimetick == 0 {
 		return nil, viewerror.NewViewNotFound("query mvcc for vchannel %s is unavailable", vchannel)
@@ -411,6 +417,9 @@ func (w *walAdaptorImpl) GetMVCCTimestamp(ctx context.Context, req *viewpb.GetMV
 }
 
 func (w *walAdaptorImpl) resolveQueryPlanMVCC(ctx context.Context, req *viewpb.GetQueryPlanRequest, vchannel string) (*viewpb.QueryPlanMVCC, error) {
+	if w.param != nil && w.param.MVCCManager != nil && w.param.MVCCManager.QueryMVCC().ReadsFenced(vchannel) {
+		return nil, viewerror.NewSplitReadFenced(vchannel)
+	}
 	switch mvcc := req.GetMvcc().(type) {
 	case *viewpb.GetQueryPlanRequest_BarrierMvcc:
 		return w.resolveBarrierMVCC(ctx, vchannel, mvcc.BarrierMvcc)

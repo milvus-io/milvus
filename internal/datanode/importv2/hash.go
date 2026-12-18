@@ -26,7 +26,9 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
 	importcommon "github.com/milvus-io/milvus/internal/util/importutilv2/common"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -140,6 +142,12 @@ func (w *HashWorkers) run(count int, work func(int) error) error {
 func RouteHashRows(schema *schemapb.CollectionSchema, vchannels []string, partitionIDs []int64,
 	rows *storage.InsertData, pool *HashWorkers, visit func(channel, partition int, rows []int) error,
 ) error {
+	return RouteHashRowsWithRouting(schema, vchannels, partitionIDs, rows, nil, pool, visit)
+}
+
+func RouteHashRowsWithRouting(schema *schemapb.CollectionSchema, vchannels []string, partitionIDs []int64,
+	rows *storage.InsertData, shardRouting *internalpb.ImportShardRouting, pool *HashWorkers, visit func(channel, partition int, rows []int) error,
+) error {
 	channels, partitions := len(vchannels), len(partitionIDs)
 	if schema == nil || rows == nil || channels == 0 || partitions == 0 {
 		return merr.WrapErrServiceInternalMsg("invalid hash input")
@@ -150,7 +158,10 @@ func RouteHashRows(schema *schemapb.CollectionSchema, vchannels []string, partit
 	}
 	part, _ := typeutil.GetPartitionKeyFieldSchema(schema)
 	pkColumn, partColumn := rows.Data[pk.GetFieldID()], rows.Data[part.GetFieldID()]
-	hashPK := hashByVChannel(int64(channels), pk)
+	hashPK, err := importPKHash(vchannels, pk, shardRouting)
+	if err != nil {
+		return err
+	}
 	hashPartition := hashByPartition(int64(partitions), part)
 	bucketFor := func(i int) int {
 		return int(hashPK(routingValue(pkColumn, i)))*partitions + int(hashPartition(routingValue(partColumn, i)))
@@ -226,6 +237,10 @@ func RouteHashRows(schema *schemapb.CollectionSchema, vchannels []string, partit
 }
 
 func HashDeleteData(task Task, delData *storage.DeleteData) ([]*storage.DeleteData, error) {
+	return HashDeleteDataWithRouting(task, delData, nil)
+}
+
+func HashDeleteDataWithRouting(task Task, delData *storage.DeleteData, route *internalpb.ImportShardRouting) ([]*storage.DeleteData, error) {
 	var (
 		schema     = typeutil.AppendSystemFields(task.GetSchema())
 		channelNum = len(task.GetVchannels())
@@ -236,7 +251,10 @@ func HashDeleteData(task Task, delData *storage.DeleteData) ([]*storage.DeleteDa
 		return nil, err
 	}
 
-	f1 := hashByVChannel(int64(channelNum), pkField)
+	f1, err := importPKHash(task.GetVchannels(), pkField, route)
+	if err != nil {
+		return nil, err
+	}
 
 	res := make([]*storage.DeleteData, channelNum)
 	for i := 0; i < channelNum; i++ {
@@ -275,6 +293,10 @@ func getRowSizeFromInsertData(rows *storage.InsertData, i int) int {
 // GetRowsStats uses the same decoded columns for segment planning and the
 // task's I/O basis, including function outputs generated during import.
 func GetRowsStats(task Task, rows *storage.InsertData) (map[string]*datapb.PartitionImportStats, int, error) {
+	return GetRowsStatsWithRouting(task, rows, nil)
+}
+
+func GetRowsStatsWithRouting(task Task, rows *storage.InsertData, route *internalpb.ImportShardRouting) (map[string]*datapb.PartitionImportStats, int, error) {
 	var (
 		schema       = task.GetSchema()
 		channelNum   = len(task.GetVchannels())
@@ -325,16 +347,37 @@ func GetRowsStats(task Task, rows *storage.InsertData) (map[string]*datapb.Parti
 			hashByPartRowsCount[p]++
 			hashByPartDataSize[p] += getRowSizeFromInsertData(rows, i) + generated
 		}
-		// When autoID is enabled, the generated IDs will be evenly hashed across all channels.
-		// Therefore, here we just assign an average number of rows to each channel.
+		// The IDs do not exist yet. Estimate each logical bucket by its share
+		// of residues; a sibling can own more than a freshly split child.
+		weights := make([]int, channelNum)
+		denominator := channelNum
+		if route == nil {
+			for i := range weights {
+				weights[i] = 1
+			}
+		} else {
+			if err := routing.ValidateImportImage(route); err != nil {
+				return nil, 0, err
+			}
+			if !slices.Equal(task.GetVchannels(), route.LogicalVchannels) {
+				return nil, 0, merr.WrapErrDataIntegrityMsg("import worker channel order differs from job routing")
+			}
+			denominator = len(route.ResidueToLogical)
+			for _, idx := range route.ResidueToLogical {
+				weights[idx]++
+			}
+		}
 		for i := 0; i < channelNum; i++ {
 			for j := 0; j < partitionNum; j++ {
-				hashRowsCount[i][j] = hashByPartRowsCount[j] / channelNum
-				hashDataSize[i][j] = hashByPartDataSize[j] / channelNum
+				hashRowsCount[i][j] = hashByPartRowsCount[j] * weights[i] / denominator
+				hashDataSize[i][j] = hashByPartDataSize[j] * weights[i] / denominator
 			}
 		}
 	} else {
-		f1 := hashByVChannel(int64(channelNum), pkField)
+		f1, err := importPKHash(task.GetVchannels(), pkField, route)
+		if err != nil {
+			return nil, 0, err
+		}
 		f2 := hashByPartition(int64(partitionNum), partKeyField)
 		pkColumn := rows.Data[id1]
 		for i := 0; i < rowNum; i++ {
@@ -363,6 +406,10 @@ func GetRowsStats(task Task, rows *storage.InsertData) (map[string]*datapb.Parti
 }
 
 func GetDeleteStats(task Task, delData *storage.DeleteData) (map[string]*datapb.PartitionImportStats, error) {
+	return GetDeleteStatsWithRouting(task, delData, nil)
+}
+
+func GetDeleteStatsWithRouting(task Task, delData *storage.DeleteData, route *internalpb.ImportShardRouting) (map[string]*datapb.PartitionImportStats, error) {
 	var (
 		schema     = typeutil.AppendSystemFields(task.GetSchema())
 		channelNum = len(task.GetVchannels())
@@ -373,7 +420,10 @@ func GetDeleteStats(task Task, delData *storage.DeleteData) (map[string]*datapb.
 		return nil, err
 	}
 
-	f1 := hashByVChannel(int64(channelNum), pkField)
+	f1, err := importPKHash(task.GetVchannels(), pkField, route)
+	if err != nil {
+		return nil, err
+	}
 
 	hashRowsCount := make([][]int, channelNum)
 	hashDataSize := make([][]int, channelNum)
@@ -402,6 +452,22 @@ func GetDeleteStats(task Task, delData *storage.DeleteData) (map[string]*datapb.
 	}
 
 	return res, nil
+}
+
+// importPKHash uses the existing typed PK hash, then resolves the residue
+// against the same published bucket order that reserved the segment IDs.
+func importPKHash(channels []string, pk *schemapb.FieldSchema, route *internalpb.ImportShardRouting) (func(any) int64, error) {
+	if route == nil {
+		return hashByVChannel(int64(len(channels)), pk), nil
+	}
+	if err := routing.ValidateImportImage(route); err != nil {
+		return nil, err
+	}
+	if !slices.Equal(channels, route.LogicalVchannels) {
+		return nil, merr.WrapErrDataIntegrityMsg("import worker channel order differs from the job routing generation")
+	}
+	residue := hashByVChannel(int64(len(route.ResidueToLogical)), pk)
+	return func(value any) int64 { return int64(route.ResidueToLogical[residue(value)]) }, nil
 }
 
 func hashByVChannel(channelNum int64, pkField *schemapb.FieldSchema) func(pk any) int64 {

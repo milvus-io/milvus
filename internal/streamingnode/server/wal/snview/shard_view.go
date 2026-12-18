@@ -115,9 +115,10 @@ func (s *snShardView) startRecoveryVersions(versions []qviews.QueryViewVersion) 
 		entry := s.views[version]
 		qvobserve.Observe(s.ctx, qvobserve.StreamingNodeRecoverAcquireResourceEvent{View: key})
 		s.resMgr.Acquire(AcquireResource{
-			Key:            key,
-			Meta:           entry.sm.Meta(),
-			PartitionStats: entry.sm.SNView().GetPartitionStats(),
+			Key:              key,
+			Meta:             entry.sm.Meta(),
+			PartitionStats:   entry.sm.SNView().GetPartitionStats(),
+			SealedSegmentIDs: splitSealedSegmentIDs(entry.sm.Meta(), entry.sm.QueryNodes()),
 			OnReady: func() {
 				s.notifyRecoveringDone(version, entry)
 			},
@@ -273,12 +274,13 @@ func (s *snShardView) startPreparingLocked(av *handler.ApplyView, failed *snView
 	qvobserve.Observe(s.ctx, qvobserve.StreamingNodeAcquireResourceEvent{View: key})
 	s.consumeReport(entry)
 	s.resMgr.Acquire(AcquireResource{
-		Retry:           failed != nil,
-		Key:             key,
-		Meta:            sm.Meta(),
-		PartitionStats:  sm.SNView().GetPartitionStats(),
-		OnReady:         func() { s.notifyReady(key.QueryViewVersion, entry) },
-		OnUnrecoverable: func() { s.notifyUnrecoverable(key.QueryViewVersion, entry) },
+		Retry:            failed != nil,
+		Key:              key,
+		Meta:             sm.Meta(),
+		PartitionStats:   sm.SNView().GetPartitionStats(),
+		SealedSegmentIDs: splitSealedSegmentIDs(sm.Meta(), pb.QueryNode),
+		OnReady:          func() { s.notifyReady(key.QueryViewVersion, entry) },
+		OnUnrecoverable:  func() { s.notifyUnrecoverable(key.QueryViewVersion, entry) },
 	})
 }
 
@@ -642,7 +644,7 @@ func (s *snShardView) publishReplicaLocked(entry *snViewEntry) {
 		}
 		entry.preparing = preparing
 	}
-	up := state == qviews.QueryViewStateUp && !entry.leaseDisabled
+	up := state == qviews.QueryViewStateUp && !entry.leaseDisabled && !qviews.IsStandbySplitViewMeta(entry.sm.Meta())
 	wasUp := entry.servingView != nil
 	if wasUp == up && !preparingChanged {
 		return
@@ -673,6 +675,19 @@ func (s *snShardView) publishReplicaLocked(entry *snViewEntry) {
 
 func collectionIDForEntry(entry *snViewEntry) int64 {
 	return entry.sm.Meta().GetCollectionId()
+}
+
+func splitSealedSegmentIDs(meta *viewpb.QueryViewMeta, qns []*viewpb.QueryViewOfQueryNode) []int64 {
+	if meta.GetSplitSource() == nil {
+		return nil
+	}
+	var ids []int64
+	for _, qn := range qns {
+		for _, part := range qn.GetPartitions() {
+			ids = append(ids, part.GetSegmentIds()...)
+		}
+	}
+	return ids
 }
 
 var snCatalogSave = stage.New("streamingNode", "view_load", "catalog_save")

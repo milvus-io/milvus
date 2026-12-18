@@ -71,6 +71,14 @@ func (c *DDLCallback) dropCollectionV1AckCallback(ctx context.Context, result me
 	msg := result.Message
 	header := msg.Header()
 	body := msg.MustBody()
+	// The broadcaster journals this ACK before invoking the callback. It
+	// retries preemption and teardown even if the client or coordinator exits.
+	if c.splitCoordinator != nil {
+		if err := c.splitCoordinator.BeginDroppedShardSplit(ctx, header.CollectionId); err != nil {
+			return err
+		}
+	}
+	dropTicks := make(map[string]uint64, len(result.Results))
 	for vchannel, result := range result.Results {
 		collectionID := msg.Header().CollectionId
 		if funcutil.IsControlChannel(vchannel) {
@@ -151,6 +159,12 @@ func (c *DDLCallback) dropCollectionV1AckCallback(ctx context.Context, result me
 		})
 		if err := merr.CheckRPCCall(resp, err); err != nil {
 			return merr.Wrap(err, "failed to drop virtual channel")
+		}
+		dropTicks[vchannel] = result.TimeTick
+	}
+	if c.splitCoordinator != nil {
+		if err := c.splitCoordinator.CompleteDroppedShardSplit(ctx, header.CollectionId, dropTicks); err != nil {
+			return err
 		}
 	}
 	// add the collection tombstone to the sweeper.

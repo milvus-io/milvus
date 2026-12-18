@@ -1,0 +1,142 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package dataview
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+)
+
+func TestDataViewSplitSourceRetentionAndDrainingFlush(t *testing.T) {
+	ctx := t.Context()
+	catalog := &fakeDataViewCatalog{}
+	m := NewManager(catalog, nil).(*dataViewManager)
+
+	// Uncreated collection returns error from PrepareShardSplit.
+	_, _, _, _, err := m.BeginSplitViewUpdate(999)
+	require.Error(t, err)
+
+	_, err = m.OnCreateCollection(ctx, CreateCollectionDataViewEvent{
+		CollectionID:    1,
+		VChannels:       []string{"p0_1v0"},
+		TransformStarts: map[string]uint64{"p0_1v0": 20},
+	})
+	require.NoError(t, err)
+
+	// Publish prewarm target shards (SwitchTimeTick == 0) alongside S.
+	_, next, commit, abort, err := m.BeginSplitViewUpdate(1)
+	require.NoError(t, err)
+	next.Shards = append(next.Shards,
+		&viewpb.DataViewOfShard{
+			Vchannel:                             "p1_1v1",
+			CompactedTransformStartAfterTimetick: 18,
+			GrowingTransformStartAfterTimetick:   20,
+			SplitSource:                          &viewpb.SplitSource{ParentVchannel: "p0_1v0", GrowingStartAfterTimetick: 20, SwitchTimetick: 0},
+		},
+		&viewpb.DataViewOfShard{
+			Vchannel:                             "p2_1v2",
+			CompactedTransformStartAfterTimetick: 20,
+			GrowingTransformStartAfterTimetick:   20,
+			SplitSource:                          &viewpb.SplitSource{ParentVchannel: "p0_1v0", GrowingStartAfterTimetick: 20, SwitchTimetick: 0},
+		},
+	)
+	require.NoError(t, commit())
+	abort()
+	require.NoError(t, m.GarbageCollect(ctx, 1, 1))
+
+	// Prewarm shards do not retain their own target pchannels, but pin S on p0.
+	require.Empty(t, m.DataViewRetention("p1"))
+	require.Empty(t, m.DataViewRetention("p2"))
+	require.Equal(t, map[string]uint64{"p0_1v0": 18}, m.DataViewRetention("p0"))
+
+	// Cut over: remove S and set SplitSource.SwitchTimetick = 50 on T1/T2.
+	_, next, commit, abort, err = m.BeginSplitViewUpdate(1)
+	require.NoError(t, err)
+	next.Shards = []*viewpb.DataViewOfShard{
+		{
+			Vchannel:                             "p1_1v1",
+			CompactedTransformStartAfterTimetick: 20,
+			GrowingTransformStartAfterTimetick:   60,
+			SplitSource:                          &viewpb.SplitSource{ParentVchannel: "p0_1v0", GrowingStartAfterTimetick: 20, SwitchTimetick: 50},
+		},
+		{
+			Vchannel:                             "p2_1v2",
+			CompactedTransformStartAfterTimetick: 20,
+			GrowingTransformStartAfterTimetick:   60,
+			SplitSource:                          &viewpb.SplitSource{ParentVchannel: "p0_1v0", GrowingStartAfterTimetick: 20, SwitchTimetick: 50},
+		},
+	}
+	require.NoError(t, commit())
+	abort()
+	require.NoError(t, m.GarbageCollect(ctx, 1, 1))
+
+	// S is no longer in view.Shards, yet DataViewRetention("p0") still pins S at 20.
+	require.Equal(t, map[string]uint64{"p0_1v0": 20}, m.DataViewRetention("p0"))
+	require.Equal(t, map[string]uint64{"p1_1v1": 20}, m.DataViewRetention("p1"))
+
+	// Tail flush from switched-out S with SplitTargetVchannel="p1_1v1" is remapped
+	// into p1_1v1 without regressing its transform frontier (empty target had a=20),
+	// and SplitSource.GrowingStartAfterTimetick advances capped at SwitchTimeTick (50).
+	flushView, commitFlush, abortFlush, err := m.PrepareFlush(ctx, FlushDataViewEvent{
+		CollectionID:           1,
+		GrowingTransformStarts: map[string]uint64{"p0_1v0": 70, "p1_1v1": 65},
+		Segments: []LoadableSegment{{
+			SegmentID:                   101,
+			PartitionID:                 7,
+			VChannel:                    "p0_1v0",
+			SplitTargetVchannel:         "p1_1v1",
+			ManifestVersion:             1,
+			TransformStartAfterTimetick: 35,
+		}},
+	})
+	require.NoError(t, err)
+	commitFlush()
+	abortFlush()
+	require.Len(t, flushView.GetShards(), 2)
+	for _, sh := range flushView.GetShards() {
+		require.EqualValues(t, 50, sh.GetSplitSource().GetGrowingStartAfterTimetick())
+		if sh.GetVchannel() == "p1_1v1" {
+			require.Len(t, sh.GetPartitions(), 1)
+			require.Equal(t, []int64{101}, sh.GetPartitions()[0].GetSegmentIds())
+			require.EqualValues(t, 35, sh.GetCompactedTransformStartAfterTimetick())
+			require.EqualValues(t, 65, sh.GetGrowingTransformStartAfterTimetick())
+		} else {
+			require.EqualValues(t, 50, sh.GetCompactedTransformStartAfterTimetick())
+		}
+	}
+
+	// Clear SplitSource (FinishShardSplitDrain) -> GC releases S retention on p0.
+	_, next, commit, abort, err = m.BeginSplitViewUpdate(1)
+	require.NoError(t, err)
+	for _, sh := range next.GetShards() {
+		sh.SplitSource = nil
+		sh.CompactedTransformStartAfterTimetick = 50
+		for _, p := range sh.GetPartitions() {
+			for i := range p.SegmentTransformStartAfterTimeticks {
+				p.SegmentTransformStartAfterTimeticks[i] = 50
+			}
+		}
+	}
+	require.NoError(t, commit())
+	abort()
+	require.NoError(t, m.GarbageCollect(ctx, 1, 1))
+	require.Empty(t, m.DataViewRetention("p0"))
+	require.Equal(t, map[string]uint64{"p1_1v1": 50}, m.DataViewRetention("p1"))
+}

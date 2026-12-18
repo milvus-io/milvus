@@ -185,14 +185,15 @@ func (c *legacyClient) MaxRetries() int {
 
 func (c *legacyClient) Search(ctx context.Context, req *LegacySearchRequest) (result *LegacySearchResult, err error) {
 	defer func() { err = ToMilvusError(err) }()
+	return withReadTopology(ctx, c.shardResolver, req.Req.GetCollectionID(), func(ctx context.Context, vchannels []string) (*LegacySearchResult, error) {
+		return c.searchOnChannels(ctx, req, vchannels)
+	})
+}
+
+func (c *legacyClient) searchOnChannels(ctx context.Context, req *LegacySearchRequest, vchannels []string) (*LegacySearchResult, error) {
 	if req.AllowStreaming {
 		c.shardClient.selection.maybeCleanup(time.Now())
-		return c.searchStream(ctx, req, req.ReduceStreamChunkBytes)
-	}
-
-	vchannels, err := c.shardResolver.ResolveVChannels(ctx, req.Req.CollectionID)
-	if err != nil {
-		return nil, err
+		return c.searchStream(ctx, req, req.ReduceStreamChunkBytes, vchannels)
 	}
 
 	collector := newLegacySearchCollector()
@@ -278,11 +279,8 @@ func openVchannelStreams[T any](ctx context.Context, count int, open func(contex
 	return streams, plans, streamPlans, nil
 }
 
-func (c *legacyClient) searchStream(ctx context.Context, req *LegacySearchRequest, chunkBytes int) (*LegacySearchResult, error) {
-	vchannels, err := c.shardResolver.ResolveVChannels(ctx, req.Req.GetCollectionID())
-	if err != nil {
-		return nil, err
-	}
+func (c *legacyClient) searchStream(ctx context.Context, req *LegacySearchRequest, chunkBytes int, vchannels []string) (*LegacySearchResult, error) {
+	var err error
 
 	requests := []*internalpb.SearchRequest{req.Req}
 	if req.Req.GetIsAdvanced() {
@@ -347,13 +345,15 @@ func (c *legacyClient) Query(ctx context.Context, req *LegacyQueryRequest) (resu
 	if req.Plans != nil {
 		return c.queryRetainedPlans(ctx, req)
 	}
+	return withReadTopology(ctx, c.shardResolver, req.Req.GetCollectionID(), func(ctx context.Context, vchannels []string) (*LegacyQueryResult, error) {
+		return c.queryOnChannels(ctx, req, vchannels)
+	})
+}
+
+func (c *legacyClient) queryOnChannels(ctx context.Context, req *LegacyQueryRequest, vchannels []string) (*LegacyQueryResult, error) {
 	if req.AllowStreaming {
 		c.shardClient.selection.maybeCleanup(time.Now())
-		return c.queryStream(ctx, req, req.ReduceStreamChunkBytes)
-	}
-	vchannels, err := c.shardResolver.ResolveVChannels(ctx, req.Req.CollectionID)
-	if err != nil {
-		return nil, err
+		return c.queryStream(ctx, req, req.ReduceStreamChunkBytes, vchannels)
 	}
 
 	collector := newLegacyQueryCollector()
@@ -390,12 +390,7 @@ func (c *legacyClient) Query(ctx context.Context, req *LegacyQueryRequest) (resu
 	}, nil
 }
 
-func (c *legacyClient) queryStream(ctx context.Context, req *LegacyQueryRequest, chunkBytes int) (*LegacyQueryResult, error) {
-	vchannels, err := c.shardResolver.ResolveVChannels(ctx, req.Req.GetCollectionID())
-	if err != nil {
-		return nil, err
-	}
-
+func (c *legacyClient) queryStream(ctx context.Context, req *LegacyQueryRequest, chunkBytes int, vchannels []string) (*LegacyQueryResult, error) {
 	vchannelStreams, shardPlans, streamPlans, err := openVchannelStreams(ctx, len(vchannels),
 		func(setupCtx context.Context, register func(context.CancelFunc), i int) (queryreducestream.ReduceStream, *ShardPlan, error) {
 			return c.shardClient.QueryStream(ctx, &ShardQueryRequest{
