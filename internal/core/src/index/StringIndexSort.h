@@ -176,6 +176,12 @@ class StringIndexSort : public StringIndex {
     TargetBitmap
     IsNotNull() override;
 
+    std::optional<BitmapValidity>
+    SharedValidity() const override {
+        AssertInfo(is_built_, "index has not been built");
+        return BitmapValidity::Share(validity_kind_, valid_bitset_);
+    }
+
     const TargetBitmap
     Range(const std::string& value, OpType op) override;
 
@@ -231,7 +237,9 @@ class StringIndexSort : public StringIndex {
     bool is_built_ = false;
     Config config_;
     size_t total_num_rows_{0};
-    TargetBitmap valid_bitset_;
+    std::shared_ptr<TargetBitmap> valid_bitset_{
+        std::make_shared<TargetBitmap>()};
+    ValidityKind validity_kind_{ValidityKind::AllValid};
     // idx_to_offsets: maps row_id → unique value index.
     // Build/memory-load paths use the vector; mmap-load points into mmap_meta_data_.
     std::vector<int32_t> idx_to_offsets_;  // memory mode owner
