@@ -3740,7 +3740,7 @@ Disabled if the value is less or equal to 0.`,
 	p.ConnectionCheckIntervalSeconds = ParamItem{
 		Key:          "proxy.connectionCheckIntervalSeconds",
 		Version:      "2.3.11",
-		Doc:          "the interval time(in seconds) for connection manager to scan inactive client info",
+		Doc:          "the interval time(in seconds) for connection manager to check whether the number of client infos exceeds proxy.maxConnectionNum",
 		DefaultValue: "120",
 		Export:       true,
 	}
@@ -3749,7 +3749,7 @@ Disabled if the value is less or equal to 0.`,
 	p.ConnectionClientInfoTTLSeconds = ParamItem{
 		Key:          "proxy.connectionClientInfoTTLSeconds",
 		Version:      "2.3.11",
-		Doc:          "inactive client info TTL duration, in seconds",
+		Doc:          "inactive client info TTL duration, in seconds. A client inactive for longer is not listed until it sends a request again",
 		DefaultValue: "86400",
 		Export:       true,
 	}

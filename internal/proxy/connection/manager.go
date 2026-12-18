@@ -49,7 +49,6 @@ func (s *connectionManager) checkLoop() {
 			mlog.Info(context.TODO(), "connection manager closed")
 			return
 		case <-t.C:
-			s.removeLongInactiveClients()
 			// not sure if we should purge them periodically.
 			s.purgeIfNumOfClientsExceed()
 			t.Reset(paramtable.Get().ProxyCfg.ConnectionCheckIntervalSeconds.GetAsDuration(time.Second))
@@ -108,11 +107,16 @@ func (s *connectionManager) KeepActive(identifier int64) {
 	s.Update(identifier)
 }
 
+// List returns the clients that were active within the client info TTL.
+// Inactive clients are only hidden, not removed: ClientInfo is sent once, at
+// Connect, so a removed client could not be listed again when it resumes.
+// purgeIfNumOfClientsExceed bounds the number of retained clients.
 func (s *connectionManager) List() []*commonpb.ClientInfo {
+	ttl := paramtable.Get().ProxyCfg.ConnectionClientInfoTTLSeconds.GetAsDuration(time.Second)
 	clients := make([]*commonpb.ClientInfo, 0, s.clientInfos.Len())
 
 	s.clientInfos.Range(func(identifier int64, info clientInfo) bool {
-		if info.ClientInfo != nil {
+		if info.ClientInfo != nil && time.Since(info.lastActiveTime) <= ttl {
 			client := typeutil.Clone(info.ClientInfo)
 			if client.Reserved == nil {
 				client.Reserved = make(map[string]string)
@@ -147,17 +151,6 @@ func (s *connectionManager) Update(identifier int64) {
 		info.lastActiveTime = time.Now()
 		s.clientInfos.Insert(identifier, info)
 	}
-}
-
-func (s *connectionManager) removeLongInactiveClients() {
-	ttl := paramtable.Get().ProxyCfg.ConnectionClientInfoTTLSeconds.GetAsDuration(time.Second)
-	s.clientInfos.Range(func(candidate int64, info clientInfo) bool {
-		if time.Since(info.lastActiveTime) > ttl {
-			mlog.Info(context.TODO(), "client deregister", info.GetLogger()...)
-			s.clientInfos.Remove(candidate)
-		}
-		return true
-	})
 }
 
 func newConnectionManager() *connectionManager {

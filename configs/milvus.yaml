@@ -541,8 +541,8 @@ proxy:
         methods: "Upsert, /v2/vectordb/entities/upsert"
     cacheSize: 0 # Size of log of write cache, in byte. (Close write cache if size was 0)
     cacheFlushInterval: 3 # time interval of auto flush write cache, in seconds. (Close auto flush if interval was 0)
-  connectionCheckIntervalSeconds: 120 # the interval time(in seconds) for connection manager to scan inactive client info
-  connectionClientInfoTTLSeconds: 86400 # inactive client info TTL duration, in seconds
+  connectionCheckIntervalSeconds: 120 # the interval time(in seconds) for connection manager to check whether the number of client infos exceeds proxy.maxConnectionNum
+  connectionClientInfoTTLSeconds: 86400 # inactive client info TTL duration, in seconds. A client inactive for longer is not listed until it sends a request again
   maxConnectionNum: 10000 # the max client info numbers that proxy should manage, avoid too many client infos
   gracefulStopTimeout: 30 # seconds. force stop node without graceful stop
   slowQuerySpanInSeconds: 1 # threshold for slow query detection in seconds. For Search/HybridSearch requests, the time is divided by nq for more accurate per-query measurement. Triggers slow log, WebUI display, and metrics.

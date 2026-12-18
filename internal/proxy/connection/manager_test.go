@@ -65,3 +65,42 @@ func TestConnectionManager_Purge(t *testing.T) {
 		return s.clientInfos.Len() <= 2
 	}, time.Second*5, time.Second)
 }
+
+func TestConnectionManager_ResumeAfterTTL(t *testing.T) {
+	paramtable.Init()
+
+	pt := paramtable.Get()
+	pt.Save(pt.ProxyCfg.ConnectionCheckIntervalSeconds.Key, "1")
+	pt.Save(pt.ProxyCfg.ConnectionClientInfoTTLSeconds.Key, "2")
+	defer pt.Reset(pt.ProxyCfg.ConnectionCheckIntervalSeconds.Key)
+	defer pt.Reset(pt.ProxyCfg.ConnectionClientInfoTTLSeconds.Key)
+	s := newConnectionManager()
+	defer s.Stop()
+
+	s.Register(context.TODO(), 1, &commonpb.ClientInfo{SdkType: "Python", Host: "host-1"})
+	assert.Len(t, s.List(), 1)
+
+	// Stay idle past the TTL and at least one further check.
+	assert.Eventually(t, func() bool {
+		return len(s.List()) == 0
+	}, time.Second*10, time.Millisecond*100)
+	time.Sleep(time.Millisecond * 1500)
+	assert.Empty(t, s.List())
+
+	resumedAt := time.Now()
+	s.KeepActive(1)
+
+	clients := s.List()
+	if assert.Len(t, clients, 1) {
+		assert.Equal(t, "1", clients[0].GetReserved()["identifier"])
+		assert.Equal(t, "Python", clients[0].GetSdkType())
+		assert.Equal(t, "host-1", clients[0].GetHost())
+	}
+	info, ok := s.clientInfos.Get(1)
+	assert.True(t, ok)
+	assert.False(t, info.lastActiveTime.Before(resumedAt))
+
+	// An identifier that never registered must not be listed.
+	s.KeepActive(2)
+	assert.Len(t, s.List(), 1)
+}
