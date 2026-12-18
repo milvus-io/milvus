@@ -412,6 +412,9 @@ EstimatePreparedSegmentLoad(CSegmentLoadPlan handle,
     try {
         AssertInfo(handle && output, "load plan or estimate output is null");
         *output = {};
+        AssertInfo(
+            options.field_size_count == 0 || options.field_sizes != nullptr,
+            "field size hints are null with a nonzero count");
         auto& plan = *static_cast<
             milvus::segcore::ChunkedSegmentSealedImpl::PreparedLoadPlan*>(
             handle);
