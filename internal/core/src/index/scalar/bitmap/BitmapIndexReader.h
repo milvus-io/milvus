@@ -133,6 +133,7 @@ struct BitmapPostingStorage {
     BitmapPostingMap<T, Posting> postings;
     BitmapStorageOptions options;
     ValidityKind validity_kind;
+    bool single_posting_covers_valid_rows{false};
     std::vector<const T*> offset_cache;
     // Keys in map order and range_prefix[i] = rows in the first i postings,
     // for complement range evaluation. Empty unless that path is allowed.

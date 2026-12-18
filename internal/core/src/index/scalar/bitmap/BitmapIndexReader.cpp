@@ -22,7 +22,9 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <folly/small_vector.h>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -475,18 +477,77 @@ class BitmapIndexReaderImplCommon : public BitmapIndexReader<T> {
     }
 
  private:
+    static auto
+    FindPosting(const Storage& storage, const T& value) {
+        if constexpr (std::is_floating_point_v<T>) {
+            if (std::isnan(value)) {
+                return storage.postings.end();
+            }
+        }
+        return storage.postings.find(value);
+    }
+
     TargetBitmap
     InStorage(const Storage& storage, size_t n, const T* values) const {
         AssertInfo(n == 0 || values != nullptr,
                    "bitmap In received null values with non-zero count");
-        TargetBitmap result(storage.options.total_num_rows, false);
-        for (size_t i = 0; i < n; ++i) {
-            if constexpr (std::is_floating_point_v<T>) {
-                if (std::isnan(values[i])) {
+        if constexpr (std::is_same_v<Posting, TargetBitmap>) {
+            // Read every matching posting once and write each output word
+            // once. In particular, avoid zero-fill + OR for one match.
+            const TargetBitmap* first = nullptr;
+            folly::small_vector<const uint64_t*, 8> others;
+            for (size_t i = 0; i < n; ++i) {
+                const auto it = FindPosting(storage, values[i]);
+                if (it == storage.postings.end()) {
                     continue;
                 }
+                if (!first) {
+                    first = &it->second;
+                } else if (first != &it->second) {
+                    others.push_back(it->second.data());
+                }
             }
-            const auto it = storage.postings.find(values[i]);
+            if (!first) {
+                return TargetBitmap(storage.options.total_num_rows, false);
+            }
+            if (others.empty()) {
+                return first->clone();
+            }
+            TargetBitmap result(storage.options.total_num_rows);
+            // Combine a cache line at a time so the compiler can vectorize
+            // across adjacent words and amortize each posting pointer load.
+            constexpr size_t width = 8;
+            size_t i = 0;
+            for (; i + width <= result.size_in_elements(); i += width) {
+                std::array<uint64_t, width> words;
+                std::copy_n(first->data() + i, width, words.begin());
+                for (const auto* posting : others) {
+                    for (size_t j = 0; j < width; ++j) {
+                        words[j] |= posting[i + j];
+                    }
+                }
+                std::copy_n(words.begin(), width, result.data() + i);
+            }
+            for (; i < result.size_in_elements(); ++i) {
+                auto word = first->data()[i];
+                for (const auto* posting : others) {
+                    word |= posting[i];
+                }
+                result.data()[i] = word;
+            }
+            return result;
+        }
+        if (storage.single_posting_covers_valid_rows) {
+            for (size_t i = 0; i < n; ++i) {
+                if (FindPosting(storage, values[i]) != storage.postings.end()) {
+                    return storage.options.valid_bitset.clone();
+                }
+            }
+            return TargetBitmap(storage.options.total_num_rows, false);
+        }
+        TargetBitmap result(storage.options.total_num_rows, false);
+        for (size_t i = 0; i < n; ++i) {
+            const auto it = FindPosting(storage, values[i]);
             if (it != storage.postings.end()) {
                 UnionPosting(result, it->second);
             }
@@ -666,6 +727,25 @@ BitmapPostingStorage<T, Posting>::BitmapPostingStorage(
     validity_kind = BitmapValidity::Classify(options.valid_bitset);
     if (options.value_type == DataType::NONE) {
         options.value_type = CppDataType<bitmap_query_t<T>>();
+    }
+    if constexpr (std::is_same_v<Posting, TargetBitmap>) {
+        for (const auto& [key, posting] : postings) {
+            AssertInfo(posting.size() == options.total_num_rows,
+                       "bitmap posting size mismatch");
+        }
+    }
+    // Cardinality alone cannot establish coverage (e.g. empty arrays).
+    // Verify it once, including for nullable columns with gaps.
+    if constexpr (std::is_same_v<Posting, roaring::Roaring>) {
+        if (postings.size() == 1 && options.value_lookup && !options.nested) {
+            const auto& posting = postings.begin()->second;
+            single_posting_covers_valid_rows =
+                posting.cardinality() == options.valid_bitset.count() &&
+                std::all_of(posting.begin(), posting.end(), [&](auto row) {
+                    return row < options.total_num_rows &&
+                           options.valid_bitset[row];
+                });
+        }
     }
     // Complement range evaluation needs every valid row in exactly one
     // posting: the loader enforces disjoint postings for value_lookup

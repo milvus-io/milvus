@@ -260,6 +260,78 @@ TEST(BitmapIndexReaderTest, AdvertisesPrimitivePredicateMatrix) {
     ExpectPredicateProfiles<std::string_view>("Varchar");
 }
 
+TEST(BitmapIndexReaderTest, DenseUnionAcrossBlocksAndTail) {
+    constexpr size_t rows = 1025;
+    BitmapBitsetPostingMap<int64_t> postings;
+    std::vector<int64_t> keys;
+    for (int64_t key = 0; key < 12; ++key) {
+        keys.push_back(key);
+        TargetBitmap bits(rows);
+        for (size_t i = key; i < rows; i += 13) {
+            bits.set(i);
+        }
+        postings.emplace(key, std::move(bits));
+    }
+    auto reader = CreateBitmapIndexReader<int64_t>(
+        std::move(postings),
+        BitmapStorageOptions{.valid_bitset = TargetBitmap(rows, true),
+                             .total_num_rows = rows});
+    auto matches = reader->In(keys.size(), keys.data());
+    for (size_t i = 0; i < rows; ++i) {
+        EXPECT_EQ(bool(matches[i]), i % 13 != 12);
+    }
+}
+
+TEST(BitmapIndexReaderTest, DenseUnionHandlesMissingAndDuplicateKeys) {
+    BitmapBitsetPostingMap<int64_t> postings;
+    for (int64_t key : {1, 2, 3}) {
+        TargetBitmap bits(65);
+        bits.set(key);
+        bits.set(64);
+        postings.emplace(key, std::move(bits));
+    }
+    auto index = CreateBitmapIndex<int64_t>(
+        std::move(postings),
+        BitmapStorageOptions{.valid_bitset = TargetBitmap(65, true),
+                             .total_num_rows = 65,
+                             .value_lookup = false});
+    auto reader = index->CreateReader(nullptr);
+    auto* predicate =
+        dynamic_cast<const IScalarPredicateReader<int64_t>*>(reader.get());
+    ASSERT_NE(predicate, nullptr);
+    const int64_t keys[] = {9, 1, 1, 2, 3};
+    EXPECT_TRUE(predicate->In(0, nullptr).none());
+    EXPECT_TRUE(predicate->In(1, keys).none());
+    EXPECT_EQ(predicate->In(3, keys).count(), 2);
+    auto hits = predicate->In(5, keys);
+    EXPECT_EQ(hits.count(), 4);
+    EXPECT_TRUE(hits[64]);
+    EXPECT_EQ(predicate->NotIn(5, keys).count(), 61);
+}
+
+TEST(BitmapIndexReaderTest, SingleRoaringPostingRequiresExactValidityCoverage) {
+    for (bool covers : {false, true}) {
+        BitmapRoaringPostingMap<int64_t> postings;
+        postings[1].add(0);
+        TargetBitmap valid(3, false);
+        valid.set(0);
+        if (!covers)
+            valid.set(2);
+        auto index = CreateBitmapIndex<int64_t>(
+            std::move(postings),
+            BitmapStorageOptions{.valid_bitset = std::move(valid),
+                                 .total_num_rows = 3});
+        auto reader = index->CreateReader(nullptr);
+        auto* predicate =
+            dynamic_cast<const IScalarPredicateReader<int64_t>*>(reader.get());
+        ASSERT_NE(predicate, nullptr);
+        const int64_t keys[] = {9, 1};
+        EXPECT_TRUE(predicate->In(1, keys).none());
+        EXPECT_EQ(predicate->In(2, keys).count(), 1);
+        EXPECT_EQ(predicate->NotIn(2, keys).count(), covers ? 0 : 1);
+    }
+}
+
 TEST(BitmapIndexReaderTest, ProvidesInt64Queries) {
     // This promise is checked without capability filtering, so a regression
     // cannot silently remove this backend from the shared query suites.
@@ -481,6 +553,23 @@ TEST(BitmapIndexReaderTest, ArrayRangeKeepsForwardSemantics) {
                 expected);
     EXPECT_TRUE(predicate->Range(int64_t{320}, true, kShared, true) ==
                 expected);
+}
+
+TEST(BitmapIndexReaderTest, SinglePostingIgnoresNaN) {
+    BitmapRoaringPostingMap<double> postings;
+    postings[1.0].add(0);
+    TargetBitmap valid(2, false);
+    valid.set(0);
+    auto reader = CreateBitmapIndexReader<double>(
+        std::move(postings),
+        BitmapStorageOptions{.valid_bitset = valid.clone(),
+                             .total_num_rows = 2,
+                             .value_type = DataType::DOUBLE});
+    const std::array<double, 2> mixed{std::numeric_limits<double>::quiet_NaN(),
+                                      1.0};
+    EXPECT_TRUE(reader->In(1, mixed.data()).none());
+    EXPECT_TRUE(reader->In(2, mixed.data()) == valid);
+    EXPECT_TRUE(reader->NotIn(1, mixed.data()) == valid);
 }
 
 TEST(BitmapIndexReaderTest, NaNQueriesFollowIEEE754Semantics) {
