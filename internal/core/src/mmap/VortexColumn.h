@@ -18,7 +18,6 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -36,45 +35,35 @@
 
 namespace arrow {
 class Array;
+class ChunkedArray;
 class RecordBatchReader;
 class Schema;
-class Table;
 }  // namespace arrow
 
 namespace milvus {
 
 class VortexDataBatchReader;
-class VortexRowIdScanCursor;
 class VortexScanCursor;
 
 class VortexColumn final : public ChunkStorage {
     friend class VortexDataBatchReader;
-    friend class VortexRowIdScanCursor;
     friend class VortexScanCursor;
 
  public:
-    using FileInfo = VortexColumnFileInfo;
+    using FileInfo = VortexColumnGroup::FileInfo;
 
-    VortexColumn(
-        FieldId field_id,
-        FieldMeta field_meta,
-        std::string field_name,
-        std::shared_ptr<const milvus_storage::api::Properties> properties,
-        std::shared_ptr<VortexColumnGroup> column_group,
-        std::optional<size_t> data_byte_size = std::nullopt);
+    VortexColumn(FieldId field_id,
+                 FieldMeta field_meta,
+                 std::string field_name,
+                 std::shared_ptr<VortexColumnGroup> column_group,
+                 std::optional<size_t> data_byte_size = std::nullopt,
+                 bool from_struct_parent = false,
+                 const OpContext* op_ctx = nullptr);
 
     ~VortexColumn() override;
 
-    const VortexColumnGroup&
-    column_group() const {
-        return *column_group_;
-    }
-
     void
     ManualEvictCache() const override;
-
-    void
-    CancelWarmup() override;
 
     bool
     IsInMultiFieldColumnGroup() const override;
@@ -93,6 +82,16 @@ class VortexColumn final : public ChunkStorage {
 
     size_t
     DataByteSize() const override;
+
+    const VortexColumnGroup&
+    Group() const {
+        return *column_group_;
+    }
+
+    size_t
+    EstimatedFieldBytes() const {
+        return estimated_field_bytes_;
+    }
 
     int64_t
     chunk_row_nums(int64_t chunk_id) const override;
@@ -221,10 +220,15 @@ class VortexColumn final : public ChunkStorage {
     TakeResultPtr
     Take(milvus::OpContext* op_ctx, TakeOptions options) const override;
 
+    static constexpr size_t
+    FileStateSize() {
+        return sizeof(FileState);
+    }
+
  private:
     class PlannerState;
 
-    const PlannerState&
+    PlannerState
     Planner() const;
 
     std::optional<DataType>
@@ -241,12 +245,12 @@ class VortexColumn final : public ChunkStorage {
     RejectNullableArrayElements() const;
 
     struct FileState {
+        const milvus_storage::vortex::VortexPlanner* planner = nullptr;
         bool direct_data_scan = false;
     };
 
     struct ArrowStringViewHolder;
     struct OrderedTakeOwner;
-    class ArrowStringLikeColumn;
 
     static std::shared_ptr<arrow::Schema>
     MakeProjectedArrowSchema(const std::shared_ptr<arrow::Schema>& schema,
@@ -267,42 +271,26 @@ class VortexColumn final : public ChunkStorage {
     std::optional<std::string>
     BuildVortexPredicate(const ScanOptions& options) const;
 
-    static std::shared_ptr<const milvus_storage::api::Properties>
-    MakeVortexReaderProperties(
-        const std::shared_ptr<const milvus_storage::api::Properties>&
-            properties);
-
     std::shared_ptr<milvus_storage::vortex::VortexFormatReader>
     BuildFileReader(const VortexColumnGroup::FileState& group_file) const;
 
     FileState
-    BuildFileState(const VortexColumnGroup::FileState& group_file) const;
+    BuildFileState(const VortexColumnGroup::FileState& group_file,
+                   const OpContext* op_ctx);
+
+    void
+    ValidateSourceArray(const std::shared_ptr<arrow::Array>& array) const;
+
+    std::string_view
+    StructParentName() const {
+        return struct_child_.empty() ? std::string_view{} : field_name_;
+    }
 
     bool
-    SupportsDirectDataScan(int64_t file_id) const;
-
-    std::vector<std::string_view>
-    BuildStringViewsFromArrow(
-        const ArrowStringLikeColumn& column,
-        std::optional<std::pair<int64_t, int64_t>> offset_len) const;
+    SupportsDirectDataScan(int64_t slice_id) const;
 
     void
     CheckChunkId(int64_t chunk_id) const;
-
-    std::shared_ptr<
-        cachinglayer::CellAccessor<milvus_storage::vortex::VortexCellGuard>>
-    PinPlanCells(milvus::OpContext* op_ctx,
-                 size_t file_index,
-                 const std::vector<uint64_t>& cell_ids) const;
-
-    milvus_storage::vortex::VortexPlan
-    PlanRowRange(int64_t file_id,
-                 uint64_t row_start,
-                 uint64_t row_end,
-                 const std::string& predicate = "") const;
-
-    milvus_storage::vortex::VortexPlan
-    PlanOffsets(int64_t file_id, const std::vector<int64_t>& offsets) const;
 
     std::shared_ptr<Chunk>
     MaterializeChunk(milvus::OpContext* op_ctx,
@@ -337,33 +325,21 @@ class VortexColumn final : public ChunkStorage {
         int64_t chunk_id,
         std::optional<std::pair<int64_t, int64_t>> offset_len) const;
 
-    std::shared_ptr<arrow::Table>
-    TakeArrowFromFile(
-        milvus::OpContext* op_ctx,
-        int64_t chunk_id,
-        const std::vector<int64_t>& offsets,
-        std::shared_ptr<cachinglayer::CellAccessor<
-            milvus_storage::vortex::VortexCellGuard>> pin = nullptr) const;
-
-    template <typename ArrowArrayT, typename ValueT>
-    void
-    CopyArrowPrimitiveValues(
-        void* dst,
-        const std::shared_ptr<arrow::Table>& table,
-        const std::vector<int64_t>& original_positions,
-        const std::vector<int64_t>& original_position_ends) const;
+    std::shared_ptr<arrow::ChunkedArray>
+    TakeArrowFromFile(milvus_storage::vortex::VortexFormatReader& reader,
+                      int64_t slice_id,
+                      const std::vector<int64_t>& file_offsets) const;
 
     FieldId field_id_;
     FieldMeta field_meta_;
     DataType data_type_;
     std::string field_name_;
-    std::shared_ptr<const milvus_storage::api::Properties>
-        local_format_properties_;
+    // Only registered ordinary external Struct children read a physical parent.
+    std::string struct_child_;
     std::shared_ptr<VortexColumnGroup> column_group_;
     size_t data_byte_size_ = 0;
+    size_t estimated_field_bytes_ = 0;
     std::vector<FileState> files_;
-    mutable std::once_flag planner_once_;
-    mutable std::unique_ptr<PlannerState> planner_;
 };
 
 }  // namespace milvus

@@ -901,17 +901,17 @@ func TestExternalCollectionRefreshMeta_DropJob(t *testing.T) {
 		taskIDs := make(map[int64]bool)
 		for _, action := range actions[:2] {
 			assert.Equal(t, metastore.ActionDelete, action.Type)
-			entry, ok := action.Entry.(metastore.RefreshTaskEntry)
+			entry, ok := action.Entry.(*datapb.ExternalCollectionRefreshTask)
 			assert.True(t, ok)
-			taskIDs[entry.TaskID] = true
+			taskIDs[entry.GetTaskId()] = true
 		}
 		assert.Equal(t, map[int64]bool{1001: true, 1002: true}, taskIDs)
 
 		lastAction := actions[2]
 		assert.Equal(t, metastore.ActionDelete, lastAction.Type)
-		jobEntry, ok := lastAction.Entry.(metastore.RefreshJobEntry)
+		jobEntry, ok := lastAction.Entry.(*datapb.ExternalCollectionRefreshJob)
 		assert.True(t, ok)
-		assert.Equal(t, int64(1), jobEntry.JobID)
+		assert.Equal(t, int64(1), jobEntry.GetJobId())
 	})
 
 	t.Run("job_not_exists", func(t *testing.T) {

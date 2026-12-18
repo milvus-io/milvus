@@ -72,6 +72,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/ratelimitutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -676,6 +677,52 @@ func createTestProxy() *Proxy {
 	node.sched.Start()
 
 	return node
+}
+
+func TestSlowQueriesWithSameBeginTs(t *testing.T) {
+	node := createTestProxy()
+	defer node.resourceManager.Close()
+	defer node.sched.Close()
+	defer node.cancel()
+	old := Params.ProxyCfg.SlowQuerySpanInSeconds.SwapTempValue("0")
+	defer Params.ProxyCfg.SlowQuerySpanInSeconds.SwapTempValue(old)
+
+	// Local timestamps have millisecond precision. Complete the tasks at the
+	// same timestamp with distinct scheduler IDs.
+	ts := tsoutil.ComposeTS(1700000000000, 0)
+	var id UniqueID
+	enqueue := mockey.Mock((*scheduler.DqTaskQueue).Enqueue).To(func(_ *scheduler.DqTaskQueue, task taskmodel.Task) error {
+		require.NoError(t, task.OnEnqueue())
+		id++
+		task.SetID(id)
+		task.SetTs(ts)
+		task.Notify(nil)
+		return nil
+	}).Build()
+	defer enqueue.UnPatch()
+	defer mockey.Mock((*searchTask).Result).Return(&milvuspb.SearchResults{Status: merr.Success()}).Build().UnPatch()
+	defer mockey.Mock((*queryTask).Result).Return(&milvuspb.QueryResults{Status: merr.Success()}).Build().UnPatch()
+
+	ctx := context.Background()
+	for _, expr := range []string{"id == 1", "id == 2"} {
+		qt := NewQueryTask(ctx, node, &milvuspb.QueryRequest{Expr: expr}, nil, &internalpb.RetrieveRequest{}, nil, false)
+		_, _, err := node.query(ctx, qt, trace.SpanFromContext(ctx))
+		require.NoError(t, err)
+	}
+	_, _, _, _, err := node.search(ctx, &milvuspb.SearchRequest{Nq: 1}, node.requestUsage(), false, false, false)
+	require.NoError(t, err)
+	_, _, _, err = node.hybridSearch(ctx, &milvuspb.HybridSearchRequest{
+		Requests: []*milvuspb.SearchRequest{{Nq: 1}},
+	}, node.requestUsage(), false, false)
+	require.NoError(t, err)
+
+	require.ElementsMatch(t, []UniqueID{1, 2, 3, 4}, node.slowQueries.Keys())
+	queries := node.slowQueries.Values()
+	require.Len(t, queries, 4)
+	require.Equal(t, "id == 1", queries[0].QueryParams.Expr)
+	require.Equal(t, "id == 2", queries[1].QueryParams.Expr)
+	require.Equal(t, "Search", queries[2].Type)
+	require.Equal(t, "HybridSearch", queries[3].Type)
 }
 
 func TestProxy_SearchPreservesFunctionFailedStatus(t *testing.T) {
@@ -2062,11 +2109,17 @@ func TestProxy_ImportV2(t *testing.T) {
 
 		// normal case
 		mixCoord := mocks.NewMockMixCoordClient(t)
-		mixCoord.EXPECT().GetImportProgress(mock.Anything, mock.Anything).Return(&internalpb.GetImportProgressResponse{Status: merr.Success()}, nil)
+		mixCoord.EXPECT().GetImportProgress(mock.Anything, mock.Anything).Return(&internalpb.GetImportProgressResponse{
+			Status:            merr.Success(),
+			State:             internalpb.ImportJobState_Completed,
+			Progress:          100,
+			LogicalWriteBytes: 4096,
+		}, nil)
 		node.mixCoord = mixCoord
 		rsp, err = node.GetImportProgress(ctx, &internalpb.GetImportProgressRequest{})
 		assert.NoError(t, err)
 		assert.Equal(t, int32(0), rsp.GetStatus().GetCode())
+		assert.Equal(t, int64(4096), rsp.GetLogicalWriteBytes())
 	})
 
 	t.Run("ListImports", func(t *testing.T) {

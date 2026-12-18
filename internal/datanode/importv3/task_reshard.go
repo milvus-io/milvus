@@ -52,5 +52,5 @@ func (t *reshardTask) Progress() TaskProgress {
 }
 
 func (t *reshardTask) Execute(ctx context.Context) (any, error) {
-	return nil, executeReshardPlan(ctx, t.cm, t.req, t.req.GetPlan(), t.source, t.target, t.metrics, t.progress)
+	return nil, executeReshardPlan(ctx, t.cm, t.req, t.req.GetPlan(), t.source, t.target, t.metrics, t.progress, t.resource.Memory)
 }

@@ -90,9 +90,12 @@
 #include "milvus-storage/common/config.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/format/parquet/file_reader.h"
+#include "milvus-storage/format/vortex/vortex_translater.h"
+#include "milvus-storage/format/vortex/vortex_writer.h"
 #include "milvus-storage/packed/writer.h"
 #include "milvus-storage/transaction/transaction.h"
 #include "mmap/ChunkedColumnGroup.h"
+#include "mmap/VortexColumn.h"
 #include "pb/plan.pb.h"
 #include "pb/schema.pb.h"
 #include "plan/PlanNode.h"
@@ -1120,7 +1123,7 @@ TEST_P(TestLazyManifest, StructOffsetsBuiltBeforePublicationAndDoNotReloadRaw) {
         const int64_t row = 0;
         EXPECT_FALSE(provider->CellsLoaded(&row, 1));
         const auto captured = LoadDiffInputState::Capture(published.get());
-        EXPECT_EQ(captured.proxy_mmap.at(score),
+        EXPECT_EQ(captured.raw_proxies.at(score).mmap,
                   published->runtime->mmap_field_ids.contains(score));
     }
     auto segment = CreateSealedSegment(schema,
@@ -1134,7 +1137,10 @@ TEST_P(TestLazyManifest, StructOffsetsBuiltBeforePublicationAndDoNotReloadRaw) {
     milvus::OpContext ctx;
     auto plan = sealed->PrepareLoadPlan(&ctx);
     ASSERT_EQ(plan->diff.struct_offsets_to_build.size(), 1);
-    EXPECT_EQ(plan->diff.struct_offsets_to_build.begin()->second.source, label);
+    const auto& source =
+        plan->diff.struct_offsets_to_build.begin()->second.source;
+    ASSERT_TRUE(source.has_value());
+    EXPECT_EQ(source.value(), label);
     const auto deferred = DeferredFields(plan->diff);
     EXPECT_TRUE(deferred.contains(ordinary));
     EXPECT_FALSE(deferred.contains(label));
@@ -1162,8 +1168,8 @@ TEST_P(TestLazyManifest, StructOffsetsBuiltBeforePublicationAndDoNotReloadRaw) {
     ASSERT_NE(other, nullptr);
     EXPECT_FALSE(other->IsMaterialized());
     const auto captured = LoadDiffInputState::Capture(state.get());
-    EXPECT_TRUE(captured.proxy_mmap.contains(score));
-    EXPECT_TRUE(captured.proxy_mmap.contains(label));
+    EXPECT_TRUE(captured.raw_proxies.contains(score));
+    EXPECT_TRUE(captured.raw_proxies.contains(label));
     proxy->ManualEvictCache();
     EXPECT_FALSE(proxy->CellsLoaded(&first_row, 1));
     auto snapshot = segment->CaptureReadSnapshot();
@@ -2167,6 +2173,14 @@ TEST_P(TestLazyManifest, LazyManifestSystemFieldTaskUsesRegularLoad) {
             EXPECT_EQ(column->IsInMultiFieldColumnGroup(),
                       !separate_timestamp || field_id != TimestampFieldID);
             EXPECT_FALSE(IsLazyColumnForTest(column));
+            // RowID must retain its group's charge even without Timestamp.
+            const auto* proxy =
+                dynamic_cast<const ProxyChunkColumn*>(column.get());
+            ASSERT_NE(proxy, nullptr);
+            const auto& group = proxy->Group();
+            const auto& charge = snapshot->runtime->memory_charges.at(&group);
+            EXPECT_EQ(charge.fields, group.NumFieldsInGroup());
+            EXPECT_EQ(charge.bytes, group.memory_size());
         }
 
         int64_t offsets[] = {0, kNumRows - 1};
@@ -2785,6 +2799,21 @@ TEST_P(TestLazyManifest, LazyManifestReopenRebindsGeneration) {
     ASSERT_NE(old_snapshot->runtime->pk_index_slot, nullptr);
     ASSERT_NE(old_snapshot->runtime->timestamp_index_slot, nullptr);
 
+    const auto replacement =
+        MakeV3ManifestLoadInfo(test_data_b, 3164 + (GetParam() ? 100 : 0));
+    milvus::OpContext op_ctx;
+    auto truncated = replacement;
+    truncated.set_num_of_rows(63);
+    try {
+        segment_impl->Reopen(&op_ctx, truncated);
+        FAIL() << "expected a changed manifest row count to fail";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), ErrorCode::DataFormatBroken);
+        EXPECT_NE(std::string(error.what()).find("cannot change row count"),
+                  std::string::npos);
+    }
+    EXPECT_EQ(segment_impl->TestGetPublishedStateSnapshot(), old_snapshot);
+
     const auto string_field = fields.at("string1");
     static_cast<SegmentInterface*>(manifest_segment.get())
         ->set_field_avg_size(string_field, 64, 64 * 123);
@@ -2803,11 +2832,7 @@ TEST_P(TestLazyManifest, LazyManifestReopenRebindsGeneration) {
         }
     }
     auto mmap_schema = Schema::ParseFrom(mmap_proto);
-    milvus::OpContext op_ctx;
-    segment_impl->Reopen(
-        &op_ctx,
-        MakeV3ManifestLoadInfo(test_data_b, 3164 + (GetParam() ? 100 : 0)),
-        mmap_schema);
+    segment_impl->Reopen(&op_ctx, replacement, mmap_schema);
     auto new_snapshot = segment_impl->TestGetPublishedStateSnapshot();
     ASSERT_NE(new_snapshot, old_snapshot);
     auto new_column = new_snapshot->runtime->fields.at(fields.at("int64"));
@@ -4211,7 +4236,9 @@ TEST_P(TestChunkSegmentStorageV2, LoadGroupedBinlogPreservesChildFieldIds) {
     segment_load_info.set_is_sorted(true);
 
     auto* grouped_binlog = segment_load_info.add_binlog_paths();
-    grouped_binlog->set_fieldid(0);
+    // A commit timestamp replaces the values, not the group's Raw backing.
+    const Timestamp commit_ts = GetParam() ? 42 : 0;
+    grouped_binlog->set_fieldid(commit_ts ? 1 : 0);
     grouped_binlog->add_child_fields(fields.at("int64").get());
     grouped_binlog->add_child_fields(fields.at("pk").get());
     grouped_binlog->add_child_fields(TimestampFieldID.get());
@@ -4240,7 +4267,29 @@ TEST_P(TestChunkSegmentStorageV2, LoadGroupedBinlogPreservesChildFieldIds) {
         load_info_.field_infos.at(103).memory_sizes.front());
 
     auto loaded_segment =
-        CreateSegmentByLoadInfo(std::move(segment_load_info), true);
+        CreateSegmentByLoadInfo(std::move(segment_load_info), true, commit_ts);
+
+    auto* sealed =
+        dynamic_cast<ChunkedSegmentSealedImpl*>(loaded_segment.get());
+    ASSERT_NE(sealed, nullptr);
+    auto runtime = sealed->TestCloneMutableRuntimeResourceState();
+    const auto group = std::dynamic_pointer_cast<ProxyChunkColumn>(
+        runtime->fields.at(fields.at("int64")));
+    ASSERT_NE(group, nullptr);
+    const auto group_bytes = group->Group().memory_size();
+    const auto other_bytes =
+        runtime->fields.at(fields.at("string1"))->DataByteSize() +
+        runtime->fields.at(fields.at("string2"))->DataByteSize();
+    EXPECT_EQ(sealed->GetMemoryUsageInBytes(), group_bytes + other_bytes);
+    if (commit_ts) {
+        EXPECT_EQ(sealed->get_max_timestamp(), commit_ts);
+        EXPECT_TRUE(runtime->timestamps->is_constant_mode());
+    }
+    runtime->ReleaseColumnMemory(fields.at("int64"));
+    runtime->ReleaseColumnMemory(fields.at("pk"));
+    EXPECT_EQ(runtime->memory_size, group_bytes + other_bytes);
+    runtime->ReleaseColumnMemory(TimestampFieldID);
+    EXPECT_EQ(runtime->memory_size, other_bytes);
 
     auto int64_chunk =
         loaded_segment->chunk_data<int64_t>(nullptr, fields.at("int64"), 0);
@@ -6689,6 +6738,811 @@ TEST(LazyManifest, ValidateExternalStructFooterSchemaAndZeroRowVectors) {
     EXPECT_NE(std::string(dim_status.error_msg).find("length mismatch"),
               std::string::npos);
     free_cstatus(dim_status);
+}
+
+static proto::segcore::SegmentLoadInfo
+WriteVortexGroup(const std::string& path,
+                 const std::shared_ptr<arrow::RecordBatch>& batch,
+                 int64_t start_row = 0) {
+    const auto fs = GetDefaultArrowFileSystem();
+    EXPECT_TRUE(fs->CreateDir(path).ok());
+    auto writer =
+        milvus_storage::vortex::VortexFileWriter::Open(
+            fs,
+            batch->schema(),
+            path + "/data.vortex",
+            storage::LoonFFIPropertiesSingleton::GetInstance().GetProperties())
+            .ValueOrDie();
+    EXPECT_TRUE(writer->Write(batch).ok());
+    auto group = std::make_shared<milvus_storage::api::ColumnGroup>();
+    group->columns = batch->schema()->field_names();
+    group->format = LOON_FORMAT_VORTEX;
+    group->files = {writer->Close().ValueOrDie()};
+    group->files.front().start_index = start_row;
+    auto txn = milvus_storage::api::transaction::Transaction::Open(fs, path)
+                   .ValueOrDie();
+    txn->AppendFiles({group});
+    proto::segcore::SegmentLoadInfo info;
+    info.set_segmentid(3200);
+    info.set_num_of_rows(batch->num_rows() - start_row);
+    info.set_storageversion(STORAGE_V3);
+    info.set_manifest_path(nlohmann::json({{"base_path", path},
+                                           {"ver", txn->Commit().ValueOrDie()}})
+                               .dump());
+    return info;
+}
+
+TEST(LazyManifest, VortexSliceReopensWithAlias) {
+    const FieldId text(101), alias(102);
+    const LoadScope text_only({text.get()});
+    const LoadScope alias_scope({text.get(), alias.get()});
+    proto::schema::CollectionSchema source;
+    source.set_external_source("s3://bucket/path");
+    source.set_external_spec(R"({"format":"vortex"})");
+    auto* pk = source.add_fields();
+    pk->set_fieldid(100);
+    pk->set_name("pk");
+    pk->set_data_type(proto::schema::DataType::Int64);
+    pk->set_is_primary_key(true);
+    auto* field = source.add_fields();
+    field->set_fieldid(text.get());
+    field->set_name("text");
+    field->set_external_field("shared");
+    field->set_data_type(proto::schema::DataType::VarChar);
+    auto* length = field->add_type_params();
+    length->set_key("max_length");
+    length->set_value("1024");
+    auto* warmup = field->add_type_params();
+    warmup->set_key("warmup");
+    warmup->set_value("sync");
+    auto* other = source.add_fields();
+    *other = *field;
+    other->set_fieldid(alias.get());
+    other->set_name("alias");
+    auto* format = field->add_type_params();
+    format->set_key(LOCAL_FORMAT_KEY);
+    format->set_value(LOCAL_FORMAT_VORTEX);
+    const auto expanded = Schema::ParseFrom(source);
+    auto* mmap = field->add_type_params();
+    mmap->set_key(MMAP_ENABLED_KEY);
+    mmap->set_value("true");
+    auto* alias_mmap = other->add_type_params();
+    alias_mmap->set_key(MMAP_ENABLED_KEY);
+    alias_mmap->set_value("false");
+    // Expanding the async alias with a sync sibling forces a Raw group rebind.
+    other->mutable_type_params(1)->set_value("async");
+    const auto mapped = Schema::ParseFrom(source);
+    other->mutable_type_params(1)->set_value("sync");
+    mmap->set_value("false");
+    const auto in_memory = Schema::ParseFrom(source);
+    other->mutable_type_params()->RemoveLast();
+    field->mutable_type_params()->RemoveLast();
+    *other->add_type_params() = *format;
+    const auto aliases = Schema::ParseFrom(source);
+    source.mutable_fields()->RemoveLast();
+    const auto schema = Schema::ParseFrom(source);
+
+    const auto path = UniqueManifestTestPath("vortex_slice_alias");
+    const auto fs = GetDefaultArrowFileSystem();
+    StorageV2TempDirGuard dir_guard(fs, path);
+    constexpr int64_t rows = 1024;
+    const std::string value(1024, 'v');
+    const auto values =
+        arrow::MakeArrayFromScalar(arrow::StringScalar(value), rows)
+            .ValueOrDie();
+    const auto info = WriteVortexGroup(
+        path,
+        arrow::RecordBatch::Make(
+            arrow::schema({arrow::field("shared", arrow::utf8())}),
+            rows,
+            {values}),
+        rows - 2);
+    ChunkedSegmentSealedImpl segment(
+        std::make_shared<const SealedFieldLayout>(schema, text_only),
+        nullptr,
+        SegcoreConfig::default_config(),
+        info.segmentid());
+    segment.SetLoadInfo(info);
+    tracer::TraceContext trace;
+    segment.Load(trace, nullptr);
+    const auto initial = segment.TestGetPublishedStateSnapshot();
+    const auto* old = dynamic_cast<const VortexColumn*>(
+        initial->runtime->fields.at(text).get());
+    const auto bytes =
+        fs->GetFileInfo(path + "/data.vortex").ValueOrDie().size();
+    ASSERT_NE(old, nullptr);
+    EXPECT_EQ(old->DataByteSize(), bytes);
+    const auto& original = old->Group().files().front();
+    // The manifest selects only the last two rows. Derive their cost directly
+    // from the physical ranges, independently of the loader's Cell selection.
+    const auto& cells = original.PlanFor("shared").planner->cell_metas();
+    uint64_t selected_bytes = 0;
+    for (const auto& cell : cells) {
+        const auto start =
+            std::max<uint64_t>(rows - info.num_of_rows(), cell.row_offset);
+        const auto end = cell.row_offset + cell.row_count;
+        if (end > start) {
+            selected_bytes += std::max(cell.memory_bytes, cell.storage_bytes) *
+                              (end - start) / cell.row_count;
+        }
+    }
+    const auto avg = std::max<int64_t>(1, selected_bytes / info.num_of_rows());
+    EXPECT_EQ(segment.get_field_avg_size(text), avg);
+
+    OpContext ctx;
+    // A replacement cannot keep serving "shared" from the old file.
+    const auto missing = WriteVortexGroup(
+        path + "/missing",
+        arrow::RecordBatch::Make(
+            arrow::schema({arrow::field("renamed", arrow::utf8())}),
+            rows,
+            {values}),
+        rows - 2);
+    try {
+        segment.Reopen(&ctx, missing, schema, text_only);
+        FAIL() << "expected a missing replacement column to fail";
+    } catch (const SegcoreError& err) {
+        EXPECT_EQ(err.get_error_code(), ErrorCode::DataFormatBroken);
+    }
+    EXPECT_EQ(segment.TestGetPublishedStateSnapshot(), initial);
+
+    auto redirected = segment.PinReadState();
+    source.set_external_source("s3://bucket/other");
+    redirected->Reopen(&ctx, info, Schema::ParseFrom(source), text_only);
+    const auto updated =
+        redirected->TestGetPublishedStateSnapshot()->runtime->fields.at(text);
+    EXPECT_NE(dynamic_cast<const VortexColumn&>(*updated)
+                  .Group()
+                  .files()
+                  .front()
+                  .slot,
+              original.slot);
+
+    // Change only the preload hint. The original generation stays cold.
+    auto preloaded = segment.PinReadState();
+    preloaded->Reopen(
+        &ctx, info, schema, LoadScope({text.get()}, {text.get()}));
+    const int64_t row = 0;
+    EXPECT_TRUE(preloaded->TestGetPublishedStateSnapshot()
+                    ->runtime->fields.at(text)
+                    ->CellsLoaded(&row, 1));
+    EXPECT_FALSE(old->CellsLoaded(&row, 1));
+
+    // The compressed estimate fits, but the two decoded values do not.
+    ASSERT_LT(2 * avg, value.size());
+    auto plan = std::make_unique<query::RetrievePlan>(schema);
+    plan->plan_node_ = std::make_unique<query::RetrievePlanNode>();
+    plan->plan_node_->plannodes_ = milvus::test::CreateRetrievePlanByExpr(
+        std::make_shared<expr::AlwaysTrueExpr>());
+    plan->field_ids_ = {text};
+    const SegmentInterface& reader = segment;
+    const auto result = reader.Retrieve(
+        nullptr, plan.get(), MAX_TIMESTAMP, DEFAULT_MAX_OUTPUT_SIZE, false);
+    ASSERT_EQ(result->offset_size(), 2);
+    ASSERT_EQ(result->fields_data_size(), 1);
+    ASSERT_EQ(result->fields_data(0).scalars().string_data().data_size(), 2);
+    EXPECT_EQ(result->fields_data(0).scalars().string_data().data(1), value);
+    EXPECT_THROW(reader.Retrieve(
+                     nullptr, plan.get(), MAX_TIMESTAMP, value.size(), false),
+                 SegcoreError);
+
+    auto projected = segment.PinReadState();
+    auto projection = projected->PrepareLoadPlan(
+        &ctx,
+        &info,
+        std::make_shared<const SealedFieldLayout>(aliases, alias_scope));
+    // Admission must see the same shared projection that execution binds.
+    size_t actions = 0;
+    projection->diff.ForEachColumnGroup([&](const auto& action) {
+        ++actions;
+        ASSERT_TRUE(action.policy.reuse_vortex.has_value());
+        EXPECT_EQ(action.policy.reuse_vortex->group_key, text);
+        EXPECT_EQ(action.policy.reuse_vortex->file_bytes, bytes);
+        EXPECT_EQ(action.policy.reuse_vortex->file_count, 1);
+        EXPECT_TRUE(action.defer_payload);
+        EXPECT_EQ(action.field_ids.size(), 2);
+        EXPECT_EQ(std::unordered_set<FieldId>(action.field_ids.begin(),
+                                              action.field_ids.end()),
+                  (std::unordered_set<FieldId>{text, alias}));
+    });
+    EXPECT_EQ(actions, 1);
+    ASSERT_TRUE(projected->ExecuteLoadPlan(&ctx, *projection));
+    EXPECT_EQ(projected->get_field_avg_size(text), avg);
+    EXPECT_EQ(projected->get_field_avg_size(alias), avg);
+    const auto next = projected->TestGetPublishedStateSnapshot();
+    for (const auto id : {text, alias}) {
+        const auto& column =
+            dynamic_cast<const VortexColumn&>(*next->runtime->fields.at(id));
+        EXPECT_EQ(column.Group().files().front().slot, original.slot);
+        EXPECT_TRUE(column.IsInMultiFieldColumnGroup());
+    }
+    EXPECT_FALSE(old->IsInMultiFieldColumnGroup());
+    EXPECT_EQ(projected->GetMemoryUsageInBytes(),
+              segment.GetMemoryUsageInBytes());
+
+    // Both eager aliases fall back to Raw. Only one requires mmap.
+    auto fallback = segment.PinReadState();
+    const LoadScope both({text.get(), alias.get()}, {text.get(), alias.get()});
+    auto grouped = segment.PinReadState();
+    grouped->Reopen(&ctx, info, in_memory, both);
+    // Both names refer to the same physical values, not a share of the group.
+    EXPECT_EQ(grouped->get_field_avg_size(text), avg);
+    auto estimate = grouped->EstimateFieldSize(alias);
+    EXPECT_EQ(estimate.avg_bytes, avg);
+    EXPECT_TRUE(estimate.requires_decoded_check);
+    grouped->Reopen(&ctx, info, mapped, both);
+    estimate = grouped->EstimateFieldSize(alias);
+    EXPECT_EQ(estimate.avg_bytes, avg);
+    EXPECT_TRUE(estimate.requires_decoded_check);
+
+    fallback->Reopen(&ctx, info, mapped, both);
+    const auto shared = fallback->TestGetPublishedStateSnapshot()->runtime;
+    ASSERT_TRUE(shared->mmap_field_ids.contains(alias));
+    estimate = fallback->EstimateFieldSize(alias);
+    EXPECT_EQ(estimate.avg_bytes, avg);
+    EXPECT_TRUE(estimate.requires_decoded_check);
+    auto raw_plan = std::make_unique<query::RetrievePlan>(mapped);
+    raw_plan->plan_node_ = std::make_unique<query::RetrievePlanNode>();
+    raw_plan->plan_node_->plannodes_ = milvus::test::CreateRetrievePlanByExpr(
+        std::make_shared<expr::AlwaysTrueExpr>());
+    raw_plan->field_ids_ = {alias};
+    const SegmentInterface& raw_reader = *fallback;
+    try {
+        raw_reader.Retrieve(
+            nullptr, raw_plan.get(), MAX_TIMESTAMP, value.size(), false);
+        FAIL() << "expected size check for Raw mmap with a compressed estimate";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), milvus::RetrieveError);
+    }
+    // Shrink the shared projection without changing the retained mmap policy.
+    fallback->Reopen(&ctx, info, mapped, LoadScope({text.get()}, {text.get()}));
+    const auto narrow = fallback->TestGetPublishedStateSnapshot()->runtime;
+    EXPECT_FALSE(narrow->fields.at(text)->IsInMultiFieldColumnGroup());
+    fallback->Reopen(&ctx, info, mapped, both);
+    const auto expanded_raw =
+        fallback->TestGetPublishedStateSnapshot()->runtime;
+    EXPECT_EQ(expanded_raw->fields.at(text), narrow->fields.at(text));
+    EXPECT_TRUE(expanded_raw->mmap_field_ids.contains(alias));
+    EXPECT_EQ(fallback->get_field_avg_size(text), avg);
+    fallback->Reopen(
+        &ctx, info, mapped, LoadScope({alias.get()}, {alias.get()}));
+    const auto single = fallback->TestGetPublishedStateSnapshot()->runtime;
+    EXPECT_FALSE(single->mmap_field_ids.contains(alias));
+    EXPECT_NE(single->fields.at(alias), shared->fields.at(alias));
+    const auto raw_avg = fallback->get_field_avg_size(alias);
+    ASSERT_GT(raw_avg, 0);
+    auto raw_group = fallback->PinReadState();
+    raw_group->Reopen(&ctx, info, in_memory, both);
+    ASSERT_TRUE(raw_group->TestGetPublishedStateSnapshot()
+                    ->runtime->fields.at(alias)
+                    ->IsInMultiFieldColumnGroup());
+    estimate = raw_group->EstimateFieldSize(alias);
+    EXPECT_EQ(estimate.avg_bytes, raw_avg);
+    EXPECT_TRUE(estimate.requires_decoded_check);
+    fallback->Reopen(&ctx, info, mapped, both);
+    EXPECT_EQ(fallback->get_field_avg_size(alias), raw_avg);
+    EXPECT_TRUE(fallback->TestGetPublishedStateSnapshot()
+                    ->runtime->mmap_field_ids.contains(alias));
+    EXPECT_FALSE(single->mmap_field_ids.contains(alias));
+
+    for (const bool lazy : {false, true}) {
+        SCOPED_TRACE(lazy);
+        LazyColumnGroupGuard lazy_guard(lazy);
+        auto policies =
+            cachinglayer::TieredStorageConfig::GetInstance().warmup_policies();
+        policies.scalarFieldCacheWarmupPolicy = CacheWarmupPolicy_Disable;
+        CacheWarmupPolicyGuard warmup_guard(policies);
+        auto fork = segment.PinReadState();
+        fork->Reopen(&ctx, info, expanded, alias_scope);
+        const auto state = fork->TestGetPublishedStateSnapshot();
+        for (const auto id : {text, alias}) {
+            const auto raw = std::dynamic_pointer_cast<ProxyChunkColumn>(
+                state->runtime->fields.at(id));
+            ASSERT_NE(raw, nullptr);
+            EXPECT_EQ(raw->IsLazy(), lazy);
+            const auto [size, check_size] = fork->EstimateFieldSize(id);
+            EXPECT_EQ(check_size, id == text || lazy);
+            if (lazy) {
+                EXPECT_EQ(size, avg);
+                EXPECT_FALSE(raw->IsMaterialized());
+            }
+        }
+        auto changed = std::make_shared<Schema>(*expanded);
+        changed->set_external_source("s3://bucket/other");
+        if (!lazy) {
+            auto invalid = info;
+            invalid.set_num_of_rows(0);
+            EXPECT_THROW(fork->Reopen(&ctx, invalid, changed, alias_scope),
+                         SegcoreError);
+            EXPECT_EQ(fork->TestGetPublishedStateSnapshot(), state);
+        }
+        fork->Reopen(&ctx, info, changed, alias_scope);
+        const auto rebound_raw = fork->TestGetPublishedStateSnapshot();
+        EXPECT_NE(rebound_raw->runtime->fields.at(text),
+                  state->runtime->fields.at(text));
+        EXPECT_NE(rebound_raw->runtime->reader, state->runtime->reader);
+        if (!lazy) {
+            EXPECT_EQ(
+                rebound_raw->runtime->variable_fields_avg_size.at(text).rows,
+                2);
+        }
+        changed = std::make_shared<Schema>(*schema);
+        changed->set_external_source("s3://bucket/other");
+        fork->Reopen(&ctx, info, changed, text_only);
+        EXPECT_NE(dynamic_cast<const VortexColumn*>(
+                      fork->TestGetPublishedStateSnapshot()
+                          ->runtime->fields.at(text)
+                          .get()),
+                  nullptr);
+        auto mapped_fork = segment.PinReadState();
+        mapped_fork->Reopen(&ctx, info, mapped, alias_scope);
+        const auto runtime =
+            mapped_fork->TestGetPublishedStateSnapshot()->runtime;
+        ASSERT_TRUE(runtime->mmap_field_ids.contains(text));
+        const auto raw = std::dynamic_pointer_cast<ProxyChunkColumn>(
+            runtime->fields.at(text));
+        ASSERT_NE(raw, nullptr);
+        EXPECT_EQ(mapped_fork->get_field_avg_size(text), avg);
+        if (lazy) {
+            EXPECT_FALSE(raw->IsMaterialized());
+        }
+        mapped_fork->Reopen(&ctx, info, mapped, both);
+        EXPECT_EQ(mapped_fork->get_field_avg_size(text), avg);
+        mapped_fork->Reopen(&ctx, info, mapped, alias_scope);
+        EXPECT_EQ(mapped_fork->get_field_avg_size(text), avg);
+        const SegmentInterface& rebound = *mapped_fork;
+        EXPECT_THROW(
+            rebound.Retrieve(
+                nullptr, plan.get(), MAX_TIMESTAMP, value.size(), false),
+            SegcoreError);
+        changed = std::make_shared<Schema>(*mapped);
+        changed->set_external_source("s3://bucket/other");
+        mapped_fork->Reopen(&ctx, info, changed, alias_scope);
+        estimate = mapped_fork->EstimateFieldSize(text);
+        EXPECT_EQ(estimate.avg_bytes, 0);
+        EXPECT_TRUE(estimate.requires_decoded_check);
+        EXPECT_THROW(
+            rebound.Retrieve(
+                nullptr, plan.get(), MAX_TIMESTAMP, value.size(), false),
+            SegcoreError);
+        // Same source and mmap, but the sync preload hint must open the group.
+        mapped_fork->Reopen(&ctx, info, changed, both);
+        const auto warmed = mapped_fork->TestGetPublishedStateSnapshot();
+        EXPECT_TRUE(warmed->runtime->fields.at(text)->CellsLoaded(&row, 1));
+    }
+}
+
+TEST(LazyManifest, ExpandingVortexStructSharesOnePhysicalGroup) {
+    const FieldId a(201), b(202), extra(203);
+    proto::schema::CollectionSchema source;
+    source.set_external_source("s3://bucket/path");
+    source.set_external_spec(R"({"format":"vortex"})");
+    auto* pk = source.add_fields();
+    pk->set_fieldid(100);
+    pk->set_name("pk");
+    pk->set_data_type(proto::schema::DataType::Int64);
+    pk->set_is_primary_key(true);
+    auto* parent = source.add_struct_array_fields();
+    parent->set_name("items");
+    parent->set_fieldid(200);
+    for (const auto id : {a, b}) {
+        auto* child = parent->add_fields();
+        child->set_fieldid(id.get());
+        child->set_name(id == a ? "items[a]" : "items[b]");
+        child->set_external_field(child->name());
+        child->set_data_type(proto::schema::DataType::Array);
+        child->set_element_type(proto::schema::DataType::Int64);
+        auto* format = child->add_type_params();
+        format->set_key(LOCAL_FORMAT_KEY);
+        format->set_value(LOCAL_FORMAT_VORTEX);
+    }
+    auto* scalar = source.add_fields();
+    scalar->set_fieldid(extra.get());
+    scalar->set_name("extra");
+    scalar->set_external_field("extra");
+    scalar->set_data_type(proto::schema::DataType::Int64);
+    auto* format = scalar->add_type_params();
+    format->set_key(LOCAL_FORMAT_KEY);
+    format->set_value(LOCAL_FORMAT_VORTEX);
+    const auto schema = Schema::ParseFrom(source);
+
+    const auto path = UniqueManifestTestPath("vortex_struct_expand");
+    const auto fs = GetDefaultArrowFileSystem();
+    StorageV2TempDirGuard dir_guard(fs, path);
+    constexpr int64_t rows = 2;
+    auto values =
+        arrow::MakeArrayFromScalar(arrow::Int64Scalar(7), rows).ValueOrDie();
+    auto items = arrow::StructArray::Make({values, values},
+                                          std::vector<std::string>{"a", "b"})
+                     .ValueOrDie();
+    auto physical = arrow::schema({arrow::field("items", items->type()),
+                                   arrow::field("extra", values->type())});
+    const auto info = WriteVortexGroup(
+        path, arrow::RecordBatch::Make(physical, rows, {items, values}));
+    const auto file_size =
+        fs->GetFileInfo(path + "/data.vortex").ValueOrDie().size();
+    ASSERT_GT(file_size, 0);
+    ChunkedSegmentSealedImpl segment(
+        std::make_shared<const SealedFieldLayout>(schema, LoadScope({a.get()})),
+        nullptr,
+        SegcoreConfig::default_config(),
+        info.segmentid());
+    segment.SetLoadInfo(info);
+    tracer::TraceContext trace_ctx;
+    segment.Load(trace_ctx, nullptr);
+    const auto before = segment.TestGetPublishedStateSnapshot();
+    ASSERT_TRUE(before->runtime->fields.contains(a));
+    const auto* old_a =
+        dynamic_cast<const VortexColumn*>(before->runtime->fields.at(a).get());
+    ASSERT_NE(old_a, nullptr);
+    ASSERT_EQ(old_a->DataByteSize(), file_size);
+    const auto& file = old_a->Group().files().front();
+    const auto child_avg = std::max<int64_t>(
+        1, file.PlanFor("items").planner->memory_bytes() / 2 / rows);
+    EXPECT_EQ(segment.get_field_avg_size(a), child_avg);
+    const auto memory_before = segment.GetMemoryUsageInBytes();
+
+    OpContext ctx;
+    const auto offsets = segment.GetStructElementOffsets(a);
+    ASSERT_NE(offsets, nullptr);
+    segment.Reopen(&ctx, info, schema, LoadScope({a.get(), extra.get()}));
+    EXPECT_EQ(segment.GetStructElementOffsets(a), offsets);
+    segment.Reopen(&ctx, info, schema, LoadScope({a.get()}));
+    segment.Reopen(&ctx, info, schema, LoadScope({a.get(), b.get()}));
+    const auto after = segment.TestGetPublishedStateSnapshot();
+    ASSERT_TRUE(after->runtime->fields.contains(a));
+    ASSERT_TRUE(after->runtime->fields.contains(b));
+    const auto& new_a = after->runtime->fields.at(a);
+    const auto& new_b = after->runtime->fields.at(b);
+    EXPECT_TRUE(new_a->IsInMultiFieldColumnGroup());
+    EXPECT_TRUE(new_b->IsInMultiFieldColumnGroup());
+    EXPECT_EQ(new_a->DataByteSize() + new_b->DataByteSize(), file_size);
+    EXPECT_EQ(segment.GetMemoryUsageInBytes(), memory_before);
+    // Adding siblings must not change the estimate or charge the scalar.
+    for (const auto id : {a, b}) {
+        EXPECT_EQ(segment.get_field_avg_size(id), child_avg);
+    }
+    EXPECT_FALSE(before->runtime->fields.contains(b));
+    EXPECT_FALSE(old_a->IsInMultiFieldColumnGroup());
+    EXPECT_EQ(old_a->DataByteSize(), file_size);
+
+    segment.Reopen(&ctx, info, schema, LoadScope({a.get()}));
+    EXPECT_EQ(segment.GetMemoryUsageInBytes(), memory_before);
+    auto fork = segment.PinReadState();
+    EXPECT_EQ(fork->GetMemoryUsageInBytes(), memory_before);
+    fork->Reopen(&ctx, info, schema, LoadScope({a.get(), b.get()}));
+    EXPECT_EQ(fork->GetMemoryUsageInBytes(), memory_before);
+
+    auto* mmap = parent->mutable_fields(1)->add_type_params();
+    mmap->set_key(MMAP_ENABLED_KEY);
+    mmap->set_value("true");
+    auto mapped = segment.PinReadState();
+    mapped->Reopen(
+        &ctx, info, Schema::ParseFrom(source), LoadScope({a.get(), b.get()}));
+    ASSERT_TRUE(mapped->TestGetPublishedStateSnapshot()
+                    ->runtime->mmap_field_ids.contains(a));
+    EXPECT_EQ(mapped->GetMemoryUsageInBytes(), memory_before - file_size);
+    for (const auto id : {a, b}) {
+        EXPECT_EQ(mapped->get_field_avg_size(id), child_avg);
+    }
+    EXPECT_EQ(segment.GetMemoryUsageInBytes(), memory_before);
+    segment.AdoptReadState(*mapped);
+    EXPECT_EQ(segment.GetMemoryUsageInBytes(), memory_before - file_size);
+    EXPECT_EQ(fork->GetMemoryUsageInBytes(), memory_before);
+
+    // Removing the only mmap-enabled child must restore an in-memory group.
+    segment.Reopen(&ctx, info, Schema::ParseFrom(source), LoadScope({a.get()}));
+    const auto shrunk = segment.TestGetPublishedStateSnapshot();
+    EXPECT_FALSE(shrunk->runtime->mmap_field_ids.contains(a));
+    EXPECT_FALSE(shrunk->runtime->fields.at(a)->IsInMultiFieldColumnGroup());
+    EXPECT_EQ(shrunk->runtime->fields.at(a)->DataByteSize(), file_size);
+    EXPECT_EQ(segment.GetMemoryUsageInBytes(), memory_before);
+
+    // The manifest still names the retired external scalar.
+    source.mutable_fields()->RemoveLast();
+    segment.Reopen(&ctx, info, Schema::ParseFrom(source), LoadScope({a.get()}));
+    EXPECT_NE(dynamic_cast<const ProxyChunkColumn*>(
+                  segment.TestGetPublishedStateSnapshot()
+                      ->runtime->fields.at(a)
+                      .get()),
+              nullptr);
+}
+
+TEST(LazyManifest, NativeVortexReopenReusesCompatiblePhysicalGroup) {
+    const FieldId a(201), b(202);
+    proto::schema::CollectionSchema source;
+    auto* items = source.add_struct_array_fields();
+    items->set_name("items");
+    items->set_fieldid(200);
+    for (const auto id : {FieldId(100), a, b}) {
+        auto* field = id == b ? items->add_fields() : source.add_fields();
+        field->set_fieldid(id.get());
+        if (id == b) {
+            field->set_name("items[b]");
+            field->set_data_type(proto::schema::DataType::Array);
+            field->set_element_type(proto::schema::DataType::Int64);
+        } else {
+            field->set_name("f" + std::to_string(id.get()));
+            field->set_data_type(proto::schema::DataType::Int64);
+        }
+        if (id.get() == 100) {
+            field->set_is_primary_key(true);
+        } else {
+            auto* format = field->add_type_params();
+            format->set_key(LOCAL_FORMAT_KEY);
+            format->set_value(LOCAL_FORMAT_VORTEX);
+            auto* warmup = field->add_type_params();
+            warmup->set_key("warmup");
+            warmup->set_value("sync");
+        }
+    }
+    const auto schema = Schema::ParseFrom(source);
+    const auto path = UniqueManifestTestPath("native_vortex_expand");
+    StorageV2TempDirGuard dir_guard(GetDefaultArrowFileSystem(), path);
+    auto values =
+        arrow::MakeArrayFromScalar(arrow::Int64Scalar(7), 2).ValueOrDie();
+    // Native legacy ARRAY uses Binary(ScalarField) for both local formats.
+    proto::schema::ScalarField row_data;
+    row_data.mutable_long_data()->add_data(7);
+    row_data.mutable_long_data()->add_data(7);
+    auto arrays = arrow::MakeArrayFromScalar(
+                      arrow::BinaryScalar(row_data.SerializeAsString()), 2)
+                      .ValueOrDie();
+    auto physical = arrow::schema({arrow::field("201", values->type()),
+                                   arrow::field("202", arrays->type())});
+    auto info = WriteVortexGroup(
+        path, arrow::RecordBatch::Make(physical, 2, {values, arrays}));
+    ChunkedSegmentSealedImpl segment(
+        std::make_shared<const SealedFieldLayout>(
+            schema, LoadScope({a.get()}, {a.get()})),
+        nullptr,
+        SegcoreConfig::default_config(),
+        info.segmentid());
+    segment.SetLoadInfo(info);
+    tracer::TraceContext trace;
+    segment.Load(trace, nullptr);
+    const auto before = segment.GetMemoryUsageInBytes();
+    ASSERT_GT(before, 0);
+    const auto estimate = segment.EstimateFieldSize(a);
+    EXPECT_EQ(estimate.avg_bytes, sizeof(int64_t));
+    EXPECT_TRUE(estimate.requires_decoded_check);
+    const int64_t row = 0;
+    const auto original =
+        segment.TestGetPublishedStateSnapshot()->runtime->fields.at(a);
+    ASSERT_TRUE(original->CellsLoaded(&row, 1));
+    const auto& slot = dynamic_cast<const VortexColumn&>(*original)
+                           .Group()
+                           .files()
+                           .front()
+                           .slot;
+    OpContext ctx;
+    auto disjoint = segment.PinReadState();
+    disjoint->Reopen(&ctx, info, schema, LoadScope({b.get()}, {b.get()}));
+    const auto other =
+        disjoint->TestGetPublishedStateSnapshot()->runtime->fields.at(b);
+    EXPECT_EQ(
+        dynamic_cast<const VortexColumn&>(*other).Group().files().front().slot,
+        slot);
+    // A new revision alone must not evict a compatible native group.
+    auto manifest = nlohmann::json::parse(info.manifest_path());
+    auto txn = milvus_storage::api::transaction::Transaction::Open(
+                   GetDefaultArrowFileSystem(),
+                   path,
+                   manifest.at("ver").get<int64_t>())
+                   .ValueOrDie();
+    milvus_storage::api::Statistics stats;
+    stats.metadata = {{"version", "2"}};
+    txn->UpdateStat("unrelated", stats);
+    manifest["ver"] = txn->Commit().ValueOrDie();
+    info.set_manifest_path(manifest.dump());
+    segment.Reopen(
+        &ctx, info, schema, LoadScope({a.get(), b.get()}, {a.get()}));
+    const auto state = segment.TestGetPublishedStateSnapshot();
+    EXPECT_NE(
+        dynamic_cast<const VortexColumn*>(state->runtime->fields.at(b).get()),
+        nullptr);
+    EXPECT_TRUE(state->runtime->fields.at(a)->CellsLoaded(&row, 1));
+    for (const auto id : {a, b}) {
+        const auto& column =
+            dynamic_cast<const VortexColumn&>(*state->runtime->fields.at(id));
+        EXPECT_EQ(column.Group().files().front().slot, slot);
+        EXPECT_TRUE(column.IsInMultiFieldColumnGroup());
+    }
+    const auto offsets = segment.GetStructElementOffsets(b);
+    ASSERT_NE(offsets, nullptr);
+    // Mixing formats switches both fields to Raw without replacing the files.
+    auto mixed = source;
+    mixed.mutable_fields(1)->mutable_type_params(0)->set_value(
+        LOCAL_FORMAT_RAW);
+    auto raw = segment.PinReadState();
+    raw->Reopen(&ctx,
+                info,
+                Schema::ParseFrom(mixed),
+                LoadScope({a.get(), b.get()}, {a.get(), b.get()}));
+    const auto rebound = raw->TestGetPublishedStateSnapshot()->runtime;
+    EXPECT_EQ(raw->GetStructElementOffsets(b), offsets);
+    ASSERT_NE(
+        dynamic_cast<const ProxyChunkColumn*>(rebound->fields.at(b).get()),
+        nullptr);
+    ASSERT_TRUE(rebound->fields.at(b)->IsInMultiFieldColumnGroup());
+    EXPECT_EQ(rebound->variable_fields_avg_size.at(b),
+              state->runtime->variable_fields_avg_size.at(b));
+    auto cold = segment.PinReadState();
+    cold->Reopen(&ctx, info, schema, LoadScope({a.get(), b.get()}));
+    EXPECT_EQ(cold->GetStructElementOffsets(b), offsets);
+    EXPECT_FALSE(cold->TestGetPublishedStateSnapshot()
+                     ->runtime->fields.at(b)
+                     ->CellsLoaded(&row, 1));
+    segment.Reopen(&ctx, info, schema, LoadScope({a.get()}, {a.get()}));
+    const auto retained =
+        segment.TestGetPublishedStateSnapshot()->runtime->fields.at(a);
+    EXPECT_FALSE(retained->IsInMultiFieldColumnGroup());
+    EXPECT_EQ(dynamic_cast<const VortexColumn&>(*retained)
+                  .Group()
+                  .files()
+                  .front()
+                  .slot,
+              slot);
+    segment.Reopen(&ctx, info, schema, LoadScope({a.get()}));
+    EXPECT_FALSE(segment.TestGetPublishedStateSnapshot()
+                     ->runtime->fields.at(a)
+                     ->CellsLoaded(&row, 1));
+    EXPECT_EQ(segment.GetMemoryUsageInBytes(), before);
+
+    // The physical group still lists 202. Without its schema binding the
+    // whole group resolves to Raw, even though 201 has not moved.
+    source.clear_struct_array_fields();
+    segment.Reopen(&ctx, info, Schema::ParseFrom(source), LoadScope({a.get()}));
+    EXPECT_NE(dynamic_cast<const ProxyChunkColumn*>(
+                  segment.TestGetPublishedStateSnapshot()
+                      ->runtime->fields.at(a)
+                      .get()),
+              nullptr);
+    segment.Reopen(&ctx, info, schema, LoadScope({a.get()}));
+    EXPECT_NE(dynamic_cast<const VortexColumn*>(
+                  segment.TestGetPublishedStateSnapshot()
+                      ->runtime->fields.at(a)
+                      .get()),
+              nullptr);
+}
+
+TEST(LazyManifest, RawDropAndMmapReplacementRefundOnlyChargedFields) {
+    const FieldId a(201), b(202);
+    proto::schema::CollectionSchema source;
+    for (const auto id : {FieldId(100), a, b}) {
+        auto* field = source.add_fields();
+        field->set_fieldid(id.get());
+        field->set_name("f" + std::to_string(id.get()));
+        field->set_data_type(proto::schema::DataType::Int64);
+        field->set_is_primary_key(id.get() == 100);
+        field->set_nullable(id == b);
+    }
+    auto* mmap = source.add_properties();
+    mmap->set_key(MMAP_ENABLED_KEY);
+    mmap->set_value("false");
+    const LoadScope scope({a.get(), b.get()}, {a.get(), b.get()});
+    const auto path = UniqueManifestTestPath("raw_default_mmap");
+    StorageV2TempDirGuard dir_guard(GetDefaultArrowFileSystem(), path);
+    auto values =
+        arrow::MakeArrayFromScalar(arrow::Int64Scalar(7), 2).ValueOrDie();
+    auto first = arrow::schema({arrow::field("201", values->type())});
+    auto both = arrow::schema({arrow::field("201", values->type()),
+                               arrow::field("202", values->type())});
+    const auto old = WriteVortexGroup(
+        path + "/old", arrow::RecordBatch::Make(first, 2, {values}));
+    ChunkedSegmentSealedImpl segment(std::make_shared<const SealedFieldLayout>(
+                                         Schema::ParseFrom(source), scope),
+                                     nullptr,
+                                     SegcoreConfig::default_config(),
+                                     old.segmentid());
+    segment.SetLoadInfo(old);
+    tracer::TraceContext trace;
+    segment.Load(trace, nullptr);
+    const auto state = segment.TestGetPublishedStateSnapshot();
+    const auto charged = state->runtime->fields.at(a)->DataByteSize();
+    ASSERT_GT(charged, 0);
+    const auto before = segment.GetMemoryUsageInBytes();
+    auto fork = segment.PinReadState();
+    fork->DropFieldData(a);
+    EXPECT_EQ(fork->GetMemoryUsageInBytes(), before - charged);
+    const auto& placeholder = state->runtime->fields.at(b);
+    auto pins = placeholder->GetAllChunks(nullptr);
+    ASSERT_GT(placeholder->DataByteSize(), 0);
+    const auto next = WriteVortexGroup(
+        path + "/both", arrow::RecordBatch::Make(both, 2, {values, values}));
+    OpContext ctx;
+    auto grouped = segment.PinReadState();
+    grouped->Reopen(&ctx, next, Schema::ParseFrom(source), scope);
+    const auto fields = grouped->TestGetPublishedStateSnapshot();
+    ASSERT_TRUE(fields->runtime->fields.at(b)->IsInMultiFieldColumnGroup());
+    const auto grouped_bytes = grouped->GetMemoryUsageInBytes();
+    const auto& raw_group =
+        dynamic_cast<const ProxyChunkColumn&>(*fields->runtime->fields.at(a))
+            .Group();
+    EXPECT_EQ(grouped_bytes, before - charged + raw_group.memory_size());
+    grouped->DropFieldData(b);
+    EXPECT_EQ(grouped->GetMemoryUsageInBytes(), grouped_bytes);
+    grouped->DropFieldData(a);
+    EXPECT_EQ(grouped->GetMemoryUsageInBytes(), before - charged);
+
+    mmap->set_value("true");
+    segment.Reopen(&ctx, next, Schema::ParseFrom(source), scope);
+    ASSERT_TRUE(segment.TestGetPublishedStateSnapshot()
+                    ->runtime->mmap_field_ids.contains(b));
+    EXPECT_EQ(segment.GetMemoryUsageInBytes(), before - charged);
+}
+
+TEST(LazyManifest, ReplacingRawTimestampWithMmapReleasesGroupCharge) {
+    // Disabled warmup would load RowID and Timestamp as separate tasks.
+    auto policies =
+        cachinglayer::TieredStorageConfig::GetInstance().warmup_policies();
+    policies.scalarFieldCacheWarmupPolicy = CacheWarmupPolicy_Sync;
+    CacheWarmupPolicyGuard warmup_guard(policies);
+    proto::schema::CollectionSchema source;
+    auto* row_id = source.add_fields();
+    row_id->set_name("RowID");
+    row_id->set_fieldid(RowFieldID.get());
+    row_id->set_data_type(proto::schema::DataType::Int64);
+    auto* ts = source.add_fields();
+    ts->set_name("Timestamp");
+    ts->set_fieldid(TimestampFieldID.get());
+    ts->set_data_type(proto::schema::DataType::Int64);
+    auto* pk = source.add_fields();
+    pk->set_name("pk");
+    pk->set_fieldid(100);
+    pk->set_data_type(proto::schema::DataType::Int64);
+    pk->set_is_primary_key(true);
+    auto* mmap = source.add_properties();
+    mmap->set_key(MMAP_ENABLED_KEY);
+    mmap->set_value("false");
+    const auto schema = Schema::ParseFrom(source);
+    const auto path = UniqueManifestTestPath("raw_timestamp_mmap");
+    StorageV2TempDirGuard dir_guard(GetDefaultArrowFileSystem(), path);
+    auto values =
+        arrow::MakeArrayFromScalar(arrow::Int64Scalar(7), 2).ValueOrDie();
+    auto physical = arrow::schema(
+        {arrow::field("0", values->type()), arrow::field("1", values->type())});
+    auto batch = arrow::RecordBatch::Make(physical, 2, {values, values});
+    auto old = WriteVortexGroup(path + "/old", batch);
+    auto next = WriteVortexGroup(path + "/new", batch);
+    const LoadScope scope({RowFieldID.get(), TimestampFieldID.get()});
+    for (Timestamp commit_ts : {0, 42}) {
+        SCOPED_TRACE(commit_ts);
+        old.set_commit_timestamp(commit_ts);
+        next.set_commit_timestamp(commit_ts);
+        ChunkedSegmentSealedImpl segment(
+            std::make_shared<const SealedFieldLayout>(schema, scope),
+            nullptr,
+            SegcoreConfig::default_config(),
+            old.segmentid());
+        segment.SetLoadInfo(old);
+        tracer::TraceContext trace;
+        segment.Load(trace, nullptr);
+        const auto before = segment.GetMemoryUsageInBytes();
+        const auto state = segment.TestGetPublishedStateSnapshot();
+        const auto column = std::dynamic_pointer_cast<ProxyChunkColumn>(
+            state->runtime->fields.at(TimestampFieldID));
+        ASSERT_NE(column, nullptr);
+        ASSERT_EQ(column->Group().NumFieldsInGroup(), 2);
+        const auto bytes = column->Group().memory_size();
+        ASSERT_GT(bytes, 0);
+        EXPECT_EQ(state->runtime->timestamps->OwnedByteSize(), 0);
+        const auto value = commit_ts ? commit_ts : 7;
+        EXPECT_EQ(segment.get_max_timestamp(), value);
+        EXPECT_EQ((*state->runtime->timestamps)[1], value);
+        const auto& index = *state->runtime->timestamp_index;
+        EXPECT_EQ(index.get_active_range(value - 1),
+                  (std::pair<int64_t, int64_t>{0, 0}));
+        EXPECT_EQ(index.get_active_range(value),
+                  (std::pair<int64_t, int64_t>{2, 2}));
+        mmap->set_value("true");
+        OpContext ctx;
+        segment.Reopen(&ctx, next, Schema::ParseFrom(source), scope);
+        const auto after = segment.TestGetPublishedStateSnapshot();
+        ASSERT_TRUE(after->runtime->mmap_field_ids.contains(TimestampFieldID));
+        EXPECT_EQ(segment.get_max_timestamp(), value);
+        EXPECT_EQ(segment.GetMemoryUsageInBytes(), before - bytes);
+    }
 }
 
 TEST(LazyManifest, EmptyExternalStructViewDoesNotRegisterChildren) {

@@ -283,12 +283,13 @@ class ChunkedColumnGroup {
         return memory_size_;
     }
 
-#ifdef MILVUS_UNIT_TEST
     CacheWarmupPolicy
-    TestCacheWarmupPolicy() const {
-        return GetMeta()->cache_warmup_policy;
+    WarmupPolicy() const {
+        return IsLazy() ? CacheWarmupPolicy::CacheWarmupPolicy_Disable
+                        : GetMeta()->cache_warmup_policy;
     }
 
+#ifdef MILVUS_UNIT_TEST
     CacheSlot<GroupChunk>*
     TestCacheSlot() const {
         return EnsureMaterialized(nullptr);
@@ -400,10 +401,6 @@ class ProxyChunkColumn : public RawColumnBase {
           data_type_(field_meta.get_data_type()) {
     }
 
-    ~ProxyChunkColumn() override {
-        CancelWarmup();
-    }
-
     const index::FieldChunkMetrics*
     GetSkipMetrics(int64_t chunk_id) const override {
         return group_->GetSkipMetrics(field_id_, chunk_id);
@@ -420,6 +417,11 @@ class ProxyChunkColumn : public RawColumnBase {
     bool
     IsLazy() const {
         return group_->IsLazy();
+    }
+
+    const ChunkedColumnGroup&
+    Group() const {
+        return *group_;
     }
 
     bool
@@ -555,7 +557,7 @@ class ProxyChunkColumn : public RawColumnBase {
 #ifdef MILVUS_UNIT_TEST
     CacheWarmupPolicy
     TestCacheWarmupPolicy() const {
-        return group_->TestCacheWarmupPolicy();
+        return group_->WarmupPolicy();
     }
 #endif
 

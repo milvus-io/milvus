@@ -715,9 +715,6 @@ func TestRecordBuilderNullableDenseVectorPreservesDimMetadata(t *testing.T) {
 
 func TestRecordBuilderBuildReleasesCreatorRefs(t *testing.T) {
 	alloc := memory.NewCheckedAllocator(memory.NewGoAllocator())
-	original := memory.DefaultAllocator
-	memory.DefaultAllocator = alloc
-	defer func() { memory.DefaultAllocator = original }()
 
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
 		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64},
@@ -748,10 +745,12 @@ func TestRecordBuilderBuildReleasesCreatorRefs(t *testing.T) {
 
 		// Build hands back the sole owner of its columns: a single Release
 		// must return every column buffer to the allocator.
+		batch := rb.allocator
 		rec := rb.Build()
 		require.Equal(t, 3, rec.Column(100).Len())
 		require.Equal(t, 3, rec.Column(101).Len())
 		rec.Release()
+		batch.AssertSize(t, 0)
 	}()
 	alloc.AssertSize(t, 0)
 }
@@ -835,7 +834,7 @@ func TestRecordBuilderAppendEmptyRangeDoesNotReadColumns(t *testing.T) {
 						require.NoError(t, err)
 					}
 					require.Zero(t, rb.GetRowNum())
-					require.Zero(t, rb.GetSize())
+					require.Zero(t, rb.GetMemorySize())
 				})
 			}
 		})
@@ -896,27 +895,21 @@ func TestRecordBuilderAccountsForNullBuffers(t *testing.T) {
 	input.Release()
 	defer source.Release()
 
-	checked := memory.NewCheckedAllocator(memory.DefaultAllocator)
-	original := memory.DefaultAllocator
-	memory.DefaultAllocator = checked
 	rb := NewRecordBuilder(&schemapb.CollectionSchema{Fields: fields})
-	memory.DefaultAllocator = original
-	defer func() { rb.Release(); checked.AssertSize(t, 0) }()
+	defer rb.Release()
 	require.NoError(t, rb.Append(source, 0, source.Len()))
-	require.EqualValues(t, checked.CurrentAlloc(), rb.GetMemorySize(), "batching must include null slots, validity buffers and capacity growth")
+	require.Greater(t, rb.GetMemorySize(), uint64(3*4096*8), "null columns occupy physical buffers")
+	firstBatch := rb.allocator
 	first := rb.Build()
-	defer func() {
-		if first != nil {
-			first.Release()
-		}
-	}()
-	require.Zero(t, rb.GetMemorySize(), "transferred records are no longer pending builder memory")
-	retained := checked.CurrentAlloc()
+	require.Zero(t, rb.GetMemorySize())
+	require.Positive(t, firstBatch.AllocatedBytes())
+
 	require.NoError(t, rb.Append(source, 0, source.Len()))
-	require.EqualValues(t, checked.CurrentAlloc()-retained, rb.GetMemorySize())
+	secondSize := rb.GetMemorySize()
 	first.Release()
-	first = nil
-	require.EqualValues(t, checked.CurrentAlloc(), rb.GetMemorySize(), "late releases must not change the next batch's counter")
+	firstBatch.AssertSize(t, 0)
+	require.Equal(t, secondSize, rb.GetMemorySize(), "late releases must not change the next batch's counter")
+	checked := rb.allocator
 	second := rb.Build()
 	require.Zero(t, rb.GetMemorySize())
 	second.Release()

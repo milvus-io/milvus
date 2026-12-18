@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/metastore"
 	metastorekv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -34,7 +35,7 @@ func TestManifestIndexMigrationCopyFailureAndRetry(t *testing.T) {
 	t.Run("backfill", func(t *testing.T) {
 		meta.WithSegmentIndexManifestWrites(t, false)
 		meta.NewFakeManifestStore(t)
-		catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+		catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "")
 		m := BootMigrationMeta(t, catalog, meta.RestartCollID)
 		SeedLegacyBackfillRecord(t, m, meta.RestartSegID, meta.RestartBuildID)
 		ctx := context.Background()
@@ -68,7 +69,7 @@ func TestManifestIndexMigrationCopyFailureAndRetry(t *testing.T) {
 		assert.Equal(t, before, m.GetSegment(ctx, meta.RestartSegID).GetManifestPath())
 		current, _ := m.IndexCatalog.(*IndexMeta).GetIndexJob(meta.RestartBuildID)
 		assert.Equal(t, source, current)
-		rows, err := catalog.ListSegmentIndexes(ctx, meta.RestartCollID)
+		rows, err := metastore.ListSegmentIndexes(ctx, catalog, meta.RestartCollID)
 		require.NoError(t, err)
 		assert.Len(t, rows, 1)
 		assert.Equal(t, sourceVersion, rows[0].IndexStorePathVersion)

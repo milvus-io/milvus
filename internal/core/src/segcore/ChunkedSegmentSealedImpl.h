@@ -23,6 +23,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -96,6 +97,10 @@ namespace milvus::storage {
 struct MmapConfig;
 }
 
+namespace milvus {
+class ChunkedColumnGroup;
+}
+
 namespace milvus::monitor {
 class SegmentLoadTiming;
 }
@@ -109,7 +114,6 @@ class PkIndexCell;
 
 class TimestampData;
 class TimestampIndex;
-struct ColumnSizeEstimateState;
 struct ManifestLoadTask;
 
 using namespace milvus::cachinglayer;
@@ -118,6 +122,11 @@ using namespace milvus::cachinglayer;
 // published in runtime alongside an overwritten timestamp index). Defined in
 // internal/core/unittest/test_commit_timestamp.cpp.
 class CommitTimestampV2TestAccess;
+
+std::vector<VortexColumnGroupLocalFormat>
+ResolveVortexColumnGroupLocalFormats(
+    const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
+    const SealedFieldLayoutPtr& schema_snapshot);
 
 // Rejects building struct offsets for a segment that stores none of the
 // struct's current sub-fields but does store fields written after the struct
@@ -137,6 +146,18 @@ CheckStructProviderNotDropped(const SealedFieldLayout& schema,
 // stale mapping after column replacement.
 struct RuntimeResourceState {
     std::unordered_map<FieldId, std::shared_ptr<ChunkStorage>> fields;
+    struct MemoryCharge {
+        size_t fields{0};
+        size_t bytes{0};
+    };
+    // Field bindings keep the charged backing alive until the last release.
+    std::unordered_map<const void*, MemoryCharge> memory_charges;
+    size_t memory_size{0};
+    void
+    ChargeColumnMemory(const ChunkStorage& column);
+    void
+    ReleaseColumnMemory(FieldId id);
+
     std::unordered_map<std::string, std::shared_ptr<StructElementOffsetsSealed>>
         struct_to_element_offsets;
     std::unordered_map<FieldId, std::shared_ptr<StructElementOffsetsSealed>>
@@ -158,8 +179,18 @@ struct RuntimeResourceState {
     std::shared_ptr<CacheSlot<storagev2translator::PkIndexCell>> pk_index_slot;
     std::shared_ptr<const OffsetMap> virtual_pk2offset;
     std::unordered_set<FieldId> mmap_field_ids;
-    std::unordered_map<FieldId, std::pair<int64_t, int64_t>>
-        variable_fields_avg_size;
+    struct VariableFieldSize {
+        int64_t rows = 0;
+        int64_t avg_bytes = 0;
+        // Compressed bytes or a same-source alias: verify decoded size as well.
+        bool indirect = false;
+        // Raw group bytes are divided equally, regardless of field widths.
+        bool group_share = false;
+
+        bool
+        operator==(const VariableFieldSize&) const = default;
+    };
+    std::unordered_map<FieldId, VariableFieldSize> variable_fields_avg_size;
     // Sealed geometry caches are part of the immutable runtime snapshot.
     // A replace/reopen stages the new column and cache in the same clone,
     // then publishes both with one atomic PublishedSegmentState swap.
@@ -495,15 +526,21 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
 
  public:
     size_t
-    GetMemoryUsageInBytes() const override {
-        return stats_.mem_size.load() + deleted_record_->mem_size();
-    }
+    GetMemoryUsageInBytes() const override;
 
     int64_t
     get_row_count() const override;
 
     int64_t
     get_field_avg_size(FieldId field_id) const override;
+
+    struct FieldSizeEstimate {
+        int64_t avg_bytes;
+        bool requires_decoded_check;
+    };
+
+    FieldSizeEstimate
+    EstimateFieldSize(FieldId field_id) const;
 
     void
     set_field_avg_size(FieldId field_id,
@@ -1552,15 +1589,15 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
 
     void
     update_row_count(RuntimeResourceState& runtime, int64_t row_count) {
-        // A read-state fork shares the physical base's delete state. Reopen
-        // only prepares columns in the same row domain; resizing that shared
-        // bitmap would race with live Delete on the physical base.
-        AssertInfo(!read_state_fork_ || runtime.row_count == row_count,
-                   "read-state reopen cannot change the physical row domain");
-        runtime.row_count = row_count;
-        if (!read_state_fork_) {
-            deleted_record_->set_sealed_row_count(row_count);
+        // Rebinding columns must not write the shared delete state while
+        // live Delete may be updating the same bitmap.
+        if (runtime.row_count == row_count) {
+            return;
         }
+        AssertInfo(!read_state_fork_,
+                   "read-state reopen cannot change the physical row domain");
+        deleted_record_->set_sealed_row_count(row_count);
+        runtime.row_count = row_count;
     }
 
     void
@@ -1650,34 +1687,28 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
 
     bool
     CanUseLazyManifestField(FieldId field_id,
-                            const FieldMeta& field_meta,
+                            bool vortex,
                             const SegmentLoadInfo& segment_load_info,
-                            const SealedFieldLayoutPtr& schema_snapshot) const;
+                            const SealedFieldLayoutPtr& schema_snapshot,
+                            const PublishedSegmentState* rebind) const;
 
-    [[nodiscard]] std::vector<ManifestLoadTask>
-    StageManifestLoadTasks(
-        const std::shared_ptr<milvus_storage::api::Reader>& reader,
-        const SealedFieldLayoutPtr& schema_snapshot,
-        const SegmentLoadInfo& segment_load_info,
-        const milvus::OpContext* op_ctx,
-        const bool enable_async_load,
-        std::vector<ManifestLoadTask> tasks);
+    static std::shared_ptr<milvus::exec::SimpleGeometryCache>
+    ReusableGeometryCache(const PublishedSegmentState& prior,
+                          const SealedFieldLayout& target,
+                          FieldId id,
+                          bool vortex);
 
     void
     AttachLazyColumnGroup(
         const std::shared_ptr<milvus_storage::api::Reader>& reader,
-        int64_t index,
         const std::shared_ptr<const std::vector<std::string>>&
             column_group_columns,
-        const std::vector<FieldId>& milvus_field_ids,
-        const std::unordered_map<FieldId, FieldMeta>& field_metas,
+        const ManifestLoadTask& task,
         const SegmentLoadInfo& segment_load_info,
         const SealedFieldLayoutPtr& schema_snapshot,
         bool enable_async_load,
         bool is_replace,
-        StagedStateCommitter& committer,
-        const std::shared_ptr<ColumnSizeEstimateState>& size_estimate_state,
-        const FieldLoadPolicy& policy);
+        StagedStateCommitter& committer);
 
     bool
     IsIndexRefineEnabledLocked(
@@ -1701,8 +1732,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         FieldId field_id,
         const SegmentLoadInfo& segment_load_info,
         const SealedFieldLayoutPtr& schema_snapshot,
-        const std::string& explicit_warmup_policy = "",
-        const BitsetType* interim_ready = nullptr) const;
+        const std::string& explicit_warmup_policy = "") const;
 
     SealedFieldLayoutPtr
     CaptureFieldLayout() const;
@@ -1775,11 +1805,14 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
 
     class StagedStateCommitter {
      public:
-        StagedStateCommitter(ChunkedSegmentSealedImpl& segment,
-                             RuntimeResourceState* runtime,
-                             PublishedSegmentState* staged_state,
-                             std::string pk_index_warmup = {})
+        StagedStateCommitter(
+            ChunkedSegmentSealedImpl& segment,
+            const std::shared_ptr<const PublishedSegmentState>& previous,
+            RuntimeResourceState* runtime,
+            PublishedSegmentState* staged_state,
+            std::string pk_index_warmup = {})
             : segment_(segment),
+              previous_(previous),
               runtime_(runtime),
               staged_state_(staged_state),
               pk_index_warmup_(std::move(pk_index_warmup)) {
@@ -1791,6 +1824,11 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         const std::string&
         pk_index_warmup() const {
             return pk_index_warmup_;
+        }
+
+        const std::shared_ptr<const PublishedSegmentState>&
+        previous() const {
+            return previous_;
         }
 
         RuntimeResourceState*
@@ -1811,10 +1849,11 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
             segment_.NormalizePublishedState(*staged_state_);
         }
 
-        void
-        StageMemorySizeDeltaLocked(int64_t delta) {
-            memory_size_delta_ += delta;
-        }
+        // Returns whether a prior binding (and its memory charge) was replaced.
+        bool
+        BindColumnLocked(FieldId id,
+                         const std::shared_ptr<ChunkStorage>& column,
+                         bool is_replace);
 
         void
         StageVectorIndexMutationLocked(
@@ -1850,9 +1889,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         void
         RetireInterimVectorIndexingLocked(FieldId field_id) {
             for (const auto& entry : runtime_->indexes.Entries(field_id)) {
-                if (entry.kind == IndexKind::Vector &&
-                    entry.key.identity.kind() ==
-                        IndexIdentity::Kind::SegmentLocal) {
+                if (entry.IsInterimVector()) {
                     RetireCacheIndexingLocked(
                         runtime_->indexes.Drop(entry.key));
                 }
@@ -1861,8 +1898,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         }
 
         void
-        Publish(const std::shared_ptr<const PublishedSegmentState>& current,
-                const StateDelta& delta,
+        Publish(const StateDelta& delta,
                 milvus::OpContext* op_ctx = nullptr,
                 PublishMode publish_mode = PublishMode::Drain) {
             // All load futures have completed. Do the raw read before taking
@@ -1874,23 +1910,14 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
             std::vector<std::shared_ptr<IndexInventory::Entry>>
                 retired_indexings;
             std::shared_ptr<PublishedSegmentState> next;
-            int64_t memory_size_delta = 0;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
-                next = segment_.BuildNextPublishedState(current, delta);
+                next = segment_.BuildNextPublishedState(previous_, delta);
                 retired_indexings.swap(retired_indexings_);
-                memory_size_delta = memory_size_delta_;
             }
             segment_.PublishStateOnline(std::move(next), op_ctx, publish_mode);
-            if (memory_size_delta >= 0) {
-                segment_.stats_.mem_size +=
-                    static_cast<size_t>(memory_size_delta);
-            } else {
-                segment_.stats_.mem_size -=
-                    static_cast<size_t>(-memory_size_delta);
-            }
             for (auto& indexing : retired_indexings) {
-                if (indexing != nullptr) {
+                if (indexing && !indexing->registration().IsInterimVector()) {
                     indexing->CancelWarmup();
                 }
             }
@@ -1916,11 +1943,11 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         }
 
         ChunkedSegmentSealedImpl& segment_;
+        const std::shared_ptr<const PublishedSegmentState> previous_;
         RuntimeResourceState* runtime_;
         PublishedSegmentState* staged_state_;
         const std::string pk_index_warmup_;
         std::vector<std::shared_ptr<IndexInventory::Entry>> retired_indexings_;
-        int64_t memory_size_delta_ = 0;
         std::mutex mutex_;
     };
 
@@ -2271,42 +2298,25 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
         const std::shared_ptr<const milvus_storage::api::Properties>&
             properties,
-        int64_t index,
-        const std::vector<FieldId>& milvus_field_ids,
         const SegmentLoadInfo& segment_load_info,
         const SealedFieldLayoutPtr& schema_snapshot,
-        bool eager_load,
         milvus::OpContext* op_ctx,
         bool is_replace,
         StagedStateCommitter& committer,
-        std::shared_ptr<ColumnSizeEstimateState> size_estimate_state,
-        std::shared_ptr<milvus_storage::api::ChunkReader>
-            preopened_chunk_reader,
         bool enable_async_load,
-        bool lazy_materialization,
-        bool use_vortex,
-        const FieldLoadPolicy& policy);
+        ManifestLoadTask task);
 
     void
     LoadVortexColumnGroup(
         const std::shared_ptr<milvus_storage::api::ColumnGroup>& column_group,
         const std::shared_ptr<const milvus_storage::api::Properties>&
             properties,
-        int64_t index,
-        const std::vector<FieldId>& milvus_field_ids,
-        const std::unordered_map<FieldId, FieldMeta>& field_metas,
+        const ManifestLoadTask& task,
         const SegmentLoadInfo& segment_load_info,
         const SealedFieldLayoutPtr& schema_snapshot,
-        bool eager_load,
         milvus::OpContext* op_ctx,
         bool is_replace,
-        StagedStateCommitter& committer,
-        const FieldLoadPolicy& policy);
-
-    std::vector<VortexColumnGroupLocalFormat>
-    ResolveVortexColumnGroupLocalFormats(
-        const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
-        const SealedFieldLayoutPtr& schema_snapshot) const;
+        StagedStateCommitter& committer);
 
     void
     LoadBatchTextIndexes(milvus::OpContext* op_ctx,
@@ -2385,40 +2395,47 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                   milvus::monitor::SegmentLoadTiming* timing = nullptr);
 
     using FieldWarmups = std::unordered_map<FieldId, std::string>;
-    FieldWarmups
+    void
     PrepareExternalColumnGroups(const SegmentLoadInfo& info,
                                 const SealedFieldLayoutPtr& fields,
                                 const LoadDiffInputState& existing,
+                                const storage::MmapConfig& config,
                                 LoadDiff& diff) const;
 
-    // Resolve one action without reading payload; the result owns its settings.
+    // External projections resolve storage settings only after retention.
     FieldLoadPolicy
-    PrepareFieldLoadPolicy(const std::vector<FieldId>& ids,
-                           const SegmentLoadInfo& info,
-                           const SealedFieldLayoutPtr& fields,
-                           const storage::MmapConfig& config,
-                           bool eager,
-                           bool vortex = false,
-                           const std::string& warmup_override = {},
-                           const FieldWarmups* warmups = nullptr) const;
+    PrepareFieldLoadPolicy(
+        const std::vector<FieldId>& ids,
+        const SegmentLoadInfo& info,
+        const SealedFieldLayoutPtr& fields,
+        const storage::MmapConfig& config,
+        bool eager,
+        bool vortex = false,
+        const std::string& warmup_override = {},
+        const FieldWarmups* external_warmups = nullptr) const;
 
     void
     PrepareLoadActions(const SegmentLoadInfo& info,
                        LoadDiff& diff,
                        const SealedFieldLayoutPtr& fields,
-                       const LoadDiffInputState& existing = {}) const;
+                       const LoadDiffInputState& existing,
+                       const PublishedSegmentState* prior,
+                       milvus::OpContext* op_ctx) const;
 
     void
-    PrepareColumnGroupActions(const SegmentLoadInfo& info,
+    PrepareNativeColumnGroups(const SegmentLoadInfo& info,
                               LoadDiff& diff,
-                              const SealedFieldLayoutPtr& fields) const;
+                              const SealedFieldLayoutPtr& fields,
+                              const LoadDiffInputState& existing) const;
 
     void
     PrepareColumnGroupPolicies(const SegmentLoadInfo& info,
                                LoadDiff& diff,
                                const SealedFieldLayoutPtr& fields,
                                const storage::MmapConfig& config,
-                               const FieldWarmups* warmups = nullptr) const;
+                               const LoadDiffInputState& existing,
+                               const PublishedSegmentState* prior,
+                               milvus::OpContext* op_ctx) const;
 
     void
     Reopen(milvus::OpContext* op_ctx, SealedFieldLayoutPtr sch);
@@ -2429,12 +2446,29 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                        PublishMode publish_mode);
 
     void
-    load_field_data_common(FieldId field_id,
-                           const std::shared_ptr<ChunkStorage>& column,
+    BindRawColumnGroup(
+        const std::shared_ptr<ChunkedColumnGroup>& group,
+        const std::vector<FieldId>& field_ids,
+        const std::unordered_map<FieldId, FieldMeta>& field_metas,
+        size_t num_rows,
+        bool enable_mmap,
+        const std::string& timestamp_warmup,
+        const SegmentLoadInfo& segment_load_info,
+        const SealedFieldLayoutPtr& schema_snapshot,
+        milvus::OpContext* op_ctx,
+        bool is_replace,
+        StagedStateCommitter& committer);
+
+    struct FieldBinding {
+        const FieldMeta& meta;
+        std::shared_ptr<ChunkStorage> column;
+        std::shared_ptr<milvus::exec::SimpleGeometryCache> geometry_cache{};
+    };
+
+    void
+    load_field_data_common(std::span<FieldBinding> bindings,
                            size_t num_rows,
-                           DataType data_type,
                            bool enable_mmap,
-                           bool is_proxy_column,
                            const SegmentLoadInfo& segment_load_info,
                            const SealedFieldLayoutPtr& schema_snapshot,
                            milvus::OpContext* op_ctx,
@@ -2616,8 +2650,6 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     // only useful in binlog
     SegcoreConfig segcore_config_;
 
-    SegmentStats stats_{};
-
     // whether the segment is sorted by the pk
     // 1. will skip index loading for primary key field
     bool is_sorted_by_pk_ = false;
@@ -2651,7 +2683,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         auto runtime = CloneRuntimeResourceState(current->runtime);
         auto staged = ClonePublishedState(current);
         staged->runtime = runtime;
-        StagedStateCommitter committer(*this, runtime.get(), staged.get());
+        StagedStateCommitter committer(
+            *this, current, runtime.get(), staged.get());
         milvus::tracer::TraceContext trace_ctx{};
         LoadBatchIndexes(
             trace_ctx, indexes, current->fields, op_ctx, is_replace, committer);
@@ -2665,7 +2698,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
             staged->published_binlog_index_ready_bitset.clone();
         delta.published_index_has_raw_data =
             staged->published_index_has_raw_data;
-        committer.Publish(current, delta);
+        committer.Publish(delta);
     }
 
     void
@@ -2676,7 +2709,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         auto runtime = CloneRuntimeResourceState(current->runtime);
         auto staged = ClonePublishedState(current);
         staged->runtime = runtime;
-        StagedStateCommitter committer(*this, runtime.get(), staged.get());
+        StagedStateCommitter committer(
+            *this, current, runtime.get(), staged.get());
         std::unordered_map<FieldId, PreparedTextIndexLoad> indexes{
             {FieldId(action.info->fieldid()), action}};
         LoadBatchTextIndexes(
@@ -2685,7 +2719,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                                     current->load_info,
                                     ToConstRuntimeState(std::move(runtime)),
                                     current->commit_ts);
-        committer.Publish(current, delta);
+        committer.Publish(delta);
     }
 
     // Test-only: inject a mock Reader for unit testing take() paths.
@@ -2814,7 +2848,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         staged->commit_ts = current->commit_ts;
         NormalizePublishedState(*staged);
 
-        StagedStateCommitter committer(*this, runtime.get(), staged.get());
+        StagedStateCommitter committer(
+            *this, current, runtime.get(), staged.get());
         LoadDiff diff;
         diff.column_groups_to_load = std::move(eager_cg_field_ids);
         diff.column_groups_to_lazyload = std::move(lazy_cg_field_ids);
@@ -2824,7 +2859,10 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
             segment_load_info,
             diff,
             schema_snapshot,
-            storage::MmapManager::GetInstance().GetMmapConfig());
+            storage::MmapManager::GetInstance().GetMmapConfig(),
+            {},
+            nullptr,
+            nullptr);
         LoadColumnGroups(column_groups,
                          properties,
                          diff.column_groups_to_load,
@@ -2871,7 +2909,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                            const TestFieldLayout& fields,
                            const LoadDiffInputState& existing = {}) const {
         auto prepared = diff;
-        PrepareLoadActions(info, prepared, fields, existing);
+        PrepareLoadActions(info, prepared, fields, existing, nullptr, nullptr);
         return prepared;
     }
 
@@ -2914,10 +2952,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         return ToConstRuntimeState(std::move(runtime));
     }
 
-    // Reaches FreezeRuntimeResourceState itself, which copies the state
-    // field by field -- unlike TestFreezeRuntimeResourceState above, which
-    // only re-wraps a state that is already fully populated and therefore
-    // cannot catch a field the copy forgets.
+    // Exercise the snapshot copy rather than just wrapping the existing state.
     static std::shared_ptr<const RuntimeResourceState>
     TestFreezeRuntimeResourceStateCopy(const RuntimeResourceState& current) {
         return FreezeRuntimeResourceState(current);
@@ -2957,7 +2992,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         StateDelta& final_delta,
         Verifier&& verifier) {
         std::lock_guard<std::mutex> reopen_guard(reopen_mutex_);
-        StagedStateCommitter committer(*this, runtime.get(), staged_state);
+        StagedStateCommitter committer(
+            *this, current, runtime.get(), staged_state);
         committer.Commit([&](RuntimeResourceState& staged_runtime,
                              PublishedSegmentState& staged) {
             LoadIndex(info,
@@ -2975,7 +3011,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
             staged_state->published_binlog_index_ready_bitset.clone();
         final_delta.published_index_has_raw_data =
             staged_state->published_index_has_raw_data;
-        committer.Publish(current, final_delta);
+        committer.Publish(final_delta);
     }
 
     template <typename Verifier>
@@ -2990,44 +3026,17 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         PublishedSegmentState* staged_state,
         const std::shared_ptr<const PublishedSegmentState>& current,
         StateDelta& final_delta,
-        Verifier&& verifier) {
-        TestStageLoadFieldDataThenPublish(field_id,
-                                          column,
-                                          num_rows,
-                                          data_type,
-                                          schema_snapshot,
-                                          std::move(runtime),
-                                          staged_state,
-                                          current,
-                                          final_delta,
-                                          /*is_proxy_column=*/false,
-                                          std::forward<Verifier>(verifier));
-    }
-
-    template <typename Verifier>
-    void
-    TestStageLoadFieldDataThenPublish(
-        FieldId field_id,
-        const std::shared_ptr<ChunkStorage>& column,
-        size_t num_rows,
-        DataType data_type,
-        const TestFieldLayout& schema_snapshot,
-        std::shared_ptr<RuntimeResourceState> runtime,
-        PublishedSegmentState* staged_state,
-        const std::shared_ptr<const PublishedSegmentState>& current,
-        StateDelta& final_delta,
-        bool is_proxy_column,
         Verifier&& verifier) {
         std::lock_guard<std::mutex> reopen_guard(reopen_mutex_);
         const auto interim_indexes =
             PlanDirectInterimIndexes(*current, schema_snapshot, {field_id});
-        StagedStateCommitter committer(*this, runtime.get(), staged_state);
-        load_field_data_common(field_id,
-                               column,
+        StagedStateCommitter committer(
+            *this, current, runtime.get(), staged_state);
+        FieldBinding binding{(*schema_snapshot)[field_id], column};
+        Assert(binding.meta.get_data_type() == data_type);
+        load_field_data_common({&binding, 1},
                                num_rows,
-                               data_type,
                                /*enable_mmap=*/false,
-                               is_proxy_column,
                                *current->load_info,
                                schema_snapshot,
                                nullptr,
@@ -3037,7 +3046,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
             interim_indexes, schema_snapshot, nullptr, committer);
         verifier();
         final_delta.runtime = ToConstRuntimeState(std::move(runtime));
-        committer.Publish(current, final_delta);
+        committer.Publish(final_delta);
     }
 
     bool

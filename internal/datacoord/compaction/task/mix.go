@@ -57,18 +57,12 @@ func (t *MixCompactionTask) GetTaskState() taskcommon.State {
 	return taskcommon.FromCompactionState(t.GetTaskProto().GetState())
 }
 
-// GetTaskResource prices a sort compaction by the segment it sorts (it reads
-// and rewrites all of it) and a mix compaction by its writer, simultaneously
-// resident merge-sort readers, and delete maps (mixCompactionInputs).
+// Sort retains a full segment. Merge streams its inputs.
 func (t *MixCompactionTask) GetTaskResource() taskcommon.Resource {
 	return t.resource.Get(func() (taskcommon.Resource, bool) {
 		taskProto := t.GetTaskProto()
 		if taskProto.GetType() != datapb.CompactionType_SortCompaction {
-			inputSize, readerBytes, deleteMapBytes, ok := mixCompactionInputs(t.Meta, taskProto)
-			if !ok {
-				return taskresource.Default(), false
-			}
-			return taskresource.MixCompaction(inputSize, readerBytes, deleteMapBytes), true
+			return mergeResource(t.Meta, taskProto)
 		}
 		inputs := taskProto.GetInputSegments()
 		segment := t.Meta.GetHealthySegment(context.TODO(), inputs[0])
@@ -76,10 +70,13 @@ func (t *MixCompactionTask) GetTaskResource() taskcommon.Resource {
 			return taskresource.Default(), false
 		}
 		size := taskresource.EstimateSegmentSize(segment, taskProto.GetSchema())
-		if size <= 0 {
-			return taskresource.Default(), false
+		// Sort materializes the entire input. Only use the plan target while
+		// the segment is unsized, and retry the measurement on the next lookup.
+		measured := size > 0
+		if !measured {
+			size = taskresource.BoundedSegmentBasis(0, taskProto.GetMaxSize())
 		}
-		return taskresource.SortCompaction(size), true
+		return taskresource.SortCompaction(size, taskProto.GetSchema(), false), measured
 	})
 }
 
@@ -541,6 +538,12 @@ func (t *MixCompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, er
 		segments = append(segments, segInfo)
 	}
 
+	input := taskresource.CompactionInputSize(segments, taskSchema)
+	if taskProto.GetType() == datapb.CompactionType_SortCompaction && input > 0 {
+		plan.ReadBasisBytes = input
+	} else {
+		plan.ReadBasisBytes = taskresource.BoundedSegmentBasis(input, plan.GetMaxSize())
+	}
 	if err := meta.WrapPluginContext(taskProto.GetCollectionID(), taskSchema.GetProperties(), plan); err != nil {
 		return nil, err
 	}
@@ -562,55 +565,37 @@ func (t *MixCompactionTask) GetSlotUsage() int64 {
 	return t.GetTaskSlot()
 }
 
-// compactionInputSize sums the sizes of a compaction's input segments, or
-// reports ok=false when one of them is not in meta (dropped between enqueue
-// and dispatch) so the caller prices at the floor without caching.
-func compactionInputSize(compactionMeta meta.CompactionMeta, taskProto *datapb.CompactionTask) (int64, bool) {
-	var size int64
-	for _, segID := range taskProto.GetInputSegments() {
-		segment := compactionMeta.GetHealthySegment(context.TODO(), segID)
-		if segment == nil {
-			return 0, false
-		}
-		size += taskresource.EstimateSegmentSize(segment, taskProto.GetSchema())
-	}
-	return size, true
-}
-
-// mixCompactionInputs walks a mix compaction's inputs once and returns their
-// streamed size (as compactionInputSize), reader windows and delete-map memory the worker
-// holds at once. mergeSplit reads one input at a time and drops its map before
-// the next, so the largest input's map is what it holds. storage.MergeSort
-// keeps the map of every input until the merge ends, so on that path they add
-// up. The worker picks the path with compaction.CanMergeSort from the plan's sorted
-// flags, the input count and the compaction params, which DataCoord generates
-// for the plan using compaction.GenParams. Both use the shared predicate.
-// ok=false when an input is not in meta or the schema has no primary key.
-func mixCompactionInputs(compactionMeta meta.CompactionMeta, taskProto *datapb.CompactionTask) (inputSize, readerBytes, deleteMapBytes int64, ok bool) {
+// Merge sort retains all delete maps and V1 reader windows. Merge split
+// handles one input at a time.
+func mergeResource(compactionMeta meta.CompactionMeta, taskProto *datapb.CompactionTask) (taskcommon.Resource, bool) {
 	schema := taskProto.GetSchema()
 	pk, err := typeutil.GetPrimaryFieldSchema(schema)
 	if err != nil {
-		return 0, 0, 0, false
+		return taskresource.Default(), false
 	}
 	inputs := taskProto.GetInputSegments()
 	plan := &datapb.CompactionPlan{Schema: schema}
-	var sum, largest int64
+	segments := make([]*meta.SegmentInfo, 0, len(inputs))
+	var total, largest int64
 	for _, segID := range inputs {
 		segment := compactionMeta.GetHealthySegment(context.TODO(), segID)
 		if segment == nil {
-			return 0, 0, 0, false
+			return taskresource.Default(), false
 		}
-		inputSize += taskresource.EstimateSegmentSize(segment, schema)
-		readerBytes += taskresource.CompactionReaderMemory(segment, schema)
+		segments = append(segments, segment)
 		plan.SegmentBinlogs = append(plan.SegmentBinlogs, &datapb.CompactionSegmentBinlogs{
 			IsSorted: segment.GetIsSorted(),
 		})
-		bytes := taskresource.DeleteMapBytes(segment, pk.GetDataType())
-		sum += bytes
-		largest = max(largest, bytes)
+		resident := meta.SaturatingAdd(taskresource.CompactionReaderMemory(segment, schema),
+			taskresource.DeleteMapBytes(segment, pk.GetDataType()))
+		total = meta.SaturatingAdd(total, resident)
+		largest = max(largest, resident)
 	}
-	if compaction.CanMergeSort(plan, compaction.GenParams()) {
-		return inputSize, readerBytes, sum, true
+	size := taskresource.CompactionInputSize(segments, schema)
+	mergeSort := compaction.CanMergeSort(plan, compaction.GenParams())
+	resident := largest
+	if mergeSort {
+		resident = total
 	}
-	return inputSize, 0, largest, true
+	return taskresource.MixCompaction(size, resident, taskProto.GetMaxSize(), schema, mergeSort), size > 0
 }

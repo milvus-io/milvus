@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/agg"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -329,6 +330,26 @@ func Test_MaxQueryResultWindow(t *testing.T) {
 	assert.Nil(t, validateMaxQueryResultWindow(0, 16385, true))
 	assert.Nil(t, validateMaxQueryResultWindow(0, 1000000, true))
 	assert.Error(t, validateMaxQueryResultWindow(0, 1000001, true))
+}
+
+func TestQueryOutputFieldsPreserveProjection(t *testing.T) {
+	result := &milvuspb.QueryResults{
+		OutputFields: []string{"views"},
+		FieldsData: []*schemapb.FieldData{
+			{FieldId: 100, FieldName: "pk"},
+			{FieldId: 101, FieldName: "$meta", IsDynamic: true},
+			{FieldName: "total"},
+		},
+	}
+	reconstructStructFieldDataForQuery(result, testSchema())
+	assert.ElementsMatch(t, []string{"views", "total"}, result.OutputFields)
+
+	aggregate := &milvuspb.QueryResults{
+		OutputFields: []string{"pk", "count(*)"},
+		FieldsData:   []*schemapb.FieldData{{FieldId: 100, FieldName: "pk"}, {FieldName: "count(*)"}},
+	}
+	reconstructStructFieldDataForQuery(aggregate, testSchema())
+	assert.ElementsMatch(t, []string{"pk", "count(*)"}, aggregate.OutputFields)
 }
 
 func Test_reconstructStructFieldData(t *testing.T) {

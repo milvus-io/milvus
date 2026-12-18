@@ -80,7 +80,7 @@ with bounded waiting and fallback to independent evaluation.
 ```yaml
 queryNode:
   exprCache:
-    enabled: false
+    enabled: true
     singleFlight:
       enabled: false
       maxWaitMs: 1000
@@ -102,7 +102,7 @@ queryNode:
 
 | Key | Default | Hot-reload | Description |
 |-----|---------|------------|-------------|
-| `queryNode.exprCache.enabled` | `false` | yes | Enable expression result cache. |
+| `queryNode.exprCache.enabled` | `true` | yes | Enable expression result cache. |
 | `queryNode.exprCache.singleFlight.enabled` | `false` | yes | Coalesce eligible concurrent sealed leaf-expression misses. Requires `exprCache.enabled`. |
 | `queryNode.exprCache.singleFlight.maxWaitMs` | `1000` | yes | Maximum synchronous follower wait in milliseconds; valid range is 1–60000. Timeout falls back to computation. |
 | `queryNode.exprCache.singleFlight.maxFlights` | `1024` | yes | Maximum live flight records, including detached records still held by requests. Must be positive. |
@@ -1403,7 +1403,8 @@ never cover flight waits, and the coordinator does not perform cache I/O.
 
 ### 11. Disabled Path Performance
 
-The feature is disabled by default.
+The cache is enabled by default. Setting `queryNode.exprCache.enabled=false`
+retains the disabled-path behavior below.
 
 For the RawData integration, returning early inside cache-manager
 methods is not sufficient: reaching those methods or a per-batch cache wrapper
@@ -1481,7 +1482,7 @@ not produce a cacheable full-segment result.
 
 `autoIndex.twoStageSearch.enabled` controls the two-stage algorithm (default
 false, also subject to eligibility thresholds). `queryNode.exprCache.enabled`
-controls the shared expression cache backend (default false). Whole-filter
+controls the shared expression cache backend (default true). Whole-filter
 reuse requires both the backend and request opt-in. The two-stage algorithm
 can execute without caching; ordinary requests can use leaf caching without
 enabling two-stage search. Request/proto flags and merge compatibility checks
@@ -1529,7 +1530,8 @@ followers join. Whole-filter results themselves do not join leaf flights.
 
 ## Compatibility and Migration
 
-The feature is controlled by `queryNode.exprCache.enabled`, defaulting to `false`.
+The feature is controlled by `queryNode.exprCache.enabled`, defaulting to `true`.
+Deployments with an explicit `false` setting retain that override.
 
 All config values are refreshable. Operators can enable, disable, or tune the cache without restarting QueryNode.
 

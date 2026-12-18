@@ -284,7 +284,7 @@ func (r *reader) init(paths []string, tsStart, tsEnd uint64) error {
 
 	rwOptions := []storage.RwOption{
 		storage.WithVersion(r.storageVersion),
-		storage.WithBufferSize(32 * 1024 * 1024),
+		storage.WithBufferSize(int64(r.bufferSize)),
 		storage.WithDownloader(func(ctx context.Context, paths []string) ([][]byte, error) {
 			return r.multiReadWithRetry(ctx, paths)
 		}),
@@ -358,7 +358,7 @@ func (r *reader) prepareStorageV3Manifest(manifestPath string) ([]storage.RwOpti
 
 	rwOptions := []storage.RwOption{
 		storage.WithVersion(storage.StorageV3),
-		storage.WithBufferSize(32 * 1024 * 1024),
+		storage.WithBufferSize(int64(r.bufferSize)),
 		storage.WithStorageConfig(r.storageConfig),
 		storage.WithPresentFields(present),
 	}
@@ -915,7 +915,7 @@ func (r *reader) prepareStorageV2Snapshot(segment *datapb.SegmentDescription, bu
 	}
 	options := []storage.RwOption{
 		storage.WithVersion(storage.StorageV2), storage.WithStorageConfig(r.storageConfig),
-		storage.WithBufferSize(32 * 1024 * 1024), r.sourceEncryption.readerOption(),
+		storage.WithBufferSize(int64(r.bufferSize)), r.sourceEncryption.readerOption(),
 	}
 	present, err := storage.PackedBinlogPresentFields(r.ctx, input.binlogs, r.schema, options...)
 	if err != nil {

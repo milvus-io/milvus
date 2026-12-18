@@ -18,13 +18,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
-#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 #include "common/Types.h"
 #include "mmap/SparseVortexFileSystem.h"
+#include "milvus-storage/column_groups.h"
 #include "milvus-storage/properties.h"
 
 namespace arrow::fs {
@@ -49,17 +50,9 @@ template <typename T>
 class CacheSlot;
 }  // namespace cachinglayer
 
-struct VortexColumnFileInfo {
-    std::string path;
-    int64_t start_index = 0;
-    int64_t end_index = 0;
-    uint64_t file_size = 0;
-    uint64_t footer_size = 0;
-};
-
 class VortexColumnGroup {
  public:
-    using FileInfo = VortexColumnFileInfo;
+    using FileInfo = milvus_storage::api::ColumnGroupFile;
 
     struct Options {
         SparseVortexFileBacking sparse_file_backing =
@@ -70,25 +63,49 @@ class VortexColumnGroup {
         int64_t column_group_index = 0;
     };
 
+    struct Slice {
+        size_t file_index;
+        int64_t file_row_start;
+    };
+
     struct FileState {
+        struct FieldPlan {
+            std::shared_ptr<milvus_storage::vortex::VortexPlanner> planner;
+            __int128
+            SelectedBytes(const FileState& file, const OpContext* op_ctx) const;
+
+         private:
+            mutable std::once_flag estimate_once_;
+            mutable __int128 selected_bytes_ = 0;
+        };
+
         std::string path;
+        uint64_t selected_rows = 0;
+        std::vector<uint64_t> selected_cells;
+        // Empty for full files; otherwise count logical rows per selected Cell.
+        std::vector<uint64_t> rows_per_cell;
         std::string sparse_path;
-        int64_t start_index = 0;
-        int64_t end_index = 0;
         std::shared_ptr<arrow::fs::FileSystem> sparse_fs;
+        std::shared_ptr<const milvus_storage::api::Properties>
+            reader_properties;
         std::shared_ptr<milvus_storage::vortex::VortexFooterReader>
             footer_reader;
-        std::unordered_map<
-            std::string,
-            std::shared_ptr<milvus_storage::vortex::VortexPlanner>>
-            field_planners;
+        std::unordered_map<std::string, FieldPlan> field_plans;
         std::shared_ptr<
             cachinglayer::CacheSlot<milvus_storage::vortex::VortexCellGuard>>
             slot;
+
+        const FieldPlan&
+        PlanFor(const std::string& field_name) const;
+
+        std::shared_ptr<
+            cachinglayer::CellAccessor<milvus_storage::vortex::VortexCellGuard>>
+        PinCells(milvus::OpContext* op_ctx,
+                 const std::vector<uint64_t>& cell_ids) const;
     };
 
     VortexColumnGroup(
-        const std::vector<VortexColumnFileInfo>& files,
+        const std::vector<FileInfo>& files,
         std::shared_ptr<const milvus_storage::api::Properties> properties,
         const std::vector<std::string>& field_names,
         size_t logical_field_count,
@@ -96,7 +113,7 @@ class VortexColumnGroup {
         milvus::OpContext* op_ctx);
 
     VortexColumnGroup(
-        const std::vector<VortexColumnFileInfo>& files,
+        const std::vector<FileInfo>& files,
         std::shared_ptr<const milvus_storage::api::Properties> properties,
         const std::vector<std::string>& field_names,
         size_t logical_field_count,
@@ -104,25 +121,22 @@ class VortexColumnGroup {
         milvus::OpContext* op_ctx,
         Options options);
 
-    ~VortexColumnGroup();
+    bool
+    CanReproject(CacheWarmupPolicy warmup, const Options& options) const;
+
+    std::shared_ptr<VortexColumnGroup>
+    Reproject(size_t logical_field_count) const;
 
     void
     ManualEvictCache() const;
 
-    void
-    CancelWarmup();
+    const FileState&
+    FileForSlice(size_t slice_index) const;
 
-    const std::shared_ptr<milvus_storage::vortex::VortexPlanner>&
-    FieldPlanner(size_t file_index, std::string_view field_name) const;
-
-    std::shared_ptr<
-        cachinglayer::CellAccessor<milvus_storage::vortex::VortexCellGuard>>
-    PinCells(milvus::OpContext* op_ctx,
-             size_t file_index,
-             const std::vector<uint64_t>& cell_ids) const;
-
-    bool
-    CellsLoaded(size_t file_index, const std::vector<uint64_t>& cell_ids) const;
+    const std::vector<Slice>&
+    slices() const {
+        return physical_->slices;
+    }
 
     const std::vector<FileState>&
     files() const;
@@ -140,11 +154,18 @@ class VortexColumnGroup {
     num_fields() const;
 
  private:
-    std::vector<FileState> files_;
-    std::vector<int64_t> num_rows_until_chunk_;
-    int64_t num_rows_ = 0;
+    // Reopening a projection must not cancel the previous generation's slots.
+    struct PhysicalGroup {
+        ~PhysicalGroup();
+        Options options;
+        CacheWarmupPolicy warmup;
+        std::vector<Slice> slices;
+        std::vector<FileState> files;
+        std::vector<int64_t> boundaries;
+        size_t file_size = 0;
+    };
+    std::shared_ptr<PhysicalGroup> physical_;
     size_t num_fields_;
-    size_t file_bytes_ = 0;
 };
 
 }  // namespace milvus

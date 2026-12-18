@@ -437,6 +437,7 @@ TEST_F(DriverPrefetchTest, InterimIndexPreservesIntentThroughRawChunkLoad) {
         8,
         false,
         DataType::VECTOR_FLOAT,
+        0,
         "disable");
     auto slot =
         std::make_shared<cachinglayer::CacheSlot<index::KnowhereEngine>>(

@@ -53,6 +53,7 @@ class IndexInventory {
      public:
         Entry(IndexCapabilityEntry meta, index::IndexPtr index);
         Entry(IndexRegistration registration, Factory factory);
+        ~Entry();
 
         const IndexRegistration&
         registration() const {

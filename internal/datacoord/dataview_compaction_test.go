@@ -43,7 +43,7 @@ func compactionAdmissionMeta(t *testing.T) *meta.Meta {
 	old := p.DataCoordCfg.EnableSortCompaction.GetValue()
 	require.NoError(t, p.Save(p.DataCoordCfg.EnableSortCompaction.Key, "true"))
 	t.Cleanup(func() { require.NoError(t, p.Save(p.DataCoordCfg.EnableSortCompaction.Key, old)) })
-	catalog := datacatalog.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacatalog.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m := meta.NewEmptyTestMeta()
 	m.Catalog = catalog
 	m.Ctx = t.Context()
@@ -140,7 +140,7 @@ func TestDataViewCompactionAdmissionAllOutputsAndAllIndexes(t *testing.T) {
 	m.IndexCatalog.(*index.IndexMeta).Indexes[1][13] = &model.Index{CollectionID: 1, FieldID: 3, IndexID: 13}
 	require.Equal(t, after, admissionRecompute(t, m, 3, 4))
 	// Recovery receives the persisted admission frontier, too.
-	recovered, err := dataview.RecoverManager(t.Context(), m.Catalog.(dataview.Catalog), func(context.Context, int64) (bool, error) { return true, nil }, m.LoadableProjection, []int64{1}, map[int64][]string{1: {"v1"}})
+	recovered, err := dataview.RecoverManager(t.Context(), m.Catalog, func(context.Context, int64) (bool, error) { return true, nil }, m.LoadableProjection, []int64{1}, map[int64][]string{1: {"v1"}})
 	require.NoError(t, err)
 	m.DataViewManager = recovered
 	require.Equal(t, after, admissionRecompute(t, m, 3, 4))

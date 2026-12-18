@@ -6050,7 +6050,7 @@ TEST(SealedSegmentCowState, MiscRuntimeStateFollowsSnapshotLifetime) {
     EXPECT_EQ(old_state->runtime->mmap_field_ids.count(payload), 0);
     ASSERT_EQ(old_state->runtime->variable_fields_avg_size.count(payload), 1);
     auto old_avg_size =
-        old_state->runtime->variable_fields_avg_size.at(payload).second;
+        old_state->runtime->variable_fields_avg_size.at(payload).avg_bytes;
 
     auto next_runtime = sealed->TestCloneMutableRuntimeResourceState();
     next_runtime->row_count = row_count + 1;
@@ -6062,13 +6062,15 @@ TEST(SealedSegmentCowState, MiscRuntimeStateFollowsSnapshotLifetime) {
     ASSERT_NE(new_state->runtime, nullptr);
     EXPECT_EQ(new_state->runtime->row_count, row_count + 1);
     EXPECT_EQ(new_state->runtime->mmap_field_ids.count(payload), 1);
-    EXPECT_EQ(new_state->runtime->variable_fields_avg_size.at(payload).second,
-              123);
+    EXPECT_EQ(
+        new_state->runtime->variable_fields_avg_size.at(payload).avg_bytes,
+        123);
 
     EXPECT_EQ(old_state->runtime->row_count, row_count);
     EXPECT_EQ(old_state->runtime->mmap_field_ids.count(payload), 0);
-    EXPECT_EQ(old_state->runtime->variable_fields_avg_size.at(payload).second,
-              old_avg_size);
+    EXPECT_EQ(
+        old_state->runtime->variable_fields_avg_size.at(payload).avg_bytes,
+        old_avg_size);
 }
 
 TEST(SealedSegmentCowState,
@@ -6099,7 +6101,7 @@ TEST(SealedSegmentCowState,
     ASSERT_EQ(old_state->runtime->variable_fields_avg_size.count(payload), 1);
     auto old_avg_info =
         old_state->runtime->variable_fields_avg_size.at(payload);
-    ASSERT_GT(old_avg_info.second, 0);
+    ASSERT_GT(old_avg_info.avg_bytes, 0);
 
     sealed->DropFieldData(payload);
 
@@ -8012,7 +8014,6 @@ TEST(SealedSegmentCowState, ReplaceProxyColumnClearsStaleSkipMetrics) {
         staged.get(),
         current,
         final_delta,
-        /*is_proxy_column=*/true,
         [&] {
             auto staged_view =
                 FieldSkipMetricsView::FromProvider(runtime->fields.at(payload));
@@ -8647,13 +8648,7 @@ TEST(SealedSegmentCowState, ExternalSynthesizeRequiresRuntime) {
         staged_load_info, schema, nullptr));
 }
 
-// FreezeRuntimeResourceState copies the runtime state field by field, so every
-// member added to the struct has to be added to that copy by hand. Nothing in
-// the type system catches an omission, and the consequence is silent: every
-// geometry predicate on a segment published through the freeze path would fall
-// back to bulk_subscript + WKB re-parse forever, because the caches are built
-// once at column load and never rebuilt. Pin the copy for the one member whose
-// loss is invisible.
+// Losing the cache on freeze silently falls back to parsing WKB per query.
 TEST(SealedSegmentCowState, FreezePreservesGeometryCaches) {
     auto schema = std::make_shared<Schema>();
     auto pk = schema->AddDebugField("pk", DataType::INT64);

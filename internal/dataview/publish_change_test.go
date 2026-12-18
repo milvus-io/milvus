@@ -23,6 +23,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
@@ -36,7 +37,7 @@ func publishAndCommit(t *testing.T, manager Manager, event ChangeGroupDataViewEv
 	require.NotNil(t, commit)
 	require.NotNil(t, abort)
 	if mgr, ok := manager.(*dataViewManager); ok {
-		require.NoError(t, mgr.catalog.SaveDataView(context.Background(), view))
+		require.NoError(t, mgr.catalog.Update(context.Background(), metastore.SaveDataView(view)))
 	}
 	commit()
 	return view.GetDataVersion()
