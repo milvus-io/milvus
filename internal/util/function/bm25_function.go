@@ -20,6 +20,7 @@ package function
 
 import (
 	"context"
+	"math"
 	"sync"
 
 	"github.com/samber/lo"
@@ -39,57 +40,71 @@ import (
 const analyzerParams = "analyzer_params"
 
 var (
-	analyzerPool         *conc.Pool[struct{}]
-	analyzerPoolInitOnce sync.Once
+	getAnalyzerPool = sync.OnceValue(func() *conc.Pool[struct{}] {
+		return newAnalyzerPool(&paramtable.Get().FunctionCfg.AnalyzerConcurrencyPerCPUCore)
+	})
+	getWriteAnalyzerPool = sync.OnceValue(func() *conc.Pool[struct{}] {
+		return newAnalyzerPool(&paramtable.Get().FunctionCfg.AnalyzerWriteConcurrencyPerCPUCore)
+	})
 )
 
-func getAnalyzerPoolSize() int {
-	cpuNum := hardware.GetCPUNum()
-	poolSize := int(float64(cpuNum) * paramtable.Get().FunctionCfg.AnalyzerConcurrencyPerCPUCore.GetAsFloat())
-	if poolSize <= 0 {
-		mlog.Warn(context.TODO(), "analyzer pool size is not positive, set to cpu num", mlog.Int("cpuNum", cpuNum))
-		poolSize = cpuNum
+func newAnalyzerPool(cfg *paramtable.ParamItem) *conc.Pool[struct{}] {
+	pool := conc.NewPool[struct{}](1)
+	var mu sync.Mutex
+	resize := func(_ *config.Event) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		cpuNum := hardware.GetCPUNum()
+		size := int(float64(cpuNum) * cfg.GetAsFloat())
+		// ants stores the worker limit as an int32.
+		if size <= 0 || size > math.MaxInt32 {
+			mlog.Warn(context.TODO(), "invalid analyzer pool size, falling back to CPU count",
+				mlog.String("key", cfg.Key), mlog.Int("cpuNum", cpuNum))
+			size = cpuNum
+		}
+		if size == pool.Cap() {
+			return
+		}
+		logger := mlog.With(mlog.String("key", cfg.Key), mlog.Int("newSize", size))
+		if err := pool.Resize(size); err != nil {
+			logger.Warn(context.TODO(), "failed to resize analyzer pool", mlog.Err(err))
+			return
+		}
+		logger.Info(context.TODO(), "analyzer pool resize successfully")
 	}
-	return poolSize
+	paramtable.Get().Watch(cfg.Key, config.NewHandler(cfg.Key, resize))
+	resize(nil)
+	return pool
 }
 
-func initAnalyzerPool() {
-	analyzerPool = conc.NewPool[struct{}](getAnalyzerPoolSize())
-
-	pt := paramtable.Get()
-	pt.Watch(pt.FunctionCfg.AnalyzerConcurrencyPerCPUCore.Key, config.NewHandler("function.analyzer.concurrency", ResizeAnalyzerPool))
-}
-
-func resizeAnalyzerPool(pool *conc.Pool[struct{}], newSize int) {
-	logger := mlog.With(mlog.Int("newSize", newSize))
-
-	if newSize <= 0 {
-		logger.Warn(context.TODO(), "cannot set analyzer pool size to non-positive value")
-		return
+func runAnalyzerTasks(pool *conc.Pool[struct{}], rows int, run func(start, end int) error) error {
+	concurrency := min(rows, paramtable.Get().FunctionCfg.GetAnalyzerRunnerConcurrency())
+	futures := make([]*conc.Future[struct{}], 0, concurrency)
+	for i, j := 0, 0; i < concurrency; i++ {
+		start := j
+		end := start + rows/concurrency
+		if i < rows%concurrency {
+			end++
+		}
+		futures = append(futures, pool.Submit(func() (struct{}, error) {
+			return struct{}{}, run(start, end)
+		}))
+		j = end
 	}
+	// Even on error, all workers must finish before the caller releases the native analyzer.
+	return conc.BlockOnAll(futures...)
+}
 
-	if err := pool.Resize(newSize); err != nil {
-		logger.Warn(context.TODO(), "failed to resize analyzer pool", mlog.Err(err))
-		return
+// RunBM25Search selects the read pool per call because writes and searches can share a runner.
+func RunBM25Search(runner FunctionRunner, inputs ...any) ([]any, error) {
+	bm25, ok := runner.(interface {
+		batchRunBM25(pool *conc.Pool[struct{}], inputs ...any) ([]any, error)
+	})
+	if !ok {
+		return nil, merr.WrapErrFunctionFailedMsg("expected a BM25 function runner, got %T", runner)
 	}
-	logger.Info(context.TODO(), "analyzer pool resize successfully")
-}
-
-func ResizeAnalyzerPool(evt *config.Event) {
-	if !evt.HasUpdated {
-		return
-	}
-
-	resizeAnalyzerPool(getOrCreateAnalyzerPool(), getAnalyzerPoolSize())
-}
-
-func getOrCreateAnalyzerPool() *conc.Pool[struct{}] {
-	analyzerPoolInitOnce.Do(initAnalyzerPool)
-	return analyzerPool
-}
-
-func getAnalyzerRunnerConcurrency() int {
-	return paramtable.Get().FunctionCfg.GetAnalyzerRunnerConcurrency()
+	return bm25.batchRunBM25(getAnalyzerPool(), inputs...)
 }
 
 type Analyzer interface {
@@ -205,6 +220,10 @@ func (v *BM25FunctionRunner) run(data []string, dst []map[uint32]float32) error 
 }
 
 func (v *BM25FunctionRunner) BatchRun(inputs ...any) ([]any, error) {
+	return v.batchRunBM25(getWriteAnalyzerPool(), inputs...)
+}
+
+func (v *BM25FunctionRunner) batchRunBM25(pool *conc.Pool[struct{}], inputs ...any) ([]any, error) {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
 
@@ -221,36 +240,12 @@ func (v *BM25FunctionRunner) BatchRun(inputs ...any) ([]any, error) {
 		return nil, merr.WrapErrParameterInvalidMsg("BM25 function batch input not string list")
 	}
 
-	rowNum := len(text)
-	embedData := make([]map[uint32]float32, rowNum)
-	wg := sync.WaitGroup{}
-	concurrency := getAnalyzerRunnerConcurrency()
-
-	errCh := make(chan error, concurrency)
-	for i, j := 0, 0; i < concurrency && j < rowNum; i++ {
-		start := j
-		end := start + rowNum/concurrency
-		if i < rowNum%concurrency {
-			end += 1
-		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			err := v.run(text[start:end], embedData[start:end])
-			if err != nil {
-				errCh <- err
-				return
-			}
-		}()
-		j = end
-	}
-
-	wg.Wait()
-	close(errCh)
-	for err := range errCh {
-		if err != nil {
-			return nil, err
-		}
+	embedData := make([]map[uint32]float32, len(text))
+	err := runAnalyzerTasks(pool, len(text), func(start, end int) error {
+		return v.run(text[start:end], embedData[start:end])
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	return []any{buildSparseFloatArray(embedData)}, nil
@@ -307,26 +302,10 @@ func (v *BM25FunctionRunner) BatchAnalyze(withDetail bool, withHash bool, inputs
 		return nil, merr.WrapErrParameterInvalidMsg("batch input not string list")
 	}
 
-	rowNum := len(text)
-	result := make([][]*milvuspb.AnalyzerToken, rowNum)
-	pool := getOrCreateAnalyzerPool()
-	concurrency := getAnalyzerRunnerConcurrency()
-	futures := make([]*conc.Future[struct{}], 0, concurrency)
-
-	for i, j := 0, 0; i < concurrency && j < rowNum; i++ {
-		start := j
-		end := start + rowNum/concurrency
-		if i < rowNum%concurrency {
-			end += 1
-		}
-		future := pool.Submit(func() (struct{}, error) {
-			return struct{}{}, v.analyze(text[start:end], result[start:end], withDetail, withHash)
-		})
-		futures = append(futures, future)
-		j = end
-	}
-
-	err := conc.AwaitAll(futures...)
+	result := make([][]*milvuspb.AnalyzerToken, len(text))
+	err := runAnalyzerTasks(getAnalyzerPool(), len(text), func(start, end int) error {
+		return v.analyze(text[start:end], result[start:end], withDetail, withHash)
+	})
 	if err != nil {
 		return nil, err
 	}

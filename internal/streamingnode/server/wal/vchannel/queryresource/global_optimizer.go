@@ -180,7 +180,7 @@ func buildBM25TermFrequency(ctx context.Context, req *internalpb.SearchRequest, 
 		}
 		datas = append(datas, analyzers)
 	}
-	output, err := functionRunner.BatchRun(datas...)
+	output, err := function.RunBM25Search(functionRunner, datas...)
 	if err != nil {
 		return nil, merr.WrapErrFunctionFailed(err, "BM25 embedding failed")
 	}
