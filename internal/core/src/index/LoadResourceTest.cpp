@@ -21,12 +21,15 @@
 #include <filesystem>
 #include <arrow/filesystem/localfs.h>
 #include <roaring/roaring.hh>
+#include "common/Common.h"
 #include "folly/ScopeGuard.h"
 #include "index/LoadResource.h"
 #include "index/Families.h"
 #include "index/Meta.h"
 #include "index/scalar/bitmap/BitmapIndexArtifact.h"
 #include "index/scalar/bsi/BitSlicedIndexArtifact.h"
+#include "index/vector/VectorLoadResource.h"
+#include "knowhere/version.h"
 #include "monitor/Monitor.h"
 #include "index/scalar/spatial/RTreeIndexReader.h"
 #include "storage/EntryStreamUtils.h"
@@ -413,6 +416,64 @@ TEST_F(IndexMetadataContextTest, AsyncCancellationDrainsIssuedMetadataRead) {
         EXPECT_EQ(input->DirectReadCalls().size(), 1);
         fixture.context.fs = original_fs;
     }
+}
+
+TEST(VectorLoadResourceTest, ConfiguredFloorAppliesToMmapAndDiskIndexes) {
+    constexpr uint64_t mib = 1024 * 1024;
+    constexpr auto slice_bytes = 16 * mib;
+    const auto previous_slice = FILE_SLICE_SIZE.exchange(slice_bytes);
+    const auto previous_mode = storage::LoadAsyncReadEnabled();
+    const auto previous_floor =
+        storage::LoadVectorIndexMemoryEstimateFloorBytes();
+    auto restore = folly::makeGuard([&] {
+        FILE_SLICE_SIZE.store(previous_slice);
+        storage::SetLoadAsyncReadEnabled(previous_mode);
+        storage::SetLoadVectorIndexMemoryEstimateFloorBytes(previous_floor);
+    });
+    const auto estimate =
+        [](const std::string& type, bool mmap, uint64_t size) {
+            return IndexLoadResource(
+                DataType::VECTOR_FLOAT,
+                DataType::NONE,
+                knowhere::Version::GetCurrentVersion().VersionNumber(),
+                size,
+                {{INDEX_TYPE, type}, {METRIC_TYPE, "L2"}},
+                mmap,
+                256,
+                4);
+        };
+    for (const bool async : {false, true}) {
+        storage::SetLoadAsyncReadEnabled(async);
+        for (const auto floor : {128 * mib, 32 * mib, 8 * mib}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "async=" << async << " floor=" << floor);
+            storage::SetLoadVectorIndexMemoryEstimateFloorBytes(floor);
+            const auto expected = async ? floor : std::max(floor, slice_bytes);
+            EXPECT_EQ(estimate("FLAT", true, mib).max_memory_cost, expected);
+            EXPECT_EQ(estimate("FLAT", false, mib).max_memory_cost, 2 * mib);
+#ifdef BUILD_DISK_ANN
+            EXPECT_EQ(estimate("DISKANN", false, mib).max_memory_cost,
+                      expected);
+            const auto large_disk = estimate("DISKANN", false, 1024 * mib);
+            EXPECT_GT(large_disk.final_memory_cost, expected);
+            EXPECT_EQ(large_disk.max_memory_cost, large_disk.final_memory_cost);
+#endif
+        }
+    }
+
+    storage::SetLoadAsyncReadEnabled(true);
+    storage::SetLoadVectorIndexMemoryEstimateFloorBytes(8 * mib);
+    const auto pinned_sync = VecIndexLoadResource(
+        DataType::VECTOR_FLOAT,
+        DataType::NONE,
+        knowhere::Version::GetCurrentVersion().VersionNumber(),
+        mib,
+        {{INDEX_TYPE, "FLAT"}, {METRIC_TYPE, "L2"}},
+        true,
+        256,
+        4,
+        /*use_async_load=*/false);
+    EXPECT_EQ(pinned_sync.max_memory_cost, slice_bytes);
 }
 
 TEST(LegacyLoadResourceTest, SegmentMetadataPreservesFileAwareEstimates) {

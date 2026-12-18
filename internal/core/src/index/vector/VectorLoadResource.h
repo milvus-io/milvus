@@ -22,6 +22,7 @@
 
 #include "common/Types.h"
 #include "common/resource_c.h"
+#include "storage/LoadConfig.h"
 
 namespace milvus::index {
 
@@ -38,6 +39,7 @@ VecIndexLoadResource(DataType field_type,
                      const std::map<std::string, std::string>& index_params,
                      bool mmap_enable,
                      int64_t num_rows,
-                     int64_t dim);
+                     int64_t dim,
+                     bool use_async_load = storage::LoadAsyncReadEnabled());
 
 }  // namespace milvus::index

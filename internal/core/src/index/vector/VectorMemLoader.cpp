@@ -41,6 +41,7 @@
 #include "knowhere/binaryset.h"
 #include "knowhere/comp/index_param.h"
 #include "nlohmann/json.hpp"
+#include "storage/LoadConfig.h"
 #include "storage/ThreadPools.h"
 #include "storage/artifact/LocalDirectory.h"
 
@@ -391,11 +392,16 @@ PopulateState(bool use_async,
                 plan.engine_names, main_path, use_async);
             config[ENABLE_MMAP] = true;
             if (plan.has_emb_meta) {
+                const auto sync_batch_bytes =
+                    storage::LoadVectorIndexMemoryEstimateFloorBytes();
                 const auto meta_path =
                     (std::filesystem::path(directory) / EMB_LIST_META_FILE_NAME)
                         .string();
                 co_await source.ReadEntryToLocalFileAsync(
-                    knowhere::meta::EMB_LIST_META, meta_path, use_async);
+                    knowhere::meta::EMB_LIST_META,
+                    meta_path,
+                    use_async,
+                    sync_batch_bytes);
                 config[EMB_LIST_META_PATH] = meta_path;
                 if (plan.has_emb_raw) {
                     const auto raw_path = (std::filesystem::path(directory) /
@@ -404,7 +410,8 @@ PopulateState(bool use_async,
                     co_await source.ReadEntryToLocalFileAsync(
                         knowhere::meta::EMB_LIST_RAW_INDEX,
                         raw_path,
-                        use_async);
+                        use_async,
+                        sync_batch_bytes);
                     config[EMB_LIST_RAW_INDEX_PATH] = raw_path;
                 }
             }

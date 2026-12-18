@@ -18,6 +18,7 @@
 
 #include <algorithm>
 
+#include "common/Common.h"
 #include "common/Consts.h"
 #include "common/EasyAssert.h"
 #include "common/Utils.h"
@@ -34,6 +35,7 @@
 #include "knowhere/operands.h"
 #include "knowhere/utils.h"
 #include "log/Log.h"
+#include "storage/LoadConfig.h"
 
 namespace milvus::index {
 
@@ -102,7 +104,8 @@ VecIndexLoadResource(DataType field_type,
                      const std::map<std::string, std::string>& index_params,
                      bool mmap_enable,
                      int64_t num_rows,
-                     int64_t dim) {
+                     int64_t dim,
+                     bool use_async_load) {
     auto config = ParseConfigFromIndexParams(index_params);
     auto type = index_params.find(INDEX_TYPE);
     AssertInfo(type != index_params.end(), "index type is empty");
@@ -165,8 +168,13 @@ VecIndexLoadResource(DataType field_type,
     request.final_memory_cost = estimated.memoryCost;
     if (VectorUsesDiskLoad(index_type, index_version) || mmaped) {
         request.max_disk_cost = estimated.diskCost;
-        request.max_memory_cost = std::max<uint64_t>(
-            estimated.memoryCost, DEFAULT_FIELD_MAX_MEMORY_LIMIT);
+        auto memory_floor = storage::LoadVectorIndexMemoryEstimateFloorBytes();
+        if (!use_async_load) {
+            memory_floor = std::max<uint64_t>(
+                memory_floor, std::max<int64_t>(1, FILE_SLICE_SIZE.load()));
+        }
+        request.max_memory_cost =
+            std::max<uint64_t>(estimated.memoryCost, memory_floor);
     } else {
         request.max_memory_cost =
             SaturatingMultiply(uint64_t{2}, estimated.memoryCost);
