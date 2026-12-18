@@ -449,3 +449,58 @@ func TestQueryWALReplicaRetryAndHedge(t *testing.T) {
 		})
 	}
 }
+
+func TestExecutionReplanWithoutWALExclusion(t *testing.T) {
+	for _, scenario := range []string{"overload", "hedge"} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var calls atomic.Int64
+				replanned := make(chan struct{})
+				planner := &legacyPlanClient{getQueryPlan: func(ctx context.Context, vc string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+					assert.Nil(t, contextutil.ExcludedQueryWALReplica(ctx))
+					if calls.Add(1) == 1 {
+						assert.False(t, contextutil.FailFastQueryPlan(ctx))
+						contextutil.RecordQueryWALReplica(ctx, &types.PChannelInfoAssigned{Node: types.StreamingNodeInfo{ServerID: 1}})
+						plan := legacyQueryPlan(qviews.ShardID{VChannel: vc, ReplicaID: 1}, qviews.NewQueryNode(1))
+						return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}, RoutingHints: &viewpb.QueryRoutingHints{HasAlternativeReplica: true}}, nil
+					}
+					assert.Equal(t, []int64{1}, req.GetRoutingConstraints().GetExcludedReplicaIds())
+					assert.NotNil(t, contextutil.PreviousQueryWALReplica(ctx))
+					if !contextutil.FailFastQueryPlan(ctx) {
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}
+					close(replanned)
+					return nil, status.Error(codes.Unavailable, "all WAL routes failed")
+				}}
+				overload := merr.WrapErrTooManyRequests(1)
+				svc := &legacyServiceClient{queryOnView: func(ctx context.Context, _ qviews.WorkNode, _ *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
+					if scenario == "overload" {
+						return nil, overload
+					}
+					select {
+					case <-replanned:
+						return &viewpb.QueryOnViewResponse{LegacyResults: newTestQueryChunk([]int64{1})}, nil
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}}
+				client := newLegacyClient(ViewQueryClientConfig{HedgingConfig: testHedging}, planner, svc, nil).shardClient
+				defer client.Close()
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				start := time.Now()
+				plan, err := client.Query(ctx, &ShardQueryRequest{VChannel: "p_1v0", Req: &internalpb.RetrieveRequest{ConsistencyLevel: commonpb.ConsistencyLevel_Bounded}, Reducer: newLegacyQueryCollector()})
+				require.EqualValues(t, 2, calls.Load())
+				if scenario == "overload" {
+					require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
+					require.Zero(t, time.Since(start))
+				} else {
+					require.NoError(t, err)
+					require.EqualValues(t, 1, plan.ShardID.ReplicaID)
+					require.Equal(t, testHedging().MinDelay, time.Since(start))
+				}
+			})
+		})
+	}
+}

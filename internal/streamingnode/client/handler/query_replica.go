@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
+	"github.com/cockroachdb/errors"
 	"google.golang.org/grpc"
 
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
@@ -28,8 +29,7 @@ func readChannel(channel types.PChannelInfo) types.PChannelInfo {
 
 // Only ordinary planning can try the full assignment while the picker warms up.
 // The watcher returns a private, sorted slice, so filtering can reuse it.
-func (qvc *queryViewClient) readyRoutes(ctx context.Context, channel string, allowColdStart bool) []types.PChannelInfoAssigned {
-	routes := qvc.owner.watcher.GetAllReplicas(ctx, channel)
+func (qvc *queryViewClient) readyRoutes(routes []types.PChannelInfoAssigned, allowColdStart bool) []types.PChannelInfoAssigned {
 	if qvc.owner.availability == nil || (allowColdStart && len(routes) < 2) {
 		return routes
 	}
@@ -50,14 +50,15 @@ func sameWALReplica(a, b types.PChannelInfoAssigned) bool {
 	return a.Node.ServerID == b.Node.ServerID && a.Channel.WALReplicaID == b.Channel.WALReplicaID
 }
 
-func (qvc *queryViewClient) candidates(ctx context.Context, channel string) []types.PChannelInfoAssigned {
+func (qvc *queryViewClient) candidates(ctx context.Context, channel string) ([]types.PChannelInfoAssigned, uint64) {
 	excluded := contextutil.ExcludedQueryWALReplica(ctx)
-	routes := qvc.readyRoutes(ctx, channel, excluded == nil)
+	routes, revision := qvc.owner.watcher.SnapshotReplicas(ctx, channel)
+	routes = qvc.readyRoutes(routes, excluded == nil)
 	if excluded != nil {
 		routes = slices.DeleteFunc(routes, func(r types.PChannelInfoAssigned) bool { return sameWALReplica(r, *excluded) })
 	}
 	if len(routes) < 2 {
-		return routes
+		return routes, revision
 	}
 	// Rotate only the remaining ready subset so a missing node cannot bias its successor.
 	counter, _ := qvc.rounds.LoadOrStore(channel, new(atomic.Uint64))
@@ -72,7 +73,7 @@ func (qvc *queryViewClient) candidates(ctx context.Context, channel string) []ty
 			}
 		}
 	}
-	return routes
+	return routes, revision
 }
 
 func (qvc *queryViewClient) planOnReplica(ctx context.Context, channel string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
@@ -84,9 +85,9 @@ func (qvc *queryViewClient) planOnReplica(ctx context.Context, channel string, r
 		return nil, ErrClientClosed
 	}
 	defer hc.lifetime.Done()
-	excluded := contextutil.ExcludedQueryWALReplica(ctx)
-	routes := qvc.candidates(ctx, channel)
-	if len(routes) == 0 && excluded != nil {
+	failFast := contextutil.ExcludedQueryWALReplica(ctx) != nil || contextutil.FailFastQueryPlan(ctx)
+	routes, revision := qvc.candidates(ctx, channel)
+	if len(routes) == 0 && failFast {
 		return nil, viewerror.NewAllCandidatesExcluded()
 	}
 	client, err := qvc.queryPlanService.GetService(ctx)
@@ -132,12 +133,16 @@ func (qvc *queryViewClient) planOnReplica(ctx context.Context, channel string, r
 				return nil, err
 			}
 		}
-		if excluded != nil {
+		if failFast {
 			return nil, lastErr
 		}
-		if _, err := hc.waitForNextBackoff(ctx, channel, hc.watcher.Get(ctx, channel), delay.NextBackOff()); err != nil {
+		// Include updates that landed while the previous RPC was in flight.
+		waitCtx, cancel := context.WithTimeoutCause(ctx, delay.NextBackOff(), errWaitNextBackoff)
+		err := hc.watcher.WatchRevision(waitCtx, revision)
+		cancel()
+		if err != nil && !errors.Is(context.Cause(waitCtx), errWaitNextBackoff) {
 			return nil, err
 		}
-		routes = qvc.candidates(ctx, channel)
+		routes, revision = qvc.candidates(ctx, channel)
 	}
 }

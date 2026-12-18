@@ -1,6 +1,7 @@
 package mvcc
 
 import (
+	"strconv"
 	"testing"
 	"time"
 
@@ -10,6 +11,38 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 )
+
+func TestReplicaRefreshAfterWriterDrops(t *testing.T) {
+	reader := NewReplicaQueryMVCCManager(1)
+	writer := NewQueryMVCCManager(2)
+	writer.ApplyRecoveryBarrier("live", 2)
+	reader.ObserveReplica([]message.ImmutableMessage{createQueryTestMessage(t, 2, "", message.MessageTypeRecoveryBarrier, false, true).IntoImmutableMessage(nil)}, 2)
+	reader.RefreshReplicaAfterDrops(writer)
+	for i := range 64 {
+		vc := "v" + strconv.Itoa(i)
+		tick := uint64(3 + i*2)
+		create := createQueryTestMessage(t, tick, vc, message.MessageTypeCreateCollection, false, true).IntoImmutableMessage(nil)
+		drop := createQueryTestMessage(t, tick+1, vc, message.MessageTypeDropCollection, false, true).IntoImmutableMessage(nil)
+		writer.Publish(queryMVCCMessages([]message.ImmutableMessage{create}), tick, nil)
+		reader.ObserveReplica([]message.ImmutableMessage{create, drop}, tick+1)
+		reader.RefreshReplicaAfterDrops(writer)
+		require.Equal(t, tick+1, reader.replica.dropped[vc])
+		require.Empty(t, reader.frontiers)
+
+		writer.Publish(queryMVCCMessages([]message.ImmutableMessage{drop}), tick+1, nil)
+		reader.RefreshReplicaAfterDrops(writer)
+		require.Empty(t, reader.replica.dropped)
+		require.Empty(t, reader.replica.created)
+		require.Len(t, writer.frontiers, 1)
+		// Demotion can deliver a delayed seed from before Drop.
+		reader.SeedReplica(tick, map[string]*viewpb.QueryPlanMVCC{vc: {GrowingTimetick: tick}})
+		_, ok := reader.ReplicaSnapshot(vc, 0)
+		require.False(t, ok)
+		live, ok := reader.ReplicaSnapshot("live", 0)
+		require.True(t, ok)
+		require.EqualValues(t, 2, live.GrowingTimetick)
+	}
+}
 
 func TestQueryMVCCEmptyRange(t *testing.T) {
 	cm := NewQueryMVCCManager(90)

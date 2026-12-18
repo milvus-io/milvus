@@ -428,6 +428,9 @@ func retainShardPlan(response *viewpb.PlannedQuery, shardID qviews.ShardID, work
 func (s *shardViewQueryClient) executeRoutingAttempt(ctx context.Context, vchannel string, params *shardExecParams, routing *routingAttempt, retry *shardRetryState) (*ShardPlan, error) {
 	planCtx := contextutil.WithPreviousQueryWALReplica(ctx, retry.lastWAL)
 	planCtx = contextutil.WithExcludedQueryWALReplica(planCtx, retry.refusedWAL)
+	if retry.refusedReplica != qviews.UnknownReplicaID || retry.planOverload != nil {
+		planCtx = contextutil.WithFailFastQueryPlan(planCtx)
+	}
 	bypass := retry.planOverload != nil || retry.attempts > 0 || len(params.retryErrors) > 0
 	planExtraUsed := &retry.planExtraUsed
 	result := s.planShardWithHedge(planCtx, vchannel, params, routing, bypass, retry.refusedReplica, planExtraUsed)
@@ -458,6 +461,7 @@ func (s *shardViewQueryClient) executeRoutingAttempt(ctx context.Context, vchann
 		// execution. raceAttempts joins it before the next retry round.
 		hedge.replan = func(ctx context.Context) planResult {
 			ctx, secondary := s.hedgeRouting(ctx, vchannel, primary.routing)
+			ctx = contextutil.WithFailFastQueryPlan(ctx)
 			if planLoserWAL != nil {
 				ctx = contextutil.WithExcludedQueryWALReplica(ctx, planLoserWAL)
 			} else {
