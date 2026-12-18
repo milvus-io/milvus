@@ -41,7 +41,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/cockroachdb/errors"
+	"github.com/pingcap/failpoint"
 
+	"github.com/milvus-io/milvus/internal/proxy/faultevidence"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -354,6 +356,11 @@ func (r *Registry) parseID(id string) (uint64, bool) {
 // Cancellable are filled here too.
 func (r *Registry) Register(ctx context.Context, info Info) (context.Context, *Entry) {
 	ctx, cancel := context.WithCancelCause(ctx)
+	failpoint.Inject("rrTrace", func(enabled failpoint.Value) {
+		if enabled == true {
+			cancel = faultevidence.TrackCancel(ctx, cancel)
+		}
+	})
 	info.RequestID = ""
 	info.StartTime = time.Now()
 	info.State = StateQueued
@@ -361,6 +368,11 @@ func (r *Registry) Register(ctx context.Context, info Info) (context.Context, *E
 	info.Expr = exprPrefix(info.Expr)
 	e := &Entry{info: info, cancel: cancel, seq: r.seq.Add(1), prefix: r.prefix.Load()}
 	r.entries.Insert(e.seq, e)
+	failpoint.Inject("rrQueuedQuery", func(enabled failpoint.Value) {
+		if enabled == true {
+			holdQueuedQueryForCI(ctx, e)
+		}
+	})
 	return context.WithValue(ctx, ctxKey{}, e), e
 }
 

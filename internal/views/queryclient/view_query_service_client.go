@@ -3,6 +3,9 @@ package queryclient
 import (
 	"context"
 
+	"github.com/pingcap/failpoint"
+
+	"github.com/milvus-io/milvus/internal/proxy/reqregistry"
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/views/qviews"
@@ -42,8 +45,22 @@ func NewCompositeViewQueryServiceClient(streamingNode StreamingNodeViewQueryServ
 func (c *compositeViewQueryServiceClient) SearchOnView(ctx context.Context, node qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
 	switch typed := node.(type) {
 	case qviews.StreamingNode:
+		failpoint.Inject("rrDispatch", func(enabled failpoint.Value) {
+			if enabled == true {
+				if err := reqregistry.RecordT12Dispatch(ctx, "SearchOnView"); err != nil {
+					failpoint.Return(nil, err)
+				}
+			}
+		})
 		return c.streamingNode.SearchOnView(ctx, types.PChannelInfo{Name: typed.PChannel}, req)
 	case qviews.QueryNode:
+		failpoint.Inject("rrDispatch", func(enabled failpoint.Value) {
+			if enabled == true {
+				if err := reqregistry.RecordT12Dispatch(ctx, "SearchOnView"); err != nil {
+					failpoint.Return(nil, err)
+				}
+			}
+		})
 		return c.queryNode.SearchOnView(ctx, typed.ID, req)
 	default:
 		return nil, invalidWorkNodeError(node)
@@ -53,8 +70,22 @@ func (c *compositeViewQueryServiceClient) SearchOnView(ctx context.Context, node
 func (c *compositeViewQueryServiceClient) SearchOnViewStream(ctx context.Context, node qviews.WorkNode, req *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {
 	switch typed := node.(type) {
 	case qviews.StreamingNode:
+		failpoint.Inject("rrDispatch", func(enabled failpoint.Value) {
+			if enabled == true {
+				if err := reqregistry.RecordT12Dispatch(ctx, "SearchOnViewStream"); err != nil {
+					failpoint.Return(nil, err)
+				}
+			}
+		})
 		return c.streamingNode.SearchOnViewStream(ctx, types.PChannelInfo{Name: typed.PChannel}, req)
 	case qviews.QueryNode:
+		failpoint.Inject("rrDispatch", func(enabled failpoint.Value) {
+			if enabled == true {
+				if err := reqregistry.RecordT12Dispatch(ctx, "SearchOnViewStream"); err != nil {
+					failpoint.Return(nil, err)
+				}
+			}
+		})
 		return c.queryNode.SearchOnViewStream(ctx, typed.ID, req)
 	default:
 		return nil, invalidWorkNodeError(node)
@@ -64,8 +95,22 @@ func (c *compositeViewQueryServiceClient) SearchOnViewStream(ctx context.Context
 func (c *compositeViewQueryServiceClient) QueryOnView(ctx context.Context, node qviews.WorkNode, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
 	switch typed := node.(type) {
 	case qviews.StreamingNode:
+		failpoint.Inject("rrDispatch", func(enabled failpoint.Value) {
+			if enabled == true {
+				if err := reqregistry.RecordT12Dispatch(ctx, "QueryOnView"); err != nil {
+					failpoint.Return(nil, err)
+				}
+			}
+		})
 		return c.streamingNode.QueryOnView(ctx, types.PChannelInfo{Name: typed.PChannel}, req)
 	case qviews.QueryNode:
+		failpoint.Inject("rrDispatch", func(enabled failpoint.Value) {
+			if enabled == true {
+				if err := reqregistry.RecordT12Dispatch(ctx, "QueryOnView"); err != nil {
+					failpoint.Return(nil, err)
+				}
+			}
+		})
 		return c.queryNode.QueryOnView(ctx, typed.ID, req)
 	default:
 		return nil, invalidWorkNodeError(node)
@@ -75,8 +120,22 @@ func (c *compositeViewQueryServiceClient) QueryOnView(ctx context.Context, node 
 func (c *compositeViewQueryServiceClient) QueryOnViewStream(ctx context.Context, node qviews.WorkNode, req *viewpb.QueryOnViewRequest) (queryreducestream.ReduceStream, error) {
 	switch typed := node.(type) {
 	case qviews.StreamingNode:
+		failpoint.Inject("rrDispatch", func(enabled failpoint.Value) {
+			if enabled == true {
+				if err := reqregistry.RecordT12Dispatch(ctx, "QueryOnViewStream"); err != nil {
+					failpoint.Return(nil, err)
+				}
+			}
+		})
 		return c.streamingNode.QueryOnViewStream(ctx, types.PChannelInfo{Name: typed.PChannel}, req)
 	case qviews.QueryNode:
+		failpoint.Inject("rrDispatch", func(enabled failpoint.Value) {
+			if enabled == true {
+				if err := reqregistry.RecordT12Dispatch(ctx, "QueryOnViewStream"); err != nil {
+					failpoint.Return(nil, err)
+				}
+			}
+		})
 		return c.queryNode.QueryOnViewStream(ctx, typed.ID, req)
 	default:
 		return nil, invalidWorkNodeError(node)

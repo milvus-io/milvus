@@ -7,6 +7,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pingcap/failpoint"
+
+	"github.com/milvus-io/milvus/internal/proxy/faultevidence"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -277,6 +280,12 @@ func (s *SQScheduler) failStage(r *stageRequest, err error, outcome string) {
 		outcome = queueOutcome(cause)
 	}
 	s.removePending(r, outcome)
+	failpoint.Inject("rrGroup", func(enabled failpoint.Value) {
+		if enabled == true {
+			rrCanceled(r)
+		}
+	})
+
 	s.changed.Broadcast()
 	r.publish()
 	for _, entry := range r.entries {
@@ -329,6 +338,20 @@ func (s *SQScheduler) dispatchLoop() {
 				}
 				return nq < int64(limit)
 			})
+			var reselect bool
+			failpoint.Inject("rrGroup", func(enabled failpoint.Value) {
+				if enabled == true {
+					reselect = rrPauseSelection(s, members)
+				}
+			})
+
+			if reselect {
+				// No queue pointers may be reused after dropping the lock.
+				s.mu.Unlock()
+				time.Sleep(5 * time.Millisecond)
+				s.mu.Lock()
+				continue
+			}
 			s.metrics.SearchGroupProbes.WithLabelValues(s.nodeLabel()).Observe(float64(probes))
 			s.metrics.SearchGroupSize.WithLabelValues(s.nodeLabel()).Observe(float64(len(members)))
 			s.metrics.SearchGroupNQ.WithLabelValues(s.nodeLabel()).Observe(float64(nq))
@@ -367,6 +390,15 @@ func (s *SQScheduler) executeTask(task *physicalTask) {
 	var memberErrors []error
 	err := context.Cause(task.ctx)
 	if err == nil {
+		failpoint.Inject("rrTrace", func(enabled failpoint.Value) {
+			if enabled == true {
+				for _, member := range task.members {
+					if member.request.search != nil {
+						faultevidence.SearchStarted(member.request.ctx, s.NodeID(), "queryview")
+					}
+				}
+			}
+		})
 		if len(task.members) == 1 {
 			err = head.request.visit(task.ctx, head.index)
 		} else {

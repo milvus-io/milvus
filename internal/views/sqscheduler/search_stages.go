@@ -4,6 +4,8 @@ import (
 	"context"
 	"sync/atomic"
 
+	"github.com/pingcap/failpoint"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/views/execution"
@@ -114,6 +116,13 @@ func (h *SQHandle) searchRequest(in SearchSegmentsInput) *stageRequest {
 	}
 	r.search.candidate = SearchCandidates{state: b}
 	r.release = b.drop
+	// Wrap the final scan release so both member completion and b.drop run.
+	failpoint.Inject("rrGroup", func(enabled failpoint.Value) {
+		if enabled == true {
+			rrWatch(r)
+		}
+	})
+
 	if req.GetFilterOnly() {
 		b.filterScans.Store(int64(len(b.parts)))
 	}
@@ -143,6 +152,13 @@ func scanMergedSegment(ctx context.Context, members []*stageTask) ([]error, erro
 	}
 	head := members[0]
 	b := head.request.search.candidate.state
+	failpoint.Inject("rrGroup", func(enabled failpoint.Value) {
+		if enabled == true {
+			if err := rrExecute(ctx, members); err != nil {
+				failpoint.Return(nil, err)
+			}
+		}
+	})
 	memberErrors, err := execution.ScanMergedViewSegment(ctx, b.reads.Segments[head.index].Segment, inputs)
 	if err == nil && head.request.search.req.GetFilterOnly() {
 		for _, entry := range members {

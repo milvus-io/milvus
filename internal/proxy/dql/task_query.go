@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
+	"github.com/pingcap/failpoint"
 	"github.com/samber/lo"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -23,6 +24,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/accesslog"
 	"github.com/milvus-io/milvus/internal/proxy/fieldvalidator"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
+	"github.com/milvus-io/milvus/internal/proxy/reqregistry"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/exprutil"
@@ -1121,6 +1123,17 @@ func (t *QueryTask) Execute(ctx context.Context) error {
 	if t.viewQueryClient == nil {
 		return merr.WrapErrServiceInternalMsg("view query client is not initialized")
 	}
+	failpoint.Inject("rrInternalQuery", func(enabled failpoint.Value) {
+		if enabled == true {
+			path := "search_by_id"
+			if t.GetMetricLabel() == metrics.ReQueryLabel {
+				path = "requery"
+			}
+			if err := reqregistry.T12TestStage(ctx, path, t.ID()); err != nil {
+				failpoint.Return(err)
+			}
+		}
+	})
 	tr := timerecord.NewTimeRecorder(fmt.Sprintf("proxy execute query %d", t.ID()))
 	defer tr.CtxElapse(ctx, "done")
 

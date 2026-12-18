@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
+	"github.com/pingcap/failpoint"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -79,6 +80,12 @@ func (s *Server) ensureCollectionReadyWithPath(ctx context.Context, req *querypb
 		return "", context.Cause(ctx)
 	}
 	collectionID := req.GetCollectionID()
+	var gate string
+	failpoint.Inject("rrAutoLoad", func(enabled failpoint.Value) {
+		if enabled == true {
+			gate = runningRequestAutoLoadGate(collectionID)
+		}
+	})
 	runtime := s.qviewsRuntime
 	checkStartedAt := time.Now()
 	progress := loadstatus.Get(runtime.loadConfigStore, runtime.shardViewRegistry, collectionID, req.GetExpectedVchannels())
@@ -98,6 +105,9 @@ func (s *Server) ensureCollectionReadyWithPath(ctx context.Context, req *querypb
 		defer cancelLifecycle()
 		loadCtx, cancelTimeout := context.WithTimeout(loadCtx, paramtable.Get().QueryCoordCfg.LoadTimeoutSeconds.GetAsDuration(time.Second))
 		defer cancelTimeout()
+		if err := holdRunningRequestAutoLoad(loadCtx, gate); err != nil {
+			return nil, err
+		}
 		lifecycleTimer := autoLoadLifecycle.Begin()
 		defer lifecycleTimer.EndError(&retErr)
 		if progress.Config == nil {
@@ -113,6 +123,14 @@ func (s *Server) ensureCollectionReadyWithPath(ctx context.Context, req *querypb
 		waitTimer.End(err)
 		return nil, err
 	})
+	if gate != "" {
+		if err := writeRunningRequestAutoLoadEvent(gate, "waiting", false); err != nil {
+			return path, err
+		}
+		defer func() {
+			_ = writeRunningRequestAutoLoadEvent(gate, "exit", ctx.Err() != nil)
+		}()
+	}
 	callerTimer := autoLoadCallerWait.Begin()
 	select {
 	case r := <-result:

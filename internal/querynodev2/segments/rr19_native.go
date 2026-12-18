@@ -1,0 +1,120 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package segments
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+
+	"go.opentelemetry.io/otel/trace"
+
+	"github.com/milvus-io/milvus/internal/util/rrcontrol"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+)
+
+var (
+	rr19Active atomic.Int64
+	rr19Starts atomic.Int64
+)
+
+// instrumentNative brackets the real native call; the finish callback must run
+// immediately on return, before error translation, reduction, or serialization.
+func instrumentNative(ctx context.Context, col, seg, nq int64, state string, filterOnly bool) (func(error), error) {
+	c, ok := rrcontrol.Match("t14", col)
+	if !ok || c.NQ != nq {
+		return func(error) {}, nil
+	}
+	tid := rrcontrol.Trace(ctx)
+	if tid == "00000000000000000000000000000000" {
+		return nil, merr.WrapErrServiceInternalMsg("T14 checkpoint requires a valid trace")
+	}
+	var nativeArm string
+	if c.Stage == "compute_log" || c.Stage == "computing" {
+		if os.Getenv("RR_NATIVE_COMPUTE_CHECKPOINT") != "1" {
+			return nil, merr.WrapErrServiceInternalMsg("T14 native batch checkpoint not enabled in image")
+		}
+		nativeArm = "/tmp/milvus-rr19/native-" + tid + ".armed"
+		f, err := os.CreateTemp(filepath.Dir(nativeArm), "native-arm-*.tmp")
+		if err != nil {
+			return nil, merr.WrapErrServiceInternalErr(err, "T14 native checkpoint arm file")
+		}
+		tmp := f.Name()
+		if _, err = fmt.Fprintf(f, "%d %d\n", nq, c.Expires); err != nil {
+			f.Close()
+			os.Remove(tmp)
+			return nil, merr.WrapErrServiceInternalErr(err, "T14 native checkpoint arm file")
+		}
+		if err = f.Close(); err == nil {
+			err = os.Rename(tmp, nativeArm)
+		}
+		if err != nil {
+			os.Remove(tmp)
+			return nil, merr.WrapErrServiceInternalErr(err, "T14 native checkpoint arm file")
+		}
+	}
+
+	task := fmt.Sprintf("%s-%d", tid, seg)
+	event := map[string]any{"collection_id": col, "segment_id": seg, "segment_type": state, "filter_only": filterOnly, "trace_id": tid, "task_id": task, "stage": c.Stage, "node_id": paramtable.GetNodeID(), "clock_id": rrcontrol.Clock(), "started_at": rrcontrol.Stamp(), "business_wait": false, "wait_kind": "injected_checkpoint", "exclusive_execution": false}
+	if c.Stage == "observe" {
+		event["span_id"] = trace.SpanFromContext(ctx).SpanContext().SpanID().String()
+		event["wait_kind"] = "none"
+		rrcontrol.Event("t14-start", event)
+		return func(error) {}, nil
+	}
+	if c.Stage == "waiting" {
+		rrcontrol.Event("t14-start", event)
+		err := rrcontrol.Wait(ctx, "t14.release")
+		canceled := ctx.Err() != nil
+		rrcontrol.Event("t14-exit", map[string]any{"trace_id": tid, "task_id": task, "node_id": paramtable.GetNodeID(), "clock_id": rrcontrol.Clock(), "cancel_arrived_at": rrcontrol.Stamp(), "exited_at": rrcontrol.Stamp(), "canceled": canceled, "wait_ended_by_cancel": canceled, "manual_release_at": nil, "completed_normally": err == nil, "started_followup": false, "exclusive_execution": false})
+		if err != nil {
+			return func(error) {}, err
+		}
+		return func(error) {}, nil
+	}
+	generation := rr19Starts.Add(1)
+	n := rr19Active.Add(1)
+	event["exclusive_execution"] = n == 1
+	rrcontrol.Event("t14-start", event)
+	stopped := make(chan struct{})
+	joined := make(chan struct{})
+	var canceledAt float64
+	go func() {
+		defer close(joined)
+		select {
+		case <-ctx.Done():
+			canceledAt = rrcontrol.Stamp()
+		case <-stopped:
+			if ctx.Err() != nil {
+				canceledAt = rrcontrol.Stamp()
+			}
+		}
+	}()
+	return func(err error) {
+		if nativeArm != "" {
+			defer os.Remove(nativeArm)
+		}
+		exit := rrcontrol.Stamp()
+		active := rr19Active.Add(-1)
+		close(stopped)
+		<-joined
+		rrcontrol.Event("t14-exit", map[string]any{"trace_id": tid, "task_id": task, "node_id": paramtable.GetNodeID(), "clock_id": rrcontrol.Clock(), "cancel_arrived_at": canceledAt, "exited_at": exit, "canceled": ctx.Err() != nil && err != nil, "wait_ended_by_cancel": false, "manual_release_at": nil, "completed_normally": err == nil, "started_followup": false, "exclusive_execution": n == 1 && active == 0 && rr19Starts.Load() == generation})
+	}, nil
+}
