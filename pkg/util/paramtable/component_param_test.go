@@ -343,7 +343,7 @@ func TestComponentParam_MaxInProgressIndexTasks(t *testing.T) {
 	params := Get()
 	limit := &params.DataCoordCfg.MaxInProgressIndexTasks
 	require.Equal(t, "dataCoord.scheduler.maxInProgressIndexTasks", limit.Key)
-	field, ok := reflect.TypeOf(params.DataCoordCfg).FieldByName("MaxInProgressIndexTasks")
+	field, ok := reflect.TypeOf(&params.DataCoordCfg).Elem().FieldByName("MaxInProgressIndexTasks")
 	require.True(t, ok)
 	assert.Equal(t, "true", field.Tag.Get("refreshable"))
 	t.Cleanup(func() { params.Reset(limit.Key) })
