@@ -237,12 +237,15 @@ func (s *mixCoordImpl) Start() error {
 	return nil
 }
 
-// startAndUpdateHealthy is the internal impl actually start mixcoord
-// it could be invoked by:
-// - `Start()` when enableActiveStandBy is false
-// - `activateFunc` when enableActiveStandBy is true
+// startAndUpdateHealthy transitions mixcoord from StandBy to Healthy and
+// starts active-only background work. It skips activation when shutdown has
+// already moved the state out of StandBy.
 func (s *mixCoordImpl) startAndUpdateHealthy() {
-	s.UpdateStateCode(commonpb.StateCode_Healthy)
+	if !s.stateCode.CompareAndSwap(int32(commonpb.StateCode_StandBy), int32(commonpb.StateCode_Healthy)) {
+		log.Ctx(s.ctx).Info("skip mixCoord activation because state is no longer standby",
+			zap.String("state", s.GetStateCode().String()))
+		return
+	}
 	s.startPosixCleanupTask()
 	RegisterMgrRoute(s)
 }
@@ -339,6 +342,7 @@ func (s *mixCoordImpl) posixCleanupLoop(ctx context.Context) {
 }
 
 func (s *mixCoordImpl) Stop() error {
+	s.UpdateStateCode(commonpb.StateCode_Abnormal)
 	log.Info("graceful stop")
 
 	s.stopPosixCleanupTask()
@@ -358,12 +362,18 @@ func (s *mixCoordImpl) Stop() error {
 		log.Error("Failed to stop rootCoord", zap.Error(err))
 	}
 
+	// Cancel before stopping the session: on a standby, canceling the session
+	// makes ProcessActiveStandBy return context.Canceled, and the goroutine
+	// started in Register only treats that as a shutdown once s.ctx is done.
+	// The session context derives from s.ctx, and the lease is revoked with a
+	// background context, so the session still shuts down cleanly.
+	s.cancel()
+
 	// MixCoord owns the shared session. Revoke it only after all child
 	// coordinators have stopped using it.
 	if s.session != nil {
 		s.session.Stop()
 	}
-	s.cancel()
 	return nil
 }
 
@@ -430,6 +440,7 @@ func (s *mixCoordImpl) GetStateCode() commonpb.StateCode {
 }
 
 func (s *mixCoordImpl) GracefulStop() {
+	s.UpdateStateCode(commonpb.StateCode_Abnormal)
 	if s.streamingCoord != nil {
 		s.streamingCoord.Stop()
 		s.streamingCoord = nil
