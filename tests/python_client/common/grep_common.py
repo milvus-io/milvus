@@ -204,6 +204,7 @@ def assert_typed_value(actual, expected):
 
 def assert_results(results, rows, expected, fields, *, limit=None, offset=0, match_field="matches"):
     """Check exact PKs, projected fields and spans. For pages, verify PK order before comparing fields."""
+    assert isinstance(results, list), f"Expected a list, got {type(results).__name__}"
     materialized = [dict(row) for row in results]
     by_id = {row["id"]: row for row in materialized}
     assert len(by_id) == len(materialized), "duplicate primary keys in one response"

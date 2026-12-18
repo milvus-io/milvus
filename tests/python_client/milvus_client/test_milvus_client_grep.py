@@ -1232,8 +1232,10 @@ def grep_chain(args, *, text_field="content", match_field="matches"):
 
 
 def read_fixture_rows(client, name, *, expected_count, output_fields, ignore_growing=False):
-    """Read the insert ledger without requiring a larger query window for a higher index threshold."""
-    if expected_count < 2048:
+    """Read every fixture row within the same 100-row window used by Grep."""
+    batch_size = 100
+    # Leave one slot for an unexpected row, even when no rows are expected.
+    if expected_count < batch_size:
         return client.query(
             name,
             filter="",
@@ -1245,7 +1247,7 @@ def read_fixture_rows(client, name, *, expected_count, output_fields, ignore_gro
         )
     iterator = client.query_iterator(
         collection_name=name,
-        batch_size=512,
+        batch_size=batch_size,
         filter="",
         output_fields=output_fields,
         consistency_level="Strong",
@@ -1840,6 +1842,12 @@ class TestMilvusClientGrepValidationIndependent(TestMilvusClientV2Base):
         cases = [
             ("count", {"output_fields": ["count(*)"], "limit": None}, [{"count(*)": 3}]),
             ("sum", {"output_fields": ["sum(id)"], "limit": None}, [{"sum(id)": 606}]),
+            # count(*) alone can trigger the aggregation rejection, so also test grouping without it.
+            (
+                "group by",
+                {"output_fields": ["repo"], "group_by_fields": ["repo"], "limit": 100},
+                [{"repo": "a"}, {"repo": "b"}],
+            ),
             (
                 "group by",
                 {"output_fields": ["repo", "count(*)"], "group_by_fields": ["repo"], "limit": 100},
@@ -1858,7 +1866,7 @@ class TestMilvusClientGrepValidationIndependent(TestMilvusClientV2Base):
             expected_error = chain_error.format(operation)
             options = {"filter": "id >= 0", **parameters}
             for phase in ("baseline", "grep", "after grep", "query chain", "after query chain"):
-                log.info(f"Grep combination case={label} phase={phase}")
+                log.info(f"Grep combination case={label} phase={phase} options={options}")
                 if phase == "grep":
                     with pytest.raises(MilvusException, match=expected_error) as caught:
                         client.grep(
@@ -2239,7 +2247,9 @@ class TestMilvusClientGrepElementsSealedAndGrowing(GrepBase):
                 timeout=TIMEOUT,
             )
             # Preserve the server's row order and repeated primary keys when checking a page.
-            for entry, actual in [("grep", list(grep_rows)), ("query", list(query_rows))]:
+            for entry, result in [("grep", grep_rows), ("query", query_rows)]:
+                assert isinstance(result, list), f"{entry}: expected a list, got {type(result).__name__}"
+                actual = list(result)
                 if ignore_growing and actual != expected:
                     confirm_state(client, name, rows, data["sealed_ids"])
                 assert actual == expected, (entry, args, expr, ignore_growing, limit, offset, actual, expected)
@@ -2483,6 +2493,7 @@ class TestMilvusClientGrepSemanticsSealedAndGrowing(GrepBase):
             )
             wanted = [{"id": pk, "revision": f"revision_{pk}", "summary": payload} for pk, payload in expected.items()]
             for entry, result in [("grep", grep_rows), ("query", query_rows)]:
+                assert isinstance(result, list), f"{entry}: expected a list, got {type(result).__name__}"
                 actual = sorted(result, key=lambda row: row["id"])
                 assert actual == wanted, (entry, args, actual, wanted)
                 assert_typed_value(actual, wanted)
@@ -4392,22 +4403,7 @@ class TestMilvusClientGrepNgramSealedOnly(GrepNgramBase):
                     break
                 assert time.monotonic() < deadline, (name, row_count, sealed, persistent)
                 time.sleep(0.5)
-            # The full Sealed ledger may exceed a single query window.
-            iterator = client.query_iterator(
-                collection_name=name,
-                batch_size=512,
-                filter="",
-                output_fields=["id"],
-                consistency_level="Strong",
-                ignore_growing=True,
-                timeout=60,
-            )
-            try:
-                actual_ids = set()
-                while batch := iterator.next():
-                    actual_ids.update(row["id"] for row in batch)
-            finally:
-                iterator.close()
+            actual_ids = visible_ids(client, name, expected_count=row_count, ignore_growing=True)
             assert actual_ids == sealed_ids, (name, len(actual_ids), row_count)
 
         self._wait_for_content_ngram(
@@ -4456,7 +4452,7 @@ class TestMilvusClientGrepNgramSealedOnly(GrepNgramBase):
                     args=args,
                     filter="",
                     output_fields=FIELDS,
-                    limit=2048,
+                    limit=100,
                     offset=0,
                     match_field="matches",
                     consistency_level="Strong",
@@ -4629,7 +4625,7 @@ class TestMilvusClientGrepNgramSealedOnly(GrepNgramBase):
                     args=args,
                     filter="",
                     output_fields=FIELDS,
-                    limit=2048,
+                    limit=100,
                     offset=0,
                     match_field="matches",
                     consistency_level="Strong",
@@ -4794,7 +4790,7 @@ class TestMilvusClientGrepNgramSealedOnly(GrepNgramBase):
                     args=args,
                     filter="",
                     output_fields=FIELDS,
-                    limit=2048,
+                    limit=100,
                     offset=0,
                     match_field="matches",
                     consistency_level="Strong",
@@ -4958,7 +4954,7 @@ class TestMilvusClientGrepNgramSealedOnly(GrepNgramBase):
                     args=args,
                     filter="",
                     output_fields=FIELDS,
-                    limit=2048,
+                    limit=100,
                     offset=0,
                     match_field="matches",
                     consistency_level="Strong",
@@ -4984,7 +4980,7 @@ class TestMilvusClientGrepNgramSealedOnly(GrepNgramBase):
                     args=args,
                     filter="",
                     output_fields=FIELDS,
-                    limit=2048,
+                    limit=100,
                     offset=0,
                     match_field="matches",
                     consistency_level="Strong",
@@ -4999,7 +4995,7 @@ class TestMilvusClientGrepNgramSealedOnly(GrepNgramBase):
                 args=recovery_args,
                 filter="",
                 output_fields=FIELDS,
-                limit=2048,
+                limit=100,
                 offset=0,
                 match_field="matches",
                 consistency_level="Strong",
@@ -6784,13 +6780,14 @@ class TestMilvusClientGrepDuplicatesSealedAndGrowing(GrepNgramBase):
             content_indexes = client.list_indexes(collection_name=name, field_name="content", timeout=60)
             assert content_indexes == (["content_ngram"] if state == "sealed_ngram" else []), content_indexes
             if state == "growing":
+                # All fixture IDs are positive. A nonempty filter lets Grep return every row without a page limit.
                 visible = client.grep(
                     collection_name=name,
                     text_field="content",
                     args='-e "^."',
-                    filter="",
+                    filter="id >= 0",
                     output_fields=["id"],
-                    limit=507,
+                    limit=None,
                     offset=0,
                     match_field="matches",
                     consistency_level="Strong",
