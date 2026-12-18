@@ -1,10 +1,8 @@
 package querycoord
 
 import (
-	"bytes"
 	"context"
 	"fmt"
-	"io"
 
 	"github.com/cockroachdb/errors"
 	"github.com/klauspost/compress/zstd"
@@ -301,31 +299,35 @@ func (s Catalog) ReleaseReplica(ctx context.Context, collection int64, replicas 
 	return s.cli.MultiRemove(ctx, keys)
 }
 
+// EncodeAll supports concurrent calls from the target save workers.
+var (
+	fastTargetEncoder  = lo.Must(zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest)))
+	largeTargetEncoder = lo.Must(zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedBetterCompression)))
+)
+
 func (s Catalog) SaveCollectionTargets(ctx context.Context, targets ...*querypb.CollectionTarget) error {
-	kvs := make(map[string]string)
+	kvs := make(map[string]string, len(targets))
 	for _, target := range targets {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		k := encodeCollectionTargetKey(target.GetCollectionID())
 		v, err := proto.Marshal(target)
 		if err != nil {
 			return err
 		}
 
-		// only compress data when size is larger than 1MB
-		compressLevel := zstd.SpeedFastest
+		encoder := fastTargetEncoder
 		if len(v) > 1024*1024 {
-			compressLevel = zstd.SpeedBetterCompression
+			encoder = largeTargetEncoder
 		}
-		var compressed bytes.Buffer
-		compressor.ZstdCompress(bytes.NewReader(v), io.Writer(&compressed), zstd.WithEncoderLevel(compressLevel))
-		kvs[k] = compressed.String()
+		kvs[k] = string(encoder.EncodeAll(v, nil))
 	}
 
-	// to reduce the target size, we do compress before write to etcd
-	err := s.cli.MultiSave(ctx, kvs)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return nil
+	return s.cli.MultiSave(ctx, kvs)
 }
 
 func (s Catalog) RemoveCollectionTarget(ctx context.Context, collectionID int64) error {
@@ -340,10 +342,14 @@ func (s Catalog) RemoveCollectionTargets(ctx context.Context) error {
 func (s Catalog) GetCollectionTargets(ctx context.Context) (map[int64]*querypb.CollectionTarget, error) {
 	ret := make(map[int64]*querypb.CollectionTarget)
 	applyFn := func(key []byte, value []byte) error {
-		var decompressed bytes.Buffer
-		compressor.ZstdDecompress(bytes.NewReader(value), io.Writer(&decompressed))
+		decompressed, err := compressor.ZstdDecompressBytes(value, nil)
+		// An empty payload would unmarshal as a target with collection ID zero.
+		if err != nil || len(decompressed) == 0 {
+			mlog.Warn(ctx, "failed to decompress collection target", mlog.String("key", string(key)), mlog.Err(err))
+			return nil
+		}
 		target := &querypb.CollectionTarget{}
-		if err := proto.Unmarshal(decompressed.Bytes(), target); err != nil {
+		if err := proto.Unmarshal(decompressed, target); err != nil {
 			// recover target from meta is a optimize policy, skip when failure happens
 			mlog.Warn(ctx, "failed to unmarshal collection target", mlog.String("key", string(key)), mlog.Err(err))
 			return nil

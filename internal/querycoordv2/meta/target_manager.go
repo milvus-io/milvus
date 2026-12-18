@@ -31,7 +31,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
-	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -535,41 +534,69 @@ func (mgr *TargetManager) IsNextTargetExist(ctx context.Context, collectionID in
 }
 
 func (mgr *TargetManager) SaveCurrentTarget(ctx context.Context, catalog metastore.QueryCoordCatalog) {
-	if mgr.current != nil {
-		// use pool here to control maximal writer used by save target
-		pool := conc.NewPool[any](runtime.GOMAXPROCS(0) * 2)
-		defer pool.Release()
-		// use batch write in case of the number of collections is large
-		batchSize := 16
-		var wg sync.WaitGroup
-		submit := func(tasks []typeutil.Pair[int64, *querypb.CollectionTarget]) {
-			wg.Add(1)
-			pool.Submit(func() (any, error) {
-				defer wg.Done()
-				ids := lo.Map(tasks, func(p typeutil.Pair[int64, *querypb.CollectionTarget], _ int) int64 { return p.A })
-				if err := catalog.SaveCollectionTargets(ctx, lo.Map(tasks, func(p typeutil.Pair[int64, *querypb.CollectionTarget], _ int) *querypb.CollectionTarget {
-					return p.B
-				})...); err != nil {
-					mlog.Warn(ctx, "failed to save current target for collection", mlog.Int64s("collectionIDs", ids), mlog.Err(err))
-				} else {
-					mlog.Info(ctx, "succeed to save current target for collection", mlog.Int64s("collectionIDs", ids))
-				}
-				return nil, nil
-			})
+	if err := ctx.Err(); mgr.current == nil || err != nil {
+		if err != nil {
+			mlog.Warn(ctx, "skipping current target save", mlog.Err(err))
 		}
-		tasks := make([]typeutil.Pair[int64, *querypb.CollectionTarget], 0, batchSize)
-		mgr.current.collectionTargetMap.Range(func(id int64, target *CollectionTarget) bool {
-			tasks = append(tasks, typeutil.NewPair(id, target.toPbMsg()))
-			if len(tasks) >= batchSize {
-				submit(tasks)
-				tasks = make([]typeutil.Pair[int64, *querypb.CollectionTarget], 0, batchSize)
+		return
+	}
+
+	const batchSize = 16
+	type task = typeutil.Pair[int64, *querypb.CollectionTarget]
+	sem := make(chan struct{}, max(runtime.GOMAXPROCS(0)*2, 1))
+	var wg sync.WaitGroup
+	submit := func(tasks []task) bool {
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			return false
+		}
+		// Both cases can be ready when a writer finishes during cancellation.
+		if ctx.Err() != nil {
+			<-sem
+			return false
+		}
+		wg.Add(1)
+		go func() {
+			defer func() {
+				<-sem
+				wg.Done()
+			}()
+			if ctx.Err() != nil {
+				return
 			}
-			return true
-		})
-		if len(tasks) > 0 {
-			submit(tasks)
+			ids := lo.Map(tasks, func(p task, _ int) int64 { return p.A })
+			targets := lo.Map(tasks, func(p task, _ int) *querypb.CollectionTarget { return p.B })
+			if err := catalog.SaveCollectionTargets(ctx, targets...); err != nil {
+				mlog.Warn(ctx, "failed to save current target for collection", mlog.Int64s("collectionIDs", ids), mlog.Err(err))
+			} else {
+				mlog.Info(ctx, "succeed to save current target for collection", mlog.Int64s("collectionIDs", ids))
+			}
+		}()
+		return true
+	}
+
+	tasks := make([]task, 0, batchSize)
+	mgr.current.collectionTargetMap.Range(func(id int64, target *CollectionTarget) bool {
+		if ctx.Err() != nil {
+			return false
 		}
-		wg.Wait()
+		tasks = append(tasks, typeutil.NewPair(id, target.toPbMsg()))
+		if len(tasks) == batchSize {
+			if ctx.Err() != nil || !submit(tasks) {
+				return false
+			}
+			tasks = make([]task, 0, batchSize)
+		}
+		return true
+	})
+	if len(tasks) > 0 && ctx.Err() == nil {
+		submit(tasks)
+	}
+	// Even on timeout, no writer may outlive this coordinator's shutdown.
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		mlog.Warn(ctx, "current target save canceled", mlog.Err(err))
 	}
 }
 
