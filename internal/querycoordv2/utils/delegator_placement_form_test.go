@@ -28,7 +28,7 @@ import (
 	"github.com/milvus-io/milvus/internal/coordinator/snmanager"
 	etcdKV "github.com/milvus-io/milvus/internal/kv/etcd"
 	"github.com/milvus-io/milvus/internal/metacache"
-	"github.com/milvus-io/milvus/internal/metastore/kv/querycoord"
+	"github.com/milvus-io/milvus/internal/metastore/kv/generic"
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
 	. "github.com/milvus-io/milvus/internal/querycoordv2/params"
 	"github.com/milvus-io/milvus/internal/querycoordv2/session"
@@ -99,7 +99,7 @@ func metaWithQueryClusters(t *testing.T, rgNames ...string) (context.Context, *m
 
 	ctx := context.Background()
 	nodeMgr := session.NewNodeManager()
-	m := meta.NewMeta(querycoord.NewCatalog(etcdKV.NewEtcdKV(cli, config.MetaRootPath.GetValue())),
+	m := meta.NewMeta(generic.NewCatalog(etcdKV.NewEtcdKV(cli, config.MetaRootPath.GetValue()), ""),
 		nodeMgr, metacache.NewMetaStore(nil))
 	for i, rgName := range rgNames {
 		_, err = m.AddResourceGroup(ctx, rgName, &rgpb.ResourceGroupConfig{

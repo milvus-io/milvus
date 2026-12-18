@@ -184,12 +184,13 @@ func newLoadConfigQViewsServer(t *testing.T, configure ...func(*loadmgr.LoadConf
 	nextID.Store(999)
 	allocateID := func() (int64, error) { return nextID.Add(1), nil }
 	store := metacache.NewMetaStore(nil)
-	m := meta.NewMeta(catalog, nodeMgr, store)
+	rgCatalog := metastoremocks.NewGenericCatalog(t)
+	m := meta.NewMeta(rgCatalog, nodeMgr, store)
 	nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
 		NodeID:  1,
 		Address: "localhost",
 	}))
-	catalog.EXPECT().SaveResourceGroup(mock.Anything, mock.Anything).Return(nil).Once()
+	rgCatalog.EXPECT().Update(mock.Anything, mock.Anything).Return(nil).Once()
 	m.HandleNodeUp(context.Background(), 1)
 
 	broker := meta.NewMockBroker(t)

@@ -30,14 +30,17 @@ import (
 	"github.com/milvus-io/milvus/internal/json"
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	"github.com/milvus-io/milvus/internal/kv/mocks"
-	"github.com/milvus-io/milvus/internal/metastore/kv/querycoord"
+	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/metastore/kv/generic"
 	metastoremocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/querycoordv2/params"
 	"github.com/milvus-io/milvus/internal/querycoordv2/session"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
+	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
@@ -70,7 +73,7 @@ func (suite *ResourceManagerSuite) SetupTest() {
 	suite.Require().NoError(err)
 	suite.kv = etcdkv.NewEtcdKV(cli, config.MetaRootPath.GetValue())
 
-	store := querycoord.NewCatalog(suite.kv)
+	store := generic.NewCatalog(suite.kv, "")
 	suite.manager = NewResourceManager(store, session.NewNodeManager())
 	suite.ctx = context.Background()
 }
@@ -88,8 +91,8 @@ func TestLoadDemandMetricsFollowResourceGroupLifecycle(t *testing.T) {
 	metrics.DeleteQueryCoordLoadDemand(rgName)
 	t.Cleanup(func() { metrics.DeleteQueryCoordLoadDemand(rgName) })
 
-	catalog := metastoremocks.NewQueryCoordCatalog(t)
-	catalog.EXPECT().RemoveResourceGroup(mock.Anything, rgName).Return(nil).Once()
+	catalog := metastoremocks.NewGenericCatalog(t)
+	catalog.EXPECT().Update(mock.Anything, metastoremocks.DropOf(metastore.ResourceGroupType)).Return(nil).Once()
 	nodeMgr := session.NewNodeManager()
 	manager := NewResourceManager(catalog, nodeMgr)
 	manager.setupInMemResourceGroup(NewResourceGroup(rgName, newResourceGroupConfig(0, 0), nodeMgr))
@@ -666,9 +669,10 @@ func (suite *ResourceManagerSuite) TestUnassignFail() {
 	ctx := suite.ctx
 	// suite.man
 	mockKV := mocks.NewMetaKv(suite.T())
-	mockKV.EXPECT().MultiSave(mock.Anything, mock.Anything).Return(nil)
+	mockKV.EXPECT().MaxTxnOps().Return(128).Maybe()
+	mockKV.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).Return(nil)
 
-	store := querycoord.NewCatalog(mockKV)
+	store := generic.NewCatalog(mockKV, "")
 	suite.manager = NewResourceManager(store, session.NewNodeManager())
 
 	suite.manager.AlterResourceGroups(ctx, map[string]*rgpb.ResourceGroupConfig{
@@ -682,8 +686,8 @@ func (suite *ResourceManagerSuite) TestUnassignFail() {
 	}))
 	suite.manager.HandleNodeUp(ctx, 1)
 
-	mockKV.EXPECT().MultiSave(mock.Anything, mock.Anything).Unset()
-	mockKV.EXPECT().MultiSave(mock.Anything, mock.Anything).Return(merr.WrapErrServiceInternal("mocked")).Once()
+	mockKV.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).Unset()
+	mockKV.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).Return(merr.WrapErrServiceInternal("mocked")).Once()
 
 	suite.Panics(func() {
 		suite.manager.HandleNodeDown(ctx, 1)
@@ -693,9 +697,10 @@ func (suite *ResourceManagerSuite) TestUnassignFail() {
 func (suite *ResourceManagerSuite) TestUnassignRetriesTransientEtcdError() {
 	ctx := suite.ctx
 	mockKV := mocks.NewMetaKv(suite.T())
-	mockKV.EXPECT().MultiSave(mock.Anything, mock.Anything).Return(nil)
+	mockKV.EXPECT().MaxTxnOps().Return(128).Maybe()
+	mockKV.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).Return(nil)
 
-	store := querycoord.NewCatalog(mockKV)
+	store := generic.NewCatalog(mockKV, "")
 	suite.manager = NewResourceManager(store, session.NewNodeManager())
 
 	suite.manager.AlterResourceGroups(ctx, map[string]*rgpb.ResourceGroupConfig{
@@ -711,9 +716,9 @@ func (suite *ResourceManagerSuite) TestUnassignRetriesTransientEtcdError() {
 	suite.Equal("rg1", suite.manager.GetResourceGroupByNodeID(1))
 
 	// An etcd restart makes the first save fail with leader changed.
-	mockKV.EXPECT().MultiSave(mock.Anything, mock.Anything).Unset()
-	mockKV.EXPECT().MultiSave(mock.Anything, mock.Anything).Return(rpctypes.ErrLeaderChanged).Once()
-	mockKV.EXPECT().MultiSave(mock.Anything, mock.Anything).Return(nil).Once()
+	mockKV.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).Unset()
+	mockKV.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).Return(rpctypes.ErrLeaderChanged).Once()
+	mockKV.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
 
 	suite.NotPanics(func() {
 		suite.manager.HandleNodeDown(ctx, 1)
@@ -723,9 +728,10 @@ func (suite *ResourceManagerSuite) TestUnassignRetriesTransientEtcdError() {
 
 func (suite *ResourceManagerSuite) TestUnassignSurvivesCallerCancel() {
 	mockKV := mocks.NewMetaKv(suite.T())
-	mockKV.EXPECT().MultiSave(mock.Anything, mock.Anything).Return(nil)
+	mockKV.EXPECT().MaxTxnOps().Return(128).Maybe()
+	mockKV.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).Return(nil)
 
-	store := querycoord.NewCatalog(mockKV)
+	store := generic.NewCatalog(mockKV, "")
 	suite.manager = NewResourceManager(store, session.NewNodeManager())
 
 	suite.manager.AlterResourceGroups(suite.ctx, map[string]*rgpb.ResourceGroupConfig{
@@ -744,12 +750,12 @@ func (suite *ResourceManagerSuite) TestUnassignSurvivesCallerCancel() {
 	// error, wrapped the way etcdKV returns it.
 	ctx, cancel := context.WithCancel(suite.ctx)
 	defer cancel()
-	mockKV.EXPECT().MultiSave(mock.Anything, mock.Anything).Unset()
-	mockKV.EXPECT().MultiSave(mock.Anything, mock.Anything).RunAndReturn(func(context.Context, map[string]string) error {
+	mockKV.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).Unset()
+	mockKV.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(func(context.Context, map[string]string, []string, ...predicates.Predicate) error {
 		cancel()
 		return merr.WrapErrIoFailedErr(rpctypes.ErrLeaderChanged, "execute etcd txn failed")
 	}).Once()
-	mockKV.EXPECT().MultiSave(mock.Anything, mock.Anything).Return(nil).Once()
+	mockKV.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
 
 	suite.NotPanics(func() {
 		suite.manager.HandleNodeDown(ctx, 1)
@@ -1130,13 +1136,14 @@ func (suite *ResourceManagerSuite) TestNodeLabels_NodeDown() {
 func createTestResourceManager(t *testing.T) *ResourceManager {
 	// Create a mock catalog
 	mockCatalog := &mocks.MetaKv{}
-	mockCatalog.On("MultiSave", mock.Anything, mock.Anything).Return(nil)
+	mockCatalog.On("MaxTxnOps").Return(128)
+	mockCatalog.On("MultiSaveAndRemove", mock.Anything, mock.Anything, mock.Anything).Return(nil)
 
 	// Create a mock node manager
 	nodeMgr := session.NewNodeManager()
 
 	// Create resource manager
-	store := querycoord.NewCatalog(mockCatalog)
+	store := generic.NewCatalog(mockCatalog, "")
 	manager := NewResourceManager(store, nodeMgr)
 
 	return manager
@@ -1475,6 +1482,53 @@ func (suite *ResourceManagerSuite) TestTransferNodesOnRGSwap_ScaleDown() {
 	suite.Equal(0, suite.manager.GetResourceGroup(ctx, "rg1").NodeNum())
 	defaultNodes := suite.manager.GetResourceGroup(ctx, DefaultResourceGroupName).GetNodes()
 	suite.ElementsMatch(originalNodes, defaultNodes, "default should have the exact same nodes as original rg1")
+}
+
+// rgSaveOrderCatalog records the resource groups each Update saves, in
+// order.
+type rgSaveOrderCatalog struct {
+	metastore.GenericCatalog
+	saves [][]string
+}
+
+func (c *rgSaveOrderCatalog) Update(ctx context.Context, actions ...metastore.UpdateAction) error {
+	names := make([]string, 0, len(actions))
+	for _, action := range actions {
+		if rg, ok := action.Entry.(*querypb.ResourceGroup); ok {
+			names = append(names, rg.GetName())
+		}
+	}
+	c.saves = append(c.saves, names)
+	return c.GenericCatalog.Update(ctx, actions...)
+}
+
+// A swap batch over the txn limit is saved in ordered chunks, so the donor
+// must be saved before the recipient: a crash between them leaves the
+// moved nodes in no group rather than in two, which Recover rejects. The
+// recipient sorts first by name here.
+func (suite *ResourceManagerSuite) TestTransferNodesOnRGSwap_SavesDonorFirst() {
+	ctx := suite.ctx
+	suite.manager.AddResourceGroup(ctx, "rg1", newResourceGroupConfig(3, 3))
+	for i := int64(1); i <= 3; i++ {
+		suite.manager.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
+			NodeID:   i,
+			Address:  "localhost",
+			Hostname: "localhost",
+		}))
+		suite.manager.HandleNodeUp(ctx, i)
+	}
+	suite.manager.AutoRecoverResourceGroup(ctx, "rg1")
+	suite.Require().Equal(3, suite.manager.GetResourceGroup(ctx, "rg1").NodeNum())
+
+	spy := &rgSaveOrderCatalog{GenericCatalog: suite.manager.catalog}
+	suite.manager.catalog = spy
+	suite.Require().NoError(suite.manager.AlterResourceGroups(ctx, map[string]*rgpb.ResourceGroupConfig{
+		"rg1":                    newResourceGroupConfig(0, 0),
+		DefaultResourceGroupName: newResourceGroupConfig(3, 3),
+	}))
+
+	suite.Equal([][]string{{"rg1", DefaultResourceGroupName}}, spy.saves)
+	suite.Equal(3, suite.manager.GetResourceGroup(ctx, DefaultResourceGroupName).NodeNum())
 }
 
 func (suite *ResourceManagerSuite) TestTransferNodesOnRGSwap_NoMatchWhenConfigDiffers() {

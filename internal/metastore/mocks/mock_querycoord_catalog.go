@@ -197,64 +197,6 @@ func (_c *QueryCoordCatalog_GetReplicas_Call) RunAndReturn(run func(context.Cont
 	return _c
 }
 
-// GetResourceGroups provides a mock function with given fields: ctx
-func (_m *QueryCoordCatalog) GetResourceGroups(ctx context.Context) ([]*querypb.ResourceGroup, error) {
-	ret := _m.Called(ctx)
-
-	if len(ret) == 0 {
-		panic("no return value specified for GetResourceGroups")
-	}
-
-	var r0 []*querypb.ResourceGroup
-	var r1 error
-	if rf, ok := ret.Get(0).(func(context.Context) ([]*querypb.ResourceGroup, error)); ok {
-		return rf(ctx)
-	}
-	if rf, ok := ret.Get(0).(func(context.Context) []*querypb.ResourceGroup); ok {
-		r0 = rf(ctx)
-	} else {
-		if ret.Get(0) != nil {
-			r0 = ret.Get(0).([]*querypb.ResourceGroup)
-		}
-	}
-
-	if rf, ok := ret.Get(1).(func(context.Context) error); ok {
-		r1 = rf(ctx)
-	} else {
-		r1 = ret.Error(1)
-	}
-
-	return r0, r1
-}
-
-// QueryCoordCatalog_GetResourceGroups_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetResourceGroups'
-type QueryCoordCatalog_GetResourceGroups_Call struct {
-	*mock.Call
-}
-
-// GetResourceGroups is a helper method to define mock.On call
-//   - ctx context.Context
-func (_e *QueryCoordCatalog_Expecter) GetResourceGroups(ctx interface{}) *QueryCoordCatalog_GetResourceGroups_Call {
-	return &QueryCoordCatalog_GetResourceGroups_Call{Call: _e.mock.On("GetResourceGroups", ctx)}
-}
-
-func (_c *QueryCoordCatalog_GetResourceGroups_Call) Run(run func(ctx context.Context)) *QueryCoordCatalog_GetResourceGroups_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context))
-	})
-	return _c
-}
-
-func (_c *QueryCoordCatalog_GetResourceGroups_Call) Return(_a0 []*querypb.ResourceGroup, _a1 error) *QueryCoordCatalog_GetResourceGroups_Call {
-	_c.Call.Return(_a0, _a1)
-	return _c
-}
-
-func (_c *QueryCoordCatalog_GetResourceGroups_Call) RunAndReturn(run func(context.Context) ([]*querypb.ResourceGroup, error)) *QueryCoordCatalog_GetResourceGroups_Call {
-	_c.Call.Return(run)
-	return _c
-}
-
 // ReleaseCollection provides a mock function with given fields: ctx, collection
 func (_m *QueryCoordCatalog) ReleaseCollection(ctx context.Context, collection int64) error {
 	ret := _m.Called(ctx, collection)
@@ -473,53 +415,6 @@ func (_c *QueryCoordCatalog_ReleaseReplicas_Call) RunAndReturn(run func(context.
 	return _c
 }
 
-// RemoveResourceGroup provides a mock function with given fields: ctx, rgName
-func (_m *QueryCoordCatalog) RemoveResourceGroup(ctx context.Context, rgName string) error {
-	ret := _m.Called(ctx, rgName)
-
-	if len(ret) == 0 {
-		panic("no return value specified for RemoveResourceGroup")
-	}
-
-	var r0 error
-	if rf, ok := ret.Get(0).(func(context.Context, string) error); ok {
-		r0 = rf(ctx, rgName)
-	} else {
-		r0 = ret.Error(0)
-	}
-
-	return r0
-}
-
-// QueryCoordCatalog_RemoveResourceGroup_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'RemoveResourceGroup'
-type QueryCoordCatalog_RemoveResourceGroup_Call struct {
-	*mock.Call
-}
-
-// RemoveResourceGroup is a helper method to define mock.On call
-//   - ctx context.Context
-//   - rgName string
-func (_e *QueryCoordCatalog_Expecter) RemoveResourceGroup(ctx interface{}, rgName interface{}) *QueryCoordCatalog_RemoveResourceGroup_Call {
-	return &QueryCoordCatalog_RemoveResourceGroup_Call{Call: _e.mock.On("RemoveResourceGroup", ctx, rgName)}
-}
-
-func (_c *QueryCoordCatalog_RemoveResourceGroup_Call) Run(run func(ctx context.Context, rgName string)) *QueryCoordCatalog_RemoveResourceGroup_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context), args[1].(string))
-	})
-	return _c
-}
-
-func (_c *QueryCoordCatalog_RemoveResourceGroup_Call) Return(_a0 error) *QueryCoordCatalog_RemoveResourceGroup_Call {
-	_c.Call.Return(_a0)
-	return _c
-}
-
-func (_c *QueryCoordCatalog_RemoveResourceGroup_Call) RunAndReturn(run func(context.Context, string) error) *QueryCoordCatalog_RemoveResourceGroup_Call {
-	_c.Call.Return(run)
-	return _c
-}
-
 // SaveCollection provides a mock function with given fields: ctx, collection, partitions
 func (_m *QueryCoordCatalog) SaveCollection(ctx context.Context, collection *querypb.CollectionLoadInfo, partitions ...*querypb.PartitionLoadInfo) error {
 	_va := make([]interface{}, len(partitions))
@@ -700,67 +595,6 @@ func (_c *QueryCoordCatalog_SaveReplica_Call) Return(_a0 error) *QueryCoordCatal
 }
 
 func (_c *QueryCoordCatalog_SaveReplica_Call) RunAndReturn(run func(context.Context, ...*querypb.Replica) error) *QueryCoordCatalog_SaveReplica_Call {
-	_c.Call.Return(run)
-	return _c
-}
-
-// SaveResourceGroup provides a mock function with given fields: ctx, rgs
-func (_m *QueryCoordCatalog) SaveResourceGroup(ctx context.Context, rgs ...*querypb.ResourceGroup) error {
-	_va := make([]interface{}, len(rgs))
-	for _i := range rgs {
-		_va[_i] = rgs[_i]
-	}
-	var _ca []interface{}
-	_ca = append(_ca, ctx)
-	_ca = append(_ca, _va...)
-	ret := _m.Called(_ca...)
-
-	if len(ret) == 0 {
-		panic("no return value specified for SaveResourceGroup")
-	}
-
-	var r0 error
-	if rf, ok := ret.Get(0).(func(context.Context, ...*querypb.ResourceGroup) error); ok {
-		r0 = rf(ctx, rgs...)
-	} else {
-		r0 = ret.Error(0)
-	}
-
-	return r0
-}
-
-// QueryCoordCatalog_SaveResourceGroup_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'SaveResourceGroup'
-type QueryCoordCatalog_SaveResourceGroup_Call struct {
-	*mock.Call
-}
-
-// SaveResourceGroup is a helper method to define mock.On call
-//   - ctx context.Context
-//   - rgs ...*querypb.ResourceGroup
-func (_e *QueryCoordCatalog_Expecter) SaveResourceGroup(ctx interface{}, rgs ...interface{}) *QueryCoordCatalog_SaveResourceGroup_Call {
-	return &QueryCoordCatalog_SaveResourceGroup_Call{Call: _e.mock.On("SaveResourceGroup",
-		append([]interface{}{ctx}, rgs...)...)}
-}
-
-func (_c *QueryCoordCatalog_SaveResourceGroup_Call) Run(run func(ctx context.Context, rgs ...*querypb.ResourceGroup)) *QueryCoordCatalog_SaveResourceGroup_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		variadicArgs := make([]*querypb.ResourceGroup, len(args)-1)
-		for i, a := range args[1:] {
-			if a != nil {
-				variadicArgs[i] = a.(*querypb.ResourceGroup)
-			}
-		}
-		run(args[0].(context.Context), variadicArgs...)
-	})
-	return _c
-}
-
-func (_c *QueryCoordCatalog_SaveResourceGroup_Call) Return(_a0 error) *QueryCoordCatalog_SaveResourceGroup_Call {
-	_c.Call.Return(_a0)
-	return _c
-}
-
-func (_c *QueryCoordCatalog_SaveResourceGroup_Call) RunAndReturn(run func(context.Context, ...*querypb.ResourceGroup) error) *QueryCoordCatalog_SaveResourceGroup_Call {
 	_c.Call.Return(run)
 	return _c
 }

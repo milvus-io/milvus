@@ -493,9 +493,9 @@ func newAutoscalePrecheckTestServer(t *testing.T, cluster session.Cluster) *Serv
 	t.Helper()
 	nodeManager := session.NewNodeManager()
 	nodeManager.Add(session.NewNodeInfo(session.ImmutableNodeInfo{NodeID: 1}))
-	catalog := metastoremocks.NewQueryCoordCatalog(t)
+	catalog := metastoremocks.NewGenericCatalog(t)
 	catalog.EXPECT().
-		SaveResourceGroup(mock.Anything, mock.Anything).
+		Update(mock.Anything, mock.Anything).
 		Return(nil).
 		Once()
 	store := metacache.NewMetaStore(nil)
@@ -734,9 +734,9 @@ func TestCurrentQueryNodeResourceStatusByRGUsesActiveResourceGroupNodes(t *testi
 	nodeManager.Add(session.NewNodeInfo(session.ImmutableNodeInfo{NodeID: 1, Hostname: node1Host}))
 	nodeManager.Add(session.NewNodeInfo(session.ImmutableNodeInfo{NodeID: 2, Hostname: node2Host}))
 	nodeManager.Add(session.NewNodeInfo(session.ImmutableNodeInfo{NodeID: 3, Hostname: node3Host}))
-	catalog := metastoremocks.NewQueryCoordCatalog(t)
+	catalog := metastoremocks.NewGenericCatalog(t)
 	catalog.EXPECT().
-		SaveResourceGroup(mock.Anything, mock.Anything).
+		Update(mock.Anything, mock.Anything).
 		Return(nil).
 		Twice()
 	metaManager := meta.NewMeta(catalog, nodeManager, metacache.NewMetaStore(nil))
