@@ -56,9 +56,9 @@ const (
 	finished
 )
 
-// After five refusals, release the plan and return control to the manager.
-// It can refresh metadata and retry without holding a preparation permit.
-const maxAdmissionAttempts = 5
+// Only physical resource refusals exhaust the plan's retry budget.
+// Inflight throttling is normal queueing and can outlast a single load.
+const maxPhysicalRefusals = 5
 
 // A refusal exposes this signal only if the request exceeds the entire
 // byte budget. The scheduler can yield the execution slot while it waits.
@@ -91,7 +91,7 @@ type task struct {
 }
 
 type retryState struct {
-	attempts          int
+	physicalRefusals  int
 	at                time.Time
 	oversizedRefusals int
 	byteLimited       bool
@@ -423,7 +423,6 @@ func (s *Scheduler) dispatch() bool {
 	} else {
 		s.selections++
 	}
-	t.retry.attempts++
 	t.state = admitting
 	s.mu.Unlock()
 	var admission Admission
@@ -449,34 +448,8 @@ func (s *Scheduler) dispatch() bool {
 	}
 	if err != nil {
 		slot.Release()
-		if retry && admission == nil && !s.closed && t.retry.attempts < maxAdmissionAttempts {
-			// Only repeated refusals of an individually oversized request
-			// justify pausing new dispatches. Ordinary pressure keeps rotating.
-			var oversized oversizedRefusal
-			if errors.As(err, &oversized) {
-				t.retry.oversizedRefusals++
-				if t.retry.oversizedRefusals >= 2 {
-					s.exclusive, s.draining = t, oversized
-					t.retry.at = time.Now().Add(time.Second)
-					s.enqueueReadyLocked(t)
-					s.mu.Unlock()
-					return true
-				}
-			} else {
-				t.retry.oversizedRefusals = 0
-			}
-			var limited interface{ MaxOtherInflightBytes() uint64 }
-			t.retry.byteLimited = errors.As(err, &limited)
-			if t.retry.byteLimited {
-				t.retry.maxOtherBytes = limited.MaxOtherInflightBytes()
-			}
-			t.state = delayed
-			// Rejoin behind peers already waiting, including on the fairness turn.
-			s.sequence++
-			t.sequence = s.sequence
-			delay := 100 * time.Millisecond << (t.retry.attempts - 1)
-			t.retry.at = time.Now().Add(delay + time.Duration(rand.IntN(25))*time.Millisecond)
-			heap.Push(&s.retry, t)
+		if retry && admission == nil && !s.closed {
+			s.retryAdmissionLocked(t, err)
 		} else {
 			s.cleanupLocked(t, err)
 		}
@@ -557,6 +530,44 @@ func (s *Scheduler) clean() {
 	for t := range s.cleanup {
 		s.finish(t)
 	}
+}
+
+func (s *Scheduler) retryAdmissionLocked(t *task, err error) {
+	var oversized oversizedRefusal
+	var limited interface{ MaxOtherInflightBytes() uint64 }
+	t.retry.byteLimited = false
+	delay := 100 * time.Millisecond
+	if errors.As(err, &oversized) {
+		t.retry.oversizedRefusals++
+		if t.retry.oversizedRefusals >= 2 {
+			s.exclusive, s.draining = t, oversized
+			t.retry.at = time.Now().Add(time.Second)
+			s.enqueueReadyLocked(t)
+			return
+		}
+	} else {
+		t.retry.oversizedRefusals = 0
+		if errors.As(err, &limited) {
+			t.retry.byteLimited = true
+			t.retry.maxOtherBytes = limited.MaxOtherInflightBytes()
+			// Release normally wakes a waiter. Recheck live limit changes
+			// and releases outside this scheduler even without a notification.
+			delay = time.Second
+		} else {
+			t.retry.physicalRefusals++
+			if t.retry.physicalRefusals >= maxPhysicalRefusals {
+				s.cleanupLocked(t, err)
+				return
+			}
+			delay <<= t.retry.physicalRefusals - 1
+		}
+	}
+	// Rejoin behind peers already waiting, including on the fairness turn.
+	t.state = delayed
+	s.sequence++
+	t.sequence = s.sequence
+	t.retry.at = time.Now().Add(delay + time.Duration(rand.IntN(25))*time.Millisecond)
+	heap.Push(&s.retry, t)
 }
 
 // Give one byte-limited plan an early turn. Never bypass backoff for

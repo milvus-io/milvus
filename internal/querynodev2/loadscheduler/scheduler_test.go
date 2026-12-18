@@ -541,7 +541,7 @@ func TestAdmissionRetriesReleasePreparationWindow(t *testing.T) {
 		close: func() { closes.Add(1) },
 	})
 	require.ErrorIs(t, receive(t, done), refusal)
-	require.EqualValues(t, maxAdmissionAttempts, calls.Load())
+	require.EqualValues(t, maxPhysicalRefusals, calls.Load())
 	require.EqualValues(t, 1, closes.Load())
 	require.Eventually(t, func() bool {
 		p, ok := s.TryPrepare(t.Context())
@@ -745,4 +745,52 @@ func TestReleasePromotesOnlyOneByteWaiter(t *testing.T) {
 		defer s.mu.Unlock()
 		return s.ready.Len() == 1 && s.ready.tasks[0].priority == 2 && s.retry.Len() == 2
 	}, time.Second, time.Millisecond)
+}
+
+func TestInflightWaitKeepsPlanAndPhysicalRetryBudget(t *testing.T) {
+	for _, mode := range []string{"release", "timer", "cancel", "memory"} {
+		t.Run(mode, func(t *testing.T) {
+			s, _ := newTestScheduler(t, 1, 1)
+			var calls, closes atomic.Int32
+			busy := merr.WrapErrSegmentRequestResourceFailed("memory")
+			h, done := submit(t, s, 0, &testPrepared{
+				admit: func(context.Context) (Admission, bool, error) {
+					if calls.Add(1) <= maxPhysicalRefusals {
+						return nil, true, merr.Wrap(byteRefusal{busy}, "wrapped")
+					}
+					if mode == "memory" {
+						return nil, true, busy
+					}
+					return &testAdmission{}, false, nil
+				},
+				close: func() { closes.Add(1) },
+			})
+			for i := 1; i <= maxPhysicalRefusals; i++ {
+				require.Eventually(t, func() bool {
+					s.mu.Lock()
+					defer s.mu.Unlock()
+					if h.task.state != delayed || int(calls.Load()) != i {
+						return false
+					}
+					if i < maxPhysicalRefusals || (mode != "cancel" && mode != "timer") {
+						s.retryBytesLocked(3)
+						s.Notify()
+					}
+					return true
+				}, time.Second, time.Millisecond)
+			}
+			switch mode {
+			case "cancel":
+				h.Cancel()
+				require.ErrorIs(t, receive(t, done), context.Canceled)
+			case "memory":
+				require.ErrorIs(t, receive(t, done), busy)
+				require.EqualValues(t, 2*maxPhysicalRefusals, calls.Load())
+			default:
+				require.NoError(t, receive(t, done))
+				require.EqualValues(t, maxPhysicalRefusals+1, calls.Load())
+			}
+			require.EqualValues(t, 1, closes.Load())
+		})
+	}
 }
