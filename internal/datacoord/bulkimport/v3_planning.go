@@ -123,7 +123,7 @@ func planImportV3(jc *importV3JobContext) error {
 			return err
 		}
 		if jc.job.GetAutoCommit() {
-			jc.metrics.observeTotal(job.GetTR().ElapseSpan())
+			jc.metrics.observeTotal(job.TotalElapsed())
 		}
 		return nil
 	}
