@@ -100,7 +100,8 @@ func TestBackfillResult_SchemaVersion(t *testing.T) {
 	}{
 		{`{"statsContractVersion":1,"schemaVersion":0}`, initial, nil},
 		{`{"statsContractVersion":1,"schemaVersion":0}`, altered, merr.ErrCollectionSchemaMismatch},
-		{`{"statsContractVersion":1,"schemaVersion":0}`, nil, merr.ErrCollectionSchemaMismatch},
+		{`{"statsContractVersion":1,"schemaVersion":0}`, nil, merr.ErrServiceUnavailable},
+		{`{"schemaVersion":1}`, nil, merr.ErrServiceUnavailable},
 		{`{"statsContractVersion":1,"schemaVersion":1}`, altered, nil},
 		{`{"statsContractVersion":1}`, initial, merr.ErrParameterInvalid},
 		{`{"statsContractVersion":1,"schemaVersion":null}`, initial, merr.ErrParameterInvalid},

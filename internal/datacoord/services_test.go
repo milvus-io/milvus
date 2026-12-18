@@ -4421,6 +4421,23 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		assert.Error(t, merr.Error(resp.GetStatus()))
 	})
 
+	t.Run("schema_unavailable_is_retriable", func(t *testing.T) {
+		m, _, err := index.NewMemoryMetaWithIndex(t)
+		require.NoError(t, err)
+		result := `{"success":true,"collectionId":100,"schemaVersion":0,"segments":{"501":{"version":10}}}`
+		// The default broker returns a collection description without a schema.
+		server := newServerForCommit(t, m, nil, []byte(result))
+
+		resp, err := server.CommitBackfillResult(context.Background(), &datapb.CommitBackfillResultRequest{
+			ResultPath: "s3a://bkt/result.json",
+		})
+		require.NoError(t, err)
+		assert.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrServiceUnavailable)
+		assert.True(t, resp.GetStatus().GetRetriable())
+		assert.Zero(t, resp.GetCommittedSegments())
+		assert.Equal(t, int32(1), resp.GetFailedSegments())
+	})
+
 	t.Run("schema_version_mismatch_rejected", func(t *testing.T) {
 		ctx := context.Background()
 		m, _, err := index.NewMemoryMetaWithIndex(t)
@@ -4457,7 +4474,8 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 			ResultPath: "s3a://bkt/result.json",
 		})
 		assert.NoError(t, err)
-		assert.Error(t, merr.Error(resp.GetStatus()))
+		assert.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrCollectionSchemaMismatch)
+		assert.False(t, resp.GetStatus().GetRetriable())
 		assert.Equal(t, int32(1), resp.GetTotalSegments())
 		assert.Equal(t, int32(0), resp.GetCommittedSegments())
 		assert.Equal(t, int32(1), resp.GetFailedSegments())
