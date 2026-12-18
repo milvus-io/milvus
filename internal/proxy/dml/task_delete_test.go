@@ -28,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	streamingtypes "github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -715,6 +716,7 @@ func TestDeleteRunner_Run(t *testing.T) {
 		},
 	}
 	schema := mustNewSchemaInfo(collSchema)
+	host := &dmlReadHost{meta: &queryclient.CollectionMetadata{Schema: schema, CollectionID: collectionID, VChannels: channels, PartitionIDs: map[string]int64{partitionName: partitionID}}}
 
 	metaCache := NewMockCache(t)
 
@@ -724,14 +726,13 @@ func TestDeleteRunner_Run(t *testing.T) {
 		require.NoError(t, err)
 
 		dr := DeleteRunner{
-			metaCache:       metaCache,
-			schema:          schema,
-			collectionID:    collectionID,
-			partitionIDs:    []int64{partitionID},
-			vChannels:       channels,
-			tsoAllocatorIns: tsoAllocator,
-			idAllocator:     idAllocator,
-			queue:           queue.DmQueue,
+			metaCache:    metaCache,
+			schema:       schema,
+			collectionID: collectionID,
+			partitionIDs: []int64{partitionID},
+			vChannels:    channels,
+			idAllocator:  idAllocator,
+			queue:        queue.DmQueue,
 			result: &milvuspb.MutationResult{
 				Status: merr.Success(),
 				IDs: &schemapb.IDs{
@@ -764,15 +765,13 @@ func TestDeleteRunner_Run(t *testing.T) {
 		require.NoError(t, err)
 
 		dr := DeleteRunner{
-			node:            &mockUpsertNode{},
-			idAllocator:     idAllocator,
-			tsoAllocatorIns: tsoAllocator,
-			metaCache:       metaCache,
-			queue:           queue.DmQueue,
-			schema:          schema,
-			collectionID:    collectionID,
-			partitionIDs:    []int64{partitionID},
-			vChannels:       channels,
+			idAllocator:  idAllocator,
+			metaCache:    metaCache,
+			queue:        queue.DmQueue,
+			schema:       schema,
+			collectionID: collectionID,
+			partitionIDs: []int64{partitionID},
+			vChannels:    channels,
 			result: &milvuspb.MutationResult{
 				Status: merr.Success(),
 				IDs:    &schemapb.IDs{},
@@ -785,9 +784,9 @@ func TestDeleteRunner_Run(t *testing.T) {
 			},
 			plan: plan,
 		}
-		dr.viewQueryClient = &testViewQueryClient{query: func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
+		dr.viewQueryClient = host.client(t, func(req *viewpb.QueryOnViewRequest) (*internalpb.RetrieveResults, error) {
 			return nil, merr.ErrServiceInternal
-		}}
+		})
 		assert.Error(t, dr.Run(context.Background()))
 		assert.Equal(t, int64(0), dr.result.DeleteCnt)
 	})
@@ -807,23 +806,25 @@ func TestDeleteRunner_Run(t *testing.T) {
 		pt.Save(pt.ProxyCfg.MaxMembershipFilterPlanSize.Key, "1")
 		defer pt.Reset(pt.ProxyCfg.MaxMembershipFilterPlanSize.Key)
 		dr := DeleteRunner{
-			node:            &mockUpsertNode{},
-			viewQueryClient: &testViewQueryClient{},
+			viewQueryClient: host.client(t, nil),
 			schema:          schema,
 			plan:            plan,
 			collectionID:    collectionID,
 			req: &milvuspb.DeleteRequest{
 				CollectionName: collectionName,
 				DbName:         dbName,
+				Expr:           "membership_match(pk, {rb}, type=roaring)",
+				ExprTemplateValues: map[string]*schemapb.TemplateValue{
+					"rb": {Val: &schemapb.TemplateValue_BytesVal{BytesVal: blob}},
+				},
 			},
 		}
 		err = dr.complexDelete(ctx)
 		require.ErrorIs(t, err, merr.ErrParameterTooLarge)
-		require.NotEmpty(t, plan.GetOutputFieldIds(),
-			"output fields must be finalized before the one-time marshal")
+		require.Empty(t, plan.GetOutputFieldIds(), "the write-side probe is independent of the scan plan")
 	})
 
-	t.Run("complex delete query failed", func(t *testing.T) {
+	t.Run("complex delete rejects truncated unmetered zero-row query", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		expr := "pk < 3"
@@ -831,15 +832,13 @@ func TestDeleteRunner_Run(t *testing.T) {
 		require.NoError(t, err)
 
 		dr := DeleteRunner{
-			node:            &mockUpsertNode{},
-			queue:           queue.DmQueue,
-			metaCache:       metaCache,
-			schema:          schema,
-			collectionID:    collectionID,
-			partitionIDs:    []int64{partitionID},
-			vChannels:       channels,
-			tsoAllocatorIns: tsoAllocator,
-			idAllocator:     idAllocator,
+			queue:        queue.DmQueue,
+			metaCache:    metaCache,
+			schema:       schema,
+			collectionID: collectionID,
+			partitionIDs: []int64{partitionID},
+			vChannels:    channels,
+			idAllocator:  idAllocator,
 			result: &milvuspb.MutationResult{
 				Status: merr.Success(),
 				IDs: &schemapb.IDs{
@@ -855,11 +854,15 @@ func TestDeleteRunner_Run(t *testing.T) {
 			plan: plan,
 		}
 
-		dr.viewQueryClient = &testViewQueryClient{query: func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
-			return &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{{HasMoreResult: true}}}, nil
-		}}
+		dr.viewQueryClient = host.client(t, func(req *viewpb.QueryOnViewRequest) (*internalpb.RetrieveResults, error) {
+			assert.False(t, req.GetLegacyReq().GetCollectQueryReadUsage())
+			return &internalpb.RetrieveResults{HasMoreResult: true}, nil
+		})
 
-		assert.Error(t, dr.Run(ctx))
+		err = dr.Run(ctx)
+		require.ErrorIs(t, err, merr.ErrServiceInternal)
+		require.ErrorContains(t, err, "incomplete QueryView batch for complex delete")
+		require.Zero(t, dr.result.GetDeleteCnt())
 	})
 
 	t.Run("complex delete rate limit check failed", func(t *testing.T) {
@@ -870,16 +873,14 @@ func TestDeleteRunner_Run(t *testing.T) {
 		require.NoError(t, err)
 
 		dr := DeleteRunner{
-			node:            &mockUpsertNode{},
-			queue:           queue.DmQueue,
-			metaCache:       metaCache,
-			schema:          schema,
-			collectionID:    collectionID,
-			partitionIDs:    []int64{partitionID},
-			vChannels:       channels,
-			idAllocator:     idAllocator,
-			tsoAllocatorIns: tsoAllocator,
-			limiter:         &limiterMock{},
+			queue:        queue.DmQueue,
+			metaCache:    metaCache,
+			schema:       schema,
+			collectionID: collectionID,
+			partitionIDs: []int64{partitionID},
+			vChannels:    channels,
+			idAllocator:  idAllocator,
+			limiter:      &limiterMock{},
 			result: &milvuspb.MutationResult{
 				Status: merr.Success(),
 				IDs: &schemapb.IDs{
@@ -894,9 +895,9 @@ func TestDeleteRunner_Run(t *testing.T) {
 			},
 			plan: plan,
 		}
-		dr.viewQueryClient = &testViewQueryClient{query: func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
-			return &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{{Ids: partialUpdateCASIDs([]int64{0, 1, 2})}}}, nil
-		}}
+		dr.viewQueryClient = host.client(t, func(req *viewpb.QueryOnViewRequest) (*internalpb.RetrieveResults, error) {
+			return &internalpb.RetrieveResults{Ids: partialUpdateCASIDs([]int64{0, 1, 2})}, nil
+		})
 
 		assert.Error(t, dr.Run(ctx))
 		assert.Equal(t, int64(0), dr.result.DeleteCnt)
@@ -910,15 +911,13 @@ func TestDeleteRunner_Run(t *testing.T) {
 		require.NoError(t, err)
 
 		dr := DeleteRunner{
-			node:            &mockUpsertNode{},
-			queue:           queue.DmQueue,
-			metaCache:       metaCache,
-			schema:          schema,
-			collectionID:    collectionID,
-			partitionIDs:    []int64{partitionID},
-			vChannels:       channels,
-			idAllocator:     idAllocator,
-			tsoAllocatorIns: tsoAllocator,
+			queue:        queue.DmQueue,
+			metaCache:    metaCache,
+			schema:       schema,
+			collectionID: collectionID,
+			partitionIDs: []int64{partitionID},
+			vChannels:    channels,
+			idAllocator:  idAllocator,
 			result: &milvuspb.MutationResult{
 				Status: merr.Success(),
 				IDs: &schemapb.IDs{
@@ -933,9 +932,9 @@ func TestDeleteRunner_Run(t *testing.T) {
 			},
 			plan: plan,
 		}
-		dr.viewQueryClient = &testViewQueryClient{query: func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
-			return &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{{Ids: partialUpdateCASIDs([]int64{0, 1, 2})}}}, nil
-		}}
+		dr.viewQueryClient = host.client(t, func(req *viewpb.QueryOnViewRequest) (*internalpb.RetrieveResults, error) {
+			return &internalpb.RetrieveResults{Ids: partialUpdateCASIDs([]int64{0, 1, 2})}, nil
+		})
 
 		streaming.ExpectErrorOnce(errors.New("mock error"))
 		assert.Error(t, dr.Run(ctx))
@@ -950,15 +949,13 @@ func TestDeleteRunner_Run(t *testing.T) {
 		require.NoError(t, err)
 
 		dr := DeleteRunner{
-			node:            &mockUpsertNode{},
-			queue:           queue.DmQueue,
-			metaCache:       metaCache,
-			schema:          schema,
-			collectionID:    collectionID,
-			partitionIDs:    []int64{partitionID},
-			vChannels:       channels,
-			idAllocator:     idAllocator,
-			tsoAllocatorIns: tsoAllocator,
+			queue:        queue.DmQueue,
+			metaCache:    metaCache,
+			schema:       schema,
+			collectionID: collectionID,
+			partitionIDs: []int64{partitionID},
+			vChannels:    channels,
+			idAllocator:  idAllocator,
 			result: &milvuspb.MutationResult{
 				Status: merr.Success(),
 				IDs: &schemapb.IDs{
@@ -974,9 +971,9 @@ func TestDeleteRunner_Run(t *testing.T) {
 			plan: plan,
 		}
 		dr.EnableWriteUsage()
-		dr.viewQueryClient = &testViewQueryClient{query: func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
-			return &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{{Ids: partialUpdateCASIDs([]int64{0, 1, 2})}}}, nil
-		}}
+		dr.viewQueryClient = host.client(t, func(req *viewpb.QueryOnViewRequest) (*internalpb.RetrieveResults, error) {
+			return &internalpb.RetrieveResults{Ids: partialUpdateCASIDs([]int64{0, 1, 2})}, nil
+		})
 		require.NoError(t, dr.Run(ctx))
 		assert.Equal(t, int64(3), dr.result.DeleteCnt)
 		require.EqualValues(t, 24, dr.WriteBytes())
@@ -990,6 +987,9 @@ func TestDeleteRunner_Run(t *testing.T) {
 	partitionMaps["test_0"] = 1
 	partitionMaps["test_1"] = 2
 	partitionMaps["test_2"] = 3
+	host.meta.Schema = mustNewSchemaInfo(collSchema)
+	host.meta.PartitionIDs = partitionMaps
+	host.meta.IndexedPartitionNames = []string{"test_0", "test_1", "test_2"}
 
 	t.Run("complex delete with partitionKey mode success", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
@@ -1002,15 +1002,13 @@ func TestDeleteRunner_Run(t *testing.T) {
 		require.NoError(t, err)
 
 		dr := DeleteRunner{
-			node:            &mockUpsertNode{},
-			metaCache:       mockCache,
-			queue:           queue.DmQueue,
-			schema:          schema,
-			collectionID:    collectionID,
-			partitionIDs:    []int64{common.AllPartitionsID},
-			vChannels:       channels,
-			idAllocator:     idAllocator,
-			tsoAllocatorIns: tsoAllocator,
+			metaCache:    mockCache,
+			queue:        queue.DmQueue,
+			schema:       schema,
+			collectionID: collectionID,
+			partitionIDs: []int64{common.AllPartitionsID},
+			vChannels:    channels,
+			idAllocator:  idAllocator,
 			result: &milvuspb.MutationResult{
 				Status: merr.Success(),
 				IDs: &schemapb.IDs{
@@ -1024,10 +1022,10 @@ func TestDeleteRunner_Run(t *testing.T) {
 			},
 			plan: plan,
 		}
-		dr.viewQueryClient = &testViewQueryClient{query: func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
-			require.NotEmpty(t, req.Req.GetPartitionIDs())
-			return &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{{Ids: partialUpdateCASIDs([]int64{0, 1, 2})}}}, nil
-		}}
+		dr.viewQueryClient = host.client(t, func(req *viewpb.QueryOnViewRequest) (*internalpb.RetrieveResults, error) {
+			require.NotEmpty(t, req.GetLegacyReq().GetPartitionIDs())
+			return &internalpb.RetrieveResults{Ids: partialUpdateCASIDs([]int64{0, 1, 2})}, nil
+		})
 
 		assert.NoError(t, dr.Run(ctx))
 		assert.Equal(t, int64(3), dr.result.DeleteCnt)

@@ -44,12 +44,9 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/mocks"
-	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/proxy/reqregistry"
 	"github.com/milvus-io/milvus/internal/proxy/scheduler"
-	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
-	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -830,6 +827,7 @@ func TestExecuteDQLRetriesRateLimitedItem(t *testing.T) {
 func TestExecuteDQLRetriesProxyDQLAdmissionOnly(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := NewExecuteDQLTestProxy(t, 1, 1)
+		attachProxySearch(t, p, searchByPKTestSchema(false))
 		p.sched.DqQueue.SetMaxTaskNum(0)
 
 		attempts := make(map[string]int)
@@ -848,6 +846,8 @@ func TestExecuteDQLRetriesProxyDQLAdmissionOnly(t *testing.T) {
 			if name == "admission_recovers" && attempts[name] > 1 {
 				return &milvuspb.SearchResults{Status: merr.Success()}, nil
 			}
+			req.SearchParams = retrySearchRequest().SearchParams
+			req.Nq = 1
 			return p.Search(ctx, req)
 		})
 		require.NoError(t, err)
@@ -862,52 +862,12 @@ func TestExecuteDQLRetriesProxyDQLAdmissionOnly(t *testing.T) {
 	})
 }
 
-func TestExecuteDQLHighlightQueueFullDoesNotMarkAdmission(t *testing.T) {
-	params := paramtable.Get()
-	key, previous := params.ProxyCfg.MaxTaskNum.Key, params.ProxyCfg.MaxTaskNum.GetValue()
-	require.NoError(t, params.Save(key, "1"))
-	t.Cleanup(func() { require.NoError(t, params.Save(key, previous)) })
-	sched, err := scheduler.NewTaskScheduler(t.Context(), &executeDQLTestTSO{})
-	require.NoError(t, err)
-	t.Cleanup(sched.Close)
-	sched.DqQueue.SetMaxTaskNum(0)
-	ctx, rejected := scheduler.WithDQLAdmissionTracking(t.Context())
-	// HighlightTask's request context is private; retain its real task type,
-	// IsSubTask and OnEnqueue implementations while supplying the Search context.
-	defer mockey.Mock((*dql.HighlightTask).TraceCtx).Return(ctx).Build().UnPatch()
-	// Since #55711, Highlight is a subtask. Fill that lane without starting
-	// dispatchers, while the main admission queue is also full.
-	first := &dql.HighlightTask{
-		Condition: taskmodel.NewTaskCondition(ctx), GetHighlightRequest: &querypb.GetHighlightRequest{},
-	}
-	first.MetaCache = &executeDQLTestCache{}
-	require.NoError(t, sched.DqQueue.Enqueue(first))
-	task := &dql.HighlightTask{GetHighlightRequest: &querypb.GetHighlightRequest{}}
-	require.NoError(t, task.OnEnqueue())
-	require.Equal(t, commonpb.MsgType_Undefined, task.Type())
-	require.True(t, task.IsSubTask())
-	err = sched.DqQueue.Enqueue(task)
-	require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
-	require.True(t, scheduler.IsAdmissionQueueFull(err))
-	require.False(t, rejected.Load(), "post-search highlighting must not retry the completed Search")
-}
-
 func TestExecuteDQLRetriesSearchByPKWhenMainDQLQueueIsFull(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := NewExecuteDQLTestProxy(t, 1, 1)
-		cache := NewMockCache(t)
-		cache.EXPECT().GetCollectionInfo(mock.Anything, "default", "test_collection", int64(0)).
-			Return(&collectionInfo{CollID: 100, Schema: mustNewSchemaInfo(searchByPKTestSchema(true))}, nil)
-		p.setMetaCache(&executeDQLTestCache{Cache: cache})
+		client := attachProxySearch(t, p, searchByPKTestSchema(true))
+		searchByPKLookup(t, client, []int64{1}, nil, []bool{false})
 		p.sched.DqQueue.SetMaxTaskNum(0)
-
-		// Keep the real Proxy Query enqueue and wait. The stored vector is null,
-		// so a successful lookup returns one empty Search result without fan-out.
-		defer mockey.Mock((*queryTask).PreExecute).Return(nil).Build().UnPatch()
-		defer mockey.Mock((*queryTask).Execute).Return(nil).Build().UnPatch()
-		defer mockey.Mock((*queryTask).PostExecute).Return(nil).Build().UnPatch()
-		defer mockey.Mock((*queryTask).Result).Return(searchByPKQueryResult([]int64{1}, nil, []bool{false})).Build().UnPatch()
-
 		items := []ExecuteDQLPrepare{func(context.Context) (*milvuspb.SearchRequest, error) {
 			return searchByPKRequest([]int64{1}), nil
 		}}
@@ -930,6 +890,7 @@ func TestExecuteDQLRetriesSearchByPKWhenMainDQLQueueIsFull(t *testing.T) {
 		<-done
 		require.NoError(t, err)
 		require.EqualValues(t, 2, attempts.Load())
+		require.EqualValues(t, 1, client.QueryCalls.Load(), "the rejected admission must not run the nested lookup")
 		require.Len(t, results, 1)
 		require.NoError(t, merr.Error(results[0].GetStatus()))
 		require.Equal(t, []int64{0}, results[0].GetSearch().GetResults().GetTopks())

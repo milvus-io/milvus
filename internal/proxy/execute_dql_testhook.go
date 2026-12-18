@@ -65,7 +65,7 @@ func (a *executeDQLTestTSO) AllocOne(context.Context) (taskmodel.Timestamp, erro
 
 // SetExecuteDQLSearchDependenciesForTest supplies metadata and a QueryView client
 // to ordinary Search on the same scheduler as the outer batch.
-func SetExecuteDQLSearchDependenciesForTest(p *Proxy, cache Cache, client queryclient.Client) *scheduler.TaskScheduler {
+func SetExecuteDQLSearchDependenciesForTest(p *Proxy, cache Cache, client queryclient.ViewQueryClient) *scheduler.TaskScheduler {
 	p.setMetaCache(&executeDQLTestCache{Cache: cache})
 	p.SetViewQueryClient(client)
 	return p.sched

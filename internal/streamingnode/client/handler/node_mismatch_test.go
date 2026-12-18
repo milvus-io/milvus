@@ -14,10 +14,15 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
+	"github.com/milvus-io/milvus/internal/util/schemautil"
 	streaminginterceptor "github.com/milvus-io/milvus/internal/util/streamingutil/service/interceptor"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
+	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	worknodehandler "github.com/milvus-io/milvus/internal/views/worknode/handler"
@@ -92,16 +97,38 @@ func TestQueryPlanNodeMismatchCancellation(t *testing.T) {
 
 func TestPhaseTwoNodeMismatchReplansOnNewWALThroughGRPC(t *testing.T) {
 	paramtable.Init()
+	// The server validates the target ServerID on the unary SearchOnView RPC.
+	stream := &paramtable.Get().ProxyCfg.EnableReduceStream
+	old := stream.SwapTempValue("false")
+	defer stream.SwapTempValue(old)
 	fixture := newNodeMismatchFixture(t, true)
 	plans := &recordingQueryPlanClient{QueryViewClient: fixture.client.QueryViewClient()}
 	service := queryclient.NewCompositeViewQueryServiceClient(fixture.client.QueryViewClient(), nil)
-	query := queryclient.NewLegacyViewQueryClient(queryclient.ViewQueryClientConfig{}, plans, service,
-		&retryShardResolver{vchannel: fixture.vchannel})
+	schema, err := schemautil.NewSchemaInfo(&schemapb.CollectionSchema{Name: "books", Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: "dim", Value: "2"}}},
+	}})
+	require.NoError(t, err)
+	collection := &retryShardResolver{collection: queryclient.CollectionMetadata{
+		CollectionID: 100, CollectionName: schema.GetName(), Schema: schema, VChannels: []string{fixture.vchannel},
+	}}
+	query := queryclient.NewViewQueryClient(queryclient.ViewQueryClientConfig{MetadataProvider: collection}, plans, service, collection)
+	defer query.Close()
+	ph, err := proto.Marshal(funcutil.Float32VectorsToPlaceholderGroup([][]float32{{1, 2}}))
+	require.NoError(t, err)
+	req := &queryclient.SearchRequest{
+		ReadRequest: queryclient.ReadRequest{CollectionName: schema.GetName(), CollectionID: 100},
+		SubSearchRequest: queryclient.SubSearchRequest{
+			AnnsField: "vec", PlaceholderGroup: ph, MetricType: "L2", NQ: 1, TopK: 1, Params: []byte("{}"), RoundDecimal: -1,
+		},
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	var result *frame.SearchResponse
 	done := make(chan error, 1)
 	go func() {
-		_, err := query.Legacy().Search(ctx, &queryclient.LegacySearchRequest{Req: &internalpb.SearchRequest{CollectionID: 100}})
+		var err error
+		result, err = query.Search(ctx, req)
 		done <- err
 	}()
 	fixture.waitForReport(t, ctx)
@@ -114,6 +141,11 @@ func TestPhaseTwoNodeMismatchReplansOnNewWALThroughGRPC(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
+	require.NotNil(t, result)
+	require.Len(t, result.Plans, 1)
+	require.EqualValues(t, 2, result.Plans[0].Version.GetQueryVersion())
+	require.NotNil(t, result.Plans[0].WALReplica)
+	require.EqualValues(t, 2, result.Plans[0].WALReplica.Channel.Term)
 	require.Equal(t, []codes.Code{codes.OK, codes.OK}, plans.codes)
 	require.EqualValues(t, 1, fixture.executions.Load())
 }
@@ -307,8 +339,18 @@ func (c *recordingQueryPlanClient) GetQueryPlan(ctx context.Context, shard qview
 	return resp, err
 }
 
-type retryShardResolver struct{ vchannel string }
+type retryShardResolver struct {
+	collection queryclient.CollectionMetadata
+}
+
+func (r *retryShardResolver) ResolveCollection(context.Context, string, string) (*queryclient.CollectionMetadata, error) {
+	return &r.collection, nil
+}
+
+func (*retryShardResolver) InvalidateCollection(context.Context, string, string) {
+	panic("assignment recovery must not refresh the collection")
+}
 
 func (r *retryShardResolver) ResolveVChannels(context.Context, int64) ([]string, error) {
-	return []string{r.vchannel}, nil
+	return r.collection.VChannels, nil
 }

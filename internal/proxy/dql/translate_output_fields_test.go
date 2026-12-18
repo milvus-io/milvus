@@ -1029,3 +1029,13 @@ func TestResolveTimezone(t *testing.T) {
 		assert.Equal(t, common.DefaultTimezone, tz)
 	})
 }
+
+func testSchema() *schemapb.CollectionSchema {
+	return &schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: 101, Name: "val", DataType: schemapb.DataType_Int64},
+			{FieldID: common.TimeStampField, Name: "timestamp", DataType: schemapb.DataType_Int64},
+		},
+	}
+}

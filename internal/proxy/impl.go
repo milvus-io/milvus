@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"os"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -42,11 +41,9 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/federpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
-	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/featureusage"
 	"github.com/milvus-io/milvus/internal/http"
-	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/internal/proxy/accesslog"
 	"github.com/milvus-io/milvus/internal/proxy/connection"
 	"github.com/milvus-io/milvus/internal/proxy/privilege"
@@ -59,6 +56,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/extension"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -84,6 +82,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/ratelimitutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/requestutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -2429,8 +2428,7 @@ func (node *Proxy) Delete(ctx context.Context, request *milvuspb.DeleteRequest) 
 		limiter, _ = node.GetRateLimiter()
 	}
 
-	dr := NewDeleteRunner(node, request, node.GetMetaCache(), node.rowIDAllocator, node.tsoAllocator, node.sched.DmQueue, limiter)
-	dr.SetViewQueryClient(node.viewQueryClient)
+	dr := NewDeleteRunner(node, request, node.GetMetaCache(), node.rowIDAllocator, node.sched.DmQueue, limiter)
 	reporting := node.requestUsage()
 	if reporting.collectWrite {
 		dr.EnableWriteUsage()
@@ -2652,272 +2650,11 @@ func (node *Proxy) Search(ctx context.Context, request *milvuspb.SearchRequest) 
 		ctx, usage = querymeter.WithSearchUsage(ctx)
 	}
 
-	var err error
-	rsp := &milvuspb.SearchResults{
-		Status: merr.Success(),
-	}
-
-	optimizedSearch := true
-	resultSizeInsufficient := false
-	isTopkReduce := false
-	isRecallEvaluation := false
-	countFeatures := true
-	err2 := node.retryDQL(ctx, request.GetDbName(), request.GetCollectionName(), request.GetSearchParams(), func(ctx context.Context) (bool, error) {
-		rsp, resultSizeInsufficient, isTopkReduce, isRecallEvaluation, err = node.search(ctx, request, reporting, optimizedSearch, false, countFeatures)
-		countFeatures = false
-		if merr.Ok(rsp.GetStatus()) && optimizedSearch && resultSizeInsufficient && isTopkReduce && paramtable.Get().AutoIndexConfig.EnableResultLimitCheck.GetAsBool() {
-			// without optimize search
-			optimizedSearch = false
-			rsp, resultSizeInsufficient, isTopkReduce, isRecallEvaluation, err = node.search(ctx, request, reporting, optimizedSearch, false, false)
-			metrics.ProxyRetrySearchCount.WithLabelValues(
-				strconv.FormatInt(paramtable.GetNodeID(), 10),
-				metrics.SearchLabel,
-				request.GetDbName(),
-				request.GetCollectionName(),
-			).Inc()
-			// result size still insufficient
-			if resultSizeInsufficient {
-				metrics.ProxyRetrySearchResultInsufficientCount.WithLabelValues(
-					strconv.FormatInt(paramtable.GetNodeID(), 10),
-					metrics.SearchLabel,
-					request.GetDbName(),
-					request.GetCollectionName(),
-				).Inc()
-			}
-		}
-		if err := merr.CheckRPCCall(rsp, err); err != nil {
-			return errors.Is(err, merr.ErrInconsistentRequery), err
-		}
-		// search for ground truth and compute recall
-		if isRecallEvaluation && merr.Ok(rsp.GetStatus()) {
-			var rspGT *milvuspb.SearchResults
-			rspGT, _, _, _, err = node.search(ctx, request, reporting, false, true, false)
-			metrics.ProxyRecallSearchCount.WithLabelValues(
-				strconv.FormatInt(paramtable.GetNodeID(), 10),
-				metrics.SearchLabel,
-				request.GetDbName(),
-				request.GetCollectionName(),
-			).Inc()
-			if err := merr.CheckRPCCall(rspGT, err); err != nil {
-				return errors.Is(err, merr.ErrInconsistentRequery), err
-			}
-			return false, computeRecall(rsp.GetResults(), rspGT.GetResults())
-		}
-		return false, nil
-	})
-	if err2 != nil {
-		rsp.Status = merr.Status(err2)
-	}
+	task := NewSearchTask(ctx, node, node.sched, request, true, false, nil)
+	rsp := node.runSearch(ctx, task, request, nil, reporting)
+	timing.Stop()
 	finishSearchRequest(ctx, entry, rsp, reporting.reporter, usage, hookutil.OpTypeSearch, request.GetDbName())
 	return rsp, nil
-}
-
-// countFeatures is true only for the first task built for a user request. The
-// Proxy can run the same request through this function again -- the
-// un-optimized retry, the recall-evaluation ground truth, a retry.Handle
-// re-entry -- and those runs must not move the feature counters again.
-func (node *Proxy) search(ctx context.Context, request *milvuspb.SearchRequest, reporting requestUsage, optimizedSearch, isRecallEvaluation, countFeatures bool) (*milvuspb.SearchResults, bool, bool, bool, error) {
-	ctx, finishAttempt := extension.BeginDQLAttempt(ctx)
-	defer finishAttempt()
-	metrics.GetStats(ctx).
-		SetNodeID(paramtable.GetNodeID()).
-		SetInboundLabel(metrics.SearchLabel).
-		SetDatabaseName(request.GetDbName()).
-		SetCollectionName(request.GetCollectionName())
-
-	metrics.ProxyReceivedNQ.WithLabelValues(
-		strconv.FormatInt(paramtable.GetNodeID(), 10),
-		metrics.SearchLabel,
-		request.GetDbName(),
-		request.GetCollectionName(),
-	).Add(float64(searchRequestNq(request)))
-
-	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
-		return &milvuspb.SearchResults{
-			Status: merr.Status(err),
-		}, false, false, false, nil
-	}
-
-	method := "Search"
-	tr := timerecord.NewTimeRecorder(method)
-
-	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "Proxy-Search")
-	defer sp.End()
-
-	// Counted here, not in the search task: by the time a task exists the ids
-	// have been resolved into vectors and search_input overwritten, and this
-	// function returns before building one both when that resolution fails
-	// and when every id resolves to a null vector. The user asked for a search
-	// by primary key in all three cases. countFeatures keeps the repeat runs
-	// of one user request from counting it again.
-	if ids := request.GetIds(); countFeatures && ids != nil && typeutil.GetSizeOfIDs(ids) > 0 {
-		featureusage.Hit(featureusage.FeatureSearchByPrimaryKeys)
-	}
-
-	request, searchByPK, err := node.prepareSearchByPKAttempt(ctx, request)
-	if err != nil {
-		return &milvuspb.SearchResults{
-			Status: merr.Status(err),
-		}, false, false, false, err
-	}
-
-	usage := querymeter.SearchUsageFromContext(ctx)
-	validData, err := node.transformSearchByPK(ctx, request, searchByPK)
-	if err != nil {
-		return &milvuspb.SearchResults{Status: merr.Status(err)}, false, false, false, nil
-	}
-	// If all IDs have null vectors (Nq == 0), return empty results without executing search
-	if len(validData) > 0 && request.GetNq() == 0 {
-		return &milvuspb.SearchResults{
-			Status: merr.Success(),
-			Results: &schemapb.SearchResultData{
-				NumQueries: int64(len(validData)),
-				TopK:       0,
-				FieldsData: nil,
-				Scores:     nil,
-				Ids:        &schemapb.IDs{},
-				Topks:      make([]int64, len(validData)),
-			},
-		}, false, false, false, nil
-	}
-
-	qt := NewSearchTask(ctx, node, node.sched, request, optimizedSearch, isRecallEvaluation, tr)
-	qt.SetCountFeatures(countFeatures)
-	qt.CollectSearchReadUsage = usage != nil
-
-	succeeded := false
-	defer func() {
-		if !succeeded {
-			return
-		}
-		span := tr.ElapseSpan()
-		spanPerNq := span
-		if qt.GetNq() > 0 {
-			spanPerNq = span / time.Duration(qt.GetNq())
-		}
-		if spanPerNq >= paramtable.Get().ProxyCfg.SlowQuerySpanInSeconds.GetAsDuration(time.Second) {
-			mlog.Info(ctx, rpcSlow(method), mlog.Uint64("guarantee_timestamp", qt.GetGuaranteeTimestamp()),
-				mlog.Int64("nq", qt.GetNq()), mlog.Duration("duration", span), mlog.Duration("durationPerNq", spanPerNq),
-				mlog.Stringer("consistency_level", accesslog.NewConsistencyLevelHelper(ctx, request)))
-			user, _ := GetCurUserFromContext(ctx)
-			traceID := ""
-			if sp != nil {
-				traceID = sp.SpanContext().TraceID().String()
-			}
-			if node.slowQueries != nil {
-				node.slowQueries.Add(qt.ID(), metricsinfo.NewSlowQueryWithSearchRequest(request, user, span, traceID))
-			}
-			metrics.ProxySlowQueryCount.WithLabelValues(
-				strconv.FormatInt(paramtable.GetNodeID(), 10),
-				metrics.SearchLabel,
-			).Inc()
-		}
-	}()
-
-	mlog.Debug(ctx, rpcReceived(method))
-
-	if err := node.sched.DqQueue.Enqueue(qt); err != nil {
-		mlog.Warn(ctx,
-			rpcFailedToEnqueue(method),
-			mlog.Err(err),
-		)
-
-		return &milvuspb.SearchResults{
-			Status: merr.Status(err),
-		}, false, false, false, nil
-	}
-	tr.CtxRecord(ctx, "search request enqueue")
-
-	mlog.Debug(ctx,
-		rpcEnqueued(method),
-		mlog.Uint64("timestamp", qt.Base.Timestamp),
-	)
-
-	err = qt.WaitToFinish()
-	if err != nil {
-		mlog.Warn(ctx,
-			rpcFailedToWaitToFinish(method),
-			mlog.Int64("nq", qt.GetNq()),
-			mlog.Err(err),
-		)
-
-		return &milvuspb.SearchResults{
-			Status: merr.Status(err),
-		}, false, false, false, err
-	}
-
-	span := tr.CtxRecord(ctx, "wait search result")
-	nodeID := paramtable.GetStringNodeID()
-	dbName := request.DbName
-	collectionName := request.CollectionName
-	metrics.ProxyWaitForSearchResultLatency.WithLabelValues(
-		nodeID,
-		metrics.SearchLabel,
-	).Observe(float64(span.Milliseconds()))
-
-	tr.CtxRecord(ctx, "wait search result")
-	mlog.Debug(ctx, rpcDone(method))
-
-	metrics.ProxySearchVectors.
-		WithLabelValues(nodeID, dbName, collectionName, extension.QueryResourceGroupFromContext(ctx)).
-		Add(float64(qt.Result().GetResults().GetNumQueries()))
-
-	searchDur := tr.ElapseSpan().Milliseconds()
-	metrics.ProxySQLatency.WithLabelValues(
-		nodeID,
-		metrics.SearchLabel,
-		dbName,
-		collectionName,
-		extension.QueryResourceGroupFromContext(ctx),
-	).Observe(float64(searchDur))
-
-	if Params.QueryNodeCfg.StorageUsageTrackingEnabled.GetAsBool() {
-		metrics.ProxyScannedRemoteMB.WithLabelValues(
-			nodeID,
-			metrics.SearchLabel,
-			dbName,
-			collectionName,
-		).Add(float64(qt.StorageCost().ScannedRemoteBytes) / 1024 / 1024)
-
-		metrics.ProxyScannedTotalMB.WithLabelValues(
-			nodeID,
-			metrics.SearchLabel,
-			dbName,
-			collectionName,
-		).Add(float64(qt.StorageCost().ScannedTotalBytes) / 1024 / 1024)
-	}
-
-	if qt.Result() != nil {
-		SetStorageCost(qt.Result().GetStatus(), qt.StorageCost())
-	}
-	if qt.Result() != nil && reporting.reporter == nil {
-		username := GetCurUserFromContextOrDefault(ctx)
-		sentSize := proto.Size(qt.Result())
-		v := hookutil.GetExtension().Report(map[string]any{
-			hookutil.OpTypeKey:          hookutil.OpTypeSearch,
-			hookutil.DatabaseKey:        dbName,
-			hookutil.UsernameKey:        username,
-			hookutil.ResultDataSizeKey:  sentSize,
-			hookutil.RelatedDataSizeKey: qt.RelatedDataSize(),
-			hookutil.RelatedCntKey:      qt.Result().GetResults().GetAllSearchCount(),
-		})
-		SetReportValue(qt.Result().GetStatus(), v)
-		if merr.Ok(qt.Result().GetStatus()) {
-			metrics.ProxyReportValue.WithLabelValues(nodeID, hookutil.OpTypeSearch, dbName, username).Add(float64(v))
-		}
-	}
-
-	if qt.Result() != nil && qt.Result().Results != nil && len(validData) > 0 {
-		adjustSearchResultsForNullVectors(qt.Result(), validData)
-	}
-
-	if usage != nil && qt.Result() != nil {
-		if !isRecallEvaluation {
-			usage.SetResultSchema(qt.ResultSchema())
-		}
-	}
-	succeeded = true
-	return qt.Result(), qt.ResultSizeInsufficient(), qt.IsTopkReduce(), qt.IsRecallEvaluation(), nil
 }
 
 func (node *Proxy) HybridSearch(ctx context.Context, request *milvuspb.HybridSearchRequest) (retResp *milvuspb.SearchResults, retErr error) {
@@ -2933,558 +2670,160 @@ func (node *Proxy) HybridSearch(ctx context.Context, request *milvuspb.HybridSea
 		ctx, usage = querymeter.WithSearchUsage(ctx)
 	}
 
-	var err error
-	rsp := &milvuspb.SearchResults{
-		Status: merr.Success(),
-	}
-	optimizedSearch := true
-	resultSizeInsufficient := false
-	isTopkReduce := false
-	countFeatures := true
-	err2 := node.retryDQL(ctx, request.GetDbName(), request.GetCollectionName(), nil, func(ctx context.Context) (bool, error) {
-		rsp, resultSizeInsufficient, isTopkReduce, err = node.hybridSearch(ctx, request, reporting, optimizedSearch, countFeatures)
-		countFeatures = false
-		if merr.Ok(rsp.GetStatus()) && optimizedSearch && resultSizeInsufficient && isTopkReduce && paramtable.Get().AutoIndexConfig.EnableResultLimitCheck.GetAsBool() {
-			// without optimize search
-			optimizedSearch = false
-			rsp, resultSizeInsufficient, isTopkReduce, err = node.hybridSearch(ctx, request, reporting, optimizedSearch, false)
-			metrics.ProxyRetrySearchCount.WithLabelValues(
-				strconv.FormatInt(paramtable.GetNodeID(), 10),
-				metrics.HybridSearchLabel,
-				request.GetDbName(),
-				request.GetCollectionName(),
-			).Inc()
-			// result size still insufficient
-			if resultSizeInsufficient {
-				metrics.ProxyRetrySearchResultInsufficientCount.WithLabelValues(
-					strconv.FormatInt(paramtable.GetNodeID(), 10),
-					metrics.HybridSearchLabel,
-					request.GetDbName(),
-					request.GetCollectionName(),
-				).Inc()
-			}
-		}
-		err = merr.CheckRPCCall(rsp, err)
-		return errors.Is(err, merr.ErrInconsistentRequery), err
-	})
-	if err2 != nil {
-		rsp.Status = merr.Status(err2)
-	}
+	task, flat := NewHybridSearchTask(ctx, node, node.sched, request, true, nil)
+	rsp := node.runSearch(ctx, task, flat, request, reporting)
+	timing.Stop()
 	finishSearchRequest(ctx, entry, rsp, reporting.reporter, usage, hookutil.OpTypeHybridSearch, request.GetDbName())
 	return rsp, nil
 }
 
-type hybridSearchRequestExprLogger struct {
-	req *milvuspb.HybridSearchRequest
-}
-
-// String implements Stringer interface for lazy logging.
-func (l *hybridSearchRequestExprLogger) String() string {
-	builder := &strings.Builder{}
-
-	for idx, subReq := range l.req.Requests {
-		fmt.Fprintf(builder, "[No.%d req, expr: %s]", idx, subReq.GetDsl())
-	}
-
-	return builder.String()
-}
-
-// countFeatures carries the same meaning as in search: only the first task
-// built for a user request moves the feature counters.
-func (node *Proxy) hybridSearch(ctx context.Context, request *milvuspb.HybridSearchRequest, reporting requestUsage, optimizedSearch, countFeatures bool) (*milvuspb.SearchResults, bool, bool, error) {
-	ctx, finishAttempt := extension.BeginDQLAttempt(ctx)
-	defer finishAttempt()
-	metrics.GetStats(ctx).
-		SetNodeID(paramtable.GetNodeID()).
-		SetInboundLabel(metrics.HybridSearchLabel).
-		SetDatabaseName(request.GetDbName()).
-		SetCollectionName(request.GetCollectionName())
-
-	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
-		return &milvuspb.SearchResults{
-			Status: merr.Status(err),
-		}, false, false, nil
-	}
-
-	method := "HybridSearch"
-	tr := timerecord.NewTimeRecorder(method)
-
-	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "Proxy-HybridSearch")
-	defer sp.End()
-	qt, newSearchReq := NewHybridSearchTask(ctx, node, node.sched, request, optimizedSearch, tr)
-	qt.SetCountFeatures(countFeatures)
-	usage := querymeter.SearchUsageFromContext(ctx)
-	qt.CollectSearchReadUsage = usage != nil
-
-	succeeded := false
-	defer func() {
-		if !succeeded {
+// The ordinary hook accounts for every completed search. Only the selected
+// page has a client status to update. The dedicated reporter runs once per RPC.
+func reportSearchPage(ctx context.Context, op, dbName string, page frame.SearchPageStats, status *commonpb.Status) {
+	username := GetCurUserFromContextOrDefault(ctx)
+	v := hookutil.GetExtension().Report(map[string]any{
+		hookutil.OpTypeKey:          op,
+		hookutil.DatabaseKey:        dbName,
+		hookutil.UsernameKey:        username,
+		hookutil.ResultDataSizeKey:  page.ResultDataSize,
+		hookutil.RelatedDataSizeKey: page.RelatedDataSize,
+		hookutil.RelatedCntKey:      page.AllSearchCount,
+	})
+	if status != nil {
+		SetReportValue(status, v)
+		if !merr.Ok(status) {
 			return
 		}
-		span := tr.ElapseSpan()
-		spanPerNq := span
-		var totalNq int64
-		for _, subReq := range request.GetRequests() {
-			totalNq += subReq.GetNq()
-		}
-		if totalNq > 0 {
-			spanPerNq = span / time.Duration(totalNq)
-		}
-		if spanPerNq >= paramtable.Get().ProxyCfg.SlowQuerySpanInSeconds.GetAsDuration(time.Second) {
-			mlog.Info(ctx, rpcSlow(method), mlog.Uint64("guarantee_timestamp", qt.GetGuaranteeTimestamp()),
-				mlog.Int64("totalNq", totalNq), mlog.Duration("duration", span), mlog.Duration("durationPerNq", spanPerNq),
-				mlog.Stringer("consistency_level", accesslog.NewConsistencyLevelHelper(ctx, newSearchReq)))
-			user, _ := GetCurUserFromContext(ctx)
-			traceID := ""
-			if sp != nil {
-				traceID = sp.SpanContext().TraceID().String()
-			}
-			if node.slowQueries != nil {
-				node.slowQueries.Add(qt.ID(), metricsinfo.NewSlowQueryWithSearchRequest(newSearchReq, user, span, traceID))
-			}
-			metrics.ProxySlowQueryCount.WithLabelValues(
+	}
+	metrics.ProxyReportValue.WithLabelValues(paramtable.GetStringNodeID(), op, dbName, username).Add(float64(v))
+}
+
+// runSearch delegates logical retries to the client. Each Admission.AcquireAttempt
+// owns one scheduler admission and one set of per-attempt measurements.
+func (node *Proxy) runSearch(ctx context.Context, task *searchTask, request *milvuspb.SearchRequest, hybrid *milvuspb.HybridSearchRequest, reporting requestUsage) *milvuspb.SearchResults {
+	accesslog.SetColdSearch(ctx, false)
+	if !Params.ProxyCfg.EnableAutoLoad.GetAsBool() {
+		setDQLPath(ctx, stage.PathDisabled)
+	}
+	method, label, op := "Search", metrics.SearchLabel, hookutil.OpTypeSearch
+	if hybrid != nil {
+		method, label, op = "HybridSearch", metrics.HybridSearchLabel, hookutil.OpTypeHybridSearch
+	}
+	metrics.GetStats(ctx).SetNodeID(paramtable.GetNodeID()).SetInboundLabel(label).SetDatabaseName(request.GetDbName()).SetCollectionName(request.GetCollectionName())
+	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
+		return &milvuspb.SearchResults{Status: merr.Status(err)}
+	}
+	if typeutil.GetSizeOfIDs(request.GetIds()) > 0 {
+		featureusage.Hit(featureusage.FeatureSearchByPrimaryKeys)
+	}
+	task.SetCountFeatures(true)
+	task.CollectSearchReadUsage = reporting.collectRead
+	err := task.Run(ctx, func(ctx context.Context, qt *searchTask) error {
+		if hybrid == nil {
+			metrics.ProxyReceivedNQ.WithLabelValues(
 				strconv.FormatInt(paramtable.GetNodeID(), 10),
-				metrics.HybridSearchLabel,
-			).Inc()
+				metrics.SearchLabel,
+				request.GetDbName(),
+				request.GetCollectionName(),
+			).Add(float64(searchRequestNq(request)))
 		}
-	}()
-
-	mlog.Debug(ctx, rpcReceived(method))
-
-	if err := node.sched.DqQueue.Enqueue(qt); err != nil {
-		mlog.Warn(ctx,
-			rpcFailedToEnqueue(method),
-			mlog.Err(err),
-		)
-
-		return &milvuspb.SearchResults{
-			Status: merr.Status(err),
-		}, false, false, nil
-	}
-	tr.CtxRecord(ctx, "hybrid search request enqueue")
-
-	mlog.Debug(ctx,
-		rpcEnqueued(method),
-		mlog.Uint64("timestamp", qt.Base.Timestamp),
-	)
-
-	waitErr := qt.WaitToFinish()
-	if waitErr != nil {
-		mlog.Warn(ctx,
-			rpcFailedToWaitToFinish(method),
-			mlog.Err(waitErr),
-		)
-
-		return &milvuspb.SearchResults{
-			Status: merr.Status(waitErr),
-		}, false, false, waitErr
-	}
-
-	span := tr.CtxRecord(ctx, "wait hybrid search result")
-	nodeID := paramtable.GetStringNodeID()
-	dbName := request.DbName
-	collectionName := request.CollectionName
-	metrics.ProxyWaitForSearchResultLatency.WithLabelValues(
-		nodeID,
-		metrics.HybridSearchLabel,
-	).Observe(float64(span.Milliseconds()))
-
-	tr.CtxRecord(ctx, "wait hybrid search result")
-	mlog.Debug(ctx, rpcDone(method))
-
-	metrics.ProxySearchVectors.
-		WithLabelValues(nodeID, dbName, collectionName, extension.QueryResourceGroupFromContext(ctx)).
-		Add(float64(len(request.GetRequests()) * int(qt.GetNq())))
-
-	searchDur := tr.ElapseSpan().Milliseconds()
-	metrics.ProxySQLatency.WithLabelValues(
-		nodeID,
-		metrics.HybridSearchLabel,
-		dbName,
-		collectionName,
-		extension.QueryResourceGroupFromContext(ctx),
-	).Observe(float64(searchDur))
-
-	if Params.QueryNodeCfg.StorageUsageTrackingEnabled.GetAsBool() {
-		metrics.ProxyScannedRemoteMB.WithLabelValues(
-			nodeID,
-			metrics.HybridSearchLabel,
-			dbName,
-			collectionName,
-		).Add(float64(qt.StorageCost().ScannedRemoteBytes) / 1024 / 1024)
-
-		metrics.ProxyScannedTotalMB.WithLabelValues(
-			nodeID,
-			metrics.HybridSearchLabel,
-			dbName,
-			collectionName,
-		).Add(float64(qt.StorageCost().ScannedTotalBytes) / 1024 / 1024)
-	}
-
-	if qt.Result() != nil {
-		SetStorageCost(qt.Result().GetStatus(), qt.StorageCost())
-	}
-	if qt.Result() != nil && reporting.reporter == nil {
-		sentSize := proto.Size(qt.Result())
-		username := GetCurUserFromContextOrDefault(ctx)
-		v := hookutil.GetExtension().Report(map[string]any{
-			hookutil.OpTypeKey:          hookutil.OpTypeHybridSearch,
-			hookutil.DatabaseKey:        dbName,
-			hookutil.UsernameKey:        username,
-			hookutil.ResultDataSizeKey:  sentSize,
-			hookutil.RelatedDataSizeKey: qt.RelatedDataSize(),
-			hookutil.RelatedCntKey:      qt.Result().GetResults().GetAllSearchCount(),
-		})
-		SetReportValue(qt.Result().GetStatus(), v)
-		if merr.Ok(qt.Result().GetStatus()) {
-			metrics.ProxyReportValue.WithLabelValues(nodeID, hookutil.OpTypeHybridSearch, dbName, username).Add(float64(v))
+		tr := timerecord.NewTimeRecorder(method)
+		ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "Proxy-"+method)
+		defer sp.End()
+		mlog.Debug(ctx, rpcReceived(method))
+		if err := node.sched.DqQueue.Enqueue(qt); err != nil {
+			mlog.Warn(ctx, rpcFailedToEnqueue(method), mlog.Err(err))
+			return err
 		}
-	}
-	if usage != nil && qt.Result() != nil {
-		usage.SetResultSchema(qt.ResultSchema())
-	}
-	succeeded = true
-	return qt.Result(), qt.ResultSizeInsufficient(), qt.IsTopkReduce(), nil
-}
-
-func adjustSearchResultsForNullVectors(results *milvuspb.SearchResults, validData []bool) {
-	resultData := results.Results
-	count := int64(len(validData))
-	resultData.NumQueries = count
-
-	newTopks := make([]int64, count)
-	resultIdx := 0
-	for i, isValid := range validData {
-		if !isValid {
-			newTopks[i] = 0
-		} else {
-			newTopks[i] = resultData.Topks[resultIdx]
-			resultIdx++
+		tr.CtxRecord(ctx, "search request enqueue")
+		mlog.Debug(ctx, rpcEnqueued(method))
+		err := qt.WaitToFinish()
+		// Fallback or ground truth can fail after earlier pages completed.
+		// A canceled wait may return before the worker publishes its results.
+		if reporting.reporter == nil && qt.Ctx().Err() == nil {
+			for _, page := range []*frame.SearchPageStats{qt.Discarded.Optimized, qt.Discarded.Primary} {
+				if page != nil {
+					reportSearchPage(ctx, op, request.GetDbName(), *page, nil)
+				}
+			}
 		}
-	}
-	resultData.Topks = newTopks
-}
-
-// validateIDsType validates that the IDs type matches the primary key field type
-func validateIDsType(pkField *schemapb.FieldSchema, ids *schemapb.IDs) error {
-	if ids == nil {
-		return nil
-	}
-
-	pkType := pkField.GetDataType()
-	switch pkType {
-	case schemapb.DataType_Int64:
-		if ids.GetIntId() == nil {
-			return merr.WrapErrParameterInvalid("int64 IDs", "got other type",
-				"primary key is int64, but IDs type mismatch")
-		}
-	case schemapb.DataType_VarChar:
-		if ids.GetStrId() == nil {
-			return merr.WrapErrParameterInvalid("string IDs", "got other type",
-				"primary key is varchar, but IDs type mismatch")
-		}
-	default:
-		return merr.WrapErrParameterInvalid("int64 or varchar", pkType.String(),
-			fmt.Sprintf("unsupported primary key type: %s", pkType.String()))
-	}
-
-	return nil
-}
-
-type searchByPKPreflight struct {
-	collectionInfo *collectionInfo
-}
-
-func (node *Proxy) preflightSearchByPK(ctx context.Context, request *milvuspb.SearchRequest) (*searchByPKPreflight, error) {
-	ids := request.GetIds()
-	if ids == nil || typeutil.GetSizeOfIDs(ids) == 0 {
-		return nil, nil
-	}
-	if err := common.CheckNamespaceUnsupported(request.Namespace); err != nil {
-		return nil, err
-	}
-	if len(request.GetSubReqs()) > 0 {
-		return nil, merr.WrapErrParameterInvalidMsg("search by IDs is not supported for hybrid search")
-	}
-
-	// Pin collection identity before validating request-sized ID input.
-	collectionInfo, err := node.GetMetaCache().GetCollectionInfo(ctx,
-		request.GetDbName(), request.GetCollectionName(), 0)
-	if err != nil {
-		return nil, err
-	}
-	if requestedCollectionID, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(CollectionID, request.SearchParams); ok {
-		requestedID, err := strconv.ParseInt(requestedCollectionID, 0, 64)
 		if err != nil {
-			return nil, merr.WrapErrParameterInvalid("int value for collection_id", requestedCollectionID,
-				"value for collection id is invalid")
+			mlog.Warn(ctx, rpcFailedToWaitToFinish(method), mlog.Err(err))
+			return err
 		}
-		if requestedID != collectionInfo.CollID {
-			return nil, merr.WrapErrParameterInvalidMsg(
-				"collection id %d is not consistent with resolved collection %d", requestedID, collectionInfo.CollID)
+		if qt.Result() == nil {
+			// An all-null PK lookup completed without a physical ANN page.
+			return nil
 		}
-	}
-	return &searchByPKPreflight{
-		collectionInfo: collectionInfo,
-	}, nil
-}
-
-func (node *Proxy) prepareSearchByPKAttempt(ctx context.Context, request *milvuspb.SearchRequest) (*milvuspb.SearchRequest, *searchByPKPreflight, error) {
-	preflight, err := node.preflightSearchByPK(ctx, request)
-	if err != nil || preflight == nil {
-		return request, preflight, err
-	}
-	return proto.CloneOf(request), preflight, nil
-}
-
-// transformSearchByPK rewrites an ID search after its non-mutating preflight.
-func (node *Proxy) transformSearchByPK(ctx context.Context, request *milvuspb.SearchRequest, preflight *searchByPKPreflight) ([]bool, error) {
-	if preflight == nil {
-		return nil, nil
-	}
-	ids := request.GetIds()
-	collectionInfo := preflight.collectionInfo
-
-	// Keep the internal Query and final Search on the collection resolved during
-	// preflight, even if the input alias is repointed.
-	collectionID := strconv.FormatInt(collectionInfo.CollID, 10)
-	if _, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(CollectionID, request.SearchParams); !ok {
-		request.SearchParams = append(request.SearchParams, &commonpb.KeyValuePair{Key: CollectionID, Value: collectionID})
-	}
-	if collectionInfo.DBName != "" {
-		request.DbName = collectionInfo.DBName
-	}
-	request.CollectionName = collectionInfo.Schema.GetName()
-
-	// Check for duplicate IDs (fail fast before query)
-	inputIDsCount := typeutil.GetSizeOfIDs(ids)
-	checker, err := typeutil.NewIDsChecker(ids)
-	if err != nil {
-		return nil, err
-	}
-	if checker.Size() != inputIDsCount {
-		return nil, merr.WrapErrParameterInvalidMsg("duplicate IDs found in search request")
-	}
-
-	// Get anns_field from search params, or infer from schema if only one vector field exists
-	annsFieldName, err := funcutil.GetAttrByKeyFromRepeatedKV(AnnsFieldKey, request.SearchParams)
-	if err != nil || annsFieldName == "" {
-		vecFields := typeutil.GetVectorFieldSchemas(collectionInfo.Schema.CollectionSchema)
-		if len(vecFields) == 0 {
-			return nil, merr.WrapErrParameterInvalidMsg("collection %s has no vector field, search is not supported", request.GetCollectionName())
+		span := tr.CtxRecord(ctx, "wait search result")
+		nodeID, dbName, collectionName := paramtable.GetStringNodeID(), request.GetDbName(), request.GetCollectionName()
+		metrics.ProxyWaitForSearchResultLatency.WithLabelValues(nodeID, label).Observe(float64(span.Milliseconds()))
+		mlog.Debug(ctx, rpcDone(method))
+		nq, totalNQ := qt.GetNq(), qt.GetNq()
+		// Search-by-PK expands the response to the original request count.
+		// Only compacted, non-null vectors contributed to the physical scan.
+		if hybrid != nil {
+			nq = int64(len(hybrid.GetRequests())) * qt.GetNq()
+			totalNQ = 0
+			for _, sub := range hybrid.GetRequests() {
+				totalNQ += sub.GetNq()
+			}
 		}
-		if enableMultipleVectorFields && len(vecFields) > 1 {
-			return nil, merr.WrapErrParameterInvalid("valid anns_field in search_params", "missing",
-				"multiple vector fields exist, please specify anns_field in search_params")
+		metrics.ProxySearchVectors.WithLabelValues(nodeID, dbName, collectionName, extension.QueryResourceGroupFromContext(ctx)).Add(float64(nq))
+		searchDur := tr.ElapseSpan().Milliseconds()
+		metrics.ProxySQLatency.WithLabelValues(
+			nodeID,
+			label,
+			dbName,
+			collectionName,
+			extension.QueryResourceGroupFromContext(ctx),
+		).Observe(float64(searchDur))
+
+		if Params.QueryNodeCfg.StorageUsageTrackingEnabled.GetAsBool() {
+			metrics.ProxyScannedRemoteMB.WithLabelValues(
+				nodeID,
+				label,
+				dbName,
+				collectionName,
+			).Add(float64(qt.StorageCost().ScannedRemoteBytes) / 1024 / 1024)
+
+			metrics.ProxyScannedTotalMB.WithLabelValues(
+				nodeID,
+				label,
+				dbName,
+				collectionName,
+			).Add(float64(qt.StorageCost().ScannedTotalBytes) / 1024 / 1024)
 		}
-		annsFieldName = vecFields[0].Name
-	}
 
-	annField := typeutil.GetFieldByName(collectionInfo.Schema.CollectionSchema, annsFieldName)
-	if annField == nil {
-		// annsFieldName comes from the user's search request; a missing field is
-		// the user's input error.
-		return nil, merr.WrapErrAsInputError(merr.WrapErrFieldNotFound(annsFieldName, "vector field not found in schema"))
-	}
-
-	if annField.GetDataType() == schemapb.DataType_ArrayOfVector {
-		return nil, merr.WrapErrParameterInvalidMsg("array of vector is not supported for search by IDs")
-	}
-
-	// Check if this is a BM25 function-based search
-	bm25Function, isBM25Search := getBM25FunctionOfAnnsField(annField.GetFieldID(), collectionInfo.Schema.Functions)
-
-	// For BM25 search, we need to fetch text field; for vector search, we need vector field
-	var fieldToFetch string
-	if isBM25Search {
-		// BM25 search: fetch the input text field of the BM25 function
-		if len(bm25Function.InputFieldNames) == 0 {
-			return nil, merr.WrapErrParameterInvalidMsg("BM25 function has no input field")
+		SetStorageCost(qt.Result().GetStatus(), qt.StorageCost())
+		if reporting.reporter == nil {
+			reportSearchPage(ctx, op, dbName, frame.SearchPageStats{
+				ResultDataSize:  proto.Size(qt.Result()),
+				RelatedDataSize: qt.RelatedDataSize(),
+				AllSearchCount:  qt.Result().GetResults().GetAllSearchCount(),
+			}, qt.Result().GetStatus())
+			if truth := qt.Discarded.GroundTruth; truth != nil {
+				reportSearchPage(ctx, op, dbName, *truth, nil)
+			}
 		}
-		fieldToFetch = bm25Function.InputFieldNames[0]
-	} else {
-		// Vector search: validate and fetch the vector field
-		if !typeutil.IsVectorType(annField.GetDataType()) {
-			return nil, merr.WrapErrParameterInvalidMsg("field (%s) to search is not of vector data type", annsFieldName)
+
+		elapsed := tr.ElapseSpan()
+		if elapsed/time.Duration(max(1, totalNQ)) >= paramtable.Get().ProxyCfg.SlowQuerySpanInSeconds.GetAsDuration(time.Second) {
+			mlog.Info(ctx, rpcSlow(method), mlog.Uint64("guarantee_timestamp", qt.GetGuaranteeTimestamp()), mlog.Int64("nq", totalNQ),
+				mlog.Duration("duration", elapsed), mlog.Duration("durationPerNq", elapsed/time.Duration(max(1, totalNQ))),
+				mlog.Stringer("consistency_level", accesslog.NewConsistencyLevelHelper(ctx, request)))
+			if node.slowQueries != nil {
+				user, _ := GetCurUserFromContext(ctx)
+				node.slowQueries.Add(qt.ID(), metricsinfo.NewSlowQueryWithSearchRequest(request, user, elapsed, sp.SpanContext().TraceID().String()))
+			}
+			metrics.ProxySlowQueryCount.WithLabelValues(nodeID, label).Inc()
 		}
-		fieldToFetch = annsFieldName
-	}
-
-	// Get primary key field
-	pkField, err := collectionInfo.Schema.GetPkField()
-	if err != nil {
-		return nil, err
-	}
-
-	// Validate IDs type matches primary key type
-	if err := validateIDsType(pkField, ids); err != nil {
-		return nil, err
-	}
-
-	// Create requery plan using IDs (no expr parsing overhead)
-	plan := planparserv2.CreateRequeryPlan(pkField, ids)
-
-	// Search by primary keys uses an internal Query to fetch the input vectors.
-
-	// Build query request to fetch data by IDs
-	// For BM25: fetch text field; for vector search: fetch vector field
-	queryReq := &milvuspb.QueryRequest{
-		Base:                  request.Base,
-		DbName:                request.DbName,
-		CollectionName:        request.CollectionName,
-		QueryParams:           []*commonpb.KeyValuePair{{Key: CollectionID, Value: collectionID}},
-		OutputFields:          []string{pkField.GetName(), fieldToFetch},
-		PartitionNames:        request.PartitionNames,
-		TravelTimestamp:       request.TravelTimestamp,
-		GuaranteeTimestamp:    request.GuaranteeTimestamp,
-		ConsistencyLevel:      request.ConsistencyLevel,
-		UseDefaultConsistency: request.UseDefaultConsistency,
-	}
-
-	// Create queryTask to execute the retrieval
-	qt := NewQueryTask(ctx, node, queryReq, plan, &internalpb.RetrieveRequest{
-		Base: commonpbutil.NewMsgBase(
-			commonpbutil.WithMsgType(commonpb.MsgType_Retrieve),
-			commonpbutil.WithSourceID(paramtable.GetNodeID()),
-		),
-		ReqID:            paramtable.GetNodeID(),
-		ConsistencyLevel: request.ConsistencyLevel,
-		QueryLabel:       metrics.QueryLabel,
-	}, node.GetMetaCache(), paramtable.Get().ProxyCfg.MustUsePartitionKey.GetAsBool())
-	qt.BindReadSchema(collectionInfo.CollID, collectionInfo.Schema)
-	// The user issued a search, and the search path already counted it; this
-	// retrieval is how the Proxy serves it.
-	qt.MarkInternal()
-
-	// Execute query
-	queryResult, _, err := node.query(ctx, qt, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	if !merr.Ok(queryResult.GetStatus()) {
-		return nil, merr.Error(queryResult.GetStatus())
-	}
-
-	// Extract primary key field to check result count
-	pkFieldData := lo.FindOrElse(queryResult.GetFieldsData(), nil, func(f *schemapb.FieldData) bool {
-		return f.GetFieldName() == pkField.GetName()
+		return nil
 	})
-
-	if pkFieldData == nil {
-		return nil, merr.WrapErrFieldNotFound(pkField.GetName(), "primary key field not found in query result")
-	}
-
-	// Check if the returned pk count matches the input IDs count
-	returnedPKCount := typeutil.GetPKSize(pkFieldData)
-	if returnedPKCount != inputIDsCount {
-		// Find which IDs are missing
-		returnedPKSet := make(map[interface{}]struct{})
-		switch pkFieldData.GetType() {
-		case schemapb.DataType_Int64:
-			for _, pk := range pkFieldData.GetScalars().GetLongData().GetData() {
-				returnedPKSet[pk] = struct{}{}
-			}
-		case schemapb.DataType_VarChar:
-			for _, pk := range pkFieldData.GetScalars().GetStringData().GetData() {
-				returnedPKSet[pk] = struct{}{}
-			}
-		}
-
-		var missingIDs []interface{}
-		switch ids.GetIdField().(type) {
-		case *schemapb.IDs_IntId:
-			for _, id := range ids.GetIntId().GetData() {
-				if _, exists := returnedPKSet[id]; !exists {
-					missingIDs = append(missingIDs, id)
-				}
-			}
-		case *schemapb.IDs_StrId:
-			for _, id := range ids.GetStrId().GetData() {
-				if _, exists := returnedPKSet[id]; !exists {
-					missingIDs = append(missingIDs, id)
-				}
-			}
-		}
-
-		return nil, merr.WrapErrParameterInvalidMsg(
-			fmt.Sprintf("some of the provided primary key IDs do not exist: missing IDs = %v", missingIDs))
-	}
-
-	// The query pipeline merges per-segment results by primary key ascending
-	// (queryutil.NewSortAndCheckPKOperator), while search treats the Nq
-	// dimension positionally: result block N belongs to ids[N]. Reorder the
-	// rows into the requested ID order first, so both the vectors packed into
-	// the placeholder group and the validData returned below follow it.
-	pkOffset := make(map[any]int, returnedPKCount)
-	pkItr := typeutil.GetDataIterator(pkFieldData)
-	for i := 0; i < returnedPKCount; i++ {
-		pkOffset[pkItr(i)] = i
-	}
-	orderedFieldsData, err := PickFieldData(ids, pkOffset, queryResult.GetFieldsData(),
-		collectionInfo.Schema.CollectionSchema, collectionInfo.CollID)
 	if err != nil {
-		return nil, err
+		return &milvuspb.SearchResults{Status: merr.Status(err)}
 	}
-
-	// Extract the field data from query result
-	// For BM25: extract text field; for vector search: extract vector field
-	fieldData := lo.FindOrElse(orderedFieldsData, nil, func(f *schemapb.FieldData) bool {
-		return f.GetFieldName() == fieldToFetch || f.GetType() == schemapb.DataType_ArrayOfStruct
-	})
-
-	if fieldData == nil {
-		return nil, merr.WrapErrFieldNotFound(fieldToFetch, "field not found in query result")
-	}
-
-	// validData is per requested ID: one entry per row, in request order.
-	validData := typeutil.GetFieldDataValidData(fieldData)
-
-	// The placeholder group must hold only the rows that can be searched, one
-	// per true entry of validData, since adjustSearchResultsForNullVectors
-	// re-expands the result blocks from that count. A nullable vector column
-	// already carries no payload for a null row, but a nullable scalar column
-	// keeps a zero-value slot for it, so the BM25 text has to be compacted here
-	// or a null row would be searched as an empty string and shift every
-	// following result block by one.
-	if isBM25Search && len(validData) > 0 {
-		strs := fieldData.GetScalars().GetStringData().GetData()
-		compact := make([]string, 0, len(strs))
-		for i, str := range strs {
-			if validData[i] {
-				compact = append(compact, str)
-			}
-		}
-		fieldData = &schemapb.FieldData{
-			FieldName: fieldData.GetFieldName(),
-			FieldId:   fieldData.GetFieldId(),
-			Type:      fieldData.GetType(),
-			Field: &schemapb.FieldData_Scalars{
-				Scalars: &schemapb.ScalarField{
-					Data: &schemapb.ScalarField_StringData{
-						StringData: &schemapb.StringArray{Data: compact},
-					},
-				},
-			},
-		}
-	}
-
-	// For BM25: converts VarChar to VarChar placeholder (text input for BM25 function)
-	// For vector search: converts vector to vector placeholder
-	placeholderBytes, vectorCount, err := funcutil.FieldDataToPlaceholderGroupBytesWithCount(fieldData)
-	if err != nil {
-		return nil, err
-	}
-
-	request.Nq = int64(vectorCount)
-
-	// Transform request: replace IDs with PlaceholderGroup
-	// Now the request is ready for normal search pipeline
-	request.SearchInput = &milvuspb.SearchRequest_PlaceholderGroup{
-		PlaceholderGroup: placeholderBytes,
-	}
-
-	return validData, nil
+	return task.Result()
 }
 
 // Flush notify data nodes to persist the data of collection.
@@ -3548,25 +2887,9 @@ func (node *Proxy) Flush(ctx context.Context, request *milvuspb.FlushRequest) (*
 	return ft.Result(), nil
 }
 
-// ExecuteQuery implements taskmodel.QueryRunner. It is the single seam through
-// which requery operators in the extracted task packages execute a query task
-// on the composition root; the concrete task type is asserted here because
-// root imports the concrete packages, not the reverse.
-func (node *Proxy) ExecuteQuery(ctx context.Context, qt taskmodel.Task, sp trace.Span) (*milvuspb.QueryResults, segcore.StorageCost, error) {
-	queryTask, ok := qt.(*queryTask)
-	if !ok {
-		return nil, segcore.StorageCost{}, merr.WrapErrServiceInternalMsg("query task of unexpected type: %T", qt)
-	}
-	return node.query(ctx, queryTask, sp)
-}
-
 // Query get the records by primary keys.
 func (node *Proxy) query(ctx context.Context, qt *queryTask, sp trace.Span) (*milvuspb.QueryResults, segcore.StorageCost, error) {
 	request := qt.Request()
-	usage := querymeter.SearchUsageFromContext(ctx)
-	if usage != nil {
-		qt.CollectQueryReadUsage = true
-	}
 	method := "Query"
 	queryLabel := qt.GetMetricLabel()
 	if sp != nil {
@@ -3586,7 +2909,7 @@ func (node *Proxy) query(ctx context.Context, qt *queryTask, sp trace.Span) (*mi
 		mlog.Uint64("travel_timestamp", request.TravelTimestamp),
 	)
 
-	tr := timerecord.NewTimeRecorder(method)
+	var tr *timerecord.TimeRecorder
 
 	succeeded := false
 	defer func() {
@@ -3620,21 +2943,23 @@ func (node *Proxy) query(ctx context.Context, qt *queryTask, sp trace.Span) (*mi
 		}
 	}()
 
-	if err := node.sched.DqQueue.Enqueue(qt); err != nil {
-		mlog.Warn(ctx,
-			rpcFailedToEnqueue(method),
-			mlog.Err(err),
-		)
-
-		return &milvuspb.QueryResults{
-			Status: merr.Status(err),
-		}, segcore.StorageCost{}, nil
-	}
-	tr.CtxRecord(ctx, "query request enqueue")
-
-	mlog.Debug(ctx, rpcEnqueued(method))
-
-	if err := qt.WaitToFinish(); err != nil {
+	admissionFailed := false
+	err := qt.Run(ctx, func(attempt taskmodel.Task) error {
+		// SQL and slow-query timers describe only the admitted attempt.
+		tr = timerecord.NewTimeRecorder(method)
+		if err := node.sched.DqQueue.Enqueue(attempt); err != nil {
+			admissionFailed = true
+			mlog.Warn(ctx, rpcFailedToEnqueue(method), mlog.Err(err))
+			return err
+		}
+		tr.CtxRecord(ctx, "query request enqueue")
+		mlog.Debug(ctx, rpcEnqueued(method))
+		return attempt.WaitToFinish()
+	})
+	if err != nil {
+		if admissionFailed {
+			return &milvuspb.QueryResults{Status: merr.Status(err)}, segcore.StorageCost{}, nil
+		}
 		mlog.Warn(ctx,
 			rpcFailedToWaitToFinish(method),
 			mlog.Err(err))
@@ -3644,27 +2969,19 @@ func (node *Proxy) query(ctx context.Context, qt *queryTask, sp trace.Span) (*mi
 		}, segcore.StorageCost{}, err
 	}
 
-	if !qt.ReQuery() {
-		span := tr.CtxRecord(ctx, "wait query result")
-		metrics.ProxyWaitForSearchResultLatency.WithLabelValues(
-			strconv.FormatInt(paramtable.GetNodeID(), 10),
-			queryLabel,
-		).Observe(float64(span.Milliseconds()))
+	span := tr.CtxRecord(ctx, "wait query result")
+	metrics.ProxyWaitForSearchResultLatency.WithLabelValues(
+		strconv.FormatInt(paramtable.GetNodeID(), 10),
+		queryLabel,
+	).Observe(float64(span.Milliseconds()))
 
-		metrics.ProxySQLatency.WithLabelValues(
-			strconv.FormatInt(paramtable.GetNodeID(), 10),
-			queryLabel,
-			request.GetDbName(),
-			request.GetCollectionName(),
-			extension.QueryResourceGroupFromContext(ctx),
-		).Observe(float64(tr.ElapseSpan().Milliseconds()))
-	}
-
-	if usage != nil && merr.Ok(qt.Result().GetStatus()) {
-		if err := usage.AddRead(qt.ReadUsage()); err != nil {
-			return &milvuspb.QueryResults{Status: merr.Status(err)}, segcore.StorageCost{}, err
-		}
-	}
+	metrics.ProxySQLatency.WithLabelValues(
+		strconv.FormatInt(paramtable.GetNodeID(), 10),
+		queryLabel,
+		request.GetDbName(),
+		request.GetCollectionName(),
+		extension.QueryResourceGroupFromContext(ctx),
+	).Observe(float64(tr.ElapseSpan().Milliseconds()))
 	succeeded = true
 	return qt.Result(), qt.StorageCost(), nil
 }
@@ -3694,13 +3011,13 @@ func (node *Proxy) Query(ctx context.Context, request *milvuspb.QueryRequest) (r
 	rateCol.Add(internalpb.RateType_DQLQuery.String(), 1, subLabel)
 
 	reporting := node.requestUsage()
-	var result *milvuspb.QueryResults
-	var usageBytes querymeter.ReadBytes
-	err := node.retryDQL(ctx, request.GetDbName(), request.GetCollectionName(), request.GetQueryParams(), func(ctx context.Context) (bool, error) {
-		var err error
-		result, usageBytes, err = node.executeQuery(ctx, request, reporting)
-		return false, merr.CheckRPCCall(result, err)
-	})
+	accesslog.SetColdSearch(ctx, false)
+	if !Params.ProxyCfg.EnableAutoLoad.GetAsBool() {
+		setDQLPath(ctx, stage.PathDisabled)
+	}
+	result, usageBytes, err := node.executeQuery(ctx, request, reporting)
+	timing.Stop()
+	err = merr.CheckRPCCall(result, err)
 	if err != nil {
 		return &milvuspb.QueryResults{Status: finishRequest(ctx, entry, merr.Status(err))}, nil
 	}
@@ -3721,8 +3038,6 @@ func (node *Proxy) Query(ctx context.Context, request *milvuspb.QueryRequest) (r
 }
 
 func (node *Proxy) executeQuery(ctx context.Context, request *milvuspb.QueryRequest, reporting requestUsage) (*milvuspb.QueryResults, querymeter.ReadBytes, error) {
-	ctx, finishAttempt := extension.BeginDQLAttempt(ctx)
-	defer finishAttempt()
 	qt := NewQueryTask(ctx, node, request, nil, &internalpb.RetrieveRequest{
 		Base: commonpbutil.NewMsgBase(
 			commonpbutil.WithMsgType(commonpb.MsgType_Retrieve),

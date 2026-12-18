@@ -50,14 +50,15 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy"
 	"github.com/milvus-io/milvus/internal/proxy/accesslog"
 	"github.com/milvus-io/milvus/internal/proxy/dql"
+	"github.com/milvus-io/milvus/internal/proxy/internal/querytest"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
-	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/extension"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
@@ -340,14 +341,16 @@ func TestExecuteDQLRESTWritesSearchAccessLogs(t *testing.T) {
 	t.Cleanup(func() { hookutil.SetTestHook(hookutil.DefaultHook{}) })
 	var p *executeDQLHTTPProxy
 	p = newExecuteDQLHTTPProxy(t, nil, func(ctx context.Context, req *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
-		// Exercise the actual consistency selection and access-log update in
-		// SearchTask without starting QueryCoord or executing a shard search.
+		// Exercise the client binding and the task observer without a remote shard.
 		task := dql.NewSearchTask(ctx, p.Proxy, nil, req, false, false, timerecord.NewTimeRecorder("access-log-test"))
 		if err := task.OnEnqueue(); err != nil {
 			return nil, err
 		}
 		task.SetTs(tsoutil.ComposeTSByTime(time.Now()))
 		if err := task.PreExecute(ctx); err != nil {
+			return nil, err
+		}
+		if err := task.Execute(ctx); err != nil {
 			return nil, err
 		}
 		return successfulSearchResult(), nil
@@ -367,8 +370,13 @@ func TestExecuteDQLRESTWritesSearchAccessLogs(t *testing.T) {
 		collection.Schema, err = metacache.NewSchemaInfo(schema)
 		require.NoError(t, err)
 		collection.ConsistencyLevel = target.consistency
+		cache.SeedPartitionCacheForTest(int64(i+1), []*metacache.PartitionInfo{{Name: "_default", PartitionID: 10}}, false)
 	}
-	proxy.SetExecuteDQLSearchDependenciesForTest(p.Proxy, cache, nil)
+	viewCfg := p.ViewQueryClientConfig()
+	viewCfg.AutoLoader = nil
+	querytest.UseBatch(t)
+	client := (&querytest.Shards{}).Client(t, viewCfg)
+	proxy.SetExecuteDQLSearchDependenciesForTest(p.Proxy, cache, client)
 	handler := newExecuteDQLRESTHandler(p, accesslog.AccessLogMiddleware, httpserver.LoggerHandlerFunc())
 	payload := `{"requests":[
 		{"search":{"dbName":"catalog","collectionName":"papers","limit":1,"data":[[1,0]]}},
@@ -1225,29 +1233,6 @@ func TestExecuteDQLRESTRequestMetricsRecordRefusals(t *testing.T) {
 	}
 }
 
-type executeDQLTestViewClient struct {
-	queryclient.LegacyClient
-	searched chan *internalpb.SearchRequest
-}
-
-func (executeDQLTestViewClient) Close() {}
-
-func (c executeDQLTestViewClient) Legacy() queryclient.LegacyClient { return c }
-
-func (executeDQLTestViewClient) MaxRetries() int { return 1 }
-
-func (c executeDQLTestViewClient) Search(_ context.Context, req *queryclient.LegacySearchRequest) (*queryclient.LegacySearchResult, error) {
-	c.searched <- req.Req
-	return &queryclient.LegacySearchResult{Results: []*internalpb.SearchResults{{
-		Status:     merr.Success(),
-		MetricType: "L2",
-		ResultData: &schemapb.SearchResultData{
-			NumQueries: 2, TopK: 1, Topks: []int64{1, 1}, Scores: []float32{-0.5, -0.6},
-			Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{17, 18}}}},
-		},
-	}}}, nil
-}
-
 type pendingExecuteDQLTestQuery struct {
 	taskmodel.BaseTask
 	*taskmodel.TaskCondition
@@ -1308,7 +1293,21 @@ func TestExecuteDQLRESTRetriesFullDQLQueue(t *testing.T) {
 
 		p := proxy.NewExecuteDQLTestProxy(t, 1, 1)
 		searched := make(chan *internalpb.SearchRequest, 2)
-		sched := proxy.SetExecuteDQLSearchDependenciesForTest(p, cache, executeDQLTestViewClient{searched: searched})
+		querytest.UseBatch(t)
+		shards := &querytest.Shards{}
+		shards.Search = func(_ context.Context, req *viewpb.SearchOnViewRequest) (*internalpb.SearchResults, error) {
+			searched <- proto.CloneOf(req.GetLegacyReq())
+			return &internalpb.SearchResults{
+				Status:     merr.Success(),
+				MetricType: "L2",
+				ResultData: &schemapb.SearchResultData{
+					NumQueries: 2, TopK: 1, Topks: []int64{1, 1}, Scores: []float32{-0.5, -0.6},
+					Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{17, 18}}}},
+				},
+			}, nil
+		}
+		client := shards.Client(t, p.ViewQueryClientConfig())
+		sched := proxy.SetExecuteDQLSearchDependenciesForTest(p, cache, client)
 		started := make(chan struct{})
 		release := make(chan struct{})
 		releaseQueries := sync.OnceFunc(func() { close(release) })

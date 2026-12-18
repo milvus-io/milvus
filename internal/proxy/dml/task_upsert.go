@@ -29,19 +29,17 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
-	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/internal/proxy/channelmgr"
 	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/proxy/fieldvalidator"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
-	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/mq/msgstream"
-	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -258,130 +256,79 @@ func (it *UpsertTask) OnEnqueue() error {
 // backoff release the DML slot; each read and the subsequent mutation reacquire
 // a slot while retaining the same task state.
 func retrieveByPKs(ctx context.Context, t *UpsertTask, ids *schemapb.IDs, outputFields []string) (*milvuspb.QueryResults, segcore.StorageCost, error) {
-	queryRunner, ok := t.node.(taskmodel.QueryRunner)
-	if !ok {
-		return nil, segcore.StorageCost{}, merr.WrapErrServiceInternalMsg("host node does not implement QueryRunner")
+	client := dql.StandaloneQueryClient(t.node)
+	if client == nil {
+		return nil, segcore.StorageCost{}, merr.WrapErrServiceInternalMsg("view query client is not initialized")
 	}
-	var result *milvuspb.QueryResults
-	var storageCost segcore.StorageCost
-	err := queryRunner.RetryRead(ctx, t.req.GetDbName(), t.req.GetCollectionName(), func(ctx context.Context) error {
-		var err error
-		result, storageCost, err = retrieveByPKsOnce(ctx, queryRunner, t, ids, outputFields)
-		return err
-	})
-	return result, storageCost, err
+	if _, err := typeutil.GetPrimaryFieldSchema(t.schema.CollectionSchema); err != nil {
+		return nil, segcore.StorageCost{}, err
+	}
+	req := &queryclient.QueryRequest{
+		ReadRequest: queryclient.ReadRequest{
+			DBName: t.req.GetDbName(), CollectionName: t.collectionName, CollectionID: t.collectionID, OutputFields: outputFields,
+			Time:             queryclient.TimeSpec{ConsistencySpec: queryclient.ConsistencySpec{Level: commonpb.ConsistencyLevel_Strong}},
+			CollectReadUsage: t.queryUsage != nil,
+			Admission:        newDMLSlotAdmission(),
+			Wire:             queryclient.WireOptions{MeasureReturnedBytes: t.queryUsage != nil && t.req.GetPartialUpdate()},
+		},
+		Purpose: queryclient.UpsertRead, IDs: ids, Limit: typeutil.Unlimited,
+		ValidateReadSchema: func(read *schemaInfo) error { return t.upsertReadSchema(read, outputFields) },
+	}
+	req.Username, _ = dql.GetCurUserFromContext(ctx)
+	if !t.partitionKeyMode {
+		name := t.upsertMsg.DeleteMsg.PartitionName
+		if err := dql.ValidatePartitionTag(name, true); err != nil {
+			return nil, segcore.StorageCost{}, err
+		}
+		req.PartitionNames = []string{name}
+	}
+	if condition := t.req.GetWriteCondition(); t.queryUsage != nil && condition != nil {
+		req.ReadFields = []string{condition.GetField()}
+	}
+	ctx, span := otel.Tracer(typeutil.ProxyRole).Start(ctx, "Proxy-Upsert-retrieveByPKs")
+	defer span.End()
+	response, err := client.Query(ctx, req)
+	if err != nil && response == nil {
+		return nil, segcore.StorageCost{}, err
+	}
+	if err := merr.CheckRPCCall(response.Result, err); err != nil {
+		return nil, response.ScanCost, err
+	}
+	if t.queryUsage != nil {
+		// Measure inherited values on the completed lookup, before the merge.
+		if err := t.queryUsage.AddWithReturnedBytes(response.ReadUsage, response.ReturnedBytes); err != nil {
+			return nil, response.ScanCost, err
+		}
+	}
+	if t.req.GetPartialUpdate() {
+		if err := t.bindPartialUpdateReadTimestamps(response.ChannelSnapshots); err != nil {
+			return nil, response.ScanCost, err
+		}
+	}
+	return response.Result, response.ScanCost, nil
 }
 
-func retrieveByPKsOnce(ctx context.Context, queryRunner taskmodel.QueryRunner, t *UpsertTask, ids *schemapb.IDs, outputFields []string) (*milvuspb.QueryResults, segcore.StorageCost, error) {
-	log := mlog.With(mlog.String("collectionName", t.req.GetCollectionName()))
-	readSchema, err := t.upsertReadSchema(ctx, outputFields)
-	if err != nil {
-		return nil, segcore.StorageCost{}, err
-	}
-	// Both modes use normal Strong queries; only Partial Upsert needs the
-	// executed channel snapshots for its CAS proof.
-	var channelReadTs *typeutil.ConcurrentMap[string, uint64]
-	if t.req.GetPartialUpdate() {
-		channelReadTs = typeutil.NewConcurrentMap[string, uint64]()
-	}
-	queryReq := &milvuspb.QueryRequest{
-		Base: &commonpb.MsgBase{
-			MsgType: commonpb.MsgType_Retrieve,
-		},
-		DbName:         t.req.GetDbName(),
-		CollectionName: t.collectionName,
-		QueryParams: []*commonpb.KeyValuePair{{
-			Key: dql.CollectionID, Value: strconv.FormatInt(t.collectionID, 10),
-		}},
-		ConsistencyLevel:      commonpb.ConsistencyLevel_Strong,
-		NotReturnAllMeta:      false,
-		OutputFields:          outputFields,
-		UseDefaultConsistency: false,
-		GuaranteeTimestamp:    0,
-	}
-	pkField, err := typeutil.GetPrimaryFieldSchema(t.schema.CollectionSchema)
-	if err != nil {
-		return nil, segcore.StorageCost{}, err
-	}
+// Each upsert owns one serial admission. RunDMLReadRetry releases the
+// parent slot around the loop and lends it back only while read runs.
+type dmlSlotAdmission struct {
+	withSlot func(context.Context) error
+	read     func(context.Context) error
+}
 
-	var partitionIDs []int64
-	if t.partitionKeyMode {
-		// multi entities with same pk and diff partition keys may be hashed to multi physical partitions
-		// if deleteMsg.partitionID = common.InvalidPartition,
-		// all segments with this pk under the collection will have the delete record
-		partitionIDs = []int64{common.AllPartitionsID}
-		queryReq.PartitionNames = []string{}
-	} else {
-		// partition name could be defaultPartitionName or name specified by sdk
-		partName := t.upsertMsg.DeleteMsg.PartitionName
-		if err := dql.ValidatePartitionTag(partName, true); err != nil {
-			log.Warn(ctx, "Invalid partition name", mlog.String("partitionName", partName), mlog.Err(err))
-			return nil, segcore.StorageCost{}, err
-		}
-		partID, err := t.GetMetaCache().GetPartitionID(ctx, t.req.GetDbName(), t.collectionName, partName)
-		if err != nil {
-			log.Warn(ctx, "Failed to get partition id", mlog.String("partitionName", partName), mlog.Err(err))
-			return nil, segcore.StorageCost{}, err
-		}
-		partitionIDs = []int64{partID}
-		queryReq.PartitionNames = []string{partName}
-	}
+func newDMLSlotAdmission() queryclient.Admission {
+	return &dmlSlotAdmission{}
+}
 
-	plan := planparserv2.CreateRequeryPlan(pkField, ids)
-	qt := dql.NewQueryTask(t.ctx, t.node, queryReq, plan, &internalpb.RetrieveRequest{
-		Base: commonpbutil.NewMsgBase(
-			commonpbutil.WithMsgType(commonpb.MsgType_Retrieve),
-			commonpbutil.WithSourceID(paramtable.GetNodeID()),
-		),
-		ReqID:            paramtable.GetNodeID(),
-		PartitionIDs:     partitionIDs,
-		ConsistencyLevel: commonpb.ConsistencyLevel_Strong,
-		MvccTimestamp:    0,
-		QueryLabel:       metrics.UpsertQueryLabel,
-	}, t.GetMetaCache(), false)
-	if t.queryUsage != nil {
-		qt.CollectQueryReadUsage = true
-		if condition := t.req.GetWriteCondition(); condition != nil {
-			// The version comparison in Proxy reads a separate source column.
-			field, err := readSchema.SchemaHelper.GetFieldFromName(condition.GetField())
-			if err != nil {
-				return nil, segcore.StorageCost{}, merr.WrapErrServiceInternalMsg("missing conditional upsert read field %q", condition.GetField())
-			}
-			qt.QueryReadFieldIds = []int64{field.GetFieldID()}
-		}
-	}
-	qt.BindReadSchema(t.collectionID, readSchema)
-	qt.SetActualChannelsMvcc(channelReadTs)
-	// The user issued an upsert, not a query: this retrieval reads the rows
-	// the upsert replaces and must not move the query feature counters.
-	qt.MarkInternal()
-	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "Proxy-Upsert-retrieveByPKs")
-	defer func() {
-		sp.End()
-	}()
-	queryResult, storageCost, err := queryRunner.ExecuteQuery(ctx, qt, sp)
-	if err := merr.CheckRPCCall(queryResult, err); err != nil {
-		return nil, storageCost, err
-	}
-	if t.queryUsage != nil {
-		var returnedBytes uint64
-		if t.req.GetPartialUpdate() {
-			// Count the old values in the completed lookup before the merge modifies them.
-			returnedBytes, err = storage.LogicalQueryResultBytes(queryResult, readSchema.CollectionSchema)
-			if err != nil {
-				return nil, storageCost, err
-			}
-		}
-		if err := t.queryUsage.AddWithReturnedBytes(qt.ReadUsage(), returnedBytes); err != nil {
-			return nil, storageCost, err
-		}
-	}
-	if t.req.GetPartialUpdate() {
-		if err := t.bindPartialUpdateReadTimestamps(channelReadTs); err != nil {
-			return nil, storageCost, err
-		}
-	}
-	return queryResult, storageCost, err
+func (a *dmlSlotAdmission) AcquireLoop(ctx context.Context, loop func(context.Context) error) error {
+	return taskmodel.RunDMLReadRetry(ctx, func(ctx context.Context, withSlot func(context.Context) error) error {
+		a.withSlot = withSlot
+		return loop(ctx)
+	}, func(ctx context.Context) error { return a.read(ctx) })
+}
+
+func (a *dmlSlotAdmission) AcquireAttempt(ctx context.Context, run func(context.Context) error) error {
+	a.read = run
+	return a.withSlot(ctx)
 }
 
 // prepareUpsert prepares function outputs and shares read-based preparation

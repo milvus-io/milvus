@@ -34,7 +34,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
-	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 )
 
 func namespaceRejectionTestSchema() *schemapb.CollectionSchema {
@@ -122,7 +121,6 @@ func TestSearchTaskPreExecuteRejectsNamespace(t *testing.T) {
 				Base: &commonpb.MsgBase{Timestamp: 200},
 			},
 			request: req,
-			tr:      timerecord.NewTimeRecorder("ns-reject-test"),
 		}
 	}
 

@@ -117,7 +117,7 @@ type Proxy struct {
 	resourceManager resource.Manager
 
 	// query view
-	viewQueryClient queryclient.Client
+	viewQueryClient queryclient.ViewQueryClient
 
 	// delete rate limiter
 	enableComplexDeleteLimit bool
@@ -132,8 +132,7 @@ type Proxy struct {
 // Compile-time assertions that *Proxy satisfies the task-model contracts the
 // extracted task packages consume through the composition root.
 var (
-	_ taskmodel.TaskNode    = (*Proxy)(nil)
-	_ taskmodel.QueryRunner = (*Proxy)(nil)
+	_ taskmodel.TaskNode = (*Proxy)(nil)
 )
 
 // NewProxy returns a Proxy struct.
@@ -496,7 +495,7 @@ func (node *Proxy) SetMixCoordClient(cli types.MixCoordClient) {
 	node.mixCoord = cli
 }
 
-func (node *Proxy) SetViewQueryClient(client queryclient.Client) {
+func (node *Proxy) SetViewQueryClient(client queryclient.ViewQueryClient) {
 	node.viewQueryClient = client
 }
 
@@ -523,4 +522,4 @@ func (node *Proxy) GetRateLimiter() (types.Limiter, error) {
 	return node.simpleLimiter, nil
 }
 
-func (node *Proxy) ViewQueryClient() queryclient.Client { return node.viewQueryClient }
+func (node *Proxy) ViewQueryClient() queryclient.ViewQueryClient { return node.viewQueryClient }

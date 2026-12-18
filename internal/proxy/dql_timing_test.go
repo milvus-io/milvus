@@ -91,8 +91,6 @@ func TestDQLPathKeepsColdestKnownObservation(t *testing.T) {
 
 func TestDQLRetryRecordsCoordPathAndReadiness(t *testing.T) {
 	enableAutoLoad(t)
-	cold := mockey.Mock((*Proxy).shouldLoadCollection).Return(true, nil).Build()
-	defer cold.UnPatch()
 	coord := mocks.NewMockMixCoordClient(t)
 	coord.EXPECT().EnsureCollectionReady(mock.Anything, mock.Anything).Return(
 		&commonpb.Status{ExtraInfo: map[string]string{stage.ReadinessPathKey: stage.PathUnloaded}}, nil).Once()
@@ -102,12 +100,12 @@ func TestDQLRetryRecordsCoordPathAndReadiness(t *testing.T) {
 	node.UpdateStateCode(commonpb.StateCode_Healthy)
 	ctx, timer := startDQL(context.Background(), "Search")
 	calls := 0
-	err := node.retryDQL(ctx, "db", "collection", nil, func(context.Context) (bool, error) {
+	err := exerciseSearchRecovery(ctx, t, node, true, "db", "collection", nil, func(context.Context) error {
 		calls++
 		if calls == 1 {
-			return false, merr.Wrap(merr.ErrQueryViewNotReady, "view replaced by balance")
+			return merr.Wrap(merr.ErrQueryViewNotReady, "view replaced by balance")
 		}
-		return false, nil
+		return nil
 	})
 	require.NoError(t, err)
 	require.Equal(t, 2, calls)
@@ -120,8 +118,6 @@ func TestDQLRetryRecordsCoordPathAndReadiness(t *testing.T) {
 
 func TestDQLAutoLoadRetryAccumulatesAttemptTiming(t *testing.T) {
 	enableAutoLoad(t)
-	cold := mockey.Mock((*Proxy).shouldLoadCollection).Return(true, nil).Build()
-	defer cold.UnPatch()
 	node := &Proxy{metaCache: mockSearchCollectionMeta(t, 100, []string{"v0"})}
 	node.UpdateStateCode(commonpb.StateCode_Healthy)
 	readinessCalls := 0
@@ -140,14 +136,14 @@ func TestDQLAutoLoadRetryAccumulatesAttemptTiming(t *testing.T) {
 	ctx, timing := startDQL(context.Background(), "Query")
 	defer timing.End(merr.Success(), nil)
 	executeCalls := 0
-	err := node.retryDQL(ctx, "db", "collection", nil, func(context.Context) (bool, error) {
+	err := exerciseSearchRecovery(ctx, t, node, true, "db", "collection", nil, func(context.Context) error {
 		executeCalls++
 		if executeCalls == 1 {
 			time.Sleep(20 * time.Millisecond)
-			return false, merr.Wrap(merr.ErrQueryViewNotReady, "collection released")
+			return merr.Wrap(merr.ErrQueryViewNotReady, "collection released")
 		}
 		time.Sleep(30 * time.Millisecond)
-		return false, nil
+		return nil
 	})
 	require.NoError(t, err)
 	require.Equal(t, 2, readinessCalls)
@@ -155,6 +151,6 @@ func TestDQLAutoLoadRetryAccumulatesAttemptTiming(t *testing.T) {
 	require.Equal(t, dqlStageNone, timing.currentStage)
 	require.GreaterOrEqual(t, timing.stageDurations[dqlStageReadiness], 15*time.Millisecond)
 	require.GreaterOrEqual(t, timing.stageDurations[dqlStageExecution], 50*time.Millisecond)
-	// retry.Handle sleeps at least its default 200ms before the second attempt.
+	// The retry loop waits at least its default 200ms before the second attempt.
 	require.GreaterOrEqual(t, timing.stageDurations[dqlStageRetryWait], 200*time.Millisecond)
 }

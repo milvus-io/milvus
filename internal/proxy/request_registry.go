@@ -44,10 +44,8 @@ import (
 // (registration is best effort: the request still executes, it is only not
 // listable) and every helper here accepts a nil entry.
 //
-// This must be called from the public RPC method itself, not from the inner
-// search/query helpers: those are re-entered by the retry wrapper, by the
-// requery and by the search-by-primary-key vector fetch, and would register
-// one request several times.
+// Register once in the public RPC method. Client retries, fallback, recall
+// evaluation and internal lookups all share the original request identity.
 func (node *Proxy) registerRequest(ctx context.Context, info reqregistry.Info) (context.Context, *reqregistry.Entry) {
 	if node.requests == nil {
 		return ctx, nil

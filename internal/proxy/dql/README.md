@@ -1,140 +1,66 @@
-# DQL Package
+# Proxy DQL tasks
 
-The `dql` package owns the proxy's **DQL (data query language)** task
-implementations: search, query, and statistics, together with the search/query
-pipelines that execute them. It was extracted from the proxy root package
-(issue #44761) as part of the proxy task-package split.
+`SearchTask` and `QueryTask` adapt Milvus RPC requests to the standalone
+[ViewQueryClient](../../../docs/design-docs/design_docs/qviews/query/query_client.md).
+The Proxy owns admission, API validation, request timing, access logs, usage
+reports, Prometheus metrics and feature tracking. The client owns schema binding,
+compilation, execution, recovery and result formatting.
 
-The package keeps the search/query TASKS and their PIPELINE together: the
-`searchTask`/`queryTask`/statistics tasks, the pipeline operators, the
-highlighter, plan-size checks, rerank metadata, vector-type conversion, and the
-util closure they share all live here. The only cross-group edge is
-`dml -> dql`: the upsert requery (currently in the proxy root package, to be
-extracted into `internal/proxy/dml`) builds a `QueryTask` and executes it
-through `QueryRunner`. The graph stays acyclic.
+## Request flow
 
-## Overview
+1. The Proxy constructs a task with `NewSearchTask`, `NewHybridSearchTask` or
+   `NewQueryTask`. `PreExecute` checks the external envelope and unpacks options
+   into `queryclient.SearchRequest` or `queryclient.QueryRequest`. A hybrid
+   request retains its list of paths even when the list has one item.
+2. `Run` installs a per-request `queryclient.AdmissionFunc`. Readiness and
+   backoff run on the request goroutine. Each `AcquireAttempt` gets a fresh
+   task ID and completion condition on `scheduler.DqQueue`. The client may
+   restart for AutoLoad, a non-iterator view refresh or an inconsistent
+   retained read.
+3. The admitted task binds metadata, compiles a logical graph and runs
+   `plan.Optimize` and `plan.Lower`. One admission includes the entire
+   [execution DAG](../../../docs/design-docs/design_docs/qviews/query/query_dag.md),
+   including PK lookup, optional fallback and recall, retained field reads,
+   highlighting, distance reference lookup and percentile rescans.
+4. `SearchObserver.OnReport` runs before admission ends. It updates the
+   fallback, insufficient-result and recall counters once per logical read,
+   including when a view refresh interrupts an extra scan. A failed fallback
+   counts as a retry. Only a completed fallback with a short result counts
+   as insufficient. The queue task sees the compact ANN page for metrics.
+   The outer task receives the logical result with NULL positions restored.
+   An all-NULL PK lookup has no physical ANN page.
+5. The Proxy records parse and reduce latency, sparse-vector statistics,
+   feature usage and actual consistency through the read observers.
+   `QueryTask` calls `querymeter.SplitReadBytes` with the merged read usage
+   and returned bytes. Search and HybridSearch share one request-scoped
+   `SearchUsage` across ANN scans and secondary reads. The Proxy reports
+   usage once on success using the winning schema.
 
-DQL requests arrive at the proxy's gRPC/REST handlers, which construct a task
-via the exported constructors, enqueue it on the scheduler's `DqQueue`/`DdQueue`,
-and wait for the result. Execution flows through the search/query pipelines
-(`PreExecute -> Execute -> PostExecute`), which execute through the
-QueryView client, reduce per-shard results, and reconstruct the final response.
-`ExplainSearch` is the one path that bypasses the scheduler: it builds a
-`SearchTask`, runs only `PreExecute`, and explains the plan it serialized.
+`ExecuteDQL` uses the same Search path for each item. Batch admission, error
+isolation and response byte limits stay in the Proxy. `ExplainSearch` validates
+and unpacks the envelope and runs the single-path frontend and optimizer
+without queue admission, timestamp allocation or search execution.
 
-### Tasks
+## Related reads
 
-- **`SearchTask`** — a search request (`*milvuspb.SearchRequest`). `NewSearchTask`
-  wires the host node (`taskmodel.TaskNode`) and scheduler, derives
-  the metadata cache and QueryView client from the node, and stores
-  request-specific inputs only.
-- **`QueryTask`** — a query-by-PK / expression request. `NewQueryTask` is also
-  used by the upsert requery path (the accepted `dml -> dql` edge).
-- **`GetStatisticsTask` / `GetCollectionStatisticsTask` /
-  `GetPartitionStatisticsTask`** — collection/partition statistics.
-- **`HighlightTask`** — the post-search lexical highlight task, enqueued on the
-  scheduler's `DqQueue` by the highlighter operator.
+| Caller | Read contract |
+| --- | --- |
+| `GetStatisticsTask` | Runs on `DdQueue`. Calls `ViewQueryClient.Statistics` for loaded partitions and combines the count with metadata counts for unloaded partitions. |
+| `GetCollectionStatisticsTask` and `GetPartitionStatisticsTask` | Run on `DdQueue` and call the corresponding MixCoord RPCs. |
+| Complex Delete | Calls `ViewQueryClient.Query` with `DeleteRead` and `RequireComplete` before scheduling any writes. Each complete shard reports retrieve count, remote bytes and total bytes. Truncation fails the read even on an empty shard. |
+| Partial or AutoID Upsert | Calls `Query` with `UpsertRead`, validates the read schema against the write, and uses `dmlSlotAdmission` with `taskmodel.RunDMLReadRetry` to release the DML slot during waits and reacquire it per attempt. Partial updates use the winning channel snapshots for CAS. |
 
-### Pipelines
+## Integration
 
-The search pipeline is a chain of operators built from the request and the
-schema: query-plan generation, partition-key resolution, query execution,
-reduce, rerank, highlight, and result organization. The requery operator
-rebuilds a `QueryTask` from the search result IDs and runs it back through the
-host node's `taskmodel.QueryRunner` (`Proxy.ExecuteQuery` in the root package).
+The five client layers are `dag` for scheduling, `frame` for data contracts
+and reports, `nodes` for operators, `plan` for optimization and lowering, and
+`queryclient` for the public API, read policy and scanner. Only the outer
+layer calls the host's `Admission`. A request can override the client default.
+Standalone callers use direct execution when neither supplies one.
 
-## Responsibilities
-
-1. **Task construction** — exported constructors that take only request-specific
-   inputs; everything derived from the host node comes from the
-   `taskmodel.TaskNode` contract and `paramtable`, so the root package never
-   reaches into private task fields.
-2. **Search/query execution** — plan building (`planparserv2`), placeholder
-   conversion, output-field translation, aggregation, iteration, group-by and
-   hybrid search, and multi-vector-field handling.
-3. **Reduce & rerank** — per-shard result merging, top-k selection, group-by
-   reduce, function-chain rerank metadata, and rank/score merging.
-4. **Query-param constants** — the search/query `*Key` constants (in `keys.go`)
-   consumed across the proxy.
-5. **Shared util closure** — `util_dql.go` holds the dql-only helpers plus copies
-   of small shared helpers (name/partition-tag validation, guarantee-ts parsing),
-   so DQL does not depend on the root package.
-
-## Architecture
-
-```
-┌──────────────────────────────────────────────────────────────┐
-│                            dql                                │
-│                                                               │
-│   SearchTask ──► searchPipeline ──► operator chain             │
-│      │              │  plan · partition · requery · reduce    │
-│      │              │  rerank · highlight · organize          │
-│      └──► highlighter ──► HighlightTask ──► sched.DqQueue     │
-│                                                               │
-│   QueryTask ──► queryPipeline ──► shard read ──► reduce        │
-│      │                                                         │
-│      └──► (requery from dml/upsert via QueryRunner)            │
-│                                                               │
-│   GetStatisticsTask / GetCollection / GetPartitionStatistics  │
-│   HighlightTask                                               │
-└──────────────────────────────────────────────────────────────┘
-```
-
-### Key constructors
-
-```go
-func NewSearchTask(node taskmodel.TaskNode, sched *scheduler.TaskScheduler,
-    ctx context.Context, request *milvuspb.SearchRequest,
-    optimizedSearch bool, isRecallEvaluation bool,
-    tr *timerecord.TimeRecorder) *SearchTask
-
-func NewQueryTask(node taskmodel.TaskNode, ctx context.Context,
-    request *milvuspb.QueryRequest, plan *planpb.PlanNode,
-    retrieveReq *internalpb.RetrieveRequest, cache metacache.Cache) *QueryTask
-
-func NewGetStatisticsTask(node taskmodel.TaskNode, ctx context.Context,
-    request *milvuspb.GetStatisticsRequest, tr *timerecord.TimeRecorder) *GetStatisticsTask
-
-func NewHybridSearchTask(ctx context.Context, node taskmodel.TaskNode,
-    sched *scheduler.TaskScheduler, request *milvuspb.HybridSearchRequest,
-    optimizedSearch bool, tr *timerecord.TimeRecorder) (*SearchTask, *milvuspb.SearchRequest)
-
-func ExplainSearch(ctx context.Context, node taskmodel.TaskNode,
-    request *milvuspb.SearchRequest) (*planparserv2.PlanExplanation, error)
-
-func ConvertHybridSearchToSearch(req *milvuspb.HybridSearchRequest) *milvuspb.SearchRequest
-func PickFieldData(ids *schemapb.IDs, pkOffset map[any]int,
-    fields []*schemapb.FieldData, schema *schemapb.CollectionSchema,
-    collectionID int64) ([]*schemapb.FieldData, error)
-```
-
-## Host-node contract
-
-Tasks hold a `taskmodel.TaskNode` (implemented by `*Proxy` in the root package)
-for metadata and timestamp allocation. The host supplies its QueryView client through
-`ViewQueryClient()`. Requery execution goes through the separate
-`taskmodel.QueryRunner` interface (`Proxy.ExecuteQuery`), whose concrete task
-type is asserted inside the root implementation.
-
-## Dependency rule
-
-`dql` imports `taskmodel`, `scheduler`, `metacache`,
-`fieldvalidator`, `search_agg`, and `accesslog` (all leaf/earlier-extracted
-proxy sub-packages), plus `internal/types`, `agg`, `planparserv2`, `reduce`,
-`segcore`, the function-chain packages, and `pkg/v3`. It never imports the
-`internal/proxy` root package — verified by `go list -deps` — so the edges
-`root -> dql -> taskmodel/...` stay acyclic.
-
-## Related components
-
-- **taskmodel** (`internal/proxy/taskmodel/`): the `Task`/`DMLTask` contracts,
-  `TaskNode`, `QueryRunner`, and the shared value types.
-- **scheduler** (`internal/proxy/scheduler/`): the `DqQueue`/`DdQueue` the DQL
-  tasks are enqueued on; the highlighter injects its `*TaskScheduler`.
-- **queryclient / metacache** — QueryView execution and collection metadata.
-- **proxy root** (`internal/proxy/`): constructs the tasks, implements
-  `TaskNode`/`QueryRunner`, and owns `tasks_alias.go` (the only place allowed to
-  reference this package). The upsert requery (`task_upsert.go`) consumes
-  `QueryTask` — the single `dml -> dql` edge, to be extracted with the DML
-  package.
+`internal/distributed/proxy/query_view_client.go` constructs the client and
+installs it on the Proxy. `StandaloneQueryClient` obtains it from the host's
+`ViewQueryClient()` method. The shared `taskmodel.TaskNode` contract stays
+independent of concrete task and scheduler types. Neither `dql` nor the client
+imports the Proxy root. The client and `internal/util/searchutil/agg` also
+remain independent of every Proxy subpackage.

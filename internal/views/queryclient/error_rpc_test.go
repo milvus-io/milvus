@@ -21,6 +21,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/balancer/picker"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	serviceinterceptor "github.com/milvus-io/milvus/internal/util/streamingutil/service/interceptor"
+	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -67,11 +68,11 @@ func TestRetainedQueryPublicErrorOverGRPC(t *testing.T) {
 				calls := mockey.Mock((*fakeViewQueryServiceClient).QueryOnView).To(func(_ *fakeViewQueryServiceClient, ctx context.Context, _ qviews.WorkNode, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
 					return rpc.QueryOnView(contextutil.WithPickServerID(ctx, 19), req)
 				}).Build()
-				client := &legacyClient{shardClient: &shardViewQueryClient{queryServiceClient: service}}
-				plan := ShardPlan{ShardID: qviews.ShardID{VChannel: "p_1v0", ReplicaID: 2}, Version: &viewpb.QueryViewVersion{QueryVersion: 5}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 100, TransformingTimetick: 90}, WorkNodes: []qviews.WorkNode{qviews.NewQueryNode(19)}}
+				client := &shardScanner{shardClient: &shardViewQueryClient{queryServiceClient: service}}
+				plan := frame.ShardPlan{ShardID: qviews.ShardID{VChannel: "p_1v0", ReplicaID: 2}, Version: &viewpb.QueryViewVersion{QueryVersion: 5}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 100, TransformingTimetick: 90}, WorkNodes: []qviews.WorkNode{qviews.NewQueryNode(19)}}
 				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 				defer cancel()
-				_, err = client.Query(ctx, &LegacyQueryRequest{Req: &internalpb.RetrieveRequest{CollectionID: 999}, Plans: []ShardPlan{plan}})
+				_, err = client.ScanRetained(ctx, frame.RetainedScanRequest{Binding: &frame.ReadBinding{CollectionID: 999}, Req: &internalpb.RetrieveRequest{CollectionID: 999}, Plans: []frame.ShardPlan{plan}})
 				requireBusinessError(t, err)
 				plain := ToMilvusError(cause)
 				require.Equal(t, merr.Code(plain), merr.Code(err))

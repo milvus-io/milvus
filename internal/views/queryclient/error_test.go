@@ -12,6 +12,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	streamingstatus "github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -145,25 +146,22 @@ func TestToMilvusErrorCancellationAndTransport(t *testing.T) {
 
 func TestPublicQueryEntrypointsNormalizeEarlyErrors(t *testing.T) {
 	mockey.PatchConvey("resolver failures cross every public query boundary", t, func() {
-		mockey.Mock((*legacyResolver).ResolveVChannels).Return(nil, viewerror.NewViewNotFound("no view")).Build()
-		legacy := &legacyClient{shardResolver: &legacyResolver{}}
-		generic := &viewQueryClientImpl{shardResolver: &legacyResolver{}}
+		mockey.Mock((*scanResolver).ResolveVChannels).Return(nil, viewerror.NewViewNotFound("no view")).Build()
+		client := NewViewQueryClient(ViewQueryClientConfig{}, nil, nil, &scanResolver{})
+		defer client.Close()
+		scanner := client.(*viewQueryClient).scanner
 		calls := []func() error{
 			func() error {
-				_, err := legacy.Search(t.Context(), &LegacySearchRequest{Req: &internalpb.SearchRequest{}})
+				_, _, err := scanner.SearchBatch(t.Context(), frame.CompiledSearchPlan{Request: &internalpb.SearchRequest{}, Binding: &frame.ReadBinding{}})
 				return err
 			},
 			func() error {
-				_, err := legacy.Query(t.Context(), &LegacyQueryRequest{Req: &internalpb.RetrieveRequest{}})
+				_, _, err := scanner.QueryBatch(t.Context(), frame.CompiledQueryPlan{Request: &internalpb.RetrieveRequest{}, Binding: &frame.ReadBinding{}})
 				return err
 			},
-			func() error { _, err := legacy.Statistics(t.Context(), 1, &viewpb.StatisticsRequest{}, 0); return err },
+			func() error { _, err := scanner.statistics(t.Context(), 1, &viewpb.StatisticsRequest{}, 0); return err },
 			func() error {
-				_, err := generic.Search(t.Context(), &SearchRequest{Req: &internalpb.SearchRequest{}})
-				return err
-			},
-			func() error {
-				_, err := generic.Query(t.Context(), &QueryRequest{Req: &internalpb.RetrieveRequest{}})
+				_, err := client.Statistics(t.Context(), &StatisticsRequest{CollectionID: 1})
 				return err
 			},
 		}

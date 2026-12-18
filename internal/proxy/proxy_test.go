@@ -1043,8 +1043,9 @@ func TestProxy(t *testing.T) {
 	viewSN := streaming.WAL().QueryViewClient()
 	viewQN := querynodehandler.NewClient(etcdcli)
 	viewResolver := resolver.NewShardResolverImpl(proxy)
-	proxy.SetViewQueryClient(queryclient.NewLegacyViewQueryClient(
-		queryclient.ViewQueryClientConfig{LoadInfoClient: rootCoordClient}, viewSN,
+	viewConfig := proxy.ViewQueryClientConfig()
+	viewConfig.LoadInfoClient, viewConfig.AnalyzerClient = rootCoordClient, streaming.WAL().AnalyzerClient()
+	proxy.SetViewQueryClient(queryclient.NewViewQueryClient(viewConfig, viewSN,
 		queryclient.NewCompositeViewQueryServiceClient(viewSN, viewQN.QueryViewClient()), viewResolver))
 
 	err = proxy.Start()

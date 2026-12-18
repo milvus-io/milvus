@@ -66,11 +66,11 @@ func TestSearchTaskPreExecuteRejectsBlob(t *testing.T) {
 		baseTask:      baseTask{MetaCache: newTestCache()},
 		ctx:           context.Background(),
 		SearchRequest: &internalpb.SearchRequest{},
-		request:       &milvuspb.SearchRequest{DbName: "db", CollectionName: blobCollectionName},
+		request:       &milvuspb.SearchRequest{DbName: "db", CollectionName: blobCollectionName, SearchParams: getValidSearchParams(), Nq: 1},
 	}
 	require.NoError(t, task.OnEnqueue())
 
-	err := task.PreExecute(context.Background())
+	err := compileSearch(t.Context(), t, task)
 	assert.ErrorIs(t, err, merr.ErrParameterInvalid)
 	assert.ErrorContains(t, err, "has a BLOB field")
 }
@@ -84,7 +84,7 @@ func TestQueryTaskPreExecuteRejectsBlob(t *testing.T) {
 		request:         &milvuspb.QueryRequest{DbName: "db", CollectionName: blobCollectionName, Expr: testInt64Field + " in [1]"},
 	}
 
-	err := task.PreExecute(context.Background())
+	err := compileQuery(t.Context(), t, task)
 	assert.ErrorIs(t, err, merr.ErrParameterInvalid)
 	assert.ErrorContains(t, err, "has a BLOB field")
 }

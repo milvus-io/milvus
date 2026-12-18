@@ -31,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/chain"
 	chaintypes "github.com/milvus-io/milvus/internal/util/function/chain/types"
 	"github.com/milvus-io/milvus/internal/util/function/rerank"
+	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -106,9 +107,9 @@ func collectSearchRequestFeatures(req *milvuspb.SearchRequest, set *featureusage
 		}
 		for _, kv := range h.GetParams() {
 			switch kv.GetKey() {
-			case FragmentSizeKey:
+			case queryclient.FragmentSizeKey:
 				set.Set(featureusage.FeatureFragmentSize)
-			case FragmentNumKey:
+			case queryclient.FragmentNumKey:
 				set.Set(featureusage.FeatureNumOfFragments)
 			}
 		}
@@ -520,7 +521,7 @@ func retrievalFeature(schema *schemapb.CollectionSchema, fieldID int64, placehol
 		}
 		return featureusage.FeatureRetrievalSparse
 	case schemapb.DataType_ArrayOfVector:
-		if placeholderType == 0 || isEmbeddingListPlaceholderType(placeholderType) {
+		if placeholderType == 0 || queryclient.IsEmbeddingListPlaceholderType(placeholderType) {
 			return featureusage.FeatureRetrievalEmbeddingList
 		}
 		return featureusage.FeatureRetrievalElementLevel
@@ -577,7 +578,7 @@ func collectQueryAggregationFeatures(aggs []agg.AggregateBase, set *featureusage
 // recordExecFeatures counts, once per user request, the execution features
 // the QueryNodes report for it: the bit sets of every result, OR-ed, plus a
 // cold read when any result scanned remote bytes. Only a request whose plan
-// asked for the bits (see collectExecFeatureBits) is counted, so count must
+// asked for the bits in its compiled plan is counted, so count must
 // be the same decision.
 func recordExecFeatures(count bool, bits uint64, scannedRemoteBytes int64) {
 	if !count || !featureusage.Enabled() {
@@ -589,17 +590,4 @@ func recordExecFeatures(count bool, bits uint64, scannedRemoteBytes int64) {
 		set.Set(featureusage.FeatureTieredStorageColdRead)
 	}
 	set.HitAll()
-}
-
-// collectExecFeatureBits asks segcore to record the execution features of a
-// plan. Only a counted request pays for recording; every other plan leaves
-// the option off and segcore records nothing.
-func collectExecFeatureBits(plan *planpb.PlanNode, count bool) {
-	if !count || plan == nil {
-		return
-	}
-	if plan.PlanOptions == nil {
-		plan.PlanOptions = &planpb.PlanOption{}
-	}
-	plan.PlanOptions.CollectFeatureBits = true
 }

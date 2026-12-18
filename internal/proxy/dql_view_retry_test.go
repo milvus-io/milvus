@@ -62,17 +62,19 @@ func TestDQLViewRefresh(t *testing.T) {
 					refreshes++
 				}).Build()
 				defer patch.UnPatch()
-				err := node.retryDQL(context.Background(), "db", "collection", tc.params, func(context.Context) (bool, error) {
+				err := exerciseSearchRecovery(context.Background(), t, node, false, "db", "collection", tc.params, func(context.Context) error {
 					calls++
 					if calls <= len(tc.failures) {
-						return false, tc.failures[calls-1]
+						return tc.failures[calls-1]
 					}
-					return false, nil
+					return nil
 				})
 				require.Equal(t, tc.calls, calls)
 				require.Equal(t, tc.refreshes, refreshes)
 				if tc.calls > len(tc.failures) {
 					require.NoError(t, err)
+				} else if tc.failures[tc.calls-1] == context.Canceled {
+					require.Equal(t, merr.CanceledCode, merr.Code(err))
 				} else {
 					require.ErrorIs(t, err, tc.failures[tc.calls-1])
 				}

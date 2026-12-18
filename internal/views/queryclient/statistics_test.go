@@ -108,18 +108,18 @@ func TestStatisticsCollectionAggregatesAndPropagatesFailure(t *testing.T) {
 			}
 			return 5, nil
 		}).Build()
-		resolver := &legacyResolver{vchannels: []string{"a", "b"}}
-		client := &legacyClient{shardClient: &shardViewQueryClient{}, shardResolver: resolver}
+		resolver := &scanResolver{vchannels: []string{"a", "b"}}
+		client := &shardScanner{shardClient: &shardViewQueryClient{}, shardResolver: resolver}
 		req := &viewpb.StatisticsRequest{}
-		rows, err := client.Statistics(t.Context(), 1, req, 99)
+		rows, err := client.statistics(t.Context(), 1, req, 99)
 		require.NoError(t, err)
 		require.EqualValues(t, 12, rows)
 		shardErr = context.DeadlineExceeded
-		rows, err = client.Statistics(t.Context(), 1, req, 99)
+		rows, err = client.statistics(t.Context(), 1, req, 99)
 		require.True(t, errors.Is(err, context.DeadlineExceeded))
 		require.Zero(t, rows)
-		mockey.Mock((*legacyResolver).ResolveVChannels).Return(nil, context.Canceled).Build()
-		_, err = client.Statistics(t.Context(), 1, req, 99)
+		mockey.Mock((*scanResolver).ResolveVChannels).Return(nil, context.Canceled).Build()
+		_, err = client.statistics(t.Context(), 1, req, 99)
 		require.True(t, errors.Is(err, context.Canceled))
 	})
 }

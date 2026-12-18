@@ -1,90 +1,140 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 package queryclient
 
 import (
 	"context"
+	"time"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
-	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/views/queryclient/reranker"
-	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/internal/parser/planparserv2"
+	"github.com/milvus-io/milvus/internal/util/schemautil"
+	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
+	"github.com/milvus-io/milvus/internal/views/queryclient/dag"
+	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
+	"github.com/milvus-io/milvus/internal/views/queryclient/resolver"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
-// ViewQueryClient executes queries using the two-phase query process.
-//
-// Execution stages: Plan → Search → [RerankQuery] → [Rerank] → [Requery] → Render
-//
-// It provides separate entry points for Search and Query, both orchestrating
-// Plan + Search across all shards with streaming reduce and shard-level retry.
-// Public query methods return business merr errors; protocol errors remain internal.
-// Reranking is handled internally via the reranker.Builder injected at construction time.
-// It applies to both single search (e.g., decay, model-based rerank) and HybridSearch
-// (e.g., RRF/weighted across multiple sub-searches).
+// ViewQueryClient binds schema-independent requests and owns read recovery.
 type ViewQueryClient interface {
-	Close()
-	// Legacy returns the raw legacy execution domain used by Proxy's existing pipelines.
-	Legacy() LegacyClient
-
-	// Search executes a vector search with optional reranking.
-	// Single Search: Req.IsAdvanced=false, may still have reranking (e.g., decay, model-based).
-	// HybridSearch: Req.IsAdvanced=true with SubReqs, typically requires reranking (RRF/weighted).
-	Search(ctx context.Context, req *SearchRequest) (*SearchResult, error)
-
-	// Query executes a single expression-based retrieve.
-	Query(ctx context.Context, req *QueryRequest) (*QueryResult, error)
+	Search(ctx context.Context, req *SearchRequest) (*frame.SearchResponse, error)
+	Query(ctx context.Context, req *QueryRequest) (*frame.QueryResponse, error)
+	ExplainSearch(ctx context.Context, req *SearchRequest) (*planparserv2.PlanExplanation, error)
+	Statistics(ctx context.Context, req *StatisticsRequest) (int64, error)
+	// HasAvailableReplicas waits for discovery on each channel and returns
+	// false as soon as an initialized directory has no candidates.
+	HasAvailableReplicas(ctx context.Context, vchannels []string) (bool, error)
+	// Close releases replica subscriptions and wakes waiting reads.
+	Close() error
 }
 
-// SearchRequest wraps an internal search request with orchestration metadata.
-// For HybridSearch, Req.IsAdvanced=true and Req.SubReqs contains the sub-searches.
-// For single search, Req.IsAdvanced=false.
-//
-// Metadata fields (OutputFieldNames, RankParams, FunctionScore, OrderByFields)
-// are populated by the Proxy from the API-level request and collection schema.
-type SearchRequest struct {
-	Req *internalpb.SearchRequest
-	// MVCC optionally supplies fixed executor read frontiers across retries.
-	MVCC *viewpb.QueryPlanMVCC
-	// BarrierMVCC fixes a scalar snapshot and actively establishes WAL coverage.
-	// Mutually exclusive with MVCC. Zero preserves ordinary consistency sampling.
-	BarrierMVCC uint64
+type ShardResolver = resolver.ShardResolver
 
-	// OutputFieldNames are the user-requested output field names,
-	// resolved from Req.OutputFieldsId by the Proxy using the collection schema.
-	OutputFieldNames []string
-
-	// RankParams from HybridSearch API (legacy rank params).
-	// Used by the reranker builder to construct the appropriate reranker.
-	RankParams []*commonpb.KeyValuePair
-
-	// FunctionScore from the search request schema.
-	// Used for score-function-based reranking.
-	FunctionScore *schemapb.FunctionScore
-
-	// OrderByFields parsed from the search request.
-	// When non-empty, results are sorted by these fields instead of by score.
-	OrderByFields []reranker.OrderByField
+// MetadataProvider publishes immutable snapshots. Invalidation uses the
+// original request names, including aliases, so the next lookup resolves anew.
+type MetadataProvider interface {
+	ResolveCollection(ctx context.Context, dbName, collectionName string) (*CollectionMetadata, error)
+	InvalidateCollection(ctx context.Context, dbName, collectionName string)
 }
 
-// SearchResult contains the final search result after reduce and optional reranking.
-type SearchResult struct {
-	Results *internalpb.SearchResults
+// CollectionMetadata describes one collection identity. Schema contains the
+// exact read schema (including version zero) and its matching SchemaHelper.
+// IndexedPartitionNames preserves partition-key hash order.
+type CollectionMetadata struct {
+	DBName                string
+	CollectionName        string
+	CollectionID          int64
+	Schema                *schemautil.SchemaInfo
+	PartitionIDs          map[string]int64
+	IndexedPartitionNames []string
+	PartitionKeyIsolation bool
+	VChannels             []string
+	Properties            []*commonpb.KeyValuePair
+	CollectionTTL         time.Duration
+	ConsistencyLevel      commonpb.ConsistencyLevel
+	UpdateTimestamp       uint64
+	QueryMode             string
 }
 
-// QueryRequest wraps an internal retrieve request with orchestration metadata.
-type QueryRequest struct {
-	Req *internalpb.RetrieveRequest
-	// MVCC optionally supplies fixed executor read frontiers across retries.
-	MVCC *viewpb.QueryPlanMVCC
-	// BarrierMVCC fixes a scalar snapshot and actively establishes WAL coverage.
-	// Mutually exclusive with MVCC. Zero preserves ordinary consistency sampling.
-	BarrierMVCC uint64
-
-	// OutputFieldNames are the user-requested output field names,
-	// resolved from Req.OutputFieldsId by the Proxy using the collection schema.
-	OutputFieldNames []string
+type TSOProvider interface {
+	AllocTimestamp(ctx context.Context) (uint64, error)
 }
 
-// QueryResult contains the final retrieve result after reduce.
-type QueryResult struct {
-	Results *internalpb.RetrieveResults
+// AutoLoader owns the host's readiness RPC, health checks and timeout.
+type AutoLoader interface {
+	Enabled() bool
+	EnsureCollectionReady(ctx context.Context, dbName, collectionName string) error
+}
+
+// ObservabilityHooks are optional and synchronous. Hosts key request-local
+// timing, cold-read and retry counters by the supplied context.
+type ObservabilityHooks struct {
+	OnReadiness func(context.Context)
+	OnAvailable func(context.Context)
+	OnLoad      func(context.Context)
+	OnReady     func(context.Context)
+	OnRetry     func(context.Context, error)
+}
+
+const defaultMaxRetries = 3
+
+type ViewQueryClientConfig struct {
+	MetadataProvider MetadataProvider
+	TSOProvider      TSOProvider
+	LoadInfoClient   LoadInfoClient
+	AnalyzerClient   frame.AnalyzerClient
+	AutoLoader       AutoLoader
+	Admission        Admission // Default for reads without a request-specific admission.
+	Observer         ObservabilityHooks
+
+	// The host owns the query hook and supplies live replica settings.
+	QueryHook        optimizers.QueryHook
+	ReplicaSelection func() ReplicaSelectionConfig
+	MaxRetries       int // Per-shard attempts, defaults to 3. Independent of whole-read retries.
+}
+
+type viewQueryClient struct {
+	scanner  *shardScanner
+	cfg      ViewQueryClientConfig
+	executor *dag.Executor
+}
+
+// NewViewQueryClient shares one shard scanner and replica directory across
+// reads. The host retains ownership of the injected services and resolver.
+func NewViewQueryClient(cfg ViewQueryClientConfig, planClient QueryPlanClient, queryClient ViewQueryServiceClient, resolver ShardResolver) ViewQueryClient {
+	if cfg.Admission == nil {
+		cfg.Admission = noopAdmission{}
+	}
+	return &viewQueryClient{
+		scanner:  newShardScanner(cfg, planClient, queryClient, resolver),
+		cfg:      cfg,
+		executor: dag.NewExecutor(dag.ExecConfig{CostMerger: frame.StorageCostMerger}),
+	}
+}
+
+func (c *viewQueryClient) HasAvailableReplicas(ctx context.Context, vchannels []string) (bool, error) {
+	return c.scanner.hasAvailableReplicas(ctx, vchannels)
+}
+
+func (c *viewQueryClient) Statistics(ctx context.Context, req *StatisticsRequest) (int64, error) {
+	return c.scanner.statistics(ctx, req.CollectionID, &viewpb.StatisticsRequest{PartitionIds: req.PartitionIDs}, req.BarrierMVCC)
+}
+
+func (c *viewQueryClient) Close() error {
+	return c.scanner.shardClient.replicas.Close()
 }

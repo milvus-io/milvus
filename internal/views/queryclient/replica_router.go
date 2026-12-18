@@ -63,18 +63,22 @@ func (r *replicaRouter) route(vc string) (*replicaRoute, error) {
 	return route, nil
 }
 
-func (r *replicaRouter) Close() {
+func (r *replicaRouter) Close() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.closed = true
+	var errs []error
 	for _, route := range r.channels {
 		route.mu.Lock()
 		route.closed = true
 		close(route.changed)
 		route.mu.Unlock()
-		route.sub.Close()
+		if err := route.sub.Close(); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	r.channels = nil
+	return merr.Combine(errs...)
 }
 
 func (r *replicaRoute) hasAvailableReplica(ctx context.Context) (bool, error) {

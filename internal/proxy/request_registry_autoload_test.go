@@ -20,16 +20,13 @@ import (
 	"context"
 	"testing"
 
-	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
-	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/proxy/reqregistry"
-	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -43,29 +40,17 @@ func TestOperatorCancelWhileWaitingForAutoLoad(t *testing.T) {
 	enableAutoLoad(t)
 	oldRateCol := rateCol
 	t.Cleanup(func() { rateCol = oldRateCol })
-	search := mockey.Mock((*Proxy).search).Return(
-		&milvuspb.SearchResults{Status: merr.Status(merr.ErrCollectionNotLoaded)}, false, false, false, nil).Build()
-	hybrid := mockey.Mock((*Proxy).hybridSearch).Return(
-		&milvuspb.SearchResults{Status: merr.Status(merr.ErrCollectionNotLoaded)}, false, false, nil).Build()
-	query := mockey.Mock((*Proxy).executeQuery).Return(
-		&milvuspb.QueryResults{Status: merr.Status(merr.ErrCollectionNotLoaded)}, querymeter.ReadBytes{}, nil).Build()
-	t.Cleanup(func() {
-		search.UnPatch()
-		hybrid.UnPatch()
-		query.UnPatch()
-	})
-
 	for _, tc := range []struct {
 		name string
 		typ  string
 		call func(ctx context.Context, node *Proxy) (*commonpb.Status, error)
 	}{
 		{"search", reqregistry.TypeSearch, func(ctx context.Context, node *Proxy) (*commonpb.Status, error) {
-			rsp, err := node.Search(ctx, &milvuspb.SearchRequest{DbName: "db", CollectionName: "collection", Nq: 1})
+			rsp, err := node.Search(ctx, retrySearchRequest())
 			return rsp.GetStatus(), err
 		}},
 		{"hybrid search", reqregistry.TypeHybridSearch, func(ctx context.Context, node *Proxy) (*commonpb.Status, error) {
-			rsp, err := node.HybridSearch(ctx, &milvuspb.HybridSearchRequest{DbName: "db", CollectionName: "collection"})
+			rsp, err := node.HybridSearch(ctx, retryHybridRequest())
 			return rsp.GetStatus(), err
 		}},
 		{"query", reqregistry.TypeQuery, func(ctx context.Context, node *Proxy) (*commonpb.Status, error) {
@@ -74,7 +59,10 @@ func TestOperatorCancelWhileWaitingForAutoLoad(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			coord := mocks.NewMockMixCoordClient(t)
+			node, client := newDQLRetryProxy(t, "unloaded")
+			require.NoError(t, node.sched.Start())
+			node.requests = newTestRequests()
+			coord := client.coordinator
 			waiting := make(chan struct{})
 			coord.EXPECT().EnsureCollectionReady(mock.Anything, mock.Anything).RunAndReturn(
 				func(ctx context.Context, _ *querypb.EnsureCollectionReadyRequest, _ ...grpc.CallOption) (*commonpb.Status, error) {
@@ -82,13 +70,6 @@ func TestOperatorCancelWhileWaitingForAutoLoad(t *testing.T) {
 					<-ctx.Done()
 					return nil, ctx.Err()
 				}).Once()
-			node := &Proxy{
-				mixCoord:  coord,
-				metaCache: mockSearchCollectionMeta(t, 100, []string{"v0"}),
-				requests:  newTestRequests(),
-			}
-			node.UpdateStateCode(commonpb.StateCode_Healthy)
-			require.NoError(t, node.initRateCollector())
 
 			type outcome struct {
 				status *commonpb.Status
@@ -123,14 +104,12 @@ func TestExecuteDQLChildCompletionKeepsParentCancelable(t *testing.T) {
 	enableAutoLoad(t)
 	oldRateCol := rateCol
 	t.Cleanup(func() { rateCol = oldRateCol })
-	search := mockey.Mock((*Proxy).search).To(func(*Proxy, context.Context, *milvuspb.SearchRequest, requestUsage, bool, bool, bool) (*milvuspb.SearchResults, bool, bool, bool, error) {
-		return &milvuspb.SearchResults{Status: merr.Status(merr.ErrCollectionNotLoaded)}, false, false, false, nil
-	}).Build()
-	t.Cleanup(func() { search.UnPatch() })
 	p := NewExecuteDQLTestProxy(t, 1, 1)
-	p.setMetaCache(&executeDQLTestCache{Cache: mockSearchCollectionMeta(t, 100, []string{"v0"})})
-	require.NoError(t, p.initRateCollector())
-	coord := mocks.NewMockMixCoordClient(t)
+	node, client := newDQLRetryProxy(t, "unloaded")
+	require.NoError(t, Params.Save(Params.ProxyCfg.MaxTaskNum.Key, "3"))
+	p.setMetaCache(&executeDQLTestCache{Cache: node.GetMetaCache()})
+	p.viewQueryClient = client
+	coord := client.coordinator
 	p.mixCoord = coord
 	coord.EXPECT().EnsureCollectionReady(mock.Anything, mock.Anything).
 		Return(merr.Status(merr.ErrParameterInvalid), nil).Once()
@@ -147,7 +126,7 @@ func TestExecuteDQLChildCompletionKeepsParentCancelable(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	prepare := func(context.Context) (*milvuspb.SearchRequest, error) {
-		return &milvuspb.SearchRequest{DbName: "db", CollectionName: "collection", Nq: 1}, nil
+		return retrySearchRequest(), nil
 	}
 	go func() {
 		results, err := p.RunExecuteDQL(ctx, ExecuteDQLOptions{MaxConcurrency: 1},

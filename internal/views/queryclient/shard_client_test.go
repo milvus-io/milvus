@@ -20,6 +20,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
+	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -27,6 +28,45 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
+
+func TestShardQueryFiltersOnlyCompleteEmptyResponses(t *testing.T) {
+	setupTestReplicaRouting(t)
+	id := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
+	for _, route := range []struct {
+		name   string
+		config ReplicaSelectionConfig
+	}{
+		{name: "ordinary"},
+		{name: "adaptive", config: adaptiveTestConfig()},
+	} {
+		t.Run(route.name, func(t *testing.T) {
+			for _, truncated := range []bool{false, true} {
+				planner := &fakeQueryPlanClient{plan: scanQueryPlan(id, qviews.NewQueryNode(11))}
+				service := &adaptiveTestService{query: func(context.Context, qviews.WorkNode, *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
+					return &viewpb.QueryOnViewResponse{LegacyResults: &internalpb.RetrieveResults{
+						Status: merr.Success(), HasMoreResult: truncated,
+					}}, nil
+				}}
+				client := newShardViewQueryClient(1, planner, service)
+				client.selectionConfig = func() ReplicaSelectionConfig { return route.config }
+				collector := newShardQueryCollector()
+				req := &internalpb.RetrieveRequest{CollectionID: 100}
+				plan, err := client.Query(t.Context(), &shardQueryRequest{VChannel: id.VChannel, Req: req, Reducer: collector})
+				require.NoError(t, err)
+				if truncated {
+					require.Len(t, collector.results[id.String()], 1)
+				} else {
+					require.Empty(t, collector.results)
+				}
+				results, err := collector.Reduce(t.Context(), &queryScanRequest{Req: req}, []frame.ShardPlan{*plan})
+				require.NoError(t, err)
+				require.Len(t, results, 1)
+				require.Equal(t, truncated, results[0].GetHasMoreResult())
+				require.NoError(t, client.replicas.Close())
+			}
+		})
+	}
+}
 
 func TestShardSearchReturnsQueryPlanMVCCForRequery(t *testing.T) {
 	setupTestReplicaRouting(t)
@@ -69,7 +109,7 @@ func TestShardSearchReturnsQueryPlanMVCCForRequery(t *testing.T) {
 		queryService,
 	)
 
-	shardPlan, err := client.Search(context.Background(), &ShardSearchRequest{
+	shardPlan, err := client.Search(context.Background(), &shardSearchRequest{
 		VChannel: shardID.VChannel,
 		Req: &internalpb.SearchRequest{
 			CollectionID:     100,
@@ -86,7 +126,7 @@ func TestShardSearchReturnsQueryPlanMVCCForRequery(t *testing.T) {
 	require.Equal(t, subSelections, queryService.searchReq.GetSubSelections())
 	require.Equal(t, planClient.plan.WorkNodes, shardPlan.Selections)
 	require.True(t, proto.Equal(planClient.executionSummary, shardPlan.ExecutionSummary))
-	require.Equal(t, planClient.source, shardPlan.walReplica)
+	require.Equal(t, planClient.source, shardPlan.WALReplica)
 	require.True(t, proto.Equal(mvcc, shardPlan.Mvcc))
 	require.True(t, proto.Equal(mvcc, queryService.searchReq.GetMvcc()))
 	require.Equal(t, mvcc.GetTransformingTimetick(), queryService.searchReq.GetLegacyReq().GetMvccTimestamp())
@@ -108,7 +148,7 @@ func TestSessionSearchPreservesGuaranteeForShardPlanning(t *testing.T) {
 		queryService,
 	)
 
-	_, err := client.Search(context.Background(), &ShardSearchRequest{
+	_, err := client.Search(context.Background(), &shardSearchRequest{
 		VChannel: shardID.VChannel,
 		Req: &internalpb.SearchRequest{
 			CollectionID:       100,
@@ -143,7 +183,7 @@ func TestStrongSearchAlwaysTargetsPrimary(t *testing.T) {
 		queryService,
 	)
 
-	_, err := client.Search(context.Background(), &ShardSearchRequest{
+	_, err := client.Search(context.Background(), &shardSearchRequest{
 		VChannel: vchannel,
 		Req: &internalpb.SearchRequest{
 			CollectionID:       100,
@@ -170,9 +210,9 @@ func TestShardStreamsRejectCanceledContextBeforePlanning(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	client := newShardViewQueryClient(1, nil, nil)
-	_, _, err := client.SearchStreams(ctx, &ShardSearchRequest{Req: &internalpb.SearchRequest{}}, 1024)
+	_, _, err := client.SearchStreams(ctx, &shardSearchRequest{Req: &internalpb.SearchRequest{}}, 1024)
 	require.ErrorIs(t, err, context.Canceled)
-	_, _, err = client.QueryStream(ctx, &ShardQueryRequest{Req: &internalpb.RetrieveRequest{}}, 1024)
+	_, _, err = client.QueryStream(ctx, &shardQueryRequest{Req: &internalpb.RetrieveRequest{}}, 1024)
 	require.ErrorIs(t, err, context.Canceled)
 }
 
@@ -219,7 +259,7 @@ func TestShardSearchStreamReturnsPerVChannelReduceStream(t *testing.T) {
 
 	request.ConsistencyLevel = commonpb.ConsistencyLevel_Customized
 	request.GuaranteeTimestamp = 123
-	streams, shardPlan, err := client.SearchStreams(context.Background(), &ShardSearchRequest{
+	streams, shardPlan, err := client.SearchStreams(context.Background(), &shardSearchRequest{
 		VChannel: shardID.VChannel,
 		Req:      request,
 	}, 20)
@@ -296,7 +336,7 @@ func TestShardQueryStreamReturnsPerVChannelReduceStream(t *testing.T) {
 
 	request.ConsistencyLevel = commonpb.ConsistencyLevel_Customized
 	request.GuaranteeTimestamp = 123
-	stream, shardPlan, err := client.QueryStream(context.Background(), &ShardQueryRequest{
+	stream, shardPlan, err := client.QueryStream(context.Background(), &shardQueryRequest{
 		VChannel: shardID.VChannel,
 		Req:      request,
 	}, chunkBytes)
@@ -337,7 +377,7 @@ func TestShardSearchStreamCloseReleasesChildStream(t *testing.T) {
 		},
 	)
 
-	streams, _, err := client.SearchStreams(context.Background(), &ShardSearchRequest{VChannel: shardID.VChannel, Req: request}, 32)
+	streams, _, err := client.SearchStreams(context.Background(), &shardSearchRequest{VChannel: shardID.VChannel, Req: request}, 32)
 	require.NoError(t, err)
 	require.NoError(t, streams[0].Close())
 
@@ -371,7 +411,7 @@ func TestShardSearchClosesOpenedStreamsOnSetupFailure(t *testing.T) {
 	}
 	client := newTestShardClient(1, shardID, plan, queryService)
 
-	_, _, err := client.SearchStreams(context.Background(), &ShardSearchRequest{VChannel: shardID.VChannel, Req: request}, 32)
+	_, _, err := client.SearchStreams(context.Background(), &shardSearchRequest{VChannel: shardID.VChannel, Req: request}, 32)
 
 	require.ErrorIs(t, err, primaryErr)
 	require.NotErrorIs(t, err, closeErr)
@@ -427,10 +467,10 @@ func TestShardStreamSetupCancelsBlockedWorker(t *testing.T) {
 			done := make(chan error, 1)
 			go func() {
 				if search {
-					_, _, err := client.SearchStreams(ctx, &ShardSearchRequest{VChannel: shardID.VChannel, Req: searchReq}, 32)
+					_, _, err := client.SearchStreams(ctx, &shardSearchRequest{VChannel: shardID.VChannel, Req: searchReq}, 32)
 					done <- err
 				} else {
-					_, _, err := client.QueryStream(ctx, &ShardQueryRequest{VChannel: shardID.VChannel, Req: queryReq}, 32)
+					_, _, err := client.QueryStream(ctx, &shardQueryRequest{VChannel: shardID.VChannel, Req: queryReq}, 32)
 					done <- err
 				}
 			}()
@@ -475,7 +515,7 @@ func TestHybridSetupFailureCancelsOtherSubSearch(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		_, _, err := client.SearchStreams(ctx, &ShardSearchRequest{VChannel: shardID.VChannel, Req: request}, 32)
+		_, _, err := client.SearchStreams(ctx, &shardSearchRequest{VChannel: shardID.VChannel, Req: request}, 32)
 		done <- err
 	}()
 	select {
@@ -496,7 +536,7 @@ func TestShardStreamCloseFailureStopsRetryWithPrimaryError(t *testing.T) {
 	defer cancel()
 	stream := &shardReduceStream[*internalpb.RetrieveResults]{
 		stream: child, ctx: ctx, cancel: cancel,
-		restart: func(error) (reduce.ReduceStream[*internalpb.RetrieveResults], context.CancelFunc, *ShardPlan, error) {
+		restart: func(error) (reduce.ReduceStream[*internalpb.RetrieveResults], context.CancelFunc, *frame.ShardPlan, error) {
 			t.Fatal("retry must not proceed after cleanup fails")
 			return nil, nil, nil, nil
 		},
@@ -526,7 +566,7 @@ func TestShardSearchUsesBatchPathForUnsupportedSearch(t *testing.T) {
 	reducer := &recordingSearchResultReducer{}
 	client := newTestShardClient(1, shardID, plan, queryService)
 
-	_, err := client.Search(context.Background(), &ShardSearchRequest{
+	_, err := client.Search(context.Background(), &shardSearchRequest{
 		VChannel: shardID.VChannel,
 		Req:      request,
 		Reducer:  reducer,
@@ -625,10 +665,6 @@ func (fakeSearchResultReducer) Add(qviews.ShardID, *viewpb.SearchOnViewResponse)
 
 func (fakeSearchResultReducer) ResetShard(qviews.ShardID) {}
 
-func (fakeSearchResultReducer) Finish() (*internalpb.SearchResults, error) {
-	return &internalpb.SearchResults{}, nil
-}
-
 type recordingSearchResultReducer struct {
 	results []*internalpb.SearchResults
 }
@@ -639,10 +675,6 @@ func (r *recordingSearchResultReducer) Add(_ qviews.ShardID, response *viewpb.Se
 }
 
 func (*recordingSearchResultReducer) ResetShard(qviews.ShardID) {}
-
-func (*recordingSearchResultReducer) Finish() (*internalpb.SearchResults, error) {
-	return &internalpb.SearchResults{}, nil
-}
 
 type fakeSearchStreamRecv struct {
 	chunk *internalpb.SearchResults

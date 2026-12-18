@@ -21,25 +21,25 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/views/queryclient/dag"
+	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-// Msg keys used by pipeline nodes for output data.
-// These must stay in sync with the string literals in pipeline definitions
-// (see searchPipelineDef / hybridSearchPipelineDef in search_pipeline.go).
 const (
-	reducedMsgKey         = "reduced"
-	rankResultMsgKey      = "rank_result"
-	fieldsMsgKey          = "fields"
-	organizedFieldsMsgKey = "organized_fields"
+	searchReduceOp       = "search_reduce"
+	hybridSearchReduceOp = "hybrid_search_reduce"
+	rerankOp             = "rerank"
+	requeryOp            = "requery"
+	organizeOp           = "organize"
+	endOp                = "end"
 )
 
 // PipelineTrace collects diagnostic key-value entries during pipeline
 // execution. All methods are nil-safe so callers never need nil checks.
-// Not goroutine-safe; used only within the serial pipeline.Run loop.
+// Only the host records results in graph order after all workers finish.
 type PipelineTrace struct {
 	entries []traceEntry
 }
@@ -65,92 +65,53 @@ func (t *PipelineTrace) Set(key string, val any) {
 	t.entries = append(t.entries, traceEntry{key, val})
 }
 
-// TraceMsg inspects the pipeline msg after a node and records critical
-// variable states. This is the single entry point called from pipeline.Run.
-func (t *PipelineTrace) TraceMsg(opName string, msg opMsg) {
+// traceOutput reads only diagnostic outputs requested when tracing is on.
+func (t *PipelineTrace) traceOutput(id dag.NodeID, value any) {
 	if t == nil {
 		return
 	}
-	switch opName {
-	case searchReduceOp, hybridSearchReduceOp:
-		t.traceReduce(opName, msg)
-	case rerankOp:
-		t.traceRerank(msg)
-	case requeryOp:
-		t.traceRequery(msg)
-	case organizeOp:
-		t.traceOrganize(msg)
-	case endOp:
-		t.traceEnd(msg)
+	if id == requeryOp {
+		if batch, ok := value.(*frame.FieldBatch); ok {
+			t.Set(requeryOp+".fields", len(batch.Fields))
+			if len(batch.Fields) > 0 {
+				t.Set(requeryOp+".rows", fieldDataLen(batch.Fields[0]))
+			}
+		}
+		return
 	}
-}
-
-func (t *PipelineTrace) traceReduce(opName string, msg opMsg) {
-	reduced, ok := msg[reducedMsgKey].([]*milvuspb.SearchResults)
+	f, ok := value.(*frame.SearchFrame)
 	if !ok {
 		return
 	}
-	for i, r := range reduced {
-		prefix := fmt.Sprintf(opName+"[%d]", i)
-		rd := r.GetResults()
-		topks := rd.GetTopks()
+	for i, d := range f.Results {
+		var prefix string
+		switch id {
+		case searchReduceOp, hybridSearchReduceOp:
+			prefix = fmt.Sprintf("%s[%d]", id, i)
+		case rerankOp, endOp:
+			prefix = string(id)
+		case organizeOp, "organize_rank_data", "organize_result":
+			fields := d.GetFieldsData()
+			rows := 0
+			if len(fields) > 0 {
+				rows = fieldDataLen(fields[0])
+			}
+			t.Set(fmt.Sprintf(organizeOp+"[%d]", i), fmt.Sprintf("fields=%d rows=%d", len(fields), rows))
+			continue
+		default:
+			return
+		}
+		topks := d.GetTopks()
 		t.Set(prefix+".topks", topks)
-		t.Set(prefix+".totalIDs", typeutil.GetSizeOfIDs(rd.GetIds()))
-		if gbvs := rd.GetGroupByFieldValues(); len(gbvs) > 0 {
-			gbv := gbvs[0]
+		t.Set(prefix+".totalIDs", typeutil.GetSizeOfIDs(d.GetIds()))
+		if id == rerankOp || id == endOp {
+			t.Set(prefix+".fields", len(d.GetFieldsData()))
+		}
+		if groups := d.GetGroupByFieldValues(); len(groups) > 0 {
+			gbv := groups[0]
 			t.Set(prefix+".groupByRows", fieldDataLen(gbv))
 			t.Set(prefix+".groupByCards", scalarGroupByCards(gbv.GetScalars(), topks, typeutil.GetFieldDataValidData(gbv)))
 		}
-	}
-}
-
-func (t *PipelineTrace) traceRerank(msg opMsg) {
-	t.traceSearchResult(rerankOp, msg, rankResultMsgKey)
-}
-
-func (t *PipelineTrace) traceEnd(msg opMsg) {
-	t.traceSearchResult(endOp, msg, pipelineOutput)
-}
-
-func (t *PipelineTrace) traceSearchResult(prefix string, msg opMsg, key string) {
-	result, ok := msg[key].(*milvuspb.SearchResults)
-	if !ok {
-		return
-	}
-	rd := result.GetResults()
-	topks := rd.GetTopks()
-	t.Set(prefix+".topks", topks)
-	t.Set(prefix+".totalIDs", typeutil.GetSizeOfIDs(rd.GetIds()))
-	t.Set(prefix+".fields", len(rd.GetFieldsData()))
-	if gbvs := rd.GetGroupByFieldValues(); len(gbvs) > 0 {
-		gbv := gbvs[0]
-		t.Set(prefix+".groupByRows", fieldDataLen(gbv))
-		t.Set(prefix+".groupByCards", scalarGroupByCards(gbv.GetScalars(), topks, typeutil.GetFieldDataValidData(gbv)))
-	}
-}
-
-func (t *PipelineTrace) traceRequery(msg opMsg) {
-	fields, ok := msg[fieldsMsgKey].([]*schemapb.FieldData)
-	if !ok {
-		return
-	}
-	t.Set(requeryOp+".fields", len(fields))
-	if len(fields) > 0 {
-		t.Set(requeryOp+".rows", fieldDataLen(fields[0]))
-	}
-}
-
-func (t *PipelineTrace) traceOrganize(msg opMsg) {
-	batches, ok := msg[organizedFieldsMsgKey].([][]*schemapb.FieldData)
-	if !ok {
-		return
-	}
-	for i, fs := range batches {
-		rows := 0
-		if len(fs) > 0 {
-			rows = fieldDataLen(fs[0])
-		}
-		t.Set(fmt.Sprintf(organizeOp+"[%d]", i), fmt.Sprintf("fields=%d rows=%d", len(fs), rows))
 	}
 }
 

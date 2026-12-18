@@ -17,12 +17,11 @@
 // Package reqregistry keeps track of the client requests a proxy is currently
 // serving, so that they can be listed and canceled.
 //
-// The unit of registration is one client RPC (Search, HybridSearch, Query or
-// ExecuteDQL), not one scheduler task: a single RPC can spawn several tasks
-// (a requery, a search-by-primary-key vector fetch, a retried attempt) and
-// those tasks share the request's context, so cancellation can only ever stop
-// the whole tree. Registration therefore happens at the very top of the RPC
-// method, before any task exists, and removal happens when the method returns.
+// Each client RPC (Search, HybridSearch, Query or ExecuteDQL) gets one entry
+// from method entry to return. Retries, fallback and recall evaluation may
+// each need a new queue admission. Internal reads such as retained field
+// fetches and Search-by-PK lookups run within the current admission. All
+// attempts and nested reads share the request's cancellation context.
 //
 // Cancellation is expressed purely through the request context: Register
 // wraps the caller's ctx with context.WithCancelCause and stores the cancel

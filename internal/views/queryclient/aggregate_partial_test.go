@@ -1,4 +1,4 @@
-package queryclient_test
+package queryclient
 
 import (
 	"testing"
@@ -9,9 +9,9 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/agg"
 	"github.com/milvus-io/milvus/internal/featureusage"
-	"github.com/milvus-io/milvus/internal/proxy/dql"
-	"github.com/milvus-io/milvus/internal/util/reduce"
-	"github.com/milvus-io/milvus/internal/views/queryclient"
+	"github.com/milvus-io/milvus/internal/views/queryclient/dag"
+	"github.com/milvus-io/milvus/internal/views/queryclient/frame"
+	"github.com/milvus-io/milvus/internal/views/queryclient/nodes"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
@@ -19,7 +19,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-// Exercise the actual QueryView worker -> shard -> Proxy reduction chain.
+// Exercise the QueryView worker, shard and final aggregate reduction chain.
 // Ordinary fieldless worker responses are filtered before collection; the
 // unpopulated shard plan still must survive without fabricating an aggregate row.
 func TestAggregatePartialAcrossEmptyShard(t *testing.T) {
@@ -43,15 +43,22 @@ func TestAggregatePartialAcrossEmptyShard(t *testing.T) {
 			require.NoError(t, err)
 			outputMap, err := agg.NewAggregationFieldMap([]string{tc.op + "(pk)"}, nil, operators)
 			require.NoError(t, err)
-			request := &queryclient.LegacyQueryRequest{Schema: schema, Req: &internalpb.RetrieveRequest{Aggregates: agg.AggregatesToPB(operators)}}
-			pipeline, err := dql.NewQueryPipeline(schema, -1, 0, reduce.IReduceNoOrder, nil, nil, request.Req.Aggregates, outputMap, nil, nil, nil)
+			request := &queryScanRequest{Schema: schema, Req: &internalpb.RetrieveRequest{Aggregates: agg.AggregatesToPB(operators)}}
+			var builder dag.Builder
+			input := dag.AddInput[*frame.QueryBatch](&builder, "input")
+			grouped := dag.Add(&builder, nodes.QueryGroupAggNode("aggregate", input, nodes.GroupSpec{
+				Schema: schema, Aggregates: request.Req.Aggregates, OutputMap: outputMap,
+			}, false))
+			output := dag.Add(&builder, nodes.QuerySliceNode("slice", grouped, -1, 0))
+			graph, err := builder.Build(output.NodeID())
 			require.NoError(t, err)
-			plans := []queryclient.ShardPlan{
+			executor := dag.NewExecutor(dag.ExecConfig{})
+			plans := []frame.ShardPlan{
 				{ShardID: qviews.ShardID{VChannel: "empty_1v0", ReplicaID: 1}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 100}, ExecutionSummary: &viewpb.ExecutionSummary{GlobalOptimizer: &viewpb.GlobalOptimizerExecutionSummary{Flags: 1 << viewpb.GlobalOptimizerExecutionSummary_PrunedByScalarFiltering}}},
 				{ShardID: qviews.ShardID{VChannel: "values_1v0", ReplicaID: 1}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 110}},
 			}
 			for _, emptyFirst := range []bool{true, false} {
-				collector := queryclient.NewLegacyQueryCollectorForTest()
+				collector := newShardQueryCollector()
 				for _, values := range tc.workers {
 					response := &internalpb.RetrieveResults{ScannedTotalBytes: 10, CostAggregation: &internalpb.CostAggregation{TotalRelatedDataSize: 20}}
 					for _, value := range values {
@@ -62,7 +69,7 @@ func TestAggregatePartialAcrossEmptyShard(t *testing.T) {
 				ordered := plans
 				emptyIndex := 0
 				if !emptyFirst {
-					ordered = []queryclient.ShardPlan{plans[1], plans[0]}
+					ordered = []frame.ShardPlan{plans[1], plans[0]}
 					emptyIndex = 1
 				}
 				shards, err := collector.Reduce(t.Context(), request, ordered)
@@ -86,7 +93,17 @@ func TestAggregatePartialAcrossEmptyShard(t *testing.T) {
 					shards[i] = &internalpb.RetrieveResults{}
 					require.NoError(t, proto.Unmarshal(encoded, shards[i]))
 				}
-				result, err := pipeline.Execute(t.Context(), shards)
+				batch := frame.NewQueryBatch(shards, &frame.ReadBinding{ReadSchema: schema}, ordered, frame.QueryOrdinary)
+				batch.Public = true
+				run, err := executor.Run(t.Context(), graph, input.Bind(batch))
+				require.NoError(t, err)
+				reduced, err := dag.MustRead(run, output)
+				require.NoError(t, err)
+				require.Equal(t, bit, reduced.FeatureBits&bit)
+				require.EqualValues(t, 20, reduced.ScanCost.ScannedTotalBytes)
+				require.EqualValues(t, 40, reduced.RelatedDataSize)
+				wire := nodes.QueryWireFinalizeNode{}
+				result, err := wire.QueryResults(reduced.Result, schema)
 				require.NoError(t, err)
 				field := result.FieldsData[0]
 				if tc.op == "avg" {

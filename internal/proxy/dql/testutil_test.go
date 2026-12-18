@@ -347,3 +347,11 @@ func mockTestTo(t *testing.T, target any, fn any) *mockey.Mocker {
 	t.Cleanup(func() { m.UnPatch() })
 	return m
 }
+
+func mustNewSchemaInfo(schema *schemapb.CollectionSchema) *schemaInfo {
+	si, err := metacache.NewSchemaInfo(schema)
+	if err != nil {
+		panic(err)
+	}
+	return si
+}

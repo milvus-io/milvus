@@ -19,20 +19,16 @@ package dql
 import (
 	"context"
 
-	"go.opentelemetry.io/otel/trace"
-
-	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/proxy/channelmgr"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/types"
-	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
 )
 
-type namespaceRequeryMockNode struct{ client queryclient.Client }
+type namespaceRequeryMockNode struct{ client queryclient.ViewQueryClient }
 
-func (n *namespaceRequeryMockNode) ViewQueryClient() queryclient.Client { return n.client }
+func (n *namespaceRequeryMockNode) ViewQueryClient() queryclient.ViewQueryClient { return n.client }
 
 func (n *namespaceRequeryMockNode) GetMetaCache() metacache.Cache        { return newTestCache() }
 func (n *namespaceRequeryMockNode) MixCoord() types.MixCoordClient       { return nil }
@@ -43,15 +39,4 @@ func (n *namespaceRequeryMockNode) CheckClusterPrivilege(_ context.Context, _ in
 	return nil
 }
 
-func (n *namespaceRequeryMockNode) ExecuteQuery(ctx context.Context, qt taskmodel.Task, sp trace.Span) (*milvuspb.QueryResults, segcore.StorageCost, error) {
-	panic("ExecuteQuery must be patched by mockey")
-}
-
-func (n *namespaceRequeryMockNode) RetryRead(ctx context.Context, _, _ string, read func(context.Context) error) error {
-	return read(ctx)
-}
-
-var (
-	_ taskmodel.TaskNode    = (*namespaceRequeryMockNode)(nil)
-	_ taskmodel.QueryRunner = (*namespaceRequeryMockNode)(nil)
-)
+var _ taskmodel.TaskNode = (*namespaceRequeryMockNode)(nil)

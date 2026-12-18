@@ -101,23 +101,31 @@ func NewOrderByField(fieldID int64, fieldName string, dataType schemapb.DataType
 	return builder.field
 }
 
+// FieldSpec is an ORDER BY clause before resolving field IDs against a schema.
+type FieldSpec struct {
+	Name       string
+	Descending bool
+	NullsFirst bool
+}
+
 // ParseOrderByFields parses ORDER BY specification from string slice.
 // Format: ["field1:asc", "field2:desc:nulls_first"] or ["field1", "field2:desc"]
 // Default direction is ASC if not specified.
 // Default null handling follows PostgreSQL: ASC -> NULLS LAST, DESC -> NULLS FIRST
 func ParseOrderByFields(orderByStrs []string, schema *schemapb.CollectionSchema) ([]*OrderByField, error) {
+	specs, err := ParseFieldSpecs(orderByStrs)
+	if err != nil {
+		return nil, err
+	}
+	return BindFieldSpecs(specs, schema)
+}
+
+// ParseFieldSpecs decodes direction and null ordering without consulting the schema.
+func ParseFieldSpecs(orderByStrs []string) ([]FieldSpec, error) {
 	if len(orderByStrs) == 0 {
 		return nil, nil
 	}
-
-	// Build field name to schema map
-	fieldNameToSchema := make(map[string]*schemapb.FieldSchema)
-	for _, field := range schema.Fields {
-		fieldNameToSchema[field.Name] = field
-	}
-
-	result := make([]*OrderByField, 0, len(orderByStrs))
-
+	result := make([]FieldSpec, 0, len(orderByStrs))
 	for _, orderByStr := range orderByStrs {
 		orderByStr = strings.TrimSpace(orderByStr)
 		if orderByStr == "" {
@@ -157,6 +165,26 @@ func ParseOrderByFields(orderByStrs []string, schema *schemapb.CollectionSchema)
 			}
 		}
 
+		result = append(result, FieldSpec{Name: fieldName, Descending: !ascending, NullsFirst: nullsFirst})
+	}
+	return result, nil
+}
+
+// BindFieldSpecs binds a parsed ORDER BY clause to this attempt's field IDs.
+func BindFieldSpecs(specs []FieldSpec, schema *schemapb.CollectionSchema) ([]*OrderByField, error) {
+	if len(specs) == 0 {
+		return nil, nil
+	}
+	// Build field name to schema map
+	fieldNameToSchema := make(map[string]*schemapb.FieldSchema)
+	for _, field := range schema.Fields {
+		fieldNameToSchema[field.Name] = field
+	}
+
+	result := make([]*OrderByField, 0, len(specs))
+
+	for _, spec := range specs {
+		fieldName := spec.Name
 		// Validate field exists in schema.
 		// Note: dynamic fields (stored in $meta JSON column) are not in schema.Fields,
 		// so ORDER BY on dynamic fields is not supported in the current version.
@@ -174,8 +202,8 @@ func ParseOrderByFields(orderByStrs []string, schema *schemapb.CollectionSchema)
 		result = append(result, &OrderByField{
 			FieldID:    fieldSchema.FieldID,
 			FieldName:  fieldName,
-			Ascending:  ascending,
-			NullsFirst: nullsFirst,
+			Ascending:  !spec.Descending,
+			NullsFirst: spec.NullsFirst,
 			DataType:   fieldSchema.DataType,
 		})
 	}

@@ -22,6 +22,7 @@ import (
 
 	"github.com/bytedance/mockey"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -34,6 +35,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/extension"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/ratelimitutil"
@@ -59,7 +61,7 @@ func TestQueryReportsOneUsageValue(t *testing.T) {
 	t.Cleanup(func() { rateCol = previousRateCollector })
 
 	mockey.PatchConvey("only a successful Query emits usage", t, func() {
-		node := &Proxy{viewQueryClient: struct{ queryclient.Client }{}}
+		node := &Proxy{viewQueryClient: struct{ queryclient.ViewQueryClient }{}}
 		request := &milvuspb.QueryRequest{DbName: t.Name(), CollectionName: "collection"}
 		t.Cleanup(func() { metrics.CleanupProxyDBMetrics(paramtable.GetNodeID(), request.GetDbName()) })
 		reporter := &queryUsageReporter{}
@@ -125,41 +127,58 @@ func TestQueryReportsOneUsageValue(t *testing.T) {
 func TestSearchReportsOneUsageValue(t *testing.T) {
 	paramtable.Init()
 	mockey.PatchConvey("only a successful Search emits its accumulated usage", t, func() {
-		node := &Proxy{viewQueryClient: struct{ queryclient.Client }{}}
-		request := &milvuspb.SearchRequest{DbName: t.Name(), CollectionName: "collection"}
+		node := NewExecuteDQLTestProxy(t, 1, 1)
+		client := attachProxySearch(t, node, searchByPKTestSchema(false))
+		request := retrySearchRequest()
+		request.DbName = t.Name()
+		request.SearchParams[0].Value = "vec"
+		policy := Params.CommonCfg.SearchRequeryPolicy.SwapTempValue("always")
+		defer Params.CommonCfg.SearchRequeryPolicy.SwapTempValue(policy)
 		t.Cleanup(func() { metrics.CleanupProxyDBMetrics(paramtable.GetNodeID(), request.GetDbName()) })
 		reporter := &queryUsageReporter{}
 		oldReporter := extension.RequestUsageReporter()
 		extension.SetRequestUsageReporter(reporter)
 		t.Cleanup(func() { extension.SetRequestUsageReporter(oldReporter) })
-		mockey.Mock((*Proxy).ensureCollectionReady).Return(nil).Build()
-
+		// The first retained read fails after ANN has already charged its
+		// bytes. Recovery repeats ANN in a new admission, then fetches the PK.
 		attempts := 0
-		var cancel context.CancelFunc
 		var fail error
-		mockey.Mock((*Proxy).search).To(func(_ *Proxy, ctx context.Context, _ *milvuspb.SearchRequest, _ requestUsage, _, _, _ bool) (*milvuspb.SearchResults, bool, bool, bool, error) {
-			meter := querymeter.SearchUsageFromContext(ctx)
-			require.NotNil(t, meter)
+		ids := &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{3}}}}
+		client.Plan = func(_ context.Context, r *viewpb.GetQueryPlanRequest, plan *viewpb.QueryPlan) error {
+			assert.NotNil(t, r.GetLegacySearchRequest(), "retained Query must skip planning")
+			plan.Version.QueryVersion = int64(attempts + 1)
+			return nil
+		}
+		client.Search = func(ctx context.Context, r *viewpb.SearchOnViewRequest) (*internalpb.SearchResults, error) {
 			attempts++
-			require.NoError(t, meter.AddRead(&internalpb.QueryReadUsage{DataBytes: 40}))
+			assert.NotNil(t, querymeter.SearchUsageFromContext(ctx))
+			assert.True(t, r.GetLegacyReq().GetCollectSearchReadUsage())
+			data := &schemapb.SearchResultData{NumQueries: 1, TopK: 1, Topks: []int64{1}, Ids: ids, Scores: []float32{1}}
+			return &internalpb.SearchResults{
+				MetricType: "IP", NumQueries: 1, TopK: 1, ResultData: data, SearchReadUsage: &internalpb.QueryReadUsage{DataBytes: 40},
+			}, nil
+		}
+		client.Query = func(_ context.Context, r *viewpb.QueryOnViewRequest) (*internalpb.RetrieveResults, error) {
+			assert.EqualValues(t, attempts, r.GetVersion().GetQueryVersion())
+			assert.True(t, r.GetLegacyReq().GetCollectQueryReadUsage())
 			if attempts == 1 {
-				err := merr.WrapErrInconsistentRequery("retry after receiving the ANN reads")
-				return &milvuspb.SearchResults{Status: merr.Status(err)}, false, false, false, err
+				return nil, merr.ErrInconsistentRequery
 			}
-			require.NoError(t, meter.AddRead(&internalpb.QueryReadUsage{DataBytes: 10}))
-			if cancel != nil {
-				cancel()
+			if fail != nil {
+				return nil, fail
 			}
-			return &milvuspb.SearchResults{
-				Status:  merr.Status(fail),
-				Results: &schemapb.SearchResultData{Scores: []float32{1, 2, 3}},
-			}, false, false, false, fail
-		}).Build()
+			pk := searchByPKQueryResult([]int64{3}, nil, nil).FieldsData[0]
+			return &internalpb.RetrieveResults{
+				Ids: ids, FieldsData: []*schemapb.FieldData{pk}, CostAggregation: &internalpb.CostAggregation{QueryReadUsage: &internalpb.QueryReadUsage{DataBytes: 10}},
+			}, nil
+		}
 
 		response, err := node.Search(t.Context(), request)
 		require.NoError(t, err)
-		require.True(t, merr.Ok(response.GetStatus()))
+		require.NoError(t, merr.Error(response.GetStatus()))
 		require.Equal(t, 2, attempts)
+		require.EqualValues(t, 2, client.SearchCalls.Load(), "metered Search must use unary RPCs")
+		require.EqualValues(t, 2, client.QueryCalls.Load())
 		require.Len(t, reporter.reports, 1)
 		report := reporter.reports[0].(map[string]any)
 		require.Len(t, report, 4)
@@ -176,8 +195,7 @@ func TestSearchReportsOneUsageValue(t *testing.T) {
 
 		fail = nil
 		ctx, cancelSearch := context.WithCancel(t.Context())
-		defer cancelSearch()
-		cancel = cancelSearch
+		cancelSearch()
 		response, err = node.Search(ctx, request)
 		require.NoError(t, err)
 		require.False(t, merr.Ok(response.GetStatus()))
@@ -189,29 +207,41 @@ func TestSearchReportsOneUsageValue(t *testing.T) {
 func TestHybridSearchReportsOneUsageValue(t *testing.T) {
 	paramtable.Init()
 	mockey.PatchConvey("HybridSearch bills the final response and shared query stages once", t, func() {
-		node := &Proxy{viewQueryClient: struct{ queryclient.Client }{}}
-		request := &milvuspb.HybridSearchRequest{DbName: t.Name(), CollectionName: "collection"}
+		node := NewExecuteDQLTestProxy(t, 1, 1)
+		schema := searchByPKTestSchema(false)
+		schema.Fields[0].DataType = schemapb.DataType_VarChar
+		client := attachProxySearch(t, node, schema)
+		request := retryHybridRequest()
+		request.DbName = t.Name()
+		request.Requests[0].SearchParams[0].Value = "vec"
+		request.RankParams = append(request.RankParams, &commonpb.KeyValuePair{Key: "strategy", Value: "rrf"}, &commonpb.KeyValuePair{Key: "params", Value: `{"k":60}`})
 		t.Cleanup(func() { metrics.CleanupProxyDBMetrics(paramtable.GetNodeID(), request.GetDbName()) })
 		reporter := &queryUsageReporter{}
 		oldReporter := extension.RequestUsageReporter()
 		extension.SetRequestUsageReporter(reporter)
 		t.Cleanup(func() { extension.SetRequestUsageReporter(oldReporter) })
-		mockey.Mock((*Proxy).ensureCollectionReady).Return(nil).Build()
 		var execErr error
-		mockey.Mock((*Proxy).hybridSearch).To(func(_ *Proxy, ctx context.Context, _ *milvuspb.HybridSearchRequest, _ requestUsage, _, _ bool) (*milvuspb.SearchResults, bool, bool, error) {
-			meter := querymeter.SearchUsageFromContext(ctx)
-			require.NotNil(t, meter)
-			require.NoError(t, meter.AddRead(&internalpb.QueryReadUsage{DataBytes: 110}))
-			require.NoError(t, meter.AddRead(&internalpb.QueryReadUsage{DataBytes: 16}))
-			return &milvuspb.SearchResults{
-				Status:  merr.Status(execErr),
-				Results: &schemapb.SearchResultData{Scores: []float32{1, 2}},
-			}, false, false, execErr
-		}).Build()
+		client.Channels = []string{"v0", "v1"}
+		client.Search = func(ctx context.Context, r *viewpb.SearchOnViewRequest) (*internalpb.SearchResults, error) {
+			assert.NotNil(t, querymeter.SearchUsageFromContext(ctx))
+			assert.True(t, r.GetLegacyReq().GetIsAdvanced())
+			assert.True(t, r.GetLegacyReq().GetCollectSearchReadUsage())
+			if execErr != nil {
+				return nil, execErr
+			}
+			// Both shards contribute read bytes. Fusion returns one four-byte
+			// string PK and a float32 score.
+			if r.GetShardId().GetVchannel() == "v1" {
+				return &internalpb.SearchResults{IsAdvanced: true, NumQueries: 1, SearchReadUsage: &internalpb.QueryReadUsage{DataBytes: 16}}, nil
+			}
+			data := &schemapb.SearchResultData{NumQueries: 1, TopK: 1, Topks: []int64{1}, Scores: []float32{.8}, Ids: &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: []string{"book"}}}}}
+			row := &internalpb.SearchResults{IsAdvanced: true, NumQueries: 1, SearchReadUsage: &internalpb.QueryReadUsage{DataBytes: 110}, SubResults: []*internalpb.SubSearchResults{{MetricType: "IP", NumQueries: 1, TopK: 1, ResultData: data}}}
+			return row, nil
+		}
 
 		response, err := node.HybridSearch(t.Context(), request)
 		require.NoError(t, err)
-		require.True(t, merr.Ok(response.GetStatus()))
+		require.NoError(t, merr.Error(response.GetStatus()))
 		require.Len(t, reporter.reports, 1)
 		report := reporter.reports[0].(map[string]any)
 		require.Len(t, report, 4)
@@ -234,7 +264,7 @@ func TestSearchUsageCanceledDuringResponseSizing(t *testing.T) {
 		for _, canceler := range []string{"client", "operator"} {
 			t.Run(op+"/"+canceler, func(t *testing.T) {
 				mockey.PatchConvey("cancellation during response sizing emits no usage", t, func() {
-					node := &Proxy{requests: newTestRequests(), viewQueryClient: struct{ queryclient.Client }{}}
+					node := &Proxy{requests: newTestRequests(), viewQueryClient: struct{ queryclient.ViewQueryClient }{}}
 					reporter := &queryUsageReporter{value: 7}
 					oldReporter := extension.RequestUsageReporter()
 					extension.SetRequestUsageReporter(reporter)
@@ -251,8 +281,7 @@ func TestSearchUsageCanceledDuringResponseSizing(t *testing.T) {
 						Status:  merr.Success(),
 						Results: &schemapb.SearchResultData{Scores: []float32{1, 2}},
 					}
-					mockey.Mock((*Proxy).search).Return(result, false, false, false, nil).Build()
-					mockey.Mock((*Proxy).hybridSearch).Return(result, false, false, nil).Build()
+					mockey.Mock((*Proxy).runSearch).Return(result).Build()
 					var operatorCanceled bool
 					mockey.Mock(storage.LogicalSearchResultBytes).To(func(*schemapb.SearchResultData, *schemapb.CollectionSchema) (uint64, error) {
 						if canceler == "operator" {
