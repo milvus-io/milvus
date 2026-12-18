@@ -119,23 +119,32 @@ PhyNullExpr::Eval(EvalCtx& context, VectorPtr& result) {
     }
 }
 
-void
-PhyNullExpr::DetermineExecPath() {
+std::optional<ExprIndexRequirement>
+PhyNullExpr::GetIndexRequirement() const {
     // Element validity is read from raw data; a field without null elements
-    // is not read at all.
+    // is not read at all. ARRAY stays on raw data so legacy pre-3.0 BITMAP /
+    // HYBRID array artifacts without a validity sidecar (where RebuildValidity
+    // cannot distinguish empty [] from NULL) keep existing raw-data semantics.
     if (expr_->column_.element_level_ ||
-        IsVectorDataType(expr_->column_.data_type_)) {
-        exec_path_ = ExprExecPath::RawData;
-        return;
+        IsVectorDataType(expr_->column_.data_type_) ||
+        expr_->column_.data_type_ == DataType::JSON ||
+        expr_->column_.data_type_ == DataType::ARRAY) {
+        return std::nullopt;
     }
 
     auto req = MakeIndexRequirement(RequiredReader::Null);
     req.value_type = expr_->column_.data_type_;
-    SelectAndCreateIndexReader(req);
-    if (SelectedIndexIsNested()) {
-        ClearSelectedIndex();
+    return req;
+}
+
+void
+PhyNullExpr::DetermineExecPath() {
+    auto req = GetIndexRequirement();
+    if (!req.has_value()) {
         exec_path_ = ExprExecPath::RawData;
+        return;
     }
+    SelectAndCreateIndexReader(*req);
 }
 
 void

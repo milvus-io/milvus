@@ -180,6 +180,9 @@ class PhyGISFunctionFilterExpr : public SegmentExpr {
     void
     Eval(EvalCtx& context, VectorPtr& result) override;
 
+    std::optional<ExprIndexRequirement>
+    GetIndexRequirement() const override;
+
     void
     DetermineExecPath() override;
 
