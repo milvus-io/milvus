@@ -181,7 +181,9 @@ func TestGetFilesystemMetricsWithConfig_RemoteCRT(t *testing.T) {
 func TestGetFilesystemMetricsWithConfig_InvalidNativeProperties(t *testing.T) {
 	// Simulate an SDK key-export mismatch at the final local property. The native
 	// constructor must reject the duplicate and its error must reach the caller.
-	defer mockey.MockValue(&propUseCRC32CChecksum).To(propUseSSL).UnPatch()
+	// The duplicate has to be the last property: the constructor frees every entry
+	// on this error, and the entries after the duplicate are not initialized yet.
+	defer mockey.MockValue(&propAzureForceFlatNamespace).To(propUseSSL).UnPatch()
 	_, err := GetFilesystemMetricsWithConfig(&indexpb.StorageConfig{
 		StorageType: "local",
 	})

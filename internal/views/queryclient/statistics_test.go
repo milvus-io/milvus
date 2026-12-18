@@ -24,9 +24,9 @@ func statisticsResponse(version int64, rows int64, nodes ...int64) *viewpb.GetQu
 	for _, id := range nodes {
 		plan.WorkNodes = append(plan.WorkNodes, &viewpb.QueryPlanWorkNode{Node: &viewpb.QueryPlanWorkNode_QueryNode{QueryNode: &viewpb.QueryWorkNode{NodeId: id}}})
 	}
-	return &viewpb.GetQueryPlanResponse{Plan: plan, GrowingInlineResponse: &viewpb.GrowingInlineResponse{
+	return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan, GrowingInlineResponse: &viewpb.GrowingInlineResponse{
 		Response: &viewpb.GrowingInlineResponse_StatisticsResponse{StatisticsResponse: &viewpb.StatisticsOnViewResponse{RowCount: rows}},
-	}}
+	}}}
 }
 
 func TestStatisticsRetriesEntireShardAndJoinsLateResults(t *testing.T) {
@@ -80,7 +80,7 @@ func TestStatisticsEmptyAndGrowingOnlyShards(t *testing.T) {
 		require.NoError(t, err)
 		decoded := &viewpb.GetQueryPlanResponse{}
 		require.NoError(t, proto.Unmarshal(wire, decoded))
-		client := newShardViewQueryClient(1, &fakeQueryPlanClient{plan: decoded.Plan, growingInlineResponse: decoded.GrowingInlineResponse}, nil)
+		client := newShardViewQueryClient(1, &fakeQueryPlanClient{plan: decoded.Primary.Plan, growingInlineResponse: decoded.Primary.GrowingInlineResponse}, nil)
 		rows, err := client.statistics(t.Context(), "p_1v0", 1, &viewpb.StatisticsRequest{}, 99)
 		require.NoError(t, err)
 		require.Equal(t, count, rows)
@@ -90,8 +90,8 @@ func TestStatisticsEmptyAndGrowingOnlyShards(t *testing.T) {
 func TestStatisticsRejectsMissingSNResult(t *testing.T) {
 	setupTestReplicaRouting(t)
 	response := statisticsResponse(1, 0)
-	response.GrowingInlineResponse = nil
-	client := newShardViewQueryClient(1, &fakeQueryPlanClient{plan: response.Plan, growingInlineResponse: response.GrowingInlineResponse}, nil)
+	response.Primary.GrowingInlineResponse = nil
+	client := newShardViewQueryClient(1, &fakeQueryPlanClient{plan: response.Primary.Plan, growingInlineResponse: response.Primary.GrowingInlineResponse}, nil)
 	_, err := client.statistics(t.Context(), "p_1v0", 1, &viewpb.StatisticsRequest{}, 99)
 	require.ErrorContains(t, err, "misses growing result")
 }

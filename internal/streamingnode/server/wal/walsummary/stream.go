@@ -12,6 +12,7 @@ import (
 // It owns no transform payload or acknowledgement state.
 type Stream struct {
 	reader TransformReader
+	parent context.Context
 	ctx    context.Context
 	cancel context.CancelCauseFunc
 	mu     sync.Mutex
@@ -28,6 +29,14 @@ func NewStream(reader TransformReader) *Stream {
 	return &Stream{reader: reader, ctx: ctx, cancel: cancel}
 }
 
+// NewStreamWithContext binds only active subscriptions to the parent's
+// lifetime. An idle stream can be discarded without an explicit Close.
+func NewStreamWithContext(parent context.Context, reader TransformReader) *Stream {
+	s := NewStream(reader)
+	s.parent = parent
+	return s
+}
+
 func (s *Stream) Subscribe(ctx context.Context, opt wal.TransformLogSubscriptionOption) (wal.TransformLogSubscription, error) {
 	if s.projected && opt.VChannel != s.projectedVChannel {
 		return nil, wal.ErrTransformLogInvalidReadOption
@@ -40,8 +49,18 @@ func (s *Stream) Subscribe(ctx context.Context, opt wal.TransformLogSubscription
 	if s.closed || s.ctx.Err() != nil {
 		return nil, context.Cause(s.ctx)
 	}
+	if s.parent != nil && s.parent.Err() != nil {
+		return nil, context.Cause(s.parent)
+	}
 	subctx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(s.ctx, cancel)
+	var stopParent func() bool
+	if s.parent != nil {
+		stopParent = context.AfterFunc(s.parent, func() {
+			s.cancel(context.Cause(s.parent))
+			cancel()
+		})
+	}
 	sub := &subscription{opt: opt, cancel: cancel, done: make(chan struct{})}
 	s.wg.Add(1)
 	go func() {
@@ -49,6 +68,9 @@ func (s *Stream) Subscribe(ctx context.Context, opt wal.TransformLogSubscription
 		defer close(sub.done)
 		defer opt.Handler.Close()
 		defer stop()
+		if stopParent != nil {
+			defer stopParent()
+		}
 		defer cancel()
 		if err := s.read(subctx, opt); err != nil && subctx.Err() == nil {
 			// End the physical stream, allowing its owner to resume all subscriptions.
@@ -118,6 +140,11 @@ func (s *Stream) Close() error {
 	s.cancel(context.Canceled)
 	s.mu.Unlock()
 	s.wg.Wait()
+	// Query runtimes can retain the closed stream past writer demotion.
+	// Release the reader once all subscriptions have stopped using it.
+	s.mu.Lock()
+	s.reader = nil
+	s.mu.Unlock()
 	return nil
 }
 

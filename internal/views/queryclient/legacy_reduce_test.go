@@ -270,7 +270,7 @@ func TestLegacyExplicitMVCCSurvivesShardRetry(t *testing.T) {
 			plan := legacyQueryPlan(id, qviews.NewQueryNode(1))
 			plan.Mvcc = proto.Clone(req.GetQueryPlanMvcc()).(*viewpb.QueryPlanMVCC)
 			plan.WorkNodes = append(plan.WorkNodes, &viewpb.QueryPlanWorkNode{Node: &viewpb.QueryPlanWorkNode_StreamingNode{StreamingNode: &viewpb.StreamingWorkNode{Pchannel: "p"}}})
-			return &viewpb.GetQueryPlanResponse{Plan: plan}, nil
+			return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
 		}).Build()
 		mockey.Mock((*fakeViewQueryServiceClient).QueryOnView).To(func(_ *fakeViewQueryServiceClient, _ context.Context, node qviews.WorkNode, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
 			require.True(t, proto.Equal(fixed, req.Mvcc))
@@ -316,7 +316,7 @@ func TestLegacyBarrierMVCCSurvivesShardRetry(t *testing.T) {
 			plan := legacyQueryPlan(id, qviews.NewQueryNode(1))
 			plan.Mvcc = proto.Clone(fixed).(*viewpb.QueryPlanMVCC)
 			plan.WorkNodes = append(plan.WorkNodes, &viewpb.QueryPlanWorkNode{Node: &viewpb.QueryPlanWorkNode_StreamingNode{StreamingNode: &viewpb.StreamingWorkNode{Pchannel: "p"}}})
-			return &viewpb.GetQueryPlanResponse{Plan: plan}, nil
+			return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
 		}).Build()
 		mockey.Mock((*fakeViewQueryServiceClient).QueryOnView).To(func(_ *fakeViewQueryServiceClient, _ context.Context, node qviews.WorkNode, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
 			require.True(t, proto.Equal(fixed, req.Mvcc))
@@ -355,7 +355,7 @@ func TestLegacyRetryDiscardsLateResultsAndRetainsEmptyShardSnapshot(t *testing.T
 			if attempt == 1 {
 				plan.WorkNodes = append(plan.WorkNodes, &viewpb.QueryPlanWorkNode{Node: &viewpb.QueryPlanWorkNode_StreamingNode{StreamingNode: &viewpb.StreamingWorkNode{Pchannel: "p"}}})
 			}
-			return &viewpb.GetQueryPlanResponse{Plan: plan}, nil
+			return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
 		}).Build()
 		mockey.Mock((*fakeViewQueryServiceClient).QueryOnView).To(func(_ *fakeViewQueryServiceClient, ctx context.Context, node qviews.WorkNode, _ *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
 			if attempts.Load() == 1 {

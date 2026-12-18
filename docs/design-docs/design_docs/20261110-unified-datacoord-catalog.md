@@ -116,8 +116,9 @@ watches.
    a wildcard.
 3. Each type declares its layout and codec in one registration, checked at
    init; the catalog holds no per-type code.
-4. `DataCoordCatalog` embeds `GenericCatalog`: Update, Get, List, Watch.
-   There is no raw-bytes primitive and no per-type method.
+4. DataCoord holds a `GenericCatalog`: Update, UpdateAtomic, Get, List,
+   Watch. There is no raw-bytes primitive and no per-type method; the
+   `DataCoordCatalog` interface goes once its last typed method does.
 5. A condition belongs to the action it guards and names only that
    action's record; there is no condition on a whole `Update`. A subtree
    delete exists for cascading cleanup and takes no condition.
@@ -156,8 +157,7 @@ watches.
                       *ModelType and its action constructors
    generic_catalog.go GenericCatalog (Update, Get, List, Watch),
                       ListOptions, ListResult, WatchOptions, EventBatch
-   update_action.go   UpdateAction; typed entries not migrated yet
-   datacoord_catalog.go  DataCoordCatalog = GenericCatalog + not-yet-migrated methods
+   update_action.go   UpdateAction; typed entries of other catalogs
         │
         ▼
  internal/metastore/kv/datacoord   (catalog: generic)
@@ -182,11 +182,20 @@ type ModelType struct {
     GoType     reflect.Type                // reflect.TypeOf((*model.SegmentChangeGroup)(nil))
     Coordinate func(v any) []string        // identity fields only, no encoding
     Marshal    func(v any) ([]byte, error)
-    Unmarshal  func(value []byte) (any, error)
+    Unmarshal  func(coordinate []string, value []byte) (any, error)
+
+    CheckCoordinate bool                   // fail closed on a value that disagrees with its key
 }
 
 func RegisterModelType(t ModelType) *ModelType
 ```
+
+Encoding and decoding are symmetric: `Coordinate` and `Marshal` turn a
+value into its key and its stored value, and `Unmarshal` turns the key's
+coordinate and the stored value back into a value. A type whose value
+carries its identity ignores the coordinate; a type whose identity lives
+only in the key (a channel flag stores a bare string) takes it from the
+coordinate.
 
 Records form a tree. A record of a type sits at `Root/c1/.../cn`, where
 `c1...cn` is its coordinate, outermost first, and `n` is `Depth`. Every
@@ -243,11 +252,14 @@ var SegmentGroupType = RegisterModelType(ModelType{
 The catalog accepts only a `*ModelType` that `RegisterModelType` returned
 (`Registered`), so an unchecked layout never reaches the store.
 
-Every decoded record is checked against its key: after `Unmarshal`, the
-value's Go type must be `GoType` and its coordinate must equal the one in
-the key, or the read fails (`merr.ErrDataIntegrity` for a coordinate
-mismatch). A value written under the wrong key therefore fails closed
-instead of being served under a foreign identity.
+After `Unmarshal`, the value's Go type must be `GoType`. A type that sets
+`CheckCoordinate` (segment change groups, analyze tasks) is also checked
+against its key: the decoded coordinate must equal the one in the key, or
+the read fails with `merr.ErrDataIntegrity`, so a value written under the
+wrong key fails closed instead of being served under a foreign identity.
+The types migrated from typed methods, which loaded every record as
+stored, leave it unset, so records older versions wrote still load as
+they did.
 
 Cost: the registry is two lookups per action (`reflect.TypeOf` and a map
 read). The functions are stored once per type, never per value.
@@ -280,10 +292,9 @@ unconditional, so every existing constructor keeps its meaning.
 
 The catalog applies all actions of one `Update` call as one write: atomic
 when the op count fits the store's txn limit, otherwise ordered chunks in
-the caller's order (`txn.Commit`), except that the commit-marked ops of
-the types not migrated yet land in one final txn after the others. A
-migrated type has no commit markers: a write that must land last goes in
-a later `Update`; see [Commit markers](#commit-markers). A single-record
+the caller's order (`txn.Commit`). No op is commit-marked: a write that
+must land last goes in a later `Update`; see
+[Commit markers](#commit-markers). A single-record
 write is an `Update` with one action; there is no separate Put or Delete
 primitive.
 
@@ -405,16 +416,18 @@ v, err := catalog.Get(ctx, metastore.SegmentGroupType, []string{"10", "7"})
 ```go
 type GenericCatalog interface {
     Update(ctx context.Context, actions ...UpdateAction) error
+    UpdateAtomic(ctx context.Context, actions ...UpdateAction) error
     Get(ctx context.Context, t *ModelType, coordinate []string) (any, Revision, error)
     List(ctx context.Context, t *ModelType, coordinate []string, opts ListOptions) (ListResult, error)
     Watch(ctx context.Context, t *ModelType, coordinate []string, opts WatchOptions, fn func(EventBatch) error) error
 }
 
-type DataCoordCatalog interface {
-    GenericCatalog
-    // ... typed methods, migrated type by type
-}
 ```
+
+`DataCoordCatalog` embedded `GenericCatalog` and kept the typed methods
+while the types migrated; with the last one gone it is removed, and
+DataCoord code and tests hold a `GenericCatalog` (mock:
+`catalogmocks.GenericCatalog`).
 
 Go interface methods cannot have type parameters, so reads return `any`
 values of the type's `GoType`, which callers assert. A generic
@@ -549,35 +562,117 @@ and their mock expectations (`List` instead of `ListX`, `Update` instead of
      analyze task delete with the not yet migrated partition-stats actions
      in one `Update`, with the partition-stats info removal as the commit
      marker.
-2. The remaining types with the plain pattern. Every DataCoord type was
-   checked: under each root all records have one depth, and no level above
-   the last holds a value.
+2. The task, index, channel checkpoint and partition-stats info types
+   (done): twenty types with the plain pattern. Each one's typed
+   Save/List/Drop methods are removed from
+   `DataCoordCatalog`; callers write `Update` actions built by the type's
+   constructors and read with `List`.
 
    | Type | Root | Coordinate |
    |---|---|---|
    | import job, preimport task (v2, v3), import task (v2, v3), reshard task | `datacoord-meta/{import-job,preimport-task,preimport-v3-task,import-task,import-task-v3,reshard-task}` | `{id}` |
    | copy-segment job, task | `datacoord-meta/copy-segment-{job,task}` | `{id}` |
-   | compaction task | `datacoord-meta/compaction-task` | `{type}/{triggerID}/{planID}` (type is a string) |
+   | compaction task | `datacoord-meta/compaction-task` | `{type}/{triggerID}/{planID}` (type is the enum name) |
    | compaction target | `datacoord-meta/compaction-target` | `{targetID}` |
    | stats task | `datacoord-meta/stats-task` | `{taskID}` |
-   | partition stats info | `datacoord-meta/partition-stats` | `{coll}/{part}/{vchannel}/{version}` |
    | external refresh job, task | `datacoord-meta/external-collection-refresh-{job,task}` | `{id}` |
    | snapshot | `datacoord-meta/snapshot` | `{coll}/{snapshotID}` |
    | export snapshot job | `datacoord-meta/export-snapshot-job` | `{jobID}` |
-   | index | `field-index` | `{coll}/{indexID}` (value via `model.MarshalIndexModel`) |
-   | segment index | `segment-index` | `{coll}/{part}/{seg}/{buildID}` |
-   | DataView | `coord/dv` | `{coll}/"versions"/{streaming}/{compact}`, a fixed component (`corruptSkip`) |
+   | index | `field-index` | `{coll}/{indexID}` (`*model.Index`, stored via `model.MarshalIndexModel`) |
+   | segment index | `segment-index` | `{coll}/{part}/{seg}/{buildID}` (`*model.SegmentIndex`) |
+   | channel checkpoint | `datacoord-meta/channel-cp` | `{vchannel}` (`*msgpb.MsgPosition`, its `ChannelName`) |
+   | partition-stats info | `datacoord-meta/partition-stats` | `{coll}/{part}/{vchannel}/{version}` |
+   | channel flag | `datacoord-meta/channel-removal` | `{channel}` (`*metastore.ChannelFlag`, the bare string value, channel from the key) |
 
-   A vchannel name contains no "/".
-3. Types with codec quirks, handled in the type's functions: channel
-   checkpoint and channel removal flag (`{vchannel}`; the flag is a plain
-   string), current partition-stats version (`{coll}/{part}/{vchannel}`, a
-   decimal string).
+   Every value but the channel flag carries its own coordinate; the
+   flag's `Unmarshal` takes the channel from the key.
+   - External refresh: a task save and the job save, and the task deletes
+     and the job delete, stay one `Update` each, with the job last. The job
+     was the commit marker; with one marked op at the end, the chunked
+     fallback in the caller's order lands it last as before.
+   - Segment index: a segment index change and the segment manifest
+     pointer that publishes or retracts it land together, or fail
+     together: those writes are an `UpdateAtomic`, as `SegmentIndexEntry`
+     never took the chunked fallback. The catalog does not infer this from
+     the entry types. A batch save of segment indexes, one `MultiSave`
+     that failed over the limit, is atomic when it fits and takes the
+     chunked fallback over the limit.
+   - `UpdateCompactionTargetState` still reads the record in the catalog
+     (`GetCompactionTarget`), sets its state and saves it, so a target
+     missing from the catalog fails as before.
+   - Channel checkpoint: `SaveChannelCheckpoint(vchannel, pos)` saves a
+     copy of `pos` named `vchannel` when `pos` names another channel, so
+     the record sits under the vchannel the caller names, as the typed
+     method keyed it. Every writer today already names the vchannel; the
+     exception was the compatibility branch of the `UpdateChannelCheckpoint`
+     RPC for old clients. Its `Unmarshal` names a decoded position after
+     its key, as recovery did for checkpoints 2.2.2 stored with another
+     name (#22181), so GC now sees the same name.
+   - Channel flag: `MarkChannelAdded`, `ChannelExists` and
+     `RemoveDroppedChannelFlags` become metastore helpers over `Update`,
+     `Get` and a filtered `List`. Channel drop's flag delete was a commit
+     marker; it is the last action of its `Update` and the dropped segment
+     saves before it carry no marker, so the chunked fallback still lands
+     it last. Deleting the `removed` flags of older versions was chunked
+     by the txn limit; it is now one `Update`, atomic when it fits.
+   - Partition-stats info: the save was never a commit op, so its place in
+     a clustering publication is unchanged. The delete was the commit
+     marker of the partition-stats cleanup, which has at most three ops
+     (analyze task, version rollback, info) and always fits one txn; only
+     under a txn limit below three would the info removal now land before
+     the version rollback.
+3. Segments, the DataView and the current partition-stats version (done).
+   With them `DataCoordCatalog` is `GenericCatalog` alone, and is removed.
+
+   | Type | Root | Coordinate |
+   |---|---|---|
+   | segment | `datacoord-meta/s` | `{coll}/{part}/{seg}` (`*datapb.SegmentInfo` without binlogs) |
+   | insert, delta, stats, BM25 binlog | `datacoord-meta/{binlog,deltalog,statslog,bm25log}` | `{coll}/{part}/{seg}/{fieldID}` (`*metastore.InsertBinlog`, ..., the `FieldBinlog`, ids from the key) |
+   | DataView | `coord/dv` | `{coll}/versions/{streaming}/{compact}` |
+   | current partition-stats version | `datacoord-meta/current-partition-stats-version` | `{coll}/{part}/{vchannel}` (`*metastore.PartitionStatsVersion`, the bare decimal, ids from the key) |
+
+   - A segment is a record and, for a V2 segment, one record per field and
+     binlog kind; a V3 segment keeps its binlogs in its manifest and
+     stores the record alone. Helpers compose them: `AddSegment` (binlogs,
+     then the record), `UpdateSegment` (the record alone),
+     `AlterSegmentActions`/`AlterSegments` (the typed `AlterSegments`:
+     binlogs, records with the retiring segments, those dropped by
+     compaction, last, then removals; a dropped V2
+     segment whose binlogs are not stored gets them written for GC, which
+     reads the catalog first), `DropSegment` and `ListSegments`. The
+     typed `GcConfirm` goes: GC confirmation reads the MetaStore's
+     segments, not the catalog. DataCoord is their only writer and drops
+     a segment from the catalog before the store, which holds every
+     segment of a collection RootCoord has not removed.
+   - The record's `Marshal` drops the binlogs and, for V2, corrects the
+     row count from the insert binlogs, as every typed write did.
+     `ListSegments` rebuilds text index log paths under the chunk manager
+     root, which the MetaStore now holds
+     (`metacache.WithChunkManagerRootPath`); `NewCatalog` no longer takes
+     it.
+   - `DropSegment` removes the binlogs, then the record, in two `Update`s:
+     an atomic txn cannot mix exact and prefix deletes on TiKV. The typed
+     method removed the record key as a prefix, which also removed a
+     segment whose ID it prefixes; it now removes the record alone.
+   - The DataView manager takes the `GenericCatalog` and writes through
+     `SaveDataView`, `DropDataView` and `DropDataViews` actions;
+     `ListDataViews` skips a DataView that does not decode (it loads as
+     nil), as the typed list did.
+   - The index metadata mode, a single key with no coordinate written once
+     at startup, stays outside the generic catalog.
 
 ### Behaviour changes to decide per type
 
-- Decoding checks that a record's coordinate matches its key
-  (`ErrDataIntegrity`); the typed list methods did not.
+- None from decoding: the migrated types leave `CheckCoordinate` unset,
+  so a record whose value disagrees with its key loads as the typed list
+  methods loaded it. Segment change groups and analyze tasks keep the
+  check.
+- An empty coordinate component is rejected. The typed methods wrote and
+  removed keys such as `partition-stats/1/10//1` for an empty vchannel; no
+  production caller passes one.
+- Over the txn limit, `Update` takes the ordered chunked fallback. Batches
+  that were not atomic before (`AlterIndexes` in chunks of 64) are atomic
+  when they fit; nothing that was atomic before becomes chunked.
 - A type migrates with the `Update` semantics: ActionAdd and ActionUpdate
   both replace the record, and it drops its commit markers. Analyze tasks
   had none. Segment change groups had them on terminal saves and deletes;
@@ -586,33 +681,44 @@ and their mock expectations (`List` instead of `ListX`, `Update` instead of
 
 ### Commit markers
 
-`txn.Commit` keeps its commit markers for the types not migrated yet: over
-the txn limit it flushes the ops without a marker in the recorded order,
-then applies every commit-marked op in one final txn.
+The DataCoord catalog has no commit markers. Over the txn limit an
+`Update` flushes its ops in the caller's order; `txn.Commit` keeps markers
+only for the RootCoord and streaming node catalogs. A write that must
+become visible last, together with others, goes in a later
+`UpdateAtomic`, which fails instead of taking the chunked fallback. The
+fallback exists only for compatibility with the typed methods; every
+caller is to move to `UpdateAtomic`, and `Update` then becomes it.
 
-A migrated type has no markers. A write that must become visible last goes
-in a later `Update` than the writes it depends on. Segment change group
-publication (`applySegmentChangesLocked`) issues two:
+The three writes that had markers now split this way; each caller builds
+its two `Update`s itself:
 
-1. Alive groups, member and superseded segments, partition stats and the
-   DataView (whose own markers still land last within this `Update`).
-2. Terminal groups (COMMITTED/FAILED/ABORTED) and group deletes.
+- Flush (`UpdateSegmentsInfoAndDataView`): the segment binlogs and the
+  other segment records first; then, in an `UpdateAtomic`, the records of the
+  segments the DataView publishes first (`SealedAtDataVersion` is its
+  version) and the DataView. The binlogs of a published segment, and the
+  removal of its dropped binlog fields, stay in the first `Update`, so the
+  final one stays as small as the marked set was.
+- Segment change publication (`applySegmentChangesLocked`): alive groups,
+  member and superseded segments and partition stats infos first; then,
+  in an `UpdateAtomic`, the DataView, the current partition stats versions,
+  terminal groups (COMMITTED/FAILED/ABORTED) and group deletes. The typed
+  write committed terminal groups in a second `Update` after the DataView;
+  they now land with it, so a DataView is never published under a group
+  that is still alive.
+- Partition stats save and cleanup: one `UpdateAtomic` of at most
+  three ops, atomic as before.
 
-Memory follows each `Update` as it lands, so a failure of the second one
-(the retry ends only with its ctx) leaves memory where the catalog is. A
-crash, or such a failure, between them leaves an alive group whose members
-and DataView landed. Recovery already completes that state: a READY group with visible
-members is an interrupted publish, and DataViews are recomputed for
-collections with groups. The cost is a second round trip, and the gap
-between the two now exists for every publication, not only for one over
-the txn limit.
-
-Dropping markers for every type is the next step: the chunked fallback
-follows the caller's order, and a caller that needs its last writes atomic
-issues them as a final `Update` that must not be chunked. Flush is the
-hard case: its DataView and its publishing segment records must stay in
-one txn, after the segment binlogs, so `SegmentEntry` must split into its
-binlogs and its record.
+Memory follows a publication once it has landed, so a failure of a later
+`Update` (the retry ends only with its ctx) leaves memory where the
+catalog is. A crash between the `Update`s leaves the state a single
+`Update` could leave on the chunked fallback before its final txn:
+binlogs and unpublished records written, the publication not visible.
+For flush a retry rewrites both. For a segment change publication,
+recovery completes it: a READY group with visible members is an
+interrupted publish, which rewrites the partition stats versions, and
+DataViews are recomputed for collections with groups. The cost is a
+round trip per `Update`, and these intermediate states now occur on
+every crash between them, not only for a write over the txn limit.
 
 ### Conditional writes
 
@@ -680,10 +786,9 @@ and the pk-index manifest pointer). A predicate target carries its condition
 (`PredTargetKeyNotExist`, `PredTargetUnchangedSince`, ...); there is no
 separate predicate type.
 
-- Batches that issue one unbounded `MultiSave` today
-  (`SaveCopySegmentTasksBatch`, `AlterSegmentIndexes`) become atomic-if-fits,
-  chunked otherwise. On etcd, a batch over the txn op limit fails today and
-  succeeds after (as ordered, non-atomic chunks).
+- `AlterSegmentIndexes` (one `MultiSave`) is atomic when it fits and
+  takes the chunked fallback over the limit. `SaveCopySegmentTasksBatch`
+  had no caller and is removed.
 - `AlterIndexes` (non-atomic chunks of 64 today) becomes atomic when it fits.
 - Prefix drops (`RemoveWithPrefix`, `MultiSaveAndRemoveWithPrefix`) become
   subtree deletes, one op each, in the same txn as the record writes.
@@ -694,7 +799,7 @@ separate predicate type.
   unaffected.
 - No new metadata and no WAL change, so CDC replication is unaffected. The
   catalog stays local to each cluster.
-- The `DataCoordCatalog` mock is regenerated whenever the interface changes.
+- The `GenericCatalog` mock is regenerated whenever the interface changes.
   In the POC its `Get`, `List` and `Watch` were edited by hand in mockery's
   layout: the checked-in `bin/mockery` (v2.53.3) fails to load packages with
   the current Go toolchain.
@@ -755,8 +860,8 @@ In the POC (type-checked, not yet run):
 - `kv/datacoord/analyze_task_test.go`: the coordinate and legacy key, byte
   identity of a save, an add and a delete, a nil task rejected, `List` and
   `Get`, fail-closed decoding, and the composition with partition-stats
-  actions on the chunked fallback (the partition-stats info removal lands
-  last).
+  actions over the txn limit (`UpdateAtomic` fails without writing;
+  `Update` takes the chunked fallback in the caller's order).
 - Business tests in `datacoord/...`: mock expectations move from
   `ListSegmentChangeGroups` / `ListAnalyzeTasks` to `List`, and from
   `DropSegmentChangeGroups` / `SaveAnalyzeTask` to `Update`.
@@ -781,13 +886,7 @@ In the POC (type-checked, not yet run):
 
 Hard cases that keep their typed paths for now:
 
-- Segments: one record split over a segment key and per-field binlog keys,
-  with `AlterEncoding` compatibility writes and the `publishesSegmentVersion`
-  commit-marker rule. Needs types spanning several roots.
-- Segment-index `Update` transitions, which must not take the chunked
-  fallback (`CommitWithoutFallback`).
 - `UpdateCompactionTargetState`: read-modify-write inside the catalog.
-- `GcConfirm`: an existence check on segment key prefixes.
 - Leader fencing: a condition on the leader's term key that guards a whole
   `Update`, so a former DataCoord leader cannot write after a failover.
   This is the one condition that belongs to the write rather than to an
@@ -798,11 +897,6 @@ Hard cases that keep their typed paths for now:
   ts) so that each action can carry its own revision.
 - A check-only action, for a write that depends on a record it does not
   write (write skew), once a caller needs one.
-- Dropping commit markers for the types not migrated yet: a chunked
-  fallback in the caller's order and a final atomic `Update`, with
-  `SegmentEntry` split into binlogs and record
-  ([Commit markers](#commit-markers)). Required before segments and
-  DataViews migrate.
 - A wire identity for a type once the catalog server exists (the root can
   serve), since calls now pass a `*ModelType`.
 - IO that bypasses the catalog: the global ID allocator, the pk-index

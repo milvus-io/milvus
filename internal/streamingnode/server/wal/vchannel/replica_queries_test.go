@@ -900,18 +900,8 @@ func TestReplicaSealRetentionDuringCaptureAndRuntimeReuse(t *testing.T) {
 			sealed.SealedAtDataVersion = &viewpb.DataVersion{StreamingVersion: 11}
 			defer mockey.Mock(mockey.GetMethod(catalog, "ListVChannel")).Return([]*streamingpb.VChannelMeta{vc}, nil).Build().UnPatch()
 			gate, cancel := context.WithCancel(t.Context())
-			var reads atomic.Int64
-			defer mockey.Mock(mockey.GetMethod(catalog, "ListSegmentAssignment")).To(func(ctx context.Context, _ string) ([]*streamingpb.SegmentAssignmentMeta, error) {
-				if reads.Add(1) == 1 {
-					return []*streamingpb.SegmentAssignmentMeta{growing}, nil
-				}
-				select {
-				case <-ctx.Done():
-					return nil, ctx.Err()
-				case <-gate.Done():
-				}
-				return []*streamingpb.SegmentAssignmentMeta{sealed}, nil
-			}).Build().UnPatch()
+			syncStarted := make(chan struct{}, 1)
+			defer mockey.Mock(mockey.GetMethod(catalog, "ListSegmentAssignment")).Return([]*streamingpb.SegmentAssignmentMeta{growing}, nil).Build().UnPatch()
 			q := NewReplicaQueries(t.Context(), "p", replica.NewBuffer(30), 30)
 			defer q.Close()
 			defer cancel()
@@ -930,6 +920,23 @@ func TestReplicaSealRetentionDuringCaptureAndRuntimeReuse(t *testing.T) {
 							case <-ctx.Done():
 								return
 							}
+						}
+						// The writer now supplies seals from memory. Pause synchronization
+						// at the runtime boundary to exercise the same retention window.
+						syncAssignments := v.SyncShardAssignments
+						v.SyncShardAssignments = func(ctx context.Context, required int64, enqueue func(walview.VChannelResourceEvent) bool) error {
+							if required > 10 {
+								select {
+								case syncStarted <- struct{}{}:
+								default:
+								}
+								select {
+								case <-ctx.Done():
+									return ctx.Err()
+								case <-gate.Done():
+								}
+							}
+							return syncAssignments(ctx, required, enqueue)
 						}
 						install(v)
 					})
@@ -979,7 +986,11 @@ func TestReplicaSealRetentionDuringCaptureAndRuntimeReuse(t *testing.T) {
 			}
 			assertHeld()
 			installNow()
-			require.Eventually(t, func() bool { return reads.Load() == 2 }, 5*time.Second, time.Millisecond)
+			select {
+			case <-syncStarted:
+			case <-time.After(5 * time.Second):
+				t.Fatal("runtime did not synchronize assignments")
+			}
 			assertHeld()
 			cancel()
 			expectReplicaAdmission(t, next, true)

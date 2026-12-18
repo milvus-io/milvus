@@ -705,3 +705,28 @@ func TestMinioObjectStorageMultipartConfiguration(t *testing.T) {
 	_, err = (&MinioObjectStorage{}).CopyObjectCrossBucketAndGetSize(context.Background(), "s", "s", "d", "d")
 	require.ErrorIs(t, err, merr.ErrParameterInvalid)
 }
+
+func TestMinioObjectStorageZeroOffsetRange(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodGet, r.Method)
+		assert.Equal(t, "bytes=0-3", r.Header.Get("Range"))
+		w.Header().Set("Content-Length", "4")
+		w.Header().Set("Content-Range", "bytes 0-3/8")
+		w.Header().Set("Last-Modified", "Wed, 23 Sep 2026 00:00:00 GMT")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = io.WriteString(w, "abcd")
+	}))
+	defer server.Close()
+	client, err := minio.New(strings.TrimPrefix(server.URL, "http://"), &minio.Options{
+		Creds: credentials.NewStaticV4("access-key", "secret-key", ""), Region: "us-east-1", BucketLookup: minio.BucketLookupPath,
+	})
+	require.NoError(t, err)
+	store := &MinioObjectStorage{Client: client}
+	reader, err := store.GetObject(t.Context(), "src-bucket", "source", 0, 4)
+	require.NoError(t, err)
+	defer reader.Close()
+	buf := make([]byte, 4)
+	_, err = io.ReadFull(reader, buf)
+	require.NoError(t, err)
+	require.Equal(t, "abcd", string(buf))
+}

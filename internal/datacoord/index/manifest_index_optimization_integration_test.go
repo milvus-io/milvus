@@ -37,7 +37,7 @@ import (
 
 func TestManifestLastIndexDropClearsMarkerAtomically(t *testing.T) {
 	ctx := context.Background()
-	catalog := catalogkv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := catalogkv.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m, _ := BootMetaForRestart(t, catalog, 300)
 	root := t.TempDir()
 	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: root}
@@ -59,7 +59,7 @@ func TestManifestLastIndexDropClearsMarkerAtomically(t *testing.T) {
 	previous := m.GetSegment(ctx, 8001).GetManifestPath()
 	readFailure := mockey.Mock((*meta.Meta).ReadManifestIndexesWithIO).Return([]packed.ManifestIndexInfo(nil), merr.ErrServiceUnavailable).Build()
 	t.Cleanup(func() { readFailure.UnPatch() })
-	failure := mockey.Mock((*catalogkv.Catalog).Update).Return(merr.ErrServiceUnavailable).Build()
+	failure := mockey.Mock((*catalogkv.Catalog).UpdateAtomic).Return(merr.ErrServiceUnavailable).Build()
 	t.Cleanup(func() { failure.UnPatch() })
 	require.ErrorIs(t, drop(2), merr.ErrServiceUnavailable)
 	failure.UnPatch()

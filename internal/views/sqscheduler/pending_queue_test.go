@@ -9,18 +9,18 @@ import (
 
 func TestSQSchedulerGroupedPendingQueue(t *testing.T) {
 	q := newHandlePendingQueue()
-	stage := func(rank, order uint64, n int, gpu bool) *stageRequest {
+	stage := func(rank uint64, n int, gpu bool) *stageRequest {
 		r := newStageRequest(t.Context(), "search", n)
-		r.rank, r.sequence, r.gpu = rank, order, gpu
+		r.owner, r.gpu = &SQHandle{rank: rank}, gpu
 		q.push(r)
 		return r
 	}
 
 	require.Nil(t, q.peek(true))
-	stage(1, 1, 0, false)
-	b := stage(2, 2, 1, false)
-	bulk := stage(1, 3, 3000, true)
-	a := stage(1, 4, 1, false)
+	stage(1, 0, false)
+	b := stage(3, 1, false)
+	bulk := stage(1, 3000, true)
+	a := stage(2, 1, false)
 	require.Equal(t, 3002, q.len())
 	require.Equal(t, 1, q.gpu.Len())
 	require.Equal(t, 2, q.cpu.Len())
@@ -38,11 +38,9 @@ func TestSQSchedulerGroupedPendingQueue(t *testing.T) {
 		require.True(t, q.remove(task))
 	}
 	require.Same(t, a.entries[0], q.peek(true))
-	b.rank = 1
-	q.refresh(b)
+	q.remove(a.entries[0])
 	require.Same(t, b.entries[0], q.peek(true))
 	q.remove(b.entries[0])
-	q.remove(a.entries[0])
 	require.Empty(t, q.nqMergeIndex)
 	require.Zero(t, q.len())
 	require.Nil(t, q.peek(true))
@@ -52,11 +50,15 @@ func TestSQSchedulerGroupedPendingQueue(t *testing.T) {
 // uses only handle priority and eligibility, independently of heap positions.
 func TestSQSchedulerGroupedQueueMatchesIndividualTasks(t *testing.T) {
 	q := newHandlePendingQueue()
+	owners := map[uint64]*SQHandle{}
 	var flat []*stageTask
 	var stages []*stageRequest
 	for i, rank := range []uint64{3, 1, 2, 1, 4, 3, 2, 1} {
 		r := newStageRequest(t.Context(), "stage", 1+i)
-		r.gpu, r.rank, r.sequence = i%2 == 0, rank, uint64(i+1)
+		if owners[rank] == nil {
+			owners[rank] = &SQHandle{rank: rank}
+		}
+		r.gpu, r.owner = i%2 == 0, owners[rank]
 		q.push(r)
 		stages = append(stages, r)
 		flat = append(flat, r.entries...)
@@ -75,7 +77,7 @@ func TestSQSchedulerGroupedQueueMatchesIndividualTasks(t *testing.T) {
 			if r.gpu && !gpuAvailable {
 				continue
 			}
-			if best == -1 || r.rank < flat[best].request.rank {
+			if best == -1 || r.owner.rank < flat[best].request.owner.rank || (r.owner == flat[best].request.owner && !r.gpu && flat[best].request.gpu) {
 				best = i
 			}
 		}

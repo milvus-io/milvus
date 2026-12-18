@@ -24,6 +24,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/options"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
@@ -254,7 +255,9 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 			if err != nil {
 				return nil, err
 			}
-			readSide, err = o.startReadReplica(ctx, o.replicaReadBackend(raw), cp)
+			// The scanner feeds bounded recovery. Its persisted views need the
+			// recovered writer and are registered at the startup barrier below.
+			readSide, err = o.startReadReplica(ctx, o.replicaReadBackend(raw), cp, false)
 			if err != nil {
 				return nil, err
 			}
@@ -346,7 +349,11 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 		recovery.WithRecoveryFatalHandler(roWAL.markUnavailable),
 		recovery.WithQueryViewRecovery(func(manager *vchannel.PChannelRecoveryManager) func() {
 			if readSide != nil {
-				return readSide.readQueries.BindWriter(manager)
+				detach := readSide.readQueries.BindWriter(manager)
+				if resources.coldReader != nil {
+					readSide.recoverReplicaViews(persistedViews)
+				}
+				return detach
 			}
 			resources.queryViewHandler = snview.RecoverPChannelSNQueryViewHandler(roWAL.availableCtx, opt.Channel.Name, catalog, manager, persistedViews)
 			return nil
@@ -475,7 +482,7 @@ func (o *openerAdaptorImpl) openReadReplica(ctx context.Context, channel types.P
 	if err != nil {
 		return nil, err
 	}
-	r, err := o.startReadReplica(ctx, o.replicaReadBackend(l), cp)
+	r, err := o.startReadReplica(ctx, o.replicaReadBackend(l), cp, true)
 	if err != nil {
 		return nil, err
 	}
@@ -483,21 +490,20 @@ func (o *openerAdaptorImpl) openReadReplica(ctx context.Context, channel types.P
 	return r, nil
 }
 
-func (o *openerAdaptorImpl) startReadReplica(ctx context.Context, l walimpls.WALImpls, cp *utility.WALCheckpoint) (*roWALAdaptorImpl, error) {
+func (o *openerAdaptorImpl) startReadReplica(ctx context.Context, l walimpls.WALImpls, cp *utility.WALCheckpoint, recoverViews bool) (*roWALAdaptorImpl, error) {
 	id := o.idAllocator.Allocate()
 	r := adaptImplsToROWAL(l, func() { o.walInstances.Remove(id) })
 	r.replicaOpener = o
 	r.replicaBuffer = replica.NewBuffer(cp.TimeTick)
-	persisted, err := resource.Resource().StreamingNodeCatalog().ListQueryViews(ctx, l.Channel().Name)
-	if err != nil {
-		r.Close()
-		return nil, err
-	}
-	// The WAL catalog owns committed Up records. The writer's first complete
-	// snapshot reconciles pending targets and retires locally recovered views.
 	r.readQueries = vchannel.NewReplicaQueries(r.availableCtx, l.Channel().Name, r.replicaBuffer, cp.TimeTick)
-	r.readViews = snview.RecoverPChannelSNQueryViewHandler(r.availableCtx, l.Channel().Name, nil, r.readQueries, persisted)
-	r.follower = newFollower(l.Channel().Name, r.readViews, persisted)
+	if recoverViews {
+		persisted, err := resource.Resource().StreamingNodeCatalog().ListQueryViews(ctx, l.Channel().Name)
+		if err != nil {
+			r.Close()
+			return nil, err
+		}
+		r.recoverReplicaViews(persisted)
+	}
 	r.replicaReaderDone = make(chan struct{})
 	r.replicaScanner = newScannerAdaptor(fmt.Sprintf("replica-%d", l.Channel().WALReplicaID), l,
 		wal.ReadOption{DeliverPolicy: options.DeliverPolicyStartFrom(cp.MessageID), IgnorePauseConsumption: true}, r.scanMetrics.NewScannerMetrics(), nil, scannerConfig{replicaBuffer: r.replicaBuffer, replicaObserve: r.readQueries.Observe})
@@ -512,6 +518,14 @@ func (o *openerAdaptorImpl) startReadReplica(ctx context.Context, l walimpls.WAL
 	}()
 	o.walInstances.Insert(id, r)
 	return r, nil
+}
+
+// The WAL catalog owns committed Up records. The writer's first complete
+// snapshot reconciles pending targets and retires locally recovered views.
+func (r *roWALAdaptorImpl) recoverReplicaViews(persisted []*viewpb.QueryViewOfShard) {
+	channel := r.Channel().Name
+	r.readViews = snview.RecoverPChannelSNQueryViewHandler(r.availableCtx, channel, nil, r.readQueries, persisted)
+	r.follower = newFollower(channel, r.readViews, persisted)
 }
 
 // openROWAL opens a read only wal instance for the channel.

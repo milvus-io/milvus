@@ -37,22 +37,26 @@ const indexMemIndexes = 10000
 // indexMemCatalog serves freshly decoded indexes to NewIndexMeta, as the KV
 // catalog does.
 type indexMemCatalog struct {
-	metastore.DataCoordCatalog
+	metastore.GenericCatalog
 	template []byte
 }
 
-func (c *indexMemCatalog) ListIndexes(context.Context) ([]*model.Index, error) {
-	indexes := make([]*model.Index, indexMemIndexes)
-	for i := range indexes {
+// List lists the indexes; every other type is empty.
+func (c *indexMemCatalog) List(_ context.Context, t *metastore.ModelType, _ []string, _ metastore.ListOptions) (metastore.ListResult, error) {
+	var res metastore.ListResult
+	if t != metastore.IndexType {
+		return res, nil
+	}
+	for i := 0; i < indexMemIndexes; i++ {
 		fieldIndex := &indexpb.FieldIndex{}
 		if err := proto.Unmarshal(c.template, fieldIndex); err != nil {
-			return nil, err
+			return res, err
 		}
 		fieldIndex.IndexInfo.CollectionID += int64(i)
 		fieldIndex.IndexInfo.IndexID += int64(i)
-		indexes[i] = model.UnmarshalIndexModel(fieldIndex)
+		res.Values = append(res.Values, model.UnmarshalIndexModel(fieldIndex))
 	}
-	return indexes, nil
+	return res, nil
 }
 
 func indexMemHeapAlloc() uint64 {
