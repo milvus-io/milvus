@@ -8,7 +8,6 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -154,10 +153,10 @@ func TestSplitProtoRoundTrips(t *testing.T) {
 		},
 		&streamingpb.VChannelMeta{
 			Vchannel:             "t1",
+			State:                streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING,
 			SplitGenesisTimeTick: 120,
 			Split: &streamingpb.VChannelSplitState{
 				SplitTaskId:     29,
-				State:           etcdpb.ShardState_ShardSplitSourcePreparing,
 				SourceVchannel:  "t1",
 				TargetVchannels: []string{"t3", "t4"},
 				PrepareTimeTick: 240,

@@ -585,9 +585,11 @@ func TestDataViewMembershipEqualMatchesCanonicalClones(t *testing.T) {
 		"schema":          func(v *viewpb.DataViewOfCollection) { v.SchemaVersion++ },
 		"growing":         func(v *viewpb.DataViewOfCollection) { v.Shards[0].GrowingTransformStartAfterTimetick++ },
 		"compacted":       func(v *viewpb.DataViewOfCollection) { v.Shards[0].CompactedTransformStartAfterTimetick++ },
-		"split-source":    func(v *viewpb.DataViewOfCollection) { v.Shards[0].SplitSource = &viewpb.SplitSource{ParentVchannel: "s0", GrowingStartAfterTimetick: 10} },
-		"stats":           func(v *viewpb.DataViewOfCollection) { partition(v).PartitionStatsVersion++ },
-		"manifest":        func(v *viewpb.DataViewOfCollection) { partition(v).SegmentManifestVersions[1]++ },
+		"split-source": func(v *viewpb.DataViewOfCollection) {
+			v.Shards[0].SplitSource = &viewpb.SplitSource{ParentVchannel: "s0", GrowingStartAfterTimetick: 10}
+		},
+		"stats":    func(v *viewpb.DataViewOfCollection) { partition(v).PartitionStatsVersion++ },
+		"manifest": func(v *viewpb.DataViewOfCollection) { partition(v).SegmentManifestVersions[1]++ },
 		"required-streaming-version": func(v *viewpb.DataViewOfCollection) {
 			v.Shards[0].RequiredStreamingVersion++
 		},
