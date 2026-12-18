@@ -19,7 +19,6 @@ package compactor
 import (
 	"context"
 	"fmt"
-	"github.com/milvus-io/milvus/internal/util/rrcontrol"
 	"runtime/debug"
 	"time"
 
@@ -35,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/flushcommon/io"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/rrcontrol"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"

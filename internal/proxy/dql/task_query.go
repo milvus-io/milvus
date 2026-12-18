@@ -3,7 +3,6 @@ package dql
 import (
 	"context"
 	"fmt"
-	"github.com/milvus-io/milvus/internal/util/rrcontrol"
 	"io"
 	"strconv"
 	"strings"
@@ -35,6 +34,7 @@ import (
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/util/reduce/orderby"
+	"github.com/milvus-io/milvus/internal/util/rrcontrol"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
