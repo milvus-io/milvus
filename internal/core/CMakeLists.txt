@@ -123,7 +123,9 @@ set( CMAKE_CXX_STANDARD_REQUIRED on )
 # includes OTel headers; a mismatch causes an ODR violation / ABI break
 # because nostd::shared_ptr has a completely different memory layout (32-byte
 # PlacementBuffer) compared to std::shared_ptr (16 bytes).
-add_compile_definitions( OPENTELEMETRY_STL_VERSION=2017 )
+# Use the same ABI as milvus-common and Knowhere for embedded milvus-storage.
+set( STORAGE_OTEL_STL_VERSION 2017 )
+add_compile_definitions( OPENTELEMETRY_STL_VERSION=${STORAGE_OTEL_STL_VERSION} )
 
 set( MILVUS_SOURCE_DIR      ${PROJECT_SOURCE_DIR} )
 set( MILVUS_BINARY_DIR      ${PROJECT_BINARY_DIR} )
@@ -385,7 +387,9 @@ endif ()
 config_summary()
 
 # **************************** Source files ****************************
-if ( BUILD_UNIT_TEST STREQUAL "ON" AND BUILD_COVERAGE STREQUAL "ON" )
+if (BUILD_SERVER_COVERAGE)
+    include(cmake/ServerCoverage.cmake)
+elseif ( BUILD_UNIT_TEST STREQUAL "ON" AND BUILD_COVERAGE STREQUAL "ON" )
     append_flags( CMAKE_CXX_FLAGS
                   FLAGS
                         "-fprofile-arcs"

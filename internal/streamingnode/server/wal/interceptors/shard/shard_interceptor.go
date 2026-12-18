@@ -120,7 +120,9 @@ func (impl *shardInterceptor) handleCreateCollection(ctx context.Context, msg me
 	impl.shardManager.CreateCollection(message.MustAsImmutableCreateCollectionMessageV1(msg.IntoImmutableMessage(msgID)))
 	// Register the immutable snapshot retained by the shard manager, including
 	// schemas decoded from legacy CreateCollection messages.
-	impl.allocFunctionRunners(header.GetCollectionId(), createCollectionMsg.VChannel(), impl.shardManager.GetCollectionSchemaSnapshot(header.GetCollectionId()))
+	schema := impl.shardManager.GetCollectionSchemaSnapshot(header.GetCollectionId())
+	impl.allocFunctionRunners(header.GetCollectionId(), createCollectionMsg.VChannel(), schema)
+	impl.pkIndex.onCreateCollection(ctx, createCollectionMsg.VChannel(), header.GetCollectionId(), schema)
 	return msgID, nil
 }
 
@@ -331,8 +333,8 @@ func (impl *shardInterceptor) handleManualFlushMessage(ctx context.Context, msg 
 		// CreateCollection's business-channel ACKs. Its ID is never reused, so a
 		// missing shard here means Drop overtook the flush (including on retry
 		// after WAL recovery). Append an empty best-effort flush for the dropped
-		// collection. It follows normal consuming ACK/resource-key ordering without
-		// an additional dependency on Drop completion. Never synthesize an ACK or
+		// collection. Its consuming ACK follows Drop in the same VChannel lane,
+		// even when a rename changed the collection-name resource key. Never synthesize an ACK or
 		// apply this exception to historical/replicated flushes or other errors.
 		segmentIDs = nil
 	}
@@ -603,6 +605,9 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 	}
 	if err != nil {
 		return nil, insertOrUpsertMetadataError(err)
+	}
+	if err := interceptors.ValidatePreShardWrite(ctx, msg); err != nil {
+		return nil, err
 	}
 	schema := impl.shardManager.GetCollectionSchemaSnapshot(collectionID)
 	if schema == nil {

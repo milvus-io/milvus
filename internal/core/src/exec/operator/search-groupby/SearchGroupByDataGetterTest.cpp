@@ -74,10 +74,15 @@ class CountingStringColumn : public Base {
         return Base::GetChunk(ctx, chunk_id);
     }
 
-    ColumnInterface::LocalFormat
-    GetLocalFormat() const override {
-        return stats_->take_only ? ColumnInterface::LocalFormat::Vortex
-                                 : Base::GetLocalFormat();
+    void
+    InitGetter(OpContext* ctx,
+               ColumnInterface::GetterPinPolicy policy,
+               ColumnInterface::AnyGetter getter) const override {
+        if (stats_->take_only) {
+            ChunkStorage::InitGetter(ctx, policy, getter);
+        } else {
+            Base::InitGetter(ctx, policy, getter);
+        }
     }
 
     ColumnInterface::TakeResultPtr

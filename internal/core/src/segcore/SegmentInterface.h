@@ -148,7 +148,7 @@ class SegmentInterface {
                     milvus::OpContext* op_ctx = nullptr) const = 0;
 
     virtual bool
-    Contain(const PkType& pk) const = 0;
+    Contain(const PkType& pk, milvus::OpContext* op_ctx = nullptr) const = 0;
 
     virtual std::unique_ptr<SearchResult>
     Search(const query::Plan* Plan,

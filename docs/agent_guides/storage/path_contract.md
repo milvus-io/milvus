@@ -42,6 +42,10 @@ Explore is a separate layout: local temporary manifests live under
   TEXT stats results contain complete keys; JSON stats results contain names
   relative to their field's stats directory. Resolve those names once at the
   consuming boundary.
+- Reshard, Import V2, L0 import and L0 compaction share the scratch root
+  `localStorage.path/import_v3_spill/` with Import V3 merge runs. Each task
+  removes its own temporary files. Startup cleanup removes abandoned files
+  there and preserves durable `import_v3/` fragments and manifests.
 - Cleanup uses the same layout as the producer. Preserve remote keys exactly:
   `.`, `..`, and repeated separators are literal object-key components.
 - Vortex local mmap files under `<mmap root>/vortex/` are ephemeral caches. The
@@ -123,6 +127,21 @@ leftovers. Reclamation of those leftovers is not guaranteed during that process'
 lifetime. Cache files are never restored across
 restarts and are not manifests or DataCoord GC objects.
 
+## Primary key compaction scratch
+
+DataNode compaction scratch files live under
+`<localStorage.path>/pk_index/_compaction/<hex(clusterID)>-<taskID>-<outputIdBegin>/`.
+The cluster ID is hex-encoded to keep tenant identities distinct without path
+separators. Each task uses the submitting cluster's storage configuration for
+remote inputs and outputs. The executor clears only `pk_index/_compaction` before its first task and
+removes individual task directories on Drop/reaping. Ordinary local import
+sources cannot use the reserved `pk_index` namespace. `_compaction` is outside
+the numeric collection directories scanned by PK-index GC and outside the
+`cache/` tree removed by QueryNode on non-POSIX startup. The former top-level
+`<localStorage.path>/pkindex_compaction` was not reserved against caller staging;
+leave it untouched, including during upgrades. Any leftovers from development
+builds require operator inspection before manual cleanup.
+
 ## Segment index summaries
 
 DataCoord recovers completed vector and scalar index inventory from catalog
@@ -173,6 +192,18 @@ v3.0.7 cannot restore an export containing layout-v2 (segment-rooted) index file
 See the [index summary design](../../design-docs/design_docs/20261110-segment-index-summary.md).
 
 ## Local upgrade compatibility
+
+The primary key index engine uses sibling `gen-N`, `staged-N`, and `retired-N`
+directories. `generationDir` creates the generation path and
+`existingGenerations` discovers it using the same `gen-` prefix. Engine `Open`
+does not migrate earlier generation directory names. The streaming-node
+primary key index stores per-vchannel local state under
+`<localStorage.path>/pk_index/_streaming/<vchannel>/{engine,sst}` (reserved
+under `common.PKIndexPath`, separate from `_compaction` and numeric collection
+directories). `pkindex.openIndex` currently removes leftover local `engine/`
+and `sst/` directories before opening an empty index; production recovery
+wiring remains follow-up work. These local names do not change the complete object keys built
+by `internal/pkindex/objpath.go`.
 
 The official Docker Compose and embedded standalone launchers run Milvus as the
 image's `milvus` user. Before starting Milvus, their one-shot volume initializer
@@ -324,7 +355,8 @@ source boundary. Remote keys remain complete keys, defaulting to
 `<storage-root>/file_resource`; local sources default to
 `<localStorage.path>/file_resource`. Local relative paths resolve to absolute
 paths before registration is persisted. Admission rejects out-of-range paths
-before backend probes and bounds actual reads as well as size metadata.
+before backend probes. `common.fileResource.maxFileSize` limits both reported
+size and actual reads to 256 MiB by default. Set it to `0` for unlimited size.
 Registered resource downloads retain their recorded path across operator policy
 changes and remain bounded by the object's reported size, with atomic cache
 publication only after a complete download.

@@ -25,7 +25,6 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
-#include <deque>
 #include <filesystem>
 #include <functional>
 #include <limits>
@@ -109,6 +108,12 @@ WriteRawData(const std::string& path, const void* data, size_t bytes) {
                   strerror(errno));
     }
     WriteAll(fd, data, bytes, path, "vector build input");
+    if (::fsync(fd) != 0) {
+        ThrowInfo(FileWriteFailed,
+                  "failed to fsync vector build input {}: {}",
+                  path,
+                  strerror(errno));
+    }
     if (::close(std::exchange(fd, -1)) != 0) {
         ThrowInfo(FileWriteFailed,
                   "failed to close vector build input {}: {}",
@@ -1683,7 +1688,7 @@ detail::VisitFieldDataFromStorageV2Paged(
     const auto slice_size = FILE_SLICE_SIZE.load();
     AssertInfo(slice_size > 0, "[StorageV2] file slice size must be positive");
     const auto parallel_degree =
-        std::max<uint64_t>(1, DEFAULT_FIELD_MAX_MEMORY_LIMIT / slice_size);
+        std::max<uint64_t>(1, window_bytes / slice_size);
 
     // remote files might not followed the sequence of column group id,
     // so we need to put into map<column_group_id, remote_chunk_files>
@@ -1899,6 +1904,7 @@ detail::VisitFieldDataFromStorageV2Paged(
                      fs,
                      prepared,
                      parallel_degree,
+                     window_bytes,
                      row_groups = std::move(row_groups)]() mutable {
                         auto strategy = std::make_unique<
                             segcore::ParallelDegreeSplitStrategy>(
@@ -1908,7 +1914,7 @@ detail::VisitFieldDataFromStorageV2Paged(
                         LoadWithStrategy(
                             std::vector<std::string>{column_group_file},
                             channel,
-                            DEFAULT_FIELD_MAX_MEMORY_LIMIT,
+                            window_bytes,
                             std::move(strategy),
                             row_group_lists,
                             fs,
@@ -2038,6 +2044,75 @@ GetFieldDatasFromStorageV2(std::vector<std::vector<std::string>>& remote_files,
     return field_data_list;
 }
 
+static std::unique_ptr<milvus_storage::api::Reader>
+CreateManifestFieldReader(
+    const std::shared_ptr<milvus_storage::api::ColumnGroups>& groups,
+    const std::shared_ptr<arrow::Schema>& schema,
+    const std::string& column,
+    std::shared_ptr<const milvus_storage::api::Properties> properties) {
+    auto columns = std::make_shared<std::vector<std::string>>(
+        std::vector<std::string>{column});
+    auto reader = milvus_storage::api::Reader::create(
+        groups, schema, columns, std::move(properties));
+    AssertInfo(reader != nullptr, "Failed to create manifest reader");
+    if (PluginLoader::GetInstance().getCipherPlugin()) {
+        reader->set_keyretriever([](const std::string& key_metadata) {
+            return KeyRetriever().GetKey(key_metadata);
+        });
+    }
+    return reader;
+}
+
+// Storage chooses the read rounds. Copy each Arrow slice directly into the
+// final tensor before advancing the scan, without staging FieldData.
+static arrow::Result<size_t>
+ReadVectorInput(milvus_storage::api::Reader& reader,
+                size_t expected_rows,
+                size_t row_bytes,
+                const std::function<uint8_t*()>& allocate) {
+    ARROW_ASSIGN_OR_RAISE(auto scan, reader.get_record_batch_reader(""));
+    if (row_bytes == 0 || expected_rows > SIZE_MAX / row_bytes) {
+        return arrow::Status::Invalid("Invalid vector input size");
+    }
+    auto* destination = allocate();
+    size_t rows = 0;
+    while (true) {
+        ARROW_ASSIGN_OR_RAISE(auto batch, scan->Next());
+        if (!batch) {
+            break;
+        }
+        if (batch->num_rows() == 0) {
+            continue;
+        }
+        if (batch->num_columns() != 1 ||
+            batch->num_rows() > expected_rows - rows) {
+            return arrow::Status::Invalid(
+                "Vector input does not match its destination");
+        }
+        const auto& values = batch->column(0);
+        if (values->type_id() != arrow::Type::FIXED_SIZE_BINARY ||
+            values->null_count() != 0) {
+            return arrow::Status::Invalid(
+                "Vector input requires non-null fixed-size binary values");
+        }
+        const auto& binary =
+            static_cast<const arrow::FixedSizeBinaryArray&>(*values);
+        if (binary.byte_width() != row_bytes) {
+            return arrow::Status::Invalid(
+                "Vector width does not match its destination");
+        }
+        std::memcpy(destination + rows * row_bytes,
+                    binary.raw_values(),
+                    batch->num_rows() * row_bytes);
+        rows += batch->num_rows();
+    }
+    if (rows != expected_rows) {
+        return arrow::Status::Invalid(
+            "Vector input returned ", rows, " rows, expected ", expected_rows);
+    }
+    return rows;
+}
+
 std::optional<size_t>
 ReadFieldDataFromManifestInto(const std::string& manifest_path,
                               const FileManagerContext& context,
@@ -2067,8 +2142,7 @@ ReadFieldDataFromManifestInto(const std::string& manifest_path,
     if (ReadMilvusTableFieldIdMapping(*column_groups) != nullptr) {
         return std::nullopt;
     }
-    for (size_t i = 0; i < column_groups->size(); ++i) {
-        const auto& group = column_groups->at(i);
+    for (const auto& group : *column_groups) {
         if (std::find(group->columns.begin(), group->columns.end(), column) ==
             group->columns.end()) {
             continue;
@@ -2078,132 +2152,32 @@ ReadFieldDataFromManifestInto(const std::string& manifest_path,
         }
         uint64_t source_rows = 0;
         for (const auto& file : group->files) {
-            source_rows += file.end_index - file.start_index;
+            if (file.start_index < 0 || file.end_index <= file.start_index) {
+                ThrowInfo(DataFormatBroken,
+                          "Invalid manifest row range [{}, {})",
+                          file.start_index,
+                          file.end_index);
+            }
+            const auto rows =
+                static_cast<uint64_t>(file.end_index - file.start_index);
+            if (rows > std::numeric_limits<uint64_t>::max() - source_rows) {
+                ThrowInfo(DataFormatBroken, "Manifest row count overflow");
+            }
+            source_rows += rows;
         }
         if (source_rows != expected_rows) {
             return std::nullopt;
         }
-        auto read = [&]() -> arrow::Result<size_t> {
-            auto columns = std::make_shared<std::vector<std::string>>(
-                std::vector<std::string>{column});
-            auto reader_properties =
-                std::make_shared<milvus_storage::api::Properties>(*properties);
-            const auto error = milvus_storage::api::SetValue(
-                *reader_properties,
-                PROPERTY_READER_ASYNC_TASK_SPLIT_STRATEGY,
-                "bytes");
-            if (error.has_value()) {
-                return arrow::Status::Invalid(
-                    PROPERTY_READER_ASYNC_TASK_SPLIT_STRATEGY, ": ", *error);
-            }
-            auto reader = milvus_storage::api::Reader::create(
-                column_groups, nullptr, columns, reader_properties);
-            if (PluginLoader::GetInstance().getCipherPlugin()) {
-                reader->set_keyretriever([](const std::string& key_metadata) {
-                    return KeyRetriever().GetKey(key_metadata);
-                });
-            }
-            const auto parallelism =
-                milvus_storage::ThreadPoolHolder::GetParallelism();
-            auto pool =
-                milvus_storage::ThreadPoolHolder::GetThreadPool(parallelism);
-            ARROW_ASSIGN_OR_RAISE(auto chunks,
-                                  reader->get_chunk_reader_async(i, columns)
-                                      .via(pool.get())
-                                      .get());
-            std::vector<int64_t> chunk_indices(
-                chunks->total_number_of_chunks());
-            std::iota(chunk_indices.begin(), chunk_indices.end(), 0);
-            auto batches_future =
-                chunks->get_chunks_async(chunk_indices, parallelism)
-                    .via(pool.get());
-            // Keep the reader alive if allocation fails while I/O is in flight.
-            auto wait_for_read = folly::makeGuard([&] {
-                if (batches_future.valid()) {
-                    batches_future.wait();
-                }
-            });
-            const auto row_bytes =
-                vector_bytes_per_element(type, context.indexMeta.dim);
-            auto* destination = allocate();
-            // The parallel copies establish destination pages after decoding.
-            ARROW_ASSIGN_OR_RAISE(auto batches,
-                                  std::move(batches_future).get());
-            std::vector<folly::Future<arrow::Status>> copies;
-            copies.reserve(std::min(batches.size(), parallelism));
-            std::vector<size_t> offsets;
-            offsets.reserve(batches.size());
-            // An input error or submission failure must not release the
-            // destination while previously submitted copies are still writing.
-            auto wait_for_copies = folly::makeGuard([&] {
-                for (auto& copy : copies) {
-                    if (copy.valid()) {
-                        copy.wait();
-                    }
-                }
-            });
-            size_t rows = 0;
-            // Storage restores chunk order after asynchronous completion.
-            // Assign disjoint destinations in that order; copies can then run
-            // independently on the existing read pool.
-            for (auto& batch : batches) {
-                if (batch->num_columns() != 1) {
-                    return arrow::Status::Invalid(
-                        "Vector input requires a single projected column");
-                }
-                if (rows > expected_rows ||
-                    batch->num_rows() > expected_rows - rows) {
-                    return arrow::Status::Invalid(
-                        "Vector input does not match its destination");
-                }
-                offsets.push_back(rows * row_bytes);
-                rows += batch->num_rows();
-            }
-            if (rows != expected_rows) {
-                return arrow::Status::Invalid(
-                    "Vector input returned an unexpected row count");
-            }
-            // Group adjacent batches into a bounded number of copy tasks.
-            // Each task still starts only after every read/decode completed.
-            const auto copy_tasks = std::min(batches.size(), parallelism);
-            for (size_t task = 0; task < copy_tasks; ++task) {
-                const auto first = task * batches.size() / copy_tasks;
-                const auto last = (task + 1) * batches.size() / copy_tasks;
-                copies.push_back(
-                    folly::via(pool.get(), [&, first, last]() -> arrow::Status {
-                        for (size_t index = first; index < last; ++index) {
-                            const auto& batch = batches[index];
-                            auto values = batch->column(0);
-                            if (values->type_id() !=
-                                    arrow::Type::FIXED_SIZE_BINARY ||
-                                values->null_count() != 0) {
-                                return arrow::Status::Invalid(
-                                    "Vector input requires non-null fixed-size "
-                                    "binary values");
-                            }
-                            auto binary = std::static_pointer_cast<
-                                arrow::FixedSizeBinaryArray>(values);
-                            if (binary->byte_width() != row_bytes) {
-                                return arrow::Status::Invalid(
-                                    "Vector input does not match its "
-                                    "destination");
-                            }
-                            std::memcpy(destination + offsets[index],
-                                        binary->raw_values(),
-                                        batch->num_rows() * row_bytes);
-                            batches[index].reset();
-                        }
-                        return arrow::Status::OK();
-                    }));
-            }
-            for (auto& copy : copies) {
-                ARROW_RETURN_NOT_OK(std::move(copy).get());
-            }
-            return rows;
-        }();
+        auto reader = CreateManifestFieldReader(
+            column_groups, nullptr, column, MakeScanProperties(properties));
+        auto read = ReadVectorInput(
+            *reader,
+            expected_rows,
+            vector_bytes_per_element(type, context.indexMeta.dim),
+            allocate);
         if (!read.ok()) {
             ThrowInfo(ArrowStatusToErrorCode(read.status()),
-                      "failed to read manifest input: {}",
+                      "Failed to read manifest input: {}",
                       read.status().ToString());
         }
         return read.ValueOrDie();
@@ -2260,13 +2234,13 @@ VisitFieldDataFromManifestPaged(
     std::optional<DataType> element_type,
     std::optional<StorageColumnMapping> storage_column_mapping,
     const FieldDataVisitor& visitor,
-    int64_t max_inflight_bytes,
+    int64_t read_batch_bytes,
     size_t max_rows,
     size_t offset,
     const std::optional<proto::schema::TypeSchema>& array_type) {
-    AssertInfo(max_inflight_bytes > 0,
-               "max_inflight_bytes must be positive, got {}",
-               max_inflight_bytes);
+    AssertInfo(read_batch_bytes >= 0,
+               "negative read_batch_bytes: {}",
+               read_batch_bytes);
     AssertInfo(static_cast<bool>(visitor),
                "manifest field-data visitor is empty");
     auto loon_manifest = GetLoonManifest(manifest_path, loon_ffi_properties);
@@ -2326,8 +2300,6 @@ VisitFieldDataFromManifestPaged(
         return missing_field();
     }
 
-    std::vector<std::string> needed_columns = {column_name};
-
     bool nullable = field_meta.field_schema.nullable();
     std::shared_ptr<const FieldMeta> normalize_field_meta;
     if (is_external) {
@@ -2383,106 +2355,18 @@ VisitFieldDataFromManifestPaged(
             arrow::Schema({arrow_schema->field(0)->WithName(column_name)}));
     }
 
-    auto needed_cols_ptr =
-        std::make_shared<std::vector<std::string>>(needed_columns);
-    auto reader = milvus_storage::api::Reader::create(
-        column_groups, reader_schema, needed_cols_ptr, loon_ffi_properties);
-
-    if (!(reader != nullptr)) {
-        ThrowInfo(ErrorCode::FileReadFailed, "Failed to create reader");
+    auto scan_properties = MakeScanProperties(loon_ffi_properties);
+    // Index builds carry the task budget on their private properties.
+    // Analyze supplies the same per-reader share directly.
+    if (!scan_properties->contains(PROPERTY_READER_RECORD_BATCH_MAX_SIZE)) {
+        SetReadBatchBytes(*scan_properties, read_batch_bytes);
     }
-    if (PluginLoader::GetInstance().getCipherPlugin()) {
-        reader->set_keyretriever([](const std::string& key_metadata) {
-            return KeyRetriever().GetKey(key_metadata);
-        });
-    }
-    std::shared_ptr<arrow::RecordBatch> batch;
-
-    // Decode batches on a background thread pool while this thread keeps
-    // draining the record batch reader. ReadNext must stay single-threaded
-    // (the reader is not thread-safe), but everything after it — external
-    // normalization plus FieldData materialization — is pure per-batch work
-    // and is the dominant cost. Offloading it keeps the reader thread free
-    // to trigger the next prefetch round, so network fetch and decode
-    // overlap instead of strictly alternating. Results are delivered to
-    // `consumer` on this thread in batch order; the bounded in-flight
-    // window provides backpressure so decoded-but-undelivered batches
-    // cannot pile up without limit.
-    //
-    // The window is bounded by bytes, not by batch count: a count-based cap
-    // scales with the pool size and the per-batch size, so on a large pool
-    // with 64MB batches it would admit gigabytes of decoded data per build
-    // (and several builds may run concurrently). The byte budget below bounds
-    // the window regardless of batch size and thread count; at least two
-    // batches are always admitted so decode can still overlap with fetch when
-    // a single batch exceeds the budget.
-    //
-    // What is charged is each batch's *input* arrow bytes
-    // (EstimateRecordBatchBytes on the source slice), not the decoded
-    // FieldData that actually accumulates in `pending`. For internal native
-    // types the two are close, but on the external path
-    // NormalizeExternalArrowByType can inflate the decoded footprint by a
-    // type-dependent factor, so peak retained bytes can exceed
-    // max_inflight_bytes by roughly that factor. Charging post-decode would
-    // need the decode to finish before admission, which is exactly the
-    // serialization this pipeline exists to avoid; the accounting is
-    // symmetric (deliver_front discharges what emplace_back charged), so this
-    // is a looser bound, not a leak.
-    //
-    // The budget is a parameter because what it buys depends on the caller.
-    // For a streaming consumer (DiskFileManagerImpl spilling to local disk)
-    // the window *replaces* full-column retention, so a large one is a net
-    // reduction. For an accumulating caller — GetFieldDatasFromManifest, and
-    // through it every storage-v3 index build that goes via
-    // MemFileManagerImpl — the whole column is retained regardless, so the
-    // window only adds the source arrow batches that in-flight futures keep
-    // alive: pure extra peak RSS, on top of a column the Go-side build memory
-    // estimate already sized without it. Those callers pass
-    // kAccumulatingInflightBytes.
-    //
-    // The decode tasks go to the LOW pool, not MIDDLE. Every production
-    // caller of this function is an index build (DiskFileManagerImpl /
-    // MemFileManagerImpl), i.e. background batch work. Keep decode off the
-    // MIDDLE pool used by batch field and index loading. LOW's default
-    // CPU_NUM-sized capacity is sufficient for this CPU-bound decode.
-    // Invariant this relies on: the calling thread blocks on decode futures,
-    // so this function must not be called from a LOW-pool thread. Index
-    // build tasks enter segcore from Go, so no caller does today.
-    auto& pool = ThreadPools::GetExecutor(ThreadPoolPriority::LOW);
-    const size_t max_inflight_batches =
-        std::max<size_t>(2, pool.numThreads() * 2);
-    std::deque<std::pair<folly::SemiFuture<FieldDataPtr>, int64_t>> pending;
-    int64_t pending_bytes = 0;
-
-    // No decode task may outlive this scope, on any exit path: ReadNext
-    // failing, a decode task rethrowing out of future::get(), or `consumer`
-    // throwing (for index build it writes to local disk). Only the first of
-    // those used to drain, which is safe today solely because the decode
-    // lambda below captures everything by value; a scope guard makes the
-    // guarantee structural instead of something every future edit has to
-    // re-derive. A future already consumed by a throwing get() is invalid
-    // and is skipped.
-    struct PendingDrainGuard {
-        std::deque<std::pair<folly::SemiFuture<FieldDataPtr>, int64_t>>&
-            pending;
-
-        ~PendingDrainGuard() {
-            for (auto& entry : pending) {
-                if (entry.first.valid()) {
-                    entry.first.wait();
-                }
-            }
-        }
-    } pending_drain_guard{pending};
-
-    // Phase accounting for the streaming loop, reported once at the end.
-    // fetch = ReadNext (network/prefetch wait), decode_wait = blocking on
-    // the decode future, consume = the consumer callback (for index build:
-    // the local disk write). The three phases run on this thread and are
-    // mutually exclusive, so comparing their totals against the wall time
-    // shows where the pipeline actually spends its time — in particular
-    // whether a blocking consumer is starving ReadNext (fetch_max grows)
-    // or the writes themselves are slow (consume dominates).
+    read_batch_bytes = GetStorageProperty<int64_t>(
+        scan_properties, PROPERTY_READER_RECORD_BATCH_MAX_SIZE);
+    auto reader = CreateManifestFieldReader(
+        column_groups, reader_schema, column_name, std::move(scan_properties));
+    // ReadNext, waiting for decode and visiting the result are disjoint
+    // intervals on the caller thread.
     int64_t fetch_ns = 0, fetch_max_ns = 0;
     int64_t decode_wait_ns = 0;
     int64_t consume_ns = 0, consume_max_ns = 0;
@@ -2495,40 +2379,29 @@ VisitFieldDataFromManifestPaged(
             .count();
     };
 
-    auto deliver_front = [&]() {
-        auto t0 = now_ns();
-        auto field_data = std::move(pending.front().first).get();
-        auto t1 = now_ns();
-        pending_bytes -= pending.front().second;
-        pending.pop_front();
-        const auto control = visitor(std::move(field_data));
-        auto t2 = now_ns();
-        decode_wait_ns += t1 - t0;
-        consume_ns += t2 - t1;
-        consume_max_ns = std::max(consume_max_ns, t2 - t1);
-        return control;
-    };
-
-    auto drain_after_stop = [&]() {
-        std::exception_ptr first_failure;
-        while (!pending.empty()) {
-            try {
-                std::move(pending.front().first).get();
-            } catch (...) {
-                if (!first_failure) {
-                    first_failure = std::current_exception();
-                }
-            }
-            pending_bytes -= pending.front().second;
-            pending.pop_front();
+    const auto data_type_v = data_type.value();
+    const auto element_type_v = element_type.value();
+    auto decode = [&](const std::shared_ptr<arrow::RecordBatch>& batch) {
+        auto column = batch->GetColumnByName(column_name);
+        if (is_external) {
+            column = NormalizeExternalArrowByType(column,
+                                                  data_type_v,
+                                                  dim,
+                                                  nullable,
+                                                  element_type_v,
+                                                  *normalize_field_meta,
+                                                  false,
+                                                  column_name);
         }
-        if (first_failure) {
-            std::rethrow_exception(first_failure);
-        }
+        auto data = CreateFieldData(data_type_v,
+                                    element_type_v,
+                                    nullable,
+                                    dim,
+                                    batch->num_rows(),
+                                    array_type);
+        data->FillFieldData(std::make_shared<arrow::ChunkedArray>(column));
+        return data;
     };
-
-    auto data_type_v = data_type.value();
-    auto element_type_v = element_type.value();
     bool stopped = false;
     if (max_rows == 0) {  // read all with record batches
         auto reader_result = reader->get_record_batch_reader("");
@@ -2539,100 +2412,50 @@ VisitFieldDataFromManifestPaged(
                       error.what());
         }
         auto record_batch_reader = reader_result.ValueOrDie();
-        while (!stopped) {
+        // Only the caller advances the reader. Decode N on the LOW pool
+        // while fetching N+1, then deliver N before starting another read.
+        auto& pool = ThreadPools::GetExecutor(ThreadPoolPriority::LOW);
+        auto pending = folly::SemiFuture<FieldDataPtr>::makeEmpty();
+        auto join = folly::makeGuard([&] {
+            if (pending.valid()) {
+                pending.wait();
+            }
+        });
+        while (true) {
+            std::shared_ptr<arrow::RecordBatch> batch;
             auto fetch_start = now_ns();
             auto status = record_batch_reader->ReadNext(&batch);
             auto fetch_elapsed = now_ns() - fetch_start;
             fetch_ns += fetch_elapsed;
             fetch_max_ns = std::max(fetch_max_ns, fetch_elapsed);
             if (!status.ok()) {
-                // pending_drain_guard waits for the outstanding decode tasks
-                // while this throw unwinds.
                 auto error = milvus_storage::ToSegcoreError(status);
                 ThrowInfo(error.get_error_code(),
                           "Failed to read record batch: {}",
                           error.what());
             }
-            if (batch == nullptr) {
+            if (pending.valid()) {
+                auto start = now_ns();
+                auto field_data = std::move(pending).get();
+                auto decoded = now_ns();
+                stopped = visitor(std::move(field_data)) == VisitControl::Stop;
+                auto consumed = now_ns() - decoded;
+                decode_wait_ns += decoded - start;
+                consume_ns += consumed;
+                consume_max_ns = std::max(consume_max_ns, consumed);
+            }
+            if (stopped || !batch) {
                 break;
             }
-
-            auto num_rows = batch->num_rows();
+            const auto num_rows = batch->num_rows();
             if (num_rows == 0) {
                 continue;
             }
-
-            // Charge this slice's arrow input bytes against the byte budget
-            // (see the note on the budget above for why input, not decoded,
-            // bytes). A record batch may share a large row-group backing
-            // buffer with adjacent slices, so count only the ranges this
-            // slice references.
-            auto batch_bytes = EstimateRecordBatchBytes(*batch);
-
-            auto decode_future =
-                folly::via(
-                    &pool,
-                    [batch,
-                     column_name,
-                     is_external,
-                     data_type_v,
-                     element_type_v,
-                     dim,
-                     nullable,
-                     normalize_field_meta,
-                     array_type,
-                     num_rows]() -> FieldDataPtr {
-                        auto raw_column = batch->GetColumnByName(column_name);
-                        if (is_external) {
-                            raw_column = NormalizeExternalArrowByType(
-                                raw_column,
-                                data_type_v,
-                                dim,
-                                nullable,
-                                element_type_v,
-                                *normalize_field_meta,
-                                false,
-                                column_name);
-                        }
-                        auto chunked_array =
-                            std::make_shared<arrow::ChunkedArray>(raw_column);
-                        auto field_data = CreateFieldData(data_type_v,
-                                                          element_type_v,
-                                                          nullable,
-                                                          dim,
-                                                          num_rows,
-                                                          array_type);
-                        field_data->FillFieldData(chunked_array);
-                        return field_data;
-                    })
-                    .semi();
-            pending.emplace_back(std::move(decode_future), batch_bytes);
-            pending_bytes += batch_bytes;
-            total_batch_bytes += batch_bytes;
+            total_batch_bytes += EstimateRecordBatchBytes(*batch);
             ++batch_count;
-
-            // Backpressure: block on the oldest batch once the window is full
-            // by bytes or by count. Always keep at least one in flight so a
-            // single oversized batch cannot deadlock the loop.
-            while (pending.size() > 1 &&
-                   (pending_bytes > max_inflight_bytes ||
-                    pending.size() >= max_inflight_batches)) {
-                if (deliver_front() == VisitControl::Stop) {
-                    stopped = true;
-                    break;
-                }
-            }
-            if (stopped) {
-                break;
-            }
-            // Opportunistically deliver whatever is already done, keeping
-            // consumer-side work (e.g. disk writes) interleaved with fetching.
-            while (!pending.empty() && pending.front().first.isReady()) {
-                if (deliver_front() == VisitControl::Stop) {
-                    stopped = true;
-                    break;
-                }
-            }
+            pending = folly::via(&pool, [&decode, batch = std::move(batch)] {
+                          return decode(batch);
+                      }).semi();
         }
     } else {  // read specific rows with chunk_reader
         auto reader_result = reader->get_chunk_reader(column_group_index);
@@ -2661,142 +2484,125 @@ VisitFieldDataFromManifestPaged(
             chunk_rows.empty() ? 0 : chunk_rows[0]);
 
         // Determine the row range [offset, offset + effective_rows).
-        int64_t signed_offset = static_cast<int64_t>(offset);
-        if (signed_offset >= segment_total_rows) {
+        if (offset >= static_cast<size_t>(segment_total_rows)) {
             LOG_DEBUG("[StorageV3] offset: {} is beyond total_rows: {}",
                       offset,
                       segment_total_rows);
             return VisitOutcome::Exhausted;
         }
-        int64_t effective_rows = std::min(static_cast<int64_t>(max_rows),
-                                          segment_total_rows - signed_offset);
+        const auto signed_offset = static_cast<int64_t>(offset);
+        const auto effective_rows = static_cast<int64_t>(std::min(
+            max_rows, static_cast<size_t>(segment_total_rows - signed_offset)));
 
-        std::vector<int64_t> row_indices;
-        row_indices.reserve(effective_rows);
-        for (int64_t i = signed_offset; i < signed_offset + effective_rows;
-             i++) {
-            row_indices.push_back(i);
+        // A contiguous range only needs the chunks it intersects. Avoid
+        // materializing and looking up a row index for every sampled row.
+        std::vector<int64_t> chunk_indices;
+        int64_t chunk_start = 0;
+        int64_t skip_in_first = 0;
+        const auto end = signed_offset + effective_rows;
+        for (size_t i = 0; i < chunk_rows.size() && chunk_start < end; ++i) {
+            const auto rows = static_cast<int64_t>(chunk_rows[i]);
+            if (rows > 0 && chunk_start + rows > signed_offset) {
+                if (chunk_indices.empty()) {
+                    skip_in_first = signed_offset - chunk_start;
+                }
+                chunk_indices.push_back(static_cast<int64_t>(i));
+            }
+            chunk_start += rows;
         }
-        AssertInfo(!row_indices.empty(),
-                   "row_indices unexpectedly empty after range check");
+        const auto parallel_degree =
+            milvus_storage::ThreadPoolHolder::GetParallelism();
 
-        auto chunk_indices_result =
-            chunk_reader->get_chunk_indices(row_indices);
-        if (!chunk_indices_result.ok()) {
-            auto error =
-                milvus_storage::ToSegcoreError(chunk_indices_result.status());
-            ThrowInfo(error.get_error_code(),
-                      "Failed to get chunk indices at offset {}: {}",
-                      offset,
-                      error.what());
+        // Charge the projected vector bytes for Analyze. For variable-width
+        // data without estimates, advance one chunk at a time.
+        std::vector<uint64_t> chunk_estimated_sizes;
+        if (data_type && IsVectorDataType(*data_type) &&
+            !IsSparseFloatVectorDataType(*data_type) &&
+            *data_type != DataType::VECTOR_ARRAY && dim > 0) {
+            const auto width = vector_bytes_per_element(*data_type, dim);
+            for (auto rows : chunk_rows) {
+                chunk_estimated_sizes.push_back(rows * width);
+            }
+        } else {
+            auto sizes = chunk_reader->get_chunk_estimated_size();
+            if (sizes.ok()) {
+                chunk_estimated_sizes = std::move(sizes).ValueOrDie();
+            }
         }
-        auto chunk_indices = chunk_indices_result.ValueOrDie();
-        auto parallel_degree = static_cast<uint64_t>(
-            DEFAULT_FIELD_MAX_MEMORY_LIMIT / FILE_SLICE_SIZE);
-        LOG_DEBUG(
-            "[StorageV3] Fetching {} chunks, first chunk is: {} "
-            "parallel_degree is: {}",
-            chunk_indices.size(),
-            chunk_indices[0],
-            parallel_degree);
-
-        auto chunks_result =
-            chunk_reader->get_chunks(chunk_indices, parallel_degree);
-        if (!chunks_result.ok()) {
-            auto error = milvus_storage::ToSegcoreError(chunks_result.status());
-            ThrowInfo(error.get_error_code(),
-                      "Failed to read chunks: {}",
-                      error.what());
-        }
-        auto batches = chunks_result.ValueOrDie();
-
-        // Compute the intra-chunk offset for the first batch.
-        // The first chunk returned starts at a global row index equal to
-        // sum(chunk_rows[0..first_chunk_index-1]).  The requested range
-        // starts at signed_offset, so we must skip the leading rows in
-        // the first batch that precede the requested range.
-        int64_t first_chunk_global_start = 0;
-        for (int64_t ci = 0; ci < static_cast<int64_t>(chunk_indices[0]);
-             ci++) {
-            first_chunk_global_start += chunk_rows[ci];
-        }
-        int64_t skip_in_first = signed_offset - first_chunk_global_start;
-        AssertInfo(skip_in_first >= 0,
-                   "skip_in_first must be non-negative, got: " +
-                       std::to_string(skip_in_first));
-
         int64_t consumed_rows = 0;
-        for (size_t i = 0; i < batches.size(); i++) {
-            batch = batches[i];
-            int64_t num_rows = batch->num_rows();
-            if (num_rows == 0) {
-                continue;
+        size_t chunk_cursor = 0;
+        bool is_very_first_batch = true;
+        while (chunk_cursor < chunk_indices.size() && !stopped &&
+               consumed_rows < effective_rows) {
+            std::vector<int64_t> win_chunks;
+            size_t win_bytes = 0;
+            while (chunk_cursor < chunk_indices.size()) {
+                int64_t cid = chunk_indices[chunk_cursor];
+                size_t est_bytes = read_batch_bytes;
+                if (cid >= 0 &&
+                    static_cast<size_t>(cid) < chunk_estimated_sizes.size()) {
+                    est_bytes = chunk_estimated_sizes[static_cast<size_t>(cid)];
+                }
+                if (!win_chunks.empty() &&
+                    est_bytes >
+                        static_cast<size_t>(read_batch_bytes) - win_bytes) {
+                    break;
+                }
+                win_chunks.push_back(cid);
+                win_bytes += est_bytes;
+                ++chunk_cursor;
+                if (win_bytes >= static_cast<size_t>(read_batch_bytes)) {
+                    break;
+                }
             }
 
-            // Slice the first batch to skip rows before the requested
-            // offset, and slice any batch that would exceed effective_rows.
-            int64_t slice_offset = 0;
-            int64_t slice_length = num_rows;
-            if (i == 0 && skip_in_first > 0) {
-                slice_offset = skip_in_first;
-                slice_length -= skip_in_first;
+            auto chunks_result =
+                chunk_reader->get_chunks(win_chunks, parallel_degree);
+            if (!chunks_result.ok()) {
+                auto error =
+                    milvus_storage::ToSegcoreError(chunks_result.status());
+                ThrowInfo(error.get_error_code(),
+                          "Failed to read chunks: {}",
+                          error.what());
             }
-            int64_t remaining = effective_rows - consumed_rows;
-            if (slice_length > remaining) {
-                slice_length = remaining;
-            }
+            auto batches = std::move(chunks_result).ValueOrDie();
+            for (auto& source : batches) {
+                auto batch = std::move(source);
+                int64_t num_rows = batch->num_rows();
+                if (num_rows == 0) {
+                    continue;
+                }
 
-            if (slice_offset != 0 || slice_length != num_rows) {
-                batch = batch->Slice(slice_offset, slice_length);
-                num_rows = batch->num_rows();
-            }
+                int64_t slice_offset = 0;
+                int64_t slice_length = num_rows;
+                if (is_very_first_batch && skip_in_first > 0) {
+                    slice_offset = skip_in_first;
+                    slice_length -= skip_in_first;
+                }
+                is_very_first_batch = false;
+                int64_t remaining = effective_rows - consumed_rows;
+                if (slice_length > remaining) {
+                    slice_length = remaining;
+                }
 
-            auto raw_column = batch->GetColumnByName(column_name);
-            if (is_external) {
-                raw_column = NormalizeExternalArrowByType(raw_column,
-                                                          data_type_v,
-                                                          dim,
-                                                          nullable,
-                                                          element_type_v,
-                                                          *normalize_field_meta,
-                                                          false,
-                                                          column_name);
-            }
-            auto chunked_array =
-                std::make_shared<arrow::ChunkedArray>(raw_column);
-            auto field_data = CreateFieldData(data_type_v,
-                                              element_type_v,
-                                              nullable,
-                                              dim,
-                                              num_rows,
-                                              array_type);
-            field_data->FillFieldData(chunked_array);
-            if (visitor(std::move(field_data)) == VisitControl::Stop) {
-                stopped = true;
-                break;
-            }
-            consumed_rows += num_rows;
-            ++batch_count;
-            if (consumed_rows >= effective_rows) {
-                LOG_DEBUG("[StorageV3] max_rows: {} reached, consumed rows: {}",
-                          max_rows,
-                          consumed_rows);
-                break;
-            }
-        }
-    }
+                if (slice_offset != 0 || slice_length != num_rows) {
+                    batch = batch->Slice(slice_offset, slice_length);
+                    num_rows = batch->num_rows();
+                }
 
-    if (stopped) {
-        // These decodes were submitted before the stop decision. They receive
-        // no callback, but get() still preserves the first real failure rather
-        // than turning it into cancellation or hiding it behind normal Stop.
-        drain_after_stop();
-    } else {
-        while (!pending.empty()) {
-            if (deliver_front() == VisitControl::Stop) {
-                stopped = true;
-                drain_after_stop();
-                break;
+                if (visitor(decode(batch)) == VisitControl::Stop) {
+                    stopped = true;
+                    break;
+                }
+                consumed_rows += num_rows;
+                ++batch_count;
+                if (consumed_rows >= effective_rows) {
+                    LOG_DEBUG(
+                        "[StorageV3] max_rows: {} reached, consumed rows: {}",
+                        max_rows,
+                        consumed_rows);
+                    break;
+                }
             }
         }
     }
@@ -2833,7 +2639,7 @@ VisitFieldDataFromManifest(
     std::optional<DataType> element_type,
     std::optional<StorageColumnMapping> storage_column_mapping,
     const FieldDataVisitor& visitor,
-    int64_t max_inflight_bytes,
+    int64_t read_batch_bytes,
     const std::optional<proto::schema::TypeSchema>& array_type) {
     return VisitFieldDataFromManifestPaged(manifest_path,
                                            loon_ffi_properties,
@@ -2843,7 +2649,7 @@ VisitFieldDataFromManifest(
                                            element_type,
                                            std::move(storage_column_mapping),
                                            visitor,
-                                           max_inflight_bytes,
+                                           read_batch_bytes,
                                            /*max_rows=*/0,
                                            /*offset=*/0,
                                            array_type);
@@ -2860,7 +2666,7 @@ IterateFieldDataFromManifest(
     std::optional<DataType> element_type,
     std::optional<StorageColumnMapping> storage_column_mapping,
     const std::function<void(FieldDataPtr)>& consumer,
-    int64_t max_inflight_bytes,
+    int64_t read_batch_bytes,
     size_t max_rows,
     size_t offset) {
     const auto outcome = VisitFieldDataFromManifestPaged(
@@ -2875,7 +2681,7 @@ IterateFieldDataFromManifest(
             consumer(std::move(field_data));
             return VisitControl::Continue;
         },
-        max_inflight_bytes,
+        read_batch_bytes,
         max_rows,
         offset,
         std::nullopt);
@@ -2913,11 +2719,8 @@ GetFieldDatasFromManifest(
         [&](FieldDataPtr field_data) {
             field_datas.push_back(std::move(field_data));
         },
-        // Every decoded batch is retained below, so a large in-flight window
-        // would only pin extra source arrow batches on top of the full
-        // column. Keep it small; overlap still happens, the peak does not
-        // grow by half a gigabyte per concurrent build.
-        kAccumulatingInflightBytes,
+        // Legacy range reads use 64 MiB. Full scans keep the storage default.
+        max_rows == 0 ? 0 : 64LL << 20,
         max_rows,
         offset);
     return field_datas;
@@ -3472,6 +3275,77 @@ ValidateNoNullValuesInRange(const std::shared_ptr<arrow::Array>& values,
     }
 }
 
+void
+ValidateArrowValidityBitmap(const arrow::ArrayData& data,
+                            std::string_view context) {
+    if (data.offset < 0 || data.length < 0 ||
+        data.offset > std::numeric_limits<int64_t>::max() - data.length) {
+        ThrowInfo(ErrorCode::DataFormatBroken, "{}: invalid range", context);
+    }
+    if (data.null_count != arrow::kUnknownNullCount &&
+        (data.null_count < 0 || data.null_count > data.length)) {
+        ThrowInfo(
+            ErrorCode::DataFormatBroken, "{}: invalid null count", context);
+    }
+    const auto tid = data.type != nullptr ? data.type->id() : arrow::Type::NA;
+    if (tid == arrow::Type::NA || tid == arrow::Type::SPARSE_UNION ||
+        tid == arrow::Type::DENSE_UNION ||
+        tid == arrow::Type::RUN_END_ENCODED) {
+        return;
+    }
+    if (data.buffers.empty()) {
+        ThrowInfo(ErrorCode::DataFormatBroken, "{}: missing buffers", context);
+    }
+    const auto& bitmap = data.buffers[0];
+    if (bitmap == nullptr) {
+        if (data.null_count > 0) {
+            ThrowInfo(ErrorCode::DataFormatBroken,
+                      "{}: null array has no validity bitmap",
+                      context);
+        }
+        return;
+    }
+    if (bitmap->size() < 0) {
+        ThrowInfo(ErrorCode::DataFormatBroken,
+                  "{}: invalid validity buffer size",
+                  context);
+    }
+    if (data.length == 0) {
+        return;
+    }
+    const auto bits =
+        static_cast<uint64_t>(data.offset) + static_cast<uint64_t>(data.length);
+    const auto bytes = bits / 8 + (bits % 8 != 0);
+    if (bitmap->data() == nullptr ||
+        bytes > static_cast<uint64_t>(bitmap->size())) {
+        ThrowInfo(ErrorCode::DataFormatBroken,
+                  "{}: validity buffer is shorter than the declared range",
+                  context);
+    }
+}
+
+void
+ValidateFixedSizeListLayout(const arrow::FixedSizeListArray& fsl,
+                            std::string_view context) {
+    ValidateArrowValidityBitmap(*fsl.data(), context);
+    auto inner = fsl.values();
+    if (inner == nullptr) {
+        ThrowInfo(ErrorCode::DataFormatBroken,
+                  "{}: fixed_size_list has no child values",
+                  context);
+    }
+    auto fsl_type =
+        std::static_pointer_cast<arrow::FixedSizeListType>(fsl.type());
+    const int64_t list_size = fsl_type->list_size();
+    if (list_size < 0 || inner->length() < 0 ||
+        (fsl.length() > 0 && list_size > 0 &&
+         (fsl.offset() + fsl.length()) > inner->length() / list_size)) {
+        ThrowInfo(ErrorCode::DataFormatBroken,
+                  "{}: invalid fixed_size_list range",
+                  context);
+    }
+}
+
 int64_t
 CountValidValuesInRange(const std::shared_ptr<arrow::Array>& values,
                         int64_t begin,
@@ -3481,8 +3355,10 @@ CountValidValuesInRange(const std::shared_ptr<arrow::Array>& values,
         return length;
     }
     auto bitmap = values->null_bitmap_data();
-    AssertInfo(bitmap != nullptr,
-               "vector child array reports nulls without a validity bitmap");
+    if (bitmap == nullptr) {
+        ThrowInfo(ErrorCode::DataFormatBroken,
+                  "vector child array reports nulls without a validity bitmap");
+    }
     return arrow::internal::CountSetBits(
         bitmap, values->offset() + begin, length);
 }
@@ -3613,6 +3489,9 @@ NormalizeVectorArraysToFixedSizeBinary(const arrow::ArrayVector& arrays,
             continue;
         }
 
+        ValidateArrowValidityBitmap(
+            *array->data(),
+            fmt::format("vector array{}", FieldErrorSuffix(field_meta)));
         int64_t num_rows = array->length();
         auto buffer_result = arrow::AllocateBuffer(num_rows * byte_width);
         if (!buffer_result.ok()) {
@@ -3695,9 +3574,94 @@ NormalizeVectorArraysToFixedSizeBinary(const arrow::ArrayVector& arrays,
                       coerce_partial_null ? "null" : "error");
         };
 
+        auto get_values_raw = [&](const std::shared_ptr<arrow::Array>& values,
+                                  int elem_byte_size) -> const uint8_t* {
+            ValidateArrowValidityBitmap(
+                *values->data(),
+                fmt::format("vector list child array{}",
+                            FieldErrorSuffix(field_meta)));
+            if (values->length() == 0) {
+                return nullptr;
+            }
+            const auto& buffers = values->data()->buffers;
+            if (buffers.size() <= 1 || buffers[1] == nullptr ||
+                buffers[1]->data() == nullptr) {
+                ThrowInfo(ErrorCode::DataFormatBroken,
+                          "vector list child array{} has null data buffer",
+                          FieldErrorSuffix(field_meta));
+            }
+            const auto buf_size = buffers[1]->size();
+            const auto max_elems = buf_size / elem_byte_size;
+            if (buf_size < 0 || values->offset() > max_elems ||
+                values->length() > max_elems - values->offset()) {
+                ThrowInfo(ErrorCode::DataFormatBroken,
+                          "vector list child array{} range (offset={}, "
+                          "length={}) exceeds data buffer size {}",
+                          FieldErrorSuffix(field_meta),
+                          values->offset(),
+                          values->length(),
+                          buf_size);
+            }
+            return buffers[1]->data() +
+                   values->offset() * static_cast<int64_t>(elem_byte_size);
+        };
+        auto process_vector_row =
+            [&](const std::shared_ptr<arrow::Array>& values,
+                const uint8_t* raw,
+                int elem_byte_size,
+                int64_t child_offset,
+                int64_t count,
+                int64_t row) {
+                if (child_offset < 0 || count < 0 ||
+                    child_offset > values->length() ||
+                    count > values->length() - child_offset) {
+                    ThrowInfo(ErrorCode::DataFormatBroken,
+                              "vector list child range [{}, +{}) out of "
+                              "bounds{} at row {}",
+                              child_offset,
+                              count,
+                              FieldErrorSuffix(field_meta),
+                              row);
+                }
+                if (!should_copy_row(
+                        values, child_offset, child_offset + count, row)) {
+                    return;
+                }
+                if (raw == nullptr) {
+                    ThrowInfo(ErrorCode::DataFormatBroken,
+                              "vector list child array{} has null data buffer",
+                              FieldErrorSuffix(field_meta));
+                }
+                milvus::fastmem::FastMemcpy(dst + row * byte_width,
+                                            raw + child_offset * elem_byte_size,
+                                            byte_width);
+            };
+
         if (type_id == arrow::Type::LIST) {
             auto list_array = std::static_pointer_cast<arrow::ListArray>(array);
             auto values = list_array->values();
+            if (values == nullptr) {
+                ThrowInfo(ErrorCode::DataFormatBroken,
+                          "vector list{} has no child values",
+                          FieldErrorSuffix(field_meta));
+            }
+            if (num_rows > 0) {
+                const auto& buffers = list_array->data()->buffers;
+                const auto first = static_cast<uint64_t>(list_array->offset());
+                const auto needed = static_cast<uint64_t>(num_rows) + 1;
+                if (buffers.size() <= 1 || buffers[1] == nullptr ||
+                    buffers[1]->data() == nullptr || buffers[1]->size() < 0 ||
+                    first > static_cast<uint64_t>(buffers[1]->size()) /
+                                sizeof(int32_t) ||
+                    needed > static_cast<uint64_t>(buffers[1]->size()) /
+                                     sizeof(int32_t) -
+                                 first) {
+                    ThrowInfo(ErrorCode::DataFormatBroken,
+                              "vector list{} offsets buffer is shorter than "
+                              "the declared range",
+                              FieldErrorSuffix(field_meta));
+                }
+            }
             ValidateVectorListElementType(
                 values->type(), data_type, field_meta);
             // Computed per array: the expected length depends on the actual
@@ -3714,36 +3678,32 @@ NormalizeVectorArraysToFixedSizeBinary(const arrow::ArrayVector& arrays,
                           elem_bit_width);
             }
             int elem_byte_size = elem_bit_width / 8;
-            if (num_rows > 0) {
-                auto raw = reinterpret_cast<const uint8_t*>(
-                    values->data()->buffers[1]->data());
-                for (int64_t i = 0; i < num_rows; i++) {
-                    if (array->IsValid(i)) {
-                        auto offset = list_array->value_offset(i);
-                        auto actual_length =
-                            list_array->value_offset(i + 1) - offset;
-                        if (!(actual_length == expected_list_length)) {
-                            ThrowInfo(ErrorCode::DataFormatBroken,
-                                      "vector list length mismatch{}, "
-                                      "expected {}, actual {} at row {}",
-                                      FieldErrorSuffix(field_meta),
-                                      expected_list_length,
-                                      actual_length,
-                                      i);
-                        }
-                        if (should_copy_row(
-                                values, offset, offset + actual_length, i)) {
-                            milvus::fastmem::FastMemcpy(
-                                dst + i * byte_width,
-                                raw + offset * elem_byte_size,
-                                byte_width);
-                        }
+            const uint8_t* raw = get_values_raw(values, elem_byte_size);
+            for (int64_t i = 0; i < num_rows; i++) {
+                if (array->IsValid(i)) {
+                    const int64_t offset = list_array->value_offset(i);
+                    const int64_t end = list_array->value_offset(i + 1);
+                    const int64_t actual_length = end - offset;
+                    if (!(actual_length == expected_list_length)) {
+                        ThrowInfo(ErrorCode::DataFormatBroken,
+                                  "vector list length mismatch{}, expected {}, "
+                                  "actual {} at row {}",
+                                  FieldErrorSuffix(field_meta),
+                                  expected_list_length,
+                                  actual_length,
+                                  i);
                     }
+                    process_vector_row(
+                        values, raw, elem_byte_size, offset, actual_length, i);
                 }
             }
         } else if (type_id == arrow::Type::FIXED_SIZE_LIST) {
             auto fsl_array =
                 std::static_pointer_cast<arrow::FixedSizeListArray>(array);
+            ValidateFixedSizeListLayout(
+                *fsl_array,
+                fmt::format("vector fixed_size_list{}",
+                            FieldErrorSuffix(field_meta)));
             auto values = fsl_array->values();
             ValidateVectorListElementType(
                 values->type(), data_type, field_meta);
@@ -3769,22 +3729,16 @@ NormalizeVectorArraysToFixedSizeBinary(const arrow::ArrayVector& arrays,
                     expected_list_length,
                     fsl_array->value_length());
             }
-            if (num_rows > 0) {
-                auto raw = reinterpret_cast<const uint8_t*>(
-                    values->data()->buffers[1]->data());
-                for (int64_t i = 0; i < num_rows; i++) {
-                    if (array->IsValid(i)) {
-                        auto offset = fsl_array->value_offset(i);
-                        if (should_copy_row(values,
-                                            offset,
-                                            offset + expected_list_length,
-                                            i)) {
-                            milvus::fastmem::FastMemcpy(
-                                dst + i * byte_width,
-                                raw + offset * elem_byte_size,
-                                byte_width);
-                        }
-                    }
+            const uint8_t* raw = get_values_raw(values, elem_byte_size);
+            for (int64_t i = 0; i < num_rows; i++) {
+                if (array->IsValid(i)) {
+                    const int64_t offset = fsl_array->value_offset(i);
+                    process_vector_row(values,
+                                       raw,
+                                       elem_byte_size,
+                                       offset,
+                                       expected_list_length,
+                                       i);
                 }
             }
         } else {
@@ -4055,13 +4009,7 @@ CanonicalizeArrowVariants(const std::shared_ptr<arrow::Array>& array,
     if (tid == arrow::Type::LARGE_LIST || tid == arrow::Type::LIST_VIEW ||
         tid == arrow::Type::LIST) {
         const auto& data = array->data();
-        if (array->offset() < 0 || array->length() < 0 ||
-            array->offset() >
-                std::numeric_limits<int64_t>::max() - array->length() ||
-            data->buffers.empty()) {
-            ThrowInfo(ErrorCode::DataFormatBroken,
-                      "CanonicalizeArrowVariants: invalid list range");
-        }
+        ValidateArrowValidityBitmap(*data, "CanonicalizeArrowVariants: list");
         auto require_buffer_range = [&](size_t index,
                                         uint64_t count,
                                         size_t width) {
@@ -4071,6 +4019,7 @@ CanonicalizeArrowVariants(const std::shared_ptr<arrow::Array>& array,
             const auto first = static_cast<uint64_t>(array->offset());
             if (data->buffers.size() <= index ||
                 data->buffers[index] == nullptr ||
+                data->buffers[index]->data() == nullptr ||
                 data->buffers[index]->size() < 0 ||
                 first > static_cast<uint64_t>(data->buffers[index]->size()) /
                             width ||
@@ -4083,31 +4032,27 @@ CanonicalizeArrowVariants(const std::shared_ptr<arrow::Array>& array,
                           index);
             }
         };
-        const auto& bitmap = data->buffers[0];
-        if (bitmap == nullptr && data->null_count > 0) {
-            ThrowInfo(ErrorCode::DataFormatBroken,
-                      "CanonicalizeArrowVariants: null list has no bitmap");
-        }
-        if (bitmap != nullptr) {
-            const auto bits = static_cast<uint64_t>(array->offset()) +
-                              static_cast<uint64_t>(array->length());
-            const auto bytes = bits / 8 + (bits % 8 != 0);
-            if (bitmap->size() < 0 ||
-                bytes > static_cast<uint64_t>(bitmap->size())) {
-                ThrowInfo(ErrorCode::DataFormatBroken,
-                          "CanonicalizeArrowVariants: list validity buffer "
-                          "is shorter than the declared range");
+        if (array->length() > 0) {
+            require_buffer_range(1,
+                                 static_cast<uint64_t>(array->length()) +
+                                     (tid == arrow::Type::LIST_VIEW ? 0 : 1),
+                                 tid == arrow::Type::LARGE_LIST
+                                     ? sizeof(int64_t)
+                                     : sizeof(int32_t));
+            if (tid == arrow::Type::LIST_VIEW) {
+                require_buffer_range(
+                    2, static_cast<uint64_t>(array->length()), sizeof(int32_t));
             }
         }
-        require_buffer_range(
-            1,
-            static_cast<uint64_t>(array->length()) +
-                (tid == arrow::Type::LIST_VIEW ? 0 : 1),
-            tid == arrow::Type::LARGE_LIST ? sizeof(int64_t) : sizeof(int32_t));
-        if (tid == arrow::Type::LIST_VIEW) {
-            require_buffer_range(
-                2, static_cast<uint64_t>(array->length()), sizeof(int32_t));
-        }
+        const bool has_canonical_offsets =
+            array->length() > 0 ||
+            (data->buffers.size() > 1 && data->buffers[1] != nullptr &&
+             data->buffers[1]->data() != nullptr &&
+             data->buffers[1]->size() >=
+                 static_cast<int64_t>(sizeof(int32_t)) &&
+             static_cast<uint64_t>(array->offset()) <
+                 static_cast<uint64_t>(data->buffers[1]->size()) /
+                     sizeof(int32_t));
         std::shared_ptr<arrow::Array> values;
         std::vector<std::pair<int64_t, int64_t>> ranges;
         ranges.reserve(array->length());
@@ -4170,9 +4115,19 @@ CanonicalizeArrowVariants(const std::shared_ptr<arrow::Array>& array,
                       "CanonicalizeArrowVariants: list has no child values");
         }
 
+        auto is_nested_list_type = [](arrow::Type::type type_id) {
+            return type_id == arrow::Type::LIST ||
+                   type_id == arrow::Type::LARGE_LIST ||
+                   type_id == arrow::Type::LIST_VIEW ||
+                   type_id == arrow::Type::FIXED_SIZE_LIST;
+        };
+
         // External Arrow null lists may own hidden child ranges. Remove them
         // before recursion: invisible nested values must not affect validation.
         bool compacted = false;
+        int64_t value_base = 0;
+        bool cropped_values = false;
+        std::shared_ptr<arrow::Array> target_values = values;
         if (discard_null_list_payload) {
             int64_t next = 0;
             arrow::ArrayVector visible;
@@ -4200,13 +4155,43 @@ CanonicalizeArrowVariants(const std::shared_ptr<arrow::Array>& array,
                     values = result.ValueOrDie();
                 }
             }
+            target_values = values;
+        } else if (array->length() > 0) {
+            bool has_nonempty_row = false;
+            int64_t min_start = 0;
+            int64_t max_end = 0;
+            for (int64_t i = 0; i < array->length(); ++i) {
+                auto [start, end] = ranges[i];
+                if (end > start) {
+                    if (!has_nonempty_row) {
+                        min_start = start;
+                        max_end = end;
+                        has_nonempty_row = true;
+                    } else {
+                        min_start = std::min(min_start, start);
+                        max_end = std::max(max_end, end);
+                    }
+                }
+            }
+            if (min_start != 0 || max_end != values->length()) {
+                ValidateArrowValidityBitmap(
+                    *values->data(), "CanonicalizeArrowVariants: list child");
+                target_values = values->Slice(min_start, max_end - min_start);
+                value_base = min_start;
+                cropped_values = true;
+            }
         }
         auto canonical_values =
-            CanonicalizeArrowVariants(values, discard_null_list_payload);
+            CanonicalizeArrowVariants(target_values, discard_null_list_payload);
 
-        // Fast path: already canonical LIST and inner unchanged -> return as-is
-        if (tid == arrow::Type::LIST && !compacted &&
-            canonical_values.get() == values.get()) {
+        // Fast path: already canonical LIST with canonical offsets and inner
+        // unchanged -> return as-is. Rebuild when a nested list/FSL child was
+        // cropped so off-slice rows are excluded from the returned array.
+        const bool must_rebuild_for_crop =
+            cropped_values && is_nested_list_type(values->type_id());
+        if (tid == arrow::Type::LIST && !compacted && !must_rebuild_for_crop &&
+            has_canonical_offsets &&
+            canonical_values.get() == target_values.get()) {
             return array;
         }
 
@@ -4231,8 +4216,11 @@ CanonicalizeArrowVariants(const std::shared_ptr<arrow::Array>& array,
                         ErrorCode::DataFormatBroken,
                         "CanonicalizeArrowVariants: int32 offset overflow");
                 }
-                slices.push_back(canonical_values->Slice(s, len));
-                cur += static_cast<int32_t>(len);
+                if (len > 0) {
+                    slices.push_back(
+                        canonical_values->Slice(s - value_base, len));
+                    cur += static_cast<int32_t>(len);
+                }
             }
             if (auto _st = offset_builder.Append(cur); !_st.ok()) {
                 ThrowInfo(milvus::storage::ArrowStatusToErrorCode(_st),
@@ -4247,12 +4235,17 @@ CanonicalizeArrowVariants(const std::shared_ptr<arrow::Array>& array,
 
         std::shared_ptr<arrow::Array> concat_values;
         if (slices.empty()) {
-            auto empty = arrow::MakeArrayOfNull(canonical_values->type(), 0);
-            if (!empty.ok()) {
-                ThrowInfo(milvus::storage::ArrowStatusToErrorCode(empty),
-                          "empty values");
+            if (array->length() == 0 && !compacted) {
+                concat_values = canonical_values;
+            } else {
+                auto empty =
+                    arrow::MakeArrayOfNull(canonical_values->type(), 0);
+                if (!empty.ok()) {
+                    ThrowInfo(milvus::storage::ArrowStatusToErrorCode(empty),
+                              "empty values");
+                }
+                concat_values = *empty;
             }
-            concat_values = *empty;
         } else {
             auto concat = arrow::Concatenate(slices);
             if (!concat.ok()) {
@@ -4275,20 +4268,39 @@ CanonicalizeArrowVariants(const std::shared_ptr<arrow::Array>& array,
             0);
     }
 
-    // FIXED_SIZE_LIST: recurse into values only (layout already canonical)
+    // FIXED_SIZE_LIST: recurse into visible values only (layout already
+    // canonical)
     if (tid == arrow::Type::FIXED_SIZE_LIST) {
         auto fsl = std::static_pointer_cast<arrow::FixedSizeListArray>(array);
+        ValidateFixedSizeListLayout(*fsl, "CanonicalizeArrowVariants");
         auto inner = fsl->values();
-        auto canonical_inner =
-            CanonicalizeArrowVariants(inner, discard_null_list_payload);
-        if (canonical_inner.get() == inner.get()) {
-            return array;
-        }
+        ValidateArrowValidityBitmap(
+            *inner->data(), "CanonicalizeArrowVariants: fixed_size_list child");
         auto fsl_type =
             std::static_pointer_cast<arrow::FixedSizeListType>(fsl->type());
+        const int64_t list_size = fsl_type->list_size();
+        const int64_t child_offset =
+            fsl->length() == 0 ? 0 : fsl->offset() * list_size;
+        const int64_t child_length = fsl->length() * list_size;
+        const bool cropped_inner =
+            child_offset != 0 || inner->length() != child_length;
+        auto target_inner =
+            cropped_inner ? inner->Slice(child_offset, child_length) : inner;
+        auto canonical_inner =
+            CanonicalizeArrowVariants(target_inner, discard_null_list_payload);
+        const auto inner_tid = inner->type_id();
+        const bool nested_inner = inner_tid == arrow::Type::LIST ||
+                                  inner_tid == arrow::Type::LARGE_LIST ||
+                                  inner_tid == arrow::Type::LIST_VIEW ||
+                                  inner_tid == arrow::Type::FIXED_SIZE_LIST;
+        if (canonical_inner.get() == target_inner.get() &&
+            !(cropped_inner && nested_inner)) {
+            return array;
+        }
         return std::make_shared<arrow::FixedSizeListArray>(
-            arrow::fixed_size_list(canonical_inner->type(),
-                                   fsl_type->list_size()),
+            arrow::fixed_size_list(
+                fsl_type->value_field()->WithType(canonical_inner->type()),
+                fsl_type->list_size()),
             fsl->length(),
             canonical_inner,
             RebuildNullBitmap(fsl),
@@ -4675,30 +4687,93 @@ NormalizeVectorArrayInner(const arrow::ArrayVector& arrays,
             continue;
         }
         auto list_arr = std::static_pointer_cast<arrow::ListArray>(arr);
+        ValidateArrowValidityBitmap(
+            *list_arr->data(),
+            fmt::format("VECTOR_ARRAY list{}", FieldErrorSuffix(field_meta)));
+        auto values = list_arr->values();
+        if (values == nullptr) {
+            ThrowInfo(ErrorCode::DataFormatBroken,
+                      "VECTOR_ARRAY list{} has no child values",
+                      FieldErrorSuffix(field_meta));
+        }
         if (!(field_meta.is_nullable() || list_arr->null_count() == 0)) {
             ThrowInfo(ErrorCode::DataFormatBroken,
                       "VECTOR_ARRAY does not support null rows");
         }
-        if (list_arr->values()->type_id() == arrow::Type::FIXED_SIZE_BINARY) {
-            ValidateFixedSizeBinaryVectorWidth(list_arr->values(),
-                                               element_type,
-                                               static_cast<int>(dim),
-                                               field_meta);
+        if (values->type_id() == arrow::Type::FIXED_SIZE_BINARY) {
+            ValidateFixedSizeBinaryVectorWidth(
+                values, element_type, static_cast<int>(dim), field_meta);
             result.push_back(arr);
             continue;
         }
-        auto normalized =
-            NormalizeVectorArraysToFixedSizeBinary({list_arr->values()},
-                                                   element_type,
-                                                   static_cast<int>(dim),
-                                                   field_meta);
+        const int64_t n = list_arr->length();
+        int64_t start = 0;
+        int64_t end = 0;
+        if (n > 0) {
+            start = list_arr->value_offset(0);
+            end = list_arr->value_offset(n);
+            if (start < 0 || end < start || end > values->length()) {
+                ThrowInfo(ErrorCode::DataFormatBroken,
+                          "VECTOR_ARRAY list offsets out of bounds{}",
+                          FieldErrorSuffix(field_meta));
+            }
+        }
+        const bool cropped = (start != 0 || end != values->length());
+        if (cropped) {
+            ValidateArrowValidityBitmap(
+                *values->data(),
+                fmt::format("VECTOR_ARRAY list child{}",
+                            FieldErrorSuffix(field_meta)));
+        }
+        auto target_values =
+            cropped ? values->Slice(start, end - start) : values;
+        auto normalized = NormalizeVectorArraysToFixedSizeBinary(
+            {target_values}, element_type, static_cast<int>(dim), field_meta);
+        const bool can_reuse_offsets =
+            !cropped &&
+            (n > 0 || (list_arr->value_offsets() != nullptr &&
+                       list_arr->value_offsets()->data() != nullptr &&
+                       list_arr->value_offsets()->size() >=
+                           static_cast<int64_t>(sizeof(int32_t))));
+        if (can_reuse_offsets) {
+            auto rebuilt_data = arrow::ArrayData::Make(
+                arrow::list(normalized[0]->type()),
+                n,
+                {list_arr->null_bitmap(), list_arr->value_offsets()},
+                {normalized[0]->data()},
+                list_arr->null_count(),
+                list_arr->offset());
+            result.push_back(arrow::MakeArray(rebuilt_data));
+            continue;
+        }
+        auto offsets_result = arrow::AllocateBuffer((n + 1) * sizeof(int32_t));
+        if (!offsets_result.ok()) {
+            ThrowInfo(milvus::storage::ArrowStatusToErrorCode(offsets_result),
+                      "Failed to allocate vector array offsets buffer");
+        }
+        auto offsets_buf = std::move(*offsets_result);
+        auto* out_offsets =
+            reinterpret_cast<int32_t*>(offsets_buf->mutable_data());
+        if (n == 0) {
+            out_offsets[0] = 0;
+        } else {
+            for (int64_t i = 0; i <= n; ++i) {
+                const int64_t rel = list_arr->value_offset(i) - start;
+                if (rel < 0 || rel > end - start) {
+                    ThrowInfo(ErrorCode::DataFormatBroken,
+                              "VECTOR_ARRAY list offsets out of bounds{}",
+                              FieldErrorSuffix(field_meta));
+                }
+                out_offsets[i] = static_cast<int32_t>(rel);
+            }
+        }
         auto rebuilt_data = arrow::ArrayData::Make(
             arrow::list(normalized[0]->type()),
-            list_arr->length(),
-            {list_arr->null_bitmap(), list_arr->value_offsets()},
+            n,
+            {RebuildNullBitmap(list_arr), std::move(offsets_buf)},
             {normalized[0]->data()},
             list_arr->null_count(),
-            list_arr->offset());
+            /*offset=*/0);
         result.push_back(arrow::MakeArray(rebuilt_data));
     }
     return result;
@@ -5194,6 +5269,11 @@ ProjectExternalStructColumn(const std::shared_ptr<arrow::Array>& input,
     if (physical_column_name != parent_name && tid != arrow::Type::STRUCT &&
         !list_of_struct) {
         return input;
+    }
+    ValidateArrowValidityBitmap(*input->data(), "projecting external Struct");
+    if (tid == arrow::Type::FIXED_SIZE_LIST) {
+        auto fsl = std::static_pointer_cast<arrow::FixedSizeListArray>(input);
+        ValidateFixedSizeListLayout(*fsl, "projecting external Struct");
     }
     auto valid = input->ValidateFull();
     if (!valid.ok()) {

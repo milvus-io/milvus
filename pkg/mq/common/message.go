@@ -23,16 +23,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-// ProducerOptions contains the options of a producer
-type ProducerOptions struct {
-	// The topic that this Producer will publish
-	Topic string
-
-	// Enable compression
-	// For Pulsar, this enables ZSTD compression with default compression level
-	EnableCompression bool
-}
-
 // ProducerMessage contains the messages of a producer
 type ProducerMessage struct {
 	// Payload get the payload of the message
@@ -73,18 +63,7 @@ const (
 	SubscriptionPositionUnknown
 )
 
-const (
-	MsgTypeKey          = "msg_type"
-	MsgIdTypeKey        = "msg_id"
-	TimestampTypeKey    = "timestamp"
-	ChannelTypeKey      = "vchannel"
-	CollectionIDTypeKey = "collection_id"
-)
-
-// GetMsgType gets the message type from message.
-func GetMsgType(msg Message) (commonpb.MsgType, error) {
-	return GetMsgTypeFromRaw(msg.Payload(), msg.Properties())
-}
+const MsgTypeKey = "msg_type"
 
 // GetMsgTypeFromRaw gets the message type from payload and properties.
 func GetMsgTypeFromRaw(payload []byte, properties map[string]string) (commonpb.MsgType, error) {

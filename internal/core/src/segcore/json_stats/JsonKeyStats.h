@@ -432,11 +432,34 @@ class JsonKeyStats {
     }
 
  public:
+    // Legacy typed string columns cannot distinguish empty strings from null.
+    // This reports whether a path is lossless. Filters accept legacy false
+    // negatives, but EXISTS beneath an odd number of NOTs must recheck raw
+    // JSON to avoid false positives. Shared BSON strings are lossless.
+    bool
+    CanUseForPath(const std::string& pointer, bool include_descendants) const {
+        if (preserves_empty_strings_) {
+            return true;
+        }
+        // Scalar comparisons only read the exact path. EXISTS also depends
+        // on descendants, whose lost empty strings can make a parent exist.
+        const auto fields = include_descendants
+                                ? GetShreddingFieldsWithPrefix(pointer)
+                                : GetShreddingFields(pointer);
+        for (const auto& field : fields) {
+            if (shred_field_data_type_map_.at(field) == JSONType::STRING) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     std::set<std::string>
-    GetShreddingFields(const std::string& pointer) {
+    GetShreddingFields(const std::string& pointer) const {
         std::set<std::string> fields;
-        if (key_field_map_.find(pointer) != key_field_map_.end()) {
-            for (const auto& field : key_field_map_[pointer]) {
+        const auto it = key_field_map_.find(pointer);
+        if (it != key_field_map_.end()) {
+            for (const auto& field : it->second) {
                 if (shred_field_data_type_map_.find(field) !=
                     shred_field_data_type_map_.end()) {
                     fields.insert(field);
@@ -812,6 +835,7 @@ class JsonKeyStats {
 
     // Meta file for storing layout type map and other metadata
     JsonStatsMeta json_stats_meta_;
+    bool preserves_empty_strings_{false};
     int64_t meta_file_size_{0};
 
     // Friend accessor for unit tests to call private methods safely.

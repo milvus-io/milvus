@@ -41,6 +41,7 @@ class InterimSealedIndexTranslator
                                  int64_t dim,
                                  bool is_sparse,
                                  DataType vec_data_type,
+                                 int64_t build_threshold = 0,
                                  const std::string& warmup_policy = "");
     size_t
     num_cells() const override;
@@ -76,6 +77,7 @@ class InterimSealedIndexTranslator
     std::string index_key_;
     milvus::cachinglayer::Meta meta_;
     DataType vec_data_type_;
+    int64_t build_threshold_;
 };
 
 }  // namespace milvus::segcore

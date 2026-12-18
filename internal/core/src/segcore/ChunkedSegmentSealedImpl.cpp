@@ -42,6 +42,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <variant>
@@ -117,6 +118,7 @@
 #include "milvus-storage/common/metadata.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/format/parquet/file_reader.h"
+#include "milvus-storage/format/vortex/vortex_footer_reader.h"
 #include "milvus-storage/packed/chunk_manager.h"
 #include "milvus-storage/properties.h"
 #include "milvus-storage/reader.h"
@@ -155,6 +157,7 @@
 #include "segcore/storagev2translator/JsonStatsTranslator.h"
 #include "segcore/storagev2translator/ManifestGroupTranslator.h"
 #include "storage/LoadConfig.h"
+#include "milvus-storage/lob_column/lob_reference.h"
 #include "segcore/TextColumnCache.h"
 #include "storage/FileManager.h"
 #include "storage/StatusToErrorCode.h"
@@ -191,14 +194,19 @@ struct ColumnSizeEstimateState {
 // Describes one independently loaded manifest projection. Only regular tasks
 // preopen a chunk reader when async loading is enabled.
 struct ManifestLoadTask {
-    int64_t column_group_index;
-    std::vector<FieldId> field_ids;
+    // Dispatch drains all workers before the plan can leave scope.
+    const ColumnGroupLoadAction& action;
     bool eager_load;
     bool use_vortex;
     std::shared_ptr<ColumnSizeEstimateState> size_estimate_state;
     storagev2translator::ChunkReaderPtr preopened_chunk_reader;
-    bool lazy_materialization{false};
+    std::unordered_map<FieldId, FieldMeta> field_metas;
 };
+
+static inline bool
+field_exists_in_schema(const SealedFieldLayoutPtr& schema, FieldId field_id) {
+    return field_id.get() < START_USER_FIELDID || schema->has_field(field_id);
+}
 
 namespace {
 
@@ -346,6 +354,17 @@ TakeRowIsValid(const ColumnInterface::OwnedTakeData& data, int64_t index) {
     return !data.validity || data.validity[index];
 }
 
+// Legacy outputs can outlive the Take owner, including shared duplicate rows.
+Json
+CopyJsonForOutput(const Json& value) {
+    simdjson::padded_string padded(value.c_str(), value.size());
+    if (padded.data() == nullptr) {
+        ThrowInfo(ErrorCode::MemAllocateFailed,
+                  "failed to allocate JSON output value");
+    }
+    return Json(std::move(padded));
+}
+
 template <typename T, typename CopyValue, typename SetValidity>
 void
 CopyTakenValues(const ColumnInterface::TakeResult& take,
@@ -425,97 +444,152 @@ CheckStructProviderNotDropped(const SealedFieldLayout& schema,
 // With async loading enabled, opens regular projections before worker dispatch.
 // Lazy projections defer reader opening and size estimation to materialization;
 // regular synchronous opens remain on their MIDDLE-pool workers.
-[[nodiscard]] std::vector<ManifestLoadTask>
-ChunkedSegmentSealedImpl::PrepareManifestLoadTasks(
-    const std::shared_ptr<milvus_storage::api::Reader>& reader,
-    const SealedFieldLayoutPtr& schema_snapshot,
+void
+ChunkedSegmentSealedImpl::LoadColumnGroups(
+    const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
+    const std::shared_ptr<const milvus_storage::api::Properties>& properties,
+    const std::vector<ColumnGroupLoadAction>& eager_cg_field_ids,
+    const std::vector<ColumnGroupLoadAction>& lazy_cg_field_ids,
+    const std::vector<VortexColumnGroupLocalFormat>& local_formats,
     const SegmentLoadInfo& segment_load_info,
-    const milvus::OpContext* op_ctx,
-    const bool enable_async_load,
-    std::vector<ManifestLoadTask> tasks) {
+    const SealedFieldLayoutPtr& schema_snapshot,
+    milvus::OpContext* op_ctx,
+    bool is_replace,
+    StagedStateCommitter& committer) {
+    const auto reader = committer.runtime()->reader;
+    const bool enable_async_load = milvus::storage::LoadAsyncReadEnabled();
     AssertInfo(reader != nullptr,
                "reader must exist before preparing manifest column groups, "
                "segment {}",
                id_);
-    if (tasks.empty()) {
-        return tasks;
-    }
-
-    const bool lazy_column_group_enabled =
-        segcore_config_.get_lazy_column_group_enabled() &&
-        segment_load_info.GetStorageVersion() == STORAGE_V3 &&
-        segment_load_info.HasManifestPath();
     std::unordered_map<int64_t, std::shared_ptr<ColumnSizeEstimateState>>
         size_estimate_states;
-    size_estimate_states.reserve(tasks.size());
-    for (auto& task : tasks) {
-        auto& state = size_estimate_states[task.column_group_index];
-        if (state == nullptr) {
-            state = std::make_shared<ColumnSizeEstimateState>();
+    const auto count = eager_cg_field_ids.size() + lazy_cg_field_ids.size();
+    size_estimate_states.reserve(count);
+    std::vector<ManifestLoadTask> tasks;
+    tasks.reserve(count);
+    auto add_task = [&](const ColumnGroupLoadAction& action, bool eager_load) {
+        CheckCancellation(
+            op_ctx, id_, "ChunkedSegmentSealedImpl::LoadColumnGroups()");
+        const auto group = action.group_id;
+        AssertInfo(group >= 0 && group < column_groups->size(),
+                   "load column group index out of range");
+        AssertInfo(!action.field_ids.empty(),
+                   "load column group with empty field list");
+        const bool vortex =
+            local_formats.at(group) == VortexColumnGroupLocalFormat::Vortex;
+        std::shared_ptr<ColumnSizeEstimateState> estimate;
+        if (!vortex) {
+            auto& state = size_estimate_states[group];
+            if (!state) {
+                state = std::make_shared<ColumnSizeEstimateState>();
+            }
+            estimate = state;
         }
-        task.size_estimate_state = state;
-        if (!lazy_column_group_enabled) {
-            continue;
-        }
-
-        const auto field_metas =
-            schema_snapshot->get_field_metas(task.field_ids);
-        const auto warmup_policy = resolve_field_data_group_warmup_policy(
-            field_metas, segment_load_info, schema_snapshot);
-        const bool is_vector = std::any_of(
-            field_metas.begin(), field_metas.end(), [](const auto& entry) {
-                return IsVectorDataType(entry.second.get_data_type());
-            });
-        task.lazy_materialization =
-            getCacheWarmupPolicy(warmup_policy,
-                                 is_vector,
-                                 /*is_index=*/false,
-                                 /*in_load_list=*/task.eager_load) ==
-                CacheWarmupPolicy::CacheWarmupPolicy_Disable &&
-            CanUseLazyManifestColumnGroup(
-                field_metas, segment_load_info, schema_snapshot);
+        tasks.push_back(ManifestLoadTask{
+            action,
+            eager_load,
+            vortex,
+            std::move(estimate),
+            {},
+            schema_snapshot->get_field_metas(action.field_ids)});
+    };
+    for (const auto& action : eager_cg_field_ids) {
+        add_task(action, /*eager_load=*/true);
+    }
+    for (const auto& action : lazy_cg_field_ids) {
+        add_task(action, /*eager_load=*/false);
     }
 
+    if (tasks.empty()) {
+        return;
+    }
     if (enable_async_load) {
         std::vector<storagev2translator::ChunkReaderOpenSpec> open_specs;
         open_specs.reserve(tasks.size());
         for (const auto& task : tasks) {
-            if (task.lazy_materialization) {
+            if (task.use_vortex || task.action.policy.lazy_materialization) {
                 continue;
             }
             open_specs.push_back({
-                task.column_group_index,
-                GetStorageColumnNames(schema_snapshot, task.field_ids),
+                task.action.group_id,
+                GetStorageColumnNames(schema_snapshot, task.action.field_ids),
             });
         }
-        if (open_specs.empty()) {
-            return tasks;
-        }
-
-        const auto expected_reader_count = open_specs.size();
-        auto chunk_readers = folly::coro::blockingWait(
-            storagev2translator::OpenChunkReadersAsync(
-                op_ctx,
-                id_,
-                reader,
-                std::move(open_specs),
-                {.load_priority = segment_load_info.GetPriority()}));
-        AssertInfo(chunk_readers.size() == expected_reader_count,
-                   "async chunk reader count mismatch for segment {}: "
-                   "expected {}, got {}",
-                   id_,
-                   expected_reader_count,
-                   chunk_readers.size());
-        size_t reader_index = 0;
-        for (auto& task : tasks) {
-            if (task.lazy_materialization) {
-                continue;
+        if (!open_specs.empty()) {
+            const auto expected_reader_count = open_specs.size();
+            auto chunk_readers = folly::coro::blockingWait(
+                storagev2translator::OpenChunkReadersAsync(
+                    op_ctx,
+                    id_,
+                    reader,
+                    std::move(open_specs),
+                    {.load_priority = segment_load_info.GetPriority()}));
+            AssertInfo(chunk_readers.size() == expected_reader_count,
+                       "async chunk reader count mismatch for segment {}: "
+                       "expected {}, got {}",
+                       id_,
+                       expected_reader_count,
+                       chunk_readers.size());
+            size_t reader_index = 0;
+            for (auto& task : tasks) {
+                if (task.use_vortex ||
+                    task.action.policy.lazy_materialization) {
+                    continue;
+                }
+                task.preopened_chunk_reader =
+                    std::move(chunk_readers[reader_index++]);
             }
-            task.preopened_chunk_reader =
-                std::move(chunk_readers[reader_index++]);
         }
     }
-    return tasks;
+
+    auto pool = ThreadPools::GetMiddleLoadExecutor(
+        op_ctx, segment_load_info.GetPriority());
+    std::vector<folly::SemiFuture<folly::Unit>> load_group_futures;
+    load_group_futures.reserve(tasks.size());
+    auto futures_guard = folly::makeGuard(
+        [&load_group_futures]() { storage::DrainFutures(load_group_futures); });
+    for (auto& task : tasks) {
+        const auto submitted = milvus::monitor::QueryStageClock::now();
+        auto future =
+            folly::via(
+                pool.get(),
+                [this,
+                 submitted,
+                 column_groups,
+                 properties,
+                 task = std::move(task),
+                 enable_async_load,
+                 &segment_load_info,
+                 schema_snapshot,
+                 op_ctx,
+                 is_replace,
+                 &committer]() mutable {
+                    milvus::monitor::QueryStageTaskTimer task_timer(
+                        milvus::monitor::QueryStage::LoadColumnGroupQueue,
+                        milvus::monitor::QueryStage::LoadColumnGroupRun,
+                        submitted);
+                    CheckCancellation(
+                        op_ctx,
+                        id_,
+                        task.action.group_id,
+                        "ChunkedSegmentSealedImpl::LoadColumnGroup()");
+                    LoadColumnGroup(column_groups,
+                                    properties,
+                                    segment_load_info,
+                                    schema_snapshot,
+                                    op_ctx,
+                                    is_replace,
+                                    committer,
+                                    enable_async_load,
+                                    std::move(task));
+                })
+                .semi();
+        load_group_futures.emplace_back(std::move(future));
+    }
+    milvus::monitor::QueryStageTimer wait_timer(
+        milvus::monitor::QueryStage::LoadColumnGroupsWait);
+    storage::WaitAllFutures(load_group_futures);
 }
 
 static std::string
@@ -532,13 +606,6 @@ FormatRuntimeFieldIds(
     }
     std::sort(ids.begin(), ids.end());
     return fmt::format("{}", ids);
-}
-
-static MmapChunkWritebackMode
-CreateMmapChunkWritebackMode(const storage::MmapConfig& mmap_config) {
-    return mmap_config.GetMmapWriteback()
-               ? MmapChunkWritebackMode::FdatasyncOnFinish
-               : MmapChunkWritebackMode::Disabled;
 }
 
 namespace {
@@ -670,11 +737,6 @@ get_bit_if_present(const BitsetType& bitset, FieldId field_id) {
 }
 
 static inline bool
-field_exists_in_schema(const SealedFieldLayoutPtr& schema, FieldId field_id) {
-    return field_id.get() < START_USER_FIELDID || schema->has_field(field_id);
-}
-
-static inline bool
 has_bit_position(const BitsetType& bitset, FieldId field_id) {
     auto pos = field_id.get() - START_USER_FIELDID;
     return pos >= 0 && static_cast<size_t>(pos) < bitset.size();
@@ -713,6 +775,47 @@ is_vector_registration(const IndexRegistration& entry) {
 static bool
 is_text_registration(const IndexRegistration& entry) {
     return entry.kind == IndexKind::Text;
+}
+
+static bool
+is_scalar_registration(const IndexRegistration& entry) {
+    return entry.kind == IndexKind::Scalar;
+}
+
+// A system PK lookup index load carries the fixed STL_SORT marker in the
+// system-reserved index-param key (design 20261119); user scalar indexes on
+// the PK field never do. MakeSealedIndexRegistration reads the same key, so
+// this check must stay in sync with it.
+static bool
+is_pk_lookup_index_load(const LoadIndexInfo& info) {
+    const auto pk_index_type = info.index_params.find(index::PK_INDEX_TYPE);
+    return pk_index_type != info.index_params.end() &&
+           pk_index_type->second == index::PK_INDEX_TYPE_STL_SORT;
+}
+
+// Local mirror of milvus::exec::ToIndexCompareOp (exec/expression/Expr.h).
+// ChunkedSegmentSealedImpl.cpp only includes ExprCache.h, so the mapping is
+// duplicated here; the plan OpType and index CompareOp value orders differ and
+// must not be compared directly.
+static index::CompareOp
+ToIndexCompareOp(proto::plan::OpType op) {
+    switch (op) {
+        case proto::plan::OpType::Equal:
+            return index::CompareOp::Equal;
+        case proto::plan::OpType::NotEqual:
+            return index::CompareOp::NotEqual;
+        case proto::plan::OpType::GreaterThan:
+            return index::CompareOp::GreaterThan;
+        case proto::plan::OpType::GreaterEqual:
+            return index::CompareOp::GreaterEqual;
+        case proto::plan::OpType::LessThan:
+            return index::CompareOp::LessThan;
+        case proto::plan::OpType::LessEqual:
+            return index::CompareOp::LessEqual;
+        default:
+            ThrowInfo(
+                OpTypeInvalid, "operator {} is not an index comparison", op);
+    }
 }
 
 template <typename Predicate>
@@ -917,6 +1020,45 @@ ChunkedSegmentSealedImpl::PinPkIndex(
         ca, cell);
 }
 
+bool
+ChunkedSegmentSealedImpl::HasPkIndex(
+    const std::shared_ptr<const RuntimeResourceState>& runtime) const {
+    if (runtime == nullptr) {
+        return false;
+    }
+    // The pk_indexed fact is the DataCoord-declared PK lookup index, not any
+    // user scalar index on the PK field: a user INVERTED/Trie index must never
+    // substitute for pk2offset (design 20261119, review #56179).
+    for (const auto& registration :
+         runtime->indexes.Entries(primary_key_field_id_)) {
+        if (is_scalar_registration(registration) &&
+            registration.pk_index_type != PkIndexType::UNKNOWN) {
+            return true;
+        }
+    }
+    return false;
+}
+
+index::IIndexReaderBasePtr
+ChunkedSegmentSealedImpl::CreatePkIndexReader(
+    milvus::OpContext* op_ctx,
+    const std::shared_ptr<const RuntimeResourceState>& runtime) const {
+    if (runtime == nullptr) {
+        return nullptr;
+    }
+    for (const auto& registration :
+         runtime->indexes.Entries(primary_key_field_id_)) {
+        if (!is_scalar_registration(registration)) {
+            continue;
+        }
+        if (registration.pk_index_type == PkIndexType::UNKNOWN) {
+            continue;
+        }
+        return runtime->indexes.CreateIndexReader(op_ctx, registration.key);
+    }
+    return nullptr;
+}
+
 FieldIndexCapability
 ChunkedSegmentSealedImpl::ResolveIndexCapability(milvus::OpContext* op_ctx,
                                                  FieldId field_id) const {
@@ -945,7 +1087,8 @@ ChunkedSegmentSealedImpl::CreateIndexReader(milvus::OpContext* op_ctx,
 }
 
 bool
-ChunkedSegmentSealedImpl::Contain(const PkType& pk) const {
+ChunkedSegmentSealedImpl::Contain(const PkType& pk,
+                                  milvus::OpContext* op_ctx) const {
     auto snapshot = CapturePublishedState();
     auto runtime = snapshot->runtime;
     // Zero-storage pk2offset (VirtualPKOffsetMap) resolves PKs by bit-extract.
@@ -953,11 +1096,8 @@ ChunkedSegmentSealedImpl::Contain(const PkType& pk) const {
     if (runtime != nullptr && runtime->virtual_pk2offset != nullptr) {
         return runtime->virtual_pk2offset->contain(pk);
     }
-    auto pk_index = PinPkIndex(runtime, nullptr);
-    if (pk_index.get() != nullptr && pk_index.get()->has_pk2offset()) {
-        return pk_index.get()->contain(pk);
-    }
-    // Sorted-by-pk segment: binary search on pk column directly.
+    // DataSorted takes priority over PKIndexed: column binary search is cheaper
+    // and costs no index memory (design 20261119).
     if (is_sorted_by_pk_) {
         auto pk_field_id = primary_key_field_id_;
         AssertInfo(pk_field_id.get() != -1, "Primary key is -1");
@@ -996,6 +1136,46 @@ ChunkedSegmentSealedImpl::Contain(const PkType& pk) const {
                     break;
             }
         }
+        return false;
+    }
+    // PKIndexed (STL_SORT): in-repo scalar-index point lookup. Cross-casting to
+    // IPkLookupReader selects only the DataCoord-declared PK lookup index; a
+    // user INVERTED/Trie index satisfies IScalarPredicateReader but never
+    // IPkLookupReader (design 20261119, review #56179). CreatePkIndexReader
+    // returns nullptr when no PK lookup registration exists, so one
+    // registration scan serves as both the gate and the reader construction
+    // (review #4830549032); the threaded op_ctx makes a first synchronous load
+    // cancellable.
+    if (auto pk_reader = CreatePkIndexReader(op_ctx, runtime);
+        pk_reader != nullptr) {
+        switch (primary_key_type_) {
+            case DataType::INT64: {
+                auto* reader =
+                    dynamic_cast<const index::IPkLookupReader<int64_t>*>(
+                        pk_reader.get());
+                if (reader != nullptr) {
+                    return reader->Contain(std::get<int64_t>(pk));
+                }
+                break;
+            }
+            case DataType::VARCHAR: {
+                auto* reader = dynamic_cast<
+                    const index::IPkLookupReader<std::string_view>*>(
+                    pk_reader.get());
+                if (reader != nullptr) {
+                    std::string_view value(std::get<std::string>(pk));
+                    return reader->Contain(value);
+                }
+                break;
+            }
+            default:
+                break;
+        }
+    }
+    // Lazy pk2offset (unsorted segments without a PK lookup index).
+    auto pk_index = PinPkIndex(runtime, nullptr);
+    if (pk_index.get() != nullptr && pk_index.get()->has_pk2offset()) {
+        return pk_index.get()->contain(pk);
     }
     return false;
 }
@@ -1056,13 +1236,14 @@ ChunkedSegmentSealedImpl::BuildPkIndexSlot(
     const std::shared_ptr<ChunkStorage>& column,
     DataType data_type,
     bool eager,
+    const std::string& warmup,
     milvus::OpContext* op_ctx) const {
     std::unique_ptr<cachinglayer::Translator<storagev2translator::PkIndexCell>>
         translator = std::make_unique<storagev2translator::PkIndexTranslator>(
-            id_, column, data_type, is_sorted_by_pk_);
+            id_, column, data_type, is_sorted_by_pk_, warmup);
     auto slot = Manager::GetInstance()
                     .CreateCacheSlot<storagev2translator::PkIndexCell>(
-                        std::move(translator));
+                        std::move(translator), op_ctx);
     if (eager) {
         auto cell_holder =
             cachinglayer::SemiInlineGet(slot->PinCells(op_ctx, {0}));
@@ -1071,6 +1252,37 @@ ChunkedSegmentSealedImpl::BuildPkIndexSlot(
                    id_);
     }
     return slot;
+}
+
+bool
+ChunkedSegmentSealedImpl::StagedStateCommitter::BindColumnLocked(
+    FieldId id, const std::shared_ptr<ChunkStorage>& column, bool is_replace) {
+    const auto old = runtime_->fields.find(id);
+    // A projection can rebind an inherited column, never a second binding
+    // from this staged load.
+    if (is_replace ||
+        (old != runtime_->fields.end() &&
+         (staged_state_->fields->is_external_collection() ||
+          dynamic_cast<const VortexColumn*>(old->second.get()) != nullptr ||
+          dynamic_cast<const VortexColumn*>(column.get()) != nullptr))) {
+        AssertInfo(
+            old == runtime_->fields.end() ||
+                old->second.get() == BorrowColumn(previous_->runtime, id),
+            "field {} column already exists",
+            id.get());
+        runtime_->ReleaseColumnMemory(id);
+        runtime_->fields.insert_or_assign(id, column);
+        return true;
+    }
+    AssertInfo(SystemProperty::Instance().IsSystem(id) ||
+                   !get_bit(staged_state_->field_data_ready_bitset, id),
+               "field {} data already loaded",
+               id.get());
+    AssertInfo(old == runtime_->fields.end(),
+               "field {} column already exists",
+               id.get());
+    runtime_->fields.emplace(id, column);
+    return false;
 }
 
 void
@@ -1283,8 +1495,29 @@ ChunkedSegmentSealedImpl::LoadScalarIndex(
              info.field_id,
              id_,
              is_pk);
-    // if segment is pk sorted, user created indexes bring no performance gain but extra memory usage
-    if (is_pk && is_sorted_by_pk_) {
+    // A system PK lookup index load carries the STL_SORT marker; user scalar
+    // indexes on the PK field never do.
+    const bool pk_lookup_load = is_pk && is_pk_lookup_index_load(info);
+    // Skip user scalar indexes on the PK field whenever the segment has a PK
+    // access path: data_sorted (column binary search) or pk_indexed (the
+    // DataCoord-declared STL_SORT PK lookup index). They bring no performance
+    // gain over the access path but cost extra memory (design 20261119,
+    // §Bonus). The system PK lookup index load itself is never skipped.
+    auto has_pk_index = [&]() {
+        const RuntimeResourceState* rs =
+            runtime != nullptr ? runtime : snapshot->runtime.get();
+        if (rs == nullptr) {
+            return false;
+        }
+        for (const auto& registration : rs->indexes.Entries(field_id)) {
+            if (is_scalar_registration(registration) &&
+                registration.pk_index_type != PkIndexType::UNKNOWN) {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (is_pk && !pk_lookup_load && (is_sorted_by_pk_ || has_pk_index())) {
         LOG_INFO(
             "segment pk sorted, skip user index loading for primary key "
             "field");
@@ -1328,14 +1561,18 @@ ChunkedSegmentSealedImpl::LoadScalarIndex(
     bool has_index =
         get_bit_if_present(visible_state.index_ready_bitset, field_id);
 
-    if (is_replace) {
+    if (is_replace || pk_lookup_load) {
         if (target_runtime == nullptr) {
             owned_runtime = CloneRuntimeResourceState(snapshot->runtime);
             target_runtime = owned_runtime.get();
         }
-        LOG_INFO("Replacing scalar index for field {} in segment {}",
-                 field_id.get(),
-                 id_);
+        LOG_INFO(
+            "Replacing scalar index for field {} in segment {} "
+            "(replace: {}, pk lookup: {})",
+            field_id.get(),
+            id_,
+            is_replace,
+            pk_lookup_load);
     } else {
         AssertInfo(
             !has_index,
@@ -1394,14 +1631,22 @@ ChunkedSegmentSealedImpl::LoadScalarIndex(
         owned_runtime = CloneRuntimeResourceState(snapshot->runtime);
         target_runtime = owned_runtime.get();
     }
-    if (is_replace) {
-        for (auto& retired :
-             erase_index_entries(target_runtime->indexes,
-                                 field_id,
-                                 [](const IndexRegistration& entry) {
-                                     return !is_vector_registration(entry) &&
-                                            !is_text_registration(entry);
-                                 })) {
+    if (is_replace || pk_lookup_load) {
+        for (auto& retired : erase_index_entries(
+                 target_runtime->indexes,
+                 field_id,
+                 [](const IndexRegistration& entry) {
+                     // Replacing a user scalar index (or
+                     // loading the system PK lookup index)
+                     // must not erase a coexisting system PK
+                     // lookup registration on the same field:
+                     // it would silently degrade lookups to
+                     // pk2offset (design 20261119 §Bonus,
+                     // review #4830548591).
+                     return !is_vector_registration(entry) &&
+                            !is_text_registration(entry) &&
+                            entry.pk_index_type == PkIndexType::UNKNOWN;
+                 })) {
             retire_indexing(std::move(retired));
         }
     }
@@ -1869,33 +2114,72 @@ ChunkedSegmentSealedImpl::BuildRuntimeResourceState() {
     return ToConstRuntimeState(std::make_shared<RuntimeResourceState>());
 }
 
+// Release only needs the identity: asking a lazy group for its size opens it.
+static const void*
+ColumnMemoryOwner(const ChunkStorage& column, size_t* bytes = nullptr) {
+    if (const auto* vortex = dynamic_cast<const VortexColumn*>(&column)) {
+        if (bytes) {
+            *bytes = vortex->Group().file_size();
+        }
+        return &vortex->Group();
+    }
+    if (const auto* raw = dynamic_cast<const ProxyChunkColumn*>(&column)) {
+        if (bytes) {
+            *bytes = raw->Group().memory_size();
+        }
+        return &raw->Group();
+    }
+    if (bytes) {
+        *bytes = column.DataByteSize();
+    }
+    return &column;
+}
+
+void
+RuntimeResourceState::ChargeColumnMemory(const ChunkStorage& column) {
+    size_t bytes;
+    auto& charge = memory_charges[ColumnMemoryOwner(column, &bytes)];
+    if (++charge.fields == 1) {
+        charge.bytes = bytes;
+        memory_size += charge.bytes;
+    }
+}
+
+void
+RuntimeResourceState::ReleaseColumnMemory(FieldId id) {
+    const auto it = fields.find(id);
+    if (it == fields.end()) {
+        return;
+    }
+    const auto charge = memory_charges.find(ColumnMemoryOwner(*it->second));
+    if (charge == memory_charges.end()) {
+        return;
+    }
+    if (--charge->second.fields == 0) {
+        memory_size -= charge->second.bytes;
+        memory_charges.erase(charge);
+    }
+}
+
+size_t
+ChunkedSegmentSealedImpl::GetMemoryUsageInBytes() const {
+    const auto state = CapturePublishedState();
+    const auto& runtime = state->runtime;
+    return deleted_record_->mem_size() +
+           (runtime ? runtime->memory_size +
+                          (runtime->timestamps
+                               ? runtime->timestamps->OwnedByteSize()
+                               : 0)
+                    : 0);
+}
+
 std::shared_ptr<ChunkedSegmentSealedImpl::RuntimeResourceState>
 ChunkedSegmentSealedImpl::CloneRuntimeResourceState(
     const std::shared_ptr<const RuntimeResourceState>& current) {
-    auto state = std::make_shared<RuntimeResourceState>();
     if (!current) {
-        return state;
+        return std::make_shared<RuntimeResourceState>();
     }
-    state->fields = current->fields;
-    state->struct_to_element_offsets = current->struct_to_element_offsets;
-    state->struct_element_offsets_map = current->struct_element_offsets_map;
-    state->indexes = current->indexes;
-    state->next_local_index_registration_id =
-        current->next_local_index_registration_id;
-    state->vec_binlog_config = current->vec_binlog_config;
-    state->text_lob_paths = current->text_lob_paths;
-    state->json_stats = current->json_stats;
-    state->reader = current->reader;
-    state->timestamps = current->timestamps;
-    state->timestamp_index = current->timestamp_index;
-    state->timestamp_index_slot = current->timestamp_index_slot;
-    state->pk_index_slot = current->pk_index_slot;
-    state->virtual_pk2offset = current->virtual_pk2offset;
-    state->mmap_field_ids = current->mmap_field_ids;
-    state->variable_fields_avg_size = current->variable_fields_avg_size;
-    state->geometry_caches = current->geometry_caches;
-    state->row_count = current->row_count;
-    return state;
+    return std::make_shared<RuntimeResourceState>(*current);
 }
 
 bool
@@ -2208,27 +2492,7 @@ ChunkedSegmentSealedImpl::ToConstRuntimeState(
 std::shared_ptr<const ChunkedSegmentSealedImpl::RuntimeResourceState>
 ChunkedSegmentSealedImpl::FreezeRuntimeResourceState(
     const RuntimeResourceState& current) {
-    auto runtime = std::make_shared<RuntimeResourceState>();
-    runtime->fields = current.fields;
-    runtime->struct_to_element_offsets = current.struct_to_element_offsets;
-    runtime->struct_element_offsets_map = current.struct_element_offsets_map;
-    runtime->indexes = current.indexes;
-    runtime->next_local_index_registration_id =
-        current.next_local_index_registration_id;
-    runtime->vec_binlog_config = current.vec_binlog_config;
-    runtime->text_lob_paths = current.text_lob_paths;
-    runtime->json_stats = current.json_stats;
-    runtime->reader = current.reader;
-    runtime->timestamps = current.timestamps;
-    runtime->timestamp_index = current.timestamp_index;
-    runtime->timestamp_index_slot = current.timestamp_index_slot;
-    runtime->pk_index_slot = current.pk_index_slot;
-    runtime->virtual_pk2offset = current.virtual_pk2offset;
-    runtime->mmap_field_ids = current.mmap_field_ids;
-    runtime->variable_fields_avg_size = current.variable_fields_avg_size;
-    runtime->geometry_caches = current.geometry_caches;
-    runtime->row_count = current.row_count;
-    return ToConstRuntimeState(std::move(runtime));
+    return std::make_shared<const RuntimeResourceState>(current);
 }
 
 std::shared_ptr<const SegmentLoadInfo>
@@ -2699,13 +2963,54 @@ ChunkedSegmentSealedImpl::LoadFieldData(const LoadFieldDataInfo& load_info,
             loaded_fields.emplace(id);
         }
     }
+    if (!resolved_load_info) {
+        resolved_load_info.emplace(load_info);
+    }
+    for (auto& [id, info] : resolved_load_info->field_infos) {
+        std::vector<FieldId> ids;
+        ids.reserve(info.child_field_ids.size());
+        if (load_info.storage_version == STORAGE_V2) {
+            for (const auto child : info.child_field_ids) {
+                if (snapshot->fields->has_field(FieldId(child))) {
+                    ids.emplace_back(child);
+                }
+            }
+        }
+        if (ids.empty()) {
+            ids.emplace_back(id);
+        }
+        const bool eager = load_info.storage_version == STORAGE_V2 ||
+                           snapshot->fields->ShouldLoadField(FieldId(id));
+        auto policy = PrepareFieldLoadPolicy(
+            ids,
+            *snapshot->load_info,
+            snapshot->fields,
+            storage::MmapManager::GetInstance().GetMmapConfig(),
+            eager,
+            false,
+            info.warmup_policy);
+        policy.enable_mmap = info.enable_mmap;
+        policy.timestamp_warmup_policy = WarmupPolicyToString(
+            getCacheWarmupPolicy(info.warmup_policy, false, false));
+        if (load_info.storage_version != STORAGE_V2 &&
+            !SystemProperty::Instance().IsSystem(FieldId(id))) {
+            policy.warmup_policy = WarmupPolicyToString(getCacheWarmupPolicy(
+                info.warmup_policy,
+                IsVectorDataType(
+                    (*snapshot->fields)[FieldId(id)].get_data_type()),
+                false,
+                eager));
+        }
+        info.load_policy = std::move(policy);
+    }
     const auto interim_indexes =
         PlanDirectInterimIndexes(*snapshot, snapshot->fields, loaded_fields);
     auto runtime = CloneRuntimeResourceState(snapshot->runtime);
     auto staged = ClonePublishedState(snapshot);
     staged->runtime = ToConstRuntimeState(runtime);
-    StagedStateCommitter committer(*this, runtime.get(), staged.get());
-    LoadFieldData(resolved_load_info ? *resolved_load_info : load_info,
+    StagedStateCommitter committer(
+        *this, snapshot, runtime.get(), staged.get());
+    LoadFieldData(*resolved_load_info,
                   *snapshot->load_info,
                   op_ctx,
                   is_replace,
@@ -2721,24 +3026,43 @@ ChunkedSegmentSealedImpl::LoadFieldData(const LoadFieldDataInfo& load_info,
     delta.published_binlog_index_ready_bitset =
         staged->published_binlog_index_ready_bitset.clone();
     delta.published_index_has_raw_data = staged->published_index_has_raw_data;
-    committer.Publish(snapshot, delta, op_ctx);
+    committer.Publish(delta, op_ctx);
+}
+
+// A same-source rebind can keep a field estimate, not a share of an old group.
+static void
+DropStaleRawEstimate(RuntimeResourceState& runtime,
+                     FieldId id,
+                     bool is_replace,
+                     const SealedFieldLayout& previous,
+                     const SealedFieldLayout& next) {
+    auto& estimates = runtime.variable_fields_avg_size;
+    const auto it = estimates.find(id);
+    if (it != estimates.end() &&
+        (it->second.group_share || is_replace || !previous.has_field(id) ||
+         previous[id].get_data_type() != next[id].get_data_type() ||
+         previous[id].get_external_field() != next[id].get_external_field() ||
+         previous.get_storage_column_name(id) !=
+             next.get_storage_column_name(id))) {
+        estimates.erase(it);
+    }
 }
 
 void
-ChunkedSegmentSealedImpl::LoadLazyColumnGroup(
+ChunkedSegmentSealedImpl::AttachLazyColumnGroup(
     const std::shared_ptr<milvus_storage::api::Reader>& reader,
-    int64_t index,
     const std::shared_ptr<const std::vector<std::string>>& column_group_columns,
-    const std::vector<FieldId>& milvus_field_ids,
-    const std::unordered_map<FieldId, FieldMeta>& field_metas,
+    const ManifestLoadTask& task,
     const SegmentLoadInfo& segment_load_info,
     const SealedFieldLayoutPtr& schema_snapshot,
     bool enable_async_load,
-    bool use_mmap,
     bool is_replace,
-    milvus::OpContext* op_ctx,
-    StagedStateCommitter& committer,
-    const std::shared_ptr<ColumnSizeEstimateState>& size_estimate_state) {
+    StagedStateCommitter& committer) {
+    const auto index = task.action.group_id;
+    const auto& milvus_field_ids = task.action.field_ids;
+    const auto& field_metas = task.field_metas;
+    const auto& policy = task.action.policy.fields;
+    const bool use_mmap = policy.enable_mmap;
     AssertInfo(reader != nullptr,
                "lazy manifest reader context is not ready, segment {}, cg {}",
                id_,
@@ -2751,17 +3075,11 @@ ChunkedSegmentSealedImpl::LoadLazyColumnGroup(
     auto physical_column_field_ids = GetStorageColumnFieldIds(
         schema_snapshot, milvus_field_ids, struct_projections);
 
-    auto mmap_dir_path =
-        milvus::storage::LocalChunkManagerSingleton::GetInstance()
-            .GetChunkManager()
-            ->GetRootPath();
-    const auto& mmap_config =
-        storage::MmapManager::GetInstance().GetMmapConfig();
     ColumnGroupMaterializationParams build_context{
         .segment_id = id_,
         .original_column_group_index = index,
         .reader = reader,
-        .size_estimate_state = size_estimate_state,
+        .size_estimate_state = task.size_estimate_state,
         .column_group_columns = column_group_columns,
         .needed_columns = needed_columns,
         .field_metas = field_metas,
@@ -2769,9 +3087,11 @@ ChunkedSegmentSealedImpl::LoadLazyColumnGroup(
         .struct_projections = std::move(struct_projections),
         .use_mmap = use_mmap,
         .enable_async_load = enable_async_load,
-        .mmap_populate = mmap_config.GetMmapPopulate(),
-        .writeback_mode = CreateMmapChunkWritebackMode(mmap_config),
-        .mmap_dir_path = std::move(mmap_dir_path),
+        .mmap_populate = policy.mmap_populate,
+        .writeback_mode =
+            (policy.mmap_writeback ? MmapChunkWritebackMode::FdatasyncOnFinish
+                                   : MmapChunkWritebackMode::Disabled),
+        .mmap_dir_path = policy.mmap_dir_path,
         .load_priority = segment_load_info.GetPriority(),
         .cache_key_suffix = std::to_string(milvus_field_ids.front().get()),
         .fallback_bytes_per_row = segment_load_info.GetEstimatedBytesPerRow(),
@@ -2794,43 +3114,30 @@ ChunkedSegmentSealedImpl::LoadLazyColumnGroup(
         columns.emplace_back(field_id, column);
     }
 
-    committer.Commit([&](RuntimeResourceState& target_runtime,
-                         PublishedSegmentState& staged_state) {
-        std::unique_lock lck(mutex_);
-        for (const auto& [field_id, column] : columns) {
-            RegisterStructElementOffsetsForField(
-                field_metas.at(field_id), target_runtime, is_replace);
-            if (is_replace) {
-                auto old = target_runtime.fields.find(field_id);
-                if (!use_mmap &&
-                    field_id.get() != DEFAULT_SHORT_COLUMN_GROUP_ID &&
-                    old != target_runtime.fields.end() &&
-                    !IsLazyColumn(old->second)) {
-                    committer.StageMemorySizeDeltaLocked(
-                        -static_cast<int64_t>(old->second->DataByteSize()));
+    committer.Commit(
+        [&](RuntimeResourceState& target_runtime, PublishedSegmentState&) {
+            std::unique_lock lck(mutex_);
+            for (const auto& [field_id, column] : columns) {
+                RegisterStructElementOffsetsForField(
+                    field_metas.at(field_id), target_runtime, is_replace);
+                committer.BindColumnLocked(field_id, column, is_replace);
+                if (is_replace || use_mmap ||
+                    target_runtime.mmap_field_ids.contains(field_id)) {
+                    DropStaleRawEstimate(target_runtime,
+                                         field_id,
+                                         is_replace,
+                                         *committer.previous()->fields,
+                                         *schema_snapshot);
                 }
-                target_runtime.fields.insert_or_assign(field_id, column);
-            } else {
-                AssertInfo(
-                    !get_bit(staged_state.field_data_ready_bitset, field_id),
-                    "field {} data already loaded",
-                    field_id.get());
-                AssertInfo(target_runtime.fields.find(field_id) ==
-                               target_runtime.fields.end(),
-                           "field {} column already exists",
-                           field_id.get());
-                target_runtime.fields.emplace(field_id, column);
+                if (use_mmap) {
+                    target_runtime.mmap_field_ids.insert(field_id);
+                } else {
+                    target_runtime.mmap_field_ids.erase(field_id);
+                }
             }
-            if (use_mmap) {
-                target_runtime.mmap_field_ids.insert(field_id);
-                target_runtime.variable_fields_avg_size.erase(field_id);
-            } else {
-                target_runtime.mmap_field_ids.erase(field_id);
-            }
-        }
 
-        update_row_count(target_runtime, segment_load_info.GetNumOfRows());
-    });
+            update_row_count(target_runtime, segment_load_info.GetNumOfRows());
+        });
 
     LOG_DEBUG(
         "[StorageV3] attached lazy manifest task, segment {}, cg {}, fields "
@@ -2846,7 +3153,8 @@ ChunkedSegmentSealedImpl::LoadColumnGroups(
     const SealedFieldLayoutPtr& schema_snapshot,
     milvus::OpContext* op_ctx,
     bool is_replace,
-    StagedStateCommitter& committer) {
+    StagedStateCommitter& committer,
+    const LoadDiff& diff) {
     milvus::monitor::QueryStageTimer batch_timer(
         milvus::monitor::QueryStage::LoadColumnGroupsBatch);
     const auto load_cg_start = std::chrono::high_resolution_clock::now();
@@ -2897,217 +3205,76 @@ ChunkedSegmentSealedImpl::LoadColumnGroups(
         reader_create_ms,
         column_groups->size());
 
-    // A manifest column whose field was dropped from the schema is a legal
-    // leftover of drop semantics: filter it out (a group filtered to empty
-    // produces no load task) instead of tripping the schema lookup on it.
-    std::vector<std::pair<int, std::vector<FieldId>>> cg_field_ids;
-    cg_field_ids.reserve(column_groups->size());
-    const auto struct_projections =
-        schema_snapshot->GetOrdinaryStructProjections(
-            schema_snapshot->get_field_ids());
-    for (size_t i = 0; i < column_groups->size(); ++i) {
-        const auto& cg = column_groups->at(i);
-        std::vector<FieldId> field_ids;
-        std::vector<int64_t> dropped_fields;
-        std::unordered_set<FieldId> seen_field_ids;
-        field_ids.reserve(cg->columns.size());
-        auto add_field = [&](FieldId field_id) {
-            if (!segment_load_info.HasFieldInSchema(field_id)) {
-                dropped_fields.push_back(field_id.get());
-                return;
-            }
-            // An unchanged external manifest may be reopened to expand the
-            // schema/load scope. Retain columns already owned by this read state.
-            if (!is_replace &&
-                committer.runtime()->fields.count(field_id) != 0) {
-                return;
-            }
-            if (seen_field_ids.emplace(field_id).second) {
-                field_ids.emplace_back(field_id);
-            }
-        };
-        for (const auto& column : cg->columns) {
-            const auto projection = struct_projections.find(column);
-            if (projection == struct_projections.end() &&
-                schema_snapshot->IsOrdinaryExternalStruct(column)) {
-                continue;
-            }
-            const auto fields =
-                projection != struct_projections.end()
-                    ? projection->second.child_field_ids
-                    : schema_snapshot->ResolveColumnFieldIds(column);
-            for (const auto field_id : fields) {
-                add_field(field_id);
-            }
-        }
-        if (!dropped_fields.empty()) {
-            LOG_INFO(
-                "segment {} skips dropped fields {} of column group {} on "
-                "load",
-                id_,
-                fmt::format("{}", dropped_fields),
-                i);
-        }
-        cg_field_ids.emplace_back(static_cast<int>(i), std::move(field_ids));
-    }
-
-    const auto local_formats =
-        ResolveVortexColumnGroupLocalFormats(column_groups, schema_snapshot);
-    size_t task_capacity = 0;
-    for (const auto& [_, field_ids] : cg_field_ids) {
-        task_capacity += field_ids.size();
-    }
-    std::vector<ManifestLoadTask> tasks;
-    tasks.reserve(task_capacity);
-    std::vector<ManifestLoadTask> vortex_tasks;
-    vortex_tasks.reserve(column_groups->size());
-    for (const auto& pair : cg_field_ids) {
-        const auto cg_index = pair.first;
-        const auto& all_fields = pair.second;
-
-        std::vector<FieldId> eager_fields;
-        std::vector<FieldId> lazy_fields;
-
-        for (const auto& field_id : all_fields) {
-            const auto& field_meta = (*schema_snapshot)[field_id];
-            const bool field_is_vector =
-                IsVectorDataType(field_meta.get_data_type());
-            const auto pk_field_id = schema_snapshot->get_primary_field_id();
-            if (pk_field_id.has_value() &&
-                pk_field_id.value().get() == field_id.get() &&
-                schema_snapshot->IsExternalDataField(field_id)) {
-                eager_fields.push_back(field_id);
-                continue;
-            }
-            const auto warmup_str = resolve_field_data_warmup_policy(
-                field_id, segment_load_info, schema_snapshot);
-            const auto resolved = getCacheWarmupPolicy(warmup_str,
-                                                       field_is_vector,
-                                                       /*is_index=*/false,
-                                                       /*in_load_list=*/true);
-            if (resolved != CacheWarmupPolicy::CacheWarmupPolicy_Disable) {
-                eager_fields.push_back(field_id);
-            } else {
-                lazy_fields.push_back(field_id);
-            }
-        }
-
-        const bool is_vortex_group =
-            local_formats[cg_index] == VortexColumnGroupLocalFormat::Vortex;
-        if (is_vortex_group) {
-            // Vortex resources are owned by the physical column group. Keep
-            // all field proxies on one VortexColumnGroup even when field
-            // warmup policies differ; the aggregated group policy controls
-            // whether its shared cells are warmed.
-            if (!all_fields.empty()) {
-                vortex_tasks.push_back({cg_index,
-                                        all_fields,
-                                        !eager_fields.empty(),
-                                        true,
-                                        {},
-                                        {}});
-            }
-        } else {
-            if (!eager_fields.empty()) {
-                tasks.push_back({cg_index, eager_fields, true, false, {}, {}});
-            }
-            for (const auto& fid : lazy_fields) {
-                tasks.push_back({cg_index, {fid}, false, false, {}, {}});
-            }
-        }
-        LOG_INFO(
-            "[LoadColumnGroups] segment {} cg {} fields={} eager_fields={} "
-            "lazy_fields={}",
-            get_segment_id(),
-            cg_index,
-            FormatFieldIds(all_fields),
-            FormatFieldIds(eager_fields),
-            FormatFieldIds(lazy_fields));
-    }
-
-    const bool enable_async_load = milvus::storage::LoadAsyncReadEnabled();
-    tasks = PrepareManifestLoadTasks(reader,
-                                     schema_snapshot,
-                                     segment_load_info,
-                                     op_ctx,
-                                     enable_async_load,
-                                     std::move(tasks));
-    tasks.reserve(tasks.size() + vortex_tasks.size());
-    for (auto& task : vortex_tasks) {
-        tasks.emplace_back(std::move(task));
-    }
-
-    LOG_INFO(
-        "[LoadColumnGroups] segment {} external table: {} tasks from {} column "
-        "groups",
-        get_segment_id(),
-        tasks.size(),
-        cg_field_ids.size());
-
-    auto pool = ThreadPools::GetMiddleLoadExecutor(
-        op_ctx, segment_load_info.GetPriority());
-    std::vector<folly::SemiFuture<folly::Unit>> load_group_futures;
-    load_group_futures.reserve(tasks.size());
-    for (auto& task : tasks) {
-        const auto submitted = milvus::monitor::QueryStageClock::now();
-        auto future =
-            folly::via(
-                pool.get(),
-                [this,
-                 submitted,
-                 column_groups,
-                 properties,
-                 cg_index = task.column_group_index,
-                 field_ids = std::move(task.field_ids),
-                 &segment_load_info,
-                 schema_snapshot,
-                 eager_load = task.eager_load,
-                 use_vortex = task.use_vortex,
-                 size_estimate_state = std::move(task.size_estimate_state),
-                 lazy_materialization = task.lazy_materialization,
-                 enable_async_load,
-                 preopened_chunk_reader =
-                     std::move(task.preopened_chunk_reader),
-                 op_ctx,
-                 is_replace,
-                 &committer]() mutable {
-                    milvus::monitor::QueryStageTaskTimer task_timer(
-                        milvus::monitor::QueryStage::LoadColumnGroupQueue,
-                        milvus::monitor::QueryStage::LoadColumnGroupRun,
-                        submitted);
-                    CheckCancellation(
-                        op_ctx,
-                        id_,
-                        cg_index,
-                        "ChunkedSegmentSealedImpl::LoadColumnGroup()");
-                    LoadColumnGroup(column_groups,
-                                    properties,
-                                    cg_index,
-                                    field_ids,
-                                    segment_load_info,
-                                    schema_snapshot,
-                                    eager_load,
-                                    op_ctx,
-                                    is_replace,
-                                    committer,
-                                    std::move(size_estimate_state),
-                                    std::move(preopened_chunk_reader),
-                                    enable_async_load,
-                                    lazy_materialization,
-                                    use_vortex);
-                })
-                .semi();
-        load_group_futures.emplace_back(std::move(future));
-    }
-    milvus::monitor::QueryStageTimer wait_timer(
-        milvus::monitor::QueryStage::LoadColumnGroupsWait);
-    storage::WaitAllFutures(load_group_futures);
-    wait_timer.End();
+    LoadColumnGroups(column_groups,
+                     properties,
+                     diff.column_groups_to_load,
+                     diff.column_groups_to_lazyload,
+                     diff.column_group_formats,
+                     segment_load_info,
+                     schema_snapshot,
+                     op_ctx,
+                     is_replace,
+                     committer);
     if (schema_snapshot->is_external_collection()) {
+        // New aliases lack a prior field ID. Struct siblings share the
+        // physical column but not the external child path.
+        using AliasKey = std::tuple<std::string, std::string_view, DataType>;
+        const auto key = [](const SealedFieldLayout& layout, FieldId id) {
+            const auto& meta = layout[id];
+            return AliasKey{layout.get_storage_column_name(id),
+                            std::string_view(meta.get_external_field()),
+                            meta.get_data_type()};
+        };
+        std::map<AliasKey, RuntimeResourceState::VariableFieldSize> aliases;
+        const auto& old = committer.previous();
+        const bool can_restore =
+            !is_replace && old->runtime &&
+            !old->runtime->variable_fields_avg_size.empty();
+        std::vector<FieldId> stored;
+        if (can_restore) {
+            const auto& ids = schema_snapshot->get_field_ids();
+            stored.assign(ids.begin(), ids.end());
+            const auto& staged = *committer.runtime();
+            const auto& sizes = staged.variable_fields_avg_size;
+            std::erase_if(stored, [&](FieldId id) {
+                const auto it = sizes.find(id);
+                return (it != sizes.end() && !it->second.group_share &&
+                        it->second.avg_bytes > 0) ||
+                       !staged.fields.contains(id) ||
+                       !schema_snapshot->IsExternalDataField(id) ||
+                       !IsVariableDataType(
+                           (*schema_snapshot)[id].get_data_type());
+            });
+        }
+        if (can_restore && !stored.empty()) {
+            const auto& sizes = old->runtime->variable_fields_avg_size;
+            for (auto id : old->fields->get_field_ids()) {
+                const auto it = sizes.find(id);
+                if (it != sizes.end() && !it->second.group_share &&
+                    it->second.avg_bytes > 0 &&
+                    it->second.rows == segment_load_info.GetNumOfRows() &&
+                    old->fields->IsExternalDataField(id)) {
+                    aliases.try_emplace(key(*old->fields, id), it->second);
+                }
+            }
+        }
         committer.Commit(
             [&](RuntimeResourceState& runtime, PublishedSegmentState&) {
                 SynthesizeExternalSystemFields(
                     segment_load_info, schema_snapshot, &runtime);
+                if (aliases.empty()) {
+                    return;
+                }
+                auto& sizes = runtime.variable_fields_avg_size;
+                for (auto id : stored) {
+                    const auto it = aliases.find(key(*schema_snapshot, id));
+                    if (it != aliases.end() && runtime.fields.contains(id)) {
+                        // New mmap and lazy bindings can have no entry at all.
+                        auto& estimate = sizes[id];
+                        estimate = it->second;
+                        estimate.indirect = true;
+                    }
+                }
             });
     }
 }
@@ -3133,6 +3300,7 @@ ChunkedSegmentSealedImpl::SynthesizeExternalSystemFields(
     auto pk_field_id = schema_snapshot->get_primary_field_id().value();
     int64_t num_rows = segment_load_info.GetNumOfRows();
     if (num_rows == 0) {
+        runtime->ReleaseColumnMemory(pk_field_id);
         runtime->fields.erase(pk_field_id);
         runtime->pk_index_slot.reset();
         runtime->virtual_pk2offset.reset();
@@ -3157,6 +3325,7 @@ ChunkedSegmentSealedImpl::SynthesizeExternalSystemFields(
         //    This is lazy; data is only materialized if DataOfChunk/Span is called.
         auto virtual_pk =
             std::make_shared<VirtualPKChunkedColumn>(id_, num_rows);
+        runtime->ReleaseColumnMemory(pk_field_id);
         runtime->fields.insert_or_assign(pk_field_id, virtual_pk);
 
         // 2. PK to offset index using VirtualPKOffsetMap (zero storage).
@@ -3502,10 +3671,12 @@ ChunkedSegmentSealedImpl::load_column_group_data_internal(
     StagedStateCommitter& committer) {
     size_t num_rows = storage::GetNumRowsForLoadInfo(load_info);
     ArrowSchemaPtr arrow_schema = schema_snapshot->ConvertToArrowSchema();
-    auto& mmap_config = storage::MmapManager::GetInstance().GetMmapConfig();
-    auto writeback_mode = CreateMmapChunkWritebackMode(mmap_config);
 
     for (auto& [id, info] : load_info.field_infos) {
+        const auto& policy = info.load_policy.value();
+        const auto writeback_mode =
+            policy.mmap_writeback ? MmapChunkWritebackMode::FdatasyncOnFinish
+                                  : MmapChunkWritebackMode::Disabled;
         AssertInfo(info.row_count > 0,
                    "[StorageV2] The row count of field data is 0");
 
@@ -3538,10 +3709,7 @@ ChunkedSegmentSealedImpl::load_column_group_data_internal(
             continue;
         }
 
-        auto mmap_dir_path =
-            milvus::storage::LocalChunkManagerSingleton::GetInstance()
-                .GetChunkManager()
-                ->GetRootPath();
+        const auto& mmap_dir_path = policy.mmap_dir_path;
         auto column_group_info = FieldDataInfo(column_group_id.get(),
                                                num_rows,
                                                mmap_dir_path,
@@ -3560,11 +3728,7 @@ ChunkedSegmentSealedImpl::load_column_group_data_internal(
             mmap_dir_path);
 
         auto field_metas = schema_snapshot->get_field_metas(milvus_field_ids);
-        auto warmup_policy =
-            resolve_field_data_group_warmup_policy(field_metas,
-                                                   segment_load_info,
-                                                   schema_snapshot,
-                                                   info.warmup_policy);
+        const auto& warmup_policy = policy.warmup_policy;
 
         auto packing = PlanGroupChunkPacking(
             milvus_field_ids,
@@ -3582,8 +3746,8 @@ ChunkedSegmentSealedImpl::load_column_group_data_internal(
                 fs,
                 std::move(insert_files),
                 std::move(packing.row_group_meta_list),
-                info.enable_mmap,
-                mmap_config.GetMmapPopulate(),
+                policy.enable_mmap,
+                policy.mmap_populate,
                 milvus_field_ids.size(),
                 load_info.load_priority,
                 warmup_policy,
@@ -3593,87 +3757,17 @@ ChunkedSegmentSealedImpl::load_column_group_data_internal(
         auto chunked_column_group =
             std::make_shared<ChunkedColumnGroup>(std::move(translator), op_ctx);
 
-        for (const auto& field_id : milvus_field_ids) {
-            const auto& field_meta = field_metas.at(field_id);
-            auto column = std::make_shared<ProxyChunkColumn>(
-                chunked_column_group, field_id, field_meta);
-            auto data_type = field_meta.get_data_type();
-
-            load_field_data_common(field_id,
-                                   column,
-                                   num_rows,
-                                   data_type,
-                                   info.enable_mmap,
-                                   true,
-                                   segment_load_info,
-                                   schema_snapshot,
-                                   op_ctx,
-                                   is_replace,
-                                   committer);
-            if (field_id == TimestampFieldID) {
-                if (commit_ts_ != 0) {
-                    std::vector<Timestamp> ts(num_rows, commit_ts_);
-                    auto timestamp_index =
-                        std::make_shared<const TimestampIndex>(
-                            BuildTimestampIndex(ts.data(), num_rows));
-                    auto timestamp_data = std::make_shared<TimestampData>();
-                    timestamp_data->InitFromOwnedData(std::move(ts));
-                    committer.Commit(
-                        [&committer,
-                         timestamp_data = std::move(timestamp_data),
-                         timestamp_index = std::move(timestamp_index),
-                         num_rows](RuntimeResourceState& runtime,
-                                   PublishedSegmentState&) mutable {
-                            runtime.timestamps = std::move(timestamp_data);
-                            runtime.timestamp_index =
-                                std::move(timestamp_index);
-                            runtime.timestamp_index_slot.reset();
-                            committer.StageMemorySizeDeltaLocked(
-                                sizeof(Timestamp) * num_rows);
-                        });
-                } else {
-                    std::unique_ptr<cachinglayer::Translator<
-                        storagev2translator::TimestampIndexCell>>
-                        translator = std::make_unique<
-                            storagev2translator::TimestampIndexTranslator>(
-                            id_, column, num_rows, info.warmup_policy);
-                    auto slot =
-                        cachinglayer::Manager::GetInstance().CreateCacheSlot(
-                            std::move(translator));
-                    auto cell_holder = cachinglayer::SemiInlineGet(
-                        slot->PinCells(nullptr, {0}));
-                    auto* cell = cell_holder->get_cell_of(0);
-                    AssertInfo(cell != nullptr,
-                               "timestamp index cache is corrupted, segment {}",
-                               id_);
-
-                    auto timestamps = std::make_shared<TimestampData>();
-                    auto pins = column->GetAllChunks(nullptr);
-                    timestamps->InitFromPinnedChunks(column, std::move(pins));
-                    auto timestamp_index =
-                        std::make_shared<const TimestampIndex>(
-                            cell->timestamp_index());
-                    committer.Commit([timestamps = std::move(timestamps),
-                                      timestamp_index =
-                                          std::move(timestamp_index),
-                                      slot = std::move(slot)](
-                                         RuntimeResourceState& runtime,
-                                         PublishedSegmentState&) mutable {
-                        runtime.timestamps = std::move(timestamps);
-                        runtime.timestamp_index = std::move(timestamp_index);
-                        runtime.timestamp_index_slot = std::move(slot);
-                    });
-                }
-            }
-        }
-
-        if (column_group_id.get() == DEFAULT_SHORT_COLUMN_GROUP_ID) {
-            const auto bytes = chunked_column_group->memory_size();
-            committer.Commit(
-                [&](RuntimeResourceState&, PublishedSegmentState&) {
-                    committer.StageMemorySizeDeltaLocked(bytes);
-                });
-        }
+        BindRawColumnGroup(chunked_column_group,
+                           milvus_field_ids,
+                           field_metas,
+                           num_rows,
+                           policy.enable_mmap,
+                           policy.timestamp_warmup_policy,
+                           segment_load_info,
+                           schema_snapshot,
+                           op_ctx,
+                           is_replace,
+                           committer);
     }
 }
 
@@ -3687,9 +3781,6 @@ ChunkedSegmentSealedImpl::load_field_data_internal(
     StagedStateCommitter& committer) {
     SCOPE_CGO_CALL_METRIC();
 
-    auto& mmap_config = storage::MmapManager::GetInstance().GetMmapConfig();
-    auto writeback_mode = CreateMmapChunkWritebackMode(mmap_config);
-
     size_t num_rows = storage::GetNumRowsForLoadInfo(load_info);
     committer.Commit([num_rows](RuntimeResourceState& runtime,
                                 PublishedSegmentState&) {
@@ -3699,14 +3790,15 @@ ChunkedSegmentSealedImpl::load_field_data_internal(
     });
 
     for (auto& [id, info] : load_info.field_infos) {
+        const auto& policy = info.load_policy.value();
+        const auto writeback_mode =
+            policy.mmap_writeback ? MmapChunkWritebackMode::FdatasyncOnFinish
+                                  : MmapChunkWritebackMode::Disabled;
         AssertInfo(info.row_count > 0, "The row count of field data is 0");
 
         auto field_id = FieldId(id);
 
-        auto mmap_dir_path =
-            milvus::storage::LocalChunkManagerSingleton::GetInstance()
-                .GetChunkManager()
-                ->GetRootPath();
+        const auto& mmap_dir_path = policy.mmap_dir_path;
         auto field_data_info =
             FieldDataInfo(field_id.get(),
                           num_rows,
@@ -3760,7 +3852,6 @@ ChunkedSegmentSealedImpl::load_field_data_internal(
                 auto timestamp_data = std::make_shared<TimestampData>();
                 timestamp_data->InitFromOwnedData(std::move(timestamps));
                 committer.Commit([this,
-                                  &committer,
                                   timestamp_data = std::move(timestamp_data),
                                   timestamp_index = std::move(timestamp_index),
                                   num_rows](RuntimeResourceState& runtime,
@@ -3770,8 +3861,6 @@ ChunkedSegmentSealedImpl::load_field_data_internal(
                     runtime.timestamp_index_slot.reset();
                     std::unique_lock lck(mutex_);
                     update_row_count(runtime, num_rows);
-                    committer.StageMemorySizeDeltaLocked(sizeof(Timestamp) *
-                                                         num_rows);
                 });
             } else {
                 AssertInfo(system_field_type == SystemFieldType::RowId,
@@ -3818,10 +3907,10 @@ ChunkedSegmentSealedImpl::load_field_data_internal(
                         field_meta,
                         field_data_info,
                         std::move(file_infos),
-                        info.enable_mmap,
-                        mmap_config.GetMmapPopulate(),
+                        policy.enable_mmap,
+                        policy.mmap_populate,
                         load_info.load_priority,
-                        info.warmup_policy,
+                        policy.warmup_policy,
                         writeback_mode);
 
             auto data_type = field_meta.get_data_type();
@@ -3830,12 +3919,10 @@ ChunkedSegmentSealedImpl::load_field_data_internal(
             auto column =
                 MakeChunkedColumnBase(data_type, std::move(slot), field_meta);
 
-            load_field_data_common(field_id,
-                                   column,
+            FieldBinding binding{field_meta, column};
+            load_field_data_common({&binding, 1},
                                    num_rows,
-                                   data_type,
-                                   info.enable_mmap,
-                                   false,
+                                   policy.enable_mmap,
                                    segment_load_info,
                                    schema_snapshot,
                                    op_ctx,
@@ -4267,36 +4354,54 @@ ChunkedSegmentSealedImpl::get_row_count() const {
 
 int64_t
 ChunkedSegmentSealedImpl::get_field_avg_size(FieldId field_id) const {
+    return EstimateFieldSize(field_id).avg_bytes;
+}
+
+ChunkedSegmentSealedImpl::FieldSizeEstimate
+ChunkedSegmentSealedImpl::EstimateFieldSize(FieldId field_id) const {
     AssertInfo(field_id.get() >= 0,
                "invalid field id, should be greater than or equal to 0");
     if (SystemProperty::Instance().IsSystem(field_id)) {
         if (field_id == TimestampFieldID || field_id == RowFieldID) {
-            return sizeof(int64_t);
+            return {sizeof(int64_t), false};
         }
         ThrowInfo(FieldIDInvalid, "unsupported system field id");
     }
     auto snapshot = CapturePublishedState();
     auto& field_meta = snapshot->fields->operator[](field_id);
+    // Even fixed-width values can grow on the wire (e.g. INT8 as a varint).
+    // A Raw alias can change the backing, but not the output limit.
+    bool check_decoded_size =
+        field_meta.get_local_format() == LOCAL_FORMAT_VORTEX;
     if (!IsVariableDataType(field_meta.get_data_type())) {
-        return field_meta.get_sizeof();
+        return {static_cast<int64_t>(field_meta.get_sizeof()),
+                check_decoded_size};
     }
     auto runtime = snapshot->runtime;
     if (runtime == nullptr) {
-        return 0;
+        return {0, true};
     }
-    auto field_it = runtime->fields.find(field_id);
-    if (field_it != runtime->fields.end() &&
-        runtime->mmap_field_ids.count(field_id) == 0 &&
-        IsLazyColumn(field_it->second)) {
-        const auto& column = field_it->second;
-        auto num_rows = column->NumRows();
-        return num_rows == 0
-                   ? 0
-                   : static_cast<int64_t>(column->DataByteSize() / num_rows);
+    const auto it = runtime->variable_fields_avg_size.find(field_id);
+    const bool estimated = it != runtime->variable_fields_avg_size.end();
+    const bool indirect = estimated && it->second.indirect;
+    check_decoded_size |= indirect || (estimated && it->second.group_share);
+    int64_t avg = estimated ? it->second.avg_bytes : 0;
+    const auto field = runtime->fields.find(field_id);
+    if (field != runtime->fields.end() &&
+        !runtime->mmap_field_ids.contains(field_id)) {
+        const auto* proxy =
+            dynamic_cast<const ProxyChunkColumn*>(field->second.get());
+        const bool grouped = proxy && proxy->IsInMultiFieldColumnGroup();
+        check_decoded_size |= grouped;
+        if (proxy && proxy->IsLazy() &&
+            (!indirect || (proxy->IsMaterialized() && !grouped))) {
+            const auto rows = proxy->NumRows();
+            avg = rows == 0
+                      ? 0
+                      : static_cast<int64_t>(proxy->DataByteSize() / rows);
+        }
     }
-    auto it = runtime->variable_fields_avg_size.find(field_id);
-    return it != runtime->variable_fields_avg_size.end() ? it->second.second
-                                                         : 0;
+    return {avg, check_decoded_size || avg == 0};
 }
 
 void
@@ -4315,9 +4420,9 @@ ChunkedSegmentSealedImpl::set_field_avg_size(FieldId field_id,
     }
     auto runtime = CloneRuntimeResourceState(current->runtime);
     auto& field_info = runtime->variable_fields_avg_size[field_id];
-    auto size = field_info.first * field_info.second + field_size;
-    field_info.first += num_rows;
-    field_info.second = size / field_info.first;
+    auto size = field_info.rows * field_info.avg_bytes + field_size;
+    field_info.rows += num_rows;
+    field_info.avg_bytes = size / field_info.rows;
     auto next = ClonePublishedState(current);
     next->runtime = ToConstRuntimeState(std::move(runtime));
     PublishStateOnline(std::move(next));
@@ -4572,7 +4677,7 @@ ChunkedSegmentSealedImpl::get_vector_from_state(
 
     if (!get_bit(snapshot.index_ready_bitset, field_id) &&
         !get_bit(snapshot.binlog_index_bitset, field_id)) {
-        return fill_with_empty(field_id, count);
+        return fill_with_empty(field_meta, count);
     }
 
     auto index_reader = CreateIndexReader(op_ctx, snapshot.runtime, field_id);
@@ -4651,7 +4756,7 @@ ChunkedSegmentSealedImpl::get_emb_list_from_state(
 
     if (!get_bit(snapshot.index_ready_bitset, field_id) &&
         !get_bit(snapshot.binlog_index_bitset, field_id)) {
-        return fill_with_empty(field_id, count);
+        return fill_with_empty(field_meta, count);
     }
 
     auto index_reader = CreateIndexReader(op_ctx, snapshot.runtime, field_id);
@@ -4852,59 +4957,32 @@ ChunkedSegmentSealedImpl::DropFieldData(
         return;
     }
 
-    std::shared_ptr<ChunkStorage> old_column;
-    if (runtime != nullptr) {
-        auto it = runtime->fields.find(field_id);
-        if (it != runtime->fields.end()) {
-            old_column = it->second;
-        }
-    } else {
-        old_column = get_column(snapshot->runtime, field_id);
+    auto next_runtime =
+        runtime ? nullptr : CloneRuntimeResourceState(snapshot->runtime);
+    auto& target = runtime ? *runtime : *next_runtime;
+    auto it = target.fields.find(field_id);
+    if (it != target.fields.end()) {
+        // A staged drop can roll back. Only the final owner cancels warmup.
+        target.ReleaseColumnMemory(field_id);
+        target.fields.erase(it);
     }
-    if (old_column) {
-        old_column->CancelWarmup();
+    target.geometry_caches.erase(field_id);
+    target.struct_element_offsets_map.erase(field_id);
+    std::unordered_set<std::string> active_structs;
+    for (auto id : schema_snapshot->get_field_ids()) {
+        if (auto name = GetStructNameForArrayField((*schema_snapshot)[id])) {
+            active_structs.insert(std::move(*name));
+        }
     }
-    auto prune_dropped_structs = [&](RuntimeResourceState& target_runtime) {
-        std::unordered_set<std::string> active_structs;
-        for (auto schema_field_id : schema_snapshot->get_field_ids()) {
-            if (auto name = GetStructNameForArrayField(
-                    (*schema_snapshot)[schema_field_id])) {
-                active_structs.insert(std::move(*name));
-            }
-        }
-        for (auto it = target_runtime.struct_to_element_offsets.begin();
-             it != target_runtime.struct_to_element_offsets.end();) {
-            if (active_structs.count(it->first) > 0) {
-                ++it;
-            } else {
-                it = target_runtime.struct_to_element_offsets.erase(it);
-            }
-        }
-    };
-    if (runtime != nullptr) {
-        runtime->fields.erase(field_id);
-        runtime->geometry_caches.erase(field_id);
-        runtime->struct_element_offsets_map.erase(field_id);
-        prune_dropped_structs(*runtime);
-        runtime->mmap_field_ids.erase(field_id);
-        // Average size describes the retrievable field value, not the
-        // resident raw column. Keep it when an index with raw data remains
-        // responsible for retrieval.
-        if (!schema_has_field) {
-            runtime->variable_fields_avg_size.erase(field_id);
-        }
-    } else {
-        auto next_runtime = CloneRuntimeResourceState(snapshot->runtime);
-        next_runtime->fields.erase(field_id);
-        next_runtime->geometry_caches.erase(field_id);
-        next_runtime->struct_element_offsets_map.erase(field_id);
-        prune_dropped_structs(*next_runtime);
-        next_runtime->mmap_field_ids.erase(field_id);
-        // See the staged-runtime branch above: only schema removal retires
-        // field-level size metadata.
-        if (!schema_has_field) {
-            next_runtime->variable_fields_avg_size.erase(field_id);
-        }
+    std::erase_if(target.struct_to_element_offsets, [&](const auto& entry) {
+        return !active_structs.contains(entry.first);
+    });
+    target.mmap_field_ids.erase(field_id);
+    // An index can still provide the value after the row column is dropped.
+    if (!schema_has_field) {
+        target.variable_fields_avg_size.erase(field_id);
+    }
+    if (next_runtime) {
         if (has_binlog_index) {
             auto retired = erase_index_entries(
                 next_runtime->indexes, field_id, is_vector_registration);
@@ -5028,6 +5106,51 @@ ChunkedSegmentSealedImpl::search_pks(BitsetType& bitset,
     }
 
     if (!is_sorted_by_pk_) {
+        // PKIndexed (STL_SORT): in-repo scalar-index membership, one OR into
+        // the request bitset (design 20261119).
+        if (HasPkIndex(runtime)) {
+            auto pk_reader = CreatePkIndexReader(op_ctx, runtime);
+            if (pk_reader != nullptr) {
+                bool used = false;
+                switch (primary_key_type_) {
+                    case DataType::INT64: {
+                        auto* reader = dynamic_cast<
+                            const index::IPkLookupReader<int64_t>*>(
+                            pk_reader.get());
+                        if (reader != nullptr) {
+                            std::vector<int64_t> values;
+                            values.reserve(pks.size());
+                            for (const auto& pk : pks) {
+                                values.push_back(std::get<int64_t>(pk));
+                            }
+                            used = SearchPksViaIndex<int64_t>(
+                                reader, values, bitset_view);
+                        }
+                        break;
+                    }
+                    case DataType::VARCHAR: {
+                        auto* reader = dynamic_cast<
+                            const index::IPkLookupReader<std::string_view>*>(
+                            pk_reader.get());
+                        if (reader != nullptr) {
+                            std::vector<std::string_view> values;
+                            values.reserve(pks.size());
+                            for (const auto& pk : pks) {
+                                values.emplace_back(std::get<std::string>(pk));
+                            }
+                            used = SearchPksViaIndex<std::string_view>(
+                                reader, values, bitset_view);
+                        }
+                        break;
+                    }
+                    default:
+                        break;
+                }
+                if (used) {
+                    return;
+                }
+            }
+        }
         auto pk_index = PinPkIndex(runtime, op_ctx);
         auto* pk_cell = pk_index.get();
         AssertInfo(pk_cell != nullptr && pk_cell->has_pk2offset(),
@@ -5150,6 +5273,144 @@ ChunkedSegmentSealedImpl::search_batch_pks(
 
     // handle unsorted case
     if (!is_sorted_by_pk_) {
+        // PKIndexed (STL_SORT): one In() for the whole batch instead of one
+        // In(1) per key, so a single row-domain bitmap is constructed and
+        // scanned (review #56179). Equal keys (one pk deleted at several
+        // timestamps) form one group; each row matches at most one distinct pk
+        // value, so the offset is resolved once via value lookup and its
+        // group's deletions are reported in ascending timestamp order — their
+        // batch input order, same contract as the sorted path below.
+        if (HasPkIndex(runtime)) {
+            auto pk_reader = CreatePkIndexReader(nullptr, runtime);
+            if (pk_reader != nullptr) {
+                bool used = false;
+                auto timestamp_hit =
+                    include_same_ts ? [](Timestamp lhs,
+                                         Timestamp rhs) { return lhs <= rhs; }
+                                    : [](Timestamp lhs, Timestamp rhs) {
+                                          return lhs < rhs;
+                                      };
+                switch (primary_key_type_) {
+                    case DataType::INT64: {
+                        auto* reader = dynamic_cast<
+                            const index::IPkLookupReader<int64_t>*>(
+                            pk_reader.get());
+                        auto* value_reader = dynamic_cast<
+                            const index::IScalarValueReader<int64_t>*>(
+                            pk_reader.get());
+                        // Gate on the live storage state, not the reader's
+                        // static Caps(): Lookup nulls out when the storage
+                        // lacks value lookup, and a Caps()/state disagreement
+                        // would silently drop deletes (review #4830549341).
+                        if (reader != nullptr && value_reader != nullptr &&
+                            value_reader->HasValueLookup()) {
+                            std::vector<int64_t> unique;
+                            std::unordered_map<int64_t, std::vector<size_t>>
+                                groups;
+                            unique.reserve(pks.size());
+                            for (size_t i = 0; i < pks.size(); i++) {
+                                auto value = std::get<int64_t>(pks[i]);
+                                auto [it, inserted] = groups.try_emplace(value);
+                                if (inserted) {
+                                    unique.push_back(value);
+                                }
+                                it->second.push_back(i);
+                            }
+                            auto bitmap =
+                                reader->In(unique.size(), unique.data());
+                            if (bitmap.size() ==
+                                static_cast<size_t>(runtime->row_count)) {
+                                auto hit = bitmap.find_first();
+                                while (hit.has_value()) {
+                                    auto offset = static_cast<int64_t>(*hit);
+                                    auto insert_ts = read_ts(offset);
+                                    auto value = value_reader->Lookup(offset);
+                                    if (value.has_value()) {
+                                        auto group = groups.find(*value);
+                                        if (group != groups.end()) {
+                                            for (auto i : group->second) {
+                                                auto timestamp =
+                                                    get_timestamp(i);
+                                                if (timestamp_hit(insert_ts,
+                                                                  timestamp)) {
+                                                    callback(SegOffset(offset),
+                                                             timestamp);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    hit = bitmap.find_next(*hit);
+                                }
+                                used = true;
+                            }
+                        }
+                        break;
+                    }
+                    case DataType::VARCHAR: {
+                        auto* reader = dynamic_cast<
+                            const index::IPkLookupReader<std::string_view>*>(
+                            pk_reader.get());
+                        auto* value_reader = dynamic_cast<
+                            const index::IScalarValueReader<std::string_view>*>(
+                            pk_reader.get());
+                        // Gate on the live storage state, not the reader's
+                        // static Caps(): Lookup nulls out when the storage
+                        // lacks value lookup, and a Caps()/state disagreement
+                        // would silently drop deletes (review #4830549341).
+                        if (reader != nullptr && value_reader != nullptr &&
+                            value_reader->HasValueLookup()) {
+                            std::vector<std::string_view> unique;
+                            std::unordered_map<std::string_view,
+                                               std::vector<size_t>>
+                                groups;
+                            unique.reserve(pks.size());
+                            for (size_t i = 0; i < pks.size(); i++) {
+                                std::string_view value(
+                                    std::get<std::string>(pks[i]));
+                                auto [it, inserted] = groups.try_emplace(value);
+                                if (inserted) {
+                                    unique.push_back(value);
+                                }
+                                it->second.push_back(i);
+                            }
+                            auto bitmap =
+                                reader->In(unique.size(), unique.data());
+                            if (bitmap.size() ==
+                                static_cast<size_t>(runtime->row_count)) {
+                                auto hit = bitmap.find_first();
+                                while (hit.has_value()) {
+                                    auto offset = static_cast<int64_t>(*hit);
+                                    auto insert_ts = read_ts(offset);
+                                    auto value = value_reader->Lookup(offset);
+                                    if (value.has_value()) {
+                                        auto group = groups.find(*value);
+                                        if (group != groups.end()) {
+                                            for (auto i : group->second) {
+                                                auto timestamp =
+                                                    get_timestamp(i);
+                                                if (timestamp_hit(insert_ts,
+                                                                  timestamp)) {
+                                                    callback(SegOffset(offset),
+                                                             timestamp);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    hit = bitmap.find_next(*hit);
+                                }
+                                used = true;
+                            }
+                        }
+                        break;
+                    }
+                    default:
+                        break;
+                }
+                if (used) {
+                    return;
+                }
+            }
+        }
         auto pk_index = PinPkIndex(runtime, nullptr);
         auto* pk_cell = pk_index.get();
         if (pk_cell == nullptr || !pk_cell->has_pk2offset()) {
@@ -5315,6 +5576,45 @@ ChunkedSegmentSealedImpl::pk_range(milvus::OpContext* op_ctx,
         return;
     }
     if (!is_sorted_by_pk_) {
+        // PKIndexed (STL_SORT): in-repo scalar-index range operator (design
+        // 20261119). Size mismatch falls back to the lazy path below.
+        if (HasPkIndex(runtime)) {
+            auto pk_reader = CreatePkIndexReader(op_ctx, runtime);
+            if (pk_reader != nullptr) {
+                bool used = false;
+                switch (primary_key_type_) {
+                    case DataType::INT64: {
+                        auto* reader = dynamic_cast<
+                            const index::IPkLookupReader<int64_t>*>(
+                            pk_reader.get());
+                        if (reader != nullptr) {
+                            used = SearchPkRangeViaIndex<int64_t>(
+                                reader,
+                                std::get<int64_t>(pk),
+                                ToIndexCompareOp(op),
+                                bitset);
+                        }
+                        break;
+                    }
+                    case DataType::VARCHAR: {
+                        auto* reader = dynamic_cast<
+                            const index::IPkLookupReader<std::string_view>*>(
+                            pk_reader.get());
+                        if (reader != nullptr) {
+                            std::string_view value(std::get<std::string>(pk));
+                            used = SearchPkRangeViaIndex<std::string_view>(
+                                reader, value, ToIndexCompareOp(op), bitset);
+                        }
+                        break;
+                    }
+                    default:
+                        break;
+                }
+                if (used) {
+                    return;
+                }
+            }
+        }
         auto pk_index = PinPkIndex(runtime, op_ctx);
         auto* pk_cell = pk_index.get();
         AssertInfo(pk_cell != nullptr && pk_cell->has_pk2offset(),
@@ -5379,6 +5679,56 @@ ChunkedSegmentSealedImpl::pk_binary_range(milvus::OpContext* op_ctx,
         return;
     }
     if (!is_sorted_by_pk_) {
+        // PKIndexed (STL_SORT): single two-sided Range() for the whole span
+        // (design 20261119). Size mismatch falls back to the lazy path below.
+        if (HasPkIndex(runtime)) {
+            auto pk_reader = CreatePkIndexReader(op_ctx, runtime);
+            if (pk_reader != nullptr) {
+                bool used = false;
+                switch (primary_key_type_) {
+                    case DataType::INT64: {
+                        auto* reader = dynamic_cast<
+                            const index::IPkLookupReader<int64_t>*>(
+                            pk_reader.get());
+                        if (reader != nullptr) {
+                            used = SearchPkBinaryRangeViaIndex<int64_t>(
+                                reader,
+                                std::get<int64_t>(lower_pk),
+                                lower_inclusive,
+                                std::get<int64_t>(upper_pk),
+                                upper_inclusive,
+                                bitset);
+                        }
+                        break;
+                    }
+                    case DataType::VARCHAR: {
+                        auto* reader = dynamic_cast<
+                            const index::IPkLookupReader<std::string_view>*>(
+                            pk_reader.get());
+                        if (reader != nullptr) {
+                            std::string_view lo(
+                                std::get<std::string>(lower_pk));
+                            std::string_view hi(
+                                std::get<std::string>(upper_pk));
+                            used =
+                                SearchPkBinaryRangeViaIndex<std::string_view>(
+                                    reader,
+                                    lo,
+                                    lower_inclusive,
+                                    hi,
+                                    upper_inclusive,
+                                    bitset);
+                        }
+                        break;
+                    }
+                    default:
+                        break;
+                }
+                if (used) {
+                    return;
+                }
+            }
+        }
         auto pk_index = PinPkIndex(runtime, op_ctx);
         auto* pk_cell = pk_index.get();
         AssertInfo(pk_cell != nullptr && pk_cell->has_pk2offset(),
@@ -5437,7 +5787,40 @@ ChunkedSegmentSealedImpl::find_first_n(int64_t limit,
     if (runtime != nullptr && runtime->virtual_pk2offset != nullptr) {
         return runtime->virtual_pk2offset->find_first_n(limit, bitset);
     }
+    // PKIndexed (STL_SORT): the PK lookup reader's order-by operator returns
+    // PK-ordered offsets directly, equivalent to the sorted path (design
+    // 20261119). Unlimited/NoLimit (-1/0) both map to "all" inside the index
+    // implementation (limit <= 0).
     if (!is_sorted_by_pk_) {
+        if (HasPkIndex(runtime)) {
+            auto pk_reader = CreatePkIndexReader(nullptr, runtime);
+            if (pk_reader != nullptr) {
+                switch (primary_key_type_) {
+                    case DataType::INT64: {
+                        auto* reader = dynamic_cast<
+                            const index::IPkLookupReader<int64_t>*>(
+                            pk_reader.get());
+                        if (reader != nullptr) {
+                            auto result = reader->FindFirstN(limit, bitset);
+                            return {std::move(result.first), result.second};
+                        }
+                        break;
+                    }
+                    case DataType::VARCHAR: {
+                        auto* reader = dynamic_cast<
+                            const index::IPkLookupReader<std::string_view>*>(
+                            pk_reader.get());
+                        if (reader != nullptr) {
+                            auto result = reader->FindFirstN(limit, bitset);
+                            return {std::move(result.first), result.second};
+                        }
+                        break;
+                    }
+                    default:
+                        break;
+                }
+            }
+        }
         auto pk_index = PinPkIndex(runtime, nullptr);
         auto* pk_cell = pk_index.get();
         AssertInfo(pk_cell != nullptr && pk_cell->has_pk2offset(),
@@ -5448,28 +5831,87 @@ ChunkedSegmentSealedImpl::find_first_n(int64_t limit,
         limit = runtime != nullptr ? runtime->row_count : 0;
     }
 
-    int64_t hit_num = 0;  // avoid counting the number everytime.
     auto size = bitset.size();
-    int64_t cnt = size - bitset.count();
-    auto more_hit_than_limit = cnt > limit;
-    limit = std::min(limit, cnt);
     std::vector<int64_t> seg_offsets;
-    seg_offsets.reserve(limit);
+    seg_offsets.reserve(limit > 0 && limit < static_cast<int64_t>(size)
+                            ? limit
+                            : static_cast<int64_t>(size));
 
-    int64_t offset = 0;
-    std::optional<size_t> result = bitset.find_first(false);
-    while (result.has_value() && hit_num < limit) {
-        hit_num++;
-        seg_offsets.push_back(result.value());
-        offset = result.value();
-        if (offset >= size) {
-            // In fact, this case won't happen on sealed segments.
-            continue;
+    // The sorted column's row order IS the PK order. Dedup by PK: only the
+    // largest unfiltered offset per PK group is returned, matching pk2offset's
+    // latest-per-key find_first_n (design 20261119, review #4830548202). A
+    // PK's rows are adjacent in the sorted column, so consecutive passing rows
+    // with the same key belong to one group; the last passing row of the group
+    // supersedes the earlier ones.
+    auto pk_field_id = primary_key_field_id_;
+    AssertInfo(pk_field_id.get() != -1, "Primary key is -1");
+    auto pk_column = get_column(runtime, pk_field_id);
+    AssertInfo(pk_column != nullptr, "primary key column not loaded");
+    auto all_chunk_pins = pk_column->GetAllChunks(nullptr);
+
+    auto collect_latest_per_pk = [&](auto value_at) {
+        using Key = decltype(value_at(int64_t{}));
+        std::vector<int64_t> offsets;
+        offsets.reserve(limit > 0 && limit < static_cast<int64_t>(size)
+                            ? limit
+                            : static_cast<int64_t>(size));
+        int64_t emitted = 0;
+        std::optional<Key> group_key;
+        int64_t group_latest = -1;
+        std::optional<size_t> result = bitset.find_first(false);
+        while (result.has_value()) {
+            const auto offset = static_cast<int64_t>(*result);
+            const auto key = value_at(offset);
+            if (group_key.has_value() && key == *group_key) {
+                // Same PK: this row supersedes the previous one in the group.
+                group_latest = offset;
+            } else {
+                if (group_latest >= 0) {
+                    if (emitted < limit) {
+                        offsets.push_back(group_latest);
+                        ++emitted;
+                    } else {
+                        // A passing group exists beyond the filled limit.
+                        return std::pair{std::move(offsets), true};
+                    }
+                }
+                group_key = key;
+                group_latest = offset;
+            }
+            result = bitset.find_next(offset, false);
         }
-        result = bitset.find_next(offset, false);
-    }
+        if (group_latest >= 0) {
+            if (emitted < limit) {
+                offsets.push_back(group_latest);
+                ++emitted;
+            } else {
+                return std::pair{std::move(offsets), true};
+            }
+        }
+        return std::pair{std::move(offsets), false};
+    };
 
-    return {seg_offsets, more_hit_than_limit && result.has_value()};
+    switch (primary_key_type_) {
+        case DataType::INT64:
+            return collect_latest_per_pk([&](int64_t offset) {
+                auto [cid, off_in_chunk] =
+                    pk_column->GetChunkIDByOffset(offset);
+                auto src = reinterpret_cast<const int64_t*>(
+                    all_chunk_pins[cid].get()->RawData());
+                return src[off_in_chunk];
+            });
+        case DataType::VARCHAR:
+            return collect_latest_per_pk([&](int64_t offset) {
+                auto [cid, off_in_chunk] =
+                    pk_column->GetChunkIDByOffset(offset);
+                auto string_chunk =
+                    static_cast<StringChunk*>(all_chunk_pins[cid].get());
+                return string_chunk->operator[](off_in_chunk);
+            });
+        default:
+            ThrowInfo(DataTypeInvalid,
+                      fmt::format("unsupported type {}", primary_key_type_));
+    }
 }
 
 std::tuple<std::vector<int64_t>, std::vector<std::vector<int32_t>>, bool>
@@ -5484,6 +5926,11 @@ ChunkedSegmentSealedImpl::find_first_n_element(
         return runtime->virtual_pk2offset->find_first_n_element(
             limit, element_bitset, struct_element_offsets, cursor);
     }
+    // PKIndexed segments (physically unsorted, PK lookup index registered)
+    // share the lazy pk2offset path here: the STL_SORT reader surface has no
+    // order-by operator, and the lazily built pk2offset already yields
+    // PK-ordered (doc, element) iterations, so results are equivalent (design
+    // 20261119).
     if (!is_sorted_by_pk_) {
         auto pk_index = PinPkIndex(runtime, nullptr);
         auto* pk_cell = pk_index.get();
@@ -5493,17 +5940,21 @@ ChunkedSegmentSealedImpl::find_first_n_element(
             limit, element_bitset, struct_element_offsets, cursor);
     }
 
-    // Sorted by PK, element_id order = (PK, element_index) order
-    // Directly iterate element_bitset in order
+    // Sorted by PK, element_id order = (PK, element_index) order. Dedup by PK
+    // (design 20261119, review #4830548202): only the LAST doc of each PK
+    // group contributes its elements, matching pk2offset's latest-doc-per-key
+    // find_first_n_element. Docs of the same PK are adjacent in the sorted
+    // element order, so the last doc of a group supersedes the earlier ones.
     if (limit == Unlimited || limit == NoLimit) {
         limit = static_cast<int64_t>(element_bitset.size());
     }
 
     // We iterate matching elements by global element id, which maps back
     // to (doc_offset, element_offset). The cursor, however, only tells us the
-    // last returned PK and element offset. Find the row for that PK first; the
-    // scan can then skip only elements from that row whose element offset has
-    // already been returned.
+    // last returned PK and element offset. Find the LAST row for that PK first
+    // (the only one the deduped scan can have returned); the scan can then skip
+    // only elements from that row whose element offset has already been
+    // returned, and never re-visits a superseded older duplicate row.
     std::optional<int64_t> cursor_doc_offset;
     if (cursor.has_value()) {
         auto pk_field_id = primary_key_field_id_;
@@ -5512,11 +5963,11 @@ ChunkedSegmentSealedImpl::find_first_n_element(
         AssertInfo(pk_column != nullptr, "primary key column not loaded");
         switch (primary_key_type_) {
             case DataType::INT64:
-                cursor_doc_offset = find_sorted_pk_doc_offset<int64_t>(
+                cursor_doc_offset = find_sorted_pk_last_doc_offset<int64_t>(
                     std::get<int64_t>(cursor->last_pk), pk_column);
                 break;
             case DataType::VARCHAR:
-                cursor_doc_offset = find_sorted_pk_doc_offset<std::string>(
+                cursor_doc_offset = find_sorted_pk_last_doc_offset<std::string>(
                     std::get<std::string>(cursor->last_pk), pk_column);
                 break;
             default:
@@ -5526,44 +5977,100 @@ ChunkedSegmentSealedImpl::find_first_n_element(
         }
     }
 
-    int64_t hit_num = 0;
-    auto element_size = static_cast<int64_t>(element_bitset.size());
-    int64_t cnt = element_size - element_bitset.count();
-    auto more_hit_than_limit = cnt > limit;
-    limit = std::min(limit, cnt);
-
     std::vector<int64_t> doc_offsets;
     std::vector<std::vector<int32_t>> element_indices;
 
-    int64_t current_doc_id = -1;
-    std::optional<size_t> elem_opt = element_bitset.find_first(false);
-    while (elem_opt.has_value() && hit_num < limit) {
-        int64_t elem_id = static_cast<int64_t>(elem_opt.value());
-        auto [doc_id, elem_idx] =
-            struct_element_offsets->ElementIDToRowID(elem_id);
-        if (cursor_doc_offset.has_value() &&
-            doc_id == cursor_doc_offset.value() &&
-            elem_idx <= cursor->last_element_offset) {
+    auto pk_field_id = primary_key_field_id_;
+    AssertInfo(pk_field_id.get() != -1, "Primary key is -1");
+    auto pk_column = get_column(runtime, pk_field_id);
+    AssertInfo(pk_column != nullptr, "primary key column not loaded");
+    auto all_chunk_pins = pk_column->GetAllChunks(nullptr);
+
+    auto dedup_elements = [&](auto value_at) {
+        using Key = decltype(value_at(int64_t{}));
+        int64_t hit_num = 0;  // emitted element count
+        int64_t current_doc_id = -1;
+        std::optional<Key> group_key;
+        std::vector<int32_t> pending;  // current doc's buffered elements
+        // Emit the current doc's buffered elements, up to the remaining limit.
+        // Returns whether more matching elements exist beyond the emission.
+        auto emit_doc = [&]() -> bool {
+            if (pending.empty()) {
+                return false;
+            }
+            if (hit_num >= limit) {
+                return true;  // limit already full; this doc lies beyond it
+            }
+            const int64_t take =
+                std::min<int64_t>(pending.size(), limit - hit_num);
+            doc_offsets.push_back(current_doc_id);
+            element_indices.push_back(
+                {pending.begin(), pending.begin() + take});
+            hit_num += take;
+            return take < static_cast<int64_t>(pending.size());
+        };
+        std::optional<size_t> elem_opt = element_bitset.find_first(false);
+        while (elem_opt.has_value()) {
+            if (hit_num >= limit) {
+                // Limit exactly filled by an earlier flush: any further passing
+                // element lies beyond it.
+                return std::tuple{
+                    std::move(doc_offsets), std::move(element_indices), true};
+            }
+            const int64_t elem_id = static_cast<int64_t>(*elem_opt);
+            const auto [doc_id, elem_idx] =
+                struct_element_offsets->ElementIDToRowID(elem_id);
+            if (cursor_doc_offset.has_value() &&
+                doc_id == cursor_doc_offset.value() &&
+                elem_idx <= cursor->last_element_offset) {
+                elem_opt = element_bitset.find_next(elem_id, false);
+                continue;
+            }
+            if (doc_id != current_doc_id) {
+                const auto key = value_at(doc_id);
+                const bool new_group =
+                    !group_key.has_value() || key != *group_key;
+                if (new_group && current_doc_id >= 0) {
+                    // Flush the previous group's last doc.
+                    if (emit_doc()) {
+                        return std::tuple{std::move(doc_offsets),
+                                          std::move(element_indices),
+                                          true};
+                    }
+                }
+                group_key = key;
+                current_doc_id = doc_id;
+                pending.clear();
+            }
+            pending.push_back(static_cast<int32_t>(elem_idx));
             elem_opt = element_bitset.find_next(elem_id, false);
-            continue;
         }
+        const bool more = emit_doc();
+        return std::tuple{
+            std::move(doc_offsets), std::move(element_indices), more};
+    };
 
-        if (doc_id != current_doc_id) {
-            // New document - start a new entry
-            doc_offsets.push_back(doc_id);
-            element_indices.push_back({static_cast<int32_t>(elem_idx)});
-            current_doc_id = doc_id;
-        } else {
-            // Same document - append to existing entry
-            element_indices.back().push_back(static_cast<int32_t>(elem_idx));
-        }
-        hit_num++;
-        elem_opt = element_bitset.find_next(elem_id, false);
+    switch (primary_key_type_) {
+        case DataType::INT64:
+            return dedup_elements([&](int64_t doc_offset) {
+                auto [cid, off_in_chunk] =
+                    pk_column->GetChunkIDByOffset(doc_offset);
+                auto src = reinterpret_cast<const int64_t*>(
+                    all_chunk_pins[cid].get()->RawData());
+                return src[off_in_chunk];
+            });
+        case DataType::VARCHAR:
+            return dedup_elements([&](int64_t doc_offset) {
+                auto [cid, off_in_chunk] =
+                    pk_column->GetChunkIDByOffset(doc_offset);
+                auto string_chunk =
+                    static_cast<StringChunk*>(all_chunk_pins[cid].get());
+                return string_chunk->operator[](off_in_chunk);
+            });
+        default:
+            ThrowInfo(DataTypeInvalid,
+                      fmt::format("unsupported type {}", primary_key_type_));
     }
-
-    return {std::move(doc_offsets),
-            std::move(element_indices),
-            more_hit_than_limit && elem_opt.has_value()};
 }
 
 ChunkedSegmentSealedImpl::ChunkedSegmentSealedImpl(
@@ -5599,6 +6106,11 @@ ChunkedSegmentSealedImpl::ChunkedSegmentSealedImpl(
                   auto delete_is_after_insert = [&](size_t i) {
                       return timestamps[i] > snapshot->commit_ts;
                   };
+                  // PKIndexed segments (physically unsorted, PK lookup index
+                  // registered) share the lazy pk2offset path here: delete
+                  // replay needs per-key offsets + timestamps, which the
+                  // STL_SORT reader surface does not expose; the lazily built
+                  // pk2offset is functionally equivalent (design 20261119).
                   if (!is_sorted_by_pk_) {
                       if (runtime != nullptr &&
                           runtime->virtual_pk2offset != nullptr) {
@@ -6018,14 +6530,7 @@ ChunkedSegmentSealedImpl::bulk_subscript_ptr_impl(
         CopyTakenValues<Json>(
             take,
             [dst](int64_t i, const Json& json) {
-                // Legacy Json* output cannot retain the TakeResult's owner.
-                const auto value = json.data();
-                simdjson::padded_string padded(value.data(), value.size());
-                if (padded.data() == nullptr) {
-                    ThrowInfo(ErrorCode::MemAllocateFailed,
-                              "failed to allocate JSON output value");
-                }
-                dst[i] = Json(std::move(padded));
+                dst[i] = CopyJsonForOutput(json);
             },
             [&](int64_t i, bool valid) {
                 set_validity(i, valid);
@@ -6127,9 +6632,154 @@ ChunkedSegmentSealedImpl::bulk_subscript_text_impl(
     }
 
     auto texts = ReadTextLobBatch(lob_base_path, encoded_refs);
-    for (size_t i = 0; i < valid_indices.size() && i < texts.size(); i++) {
+    AssertInfo(texts.size() == valid_indices.size(),
+               "TEXT batch returned an unexpected row count");
+    for (size_t i = 0; i < valid_indices.size(); ++i) {
         *dst->Mutable(valid_indices[i]) = std::move(texts[i]);
     }
+}
+
+folly::SemiFuture<TextReadBatch>
+ChunkedSegmentSealedImpl::bulk_subscript_text_views_async_from_state(
+    const std::shared_ptr<const PublishedSegmentState>& snapshot,
+    milvus::OpContext* op_ctx,
+    FieldId field_id,
+    const int64_t* seg_offsets,
+    int64_t count,
+    TextReadWindow* window) const {
+    AssertInfo(snapshot->fields->has_field(field_id),
+               "async TEXT field must exist in the pinned snapshot");
+    const auto& meta = snapshot->fields->operator[](field_id);
+    AssertInfo(meta.get_data_type() == DataType::TEXT,
+               "async TEXT read requires a TEXT field");
+    AssertInfo(!window || window->max_lob_rows > 0,
+               "TEXT read window requires positive max_lob_rows");
+    TextReadBatch result;
+    if (count == 0 || meta.is_external_field() ||
+        !HasFieldDataFromState(*snapshot, field_id) ||
+        IndexHasRawDataFromState(*snapshot, field_id)) {
+        if (window) {
+            count = std::min(count, window->max_lob_rows);
+            window->rows_read = count;
+            window->lob_rows_read = 0;
+        }
+        std::shared_ptr<DataArray> owner = bulk_subscript_from_state(
+            snapshot, op_ctx, field_id, seg_offsets, count);
+        const auto& validity = GetFieldDataRowValidData(*owner);
+        result.validity.assign(validity.begin(), validity.end());
+        for (const auto& text : owner->scalars().string_data().data())
+            result.payload.values.emplace_back(text);
+        result.payload.owners.push_back(std::move(owner));
+        return folly::makeSemiFuture(std::move(result));
+    }
+    auto column = get_column(snapshot->runtime, field_id);
+    AssertInfo(column != nullptr,
+               "field {} must exist when reading TEXT views",
+               field_id.get());
+    auto take = TakeColumnData(op_ctx,
+                               column.get(),
+                               TakeTargetType(meta),
+                               seg_offsets,
+                               count,
+                               TakePinPolicy::Batch);
+    // Bound speculative ownership separately for inline bytes and external
+    // values. LOB references do not encode the uncompressed payload size.
+    constexpr size_t kMaxInlineBytes = 8 << 20;
+    size_t inline_bytes = 0;
+    int64_t lob_rows = 0;
+    std::vector<milvus_storage::lob_column::EncodedRef> refs;
+    std::vector<int64_t> positions;
+    refs.reserve(count);
+    positions.reserve(count);
+    const bool nullable = column->IsNullable();
+    if (nullable)
+        result.validity.reserve(count);
+    const auto items = take->Access<std::string_view>();
+    int64_t consumed = 0;
+    for (; consumed < count; ++consumed) {
+        const auto item = items[consumed];
+        if (item.is_valid) {
+            const auto value = *item.value;
+            auto ref = MakeTextLobEncodedRef(value.data(), value.size());
+            if (ref.size > 0) {
+                if (milvus_storage::lob_column::IsInlineData(ref.data)) {
+                    if (window && consumed > 0 &&
+                        inline_bytes + ref.size > kMaxInlineBytes)
+                        break;
+                    inline_bytes += ref.size;
+                } else {
+                    if (window && lob_rows == window->max_lob_rows)
+                        break;
+                    ++lob_rows;
+                }
+            }
+            refs.push_back(ref);
+            positions.push_back(consumed);
+        }
+        if (nullable)
+            result.validity.push_back(item.is_valid);
+    }
+    if (window) {
+        window->rows_read = consumed;
+        window->lob_rows_read = lob_rows;
+    }
+    if (refs.empty()) {
+        result.payload.values.resize(consumed);
+        return folly::makeSemiFuture(std::move(result));
+    }
+    if (lob_rows == 0) {
+        result.payload.values.resize(consumed);
+        bool has_borrowed_view = false;
+        for (size_t i = 0; i < refs.size(); ++i) {
+            if (refs[i].data != nullptr && refs[i].size > 0) {
+                const uint8_t* payload = nullptr;
+                size_t payload_size = 0;
+                milvus_storage::lob_column::DecodeInlineData(
+                    refs[i].data, refs[i].size, &payload, &payload_size);
+                if (payload_size > 0) {
+                    result.payload.values[positions[i]] = std::string_view(
+                        reinterpret_cast<const char*>(payload), payload_size);
+                    has_borrowed_view = true;
+                }
+            }
+        }
+        if (has_borrowed_view) {
+            if (take->IsOwned()) {
+                result.payload.owners.push_back(take->GetOwn().owner);
+            } else {
+                result.payload.owners.push_back(
+                    std::shared_ptr<ColumnInterface::TakeResult>(
+                        std::move(take)));
+            }
+        }
+        return folly::makeSemiFuture(std::move(result));
+    }
+    // Legacy segments can have default-filled TEXT columns without a manifest.
+    // Only batches containing LOB references require a LOB path.
+    auto it = snapshot->runtime->text_lob_paths.find(field_id);
+    AssertInfo(it != snapshot->runtime->text_lob_paths.end(),
+               "TEXT field {} has no LOB path",
+               field_id.get());
+    result.payload.values.resize(consumed);
+    // The cache consumes refs before returning. Neither take, offsets nor
+    // op_ctx escapes; the future owns inline strings and LOB Arrow buffers.
+    auto pending = GetGlobalTextColumnCache().ReadBatchViewsAsync(
+        it->second,
+        GetDefaultArrowFileSystem(),
+        milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
+            .GetProperties(),
+        refs);
+    return std::move(pending).deferValue(
+        [result = std::move(result),
+         positions = std::move(positions),
+         snapshot](milvus_storage::lob_column::LobBatchViews&& texts) mutable {
+            AssertInfo(texts.values.size() == positions.size(),
+                       "TEXT batch returned an unexpected row count");
+            for (size_t i = 0; i < positions.size(); ++i)
+                result.payload.values[positions[i]] = texts.values[i];
+            result.payload.owners = std::move(texts.owners);
+            return std::move(result);
+        });
 }
 
 void
@@ -6140,10 +6790,6 @@ ChunkedSegmentSealedImpl::ClearData() {
         runtime_snapshot != nullptr
             ? runtime_snapshot->indexes.SnapshotEntries()
             : std::vector<std::shared_ptr<IndexInventory::Entry>>{};
-    {
-        std::unique_lock lck(mutex_);
-        stats_.mem_size = 0;
-    }
     ClearPublishedStateLocked();
     for (const auto& slot : retired_indexings) {
         cancel_warmup(slot);
@@ -6151,12 +6797,10 @@ ChunkedSegmentSealedImpl::ClearData() {
 }
 
 std::unique_ptr<DataArray>
-ChunkedSegmentSealedImpl::fill_with_empty(FieldId field_id,
+ChunkedSegmentSealedImpl::fill_with_empty(const FieldMeta& field_meta,
                                           int64_t count,
                                           int64_t valid_count,
-                                          const void* valid_data) const {
-    auto schema_snapshot = CaptureFieldLayout();
-    auto& field_meta = schema_snapshot->operator[](field_id);
+                                          const void* valid_data) {
     if (IsVectorDataType(field_meta.get_data_type())) {
         return CreateEmptyVectorDataArray(
             count, valid_count, valid_data, field_meta);
@@ -6168,8 +6812,13 @@ void
 ChunkedSegmentSealedImpl::CreateTextIndex(FieldId field_id,
                                           milvus::OpContext* op_ctx) {
     std::lock_guard<std::mutex> reopen_guard(reopen_mutex_);
-    CreateTextIndexWithSchema(
-        field_id, CaptureFieldLayout(), op_ctx, true, nullptr);
+    const auto fields = CaptureFieldLayout();
+    CreateTextIndexWithSchema(field_id,
+                              fields,
+                              TextIndexBuildInfo::Prepare(*fields, field_id),
+                              op_ctx,
+                              true,
+                              nullptr);
 }
 
 void
@@ -6209,6 +6858,7 @@ void
 ChunkedSegmentSealedImpl::CreateTextIndexWithSchema(
     FieldId field_id,
     const SealedFieldLayoutPtr& schema_snapshot,
+    const TextIndexBuildInfo& build,
     milvus::OpContext* op_ctx,
     bool publish_marker,
     RuntimeResourceState* runtime) {
@@ -6233,11 +6883,6 @@ ChunkedSegmentSealedImpl::CreateTextIndexWithSchema(
     build_guard.Register();
 
     const auto& field_meta = schema_snapshot->operator[](field_id);
-    auto& cfg = storage::MmapManager::GetInstance().GetMmapConfig();
-    const auto [has_mmap_setting, mmap_enabled] =
-        schema_snapshot->MmapEnabled(field_id);
-    const bool use_mmap =
-        has_mmap_setting ? mmap_enabled : cfg.GetScalarIndexEnableMmap();
     std::string unique_id = GetUniqueFieldId(field_meta.get_id().get());
     const auto row_count = target_runtime->row_count;
     AssertInfo(row_count >= 0,
@@ -6253,13 +6898,14 @@ ChunkedSegmentSealedImpl::CreateTextIndexWithSchema(
         .analyzer_params = field_meta.get_analyzer_params(),
         .tantivy_index_version = index::TANTIVY_INDEX_LATEST_VERSION,
         .unique_id = unique_id,
-        .local_dir = use_mmap ? cfg.GetMmapPath() : std::string{}};
+        .local_dir = build.mmap_dir_path};
     index::TextIndexBuilder builder(std::move(params));
     // Release source cursors and pins before finalizing the index.
     {
         auto it = target_runtime->fields.find(field_id);
         std::shared_ptr<ChunkStorage> column =
             it != target_runtime->fields.end() ? it->second : nullptr;
+        // TODO(plan): Plan the text-index source (raw column or scalar index) from target capabilities.
         if (column) {
             // Preserve V1's former bulk pin set; grouped Raw and Vortex keep
             // their current-source pins. Neither policy retains old batches.
@@ -6600,7 +7246,7 @@ ChunkedSegmentSealedImpl::CreateTextIndexWithSchema(
         std::move(storage),
         fmt::format("seg_{}_local_text_{}", id_, field_id.get()),
         id_,
-        use_mmap,
+        build.enable_mmap,
         load_info != nullptr ? load_info->GetInsertChannel() : std::string{});
     auto slot = cachinglayer::Manager::GetInstance()
                     .CreateCacheSlot<index::TextIndexStorage>(
@@ -6639,6 +7285,7 @@ void
 ChunkedSegmentSealedImpl::CreateTextIndexWithSchema(
     FieldId field_id,
     const SealedFieldLayoutPtr& schema_snapshot,
+    const TextIndexBuildInfo& build,
     milvus::OpContext* op_ctx,
     StagedStateCommitter& committer) {
     // Removed stats can leave a persisted reader in the cloned runtime.
@@ -6646,7 +7293,7 @@ ChunkedSegmentSealedImpl::CreateTextIndexWithSchema(
         committer.StageTextIndexDropLocked(field_id);
     });
     CreateTextIndexWithSchema(
-        field_id, schema_snapshot, op_ctx, false, committer.runtime());
+        field_id, schema_snapshot, build, op_ctx, false, committer.runtime());
 }
 
 void
@@ -6750,8 +7397,9 @@ CreateTextIndexCacheSlot(milvus::OpContext* op_ctx,
 std::shared_ptr<IndexInventory::Entry>
 ChunkedSegmentSealedImpl::BuildTextIndexFromFiles(
     milvus::OpContext* op_ctx,
-    const std::shared_ptr<proto::indexcgo::LoadTextIndexInfo>& info_proto,
+    const PreparedTextIndexLoad& action,
     const SegmentLoadInfo& segment_load_info) {
+    const auto& info_proto = action.info;
     CheckCancellation(
         op_ctx, id_, "ChunkedSegmentSealedImpl::BuildTextIndexFromFiles()");
     auto field_meta = FieldMeta::ParseFrom(info_proto->schema());
@@ -6763,13 +7411,7 @@ ChunkedSegmentSealedImpl::BuildTextIndexFromFiles(
                        IndexIdentity::PreBuiltIndex(info_proto->buildid())};
     const auto num_rows = segment_load_info.GetNumOfRows();
     const auto& shard = segment_load_info.GetInsertChannel();
-    const bool lazy =
-        SegcoreConfig::default_config().get_lazy_index_slot_enabled() &&
-        getCacheWarmupPolicy(info_proto->warmup_policy(),
-                             /*is_vector=*/false,
-                             /*is_index=*/true) ==
-            CacheWarmupPolicy::CacheWarmupPolicy_Disable;
-    if (!lazy) {
+    if (!action.lazy) {
         auto resolved =
             CreateTextIndexCacheSlot(op_ctx, *info_proto, id_, num_rows, shard);
         IndexCapabilityEntry meta{key};
@@ -6779,11 +7421,8 @@ ChunkedSegmentSealedImpl::BuildTextIndexFromFiles(
         return std::make_shared<IndexInventory::Entry>(
             std::move(meta), std::move(resolved.index));
     }
-    auto metadata =
-        std::make_shared<proto::indexcgo::LoadTextIndexInfo>(*info_proto);
-    metadata->set_warmup_policy("disable");
     IndexRegistration registration{key, IndexKind::Text};
-    IndexInventory::Factory factory = [metadata = std::move(metadata),
+    IndexInventory::Factory factory = [metadata = info_proto,
                                        segment_id = id_,
                                        num_rows,
                                        shard](milvus::OpContext* ctx) {
@@ -7003,7 +7642,7 @@ ChunkedSegmentSealedImpl::get_raw_data_from_state(
         valid_data = filter_result.valid_data.get();
         valid_offsets = filter_result.valid_offsets.data();
     }
-    auto ret = fill_with_empty(field_id, count, valid_count, valid_data);
+    auto ret = fill_with_empty(field_meta, count, valid_count, valid_data);
     if (field_meta.is_vector() && valid_count == 0) {
         return ret;
     }
@@ -7358,7 +7997,7 @@ ChunkedSegmentSealedImpl::bulk_subscript_from_state(
     auto& field_meta = snapshot->fields->operator[](field_id);
     // if count == 0, return empty data array
     if (count == 0) {
-        return fill_with_empty(field_id, count);
+        return fill_with_empty(field_meta, count);
     }
 
     // Fast path for int64 PK field: use compressed offset2pk index
@@ -7367,7 +8006,7 @@ ChunkedSegmentSealedImpl::bulk_subscript_from_state(
     if (pk_field_id.has_value() && pk_field_id.value() == field_id &&
         field_meta.get_data_type() == DataType::INT64 &&
         pk_index.get() != nullptr && pk_index.get()->has_int64_pk_index()) {
-        auto ret = fill_with_empty(field_id, count);
+        auto ret = fill_with_empty(field_meta, count);
         auto* output = ret->mutable_scalars()
                            ->mutable_long_data()
                            ->mutable_data()
@@ -7527,7 +8166,7 @@ ChunkedSegmentSealedImpl::BulkGetJsonData(
         const auto* values = owned.values.data_as<Json>();
         for (int64_t i = 0; i < count; ++i) {
             const auto valid = TakeRowIsValid(owned, i);
-            fn(valid ? values[i] : Json{}, i, valid);
+            fn(valid ? CopyJsonForOutput(values[i]) : Json{}, i, valid);
         }
         return;
     }
@@ -7890,23 +8529,16 @@ ChunkedSegmentSealedImpl::resolve_field_data_warmup_policy(
         return "disable";
     }
 
-    // "Has index" here means an index is usable now:
-    // - SegmentLoadInfo covers DataCoord-built index files loaded with segment
-    //   metadata.
-    // - published_state_.binlog_index_bitset covers interim indexes already
-    //   generated from raw binlog data.
-    // Do not predict whether an interim index may be generated later. Before an
-    // index exists, raw vector data is the search-critical representation and
-    // follows vector-index warmup.
-    bool has_index = segment_load_info.HasIndexInfo(field_id);
-    if (!has_index) {
-        auto snapshot = CapturePublishedState();
-        has_index = snapshot != nullptr &&
+    // External projections can rebind a vector and retire its interim index.
+    // Only a persisted index is independent of the old column.
+    const auto& field_meta = (*schema_snapshot)[field_id];
+    const bool is_vector = IsVectorDataType(field_meta.get_data_type());
+    bool has_index = is_vector && segment_load_info.HasPersistedIndex(field_id);
+    if (is_vector && !has_index && !schema_snapshot->is_external_collection()) {
+        const auto snapshot = CapturePublishedState();
+        has_index = snapshot &&
                     get_bit_if_present(snapshot->binlog_index_bitset, field_id);
     }
-
-    const auto& field_meta = schema_snapshot->operator[](field_id);
-    auto is_vector = IsVectorDataType(field_meta.get_data_type());
 
     // explicit_warmup_policy is the field-data override carried by the current
     // load request. It is normally authoritative. The only exception is vector
@@ -7944,30 +8576,37 @@ ChunkedSegmentSealedImpl::resolve_field_data_warmup_policy(
     return has_field_warmup ? field_warmup_policy : "";
 }
 
-std::string
-ChunkedSegmentSealedImpl::resolve_field_data_group_warmup_policy(
-    const std::unordered_map<FieldId, FieldMeta>& field_metas,
-    const SegmentLoadInfo& segment_load_info,
-    const SealedFieldLayoutPtr& schema_snapshot,
-    const std::string& explicit_warmup_policy) const {
-    std::string aggregated_warmup_policy;
-    for (const auto& field_meta_pair : field_metas) {
-        AccumulateWarmupPolicyForGroup(
-            resolve_field_data_warmup_policy(field_meta_pair.first,
-                                             segment_load_info,
-                                             schema_snapshot,
-                                             explicit_warmup_policy),
-            aggregated_warmup_policy);
+std::shared_ptr<milvus::exec::SimpleGeometryCache>
+ChunkedSegmentSealedImpl::ReusableGeometryCache(
+    const PublishedSegmentState& prior,
+    const SealedFieldLayout& target,
+    FieldId id,
+    bool vortex) {
+    // Decoded geometry follows the source field, not its local format.
+    const auto* previous = BorrowColumn(prior.runtime, id);
+    if (!previous) {
+        return nullptr;
     }
-    return aggregated_warmup_policy;
+    if (target.is_external_collection()) {
+        if (prior.fields->get_storage_column_name(id) !=
+            target.get_storage_column_name(id)) {
+            return nullptr;
+        }
+    } else if (!vortex && !dynamic_cast<const VortexColumn*>(previous)) {
+        return nullptr;
+    }
+    const auto& caches = prior.runtime->geometry_caches;
+    const auto it = caches.find(id);
+    return it != caches.end() ? it->second : nullptr;
 }
 
 bool
 ChunkedSegmentSealedImpl::CanUseLazyManifestField(
     FieldId field_id,
-    const FieldMeta& field_meta,
+    bool vortex,
     const SegmentLoadInfo& segment_load_info,
-    const SealedFieldLayoutPtr& schema_snapshot) const {
+    const SealedFieldLayoutPtr& schema_snapshot,
+    const PublishedSegmentState* rebind) const {
     auto primary_field_id = schema_snapshot->get_primary_field_id();
     if (SystemProperty::Instance().IsSystem(field_id) ||
         (primary_field_id.has_value() &&
@@ -7977,9 +8616,11 @@ ChunkedSegmentSealedImpl::CanUseLazyManifestField(
         return false;
     }
 
-    auto data_type = field_meta.get_data_type();
-    if (data_type == DataType::GEOMETRY &&
-        segcore_config_.get_enable_geometry_cache()) {
+    const auto& field_meta = (*schema_snapshot)[field_id];
+    if (field_meta.get_data_type() == DataType::GEOMETRY &&
+        segcore_config_.get_enable_geometry_cache() &&
+        !(rebind &&
+          ReusableGeometryCache(*rebind, *schema_snapshot, field_id, vortex))) {
         return false;
     }
     if (field_meta.enable_match() &&
@@ -7991,15 +8632,11 @@ ChunkedSegmentSealedImpl::CanUseLazyManifestField(
 }
 
 bool
-ChunkedSegmentSealedImpl::CanUseLazyManifestColumnGroup(
-    const std::unordered_map<FieldId, FieldMeta>& field_metas,
-    const SegmentLoadInfo& segment_load_info,
-    const SealedFieldLayoutPtr& schema_snapshot) const {
-    return std::all_of(
-        field_metas.begin(), field_metas.end(), [&](const auto& entry) {
-            return CanUseLazyManifestField(
-                entry.first, entry.second, segment_load_info, schema_snapshot);
-        });
+ChunkedSegmentSealedImpl::ShouldBuildInterimIndexes() const {
+    return segcore_config_.get_enable_interim_segment_index() &&
+           !storage::MmapManager::GetInstance()
+                .GetMmapConfig()
+                .GetEnableGrowingMmap();
 }
 
 // Direct loads previously built each field inline, so keep one serial group.
@@ -8007,13 +8644,20 @@ std::vector<std::vector<FieldId>>
 ChunkedSegmentSealedImpl::PlanDirectInterimIndexes(
     const PublishedSegmentState& current,
     const SealedFieldLayoutPtr& layout,
-    const std::unordered_set<FieldId>& fields) {
+    const std::unordered_set<FieldId>& fields) const {
+    if (!ShouldBuildInterimIndexes()) {
+        return {};
+    }
     std::vector<std::vector<FieldId>> planned(1);
     auto& selected = planned.front();
     selected.reserve(fields.size());
     for (const auto field : fields) {
-        if (!layout->has_field(field) ||
-            !IsVectorDataType((*layout)[field].get_data_type())) {
+        const auto& index_meta = layout->index_meta();
+        if (!layout->has_field(field) || !index_meta ||
+            !index_meta->HasField(field) ||
+            !VecIndexConfig::SupportsInterimIndex(
+                (*layout)[field].get_data_type(),
+                index_meta->GetFieldIndexMeta(field))) {
             continue;
         }
         // A retained segment-local interim index binds the column it was
@@ -8113,44 +8757,16 @@ ChunkedSegmentSealedImpl::generate_interim_index(
     StagedStateCommitter* committer) {
     const auto field_id = field_meta.get_id();
     const auto& index_meta = layout->index_meta();
-    if (index_meta == nullptr || !index_meta->HasField(field_id)) {
-        return false;
-    }
+    // Static eligibility was checked by the planner using this target layout.
     // Reopen may be preparing a field absent from the published layout. Its
     // metadata belongs to the target state supplied by the loading operation.
     auto& field_index_meta = index_meta->GetFieldIndexMeta(field_id);
-    auto& index_params = field_index_meta.GetIndexParams();
 
     bool is_sparse =
         field_meta.get_data_type() == DataType::VECTOR_SPARSE_U32_F32;
 
-    bool enable_growing_mmap = storage::MmapManager::GetInstance()
-                                   .GetMmapConfig()
-                                   .GetEnableGrowingMmap();
-
-    auto enable_binlog_index = [&]() {
-        // check milvus config
-        if (!segcore_config_.get_enable_interim_segment_index() ||
-            enable_growing_mmap) {
-            return false;
-        }
-        // check data type
-        if (field_meta.get_data_type() != DataType::VECTOR_FLOAT &&
-            field_meta.get_data_type() != DataType::VECTOR_FLOAT16 &&
-            field_meta.get_data_type() != DataType::VECTOR_BFLOAT16 &&
-            !is_sparse) {
-            return false;
-        }
-        // check index type
-        if (index_params.find(knowhere::meta::INDEX_TYPE) ==
-                index_params.end() ||
-            field_index_meta.IsFlatIndex()) {
-            return false;
-        }
-        return true;
-    };
-    if (!enable_binlog_index() ||
-        num_rows < VecIndexConfig::GetMinBuildRows(segcore_config_)) {
+    // TODO(plan): Use trustworthy planned row counts to decide the initial build threshold.
+    if (num_rows < VecIndexConfig::GetMinBuildRows(segcore_config_)) {
         return false;
     }
     try {
@@ -8158,6 +8774,7 @@ ChunkedSegmentSealedImpl::generate_interim_index(
         AssertInfo(
             vec_data != nullptr, "vector field {} not loaded", field_id.get());
         int64_t row_count = num_rows;
+        // TODO(plan): Provide per-field non-null counts in planning metadata to decide interim eligibility.
         if (field_meta.is_nullable()) {
             vec_data->BuildValidRowIds(op_ctx);
             const auto& offset_mapping = vec_data->GetOffsetMapping();
@@ -8174,6 +8791,7 @@ ChunkedSegmentSealedImpl::generate_interim_index(
                                segcore_config_,
                                SegmentType::Sealed,
                                is_sparse));
+        // TODO(plan): Freeze the threshold/config and valid-row decision in the plan once metadata is available.
         if (row_count < field_binlog_config->GetBuildThreshold()) {
             return false;
         }
@@ -8186,109 +8804,103 @@ ChunkedSegmentSealedImpl::generate_interim_index(
         build_config[knowhere::meta::NUM_BUILD_THREAD] = std::to_string(1);
         auto index_metric = field_binlog_config->GetMetricType();
 
-        if (enable_binlog_index()) {
-            const auto index_version =
-                segcore_config_.get_interim_index_version();
-            auto translator =
-                std::make_unique<milvus::segcore::InterimSealedIndexTranslator>(
-                    vec_data,
-                    id_,
-                    field_id.get(),
-                    interim_index_type,
-                    index_metric,
-                    index_version,
-                    build_config,
-                    dim,
-                    is_sparse,
-                    field_meta.get_data_type());
-            index::IndexFamily family{index::families::kVectorMem};
-            const auto value_type = field_meta.get_data_type();
-            const index::ReaderCaps caps{};
-            auto engine_slot = milvus::cachinglayer::Manager::GetInstance()
-                                   .CreateCacheSlot<index::KnowhereEngine>(
-                                       std::move(translator));
-            auto interim_index =
-                std::make_shared<index::VectorIndex>(std::move(engine_slot),
-                                                     value_type,
-                                                     interim_index_type,
-                                                     index_metric);
-            bool has_raw_data = false;
-            if (is_sparse ||
-                field_meta.get_data_type() == DataType::VECTOR_FLOAT) {
-                has_raw_data = knowhere::IndexStaticFaced<float>::HasRawData(
-                    interim_index_type, index_version, build_config);
-            } else if (field_meta.get_data_type() == DataType::VECTOR_FLOAT16) {
-                has_raw_data = knowhere::IndexStaticFaced<float16>::HasRawData(
-                    interim_index_type, index_version, build_config);
-            } else if (field_meta.get_data_type() ==
-                       DataType::VECTOR_BFLOAT16) {
-                has_raw_data = knowhere::IndexStaticFaced<bfloat16>::HasRawData(
-                    interim_index_type, index_version, build_config);
-            }
+        const auto index_version = segcore_config_.get_interim_index_version();
+        auto translator =
+            std::make_unique<milvus::segcore::InterimSealedIndexTranslator>(
+                vec_data,
+                id_,
+                field_id.get(),
+                interim_index_type,
+                index_metric,
+                index_version,
+                build_config,
+                dim,
+                is_sparse,
+                field_meta.get_data_type(),
+                field_binlog_config->GetBuildThreshold());
+        index::IndexFamily family{index::families::kVectorMem};
+        const auto value_type = field_meta.get_data_type();
+        const index::ReaderCaps caps{};
+        auto engine_slot =
+            milvus::cachinglayer::Manager::GetInstance()
+                .CreateCacheSlot<index::KnowhereEngine>(std::move(translator));
+        auto interim_index =
+            std::make_shared<index::VectorIndex>(std::move(engine_slot),
+                                                 value_type,
+                                                 interim_index_type,
+                                                 index_metric);
+        bool has_raw_data = false;
+        if (is_sparse || field_meta.get_data_type() == DataType::VECTOR_FLOAT) {
+            has_raw_data = knowhere::IndexStaticFaced<float>::HasRawData(
+                interim_index_type, index_version, build_config);
+        } else if (field_meta.get_data_type() == DataType::VECTOR_FLOAT16) {
+            has_raw_data = knowhere::IndexStaticFaced<float16>::HasRawData(
+                interim_index_type, index_version, build_config);
+        } else if (field_meta.get_data_type() == DataType::VECTOR_BFLOAT16) {
+            has_raw_data = knowhere::IndexStaticFaced<bfloat16>::HasRawData(
+                interim_index_type, index_version, build_config);
+        }
 
-            if (committer != nullptr) {
-                committer->Commit(
-                    [&,
-                     interim_index = std::move(interim_index),
-                     field_binlog_config = std::move(field_binlog_config),
-                     family = std::move(family),
-                     value_type,
-                     caps,
-                     has_raw_data](
-                        RuntimeResourceState& runtime,
-                        PublishedSegmentState& staged_state) mutable {
-                        IndexCapabilityEntry meta{
-                            AllocateLocalIndexKey(runtime, field_id)};
-                        meta.family = std::move(family);
-                        meta.value_type = value_type;
-                        meta.caps = caps;
-                        committer->StageInterimVectorIndexMutationLocked(
-                            std::make_shared<IndexInventory::Entry>(
-                                std::move(meta), std::move(interim_index)),
-                            std::move(field_binlog_config));
-                        clear_bit_if_present(
-                            staged_state.published_index_ready_bitset,
-                            field_id);
-                        set_bit(
-                            staged_state.published_binlog_index_ready_bitset,
+        if (committer != nullptr) {
+            committer->Commit(
+                [&,
+                 interim_index = std::move(interim_index),
+                 field_binlog_config = std::move(field_binlog_config),
+                 family = std::move(family),
+                 value_type,
+                 caps,
+                 has_raw_data](RuntimeResourceState& runtime,
+                               PublishedSegmentState& staged_state) mutable {
+                    IndexCapabilityEntry meta{
+                        AllocateLocalIndexKey(runtime, field_id)};
+                    meta.family = std::move(family);
+                    meta.value_type = value_type;
+                    meta.caps = caps;
+                    committer->StageInterimVectorIndexMutationLocked(
+                        std::make_shared<IndexInventory::Entry>(
+                            std::move(meta), std::move(interim_index)),
+                        std::move(field_binlog_config));
+                    clear_bit_if_present(
+                        staged_state.published_index_ready_bitset, field_id);
+                    set_bit(staged_state.published_binlog_index_ready_bitset,
                             field_id,
                             true);
-                        SetPublishedIndexRawDataInState(
-                            staged_state, field_id, has_raw_data);
-                    });
-            } else {
-                auto next_runtime = CloneMutableRuntimeResourceState();
-                auto retired = erase_index_entries(
-                    next_runtime->indexes, field_id, is_vector_registration);
-                IndexCapabilityEntry meta{
-                    AllocateLocalIndexKey(*next_runtime, field_id)};
-                meta.family = std::move(family);
-                meta.value_type = value_type;
-                meta.caps = caps;
-                if (auto replaced = next_runtime->indexes.Register(
-                        std::make_shared<IndexInventory::Entry>(
-                            std::move(meta), std::move(interim_index)));
-                    replaced != nullptr) {
-                    retired.push_back(std::move(replaced));
-                }
-                next_runtime->vec_binlog_config[field_id] =
-                    std::shared_ptr<const VecIndexConfig>(
-                        std::move(field_binlog_config));
-                PublishBinlogIndexReadyLocked(
-                    field_id,
-                    has_raw_data,
-                    ToConstRuntimeState(std::move(next_runtime)));
-                for (const auto& slot : retired) {
-                    cancel_warmup(slot);
-                }
+                    SetPublishedIndexRawDataInState(
+                        staged_state, field_id, has_raw_data);
+                });
+        } else {
+            auto next_runtime = CloneMutableRuntimeResourceState();
+            auto retired = erase_index_entries(
+                next_runtime->indexes, field_id, is_vector_registration);
+            IndexCapabilityEntry meta{
+                AllocateLocalIndexKey(*next_runtime, field_id)};
+            meta.family = std::move(family);
+            meta.value_type = value_type;
+            meta.caps = caps;
+            if (auto replaced = next_runtime->indexes.Register(
+                    std::make_shared<IndexInventory::Entry>(
+                        std::move(meta), std::move(interim_index)));
+                replaced != nullptr) {
+                retired.push_back(std::move(replaced));
             }
-
-            LOG_INFO(
-                "replace binlog with intermin index in segment {}, "
-                "field {}.",
-                this->get_segment_id(),
-                field_id.get());
+            next_runtime->vec_binlog_config[field_id] =
+                std::shared_ptr<const VecIndexConfig>(
+                    std::move(field_binlog_config));
+            PublishBinlogIndexReadyLocked(
+                field_id,
+                has_raw_data,
+                ToConstRuntimeState(std::move(next_runtime)));
+            for (const auto& slot : retired) {
+                cancel_warmup(slot);
+            }
         }
+
+        LOG_INFO(
+            "replace binlog with intermin index in segment {}, "
+            "field {}.",
+            this->get_segment_id(),
+            field_id.get());
+
         return true;
     } catch (std::exception& e) {
         LOG_WARN("fail to generate intermin index, because {}", e.what());
@@ -8357,164 +8969,151 @@ ChunkedSegmentSealedImpl::LazyCheckSchema(SchemaPtr query_schema,
 
 void
 ChunkedSegmentSealedImpl::load_field_data_common(
-    FieldId field_id,
-    const std::shared_ptr<ChunkStorage>& column,
+    std::span<FieldBinding> bindings,
     size_t num_rows,
-    DataType data_type,
     bool enable_mmap,
-    bool is_proxy_column,
     const SegmentLoadInfo& segment_load_info,
     const SealedFieldLayoutPtr& schema_snapshot,
     milvus::OpContext* op_ctx,
     bool is_replace,
     StagedStateCommitter& committer) {
-    std::shared_ptr<const PublishedSegmentState> snapshot;
-    auto capture_snapshot =
-        [&]() -> const std::shared_ptr<const PublishedSegmentState>& {
-        if (snapshot == nullptr) {
-            snapshot = CapturePublishedState();
-        }
-        return snapshot;
-    };
-
     std::shared_ptr<cachinglayer::CacheSlot<storagev2translator::PkIndexCell>>
         pk_index_slot;
-    const bool is_primary_field =
-        schema_snapshot->get_primary_field_id().value_or(FieldId(-1)) ==
-        field_id;
-    if (is_primary_field) {
-        pk_index_slot =
-            BuildPkIndexSlot(column,
-                             data_type,
-                             segment_load_info.GetStorageVersion() < STORAGE_V2,
-                             op_ctx);
-    }
-
-    // Build the geometry cache OUTSIDE the publish lock (it decodes the whole
-    // column), then stage it in the same immutable runtime snapshot as the
-    // column. Publishing the snapshot makes both visible with one atomic state
-    // swap; a cancelled/failed reopen simply discards the staged pair.
-    std::shared_ptr<milvus::exec::SimpleGeometryCache> staged_geometry_cache;
-    if (!SystemProperty::Instance().IsSystem(field_id) &&
-        data_type == DataType::GEOMETRY &&
-        segcore_config_.get_enable_geometry_cache()) {
-        staged_geometry_cache =
-            BuildGeometryCacheDetached(op_ctx, field_id, column);
-    }
-    auto& field_meta = schema_snapshot->operator[](field_id);
-    auto apply_loaded_column =
-        [&](RuntimeResourceState& target_runtime,
-            const std::shared_ptr<ChunkStorage>& old_column,
-            const PublishedSegmentState& state_snapshot) -> int64_t {
-        int64_t memory_size_delta = 0;
-        RegisterStructElementOffsetsForField(
-            field_meta, target_runtime, is_replace);
-
-        if (data_type == DataType::GEOMETRY) {
-            if (staged_geometry_cache != nullptr) {
-                target_runtime.geometry_caches.insert_or_assign(
-                    field_id, staged_geometry_cache);
-            } else {
-                target_runtime.geometry_caches.erase(field_id);
-            }
+    const auto primary_id =
+        schema_snapshot->get_primary_field_id().value_or(FieldId(-1));
+    for (auto& [field_meta, column, staged_geometry_cache] : bindings) {
+        const auto field_id = field_meta.get_id();
+        const auto data_type = field_meta.get_data_type();
+        if (field_id == primary_id) {
+            pk_index_slot = BuildPkIndexSlot(
+                column,
+                data_type,
+                segment_load_info.GetStorageVersion() < STORAGE_V2,
+                committer.pk_index_warmup(),
+                op_ctx);
         }
 
-        if (IsVariableDataType(data_type)) {
-            if (enable_mmap) {
-                target_runtime.variable_fields_avg_size.erase(field_id);
-            } else {
-                auto& field_info =
-                    target_runtime.variable_fields_avg_size[field_id];
-                auto total_size = field_info.first * field_info.second +
-                                  column->DataByteSize();
-                field_info.first += num_rows;
-                field_info.second = total_size / field_info.first;
-            }
-        }
-
-        if (is_primary_field) {
-            target_runtime.pk_index_slot = pk_index_slot;
-            target_runtime.virtual_pk2offset.reset();
-        }
-
-        if (is_replace) {
-            if (old_column && !enable_mmap && !IsLazyColumn(old_column)) {
-                if (!is_proxy_column ||
-                    (is_proxy_column &&
-                     field_id.get() != DEFAULT_SHORT_COLUMN_GROUP_ID)) {
-                    memory_size_delta -=
-                        static_cast<int64_t>(old_column->DataByteSize());
-                }
-            }
-            target_runtime.fields.insert_or_assign(field_id, column);
-            LOG_INFO(
-                "Replacing field {} data in segment {}", field_id.get(), id_);
-        } else {
-            AssertInfo(
-                SystemProperty::Instance().IsSystem(field_id) ||
-                    !get_bit(state_snapshot.field_data_ready_bitset, field_id),
-                "non system field {} data already loaded",
-                field_id.get());
-            AssertInfo(target_runtime.fields.find(field_id) ==
-                           target_runtime.fields.end(),
-                       "field {} column already exists",
-                       field_id.get());
-            target_runtime.fields.emplace(field_id, column);
-        }
-
-        if (enable_mmap) {
-            target_runtime.mmap_field_ids.insert(field_id);
-        } else {
-            target_runtime.mmap_field_ids.erase(field_id);
-        }
-
-        if (!SystemProperty::Instance().IsSystem(field_id)) {
-            if (!enable_mmap) {
-                if (!is_proxy_column ||
-                    (is_proxy_column &&
-                     field_id.get() != DEFAULT_SHORT_COLUMN_GROUP_ID)) {
-                    memory_size_delta +=
-                        static_cast<int64_t>(column->DataByteSize());
-                }
-            }
+        // Build the geometry cache OUTSIDE the publish lock (it decodes the whole
+        // column), then stage it in the same immutable runtime snapshot as the
+        // column. Publishing the snapshot makes both visible with one atomic state
+        // swap; a cancelled/failed reopen simply discards the staged pair.
+        // TODO(plan): Budget decoded GEOS heap even for mmap columns. WKB bytes
+        // alone do not predict the per-geometry allocations.
+        if (!SystemProperty::Instance().IsSystem(field_id) &&
+            data_type == DataType::GEOMETRY &&
+            segcore_config_.get_enable_geometry_cache()) {
             if (!is_replace) {
-                AssertInfo(
-                    !get_bit(state_snapshot.field_data_ready_bitset, field_id),
-                    "field {} data already loaded",
-                    field_id.get());
+                staged_geometry_cache = ReusableGeometryCache(
+                    *committer.previous(),
+                    *schema_snapshot,
+                    field_id,
+                    dynamic_cast<const VortexColumn*>(column.get()) != nullptr);
             }
-            update_row_count(target_runtime, num_rows);
+            if (!staged_geometry_cache) {
+                staged_geometry_cache =
+                    BuildGeometryCacheDetached(op_ctx, field_id, column);
+            }
         }
-        return memory_size_delta;
-    };
-
+    }
+    // Rebuild segment readiness once for the entire projection.
+    size_t replacements = 0;
     committer.Commit([&](RuntimeResourceState& target_runtime,
-                         PublishedSegmentState& staged_state) {
-        std::shared_ptr<ChunkStorage> old_column;
-        auto it = target_runtime.fields.find(field_id);
-        if (it != target_runtime.fields.end()) {
-            old_column = it->second;
-        }
-        if (old_column == nullptr) {
-            old_column = get_column(capture_snapshot()->runtime, field_id);
-        }
-
+                         PublishedSegmentState&) {
         std::unique_lock lck(mutex_);
-        committer.StageMemorySizeDeltaLocked(
-            apply_loaded_column(target_runtime, old_column, staged_state));
+        for (const auto& [field_meta, column, staged_geometry_cache] :
+             bindings) {
+            const auto field_id = field_meta.get_id();
+            const auto data_type = field_meta.get_data_type();
+            const bool is_system =
+                SystemProperty::Instance().IsSystem(field_id);
+            const bool replace_binding =
+                committer.BindColumnLocked(field_id, column, is_replace);
+            RegisterStructElementOffsetsForField(
+                field_meta, target_runtime, is_replace);
+
+            if (data_type == DataType::GEOMETRY) {
+                if (staged_geometry_cache != nullptr) {
+                    target_runtime.geometry_caches.insert_or_assign(
+                        field_id, staged_geometry_cache);
+                } else {
+                    target_runtime.geometry_caches.erase(field_id);
+                }
+            }
+
+            if (IsVariableDataType(data_type)) {
+                const auto* vortex =
+                    dynamic_cast<const VortexColumn*>(column.get());
+                const bool group_share =
+                    !vortex && column->IsInMultiFieldColumnGroup();
+                auto& estimates = target_runtime.variable_fields_avg_size;
+                // A backend change can rebind a field without replacing its
+                // source. A per-field estimate beats a share of a Raw group.
+                const bool rebind = group_share && replace_binding;
+                if (!vortex && (enable_mmap || rebind)) {
+                    DropStaleRawEstimate(target_runtime,
+                                         field_id,
+                                         is_replace,
+                                         *committer.previous()->fields,
+                                         *schema_snapshot);
+                }
+                const auto old = estimates.find(field_id);
+                const bool keep =
+                    rebind && old != estimates.end() &&
+                    old->second.avg_bytes > 0 &&
+                    old->second.rows == static_cast<int64_t>(num_rows);
+                if (num_rows == 0) {
+                    estimates.erase(field_id);
+                } else if ((vortex || !enable_mmap) && !keep) {
+                    auto& field_info = estimates[field_id];
+                    if (replace_binding) {
+                        // A replacement describes the whole column, not more rows.
+                        field_info = {};
+                    }
+                    const auto field_bytes = vortex
+                                                 ? vortex->EstimatedFieldBytes()
+                                                 : column->DataByteSize();
+                    const auto total_size =
+                        field_info.rows * field_info.avg_bytes + field_bytes;
+                    field_info.rows += num_rows;
+                    field_info.avg_bytes = total_size / field_info.rows;
+                    field_info.indirect |= vortex != nullptr;
+                    field_info.group_share |= group_share;
+                    if (vortex && field_info.avg_bytes == 0) {
+                        field_info.avg_bytes = 1;
+                    }
+                }
+            }
+
+            if (field_id == primary_id) {
+                target_runtime.pk_index_slot = pk_index_slot;
+                target_runtime.virtual_pk2offset.reset();
+            }
+
+            replacements += replace_binding;
+            if (enable_mmap) {
+                target_runtime.mmap_field_ids.insert(field_id);
+            } else {
+                target_runtime.mmap_field_ids.erase(field_id);
+            }
+
+            if (!enable_mmap) {
+                target_runtime.ChargeColumnMemory(*column);
+            }
+            if (!is_system) {
+                update_row_count(target_runtime, num_rows);
+            }
+        }
     });
+    if (replacements != 0) {
+        LOG_INFO(
+            "Staged {} field replacements in segment {}", replacements, id_);
+    }
 }
 
-void
-ChunkedSegmentSealedImpl::InvalidateStaleStructElementOffsets(
-    const SealedFieldLayoutPtr& current_schema,
-    const SealedFieldLayoutPtr& target_schema,
-    RuntimeResourceState& runtime) {
-    if (runtime.struct_to_element_offsets.empty() &&
-        runtime.struct_element_offsets_map.empty()) {
-        return;
-    }
-
+namespace {
+std::unordered_set<std::string>
+StaleStructOffsets(const SealedFieldLayoutPtr& current_schema,
+                   const SealedFieldLayoutPtr& target_schema) {
     std::unordered_set<std::string> affected_structs;
     for (auto field_id : current_schema->get_field_ids()) {
         const auto current_name =
@@ -8540,6 +9139,41 @@ ChunkedSegmentSealedImpl::InvalidateStaleStructElementOffsets(
             affected_structs.insert(*target_name);
         }
     }
+    return affected_structs;
+}
+
+StructOffsetBuilds
+PlanStructOffsets(const SealedFieldLayoutPtr& schema,
+                  const auto& affected,
+                  const auto& reusable) {
+    StructOffsetBuilds builds;
+    for (auto id : schema->get_field_ids()) {
+        if (auto name = GetStructNameForArrayField((*schema)[id])) {
+            builds[*name].children.push_back(id);
+        }
+    }
+    std::erase_if(builds, [&](const auto& entry) {
+        const auto& [name, build] = entry;
+        const auto& children = build.children;
+        return reusable(name) &&
+               std::none_of(children.begin(), children.end(), affected);
+    });
+    return builds;
+}
+}  // namespace
+
+void
+ChunkedSegmentSealedImpl::InvalidateStaleStructElementOffsets(
+    const SealedFieldLayoutPtr& current_schema,
+    const SealedFieldLayoutPtr& target_schema,
+    RuntimeResourceState& runtime) {
+    if (runtime.struct_to_element_offsets.empty() &&
+        runtime.struct_element_offsets_map.empty()) {
+        return;
+    }
+
+    const auto affected_structs =
+        StaleStructOffsets(current_schema, target_schema);
     for (const auto& name : affected_structs) {
         runtime.struct_to_element_offsets.erase(name);
     }
@@ -8560,14 +9194,13 @@ ChunkedSegmentSealedImpl::InvalidateStaleStructElementOffsets(
     }
 }
 
+namespace {
 std::optional<FieldId>
-ChunkedSegmentSealedImpl::SelectStructElementOffsetsSource(
-    const RuntimeResourceState& runtime,
-    const SealedFieldLayout& schema,
-    const SegmentLoadInfo& load_info,
-    const std::string& struct_name,
-    const std::unordered_set<FieldId>& newly_loaded_fields,
-    const std::unordered_set<FieldId>& excluded_fields) {
+ChooseStructOffsetSource(const SealedFieldLayout& schema,
+                         const SegmentLoadInfo& load_info,
+                         const std::unordered_set<FieldId>& newly_loaded_fields,
+                         const auto& children,
+                         const auto& available) {
     // Children with real data come first. Among them a scalar ARRAY beats a
     // VECTOR_ARRAY, whose raw read is expensive, then the lowest field ID, so
     // loading or commit order never picks a cold vector column. A child filled
@@ -8590,10 +9223,8 @@ ChunkedSegmentSealedImpl::SelectStructElementOffsetsSource(
         }
         return candidate.get() < current->get();
     };
-    for (const auto& [field_id, column] : runtime.fields) {
-        if (!column || excluded_fields.count(field_id) > 0 ||
-            !schema.has_field(field_id) ||
-            GetStructNameForArrayField(schema[field_id]) != struct_name) {
+    for (const auto field_id : children) {
+        if (!available(field_id)) {
             continue;
         }
         auto& source = load_info.IsFieldFilledWithDefault(field_id) &&
@@ -8606,44 +9237,55 @@ ChunkedSegmentSealedImpl::SelectStructElementOffsetsSource(
     }
     return real_source.has_value() ? real_source : filled_source;
 }
+}  // namespace
+
+std::optional<FieldId>
+ChunkedSegmentSealedImpl::SelectStructElementOffsetsSource(
+    const RuntimeResourceState& runtime,
+    const SealedFieldLayout& schema,
+    const SegmentLoadInfo& load_info,
+    const std::string& struct_name,
+    const std::unordered_set<FieldId>& newly_loaded_fields,
+    const std::unordered_set<FieldId>& excluded_fields) {
+    return ChooseStructOffsetSource(
+        schema,
+        load_info,
+        newly_loaded_fields,
+        schema.get_field_ids(),
+        [&](FieldId id) {
+            const auto it = runtime.fields.find(id);
+            return it != runtime.fields.end() && it->second &&
+                   !excluded_fields.contains(id) &&
+                   GetStructNameForArrayField(schema[id]) == struct_name;
+        });
+}
 
 void
 ChunkedSegmentSealedImpl::BuildStructElementOffsets(
     RuntimeResourceState& runtime,
     const SealedFieldLayoutPtr& schema_snapshot,
     const SegmentLoadInfo& segment_load_info,
-    const std::unordered_set<FieldId>& affected_fields,
+    const StructOffsetBuilds& builds,
     milvus::OpContext* op_ctx,
     const std::unordered_set<FieldId>& newly_loaded_fields,
-    const std::unordered_set<FieldId>& excluded_fields,
-    bool rebuild_all) {
-    std::unordered_map<std::string, std::vector<FieldId>> struct_fields;
-    std::unordered_set<std::string> affected_structs;
-    for (auto field_id : schema_snapshot->get_field_ids()) {
-        auto name = GetStructNameForArrayField((*schema_snapshot)[field_id]);
-        if (!name) {
-            continue;
-        }
-        struct_fields[*name].push_back(field_id);
-        if (affected_fields.count(field_id) > 0) {
-            affected_structs.insert(*name);
-        }
-    }
-
+    const std::unordered_set<FieldId>& excluded_fields) {
     try {
-        for (const auto& [name, field_ids] : struct_fields) {
-            if (!rebuild_all && affected_structs.count(name) == 0 &&
-                runtime.struct_to_element_offsets.count(name) > 0) {
-                continue;
-            }
-
+        for (const auto& [name, build] : builds) {
+            const auto& field_ids = build.children;
             std::shared_ptr<StructElementOffsetsSealed> offsets;
-            auto source = SelectStructElementOffsetsSource(runtime,
-                                                           *schema_snapshot,
-                                                           segment_load_info,
-                                                           name,
-                                                           newly_loaded_fields,
-                                                           excluded_fields);
+            auto source = build.source;
+            if (!source) {
+                source = ChooseStructOffsetSource(
+                    *schema_snapshot,
+                    segment_load_info,
+                    newly_loaded_fields,
+                    field_ids,
+                    [&](FieldId id) {
+                        const auto it = runtime.fields.find(id);
+                        return it != runtime.fields.end() && it->second &&
+                               !excluded_fields.contains(id);
+                    });
+            }
             // Without a real source the offsets come from a backfilled
             // sub-field or are all zeros; both are only correct when the
             // segment predates the struct.
@@ -8692,8 +9334,881 @@ ChunkedSegmentSealedImpl::BuildStructElementOffsets(
     }
 }
 
+static void
+SetLoadStorageSettings(FieldLoadPolicy& policy,
+                       const storage::MmapConfig& config) {
+    policy.mmap_populate = config.GetMmapPopulate();
+    policy.mmap_writeback = config.GetMmapWriteback();
+    policy.mmap_dir_path = storage::LocalChunkManagerSingleton::GetInstance()
+                               .GetChunkManager()
+                               ->GetRootPath();
+}
+
 void
-ChunkedSegmentSealedImpl::PrepareLoadDiffForReopen(
+ChunkedSegmentSealedImpl::PrepareExternalColumnGroups(
+    const SegmentLoadInfo& segment_load_info,
+    const SealedFieldLayoutPtr& schema_snapshot,
+    const LoadDiffInputState& existing,
+    const storage::MmapConfig& config,
+    LoadDiff& diff) const {
+    const auto column_groups = segment_load_info.GetColumnGroups();
+
+    // Resolve the selected physical bindings once, including table remaps and
+    // aliases, instead of resolving each manifest name against the full schema.
+    std::vector<FieldId> stored;
+    stored.reserve(schema_snapshot->get_field_ids().size());
+    for (const auto id : schema_snapshot->get_field_ids()) {
+        if (schema_snapshot->IsExternalManifestStoredField(id)) {
+            stored.push_back(id);
+        }
+    }
+    auto struct_projections =
+        schema_snapshot->GetOrdinaryStructProjections(stored);
+    auto selected =
+        GetStorageColumnFieldIds(schema_snapshot, stored, struct_projections);
+    for (auto& [name, projection] : struct_projections) {
+        selected.emplace(name, std::move(projection.child_field_ids));
+    }
+
+    diff.column_groups_to_load.reserve(column_groups->size());
+    diff.column_groups_to_lazyload.reserve(column_groups->size());
+    FieldWarmups resolved_fields;
+    resolved_fields.reserve(stored.size());
+    std::vector<FieldId> lazy_projection;
+    for (size_t i = 0; i < column_groups->size(); ++i) {
+        const auto& cg = column_groups->at(i);
+        std::vector<FieldId> all_fields;
+        std::vector<int64_t> dropped_fields;
+        std::unordered_set<FieldId> seen_field_ids;
+        all_fields.reserve(cg->columns.size());
+        for (const auto& column : cg->columns) {
+            // Numeric strings may also be retired names, not Milvus field IDs.
+            const auto it = selected.find(column);
+            if (it == selected.end() ||
+                (schema_snapshot->IsOrdinaryExternalStruct(column) &&
+                 !struct_projections.contains(column))) {
+                continue;
+            }
+            for (const auto field_id : it->second) {
+                if (!segment_load_info.HasFieldInSchema(field_id)) {
+                    dropped_fields.push_back(field_id.get());
+                } else if (seen_field_ids.emplace(field_id).second) {
+                    all_fields.emplace_back(field_id);
+                }
+            }
+        }
+        if (!dropped_fields.empty()) {
+            LOG_INFO(
+                "segment {} skips dropped fields {} of column group {} on "
+                "load",
+                id_,
+                fmt::format("{}", dropped_fields),
+                i);
+        }
+
+        const auto cg_index = static_cast<int>(i);
+        const bool is_vortex_group = diff.column_group_formats[cg_index] ==
+                                     VortexColumnGroupLocalFormat::Vortex;
+        const bool raw_fallback =
+            !is_vortex_group && cg->format == LOON_FORMAT_VORTEX;
+        if (!diff.manifest_updated && !raw_fallback) {
+            // A Vortex projection shares one backing and one aggregate policy.
+            if (is_vortex_group) {
+                if (std::all_of(
+                        all_fields.begin(), all_fields.end(), [&](FieldId id) {
+                            const auto it = existing.vortex_sources.find(id);
+                            return it != existing.vortex_sources.end() &&
+                                   it->second.field_count ==
+                                       all_fields.size() &&
+                                   existing.fields->SameVortexLoadPolicy(
+                                       id, *schema_snapshot);
+                        })) {
+                    continue;
+                }
+            } else {
+                std::erase_if(all_fields, [&](FieldId id) {
+                    return existing.stored_fields.contains(id) &&
+                           !existing.vortex_sources.contains(id);
+                });
+            }
+        }
+
+        std::vector<FieldId> eager_fields;
+        std::vector<FieldId> lazy_fields;
+
+        for (const auto& field_id : all_fields) {
+            const auto& field_meta = (*schema_snapshot)[field_id];
+            const bool field_is_vector =
+                IsVectorDataType(field_meta.get_data_type());
+            auto [it, inserted] = resolved_fields.try_emplace(field_id);
+            if (inserted) {
+                it->second = resolve_field_data_warmup_policy(
+                    field_id, segment_load_info, schema_snapshot);
+            }
+            const auto pk_field_id = schema_snapshot->get_primary_field_id();
+            if (pk_field_id.has_value() &&
+                pk_field_id.value().get() == field_id.get() &&
+                schema_snapshot->IsExternalDataField(field_id)) {
+                eager_fields.push_back(field_id);
+                continue;
+            }
+            const auto resolved = getCacheWarmupPolicy(it->second,
+                                                       field_is_vector,
+                                                       /*is_index=*/false,
+                                                       /*in_load_list=*/true);
+            if (resolved != CacheWarmupPolicy::CacheWarmupPolicy_Disable) {
+                eager_fields.push_back(field_id);
+            } else {
+                lazy_fields.push_back(field_id);
+            }
+        }
+
+        LOG_INFO(
+            "[LoadColumnGroups] segment {} cg {} fields={} eager_fields={} "
+            "lazy_fields={}",
+            get_segment_id(),
+            cg_index,
+            FormatFieldIds(all_fields),
+            FormatFieldIds(eager_fields),
+            FormatFieldIds(lazy_fields));
+
+        auto add = [&](std::vector<FieldId>& ids, bool eager) {
+            if (ids.empty()) {
+                return;
+            }
+            auto policy = PrepareFieldLoadPolicy(ids,
+                                                 segment_load_info,
+                                                 schema_snapshot,
+                                                 config,
+                                                 eager,
+                                                 is_vortex_group,
+                                                 {},
+                                                 &resolved_fields);
+            if (raw_fallback && !diff.manifest_updated &&
+                !existing.raw_proxies.empty() && existing.fields &&
+                existing.fields->is_external_collection()) {
+                // Keep complete compatible Raw projections, not a subset that
+                // would keep decoding the removed siblings.
+                const auto compatible = [&](FieldId id) {
+                    const auto it = existing.raw_proxies.find(id);
+                    const bool matches =
+                        it != existing.raw_proxies.end() &&
+                        it->second.mmap == policy.enable_mmap &&
+                        it->second.warmup == policy.warmup_policy &&
+                        existing.fields->has_field(id) &&
+                        existing.fields->get_storage_column_name(id) ==
+                            schema_snapshot->get_storage_column_name(id);
+                    return matches ? &it->second : nullptr;
+                };
+                if (ids.size() == 1) {
+                    const auto* proxy = compatible(ids.front());
+                    if (proxy && proxy->field_count == 1) {
+                        return;
+                    }
+                } else {
+                    std::unordered_map<FieldId, size_t> matches;
+                    for (const auto id : ids) {
+                        if (const auto* proxy = compatible(id)) {
+                            ++matches[proxy->group_key];
+                        }
+                    }
+                    std::erase_if(ids, [&](FieldId id) {
+                        const auto it = existing.raw_proxies.find(id);
+                        if (it == existing.raw_proxies.end()) {
+                            return false;
+                        }
+                        const auto count = matches.find(it->second.group_key);
+                        return count != matches.end() &&
+                               count->second == it->second.field_count;
+                    });
+                    if (ids.empty()) {
+                        return;
+                    }
+                }
+            }
+            // Retained siblings still contribute to the original group policy.
+            SetLoadStorageSettings(policy, config);
+            auto& target = eager ? diff.column_groups_to_load
+                                 : diff.column_groups_to_lazyload;
+            auto& action = target.emplace_back(cg_index, std::move(ids));
+            action.policy.fields = std::move(policy);
+        };
+        if (is_vortex_group) {
+            add(all_fields, !eager_fields.empty());
+        } else {
+            add(eager_fields, true);
+            for (const auto id : lazy_fields) {
+                // Only scheduled actions take ownership of this buffer.
+                lazy_projection.assign(1, id);
+                add(lazy_projection, false);
+            }
+        }
+    }
+
+    // Refresh resolves a policy even for cold fields. Only new fields may
+    // be missing; a retained field must not keep serving the old manifest.
+    if (diff.manifest_updated && resolved_fields.size() < stored.size()) {
+        for (const auto id : stored) {
+            if (!resolved_fields.contains(id) &&
+                segment_load_info.HasFieldInSchema(id) &&
+                existing.stored_fields.contains(id)) {
+                ThrowInfo(ErrorCode::DataFormatBroken,
+                          "replacement manifest for segment {} lacks column {} "
+                          "for field {}",
+                          id_,
+                          schema_snapshot->get_storage_column_name(id),
+                          id.get());
+            }
+        }
+    }
+}
+
+FieldLoadPolicy
+ChunkedSegmentSealedImpl::PrepareFieldLoadPolicy(
+    const std::vector<FieldId>& ids,
+    const SegmentLoadInfo& info,
+    const SealedFieldLayoutPtr& fields,
+    const storage::MmapConfig& config,
+    bool eager,
+    bool vortex,
+    const std::string& warmup_override,
+    const FieldWarmups* external_warmups) const {
+    bool vector = false;
+    bool has_setting = false;
+    bool enabled = false;
+    std::string warmup;
+    for (const auto id : ids) {
+        vector = vector || (fields->has_field(id) &&
+                            IsVectorDataType((*fields)[id].get_data_type()));
+        const auto [has, mmap] = fields->MmapEnabled(id);
+        has_setting = has_setting || has;
+        enabled = enabled || mmap;
+        if (external_warmups) {
+            AccumulateWarmupPolicyForGroup(external_warmups->at(id), warmup);
+        } else {
+            AccumulateWarmupPolicyForGroup(
+                resolve_field_data_warmup_policy(
+                    id, info, fields, warmup_override),
+                warmup);
+        }
+    }
+    FieldLoadPolicy policy;
+    policy.enable_mmap = has_setting
+                             ? enabled
+                             : (vector ? config.GetVectorFieldEnableMmap()
+                                       : config.GetScalarFieldEnableMmap());
+    policy.warmup_policy = WarmupPolicyToString(
+        getCacheWarmupPolicy(warmup, vector && !vortex, false, eager));
+    if (!external_warmups) {
+        SetLoadStorageSettings(policy, config);
+        policy.timestamp_warmup_policy =
+            WarmupPolicyToString(getCacheWarmupPolicy(warmup, false, false));
+    }
+    return policy;
+}
+
+void
+ChunkedSegmentSealedImpl::PrepareLoadActions(
+    const SegmentLoadInfo& segment_load_info,
+    LoadDiff& diff,
+    const SealedFieldLayoutPtr& schema_snapshot,
+    const LoadDiffInputState& existing,
+    const PublishedSegmentState* prior,
+    milvus::OpContext* op_ctx) const {
+    const auto config = storage::MmapManager::GetInstance().GetMmapConfig();
+    diff.field_mmap_defaults = {config.GetScalarFieldEnableMmap(),
+                                config.GetVectorFieldEnableMmap()};
+    // New indexes use the capability computed from their load metadata.
+    // Retained indexes must reflect the captured generation, not just the target.
+    struct IndexState {
+        bool ready;
+        bool has_raw;
+    };
+    const auto target_index = [&](FieldId field) -> IndexState {
+        // LoadScalarIndex ignores user indexes on a sorted primary key.
+        if (!(is_sorted_by_pk_ &&
+              schema_snapshot->get_primary_field_id().value_or(FieldId(-1)) ==
+                  field) &&
+            (diff.indexes_to_load.contains(field) ||
+             diff.indexes_to_replace.contains(field))) {
+            // Legacy nested scalar indexes can be skipped after inspection.
+            // Their ARRAY fields cannot supply raw values through the index.
+            return {true, segment_load_info.FieldIndexHasRawData(field)};
+        }
+        const auto it = existing.ready_index_raw_data.find(field);
+        return {it != existing.ready_index_raw_data.end(),
+                it != existing.ready_index_raw_data.end() && it->second};
+    };
+    const bool prefer_field_data =
+        SegcoreConfig::default_config()
+            .get_prefer_field_data_when_index_has_raw_data();
+    const auto pk = schema_snapshot->get_primary_field_id();
+    const auto capture_pk = [&](const auto& ids) {
+        if (pk && std::find(ids.begin(), ids.end(), *pk) != ids.end()) {
+            diff.pk_index_sorted = is_sorted_by_pk_;
+            diff.pk_index_warmup =
+                WarmupPolicyToString(getCacheWarmupPolicy("", false, true));
+        }
+    };
+    auto prepare_binlogs = [&](auto& binlogs, bool replace) {
+        std::erase_if(binlogs, [&](const auto& entry) {
+            const auto& ids = entry.first;
+            AssertInfo(!ids.empty(), "load field data with empty field list");
+            // Preserve the logical projection for struct-offset bookkeeping.
+            diff.loaded_column_fields.insert(ids.begin(), ids.end());
+            const auto can_skip = [&](FieldId field) {
+                if (SystemProperty::Instance().IsSystem(field) ||
+                    diff.indexes_to_drop.contains(field)) {
+                    return false;
+                }
+                // An interim index cannot supply a replacement for its own column.
+                const auto index = target_index(field);
+                if (index.ready) {
+                    return index.has_raw ||
+                           schema_snapshot->IsBM25FunctionOutput(field);
+                }
+                return !replace && existing.interim_raw_fields.contains(field);
+            };
+            if (!prefer_field_data &&
+                std::all_of(ids.begin(), ids.end(), can_skip)) {
+                return true;
+            }
+            const bool eager =
+                segment_load_info.GetStorageVersion() == STORAGE_V2 ||
+                schema_snapshot->ShouldLoadField(ids.front());
+            capture_pk(ids);
+            diff.binlog_policies.emplace(
+                ids,
+                PrepareFieldLoadPolicy(
+                    ids, segment_load_info, schema_snapshot, config, eager));
+            return false;
+        });
+    };
+    prepare_binlogs(diff.binlogs_to_load, false);
+    prepare_binlogs(diff.binlogs_to_replace, true);
+    // Text builds run before drops. A retained column or a surviving binlog
+    // projection takes precedence over the scalar index, even when mmap'd.
+    if (!diff.text_indexes_to_create.empty()) {
+        for (auto& [id, build] : diff.text_indexes_to_create) {
+            if (const auto it = existing.raw_proxies.find(id);
+                it != existing.raw_proxies.end()) {
+                build.retained_source_mmap = it->second.mmap;
+            } else if (const auto source = existing.vortex_sources.find(id);
+                       source != existing.vortex_sources.end()) {
+                build.retained_vortex = source->second;
+            } else if (!segment_load_info.HasManifestPath()) {
+                build.reads_scalar_index =
+                    !existing.stored_fields.contains(id) &&
+                    target_index(id).has_raw;
+            }
+        }
+        for (const auto& [ids, policy] : diff.binlog_policies) {
+            for (const auto id : ids) {
+                auto it = diff.text_indexes_to_create.find(id);
+                if (it != diff.text_indexes_to_create.end()) {
+                    it->second.reads_scalar_index = false;
+                    it->second.retained_source_mmap.reset();
+                    it->second.retained_vortex.reset();
+                }
+            }
+        }
+    }
+    const bool build_interim = ShouldBuildInterimIndexes();
+    if (!build_interim || diff.load_external_manifest) {
+        diff.interim_indexes_to_build.clear();
+    }
+    if (diff.column_group_formats.empty() &&
+        (diff.load_external_manifest || diff.HasColumnGroupActions())) {
+        diff.column_group_formats = ResolveVortexColumnGroupLocalFormats(
+            segment_load_info.GetColumnGroups(), schema_snapshot);
+    }
+    if (diff.load_external_manifest) {
+        PrepareExternalColumnGroups(
+            segment_load_info, schema_snapshot, existing, config, diff);
+        // The actual projection can rebind a vector without a manifest change.
+        // Group builds by their new reader before estimating or admitting work.
+        diff.ForEachColumnGroup([&](const auto& action) {
+            std::vector<FieldId> builds;
+            for (const auto id : action.field_ids) {
+                if (existing.interim_index_fields.contains(id)) {
+                    diff.interim_indexes_to_retire.insert(id);
+                }
+                if (build_interim && segment_load_info.IsInterimIndexCandidate(
+                                         id, schema_snapshot, diff)) {
+                    builds.push_back(id);
+                }
+            }
+            if (!builds.empty()) {
+                diff.interim_indexes_to_build.emplace_back(std::move(builds));
+            }
+        });
+    } else if (diff.HasColumnGroupActions()) {
+        PrepareNativeColumnGroups(
+            segment_load_info, diff, schema_snapshot, existing);
+    }
+
+    // Default fills and mark-only fields both affect offsets, so plan before
+    // partitioning them. Re-adding a same-name struct invalidates the old table.
+    const bool rebuild_all =
+        diff.load_external_manifest && diff.manifest_updated;
+    std::unordered_set<std::string> stale;
+    if (!rebuild_all && !existing.struct_element_counts.empty() &&
+        existing.fields && existing.fields != schema_snapshot) {
+        stale = StaleStructOffsets(existing.fields, schema_snapshot);
+    }
+    const std::unordered_set<FieldId> defaults(
+        diff.fields_to_fill_default.begin(), diff.fields_to_fill_default.end());
+    diff.struct_offsets_to_build = PlanStructOffsets(
+        schema_snapshot,
+        [&](FieldId id) {
+            return diff.loaded_column_fields.contains(id) ||
+                   diff.field_data_to_drop.contains(id) ||
+                   defaults.contains(id);
+        },
+        [&](const std::string& name) {
+            return !rebuild_all &&
+                   existing.struct_element_counts.contains(name) &&
+                   !stale.contains(name);
+        });
+
+    // Whole-group expansion may supply fields outside the logical projection.
+    // Both offset source selection and default planning use that same set.
+    const bool select_sources = segment_load_info.HasManifestPath() &&
+                                !diff.struct_offsets_to_build.empty();
+    std::unordered_set<FieldId> projected;
+    if (select_sources || !defaults.empty()) {
+        diff.ForEachColumnGroup([&](const auto& action) {
+            projected.insert(action.field_ids.begin(), action.field_ids.end());
+        });
+    }
+    if (select_sources) {
+        for (auto& [name, build] : diff.struct_offsets_to_build) {
+            build.source = ChooseStructOffsetSource(
+                *schema_snapshot,
+                segment_load_info,
+                diff.loaded_column_fields,
+                build.children,
+                [&](FieldId id) {
+                    return !defaults.contains(id) &&
+                           (projected.contains(id) ||
+                            existing.stored_fields.contains(id));
+                });
+            if (build.source && !projected.contains(*build.source)) {
+                const auto it = existing.raw_proxies.find(*build.source);
+                if (it != existing.raw_proxies.end()) {
+                    build.retained_source_mmap = it->second.mmap;
+                } else if (const auto vortex =
+                               existing.vortex_sources.find(*build.source);
+                           vortex != existing.vortex_sources.end()) {
+                    build.retained_vortex = vortex->second;
+                }
+            }
+        }
+    }
+
+    PrepareColumnGroupPolicies(segment_load_info,
+                               diff,
+                               schema_snapshot,
+                               config,
+                               existing,
+                               prior,
+                               op_ctx);
+    diff.ForEachColumnGroup([&](const auto& action) {
+        if (!diff.text_indexes_to_create.empty()) {
+            for (const auto id : action.field_ids) {
+                if (auto it = diff.text_indexes_to_create.find(id);
+                    it != diff.text_indexes_to_create.end()) {
+                    it->second.retained_source_mmap.reset();
+                    it->second.retained_vortex.reset();
+                }
+            }
+        }
+        if (!action.policy.lazy_materialization) {
+            capture_pk(action.field_ids);
+        }
+    });
+    // A text-only reopen can reuse a published element domain even when
+    // there is no default fill. Rebuilt parents are handled separately below.
+    for (auto& [id, build] : diff.text_indexes_to_create) {
+        const auto& field = (*schema_snapshot)[id];
+        if (!field.uses_element_text_domain()) {
+            continue;
+        }
+        const auto name = GetStructNameForArrayField(field);
+        if (!name || diff.struct_offsets_to_build.contains(*name)) {
+            continue;
+        }
+        const auto counts = existing.struct_element_counts.find(*name);
+        if (counts != existing.struct_element_counts.end() &&
+            counts->second.rows == segment_load_info.GetNumOfRows()) {
+            build.element_count = counts->second.elements;
+        }
+    }
+    if (diff.fields_to_fill_default.empty()) {
+        return;
+    }
+    std::erase_if(diff.fields_to_fill_default, [&](FieldId field) {
+        if (existing.raw_ready_fields.contains(field) ||
+            projected.contains(field) || target_index(field).has_raw ||
+            schema_snapshot->is_function_output(field)) {
+            diff.default_fields_to_mark_only.push_back(field);
+            return true;
+        }
+        diff.default_field_policies.emplace(
+            field,
+            PrepareFieldLoadPolicy(
+                {field}, segment_load_info, schema_snapshot, config, false));
+        return false;
+    });
+    if (diff.text_indexes_to_create.empty() ||
+        diff.default_field_policies.empty()) {
+        return;
+    }
+    // Decide once per parent. BuildStructElementOffsets excludes all
+    // backfilled children, including mark-only fields, from source selection.
+    for (const auto& [name, offsets] : diff.struct_offsets_to_build) {
+        int64_t elements = 0;
+        if (!offsets.source) {
+            if (!std::all_of(
+                    offsets.children.begin(),
+                    offsets.children.end(),
+                    [&](FieldId id) { return defaults.contains(id); })) {
+                continue;
+            }
+            // The entire struct is new. BuildAllZeros produces no elements.
+        } else {
+            // Adding a child rebuilds the table, but a retained sibling
+            // still describes the same element domain for these rows.
+            const auto source = *offsets.source;
+            const auto counts = existing.struct_element_counts.find(name);
+            if (rebuild_all || !existing.fields ||
+                counts == existing.struct_element_counts.end() ||
+                counts->second.rows != segment_load_info.GetNumOfRows() ||
+                projected.contains(source) ||
+                !existing.fields->has_field(source) ||
+                GetStructNameForArrayField((*existing.fields)[source]) !=
+                    name) {
+                continue;
+            }
+            elements = counts->second.elements;
+        }
+        for (const auto id : offsets.children) {
+            if (auto it = diff.text_indexes_to_create.find(id);
+                it != diff.text_indexes_to_create.end() &&
+                diff.default_field_policies.contains(id)) {
+                it->second.element_count = elements;
+            }
+        }
+    }
+}
+
+void
+ChunkedSegmentSealedImpl::PrepareNativeColumnGroups(
+    const SegmentLoadInfo& segment_load_info,
+    LoadDiff& diff,
+    const SealedFieldLayoutPtr& schema_snapshot,
+    const LoadDiffInputState& existing) const {
+    const auto column_groups = segment_load_info.GetColumnGroups();
+    auto& column_groups_to_load = diff.column_groups_to_load;
+    auto& column_groups_to_lazyload = diff.column_groups_to_lazyload;
+    auto& column_groups_to_replace = diff.column_groups_to_replace;
+    auto& column_groups_to_lazyreplace = diff.column_groups_to_lazyreplace;
+    struct VortexGroupLoadTask {
+        bool eager_load = false;
+        bool is_replace = false;
+    };
+    std::map<int, VortexGroupLoadTask> vortex_group_tasks;
+    auto collect_vortex_groups =
+        [&](std::vector<ColumnGroupLoadAction>& entries,
+            bool eager_load,
+            bool is_replace) {
+            std::erase_if(entries, [&](const auto& entry) {
+                const auto cg_index = entry.group_id;
+                AssertInfo(cg_index >= 0 && cg_index < column_groups->size(),
+                           "vortex column group index {} out of range {}",
+                           cg_index,
+                           column_groups->size());
+                // Rebinding a column to a new backend or policy does not
+                // change its rows. File and slice changes are replacements.
+                for (const auto id : entry.field_ids) {
+                    if (is_replace || !existing.stored_fields.contains(id)) {
+                        diff.loaded_column_fields.insert(id);
+                    }
+                }
+                if (diff.column_group_formats[cg_index] !=
+                    VortexColumnGroupLocalFormat::Vortex) {
+                    return false;
+                }
+                auto& task = vortex_group_tasks[cg_index];
+                task.eager_load = task.eager_load || eager_load;
+                task.is_replace = task.is_replace || is_replace;
+                return true;
+            });
+        };
+    collect_vortex_groups(column_groups_to_load, true, false);
+    collect_vortex_groups(column_groups_to_lazyload, false, false);
+    collect_vortex_groups(column_groups_to_replace, true, true);
+    collect_vortex_groups(column_groups_to_lazyreplace, false, true);
+    if (vortex_group_tasks.empty()) {
+        return;
+    }
+
+    std::unordered_set<FieldId> excluded(diff.schema_fields_to_drop.begin(),
+                                         diff.schema_fields_to_drop.end());
+    const bool prefer_field_data =
+        SegcoreConfig::default_config()
+            .get_prefer_field_data_when_index_has_raw_data();
+    for (const auto& [cg_index, task] : vortex_group_tasks) {
+        std::vector<FieldId> all_fields;
+        std::unordered_set<FieldId> seen_field_ids;
+        for (const auto& column : column_groups->at(cg_index)->columns) {
+            for (const auto id :
+                 schema_snapshot->ResolveColumnFieldIds(column)) {
+                if (!schema_snapshot->has_field(id) ||
+                    !seen_field_ids.emplace(id).second) {
+                    continue;
+                }
+                all_fields.emplace_back(id);
+                // Only expanding a physical group can add fields outside this View.
+                if (!segment_load_info.HasFieldInSchema(id) &&
+                    !diff.field_data_to_drop.contains(id) &&
+                    excluded.insert(id).second) {
+                    diff.schema_fields_to_drop.push_back(id);
+                }
+            }
+        }
+        if (all_fields.empty()) {
+            continue;
+        }
+        // The new slot also serves retained fields absent from the diff.
+        const bool eager =
+            task.eager_load ||
+            std::any_of(all_fields.begin(), all_fields.end(), [&](FieldId id) {
+                return segment_load_info.ShouldEagerLoadManifestField(
+                    id, schema_snapshot, prefer_field_data);
+            });
+        // Replacing a Vortex group invalidates offsets for every physical
+        // sibling, even if only one field changed in the logical diff.
+        if (task.is_replace) {
+            diff.loaded_column_fields.insert(all_fields.begin(),
+                                             all_fields.end());
+        }
+        auto& target = task.is_replace ? (eager ? column_groups_to_replace
+                                                : column_groups_to_lazyreplace)
+                                       : (eager ? column_groups_to_load
+                                                : column_groups_to_lazyload);
+        target.emplace_back(cg_index, std::move(all_fields));
+    }
+}
+
+static VortexColumnGroup::Options
+VortexOptions(int64_t segment_id,
+              int64_t index,
+              const FieldLoadPolicy& policy) {
+    VortexColumnGroup::Options vortex_options;
+    vortex_options.segment_id = segment_id;
+    vortex_options.column_group_index = index;
+    if (policy.enable_mmap) {
+        vortex_options.sparse_file_backing = SparseVortexFileBacking::Mmap;
+        vortex_options.mmap_populate = policy.mmap_populate;
+        vortex_options.mmap_dir_path = policy.mmap_dir_path;
+    }
+    return vortex_options;
+}
+
+void
+ChunkedSegmentSealedImpl::PrepareColumnGroupPolicies(
+    const SegmentLoadInfo& segment_load_info,
+    LoadDiff& diff,
+    const SealedFieldLayoutPtr& schema_snapshot,
+    const storage::MmapConfig& config,
+    const LoadDiffInputState& existing,
+    const PublishedSegmentState* prior,
+    milvus::OpContext* op_ctx) const {
+    std::unordered_set<FieldId> interim_fields;
+    for (const auto& ids : diff.interim_indexes_to_build) {
+        interim_fields.insert(ids.begin(), ids.end());
+    }
+    // Resolve names before admission, even when the new scope drops every
+    // old alias. The plan retains only metadata, not the previous generation.
+    std::unordered_map<std::string, FieldId> previous_vortex;
+    bool check_group_identity = false;
+    bool has_vortex_action = false;
+    if (prior && prior->runtime && !existing.vortex_sources.empty()) {
+        diff.ForEachColumnGroup([&](const auto& action) {
+            has_vortex_action = has_vortex_action ||
+                                diff.column_group_formats.at(action.group_id) ==
+                                    VortexColumnGroupLocalFormat::Vortex;
+        });
+    }
+    if (has_vortex_action && prior->load_info &&
+        prior->load_info->HasManifestPath() &&
+        prior->fields->get_external_source() ==
+            schema_snapshot->get_external_source() &&
+        prior->fields->get_external_spec() ==
+            schema_snapshot->get_external_spec()) {
+        const auto& old_path = prior->load_info->GetManifestPath();
+        const auto& new_path = segment_load_info.GetManifestPath();
+        const bool same_revision = ::IsSameLoonManifestPath(old_path, new_path);
+        if (!same_revision && !schema_snapshot->is_external_collection()) {
+            const auto from = ::ParseLoonManifestPath(old_path);
+            const auto to = ::ParseLoonManifestPath(new_path);
+            check_group_identity =
+                from && to && from->base_path == to->base_path;
+        }
+        if (same_revision || check_group_identity) {
+            for (const auto& [id, _] : existing.vortex_sources) {
+                if (prior->fields->has_field(id)) {
+                    previous_vortex.try_emplace(
+                        prior->fields->get_storage_column_name(id), id);
+                }
+            }
+        }
+    }
+
+    auto reusable_source =
+        [&](int group,
+            const FieldLoadPolicy& policy,
+            bool eager) -> std::optional<RetainedVortexSource> {
+        if (previous_vortex.empty()) {
+            return std::nullopt;
+        }
+        const auto& cg = segment_load_info.GetColumnGroups()->at(group);
+        for (const auto& name : cg->columns) {
+            const auto it = previous_vortex.find(name);
+            if (it == previous_vortex.end()) {
+                continue;
+            }
+            const auto& old = static_cast<const VortexColumn&>(
+                                  *prior->runtime->fields.at(it->second))
+                                  .Group();
+            if (!old.CanReproject(
+                    getCacheWarmupPolicy(
+                        policy.warmup_policy, false, false, eager),
+                    VortexOptions(id_, group, policy))) {
+                return std::nullopt;
+            }
+            // Only native files are immutable across manifest revisions.
+            if (check_group_identity) {
+                const auto& fields = old.files().front().field_plans;
+                bool matches = fields.size() == cg->columns.size() &&
+                               std::all_of(cg->columns.begin(),
+                                           cg->columns.end(),
+                                           [&](const auto& name) {
+                                               return fields.contains(name);
+                                           }) &&
+                               old.slices().size() == cg->files.size();
+                for (size_t i = 0; matches && i < cg->files.size(); ++i) {
+                    if (i % 4096 == 0) {
+                        CheckCancellation(
+                            op_ctx, id_, "comparing Vortex manifest slices");
+                    }
+                    const auto& file = cg->files[i];
+                    const auto& source = old.FileForSlice(i);
+                    const auto& rows = old.num_rows_until_chunk();
+                    const auto start = old.slices()[i].file_row_start;
+                    const auto bytes = file.Get<uint64_t>(
+                        milvus_storage::api::kPropertyFileSize, 0);
+                    matches =
+                        file.path == source.path && file.start_index == start &&
+                        file.end_index == start + (rows[i + 1] - rows[i]) &&
+                        (!bytes || bytes == source.footer_reader->file_size());
+                }
+                if (!matches) {
+                    return std::nullopt;
+                }
+            }
+            return RetainedVortexSource{it->second,
+                                        old.file_size(),
+                                        policy.enable_mmap,
+                                        old.num_fields(),
+                                        old.files().size()};
+        }
+        return std::nullopt;
+    };
+    auto prepare_policies = [&](auto& groups, bool eager, bool replace) {
+        for (auto& action : groups) {
+            const auto group = action.group_id;
+            const auto& ids = action.field_ids;
+            const bool vortex = diff.column_group_formats.at(group) ==
+                                VortexColumnGroupLocalFormat::Vortex;
+            auto policy = diff.load_external_manifest
+                              ? std::move(action.policy.fields)
+                              : PrepareFieldLoadPolicy(ids,
+                                                       segment_load_info,
+                                                       schema_snapshot,
+                                                       config,
+                                                       eager,
+                                                       vortex);
+            policy.timestamp_warmup_policy =
+                WarmupPolicyToString(getCacheWarmupPolicy("", false, false));
+            const bool allow_proxy =
+                !vortex && segcore_config_.get_lazy_column_group_enabled() &&
+                segment_load_info.GetStorageVersion() == STORAGE_V3 &&
+                segment_load_info.HasManifestPath();
+            // External readers can stay cold without an internal lazy proxy.
+            const bool external_cold = diff.load_external_manifest && !eager;
+            const auto reuse =
+                vortex ? reusable_source(group, policy, eager) : std::nullopt;
+            const bool can_defer =
+                (reuse || ((allow_proxy || external_cold) &&
+                           policy.warmup_policy == "disable")) &&
+                std::all_of(ids.begin(), ids.end(), [&](auto id) {
+                    return CanUseLazyManifestField(id,
+                                                   vortex,
+                                                   segment_load_info,
+                                                   schema_snapshot,
+                                                   replace ? nullptr : prior);
+                });
+            const bool lazy = allow_proxy && can_defer;
+            // Nullable interim builds would force the proxy to scan valid rows.
+            if (lazy && !interim_fields.empty()) {
+                for (const auto id : ids) {
+                    if ((*schema_snapshot)[id].is_nullable()) {
+                        interim_fields.erase(id);
+                    }
+                }
+            }
+            // Reprojection does not warm the backing again, but index and
+            // offset builds can still read evicted cells.
+            const bool deferred =
+                can_defer &&
+                (reuse || !diff.load_external_manifest || external_cold);
+            action.defer_payload =
+                deferred && std::none_of(ids.begin(), ids.end(), [&](auto id) {
+                    if (diff.text_indexes_to_create.contains(id) ||
+                        interim_fields.contains(id)) {
+                        return true;
+                    }
+                    const auto parent =
+                        GetStructNameForArrayField((*schema_snapshot)[id]);
+                    if (!parent) {
+                        return false;
+                    }
+                    const auto build =
+                        diff.struct_offsets_to_build.find(*parent);
+                    return build != diff.struct_offsets_to_build.end() &&
+                           (!build->second.source ||
+                            *build->second.source == id);
+                });
+            action.policy = {std::move(policy), lazy, reuse};
+        }
+    };
+    const bool refresh = diff.load_external_manifest && diff.manifest_updated;
+    prepare_policies(diff.column_groups_to_load, true, refresh);
+    prepare_policies(diff.column_groups_to_replace, true, true);
+    prepare_policies(diff.column_groups_to_lazyload, false, refresh);
+    prepare_policies(diff.column_groups_to_lazyreplace, false, true);
+    for (auto& fields : diff.interim_indexes_to_build) {
+        std::erase_if(fields,
+                      [&](auto id) { return !interim_fields.contains(id); });
+    }
+    std::erase_if(diff.interim_indexes_to_build,
+                  [](const auto& fields) { return fields.empty(); });
+}
+
+void
+ChunkedSegmentSealedImpl::StageLoadDiff(
     milvus::OpContext* op_ctx,
     SegmentLoadInfo& segment_load_info,
     LoadDiff& diff,
@@ -8705,6 +10220,20 @@ ChunkedSegmentSealedImpl::PrepareLoadDiffForReopen(
     milvus::monitor::SegmentLoadTiming::SwitchTo(
         timing, milvus::monitor::SegmentLoadPhase::Indexes);
     CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::ApplyLoadDiff()");
+    // Reopen shares deletes by offset. External refresh matches immutable
+    // fragments in the old segment's order; a change in PK or timestamp at
+    // any offset requires a new physical segment, even at equal row count.
+    const auto rows = committer.runtime()->row_count;
+    if (segment_load_info.HasManifestPath() &&
+        (rows != 0 || read_state_fork_) &&
+        segment_load_info.GetNumOfRows() != rows) {
+        ThrowInfo(ErrorCode::DataFormatBroken,
+                  "manifest reopen for segment {} cannot change row count from "
+                  "{} to {}",
+                  id_,
+                  rows,
+                  segment_load_info.GetNumOfRows());
+    }
     if (!diff.indexes_to_load.empty()) {
         LoadBatchIndexes(trace_ctx,
                          diff.indexes_to_load,
@@ -8724,36 +10253,6 @@ ChunkedSegmentSealedImpl::PrepareLoadDiffForReopen(
                          committer);
     }
 
-    // Index batches have resolved capabilities, including prepared requests.
-    std::unordered_set<FieldId> skip_raw_fields;
-    if (!diff.binlogs_to_load.empty() || !diff.binlogs_to_replace.empty()) {
-        std::unordered_set<FieldId> binlogs_replaced_fields;
-        for (const auto& [field_ids, _] : diff.binlogs_to_replace) {
-            binlogs_replaced_fields.insert(field_ids.begin(), field_ids.end());
-        }
-        const auto& staged = *committer.staged_state();
-        skip_raw_fields.reserve(schema_snapshot->get_field_ids().size());
-        for (const auto field : schema_snapshot->get_field_ids()) {
-            const bool pending_drop = diff.indexes_to_drop.contains(field) &&
-                                      !diff.indexes_to_load.contains(field) &&
-                                      !diff.indexes_to_replace.contains(field);
-            const bool has_bm25_index =
-                get_bit_if_present(staged.index_ready_bitset, field) &&
-                schema_snapshot->IsBM25FunctionOutput(field);
-            if (SystemProperty::Instance().IsSystem(field) || pending_drop ||
-                !(HasIndexRawDataFromState(staged, field) || has_bm25_index)) {
-                continue;
-            }
-            // An interim index bound to the old column cannot skip its replacement.
-            if (binlogs_replaced_fields.contains(field) &&
-                get_bit_if_present(staged.binlog_index_bitset, field) &&
-                !get_bit_if_present(staged.index_ready_bitset, field)) {
-                continue;
-            }
-            skip_raw_fields.insert(field);
-        }
-    }
-
     milvus::monitor::SegmentLoadTiming::SwitchTo(
         timing, milvus::monitor::SegmentLoadPhase::ColumnGroups);
     CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::ApplyLoadDiff()");
@@ -8762,13 +10261,10 @@ ChunkedSegmentSealedImpl::PrepareLoadDiffForReopen(
                          schema_snapshot,
                          op_ctx,
                          /*is_replace=*/diff.manifest_updated,
-                         committer);
+                         committer,
+                         diff);
     } else {
-        bool has_cg_changes = !diff.column_groups_to_load.empty() ||
-                              !diff.column_groups_to_replace.empty() ||
-                              !diff.column_groups_to_lazyload.empty() ||
-                              !diff.column_groups_to_lazyreplace.empty();
-        if (has_cg_changes) {
+        if (diff.HasColumnGroupActions()) {
             const auto& storage_properties =
                 milvus::storage::LoonFFIPropertiesSingleton::GetInstance();
             auto properties = storage_properties.GetProperties(
@@ -8795,122 +10291,39 @@ ChunkedSegmentSealedImpl::PrepareLoadDiffForReopen(
                     runtime.reader = std::move(reader);
                 });
 
-            auto column_groups_to_load = diff.column_groups_to_load;
-            auto column_groups_to_lazyload = diff.column_groups_to_lazyload;
-            auto column_groups_to_replace = diff.column_groups_to_replace;
-            auto column_groups_to_lazyreplace =
+            const auto& column_groups_to_load = diff.column_groups_to_load;
+            const auto& column_groups_to_lazyload =
+                diff.column_groups_to_lazyload;
+            const auto& column_groups_to_replace =
+                diff.column_groups_to_replace;
+            const auto& column_groups_to_lazyreplace =
                 diff.column_groups_to_lazyreplace;
-            const auto local_formats = ResolveVortexColumnGroupLocalFormats(
-                column_groups, schema_snapshot);
+            const auto& local_formats = diff.column_group_formats;
 
-            struct VortexGroupLoadTask {
-                bool eager_load = false;
-                bool is_replace = false;
-            };
-            std::map<int, VortexGroupLoadTask> vortex_group_tasks;
-            auto collect_vortex_groups =
-                [&](std::vector<std::pair<int, std::vector<FieldId>>>& entries,
-                    bool eager_load,
-                    bool is_replace) {
-                    std::erase_if(entries, [&](const auto& entry) {
-                        const auto cg_index = entry.first;
-                        AssertInfo(
-                            cg_index >= 0 && cg_index < column_groups->size(),
-                            "vortex column group index {} out of range {}",
-                            cg_index,
-                            column_groups->size());
-                        if (local_formats[cg_index] !=
-                            VortexColumnGroupLocalFormat::Vortex) {
-                            return false;
-                        }
-                        auto& task = vortex_group_tasks[cg_index];
-                        task.eager_load = task.eager_load || eager_load;
-                        task.is_replace = task.is_replace || is_replace;
-                        return true;
-                    });
+            // The external overload times its entire operation, including
+            // system-field synthesis. Internal loads time each batch here.
+            using Groups = decltype(diff.column_groups_to_load);
+            auto load_batch =
+                [&](const Groups& eager, const Groups& lazy, bool replace) {
+                    if (eager.empty() && lazy.empty()) {
+                        return;
+                    }
+                    milvus::monitor::QueryStageTimer batch_timer(
+                        milvus::monitor::QueryStage::LoadColumnGroupsBatch);
+                    LoadColumnGroups(column_groups,
+                                     properties,
+                                     eager,
+                                     lazy,
+                                     local_formats,
+                                     segment_load_info,
+                                     schema_snapshot,
+                                     op_ctx,
+                                     replace,
+                                     committer);
                 };
-            collect_vortex_groups(column_groups_to_load, true, false);
-            collect_vortex_groups(column_groups_to_lazyload, false, false);
-            collect_vortex_groups(column_groups_to_replace, true, true);
-            collect_vortex_groups(column_groups_to_lazyreplace, false, true);
-
-            const auto struct_projections =
-                schema_snapshot->GetOrdinaryStructProjections(
-                    schema_snapshot->get_field_ids());
-            for (const auto& [cg_index, task] : vortex_group_tasks) {
-                std::vector<FieldId> all_fields;
-                std::unordered_set<FieldId> seen_field_ids;
-                for (const auto& column :
-                     column_groups->at(cg_index)->columns) {
-                    const auto projection = struct_projections.find(column);
-                    if (projection == struct_projections.end() &&
-                        schema_snapshot->IsOrdinaryExternalStruct(column)) {
-                        continue;
-                    }
-                    const auto fields =
-                        projection != struct_projections.end()
-                            ? projection->second.child_field_ids
-                            : schema_snapshot->ResolveColumnFieldIds(column);
-                    for (const auto field_id : fields) {
-                        if (schema_snapshot->has_field(field_id) &&
-                            seen_field_ids.emplace(field_id).second) {
-                            all_fields.emplace_back(field_id);
-                        }
-                    }
-                }
-                if (all_fields.empty()) {
-                    continue;
-                }
-                auto& target =
-                    task.is_replace
-                        ? (task.eager_load ? column_groups_to_replace
-                                           : column_groups_to_lazyreplace)
-                        : (task.eager_load ? column_groups_to_load
-                                           : column_groups_to_lazyload);
-                target.emplace_back(cg_index, std::move(all_fields));
-            }
-
-            // New fields are either eager or lazy, never both (the Vortex
-            // regrouping above keeps each Vortex group in exactly one list),
-            // so one batch opens all of them instead of a second serial round
-            // for lazy fields.
-            if (!column_groups_to_load.empty() ||
-                !column_groups_to_lazyload.empty()) {
-                LoadColumnGroups(column_groups,
-                                 properties,
-                                 column_groups_to_load,
-                                 column_groups_to_lazyload,
-                                 local_formats,
-                                 segment_load_info,
-                                 schema_snapshot,
-                                 op_ctx,
-                                 false,
-                                 committer);
-            }
-            if (!column_groups_to_replace.empty()) {
-                LoadColumnGroups(column_groups,
-                                 properties,
-                                 column_groups_to_replace,
-                                 /*lazy_cg_field_ids=*/{},
-                                 local_formats,
-                                 segment_load_info,
-                                 schema_snapshot,
-                                 op_ctx,
-                                 true,
-                                 committer);
-            }
-            if (!column_groups_to_lazyreplace.empty()) {
-                LoadColumnGroups(column_groups,
-                                 properties,
-                                 /*eager_cg_field_ids=*/{},
-                                 column_groups_to_lazyreplace,
-                                 local_formats,
-                                 segment_load_info,
-                                 schema_snapshot,
-                                 op_ctx,
-                                 true,
-                                 committer);
-            }
+            load_batch(column_groups_to_load, column_groups_to_lazyload, false);
+            load_batch(column_groups_to_replace, {}, true);
+            load_batch({}, column_groups_to_lazyreplace, true);
         }
     }
 
@@ -8933,7 +10346,7 @@ ChunkedSegmentSealedImpl::PrepareLoadDiffForReopen(
                            op_ctx,
                            false,
                            committer,
-                           skip_raw_fields);
+                           diff.binlog_policies);
     }
 
     CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::ApplyLoadDiff()");
@@ -8945,49 +10358,26 @@ ChunkedSegmentSealedImpl::PrepareLoadDiffForReopen(
                            op_ctx,
                            true,
                            committer,
-                           skip_raw_fields);
+                           diff.binlog_policies);
     }
 
-    std::unordered_set<FieldId> affected_fields;
-    std::unordered_set<FieldId> loaded_fields;
-    auto mark_loaded = [&](const auto& groups) {
-        for (const auto& [_, field_ids] : groups) {
-            for (auto field_id : field_ids) {
-                affected_fields.insert(field_id);
-                loaded_fields.insert(field_id);
-            }
-        }
-    };
-    mark_loaded(diff.column_groups_to_load);
-    mark_loaded(diff.column_groups_to_replace);
-    mark_loaded(diff.column_groups_to_lazyload);
-    mark_loaded(diff.column_groups_to_lazyreplace);
-    for (const auto& [field_ids, _] : diff.binlogs_to_load) {
-        affected_fields.insert(field_ids.begin(), field_ids.end());
-        loaded_fields.insert(field_ids.begin(), field_ids.end());
+    if (!diff.struct_offsets_to_build.empty()) {
+        std::unordered_set<FieldId> excluded_fields(
+            diff.fields_to_fill_default.begin(),
+            diff.fields_to_fill_default.end());
+        excluded_fields.insert(diff.default_fields_to_mark_only.begin(),
+                               diff.default_fields_to_mark_only.end());
+        committer.Commit(
+            [&](RuntimeResourceState& runtime, PublishedSegmentState&) {
+                BuildStructElementOffsets(runtime,
+                                          schema_snapshot,
+                                          segment_load_info,
+                                          diff.struct_offsets_to_build,
+                                          op_ctx,
+                                          diff.loaded_column_fields,
+                                          excluded_fields);
+            });
     }
-    for (const auto& [field_ids, _] : diff.binlogs_to_replace) {
-        affected_fields.insert(field_ids.begin(), field_ids.end());
-        loaded_fields.insert(field_ids.begin(), field_ids.end());
-    }
-    affected_fields.insert(diff.field_data_to_drop.begin(),
-                           diff.field_data_to_drop.end());
-    affected_fields.insert(diff.fields_to_fill_default.begin(),
-                           diff.fields_to_fill_default.end());
-    std::unordered_set<FieldId> excluded_fields(
-        diff.fields_to_fill_default.begin(), diff.fields_to_fill_default.end());
-    committer.Commit(
-        [&](RuntimeResourceState& runtime, PublishedSegmentState&) {
-            BuildStructElementOffsets(
-                runtime,
-                schema_snapshot,
-                segment_load_info,
-                affected_fields,
-                op_ctx,
-                loaded_fields,
-                excluded_fields,
-                diff.load_external_manifest && diff.manifest_updated);
-        });
 
     milvus::monitor::SegmentLoadTiming::SwitchTo(
         timing, milvus::monitor::SegmentLoadPhase::TextIndexes);
@@ -9028,16 +10418,17 @@ ChunkedSegmentSealedImpl::PrepareLoadDiffForReopen(
         FillDefaultValueFields(diff.fields_to_fill_default,
                                segment_load_info,
                                schema_snapshot,
-                               committer);
+                               committer,
+                               diff.default_field_policies);
     }
 
     milvus::monitor::SegmentLoadTiming::SwitchTo(
         timing, milvus::monitor::SegmentLoadPhase::CreateTextIndexes);
     CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::ApplyLoadDiff()");
     if (!diff.text_indexes_to_create.empty()) {
-        for (const auto& field_id : diff.text_indexes_to_create) {
+        for (const auto& [field_id, build] : diff.text_indexes_to_create) {
             CreateTextIndexWithSchema(
-                field_id, schema_snapshot, op_ctx, committer);
+                field_id, schema_snapshot, build, op_ctx, committer);
             RecordTextIndexCreated(segment_load_info, field_id);
             committer.Commit([&](RuntimeResourceState&,
                                  PublishedSegmentState& staged_state) {
@@ -9049,7 +10440,7 @@ ChunkedSegmentSealedImpl::PrepareLoadDiffForReopen(
 }
 
 void
-ChunkedSegmentSealedImpl::FinalizeLoadDiffForReopen(
+ChunkedSegmentSealedImpl::FinalizeLoadDiff(
     milvus::OpContext* op_ctx,
     SegmentLoadInfo& segment_load_info,
     LoadDiff& diff,
@@ -9058,10 +10449,6 @@ ChunkedSegmentSealedImpl::FinalizeLoadDiffForReopen(
     CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::ApplyLoadDiff()");
     if (!diff.indexes_to_drop.empty()) {
         for (auto field_id : diff.indexes_to_drop) {
-            if (diff.indexes_to_replace.count(field_id) > 0 ||
-                diff.indexes_to_load.count(field_id) > 0) {
-                continue;
-            }
             committer.Commit([&](RuntimeResourceState& runtime,
                                  PublishedSegmentState& staged_state) {
                 DropIndex(
@@ -9071,34 +10458,13 @@ ChunkedSegmentSealedImpl::FinalizeLoadDiffForReopen(
         }
     }
 
-    // A replaced column invalidates a retained interim index, whose
-    // translator binds the old column. Retire it here; an interim rebuild
-    // planned for the replace group re-registers a fresh index afterwards.
-    // A lazy nullable replacement skips the rebuild; queries then fall back
-    // to scanning the new column.
-    std::unordered_set<FieldId> replaced_fields;
-    for (const auto& [field_ids, _] : diff.binlogs_to_replace) {
-        replaced_fields.insert(field_ids.begin(), field_ids.end());
-    }
-    for (const auto* groups :
-         {&diff.column_groups_to_replace, &diff.column_groups_to_lazyreplace}) {
-        for (const auto& [_, field_ids] : *groups) {
-            replaced_fields.insert(field_ids.begin(), field_ids.end());
-        }
-    }
-    if (diff.load_external_manifest && diff.manifest_updated) {
-        // The external manifest path loads every column again.
-        for (const auto& [field_id, _] :
-             committer.runtime()->vec_binlog_config) {
-            replaced_fields.insert(field_id);
-        }
-    }
-    for (const auto field_id : replaced_fields) {
-        committer.Commit(
-            [&committer, field_id](RuntimeResourceState& runtime,
-                                   PublishedSegmentState& staged_state) {
+    // Retire old column bindings before installing planned interim indexes.
+    if (!diff.interim_indexes_to_retire.empty()) {
+        committer.Commit([&](RuntimeResourceState& runtime,
+                             PublishedSegmentState& staged_state) {
+            for (const auto field_id : diff.interim_indexes_to_retire) {
                 if (!runtime.vec_binlog_config.contains(field_id)) {
-                    return;
+                    continue;
                 }
                 committer.RetireInterimVectorIndexingLocked(field_id);
                 clear_bit_if_present(
@@ -9111,7 +10477,8 @@ ChunkedSegmentSealedImpl::FinalizeLoadDiffForReopen(
                     ClearPublishedIndexRawDataInState(staged_state, field_id);
                     ClearIndexRawDataInState(staged_state, field_id);
                 }
-            });
+            }
+        });
     }
 
     CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::ApplyLoadDiff()");
@@ -9132,15 +10499,6 @@ ChunkedSegmentSealedImpl::FinalizeLoadDiffForReopen(
     CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::ApplyLoadDiff()");
     if (!diff.json_stats_to_drop.empty()) {
         for (auto field_id : diff.json_stats_to_drop) {
-            if (diff.json_stats_to_load.count(field_id) > 0 ||
-                diff.json_stats_to_replace.count(field_id) > 0) {
-                LOG_INFO(
-                    "skip drop json key stats because replacement is loaded, "
-                    "segment:{}, field:{}",
-                    id_,
-                    field_id.get());
-                continue;
-            }
             LOG_INFO("drop json key stats, segment:{}, field:{}",
                      id_,
                      field_id.get());
@@ -9152,9 +10510,10 @@ ChunkedSegmentSealedImpl::FinalizeLoadDiffForReopen(
     }
 
     CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::ApplyLoadDiff()");
-    if (!diff.fields_to_fill_default.empty()) {
-        for (auto field_id : diff.fields_to_fill_default) {
-            segment_load_info.SetFieldFilledWithDefault(field_id);
+    for (const auto* fields :
+         {&diff.fields_to_fill_default, &diff.default_fields_to_mark_only}) {
+        for (const auto field : *fields) {
+            segment_load_info.SetFieldFilledWithDefault(field);
         }
     }
 
@@ -9175,24 +10534,12 @@ ChunkedSegmentSealedImpl::FinalizeLoadDiffForReopen(
     }
     committer.Commit([&](RuntimeResourceState& runtime,
                          PublishedSegmentState& staged_state) {
-        // Loaded/default columns may no longer appear in compacted load-info
-        // metadata. Reconcile the actual inventory as well as the file diff.
-        std::vector<FieldId> excluded;
-        for (const auto& [field_id, column] : runtime.fields) {
-            if (!segment_load_info.HasFieldInSchema(field_id)) {
-                excluded.push_back(field_id);
-            }
-        }
-        for (auto field_id : excluded) {
+        for (const auto field_id : diff.schema_fields_to_drop) {
             DropFieldData(field_id, schema_snapshot, &runtime);
             DropFieldFromState(staged_state, field_id);
         }
-        for (const auto& entry : runtime.indexes.Entries()) {
-            if (is_text_registration(entry) &&
-                !segment_load_info.HasFieldInSchema(entry.key.field_id)) {
-                committer.RetireCacheIndexingLocked(
-                    runtime.indexes.Drop(entry.key));
-            }
+        for (const auto& key : diff.schema_text_indexes_to_drop) {
+            committer.RetireCacheIndexingLocked(runtime.indexes.Drop(key));
         }
     });
     BuildInterimIndexes(
@@ -9265,14 +10612,15 @@ ChunkedSegmentSealedImpl::ReopenSchemaLocked(milvus::OpContext* op_ctx,
     sch = new_local.BindManifestFields(sch);
     new_local.ReplaceSchemaForReopen(sch);
 
-    auto diff = current_mutable.ComputeDiff(new_local, sch, current);
+    const auto existing = LoadDiffInputState::Capture(current.get());
+    auto diff = current_mutable.ComputeDiffFromState(new_local, sch, existing);
     new_local.SetFieldsFilledWithDefault(
         current_mutable.GetDefaultFilledFieldsForNewInfo(new_local));
     // Populate manifest cache before publishing; readers do not take
     // reopen_mutex_.
     if (new_local.HasManifestPath() && sch->is_external_collection()) {
         CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::Reopen()");
-        (void)new_local.GetColumnGroups();
+        (void)new_local.LoadPlanningMetadata();
     }
     LOG_INFO(
         "Schema-only reopen segment {} with diff {}", id_, diff.ToString());
@@ -9285,9 +10633,11 @@ ChunkedSegmentSealedImpl::ReopenSchemaLocked(milvus::OpContext* op_ctx,
     staged->runtime = ToConstRuntimeState(next_runtime);
     staged->commit_ts = current->commit_ts;
     NormalizePublishedState(*staged);
-    StagedStateCommitter committer(*this, next_runtime.get(), staged.get());
-    PrepareLoadDiffForReopen(op_ctx, new_local, diff, sch, committer);
-    FinalizeLoadDiffForReopen(op_ctx, new_local, diff, sch, committer);
+    PrepareLoadActions(new_local, diff, sch, existing, current.get(), op_ctx);
+    StagedStateCommitter committer(
+        *this, current, next_runtime.get(), staged.get(), diff.pk_index_warmup);
+    StageLoadDiff(op_ctx, new_local, diff, sch, committer);
+    FinalizeLoadDiff(op_ctx, new_local, diff, sch, committer);
     new_local.CompactRuntimeInfoForManifest();
     auto published = std::make_shared<const SegmentLoadInfo>(new_local);
     auto delta = MakeStateDelta(sch,
@@ -9299,7 +10649,7 @@ ChunkedSegmentSealedImpl::ReopenSchemaLocked(milvus::OpContext* op_ctx,
     delta.published_binlog_index_ready_bitset =
         staged->published_binlog_index_ready_bitset.clone();
     delta.published_index_has_raw_data = staged->published_index_has_raw_data;
-    committer.Publish(current, delta, op_ctx, publish_mode);
+    committer.Publish(delta, op_ctx, publish_mode);
 
     LOG_INFO("Schema-only reopen segment {} done", id_);
 }
@@ -9358,7 +10708,9 @@ ChunkedSegmentSealedImpl::Reopen(
         }
     }
 
-    auto diff = current_mutable.ComputeDiff(new_local, target_schema, current);
+    const auto existing = LoadDiffInputState::Capture(current.get());
+    auto diff = current_mutable.ComputeDiffFromState(
+        new_local, target_schema, existing);
     new_local.SetFieldsFilledWithDefault(
         current_mutable.GetDefaultFilledFieldsForNewInfo(new_local));
     // Populate manifest cache before publishing; readers do not take
@@ -9366,7 +10718,7 @@ ChunkedSegmentSealedImpl::Reopen(
     if (new_local.HasManifestPath() &&
         target_schema->is_external_collection()) {
         CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::Reopen()");
-        (void)new_local.GetColumnGroups();
+        (void)new_local.LoadPlanningMetadata();
     }
     LOG_INFO("Reopen segment {} with diff {}", id_, diff.ToString());
 
@@ -9381,10 +10733,12 @@ ChunkedSegmentSealedImpl::Reopen(
     staged->runtime = ToConstRuntimeState(next_runtime);
     staged->commit_ts = current->commit_ts;
     NormalizePublishedState(*staged);
-    StagedStateCommitter committer(*this, next_runtime.get(), staged.get());
-    PrepareLoadDiffForReopen(op_ctx, new_local, diff, target_schema, committer);
-    FinalizeLoadDiffForReopen(
-        op_ctx, new_local, diff, target_schema, committer);
+    PrepareLoadActions(
+        new_local, diff, target_schema, existing, current.get(), op_ctx);
+    StagedStateCommitter committer(
+        *this, current, next_runtime.get(), staged.get(), diff.pk_index_warmup);
+    StageLoadDiff(op_ctx, new_local, diff, target_schema, committer);
+    FinalizeLoadDiff(op_ctx, new_local, diff, target_schema, committer);
     new_local.CompactRuntimeInfoForManifest();
     auto published = std::make_shared<const SegmentLoadInfo>(new_local);
     auto delta = MakeStateDelta(target_schema,
@@ -9396,9 +10750,100 @@ ChunkedSegmentSealedImpl::Reopen(
     delta.published_binlog_index_ready_bitset =
         staged->published_binlog_index_ready_bitset.clone();
     delta.published_index_has_raw_data = staged->published_index_has_raw_data;
-    committer.Publish(current, delta, op_ctx);
+    committer.Publish(delta, op_ctx);
 
     LOG_INFO("Reopen segment {} done", id_);
+}
+
+std::unique_ptr<ChunkedSegmentSealedImpl::PreparedLoadPlan>
+ChunkedSegmentSealedImpl::PrepareLoadPlan(
+    milvus::OpContext* op_ctx,
+    const proto::segcore::SegmentLoadInfo* target,
+    SealedFieldLayoutPtr fields,
+    ManifestFieldMetadata metadata) {
+    AssertInfo(target == nullptr || target->segmentid() == id_,
+               "load plan target belongs to another segment");
+    // Copy only metadata/readiness under the lock. Admission must not keep the
+    // published runtime alive, nor hold an update lock during metadata I/O.
+    std::weak_ptr<const PublishedSegmentState> base;
+    std::shared_ptr<const SegmentLoadInfo> current_info;
+    SealedFieldLayoutPtr current_fields;
+    LoadDiffInputState existing;
+    {
+        std::lock_guard<std::mutex> guard(reopen_mutex_);
+        const auto current = CapturePublishedState();
+        base = current;
+        current_info = current->load_info;
+        current_fields = current->fields;
+        existing = LoadDiffInputState::Capture(current.get());
+    }
+    CheckCancellation(op_ctx, id_, "PrepareLoadPlan");
+    if (!read_state_fork_ && fields &&
+        fields->get_schema_version() < current_fields->get_schema_version()) {
+        ThrowInfo(kCollectionSchemaVersionNotReady,
+                  "stale load plan schema for segment {}",
+                  id_);
+    }
+    auto [next, layout] = SegmentLoadInfo::PrepareForLoad(
+        target ? *target : current_info->GetProto(),
+        fields ? std::move(fields) : current_fields,
+        *current_info,
+        read_state_fork_,
+        std::move(metadata));
+    std::optional<SegmentLoadInfo> previous;
+    if (target) {
+        previous.emplace(*current_info);
+        previous->ResolveLegacyBinlogChildFields(current_fields, nullptr);
+    }
+    next.ResolveLegacyBinlogChildFields(layout,
+                                        previous ? &*previous : nullptr);
+    for (auto fid : current_info->GetCreatedTextIndexes()) {
+        if (field_exists_in_schema(layout, fid)) {
+            next.SetTextIndexCreated(fid);
+        }
+    }
+    if (!target) {
+        next.SetFieldsFilledWithDefault(
+            current_info->GetFieldsFilledWithDefault());
+    }
+    auto diff = target ? previous->ComputeDiffFromState(next, layout, existing)
+                       : next.GetLoadDiffFromState(layout, existing);
+    if (target) {
+        next.SetFieldsFilledWithDefault(
+            previous->GetDefaultFilledFieldsForNewInfo(next));
+    }
+    // Make manifest I/O explicit during planning, including external layouts.
+    next.LoadPlanningMetadata();
+    PrepareLoadActions(next, diff, layout, existing, base.lock().get(), op_ctx);
+    CheckCancellation(op_ctx, id_, "PrepareLoadPlan");
+    return std::make_unique<PreparedLoadPlan>(this,
+                                              std::move(base),
+                                              std::move(next),
+                                              std::move(layout),
+                                              std::move(diff));
+}
+
+bool
+ChunkedSegmentSealedImpl::ExecuteLoadPlan(milvus::OpContext* op_ctx,
+                                          PreparedLoadPlan& plan) {
+    milvus::monitor::SegmentLoadTiming timing;
+    std::lock_guard<std::mutex> guard(reopen_mutex_);
+    milvus::monitor::SegmentLoadTiming::SwitchTo(
+        &timing, milvus::monitor::SegmentLoadPhase::Prepare);
+    AssertInfo(plan.owner == this, "load plan belongs to another segment");
+    {
+        std::lock_guard lock(plan.action_mutex);
+        AssertInfo(!plan.consumed, "load plan has already been consumed");
+        plan.consumed = true;
+    }
+    CheckCancellation(op_ctx, id_, "ExecuteLoadPlan");
+    const auto current = CapturePublishedState();
+    if (plan.base.lock() != current) {
+        timing.End(true);
+        return false;
+    }
+    ApplyLoadDiff(op_ctx, plan.load_info, plan.diff, plan.fields, &timing);
+    return true;
 }
 
 void
@@ -9412,6 +10857,8 @@ ChunkedSegmentSealedImpl::ApplyLoadDiff(
         timing, milvus::monitor::SegmentLoadPhase::CloneState);
     auto current = CapturePublishedState();
     auto next_runtime = CloneMutableRuntimeResourceState();
+    InvalidateStaleStructElementOffsets(
+        current->fields, schema_snapshot, *next_runtime);
     auto staged = ClonePublishedState(current);
     staged->fields = schema_snapshot;
     staged->load_info =
@@ -9419,12 +10866,13 @@ ChunkedSegmentSealedImpl::ApplyLoadDiff(
     staged->runtime = ToConstRuntimeState(next_runtime);
     staged->commit_ts = current->commit_ts;
     NormalizePublishedState(*staged);
-    StagedStateCommitter committer(*this, next_runtime.get(), staged.get());
-    PrepareLoadDiffForReopen(
+    StagedStateCommitter committer(
+        *this, current, next_runtime.get(), staged.get(), diff.pk_index_warmup);
+    StageLoadDiff(
         op_ctx, segment_load_info, diff, schema_snapshot, committer, timing);
     milvus::monitor::SegmentLoadTiming::SwitchTo(
         timing, milvus::monitor::SegmentLoadPhase::Finalize);
-    FinalizeLoadDiffForReopen(
+    FinalizeLoadDiff(
         op_ctx, segment_load_info, diff, schema_snapshot, committer);
     milvus::monitor::SegmentLoadTiming::SwitchTo(
         timing, milvus::monitor::SegmentLoadPhase::Publish);
@@ -9439,14 +10887,7 @@ ChunkedSegmentSealedImpl::ApplyLoadDiff(
     delta.published_binlog_index_ready_bitset =
         staged->published_binlog_index_ready_bitset.clone();
     delta.published_index_has_raw_data = staged->published_index_has_raw_data;
-    committer.Publish(current, delta, op_ctx);
-}
-
-void
-ChunkedSegmentSealedImpl::ApplyLoadDiff(milvus::OpContext* op_ctx,
-                                        SegmentLoadInfo& segment_load_info,
-                                        LoadDiff& diff) {
-    ApplyLoadDiff(op_ctx, segment_load_info, diff, CaptureFieldLayout());
+    committer.Publish(delta, op_ctx);
 }
 
 void
@@ -9454,7 +10895,8 @@ ChunkedSegmentSealedImpl::fill_empty_field(
     const FieldMeta& field_meta,
     const SealedFieldLayoutPtr& schema_snapshot,
     const SegmentLoadInfo& segment_load_info,
-    RuntimeResourceState& runtime) {
+    RuntimeResourceState& runtime,
+    const FieldLoadPolicy& policy) {
     auto field_id = field_meta.get_id();
     auto data_type = field_meta.get_data_type();
     LOG_INFO(
@@ -9463,18 +10905,11 @@ ChunkedSegmentSealedImpl::fill_empty_field(
         data_type,
         field_id.get(),
         id_);
-    auto [field_has_setting, field_mmap_enabled] =
-        schema_snapshot->MmapEnabled(field_id);
-    auto is_vector = IsVectorDataType(field_meta.get_data_type());
-    auto& mmap_config = storage::MmapManager::GetInstance().GetMmapConfig();
-    auto writeback_mode = CreateMmapChunkWritebackMode(mmap_config);
-    bool global_use_mmap = is_vector ? mmap_config.GetVectorFieldEnableMmap()
-                                     : mmap_config.GetScalarFieldEnableMmap();
-    bool use_mmap = field_has_setting ? field_mmap_enabled : global_use_mmap;
-    auto mmap_dir_path =
-        milvus::storage::LocalChunkManagerSingleton::GetInstance()
-            .GetChunkManager()
-            ->GetRootPath();
+    const bool use_mmap = policy.enable_mmap;
+    const auto& mmap_dir_path = policy.mmap_dir_path;
+    const auto writeback_mode = policy.mmap_writeback
+                                    ? MmapChunkWritebackMode::FdatasyncOnFinish
+                                    : MmapChunkWritebackMode::Disabled;
     int64_t size = runtime.row_count;
     AssertInfo(size > 0, "Chunked Sealed segment must have more than 0 row");
     auto field_data_info = FieldDataInfo(field_id.get(),
@@ -9483,8 +10918,7 @@ ChunkedSegmentSealedImpl::fill_empty_field(
                                          false,
                                          segment_load_info.GetInsertChannel());
 
-    auto warmup_policy = resolve_field_data_warmup_policy(
-        field_id, segment_load_info, schema_snapshot);
+    const auto& warmup_policy = policy.warmup_policy;
     std::shared_ptr<const IStructElementOffsets> struct_offsets;
     if (auto name = field_meta.is_element_nullable()
                         ? GetStructNameForArrayField(field_meta)
@@ -9512,7 +10946,7 @@ ChunkedSegmentSealedImpl::fill_empty_field(
             field_meta,
             field_data_info,
             use_mmap,
-            mmap_config.GetMmapPopulate(),
+            policy.mmap_populate,
             warmup_policy,
             writeback_mode,
             struct_offsets);
@@ -9598,14 +11032,21 @@ ChunkedSegmentSealedImpl::FillDefaultValueFields(
 
     std::unordered_set<FieldId> fields_to_fill(field_ids.begin(),
                                                field_ids.end());
+    const auto builds = PlanStructOffsets(
+        schema_snapshot,
+        [&](FieldId id) { return fields_to_fill.contains(id); },
+        [&](const std::string& name) {
+            return target_runtime->struct_to_element_offsets.contains(name);
+        });
     BuildStructElementOffsets(*target_runtime,
                               schema_snapshot,
                               segment_load_info,
-                              fields_to_fill,
+                              builds,
                               nullptr,
                               {},
                               fields_to_fill);
 
+    // TODO(plan): Filter default fills using target readiness and index capabilities before execution.
     std::vector<FieldId> filled_fields;
     for (const auto& field_id : field_ids) {
         if (get_bit_if_present(visible_state.field_data_ready_bitset,
@@ -9620,8 +11061,17 @@ ChunkedSegmentSealedImpl::FillDefaultValueFields(
             continue;
         }
         const auto& field_meta = schema_snapshot->operator[](field_id);
-        fill_empty_field(
-            field_meta, schema_snapshot, segment_load_info, *target_runtime);
+        const auto policy = PrepareFieldLoadPolicy(
+            {field_id},
+            segment_load_info,
+            schema_snapshot,
+            storage::MmapManager::GetInstance().GetMmapConfig(),
+            false);
+        fill_empty_field(field_meta,
+                         schema_snapshot,
+                         segment_load_info,
+                         *target_runtime,
+                         policy);
         EnsureStructElementOffsetsForField(
             field_meta, target_runtime->row_count, *target_runtime);
         filled_fields.push_back(field_id);
@@ -9656,24 +11106,12 @@ ChunkedSegmentSealedImpl::FillDefaultValueFields(
     const std::vector<FieldId>& field_ids,
     const SegmentLoadInfo& segment_load_info,
     const SealedFieldLayoutPtr& schema_snapshot,
-    StagedStateCommitter& committer) {
-    const auto* staged_state = committer.staged_state();
-
+    StagedStateCommitter& committer,
+    const DefaultFieldLoadPolicies& policies) {
     std::vector<std::pair<FieldMeta, std::shared_ptr<ChunkStorage>>>
         fields_to_commit;
-    for (const auto& field_id : field_ids) {
-        if (get_bit_if_present(staged_state->field_data_ready_bitset,
-                               field_id)) {
-            continue;
-        }
-        if (get_bit_if_present(staged_state->index_ready_bitset, field_id) &&
-            HasIndexRawDataFromState(*staged_state, field_id)) {
-            continue;
-        }
-        if (schema_snapshot->is_function_output(field_id)) {
-            continue;
-        }
-
+    fields_to_commit.reserve(field_ids.size());
+    for (const auto field_id : field_ids) {
         const auto& field_meta = schema_snapshot->operator[](field_id);
         auto data_type = field_meta.get_data_type();
         LOG_INFO(
@@ -9682,20 +11120,12 @@ ChunkedSegmentSealedImpl::FillDefaultValueFields(
             data_type,
             field_id.get(),
             id_);
-        auto [field_has_setting, field_mmap_enabled] =
-            schema_snapshot->MmapEnabled(field_id);
-        auto is_vector = IsVectorDataType(field_meta.get_data_type());
-        auto& mmap_config = storage::MmapManager::GetInstance().GetMmapConfig();
-        auto writeback_mode = CreateMmapChunkWritebackMode(mmap_config);
-        bool global_use_mmap = is_vector
-                                   ? mmap_config.GetVectorFieldEnableMmap()
-                                   : mmap_config.GetScalarFieldEnableMmap();
-        bool use_mmap =
-            field_has_setting ? field_mmap_enabled : global_use_mmap;
-        auto mmap_dir_path =
-            milvus::storage::LocalChunkManagerSingleton::GetInstance()
-                .GetChunkManager()
-                ->GetRootPath();
+        const auto& policy = policies.at(field_id);
+        const bool use_mmap = policy.enable_mmap;
+        const auto& mmap_dir_path = policy.mmap_dir_path;
+        const auto writeback_mode =
+            policy.mmap_writeback ? MmapChunkWritebackMode::FdatasyncOnFinish
+                                  : MmapChunkWritebackMode::Disabled;
         int64_t size = committer.runtime()->row_count;
         AssertInfo(size > 0,
                    "Chunked Sealed segment must have more than 0 row");
@@ -9706,8 +11136,7 @@ ChunkedSegmentSealedImpl::FillDefaultValueFields(
                           false,
                           segment_load_info.GetInsertChannel());
 
-        auto warmup_policy = resolve_field_data_warmup_policy(
-            field_id, segment_load_info, schema_snapshot);
+        const auto& warmup_policy = policy.warmup_policy;
         std::shared_ptr<const IStructElementOffsets> struct_offsets;
         if (auto name = field_meta.is_element_nullable()
                             ? GetStructNameForArrayField(field_meta)
@@ -9736,7 +11165,7 @@ ChunkedSegmentSealedImpl::FillDefaultValueFields(
                 field_meta,
                 field_data_info,
                 use_mmap,
-                mmap_config.GetMmapPopulate(),
+                policy.mmap_populate,
                 warmup_policy,
                 writeback_mode,
                 struct_offsets);
@@ -9751,36 +11180,27 @@ ChunkedSegmentSealedImpl::FillDefaultValueFields(
         return;
     }
 
-    committer.Commit([&](RuntimeResourceState& runtime,
-                         PublishedSegmentState&) {
-        for (auto& [field_meta, column] : fields_to_commit) {
-            auto field_id = field_meta.get_id();
-            runtime.fields.emplace(field_id, std::move(column));
-            auto [field_has_setting, field_mmap_enabled] =
-                schema_snapshot->MmapEnabled(field_id);
-            auto is_vector = IsVectorDataType(field_meta.get_data_type());
-            auto& mmap_config =
-                storage::MmapManager::GetInstance().GetMmapConfig();
-            bool global_use_mmap = is_vector
-                                       ? mmap_config.GetVectorFieldEnableMmap()
-                                       : mmap_config.GetScalarFieldEnableMmap();
-            bool use_mmap =
-                field_has_setting ? field_mmap_enabled : global_use_mmap;
-            if (use_mmap) {
-                runtime.mmap_field_ids.insert(field_id);
-            } else {
-                runtime.mmap_field_ids.erase(field_id);
+    committer.Commit(
+        [&](RuntimeResourceState& runtime, PublishedSegmentState&) {
+            for (auto& [field_meta, column] : fields_to_commit) {
+                auto field_id = field_meta.get_id();
+                runtime.fields.emplace(field_id, std::move(column));
+                const bool use_mmap = policies.at(field_id).enable_mmap;
+                if (use_mmap) {
+                    runtime.mmap_field_ids.insert(field_id);
+                } else {
+                    runtime.mmap_field_ids.erase(field_id);
+                }
+                EnsureStructElementOffsetsForField(
+                    field_meta, runtime.row_count, runtime);
+                LOG_INFO(
+                    "fill empty field {} (data type {}) for growing segment {} "
+                    "done",
+                    field_meta.get_data_type(),
+                    field_id.get(),
+                    id_);
             }
-            EnsureStructElementOffsetsForField(
-                field_meta, runtime.row_count, runtime);
-            LOG_INFO(
-                "fill empty field {} (data type {}) for growing segment {} "
-                "done",
-                field_meta.get_data_type(),
-                field_id.get(),
-                id_);
-        }
-    });
+        });
 }
 
 std::shared_ptr<milvus::exec::SimpleGeometryCache>
@@ -10026,122 +11446,10 @@ ChunkedSegmentSealedImpl::InitTextLobPaths(
     });
 }
 
-void
-ChunkedSegmentSealedImpl::LoadColumnGroups(
-    const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
-    const std::shared_ptr<const milvus_storage::api::Properties>& properties,
-    const std::vector<std::pair<int, std::vector<FieldId>>>& eager_cg_field_ids,
-    const std::vector<std::pair<int, std::vector<FieldId>>>& lazy_cg_field_ids,
-    const std::vector<VortexColumnGroupLocalFormat>& local_formats,
-    const SegmentLoadInfo& segment_load_info,
-    const SealedFieldLayoutPtr& schema_snapshot,
-    milvus::OpContext* op_ctx,
-    bool is_replace,
-    StagedStateCommitter& committer) {
-    milvus::monitor::QueryStageTimer batch_timer(
-        milvus::monitor::QueryStage::LoadColumnGroupsBatch);
-    const auto reader = committer.runtime()->reader;
-    std::vector<ManifestLoadTask> tasks;
-    const auto task_count =
-        eager_cg_field_ids.size() + lazy_cg_field_ids.size();
-    tasks.reserve(task_count);
-    std::vector<ManifestLoadTask> vortex_tasks;
-    vortex_tasks.reserve(task_count);
-    auto add_task = [&](int cg_index,
-                        const std::vector<FieldId>& field_ids,
-                        bool eager_load) {
-        const bool use_vortex =
-            local_formats.at(cg_index) == VortexColumnGroupLocalFormat::Vortex;
-        auto task = ManifestLoadTask{
-            cg_index, field_ids, eager_load, use_vortex, {}, {}};
-        if (use_vortex) {
-            vortex_tasks.emplace_back(std::move(task));
-        } else {
-            tasks.emplace_back(std::move(task));
-        }
-    };
-    for (const auto& [cg_index, field_ids] : eager_cg_field_ids) {
-        add_task(cg_index, field_ids, /*eager_load=*/true);
-    }
-    for (const auto& [cg_index, field_ids] : lazy_cg_field_ids) {
-        add_task(cg_index, field_ids, /*eager_load=*/false);
-    }
-    const bool enable_async_load = milvus::storage::LoadAsyncReadEnabled();
-    tasks = PrepareManifestLoadTasks(reader,
-                                     schema_snapshot,
-                                     segment_load_info,
-                                     op_ctx,
-                                     enable_async_load,
-                                     std::move(tasks));
-    tasks.reserve(tasks.size() + vortex_tasks.size());
-    for (auto& task : vortex_tasks) {
-        tasks.emplace_back(std::move(task));
-    }
-
-    auto pool = ThreadPools::GetMiddleLoadExecutor(
-        op_ctx, segment_load_info.GetPriority());
-    std::vector<folly::SemiFuture<folly::Unit>> load_group_futures;
-    load_group_futures.reserve(tasks.size());
-    for (auto& task : tasks) {
-        const auto submitted = milvus::monitor::QueryStageClock::now();
-        auto future =
-            folly::via(
-                pool.get(),
-                [this,
-                 submitted,
-                 column_groups,
-                 properties,
-                 cg_index = task.column_group_index,
-                 field_ids = std::move(task.field_ids),
-                 size_estimate_state = std::move(task.size_estimate_state),
-                 lazy_materialization = task.lazy_materialization,
-                 enable_async_load,
-                 preopened_chunk_reader =
-                     std::move(task.preopened_chunk_reader),
-                 &segment_load_info,
-                 schema_snapshot,
-                 eager_load = task.eager_load,
-                 use_vortex = task.use_vortex,
-                 op_ctx,
-                 is_replace,
-                 &committer]() mutable {
-                    milvus::monitor::QueryStageTaskTimer task_timer(
-                        milvus::monitor::QueryStage::LoadColumnGroupQueue,
-                        milvus::monitor::QueryStage::LoadColumnGroupRun,
-                        submitted);
-                    CheckCancellation(
-                        op_ctx,
-                        id_,
-                        cg_index,
-                        "ChunkedSegmentSealedImpl::LoadColumnGroup()");
-                    LoadColumnGroup(column_groups,
-                                    properties,
-                                    cg_index,
-                                    field_ids,
-                                    segment_load_info,
-                                    schema_snapshot,
-                                    eager_load,
-                                    op_ctx,
-                                    is_replace,
-                                    committer,
-                                    std::move(size_estimate_state),
-                                    std::move(preopened_chunk_reader),
-                                    enable_async_load,
-                                    lazy_materialization,
-                                    use_vortex);
-                })
-                .semi();
-        load_group_futures.emplace_back(std::move(future));
-    }
-    milvus::monitor::QueryStageTimer wait_timer(
-        milvus::monitor::QueryStage::LoadColumnGroupsWait);
-    storage::WaitAllFutures(load_group_futures);
-}
-
 std::vector<VortexColumnGroupLocalFormat>
-ChunkedSegmentSealedImpl::ResolveVortexColumnGroupLocalFormats(
+ResolveVortexColumnGroupLocalFormats(
     const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
-    const SealedFieldLayoutPtr& schema_snapshot) const {
+    const SealedFieldLayoutPtr& schema_snapshot) {
     const auto primary_field_id = schema_snapshot->get_primary_field_id();
     const auto primary_column =
         primary_field_id.has_value()
@@ -10151,6 +11459,9 @@ ChunkedSegmentSealedImpl::ResolveVortexColumnGroupLocalFormats(
         column_groups->size(), VortexColumnGroupLocalFormat::Default);
     for (size_t i = 0; i < column_groups->size(); ++i) {
         const auto& column_group = column_groups->at(i);
+        if (!column_group) {
+            continue;
+        }
         if (primary_field_id.has_value() &&
             std::find(column_group->columns.begin(),
                       column_group->columns.end(),
@@ -10178,17 +11489,17 @@ void
 ChunkedSegmentSealedImpl::LoadVortexColumnGroup(
     const std::shared_ptr<milvus_storage::api::ColumnGroup>& column_group,
     const std::shared_ptr<const milvus_storage::api::Properties>& properties,
-    int64_t index,
-    const std::vector<FieldId>& milvus_field_ids,
-    const std::unordered_map<FieldId, FieldMeta>& field_metas,
+    const ManifestLoadTask& task,
     const SegmentLoadInfo& segment_load_info,
     const SealedFieldLayoutPtr& schema_snapshot,
-    bool eager_load,
-    const std::string& aggregated_warmup_policy,
-    bool use_mmap,
     milvus::OpContext* op_ctx,
     bool is_replace,
     StagedStateCommitter& committer) {
+    const auto index = task.action.group_id;
+    const auto& milvus_field_ids = task.action.field_ids;
+    const auto& field_metas = task.field_metas;
+    const auto& policy = task.action.policy.fields;
+    const bool use_mmap = policy.enable_mmap;
     for (const auto& field_id : milvus_field_ids) {
         const auto& field_meta = field_metas.at(field_id);
         AssertInfo(!SystemProperty::Instance().IsSystem(field_id),
@@ -10213,42 +11524,24 @@ ChunkedSegmentSealedImpl::LoadVortexColumnGroup(
                   get_segment_id());
     }
 
-    std::vector<VortexColumnGroup::FileInfo> vortex_files;
-    vortex_files.reserve(column_group->files.size());
-    for (const auto& file : column_group->files) {
-        vortex_files.emplace_back(VortexColumnGroup::FileInfo{
-            file.path,
-            file.start_index,
-            file.end_index,
-            file.Get<uint64_t>(milvus_storage::api::kPropertyFileSize, 0),
-            file.Get<uint64_t>(milvus_storage::api::kPropertyFooterSize, 0)});
+    std::shared_ptr<VortexColumnGroup> vortex_column_group;
+    if (const auto& source = task.action.policy.reuse_vortex) {
+        const auto& previous =
+            committer.previous()->runtime->fields.at(source->group_key);
+        vortex_column_group =
+            static_cast<const VortexColumn&>(*previous).Group().Reproject(
+                milvus_field_ids.size());
+    } else {
+        vortex_column_group = std::make_shared<VortexColumnGroup>(
+            column_group->files,
+            properties,
+            column_group->columns,
+            milvus_field_ids.size(),
+            getCacheWarmupPolicy(
+                policy.warmup_policy, false, false, task.eager_load),
+            op_ctx,
+            VortexOptions(get_segment_id(), index, policy));
     }
-
-    auto group_cache_warmup_policy =
-        getCacheWarmupPolicy(aggregated_warmup_policy,
-                             /*is_vector=*/false,
-                             /*is_index=*/false,
-                             /*in_load_list=*/eager_load);
-    VortexColumnGroup::Options vortex_options;
-    if (use_mmap) {
-        auto& mmap_config = storage::MmapManager::GetInstance().GetMmapConfig();
-        vortex_options.sparse_file_backing = SparseVortexFileBacking::Mmap;
-        vortex_options.mmap_populate = mmap_config.GetMmapPopulate();
-        vortex_options.mmap_dir_path =
-            milvus::storage::LocalChunkManagerSingleton::GetInstance()
-                .GetChunkManager()
-                ->GetRootPath();
-        vortex_options.segment_id = get_segment_id();
-        vortex_options.column_group_index = index;
-    }
-    auto vortex_column_group =
-        std::make_shared<VortexColumnGroup>(vortex_files,
-                                            properties,
-                                            column_group->columns,
-                                            milvus_field_ids.size(),
-                                            group_cache_warmup_policy,
-                                            op_ctx,
-                                            std::move(vortex_options));
 
     const auto expected_num_rows = segment_load_info.GetNumOfRows();
     if (vortex_column_group->num_rows() != expected_num_rows) {
@@ -10262,8 +11555,8 @@ ChunkedSegmentSealedImpl::LoadVortexColumnGroup(
     }
 
     // Vortex keeps the physical files instead of materializing decoded field
-    // buffers. Attribute the group file bytes across its logical columns so
-    // additive segment accounting still counts the shared files once.
+    // buffers. Give each projected column a share; the segment separately
+    // charges the physical group while any non-mmap proxy retains it.
     // TODO(local-format): Storage does not yet expose per-field decoded
     // logical sizes. Add that metadata as a separate estimate for retrieve
     // guards; keep DataByteSize as attributed physical file bytes.
@@ -10274,6 +11567,8 @@ ChunkedSegmentSealedImpl::LoadVortexColumnGroup(
     const auto data_byte_size_remainder =
         vortex_group_file_size % vortex_group_field_count;
 
+    std::vector<FieldBinding> bindings;
+    bindings.reserve(milvus_field_ids.size());
     for (size_t field_index = 0; field_index < milvus_field_ids.size();
          ++field_index) {
         const auto field_id = milvus_field_ids[field_index];
@@ -10281,25 +11576,27 @@ ChunkedSegmentSealedImpl::LoadVortexColumnGroup(
         const auto data_byte_size =
             base_data_byte_size +
             (field_index < data_byte_size_remainder ? 1 : 0);
-        auto column = std::make_shared<VortexColumn>(
-            field_id,
-            field_meta,
-            schema_snapshot->get_storage_column_name(field_id),
-            properties,
-            vortex_column_group,
-            data_byte_size);
-        load_field_data_common(field_id,
-                               column,
-                               expected_num_rows,
-                               field_meta.get_data_type(),
-                               use_mmap,
-                               true,
-                               segment_load_info,
-                               schema_snapshot,
-                               op_ctx,
-                               is_replace,
-                               committer);
+        auto physical_name = schema_snapshot->get_storage_column_name(field_id);
+        const bool from_struct_parent =
+            schema_snapshot->is_external_collection() &&
+            schema_snapshot->IsOrdinaryExternalStruct(physical_name);
+        auto column = std::make_shared<VortexColumn>(field_id,
+                                                     field_meta,
+                                                     std::move(physical_name),
+                                                     vortex_column_group,
+                                                     data_byte_size,
+                                                     from_struct_parent,
+                                                     op_ctx);
+        bindings.push_back({field_meta, std::move(column)});
     }
+    load_field_data_common(bindings,
+                           expected_num_rows,
+                           use_mmap,
+                           segment_load_info,
+                           schema_snapshot,
+                           op_ctx,
+                           is_replace,
+                           committer);
 
     LOG_INFO(
         "[StorageV3] segment {} loaded vortex column group {} with {} fields "
@@ -10314,89 +11611,46 @@ void
 ChunkedSegmentSealedImpl::LoadColumnGroup(
     const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
     const std::shared_ptr<const milvus_storage::api::Properties>& properties,
-    int64_t index,
-    const std::vector<FieldId>& milvus_field_ids,
     const SegmentLoadInfo& segment_load_info,
     const SealedFieldLayoutPtr& schema_snapshot,
-    bool eager_load,
     milvus::OpContext* op_ctx,
     bool is_replace,
     StagedStateCommitter& committer,
-    std::shared_ptr<ColumnSizeEstimateState> size_estimate_state,
-    storagev2translator::ChunkReaderPtr preopened_chunk_reader,
-    const bool enable_async_load,
-    bool lazy_materialization,
-    bool use_vortex) {
-    AssertInfo(index < column_groups->size(),
-               "load column group index out of range");
-    AssertInfo(!milvus_field_ids.empty(),
-               "load column group with empty field list");
-    auto column_group = column_groups->at(index);
+    bool enable_async_load,
+    ManifestLoadTask task) {
+    const auto index = task.action.group_id;
+    const auto& milvus_field_ids = task.action.field_ids;
+    const auto& field_metas = task.field_metas;
+    const auto column_group = column_groups->at(index);
+    const auto& policy = task.action.policy.fields;
+    const bool use_mmap = policy.enable_mmap;
 
-    for (const auto& field_id : milvus_field_ids) {
-        AssertInfo(field_exists_in_schema(schema_snapshot, field_id),
-                   "field {} not found in schema when loading column group",
-                   field_id.get());
-    }
-
-    auto field_metas = schema_snapshot->get_field_metas(milvus_field_ids);
-    const auto aggregated_warmup_policy =
-        resolve_field_data_group_warmup_policy(
-            field_metas, segment_load_info, schema_snapshot);
-
-    bool is_vector = false;
-    bool has_mmap_setting = false;
-    bool mmap_enabled = false;
-    for (auto& [field_id, field_meta] : field_metas) {
-        if (IsVectorDataType(field_meta.get_data_type())) {
-            is_vector = true;
-        }
-        auto [field_has_setting, field_mmap_enabled] =
-            schema_snapshot->MmapEnabled(field_id);
-        has_mmap_setting = has_mmap_setting || field_has_setting;
-        mmap_enabled = mmap_enabled || field_mmap_enabled;
-    }
-
-    auto& mmap_config = storage::MmapManager::GetInstance().GetMmapConfig();
-    const bool global_use_mmap = is_vector
-                                     ? mmap_config.GetVectorFieldEnableMmap()
-                                     : mmap_config.GetScalarFieldEnableMmap();
-    const bool use_mmap = has_mmap_setting ? mmap_enabled : global_use_mmap;
-
-    if (use_vortex) {
+    if (task.use_vortex) {
         LoadVortexColumnGroup(column_group,
                               properties,
-                              index,
-                              milvus_field_ids,
-                              field_metas,
+                              task,
                               segment_load_info,
                               schema_snapshot,
-                              eager_load,
-                              aggregated_warmup_policy,
-                              use_mmap,
                               op_ctx,
                               is_replace,
                               committer);
         return;
     }
 
-    const auto writeback_mode = CreateMmapChunkWritebackMode(mmap_config);
-    if (lazy_materialization) {
+    const auto writeback_mode = policy.mmap_writeback
+                                    ? MmapChunkWritebackMode::FdatasyncOnFinish
+                                    : MmapChunkWritebackMode::Disabled;
+    if (task.action.policy.lazy_materialization) {
         const std::shared_ptr<const std::vector<std::string>>
             column_group_columns(column_group, &column_group->columns);
-        LoadLazyColumnGroup(committer.runtime()->reader,
-                            index,
-                            column_group_columns,
-                            milvus_field_ids,
-                            field_metas,
-                            segment_load_info,
-                            schema_snapshot,
-                            enable_async_load,
-                            use_mmap,
-                            is_replace,
-                            op_ctx,
-                            committer,
-                            size_estimate_state);
+        AttachLazyColumnGroup(committer.runtime()->reader,
+                              column_group_columns,
+                              task,
+                              segment_load_info,
+                              schema_snapshot,
+                              enable_async_load,
+                              is_replace,
+                              committer);
         return;
     }
 
@@ -10406,7 +11660,7 @@ ChunkedSegmentSealedImpl::LoadColumnGroup(
         GetStructProjections(schema_snapshot, field_metas);
     auto physical_column_field_ids = GetStorageColumnFieldIds(
         schema_snapshot, milvus_field_ids, struct_projections);
-    auto chunk_reader = std::move(preopened_chunk_reader);
+    auto chunk_reader = std::move(task.preopened_chunk_reader);
     if (chunk_reader == nullptr) {
         const auto reader = committer.runtime()->reader;
         AssertInfo(reader != nullptr,
@@ -10419,20 +11673,17 @@ ChunkedSegmentSealedImpl::LoadColumnGroup(
 
     std::optional<storagev2translator::ColumnSizeEstimateResult>
         column_size_estimate;
-    if (size_estimate_state != nullptr) {
-        column_size_estimate = size_estimate_state->Get(*chunk_reader);
+    if (task.size_estimate_state != nullptr) {
+        column_size_estimate = task.size_estimate_state->Get(*chunk_reader);
     }
 
     LOG_INFO("[StorageV2] segment {} loads manifest cg index {}",
              this->get_segment_id(),
              index);
-    const auto mmap_dir_path =
-        milvus::storage::LocalChunkManagerSingleton::GetInstance()
-            .GetChunkManager()
-            ->GetRootPath();
+    const auto& mmap_dir_path = policy.mmap_dir_path;
 
     std::string cache_key_suffix;
-    if (!eager_load) {
+    if (!task.eager_load) {
         cache_key_suffix = std::to_string(milvus_field_ids.front().get());
     }
 
@@ -10447,12 +11698,12 @@ ChunkedSegmentSealedImpl::LoadColumnGroup(
             column_group->columns,
             *needed_columns,
             use_mmap,
-            mmap_config.GetMmapPopulate(),
+            policy.mmap_populate,
             mmap_dir_path,
             milvus_field_ids.size(),
             segment_load_info.GetPriority(),
-            eager_load,
-            aggregated_warmup_policy,
+            task.eager_load,
+            policy.warmup_policy,
             cache_key_suffix,
             segment_load_info.GetEstimatedBytesPerRow(),
             segment_load_info.GetInsertChannel(),
@@ -10462,74 +11713,111 @@ ChunkedSegmentSealedImpl::LoadColumnGroup(
             std::move(struct_projections));
     const auto chunked_column_group =
         std::make_shared<ChunkedColumnGroup>(std::move(translator), op_ctx);
+    const auto num_rows = segment_load_info.GetNumOfRows();
+    if (chunked_column_group->NumRows() != num_rows) {
+        ThrowInfo(ErrorCode::DataFormatBroken,
+                  "column group {} rows {} does not match segment {} manifest "
+                  "rows {}",
+                  index,
+                  chunked_column_group->NumRows(),
+                  get_segment_id(),
+                  num_rows);
+    }
 
-    for (const auto& field_id : milvus_field_ids) {
+    BindRawColumnGroup(chunked_column_group,
+                       milvus_field_ids,
+                       field_metas,
+                       num_rows,
+                       use_mmap,
+                       policy.timestamp_warmup_policy,
+                       segment_load_info,
+                       schema_snapshot,
+                       op_ctx,
+                       is_replace,
+                       committer);
+}
+
+void
+ChunkedSegmentSealedImpl::BindRawColumnGroup(
+    const std::shared_ptr<ChunkedColumnGroup>& group,
+    const std::vector<FieldId>& field_ids,
+    const std::unordered_map<FieldId, FieldMeta>& field_metas,
+    size_t num_rows,
+    bool enable_mmap,
+    const std::string& timestamp_warmup,
+    const SegmentLoadInfo& segment_load_info,
+    const SealedFieldLayoutPtr& schema_snapshot,
+    milvus::OpContext* op_ctx,
+    bool is_replace,
+    StagedStateCommitter& committer) {
+    // The proxies retain the group even when commit_ts overrides its timestamps.
+    std::vector<FieldBinding> bindings;
+    bindings.reserve(field_ids.size());
+    std::shared_ptr<ProxyChunkColumn> timestamp_column;
+    for (const auto field_id : field_ids) {
         const auto& field_meta = field_metas.at(field_id);
-        const auto column = std::make_shared<ProxyChunkColumn>(
-            chunked_column_group, field_id, field_meta);
-        const auto data_type = field_meta.get_data_type();
-        load_field_data_common(field_id,
-                               column,
-                               segment_load_info.GetNumOfRows(),
-                               data_type,
-                               use_mmap,
-                               true,
-                               segment_load_info,
-                               schema_snapshot,
-                               op_ctx,
-                               is_replace,
-                               committer);
+        auto column =
+            std::make_shared<ProxyChunkColumn>(group, field_id, field_meta);
         if (field_id == TimestampFieldID) {
-            int64_t num_rows = segment_load_info.GetNumOfRows();
-            if (commit_ts_ != 0) {
-                std::vector<Timestamp> ts(num_rows, commit_ts_);
-                auto timestamp_index = std::make_shared<const TimestampIndex>(
-                    BuildTimestampIndex(ts.data(), num_rows));
-                auto timestamp_data = std::make_shared<TimestampData>();
-                timestamp_data->InitFromOwnedData(std::move(ts));
-                committer.Commit([&committer,
-                                  timestamp_data = std::move(timestamp_data),
-                                  timestamp_index = std::move(timestamp_index),
-                                  num_rows](RuntimeResourceState& runtime,
-                                            PublishedSegmentState&) mutable {
-                    runtime.timestamps = std::move(timestamp_data);
-                    runtime.timestamp_index = std::move(timestamp_index);
-                    runtime.timestamp_index_slot.reset();
-                    committer.StageMemorySizeDeltaLocked(sizeof(Timestamp) *
-                                                         num_rows);
-                });
-            } else {
-                std::unique_ptr<cachinglayer::Translator<
-                    storagev2translator::TimestampIndexCell>>
-                    translator = std::make_unique<
-                        storagev2translator::TimestampIndexTranslator>(
-                        id_, column, num_rows, "");
-                auto slot =
-                    cachinglayer::Manager::GetInstance().CreateCacheSlot(
-                        std::move(translator));
-                auto cell_holder =
-                    cachinglayer::SemiInlineGet(slot->PinCells(nullptr, {0}));
-                auto* cell = cell_holder->get_cell_of(0);
-                AssertInfo(cell != nullptr,
-                           "timestamp index cache is corrupted, segment {}",
-                           id_);
-
-                auto timestamps = std::make_shared<TimestampData>();
-                auto pins = column->GetAllChunks(nullptr);
-                timestamps->InitFromPinnedChunks(column, std::move(pins));
-                auto timestamp_index = std::make_shared<const TimestampIndex>(
-                    cell->timestamp_index());
-                committer.Commit(
-                    [timestamps = std::move(timestamps),
-                     timestamp_index = std::move(timestamp_index),
-                     slot = std::move(slot)](RuntimeResourceState& runtime,
-                                             PublishedSegmentState&) mutable {
-                        runtime.timestamps = std::move(timestamps);
-                        runtime.timestamp_index = std::move(timestamp_index);
-                        runtime.timestamp_index_slot = std::move(slot);
-                    });
-            }
+            timestamp_column = column;
         }
+        bindings.push_back({field_meta, std::move(column)});
+    }
+    load_field_data_common(bindings,
+                           num_rows,
+                           enable_mmap,
+                           segment_load_info,
+                           schema_snapshot,
+                           op_ctx,
+                           is_replace,
+                           committer);
+    if (!timestamp_column) {
+        return;
+    }
+    CheckCancellation(
+        op_ctx, id_, "ChunkedSegmentSealedImpl::BindRawColumnGroup()");
+    if (commit_ts_ != 0) {
+        auto timestamp_index = std::make_shared<const TimestampIndex>(
+            TimestampIndex::Constant(num_rows, commit_ts_));
+        auto timestamp_data = std::make_shared<TimestampData>();
+        timestamp_data->InitConstant(num_rows, commit_ts_);
+        committer.Commit(
+            [timestamp_data = std::move(timestamp_data),
+             timestamp_index = std::move(timestamp_index)](
+                RuntimeResourceState& runtime, PublishedSegmentState&) mutable {
+                runtime.timestamps = std::move(timestamp_data);
+                runtime.timestamp_index = std::move(timestamp_index);
+                runtime.timestamp_index_slot.reset();
+            });
+    } else {
+        std::unique_ptr<
+            cachinglayer::Translator<storagev2translator::TimestampIndexCell>>
+            translator =
+                std::make_unique<storagev2translator::TimestampIndexTranslator>(
+                    id_, timestamp_column, num_rows, timestamp_warmup);
+        auto slot = cachinglayer::Manager::GetInstance().CreateCacheSlot(
+            std::move(translator), op_ctx);
+        auto cell_holder =
+            cachinglayer::SemiInlineGet(slot->PinCells(op_ctx, {0}));
+        auto* cell = cell_holder->get_cell_of(0);
+        AssertInfo(cell != nullptr,
+                   "timestamp index cache is corrupted, segment {}",
+                   id_);
+
+        auto timestamps = std::make_shared<TimestampData>();
+        auto pins = timestamp_column->GetAllChunks(op_ctx);
+        timestamps->InitFromPinnedChunks(timestamp_column, std::move(pins));
+        auto timestamp_index =
+            std::make_shared<const TimestampIndex>(cell->timestamp_index());
+        committer.Commit(
+            [timestamps = std::move(timestamps),
+             timestamp_index = std::move(timestamp_index),
+             slot = std::move(slot)](RuntimeResourceState& runtime,
+                                     PublishedSegmentState&) mutable {
+                runtime.timestamps = std::move(timestamps);
+                runtime.timestamp_index = std::move(timestamp_index);
+                runtime.timestamp_index_slot = std::move(slot);
+            });
     }
 }
 
@@ -10546,9 +11834,7 @@ ChunkedSegmentSealedImpl::StagedStateCommitter::StageTextIndexDropLocked(
 void
 ChunkedSegmentSealedImpl::LoadBatchTextIndexes(
     milvus::OpContext* op_ctx,
-    std::unordered_map<FieldId,
-                       std::shared_ptr<proto::indexcgo::LoadTextIndexInfo>>&
-        text_indexes_to_load,
+    std::unordered_map<FieldId, PreparedTextIndexLoad>& text_indexes_to_load,
     const SealedFieldLayoutPtr& schema_snapshot,
     const SegmentLoadInfo& segment_load_info,
     StagedStateCommitter& committer) {
@@ -10663,8 +11949,7 @@ ChunkedSegmentSealedImpl::LoadBatchIndexes(
                             field_id.get(),
                             load_index_info_ptr->index_files.size());
 
-                        if (CanLazyCreateSealedIndexSlot(
-                                *load_index_info_ptr)) {
+                        if (load_index_info_ptr->use_lazy_slot) {
                             PrepareLazySealedIndexSlot(*load_index_info_ptr);
                         } else {
                             LoadIndexData(
@@ -10706,16 +11991,10 @@ ChunkedSegmentSealedImpl::LoadBatchFieldData(
     milvus::OpContext* op_ctx,
     bool is_replace,
     StagedStateCommitter& committer,
-    const std::unordered_set<FieldId>& skip_raw_fields) {
+    const BinlogLoadPolicies& policies) {
     LOG_INFO("Loading field binlog for {} fields in segment {}",
              field_binlog_to_load.size(),
              id_);
-
-    // When the flag is on, the loader must keep the column resident alongside
-    // the index so bulk_subscript can serve retrieve from field data.
-    auto prefer_field_data =
-        SegcoreConfig::default_config()
-            .get_prefer_field_data_when_index_has_raw_data();
 
     std::vector<std::pair<FieldId, LoadFieldDataInfo>> field_data_to_load;
     field_data_to_load.reserve(field_binlog_to_load.size());
@@ -10725,53 +12004,14 @@ ChunkedSegmentSealedImpl::LoadBatchFieldData(
             segment_load_info.GetStorageVersion();
         load_field_data_info.load_priority = segment_load_info.GetPriority();
         load_field_data_info.shard = segment_load_info.GetInsertChannel();
-        auto fields_to_load = field_ids;
-        AssertInfo(!fields_to_load.empty(),
-                   "load field data with empty field list");
-        for (const auto& field_id : fields_to_load) {
+        for (const auto& field_id : field_ids) {
             AssertInfo(field_exists_in_schema(schema_snapshot, field_id),
                        "field {} not found in schema when loading field data",
                        field_id.get());
         }
 
-        bool skip_group_raw_data = true;
-        bool has_mmap_setting = false;
-        bool mmap_enabled = false;
-        bool is_vector = false;
-
-        std::string aggregated_warmup_policy;
-        for (const auto& child_field_id : fields_to_load) {
-            if (schema_snapshot->has_field(child_field_id) &&
-                IsVectorDataType(
-                    (*schema_snapshot)[child_field_id].get_data_type())) {
-                is_vector = true;
-            }
-
-            // if field has mmap setting, use it
-            // - mmap setting at collection level, then all field are the same
-            // - mmap setting at field level, we define that as long as one field shall be mmap, then whole group shall be mmaped
-            auto [field_has_setting, field_mmap_enabled] =
-                schema_snapshot->MmapEnabled(child_field_id);
-            has_mmap_setting = has_mmap_setting || field_has_setting;
-            mmap_enabled = mmap_enabled || field_mmap_enabled;
-
-            skip_group_raw_data =
-                skip_group_raw_data && skip_raw_fields.contains(child_field_id);
-
-            AccumulateWarmupPolicyForGroup(
-                resolve_field_data_warmup_policy(
-                    child_field_id, segment_load_info, schema_snapshot),
-                aggregated_warmup_policy);
-        }
-
-        auto group_id = field_binlog.fieldid();
-        if (skip_group_raw_data && !prefer_field_data) {
-            LOG_INFO(
-                "Indexes allow skipping raw field data for segment {} group {}",
-                id_,
-                group_id);
-            continue;
-        }
+        const auto& policy = policies.at(field_ids);
+        const auto group_id = field_binlog.fieldid();
 
         // Build FieldBinlogInfo
         FieldBinlogInfo field_binlog_info;
@@ -10796,16 +12036,7 @@ ChunkedSegmentSealedImpl::LoadBatchFieldData(
                        field_binlog_info.child_field_ids.begin(),
                        [](FieldId field_id) { return field_id.get(); });
 
-        auto& mmap_config = storage::MmapManager::GetInstance().GetMmapConfig();
-        auto global_use_mmap = is_vector
-                                   ? mmap_config.GetVectorFieldEnableMmap()
-                                   : mmap_config.GetScalarFieldEnableMmap();
-        field_binlog_info.enable_mmap =
-            has_mmap_setting ? mmap_enabled : global_use_mmap;
-
-        // Determine group warmup policy: use per-field settings if any,
-        // otherwise fall back to global warmup policy
-        field_binlog_info.warmup_policy = aggregated_warmup_policy;
+        field_binlog_info.load_policy = policy;
 
         // Store in map
         load_field_data_info.field_infos[group_id] = field_binlog_info;
@@ -10817,6 +12048,8 @@ ChunkedSegmentSealedImpl::LoadBatchFieldData(
         op_ctx, segment_load_info.GetPriority());
     std::vector<folly::SemiFuture<folly::Unit>> load_field_futures;
     load_field_futures.reserve(field_data_to_load.size());
+    auto futures_guard = folly::makeGuard(
+        [&load_field_futures]() { storage::DrainFutures(load_field_futures); });
 
     for (const auto& [field_id, load_field_data_info] : field_data_to_load) {
         // Create local copies to capture in lambda (C++17 compatible)
@@ -10877,9 +12110,12 @@ ChunkedSegmentSealedImpl::Load(milvus::tracer::TraceContext& trace_ctx,
         mutable_copy.SetTextIndexCreated(fid);
     }
     mutable_copy.ResolveLegacyBinlogChildFields(fields, nullptr);
-    auto diff = mutable_copy.GetLoadDiff(fields, snapshot);
+    const auto existing = LoadDiffInputState::Capture(snapshot.get());
+    auto diff = mutable_copy.GetLoadDiffFromState(fields, existing);
     LOG_DEBUG("Load segment {} with diff {}", id_, diff.ToString());
 
+    PrepareLoadActions(
+        mutable_copy, diff, fields, existing, snapshot.get(), op_ctx);
     ApplyLoadDiff(op_ctx, mutable_copy, diff, fields, &timing);
 
     LOG_DEBUG("Successfully loaded segment {} with {} rows", id_, num_rows);

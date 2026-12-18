@@ -211,6 +211,15 @@ that becomes visible therefore implies its SegmentMeta is already committed; the
 previous behavior of reporting a DataView catalog failure to StreamingNode
 after SegmentMeta committed is gone.
 
+Each snapshot carries `minimum_handoff_data_version`, the oldest DataVersion
+that can serve equivalent query results during handoff. Create, bootstrap,
+schema changes and membership-changing Recompute set the bound to the new
+DataVersion. Flush inherits the previous bound. Atomic segment-group publication
+inherits it for sort, mix, clustering, force-merge and storage-version compaction.
+Other sources start a new bound. An absent or zero bound on a legacy snapshot
+means its own DataVersion. Placement copies the bound to QueryViewMeta, including
+when rebuilding from a retained published View.
+
 ## Segment Flush publication binding
 
 Each DataView shard records the collection StreamingVersion of the most recent

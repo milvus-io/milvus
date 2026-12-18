@@ -1,19 +1,22 @@
 package sqscheduler
 
 import (
+	"container/list"
 	"context"
-	"sync"
-	"sync/atomic"
 	"time"
 
+	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 )
 
 type SQInput[T any] struct{ Payload T }
 
 type SQObservation struct {
-	QueueDuration     time.Duration
-	ExecutionDuration time.Duration
+	// HandleQueueDuration counts wall time with no claimed work after submission.
+	// QueueDuration and ExecutionDuration sum individual task intervals.
+	HandleQueueDuration time.Duration
+	QueueDuration       time.Duration
+	ExecutionDuration   time.Duration
 }
 
 type SQOutput[T any] struct {
@@ -22,18 +25,18 @@ type SQOutput[T any] struct {
 }
 
 type Future[T any] struct {
-	stage  *stageRequest
-	result func() T
+	execution *handleExecution
+	result    func() T
 }
 
-func (f *Future[T]) Done() <-chan struct{} { return f.stage.done }
+func (f *Future[T]) Done() <-chan struct{} { return f.execution.done }
 func (f *Future[T]) Await() (out SQOutput[T], err error) {
-	<-f.stage.done
-	out.Observation = f.stage.observation
-	if f.stage.err == nil {
+	<-f.execution.done
+	out.Observation = f.execution.observation
+	if f.execution.err == nil {
 		out.Payload = f.result()
 	}
-	return out, f.stage.err
+	return out, f.execution.err
 }
 
 type SQMeta struct {
@@ -42,50 +45,49 @@ type SQMeta struct {
 	Username  string
 }
 
-// A handle owns the input and intermediate resources of one logical RPC.
+// SQHandle owns one RPC. All workers, including NQ followers, commit
+// transitions under scheduler.mu so changing readiness and publishing a lane
+// are atomic. Operators run outside that lock on disjoint entries.
 type SQHandle struct {
-	rank      uint64 // assigned on first successful admission under scheduler.mu
-	scheduler *SQScheduler
-	ctx       context.Context
-	cancel    context.CancelCauseFunc
-	meta      SQMeta
-	mu        sync.Mutex
-	closed    bool
-	releases  []func()
-	// Initial admission and dispatch state, guarded by scheduler.mu.
-	stageReady   chan struct{}
-	queueExpires time.Time
-	queueTimer   *time.Timer
-	dispatched   bool
-	initialReqs  []*stageRequest
+	scheduler         *SQScheduler
+	ctx               context.Context
+	cancel            context.CancelCauseFunc
+	meta              SQMeta
+	closed            bool
+	rank              uint64
+	cpu, gpu          handleLane
+	run               *handleExecution
+	stages            []*stageRequest // current stage per independent branch
+	releases          []func()        // completed branches owned by the RPC until Close
+	admissionDeadline time.Time
+	queueExpires      time.Time
+	queueTimer        *time.Timer
+	initialPending    int
+	admission         *admissionQueue
+	waiter            *list.Element
 }
 
-func (h *SQHandle) startQueueBudget(requests []*stageRequest, now time.Time) {
-	expires := queueDeadline(h.ctx, now)
-	if expires.IsZero() {
-		return
-	}
-	h.initialReqs = requests
-	if !h.hasPendingInitial() {
-		h.initialReqs = nil
-		return
-	}
-	h.queueExpires = expires
-	h.queueTimer = time.AfterFunc(time.Until(expires), func() {
-		select {
-		case h.scheduler.expired <- h:
-		case <-h.scheduler.stop:
-		}
-	})
+// Future reads only the published result. Canceled physical work may still drain.
+type handleExecution struct {
+	done         chan struct{}
+	remaining    int
+	active       int       // logical claims across all branches, including batch members
+	waitingSince time.Time // valid while active == 0 and the execution is pending
+	stopCancel   func() bool
+	err          error
+	observation  SQObservation
 }
 
-func (h *SQHandle) hasPendingInitial() bool {
-	for _, r := range h.initialReqs {
-		if r.pending > 0 {
-			return true
-		}
+func (h *SQHandle) leaveAdmission() {
+	h.admission.waiting.Remove(h.waiter)
+	h.admission, h.waiter = nil, nil
+}
+
+func (h *SQHandle) notify() {
+	select {
+	case h.scheduler.canceled <- h:
+	case <-h.run.done:
 	}
-	return false
 }
 
 func (h *SQHandle) clearQueueBudget() {
@@ -94,15 +96,11 @@ func (h *SQHandle) clearQueueBudget() {
 		h.queueTimer = nil
 	}
 	h.queueExpires = time.Time{}
-	h.initialReqs = nil
-}
-
-func (h *SQHandle) markDispatched() {
-	h.dispatched = true
-	h.clearQueueBudget()
+	h.initialPending = 0
 }
 
 func (s *SQScheduler) BeginSQ(ctx context.Context, in SQInput[SQMeta]) (SQOutput[*SQHandle], error) {
+	deadline := contextutil.QueryQueueDeadline(ctx)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -112,23 +110,11 @@ func (s *SQScheduler) BeginSQ(ctx context.Context, in SQInput[SQMeta]) (SQOutput
 		return SQOutput[*SQHandle]{}, err
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
-	h := &SQHandle{scheduler: s, ctx: ctx, cancel: cancel, meta: in.Payload}
+	h := &SQHandle{scheduler: s, ctx: ctx, cancel: cancel, meta: in.Payload, admissionDeadline: deadline}
 	s.handles[h] = struct{}{}
 	s.observeHandles()
 	s.wg.Add(1)
 	return SQOutput[*SQHandle]{Payload: h}, nil
-}
-
-// own transfers a reference to the handle. Close and adoption may race.
-func (h *SQHandle) own(release func()) {
-	h.mu.Lock()
-	if !h.closed {
-		h.releases = append(h.releases, release)
-		h.mu.Unlock()
-		return
-	}
-	h.mu.Unlock()
-	release()
 }
 
 // Fail aborts the logical RPC and returns the first cause. Call it with a non-nil error.
@@ -138,51 +124,100 @@ func (h *SQHandle) Fail(cause error) error {
 	return context.Cause(h.ctx)
 }
 
-// StageReady wakes a coordinator multiplexing several futures on this handle.
-// Notifications coalesce; on each wake inspect all outstanding futures. The
-// initial wake includes stages that finished before subscription.
-func (h *SQHandle) StageReady() <-chan struct{} {
-	h.scheduler.mu.Lock()
-	defer h.scheduler.mu.Unlock()
-	if h.stageReady == nil {
-		h.stageReady = make(chan struct{}, 1)
-		h.stageReady <- struct{}{}
-	}
-	return h.stageReady
-}
-
 // Context also cancels coordinator-side preparation when the worker stops.
 func (h *SQHandle) Context() context.Context { return h.ctx }
 
 func (h *SQHandle) Close() {
-	h.mu.Lock()
+	s := h.scheduler
+	s.mu.Lock()
 	if h.closed {
-		h.mu.Unlock()
+		s.mu.Unlock()
 		return
 	}
-	h.closed = true
-	releases := h.releases
-	h.releases = nil
 	h.cancel(context.Canceled)
-	h.mu.Unlock()
-	for i := len(releases) - 1; i >= 0; i-- {
-		releases[i]()
+	h.terminateLocked(context.Cause(h.ctx))
+	h.closed = true
+	delete(s.handles, h)
+	s.observeHandles()
+	s.mu.Unlock()
+	for i := len(h.releases) - 1; i >= 0; i-- {
+		h.releases[i]()
 	}
-	h.scheduler.mu.Lock()
-	h.clearQueueBudget()
-	delete(h.scheduler.handles, h)
-	h.scheduler.observeHandles()
-	h.scheduler.mu.Unlock()
-	h.scheduler.wg.Done()
+	h.releases = nil
+	s.wg.Done()
 }
 
-// retain acquires a stage reference before Close can release the handle's last one.
-func (h *SQHandle) retain(refs *atomic.Int64) error {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if err := context.Cause(h.ctx); err != nil {
-		return err
+// The first failure wakes the RPC immediately. An in-flight member retains its
+// inputs until the worker finishes, even if the rest of the batch survives.
+func (h *SQHandle) terminateLocked(err error) {
+	run := h.run
+	if run == nil || run.remaining == 0 {
+		return
 	}
-	refs.Add(1)
-	return nil
+	run.err = h.Fail(err)
+	outcome := queueOutcome(run.err)
+	s := h.scheduler
+	now := time.Now()
+	if run.active == 0 {
+		run.observation.HandleQueueDuration += now.Sub(run.waitingSince)
+	}
+	for _, r := range h.stages {
+		if r == nil {
+			continue
+		}
+		removed := 0
+		for _, e := range r.entries {
+			if s.queue.remove(e) {
+				removed++
+			}
+			if task := e.running; task != nil {
+				if !e.started.IsZero() {
+					r.observation.ExecutionDuration += now.Sub(e.started)
+				}
+				task.live--
+				if task.live == 0 && task.cancel != nil {
+					task.cancel(run.err)
+				}
+			}
+		}
+		s.observeExit(r, removed, outcome)
+		h.recordLocked(r)
+		if r.active == 0 {
+			h.retireLocked(r)
+		}
+	}
+	s.observeDepth()
+	h.finishLocked()
+}
+
+func (h *SQHandle) recordLocked(r *stageRequest) {
+	h.run.observation.QueueDuration += r.observation.QueueDuration
+	h.run.observation.ExecutionDuration += r.observation.ExecutionDuration
+	h.scheduler.observeCompletion(r)
+}
+
+// Keep potentially blocking provider cleanup off the dispatcher, the
+// cancellation loop and any worker continuing another member of an NQ batch.
+// Close drains finished branches. The last physical user of a closed handle
+// hands cleanup to the scheduler's shutdown wait group.
+func (h *SQHandle) retireLocked(r *stageRequest) {
+	h.stages[r.branch] = nil
+	if r.release == nil {
+		return
+	}
+	if h.closed {
+		h.scheduler.wg.Go(r.release)
+	} else {
+		h.releases = append(h.releases, r.release)
+	}
+}
+
+func (h *SQHandle) finishLocked() {
+	if h.admission != nil {
+		h.leaveAdmission()
+	}
+	h.clearQueueBudget()
+	h.run.stopCancel()
+	h.run.remaining = 0
+	close(h.run.done)
 }

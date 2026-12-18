@@ -27,10 +27,24 @@ func (c *RecoveryCursor) Window(through uint64) ([]message.ImmutableMessage, err
 	b := c.buffer
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if _, ok := b.cursors[c]; !ok || through < c.through || through > b.through {
+	return c.windowLocked(c.through, through)
+}
+
+// WindowAfter copies only (after, through] within the pinned interval without
+// advancing the cursor.
+func (c *RecoveryCursor) WindowAfter(after, through uint64) ([]message.ImmutableMessage, error) {
+	b := c.buffer
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return c.windowLocked(after, through)
+}
+
+func (c *RecoveryCursor) windowLocked(after, through uint64) ([]message.ImmutableMessage, error) {
+	b := c.buffer
+	if _, ok := b.cursors[c]; !ok || after < c.through || through < after || through > b.through {
 		return nil, io.ErrUnexpectedEOF
 	}
-	start := sort.Search(len(b.tail), func(i int) bool { return b.tail[i].TimeTick() > c.through })
+	start := sort.Search(len(b.tail), func(i int) bool { return b.tail[i].TimeTick() > after })
 	end := sort.Search(len(b.tail), func(i int) bool { return b.tail[i].TimeTick() > through })
 	return slices.Clone(b.tail[start:end]), nil
 }

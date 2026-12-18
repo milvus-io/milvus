@@ -12,6 +12,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 )
 
 func (h *QNQueryViewHandler) OpenScope(ctx context.Context, scope viewquery.ReadScope) (_ *viewquery.OpenedReadScope, err error) {
@@ -77,3 +78,9 @@ func (h *QNQueryViewHandler) pinSealed(ctx context.Context, key qviews.QueryView
 	}
 	return sqscheduler.NewPinnedSegments(collection, querypb.DataScope_Historical, ts, key.ShardID.VChannel, selected, release), nil
 }
+
+var (
+	queryLease   = stage.New("queryNode", "query_acquire", "lease")
+	queryVisible = stage.New("queryNode", "query_acquire", "visibility_wait")
+	queryHandles = stage.New("queryNode", "query_acquire", "segment_handles")
+)

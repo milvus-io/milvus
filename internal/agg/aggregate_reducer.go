@@ -69,6 +69,9 @@ func (ar *PartialAggregationResult) GetAllRetrieveCount() int64 {
 
 // emptyFields describes the aggregate layout without inventing a contribution.
 func (reducer *GroupAggReducer) emptyFields() ([]*schemapb.FieldData, error) {
+	if HasPercentile(reducer.aggregates) {
+		return reducer.percentileTemplates(true)
+	}
 	layout, err := reducer.layout()
 	if err != nil {
 		return nil, err
@@ -161,6 +164,8 @@ func getAggregateResultType(op planpb.AggregateOp, inputType schemapb.DataType) 
 	case planpb.AggregateOp_avg, planpb.AggregateOp_mean, planpb.AggregateOp_m2:
 		// avg and the variance state mean and m2 always return Double
 		return schemapb.DataType_Double, nil
+	case planpb.AggregateOp_percentile:
+		return schemapb.DataType_Array, nil
 	case planpb.AggregateOp_min, planpb.AggregateOp_max:
 		// min/max keep the original field type
 		return inputType, nil
@@ -290,6 +295,9 @@ func (reducer *GroupAggReducer) validatePartialAggregationResults(results []*Par
 }
 
 func (reducer *GroupAggReducer) mergeValues(ctx context.Context, results []*PartialAggregationResult) (*PartialAggregationResult, error) {
+	if HasPercentile(reducer.aggregates) {
+		return reducer.reducePercentile(ctx, results, nil)
+	}
 	if len(results) == 1 {
 		return results[0], nil
 	}
@@ -518,6 +526,7 @@ func (buffer *GroupAggBuffer) Result() (*PartialAggregationResult, error) {
 type FinalAggregationResult struct {
 	fieldDatas       []*schemapb.FieldData
 	allRetrieveCount int64
+	stateInputs      map[int][]percentileSources
 }
 
 func (r *FinalAggregationResult) GetFieldDatas() []*schemapb.FieldData { return r.fieldDatas }
@@ -536,12 +545,10 @@ func (reducer *GroupAggReducer) DecodePartial(fields []*schemapb.FieldData, coun
 	}
 	rows := -1
 	for i, field := range fields {
-		accessor, err := NewFieldAccessor(field.GetType())
+		n, err := fieldDataRowCount(field)
 		if err != nil {
 			return nil, err
 		}
-		accessor.SetVals(field)
-		n := accessor.RowCount()
 		if rows == -1 {
 			rows = n
 		}
@@ -613,8 +620,11 @@ func (reducer *GroupAggReducer) EncodePartial(result *PartialAggregationResult) 
 		if len(reducer.groupByFieldIds) == 0 {
 			for i, aggregate := range reducer.aggregates {
 				value := NewNullFieldValue()
-				if aggregate.GetOp() == planpb.AggregateOp_count {
+				switch aggregate.GetOp() {
+				case planpb.AggregateOp_count:
 					value = NewFieldValue(int64(0))
+				case planpb.AggregateOp_percentile:
+					value = NewFieldValue(emptyPercentileScalar())
 				}
 				if err := AssembleSingleValue(value, fields[i]); err != nil {
 					return nil, err

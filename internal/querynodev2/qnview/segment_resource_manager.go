@@ -37,7 +37,6 @@ type SegmentResourceManager struct {
 	scheduler    nodescheduler.Scheduler
 	loader       PhysicalSegmentLoader
 	openManifest LoadManifestOpener
-	estimator    SegmentResourceEstimator
 	metadata     SegmentLoadInfoProvider
 	buffer       TransformLogBuffer
 	collections  QueryViewCollectionRuntimeManager
@@ -131,8 +130,8 @@ type segmentResource struct {
 	operations sync.WaitGroup
 }
 
-func NewSegmentResourceManager(ctx context.Context, scheduler nodescheduler.Scheduler, loader PhysicalSegmentLoader, estimator SegmentResourceEstimator, metadata SegmentLoadInfoProvider, buffer TransformLogBuffer, collections QueryViewCollectionRuntimeManager, openManifest LoadManifestOpener) *SegmentResourceManager {
-	return &SegmentResourceManager{ctx: ctx, scheduler: scheduler, loader: loader, openManifest: openManifest, estimator: estimator, metadata: metadata, buffer: buffer, collections: collections, views: make(map[qviews.QueryViewKey]*viewResources), viewsByCollection: make(map[int64]int), resources: make(map[int64]*segmentResource)}
+func NewSegmentResourceManager(ctx context.Context, scheduler nodescheduler.Scheduler, loader PhysicalSegmentLoader, metadata SegmentLoadInfoProvider, buffer TransformLogBuffer, collections QueryViewCollectionRuntimeManager, openManifest LoadManifestOpener) *SegmentResourceManager {
+	return &SegmentResourceManager{ctx: ctx, scheduler: scheduler, loader: loader, openManifest: openManifest, metadata: metadata, buffer: buffer, collections: collections, views: make(map[qviews.QueryViewKey]*viewResources), viewsByCollection: make(map[int64]int), resources: make(map[int64]*segmentResource)}
 }
 
 func (m *SegmentResourceManager) Acquire(req AcquireSegments) {
@@ -457,12 +456,12 @@ func (r *segmentResource) reconcile(schedulerCtx context.Context) error {
 	}
 }
 
-// Complete compatible reads are published before selecting another operation.
-// Choose the highest-priority eligible binding; periodically use the rotating
-// cursor to preserve progress for lower priorities. Blocked bindings do not compete.
-func (r *segmentResource) nextBindingLocked() (*segmentBinding, time.Time) {
+// Publish compatible reads once both preparation and catch-up are complete.
+func (r *segmentResource) publishReadyLocked() {
+	if r.closing {
+		return
+	}
 	m := r.manager
-	var retryAt time.Time
 	for _, b := range r.bindings {
 		if b.view.collection == nil || b.view.buffer == nil || b.view.failed {
 			continue
@@ -488,6 +487,15 @@ func (r *segmentResource) nextBindingLocked() (*segmentBinding, time.Time) {
 			}
 		}
 	}
+}
+
+// Complete compatible reads are published before selecting another operation.
+// Choose the highest-priority eligible binding; periodically use the rotating
+// cursor to preserve progress for lower priorities. Blocked bindings do not compete.
+func (r *segmentResource) nextBindingLocked() (*segmentBinding, time.Time) {
+	r.publishReadyLocked()
+	m := r.manager
+	var retryAt time.Time
 	selected := -1
 	for n := 0; n < len(r.bindings); n++ {
 		i := (r.cursor + n) % len(r.bindings)
@@ -621,23 +629,11 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 			return selected[index.GetIndexID()] == nil
 		})
 	}
-	if m.estimator != nil {
-		reserveResourceStartedAt := time.Now()
-		reservation, err := m.estimator.Reserve(ctx, info, collection)
-		timing.reserveResource = time.Since(reserveResourceStartedAt)
-		segmentReserve.Observe(timing.reserveResource, stage.Outcome(err))
-		if err != nil {
-			return nil, err
-		}
-		if reservation != nil {
-			defer func() {
-				releaseResourceStartedAt := time.Now()
-				reservation.Release()
-				timing.releaseResource = time.Since(releaseResourceStartedAt)
-				segmentUnreserve.Observe(timing.releaseResource, stage.Success)
-			}()
-		}
-	}
+	ctx = segments.WithPhysicalLoadTiming(ctx, &timing.physicalDetail)
+	defer func() {
+		timing.reserveResource = timing.physicalDetail.ReserveResource
+		timing.releaseResource = timing.physicalDetail.ReleaseResource
+	}()
 	var base *segmentBase
 	var reuse segments.ReadState
 	// Normal sealed same-ID additive manifests preserve the row domain. External
@@ -658,13 +654,13 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 		}
 	}
 	m.mu.Unlock()
+	var read segments.ReadState
 	if base == nil {
-		physicalLoadDetail := &segments.PhysicalLoadTiming{}
 		physicalLoadStartedAt := time.Now()
-		segment, err := m.loader.Load(segments.WithPhysicalLoadTiming(ctx, physicalLoadDetail), info, collection)
+		segment, initial, err := m.loader.LoadBase(ctx, info, collection)
 		timing.physicalLoad = time.Since(physicalLoadStartedAt)
 		segmentPhysical.Observe(timing.physicalLoad, stage.Outcome(err))
-		timing.physicalDetail = *physicalLoadDetail
+		read = initial
 		if err != nil {
 			return nil, err
 		}
@@ -677,15 +673,15 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 		base.catchupRunning = true
 		m.mu.Unlock()
 		go r.catchup(base)
-	}
-	// Only this operation uses the filtered copy; the base retains the immutable source snapshot.
-	snapshot.LoadInfo = info
-	onLoadedStartedAt := time.Now()
-	read, err := m.loader.PrepareReadState(ctx, base.segment, reuse, collection, snapshot)
-	timing.onLoaded = time.Since(onLoadedStartedAt)
-	segmentOnLoaded.Observe(timing.onLoaded, stage.Outcome(err))
-	if err != nil {
-		return nil, err
+	} else {
+		snapshot.LoadInfo = info
+		onLoadedStartedAt := time.Now()
+		read, err = m.loader.PrepareReadState(ctx, base.segment, reuse, collection, snapshot)
+		timing.onLoaded = time.Since(onLoadedStartedAt)
+		segmentOnLoaded.Observe(timing.onLoaded, stage.Outcome(err))
+		if err != nil {
+			return nil, err
+		}
 	}
 	return &preparedSegmentRead{schema: b.view.req.Meta.GetSchemaVersion(), load: b.view.req.Meta.GetLoadInfoVersion(), manifest: snapshotManifestVersion(snapshot), base: base, read: read}, nil
 }
@@ -697,21 +693,32 @@ func (r *segmentResource) catchup(base *segmentBase) {
 		err = reg.WaitCatchup(base.ctx)
 	}
 	m := r.manager
-	m.mu.Lock()
-	base.registration, base.catchupErr = reg, err
-	base.caughtUp, base.catchupRunning = err == nil, false
-	r.wakeLocked()
-	m.mu.Unlock()
 	if err == nil {
+		// OnFailure can replay a terminal error before returning.
 		reg.OnFailure(func(err error) {
 			m.mu.Lock()
 			if base.ctx.Err() == nil {
 				base.catchupErr = err
-				r.wakeLocked()
+				if !base.catchupRunning {
+					r.wakeLocked()
+				}
 			}
 			m.mu.Unlock()
 		})
 	}
+	m.mu.Lock()
+	base.registration = reg
+	if err != nil {
+		base.catchupErr = err
+	}
+	base.caughtUp = base.catchupErr == nil && base.ctx.Err() == nil
+	base.catchupRunning = false
+	if base.caughtUp {
+		// Catch-up can publish an already prepared read without waiting for a worker.
+		r.publishReadyLocked()
+	}
+	r.wakeLocked()
+	m.mu.Unlock()
 }
 
 // closeLocked closes a resource nothing binds or queries any more. It does not
@@ -1030,8 +1037,6 @@ func (r *segmentResource) releaseBases(bases []*segmentBase) {
 
 var (
 	segmentLoadTotal = stage.New("queryNode", "segment_load", "total")
-	segmentReserve   = stage.New("queryNode", "segment_load", "reserve")
-	segmentUnreserve = stage.New("queryNode", "segment_load", "release_reservation")
 	segmentPhysical  = stage.New("queryNode", "segment_load", "physical_load")
 	segmentOnLoaded  = stage.New("queryNode", "segment_load", "on_loaded")
 	loadInfoFetch    = stage.New("queryNode", "load_info", "fetch")

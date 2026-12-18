@@ -18,14 +18,12 @@ package queryclient
 import (
 	"context"
 	"maps"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cockroachdb/errors"
 
-	"github.com/milvus-io/milvus/internal/util/streamingutil/service/balancer/picker"
 	"github.com/milvus-io/milvus/internal/views/qviews"
-	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -39,124 +37,21 @@ func (s *shardViewQueryClient) replicaSelectionConfig() ReplicaSelectionConfig {
 	return s.selectionConfig().normalized()
 }
 
-// adaptiveShardAttempt owns everything that may be mutated by one replica.
-// Only the winning attempt's commit can reach the request reducer.
-type adaptiveShardAttempt struct {
-	params *shardExecParams
-	commit func(qviews.ShardID) error
-}
-
 func (s *shardViewQueryClient) searchWithReplicaSelection(ctx context.Context, req *ShardSearchRequest, cfg ReplicaSelectionConfig) (*ShardPlan, error) {
 	key := replicaPolicyKey{channel: req.VChannel, class: "search/" + req.Req.ConsistencyLevel.String()}
-	return s.executeAdaptiveShard(ctx, key, req.Req.CollectionID, cfg, func(observation *replicaObservation) *adaptiveShardAttempt {
-		var mu sync.Mutex
-		var responses []*viewpb.SearchOnViewResponse
-		var stage twoStageSearch
+	return s.executeAdaptiveShard(ctx, key, req.Req.CollectionID, cfg, len(req.retryErrors) > 0, req.commit, func(observation *replicaObservation) *shardExecParams {
 		client := *s
 		client.queryServiceClient = &observedViewQueryService{ViewQueryServiceClient: s.queryServiceClient, observation: observation}
-		return &adaptiveShardAttempt{
-			params: &shardExecParams{
-				collectionID: req.Req.CollectionID, consistencyLevel: req.Req.ConsistencyLevel,
-				mvcc: req.MVCC, barrierMVCC: req.BarrierMVCC,
-				buildPlanReq: func(shard qviews.ShardID) *viewpb.GetQueryPlanRequest {
-					return &viewpb.GetQueryPlanRequest{
-						CollectionId: req.Req.CollectionID, ShardId: shard.IntoProto(), PartitionIds: req.Req.PartitionIDs,
-						Request: &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: req.Req},
-					}
-				},
-				beforeDispatch: func(ctx context.Context, response *viewpb.GetQueryPlanResponse, shard qviews.ShardID) error {
-					return client.prepareTwoStageSearch(ctx, response, shard, req.TotalChannelNum, &stage)
-				},
-				dispatchNode: func(ctx context.Context, node qviews.WorkNode, plan *viewpb.QueryPlan, shard qviews.ShardID) error {
-					response, err := client.queryServiceClient.SearchOnView(ctx, node, &viewpb.SearchOnViewRequest{
-						ExecutionOptions: stage.options, LegacyReq: legacySearchRequestForNode(plan, node),
-						SegmentSelection: qviews.WorkNodeSelection(plan, node).GetSegmentSelection(),
-						SubSelections:    qviews.WorkNodeSelection(plan, node).GetSubSelections(),
-						ShardId:          shard.IntoProto(), Version: plan.Version, Mvcc: plan.GetMvcc(),
-					})
-					if err != nil {
-						return err
-					}
-					if response.GetLegacyResults() == nil {
-						return merr.WrapErrServiceInternalMsg("missing legacy search result for shard %s", shard.String())
-					}
-					if err := merr.Error(response.GetLegacyResults().GetStatus()); err != nil {
-						return err
-					}
-					if req.Req.GetCollectSearchReadUsage() {
-						if err := stage.mergeReadUsage(node, response.GetLegacyResults()); err != nil {
-							return err
-						}
-					}
-					stage.mergeFeatures(node, response)
-					mu.Lock()
-					responses = append(responses, response)
-					mu.Unlock()
-					return nil
-				},
-			},
-			commit: func(shard qviews.ShardID) error {
-				for _, response := range responses {
-					if err := req.Reducer.Add(shard, response); err != nil {
-						req.Reducer.ResetShard(shard)
-						return err
-					}
-				}
-				return nil
-			},
-		}
+		return client.searchParams(req, true)
 	})
 }
 
 func (s *shardViewQueryClient) queryWithReplicaSelection(ctx context.Context, req *ShardQueryRequest, cfg ReplicaSelectionConfig) (*ShardPlan, error) {
 	key := replicaPolicyKey{channel: req.VChannel, class: "query/" + req.Req.ConsistencyLevel.String()}
-	return s.executeAdaptiveShard(ctx, key, req.Req.CollectionID, cfg, func(observation *replicaObservation) *adaptiveShardAttempt {
-		var mu sync.Mutex
-		var responses []*viewpb.QueryOnViewResponse
-		service := &observedViewQueryService{ViewQueryServiceClient: s.queryServiceClient, observation: observation}
-		return &adaptiveShardAttempt{
-			params: &shardExecParams{
-				collectionID: req.Req.CollectionID, consistencyLevel: req.Req.ConsistencyLevel,
-				mvcc: req.MVCC, barrierMVCC: req.BarrierMVCC,
-				buildPlanReq: func(shard qviews.ShardID) *viewpb.GetQueryPlanRequest {
-					return &viewpb.GetQueryPlanRequest{
-						CollectionId: req.Req.CollectionID, ShardId: shard.IntoProto(), PartitionIds: req.Req.PartitionIDs,
-						Request: &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: req.Req},
-					}
-				},
-				dispatchNode: func(ctx context.Context, node qviews.WorkNode, plan *viewpb.QueryPlan, shard qviews.ShardID) error {
-					response, err := service.QueryOnView(ctx, node, &viewpb.QueryOnViewRequest{
-						LegacyReq:        legacyRetrieveRequestForNode(plan, node),
-						SegmentSelection: qviews.WorkNodeSelection(plan, node).GetSegmentSelection(),
-						ShardId:          shard.IntoProto(), Version: plan.Version, Mvcc: plan.GetMvcc(),
-					})
-					if err != nil {
-						return err
-					}
-					if response.GetLegacyResults() == nil {
-						return merr.WrapErrServiceInternalMsg("missing legacy query result for shard %s", shard.String())
-					}
-					if err := merr.Error(response.GetLegacyResults().GetStatus()); err != nil {
-						return err
-					}
-					if req.Req.GetCollectQueryReadUsage() || !isEmptySuccessfulQueryResponse(response) {
-						mu.Lock()
-						responses = append(responses, response)
-						mu.Unlock()
-					}
-					return nil
-				},
-			},
-			commit: func(shard qviews.ShardID) error {
-				for _, response := range responses {
-					if err := req.Reducer.Add(shard, response); err != nil {
-						req.Reducer.ResetShard(shard)
-						return err
-					}
-				}
-				return nil
-			},
-		}
+	return s.executeAdaptiveShard(ctx, key, req.Req.CollectionID, cfg, len(req.retryErrors) > 0, req.commit, func(observation *replicaObservation) *shardExecParams {
+		client := *s
+		client.queryServiceClient = &observedViewQueryService{ViewQueryServiceClient: s.queryServiceClient, observation: observation}
+		return client.queryParams(req, true)
 	})
 }
 
@@ -178,15 +73,13 @@ func (s *observedViewQueryService) QueryOnView(ctx context.Context, node qviews.
 }
 
 type adaptiveReplicaResult struct {
+	branchResult
 	candidate qviews.Replica
-	attempt   *adaptiveShardAttempt
-	plan      *ShardPlan
 	latency   time.Duration
 	blocked   bool
-	err       error
 }
 
-func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key replicaPolicyKey, collectionID int64, cfg ReplicaSelectionConfig, newAttempt func(*replicaObservation) *adaptiveShardAttempt) (*ShardPlan, error) {
+func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key replicaPolicyKey, collectionID int64, cfg ReplicaSelectionConfig, retryRound bool, commit func(branchResult) error, newAttempt func(*replicaObservation) *shardExecParams) (*ShardPlan, error) {
 	// Single-replica traffic can also reclaim state left by retired multi-replica channels.
 	s.selection.maybeCleanup(time.Now())
 	route, err := s.replicas.route(key.channel)
@@ -213,37 +106,37 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 	}
 	tried := make(map[qviews.Replica]bool)
 	deadNodes := make(map[int64]struct{})
-	var sessionChanged <-chan struct{}
-	var lastErr error
+	retry := shardRetryState{tried: tried, deadNodes: deadNodes}
 	var overloadErr error
-	// extraUsed tracks the single extra attempt (hedge or overload failover)
-	// permitted across all retry rounds for this shard read.
-	extraUsed := false
+	// Mirror and hedge compete for one concurrent slot. Only a sent hedge
+	// also consumes the sequential overload failover.
+	var extraUsed atomic.Bool
+	tryClaimExtra := func() bool { return extraUsed.CompareAndSwap(false, true) }
 	retryOverload := false
 	for attempts := 0; ; {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		if !retryOverload && s.maxRetries > 0 && attempts >= s.maxRetries && !route.hasUntried(tried) {
-			return nil, lastErr
+			return nil, retry.lastErr
 		}
 		var primary qviews.Replica
 		var sessionsUpdated bool
 		var err error
 		if retryOverload {
 			var found bool
-			primary, found = route.alternative(0, tried, choose)
+			primary, found = route.alternative(retry.lastReplica, tried, choose)
 			if !found {
 				return nil, overloadErr
 			}
 			retryOverload = false
 		} else {
-			primary, sessionsUpdated, err = route.nextReplicaWithSelector(ctx, tried, sessionChanged, checkLoad, choose)
+			primary, sessionsUpdated, err = route.nextReplicaWithSelector(ctx, tried, retry.sessionChanged, checkLoad, choose)
 		}
 		if sessionsUpdated {
 			clear(tried)
 			clear(deadNodes)
-			sessionChanged = nil
+			retry.sessionChanged = nil
 			continue
 		}
 		if err != nil {
@@ -252,33 +145,35 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 		multiReplica := route.replicaCount() > 1
 		started := time.Now()
 		results := make(chan adaptiveReplicaResult, 2)
-		launch := func(candidate qviews.Replica) *replicaObservation {
+		launch := func(candidate qviews.Replica, bypassHandoff bool) *replicaObservation {
 			tried[candidate] = false
 			attempts++
 			var observation *replicaObservation
 			if cfg.LatencyWeighted && multiReplica {
 				observation = s.selection.begin(key, candidate.ReplicaID, cfg)
 			}
-			attempt := newAttempt(observation)
+			params := newAttempt(observation)
+			params.tryClaimExtra = tryClaimExtra
 			knownDead := maps.Clone(deadNodes)
 			attemptStarted := time.Now()
 			go func() {
-				plan, blocked, err := s.executeReplica(ctx, qviews.ShardID{ReplicaID: candidate.ReplicaID, VChannel: key.channel}, attempt.params, knownDead)
+				branch, blocked := s.executeReplica(ctx, qviews.ShardID{ReplicaID: candidate.ReplicaID, VChannel: key.channel}, params, knownDead, bypassHandoff)
+				err := branch.err
 				var failure *workNodeFailure
 				qnFailure := errors.As(err, &failure) && failure.node.NodeType() == qviews.NodeTypeQueryNode
 				observation.finish(ctx, err, qnFailure, err == nil && !blocked)
-				results <- adaptiveReplicaResult{candidate: candidate, attempt: attempt, plan: plan, latency: time.Since(attemptStarted), blocked: blocked, err: err}
+				results <- adaptiveReplicaResult{candidate: candidate, branchResult: branch, latency: time.Since(attemptStarted), blocked: blocked}
 			}()
 			return observation
 		}
-		primaryObservation := launch(primary)
+		primaryObservation := launch(primary, retryRound)
 		pending := 1
 		var terminalErr error
 		roundRefused := false
 		hedgeSent := false
 		var hedgeTimer *time.Timer
 		var hedgeReady <-chan time.Time
-		if cfg.HedgeEnabled && !extraUsed && route.hasAlternative(primary.ReplicaID, tried) {
+		if cfg.HedgeEnabled && !extraUsed.Load() && route.hasAlternative(primary.ReplicaID, tried) {
 			hedgeTimer = time.NewTimer(s.selection.hedgeDelay(key, cfg))
 			hedgeReady = hedgeTimer.C
 		}
@@ -300,15 +195,21 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 				return nil, ctx.Err()
 			case <-hedgeReady:
 				hedgeReady = nil
+				if extraUsed.Load() {
+					continue
+				}
 				if !s.selection.allowHedge(key) {
 					metrics.ProxyReplicaHedgeCount.WithLabelValues(paramtable.GetStringNodeID(), "skipped_low_win_rate").Inc()
 					continue
 				}
 				if candidate, ok := route.alternative(primary.ReplicaID, tried, choose); ok {
-					launch(candidate)
+					if !tryClaimExtra() {
+						continue
+					}
+					launch(candidate, retryRound)
 					pending++
 					hedgeSent = true
-					extraUsed = true
+					retry.overloadExtraUsed = true
 					metrics.ProxyReplicaHedgeCount.WithLabelValues(paramtable.GetStringNodeID(), "sent").Inc()
 				} else {
 					metrics.ProxyReplicaHedgeCount.WithLabelValues(paramtable.GetStringNodeID(), "skipped_no_replica").Inc()
@@ -316,12 +217,13 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 			case result := <-results:
 				pending--
 				if result.blocked {
-					tried[result.candidate] = true
+					plannedMaximum := qviews.FromProtoQueryViewVersion(result.plan.Version) == result.candidate.MaxUpViewVersion
+					tried[result.candidate] = tried[result.candidate] || plannedMaximum
 					continue
 				}
 				if result.err == nil {
 					stopTimer()
-					if err := result.attempt.commit(result.plan.ShardID); err != nil {
+					if err := commit(result.branchResult); err != nil {
 						recordCompleted(time.Since(started), false, false)
 						return nil, err
 					}
@@ -333,10 +235,11 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 					recordCompleted(result.latency, true, hedgeWon)
 					return result.plan, nil
 				}
-				lastErr = result.err
+				retry.lastErr = result.err
 				if isOverloadErr(result.err) {
 					tried[result.candidate] = true
 					overloadErr = result.err
+					retry.lastReplica = result.candidate.ReplicaID
 					roundRefused = true
 					continue
 				}
@@ -354,28 +257,20 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 					}
 					continue
 				}
-				var failure *workNodeFailure
-				var missing *viewerror.NodeSessionUnavailable
-				missingSession := errors.As(result.err, &missing)
-				if errors.As(result.err, &failure) && (missingSession || picker.IsErrSubConnNoExist(failure.err)) {
-					if node, ok := failure.node.(qviews.QueryNode); ok {
-						deadNodes[node.ID] = struct{}{}
-						tried[result.candidate] = true
-						if missingSession && sessionChanged == nil {
-							sessionChanged = missing.Changed
-						}
-					}
-				}
+				retry.recordBranchFailure(result.candidate, result.branchResult)
 			}
 		}
 		stopTimer()
 		recordCompleted(time.Since(started), false, false)
+		retryRound = true
 		if terminalErr != nil {
 			return nil, terminalErr
 		}
 		if roundRefused {
-			if !extraUsed {
-				extraUsed, retryOverload = true, true
+			if !retry.overloadExtraUsed {
+				retry.overloadExtraUsed = true
+				extraUsed.Store(true)
+				retryOverload = true
 				continue
 			}
 			return nil, overloadErr

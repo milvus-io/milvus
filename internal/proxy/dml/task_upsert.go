@@ -70,7 +70,6 @@ type UpsertTask struct {
 	chMgr          channelmgr.ChannelsMgr
 
 	vChannels        []vChan
-	pChannels        []pChan
 	schema           *schemaInfo
 	partitionKeyMode bool
 	partitionKeys    *schemapb.FieldData
@@ -245,23 +244,6 @@ func (it *UpsertTask) refreshMutationResultCounts() {
 	it.result.UpsertCnt = it.result.InsertCnt
 }
 
-func (it *UpsertTask) SetChannels() error {
-	collID, err := it.GetMetaCache().GetCollectionID(it.ctx, it.req.GetDbName(), it.req.CollectionName)
-	if err != nil {
-		return err
-	}
-	channels, err := it.chMgr.GetChannels(collID)
-	if err != nil {
-		return err
-	}
-	it.pChannels = channels
-	return nil
-}
-
-func (it *UpsertTask) GetChannels() []pChan {
-	return it.pChannels
-}
-
 func (it *UpsertTask) OnEnqueue() error {
 	if it.req.Base == nil {
 		it.req.Base = commonpbutil.NewMsgBase()
@@ -385,7 +367,7 @@ func retrieveByPKsOnce(ctx context.Context, queryRunner taskmodel.QueryRunner, t
 		var returnedBytes uint64
 		if t.req.GetPartialUpdate() {
 			// Count the old values in the completed lookup before the merge modifies them.
-			returnedBytes, err = storage.LogicalQueryResultBytes(queryResult.GetFieldsData(), readSchema.CollectionSchema)
+			returnedBytes, err = storage.LogicalQueryResultBytes(queryResult, readSchema.CollectionSchema)
 			if err != nil {
 				return nil, storageCost, err
 			}
@@ -2191,6 +2173,9 @@ func (it *UpsertTask) PreExecute(ctx context.Context) error {
 		return err
 	}
 	if err := dql.ValidateTextStorageV3Enabled(schema.CollectionSchema); err != nil {
+		return err
+	}
+	if err := dql.ValidateNoBlobField(schema.CollectionSchema); err != nil {
 		return err
 	}
 	// Validate any FieldPartialUpdateOp directives attached to FieldData.

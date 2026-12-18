@@ -17,7 +17,9 @@
 package milvusclient
 
 import (
+	"encoding/json"
 	"fmt"
+	"math"
 	"math/rand"
 	"testing"
 
@@ -232,6 +234,21 @@ func (s *SearchOptionSuite) TestFunctionScore() {
 	})
 }
 
+func (s *SearchOptionSuite) TestHybridSearchTimezoneAndTimeFields() {
+	collName := "hybrid_timezone_option"
+	vector := entity.FloatVector([]float32{0.1, 0.2})
+
+	hybridReq, err := NewHybridSearchOption(collName, 10, NewAnnRequest("vector", 10, vector)).
+		WithTimezone("Asia/Shanghai").
+		WithTimeFields("year, month, day").
+		HybridRequest()
+	s.Require().NoError(err)
+
+	params := entity.KvPairsMap(hybridReq.GetRankParams())
+	s.Equal("Asia/Shanghai", params[spTimezone])
+	s.Equal("year, month, day", params[spTimeFields])
+}
+
 func (s *SearchOptionSuite) TestWithNamespace() {
 	collName := "namespace_read_option"
 	namespace := "tenant_a"
@@ -291,13 +308,19 @@ func (s *SearchOptionSuite) TestQueryOrderByFields() {
 
 	queryReq, err := NewQueryOption(collName).
 		WithFilter("price > 50").
+		WithOutputFields("category", "approx_percentile(price, 0.5, 512)").
+		WithGroupByFields("category", "region").
+		WithOrderByFields("category:desc", "region:asc").
+		WithOffset(3).
 		WithLimit(10).
-		WithOrderByFields("price:desc", "name:asc").
 		Request()
 	s.Require().NoError(err)
+	s.Equal([]string{"category", "approx_percentile(price, 0.5, 512)"}, queryReq.GetOutputFields())
 
 	queryParams := entity.KvPairsMap(queryReq.GetQueryParams())
-	s.Equal("price:desc,name:asc", queryParams[spOrderByFields])
+	s.Equal("category,region", queryParams[spGroupByFields])
+	s.Equal("category:desc,region:asc", queryParams[spOrderByFields])
+	s.Equal("3", queryParams[spOffset])
 	s.Equal("10", queryParams[spLimit])
 }
 
@@ -309,6 +332,7 @@ func (s *SearchOptionSuite) TestNewDQLParams() {
 			WithANNSField("vector").
 			WithRoundDecimal(3).
 			WithTimezone("Asia/Shanghai").
+			WithTimeFields("year, month, day").
 			WithOrderByFields("price:desc", "name:asc").
 			Request()
 		s.Require().NoError(err)
@@ -316,6 +340,7 @@ func (s *SearchOptionSuite) TestNewDQLParams() {
 		params := entity.KvPairsMap(req.GetSearchParams())
 		s.Equal("3", params[spRoundDecimal])
 		s.Equal("Asia/Shanghai", params[spTimezone])
+		s.Equal("year, month, day", params[spTimeFields])
 		s.Equal("price:desc,name:asc", params[spOrderByFields])
 		// the caller's limit is passed through untouched: the server validates
 		// the range [1, 16384], and the SDK does not inject a default
@@ -374,6 +399,7 @@ func (s *SearchOptionSuite) TestNewDQLParams() {
 		req, err := NewQueryOption(collName).
 			WithFilter("id > 0").
 			WithTimezone("UTC").
+			WithTimeFields("year, month, day").
 			WithIgnoreGrowing(true).
 			WithGroupByFields("category", "region").
 			Request()
@@ -384,6 +410,7 @@ func (s *SearchOptionSuite) TestNewDQLParams() {
 		s.Empty(req.GetOutputFields())
 		params := entity.KvPairsMap(req.GetQueryParams())
 		s.Equal("UTC", params[spTimezone])
+		s.Equal("year, month, day", params[spTimeFields])
 		s.Equal("true", params[spIgnoreGrowing])
 		s.Equal("category,region", params[spGroupByFields])
 	})
@@ -395,6 +422,83 @@ func (s *SearchOptionSuite) TestNewDQLParams() {
 		s.Require().NoError(err)
 		s.Equal([]string{"id", "name"}, req.GetOutputFields())
 	})
+}
+
+func (s *SearchOptionSuite) TestQueryCalcDistance() {
+	queryReq, err := NewQueryOption("collection").
+		WithFilter("pk >= 0").
+		WithCalcDistance(map[string]any{
+			"metric_type": "IP",
+			"field":       "vec",
+			"vector":      []float32{1, 2, 3, 4},
+			"output_name": "distance",
+		}).
+		Request()
+	s.Require().NoError(err)
+
+	queryParams := entity.KvPairsMap(queryReq.GetQueryParams())
+	raw, ok := queryParams["calc_distance"]
+	s.Require().True(ok)
+	var parsed map[string]any
+	s.Require().NoError(json.Unmarshal([]byte(raw), &parsed))
+	s.Equal("IP", parsed["metric_type"])
+	s.Equal("vec", parsed["field"])
+	s.Equal("distance", parsed["output_name"])
+	vector, ok := parsed["vector"].([]any)
+	s.Require().True(ok)
+	s.Len(vector, 4)
+
+	// vector expression string is preserved as-is
+	queryReq, err = NewQueryOption("collection").
+		WithCalcDistance(map[string]any{
+			"metric_type": "IP",
+			"field":       "vec",
+			"vector":      "pk == 2",
+			"output_name": "distance",
+		}).
+		Request()
+	s.Require().NoError(err)
+	raw, ok = entity.KvPairsMap(queryReq.GetQueryParams())["calc_distance"]
+	s.Require().True(ok)
+	s.Contains(raw, `"vector":"pk == 2"`)
+
+	// a []byte binary reference must be encoded as a numeric array, not a
+	// base64 string the server would misread as the expression form
+	queryReq, err = NewQueryOption("collection").
+		WithCalcDistance(map[string]any{
+			"metric_type": "HAMMING",
+			"field":       "vec",
+			"vector":      []byte{15, 170},
+			"output_name": "distance",
+		}).
+		Request()
+	s.Require().NoError(err)
+	raw, ok = entity.KvPairsMap(queryReq.GetQueryParams())["calc_distance"]
+	s.Require().True(ok)
+	s.Contains(raw, `"vector":[15,170]`)
+	s.NotContains(raw, "D6o=")
+
+	// NaN in the vector cannot be JSON-encoded; Request() must surface the error
+	_, err = NewQueryOption("collection").
+		WithCalcDistance(map[string]any{"vector": []float32{float32(math.NaN())}}).
+		Request()
+	s.Error(err)
+
+	// a corrected WithCalcDistance call after a failed marshal must recover:
+	// the stale err is cleared so Request() succeeds again
+	queryReq, err = NewQueryOption("collection").
+		WithCalcDistance(map[string]any{"vector": []float32{float32(math.NaN())}}).
+		WithCalcDistance(map[string]any{
+			"metric_type": "IP",
+			"field":       "vec",
+			"vector":      []float32{1, 2, 3, 4},
+			"output_name": "distance",
+		}).
+		Request()
+	s.Require().NoError(err)
+	raw, ok = entity.KvPairsMap(queryReq.GetQueryParams())["calc_distance"]
+	s.Require().True(ok)
+	s.Contains(raw, `"vector":[1,2,3,4]`)
 }
 
 func (s *SearchOptionSuite) TestPlaceHolder() {

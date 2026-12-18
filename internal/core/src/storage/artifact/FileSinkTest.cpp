@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "arrow/buffer.h"
+#include "arrow/filesystem/localfs.h"
 #include "common/Common.h"
 #include "common/Slice.h"
 #include "storage/ChunkManager.h"
@@ -487,7 +488,21 @@ TEST(RemoteOutputStreamTest, DoesNotReplayPartiallyAcceptedWrite) {
     EXPECT_EQ(underlying->abort_count, 1);
 }
 
-TEST(V1ArtifactIOTest, RetainsRawBufferUntilUpload) {
+class RecordingOutputFileSystem final : public arrow::fs::LocalFileSystem {
+ public:
+    arrow::Result<std::shared_ptr<arrow::io::OutputStream>>
+    OpenOutputStream(const std::string& path,
+                     const std::shared_ptr<const arrow::KeyValueMetadata>&
+                         metadata) override {
+        ARROW_ASSIGN_OR_RAISE(
+            output, LocalFileSystem::OpenOutputStream(path, metadata));
+        return output;
+    }
+
+    std::shared_ptr<arrow::io::OutputStream> output;
+};
+
+TEST(V1ArtifactIOTest, SubmitsRawBufferAndPublishesOnFinish) {
     auto remote_root = LocalDirectory::CreateOwned(
         std::filesystem::temp_directory_path().string(),
         "milvus-filesink-stream-test-XXXXXX",
@@ -497,7 +512,7 @@ TEST(V1ArtifactIOTest, RetainsRawBufferUntilUpload) {
     (*storage_config)[PROPERTY_FS_ROOT_PATH] =
         std::string(remote_root->Path() + "/");
     auto chunk_manager = CreateChunkManager(storage_config);
-    auto filesystem = InitArrowFileSystem(storage_config);
+    auto filesystem = std::make_shared<RecordingOutputFileSystem>();
     FieldDataMeta field_meta = {1, 2, 3, 100};
     IndexMeta index_meta = {
         3, 100, 1000, 1, "artifact_io", "field", DataType::INT64, 1, false};
@@ -508,12 +523,14 @@ TEST(V1ArtifactIOTest, RetainsRawBufferUntilUpload) {
     auto buffer = arrow::Buffer::FromString("payload");
     std::weak_ptr<arrow::Buffer> retained = buffer;
     sink.WriteRawEntry("payload", std::move(buffer));
-    EXPECT_FALSE(retained.expired());
-    for (const auto& entry :
-         std::filesystem::recursive_directory_iterator(remote_root->Path())) {
-        EXPECT_FALSE(entry.is_regular_file());
-    }
+    ASSERT_NE(filesystem->output, nullptr);
+    EXPECT_FALSE(filesystem->output->closed());
+    auto position = filesystem->output->Tell();
+    ASSERT_TRUE(position.ok()) << position.status();
+    EXPECT_EQ(*position, 7);
+
     const auto stats = sink.Finish();
+    EXPECT_TRUE(filesystem->output->closed());
     EXPECT_TRUE(retained.expired());
     ASSERT_EQ(stats.Files().size(), 1);
     auto input = filesystem->OpenInputFile(stats.Files().front().file_name);

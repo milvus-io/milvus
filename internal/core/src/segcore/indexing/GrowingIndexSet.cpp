@@ -41,8 +41,6 @@
 namespace milvus::segcore {
 namespace {
 
-constexpr int64_t kGrowingTextCommitIntervalMs = 200;
-
 template <typename T>
 class ChunkedGrowingVectorSource final : public index::GrowingVectorSource<T> {
  public:
@@ -365,7 +363,7 @@ GrowingIndexSet::StageAppender(const FieldMeta& field_meta,
                 "milvus_tokenizer",
                 analyzer_params.c_str(),
                 elements ? DataType::VARCHAR : field_meta.get_data_type(),
-                kGrowingTextCommitIntervalMs,
+                segcore_config.get_growing_text_commit_interval_ms(),
                 elements ? index::Domain::Element : index::Domain::Row));
     }
 

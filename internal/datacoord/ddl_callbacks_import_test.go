@@ -39,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/ddl"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
+	"github.com/milvus-io/milvus/internal/metastore"
 	datacoordkv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	mocks2 "github.com/milvus-io/milvus/internal/mocks"
@@ -63,7 +64,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
-	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
 
@@ -1011,17 +1011,17 @@ func (m *mockBalancerImpl) GetLatestChannelAssignment() (*channel.WatchChannelAs
 	return result, nil
 }
 
-func newTestImportMeta(t *testing.T) (bulkimport.ImportMeta, *mocks.DataCoordCatalog) {
+func newTestImportMeta(t *testing.T) (bulkimport.ImportMeta, *mocks.GenericCatalog) {
 	publication := mockey.Mock((*Server).refreshImportDataView).Return(nil, nil).Build()
 	t.Cleanup(func() { publication.UnPatch() })
-	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListImportJobs(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListPreImportTasks(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListPreImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListImportTasks(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog := mocks.NewGenericCatalog(t)
+	catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil).Maybe()
 
 	alloc := allocator.NewMockAllocator(t)
 	importMeta, err := bulkimport.NewImportMeta(context.Background(), catalog, alloc, nil)
@@ -1063,7 +1063,6 @@ func TestCommitImportCallback_UncommittedToCompleted(t *testing.T) {
 			State:      internalpb.ImportJobState_Uncommitted,
 			AutoCommit: false,
 		},
-		Tr: timerecord.NewTimeRecorder("test"),
 	}
 	err := importMeta.AddJob(ctx, job)
 	assert.NoError(t, err)
@@ -1087,7 +1086,6 @@ func TestCommitImportCallback_BeforeUncommitted_Retry(t *testing.T) {
 			State:      internalpb.ImportJobState_Importing,
 			AutoCommit: false,
 		},
-		Tr: timerecord.NewTimeRecorder("test"),
 	}
 	err := importMeta.AddJob(ctx, job)
 	assert.NoError(t, err)
@@ -1167,7 +1165,6 @@ func TestCommitImportCallback_MissingJob_SecondaryRetries(t *testing.T) {
 			State:      internalpb.ImportJobState_Uncommitted,
 			AutoCommit: false,
 		},
-		Tr: timerecord.NewTimeRecorder("test"),
 	}
 	err = importMeta.AddJob(ctx, job)
 	assert.NoError(t, err)
@@ -1190,7 +1187,6 @@ func TestCommitImportCallback_RetryAfterUncommitted(t *testing.T) {
 			State:      internalpb.ImportJobState_Importing,
 			AutoCommit: false,
 		},
-		Tr: timerecord.NewTimeRecorder("test"),
 	}
 	err := importMeta.AddJob(ctx, job)
 	assert.NoError(t, err)
@@ -1221,7 +1217,6 @@ func TestRollbackImportCallback_TransitionToFailed(t *testing.T) {
 			AutoCommit:        false,
 			RequestedDiskSize: 1024 * 1024, // nonzero so we can observe release
 		},
-		Tr: timerecord.NewTimeRecorder("test"),
 	}
 	err := importMeta.AddJob(ctx, job)
 	assert.NoError(t, err)
@@ -1253,7 +1248,6 @@ func TestCommitImportCallback_AfterAbort_NoOp(t *testing.T) {
 			JobID: 3,
 			State: internalpb.ImportJobState_Failed,
 		},
-		Tr: timerecord.NewTimeRecorder("test"),
 	}
 	err := importMeta.AddJob(ctx, job)
 	assert.NoError(t, err)
@@ -1278,7 +1272,6 @@ func TestRollbackImportCallback_AfterCommit_NoOp(t *testing.T) {
 			JobID: 4,
 			State: internalpb.ImportJobState_Committing,
 		},
-		Tr: timerecord.NewTimeRecorder("test"),
 	}
 	err := importMeta.AddJob(ctx, job)
 	assert.NoError(t, err)
@@ -1298,7 +1291,6 @@ func TestRollbackImportCallback_AfterBroadcastStarted_NoOp(t *testing.T) {
 	imports, _ := newTestImportMeta(t)
 	require.NoError(t, imports.AddJob(ctx, &bulkimport.Job{
 		ImportJob: &datapb.ImportJob{JobID: 5, State: internalpb.ImportJobState_Uncommitted, CommitBroadcastStarted: true},
-		Tr:        timerecord.NewTimeRecorder("test"),
 	}))
 	callbacks := newDDLCallbacks(&Server{importMeta: imports})
 	require.NoError(t, callbacks.RollbackImportV2AckCallback(ctx, buildRollbackImportBroadcastResult(5)))
@@ -1327,7 +1319,6 @@ func TestImportAckCallbacks_CommitVsAbort_Race(t *testing.T) {
 					State:      internalpb.ImportJobState_Uncommitted,
 					AutoCommit: false,
 				},
-				Tr: timerecord.NewTimeRecorder("race"),
 			})
 			assert.NoError(t, err)
 
@@ -1398,7 +1389,6 @@ func testBroadcastTargetsDataVchannels(t *testing.T, broadcastFn func(*Server, c
 			Vchannels:    wantVchannels,
 			State:        internalpb.ImportJobState_Uncommitted,
 		},
-		Tr: timerecord.NewTimeRecorder("test"),
 	}
 	server := newBroadcastImportTestServer(t, job)
 
@@ -1407,7 +1397,7 @@ func testBroadcastTargetsDataVchannels(t *testing.T, broadcastFn func(*Server, c
 	require.NotNil(t, capture.Captured, "Broadcast must have been called")
 	assert.ElementsMatch(t, wantVchannels, capture.Captured.BroadcastHeader().VChannels,
 		"broadcast must target the job's data vchannels; the broadcaster adds the control channel")
-	assert.False(t, capture.Captured.BroadcastHeader().AckSyncUp)
+	assert.Equal(t, message.BroadcastAckModeNone, capture.Captured.BroadcastHeader().AckMode)
 }
 
 // CommitImport targets business channels and CChannel for the unified callback.
@@ -1438,7 +1428,11 @@ func TestBroadcastCommitImportMessagePreservesJobProtocol(t *testing.T) {
 				require.NotNil(t, capture.Captured)
 				msg := message.MustAsSpecializedBroadcastMessage[*message.CommitImportMessageHeader, *message.CommitImportMessageBody](capture.Captured)
 				assert.Equal(t, coordinator, msg.Header().GetCommitByCoordinator())
-				assert.Equal(t, coordinator, msg.BroadcastHeader().AckSyncUp,
+				expectedMode := message.BroadcastAckModeNone
+				if coordinator {
+					expectedMode = message.BroadcastAckModeSyncUp
+				}
+				assert.Equal(t, expectedMode, msg.BroadcastHeader().AckMode,
 					"coordinator commits wait for query MVCC publication; legacy commits retain FastAck")
 			}
 		})
@@ -1666,7 +1660,6 @@ func testBroadcastRequiresVchannels(t *testing.T, broadcastFn func(*Server, cont
 			JobID:        7,
 			CollectionID: 7,
 		},
-		Tr: timerecord.NewTimeRecorder("test"),
 	}
 
 	err := broadcastFn(server, ctx, job)
@@ -1713,7 +1706,6 @@ func newIDRangeTestJob(jobID int64, state internalpb.ImportJobState) *bulkimport
 				{Id: 102, Paths: []string{"b.parquet"}},
 			},
 		},
-		Tr: timerecord.NewTimeRecorder("test"),
 	}
 }
 
@@ -1931,7 +1923,6 @@ func TestUpdateImportAckCallback_UncommittedWithoutRangesFailsJob(t *testing.T) 
 				{Id: 102, Paths: []string{"b.parquet"}},
 			},
 		},
-		Tr: timerecord.NewTimeRecorder("test"),
 	}
 	require.NoError(t, importMeta.AddJob(ctx, job))
 
@@ -1978,7 +1969,6 @@ func TestAssignAndBroadcastUpdateImport_MessageShape(t *testing.T) {
 				{Id: 103, Paths: []string{"c.parquet"}},
 			},
 		},
-		Tr: timerecord.NewTimeRecorder("test"),
 	}
 
 	// fileRows aligned with job.GetFiles(): 10 rows, 0 rows (empty file), 5 rows.
@@ -2026,7 +2016,6 @@ func TestAssignAndBroadcastUpdateImport_ErrorPaths(t *testing.T) {
 			JobID: 9, CollectionID: 7, Vchannels: []string{"v0"},
 			Files: []*internalpb.ImportFile{{Id: 101}},
 		},
-		Tr: timerecord.NewTimeRecorder("test"),
 	}
 	err := server.broadcastUpdateImportMessage(ctx, job, []int64{10})
 	assert.Error(t, err)
@@ -2043,7 +2032,6 @@ func TestAssignAndBroadcastUpdateImport_ErrorPaths(t *testing.T) {
 			JobID: 9, CollectionID: 7,
 			Files: []*internalpb.ImportFile{{Id: 101}},
 		},
-		Tr: timerecord.NewTimeRecorder("test"),
 	}
 	err = server.broadcastUpdateImportMessage(ctx, noVchannelJob, []int64{10})
 	assert.Error(t, err)
@@ -2144,7 +2132,6 @@ func TestUpdateImportAckCallback_V3JobUncommittedWithoutRangesFailsJob(t *testin
 				{Id: 102, Paths: []string{"b.parquet"}},
 			},
 		},
-		Tr: timerecord.NewTimeRecorder("test"),
 	}
 	require.NoError(t, importMeta.AddJob(ctx, job))
 
