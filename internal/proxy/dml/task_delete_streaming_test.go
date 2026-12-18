@@ -302,7 +302,44 @@ func TestDeleteTaskExecuteWaves(t *testing.T) {
 		assert.Zero(t, task.count)
 	})
 
-	t.Run("fail-fast on wave 0 unknown outcome preserves exact vchannel and skips remaining waves", func(t *testing.T) {
+	t.Run("fail-fast on mid-sequence wave 1 error skips remaining waves", func(t *testing.T) {
+		paramtable.Get().QuotaConfig.MaxDeleteSize.SwapTempValue(strconv.Itoa(singleLimit))
+		wal := mock_streaming.NewMockWALAccesser(t)
+		streaming.SetWALForTest(wal)
+
+		// Wave 0 (3 msgs: v0, v1, v2) succeeds.
+		wal.EXPECT().AppendMessages(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(streaming.AppendResponses{
+			Responses: []streaming.AppendResponse{
+				{AppendResult: &types.AppendResult{TimeTick: 100}},
+				{AppendResult: &types.AppendResult{TimeTick: 101}},
+				{AppendResult: &types.AppendResult{TimeTick: 102}},
+			},
+		}).Once()
+		// Wave 1 (2 msgs: v0, v2) fails; Wave 2 (1 msg: v0) is intentionally not mocked and must not be called.
+		wal.EXPECT().AppendMessages(mock.Anything, mock.Anything, mock.Anything).Return(streaming.AppendResponses{
+			Responses: []streaming.AppendResponse{
+				{Error: status.NewUnrecoverableError("wave 1 failed")},
+				{AppendResult: &types.AppendResult{TimeTick: 200}},
+			},
+		}).Once()
+
+		task := newTestDeleteTaskForWaves(vChannels3, keys3, 1000)
+		err := task.Execute(t.Context())
+		require.Error(t, err)
+		assert.True(t, status.AsStreamingError(err).IsUnrecoverable())
+		assert.ErrorContains(t, err, "wave 1 failed")
+		// On error DeleteRunner does not report DeleteCnt; earlier waves remain persisted
+		// and callers recover by retrying the idempotent Delete.
+		assert.Zero(t, task.count)
+		assert.Zero(t, task.sessionTS)
+	})
+
+	t.Run("wave error unwrapping preserves per-wave vchannel index alignment", func(t *testing.T) {
+		// Autocommit Delete does not emit MarkAppendOutcomeUnknown on its own (only local
+		// CAS Upsert does). We inject it here strictly to verify DeleteTask.Execute passes
+		// the current wave slice ([vchan-0, vchan-1]) rather than the full msgs slice
+		// ([vchan-0, vchan-0, vchan-1, vchan-1]) into unwrapStreamingMutationError(resp, wave),
+		// so index 1 maps to vchan-1 instead of vchan-0.
 		paramtable.Get().QuotaConfig.MaxDeleteSize.SwapTempValue(strconv.Itoa(singleLimit))
 		wal := mock_streaming.NewMockWALAccesser(t)
 		streaming.SetWALForTest(wal)

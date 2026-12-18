@@ -1127,6 +1127,7 @@ func TestPKIndexChainMultiWaveAutocommitDeleteEndToEnd(t *testing.T) {
 		resource.OptChunkManager(storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))),
 		resource.OptPKIndexManager(env.Manager),
 	)
+	t.Cleanup(func() { resource.Resource().TimeTickInspector().Close() })
 
 	prevWAL := message.GetDefaultWALName()
 	message.RegisterDefaultWALName(message.WALNameTest)
@@ -1183,11 +1184,11 @@ func TestPKIndexChainMultiWaveAutocommitDeleteEndToEnd(t *testing.T) {
 
 	inspector := resource.Resource().TimeTickInspector()
 
-	// Wait for RecoveryStorage observe to apply inserts and multi-wave deletes into Pebble.
+	// Wait for RecoveryStorage observe to apply inserts and all three Delete waves (including Wave 2) into Pebble.
 	require.Eventually(t, func() bool {
 		inspector.TriggerSync(w.Channel(), true)
 		ch := env.Manager.GetForTest(pchannel)
-		if ch == nil {
+		if ch == nil || ch.LastObserved() < wave2Res.TimeTick {
 			return false
 		}
 		idx := ch.IndexForTest(vchannel)
@@ -1249,7 +1250,7 @@ func TestPKIndexChainMultiWaveAutocommitDeleteEndToEnd(t *testing.T) {
 					case message.MessageTypeInsert, message.MessageTypeUpsert, message.MessageTypeDelete:
 						dmlMsgs = append(dmlMsgs, m)
 					case message.MessageTypeTimeTick:
-						if m.TimeTick() >= postCheckTT {
+						if m.IsPersisted() && m.TimeTick() >= postCheckTT {
 							return
 						}
 					}
