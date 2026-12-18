@@ -1226,6 +1226,61 @@ func keyValuePairs(pairs []*commonpb.KeyValuePair) map[string]string {
 	return out
 }
 
+// FormatFieldSubscripts appends nested array subscripts (bare integers) or
+// JSON path components (quoted strings) onto label.
+func FormatFieldSubscripts(label string, isArray bool, nestedPath []string) string {
+	for _, key := range nestedPath {
+		if _, err := strconv.ParseInt(key, 10, 64); !isArray || err != nil {
+			key = strconv.Quote(key)
+		}
+		label += "[" + key + "]"
+	}
+	return label
+}
+
+// FormatGenericValue formats a planpb.GenericValue as a user-readable literal,
+// summarizing binary payloads as "<N bytes>" and truncating nested arrays at
+// maxElements when maxElements > 0.
+func FormatGenericValue(value *planpb.GenericValue, maxElements int) string {
+	if value == nil {
+		return "null"
+	}
+	switch typed := value.GetVal().(type) {
+	case *planpb.GenericValue_BoolVal:
+		return strconv.FormatBool(typed.BoolVal)
+	case *planpb.GenericValue_Int64Val:
+		return strconv.FormatInt(typed.Int64Val, 10)
+	case *planpb.GenericValue_FloatVal:
+		return strconv.FormatFloat(typed.FloatVal, 'g', -1, 64)
+	case *planpb.GenericValue_StringVal:
+		return strconv.Quote(typed.StringVal)
+	case *planpb.GenericValue_BytesVal:
+		return fmt.Sprintf("<%d bytes>", len(typed.BytesVal))
+	case *planpb.GenericValue_ArrayVal:
+		return FormatGenericValues(typed.ArrayVal.GetArray(), maxElements)
+	}
+	return "<value>"
+}
+
+// FormatGenericValues formats a slice of GenericValue literals as "[v1, v2]",
+// truncating after maxElements when maxElements > 0.
+func FormatGenericValues(values []*planpb.GenericValue, maxElements int) string {
+	var b strings.Builder
+	b.WriteByte('[')
+	for i, value := range values {
+		if maxElements > 0 && i == maxElements {
+			fmt.Fprintf(&b, ", ... <%d values>", len(values))
+			break
+		}
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString(FormatGenericValue(value, maxElements))
+	}
+	b.WriteByte(']')
+	return b.String()
+}
+
 func fieldLabel(f FieldRef) string {
 	label := f.Name
 	if label == "" {
@@ -1236,14 +1291,7 @@ func fieldLabel(f FieldRef) string {
 	// quoted key there), so its subscripts stay bare. A JSON path component is
 	// stored as a string whether it was written [0] or ["0"], and segcore reads
 	// both the same way, so JSON components are always quoted.
-	isArray := f.Type == schemapb.DataType_Array.String()
-	for _, key := range f.NestedPath {
-		if _, err := strconv.ParseInt(key, 10, 64); !isArray || err != nil {
-			key = strconv.Quote(key)
-		}
-		label += "[" + key + "]"
-	}
-	return label
+	return FormatFieldSubscripts(label, f.Type == schemapb.DataType_Array.String(), f.NestedPath)
 }
 
 func fieldLabels(fields []FieldRef) []string {
@@ -1271,11 +1319,24 @@ func indexLabel(f FieldRef) string {
 	return " indexes=[" + strings.Join(names, ",") + "]"
 }
 
+// FormatIntervalISO spells a planpb.Interval as an ISO 8601 duration such as
+// P1DT12H; a zero or nil interval is PT0S.
+func FormatIntervalISO(iv *planpb.Interval) string {
+	return formatDurationParts(iv.GetYears(), iv.GetMonths(), iv.GetDays(), iv.GetHours(), iv.GetMinutes(), iv.GetSeconds())
+}
+
 // isoDuration spells an interval the way the expression language accepts it,
 // as an ISO 8601 duration such as P1DT12H; a zero interval is PT0S.
 func isoDuration(iv *IntervalExplanation) string {
-	date := durationPart(iv.Years, "Y") + durationPart(iv.Months, "M") + durationPart(iv.Days, "D")
-	clock := durationPart(iv.Hours, "H") + durationPart(iv.Minutes, "M") + durationPart(iv.Seconds, "S")
+	if iv == nil {
+		return "PT0S"
+	}
+	return formatDurationParts(iv.Years, iv.Months, iv.Days, iv.Hours, iv.Minutes, iv.Seconds)
+}
+
+func formatDurationParts(years, months, days, hours, minutes, seconds int64) string {
+	date := durationPart(years, "Y") + durationPart(months, "M") + durationPart(days, "D")
+	clock := durationPart(hours, "H") + durationPart(minutes, "M") + durationPart(seconds, "S")
 	switch {
 	case clock != "":
 		return "P" + date + "T" + clock

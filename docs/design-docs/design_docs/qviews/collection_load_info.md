@@ -112,14 +112,15 @@ of physical objects are distinct from recovering the new-format records.
 
 ## Index DDL updates
 
-CreateIndex and DropIndex update the corresponding active LoadInfo as part of
-their durable DDL completion workflow. AlterIndex retains its existing admission
-rule: index parameters cannot be hot-updated on a loaded collection. It does not
-publish a live LoadInfo update; the next load obtains the updated metadata.
+CreateIndex, DropIndex, and AlterIndex update the corresponding active LoadInfo as part of
+their durable DDL completion workflow. Non-hot-reloadable index parameters still cannot be
+updated on a loaded collection, while hot-reloadable properties (such as scalar index
+`visible`) may be altered while loaded and publish a live LoadInfo update immediately.
 
 | DDL | New LoadInfo contents | Preparation effect |
 | --- | --- | --- |
-| CreateIndex | Add the exact IndexID for the affected field | New Views prepare the selected index when its artifacts are available |
+| CreateIndex | Add the visible IndexID for the affected field | New Views prepare the selected index when its artifacts are available |
+| AlterIndex | Recompute visible IndexIDs for the affected collection | New Views load newly visible indexes and drop hidden ones |
 | DropIndex | Remove the index reference | New Views stop selecting that index and prepare the remaining query capabilities |
 
 Persist index metadata first, then publish the corresponding immutable LoadInfo

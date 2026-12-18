@@ -185,3 +185,26 @@ func DeleteParams(from []*commonpb.KeyValuePair, deletes []string) []*commonpb.K
 		}
 	})
 }
+
+func UpdateParams(from []*commonpb.KeyValuePair, updates []*commonpb.KeyValuePair) []*commonpb.KeyValuePair {
+	updateKeys := make([]string, 0, len(updates))
+	for _, param := range updates {
+		updateKeys = append(updateKeys, param.GetKey())
+	}
+	cleaned := DeleteParams(from, updateKeys)
+	params := make(map[string]string, len(cleaned)+len(updates))
+	for _, param := range cleaned {
+		params[param.GetKey()] = param.GetValue()
+	}
+
+	for _, param := range updates {
+		params[param.GetKey()] = param.GetValue()
+	}
+
+	return lo.MapToSlice(params, func(k string, v string) *commonpb.KeyValuePair {
+		return &commonpb.KeyValuePair{
+			Key:   k,
+			Value: v,
+		}
+	})
+}

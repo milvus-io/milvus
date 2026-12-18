@@ -21,6 +21,7 @@
 #include "common/Tracer.h"
 #include "common/Utils.h"
 #include "common/protobuf_utils.h"
+#include "exec/Driver.h"
 #include "exec/Task.h"
 #include "fmt/core.h"
 #include "glog/logging.h"
@@ -279,7 +280,14 @@ ExecPlanNodeVisitor::visit(RetrievePlanNode& node) {
     auto snapshot = ReadSnapshot(*segment);
     auto active_count = snapshot ? snapshot->get_row_count()
                                  : segment->get_active_count(timestamp_);
+    if (explain_ != nullptr) {
+        explain_->SetRowsTotal(active_count);
+    }
     if (retrieve_candidate_budget_ && active_count == 0) {
+        if (explain_ != nullptr) {
+            exec::RegisterPlanOps(
+                node.plannodes_, false, explain_.get(), read_schema_.get());
+        }
         retrieve_result.has_more_result = false;
         retrieve_result.element_level_ =
             dynamic_cast<const plan::ElementFilterBitsNode*>(
@@ -305,6 +313,7 @@ ExecPlanNodeVisitor::visit(RetrievePlanNode& node) {
         std::unordered_map<std::string,
                            std::shared_ptr<milvus::exec::BaseConfig>>(),
         entity_ttl_physical_time_us_);
+    query_context->set_explain(explain_);
 
     query_context->set_read_schema(read_schema_);
     query_context->set_read_snapshot(snapshot);
@@ -446,6 +455,9 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
     auto snapshot = ReadSnapshot(*segment);
     auto active_count = snapshot ? snapshot->get_row_count()
                                  : segment->get_active_count(timestamp_);
+    if (explain_ != nullptr) {
+        explain_->SetRowsTotal(active_count);
+    }
 
     // Keep the features of this scan separate from other segments that
     // execute the same plan. A batched scan can serve different requests.
@@ -465,6 +477,16 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
         filter_only_result.total_data_cnt_ = 0;
 
         if (active_count == 0) {
+            if (explain_ != nullptr) {
+                auto filter_only_plan =
+                    ProtoParser::ExtractFilterOnlyPlan(node.plannodes_);
+                if (filter_only_plan != nullptr) {
+                    exec::RegisterPlanOps(filter_only_plan,
+                                          /*element_level_search=*/false,
+                                          explain_.get(),
+                                          read_schema_.get());
+                }
+            }
             filter_only_result.valid_count_ = 0;
             search_result_opt_ = std::move(filter_only_result);
             return;
@@ -497,6 +519,7 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
                 std::unordered_map<std::string,
                                    std::shared_ptr<milvus::exec::BaseConfig>>(),
                 entity_ttl_physical_time_us_);
+            query_context->set_explain(explain_);
 
             query_context->set_read_schema(read_schema_);
             query_context->set_read_snapshot(snapshot);
@@ -543,6 +566,12 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
     // PreExecute: skip all calculation
     if (active_count == 0) {
         const auto& placeholder = placeholder_group_->at(0);
+        if (explain_ != nullptr) {
+            exec::RegisterPlanOps(node.plannodes_,
+                                  placeholder.element_level_,
+                                  explain_.get(),
+                                  read_schema_.get());
+        }
         search_result_opt_ = empty_search_result(placeholder.num_of_queries_,
                                                  placeholder.element_level_);
         search_result_opt_->read_snapshot_ = snapshot;
@@ -565,6 +594,7 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
         std::unordered_map<std::string,
                            std::shared_ptr<milvus::exec::BaseConfig>>(),
         entity_ttl_physical_time_us_);
+    query_context->set_explain(explain_);
 
     query_context->set_read_schema(read_schema_);
     query_context->set_read_snapshot(snapshot);

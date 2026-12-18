@@ -82,4 +82,28 @@ func TestSQSearchMergeEligibility(t *testing.T) {
 	req.Req.Nq = 1
 	info.GroupSize = 1
 	checkPlan(true)
+
+	// Explain disables NQ batching for both normal and FilterOnly scans while
+	// still preserving deferRefine and zero Go proto decode on FilterOnly.
+	info.SearchTopkRatio = 2
+	info.RefineTopkRatio = 2
+	req.Req.SerializedExprPlan, err = proto.Marshal(plan)
+	require.NoError(t, err)
+	multiSegReads := &PinnedSegments{
+		Collection: r.search.reads.Collection,
+		Segments:   []PinnedSegment{r.search.reads.Segments[0], r.search.reads.Segments[0]},
+	}
+	s := &scheduledSearch{req: req, reads: multiSegReads, explain: true}
+	s.prepare()
+	require.Nil(t, s.compat)
+	require.True(t, s.deferRefine)
+
+	req.FilterOnly = true
+	req.Req.SerializedExprPlan = []byte{255}
+	s = &scheduledSearch{req: req, reads: r.search.reads, explain: true}
+	s.prepare()
+	require.Nil(t, s.compat)
+	s = &scheduledSearch{req: req, reads: r.search.reads, explain: false}
+	s.prepare()
+	require.NotNil(t, s.compat)
 }

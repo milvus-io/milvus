@@ -660,6 +660,16 @@ func parseSearchIteratorV2Info(searchParamsPair []*commonpb.KeyValuePair, groupB
 	return planIteratorV2Info, nil
 }
 
+// isIterativeFilterSearch matches C++ ProtoParser::ParseSearchInfo: top-level
+// hints takes precedence when non-empty; otherwise params.hints is checked.
+func isIterativeFilterSearch(hints, searchParamStr string) bool {
+	if hints != "" {
+		return hints == iterativeFilterKey
+	}
+	res := gjson.Get(searchParamStr, common.HintsKey)
+	return res.Exists() && res.Type == gjson.String && res.String() == iterativeFilterKey
+}
+
 // parseSearchInfo returns QueryInfo and offset
 func parseSearchInfo(searchParamsPair []*commonpb.KeyValuePair, schema *schemapb.CollectionSchema, rankParams *rankParams, largeTopKEnabled bool) (*SearchInfo, error) {
 	var topK int64
@@ -795,7 +805,7 @@ func parseSearchInfo(searchParamsPair []*commonpb.KeyValuePair, schema *schemapb
 	}
 
 	isRangeSearch = gjson.Get(searchParamStr, radiusKey).Exists()
-	isIterativeFilter = (hints == iterativeFilterKey) || strings.Contains(searchParamStr, iterativeFilterKey)
+	isIterativeFilter = isIterativeFilterSearch(hints, searchParamStr)
 	if !isRangeSearch && gjson.Get(searchParamStr, rangeFilterKey).Exists() {
 		return nil, merr.WrapErrParameterInvalid("range_filter", "",
 			"range_filter requires radius to be set; range_filter alone is not a valid range search parameter")

@@ -637,6 +637,94 @@ func IsAlwaysTruePlan(plan *planpb.PlanNode) bool {
 	return false
 }
 
+// ReferencedColumn identifies a column or nested JSON pointer path referenced
+// by a compiled planpb.Expr predicate.
+type ReferencedColumn struct {
+	FieldID  int64
+	JSONPath string
+}
+
+// CollectExprColumns appends every column reference inside expr into cols.
+func CollectExprColumns(expr *planpb.Expr, cols *[]ReferencedColumn) {
+	if expr == nil || cols == nil {
+		return
+	}
+	addCol := func(info *planpb.ColumnInfo) {
+		if info == nil {
+			return
+		}
+		*cols = append(*cols, ReferencedColumn{
+			FieldID:  info.GetFieldId(),
+			JSONPath: typeutil.EncodeJSONPointer(info.GetNestedPath()),
+		})
+	}
+	switch node := expr.GetExpr().(type) {
+	case *planpb.Expr_TermExpr:
+		addCol(node.TermExpr.GetColumnInfo())
+	case *planpb.Expr_UnaryExpr:
+		CollectExprColumns(node.UnaryExpr.GetChild(), cols)
+	case *planpb.Expr_BinaryExpr:
+		CollectExprColumns(node.BinaryExpr.GetLeft(), cols)
+		CollectExprColumns(node.BinaryExpr.GetRight(), cols)
+	case *planpb.Expr_CompareExpr:
+		addCol(node.CompareExpr.GetLeftColumnInfo())
+		addCol(node.CompareExpr.GetRightColumnInfo())
+	case *planpb.Expr_UnaryRangeExpr:
+		addCol(node.UnaryRangeExpr.GetColumnInfo())
+	case *planpb.Expr_BinaryRangeExpr:
+		addCol(node.BinaryRangeExpr.GetColumnInfo())
+	case *planpb.Expr_BinaryArithOpEvalRangeExpr:
+		addCol(node.BinaryArithOpEvalRangeExpr.GetColumnInfo())
+	case *planpb.Expr_BinaryArithExpr:
+		CollectExprColumns(node.BinaryArithExpr.GetLeft(), cols)
+		CollectExprColumns(node.BinaryArithExpr.GetRight(), cols)
+	case *planpb.Expr_ColumnExpr:
+		addCol(node.ColumnExpr.GetInfo())
+	case *planpb.Expr_ExistsExpr:
+		addCol(node.ExistsExpr.GetInfo())
+	case *planpb.Expr_JsonContainsExpr:
+		addCol(node.JsonContainsExpr.GetColumnInfo())
+	case *planpb.Expr_CallExpr:
+		for _, arg := range node.CallExpr.GetFunctionParameters() {
+			CollectExprColumns(arg, cols)
+		}
+	case *planpb.Expr_NullExpr:
+		addCol(node.NullExpr.GetColumnInfo())
+	case *planpb.Expr_RandomSampleExpr:
+		CollectExprColumns(node.RandomSampleExpr.GetPredicate(), cols)
+	case *planpb.Expr_GisfunctionFilterExpr:
+		addCol(node.GisfunctionFilterExpr.GetColumnInfo())
+	case *planpb.Expr_TimestamptzArithCompareExpr:
+		addCol(node.TimestamptzArithCompareExpr.GetTimestamptzColumn())
+	case *planpb.Expr_ElementFilterExpr:
+		CollectExprColumns(node.ElementFilterExpr.GetElementExpr(), cols)
+		CollectExprColumns(node.ElementFilterExpr.GetPredicate(), cols)
+	case *planpb.Expr_MatchExpr:
+		CollectExprColumns(node.MatchExpr.GetPredicate(), cols)
+	case *planpb.Expr_BloomFilterExpr:
+		addCol(node.BloomFilterExpr.GetColumnInfo())
+	case *planpb.Expr_RoaringFilterExpr:
+		addCol(node.RoaringFilterExpr.GetColumnInfo())
+	}
+}
+
+// CollectPlanFilterColumns returns all columns referenced by plan's filter predicate.
+func CollectPlanFilterColumns(plan *planpb.PlanNode) []ReferencedColumn {
+	if plan == nil {
+		return nil
+	}
+	var cols []ReferencedColumn
+	switch n := plan.GetNode().(type) {
+	case *planpb.PlanNode_VectorAnns:
+		CollectExprColumns(n.VectorAnns.GetPredicates(), &cols)
+	case *planpb.PlanNode_Query:
+		CollectExprColumns(n.Query.GetPredicates(), &cols)
+	case *planpb.PlanNode_Predicates:
+		CollectExprColumns(n.Predicates, &cols)
+	}
+	return cols
+}
+
 func canBeExecuted(e *ExprWithType) bool {
 	return typeutil.IsBoolType(e.dataType) && !e.nodeDependent
 }
