@@ -21,9 +21,11 @@ import (
 	"context"
 	"encoding/binary"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
+	"golang.org/x/time/rate"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/connectivity"
@@ -85,12 +87,18 @@ type clientManager struct {
 	config *clientConfig
 }
 
-func loadConfig(config map[string]string) (*clientConfig, error) {
+// loadConfig builds the client config from the function.models.zilliz.* group.
+// The config manager lowercases keys, so keys are matched case-insensitively.
+func loadConfig(rawConfig map[string]string) (*clientConfig, error) {
+	config := make(map[string]string, len(rawConfig))
+	for k, v := range rawConfig {
+		config[strings.ToLower(k)] = v
+	}
 	endpoint := config["endpoint"]
 	if endpoint == "" {
 		return nil, merr.WrapErrParameterInvalidMsg("zilliz client config error, lost endpoint config")
 	}
-	enableTLSStr := config["enableTLS"]
+	enableTLSStr := config["enabletls"]
 	enableTLS := false
 	if enableTLSStr != "" {
 		var err error
@@ -98,12 +106,34 @@ func loadConfig(config map[string]string) (*clientConfig, error) {
 			return nil, merr.Wrapf(err, "zilliz client config err: enableTLS:%s is not bool", enableTLSStr)
 		}
 	}
+	var conf *clientConfig
 	if enableTLS {
-		caPemPath := config["certFile"]
-		serverNameOverride := config["serverNameOverride"]
-		return defaultClientConfig(endpoint, enableTLS, caPemPath, serverNameOverride), nil
+		conf = defaultClientConfig(endpoint, enableTLS, config["certfile"], config["servernameoverride"])
+	} else {
+		conf = defaultClientConfig(endpoint, enableTLS, "", "")
 	}
-	return defaultClientConfig(endpoint, enableTLS, "", ""), nil
+	conf.ConnectTimeout = parseDurationConfig(config, "connecttimeout", conf.ConnectTimeout)
+	conf.KeepAliveTime = parseDurationConfig(config, "keepalivetime", conf.KeepAliveTime)
+	conf.KeepAliveTimeout = parseDurationConfig(config, "keepalivetimeout", conf.KeepAliveTimeout)
+	return conf, nil
+}
+
+// parseDurationConfig reads an optional duration such as "3s" or "500ms". A
+// missing key keeps the default. An invalid or non-positive value also keeps
+// the default and logs a warning, so a typo in the operator config does not
+// fail every model call. The value is not logged: the whole group is sensitive.
+func parseDurationConfig(config map[string]string, key string, defaultValue time.Duration) time.Duration {
+	value := config[key]
+	if value == "" {
+		return defaultValue
+	}
+	d, err := time.ParseDuration(value)
+	if err != nil || d <= 0 {
+		mlog.RatedWarn(context.TODO(), rate.Every(time.Minute), "invalid zilliz model client duration config, using default",
+			mlog.String("key", key), mlog.Duration("default", defaultValue))
+		return defaultValue
+	}
+	return d
 }
 
 func (m *clientManager) GetConn(clientConf *clientConfig) (*grpc.ClientConn, error) {
@@ -111,7 +141,9 @@ func (m *clientManager) GetConn(clientConf *clientConfig) (*grpc.ClientConn, err
 	defer m.mu.Unlock()
 
 	if m.conn != nil {
-		if clientConf.endpoint != m.config.endpoint {
+		// Rebuild on any config change, not only the endpoint, so that TLS and
+		// timeout changes take effect. Requests still on the old connection fail.
+		if *clientConf != *m.config {
 			err := m.conn.Close()
 			if err != nil {
 				mlog.Warn(context.TODO(), "Close connect failed", mlog.String("endpoint", m.config.endpoint), mlog.Err(err))

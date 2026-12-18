@@ -21,6 +21,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -29,11 +31,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
 	_ "google.golang.org/grpc/encoding/gzip"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/test/bufconn"
 
+	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/proto/modelservicepb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -160,6 +164,64 @@ func TestLoadConfig(t *testing.T) {
 				KeepAliveTimeout:   10 * time.Second,
 			},
 		},
+		{
+			// The config manager delivers keys in lower case.
+			name: "lowercase keys",
+			config: map[string]string{
+				"endpoint":           "localhost:8080",
+				"enabletls":          "true",
+				"certfile":           "/path/to/cert.pem",
+				"servernameoverride": "example.com",
+			},
+			expectError: false,
+			expected: &clientConfig{
+				endpoint:           "localhost:8080",
+				enableTLS:          true,
+				caPemPath:          "/path/to/cert.pem",
+				serverNameOverride: "example.com",
+				MaxRecvMsgSize:     1024 * 1024 * 100,
+				MaxSendMsgSize:     1024 * 1024 * 100,
+				ConnectTimeout:     3 * time.Second,
+				KeepAliveTime:      30 * time.Second,
+				KeepAliveTimeout:   10 * time.Second,
+			},
+		},
+		{
+			name: "custom timeouts",
+			config: map[string]string{
+				"endpoint":         "localhost:8080",
+				"connectTimeout":   "500ms",
+				"keepAliveTime":    "1m",
+				"keepAliveTimeout": "5s",
+			},
+			expectError: false,
+			expected: &clientConfig{
+				endpoint:         "localhost:8080",
+				MaxRecvMsgSize:   1024 * 1024 * 100,
+				MaxSendMsgSize:   1024 * 1024 * 100,
+				ConnectTimeout:   500 * time.Millisecond,
+				KeepAliveTime:    time.Minute,
+				KeepAliveTimeout: 5 * time.Second,
+			},
+		},
+		{
+			name: "invalid timeouts keep defaults",
+			config: map[string]string{
+				"endpoint":         "localhost:8080",
+				"connectTimeout":   "abc",
+				"keepAliveTime":    "-1s",
+				"keepAliveTimeout": "0s",
+			},
+			expectError: false,
+			expected: &clientConfig{
+				endpoint:         "localhost:8080",
+				MaxRecvMsgSize:   1024 * 1024 * 100,
+				MaxSendMsgSize:   1024 * 1024 * 100,
+				ConnectTimeout:   3 * time.Second,
+				KeepAliveTime:    30 * time.Second,
+				KeepAliveTimeout: 10 * time.Second,
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -173,6 +235,65 @@ func TestLoadConfig(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestLoadConfig_FromConfigFile reads a milvus.yaml the way the
+// function.models.zilliz.* ParamGroup does. The config manager returns the
+// keys lowercased, so camelCase lookups would miss them.
+func TestLoadConfig_FromConfigFile(t *testing.T) {
+	yamlPath := filepath.Join(t.TempDir(), "milvus.yaml")
+	yaml := `function:
+  models:
+    zilliz:
+      endpoint: localhost:8080
+      enableTLS: true
+      certFile: /path/to/cert.pem
+      serverNameOverride: example.com
+      connectTimeout: 5s
+`
+	require.NoError(t, os.WriteFile(yamlPath, []byte(yaml), 0o600))
+	mgr := config.NewManager()
+	require.NoError(t, mgr.AddSource(config.NewFileSource(&config.FileInfo{Files: []string{yamlPath}})))
+
+	prefix := "function.models.zilliz."
+	conf, err := loadConfig(mgr.GetEffectiveBy(config.WithPrefix(prefix), config.RemovePrefix(prefix)))
+	require.NoError(t, err)
+	assert.True(t, conf.enableTLS)
+	assert.Equal(t, "/path/to/cert.pem", conf.caPemPath)
+	assert.Equal(t, "example.com", conf.serverNameOverride)
+	assert.Equal(t, 5*time.Second, conf.ConnectTimeout)
+	assert.Equal(t, defaultKeepAliveTime, conf.KeepAliveTime)
+	assert.Equal(t, defaultKeepAliveTimeout, conf.KeepAliveTimeout)
+}
+
+func TestClientManager_GetConn_RebuildOnConfigChange(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	s := grpc.NewServer()
+	defer s.Stop()
+	go func() {
+		_ = s.Serve(lis)
+	}()
+
+	conf, err := loadConfig(map[string]string{"endpoint": lis.Addr().String()})
+	require.NoError(t, err)
+	mgr := &clientManager{}
+	defer mgr.Close()
+
+	conn1, err := mgr.GetConn(conf)
+	require.NoError(t, err)
+
+	same := *conf
+	conn2, err := mgr.GetConn(&same)
+	require.NoError(t, err)
+	assert.Same(t, conn1, conn2)
+
+	changed := *conf
+	changed.KeepAliveTime = time.Minute
+	conn3, err := mgr.GetConn(&changed)
+	require.NoError(t, err)
+	assert.NotSame(t, conn1, conn3)
+	assert.Equal(t, connectivity.Shutdown, conn1.GetState())
 }
 
 func TestDefaultClientConfig(t *testing.T) {
