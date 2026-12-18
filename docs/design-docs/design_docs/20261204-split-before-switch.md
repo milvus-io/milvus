@@ -67,5 +67,5 @@ message SplitTarget {
 1. **Dual-Source Recovery During `Draining`**: Until all `<= T_switch` tail growing segments flush and all inherited L1 segments reach `TransformStartAfterTimetick >= T_switch`, `S`'s WAL and `WALSummary` remain retained at `min(A_T1, A_T2)`:
    - QN restart/rebalance uses native bounded `TransformLog` subscription `(A, T_switch]` on `S` chained into live `T_i`.
    - SN restart/handoff uses two-segment `capture` recovery (`S <= T_switch` + `T_i >= G_i`).
-2. **Concurrent DDL Matrix**: `DropCollection` is always allowed and preempts the split; `AlterCollection`, `DropPartition`, `TruncateCollection`, `CreateSnapshot`, and `RestoreSnapshot` are rejected with retriable `ErrServiceNotReady`; `CreatePartition`, index DDL, and `Import` are rejected only during `Activating`.
+2. **Concurrent DDL Matrix**: `DropCollection` is always allowed and preempts the split; `AlterCollection`, `DropPartition`, `TruncateCollection`, `CreateSnapshot`, and `RestoreSnapshot` are rejected with retriable `ErrServiceNotReady`; `CreatePartition`, index DDL, and `Import` are rejected only during `Switching`.
 3. **PKIndex & PChannel Reuse**: Collections with PKIndex enabled are gated out until `PKIndexSplit` is implemented; retired PChannel reuse within the same collection is planned as follow-up work.
