@@ -122,7 +122,7 @@ func Wait(ctx context.Context, name string) error {
 }
 
 // VectorlessLease is a collection-scoped rule used by the diagnostic test runner.
-// Release is signalled by a sibling .release file so subsequent observations
+// Release is signaled by a sibling .release file so subsequent observations
 // can still be correlated with the original fixture.
 type VectorlessLease struct {
 	FixtureID         string  `json:"fixture_id"`

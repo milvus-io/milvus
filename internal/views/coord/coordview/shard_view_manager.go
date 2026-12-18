@@ -2,15 +2,15 @@ package coordview
 
 import (
 	"context"
-	"github.com/milvus-io/milvus/internal/util/rrcontrol"
-	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"sort"
 	"sync"
 	"time"
 
+	"github.com/milvus-io/milvus/internal/util/rrcontrol"
 	"github.com/milvus-io/milvus/internal/views/coord/coordview/syncer"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	qvobserve "github.com/milvus-io/milvus/internal/views/qviews/observe"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/stage"
