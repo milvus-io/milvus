@@ -1030,11 +1030,17 @@ ChunkedSegmentSealedImpl::CaptureSchemaSnapshot() const {
 void
 ChunkedSegmentSealedImpl::ValidateSchemaCompatibility(
     const SchemaPtr& plan_schema) const {
+    ValidateSchemaCompatibilityFromState(*CapturePublishedState(), plan_schema);
+}
+
+void
+ChunkedSegmentSealedImpl::ValidateSchemaCompatibilityFromState(
+    const PublishedSegmentState& state, const SchemaPtr& plan_schema) const {
     if (plan_schema == nullptr) {
         return;
     }
 
-    auto published_schema = CaptureSchemaSnapshot();
+    const auto& published_schema = state.schema;
     AssertInfo(published_schema != nullptr,
                "published schema is null for segment {}",
                id_);
@@ -1245,7 +1251,7 @@ class ChunkedSegmentSealedImpl::SealedReadSnapshot
 
     int64_t
     get_row_count() const override {
-        return state_->runtime->row_count;
+        return state_->runtime ? state_->runtime->row_count : 0;
     }
 
     std::shared_ptr<ChunkedColumnInterface>
@@ -2104,11 +2110,17 @@ ChunkedSegmentSealedImpl::PublishReopenState(
 
 bool
 ChunkedSegmentSealedImpl::HasFieldInLoadedManifest(FieldId field_id) const {
-    auto snapshot = CapturePublishedState();
-    if (!snapshot->load_info || !snapshot->load_info->HasManifestPath()) {
+    return HasFieldInLoadedManifestFromState(*CapturePublishedState(),
+                                             field_id);
+}
+
+bool
+ChunkedSegmentSealedImpl::HasFieldInLoadedManifestFromState(
+    const PublishedSegmentState& state, FieldId field_id) {
+    if (!state.load_info || !state.load_info->HasManifestPath()) {
         return true;
     }
-    return snapshot->load_info->HasFieldInLoadedManifest(field_id);
+    return state.load_info->HasFieldInLoadedManifest(field_id);
 }
 
 bool
@@ -4583,12 +4595,17 @@ ChunkedSegmentSealedImpl::DropIndex(const FieldId field_id,
 
 void
 ChunkedSegmentSealedImpl::check_search(const query::Plan* plan) const {
+    CheckSearchFromState(*CapturePublishedState(), plan);
+}
+
+void
+ChunkedSegmentSealedImpl::CheckSearchFromState(
+    const PublishedSegmentState& state, const query::Plan* plan) const {
     AssertInfo(plan, "Search plan is null");
     AssertInfo(plan->extra_info_opt_.has_value(),
                "Extra info of search plan doesn't have value");
 
-    auto snapshot = CapturePublishedState();
-    if (!snapshot->system_field_ready) {
+    if (!state.system_field_ready) {
         ThrowInfo(FieldNotLoaded,
                   "failed to load row ID or timestamp, potential missing "
                   "bin logs or "
@@ -4597,9 +4614,9 @@ ChunkedSegmentSealedImpl::check_search(const query::Plan* plan) const {
     }
 
     auto& request_fields = plan->extra_info_opt_.value().involved_fields_;
-    auto field_ready_bitset = snapshot->field_data_ready_bitset |
-                              snapshot->index_ready_bitset |
-                              snapshot->binlog_index_bitset;
+    auto field_ready_bitset = state.field_data_ready_bitset |
+                              state.index_ready_bitset |
+                              state.binlog_index_bitset;
 
     // allow absent fields after supporting add fields
     AssertInfo(request_fields.size() >= field_ready_bitset.size(),
@@ -6957,14 +6974,26 @@ ChunkedSegmentSealedImpl::bulk_subscript_from_state(
 }
 
 bool
+ChunkedSegmentSealedImpl::FieldAccessibleFromState(
+    const PublishedSegmentState& state, FieldId field_id) const {
+    return HasFieldDataFromState(state, field_id) ||
+           HasIndexFromState(state, field_id);
+}
+
+bool
 ChunkedSegmentSealedImpl::HasIndex(FieldId field_id) const {
-    auto snapshot = CapturePublishedState();
+    return HasIndexFromState(*CapturePublishedState(), field_id);
+}
+
+bool
+ChunkedSegmentSealedImpl::HasIndexFromState(const PublishedSegmentState& state,
+                                            FieldId field_id) const {
     if (!SystemProperty::Instance().IsSystem(field_id) &&
-        !field_exists_in_schema(snapshot->schema, field_id)) {
+        !field_exists_in_schema(state.schema, field_id)) {
         return false;
     }
-    return get_bit(snapshot->index_ready_bitset, field_id) ||
-           get_bit(snapshot->binlog_index_bitset, field_id);
+    return get_bit(state.index_ready_bitset, field_id) ||
+           get_bit(state.binlog_index_bitset, field_id);
 }
 
 bool
