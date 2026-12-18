@@ -119,7 +119,7 @@ BitmapIndex<T>::Build(size_t n, const T* data, const bool* valid_data) {
 
     if (data_.size() < DEFAULT_BITMAP_INDEX_BUILD_MODE_BOUND) {
         for (auto it = data_.begin(); it != data_.end(); ++it) {
-            bitsets_[it->first] = ConvertRoaringToBitset(it->second);
+            (*bitsets_)[it->first] = ConvertRoaringToBitset(it->second);
         }
         build_mode_ = BitmapIndexBuildMode::BITSET;
     } else {
@@ -452,7 +452,7 @@ BitmapIndex<T>::DeserializeIndexData(const uint8_t* data_ptr,
         data_ptr += value.getSizeInBytes();
 
         if (build_mode_ == BitmapIndexBuildMode::BITSET) {
-            bitsets_[key] = ConvertRoaringToBitset(value);
+            (*bitsets_)[key] = ConvertRoaringToBitset(value);
         } else {
             data_[key] = value;
         }
@@ -485,7 +485,7 @@ BitmapIndex<T>::BuildOffsetCache() {
             }
         } else {
             bitsets_offsets_cache_.resize(total_num_rows_);
-            for (auto it = bitsets_.begin(); it != bitsets_.end(); it++) {
+            for (auto it = bitsets_->begin(); it != bitsets_->end(); it++) {
                 const auto& bits = it->second;
                 for (size_t i = 0; i < bits.size(); i++) {
                     if (bits[i]) {
@@ -519,7 +519,7 @@ BitmapIndex<std::string>::DeserializeIndexData(
         data_ptr += value.getSizeInBytes();
 
         if (build_mode_ == BitmapIndexBuildMode::BITSET) {
-            bitsets_[key] = ConvertRoaringToBitset(value);
+            (*bitsets_)[key] = ConvertRoaringToBitset(value);
         } else {
             data_[key] = value;
         }
@@ -753,8 +753,8 @@ BitmapIndex<T>::In(const size_t n, const T* values) {
         const TargetBitmap* first = nullptr;
         folly::small_vector<const uint64_t*, 8> others;
         for (size_t i = 0; i < n; ++i) {
-            const auto it = FindPosting(bitsets_, values[i]);
-            if (it == bitsets_.end()) {
+            const auto it = FindPosting(*bitsets_, values[i]);
+            if (it == bitsets_->end()) {
                 continue;
             }
             if (!first) {
@@ -861,13 +861,8 @@ BitmapIndex<T>::NotIn(const size_t n, const T* values) {
     }
     for (size_t i = 0; i < n; ++i) {
         const auto& val = values[i];
-        if constexpr (std::is_floating_point_v<T>) {
-            if (std::isnan(val)) {
-                continue;
-            }
-        }
-        auto it = bitsets_.find(val);
-        if (it != bitsets_.end()) {
+        auto it = FindPosting(*bitsets_, val);
+        if (it != bitsets_->end()) {
             res -= it->second;
         }
     }
@@ -904,13 +899,13 @@ BitmapIndex<T>::RangeForBitset(const T& value, const OpType op) {
     if (ShouldSkip(value, value, op)) {
         return res;
     }
-    auto lb = bitsets_.begin();
-    auto ub = bitsets_.end();
+    auto lb = bitsets_->begin();
+    auto ub = bitsets_->end();
 
     switch (op) {
         case OpType::LessThan: {
-            ub = std::lower_bound(bitsets_.begin(),
-                                  bitsets_.end(),
+            ub = std::lower_bound(bitsets_->begin(),
+                                  bitsets_->end(),
                                   std::make_pair(value, TargetBitmap()),
                                   [](const auto& lhs, const auto& rhs) {
                                       return lhs.first < rhs.first;
@@ -918,8 +913,8 @@ BitmapIndex<T>::RangeForBitset(const T& value, const OpType op) {
             break;
         }
         case OpType::LessEqual: {
-            ub = std::upper_bound(bitsets_.begin(),
-                                  bitsets_.end(),
+            ub = std::upper_bound(bitsets_->begin(),
+                                  bitsets_->end(),
                                   std::make_pair(value, TargetBitmap()),
                                   [](const auto& lhs, const auto& rhs) {
                                       return lhs.first < rhs.first;
@@ -927,8 +922,8 @@ BitmapIndex<T>::RangeForBitset(const T& value, const OpType op) {
             break;
         }
         case OpType::GreaterThan: {
-            lb = std::upper_bound(bitsets_.begin(),
-                                  bitsets_.end(),
+            lb = std::upper_bound(bitsets_->begin(),
+                                  bitsets_->end(),
                                   std::make_pair(value, TargetBitmap()),
                                   [](const auto& lhs, const auto& rhs) {
                                       return lhs.first < rhs.first;
@@ -936,8 +931,8 @@ BitmapIndex<T>::RangeForBitset(const T& value, const OpType op) {
             break;
         }
         case OpType::GreaterEqual: {
-            lb = std::lower_bound(bitsets_.begin(),
-                                  bitsets_.end(),
+            lb = std::lower_bound(bitsets_->begin(),
+                                  bitsets_->end(),
                                   std::make_pair(value, TargetBitmap()),
                                   [](const auto& lhs, const auto& rhs) {
                                       return lhs.first < rhs.first;
@@ -1120,19 +1115,19 @@ BitmapIndex<T>::RangeForBitset(const T& lower_value,
         return res;
     }
 
-    auto lb = bitsets_.begin();
-    auto ub = bitsets_.end();
+    auto lb = bitsets_->begin();
+    auto ub = bitsets_->end();
 
     if (lb_inclusive) {
-        lb = std::lower_bound(bitsets_.begin(),
-                              bitsets_.end(),
+        lb = std::lower_bound(bitsets_->begin(),
+                              bitsets_->end(),
                               std::make_pair(lower_value, TargetBitmap()),
                               [](const auto& lhs, const auto& rhs) {
                                   return lhs.first < rhs.first;
                               });
     } else {
-        lb = std::upper_bound(bitsets_.begin(),
-                              bitsets_.end(),
+        lb = std::upper_bound(bitsets_->begin(),
+                              bitsets_->end(),
                               std::make_pair(lower_value, TargetBitmap()),
                               [](const auto& lhs, const auto& rhs) {
                                   return lhs.first < rhs.first;
@@ -1140,15 +1135,15 @@ BitmapIndex<T>::RangeForBitset(const T& lower_value,
     }
 
     if (ub_inclusive) {
-        ub = std::upper_bound(bitsets_.begin(),
-                              bitsets_.end(),
+        ub = std::upper_bound(bitsets_->begin(),
+                              bitsets_->end(),
                               std::make_pair(upper_value, TargetBitmap()),
                               [](const auto& lhs, const auto& rhs) {
                                   return lhs.first < rhs.first;
                               });
     } else {
-        ub = std::lower_bound(bitsets_.begin(),
-                              bitsets_.end(),
+        ub = std::lower_bound(bitsets_->begin(),
+                              bitsets_->end(),
                               std::make_pair(upper_value, TargetBitmap()),
                               [](const auto& lhs, const auto& rhs) {
                                   return lhs.first < rhs.first;
@@ -1354,7 +1349,7 @@ BitmapIndex<T>::Reverse_Lookup(size_t idx) const {
                 }
             }
         } else {
-            for (auto it = bitsets_.begin(); it != bitsets_.end(); it++) {
+            for (auto it = bitsets_->begin(); it != bitsets_->end(); it++) {
                 if (it->second[idx]) {
                     return it->first;
                 }
@@ -1428,9 +1423,9 @@ BitmapIndex<T>::ShouldSkip(const T lower_value,
             return should_skip;
         }
     } else {
-        if (!bitsets_.empty()) {
-            auto lower_bound = bitsets_.begin()->first;
-            auto upper_bound = bitsets_.rbegin()->first;
+        if (!bitsets_->empty()) {
+            auto lower_bound = bitsets_->begin()->first;
+            auto upper_bound = bitsets_->rbegin()->first;
             bool should_skip = skip(op, lower_bound, upper_bound);
             return should_skip;
         }
@@ -1475,7 +1470,7 @@ BitmapIndex<std::string>::Query(const DatasetPtr& dataset) {
             }
         }
     } else {
-        for (auto it = bitsets_.begin(); it != bitsets_.end(); ++it) {
+        for (auto it = bitsets_->begin(); it != bitsets_->end(); ++it) {
             const auto& key = it->first;
             if (milvus::query::Match(key, val, op)) {
                 res |= it->second;

@@ -129,6 +129,11 @@ class ScalarIndex : public IndexBase {
     virtual const TargetBitmap
     In(size_t n, const T* values) = 0;
 
+    virtual std::shared_ptr<const TargetBitmap>
+    SharedPosting(const T& value) const {
+        return nullptr;
+    }
+
     virtual const TargetBitmap
     IsNull() = 0;
 
