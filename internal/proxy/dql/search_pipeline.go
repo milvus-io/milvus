@@ -1263,6 +1263,9 @@ func (op *rerankOperator) run(ctx context.Context, span trace.Span, inputs ...an
 	}}, nil
 }
 
+// requeryOperator fetches field data again by primary key. It always fetches
+// every output field of the request (see requeryOutputFields), so the first
+// search of a pipeline with this operator does not need to return them.
 type requeryOperator struct {
 	readSchema     *schemaInfo
 	queryViewPlans []queryclient.ShardPlan
@@ -3748,7 +3751,7 @@ var searchWithOrderByPipe = &pipelineDef{
 	},
 }
 
-// hasRequery reports whether the pipeline fetches field data again by primary key.
+// hasRequery reports whether the pipeline has a requeryOp node.
 func (d *pipelineDef) hasRequery() bool {
 	return lo.ContainsBy(d.nodes, func(n *nodeDef) bool { return n.opName == requeryOp })
 }
@@ -3761,6 +3764,8 @@ func selectPipelineDef(t *SearchTask, needRequery bool) *pipelineDef {
 	case t.aggCtx != nil:
 		return searchWithAggPipe
 	case t.GetIsAdvanced():
+		// order_by is empty here: initAdvancedSearchRequest rejects it for
+		// hybrid search. If that changes, this case must handle order_by.
 		return selectHybridPipelineDef(t, needRequery)
 	case len(t.orderByFields) > 0:
 		// order_by sorts by scalar fields that the first search may not return,

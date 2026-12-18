@@ -3711,6 +3711,42 @@ func (s *SearchPipelineSuite) TestFilterFieldOperatorWithStructArrayFields() {
 	}
 }
 
+func (s *SearchPipelineSuite) TestEndOperatorDropsFieldsNotInOutput() {
+	// A pipeline may carry a field the user did not ask for, such as an
+	// order_by field fetched by the requery. The end operator drops it.
+	task := &SearchTask{
+		schema: &schemaInfo{
+			CollectionSchema: &schemapb.CollectionSchema{
+				Fields: []*schemapb.FieldSchema{
+					{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+					{FieldID: 101, Name: "ts", DataType: schemapb.DataType_Int64},
+					{FieldID: 102, Name: "price", DataType: schemapb.DataType_Int64},
+				},
+			},
+		},
+		translatedOutputFields: []string{"ts"},
+	}
+
+	op, err := newEndOperator(task, nil)
+	s.NoError(err)
+
+	searchResults := &milvuspb.SearchResults{
+		Results: &schemapb.SearchResultData{
+			FieldsData: []*schemapb.FieldData{
+				{FieldId: 101}, // ts
+				{FieldId: 102}, // price
+			},
+		},
+	}
+
+	results, err := op.run(context.Background(), s.span, searchResults, []*milvuspb.SearchResults{{Results: &schemapb.SearchResultData{AllSearchCount: 0}}})
+	s.NoError(err)
+
+	fields := results[0].(*milvuspb.SearchResults).GetResults().GetFieldsData()
+	s.Require().Len(fields, 1)
+	s.Equal("ts", fields[0].GetFieldName())
+}
+
 func (s *SearchPipelineSuite) TestEndOperatorRoundsScores() {
 	task := &SearchTask{
 		queryInfos: []*planpb.QueryInfo{{RoundDecimal: 0}},

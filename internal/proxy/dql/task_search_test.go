@@ -8185,10 +8185,13 @@ func TestSearchTask_OrderBySkipsOutputFieldsInFirstSearch(t *testing.T) {
 		},
 	})
 
-	newTask := func(orderBy bool) *SearchTask {
+	newTask := func(orderBy bool, outputFields ...string) *SearchTask {
+		if len(outputFields) == 0 {
+			outputFields = []string{"ts"}
+		}
 		request := &milvuspb.SearchRequest{
 			CollectionName: "order_by_output_fields",
-			OutputFields:   []string{"ts"},
+			OutputFields:   outputFields,
 			Nq:             1,
 			SearchParams: []*commonpb.KeyValuePair{
 				{Key: AnnsFieldKey, Value: "vec"},
@@ -8273,11 +8276,32 @@ func TestSearchTask_OrderBySkipsOutputFieldsInFirstSearch(t *testing.T) {
 
 		var ts []int64
 		for _, field := range result.GetResults().GetFieldsData() {
-			require.NotEqual(t, "price", field.GetFieldName(), "order_by field is not a user output field")
 			if field.GetFieldName() == "ts" {
 				ts = field.GetScalars().GetLongData().GetData()
 			}
 		}
 		require.Equal(t, []int64{1002, 1003, 1001}, ts)
+	})
+
+	t.Run("with order_by and a vector output field the first search fetches no output fields", func(t *testing.T) {
+		task := newTask(true, "ts", "vec")
+		require.NoError(t, task.initSearchRequest(ctx))
+		require.Same(t, searchWithOrderByPipe, task.pipelineDef)
+		require.Empty(t, planOf(task).GetOutputFieldIds())
+	})
+
+	t.Run("with order_by and search_aggregation the first search fetches output fields", func(t *testing.T) {
+		// The aggregation pipeline has no requery, with or without order_by.
+		task := newTask(true)
+		groupFieldIDs := []int64{tsFieldID}
+		task.GroupByFieldIds = groupFieldIDs
+		aggCtx, err := search_agg.NewContext(1, []search_agg.LevelContext{{OwnFieldIDs: groupFieldIDs, Size: 1}}, groupFieldIDs, nil)
+		require.NoError(t, err)
+		task.aggCtx = aggCtx
+
+		require.NoError(t, task.initSearchRequest(ctx))
+		require.Same(t, searchWithAggPipe, task.pipelineDef)
+		require.False(t, task.pipelineDef.hasRequery())
+		require.Subset(t, planOf(task).GetOutputFieldIds(), []int64{pkFieldID, tsFieldID})
 	})
 }
