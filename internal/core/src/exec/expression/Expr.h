@@ -2435,7 +2435,7 @@ class SegmentExpr : public Expr {
     template <typename T, typename FUNC, typename... ValTypes>
     VectorPtr
     ProcessIndexChunks(FUNC func, const ValTypes&... values) {
-        return ProcessIndexChunksImpl<T>(func, false, values...);
+        return ProcessIndexChunksImpl<T>(func, false, nullptr, values...);
     }
 
     // ProcessIndexChunks with func_returns_row_level flag
@@ -2444,7 +2444,7 @@ class SegmentExpr : public Expr {
     template <typename T, typename FUNC, typename... ValTypes>
     VectorPtr
     ProcessIndexChunksWithRowLevel(FUNC func, const ValTypes&... values) {
-        return ProcessIndexChunksImpl<T>(func, true, values...);
+        return ProcessIndexChunksImpl<T>(func, true, nullptr, values...);
     }
 
     TargetBitmap
@@ -2496,35 +2496,13 @@ class SegmentExpr : public Expr {
         return valid_result;
     }
 
-    template <typename T>
-    VectorPtr
-    TrySharedPosting(const T& value) {
-        if (cached_index_chunk_id_ == 0 || num_index_chunk_ != 1) {
-            return nullptr;
-        }
-        auto validity = FullIndexValidity();
-        if (!validity) {
-            return nullptr;
-        }
-        auto posting = PredicateReader<T>()->SharedPosting(value);
-        if (!posting) {
-            return nullptr;
-        }
-        AssertInfo(posting->size() == active_count_, "unexpected posting size");
-        auto result = std::make_shared<ColumnVector>(std::move(posting),
-                                                     std::move(*validity));
-        current_index_chunk_pos_ += active_count_;
-        return result;
-    }
-
     // Partial batches, element coordinates and cache flights retain their
     // existing ownership and slicing protocol.
     std::optional<BitmapValidity>
     FullIndexValidity() const {
         if (!execute_all_at_once_ || selected_element_level_result_ ||
             !null_reader_ || !selected_reader_ ||
-            selected_reader_->Count() != active_count_ ||
-            (ExprResCacheManager::IsEnabled() && HasExprCacheIdentity())) {
+            selected_reader_->Count() != active_count_) {
             return std::nullopt;
         }
         return null_reader_->SharedValidity();
@@ -2534,6 +2512,7 @@ class SegmentExpr : public Expr {
     VectorPtr
     ProcessIndexChunksImpl(FUNC func,
                            bool func_returns_row_level,
+                           const index_value_t<T>* point,
                            const ValTypes&... values) {
         AssertInfo(num_index_chunk_ == 1,
                    "scalar index should have exactly 1 chunk, got {}",
@@ -2543,16 +2522,6 @@ class SegmentExpr : public Expr {
         // Cache index result (execute only once)
         if (cached_index_chunk_id_ != 0) {
             cached_is_nested_index_ = selected_element_level_result_;
-
-            if (auto validity = FullIndexValidity()) {
-                auto data = func(predicate, values...);
-                AssertInfo(data.size() == active_count_,
-                           "unexpected index result size");
-                auto column = std::make_shared<ColumnVector>(
-                    std::move(data), std::move(*validity));
-                current_index_chunk_pos_ += active_count_;
-                return column;
-            }
 
             // Only a complete row-domain result may join a flight. A nested
             // reader is eligible when func performs the element-to-row fold
@@ -2568,6 +2537,25 @@ class SegmentExpr : public Expr {
                 [this]() { return CacheSignature(); },
                 active_count_,
                 [&]() -> ExprCacheHelper::ComputeResult {
+                    if (auto validity = FullIndexValidity()) {
+                        if (point) {
+                            if (auto posting =
+                                    predicate->SharedPosting(*point)) {
+                                AssertInfo(posting->size() == active_count_,
+                                           "unexpected posting size");
+                                return {TargetBitmap{},
+                                        TargetBitmap{},
+                                        std::move(validity),
+                                        std::move(posting)};
+                            }
+                        }
+                        auto data = func(predicate, values...);
+                        AssertInfo(data.size() == active_count_,
+                                   "unexpected index result size");
+                        return {std::move(data),
+                                TargetBitmap{},
+                                std::move(validity)};
+                    }
                     TargetBitmap res = func(predicate, values...);
 
                     TargetBitmap valid_res;
@@ -2584,6 +2572,10 @@ class SegmentExpr : public Expr {
                 /*enable_cache_write=*/true,
                 feature_recorder_,
                 flight_eligible ? &flight_options : nullptr);
+            if (cached.column) {
+                current_index_chunk_pos_ += active_count_;
+                return std::move(cached.column);
+            }
             cached_index_chunk_res_ = cached.result;
             cached_index_chunk_valid_res_ = cached.valid;
             cached_index_chunk_id_ = 0;
