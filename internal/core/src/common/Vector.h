@@ -18,6 +18,7 @@
 
 #include <memory>
 
+#include "common/BitmapValidity.h"
 #include "common/EasyAssert.h"
 #include "Types.h"
 #include "bitset/bitset.h"
@@ -151,6 +152,11 @@ class ColumnVector final : public SimpleVector {
                                                              std::move(bitmap));
     }
 
+    ColumnVector(TargetBitmap&& bitmap, BitmapValidity validity)
+        : ColumnVector(std::move(bitmap), TargetBitmap{}) {
+        SetValidity(std::move(validity));
+    }
+
     ColumnVector(FieldDataPtr&& value,
                  TargetBitmap&& valid_bitmap,
                  size_t null_count,
@@ -237,6 +243,7 @@ class ColumnVector final : public SimpleVector {
 
     void
     nullAt(size_t index) {
+        MaterializeValidity();
         // Update null_count_ when setting a value to null
         if (valid_values_[index]) {
             // Was valid, now null: increment count
@@ -247,6 +254,7 @@ class ColumnVector final : public SimpleVector {
 
     void
     clearNullAt(size_t index) {
+        MaterializeValidity();
         // Update null_count_ when clearing a null value
         if (!valid_values_[index]) {
             // Was null, now valid: decrement count
@@ -260,7 +268,11 @@ class ColumnVector final : public SimpleVector {
 
     bool
     ValidAt(size_t index) override {
-        return valid_values_[index];
+        if (!validity_) {
+            return valid_values_[index];
+        }
+        return validity_->bits ? (*validity_->bits)[index]
+                               : validity_->kind == ValidityKind::AllValid;
     }
 
     void*
@@ -270,7 +282,38 @@ class ColumnVector final : public SimpleVector {
 
     void*
     GetValidRawData() {
+        MaterializeValidity();
         return valid_values_.data();
+    }
+
+    // A writable mask has no cached statistics. Treat it as mixed even
+    // when the caller has just filled it with ones.
+    ValidityKind
+    GetValidityKind() const {
+        return validity_ ? validity_->kind : ValidityKind::Mixed;
+    }
+
+    uint64_t
+    ValidityWord(size_t i) const {
+        if (!validity_) {
+            return valid_values_.data()[i];
+        }
+        if (validity_->bits) {
+            return validity_->bits->data()[i];
+        }
+        return validity_->kind == ValidityKind::AllValid ? ~uint64_t{0} : 0;
+    }
+
+    void
+    SetValidity(BitmapValidity validity) {
+        AssertInfo(is_bitmap_ &&
+                       (validity.kind == ValidityKind::Mixed
+                            ? validity.bits && validity.bits->size() == length_
+                            : !validity.bits),
+                   "invalid bitmap validity");
+        valid_values_ = TargetBitmap{};
+        validity_ = std::move(validity);
+        null_count_.reset();
     }
 
     template <typename As>
@@ -409,8 +452,6 @@ class ColumnVector final : public SimpleVector {
 
         const uint64_t* data =
             reinterpret_cast<const uint64_t*>(values_->Data());
-        const uint64_t* valid =
-            reinterpret_cast<const uint64_t*>(valid_values_.data());
 
         const size_t num_full_words = len / 64;
         const size_t tail_bits = len % 64;
@@ -421,7 +462,7 @@ class ColumnVector final : public SimpleVector {
 
         // Process full 64-bit words with early termination
         for (size_t i = 0; i < num_full_words; ++i) {
-            if ((data[i] & valid[i]) != all_ones) {
+            if ((data[i] & ValidityWord(i)) != all_ones) {
                 return false;
             }
         }
@@ -429,8 +470,8 @@ class ColumnVector final : public SimpleVector {
         // Process remaining bits (if any)
         if (tail_bits > 0) {
             const uint64_t mask = (1ULL << tail_bits) - 1;
-            if (((data[num_full_words] & valid[num_full_words]) & mask) !=
-                mask) {
+            if (((data[num_full_words] & ValidityWord(num_full_words)) &
+                 mask) != mask) {
                 return false;
             }
         }
@@ -451,8 +492,6 @@ class ColumnVector final : public SimpleVector {
 
         const uint64_t* data =
             reinterpret_cast<const uint64_t*>(values_->Data());
-        const uint64_t* valid =
-            reinterpret_cast<const uint64_t*>(valid_values_.data());
 
         const size_t num_full_words = len / 64;
         const size_t tail_bits = len % 64;
@@ -463,7 +502,7 @@ class ColumnVector final : public SimpleVector {
 
         // Process full 64-bit words with early termination
         for (size_t i = 0; i < num_full_words; ++i) {
-            if ((valid[i] & ~data[i]) != all_ones) {
+            if ((ValidityWord(i) & ~data[i]) != all_ones) {
                 return false;
             }
         }
@@ -471,8 +510,8 @@ class ColumnVector final : public SimpleVector {
         // Process remaining bits (if any)
         if (tail_bits > 0) {
             const uint64_t mask = (1ULL << tail_bits) - 1;
-            if (((valid[num_full_words] & ~data[num_full_words]) & mask) !=
-                mask) {
+            if (((ValidityWord(num_full_words) & ~data[num_full_words]) &
+                 mask) != mask) {
                 return false;
             }
         }
@@ -481,6 +520,19 @@ class ColumnVector final : public SimpleVector {
     }
 
  private:
+    void
+    MaterializeValidity() {
+        if (validity_) {
+            valid_values_ =
+                validity_->bits
+                    ? validity_->bits->clone()
+                    : TargetBitmap(length_,
+                                   validity_->kind == ValidityKind::AllValid);
+            validity_.reset();
+        }
+    }
+
+    std::optional<BitmapValidity> validity_;
     bool is_bitmap_;  // TODO: remove the field after implementing BitmapVector
     DataType element_type_{DataType::NONE};
     FieldDataPtr values_;

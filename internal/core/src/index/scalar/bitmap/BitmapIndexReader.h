@@ -132,6 +132,7 @@ struct BitmapPostingStorage {
     std::shared_ptr<BitmapMmapOwner> mmap_owner;
     BitmapPostingMap<T, Posting> postings;
     BitmapStorageOptions options;
+    ValidityKind validity_kind;
     std::vector<const T*> offset_cache;
     // Keys in map order and range_prefix[i] = rows in the first i postings,
     // for complement range evaluation. Empty unless that path is allowed.

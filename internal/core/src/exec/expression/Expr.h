@@ -2494,6 +2494,19 @@ class SegmentExpr : public Expr {
         return valid_result;
     }
 
+    // Partial batches, element coordinates and cache flights retain their
+    // existing ownership and slicing protocol.
+    std::optional<BitmapValidity>
+    FullIndexValidity() const {
+        if (!execute_all_at_once_ || selected_element_level_result_ ||
+            !null_reader_ || !selected_reader_ ||
+            selected_reader_->Count() != active_count_ ||
+            (ExprResCacheManager::IsEnabled() && HasExprCacheIdentity())) {
+            return std::nullopt;
+        }
+        return null_reader_->SharedValidity();
+    }
+
     template <typename T, typename FUNC, typename... ValTypes>
     VectorPtr
     ProcessIndexChunksImpl(FUNC func,
@@ -2507,6 +2520,16 @@ class SegmentExpr : public Expr {
         // Cache index result (execute only once)
         if (cached_index_chunk_id_ != 0) {
             cached_is_nested_index_ = selected_element_level_result_;
+
+            if (auto validity = FullIndexValidity()) {
+                auto data = func(predicate, values...);
+                AssertInfo(data.size() == active_count_,
+                           "unexpected index result size");
+                auto column = std::make_shared<ColumnVector>(
+                    std::move(data), std::move(*validity));
+                current_index_chunk_pos_ += active_count_;
+                return column;
+            }
 
             // Only a complete row-domain result may join a flight. A nested
             // reader is eligible when func performs the element-to-row fold

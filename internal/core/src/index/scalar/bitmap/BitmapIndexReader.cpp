@@ -437,6 +437,14 @@ class BitmapIndexReaderImplCommon : public BitmapIndexReader<T> {
         return result;
     }
 
+    std::optional<BitmapValidity>
+    SharedValidity() const override {
+        const auto& pin = GetStorage();
+        return BitmapValidity::Share(pin->validity_kind,
+                                     std::shared_ptr<const TargetBitmap>(
+                                         pin, &pin->options.valid_bitset));
+    }
+
     TargetBitmap
     IsNotNull() const override {
         const auto& pin = GetStorage();
@@ -655,6 +663,7 @@ BitmapPostingStorage<T, Posting>::BitmapPostingStorage(
                "bitmap validity size {} does not match row count {}",
                options.valid_bitset.size(),
                options.total_num_rows);
+    validity_kind = BitmapValidity::Classify(options.valid_bitset);
     if (options.value_type == DataType::NONE) {
         options.value_type = CppDataType<bitmap_query_t<T>>();
     }

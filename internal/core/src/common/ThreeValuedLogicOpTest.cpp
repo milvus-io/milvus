@@ -683,3 +683,38 @@ TEST(ThreeValuedLogicOpTest, LargeScaleOr) {
             << "Valid mismatch at index " << i;
     }
 }
+
+TEST(ThreeValuedLogicOpTest, UniformValidityMaterializesOnWrite) {
+    for (bool valid : {false, true}) {
+        auto mask = std::make_shared<TargetBitmap>(65, valid);
+        auto kind = BitmapValidity::Classify(*mask);
+        EXPECT_EQ(kind, valid ? ValidityKind::AllValid : ValidityKind::AllNull);
+        auto validity = BitmapValidity::Share(kind, mask);
+        EXPECT_FALSE(validity.bits);
+        ColumnVector column(TargetBitmap(65, true), validity);
+        EXPECT_EQ(column.AllTrue(), valid);
+        EXPECT_FALSE(column.AllFalse());
+        EXPECT_EQ(column.ValidAt(64), valid);
+        column.nullAt(64);
+        EXPECT_FALSE(column.ValidAt(64));
+        column.clearNullAt(64);
+        EXPECT_TRUE(column.ValidAt(64));
+        EXPECT_EQ(column.ValidAt(0), valid);
+    }
+}
+
+TEST(ThreeValuedLogicOpTest, SharedValidityDetachesOnWrite) {
+    auto bits = std::make_shared<TargetBitmap>(65, true);
+    bits->reset(64);
+    auto mask = BitmapValidity::Share(BitmapValidity::Classify(*bits), bits);
+    ColumnVector a(TargetBitmap(65, false), mask);
+    ColumnVector b(TargetBitmap(65, false), mask);
+    EXPECT_FALSE(a.AllFalse());
+    TargetBitmapView writable(a.GetValidRawData(), 65);
+    writable.set();
+    EXPECT_TRUE(a.AllFalse());
+    EXPECT_FALSE(b.ValidAt(64));
+    b.nullAt(0);
+    EXPECT_TRUE((*bits)[0]);
+    EXPECT_FALSE((*bits)[64]);
+}
