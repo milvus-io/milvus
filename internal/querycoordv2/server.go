@@ -38,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/internal/kv/tikv"
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/metastore/kv/generic"
 	"github.com/milvus-io/milvus/internal/metastore/kv/querycoord"
 	"github.com/milvus-io/milvus/internal/metastore/kv/queryview"
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
@@ -84,9 +85,12 @@ type Server struct {
 	mixCoord types.MixCoord
 
 	// Meta
-	store  metastore.QueryCoordCatalog
-	meta   *meta.Meta
-	broker meta.Broker
+	store metastore.QueryCoordCatalog
+	// catalog is the generic catalog of the QueryCoord model types (resource
+	// groups), over the raw meta KV.
+	catalog metastore.GenericCatalog
+	meta    *meta.Meta
+	broker  meta.Broker
 
 	// metaView is the shared metacache.MetaView injected by MixCoord.
 	metaView metacache.MetaView
@@ -256,9 +260,12 @@ func (s *Server) initQueryCoord() error {
 	case util.MetaStoreTypeTiKV:
 		s.kv = tikv.NewTiKV(s.tikvCli, Params.TiKVCfg.MetaRootPath.GetValue(),
 			tikv.WithRequestTimeout(paramtable.Get().TiKVCfg.RequestTimeout.GetAsDuration(time.Millisecond)))
+		s.catalog = generic.NewCatalog(s.kv, Params.TiKVCfg.MetaRootPath.GetValue())
 		idAllocatorKV = tsoutil.NewTSOTiKVBase(s.tikvCli, Params.TiKVCfg.KvRootPath.GetValue(), "querycoord-id-allocator")
 	case util.MetaStoreTypeEtcd:
 		s.kv = s.newEtcdMetaKV()
+		// the raw KV: the prefetch wrapper below hides the etcd capabilities
+		s.catalog = generic.NewCatalog(s.kv, Params.EtcdCfg.MetaRootPath.GetValue())
 		if s.metaPrefetch != nil {
 			s.kv = s.metaPrefetch
 			defer s.metaPrefetch.release()
@@ -339,7 +346,7 @@ func (s *Server) initMeta() error {
 		return merr.WrapErrServiceInternal("querycoord meta view is not set")
 	}
 	s.store = querycoord.NewCatalog(s.kv)
-	s.meta = meta.NewMeta(s.store, s.nodeMgr, s.metaView)
+	s.meta = meta.NewMeta(s.catalog, s.nodeMgr, s.metaView)
 
 	s.broker = meta.NewCoordinatorBroker(
 		s.mixCoord,

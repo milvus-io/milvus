@@ -27,6 +27,7 @@ import (
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/metastore/kv/generic"
 	"github.com/milvus-io/milvus/internal/metastore/kv/querycoord"
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
 	"github.com/milvus-io/milvus/internal/querycoordv2/params"
@@ -75,7 +76,7 @@ func (suite *OpsServiceSuite) SetupTest() {
 
 	suite.store = querycoord.NewCatalog(suite.kv)
 	suite.nodeMgr = session.NewNodeManager()
-	suite.meta = meta.NewMeta(suite.store, suite.nodeMgr, metacache.NewMetaStore(nil))
+	suite.meta = meta.NewMeta(generic.NewCatalog(suite.kv, ""), suite.nodeMgr, metacache.NewMetaStore(nil))
 	suite.broker = meta.NewMockBroker(suite.T())
 	suite.cluster = session.NewMockCluster(suite.T())
 

@@ -14,6 +14,7 @@ import (
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metacache/metacachetest"
+	"github.com/milvus-io/milvus/internal/metastore/kv/generic"
 	"github.com/milvus-io/milvus/internal/metastore/kv/queryview"
 	coordMocks "github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
@@ -63,7 +64,7 @@ func TestQueryViewLoadInfoInitializationAndRecovery(t *testing.T) {
 	defer patch.UnPatch()
 
 	for _, withIndexSource := range []bool{true, false} {
-		s := &Server{ctx: ctx, kv: storage, nodeMgr: session.NewNodeManager(), metaView: metacachetest.NewMetaStore()}
+		s := &Server{ctx: ctx, kv: storage, catalog: generic.NewCatalog(storage, ""), nodeMgr: session.NewNodeManager(), metaView: metacachetest.NewMetaStore()}
 		if withIndexSource {
 			s.mixCoord = &loadInfoIndexSourceForTest{}
 		}
