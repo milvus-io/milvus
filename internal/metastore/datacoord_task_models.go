@@ -120,16 +120,6 @@ func DropCompactionTarget(targetID int64) UpdateAction {
 	return drop(&datapb.CompactionTarget{TargetID: targetID})
 }
 
-// GetCompactionTarget loads the compaction target targetID. A missing
-// target is merr.ErrIoKeyNotFound.
-func GetCompactionTarget(ctx context.Context, c GenericCatalog, targetID int64) (*datapb.CompactionTarget, error) {
-	v, _, err := c.Get(ctx, CompactionTargetType, []string{id(targetID)})
-	if err != nil {
-		return nil, err
-	}
-	return v.(*datapb.CompactionTarget), nil
-}
-
 // Stats tasks.
 var StatsTaskType = registerProtoType("datacoord-meta/stats-task/{}",
 	func(v *indexpb.StatsTask) []string { return []string{id(v.GetTaskID())} })
