@@ -4405,25 +4405,13 @@ ChunkedSegmentSealedImpl::vector_search(SearchInfo& search_info,
     } else if (get_bit(snapshot->index_ready_bitset, field_id)) {
         if (search_info.global_refine_enable_ &&
             IsIndexRefineEnabledLocked(op_context, field_id, runtime)) {
-            const int64_t prev_topk = search_info.topk_;
             search_info.topk_ =
                 bitset.is_bitmap()
                     ? GetEffectiveSearchTopk(search_info)
-                    : std::max<int64_t>(
-                          prev_topk,
-                          static_cast<int64_t>(std::ceil(
-                              search_info.search_topk_ratio_ * prev_topk)));
-            if (!bitset.is_bitmap() && search_info.topk_ > prev_topk) {
-                auto& sp = search_info.search_params_;
-                const bool for_tuning = sp.contains("for_tuning") &&
-                                        sp["for_tuning"].is_boolean() &&
-                                        sp["for_tuning"].get<bool>();
-                if (!for_tuning &&
-                    !sp.contains(
-                        knowhere::indexparam::SEARCH_WIDTH_MULTIPLIER)) {
-                    sp[knowhere::indexparam::SEARCH_WIDTH_MULTIPLIER] = 1.0;
-                }
-            }
+                    : std::max<int64_t>(search_info.topk_,
+                                        static_cast<int64_t>(std::ceil(
+                                            search_info.search_topk_ratio_ *
+                                            search_info.topk_)));
         }
         auto index_reader = CreateIndexReader(op_context, runtime, field_id);
         AssertInfo(index_reader,

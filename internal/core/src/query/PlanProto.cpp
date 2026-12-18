@@ -128,38 +128,38 @@ ProtoParser::ParseSearchInfo(const planpb::VectorANNS& anns_proto) {
     search_info.materialized_view_involved =
         query_info_proto.materialized_view_involved();
     auto& params = search_info.search_params_;
-    bool auto_iterative = false;
-    int32_t configured_sample_rows = 20;
-    if (params.contains("__auto_iterative_filter")) {
-        if (params["__auto_iterative_filter"].is_boolean()) {
-            auto_iterative = params["__auto_iterative_filter"].get<bool>();
+    bool auto_in_filter = false;
+    int32_t configured_sample_rows = 24;
+    if (params.contains("__auto_in_filter")) {
+        if (params["__auto_in_filter"].is_boolean()) {
+            auto_in_filter = params["__auto_in_filter"].get<bool>();
         }
-        params.erase("__auto_iterative_filter");
+        params.erase("__auto_in_filter");
     }
-    if (params.contains("__auto_iterative_sample_rows")) {
-        if (params["__auto_iterative_sample_rows"].is_number_integer()) {
+    if (params.contains("__auto_in_filter_sample_rows")) {
+        if (params["__auto_in_filter_sample_rows"].is_number_integer()) {
             const auto sample_rows =
-                params["__auto_iterative_sample_rows"].get<int64_t>();
+                params["__auto_in_filter_sample_rows"].get<int64_t>();
             if (sample_rows > 0) {
                 configured_sample_rows =
                     static_cast<int32_t>(std::min<int64_t>(sample_rows, 4096));
             }
         }
-        params.erase("__auto_iterative_sample_rows");
+        params.erase("__auto_in_filter_sample_rows");
     }
     auto hint = query_info_proto.hints();
     if (hint.empty() && params.contains(HINTS) && params[HINTS].is_string()) {
         hint = params[HINTS].get<std::string>();
     }
-    if (hint == INNER_ITERATIVE_FILTER) {
+    if (hint == IN_FILTER) {
         if (params.contains(RADIUS)) {
             ThrowInfo(ConfigInvalid,
-                      "deferred filtering does not support range searches");
+                      "in_filter does not support range searches");
         }
-        search_info.inner_iterative_filter = true;
-    } else if (hint.empty() && auto_iterative && !params.contains(RADIUS)) {
-        search_info.inner_iterative_filter = true;
-        search_info.auto_iterative_sample_rows = configured_sample_rows;
+        search_info.in_filter_execution = true;
+    } else if (hint.empty() && auto_in_filter && !params.contains(RADIUS)) {
+        search_info.in_filter_execution = true;
+        search_info.auto_in_filter_sample_rows = configured_sample_rows;
     } else if (!params.contains(RADIUS)) {
         if (query_info_proto.hints() != "") {
             if (query_info_proto.hints() == "disable") {
@@ -870,7 +870,7 @@ ProtoParser::PlanNodeFromProto(const planpb::PlanNode& plan_node_proto) {
         // an IterativeFilterNode for row-by-row post-filtering, which doesn't
         // apply here (TTL uses bitmap pre-filtering via FilterBitsNode).
         plan_node->search_info_.iterative_filter_execution = false;
-        plan_node->search_info_.inner_iterative_filter = false;
+        plan_node->search_info_.in_filter_execution = false;
 
         // When entity-level TTL is enabled, add an AlwaysTrueExpr so that
         // CompileExpressions injects the TTL bitmap filter at runtime.

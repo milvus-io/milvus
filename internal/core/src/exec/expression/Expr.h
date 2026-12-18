@@ -732,7 +732,7 @@ class SegmentExpr : public Expr {
     }
 
     bool
-    IsHeavyScanForIterative() const {
+    IsHeavyScanForInFilter() const {
         if (!CanEvaluateByOffsets() || is_pk_field_) {
             return false;
         }

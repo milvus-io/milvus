@@ -409,12 +409,12 @@ TEST(OffsetPredicateTest, SamplingBoundsValueLookupCompositeAndInvertedGate) {
     // INVERTED-only field without raw chunks has caps.value_lookup=false => rejected cleanly without AssertInfo crash
     OffsetPredicate inv_pred(ParseFilterExpr(schema, "inv_only == 'xx_hit_yy'"),
                              &idx_qctx);
-    EXPECT_FALSE(inv_pred.IsAdmissibleForExplicitIterative());
+    EXPECT_FALSE(inv_pred.IsAdmissibleForExplicitInFilter());
     EXPECT_FALSE(inv_pred.SampleFilterRatio(24).has_value());
     // Uncached BITMAP without raw chunks (value_lookup=true, cheap_value_lookup=false) is rejected to avoid O(cardinality) per-offset scan
     OffsetPredicate bmp_pred(
         ParseFilterExpr(schema, "bmp_nocache == 'xx_hit_yy'"), &idx_qctx);
-    EXPECT_FALSE(bmp_pred.IsAdmissibleForExplicitIterative());
+    EXPECT_FALSE(bmp_pred.IsAdmissibleForExplicitInFilter());
     EXPECT_FALSE(
         OffsetPredicate(
             ParseFilterExpr(schema,
@@ -455,18 +455,17 @@ TEST(OffsetPredicateTest,
     static std::atomic<int64_t> g_last_topk{0};
     static std::atomic<bool> g_last_is_disk{true};
     g_hook_calls.store(0, std::memory_order_relaxed);
-    SegcoreRegisterIterativeDecisionHook(
-        [](double r, int64_t rows, int64_t topk, bool is_disk) -> double {
+    SegcoreRegisterInFilterDecisionHook(
+        [](double r, int64_t rows, int64_t topk, bool is_disk) -> bool {
             g_hook_calls.fetch_add(1, std::memory_order_relaxed);
             g_last_rows.store(rows, std::memory_order_relaxed);
             g_last_topk.store(topk, std::memory_order_relaxed);
             g_last_is_disk.store(is_disk, std::memory_order_relaxed);
-            return (r >= 0.0 && r <= 0.90) ? std::min(4.0, 1.0 / (1.0 - r))
-                                           : 0.0;
+            return r >= 0.0 && r <= 0.90;
         });
     struct HookGuard {
         ~HookGuard() {
-            SegcoreRegisterIterativeDecisionHook(nullptr);
+            SegcoreRegisterInFilterDecisionHook(nullptr);
         }
     } hook_guard;
 
@@ -509,50 +508,49 @@ TEST(OffsetPredicateTest,
     };
 
     // 1. Sample rows clamp to 4096 and reserved keys stripped in PlanProto;
-    //    unfiltered search resets inner_iterative_filter = false.
+    //    unfiltered search resets in_filter_execution = false.
     {
         auto bytes = handle.ParseSearch(
             "text like '%keep%'",
             "vec",
             kTopK,
             "L2",
-            R"({"ef":64,"__auto_iterative_filter":true,"__auto_iterative_sample_rows":999999})");
+            R"({"ef":64,"__auto_in_filter":true,"__auto_in_filter_sample_rows":999999})");
         proto::plan::PlanNode node;
         ASSERT_TRUE(node.ParseFromArray(bytes.data(), bytes.size()));
         const auto info =
             ProtoParser(schema).PlanNodeFromProto(node)->search_info_;
-        EXPECT_EQ(info.auto_iterative_sample_rows, 4096);
-        EXPECT_FALSE(info.search_params_.contains("__auto_iterative_filter"));
+        EXPECT_EQ(info.auto_in_filter_sample_rows, 4096);
+        EXPECT_FALSE(info.search_params_.contains("__auto_in_filter"));
         EXPECT_FALSE(
-            info.search_params_.contains("__auto_iterative_sample_rows"));
+            info.search_params_.contains("__auto_in_filter_sample_rows"));
 
         auto no_filter_bytes = handle.ParseSearch(
-            "", "vec", kTopK, "L2", R"({"ef":64})", -1, "inner-iterative");
+            "", "vec", kTopK, "L2", R"({"ef":64})", -1, "in_filter");
         proto::plan::PlanNode no_filter_node;
         ASSERT_TRUE(no_filter_node.ParseFromArray(no_filter_bytes.data(),
                                                   no_filter_bytes.size()));
         const auto no_filter_info =
             ProtoParser(schema).PlanNodeFromProto(no_filter_node)->search_info_;
-        EXPECT_FALSE(no_filter_info.inner_iterative_filter);
+        EXPECT_FALSE(no_filter_info.in_filter_execution);
     }
 
     auto ph_raw = CreatePlaceholderGroup(1, kDim, 1024);
     auto pre_plan = make_plan("text like '%keep%'", R"({"ef":128})");
     auto ph = ParsePlaceholderGroup(pre_plan.get(), ph_raw.SerializeAsString());
 
-    // 2. Explicit inner-iterative gracefully falls back to Pre-Filter on unindexed vector segments
+    // 2. Explicit in_filter gracefully falls back to Pre-Filter on unindexed vector segments
     //    AND on unfiltered queries without throwing.
     auto unindexed_seg = CreateSealedWithFieldDataLoaded(schema, raw);
     auto explicit_plan =
-        make_plan("text like '%keep%'", R"({"ef":128})", "inner-iterative");
+        make_plan("text like '%keep%'", R"({"ef":128})", "in_filter");
     auto unindexed_pre =
         unindexed_seg->Search(pre_plan.get(), ph.get(), MAX_TIMESTAMP);
     auto unindexed_explicit =
         unindexed_seg->Search(explicit_plan.get(), ph.get(), MAX_TIMESTAMP);
     EXPECT_EQ(unindexed_explicit->seg_offsets_, unindexed_pre->seg_offsets_);
 
-    auto unfiltered_explicit_plan =
-        make_plan("", R"({"ef":128})", "inner-iterative");
+    auto unfiltered_explicit_plan = make_plan("", R"({"ef":128})", "in_filter");
     auto unfiltered_res = unindexed_seg->Search(
         unfiltered_explicit_plan.get(), ph.get(), MAX_TIMESTAMP);
     EXPECT_EQ(unfiltered_res->seg_offsets_.size(), static_cast<size_t>(kTopK));
@@ -562,6 +560,8 @@ TEST(OffsetPredicateTest,
     auto vec_col = raw.get_col<float>(vec_fid);
     LoadTestVectorHnsw(segment.get(), vec_fid, vec_col.data(), kRows, kDim);
     const bool refine_capable = segment->IsIndexRefineEnabled(nullptr, vec_fid);
+    const bool in_filter_supported = segment->SupportsFilterStrategy(
+        nullptr, vec_fid, knowhere::FilterStrategy::In);
 
     auto inv_idx = milvus::BuildTestScalarIndex<std::string>(
         index::families::kInverted, kRows, texts.data());
@@ -601,21 +601,26 @@ TEST(OffsetPredicateTest,
     auto pre_res = segment->Search(pre_plan.get(), ph.get(), MAX_TIMESTAMP);
     ASSERT_EQ(pre_res->seg_offsets_.size(), static_cast<size_t>(kTopK));
 
-    // 4. Explicit inner-iterative on INVERTED-only field smoothly falls back to INVERTED Pre-Filter
+    // 4. Explicit in_filter on INVERTED-only field smoothly falls back to INVERTED Pre-Filter,
+    //    and explicit in_filter on valid text predicate runs In-Filter when backend supports it
+    //    (or smoothly falls back to Pre-Filter on open-source Knowhere backend).
     auto inv_explicit_plan = make_plan(
-        "inv_only == 'alpha_keep_omega'", R"({"ef":128})", "inner-iterative");
+        "inv_only == 'alpha_keep_omega'", R"({"ef":128})", "in_filter");
     auto inv_res =
         segment->Search(inv_explicit_plan.get(), ph.get(), MAX_TIMESTAMP);
     EXPECT_EQ(inv_res->seg_offsets_, pre_res->seg_offsets_);
+    auto valid_explicit_res =
+        segment->Search(explicit_plan.get(), ph.get(), MAX_TIMESTAMP);
+    EXPECT_EQ(valid_explicit_res->seg_offsets_, pre_res->seg_offsets_);
 
-    // 5. P0 Regression: With ExprResCacheManager enabled, auto-iterative MUST actually invoke
-    //    the iterative decision hook (not silently blocked by RawExprCacheAdapter!)
+    // 5. P0 Regression: With ExprResCacheManager enabled, auto in_filter invokes
+    //    the decision hook when backend supports FilterStrategy::In (not blocked by RawExprCacheAdapter),
+    //    and silently stays on Pre-Filter when backend is unadapted open-source Knowhere.
     g_hook_calls.store(0, std::memory_order_relaxed);
     {
-        // Omitted `ef` scales default width max(topk, 16) * 2 = 32 on SQ-quantized HNSW
         auto omitted_ef_plan = make_plan(
             "text like '%keep%'",
-            R"({"__auto_iterative_filter":true,"__auto_iterative_sample_rows":32})");
+            R"({"__auto_in_filter":true,"__auto_in_filter_sample_rows":32})");
         auto omitted_res =
             segment->Search(omitted_ef_plan.get(), ph.get(), MAX_TIMESTAMP);
         ASSERT_EQ(omitted_res->seg_offsets_.size(), static_cast<size_t>(kTopK));
@@ -625,40 +630,45 @@ TEST(OffsetPredicateTest,
             EXPECT_EQ(off % 2, 0);
         }
 
-        // Explicit `ef=128` matches pre-filter top-K 100% identically
         auto ef128_auto_plan = make_plan(
             "text like '%keep%'",
-            R"({"ef":128,"__auto_iterative_filter":true,"__auto_iterative_sample_rows":32})");
+            R"({"ef":128,"__auto_in_filter":true,"__auto_in_filter_sample_rows":32})");
         auto ef128_res =
             segment->Search(ef128_auto_plan.get(), ph.get(), MAX_TIMESTAMP);
         EXPECT_EQ(ef128_res->seg_offsets_, pre_res->seg_offsets_);
 
         auto tuning_plan = make_plan(
             "text like '%keep%'",
-            R"({"ef":128,"for_tuning":true,"__auto_iterative_filter":true,"__auto_iterative_sample_rows":32})");
+            R"({"ef":128,"for_tuning":true,"__auto_in_filter":true,"__auto_in_filter_sample_rows":32})");
         auto tuning_res =
             segment->Search(tuning_plan.get(), ph.get(), MAX_TIMESTAMP);
         EXPECT_EQ(tuning_res->seg_offsets_, pre_res->seg_offsets_);
     }
-    EXPECT_EQ(g_hook_calls.load(std::memory_order_relaxed), 3);
-    EXPECT_EQ(g_last_rows.load(std::memory_order_relaxed), kRows);
-    EXPECT_EQ(g_last_topk.load(std::memory_order_relaxed), kTopK);
-    EXPECT_FALSE(g_last_is_disk.load(std::memory_order_relaxed));
+    if (in_filter_supported) {
+        EXPECT_EQ(g_hook_calls.load(std::memory_order_relaxed), 3);
+        EXPECT_EQ(g_last_rows.load(std::memory_order_relaxed), kRows);
+        EXPECT_EQ(g_last_topk.load(std::memory_order_relaxed), kTopK);
+        EXPECT_FALSE(g_last_is_disk.load(std::memory_order_relaxed));
+    } else {
+        EXPECT_EQ(g_hook_calls.load(std::memory_order_relaxed), 0);
+    }
 
-    // 6. GlobalRefine (y = 2.0) + Auto-Iterative (x = 2.0 at p=0.50) stack multiplicatively:
-    //    even at high ef0 = 80 > 2 * kTopK, segment target R stays anchored at 2 * kTopK = 20
-    //    (not inflated to ef0 = 80) while exploration beam scales to x * max(ef0, R) = 160!
+    // 6. GlobalRefine (y = 2.0) + Auto In-Filter:
+    //    when backend supports FilterStrategy::In, segment target R stays anchored at 2 * kTopK = 20
+    //    (not inflated to ef0 = 80).
     g_hook_calls.store(0, std::memory_order_relaxed);
-    auto global_refine_iter_plan = make_plan(
+    auto global_refine_in_plan = make_plan(
         "text like '%keep%'",
-        R"({"ef":80,"skip_refine":true,"__auto_iterative_filter":true,"__auto_iterative_sample_rows":32})",
+        R"({"ef":80,"skip_refine":true,"__auto_in_filter":true,"__auto_in_filter_sample_rows":32})",
         "",
         /*search_topk_ratio=*/2.0f,
         /*refine_topk_ratio=*/1.5f);
     auto gr_res =
-        segment->Search(global_refine_iter_plan.get(), ph.get(), MAX_TIMESTAMP);
-    const int64_t expected_gr_topk = refine_capable ? 2 * kTopK : kTopK;
-    EXPECT_EQ(g_hook_calls.load(std::memory_order_relaxed), 1);
+        segment->Search(global_refine_in_plan.get(), ph.get(), MAX_TIMESTAMP);
+    const int64_t expected_gr_topk =
+        !refine_capable ? kTopK : (in_filter_supported ? 2 * kTopK : 80);
+    EXPECT_EQ(g_hook_calls.load(std::memory_order_relaxed),
+              in_filter_supported ? 1 : 0);
     EXPECT_EQ(gr_res->unity_topK_, expected_gr_topk);
     ASSERT_EQ(gr_res->seg_offsets_.size(),
               static_cast<size_t>(expected_gr_topk));
@@ -668,21 +678,14 @@ TEST(OffsetPredicateTest,
         EXPECT_EQ(off % 2, 0);
     }
 
-    for (CIterativeFilterDecisionFn fn : {
-             +[](double, int64_t, int64_t, bool) { return 0.0; },
-             +[](double, int64_t, int64_t, bool) { return 1e12; },
-             +[](double, int64_t, int64_t, bool) {
-                 return std::numeric_limits<double>::quiet_NaN();
-             },
-         }) {
-        SegcoreRegisterIterativeDecisionHook(fn);
-        auto p = make_plan(
-            "text like '%keep%'",
-            R"({"ef":128,"__auto_iterative_filter":true,"__auto_iterative_sample_rows":32})");
-        EXPECT_EQ(
-            segment->Search(p.get(), ph.get(), MAX_TIMESTAMP)->seg_offsets_,
-            pre_res->seg_offsets_);
-    }
+    SegcoreRegisterInFilterDecisionHook(
+        +[](double, int64_t, int64_t, bool) { return false; });
+    auto rejected_plan = make_plan(
+        "text like '%keep%'",
+        R"({"ef":128,"__auto_in_filter":true,"__auto_in_filter_sample_rows":32})");
+    EXPECT_EQ(segment->Search(rejected_plan.get(), ph.get(), MAX_TIMESTAMP)
+                  ->seg_offsets_,
+              pre_res->seg_offsets_);
 }
 
 namespace {
@@ -740,7 +743,7 @@ class DummyJsonStatsTranslator
 TEST(OffsetPredicateTest,
      JsonStatsNonPrefixLikeAndColdMultiChunkSamplingGuard) {
     // 1. JsonKeyStats protects equality/prefix LIKE on fast pre-filter while
-    //    admitting non-prefix LIKE (%hit%, %_yy, %hit%yy) for iterative sampling.
+    //    admitting non-prefix LIKE (%hit%, %_yy, %hit%yy) for in-filter sampling.
     {
         constexpr int64_t kRows = 64;
         auto schema = std::make_shared<Schema>();

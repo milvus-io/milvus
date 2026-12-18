@@ -21,17 +21,16 @@ package initcore
 
 #include "segcore/segcore_init_c.h"
 
-extern double milvusDecideSegmentIterative(double filterRatio, int64_t segmentRows, int64_t topk, bool isDiskIndex);
+extern bool milvusDecideSegmentInFilter(double filterRatio, int64_t segmentRows, int64_t topk, bool isDiskIndex);
 
-static inline void registerMilvusIterativeDecisionHook(void) {
-    SegcoreRegisterIterativeDecisionHook(milvusDecideSegmentIterative);
+static inline void registerMilvusInFilterDecisionHook(void) {
+    SegcoreRegisterInFilterDecisionHook(milvusDecideSegmentInFilter);
 }
 */
 import "C"
 
 import (
 	"context"
-	"math"
 
 	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
 	"github.com/milvus-io/milvus/pkg/v3/extension"
@@ -39,36 +38,31 @@ import (
 )
 
 func init() {
-	RegisterIterativeDecisionHook()
+	RegisterInFilterDecisionHook()
 }
 
-// RegisterIterativeDecisionHook installs the in-process CGO callback that bridges
-// segment-level filter sampling in C++ Segcore to the active Go
-// IterativeFilterQueryHook.
-func RegisterIterativeDecisionHook() {
-	C.registerMilvusIterativeDecisionHook()
+// RegisterInFilterDecisionHook installs the in-process CGO callback that bridges
+// segment-level filter sampling in C++ Segcore to the active Go InFilterQueryHook.
+func RegisterInFilterDecisionHook() {
+	C.registerMilvusInFilterDecisionHook()
 }
 
-//export milvusDecideSegmentIterative
-func milvusDecideSegmentIterative(filterRatio C.double, segmentRows C.int64_t, topk C.int64_t, isDiskIndex C.bool) (res C.double) {
+//export milvusDecideSegmentInFilter
+func milvusDecideSegmentInFilter(filterRatio C.double, segmentRows C.int64_t, topk C.int64_t, isDiskIndex C.bool) (res C.bool) {
 	defer func() {
 		if r := recover(); r != nil {
-			mlog.Warn(context.TODO(), "iterative filter decision hook panicked, falling back to pre-filter", mlog.Any("panic", r))
-			res = 0
+			mlog.Warn(context.TODO(), "in-filter decision hook panicked, falling back to pre-filter", mlog.Any("panic", r))
+			res = false
 		}
 	}()
-	hook := optimizers.ActiveIterativeFilterHook()
+	hook := optimizers.ActiveInFilterHook()
 	if hook == nil {
-		return 0
+		return false
 	}
-	useIterative, mult := hook.DecideSegmentIterative(extension.SegmentIterativeInput{
+	return C.bool(hook.DecideSegmentInFilter(extension.SegmentInFilterInput{
 		SampledFilterRatio: float64(filterRatio),
 		SegmentRows:        int64(segmentRows),
 		TopK:               int64(topk),
 		IsDiskIndex:        bool(isDiskIndex),
-	})
-	if !useIterative || math.IsNaN(mult) || math.IsInf(mult, 0) || mult <= 0 {
-		return 0
-	}
-	return C.double(max(1.0, mult))
+	}))
 }

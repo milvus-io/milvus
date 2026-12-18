@@ -51,7 +51,7 @@ InspectOffsetPredicateTree(Expr* expr, bool* has_heavy_leaf) {
         if (!seg_expr->CanEvaluateByOffsets()) {
             return false;
         }
-        if (has_heavy_leaf != nullptr && seg_expr->IsHeavyScanForIterative()) {
+        if (has_heavy_leaf != nullptr && seg_expr->IsHeavyScanForInFilter()) {
             *has_heavy_leaf = true;
         }
         return true;
@@ -248,7 +248,7 @@ OffsetPredicate::BuildValidatedWorker(bool require_heavy_scan) const {
 }
 
 bool
-OffsetPredicate::IsAdmissibleForExplicitIterative() const {
+OffsetPredicate::IsAdmissibleForExplicitInFilter() const {
     if (query_ == nullptr) {
         return false;
     }

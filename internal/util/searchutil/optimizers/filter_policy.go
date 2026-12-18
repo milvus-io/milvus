@@ -32,14 +32,21 @@ import (
 )
 
 const (
-	searchHintsKey     = "hints"
-	searchRadiusKey    = "radius"
-	innerIterativeHint = "inner-iterative"
+	searchHintsKey      = "hints"
+	searchRadiusKey     = "radius"
+	inFilterHint        = "in_filter"
+	iterativeFilterHint = "iterative_filter"
+	disableFilterHint   = "disable"
 )
 
-// ResolveSearchFilterStrategy evaluates iterative filter eligibility before
-// Two-Stage Search runs. When iterative deferred filtering is selected,
-// skipTwoStage is true so Stage 1 full-segment pre-filtering is bypassed.
+func isKnownFilterHint(h string) bool {
+	return h == "" || h == disableFilterHint || h == iterativeFilterHint || h == inFilterHint
+}
+
+// ResolveSearchFilterStrategy evaluates in-filter eligibility before Two-Stage
+// Search runs. When autoFilterStrategy.enable is true, the installed
+// InFilterQueryHook owns the decision regardless of any explicit request hint;
+// when false (the default), only an explicit "in_filter" hint enables in-filter.
 func ResolveSearchFilterStrategy(
 	_ context.Context,
 	req *querypb.SearchRequest,
@@ -71,10 +78,70 @@ func ResolveSearchFilterStrategy(
 	}
 
 	explicitHint := extractExplicitHint(queryInfo, params)
-	if explicitHint == innerIterativeHint {
+	if !isKnownFilterHint(explicitHint) {
+		if hadInternal {
+			return false, marshalUpdatedSearchParams(req, &plan, queryInfo, params)
+		}
+		return false, nil
+	}
+
+	policyHook, _ := queryHook.(extension.InFilterQueryHook)
+	if policyHook == nil {
+		policyHook = ActiveInFilterHook()
+	}
+	autoFilterEnabled := paramtable.Get().AutoIndexConfig.AutoFilterStrategyEnable.GetAsBool()
+	_, isRange := params[searchRadiusKey]
+	effectiveIndexType := indexType
+	if effectiveIndexType == "" || effectiveIndexType == common.AutoIndexName {
+		if paramtable.Get().AutoIndexConfig.Enable.GetAsBool() {
+			if configured := paramtable.Get().AutoIndexConfig.IndexType.GetValue(); configured != "" {
+				effectiveIndexType = configured
+			}
+		}
+	}
+
+	if autoFilterEnabled {
+		hadExplicitHint := clearExplicitHint(queryInfo, params)
+		var useInFilter bool
+		var sampleRows int32
+		if policyHook != nil && anns.GetPredicates() != nil {
+			useInFilter, sampleRows = policyHook.ShouldUseInFilter(extension.FilterStrategyInput{
+				AutoFilterEnabled: true,
+				IndexType:         effectiveIndexType,
+				ExplicitHint:      explicitHint,
+				IsRangeSearch:     isRange,
+				ScalarIndexTypes:  scalarIndexTypes,
+				Anns:              anns,
+			})
+		}
+		if useInFilter {
+			if err := applyAutoInFilterParams(params, true, sampleRows); err != nil {
+				return false, err
+			}
+			return true, marshalUpdatedSearchParams(req, &plan, queryInfo, params)
+		}
+		if hadInternal || hadExplicitHint {
+			return false, marshalUpdatedSearchParams(req, &plan, queryInfo, params)
+		}
+		return false, nil
+	}
+
+	// autoFilterStrategy.enable == false (default): follow explicit request hint.
+	useInFilter := explicitHint == inFilterHint && !isRange && anns.GetPredicates() != nil
+	if policyHook != nil && anns.GetPredicates() != nil {
+		useInFilter, _ = policyHook.ShouldUseInFilter(extension.FilterStrategyInput{
+			AutoFilterEnabled: false,
+			IndexType:         effectiveIndexType,
+			ExplicitHint:      explicitHint,
+			IsRangeSearch:     isRange,
+			ScalarIndexTypes:  scalarIndexTypes,
+			Anns:              anns,
+		})
+	}
+	if useInFilter {
 		needUpdate := hadInternal
-		if queryInfo.GetHints() != innerIterativeHint {
-			queryInfo.Hints = innerIterativeHint
+		if queryInfo.GetHints() != inFilterHint {
+			queryInfo.Hints = inFilterHint
 			needUpdate = true
 		}
 		if needUpdate {
@@ -82,42 +149,23 @@ func ResolveSearchFilterStrategy(
 		}
 		return true, nil
 	}
-
-	var autoIterative bool
-	var sampleRows int32
-	policyHook, _ := queryHook.(extension.IterativeFilterQueryHook)
-	if policyHook == nil {
-		policyHook = ActiveIterativeFilterHook()
-	}
-	if policyHook != nil && anns.GetPredicates() != nil {
-		effectiveIndexType := indexType
-		if effectiveIndexType == "" || effectiveIndexType == common.AutoIndexName {
-			if paramtable.Get().AutoIndexConfig.Enable.GetAsBool() {
-				if configured := paramtable.Get().AutoIndexConfig.IndexType.GetValue(); configured != "" {
-					effectiveIndexType = configured
-				}
-			}
-		}
-		_, isRange := params[searchRadiusKey]
-		autoIterative, sampleRows = policyHook.ShouldUseAutoIterative(extension.FilterStrategyInput{
-			IndexType:        effectiveIndexType,
-			ExplicitHint:     explicitHint,
-			IsRangeSearch:    isRange,
-			ScalarIndexTypes: scalarIndexTypes,
-			Anns:             anns,
-		})
-	}
-
-	if autoIterative {
-		if err := applyAutoIterativeParams(params, true, sampleRows); err != nil {
-			return false, err
-		}
-		return true, marshalUpdatedSearchParams(req, &plan, queryInfo, params)
-	}
 	if hadInternal {
 		return false, marshalUpdatedSearchParams(req, &plan, queryInfo, params)
 	}
 	return false, nil
+}
+
+func clearExplicitHint(queryInfo *planpb.QueryInfo, params map[string]json.RawMessage) bool {
+	var cleared bool
+	if queryInfo.GetHints() != "" && !queryInfo.GetMaterializedViewInvolved() {
+		queryInfo.Hints = ""
+		cleared = true
+	}
+	if _, ok := params[searchHintsKey]; ok {
+		delete(params, searchHintsKey)
+		cleared = true
+	}
+	return cleared
 }
 
 func decodeSanitizedSearchParams(raw string) (map[string]json.RawMessage, bool, error) {
@@ -131,54 +179,49 @@ func decodeSanitizedSearchParams(raw string) (map[string]json.RawMessage, bool, 
 	if params == nil {
 		params = make(map[string]json.RawMessage)
 	}
-	_, hadAuto := params[common.AutoIterativeFilterKey]
-	_, hadSample := params[common.AutoIterativeSampleRowsKey]
-	delete(params, common.AutoIterativeFilterKey)
-	delete(params, common.AutoIterativeSampleRowsKey)
+	_, hadAuto := params[common.AutoInFilterKey]
+	_, hadSample := params[common.AutoInFilterSampleRowsKey]
+	delete(params, common.AutoInFilterKey)
+	delete(params, common.AutoInFilterSampleRowsKey)
 	return params, hadAuto || hadSample, nil
 }
 
-// inspectIterativeSearchParams parses auto-iterative flags and explicit
-// inner-iterative hints in a single JSON unmarshal pass before queryHook.Run.
-func inspectIterativeSearchParams(queryInfo *planpb.QueryInfo, isSecondStageSearch bool) (autoIterative bool, sampleRows int32, explicitIterative bool) {
+// inspectInFilterSearchParams parses auto in-filter flags and explicit
+// in_filter hints in a single JSON unmarshal pass before queryHook.Run.
+func inspectInFilterSearchParams(queryInfo *planpb.QueryInfo, isSecondStageSearch bool) (autoInFilter bool, sampleRows int32, explicitInFilter bool) {
 	if queryInfo == nil {
 		return false, 0, false
 	}
-	explicitIterative = queryInfo.GetHints() == innerIterativeHint
+	explicitInFilter = queryInfo.GetHints() == inFilterHint
 	raw := queryInfo.GetSearchParams()
 	if raw == "" {
-		return false, 0, explicitIterative
+		return false, 0, explicitInFilter
 	}
 	var params map[string]json.RawMessage
 	if json.Unmarshal([]byte(raw), &params) != nil {
-		return false, 0, explicitIterative
+		return false, 0, explicitInFilter
 	}
-	if !explicitIterative && extractExplicitHint(queryInfo, params) == innerIterativeHint {
-		explicitIterative = true
+	if !explicitInFilter && extractExplicitHint(queryInfo, params) == inFilterHint {
+		explicitInFilter = true
 	}
 	if !isSecondStageSearch {
 		var enabled bool
-		if rawAuto, ok := params[common.AutoIterativeFilterKey]; ok && json.Unmarshal(rawAuto, &enabled) == nil && enabled {
-			autoIterative = true
-			if rawRows, ok := params[common.AutoIterativeSampleRowsKey]; ok {
+		if rawAuto, ok := params[common.AutoInFilterKey]; ok && json.Unmarshal(rawAuto, &enabled) == nil && enabled {
+			autoInFilter = true
+			if rawRows, ok := params[common.AutoInFilterSampleRowsKey]; ok {
 				_ = json.Unmarshal(rawRows, &sampleRows)
 			}
 		}
 	}
-	return autoIterative, sampleRows, explicitIterative
+	return autoInFilter, sampleRows, explicitInFilter
 }
 
-func parseAutoIterativeFlags(raw string) (bool, int32) {
-	autoIterative, sampleRows, _ := inspectIterativeSearchParams(&planpb.QueryInfo{SearchParams: raw}, false)
-	return autoIterative, sampleRows
-}
-
-func setAutoIterativeFlag(raw string, enabled bool, sampleRows int32) (string, error) {
+func setAutoInFilterFlag(raw string, enabled bool, sampleRows int32) (string, error) {
 	params, _, err := decodeSanitizedSearchParams(raw)
 	if err != nil {
 		return "", err
 	}
-	if err := applyAutoIterativeParams(params, enabled, sampleRows); err != nil {
+	if err := applyAutoInFilterParams(params, enabled, sampleRows); err != nil {
 		return "", err
 	}
 	encoded, err := json.Marshal(params)
@@ -188,17 +231,17 @@ func setAutoIterativeFlag(raw string, enabled bool, sampleRows int32) (string, e
 	return string(encoded), nil
 }
 
-func applyAutoIterativeParams(params map[string]json.RawMessage, enabled bool, sampleRows int32) error {
+func applyAutoInFilterParams(params map[string]json.RawMessage, enabled bool, sampleRows int32) error {
 	if !enabled {
 		return nil
 	}
-	params[common.AutoIterativeFilterKey] = json.RawMessage("true")
+	params[common.AutoInFilterKey] = json.RawMessage("true")
 	if sampleRows > 0 {
 		encodedRows, err := json.Marshal(sampleRows)
 		if err != nil {
 			return err
 		}
-		params[common.AutoIterativeSampleRowsKey] = encodedRows
+		params[common.AutoInFilterSampleRowsKey] = encodedRows
 	}
 	return nil
 }
@@ -235,7 +278,7 @@ func extractExplicitHint(queryInfo *planpb.QueryInfo, params map[string]json.Raw
 	return ""
 }
 
-// SanitizeSearchRequestInternalParams strips reserved internal __auto_iterative_*
+// SanitizeSearchRequestInternalParams strips reserved internal __auto_in_filter*
 // keys from a search request (including every SubSearchRequest of a HybridSearch).
 func SanitizeSearchRequestInternalParams(req *internalpb.SearchRequest) error {
 	if req == nil {

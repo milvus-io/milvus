@@ -70,9 +70,9 @@ func OptimizeSearchParams(ctx context.Context, req *querypb.SearchRequest, query
 			return nil, merr.WrapErrParameterInvalidMsg("missing search query info")
 		}
 		var params map[string]any
-		autoIterative, autoSampleRows, explicitIterative := inspectIterativeSearchParams(queryInfo, isSecondStageSearch)
-		if explicitIterative && queryInfo.GetHints() == "" {
-			queryInfo.Hints = innerIterativeHint
+		autoInFilter, autoSampleRows, explicitInFilter := inspectInFilterSearchParams(queryInfo, isSecondStageSearch)
+		if explicitInFilter && queryInfo.GetHints() == "" {
+			queryInfo.Hints = inFilterHint
 		}
 		if useQueryHook {
 			// use shardNum * segments num in shard to estimate total segment number
@@ -140,8 +140,8 @@ func OptimizeSearchParams(ctx context.Context, req *querypb.SearchRequest, query
 		if params != nil {
 			queryInfo.SearchParams = params[common.SearchParamKey].(string)
 		}
-		if autoIterative {
-			updatedSearchParams, err := setAutoIterativeFlag(queryInfo.GetSearchParams(), true, autoSampleRows)
+		if autoInFilter {
+			updatedSearchParams, err := setAutoInFilterFlag(queryInfo.GetSearchParams(), true, autoSampleRows)
 			if err != nil {
 				return nil, err
 			}
@@ -152,7 +152,7 @@ func OptimizeSearchParams(ctx context.Context, req *querypb.SearchRequest, query
 		if err != nil {
 			return nil, err
 		}
-		if useQueryHook || useKnowhereDefaults || changed || autoIterative || explicitIterative {
+		if useQueryHook || useKnowhereDefaults || changed || autoInFilter || explicitInFilter {
 			serializedExprPlan, err := proto.Marshal(&plan)
 			if err != nil {
 				log.Warn(ctx, "failed to marshal optimized plan", mlog.Err(err))

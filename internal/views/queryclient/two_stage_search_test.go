@@ -523,21 +523,29 @@ func (*testFilterPolicyHook) CalculateEffectiveSegmentNum([]int64, int64) int {
 	return 1
 }
 
-func (h *testFilterPolicyHook) ShouldUseAutoIterative(in extension.FilterStrategyInput) (bool, int32) {
+func (h *testFilterPolicyHook) ShouldUseInFilter(in extension.FilterStrategyInput) (bool, int32) {
 	h.gotInput = in
-	return h.decision, 20
+	if !in.AutoFilterEnabled {
+		return in.ExplicitHint == "in_filter", 0
+	}
+	return h.decision, 24
 }
 
-func (*testFilterPolicyHook) DecideSegmentIterative(extension.SegmentIterativeInput) (bool, float64) {
-	return false, 0
+func (*testFilterPolicyHook) DecideSegmentInFilter(extension.SegmentInFilterInput) bool {
+	return false
 }
 
-func TestTwoStageSearchBypassesFilterStageWhenAutoIterativeHits(t *testing.T) {
+func TestTwoStageSearchBypassesFilterStageWhenAutoInFilterHits(t *testing.T) {
 	enableTwoStageSearch(t)
 	cfg := &paramtable.Get().AutoIndexConfig
 	oldEnable := paramtable.Get().GetWithDefault(cfg.Enable.Key, "")
+	oldAutoFilter := paramtable.Get().GetWithDefault(cfg.AutoFilterStrategyEnable.Key, "")
 	require.NoError(t, paramtable.Get().Save(cfg.Enable.Key, "true"))
-	t.Cleanup(func() { require.NoError(t, paramtable.Get().Save(cfg.Enable.Key, oldEnable)) })
+	require.NoError(t, paramtable.Get().Save(cfg.AutoFilterStrategyEnable.Key, "true"))
+	t.Cleanup(func() {
+		require.NoError(t, paramtable.Get().Save(cfg.Enable.Key, oldEnable))
+		require.NoError(t, paramtable.Get().Save(cfg.AutoFilterStrategyEnable.Key, oldAutoFilter))
+	})
 
 	serializedPlan, err := proto.Marshal(&planpb.PlanNode{
 		Node: &planpb.PlanNode_VectorAnns{
@@ -582,13 +590,14 @@ func TestTwoStageSearchBypassesFilterStageWhenAutoIterativeHits(t *testing.T) {
 	}
 
 	hook := &testFilterPolicyHook{decision: true}
-	// nil service proves Stage 1 SearchOnView RPC is completely skipped when auto-iterative hits
+	// nil service proves Stage 1 SearchOnView RPC is completely skipped when auto in-filter hits
 	client := newShardViewQueryClient(1, nil, nil)
 	client.queryHook = hook
 
 	var stage twoStageSearch
 	require.NoError(t, client.prepareTwoStageSearch(t.Context(), planResponse, id, 1, &stage))
 	require.False(t, stage.completed)
+	require.True(t, hook.gotInput.AutoFilterEnabled)
 	require.Equal(t, "HNSW", hook.gotInput.IndexType)
 	require.NotNil(t, hook.gotInput.ScalarIndexTypes)
 	require.Equal(t, []string{"STL_SORT"}, hook.gotInput.ScalarIndexTypes(103))
@@ -596,12 +605,12 @@ func TestTwoStageSearchBypassesFilterStageWhenAutoIterativeHits(t *testing.T) {
 	require.NotNil(t, hook.gotInput.Anns)
 	require.True(t, hook.runCalled)
 
-	// When AutoIndexConfig.Enable=false and client.queryHook is nil, ActiveIterativeFilterHook
-	// still resolves auto-iterative strategy and skips Two-Stage Search without invoking hook.Run.
+	// When AutoIndexConfig.Enable=false and client.queryHook is nil, ActiveInFilterHook
+	// still resolves auto in-filter strategy when autoFilterStrategy.enable=true without invoking hook.Run.
 	require.NoError(t, paramtable.Get().Save(cfg.Enable.Key, "false"))
 	activeHook := &testFilterPolicyHook{decision: true}
-	optimizers.SetActiveIterativeFilterHookForTest(activeHook)
-	t.Cleanup(func() { optimizers.SetActiveIterativeFilterHookForTest(nil) })
+	optimizers.SetActiveInFilterHookForTest(activeHook)
+	t.Cleanup(func() { optimizers.SetActiveInFilterHookForTest(nil) })
 	autoOffResp := twoStageResponse(id).Primary
 	autoOffResp.ClientOptimizeInfo.SearchOptimization.FieldIndexTypes = map[int64]*viewpb.FieldIndexTypes{
 		103: {IndexTypes: []string{"STL_SORT"}},
@@ -624,7 +633,7 @@ func TestTwoStageSearchBypassesFilterStageWhenAutoIterativeHits(t *testing.T) {
 	require.False(t, activeHook.runCalled)
 	var autoOffPlan planpb.PlanNode
 	require.NoError(t, proto.Unmarshal(autoOffResp.GetPlan().GetLegacySearchRequest().GetSerializedExprPlan(), &autoOffPlan))
-	require.Contains(t, autoOffPlan.GetVectorAnns().GetQueryInfo().GetSearchParams(), "__auto_iterative_filter")
+	require.Contains(t, autoOffPlan.GetVectorAnns().GetQueryInfo().GetSearchParams(), "__auto_in_filter")
 
 	// Nil SearchOptimization or Hybrid IsAdvanced requests skip queryHook and sanitize spoofed flags.
 	spoofedPlan, err := proto.Marshal(&planpb.PlanNode{
@@ -632,7 +641,7 @@ func TestTwoStageSearchBypassesFilterStageWhenAutoIterativeHits(t *testing.T) {
 			VectorAnns: &planpb.VectorANNS{
 				VectorType: planpb.VectorType_FloatVector,
 				FieldId:    101,
-				QueryInfo:  &planpb.QueryInfo{Topk: 100, GroupByFieldId: -1, SearchParams: `{"ef":100,"__auto_iterative_filter":true,"__auto_iterative_sample_rows":64}`},
+				QueryInfo:  &planpb.QueryInfo{Topk: 100, GroupByFieldId: -1, SearchParams: `{"ef":100,"__auto_in_filter":true,"__auto_in_filter_sample_rows":64}`},
 			},
 		},
 	})
@@ -649,7 +658,7 @@ func TestTwoStageSearchBypassesFilterStageWhenAutoIterativeHits(t *testing.T) {
 	require.False(t, nilHook.runCalled)
 	var outPlan planpb.PlanNode
 	require.NoError(t, proto.Unmarshal(nilOptResp.GetPlan().GetLegacySearchRequest().GetSerializedExprPlan(), &outPlan))
-	require.NotContains(t, outPlan.GetVectorAnns().GetQueryInfo().GetSearchParams(), "__auto_iterative_")
+	require.NotContains(t, outPlan.GetVectorAnns().GetQueryInfo().GetSearchParams(), "__auto_in_filter")
 
 	hybridResp := twoStageResponse(id).Primary
 	hybridResp.Plan.Request = &viewpb.QueryPlan_LegacySearchRequest{
@@ -662,5 +671,5 @@ func TestTwoStageSearchBypassesFilterStageWhenAutoIterativeHits(t *testing.T) {
 	require.NoError(t, client.prepareTwoStageSearch(t.Context(), hybridResp, id, 1, &stage))
 	require.False(t, nilHook.runCalled)
 	require.NoError(t, proto.Unmarshal(hybridResp.GetPlan().GetLegacySearchRequest().GetSubReqs()[0].GetSerializedExprPlan(), &outPlan))
-	require.NotContains(t, outPlan.GetVectorAnns().GetQueryInfo().GetSearchParams(), "__auto_iterative_")
+	require.NotContains(t, outPlan.GetVectorAnns().GetQueryInfo().GetSearchParams(), "__auto_in_filter")
 }

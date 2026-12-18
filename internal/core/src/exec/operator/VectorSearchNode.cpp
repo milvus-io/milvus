@@ -203,17 +203,8 @@ PhyVectorSearchNode::GetOutput() {
     const auto& predicate = query_context_->offset_predicate;
     auto op_context = query_context_->get_op_context();
     if (predicate != nullptr) {
-        auto& sp = search_info_.search_params_;
-        const bool for_tuning = sp.contains("for_tuning") &&
-                                sp["for_tuning"].is_boolean() &&
-                                sp["for_tuning"].get<bool>();
-        const double mult = query_context_->deferred_search_multiplier;
-        if (std::isfinite(mult) && mult > 1.0 && !for_tuning) {
-            sp[knowhere::indexparam::SEARCH_WIDTH_MULTIPLIER] =
-                std::min<double>(mult, 65536.0);
-        }
-        search_view.set_candidate_evaluator(
-            &predicate->view(), knowhere::FilterStrategy::Iterative);
+        search_view.set_candidate_evaluator(&predicate->view(),
+                                            knowhere::FilterStrategy::In);
     }
     try {
         segment_->vector_search(search_info_,

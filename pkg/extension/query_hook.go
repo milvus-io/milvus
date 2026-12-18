@@ -34,30 +34,31 @@ type QueryHook interface {
 
 // FilterStrategyInput carries query, plan, and index metadata for evaluating
 // whether a filtered vector search should skip Two-Stage pre-filtering and use
-// segment-level iterative deferred evaluation.
+// segment-level in-index deferred evaluation.
 type FilterStrategyInput struct {
-	IndexType        string
-	ExplicitHint     string
-	IsRangeSearch    bool
-	ScalarIndexTypes func(fieldID int64) []string
-	Anns             *planpb.VectorANNS
+	AutoFilterEnabled bool
+	IndexType         string
+	ExplicitHint      string
+	IsRangeSearch     bool
+	ScalarIndexTypes  func(fieldID int64) []string
+	Anns              *planpb.VectorANNS
 }
 
-// SegmentIterativeInput carries segment-level runtime context for evaluating
-// filter-ratio thresholds and search-width scaling multipliers.
-type SegmentIterativeInput struct {
+// SegmentInFilterInput carries segment-level runtime context for evaluating
+// filter-ratio thresholds during in-filter admission.
+type SegmentInFilterInput struct {
 	SampledFilterRatio float64
 	SegmentRows        int64
 	TopK               int64
 	IsDiskIndex        bool
 }
 
-// IterativeFilterQueryHook is an optional extension implemented by QueryHook
-// implementations that manage iterative deferred filter eligibility and
-// segment-level filter-ratio threshold / search-width scaling.
-type IterativeFilterQueryHook interface {
-	ShouldUseAutoIterative(input FilterStrategyInput) (useAuto bool, sampleRows int32)
-	DecideSegmentIterative(input SegmentIterativeInput) (useIterative bool, searchMultiplier float64)
+// InFilterQueryHook is an optional extension implemented by QueryHook
+// implementations that manage automatic in-filter whitelist eligibility and
+// segment-level filter-ratio threshold admission.
+type InFilterQueryHook interface {
+	ShouldUseInFilter(input FilterStrategyInput) (useInFilter bool, sampleRows int32)
+	DecideSegmentInFilter(input SegmentInFilterInput) bool
 }
 
 // SetQueryHook installs a compiled-in query hook. The QueryNode uses it and

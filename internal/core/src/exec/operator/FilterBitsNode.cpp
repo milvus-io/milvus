@@ -93,7 +93,7 @@ PhyFilterBitsNode::PhyFilterBitsNode(
     need_process_rows_ = query_context_->get_active_count();
     num_processed_rows_ = 0;
 
-    if (!query_context_->get_search_info().inner_iterative_filter) {
+    if (!query_context_->get_search_info().in_filter_execution) {
         EnsureSequentialExprSetInitialized();
     }
 }
@@ -149,12 +149,13 @@ PhyFilterBitsNode::EnsureDeferredFilterAdmitted() {
 
     const auto* placeholders = query_context_->get_placeholder_group();
     const auto& info = query_context_->get_search_info();
-    if (placeholders == nullptr || !info.inner_iterative_filter) {
+    if (placeholders == nullptr || !info.in_filter_execution) {
         EnsureSequentialExprSetInitialized();
         return;
     }
 
-    const bool is_explicit_hint = (info.auto_iterative_sample_rows <= 0);
+    constexpr int32_t kDefaultExplicitSampleRows = 24;
+    const bool is_explicit_hint = (info.auto_in_filter_sample_rows <= 0);
     const auto schema = query_context_->get_read_schema();
     const auto vec_type = (*schema)[info.field_id_].get_data_type();
     const bool supported_vec_type = vec_type == DataType::VECTOR_FLOAT ||
@@ -172,9 +173,10 @@ PhyFilterBitsNode::EnsureDeferredFilterAdmitted() {
         filter_expr_ != nullptr;
 
     auto commit_deferred = [&](std::shared_ptr<OffsetPredicate> pred,
-                               double multiplier) {
-        if (multiplier > 0.0) {
-            query_context_->deferred_search_multiplier = multiplier;
+                               std::optional<double> sampled_ratio) {
+        if (sampled_ratio.has_value()) {
+            pred->SetEstimatedFilterRatio(
+                static_cast<float>(std::clamp(*sampled_ratio, 0.0, 1.0)));
         }
         query_context_->offset_predicate = std::move(pred);
         enable_expr_cache_ = false;
@@ -189,32 +191,31 @@ PhyFilterBitsNode::EnsureDeferredFilterAdmitted() {
             std::make_shared<OffsetPredicate>(filter_expr_, query_context_);
         bool is_disk_index = false;
         if (is_explicit_hint) {
-            if (pred->IsAdmissibleForExplicitIterative() &&
+            if (pred->IsAdmissibleForExplicitInFilter() &&
                 query_context_->get_segment()->SupportsFilterStrategy(
                     query_context_->get_op_context(),
                     info.field_id_,
-                    knowhere::FilterStrategy::Iterative)) {
-                commit_deferred(std::move(pred), 0.0);
+                    knowhere::FilterStrategy::In)) {
+                const auto sampled_ratio =
+                    pred->SampleFilterRatio(kDefaultExplicitSampleRows);
+                commit_deferred(std::move(pred), sampled_ratio);
                 return;
             }
         } else if (pred->PrepareForAutoSampling() &&
                    query_context_->get_segment()->SupportsFilterStrategy(
                        query_context_->get_op_context(),
                        info.field_id_,
-                       knowhere::FilterStrategy::Iterative,
+                       knowhere::FilterStrategy::In,
                        &is_disk_index)) {
             const auto sampled_ratio =
-                pred->SampleFilterRatio(info.auto_iterative_sample_rows);
-            if (sampled_ratio.has_value()) {
-                const double multiplier =
-                    SegcoreEvaluateIterativeMultiplier(*sampled_ratio,
-                                                       need_process_rows_,
-                                                       info.topk_,
-                                                       is_disk_index);
-                if (multiplier > 0.0) {
-                    commit_deferred(std::move(pred), multiplier);
-                    return;
-                }
+                pred->SampleFilterRatio(info.auto_in_filter_sample_rows);
+            if (sampled_ratio.has_value() &&
+                SegcoreEvaluateInFilterDecision(*sampled_ratio,
+                                                need_process_rows_,
+                                                info.topk_,
+                                                is_disk_index)) {
+                commit_deferred(std::move(pred), sampled_ratio);
+                return;
             }
         }
     }
@@ -229,7 +230,7 @@ PhyFilterBitsNode::EnsureDeferredFilterAdmitted() {
 void
 PhyFilterBitsNode::PrefetchAsync(
     const std::shared_ptr<folly::CPUThreadPoolExecutor> prefetch_pool) {
-    if (query_context_->get_search_info().inner_iterative_filter) {
+    if (query_context_->get_search_info().in_filter_execution) {
         try {
             EnsureDeferredFilterAdmitted();
         } catch (...) {

@@ -36,11 +36,11 @@ import (
 )
 
 type fakePolicyQueryHook struct {
-	allowAutoIterative bool
-	sampleRows         int32
-	initErr            error
-	observedInput      *extension.FilterStrategyInput
-	lastRunParams      map[string]any
+	allowAutoInFilter bool
+	sampleRows        int32
+	initErr           error
+	observedInput     *extension.FilterStrategyInput
+	lastRunParams     map[string]any
 }
 
 func (f *fakePolicyQueryHook) Run(params map[string]any) error {
@@ -55,21 +55,21 @@ func (f *fakePolicyQueryHook) CalculateEffectiveSegmentNum(rowCounts []int64, _ 
 	return len(rowCounts)
 }
 
-func (f *fakePolicyQueryHook) ShouldUseAutoIterative(input extension.FilterStrategyInput) (bool, int32) {
+func (f *fakePolicyQueryHook) ShouldUseInFilter(input extension.FilterStrategyInput) (bool, int32) {
 	copied := input
 	f.observedInput = &copied
+	if !input.AutoFilterEnabled {
+		return input.ExplicitHint == "in_filter" && !input.IsRangeSearch, 0
+	}
 	rows := f.sampleRows
 	if rows <= 0 {
-		rows = 20
+		rows = 24
 	}
-	return f.allowAutoIterative, rows
+	return f.allowAutoInFilter, rows
 }
 
-func (f *fakePolicyQueryHook) DecideSegmentIterative(in extension.SegmentIterativeInput) (bool, float64) {
-	if in.SampledFilterRatio > 0.90 {
-		return false, 0
-	}
-	return true, 2.0
+func (f *fakePolicyQueryHook) DecideSegmentInFilter(in extension.SegmentInFilterInput) bool {
+	return in.SampledFilterRatio <= 0.90
 }
 
 func makeSearchReqWithPlan(t *testing.T, anns *planpb.VectorANNS) *querypb.SearchRequest {
@@ -90,12 +90,17 @@ func makeSearchReqWithPlan(t *testing.T, anns *planpb.VectorANNS) *querypb.Searc
 func TestResolveSearchFilterStrategyAndTwoStageInteraction(t *testing.T) {
 	paramtable.Init()
 	pt := paramtable.Get()
+	// Verify autoFilterStrategy.enable defaults strictly to false.
+	assert.False(t, pt.AutoIndexConfig.AutoFilterStrategyEnable.GetAsBool())
+
 	oldEnable := pt.AutoIndexConfig.Enable.GetValue()
+	oldAutoFilter := pt.AutoIndexConfig.AutoFilterStrategyEnable.GetValue()
 	oldTwoStage := pt.AutoIndexConfig.TwoStageSearchEnabled.GetValue()
 	oldMinSegs := pt.AutoIndexConfig.TwoStageSearchMinNumSegments.GetValue()
 	oldMinTopk := pt.AutoIndexConfig.TwoStageSearchMinTopk.GetValue()
 	t.Cleanup(func() {
 		_ = pt.Save(pt.AutoIndexConfig.Enable.Key, oldEnable)
+		_ = pt.Save(pt.AutoIndexConfig.AutoFilterStrategyEnable.Key, oldAutoFilter)
 		_ = pt.Save(pt.AutoIndexConfig.TwoStageSearchEnabled.Key, oldTwoStage)
 		_ = pt.Save(pt.AutoIndexConfig.TwoStageSearchMinNumSegments.Key, oldMinSegs)
 		_ = pt.Save(pt.AutoIndexConfig.TwoStageSearchMinTopk.Key, oldMinTopk)
@@ -114,81 +119,36 @@ func TestResolveSearchFilterStrategyAndTwoStageInteraction(t *testing.T) {
 		},
 	}
 
-	t.Run("whitelist hit sets auto_iterative, forwards ScalarIndexTypes, bypasses TwoStage, and survives OptimizeSearchParams", func(t *testing.T) {
-		hook := &fakePolicyQueryHook{allowAutoIterative: true}
+	t.Run("default autoFilterStrategy.enable=false stays on Pre unless explicit in_filter hint is set", func(t *testing.T) {
+		require.NoError(t, pt.Save(pt.AutoIndexConfig.AutoFilterStrategyEnable.Key, "false"))
+		hook := &fakePolicyQueryHook{allowAutoInFilter: true}
 		req := makeSearchReqWithPlan(t, &planpb.VectorANNS{
 			VectorType: planpb.VectorType_FloatVector,
 			FieldId:    101,
 			Predicates: pred,
-			QueryInfo:  &planpb.QueryInfo{Topk: 100, GroupByFieldId: -1, SearchParams: `{"level":1}`},
-		})
-		scalarFn := func(fid int64) []string {
-			if fid == 102 {
-				return []string{"STL_SORT"}
-			}
-			return nil
-		}
-		skipTwoStage, err := ResolveSearchFilterStrategy(context.Background(), req, hook, "HNSW", scalarFn)
-		require.NoError(t, err)
-		assert.True(t, skipTwoStage)
-		require.NotNil(t, hook.observedInput)
-		assert.Equal(t, "HNSW", hook.observedInput.IndexType)
-		require.NotNil(t, hook.observedInput.ScalarIndexTypes)
-		assert.Equal(t, []string{"STL_SORT"}, hook.observedInput.ScalarIndexTypes(102))
-		require.NotNil(t, hook.observedInput.Anns)
-
-		optimized, err := OptimizeSearchParams(context.Background(), req, hook, 8, false, func(int64) int64 { return 768 }, "HNSW")
-		require.NoError(t, err)
-		assert.Equal(t, true, hook.lastRunParams[common.WithFilterKey])
-
-		var outPlan planpb.PlanNode
-		require.NoError(t, proto.Unmarshal(optimized.GetReq().GetSerializedExprPlan(), &outPlan))
-		var outParams map[string]any
-		require.NoError(t, json.Unmarshal([]byte(outPlan.GetVectorAnns().GetQueryInfo().GetSearchParams()), &outParams))
-		assert.Equal(t, true, outParams[common.AutoIterativeFilterKey])
-		assert.Equal(t, float64(20), outParams[common.AutoIterativeSampleRowsKey])
-		assert.Equal(t, float64(120), outParams["ef"])
-	})
-
-	t.Run("whitelist miss strips spoofed flag and preserves TwoStage eligibility", func(t *testing.T) {
-		hook := &fakePolicyQueryHook{allowAutoIterative: false}
-		req := makeSearchReqWithPlan(t, &planpb.VectorANNS{
-			VectorType: planpb.VectorType_FloatVector,
-			FieldId:    101,
-			Predicates: pred,
-			QueryInfo:  &planpb.QueryInfo{Topk: 100, GroupByFieldId: -1, SearchParams: `{"level":1,"__auto_iterative_filter":true}`},
+			QueryInfo:  &planpb.QueryInfo{Topk: 100, GroupByFieldId: -1, SearchParams: `{"level":1,"__auto_in_filter":true}`},
 		})
 		skipTwoStage, err := ResolveSearchFilterStrategy(context.Background(), req, hook, "HNSW", nil)
 		require.NoError(t, err)
 		assert.False(t, skipTwoStage)
 		assert.True(t, ShouldUseTwoStageSearch(req, 8))
+		var outPlan planpb.PlanNode
+		require.NoError(t, proto.Unmarshal(req.GetReq().GetSerializedExprPlan(), &outPlan))
+		assert.NotContains(t, outPlan.GetVectorAnns().GetQueryInfo().GetSearchParams(), common.AutoInFilterKey)
 	})
 
-	t.Run("explicit inner-iterative hint bypasses TwoStage directly", func(t *testing.T) {
-		hook := &fakePolicyQueryHook{allowAutoIterative: false}
-		req := makeSearchReqWithPlan(t, &planpb.VectorANNS{
-			VectorType: planpb.VectorType_FloatVector,
-			FieldId:    101,
-			Predicates: pred,
-			QueryInfo:  &planpb.QueryInfo{Topk: 100, GroupByFieldId: -1, Hints: "inner-iterative", SearchParams: `{"level":1}`},
-		})
-		skipTwoStage, err := ResolveSearchFilterStrategy(context.Background(), req, hook, "HNSW", nil)
-		require.NoError(t, err)
-		assert.True(t, skipTwoStage)
-		assert.Nil(t, hook.observedInput)
-	})
-
-	t.Run("explicit JSON inner-iterative survives OptimizeSearchParams and composes with global refine", func(t *testing.T) {
+	t.Run("explicit in_filter hint bypasses TwoStage and survives OptimizeSearchParams with global refine when autoFilter=false", func(t *testing.T) {
+		require.NoError(t, pt.Save(pt.AutoIndexConfig.AutoFilterStrategyEnable.Key, "false"))
 		oldRefine := pt.AutoIndexConfig.GlobalRefineEnable.GetValue()
 		t.Cleanup(func() { _ = pt.Save(pt.AutoIndexConfig.GlobalRefineEnable.Key, oldRefine) })
 		require.NoError(t, pt.Save(pt.AutoIndexConfig.GlobalRefineEnable.Key, "true"))
 
-		hook := &fakePolicyQueryHook{allowAutoIterative: false}
+		hook := &fakePolicyQueryHook{allowAutoInFilter: false}
 		req := makeSearchReqWithPlan(t, &planpb.VectorANNS{
 			VectorType: planpb.VectorType_FloatVector,
 			FieldId:    101,
 			Predicates: pred,
-			QueryInfo:  &planpb.QueryInfo{Topk: 100, GroupByFieldId: -1, SearchParams: `{"level":1,"hints":"inner-iterative","__auto_iterative_filter":true}`},
+			QueryInfo:  &planpb.QueryInfo{Topk: 100, GroupByFieldId: -1, SearchParams: `{"level":1,"hints":"in_filter","__auto_in_filter":true}`},
 		})
 		skipTwoStage, err := ResolveSearchFilterStrategy(context.Background(), req, hook, "HNSW", nil)
 		require.NoError(t, err)
@@ -201,16 +161,70 @@ func TestResolveSearchFilterStrategyAndTwoStageInteraction(t *testing.T) {
 
 		var outPlan planpb.PlanNode
 		require.NoError(t, proto.Unmarshal(optimized.GetReq().GetSerializedExprPlan(), &outPlan))
-		assert.Equal(t, "inner-iterative", outPlan.GetVectorAnns().GetQueryInfo().GetHints())
-		assert.NotContains(t, outPlan.GetVectorAnns().GetQueryInfo().GetSearchParams(), common.AutoIterativeFilterKey)
+		assert.Equal(t, "in_filter", outPlan.GetVectorAnns().GetQueryInfo().GetHints())
+		assert.NotContains(t, outPlan.GetVectorAnns().GetQueryInfo().GetSearchParams(), common.AutoInFilterKey)
 	})
 
-	t.Run("ResolveSearchFilterStrategy strips spoofed keys on hybrid SubReqs and gated ActiveIterativeFilterHook", func(t *testing.T) {
+	t.Run("autoFilterStrategy.enable=true owns decision via whitelist and overrides explicit hints", func(t *testing.T) {
+		require.NoError(t, pt.Save(pt.AutoIndexConfig.AutoFilterStrategyEnable.Key, "true"))
+		scalarFn := func(fid int64) []string {
+			if fid == 102 {
+				return []string{"STL_SORT"}
+			}
+			return nil
+		}
+
+		// 1. Whitelist hit overrides explicit "disable" / "iterative_filter" hint -> runs auto in_filter
+		hitHook := &fakePolicyQueryHook{allowAutoInFilter: true}
+		hitReq := makeSearchReqWithPlan(t, &planpb.VectorANNS{
+			VectorType: planpb.VectorType_FloatVector,
+			FieldId:    101,
+			Predicates: pred,
+			QueryInfo:  &planpb.QueryInfo{Topk: 100, GroupByFieldId: -1, Hints: "iterative_filter", SearchParams: `{"level":1,"hints":"disable"}`},
+		})
+		skipTwoStage, err := ResolveSearchFilterStrategy(context.Background(), hitReq, hitHook, "HNSW", scalarFn)
+		require.NoError(t, err)
+		assert.True(t, skipTwoStage)
+		require.NotNil(t, hitHook.observedInput)
+		assert.True(t, hitHook.observedInput.AutoFilterEnabled)
+		assert.Equal(t, []string{"STL_SORT"}, hitHook.observedInput.ScalarIndexTypes(102))
+
+		optimized, err := OptimizeSearchParams(context.Background(), hitReq, hitHook, 8, false, func(int64) int64 { return 768 }, "HNSW")
+		require.NoError(t, err)
+		var hitPlan planpb.PlanNode
+		require.NoError(t, proto.Unmarshal(optimized.GetReq().GetSerializedExprPlan(), &hitPlan))
+		assert.Empty(t, hitPlan.GetVectorAnns().GetQueryInfo().GetHints())
+		var hitParams map[string]any
+		require.NoError(t, json.Unmarshal([]byte(hitPlan.GetVectorAnns().GetQueryInfo().GetSearchParams()), &hitParams))
+		assert.Equal(t, true, hitParams[common.AutoInFilterKey])
+		assert.Equal(t, float64(24), hitParams[common.AutoInFilterSampleRowsKey])
+		assert.NotContains(t, hitParams, "hints")
+		assert.Equal(t, float64(120), hitParams["ef"])
+
+		// 2. Whitelist miss overrides explicit "in_filter" hint -> clears hint and runs Pre
+		missHook := &fakePolicyQueryHook{allowAutoInFilter: false}
+		missReq := makeSearchReqWithPlan(t, &planpb.VectorANNS{
+			VectorType: planpb.VectorType_FloatVector,
+			FieldId:    101,
+			Predicates: pred,
+			QueryInfo:  &planpb.QueryInfo{Topk: 100, GroupByFieldId: -1, Hints: "in_filter", SearchParams: `{"level":1,"hints":"in_filter"}`},
+		})
+		skipTwoStage, err = ResolveSearchFilterStrategy(context.Background(), missReq, missHook, "HNSW", scalarFn)
+		require.NoError(t, err)
+		assert.False(t, skipTwoStage)
+		var missPlan planpb.PlanNode
+		require.NoError(t, proto.Unmarshal(missReq.GetReq().GetSerializedExprPlan(), &missPlan))
+		assert.Empty(t, missPlan.GetVectorAnns().GetQueryInfo().GetHints())
+		assert.NotContains(t, missPlan.GetVectorAnns().GetQueryInfo().GetSearchParams(), "hints")
+		assert.NotContains(t, missPlan.GetVectorAnns().GetQueryInfo().GetSearchParams(), common.AutoInFilterKey)
+	})
+
+	t.Run("hybrid SubReqs sanitization and ActiveInFilterHook fallback when AutoIndexConfig.Enable=false", func(t *testing.T) {
 		subReq := makeSearchReqWithPlan(t, &planpb.VectorANNS{
 			VectorType: planpb.VectorType_FloatVector,
 			FieldId:    101,
 			Predicates: pred,
-			QueryInfo:  &planpb.QueryInfo{Topk: 50, GroupByFieldId: -1, SearchParams: `{"ef":128,"__auto_iterative_filter":true,"__auto_iterative_sample_rows":999}`},
+			QueryInfo:  &planpb.QueryInfo{Topk: 50, GroupByFieldId: -1, SearchParams: `{"ef":128,"__auto_in_filter":true,"__auto_in_filter_sample_rows":999}`},
 		})
 		hybrid := &querypb.SearchRequest{
 			Req: &internalpb.SearchRequest{
@@ -225,25 +239,21 @@ func TestResolveSearchFilterStrategyAndTwoStageInteraction(t *testing.T) {
 		assert.False(t, skip)
 		var sanitized planpb.PlanNode
 		require.NoError(t, proto.Unmarshal(hybrid.GetReq().GetSubReqs()[0].GetSerializedExprPlan(), &sanitized))
-		assert.NotContains(t, sanitized.GetVectorAnns().GetQueryInfo().GetSearchParams(), "__auto_iterative_")
+		assert.NotContains(t, sanitized.GetVectorAnns().GetQueryInfo().GetSearchParams(), "__auto_in_filter")
 
-		SetActiveIterativeFilterHookForTest(nil)
-		t.Cleanup(func() { SetActiveIterativeFilterHookForTest(nil) })
-		assert.Nil(t, ActiveIterativeFilterHook())
-		hook := &fakePolicyQueryHook{allowAutoIterative: true}
-		require.NoError(t, InitQueryHook(hook))
-		assert.Equal(t, extension.IterativeFilterQueryHook(hook), ActiveIterativeFilterHook())
-		// Iterative policy remains active even when AutoIndexConfig.Enable=false and
-		// AutoIndex search config is empty/unconfigured (causing hook.Init to fail and
-		// callers to pass a nil tuning queryHook).
+		SetActiveInFilterHookForTest(nil)
+		t.Cleanup(func() { SetActiveInFilterHookForTest(nil) })
+		assert.Nil(t, ActiveInFilterHook())
+
 		require.NoError(t, pt.Save(pt.AutoIndexConfig.Enable.Key, "false"))
+		require.NoError(t, pt.Save(pt.AutoIndexConfig.AutoFilterStrategyEnable.Key, "true"))
 		unconfiguredHook := &fakePolicyQueryHook{
-			allowAutoIterative: true,
-			sampleRows:         24,
-			initErr:            errors.New("empty autoindex search config"),
+			allowAutoInFilter: true,
+			sampleRows:        24,
+			initErr:           errors.New("empty autoindex search config"),
 		}
 		require.Error(t, InitQueryHook(unconfiguredHook))
-		assert.Equal(t, extension.IterativeFilterQueryHook(unconfiguredHook), ActiveIterativeFilterHook())
+		assert.Equal(t, extension.InFilterQueryHook(unconfiguredHook), ActiveInFilterHook())
 
 		standaloneReq := makeSearchReqWithPlan(t, &planpb.VectorANNS{
 			VectorType: planpb.VectorType_FloatVector,
@@ -254,13 +264,10 @@ func TestResolveSearchFilterStrategyAndTwoStageInteraction(t *testing.T) {
 		skipWhenAutoIndexOff, err := ResolveSearchFilterStrategy(context.Background(), standaloneReq, nil, "HNSW", nil)
 		require.NoError(t, err)
 		assert.True(t, skipWhenAutoIndexOff)
-		var standalonePlan planpb.PlanNode
-		require.NoError(t, proto.Unmarshal(standaloneReq.GetReq().GetSerializedExprPlan(), &standalonePlan))
-		assert.Contains(t, standalonePlan.GetVectorAnns().GetQueryInfo().GetSearchParams(), common.AutoIterativeFilterKey)
 
-		// When AutoIndexConfig.Enable=true, an Init failure clears ActiveIterativeFilterHook.
+		// When AutoIndexConfig.Enable=true, an Init failure clears ActiveInFilterHook.
 		require.NoError(t, pt.Save(pt.AutoIndexConfig.Enable.Key, "true"))
 		require.Error(t, InitQueryHook(unconfiguredHook))
-		assert.Nil(t, ActiveIterativeFilterHook())
+		assert.Nil(t, ActiveInFilterHook())
 	})
 }

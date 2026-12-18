@@ -837,12 +837,17 @@ func TestMirroredPlannedQuery(t *testing.T) {
 	}
 }
 
-func TestQueryPlanFilteredSearchPopulatesOptimizeInfoWhenAutoIndexDisabled(t *testing.T) {
+func TestQueryPlanFilteredSearchPopulatesOptimizeInfoWhenAutoFilterEnabled(t *testing.T) {
 	patchQueryReadRuntime(t)
 	paramtable.Init()
-	key := paramtable.Get().AutoIndexConfig.Enable.Key
-	require.NoError(t, paramtable.Get().Save(key, "false"))
-	t.Cleanup(func() { paramtable.Get().Reset(key) })
+	autoIndexKey := paramtable.Get().AutoIndexConfig.Enable.Key
+	autoFilterKey := paramtable.Get().AutoIndexConfig.AutoFilterStrategyEnable.Key
+	require.NoError(t, paramtable.Get().Save(autoIndexKey, "false"))
+	require.NoError(t, paramtable.Get().Save(autoFilterKey, "true"))
+	t.Cleanup(func() {
+		paramtable.Get().Reset(autoIndexKey)
+		paramtable.Get().Reset(autoFilterKey)
+	})
 
 	twoStage := mockey.Mock(optimizers.ShouldUseTwoStageSearch).Return(false).Build()
 	defer twoStage.UnPatch()

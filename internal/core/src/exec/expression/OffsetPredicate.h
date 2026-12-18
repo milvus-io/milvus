@@ -39,13 +39,18 @@ class OffsetPredicate {
         return view_;
     }
 
+    void
+    SetEstimatedFilterRatio(float ratio) noexcept {
+        view_.estimated_filter_ratio = ratio;
+    }
+
     // Verifies that every leaf in the predicate tree can evaluate random row
     // offsets on this sealed segment (either via raw column chunks or a
     // scalar index exposing IScalarValueReader / INullReader).
     bool
-    IsAdmissibleForExplicitIterative() const;
+    IsAdmissibleForExplicitInFilter() const;
 
-    // Validates AST + ExprExecPath admissibility for auto-iterative filtering
+    // Validates AST + ExprExecPath admissibility for auto in-filtering
     // (pure metadata/index-selection check, zero row I/O and zero cold vector
     // index pin) and caches the validated worker for subsequent sampling.
     bool

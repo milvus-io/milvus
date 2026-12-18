@@ -368,6 +368,8 @@ func (w *walAdaptorImpl) buildPlannedQueryForLease(ctx context.Context, req *vie
 	}
 	search := plan.GetLegacySearchRequest()
 	needsFilteredSearchInfo := search != nil && !search.GetIsAdvanced() &&
+		(paramtable.Get().AutoIndexConfig.Enable.GetAsBool() ||
+			paramtable.Get().AutoIndexConfig.AutoFilterStrategyEnable.GetAsBool()) &&
 		search.GetSearchType() == internalpb.SearchType_PURE_ANN_SEARCH_WITH_FILTER
 	if search != nil && !search.GetIsAdvanced() &&
 		(needsFilteredSearchInfo || optimizers.ShouldUseTwoStageSearch(&querypb.SearchRequest{Req: search}, math.MaxInt)) {

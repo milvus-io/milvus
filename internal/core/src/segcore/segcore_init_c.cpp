@@ -352,22 +352,21 @@ SegcoreEnableKnowhereScoreConsistency() {
 }
 
 namespace {
-std::atomic<CIterativeFilterDecisionFn> g_iterative_decision_hook{nullptr};
+std::atomic<CInFilterDecisionFn> g_in_filter_decision_hook{nullptr};
 }  // namespace
 
 extern "C" void
-SegcoreRegisterIterativeDecisionHook(CIterativeFilterDecisionFn fn) {
-    g_iterative_decision_hook.store(fn, std::memory_order_release);
+SegcoreRegisterInFilterDecisionHook(CInFilterDecisionFn fn) {
+    g_in_filter_decision_hook.store(fn, std::memory_order_release);
 }
 
-extern "C" double
-SegcoreEvaluateIterativeMultiplier(double filter_ratio,
-                                   int64_t segment_rows,
-                                   int64_t topk,
-                                   bool is_disk_index) {
-    auto fn = g_iterative_decision_hook.load(std::memory_order_acquire);
-    return fn != nullptr ? fn(filter_ratio, segment_rows, topk, is_disk_index)
-                         : 0.0;
+extern "C" bool
+SegcoreEvaluateInFilterDecision(double filter_ratio,
+                                int64_t segment_rows,
+                                int64_t topk,
+                                bool is_disk_index) {
+    auto fn = g_in_filter_decision_hook.load(std::memory_order_acquire);
+    return fn != nullptr && fn(filter_ratio, segment_rows, topk, is_disk_index);
 }
 
 extern "C" void
