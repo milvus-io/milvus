@@ -28,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/exprutil"
+	"github.com/milvus-io/milvus/internal/util/function/chain"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/util/queryutil"
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
@@ -83,6 +84,7 @@ type QueryTask struct {
 	userOutputFields       []string
 	userDynamicFields      []string
 	userAggregates         []agg.AggregateBase
+	postProcessPlan        *chain.QueryPostProcessPlan // Proxy-local; never serialized to QueryNode.
 
 	resultBuf *typeutil.ConcurrentSet[*internalpb.RetrieveResults]
 
@@ -241,6 +243,7 @@ type queryParams struct {
 	orderByFields       []string // NEW: ORDER BY field specifications (e.g., "price:desc")
 	extractTimeFields   []string
 	queryIteratorCursor *planpb.QueryIteratorCursor
+	calcDistance        *calcDistanceSpec
 }
 
 func isSupportedGroupByFieldType(dt schemapb.DataType) bool {
@@ -576,6 +579,11 @@ func parseQueryParams(queryParamsPair []*commonpb.KeyValuePair, largeTopKEnabled
 		return nil, err
 	}
 
+	calcDistance, err := parseCalcDistance(queryParamsPair)
+	if err != nil {
+		return nil, err
+	}
+
 	return &queryParams{
 		limit:               limit,
 		offset:              offset,
@@ -586,6 +594,7 @@ func parseQueryParams(queryParamsPair []*commonpb.KeyValuePair, largeTopKEnabled
 		orderByFields:       orderByFields,
 		queryIteratorCursor: queryIteratorCursor,
 		extractTimeFields:   extractTimeFields,
+		calcDistance:        calcDistance,
 	}, nil
 }
 
@@ -804,31 +813,28 @@ func (t *QueryTask) hasCountStar() bool {
 }
 
 func (t *QueryTask) CanSkipAllocTimestamp() bool {
-	var consistencyLevel commonpb.ConsistencyLevel
-	useDefaultConsistency := t.request.GetUseDefaultConsistency()
-	if !useDefaultConsistency {
-		// legacy SDK & resultful behavior
-		if t.request.GetConsistencyLevel() == commonpb.ConsistencyLevel_Strong && t.request.GetGuaranteeTimestamp() > 0 {
-			return true
-		}
-		consistencyLevel = t.request.GetConsistencyLevel()
-	} else {
-		collID, err := t.GetMetaCache().GetCollectionID(context.Background(), t.request.GetDbName(), t.request.GetCollectionName())
-		if err != nil { // err is not nil if collection not exists
-			mlog.Warn(t.ctx, "query task get collectionID failed, can't skip alloc timestamp",
-				mlog.String("collectionName", t.request.GetCollectionName()), mlog.Err(err))
-			return false
-		}
-
-		collectionInfo, err2 := t.GetMetaCache().GetCollectionInfo(context.Background(), t.request.GetDbName(), t.request.GetCollectionName(), collID)
-		if err2 != nil {
-			mlog.Warn(t.ctx, "query task get collection info failed, can't skip alloc timestamp",
-				mlog.String("collectionName", t.request.GetCollectionName()), mlog.Err(err))
-			return false
-		}
-		consistencyLevel = collectionInfo.ConsistencyLevel
+	if t.reQuery {
+		return true
 	}
-	return consistencyLevel != commonpb.ConsistencyLevel_Strong
+	guarantee := t.request.GetGuaranteeTimestamp()
+	if isQueryIteratorRequest(t.request) {
+		// Only the first iterator page uses BeginTs as its fixed BarrierMVCC.
+		return guarantee != 0
+	}
+	if guarantee != 0 && !t.request.GetUseDefaultConsistency() {
+		return true
+	}
+	return canSkipTimestampForTTL(t.ctx, t.GetMetaCache(), t.request)
+}
+
+func isQueryIteratorRequest(req *milvuspb.QueryRequest) bool {
+	value, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(IteratorField, req.GetQueryParams())
+	if !ok {
+		return false
+	}
+	// parseQueryParams validates malformed values during PreExecute.
+	iterator, _ := strconv.ParseBool(value)
+	return iterator
 }
 
 // featureSink is where this task's feature hooks mark, or nil when the task
@@ -1014,6 +1020,13 @@ func (t *QueryTask) PreExecute(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+	}
+
+	// calc_distance: resolve the spec into the plan before the expr plan is
+	// serialized below. Runs after GetPartitionIDs so the internal
+	// reference-vector query reuses t.PartitionIDs.
+	if err := t.prepareCalcDistance(ctx); err != nil {
+		return err
 	}
 
 	// count(*) without GROUP BY is a single-value result, pagination is meaningless.
@@ -1323,6 +1336,16 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 		return err
 	}
 
+	// calc_distance: keep the synthetic distance column through the ORDER BY
+	// remap. The ORDER BY pipeline rebuilds FieldsData from this id list
+	// (FieldIDRemapOperator) and would otherwise drop the QueryNode's synthetic
+	// distance column (FieldId common.CalcDistanceFieldID) while PostExecute
+	// still advertises its name in output_fields. Appending it last keeps the
+	// column position aligned with the output_fields order.
+	outputFieldIDs := filterSystemFields(t.GetOutputFieldsId())
+	if t.queryParams.calcDistance != nil {
+		outputFieldIDs = append(outputFieldIDs, common.CalcDistanceFieldID)
+	}
 	pipeline, err := NewQueryPipeline(
 		t.schema.CollectionSchema,
 		t.queryParams.limit,
@@ -1332,10 +1355,11 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 		t.GetGroupByFieldIds(),
 		t.GetAggregates(),
 		t.aggregationFieldMap,
-		filterSystemFields(t.GetOutputFieldsId()),
+		outputFieldIDs,
 		func(ctx context.Context, scans []*planpb.Aggregate) (*agg.FinalAggregationResult, error) {
 			return t.readPercentileCandidates(ctx, scans, readUsage)
 		},
+		t.postProcessPlan,
 	)
 	if err != nil {
 		log.Warn(ctx, "fail to create query pipeline", mlog.Err(err))
@@ -1359,6 +1383,21 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 		}
 	}
 	t.result.OutputFields = t.userOutputFields
+	if t.queryParams.calcDistance != nil {
+		// Append the resolved distance column name only when the column actually
+		// survived the reduce. In a mixed-version cluster an old QueryNode drops
+		// the calc_distance plan field and produces no reserved-FieldId column;
+		// advertising the name without data would break SDK reconstruction, so
+		// the clean result is "no distance column" (design doc §Upgrade note).
+		// Zero-row results go through FillRetrieveResultIfEmpty, which classifies
+		// the reserved FieldId (a negative id) as a system field and fabricates a
+		// nameless Int64 column; rewrite it into the Float32 distance column with
+		// the resolved name, idempotently: on non-empty results the QueryNode
+		// already emits exactly this column, so the rewrite is a no-op there.
+		if rewriteCalcDistanceColumn(t.result, t.queryParams.calcDistance.distanceOutputName) {
+			t.result.OutputFields = append(t.result.OutputFields, t.queryParams.calcDistance.distanceOutputName)
+		}
+	}
 	if !t.reQuery {
 		reconstructStructFieldDataForQuery(t.result, t.schema.CollectionSchema)
 	}
@@ -1374,6 +1413,13 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 	if err := t.formatTimeFields(ctx); err != nil {
 		return err
 	}
+	if t.postProcessPlan != nil {
+		maxOutputSize := paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64()
+		if maxOutputSize > 0 && int64(proto.Size(t.result)) > maxOutputSize {
+			return merr.WrapErrParameterInvalidMsg("query results exceed the maxOutputSize Limit %d", maxOutputSize)
+		}
+	}
+
 	t.readUsage = readUsage
 	if readUsage != nil && !t.internalTask {
 		returnedBytes, err := storage.LogicalQueryResultBytes(t.result, t.schema.CollectionSchema)

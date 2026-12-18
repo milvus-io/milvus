@@ -42,7 +42,7 @@ var (
 	magicEncrypted = []byte("PARE")
 )
 
-// footerMaxSize returns the largest footer metadata length import sizing
+// FooterMaxSize returns the largest footer metadata length import sizing
 // will read, from dataCoord.import.parquetFooterMaxSize.
 //
 // Arrow reads the declared length from the file's last 8 bytes
@@ -56,7 +56,7 @@ var (
 // groups under Milvus's default 64-field ceiling land in the low single-digit MiB,
 // but small row groups, wide schemas or untruncated string statistics do not, which
 // is why the limit is configurable rather than fixed.
-func footerMaxSize() int64 {
+func FooterMaxSize() int64 {
 	v := paramtable.Get().DataCoordCfg.ImportParquetFooterMaxSize.GetAsInt64()
 	if v <= 0 {
 		return defaultFooterMaxSize
@@ -71,7 +71,7 @@ const defaultFooterMaxSize = 64 << 20
 // maxConcurrentFooterParses bounds how many parquet footers are parsed at
 // once across the whole process.
 //
-// footerMaxSize bounds the bytes read, not the memory the decode takes:
+// FooterMaxSize bounds the bytes read, not the memory the decode takes:
 // Arrow's generated reader sizes []*RowGroup from the element count the footer
 // declares (parquet/internal/gen-go/parquet/parquet.go:12252) before reading a
 // single element, while thrift's guard compares that count against a *byte*
@@ -86,6 +86,27 @@ var footerParseSem = make(chan struct{}, maxConcurrentFooterParses)
 // footerGateSlowWait is how long a sizing pass may wait for the gate
 // before the wait is worth a log line.
 const footerGateSlowWait = 5 * time.Second
+
+// footerReader lets Arrow reuse the exact trailer checked before the decode
+// gate. A second GET could otherwise return a different, unchecked length.
+type footerReader struct {
+	*common.SizingReaderAt
+	tail []byte
+}
+
+func (r *footerReader) ReadAt(p []byte, off int64) (int, error) {
+	if len(p) != 8 || off != r.FileSize()-8 {
+		return r.SizingReaderAt.ReadAt(p, off)
+	}
+	if r.tail != nil {
+		return copy(p, r.tail), nil
+	}
+	n, err := r.SizingReaderAt.ReadAt(p, off)
+	if n == len(p) && err == nil {
+		r.tail = bytes.Clone(p)
+	}
+	return n, err
+}
 
 // validateFooter rejects an out-of-range declared footer length before Arrow
 // allocates it. common.SizingReaderAt.ReadAt buffers a whole ranged GET before copying, so
@@ -102,14 +123,18 @@ func validateFooter(ra io.ReaderAt, size int64, path string) error {
 		return merr.WrapErrImportFailedMsg("parquet file too small, size=%d, path=%s", size, path)
 	}
 	var tail [8]byte
-	if _, err := ra.ReadAt(tail[:], size-int64(len(tail))); err != nil && !errors.Is(err, io.EOF) {
+	n, err := ra.ReadAt(tail[:], size-int64(len(tail)))
+	if err != nil && !errors.Is(err, io.EOF) {
 		return err
+	}
+	if n != len(tail) {
+		return merr.WrapErrImportFailedMsg("truncated parquet trailer, path=%s", path)
 	}
 	if !bytes.Equal(tail[4:], magic) && !bytes.Equal(tail[4:], magicEncrypted) {
 		return merr.WrapErrImportFailedMsg("not a parquet file, path=%s", path)
 	}
 	footerLen := int64(binary.LittleEndian.Uint32(tail[:4]))
-	if maxLen := footerMaxSize(); footerLen <= 0 || footerLen > maxLen {
+	if maxLen := FooterMaxSize(); footerLen <= 0 || footerLen > maxLen {
 		return merr.WrapErrImportFailedMsg(
 			"parquet footer length %d out of range (max %d, dataCoord.import.parquetFooterMaxSize), path=%s",
 			footerLen, maxLen, path)
@@ -141,10 +166,11 @@ func NumRows(ctx context.Context, cm storage.ChunkManager, schema *schemapb.Coll
 // only the sizing pass parses footers, and putting the gate on the DataNode read
 // path would serialize ordinary imports at its width.
 func NumRowsAndBytes(ctx context.Context, cm storage.ChunkManager, schema *schemapb.CollectionSchema, path string) (int64, int64, int64, error) {
-	ra, err := common.NewSizingReaderAt(ctx, cm, path)
+	base, err := common.NewSizingReaderAt(ctx, cm, path)
 	if err != nil {
 		return 0, 0, 0, err
 	}
+	ra := &footerReader{SizingReaderAt: base}
 	fileSize := ra.FileSize()
 	if err := validateFooter(ra, fileSize, path); err != nil {
 		return 0, 0, 0, err

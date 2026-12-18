@@ -43,11 +43,13 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/pkoracle"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments/state"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -190,7 +192,7 @@ func cloneMsgPosition(position *msgpb.MsgPosition) *msgpb.MsgPosition {
 // compactSegmentLoadInfoForRuntime retains runtime identity/version metadata,
 // positions, deltalogs, and manifest/resource estimate fields; callers must
 // consume binlog, index, and stats metadata before compaction.
-func compactSegmentLoadInfoForRuntime(loadInfo *querypb.SegmentLoadInfo) *querypb.SegmentLoadInfo {
+func compactSegmentLoadInfoForRuntime(loadInfo *querypb.SegmentLoadInfo, schema *schemapb.CollectionSchema) *querypb.SegmentLoadInfo {
 	if loadInfo == nil {
 		return nil
 	}
@@ -216,7 +218,7 @@ func compactSegmentLoadInfoForRuntime(loadInfo *querypb.SegmentLoadInfo) *queryp
 		DataVersion:          loadInfo.GetDataVersion(),
 		UseTakeForOutput:     loadInfo.GetUseTakeForOutput(),
 		CommitTimestamp:      loadInfo.GetCommitTimestamp(),
-		EstimatedBytesPerRow: loadInfo.GetEstimatedBytesPerRow(),
+		EstimatedBytesPerRow: loadresource.EstimateBytesPerRow(schema, loadInfo),
 	}
 }
 
@@ -233,7 +235,8 @@ func (s *baseSegment) compactLoadInfoForRuntime() {
 		return
 	}
 	loadInfo := s.LoadInfo()
-	usage, err := estimateLogicalResourceUsageOfSegment(s.collection.Schema(), loadInfo, resourceEstimateFactor{
+	schema := s.collection.Schema()
+	usage, err := estimateLogicalResourceUsageOfSegment(schema, loadInfo, resourceEstimateFactor{
 		deltaDataExpansionFactor:        paramtable.Get().QueryNodeCfg.DeltaDataExpansionRate.GetAsFloat(),
 		jsonKeyStatsExpansionFactor:     paramtable.Get().QueryNodeCfg.JSONKeyStatsExpansionFactor.GetAsFloat(),
 		textIndexExpansionFactor:        paramtable.Get().QueryNodeCfg.TextIndexExpansionFactor.GetAsFloat(),
@@ -247,7 +250,7 @@ func (s *baseSegment) compactLoadInfoForRuntime() {
 		return
 	}
 	s.resourceUsageCache.Store(usage)
-	s.loadInfo.Store(compactSegmentLoadInfoForRuntime(loadInfo))
+	s.loadInfo.Store(compactSegmentLoadInfoForRuntime(loadInfo, schema))
 }
 
 func (s *baseSegment) SetPKCandidate(candidate pkoracle.Candidate) {
@@ -381,6 +384,7 @@ type LocalSegment struct {
 	fieldJSONStatsMu   sync.RWMutex
 }
 
+// NewSegment expects sealed load metadata from PrepareSegmentLoadInfo.
 func NewSegment(ctx context.Context,
 	collection *Collection,
 	manager SegmentManager,
@@ -388,12 +392,6 @@ func NewSegment(ctx context.Context,
 	version int64,
 	loadInfo *querypb.SegmentLoadInfo,
 ) (Segment, error) {
-	loadInfo = withoutJSONFlatIndexes(loadInfo, collection.Schema())
-	/*
-		CStatus
-		NewSegment(CCollection collection, uint64_t segment_id, SegmentType seg_type, CSegmentInterface* newSegment);
-	*/
-
 	base, err := newBaseSegment(collection, segmentType, version, loadInfo)
 	if err != nil {
 		return nil, err
@@ -417,20 +415,15 @@ func NewSegment(ctx context.Context,
 		mlog.String("level", loadInfo.GetLevel().String()),
 	)
 
-	var csegment segcore.CSegment
-	submitTime := time.Now()
-	if _, err := GetDynamicPool().Submit(func() (any, error) {
-		createPoolWait.Observe(time.Since(submitTime), stage.Success)
-		var err error
-		csegment, err = collection.CreateCSegment(ctx, &segcore.CreateCSegmentRequest{
-			SegmentID:    loadInfo.GetSegmentID(),
-			SegmentType:  segmentType,
-			IsSorted:     loadInfo.GetIsSorted(),
-			LoadInfo:     loadInfo,
-			LoadManifest: packed.LoadManifestFromContext(ctx, loadInfo.GetManifestPath()),
-		})
-		return nil, err
-	}).Await(); err != nil {
+	// Creation is synchronous; the caller owns preparation concurrency.
+	csegment, err := collection.CreateCSegment(ctx, &segcore.CreateCSegmentRequest{
+		SegmentID:    loadInfo.GetSegmentID(),
+		SegmentType:  segmentType,
+		IsSorted:     loadInfo.GetIsSorted(),
+		LoadInfo:     loadInfo,
+		LoadManifest: packed.LoadManifestFromContext(ctx, loadInfo.GetManifestPath()),
+	})
+	if err != nil {
 		logger.Warn(ctx, "create segment failed", mlog.Err(err))
 		return nil, err
 	}
@@ -1152,10 +1145,10 @@ func (s *LocalSegment) syncFieldJSONStatsFromLoadInfo(ctx context.Context, loadI
 	s.fieldJSONStatsMu.Unlock()
 }
 
-func (s *LocalSegment) Load(ctx context.Context) error {
+func (s *LocalSegment) load(ctx context.Context, info *querypb.SegmentLoadInfo, execute func(context.Context) error) error {
 	physicalLoadTiming := PhysicalLoadTimingFromContext(ctx)
 	startedAt := time.Now()
-	err := s.csegment.Load(ctx)
+	err := execute(ctx)
 	if physicalLoadTiming != nil {
 		physicalLoadTiming.CSegmentLoad = time.Since(startedAt)
 	}
@@ -1163,7 +1156,7 @@ func (s *LocalSegment) Load(ctx context.Context) error {
 		return err
 	}
 	startedAt = time.Now()
-	s.syncFieldJSONStatsFromLoadInfo(ctx, s.LoadInfo())
+	s.syncFieldJSONStatsFromLoadInfo(ctx, info)
 	if physicalLoadTiming != nil {
 		physicalLoadTiming.SyncJSONStats = time.Since(startedAt)
 	}

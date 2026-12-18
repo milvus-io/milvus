@@ -166,6 +166,16 @@ func TestStrongSearchAlwaysTargetsPrimary(t *testing.T) {
 	require.Equal(t, 0, planClient.mvccReqCount)
 }
 
+func TestShardStreamsRejectCanceledContextBeforePlanning(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	client := newShardViewQueryClient(1, nil, nil)
+	_, _, err := client.SearchStreams(ctx, &ShardSearchRequest{Req: &internalpb.SearchRequest{}}, 1024)
+	require.ErrorIs(t, err, context.Canceled)
+	_, _, err = client.QueryStream(ctx, &ShardQueryRequest{Req: &internalpb.RetrieveRequest{}}, 1024)
+	require.ErrorIs(t, err, context.Canceled)
+}
+
 func TestShardSearchStreamReturnsPerVChannelReduceStream(t *testing.T) {
 	setupTestReplicaRouting(t)
 	shardID := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
@@ -176,7 +186,7 @@ func TestShardSearchStreamReturnsPerVChannelReduceStream(t *testing.T) {
 	request.SerializedExprPlan = []byte("filter plan")
 	plan := newTestSearchQueryPlan(shardID, &viewpb.QueryPlanMVCC{})
 	plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: proto.Clone(request).(*internalpb.SearchRequest)}
-	planResponse := &viewpb.GetQueryPlanResponse{Plan: plan}
+	planResponse := &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}
 	qviews.OmitUnchangedQueryPayloads(planResponse, &viewpb.GetQueryPlanRequest{
 		Request: &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: request},
 	})
@@ -204,7 +214,7 @@ func TestShardSearchStreamReturnsPerVChannelReduceStream(t *testing.T) {
 			}
 		},
 	}
-	planClient := &fakeQueryPlanClient{plan: plan, source: source, clientOptimizeInfo: planResponse.ClientOptimizeInfo}
+	planClient := &fakeQueryPlanClient{plan: plan, source: source, clientOptimizeInfo: planResponse.Primary.ClientOptimizeInfo}
 	client := newShardViewQueryClient(1, planClient, queryService)
 
 	request.ConsistencyLevel = commonpb.ConsistencyLevel_Customized
@@ -255,7 +265,7 @@ func TestShardQueryStreamReturnsPerVChannelReduceStream(t *testing.T) {
 			{Node: &viewpb.QueryPlanWorkNode_QueryNode{QueryNode: &viewpb.QueryWorkNode{NodeId: rightNode.ID}}},
 		},
 	}
-	planResponse := &viewpb.GetQueryPlanResponse{Plan: plan}
+	planResponse := &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}
 	qviews.OmitUnchangedQueryPayloads(planResponse, &viewpb.GetQueryPlanRequest{
 		Request: &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: request},
 	})
@@ -279,7 +289,7 @@ func TestShardQueryStreamReturnsPerVChannelReduceStream(t *testing.T) {
 			}
 		},
 	}
-	planClient := &fakeQueryPlanClient{plan: plan, source: source, clientOptimizeInfo: planResponse.ClientOptimizeInfo}
+	planClient := &fakeQueryPlanClient{plan: plan, source: source, clientOptimizeInfo: planResponse.Primary.ClientOptimizeInfo}
 	client := newShardViewQueryClient(1, planClient, queryService)
 
 	chunkBytes := 2 * (8 + 8 + 8) // Two rows with int64 PK, value and timestamp.
@@ -547,7 +557,7 @@ func (f *fakeQueryPlanClient) GetQueryPlan(ctx context.Context, _ qviews.ShardID
 	contextutil.RecordQueryWALReplica(ctx, f.source)
 	f.planReqCount++
 	f.planReq = proto.Clone(req).(*viewpb.GetQueryPlanRequest)
-	return &viewpb.GetQueryPlanResponse{Plan: f.plan, GrowingInlineResponse: f.growingInlineResponse, ExecutionSummary: f.executionSummary, ClientOptimizeInfo: f.clientOptimizeInfo}, nil
+	return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: f.plan, GrowingInlineResponse: f.growingInlineResponse, ExecutionSummary: f.executionSummary, ClientOptimizeInfo: f.clientOptimizeInfo}}, nil
 }
 
 func (f *fakeQueryPlanClient) GetMVCCTimestamp(_ context.Context, shardID qviews.ShardID, req *viewpb.GetMVCCTimestampRequest) (*viewpb.GetMVCCTimestampResponse, error) {

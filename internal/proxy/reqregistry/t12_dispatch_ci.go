@@ -19,11 +19,12 @@ package reqregistry
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"os"
 	"time"
 
 	"go.opentelemetry.io/otel/trace"
+
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // RecordT12Dispatch is installed only by the isolated test-image overlay.
@@ -43,7 +44,7 @@ func RecordT12Dispatch(ctx context.Context, method string) error {
 	}
 	id := trace.SpanFromContext(ctx).SpanContext().TraceID()
 	if !id.IsValid() {
-		return fmt.Errorf("T12 dispatch evidence requires a valid trace ID")
+		return merr.WrapErrServiceInternalMsg("T12 dispatch evidence requires a valid trace ID")
 	}
 	data, err := json.Marshal(map[string]any{"trace_id": id.String(), "request_id": info.RequestID, "method": method, "task_ids": info.TaskIDs})
 	if err != nil {

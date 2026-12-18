@@ -406,33 +406,6 @@ GetFieldDatasFromStorageV2(std::vector<std::vector<std::string>>& remote_files,
                            size_t max_rows = 0,
                            size_t offset = 0);
 
-// Streams the field's data out of a storage-v3 manifest batch by batch,
-// invoking `consumer` on the calling thread in batch order. Batch decoding
-// (external-type normalization + FieldData materialization) runs in
-// parallel on the LOW (background) thread pool and overlaps with the next
-// prefetch round. The number of undelivered batches is bounded by a byte
-// budget charged on each batch's *input* arrow bytes, so it caps the decode
-// window only, and only in input terms: normalization can inflate the
-// decoded FieldData beyond its arrow source, and the reader's own prefetch
-// window, arrow's buffers and the consumer's own retention are additional
-// on top. Concurrent builds multiply all of them. Prefer this over
-// GetFieldDatasFromManifest when the caller can process batches
-// incrementally (e.g. spilling to a local file) instead of holding the
-// whole column in memory.
-//
-// `max_inflight_bytes` sizes that window. For a streaming caller it replaces
-// full-column retention, so the default is generous; a caller that retains
-// everything anyway (see kAccumulatingInflightBytes) gains nothing from a
-// large window and should pass a small one, because for it the window is
-// pure additional peak memory on top of the column.
-constexpr int64_t kStreamingInflightBytes = 512LL << 20;
-
-// Window for callers that accumulate the whole column regardless. The decoded
-// batches are retained either way, so the only memory the window adds is the
-// source arrow batches held alive by in-flight decode futures; a few batches
-// are enough to keep fetch and decode overlapped.
-constexpr int64_t kAccumulatingInflightBytes = 64LL << 20;
-
 // Reads a complete non-null dense column into caller-owned memory. Unsupported
 // layouts return nullopt before allocating; ordinary visitors supply defaults,
 // nullable compaction and external-column normalization.
@@ -442,11 +415,9 @@ ReadFieldDataFromManifestInto(const std::string& manifest_path,
                               size_t expected_rows,
                               const std::function<uint8_t*()>& allocate);
 
-// Visits manifest data on the calling thread in source order. Stop prevents
-// further ReadNext calls, decode submissions, and callbacks. Decode work
-// already submitted within the bounded input-byte window is still joined via
-// future::get(); a real failure there takes precedence over a normal Stopped
-// outcome. The window does not bound decoded/external-normalization expansion.
+// Decode one batch while the caller fetches the next. The visitor runs in
+// source order on the caller thread. Stop discards the prefetched batch and
+// prevents further reads. No decode may outlive the call.
 VisitOutcome
 VisitFieldDataFromManifest(
     const std::string& manifest_path,
@@ -458,7 +429,7 @@ VisitFieldDataFromManifest(
     std::optional<DataType> element_type,
     std::optional<StorageColumnMapping> storage_column_mapping,
     const FieldDataVisitor& visitor,
-    int64_t max_inflight_bytes = kStreamingInflightBytes,
+    int64_t read_batch_bytes = 0,
     const std::optional<proto::schema::TypeSchema>& array_type = std::nullopt);
 
 // Visits a Milvus-written TEXT column of a manifest as logical UTF-8 values.
@@ -487,7 +458,7 @@ IterateFieldDataFromManifest(
     std::optional<DataType> element_type,
     std::optional<StorageColumnMapping> storage_column_mapping,
     const std::function<void(FieldDataPtr)>& consumer,
-    int64_t max_inflight_bytes = kStreamingInflightBytes,
+    int64_t read_batch_bytes = 0,
     size_t max_rows = 0,
     size_t offset = 0);
 

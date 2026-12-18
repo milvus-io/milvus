@@ -15,8 +15,8 @@ operation support and verification limits are listed below.
 | `contracts/query/IVectorReader.h` | Unified vector query interface covering search, value retrieval, metadata, nullable, refine, and embedding-list operations |
 | `VectorIndex` | Owns a resident `KnowhereEngine` or a typed engine cache slot and creates request readers |
 | `VectorIndexReader` | Non-template request reader; at runtime it distinguishes only the memory/disk search shell and the DiskANN beamwidth, and dispatches on the physical type only at the retrieval leaf |
-| `VectorMemBuilder` | `IArtifactBuilder<VectorBuildInput<T>>`; accepts the complete input in one call, and the caller owns the tensor and side inputs |
-| `VectorDiskBuilder` | `IArtifactBuilder<PreparedVectorBuildFiles<T>>`; consumes prepared files and an optional borrowed resident tensor |
+| `VectorMemBuilder` | `IArtifactBuilder<VectorBuildInput<T>>`; accepts the complete input in one call, and can transfer an owned tensor to the engine |
+| `VectorDiskBuilder` | `IArtifactBuilder<PreparedVectorBuildFiles<T>>`; consumes prepared files and an optional resident dataset |
 | `VectorMemArtifact` | Named logical BinarySet entries; supports consuming the built engine/validity to produce an Index directly |
 | `VectorDiskArtifact` | Serializes engine output as named buffers or staged files; queries open the persisted artifact through `VectorDiskLoader` |
 | `VectorMemLoader` | Two open modes: materialize and mmap |
@@ -77,8 +77,8 @@ not enough to conclude that the lifetime is safe.
 
 - The in-memory builder receives the complete tensor, parent validity, optional embedding offsets,
   and scalar category groups. The caller pre-checks against `InputSpec().side_inputs` and delivers
-  the actual data; for production input the materializer owns the compact tensor, and the builder
-  borrows the input during the synchronous build without keeping another raw buffer of its own.
+  the actual data. The builder clears the physical view when it transfers an owned tensor to
+  Knowhere. Caller-backed tensors and side inputs are borrowed for the synchronous call.
 - VECTOR_ARRAY runs in embedding-list mode only under an embedding-list metric (MAX_SIM/DTW). Under
   any other metric the materializer hands over ordinary input in the logical element domain: the
   flattened non-null vectors, no offsets, and the element validity of an element-nullable field.

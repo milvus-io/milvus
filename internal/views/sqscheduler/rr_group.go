@@ -19,6 +19,7 @@ package sqscheduler
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/milvus-io/milvus/internal/util/rrcontrol"
@@ -29,10 +30,10 @@ import (
 type (
 	rrKey    struct{}
 	rrMember struct {
-		trace    string
-		stage    string
-		group    *rrGroup
-		canceled bool
+		trace   string
+		stage   string
+		group   *rrGroup
+		drained chan struct{}
 	}
 )
 
@@ -41,7 +42,7 @@ type rrGroup struct {
 	traces    []string
 	events    chan map[string]any
 	release   chan struct{}
-	remaining int
+	remaining atomic.Int32
 }
 
 func rrWatch(r *stageRequest) {
@@ -59,7 +60,12 @@ func rrWatch(r *stageRequest) {
 	}
 	r.ctx = context.WithValue(r.ctx, rrKey{}, &rrMember{trace: trace, stage: cfg.Stage})
 	release := r.release
-	r.release = func() { rrDrained(r); release() }
+	r.release = func() {
+		if m := rrLookup(r); m != nil && m.group != nil {
+			close(m.drained)
+		}
+		release()
+	}
 }
 
 func rrLookup(r *stageRequest) *rrMember {
@@ -118,42 +124,41 @@ func rrPauseSelection(s *SQScheduler, members []*stageTask) bool {
 	if n == nil || n.group != nil || n.trace == m.trace || m.stage != n.stage {
 		return false
 	}
-	g := &rrGroup{id: fmt.Sprintf("%s-%d", m.trace, r.sequence), traces: []string{m.trace, n.trace}, events: make(chan map[string]any, 8), release: make(chan struct{}), remaining: 2}
-	m.group, n.group = g, g
-	go g.run()
+	g := &rrGroup{
+		id:      fmt.Sprintf("%s-%d", m.trace, r.owner.rank),
+		traces:  []string{m.trace, n.trace},
+		events:  make(chan map[string]any, 8),
+		release: make(chan struct{}),
+	}
+	g.remaining.Store(2)
 	g.emit("merged", "")
+	go g.run()
+	for _, e := range members {
+		member := rrLookup(e.request)
+		member.group = g
+		member.drained = make(chan struct{})
+		go member.observe(e, e.request.owner.run)
+	}
 	return true
 }
 
-func rrCanceled(r *stageRequest) {
-	m := rrLookup(r)
-	if m == nil || m.group == nil || m.canceled || r.ctx.Err() != context.Canceled {
-		return
+// The handle publishes its terminal result before releasing physical inputs.
+// Close also cancels successful contexts, so checking ctx.Err alone would
+// mislabel the survivor. The release hook follows the branch through Poll.
+func (m *rrMember) observe(e *stageTask, run *handleExecution) {
+	<-run.done
+	canceled := run.err != nil && e.request.ctx.Err() == context.Canceled
+	if canceled {
+		m.group.emit("cancel_arrived", m.trace)
 	}
-	m.canceled = true
-	m.group.emit("cancel_arrived", m.trace)
-}
-
-func rrDrained(r *stageRequest) {
-	m := rrLookup(r)
-	if m == nil || m.group == nil {
-		return
+	<-m.drained
+	if !e.started.IsZero() {
+		m.group.emit("done", m.trace)
+	} else if canceled {
+		m.group.emit("pruned", m.trace)
 	}
-	defer returnGroupMember(m.group)
-	event := "done"
-	if r.entries[0].started.IsZero() {
-		if !m.canceled {
-			return
-		}
-		event = "pruned"
-	}
-	m.group.emit(event, m.trace)
-}
-
-func returnGroupMember(g *rrGroup) {
-	g.remaining--
-	if g.remaining == 0 {
-		close(g.events)
+	if m.group.remaining.Add(-1) == 0 {
+		close(m.group.events)
 	}
 }
 

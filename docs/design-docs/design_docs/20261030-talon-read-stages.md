@@ -65,7 +65,7 @@ a fixed instrumentation population. Neither is inferred from a manifest path.
 ## Load reader and manifest entry points
 
 LoadOpen is selected by sealed `LoadColumnGroups`, sealed
-`PrepareLoadDiffForReopen`, and growing `LoadColumnsGroups`. Under a restricted
+`StageLoadDiff`, and growing `LoadColumnsGroups`. Under a restricted
 matching policy, the resulting properties set `fs.talon.open_only=true`.
 External alias injection carries the effective mode and open-only policy into
 that alias's filesystem properties, subject to the external and local gates.

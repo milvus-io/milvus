@@ -18,17 +18,17 @@ package datacoord
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
-	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 
-	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	"github.com/milvus-io/milvus/internal/kv/mocks"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -40,8 +40,8 @@ func TestChannelExists(t *testing.T) {
 		exists  bool
 		wantErr error
 	}{
-		{name: "active", value: NonRemoveFlagTomestone, exists: true},
-		{name: "removed", value: RemoveFlagTomestone},
+		{name: "active", value: metastore.ChannelFlagAdded, exists: true},
+		{name: "removed", value: metastore.ChannelFlagRemoved},
 		{name: "not found", loadErr: merr.WrapErrIoKeyNotFound("channel")},
 		{name: "wrapped not found", loadErr: merr.Wrap(merr.WrapErrIoKeyNotFound("channel"), "load")},
 		{name: "deadline", loadErr: context.DeadlineExceeded, wantErr: context.DeadlineExceeded},
@@ -55,15 +55,9 @@ func TestChannelExists(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			kv := etcdkv.NewEtcdKV(nil, "channel-lookup")
-			load := mockey.Mock(mockey.GetMethod(kv, "Load")).To(func(gotCtx context.Context, key string) (string, error) {
-				require.Same(t, ctx, gotCtx)
-				require.Equal(t, buildChannelRemovePath("channel"), key)
-				return tc.value, tc.loadErr
-			}).Build()
-			defer load.UnPatch()
-			catalog := &Catalog{MetaKv: kv}
-			exists, err := catalog.ChannelExists(ctx, "channel")
+			metakv := mocks.NewMetaKv(t)
+			metakv.EXPECT().Load(ctx, "datacoord-meta/channel-removal/channel").Return(tc.value, tc.loadErr).Once()
+			exists, err := metastore.ChannelExists(ctx, NewCatalog(metakv, ""), "channel")
 			require.Equal(t, tc.exists, exists)
 			if tc.wantErr == nil {
 				require.NoError(t, err)
@@ -72,64 +66,75 @@ func TestChannelExists(t *testing.T) {
 				require.Equal(t, merr.Code(tc.wantErr), merr.Code(err), "preserve the source error code")
 				require.Contains(t, err.Error(), "channel")
 			}
-			require.Equal(t, 1, load.Times())
 		})
 	}
 }
 
+// TestChannelFlag_LegacyEncoding pins the flag's key and bare string value.
+func TestChannelFlag_LegacyEncoding(t *testing.T) {
+	ctx := context.Background()
+	metakv := newCatalogCompactionTargetMemoryKV()
+	catalog := NewCatalog(metakv, "")
+
+	require.NoError(t, catalog.Update(ctx, metastore.MarkChannelAdded("ch-1")))
+	stored, err := metakv.Load(ctx, "datacoord-meta/channel-removal/ch-1")
+	require.NoError(t, err)
+	require.Equal(t, "non-removed", stored)
+	exists, err := metastore.ChannelExists(ctx, catalog, "ch-1")
+	require.NoError(t, err)
+	require.True(t, exists)
+
+	require.NoError(t, catalog.Update(ctx, metastore.DropChannelFlag("ch-1")))
+	_, err = metakv.Load(ctx, "datacoord-meta/channel-removal/ch-1")
+	require.ErrorIs(t, err, merr.ErrIoKeyNotFound)
+	exists, err = metastore.ChannelExists(ctx, catalog, "ch-1")
+	require.NoError(t, err)
+	require.False(t, exists)
+}
+
 func TestRemoveDroppedChannelFlags(t *testing.T) {
 	t.Run("removes only removed flags", func(t *testing.T) {
-		txn := mocks.NewMetaKv(t)
-		flags := map[string]string{
-			"live_channel":     NonRemoveFlagTomestone,
-			"legacy_channel_1": RemoveFlagTomestone,
-			"legacy_channel_2": RemoveFlagTomestone,
+		ctx := context.Background()
+		metakv := newCatalogCompactionTargetMemoryKV()
+		for channel, value := range map[string]string{
+			"live_channel":     metastore.ChannelFlagAdded,
+			"legacy_channel_1": metastore.ChannelFlagRemoved,
+			"legacy_channel_2": metastore.ChannelFlagRemoved,
+		} {
+			require.NoError(t, metakv.Save(ctx, fmt.Sprintf("datacoord-meta/channel-removal/%v", channel), value))
 		}
-		txn.EXPECT().WalkWithPrefix(mock.Anything, ChannelRemovePrefix+"/", mock.Anything, mock.Anything).
-			RunAndReturn(func(ctx context.Context, prefix string, _ int, fn func([]byte, []byte) error) error {
-				for channel, value := range flags {
-					// The walk reports keys under the meta root path.
-					if err := fn([]byte("root/"+prefix+channel), []byte(value)); err != nil {
-						return err
-					}
-				}
-				return nil
-			})
-		var removed []string
-		txn.EXPECT().MultiRemove(mock.Anything, mock.Anything).
-			RunAndReturn(func(ctx context.Context, keys []string) error {
-				removed = append(removed, keys...)
-				return nil
-			})
-		catalog := NewCatalog(txn, "root", "")
+		catalog := NewCatalog(metakv, "")
 
-		count, err := catalog.RemoveDroppedChannelFlags(context.TODO())
+		count, err := metastore.RemoveDroppedChannelFlags(ctx, catalog)
 		require.NoError(t, err)
 		assert.Equal(t, 2, count)
 		// Only the "removed" flags go; the live channel keeps its flag.
-		assert.ElementsMatch(t, []string{
-			buildChannelRemovePath("legacy_channel_1"),
-			buildChannelRemovePath("legacy_channel_2"),
-		}, removed)
+		keys, _, err := metakv.LoadWithPrefix(ctx, metastore.ChannelFlagType.Root+"/")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"datacoord-meta/channel-removal/live_channel"}, keys)
+
+		count, err = metastore.RemoveDroppedChannelFlags(ctx, catalog)
+		require.NoError(t, err)
+		assert.Zero(t, count)
 	})
 
 	t.Run("walk fails", func(t *testing.T) {
-		txn := mocks.NewMetaKv(t)
-		txn.EXPECT().WalkWithPrefix(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(errors.New("mock error"))
-		catalog := NewCatalog(txn, "root", "")
-		_, err := catalog.RemoveDroppedChannelFlags(context.TODO())
+		metakv := mocks.NewMetaKv(t)
+		metakv.EXPECT().WalkWithPrefix(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(errors.New("mock error"))
+		_, err := metastore.RemoveDroppedChannelFlags(context.TODO(), NewCatalog(metakv, ""))
 		assert.Error(t, err)
 	})
 
 	t.Run("remove fails", func(t *testing.T) {
-		txn := mocks.NewMetaKv(t)
-		txn.EXPECT().WalkWithPrefix(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+		metakv := mocks.NewMetaKv(t)
+		metakv.EXPECT().MaxTxnOps().Return(128).Maybe()
+		metakv.EXPECT().WalkWithPrefix(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 			RunAndReturn(func(ctx context.Context, prefix string, _ int, fn func([]byte, []byte) error) error {
-				return fn([]byte(prefix+"ch1"), []byte(RemoveFlagTomestone))
+				return fn([]byte("root/"+prefix+"ch1"), []byte(metastore.ChannelFlagRemoved))
 			})
-		txn.EXPECT().MultiRemove(mock.Anything, []string{buildChannelRemovePath("ch1")}).Return(errors.New("mock error"))
-		catalog := NewCatalog(txn, "root", "")
-		_, err := catalog.RemoveDroppedChannelFlags(context.TODO())
+		metakv.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, []string{"datacoord-meta/channel-removal/ch1"}).
+			Return(errors.New("mock error"))
+		_, err := metastore.RemoveDroppedChannelFlags(context.TODO(), NewCatalog(metakv, ""))
 		assert.Error(t, err)
 	})
 }

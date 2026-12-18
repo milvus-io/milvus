@@ -601,6 +601,7 @@ message GetImportProgressResponse {
   string create_time = 10;
   // Persisted job identity. Names alone cannot identify the authorization resource.
   int64 collection_id = 11;
+  int64 logical_write_bytes = 12;
 }
 
 message ListImportsRequestInternal {

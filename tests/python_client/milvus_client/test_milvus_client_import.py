@@ -1560,11 +1560,12 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
         self.refresh_load(client, collection_name)
         self._assert_import_rows(client, collection_name, existing)
 
+    @pytest.mark.tags(CaseLabel.L1)
     @pytest.mark.parametrize(
         "source_type, storage_version",
         [
-            pytest.param("binlog", 2, id="storage-v2-binlog", marks=pytest.mark.tags(CaseLabel.L3)),
-            pytest.param("snapshot", 3, id="storage-v3-snapshot", marks=pytest.mark.tags(CaseLabel.L1)),
+            pytest.param("binlog", 2, id="storage-v2-binlog"),
+            pytest.param("snapshot", 3, id="storage-v3-snapshot"),
         ],
     )
     def test_import_preserves_evolved_struct_array(self, request, source_type, storage_version, copy_import_binlogs):
@@ -1573,12 +1574,6 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
         method: import segments flushed on both sides of the add-field DDL from binlog or snapshot
         expected: each old element gains NULL, explicit values stay aligned, and the dropped child is omitted
         """
-        mode = request.config.getoption("--struct-storage-mode")
-        if source_type == "binlog" and mode != "v2":
-            pytest.skip("Binlog import requires --struct-storage-mode=v2 with sort compaction enabled")
-        if source_type == "snapshot" and mode in ("v2", "v3-gsf"):
-            pytest.skip("Snapshot import requires Storage V3 with growing-source flush disabled")
-
         client = self._client()
         source = cf.gen_collection_name_by_testcase_name()
         target = f"{source}_restored"
@@ -1622,6 +1617,10 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
         # Sort compaction may replace the flushed segment even with collection auto-compaction off.
         old_segments = self._wait_for_sorted_segments(client, source, 2)
         assert len(old_segments) == 1, old_segments
+        actual_version = old_segments[0].storage_version
+        assert actual_version in (2, 3), old_segments
+        if actual_version != storage_version:
+            pytest.skip(f"{source_type} requires Storage V{storage_version}, got Storage V{actual_version}")
         old_segment_id = old_segments[0].segment_id
 
         # Replay the DDL on the target so both collections retain the same physical field IDs.

@@ -19,7 +19,6 @@ package reqregistry
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"testing"
@@ -141,7 +140,7 @@ func TestRRRetryIdentity(t *testing.T) {
 	select {
 	case err := <-done:
 		require.Error(t, err)
-		require.True(t, errors.Is(err, context.Cause(ctx)))
+		require.ErrorIs(t, err, context.Cause(ctx))
 	case <-time.After(3 * time.Second):
 		t.Fatal("retry did not exit")
 	}

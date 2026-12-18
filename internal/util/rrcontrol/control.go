@@ -28,6 +28,8 @@ import (
 
 	"github.com/pingcap/failpoint"
 	"go.opentelemetry.io/otel/trace"
+
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 var (
@@ -110,7 +112,7 @@ func Wait(ctx context.Context, name string) error {
 		case <-ctx.Done():
 			return context.Cause(ctx)
 		case <-limit.C:
-			return fmt.Errorf("checkpoint %s timed out", name)
+			return merr.WrapErrServiceInternalMsg("checkpoint %s timed out", name)
 		case <-timer.C:
 			if Exists(name) {
 				return nil

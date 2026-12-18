@@ -24,6 +24,7 @@ type LobFileInfo struct {
 	TotalRows     int64  // total number of rows in the LOB file
 	ValidRows     int64  // number of valid (non-deleted) rows
 	FileSizeBytes int64  // size of the LOB file in bytes
+	TotalBytes    int64  // Arrow buffer bytes before encoding, zero if unavailable
 }
 type NativeColumnGroupInfo struct {
 	FieldIDs []int64  // sorted numeric Milvus field IDs parsed from column names
