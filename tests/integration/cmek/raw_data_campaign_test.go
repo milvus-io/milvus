@@ -51,6 +51,7 @@ type rawDataCampaign struct {
 	loadFields []string
 	search     bool
 	shardsNum  int32
+	checkRows  func(*rawDataSuite, context.Context, string)
 }
 
 // prepareRawDataCollection creates a collection that can accept more batches.
@@ -181,6 +182,11 @@ func (s *rawDataSuite) assertRawDataOracle(ctx context.Context, collection strin
 	})
 	s.Require().NoError(merr.CheckRPCCall(count, err))
 	s.Require().Equal(int64(rawDataRows), count.GetFieldsData()[0].GetScalars().GetLongData().GetData()[0])
+
+	if c.checkRows != nil {
+		c.checkRows(s, ctx, collection)
+		return
+	}
 
 	query, err := s.Cluster.MilvusClient.Query(ctx, &milvuspb.QueryRequest{
 		DbName: s.dbName, CollectionName: collection,

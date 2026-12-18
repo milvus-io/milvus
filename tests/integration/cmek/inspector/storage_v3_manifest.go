@@ -26,6 +26,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 	"github.com/hamba/avro/v2/ocf"
+	strictjson "sigs.k8s.io/json"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 )
@@ -86,6 +87,10 @@ func LocateManifestsV3(segments []*datapb.SegmentInfo, collectionID int64) ([]Ma
 type manifestV3 struct {
 	ColumnGroups []manifestV3ColumnGroup `json:"column_groups"`
 	LOBFiles     []json.RawMessage       `json:"lob_files"`
+	// Each of these artifact families has its own inspection boundary.
+	DeltaLogs json.RawMessage `json:"delta_logs"`
+	Stats     json.RawMessage `json:"stats"`
+	Indexes   json.RawMessage `json:"indexes"`
 }
 
 type manifestV3ColumnGroup struct {
@@ -98,6 +103,12 @@ type manifestV3File struct {
 	Path  string `json:"path"`
 	Start int64  `json:"start_index"`
 	End   int64  `json:"end_index"`
+	// Parquet output from the native writer has only these two size hints.
+	// Other properties can redirect reads, e.g. a source manifest path.
+	Properties struct {
+		FileSize   uint64 `json:"file_size,string"`
+		FooterSize uint64 `json:"footer_size,string"`
+	} `json:"properties"`
 }
 
 type ParquetObjectV3 struct {
@@ -135,9 +146,15 @@ func ParseParquetObjectsV3(raw []byte, basePath string) ([]ParquetObjectV3, erro
 	if err != nil {
 		return nil, err
 	}
+	// Avro field names are case-sensitive. A case-folding projection can
+	// silently replace an unknown Path reference with the known path.
 	var manifest manifestV3
-	if err := json.Unmarshal(encoded, &manifest); err != nil {
+	violations, err := strictjson.UnmarshalStrict(encoded, &manifest)
+	if err != nil {
 		return nil, err
+	}
+	if len(violations) != 0 {
+		return nil, violations[0]
 	}
 	return manifest.parquetObjects(basePath)
 }

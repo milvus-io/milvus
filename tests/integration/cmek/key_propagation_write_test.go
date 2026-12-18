@@ -185,10 +185,9 @@ func (s *propagationFlushSuite) TestFlush() {
 
 type propagationImportSuite struct {
 	rawDataSuite
-	fixture                          propagationFixture
-	protocol                         int
-	sourceEncrypted, targetEncrypted bool
-	faultStage                       string
+	fixture         propagationFixture
+	protocol        int
+	sourceEncrypted bool
 }
 
 func (s *propagationImportSuite) SetupSuite() {
@@ -197,9 +196,10 @@ func (s *propagationImportSuite) SetupSuite() {
 	s.WithMilvusConfig("dataCoord.import.enableImportV3", strconv.FormatBool(s.protocol == 3))
 	s.WithMilvusConfig("dataCoord.compaction.bumpSchemaVersion.enabled", "true")
 	s.WithMilvusConfig("dataCoord.import.enableIDRangeMsg", "true")
-	// Leave time to replace DN between independently dispatched stages. The
-	// test checks task metadata, so an unexpected early dispatch fails it.
-	s.WithMilvusConfig("dataCoord.import.checkIntervalHigh", "15")
+	// Each tick advances one job state, including the states after the last
+	// writer. Keep a window for stopping the previous DN and verify that the
+	// next stage has not been dispatched, even if a slow stop misses the tick.
+	s.WithMilvusConfig("dataCoord.import.checkIntervalHigh", "6")
 	s.WithMilvusConfig("dataCoord.import.scheduleInterval", "0.1")
 	s.WithMilvusConfig("dataCoord.taskCheckInterval", "1")
 	s.setupRawData(2) // backup input is a real packed-binlog collection
@@ -275,10 +275,18 @@ func (s *propagationImportSuite) stageTasks(ctx context.Context, jobID int64, st
 	return tasks
 }
 
-func (s *propagationImportSuite) TestBackup() {
+// Each group owns one immutable, inspected backup. Only the source outlives
+// a subtest. The target DB, EZ, collection, job and fault are per invocation.
+type importBackup struct {
+	collectionID, ezID int64
+	files              []*internalpb.ImportFile
+	options            []*commonpb.KeyValuePair
+	expected           map[int64]consumerRow
+}
+
+func (s *propagationImportSuite) runBackups() {
 	ctx, cancel := context.WithTimeout(s.Cluster.GetContext(), 9*time.Minute)
 	defer cancel()
-	defer s.fixture.restore(s.T())
 	originalDB, originalEZ := s.dbName, s.ezID
 	defer func() { s.dbName, s.ezID = originalDB, originalEZ }()
 	s.dbName, s.ezID = s.propagationDatabase(ctx, s.sourceEncrypted)
@@ -296,47 +304,72 @@ func (s *propagationImportSuite) TestBackup() {
 		s.Require().NotEmpty(backup.GetEzk())
 		options = append(options, &commonpb.KeyValuePair{Key: importutilv2.EZK, Value: backup.GetEzk()})
 	}
-	s.dbName, s.ezID = s.propagationDatabase(ctx, s.targetEncrypted)
-	target := s.prepareRawDataCollection(ctx, consumerCampaign("target"))
-	collectionID := target.GetCollectionID()
 	files := make([]*internalpb.ImportFile, 0, len(sourceSegments))
 	for _, segment := range sourceSegments {
 		files = append(files, &internalpb.ImportFile{Paths: []string{path.Join(s.Cluster.RootPath(), "insert_log",
 			strconv.FormatInt(source.GetCollectionID(), 10), strconv.FormatInt(segment.GetPartitionID(), 10), strconv.FormatInt(segment.GetID(), 10))}})
 	}
+	backup := importBackup{collectionID: source.GetCollectionID(), ezID: sourceEZ, files: files, options: options, expected: expected}
+	for _, target := range []bool{false, true} {
+		stages := []string{"none"}
+		if target {
+			stages = append(stages, "preimport", "import")
+			if s.protocol == 3 {
+				stages = append(stages, "reshard")
+			}
+		}
+		for _, stage := range stages {
+			s.Run(fmt.Sprintf("target=%t/fault=%s/TestBackup", target, stage), func() {
+				s.importBackup(backup, target, stage)
+			})
+		}
+	}
+}
+
+func (s *propagationImportSuite) importBackup(backup importBackup, targetEncrypted bool, faultStage string) {
+	ctx, cancel := context.WithTimeout(s.Cluster.GetContext(), 9*time.Minute)
+	defer cancel()
+	defer s.fixture.restore(s.T())
+	originalDB, originalEZ := s.dbName, s.ezID
+	defer func() { s.dbName, s.ezID = originalDB, originalEZ }()
+	s.dbName, s.ezID = s.propagationDatabase(ctx, targetEncrypted)
+	target := s.prepareRawDataCollection(ctx, consumerCampaign("target"))
+	collectionID := target.GetCollectionID()
 	nodeID := s.coldDataNode(s.fixture)
 	callers := map[string]string{"preimport": "assemblePreImportRequest", "import": "AssembleImportRequest", "reshard": "(*reshardTask).CreateTaskOnWorker"}
 	if s.protocol == 3 {
 		callers["import"] = "(*importTaskV3).CreateTaskOnWorker"
 	}
-	fault := keyFaultControl{Role: "mixcoord", EZID: s.ezID, CollectionID: collectionID, Operation: "unsafe", Caller: callers[s.faultStage]}
-	if s.faultStage != "none" {
+	fault := keyFaultControl{Role: "mixcoord", EZID: s.ezID, CollectionID: collectionID, Operation: "unsafe", Caller: callers[faultStage]}
+	if faultStage != "none" {
 		s.fixture.setFault(s.T(), fault)
 	}
 	response, err := s.Cluster.ProxyClient.ImportV2(ctx, &internalpb.ImportRequest{
 		DbName: s.dbName, CollectionName: target.GetCollectionName(),
 		PartitionName: paramtable.Get().CommonCfg.DefaultPartitionName.GetValue(),
-		Files:         files, Options: options,
+		Files:         backup.files, Options: backup.options,
 	})
 	s.Require().NoError(merr.CheckRPCCall(response, err))
 	jobID, err := strconv.ParseInt(response.GetJobID(), 10, 64)
 	s.Require().NoError(err)
 	prefixes := []string{fmt.Sprintf("insert_log/%d", collectionID), fmt.Sprintf("stats_log/%d", collectionID), fmt.Sprintf("import_v3/%d", jobID)}
-	before := s.objectSnapshot(ctx, prefixes...)
+
 	stages := []string{"preimport", "import"}
 	if s.protocol == 3 {
 		stages = []string{"preimport", "reshard", "import"}
 	}
 	for i, stage := range stages {
 		if i > 0 {
+			s.stopDataNodes()
 			for _, task := range s.stageTasks(ctx, jobID, stage) {
 				s.Require().LessOrEqual(task.nodeID, int64(0), "stage %s was dispatched before cold-node replacement", stage)
+				s.Require().NotEqual(datapb.ImportTaskStateV2_Completed, task.state)
 			}
-			nodeID = s.coldDataNode(s.fixture)
+			nodeID = s.startColdDataNode(s.fixture)
 		}
 		var blocked map[int64]propagationImportTask
-		if stage == s.faultStage {
-			before = s.objectSnapshot(ctx, prefixes...)
+		if stage == faultStage {
+			before := s.objectSnapshot(ctx, prefixes...)
 			s.fixture.waitForRetry(s.T(), fault, func() {
 				s.Require().True(maps.Equal(before, s.objectSnapshot(ctx, prefixes...)), "unavailable key produced target output")
 				s.fixture.assertNotRegistered(s.T(), nodeID, s.ezID)
@@ -380,23 +413,23 @@ func (s *propagationImportSuite) TestBackup() {
 			// Import V3 backup preimport is size-only; the reshard stage reads
 			// the source and establishes its row count.
 			if s.protocol == 2 {
-				s.Require().Equal(int64(len(expected)), rows)
+				s.Require().Equal(int64(len(backup.expected)), rows)
 			}
 		}
 		if s.sourceEncrypted && (stage == "preimport" && s.protocol == 2 || stage == "reshard" || stage == "import" && s.protocol == 2) {
-			s.fixture.assertStatelessNativeCipherOperation(s.T(), nodeID, sourceEZ, source.GetCollectionID(), "read_keyset")
-			if sourceEZ != s.ezID {
-				s.fixture.assertNotRegistered(s.T(), nodeID, sourceEZ)
+			s.fixture.assertStatelessNativeCipherOperation(s.T(), nodeID, backup.ezID, backup.collectionID, "read_keyset")
+			if backup.ezID != s.ezID {
+				s.fixture.assertNotRegistered(s.T(), nodeID, backup.ezID)
 			}
 		}
-		if s.targetEncrypted && stage != "preimport" {
+		if targetEncrypted && stage != "preimport" {
 			s.fixture.assertNativeCipherOperation(s.T(), nodeID, s.ezID, collectionID, "write_keyset")
 			if stage == "import" && s.protocol == 3 {
 				s.fixture.assertNativeCipherOperation(s.T(), nodeID, s.ezID, collectionID, "read_keyset")
 			}
 		}
 		if stage == "reshard" {
-			s.inspectReshardFragments(ctx, jobID, collectionID, int64(len(expected)), completed)
+			s.inspectReshardFragments(ctx, jobID, collectionID, int64(len(backup.expected)), completed)
 		}
 	}
 	s.Require().Eventually(func() bool {
@@ -415,7 +448,7 @@ func (s *propagationImportSuite) TestBackup() {
 			rows += segment.GetNumOfRows()
 		}
 	}
-	s.Require().Equal(int64(len(expected)), rows)
+	s.Require().Equal(int64(len(backup.expected)), rows)
 	s.inspectPropagationV2(ctx, outputs, collectionID, s.ezID)
 	s.WaitForIndexBuiltWithDB(ctx, s.dbName, target.GetCollectionName(), "float_vector")
 	status, err := s.Cluster.MilvusClient.ReleaseCollection(ctx, &milvuspb.ReleaseCollectionRequest{DbName: s.dbName, CollectionName: target.GetCollectionName()})
@@ -425,7 +458,7 @@ func (s *propagationImportSuite) TestBackup() {
 	s.Require().NoError(merr.CheckRPCCall(status, err))
 	s.WaitForLoadWithDB(ctx, s.dbName, target.GetCollectionName())
 	s.assertRawLoadedSegments(ctx, collectionID, outputs)
-	s.assertConsumerRows(ctx, target.GetCollectionName(), expected)
+	s.assertConsumerRows(ctx, target.GetCollectionName(), backup.expected)
 }
 
 func (s *rawDataSuite) inspectPropagationV2(ctx context.Context, segments []*datapb.SegmentInfo, collectionID, ezID int64) {
