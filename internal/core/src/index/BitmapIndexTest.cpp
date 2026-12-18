@@ -1029,3 +1029,18 @@ TEST(BitmapIndexNaNTest, FloatInNotInAndRangeSkipNaN) {
     check_mode(4);
     check_mode(static_cast<size_t>(DEFAULT_BITMAP_INDEX_BUILD_MODE_BOUND + 5));
 }
+
+TEST(BitmapIndexSharingTest, ValiditySurvivesIndexRelease) {
+    const int64_t data[] = {1, 2, 3};
+    const bool valid[] = {true, false, true};
+    auto index = std::make_unique<milvus::index::BitmapIndex<int64_t>>();
+    index->Build(3, data, valid);
+    auto shared = index->SharedValidity();
+    ASSERT_TRUE(shared);
+    EXPECT_EQ(shared->kind, milvus::ValidityKind::Mixed);
+    ASSERT_TRUE(shared->bits);
+    EXPECT_EQ(shared->bits, index->SharedValidity()->bits);
+    index.reset();
+    EXPECT_EQ(shared->bits->count(), 2);
+    EXPECT_FALSE((*shared->bits)[1]);
+}
