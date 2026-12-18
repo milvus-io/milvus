@@ -2814,30 +2814,6 @@ class SegmentExpr : public Expr {
             auto* index_ptr = const_cast<Index*>(scalar_index);
             cached_is_nested_index_ = index_ptr->IsNestedIndex();
 
-            if (execute_all_at_once_ && !cached_is_nested_index_ &&
-                index_ptr->Count() == active_count_ &&
-                !(ExprResCacheManager::IsEnabled() && HasExprCacheIdentity())) {
-                if (auto validity = index_ptr->SharedValidity()) {
-                    if (point) {
-                        if (auto posting = index_ptr->SharedPosting(*point)) {
-                            AssertInfo(posting->size() == active_count_,
-                                       "unexpected posting size");
-                            auto column = std::make_shared<ColumnVector>(
-                                std::move(posting), std::move(*validity));
-                            current_index_chunk_pos_ += active_count_;
-                            return column;
-                        }
-                    }
-                    auto result = func(index_ptr, values...);
-                    AssertInfo(result.size() == active_count_,
-                               "unexpected index result size");
-                    auto column = std::make_shared<ColumnVector>(
-                        std::move(result), std::move(*validity));
-                    current_index_chunk_pos_ += active_count_;
-                    return column;
-                }
-            }
-
             // Only a complete row-domain result may join a flight. A nested
             // reader is eligible when func performs the element-to-row fold
             // itself; equal element and row counts do not establish this.
@@ -2852,6 +2828,28 @@ class SegmentExpr : public Expr {
                 [this]() { return CacheSignature(); },
                 active_count_,
                 [&]() -> ExprCacheHelper::ComputeResult {
+                    if (execute_all_at_once_ && !cached_is_nested_index_ &&
+                        index_ptr->Count() == active_count_) {
+                        if (auto validity = index_ptr->SharedValidity()) {
+                            if (point) {
+                                if (auto posting =
+                                        index_ptr->SharedPosting(*point)) {
+                                    AssertInfo(posting->size() == active_count_,
+                                               "unexpected posting size");
+                                    return {TargetBitmap{},
+                                            TargetBitmap{},
+                                            std::move(validity),
+                                            std::move(posting)};
+                                }
+                            }
+                            auto data = func(index_ptr, values...);
+                            AssertInfo(data.size() == active_count_,
+                                       "unexpected index result size");
+                            return {std::move(data),
+                                    TargetBitmap{},
+                                    std::move(validity)};
+                        }
+                    }
                     TargetBitmap res = func(index_ptr, values...);
 
                     TargetBitmap valid_res;
@@ -2864,6 +2862,10 @@ class SegmentExpr : public Expr {
                 },
                 /*enable_cache_write=*/true,
                 flight_eligible ? &flight_options : nullptr);
+            if (cached.column) {
+                current_index_chunk_pos_ += active_count_;
+                return std::move(cached.column);
+            }
             cached_index_chunk_res_ = cached.result;
             cached_index_chunk_valid_res_ = cached.valid;
             cached_index_chunk_id_ = 0;
