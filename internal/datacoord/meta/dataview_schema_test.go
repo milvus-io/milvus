@@ -31,7 +31,7 @@ func TestCompactionSchemaPublication(t *testing.T) {
 	m := NewEmptyTestMeta()
 	target := &schemapb.CollectionSchema{Version: 2}
 	require.NoError(t, m.checkCompactionSchemaPublication(t.Context(), 1, target))
-	m.DataViewManager = dataview.NewManager(datacoordkv.NewCatalog(NewMetaMemoryKV(), "", ""), nil)
+	m.DataViewManager = dataview.NewManager(datacoordkv.NewCatalog(NewMetaMemoryKV(), ""), nil)
 	require.ErrorIs(t, m.checkCompactionSchemaPublication(t.Context(), 1, target), merr.ErrServiceNotReady)
 	m.MetaStore.PutCollection(&CollectionInfo{ID: 1, Schema: &schemapb.CollectionSchema{Version: 1}})
 	_, err := m.DataViewManager.OnCreateCollection(t.Context(), dataview.CreateCollectionDataViewEvent{CollectionID: 1, SchemaVersion: 1, VChannels: []string{"v1"}})

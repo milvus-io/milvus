@@ -147,7 +147,7 @@ func TestPackedChunksParallelRead(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reader := newPackedChunksRecordReader(context.Background(), paths, schema, &rwOptions{
-				parallelChunkRead: ParallelChunkRead{Concurrency: 3, BufferSize: tc.bufferSize},
+				chunkReadConcurrency: 3, bufferSize: 3 * tc.bufferSize,
 			}, nil)
 			_, parallel := reader.(*parallelChunkRecordReader)
 			require.True(t, parallel, "concurrency > 1 must select the parallel reader")
@@ -225,10 +225,10 @@ func TestPackedChunksRecordReaderSelection(t *testing.T) {
 		}
 	})
 
-	t.Run("concurrency 1 keeps the serial reader and ignores the parallel buffer size", func(t *testing.T) {
+	t.Run("concurrency 1 keeps the serial budget", func(t *testing.T) {
 		reader := newPackedChunksRecordReader(context.Background(), paths, schema, &rwOptions{
-			bufferSize:        7,
-			parallelChunkRead: ParallelChunkRead{Concurrency: 1, BufferSize: 99},
+			bufferSize:           7,
+			chunkReadConcurrency: 1,
 		}, nil)
 		require.IsType(t, &IterativeRecordReader{}, reader)
 		for _, call := range drainAll(t, reader) {
@@ -237,17 +237,17 @@ func TestPackedChunksRecordReaderSelection(t *testing.T) {
 		}
 	})
 
-	t.Run("parallel reader opens every chunk with the parallel buffer size", func(t *testing.T) {
+	t.Run("only active readers share the round budget", func(t *testing.T) {
 		reader := newPackedChunksRecordReader(context.Background(), paths, schema, &rwOptions{
-			bufferSize:        7,
-			parallelChunkRead: ParallelChunkRead{Concurrency: 2, BufferSize: 99},
+			bufferSize:           7,
+			chunkReadConcurrency: 8,
 		}, nil)
 		require.IsType(t, &parallelChunkRecordReader{}, reader)
 		got := drainAll(t, reader)
 		require.Len(t, got, len(paths))
 		for i, call := range got {
 			assert.Equal(t, paths[i], call.paths)
-			assert.EqualValues(t, 99, call.bufferSize)
+			assert.EqualValues(t, 2, call.bufferSize)
 			assert.Equal(t, 1, call.numOpts, "the eager prebuffer option must reach the packed reader")
 		}
 	})
@@ -255,12 +255,12 @@ func TestPackedChunksRecordReaderSelection(t *testing.T) {
 	t.Run("a non-positive parallel buffer size does not become unlimited", func(t *testing.T) {
 		for _, bufferSize := range []int64{0, -1} {
 			reader := newPackedChunksRecordReader(context.Background(), paths, schema, &rwOptions{
-				parallelChunkRead: ParallelChunkRead{Concurrency: 2, BufferSize: bufferSize},
+				chunkReadConcurrency: 2, bufferSize: bufferSize,
 			}, nil)
 			got := drainAll(t, reader)
 			require.Len(t, got, len(paths))
 			for _, call := range got {
-				assert.EqualValues(t, packed.DefaultReadBufferSize, call.bufferSize)
+				assert.EqualValues(t, 1, call.bufferSize)
 			}
 		}
 	})

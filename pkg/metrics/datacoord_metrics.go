@@ -310,6 +310,14 @@ var (
 			stageLabelName,
 		})
 
+	ImportLogicalWriteBytesFallbacks = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataCoordRole,
+			Name:      "import_logical_write_bytes_fallbacks_total",
+			Help:      "number of imports that persisted zero logical bytes due to unavailable sizes",
+		}, []string{reasonLabelName, jobVersionLabelName})
+
 	ImportJobLatency = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Namespace: milvusNamespace,
@@ -628,6 +636,7 @@ func RegisterDataCoord(registry *prometheus.Registry) {
 	registry.MustRegister(DataCoordPKIndexCompactionTaskNum)
 	registry.MustRegister(DataCoordPKIndexCompactionTotal)
 	registry.MustRegister(DataCoordPKIndexCompactionBytes)
+	registry.MustRegister(ImportLogicalWriteBytesFallbacks)
 	registry.MustRegister(ImportJobLatency)
 	registry.MustRegister(ImportTaskLatency)
 	registry.MustRegister(DataCoordSizeStoredL0Segment)

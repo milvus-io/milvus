@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/milvus-io/milvus/internal/datacoord/backfillstats"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -33,9 +34,10 @@ import (
 //
 // Reference: spark-milvus/docs/backfill-result-json-format.md
 type BackfillResult struct {
-	Success      bool  `json:"success"`
-	CollectionID int64 `json:"collectionId"`
-	PartitionID  int64 `json:"partitionId"`
+	StatsContractVersion uint32 `json:"statsContractVersion"`
+	Success              bool   `json:"success"`
+	CollectionID         int64  `json:"collectionId"`
+	PartitionID          int64  `json:"partitionId"`
 	// SchemaVersion is the collection schema version the backfill job read
 	// when it snapshotted the data. Spark-milvus stamps it from the snapshot
 	// metadata; the fence in CommitBackfillResult rejects a result whose
@@ -69,6 +71,7 @@ type BackfillResult struct {
 // coordinator fleet that still mixes old builds silently loses backfill work.
 // This PR does not change the producer itself.
 type BackfillSegment struct {
+	WriteStats     *backfillstats.Report   `json:"writeStats,omitempty"`
 	Version        int64                   `json:"version"`       // V3 legacy: committedVersion (>0); V2: -1
 	SourceVersion  int64                   `json:"sourceVersion"` // V3 legacy: manifest base the pre-baked version was built from
 	RowCount       int64                   `json:"rowCount"`

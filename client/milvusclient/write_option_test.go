@@ -101,6 +101,7 @@ func (s *ColumnBasedDataOptionSuite) TestUpsertRejectsIdempotencyKey() {
 	}
 
 	_, err := NewColumnBasedInsertOption("c", column.NewColumnInt64("id", []int64{1})).
+		WithStructArrayColumn("invalid", nil, nil).
 		WithIdempotencyKey("key-1").
 		UpsertRequest(coll)
 	s.ErrorIs(err, merr.ErrParameterInvalid)
@@ -392,6 +393,7 @@ func (s *ColumnBasedDataOptionSuite) TestRowBasedWithNamespaceKeepsRows() {
 	namespace := "tenant_a"
 	partition := "partition_a"
 	coll := &entity.Collection{
+		UpdateTimestamp: 42,
 		Schema: entity.NewSchema().WithName(collName).
 			WithField(entity.NewField().WithName("id").WithDataType(entity.FieldTypeInt64).WithIsPrimaryKey(true)).
 			WithField(entity.NewField().WithName("name").WithDataType(entity.FieldTypeVarChar).WithMaxLength(64)),
@@ -403,6 +405,7 @@ func (s *ColumnBasedDataOptionSuite) TestRowBasedWithNamespaceKeepsRows() {
 		WithNamespace(namespace)
 	insertReq, err := insertOpt.InsertRequest(coll)
 	s.Require().NoError(err)
+	s.Equal(coll.UpdateTimestamp, insertReq.GetSchemaTimestamp())
 	s.Equal(partition, insertReq.GetPartitionName())
 	s.Equal(namespace, insertReq.GetNamespace())
 	s.EqualValues(1, insertReq.GetNumRows())
@@ -413,10 +416,53 @@ func (s *ColumnBasedDataOptionSuite) TestRowBasedWithNamespaceKeepsRows() {
 		WithNamespace(namespace)
 	upsertReq, err := upsertOpt.UpsertRequest(coll)
 	s.Require().NoError(err)
+	s.Equal(coll.UpdateTimestamp, upsertReq.GetSchemaTimestamp())
 	s.Equal(partition, upsertReq.GetPartitionName())
 	s.Equal(namespace, upsertReq.GetNamespace())
 	s.EqualValues(1, upsertReq.GetNumRows())
 	s.Len(upsertReq.GetFieldsData(), 2)
+}
+
+func (s *ColumnBasedDataOptionSuite) TestRowBasedRejectsMixedColumns() {
+	schema := entity.NewStructSchema().WithField(entity.NewField().WithName("age").WithDataType(entity.FieldTypeInt64))
+	coll := &entity.Collection{Schema: entity.NewSchema().
+		WithField(entity.NewField().WithName("id").WithDataType(entity.FieldTypeInt64).WithIsPrimaryKey(true).WithIsAutoID(true)).
+		WithField(entity.NewField().WithName("vec").WithDataType(entity.FieldTypeFloatVector).WithDim(2).WithNullable(true)).
+		WithField(entity.NewField().WithName("clips").WithDataType(entity.FieldTypeArray).WithElementType(entity.FieldTypeStruct).WithStructSchema(schema))}
+
+	s.Run("invalid deferred struct column rejected as mixed options", func() {
+		opt := NewRowBasedInsertOption("c", map[string]any{"id": int64(1)})
+		opt.WithStructArrayColumn("clips", nil, nil)
+		req, err := opt.InsertRequest(coll)
+		s.ErrorIs(err, merr.ErrParameterInvalid)
+		s.ErrorContains(err, "column-based helpers cannot be combined with row-based write options")
+		s.Nil(req)
+	})
+
+	s.Run("explicit vector column rejected on insert and upsert", func() {
+		opt := NewRowBasedInsertOption("c", map[string]any{})
+		opt.WithFloatVectorColumn("vec", 2, [][]float32{{1, 2}})
+		req, err := opt.InsertRequest(coll)
+		s.Nil(req)
+		s.ErrorIs(err, merr.ErrParameterInvalid)
+		s.ErrorContains(err, "column-based helpers cannot be combined with row-based write options")
+
+		ureq, err := opt.UpsertRequest(coll)
+		s.Nil(ureq)
+		s.ErrorIs(err, merr.ErrParameterInvalid)
+	})
+
+	s.Run("valid struct column rejected on insert and upsert", func() {
+		opt := NewRowBasedInsertOption("c", map[string]any{})
+		opt.WithStructArrayColumn("clips", schema, []map[string]any{{"age": []int64{1}}})
+		req, err := opt.InsertRequest(coll)
+		s.Nil(req)
+		s.ErrorIs(err, merr.ErrParameterInvalid)
+
+		ureq, err := opt.UpsertRequest(coll)
+		s.Nil(ureq)
+		s.ErrorIs(err, merr.ErrParameterInvalid)
+	})
 }
 
 func (s *ColumnBasedDataOptionSuite) TestRowBasedAutoIDUpsertKeepsLookupPrimaryKey() {
@@ -453,6 +499,374 @@ func (s *ColumnBasedDataOptionSuite) TestRowBasedAutoIDUpsertKeepsLookupPrimaryK
 
 func TestRowBasedDataOption(t *testing.T) {
 	suite.Run(t, new(ColumnBasedDataOptionSuite))
+}
+
+func (s *ColumnBasedDataOptionSuite) TestDefaultValueColumnValidity() {
+	coll := &entity.Collection{Schema: entity.NewSchema().
+		WithField(entity.NewField().WithName("point").WithDataType(entity.FieldTypeGeometry).WithDefaultValueString("POINT (0 0)")).
+		WithField(entity.NewField().WithName("rank").WithDataType(entity.FieldTypeInt64).WithDefaultValueLong(10))}
+	point := column.NewColumnGeometryWKT("point", []string{"POINT (1 2)"})
+	rank := column.NewColumnInt64("rank", []int64{0})
+	valid := map[string]any{"point": "POINT (1 2)", "rank": int64(0)}
+	for _, opt := range []UpsertOption{
+		NewColumnBasedInsertOption("c").WithColumns(point, rank).WithPartialUpdate(true),
+		NewRowBasedInsertOption("c", valid).WithPartialUpdate(true),
+	} {
+		req, err := opt.UpsertRequest(coll)
+		s.Require().NoError(err)
+		s.Require().Len(req.GetFieldsData(), 2)
+		for _, fd := range req.GetFieldsData() {
+			s.Empty(fd.GetValidData())
+			s.Empty(fd.GetScalars().GetValidData())
+		}
+		s.Equal([]string{"POINT (1 2)"}, req.GetFieldsData()[0].GetScalars().GetGeometryWktData().GetData())
+		s.Equal([]int64{0}, req.GetFieldsData()[1].GetScalars().GetLongData().GetData())
+	}
+	s.False(point.Nullable())
+	s.False(rank.Nullable())
+	null := map[string]any{"point": nil, "rank": nil}
+	for _, missing := range []map[string]any{{}, null} {
+		for _, tc := range []struct {
+			rows []any
+			mask []bool
+		}{
+			{[]any{valid, missing}, []bool{true, false}},
+			{[]any{missing, valid}, []bool{false, true}},
+		} {
+			req, err := NewRowBasedInsertOption("c", tc.rows...).InsertRequest(coll)
+			s.Require().NoError(err)
+			s.Require().Len(req.GetFieldsData(), 2)
+			for _, fd := range req.GetFieldsData() {
+				s.Equal(tc.mask, fd.GetScalars().GetValidData())
+			}
+		}
+	}
+}
+
+func (s *ColumnBasedDataOptionSuite) TestInsertKeepsOptionalAutoIDPk() {
+	coll := &entity.Collection{Schema: entity.NewSchema().
+		WithField(entity.NewField().WithName("id").WithDataType(entity.FieldTypeInt64).WithIsPrimaryKey(true).WithIsAutoID(true)).
+		WithField(entity.NewField().WithName("n").WithDataType(entity.FieldTypeInt64))}
+	absent := map[string]any{"n": int64(1)}
+	present := map[string]any{"n": int64(2), "id": int64(7)}
+	opt := NewRowBasedInsertOption("c", absent, absent).WithKeepAutoIDPk(true)
+	req, err := opt.InsertRequest(coll)
+	s.Require().NoError(err)
+	s.EqualValues(2, req.GetNumRows())
+	s.Require().Len(req.GetFieldsData(), 1)
+	s.Equal("n", req.GetFieldsData()[0].GetFieldName())
+	// Upsert omits an all-absent AutoID PK so Proxy returns the authoritative error,
+	// while still rejecting mixed presence across rows.
+	upsertReq, err := opt.UpsertRequest(coll)
+	s.Require().NoError(err)
+	s.EqualValues(2, upsertReq.GetNumRows())
+	s.Require().Len(upsertReq.GetFieldsData(), 1)
+	s.Equal("n", upsertReq.GetFieldsData()[0].GetFieldName())
+	for _, rows := range [][]any{{present, absent}, {absent, present}} {
+		_, err := NewRowBasedInsertOption("c", rows...).UpsertRequest(coll)
+		s.ErrorContains(err, "row 1")
+		s.ErrorContains(err, `"id"`)
+	}
+	req, err = NewRowBasedInsertOption("c", present, present).WithKeepAutoIDPk(true).InsertRequest(coll)
+	s.Require().NoError(err)
+	s.Require().Len(req.GetFieldsData(), 2)
+	s.Equal("id", req.GetFieldsData()[0].GetFieldName())
+	s.Equal([]int64{7, 7}, req.GetFieldsData()[0].GetScalars().GetLongData().GetData())
+	for _, rows := range [][]any{{present, absent}, {absent, present}} {
+		_, err := NewRowBasedInsertOption("c", rows...).WithKeepAutoIDPk(true).InsertRequest(coll)
+		s.ErrorContains(err, "row 1")
+		s.ErrorContains(err, `"id"`)
+	}
+
+	// Partial upsert with AutoID PK allows all-omitted (left to Proxy) and rejects mixed presence.
+	partialReq, err := NewRowBasedInsertOption("c", absent, absent).WithPartialUpdate(true).UpsertRequest(coll)
+	s.Require().NoError(err)
+	s.EqualValues(2, partialReq.GetNumRows())
+	s.Require().Len(partialReq.GetFieldsData(), 1)
+	s.Equal("n", partialReq.GetFieldsData()[0].GetFieldName())
+	for _, rows := range [][]any{{present, absent}, {absent, present}} {
+		_, err := NewRowBasedInsertOption("c", rows...).WithPartialUpdate(true).UpsertRequest(coll)
+		s.ErrorContains(err, "row 1")
+		s.ErrorContains(err, `"id"`)
+	}
+}
+
+func (s *ColumnBasedDataOptionSuite) TestStructArrayOptionSnapshotsInputs() {
+	schema := entity.NewStructSchema().
+		WithField(entity.NewField().WithName("a").WithDataType(entity.FieldTypeFloatVector).WithDim(2)).
+		WithField(entity.NewField().WithName("n").WithDataType(entity.FieldTypeInt64).WithNullable(true)).
+		WithField(entity.NewField().WithName("tags").WithDataType(entity.FieldTypeArray).WithElementType(entity.FieldTypeInt64).WithNullable(true))
+	coll := &entity.Collection{Schema: entity.NewSchema().WithField(entity.NewField().WithName("s").
+		WithDataType(entity.FieldTypeArray).WithElementType(entity.FieldTypeStruct).WithStructSchema(schema))}
+	declared := entity.NewStructSchema().
+		WithField(entity.NewField().WithName("a").WithDataType(entity.FieldTypeFloatVector).WithDim(2)).
+		WithField(entity.NewField().WithName("n").WithDataType(entity.FieldTypeInt64).WithNullable(true)).
+		WithField(entity.NewField().WithName("tags").WithDataType(entity.FieldTypeArray).WithElementType(entity.FieldTypeInt64).WithNullable(true))
+	v0, v1 := []float32{1, 2}, []float32{3, 4}
+	n0 := int64(11)
+	tag0 := []int64{7}
+	rows := []map[string]any{
+		{"a": [][]float32{v0}, "n": []*int64{&n0}, "tags": [][]int64{tag0}},
+		{"a": [][]float32{v1}, "n": []*int64{nil}, "tags": [][]int64{nil}},
+	}
+	opt := NewColumnBasedInsertOption("c").WithStructArrayColumn("s", declared, rows).WithPathReplace("s", "[0]")
+	v0[0] = 99
+	v1[1] = 88
+	n0 = 999
+	tag0[0] = 777
+	rows[0]["a"] = nil
+	rows[1] = nil
+	declared.Fields[0].WithName("changed").WithDim(9)
+	declared.Fields[0] = nil
+	insert, err := opt.InsertRequest(coll)
+	s.Require().NoError(err)
+	upsert, err := opt.UpsertRequest(coll)
+	s.Require().NoError(err)
+	for _, fields := range [][]*schemapb.FieldData{insert.GetFieldsData(), upsert.GetFieldsData()} {
+		s.Require().Len(fields, 1)
+		children := fields[0].GetStructArrays().GetFields()
+		s.Require().Len(children, 3)
+		s.Equal("a", children[0].GetFieldName())
+		values := children[0].GetVectors().GetVectorArray().GetData()
+		s.Require().Len(values, 2)
+		s.EqualValues(2, values[0].GetDim())
+		s.Equal([]float32{1, 2}, values[0].GetFloatVector().GetData())
+		s.Equal([]float32{3, 4}, values[1].GetFloatVector().GetData())
+
+		s.Equal("n", children[1].GetFieldName())
+		nRows := children[1].GetScalars().GetArrayData().GetData()
+		s.Require().Len(nRows, 2)
+		s.Equal([]bool{true}, nRows[0].GetValidData())
+		s.Equal([]int64{11}, nRows[0].GetLongData().GetData())
+		s.Equal([]bool{false}, nRows[1].GetValidData())
+		s.Empty(nRows[1].GetLongData().GetData())
+
+		s.Equal("tags", children[2].GetFieldName())
+		tagRows := children[2].GetScalars().GetArrayData().GetData()
+		s.Require().Len(tagRows, 2)
+		s.Equal([]bool{true}, tagRows[0].GetValidData())
+		s.Equal([]int64{7}, tagRows[0].GetArrayData().GetData()[0].GetLongData().GetData())
+		s.Equal([]bool{false}, tagRows[1].GetValidData())
+		s.Empty(tagRows[1].GetArrayData().GetData())
+	}
+
+	// Self-referential invalid values must return a type error rather than overflowing the stack.
+	cyclicAny := make([]any, 1)
+	cyclicAny[0] = cyclicAny
+	type recSlice []recSlice
+	cyclicSlice := make(recSlice, 1)
+	cyclicSlice[0] = cyclicSlice
+	type recPtr *recPtr
+	var cyclicPtr recPtr
+	cyclicPtr = &cyclicPtr
+	for _, bad := range []any{cyclicAny, cyclicSlice, cyclicPtr} {
+		_, err := NewColumnBasedInsertOption("c").
+			WithStructArrayColumn("s", schema, []map[string]any{{"a": bad, "n": []int64{1}, "tags": [][]int64{{1}}}}).
+			InsertRequest(coll)
+		s.ErrorContains(err, "unexpected append value type")
+	}
+}
+
+func (s *ColumnBasedDataOptionSuite) TestRowBasedInsertAllFieldsOmitted() {
+	coll := &entity.Collection{Schema: entity.NewSchema().
+		WithField(entity.NewField().WithName("id").WithDataType(entity.FieldTypeInt64).WithIsPrimaryKey(true).WithIsAutoID(true)).
+		WithField(entity.NewField().WithName("vec").WithDataType(entity.FieldTypeFloatVector).WithDim(2).WithNullable(true)).
+		WithField(entity.NewField().WithName("rank").WithDataType(entity.FieldTypeInt64).WithDefaultValueLong(10))}
+	req, err := NewRowBasedInsertOption("c", map[string]any{}, map[string]any{}).InsertRequest(coll)
+	s.Require().NoError(err)
+	s.Empty(req.GetFieldsData())
+	s.EqualValues(2, req.GetNumRows())
+}
+
+func (s *ColumnBasedDataOptionSuite) TestRowBasedPartialUpsertAllFieldsOmitted() {
+	coll := &entity.Collection{Schema: entity.NewSchema().
+		WithField(entity.NewField().WithName("id").WithDataType(entity.FieldTypeInt64).WithIsPrimaryKey(true))}
+	req, err := NewRowBasedInsertOption("c", map[string]any{}, map[string]any{}).
+		WithPartialUpdate(true).UpsertRequest(coll)
+	s.Require().NoError(err)
+	s.Empty(req.GetFieldsData())
+	s.EqualValues(2, req.GetNumRows())
+}
+
+func (s *ColumnBasedDataOptionSuite) TestRowBasedNullableFieldValidity() {
+	for _, tc := range []struct {
+		field  *entity.Field
+		values []any
+		check  func(fd *schemapb.FieldData, value any)
+	}{
+		{
+			entity.NewField().WithDataType(entity.FieldTypeJSON),
+			[]any{map[string]any{"key": "value"}},
+			func(fd *schemapb.FieldData, _ any) {
+				s.Equal([][]byte{[]byte(`{"key":"value"}`)}, fd.GetScalars().GetJsonData().GetData())
+			},
+		},
+		{
+			entity.NewField().WithDataType(entity.FieldTypeArray).WithElementType(entity.FieldTypeInt64),
+			[]any{[]int64{1, 2}},
+			func(fd *schemapb.FieldData, _ any) {
+				arr := fd.GetScalars().GetArrayData().GetData()
+				s.Require().Len(arr, 1)
+				s.Equal([]int64{1, 2}, arr[0].GetLongData().GetData())
+			},
+		},
+		{
+			entity.NewField().WithDataType(entity.FieldTypeTimestamptz),
+			[]any{time.Unix(0, 0).UTC()},
+			func(fd *schemapb.FieldData, _ any) {
+				s.Equal([]string{"1970-01-01T00:00:00Z"}, fd.GetScalars().GetStringData().GetData())
+			},
+		},
+		{
+			entity.NewField().WithDataType(entity.FieldTypeGeometry),
+			[]any{"POINT (1 2)"},
+			func(fd *schemapb.FieldData, _ any) {
+				s.Equal([]string{"POINT (1 2)"}, fd.GetScalars().GetGeometryWktData().GetData())
+			},
+		},
+		{
+			entity.NewField().WithDataType(entity.FieldTypeText),
+			[]any{"content"},
+			func(fd *schemapb.FieldData, _ any) {
+				s.Equal([]string{"content"}, fd.GetScalars().GetStringData().GetData())
+			},
+		},
+		{
+			entity.NewField().WithDataType(entity.FieldTypeFloatVector).WithDim(2),
+			[]any{[]float32{1, 2}, entity.FloatVector{3, 4}},
+			func(fd *schemapb.FieldData, value any) {
+				var want []float32
+				switch v := value.(type) {
+				case []float32:
+					want = v
+				case entity.FloatVector:
+					want = []float32(v)
+				}
+				s.Equal(want, fd.GetVectors().GetFloatVector().GetData())
+			},
+		},
+		{
+			entity.NewField().WithDataType(entity.FieldTypeBinaryVector).WithDim(8),
+			[]any{[]byte{3}, entity.BinaryVector{4}},
+			func(fd *schemapb.FieldData, value any) {
+				var want []byte
+				switch v := value.(type) {
+				case []byte:
+					want = v
+				case entity.BinaryVector:
+					want = []byte(v)
+				}
+				s.Equal(want, fd.GetVectors().GetBinaryVector())
+			},
+		},
+		{
+			entity.NewField().WithDataType(entity.FieldTypeFloat16Vector).WithDim(2),
+			[]any{[]float32{1, 2}, entity.FloatVector{3, 4}, []byte{1, 2, 3, 4}, entity.Float16Vector{5, 6, 7, 8}},
+			func(fd *schemapb.FieldData, value any) {
+				var want []byte
+				switch v := value.(type) {
+				case []float32:
+					want = entity.FloatVector(v).ToFloat16Vector()
+				case entity.FloatVector:
+					want = v.ToFloat16Vector()
+				case []byte:
+					want = v
+				case entity.Float16Vector:
+					want = []byte(v)
+				}
+				s.Equal(want, fd.GetVectors().GetFloat16Vector())
+			},
+		},
+		{
+			entity.NewField().WithDataType(entity.FieldTypeBFloat16Vector).WithDim(2),
+			[]any{[]float32{1, 2}, entity.FloatVector{3, 4}, []byte{1, 2, 3, 4}, entity.BFloat16Vector{5, 6, 7, 8}},
+			func(fd *schemapb.FieldData, value any) {
+				var want []byte
+				switch v := value.(type) {
+				case []float32:
+					want = entity.FloatVector(v).ToBFloat16Vector()
+				case entity.FloatVector:
+					want = v.ToBFloat16Vector()
+				case []byte:
+					want = v
+				case entity.BFloat16Vector:
+					want = []byte(v)
+				}
+				s.Equal(want, fd.GetVectors().GetBfloat16Vector())
+			},
+		},
+		{
+			entity.NewField().WithDataType(entity.FieldTypeInt8Vector).WithDim(2),
+			[]any{[]int8{1, 2}, entity.Int8Vector{3, 4}},
+			func(fd *schemapb.FieldData, value any) {
+				var want []byte
+				switch v := value.(type) {
+				case []int8:
+					want = []byte{byte(v[0]), byte(v[1])}
+				case entity.Int8Vector:
+					want = []byte{byte(v[0]), byte(v[1])}
+				}
+				s.Equal(want, fd.GetVectors().GetInt8Vector())
+			},
+		},
+	} {
+		s.Run(tc.field.DataType.Name(), func() {
+			coll := &entity.Collection{Schema: entity.NewSchema().
+				WithField(entity.NewField().WithName("id").WithDataType(entity.FieldTypeInt64).WithIsPrimaryKey(true)).
+				WithField(tc.field.WithName("value").WithNullable(true))}
+			for _, value := range tc.values {
+				req, err := NewRowBasedInsertOption("c",
+					map[string]any{"id": int64(1)},
+					map[string]any{"id": int64(2), "value": value},
+					map[string]any{"id": int64(3), "value": nil},
+				).InsertRequest(coll)
+				s.Require().NoError(err)
+				s.EqualValues(3, req.GetNumRows())
+				s.Require().Len(req.GetFieldsData(), 2)
+				fd := req.GetFieldsData()[1]
+				if scalars := fd.GetScalars(); scalars != nil {
+					s.Equal([]bool{false, true, false}, scalars.GetValidData())
+				} else {
+					s.Equal([]bool{false, true, false}, fd.GetVectors().GetValidData())
+				}
+				tc.check(fd, value)
+			}
+		})
+	}
+}
+
+func (s *ColumnBasedDataOptionSuite) TestRowBasedPartialUpdateOmittedFields() {
+	coll := &entity.Collection{Schema: entity.NewSchema().
+		WithField(entity.NewField().WithName("id").WithDataType(entity.FieldTypeInt64).WithIsPrimaryKey(true)).
+		WithField(entity.NewField().WithName("tags").WithDataType(entity.FieldTypeArray).WithElementType(entity.FieldTypeInt64)).
+		WithField(entity.NewField().WithName("label").WithDataType(entity.FieldTypeVarChar).WithNullable(true)).
+		WithField(entity.NewField().WithName("required").WithDataType(entity.FieldTypeInt64))}
+	withLabel := map[string]any{"id": int64(1), "tags": []int64{4}, "label": "one"}
+	withoutLabel := map[string]any{"id": int64(2), "tags": []int64{5}}
+	for _, tc := range []struct {
+		name      string
+		configure func(*rowBasedDataOption) *rowBasedDataOption
+	}{
+		{"explicit", func(o *rowBasedDataOption) *rowBasedDataOption { return o.WithPartialUpdate(true) }},
+		{"path replace", func(o *rowBasedDataOption) *rowBasedDataOption { return o.WithPathReplace("tags", "[0]") }},
+	} {
+		s.Run(tc.name, func() {
+			req, err := tc.configure(NewRowBasedInsertOption("c", withoutLabel, withoutLabel)).UpsertRequest(coll)
+			s.Require().NoError(err)
+			s.True(req.GetPartialUpdate())
+			s.EqualValues(2, req.GetNumRows())
+			s.Require().Len(req.GetFieldsData(), 2)
+			s.Equal("id", req.GetFieldsData()[0].GetFieldName())
+			s.Equal("tags", req.GetFieldsData()[1].GetFieldName())
+
+			for _, rows := range [][]any{{withLabel, withoutLabel}, {withoutLabel, withLabel}} {
+				req, err := tc.configure(NewRowBasedInsertOption("c", rows...)).UpsertRequest(coll)
+				s.Nil(req)
+				s.ErrorContains(err, "row 1")
+				s.ErrorContains(err, `"label"`)
+			}
+		})
+	}
 }
 
 type DeleteOptionSuite struct {

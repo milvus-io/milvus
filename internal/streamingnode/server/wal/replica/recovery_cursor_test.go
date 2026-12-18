@@ -69,6 +69,46 @@ func TestPinnedRecoveryAndQueryCapture(t *testing.T) {
 	writer.Close()
 }
 
+func TestRecoveryCursorWindowAfter(t *testing.T) {
+	b := NewBuffer(10)
+	defer b.Close()
+	c, floor, err := b.Pin(false)
+	require.NoError(t, err)
+	batch := observed(11, 12, 12, 14, 15, 15, 17)
+	b.Observe(batch, 17)
+	b.Truncate(17)
+
+	delta, err := c.WindowAfter(12, 15)
+	require.NoError(t, err)
+	require.Equal(t, batch[3:6], delta)
+	// Mutating the result must not change the pinned window or advance it.
+	delta[0] = nil
+	full, err := c.Window(17)
+	require.NoError(t, err)
+	require.Equal(t, batch, full)
+	all, err := c.WindowAfter(floor, 17)
+	require.NoError(t, err)
+	require.Equal(t, full, all)
+
+	for _, bounds := range [][2]uint64{{12, 12}, {12, 13}, {17, 17}} {
+		empty, err := c.WindowAfter(bounds[0], bounds[1])
+		require.NoError(t, err)
+		require.Empty(t, empty)
+	}
+	for _, bounds := range [][2]uint64{{9, 17}, {15, 14}, {12, 18}} {
+		_, err := c.WindowAfter(bounds[0], bounds[1])
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	}
+
+	_, err = c.TakeAvailable()
+	require.NoError(t, err)
+	_, err = c.WindowAfter(16, 17)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	c.Close()
+	_, err = c.WindowAfter(17, 17)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+}
+
 func TestWriterProbeRequiresCurrentLink(t *testing.T) {
 	b := NewBuffer(1)
 	c, _, err := b.Pin(true)

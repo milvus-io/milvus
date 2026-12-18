@@ -97,6 +97,9 @@ func UpdateJobState(state internalpb.ImportJobState) UpdateJobAction {
 			return
 		}
 		job.(*Job).State = state
+		if state == internalpb.ImportJobState_Failed {
+			job.(*Job).LogicalWriteBytes = 0
+		}
 		if state == internalpb.ImportJobState_Completed || state == internalpb.ImportJobState_Failed {
 			// Remove secret credentials while keeping structural storage.* keys so
 			// terminal external-storage jobs retain their external-source identity.
@@ -172,6 +175,7 @@ type ImportJob interface {
 	GetRequestedDiskSize() int64
 	GetCreateTime() string
 	GetCompleteTime() string
+	GetLogicalWriteBytes() int64
 	GetFiles() []*internalpb.ImportFile
 	GetSnapshotL0Sources() []*internalpb.SnapshotImportL0Source
 	GetOptions() []*commonpb.KeyValuePair

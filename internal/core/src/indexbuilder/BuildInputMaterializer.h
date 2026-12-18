@@ -22,10 +22,14 @@
 #include "index/contracts/build/IArtifactBuilder.h"
 #include "storage/artifact/Artifact.h"
 
+namespace arrow {
+class RecordBatchReader;
+}
+
 namespace milvus::indexbuilder {
 
-// Type erasure exists only around caller-side ownership. Implementations
-// accumulate stable typed batches and invoke the selected typed builder once.
+// The materializer owns prepared input until Build. Streaming builders can
+// consume a borrowed batch during Add and release its source immediately.
 class BuildInputMaterializer {
  public:
     virtual ~BuildInputMaterializer() = default;
@@ -56,6 +60,14 @@ class BuildInputMaterializer {
 };
 
 using BuildInputMaterializerPtr = std::unique_ptr<BuildInputMaterializer>;
+
+// Consume borrowed string views before returning the prepared text input.
+BuildInputMaterializerPtr
+MaterializeSortedText(arrow::RecordBatchReader& reader,
+                      DataType source_type,
+                      bool nullable,
+                      int64_t expected_rows,
+                      const index::BuildParams& params);
 
 BuildInputMaterializerPtr
 MakeScalarBuildInputMaterializer(DataType source_type,

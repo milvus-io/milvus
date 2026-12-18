@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"runtime/debug"
 	"strconv"
-	"sync"
 	"time"
 
 	"github.com/apache/arrow/go/v17/arrow/array"
@@ -30,18 +29,15 @@ import (
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/compaction"
-	"github.com/milvus-io/milvus/internal/datanode/compactor"
+	"github.com/milvus-io/milvus/internal/datanode/taskcost"
 	"github.com/milvus-io/milvus/internal/datanode/util"
 	"github.com/milvus-io/milvus/internal/flushcommon/io"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
-	"github.com/milvus-io/milvus/internal/util/analyzer"
-	"github.com/milvus-io/milvus/internal/util/fileresource"
 	"github.com/milvus-io/milvus/internal/util/indexcgowrapper"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -53,7 +49,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	_ "github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
@@ -81,16 +76,8 @@ type statsTask struct {
 
 	resource taskcommon.Resource
 
-	logIDOffset  int64
-	currentTime  time.Time
-	manifestPath string // current manifest version, updated after each AddStatsToManifest
-}
-
-type BuildIndexOptions struct {
-	TantivyMemory                int64
-	JSONStatsMaxShreddingColumns int64
-	JSONStatsShreddingRatio      float64
-	JSONStatsWriteBatchSize      int64
+	logIDOffset int64
+	currentTime time.Time
 }
 
 func NewStatsTask(ctx context.Context,
@@ -226,14 +213,20 @@ func (st *statsTask) PreExecute(ctx context.Context) error {
 	return nil
 }
 
-func (st *statsTask) sort(ctx context.Context) ([]*datapb.FieldBinlog, error) {
+func (st *statsTask) sort(ctx context.Context, build *util.FieldIndexBuild, columns util.SortedTextColumns) error {
 	numRows := st.req.GetNumRows()
 	pkField, err := typeutil.GetPrimaryFieldSchema(st.req.GetSchema())
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	alloc := allocator.NewLocalAllocator(st.req.StartLogID, st.req.EndLogID)
+	inputBytes := st.req.GetReadBasisBytes()
+	if inputBytes <= 0 {
+		inputBytes = taskcost.InputBytes(taskcost.BinlogBytes(st.req.GetInsertLogs()), st.req.GetNumRows(), st.req.GetSchema())
+	}
+	budget := taskcost.NewBudget(inputBytes)
+	writeBytes := budget.WriteBufferBytes(1)
 	srw, err := storage.NewBinlogRecordWriter(ctx,
 		st.req.GetCollectionID(),
 		st.req.GetPartitionID(),
@@ -242,6 +235,7 @@ func (st *statsTask) sort(ctx context.Context) ([]*datapb.FieldBinlog, error) {
 		alloc,
 		st.req.GetBinlogMaxSize(),
 		numRows,
+		storage.WithBufferSize(writeBytes),
 		storage.WithUploader(func(ctx context.Context, kvs map[string][]byte) error {
 			return st.binlogIO.Upload(ctx, kvs)
 		}),
@@ -252,9 +246,15 @@ func (st *statsTask) sort(ctx context.Context) ([]*datapb.FieldBinlog, error) {
 		mlog.Warn(ctx,
 			"sort segment wrong, unable to init segment writer",
 			mlog.FieldTaskID(st.req.GetTaskID()), mlog.Err(err))
-		return nil, err
+		return err
 	}
 
+	closed := false
+	defer func() {
+		if !closed {
+			storage.AbortBinlogWriter(srw)
+		}
+	}()
 	log := mlog.With(
 		mlog.String("clusterID", st.req.GetClusterID()),
 		mlog.FieldTaskID(st.req.GetTaskID()),
@@ -268,7 +268,7 @@ func (st *statsTask) sort(ctx context.Context) ([]*datapb.FieldBinlog, error) {
 		storage.WithStorageConfig(st.req.GetStorageConfig()))
 	if err != nil {
 		log.Warn(ctx, "load deletePKs failed", mlog.Err(err))
-		return nil, err
+		return err
 	}
 
 	entityFilter := compaction.NewEntityFilter(deletePKs, st.req.GetCollectionTtl(), st.currentTime, 0)
@@ -292,6 +292,7 @@ func (st *statsTask) sort(ctx context.Context) ([]*datapb.FieldBinlog, error) {
 	}
 
 	rr, err := storage.NewBinlogRecordReader(ctx, st.req.InsertLogs, st.req.Schema,
+		storage.WithBufferSize(budget.ReadBatchBytes(1)),
 		storage.WithCollectionID(st.req.CollectionID),
 		storage.WithVersion(st.req.StorageVersion),
 		storage.WithDownloader(st.binlogIO.Download),
@@ -299,31 +300,40 @@ func (st *statsTask) sort(ctx context.Context) ([]*datapb.FieldBinlog, error) {
 	)
 	if err != nil {
 		log.Warn(ctx, "error creating insert binlog reader", mlog.Err(err))
-		return nil, err
+		return err
 	}
 	defer rr.Close()
 
 	rrs := []storage.RecordReader{rr}
-	numValidRows, _, err := storage.Sort(st.req.GetBinlogMaxSize(), st.req.GetSchema(), rrs, srw, predicate, []int64{pkField.FieldID})
+	numValidRows, _, err := storage.Sort(uint64(writeBytes), st.req.GetSchema(), rrs, srw, predicate, []int64{pkField.FieldID}, columns.Capture(st.req.GetSchema()))
 	if err != nil {
 		log.Warn(ctx, "sort failed", mlog.FieldTaskID(st.req.GetTaskID()), mlog.Err(err))
-		return nil, err
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if err := srw.Close(); err != nil {
-		return nil, err
+		return err
+	}
+	closed = true
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	binlogs, stats, bm25stats, manifestPath, _ := srw.GetLogs()
 	insertLogs := storage.SortFieldBinlogs(binlogs)
 	if err := binlog.CompressFieldBinlogs(insertLogs); err != nil {
-		return nil, err
+		return err
 	}
-	st.manifestPath = manifestPath
+	build.Rows = int64(numValidRows)
+	build.InsertLogs = insertLogs
+	build.Manifest = manifestPath
 
 	// For V3 segments, register bloom filter and BM25 stats in manifest.
 	// After registration, stats/bm25stats are set to nil so the legacy
 	// binlog-compress path below is skipped for these fields.
-	if st.manifestPath != "" {
+	if build.Manifest != "" {
 		var statEntries []packed.StatEntry
 		if stats != nil {
 			statEntries = append(statEntries, packed.FieldBinlogStatEntry("bloom_filter", stats.GetFieldID(), stats))
@@ -334,11 +344,11 @@ func (st *statsTask) sort(ctx context.Context) ([]*datapb.FieldBinlog, error) {
 
 		if len(statEntries) > 0 {
 			newManifest, err := packed.AddStatsToManifest(
-				st.manifestPath, st.req.GetStorageConfig(), statEntries)
+				build.Manifest, st.req.GetStorageConfig(), statEntries)
 			if err != nil {
-				return nil, merr.Wrap(err, "failed to add stats to manifest")
+				return merr.Wrap(err, "failed to add stats to manifest")
 			}
-			st.manifestPath = newManifest
+			build.Manifest = newManifest
 		}
 		stats = nil
 		bm25stats = nil
@@ -348,7 +358,7 @@ func (st *statsTask) sort(ctx context.Context) ([]*datapb.FieldBinlog, error) {
 	if stats != nil {
 		statsLogs = []*datapb.FieldBinlog{stats}
 		if err := binlog.CompressFieldBinlogs(statsLogs); err != nil {
-			return nil, err
+			return err
 		}
 	}
 
@@ -356,7 +366,7 @@ func (st *statsTask) sort(ctx context.Context) ([]*datapb.FieldBinlog, error) {
 	if len(bm25stats) > 0 {
 		bm25StatsLogs = lo.Values(bm25stats)
 		if err := binlog.CompressFieldBinlogs(bm25StatsLogs); err != nil {
-			return nil, err
+			return err
 		}
 	}
 
@@ -368,7 +378,7 @@ func (st *statsTask) sort(ctx context.Context) ([]*datapb.FieldBinlog, error) {
 		st.req.GetTargetSegmentID(),
 		st.req.GetInsertChannel(),
 		int64(numValidRows), insertLogs, statsLogs, bm25StatsLogs,
-		st.manifestPath)
+		build.Manifest)
 
 	debug.FreeOSMemory()
 	elapse := st.tr.RecordSpan()
@@ -384,76 +394,42 @@ func (st *statsTask) sort(ctx context.Context) ([]*datapb.FieldBinlog, error) {
 		mlog.Int("valid rows", numValidRows),
 		mlog.Duration("elapse", elapse),
 	)
-	return insertLogs, nil
+	return nil
 }
 
 func (st *statsTask) Execute(ctx context.Context) error {
-	// sort segment and check need to do text index.
 	ctx, span := otel.Tracer(typeutil.IndexNodeRole).Start(ctx, fmt.Sprintf("Stats-Execute-%s-%d", st.req.GetClusterID(), st.req.GetTaskID()))
 	defer span.End()
 
-	st.manifestPath = st.req.GetManifestPath()
-	insertLogs := st.req.GetInsertLogs()
-	var err error
-	if st.req.GetSubJobType() == indexpb.StatsSubJob_Sort {
-		insertLogs, err = st.sort(ctx)
-		if err != nil {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	build := st.fieldIndexBuild()
+	job := st.req.GetSubJobType()
+	var columns util.SortedTextColumns
+	if job == indexpb.StatsSubJob_Sort {
+		columns = make(util.SortedTextColumns)
+		defer columns.Release()
+		if err := st.sort(ctx, build, columns); err != nil {
 			return err
 		}
+		if build.Rows == 0 {
+			return nil
+		}
 	}
-
-	if len(insertLogs) == 0 && st.manifestPath == "" {
-		mlog.Info(ctx,
-			"there is no insertBinlogs, skip creating text index")
+	if len(build.InsertLogs) == 0 && build.Manifest == "" {
 		return nil
 	}
-
-	if st.req.GetSubJobType() == indexpb.StatsSubJob_Sort || st.req.GetSubJobType() == indexpb.StatsSubJob_TextIndexJob {
-		err = st.createTextIndex(ctx,
-			st.req.GetStorageConfig(),
-			st.req.GetCollectionID(),
-			st.req.GetPartitionID(),
-			st.req.GetTargetSegmentID(),
-			st.req.GetTaskVersion(),
-			st.req.GetTaskID(),
-			insertLogs)
-		if err != nil {
-			mlog.Warn(ctx,
-				"stats wrong, failed to create text index", mlog.Err(err))
+	if job == indexpb.StatsSubJob_Sort || job == indexpb.StatsSubJob_TextIndexJob {
+		if err := st.createTextIndex(ctx, build, columns); err != nil {
 			return err
 		}
 	}
-	if (st.req.EnableJsonKeyStatsInSort && st.req.GetSubJobType() == indexpb.StatsSubJob_Sort) || st.req.GetSubJobType() == indexpb.StatsSubJob_JsonKeyIndexJob {
-		if !st.req.GetEnableJsonKeyStats() {
-			return nil
-		}
-
-		// for compatibility, we only support json data format version 2 and above after 2.6
-		// for old version, we skip creating json key index
-		if st.req.GetJsonKeyStatsDataFormat() < 2 {
-			mlog.Info(ctx,
-				"json data format version is too old, skip creating json key index", mlog.Int64("data format", st.req.GetJsonKeyStatsDataFormat()))
-			return nil
-		}
-
-		err = st.createJSONKeyStats(ctx,
-			st.req.GetStorageConfig(),
-			st.req.GetCollectionID(),
-			st.req.GetPartitionID(),
-			st.req.GetTargetSegmentID(),
-			st.req.GetTaskVersion(),
-			st.req.GetTaskID(),
-			st.req.GetJsonKeyStatsDataFormat(),
-			insertLogs,
-			st.req.GetJsonStatsMaxShreddingColumns(),
-			st.req.GetJsonStatsShreddingRatioThreshold(),
-			st.req.GetJsonStatsWriteBatchSize())
-		if err != nil {
-			mlog.Warn(ctx, "stats wrong, failed to create json index", mlog.Err(err))
-			return err
-		}
+	buildJSON := job == indexpb.StatsSubJob_JsonKeyIndexJob ||
+		(job == indexpb.StatsSubJob_Sort && st.req.GetEnableJsonKeyStatsInSort())
+	if buildJSON && st.req.GetEnableJsonKeyStats() {
+		return st.createJSONKeyStats(ctx, build)
 	}
-
 	return nil
 }
 
@@ -471,228 +447,54 @@ func (st *statsTask) Reset() {
 	st.pluginContext = nil
 }
 
-func serializeWrite(ctx context.Context, rootPath string, startID int64, writer *compactor.SegmentWriter) (binlogNum int64, kvs map[string][]byte, fieldBinlogs map[int64]*datapb.FieldBinlog, err error) {
-	_, span := otel.Tracer(typeutil.DataNodeRole).Start(ctx, "serializeWrite")
-	defer span.End()
-
-	blobs, tr, err := writer.SerializeYield()
-	if err != nil {
-		return 0, nil, nil, err
+func (st *statsTask) fieldIndexBuild() *util.FieldIndexBuild {
+	req := st.req
+	return &util.FieldIndexBuild{
+		IndexSource: util.IndexSource{
+			StorageVersion: req.GetStorageVersion(),
+			Manifest:       req.GetManifestPath(),
+			InsertLogs:     req.GetInsertLogs(),
+			StorageConfig:  req.GetStorageConfig(),
+			CollectionID:   req.GetCollectionID(),
+			PartitionID:    req.GetPartitionID(),
+			SegmentID:      req.GetTargetSegmentID(),
+			PluginContext:  st.pluginContext,
+		},
+		Schema:         req.GetSchema(),
+		Resources:      req.GetFileResources(),
+		BuildID:        req.GetTaskID(),
+		Version:        req.GetTaskVersion(),
+		Rows:           req.GetNumRows(),
+		ScalarVersion:  req.GetCurrentScalarIndexVersion(),
+		MemoryBytes:    st.resource.Memory,
+		ReadBasisBytes: req.GetReadBasisBytes(),
 	}
-
-	binlogNum = int64(len(blobs))
-	kvs = make(map[string][]byte)
-	fieldBinlogs = make(map[int64]*datapb.FieldBinlog)
-	for i := range blobs {
-		// Blob Key is generated by Serialize from int64 fieldID in collection schema, which won't raise error in ParseInt
-		fID, _ := strconv.ParseInt(blobs[i].GetKey(), 10, 64)
-		key, _ := binlog.BuildLogPathWithRootPath(rootPath, storage.InsertBinlog, writer.GetCollectionID(), writer.GetPartitionID(), writer.GetSegmentID(), fID, startID+int64(i))
-
-		kvs[key] = blobs[i].GetValue()
-		fieldBinlogs[fID] = &datapb.FieldBinlog{
-			FieldID: fID,
-			Binlogs: []*datapb.Binlog{
-				{
-					LogSize:       int64(len(blobs[i].GetValue())),
-					MemorySize:    blobs[i].GetMemorySize(),
-					LogPath:       key,
-					EntriesNum:    blobs[i].RowNum,
-					TimestampFrom: tr.GetMinTimestamp(),
-					TimestampTo:   tr.GetMaxTimestamp(),
-				},
-			},
-		}
-	}
-
-	return
 }
 
-func ParseStorageConfig(s *indexpb.StorageConfig) (*indexcgopb.StorageConfig, error) {
-	bs, err := proto.Marshal(s)
-	if err != nil {
-		return nil, err
-	}
-	res := &indexcgopb.StorageConfig{}
-	err = proto.Unmarshal(bs, res)
-	return res, err
+// Sort owns the new output manifest. Standalone jobs with manifest deltas
+// leave the transaction to DataCoord so it can rebase on the latest version.
+func (st *statsTask) commitsStats(build *util.FieldIndexBuild) bool {
+	return build.Manifest != "" && (!st.req.GetEnableManifestDelta() || st.req.GetSubJobType() == indexpb.StatsSubJob_Sort)
 }
 
-func (st *statsTask) createTextIndex(ctx context.Context,
-	storageConfig *indexpb.StorageConfig,
-	collectionID int64,
-	partitionID int64,
-	segmentID int64,
-	version int64,
-	taskID int64,
-	insertBinlogs []*datapb.FieldBinlog,
-) error {
-	log := mlog.With(
-		mlog.String("clusterID", st.req.GetClusterID()),
-		mlog.FieldTaskID(st.req.GetTaskID()),
-		mlog.FieldCollectionID(st.req.GetCollectionID()),
-		mlog.FieldPartitionID(st.req.GetPartitionID()),
-		mlog.FieldSegmentID(st.req.GetSegmentID()),
-		mlog.Int64("storageVersion", st.req.GetStorageVersion()),
-	)
-
-	fieldBinlogs := lo.GroupBy(insertBinlogs, func(binlog *datapb.FieldBinlog) int64 {
-		return binlog.GetFieldID()
-	})
-
-	getInsertFiles := func(fieldID int64, enableNull bool) ([]string, error) {
-		if st.req.GetStorageVersion() == storage.StorageV2 || st.req.GetStorageVersion() == storage.StorageV3 {
-			return []string{}, nil
-		}
-		binlogs, ok := fieldBinlogs[fieldID]
-		if !ok && !enableNull {
-			return nil, merr.WrapErrDataIntegrityMsg("field binlog not found for field %d", fieldID)
-		}
-		result := make([]string, 0, len(binlogs))
-		for _, binlog := range binlogs {
-			for _, file := range binlog.GetBinlogs() {
-				result = append(result, metautil.BuildInsertLogPath(storageConfig.GetRootPath(), collectionID, partitionID, segmentID, fieldID, file.GetLogID()))
-			}
-		}
-		return result, nil
-	}
-
-	textFields := lo.Filter(typeutil.GetAllFieldSchemas(st.req.GetSchema()), func(field *schemapb.FieldSchema, _ int) bool {
-		return typeutil.IsTextMatchEnabled(field)
-	})
-	structSources, err := util.StructTextIndexSources(ctx, st.req.GetSchema(), util.TextIndexSource{
-		StorageVersion: st.req.GetStorageVersion(), Manifest: st.manifestPath, InsertLogs: insertBinlogs,
-		StorageConfig: storageConfig, CollectionID: collectionID, PartitionID: partitionID, SegmentID: segmentID,
-		PluginContext: st.pluginContext,
-	})
+func (st *statsTask) createTextIndex(ctx context.Context, build *util.FieldIndexBuild, columns util.SortedTextColumns) error {
+	req := st.req
+	textIndexLogs, err := build.BuildText(ctx, st.cm, util.TextIndexFields(req.GetSchema()), columns)
 	if err != nil {
 		return err
 	}
-	newStorageConfig, err := ParseStorageConfig(storageConfig)
-	if err != nil {
-		return err
-	}
-
-	// Concurrent create text index for all match-enabled fields
-	var (
-		mu            sync.Mutex
-		textIndexLogs = make(map[int64]*datapb.TextIndexStats)
-	)
-	baseManifest := st.req.GetManifestPath()
-
-	eg, egCtx := errgroup.WithContext(ctx)
-
-	var analyzerExtraInfo string
-	if len(st.req.GetFileResources()) > 0 && fileresource.GlobalFileManager.Mode() == fileresource.RefMode {
-		err := fileresource.GlobalFileManager.Download(ctx, st.cm, st.req.GetFileResources()...)
-		if err != nil {
-			return err
-		}
-		defer fileresource.GlobalFileManager.Release(st.req.GetFileResources()...)
-		analyzerExtraInfo, err = analyzer.BuildExtraResourceInfo(st.req.GetStorageConfig().GetRootPath(), st.req.GetFileResources())
-		if err != nil {
-			return err
-		}
-	}
-
-	for _, field := range textFields {
-		field := field
-		log.Info(ctx, "field enable match, ready to create text index", mlog.Int64("field id", field.GetFieldID()))
-
-		eg.Go(func() error {
-			var files []string
-			if structSources[field.GetFieldID()] == nil {
-				var err error
-				files, err = getInsertFiles(field.GetFieldID(), field.GetNullable())
-				if err != nil {
-					return err
-				}
-			}
-
-			req := proto.Clone(st.req).(*workerpb.CreateStatsRequest)
-			req.InsertLogs = insertBinlogs
-			req.ManifestPath = st.manifestPath
-			statsBasePath, err := computeStatsBasePath(req, st.manifestPath, "text_index", field.GetFieldID())
-			if err != nil {
-				return err
-			}
-			buildIndexParams := buildIndexParams(req, files, field, newStorageConfig, nil, statsBasePath, st.pluginContext)
-			buildIndexParams.StructTextSource = structSources[field.GetFieldID()]
-			buildIndexParams.IndexParams = []*commonpb.KeyValuePair{
-				{Key: "index_type", Value: "INVERTED"},
-				{Key: "is_text_match", Value: "true"},
-			}
-
-			// set analyzer extra info
-			if len(analyzerExtraInfo) > 0 {
-				buildIndexParams.AnalyzerExtraInfo = analyzerExtraInfo
-			}
-
-			index, err := indexcgowrapper.CreateIndex(egCtx, buildIndexParams)
-			if err != nil {
-				return err
-			}
-			defer index.Delete()
-
-			indexStats, err := index.UpLoad()
-			if err != nil {
-				return err
-			}
-
-			uploaded := make(map[string]int64)
-			for _, info := range indexStats.GetSerializedIndexInfos() {
-				uploaded[info.FileName] = info.FileSize
-			}
-			// TextMatch upload returns relative filenames. Store full paths in
-			// metadata/task results for mixed-version compatibility.
-			statsFiles := metautil.BuildStatsFilePaths(statsBasePath, lo.Keys(uploaded))
-
-			mu.Lock()
-			totalSize := lo.SumBy(lo.Values(uploaded), func(fileSize int64) int64 { return fileSize })
-			textIndexLogs[field.GetFieldID()] = &datapb.TextIndexStats{
-				FieldID:                   field.GetFieldID(),
-				Version:                   version,
-				BuildID:                   taskID,
-				Files:                     statsFiles,
-				LogSize:                   totalSize,
-				MemorySize:                totalSize,
-				CurrentScalarIndexVersion: common.ClampScalarIndexVersion(st.req.GetCurrentScalarIndexVersion()),
-			}
-			mu.Unlock()
-
-			log.Info(ctx, "field enable match, create text index done",
-				mlog.Int64("targetSegmentID", st.req.GetTargetSegmentID()),
-				mlog.Int64("field id", field.GetFieldID()),
-				mlog.Strings("files", statsFiles),
-			)
-			return nil
-		})
-	}
-
-	if err := eg.Wait(); err != nil {
-		return err
-	}
-
-	// The Sort sub-job bakes text index stats into the freshly written target-segment
-	// manifest inline, as do requests from legacy coordinators. An opted-in
-	// standalone TextIndexJob ships textIndexLogs to
-	// DataCoord, which runs the manifest transaction itself (CommitSegmentManifest,
-	// rebased onto the segment's current manifest); baking here would commit against a
-	// base that may already be stale, so the worker skips it. TextStatsLogs carries
-	// full object keys either way; the loon transaction stores the manifest-relative
-	// representation at commit time.
-	if (!st.req.GetEnableManifestDelta() || st.req.GetSubJobType() == indexpb.StatsSubJob_Sort) && st.manifestPath != "" && len(textIndexLogs) > 0 {
+	baseManifest := req.GetManifestPath()
+	if st.commitsStats(build) && len(textIndexLogs) > 0 {
 		statEntries := packed.TextIndexStatEntries(textIndexLogs, st.req.GetCurrentScalarIndexVersion())
 		newManifest, err := packed.AddStatsToManifest(
-			st.manifestPath, st.req.GetStorageConfig(), statEntries)
+			build.Manifest, st.req.GetStorageConfig(), statEntries)
 		if err != nil {
 			return merr.Wrap(err, "failed to add text index stats to manifest")
 		}
-		st.manifestPath = newManifest
-		// Dual-write: keep textIndexLogs populated so it is stored in segment metadata as a
-		// placeholder. This prevents stats_inspector from re-triggering TextIndexJob for V3
-		// segments that already have text index stats in the manifest.
+		build.Manifest = newManifest
 	}
 
+	// Keep the segment metadata populated so older coordinators see the index.
 	st.manager.StoreStatsTextIndexResult(st.req.GetClusterID(),
 		st.req.GetTaskID(),
 		st.info,
@@ -702,178 +504,92 @@ func (st *statsTask) createTextIndex(ctx context.Context,
 		st.req.GetInsertChannel(),
 		textIndexLogs,
 		baseManifest,
-		st.manifestPath)
+		build.Manifest)
 	totalElapse := st.tr.RecordSpan()
-	log.Info(ctx, "create text index done",
+	mlog.Info(ctx, "create text index done",
 		mlog.Int64("target segmentID", st.req.GetTargetSegmentID()),
 		mlog.Duration("total elapse", totalElapse),
 	)
 	return nil
 }
 
-func (st *statsTask) createJSONKeyStats(ctx context.Context,
-	storageConfig *indexpb.StorageConfig,
-	collectionID int64,
-	partitionID int64,
-	segmentID int64,
-	version int64,
-	taskID int64,
-	jsonKeyStatsDataFormat int64,
-	insertBinlogs []*datapb.FieldBinlog,
-	jsonStatsMaxShreddingColumns int64,
-	jsonStatsShreddingRatioThreshold float64,
-	jsonStatsWriteBatchSize int64,
-) error {
-	log := mlog.With(
-		mlog.String("clusterID", st.req.GetClusterID()),
-		mlog.FieldTaskID(st.req.GetTaskID()),
-		mlog.Int64("version", version),
-		mlog.FieldCollectionID(st.req.GetCollectionID()),
-		mlog.FieldPartitionID(st.req.GetPartitionID()),
-		mlog.FieldSegmentID(st.req.GetSegmentID()),
-		mlog.Any("statsJobType", st.req.GetSubJobType()),
-		mlog.Int64("jsonKeyStatsDataFormat", jsonKeyStatsDataFormat),
-		mlog.Int64("jsonStatsMaxShreddingColumns", jsonStatsMaxShreddingColumns),
-		mlog.Float64("jsonStatsShreddingRatioThreshold", jsonStatsShreddingRatioThreshold),
-		mlog.Int64("jsonStatsWriteBatchSize", jsonStatsWriteBatchSize),
-	)
-
-	if jsonKeyStatsDataFormat != common.JSONStatsDataFormatVersion {
-		log.Warn(ctx, "create json key index failed dataformat invalid", mlog.Int64("dataformat version", jsonKeyStatsDataFormat),
-			mlog.Int64("code version", common.JSONStatsDataFormatVersion))
+func (st *statsTask) createJSONKeyStats(ctx context.Context, build *util.FieldIndexBuild) error {
+	req := st.req
+	if req.GetJsonKeyStatsDataFormat() != common.JSONStatsDataFormatVersion {
+		mlog.Warn(ctx, "unsupported JSON statistics format", mlog.Int64("version", req.GetJsonKeyStatsDataFormat()))
 		return nil
 	}
-
-	fieldBinlogs := lo.GroupBy(insertBinlogs, func(binlog *datapb.FieldBinlog) int64 {
-		return binlog.GetFieldID()
+	baseManifest := req.GetManifestPath()
+	fields := lo.Filter(req.GetSchema().GetFields(), func(field *schemapb.FieldSchema, _ int) bool {
+		return typeutil.CreateFieldSchemaHelper(field).EnableJSONKeyStatsIndex()
 	})
-
-	getInsertFiles := func(fieldID int64, enableNull bool) ([]string, error) {
-		if st.req.GetStorageVersion() == storage.StorageV2 || st.req.GetStorageVersion() == storage.StorageV3 {
-			return []string{}, nil
-		}
-		binlogs, ok := fieldBinlogs[fieldID]
-		if !ok && !enableNull {
-			return nil, merr.WrapErrDataIntegrityMsg("field binlog not found for field %d", fieldID)
-		}
-		result := make([]string, 0, len(binlogs))
-		for _, binlog := range binlogs {
-			for _, file := range binlog.GetBinlogs() {
-				result = append(result, metautil.BuildInsertLogPath(storageConfig.GetRootPath(), collectionID, partitionID, segmentID, fieldID, file.GetLogID()))
-			}
-		}
-		return result, nil
-	}
-
-	newStorageConfig, err := ParseStorageConfig(storageConfig)
+	requests, err := build.Requests(ctx, fields, nil)
 	if err != nil {
 		return err
 	}
-
-	// Concurrent create JSON key index for all enabled fields
-	var (
-		mu                sync.Mutex
-		jsonKeyIndexStats = make(map[int64]*datapb.JsonKeyStats)
-	)
-	baseManifest := st.req.GetManifestPath()
-
-	eg, egCtx := errgroup.WithContext(ctx)
-
-	for _, field := range st.req.GetSchema().GetFields() {
-		field := field
-		h := typeutil.CreateFieldSchemaHelper(field)
-		if !h.EnableJSONKeyStatsIndex() {
-			continue
+	results := make([]*datapb.JsonKeyStats, len(requests))
+	group, buildCtx := errgroup.WithContext(ctx)
+	group.SetLimit(taskcost.DictionaryConcurrency(st.resource.Memory, len(fields)))
+	for i, info := range requests {
+		if buildCtx.Err() != nil {
+			break
 		}
-		log.Info(ctx, "field enable json key index, ready to create json key index", mlog.Int64("field id", field.GetFieldID()))
-
-		eg.Go(func() error {
-			files, err := getInsertFiles(field.GetFieldID(), field.GetNullable())
+		info.JsonStatsMaxShreddingColumns = req.GetJsonStatsMaxShreddingColumns()
+		info.JsonStatsShreddingRatioThreshold = req.GetJsonStatsShreddingRatioThreshold()
+		info.JsonStatsWriteBatchSize = req.GetJsonStatsWriteBatchSize()
+		group.Go(func() error {
+			if err := buildCtx.Err(); err != nil {
+				return err
+			}
+			result, err := indexcgowrapper.CreateJSONKeyStats(buildCtx, info)
 			if err != nil {
 				return err
 			}
-
-			req := proto.Clone(st.req).(*workerpb.CreateStatsRequest)
-			req.InsertLogs = insertBinlogs
-			req.ManifestPath = st.manifestPath
-			options := &BuildIndexOptions{
-				JSONStatsMaxShreddingColumns: jsonStatsMaxShreddingColumns,
-				JSONStatsShreddingRatio:      jsonStatsShreddingRatioThreshold,
-				JSONStatsWriteBatchSize:      jsonStatsWriteBatchSize,
+			var size int64
+			for _, n := range result.Files {
+				size += n
 			}
-			statsBasePath, err := computeStatsBasePath(req, st.manifestPath, "json_stats", field.GetFieldID())
-			if err != nil {
-				return err
+			results[i] = &datapb.JsonKeyStats{
+				FieldID:                info.GetFieldSchema().GetFieldID(),
+				Version:                info.GetIndexVersion(),
+				BuildID:                info.GetBuildID(),
+				Files:                  lo.Keys(result.Files),
+				JsonKeyStatsDataFormat: req.GetJsonKeyStatsDataFormat(),
+				MemorySize:             result.MemSize,
+				LogSize:                size,
 			}
-			buildIndexParams := buildIndexParams(req, files, field, newStorageConfig, options, statsBasePath, st.pluginContext)
-
-			statsResult, err := indexcgowrapper.CreateJSONKeyStats(egCtx, buildIndexParams)
-			if err != nil {
-				return err
-			}
-
-			// calculate log size (disk size) from file sizes
-			var logSize int64
-			for _, fileSize := range statsResult.Files {
-				logSize += fileSize
-			}
-
-			mu.Lock()
-			jsonKeyIndexStats[field.GetFieldID()] = &datapb.JsonKeyStats{
-				FieldID:                field.GetFieldID(),
-				Version:                version,
-				BuildID:                taskID,
-				Files:                  lo.Keys(statsResult.Files),
-				JsonKeyStatsDataFormat: jsonKeyStatsDataFormat,
-				MemorySize:             statsResult.MemSize,
-				LogSize:                logSize,
-			}
-			mu.Unlock()
-
-			log.Info(ctx, "field enable json key index, create json key index done",
-				mlog.Int64("field id", field.GetFieldID()),
-				mlog.Strings("files", lo.Keys(statsResult.Files)),
-				mlog.Int64("memorySize", statsResult.MemSize),
-				mlog.Int64("logSize", logSize),
-			)
 			return nil
 		})
 	}
-
-	if err := eg.Wait(); err != nil {
+	if err := group.Wait(); err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	jsonKeyIndexStats := make(map[int64]*datapb.JsonKeyStats, len(results))
+	for _, stats := range results {
+		jsonKeyIndexStats[stats.GetFieldID()] = stats
+	}
 
-	// The Sort sub-job bakes JSON key stats into the freshly written target-segment
-	// manifest inline, as do requests from legacy coordinators. An opted-in
-	// standalone JsonKeyIndexJob ships jsonKeyIndexStats to
-	// DataCoord, which runs the manifest transaction itself (CommitSegmentManifest,
-	// rebased onto the segment's current manifest) and reconstructs the absolute paths
-	// there; baking here would commit against a possibly stale base, so the worker skips it.
-	// C++ Upload() returns relative paths; convert to absolute by prepending basePath
-	// before registering with manifest (loon library expects absolute paths).
-	// Use a separate copy for manifest so the original stats retain relative paths
-	// for dual-write to etcd (etcd stores relative paths, reconstructed on read).
-	if (!st.req.GetEnableManifestDelta() || st.req.GetSubJobType() == indexpb.StatsSubJob_Sort) && st.manifestPath != "" && len(jsonKeyIndexStats) > 0 {
+	// Keep relative paths in segment metadata. The manifest transaction
+	// takes absolute paths, so rewrite only its private copy.
+	if st.commitsStats(build) && len(jsonKeyIndexStats) > 0 {
 		manifestStats := make(map[int64]*datapb.JsonKeyStats, len(jsonKeyIndexStats))
-		for fieldID, stats := range jsonKeyIndexStats {
+		for i, stats := range results {
 			cloned := proto.Clone(stats).(*datapb.JsonKeyStats)
-			basePath, err := computeStatsBasePath(st.req, st.manifestPath, "json_stats", stats.GetFieldID())
-			if err != nil {
-				return err
+			for j, file := range cloned.GetFiles() {
+				cloned.Files[j] = requests[i].GetStatsBasePath() + "/" + file
 			}
-			for i, f := range cloned.GetFiles() {
-				cloned.Files[i] = basePath + "/" + f
-			}
-			manifestStats[fieldID] = cloned
+			manifestStats[stats.GetFieldID()] = cloned
 		}
 		statEntries := packed.JSONKeyStatEntries(manifestStats)
 		newManifest, err := packed.AddStatsToManifest(
-			st.manifestPath, st.req.GetStorageConfig(), statEntries)
+			build.Manifest, st.req.GetStorageConfig(), statEntries)
 		if err != nil {
 			return merr.Wrap(err, "failed to add JSON key stats to manifest")
 		}
-		st.manifestPath = newManifest
+		build.Manifest = newManifest
 		// Dual-write: keep jsonKeyIndexStats populated so it is stored in segment metadata as a
 		// placeholder. This prevents stats_inspector from re-triggering JsonKeyIndexJob for V3
 		// segments that already have JSON key stats in the manifest.
@@ -890,90 +606,11 @@ func (st *statsTask) createJSONKeyStats(ctx context.Context,
 		st.req.GetInsertChannel(),
 		jsonKeyIndexStats,
 		baseManifest,
-		st.manifestPath)
+		build.Manifest)
 
 	metrics.DataNodeBuildJSONStatsLatency.WithLabelValues(strconv.FormatInt(paramtable.GetNodeID(), 10)).Observe(totalElapse.Seconds())
-	log.Info(ctx, "create json key index done",
+	mlog.Info(ctx, "create json key index done",
 		mlog.Int64("target segmentID", st.req.GetTargetSegmentID()),
 		mlog.Duration("total elapse", totalElapse))
 	return nil
-}
-
-// computeStatsBasePath computes the remote base path for stats files.
-// V2 segments use the traditional top-level directory paths (text_log/, json_stats/).
-// V3 segments use basePath/_stats/{type}.{fieldID} under the segment's manifest base path.
-func computeStatsBasePath(req *workerpb.CreateStatsRequest, manifestPath string, statsType string, fieldID int64) (string, error) {
-	if req.GetStorageVersion() == storage.StorageV3 {
-		basePath, _, err := packed.UnmarshalManifestPath(manifestPath)
-		if err != nil {
-			return "", merr.Wrapf(err, "failed to unmarshal manifest path for %s basePath", statsType)
-		}
-		return fmt.Sprintf("%s/_stats/%s.%d", basePath, statsType, fieldID), nil
-	}
-	// V2: compute traditional path
-	rootPath := req.GetStorageConfig().GetRootPath()
-	switch statsType {
-	case "text_index":
-		return metautil.BuildTextIndexPrefix(rootPath,
-			req.GetTaskID(), req.GetTaskVersion(),
-			req.GetCollectionID(), req.GetPartitionID(), req.GetTargetSegmentID(), fieldID), nil
-	case "json_stats":
-		return metautil.BuildJSONKeyStatsPrefix(rootPath, common.JSONStatsDataFormatVersion,
-			req.GetTaskID(), req.GetTaskVersion(),
-			req.GetCollectionID(), req.GetPartitionID(), req.GetTargetSegmentID(), fieldID), nil
-	}
-	return "", merr.WrapErrParameterInvalidMsg("unknown stats type: %s", statsType)
-}
-
-func buildIndexParams(
-	req *workerpb.CreateStatsRequest,
-	files []string,
-	field *schemapb.FieldSchema,
-	storageConfig *indexcgopb.StorageConfig,
-	options *BuildIndexOptions,
-	statsBasePath string,
-	pluginContext *indexcgopb.StoragePluginContext,
-) *indexcgopb.BuildIndexInfo {
-	if options == nil {
-		options = &BuildIndexOptions{}
-	}
-
-	params := &indexcgopb.BuildIndexInfo{
-		BuildID:                          req.GetTaskID(),
-		CollectionID:                     req.GetCollectionID(),
-		PartitionID:                      req.GetPartitionID(),
-		SegmentID:                        req.GetTargetSegmentID(),
-		IndexVersion:                     req.GetTaskVersion(),
-		NumRows:                          req.GetNumRows(),
-		InsertFiles:                      files,
-		FieldSchema:                      field,
-		StorageConfig:                    storageConfig,
-		CurrentScalarIndexVersion:        common.ClampScalarIndexVersion(req.GetCurrentScalarIndexVersion()),
-		StorageVersion:                   req.GetStorageVersion(),
-		JsonStatsMaxShreddingColumns:     options.JSONStatsMaxShreddingColumns,
-		JsonStatsShreddingRatioThreshold: options.JSONStatsShreddingRatio,
-		JsonStatsWriteBatchSize:          options.JSONStatsWriteBatchSize,
-		Manifest:                         req.GetManifestPath(),
-		StatsBasePath:                    statsBasePath,
-	}
-	if pluginContext != nil {
-		params.StoragePluginContext = pluginContext
-	}
-
-	if req.GetStorageVersion() == storage.StorageV2 || req.GetStorageVersion() == storage.StorageV3 {
-		params.SegmentInsertFiles = util.GetSegmentInsertFiles(
-			req.GetInsertLogs(),
-			req.GetStorageConfig(),
-			req.GetCollectionID(),
-			req.GetPartitionID(),
-			req.GetTargetSegmentID(),
-		)
-		if schema := req.GetSchema(); schema != nil {
-			params.ExternalSource = schema.GetExternalSource()
-			params.ExternalSpec = schema.GetExternalSpec()
-		}
-		mlog.Info(context.TODO(), "build index params", mlog.Any("segment insert files", params.SegmentInsertFiles))
-	}
-
-	return params
 }

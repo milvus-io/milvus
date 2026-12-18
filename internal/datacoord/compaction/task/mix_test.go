@@ -17,6 +17,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -33,13 +34,13 @@ type MixCompactionTaskSuite struct {
 	suite.Suite
 
 	mockMeta           *MockCompactionMeta
-	mockCatalog        *mocks.DataCoordCatalog
+	mockCatalog        *mocks.GenericCatalog
 	compactionTaskMeta *CompactionTaskMeta
 }
 
 func (s *MixCompactionTaskSuite) SetupTest() {
 	s.mockMeta = newTestCompactionMeta(s.T())
-	s.mockCatalog = mocks.NewDataCoordCatalog(s.T())
+	s.mockCatalog = mocks.NewGenericCatalog(s.T())
 	s.compactionTaskMeta = NewCompactionTaskMetaOverCatalog(s.mockCatalog)
 }
 
@@ -53,10 +54,12 @@ func (s *MixCompactionTaskSuite) TestProcessRefreshPlan_NormalMix() {
 			InsertChannel: channel,
 			State:         commonpb.SegmentState_Flushed,
 			Binlogs:       binLogs,
+			Stats:         &datapb.Statistics{InsertBinlogSize: 32 << 20},
 		}}
 	}).Times(2)
 	task := NewMixCompactionTask(&datapb.CompactionTask{
 		PlanID:         1,
+		MaxSize:        1 << 30,
 		TriggerID:      19530,
 		CollectionID:   1,
 		PartitionID:    10,
@@ -73,6 +76,8 @@ func (s *MixCompactionTaskSuite) TestProcessRefreshPlan_NormalMix() {
 	plan, err := task.BuildCompactionRequest()
 	s.Require().NoError(err)
 
+	s.EqualValues(1<<30, plan.GetMaxSize())
+	s.EqualValues(64<<20, plan.GetReadBasisBytes())
 	s.Equal(2, len(plan.GetSegmentBinlogs()))
 	segIDs := lo.Map(plan.GetSegmentBinlogs(), func(b *datapb.CompactionSegmentBinlogs, _ int) int64 {
 		return b.GetSegmentID()
@@ -357,7 +362,7 @@ func (s *MixCompactionTaskSuite) TestQueryTaskOnWorker() {
 		NodeID:    111,
 	}, nil, s.mockMeta, s.compactionTaskMeta, index.NewTestVersionManager())
 
-	s.mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil)
+	s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil)
 	cluster.EXPECT().QueryCompaction(mock.Anything, mock.Anything).Return(
 		&datapb.CompactionPlanResult{PlanID: 1, State: datapb.CompactionTaskState_timeout}, nil).Once()
 

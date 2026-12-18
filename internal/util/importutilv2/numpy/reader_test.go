@@ -779,3 +779,54 @@ func TestNumpyNullableStructImport(t *testing.T) {
 	_, err = reader.Read()
 	assert.ErrorIs(t, err, io.EOF)
 }
+
+// The declared varchar width limits a decode step, but short strings should
+// share a batch. The vector is generated after reading and still uses space.
+func (suite *ReaderSuite) TestReadBatchesByDecodedSize() {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
+		{
+			FieldID: 101, Name: "text", DataType: schemapb.DataType_VarChar, Nullable: true,
+			TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "65535"}},
+		},
+		{
+			FieldID: 102, Name: "vec", DataType: schemapb.DataType_FloatVector, IsFunctionOutput: true,
+			TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "1536"}},
+		},
+	}}
+	cm := mocks.NewChunkManager(suite.T())
+	pk, err := createReader(&storage.Int64FieldData{Data: []int64{1, 2, 3}}, schemapb.DataType_Int64)
+	suite.Require().NoError(err)
+	text, err := createReader(&storage.StringFieldData{Data: []string{"a", "b", "c"}}, schemapb.DataType_VarChar)
+	suite.Require().NoError(err)
+	cm.EXPECT().Reader(mock.Anything, "pk.npy").Return(importcommon.CustomMockReader(pk), nil)
+	cm.EXPECT().Reader(mock.Anything, "text.npy").Return(importcommon.CustomMockReader(text), nil)
+	r, err := NewReader(context.Background(), cm, schema, []string{"pk.npy", "text.npy"}, 10<<10)
+	suite.Require().NoError(err)
+	defer r.Close()
+	for _, keys := range [][]int64{{1, 2}, {3}} {
+		data, err := r.Read()
+		suite.Require().NoError(err)
+		suite.Equal(keys, data.Data[100].(*storage.Int64FieldData).Data)
+		col := data.Data[101].(*storage.StringFieldData)
+		suite.Len(col.ValidData, len(keys))
+		suite.NotContains(data.Data, int64(102))
+	}
+	_, err = r.Read()
+	suite.ErrorIs(err, io.EOF)
+}
+
+func (suite *ReaderSuite) TestMismatchedRowCounts() {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
+		{FieldID: 101, Name: "value", DataType: schemapb.DataType_Int64},
+	}}
+	cm := mocks.NewChunkManager(suite.T())
+	for name, values := range map[string][]int64{"pk.npy": {1, 2}, "value.npy": {10}} {
+		file, err := createReader(&storage.Int64FieldData{Data: values}, schemapb.DataType_Int64)
+		suite.Require().NoError(err)
+		cm.EXPECT().Reader(mock.Anything, name).Return(importcommon.CustomMockReader(file), nil)
+	}
+	_, err := NewReader(context.Background(), cm, schema, []string{"pk.npy", "value.npy"}, 1024)
+	suite.ErrorContains(err, "rows, expected")
+}

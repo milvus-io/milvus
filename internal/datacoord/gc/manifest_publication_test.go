@@ -38,7 +38,7 @@ func TestGarbageCollector_RefreshManifestAfterTaskCompletion(t *testing.T) {
 			ctx := context.Background()
 			meta.WithSegmentIndexManifestWrites(t, true)
 			store := meta.NewFakeManifestStore(t)
-			catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+			catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 			m, mDomains := snapshot.BootMetaForRestartWithSnapshot(t, catalog, meta.RestartCollID)
 			index.SeedRestartTask(t, m, mDomains.IndexMeta)
 			if previouslyMarked {

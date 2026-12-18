@@ -55,8 +55,7 @@ func (d *diskUsageFetcher) GetDiskUsage() (int64, error) {
 }
 
 // A scan retires only reservations released before it began.
-func (loader *segmentLoader) refreshDiskUsage(measure func(string) (int64, error)) {
-	d := loader.duf
+func (d *diskUsageFetcher) refresh(pacer *segmentLoadPacer, measure func(string) (int64, error)) {
 	request := d.scanRequests.Inc()
 	d.scanMu.Lock()
 	defer d.scanMu.Unlock()
@@ -68,18 +67,18 @@ func (loader *segmentLoader) refreshDiskUsage(measure func(string) (int64, error
 	}
 	d.coveredRequests = d.scanRequests.Load()
 
-	loader.mut.Lock()
-	covered := loader.pendingDiskReservationBytes
-	loader.mut.Unlock()
+	pacer.mu.Lock()
+	covered := pacer.pendingDiskReservationBytes
+	pacer.mu.Unlock()
 
 	diskUsage, err := measure(d.path)
-	loader.mut.Lock()
+	pacer.mu.Lock()
 	if err == nil {
 		d.usage.Store(diskUsage)
-		loader.pendingDiskReservationBytes -= covered
+		pacer.pendingDiskReservationBytes -= covered
 	}
 	d.err.Store(err)
-	loader.mut.Unlock()
+	pacer.mu.Unlock()
 
 	if err != nil {
 		mlog.Warn(d.ctx, "failed to get disk usage", mlog.Err(err))
@@ -90,18 +89,18 @@ func (loader *segmentLoader) refreshDiskUsage(measure func(string) (int64, error
 	mlog.RatedInfo(d.ctx, rate.Limit(300), "querynode disk usage", mlog.Int64("size", diskUsage), mlog.FieldNodeID(paramtable.GetNodeID()))
 }
 
-func (loader *segmentLoader) startDiskUsageFetcher() {
-	loader.refreshDiskUsage(segcore.GetLocalUsedSize) // Synchronously fetch once before starting.
+func (d *diskUsageFetcher) Start(pacer *segmentLoadPacer) {
+	d.refresh(pacer, segcore.GetLocalUsedSize) // Synchronously fetch once before starting.
 
 	interval := paramtable.Get().QueryNodeCfg.DiskSizeFetchInterval.GetAsDuration(time.Second)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
-		case <-loader.duf.ctx.Done():
+		case <-d.ctx.Done():
 			return
 		case <-ticker.C:
-			loader.refreshDiskUsage(segcore.GetLocalUsedSize)
+			d.refresh(pacer, segcore.GetLocalUsedSize)
 			// apply dynamic update only when changed
 			newInterval := paramtable.Get().QueryNodeCfg.DiskSizeFetchInterval.GetAsDuration(time.Second)
 			if newInterval != interval {

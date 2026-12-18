@@ -140,6 +140,12 @@ LocalFileIOPool::GetExecutor() const {
     return folly::getKeepAliveToken(executor_.get());
 }
 
+size_t
+LocalFileIOPool::GetWorkerCount() const {
+    std::lock_guard lock(executor_mutex_);
+    return executor_ == nullptr ? 0 : executor_->numThreads();
+}
+
 LocalFileIOPool::~LocalFileIOPool() {
     std::shared_ptr<Executor> executor;
     {

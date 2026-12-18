@@ -26,6 +26,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/dataview"
+	"github.com/milvus-io/milvus/internal/metastore"
 	datacoordkv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -43,7 +44,7 @@ func TestDataViewAdapterRequiresInitializedManager(t *testing.T) {
 func TestCreateCollectionDataViewPreservesSchemaVersion(t *testing.T) {
 	for _, version := range []int32{0, 7} {
 		t.Run(strconv.Itoa(int(version)), func(t *testing.T) {
-			catalog := datacoordkv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+			catalog := datacoordkv.NewCatalog(meta.NewMetaMemoryKV(), "")
 			manager := recoverCreationTestDataViews(t, catalog)
 			server := &Server{dataViewManager: manager}
 			result := dataViewCreationResult(version)
@@ -74,7 +75,7 @@ func TestCreateCollectionDataViewPreservesSchemaVersion(t *testing.T) {
 }
 
 func TestCreateCollectionDataViewLegacyZeroVersion(t *testing.T) {
-	manager := recoverCreationTestDataViews(t, datacoordkv.NewCatalog(meta.NewMetaMemoryKV(), "", ""))
+	manager := recoverCreationTestDataViews(t, datacoordkv.NewCatalog(meta.NewMetaMemoryKV(), ""))
 	server := &Server{dataViewManager: manager}
 	_, err := server.CreateCollectionDataView(t.Context(), 1, []string{"v1"})
 	require.NoError(t, err)
@@ -99,7 +100,7 @@ func dataViewCreationResult(version int32) message.BroadcastResultCreateCollecti
 	}
 }
 
-func recoverCreationTestDataViews(t *testing.T, catalog dataview.Catalog) dataview.Manager {
+func recoverCreationTestDataViews(t *testing.T, catalog metastore.GenericCatalog) dataview.Manager {
 	t.Helper()
 	manager, err := dataview.RecoverManager(t.Context(), catalog, func(context.Context, int64) (bool, error) {
 		return true, nil

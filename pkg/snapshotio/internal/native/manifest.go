@@ -247,9 +247,12 @@ func inventory(manifestPath string, manifest *C.LoonManifest) (*ManifestFiles, e
 			return nil, merr.WrapErrDataIntegrityMsg("manifest has empty LOB path")
 		}
 		files.LobFiles = append(files.LobFiles, LobFileInfo{
-			Path:    C.GoString(lob.path),
-			FieldID: int64(lob.field_id), TotalRows: int64(lob.total_rows),
-			ValidRows: int64(lob.valid_rows), FileSizeBytes: int64(lob.file_size_bytes),
+			Path:          C.GoString(lob.path),
+			FieldID:       int64(lob.field_id),
+			TotalRows:     int64(lob.total_rows),
+			ValidRows:     int64(lob.valid_rows),
+			FileSizeBytes: int64(lob.file_size_bytes),
+			TotalBytes:    int64(lob.total_bytes),
 		})
 	}
 	files.Indexes, err = storageffi.ManifestIndexInfos(unsafe.Pointer(manifest), manifestPath)

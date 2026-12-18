@@ -159,7 +159,7 @@ Adapt(const Profile& profile, int64_t rows = kRows) {
 template <typename T>
 IIndexReaderBasePtr
 BuildAndLoad(const AdaptedIndexType& adapted,
-             const VectorBuildInput<T>& input,
+             VectorBuildInput<T>&& input,
              TestArtifactData& persisted,
              bool mmap = false) {
     auto builder = BuilderRegistry<VectorBuildInput<T>>::Instance().Create(
@@ -167,7 +167,7 @@ BuildAndLoad(const AdaptedIndexType& adapted,
     if (!builder) {
         return nullptr;
     }
-    auto artifact = std::move(*builder).Build(input);
+    auto artifact = std::move(*builder).Build(std::move(input));
     TestArtifactSink sink(persisted, storage::Generation::V1V2);
     artifact->Serialize(sink);
     sink.Finish();
@@ -523,6 +523,61 @@ INSTANTIATE_TEST_SUITE_P(LegacyVectorFamilies,
                          [](const ::testing::TestParamInfo<Profile>& info) {
                              return std::string(info.param.name);
                          });
+
+TEST(VectorFamilyEdgeTest, BuildClearsOnlyOwnedTensorViews) {
+    const auto adapted = Adapt(Profiles().front());
+    const auto values = FloatData();
+    for (const bool owned : {false, true}) {
+        auto builder =
+            BuilderRegistry<VectorBuildInput<float>>::Instance().Create(
+                adapted.family, adapted.params);
+        ASSERT_NE(builder, nullptr);
+        VectorBuildInput<float> input{
+            .physical_values = values,
+            .logical_rows = kRows,
+            .physical_rows = kRows,
+            .dim = kDim,
+        };
+        if (owned) {
+            const auto bytes = input.physical_values.size_bytes();
+            input.owned_tensor = knowhere::DataSet::AllocateTensor(bytes);
+            std::memcpy(input.owned_tensor.get(), values.data(), bytes);
+            input.physical_values = {
+                reinterpret_cast<const float*>(input.owned_tensor.get()),
+                values.size()};
+        }
+
+        auto artifact = std::move(*builder).Build(std::move(input));
+        ASSERT_NE(artifact, nullptr);
+        EXPECT_EQ(input.owned_tensor, nullptr);
+        if (owned) {
+            EXPECT_EQ(input.physical_values.data(), nullptr);
+            EXPECT_TRUE(input.physical_values.empty());
+        } else {
+            EXPECT_EQ(input.physical_values.data(), values.data());
+            EXPECT_EQ(input.physical_values.size(), values.size());
+        }
+    }
+}
+
+TEST(VectorFamilyEdgeTest, RejectsMismatchedTensorBeforeTransfer) {
+    const auto adapted = Adapt(Profiles().front());
+    auto builder = BuilderRegistry<VectorBuildInput<float>>::Instance().Create(
+        adapted.family, adapted.params);
+    ASSERT_NE(builder, nullptr);
+    const auto values = FloatData();
+    VectorBuildInput<float> input{
+        .physical_values = values,
+        .logical_rows = kRows,
+        .physical_rows = kRows,
+        .dim = kDim,
+        .owned_tensor =
+            knowhere::DataSet::AllocateTensor(values.size() * sizeof(float)),
+    };
+    EXPECT_THROW(std::move(*builder).Build(std::move(input)), SegcoreError);
+    EXPECT_NE(input.owned_tensor, nullptr);
+    EXPECT_EQ(input.physical_values.data(), values.data());
+}
 
 TEST(VectorFamilyEdgeTest, EmptyEmbeddingListsReturnDefaultReservation) {
     auto adapted = AdaptIndexType({

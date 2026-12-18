@@ -111,14 +111,21 @@ func TestBuildCompactionOutputStats_NullCounts(t *testing.T) {
 
 func TestBuildMaterializationStatsDelta(t *testing.T) {
 	columnGroups := []storagecommon.ColumnGroup{
-		{GroupID: 102, Fields: []int64{102}},
-		{GroupID: 103, Fields: []int64{103}},
+		{GroupID: 102, Fields: []int64{102}, Format: "vortex"},
+		{GroupID: 103, Fields: []int64{103}, Format: "parquet"},
 	}
 	memorySizes := map[int64]int{102: 4096, 103: 2048}
 	nullCounts := map[int64]int64{102: 0, 103: 7}
 
 	got := buildMaterializationStatsDelta(columnGroups, memorySizes, nullCounts, nil, 512, nil)
 
+	assert.Equal(t, []string{"parquet", "vortex"}, got.GetFormats())
+	groups := got.GetLoadResource().GetColumnGroups()
+	if assert.Len(t, groups, 2) {
+		assert.Equal(t, []int64{102}, groups[0].GetFieldIds())
+		assert.EqualValues(t, 4096, groups[0].GetMemorySize())
+		assert.EqualValues(t, 103, groups[1].GetGroupId())
+	}
 	assert.EqualValues(t, 6144, got.GetInsertBinlogSize())
 	assert.EqualValues(t, 2, got.GetInsertBinlogCount())
 	assert.EqualValues(t, 512, got.GetStatsBinlogSize())

@@ -77,13 +77,16 @@ value that is not a JSON string (null counts as unset) instead of skipping the
 field, because `credential_endpoint` and `use_iam` select the credential
 source.
 
-Without a Broker endpoint, existing direct node IAM and AssumeRole behavior
-is preserved. For GCP target impersonation, use `gcp_target_service_account`.
+Without a Broker endpoint, direct node IAM, AssumeRole and GCP target
+impersonation read with the cloud identity of the Milvus component that opens
+the files. They are rejected at admission and in native injection unless
+`common.security.allowExternalTableServerIdentity` is true (default false,
+startup only). For GCP target impersonation, use `gcp_target_service_account`.
 It also accepts `use_iam=true`. Admission rejects `role_arn` on GCP. On Azure,
 [#55318](https://github.com/milvus-io/milvus/pull/55318) admits the node's
 workload identity as `use_iam=true` with the account name and no endpoint, so
-removing the endpoint from an Azure Broker IAM spec selects the node identity
-instead of failing admission.
+removing the endpoint from an Azure Broker IAM spec selects the node identity,
+which the same setting gates.
 
 Native injection writes empty `access_key_id` and `access_key_value` for every
 external filesystem before applying the spec. milvus-storage builds an
