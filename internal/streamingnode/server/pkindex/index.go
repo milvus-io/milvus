@@ -62,19 +62,30 @@ type Index struct {
 	pending atomic.Pointer[pendingHandover]
 	// schedule holds the handover driver bookkeeping for this Index.
 	schedule handoverSchedule
+
+	// recoveredMu guards recovered, the manifest of the vchannel at the open,
+	// set by setCommitted and installed by install. Nil when the vchannel had none.
+	recoveredMu sync.Mutex
+	recovered   *ManifestView
+
+	// failWrites, when set, makes every engine write of Apply fail with it.
+	// Only the tests set it.
+	failWrites atomic.Pointer[error]
+	// onWrite, when set, runs before every engine write of Apply with the
+	// batch. Only the tests set it.
+	onWrite atomic.Pointer[func([]engine.Mutation)]
 }
 
 // openIndex opens the engine of a vchannel and builds the Index on top of it.
-// The recovery of the pchannel marks it ready after the manifest lookup.
+// The recovery of the pchannel marks it ready after the manifest lookup or the
+// install.
 //
-// The local directories of the vchannel may hold files from before this open:
-// a crash, or a close that kept them. The files are removed and the Index
-// starts empty; the recovery brings the committed table set back and replays
-// the WAL from its checkpoint. The engine dir and the sst dir are checked
-// together, because a table in sst/ is only useful with the engine state
-// that installed it, and both are rebuilt by the writes since. A file in only
-// one of the two directories, such as the temporary file of a download that did
-// not finish or the rest of a wipe that did not finish, counts too.
+// The engine directory of the vchannel may hold files from before this open:
+// a crash, or a close that kept them. They are removed and the Index starts
+// empty; the recovery replays the WAL from its checkpoint. The sst directory
+// is kept: the install of the committed table set checks each file against the
+// manifest and downloads what is missing or differs, so a restart does not
+// download the tables it already has.
 func openIndex(ctx context.Context, ch *PChannelIndexManager, vchannel string, collectionID int64, pkDataType schemapb.DataType) (*Index, error) {
 	cfg := ch.m.cfg
 	params := cfg.Params()
@@ -82,12 +93,12 @@ func openIndex(ctx context.Context, ch *PChannelIndexManager, vchannel string, c
 	// engine.Destroy removes the engine dir, so the local SSTs live outside it.
 	engineDir := filepath.Join(dir, "engine")
 	sstDir := filepath.Join(dir, "sst")
-	wiped, err := wipeLeftoverDirs(engineDir, sstDir)
+	wiped, err := wipeLeftoverDirs(engineDir)
 	if err != nil {
 		return nil, err
 	}
 	if wiped {
-		ch.logger.Info(ctx, "removed the local primary key index files from before this open, the index starts empty",
+		ch.logger.Info(ctx, "removed the local primary key index engine from before this open, the index starts empty",
 			mlog.FieldVChannel(vchannel))
 	}
 	eng, err := engine.Open(ctx, engine.Config{
@@ -170,12 +181,18 @@ func (idx *Index) MarkReady(ctx context.Context) {
 	first := false
 	idx.readyOnce.Do(func() {
 		first = true
+		// Refresh dirty-heap membership before closing ready so no handover can
+		// start (and clear dirtyFlag ahead of RotateGeneration) concurrently
+		// with refreshDirty.
+		idx.ch.refreshDirty(idx)
 		close(idx.ready)
 	})
 	if !first {
 		return
 	}
-	idx.ch.refreshDirty(idx)
+	if idx.ch.wantsHandover() {
+		idx.ch.signal()
+	}
 	idx.logger.Info(ctx, "primary key index ready")
 }
 
