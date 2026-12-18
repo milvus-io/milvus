@@ -1092,8 +1092,10 @@ func (s *shardViewQueryClient) executeBranch(ctx context.Context, source *types.
 	return branchResult{responses: attempt.responses, err: err, plan: retainShardPlan(response, shardID, workNodes, source)}
 }
 
-type mirrorRaceKey struct{}
-type mirrorDeadlineKey struct{}
+type (
+	mirrorRaceKey     struct{}
+	mirrorDeadlineKey struct{}
+)
 
 func (s *shardViewQueryClient) executeDualPlan(ctx context.Context, source *types.PChannelInfoAssigned, response *viewpb.GetQueryPlanResponse, deadNodes map[int64]struct{}, params *shardExecParams) (winner branchResult) {
 	timer := clientFanout.Begin()
