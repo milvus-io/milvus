@@ -18,6 +18,7 @@ package index
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 
@@ -35,12 +36,37 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+// Bound unverified buildIndexCh hints independently of worker capacity. Four
+// channel buffers absorb bursts even when the forwarder outruns the inspector.
+const maxIndexSegmentHints = 4096
+
 // segmentQueue is a deduplicating FIFO. Store the successor in the membership
 // map so a large backlog needs neither per-segment objects nor a second list.
 // The tail's successor is unused. Segment ID zero is valid.
 type segmentQueue struct {
 	next       map[UniqueID]UniqueID
 	head, tail UniqueID
+
+	// On the first missed hint, remember how many IDs were ahead of it.
+	// Later arrivals must neither postpone the scan nor trigger another
+	// scan every time a single build slot opens.
+	overflow       bool
+	beforeOverflow int
+}
+
+func (q *segmentQueue) pushHint(id UniqueID) bool {
+	if len(q.next) < maxIndexSegmentHints {
+		q.push(id)
+		return true
+	}
+	if _, queued := q.next[id]; queued {
+		return true
+	}
+	if !q.overflow {
+		q.overflow = true
+		q.beforeOverflow = len(q.next)
+	}
+	return false
 }
 
 func (q *segmentQueue) push(id UniqueID) {
@@ -61,6 +87,9 @@ func (q *segmentQueue) pop() UniqueID {
 	id := q.head
 	q.head = q.next[id]
 	delete(q.next, id)
+	if q.beforeOverflow > 0 {
+		q.beforeOverflow--
+	}
 	if len(q.next) == 0 {
 		q.next = nil // release the backing map after draining a large backlog
 	}
@@ -118,7 +147,8 @@ func NewIndexInspector(
 	}
 }
 
-// notifyIndexSegments queues segments for the next notification round.
+// A hint may refer to a deleted segment or a collection with no indexes.
+// Never retain an unbounded history while admission is paused.
 func (i *IndexInspector) notifyIndexSegments(segIDs ...UniqueID) {
 	if len(segIDs) == 0 {
 		return
@@ -127,10 +157,41 @@ func (i *IndexInspector) notifyIndexSegments(segIDs ...UniqueID) {
 	i.pendingIndexMu.Lock()
 	defer i.pendingIndexMu.Unlock()
 	for _, id := range segIDs {
+		if !i.ready.pushHint(id) {
+			break // the same reconciliation covers the rest of this batch
+		}
 		i.pendingIndexSegs.Remove(id)
-		i.ready.push(id)
 	}
 	i.wakeInspector()
+}
+
+// Scans and retries already identified missing builds. Keep their full FIFO
+// suffix even when it exceeds the hint budget, or each refill could rediscover
+// the same prefix. Release the lock between batches for the forwarder.
+func (i *IndexInspector) enqueueIndexSegments(segIDs ...UniqueID) {
+	for batch := range slices.Chunk(segIDs, 1024) {
+		i.pendingIndexMu.Lock()
+		for _, id := range batch {
+			i.pendingIndexSegs.Remove(id)
+			i.ready.push(id)
+		}
+		i.pendingIndexMu.Unlock()
+		i.wakeInspector()
+	}
+}
+
+// A startup or periodic reconciliation also covers earlier missed hints.
+// Claim the overflow before taking the metadata snapshot so a concurrent
+// overflow schedules a follow-up scan, even if the snapshot misses it.
+func (i *IndexInspector) takeReconcile(periodic bool) bool {
+	i.pendingIndexMu.Lock()
+	defer i.pendingIndexMu.Unlock()
+	if !periodic && (!i.ready.overflow || i.ready.beforeOverflow > 0) {
+		return false
+	}
+	i.ready.overflow = false
+	i.ready.beforeOverflow = 0
+	return true
 }
 
 func (i *IndexInspector) wakeInspector() {
@@ -167,11 +228,11 @@ func (i *IndexInspector) promotePending() {
 	for id := range pending {
 		batch = append(batch, id)
 		if len(batch) == batchSize {
-			i.notifyIndexSegments(batch...)
+			i.enqueueIndexSegments(batch...)
 			batch = batch[:0]
 		}
 	}
-	i.notifyIndexSegments(batch...)
+	i.enqueueIndexSegments(batch...)
 }
 
 func (i *IndexInspector) canSubmitIndexTask() bool {
@@ -216,6 +277,9 @@ func (i *IndexInspector) createIndexForSegmentLoop(ctx context.Context) {
 	refill := time.NewTicker(time.Second)
 	defer refill.Stop()
 	var withPending bool
+	// A flood of stale IDs can drain an entire FIFO prefix very quickly.
+	// Permit one overflow scan per inspection interval, starting immediately.
+	allowOverflowScan := true
 	for {
 		collectionCh, readyCh := i.notifyIndexChan, i.notifiedIndexSegsCh
 		var retry <-chan time.Time
@@ -224,9 +288,10 @@ func (i *IndexInspector) createIndexForSegmentLoop(ctx context.Context) {
 			// coalesce missed reconciliations until capacity returns.
 			collectionCh, readyCh = nil, nil
 			retry = refill.C
-		} else if reconcileDue {
-			i.notifyIndexSegments(i.getUnIndexTaskSegments(ctx)...)
+		} else if (reconcileDue || allowOverflowScan) && i.takeReconcile(reconcileDue) {
+			i.enqueueIndexSegments(i.getUnIndexTaskSegments(ctx)...)
 			reconcileDue = false
+			allowOverflowScan = false
 		}
 		select {
 		case <-ctx.Done():
@@ -235,6 +300,7 @@ func (i *IndexInspector) createIndexForSegmentLoop(ctx context.Context) {
 		case <-ticker.C:
 			// Coalesce retry ticks without walking the startup set while full.
 			withPending = true
+			allowOverflowScan = true
 			i.wakeInspector()
 		case <-retry:
 			continue
@@ -245,7 +311,7 @@ func (i *IndexInspector) createIndexForSegmentLoop(ctx context.Context) {
 			reconcileDue = true
 		case collectionID := <-collectionCh:
 			mlog.Info(ctx, "receive create index notify", mlog.FieldCollectionID(collectionID))
-			i.notifyIndexSegments(i.getUnIndexTaskSegments(ctx, meta.WithCollection(collectionID))...)
+			i.enqueueIndexSegments(i.getUnIndexTaskSegments(ctx, meta.WithCollection(collectionID))...)
 		}
 	}
 }
@@ -412,7 +478,7 @@ func (i *IndexInspector) createIndexesForSegment(ctx context.Context, segment *m
 		}
 		if !admitted {
 			// The remaining indexes compete at the tail on the next refill.
-			i.notifyIndexSegments(segment.ID)
+			i.enqueueIndexSegments(segment.ID)
 			break
 		}
 	}

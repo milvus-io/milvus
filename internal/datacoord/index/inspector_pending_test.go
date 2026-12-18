@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
@@ -94,7 +95,161 @@ func TestIndexPendingLimitFullDoesNotVisitBacklog(t *testing.T) {
 	i.processIndexSegments(i.ctx, false)
 	i.notifyIndexSegments(0, 5, 0)
 	i.processIndexSegments(i.ctx, false)
-	require.Equal(t, ids, i.popIndexSegments(false))
+	require.Len(t, i.ready.next, maxIndexSegmentHints)
+	require.False(t, i.takeReconcile(false))
+	require.Equal(t, ids[:maxIndexSegmentHints], i.popIndexSegments(false))
+	require.True(t, i.takeReconcile(false))
+	require.False(t, i.takeReconcile(false))
+}
+
+func TestIndexHintOverflowFIFO(t *testing.T) {
+	i := NewIndexInspector(context.Background(), nil, nil, nil, nil, nil, nil, nil, nil)
+	defer i.Stop()
+	ids := make([]int64, maxIndexSegmentHints+10)
+	for n := range ids {
+		ids[n] = int64(n)
+	}
+	// Do not truncate work identified by a scan. A duplicate, even at
+	// capacity, is not an overflow.
+	i.enqueueIndexSegments(ids...)
+	i.notifyIndexSegments(0, 1, 0)
+	require.False(t, i.ready.overflow)
+	i.notifyIndexSegments(-1)
+	for _, id := range ids {
+		require.False(t, i.takeReconcile(false))
+		require.Equal(t, id, i.ready.pop())
+		// Continuously refill the tail. Neither new overflows nor a hot
+		// segment can postpone the scan past the original prefix.
+		i.notifyIndexSegments(id, 0, -2)
+	}
+	require.NotEmpty(t, i.ready.next)
+	require.True(t, i.takeReconcile(false))
+	require.False(t, i.takeReconcile(false))
+
+	i.notifyIndexSegments(-3)
+	require.True(t, i.ready.overflow)
+	require.True(t, i.takeReconcile(true), "periodic scan covers earlier overflow")
+	i.popIndexSegments(false)
+	require.False(t, i.takeReconcile(false))
+}
+
+func TestIndexHintOverflowForwarder(t *testing.T) {
+	meta.DrainBuildIndexChForTest()
+	defer meta.DrainBuildIndexChForTest()
+	i, allocated := newPendingInspector(t, "1")
+	meta.SetBuildIndexConsumerForTest(t, i.ctx.Done())
+	interval := &Params.DataCoordCfg.TaskCheckInterval
+	// A second overflow gets another scan budget on the next retry tick.
+	// Periodic reconciliation (20s) is far beyond the expected run time.
+	defer interval.SwapTempValue(interval.SwapTempValue("2"))
+	for id := int64(4); id <= 8; id++ {
+		i.meta.Segments.DropSegment(id)
+	}
+
+	// Count real scans. Pause after the first overflow snapshot so the next
+	// valid segment cannot be discovered by that snapshot.
+	var scans atomic.Int32
+	snapshot, resume := make(chan struct{}), make(chan struct{})
+	var original func(*IndexInspector, context.Context, ...meta.SegmentFilter) []UniqueID
+	patch := mockey.Mock((*IndexInspector).getUnIndexTaskSegments).Origin(&original).To(
+		func(inspector *IndexInspector, ctx context.Context, filters ...meta.SegmentFilter) []UniqueID {
+			ids := original(inspector, ctx, filters...)
+			if inspector == i && len(filters) == 0 && scans.Add(1) == 2 {
+				close(snapshot)
+				select {
+				case <-resume:
+				case <-ctx.Done():
+				}
+			}
+			return ids
+		}).Build()
+	defer patch.UnPatch()
+	i.Start()
+	defer i.Stop()
+	const timeout = 5 * time.Second
+	require.Eventually(t, func() bool {
+		i.pendingIndexMu.Lock()
+		defer i.pendingIndexMu.Unlock()
+		return len(i.pendingIndexSegs) == 3
+	}, timeout, 10*time.Millisecond)
+
+	waitBuild := func(buildID, segmentID int64) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			build, ok := i.indexMeta.GetIndexJob(buildID)
+			return ok && build.SegmentID == segmentID && i.scheduler.GetPendingTaskCount(taskcommon.Index) == 1
+		}, timeout, 10*time.Millisecond)
+	}
+	meta.NotifySegmentIndexBuild(1)
+	waitBuild(1, 1)
+	meta.NotifySegmentIndexBuild(2, 3)
+
+	// Send many more distinct IDs than either buffer can hold, as for
+	// already reclaimed compaction outputs. The new live segment appears
+	// only once and only after the hint budget has been exhausted.
+	flood := func(liveID int64) {
+		t.Helper()
+		i.meta.Segments.SetSegment(liveID, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+			ID: liveID, CollectionID: 2, State: commonpb.SegmentState_Flushed, IsSorted: true,
+		}})
+		sent := make(chan struct{})
+		go func() {
+			defer close(sent)
+			for batch := range 5 {
+				ids := make([]int64, maxIndexSegmentHints)
+				for n := range ids {
+					ids[n] = liveID*100000 + int64(batch*len(ids)+n)
+				}
+				if batch == 2 {
+					ids[0] = liveID
+				}
+				// Rotate a fixed working set in a collection without any index.
+				// The remaining IDs model segments already absent from meta.
+				for _, id := range ids[1:33] {
+					i.meta.Segments.SetSegment(id, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+						ID: id, CollectionID: 3, State: commonpb.SegmentState_Flushed, IsSorted: true,
+					}})
+				}
+				meta.NotifySegmentIndexBuild(ids...)
+				for _, id := range ids[1:33] {
+					i.meta.Segments.DropSegment(id)
+				}
+			}
+		}()
+		select {
+		case <-sent:
+		case <-time.After(timeout):
+			t.Fatal("forwarder stalled a segment producer")
+		}
+		// More than two full channel buffers followed the live notification,
+		// so it has already passed through the forwarder.
+		i.pendingIndexMu.Lock()
+		defer i.pendingIndexMu.Unlock()
+		require.Len(t, i.ready.next, maxIndexSegmentHints)
+		require.True(t, i.ready.overflow)
+		require.NotContains(t, i.ready.next, liveID)
+		require.NotContains(t, i.pendingIndexSegs, liveID)
+	}
+	flood(9)
+	require.EqualValues(t, 1, scans.Load())
+	for id := int64(2); id <= 3; id++ {
+		i.scheduler.RemoveTask(id - 1)
+		waitBuild(id, id)
+		require.EqualValues(t, 1, scans.Load(), "no scan per free slot")
+	}
+	i.scheduler.RemoveTask(3)
+	select {
+	case <-snapshot:
+	case <-time.After(timeout):
+		t.Fatal("overflow was not reconciled")
+	}
+	flood(10)
+	close(resume)
+	waitBuild(4, 9)
+	i.scheduler.RemoveTask(4)
+	waitBuild(5, 10)
+	require.EqualValues(t, 3, scans.Load(), "startup and one scan per overflow wave")
+	require.EqualValues(t, 5, allocated.Load())
 }
 
 func TestIndexPendingLimitDynamic(t *testing.T) {
