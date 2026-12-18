@@ -500,7 +500,9 @@ class Expr : public std::enable_shared_from_this<Expr> {
     // whose operands keep that property (AND/OR) override this to accept the
     // mark and propagate it to their inputs; everywhere else (in particular
     // NOT, where FALSE and UNKNOWN produce different results) the default
-    // no-op stops the propagation.
+    // no-op stops the propagation. A marked expression need only preserve
+    // the set of TRUE rows. Its output may encode UNKNOWN as valid FALSE,
+    // so callers must not use validity to distinguish UNKNOWN from FALSE.
     virtual void
     MarkNullRejecting() {
     }
