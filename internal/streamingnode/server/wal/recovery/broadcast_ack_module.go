@@ -22,20 +22,21 @@ import (
 const broadcastAckRetryInterval = 200 * time.Millisecond
 
 type broadcastAckModule struct {
-	runtime    moduleapi.Runtime
-	staging    atomic.Bool
-	admission  atomic.Pointer[replica.PersistenceAdmission]
-	ctx        context.Context
-	cancel     context.CancelFunc
-	retryDelay time.Duration
-	closeOnce  sync.Once
-	workerMu   sync.Mutex
-	closed     bool
-	workerWG   sync.WaitGroup
-	ackTaskMu  sync.Mutex
-	ackTasks   []*broadcastAckTask
-	wakeup     chan struct{}
-	ack        func(context.Context, message.ImmutableMessage) error
+	runtime       moduleapi.Runtime
+	staging       atomic.Bool
+	admission     atomic.Pointer[replica.PersistenceAdmission]
+	ctx           context.Context
+	cancel        context.CancelFunc
+	retryDelay    time.Duration
+	closeOnce     sync.Once
+	workerMu      sync.Mutex
+	closed        bool
+	workerWG      sync.WaitGroup
+	ackTaskMu     sync.Mutex
+	ackTasks      []*broadcastAckTask
+	wakeup        chan struct{}
+	prepareSwitch func(context.Context, message.ImmutableMessage) error
+	ack           func(context.Context, message.ImmutableMessage) error
 }
 
 func newBroadcastAckModule(runtime moduleapi.Runtime) *broadcastAckModule {
@@ -55,10 +56,16 @@ func newBroadcastAckModule(runtime moduleapi.Runtime) *broadcastAckModule {
 	return m
 }
 
+func isSourceSwitchShardSplit(msg message.ImmutableMessage) bool {
+	return msg.MessageType() == message.MessageTypeSwitchShardSplit &&
+		msg.VChannel() == message.MustAsImmutableSwitchShardSplitMessageV2(msg).Header().SourceVchannel
+}
+
 func (m *broadcastAckModule) Accept(
 	owner message.OwnedImmutableMessage,
 ) {
-	if owner.Message().BroadcastHeader() == nil {
+	msg := owner.Message()
+	if msg.BroadcastHeader() == nil && !isSourceSwitchShardSplit(msg) {
 		owner.Release()
 		return
 	}
@@ -194,6 +201,7 @@ type broadcastAckTask struct {
 	poisoned     bool // Published by exclusive.Store after the last consumer releases.
 	inFlight     bool
 	completed    bool
+	prepared     bool
 }
 
 // execute owns no NodeScheduler slot. The same shard stays queued through retry,
@@ -208,9 +216,21 @@ func (t *broadcastAckTask) execute(ctx context.Context) {
 
 		// Historical business-channel CommitImport must finish its RPC before ACK.
 		msg := t.owner.Message()
-		err := ackLegacyCommitImport(runCtx, msg)
-		if err == nil {
-			err = t.module.ack(runCtx, msg)
+		if isSourceSwitchShardSplit(msg) && !t.prepared {
+			if err := t.module.prepareSwitch(runCtx, msg); err != nil {
+				if canceled := runCtx.Err(); canceled != nil {
+					return false, canceled
+				}
+				return true, err
+			}
+			t.prepared = true
+		}
+		var err error
+		if msg.BroadcastHeader() != nil {
+			err = ackLegacyCommitImport(runCtx, msg)
+			if err == nil {
+				err = t.module.ack(runCtx, msg)
+			}
 		}
 		if canceled := runCtx.Err(); canceled != nil {
 			return false, canceled

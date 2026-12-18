@@ -221,6 +221,21 @@ func (b *broadcastTask) ControlChannelTimeTick() uint64 {
 	return 0
 }
 
+// AckedTimeTick returns the persisted ack timetick for vchannel, or 0 if not yet acked.
+func (b *broadcastTask) AckedTimeTick(vchannel string) uint64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for idx, vc := range b.header().VChannels {
+		if vc == vchannel {
+			if b.task.AckedCheckpoints != nil && idx < len(b.task.AckedCheckpoints) && b.task.AckedCheckpoints[idx] != nil {
+				return b.task.AckedCheckpoints[idx].TimeTick
+			}
+			return 0
+		}
+	}
+	return 0
+}
+
 // State returns the State of the broadcast task.
 func (b *broadcastTask) State() streamingpb.BroadcastTaskState {
 	b.mu.Lock()

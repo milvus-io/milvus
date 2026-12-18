@@ -161,7 +161,7 @@ func (r *reshardPlanExecutor) routeSources() error {
 func (r *reshardPlanExecutor) route(batch *storage.InsertData) error {
 	src := importv2.NewRowBatch(r.write.fragmentSchema, batch)
 	partitions := r.plan.GetPartitionIds()
-	return importv2.RouteHashRows(r.write.fragmentSchema, r.plan.GetVchannels(), partitions, batch, r.routePool, func(channel, partition int, rows []int) error {
+	return importv2.RouteHashRowsWithRouting(r.write.fragmentSchema, r.plan.GetVchannels(), partitions, batch, r.plan.GetShardRouting(), r.routePool, func(channel, partition int, rows []int) error {
 		return r.writer.buckets[channel*len(partitions)+partition].append(r.writer, src, rows)
 	})
 }

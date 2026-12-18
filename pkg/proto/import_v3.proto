@@ -23,6 +23,7 @@ message ReshardTaskPlan {
   repeated common.KeyValuePair options = 7;
   int64 fragment_size = 8;
   plan.Expr rls_check_predicate = 10;
+  internal.ImportShardRouting shard_routing = 11;
 }
 
 message FragmentDescriptor {

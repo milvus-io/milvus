@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/flushcommon/io"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -357,9 +358,12 @@ func (t *mixCompactionTask) prepareMixSegment(ctx context.Context,
 		return nil, err
 	}
 
-	textDecodeConfigs, err := t.lobContext.GetSourceTextColumnConfigs(seg.GetManifest())
-	if err != nil {
-		return nil, err
+	var textDecodeConfigs []packed.TextColumnConfig
+	if seg.GetManifest() != "" {
+		textDecodeConfigs, err = t.lobContext.GetSourceTextColumnConfigs(seg.GetManifest())
+		if err != nil {
+			return nil, err
+		}
 	}
 	reader, existingFields, err := newTextDecodedCompactionSegmentRecordReader(ctx, seg, t.plan.GetSchema(), t.compactionParams.StorageConfig, textDecodeConfigs,
 		storage.WithCollectionID(t.collectionID),
@@ -380,6 +384,22 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 	mWriter *MultiSegmentWriter, pkField *schemapb.FieldSchema,
 	writerSchema *schemapb.CollectionSchema, lineage *textSizeLineage, source int,
 ) (deletedRowCount, expiredRowCount int64, err error) {
+	var onWritten onSegmentWrite
+	if lineage != nil {
+		onWritten = func(segmentID int64, r storage.Record, _ int) {
+			lineage.recordRange(segmentID, source, r, 0, r.Len())
+		}
+	}
+	return t.writeSegmentTo(ctx, seg, input, func(r storage.Record) error {
+		return mWriter.write(r, onWritten)
+	}, pkField, writerSchema, lineage, source)
+}
+
+func (t *mixCompactionTask) writeSegmentTo(ctx context.Context,
+	seg *datapb.CompactionSegmentBinlogs, input *mixSegmentInput,
+	write func(storage.Record) error, pkField *schemapb.FieldSchema,
+	writerSchema *schemapb.CollectionSchema, lineage *textSizeLineage, source int,
+) (deletedRowCount, expiredRowCount int64, err error) {
 	entityFilter := compaction.NewEntityFilter(input.delta, t.plan.GetCollectionTtl(), t.currentTime, seg.GetCommitTimestamp())
 
 	materializer, err := NewRecordMaterializer(writerSchema, writerSchema.GetFunctions(), input.existingFields)
@@ -389,12 +409,8 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 	}
 	defer materializer.Close()
 
-	var onWritten onSegmentWrite
 	if lineage != nil {
 		lineage.sources[source].present = input.existingFields
-		onWritten = func(segmentID int64, r storage.Record, _ int) {
-			lineage.recordRange(segmentID, source, r, 0, r.Len())
-		}
 	}
 	hasTTLField := t.ttlFieldID >= common.StartOfUserFieldID
 	var totalRowsRead int64
@@ -492,7 +508,7 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 					if out != rec {
 						defer out.Release()
 					}
-					return mWriter.write(out, onWritten)
+					return write(out)
 				}()
 				if err != nil {
 					rb.Release()
@@ -503,7 +519,7 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 			rb.Release()
 		} else {
 			out := overwriteRecordTimestamps(r, seg.GetCommitTimestamp())
-			err := mWriter.write(out, onWritten)
+			err := write(out)
 			if out != r {
 				out.Release()
 			}
@@ -563,16 +579,18 @@ func (t *mixCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 		mlog.Warn(context.TODO(), "compact wrong, fail to decompress compaction binlogs", mlog.Err(err))
 		return nil, err
 	}
-	if err := t.ensureLOBCompactionContext(ctx); err != nil {
-		return nil, err
-	}
-
-	useMergeSort := compaction.CanMergeSort(t.plan, t.compactionParams)
-
 	var res []*datapb.CompactionSegment
 	var err error
 	indexes := newCompactionTextIndexes(t.cm, t.plan, t.compactionParams, t.collectionID, t.partitionID)
-	if useMergeSort {
+	if t.plan.GetType() == datapb.CompactionType_HashSplitCompaction {
+		res, err = t.hashSplit(ctxTimeout)
+		if err != nil {
+			return nil, err
+		}
+	} else if compaction.CanMergeSort(t.plan, t.compactionParams) {
+		if err := t.ensureLOBCompactionContext(ctx); err != nil {
+			return nil, err
+		}
 		mlog.Info(context.TODO(), "compact by merge sort")
 		res, err = t.mergeSortMultipleSegments(ctxTimeout, indexes)
 		if err != nil {

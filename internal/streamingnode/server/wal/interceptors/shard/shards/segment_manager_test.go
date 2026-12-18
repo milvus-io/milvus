@@ -215,7 +215,7 @@ func assignSegmentForTest(t *testing.T, segment *segmentAllocManager, req *Assig
 	t.Cleanup(metrics.Close)
 	pm := &partitionManager{
 		ctx: t.Context(), pchannel: segment.pchannel, collectionID: segment.GetCollectionID(), partitionID: segment.GetPartitionID(), segments: map[int64]*segmentAllocManager{segment.GetSegmentID(): segment}, metrics: metrics,
-		onAllocating: make(chan struct{}), // These fixtures do not run an allocation worker.
+		onAllocating: map[string]chan struct{}{"": make(chan struct{})}, // These fixtures do not run an allocation worker.
 	}
 	pm.SetLogger(mlog.With())
 	return assignPartitionForTest(pm, req)
