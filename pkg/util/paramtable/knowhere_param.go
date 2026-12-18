@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -35,31 +36,8 @@ func (p *knowhereConfig) init(base *BaseTable) {
 	p.IndexParam = ParamGroup{
 		KeyPrefix: "knowhere.",
 		Version:   "2.5.0",
-		Export:    true,
-		DocFunc: func(key string) string {
-			switch key {
-			case "DISKANN.build.max_degree":
-				return "Maximum degree of the Vamana graph"
-			case "DISKANN.build.pq_code_budget_gb_ratio":
-				return "Size limit on the PQ code (compared with raw data)"
-			case "DISKANN.build.search_cache_budget_gb_ratio":
-				return "Ratio of cached node numbers to raw data"
-			case "DISKANN.build.search_list_size":
-				return "Size of the candidate list during building graph"
-			case "DISKANN.search.beam_width_ratio":
-				return "Ratio between the maximum number of IO requests per search iteration and CPU number"
-			case "AISAQ.build.max_degree":
-				return "Maximum degree of the Vamana graph"
-			case "AISAQ.build.pq_code_budget_gb_ratio":
-				return "Size limit on the PQ code (compared with raw data)"
-			case "AISAQ.build.search_list_size":
-				return "Size of the candidate list during building graph"
-			case "AISAQ.search.beam_width_ratio":
-				return "Ratio between the maximum number of IO requests per search iteration and CPU number"
-			default:
-				return ""
-			}
-		},
+		// Optional deployment overrides live in knowhere.<index>.<stage>; algorithm defaults live in Knowhere.
+		Export: false,
 	}
 	p.IndexParam.Init(base.mgr)
 
@@ -68,7 +46,7 @@ func (p *knowhereConfig) init(base *BaseTable) {
 		Version:      "2.5.0",
 		DefaultValue: "true",
 		Export:       true,
-		Doc:          "When enable this configuration, the index parameters defined following will be automatically populated as index parameters, without requiring user input.",
+		Doc:          "Enable optional deployment overrides in the knowhere.<index>.<stage> namespace. Knowhere always owns algorithm defaults; runtime resource facts are supplied independently of this setting.",
 	}
 	p.Enable.Init(base.mgr)
 }
@@ -107,52 +85,112 @@ func (p *knowhereConfig) GetRuntimeParameter(stage string) (map[string]string, e
 	return params, nil
 }
 
+func upsertIndexParam(indexParams []*commonpb.KeyValuePair, key, val string) []*commonpb.KeyValuePair {
+	for i, param := range indexParams {
+		if param.Key == key {
+			indexParams[i] = &commonpb.KeyValuePair{
+				Key:   key,
+				Value: val,
+			}
+			return indexParams
+		}
+	}
+	return append(indexParams, &commonpb.KeyValuePair{
+		Key:   key,
+		Value: val,
+	})
+}
+
+func removeIndexParam(indexParams []*commonpb.KeyValuePair, key string) []*commonpb.KeyValuePair {
+	filtered := make([]*commonpb.KeyValuePair, 0, len(indexParams))
+	for _, param := range indexParams {
+		if param.Key != key {
+			filtered = append(filtered, param)
+		}
+	}
+	return filtered
+}
+
+func resolveOverrideTarget(origIndexType, currentIndexType, overrideIndexType string) (targetType string, setIndexType bool) {
+	if overrideIndexType != "" {
+		return overrideIndexType, true
+	}
+	if currentIndexType != "" && currentIndexType != origIndexType {
+		return currentIndexType, false
+	}
+	return "", false
+}
+
 func (p *knowhereConfig) UpdateIndexParams(indexType string, stage string, indexParams []*commonpb.KeyValuePair) ([]*commonpb.KeyValuePair, error) {
+	result := slices.Clone(indexParams)
+	allowIndexTypeOverride := stage == BuildStage
 	defaultParams := p.getIndexParam(indexType, stage)
 
 	for key, val := range defaultParams {
-		if GetKeyFromSlice(indexParams, key) == "" {
-			indexParams = append(indexParams,
-				&commonpb.KeyValuePair{
-					Key:   key,
-					Value: val,
-				})
+		if key == common.IndexTypeKey && (!allowIndexTypeOverride || val == "") {
+			continue
 		}
+		result = upsertIndexParam(result, key, val)
 	}
 
-	overrideIndexType := GetKeyFromSlice(indexParams, OverrideIndexTypeKey)
-	if overrideIndexType != "" {
-		overrideIndexParams := p.getIndexParam(overrideIndexType, stage)
-		mlog.Info(context.TODO(), "override index params", mlog.String("overrideIndexType", overrideIndexType), mlog.Any("overrideIndexParams", overrideIndexParams))
-		for key, val := range overrideIndexParams {
-			indexParams = append(indexParams,
-				&commonpb.KeyValuePair{
-					Key:   key,
-					Value: val,
-				})
-		}
-
-		// Replace the original index_type with override_index_type
-		for i, param := range indexParams {
-			if param.Key == common.IndexTypeKey {
-				indexParams[i].Value = overrideIndexType
-				break
+	if allowIndexTypeOverride {
+		targetType, setIndexType := resolveOverrideTarget(
+			indexType,
+			GetKeyFromSlice(result, common.IndexTypeKey),
+			GetKeyFromSlice(result, OverrideIndexTypeKey),
+		)
+		if targetType != "" {
+			overrideIndexParams := p.getIndexParam(targetType, stage)
+			mlog.Info(context.TODO(), "override index params", mlog.String("overrideIndexType", targetType), mlog.Any("overrideIndexParams", overrideIndexParams))
+			for key, val := range overrideIndexParams {
+				if key == common.IndexTypeKey && val == "" {
+					continue
+				}
+				result = upsertIndexParam(result, key, val)
+			}
+			if setIndexType {
+				// Replace the original index_type with override_index_type
+				result = upsertIndexParam(result, common.IndexTypeKey, targetType)
 			}
 		}
 	}
+	result = removeIndexParam(result, OverrideIndexTypeKey)
 
-	return indexParams, nil
+	return result, nil
 }
 
 func (p *knowhereConfig) MergeIndexParams(indexType string, stage string, indexParam map[string]string) (map[string]string, error) {
+	allowIndexTypeOverride := stage == BuildStage
 	defaultParams := p.getIndexParam(indexType, stage)
 
 	for key, val := range defaultParams {
-		_, existed := indexParam[key]
-		if !existed {
-			indexParam[key] = val
+		if key == common.IndexTypeKey && (!allowIndexTypeOverride || val == "") {
+			continue
+		}
+		indexParam[key] = val
+	}
+
+	if allowIndexTypeOverride {
+		targetType, setIndexType := resolveOverrideTarget(
+			indexType,
+			indexParam[common.IndexTypeKey],
+			indexParam[OverrideIndexTypeKey],
+		)
+		if targetType != "" {
+			overrideIndexParams := p.getIndexParam(targetType, stage)
+			mlog.Info(context.TODO(), "override index params", mlog.String("overrideIndexType", targetType), mlog.Any("overrideIndexParams", overrideIndexParams))
+			for key, val := range overrideIndexParams {
+				if key == common.IndexTypeKey && val == "" {
+					continue
+				}
+				indexParam[key] = val
+			}
+			if setIndexType {
+				indexParam[common.IndexTypeKey] = targetType
+			}
 		}
 	}
+	delete(indexParam, OverrideIndexTypeKey)
 
 	return indexParam, nil
 }
@@ -180,7 +218,7 @@ func (p *knowhereConfig) MergeIndexParamsJSON(indexType, stage string, params ma
 		return merr.WrapErrParameterInvalidMsg("search params must be a JSON object")
 	}
 	for key, value := range defaultParams {
-		if _, exists := searchParams[key]; exists {
+		if key == common.IndexTypeKey || key == OverrideIndexTypeKey {
 			continue
 		}
 		rawValue := json.RawMessage(value)

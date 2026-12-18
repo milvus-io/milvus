@@ -152,6 +152,26 @@ func (cit *CreateIndexTask) parseFunctionParamsToIndex(indexParamsMap map[string
 	return indexparamcheck.FillFunctionOutputIndexParams(cit.functionSchema.GetType(), indexParamsMap)
 }
 
+func validateIndexTypeAndMmap(ctx context.Context, indexType string, indexParams map[string]string, allowAutoIndex bool) error {
+	if !allowAutoIndex && indexType == indexparamcheck.AutoIndex {
+		mlog.Warn(ctx, "Invalid resolved index type", mlog.String(common.IndexTypeKey, indexType))
+		return merr.WrapErrParameterInvalid("valid index", fmt.Sprintf("invalid index type: %s", indexType))
+	}
+	// todo(SpadeA): mmap check for struct array index
+	if err := indexparamcheck.ValidateMmapIndexParams(indexType, indexParams); err != nil {
+		mlog.Warn(ctx, "Invalid mmap type params", mlog.String(common.IndexTypeKey, indexType), mlog.Err(err))
+		return merr.WrapErrParameterInvalidMsg("invalid mmap type params: %s", err.Error())
+	}
+	// todo(SpadeA): check for struct array index
+	checker, err := indexparamcheck.GetIndexCheckerMgrInstance().GetChecker(indexType)
+	// not enable hybrid index for user, used in milvus internally
+	if err != nil || indexparamcheck.IsHYBRIDChecker(checker) {
+		mlog.Warn(ctx, "Failed to get index checker", mlog.String(common.IndexTypeKey, indexType), mlog.Err(err))
+		return merr.WrapErrParameterInvalid("valid index", fmt.Sprintf("invalid index type: %s", indexType))
+	}
+	return nil
+}
+
 func (cit *CreateIndexTask) parseIndexParams(ctx context.Context) error {
 	cit.newExtraParams = cit.req.GetExtraParams()
 	if err := indexparamcheck.ValidateIndexParamsSize(cit.newExtraParams...); err != nil {
@@ -189,17 +209,8 @@ func (cit *CreateIndexTask) parseIndexParams(ctx context.Context) error {
 
 	specifyIndexType, exist := indexParamsMap[common.IndexTypeKey]
 	if exist && specifyIndexType != "" {
-		// todo(SpadeA): mmap check for struct array index
-		if err := indexparamcheck.ValidateMmapIndexParams(specifyIndexType, indexParamsMap); err != nil {
-			mlog.Warn(ctx, "Invalid mmap type params", mlog.String(common.IndexTypeKey, specifyIndexType), mlog.Err(err))
-			return merr.WrapErrParameterInvalidMsg("invalid mmap type params: %s", err.Error())
-		}
-		// todo(SpadeA): check for struct array index
-		checker, err := indexparamcheck.GetIndexCheckerMgrInstance().GetChecker(specifyIndexType)
-		// not enable hybrid index for user, used in milvus internally
-		if err != nil || indexparamcheck.IsHYBRIDChecker(checker) {
-			mlog.Warn(ctx, "Failed to get index checker", mlog.String(common.IndexTypeKey, specifyIndexType), mlog.Err(err))
-			return merr.WrapErrParameterInvalid("valid index", fmt.Sprintf("invalid index type: %s", specifyIndexType))
+		if err := validateIndexTypeAndMmap(ctx, specifyIndexType, indexParamsMap, true); err != nil {
+			return err
 		}
 	}
 
@@ -436,6 +447,13 @@ func (cit *CreateIndexTask) parseIndexParams(ctx context.Context) error {
 		if !exist {
 			return merr.WrapErrParameterMissingMsg("IndexType not specified")
 		}
+		if vecindexmgr.GetVecIndexMgrInstance().IsDiskANN(indexType) {
+			err := indexparams.FillDiskIndexParams(paramtable.Get(), indexParamsMap)
+			if err != nil {
+				return err
+			}
+		}
+		preMergeMetric := indexParamsMap[common.MetricTypeKey]
 		//  index parameters defined in the YAML file are merged with the user-provided parameters during create stage
 		if paramtable.Get().KnowhereConfig.Enable.GetAsBool() {
 			var err error
@@ -443,16 +461,26 @@ func (cit *CreateIndexTask) parseIndexParams(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-		}
-		if vecindexmgr.GetVecIndexMgrInstance().IsDiskANN(indexType) {
-			err := indexparams.FillDiskIndexParams(paramtable.Get(), indexParamsMap)
-			if err != nil {
+			newIndexType := indexParamsMap[common.IndexTypeKey]
+			if newIndexType != indexType && vecindexmgr.GetVecIndexMgrInstance().IsDiskANN(newIndexType) {
+				if err := indexparams.FillMissingDiskIndexParams(paramtable.Get(), indexParamsMap); err != nil {
+					return err
+				}
+			}
+			indexType = newIndexType
+			if err := validateIndexTypeAndMmap(ctx, indexType, indexParamsMap, false); err != nil {
 				return err
 			}
 		}
 		metricType, metricTypeExist := indexParamsMap[common.MetricTypeKey]
 		if !metricTypeExist {
 			return merr.WrapErrParameterInvalid("valid index params", "invalid index params", "metric type not set for vector index")
+		}
+		if cit.functionSchema.GetType() == schemapb.FunctionType_BM25 && metricType != metric.BM25 {
+			return merr.WrapErrParameterInvalid("valid index params", "invalid index params", "BM25 Function output field only supports BM25 metric type")
+		}
+		if cit.functionSchema.GetType() == schemapb.FunctionType_MinHash && preMergeMetric == metric.MHJACCARD && metricType != metric.MHJACCARD {
+			return merr.WrapErrParameterInvalid("valid index params", "invalid index params", "MinHash Function output field only supports MHJACCARD metric type")
 		}
 		if typeutil.IsDenseFloatVectorType(cit.fieldSchema.DataType) {
 			if !funcutil.SliceContain(indexparamcheck.FloatVectorMetrics, metricType) {
