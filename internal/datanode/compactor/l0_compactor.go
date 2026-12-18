@@ -385,13 +385,21 @@ func (t *LevelZeroCompactionTask) process(ctx context.Context, targetSegments []
 			uint64(len(d.offsets))*uint64(unsafe.Sizeof(int(0)))
 	}
 	results := make([]*datapb.CompactionSegment, 0, len(targetSegments))
-	if len(budgets) == 0 {
-		// EOF validation succeeded, but every assignment was dropped.
-		for _, target := range targetSegments {
-			results = append(results, &datapb.CompactionSegment{SegmentID: target.GetSegmentID(), Channel: t.plan.GetChannel(),
-				Stats: buildCompactionOutputStats(nil, nil, nil, 0)})
+	if _, all := budgets[common.AllPartitionsID]; !all {
+		// Dropped fields can leave a partition with no mutations to probe.
+		targetSegments = lo.Filter(targetSegments, func(target *datapb.CompactionSegmentBinlogs, _ int) bool {
+			if _, ok := budgets[target.GetPartitionID()]; ok {
+				return true
+			}
+			results = append(results, &datapb.CompactionSegment{
+				SegmentID: target.GetSegmentID(), Channel: t.plan.GetChannel(),
+				Stats: buildCompactionOutputStats(nil, nil, nil, 0),
+			})
+			return false
+		})
+		if len(targetSegments) == 0 {
+			return results, nil
 		}
-		return results, nil
 	}
 	if float64(resident) >= memLimit {
 		return nil, merr.Wrapf(merr.ErrServiceMemoryLimitExceeded, "decoded L0 inputs require %d bytes, limit %.0f", resident, memLimit)
@@ -525,8 +533,13 @@ func prepareL0Updates(d storage.MutationDelta) *l0UpdateBatch {
 	}
 	b.keys = make([]storage.PrimaryKey, 0, b.offsets[len(d.Rows)])
 	for i, row := range d.Rows {
-		b.keys = storage.AppendPrimaryKeys(b.keys, row.PrimaryKeys)
-		// The reader transferred ownership. Retain just the BF representation.
+		for _, pk := range row.PrimaryKeys.GetIntId().GetData() {
+			b.keys = append(b.keys, storage.NewInt64PrimaryKey(pk))
+		}
+		// Decode already copied strings out of Arrow, so the BF keys can own them directly.
+		for _, pk := range row.PrimaryKeys.GetStrId().GetData() {
+			b.keys = append(b.keys, &storage.VarCharPrimaryKey{Value: pk})
+		}
 		b.Rows[i].PrimaryKeys = nil
 	}
 	return b

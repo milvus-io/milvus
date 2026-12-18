@@ -284,7 +284,7 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 	// 1. no more task to schedule (the task queue is empty)
 	// 2. no available slots
 	for {
-		t, err := c.queueTasks.dequeue(true)
+		t, err := c.queueTasks.dequeueAndReserve()
 		if err != nil {
 			break // 1. no more task to schedule
 		}

@@ -52,6 +52,7 @@ func ReadMutationDelta(ctx context.Context, file *datapb.Binlog, scope deltacode
 	if err != nil {
 		return err
 	}
+	from, to := file.GetTimestampFrom(), file.GetTimestampTo()
 	var physicalRows, keys int64
 	for {
 		if err := ctx.Err(); err != nil {
@@ -72,7 +73,14 @@ func ReadMutationDelta(ctx context.Context, file *datapb.Binlog, scope deltacode
 		if err != nil {
 			return err
 		}
-		// Decode validates the PK list but may project out dropped-field rows.
+		// Validate the physical columns even for rows projected out by Decode.
+		if from != 0 || to != 0 {
+			for _, value := range rec.Column(1).(*array.Int64).Int64Values() {
+				if ts := uint64(value); ts < from || (to != 0 && ts > to) {
+					return merr.WrapErrDataIntegrityMsg("UPDATE log %d timestamp %d outside [%d, %d]", file.GetLogID(), ts, from, to)
+				}
+			}
+		}
 		// Count the original list range, including when the record is sliced.
 		if n := rec.NumRows(); n > 0 {
 			pks := rec.Column(0).(*array.List)

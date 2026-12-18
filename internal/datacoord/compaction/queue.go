@@ -129,11 +129,7 @@ func (q *CompactionQueue) pushLocked(t ctask.CompactionTask) {
 	heap.Push(&q.pq, &Item[ctask.CompactionTask]{value: t, priority: q.prioritizer(t)})
 }
 
-func (q *CompactionQueue) Dequeue() (ctask.CompactionTask, error) {
-	return q.dequeue(false)
-}
-
-func (q *CompactionQueue) dequeue(reserve bool) (ctask.CompactionTask, error) {
+func (q *CompactionQueue) dequeueAndReserve() (ctask.CompactionTask, error) {
 	q.lock.Lock()
 	defer q.lock.Unlock()
 
@@ -142,9 +138,7 @@ func (q *CompactionQueue) dequeue(reserve bool) (ctask.CompactionTask, error) {
 	}
 
 	item := heap.Pop(&q.pq).(*Item[ctask.CompactionTask])
-	if reserve {
-		q.reservedSlots++
-	}
+	q.reservedSlots++
 	return item.value, nil
 }
 

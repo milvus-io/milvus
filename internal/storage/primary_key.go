@@ -330,11 +330,7 @@ func ParseFieldData2PrimaryKeys(data *schemapb.FieldData) ([]PrimaryKey, error) 
 }
 
 func ParseIDs2PrimaryKeys(ids *schemapb.IDs) []PrimaryKey {
-	return AppendPrimaryKeys(make([]PrimaryKey, 0), ids)
-}
-
-// AppendPrimaryKeys converts IDs into the caller's destination in input order.
-func AppendPrimaryKeys(ret []PrimaryKey, ids *schemapb.IDs) []PrimaryKey {
+	ret := make([]PrimaryKey, 0)
 	switch ids.IdField.(type) {
 	case *schemapb.IDs_IntId:
 		int64Pks := ids.GetIntId().GetData()
@@ -408,7 +404,7 @@ func ParsePrimaryKeys2IDs(pks []PrimaryKey) *schemapb.IDs {
 	}
 	switch pks[0].Type() {
 	case schemapb.DataType_Int64:
-		int64Pks := make([]int64, 0)
+		int64Pks := make([]int64, 0, len(pks))
 		for _, pk := range pks {
 			int64Pks = append(int64Pks, pk.(*Int64PrimaryKey).Value)
 		}
@@ -418,7 +414,7 @@ func ParsePrimaryKeys2IDs(pks []PrimaryKey) *schemapb.IDs {
 			},
 		}
 	case schemapb.DataType_VarChar:
-		stringPks := make([]string, 0)
+		stringPks := make([]string, 0, len(pks))
 		for _, pk := range pks {
 			stringPks = append(stringPks, pk.(*VarCharPrimaryKey).Value)
 		}

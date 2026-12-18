@@ -1365,10 +1365,11 @@ func (s *Server) ManualCompaction(ctx context.Context, req *milvuspb.ManualCompa
 	}
 
 	var id int64
+	var taskCnt int
 	var err error
 	if req.GetMajorCompaction() || req.GetL0Compaction() || req.GetTargetSize() != 0 ||
 		compaction.IsTargetBasedManualRewriteCompactionRequest(req) {
-		id, err = s.compactionTriggerManager.ManualTrigger(ctx, req)
+		id, taskCnt, err = s.compactionTriggerManager.ManualTrigger(ctx, req)
 	} else {
 		id, err = s.compactionTrigger.TriggerCompaction(ctx, compaction.NewCompactionSignal().
 			WithIsForce(true).
@@ -1395,14 +1396,8 @@ func (s *Server) ManualCompaction(ctx context.Context, req *milvuspb.ManualCompa
 		return resp, nil
 	}
 
-	var taskCnt int
-	if req.GetL0Compaction() && req.GetTargetSize() == 0 {
-		// A submitted prefix may already be running, finished, or temporarily
-		// outside the queue during scheduling.
-		if id > 0 {
-			taskCnt = s.compactionTaskMeta.CountCompactionTasksByTriggerID(id)
-		}
-	} else {
+	// Manual L0 reports successful admissions even when a rejected task remains in metadata.
+	if !req.GetL0Compaction() || req.GetTargetSize() != 0 {
 		taskCnt = s.compactionInspector.GetCompactionTasksNumBySignalID(id)
 	}
 	if taskCnt == 0 {

@@ -142,6 +142,9 @@ func LoadStatsFromPaths(ctx context.Context, chunkManager storage.ChunkManager, 
 			return nil, merr.WrapErrDataIntegrityMsg("segment %d bloom filter %d has field %d type %d, expected field %d type %d",
 				segmentID, i, stat.FieldID, stat.PkType, pkField.GetFieldID(), pkField.GetDataType())
 		}
+		if stat.MinPk != nil && stat.MaxPk != nil && stat.MinPk.GT(stat.MaxPk) {
+			return nil, merr.WrapErrDataIntegrityMsg("segment %d bloom filter %d has inverted PK bounds", segmentID, i)
+		}
 		pkStat := &storage.PkStatistics{
 			PkFilter: stat.BF,
 			MinPK:    stat.MinPk,

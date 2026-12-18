@@ -1708,10 +1708,7 @@ func TestManualCompaction(t *testing.T) {
 		svr.compactionTriggerManager = mockTriggerManager
 		mockTriggerManager.EXPECT().ManualTrigger(mock.Anything, mock.MatchedBy(func(req *milvuspb.ManualCompactionRequest) bool {
 			return req.GetCollectionID() == 1 && req.GetL0Compaction()
-		})).Return(1, nil)
-
-		svr.compactionTaskMeta = ctask.NewCompactionTaskMetaOverCatalog(nil)
-		svr.compactionTaskMeta.CompactionTasks[1] = map[int64]*datapb.CompactionTask{10: {TriggerID: 1, PlanID: 10}}
+		})).Return(1, 1, nil)
 		resp, err := svr.ManualCompaction(context.TODO(), &milvuspb.ManualCompactionRequest{
 			CollectionID: 1,
 			Timetravel:   1,

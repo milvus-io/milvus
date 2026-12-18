@@ -503,7 +503,7 @@ func (s *CompactionTriggerManagerSuite) TestManualTriggerIsNotCapped() {
 	// No isFull expectation is set, so a call would fail the test.
 	s.inspector.EXPECT().EnqueueCompaction(mock.Anything).Return(nil).Times(3)
 
-	_, err := s.triggerManager.ManualTrigger(context.Background(), &milvuspb.ManualCompactionRequest{
+	_, _, err := s.triggerManager.ManualTrigger(context.Background(), &milvuspb.ManualCompactionRequest{
 		CollectionID: s.testLabel.CollectionID,
 		L0Compaction: true,
 	})
@@ -536,7 +536,7 @@ func (s *CompactionTriggerManagerSuite) TestManualTriggerSkipExternal() {
 	}, nil)
 	s.triggerManager.handler = handler
 
-	targetID, err := s.triggerManager.ManualTrigger(context.Background(), &milvuspb.ManualCompactionRequest{
+	targetID, _, err := s.triggerManager.ManualTrigger(context.Background(), &milvuspb.ManualCompactionRequest{
 		CollectionID: 1,
 	})
 
@@ -561,7 +561,7 @@ func (s *CompactionTriggerManagerSuite) TestManualTriggerRecordsRewriteTargetWhe
 	s.mockAlloc.EXPECT().AllocID(mock.Anything).Return(int64(100), nil).Once()
 	s.mockAlloc.EXPECT().AllocTimestamp(mock.Anything).Return(uint64(200), nil).Once()
 
-	targetID, err := s.triggerManager.ManualTrigger(context.Background(), &milvuspb.ManualCompactionRequest{
+	targetID, _, err := s.triggerManager.ManualTrigger(context.Background(), &milvuspb.ManualCompactionRequest{
 		CollectionID: s.testLabel.CollectionID,
 		SegmentIds:   []int64{20, 10},
 	})
@@ -595,7 +595,7 @@ func (s *CompactionTriggerManagerSuite) TestManualTriggerRejectsRewriteTargetWhe
 	handler.EXPECT().GetCollection(mock.Anything, s.testLabel.CollectionID).Return(&meta.CollectionInfo{}, nil)
 	s.triggerManager.handler = handler
 
-	targetID, err := s.triggerManager.ManualTrigger(context.Background(), &milvuspb.ManualCompactionRequest{
+	targetID, _, err := s.triggerManager.ManualTrigger(context.Background(), &milvuspb.ManualCompactionRequest{
 		CollectionID: s.testLabel.CollectionID,
 	})
 
@@ -799,7 +799,7 @@ func (s *CompactionTriggerManagerSuite) TestManualTriggerL0Compaction() {
 		}).Return(nil).Once()
 
 	// Test L0 manual trigger
-	triggerID, err := s.triggerManager.ManualTrigger(context.Background(), &milvuspb.ManualCompactionRequest{
+	triggerID, _, err := s.triggerManager.ManualTrigger(context.Background(), &milvuspb.ManualCompactionRequest{
 		CollectionID: s.testLabel.CollectionID,
 		L0Compaction: true,
 	})
@@ -812,7 +812,7 @@ func (s *CompactionTriggerManagerSuite) TestManualTriggerInvalidParams() {
 	handler := meta.NewNMockHandler(s.T())
 	handler.EXPECT().GetCollection(mock.Anything, mock.Anything).Return(&meta.CollectionInfo{}, nil)
 	s.triggerManager.handler = handler
-	triggerID, err := s.triggerManager.ManualTrigger(context.Background(), &milvuspb.ManualCompactionRequest{
+	triggerID, _, err := s.triggerManager.ManualTrigger(context.Background(), &milvuspb.ManualCompactionRequest{
 		CollectionID: s.testLabel.CollectionID,
 	})
 	s.NoError(err)
