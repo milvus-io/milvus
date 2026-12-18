@@ -3181,13 +3181,25 @@ func (s *Server) broadcastCommitImportMessage(ctx context.Context, job bulkimpor
 	// that may already be durable goes on: a job with the commit fence, or one
 	// already Committing or Completed. Any other job is rejected, and the
 	// import checker fails it.
-	if !s.meta.GetCollection(job.GetCollectionID()).IsCreated() {
+	mayBeDurable := func() bool {
+		if s.importMeta == nil {
+			return false
+		}
 		current := s.importMeta.GetJob(ctx, job.GetJobID())
-		mayBeDurable := current != nil &&
+		return current != nil &&
 			(current.GetCommitBroadcastStarted() || bulkimport.UnfailableJobStates.Contain(current.GetState()))
-		if !mayBeDurable {
+	}
+	if !s.meta.GetCollection(job.GetCollectionID()).IsCreated() {
+		if !mayBeDurable() {
 			return merr.WrapErrCollectionNotFound(job.GetCollectionID(), "collection dropped before import commit")
 		}
+	}
+	// Reject committing an import into a collection that now has a live
+	// PRIMARY_KEY index (for example after a TruncateCollection raced with an
+	// already-created Pending/PreImporting import job), unless the commit
+	// broadcast may already be durable.
+	if index.HasLivePKIndex(s.indexMeta, job.GetCollectionID()) && !mayBeDurable() {
+		return index.ErrPKIndexRejects("import commit", job.GetCollectionID())
 	}
 	if err := s.prepareImportPublication(ctx, job); err != nil {
 		return err

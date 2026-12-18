@@ -459,6 +459,27 @@ func (r *recoveryStorageImpl) initRecoveryModules(
 			return merr.Wrap(err, "recover the primary key index")
 		}
 		r.pkindex = rec
+	} else if err := checkNoActivePKIndexWhenManagerNil(vchannels); err != nil {
+		return err
+	}
+	return nil
+}
+
+// checkNoActivePKIndexWhenManagerNil fails WAL open when PKIndexManager is nil
+// while any non-dropped vchannel still carries an active PRIMARY_KEY index,
+// preventing silent deduplication bypass and WAL checkpoint advancement past
+// uncommitted index writes.
+func checkNoActivePKIndexWhenManagerNil(vchannels map[string]*streamingpb.VChannelMeta) error {
+	for _, vch := range vchannels {
+		if vch.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_DROPPED {
+			continue
+		}
+		if pkIdx := vch.GetCollectionInfo().GetPkIndex(); pkIdx != nil {
+			return merr.WrapErrServiceInternalMsg(
+				"primary key index manager is nil while vchannel %s has active primary key index %d",
+				vch.GetVchannel(), pkIdx.GetIndexId(),
+			)
+		}
 	}
 	return nil
 }

@@ -445,7 +445,12 @@ func TestMarkReadyRefreshesDirtyBeforeUnblockingHandover(t *testing.T) {
 	t.Cleanup(ch.Close)
 	env.client.assign(testTerm)
 
-	idx, _, err := ch.CreateCollection(ctx, "v1", 1, schemapb.DataType_Int64)
+	idx, _, err := ch.OpenIndex(ctx, IndexSpec{
+		VChannel:     "v1",
+		CollectionID: 1,
+		IndexID:      1,
+		PKDataType:   schemapb.DataType_Int64,
+	})
 	require.NoError(t, err)
 	require.False(t, idx.Ready())
 	idx.setCommitted(ManifestView{Version: 1, CheckpointTimeTick: 50})

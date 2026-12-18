@@ -109,11 +109,11 @@ func TestBroadcastAckExtra(t *testing.T) {
 			ackExtraOutcome(t, r.broadcastAckExtraLocked(newAckExtraCreateIndex(t, "v1", 6, pk))))
 	})
 
-	t.Run("disabled on the node", func(t *testing.T) {
+	t.Run("enabled even when node create switch is off", func(t *testing.T) {
 		setNodePKIndexEnabled(t, "false")
 		msg := newAckExtraCreateIndex(t, "v1", 5, pk)
 		r := newAckExtraStorage(t, msg)
-		require.Equal(t, pkindexpb.CreateIndexAckResult_DISABLED, ackExtraOutcome(t, r.broadcastAckExtraLocked(msg)))
+		require.Equal(t, pkindexpb.CreateIndexAckResult_ENABLED, ackExtraOutcome(t, r.broadcastAckExtraLocked(msg)))
 	})
 
 	t.Run("no extra for other messages", func(t *testing.T) {

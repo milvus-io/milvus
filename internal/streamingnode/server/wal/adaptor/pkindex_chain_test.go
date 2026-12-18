@@ -859,6 +859,20 @@ func TestPKIndexChainRecoveryWithManifestCheckpointAndWALDelta(t *testing.T) {
 	_, err := w1.Append(ctx, createMsg)
 	require.NoError(t, err)
 
+	const indexID = int64(200)
+	createIdxMsg := message.NewCreateIndexMessageBuilderV2().
+		WithVChannel(vchannel).
+		WithHeader(&message.CreateIndexMessageHeader{
+			CollectionId: colID,
+			FieldId:      100,
+			IndexId:      indexID,
+			IndexType:    common.PrimaryKeyIndexType,
+		}).
+		WithBody(&message.CreateIndexMessageBody{}).
+		MustBuildMutable()
+	_, err = w1.Append(ctx, createIdxMsg)
+	require.NoError(t, err)
+
 	ins10Res, err := w1.Append(ctx, pkChainInsertV2(vchannel, colID, partID, []int64{10}, []int64{100}))
 	require.NoError(t, err)
 
@@ -892,7 +906,7 @@ func TestPKIndexChainRecoveryWithManifestCheckpointAndWALDelta(t *testing.T) {
 
 	var manifestTT uint64
 	require.Eventually(t, func() bool {
-		answers, err := committer.GetRecoveryManifests(ctx, []snpkindex.VChannelRef{{CollectionID: colID, VChannel: vchannel}})
+		answers, err := committer.GetRecoveryManifests(ctx, []snpkindex.VChannelRef{{CollectionID: colID, IndexID: indexID, VChannel: vchannel}})
 		if err != nil || len(answers) != 1 || !answers[0].Found {
 			return false
 		}
@@ -924,7 +938,7 @@ func TestPKIndexChainRecoveryWithManifestCheckpointAndWALDelta(t *testing.T) {
 		return err == nil && len(vals) == 1 && vals[0] != nil
 	}, 10*time.Second, 20*time.Millisecond, "observe must apply post-checkpoint delta pk=20")
 
-	answers, err := committer.GetRecoveryManifests(ctx, []snpkindex.VChannelRef{{CollectionID: colID, VChannel: vchannel}})
+	answers, err := committer.GetRecoveryManifests(ctx, []snpkindex.VChannelRef{{CollectionID: colID, IndexID: indexID, VChannel: vchannel}})
 	require.NoError(t, err)
 	require.Len(t, answers, 1)
 	require.True(t, answers[0].Found)
@@ -1078,6 +1092,19 @@ func TestPKIndexChainFencedHandoverKeepsWALWritable(t *testing.T) {
 		WithBody(&msgpb.CreateCollectionRequest{CollectionName: "pk_chain_fenced_col", CollectionSchema: pkChainSchema()}).
 		MustBuildMutable()
 	_, err = w.Append(ctx, createMsg)
+	require.NoError(t, err)
+
+	createIdxMsg := message.NewCreateIndexMessageBuilderV2().
+		WithVChannel(vchannel).
+		WithHeader(&message.CreateIndexMessageHeader{
+			CollectionId: colID,
+			FieldId:      100,
+			IndexId:      200,
+			IndexType:    common.PrimaryKeyIndexType,
+		}).
+		WithBody(&message.CreateIndexMessageBody{}).
+		MustBuildMutable()
+	_, err = w.Append(ctx, createIdxMsg)
 	require.NoError(t, err)
 
 	ins10Res, err := w.Append(ctx, pkChainInsertV2(vchannel, colID, partID, []int64{10}, []int64{100}))

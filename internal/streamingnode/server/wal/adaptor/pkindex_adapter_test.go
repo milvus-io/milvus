@@ -410,3 +410,152 @@ func TestPKIndexWALAdapterOnPromoteBarrier(t *testing.T) {
 	require.True(t, ok)
 	assert.NotNil(t, target.Decider)
 }
+
+func TestPKIndexWALAdapterConcurrentLookupNeverBypassesBarriers(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("pending create barrier", func(t *testing.T) {
+		const (
+			pchannel = "adapter-race-pending-p0"
+			vchannel = "adapter-race-pending-p0_1v0"
+			colID    = int64(1)
+		)
+		var mu sync.Mutex
+		curState := snpkindex.VChannelState{
+			EverWritten: streamingpb.VChannelWriteHistory_VCHANNEL_WRITE_HISTORY_NEVER,
+			Schema:      adapterTestSchema(),
+		}
+		adapter, rec := newTestPKIndexAdapter(t, pchannel, func(vch string) (snpkindex.VChannelState, bool) {
+			if vch != vchannel {
+				return snpkindex.VChannelState{}, false
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			return curState, true
+		})
+
+		const (
+			writers = 8
+			rounds  = 30
+		)
+		for round := range rounds {
+			baseTT := uint64(100 + round*10)
+			indexID := int64(200 + round)
+			adapter.OnCreateIndexPending(vchannel, indexID, baseTT)
+
+			start := make(chan struct{})
+			errs := make(chan error, writers)
+			var wg sync.WaitGroup
+			for range writers {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-start
+					for range 16 {
+						target, ok, err := adapter.Lookup(vchannel)
+						if err != nil {
+							var waitErr *pendingEnableWaitError
+							if !assert.ErrorAs(t, err, &waitErr) {
+								errs <- err
+								return
+							}
+							continue
+						}
+						if !ok || target.Decider == nil {
+							errs <- assert.AnError
+							return
+						}
+					}
+				}()
+			}
+
+			close(start)
+			mu.Lock()
+			curState.PKIndex = &streamingpb.PKIndexOfVChannel{IndexId: indexID, CheckpointTimeTick: baseTT}
+			mu.Unlock()
+			if after := rec.ObserveMessage(ctx, immCreatePKIndexMsg(vchannel, colID, indexID, baseTT)); after != nil {
+				after(ctx)
+			}
+			wg.Wait()
+			close(errs)
+			for err := range errs {
+				require.NoError(t, err, "concurrent Lookup bypassed pending CreateIndex barrier in round %d", round)
+			}
+
+			// Drop the index before the next round so the next CreateIndex opens fresh.
+			dropTT := baseTT + 5
+			adapter.OnDropIndexAppended(vchannel, []int64{indexID}, dropTT)
+			mu.Lock()
+			curState.PKIndex = nil
+			mu.Unlock()
+			if after := rec.ObserveMessage(ctx, immDropPKIndexMsg(vchannel, colID, []int64{indexID}, dropTT)); after != nil {
+				after(ctx)
+			}
+			rec.ObserveMessage(ctx, immTimeTickMsg(pchannel, dropTT+1))
+		}
+	})
+
+	t.Run("promote barrier", func(t *testing.T) {
+		const (
+			pchannel = "adapter-race-promote-p0"
+			vchannel = "adapter-race-promote-p0_1v0"
+			colID    = int64(1)
+			indexID  = int64(300)
+		)
+		var mu sync.Mutex
+		curState := snpkindex.VChannelState{
+			EverWritten: streamingpb.VChannelWriteHistory_VCHANNEL_WRITE_HISTORY_NEVER,
+			Schema:      adapterTestSchema(),
+		}
+		adapter, rec := newTestPKIndexAdapter(t, pchannel, func(vch string) (snpkindex.VChannelState, bool) {
+			if vch != vchannel {
+				return snpkindex.VChannelState{}, false
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			return curState, true
+		})
+
+		adapter.OnPromote(105)
+		mu.Lock()
+		curState.PKIndex = &streamingpb.PKIndexOfVChannel{IndexId: indexID, CheckpointTimeTick: 100}
+		mu.Unlock()
+		if after := rec.ObserveMessage(ctx, immCreatePKIndexMsg(vchannel, colID, indexID, 100)); after != nil {
+			after(ctx)
+		}
+
+		const writers = 8
+		start := make(chan struct{})
+		errs := make(chan error, writers)
+		var wg sync.WaitGroup
+		for range writers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				for range 32 {
+					target, ok, err := adapter.Lookup(vchannel)
+					if err != nil {
+						var waitErr *pendingEnableWaitError
+						if !assert.ErrorAs(t, err, &waitErr) {
+							errs <- err
+							return
+						}
+						continue
+					}
+					if !ok || target.Decider == nil {
+						errs <- assert.AnError
+						return
+					}
+				}
+			}()
+		}
+		close(start)
+		rec.ObserveMessage(ctx, immTimeTickMsg(pchannel, 106))
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			require.NoError(t, err, "concurrent Lookup bypassed promoteTT barrier")
+		}
+	})
+}
