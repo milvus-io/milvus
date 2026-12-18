@@ -75,23 +75,15 @@ func TestKeyPropagationFlush(t *testing.T) {
 }
 
 func TestKeyPropagationImport(t *testing.T) {
-	t.Skip("IT introduced by #53450: QueryView adaptation and acceptance deferred to a separate PR")
 	for _, protocol := range []int{2, 3} {
 		for _, source := range []bool{false, true} {
-			for _, target := range []bool{false, true} {
-				stages := []string{"none"}
-				if target {
-					stages = append(stages, "preimport", "import")
-					if protocol == 3 {
-						stages = append(stages, "reshard")
-					}
-				}
-				for _, stage := range stages {
-					t.Run(fmt.Sprintf("protocol%d/source=%t/target=%t/fault=%s", protocol, source, target, stage), func(t *testing.T) {
-						suite.Run(t, &propagationImportSuite{protocol: protocol, sourceEncrypted: source, targetEncrypted: target, faultStage: stage})
-					})
-				}
-			}
+			t.Run(fmt.Sprintf("protocol%d/source=%t", protocol, source), func(t *testing.T) {
+				s := &propagationImportSuite{protocol: protocol, sourceEncrypted: source}
+				s.SetT(t)
+				s.SetupSuite()
+				t.Cleanup(s.TearDownSuite)
+				s.runBackups()
+			})
 		}
 	}
 }
@@ -197,7 +189,7 @@ func (f propagationFixture) faultHits(t *testing.T, fault keyFaultControl) []key
 	t.Helper()
 	var hits []keyObservation
 	for _, event := range f.observations(t, "go") {
-		if event.Role == fault.Role && event.EZID == fault.EZID && event.CollectionID == fault.CollectionID &&
+		if (fault.Role == "*" || event.Role == fault.Role) && event.EZID == fault.EZID && event.CollectionID == fault.CollectionID &&
 			event.Operation == fault.Operation && event.Outcome == "unavailable" {
 			if fault.Caller != "" {
 				found := false
@@ -271,9 +263,17 @@ func (f propagationFixture) assertNotRegistered(t *testing.T, nodeID, ezID int64
 }
 
 func (s *rawDataSuite) coldDataNode(f propagationFixture) int64 {
+	s.stopDataNodes()
+	return s.startColdDataNode(f)
+}
+
+func (s *rawDataSuite) stopDataNodes() {
 	for _, node := range s.Cluster.GetAllDataNodes() {
 		s.Require().NoError(node.Stop())
 	}
+}
+
+func (s *rawDataSuite) startColdDataNode(f propagationFixture) int64 {
 	nodeID := s.Cluster.AddDataNode().GetNodeID()
 	for _, event := range f.observations(s.T(), "go") {
 		s.Require().False(event.NodeID == nodeID && event.EZID == s.ezID && event.Operation == "register",
