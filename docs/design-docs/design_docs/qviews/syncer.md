@@ -359,6 +359,10 @@ uses the existing single send loop. Collection count does not multiply samples
 or streams. One ReliableSyncer owns one resumable stream per QN ID; server-side
 global singleton enforcement is not assumed during coordinator transitions.
 
+A watermark alone does not reset reconnect backoff: a draining QN can send it
+immediately before Close. An idle stream that survives the stable interval still
+resets backoff through the existing stream-duration check.
+
 The receiver accepts reports only from a QN stream and obtains node identity
 from the stream target. A per-connection generation fences old reports and late
 disconnect callbacks. Disconnect invalidates the sample. Uninitialized/failed

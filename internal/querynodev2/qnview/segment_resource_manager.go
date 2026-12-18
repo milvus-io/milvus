@@ -82,6 +82,7 @@ type segmentBinding struct {
 	retryBackoff          *backoff.ExponentialBackOff
 	capacityRejectedSince time.Time
 	capacityFirstRejected time.Time
+	lastCapacityReason    viewpb.SegmentPerparingFailure_Reason
 }
 
 type preparedSegmentRead struct {
@@ -635,18 +636,24 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 			return selected[index.GetIndexID()] == nil
 		})
 	}
+	// Physical loading performs admission through segmentLoadPacer and may also
+	// perform inner checks without a competing-reservation snapshot (for example
+	// eager Bloom-filter memory). Only the complete attempt can clear the
+	// rejection window; inner checks without a snapshot use the bounded
+	// contention window rather than assuming that the node is quiet.
 	ctx = segments.WithPhysicalLoadTiming(ctx, &timing.physicalDetail)
 	defer func() {
 		timing.reserveResource = timing.physicalDetail.ReserveResource
 		timing.releaseResource = timing.physicalDetail.ReleaseResource
 		m.mu.Lock()
 		replan := b.reservationNeedsReplanLocked(time.Now(), reservationHasCompeting(err), err)
-		m.mu.Unlock()
-		if replan && ctx.Err() == nil && b.view.ctx.Err() == nil {
-			m.failView(b.view, err, &viewpb.SegmentPerparingFailure{
-				SegmentId: r.id, Reason: reservationFailureReason(err),
-			})
+		if !replan || ctx.Err() != nil || b.view.ctx.Err() != nil {
+			m.mu.Unlock()
+			return
 		}
+		failures := b.view.capacityFailuresLocked()
+		m.mu.Unlock()
+		m.failView(b.view, err, failures...)
 	}()
 	var base *segmentBase
 	var reuse segments.ReadState

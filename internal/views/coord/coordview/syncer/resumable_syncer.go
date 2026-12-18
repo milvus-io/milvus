@@ -223,7 +223,8 @@ func (rs *resumableSyncer) recvLoop(ctx context.Context, stream viewpb.ViewSyncS
 			if rs.receiveWatermarks != nil {
 				rs.receiveWatermarks(report)
 			}
-			receivedResponse = true
+			// QN sends this before an immediate Close during drain. A sample
+			// alone does not establish a healthy stream or reset reconnect backoff.
 			continue
 		}
 		if feedback := resp.GetViewFeedback(); feedback != nil {
