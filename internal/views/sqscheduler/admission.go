@@ -9,6 +9,12 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
+// Keep wait estimates separate so a starved background head cannot
+// cause a new foreground submission to fail admission.
+type admissionQueues struct {
+	cpu, gpu admissionQueue
+}
+
 // Only handles waiting for their first claim contribute to admission pressure.
 // The dispatch heap also contains running handles with parallel work, so its
 // head cannot measure this wait. All access is under scheduler.mu.
@@ -99,7 +105,7 @@ func (s *SQScheduler) CleanupQueued() {
 	}
 	s.lastCleanup.Store(&now)
 	cutoff := now.Add(max(0, cfg.SchedulePolicyTaskDeadlineAdvance.GetAsDurationByParse()))
-	for _, q := range []*admissionQueue{&s.cpuAdmission, &s.gpuAdmission} {
+	for _, q := range []*admissionQueue{&s.foreground.cpu, &s.foreground.gpu, &s.background.cpu, &s.background.gpu} {
 		for e := q.waiting.Front(); e != nil; {
 			h := e.Value.(*SQHandle)
 			e = e.Next()

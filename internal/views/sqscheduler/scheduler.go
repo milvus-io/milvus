@@ -18,22 +18,23 @@ import (
 // SQScheduler dispatches ready Search and Query tasks on one worker. Scans,
 // reductions and other stages share its execution slots.
 type SQScheduler struct {
-	mu            sync.Mutex
-	changed       *sync.Cond
-	resizeWatcher config.EventHandler
-	sequence      uint64 // admission order under mu
-	queue         pendingQueue
-	handles       map[*SQHandle]struct{}
-	slots         executionSlots
-	cpuAdmission  admissionQueue
-	gpuAdmission  admissionQueue
-	lastCleanup   atomic.Pointer[time.Time]
-	canceled      chan *SQHandle
-	stop          chan struct{}
-	closed        bool
-	wg            sync.WaitGroup
-	serverID      int64
-	metrics       *metrics.SQSchedulerMetrics
+	mu               sync.Mutex
+	changed          *sync.Cond
+	resizeWatcher    config.EventHandler
+	foregroundStreak int    // physical claims while background work is eligible, under mu
+	sequence         uint64 // admission order under mu
+	queue            pendingQueue
+	handles          map[*SQHandle]struct{}
+	slots            executionSlots
+	foreground       admissionQueues
+	background       admissionQueues
+	lastCleanup      atomic.Pointer[time.Time]
+	canceled         chan *SQHandle
+	stop             chan struct{}
+	closed           bool
+	wg               sync.WaitGroup
+	serverID         int64
+	metrics          *metrics.SQSchedulerMetrics
 }
 
 // A physical task claims one segment from each logical member. Each member
@@ -139,7 +140,11 @@ func (s *SQScheduler) dispatchLoop() {
 	for !s.closed {
 		var head *stageTask
 		if s.slots.available(false) {
-			head = s.queue.peek(s.slots.gpuAvailable())
+			gpu := s.slots.gpuAvailable()
+			head = s.backgroundDueLocked(gpu)
+			if head == nil {
+				head = s.queue.peek(gpu)
+			}
 		}
 		if head == nil {
 			s.changed.Wait()
@@ -153,6 +158,33 @@ func (s *SQScheduler) dispatchLoop() {
 		s.wg.Add(1)
 		go s.executeTask(task)
 	}
+}
+
+// Count only successful physical reservations, including inline continuations.
+// A failed or expired selection cannot spend a turn. The class gets a share
+// of claims, not elapsed time: operators are non-preemptible.
+func (s *SQScheduler) acquireLocked(r *stageRequest) {
+	if r.owner.background || s.queue.peekBackground(true) == nil {
+		s.foregroundStreak = 0
+	} else if n := paramtable.Get().QueryViewCfg.BackgroundDispatchInterval.GetAsInt(); n < 2 {
+		s.foregroundStreak = 0
+	} else if s.queue.peekBackground(s.slots.gpuAvailable()) != nil {
+		// While all pending background work is GPU-blocked, unrelated
+		// CPU claims must neither advance nor erase its progress.
+		s.foregroundStreak = min(s.foregroundStreak+1, n-1)
+	}
+	s.slots.acquire(r.gpu)
+}
+
+func (s *SQScheduler) backgroundDueLocked(gpu bool) *stageTask {
+	if s.foregroundStreak == 0 {
+		return nil
+	}
+	n := paramtable.Get().QueryViewCfg.BackgroundDispatchInterval.GetAsInt()
+	if n < 2 || s.foregroundStreak < n-1 {
+		return nil
+	}
+	return s.queue.peekBackground(gpu)
 }
 
 // Select and detach the entire NQ group in the same critical section as slot
@@ -196,7 +228,7 @@ func (s *SQScheduler) reserveLocked(head *stageTask) *physicalTask {
 	if len(members) > 1 {
 		task.ctx, task.cancel = context.WithCancelCause(context.WithoutCancel(r.ctx))
 	}
-	s.slots.acquire(r.gpu)
+	s.acquireLocked(r)
 	for _, entry := range members {
 		s.queue.remove(entry)
 		task.claim(entry)
