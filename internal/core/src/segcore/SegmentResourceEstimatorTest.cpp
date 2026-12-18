@@ -1614,30 +1614,37 @@ TEST_F(SegmentResourceEstimatorTest, SerializedGroupKeepsUnhintedFieldBytes) {
     auto layout = std::make_shared<const SealedFieldLayout>(
         schema, LoadScope::FromLegacySchema(*schema));
     const CLoadFieldSizeHint hint{pk.get(), 1000};
-    for (int version : {2, 3}) {
-        proto::segcore::SegmentLoadInfo info;
-        info.set_storageversion(version);
-        info.set_num_of_rows(100);
-        auto* group = info.add_estimate_column_groups();
-        group->set_fieldid(0);
-        group->add_child_fields(pk.get());
-        group->add_child_fields(value.get());
-        auto* log = group->add_binlogs();
-        log->set_entries_num(100);
-        log->set_log_size(500);
-        LoadDiff diff;
-        if (version == 2) {
-            diff.binlogs_to_load.emplace_back(std::vector<FieldId>{pk, value},
-                                              *group);
-        } else {
-            diff.column_groups_to_load.push_back({0, {pk, value}});
+    for (bool mixed : {false, true}) {
+        for (int version : {2, 3}) {
+            proto::segcore::SegmentLoadInfo info;
+            info.set_storageversion(version);
+            info.set_num_of_rows(100);
+            auto* group = info.add_estimate_column_groups();
+            group->set_fieldid(0);
+            group->add_child_fields(pk.get());
+            group->add_child_fields(value.get());
+            auto* log = group->add_binlogs();
+            log->set_entries_num(mixed ? 50 : 100);
+            if (mixed) {
+                auto* measured = group->add_binlogs();
+                measured->set_entries_num(50);
+                measured->set_memory_size(500);
+            }
+            log->set_log_size(500);
+            LoadDiff diff;
+            if (version == 2) {
+                diff.binlogs_to_load.emplace_back(
+                    std::vector<FieldId>{pk, value}, *group);
+            } else {
+                diff.column_groups_to_load.push_back({0, {pk, value}});
+            }
+            const auto cost =
+                EstimateLoadDiffResources(SegmentLoadInfo(info, layout),
+                                          diff,
+                                          layout,
+                                          {1, 1, 1, 1, &hint, 1});
+            EXPECT_EQ(cost.profile.added_usage.memory_bytes, 1800);
         }
-        const auto cost =
-            EstimateLoadDiffResources(SegmentLoadInfo(info, layout),
-                                      diff,
-                                      layout,
-                                      {1, 1, 1, 1, &hint, 1});
-        EXPECT_EQ(cost.profile.added_usage.memory_bytes, 1800);
     }
 }
 
@@ -1681,14 +1688,17 @@ TEST_F(SegmentResourceEstimatorTest, MissingFileSizesPreserveKnownBytes) {
         EXPECT_EQ(hinted.profile.added_usage.memory_bytes,
                   version == 1 ? 150 : 390);
         if (version == 2) {
-            const CLoadFieldSizeHint single_hint{pk.get(), 90};
-            const auto partial =
-                EstimateLoadDiffResources(SegmentLoadInfo(info, layout),
-                                          diff,
-                                          layout,
-                                          {1, 1, 1, 1, &single_hint, 1});
-            EXPECT_EQ(partial.profile.added_usage.memory_bytes,
-                      100 + 6 * sizeof(int64_t));
+            for (int size : {10, 90}) {
+                const CLoadFieldSizeHint single_hint{pk.get(), size};
+                const auto partial =
+                    EstimateLoadDiffResources(SegmentLoadInfo(info, layout),
+                                              diff,
+                                              layout,
+                                              {1, 1, 1, 1, &single_hint, 1});
+                EXPECT_EQ(partial.profile.added_usage.memory_bytes,
+                          std::max(100 + 6 * sizeof(int64_t),
+                                   size + 10 * sizeof(int64_t)));
+            }
             EXPECT_EQ(cost.profile.shared_overhead.memory_bytes, 2 * bytes);
         } else {
             EXPECT_EQ(cost.profile.private_overhead.memory_bytes, bytes);
