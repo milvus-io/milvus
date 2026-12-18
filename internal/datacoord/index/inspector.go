@@ -509,7 +509,7 @@ func (i *IndexInspector) estimateIndexFieldSize(ctx context.Context, coll *meta.
 func (i *IndexInspector) reloadFromMeta() {
 	// The scheduler is already running. An Unissued build can be visited
 	// before the InProgress builds that occupy all available slots.
-	if gate, ok := i.scheduler.(interface{ BeginIndexRecovery() func() }); ok {
+	if gate, ok := i.scheduler.(task.IndexRecoveryGate); ok {
 		finish := gate.BeginIndexRecovery()
 		defer finish()
 	}

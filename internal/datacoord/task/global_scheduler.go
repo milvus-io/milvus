@@ -64,7 +64,16 @@ type GlobalScheduler interface {
 	Stop()
 }
 
-var _ GlobalScheduler = (*globalTaskScheduler)(nil)
+// IndexRecoveryGate lets the index inspector pause capped dispatch until it
+// has restored all running builds. BeginIndexRecovery returns the release function.
+type IndexRecoveryGate interface {
+	BeginIndexRecovery() func()
+}
+
+var (
+	_ GlobalScheduler   = (*globalTaskScheduler)(nil)
+	_ IndexRecoveryGate = (*globalTaskScheduler)(nil)
+)
 
 type globalTaskScheduler struct {
 	ctx    context.Context
@@ -705,9 +714,15 @@ func (s *globalTaskScheduler) check() {
 }
 
 func (s *globalTaskScheduler) updateTaskTimeMetrics() {
+	type queueStats struct {
+		maxWait   time.Duration
+		oldestID  int64
+		slowCount int
+	}
+	slowThreshold := paramtable.Get().DataCoordCfg.TaskSlowThreshold.GetAsDuration(time.Second)
 	var (
 		taskNumByTypeAndState = make(map[string]map[string]int64) // taskType => [taskState => taskNum]
-		maxTaskQueueingTime   = make(map[string]int64)
+		queues                = make(map[taskcommon.Type]*queueStats)
 		maxTaskRunningTime    = make(map[string]int64)
 	)
 
@@ -715,7 +730,6 @@ func (s *globalTaskScheduler) updateTaskTimeMetrics() {
 		taskNumByTypeAndState[taskType] = make(map[string]int64)
 	}
 
-	indexBlocked := s.indexSlots.blocked()
 	collectPendingMetricsFunc := func(taskID int64) {
 		task := s.pendingTasks.Get(taskID)
 		if task == nil {
@@ -728,16 +742,17 @@ func (s *globalTaskScheduler) updateTaskTimeMetrics() {
 		taskType := task.GetTaskType()
 
 		queueingTime := time.Since(task.GetTaskTime(taskcommon.TimeQueue))
-		// Capped builds are covered by the rate-limited admission log.
-		if queueingTime > paramtable.Get().DataCoordCfg.TaskSlowThreshold.GetAsDuration(time.Second) &&
-			(taskType != taskcommon.Index || !indexBlocked) {
-			mlog.Warn(s.ctx, "task queueing time is too long", mlog.FieldTaskID(taskID),
-				mlog.Int64("queueing time(ms)", queueingTime.Milliseconds()))
+		stats := queues[taskType]
+		if stats == nil {
+			stats = &queueStats{}
+			queues[taskType] = stats
 		}
-
-		maxQueueingTime, ok := maxTaskQueueingTime[taskType]
-		if !ok || maxQueueingTime < queueingTime.Milliseconds() {
-			maxTaskQueueingTime[taskType] = queueingTime.Milliseconds()
+		if queueingTime > stats.maxWait {
+			stats.maxWait = queueingTime
+			stats.oldestID = taskID
+		}
+		if queueingTime > slowThreshold {
+			stats.slowCount++
 		}
 
 		taskNumByTypeAndState[taskType][task.GetTaskState().String()]++
@@ -751,7 +766,7 @@ func (s *globalTaskScheduler) updateTaskTimeMetrics() {
 		taskType := task.GetTaskType()
 
 		runningTime := time.Since(task.GetTaskTime(taskcommon.TimeStart))
-		if runningTime > paramtable.Get().DataCoordCfg.TaskSlowThreshold.GetAsDuration(time.Second) {
+		if runningTime > slowThreshold {
 			mlog.Warn(s.ctx, "task running time is too long", mlog.FieldTaskID(task.GetTaskID()),
 				mlog.Int64("running time(ms)", runningTime.Milliseconds()))
 		}
@@ -775,9 +790,18 @@ func (s *globalTaskScheduler) updateTaskTimeMetrics() {
 		collectRunningMetricsFunc(task)
 	}
 
-	for taskType, queueingTime := range maxTaskQueueingTime {
+	for taskType, stats := range queues {
 		metrics.DataCoordTaskExecuteLatency.
-			WithLabelValues(taskType, metrics.Pending).Observe(float64(queueingTime))
+			WithLabelValues(taskType, metrics.Pending).Observe(float64(stats.maxWait.Milliseconds()))
+
+		// A slot can be free briefly between check and schedule. Bound the
+		// warning to one per type per metrics tick even in that window.
+		if stats.slowCount == 0 || (taskType == taskcommon.Index && s.indexSlots.blocked()) {
+			continue
+		}
+		mlog.Warn(s.ctx, "task queueing time is too long", mlog.String("taskType", taskType),
+			mlog.Int("slowTaskCount", stats.slowCount), mlog.FieldTaskID(stats.oldestID),
+			mlog.Int64("queueing time(ms)", stats.maxWait.Milliseconds()))
 	}
 
 	for taskType, runningTime := range maxTaskRunningTime {

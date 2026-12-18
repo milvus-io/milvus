@@ -19,15 +19,19 @@ package task
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/datacoord/session"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -42,6 +46,7 @@ type admissionTask struct {
 	state                           taskcommon.State
 	create                          func() taskcommon.State
 	query                           func() taskcommon.State
+	times                           taskcommon.Times
 	creates, queries, drops, prices int
 }
 
@@ -49,11 +54,19 @@ func newBuild(id int64) *admissionTask {
 	return &admissionTask{id: id, kind: taskcommon.Index, state: taskcommon.Init}
 }
 
-func (t *admissionTask) GetTaskID() int64                           { return t.id }
-func (t *admissionTask) GetTaskType() taskcommon.Type               { return t.kind }
-func (t *admissionTask) GetTaskState() taskcommon.State             { return t.state }
-func (t *admissionTask) GetTaskSlot() int64                         { return 1 }
-func (t *admissionTask) SetTaskTime(taskcommon.TimeType, time.Time) {}
+func (t *admissionTask) GetTaskID() int64               { return t.id }
+func (t *admissionTask) GetTaskType() taskcommon.Type   { return t.kind }
+func (t *admissionTask) GetTaskState() taskcommon.State { return t.state }
+func (t *admissionTask) GetTaskSlot() int64             { return 1 }
+func (t *admissionTask) GetTaskVersion() int64          { return 1 }
+func (t *admissionTask) SetTaskTime(kind taskcommon.TimeType, at time.Time) {
+	t.times.SetTaskTime(kind, at)
+}
+
+func (t *admissionTask) GetTaskTime(kind taskcommon.TimeType) time.Time {
+	return kind.GetTaskTime(&t.times)
+}
+
 func (t *admissionTask) GetTaskResource() taskcommon.Resource {
 	t.prices++
 	return taskcommon.Resource{CPU: 1, Memory: 1}
@@ -431,4 +444,120 @@ func TestIndexAdmissionBusyPendingBuild(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("capped round waited for a pending build's key lock")
 	}
+}
+
+func TestIndexAdmissionMidRoundLimitChange(t *testing.T) {
+	s, limit := admissionScheduler(t)
+	limit(2)
+	running, waiting, other := newBuild(1), newBuild(2), newBuild(3)
+	running.state = taskcommon.InProgress
+	other.kind = taskcommon.Compaction
+	s.Enqueue(running)
+	s.Enqueue(waiting)
+	s.Enqueue(other)
+
+	// QuerySlot runs after the round's initial cap check but before reserve.
+	cluster := session.NewMockCluster(t)
+	cluster.EXPECT().QuerySlot().RunAndReturn(func() map[int64]*session.WorkerSlots {
+		limit(1)
+		return map[int64]*session.WorkerSlots{1: {AvailableSlots: 1}}
+	}).Once()
+	original := s.cluster
+	s.cluster = cluster
+	s.schedule()
+	s.cluster = original
+
+	require.Equal(t, 1, s.GetPendingTaskCount(taskcommon.Index))
+	require.NotNil(t, s.pendingTasks.Get(waiting.id))
+	require.Zero(t, waiting.prices)
+	require.Zero(t, waiting.creates)
+	require.Equal(t, 1, other.creates)
+	s.RemoveTask(running.id)
+	s.schedule()
+	require.Equal(t, 1, waiting.creates)
+	require.Zero(t, s.pendingTasks.TaskCount())
+}
+
+func TestIndexAdmissionBlockedWorkerAndIndex(t *testing.T) {
+	s, limit := admissionScheduler(t)
+	limit(1)
+	running, waiting, head := newBuild(1), newBuild(2), newBuild(3)
+	running.state = taskcommon.InProgress
+	head.kind = taskcommon.Compaction
+	s.Enqueue(running)
+	s.Enqueue(waiting)
+	s.Enqueue(head)
+	local := &probedBuild{admissionTask: newBuild(4), probes: new(atomic.Int32), local: true}
+	local.kind = taskcommon.Stats
+	s.Enqueue(local)
+
+	// These builds became terminal while still in the capped heap.
+	for i, state := range []taskcommon.State{taskcommon.None, taskcommon.Finished, taskcommon.Failed} {
+		build := newBuild(int64(5 + i))
+		s.Enqueue(build)
+		build.state = state
+	}
+	cluster := session.NewMockCluster(t)
+	cluster.EXPECT().QuerySlot().Return(nil).Once()
+	s.cluster = cluster
+	s.schedule()
+	s.localWG.Wait()
+
+	require.ElementsMatch(t, []int64{waiting.id, head.id}, s.pendingTasks.TaskIDs())
+	require.Equal(t, taskcommon.Finished, local.state)
+	require.False(t, s.tasks.Contain(local.id))
+	for id := int64(5); id <= 7; id++ {
+		require.False(t, s.tasks.Contain(id))
+	}
+	require.True(t, s.indexSlots.blocked())
+	require.Zero(t, waiting.prices)
+	require.Zero(t, head.creates)
+}
+
+func TestIndexAdmissionQueueTimeMetrics(t *testing.T) {
+	s, limit := admissionScheduler(t)
+	limit(2)
+	logs := mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "warn", Format: "json"})
+	first, second := newBuild(1), newBuild(2)
+	first.state, second.state = taskcommon.InProgress, taskcommon.InProgress
+	s.Enqueue(first)
+	s.Enqueue(second)
+	now := time.Now()
+	for id := int64(3); id <= 12; id++ {
+		build := newBuild(id)
+		s.Enqueue(build)
+		build.SetTaskTime(taskcommon.TimeQueue, now.Add(-time.Duration(id)*time.Hour))
+	}
+	s.Enqueue(newBuild(13)) // Below the slow threshold.
+	const warning = "task queueing time is too long"
+	first.SetTaskTime(taskcommon.TimeStart, now.Add(-time.Hour))
+	s.updateTaskTimeMetrics()
+	require.NotContains(t, logs.String(), warning)
+	require.Contains(t, logs.String(), "task running time is too long")
+
+	// A check just freed a slot and the next schedule tick has not refilled it.
+	first.query = func() taskcommon.State { return taskcommon.Finished }
+	s.check()
+	require.False(t, s.indexSlots.blocked())
+	s.updateTaskTimeMetrics()
+	output := logs.String()
+	require.Equal(t, 1, strings.Count(output, warning))
+	require.Contains(t, output, `"taskID":12`)
+	require.Contains(t, output, `"slowTaskCount":10`)
+	pending := metrics.TaskNumInGlobalScheduler.WithLabelValues(taskcommon.Index, taskcommon.Init.String())
+	require.Equal(t, float64(11), testutil.ToFloat64(pending))
+
+	// Other queues get their own warning even when the index cap is full.
+	limit(1)
+	for id := int64(14); id <= 15; id++ {
+		other := newBuild(id)
+		other.kind = taskcommon.Compaction
+		s.Enqueue(other)
+		other.SetTaskTime(taskcommon.TimeQueue, now.Add(-time.Hour))
+	}
+	s.updateTaskTimeMetrics()
+	latest := strings.TrimPrefix(logs.String(), output)
+	require.Equal(t, 1, strings.Count(latest, warning))
+	require.Contains(t, latest, `"taskType":"Compaction"`)
+	require.Contains(t, latest, `"slowTaskCount":2`)
 }
