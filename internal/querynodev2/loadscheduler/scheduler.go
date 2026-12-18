@@ -99,12 +99,12 @@ type retryState struct {
 }
 
 // Scheduler orders physical loading and performs admission without occupying a
-// worker. A separate bounded cleanup executor keeps canceled plan destruction
+// worker. A single cleanup worker keeps canceled plan destruction
 // out of the dispatch loop and caller locks. The supplied pool remains caller-owned.
 type Scheduler struct {
 	mu         sync.Mutex
 	pool       *conc.Pool[any]
-	maxPending int
+	maxPending func() int
 	pending    int
 	closed     bool
 	tasks      map[*task]struct{}
@@ -117,7 +117,8 @@ type Scheduler struct {
 	sequence    uint64
 	selections  int
 	wake        chan struct{}
-	cleanup     chan *task
+	cleanup     []*task
+	cleanupWake chan struct{}
 	loopDone    chan struct{}
 	cleanupDone chan struct{}
 	drain       sync.WaitGroup
@@ -125,13 +126,17 @@ type Scheduler struct {
 	poolBlocked *stage.Timer // Protected by mu; one interval per scheduler, not per task.
 }
 
-// New starts a scheduler. The pool must enable conc.WithReservation; maxPending
-// bounds preparation, queued plans and cleanup that has not released its plan.
-func New(pool *conc.Pool[any], maxPending int) *Scheduler {
-	if pool == nil || pool.Changes() == nil || maxPending <= 0 {
-		panic(merr.WrapErrServiceInternalMsg("load scheduler requires a reservation pool and a positive preparation limit"))
+// New starts a scheduler on a reservation-enabled pool. TryPrepare samples
+// maxPending on every request. A limit of -1 disables the preparation cap.
+func New(pool *conc.Pool[any], maxPending func() int) *Scheduler {
+	if pool == nil || pool.Changes() == nil || maxPending == nil {
+		panic(merr.WrapErrServiceInternalMsg("load scheduler requires a reservation pool and a preparation limit provider"))
 	}
-	s := &Scheduler{pool: pool, maxPending: maxPending, tasks: make(map[*task]struct{}), retry: taskHeap{delayed: true}, wake: make(chan struct{}, 1), cleanup: make(chan *task, maxPending), loopDone: make(chan struct{}), cleanupDone: make(chan struct{})}
+	s := &Scheduler{
+		pool: pool, maxPending: maxPending, tasks: make(map[*task]struct{}),
+		retry: taskHeap{delayed: true}, wake: make(chan struct{}, 1),
+		cleanupWake: make(chan struct{}, 1), loopDone: make(chan struct{}), cleanupDone: make(chan struct{}),
+	}
 	go s.run()
 	go s.clean()
 	return s
@@ -144,9 +149,10 @@ type Permit struct{ task *task }
 // TryPrepare does not wait for the preparation window. ctx must outlive a
 // NodeScheduler invocation: it controls the task through execution and cleanup.
 func (s *Scheduler) TryPrepare(ctx context.Context) (*Permit, bool) {
+	limit := s.maxPending()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || s.pending == s.maxPending || ctx.Err() != nil {
+	if s.closed || (limit != -1 && s.pending >= limit) || ctx.Err() != nil {
 		return nil, false
 	}
 	taskCtx, cancel := context.WithCancel(ctx) // #nosec G118 -- Permit.Release or Scheduler.finish cancels the task.
@@ -276,7 +282,7 @@ func (s *Scheduler) Close() {
 		s.Notify()
 		<-s.loopDone
 		s.drain.Wait()
-		close(s.cleanup)
+		close(s.cleanupWake)
 		<-s.cleanupDone
 	})
 }
@@ -477,7 +483,7 @@ func (s *Scheduler) execute(t *task) {
 	t.metrics.beginWorker(t.priority, t.ctx.Err())
 	t.started = true
 	// Keep the preparation slot through the pool preHandler. If it panics,
-	// failed-start cleanup remains bounded by the preparation window.
+	// the task still counts as pending until cleanup finishes.
 	s.pending--
 	t.pending = false
 	s.mu.Unlock()
@@ -506,21 +512,31 @@ func (s *Scheduler) observeStart(t *task, future *conc.Future[any]) {
 	}
 }
 
-// cleanupLocked cannot block: each queued cleanup still owns one of the bounded
-// pending slots, and a task is enqueued only once.
+// Queue cleanup without waiting under s.mu, even if the limit shrank or is disabled.
 func (s *Scheduler) cleanupLocked(t *task, err error) {
 	if s.exclusive == t {
 		s.exclusive, s.draining = nil, nil
 	}
 	t.state = finishing
 	t.err = err
-	s.cleanup <- t
+	s.cleanup = append(s.cleanup, t)
+	if len(s.cleanup) == 1 {
+		// Only the empty-to-nonempty transition signals the single consumer.
+		s.cleanupWake <- struct{}{}
+	}
 }
 
 func (s *Scheduler) clean() {
 	defer close(s.cleanupDone)
-	for t := range s.cleanup {
-		s.finish(t)
+	for range s.cleanupWake {
+		s.mu.Lock()
+		batch := s.cleanup
+		s.cleanup = nil
+		s.mu.Unlock()
+		for i, t := range batch {
+			batch[i] = nil
+			s.finish(t)
+		}
 	}
 }
 

@@ -33,11 +33,15 @@ func NewQueryViewSegmentManager(ctx context.Context, manager *segments.Manager, 
 	physicalLoader := NewQueryViewPhysicalSegmentLoader(manager, loader)
 	nodeScheduler := nodescheduler.Get()
 	collectionRuntime := newQueryViewCollectionRuntimeManager(meta, streaming.WAL().SchemaClient())
-	physicalLoadScheduler := loadscheduler.New(segments.GetLoadPool(), paramtable.Get().QueryNodeCfg.LoadMaxPendingPlans.GetAsInt())
+	physicalLoadScheduler := newPhysicalLoadScheduler()
 	return qnview.NewSegmentResourceManager(ctx, nodeScheduler, physicalLoader,
 		metadata,
 		qvtransformlogbuffer.NewConfigured(ctx, streams), collectionRuntime, packed.OpenLoadManifest,
 		qnview.WithPhysicalLoadScheduler(physicalLoadScheduler, physicalLoader.(qnview.PhysicalSegmentPreparer)))
+}
+
+func newPhysicalLoadScheduler() *loadscheduler.Scheduler {
+	return loadscheduler.New(segments.GetLoadPool(), paramtable.Get().QueryNodeCfg.LoadMaxPendingPlans.GetAsInt)
 }
 
 func newQueryViewPhysicalSegmentLoader(segments qvSegmentManager, loader qvSegmentLoader) *queryViewPhysicalSegmentLoader {

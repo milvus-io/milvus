@@ -4988,7 +4988,7 @@ type queryNodeConfig struct {
 	LoadMaxInflightRatio ParamItem `refreshable:"true"`
 
 	// LoadMaxPendingPlans bounds Go physical preparation until execution starts.
-	LoadMaxPendingPlans ParamItem `refreshable:"false"`
+	LoadMaxPendingPlans ParamItem `refreshable:"true"`
 
 	// Load settings are internal and independent of the persisted storage format.
 	LoadAsyncReadEnabled             ParamItem `refreshable:"true"`
@@ -6534,14 +6534,13 @@ user-task-polling:
 	p.LoadMaxPendingPlans = ParamItem{
 		Key:          "queryNode.load.maxPendingPlans",
 		Version:      "3.1.0",
-		DefaultValue: "128",
+		DefaultValue: "-1",
 		Export:       true,
-		Doc:          "Static limit on pending physical loads per QueryNode (1 to 65536). Covers metadata RPC, plan generation, waiting/admitting and accepted tasks not yet started. Execution start returns the slot; queued cancellation returns it after cleanup. This is a task count, not a byte budget or native transient slot limit. Invalid values use 128; restart to apply changes.",
+		Doc:          "Maximum pending physical load plans per QueryNode (-1 for unlimited, or 1 to 65536). Counts metadata fetch, preparation, queued plans and admission until execution starts or cancellation cleanup finishes. Changes apply to new requests without canceling existing plans. Invalid values use -1.",
 		Formatter: func(value string) string {
 			count, err := strconv.Atoi(value)
-			// Cap the preallocated cleanup queue at 512 KiB of pointers on 64-bit nodes.
-			if err != nil || count <= 0 || count > 65536 {
-				return "128"
+			if err != nil || count < -1 || count == 0 || count > 65536 {
+				return "-1"
 			}
 			return value
 		},

@@ -2763,16 +2763,18 @@ func TestQueryNodeLoadMaxPendingPlans(t *testing.T) {
 	params.Init(base)
 	item := &params.QueryNodeCfg.LoadMaxPendingPlans
 	require.Equal(t, "queryNode.load.maxPendingPlans", item.Key)
-	require.Equal(t, 128, item.GetAsInt())
-	for _, value := range []string{"0", "-1", "bad", "1.5", "65537", "1073741824", "999999999999999999999999"} {
+	require.Equal(t, -1, item.GetAsInt())
+	for _, value := range []string{"0", "-2", "bad", "1.5", "65537", "1073741824", "999999999999999999999999"} {
 		require.NoError(t, params.Save(item.Key, value))
-		require.Equal(t, 128, item.GetAsInt(), value)
+		require.Equal(t, -1, item.GetAsInt(), value)
 	}
 	require.NoError(t, params.Save(item.Key, "32"))
 	require.Equal(t, 32, item.GetAsInt())
+	require.NoError(t, params.Save(item.Key, "-1"))
+	require.Equal(t, -1, item.GetAsInt())
 	field, ok := reflect.TypeOf(&params.QueryNodeCfg).Elem().FieldByName("LoadMaxPendingPlans")
 	require.True(t, ok)
-	require.Equal(t, "false", field.Tag.Get("refreshable"))
+	require.Equal(t, "true", field.Tag.Get("refreshable"))
 }
 
 func TestQueryNodeLoadMaxInflightRatio(t *testing.T) {

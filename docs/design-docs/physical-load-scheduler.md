@@ -6,8 +6,7 @@ QueryNode separates physical segment preparation from execution so NodeScheduler
 workers can return after preparing a load plan. A node owns one
 PhysicalLoadScheduler. It orders prepared work and performs resource admission;
 the shared LoadPool executes admitted work. This change does not establish a
-measured throughput or latency improvement. The default preparation window of
-128 has not been benchmarked against production metadata sizes or workloads.
+measured throughput or latency improvement.
 
 The QV loader combines native and companion costs in a single admission.
 The pacer owns the reservation independently of the native plan lifetime.
@@ -21,7 +20,7 @@ QV demand update
   -> NodeScheduler queues a segment reconcile
      NodeScheduler worker:
        -> reuse/publish compatible reads, or select one binding needing preparation
-       -> TryPrepare: acquire a bounded preparation permit
+       -> TryPrepare: check the current limit and acquire a preparation permit
           no permit: retain demand and retry with backoff
        -> fetch LoadInfo metadata while holding the permit
        -> open manifest, retain collection/base/read references
@@ -34,7 +33,7 @@ PhysicalLoadScheduler dispatch goroutine:
      full: leave the task queued and wait for notification
   -> resource admission through the shared pacer
      capacity refusal: keep the same prepared task and retry after backoff
-     failure/cancellation: send task to bounded cleanup executor
+     failure/cancellation: queue task for the cleanup worker
   -> transfer task and execution slot to LoadPool
 
 LoadPool worker:
@@ -68,11 +67,18 @@ waits for that native future. A Go goroutine pool is not a C++ coroutine executo
 
 ## Scheduling and backpressure
 
-Preparation permits bound metadata work, queued plans and cleanup that has not
-released those plans. A permit stays owned by preparation until a successful
-Submit. After Submit it remains occupied until the execution closure actually
-starts, including the pool preHandler interval. Failed startup therefore cannot
-create unlimited unaccounted cleanup.
+QueryNode reads `queryNode.load.maxPendingPlans` on each `TryPrepare` call.
+The default `-1` allows unlimited pending plans. Operators can set a limit of
+1 to 65536 at runtime to control the number of plans retaining metadata,
+manifests and segment references while waiting for execution. Invalid settings
+fall back to `-1`.
+
+Each permit counts from before the metadata fetch until the worker enters
+the execution closure, including time in the pool preHandler. If execution
+never starts, the permit counts through cleanup. Lowering the limit preserves
+existing work and blocks new permits until the pending count falls below it.
+Raising or removing the limit takes effect on the next attempt. A binding
+already waiting for its retry timer keeps its deadline.
 
 Physical loads compete with legacy callers for all slots in the shared Go
 LoadPool. Its capacity is the CPU count times `common.threadCoreCoefficient.middlePriority`.
@@ -85,13 +91,12 @@ order. After eight priority attempts, the oldest eligible task gets a turn.
 Refused attempts count toward this rotation. Each retry takes a new position
 behind waiting peers while queue timing retains the original submission time.
 Priority changes during admission apply to the next retry.
-Running loads are not preempted. The preparation-window limit is a startup
-configuration; this implementation does not resize that window dynamically.
+Running loads are not preempted.
 
 The dispatch goroutine can synchronously wait up to the existing 1-second cache
 reservation timeout. It does not occupy a LoadPool worker during that wait, but
 holds an execution slot. Cancellation and priority updates use short locks;
-queued-task cleanup has its own bounded executor, and running-task completion
+one worker drains the growable cleanup queue, and running-task completion
 executes on the worker. Those operations do not wait for the dispatch goroutine
 to finish cache admission. Notifications and retry timers resume dispatch.
 

@@ -67,7 +67,7 @@ func (p *testPrepared) Close() {
 func newTestScheduler(t *testing.T, workers, pending int) (*Scheduler, *conc.Pool[any]) {
 	t.Helper()
 	pool := conc.NewPool[any](workers, conc.WithReservation(true))
-	s := New(pool, pending)
+	s := New(pool, func() int { return pending })
 	t.Cleanup(func() { s.Close(); pool.Release() })
 	return s, pool
 }
@@ -92,6 +92,24 @@ func receive[T any](t *testing.T, ch <-chan T) T {
 		var zero T
 		return zero
 	}
+}
+
+func TestUnlimitedPendingCleanupDuringClose(t *testing.T) {
+	s, pool := newTestScheduler(t, 1, -1)
+	slot, ok := pool.TryAcquireSlot()
+	require.True(t, ok)
+	defer slot.Release()
+
+	var closed atomic.Int32
+	const count = 256
+	for range count {
+		submit(t, s, 0, &testPrepared{close: func() { closed.Add(1) }})
+	}
+	done := make(chan struct{})
+	go func() { s.Close(); close(done) }()
+	receive(t, done)
+	require.EqualValues(t, count, closed.Load())
+	require.Zero(t, s.pending)
 }
 
 func TestLifecycleOrderAndPreparationWindow(t *testing.T) {
@@ -434,7 +452,7 @@ func TestPreHandlerFailureKeepsWindowUntilCleanupAndJoins(t *testing.T) {
 		panic("worker initialization failed")
 	}))
 	defer pool.Release()
-	s := New(pool, 1)
+	s := New(pool, func() int { return 1 })
 	cleanupEntered := make(chan struct{})
 	finishCleanup := make(chan struct{})
 	var closed, completed, released atomic.Int32
@@ -480,7 +498,7 @@ func TestPreHandlerFailureKeepsWindowUntilCleanupAndJoins(t *testing.T) {
 func TestPreHandlerGoexitStillCleansTask(t *testing.T) {
 	pool := conc.NewPool[any](1, conc.WithReservation(true), conc.WithPreHandler(runtime.Goexit))
 	defer pool.Release()
-	s := New(pool, 1)
+	s := New(pool, func() int { return 1 })
 	var closed atomic.Int32
 	_, done := submit(t, s, 0, &testPrepared{close: func() { closed.Add(1) }})
 	require.ErrorIs(t, receive(t, done), merr.ErrServiceInternal)

@@ -24,9 +24,6 @@ func (factoryTestWAL) SchemaClient() streaming.SchemaClient { return nil }
 func TestQueryViewManagerFactoryEnablesPhysicalScheduler(t *testing.T) {
 	mockey.PatchConvey("production factory owns an async scheduler on the shared load pool", t, func() {
 		mockey.Mock(streaming.WAL).Return(factoryTestWAL{}).Build()
-		params := paramtable.Get()
-		require.NoError(t, params.Save(params.QueryNodeCfg.LoadMaxPendingPlans.Key, "17"))
-		defer params.Reset(params.QueryNodeCfg.LoadMaxPendingPlans.Key)
 		manager := NewQueryViewSegmentManager(context.Background(), &segments.Manager{},
 			&struct{ segments.Loader }{}, &struct {
 				qnview.QueryViewLoadMetadataProvider
@@ -39,7 +36,6 @@ func TestQueryViewManagerFactoryEnablesPhysicalScheduler(t *testing.T) {
 		fields := reflect.ValueOf(manager).Elem()
 		scheduler := fields.FieldByName("physicalLoadScheduler")
 		require.False(t, scheduler.IsNil())
-		require.EqualValues(t, 17, scheduler.Elem().FieldByName("maxPending").Int())
 		require.Equal(t, reflect.TypeOf((*queryViewPhysicalSegmentLoader)(nil)), fields.FieldByName("preparer").Elem().Type())
 		pool := segments.GetLoadPool()
 		require.NotNil(t, pool.Changes())
@@ -48,4 +44,40 @@ func TestQueryViewManagerFactoryEnablesPhysicalScheduler(t *testing.T) {
 		_, err := pool.Submit(func() (any, error) { return nil, nil }).Await()
 		require.NoError(t, err)
 	})
+}
+
+func TestPhysicalLoadSchedulerLivePendingLimit(t *testing.T) {
+	params := paramtable.Get()
+	key := params.QueryNodeCfg.LoadMaxPendingPlans.Key
+	defer params.Reset(key)
+	require.NoError(t, params.Save(key, "1"))
+	s := newPhysicalLoadScheduler()
+	defer s.Close()
+	try := func(want bool) {
+		t.Helper()
+		permit, ok := s.TryPrepare(t.Context())
+		if ok {
+			permit.Release()
+		}
+		require.Equal(t, want, ok)
+	}
+	first, ok := s.TryPrepare(t.Context())
+	require.True(t, ok)
+	defer first.Release()
+	try(false)
+	require.NoError(t, params.Save(key, "2"))
+	try(true)
+	require.NoError(t, params.Save(key, "-1"))
+	second, ok := s.TryPrepare(t.Context())
+	require.True(t, ok)
+	defer second.Release()
+	try(true)
+	require.NoError(t, params.Save(key, "1"))
+	try(false)
+	require.NoError(t, first.Context().Err())
+	require.NoError(t, second.Context().Err())
+	second.Release()
+	try(false)
+	first.Release()
+	try(true)
 }
