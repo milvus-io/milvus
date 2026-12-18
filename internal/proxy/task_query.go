@@ -610,6 +610,7 @@ func (t *queryTask) Execute(ctx context.Context) error {
 		PreferredNodes: t.preferredNodes,
 		StatsClass:     "query/" + t.resolvedConsistencyLevel.String(),
 		Hedgeable:      true,
+		ReadOnly:       true,
 	})
 	if err != nil {
 		log.Warn("fail to execute query", zap.Error(err))
