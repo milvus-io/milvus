@@ -27,6 +27,7 @@ import (
 )
 
 type asyncResourcePreparer struct {
+	resourceTestLoader
 	readResult                     func() segments.ReadState
 	bases, reads, closes, releases atomic.Int32
 	basePrepare                    func(context.Context) error
@@ -94,14 +95,12 @@ func (p *asyncResourcePreparer) PrepareRead(context.Context, TransformSegment, s
 }
 
 func setupAsyncResourceTest(t *testing.T, p *asyncResourcePreparer, window int) (*resourceTestFixture, *conc.Pool[any]) {
-	f := setupResourceTest(t, nil)
 	pool := conc.NewPool[any](1, conc.WithReservation(true))
+	t.Cleanup(pool.Release)
 	scheduler := loadscheduler.New(pool, func() int { return window })
-	old := f.manager
-	f.manager = NewSegmentResourceManager(t.Context(), old.nodeScheduler, old.loader, old.metadata, old.buffer, old.collections, old.openManifest, WithPhysicalLoadScheduler(scheduler, p))
+	f := setupResourceManager(t, nil, p, scheduler)
 	t.Cleanup(func() {
 		f.manager.Close()
-		pool.Release()
 		require.Zero(t, testutil.ToFloat64(metrics.QueryStageInflight.WithLabelValues("queryNode", "physical_load_prepare", "total")))
 	})
 	return f, pool
@@ -724,11 +723,7 @@ func TestAsyncSharedFailureRefreshesCompatibleBindingsOnce(t *testing.T) {
 
 func TestMetadataFailureYieldsPreparationPermit(t *testing.T) {
 	runResourceSchedulingTest(t, "failed metadata fetch yields before another binding", func(t *testing.T, f *resourceSchedulingFixture) {
-		pool := conc.NewPool[any](1, conc.WithReservation(true))
-		defer pool.Release()
-		scheduler := loadscheduler.New(pool, func() int { return 1 })
-		defer scheduler.Close()
-		f.r.manager.physicalLoadScheduler = scheduler
+		scheduler := f.r.manager.physicalLoadScheduler
 		f.addBinding(2)
 		gets := 0
 		f.getMock.To(func(*resourceTestMetadata, context.Context, int64, int64) (SegmentLoadInfoSnapshot, error) {

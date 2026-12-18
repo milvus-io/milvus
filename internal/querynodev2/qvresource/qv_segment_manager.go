@@ -14,39 +14,19 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-type queryViewPhysicalSegmentLoader struct {
-	segments qvSegmentManager
-	loader   qvSegmentLoader
-}
-
-func NewQueryViewPhysicalSegmentLoader(manager *segments.Manager, loader segments.Loader) qnview.PhysicalSegmentLoader {
-	return newQueryViewPhysicalSegmentLoader(manager.Segment, realQVSegmentLoader{
-		loader:         loader,
-		segmentManager: manager.Segment,
-	})
-}
-
 func NewQueryViewSegmentManager(ctx context.Context, manager *segments.Manager, loader segments.Loader, meta qnview.QueryViewLoadMetadataProvider, streams wal.TransformLogStreamManager, metadata qnview.SegmentLoadInfoProvider) *qnview.SegmentResourceManager {
 	if manager == nil || loader == nil || meta == nil || streams == nil || metadata == nil {
 		return nil
 	}
-	physicalLoader := NewQueryViewPhysicalSegmentLoader(manager, loader)
+	physicalLoader := realQVSegmentLoader{loader: loader, segmentManager: manager.Segment}
 	nodeScheduler := nodescheduler.Get()
 	collectionRuntime := newQueryViewCollectionRuntimeManager(meta, streaming.WAL().SchemaClient())
 	physicalLoadScheduler := newPhysicalLoadScheduler()
-	return qnview.NewSegmentResourceManager(ctx, nodeScheduler, physicalLoader,
+	return qnview.NewSegmentResourceManager(ctx, nodeScheduler, physicalLoadScheduler, physicalLoader,
 		metadata,
-		qvtransformlogbuffer.NewConfigured(ctx, streams), collectionRuntime, packed.OpenLoadManifest,
-		qnview.WithPhysicalLoadScheduler(physicalLoadScheduler, physicalLoader.(qnview.PhysicalSegmentPreparer)))
+		qvtransformlogbuffer.NewConfigured(ctx, streams), collectionRuntime, packed.OpenLoadManifest)
 }
 
 func newPhysicalLoadScheduler() *loadscheduler.Scheduler {
 	return loadscheduler.New(segments.GetLoadPool(), paramtable.Get().QueryNodeCfg.LoadMaxPendingPlans.GetAsInt)
-}
-
-func newQueryViewPhysicalSegmentLoader(segments qvSegmentManager, loader qvSegmentLoader) *queryViewPhysicalSegmentLoader {
-	return &queryViewPhysicalSegmentLoader{
-		segments: segments,
-		loader:   loader,
-	}
 }

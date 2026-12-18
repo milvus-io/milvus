@@ -36,7 +36,7 @@ func TestQueryViewManagerFactoryEnablesPhysicalScheduler(t *testing.T) {
 		fields := reflect.ValueOf(manager).Elem()
 		scheduler := fields.FieldByName("physicalLoadScheduler")
 		require.False(t, scheduler.IsNil())
-		require.Equal(t, reflect.TypeOf((*queryViewPhysicalSegmentLoader)(nil)), fields.FieldByName("preparer").Elem().Type())
+		require.Equal(t, reflect.TypeOf(realQVSegmentLoader{}), fields.FieldByName("loader").Elem().Type())
 		pool := segments.GetLoadPool()
 		require.NotNil(t, pool.Changes())
 		manager.Close()

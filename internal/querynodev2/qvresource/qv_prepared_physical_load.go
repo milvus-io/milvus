@@ -16,13 +16,9 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 )
 
-var _ qnview.PhysicalSegmentPreparer = (*queryViewPhysicalSegmentLoader)(nil)
+var _ qnview.PhysicalSegmentLoader = realQVSegmentLoader{}
 
-func (l *queryViewPhysicalSegmentLoader) PrepareBase(ctx context.Context, info *querypb.SegmentLoadInfo, collection qnview.CollectionRuntime) (_ qnview.PreparedBaseLoad, err error) {
-	real, ok := l.loader.(realQVSegmentLoader)
-	if !ok {
-		return nil, merr.WrapErrServiceInternalMsg("query view preparation requires a native physical loader")
-	}
+func (l realQVSegmentLoader) PrepareBase(ctx context.Context, info *querypb.SegmentLoadInfo, collection qnview.CollectionRuntime) (_ qnview.PreparedBaseLoad, err error) {
 	if err := validatePhysicalPreparation(info, collection); err != nil {
 		return nil, err
 	}
@@ -31,9 +27,9 @@ func (l *queryViewPhysicalSegmentLoader) PrepareBase(ctx context.Context, info *
 		return nil, err
 	}
 	started := time.Now()
-	loaded, err := real.NewSegment(ctx, collection, info)
+	loaded, err := l.NewSegment(ctx, collection, info)
 	transferred := false
-	p := &preparedBaseLoad{loader: real, segment: loaded, info: info, cleanupCtx: context.WithoutCancel(ctx)}
+	p := &preparedBaseLoad{loader: l, segment: loaded, info: info, cleanupCtx: context.WithoutCancel(ctx)}
 	if err == nil {
 		defer func() {
 			if !transferred {
@@ -42,9 +38,6 @@ func (l *queryViewPhysicalSegmentLoader) PrepareBase(ctx context.Context, info *
 		}()
 	}
 	physicalnewsegmentStage.Observe(time.Since(started), stage.Outcome(err))
-	if timing := segments.PhysicalLoadTimingFromContext(ctx); timing != nil {
-		timing.NewSegment = time.Since(started)
-	}
 	if err != nil {
 		return nil, err
 	}
@@ -58,9 +51,9 @@ func (l *queryViewPhysicalSegmentLoader) PrepareBase(ctx context.Context, info *
 		if !ok {
 			return nil, merr.WrapErrServiceInternalMsg("L0 preparation requires a local segment")
 		}
-		p.l0, err = segments.PreparePhysicalRead(ctx, real.loader, seg, nil, info, p.collection, true)
+		p.l0, err = segments.PreparePhysicalRead(ctx, l.loader, seg, nil, info, p.collection, true)
 	} else {
-		p.plan, err = segments.PreparePhysicalLoad(ctx, real.loader, local.segment, info)
+		p.plan, err = segments.PreparePhysicalLoad(ctx, l.loader, local.segment, info)
 	}
 	if err != nil {
 		return nil, err
@@ -106,7 +99,6 @@ func (p *preparedBaseLoad) Execute(ctx context.Context) (qnview.TransformSegment
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	timing := segments.PhysicalLoadTimingFromContext(ctx)
 	loadCtx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	loadPK := func(lazy bool) (err error) {
@@ -115,11 +107,7 @@ func (p *preparedBaseLoad) Execute(ctx context.Context) (qnview.TransformSegment
 			if err != nil {
 				cancel(err)
 			}
-			duration := time.Since(started)
-			physicalpkStage.Observe(duration, stage.Outcome(err))
-			if timing != nil {
-				timing.PKCandidate = duration
-			}
+			physicalpkStage.Observe(time.Since(started), stage.Outcome(err))
 		}()
 		defer recoverPhysicalCompanion(loadCtx, "PK", &err)
 		return p.loader.LoadPKCandidate(loadCtx, p.segment, p.info, lazy)
@@ -192,11 +180,7 @@ func (p *preparedBaseLoad) Close() {
 	}
 }
 
-func (l *queryViewPhysicalSegmentLoader) PrepareRead(ctx context.Context, segment qnview.TransformSegment, reuse segments.ReadState, collection qnview.CollectionRuntime, snapshot qnview.SegmentLoadInfoSnapshot) (qnview.PreparedReadLoad, error) {
-	real, ok := l.loader.(realQVSegmentLoader)
-	if !ok {
-		return nil, merr.WrapErrServiceInternalMsg("query view preparation requires a native physical loader")
-	}
+func (l realQVSegmentLoader) PrepareRead(ctx context.Context, segment qnview.TransformSegment, reuse segments.ReadState, collection qnview.CollectionRuntime, snapshot qnview.SegmentLoadInfoSnapshot) (qnview.PreparedReadLoad, error) {
 	if err := validatePhysicalPreparation(snapshot.LoadInfo, collection); err != nil {
 		return nil, err
 	}
@@ -212,7 +196,7 @@ func (l *queryViewPhysicalSegmentLoader) PrepareRead(ctx context.Context, segmen
 	if err != nil {
 		return nil, err
 	}
-	plan, err := segments.PreparePhysicalRead(ctx, real.loader, local, reuse, info, collection.Collection(), false)
+	plan, err := segments.PreparePhysicalRead(ctx, l.loader, local, reuse, info, collection.Collection(), false)
 	if err != nil {
 		return nil, err
 	}

@@ -8,12 +8,13 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 )
 
-// PhysicalSegmentPreparer captures an executable plan without loading payloads.
+// PhysicalSegmentLoader prepares an executable plan without loading payloads.
 // The caller retains collection, manifest and source references through Close.
 // PrepareBase includes the initial read. PrepareRead updates an existing base.
-type PhysicalSegmentPreparer interface {
+type PhysicalSegmentLoader interface {
 	PrepareBase(context.Context, *querypb.SegmentLoadInfo, CollectionRuntime) (PreparedBaseLoad, error)
 	PrepareRead(context.Context, TransformSegment, segments.ReadState, CollectionRuntime, SegmentLoadInfoSnapshot) (PreparedReadLoad, error)
+	AdoptReadState(TransformSegment, segments.ReadState) error
 }
 
 // PreparedBaseLoad is single-use and not concurrent-safe. Execute joins all

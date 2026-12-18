@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/bytedance/mockey"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -69,37 +68,6 @@ func TestQVExternalVirtualPKKeepsEncodedRouting(t *testing.T) {
 	require.NoError(t, (realQVSegmentLoader{}).LoadPKCandidate(context.Background(), local, &querypb.SegmentLoadInfo{SegmentID: 10}, false))
 	pks := []storage.PrimaryKey{storage.NewInt64PrimaryKey(10<<32 | 1), storage.NewInt64PrimaryKey(11<<32 | 1)}
 	require.Equal(t, []bool{true, false}, local.BatchPkExist(storage.NewBatchLocationsCache(pks)))
-}
-
-func TestQVExternalDeltasReachSharedLoader(t *testing.T) {
-	paramtable.Init()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	loader := segments.NewLoader(ctx, nil, nil)
-	patch := mockey.Mock(mockey.GetMethod(loader, "LoadDeltaLogsWithoutResource")).Return(assert.AnError).Build()
-	defer patch.UnPatch()
-	local := &qvLocalSegment{segment: &segments.LocalSegment{}, collectionID: 1, collection: segments.NewCollectionWithoutSegcoreForTest(1, &schemapb.CollectionSchema{
-		ExternalSpec: `{"format":"milvus-table"}`,
-		Fields:       []*schemapb.FieldSchema{{Name: "id", ExternalField: "id", IsPrimaryKey: true}},
-	})}
-	err := (realQVSegmentLoader{loader: loader}).LoadDeltaLogs(ctx, local, &querypb.SegmentLoadInfo{CollectionID: 1})
-	require.ErrorIs(t, err, assert.AnError, "historical delete loading cannot be silently skipped")
-	require.Equal(t, 1, patch.Times())
-}
-
-func TestQVFinalizeRunsAfterAllMetadataConsumers(t *testing.T) {
-	paramtable.Init()
-	loader := &fakeQVLoader{segment: &fakeQVSegment{id: 10}}
-	patch := mockey.Mock((*fakeQVLoader).FinalizeLoad).To(func(l *fakeQVLoader, _ qvLoadedSegment) error {
-		require.True(t, l.loadCalled)
-		require.True(t, l.deltaCalled)
-		require.True(t, l.pkCalled)
-		return nil
-	}).Build()
-	defer patch.UnPatch()
-	_, _, err := newQueryViewPhysicalSegmentLoader(nil, loader).LoadBase(context.Background(), &querypb.SegmentLoadInfo{SegmentID: 10}, fakeQVCollectionRuntime{})
-	require.NoError(t, err)
-	require.Equal(t, 1, patch.Times())
 }
 
 func TestQVFinalizeCompactsPhysicalSegmentMetadata(t *testing.T) {

@@ -159,7 +159,7 @@ Queue retries do not restart queue or total timers. Active timers cover unfinish
 work, while completed histograms alone cannot show a permanently blocked task.
 Worker contains cleanup; queued contains admission and retry delays. Do not sum
 these overlapping stages. Pool-blocked samples have a different population from
-task samples. Existing PhysicalLoadTiming continues to describe business detail.
+task samples.
 The old synchronous combined `segment_load_attempt` measurements are not equivalent
 to the new asynchronous scheduler total. Never add their P99s to claim end-to-end
 latency or compare histogram means without checking populations and outcomes.

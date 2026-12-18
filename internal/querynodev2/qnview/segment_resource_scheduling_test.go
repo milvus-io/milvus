@@ -11,9 +11,11 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/querynodev2/loadscheduler"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 )
@@ -77,17 +79,25 @@ func setupResourceSchedulingTest(t *testing.T) *resourceSchedulingFixture {
 			f.onRelease()
 		}
 	}).Build()
-	mockey.Mock((*segmentResource).prepare).To(func(r *segmentResource, _ context.Context, b *segmentBinding, _ CollectionRuntime, snapshot SegmentLoadInfoSnapshot) (*preparedSegmentRead, error) {
+	// Complete inline so the test can step through each follow-up reconcile.
+	mockey.Mock((*physicalPreparation).prepare).To(func(a *physicalPreparation, _ context.Context) {
+		defer a.permit.Release()
 		f.prepares++
+		var err error
 		if f.onPrepare != nil {
-			if err := f.onPrepare(b); err != nil {
-				return nil, err
-			}
+			err = f.onPrepare(a.binding)
 		}
-		base := &segmentBase{segment: &fakeTransformSegment{id: r.id}, caughtUp: f.caughtUp, registration: instantTransformRegistration{}}
-		return &preparedSegmentRead{schema: b.view.req.Meta.SchemaVersion, load: b.view.req.Meta.LoadInfoVersion, manifest: snapshotManifestVersion(snapshot), base: base, read: &resourceTestRead{}}, nil
+		if err == nil {
+			a.base = &segmentBase{segment: &fakeTransformSegment{id: a.resource.id}, operationRefs: 1, caughtUp: f.caughtUp, registration: instantTransformRegistration{}}
+			a.loadedRead = &resourceTestRead{}
+		}
+		a.complete(err)
 	}).Build()
-	m := NewSegmentResourceManager(t.Context(), &resourceSchedulingTestScheduler{}, &resourceTestLoader{}, &resourceTestMetadata{}, nil, nil, nil)
+	pool := conc.NewPool[any](1, conc.WithReservation(true))
+	t.Cleanup(pool.Release)
+	physical := loadscheduler.New(pool, func() int { return 1 })
+	t.Cleanup(physical.Close)
+	m := NewSegmentResourceManager(t.Context(), &resourceSchedulingTestScheduler{}, physical, &resourceTestLoader{}, &resourceTestMetadata{}, nil, nil, nil)
 	f.r = m.newResourceLocked(1000, 1)
 	f.addBinding(1)
 	t.Cleanup(func() {
@@ -141,6 +151,7 @@ func TestSegmentResourceSnapshotWithoutSchedulerDelay(t *testing.T) {
 	runResourceSchedulingTest(t, "Get completion immediately drives preparation", func(t *testing.T, f *resourceSchedulingFixture) {
 		f.wake()
 		f.runNext()
+		f.runNext()
 		require.Equal(t, 1, f.prepares)
 		require.True(t, f.r.bindings[0].reported)
 		require.Empty(t, f.queue)
@@ -166,6 +177,7 @@ func TestSegmentResourceCatchupWakeWithoutPolling(t *testing.T) {
 	runResourceSchedulingTest(t, "prepare waits for catch-up and its event publishes ready", func(t *testing.T, f *resourceSchedulingFixture) {
 		f.caughtUp = false
 		f.wake()
+		f.runNext()
 		f.runNext()
 		require.False(t, f.r.bindings[0].reported)
 		require.Empty(t, f.queue)
@@ -272,12 +284,16 @@ func TestSegmentResourceWakeDuringReconcile(t *testing.T) {
 				}
 				f.wake()
 				f.runNext()
+				if !duringPrepare {
+					f.runNext()
+				}
 				require.Equal(t, 1, f.prepares, "one physical preparation per turn")
 				require.Len(t, f.queue, 1)
 				f.onPrepare, f.onAdopt = nil, nil
 				f.runNext()
 				require.Equal(t, 2, f.prepares, "new binding must prepare without polling")
 				require.True(t, f.r.bindings[1].reported)
+				f.runNext()
 				require.Empty(t, f.queue)
 			})
 		})
@@ -295,6 +311,7 @@ func TestSegmentResourceRetryDoesNotBlockEvents(t *testing.T) {
 		}
 		f.wake()
 		f.runNext()
+		f.runNext()
 		require.False(t, f.r.scheduled)
 		require.Empty(t, f.queue)
 		require.Len(t, f.timers, 1)
@@ -302,6 +319,7 @@ func TestSegmentResourceRetryDoesNotBlockEvents(t *testing.T) {
 		stale := f.timers[0]
 		other := f.addBinding(2)
 		f.wake()
+		f.runNext()
 		f.runNext()
 		require.True(t, other.reported)
 		require.False(t, failed.reported)
@@ -312,6 +330,7 @@ func TestSegmentResourceRetryDoesNotBlockEvents(t *testing.T) {
 		time.Sleep(time.Until(failed.retryAfter))
 		f.onPrepare = nil
 		f.timers[len(f.timers)-1]()
+		f.runNext()
 		f.runNext()
 		require.True(t, failed.reported)
 		require.Equal(t, 3, f.prepares)
@@ -324,6 +343,7 @@ func TestSegmentResourceReleaseCancelsRetry(t *testing.T) {
 	runResourceSchedulingTest(t, "late retry callback cannot wake a released or replacement owner", func(t *testing.T, f *resourceSchedulingFixture) {
 		f.onPrepare = func(*segmentBinding) error { return merr.WrapErrServiceNotReadyMsg("storage pending") }
 		f.wake()
+		f.runNext()
 		f.runNext()
 		callback := f.timers[0]
 		dropped := make(chan struct{})
@@ -351,6 +371,7 @@ func TestSegmentResourceLastQueryClosesWithoutScheduler(t *testing.T) {
 	runResourceSchedulingTest(t, "the last query handle finishes closing a released resource without a scheduler task", func(t *testing.T, f *resourceSchedulingFixture) {
 		mockey.Mock((*resourceTestRead).RetainReadState).Return(func() {}).Build()
 		f.wake()
+		f.runNext()
 		f.runNext()
 		req := f.r.bindings[0].view.req
 		handles, err := f.r.manager.AcquireSealedSegmentHandles(t.Context(), req.Key, req.View, 0)
@@ -407,6 +428,7 @@ func TestSegmentResourceGetDoesNotLoseRetiredReads(t *testing.T) {
 		f.onRelease = func() { released++ }
 		f.wake()
 		f.runNext()
+		f.runNext()
 		require.Equal(t, 1, f.prepares)
 		require.Equal(t, 2, released, "both obsolete scopes must be released after the new binding is ready")
 	})
@@ -431,6 +453,7 @@ func TestSegmentResourceZeroManifestRefreshBeforeReuse(t *testing.T) {
 		}).Build()
 		f.wake()
 		f.runNext()
+		f.runNext()
 		require.Equal(t, 1, calls)
 		require.Equal(t, 1, f.prepares)
 		same := f.addBinding(1)
@@ -443,12 +466,14 @@ func TestSegmentResourceZeroManifestRefreshBeforeReuse(t *testing.T) {
 		changed := f.addBinding(1)
 		f.wake()
 		f.runNext()
+		f.runNext()
 		require.Equal(t, 3, calls)
 		require.Equal(t, 2, f.prepares, "changed metadata must prepare a successor")
 		require.True(t, changed.reported)
 		indexed = true
 		withIndex := f.addBinding(1)
 		f.wake()
+		f.runNext()
 		f.runNext()
 		require.Equal(t, 4, calls)
 		require.Equal(t, 3, f.prepares, "new index files require a successor despite identical row count")

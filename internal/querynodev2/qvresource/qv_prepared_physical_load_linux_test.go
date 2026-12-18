@@ -33,7 +33,7 @@ func TestPreparedQVNativeExecutesOnLoadWorkerThread(t *testing.T) {
 			nativeThread = unix.Gettid()
 			return nil
 		}).Build()
-		task, err := newQueryViewPhysicalSegmentLoader(nil, realQVSegmentLoader{}).PrepareBase(context.Background(), &querypb.SegmentLoadInfo{Level: datapb.SegmentLevel_L1}, collection)
+		task, err := realQVSegmentLoader{}.PrepareBase(context.Background(), &querypb.SegmentLoadInfo{Level: datapb.SegmentLevel_L1}, collection)
 		require.NoError(t, err)
 		pool := conc.NewPool[any](1)
 		defer pool.Release()

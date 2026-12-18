@@ -13,18 +13,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-type SegmentResourceManagerOption func(*SegmentResourceManager)
-
-// WithPhysicalLoadScheduler transfers scheduler ownership to the manager. Close
-// cancels and joins it, while the shared LoadPool remains owned by its caller.
-// Without this option the manager retains its synchronous preparation behavior.
-func WithPhysicalLoadScheduler(scheduler *loadscheduler.Scheduler, preparer PhysicalSegmentPreparer) SegmentResourceManagerOption {
-	if scheduler == nil || preparer == nil {
-		panic(merr.WrapErrServiceInternalMsg("physical scheduling requires a scheduler and preparer"))
-	}
-	return func(m *SegmentResourceManager) { m.physicalLoadScheduler, m.preparer = scheduler, preparer }
-}
-
 // physicalPreparation is one resource incarnation's outstanding physical work.
 // manager.mu protects its demand, handle and source references. Prepared objects
 // and result fields pass from the preparing goroutine to scheduler execution and
@@ -163,9 +151,9 @@ func (a *physicalPreparation) prepare(schedulerCtx context.Context) {
 		return
 	}
 	if a.base == nil {
-		a.baseLoad, err = m.preparer.PrepareBase(ctx, infoSnapshot.LoadInfo, a.collection)
+		a.baseLoad, err = m.loader.PrepareBase(ctx, infoSnapshot.LoadInfo, a.collection)
 	} else {
-		a.readLoad, err = m.preparer.PrepareRead(ctx, a.base.segment, a.reuse, a.collection, infoSnapshot)
+		a.readLoad, err = m.loader.PrepareRead(ctx, a.base.segment, a.reuse, a.collection, infoSnapshot)
 	}
 	if err != nil {
 		return

@@ -53,6 +53,7 @@ func TestSegmentResourceCatchupPublishesReadyWithFullScheduler(t *testing.T) {
 		f.caughtUp = false
 		f.wake()
 		f.runNext()
+		f.runNext()
 		require.Len(t, f.r.reads, 1)
 		require.Zero(t, f.r.pendingPriorityLocked(), "catch-up is still pending")
 		require.False(t, binding.reported)
