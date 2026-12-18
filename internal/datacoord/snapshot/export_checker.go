@@ -63,17 +63,13 @@ func (c *snapshotExportChecker) check() {
 		}
 		if job.record.GetState() == datapb.ExportSnapshotJobState_ExportSnapshotJobPublishing {
 			if pubDeadline := snapshotExportPublicationDeadline(job); pubDeadline != 0 && now >= pubDeadline {
-				if m.tryFailPublishingJob(job.record.GetJobId(), "snapshot export metadata publication timed out") {
-					m.cancelRunningJob(job.record.GetJobId())
-				}
+				m.tryFailPublishingJob(job.record.GetJobId(), "snapshot export metadata publication timed out")
 			}
 		} else if job.record.GetDeadlineTime() != 0 && now >= job.record.GetDeadlineTime() {
 			// Persist the timeout transition before canceling the worker. If the
 			// worker has already entered Publishing, tryFailJob observes that state
 			// under the job lock and leaves publication running.
-			if m.tryFailJob(job.record.GetJobId(), "snapshot export job timed out") {
-				m.cancelRunningJob(job.record.GetJobId())
-			}
+			m.tryFailJob(job.record.GetJobId(), "snapshot export job timed out")
 		}
 	}
 
@@ -111,6 +107,9 @@ func (c *snapshotExportChecker) check() {
 
 func (c *snapshotExportChecker) recycleJob(job *snapshotExportJobView, now uint64) {
 	m := c.manager
+	if m.isRunning(job.record.GetJobId()) {
+		return
+	}
 	// Worker assignments are durable cleanup obligations, independent of slots.
 	for _, tasks := range [][]*datapb.SnapshotExportCopyTask{job.copyTasks, job.retiredTasks} {
 		for _, task := range tasks {
@@ -137,39 +136,58 @@ func (c *snapshotExportChecker) recycleJob(job *snapshotExportJobView, now uint6
 		}
 		return
 	}
-	if job.record.GetPinId() != 0 {
+	if pinID := job.record.GetPinId(); pinID != 0 {
 		ctx, cancel := context.WithTimeout(m.ctx, snapshotPinCleanupTimeout)
-		collID, snapshotName, remaining, err := m.snapshotManager.snapshotMeta.UnpinSnapshot(ctx, job.record.GetPinId())
+		collID, snapshotName, remaining, err := m.snapshotManager.snapshotMeta.UnpinSnapshot(ctx, pinID)
 		cancel()
 		if err != nil {
-			mlog.RatedWarn(m.ctx, 1, "failed to release terminal snapshot export pin",
-				mlog.FieldJobID(job.record.GetJobId()),
-				mlog.Int64("pinID", job.record.GetPinId()),
-				mlog.Err(err))
-			return
-		}
-		if snapshotName != "" {
-			copysegment.SetSnapshotActivePinsGauge(collID, snapshotName, remaining)
-		}
-		ctx, cancel = context.WithTimeout(m.ctx, snapshotPinCleanupTimeout)
-		_, _, err = m.meta.UpdateJob(ctx, job.record.GetJobId(), func(latest *snapshotExportJobView) (bool, error) {
-			if latest.record.GetPinId() == 0 {
-				return true, nil
+			if m.hasActivePin(pinID) {
+				mlog.RatedWarn(m.ctx, 1, "failed to release terminal snapshot export pin",
+					mlog.FieldJobID(job.record.GetJobId()),
+					mlog.Int64("pinID", pinID),
+					mlog.Err(err))
+				return
 			}
-			latest.record.PinId = 0
-			return false, nil
-		})
-		cancel()
-		if err != nil {
+			mlog.RatedWarn(m.ctx, 1, "failed to release expired or missing terminal snapshot export pin, continuing GC",
+				mlog.FieldJobID(job.record.GetJobId()),
+				mlog.Int64("pinID", pinID),
+				mlog.Err(err))
+		} else {
+			if snapshotName != "" {
+				copysegment.SetSnapshotActivePinsGauge(collID, snapshotName, remaining)
+			}
+			ctx, cancel = context.WithTimeout(m.ctx, snapshotPinCleanupTimeout)
+			_, _, err = m.meta.UpdateJob(ctx, job.record.GetJobId(), func(latest *snapshotExportJobView) (bool, error) {
+				if latest.record.GetPinId() == 0 {
+					return true, nil
+				}
+				latest.record.PinId = 0
+				latest.record.CleanupTime = m.cleanupTime(uint64(time.Now().UnixMilli()), 0)
+				return false, nil
+			})
+			cancel()
+			if err == nil {
+				return
+			}
 			mlog.RatedWarn(m.ctx, 1, "failed to clear terminal snapshot export pin",
 				mlog.FieldJobID(job.record.GetJobId()),
 				mlog.Err(err))
+			if snapshotName != "" {
+				return
+			}
 		}
-		return
 	}
 
-	retention := Params.DataCoordCfg.SnapshotExportJobRetention.GetAsDuration(time.Second)
-	if job.record.GetEndTime() == 0 || now < job.record.GetEndTime()+uint64(retention.Milliseconds()) {
+	// An inactive pin must not require a successful PUT before DELETE under NOSPACE.
+	cleanupTime := job.record.GetCleanupTime()
+	if cleanupTime == 0 {
+		if job.record.GetEndTime() == 0 {
+			return
+		}
+		retention := Params.DataCoordCfg.SnapshotExportJobRetention.GetAsDuration(time.Second)
+		cleanupTime = job.record.GetEndTime() + uint64(retention.Milliseconds())
+	}
+	if now < cleanupTime {
 		return
 	}
 	ctx, cancel := context.WithTimeout(m.ctx, snapshotPinCleanupTimeout)

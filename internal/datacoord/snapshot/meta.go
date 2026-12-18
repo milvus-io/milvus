@@ -1776,22 +1776,33 @@ func (sm *SnapshotMeta) HasActivePins(ctx context.Context, collectionID int64, s
 // yet expired. Takes pinMu.RLock just long enough to read the SnapshotInfo
 // pointer — no etcd IO under lock.
 func (sm *SnapshotMeta) IsPinActive(pinID int64) bool {
+	expireAt, present := sm.lookupPinExpireAtMs(pinID)
+	return present && (expireAt <= 0 || expireAt >= time.Now().UnixMilli())
+}
+
+// PinExpireAtMs returns the persisted expiration timestamp (Unix milliseconds)
+// for pinID if it is currently present on a snapshot. A zero timestamp means
+// the pin has no expiry.
+func (sm *SnapshotMeta) PinExpireAtMs(pinID int64) (int64, bool) {
+	return sm.lookupPinExpireAtMs(pinID)
+}
+
+func (sm *SnapshotMeta) lookupPinExpireAtMs(pinID int64) (int64, bool) {
 	if pinID <= 0 {
-		return false
+		return 0, false
 	}
 	sm.ensurePinMaps()
 	snapshotID, ok := sm.pinID2SnapshotID.Get(pinID)
 	if !ok {
-		return false
+		return 0, false
 	}
 	sm.pinMu.RLock()
 	current, exists := sm.SnapshotID2Info.Get(snapshotID)
 	sm.pinMu.RUnlock()
 	if !exists || !slices.Contains(current.GetPinIds(), pinID) {
-		return false
+		return 0, false
 	}
-	expireAt, hasExpiry := current.GetPinExpireAtMs()[pinID]
-	return !hasExpiry || expireAt <= 0 || expireAt >= time.Now().UnixMilli()
+	return current.GetPinExpireAtMs()[pinID], true
 }
 
 // countActivePins returns the number of non-expired pins on a snapshot.

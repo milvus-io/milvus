@@ -119,7 +119,12 @@ func NewSnapshotExportManager(
 		targetLocks:        make(map[snapshotExportTarget]*snapshotExportTargetLock),
 	}
 	m.checker = &snapshotExportChecker{manager: m}
-	m.inspector = &snapshotExportInspector{manager: m, cleanups: make(map[int64]*snapshotExportCopyTask), wakeCh: make(chan struct{}, 1)}
+	m.inspector = &snapshotExportInspector{
+		manager:       m,
+		cleanups:      make(map[int64]*snapshotExportCopyTask),
+		wakeCh:        make(chan struct{}, 1),
+		cleanupWakeCh: make(chan struct{}, 1),
+	}
 	return m
 }
 
@@ -140,10 +145,42 @@ func (m *SnapshotExportManager) Close() {
 
 func (m *SnapshotExportManager) Wake() {
 	m.inspector.Wake()
+	m.wakeChecker()
+}
+
+func (m *SnapshotExportManager) wakeChecker() {
 	select {
 	case m.wakeCh <- struct{}{}:
 	default:
 	}
+}
+
+func snapshotExportPinTTL(timeout time.Duration) time.Duration {
+	pinTTL := Params.DataCoordCfg.SnapshotRestorePinTTLSeconds.GetAsDuration(time.Second)
+	if exportPinTTL := timeout + snapshotExportPinSafetyMargin; exportPinTTL > pinTTL {
+		pinTTL = exportPinTTL
+	}
+	return pinTTL
+}
+
+func (m *SnapshotExportManager) cleanupTime(now uint64, pinID int64) uint64 {
+	retention := max(0, Params.DataCoordCfg.SnapshotExportJobRetention.GetAsDuration(time.Second))
+	retentionMs := uint64(retention.Milliseconds())
+	if pinID <= 0 {
+		return now + retentionMs
+	}
+	if m.snapshotManager != nil && m.snapshotManager.snapshotMeta != nil {
+		if expireAt, present := m.snapshotManager.snapshotMeta.PinExpireAtMs(pinID); present && expireAt > 0 {
+			return max(now, uint64(expireAt)) + retentionMs
+		}
+	}
+	timeout := Params.DataCoordCfg.SnapshotExportJobTimeout.GetAsDuration(time.Second)
+	return now + uint64(snapshotExportPinTTL(timeout).Milliseconds()) + retentionMs
+}
+
+func (m *SnapshotExportManager) hasActivePin(pinID int64) bool {
+	return pinID > 0 && m.snapshotManager != nil && m.snapshotManager.snapshotMeta != nil &&
+		m.snapshotManager.snapshotMeta.IsPinActive(pinID)
 }
 
 func (m *SnapshotExportManager) Submit(
@@ -189,11 +226,7 @@ func (m *SnapshotExportManager) Submit(
 	targetPath = namespacedSnapshotExportTarget(targetPath, exportNamespace.String())
 
 	timeout := Params.DataCoordCfg.SnapshotExportJobTimeout.GetAsDuration(time.Second)
-	pinTTL := Params.DataCoordCfg.SnapshotRestorePinTTLSeconds.GetAsInt64()
-	exportPinTTL := int64((timeout + snapshotExportPinSafetyMargin + time.Second - 1) / time.Second)
-	if exportPinTTL > pinTTL {
-		pinTTL = exportPinTTL
-	}
+	pinTTL := int64((snapshotExportPinTTL(timeout) + time.Second - 1) / time.Second)
 	pinID, activePins, err := m.snapshotManager.snapshotMeta.PinSnapshot(
 		ctx,
 		collectionID,
@@ -276,12 +309,6 @@ func (m *SnapshotExportManager) GetJobInfo(jobID int64) (*datapb.ExportSnapshotJ
 	if end >= job.record.GetStartTime() {
 		timeCost = end - job.record.GetStartTime()
 	}
-	metadataURI := ""
-	totalBytes := int64(0)
-	if job.record.GetState() == datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted {
-		metadataURI = job.record.GetSnapshotMetadataUri()
-		totalBytes = job.record.GetTotalBytes()
-	}
 	copied, progress, total := job.record.GetCopiedFiles(), job.record.GetProgress(), job.record.GetTotalFiles()
 	if job.record.GetState() == datapb.ExportSnapshotJobState_ExportSnapshotJobExecuting {
 		copied = 0
@@ -290,14 +317,33 @@ func (m *SnapshotExportManager) GetJobInfo(jobID int64) (*datapb.ExportSnapshotJ
 			progress = snapshotExportCopyProgress(copied, total)
 		}
 	}
+	state := job.record.GetState()
+	reason := job.record.GetReason()
+	metadataURI := ""
+	totalBytes := int64(0)
+	if isSnapshotExportTerminal(state) && m.hasActivePin(job.record.GetPinId()) {
+		if state == datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted {
+			state = datapb.ExportSnapshotJobState_ExportSnapshotJobPublishing
+			progress = 99
+		} else {
+			state = datapb.ExportSnapshotJobState_ExportSnapshotJobExecuting
+			if progress >= 100 {
+				progress = 99
+			}
+		}
+		reason = ""
+	} else if state == datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted {
+		metadataURI = job.record.GetSnapshotMetadataUri()
+		totalBytes = job.record.GetTotalBytes()
+	}
 	return &datapb.ExportSnapshotJobInfo{
 		JobId:               job.record.GetJobId(),
 		SnapshotName:        job.record.GetSnapshotName(),
 		DbName:              job.record.GetDbName(),
 		CollectionName:      job.record.GetCollectionName(),
-		State:               job.record.GetState(),
+		State:               state,
 		Progress:            progress,
-		Reason:              job.record.GetReason(),
+		Reason:              reason,
 		StartTime:           job.record.GetStartTime(),
 		TimeCost:            timeCost,
 		TotalFiles:          total,
@@ -305,6 +351,13 @@ func (m *SnapshotExportManager) GetJobInfo(jobID int64) (*datapb.ExportSnapshotJ
 		SnapshotMetadataUri: metadataURI,
 		TotalBytes:          totalBytes,
 	}, nil
+}
+
+func (m *SnapshotExportManager) isRunning(jobID int64) bool {
+	m.runningMu.Lock()
+	defer m.runningMu.Unlock()
+	_, ok := m.running[jobID]
+	return ok
 }
 
 // Start at most one runner per job, bounded by maxConcurrent active jobs.
@@ -333,8 +386,9 @@ func (m *SnapshotExportManager) runJob(ctx context.Context, jobID int64) {
 		m.runningMu.Lock()
 		delete(m.running, jobID)
 		m.runningMu.Unlock()
-		// The reconciliation ticker starts queued jobs and retries persistence
-		// failures. Waking immediately here would spin while the catalog is down.
+		if current, ok := m.meta.GetJob(jobID); ok && isSnapshotExportTerminal(current.record.GetState()) {
+			m.wakeChecker()
+		}
 	}()
 
 	ctx, span := otel.Tracer(typeutil.DataCoordRole).Start(ctx, "DataCoord-ExportSnapshotJob", trace.WithAttributes(
@@ -553,9 +607,11 @@ func (m *SnapshotExportManager) completeSnapshotExportPublicationWithAttempt(
 				job.record.GetJobId(),
 			)
 		}
+		now := uint64(time.Now().UnixMilli())
 		latest.record.State = datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted
 		latest.record.Progress = 100
-		latest.record.EndTime = uint64(time.Now().UnixMilli())
+		latest.record.EndTime = now
+		latest.record.CleanupTime = m.cleanupTime(now, latest.record.GetPinId())
 		latest.record.ExternalSpec = ""
 		latest.record.CopyRequest = nil
 		return false, nil
@@ -563,6 +619,7 @@ func (m *SnapshotExportManager) completeSnapshotExportPublicationWithAttempt(
 	if err != nil {
 		return err
 	}
+	m.inspector.WakeCleanup()
 	m.clearPublicationBackoff(job.record.GetJobId())
 	observeSnapshotExportTerminal(completed)
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), snapshotPinCleanupTimeout)
@@ -679,6 +736,7 @@ func (m *SnapshotExportManager) updateFailedJob(jobID int64, reason string, tryL
 		}
 		job.record.State = datapb.ExportSnapshotJobState_ExportSnapshotJobFailed
 		job.record.EndTime = now
+		job.record.CleanupTime = m.cleanupTime(now, job.record.GetPinId())
 		job.record.SnapshotMetadataUri = ""
 		job.record.ExternalSpec = ""
 		job.record.CopyRequest = nil
@@ -705,6 +763,8 @@ func (m *SnapshotExportManager) updateFailedJob(jobID int64, reason string, tryL
 		return false
 	}
 	if applied {
+		m.cancelRunningJob(jobID)
+		m.inspector.WakeCleanup()
 		m.clearPublicationBackoff(jobID)
 		observeSnapshotExportTerminal(job)
 		mlog.Warn(ctx, "snapshot export job failed",
