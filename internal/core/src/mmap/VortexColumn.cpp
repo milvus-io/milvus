@@ -161,165 +161,27 @@ CanReadVortexAsTargetType(const FieldMeta& field_meta, TargetType target_type) {
                : target_type == TargetType::ArrayView;
 }
 
-// Builds the ColumnarArrayChunk the raw load path builds for a native-list
-// ARRAY field, from Vortex-decoded Arrow lists. The chunk carries row,
-// inner-array and leaf validity, so ArrayValueViews over it see every level.
+// Decode persisted Binary rows or native lists through the common scalar
+// array materializer. Borrowed row views share the resulting column tree.
 std::shared_ptr<ColumnarArrayChunk>
-MakeNativeListArrayChunk(const FieldMeta& field_meta,
-                         const arrow::ArrayVector& arrays,
-                         int64_t expected_rows) {
-    AssertInfo(field_meta.is_native_list_array() &&
-                   field_meta.get_data_type() == DataType::ARRAY,
-               "vortex field {} is not a native-list ARRAY",
+MakeScalarArrayChunk(const FieldMeta& field_meta,
+                     const arrow::ArrayVector& arrays,
+                     int64_t expected_rows) {
+    AssertInfo(field_meta.get_data_type() == DataType::ARRAY,
+               "vortex field {} is not a scalar ARRAY",
                field_meta.get_id().get());
-    for (const auto& array : arrays) {
-        if (array == nullptr || array->type_id() != arrow::Type::LIST) {
-            ThrowInfo(ErrorCode::DataFormatBroken,
-                      "vortex native-list ARRAY field {} expected Arrow "
-                      "list, got {}",
-                      field_meta.get_id().get(),
-                      array == nullptr ? "<null>" : array->type()->ToString());
-        }
-    }
     std::shared_ptr<Chunk> chunk = create_chunk(field_meta, arrays);
     auto array_chunk = std::dynamic_pointer_cast<ColumnarArrayChunk>(chunk);
     AssertInfo(array_chunk != nullptr,
-               "vortex native-list ARRAY field {} must build a "
+               "vortex scalar ARRAY field {} must build a "
                "ColumnarArrayChunk",
                field_meta.get_id().get());
     AssertInfo(static_cast<int64_t>(array_chunk->row_count()) == expected_rows,
-               "vortex native-list ARRAY field {} built {} rows, expected {}",
+               "vortex scalar ARRAY field {} built {} rows, expected {}",
                field_meta.get_id().get(),
                array_chunk->row_count(),
                expected_rows);
     return array_chunk;
-}
-
-ScalarFieldProto::DataCase
-ArrayProtoDataCase(DataType element_type) {
-    switch (element_type) {
-        case DataType::BOOL:
-            return ScalarFieldProto::kBoolData;
-        case DataType::INT8:
-        case DataType::INT16:
-        case DataType::INT32:
-            return ScalarFieldProto::kIntData;
-        case DataType::INT64:
-            return ScalarFieldProto::kLongData;
-        case DataType::FLOAT:
-            return ScalarFieldProto::kFloatData;
-        case DataType::DOUBLE:
-            return ScalarFieldProto::kDoubleData;
-        case DataType::STRING:
-        case DataType::VARCHAR:
-        case DataType::TEXT:
-            return ScalarFieldProto::kStringData;
-        default:
-            ThrowInfo(ErrorCode::UnexpectedError,
-                      "unsupported ARRAY element type {}",
-                      element_type);
-    }
-}
-
-DataType
-ArrayTypeSchemaElementType(const proto::schema::TypeSchema& type) {
-    AssertInfo(type.has_array_element(),
-               "ARRAY type schema is missing its element");
-    const auto& element = type.array_element();
-    return element.has_array_element() ? DataType::ARRAY
-                                       : DataType(element.leaf_type());
-}
-
-void
-ValidateNestedArrayProto(const ScalarFieldProto& row,
-                         const proto::schema::TypeSchema& type,
-                         bool nullable,
-                         FieldId field_id) {
-    if (row.data_case() == ScalarFieldProto::DATA_NOT_SET) {
-        if (!nullable) {
-            ThrowInfo(ErrorCode::DataFormatBroken,
-                      "non-nullable vortex ARRAY field {} contains a null "
-                      "nested row",
-                      field_id.get());
-        }
-        return;
-    }
-
-    const auto element_type = ArrayTypeSchemaElementType(type);
-    if (element_type != DataType::ARRAY) {
-        const auto expected_case = ArrayProtoDataCase(element_type);
-        if (row.data_case() != expected_case) {
-            ThrowInfo(ErrorCode::DataFormatBroken,
-                      "vortex ARRAY field {} expected proto case {}, got {}",
-                      field_id.get(),
-                      static_cast<int>(expected_case),
-                      static_cast<int>(row.data_case()));
-        }
-        return;
-    }
-
-    if (row.data_case() != ScalarFieldProto::kArrayData) {
-        ThrowInfo(ErrorCode::DataFormatBroken,
-                  "vortex nested ARRAY field {} expected array proto, got "
-                  "case {}",
-                  field_id.get(),
-                  static_cast<int>(row.data_case()));
-    }
-    const auto& child_type = type.array_element();
-    const auto expected_child_type = static_cast<proto::schema::DataType>(
-        ArrayTypeSchemaElementType(child_type));
-    const auto& array_data = row.array_data();
-    if (array_data.element_type() != proto::schema::DataType::None &&
-        array_data.element_type() != expected_child_type) {
-        ThrowInfo(ErrorCode::DataFormatBroken,
-                  "vortex nested ARRAY field {} expected child type {}, got "
-                  "{}",
-                  field_id.get(),
-                  expected_child_type,
-                  array_data.element_type());
-    }
-    for (const auto& child : array_data.data()) {
-        ValidateNestedArrayProto(
-            child, child_type, child_type.nullable(), field_id);
-    }
-}
-
-void
-ValidateVortexArrayProto(const ScalarFieldProto& row,
-                         const FieldMeta& field_meta) {
-    if (field_meta.is_nested_array()) {
-        ValidateNestedArrayProto(row,
-                                 field_meta.get_array_type_schema(),
-                                 false,
-                                 field_meta.get_id());
-        return;
-    }
-    const auto expected_case =
-        ArrayProtoDataCase(field_meta.get_element_type());
-    if (row.data_case() != expected_case) {
-        ThrowInfo(ErrorCode::DataFormatBroken,
-                  "vortex ARRAY field {} expected proto case {}, got {}",
-                  field_meta.get_id().get(),
-                  static_cast<int>(expected_case),
-                  static_cast<int>(row.data_case()));
-    }
-}
-
-ArrayView
-AppendLegacyArray(std::vector<Array>& arrays,
-                  const ScalarFieldProto& proto,
-                  const FieldMeta& field) {
-    ValidateVortexArrayProto(proto, field);
-    // Scan and Take reserve the complete batch before exposing views.
-    const auto& array = arrays.emplace_back(proto, field.is_element_nullable());
-    return ArrayView(const_cast<char*>(array.data()),
-                     array.length(),
-                     array.byte_size(),
-                     array.get_element_type(),
-                     array.get_offsets_data(),
-                     array.get_element_valid_data(),
-                     array.is_element_nullable(),
-                     array.has_invalid_element());
 }
 
 VortexArrowTypeCompatibility
@@ -615,10 +477,9 @@ struct VortexColumn::OrderedTakeOwner {
 
     std::vector<std::string_view> string_views;
     std::vector<Json> json_values;
-    std::vector<Array> arrays;
     std::vector<ArrayView> array_views;
     std::vector<ArrayValueView> array_value_views;
-    std::vector<std::shared_ptr<const ColumnarArrayChunk>> native_list_chunks;
+    std::vector<std::shared_ptr<const ColumnarArrayChunk>> scalar_array_chunks;
 };
 
 template <bool HasCandidateMask>
@@ -1328,10 +1189,9 @@ class VortexDataBatchReader final {
         FixedVector<bool> bool_values;
         std::vector<std::string_view> string_views;
         std::vector<Json> json_values;
-        std::vector<Array> arrays;
         std::vector<ArrayView> array_views;
         std::vector<ArrayValueView> array_value_views;
-        std::shared_ptr<const ColumnarArrayChunk> native_list_chunk;
+        std::shared_ptr<const ColumnarArrayChunk> scalar_array_chunk;
     };
 
     bool
@@ -1486,76 +1346,35 @@ class VortexDataBatchReader final {
     }
 
     void
-    FillNativeListArrayOutput(const std::shared_ptr<arrow::Array>& array,
-                              const std::shared_ptr<BatchOwner>& owner,
-                              ColumnInterface::ScanBatch* out) const {
-        AssertInfo(target_type_ == ColumnInterface::TargetType::ArrayValueView,
-                   "vortex native-list ARRAY scan field {} requires "
-                   "ArrayValueView",
-                   column_->field_id_.get());
-        auto rows =
-            array->length() == out->size ? array : array->Slice(0, out->size);
-        owner->native_list_chunk =
-            MakeNativeListArrayChunk(column_->field_meta_, {rows}, out->size);
-        auto views = owner->native_list_chunk->Views();
-        owner->array_value_views = std::move(views.first);
-        out->values.target_type = ColumnInterface::TargetType::ArrayValueView;
-        out->values.data = owner->array_value_views.data();
-        out->values.byte_width = sizeof(ArrayValueView);
-        out->values.offset = 0;
-        out->validity = views.second;
-    }
-
-    void
     FillArrayOutput(const OpContext* op_ctx,
                     const std::shared_ptr<arrow::Array>& array,
                     const std::shared_ptr<BatchOwner>& owner,
                     ColumnInterface::ScanBatch* out) const {
-        if (column_->field_meta_.is_native_list_array()) {
-            FillNativeListArrayOutput(array, owner, out);
-            return;
-        }
-        // TODO(local-format): legacy ARRAY Scan normalizes native List and
-        // Milvus-written Binary to the same protobuf-per-row representation.
-        AssertInfo(array->type_id() == arrow::Type::BINARY,
-                   "vortex array scan field {} expected normalized Arrow "
-                   "binary, got {}",
-                   column_->field_id_.get(),
-                   array->type()->ToString());
+        CheckVortexCancellation(op_ctx, column_->field_id_);
         AssertInfo(out->size >= 0 && out->size <= array->length(),
                    "invalid vortex array scan row count {}",
                    out->size);
-        const auto& serialized = static_cast<const arrow::BinaryArray&>(*array);
-        const auto validity =
-            column_->field_meta_.is_nullable() && array->null_count() > 0
-                ? ValidityView::FromPacked(array->null_bitmap_data())
-                      .Subview(array->offset())
-                : ValidityView{};
-
-        owner->arrays.reserve(out->size);
-        owner->array_views.resize(out->size);
-        for (int64_t i = 0; i < out->size; ++i) {
-            if (i % 1024 == 0) {
-                CheckVortexCancellation(op_ctx, column_->field_id_);
-            }
-            if (validity && !validity[i]) {
-                continue;
-            }
-            ScalarFieldProto proto;
-            const auto value = serialized.GetView(i);
-            if (!proto.ParseFromArray(value.data(),
-                                      static_cast<int>(value.size()))) {
-                ThrowInfo(ErrorCode::DataFormatBroken,
-                          "failed to parse vortex array scan row {}",
-                          out->row_id_start + i);
-            }
-            owner->array_views[i] =
-                AppendLegacyArray(owner->arrays, proto, column_->field_meta_);
+        auto rows =
+            array->length() == out->size ? array : array->Slice(0, out->size);
+        owner->scalar_array_chunk =
+            MakeScalarArrayChunk(column_->field_meta_, {rows}, out->size);
+        CheckVortexCancellation(op_ctx, column_->field_id_);
+        if (target_type_ == ColumnInterface::TargetType::ArrayValueView) {
+            auto views = owner->scalar_array_chunk->Views();
+            owner->array_value_views = std::move(views.first);
+            out->values.target_type =
+                ColumnInterface::TargetType::ArrayValueView;
+            out->values.data = owner->array_value_views.data();
+            out->values.byte_width = sizeof(ArrayValueView);
+            out->validity = views.second;
+        } else {
+            auto views = owner->scalar_array_chunk->LegacyViews();
+            owner->array_views = std::move(views.first);
+            out->values.target_type = ColumnInterface::TargetType::ArrayView;
+            out->values.data = owner->array_views.data();
+            out->values.byte_width = sizeof(ArrayView);
+            out->validity = views.second;
         }
-
-        out->values.target_type = ColumnInterface::TargetType::ArrayView;
-        out->values.data = owner->array_views.data();
-        out->values.byte_width = sizeof(ArrayView);
         out->values.offset = 0;
     }
 
@@ -1584,7 +1403,7 @@ class VortexDataBatchReader final {
             }
         }
 
-        if (!owner->native_list_chunk) {
+        if (!owner->scalar_array_chunk) {
             FillValidityPointer(array, out);
             // Owned values need only the covered bitmap bytes, not the
             // imported Arrow payload and its Struct siblings.
@@ -2176,7 +1995,7 @@ VortexColumn::ArrayViews(
                   "legacy ArrayViews API does not support nested ARRAY");
     }
     auto chunk = MaterializeChunk(op_ctx, chunk_id, offset_len);
-    auto views = static_cast<ArrayChunk*>(chunk.get())->Views({});
+    auto views = static_cast<ColumnarArrayChunk*>(chunk.get())->LegacyViews({});
     return PinWrapper<std::pair<std::vector<ArrayView>, ValidityView>>(
         chunk, std::move(views));
 }
@@ -2882,34 +2701,8 @@ VortexColumn::MaterializeChunk(
                   decoded_rows,
                   length);
     }
-    if (data_type_ == DataType::ARRAY && field_meta_.is_native_list_array()) {
-        return MakeNativeListArrayChunk(field_meta_, arrays, length);
-    }
     if (data_type_ == DataType::ARRAY) {
-        for (const auto& array : arrays) {
-            auto binary = std::dynamic_pointer_cast<arrow::BinaryArray>(array);
-            if (binary == nullptr) {
-                ThrowInfo(ErrorCode::DataFormatBroken,
-                          "vortex ARRAY field {} normalized to unexpected "
-                          "Arrow type {}",
-                          field_id_.get(),
-                          array->type()->ToString());
-            }
-            for (int64_t i = 0; i < binary->length(); ++i) {
-                if (binary->IsNull(i)) {
-                    continue;
-                }
-                const auto value = binary->GetView(i);
-                ScalarFieldProto proto;
-                if (!proto.ParseFromArray(value.data(),
-                                          static_cast<int>(value.size()))) {
-                    ThrowInfo(ErrorCode::DataFormatBroken,
-                              "failed to parse vortex ARRAY field {} row",
-                              field_id_.get());
-                }
-                ValidateVortexArrayProto(proto, field_meta_);
-            }
-        }
+        return MakeScalarArrayChunk(field_meta_, arrays, length);
     }
     return create_chunk(field_meta_, arrays);
 }
@@ -3824,68 +3617,41 @@ VortexColumn::Take(milvus::OpContext* op_ctx, TakeOptions options) const {
             break;
         }
         case DataType::ARRAY: {
-            if (field_meta_.is_native_list_array()) {
+            const auto native = field_meta_.is_native_list_array();
+            if (native) {
                 owner->array_value_views.resize(value_count);
-                for_each_batch([&](const auto& input,
-                                   const OffsetGroup& group,
-                                   size_t first) {
-                    auto chunk = MakeNativeListArrayChunk(
-                        field_meta_, input->chunks(), input->length());
-                    for (int64_t i = 0; i < input->length(); ++i) {
-                        const auto valid = chunk->is_valid(i);
-                        const auto view = chunk->View(i);
-                        for_each_original_position(
-                            group, first + i, [&](auto original_position) {
-                                owner->array_value_views[original_position] =
-                                    view;
-                                if (IsNullable()) {
-                                    owner->validity.set(original_position,
-                                                        valid);
-                                }
-                            });
-                    }
-                    owner->native_list_chunks.emplace_back(std::move(chunk));
-                });
-                values.target_type = TargetType::ArrayValueView;
-                values.data = owner->array_value_views.data();
-                values.byte_width = sizeof(ArrayValueView);
-                break;
+            } else {
+                owner->array_views.resize(value_count);
             }
-            // Reserve once so that the views can be scattered as rows are decoded.
-            size_t unique_count = 0;
-            for (const auto& group : groups) {
-                if (!group.validity_only) {
-                    unique_count += group.unique_offsets.size();
-                }
-            }
-            owner->arrays.reserve(unique_count);
-            owner->array_views.resize(value_count);
             for_each_batch([&](const auto& input,
                                const OffsetGroup& group,
                                size_t first) {
-                for_each_view(input, first, [&](size_t row, auto value) {
-                    if (!value) {
-                        for_each_original_position(group, row, [&](auto pos) {
-                            owner->validity.set(pos, false);
-                        });
-                        return;
-                    }
-                    ScalarFieldProto proto;
-                    if (!proto.ParseFromArray(
-                            value->data(), static_cast<int>(value->size()))) {
-                        ThrowInfo(ErrorCode::DataFormatBroken,
-                                  "failed to parse vortex array take row");
-                    }
-                    const auto view =
-                        AppendLegacyArray(owner->arrays, proto, field_meta_);
-                    for_each_original_position(group, row, [&](auto pos) {
-                        owner->array_views[pos] = view;
+                auto chunk = MakeScalarArrayChunk(
+                    field_meta_, input->chunks(), input->length());
+                for (int64_t i = 0; i < input->length(); ++i) {
+                    const auto valid = chunk->is_valid(i);
+                    for_each_original_position(group, first + i, [&](auto pos) {
+                        if (native) {
+                            owner->array_value_views[pos] = chunk->View(i);
+                        } else {
+                            owner->array_views[pos] = chunk->LegacyView(i);
+                        }
+                        if (IsNullable()) {
+                            owner->validity.set(pos, valid);
+                        }
                     });
-                });
+                }
+                owner->scalar_array_chunks.emplace_back(std::move(chunk));
             });
-            values.target_type = TargetType::ArrayView;
-            values.data = owner->array_views.data();
-            values.byte_width = sizeof(ArrayView);
+            if (native) {
+                values.target_type = TargetType::ArrayValueView;
+                values.data = owner->array_value_views.data();
+                values.byte_width = sizeof(ArrayValueView);
+            } else {
+                values.target_type = TargetType::ArrayView;
+                values.data = owner->array_views.data();
+                values.byte_width = sizeof(ArrayView);
+            }
             break;
         }
         default:

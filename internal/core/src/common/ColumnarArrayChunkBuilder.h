@@ -33,6 +33,9 @@ namespace milvus {
 class ArrayValue;
 class ColumnarArrayChunk;
 
+ScalarFieldProto
+MakeEmptyScalarArrayRow(DataType type);
+
 // Count logical leaf elements in one scalar ARRAY row, including null leaves.
 size_t
 GetLeafElementCount(const ScalarFieldProto& row, DataType data_type);

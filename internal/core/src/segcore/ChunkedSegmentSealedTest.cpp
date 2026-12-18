@@ -157,12 +157,10 @@ std::vector<char>
 BuildNullableVectorArrayChunkBuffer(
     int64_t dim, const std::vector<NullableVectorArrayRow>& rows) {
     const auto row_count = static_cast<int64_t>(rows.size());
-    const auto bitmap_bytes = (row_count + 7) / 8;
-    const auto header_bytes = sizeof(uint32_t) * (row_count * 2 + 1);
+    const auto offsets_begin =
+        ArrayColumnLayout::NodeDataOffset(row_count, true);
     const auto payload_offset =
-        static_cast<uint32_t>(bitmap_bytes + header_bytes);
-    const auto vector_bytes = static_cast<uint32_t>(dim * sizeof(float));
-
+        offsets_begin + sizeof(ArrayOffset) * (row_count + 1);
     size_t payload_values = 0;
     for (const auto& row : rows) {
         AssertInfo(row.valid || row.values.empty(),
@@ -171,34 +169,26 @@ BuildNullableVectorArrayChunkBuffer(
                    "vector-array row payload is not aligned to dim");
         payload_values += row.values.size();
     }
-
-    std::vector<char> buffer(bitmap_bytes + header_bytes +
-                                 payload_values * sizeof(float) +
-                                 MMAP_ARRAY_PADDING,
-                             0);
-    std::vector<uint32_t> header(static_cast<size_t>(row_count * 2 + 1));
-
-    auto payload_cursor = payload_offset;
+    std::vector<char> buffer(
+        payload_offset + payload_values * sizeof(float) + MMAP_ARRAY_PADDING,
+        0);
+    ArrayOffsets offsets{0};
     auto* payload = buffer.data() + payload_offset;
     for (int64_t i = 0; i < row_count; ++i) {
         const auto& row = rows[i];
         if (row.valid) {
             buffer[i >> 3] |= 1U << (i & 0x07);
         }
-        header[i * 2] = payload_cursor;
-        header[i * 2 + 1] = static_cast<uint32_t>(row.values.size() / dim);
+        offsets.push_back(offsets.back() + row.values.size() / dim);
         if (!row.values.empty()) {
             const auto payload_bytes = row.values.size() * sizeof(float);
             memcpy(payload, row.values.data(), payload_bytes);
             payload += payload_bytes;
-            payload_cursor +=
-                static_cast<uint32_t>(row.values.size() / dim) * vector_bytes;
         }
     }
-    header[row_count * 2] = payload_cursor;
-    memcpy(buffer.data() + bitmap_bytes,
-           header.data(),
-           header.size() * sizeof(uint32_t));
+    memcpy(buffer.data() + offsets_begin,
+           offsets.data(),
+           offsets.size() * sizeof(ArrayOffset));
     return buffer;
 }
 

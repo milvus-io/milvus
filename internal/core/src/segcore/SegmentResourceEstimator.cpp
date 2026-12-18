@@ -411,47 +411,49 @@ HasOffsets(const Field& field) {
            type == DataType::GEOMETRY;
 }
 
-// Pointer capacity is at most twice the number of physical vectors. With
-// missing dimension/type metadata retain the one-byte-vector upper estimate.
+// Legacy Binary arrays coexist with decoded protobuf rows and native-width
+// flattened payloads while their query-node chunks are built. Integer varints
+// can use one source byte per value; strings also allocate protobuf objects.
 uint64_t
-VectorArrayElementWidth(const Field& field) {
-    uint64_t width = 1;
-    const auto dim = GetStringFromRepeatedKVs(field.type_params(), "dim");
-    if (dim) {
-        uint64_t value = 0;
-        const auto parsed =
-            std::from_chars(dim->data(), dim->data() + dim->size(), value);
-        if (parsed.ec == std::errc{} &&
-            parsed.ptr == dim->data() + dim->size() && value > 0) {
-            switch (static_cast<DataType>(field.element_type())) {
-                case DataType::VECTOR_BINARY:
-                    width = SaturatingAdd(value, 7u) / 8;
-                    break;
-                case DataType::VECTOR_FLOAT:
-                    width = SaturatingMultiply(value, 4u);
-                    break;
-                case DataType::VECTOR_FLOAT16:
-                case DataType::VECTOR_BFLOAT16:
-                    width = SaturatingMultiply(value, 2u);
-                    break;
-                case DataType::VECTOR_INT8:
-                    width = value;
-                    break;
-                default:
-                    break;
-            }
-        }
+ScalarArrayWriterFactor(const Field& field) {
+    if (field.element_nullable() ||
+        field.element_type() == proto::schema::Array) {
+        // Native lists may concatenate Arrow inputs before copying the tree.
+        return 4;
     }
-    return width;
+    switch (static_cast<DataType>(field.element_type())) {
+        case DataType::INT8:
+            return 10;
+        case DataType::INT16:
+            return 12;
+        case DataType::INT32:
+            return 16;
+        case DataType::INT64:
+            return 32;
+        case DataType::STRING:
+        case DataType::VARCHAR:
+            return 32;
+        default:
+            return 4;
+    }
 }
 
 uint64_t
-VectorArrayPointerBytes(uint64_t bytes, uint64_t width) {
-    const auto numerator =
-        static_cast<unsigned __int128>(bytes) * (2 * sizeof(const uint8_t*));
-    const auto rounded = numerator / width + (numerator % width != 0);
-    return static_cast<uint64_t>(std::min<unsigned __int128>(
-        rounded, std::numeric_limits<uint64_t>::max()));
+EmptyScalarArrayBytes(const proto::schema::TypeSchema& type, uint64_t rows) {
+    const auto bitmap = type.nullable()
+                            ? SaturatingMultiply(rows / 64 + (rows % 64 != 0),
+                                                 sizeof(ArrayOffset))
+                            : 0;
+    auto bytes = SaturatingAdd(
+        bitmap,
+        SaturatingMultiply(SaturatingAdd(rows, 1u), sizeof(ArrayOffset)));
+    const auto& child = type.array_element();
+    if (child.has_array_element()) {
+        bytes = SaturatingAdd(bytes, EmptyScalarArrayBytes(child, 0));
+    } else if (IsStringDataType(static_cast<DataType>(child.leaf_type()))) {
+        bytes = SaturatingAdd(bytes, sizeof(uint32_t));
+    }
+    return bytes;
 }
 
 struct RuntimeLimits {
@@ -898,7 +900,8 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
         uint64_t offset_bytes_per_row = 0;
         bool has_sparse = false;
         uint64_t vector_array_fields = 0;
-        uint64_t vector_array_min_width = std::numeric_limits<uint64_t>::max();
+        uint64_t scalar_array_writer_factor = 0;
+        uint64_t scalar_array_row_metadata = 0;
         bool vector_array_nullable = false;
         bool has_string_or_json = false;
     };
@@ -952,7 +955,8 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
                offset_bytes_per_row,
                has_sparse,
                vector_array_fields,
-               vector_array_min_width,
+               scalar_array_writer_factor,
+               scalar_array_row_metadata,
                vector_array_nullable,
                has_string_or_json] = inspection;
         auto inspect = [&](int64_t field_id) {
@@ -991,10 +995,20 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
             has_sparse = has_sparse || sparse;
             if (type == DataType::VECTOR_ARRAY) {
                 ++vector_array_fields;
-                vector_array_min_width = std::min(
-                    vector_array_min_width, VectorArrayElementWidth(field));
                 vector_array_nullable =
                     vector_array_nullable || field.element_nullable();
+            }
+            if (type == DataType::ARRAY) {
+                scalar_array_writer_factor = std::max(
+                    scalar_array_writer_factor, ScalarArrayWriterFactor(field));
+                auto row_metadata = 3 * sizeof(ArrayOffset);
+                if (!field.element_nullable() &&
+                    field.element_type() != proto::schema::Array) {
+                    row_metadata += sizeof(ScalarFieldProto) +
+                                    sizeof(const ScalarFieldProto*);
+                }
+                scalar_array_row_metadata =
+                    SaturatingAdd(scalar_array_row_metadata, row_metadata);
             }
             offset_bytes_per_row +=
                 HasOffsets(field)
@@ -1185,36 +1199,51 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
             chunk_scratch_total = total_offsets;
             chunk_scratch_task = max_offsets;
         }
+        if (scalar_array_writer_factor != 0) {
+            const auto cell_rows = version == 2 ? max_file_rows : rows;
+            chunk_scratch_total = SaturatingAdd(
+                chunk_scratch_total,
+                SaturatingAdd(
+                    SaturatingMultiply(bytes, scalar_array_writer_factor),
+                    SaturatingMultiply(rows, scalar_array_row_metadata)));
+            chunk_scratch_task = SaturatingAdd(
+                chunk_scratch_task,
+                SaturatingAdd(
+                    SaturatingMultiply(max_cell_bytes,
+                                       scalar_array_writer_factor),
+                    SaturatingMultiply(cell_rows, scalar_array_row_metadata)));
+        }
         if (vector_array_fields != 0) {
-            // Pointer bytes follow vector width. Row offsets, logical lengths
-            // and their capacities need at most 20 bytes per row including
-            // per-cell sentinels. Nullable child offsets in Arrow account for
-            // the extra validity scratch with another source-size reservation.
+            // The writer keeps logical row offsets, optional physical row
+            // offsets, and packed validity. It no longer gathers one pointer
+            // per vector. Bound per-cell sentinels/padding by one cell per row.
+            const uint64_t offsets_per_row = vector_array_nullable ? 32 : 16;
             const auto row_total =
-                rows != 0 ? SaturatingMultiply(SaturatingMultiply(rows, 20u),
-                                               vector_array_fields)
-                          : SaturatingMultiply(bytes, 5u);
+                rows != 0 ? SaturatingMultiply(
+                                SaturatingMultiply(rows, offsets_per_row + 8),
+                                vector_array_fields)
+                          : SaturatingMultiply(
+                                bytes, vector_array_nullable ? 10u : 6u);
             const auto cell_rows = version == 2 ? max_file_rows : rows;
             const auto row_task =
                 cell_rows != 0
                     ? SaturatingMultiply(
-                          SaturatingAdd(SaturatingMultiply(cell_rows, 16u), 4u),
+                          SaturatingAdd(
+                              SaturatingMultiply(SaturatingAdd(cell_rows, 1u),
+                                                 offsets_per_row / 2),
+                              SaturatingMultiply(cell_rows / 64 + 1u, 8u)),
                           vector_array_fields)
-                    : SaturatingMultiply(max_cell_bytes, 5u);
+                    : SaturatingMultiply(max_cell_bytes,
+                                         vector_array_nullable ? 10u : 6u);
+            // A nullable Binary child has at least an Arrow offset per logical
+            // slot. One source-size allowance bounds the bitmap's capacity.
             chunk_scratch_total = SaturatingAdd(
                 chunk_scratch_total,
-                SaturatingAdd(
-                    row_total,
-                    SaturatingAdd(
-                        VectorArrayPointerBytes(bytes, vector_array_min_width),
-                        vector_array_nullable ? bytes : 0)));
+                SaturatingAdd(row_total, vector_array_nullable ? bytes : 0));
             chunk_scratch_task = SaturatingAdd(
                 chunk_scratch_task,
-                SaturatingAdd(
-                    row_task,
-                    SaturatingAdd(VectorArrayPointerBytes(
-                                      max_cell_bytes, vector_array_min_width),
-                                  vector_array_nullable ? max_cell_bytes : 0)));
+                SaturatingAdd(row_task,
+                              vector_array_nullable ? max_cell_bytes : 0));
         }
         result.offset_bytes =
             SaturatingAdd(result.offset_bytes, chunk_scratch_total);
@@ -1903,14 +1932,16 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
         if (field.get_data_type() == DataType::VECTOR_ARRAY &&
             field.is_nullable() && !field.has_default_value() &&
             !struct_child) {
-            // Null arrays use one cell with row offsets/lengths and no vectors.
-            // Match VectorArrayChunkWriter, including its terminal offset.
-            const uint64_t words_per_row = field.is_element_nullable() ? 3 : 2;
+            // All list ranges are empty. The optional physical-prefix table
+            // has one entry per row boundary; the vector leaf has no payload.
+            const auto offsets = SaturatingMultiply(SaturatingAdd(rows, 1u),
+                                                    sizeof(ArrayOffset));
             bytes = SaturatingAdd(
-                SaturatingMultiply(
-                    SaturatingAdd(SaturatingMultiply(rows, words_per_row), 1u),
-                    sizeof(uint32_t)),
-                SaturatingAdd((rows + 7) / 8, MMAP_ARRAY_PADDING));
+                SaturatingMultiply(rows / 64 + (rows % 64 != 0), 8u),
+                SaturatingAdd(
+                    SaturatingMultiply(offsets,
+                                       field.is_element_nullable() ? 2u : 1u),
+                    MMAP_ARRAY_PADDING));
         }
         constexpr uint64_t cell_target =
             storagev1translator::DefaultValueChunkTranslator::kTargetCellBytes;
@@ -1967,6 +1998,36 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
             }
             retained = SaturatingAdd(primary, tail);
             cell_bytes = std::max(primary, tail);
+        } else if (field.get_data_type() == DataType::ARRAY &&
+                   field.is_nullable() && !field.has_default_value() &&
+                   !struct_child) {
+            const auto per_cell =
+                std::max<uint64_t>(1, cell_target / sizeof(Array));
+            const auto primary_rows = std::min(rows, per_cell);
+            const auto tail_rows = rows > per_cell ? rows % per_cell : 0;
+            const auto size = [&](uint64_t count) {
+                return count == 0
+                           ? uint64_t{0}
+                           : SaturatingAdd(
+                                 EmptyScalarArrayBytes(
+                                     field.get_array_type_schema(), count),
+                                 MMAP_ARRAY_PADDING);
+            };
+            const auto primary = size(primary_rows);
+            retained = SaturatingAdd(primary, size(tail_rows));
+            // The input Arrow offsets/validity and the tree coexist with the
+            // output buffer. Legacy Binary additionally decodes protobuf rows.
+            const auto arrow_bytes = SaturatingAdd(
+                SaturatingMultiply(primary_rows + 1, sizeof(int32_t)),
+                (primary_rows + 7) / 8);
+            cell_bytes = SaturatingAdd(primary, arrow_bytes);
+            if (!field.is_native_list_array()) {
+                cell_bytes = SaturatingAdd(
+                    cell_bytes,
+                    SaturatingMultiply(primary_rows,
+                                       sizeof(ScalarFieldProto) +
+                                           sizeof(const ScalarFieldProto*)));
+            }
         } else if (struct_child) {
             // Only a local text build scans the deferred child during load.
             cell_bytes = retained = 0;
@@ -1993,6 +2054,14 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
                 cell_bytes = primary_rows * width + (primary_rows + 7) / 8;
                 retained = cell_bytes + tail_rows * width + (tail_rows + 7) / 8;
             }
+        }
+        if (field.get_data_type() == DataType::VECTOR_ARRAY &&
+            field.is_nullable() && !field.has_default_value() &&
+            !struct_child) {
+            cell_bytes = SaturatingAdd(
+                bytes - MMAP_ARRAY_PADDING,
+                SaturatingAdd(SaturatingMultiply(rows + 1, sizeof(int32_t)),
+                              (rows + 7) / 8));
         }
         // Text builds account for logical values separately. Repeated cells
         // here reference the same primary buffer in both admission modes.

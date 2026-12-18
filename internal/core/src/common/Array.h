@@ -58,8 +58,8 @@ ExpectedLiteralValCase(DataType element_type) {
 }  // namespace array_detail
 
 // One owning single-level scalar ARRAY row. Segments do not keep Array
-// objects: growing chunks hold one ArrayView per row into per-batch blocks and
-// sealed segments hold ArrayChunks, so stored rows are read as ArrayView. An
+// objects: growing chunks hold one ArrayView per row into columnar batch blocks
+// and sealed segments hold ColumnarArrayChunks. An
 // Array exists only for one conversion: an insert payload on its way into a
 // block, an element of FieldData<Array> while binlogs are read or written, a
 // growing segment is loaded or a scalar index is built, a row output as
@@ -631,7 +631,9 @@ class ArrayView {
           offsets_ptr_(other.offsets_ptr_),
           element_nullable_(other.element_nullable_),
           element_valid_data_(other.element_valid_data_),
-          has_invalid_element_(other.has_invalid_element_) {
+          has_invalid_element_(other.has_invalid_element_),
+          native_width_(other.native_width_),
+          element_validity_bit_offset_(other.element_validity_bit_offset_) {
         AssertInfo(data_ != nullptr || (length_ == 0 && size_ == 0),
                    "data pointer for non-empty ArrayView cannot be nullptr");
         if (length_ > 0 && IsVariableDataType(element_type_)) {
@@ -694,6 +696,31 @@ class ArrayView {
         }
     }
 
+    // Adapt a range in a columnar leaf without copying values or offsets.
+    // String offsets are relative to data; size is the terminal byte offset.
+    static ArrayView
+    FromColumnar(char* data,
+                 int len,
+                 size_t size,
+                 DataType element_type,
+                 uint32_t* offsets,
+                 const uint64_t* validity,
+                 size_t validity_bit_offset,
+                 bool nullable,
+                 bool has_invalid) {
+        ArrayView result(data,
+                         len,
+                         size,
+                         element_type,
+                         offsets,
+                         validity,
+                         nullable,
+                         has_invalid);
+        result.native_width_ = true;
+        result.element_validity_bit_offset_ = validity_bit_offset;
+        return result;
+    }
+
     template <typename T>
     T
     get_data_unchecked(const int index) const {
@@ -710,8 +737,10 @@ class ArrayView {
         if (!element_nullable_) {
             return true;
         }
-        return (element_valid_data_[index / 64] &
-                (uint64_t{1} << (index % 64))) != 0;
+        const auto bit = element_validity_bit_offset_ + index;
+        const auto* bytes =
+            reinterpret_cast<const uint8_t*>(element_valid_data_);
+        return (bytes[bit / 8] & (uint8_t{1} << (bit % 8))) != 0;
     }
 
     void
@@ -798,6 +827,11 @@ class ArrayView {
 
     void
     output_data(Array& array) const {
+        if (native_width_) {
+            // Array remains the protobuf-width transport representation.
+            array = Array(output_data(), element_nullable_);
+            return;
+        }
         array = Array(data_,
                       length_,
                       static_cast<size_t>(size_),
@@ -947,7 +981,17 @@ class ArrayView {
                       std::is_same_v<T, float> || std::is_same_v<T, double>) {
             switch (element_type_) {
                 case DataType::INT8:
+                    if (native_width_) {
+                        return static_cast<T>(
+                            reinterpret_cast<const int8_t*>(data_)[index]);
+                    }
+                    [[fallthrough]];
                 case DataType::INT16:
+                    if (native_width_) {
+                        return static_cast<T>(
+                            reinterpret_cast<const int16_t*>(data_)[index]);
+                    }
+                    [[fallthrough]];
                 case DataType::INT32:
                     return static_cast<T>(
                         reinterpret_cast<int32_t*>(data_)[index]);
@@ -970,7 +1014,7 @@ class ArrayView {
 
     char* data_{nullptr};
     int length_ = 0;
-    int size_ = 0;
+    size_t size_ = 0;
     DataType element_type_ = DataType::NONE;
 
     //offsets ptr
@@ -978,9 +1022,8 @@ class ArrayView {
     bool element_nullable_ = false;
     const uint64_t* element_valid_data_ = nullptr;
     bool has_invalid_element_ = false;
+    bool native_width_ = false;
+    size_t element_validity_bit_offset_ = 0;
 };
-
-static_assert(sizeof(Array) == sizeof(ArrayView));
-static_assert(alignof(Array) == alignof(ArrayView));
 
 }  // namespace milvus

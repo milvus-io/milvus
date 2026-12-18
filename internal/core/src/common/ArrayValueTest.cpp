@@ -1399,6 +1399,17 @@ TEST(ColumnarArrayChunk, NativeScalarLeavesPreserveNullsAndSlicedOffsets) {
         std::shared_ptr<arrow::Array> array;
         ASSERT_TRUE(builder->Finish(&array).ok());
 
+        auto full_owner = create_chunk(field, {array});
+        auto* full_chunk = dynamic_cast<ColumnarArrayChunk*>(full_owner.get());
+        ASSERT_NE(full_chunk, nullptr);
+        auto adapter = full_chunk->LegacyView(1);
+        EXPECT_TRUE(adapter.is_element_valid(0));
+        EXPECT_FALSE(adapter.is_element_valid(1));
+        AssertProtoEqual(expected, adapter.output_data());
+        Array owned;
+        adapter.output_data(owned);
+        AssertProtoEqual(expected, owned.output_data());
+
         arrow::ArrayVector slices = {array->Slice(1, 2), array->Slice(3, 1)};
         auto normalized = storage::NormalizeArrowForChunkWriter(slices, field);
         ASSERT_EQ(normalized.size(), slices.size());
@@ -1476,8 +1487,140 @@ TEST(ColumnarArrayChunk, RoutingAndUnsupportedIndexInput) {
     ASSERT_TRUE(binary_builder.Append(row.SerializeAsString()).ok());
     std::shared_ptr<arrow::Array> binary;
     ASSERT_TRUE(binary_builder.Finish(&binary).ok());
-    EXPECT_NE(dynamic_cast<ArrayChunk*>(create_chunk(legacy, {binary}).get()),
-              nullptr);
+    EXPECT_NE(
+        dynamic_cast<ColumnarArrayChunk*>(create_chunk(legacy, {binary}).get()),
+        nullptr);
+}
+
+TEST(ColumnarArrayChunk, LegacyBinaryUsesColumnarLeavesAndBorrowedViews) {
+    std::vector<std::pair<DataType, ScalarFieldProto>> samples;
+    ScalarFieldProto row;
+    row.mutable_bool_data()->add_data(true);
+    row.mutable_bool_data()->add_data(false);
+    samples.emplace_back(DataType::BOOL, row);
+    for (auto type : {DataType::INT8, DataType::INT16, DataType::INT32}) {
+        row.Clear();
+        row.mutable_int_data()->add_data(-7);
+        row.mutable_int_data()->add_data(type == DataType::INT8 ? 127 : 32000);
+        samples.emplace_back(type, row);
+    }
+    row.Clear();
+    row.mutable_long_data()->add_data(int64_t{1} << 40);
+    row.mutable_long_data()->add_data(-12);
+    samples.emplace_back(DataType::INT64, row);
+    row.Clear();
+    row.mutable_float_data()->add_data(1.25F);
+    row.mutable_float_data()->add_data(-2.5F);
+    samples.emplace_back(DataType::FLOAT, row);
+    row.Clear();
+    row.mutable_double_data()->add_data(1.25);
+    row.mutable_double_data()->add_data(-2.5);
+    samples.emplace_back(DataType::DOUBLE, row);
+    row.Clear();
+    row.mutable_string_data()->add_data(std::string("a\0b", 3));
+    row.mutable_string_data()->add_data("");
+    samples.emplace_back(DataType::VARCHAR, row);
+
+    for (const auto& [leaf_type, expected] : samples) {
+        SCOPED_TRACE(static_cast<int>(leaf_type));
+        FieldMeta field(FieldName("legacy"),
+                        FieldId(101),
+                        DataType::ARRAY,
+                        leaf_type,
+                        true,
+                        false,
+                        std::nullopt);
+        EXPECT_FALSE(field.is_native_list_array());
+        EXPECT_FALSE(field.ToProto().has_type_schema());
+        EXPECT_FALSE(field.get_array_type_schema().array_element().nullable());
+        arrow::BinaryBuilder builder;
+        ASSERT_TRUE(builder.Append(expected.SerializeAsString()).ok());
+        ASSERT_TRUE(builder.Append(expected.SerializeAsString()).ok());
+        ASSERT_TRUE(builder.Append("").ok());
+        ASSERT_TRUE(builder.AppendNull().ok());
+        ASSERT_TRUE(builder.Append(expected.SerializeAsString()).ok());
+        std::shared_ptr<arrow::Array> input;
+        ASSERT_TRUE(builder.Finish(&input).ok());
+        for (bool file_backed : {false, true}) {
+            SCOPED_TRACE(file_backed);
+            const auto path =
+                file_backed ? (std::filesystem::temp_directory_path() /
+                               ("milvus_legacy_columnar_" +
+                                std::to_string(std::chrono::steady_clock::now()
+                                                   .time_since_epoch()
+                                                   .count())))
+                                  .string()
+                            : "";
+            auto owner = create_chunk(
+                field, {input->Slice(1, 2), input->Slice(3, 2)}, true, path);
+            auto* chunk = dynamic_cast<ColumnarArrayChunk*>(owner.get());
+            ASSERT_NE(chunk, nullptr);
+            AssertOffsets(chunk->offsets(), {0, 2, 2, 2, 4});
+            EXPECT_FALSE(chunk->is_valid(2));
+            auto [views, valid] = chunk->LegacyViews();
+            ASSERT_EQ(views.size(), 4);
+            AssertProtoEqual(expected, views[0].output_data());
+            AssertProtoEqual(expected, views[3].output_data());
+            EXPECT_TRUE(PointerInChunk(*chunk, views[3].data()));
+            EXPECT_EQ(views[1].length(), 0);
+            EXPECT_TRUE(valid[1]);
+            EXPECT_FALSE(valid[2]);
+            Array owned;
+            views[3].output_data(owned);
+            AssertProtoEqual(expected, owned.output_data());
+            auto [selected, selected_valid] =
+                chunk->LegacyViewsByOffsets({3, 2, 0});
+            AssertProtoEqual(expected, selected[0].output_data());
+            EXPECT_FALSE(selected_valid[1]);
+            AssertProtoEqual(expected, selected[2].output_data());
+            if (leaf_type == DataType::INT8 || leaf_type == DataType::INT16) {
+                const auto width = leaf_type == DataType::INT8 ? 1 : 2;
+                EXPECT_EQ(chunk->child().Size(), 4 * width);
+            }
+        }
+    }
+}
+
+TEST(ColumnarArrayChunk, LegacyBinaryVariantsAndCorruption) {
+    FieldMeta field(FieldName("legacy"),
+                    FieldId(101),
+                    DataType::ARRAY,
+                    DataType::INT8,
+                    true,
+                    false,
+                    std::nullopt);
+    const auto expected = IntArrayRow({-7, 127});
+    arrow::BinaryViewBuilder views;
+    arrow::LargeBinaryBuilder large;
+    ASSERT_TRUE(views.Append(expected.SerializeAsString()).ok());
+    ASSERT_TRUE(views.AppendNull().ok());
+    ASSERT_TRUE(large.AppendNull().ok());
+    ASSERT_TRUE(large.Append(expected.SerializeAsString()).ok());
+    std::shared_ptr<arrow::Array> view_array, large_array;
+    ASSERT_TRUE(views.Finish(&view_array).ok());
+    ASSERT_TRUE(large.Finish(&large_array).ok());
+    auto owner = create_chunk(
+        field, {view_array->Slice(0, 1), large_array->Slice(1, 1)});
+    auto* chunk = dynamic_cast<ColumnarArrayChunk*>(owner.get());
+    ASSERT_NE(chunk, nullptr);
+    AssertProtoEqual(expected, chunk->LegacyView(1).output_data());
+
+    auto expect_corrupt = [&](const std::string& payload) {
+        arrow::BinaryBuilder builder;
+        ASSERT_TRUE(builder.Append(payload).ok());
+        std::shared_ptr<arrow::Array> input;
+        ASSERT_TRUE(builder.Finish(&input).ok());
+        try {
+            create_chunk(field, {input});
+            FAIL() << "corrupt Binary array accepted";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), ErrorCode::DataFormatBroken);
+        }
+    };
+    expect_corrupt(std::string(1, char(0xff)));
+    ScalarFieldProto wrong_type;
+    wrong_type.mutable_string_data()->add_data("wrong");
+    expect_corrupt(wrong_type.SerializeAsString());
 }
 
 TEST(ColumnarArrayChunk, CanonicalizesLargeListAndRejectsNonemptyNullList) {

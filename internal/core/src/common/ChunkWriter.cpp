@@ -232,87 +232,150 @@ GeometryChunkWriter::write_to_target(
     payload_segments_.clear();
 }
 
-std::pair<size_t, size_t>
-ArrayChunkWriter::calculate_size(const arrow::ArrayVector& array_vec) {
-    // Parse ScalarFieldProto once per row here and cache the resulting
-    // Array objects so write_to_target does not re-parse. Also produce the
-    // interleaved [off0, len0, off1, len1, ..., offN-1, lenN-1, offN] header
-    // so write_to_target can emit it in a single target->write call.
-    const bool is_string = IsStringDataType(element_type_);
+namespace {
 
-    row_nums_ = 0;
-    for (const auto& data : array_vec) {
-        row_nums_ += data->length();
+size_t
+VectorArrayBufferSize(size_t rows,
+                      size_t logical_count,
+                      size_t payload_bytes,
+                      bool nullable,
+                      bool element_nullable) {
+    AssertInfo(rows <= std::numeric_limits<int32_t>::max(),
+               "vector array row count exceeds int32 range");
+    AssertInfo(logical_count <= std::numeric_limits<int64_t>::max(),
+               "vector array element count exceeds int64 range");
+    const auto offsets_bytes = (rows + 1) * sizeof(ArrayOffset);
+    auto metadata = ArrayColumnLayout::NodeDataOffset(rows, nullable) +
+                    offsets_bytes + MMAP_ARRAY_PADDING;
+    if (element_nullable) {
+        metadata += ArrayColumnLayout::AlignUp(
+                        ArrayColumnLayout::BitmapBytes(logical_count)) +
+                    offsets_bytes;
     }
+    AssertInfo(payload_bytes <= std::numeric_limits<size_t>::max() - metadata,
+               "vector array chunk byte size overflows");
+    return metadata + payload_bytes;
+}
 
-    cached_arrays_.clear();
-    cached_arrays_.reserve(row_nums_);
-    header_.clear();
-    header_.reserve(row_nums_ * 2 + 1);
-
-    const int header_entries = row_nums_ * 2 + 1;
-    const size_t null_bitmap_bytes = nullable_ ? (row_nums_ + 7) / 8 : 0;
-    size_t cursor = null_bitmap_bytes + sizeof(uint32_t) * header_entries;
-
-    for (const auto& data : array_vec) {
-        auto array = std::dynamic_pointer_cast<arrow::BinaryArray>(data);
-        AssertInfo(array != nullptr,
-                   "ArrayChunkWriter expects arrow::BinaryArray, got "
-                   "type id {}; upstream normalizer must coerce to BINARY",
-                   data ? static_cast<int>(data->type_id()) : -1);
-        for (int64_t i = 0; i < array->length(); ++i) {
-            auto str = array->GetView(i);
-            ScalarFieldProto scalar_array;
-            scalar_array.ParseFromArray(str.data(), str.size());
-            cached_arrays_.emplace_back(scalar_array);
-            const auto& arr = cached_arrays_.back();
-            header_.push_back(static_cast<uint32_t>(cursor));        // off_i
-            header_.push_back(static_cast<uint32_t>(arr.length()));  // len_i
-            if (is_string) {
-                cursor += sizeof(uint32_t) * arr.length();
-            }
-            cursor += arr.byte_size();
+struct VectorArrayLayoutBuffer {
+    VectorArrayLayoutBuffer(size_t rows, bool nullable, bool element_nullable)
+        : row_validity(ArrayColumnLayout::NodeDataOffset(rows, nullable), 0),
+          nullable(nullable),
+          element_nullable(element_nullable) {
+        logical_offsets.reserve(rows + 1);
+        physical_offsets.reserve(element_nullable ? rows + 1 : 0);
+        logical_offsets.push_back(0);
+        if (element_nullable) {
+            physical_offsets.push_back(0);
         }
     }
-    header_.push_back(static_cast<uint32_t>(cursor));  // off_N (sentinel)
 
-    size_t size = cursor + MMAP_ARRAY_PADDING;
-    return {size, row_nums_};
+    template <typename IsElementValid>
+    void
+    AppendRow(bool valid,
+              size_t logical_length,
+              size_t physical_length,
+              IsElementValid is_element_valid) {
+        const auto row = logical_offsets.size() - 1;
+        AssertInfo(nullable || valid,
+                   "non-nullable vector array cannot have a null row");
+        AssertInfo(logical_length <= std::numeric_limits<int>::max(),
+                   "vector array row length exceeds int range");
+        if (nullable && valid) {
+            row_validity[row >> 3] |= uint8_t{1} << (row & 7);
+        }
+        const auto begin = logical_offsets.back();
+        logical_offsets.push_back(begin + (valid ? logical_length : 0));
+        if (element_nullable) {
+            physical_offsets.push_back(physical_offsets.back() +
+                                       (valid ? physical_length : 0));
+            element_validity.resize(
+                ArrayColumnLayout::AlignUp(
+                    ArrayColumnLayout::BitmapBytes(logical_offsets.back())),
+                0);
+            if (valid) {
+                for (size_t i = 0; i < logical_length; ++i) {
+                    if (is_element_valid(i)) {
+                        element_validity[(begin + i) >> 3] |=
+                            uint8_t{1} << ((begin + i) & 7);
+                    }
+                }
+            }
+        }
+    }
+
+    void
+    Write(const std::shared_ptr<ChunkTarget>& target) const {
+        if (!row_validity.empty()) {
+            target->write(row_validity.data(), row_validity.size());
+        }
+        target->write(logical_offsets.data(),
+                      logical_offsets.size() * sizeof(ArrayOffset));
+        if (element_nullable) {
+            if (!element_validity.empty()) {
+                target->write(element_validity.data(), element_validity.size());
+            }
+            target->write(physical_offsets.data(),
+                          physical_offsets.size() * sizeof(ArrayOffset));
+        }
+    }
+
+    std::vector<uint8_t> row_validity;
+    ArrayOffsets logical_offsets;
+    std::vector<uint8_t> element_validity;
+    ArrayOffsets physical_offsets;
+    bool nullable;
+    bool element_nullable;
+};
+
+}  // namespace
+
+size_t
+VectorArrayChunkSize(std::span<const VectorArrayView> rows,
+                     bool nullable,
+                     bool element_nullable,
+                     ValidityView row_validity) {
+    size_t logical_count = 0;
+    size_t payload_bytes = 0;
+    for (size_t row = 0; row < rows.size(); ++row) {
+        const bool valid = !row_validity || row_validity[row];
+        AssertInfo(nullable || valid,
+                   "non-nullable vector array cannot have a null row");
+        if (!valid) {
+            continue;
+        }
+        AssertInfo(rows[row].is_element_nullable() == element_nullable,
+                   "vector array element nullability does not match chunk");
+        logical_count += rows[row].length();
+        payload_bytes += rows[row].byte_size();
+    }
+    return VectorArrayBufferSize(
+        rows.size(), logical_count, payload_bytes, nullable, element_nullable);
 }
 
 void
-ArrayChunkWriter::write_to_target(const arrow::ArrayVector& array_vec,
-                                  const std::shared_ptr<ChunkTarget>& target) {
-    const bool is_string = IsStringDataType(element_type_);
-
-    if (nullable_) {
-        std::vector<std::tuple<const uint8_t*, int64_t, int64_t>> null_bitmaps;
-        null_bitmaps.reserve(array_vec.size());
-        for (const auto& data : array_vec) {
-            null_bitmaps.emplace_back(
-                data->null_bitmap_data(), data->length(), data->offset());
-        }
-        write_null_bit_maps(null_bitmaps, target);
+WriteVectorArrayChunk(std::span<const VectorArrayView> rows,
+                      ValidityView row_validity,
+                      const std::shared_ptr<ChunkTarget>& target,
+                      bool nullable,
+                      bool element_nullable) {
+    VectorArrayLayoutBuffer layout(rows.size(), nullable, element_nullable);
+    for (size_t row = 0; row < rows.size(); ++row) {
+        const auto& value = rows[row];
+        layout.AppendRow(
+            !row_validity || row_validity[row],
+            value.length(),
+            value.physical_length(),
+            [&value](size_t i) { return value.element_validity_view()[i]; });
     }
-
-    // Header: interleaved [off0, len0, off1, len1, ..., offN-1, lenN-1, offN]
-    target->write(header_.data(), header_.size() * sizeof(uint32_t));
-
-    for (auto& arr : cached_arrays_) {
-        if (is_string) {
-            target->write(arr.get_offsets_data(),
-                          arr.length() * sizeof(uint32_t));
+    layout.Write(target);
+    for (size_t row = 0; row < rows.size(); ++row) {
+        if ((!row_validity || row_validity[row]) && rows[row].byte_size() > 0) {
+            target->write(rows[row].data(), rows[row].byte_size());
         }
-        target->write(arr.data(), arr.byte_size());
     }
-
-    char padding[MMAP_ARRAY_PADDING] = {};
-    target->write(padding, MMAP_ARRAY_PADDING);
-
-    cached_arrays_.clear();
-    cached_arrays_.shrink_to_fit();
-    header_.clear();
-    header_.shrink_to_fit();
+    const char padding[MMAP_ARRAY_PADDING] = {};
+    target->write(padding, sizeof(padding));
 }
 
 std::pair<size_t, size_t>
@@ -381,131 +444,71 @@ VectorArrayChunkWriter::calculate_size(const arrow::ArrayVector& array_vec) {
         }
     }
     row_nums_ = total_rows;
-    size_t total_size =
-        physical_count * width + (nullable_ ? (total_rows + 7) / 8 : 0) +
-        sizeof(uint32_t) * (row_nums_ * 2 + 1) + MMAP_ARRAY_PADDING;
-    if (element_nullable_) {
-        total_size += sizeof(uint32_t) * row_nums_ + (logical_count + 7) / 8;
-    }
-    AssertInfo(total_size <= std::numeric_limits<uint32_t>::max(),
-               "VECTOR_ARRAY field {} chunk exceeds uint32 offsets",
-               field_name_);
-    return {total_size, total_rows};
+    return {VectorArrayBufferSize(total_rows,
+                                  logical_count,
+                                  physical_count * width,
+                                  nullable_,
+                                  element_nullable_),
+            total_rows};
 }
 
 void
 VectorArrayChunkWriter::write_to_target(
     const arrow::ArrayVector& array_vec,
     const std::shared_ptr<ChunkTarget>& target) {
-    std::vector<uint32_t> offsets_lens;
-    offsets_lens.reserve(row_nums_ * 2 + 1);
-    std::vector<const uint8_t*> vector_data_ptrs;
-    std::vector<uint32_t> logical_lengths;
-    std::vector<uint8_t> element_validity;
-    size_t logical_count = 0;
+    VectorArrayLayoutBuffer layout(row_nums_, nullable_, element_nullable_);
     const auto width = vector_bytes_per_element(element_type_, dim_);
-
-    if (nullable_) {
-        std::vector<std::tuple<const uint8_t*, int64_t, int64_t>> null_bitmaps;
-        null_bitmaps.reserve(array_vec.size());
-        for (const auto& data : array_vec) {
-            null_bitmaps.emplace_back(
-                data->null_bitmap_data(), data->length(), data->offset());
+    for (const auto& array : array_vec) {
+        const auto list = std::static_pointer_cast<arrow::ListArray>(array);
+        const auto values = list->values();
+        for (int64_t row = 0; row < list->length(); ++row) {
+            const bool valid = list->IsValid(row);
+            const auto begin = list->value_offset(row);
+            const auto length = list->value_length(row);
+            size_t physical_length = 0;
+            if (valid) {
+                for (int64_t i = begin; i < begin + length; ++i) {
+                    physical_length += values->IsValid(i);
+                }
+            }
+            layout.AppendRow(
+                valid, length, physical_length, [&values, begin](size_t i) {
+                    return values->IsValid(begin + i);
+                });
         }
-        write_null_bit_maps(null_bitmaps, target);
     }
-
-    for (const auto& array_data : array_vec) {
-        auto list_array =
-            std::dynamic_pointer_cast<arrow::ListArray>(array_data);
-        AssertInfo(list_array != nullptr,
-                   "VECTOR_ARRAY field {} expects ListArray, got {}",
-                   field_name_,
-                   array_data->type()->ToString());
-        auto binary_values =
-            element_nullable_ ? std::dynamic_pointer_cast<arrow::BinaryArray>(
-                                    list_array->values())
-                              : nullptr;
-        auto fixed_values =
-            !element_nullable_
-                ? std::dynamic_pointer_cast<arrow::FixedSizeBinaryArray>(
-                      list_array->values())
+    layout.Write(target);
+    // Copy directly from Arrow, keeping temporary storage proportional to
+    // row offsets plus packed validity rather than a pointer per vector.
+    for (const auto& array : array_vec) {
+        const auto list = std::static_pointer_cast<arrow::ListArray>(array);
+        const auto values = list->values();
+        const auto binary =
+            element_nullable_
+                ? std::static_pointer_cast<arrow::BinaryArray>(values)
                 : nullptr;
-        AssertInfo(binary_values != nullptr || fixed_values != nullptr,
-                   "VECTOR_ARRAY field {} expects list<{}>, got {}",
-                   field_name_,
-                   element_nullable_ ? "Binary" : "FixedSizeBinary",
-                   array_data->type()->ToString());
-        for (int64_t i = 0; i < list_array->length(); i++) {
-            if (list_array->IsNull(i)) {
-                offsets_lens.push_back(0);
-                offsets_lens.push_back(0);
-                if (element_nullable_)
-                    logical_lengths.push_back(0);
+        const auto fixed =
+            !element_nullable_
+                ? std::static_pointer_cast<arrow::FixedSizeBinaryArray>(values)
+                : nullptr;
+        for (int64_t row = 0; row < list->length(); ++row) {
+            if (list->IsNull(row)) {
                 continue;
             }
-            auto start_idx = list_array->value_offset(i);
-            auto end_idx = list_array->value_offset(i + 1);
-            uint32_t physical_count = 0;
-            if (element_nullable_) {
-                logical_lengths.push_back(end_idx - start_idx);
-            }
-            for (int32_t j = start_idx; j < end_idx; ++j) {
-                const bool valid = list_array->values()->IsValid(j);
-                if (element_nullable_) {
-                    element_validity.push_back(valid ? 1 : 0);
-                    ++logical_count;
-                }
-                if (valid) {
-                    vector_data_ptrs.push_back(
-                        binary_values != nullptr
-                            ? reinterpret_cast<const uint8_t*>(
-                                  binary_values->GetView(j).data())
-                            : fixed_values->GetValue(j));
-                    ++physical_count;
+            const auto begin = list->value_offset(row);
+            const auto end = list->value_offset(row + 1);
+            for (int64_t i = begin; i < end; ++i) {
+                if (values->IsValid(i)) {
+                    target->write(binary ? binary->GetView(i).data()
+                                         : reinterpret_cast<const char*>(
+                                               fixed->GetValue(i)),
+                                  width);
                 }
             }
-            offsets_lens.push_back(0);
-            offsets_lens.push_back(physical_count);
         }
     }
-    const uint32_t prefix_size =
-        (nullable_ ? static_cast<uint32_t>((row_nums_ + 7) / 8) : 0) +
-        sizeof(uint32_t) * (row_nums_ * 2 + 1) +
-        (element_nullable_
-             ? sizeof(uint32_t) * row_nums_ + (logical_count + 7) / 8
-             : 0);
-    uint32_t current_offset = prefix_size;
-    for (size_t row = 0; row < row_nums_; ++row) {
-        offsets_lens[row * 2] = current_offset;
-        current_offset += offsets_lens[row * 2 + 1] * width;
-    }
-    offsets_lens.push_back(current_offset);
-
-    // Write offset and length arrays
-    for (size_t i = 0; i < offsets_lens.size() - 1; i += 2) {
-        target->write(&offsets_lens[i], sizeof(uint32_t));      // offset
-        target->write(&offsets_lens[i + 1], sizeof(uint32_t));  // length
-    }
-    target->write(&offsets_lens.back(), sizeof(uint32_t));  // final offset
-
-    if (element_nullable_) {
-        target->write(logical_lengths.data(),
-                      logical_lengths.size() * sizeof(uint32_t));
-        std::vector<uint8_t> bitmap((logical_count + 7) / 8, 0);
-        for (size_t i = 0; i < logical_count; ++i) {
-            if (element_validity[i])
-                bitmap[i >> 3] |= uint8_t{1} << (i & 7);
-        }
-        target->write(bitmap.data(), bitmap.size());
-    }
-
-    for (const auto* ptr : vector_data_ptrs) {
-        target->write(ptr, width);
-    }
-
-    char padding[MMAP_ARRAY_PADDING] = {};
-    target->write(padding, MMAP_ARRAY_PADDING);
+    const char padding[MMAP_ARRAY_PADDING] = {};
+    target->write(padding, sizeof(padding));
 }
 
 std::pair<size_t, size_t>
@@ -674,12 +677,9 @@ create_chunk_writer(const FieldMeta& field_meta) {
             return std::make_shared<GeometryChunkWriter>(nullable);
         }
         case milvus::DataType::ARRAY:
-            if (field_meta.is_native_list_array()) {
-                return std::make_shared<ColumnarArrayChunkWriter>(
-                    field_meta.get_array_type_schema());
-            }
-            return std::make_shared<ArrayChunkWriter>(
-                field_meta.get_element_type(), nullable);
+            return std::make_shared<ColumnarArrayChunkWriter>(
+                field_meta.get_array_type_schema(),
+                !field_meta.is_native_list_array());
         case milvus::DataType::VECTOR_SPARSE_U32_F32:
             return std::make_shared<SparseFloatVectorChunkWriter>(nullable);
         case milvus::DataType::VECTOR_ARRAY:
@@ -823,21 +823,13 @@ make_chunk(const FieldMeta& field_meta,
                 row_nums, data, size, nullable, chunk_mmap_guard);
         }
         case milvus::DataType::ARRAY:
-            if (field_meta.is_native_list_array()) {
-                return std::make_unique<ColumnarArrayChunk>(
-                    row_nums,
-                    data,
-                    size,
-                    std::make_shared<const proto::schema::TypeSchema>(
-                        field_meta.get_array_type_schema()),
-                    chunk_mmap_guard);
-            }
-            return std::make_unique<ArrayChunk>(row_nums,
-                                                data,
-                                                size,
-                                                field_meta.get_element_type(),
-                                                nullable,
-                                                chunk_mmap_guard);
+            return std::make_unique<ColumnarArrayChunk>(
+                row_nums,
+                data,
+                size,
+                std::make_shared<const proto::schema::TypeSchema>(
+                    field_meta.get_array_type_schema()),
+                chunk_mmap_guard);
         case milvus::DataType::VECTOR_SPARSE_U32_F32:
             return std::make_unique<SparseFloatVectorChunk>(
                 row_nums, data, size, nullable, chunk_mmap_guard);

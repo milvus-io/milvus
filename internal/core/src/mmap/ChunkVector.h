@@ -364,9 +364,10 @@ class ThreadSafeChunkVector : public ChunkVectorBase<Type> {
         size_t offset,
         std::span<const ScalarFieldProto* const> rows,
         const std::shared_ptr<const proto::schema::TypeSchema>& type) {
-        static_assert(std::is_same_v<Type, ArrayValue> && UseChunkData,
+        static_assert((std::is_same_v<Type, ArrayValue> ||
+                       std::is_same_v<Type, Array>) && UseChunkData,
                       "copy_array_rows_to_chunk is only available for "
-                      "ArrayValue chunks");
+                      "scalar array chunks");
         std::unique_lock<std::shared_mutex> lck(mutex_);
         const auto counter = this->counter_.load();
         AssertInfo(chunk_id < counter,

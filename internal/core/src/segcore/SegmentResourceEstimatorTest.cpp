@@ -30,6 +30,7 @@
 #include "storage/Util.h"
 #include "segcore/memory_planner.h"
 #include "segcore/segment_resource_c.h"
+#include "segcore/storagev1translator/DefaultValueChunkTranslator.h"
 #include "storage/EntryStreamUtils.h"
 #include "storage/ThreadPools.h"
 #include "storage/FileWriter.h"
@@ -2256,7 +2257,7 @@ TEST_F(SegmentResourceEstimatorTest, SparseWriterScratchSurvivesSmallBudget) {
     EXPECT_GE(usage.profile.private_overhead.memory_bytes, 24 * 11);
 }
 
-TEST_F(SegmentResourceEstimatorTest, VectorArrayScratchUsesElementWidth) {
+TEST_F(SegmentResourceEstimatorTest, VectorArrayScratchUsesRowOffsets) {
     proto::cgo::BatchLoadResourceRequest request;
     auto* segment =
         AddFieldSegment(request, proto::schema::ArrayOfVector, 1000, 10);
@@ -2271,8 +2272,102 @@ TEST_F(SegmentResourceEstimatorTest, VectorArrayScratchUsesElementWidth) {
     dim->set_value("128");
     const auto wide =
         EstimateFieldLoads(request)[0].profile.private_overhead.memory_bytes;
-    EXPECT_GT(narrow, wide);
-    EXPECT_GE(wide, 164 + 32);
+    EXPECT_EQ(narrow, wide);
+    EXPECT_GE(wide, 11 * sizeof(ArrayOffset));
+    field->set_element_nullable(true);
+    const auto nullable =
+        EstimateFieldLoads(request)[0].profile.private_overhead.memory_bytes;
+    EXPECT_GT(nullable, wide);
+}
+
+TEST_F(SegmentResourceEstimatorTest,
+       ScalarArrayScratchIncludesNativePayloadAndProtoRows) {
+    proto::cgo::BatchLoadResourceRequest request;
+    auto* segment = AddFieldSegment(request, proto::schema::Array, 1000, 10);
+    auto* field = segment->mutable_schema()->mutable_fields(0);
+    field->set_element_type(proto::schema::Bool);
+    auto* capacity = field->add_type_params();
+    capacity->set_key("max_capacity");
+    capacity->set_value("1024");
+    const auto boolean =
+        EstimateFieldLoads(request)[0].profile.private_overhead.memory_bytes;
+    EXPECT_GE(boolean, 4000 + 10 * (sizeof(ScalarFieldProto) + sizeof(void*)));
+    field->set_element_type(proto::schema::Int64);
+    const auto integer =
+        EstimateFieldLoads(request)[0].profile.private_overhead.memory_bytes;
+    EXPECT_GT(integer, boolean);
+    field->set_element_nullable(true);
+    const auto native =
+        EstimateFieldLoads(request)[0].profile.private_overhead.memory_bytes;
+    EXPECT_LT(native, integer);
+}
+
+TEST_F(SegmentResourceEstimatorTest,
+       NullScalarArrayDefaultsMatchColumnarChunks) {
+    for (const bool mmap : {false, true}) {
+        for (const bool element_nullable : {false, true}) {
+            for (const auto leaf :
+                 {proto::schema::Int64, proto::schema::VarChar}) {
+                for (const int64_t rows : {1, 9, 4096}) {
+                    proto::cgo::BatchLoadResourceRequest request;
+                    request.set_mmap_scalar_field(mmap);
+                    auto* input =
+                        AddFieldSegment(request, proto::schema::Int64, 0, rows);
+                    input->clear_fields();
+                    auto* pk = input->mutable_schema()->mutable_fields(0);
+                    pk->set_name("pk");
+                    pk->set_is_primary_key(true);
+                    auto* field = input->mutable_schema()->add_fields();
+                    field->set_fieldid(101);
+                    field->set_name("values");
+                    field->set_data_type(proto::schema::Array);
+                    field->set_element_type(leaf);
+                    field->set_nullable(true);
+                    field->set_element_nullable(element_nullable);
+                    auto* capacity = field->add_type_params();
+                    capacity->set_key("max_capacity");
+                    capacity->set_value("1024");
+                    auto schema = Schema::ParseFrom(input->schema());
+                    auto layout = std::make_shared<const SealedFieldLayout>(
+                        schema, LoadScope::FromLegacySchema(*schema));
+                    const auto& meta = (*layout)[FieldId(101)];
+                    const auto per_cell =
+                        storagev1translator::DefaultValueChunkTranslator::
+                            kTargetCellBytes /
+                        sizeof(Array);
+                    const auto chunk_bytes = [&](int64_t count) -> size_t {
+                        if (count == 0) {
+                            return 0;
+                        }
+                        auto builder = storage::CreateArrowBuilder(meta);
+                        EXPECT_TRUE(builder->AppendNulls(count).ok());
+                        const auto array = builder->Finish();
+                        EXPECT_TRUE(array.ok());
+                        ColumnarArrayChunkWriter writer(
+                            meta.get_array_type_schema(),
+                            !meta.is_native_list_array());
+                        return writer.calculate_size({*array}).first;
+                    };
+                    const auto retained =
+                        chunk_bytes(std::min<int64_t>(rows, per_cell)) +
+                        (rows > per_cell ? chunk_bytes(rows % per_cell) : 0);
+                    proto::segcore::SegmentLoadInfo info;
+                    info.set_num_of_rows(rows);
+                    SegmentLoadInfo target(info, layout);
+                    LoadDiff diff;
+                    diff.fields_to_fill_default.push_back(FieldId(101));
+                    const auto estimate =
+                        EstimateFixtureDiff(request, target, diff, layout);
+                    EXPECT_EQ(estimate.resources.final_memory_bytes,
+                              mmap ? 0 : retained);
+                    EXPECT_EQ(estimate.resources.final_disk_bytes,
+                              mmap ? retained : 0);
+                    EXPECT_GE(PrivatePeak(estimate.profile).memory_bytes,
+                              chunk_bytes(std::min<int64_t>(rows, per_cell)));
+                }
+            }
+        }
+    }
 }
 
 TEST_F(SegmentResourceEstimatorTest, StatelessEstimatesOnlyResidency) {

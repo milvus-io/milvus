@@ -140,6 +140,38 @@ GetColumnarArrayElementType(const proto::schema::TypeSchema& type) {
 
 }  // namespace
 
+ScalarFieldProto
+MakeEmptyScalarArrayRow(DataType type) {
+    ScalarFieldProto row;
+    switch (type) {
+        case DataType::BOOL:
+            row.mutable_bool_data();
+            break;
+        case DataType::INT8:
+        case DataType::INT16:
+        case DataType::INT32:
+            row.mutable_int_data();
+            break;
+        case DataType::INT64:
+            row.mutable_long_data();
+            break;
+        case DataType::FLOAT:
+            row.mutable_float_data();
+            break;
+        case DataType::DOUBLE:
+            row.mutable_double_data();
+            break;
+        case DataType::STRING:
+        case DataType::VARCHAR:
+            row.mutable_string_data();
+            break;
+        default:
+            ThrowInfo(
+                DataTypeInvalid, "unsupported scalar array type {}", type);
+    }
+    return row;
+}
+
 size_t
 GetLeafElementCount(const ScalarFieldProto& row, DataType data_type) {
     if (row.data_case() == ScalarFieldProto::DATA_NOT_SET) {
@@ -436,32 +468,13 @@ BuildNodeFromProtoRows(const std::vector<const ScalarFieldProto*>& rows,
         std::vector<const ScalarFieldProto*> child_rows;
         std::vector<uint8_t> child_validity;
         ScalarFieldProto null_child;
-        // A typed empty payload is required by the recursive node builder.
-        // Its validity is supplied separately by child_validity.
-        switch (GetColumnarArrayElementType(child_type)) {
-            case DataType::BOOL:
-                null_child.mutable_bool_data();
-                break;
-            case DataType::INT8:
-            case DataType::INT16:
-            case DataType::INT32:
-                null_child.mutable_int_data();
-                break;
-            case DataType::INT64:
-                null_child.mutable_long_data();
-                break;
-            case DataType::FLOAT:
-                null_child.mutable_float_data();
-                break;
-            case DataType::DOUBLE:
-                null_child.mutable_double_data();
-                break;
-            case DataType::STRING:
-            case DataType::VARCHAR:
-                null_child.mutable_string_data();
-                break;
-            default:
-                break;
+        const auto child_element = GetColumnarArrayElementType(child_type);
+        if (child_element == DataType::ARRAY) {
+            null_child.mutable_array_data()->set_element_type(
+                static_cast<proto::schema::DataType>(
+                    GetColumnarArrayElementType(child_type.array_element())));
+        } else {
+            null_child = MakeEmptyScalarArrayRow(child_element);
         }
         child_rows.reserve(child_count);
         child_validity.reserve(child_count);
@@ -1143,9 +1156,10 @@ struct ColumnarArrayChunkWriter::Impl {
 };
 
 ColumnarArrayChunkWriter::ColumnarArrayChunkWriter(
-    proto::schema::TypeSchema type)
+    proto::schema::TypeSchema type, bool legacy_binary)
     : ChunkWriterBase(type.nullable()),
       type_(std::move(type)),
+      legacy_binary_(legacy_binary),
       impl_(std::make_unique<Impl>()) {
     ColumnarArrayChunk::ValidateArrayType(type_);
 }
@@ -1162,6 +1176,69 @@ ColumnarArrayChunkWriter::calculate_size(const arrow::ArrayVector& array_vec) {
         row_nums_ <= static_cast<size_t>(std::numeric_limits<int64_t>::max()),
         "columnar array row count {} exceeds int64 range",
         row_nums_);
+
+    if (legacy_binary_) {
+        // Persisted legacy rows remain protobuf Binary. Decode them once at
+        // the QueryNode boundary, then use the same column tree as list input.
+        const auto element_type = GetColumnarArrayElementType(type_);
+        const auto empty = MakeEmptyScalarArrayRow(element_type);
+        std::vector<ScalarFieldProto> rows(row_nums_);
+        std::vector<const ScalarFieldProto*> row_ptrs;
+        row_ptrs.reserve(row_nums_);
+        size_t row_index = 0;
+        for (const auto& data : array_vec) {
+            auto canonical = storage::CanonicalizeArrowVariants(data);
+            auto binary =
+                std::dynamic_pointer_cast<arrow::BinaryArray>(canonical);
+            if (binary == nullptr) {
+                ThrowInfo(ErrorCode::DataFormatBroken,
+                          "legacy scalar array requires Arrow Binary input");
+            }
+            ValidateArrowValidityBitmap(*binary);
+            if (!binary->ValidateFull().ok()) {
+                ThrowInfo(ErrorCode::DataFormatBroken,
+                          "invalid legacy scalar array Binary buffers");
+            }
+            for (int64_t i = 0; i < binary->length(); ++i) {
+                auto& row = rows[row_index++];
+                row_ptrs.push_back(&row);
+                if (binary->IsNull(i)) {
+                    if (!type_.nullable()) {
+                        ThrowInfo(
+                            ErrorCode::DataFormatBroken,
+                            "non-nullable scalar array contains null row");
+                    }
+                    continue;
+                }
+                const auto payload = binary->GetView(i);
+                if (payload.size() >
+                        static_cast<size_t>(std::numeric_limits<int>::max()) ||
+                    !row.ParseFromArray(payload.data(),
+                                        static_cast<int>(payload.size()))) {
+                    ThrowInfo(ErrorCode::DataFormatBroken,
+                              "invalid protobuf scalar array row {}",
+                              row_index - 1);
+                }
+                // Earlier writers also emitted an unset ScalarField for an
+                // empty, valid array. Restore its type from the field schema.
+                if (row.data_case() == ScalarFieldProto::DATA_NOT_SET) {
+                    row = empty;
+                }
+                if (row.data_case() != empty.data_case() ||
+                    row.valid_data_size() != 0) {
+                    ThrowInfo(
+                        ErrorCode::DataFormatBroken,
+                        "legacy scalar array row {} does not match leaf {}",
+                        row_index - 1,
+                        element_type);
+                }
+            }
+        }
+        impl_->root = BuildNodeFromProtoRows(row_ptrs, type_);
+        impl_->serialized_size =
+            ColumnarArraySerializedByteSize(*impl_->root, type_);
+        return {impl_->serialized_size, row_nums_};
+    }
 
     arrow::ArrayVector lists;
     lists.reserve(array_vec.size());

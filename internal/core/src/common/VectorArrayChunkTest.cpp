@@ -372,33 +372,32 @@ TEST_F(VectorArrayChunkTest, TestEmptyVectorArray) {
     EXPECT_EQ(vector_array_chunk->RowNums(), 0);
 }
 
-// Builds the element-nullable example documented above VectorArrayChunk:
 // FloatVector, dim=2, rows [[1, 2], null, [3, 4]], null, [], [null], [[5, 6]].
 static std::vector<char>
 ElementNullableVectorArrayChunkExample() {
-    std::vector<char> buffer;
-    auto append = [&buffer](const void* src, size_t bytes) {
-        const auto* begin = static_cast<const char*>(src);
-        buffer.insert(buffer.end(), begin, begin + bytes);
-    };
-    const uint8_t row_bitmap = 0xFD;
-    const uint32_t offsets_lens[] = {66, 2, 82, 0, 82, 0, 82, 0, 82, 1, 90};
-    const uint32_t logical_lengths[] = {3, 0, 0, 1, 1};
-    const uint8_t element_bitmap = 0x15;
+    constexpr size_t row_prefix = 8;
+    constexpr size_t offsets_bytes = 6 * sizeof(ArrayOffset);
+    constexpr size_t element_prefix = 8;
+    constexpr size_t payload_begin =
+        row_prefix + offsets_bytes + element_prefix + offsets_bytes;
+    const ArrayOffset logical_offsets[] = {0, 3, 3, 3, 4, 5};
+    const ArrayOffset physical_offsets[] = {0, 2, 2, 2, 2, 3};
     const float payload[] = {1, 2, 3, 4, 5, 6};
-    const char padding = 0;
-    append(&row_bitmap, sizeof(row_bitmap));
-    append(offsets_lens, sizeof(offsets_lens));
-    append(logical_lengths, sizeof(logical_lengths));
-    append(&element_bitmap, sizeof(element_bitmap));
-    append(payload, sizeof(payload));
-    append(&padding, sizeof(padding));
+    std::vector<char> buffer(
+        payload_begin + sizeof(payload) + MMAP_ARRAY_PADDING, 0);
+    buffer[0] = 0xFD;
+    memcpy(buffer.data() + row_prefix, logical_offsets, offsets_bytes);
+    buffer[row_prefix + offsets_bytes] = 0x15;
+    memcpy(buffer.data() + row_prefix + offsets_bytes + element_prefix,
+           physical_offsets,
+           offsets_bytes);
+    memcpy(buffer.data() + payload_begin, payload, sizeof(payload));
     return buffer;
 }
 
 TEST_F(VectorArrayChunkTest, TruncatedChunkThrowsDataFormatBroken) {
     auto buffer = ElementNullableVectorArrayChunkExample();
-    ASSERT_EQ(buffer.size(), 91);
+    ASSERT_EQ(buffer.size(), 137);
     VectorArrayChunk chunk(2,
                            5,
                            buffer.data(),
@@ -409,10 +408,9 @@ TEST_F(VectorArrayChunkTest, TruncatedChunkThrowsDataFormatBroken) {
                            true);
     EXPECT_EQ(chunk.Offsets()[5], 3);
 
-    // Each size cuts one region: the offsets, the logical lengths, the
-    // element bitmap and the payload.
+    // Cut the list offsets, element bitmap, physical offsets, and payload.
     for (uint64_t size :
-         {uint64_t{20}, uint64_t{50}, uint64_t{65}, uint64_t{80}}) {
+         {uint64_t{20}, uint64_t{60}, uint64_t{80}, uint64_t{120}}) {
         try {
             VectorArrayChunk truncated(2,
                                        5,
@@ -431,9 +429,8 @@ TEST_F(VectorArrayChunkTest, TruncatedChunkThrowsDataFormatBroken) {
 
     // An element bitmap that runs into the payload is rejected even when the
     // chunk is long enough.
-    auto* logical_lengths =
-        reinterpret_cast<uint32_t*>(buffer.data() + 1 + 11 * sizeof(uint32_t));
-    logical_lengths[4] = 100;
+    auto* logical_offsets = reinterpret_cast<ArrayOffset*>(buffer.data() + 8);
+    logical_offsets[5] = 1000;
     EXPECT_THROW(VectorArrayChunk(2,
                                   5,
                                   buffer.data(),
@@ -443,6 +440,37 @@ TEST_F(VectorArrayChunkTest, TruncatedChunkThrowsDataFormatBroken) {
                                   true,
                                   true),
                  SegcoreError);
+}
+
+TEST_F(VectorArrayChunkTest, RejectsMalformedListAndLeafMetadata) {
+    for (int corruption = 0; corruption < 4; ++corruption) {
+        auto buffer = ElementNullableVectorArrayChunkExample();
+        auto* logical = reinterpret_cast<ArrayOffset*>(buffer.data() + 8);
+        auto* physical = reinterpret_cast<ArrayOffset*>(buffer.data() + 64);
+        switch (corruption) {
+            case 0:
+                logical[0] = 1;
+                break;
+            case 1:
+                logical[2] = 4;  // null row owns an element
+                break;
+            case 2:
+                physical[1] = 1;  // validity marks two vectors in row zero
+                break;
+            case 3:
+                buffer[56] = 0x1F;  // bitmap disagrees with compact payload
+                break;
+        }
+        EXPECT_THROW(VectorArrayChunk(2,
+                                      5,
+                                      buffer.data(),
+                                      buffer.size(),
+                                      DataType::VECTOR_FLOAT,
+                                      nullptr,
+                                      true,
+                                      true),
+                     SegcoreError);
+    }
 }
 
 struct VectorArrayTestParam {
