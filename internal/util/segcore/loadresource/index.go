@@ -116,6 +116,7 @@ func consumeCStatus(status *C.CStatus) error {
 func buildCLoadIndexInfo(field *schemapb.FieldSchema, index *querypb.FieldIndexInfo) (*cgopb.LoadIndexInfo, error) {
 	indexParams := funcutil.KeyValuePair2Map(index.GetIndexParams())
 	delete(indexParams, common.MmapEnabledKey)
+	delete(indexParams, common.EvictableKey)
 
 	indexType := indexParams[common.IndexTypeKey]
 	if indexType == "" {

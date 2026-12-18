@@ -18,6 +18,7 @@ package rootcoord
 
 import (
 	"context"
+	"slices"
 
 	"github.com/samber/lo"
 	"google.golang.org/protobuf/proto"
@@ -36,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/timestamptz"
@@ -218,7 +220,7 @@ func (c *Core) broadcastAlterCollectionSchemaAdd(ctx context.Context, broadcaste
 // apply is a pure idempotent write (a replayed callback rebuilds the identical
 // index), and every input-dependent rejection happens before anything commits.
 func (c *Core) prepareBoundFieldIndex(ctx context.Context, coll *model.Collection, plan *schemautil.AlterSchemaAddPlan) (*indexpb.FieldIndex, error) {
-	indexParamsMap, autoResolved, err := indexparamcheck.PrepareFunctionOutputIndexParams(
+	indexParamsMap, autoUserParams, err := indexparamcheck.PrepareFunctionOutputIndexParams(
 		plan.Function.GetType(), plan.Field, coll.Properties, plan.IndexExtraParams)
 	if err != nil {
 		return nil, err
@@ -291,9 +293,10 @@ func (c *Core) prepareBoundFieldIndex(ctx context.Context, coll *model.Collectio
 	}
 
 	indexParams := funcutil.Map2KeyValuePair(indexParamsMap)
-	// Field type params minus per-field mmap/warmup keys, mirroring datacoord CreateIndex.
+	// Keep raw-field cache settings out of the bound index metadata.
+	fieldCacheKeys := indexparams.RuntimeConfigTypeParamKeys()
 	typeParams := lo.Filter(plan.Field.GetTypeParams(), func(kv *commonpb.KeyValuePair, _ int) bool {
-		return kv.GetKey() != common.MmapEnabledKey && kv.GetKey() != common.WarmupKey
+		return !slices.Contains(fieldCacheKeys, kv.GetKey())
 	})
 	// Persist exactly what create_index would persist for the equivalent request,
 	// per deployment mode, so datacoord's checkParams (which compares these pairs)
@@ -302,8 +305,8 @@ func (c *Core) prepareBoundFieldIndex(ctx context.Context, coll *model.Collectio
 	// (wrapUserIndexParams), while the cloud branch (autoIndex.enable=true) keeps
 	// the caller's raw extra params.
 	userIndexParams := plan.IndexExtraParams
-	if autoResolved && !Params.AutoIndexConfig.Enable.GetAsBool() {
-		userIndexParams = indexparamcheck.WrapUserIndexParams(indexParamsMap[common.MetricTypeKey])
+	if autoUserParams != nil && !Params.AutoIndexConfig.Enable.GetAsBool() {
+		userIndexParams = autoUserParams
 	}
 	index := &model.Index{
 		CollectionID:    coll.CollectionID,

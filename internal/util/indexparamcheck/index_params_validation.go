@@ -26,6 +26,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -65,6 +66,32 @@ func ValidateIndexParams(index *model.Index, isVectorField bool) error {
 	}
 	if err := ValidateVisibleIndexParams(isVectorField, userIndexParams); err != nil {
 		return err
+	}
+	if err := ValidateEvictableIndexParams(index.IndexParams); err != nil {
+		return err
+	}
+	if err := ValidateEvictableIndexParams(index.UserIndexParams); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ValidateEvictableIndexParams checks the eviction setting on a request or stored index.
+func ValidateEvictableIndexParams(params []*commonpb.KeyValuePair) error {
+	for _, param := range params {
+		if err := validateIndexEvictionParam(param.GetKey(), param.GetValue()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateIndexEvictionParam(key, value string) error {
+	if common.IsCollectionEvictableKey(key) {
+		return merr.WrapErrParameterInvalidMsg("%s is a collection property, use evictable for an index", key)
+	}
+	if key == common.EvictableKey {
+		return common.ValidateEvictableEnabled(value)
 	}
 	return nil
 }
@@ -121,6 +148,17 @@ func FillFunctionOutputIndexParams(functionType schemapb.FunctionType, indexPara
 // RefineTypeKey is the autoindex build-param key carrying the refine type for
 // dense float vector indexes.
 const RefineTypeKey = "refine_type"
+
+// RuntimeIndexParams selects user settings that may accompany AUTOINDEX.
+func RuntimeIndexParams(params map[string]string) []*commonpb.KeyValuePair {
+	var runtime []*commonpb.KeyValuePair
+	for k, v := range params {
+		if indexparams.IsConfigableIndexParam(k) {
+			runtime = append(runtime, &commonpb.KeyValuePair{Key: k, Value: v})
+		}
+	}
+	return runtime
+}
 
 // WrapUserIndexParams builds the canonical user-index-params of an
 // AUTOINDEX-resolved index. Shared by the create_index path (proxy) and the
@@ -215,20 +253,22 @@ func GetSparseAutoIndexParams(metricType string, functionType schemapb.FunctionT
 // An explicit index_type passes through unchanged (function-type defaults
 // applied). A missing or AUTOINDEX index_type is resolved from the AutoIndex
 // config of the field's vector type under the create_index AUTOINDEX rules:
-// besides index_type only metric_type may be supplied, and a user-specified
-// metric wins over the config one. One deliberate divergence: for a BM25
+// callers may supply metric_type and runtime settings alongside index_type.
+// These user settings take precedence over config defaults. For a BM25
 // function the required metric is known authoritatively, so a config-injected
 // (non-user) metric is forced to BM25 instead of failing the BM25 metric check.
 // Likewise, a MinHash function requires MHJACCARD: an omitted metric selects
 // the deduplicate config, while an explicitly conflicting metric is rejected.
-// Returns resolvedByAutoIndex=true when the AutoIndex path was taken so callers
-// persist the canonical AUTOINDEX user params (WrapUserIndexParams). Shared by
-// proxy validation and rootcoord materialization so both operate on identical
-// params.
-func PrepareFunctionOutputIndexParams(functionType schemapb.FunctionType, field *schemapb.FieldSchema, collectionProperties, extraParams []*commonpb.KeyValuePair) (map[string]string, bool, error) {
+// The second result is the canonical AutoIndex user parameters, or nil
+// for an explicit index. Operator defaults belong only in the build params.
+func PrepareFunctionOutputIndexParams(functionType schemapb.FunctionType, field *schemapb.FieldSchema, collectionProperties, extraParams []*commonpb.KeyValuePair) (map[string]string, []*commonpb.KeyValuePair, error) {
 	indexParamsMap, err := ExpandIndexParams(extraParams)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, err
+	}
+	autoIndexCfg := &paramtable.Get().AutoIndexConfig
+	if err := common.ValidateAutoIndexMmapConfig(autoIndexCfg.Enable.GetAsBool(), typeutil.IsVectorType(field.GetDataType()), indexParamsMap); err != nil {
+		return nil, nil, err
 	}
 	// AutoIndex resolution triggers only when the index_type KEY is absent or its
 	// value is exactly AUTOINDEX — same presence-based rule as create_index. A
@@ -237,12 +277,13 @@ func PrepareFunctionOutputIndexParams(functionType schemapb.FunctionType, field 
 	indexType, hasIndexType := indexParamsMap[common.IndexTypeKey]
 	if hasIndexType && indexType != common.AutoIndexName {
 		if err := FillFunctionOutputIndexParams(functionType, indexParamsMap); err != nil {
-			return nil, false, err
+			return nil, nil, err
 		}
-		return indexParamsMap, false, nil
+		return indexParamsMap, nil, nil
 	}
 
-	allowed := 0
+	runtime := RuntimeIndexParams(indexParamsMap)
+	allowed := len(runtime)
 	if hasIndexType {
 		allowed++
 	}
@@ -251,15 +292,14 @@ func PrepareFunctionOutputIndexParams(functionType schemapb.FunctionType, field 
 		allowed++
 	}
 	if len(indexParamsMap) > allowed {
-		return nil, false, merr.WrapErrParameterInvalidMsg(
+		return nil, nil, merr.WrapErrParameterInvalidMsg(
 			"only metric type can be passed when use AutoIndex for the bound index of function output field %q", field.GetName())
 	}
 	if functionType == schemapb.FunctionType_MinHash && userMetricSpecified && userMetric != metric.MHJACCARD {
-		return nil, false, merr.WrapErrParameterInvalidMsg(
+		return nil, nil, merr.WrapErrParameterInvalidMsg(
 			"index metric type of MinHash function output field must be MHJACCARD, got %s", userMetric)
 	}
 
-	autoIndexCfg := &paramtable.Get().AutoIndexConfig
 	var config map[string]string
 	switch {
 	case typeutil.IsDenseFloatVectorType(field.GetDataType()):
@@ -277,7 +317,7 @@ func PrepareFunctionOutputIndexParams(functionType schemapb.FunctionType, field 
 			// autoIndex.params.deduplicate.enable; mirror it. The OSS
 			// create_index path ignores the gate, so OSS stays ungated here too.
 			if autoIndexCfg.Enable.GetAsBool() && !autoIndexCfg.EnableDeduplicateIndex.GetAsBool() {
-				return nil, false, merr.WrapErrParameterInvalidMsg(
+				return nil, nil, merr.WrapErrParameterInvalidMsg(
 					"Deduplicate index is not enabled, cannot resolve the bound index of function output field %q via AutoIndex", field.GetName())
 			}
 			config = autoIndexCfg.DeduplicateIndexParams.GetAsJSONMap()
@@ -287,12 +327,15 @@ func PrepareFunctionOutputIndexParams(functionType schemapb.FunctionType, field 
 	case typeutil.IsIntVectorType(field.GetDataType()):
 		config = autoIndexCfg.IntVectorIndexParams.GetAsJSONMap()
 	default:
-		return nil, false, merr.WrapErrParameterInvalidMsg(
+		return nil, nil, merr.WrapErrParameterInvalidMsg(
 			"AutoIndex for the bound index of function output field %q is not supported on data type %s",
 			field.GetName(), field.GetDataType().String())
 	}
 	for k, v := range config {
 		indexParamsMap[k] = v
+	}
+	for _, kv := range runtime {
+		indexParamsMap[kv.Key] = kv.Value
 	}
 	if userMetricSpecified {
 		// the user's metric type is first class citizen, same as create_index.
@@ -301,9 +344,9 @@ func PrepareFunctionOutputIndexParams(functionType schemapb.FunctionType, field 
 		indexParamsMap[common.MetricTypeKey] = metric.BM25
 	}
 	if err := FillFunctionOutputIndexParams(functionType, indexParamsMap); err != nil {
-		return nil, false, err
+		return nil, nil, err
 	}
-	return indexParamsMap, true, nil
+	return indexParamsMap, append(WrapUserIndexParams(indexParamsMap[common.MetricTypeKey]), runtime...), nil
 }
 
 // ExpandIndexParams flattens user-provided index extra params into a plain map,
@@ -322,11 +365,25 @@ func ExpandIndexParams(extraParams []*commonpb.KeyValuePair) (map[string]string,
 			if err != nil {
 				return nil, err
 			}
+			// AlterIndex sorts user params. Conflicting representations would
+			// otherwise change the effective policy when an unrelated key changes.
+			if nested, ok := params[common.EvictableKey]; ok {
+				for _, outer := range extraParams {
+					if outer.GetKey() == common.EvictableKey && !strings.EqualFold(nested, outer.GetValue()) {
+						return nil, merr.WrapErrParameterInvalidMsg("conflicting evictable values in params and top-level index parameters")
+					}
+				}
+			}
 			for k, v := range params {
 				indexParamsMap[k] = v
 			}
 		} else {
 			indexParamsMap[kv.GetKey()] = kv.GetValue()
+		}
+	}
+	for key, value := range indexParamsMap {
+		if err := validateIndexEvictionParam(key, value); err != nil {
+			return nil, err
 		}
 	}
 	return indexParamsMap, nil

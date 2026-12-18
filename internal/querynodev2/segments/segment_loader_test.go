@@ -56,6 +56,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func TestCreateStorageConfigTalonStages(t *testing.T) {
@@ -1738,18 +1739,15 @@ func expectedTantivyValidityBitmapBytes(numRows int64) uint64 {
 }
 
 func (suite *SegmentLoaderTextIndexEstimateSuite) TestLogicalEstimate_NonMmap_EvictableMemory() {
-	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.MmapScalarField.Key, "false")
-	defer paramtable.Get().Reset(paramtable.Get().QueryNodeCfg.MmapScalarField.Key)
-
 	const textIndexSize = int64(60 * 1024 * 1024) // 60 MB
 	loadInfo := suite.baseLoadInfo(map[int64]*datapb.TextIndexStats{
 		101: {FieldID: 101, MemorySize: textIndexSize},
 	})
 
-	factor := resourceEstimateFactor{
+	factor := loadresource.SegmentFinalEstimateOptions{
 		TieredEvictionEnabled:           true,
-		textIndexExpansionFactor:        1.0,
-		deltaDataExpansionFactor:        2.0,
+		TextIndexExpansionFactor:        1.0,
+		DeltaDataExpansionFactor:        2.0,
 		TieredEvictableMemoryCacheRatio: 1.0, // 100% of evictable memory is counted
 		TieredEvictableDiskCacheRatio:   1.0,
 	}
@@ -1761,18 +1759,16 @@ func (suite *SegmentLoaderTextIndexEstimateSuite) TestLogicalEstimate_NonMmap_Ev
 }
 
 func (suite *SegmentLoaderTextIndexEstimateSuite) TestLogicalEstimate_Mmap_EvictableDisk() {
-	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.MmapScalarField.Key, "true")
-	defer paramtable.Get().Reset(paramtable.Get().QueryNodeCfg.MmapScalarField.Key)
-
 	const textIndexSize = int64(60 * 1024 * 1024) // 60 MB
 	loadInfo := suite.baseLoadInfo(map[int64]*datapb.TextIndexStats{
 		101: {FieldID: 101, MemorySize: textIndexSize},
 	})
 
-	factor := resourceEstimateFactor{
+	factor := loadresource.SegmentFinalEstimateOptions{
+		MmapScalarField:                 true,
 		TieredEvictionEnabled:           true,
-		textIndexExpansionFactor:        1.0,
-		deltaDataExpansionFactor:        2.0,
+		TextIndexExpansionFactor:        1.0,
+		DeltaDataExpansionFactor:        2.0,
 		TieredEvictableMemoryCacheRatio: 1.0,
 		TieredEvictableDiskCacheRatio:   1.0,
 	}
@@ -1784,19 +1780,16 @@ func (suite *SegmentLoaderTextIndexEstimateSuite) TestLogicalEstimate_Mmap_Evict
 
 func (suite *SegmentLoaderTextIndexEstimateSuite) TestLogicalEstimate_CacheRatioApplied() {
 	// Verify TieredEvictableMemoryCacheRatio is applied to the evictable text index size.
-	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.MmapScalarField.Key, "false")
-	defer paramtable.Get().Reset(paramtable.Get().QueryNodeCfg.MmapScalarField.Key)
-
 	const textIndexSize = int64(100 * 1024 * 1024) // 100 MB
 	loadInfo := suite.baseLoadInfo(map[int64]*datapb.TextIndexStats{
 		101: {FieldID: 101, MemorySize: textIndexSize},
 	})
 
 	const cacheRatio = 0.5
-	factor := resourceEstimateFactor{
+	factor := loadresource.SegmentFinalEstimateOptions{
 		TieredEvictionEnabled:           true,
-		textIndexExpansionFactor:        1.0,
-		deltaDataExpansionFactor:        2.0,
+		TextIndexExpansionFactor:        1.0,
+		DeltaDataExpansionFactor:        2.0,
 		TieredEvictableMemoryCacheRatio: cacheRatio,
 		TieredEvictableDiskCacheRatio:   1.0,
 	}
@@ -1808,14 +1801,11 @@ func (suite *SegmentLoaderTextIndexEstimateSuite) TestLogicalEstimate_CacheRatio
 }
 
 func (suite *SegmentLoaderTextIndexEstimateSuite) TestLogicalEstimate_EmptyTextStats_NoContribution() {
-	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.MmapScalarField.Key, "false")
-	defer paramtable.Get().Reset(paramtable.Get().QueryNodeCfg.MmapScalarField.Key)
-
 	loadInfo := suite.baseLoadInfo(nil) // no TextStatsLogs
-	factor := resourceEstimateFactor{
+	factor := loadresource.SegmentFinalEstimateOptions{
 		TieredEvictionEnabled:           true,
-		textIndexExpansionFactor:        1.0,
-		deltaDataExpansionFactor:        2.0,
+		TextIndexExpansionFactor:        1.0,
+		DeltaDataExpansionFactor:        2.0,
 		TieredEvictableMemoryCacheRatio: 1.0,
 		TieredEvictableDiskCacheRatio:   1.0,
 	}
@@ -1826,9 +1816,6 @@ func (suite *SegmentLoaderTextIndexEstimateSuite) TestLogicalEstimate_EmptyTextS
 }
 
 func (suite *SegmentLoaderTextIndexEstimateSuite) TestLogicalEstimate_MultipleTextFields() {
-	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.MmapScalarField.Key, "false")
-	defer paramtable.Get().Reset(paramtable.Get().QueryNodeCfg.MmapScalarField.Key)
-
 	const size1 = int64(30 * 1024 * 1024)
 	const size2 = int64(20 * 1024 * 1024)
 	loadInfo := suite.baseLoadInfo(map[int64]*datapb.TextIndexStats{
@@ -1837,10 +1824,10 @@ func (suite *SegmentLoaderTextIndexEstimateSuite) TestLogicalEstimate_MultipleTe
 	})
 	loadInfo.NumOfRows = 65
 
-	factor := resourceEstimateFactor{
+	factor := loadresource.SegmentFinalEstimateOptions{
 		TieredEvictionEnabled:           true,
-		textIndexExpansionFactor:        1.0,
-		deltaDataExpansionFactor:        2.0,
+		TextIndexExpansionFactor:        1.0,
+		DeltaDataExpansionFactor:        2.0,
 		TieredEvictableMemoryCacheRatio: 1.0,
 		TieredEvictableDiskCacheRatio:   1.0,
 	}
@@ -1852,19 +1839,17 @@ func (suite *SegmentLoaderTextIndexEstimateSuite) TestLogicalEstimate_MultipleTe
 
 func (suite *SegmentLoaderTextIndexEstimateSuite) TestLogicalEstimate_DiskCacheRatioApplied() {
 	// Verify TieredEvictableDiskCacheRatio is applied to mmap text index size.
-	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.MmapScalarField.Key, "true")
-	defer paramtable.Get().Reset(paramtable.Get().QueryNodeCfg.MmapScalarField.Key)
-
 	const textIndexSize = int64(100 * 1024 * 1024)
 	loadInfo := suite.baseLoadInfo(map[int64]*datapb.TextIndexStats{
 		101: {FieldID: 101, MemorySize: textIndexSize},
 	})
 
 	const diskCacheRatio = 0.3
-	factor := resourceEstimateFactor{
+	factor := loadresource.SegmentFinalEstimateOptions{
+		MmapScalarField:                 true,
 		TieredEvictionEnabled:           true,
-		textIndexExpansionFactor:        1.0,
-		deltaDataExpansionFactor:        2.0,
+		TextIndexExpansionFactor:        1.0,
+		DeltaDataExpansionFactor:        2.0,
 		TieredEvictableMemoryCacheRatio: 1.0,
 		TieredEvictableDiskCacheRatio:   diskCacheRatio,
 	}
@@ -1876,19 +1861,16 @@ func (suite *SegmentLoaderTextIndexEstimateSuite) TestLogicalEstimate_DiskCacheR
 }
 
 func (suite *SegmentLoaderTextIndexEstimateSuite) TestLogicalEstimate_ExpansionFactor() {
-	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.MmapScalarField.Key, "false")
-	defer paramtable.Get().Reset(paramtable.Get().QueryNodeCfg.MmapScalarField.Key)
-
 	const textIndexSize = int64(40 * 1024 * 1024)
 	const expansionFactor = 2.0
 	loadInfo := suite.baseLoadInfo(map[int64]*datapb.TextIndexStats{
 		101: {FieldID: 101, MemorySize: textIndexSize},
 	})
 
-	factor := resourceEstimateFactor{
+	factor := loadresource.SegmentFinalEstimateOptions{
 		TieredEvictionEnabled:           true,
-		textIndexExpansionFactor:        expansionFactor,
-		deltaDataExpansionFactor:        2.0,
+		TextIndexExpansionFactor:        expansionFactor,
+		DeltaDataExpansionFactor:        2.0,
 		TieredEvictableMemoryCacheRatio: 1.0,
 		TieredEvictableDiskCacheRatio:   1.0,
 	}
@@ -1896,6 +1878,372 @@ func (suite *SegmentLoaderTextIndexEstimateSuite) TestLogicalEstimate_ExpansionF
 	suite.NoError(err)
 	expected := uint64(float64(textIndexSize)*expansionFactor) + expectedTantivyValidityBitmapBytes(loadInfo.GetNumOfRows())
 	suite.EqualValues(expected, usage.MemorySize)
+}
+
+func (suite *SegmentLoaderTextIndexEstimateSuite) TestLogicalEstimate_NonEvictableTextStatsNotCacheRatioed() {
+	schema := &schemapb.CollectionSchema{
+		Name: "test_text_estimate_nonevictable",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{
+				FieldID:  101,
+				Name:     "text",
+				DataType: schemapb.DataType_VarChar,
+				TypeParams: []*commonpb.KeyValuePair{
+					{Key: common.EvictableKey, Value: "false"},
+				},
+			},
+		},
+	}
+
+	const textIndexSize = int64(100 * 1024 * 1024)
+	loadInfo := suite.baseLoadInfo(map[int64]*datapb.TextIndexStats{
+		101: {FieldID: 101, MemorySize: textIndexSize},
+	})
+
+	factor := loadresource.SegmentFinalEstimateOptions{
+		TieredEvictionEnabled:           true,
+		TextIndexExpansionFactor:        1.0,
+		DeltaDataExpansionFactor:        2.0,
+		TieredEvictableMemoryCacheRatio: 0.1,
+		TieredEvictableDiskCacheRatio:   0.1,
+	}
+	usage, err := estimateLogicalResourceUsageOfSegment(schema, loadInfo, factor)
+	suite.NoError(err)
+	expectedMemorySize := uint64(textIndexSize) + expectedTantivyValidityBitmapBytes(loadInfo.GetNumOfRows())
+	suite.EqualValues(expectedMemorySize, usage.MemorySize, "non-evictable text stats and validity bitmap must not be multiplied by cache ratio")
+}
+
+func (suite *SegmentLoaderTextIndexEstimateSuite) TestLogicalEstimate_NonEvictableRawFieldNotCacheRatioed() {
+	schema := &schemapb.CollectionSchema{
+		Name: "test_raw_estimate_nonevictable",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{
+				FieldID:  101,
+				Name:     "scalar",
+				DataType: schemapb.DataType_Int64,
+				TypeParams: []*commonpb.KeyValuePair{
+					{Key: common.EvictableKey, Value: "false"},
+				},
+			},
+		},
+	}
+	loadInfo := &querypb.SegmentLoadInfo{
+		SegmentID:    1,
+		PartitionID:  2,
+		CollectionID: 3,
+		NumOfRows:    100,
+		BinlogPaths: []*datapb.FieldBinlog{
+			{
+				FieldID: 101,
+				Binlogs: []*datapb.Binlog{
+					{MemorySize: 1000, LogSize: 1000},
+				},
+			},
+		},
+	}
+	factor := loadresource.SegmentFinalEstimateOptions{
+		TieredEvictionEnabled:           true,
+		TieredEvictableMemoryCacheRatio: 0.1,
+		TieredEvictableDiskCacheRatio:   0.1,
+	}
+	usage, err := estimateLogicalResourceUsageOfSegment(schema, loadInfo, factor)
+	suite.NoError(err)
+	suite.EqualValues(1000, usage.MemorySize, "non-evictable raw field must not be multiplied by cache ratio")
+}
+
+func (suite *SegmentLoaderTextIndexEstimateSuite) TestLogicalEstimate_StorageV2GroupAnyChildFalseIsNonEvictable() {
+	schema := &schemapb.CollectionSchema{
+		Name: "test_group_estimate_nonevictable",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{
+				FieldID:  101,
+				Name:     "scalar_false",
+				DataType: schemapb.DataType_Int64,
+				TypeParams: []*commonpb.KeyValuePair{
+					{Key: common.EvictableKey, Value: "false"},
+				},
+			},
+			{
+				FieldID:  102,
+				Name:     "scalar_true",
+				DataType: schemapb.DataType_Int64,
+				TypeParams: []*commonpb.KeyValuePair{
+					{Key: common.EvictableKey, Value: "true"},
+				},
+			},
+		},
+	}
+	loadInfo := &querypb.SegmentLoadInfo{
+		SegmentID:      1,
+		PartitionID:    2,
+		CollectionID:   3,
+		NumOfRows:      100,
+		StorageVersion: storage.StorageV2,
+		BinlogPaths: []*datapb.FieldBinlog{
+			{
+				FieldID:     0,
+				ChildFields: []int64{101, 102},
+				Binlogs: []*datapb.Binlog{
+					{MemorySize: 1000, LogSize: 1000},
+				},
+			},
+		},
+	}
+	factor := loadresource.SegmentFinalEstimateOptions{
+		TieredEvictionEnabled:           true,
+		TieredEvictableMemoryCacheRatio: 0.1,
+		TieredEvictableDiskCacheRatio:   0.1,
+	}
+	usage, err := estimateLogicalResourceUsageOfSegment(schema, loadInfo, factor)
+	suite.NoError(err)
+	suite.EqualValues(1000, usage.MemorySize, "group with any non-evictable child must not be multiplied by cache ratio")
+}
+
+func TestColumnGroupEstimateMatchesSegcoreMmapAggregation(t *testing.T) {
+	paramtable.Init()
+	oldFactor := paramtable.Get().QueryNodeCfg.StringJSONMemoryFactor.SwapTempValue("2")
+	defer paramtable.Get().QueryNodeCfg.StringJSONMemoryFactor.SwapTempValue(oldFactor)
+	fieldParams := func(mmapValue string) []*commonpb.KeyValuePair {
+		params := []*commonpb.KeyValuePair{{Key: common.EvictableKey, Value: "false"}}
+		if mmapValue == "" {
+			return params
+		}
+		return append(params, &commonpb.KeyValuePair{Key: common.MmapEnabledKey, Value: mmapValue})
+	}
+	tests := []struct {
+		name            string
+		scalarMmap      string
+		vectorMmap      string
+		firstType       schemapb.DataType
+		firstFieldMmap  string
+		secondType      schemapb.DataType
+		secondFieldMmap string
+		storageVersion  int64
+		manifestPath    string
+		warmup          string
+		expectedMemory  uint64
+		expectedDisk    uint64
+	}{
+		{
+			name:            "any explicit mmap true enables the group",
+			scalarMmap:      "false",
+			vectorMmap:      "false",
+			firstType:       schemapb.DataType_Int32,
+			firstFieldMmap:  "false",
+			secondType:      schemapb.DataType_Int32,
+			secondFieldMmap: "true",
+			storageVersion:  storage.StorageV2,
+			expectedDisk:    1000,
+		},
+		{
+			name:           "explicit false overrides the global default",
+			scalarMmap:     "true",
+			vectorMmap:     "false",
+			firstType:      schemapb.DataType_Int32,
+			firstFieldMmap: "false",
+			secondType:     schemapb.DataType_Int32,
+			storageVersion: storage.StorageV2,
+			expectedMemory: 1000,
+		},
+		{
+			name:           "any vector child selects the vector default",
+			scalarMmap:     "false",
+			vectorMmap:     "true",
+			firstType:      schemapb.DataType_Int32,
+			secondType:     schemapb.DataType_FloatVector,
+			storageVersion: storage.StorageV2,
+			expectedDisk:   1000,
+		},
+		{
+			name:           "mixed group preserves variable-length expansion",
+			scalarMmap:     "false",
+			vectorMmap:     "false",
+			firstType:      schemapb.DataType_FloatVector,
+			secondType:     schemapb.DataType_VarChar,
+			storageVersion: storage.StorageV2,
+			expectedMemory: 2000,
+		},
+		{
+			name:            "storage v3 eager scalars share one mmap projection",
+			manifestPath:    "files/manifest",
+			warmup:          common.WarmupSync,
+			scalarMmap:      "false",
+			vectorMmap:      "false",
+			firstType:       schemapb.DataType_Int32,
+			firstFieldMmap:  "false",
+			secondType:      schemapb.DataType_Int32,
+			secondFieldMmap: "true",
+			storageVersion:  storage.StorageV3,
+			expectedDisk:    1000,
+		},
+		{
+			name:            "storage v3 disabled warmup keeps selected scalars together",
+			warmup:          common.WarmupDisable,
+			manifestPath:    "files/manifest",
+			scalarMmap:      "false",
+			vectorMmap:      "false",
+			firstType:       schemapb.DataType_Int32,
+			firstFieldMmap:  "false",
+			secondType:      schemapb.DataType_Int32,
+			secondFieldMmap: "true",
+			storageVersion:  storage.StorageV3,
+			expectedDisk:    1000,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if test.warmup != "" {
+				cfg := &paramtable.Get().QueryNodeCfg.TieredWarmupScalarField
+				old := cfg.SwapTempValue(test.warmup)
+				defer cfg.SwapTempValue(old)
+			}
+			oldScalarMmap := paramtable.Get().QueryNodeCfg.MmapScalarField.SwapTempValue(test.scalarMmap)
+			defer paramtable.Get().QueryNodeCfg.MmapScalarField.SwapTempValue(oldScalarMmap)
+			oldVectorMmap := paramtable.Get().QueryNodeCfg.MmapVectorField.SwapTempValue(test.vectorMmap)
+			defer paramtable.Get().QueryNodeCfg.MmapVectorField.SwapTempValue(oldVectorMmap)
+
+			schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+				{
+					FieldID:    101,
+					Name:       "first",
+					DataType:   test.firstType,
+					TypeParams: fieldParams(test.firstFieldMmap),
+				},
+				{
+					FieldID:    102,
+					Name:       "second",
+					DataType:   test.secondType,
+					TypeParams: fieldParams(test.secondFieldMmap),
+				},
+			}}
+			for _, field := range schema.GetFields() {
+				if typeutil.IsVectorType(field.GetDataType()) {
+					field.TypeParams = append(field.TypeParams, &commonpb.KeyValuePair{Key: common.DimKey, Value: "8"})
+				}
+			}
+			loadInfo := &querypb.SegmentLoadInfo{
+				StorageVersion: test.storageVersion,
+				ManifestPath:   test.manifestPath,
+				NumOfRows:      100,
+				BinlogPaths: []*datapb.FieldBinlog{{
+					FieldID:     0,
+					ChildFields: []int64{101, 102},
+					Binlogs:     []*datapb.Binlog{{MemorySize: 1000, LogSize: 1000}},
+				}},
+			}
+			factor := loadresource.DefaultSegmentFinalEstimateOptions()
+			factor.TieredEvictionEnabled = true
+
+			logicalUsage, err := estimateLogicalResourceUsageOfSegment(schema, loadInfo, factor)
+			require.NoError(t, err)
+			assert.Equal(t, test.expectedMemory, logicalUsage.MemorySize)
+			assert.Equal(t, test.expectedDisk, logicalUsage.DiskSize)
+		})
+	}
+}
+
+func TestTieredPreparedLoadExcludesCacheSlotReservations(t *testing.T) {
+	added := loadresource.LoadResource{MemorySize: 1000, DiskSize: 2000}
+	usage := loadresource.PreparedNativeLoadingResource(added, loadresource.LoadResource{}, 0, 0, loadresource.LoadResource{}, 0, loadresource.SegmentLoadingEstimateOptions{TieredEvictionEnabled: true})
+	require.Zero(t, usage.MemoryBytes)
+	require.Zero(t, usage.DiskBytes)
+}
+
+func (suite *SegmentLoaderTextIndexEstimateSuite) TestVectorRawEstimateUsesFieldMmapOverride() {
+	tests := []struct {
+		name         string
+		globalMmap   string
+		fieldMmap    string
+		expectedMem  uint64
+		expectedDisk uint64
+	}{
+		{name: "field disables global mmap", globalMmap: "true", fieldMmap: "false", expectedMem: 1000},
+		{name: "field enables global mmap", globalMmap: "false", fieldMmap: "true", expectedDisk: 1000},
+	}
+
+	for _, test := range tests {
+		suite.Run(test.name, func() {
+			old := paramtable.Get().QueryNodeCfg.MmapVectorField.SwapTempValue(test.globalMmap)
+			defer paramtable.Get().QueryNodeCfg.MmapVectorField.SwapTempValue(old)
+
+			schema := &schemapb.CollectionSchema{
+				Fields: []*schemapb.FieldSchema{{
+					FieldID:  101,
+					DataType: schemapb.DataType_FloatVector,
+					TypeParams: []*commonpb.KeyValuePair{
+						{Key: common.DimKey, Value: "8"},
+						{Key: common.MmapEnabledKey, Value: test.fieldMmap},
+						{Key: common.EvictableKey, Value: "false"},
+					},
+				}},
+			}
+			loadInfo := &querypb.SegmentLoadInfo{
+				NumOfRows: 100,
+				BinlogPaths: []*datapb.FieldBinlog{{
+					FieldID: 101,
+					Binlogs: []*datapb.Binlog{{MemorySize: 1000, LogSize: 1000}},
+				}},
+			}
+			factor := loadresource.DefaultSegmentFinalEstimateOptions()
+			factor.TieredEvictionEnabled = true
+
+			logicalUsage, err := estimateLogicalResourceUsageOfSegment(schema, loadInfo, factor)
+			suite.NoError(err)
+			suite.Equal(test.expectedMem, logicalUsage.MemorySize)
+			suite.Equal(test.expectedDisk, logicalUsage.DiskSize)
+		})
+	}
+}
+
+func (suite *SegmentLoaderTextIndexEstimateSuite) TestLogicalEstimateIncludesJSONKeyStats() {
+	oldEnabled := paramtable.Get().CommonCfg.EnabledJSONKeyStats.SwapTempValue("true")
+	defer paramtable.Get().CommonCfg.EnabledJSONKeyStats.SwapTempValue(oldEnabled)
+	tests := []struct {
+		name         string
+		mmap         string
+		evictable    string
+		expectedMem  uint64
+		expectedDisk uint64
+	}{
+		{name: "non-mmap non-evictable", mmap: "false", evictable: "false", expectedMem: 200},
+		{name: "non-mmap evictable", mmap: "false", evictable: "true", expectedMem: 50},
+		{name: "mmap non-evictable", mmap: "true", evictable: "false", expectedDisk: 200},
+		{name: "mmap evictable", mmap: "true", evictable: "true", expectedDisk: 100},
+	}
+
+	for _, test := range tests {
+		suite.Run(test.name, func() {
+			schema := &schemapb.CollectionSchema{
+				Fields: []*schemapb.FieldSchema{{
+					FieldID:    101,
+					DataType:   schemapb.DataType_JSON,
+					TypeParams: []*commonpb.KeyValuePair{{Key: common.EvictableKey, Value: test.evictable}},
+				}},
+			}
+			loadInfo := &querypb.SegmentLoadInfo{
+				JsonKeyStatsLogs: map[int64]*datapb.JsonKeyStats{
+					101: {FieldID: 101, MemorySize: 100, JsonKeyStatsDataFormat: common.JSONStatsDataFormatVersion},
+				},
+			}
+			factor := loadresource.SegmentFinalEstimateOptions{
+				EnabledJSONKeyStats:             true,
+				MmapJSONStats:                   test.mmap == "true",
+				JSONKeyStatsExpansionFactor:     2,
+				TieredEvictionEnabled:           true,
+				TieredEvictableMemoryCacheRatio: 0.25,
+				TieredEvictableDiskCacheRatio:   0.5,
+			}
+
+			usage, err := estimateLogicalResourceUsageOfSegment(schema, loadInfo, factor)
+			suite.NoError(err)
+			suite.Equal(test.expectedMem, usage.MemorySize)
+			suite.Equal(test.expectedDisk, usage.DiskSize)
+		})
+	}
 }
 
 func TestSeparateLoadInfoV2_ExternalFieldIndexNotSkipped(t *testing.T) {
@@ -2123,7 +2471,7 @@ func TestEstimateLogicalResourceUsage_DroppedFieldSkipped(t *testing.T) {
 				},
 			},
 		}
-		factor := resourceEstimateFactor{}
+		factor := loadresource.SegmentFinalEstimateOptions{}
 		usage, err := estimateLogicalResourceUsageOfSegment(schema, loadInfo, factor)
 		assert.NoError(t, err)
 		assert.NotNil(t, usage)
@@ -2144,7 +2492,7 @@ func TestEstimateLogicalResourceUsage_DroppedFieldSkipped(t *testing.T) {
 				},
 			},
 		}
-		factor := resourceEstimateFactor{}
+		factor := loadresource.SegmentFinalEstimateOptions{}
 		usage, err := estimateLogicalResourceUsageOfSegment(schema, loadInfo, factor)
 		assert.NoError(t, err)
 		assert.NotNil(t, usage)
@@ -2267,9 +2615,9 @@ func TestResolveSegmentEstimateLogs(t *testing.T) {
 		Binlogs:     []*datapb.Binlog{{EntriesNum: 10, MemorySize: 100}},
 	}}
 	manual.Deltalogs = append(manual.Deltalogs, &datapb.FieldBinlog{Binlogs: []*datapb.Binlog{{MemorySize: 30}}})
-	factor := resourceEstimateFactor{
-		deltaDataExpansionFactor:        2,
-		textIndexExpansionFactor:        1,
+	factor := loadresource.SegmentFinalEstimateOptions{
+		DeltaDataExpansionFactor:        2,
+		TextIndexExpansionFactor:        1,
 		TieredEvictableMemoryCacheRatio: 1,
 		TieredEvictableDiskCacheRatio:   1,
 	}

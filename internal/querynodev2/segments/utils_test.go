@@ -8,6 +8,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -253,6 +254,36 @@ func TestGetFieldWarmupPolicy(t *testing.T) {
 			DataType: schemapb.DataType_FloatVector,
 		})
 		assert.Equal(t, common.WarmupAsync, policy)
+	})
+}
+
+func TestIsDataEvictableEnable(t *testing.T) {
+	paramtable.Init()
+
+	t.Run("field TypeParams takes priority", func(t *testing.T) {
+		paramtable.Get().QueryNodeCfg.TieredEvictableScalarField.SwapTempValue("true")
+		defer paramtable.Get().QueryNodeCfg.TieredEvictableScalarField.SwapTempValue("true")
+		enable := loadresource.DataEvictionEnabled(&schemapb.FieldSchema{
+			DataType: schemapb.DataType_Int64,
+			TypeParams: []*commonpb.KeyValuePair{
+				{Key: common.EvictableKey, Value: "false"},
+			},
+		})
+		assert.False(t, enable)
+	})
+
+	t.Run("fallback to scalar config", func(t *testing.T) {
+		paramtable.Get().QueryNodeCfg.TieredEvictableScalarField.SwapTempValue("false")
+		defer paramtable.Get().QueryNodeCfg.TieredEvictableScalarField.SwapTempValue("true")
+		enable := loadresource.DataEvictionEnabled(&schemapb.FieldSchema{DataType: schemapb.DataType_Int64})
+		assert.False(t, enable)
+	})
+
+	t.Run("fallback to vector config", func(t *testing.T) {
+		paramtable.Get().QueryNodeCfg.TieredEvictableVectorField.SwapTempValue("false")
+		defer paramtable.Get().QueryNodeCfg.TieredEvictableVectorField.SwapTempValue("true")
+		enable := loadresource.DataEvictionEnabled(&schemapb.FieldSchema{DataType: schemapb.DataType_FloatVector})
+		assert.False(t, enable)
 	})
 }
 

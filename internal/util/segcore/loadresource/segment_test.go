@@ -29,6 +29,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/cgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -39,6 +40,7 @@ import (
 )
 
 func TestResourceEstimateRequestUsesIndexArtifact(t *testing.T) {
+	paramtable.Init()
 	present, absent := true, false
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
 		{FieldID: 100, Name: "field_100", DataType: schemapb.DataType_Int64},
@@ -62,6 +64,16 @@ func TestResourceEstimateRequestUsesIndexArtifact(t *testing.T) {
 	require.Empty(t, indexes[0].GetIndexFiles())
 	require.Empty(t, indexes[1].GetIndexFiles())
 	require.Equal(t, []string{"legacy"}, info.IndexInfos[2].GetIndexFilePaths())
+
+	info.IndexInfos[0].IndexParams = append(indexType, &commonpb.KeyValuePair{Key: common.EvictableKey, Value: "true"})
+	for _, enabled := range []bool{false, true} {
+		e, err := NewSegmentFinalEstimator(schema, SegmentFinalEstimateOptions{TieredEvictionEnabled: enabled})
+		require.NoError(t, err)
+		data, err := marshalResourceEstimateRequest(t.Context(), e, []*schemapb.CollectionSchema{schema}, []*querypb.SegmentLoadInfo{info}, false, false, false)
+		require.NoError(t, err)
+		require.NoError(t, proto.Unmarshal(data, &request))
+		require.Equal(t, enabled, request.GetSegments()[0].GetIndexes()[0].GetSupportEviction())
+	}
 }
 
 func TestEstimateTantivyValidityBitmapBytesWordAligned(t *testing.T) {
@@ -166,6 +178,136 @@ func TestBM25RawGroupEstimates(t *testing.T) {
 			require.Equal(t, indexFinal+tc.wantDisk, final)
 		})
 	}
+}
+
+func TestEstimateManifestStructWarmupWithoutEviction(t *testing.T) {
+	paramtable.Init()
+	schema := &schemapb.CollectionSchema{
+		Properties: []*commonpb.KeyValuePair{{Key: common.WarmupScalarFieldKey, Value: common.WarmupSync}},
+		Fields:     []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}},
+		StructArrayFields: []*schemapb.StructArrayFieldSchema{{
+			FieldID: 101, Name: "items",
+			TypeParams: []*commonpb.KeyValuePair{{Key: common.WarmupKey, Value: common.WarmupAsync}},
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 102, Name: "items[a]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64},
+				{
+					FieldID: 103, Name: "items[b]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64,
+					TypeParams: []*commonpb.KeyValuePair{{Key: common.WarmupKey, Value: common.WarmupSync}, {Key: common.MmapEnabledKey, Value: "true"}},
+				},
+			},
+		}},
+	}
+	info := &querypb.SegmentLoadInfo{
+		StorageVersion: storage.StorageV3, ManifestPath: "files/manifest", NumOfRows: 10,
+		BinlogPaths: []*datapb.FieldBinlog{{ChildFields: []int64{102, 103}, Binlogs: []*datapb.Binlog{{MemorySize: 1000, LogSize: 1000}}}},
+	}
+	usage, err := EstimateSegmentFinalResource(t.Context(), schema, info, SegmentFinalEstimateOptions{}, nil)
+	require.NoError(t, err)
+	require.EqualValues(t, 1000, usage.MemoryBytes)
+	require.EqualValues(t, 1000, usage.DiskBytes)
+	require.Empty(t, schema.GetStructArrayFields()[0].GetFields()[0].GetTypeParams())
+}
+
+func TestEstimateIndexEvictionDefaults(t *testing.T) {
+	paramtable.Init()
+	cfg := &paramtable.Get().QueryNodeCfg
+	oldScalar := cfg.TieredEvictableScalarIndex.SwapTempValue("false")
+	defer cfg.TieredEvictableScalarIndex.SwapTempValue(oldScalar)
+	oldVector := cfg.TieredEvictableVectorIndex.SwapTempValue("true")
+	defer cfg.TieredEvictableVectorIndex.SwapTempValue(oldVector)
+	scalar := &schemapb.FieldSchema{FieldID: 100, Name: "scalar", DataType: schemapb.DataType_Int64}
+	vector := &schemapb.FieldSchema{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector}
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{scalar, vector}}
+	options := SegmentFinalEstimateOptions{TieredEvictionEnabled: true}
+	e, err := NewSegmentFinalEstimator(schema, options)
+	require.NoError(t, err)
+	cfg.TieredEvictableScalarIndex.SwapTempValue("true")
+	cfg.TieredEvictableVectorIndex.SwapTempValue("false")
+	index := &querypb.FieldIndexInfo{}
+	require.False(t, e.indexEvictionEnabled(scalar, index))
+	require.True(t, e.indexEvictionEnabled(vector, index))
+
+	schema = &schemapb.CollectionSchema{Fields: schema.Fields, Properties: []*commonpb.KeyValuePair{
+		{Key: common.EvictableScalarIndexKey, Value: "false"},
+		{Key: common.EvictableVectorIndexKey, Value: "true"},
+	}}
+	e, err = NewSegmentFinalEstimator(schema, options)
+	require.NoError(t, err)
+	require.False(t, e.indexEvictionEnabled(scalar, index))
+	require.True(t, e.indexEvictionEnabled(vector, index))
+	index.IndexParams = []*commonpb.KeyValuePair{{Key: common.EvictableKey, Value: "false"}}
+	require.False(t, e.indexEvictionEnabled(vector, index))
+}
+
+func TestEstimateStatsReuseFieldPolicy(t *testing.T) {
+	paramtable.Init()
+	cfg := &paramtable.Get().QueryNodeCfg.TieredEvictableScalarField
+	old := cfg.SwapTempValue("false")
+	defer cfg.SwapTempValue(old)
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 104, Name: "no_stats", DataType: schemapb.DataType_Int64},
+		{FieldID: 102, Name: "text", DataType: schemapb.DataType_VarChar},
+		{FieldID: 103, Name: "override", DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{{Key: common.EvictableKey, Value: "true"}}},
+	}}
+	estimator, err := NewSegmentFinalEstimator(schema, SegmentFinalEstimateOptions{TieredEvictionEnabled: true})
+	require.NoError(t, err)
+	require.Empty(t, schema.GetProperties())
+	cfg.SwapTempValue("true")
+	info := &querypb.SegmentLoadInfo{TextStatsLogs: map[int64]*datapb.TextIndexStats{
+		102: {MemorySize: 100}, 103: {MemorySize: 200},
+	}}
+	for range 2 {
+		usage, err := estimator.Estimate(t.Context(), info, nil)
+		require.NoError(t, err)
+		require.EqualValues(t, 100, usage.MemoryBytes)
+	}
+}
+
+func TestEstimateSegmentResourcesInheritEvictionPolicy(t *testing.T) {
+	paramtable.Init()
+	schema := &schemapb.CollectionSchema{
+		Properties: []*commonpb.KeyValuePair{
+			{Key: common.EvictableScalarFieldKey, Value: "false"},
+			{Key: common.EvictableVectorFieldKey, Value: "true"},
+		},
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 101, Name: "json", DataType: schemapb.DataType_JSON},
+			{FieldID: 102, Name: "text", DataType: schemapb.DataType_VarChar},
+			{
+				FieldID: 103, Name: "raw", DataType: schemapb.DataType_Int64, IsPrimaryKey: true,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.EvictableKey, Value: "true"}},
+			},
+		},
+		StructArrayFields: []*schemapb.StructArrayFieldSchema{{
+			FieldID: 104, Name: "items",
+			TypeParams: []*commonpb.KeyValuePair{{Key: common.EvictableKey, Value: "false"}},
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 105, Name: "items[vector]", DataType: schemapb.DataType_ArrayOfVector},
+			},
+		}},
+	}
+	info := &querypb.SegmentLoadInfo{
+		BinlogPaths: []*datapb.FieldBinlog{
+			{FieldID: 103, Binlogs: []*datapb.Binlog{{MemorySize: 100}}},
+			{FieldID: 105, Binlogs: []*datapb.Binlog{{MemorySize: 200}}},
+		},
+		JsonKeyStatsLogs: map[int64]*datapb.JsonKeyStats{101: {JsonKeyStatsDataFormat: common.JSONStatsDataFormatVersion, MemorySize: 300}},
+		TextStatsLogs:    map[int64]*datapb.TextIndexStats{102: {MemorySize: 400}},
+	}
+
+	final, err := EstimateSegmentFinalResource(t.Context(), schema, info, SegmentFinalEstimateOptions{
+		EnabledJSONKeyStats: true, TieredEvictionEnabled: true, TieredEvictableMemoryCacheRatio: 0.5,
+	}, nil)
+	require.NoError(t, err)
+	require.EqualValues(t, 950, final.MemoryBytes)
+
+	info.Statslogs = []*datapb.FieldBinlog{{FieldID: 103, Binlogs: []*datapb.Binlog{{MemorySize: 64, LogSize: 32}}}}
+	peak := uint64(64)
+	loading := EstimateAncillaryLoadingResource(schema, info, &peak, 1)
+	require.EqualValues(t, 32+64, loading.MemoryBytes, "the Go loader reserves the encoded and decoded PK stats, without cache slots")
+	require.Zero(t, loading.DiskBytes)
+	require.Empty(t, schema.GetFields()[0].GetTypeParams())
+	require.Empty(t, schema.GetStructArrayFields()[0].GetFields()[0].GetTypeParams())
 }
 
 func TestEstimateSegmentFinalResourceUsesBinlogStatsAndTieredRatio(t *testing.T) {
@@ -631,7 +773,7 @@ func TestEstimateCoreResourcesUsesOneCoreCall(t *testing.T) {
 		{SegmentID: 2, BinlogPaths: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{MemorySize: 160, LogSize: 160, EntriesNum: 20}}}}, Statslogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: 40}}}}},
 	}
 	calls := 0
-	core, err := estimateCoreResources(context.Background(), []*schemapb.CollectionSchema{schema, schema}, infos, false, false, false, func(fn func() error) error { calls++; return fn() })
+	core, err := estimateCoreResources(context.Background(), nil, []*schemapb.CollectionSchema{schema, schema}, infos, false, false, false, func(fn func() error) error { calls++; return fn() })
 	require.NoError(t, err)
 	require.Equal(t, 1, calls)
 	segments := core.GetSegments()
@@ -652,17 +794,17 @@ func TestEstimateCoreResourcesValidatesInput(t *testing.T) {
 		{name: "nil segment", schemas: []*schemapb.CollectionSchema{schema}, infos: []*querypb.SegmentLoadInfo{nil}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			_, err := estimateCoreResources(context.Background(), test.schemas, test.infos, false, false, false, func(fn func() error) error { t.Fatal("invalid metadata must not reach segcore"); return nil })
+			_, err := estimateCoreResources(context.Background(), nil, test.schemas, test.infos, false, false, false, func(fn func() error) error { t.Fatal("invalid metadata must not reach segcore"); return nil })
 			require.Error(t, err)
 		})
 	}
-	core, err := estimateCoreResources(context.Background(), nil, nil, false, false, false, func(fn func() error) error { t.Fatal("empty batch must not reach segcore"); return nil })
+	core, err := estimateCoreResources(context.Background(), nil, nil, nil, false, false, false, func(fn func() error) error { t.Fatal("empty batch must not reach segcore"); return nil })
 	require.NoError(t, err)
 	require.Empty(t, core.GetSegments())
 }
 
 func TestEstimateCoreResourcesPropagatesRunnerFailure(t *testing.T) {
-	_, err := estimateCoreResources(context.Background(), []*schemapb.CollectionSchema{{Name: "runner_failure"}}, []*querypb.SegmentLoadInfo{{}}, false, false, false, func(fn func() error) error { return context.Canceled })
+	_, err := estimateCoreResources(context.Background(), nil, []*schemapb.CollectionSchema{{Name: "runner_failure"}}, []*querypb.SegmentLoadInfo{{}}, false, false, false, func(fn func() error) error { return context.Canceled })
 	require.ErrorIs(t, err, context.Canceled)
 }
 

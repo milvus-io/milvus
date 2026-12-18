@@ -162,7 +162,7 @@ func TestStructFieldAlterKeys(t *testing.T) {
 	assert.Equal(t, "", StructAlterTarget(schema, "pk"))
 	assert.Equal(t, "", StructAlterTarget(schema, "missing"))
 
-	require.NoError(t, ValidateStructFieldAlterKeys("struct field", "s", []string{common.MmapEnabledKey, common.FieldDescriptionKey, common.WarmupKey}))
+	require.NoError(t, ValidateStructFieldAlterKeys("struct field", "s", []string{common.MmapEnabledKey, common.FieldDescriptionKey, common.WarmupKey, common.EvictableKey}))
 	require.ErrorContains(t, ValidateStructFieldAlterKeys("struct sub-field", "s[a]", []string{common.MaxLengthKey}),
 		"max_length can not be altered on struct sub-field s[a]")
 	require.ErrorContains(t, ValidateStructFieldAlterKeys("struct field", "s", []string{common.WarmupVectorIndexKey}),

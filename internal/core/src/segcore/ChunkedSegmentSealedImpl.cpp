@@ -59,6 +59,7 @@
 #include "bitset/bitset.h"
 #include "cachinglayer/CacheSlot.h"
 #include "cachinglayer/Manager.h"
+#include "cachinglayer/TieredStorageConfig.h"
 #include "cachinglayer/Translator.h"
 #include "common/Array.h"
 #include "common/StructElementOffsets.h"
@@ -191,6 +192,14 @@ struct ColumnSizeEstimateState {
     storagev2translator::ColumnSizeEstimateResult estimate_;
 };
 
+struct FieldDataCachePolicy {
+    CacheWarmupPolicy warmup;
+    bool support_eviction;
+
+    bool
+    operator==(const FieldDataCachePolicy&) const = default;
+};
+
 // Describes one independently loaded manifest projection. Only regular tasks
 // preopen a chunk reader when async loading is enabled.
 struct ManifestLoadTask {
@@ -209,6 +218,102 @@ field_exists_in_schema(const SealedFieldLayoutPtr& schema, FieldId field_id) {
 }
 
 namespace {
+
+struct FieldDataPolicyDefaults {
+    CacheWarmupPolicy scalar_warmup;
+    CacheWarmupPolicy vector_warmup;
+    CacheWarmupPolicy vector_index_warmup;
+    bool eviction_enabled;
+    bool scalar_support_eviction;
+    bool vector_support_eviction;
+};
+
+FieldDataPolicyDefaults
+CaptureFieldDataPolicyDefaults() {
+    const auto policies =
+        cachinglayer::TieredStorageConfig::GetInstance().warmup_policies();
+    const auto& config = SegcoreConfig::default_config();
+    return {
+        policies.scalarFieldCacheWarmupPolicy,
+        policies.vectorFieldCacheWarmupPolicy,
+        policies.vectorIndexCacheWarmupPolicy,
+        cachinglayer::Manager::GetInstance().isEvictionEnabled(),
+        config.get_evictable_default(/*is_vector=*/false, /*is_index=*/false),
+        config.get_evictable_default(/*is_vector=*/true, /*is_index=*/false),
+    };
+}
+
+FieldDataCachePolicy
+ResolveFieldDataCachePolicy(const SealedFieldLayoutPtr& schema,
+                            FieldId id,
+                            const std::string& warmup_setting,
+                            const FieldDataPolicyDefaults& defaults) {
+    const bool is_vector = schema->has_field(id) &&
+                           IsVectorDataType((*schema)[id].get_data_type());
+    const auto warmup =
+        warmup_setting.empty()
+            ? (is_vector ? defaults.vector_warmup : defaults.scalar_warmup)
+            : getCacheWarmupPolicy(warmup_setting, is_vector, false, true);
+    // Keep one projection for equally warmed fields when eviction is off.
+    // The schema retains the overrides for subsequent planning passes.
+    if (!defaults.eviction_enabled) {
+        return {warmup, false};
+    }
+    const auto [has_setting, evictable] =
+        schema->EvictableEnabled(id, is_vector, /*is_index=*/false);
+    return {warmup,
+            has_setting ? evictable
+                        : (is_vector ? defaults.vector_support_eviction
+                                     : defaults.scalar_support_eviction)};
+}
+
+// Keep the original field vector for the common uniform-policy case.
+std::vector<std::vector<FieldId>>
+SplitEagerProjection(
+    const std::vector<FieldId>& ids,
+    const std::unordered_map<FieldId, FieldDataCachePolicy>& settings) {
+    if (ids.size() < 2) {
+        return {};
+    }
+    const auto& first = settings.at(ids.front());
+    auto different = std::find_if(ids.begin() + 1, ids.end(), [&](FieldId id) {
+        return settings.at(id) != first;
+    });
+    if (different == ids.end()) {
+        return {};
+    }
+    std::vector<std::vector<FieldId>> parts;
+    parts.emplace_back(ids.begin(), different);
+    for (auto it = different; it != ids.end(); ++it) {
+        const auto& policy = settings.at(*it);
+        auto part =
+            std::find_if(parts.begin(), parts.end(), [&](const auto& fields) {
+                return settings.at(fields.front()) == policy;
+            });
+        if (part == parts.end()) {
+            parts.push_back({*it});
+        } else {
+            part->push_back(*it);
+        }
+    }
+    return parts;
+}
+
+std::string
+FieldDataProjectionKeySuffix(const std::vector<FieldId>& field_ids) {
+    auto sorted_ids = field_ids;
+    std::sort(sorted_ids.begin(), sorted_ids.end(), [](FieldId a, FieldId b) {
+        return a.get() < b.get();
+    });
+    std::string key;
+    for (const auto id : sorted_ids) {
+        if (!key.empty()) {
+            key.push_back('_');
+        }
+        key.append(std::to_string(id.get()));
+    }
+    return key;
+}
 
 // Formats field identifiers for manifest-load diagnostics.
 [[nodiscard]] std::string
@@ -622,6 +727,7 @@ struct ColumnGroupMaterializationParams {
         physical_column_field_ids;
     OrdinaryStructProjections struct_projections;
     bool use_mmap;
+    bool support_eviction;
     bool enable_async_load;
     bool mmap_populate;
     MmapChunkWritebackMode writeback_mode;
@@ -686,8 +792,8 @@ CreateColumnGroupTranslator(const ColumnGroupMaterializationParams& context,
             context.mmap_dir_path,
             static_cast<int64_t>(context.field_metas.size()),
             context.load_priority,
-            /*eager_load=*/false,
-            /*warmup_policy=*/"disable",
+            CacheWarmupPolicy::CacheWarmupPolicy_Disable,
+            context.support_eviction,
             context.cache_key_suffix,
             context.fallback_bytes_per_row,
             context.insert_channel,
@@ -734,6 +840,19 @@ static inline bool
 get_bit_if_present(const BitsetType& bitset, FieldId field_id) {
     auto pos = field_id.get() - START_USER_FIELDID;
     return pos >= 0 && static_cast<size_t>(pos) < bitset.size() && bitset[pos];
+}
+
+static inline bool
+field_evictable_enabled(const SealedFieldLayoutPtr& schema,
+                        FieldId field_id,
+                        bool is_index) {
+    const auto& field_meta = schema->operator[](field_id);
+    auto [has_setting, enabled] = schema->EvictableEnabled(
+        field_id, IsVectorDataType(field_meta.get_data_type()), is_index);
+    return has_setting
+               ? enabled
+               : SegcoreConfig::default_config().get_evictable_default(
+                     IsVectorDataType(field_meta.get_data_type()), is_index);
 }
 
 static inline bool
@@ -3086,6 +3205,7 @@ ChunkedSegmentSealedImpl::AttachLazyColumnGroup(
         .physical_column_field_ids = std::move(physical_column_field_ids),
         .struct_projections = std::move(struct_projections),
         .use_mmap = use_mmap,
+        .support_eviction = policy.support_eviction,
         .enable_async_load = enable_async_load,
         .mmap_populate = policy.mmap_populate,
         .writeback_mode =
@@ -3093,7 +3213,7 @@ ChunkedSegmentSealedImpl::AttachLazyColumnGroup(
                                    : MmapChunkWritebackMode::Disabled),
         .mmap_dir_path = policy.mmap_dir_path,
         .load_priority = segment_load_info.GetPriority(),
-        .cache_key_suffix = std::to_string(milvus_field_ids.front().get()),
+        .cache_key_suffix = FieldDataProjectionKeySuffix(milvus_field_ids),
         .fallback_bytes_per_row = segment_load_info.GetEstimatedBytesPerRow(),
         .insert_channel = segment_load_info.GetInsertChannel(),
     };
@@ -3715,6 +3835,8 @@ ChunkedSegmentSealedImpl::load_column_group_data_internal(
                                                mmap_dir_path,
                                                merged_in_load_list,
                                                load_info.shard);
+        column_group_info.support_eviction =
+            info.support_eviction && policy.support_eviction;
         LOG_INFO(
             "[StorageV2] segment {} loads column group {} with field ids "
             "{} "
@@ -3805,6 +3927,8 @@ ChunkedSegmentSealedImpl::load_field_data_internal(
                           mmap_dir_path,
                           schema_snapshot->ShouldLoadField(field_id),
                           load_info.shard);
+        field_data_info.support_eviction =
+            info.support_eviction && policy.support_eviction;
         LOG_INFO("segment {} loads field {} with num_rows {}, sorted by pk {}",
                  this->get_segment_id(),
                  field_id.get(),
@@ -7376,7 +7500,8 @@ CreateTextIndexCacheSlot(milvus::OpContext* op_ctx,
         info_proto.index_size(),
         num_rows,
         info_proto.warmup_policy(),
-        shard};
+        shard,
+        info_proto.support_eviction()};
 
     auto translator = std::make_unique<milvus::segcore::TextMatchIndexLoader>(
         load_info, file_ctx, config, op_ctx);
@@ -8518,7 +8643,9 @@ ChunkedSegmentSealedImpl::resolve_field_data_warmup_policy(
     FieldId field_id,
     const SegmentLoadInfo& segment_load_info,
     const SealedFieldLayoutPtr& schema_snapshot,
-    const std::string& explicit_warmup_policy) const {
+    const std::string& explicit_warmup_policy,
+    const BitsetType* interim_ready,
+    std::optional<CacheWarmupPolicy> vector_index_warmup) const {
     // System fields do not carry user-field warmup settings and are not
     // represented in user-field bitsets. They should not affect group warmup
     // aggregation.
@@ -8535,9 +8662,14 @@ ChunkedSegmentSealedImpl::resolve_field_data_warmup_policy(
     const bool is_vector = IsVectorDataType(field_meta.get_data_type());
     bool has_index = is_vector && segment_load_info.HasPersistedIndex(field_id);
     if (is_vector && !has_index && !schema_snapshot->is_external_collection()) {
-        const auto snapshot = CapturePublishedState();
-        has_index = snapshot &&
-                    get_bit_if_present(snapshot->binlog_index_bitset, field_id);
+        if (interim_ready) {
+            has_index = get_bit_if_present(*interim_ready, field_id);
+        } else {
+            const auto snapshot = CapturePublishedState();
+            has_index =
+                snapshot &&
+                get_bit_if_present(snapshot->binlog_index_bitset, field_id);
+        }
     }
 
     // explicit_warmup_policy is the field-data override carried by the current
@@ -8558,8 +8690,11 @@ ChunkedSegmentSealedImpl::resolve_field_data_warmup_policy(
             return index_warmup_policy;
         }
 
-        switch (milvus::cachinglayer::Manager::GetInstance()
-                    .getVectorIndexCacheWarmupPolicy()) {
+        if (!vector_index_warmup) {
+            vector_index_warmup = cachinglayer::Manager::GetInstance()
+                                      .getVectorIndexCacheWarmupPolicy();
+        }
+        switch (*vector_index_warmup) {
             case CacheWarmupPolicy::CacheWarmupPolicy_Sync:
                 return "sync";
             case CacheWarmupPolicy::CacheWarmupPolicy_Async:
@@ -9372,6 +9507,7 @@ ChunkedSegmentSealedImpl::PrepareExternalColumnGroups(
 
     diff.column_groups_to_load.reserve(column_groups->size());
     diff.column_groups_to_lazyload.reserve(column_groups->size());
+    const auto defaults = CaptureFieldDataPolicyDefaults();
     FieldWarmups resolved_fields;
     resolved_fields.reserve(stored.size());
     std::vector<FieldId> lazy_projection;
@@ -9437,13 +9573,17 @@ ChunkedSegmentSealedImpl::PrepareExternalColumnGroups(
         std::vector<FieldId> lazy_fields;
 
         for (const auto& field_id : all_fields) {
-            const auto& field_meta = (*schema_snapshot)[field_id];
-            const bool field_is_vector =
-                IsVectorDataType(field_meta.get_data_type());
             auto [it, inserted] = resolved_fields.try_emplace(field_id);
             if (inserted) {
-                it->second = resolve_field_data_warmup_policy(
-                    field_id, segment_load_info, schema_snapshot);
+                const auto setting = resolve_field_data_warmup_policy(
+                    field_id,
+                    segment_load_info,
+                    schema_snapshot,
+                    {},
+                    nullptr,
+                    defaults.vector_index_warmup);
+                it->second = ResolveFieldDataCachePolicy(
+                    schema_snapshot, field_id, setting, defaults);
             }
             const auto pk_field_id = schema_snapshot->get_primary_field_id();
             if (pk_field_id.has_value() &&
@@ -9452,11 +9592,8 @@ ChunkedSegmentSealedImpl::PrepareExternalColumnGroups(
                 eager_fields.push_back(field_id);
                 continue;
             }
-            const auto resolved = getCacheWarmupPolicy(it->second,
-                                                       field_is_vector,
-                                                       /*is_index=*/false,
-                                                       /*in_load_list=*/true);
-            if (resolved != CacheWarmupPolicy::CacheWarmupPolicy_Disable) {
+            if (it->second.warmup !=
+                CacheWarmupPolicy::CacheWarmupPolicy_Disable) {
                 eager_fields.push_back(field_id);
             } else {
                 lazy_fields.push_back(field_id);
@@ -9496,6 +9633,8 @@ ChunkedSegmentSealedImpl::PrepareExternalColumnGroups(
                         it->second.mmap == policy.enable_mmap &&
                         it->second.warmup == policy.warmup_policy &&
                         existing.fields->has_field(id) &&
+                        existing.fields->SameVortexLoadPolicy(
+                            id, *schema_snapshot) &&
                         existing.fields->get_storage_column_name(id) ==
                             schema_snapshot->get_storage_column_name(id);
                     return matches ? &it->second : nullptr;
@@ -9536,7 +9675,14 @@ ChunkedSegmentSealedImpl::PrepareExternalColumnGroups(
         if (is_vortex_group) {
             add(all_fields, !eager_fields.empty());
         } else {
-            add(eager_fields, true);
+            auto parts = SplitEagerProjection(eager_fields, resolved_fields);
+            if (parts.empty()) {
+                add(eager_fields, true);
+            } else {
+                for (auto& part : parts) {
+                    add(part, true);
+                }
+            }
             for (const auto id : lazy_fields) {
                 // Only scheduled actions take ownership of this buffer.
                 lazy_projection.assign(1, id);
@@ -9572,7 +9718,9 @@ ChunkedSegmentSealedImpl::PrepareFieldLoadPolicy(
     bool eager,
     bool vortex,
     const std::string& warmup_override,
-    const FieldWarmups* external_warmups) const {
+    const FieldWarmups* warmups) const {
+    bool support_eviction = true;
+    auto group_warmup = CacheWarmupPolicy::CacheWarmupPolicy_Disable;
     bool vector = false;
     bool has_setting = false;
     bool enabled = false;
@@ -9583,9 +9731,17 @@ ChunkedSegmentSealedImpl::PrepareFieldLoadPolicy(
         const auto [has, mmap] = fields->MmapEnabled(id);
         has_setting = has_setting || has;
         enabled = enabled || mmap;
-        if (external_warmups) {
-            AccumulateWarmupPolicyForGroup(external_warmups->at(id), warmup);
+        if (warmups) {
+            const auto& setting = warmups->at(id);
+            support_eviction &= setting.support_eviction;
+            if (setting.warmup == CacheWarmupPolicy::CacheWarmupPolicy_Sync ||
+                group_warmup == CacheWarmupPolicy::CacheWarmupPolicy_Disable) {
+                group_warmup = setting.warmup;
+            }
         } else {
+            if (fields->has_field(id)) {
+                support_eviction &= field_evictable_enabled(fields, id, false);
+            }
             AccumulateWarmupPolicyForGroup(
                 resolve_field_data_warmup_policy(
                     id, info, fields, warmup_override),
@@ -9598,8 +9754,11 @@ ChunkedSegmentSealedImpl::PrepareFieldLoadPolicy(
                              : (vector ? config.GetVectorFieldEnableMmap()
                                        : config.GetScalarFieldEnableMmap());
     policy.warmup_policy = WarmupPolicyToString(
-        getCacheWarmupPolicy(warmup, vector && !vortex, false, eager));
-    if (!external_warmups) {
+        warmups && eager
+            ? group_warmup
+            : getCacheWarmupPolicy(warmup, vector && !vortex, false, eager));
+    policy.support_eviction = support_eviction;
+    if (!warmups) {
         SetLoadStorageSettings(policy, config);
         policy.timestamp_warmup_policy =
             WarmupPolicyToString(getCacheWarmupPolicy(warmup, false, false));
@@ -10006,6 +10165,7 @@ VortexOptions(int64_t segment_id,
               int64_t index,
               const FieldLoadPolicy& policy) {
     VortexColumnGroup::Options vortex_options;
+    vortex_options.support_eviction = policy.support_eviction;
     vortex_options.segment_id = segment_id;
     vortex_options.column_group_index = index;
     if (policy.enable_mmap) {
@@ -10126,7 +10286,47 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupPolicies(
         }
         return std::nullopt;
     };
+    FieldWarmups settings;
+    if (!diff.load_external_manifest && diff.HasColumnGroupActions()) {
+        const auto defaults = CaptureFieldDataPolicyDefaults();
+        diff.ForEachColumnGroup([&](const auto& action) {
+            for (const auto id : action.field_ids) {
+                auto [it, inserted] = settings.try_emplace(id);
+                if (inserted) {
+                    const auto warmup = resolve_field_data_warmup_policy(
+                        id,
+                        segment_load_info,
+                        schema_snapshot,
+                        {},
+                        prior ? &prior->binlog_index_bitset : nullptr,
+                        defaults.vector_index_warmup);
+                    it->second = ResolveFieldDataCachePolicy(
+                        schema_snapshot, id, warmup, defaults);
+                }
+            }
+        });
+    }
     auto prepare_policies = [&](auto& groups, bool eager, bool replace) {
+        // External actions are partitioned before retention. Native lazy
+        // actions already have one field, and Vortex shares physical slots.
+        if (eager && !diff.load_external_manifest) {
+            const auto count = groups.size();
+            for (size_t i = 0; i < count; ++i) {
+                const auto group = groups[i].group_id;
+                if (diff.column_group_formats.at(group) ==
+                    VortexColumnGroupLocalFormat::Vortex) {
+                    continue;
+                }
+                auto parts =
+                    SplitEagerProjection(groups[i].field_ids, settings);
+                if (!parts.empty()) {
+                    groups[i].field_ids = std::move(parts.front());
+                    for (size_t j = 1; j < parts.size(); ++j) {
+                        groups.emplace_back(group, std::move(parts[j]));
+                    }
+                }
+            }
+        }
         for (auto& action : groups) {
             const auto group = action.group_id;
             const auto& ids = action.field_ids;
@@ -10139,7 +10339,12 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupPolicies(
                                                        schema_snapshot,
                                                        config,
                                                        eager,
-                                                       vortex);
+                                                       vortex,
+                                                       {},
+                                                       &settings);
+            if (!diff.load_external_manifest) {
+                SetLoadStorageSettings(policy, config);
+            }
             policy.timestamp_warmup_policy =
                 WarmupPolicyToString(getCacheWarmupPolicy("", false, false));
             const bool allow_proxy =
@@ -11683,8 +11888,10 @@ ChunkedSegmentSealedImpl::LoadColumnGroup(
     const auto& mmap_dir_path = policy.mmap_dir_path;
 
     std::string cache_key_suffix;
-    if (!task.eager_load) {
-        cache_key_suffix = std::to_string(milvus_field_ids.front().get());
+    if (!task.eager_load ||
+        needed_columns->size() != column_group->columns.size() ||
+        !struct_projections.empty()) {
+        cache_key_suffix = FieldDataProjectionKeySuffix(milvus_field_ids);
     }
 
     auto translator =
@@ -11702,8 +11909,9 @@ ChunkedSegmentSealedImpl::LoadColumnGroup(
             mmap_dir_path,
             milvus_field_ids.size(),
             segment_load_info.GetPriority(),
-            task.eager_load,
-            policy.warmup_policy,
+            getCacheWarmupPolicy(
+                policy.warmup_policy, false, false, task.eager_load),
+            policy.support_eviction,
             cache_key_suffix,
             segment_load_info.GetEstimatedBytesPerRow(),
             segment_load_info.GetInsertChannel(),

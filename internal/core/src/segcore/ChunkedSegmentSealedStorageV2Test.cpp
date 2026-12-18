@@ -410,6 +410,18 @@ MakeStructMatchExpr(FieldId label) {
     return std::make_shared<expr::MatchExpr>(
         "items", expr::MatchType::MatchAny, 0, predicate);
 }
+
+void
+UseCanonicalSystemFieldNames(
+    milvus::proto::schema::CollectionSchema& schema_proto) {
+    for (auto& field : *schema_proto.mutable_fields()) {
+        if (field.fieldid() == TimestampFieldID.get()) {
+            field.set_name("Timestamp");
+        } else if (field.fieldid() == RowFieldID.get()) {
+            field.set_name("RowID");
+        }
+    }
+}
 }  // namespace
 
 TEST(ChunkedSegmentSealedStorageV2,
@@ -477,6 +489,7 @@ TEST(ChunkedSegmentSealedStorageV2,
         "disable",
         std::vector<std::string>{path},
         std::vector<int64_t>{kVectorFieldId}};
+    field_info.support_eviction = false;
     load_info.field_infos.emplace(kVectorFieldId, std::move(field_info));
 
     auto segment = segcore::CreateSealedSegment(
@@ -493,6 +506,7 @@ TEST(ChunkedSegmentSealedStorageV2,
     ASSERT_NE(proxy_column, nullptr);
     EXPECT_EQ(proxy_column->TestCacheWarmupPolicy(),
               CacheWarmupPolicy::CacheWarmupPolicy_Sync);
+    EXPECT_FALSE(proxy_column->TestSupportEviction());
 }
 
 class TestChunkSegmentStorageV2 : public testing::TestWithParam<bool> {
@@ -4347,6 +4361,185 @@ TEST_P(TestChunkSegmentStorageV2, LoadGroupedBinlogPreservesChildFieldIds) {
     ASSERT_EQ(1, final.count());
 }
 
+TEST_P(TestChunkSegmentStorageV2,
+       GroupedBinlogEvictableRequiresEveryChildEnabled) {
+    auto schema_proto = schema_->ToProto();
+    UseCanonicalSystemFieldNames(schema_proto);
+    for (auto& field : *schema_proto.mutable_fields()) {
+        if (field.fieldid() != fields.at("int64").get() &&
+            field.fieldid() != fields.at("pk").get() &&
+            field.fieldid() != TimestampFieldID.get()) {
+            continue;
+        }
+        auto* evictable = field.add_type_params();
+        evictable->set_key(EVICTABLE_KEY);
+        evictable->set_value(field.fieldid() == fields.at("pk").get() ? "false"
+                                                                      : "true");
+    }
+    auto schema = Schema::ParseFrom(schema_proto);
+
+    proto::segcore::SegmentLoadInfo segment_load_info;
+    segment_load_info.set_segmentid(100);
+    segment_load_info.set_num_of_rows(RowCount());
+    segment_load_info.set_storageversion(2);
+    segment_load_info.set_is_sorted(true);
+
+    auto* grouped_binlog = segment_load_info.add_binlog_paths();
+    grouped_binlog->set_fieldid(0);
+    grouped_binlog->add_child_fields(fields.at("int64").get());
+    grouped_binlog->add_child_fields(fields.at("pk").get());
+    grouped_binlog->add_child_fields(TimestampFieldID.get());
+    auto* grouped_log = grouped_binlog->add_binlogs();
+    grouped_log->set_log_path(load_info_.field_infos.at(0).insert_files[0]);
+    grouped_log->set_entries_num(RowCount());
+    grouped_log->set_memory_size(
+        load_info_.field_infos.at(0).memory_sizes.front());
+
+    auto loaded_segment = segcore::CreateSealedSegment(
+        schema, nullptr, -1, segcore::SegcoreConfig::default_config(), true);
+    auto* sealed =
+        dynamic_cast<ChunkedSegmentSealedImpl*>(loaded_segment.get());
+    ASSERT_NE(sealed, nullptr);
+    sealed->SetLoadInfo(std::move(segment_load_info));
+    milvus::OpContext op_ctx;
+    milvus::tracer::TraceContext trace_ctx;
+    sealed->Load(trace_ctx, &op_ctx);
+
+    auto runtime = sealed->TestCloneMutableRuntimeResourceState();
+    for (const auto field_id : {fields.at("int64"), fields.at("pk")}) {
+        auto field = runtime->fields.find(field_id);
+        ASSERT_NE(field, runtime->fields.end());
+        auto proxy_column =
+            std::dynamic_pointer_cast<ProxyChunkColumn>(field->second);
+        ASSERT_NE(proxy_column, nullptr);
+        EXPECT_FALSE(proxy_column->TestSupportEviction());
+    }
+}
+
+TEST_P(TestChunkSegmentStorageV2, FullLoadPreservesNonEvictableFieldPolicy) {
+    auto schema_proto = schema_->ToProto();
+    // The fixture uses the local alias "ts"; protobuf parsing requires the
+    // canonical system-field name.
+    UseCanonicalSystemFieldNames(schema_proto);
+    for (auto& field : *schema_proto.mutable_fields()) {
+        if (field.fieldid() == fields.at("string1").get()) {
+            auto* param = field.add_type_params();
+            param->set_key(EVICTABLE_KEY);
+            param->set_value("false");
+        }
+    }
+    auto schema = Schema::ParseFrom(schema_proto);
+
+    auto segment_load_info = proto::segcore::SegmentLoadInfo();
+    segment_load_info.set_segmentid(100);
+    segment_load_info.set_num_of_rows(chunk_num * test_data_count);
+    segment_load_info.set_storageversion(2);
+    segment_load_info.set_is_sorted(true);
+
+    auto* binlog = segment_load_info.add_binlog_paths();
+    binlog->set_fieldid(fields.at("string1").get());
+    binlog->add_child_fields(fields.at("string1").get());
+    auto* log = binlog->add_binlogs();
+    log->set_log_path(load_info_.field_infos.at(102).insert_files[0]);
+    log->set_entries_num(chunk_num * test_data_count);
+    log->set_memory_size(load_info_.field_infos.at(102).memory_sizes.front());
+
+    auto loaded_segment = segcore::CreateSealedSegment(
+        schema, nullptr, -1, segcore::SegcoreConfig::default_config(), true);
+    auto* sealed =
+        dynamic_cast<ChunkedSegmentSealedImpl*>(loaded_segment.get());
+    ASSERT_NE(sealed, nullptr);
+    sealed->SetLoadInfo(std::move(segment_load_info));
+    milvus::OpContext op_ctx;
+    milvus::tracer::TraceContext trace_ctx;
+    sealed->Load(trace_ctx, &op_ctx);
+
+    auto runtime = sealed->TestCloneMutableRuntimeResourceState();
+    auto field = runtime->fields.find(fields.at("string1"));
+    ASSERT_NE(field, runtime->fields.end());
+    auto proxy_column =
+        std::dynamic_pointer_cast<ProxyChunkColumn>(field->second);
+    ASSERT_NE(proxy_column, nullptr);
+    EXPECT_FALSE(proxy_column->TestSupportEviction());
+}
+
+TEST_P(TestChunkSegmentStorageV2, ReopenLoadsNonEvictableFieldIntoStagedCache) {
+    auto full_schema_proto = schema_->ToProto();
+    // The fixture uses the local alias "ts"; protobuf parsing requires the
+    // canonical system-field name.
+    UseCanonicalSystemFieldNames(full_schema_proto);
+    for (auto& field : *full_schema_proto.mutable_fields()) {
+        if (field.fieldid() == fields.at("string1").get()) {
+            auto* param = field.add_type_params();
+            param->set_key(EVICTABLE_KEY);
+            param->set_value("false");
+        }
+    }
+    auto full_schema = Schema::ParseFrom(full_schema_proto);
+    full_schema->set_schema_version(2);
+
+    auto initial_schema_proto = full_schema_proto;
+    auto* initial_fields = initial_schema_proto.mutable_fields();
+    for (int i = initial_fields->size() - 1; i >= 0; --i) {
+        auto field_id = initial_fields->Get(i).fieldid();
+        if (field_id == fields.at("string1").get() ||
+            field_id == fields.at("string2").get()) {
+            initial_fields->DeleteSubrange(i, 1);
+        }
+    }
+    auto initial_schema = Schema::ParseFrom(initial_schema_proto);
+    initial_schema->set_schema_version(1);
+
+    proto::segcore::SegmentLoadInfo initial_load_info;
+    initial_load_info.set_segmentid(100);
+    initial_load_info.set_num_of_rows(chunk_num * test_data_count);
+    initial_load_info.set_storageversion(2);
+    initial_load_info.set_is_sorted(true);
+    auto* grouped_binlog = initial_load_info.add_binlog_paths();
+    grouped_binlog->set_fieldid(0);
+    grouped_binlog->add_child_fields(fields.at("int64").get());
+    grouped_binlog->add_child_fields(fields.at("pk").get());
+    grouped_binlog->add_child_fields(TimestampFieldID.get());
+    auto* grouped_log = grouped_binlog->add_binlogs();
+    grouped_log->set_log_path(load_info_.field_infos.at(0).insert_files[0]);
+    grouped_log->set_entries_num(chunk_num * test_data_count);
+    grouped_log->set_memory_size(
+        load_info_.field_infos.at(0).memory_sizes.front());
+
+    auto segment =
+        segcore::CreateSealedSegment(initial_schema,
+                                     nullptr,
+                                     -1,
+                                     segcore::SegcoreConfig::default_config(),
+                                     true);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    sealed->SetLoadInfo(initial_load_info);
+    milvus::OpContext op_ctx;
+    milvus::tracer::TraceContext trace_ctx;
+    ASSERT_NO_THROW(sealed->Load(trace_ctx, &op_ctx));
+
+    auto new_load_info = initial_load_info;
+    auto* string1_binlog = new_load_info.add_binlog_paths();
+    string1_binlog->set_fieldid(102);
+    string1_binlog->add_child_fields(fields.at("string1").get());
+    auto* string1_log = string1_binlog->add_binlogs();
+    string1_log->set_log_path(load_info_.field_infos.at(102).insert_files[0]);
+    string1_log->set_entries_num(chunk_num * test_data_count);
+    string1_log->set_memory_size(
+        load_info_.field_infos.at(102).memory_sizes.front());
+
+    ASSERT_NO_THROW(sealed->Reopen(&op_ctx, new_load_info, full_schema));
+
+    auto runtime = sealed->TestCloneMutableRuntimeResourceState();
+    auto field = runtime->fields.find(fields.at("string1"));
+    ASSERT_NE(field, runtime->fields.end());
+    auto proxy_column =
+        std::dynamic_pointer_cast<ProxyChunkColumn>(field->second);
+    ASSERT_NE(proxy_column, nullptr);
+    EXPECT_FALSE(proxy_column->TestSupportEviction());
+}
+
 // Test DropFieldData behavior based on parquet file structure.
 // In this test setup, the parquet files are organized as:
 //   - paths[0] contains columns {0, 4, 3} = int64, ts, string2 (multi-field column group)
@@ -6542,10 +6735,10 @@ TEST(LazyManifest, VortexSliceReopensWithAlias) {
     auto* alias_mmap = other->add_type_params();
     alias_mmap->set_key(MMAP_ENABLED_KEY);
     alias_mmap->set_value("false");
-    // Expanding the async alias with a sync sibling forces a Raw group rebind.
     other->mutable_type_params(1)->set_value("async");
-    const auto mapped = Schema::ParseFrom(source);
+    const auto mixed_warmup = Schema::ParseFrom(source);
     other->mutable_type_params(1)->set_value("sync");
+    const auto mapped = Schema::ParseFrom(source);
     mmap->set_value("false");
     const auto in_memory = Schema::ParseFrom(source);
     other->mutable_type_params()->RemoveLast();
@@ -6696,6 +6889,14 @@ TEST(LazyManifest, VortexSliceReopensWithAlias) {
     // Both eager aliases fall back to Raw. Only one requires mmap.
     auto fallback = segment.PinReadState();
     const LoadScope both({text.get(), alias.get()}, {text.get(), alias.get()});
+    // Raw fallback splits the same physical column by warmup policy.
+    auto split = segment.PinReadState();
+    split->Reopen(&ctx, info, mixed_warmup, both);
+    const auto separate = split->TestGetPublishedStateSnapshot()->runtime;
+    EXPECT_TRUE(separate->mmap_field_ids.contains(text));
+    EXPECT_FALSE(separate->mmap_field_ids.contains(alias));
+    EXPECT_FALSE(separate->fields.at(alias)->IsInMultiFieldColumnGroup());
+
     auto grouped = segment.PinReadState();
     grouped->Reopen(&ctx, info, in_memory, both);
     // Both names refer to the same physical values, not a share of the group.
@@ -6738,7 +6939,7 @@ TEST(LazyManifest, VortexSliceReopensWithAlias) {
     EXPECT_TRUE(expanded_raw->mmap_field_ids.contains(alias));
     EXPECT_EQ(fallback->get_field_avg_size(text), avg);
     fallback->Reopen(
-        &ctx, info, mapped, LoadScope({alias.get()}, {alias.get()}));
+        &ctx, info, mixed_warmup, LoadScope({alias.get()}, {alias.get()}));
     const auto single = fallback->TestGetPublishedStateSnapshot()->runtime;
     EXPECT_FALSE(single->mmap_field_ids.contains(alias));
     EXPECT_NE(single->fields.at(alias), shared->fields.at(alias));

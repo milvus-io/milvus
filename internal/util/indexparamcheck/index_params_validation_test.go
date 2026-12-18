@@ -96,6 +96,36 @@ func TestValidateIndexParams(t *testing.T) {
 		assert.Error(t, err)
 	})
 
+	t.Run("valid evictable params", func(t *testing.T) {
+		index := &model.Index{
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: AutoIndex},
+				{Key: common.EvictableKey, Value: "false"},
+			},
+			UserIndexParams: []*commonpb.KeyValuePair{
+				{Key: common.EvictableKey, Value: "true"},
+			},
+		}
+		assert.NoError(t, ValidateIndexParams(index, true))
+	})
+
+	t.Run("invalid evictable params", func(t *testing.T) {
+		index := &model.Index{
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: AutoIndex},
+				{Key: common.EvictableKey, Value: "not-bool"},
+			},
+		}
+		assert.Error(t, ValidateIndexParams(index, true))
+	})
+
+	t.Run("invalid evictable user index param", func(t *testing.T) {
+		index := &model.Index{
+			UserIndexParams: []*commonpb.KeyValuePair{{Key: common.EvictableKey, Value: "not-bool"}},
+		}
+		assert.Error(t, ValidateIndexParams(index, true))
+	})
+
 	t.Run("duplicated_index_params", func(t *testing.T) {
 		index := &model.Index{
 			IndexParams: []*commonpb.KeyValuePair{
@@ -149,6 +179,28 @@ func TestValidateIndexParams(t *testing.T) {
 }
 
 func TestExpandIndexParams(t *testing.T) {
+	t.Run("reject collection keys even after a valid index override", func(t *testing.T) {
+		params := []*commonpb.KeyValuePair{
+			{Key: common.EvictableKey, Value: "false"},
+			{Key: common.EvictableScalarIndexKey, Value: "true"},
+		}
+		assert.Error(t, ValidateEvictableIndexParams(params))
+		_, err := ExpandIndexParams(params)
+		assert.Error(t, err)
+		_, err = ExpandIndexParams([]*commonpb.KeyValuePair{{Key: common.ParamsKey, Value: `{"evictable.vectorIndex":true}`}})
+		assert.Error(t, err)
+	})
+	t.Run("conflicting eviction policies are rejected in either order", func(t *testing.T) {
+		nested := &commonpb.KeyValuePair{Key: common.ParamsKey, Value: `{"evictable":false}`}
+		outer := &commonpb.KeyValuePair{Key: common.EvictableKey, Value: "true"}
+		for _, params := range [][]*commonpb.KeyValuePair{{nested, outer}, {outer, nested}} {
+			_, err := ExpandIndexParams(params)
+			assert.ErrorContains(t, err, "conflicting evictable")
+		}
+		outer.Value = "False"
+		_, err := ExpandIndexParams([]*commonpb.KeyValuePair{nested, outer})
+		assert.NoError(t, err)
+	})
 	t.Run("flat_and_json_params", func(t *testing.T) {
 		params, err := ExpandIndexParams([]*commonpb.KeyValuePair{
 			{Key: common.IndexTypeKey, Value: "SPARSE_INVERTED_INDEX"},
@@ -361,13 +413,23 @@ func TestPrepareFunctionOutputIndexParams(t *testing.T) {
 		},
 	}
 
+	t.Run("cloud rejects nested mmap before merging defaults", func(t *testing.T) {
+		cfg := &paramtable.Get().AutoIndexConfig.Enable
+		old := cfg.SwapTempValue("true")
+		defer cfg.SwapTempValue(old)
+		_, _, err := PrepareFunctionOutputIndexParams(schemapb.FunctionType_BM25, sparseField, nil, []*commonpb.KeyValuePair{
+			{Key: common.ParamsKey, Value: `{"mmap.enabled":true}`},
+		})
+		assert.ErrorContains(t, err, "mmap index")
+	})
+
 	t.Run("explicit index type passes through with function defaults", func(t *testing.T) {
 		params, resolved, err := PrepareFunctionOutputIndexParams(schemapb.FunctionType_BM25, sparseField, nil, []*commonpb.KeyValuePair{
 			{Key: common.IndexTypeKey, Value: "SPARSE_INVERTED_INDEX"},
 			{Key: common.MetricTypeKey, Value: "BM25"},
 		})
 		assert.NoError(t, err)
-		assert.False(t, resolved)
+		assert.Nil(t, resolved)
 		assert.Equal(t, "SPARSE_INVERTED_INDEX", params[common.IndexTypeKey])
 		assert.Equal(t, "1.2", params["bm25_k1"])
 	})
@@ -384,7 +446,7 @@ func TestPrepareFunctionOutputIndexParams(t *testing.T) {
 	t.Run("empty params resolve sparse with BM25 metric forced", func(t *testing.T) {
 		params, resolved, err := PrepareFunctionOutputIndexParams(schemapb.FunctionType_BM25, sparseField, nil, nil)
 		assert.NoError(t, err)
-		assert.True(t, resolved)
+		assert.NotNil(t, resolved)
 		sparseCfg := paramtable.Get().AutoIndexConfig.SparseIndexParams.GetAsJSONMap()
 		assert.Equal(t, sparseCfg[common.IndexTypeKey], params[common.IndexTypeKey])
 		// the sparse config default metric (IP) is not a user choice; the BM25
@@ -404,7 +466,7 @@ func TestPrepareFunctionOutputIndexParams(t *testing.T) {
 
 		params, resolved, err := PrepareFunctionOutputIndexParams(schemapb.FunctionType_BM25, sparseField, nil, nil)
 		assert.NoError(t, err)
-		assert.True(t, resolved)
+		assert.NotNil(t, resolved)
 		assert.Equal(t, "BM25", params[common.MetricTypeKey])
 		assert.Equal(t, "0.3", params["drop_ratio_build"])
 	})
@@ -415,7 +477,7 @@ func TestPrepareFunctionOutputIndexParams(t *testing.T) {
 			{Key: common.MetricTypeKey, Value: "BM25"},
 		})
 		assert.NoError(t, err)
-		assert.True(t, resolved)
+		assert.NotNil(t, resolved)
 		assert.Equal(t, "BM25", params[common.MetricTypeKey])
 		assert.NotEqual(t, common.AutoIndexName, params[common.IndexTypeKey])
 	})
@@ -425,7 +487,7 @@ func TestPrepareFunctionOutputIndexParams(t *testing.T) {
 			{Key: common.MetricTypeKey, Value: "BM25"},
 		})
 		assert.NoError(t, err)
-		assert.True(t, resolved)
+		assert.NotNil(t, resolved)
 		assert.Equal(t, "BM25", params[common.MetricTypeKey])
 	})
 
@@ -434,7 +496,7 @@ func TestPrepareFunctionOutputIndexParams(t *testing.T) {
 			{Key: common.ParamsKey, Value: `{"metric_type": "BM25"}`},
 		})
 		assert.NoError(t, err)
-		assert.True(t, resolved)
+		assert.NotNil(t, resolved)
 		assert.Equal(t, "BM25", params[common.MetricTypeKey])
 	})
 
@@ -459,7 +521,7 @@ func TestPrepareFunctionOutputIndexParams(t *testing.T) {
 	t.Run("dense field resolves from dense config", func(t *testing.T) {
 		params, resolved, err := PrepareFunctionOutputIndexParams(schemapb.FunctionType_TextEmbedding, denseField, nil, nil)
 		assert.NoError(t, err)
-		assert.True(t, resolved)
+		assert.NotNil(t, resolved)
 		denseCfg := GetDenseFloatAutoIndexParams(nil)
 		assert.Equal(t, denseCfg[common.IndexTypeKey], params[common.IndexTypeKey])
 		assert.Equal(t, denseCfg[common.MetricTypeKey], params[common.MetricTypeKey])
@@ -470,7 +532,7 @@ func TestPrepareFunctionOutputIndexParams(t *testing.T) {
 			{Key: common.MetricTypeKey, Value: "MHJACCARD"},
 		})
 		assert.NoError(t, err)
-		assert.True(t, resolved)
+		assert.NotNil(t, resolved)
 		dedupCfg := paramtable.Get().AutoIndexConfig.DeduplicateIndexParams.GetAsJSONMap()
 		assert.Equal(t, dedupCfg[common.IndexTypeKey], params[common.IndexTypeKey])
 		assert.Equal(t, "MHJACCARD", params[common.MetricTypeKey])
@@ -479,7 +541,7 @@ func TestPrepareFunctionOutputIndexParams(t *testing.T) {
 	t.Run("MinHash without metric picks deduplicate config", func(t *testing.T) {
 		params, resolved, err := PrepareFunctionOutputIndexParams(schemapb.FunctionType_MinHash, binaryField, nil, nil)
 		assert.NoError(t, err)
-		assert.True(t, resolved)
+		assert.NotNil(t, resolved)
 		// The generic binary config (BIN_IVF_FLAT/HAMMING) cannot serve MinHash
 		// searches; the function type authoritatively picks the dedup config.
 		dedupCfg := paramtable.Get().AutoIndexConfig.DeduplicateIndexParams.GetAsJSONMap()
@@ -503,7 +565,7 @@ func TestPrepareFunctionOutputIndexParams(t *testing.T) {
 			{Key: common.IndexTypeKey, Value: ""},
 		})
 		assert.NoError(t, err)
-		assert.False(t, resolved)
+		assert.Nil(t, resolved)
 		assert.Equal(t, "", params[common.IndexTypeKey])
 		err = ValidateFieldIndexParams(sparseField, params)
 		assert.Error(t, err)
@@ -534,7 +596,7 @@ func TestPrepareFunctionOutputIndexParams(t *testing.T) {
 
 		params, resolved, err := PrepareFunctionOutputIndexParams(schemapb.FunctionType_MinHash, binaryField, nil, nil)
 		assert.NoError(t, err)
-		assert.True(t, resolved)
+		assert.NotNil(t, resolved)
 		dedupCfg := paramtable.Get().AutoIndexConfig.DeduplicateIndexParams.GetAsJSONMap()
 		assert.Equal(t, dedupCfg[common.IndexTypeKey], params[common.IndexTypeKey])
 	})

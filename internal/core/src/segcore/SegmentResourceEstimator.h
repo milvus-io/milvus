@@ -30,6 +30,8 @@ struct SegmentResourceUsage {
     uint64_t final_memory_bytes{0};
     uint64_t final_disk_bytes{0};
     uint64_t timestamp_memory_bytes{0};
+    uint64_t non_evictable_memory_bytes{0};
+    uint64_t non_evictable_disk_bytes{0};
     uint64_t interim_index_bytes{0};
     uint64_t mmap_field_count{0};
 

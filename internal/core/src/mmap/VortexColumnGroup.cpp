@@ -388,6 +388,9 @@ VortexColumnGroup::VortexColumnGroup(
         std::unique_ptr<
             cachinglayer::Translator<milvus_storage::vortex::VortexCellGuard>>
             translater = std::move(translater_result).ValueOrDie();
+        if (!options.support_eviction) {
+            translater->meta()->support_eviction = false;
+        }
         state.slot = cachinglayer::Manager::GetInstance().CreateCacheSlot(
             std::move(translater), op_ctx);
         physical_->files.emplace_back(std::move(state));
@@ -494,6 +497,7 @@ VortexColumnGroup::CanReproject(CacheWarmupPolicy warmup,
     // The group index names a newly created file; a reorder does not move it.
     const auto& current = physical_->options;
     return physical_->warmup == warmup &&
+           current.support_eviction == options.support_eviction &&
            current.sparse_file_backing == options.sparse_file_backing &&
            current.mmap_populate == options.mmap_populate &&
            current.mmap_dir_path == options.mmap_dir_path &&

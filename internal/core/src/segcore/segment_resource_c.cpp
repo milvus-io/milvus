@@ -48,6 +48,10 @@ EstimateSegmentResourcesFromSerializedInfo(const uint8_t* serialized_request,
             segment->set_final_memory_bytes(usage.final_memory_bytes);
             segment->set_final_disk_bytes(usage.final_disk_bytes);
             segment->set_timestamp_memory_bytes(usage.timestamp_memory_bytes);
+            segment->set_non_evictable_memory_bytes(
+                usage.non_evictable_memory_bytes);
+            segment->set_non_evictable_disk_bytes(
+                usage.non_evictable_disk_bytes);
         }
         AssertInfo(reinterpret_cast<milvus::ProtoLayout*>(output)
                        ->SerializeAndHoldProto(response),

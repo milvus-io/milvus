@@ -18,6 +18,7 @@ package autoscale
 
 import (
 	"context"
+	"slices"
 
 	"github.com/samber/lo"
 	"google.golang.org/protobuf/proto"
@@ -74,19 +75,20 @@ func EstimateSegmentsLoadResource(ctx context.Context, schema *schemapb.Collecti
 		return ResourceUsage{}, merr.WrapErrServiceInternalMsg("collection schema is nil")
 	}
 
+	if len(segments) == 0 {
+		return ResourceUsage{}, ctx.Err()
+	}
+	estimator, err := loadresource.NewSegmentFinalEstimator(schema, options.segmentFinalEstimateOptions())
+	if err != nil {
+		return ResourceUsage{}, err
+	}
 	usage := ResourceUsage{}
 	for _, segment := range segments {
 		if err := ctx.Err(); err != nil {
 			return ResourceUsage{}, err
 		}
 		segmentIndexes := indexes[segment.GetID()]
-		finalUsage, err := loadresource.EstimateSegmentFinalResource(
-			ctx,
-			schema,
-			segmentLoadInfo(segment, segmentIndexes),
-			options.segmentFinalEstimateOptions(),
-			nil,
-		)
+		finalUsage, err := estimator.Estimate(ctx, segmentLoadInfo(segment, segmentIndexes), nil)
 		if err != nil {
 			return ResourceUsage{}, merr.Wrapf(err, "failed to estimate load resource for segment %d", segment.GetID())
 		}
@@ -138,9 +140,8 @@ func filterLoadResourceStatisticsByLoadFields(stats *datapb.Statistics, loadFiel
 		if len(fieldIDs) == 0 {
 			return shouldKeepFieldForLoadConfig(group.GetGroupId(), loadFields)
 		}
-		return lo.SomeBy(fieldIDs, func(fieldID int64) bool {
-			return shouldKeepFieldForLoadConfig(fieldID, loadFields)
-		})
+		group.FieldIds = selectedGroupFields(fieldIDs, loadFields)
+		return len(group.FieldIds) > 0
 	})
 }
 
@@ -150,12 +151,16 @@ func filterFieldBinlogsByLoadFields(fieldBinlogs []*datapb.FieldBinlog, loadFiel
 		if len(childFields) == 0 {
 			return shouldKeepFieldForLoadConfig(fieldBinlog.GetFieldID(), loadFields)
 		}
-		for _, fieldID := range childFields {
-			if shouldKeepFieldForLoadConfig(fieldID, loadFields) {
-				return true
-			}
-		}
-		return false
+		fieldBinlog.ChildFields = selectedGroupFields(childFields, loadFields)
+		return len(fieldBinlog.ChildFields) > 0
+	})
+}
+
+// The estimate owns a deep copy. Restrict policy resolution to loaded
+// children, but keep the physical group's full byte count.
+func selectedGroupFields(ids []int64, loadFields typeutil.Set[int64]) []int64 {
+	return slices.DeleteFunc(ids, func(id int64) bool {
+		return !shouldKeepFieldForLoadConfig(id, loadFields)
 	})
 }
 

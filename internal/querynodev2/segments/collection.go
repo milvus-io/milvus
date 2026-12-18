@@ -28,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
+	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -141,6 +142,7 @@ func (m *collectionManager) PutOrRef(collectionID int64, schema *schemapb.Collec
 	}
 	defer m.mut.Unlock()
 
+	schema = schemautil.MaterializeFieldCachePolicy(schema)
 	collection, err := newCollection(collectionID, schema, meta, loadMeta, m.shareSchema)
 	if err != nil {
 		return err
@@ -498,6 +500,7 @@ func (c *Collection) applySchemaUpdateLocked(schema *schemapb.CollectionSchema, 
 	if !shouldUpdate {
 		return collectionSchemaUpdatePlan{}, false, nil
 	}
+	schema = schemautil.MaterializeFieldCachePolicy(schema)
 	if err := c.updateSchema(schema, plan.segcoreSchemaVersion); err != nil {
 		return collectionSchemaUpdatePlan{}, false, err
 	}

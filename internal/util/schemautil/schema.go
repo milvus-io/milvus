@@ -2,9 +2,11 @@ package schemautil
 
 import (
 	"encoding/json"
+	"strconv"
 
 	"github.com/samber/lo"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -223,4 +225,82 @@ func ShallowSchema(s *schemapb.CollectionSchema) *schemapb.CollectionSchema {
 	}
 	copy.ProtoReflect().SetUnknown(s.ProtoReflect().GetUnknown())
 	return copy
+}
+
+// MaterializeFieldCachePolicy copies explicit StructArray and collection defaults
+// to fields that inherit them. It leaves node defaults unresolved.
+func MaterializeFieldCachePolicy(schema *schemapb.CollectionSchema) *schemapb.CollectionSchema {
+	if schema == nil {
+		return nil
+	}
+
+	type policy struct {
+		warmup      string
+		evictable   bool
+		hasEviction bool
+	}
+	properties := schema.GetProperties()
+	var scalar, vector policy
+	scalar.warmup, _ = common.GetWarmupPolicyByKey(common.WarmupScalarFieldKey, properties...)
+	vector.warmup, _ = common.GetWarmupPolicyByKey(common.WarmupVectorFieldKey, properties...)
+	scalar.evictable, scalar.hasEviction = common.GetEvictableByKey(common.EvictableScalarFieldKey, properties...)
+	vector.evictable, vector.hasEviction = common.GetEvictableByKey(common.EvictableVectorFieldKey, properties...)
+	if scalar == (policy{}) && vector == (policy{}) && len(schema.GetStructArrayFields()) == 0 {
+		return schema
+	}
+	resolve := func(field *schemapb.FieldSchema, parent policy) policy {
+		defaults := scalar
+		if typeutil.IsVectorType(field.GetDataType()) {
+			defaults = vector
+		}
+		if parent.warmup != "" {
+			defaults.warmup = parent.warmup
+		}
+		if parent.hasEviction {
+			defaults.evictable, defaults.hasEviction = parent.evictable, true
+		}
+		if _, explicit := common.GetWarmupPolicy(field.GetTypeParams()...); explicit {
+			defaults.warmup = ""
+		}
+		if _, explicit := common.IsEvictableEnabled(field.GetTypeParams()...); explicit {
+			defaults.hasEviction = false
+		}
+		return defaults
+	}
+	visit := func(current *schemapb.CollectionSchema, fn func(*schemapb.FieldSchema, policy)) {
+		for _, field := range current.GetFields() {
+			if field != nil {
+				fn(field, resolve(field, policy{}))
+			}
+		}
+		for _, structField := range current.GetStructArrayFields() {
+			warmup, _ := common.GetWarmupPolicy(structField.GetTypeParams()...)
+			evictable, hasEviction := common.IsEvictableEnabled(structField.GetTypeParams()...)
+			parent := policy{warmup: warmup, evictable: evictable, hasEviction: hasEviction}
+			for _, field := range structField.GetFields() {
+				if field != nil {
+					fn(field, resolve(field, parent))
+				}
+			}
+		}
+	}
+
+	needsMaterialization := false
+	visit(schema, func(_ *schemapb.FieldSchema, defaults policy) {
+		needsMaterialization = needsMaterialization || defaults.warmup != "" || defaults.hasEviction
+	})
+	if !needsMaterialization {
+		return schema
+	}
+
+	materialized := typeutil.Clone(schema)
+	visit(materialized, func(field *schemapb.FieldSchema, defaults policy) {
+		if defaults.warmup != "" {
+			field.TypeParams = append(field.TypeParams, &commonpb.KeyValuePair{Key: common.WarmupKey, Value: defaults.warmup})
+		}
+		if defaults.hasEviction {
+			field.TypeParams = append(field.TypeParams, &commonpb.KeyValuePair{Key: common.EvictableKey, Value: strconv.FormatBool(defaults.evictable)})
+		}
+	})
+	return materialized
 }

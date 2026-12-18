@@ -31,6 +31,7 @@ struct FieldLoadPolicy {
     std::string mmap_dir_path;
     std::string warmup_policy;
     std::string timestamp_warmup_policy;
+    bool support_eviction{true};
 };
 
 // NOTE: field_id can be system field
@@ -47,6 +48,7 @@ struct FieldBinlogInfo {
     std::vector<std::string> insert_files;
     std::vector<int64_t> child_field_ids;
     std::optional<FieldLoadPolicy> load_policy;
+    bool support_eviction{true};
 };
 
 struct LoadFieldDataInfo {

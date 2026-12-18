@@ -41,6 +41,7 @@
 #include "pb/index_cgo_msg.pb.h"
 #include "pb/index_coord.pb.h"
 #include "pb/segcore.pb.h"
+#include "segcore/SegcoreConfig.h"
 #include "segcore/SegmentLoadInfo.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/Types.h"
@@ -447,6 +448,43 @@ TEST_F(SegmentLoadInfoTest, IndexEncryptionSurvivesConversionAndCopies) {
         assigned = converted;
         EXPECT_EQ(assigned.encrypted, expected);
     }
+}
+
+TEST_F(SegmentLoadInfoTest,
+       ConvertFieldIndexInfoResolvesLatestEvictableDefaultAtCreation) {
+    auto& config = SegcoreConfig::default_config();
+    const auto old_scalar_field =
+        config.get_evictable_default(/*is_vector=*/false, /*is_index=*/false);
+    const auto old_vector_field =
+        config.get_evictable_default(/*is_vector=*/true, /*is_index=*/false);
+    const auto old_scalar_index =
+        config.get_evictable_default(/*is_vector=*/false, /*is_index=*/true);
+    const auto old_vector_index =
+        config.get_evictable_default(/*is_vector=*/true, /*is_index=*/true);
+
+    auto* index_info = proto_.mutable_index_infos(0);
+    SegmentLoadInfo info(proto_, schema_);
+
+    config.set_evictable_defaults(true, true, true, false);
+    auto before_refresh = info.ConvertFieldIndexInfoToLoadIndexInfo(
+        index_info, proto_.segmentid(), LoadFieldsFor(schema_));
+    EXPECT_FALSE(before_refresh.support_eviction);
+
+    config.set_evictable_defaults(true, true, true, true);
+    auto after_refresh = info.ConvertFieldIndexInfoToLoadIndexInfo(
+        index_info, proto_.segmentid(), LoadFieldsFor(schema_));
+    EXPECT_TRUE(after_refresh.support_eviction);
+    EXPECT_FALSE(before_refresh.support_eviction);
+
+    auto* explicit_setting = index_info->add_index_params();
+    explicit_setting->set_key(EVICTABLE_KEY);
+    explicit_setting->set_value("false");
+    auto explicit_override = info.ConvertFieldIndexInfoToLoadIndexInfo(
+        index_info, proto_.segmentid(), LoadFieldsFor(schema_));
+    EXPECT_FALSE(explicit_override.support_eviction);
+
+    config.set_evictable_defaults(
+        old_scalar_field, old_vector_field, old_scalar_index, old_vector_index);
 }
 
 TEST_F(SegmentLoadInfoTest, BuildCacheDefersFileAwareResourceEstimate) {
@@ -5535,6 +5573,13 @@ TEST_F(SegmentLoadInfoTest, ExternalInterimGroupsFollowVectorIndexWarmup) {
         for (const auto& group : split_plan.interim_indexes_to_build) {
             EXPECT_EQ(group.size(), 1);
         }
+        auto pinned = schema_proto;
+        auto* setting = pinned.add_properties();
+        setting->set_key("evictable.vectorField");
+        setting->set_value("false");
+        SealedFieldLayout pinned_fields(Schema::ParseFrom(pinned),
+                                        LoadScope({101, 111}, {101, 111}));
+        EXPECT_FALSE(fields->SameVortexLoadPolicy(FieldId(101), pinned_fields));
         // Raw fallback may follow either vector policy on reopen.
         for (const auto* key : {"warmup.vectorIndex", "warmup.vectorField"}) {
             auto changed = schema_proto;

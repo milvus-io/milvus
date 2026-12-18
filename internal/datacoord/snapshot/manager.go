@@ -51,6 +51,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
@@ -1214,7 +1215,7 @@ func (sm *Manager) prepareRestoredIndex(
 		FieldID:         indexInfo.GetFieldID(),
 		IndexID:         indexID,
 		IndexName:       indexInfo.GetIndexName(),
-		TypeParams:      index.DeleteParams(indexInfo.GetTypeParams(), []string{common.MmapEnabledKey, common.WarmupKey}),
+		TypeParams:      index.DeleteParams(indexInfo.GetTypeParams(), indexparams.RuntimeConfigTypeParamKeys()),
 		IndexParams:     indexInfo.GetIndexParams(),
 		CreateTime:      uint64(time.Now().UnixNano()),
 		IsAutoIndex:     indexInfo.GetIsAutoIndex(),

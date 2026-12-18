@@ -257,6 +257,13 @@ class ChunkedColumnGroup {
         return IsLazy() ? CacheWarmupPolicy::CacheWarmupPolicy_Disable
                         : GetMeta()->cache_warmup_policy;
     }
+#ifdef MILVUS_UNIT_TEST
+
+    bool
+    TestSupportEviction() const {
+        return GetMeta()->support_eviction;
+    }
+#endif
 
  private:
     using SlotPtr = std::shared_ptr<CacheSlot<GroupChunk>>;
@@ -520,6 +527,11 @@ class ProxyChunkColumn : public RawColumnBase {
     CacheWarmupPolicy
     TestCacheWarmupPolicy() const {
         return group_->WarmupPolicy();
+    }
+
+    bool
+    TestSupportEviction() const {
+        return group_->TestSupportEviction();
     }
 #endif
 

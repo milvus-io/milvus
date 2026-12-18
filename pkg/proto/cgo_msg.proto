@@ -27,6 +27,7 @@ message LoadIndexInfo {
   int32 current_scalar_index_version = 18;
   index.IndexStorePathVersion index_store_path_version = 19;
   index.IndexEncryptionState encryption_state = 20;
+  bool support_eviction = 21;
 }
 
 message IndexStats {
@@ -90,6 +91,7 @@ message SegmentLoadResources {
   int64 storage_version = 4;
   bool external_collection = 5;
   reserved 6;
+  repeated int64 non_evictable_field_ids = 8;
   bool has_manifest = 7; // Manifest scalar columns remain resident with raw-capable indexes.
 }
 
@@ -105,7 +107,10 @@ message CoreResourceUsage {
   uint64 final_memory_bytes = 1;
   uint64 final_disk_bytes = 2;
   reserved 3, 4, 6 to 8;
-  // Timestamp structures are not evictable; the other costs above are.
+  // Timestamp structures are separate from final field and index costs.
+  // These two subsets of final bytes are fully resident even with tiering.
+  uint64 non_evictable_memory_bytes = 9;
+  uint64 non_evictable_disk_bytes = 10;
   uint64 timestamp_memory_bytes = 5;
 }
 

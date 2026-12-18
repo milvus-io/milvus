@@ -705,8 +705,8 @@ func findScalarAutoIndexDrift(candidates []*model.Index, req *indexpb.CreateInde
 }
 
 func checkParams(ctx context.Context, fieldIndex *model.Index, req *indexpb.CreateIndexRequest) bool {
-	metaTypeParams := DeleteParams(fieldIndex.TypeParams, []string{common.MmapEnabledKey, common.WarmupKey})
-	reqTypeParams := DeleteParams(req.GetTypeParams(), []string{common.MmapEnabledKey, common.WarmupKey})
+	metaTypeParams := DeleteParams(fieldIndex.TypeParams, indexparams.RuntimeConfigTypeParamKeys())
+	reqTypeParams := DeleteParams(req.GetTypeParams(), indexparams.RuntimeConfigTypeParamKeys())
 	if !sameKeyValuePairs(metaTypeParams, reqTypeParams) {
 		return false
 	}
