@@ -903,6 +903,12 @@ func (s *indexTaskSuite) TestPrepareJobRequestUsesNullableStructArrayParentForSu
 			CollectionID: s.collID,
 			PartitionID:  s.partID,
 			NumOfRows:    4,
+			Binlogs: []*datapb.FieldBinlog{
+				{FieldID: s.fieldID, Binlogs: []*datapb.Binlog{{MemorySize: 4096, LogSize: 128}}},
+				{FieldID: s.fieldID + 1, Binlogs: []*datapb.Binlog{{MemorySize: 8192, LogSize: 256}}},
+			},
+			StorageVersion: storage.StorageV3,
+			ManifestPath:   packed.MarshalManifestPath("segment", 7),
 		}},
 		segIndex,
 		[]*commonpb.KeyValuePair{
@@ -912,7 +918,10 @@ func (s *indexTaskSuite) TestPrepareJobRequestUsesNullableStructArrayParentForSu
 		"HNSW",
 	)
 
-	s.NoError(err)
+	s.Require().NoError(err)
+	s.Equal(int64(4096), req.GetFieldSize())
+	s.Equal("root/"+common.SegmentIndexV0Path, req.GetIndexFilePrefix())
+	s.Equal(segIndex.IndexStorePathVersion, req.GetIndexStorePathVersion())
 	s.True(req.GetField().GetNullable())
 	s.False(childField.GetNullable())
 	s.NotSame(childField, req.GetField())

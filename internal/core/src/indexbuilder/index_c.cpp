@@ -9,6 +9,7 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
+#include <arrow/c/bridge.h>
 #include <glog/logging.h>
 #include <string.h>
 #include <exception>
@@ -37,7 +38,9 @@
 #include "index/json_stats/JsonKeyStats.h"
 #include "indexbuilder/IndexCreatorBase.h"
 #include "indexbuilder/IndexFactory.h"
+#include "indexbuilder/ScalarIndexCreator.h"
 #include "indexbuilder/VecIndexCreator.h"
+#include "storage/StatusToErrorCode.h"
 #include "indexbuilder/index_c.h"
 #include "indexbuilder/type_c.h"
 #include "knowhere/binaryset.h"
@@ -244,14 +247,7 @@ configure_file_manager_context(
                                      build_index_info.external_source(),
                                      build_index_info.external_spec());
     }
-    // Widen the per-round read window for index-build manifest reads when
-    // configured. With loon's 32MB default each prefetch round admits a
-    // single 64MB-class row group, so the whole raw-data download degrades
-    // to one S3 range read at a time; a wider window lets one round span
-    // multiple row groups whose column chunks are prefetched in parallel
-    // on the arrow IO thread pool.
-    milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
-        .ApplyIndexBuildReadWindow(*loon_properties);
+    SetReadBatchBytes(*loon_properties, build_index_info.read_batch_bytes());
     file_manager_context.set_loon_ffi_properties(loon_properties);
 
     auto is_milvus_table =
@@ -295,6 +291,10 @@ get_config(std::unique_ptr<milvus::proto::indexcgo::BuildIndexInfo>& info) {
         config[MIN_EFFECTIVE_ROWS_KEY] = info->min_effective_rows();
     }
     config[INDEX_NUM_ROWS_KEY] = info->num_rows();
+    config[INDEX_FIELD_SIZE_KEY] = info->field_size();
+    config[INDEX_READ_BATCH_BYTES_KEY] = info->read_batch_bytes() > 0
+                                             ? info->read_batch_bytes()
+                                             : DEFAULT_FIELD_MAX_MEMORY_LIMIT;
     config[STORAGE_VERSION_KEY] = info->storage_version();
     if (info->storage_version() == STORAGE_V2 ||
         info->storage_version() == STORAGE_V3) {
@@ -451,6 +451,25 @@ CStatus
 LoadIndexData(CIndex index) {
     try {
         static_cast<milvus::indexbuilder::IndexCreatorBase*>(index)->LoadData();
+        return CStatus{Success, ""};
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
+
+CStatus
+BuildTextIndexFromArrow(CIndex index, struct ArrowArrayStream* input) {
+    try {
+        auto* creator = dynamic_cast<indexbuilder::ScalarIndexCreator*>(
+            static_cast<indexbuilder::IndexCreatorBase*>(index));
+        AssertInfo(creator && input && input->release,
+                   "invalid text index input");
+        auto reader = arrow::ImportRecordBatchReader(input);
+        if (!reader.ok()) {
+            ThrowInfo(storage::ArrowStatusToErrorCode(reader.status()),
+                      "Cannot import sorted text: {}",
+                      reader.status().ToString());
+        }
+        creator->BuildText(**reader);
         return CStatus{Success, ""};
     }
     CGO_CATCH_AND_RETURN_CSTATUS

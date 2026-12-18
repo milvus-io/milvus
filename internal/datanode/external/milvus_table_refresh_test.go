@@ -368,7 +368,6 @@ func (s *RefreshExternalCollectionTaskSuite) TestRefreshMilvusTableManifestReuse
 	readRecord, err := reader.ReadNext()
 	s.Require().NoError(err)
 	s.Equal(int64(42), readRecord.Column(0).(*array.Int64).Value(0))
-	readRecord.Release()
 	_, err = reader.ReadNext()
 	s.ErrorIs(err, io.EOF)
 
@@ -1421,7 +1420,6 @@ func (s *RefreshExternalCollectionTaskSuite) TestOrganizeSegments_MilvusTableRep
 				defer reader.Close()
 				got, err := reader.ReadNext()
 				s.Require().NoError(err)
-				defer got.Release()
 				for i, name := range []string{"100", "101", "103"} {
 					s.True(array.Equal(record.Column(arrowSchema.FieldIndices(name)[0]), got.Column(i)), "column %s", name)
 				}

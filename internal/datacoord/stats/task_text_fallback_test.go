@@ -33,27 +33,40 @@ import (
 
 func TestTaskResource_TextFallback(t *testing.T) {
 	paramtable.Init()
-	mt := taskresource.NewFixtureMeta(true)
-	schema := taskresource.FixtureSchema()
-	field := typeutil.GetFieldByID(schema, 102)
-	field.DataType = schemapb.DataType_Text
-	field.TypeParams = []*commonpb.KeyValuePair{{Key: "enable_match", Value: "true"}, {Key: "enable_analyzer", Value: "true"}}
-	taskresource.PutFixtureSchema(mt, schema)
-	taskresource.UpdateFixtureSegment(mt, func(segment *datapb.SegmentInfo) {
-		segment.StorageVersion = storage.StorageV3
-		segment.NumOfRows = 100_000
-		segment.ManifestPath = "unread/manifest/1"
-		segment.Stats = &datapb.Statistics{
-			InsertBinlogSize: 8 << 20,
-			LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{
-				{GroupId: 0, FieldIds: []int64{102}, MemorySize: 8 << 20},
-			}},
-		}
-	})
-	st := newStatsTask(&indexpb.StatsTask{
-		CollectionID: 1, SegmentID: 3, TaskID: 7,
-		SubJobType: indexpb.StatsSubJob_TextIndexJob,
-	}, 1, mt, nil, nil, nil, nil)
-	assert.EqualValues(t, 13_107_200_000, st.GetTaskResource().Memory)
-	assert.EqualValues(t, 13_107_200_000, st.GetTaskResource().Memory)
+	for _, tc := range []struct {
+		name                       string
+		rows, recorded, wantMemory int64
+	}{
+		{"dictionary floor", 1_000, 8 << 20, 1 << 30},
+		{"large recorded input", 1_000, 768 << 20, 1536 << 20},
+		{"unmeasured LOB bodies", 100_000, 8 << 20, 13_107_200_000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mt := taskresource.NewFixtureMeta(false)
+			schema := taskresource.FixtureSchema()
+			field := typeutil.GetFieldByID(schema, 102)
+			field.DataType = schemapb.DataType_Text
+			field.TypeParams = []*commonpb.KeyValuePair{{Key: "enable_match", Value: "true"}, {Key: "enable_analyzer", Value: "true"}}
+			taskresource.PutFixtureSchema(mt, schema)
+			taskresource.UpdateFixtureSegment(mt, func(segment *datapb.SegmentInfo) {
+				segment.StorageVersion = storage.StorageV3
+				segment.NumOfRows = tc.rows
+				segment.ManifestPath = "unread/manifest/1"
+				segment.Stats = &datapb.Statistics{
+					InsertBinlogSize: tc.recorded,
+					LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{
+						{GroupId: 0, FieldIds: []int64{102}, MemorySize: tc.recorded},
+					}},
+				}
+			})
+			st := newStatsTask(&indexpb.StatsTask{
+				CollectionID: 1, SegmentID: 3, TaskID: 7,
+				SubJobType: indexpb.StatsSubJob_TextIndexJob,
+			}, 1, mt, nil, nil, nil, nil)
+			assert.Equal(t, tc.wantMemory, st.GetTaskResource().Memory)
+			assert.Equal(t, tc.wantMemory, st.GetTaskResource().Memory) // cached
+			_, readBasis := taskresource.StatsInputSizes(mt.Segments.GetSegment(3), schema, st.GetSubJobType())
+			assert.Equal(t, tc.recorded, readBasis)
+		})
+	}
 }

@@ -326,10 +326,11 @@ struct TantivyIndexWrapper {
             return;
         }
 
-        if constexpr (std::is_same_v<T, std::string>) {
+        if constexpr (std::is_same_v<T, std::string> ||
+                      std::is_same_v<T, std::string_view>) {
             // TODO: not very efficient, a lot of overhead due to rust-ffi call.
             for (uintptr_t i = 0; i < len; i++) {
-                const auto& s = static_cast<const std::string*>(array)[i];
+                const auto& s = array[i];
                 auto res = RustResultWrapper(tantivy_index_add_string(
                     writer_,
                     reinterpret_cast<const uint8_t*>(s.data()),

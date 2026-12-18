@@ -270,17 +270,17 @@ func classifyStorageV3Err(err error) error {
 // The returned WriterOutput is owned by the caller and must be Destroy'd
 // after the surrounding commit (success or failure).
 func (bw *BulkPackWriterV3) writeInserts(ctx context.Context, pack *SyncPack, basePath string) (logs map[int64]*datapb.FieldBinlog, files packed.WriterOutput, err error) {
-	if len(pack.insertData) == 0 {
+	if !pack.hasInserts() {
 		return make(map[int64]*datapb.FieldBinlog), nil, nil
 	}
 
-	rec, err := bw.serializeBinlog(ctx, pack)
+	records, err := bw.serializeBinlog(ctx, pack)
 	if err != nil {
 		return nil, nil, err
 	}
-	defer rec.Release()
+	defer records.release()
 
-	tsFrom, tsTo := bw.getTsRange(rec)
+	tsFrom, tsTo := records.tsRange()
 	if pack.pluginContext == nil {
 		if ez := hookutil.GetEzByCollProperties(bw.schema.GetProperties(), pack.collectionID); ez != nil && !hookutil.IsClusterEncryptionEnabled() {
 			return nil, nil, retry.Unrecoverable(merr.WrapErrServiceUnavailable(fmt.Sprintf("cipher plugin is not enabled for ezID=%d, collectionID=%d", ez.EzID, ez.CollectionID)))
@@ -329,27 +329,18 @@ func (bw *BulkPackWriterV3) writeInserts(ctx context.Context, pack *SyncPack, ba
 		}
 	}()
 
-	if err = w.Write(rec); err != nil {
-		mlog.Warn(ctx, "failed to write inserts",
-			mlog.FieldCollectionID(pack.collectionID),
-			mlog.FieldSegmentID(pack.segmentID),
-			mlog.Err(err))
-		return nil, nil, err
+	for _, rec := range records {
+		if err = w.Write(rec); err != nil {
+			mlog.Warn(ctx, "failed to write inserts",
+				mlog.FieldCollectionID(pack.collectionID),
+				mlog.FieldSegmentID(pack.segmentID),
+				mlog.Err(err))
+			return nil, nil, err
+		}
 	}
-
 	closeAttempted = true
 	if files, err = w.Close(); err != nil {
 		return nil, nil, err
-	}
-
-	getFieldNullCounts := func(columnGroup storagecommon.ColumnGroup) map[int64]int64 {
-		result := make(map[int64]int64, len(columnGroup.Fields))
-		for _, fieldID := range columnGroup.Fields {
-			if col := rec.Column(fieldID); col != nil {
-				result[fieldID] = int64(col.NullN())
-			}
-		}
-		return result
 	}
 
 	logs = buildV3ColumnGroupFieldBinlogs(
@@ -361,18 +352,17 @@ func (bw *BulkPackWriterV3) writeInserts(ctx context.Context, pack *SyncPack, ba
 		func(columnGroupID int64) int64 { return int64(w.GetColumnGroupWrittenUncompressed(columnGroupID)) },
 		nil,
 		w.GetWrittenPaths,
-		getFieldNullCounts,
+		records.nullCounts,
 	)
-	setFieldValidElementCounts(logs, bw.columnGroups, bw.schema, rec)
+	setFieldValidElementCounts(logs, bw.columnGroups, records.validElements(bw.schema))
 	return logs, files, nil
 }
 
 // setFieldValidElementCounts records the valid element counts of the
-// VectorArray fields of rec on the binlog of each column group.
+// VectorArray fields on the binlog of each column group.
 func setFieldValidElementCounts(logs map[int64]*datapb.FieldBinlog, columnGroups []storagecommon.ColumnGroup,
-	schema *schemapb.CollectionSchema, rec storage.Record,
+	counts map[int64]int64,
 ) {
-	counts, _ := storage.CollectVectorArrayValidElements(schema, rec, nil, nil)
 	if len(counts) == 0 {
 		return
 	}
@@ -531,7 +521,7 @@ func (bw *BulkPackWriterV3) hasExistingManifest() bool {
 // returns the resulting StatEntry list. The caller folds the entries into
 // a ManifestUpdates that commits atomically with inserts / delta / bm25.
 func (bw *BulkPackWriterV3) writeStats(ctx context.Context, pack *SyncPack, basePath string) ([]packed.StatEntry, error) {
-	if len(pack.insertData) == 0 {
+	if !pack.hasInserts() {
 		return nil, nil
 	}
 

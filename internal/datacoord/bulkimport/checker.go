@@ -308,7 +308,7 @@ func (c *Checker) CheckPendingJob(job ImportJob) {
 	}
 	fileGroups := groupPreImportFiles(lacks, Params.DataCoordCfg.FilesPerPreImportTask.GetAsInt())
 
-	newTasks, err := NewPreImportTasks(fileGroups, job, c.alloc, c.importMeta)
+	newTasks, err := NewPreImportTasks(fileGroups, job, c.alloc, c.importMeta, GetSegmentMaxSize(job, c.IndexMeta))
 	if err != nil {
 		log.Warn(c.ctx, "new preimport tasks failed", mlog.Err(err))
 		return
@@ -476,7 +476,7 @@ func (c *Checker) createImportTasks(job ImportJob, preimports []ImportTask, upda
 		return
 	}
 
-	segmentMaxSize := GetSegmentMaxSize(job, c.IndexMeta)
+	segmentMaxSize := int(GetSegmentMaxSize(job, c.IndexMeta))
 	groups := RegroupImportFiles(job, lacks, segmentMaxSize)
 	newTasks, err := NewImportTasks(groups, job, c.alloc, c.Meta, c.importMeta, segmentMaxSize)
 	if err != nil {
@@ -721,9 +721,10 @@ func (c *Checker) CheckSortingJob(job ImportJob) {
 		doneCnt = 0
 	)
 	tasks := c.importMeta.GetTaskByJob(c.ctx, job.GetJobID(), WithType(ImportTaskType))
-	for _, task := range tasks {
-		originSegmentIDs := task.(*Task).GetSegmentIDs()
-		sortSegmentIDs := task.(*Task).GetSortedSegmentIDs()
+	for _, importTask := range tasks {
+		task := importTask.(*Task)
+		originSegmentIDs := task.GetSegmentIDs()
+		sortSegmentIDs := task.GetSortedSegmentIDs()
 		taskCnt += len(originSegmentIDs)
 		for i, originSegmentID := range originSegmentIDs {
 			logger := mlog.With(WrapTaskLog(task, mlog.Int64("origin", originSegmentID), mlog.Int64("target", sortSegmentIDs[i]))...)
