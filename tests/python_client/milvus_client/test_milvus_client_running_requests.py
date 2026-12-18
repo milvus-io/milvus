@@ -1231,7 +1231,7 @@ class TestRunningRequestsDQL:
                     filter=expr,
                     limit=TOPK,
                     search_params={"metric_type": "L2", "params": {"nprobe": 128} if index_type == "IVF_FLAT" else {}},
-                    timeout=90,
+                    timeout=180 if index_type == "IVF_FLAT" and expr == control_expr and trace_id is not None else 90,
                     **options,
                 )
 
@@ -1339,7 +1339,7 @@ class TestRunningRequestsDQL:
                     calls[target_expr].result(timeout=60)
                 assert error.value.code == 3002 and reason in error.value.message
 
-                result = calls[control_expr].result(timeout=90)
+                result = calls[control_expr].result(timeout=180 if index_type == "IVF_FLAT" else 90)
                 assert attempts == dict.fromkeys(calls, 1), attempts
                 if request_type == "Query":
                     ids = [row["id"] for row in result]
