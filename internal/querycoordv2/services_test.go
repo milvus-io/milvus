@@ -2133,12 +2133,10 @@ func (suite *ServiceSuite) TestHandleNodeUp() {
 	suite.taskScheduler.EXPECT().AddExecutor(mock.Anything)
 	suite.distController.EXPECT().StartDistInstance(mock.Anything, mock.Anything)
 
-	suite.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
-		NodeID:   111,
-		Address:  "localhost",
-		Hostname: "localhost",
-	}))
-	server.handleNodeUp(111)
+	server.handleSessionEvent(&sessionutil.SessionEvent{
+		EventType: sessionutil.SessionAddEvent,
+		Session:   createTestSession(111, "localhost:21123", false),
+	})
 	// wait for async update by observer
 	suite.Eventually(func() bool {
 		nodes := suite.server.meta.ReplicaManager.Get(ctx, 1).GetNodes()

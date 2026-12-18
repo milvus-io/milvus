@@ -105,6 +105,7 @@ func (ob *ResourceObserver) schedule(ctx context.Context) {
 		case req := <-ob.requests:
 			req.done <- ob.manager.SetNodeSuspended(ctx, req.node, req.suspend)
 		case <-listener.WaitChan():
+			listener.Sync()
 		case <-time.After(params.Params.QueryCoordCfg.CheckResourceGroupInterval.GetAsDuration(time.Second)):
 		}
 		if ctx.Err() == nil {
