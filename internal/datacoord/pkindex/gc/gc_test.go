@@ -33,8 +33,10 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 )
 
-const testRoot = "files"
-const testIndexID int64 = 2
+const (
+	testRoot          = "files"
+	testIndexID int64 = 2
+)
 
 var testConfig = Config{Interval: time.Minute, Grace: time.Hour, RetainVersions: 2, RetainDuration: time.Hour}
 

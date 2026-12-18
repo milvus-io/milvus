@@ -173,7 +173,9 @@ func (impl *shardInterceptor) handleDropCollection(ctx context.Context, msg mess
 		return msgID, err
 	}
 	impl.shardManager.DropCollection(message.MustAsImmutableDropCollectionMessageV1(msg.IntoImmutableMessage(msgID)))
-	impl.pkIndex.onDropIndexAppended(dropCollectionMessage.VChannel(), nil, msg.TimeTick())
+	if impl.pkIndex != nil {
+		impl.pkIndex.onDropIndexAppended(dropCollectionMessage.VChannel(), nil, msg.TimeTick())
+	}
 	function.GetManager().Release(dropCollectionMessage.Header().GetCollectionId(), WALFunctionRunnerKey(dropCollectionMessage.VChannel()))
 	return msgID, nil
 }
