@@ -69,10 +69,16 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 		mlog.Duration("prepare duration", dt.tr.RecordSpan()))
 
 	var maxTS uint64
-	for _, wave := range splitMessagesIntoWaves(msgs) {
+	for i, wave := range splitMessagesIntoWaves(msgs) {
 		resp := streaming.WAL().AppendMessages(ctx, wave...)
 		if err := unwrapStreamingMutationError(resp, wave); err != nil {
-			mlog.Warn(ctx, "append messages to wal failed", mlog.Err(err))
+			mlog.Warn(ctx, "append messages to wal failed", mlog.Int("wave", i), mlog.Err(err))
+			if i > 0 && merr.IsRetryableErr(err) {
+				// Earlier waves are already persisted; project retryable errors to
+				// non-retriable ErrServiceWriteOutcomeUnknown so SDK interceptors do
+				// not silently replay the entire Delete request.
+				return merr.Wrapf(merr.ErrServiceWriteOutcomeUnknown, "delete wave=%d failed after earlier waves committed", i)
+			}
 			return err
 		}
 		maxTS = max(maxTS, resp.MaxTimeTick())
