@@ -76,4 +76,9 @@ MakeScalarBuildInputMaterializer(DataType source_type,
                                  const index::IndexFamily& family,
                                  const index::BuildParams& params);
 
+// StructElementOffsets uses int32 coordinates and Tantivy reserves INT32_MAX.
+// Count logical slots, including nulls, across all batches of one segment.
+void
+AddNestedElementCount(size_t& count, size_t slots);
+
 }  // namespace milvus::indexbuilder
