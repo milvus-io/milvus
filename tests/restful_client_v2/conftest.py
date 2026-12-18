@@ -63,7 +63,7 @@ def ensure_pymilvus_connection():
         if active is not None:
             connections.remove_connection("default")
             active = None
-        connections.connect(uri=endpoint, token=token)
+        connections.connect(alias="default", uri=endpoint, token=token)
         active = (endpoint, token)
 
     yield ensure
