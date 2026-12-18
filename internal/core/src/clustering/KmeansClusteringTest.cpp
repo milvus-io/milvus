@@ -27,6 +27,7 @@
 #include "storage/InsertData.h"
 #include "storage/loon_ffi/util.h"
 #include "clustering/KmeansClustering.h"
+#include "clustering/analyze_c.h"
 #include "storage/LocalChunkManagerSingleton.h"
 #include "test_utils/Constants.h"
 #include "test_utils/ManifestTestUtil.h"
@@ -458,10 +459,27 @@ TEST(KmeansClusteringTest, ReadFromManifestStorageV3) {
     ASSERT_TRUE(parsed.ParseFromString(info.SerializeAsString()));
     job->Run<float>(parsed);
 
-    auto meta = job->GetClusteringResultMeta();
+    const auto& meta = job->GetClusteringResultMeta();
     ASSERT_FALSE(meta.centroid_path.empty());
     ASSERT_GT(meta.centroid_file_size, 0);
     ASSERT_EQ(meta.id_mappings.size(), size_t(1));
+
+    // Go copies the strings after this call. Both pointers must still
+    // refer to the job's own storage when the C wrapper returns.
+    const char* centroid_data = nullptr;
+    const char* mapping_data = nullptr;
+    int64_t centroid_size = 0;
+    int64_t mapping_size = 0;
+    auto status = GetAnalyzeResultMeta(job.get(),
+                                       &centroid_data,
+                                       &centroid_size,
+                                       &mapping_data,
+                                       &mapping_size);
+    ASSERT_EQ(status.error_code, Success);
+    ASSERT_EQ(centroid_data, meta.centroid_path.data());
+    ASSERT_EQ(mapping_data, meta.id_mappings.begin()->first.data());
+    ASSERT_EQ(centroid_size, meta.centroid_file_size);
+    ASSERT_EQ(mapping_size, meta.id_mappings.begin()->second);
 
     // Centroids must describe real data pulled through the manifest.
     std::string centroid_path = meta.centroid_path;

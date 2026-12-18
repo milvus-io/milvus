@@ -655,7 +655,6 @@ SetReadBatchBytes(milvus_storage::api::Properties& properties, int64_t bytes) {
 std::shared_ptr<milvus_storage::api::Properties>
 MakeScanProperties(const milvus_storage::api::Properties& properties) {
     auto result = std::make_shared<milvus_storage::api::Properties>(properties);
-    result->try_emplace(PROPERTY_READER_PARQUET_PREBUFFER_LAZY, false);
     result->try_emplace(PROPERTY_READER_ASYNC_TASK_SPLIT_STRATEGY,
                         std::string("bytes"));
     return result;

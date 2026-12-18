@@ -19,16 +19,17 @@ package importv2
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/milvus-io/milvus/internal/datanode/taskcost"
 	"github.com/milvus-io/milvus/internal/flushcommon/metacache"
 	"github.com/milvus-io/milvus/internal/flushcommon/syncmgr"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 // Files may route to the same segment. Serialize selection materialization
@@ -41,19 +42,19 @@ type segmentWriter struct {
 }
 
 type importOutputs struct {
-	ctx          context.Context
-	cancel       context.CancelCauseFunc
-	spill        storage.OutputSpill
-	replayBuffer int64
-	writers      map[int64]*segmentWriter
-	segments     []*datapb.ImportRequestSegment
-	syncMgr      syncmgr.SyncManager
-	cm           storage.ChunkManager
-	build        func(*datapb.ImportRequestSegment, storage.OutputBatch) (*syncmgr.SyncTask, error)
+	ctx      context.Context
+	cancel   context.CancelCauseFunc
+	spill    storage.OutputSpill
+	plan     taskcost.WriterPlan
+	writers  map[int64]*segmentWriter
+	segments []*datapb.ImportRequestSegment
+	syncMgr  syncmgr.SyncManager
+	cm       storage.ChunkManager
+	build    func(*datapb.ImportRequestSegment, storage.OutputBatch) (*syncmgr.SyncTask, error)
 }
 
 func newImportOutputs(ctx context.Context, req *datapb.ImportRequest, budget taskcost.Budget,
-	mgr syncmgr.SyncManager, cm storage.ChunkManager,
+	mgr syncmgr.SyncManager, cm storage.ChunkManager, cipher hookutil.ImportCipherContext,
 	build func(*datapb.ImportRequestSegment, storage.OutputBatch) (*syncmgr.SyncTask, error),
 ) *importOutputs {
 	// Several files can feed one segment, and a channel/partition pair
@@ -66,18 +67,21 @@ func newImportOutputs(ctx context.Context, req *datapb.ImportRequest, budget tas
 	for _, segment := range req.GetRequestSegments() {
 		writers[segment.GetSegmentID()] = &segmentWriter{segment: segment}
 	}
-	fragmentSize := paramtable.Get().DataCoordCfg.ImportFragmentSizeInMB.GetAsInt64() << 20
+	plan := budget.Writers(count, false)
 	ctx, cancel := context.WithCancelCause(ctx)
 	return &importOutputs{
-		ctx:          ctx,
-		cancel:       cancel,
-		writers:      writers,
-		segments:     req.GetRequestSegments(),
-		spill:        storage.OutputSpill{Share: budget.WriteBufferBytes(count), ReplayBatch: budget.ImportReplayBatchBytes(fragmentSize)},
-		replayBuffer: budget.WriteBufferBytes(1),
-		syncMgr:      mgr,
-		cm:           cm,
-		build:        build,
+		ctx:      ctx,
+		cancel:   cancel,
+		writers:  writers,
+		segments: req.GetRequestSegments(),
+		spill: storage.OutputSpill{
+			Share:     plan.Share,
+			Encrypted: cipher.Source != nil || cipher.Target != nil,
+		},
+		plan:    plan,
+		syncMgr: mgr,
+		cm:      cm,
+		build:   build,
 	}
 }
 
@@ -97,35 +101,36 @@ func (o *importOutputs) append(id, size int64, gather func() (storage.Record, er
 }
 
 func (o *importOutputs) sender(w *segmentWriter) func(storage.OutputBatch) error {
-	return func(batch storage.OutputBatch) error {
-		return o.submit(&w.commits, w.segment, batch, o.spill.Share)
+	if o.plan.Stage {
+		return nil
 	}
-}
-
-func (o *importOutputs) submit(commits *storage.OutputCommits[*syncmgr.SyncTask], segment *datapb.ImportRequestSegment,
-	batch storage.OutputBatch, bufferSize int64,
-) error {
-	return commits.Seal(func() (task *syncmgr.SyncTask, err error) {
-		defer batch.Release()
-		defer func() {
+	return func(batch storage.OutputBatch) error {
+		return w.commits.Seal(func() (*syncmgr.SyncTask, error) {
+			defer batch.Release()
+			task, err := o.write(o.ctx, w.segment, batch)
 			if err != nil {
 				o.cancel(err)
 			}
-		}()
-		if err := o.ctx.Err(); err != nil {
-			return nil, err
-		}
-		task, err = o.build(segment, batch)
-		if err != nil {
-			return nil, err
-		}
-		task.WithWriteBufferSize(bufferSize)
-		future, err := o.syncMgr.SyncDataWithChunkManager(o.ctx, task, o.cm)
-		if err != nil {
-			return nil, err
-		}
-		return task, future.Err()
-	})
+			return task, err
+		})
+	}
+}
+
+// The caller owns the batch until the sync finishes, including during replay.
+func (o *importOutputs) write(ctx context.Context, segment *datapb.ImportRequestSegment, batch storage.OutputBatch) (*syncmgr.SyncTask, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	task, err := o.build(segment, batch)
+	if err != nil {
+		return nil, err
+	}
+	task.WithWriteBufferSize(o.plan.Share)
+	future, err := o.syncMgr.SyncDataWithChunkManager(ctx, task, o.cm)
+	if err != nil {
+		return nil, err
+	}
+	return task, future.Err()
 }
 
 // Join outside the reader pool. Only the last file can know which segments
@@ -162,18 +167,23 @@ func (o *importOutputs) finish(readers []*conc.Future[any], manager TaskManager,
 
 func (o *importOutputs) drain(err error) ([]*syncmgr.SyncTask, error) {
 	defer o.spill.Close()
-	buffers := make([]*storage.OutputBuffer, len(o.segments))
-	for i, segment := range o.segments {
+	for _, segment := range o.segments {
 		w := o.writers[segment.GetSegmentID()]
-		buffers[i] = &w.buffer
 		if err == nil {
-			err = w.buffer.Flush(&o.spill, o.sender(w))
+			// A tail spill can fail before submit. Stop sibling retries before
+			// waiting for them and preserve the first failure as the cause.
+			if err = w.buffer.Flush(&o.spill, o.sender(w)); err != nil {
+				o.cancel(err)
+			}
 		}
 		w.buffer.Release()
 	}
+	if err == nil && o.plan.Stage {
+		return o.replay()
+	}
 	var writes []*syncmgr.SyncTask
-	for _, w := range o.writers {
-		tasks, writeErr := w.commits.Wait()
+	for _, segment := range o.segments {
+		tasks, writeErr := o.writers[segment.GetSegmentID()].commits.Wait()
 		if err == nil {
 			err = writeErr
 		}
@@ -182,12 +192,32 @@ func (o *importOutputs) drain(err error) ([]*syncmgr.SyncTask, error) {
 	if err != nil {
 		return nil, err
 	}
-	tasks, err := storage.ReplayOutputs(o.ctx, &o.spill, buffers,
-		func(commits *storage.OutputCommits[*syncmgr.SyncTask], i int, batch storage.OutputBatch) error {
-			return o.submit(commits, o.segments[i], batch, o.replayBuffer)
-		})
+	return writes, nil
+}
+
+func (o *importOutputs) replay() ([]*syncmgr.SyncTask, error) {
+	// Each writer owns one segment through its last sync. Publish in request order.
+	writes := make([][]*syncmgr.SyncTask, len(o.segments))
+	err := o.spill.ReplayWriters(o.ctx, o.plan.ReplayConcurrency(0), func(replay *storage.OutputReplay) error {
+		for i, segment := range o.segments {
+			w := o.writers[segment.GetSegmentID()]
+			if err := replay.Submit(func(ctx context.Context) error {
+				return replay.ForEach(&w.buffer, func(batch storage.OutputBatch) error {
+					task, err := o.write(ctx, segment, batch)
+					if err != nil {
+						return err
+					}
+					writes[i] = append(writes[i], task)
+					return nil
+				})
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	return append(writes, tasks...), nil
+	return slices.Concat(writes...), nil
 }

@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 
 	"github.com/apache/arrow/go/v17/arrow"
@@ -38,16 +39,17 @@ func importV3MergeLocalDir(jobID, taskID, runID int64, segmentIndex int) string 
 // on local disk. It satisfies the same surface the object-store packed writer
 // exposes to the merge factory, so the hierarchical merge is backend-agnostic.
 type localFragmentWriter struct {
-	file   *os.File
-	iw     *ipc.Writer
-	schema *arrow.Schema
-	fields []*schemapb.FieldSchema
-	rowNum int64
+	file      *os.File
+	iw        *ipc.Writer
+	schema    *arrow.Schema
+	fields    []*schemapb.FieldSchema
+	rowNum    int64
+	readBytes int64
 }
 
 var _ importV3PackedRecordWriter = (*localFragmentWriter)(nil)
 
-func newLocalFragmentWriter(path string, schema *schemapb.CollectionSchema) (*localFragmentWriter, error) {
+func newLocalFragmentWriter(path string, schema *schemapb.CollectionSchema, readBytes int64) (*localFragmentWriter, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, merr.Wrapf(err, "create import v3 merge intermediate directory")
 	}
@@ -61,10 +63,11 @@ func newLocalFragmentWriter(path string, schema *schemapb.CollectionSchema) (*lo
 		return nil, err
 	}
 	return &localFragmentWriter{
-		file:   file,
-		iw:     ipc.NewWriter(file, ipc.WithSchema(arrowSchema)),
-		schema: arrowSchema,
-		fields: typeutil.GetAllFieldSchemas(schema),
+		file:      file,
+		readBytes: readBytes,
+		iw:        ipc.NewWriter(file, ipc.WithSchema(arrowSchema)),
+		schema:    arrowSchema,
+		fields:    typeutil.GetAllFieldSchemas(schema),
 	}, nil
 }
 
@@ -75,10 +78,29 @@ func (w *localFragmentWriter) Write(r storage.Record) error {
 	}
 	rec := array.NewRecord(w.schema, arrays, int64(r.Len()))
 	defer rec.Release()
-	w.rowNum += int64(r.Len())
-	if err := w.iw.Write(rec); err != nil {
-		return merr.Wrapf(err, "write import v3 merge intermediate")
+	// The next merge reads an entire IPC message for each open run.
+	// Slice here while the write batch is already live. Slicing after
+	// decoding would keep the full message in every reader.
+	for start := int64(0); start < rec.NumRows(); {
+		n := sort.Search(int(rec.NumRows()-start), func(i int) bool {
+			var size uint64
+			for _, col := range arrays {
+				data := array.NewSliceData(col.Data(), start, start+int64(i)+1)
+				size += storage.ActualSizeInBytes(data)
+				data.Release()
+			}
+			return size > uint64(w.readBytes)
+		})
+		end := start + int64(max(1, n))
+		piece := rec.NewSlice(start, end)
+		err := w.iw.Write(piece)
+		piece.Release()
+		if err != nil {
+			return merr.Wrapf(err, "write import v3 merge intermediate")
+		}
+		start = end
 	}
+	w.rowNum += rec.NumRows()
 	return nil
 }
 

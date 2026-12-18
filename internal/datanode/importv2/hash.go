@@ -50,6 +50,12 @@ func NewRowBatch(schema *schemapb.CollectionSchema, data *storage.InsertData) *R
 // Select returns a prefix in source order without copying the source. One
 // indivisible row always makes progress, even at the end of a fragment.
 func (b *RowBatch) Select(rows []int, limit int64) ([]int, int64) {
+	return b.SelectWithSizes(rows, limit, nil)
+}
+
+// SelectWithSizes reports logical widths of the selected rows without
+// gathering them or walking their fields a second time.
+func (b *RowBatch) SelectWithSizes(rows []int, limit int64, visit func(int64)) ([]int, int64) {
 	var size int64
 	for i, row := range rows {
 		var width int64
@@ -61,6 +67,9 @@ func (b *RowBatch) Select(rows []int, limit int64) ([]int, int64) {
 		}
 		if i > 0 && size+width > limit {
 			return rows[:i], size
+		}
+		if visit != nil {
+			visit(width)
 		}
 		size += width
 	}

@@ -96,7 +96,7 @@ func sourceFromValues(id string, values ...int64) Source {
 }
 
 func TestMergeExecutorRejectsInvalidFanIn(t *testing.T) {
-	executor := &MergeExecutor{FanIn: 1, BatchSize: 1, Schema: testSchema(), Intermediate: func(context.Context, int, int) (storage.RecordWriter, func(int64) (Source, error), error) {
+	executor := &MergeExecutor{FanIn: 1, BatchSize: 1, Schema: testSchema(), Intermediate: func(context.Context, int, int, int) (storage.RecordWriter, func(int64) (Source, error), error) {
 		return &testWriter{}, func(int64) (Source, error) { return Source{}, nil }, nil
 	}}
 	_, err := executor.Execute(context.Background(), nil, func(context.Context) (storage.RecordWriter, error) {
@@ -163,7 +163,12 @@ func TestMergeExecutorHierarchicalFanInBoundaries(t *testing.T) {
 				BatchSize:  1024,
 				Schema:     testSchema(),
 				SortFields: []int64{100},
-				Intermediate: func(_ context.Context, round, group int) (storage.RecordWriter, func(int64) (Source, error), error) {
+				Intermediate: func(_ context.Context, round, group, nextReaders int) (storage.RecordWriter, func(int64) (Source, error), error) {
+					if round == 0 {
+						require.Equal(t, min(16, (numInputs+15)/16), nextReaders)
+					} else {
+						require.Equal(t, 2, nextReaders)
+					}
 					writer := &testWriter{}
 					return writer, func(rows int64) (Source, error) {
 						key := fmt.Sprintf("r%d-g%d", round, group)
@@ -189,13 +194,13 @@ func TestMergeIntermediateUsesWriteBudget(t *testing.T) {
 	executor := &MergeExecutor{
 		FanIn: 2, BatchSize: 1024,
 		Schema: testSchema(), SortFields: []int64{100},
-		Intermediate: func(context.Context, int, int) (storage.RecordWriter, func(int64) (Source, error), error) {
+		Intermediate: func(context.Context, int, int, int) (storage.RecordWriter, func(int64) (Source, error), error) {
 			return intermediate, func(int64) (Source, error) {
 				return sourceFromValues("merged", intermediate.values...), nil
 			}, nil
 		},
 	}
-	_, err := executor.mergeIntermediate(t.Context(), 0, 0, []Source{sourceFromValues("a", 1, 3), sourceFromValues("b", 2, 4)})
+	_, err := executor.mergeIntermediate(t.Context(), 0, 0, 2, []Source{sourceFromValues("a", 1, 3), sourceFromValues("b", 2, 4)})
 	require.NoError(t, err)
 	require.Equal(t, []int64{1, 2, 3, 4}, intermediate.values)
 	require.Equal(t, 1, intermediate.batches)

@@ -970,7 +970,9 @@ func TestHashDataBySchemaElementNullableAndNestedStructSubfields(t *testing.T) {
 		Data: &schemapb.ScalarField_ArrayData{ArrayData: &schemapb.ArrayArray{
 			ElementType: schemapb.DataType_Int64,
 			Data: []*schemapb.ScalarField{
-				scalar, nil, {Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{}}},
+				scalar,
+				{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{}}},
+				{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{}}},
 			},
 		}},
 		ValidData: []bool{true, false, true},
@@ -989,7 +991,14 @@ func TestHashDataBySchemaElementNullableAndNestedStructSubfields(t *testing.T) {
 			FieldID: 110, Name: "items", Nullable: true,
 			Fields: []*schemapb.FieldSchema{
 				{FieldID: 111, Name: "items.scalar", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64, Nullable: true, ElementNullable: true},
-				{FieldID: 112, Name: "items.nested", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Array, Nullable: true, ElementNullable: true},
+				{
+					FieldID: 112, Name: "items.nested", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Array, Nullable: true, ElementNullable: true,
+					TypeSchema: &schemapb.TypeSchema{Nullable: true, Kind: &schemapb.TypeSchema_ArrayElement{
+						ArrayElement: &schemapb.TypeSchema{Nullable: true, Kind: &schemapb.TypeSchema_ArrayElement{
+							ArrayElement: &schemapb.TypeSchema{Nullable: true, Kind: &schemapb.TypeSchema_LeafType{LeafType: schemapb.DataType_Int64}},
+						}},
+					}},
+				},
 				{FieldID: 113, Name: "items.vector", DataType: schemapb.DataType_ArrayOfVector, ElementType: schemapb.DataType_FloatVector, Nullable: true, ElementNullable: true, TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "2"}}},
 			},
 		}},

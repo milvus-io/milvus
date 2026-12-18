@@ -32,11 +32,11 @@ func (w *reshardSortedWriter) GetWrittenRowNum() int64 { return int64(len(w.valu
 
 func (w *reshardSortedWriter) GetWrittenPaths(typeutil.UniqueID) string { return w.path }
 
-func TestReshardReplaySharesOneOutputAcrossBuckets(t *testing.T) {
+func TestReshardReplayPreservesBucketShare(t *testing.T) {
 	initReshardPipelineParams(t)
 	fix := newReshardPipelineFixture()
 	fix.schema = testSchema()
-	plan := fix.plan(nil, 128)
+	plan := fix.plan(nil, 112)
 	for i := 1; i < 16; i++ {
 		plan.PartitionIds = append(plan.PartitionIds, int64(10+i))
 	}
@@ -44,12 +44,10 @@ func TestReshardReplaySharesOneOutputAcrossBuckets(t *testing.T) {
 	req.ReadBasisBytes = 1024
 	policy, err := getReshardPolicy(req, plan, 0)
 	require.NoError(t, err)
-	require.EqualValues(t, 32, policy.write.bufferSize)
-	require.EqualValues(t, 128, policy.write.replayBatchSize)
-	require.EqualValues(t, 512, policy.replayBufferSize)
+	require.EqualValues(t, 32, policy.write.writers.Share)
+	require.True(t, policy.write.writers.Stage)
+	require.Equal(t, 1, policy.write.writers.ReplayConcurrency(112))
 
-	// Only bucket 0 writes directly. All other writes share the replay
-	// handoff. Keep the real IPC, sort, writer close and row validation.
 	var sizes []int64
 	var outputs []*reshardSortedWriter
 	patch := mockey.Mock(newImportV3PackedRecordWriter).To(
@@ -71,38 +69,38 @@ func TestReshardReplaySharesOneOutputAcrossBuckets(t *testing.T) {
 		for i := range rows {
 			rows[i] = i
 		}
-		require.NoError(t, w.buckets[partition].append(w, 0, partition, src, rows))
+		require.NoError(t, w.buckets[partition].append(w, src, rows))
 	}
-	// Two 16-byte rows fill a share. Only a third row forces a spill.
+	// An exact fit goes to disk without opening a fragment writer.
 	appendRows(0, 11, 10)
 	appendRows(1, 8)
 	appendRows(1, 4)
-	require.NoDirExists(t, storage.OutputSpillRoot())
-	appendRows(1, 6, 2, 7)
 	require.DirExists(t, storage.OutputSpillRoot())
+	require.Empty(t, sizes)
+	appendRows(1, 6, 2, 7)
 	appendRows(2, 30, 32, 31)
+	// The 112-byte target splits the record containing keys 1 and 5.
 	appendRows(1, 3, 1, 5, 9)
 	for i := range w.buckets {
-		require.NoError(t, w.buckets[i].flush(w, 0, i))
+		require.NoError(t, w.buckets[i].Flush(&w.spill, nil))
 		require.Empty(t, w.buckets[i].Records)
 	}
-	require.NoError(t, w.wait())
-	require.Equal(t, []int64{32}, sizes)
-	require.NoError(t, w.replay(policy.replayBufferSize))
-	require.Equal(t, []int64{32, 512, 512, 512}, sizes)
+	require.Empty(t, sizes)
+	require.NoError(t, w.replay())
+	require.Equal(t, []int64{32, 32, 32, 32}, sizes)
 	require.Equal(t, []int64{10, 11}, outputs[0].values)
-	require.Equal(t, []int64{1, 2, 3, 4, 5, 6, 7, 8}, outputs[1].values)
-	require.Equal(t, []int64{9}, outputs[2].values)
+	require.Equal(t, []int64{1, 2, 3, 4, 6, 7, 8}, outputs[1].values)
+	require.Equal(t, []int64{5, 9}, outputs[2].values)
 	require.Equal(t, []int64{30, 31, 32}, outputs[3].values)
-	require.Len(t, w.outcomes(), 4)
-	for i, result := range w.outcomes() {
+	require.Len(t, w.flushed, 4)
+	for i, result := range w.flushed {
 		require.EqualValues(t, i, result.descriptor.GetSeq())
 		require.Equal(t, []int64{10, 11, 11, 12}[i], result.descriptor.GetPartitionId())
 		require.EqualValues(t, len(outputs[i].values)*16, result.descriptor.GetLogicalBytes())
 	}
 }
 
-func TestReshardReplayRespectsReadBatchAndCleansUp(t *testing.T) {
+func TestReshardReplayUsesFragmentTargetAndCleansUp(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		writeErr error
@@ -118,8 +116,8 @@ func TestReshardReplayRespectsReadBatchAndCleansUp(t *testing.T) {
 			plan.Vchannels = []string{"a", "b", "c", "d"}
 			req := fix.request(plan, 1)
 			req.ReadBasisBytes = 1024
-			// Equal keys route all 33 rows to one bucket. Each sort can
-			// retain at most one 256-byte read batch (16 rows).
+			// Equal keys route all 33 rows to one bucket. Four 128-byte pieces
+			// make a full 512-byte sort, leaving one row for the next.
 			reader := &scriptReader{batches: []*storage.InsertData{fix.batch(make([]int64, 33)...)}, size: 528}
 			recorder := &reshardCallRecorder{
 				onWrite: func(int, fragmentInput) error { return tc.writeErr },
@@ -131,7 +129,7 @@ func TestReshardReplayRespectsReadBatchAndCleansUp(t *testing.T) {
 				require.Empty(t, recorder.published)
 			} else {
 				require.NoError(t, err)
-				require.Equal(t, []int64{16, 16, 1}, recorder.rows)
+				require.Equal(t, []int64{32, 1}, recorder.rows)
 				require.Len(t, recorder.published, 1)
 			}
 			entries, err := os.ReadDir(storage.OutputSpillRoot())

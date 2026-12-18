@@ -152,7 +152,15 @@ func (suite *IndexBuildTaskSuite) TestBuildMemoryIndex() {
 	suite.NoError(err)
 	blobs, err := suite.serializeData()
 	suite.NoError(err)
-	err = cm.Write(ctx, suite.dataPath, blobs[0].Value)
+	var vectorBlob *storage.Blob
+	for _, blob := range blobs {
+		if blob.Key == "102" {
+			vectorBlob = blob
+			break
+		}
+	}
+	suite.Require().NotNil(vectorBlob)
+	err = cm.Write(ctx, suite.dataPath, vectorBlob.Value)
 	suite.NoError(err)
 
 	t := NewIndexBuildTask(ctx, cancel, req, cm, NewTaskManager(context.Background()), nil, nil, taskcommon.Resource{})
@@ -505,7 +513,7 @@ func (suite *IndexBuildTaskSuite) TestMaxConnectionsReachesCreateIndex() {
 				err := task.LoadData(ctx)
 				suite.NoError(err)
 				suite.Require().NotNil(captured)
-				suite.Equal(req.GetNumRows()*req.GetDim()*4/params.CommonCfg.ReadBatchCount.GetAsInt64(), captured.GetReadBatchBytes())
+				suite.Equal(params.DataCoordCfg.TaskResourceMinTaskMemory.GetAsSize()/params.CommonCfg.ReadBatchCount.GetAsInt64(), captured.GetReadBatchBytes())
 				suite.Equal(uint32(237), captured.GetStorageConfig().GetMaxConnections())
 				suite.Equal(incomingMode, captured.GetStorageConfig().GetTalonMode())
 				suite.Equal(tc.mask, captured.GetStorageConfig().GetTalonEnabledStages())

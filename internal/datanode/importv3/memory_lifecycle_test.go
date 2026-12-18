@@ -57,21 +57,24 @@ func TestPreImportFailureKeepsGrantUntilSiblingReturns(t *testing.T) {
 	require.Eventually(t, func() bool { return s.Resource().Memory == 0 }, time.Second, time.Millisecond)
 }
 
-func TestMemoryAdmissionFragmentCleanupDrainsAfterFutureError(t *testing.T) {
+func TestMemoryAdmissionFragmentCleanupDrainsAfterWriterError(t *testing.T) {
 	gate, release := memoryGate(t)
 	started := make(chan struct{})
-	writer := newFragmentWriter(t.Context(), nil, 2)
-	require.NoError(t, writer.buckets[0].commits.Seal(func() (*fragmentOutcome, error) {
-		return nil, merr.ErrIoTooManyRequests
-	}))
-	require.NoError(t, writer.buckets[1].commits.Seal(func() (*fragmentOutcome, error) {
+	recorder, run := runTwoFragments(t, func(call int, _ fragmentInput) error {
+		if call == 0 {
+			<-gate
+			return nil
+		}
 		close(started)
-		<-gate
-		return nil, nil
-	}))
-	finished := make(chan struct{})
-	go func() { writer.close(); close(finished) }()
-	<-started
+		return merr.ErrIoTooManyRequests
+	})
+	finished := make(chan error, 1)
+	go func() { finished <- run() }()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("second writer did not start")
+	}
 	select {
 	case <-finished:
 		t.Fatal("cleanup returned while a fragment writer still owned its inputs")
@@ -79,8 +82,10 @@ func TestMemoryAdmissionFragmentCleanupDrainsAfterFutureError(t *testing.T) {
 	}
 	release()
 	select {
-	case <-finished:
+	case err := <-finished:
+		require.ErrorIs(t, err, merr.ErrIoTooManyRequests)
 	case <-time.After(5 * time.Second):
 		t.Fatal("fragment cleanup did not finish")
 	}
+	require.Empty(t, recorder.published)
 }

@@ -19,18 +19,23 @@ package importv2
 import (
 	"context"
 	"fmt"
+	"path"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/suite"
+	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	datacoordkv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -38,20 +43,15 @@ import (
 	"github.com/milvus-io/milvus/tests/integration"
 )
 
-// ImportV3FragmentSuite forces a plan with more fragments than the direct merge
-// fan-in, so the DataNode must run hierarchical merge rounds before writing the
-// final segment. A tiny fragment soft target combined with small read batches
-// materializes many fragments; fan-in 2 turns every round above two inputs into
-// an intermediate merge. The assertions are the end-result contract: the final
-// segment holds every source row, unchanged.
+// ImportV3FragmentSuite verifies that a multi-pass merge preserves all source rows.
 type ImportV3FragmentSuite struct {
 	importTestBase
 }
 
 func (s *ImportV3FragmentSuite) SetupSuite() {
 	configureImportV3(&s.MiniClusterSuite)
-	// Exercise hierarchical merge with multiple outputs from a single bucket.
-	s.WithMilvusConfig(paramtable.Get().CommonCfg.WriteBufferCoefficient.Key, "16")
+	// Split a single bucket into several sorted fragments.
+	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.ImportFragmentSizeInMB.Key, "1")
 	// Direct merge fan-in 2: any plan with >2 fragments must merge hierarchically.
 	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.FragmentMergeFanIn.Key, "2")
 	s.MiniClusterSuite.SetupSuite()
@@ -91,7 +91,24 @@ func (s *ImportV3FragmentSuite) TestHierarchicalMergeV3() {
 	})
 	s.NoError(err)
 	s.Equal(int32(0), importResp.GetStatus().GetCode())
-	s.NoError(WaitForImportDone(ctx, c, importResp.GetJobID()))
+	s.Require().NoError(WaitForImportDone(ctx, c, importResp.GetJobID()))
+
+	// Count fragments within one completed plan. Summing across tasks
+	// could pass even if every segment used a direct merge.
+	jobID, err := strconv.ParseInt(importResp.GetJobID(), 10, 64)
+	s.Require().NoError(err)
+	prefix := path.Join(c.RootPath(), "meta", datacoordkv.ImportTaskV3Prefix) + "/"
+	resp, err := c.EtcdCli.Get(ctx, prefix, clientv3.WithPrefix())
+	s.Require().NoError(err)
+	maxFragments := 0
+	for _, kv := range resp.Kvs {
+		var task datapb.ImportTaskV3
+		s.Require().NoError(proto.Unmarshal(kv.Value, &task))
+		if task.GetJobId() == jobID && task.GetState() == datapb.ImportTaskStateV2_Completed {
+			maxFragments = max(maxFragments, len(task.GetFragments()))
+		}
+	}
+	s.Require().Greater(maxFragments, 2, "expected a completed plan exceeding the direct merge fan-in")
 
 	// The final segment(s) must account for exactly the source rows.
 	segments, err := c.ShowSegments(collectionName)

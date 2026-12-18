@@ -38,8 +38,8 @@ func TestGetReshardPolicyDerivesRunConfiguration(t *testing.T) {
 
 	require.Equal(t, int64(2), policy.slot)
 
-	require.NotEqual(t, fragmentTarget, policy.write.bufferSize)
-	require.Equal(t, policy.basis/2/int64(len(plan.GetVchannels())*len(plan.GetPartitionIds())), policy.write.bufferSize)
+	require.NotEqual(t, fragmentTarget, policy.write.writers.Share)
+	require.Equal(t, policy.basis/2/int64(len(plan.GetVchannels())*len(plan.GetPartitionIds())), policy.write.writers.Share)
 	require.EqualValues(t, 512<<20, policy.basis)
 	require.Equal(t, policy.basis/bt.CommonCfg.ReadBatchCount.GetAsInt64(), policy.source.bufferSize)
 }
@@ -74,18 +74,19 @@ func TestReshardSharesWriteBudget(t *testing.T) {
 	plan := fix.plan([]*internalpb.ImportFile{fix.source(1)}, 128<<20)
 	plan.Vchannels = []string{"a", "b", "c", "d"}
 	req := fix.request(plan, 1)
-	req.ReadBasisBytes = 64 << 20
+	req.ReadBasisBytes = 8 << 20
 	policy, err := getReshardPolicy(req, plan, 2<<30)
 	require.NoError(t, err)
 	require.EqualValues(t, 2<<30, policy.memoryBudget)
+	require.EqualValues(t, 16<<20, policy.source.bufferSize)
 	share := req.ReadBasisBytes / 2 / int64(len(plan.GetVchannels())*len(plan.GetPartitionIds()))
-	require.Equal(t, share, policy.write.bufferSize)
+	require.Equal(t, share, policy.write.writers.Share)
 	key := paramtable.Get().CommonCfg.WriteBufferCoefficient.Key
 	defer paramtable.Get().Reset(key)
 	require.NoError(t, paramtable.Get().Save(key, "8"))
 	smaller, err := getReshardPolicy(req, plan, 2<<30)
 	require.NoError(t, err)
-	require.Equal(t, share/2, smaller.write.bufferSize)
+	require.Equal(t, share/2, smaller.write.writers.Share)
 	require.Equal(t, policy.source.bufferSize, smaller.source.bufferSize)
 	require.Equal(t, req.ReadBasisBytes, policy.basis)
 }

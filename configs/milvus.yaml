@@ -1019,7 +1019,7 @@ dataCoord:
     parquetFooterMaxSize: 67108864
     fileNumPerSlot: 4 # The files number per slot for pre-import/import task.
     memoryLimitPerSlot: 160 # Memory per legacy slot in MiB for snapshot and L0 pre-import/import tasks.
-    fragmentSizeInMB: 128 # Target size in MiB for sorted Import V3 fragments and grouping spilled Import V2 records.
+    fragmentSizeInMB: 128 # Target size in MiB for sorted Import V3 fragments.
     fragmentMergeFanIn: 128 # Maximum direct merge fan-in used by ImportTaskV3. Values must be in [2,1024].
     maxSegmentsPerCopyTask: 100 # Maximum segments per snapshot export or restore copy task, including TEXT snapshots; must be positive.
   gracefulStopTimeout: 5 # seconds. force stop node without graceful stop
@@ -1037,8 +1037,8 @@ dataCoord:
     scalarIndexMemoryFactor: 2 # Scalar index field size memory multiplier for task admission.
     fmIndexMemoryFactor: 1 # FM index modeled peak memory multiplier for task admission.
     statsMemoryFactor: 2 # BM25 statistics input memory multiplier for task admission.
-    textStatsMemoryFactor: 1 # Standalone text statistics reservation (512 MiB minimum) memory multiplier for task admission.
-    jsonKeyStatsMemoryFactor: 1 # Standalone JSON key statistics reservation (512 MiB minimum) memory multiplier for task admission.
+    textStatsMemoryFactor: 2 # Standalone text statistics input (512 MiB minimum before scaling) memory multiplier for task admission.
+    jsonKeyStatsMemoryFactor: 2 # Standalone JSON key statistics input (512 MiB minimum before scaling) memory multiplier for task admission.
     sortMemoryFactor: 2 # Whole-segment sorting, including inline dictionaries memory multiplier for task admission.
     mergeSortMemoryFactor: 2 # Sorted merge memory multiplier for task admission.
     mergeSplitMemoryFactor: 2 # Merge split memory multiplier for task admission.
@@ -1108,6 +1108,7 @@ dataNode:
     maxImportFileSizeInGB: 16 # The maximum file size (in GB) for an import file, where an import file refers to either a Row-Based file or a set of Column-Based files.
     readDeleteBufferSizeInMB: 128 # The delete memory budget (in MB) used for legacy L0 import slot estimation and typed snapshot delete maps. Shared-L0 snapshot tasks use bounded delete batches and pool the per-reader delete allowances for bitmaps in both phases; admission also reserves row buffers and requires an import memory allowance greater than twice this budget.
     memoryLimitPercentage: 10 # Memory allowance for snapshot readers and their resident delete maps, as a percentage of node memory.
+    copyObjectTimeout: 3600 # Timeout in seconds for copying one object during snapshot restore, including retries.
     # Initial backoff interval in seconds for import write retry. Must be a positive integer;
     # a non-positive or unparseable value falls back to the default.
     writeRetryInitialInterval: 1
@@ -1298,6 +1299,7 @@ common:
     dataNodeReaderThreadPoolCoefficient: 4 # Reader threads per CPU on a dedicated DataNode when common.storage.readerThreadPoolSize is -1. Capped at 1024 threads. Requires restart.
     readBatchCount: 4 # Divisor of the task read basis for each round, shared across concurrent readers.
     writeBufferCoefficient: 4 # Divide the task's base memory budget by this positive integer and the number of output buffers. The default of 4 assigns a quarter to writes.
+    writerMemorySizeInMB: 32 # Estimated memory per open writer in MiB. Smaller output buffers and sorted outputs use local staging before parallel upload.
     manifestTransactionRetryLimit: 10 # Maximum number of retry attempts for V3 storage manifest transaction commits on optimistic concurrency conflicts
     stv2:
       splitSystemColumn:

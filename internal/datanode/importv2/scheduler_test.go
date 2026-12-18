@@ -677,10 +677,10 @@ func TestSnapshotReaderBudgetsAndCleanup(t *testing.T) {
 			if !tc.snapshot {
 				file.SnapshotSource = nil
 				file.Paths = []string{"rows.json"}
-				// Ordinary readers use the task basis even when the snapshot
-				// allocator would clamp a 16 MiB row buffer to 8 MiB.
+				// Ordinary readers share the 64 MiB minimum across four rounds.
+				// Only the snapshot reader reserves space for deletes.
 				basis = 48 * mib
-				wantRow = basis / paramtable.Get().CommonCfg.ReadBatchCount.GetAsInt64()
+				wantRow = 16 * mib
 				wantDelete, wantReserved = 0, 0
 			}
 			if tc.pkRange {
@@ -1153,15 +1153,13 @@ func TestImportOutputsReplayAcrossFiles(t *testing.T) {
 			t.Cleanup(func() { paramtable.Get().Reset(key) })
 			req := &datapb.ImportRequest{
 				TaskID: 1, CollectionID: 2, PartitionIDs: []int64{3}, Vchannels: []string{"ch"},
-				ReadBasisBytes: 384, StorageVersion: storage.StorageV2,
+				ReadBasisBytes: 96, StorageVersion: storage.StorageV2,
+				RequestSegments: []*datapb.ImportRequestSegment{
+					{SegmentID: 10, PartitionID: 3, Vchannel: "ch"},
+				},
 				Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
 					{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
 				}},
-			}
-			for id := range int64(4) {
-				req.RequestSegments = append(req.RequestSegments, &datapb.ImportRequestSegment{
-					SegmentID: id + 10, PartitionID: 3, Vchannel: "ch",
-				})
 			}
 			manager := NewTaskManager()
 			mgr := syncmgr.NewMockSyncManager(t)
@@ -1170,28 +1168,24 @@ func TestImportOutputsReplayAcrossFiles(t *testing.T) {
 			manager.Add(task)
 			outputs := task.newOutputs()
 			require.EqualValues(t, 48, outputs.spill.Share)
-			require.EqualValues(t, 96, outputs.spill.ReplayBatch)
-			// Each file contributes two rows per segment. The first file
-			// fills every share exactly. The second starts local staging.
-			for file := range 2 {
+			require.True(t, outputs.plan.Stage)
+			// Both files feed the same segment. Each pair of rows fills one share.
+			for range 2 {
 				data := &storage.InsertData{Data: map[int64]storage.FieldData{
 					common.RowIDField:     &storage.Int64FieldData{Data: make([]int64, 8)},
 					common.TimeStampField: &storage.Int64FieldData{Data: make([]int64, 8)},
 					100:                   &storage.Int64FieldData{Data: make([]int64, 8)},
 				}}
 				require.NoError(t, task.submitRows(data, outputs))
-				if file == 0 {
-					require.NoDirExists(t, storage.OutputSpillRoot())
-				}
+				require.DirExists(t, storage.OutputSpillRoot())
 			}
-			require.DirExists(t, storage.OutputSpillRoot())
 			var rows []int64
 			build := outputs.build
 			outputs.build = func(segment *datapb.ImportRequestSegment, batch storage.OutputBatch) (*syncmgr.SyncTask, error) {
 				rows = append(rows, batch.Rows)
 				return build(segment, batch)
 			}
-			want := []int64{4, 4, 4, 4}
+			want := []int64{2, 2, 2, 2, 2, 2, 2, 2}
 			if tc.syncErr != nil {
 				want = want[:1]
 			}
@@ -1210,6 +1204,54 @@ func TestImportOutputsReplayAcrossFiles(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestEncryptedImportStagesSealedRecords(t *testing.T) {
+	paramtable.Init()
+	key := paramtable.Get().LocalStorageCfg.Path.Key
+	paramtable.Get().Save(key, t.TempDir())
+	t.Cleanup(func() { paramtable.Get().Reset(key) })
+	plugin := &indexcgopb.StoragePluginContext{EncryptionZoneId: 7}
+	for _, cipher := range []hookutil.ImportCipherContext{{Source: plugin}, {Target: plugin}} {
+		req := &datapb.ImportRequest{RequestSegments: []*datapb.ImportRequestSegment{
+			{SegmentID: 1}, {SegmentID: 2}, {SegmentID: 3}, {SegmentID: 4},
+		}}
+		outputs := newImportOutputs(t.Context(), req, taskcost.NewBudget(128), nil, nil, cipher, nil)
+		require.True(t, outputs.plan.Stage)
+		require.True(t, outputs.spill.Encrypted)
+		batch := storage.DeleteBatch{Pks: []storage.PrimaryKey{storage.NewInt64PrimaryKey(1)}, Tss: []uint64{1}}
+		require.NoError(t, outputs.append(1, 16, func() (storage.Record, error) {
+			return batch.SelectRecord([]int{0}, false)
+		}))
+		entries, err := os.ReadDir(storage.OutputSpillRoot())
+		require.NoError(t, err)
+		require.Len(t, entries, 1)
+		outputs.spill.Close()
+		outputs.cancel(nil)
+	}
+}
+
+func TestImportDrainCancelsSiblingsOnFailedHandoff(t *testing.T) {
+	paramtable.Init()
+	synctest.Test(t, func(t *testing.T) {
+		req := &datapb.ImportRequest{RequestSegments: []*datapb.ImportRequestSegment{{SegmentID: 1}, {SegmentID: 2}}}
+		outputs := newImportOutputs(t.Context(), req, taskcost.NewBudget(128<<20), nil, nil, hookutil.ImportCipherContext{}, nil)
+		defer outputs.cancel(nil)
+		cause := errors.New("previous handoff failed")
+		first := outputs.writers[1]
+		first.buffer.Rows = 1
+		require.NoError(t, first.commits.Seal(func() (*syncmgr.SyncTask, error) {
+			return nil, cause
+		}))
+		require.NoError(t, outputs.writers[2].commits.Seal(func() (*syncmgr.SyncTask, error) {
+			<-outputs.ctx.Done()
+			return nil, outputs.ctx.Err()
+		}))
+		writes, err := outputs.drain(nil)
+		require.ErrorIs(t, err, cause)
+		require.ErrorIs(t, context.Cause(outputs.ctx), cause)
+		require.Empty(t, writes)
+	})
 }
 
 func TestImportFailureWaitsForSubmittedWrites(t *testing.T) {
@@ -1288,7 +1330,7 @@ func TestImportWritesShareOnePendingSyncPerSegment(t *testing.T) {
 		mgr.EXPECT().SyncDataWithChunkManager(mock.Anything, mock.Anything, mock.Anything).
 			Return(completed, nil).Twice()
 		submit := func(i int) error {
-			return outputs.submit(&writers[i].commits, nil, storage.OutputBatch{}, 32)
+			return outputs.sender(&writers[i])(storage.OutputBatch{})
 		}
 		require.NoError(t, submit(0))
 		synctest.Wait()

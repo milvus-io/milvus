@@ -35,7 +35,7 @@ func TestReadBatchBytes(t *testing.T) {
 	require.NoError(t, pt.Save(key, "4"))
 	require.EqualValues(t, 256<<20, NewBudget(1<<30).ReadBatchBytes(1))
 	require.EqualValues(t, 64<<20, NewBudget(1<<30).ReadBatchBytes(4))
-	require.EqualValues(t, 1, NewBudget(2).ReadBatchBytes(20))
+	require.EqualValues(t, 16<<20, NewBudget(8_000_000).ReadBatchBytes(1))
 	require.EqualValues(t, pt.DataCoordCfg.SegmentMaxSize.GetAsInt64()<<18, NewBudget(0).ReadBatchBytes(0))
 	for _, k := range []string{pt.CommonCfg.ArrowIOThreadPoolCoefficient.Key, pt.CommonCfg.StorageReaderThreadPoolSize.Key} {
 		defer pt.Reset(k)
@@ -52,14 +52,19 @@ func TestReadBatchBytes(t *testing.T) {
 	}
 }
 
-func TestImportReplayBatchBytes(t *testing.T) {
+func TestReadBatchMinimum(t *testing.T) {
 	paramtable.Init()
-	budget := NewBudget(1 << 30)
-	target := budget.ImportReplayBatchBytes(128 << 20)
-	require.EqualValues(t, 128<<20, target)
-	require.Equal(t, target, budget.WriteBufferBytes(4))
-	require.Less(t, budget.WriteBufferBytes(1024), target)
-	require.EqualValues(t, 256<<20, budget.ImportReplayBatchBytes(512<<20))
+	pt := paramtable.Get()
+	key := pt.DataCoordCfg.TaskResourceMinTaskMemory.Key
+	defer pt.Reset(key)
+	budget := NewBudget(8 << 20)
+	require.NoError(t, pt.Save(key, "128m"))
+	require.EqualValues(t, 8<<20, budget.ReadBatchBytes(4))
+	require.EqualValues(t, 4<<20, budget.WriteBufferBytes(1))
+	require.EqualValues(t, 1, budget.Writers(1, true).ReplayConcurrency(0))
+	require.NoError(t, pt.Save(key, "0"))
+	require.EqualValues(t, 2<<20, budget.ReadBatchBytes(1))
+	require.EqualValues(t, 1, NewBudget(2).ReadBatchBytes(20))
 }
 
 func TestWriteBufferBytes(t *testing.T) {
@@ -104,18 +109,19 @@ func TestFieldReadBatchBytes(t *testing.T) {
 	require.NoError(t, pt.Save(pt.CommonCfg.ReadBatchCount.Key, "4"))
 	defer pt.Reset(pt.CommonCfg.ReadBatchCount.Key)
 	logs := []*datapb.FieldBinlog{
-		{FieldID: 1, ChildFields: []int64{101, 102}, Binlogs: []*datapb.Binlog{{MemorySize: 800}}},
-		{FieldID: 103, Binlogs: []*datapb.Binlog{{MemorySize: 4000}}},
+		{FieldID: 1, ChildFields: []int64{101, 102}, Binlogs: []*datapb.Binlog{{MemorySize: 800 << 20}}},
+		{FieldID: 103, Binlogs: []*datapb.Binlog{{MemorySize: 4000 << 20}}},
 	}
 	fields := []*schemapb.FieldSchema{{FieldID: 101}, {FieldID: 102}}
-	require.EqualValues(t, 200, FieldReadBatchBytes(logs, fields, 1600, 1))
-	require.EqualValues(t, 100, FieldReadBatchBytes(logs, fields, 1600, 2))
-	require.EqualValues(t, 50, FieldReadBatchBytes(logs, fields, 400, 2))
-	require.EqualValues(t, 200, FieldReadBatchBytes(logs, fields[:1], 0, 2))
-	require.EqualValues(t, 4800, BinlogBytes(logs))
+	require.EqualValues(t, 200<<20, FieldReadBatchBytes(logs, fields, 1600<<20, 1))
+	require.EqualValues(t, 100<<20, FieldReadBatchBytes(logs, fields, 1600<<20, 2))
+	require.EqualValues(t, 50<<20, FieldReadBatchBytes(logs, fields, 400<<20, 2))
+	require.EqualValues(t, 8<<20, FieldReadBatchBytes(logs, fields, 8<<20, 2))
+	require.EqualValues(t, 200<<20, FieldReadBatchBytes(logs, fields[:1], 0, 2))
+	require.EqualValues(t, 4800<<20, BinlogBytes(logs))
 	logs[0].Binlogs[0].MemorySize = 0
 	require.Zero(t, BinlogBytes(logs))
-	require.EqualValues(t, 200, FieldReadBatchBytes(logs, fields, 1600, 2))
+	require.EqualValues(t, 200<<20, FieldReadBatchBytes(logs, fields, 1600<<20, 2))
 }
 
 func TestInputBytes(t *testing.T) {
@@ -135,4 +141,31 @@ func TestImportReadBasis(t *testing.T) {
 	require.EqualValues(t, 32, ImportReadBasis(0, 64))
 	require.EqualValues(t, 128, ImportReadBasis(128, 0))
 	require.Equal(t, paramtable.Get().DataCoordCfg.SegmentMaxSize.GetAsInt64()<<20, ImportReadBasis(0, 0))
+}
+
+func TestWriterPlan(t *testing.T) {
+	paramtable.Init()
+	budget := NewBudget(1 << 30)
+	require.False(t, budget.Writers(16, false).Stage)
+	require.True(t, budget.Writers(17, false).Stage)
+	require.True(t, budget.Writers(1, true).Stage)
+	plan := budget.Writers(1024, false)
+	require.EqualValues(t, 512<<10, plan.Share)
+	require.Equal(t, 32, plan.ReplayConcurrency(0))
+	require.Equal(t, 8, plan.ReplayConcurrency(128<<20))
+	require.Equal(t, 1, plan.ReplayConcurrency(2<<30))
+	require.Equal(t, 1, NewBudget(1).Writers(1, false).ReplayConcurrency(0))
+
+	pt := paramtable.Get()
+	key := pt.CommonCfg.WriterMemorySizeInMB.Key
+	defer pt.Reset(key)
+	require.NoError(t, pt.Save(key, "64"))
+	plan = budget.Writers(16, false)
+	require.True(t, plan.Stage)
+	require.EqualValues(t, 32<<20, plan.Share)
+	require.Equal(t, 16, plan.ReplayConcurrency(0))
+	for _, invalid := range []string{"0", "-1", "9223372036854775807"} {
+		require.NoError(t, pt.Save(key, invalid))
+		require.False(t, budget.Writers(16, false).Stage)
+	}
 }

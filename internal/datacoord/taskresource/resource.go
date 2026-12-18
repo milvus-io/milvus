@@ -74,14 +74,6 @@ func L0CompactionCPU() int64 {
 	return max(paramtable.Get().DataCoordCfg.TaskResourceL0CompactionCPU.GetAsInt64(), 1)
 }
 
-func StatsCPU() int64 {
-	return max(paramtable.Get().DataCoordCfg.TaskResourceStatsCPU.GetAsInt64(), 1)
-}
-
-func ImportCPU() int64 {
-	return max(paramtable.Get().DataCoordCfg.TaskResourceImportCPU.GetAsInt64(), 1)
-}
-
 func ExternalRefreshCPU() int64 {
 	return max(paramtable.Get().DataCoordCfg.TaskResourceExternalRefreshCPU.GetAsInt64(), 1)
 }
@@ -161,32 +153,25 @@ func UnresolvedIndex(size int64) taskcommon.Resource {
 	return r
 }
 
-const dictionaryMemory = 512 << 20
+const dictionaryMemoryFloor = 512 << 20
 
-// DictionaryBuild charges one standalone text or JSON build per job.
-func DictionaryBuild(job indexpb.StatsSubJob) taskcommon.Resource {
+// DictionaryBuild applies the dictionary floor once to the combined field
+// input before scaling it for admission. Readers use the unscaled read basis.
+func DictionaryBuild(job indexpb.StatsSubJob, inputSize int64) taskcommon.Resource {
 	cfg := &paramtable.Get().DataCoordCfg
-	factor := cfg.TaskResourceTextStatsMemoryFactor.GetAsFloat()
+	cpu, factor := &cfg.TaskResourceTextStatsCPU, &cfg.TaskResourceTextStatsMemoryFactor
 	if job == indexpb.StatsSubJob_JsonKeyIndexJob {
-		factor = cfg.TaskResourceJSONKeyStatsMemoryFactor.GetAsFloat()
+		cpu, factor = &cfg.TaskResourceJSONKeyStatsCPU, &cfg.TaskResourceJSONKeyStatsMemoryFactor
 	}
-	return taskcommon.Resource{CPU: StatsCPU(), Memory: max(dictionaryMemory, scaled(dictionaryMemory, factor))}
-}
-
-// StatsReadBasis keeps concurrent dictionary readers within the read half
-// of the fixed per-task reservation, even for a manifest without binlogs.
-func StatsReadBasis(segment *meta.SegmentInfo, schema *schemapb.CollectionSchema, job indexpb.StatsSubJob) int64 {
-	size := StatsInputSize(segment, schema, job)
-	switch job {
-	case indexpb.StatsSubJob_TextIndexJob, indexpb.StatsSubJob_JsonKeyIndexJob:
-		return BoundedSegmentBasis(size, dictionaryMemory/2)
+	return taskcommon.Resource{
+		CPU:    max(cpu.GetAsInt64(), 1),
+		Memory: scaledMemory(max(inputSize, dictionaryMemoryFloor), factor.GetAsFloat()),
 	}
-	return size
 }
 
 // Inline dictionaries share the parent task's factor and minimum, once per task.
 func withInlineDictionary(r taskcommon.Resource, schema *schemapb.CollectionSchema, buildJSON bool, factor float64) taskcommon.Resource {
-	minimum := scaledMemory(dictionaryMemory, factor)
+	minimum := scaledMemory(dictionaryMemoryFloor, factor)
 	if r.Memory < minimum && (len(StatsTargetFields(schema, indexpb.StatsSubJob_TextIndexJob)) > 0 ||
 		(buildJSON && len(StatsTargetFields(schema, indexpb.StatsSubJob_JsonKeyIndexJob)) > 0)) {
 		r.Memory = minimum
@@ -212,15 +197,19 @@ func FMIndex(peakBytes int64) taskcommon.Resource {
 // Stats prices materialized BM25 fields.
 func Stats(inputSize int64) taskcommon.Resource {
 	return taskcommon.Resource{
-		CPU:    StatsCPU(),
+		CPU:    max(paramtable.Get().DataCoordCfg.TaskResourceStatsCPU.GetAsInt64(), 1),
 		Memory: scaledMemory(inputSize, paramtable.Get().DataCoordCfg.TaskResourceStatsMemoryFactor.GetAsFloat()),
 	}
 }
 
 // SortCompaction retains the whole segment, including when run as a stats job.
 func SortCompaction(segmentSize int64, schema *schemapb.CollectionSchema, buildJSON bool) taskcommon.Resource {
-	factor := paramtable.Get().DataCoordCfg.TaskResourceSortMemoryFactor.GetAsFloat()
-	r := taskcommon.Resource{CPU: StatsCPU(), Memory: scaledMemory(segmentSize, factor)}
+	cfg := &paramtable.Get().DataCoordCfg
+	factor := cfg.TaskResourceSortMemoryFactor.GetAsFloat()
+	r := taskcommon.Resource{
+		CPU:    max(cfg.TaskResourceSortCPU.GetAsInt64(), 1),
+		Memory: scaledMemory(segmentSize, factor),
+	}
 	return withInlineDictionary(r, schema, buildJSON, factor)
 }
 
@@ -377,7 +366,7 @@ func DeleteMapBytes(segment *meta.SegmentInfo, pkType schemapb.DataType) int64 {
 }
 
 // L0Basis includes every target filter because filtering overlaps delete I/O.
-// The admission floor must not enlarge the worker's read or write batches.
+// The worker applies the minimum only when sizing reads.
 func L0Basis(deltaSize, statsSize int64) int64 {
 	return meta.SaturatingAdd(deltaSize, statsSize)
 }
@@ -435,37 +424,45 @@ func Analyze(rawDataSize int64) taskcommon.Resource {
 }
 
 // Snapshot delete reservations are independent of the row working set.
-func importResource(basis, fixedBytes int64, factor float64) taskcommon.Resource {
+func importResource(basis, fixedBytes int64, cpu, factor *paramtable.ParamItem) taskcommon.Resource {
 	return taskcommon.Resource{
-		CPU:    ImportCPU(),
-		Memory: meta.SaturatingAdd(scaledMemory(basis, factor), fixedBytes),
+		CPU:    max(cpu.GetAsInt64(), 1),
+		Memory: meta.SaturatingAdd(scaledMemory(basis, factor.GetAsFloat()), fixedBytes),
 	}
 }
 
 func PreImportV2(target, fixedBytes int64) taskcommon.Resource {
-	return importResource(BoundedSegmentBasis(0, target), fixedBytes, paramtable.Get().DataCoordCfg.TaskResourcePreImportV2MemoryFactor.GetAsFloat())
+	cfg := &paramtable.Get().DataCoordCfg
+	return importResource(BoundedSegmentBasis(0, target), fixedBytes, &cfg.TaskResourcePreImportV2CPU, &cfg.TaskResourcePreImportV2MemoryFactor)
 }
 
 func ImportV2(basis, fixedBytes int64) taskcommon.Resource {
-	return importResource(basis, fixedBytes, paramtable.Get().DataCoordCfg.TaskResourceImportV2MemoryFactor.GetAsFloat())
+	cfg := &paramtable.Get().DataCoordCfg
+	return importResource(basis, fixedBytes, &cfg.TaskResourceImportV2CPU, &cfg.TaskResourceImportV2MemoryFactor)
 }
 
 func PreImportV3Scan(target int64) taskcommon.Resource {
-	return importResource(BoundedSegmentBasis(0, target), 0, paramtable.Get().DataCoordCfg.TaskResourcePreImportV3MemoryFactor.GetAsFloat())
+	cfg := &paramtable.Get().DataCoordCfg
+	return importResource(BoundedSegmentBasis(0, target), 0, &cfg.TaskResourcePreImportV3CPU, &cfg.TaskResourcePreImportV3MemoryFactor)
 }
 
 // Only Parquet metadata reads need a footer. Other formats pay the minimum.
 func PreImportV3Metadata(footerBytes int64) taskcommon.Resource {
-	factor := paramtable.Get().DataCoordCfg.TaskResourcePreImportV3MetadataMemoryFactor.GetAsFloat()
-	return taskcommon.Resource{CPU: ImportCPU(), Memory: ClampMemory(scaled(footerBytes, factor))}
+	cfg := &paramtable.Get().DataCoordCfg
+	return taskcommon.Resource{
+		CPU:    max(cfg.TaskResourcePreImportV3MetadataCPU.GetAsInt64(), 1),
+		Memory: ClampMemory(scaled(footerBytes, cfg.TaskResourcePreImportV3MetadataMemoryFactor.GetAsFloat())),
+	}
 }
 
 func Reshard(sourceBytes, target int64) taskcommon.Resource {
-	return importResource(BoundedSegmentBasis(sourceBytes, target), 0, paramtable.Get().DataCoordCfg.TaskResourceReshardMemoryFactor.GetAsFloat())
+	cfg := &paramtable.Get().DataCoordCfg
+	return importResource(BoundedSegmentBasis(sourceBytes, target), 0, &cfg.TaskResourceReshardCPU, &cfg.TaskResourceReshardMemoryFactor)
 }
 
 func ImportV3(sourceBytes, target int64) taskcommon.Resource {
-	return importResource(BoundedSegmentBasis(sourceBytes, target), 0, paramtable.Get().DataCoordCfg.TaskResourceImportV3MemoryFactor.GetAsFloat())
+	cfg := &paramtable.Get().DataCoordCfg
+	return importResource(BoundedSegmentBasis(sourceBytes, target), 0, &cfg.TaskResourceImportV3CPU, &cfg.TaskResourceImportV3MemoryFactor)
 }
 
 // ImportNodeMemoryShare is the fraction of a worker's memory that the import
@@ -503,49 +500,52 @@ func ExternalRefresh() taskcommon.Resource {
 	}
 }
 
-// StatsInputSize is what a stats task reads: the fields its sub job indexes
-// when the schema is known, else the whole segment. Text match reads the fields
-// with enable_match, json key stats the JSON fields with the stats index
-// enabled, bm25 the sparse output field of each BM25 function (the worker's
-// index/task_stats.go loops over exactly these). A sub job that targets no
-// specific field, or a schema that names none, is priced on the whole segment.
-func StatsInputSize(segment *meta.SegmentInfo, schema *schemapb.CollectionSchema, subJob indexpb.StatsSubJob) int64 {
+// StatsInputSizes returns the admission input and the unscaled read basis
+// for the selected fields. Sort and jobs without a projection use the segment.
+func StatsInputSizes(segment *meta.SegmentInfo, schema *schemapb.CollectionSchema, subJob indexpb.StatsSubJob) (input, readBasis int64) {
 	fields := StatsTargetFields(schema, subJob)
 	if len(fields) == 0 {
-		return EstimateSegmentSize(segment, schema)
+		size := EstimateSegmentSize(segment, schema)
+		return size, size
 	}
-	remaining := make(map[int64]struct{}, len(fields))
-	for _, fieldID := range fields {
-		remaining[fieldID] = struct{}{}
+
+	type fieldBytes struct{ input, read int64 }
+	remaining := make(map[int64]fieldBytes, len(fields))
+	for _, id := range fields {
+		remaining[id] = fieldBytes{}
 	}
-	var size int64
-	for fieldID := range remaining {
-		if typeutil.GetFieldByID(schema, fieldID).GetDataType() == schemapb.DataType_Text {
-			size = meta.SaturatingAdd(size, EstimateFieldSize(segment, schema, fieldID))
-			delete(remaining, fieldID)
+	for id := range remaining {
+		size := EstimateFieldSize(segment, schema, id)
+		if typeutil.GetFieldByID(schema, id).GetDataType() == schemapb.DataType_Text {
+			// Include unmeasured LOB bodies in admission. Size the read
+			// from the encoded group, just as IndexFieldSizes does.
+			input = meta.SaturatingAdd(input, size)
+			remaining[id] = fieldBytes{read: segment.GetFieldBinlogSize(id)}
+		} else {
+			remaining[id] = fieldBytes{input: size, read: size}
 		}
 	}
-	// TEXT estimates include external LOB bodies, so encoded groups must not
-	// cap them. Other fields retain the group estimate, which can include the
-	// encoded TEXT bytes already priced. Parallel readers and index allocations
-	// remain covered by the stats factor; input bytes are not a peak-RSS bound.
+
+	// Count each physical group once, even if both metadata sources describe it.
 	chargeGroup := func(groupID int64, members []int64, groupSize int64) {
 		if groupSize <= 0 {
 			return
 		}
-		var requestedSize int64
-		for fieldID := range remaining {
-			if fieldID == groupID || slices.Contains(members, fieldID) {
-				requestedSize += EstimateFieldSize(segment, schema, fieldID)
-				delete(remaining, fieldID)
+		var group fieldBytes
+		for id, size := range remaining {
+			if id == groupID || slices.Contains(members, id) {
+				group.input = meta.SaturatingAdd(group.input, size.input)
+				group.read = meta.SaturatingAdd(group.read, size.read)
+				delete(remaining, id)
 			}
 		}
-		size = meta.SaturatingAdd(size, min(requestedSize, groupSize))
+		input = meta.SaturatingAdd(input, min(group.input, groupSize))
+		readBasis = meta.SaturatingAdd(readBasis, min(group.read, groupSize))
 	}
 	for _, group := range segment.GetBinlogs() {
 		var groupSize int64
 		for _, binlog := range group.GetBinlogs() {
-			groupSize += binlog.GetMemorySize()
+			groupSize = meta.SaturatingAdd(groupSize, binlog.GetMemorySize())
 		}
 		chargeGroup(group.GetFieldID(), group.GetChildFields(), groupSize)
 	}
@@ -553,10 +553,11 @@ func StatsInputSize(segment *meta.SegmentInfo, schema *schemapb.CollectionSchema
 	for _, group := range segment.EnsureStats().GetLoadResource().GetColumnGroups() {
 		chargeGroup(group.GetGroupId(), group.GetFieldIds(), group.GetMemorySize())
 	}
-	for fieldID := range remaining {
-		size = meta.SaturatingAdd(size, EstimateFieldSize(segment, schema, fieldID))
+	for _, size := range remaining {
+		input = meta.SaturatingAdd(input, size.input)
+		readBasis = meta.SaturatingAdd(readBasis, size.read)
 	}
-	return size
+	return input, readBasis
 }
 
 // StatsTargetFields lists the field IDs a stats sub job reads, or nil when

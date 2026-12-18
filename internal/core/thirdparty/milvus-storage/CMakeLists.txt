@@ -14,8 +14,8 @@
 # Update milvus-storage_VERSION for the first occurrence
 milvus_add_pkg_config("milvus-storage")
 set_property(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY INCLUDE_DIRECTORIES "")
-set( milvus-storage_VERSION 892ff15074d1f7a270328c28c6b61e6dab0cf0c8)
-set( GIT_REPOSITORY  "https://github.com/marcelo-cjl/milvus-storage.git")
+set( milvus-storage_VERSION 2b00448b15b950b36cc9589c4d3a25d78e35fc1f)
+set( GIT_REPOSITORY  "https://github.com/milvus-io/milvus-storage.git")
 message(STATUS "milvus-storage repo: ${GIT_REPOSITORY}")
 message(STATUS "milvus-storage version: ${milvus-storage_VERSION}")
 

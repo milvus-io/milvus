@@ -28,7 +28,7 @@ namespace milvus::storage {
 // UnexpectedError(2001) via AssertInfo.
 //
 // "Producer owns classification": milvus-storage classifies its own statuses in
-// milvus_storage::ToSegcoreErrorCode, which first unwraps the structured
+// milvus_storage::ToSegcoreError, which first unwraps the structured
 // ExtendStatusDetail to read the fine ExtendStatusCode (PackedStorageIO is a
 // conservatively non-retriable StorageError -- but a dormant branch with no live
 // consumer; corrupt packed metadata/file becomes DataFormatBroken, etc.) and
@@ -49,7 +49,7 @@ namespace milvus::storage {
 // mapper.
 inline ErrorCode
 ArrowStatusToErrorCode(const arrow::Status& status) {
-    return milvus_storage::ToSegcoreErrorCode(status);
+    return milvus_storage::ToSegcoreError(status).get_error_code();
 }
 
 // Same mapping for an arrow::Result: call sites check `.ok()` on both types,

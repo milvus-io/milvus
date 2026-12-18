@@ -23,11 +23,8 @@ type writeSpec struct {
 	plan           *importv3pb.ReshardTaskPlan
 	fragmentSchema *schemapb.CollectionSchema
 	sortFields     []int64
-	bufferSize     int64
 	pluginContext  *indexcgopb.StoragePluginContext
-	// Sort retains all its inputs. Replay can combine bucket spills only
-	// within one read batch and one planned fragment.
-	replayBatchSize int64
+	writers        taskcost.WriterPlan
 }
 
 // sourceSpec is the immutable configuration one source read and its prepare
@@ -47,12 +44,11 @@ type sourceSpec struct {
 }
 
 type reshardPolicy struct {
-	slot             int64
-	basis            int64
-	memoryBudget     int64
-	source           sourceSpec
-	write            writeSpec
-	replayBufferSize int64
+	slot         int64
+	basis        int64
+	memoryBudget int64
+	source       sourceSpec
+	write        writeSpec
 }
 
 func getReshardPolicy(req *datapb.ReshardTaskRequest, plan *importv3pb.ReshardTaskPlan, memoryBudget int64) (*reshardPolicy, error) {
@@ -71,26 +67,23 @@ func getReshardPolicy(req *datapb.ReshardTaskRequest, plan *importv3pb.ReshardTa
 	}
 	basis := taskcost.ImportReadBasis(req.GetReadBasisBytes(), memoryBudget)
 	budget := taskcost.NewBudget(basis)
-	readBatch := budget.ReadBatchBytes(1)
 	return &reshardPolicy{
-		slot:             max(1, req.GetSlot()),
-		basis:            basis,
-		memoryBudget:     memoryBudget,
-		replayBufferSize: budget.WriteBufferBytes(1),
+		slot:         max(1, req.GetSlot()),
+		basis:        basis,
+		memoryBudget: memoryBudget,
 		source: sourceSpec{
 			collectionSchema: plan.GetCollectionSchema(),
 			options:          plan.GetOptions(),
 			storageConfig:    req.GetStorageConfig(),
-			bufferSize:       readBatch,
+			bufferSize:       budget.ReadBatchBytes(1),
 			backup:           backup,
 		},
 		write: writeSpec{
-			req:             req,
-			plan:            plan,
-			fragmentSchema:  fragmentSchema,
-			sortFields:      sortFields,
-			bufferSize:      budget.WriteBufferBytes(buckets),
-			replayBatchSize: budget.ImportReplayBatchBytes(plan.GetFragmentSize()),
+			req:            req,
+			plan:           plan,
+			fragmentSchema: fragmentSchema,
+			sortFields:     sortFields,
+			writers:        budget.Writers(buckets, true),
 		},
 	}, nil
 }

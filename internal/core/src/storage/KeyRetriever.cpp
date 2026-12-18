@@ -6,7 +6,6 @@
 #include <mutex>
 #include <new>
 #include <system_error>
-#include <type_traits>
 #include <utility>
 
 #include "arrow/io/caching.h"
@@ -20,6 +19,7 @@
 #include "parquet/exception.h"
 #include "parquet/properties.h"
 #include "storage/PluginLoader.h"
+#include "storage/StatusToErrorCode.h"
 #include "storage/plugin/PluginInterface.h"
 
 namespace milvus::storage {
@@ -27,37 +27,6 @@ namespace {
 std::mutex arrow_reader_properties_mutex;
 parquet::ArrowReaderProperties arrow_reader_properties =
     parquet::default_arrow_reader_properties();
-
-// Plugin exceptions can include key material. Carry the failure category
-// across Parquet and CGo without copying plugin diagnostics.
-template <typename Fn>
-std::invoke_result_t<Fn>
-CallCipherPlugin(const char* failure, Fn&& fn) {
-    try {
-        return fn();
-    } catch (const SegcoreError& e) {
-        return milvus_storage::MakeSegcoreStatus(e.get_error_code(), failure);
-    } catch (const ::parquet::ParquetStatusException& e) {
-        const auto& status = e.status();
-        if (auto detail =
-                milvus_storage::ExtendStatusDetail::UnwrapStatus(status)) {
-            return milvus_storage::MakeExtendError(detail->code(), failure);
-        }
-        return milvus_storage::MakeSegcoreStatus(
-            milvus_storage::ToSegcoreErrorCode(status), failure);
-    } catch (const std::system_error& e) {
-        if (e.code() == std::errc::timed_out) {
-            return milvus_storage::MakeExtendError(
-                milvus_storage::ExtendStatusCode::StorageTransientTimeout,
-                failure);
-        }
-        return ::arrow::Status::IOError(failure);
-    } catch (const std::bad_alloc&) {
-        return ::arrow::Status::OutOfMemory("cipher plugin allocation failed");
-    } catch (...) {
-        return ::arrow::Status::IOError(failure);
-    }
-}
 
 }  // namespace
 
@@ -69,29 +38,37 @@ GetWriterEncryptionParams(const CPluginContext* context) {
     if (!context->key || !*context->key) {
         ThrowInfo(ErrorCode::InvalidParameter, "missing writer keyset");
     }
-    auto params = CallCipherPlugin(
-        "cipher plugin failed to create writer key",
-        [&]() -> ::arrow::Result<std::pair<std::string, std::string>> {
-            auto plugin = PluginLoader::GetInstance().getCipherPlugin();
-            if (!plugin) {
-                return milvus_storage::MakeSegcoreStatus(
-                    ErrorCode::Unsupported, "missing cipher plugin");
-            }
-            auto [encryptor, metadata] = plugin->GetEncryptorForKeyset(
-                context->ez_id, context->collection_id, context->key);
-            if (!encryptor) {
-                return milvus_storage::MakeSegcoreStatus(
-                    ErrorCode::InvalidParameter,
-                    "cipher plugin returned no encryptor");
-            }
-            return std::make_pair(encryptor->GetKey(), std::move(metadata));
-        });
-    if (!params.ok()) {
-        ThrowInfo(milvus_storage::ToSegcoreErrorCode(params.status()),
-                  "{}",
-                  params.status().message());
+    auto plugin = PluginLoader::GetInstance().getCipherPlugin();
+    if (!plugin) {
+        ThrowInfo(ErrorCode::Unsupported, "missing cipher plugin");
     }
-    auto [key, metadata] = std::move(params).ValueOrDie();
+    constexpr auto failure = "cipher plugin failed to create writer key";
+    std::string key;
+    std::string metadata;
+    try {
+        auto result = plugin->GetEncryptorForKeyset(
+            context->ez_id, context->collection_id, context->key);
+        if (!result.first) {
+            ThrowInfo(ErrorCode::InvalidParameter,
+                      "cipher plugin returned no encryptor");
+        }
+        key = result.first->GetKey();
+        metadata = std::move(result.second);
+    } catch (const SegcoreError& e) {
+        ThrowInfo(e.get_error_code(), "{}", failure);
+    } catch (const ::parquet::ParquetStatusException& e) {
+        ThrowInfo(ArrowStatusToErrorCode(e.status()), "{}", failure);
+    } catch (const std::system_error& e) {
+        ThrowInfo(e.code() == std::errc::timed_out
+                      ? ErrorCode::StorageTransientError
+                      : ErrorCode::StorageError,
+                  "{}",
+                  failure);
+    } catch (const std::bad_alloc&) {
+        ThrowInfo(ErrorCode::MemAllocateFailed, "{}", failure);
+    } catch (...) {
+        ThrowInfo(ErrorCode::StorageError, "{}", failure);
+    }
     if ((key.size() != 16 && key.size() != 24 && key.size() != 32) ||
         metadata.empty() || metadata.find('\0') != std::string::npos) {
         ThrowInfo(ErrorCode::InvalidParameter,
@@ -120,50 +97,74 @@ KeyRetriever::KeyRetriever(const CPluginContext* context) {
 
 std::string
 KeyRetriever::GetKey(const std::string& key_metadata) {
-    // Async Parquet readers catch ParquetException. Translate failures here,
-    // before control returns to the storage executor.
+    // Parquet catches ParquetException at the reader boundary. Never copy
+    // plugin diagnostics or key material into the returned status.
     auto retrieve = [&]() -> ::arrow::Result<std::string> {
-        auto context = DecodeKeyMetadata(key_metadata);
-        if (!context) {
-            return ::arrow::Status::Invalid("invalid encryption metadata")
-                .WithDetail(
-                    std::make_shared<milvus_storage::ExtendStatusDetail>(
-                        milvus_storage::ExtendStatusCode::PackedFileCorrupted));
+        constexpr auto failure = "cipher plugin failed to retrieve key";
+        try {
+            auto context = DecodeKeyMetadata(key_metadata);
+            if (!context) {
+                return milvus_storage::MakeExtendError(
+                    milvus_storage::ExtendStatusCode::PackedFileCorrupted,
+                    "invalid encryption metadata");
+            }
+            if (has_keyset_ && context->ez_id != bound_ez_id_) {
+                return milvus_storage::MakeExtendError(
+                    milvus_storage::ExtendStatusCode::PackedInvalidArgs,
+                    fmt::format("file encryption zone {} does not match bound "
+                                "keyset zone {}",
+                                context->ez_id,
+                                bound_ez_id_));
+            }
+            auto plugin = PluginLoader::GetInstance().getCipherPlugin();
+            if (!plugin) {
+                return ::arrow::Status::IOError("missing cipher plugin");
+            }
+            auto decryptor =
+                has_keyset_
+                    ? plugin->GetDecryptorForKeyset(context->ez_id,
+                                                    context->collection_id,
+                                                    bound_keyset_,
+                                                    std::string(context->key))
+                    : plugin->GetDecryptor(context->ez_id,
+                                           context->collection_id,
+                                           std::string(context->key));
+            if (!decryptor) {
+                return ::arrow::Status::IOError(
+                    "cipher plugin returned no decryptor");
+            }
+            return decryptor->GetKey();
+        } catch (const SegcoreError& e) {
+            if (e.get_error_code() == ErrorCode::StorageTransientError) {
+                return milvus_storage::MakeExtendError(
+                    milvus_storage::ExtendStatusCode::StorageTransientService,
+                    failure);
+            }
+            if (e.get_error_code() == ErrorCode::MemAllocateFailed) {
+                return ::arrow::Status::OutOfMemory(failure);
+            }
+            return ::arrow::Status::IOError(failure);
+        } catch (const ::parquet::ParquetStatusException& e) {
+            const auto& status = e.status();
+            if (auto detail =
+                    milvus_storage::ExtendStatusDetail::UnwrapStatus(status)) {
+                return milvus_storage::MakeExtendError(detail->code(), failure);
+            }
+            return ::arrow::Status(status.code(), failure);
+        } catch (const std::system_error& e) {
+            if (e.code() == std::errc::timed_out) {
+                return milvus_storage::MakeExtendError(
+                    milvus_storage::ExtendStatusCode::StorageTransientTimeout,
+                    failure);
+            }
+            return ::arrow::Status::IOError(failure);
+        } catch (const std::bad_alloc&) {
+            return ::arrow::Status::OutOfMemory(failure);
+        } catch (...) {
+            return ::arrow::Status::IOError(failure);
         }
-        if (has_keyset_ && context->ez_id != bound_ez_id_) {
-            return ::arrow::Status::Invalid(
-                       fmt::format(
-                           "file encryption zone {} does not match bound "
-                           "keyset zone {}",
-                           context->ez_id,
-                           bound_ez_id_))
-                .WithDetail(
-                    std::make_shared<milvus_storage::ExtendStatusDetail>(
-                        milvus_storage::ExtendStatusCode::PackedInvalidArgs));
-        }
-        auto plugin = PluginLoader::GetInstance().getCipherPlugin();
-        if (!plugin) {
-            return milvus_storage::MakeSegcoreStatus(ErrorCode::Unsupported,
-                                                     "missing cipher plugin");
-        }
-        auto decryptor =
-            has_keyset_
-                ? plugin->GetDecryptorForKeyset(context->ez_id,
-                                                context->collection_id,
-                                                bound_keyset_,
-                                                std::string(context->key))
-                : plugin->GetDecryptor(context->ez_id,
-                                       context->collection_id,
-                                       std::string(context->key));
-        if (!decryptor) {
-            return milvus_storage::MakeSegcoreStatus(
-                ErrorCode::Unsupported, "cipher plugin returned no decryptor");
-        }
-        return decryptor->GetKey();
     };
-    PARQUET_ASSIGN_OR_THROW(
-        auto key,
-        CallCipherPlugin("cipher plugin failed to retrieve key", retrieve));
+    PARQUET_ASSIGN_OR_THROW(auto key, retrieve());
     return key;
 }
 

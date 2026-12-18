@@ -115,8 +115,9 @@ func TestMergeSortReusesTextPerOutput(t *testing.T) {
 			task.compactionParams.UseMergeSort = true
 			task.compactionParams.MaxSegmentMergeSort = 3
 			task.compactionParams.StorageVersion = storage.StorageV1
-			task.plan.MaxSegmentRows = 2
-			task.plan.ReadBasisBytes = 1 << 20 // one input batch crosses the output boundary
+			// Write one row per batch so the byte limit rotates the writer after two rows.
+			task.plan.ReadBasisBytes = 2
+			task.plan.MaxSize = 64
 			field := task.plan.Schema.Fields[3]
 			require.EqualValues(t, 101, field.GetFieldID())
 			field.TypeParams = append(field.TypeParams, &commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"})

@@ -59,8 +59,9 @@ message AnalyzeInfo {
   // segmentID -> manifest path. A non-empty entry marks a StorageV3 segment
   // read through the manifest; V1 segments use insert_files instead.
   map<int64, string> manifest_paths = 17;
-  // Divide the actual training tensor size by this count for both passes.
+  // Both passes read max(sampled bytes, min_task_memory) / read_batch_count.
   int64 read_batch_count = 18;
+  int64 min_task_memory = 19;
 }
 
 message ClusteringCentroidsStats {

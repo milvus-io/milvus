@@ -6,21 +6,17 @@
 package importv3
 
 import (
+	"context"
+	"time"
+
 	"github.com/milvus-io/milvus/internal/datanode/importv2"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 type fragmentInput struct {
-	readers      []storage.RecordReader
-	rows         int64
-	logicalBytes int64
-}
-
-// A routing worker fills this bucket while its previous fragment is
-// sorted, encoded and uploaded. Other buckets have independent writers.
-type bucket struct {
-	storage.OutputBuffer
-	commits storage.OutputCommits[*fragmentOutcome]
+	readers            []storage.RecordReader
+	rows, logicalBytes int64
 }
 
 func (in *fragmentInput) close() {
@@ -29,67 +25,123 @@ func (in *fragmentInput) close() {
 	}
 }
 
-func (b *bucket) append(w *fragmentWriter, channel, partition int, src *importv2.RowBatch, rows []int) error {
-	send := b.sender(w, channel, partition)
+// The index stores one row count and byte count per sort, independent of
+// IPC record boundaries. It never causes a buffer flush or opens a writer.
+type fragmentSize struct {
+	rows, bytes int64
+}
+
+type bucket struct {
+	storage.OutputBuffer
+	fragments []fragmentSize
+}
+
+func (b *bucket) indexRow(width, target int64) {
+	n := len(b.fragments)
+	if n == 0 || width > target-b.fragments[n-1].bytes {
+		b.fragments = append(b.fragments, fragmentSize{})
+	}
+	last := &b.fragments[len(b.fragments)-1]
+	last.rows++
+	last.bytes += width
+}
+
+func (b *bucket) append(w *fragmentWriter, src *importv2.RowBatch, rows []int) error {
+	target := w.spec.plan.GetFragmentSize()
 	for len(rows) > 0 {
-		if w.ctx.Err() != nil {
-			return w.cancelErr()
+		if err := w.ctx.Err(); err != nil {
+			return err
 		}
-		selected, size := src.Select(rows, w.spill.Share-b.LogicalBytes)
+		selected, size := src.SelectWithSizes(rows, w.spill.Share-b.LogicalBytes, func(width int64) {
+			b.indexRow(width, target)
+		})
 		if err := b.Append(&w.spill, size, func() (storage.Record, error) {
 			return src.Record(selected, false)
-		}, send); err != nil {
+		}, nil); err != nil {
 			return err
 		}
 		rows = rows[len(selected):]
-		if b.LogicalBytes >= w.spec.plan.GetFragmentSize() {
-			if err := b.Flush(&w.spill, send); err != nil {
-				return err
-			}
-		}
 	}
 	return nil
 }
 
-func (b *bucket) flush(w *fragmentWriter, channel, partition int) error {
-	if w.ctx.Err() != nil {
-		return w.cancelErr()
-	}
-	return b.Flush(&w.spill, b.sender(w, channel, partition))
-}
-
-func (b *bucket) sender(w *fragmentWriter, channel, partition int) func(storage.OutputBatch) error {
-	return func(batch storage.OutputBatch) error {
-		return w.upload(&b.commits, w.spec, channel, partition, batch)
-	}
-}
-
-func (w *fragmentWriter) upload(commits *storage.OutputCommits[*fragmentOutcome], spec *writeSpec, channel, partition int, batch storage.OutputBatch) error {
-	seq := w.sequence.Add(1) - 1
-	return commits.Seal(func() (*fragmentOutcome, error) {
-		input := fragmentInput{rows: batch.Rows, logicalBytes: batch.LogicalBytes}
-		for _, record := range batch.Records {
-			input.readers = append(input.readers, storage.NewSingleRecordReader(record))
+func (w *fragmentWriter) replay() error {
+	var largest int64
+	var count int
+	for i := range w.buckets {
+		for _, f := range w.buckets[i].fragments {
+			largest = max(largest, f.bytes)
+			count++
 		}
-		return w.write(spec, channel, partition, input, seq)
+	}
+	w.flushed = make([]*fragmentOutcome, count)
+	start := time.Now()
+	defer func() { w.flushWall = time.Since(start) }()
+	return w.spill.ReplayWriters(w.ctx, w.spec.writers.ReplayConcurrency(largest), func(replay *storage.OutputReplay) error {
+		seq := 0
+		for i := range w.buckets {
+			if err := w.replayBucket(replay, i, seq); err != nil {
+				return err
+			}
+			seq += len(w.buckets[i].fragments)
+		}
+		return nil
 	})
 }
 
-func (w *fragmentWriter) replay(bufferSize int64) error {
-	spec := *w.spec
-	spec.bufferSize = bufferSize
-	partitions := len(spec.plan.GetPartitionIds())
-	outputs := make([]*storage.OutputBuffer, len(w.buckets))
-	for i := range w.buckets {
-		outputs[i] = &w.buckets[i].OutputBuffer
-	}
-	outcomes, err := storage.ReplayOutputs(w.ctx, &w.spill, outputs,
-		func(commits *storage.OutputCommits[*fragmentOutcome], i int, batch storage.OutputBatch) error {
-			return w.upload(commits, &spec, i/partitions, i%partitions, batch)
-		})
+// Read each staged record once. A sort can span many buffers, and adjacent
+// sorts can share a single buffer through independently owned Arrow slices.
+func (w *fragmentWriter) replayBucket(replay *storage.OutputReplay, i, base int) error {
+	b := &w.buckets[i]
+	partitions := len(w.spec.plan.GetPartitionIds())
+	index := 0
+	var input fragmentInput
+	defer func() { input.close() }()
+	err := replay.ForEach(&b.OutputBuffer, func(batch storage.OutputBatch) error {
+		for _, record := range batch.Records {
+			for offset := int64(0); offset < int64(record.Len()); {
+				if index >= len(b.fragments) {
+					return merr.WrapErrDataIntegrityMsg("unexpected rows in staged bucket %d", i)
+				}
+				f := b.fragments[index]
+				n := min(f.rows-input.rows, int64(record.Len())-offset)
+				slice, err := storage.SliceRecord(record, offset, offset+n)
+				if err != nil {
+					return err
+				}
+				input.readers = append(input.readers, storage.NewSingleRecordReader(slice))
+				offset += n
+				input.rows += n
+				if input.rows < f.rows {
+					continue
+				}
+				input.logicalBytes = f.bytes
+				job, seq := input, base+index
+				err = replay.Submit(func(ctx context.Context) error {
+					defer job.close()
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					out, err := writeFragment(w.spec, i/partitions, i%partitions, job, int64(seq))
+					if err == nil {
+						w.flushed[seq] = out
+					}
+					return err
+				})
+				if err != nil {
+					return err
+				}
+				input = fragmentInput{}
+				index++
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return err
 	}
-	w.flushed = append(w.flushed, outcomes...)
-	return w.cancelErr()
+	if index != len(b.fragments) {
+		return merr.WrapErrDataIntegrityMsg("missing rows in staged bucket %d", i)
+	}
+	return nil
 }

@@ -1548,7 +1548,7 @@ func (w *clusteringFailingWriter) Close() error {
 func newClusteringFailureBuffer(t *testing.T, schema *schemapb.CollectionSchema, writer *clusteringFailingWriter) *ClusterBuffer {
 	t.Helper()
 	buffer := newClusterBuffer(0, &MultiSegmentWriter{
-		schema: schema, batchBytes: 64 << 20, binLogMaxSize: 64 << 20, segmentSize: 1 << 30,
+		ctx: t.Context(), schema: schema, batchBytes: 64 << 20, binLogMaxSize: 64 << 20, segmentSize: 1 << 30,
 		allocator: &compactionAlloactor{}, writer: storage.NewBinlogValueWriter(writer, 100),
 	}, nil)
 	t.Cleanup(buffer.releaseBuilder)
@@ -1650,5 +1650,36 @@ func TestClusteringCleanupClosesWriterWithoutFlushingPendingRows(t *testing.T) {
 	require.Nil(t, buffer.builder)
 	require.Nil(t, buffer.writer.writer)
 	task.cleanUp(context.Background())
+	require.Equal(t, 1, writer.closes)
+}
+
+func TestClusterReplayAbortsFailedWriter(t *testing.T) {
+	paramtable.Init()
+	path := &paramtable.Get().LocalStorageCfg.Path
+	old := path.SwapTempValue(t.TempDir())
+	defer path.SwapTempValue(old)
+
+	schema := clusteringWideSchema()
+	schema.Properties = []*commonpb.KeyValuePair{{Key: common.EncryptionEzIDKey, Value: "37"}}
+	plan := taskcost.NewBudget(1<<20).Writers(1, false)
+	writer := &clusteringFailingWriter{writeErr: errors.New("injected replay failure")}
+	buffer := newClusteringFailureBuffer(t, schema, writer)
+	buffer.writer.ctx = t.Context()
+	buffer.writer.setWriteBudget(plan.Share)
+	task := &clusteringCompactionTask{
+		plan:           &datapb.CompactionPlan{Schema: schema},
+		clusterBuffers: []*ClusterBuffer{buffer},
+	}
+	spill := storage.OutputSpill{Share: plan.Share, Encrypted: encryptedCompaction(task.plan)}
+	defer spill.Close()
+	require.True(t, spill.Encrypted)
+	buffer.spill = &spill
+	record := clusteringTestRecord(t, schema, 1, 1)
+	defer record.Release()
+	require.NoError(t, buffer.writeClusterRows(record, &clusterRows{rows: []int{0}}))
+	require.Zero(t, writer.writes)
+	require.ErrorIs(t, task.flushAll(t.Context(), &spill, plan), writer.writeErr)
+	require.Nil(t, buffer.builder)
+	require.True(t, buffer.closed)
 	require.Equal(t, 1, writer.closes)
 }

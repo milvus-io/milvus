@@ -36,8 +36,7 @@ type Source struct {
 // has succeeded.
 type IntermediateWriterFactory func(
 	ctx context.Context,
-	round int,
-	group int,
+	round, group, nextReaders int,
 ) (writer storage.RecordWriter, commit func(rows int64) (Source, error), err error)
 
 // FinalWriterFactory is lazy: Import V3 must not create or close a formal
@@ -101,7 +100,11 @@ func (e *MergeExecutor) Execute(
 	inputs := append([]Source(nil), sources...)
 	round := 0
 	for len(inputs) > e.FanIn {
-		next := make([]Source, 0, (len(inputs)+e.FanIn-1)/e.FanIn)
+		runs := (len(inputs) + e.FanIn - 1) / e.FanIn
+		next := make([]Source, 0, runs)
+		// Size IPC messages for the widest group that can consume these runs.
+		// A singleton may be carried forward, but later rounds only get narrower.
+		nextReaders := min(runs, e.FanIn)
 		for groupStart, groupIndex := 0, 0; groupStart < len(inputs); groupIndex++ {
 			groupEnd := groupStart + e.FanIn
 			if groupEnd > len(inputs) {
@@ -113,7 +116,7 @@ func (e *MergeExecutor) Execute(
 				next = append(next, group[0])
 				continue
 			}
-			source, err := e.mergeIntermediate(ctx, round, groupIndex, group)
+			source, err := e.mergeIntermediate(ctx, round, groupIndex, nextReaders, group)
 			if err != nil {
 				return 0, err
 			}
@@ -200,13 +203,13 @@ func (w *lazyRecordWriter) Abort() {
 
 func (e *MergeExecutor) mergeIntermediate(
 	ctx context.Context,
-	round, group int,
+	round, group, nextReaders int,
 	inputs []Source,
 ) (Source, error) {
 	if e.Intermediate == nil {
 		return Source{}, merr.WrapErrImportSysFailedMsg("import merge intermediate writer factory is nil")
 	}
-	writer, commit, err := e.Intermediate(ctx, round, group)
+	writer, commit, err := e.Intermediate(ctx, round, group, nextReaders)
 	if err != nil {
 		return Source{}, err
 	}

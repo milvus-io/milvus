@@ -528,7 +528,7 @@ func (t *mixCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 	// Unsorted outputs are intermediate segments. Their final sort builds the index.
 	textIndexStart := time.Now()
 	for _, segment := range res {
-		if segment.GetNumOfRows() == 0 || !segment.GetIsSorted() {
+		if segment.GetNumOfRows() == 0 || (!segment.GetIsSorted() && !segment.GetIsSortedByNamespace()) {
 			continue
 		}
 		if err := indexes.finish(ctx, segment, nil); err != nil {

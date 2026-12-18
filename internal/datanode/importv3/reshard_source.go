@@ -41,7 +41,7 @@ import (
 type sourceStream struct {
 	spec    *sourceSpec
 	files   []*internalpb.ImportFile
-	writer  *fragmentWriter // the source ctx derives from its ctx; its error stops the read side
+	ctx     context.Context
 	timings *reshardStageTimings
 
 	// readWait is the time the routing side was starved of the next prepared
@@ -51,15 +51,15 @@ type sourceStream struct {
 }
 
 func newReshardSourceStream(
+	ctx context.Context,
 	spec *sourceSpec,
 	files []*internalpb.ImportFile,
-	writer *fragmentWriter,
 	timings *reshardStageTimings,
 ) *sourceStream {
 	return &sourceStream{
 		spec:    spec,
 		files:   files,
-		writer:  writer,
+		ctx:     ctx,
 		timings: timings,
 	}
 }
@@ -71,23 +71,20 @@ func (s *sourceStream) consume(visit func(*storage.InsertData, *internalpb.Impor
 		}
 		debug.FreeOSMemory()
 	}
-	return s.writer.cancelErr()
+	return s.ctx.Err()
 }
 
 func (s *sourceStream) consumeFile(file *internalpb.ImportFile, visit func(*storage.InsertData, *internalpb.ImportFile) error) error {
 	if file == nil {
 		return merr.WrapErrDataIntegrityMsg("nil ReshardTask source")
 	}
-	if err := s.writer.cancelErr(); err != nil {
+	if err := s.ctx.Err(); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithCancel(s.writer.ctx)
+	ctx, cancel := context.WithCancel(s.ctx)
 	defer cancel()
 	reader, err := s.newReader(ctx, file)
 	if err != nil {
-		if writeErr := s.writer.Err(); writeErr != nil {
-			return writeErr
-		}
 		return err
 	}
 	defer reader.Close()
@@ -97,7 +94,7 @@ func (s *sourceStream) consumeFile(file *internalpb.ImportFile, visit func(*stor
 		start := time.Now()
 		batch, ok, err := stage.next()
 		s.readWait += time.Since(start)
-		if stopErr := s.writer.cancelErr(); stopErr != nil {
+		if stopErr := s.ctx.Err(); stopErr != nil {
 			return stopErr
 		}
 		if err != nil {

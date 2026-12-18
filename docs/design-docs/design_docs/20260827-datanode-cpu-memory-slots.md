@@ -176,8 +176,18 @@ proven upper bound on RSS.
 
 ## Configuration and validation
 
-Under dataCoord.taskResource, vectorIndexCPU and clusteringCompactionCPU
-default to 8 cores, scalarIndexCPU and analyzeCPU to 4, and defaultCPU to 1.
+DataCoord reads one CPU request per task from `dataCoord.taskResource`.
+Standalone text and JSON jobs have separate requests. Building dictionaries
+inside a sort or merge uses the parent task's request. PreImport V3 selects
+the metadata request only when every file can skip the data scan.
+
+| Default cores | Configuration keys |
+| --- | --- |
+| 8 | `vectorIndexCPU`, `analyzeCPU`, `clusteringCompactionCPU`, `statsCPU` (BM25), `jsonKeyStatsCPU`, `importV2CPU`, `reshardCPU` |
+| 4 | `scalarIndexCPU`, `mixCompactionCPU`, `sortCPU`, `preImportV2CPU` |
+| 2 | `l0CompactionCPU`, `textStatsCPU`, `preImportV3CPU` (scan) |
+| 1 | `preImportV3MetadataCPU`, `importV3CPU`, `externalRefreshCPU`, `defaultCPU` |
+
 The default copy and external refresh reservations are 1 GiB each.
 
 Regression tests cover exact selected-price propagation, memory-only admission,

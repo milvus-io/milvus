@@ -12,6 +12,7 @@ import (
 	"sync"
 	"syscall"
 
+	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/ipc"
 	"github.com/cockroachdb/errors"
 
@@ -40,18 +41,17 @@ func (b *OutputBatch) Release() {
 	*b = OutputBatch{}
 }
 
-// OutputBuffer has one producer per destination. A full buffer can still be
-// the last one, so wait for overflow before spilling its first record.
+// OutputBuffer has one producer per destination.
 type OutputBuffer struct {
 	OutputBatch
 	spills []spillRange
 }
 
 // Append makes room before gathering rows. A single oversized row is
-// indivisible. An exact fit can wait for the next append if it might spill.
+// indivisible. Passing nil for send stages each piece for ordered replay.
 func (b *OutputBuffer) Append(s *OutputSpill, size int64, gather func() (Record, error), send func(OutputBatch) error) error {
 	if size > s.Share-b.LogicalBytes {
-		if err := b.flush(s, true, send); err != nil {
+		if err := b.Flush(s, send); err != nil {
 			return err
 		}
 	}
@@ -60,28 +60,21 @@ func (b *OutputBuffer) Append(s *OutputSpill, size int64, gather func() (Record,
 		return err
 	}
 	b.add(record, size)
-	if b.LogicalBytes > s.Share || (b.LogicalBytes == s.Share && !s.CanCombine()) {
-		return b.flush(s, true, send)
+	if b.LogicalBytes >= s.Share {
+		return b.Flush(s, send)
 	}
 	return nil
 }
 
-// Flush transfers the batch to send on success. Once a destination spills,
-// its tail must follow the earlier pieces through replay.
+// Flush stages the batch when send is nil. Otherwise send takes ownership on success.
 func (b *OutputBuffer) Flush(s *OutputSpill, send func(OutputBatch) error) error {
-	return b.flush(s, false, send)
-}
-
-func (b *OutputBuffer) flush(s *OutputSpill, overflow bool, send func(OutputBatch) error) error {
 	if b.Rows == 0 {
 		return nil
 	}
-	if len(b.spills) > 0 || (overflow && s.CanCombine()) {
-		piece, err := s.append(b.OutputBatch)
-		if err != nil {
+	if send == nil {
+		if err := b.stage(s, b.OutputBatch); err != nil {
 			return err
 		}
-		b.spills = append(b.spills, piece)
 		b.Release()
 		return nil
 	}
@@ -89,6 +82,22 @@ func (b *OutputBuffer) flush(s *OutputSpill, overflow bool, send func(OutputBatc
 		return err
 	}
 	b.OutputBatch = OutputBatch{}
+	return nil
+}
+
+// StageRecord borrows a batch already sized by the destination builder.
+func (b *OutputBuffer) StageRecord(s *OutputSpill, record Record, size int64) error {
+	var input OutputBatch
+	input.add(record, size)
+	return b.stage(s, input)
+}
+
+func (b *OutputBuffer) stage(s *OutputSpill, input OutputBatch) error {
+	piece, err := s.append(input)
+	if err != nil {
+		return err
+	}
+	b.spills = append(b.spills, piece)
 	return nil
 }
 
@@ -102,13 +111,16 @@ type spillRange struct {
 // a schema and field layout. Each destination owns its range order, so
 // interleaved appends need no external sort or per-destination file.
 type OutputSpill struct {
-	Share, ReplayBatch int64
-	mu                 sync.Mutex
-	file               *os.File
-	writer             *ipc.FileWriter
-	field2Col          map[FieldID]int
-	records            int
-	err                error
+	Share int64
+	// Seal each IPC record with a task-local key for encrypted inputs or outputs.
+	Encrypted bool
+	sealed    *sealedSpill
+	mu        sync.Mutex
+	file      *os.File
+	writer    *ipc.FileWriter
+	field2Col map[FieldID]int
+	records   int
+	err       error
 }
 
 func spillIOError(path string, err error) error {
@@ -116,10 +128,6 @@ func spillIOError(path string, err error) error {
 		return merr.Wrap(merr.ErrServiceResourceInsufficient, path+": "+err.Error())
 	}
 	return ToMilvusIoError(path, err)
-}
-
-func (s *OutputSpill) CanCombine() bool {
-	return s.Share < s.ReplayBatch
 }
 
 // OutputSpillRoot is also swept at DataNode startup with the local merge runs.
@@ -147,7 +155,11 @@ func (s *OutputSpill) open(first *simpleArrowRecord) error {
 		return spillIOError(root, err)
 	}
 	s.file = file
-	s.writer, err = ipc.NewFileWriter(file, ipc.WithSchema(first.r.Schema()))
+	if s.Encrypted {
+		s.sealed, err = newSealedSpill()
+	} else {
+		s.writer, err = ipc.NewFileWriter(file, ipc.WithSchema(first.r.Schema()))
+	}
 	if err != nil {
 		return spillIOError(file.Name(), err)
 	}
@@ -170,7 +182,13 @@ func (s *OutputSpill) append(input OutputBatch) (spillRange, error) {
 		if s.err != nil {
 			return spillRange{}, s.err
 		}
-		if err := s.writer.Write(r.r); err != nil {
+		var err error
+		if s.sealed != nil {
+			err = s.sealed.write(s.file, r.r)
+		} else {
+			err = s.writer.Write(r.r)
+		}
+		if err != nil {
 			s.err = spillIOError(s.file.Name(), err)
 			return spillRange{}, s.err
 		}
@@ -185,7 +203,13 @@ func (s *OutputSpill) read(ctx context.Context, reader *ipc.FileReader, piece sp
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		record, err := reader.RecordAt(i)
+		var record arrow.Record
+		var err error
+		if s.sealed != nil {
+			record, err = s.sealed.read(s.file, i)
+		} else {
+			record, err = reader.RecordAt(i)
+		}
 		if err != nil {
 			return spillIOError(s.file.Name(), err)
 		}
@@ -197,7 +221,24 @@ func (s *OutputSpill) read(ctx context.Context, reader *ipc.FileReader, piece sp
 	return nil
 }
 
+func (s *OutputSpill) openReader() (*ipc.FileReader, error) {
+	if s.sealed != nil {
+		return nil, nil
+	}
+	err := s.writer.Close()
+	s.writer = nil
+	if err != nil {
+		return nil, spillIOError(s.file.Name(), err)
+	}
+	reader, err := ipc.NewFileReader(s.file)
+	if err != nil {
+		return nil, spillIOError(s.file.Name(), err)
+	}
+	return reader, nil
+}
+
 func (s *OutputSpill) Close() {
+	s.sealed = nil
 	if s.file == nil {
 		return
 	}
@@ -208,58 +249,4 @@ func (s *OutputSpill) Close() {
 	if err := os.Remove(s.file.Name()); err != nil {
 		mlog.Warn(context.Background(), "failed to remove output spill", mlog.Err(err))
 	}
-}
-
-// ReplayOutputs runs after all direct writes have drained. One handoff
-// across destinations overlaps the next read with the previous write.
-// Always drain that write, including on cancellation or a failed read.
-func ReplayOutputs[T any](ctx context.Context, s *OutputSpill, outputs []*OutputBuffer,
-	send func(*OutputCommits[T], int, OutputBatch) error,
-) ([]T, error) {
-	var commits OutputCommits[T]
-	err := s.replay(ctx, outputs, func(i int, input OutputBatch) error {
-		return send(&commits, i, input)
-	})
-	results, writeErr := commits.Wait()
-	if writeErr != nil {
-		return nil, writeErr
-	}
-	if err != nil {
-		return nil, err
-	}
-	return results, ctx.Err()
-}
-
-func (s *OutputSpill) replay(ctx context.Context, outputs []*OutputBuffer, send func(int, OutputBatch) error) error {
-	if s.file == nil {
-		return ctx.Err()
-	}
-	err := s.writer.Close()
-	s.writer = nil
-	if err != nil {
-		return spillIOError(s.file.Name(), err)
-	}
-	reader, err := ipc.NewFileReader(s.file)
-	if err != nil {
-		return spillIOError(s.file.Name(), err)
-	}
-	defer reader.Close()
-
-	var input OutputBatch
-	defer input.Release()
-	for i, output := range outputs {
-		for j, piece := range output.spills {
-			if err := s.read(ctx, reader, piece, &input); err != nil {
-				return err
-			}
-			if j+1 < len(output.spills) && input.LogicalBytes+output.spills[j+1].logicalBytes <= s.ReplayBatch {
-				continue
-			}
-			if err := send(i, input); err != nil {
-				return err
-			}
-			input = OutputBatch{}
-		}
-	}
-	return ctx.Err()
 }

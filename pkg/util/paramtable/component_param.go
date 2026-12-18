@@ -375,6 +375,7 @@ type commonConfig struct {
 	DataNodeReaderThreadPoolCoefficient ParamItem `refreshable:"false"`
 	ReadBatchCount                      ParamItem `refreshable:"false"`
 	WriteBufferCoefficient              ParamItem `refreshable:"false"`
+	WriterMemorySizeInMB                ParamItem `refreshable:"false"`
 	ManifestTransactionRetryLimit       ParamItem `refreshable:"true"`
 	ManifestFFIConcurrency              ParamItem `refreshable:"false"`
 	SimdType                            ParamItem `refreshable:"false"`
@@ -1048,6 +1049,21 @@ This configuration is only used by querynode and indexnode, it selects CPU instr
 		Export: true,
 	}
 	p.WriteBufferCoefficient.Init(base.mgr)
+
+	p.WriterMemorySizeInMB = ParamItem{
+		Key:          "common.storage.writerMemorySizeInMB",
+		Version:      "3.0.0",
+		DefaultValue: "32",
+		Formatter: func(v string) string {
+			if n := getAsInt64(v); n <= 0 || n > (1<<63-1)>>20 {
+				return p.WriterMemorySizeInMB.DefaultValue
+			}
+			return v
+		},
+		Doc:    "Estimated memory per open writer in MiB. Smaller output buffers and sorted outputs use local staging before parallel upload.",
+		Export: true,
+	}
+	p.WriterMemorySizeInMB.Init(base.mgr)
 
 	p.ArrowReaderHoleSizeLimitBytes = ParamItem{
 		Key:          "common.arrow.reader.holeSizeLimitBytes",
@@ -6601,7 +6617,15 @@ type dataCoordConfig struct {
 	TaskResourceMixCompactionCPU                ParamItem `refreshable:"true"`
 	TaskResourceL0CompactionCPU                 ParamItem `refreshable:"true"`
 	TaskResourceStatsCPU                        ParamItem `refreshable:"true"`
-	TaskResourceImportCPU                       ParamItem `refreshable:"true"`
+	TaskResourceTextStatsCPU                    ParamItem `refreshable:"true"`
+	TaskResourceJSONKeyStatsCPU                 ParamItem `refreshable:"true"`
+	TaskResourceSortCPU                         ParamItem `refreshable:"true"`
+	TaskResourcePreImportV2CPU                  ParamItem `refreshable:"true"`
+	TaskResourceImportV2CPU                     ParamItem `refreshable:"true"`
+	TaskResourcePreImportV3CPU                  ParamItem `refreshable:"true"`
+	TaskResourcePreImportV3MetadataCPU          ParamItem `refreshable:"true"`
+	TaskResourceReshardCPU                      ParamItem `refreshable:"true"`
+	TaskResourceImportV3CPU                     ParamItem `refreshable:"true"`
 	TaskResourceExternalRefreshCPU              ParamItem `refreshable:"true"`
 	TaskResourceDefaultCPU                      ParamItem `refreshable:"true"`
 	TaskResourceIndexMemoryFactor               ParamItem `refreshable:"true"`
@@ -8138,7 +8162,7 @@ raise this for files written with small row groups, many columns, or untruncated
 	p.ImportFragmentSizeInMB = ParamItem{
 		Key:          "dataCoord.import.fragmentSizeInMB",
 		Version:      "3.0.0",
-		Doc:          "Target size in MiB for sorted Import V3 fragments and grouping spilled Import V2 records.",
+		Doc:          "Target size in MiB for sorted Import V3 fragments.",
 		DefaultValue: "128",
 		PanicIfEmpty: false,
 		Export:       true,
@@ -8402,95 +8426,34 @@ re-ingesting. A job that timed out before applying carries 0 and left the collec
 	}
 	p.AnalyzeTaskSlotUsage.Init(base.mgr)
 
-	p.TaskResourceVectorIndexCPU = ParamItem{
-		Key:          "dataCoord.taskResource.vectorIndexCPU",
-		Version:      "3.0.1",
-		DefaultValue: "8",
-		Doc:          "cpu cores a vector index build task is expected to use; used by DataCoord to place tasks across DataNodes",
-		Export:       false,
+	initCPU := func(item *ParamItem, key, cores, task string) {
+		*item = ParamItem{
+			Key:          "dataCoord.taskResource." + key,
+			Version:      "3.0.1",
+			DefaultValue: cores,
+			Doc:          task + " CPU request in cores for DataCoord placement.",
+			Export:       false,
+		}
+		item.Init(base.mgr)
 	}
-	p.TaskResourceVectorIndexCPU.Init(base.mgr)
-
-	p.TaskResourceScalarIndexCPU = ParamItem{
-		Key:          "dataCoord.taskResource.scalarIndexCPU",
-		Version:      "3.0.1",
-		DefaultValue: "4",
-		Doc:          "cpu cores a scalar index or FM-index build task is expected to use",
-		Export:       false,
-	}
-	p.TaskResourceScalarIndexCPU.Init(base.mgr)
-
-	p.TaskResourceAnalyzeCPU = ParamItem{
-		Key:          "dataCoord.taskResource.analyzeCPU",
-		Version:      "3.0.1",
-		DefaultValue: "4",
-		Doc:          "cpu cores an analyze task is expected to use",
-		Export:       false,
-	}
-	p.TaskResourceAnalyzeCPU.Init(base.mgr)
-
-	p.TaskResourceClusteringCompactionCPU = ParamItem{
-		Key:          "dataCoord.taskResource.clusteringCompactionCPU",
-		Version:      "3.0.1",
-		DefaultValue: "8",
-		Doc:          "cpu cores a clustering compaction task is expected to use",
-		Export:       false,
-	}
-	p.TaskResourceClusteringCompactionCPU.Init(base.mgr)
-
-	p.TaskResourceMixCompactionCPU = ParamItem{
-		Key:          "dataCoord.taskResource.mixCompactionCPU",
-		Version:      "3.0.1",
-		DefaultValue: "4",
-		Doc:          "cpu cores a mix compaction task is expected to use",
-		Export:       false,
-	}
-	p.TaskResourceMixCompactionCPU.Init(base.mgr)
-
-	p.TaskResourceStatsCPU = ParamItem{
-		Key:          "dataCoord.taskResource.statsCPU",
-		Version:      "3.0.1",
-		DefaultValue: "8",
-		Doc:          "cpu cores a stats or sort compaction task is expected to use",
-		Export:       false,
-	}
-	p.TaskResourceStatsCPU.Init(base.mgr)
-
-	p.TaskResourceImportCPU = ParamItem{
-		Key:          "dataCoord.taskResource.importCPU",
-		Version:      "3.0.1",
-		DefaultValue: "8",
-		Doc:          "cpu cores an import, pre-import, or reshard task is expected to use",
-		Export:       false,
-	}
-	p.TaskResourceImportCPU.Init(base.mgr)
-
-	p.TaskResourceL0CompactionCPU = ParamItem{
-		Key:          "dataCoord.taskResource.l0CompactionCPU",
-		Version:      "3.0.1",
-		DefaultValue: "2",
-		Doc:          "cpu cores an L0 compaction task is expected to use",
-		Export:       false,
-	}
-	p.TaskResourceL0CompactionCPU.Init(base.mgr)
-
-	p.TaskResourceExternalRefreshCPU = ParamItem{
-		Key:          "dataCoord.taskResource.externalRefreshCPU",
-		Version:      "3.0.1",
-		DefaultValue: "1",
-		Doc:          "cpu cores an external-collection refresh task is expected to use",
-		Export:       false,
-	}
-	p.TaskResourceExternalRefreshCPU.Init(base.mgr)
-
-	p.TaskResourceDefaultCPU = ParamItem{
-		Key:          "dataCoord.taskResource.defaultCPU",
-		Version:      "3.0.1",
-		DefaultValue: "1",
-		Doc:          "cpu cores every other task type (scalar index, stats, mix/l0/sort compaction, import, copy segment, external refresh) is expected to use",
-		Export:       false,
-	}
-	p.TaskResourceDefaultCPU.Init(base.mgr)
+	initCPU(&p.TaskResourceVectorIndexCPU, "vectorIndexCPU", "8", "Vector index build")
+	initCPU(&p.TaskResourceScalarIndexCPU, "scalarIndexCPU", "4", "Scalar or FM index build")
+	initCPU(&p.TaskResourceAnalyzeCPU, "analyzeCPU", "8", "Analyze")
+	initCPU(&p.TaskResourceClusteringCompactionCPU, "clusteringCompactionCPU", "8", "Clustering compaction")
+	initCPU(&p.TaskResourceMixCompactionCPU, "mixCompactionCPU", "4", "Mix compaction or schema version bump")
+	initCPU(&p.TaskResourceL0CompactionCPU, "l0CompactionCPU", "2", "L0 compaction")
+	initCPU(&p.TaskResourceStatsCPU, "statsCPU", "8", "BM25 statistics")
+	initCPU(&p.TaskResourceTextStatsCPU, "textStatsCPU", "2", "Standalone text statistics")
+	initCPU(&p.TaskResourceJSONKeyStatsCPU, "jsonKeyStatsCPU", "8", "Standalone JSON key statistics")
+	initCPU(&p.TaskResourceSortCPU, "sortCPU", "4", "Segment sort, including inline dictionaries")
+	initCPU(&p.TaskResourcePreImportV2CPU, "preImportV2CPU", "4", "PreImport V2 scan")
+	initCPU(&p.TaskResourceImportV2CPU, "importV2CPU", "8", "Import V2")
+	initCPU(&p.TaskResourcePreImportV3CPU, "preImportV3CPU", "2", "PreImport V3 scan")
+	initCPU(&p.TaskResourcePreImportV3MetadataCPU, "preImportV3MetadataCPU", "1", "PreImport V3 metadata read")
+	initCPU(&p.TaskResourceReshardCPU, "reshardCPU", "8", "Reshard")
+	initCPU(&p.TaskResourceImportV3CPU, "importV3CPU", "1", "Import V3 fragment merge")
+	initCPU(&p.TaskResourceExternalRefreshCPU, "externalRefreshCPU", "1", "External collection refresh")
+	initCPU(&p.TaskResourceDefaultCPU, "defaultCPU", "1", "Segment copy and fallback tasks")
 
 	// These multipliers price admission only. DataNode sizes I/O from the
 	// unscaled basis carried in the request, even when the factor changes.
@@ -8515,8 +8478,8 @@ re-ingesting. A job that timed out before applying carries 0 and left the collec
 	initMemoryFactor(&p.TaskResourceScalarIndexMemoryFactor, "scalarIndexMemoryFactor", "2", "Scalar index field size")
 	initMemoryFactor(&p.TaskResourceFMIndexMemoryFactor, "fmIndexMemoryFactor", "1", "FM index modeled peak")
 	initMemoryFactor(&p.TaskResourceStatsMemoryFactor, "statsMemoryFactor", "2", "BM25 statistics input")
-	initMemoryFactor(&p.TaskResourceTextStatsMemoryFactor, "textStatsMemoryFactor", "1", "Standalone text statistics reservation (512 MiB minimum)")
-	initMemoryFactor(&p.TaskResourceJSONKeyStatsMemoryFactor, "jsonKeyStatsMemoryFactor", "1", "Standalone JSON key statistics reservation (512 MiB minimum)")
+	initMemoryFactor(&p.TaskResourceTextStatsMemoryFactor, "textStatsMemoryFactor", "2", "Standalone text statistics input (512 MiB minimum before scaling)")
+	initMemoryFactor(&p.TaskResourceJSONKeyStatsMemoryFactor, "jsonKeyStatsMemoryFactor", "2", "Standalone JSON key statistics input (512 MiB minimum before scaling)")
 	initMemoryFactor(&p.TaskResourceSortMemoryFactor, "sortMemoryFactor", "2", "Whole-segment sorting, including inline dictionaries")
 	initMemoryFactor(&p.TaskResourceMergeSortMemoryFactor, "mergeSortMemoryFactor", "2", "Sorted merge")
 	initMemoryFactor(&p.TaskResourceMergeSplitMemoryFactor, "mergeSplitMemoryFactor", "2", "Merge split")
@@ -8538,7 +8501,7 @@ re-ingesting. A job that timed out before applying carries 0 and left the collec
 		Key:          "dataCoord.taskResource.minTaskMemory",
 		Version:      "3.0.1",
 		DefaultValue: "64m",
-		Doc:          "Minimum working set before admission multipliers. Fixed estimates use this as a task minimum. Does not size I/O buffers.",
+		Doc:          "Minimum working set before admission multipliers and before splitting reads across rounds and streams. Fixed estimates use this as a task minimum. Write buffers use the original task size.",
 		Export:       false,
 	}
 	p.TaskResourceMinTaskMemory.Init(base.mgr)

@@ -49,6 +49,13 @@ func compactionTargetSegmentSize(plan *datapb.CompactionPlan) int64 {
 	return taskcost.SegmentBasis(plan.GetMaxSize())
 }
 
+// Cluster can resolve encryption from the collection schema even when
+// the plan carries no explicit storage plugin context.
+func encryptedCompaction(plan *datapb.CompactionPlan) bool {
+	_, encrypted := hookutil.ParseEzIDFromProperties(plan.GetSchema().GetProperties())
+	return encrypted || len(plan.GetPluginContext()) > 0
+}
+
 // compactionReadBasis returns the I/O basis supplied by DataCoord. Admission
 // can include other resident data, such as a scalar clustering histogram.
 // Older plans use the input size capped at the output target, or the target
