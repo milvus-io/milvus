@@ -19,6 +19,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/cockroachdb/errors"
+
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -93,7 +95,7 @@ func (h committingHandler) Handle(jc *importV3JobContext) error {
 	if err := jc.transitionTo(internalpb.ImportJobState_Completed, UpdateJobCompleteTime(completeTime)); err != nil {
 		return nil
 	}
-	totalDuration := jc.job.GetTR().ElapseSpan()
+	totalDuration := jc.job.TotalElapsed()
 	jc.metrics.observeTotal(totalDuration)
 	jc.log.Info(jc.ctx, "import job Committing done, all vchannels committed",
 		mlog.Duration("jobTimeCost/total", totalDuration))
@@ -112,15 +114,15 @@ func (h failedHandler) Handle(jc *importV3JobContext) error {
 	}
 	jc.log.Warn(jc.ctx, "Import job has failed, all tasks with the same jobID will be marked as failed",
 		mlog.String("reason", jc.job.GetReason()))
+	var errs []error
 	for _, task := range tasks {
-		err := jc.importMeta.UpdateTask(jc.ctx, task.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_Failed),
-			UpdateReason(jc.job.GetReason()))
-		if err != nil {
+		if err := jc.importMeta.UpdateTask(jc.ctx, task.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_Failed),
+			UpdateReason(jc.job.GetReason())); err != nil {
 			jc.log.Warn(jc.ctx, "failed to update import task state to failed", WrapTaskLog(task, mlog.Err(err))...)
-			continue
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // importingHandler waits for every ImportTaskV3 to complete, bumps the
@@ -148,15 +150,11 @@ func (h importingHandler) Handle(jc *importV3JobContext) error {
 	// Persist all completed-segment schema-version bumps before advancing the
 	// job. IndexBuilding is the marker-last write: a crash or a failed segment
 	// update leaves the job in Importing and this loop retries on the next tick.
-	segmentOps := make([]meta.UpdateOperator, 0, len(tasks))
-	for _, task := range tasks {
-		segmentID := task.(*importTaskV3).task.Load().GetSegmentId()
-		if segmentID == 0 {
-			continue
-		}
-		segment := jc.meta.GetSegment(jc.ctx, segmentID)
-		if segment != nil && segment.GetNumOfRows() > 0 && segment.GetSchemaVersion() != currentSchemaVersion {
-			segmentOps = append(segmentOps, updateImportV3SchemaVersion(segmentID, currentSchemaVersion))
+	segments := completedImportSegments(jc.meta, tasks)
+	var segmentOps []meta.UpdateOperator
+	for _, segment := range segments {
+		if segment.GetSchemaVersion() != currentSchemaVersion {
+			segmentOps = append(segmentOps, updateImportV3SchemaVersion(segment.GetID(), currentSchemaVersion))
 		}
 	}
 	if len(segmentOps) > 0 {
@@ -165,9 +163,11 @@ func (h importingHandler) Handle(jc *importV3JobContext) error {
 			return nil
 		}
 	}
-	if err := jc.transitionTo(internalpb.ImportJobState_IndexBuilding); err != nil {
+	snapshot := ComputeLogicalWriteBytes(jc.job, segments)
+	if err := jc.transitionTo(internalpb.ImportJobState_IndexBuilding, snapshot.apply); err != nil {
 		return nil
 	}
+	snapshot.observe(jc.ctx, jc.job)
 	jc.log.Info(jc.ctx, "import v3 import done")
 	return nil
 }

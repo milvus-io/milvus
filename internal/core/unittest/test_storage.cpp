@@ -1223,39 +1223,19 @@ TEST_F(StorageTest, InitLoonReaderThreadPool) {
     EXPECT_EQ(milvus_storage::ThreadPoolHolder::GetParallelism(), 1);
 }
 
-TEST_F(StorageTest, InitIndexBuildReadWindow) {
-    auto status = InitIndexBuildReadWindow(-1);
-    EXPECT_EQ(status.error_code, ConfigInvalid);
-    FreeErrorStatus(status);
-    status = InitIndexBuildReadWindow(5LL * 1024 * 1024 * 1024);
-    EXPECT_EQ(status.error_code, ConfigInvalid);
-    FreeErrorStatus(status);
-
-    status = InitIndexBuildReadWindow(512LL * 1024 * 1024);
-    ASSERT_EQ(status.error_code, Success) << status.error_msg;
-    EXPECT_EQ(
-        LoonFFIPropertiesSingleton::GetInstance().GetIndexBuildReadWindow(),
-        512LL * 1024 * 1024);
-
-    // The configured window stamps into per-task properties.
-    milvus_storage::api::Properties props;
-    LoonFFIPropertiesSingleton::GetInstance().ApplyIndexBuildReadWindow(props);
-    auto window = milvus_storage::api::GetValue<int64_t>(
-        std::make_shared<const milvus_storage::api::Properties>(props),
-        PROPERTY_READER_RECORD_BATCH_MAX_SIZE);
-    ASSERT_TRUE(window.ok()) << window.status().ToString();
-    EXPECT_EQ(window.ValueOrDie(), 512LL * 1024 * 1024);
-
-    // Reset to 0: no stamping, the registry default (32MB) applies.
-    status = InitIndexBuildReadWindow(0);
-    ASSERT_EQ(status.error_code, Success) << status.error_msg;
-    milvus_storage::api::Properties fresh;
-    LoonFFIPropertiesSingleton::GetInstance().ApplyIndexBuildReadWindow(fresh);
-    window = milvus_storage::api::GetValue<int64_t>(
-        std::make_shared<const milvus_storage::api::Properties>(fresh),
-        PROPERTY_READER_RECORD_BATCH_MAX_SIZE);
-    ASSERT_TRUE(window.ok()) << window.status().ToString();
-    EXPECT_EQ(window.ValueOrDie(), 32LL * 1024 * 1024);
+TEST_F(StorageTest, ReadBatchBytesAreTaskLocal) {
+    auto small = std::make_shared<milvus_storage::api::Properties>();
+    auto large = std::make_shared<milvus_storage::api::Properties>();
+    SetReadBatchBytes(*small, 12345);
+    SetReadBatchBytes(*large, 5LL << 30);
+    EXPECT_EQ(milvus_storage::api::GetValue<int64_t>(
+                  small, PROPERTY_READER_RECORD_BATCH_MAX_SIZE)
+                  .ValueOrDie(),
+              12345);
+    EXPECT_EQ(milvus_storage::api::GetValue<int64_t>(
+                  large, PROPERTY_READER_RECORD_BATCH_MAX_SIZE)
+                  .ValueOrDie(),
+              4LL << 30);
 }
 
 // The two prebuffer limits are validated against each other downstream (the

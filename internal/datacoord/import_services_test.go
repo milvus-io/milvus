@@ -826,7 +826,7 @@ func (s *ImportServicesSuite) TestCreateImportJobFromAck() {
 			defer save.UnPatch()
 			server := &Server{
 				allocator: &ackAllocator{}, handler: &ackHandler{},
-				importMeta: &bulkimport.Meta{Jobs: make(map[int64]bulkimport.ImportJob), Catalog: &ackCatalog{}},
+				importMeta: bulkimport.NewMetaForTest(&ackCatalog{}),
 			}
 			server.stateCode.Store(commonpb.StateCode_Healthy)
 			server.ddl = newDDLCallbacks(server)

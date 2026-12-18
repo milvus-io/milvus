@@ -32,6 +32,7 @@
 #include <gtest/gtest.h>
 
 #include "futures/Future.h"
+#include "index/Families.h"
 #include "test_utils/cachinglayer_test_utils.h"
 
 namespace milvus::segcore {
@@ -196,6 +197,21 @@ TEST(IndexInventoryTest, LifecycleReadsDoNotResolveLazyEntry) {
     EXPECT_TRUE(reader);
     EXPECT_EQ(calls.load(), 1);
     ASSERT_EQ(ResolvedIndexes(inventory).size(), 1);
+}
+
+TEST(IndexInventoryTest, InterimWarmupOutlivesProjectionDrop) {
+    auto owner = std::make_shared<InventoryTestIndex>();
+    IndexCapabilityEntry meta{
+        IndexKey{FieldId(10), IndexIdentity::SegmentLocal(7)}};
+    meta.family = index::families::kVectorMem;
+    meta.value_type = DataType::VECTOR_FLOAT;
+    IndexInventory source;
+    source.Register(std::make_shared<IndexInventory::Entry>(meta, owner));
+    auto successor = source;
+    successor.Drop(meta.key);
+    EXPECT_EQ(owner->cancellations, 0);
+    source.Drop(meta.key);
+    EXPECT_EQ(owner->cancellations, 1);
 }
 
 TEST(IndexInventoryTest,

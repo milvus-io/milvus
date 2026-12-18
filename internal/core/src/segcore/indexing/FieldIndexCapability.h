@@ -142,6 +142,12 @@ struct IndexRegistration {
     // Meaningful only when the registration is the DataCoord-declared PK lookup
     // index; otherwise UNKNOWN.
     PkIndexType pk_index_type{PkIndexType::UNKNOWN};
+
+    bool
+    IsInterimVector() const {
+        return kind == IndexKind::Vector &&
+               key.identity.kind() == IndexIdentity::Kind::SegmentLocal;
+    }
 };
 
 // Copies registration metadata and classifies the resolved family.

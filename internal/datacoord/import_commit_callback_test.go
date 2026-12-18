@@ -45,7 +45,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
-	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 )
 
 func newImportCommitCallbackTest(t *testing.T) (*Server, *datacoordkv.Catalog, message.BroadcastResultCommitImportMessageV2) {
@@ -56,7 +55,6 @@ func newImportCommitCallbackTest(t *testing.T) (*Server, *datacoordkv.Catalog, m
 	require.NoError(t, err)
 	require.NoError(t, imports.AddJob(ctx, &bulkimport.Job{
 		ImportJob: &datapb.ImportJob{JobID: 1, CollectionID: 100, Vchannels: []string{"v1", "v2"}, State: internalpb.ImportJobState_Uncommitted, CommitByCoordinator: true},
-		Tr:        timerecord.NewTimeRecorder("import-commit"),
 	}))
 	task := &bulkimport.Task{}
 	task.Task.Store(&datapb.ImportTaskV2{
@@ -577,6 +575,10 @@ func TestImportCommitCallbackPublishesBeforeCompleted(t *testing.T) {
 func TestImportCommitCallbackRetriesCompletionAfterRestart(t *testing.T) {
 	server, catalog, result := newLegacyImportCommitCallbackTest(t)
 	ctx := context.Background()
+	// The input was metered before publication. These segments have no logical sizes.
+	require.NoError(t, server.importMeta.UpdateJob(ctx, 1, func(job bulkimport.ImportJob) {
+		job.(*bulkimport.Job).LogicalWriteBytes = 1234
+	}))
 	// All segment metadata succeeds, but the final job write fails.
 	patch := failImportJobSave(func(job *datapb.ImportJob) bool {
 		return job.GetState() == internalpb.ImportJobState_Completed
@@ -587,6 +589,7 @@ func TestImportCommitCallbackRetriesCompletionAfterRestart(t *testing.T) {
 	restored, err := bulkimport.NewImportMeta(ctx, catalog, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, internalpb.ImportJobState_Committing, restored.GetJob(ctx, 1).GetState())
+	require.Equal(t, int64(1234), restored.GetJob(ctx, 1).GetLogicalWriteBytes())
 	server.importMeta = restored
 	server.ddl = newDDLCallbacks(server)
 	// A stale timeout snapshot must not fail a partially published commit.
@@ -596,6 +599,7 @@ func TestImportCommitCallbackRetriesCompletionAfterRestart(t *testing.T) {
 	require.Equal(t, internalpb.ImportJobState_Committing, restored.GetJob(ctx, 1).GetState())
 	require.NoError(t, server.ddl.CommitImportV2AckCallback(ctx, result))
 	require.Equal(t, internalpb.ImportJobState_Completed, restored.GetJob(ctx, 1).GetState())
+	require.Equal(t, int64(1234), restored.GetJob(ctx, 1).GetLogicalWriteBytes())
 	require.Equal(t, uint64(200), server.meta.GetSegment(ctx, 10).GetCommitTimestamp())
 }
 
@@ -751,7 +755,6 @@ func TestImportCommitCallbackV3JobPublishesVisibility(t *testing.T) {
 			State: internalpb.ImportJobState_Uncommitted, CommitByCoordinator: true,
 			Version: internalpb.ImportVersion_ImportVersionV3,
 		},
-		Tr: timerecord.NewTimeRecorder("import-commit"),
 	}))
 	metaStore := metacache.NewMetaStore(nil)
 	metaStore.PutCollection(&meta.CollectionInfo{ID: 100})

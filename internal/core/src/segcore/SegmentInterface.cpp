@@ -320,9 +320,18 @@ SegmentInternalInterface::Retrieve(tracer::TraceContext* trace_ctx,
 
     auto result_rows = GetResultRowCount(retrieve_results);
     int64_t output_data_size = 0;
+    bool check_decoded_size = false;
     if (!candidates && result_rows > 0) {
+        const auto* sealed =
+            dynamic_cast<const ChunkedSegmentSealedImpl*>(this);
         for (auto field_id : plan->field_ids_) {
-            output_data_size += get_field_avg_size(field_id) * result_rows;
+            if (sealed) {
+                const auto estimate = sealed->EstimateFieldSize(field_id);
+                output_data_size += estimate.avg_bytes * result_rows;
+                check_decoded_size |= estimate.requires_decoded_check;
+            } else {
+                output_data_size += get_field_avg_size(field_id) * result_rows;
+            }
         }
     }
     if (output_data_size > limit_size) {
@@ -400,6 +409,13 @@ SegmentInternalInterface::Retrieve(tracer::TraceContext* trace_ctx,
         get_entry_cost / 1000);
 
     milvus::futures::throwIfCancelled(cancel_token);
+    // Physical widths and group averages do not bound the serialized output.
+    if (check_decoded_size && !plan->plan_node_->has_percentile_ &&
+        results->ByteSizeLong() > static_cast<uint64_t>(limit_size)) {
+        ThrowInfo(RetrieveError,
+                  "query results exceed the limit size {}",
+                  limit_size);
+    }
     if (plan->plan_node_->has_percentile_ && limit_size > 0 &&
         results->ByteSizeLong() > limit_size) {
         ThrowInfo(RetrieveError,

@@ -4349,6 +4349,7 @@ func (h *HandlersV2) getImportJobProcess(ctx context.Context, c *gin.Context, an
 	returnData["progress"] = response.GetProgress()
 	returnData["importedRows"] = response.GetImportedRows()
 	returnData["totalRows"] = response.GetTotalRows()
+	returnData["logicalWriteBytes"] = response.GetLogicalWriteBytes()
 	reason := response.GetReason()
 	if reason != "" {
 		returnData["reason"] = reason

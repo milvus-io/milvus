@@ -44,28 +44,13 @@ func newGcpNativeObjectStorageWithConfig(ctx context.Context, c *objectstorage.C
 func (gcs *GcpNativeObjectStorage) GetObject(ctx context.Context, bucketName, objectName string,
 	offset int64, size int64,
 ) (FileReader, error) {
-	bucket := gcs.client.Bucket(bucketName)
-	_, err := bucket.Attrs(ctx)
-	if err != nil {
-		return nil, objectstorage.ToMilvusIoError(objectName, err)
+	// A range read returns the object attributes. Fetching them separately
+	// would add two metadata requests to every Parquet span.
+	obj := gcs.client.Bucket(bucketName).Object(objectName)
+	if size == 0 {
+		size = -1
 	}
-
-	obj := bucket.Object(objectName)
-	_, err = obj.Attrs(ctx)
-	if err != nil {
-		return nil, objectstorage.ToMilvusIoError(objectName, err)
-	}
-	var reader *storage.Reader
-	if offset == 0 && size == 0 {
-		reader, err = obj.NewReader(ctx)
-	} else {
-		length := size
-		if offset > 0 && size == 0 {
-			length = -1
-		}
-		reader, err = obj.NewRangeReader(ctx, offset, length)
-	}
-
+	reader, err := obj.NewRangeReader(ctx, offset, size)
 	if err != nil {
 		return nil, objectstorage.ToMilvusIoError(objectName, err)
 	}
