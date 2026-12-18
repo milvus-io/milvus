@@ -33,10 +33,9 @@ type PriorityQueue interface {
 	TaskCount() int
 	TaskCountBy(filter func(Task) bool) int
 	TaskCountByType(taskType taskcommon.Type) int
-	// RangeFrom visits up to budget queued tasks starting at cursor without
-	// copying the queue, returning the next cursor (wrapping to 0 at the end).
-	// Callers must not acquire external locks, invoke Task RPC/meta callbacks,
-	// or mutate the queue from fn.
+	// RangeFrom snapshots up to budget queued tasks starting at cursor and
+	// invokes fn for each task after releasing the queue lock, returning the
+	// next cursor (wrapping to 0 at the end).
 	RangeFrom(cursor int, budget int, fn func(Task) bool) int
 	TaskIDs() []int64
 }
@@ -45,7 +44,7 @@ var _ PriorityQueue = &priorityQueuePolicy{}
 
 // priorityQueuePolicy implements a priority queue that sorts tasks by taskID (smaller taskID has higher priority).
 // Heap indices and per-type counts are maintained under lock (a strict leaf lock;
-// callers of TaskCountBy and RangeFrom must not acquire external locks or invoke RPC callbacks).
+// callers of TaskCountBy must not acquire external locks or invoke RPC callbacks).
 type priorityQueuePolicy struct {
 	lock         sync.RWMutex
 	tasks        map[int64]Task
@@ -133,18 +132,15 @@ func (pqp *priorityQueuePolicy) Push(task Task) {
 
 func (pqp *priorityQueuePolicy) Pop() Task {
 	pqp.lock.Lock()
+	defer pqp.lock.Unlock()
+
 	if pqp.heap.Len() == 0 {
-		pqp.lock.Unlock()
 		return nil
 	}
 
 	item := heap.Pop(pqp.heap).(pqItem)
 	delete(pqp.tasks, item.id)
 	pqp.decrementTypeCount(item.taskType)
-	pqp.lock.Unlock()
-
-	// Preserve the single GetTaskID read on Pop outside the leaf queue lock.
-	_ = item.task.GetTaskID()
 	return item.task
 }
 
@@ -182,27 +178,57 @@ func (pqp *priorityQueuePolicy) TaskCountByType(taskType taskcommon.Type) int {
 	return pqp.countsByType[taskType]
 }
 
-func (pqp *priorityQueuePolicy) RangeFrom(cursor int, budget int, fn func(Task) bool) int {
+// rangeFromStackCap sizes the stack buffer used by RangeFrom so normal
+// budgeted scans (<= 512) snapshot under RLock with zero heap allocations.
+const rangeFromStackCap = 512
+
+func (pqp *priorityQueuePolicy) snapshotRange(cursor int, budget int, buf []Task) (snapshot []Task, start int, end int, total int) {
 	pqp.lock.RLock()
 	defer pqp.lock.RUnlock()
 
-	n := len(pqp.heap.items)
-	if n == 0 || budget <= 0 {
-		return 0
+	total = len(pqp.heap.items)
+	if total == 0 {
+		return nil, 0, 0, 0
 	}
-	if cursor < 0 || cursor >= n {
+	if cursor < 0 || cursor >= total {
 		cursor = 0
 	}
-	end := cursor + budget
-	if end > n {
-		end = n
+	// Compute count before adding to cursor to prevent signed int overflow when
+	// cursor > 0 and budget is near math.MaxInt.
+	count := min(budget, total-cursor)
+	start = cursor
+	end = start + count
+	if count <= len(buf) {
+		snapshot = buf[:count]
+	} else {
+		snapshot = make([]Task, count)
 	}
-	for i := cursor; i < end; i++ {
-		if !fn(pqp.heap.items[i].task) {
-			if i+1 >= n {
+	for i := 0; i < count; i++ {
+		snapshot[i] = pqp.heap.items[start+i].task
+	}
+	return snapshot, start, end, total
+}
+
+func (pqp *priorityQueuePolicy) RangeFrom(cursor int, budget int, fn func(Task) bool) int {
+	if budget <= 0 {
+		return 0
+	}
+
+	var stackBuf [rangeFromStackCap]Task
+	snapshot, start, end, n := pqp.snapshotRange(cursor, budget, stackBuf[:])
+	if len(snapshot) == 0 {
+		return 0
+	}
+
+	// Invoke fn after releasing pqp.lock so callbacks cannot invert lock order
+	// with external task/meta locks or re-entrant queue operations.
+	for i, task := range snapshot {
+		if !fn(task) {
+			next := start + i + 1
+			if next >= n {
 				return 0
 			}
-			return i + 1
+			return next
 		}
 	}
 	if end >= n {

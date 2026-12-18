@@ -176,7 +176,7 @@ func TestTaskMetricsTracker_ConcurrentZeroDrift(t *testing.T) {
 		defer readerWG.Done()
 		var pBuf [16]oldestTaskSummary
 		var rBuf [16]oldestTaskSummary
-		var cBuf [64]stateCountSummary
+		var cBuf [96]stateCountSummary
 		for {
 			select {
 			case <-stopReader:
@@ -200,7 +200,7 @@ func TestTaskMetricsTracker_ConcurrentZeroDrift(t *testing.T) {
 	}
 	var pBuf [16]oldestTaskSummary
 	var rBuf [16]oldestTaskSummary
-	var cBuf [64]stateCountSummary
+	var cBuf [96]stateCountSummary
 	pending, running, counts := tracker.snapshot(pBuf[:0], rBuf[:0], cBuf[:0])
 	assert.Empty(t, pending)
 	assert.Len(t, running, 2)
@@ -299,6 +299,55 @@ func TestGlobalScheduler_UpdateTaskTimeMetricsAndTaskVersion(t *testing.T) {
 	// Finishing the task on worker must NOT observe TaskVersion a second time for the same attempt.
 	s.check()
 	assert.Equal(t, int32(1), versionCalls.Load(), "single-attempt successful task must observe TaskVersion once, not twice")
+}
+
+func TestGlobalScheduler_LocalNeedsWorkerObservesTaskVersionOnce(t *testing.T) {
+	cluster := session.NewMockCluster(t)
+	cluster.EXPECT().QuerySlot().Return(map[int64]*session.WorkerSlots{
+		1: {NodeID: 1, AvailableSlots: 10},
+	}).Times(2)
+
+	s := NewGlobalTaskScheduler(context.Background(), cluster).(*globalTaskScheduler)
+	defer s.Stop()
+
+	var versionCalls atomic.Int32
+	base := NewMockTask(t)
+	var state atomic.Int32
+	state.Store(int32(taskcommon.Init))
+	base.EXPECT().GetTaskID().Return(int64(1)).Maybe()
+	base.EXPECT().GetTaskType().Return(taskcommon.Index).Maybe()
+	base.EXPECT().GetTaskState().RunAndReturn(func() taskcommon.State { return taskcommon.State(state.Load()) }).Maybe()
+	base.EXPECT().SetTaskTime(mock.Anything, mock.Anything).Return().Maybe()
+	base.EXPECT().GetTaskSlot().Return(int64(1)).Once()
+	base.EXPECT().GetTaskResource().Return(taskcommon.Resource{CPU: 1, Memory: 1}).Once()
+	base.EXPECT().GetTaskVersion().RunAndReturn(func() int64 {
+		versionCalls.Add(1)
+		return 1
+	}).Maybe()
+	base.EXPECT().CreateTaskOnWorker(int64(1), cluster, mock.Anything).Run(func(int64, session.Cluster, taskcommon.Resource) {
+		state.Store(int32(taskcommon.InProgress))
+	}).Once()
+
+	reclassified := &coordinatorTestTask{
+		MockTask: base,
+		state:    &state,
+	}
+	reclassified.complete = func(context.Context) {
+		reclassified.needsWorker = true
+	}
+
+	s.Enqueue(reclassified)
+
+	// Round 1: local attempt returns LocalNeedsWorker without executing -> no TaskVersion observation yet.
+	s.schedule()
+	s.localWG.Wait()
+	assert.Zero(t, versionCalls.Load(), "LocalNeedsWorker reclassification must not observe TaskVersion")
+	require.Equal(t, []int64{1}, s.pendingTasks.TaskIDs())
+
+	// Round 2: worker dispatch executes the task -> TaskVersion observed exactly once.
+	s.schedule()
+	assert.Equal(t, int32(1), versionCalls.Load(), "worker dispatch after LocalNeedsWorker must observe TaskVersion exactly once")
+	assert.True(t, s.runningTasks.Contain(1))
 }
 
 func TestGlobalScheduler_LocalReadyBidirectionalDynamicFlip(t *testing.T) {
@@ -477,6 +526,78 @@ func TestGlobalScheduler_LocalReadyBidirectionalDynamicFlip(t *testing.T) {
 		s.schedule()
 		s.localWG.Wait()
 		assert.True(t, completed.Load(), "interval-triggered fallback scan must discover false->true flip")
+	})
+
+	t.Run("cursor wraps back to prefix when queue keeps growing during sweep", func(t *testing.T) {
+		cluster := session.NewMockCluster(t)
+		cluster.EXPECT().QuerySlot().Return(map[int64]*session.WorkerSlots{}).Maybe()
+		s := NewGlobalTaskScheduler(context.Background(), cluster).(*globalTaskScheduler)
+		defer s.Stop()
+		s.localScanInterval = time.Hour
+
+		head := NewMockTask(t)
+		head.EXPECT().GetTaskID().Return(int64(1)).Maybe()
+		head.EXPECT().GetTaskType().Return(taskcommon.Compaction).Maybe()
+		head.EXPECT().GetTaskState().Return(taskcommon.Init).Maybe()
+		head.EXPECT().GetTaskSlot().Return(int64(1)).Maybe()
+		head.EXPECT().GetTaskResource().Return(taskcommon.Resource{CPU: 1, Memory: 1}).Maybe()
+		head.EXPECT().SetTaskTime(mock.Anything, mock.Anything).Return().Maybe()
+		s.Enqueue(head)
+
+		// Place target at ID 2 so it stays in the min-heap prefix.
+		var completed atomic.Bool
+		var canLocal atomic.Bool
+		canLocal.Store(false)
+		prefixTarget := newDynamicCoordinatorTestTask(t, 2, &canLocal, func(_ context.Context, state *atomic.Int32) {
+			completed.Store(true)
+			state.Store(int32(taskcommon.Finished))
+		})
+		s.Enqueue(prefixTarget)
+
+		nextID := int64(3)
+		enqueueFillers := func(count int) {
+			for i := 0; i < count; i++ {
+				id := nextID
+				nextID++
+				filler := NewMockTask(t)
+				filler.EXPECT().GetTaskID().Return(id).Maybe()
+				filler.EXPECT().GetTaskType().Return(taskcommon.Index).Maybe()
+				filler.EXPECT().GetTaskState().Return(taskcommon.Init).Maybe()
+				filler.EXPECT().SetTaskTime(mock.Anything, mock.Anything).Return().Maybe()
+				s.Enqueue(filler)
+			}
+		}
+
+		// Initial queue size > localFallbackScanBudget so sweep 1 spans 2 rounds.
+		enqueueFillers(localFallbackScanBudget + 50)
+
+		// Start sweep 1 while prefixTarget is still non-local; round 1 moves cursor to 512.
+		s.lastLocalScan = time.Now().Add(-2 * time.Hour)
+		s.schedule()
+		s.localWG.Wait()
+		assert.False(t, completed.Load())
+		require.True(t, s.localScanInProgress)
+		require.Equal(t, localFallbackScanBudget, s.localScanCursor)
+
+		// Flip prefixTarget to local-ready after round 1 passed the prefix, while
+		// growing the queue faster than the scan budget.
+		canLocal.Store(true)
+		enqueueFillers(localFallbackScanBudget * 2)
+
+		// Round 2 exhausts sweep 1's remaining budget and must wrap localScanCursor back to 0
+		// even though the queue grew well past cursor + budget.
+		s.schedule()
+		s.localWG.Wait()
+		assert.False(t, s.localScanInProgress, "sweep must finish boundedly even when queue grows")
+		assert.Zero(t, s.localScanCursor, "cursor must wrap to 0 when sweep budget is exhausted")
+
+		// Even with continued queue growth, the next sweep starts at 0 and scans the prefix.
+		enqueueFillers(localFallbackScanBudget)
+		s.lastLocalScan = time.Now().Add(-2 * time.Hour)
+		s.schedule()
+		s.localWG.Wait()
+		assert.True(t, completed.Load(), "wrapped sweep must revisit prefix and complete target")
+		assert.Nil(t, s.pendingTasks.Get(2))
 	})
 }
 
@@ -685,4 +806,58 @@ func TestGlobalScheduler_ConcurrentLifecycleNoZombies(t *testing.T) {
 	s.localReadyMu.Unlock()
 	assert.Zero(t, s.pendingTasks.TaskCount())
 	assert.Zero(t, s.tasks.Len())
+}
+
+func BenchmarkUpdateTaskTimeMetrics(b *testing.B) {
+	s := NewGlobalTaskScheduler(context.Background(), &stressCluster{}).(*globalTaskScheduler)
+	defer s.Stop()
+
+	allStates := []taskcommon.State{
+		taskcommon.None,
+		taskcommon.Init,
+		taskcommon.InProgress,
+		taskcommon.Finished,
+		taskcommon.Failed,
+		taskcommon.Retry,
+	}
+	now := time.Now()
+	var id int64 = 1
+	for _, taskType := range taskcommon.TypeList {
+		for _, state := range allStates {
+			if state == taskcommon.InProgress {
+				s.metrics.trackRunning(id, taskType, state, now)
+			} else {
+				s.metrics.trackPending(id, taskType, state, now)
+			}
+			id++
+		}
+	}
+
+	b.Run("SnapshotAllTypeStates", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			var (
+				pendingBuf [16]oldestTaskSummary
+				runningBuf [16]oldestTaskSummary
+				countsBuf  [96]stateCountSummary
+			)
+			pending, running, counts := s.metrics.snapshot(
+				pendingBuf[:0],
+				runningBuf[:0],
+				countsBuf[:0],
+			)
+			if len(pending) != len(taskcommon.TypeList) || len(running) != len(taskcommon.TypeList) || len(counts) != len(taskcommon.TypeList)*len(allStates) {
+				b.Fatalf("unexpected snapshot lengths: pending=%d running=%d counts=%d", len(pending), len(running), len(counts))
+			}
+		}
+	})
+
+	b.Run("Full", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			s.updateTaskTimeMetrics()
+		}
+	})
 }

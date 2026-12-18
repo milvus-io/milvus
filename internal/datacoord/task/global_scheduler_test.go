@@ -383,9 +383,9 @@ func TestGlobalScheduler_FinalizeStopsSlotCalculationAfterPop(t *testing.T) {
 	task := NewMockTask(t)
 	task.EXPECT().GetTaskResource().Return(taskcommon.Resource{CPU: 1, Memory: 1}).Maybe()
 	task.EXPECT().GetTaskID().RunAndReturn(func() int64 {
-		// Pop's first identity read removes the task from its queue map.
-		// The next read happens after Pop returns, before taking its key lock.
-		if armed.Load() && identityReads.Add(1) == 2 {
+		// Pop uses the cached item ID without calling GetTaskID, so the first
+		// identity read happens right after Pop returns, before taking its key lock.
+		if armed.Load() && identityReads.Add(1) == 1 {
 			close(taskPopped)
 			<-releasePopped
 		}

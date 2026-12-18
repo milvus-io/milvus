@@ -1,6 +1,7 @@
 package task
 
 import (
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -195,6 +196,64 @@ func TestFIFOQueue_RangeFrom(t *testing.T) {
 	})
 	assert.Equal(t, 4, wrappedCount)
 	assert.Equal(t, 4, next)
+
+	// Callback runs after releasing pqp.lock, so re-entrant queue mutations must not deadlock.
+	reentrantVisited := 0
+	next = queue.RangeFrom(0, 3, func(tk Task) bool {
+		reentrantVisited++
+		queue.Remove(tk.GetTaskID())
+		return true
+	})
+	assert.Equal(t, 3, reentrantVisited)
+	assert.Equal(t, 3, next)
+	assert.Equal(t, 7, queue.TaskCount())
+
+	// Budget exceeding rangeFromStackCap falls back to slice allocation without losing items.
+	largeQueue := NewPriorityQueuePolicy()
+	const largeCount = rangeFromStackCap + 64
+	for id := int64(1); id <= largeCount; id++ {
+		largeQueue.Push(newPriorityQueueTestTask(t, id, taskcommon.Index))
+	}
+	largeSeen := make(map[int64]int, largeCount)
+	next = largeQueue.RangeFrom(0, largeCount, func(tk Task) bool {
+		largeSeen[tk.GetTaskID()]++
+		return true
+	})
+	assert.Equal(t, 0, next)
+	assert.Len(t, largeSeen, largeCount)
+}
+
+func TestFIFOQueue_RangeFromMaxIntBudgetNoOverflowOrLockLeak(t *testing.T) {
+	queue := NewPriorityQueuePolicy()
+	queue.Push(newPriorityQueueTestTask(t, 1, taskcommon.Index))
+	queue.Push(newPriorityQueueTestTask(t, 2, taskcommon.Index))
+
+	var visited []int64
+	next := queue.RangeFrom(1, math.MaxInt, func(tk Task) bool {
+		visited = append(visited, tk.GetTaskID())
+		return true
+	})
+	assert.Equal(t, []int64{2}, visited)
+	assert.Equal(t, 0, next)
+
+	// Immediate write operations must succeed without deadlocking (no leaked RLock).
+	queue.Push(newPriorityQueueTestTask(t, 3, taskcommon.Index))
+	queue.Remove(2)
+	popped := queue.Pop()
+	assert.NotNil(t, popped)
+	assert.Equal(t, int64(1), popped.GetTaskID())
+	assert.Equal(t, 1, queue.TaskCount())
+}
+
+func TestFIFOQueue_PopDoesNotCallGetTaskID(t *testing.T) {
+	queue := NewPriorityQueuePolicy()
+	strictTask := NewMockTask(t)
+	strictTask.EXPECT().GetTaskID().Return(int64(42)).Once()
+	strictTask.EXPECT().GetTaskType().Return(taskcommon.Index).Once()
+
+	queue.Push(strictTask)
+	popped := queue.Pop()
+	assert.Same(t, strictTask, popped)
 }
 
 func TestFIFOQueue_TaskIDs(t *testing.T) {
@@ -214,4 +273,19 @@ func TestFIFOQueue_TaskIDs(t *testing.T) {
 	assert.Equal(t, 2, len(taskIDs))
 	assert.Equal(t, int64(1), taskIDs[0])
 	assert.Equal(t, int64(2), taskIDs[1])
+}
+
+func BenchmarkPriorityQueueRangeFrom(b *testing.B) {
+	queue := NewPriorityQueuePolicy()
+	for id := int64(1); id <= 2048; id++ {
+		queue.Push(&stressSyncTask{id: id, taskType: taskcommon.Index})
+	}
+	cursor := 0
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		cursor = queue.RangeFrom(cursor, localFallbackScanBudget, func(Task) bool {
+			return true
+		})
+	}
 }
