@@ -825,7 +825,8 @@ func TestMirroredPlannedQuery(t *testing.T) {
 				require.EqualValues(t, 2, mirror.Plan.GetWorkNodes()[0].GetQueryNode().GetNodeId())
 				require.EqualValues(t, 2, mirror.Plan.Version.QueryVersion)
 				require.NotSame(t, resp.Primary.ClientOptimizeInfo, mirror.ClientOptimizeInfo)
-				if op == "search" {
+				switch op {
+				case "search":
 					require.EqualValues(t, 1, resp.Primary.ClientOptimizeInfo.SearchOptimization.SealedSegmentCount)
 					require.EqualValues(t, 2, mirror.ClientOptimizeInfo.SearchOptimization.SealedSegmentCount)
 					require.Equal(t, []int64{5}, resp.Primary.ClientOptimizeInfo.SearchOptimization.SealedSegmentRowCounts)
@@ -833,7 +834,7 @@ func TestMirroredPlannedQuery(t *testing.T) {
 					require.Equal(t, []byte("optimized vectors"), resp.Primary.Plan.GetLegacySearchRequest().PlaceholderGroup)
 					require.Empty(t, mirror.Plan.GetLegacySearchRequest().PlaceholderGroup)
 					require.True(t, mirror.ClientOptimizeInfo.ReusedPayloads.PlaceholderGroup)
-				} else if op == "hybrid" {
+				case "hybrid":
 					require.Len(t, resp.Primary.ClientOptimizeInfo.SubSearchOptimizations, 1)
 					require.Len(t, mirror.ClientOptimizeInfo.SubSearchOptimizations, 1)
 					require.Equal(t, []int64{5}, resp.Primary.ClientOptimizeInfo.SubSearchOptimizations[0].SealedSegmentRowCounts)
