@@ -458,3 +458,131 @@ func TestAutoWALTruncatedMessageID(t *testing.T) {
 	_, err = auto.TruncatedMessageID(context.Background(), message.WALNameKafka)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
+
+func TestAutoWALVerifyStartPositionAcrossSwitch(t *testing.T) {
+	mockey.PatchConvey("VerifyStartPosition validates initial start and AlterWAL target anchors", t, func() {
+		p, w, open := installBackends(t)
+		ctx := context.Background()
+		writer := New(p, open)
+		defer writer.Close()
+
+		first, err := writer.Append(ctx, ordinary(10, nil))
+		require.NoError(t, err)
+		a := alter(20, w.name, first)
+		_, err = writer.Append(ctx, a)
+		require.NoError(t, err)
+		anchor, err := message.WALSwitchStart(a)
+		require.NoError(t, err)
+		m30, err := writer.Append(ctx, ordinary(30, anchor))
+		require.NoError(t, err)
+		_, err = writer.Append(ctx, ordinary(40, m30))
+		require.NoError(t, err)
+
+		inspW := &inspectingLog{physicalLog: w}
+		auto := New(p, func(_ context.Context, name message.WALName, _ types.AccessMode) (walimpls.WALImpls, error) {
+			if name == w.name {
+				return inspW, nil
+			}
+			return nil, merr.WrapErrServiceUnavailableMsg("backend unavailable")
+		})
+		defer auto.Close()
+
+		// 1. Intact target anchor succeeds and excludes the anchor itself.
+		s, err := auto.Read(ctx, walimpls.ReadOption{
+			DeliverPolicy:       options.DeliverPolicyStartFrom(first),
+			VerifyStartPosition: true,
+		})
+		require.NoError(t, err)
+		for _, tick := range []uint64{10, 20, 30, 40} {
+			require.Equal(t, tick, receive(t, s).TimeTick())
+		}
+		require.NoError(t, s.Close())
+
+		// StartAfter with VerifyStartPosition verifies and excludes the initial start too.
+		sAfter, err := auto.Read(ctx, walimpls.ReadOption{
+			DeliverPolicy:       options.DeliverPolicyStartAfter(first),
+			VerifyStartPosition: true,
+		})
+		require.NoError(t, err)
+		for _, tick := range []uint64{20, 30, 40} {
+			require.Equal(t, tick, receive(t, sAfter).TimeTick())
+		}
+		require.NoError(t, sAfter.Close())
+
+		// 2. Target anchor dropped without exact inclusive truncation fails fast.
+		origTargetMsgs := append([]message.ImmutableMessage(nil), w.messages...)
+		w.mu.Lock()
+		w.messages = origTargetMsgs[1:] // drop anchor; first retained is m30
+		w.mu.Unlock()
+		inspW.truncated = nil
+
+		s, err = auto.Read(ctx, walimpls.ReadOption{
+			DeliverPolicy:       options.DeliverPolicyStartFrom(first),
+			VerifyStartPosition: true,
+		})
+		require.NoError(t, err)
+		for _, tick := range []uint64{10, 20} {
+			require.Equal(t, tick, receive(t, s).TimeTick())
+		}
+		select {
+		case _, ok := <-s.Chan():
+			require.False(t, ok)
+		case <-time.After(time.Second):
+			t.Fatal("scanner did not fail on truncated switch target")
+		}
+		require.ErrorIs(t, s.Error(), walimpls.ErrReplayStartTruncated)
+		s.Close()
+
+		// 3. Exact inclusive truncation at target anchor succeeds without skipping m30.
+		inspW.truncated = anchor
+		s, err = auto.Read(ctx, walimpls.ReadOption{
+			DeliverPolicy:       options.DeliverPolicyStartFrom(first),
+			VerifyStartPosition: true,
+		})
+		require.NoError(t, err)
+		for _, tick := range []uint64{10, 20, 30, 40} {
+			require.Equal(t, tick, receive(t, s).TimeTick())
+		}
+		require.NoError(t, s.Close())
+
+		// 4. Target truncated past anchor (truncated == m30, first retained is m40) fails fast.
+		w.mu.Lock()
+		w.messages = origTargetMsgs[2:]
+		w.mu.Unlock()
+		inspW.truncated = m30
+		s, err = auto.Read(ctx, walimpls.ReadOption{
+			DeliverPolicy:       options.DeliverPolicyStartFrom(first),
+			VerifyStartPosition: true,
+		})
+		require.NoError(t, err)
+		for _, tick := range []uint64{10, 20} {
+			require.Equal(t, tick, receive(t, s).TimeTick())
+		}
+		select {
+		case _, ok := <-s.Chan():
+			require.False(t, ok)
+		case <-time.After(time.Second):
+			t.Fatal("scanner did not fail on target truncated past anchor")
+		}
+		require.ErrorIs(t, s.Error(), walimpls.ErrReplayStartTruncated)
+		s.Close()
+
+		// 5. Initial start dropped on source backend fails immediately.
+		p.mu.Lock()
+		p.messages = p.messages[1:]
+		p.mu.Unlock()
+		s, err = auto.Read(ctx, walimpls.ReadOption{
+			DeliverPolicy:       options.DeliverPolicyStartFrom(first),
+			VerifyStartPosition: true,
+		})
+		require.NoError(t, err)
+		select {
+		case _, ok := <-s.Chan():
+			require.False(t, ok)
+		case <-time.After(time.Second):
+			t.Fatal("scanner did not fail on truncated initial start")
+		}
+		require.ErrorIs(t, s.Error(), walimpls.ErrReplayStartTruncated)
+		s.Close()
+	})
+}

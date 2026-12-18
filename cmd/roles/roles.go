@@ -258,19 +258,31 @@ func (mr *MilvusRoles) runQueryNode(ctx context.Context, localMsg bool) *conc.Fu
 	return runComponent(ctx, mr.closed, localMsg, components.NewQueryNode, metrics.RegisterQueryNode)
 }
 
-func cleanWALReadAheadDirs(root string) {
+func cleanWALReadAheadDirs(ctx context.Context, root string) {
 	entries, err := os.ReadDir(root)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return
 		}
-		mlog.Warn(context.TODO(), "Read cache root failed when clean WAL read-ahead cache", mlog.String("path", root), mlog.Err(err))
-		panic(err)
+		mlog.Warn(ctx, "Read cache root failed when clean WAL read-ahead cache", mlog.String("path", root), mlog.Err(err))
+		return
 	}
 	for _, entry := range entries {
-		if entry.IsDir() {
-			cleanLocalDir(filepath.Join(root, entry.Name(), pathutil.WALReadAheadPathPrefix))
+		if !entry.IsDir() {
+			continue
 		}
+		path := filepath.Join(root, entry.Name(), pathutil.WALReadAheadPathPrefix)
+		if _, statErr := os.Stat(path); statErr != nil {
+			if !errors.Is(statErr, os.ErrNotExist) {
+				mlog.Warn(ctx, "Check WAL read-ahead cache path failed", mlog.String("path", path), mlog.Err(statErr))
+			}
+			continue
+		}
+		if err := os.RemoveAll(path); err != nil {
+			mlog.Warn(ctx, "Clean WAL read-ahead cache failed", mlog.String("path", path), mlog.Err(err))
+			continue
+		}
+		mlog.Info(ctx, "Clean WAL read-ahead cache", mlog.String("path", path))
 	}
 }
 
@@ -279,7 +291,7 @@ func (mr *MilvusRoles) runStreamingNode(ctx context.Context, localMsg bool) *con
 	// Limit cleanup to WAL read-ahead subdirectories so a concurrently
 	// initializing DataNode's local_chunk / file_resource directories are untouched.
 	if !mr.EnableQueryNode && !paramtable.Get().CommonCfg.EnablePosixMode.GetAsBool() {
-		cleanWALReadAheadDirs(pathutil.GetPath(pathutil.RootCachePath, 0))
+		cleanWALReadAheadDirs(ctx, pathutil.GetPath(pathutil.RootCachePath, 0))
 	}
 	return runComponent(ctx, mr.closed, localMsg, components.NewStreamingNode, metrics.RegisterStreamingNode)
 }

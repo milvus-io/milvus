@@ -3,6 +3,7 @@ package adaptor
 import (
 	"context"
 	"io"
+	"sync"
 	"testing"
 	"time"
 
@@ -445,4 +446,120 @@ func TestReplicaReadRangeAllowsExactInclusiveTruncation(t *testing.T) {
 	got, err = none.ReadRange(ctx, cp1.MessageID(), 10, 20, "")
 	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
 	require.Nil(t, got)
+}
+
+type blockingTestScanner struct {
+	traceTestScanner
+	rawCh chan message.ImmutableMessage
+	done  chan struct{}
+	once  sync.Once
+}
+
+func newBlockingTestScanner(messages ...message.ImmutableMessage) *blockingTestScanner {
+	rawCh := make(chan message.ImmutableMessage, len(messages))
+	for _, msg := range messages {
+		rawCh <- msg
+	}
+	return &blockingTestScanner{
+		traceTestScanner: traceTestScanner{ch: rawCh},
+		rawCh:            rawCh,
+		done:             make(chan struct{}),
+	}
+}
+
+func (s *blockingTestScanner) Done() <-chan struct{} { return s.done }
+func (s *blockingTestScanner) Error() error          { return nil }
+func (s *blockingTestScanner) Close() error {
+	s.once.Do(func() {
+		close(s.done)
+		close(s.rawCh)
+	})
+	return nil
+}
+
+type roSwitchBackend struct {
+	recoveryPhysicalWAL
+	scanners []walimpls.ScannerImpls
+	reads    []options.DeliverPolicy
+}
+
+func (b *roSwitchBackend) Channel() types.PChannelInfo {
+	ch := b.recoveryPhysicalWAL.Channel()
+	ch.AccessMode = types.AccessModeRO
+	ch.Term = 0
+	return ch
+}
+
+func (b *roSwitchBackend) Close() {}
+
+func (b *roSwitchBackend) Read(_ context.Context, opt walimpls.ReadOption) (walimpls.ScannerImpls, error) {
+	b.reads = append(b.reads, opt.DeliverPolicy)
+	s := b.scanners[0]
+	b.scanners = b.scanners[1:]
+	return s, nil
+}
+
+func TestReplicaReadRangeCrossAlterWALTargetTruncated(t *testing.T) {
+	resource.InitForTest(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	cp0 := walimplstest.NewTestMessageID(1)
+	startMsg := recoveryTestMessage(t, message.MessageTypeTimeTick, 10).
+		WithLastConfirmedUseMessageID().IntoImmutableMessage(cp0)
+	targetAnchorID := wp.NewWpID(&wplog.LogMessageId{SegmentId: 1, EntryId: 0})
+	switchMsg := message.NewAlterWALMessageBuilderV2().WithAllVChannel().
+		WithHeader(&message.AlterWALMessageHeader{TargetWalName: commonpb.WALName_WoodPecker}).
+		WithBody(&message.AlterWALMessageBody{}).MustBuildMutable().
+		WithTimeTick(20).WithLastConfirmed(cp0)
+	message.SetWALSwitchStart(switchMsg, targetAnchorID)
+	boundary := switchMsg.IntoImmutableMessage(walimplstest.NewTestMessageID(2))
+	anchor := recoveryTestMessage(t, message.MessageTypeTimeTick, 20).
+		WithLastConfirmedUseMessageID().IntoImmutableMessage(targetAnchorID)
+	targetMsg := recoveryTestMessage(t, message.MessageTypeTimeTick, 30).
+		WithLastConfirmed(targetAnchorID).
+		IntoImmutableMessage(wp.NewWpID(&wplog.LogMessageId{SegmentId: 1, EntryId: 1}))
+
+	// 1. Target WAL retains anchor: ReadRange switches cleanly and excludes the anchor.
+	oldOK := &roSwitchBackend{
+		recoveryPhysicalWAL: recoveryPhysicalWAL{name: cp0.WALName()},
+		scanners:            []walimpls.ScannerImpls{newBlockingTestScanner(startMsg, boundary)},
+	}
+	targetOK := &roSwitchBackend{
+		recoveryPhysicalWAL: recoveryPhysicalWAL{name: targetAnchorID.WALName()},
+		scanners:            []walimpls.ScannerImpls{newBlockingTestScanner(anchor, targetMsg)},
+	}
+	roOK := adaptImplsToROWAL(autowalimpls.New(oldOK, func(context.Context, message.WALName, types.AccessMode) (walimpls.WALImpls, error) {
+		return targetOK, nil
+	}), func() {})
+	defer roOK.Close()
+	defer roOK.availableCancel()
+
+	got, err := roOK.ReadRange(ctx, cp0, 10, 30, "")
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+	require.EqualValues(t, 20, got[0].TimeTick())
+	require.EqualValues(t, 30, got[1].TimeTick())
+	require.Equal(t, []options.DeliverPolicy{options.DeliverPolicyStartFrom(targetAnchorID)}, targetOK.reads)
+
+	// 2. Target WAL truncated past anchor (first physical record is targetMsg > anchor):
+	// ReadRange must fail immediately with ServiceUnavailable instead of silently skipping the gap.
+	oldTrunc := &roSwitchBackend{
+		recoveryPhysicalWAL: recoveryPhysicalWAL{name: cp0.WALName()},
+		scanners:            []walimpls.ScannerImpls{newBlockingTestScanner(startMsg, boundary)},
+	}
+	targetTrunc := &roSwitchBackend{
+		recoveryPhysicalWAL: recoveryPhysicalWAL{name: targetAnchorID.WALName()},
+		scanners:            []walimpls.ScannerImpls{newBlockingTestScanner(targetMsg)},
+	}
+	roTrunc := adaptImplsToROWAL(autowalimpls.New(oldTrunc, func(context.Context, message.WALName, types.AccessMode) (walimpls.WALImpls, error) {
+		return targetTrunc, nil
+	}), func() {})
+	defer roTrunc.Close()
+	defer roTrunc.availableCancel()
+
+	got, err = roTrunc.ReadRange(ctx, cp0, 10, 30, "")
+	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	require.Nil(t, got)
+	require.Equal(t, []options.DeliverPolicy{options.DeliverPolicyStartFrom(targetAnchorID)}, targetTrunc.reads)
 }
