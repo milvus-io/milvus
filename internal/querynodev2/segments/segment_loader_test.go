@@ -1829,7 +1829,7 @@ func (suite *SegmentLoaderDetailSuite) TestCheckLoadingResourceWithDiskLimit() {
 	totalMem := uint64(1024 * 1024 * 1024) // 1GB
 	localDiskUsage := uint64(100 * 1024)   // 100KB
 
-	physical := LoadResource{MemorySize: memUsage, DiskSize: uint64(localDiskUsage)}
+	physical := LoadResource{MemorySize: memUsage, DiskSize: localDiskUsage}
 	err := checkLoadingResource(ctx, mlog.With(), loadingUsage, totalMem, physical, physical, false,
 		LoadResource{MemorySize: loadingUsage.MemorySize, DiskSize: loadingUsage.DiskSize})
 	suite.Error(err)
@@ -1849,7 +1849,7 @@ func (suite *SegmentLoaderDetailSuite) TestCheckLoadingResourceWithMemoryLimit()
 	paramtable.Get().Save(key, "80")
 	defer paramtable.Get().Reset(key)
 
-	physical := LoadResource{MemorySize: memUsage, DiskSize: uint64(localDiskUsage)}
+	physical := LoadResource{MemorySize: memUsage, DiskSize: localDiskUsage}
 	err := checkLoadingResource(ctx, mlog.With(), loadingUsage, totalMem, physical, physical, false,
 		LoadResource{MemorySize: loadingUsage.MemorySize, DiskSize: loadingUsage.DiskSize})
 	suite.Error(err)
