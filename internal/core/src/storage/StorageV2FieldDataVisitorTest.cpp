@@ -156,7 +156,7 @@ class StorageV2FieldDataVisitorTest : public ::testing::Test {
     void
     SetUp() override {
         original_slice_size_ = FILE_SLICE_SIZE.load();
-        FILE_SLICE_SIZE.store(DEFAULT_FIELD_MAX_MEMORY_LIMIT / kParallelDegree);
+        FILE_SLICE_SIZE.store(kWindowBytes / kParallelDegree);
         directory_ = LocalDirectory::CreateOwned(
             std::filesystem::temp_directory_path().string(),
             "milvus-storage-v2-visitor-XXXXXX",

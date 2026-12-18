@@ -22,6 +22,7 @@ import (
 	"github.com/milvus-io/milvus/internal/compaction"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -204,19 +205,22 @@ func (w *mergeTextSizeWriter) RecordSourceRow(readerIndex int) {
 }
 
 func (w *mergeTextSizeWriter) Write(r storage.Record) error {
-	if err := w.MultiSegmentWriter.Write(r); err != nil {
-		return err
+	if len(w.batch) != r.Len() {
+		return merr.WrapErrDataIntegrityMsg("merge emitted %d rows with %d source IDs", r.Len(), len(w.batch))
 	}
-	if len(w.batch) == r.Len() {
-		for start := 0; start < len(w.batch); {
-			end := start + 1
-			for end < len(w.batch) && w.batch[end] == w.batch[start] {
-				end++
-			}
-			w.lineage.recordRange(w.currentSegmentID, int(w.batch[start]), r, start, end)
-			start = end
-		}
-	}
+	err := w.write(r, w.recordWritten)
 	w.batch = w.batch[:0]
-	return nil
+	return err
+}
+
+func (w *mergeTextSizeWriter) recordWritten(segmentID int64, r storage.Record, offset int) {
+	sources := w.batch[offset : offset+r.Len()]
+	for start := 0; start < len(sources); {
+		end := start + 1
+		for end < len(sources) && sources[end] == sources[start] {
+			end++
+		}
+		w.lineage.recordRange(segmentID, int(sources[start]), r, start, end)
+		start = end
+	}
 }

@@ -145,8 +145,7 @@ TEST_F(StorageV2IndexRawDataTest,
             auto begin = static_cast<const int64_t*>(data->Data());
             values.insert(values.end(), begin, begin + data->get_num_rows());
             return VisitControl::Continue;
-        },
-        kStreamingInflightBytes);
+        });
     EXPECT_EQ(outcome, VisitOutcome::Exhausted);
     EXPECT_EQ(values, (std::vector<int64_t>{31, 32}));
     std::filesystem::remove_all(source_path);
@@ -591,10 +590,38 @@ TEST_F(CacheRawDataToDiskTest, ManifestRoundTripHeaderAndPayload) {
                 begin,
                 begin + field_data->get_num_rows() * kDim * sizeof(float));
             return VisitControl::Continue;
-        },
-        kStreamingInflightBytes);
+        });
     EXPECT_EQ(outcome, VisitOutcome::Exhausted);
     EXPECT_EQ(visited, resident);
+
+    // Compare contiguous range reads with the full decoded column, including
+    // a boundary crossing, a truncated tail and an offset past the last row.
+    auto check_range = [&](size_t offset, size_t count, size_t expected) {
+        auto batches = GetFieldDatasFromManifest(data.ManifestPathJson(),
+                                                 ctx.loon_ffi_properties,
+                                                 field_meta,
+                                                 DataType::VECTOR_FLOAT,
+                                                 kDim,
+                                                 DataType::NONE,
+                                                 count,
+                                                 offset);
+        constexpr size_t stride = kDim * sizeof(float);
+        size_t rows = 0;
+        for (const auto& batch : batches) {
+            const auto n = static_cast<size_t>(batch->get_num_rows());
+            ASSERT_LE(rows + n, expected);
+            EXPECT_EQ(std::memcmp(batch->Data(),
+                                  resident.data() + (offset + rows) * stride,
+                                  n * stride),
+                      0);
+            rows += n;
+        }
+        EXPECT_EQ(rows, expected);
+    };
+    check_range(kPerBatch - 1, kPerBatch + 2, kPerBatch + 2);
+    check_range(kPerBatch, kPerBatch, kPerBatch);
+    check_range(total_rows - 1, 2, 1);
+    check_range(total_rows, 1, 0);
 
     milvus::Config config;
     config[STORAGE_VERSION_KEY] = STORAGE_V3;

@@ -4,6 +4,7 @@ package qnview_test
 
 import (
 	"context"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -242,6 +243,9 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 			release := make(chan struct{})
 			unblock := sync.OnceFunc(func() { close(release) })
 			defer mockey.Mock(segments.SearchSelectedSegments).To(func(ctx context.Context, _ *segments.SearchRequest, selected []segments.Segment) ([]*segments.SearchResult, error) {
+				// Mockey calls through reflection, which can grow the caller stack.
+				// Own the selection across blocking and Origin calls.
+				selected = slices.Clone(selected)
 				entered <- selected[0].ID()
 				<-ctx.Done()
 				<-release
@@ -648,6 +652,7 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 		resume := make(chan struct{})
 		resumeScans := sync.OnceFunc(func() { close(resume) })
 		scan := mockey.Mock(segments.SearchSelectedSegments).To(func(ctx context.Context, req *segments.SearchRequest, selected []segments.Segment) ([]*segments.SearchResult, error) {
+			selected = slices.Clone(selected)
 			entered <- req
 			<-resume
 			result, err := selected[0].Search(ctx, req)
