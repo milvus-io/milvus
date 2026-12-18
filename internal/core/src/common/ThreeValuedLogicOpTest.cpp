@@ -757,3 +757,38 @@ TEST(ThreeValuedLogicOpTest, FusedLogicAcrossWordBoundaries) {
         }
     }
 }
+
+TEST(ThreeValuedLogicOpTest, FilterCombinesOnlyTrueRows) {
+    for (bool is_and : {false, true}) {
+        auto left = CreateColumnVector({true, true, false, true},
+                                       {false, true, true, true});
+        auto right = CreateColumnVector({true, true, true, false},
+                                        {false, false, true, true});
+        if (is_and) {
+            ThreeValuedLogicOp::And(left, right, true);
+        } else {
+            ThreeValuedLogicOp::Or(left, right, true);
+        }
+        EXPECT_EQ(left->GetValidityKind(), ValidityKind::AllValid);
+        TargetBitmapView data(left->GetRawData(), 4);
+        EXPECT_FALSE(data[0]);
+        EXPECT_EQ(bool(data[1]), !is_and);
+        EXPECT_EQ(bool(data[2]), !is_and);
+        EXPECT_EQ(bool(data[3]), !is_and);
+        EXPECT_FALSE(right->ValidAt(0));
+        EXPECT_FALSE(right->ValidAt(1));
+    }
+}
+
+TEST(ThreeValuedLogicOpTest, FilterAccumulatesMixedInputsAfterFirstMerge) {
+    auto left = CreateColumnVector({true, true, true}, {true, false, true});
+    auto rhs = CreateColumnVector({true, true, false}, {true, true, true});
+    ThreeValuedLogicOp::And(left, rhs, true);
+    auto last = CreateColumnVector({false, true, true}, {true, false, true});
+    ThreeValuedLogicOp::Or(left, last, true);
+    EXPECT_EQ(left->GetValidityKind(), ValidityKind::AllValid);
+    TargetBitmapView data(left->GetRawData(), 3);
+    EXPECT_TRUE(data[0]);
+    EXPECT_FALSE(data[1]);
+    EXPECT_TRUE(data[2]);
+}
