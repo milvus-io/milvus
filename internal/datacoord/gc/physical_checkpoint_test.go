@@ -121,7 +121,7 @@ func TestGarbageCollector_PhysicalCheckpoint(t *testing.T) {
 				if tc.removed {
 					marker = metastore.ChannelFlagRemoved
 				}
-				require.NoError(t, kv.Save(ctx, path.Join(metastore.ChannelFlagType.Root, channel), marker))
+				require.NoError(t, kv.Save(ctx, path.Join(metastore.ChannelFlagType.Root(), channel), marker))
 				// A stale or even dropped historical checkpoint must have no influence.
 				store.LoadChannelCheckpoints(map[string]*msgpb.MsgPosition{channel: {Timestamp: ^uint64(0)}})
 				id := int64(i + 1)
