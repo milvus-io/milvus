@@ -19,6 +19,7 @@ package segments
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"go.uber.org/atomic"
@@ -31,6 +32,10 @@ import (
 )
 
 type diskUsageFetcher struct {
+	scanMu          sync.Mutex
+	scanRequests    atomic.Uint64
+	coveredRequests uint64 // requests registered before the latest scan started, guarded by scanMu
+
 	ctx   context.Context
 	path  string
 	usage *atomic.Int64
@@ -50,32 +55,55 @@ func (d *diskUsageFetcher) GetDiskUsage() (int64, error) {
 	return d.usage.Load(), d.err.Load()
 }
 
-func (d *diskUsageFetcher) fetch() {
-	diskUsage, err := segcore.GetLocalUsedSize(d.path)
-	if err != nil {
-		log.Warn("failed to get disk usage", zap.Error(err))
-		d.err.Store(err)
+// A scan retires only reservations released before it began.
+func (loader *segmentLoader) refreshDiskUsage(measure func(string) (int64, error)) {
+	d := loader.duf
+	request := d.scanRequests.Inc()
+	d.scanMu.Lock()
+	defer d.scanMu.Unlock()
+
+	// Only requests registered before a walk starts can share its result.
+	// Waiters acquire scanMu after the measurement or error is published.
+	if request <= d.coveredRequests {
 		return
 	}
-	d.usage.Store(diskUsage)
-	d.err.Store(nil)
+	d.coveredRequests = d.scanRequests.Load()
+
+	loader.mut.Lock()
+	covered := loader.pendingDiskReservationBytes
+	loader.mut.Unlock()
+
+	diskUsage, err := measure(d.path)
+	loader.mut.Lock()
+	if err == nil {
+		d.usage.Store(diskUsage)
+		loader.pendingDiskReservationBytes -= covered
+	}
+	d.err.Store(err)
+	loader.mut.Unlock()
+
+	if err != nil {
+		log.Warn("failed to get disk usage", zap.Error(err))
+		return
+	}
+	loader.committedResourceNotifier.NotifyAll()
 	metrics.QueryNodeDiskUsedSize.WithLabelValues(fmt.Sprint(paramtable.GetNodeID())).Set(float64(diskUsage) / 1024 / 1024) // in MB
 	log.Ctx(d.ctx).WithRateGroup("diskUsageFetcher", 1, 300).
 		RatedInfo(300, "querynode disk usage", zap.Int64("size", diskUsage), zap.Int64("nodeID", paramtable.GetNodeID()))
 }
 
-func (d *diskUsageFetcher) Start() {
-	d.fetch() // Synchronously fetch once before starting.
+func (loader *segmentLoader) startDiskUsageFetcher() {
+	loader.refreshDiskUsage(segcore.GetLocalUsedSize) // Synchronously fetch once before starting.
 
 	interval := paramtable.Get().QueryNodeCfg.DiskSizeFetchInterval.GetAsDuration(time.Second)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
-		case <-d.ctx.Done():
+		case <-loader.duf.ctx.Done():
 			return
 		case <-ticker.C:
-			d.fetch()
+			loader.refreshDiskUsage(segcore.GetLocalUsedSize)
 			// apply dynamic update only when changed
 			newInterval := paramtable.Get().QueryNodeCfg.DiskSizeFetchInterval.GetAsDuration(time.Second)
 			if newInterval != interval {
