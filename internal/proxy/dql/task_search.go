@@ -451,7 +451,7 @@ func (t *SearchTask) PreExecute(ctx context.Context) (retErr error) {
 		}
 	}
 
-	var aggs []agg.AggregateBase
+	var aggs []agg.LogicalAggregate
 	t.translatedOutputFields, t.userOutputFields, t.userDynamicFields, aggs, t.userRequestedPkFieldExplicitly, err = translateOutputFields(t.request.OutputFields, t.schema, true)
 	collectOutputFieldFeatures(t.userDynamicFields, t.translatedOutputFields, t.schema, t.featureSink())
 	if err != nil {
@@ -459,7 +459,7 @@ func (t *SearchTask) PreExecute(ctx context.Context) (retErr error) {
 		return err
 	}
 	if len(aggs) > 0 {
-		log.Warn(ctx, "aggregates are not supported in search request", mlog.Strings("aggregates", lo.Map(aggs, func(agg agg.AggregateBase, _ int) string { return agg.OriginalName() })))
+		log.Warn(ctx, "aggregates are not supported in search request", mlog.Strings("aggregates", lo.Map(aggs, func(agg agg.LogicalAggregate, _ int) string { return agg.OriginalName() })))
 		return merr.WrapErrParameterInvalidMsg("aggregates are not supported in search request")
 	}
 	log.Debug(ctx, "translate output fields",

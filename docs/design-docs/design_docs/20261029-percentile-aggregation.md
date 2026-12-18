@@ -180,7 +180,12 @@ minimum, and maximum. Group existence is preserved even when the target
 field has no valid samples.
 
 SN and Worker QNs concatenate local summaries, preserving their segment
-identity and bucket order. Proxy associates each reply with its shard plan.
+identity and bucket order. Proxy attaches a percentile merge rule to each shared summary and to each
+rescan aggregate using the positions of that scan. The percentile operator
+reads borrowed ARRAY cells and owns summary
+encoding and candidate-record packing. Proxy retains opaque batch states
+while selecting output groups, then invokes the percentile batch finalizer.
+Proxy associates each reply with its shard plan.
 The bounds use the original segment summaries without recompression.
 All requested percentiles of the same input field share a summary. Other
 aggregate states can accompany the first round and are not counted again

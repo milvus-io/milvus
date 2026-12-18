@@ -80,27 +80,10 @@ func TestReduceNilResultReturnsError(t *testing.T) {
 	assert.Error(t, err, "Reduce should return an error when a result is nil, not panic")
 }
 
-// TestBucketAccumulateErrorPropagated verifies that Accumulate returns an error
-// when the column count of the incoming row does not match what is expected.
-func TestBucketAccumulateErrorPropagated(t *testing.T) {
-	bucket := NewBucket()
-
-	row1 := NewRow([]*FieldValue{
-		NewFieldValue("key1"),
-		NewFieldValue(int64(10)),
-	})
-	bucket.AddRow(row1)
-
-	// wrongRow has 3 columns but the bucket row has 2 and aggs has 1
-	wrongRow := NewRow([]*FieldValue{
-		NewFieldValue("key1"),
-		NewFieldValue(int64(5)),
-		NewFieldValue(int64(99)),
-	})
-
-	agg := &SumAggregate{fieldID: 2}
-	err := bucket.Accumulate(wrongRow, 0, 1, []AggregateBase{agg})
-	assert.Error(t, err, "Accumulate should return an error on column count mismatch")
+func TestBufferRejectsWrongColumnCount(t *testing.T) {
+	buffer := makeGroupAggReducer().NewBuffer()
+	wrong := &PartialAggregationResult{fieldDatas: make([]*schemapb.FieldData, 3)}
+	require.ErrorContains(t, buffer.Merge(t.Context(), []*PartialAggregationResult{wrong}), "expected 2")
 }
 
 // TestReduceWithValidGroupResults verifies that reduce correctly aggregates results
@@ -168,8 +151,8 @@ func TestGroupAggReducerMergesIncrementalResults(t *testing.T) {
 		}, int64(len(keys)))
 	}
 
-	require.NoError(t, buffer.Merge([]*PartialAggregationResult{makeResult([]string{"a", "b"}, []int64{10, 5})}))
-	require.NoError(t, buffer.Merge([]*PartialAggregationResult{makeResult([]string{"a", "c"}, []int64{20, 7})}))
+	require.NoError(t, buffer.Merge(t.Context(), []*PartialAggregationResult{makeResult([]string{"a", "b"}, []int64{10, 5})}))
+	require.NoError(t, buffer.Merge(t.Context(), []*PartialAggregationResult{makeResult([]string{"a", "c"}, []int64{20, 7})}))
 
 	result, err := buffer.Result()
 	require.NoError(t, err)
@@ -195,10 +178,10 @@ func TestGroupAggBufferOwnsAccumulation(t *testing.T) {
 		require.Equal(t, []int64{2}, merged.GetFieldDatas()[1].GetScalars().GetLongData().GetData())
 	}
 	buffer := reducer.NewBuffer()
-	require.NoError(t, buffer.Merge([]*PartialAggregationResult{{}, input}))
+	require.NoError(t, buffer.Merge(t.Context(), []*PartialAggregationResult{{}, input}))
 	first, err := buffer.Result()
 	require.NoError(t, err)
-	require.NoError(t, buffer.Merge([]*PartialAggregationResult{input}))
+	require.NoError(t, buffer.Merge(t.Context(), []*PartialAggregationResult{input}))
 	second, err := buffer.Result()
 	require.NoError(t, err)
 	require.Equal(t, []int64{1}, first.GetFieldDatas()[1].GetScalars().GetLongData().GetData())
@@ -209,7 +192,37 @@ func TestGroupAggBufferOwnsAccumulation(t *testing.T) {
 	after, err := reducer.EncodePartial(input)
 	require.NoError(t, err)
 	require.True(t, proto.Equal(before, after))
-	require.Error(t, reducer.NewBuffer().Merge([]*PartialAggregationResult{nil}))
+	require.Error(t, reducer.NewBuffer().Merge(t.Context(), []*PartialAggregationResult{nil}))
+}
+
+func TestGroupAggBufferDrainTransfersOwnership(t *testing.T) {
+	r := NewGroupAggReducer([]int64{100}, []*planpb.Aggregate{{Op: planpb.AggregateOp_sum, FieldId: 101}}, 1, buildTestSchema())
+	buffer := r.NewBuffer()
+	first := buildAggResult(1, 1)
+	first.allRetrieveCount = 9
+	require.NoError(t, buffer.Merge(t.Context(), []*PartialAggregationResult{first}))
+	key := buffer.keys[0]
+	state, err := buffer.exec.states[0].partial()
+	require.NoError(t, err)
+	result, err := buffer.Drain()
+	require.NoError(t, err)
+	require.Same(t, key, result.fieldDatas[0])
+	require.Same(t, state, result.fieldDatas[1])
+	require.Equal(t, int64(9), result.allRetrieveCount)
+
+	empty, err := buffer.Drain()
+	require.NoError(t, err)
+	require.True(t, empty.IsEmpty())
+	require.Zero(t, empty.allRetrieveCount)
+
+	second := buildAggResult(2, 1)
+	require.NoError(t, buffer.Merge(t.Context(), []*PartialAggregationResult{second, second}))
+	next, err := buffer.Drain()
+	require.NoError(t, err)
+	require.Equal(t, []int64{2}, next.fieldDatas[0].GetScalars().GetLongData().Data)
+	require.Equal(t, []int64{2}, next.fieldDatas[1].GetScalars().GetLongData().Data)
+	require.Equal(t, []int64{1}, result.fieldDatas[0].GetScalars().GetLongData().Data)
+	require.Equal(t, []int64{1}, result.fieldDatas[1].GetScalars().GetLongData().Data)
 }
 
 // TestReduceEmptyResults verifies that reduce returns an empty result for empty input.
@@ -220,7 +233,7 @@ func TestGroupAggBufferPreservesGroupLimit(t *testing.T) {
 			inputs := []*PartialAggregationResult{buildAggResult(1, 1), buildAggResult(2, 1), buildAggResult(1, 1)}
 			buffer := reducer.NewBuffer()
 			for _, input := range inputs {
-				require.NoError(t, buffer.Merge([]*PartialAggregationResult{input}))
+				require.NoError(t, buffer.Merge(t.Context(), []*PartialAggregationResult{input}))
 			}
 			stream, err := buffer.Result()
 			require.NoError(t, err)
@@ -257,7 +270,10 @@ func TestEmptyGroupedAggregationHasZeroRows(t *testing.T) {
 		planpb.AggregateOp_max, planpb.AggregateOp_avg,
 	} {
 		t.Run(op.String(), func(t *testing.T) {
-			reducer := NewGroupAggReducer([]int64{1}, []*planpb.Aggregate{{Op: op, FieldId: 2}}, -1, makeTestSchema())
+			operator, err := NewAggregate(op.String(), 2, op.String()+"(value)", schemapb.DataType_Double)
+			require.NoError(t, err)
+			physical := mustPhysical([]LogicalAggregate{operator})
+			reducer := NewGroupAggReducer([]int64{1}, physical, -1, makeTestSchema())
 			empty := &PartialAggregationResult{}
 			batch, err := reducer.Merge(context.Background(), nil)
 			require.NoError(t, err)
@@ -267,7 +283,7 @@ func TestEmptyGroupedAggregationHasZeroRows(t *testing.T) {
 				wire, err := reducer.EncodePartial(result)
 				require.NoError(t, err)
 				fields := wire.GetFieldsData()
-				require.Len(t, fields, 2)
+				require.Len(t, fields, 1+len(physical))
 				require.Equal(t, int64(1), fields[0].GetFieldId())
 				require.Equal(t, "category", fields[0].GetFieldName())
 				require.Zero(t, result.GetAllRetrieveCount())
@@ -498,7 +514,7 @@ func varianceResult(keys []string, groups [][]float64) []*schemapb.FieldData {
 	return varianceCols(keys, means, counts, m2s)
 }
 
-// reduceVariance decodes, merges and finalizes partial results the way a
+// reduceVariance decodes, merges and encodes partial results the way a
 // QueryNode and the proxy do.
 func reduceVariance(r *GroupAggReducer, parts [][]*schemapb.FieldData) ([]*schemapb.FieldData, error) {
 	var partials []*PartialAggregationResult
@@ -513,11 +529,11 @@ func reduceVariance(r *GroupAggReducer, parts [][]*schemapb.FieldData) ([]*schem
 	if err != nil {
 		return nil, err
 	}
-	final, err := r.Finalize(merged)
+	final, err := r.EncodePartial(merged)
 	if err != nil {
 		return nil, err
 	}
-	return final.GetFieldDatas(), nil
+	return final.GetFieldsData(), nil
 }
 
 // exactVariance returns the expected result of each variance function over
@@ -550,7 +566,7 @@ func exactVariance(vals []float64) map[string]float64 {
 // for a zero variance.
 func requireVariance(t *testing.T, cols []*schemapb.FieldData, i int, want map[string]float64, tol float64, msg string) {
 	for _, op := range []string{kVarPop, kVarSamp, kStddevPop, kStddevSamp} {
-		res, err := ComputeVarianceFromCountAndM2(op, cols[len(cols)-2], cols[len(cols)-1])
+		res, err := finalizeTestColumns(newVarianceAggregate(op, 2, op), cols[len(cols)-3:]...)
 		require.NoError(t, err)
 		w, ok := want[op]
 		require.Equal(t, ok, res.GetValidData()[i], "%s %s validity", msg, op)
@@ -562,7 +578,7 @@ func requireVariance(t *testing.T, cols []*schemapb.FieldData, i int, want map[s
 }
 
 func varianceReducer(groupBy []int64, fieldID int64, dt schemapb.DataType) *GroupAggReducer {
-	aggs, err := NewAggregate(kVarPop, fieldID, "var_pop(x)", dt)
+	op, err := NewAggregate(kVarPop, fieldID, "var_pop(x)", dt)
 	if err != nil {
 		panic(err)
 	}
@@ -571,7 +587,7 @@ func varianceReducer(groupBy []int64, fieldID int64, dt schemapb.DataType) *Grou
 		{FieldID: 2, Name: "d", DataType: schemapb.DataType_Double},
 		{FieldID: 3, Name: "i", DataType: schemapb.DataType_Int64},
 	}}
-	return NewGroupAggReducer(groupBy, AggregatesToPB(aggs), -1, schema)
+	return NewGroupAggReducer(groupBy, mustPhysical([]LogicalAggregate{op}), -1, schema)
 }
 
 // TestReduceMergesVarianceState splits each fixture into uneven partitions,
@@ -726,7 +742,7 @@ func TestReduceKeepsInfiniteVariance(t *testing.T) {
 	} {
 		out, err := reduceVariance(varianceReducer(nil, 2, schemapb.DataType_Double), parts)
 		require.NoError(t, err, name)
-		res, err := ComputeVarianceFromCountAndM2(kVarPop, out[1], out[2])
+		res, err := finalizeTestColumns(newVarianceAggregate(kVarPop, 2, kVarPop), out...)
 		require.NoError(t, err, name)
 		require.True(t, math.IsInf(res.GetScalars().GetDoubleData().GetData()[0], 1), name)
 	}
@@ -769,10 +785,29 @@ func TestReduceRejectsInvalidVarianceState(t *testing.T) {
 	}
 }
 
-// TestRowMergeReturnsUpdateError merges a sum column whose 2 sides hold
-// different types. The mismatch fails the merge instead of being dropped.
-func TestRowMergeReturnsUpdateError(t *testing.T) {
-	target := NewRow([]*FieldValue{NewFieldValue(int64(1))})
-	err := target.Merge(NewRow([]*FieldValue{NewFieldValue(1.0)}), 0, []AggregateBase{&SumAggregate{}})
-	require.ErrorContains(t, err, "type mismatch")
+func TestCoreMergeReturnsUpdateError(t *testing.T) {
+	core, err := NewCore([]LogicalAggregate{&SumAggregate{}})
+	require.NoError(t, err)
+	e := testExecutor(t, core, false)
+	in := BatchView{columns: []*schemapb.FieldData{genEmptyLongFieldData(schemapb.DataType_Int64, []int64{1})}, rows: []int{0}, groups: []int{0}}
+	require.NoError(t, e.merge(in, 1, 1))
+	in.columns[0] = doubleColumn(1)
+	require.ErrorContains(t, e.merge(in, 1, 1), "invalid add input")
+}
+
+func TestGroupMergeCapacityDoesNotCreateGroups(t *testing.T) {
+	r := NewGroupAggReducer([]int64{100}, []*planpb.Aggregate{{Op: planpb.AggregateOp_count, FieldId: 101}}, -1, buildTestSchema())
+	partial := buildAggResult(0, mergeBatchSize+2)
+	keys := partial.fieldDatas[0].GetScalars().GetLongData().Data
+	keys[len(keys)-1] = 0
+	buffer := r.NewBuffer()
+	require.NoError(t, buffer.Merge(t.Context(), []*PartialAggregationResult{partial}))
+	out, err := buffer.Drain()
+	require.NoError(t, err)
+	counts := out.fieldDatas[1].GetScalars().GetLongData().Data
+	require.Len(t, counts, mergeBatchSize+1)
+	require.Equal(t, int64(2), counts[0])
+	require.Equal(t, int64(1), counts[mergeBatchSize])
+	require.Len(t, out.fieldDatas[1].ValidData, len(counts))
+	require.True(t, out.fieldDatas[1].ValidData[mergeBatchSize])
 }
