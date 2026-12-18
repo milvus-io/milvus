@@ -19,7 +19,6 @@ package metautil
 import (
 	"fmt"
 
-	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 )
 
@@ -33,11 +32,10 @@ func ShardSplitTaskKey(collectionID, taskID int64) string {
 // its sealed segment and historical schema references are still draining.
 func IsRetiredSplitSource(meta *streamingpb.VChannelMeta) bool {
 	s := meta.GetSplit()
-	return s.GetState() == etcdpb.ShardState_ShardRetired && s.GetSourceVchannel() == meta.GetVchannel() && s.GetSwitchTimeTick() > 0
+	return meta.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED && s.GetSourceVchannel() == meta.GetVchannel() && s.GetSwitchTimeTick() > 0
 }
 
 func IsCompactSplitTombstone(meta *streamingpb.VChannelMeta) bool {
 	return IsRetiredSplitSource(meta) && meta.GetSplit().GetSplitTaskId() > 0 && meta.GetCollectionInfo().GetCollectionId() > 0 &&
-		meta.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED &&
 		len(meta.GetCollectionInfo().GetSchemas()) == 0 && len(meta.GetCollectionInfo().GetPartitions()) == 0
 }

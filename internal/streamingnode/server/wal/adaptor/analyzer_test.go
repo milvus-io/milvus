@@ -16,9 +16,9 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/shards"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/util/function"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
-	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls"
@@ -32,10 +32,10 @@ func (*analyzerWALTest) Channel() types.PChannelInfo { panic("unpatched Channel"
 
 type analyzerShardManager struct {
 	shards.ShardManager
-	state map[string]*streamingpb.VChannelSplitState
+	state map[string]splitstate.State
 }
 
-func (m *analyzerShardManager) SplitState(vc string) *streamingpb.VChannelSplitState {
+func (m *analyzerShardManager) SplitState(vc string) splitstate.State {
 	return m.state[vc]
 }
 
@@ -273,8 +273,11 @@ func TestWALFieldAnalyzerRejectsRetiredShard(t *testing.T) {
 	mockey.PatchConvey("field analyzer returns SHARD_FENCED after source retirement", t, func() {
 		mockey.Mock((*analyzerWALTest).Channel).Return(types.PChannelInfo{AccessMode: types.AccessModeRW}).Build()
 		sm := &analyzerShardManager{
-			state: map[string]*streamingpb.VChannelSplitState{
-				"p_1v0": {State: etcdpb.ShardState_ShardRetired, SourceVchannel: "p_1v0", SplitTaskId: 11},
+			state: map[string]splitstate.State{
+				"p_1v0": {
+					VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED,
+					Split:         &streamingpb.VChannelSplitState{SourceVchannel: "p_1v0", SplitTaskId: 11},
+				},
 			},
 		}
 		w := &walAdaptorImpl{

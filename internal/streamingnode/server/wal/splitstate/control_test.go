@@ -8,7 +8,6 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
-	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
@@ -16,9 +15,9 @@ import (
 
 func TestSplitLifecycleAndOrdinal(t *testing.T) {
 	c := control(&message.PrepareShardSplitMessageHeader{CollectionId: 4, SplitTaskId: 7, SourceVchannel: "s", TargetVchannels: []string{"a", "b"}})
-	source, err := c.Next(message.MessageTypePrepareShardSplit, "s", 10, nil)
+	source, err := c.Next(message.MessageTypePrepareShardSplit, "s", 10, State{})
 	require.NoError(t, err)
-	require.Equal(t, etcdpb.ShardState_ShardSplitSourcePreparing, source.State)
+	require.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING, source.VChannelState)
 	_, err = Target(source, "s", nil, false)
 	require.True(t, status.AsStreamingError(err).IsRoutingStale())
 	_, err = Target(source, "s", &message.SplitTarget{Ordinal: 1, Vchannel: "primary-b"}, false)
@@ -32,34 +31,38 @@ func TestSplitLifecycleAndOrdinal(t *testing.T) {
 
 	activated, err := c.Next(message.MessageTypeSwitchShardSplit, "s", 21, source)
 	require.NoError(t, err)
-	require.Equal(t, etcdpb.ShardState_ShardFenced, activated.State)
-	require.EqualValues(t, 21, activated.SwitchTimeTick)
-	require.EqualValues(t, 21, activated.SwitchTimeTick)
+	require.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_FENCED, activated.VChannelState)
+	require.EqualValues(t, 21, activated.Split.SwitchTimeTick)
 	_, err = Target(activated, "s", nil, false)
 	require.True(t, status.AsStreamingError(err).IsShardFenced())
 	dup, err := c.Next(message.MessageTypeSwitchShardSplit, "s", 22, activated)
 	require.NoError(t, err)
-	require.Same(t, activated, dup)
+	require.Equal(t, activated.VChannelState, dup.VChannelState)
+	require.Same(t, activated.Split, dup.Split)
 
 	retired, err := c.Next(message.MessageTypeRetireSplitSource, "s", 24, activated)
 	require.NoError(t, err)
-	require.Equal(t, etcdpb.ShardState_ShardRetired, retired.State)
+	require.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED, retired.VChannelState)
 	_, err = Target(retired, "s", nil, false)
 	require.True(t, status.AsStreamingError(err).IsShardFenced())
 
-	target, err := c.Next(message.MessageTypePrepareShardSplit, "a", 12, nil)
+	target, err := c.Next(message.MessageTypePrepareShardSplit, "a", 12, State{})
 	require.NoError(t, err)
-	require.Equal(t, etcdpb.ShardState_ShardSplitTargetPreparing, target.State)
+	require.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING, target.VChannelState)
 	_, err = Target(target, "a", nil, false)
 	require.True(t, status.AsStreamingError(err).IsShardFenced())
-	on, err := c.Next(message.MessageTypeSwitchShardSplit, "a", 22, target)
+	_, err = c.Next(message.MessageTypeSwitchShardSplit, "a", 22, target)
+	require.Error(t, err, "target switch without source switch_time_tick must be rejected")
+	sw := control(&message.SwitchShardSplitMessageHeader{CollectionId: 4, SplitTaskId: 7, SourceVchannel: "s", TargetVchannels: []string{"a", "b"}, SwitchTimeTick: 21})
+	on, err := sw.Next(message.MessageTypeSwitchShardSplit, "a", 22, target)
 	require.NoError(t, err)
-	require.Equal(t, etcdpb.ShardState_ShardNormal, on.State)
+	require.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_NORMAL, on.VChannelState)
+	require.EqualValues(t, 21, on.Split.SwitchTimeTick)
 	_, err = Target(on, "a", nil, false)
 	require.NoError(t, err)
 	_, err = Target(on, "a", &message.SplitTarget{Ordinal: 0, Vchannel: "a"}, false)
 	require.True(t, status.AsStreamingError(err).IsRoutingStale())
-	_, err = c.Next(message.MessageTypePrepareShardSplit, "other", 10, nil)
+	_, err = c.Next(message.MessageTypePrepareShardSplit, "other", 10, State{})
 	require.Error(t, err)
 }
 
@@ -67,14 +70,15 @@ func TestSourceControlRedelivery(t *testing.T) {
 	const source = "s"
 	first := control(&message.PrepareShardSplitMessageHeader{CollectionId: 4, SplitTaskId: 7, SourceVchannel: source, TargetVchannels: []string{"a", "b"}})
 	other := control(&message.PrepareShardSplitMessageHeader{CollectionId: 4, SplitTaskId: 8, SourceVchannel: source, TargetVchannels: []string{"c", "d"}})
-	var state *streamingpb.VChannelSplitState
+	var state State
 	applyTwice := func(c Control, kind message.MessageType, tick uint64) {
 		t.Helper()
 		next, err := c.Next(kind, source, tick, state)
 		require.NoError(t, err)
 		replay, err := c.Next(kind, source, tick+1, next)
 		require.NoError(t, err)
-		require.True(t, proto.Equal(next, replay), "redelivery of %s at %d changed the first transition", kind, tick+1)
+		require.Equal(t, next.VChannelState, replay.VChannelState)
+		require.True(t, proto.Equal(next.Split, replay.Split), "redelivery of %s at %d changed the first transition", kind, tick+1)
 		state = replay
 	}
 	applyTwice(first, message.MessageTypePrepareShardSplit, 10)
@@ -86,10 +90,9 @@ func TestSourceControlRedelivery(t *testing.T) {
 	require.Error(t, err)
 	applyTwice(first, message.MessageTypeSwitchShardSplit, 24)
 	applyTwice(first, message.MessageTypeRetireSplitSource, 32)
-	require.EqualValues(t, 10, state.PrepareTimeTick)
-	require.EqualValues(t, 24, state.SwitchTimeTick)
-	require.EqualValues(t, 24, state.SwitchTimeTick)
-	require.Equal(t, etcdpb.ShardState_ShardRetired, state.State)
+	require.EqualValues(t, 10, state.Split.PrepareTimeTick)
+	require.EqualValues(t, 24, state.Split.SwitchTimeTick)
+	require.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED, state.VChannelState)
 }
 
 func TestControlExtractionAndTargetGenesis(t *testing.T) {

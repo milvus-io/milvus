@@ -24,7 +24,6 @@ import (
 	"github.com/milvus-io/milvus/internal/util/streamingutil/util"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
-	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -412,7 +411,7 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 
 	for vchannel, state := range snapshot.WritePathRecovery.VChannels {
 		split := state.Split
-		if split.GetState() == etcdpb.ShardState_ShardSplitTargetPreparing || split.GetState() == etcdpb.ShardState_ShardRetired {
+		if state.State == streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING || state.State == streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED {
 			continue
 		}
 		if split.GetSourceVchannel() == vchannel && split.GetSwitchTimeTick() > 0 {

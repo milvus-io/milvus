@@ -13,7 +13,6 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/views/qviews"
-	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
@@ -130,15 +129,21 @@ func (info *VChannelView) WritePathRecoveryState() (moduleapi.VChannelWritePathR
 	info.mu.Lock()
 	defer info.mu.Unlock()
 	if metautil.IsRetiredSplitSource(info.meta) {
-		return moduleapi.VChannelWritePathRecoveryState{VChannel: info.meta.Vchannel, CollectionID: info.meta.GetCollectionInfo().GetCollectionId(), Split: info.meta.Split}, true
+		return moduleapi.VChannelWritePathRecoveryState{
+			VChannel:     info.meta.Vchannel,
+			CollectionID: info.meta.GetCollectionInfo().GetCollectionId(),
+			State:        info.meta.GetState(),
+			Split:        info.meta.Split,
+		}, true
 	}
-	if info.closingLocked(0) || info.meta.GetState() != streamingpb.VChannelState_VCHANNEL_STATE_NORMAL || info.meta.GetCollectionInfo() == nil {
+	if info.closingLocked(0) || !isVChannelOpen(info.meta.GetState()) || info.meta.GetCollectionInfo() == nil {
 		return moduleapi.VChannelWritePathRecoveryState{}, false
 	}
 	collection := info.meta.GetCollectionInfo()
 	state := moduleapi.VChannelWritePathRecoveryState{
 		VChannel:             info.meta.GetVchannel(),
 		CollectionID:         collection.GetCollectionId(),
+		State:                info.meta.GetState(),
 		SplitGenesisTimeTick: info.meta.GetSplitGenesisTimeTick(),
 		Split:                proto.CloneOf(info.meta.Split),
 
@@ -266,13 +271,13 @@ func (info *VChannelView) HasCleanupCandidate() bool {
 func (info *VChannelView) IsActive() bool {
 	info.mu.Lock()
 	defer info.mu.Unlock()
-	return !info.closingLocked(0) && info.meta.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_NORMAL
+	return !info.closingLocked(0) && isVChannelOpen(info.meta.GetState())
 }
 
 func (info *VChannelView) IsTombstoned() bool {
 	info.mu.Lock()
 	defer info.mu.Unlock()
-	return info.meta.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED
+	return isVChannelTombstoned(info.meta.GetState())
 }
 
 type existingCreateCollectionDecision int
@@ -317,18 +322,18 @@ func (info *VChannelView) canObserveAtLocked(timetick uint64) bool {
 	if info.closingLocked(0) {
 		return false
 	}
-	switch info.meta.GetState() {
-	case streamingpb.VChannelState_VCHANNEL_STATE_NORMAL:
-		// A normal vchannel observes every message.
+	switch {
+	case isVChannelOpen(info.meta.GetState()):
+		// An open vchannel observes every message.
 		return true
-	case streamingpb.VChannelState_VCHANNEL_STATE_DROPPED:
+	case info.meta.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_DROPPED:
 		// A dropped vchannel observes only through its checkpoint; data
 		// beyond it belongs to the dropped lifetime and is filtered.
 		return timetick <= info.meta.GetCheckpointTimeTick()
 	default:
-		// TOMBSTONED: data has caught up, the retained meta is a pure
+		// TOMBSTONED / SPLITTED: data has caught up, the retained meta is a pure
 		// observation filter, so nothing is observed (a new collection may
-		// start beyond the checkpoint, see canStartNewCollectionAtLocked).
+		// start beyond the checkpoint only for TOMBSTONED, see canStartNewCollectionAtLocked).
 		return false
 	}
 }
@@ -440,7 +445,7 @@ func (info *VChannelView) vchannelTombstonedCleanupReadyLocked(
 	persistedMaterializedTimeTick uint64,
 ) bool {
 	checkpointTimeTick := info.meta.GetCheckpointTimeTick()
-	return info.meta.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED &&
+	return isVChannelTombstoned(info.meta.GetState()) &&
 		checkpointTimeTick > 0 &&
 		!info.dirty &&
 		info.persistedMetaTimeTick >= checkpointTimeTick &&
@@ -452,7 +457,7 @@ func (info *VChannelView) VChannelDropCleanupSnapshot(checkpointTimeTick uint64,
 	info.mu.Lock()
 	defer info.mu.Unlock()
 
-	if info.meta.GetState() != streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED ||
+	if !isVChannelTombstoned(info.meta.GetState()) ||
 		checkpointTimeTick == 0 ||
 		info.meta.GetCheckpointTimeTick() != checkpointTimeTick ||
 		info.dirty ||
@@ -566,7 +571,7 @@ func (info *VChannelView) ObserveSchemaChangeMessageV2(msg message.ImmutableSche
 	if !info.shouldObserveLocked(msg.TimeTick()) {
 		return false
 	}
-	if info.closingLocked(0) || info.meta.GetState() != streamingpb.VChannelState_VCHANNEL_STATE_NORMAL {
+	if info.closingLocked(0) || !isVChannelOpen(info.meta.GetState()) {
 		return false
 	}
 	if info.hasSchemaVersionLocked(msg.TimeTick(), msg.MustBody().Schema) {
@@ -590,7 +595,7 @@ func (info *VChannelView) ObserveAlterCollectionMessageV2(msg message.ImmutableA
 	if !info.shouldObserveLocked(msg.TimeTick()) {
 		return false
 	}
-	if info.closingLocked(0) || info.meta.GetState() != streamingpb.VChannelState_VCHANNEL_STATE_NORMAL {
+	if info.closingLocked(0) || !isVChannelOpen(info.meta.GetState()) {
 		return false
 	}
 	schemas := info.meta.CollectionInfo.Schemas
@@ -640,7 +645,7 @@ func (info *VChannelView) ObserveTruncateCollectionMessageV2(msg message.Immutab
 	if !info.shouldObserveLocked(msg.TimeTick()) {
 		return false
 	}
-	if info.closingLocked(0) || info.meta.GetState() != streamingpb.VChannelState_VCHANNEL_STATE_NORMAL {
+	if info.closingLocked(0) || !isVChannelOpen(info.meta.GetState()) {
 		return false
 	}
 	info.meta.CheckpointTimeTick = msg.TimeTick()
@@ -673,7 +678,7 @@ func (info *VChannelView) ObserveCreatePartitionMessageV1(msg message.ImmutableC
 	if !info.shouldObserveLocked(msg.TimeTick()) {
 		return false
 	}
-	if info.closingLocked(0) || info.meta.GetState() != streamingpb.VChannelState_VCHANNEL_STATE_NORMAL {
+	if info.closingLocked(0) || !isVChannelOpen(info.meta.GetState()) {
 		return false
 	}
 	for _, partition := range info.meta.CollectionInfo.Partitions {
@@ -761,9 +766,26 @@ func (info *VChannelView) partitionTombstoneFinalizeReadyLocked(partition *strea
 		checkpointTimeTick >= partition.GetCheckpointTimeTick()
 }
 
+func isVChannelOpen(state streamingpb.VChannelState) bool {
+	switch state {
+	case streamingpb.VChannelState_VCHANNEL_STATE_NORMAL,
+		streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING,
+		streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING,
+		streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_FENCED:
+		return true
+	default:
+		return false
+	}
+}
+
+func isVChannelTombstoned(state streamingpb.VChannelState) bool {
+	return state == streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED ||
+		state == streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED
+}
+
 func isVChannelClosed(state streamingpb.VChannelState) bool {
 	return state == streamingpb.VChannelState_VCHANNEL_STATE_DROPPED ||
-		state == streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED
+		isVChannelTombstoned(state)
 }
 
 func isPartitionNormal(state streamingpb.PartitionState) bool {
@@ -808,25 +830,27 @@ func (info *VChannelView) observeSplit(msg message.ImmutableMessage, control spl
 	if !genesis && !info.shouldObserveLocked(msg.TimeTick()) {
 		return false
 	}
-	next, err := control.Next(msg.MessageType(), msg.VChannel(), msg.TimeTick(), info.meta.Split)
+	next, err := control.Next(msg.MessageType(), msg.VChannel(), msg.TimeTick(), splitstate.State{
+		VChannelState: info.meta.GetState(),
+		Split:         info.meta.Split,
+	})
 	if err != nil {
-		panic(fmt.Sprintf("invalid split transition on vchannel %s (msgType=%s, timeTick=%d, persisted=%+v, control={coll=%d task=%d src=%s targets=%v}): %v",
-			msg.VChannel(), msg.MessageType(), msg.TimeTick(), info.meta.Split,
+		panic(fmt.Sprintf("invalid split transition on vchannel %s (msgType=%s, timeTick=%d, state=%s, persisted=%+v, control={coll=%d task=%d src=%s targets=%v}): %v",
+			msg.VChannel(), msg.MessageType(), msg.TimeTick(), info.meta.GetState(), info.meta.Split,
 			control.GetCollectionId(), control.GetSplitTaskId(), control.GetSourceVchannel(), control.Targets, err))
 	}
 	if msg.MessageType() == message.MessageTypeSwitchShardSplit && msg.VChannel() != control.GetSourceVchannel() && info.meta.GetSplit().GetSwitchTimeTick() == 0 {
-		switchTick := message.MustAsImmutableSwitchShardSplitMessageV2(msg).Header().GetSwitchTimeTick()
-		next.SwitchTimeTick = switchTick
 		if info.meta.SplitGenesisTimeTick == 0 {
 			info.meta.SplitGenesisTimeTick = msg.TimeTick()
 		}
-		info.meta.IdempotencySeedRef = &streamingpb.IdempotencySeedRef{TaskId: next.SplitTaskId, ExpireTs: tsoutil.AddPhysicalDurationOnTs(switchTick, idempotencyview.LoadRetentionConfig().TTL)}
+		info.meta.IdempotencySeedRef = &streamingpb.IdempotencySeedRef{TaskId: next.Split.SplitTaskId, ExpireTs: tsoutil.AddPhysicalDurationOnTs(next.Split.SwitchTimeTick, idempotencyview.LoadRetentionConfig().TTL)}
 	}
-	closing := next.GetState() == etcdpb.ShardState_ShardRetired && next != info.meta.Split
+	closing := next.VChannelState == streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED && info.meta.GetState() != streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED
 	if closing {
 		info.beginDropLocked(0, msg.TimeTick())
 	}
-	info.meta.Split = next
+	info.meta.State = next.VChannelState
+	info.meta.Split = next.Split
 	info.meta.CheckpointTimeTick = msg.TimeTick()
 	info.dirty = true
 	return closing
@@ -842,7 +866,7 @@ func (m *VChannelRecoveryModule) IsPreparingSplitTarget() bool {
 	}
 	view.mu.Lock()
 	defer view.mu.Unlock()
-	return view.meta.GetSplit().GetState() == etcdpb.ShardState_ShardSplitTargetPreparing
+	return view.meta.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING
 }
 
 // Observe the first committed write on this target that reaches the seed's
@@ -864,11 +888,12 @@ func (info *VChannelView) seedCleanupCandidateLocked() bool {
 	if ref == nil {
 		return false
 	}
-	switch info.meta.GetSplit().GetState() {
-	case etcdpb.ShardState_ShardSplitSourcePreparing, etcdpb.ShardState_ShardFenced:
-		// A successor Fence exports its inherited window before exposing targets.
+	switch info.meta.GetState() {
+	case streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING,
+		streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_FENCED:
+		// A successor Switch exports its inherited window before exposing targets.
 		return false
-	case etcdpb.ShardState_ShardRetired:
+	case streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED:
 		return true
 	default:
 		return tsoutil.CalculateDuration(info.meta.CheckpointTimeTick, ref.ExpireTs) >= 0

@@ -8,7 +8,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/util/function"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
-	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 )
 
@@ -72,11 +72,8 @@ func (impl *shardInterceptor) handleSplit(ctx context.Context, msg message.Mutab
 		impl.shardManager.CreateCollection(created)
 		impl.allocFunctionRunners(control.GetCollectionId(), msg.VChannel(), impl.shardManager.GetCollectionSchemaSnapshot(control.GetCollectionId()))
 	}
-	if msg.MessageType() == message.MessageTypeSwitchShardSplit && !isSource {
-		next.SwitchTimeTick = message.MustAsMutableSwitchShardSplitMessageV2(msg).Header().SwitchTimeTick
-	}
 	impl.shardManager.SetSplitState(control.GetCollectionId(), next)
-	if next.GetState() == etcdpb.ShardState_ShardRetired {
+	if next.VChannelState == streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED {
 		function.GetManager().Release(control.GetCollectionId(), WALFunctionRunnerKey(msg.VChannel()))
 	}
 	return id, nil

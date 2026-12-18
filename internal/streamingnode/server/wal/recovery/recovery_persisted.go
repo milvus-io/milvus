@@ -853,7 +853,11 @@ func validateRecoveredViewMeta(
 		switch vchannel.GetState() {
 		case streamingpb.VChannelState_VCHANNEL_STATE_NORMAL,
 			streamingpb.VChannelState_VCHANNEL_STATE_DROPPED,
-			streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED:
+			streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED,
+			streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED,
+			streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING,
+			streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING,
+			streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_FENCED:
 		default:
 			return merr.WrapErrDataIntegrityMsg("unknown vchannel state in recovery meta: %s", vchannelName)
 		}
@@ -1003,6 +1007,8 @@ func closedVChannelState(vchannel *streamingpb.VChannelMeta) (string, uint64, bo
 		return "dropped", vchannel.GetCheckpointTimeTick(), true
 	case streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED:
 		return "tombstoned", vchannel.GetCheckpointTimeTick(), true
+	case streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED:
+		return "splitted", vchannel.GetCheckpointTimeTick(), true
 	default:
 		return "", 0, false
 	}

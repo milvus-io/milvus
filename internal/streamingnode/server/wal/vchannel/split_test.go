@@ -14,7 +14,6 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walsummary"
-	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
@@ -42,7 +41,7 @@ func TestPreparedTargetAcceptsTransformSubscription(t *testing.T) {
 	ref.Release()
 	owner.Release()
 	got := manager.RecoverySnapshot().VChannels[target]
-	require.Equal(t, etcdpb.ShardState_ShardSplitTargetPreparing, got.Split.State)
+	require.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING, got.State)
 	require.Equal(t, "c", got.Schema.Name)
 	require.True(t, manager.Module(target).IsPreparingSplitTarget())
 	recovered, err := NewPChannelRecoveryManager(PChannelManagerConfig{PChannel: "p", VChannelMetas: map[string]*streamingpb.VChannelMeta{target: manager.Module(target).vchannelView.AssignmentMeta()}})
@@ -67,12 +66,13 @@ func TestPreparedTargetAcceptsTransformSubscription(t *testing.T) {
 
 func TestRetiredSourceRecoveryKeepsOnlySwitch(t *testing.T) {
 	const vc = "p_1v0"
-	meta := &streamingpb.VChannelMeta{Vchannel: vc, State: streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED, CheckpointTimeTick: 40, CollectionInfo: &streamingpb.CollectionInfoOfVChannel{CollectionId: 1}, Split: &streamingpb.VChannelSplitState{SplitTaskId: 5, SourceVchannel: vc, State: etcdpb.ShardState_ShardRetired, SwitchTimeTick: 20}}
+	meta := &streamingpb.VChannelMeta{Vchannel: vc, State: streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED, CheckpointTimeTick: 40, CollectionInfo: &streamingpb.CollectionInfoOfVChannel{CollectionId: 1}, Split: &streamingpb.VChannelSplitState{SplitTaskId: 5, SourceVchannel: vc, SwitchTimeTick: 20}}
 	manager, err := NewPChannelRecoveryManager(PChannelManagerConfig{PChannel: "p", VChannelMetas: map[string]*streamingpb.VChannelMeta{vc: meta}})
 	require.NoError(t, err)
 	defer manager.Close()
 	require.Nil(t, manager.Module(vc))
 	state := manager.RecoverySnapshot().VChannels[vc]
+	require.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED, state.State)
 	require.EqualValues(t, 5, state.Split.SplitTaskId)
 	require.Nil(t, state.Schema)
 }
@@ -110,11 +110,17 @@ func TestSeedReferenceRequiresTargetWriteAndConsumedCheckpoint(t *testing.T) {
 	state, live = b.WritePathRecoveryState()
 	require.True(t, live)
 	require.Equal(t, int64(2), state.Seed.GetTaskId())
-	for _, status := range []etcdpb.ShardState{etcdpb.ShardState_ShardSplitSourcePreparing, etcdpb.ShardState_ShardFenced, etcdpb.ShardState_ShardNormal, etcdpb.ShardState_ShardRetired} {
+	for _, status := range []streamingpb.VChannelState{
+		streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING,
+		streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_FENCED,
+		streamingpb.VChannelState_VCHANNEL_STATE_NORMAL,
+		streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED,
+	} {
 		meta := snap
 		pinned := NewVChannelViewFromMeta(meta)
-		pinned.meta.Split = &streamingpb.VChannelSplitState{State: status, SourceVchannel: "a", SplitTaskId: 3}
-		clean := status == etcdpb.ShardState_ShardNormal || status == etcdpb.ShardState_ShardRetired
+		pinned.meta.State = status
+		pinned.meta.Split = &streamingpb.VChannelSplitState{SourceVchannel: "a", SplitTaskId: 3}
+		clean := status == streamingpb.VChannelState_VCHANNEL_STATE_NORMAL || status == streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED
 		changed, through = pinned.releaseExpiredSeed(samePhysical)
 		require.Equal(t, clean, changed)
 		require.Zero(t, through)
@@ -256,7 +262,7 @@ func TestObserveSplitAdmissionReplayParity(t *testing.T) {
 		vc        string
 		initTick  uint64
 		steps     []step
-		wantState etcdpb.ShardState
+		wantState streamingpb.VChannelState
 	}{
 		{
 			name:     "source_full_cutover_and_retire",
@@ -267,7 +273,7 @@ func TestObserveSplitAdmissionReplayParity(t *testing.T) {
 				stepOf(makeActivate(src, 30, 30)),
 				stepOf(makeRetire(50)),
 			},
-			wantState: etcdpb.ShardState_ShardRetired,
+			wantState: streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED,
 		},
 		{
 			name:     "target_prepare_then_activate",
@@ -277,7 +283,7 @@ func TestObserveSplitAdmissionReplayParity(t *testing.T) {
 				stepOf(makePrepare(t1, 20)),
 				stepOf(makeActivate(t1, 40, 30)),
 			},
-			wantState: etcdpb.ShardState_ShardNormal,
+			wantState: streamingpb.VChannelState_VCHANNEL_STATE_NORMAL,
 		},
 	}
 
@@ -285,13 +291,13 @@ func TestObserveSplitAdmissionReplayParity(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			// Verify admission (Control.Next) accepts the entire sequence, then
 			// persist after every prefix k and replay the entire sequence from 0..N-1.
-			var admitted *streamingpb.VChannelSplitState
+			var admitted splitstate.State
 			for _, st := range tc.steps {
 				var err error
 				admitted, err = st.ctrl.Next(st.msg.MessageType(), st.msg.VChannel(), st.msg.TimeTick(), admitted)
 				require.NoError(t, err)
 			}
-			require.Equal(t, tc.wantState, admitted.GetState())
+			require.Equal(t, tc.wantState, admitted.VChannelState)
 
 			for prefix := 0; prefix <= len(tc.steps); prefix++ {
 				base := NewVChannelViewFromMeta(&streamingpb.VChannelMeta{
@@ -314,7 +320,7 @@ func TestObserveSplitAdmissionReplayParity(t *testing.T) {
 						replayed.CompleteDrop(st.msg.TimeTick())
 					}
 				}
-				require.Equal(t, tc.wantState, replayed.AssignmentMeta().GetSplit().GetState(), "prefix=%d", prefix)
+				require.Equal(t, tc.wantState, replayed.AssignmentMeta().GetState(), "prefix=%d", prefix)
 			}
 		})
 	}
@@ -346,7 +352,7 @@ func TestPendingDropFreezesTransformMaterializedTimeTickUntilComplete(t *testing
 	targets := []string{"q_1v1", "r_1v2"}
 	view := NewVChannelViewFromMeta(&streamingpb.VChannelMeta{
 		Vchannel:           src,
-		State:              streamingpb.VChannelState_VCHANNEL_STATE_NORMAL,
+		State:              streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING,
 		CheckpointTimeTick: 10,
 		CollectionInfo: &streamingpb.CollectionInfoOfVChannel{
 			CollectionId: 1,
@@ -357,7 +363,6 @@ func TestPendingDropFreezesTransformMaterializedTimeTickUntilComplete(t *testing
 		},
 		Split: &streamingpb.VChannelSplitState{
 			SplitTaskId:     7,
-			State:           etcdpb.ShardState_ShardSplitSourcePreparing,
 			SourceVchannel:  src,
 			TargetVchannels: targets,
 			PrepareTimeTick: 10,

@@ -62,7 +62,9 @@ func (info *VChannelView) CompleteDrop(timeTick uint64) {
 	info.pendingDrops = info.pendingDrops[1:]
 	install := func(meta *streamingpb.VChannelMeta) {
 		if drop.partitionID == 0 {
-			meta.State = streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED
+			if meta.State != streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED {
+				meta.State = streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED
+			}
 		} else {
 			for _, partition := range meta.GetCollectionInfo().GetPartitions() {
 				if partition.GetPartitionId() == drop.partitionID {

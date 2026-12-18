@@ -27,7 +27,6 @@ import (
 
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
-	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -71,9 +70,9 @@ func TestListVChannelReopensCompactSplitTombstone(t *testing.T) {
 	catalog := NewCataLog(kv)
 	const vc = "p_10v0"
 	tombstone := &streamingpb.VChannelMeta{
-		Vchannel: vc, State: streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED,
+		Vchannel: vc, State: streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED,
 		CheckpointTimeTick: 400, CollectionInfo: &streamingpb.CollectionInfoOfVChannel{CollectionId: 10},
-		Split: &streamingpb.VChannelSplitState{SplitTaskId: 11, SourceVchannel: vc, State: etcdpb.ShardState_ShardRetired, SwitchTimeTick: 200},
+		Split: &streamingpb.VChannelSplitState{SplitTaskId: 11, SourceVchannel: vc, SwitchTimeTick: 200},
 	}
 	write := func(meta *streamingpb.VChannelMeta) {
 		b, err := proto.Marshal(meta)

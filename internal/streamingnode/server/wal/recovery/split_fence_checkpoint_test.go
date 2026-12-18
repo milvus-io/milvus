@@ -20,7 +20,6 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walsummary"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
-	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	streamingtypes "github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
@@ -87,8 +86,9 @@ func TestSplitSwitchSeedRedeliveredAfterRestartWithPersistedSourceBase(t *testin
 		WithBody(&message.SwitchShardSplitMessageBody{}).MustBuildMutable().
 		WithTimeTick(tick).WithLastConfirmed(rmq.NewRmqID(40)).IntoImmutableMessage(rmq.NewRmqID(50))
 	meta := newRecoveryTestVChannelMeta(source, 1)
+	meta.State = streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_FENCED
 	meta.CheckpointTimeTick = tick
-	meta.Split = &streamingpb.VChannelSplitState{SplitTaskId: 2, SourceVchannel: source, TargetVchannels: []string{"a", "b"}, State: etcdpb.ShardState_ShardFenced, SwitchTimeTick: tick}
+	meta.Split = &streamingpb.VChannelSplitState{SplitTaskId: 2, SourceVchannel: source, TargetVchannels: []string{"a", "b"}, SwitchTimeTick: tick}
 	catalog := mock_metastore.NewMockStreamingNodeCataLog(t)
 	catalog.EXPECT().GetVChannelBase(mock.Anything, "test-pchannel", source).Return(meta, nil)
 	newOwner := func(cp *utility.WALCheckpoint) *recoveryStorageImpl {

@@ -10,7 +10,6 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitseed"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
-	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
@@ -47,7 +46,7 @@ func (impl *idempotencyInterceptor) activateSplit(ctx context.Context, msg messa
 	state := impl.param.ShardManager.SplitState(vc)
 	var seed *streamingpb.IdempotencySeed
 	switchTick := h.SwitchTimeTick
-	if slices.Contains(h.TargetVchannels, vc) && (state.GetSplitTaskId() != h.SplitTaskId || state.GetSwitchTimeTick() == 0) {
+	if slices.Contains(h.TargetVchannels, vc) && (state.Split.GetSplitTaskId() != h.SplitTaskId || state.Split.GetSwitchTimeTick() == 0) {
 		var err error
 		seed, err = splitseed.ForActivation(ctx, resource.Resource().ChunkManager(), h, vc, msg.ReplicateHeader() != nil)
 		if err != nil {
@@ -76,7 +75,7 @@ func (impl *idempotencyInterceptor) activateSplit(ctx context.Context, msg messa
 // as data-bearing appends. Ordinary collection ManualFlush remains admissible
 // across split states so broadcast flushes never block on preparing targets
 // or fenced/retired sources.
-func validateSplitAdmission(msg message.MutableMessage, state *streamingpb.VChannelSplitState) error {
+func validateSplitAdmission(msg message.MutableMessage, state splitstate.State) error {
 	switch msg.MessageType() {
 	case message.MessageTypeInsert, message.MessageTypeUpsert, message.MessageTypeDelete:
 		_, err := splitstate.Target(state, msg.VChannel(), message.SplitTargetOf(msg), msg.ReplicateHeader() != nil)
@@ -84,11 +83,12 @@ func validateSplitAdmission(msg message.MutableMessage, state *streamingpb.VChan
 	case message.MessageTypeManualFlush:
 		return nil
 	case message.MessageTypeCreateSegment, message.MessageTypeBeginTxn, message.MessageTypeCommitTxn:
-		switch state.GetState() {
-		case etcdpb.ShardState_ShardNormal, etcdpb.ShardState_ShardSplitSourcePreparing:
+		effective := state.EffectiveState()
+		switch effective {
+		case streamingpb.VChannelState_VCHANNEL_STATE_NORMAL, streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING:
 			return nil
 		default:
-			return status.NewShardFenced("shard %s is %s", msg.VChannel(), state.GetState())
+			return status.NewShardFenced("shard %s is %s", msg.VChannel(), effective)
 		}
 	default:
 		return nil

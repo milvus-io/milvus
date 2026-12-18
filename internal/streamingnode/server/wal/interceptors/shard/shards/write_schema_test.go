@@ -7,8 +7,8 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
-	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 )
 
@@ -31,8 +31,11 @@ func TestRecoveredWriteSchemaSnapshot(t *testing.T) {
 	_, err = manager.GetWriteSchema(2, "p_1v0")
 	require.True(t, status.AsStreamingError(err).IsUnrecoverable())
 
-	manager.splits = map[string]*streamingpb.VChannelSplitState{
-		"p_1v9": {State: etcdpb.ShardState_ShardRetired, SourceVchannel: "p_1v9", SplitTaskId: 7},
+	manager.splits = map[string]splitstate.State{
+		"p_1v9": {
+			VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED,
+			Split:         &streamingpb.VChannelSplitState{SourceVchannel: "p_1v9", SplitTaskId: 7},
+		},
 	}
 	_, err = manager.GetWriteSchema(1, "p_1v9")
 	require.True(t, status.AsStreamingError(err).IsShardFenced())

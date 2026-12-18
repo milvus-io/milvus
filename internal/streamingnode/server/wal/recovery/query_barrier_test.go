@@ -11,7 +11,6 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walsummary"
-	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
@@ -59,7 +58,8 @@ func TestQuietTargetTransformCursorUsesLocalOwner(t *testing.T) {
 	for _, vc := range []string{target, "p_1v0"} {
 		metas[vc] = &streamingpb.VChannelMeta{Vchannel: vc, State: streamingpb.VChannelState_VCHANNEL_STATE_NORMAL, CollectionInfo: &streamingpb.CollectionInfoOfVChannel{CollectionId: 1}}
 	}
-	metas[target].Split = &streamingpb.VChannelSplitState{SplitTaskId: 5, SourceVchannel: "s_1v0", State: etcdpb.ShardState_ShardSplitTargetPreparing}
+	metas[target].State = streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING
+	metas[target].Split = &streamingpb.VChannelSplitState{SplitTaskId: 5, SourceVchannel: "s_1v0"}
 	modules, err := vchannel.NewPChannelRecoveryManager(vchannel.PChannelManagerConfig{PChannel: "p", VChannelMetas: metas})
 	require.NoError(t, err)
 	defer modules.Close()

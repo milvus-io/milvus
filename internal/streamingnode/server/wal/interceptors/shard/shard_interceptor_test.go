@@ -28,13 +28,13 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/stats"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/recovery"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel"
 	"github.com/milvus-io/milvus/internal/util/function"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
-	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -485,7 +485,7 @@ func TestShardInterceptorDeleteAppliesBeforeAppend(t *testing.T) {
 		MustBuildMutable().WithTimeTick(1)
 
 	shardManager.EXPECT().CheckIfCollectionExists(int64(1)).Return(nil)
-	shardManager.EXPECT().SplitState("vchannel").Return(nil)
+	shardManager.EXPECT().SplitState("vchannel").Return(splitstate.State{})
 	shardManager.EXPECT().RecordDelete("vchannel", uint64(1), uint64(10), uint64(msg.EstimateSize())).Once()
 
 	msgID, err := i.DoAppend(context.Background(), msg, func(ctx context.Context, msg message.MutableMessage) (message.MessageID, error) {
@@ -890,7 +890,7 @@ func TestShardInterceptor(t *testing.T) {
 
 	shardManager.EXPECT().CheckIfCollectionExists(mock.Anything).Unset()
 	shardManager.EXPECT().CheckIfCollectionExists(mock.Anything).Return(nil)
-	shardManager.EXPECT().SplitState(vchannel).Return(nil)
+	shardManager.EXPECT().SplitState(vchannel).Return(splitstate.State{})
 	shardManager.EXPECT().RecordDelete(vchannel, uint64(1), uint64(0), uint64(msg.EstimateSize())).Once()
 	msgID, err = i.DoAppend(ctx, msg, appender)
 	assert.NoError(t, err)
@@ -1157,8 +1157,10 @@ func TestRecoveredSplitOwnerRoutesDML(t *testing.T) {
 	resource.InitForTest(t)
 	const source, target = "p0_71v0", "p2_71v2"
 	split := &streamingpb.VChannelSplitState{
-		State: etcdpb.ShardState_ShardSplitSourcePreparing, SplitTaskId: 75,
-		SourceVchannel: source, TargetVchannels: []string{"p1_71v1", target}, PrepareTimeTick: 10,
+		SplitTaskId:     75,
+		SourceVchannel:  source,
+		TargetVchannels: []string{"p1_71v1", target},
+		PrepareTimeTick: 10,
 	}
 	schema := &schemapb.CollectionSchema{
 		Name:   "split",
@@ -1171,7 +1173,10 @@ func TestRecoveredSplitOwnerRoutesDML(t *testing.T) {
 			Checkpoint: &recovery.WALCheckpoint{TimeTick: 12},
 			WritePathRecovery: &moduleapi.WritePathRecoveryModuleSnapshot{
 				VChannels: map[string]moduleapi.VChannelWritePathRecoveryState{
-					source: {VChannel: source, CollectionID: 71, PartitionIDs: []int64{72}, Schema: schema, Split: split},
+					source: {
+						VChannel: source, CollectionID: 71, PartitionIDs: []int64{72}, Schema: schema,
+						State: streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING, Split: split,
+					},
 				},
 				GrowingSegments: map[int64]moduleapi.SegmentWritePathRecoveryState{
 					73: {
@@ -1254,7 +1259,7 @@ func TestRecoveredSplitOwnerRoutesDML(t *testing.T) {
 		MustBuildMutable().WithTimeTick(17).WithLastConfirmed(id).WithReplicateHeader(replica)
 	_, err = interceptor.DoAppend(ctx, drop, appendOK)
 	require.NoError(t, err)
-	require.Nil(t, manager.SplitState(source))
+	require.Empty(t, manager.SplitState(source))
 	prepare := message.NewPrepareShardSplitMessageBuilderV2().WithVChannel(source).
 		WithHeader(&message.PrepareShardSplitMessageHeader{CollectionId: 71, SplitTaskId: 75, SourceVchannel: source, TargetVchannels: split.TargetVchannels}).
 		WithBody(&message.PrepareShardSplitMessageBody{Schema: schema, PartitionIds: []int64{72}}).MustBuildMutable().WithTimeTick(18)
@@ -1267,13 +1272,13 @@ func TestRecoveredRetiredSourceAcceptsRetireRedelivery(t *testing.T) {
 	resource.InitForTest(t)
 	const source = "p0_71v0"
 	retired := &streamingpb.VChannelSplitState{
-		State: etcdpb.ShardState_ShardRetired, SplitTaskId: 75, SourceVchannel: source,
+		SplitTaskId: 75, SourceVchannel: source,
 		TargetVchannels: []string{"p1_71v1", "p2_71v2"}, PrepareTimeTick: 10, SwitchTimeTick: 15,
 	}
 	recovered, err := vchannel.NewPChannelRecoveryManager(vchannel.PChannelManagerConfig{
 		PChannel: "p0", VChannelMetas: map[string]*streamingpb.VChannelMeta{
 			source: {
-				Vchannel: source, State: streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED, CheckpointTimeTick: 25,
+				Vchannel: source, State: streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED, CheckpointTimeTick: 25,
 				CollectionInfo: &streamingpb.CollectionInfoOfVChannel{CollectionId: 71}, Split: retired,
 			},
 		},
@@ -1295,5 +1300,7 @@ func TestRecoveredRetiredSourceAcceptsRetireRedelivery(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, expectedID, id)
 	require.ErrorIs(t, manager.CheckIfCollectionExists(71), shards.ErrCollectionNotFound)
-	require.True(t, proto.Equal(retired, manager.SplitState(source)))
+	got := manager.SplitState(source)
+	require.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED, got.VChannelState)
+	require.True(t, proto.Equal(retired, got.Split))
 }

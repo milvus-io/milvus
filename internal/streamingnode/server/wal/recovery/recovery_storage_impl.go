@@ -34,7 +34,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
@@ -281,7 +280,7 @@ func (r *recoveryStorageImpl) prepareSwitchSeed(ctx context.Context, msg message
 	if err != nil {
 		return err
 	}
-	if metautil.IsRetiredSplitSource(meta) || meta.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED || meta.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_DROPPED {
+	if meta.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED || meta.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED || meta.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_DROPPED {
 		return nil
 	}
 	module := r.vchannelManager.Module(msg.VChannel())

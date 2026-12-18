@@ -7,9 +7,9 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/policy"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
-	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
@@ -278,7 +278,7 @@ func (m *shardManagerImpl) GetCollectionSchema(collectionID int64, schemaVersion
 func (m *shardManagerImpl) GetWriteSchema(collectionID int64, vchannel string) (*schemapb.CollectionSchema, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	if st := m.splits[vchannel].GetState(); st == etcdpb.ShardState_ShardFenced || st == etcdpb.ShardState_ShardRetired {
+	if st := m.splits[vchannel].EffectiveState(); st == streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_FENCED || st == streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED {
 		return nil, status.NewShardFenced("shard %s is %s", vchannel, st)
 	}
 	collection, ok := m.collections[collectionID]
@@ -334,19 +334,19 @@ func (m *shardManagerImpl) GetAllCollectionSchemaInfos() map[int64]CollectionSch
 }
 
 // SplitState returns a snapshot that stays immutable across subsequent transitions.
-func (m *shardManagerImpl) SplitState(vchannel string) *streamingpb.VChannelSplitState {
+func (m *shardManagerImpl) SplitState(vchannel string) splitstate.State {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.splits[vchannel]
 }
 
-func (m *shardManagerImpl) SetSplitState(collectionID int64, state *streamingpb.VChannelSplitState) {
+func (m *shardManagerImpl) SetSplitState(collectionID int64, state splitstate.State) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	info := m.collections[collectionID]
 	m.splits[info.VChannel] = state
 	info.Split = state
-	if state.GetState() == etcdpb.ShardState_ShardRetired {
+	if state.VChannelState == streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED {
 		m.removeCollectionLocked(collectionID, m.Logger())
 		return
 	}

@@ -43,6 +43,7 @@ type VChannelWritePathRecoveryState struct {
 	PartitionIDs         []int64
 	Schema               *schemapb.CollectionSchema
 	SchemaTimeTick       uint64
+	State                streamingpb.VChannelState
 	SplitGenesisTimeTick uint64
 	Split                *streamingpb.VChannelSplitState
 	Seed                 *streamingpb.IdempotencySeedRef

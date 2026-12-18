@@ -11,11 +11,11 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/idempotencyview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	idempotencyutils "github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/idempotency/utils"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
@@ -32,7 +32,7 @@ var (
 )
 
 type idempotencyInterceptor struct {
-	splitAdmission map[string]*streamingpb.VChannelSplitState
+	splitAdmission map[string]splitstate.State
 	param          *interceptors.InterceptorBuildParam
 	config         WindowConfig
 	cache          *windowManager
@@ -94,7 +94,7 @@ func newIdempotencyInterceptorWithParam(config WindowConfig, param *interceptors
 	cache.start()
 	interceptor := &idempotencyInterceptor{
 		cache:                  cache,
-		splitAdmission:         make(map[string]*streamingpb.VChannelSplitState),
+		splitAdmission:         make(map[string]splitstate.State),
 		param:                  param,
 		txnInsertResultBuffers: idempotencyutils.NewTxnInsertResultBuffers(currentTimeTick, txnActive),
 		txnActive:              txnActive,
@@ -104,8 +104,8 @@ func newIdempotencyInterceptorWithParam(config WindowConfig, param *interceptors
 	if param != nil && param.InitialRecoverSnapshot != nil {
 		if snapshot := param.InitialRecoverSnapshot.WritePathRecovery; snapshot != nil {
 			for vc, state := range snapshot.VChannels {
-				if state.Split != nil {
-					interceptor.splitAdmission[vc] = state.Split
+				if state.Split != nil || state.State != 0 {
+					interceptor.splitAdmission[vc] = splitstate.State{VChannelState: state.State, Split: state.Split}
 				}
 			}
 		}
@@ -223,7 +223,7 @@ func (impl *idempotencyInterceptor) DoAppend(ctx context.Context, msg message.Mu
 	admission.Lock()
 	defer admission.Unlock()
 	for {
-		if state := impl.splitAdmission[msg.VChannel()]; state != nil {
+		if state, ok := impl.splitAdmission[msg.VChannel()]; ok {
 			if err := validateSplitAdmission(msg, state); err != nil {
 				return nil, err
 			}

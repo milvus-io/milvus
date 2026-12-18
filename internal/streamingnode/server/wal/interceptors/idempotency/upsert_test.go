@@ -25,9 +25,9 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
-	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -258,10 +258,22 @@ func TestSplitAdmissionInsertV2UpsertV2AndManualFlush(t *testing.T) {
 	const src = "p_1v0"
 	const dst = "q_1v1"
 	targets := []string{dst, "r_1v2"}
-	preparingSource := &streamingpb.VChannelSplitState{State: etcdpb.ShardState_ShardSplitSourcePreparing, SplitTaskId: 3, SourceVchannel: src, TargetVchannels: targets}
-	preparingTarget := &streamingpb.VChannelSplitState{State: etcdpb.ShardState_ShardSplitTargetPreparing, SplitTaskId: 3, SourceVchannel: src, TargetVchannels: targets}
-	fencedSource := &streamingpb.VChannelSplitState{State: etcdpb.ShardState_ShardFenced, SplitTaskId: 3, SourceVchannel: src, TargetVchannels: targets}
-	retiredSource := &streamingpb.VChannelSplitState{State: etcdpb.ShardState_ShardRetired, SplitTaskId: 3, SourceVchannel: src, TargetVchannels: targets}
+	preparingSource := splitstate.State{
+		VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING,
+		Split:         &streamingpb.VChannelSplitState{SplitTaskId: 3, SourceVchannel: src, TargetVchannels: targets},
+	}
+	preparingTarget := splitstate.State{
+		VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING,
+		Split:         &streamingpb.VChannelSplitState{SplitTaskId: 3, SourceVchannel: src, TargetVchannels: targets},
+	}
+	fencedSource := splitstate.State{
+		VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_FENCED,
+		Split:         &streamingpb.VChannelSplitState{SplitTaskId: 3, SourceVchannel: src, TargetVchannels: targets},
+	}
+	retiredSource := splitstate.State{
+		VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED,
+		Split:         &streamingpb.VChannelSplitState{SplitTaskId: 3, SourceVchannel: src, TargetVchannels: targets},
+	}
 
 	splitTarget := &message.SplitTarget{Ordinal: 0, Vchannel: dst}
 	insertV2Untagged := message.NewInsertMessageBuilderV2().WithVChannel(src).
@@ -298,8 +310,8 @@ func TestSplitAdmissionInsertV2UpsertV2AndManualFlush(t *testing.T) {
 	normalFlush := message.NewManualFlushMessageBuilderV2().WithVChannel(src).
 		WithHeader(&message.ManualFlushMessageHeader{CollectionId: 1}).
 		WithBody(&message.ManualFlushMessageBody{}).MustBuildMutable()
-	for _, st := range []*streamingpb.VChannelSplitState{preparingSource, preparingTarget, fencedSource, retiredSource} {
-		require.NoError(t, validateSplitAdmission(normalFlush, st), st.State.String())
+	for _, st := range []splitstate.State{preparingSource, preparingTarget, fencedSource, retiredSource} {
+		require.NoError(t, validateSplitAdmission(normalFlush, st), st.VChannelState.String())
 	}
 
 	insertV1Untagged := message.NewInsertMessageBuilderV1().WithVChannel(src).

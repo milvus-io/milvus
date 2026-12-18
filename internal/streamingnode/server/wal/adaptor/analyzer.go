@@ -10,7 +10,6 @@ import (
 	"github.com/milvus-io/milvus/internal/util/analyzer"
 	"github.com/milvus-io/milvus/internal/util/function"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
-	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -28,7 +27,7 @@ func (w *walAdaptorImpl) RunAnalyzer(ctx context.Context, req *streamingpb.Strea
 		return nil, status.NewUnrecoverableError("analyzer requires the primary WAL")
 	}
 	field := req.GetFieldAnalyzer()
-	if st := w.param.ShardManager.SplitState(field.GetVchannel()).GetState(); st == etcdpb.ShardState_ShardFenced || st == etcdpb.ShardState_ShardRetired {
+	if st := w.param.ShardManager.SplitState(field.GetVchannel()).EffectiveState(); st == streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_FENCED || st == streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED {
 		return nil, status.NewShardFenced("shard %s is %s", field.GetVchannel(), st)
 	}
 	key := shard.WALFunctionRunnerKey(field.GetVchannel())

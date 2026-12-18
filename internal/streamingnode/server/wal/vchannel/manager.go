@@ -104,7 +104,12 @@ func NewPChannelRecoveryManager(config PChannelManagerConfig) (*PChannelRecovery
 	}
 	for _, vchannel := range manager.initialVChannels(config) {
 		if meta := config.VChannelMetas[vchannel]; metautil.IsCompactSplitTombstone(meta) {
-			manager.tombstones.Insert(vchannel, moduleapi.VChannelWritePathRecoveryState{VChannel: vchannel, CollectionID: meta.CollectionInfo.CollectionId, Split: meta.Split})
+			manager.tombstones.Insert(vchannel, moduleapi.VChannelWritePathRecoveryState{
+				VChannel:     vchannel,
+				CollectionID: meta.CollectionInfo.CollectionId,
+				State:        meta.GetState(),
+				Split:        meta.Split,
+			})
 			continue
 		}
 		module, err := manager.newModule(vchannel)
@@ -453,7 +458,12 @@ func (m *PChannelRecoveryManager) removeModule(module *VChannelRecoveryModule) {
 	}
 	meta := module.vchannelView.AssignmentMeta()
 	if metautil.IsRetiredSplitSource(meta) {
-		m.tombstones.Insert(module.vchannel, moduleapi.VChannelWritePathRecoveryState{VChannel: module.vchannel, CollectionID: meta.CollectionInfo.CollectionId, Split: meta.Split})
+		m.tombstones.Insert(module.vchannel, moduleapi.VChannelWritePathRecoveryState{
+			VChannel:     module.vchannel,
+			CollectionID: meta.CollectionInfo.CollectionId,
+			State:        meta.GetState(),
+			Split:        meta.Split,
+		})
 	}
 	m.modules.Remove(module.vchannel)
 	m.dirtyMu.Lock()

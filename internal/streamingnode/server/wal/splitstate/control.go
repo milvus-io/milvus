@@ -5,10 +5,24 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
-	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 )
+
+// State pairs a VChannel's lifecycle state with its split metadata.
+type State struct {
+	VChannelState streamingpb.VChannelState
+	Split         *streamingpb.VChannelSplitState
+}
+
+// EffectiveState maps the zero/unknown state (an unsplit channel without a
+// cached entry) to VCHANNEL_STATE_NORMAL.
+func (s State) EffectiveState() streamingpb.VChannelState {
+	if s.VChannelState == streamingpb.VChannelState_VCHANNEL_STATE_UNKNOWN {
+		return streamingpb.VChannelState_VCHANNEL_STATE_NORMAL
+	}
+	return s.VChannelState
+}
 
 type Header interface {
 	GetCollectionId() int64
@@ -18,13 +32,17 @@ type Header interface {
 
 type Control struct {
 	Header
-	Targets []string
+	Targets        []string
+	SwitchTimeTick uint64
 }
 
 func control(h Header) Control {
 	c := Control{Header: h}
 	if targets, ok := h.(interface{ GetTargetVchannels() []string }); ok {
 		c.Targets = targets.GetTargetVchannels()
+	}
+	if sw, ok := h.(interface{ GetSwitchTimeTick() uint64 }); ok {
+		c.SwitchTimeTick = sw.GetSwitchTimeTick()
 	}
 	return c
 }
@@ -58,93 +76,104 @@ func Immutable(msg message.ImmutableMessage) Control {
 // Next computes a local transition under the VChannel's exclusive lock. It is
 // used by both append admission and checkpoint replay. Redelivery keeps the
 // first durable time tick of each phase.
-func (c Control) Next(kind message.MessageType, local string, tt uint64, old *streamingpb.VChannelSplitState) (*streamingpb.VChannelSplitState, error) {
+func (c Control) Next(kind message.MessageType, local string, tt uint64, old State) (State, error) {
 	source := local == c.GetSourceVchannel()
 	if c.GetSplitTaskId() <= 0 || c.GetCollectionId() <= 0 || c.GetSourceVchannel() == "" ||
 		(kind != message.MessageTypeRetireSplitSource && (len(c.Targets) != 2 || c.Targets[0] == "" || c.Targets[1] == "" ||
 			c.Targets[0] == c.Targets[1] || slices.Contains(c.Targets, c.GetSourceVchannel()))) ||
 		(!source && !slices.Contains(c.Targets, local)) {
-		return nil, status.NewInvalidArgument("invalid %s for local shard %s", kind, local)
+		return State{}, status.NewInvalidArgument("invalid %s for local shard %s", kind, local)
 	}
-	state := old.GetState()
-	same := old != nil && old.SplitTaskId == c.GetSplitTaskId()
+	state := old.EffectiveState()
+	same := old.Split != nil && old.Split.SplitTaskId == c.GetSplitTaskId()
 	if kind == message.MessageTypePrepareShardSplit {
 		if same {
 			return old, nil
 		}
-		if state != etcdpb.ShardState_ShardNormal {
-			return nil, status.NewUnrecoverableError("shard %s already has split task %d", local, old.GetSplitTaskId())
+		if state != streamingpb.VChannelState_VCHANNEL_STATE_NORMAL {
+			return State{}, status.NewUnrecoverableError("shard %s already has split task %d", local, old.Split.GetSplitTaskId())
 		}
-		state = etcdpb.ShardState_ShardSplitTargetPreparing
+		nextState := streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING
 		if source {
-			state = etcdpb.ShardState_ShardSplitSourcePreparing
+			nextState = streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING
 		}
-		return &streamingpb.VChannelSplitState{State: state, SplitTaskId: c.GetSplitTaskId(), SourceVchannel: c.GetSourceVchannel(), TargetVchannels: slices.Clone(c.Targets), PrepareTimeTick: tt}, nil
+		return State{
+			VChannelState: nextState,
+			Split: &streamingpb.VChannelSplitState{
+				SplitTaskId:     c.GetSplitTaskId(),
+				SourceVchannel:  c.GetSourceVchannel(),
+				TargetVchannels: slices.Clone(c.Targets),
+				PrepareTimeTick: tt,
+			},
+		}, nil
 	}
-	if !same || old.SourceVchannel != c.GetSourceVchannel() || (kind != message.MessageTypeRetireSplitSource && !slices.Equal(c.Targets, old.TargetVchannels)) {
-		return nil, status.NewUnrecoverableError("split task %d does not own shard %s", c.GetSplitTaskId(), local)
+	if !same || old.Split.SourceVchannel != c.GetSourceVchannel() || (kind != message.MessageTypeRetireSplitSource && !slices.Equal(c.Targets, old.Split.TargetVchannels)) {
+		return State{}, status.NewUnrecoverableError("split task %d does not own shard %s", c.GetSplitTaskId(), local)
 	}
-	next := &streamingpb.VChannelSplitState{
-		State:           state,
-		SplitTaskId:     old.SplitTaskId,
-		SourceVchannel:  old.SourceVchannel,
-		TargetVchannels: old.TargetVchannels,
-		PrepareTimeTick: old.PrepareTimeTick,
-		SwitchTimeTick:  old.SwitchTimeTick,
+	nextSplit := &streamingpb.VChannelSplitState{
+		SplitTaskId:     old.Split.SplitTaskId,
+		SourceVchannel:  old.Split.SourceVchannel,
+		TargetVchannels: old.Split.TargetVchannels,
+		PrepareTimeTick: old.Split.PrepareTimeTick,
+		SwitchTimeTick:  old.Split.SwitchTimeTick,
 	}
 	switch kind {
 	case message.MessageTypeSwitchShardSplit:
 		if source {
-			if old.SwitchTimeTick != 0 {
+			if old.Split.SwitchTimeTick != 0 {
 				return old, nil
 			}
-			if state != etcdpb.ShardState_ShardSplitSourcePreparing {
+			if state != streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING {
 				break
 			}
-			next.State = etcdpb.ShardState_ShardFenced
-			next.SwitchTimeTick = tt
-			return next, nil
+			nextSplit.SwitchTimeTick = tt
+			return State{VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_FENCED, Split: nextSplit}, nil
 		}
-		if old.SwitchTimeTick != 0 {
+		if old.Split.SwitchTimeTick != 0 {
 			return old, nil
 		}
-		if state != etcdpb.ShardState_ShardSplitTargetPreparing {
+		if state != streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING {
 			break
 		}
-		next.State = etcdpb.ShardState_ShardNormal
-		next.SwitchTimeTick = tt
-		return next, nil
+		if c.SwitchTimeTick == 0 {
+			return State{}, status.NewInvalidArgument("SwitchShardSplit on target %s missing source switch_time_tick", local)
+		}
+		nextSplit.SwitchTimeTick = c.SwitchTimeTick
+		return State{VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_NORMAL, Split: nextSplit}, nil
 	case message.MessageTypeRetireSplitSource:
-		if source && old.SwitchTimeTick != 0 {
-			if state == etcdpb.ShardState_ShardRetired {
+		if source && old.Split.SwitchTimeTick != 0 {
+			if state == streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED {
 				return old, nil
 			}
-			next.State = etcdpb.ShardState_ShardRetired
-			return next, nil
+			if state != streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_FENCED {
+				break
+			}
+			return State{VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED, Split: nextSplit}, nil
 		}
 	}
-	return nil, status.NewUnrecoverableError("invalid %s for task %d on %s in %s", kind, c.GetSplitTaskId(), local, state)
+	return State{}, status.NewUnrecoverableError("invalid %s for task %d on %s in %s", kind, c.GetSplitTaskId(), local, state)
 }
 
 // Target resolves the WAL envelope `_st` header to this cluster's local target
 // name. Ordinary writes and writes to untouched siblings omit `_st`.
-func Target(state *streamingpb.VChannelSplitState, vc string, target *message.SplitTarget, replicated bool) (string, error) {
-	switch state.GetState() {
-	case etcdpb.ShardState_ShardSplitSourcePreparing:
-		if target != nil && uint64(target.GetOrdinal()) < uint64(len(state.TargetVchannels)) {
-			local := state.TargetVchannels[target.GetOrdinal()]
+func Target(state State, vc string, target *message.SplitTarget, replicated bool) (string, error) {
+	effective := state.EffectiveState()
+	switch effective {
+	case streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING:
+		if target != nil && uint64(target.GetOrdinal()) < uint64(len(state.Split.GetTargetVchannels())) {
+			local := state.Split.TargetVchannels[target.GetOrdinal()]
 			if replicated || target.GetVchannel() == local {
 				return local, nil
 			}
 		}
 		return "", status.NewRoutingStale("invalid split target for shard %s", vc)
-	case etcdpb.ShardState_ShardNormal:
+	case streamingpb.VChannelState_VCHANNEL_STATE_NORMAL:
 		if target != nil {
 			return "", status.NewRoutingStale("unexpected split target for shard %s", vc)
 		}
 		return "", nil
 	default:
-		return "", status.NewShardFenced("shard %s is %s", vc, state.GetState())
+		return "", status.NewShardFenced("shard %s is %s", vc, effective)
 	}
 }
 

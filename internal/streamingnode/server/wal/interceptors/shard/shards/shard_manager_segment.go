@@ -10,7 +10,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
-	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 )
 
@@ -46,9 +46,9 @@ func (m *shardManagerImpl) CheckIfSegmentCanBeCreated(uniquePartitionKey Partiti
 
 	target := uniquePartitionKey.SplitTargetVchannel
 	uniquePartitionKey.SplitTargetVchannel = ""
-	if info := m.collections[uniquePartitionKey.CollectionID]; info != nil && (info.Split != nil || target != "") {
-		switch info.Split.GetState() {
-		case etcdpb.ShardState_ShardNormal, etcdpb.ShardState_ShardSplitSourcePreparing:
+	if info := m.collections[uniquePartitionKey.CollectionID]; info != nil && (info.Split.Split != nil || info.Split.VChannelState != streamingpb.VChannelState_VCHANNEL_STATE_UNKNOWN || target != "") {
+		switch info.Split.EffectiveState() {
+		case streamingpb.VChannelState_VCHANNEL_STATE_NORMAL, streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING:
 			pm := m.partitionManagers[uniquePartitionKey]
 			if pm == nil {
 				return ErrPartitionNotFound
