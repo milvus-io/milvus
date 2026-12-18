@@ -404,6 +404,20 @@ func TestEstimateDeltaManifestRowFloor(t *testing.T) {
 	require.EqualValues(t, 4800, EstimateDeltaLoadingBytes(schema, info, 3))
 }
 
+func TestEstimateUpdateKeysBelowDeleteWatermark(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{IsPrimaryKey: true, DataType: schemapb.DataType_Int64}}}
+	info := &querypb.SegmentLoadInfo{Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{
+		{TimestampTo: 19, EntriesNum: 1, UpdateKeys: 100},
+		{TimestampTo: 19, EntriesNum: 100},
+	}}}}
+	// One UPDATE row can carry many PKs. Count all keys, but skip the older DELETE.
+	require.EqualValues(t, 3200, EstimateDeltaLoadingBytesSince(schema, info, 3, 20))
+	// The manifest already includes the explicit UPDATEs.
+	info.StorageVersion, info.ManifestPath = 3, "manifest"
+	info.Stats = &datapb.Statistics{DeleteNumRows: 10, UpdateNumRows: 100}
+	require.EqualValues(t, 3520, EstimateDeltaLoadingBytesSince(schema, info, 3, 20))
+}
+
 func TestEstimateDeltaWatermark(t *testing.T) {
 	info := &querypb.SegmentLoadInfo{Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{
 		{TimestampTo: 19, MemorySize: 1000},

@@ -1,0 +1,991 @@
+// Copyright (C) 2019-2020 Zilliz. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software distributed under the License
+// is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
+// or implied. See the License for the specific language governing permissions and limitations under the License
+
+#include "segcore/UpdatesRecord.h"
+#include "segcore/UpdatesRecordSorted.h"
+#include "common/ColumnarArrayChunkBuilder.h"
+#include "storage/ThreadPools.h"
+#include <folly/futures/Future.h>
+#include <deque>
+#include <queue>
+
+#include <algorithm>
+#include <atomic>
+#include <limits>
+#include <map>
+#include <mutex>
+#include <set>
+#include <shared_mutex>
+#include <unordered_map>
+
+#include "google/protobuf/util/message_differencer.h"
+
+namespace milvus::segcore {
+namespace {
+using Commit = std::function<void()>;
+
+void
+RequireUpdate(bool condition, const char* message) {
+    if (!condition) {
+        ThrowInfo(DataFormatBroken, "Invalid update record: {}", message);
+    }
+}
+
+template <typename T>
+bool
+EqualValue(const T& left, const T& right) {
+    return left == right;
+}
+bool
+EqualValue(const UpdateArray& left, const UpdateArray& right) {
+    return google::protobuf::util::MessageDifferencer::Equals(*left, *right);
+}
+bool
+EqualValue(const UpdateString& left, const UpdateString& right) {
+    return *left == *right;
+}
+
+// One writer publishes complete cells for all fields under UpdatesRecord's
+// mutex. Workers can only read a frozen tail, never the mutable field.
+template <typename T>
+struct TypedLog {
+    using Cell = update_detail::UpdateCell<T>;
+    using Tail = update_detail::UpdateTail<T>;
+    using Part = update_detail::UpdatePart<T>;
+    using Result = std::shared_ptr<const Part>;
+    using Future = folly::SemiFuture<Result>;
+    UpdatesRecord::Options options;
+    std::vector<Result> parts;
+    std::deque<std::shared_ptr<Tail>> tails;
+    Future pending{Future::makeEmpty()};
+    size_t version_count = 0, attempted_at = 0, failed_at = 0, failures = 0;
+    std::optional<Timestamp> earliest_update_ts, latest_update_ts,
+        collected_through;
+    bool nullable = false, sorted_enabled = false, ordered = true;
+
+    void
+    Maintain(bool retry = false) noexcept {
+        if (pending.valid() && pending.isReady()) {
+            auto ready = std::move(pending);
+            pending = Future::makeEmpty();
+            try {
+                // A rejected submission may complete without a usable exception.
+                auto built = std::move(ready).getTry();
+                if (built.hasValue() && built.value()) {
+                    parts.push_back(std::move(built).value());
+                    tails.pop_front();
+                    failed_at = 0;
+                } else {
+                    failed_at = attempted_at;
+                    ++failures;
+                }
+            } catch (...) {
+                failed_at = attempted_at;
+                ++failures;
+            }
+        }
+        if (pending.valid() || tails.empty() ||
+            tails.front()->cells.size() < options.sorted_batch_size ||
+            (!retry && failed_at == version_count))
+            return;
+        // New writes since submission allow a retry even if we only observe
+        // the failure after those writes have become visible.
+        attempted_at = version_count;
+        try {
+            auto* executor =
+                options.build_executor
+                    ? options.build_executor
+                    : &ThreadPools::GetExecutor(ThreadPoolPriority::LOW);
+            pending =
+                folly::via(executor,
+                           [input = std::weak_ptr<const Tail>(tails.front()),
+                            index = sorted_enabled,
+                            map = options.map_part]() -> Result {
+                               auto frozen = input.lock();
+                               return frozen ? Part::Build(*frozen, index, map)
+                                             : Result{};
+                           })
+                    .semi();
+        } catch (...) {
+            failed_at = attempted_at;
+            ++failures;
+        }
+    }
+    static UpdateValue
+    AsValue(const Cell& cell) {
+        return cell.null ? UpdateValue{} : UpdateValue(cell.value);
+    }
+    void
+    FindInParts(uint32_t row, Timestamp ts, std::optional<Cell>& best) const {
+        if (ordered && best)
+            return;
+        for (auto i = parts.rbegin(); i != parts.rend(); ++i) {
+            const auto& p = **i;
+            if (best && p.max_ts <= best->ts)
+                continue;
+            if (auto cell = p.Lookup(row, ts);
+                cell && (!best || best->ts < cell->ts)) {
+                best = std::move(cell);
+                if (ordered)
+                    break;
+            }
+        }
+    }
+    std::optional<Cell>
+    Find(uint32_t row, Timestamp ts) const {
+        std::optional<Cell> best;
+        for (auto t = tails.rbegin(); t != tails.rend(); ++t) {
+            if ((*t)->min_ts > ts)
+                continue;
+            for (auto i = (*t)->cells.rbegin(); i != (*t)->cells.rend(); ++i) {
+                if (i->row == row && i->ts <= ts &&
+                    (!best || best->ts < i->ts)) {
+                    best = *i;
+                    if (ordered)
+                        return best;
+                }
+            }
+        }
+        FindInParts(row, ts, best);
+        return best;
+    }
+    std::optional<UpdateValue>
+    Lookup(int64_t row, Timestamp ts) const {
+        if (row < 0 || uint64_t(row) > UINT32_MAX)
+            return {};
+        if (auto cell = Find(static_cast<uint32_t>(row), ts))
+            return AsValue(*cell);
+        return {};
+    }
+    // Allocate all storage before the cross-field commit. At most one tail
+    // may be partially filled. A single Apply may span several exact batches.
+    void
+    Reserve(size_t n, size_t rows) {
+        const size_t cap = options.sorted_batch_size;
+        if (!tails.empty() && tails.back()->cells.size() < cap) {
+            auto& active = *tails.back();
+            size_t add = std::min(n, cap - active.cells.size());
+            if (active.cells.size() + add > active.cells.capacity())
+                active.cells.reserve(
+                    std::min(cap,
+                             std::max(active.cells.size() + add,
+                                      active.cells.capacity() * 2)));
+            active.row_count = std::max(rows, active.row_count);
+            n -= add;
+        }
+        while (n) {
+            const size_t add = std::min(n, cap);
+            auto tail = std::make_shared<Tail>();
+            tail->row_count = rows;
+            tail->cells.reserve(add);
+            tails.push_back(std::move(tail));
+            n -= add;
+        }
+    }
+    // Reserved empty batches must never remain after a cancelled transaction.
+    void
+    DiscardEmpty() {
+        while (!tails.empty() && tails.back()->cells.empty()) tails.pop_back();
+    }
+    void
+    Append(size_t& i, const Cell& c) {
+        while (tails[i]->cells.size() == options.sorted_batch_size) ++i;
+        tails[i]->Append(c);
+        if (latest_update_ts && c.ts < *latest_update_ts)
+            ordered = false;
+        earliest_update_ts = std::min(earliest_update_ts.value_or(c.ts), c.ts);
+        latest_update_ts = std::max(latest_update_ts.value_or(c.ts), c.ts);
+        ++version_count;
+    }
+    Commit
+    Prepare(const std::vector<int64_t>& rows,
+            Timestamp ts,
+            const T& value,
+            bool is_null,
+            size_t capacity) {
+        RequireUpdate(!nullable || ts < (Timestamp{1} << 63),
+                      "nullable update timestamp exceeds packed range");
+        auto add = std::make_shared<std::vector<uint32_t>>();
+        add->reserve(rows.size());
+        const bool replay = latest_update_ts && ts <= *latest_update_ts;
+        // Check equal-TS fragments as a batch. Avoid a full raw scan per PK.
+        std::unordered_map<uint32_t, const Cell*> existing;
+        if (replay) {
+            for (const auto& tail : tails) {
+                if (ts < tail->min_ts || ts > tail->max_ts)
+                    continue;
+                for (const auto& c : tail->cells)
+                    if (c.ts == ts)
+                        existing.emplace(c.row, &c);
+            }
+        }
+        for (uint32_t row : rows) {
+            if (replay) {
+                std::optional<Cell> old;
+                if (auto it = existing.find(row); it != existing.end())
+                    old = *it->second;
+                else
+                    for (auto i = parts.rbegin(); i != parts.rend(); ++i) {
+                        if (ts < (*i)->min_ts || ts > (*i)->max_ts)
+                            continue;
+                        auto cell = (*i)->Lookup(row, ts);
+                        if (cell && cell->ts == ts) {
+                            old = std::move(cell);
+                            break;
+                        }
+                    }
+                if (old) {
+                    RequireUpdate(
+                        old->null == is_null &&
+                            (is_null || EqualValue(old->value, value)),
+                        "conflicting payload for replayed cell");
+                    continue;
+                }
+            }
+            if (!collected_through || ts > *collected_through)
+                add->push_back(row);
+        }
+        if (add->empty())
+            return [] {};
+        const auto start = tails.empty() ? 0 : tails.size() - 1;
+        Reserve(add->size(), capacity);
+        return [this, add, value, ts, is_null, start] {
+            auto i = start;
+            for (auto row : *add) Append(i, {ts, value, row, is_null});
+            Maintain();
+        };
+    }
+
+    // Merge row-ordered streams only for general visitors, GC and late data.
+    // Neither an N-row dictionary nor a copy of the sealed records is needed.
+    template <typename Fn>
+    size_t
+    ForEachSorted(Fn visit) const {
+        std::vector<Cell> raw;
+        for (const auto& tail : tails)
+            raw.insert(raw.end(), tail->cells.begin(), tail->cells.end());
+        std::sort(raw.begin(), raw.end(), [](const Cell& a, const Cell& b) {
+            return std::tie(a.row, a.ts) < std::tie(b.row, b.ts);
+        });
+        struct Cursor {
+            const Part* part;
+            size_t pos;
+            Cell cell;
+            bool
+            operator<(const Cursor& rhs) const {
+                return std::tie(cell.row, cell.ts) >
+                       std::tie(rhs.cell.row, rhs.cell.ts);
+            }
+        };
+        std::priority_queue<Cursor> heap;
+        for (const auto& p : parts) heap.push({p.get(), 0, p->Read(0)});
+        if (!raw.empty())
+            heap.push({nullptr, 0, raw.front()});
+        while (!heap.empty()) {
+            auto c = heap.top();
+            heap.pop();
+            ++c.pos;
+            if (c.pos < (c.part ? c.part->count : raw.size()))
+                heap.push(
+                    {c.part, c.pos, c.part ? c.part->Read(c.pos) : raw[c.pos]});
+            visit(c.cell, heap.empty() || c.cell.row != heap.top().cell.row);
+        }
+        return version_count;
+    }
+    template <typename Fn>
+    size_t
+    Visible(Timestamp ts, Fn visit) const {
+        if (!earliest_update_ts || ts < *earliest_update_ts)
+            return 0;
+        std::optional<Cell> found;
+        return ForEachSorted([&](const Cell& cell, bool last) {
+            if (cell.ts <= ts)
+                found = cell;
+            if (last) {
+                if (found)
+                    visit(*found);
+                found.reset();
+            }
+        });
+    }
+    size_t
+    Distinct(size_t rows) const {
+        if (parts.empty() && tails.empty())
+            return 0;
+        if (tails.empty() && parts.size() == 1)
+            return parts.front()->distinct;
+        if (rows / 64 > version_count) {
+            size_t n = 0;
+            ForEachSorted([&](const Cell&, bool last) { n += last; });
+            return n;
+        }
+        TargetBitmap covered(rows, false);
+        for (const auto& p : parts) {
+            const auto& mask = p->coverage;
+            if (mask.bitmap.empty()) {
+                for (auto row : mask.offsets) covered[row] = true;
+            } else {
+                covered.view(mask.first, mask.bitmap.size()) |=
+                    mask.bitmap.view();
+            }
+        }
+        for (const auto& t : tails)
+            for (const auto& c : t->cells) covered[c.row] = true;
+        return covered.count();
+    }
+    TypedLog
+    Compact(Timestamp safe_ts, size_t rows) const {
+        TypedLog out;
+        out.options = options;
+        out.nullable = nullable;
+        out.sorted_enabled = sorted_enabled;
+        out.collected_through = safe_ts;
+        std::vector<Cell> retained;
+        std::optional<Cell> anchor;
+        ForEachSorted([&](const Cell& c, bool last) {
+            if (c.ts <= safe_ts)
+                anchor = c;
+            if (c.ts > safe_ts || last) {
+                if (anchor)
+                    retained.push_back(*anchor);
+                anchor.reset();
+                if (c.ts > safe_ts)
+                    retained.push_back(c);
+            }
+        });
+        std::sort(retained.begin(),
+                  retained.end(),
+                  [](const Cell& a, const Cell& b) { return a.ts < b.ts; });
+        out.Reserve(retained.size(), rows);
+        size_t i = 0;
+        for (const auto& c : retained) out.Append(i, c);
+        return out;
+    }
+    template <typename Offset>
+    void
+    ReadBatch(Timestamp ts,
+              int64_t start,
+              size_t n,
+              const Offset* offsets,
+              const TargetBitmapView& candidates,
+              size_t mask_start,
+              UpdatesRecord::ReadStats& stats,
+              std::vector<UpdatesRecord::Patch>& out) const {
+        if (!earliest_update_ts || ts < *earliest_update_ts)
+            return;
+        // Query-local positions only. Repeated output offsets keep their order.
+        std::unordered_map<uint32_t, std::optional<Cell>> requests;
+        auto each = [&](auto fn) {
+            for (size_t i = 0; i < n; ++i) {
+                if (!candidates.empty() && !candidates[mask_start + i])
+                    continue;
+                const int64_t row =
+                    offsets ? offsets[i] : start + static_cast<int64_t>(i);
+                if (row >= 0 && uint64_t(row) <= UINT32_MAX)
+                    fn(i, static_cast<uint32_t>(row));
+            }
+        };
+        if (!tails.empty()) {
+            each([&](size_t, uint32_t row) { requests.try_emplace(row); });
+            size_t remaining = requests.size();
+            for (auto t = tails.rbegin(); t != tails.rend() && remaining; ++t) {
+                if ((*t)->min_ts > ts)
+                    continue;
+                for (auto i = (*t)->cells.rbegin(); i != (*t)->cells.rend();
+                     ++i) {
+                    ++stats.scanned_entries;
+                    if (i->ts > ts)
+                        continue;
+                    auto hit = requests.find(i->row);
+                    if (hit == requests.end())
+                        continue;
+                    auto& best = hit->second;
+                    if (!best || best->ts < i->ts) {
+                        best = *i;
+                        if (ordered && !--remaining)
+                            break;
+                    }
+                }
+            }
+        }
+        each([&](size_t pos, uint32_t row) {
+            std::optional<Cell> best;
+            if (!tails.empty())
+                best = requests.at(row);
+            ++stats.dictionary_probes;
+            FindInParts(row, ts, best);
+            if (best)
+                out.push_back({pos, AsValue(*best)});
+        });
+    }
+};
+
+using Log = std::variant<TypedLog<bool>,
+                         TypedLog<int8_t>,
+                         TypedLog<int16_t>,
+                         TypedLog<int32_t>,
+                         TypedLog<int64_t>,
+                         TypedLog<UpdateString>,
+                         TypedLog<UpdateArray>>;
+
+template <typename T>
+bool
+Fits(int32_t value) {
+    return value >= std::numeric_limits<T>::min() &&
+           value <= std::numeric_limits<T>::max();
+}
+
+bool
+ValidArray(DataType element, const proto::schema::ScalarField& array) {
+    switch (element) {
+        case DataType::BOOL:
+            return array.has_bool_data();
+        case DataType::INT8:
+        case DataType::INT16:
+        case DataType::INT32:
+            return array.has_int_data() &&
+                   std::all_of(array.int_data().data().begin(),
+                               array.int_data().data().end(),
+                               [element](int32_t n) {
+                                   return (element != DataType::INT8 ||
+                                           Fits<int8_t>(n)) &&
+                                          (element != DataType::INT16 ||
+                                           Fits<int16_t>(n));
+                               });
+        case DataType::INT64:
+            return array.has_long_data();
+        case DataType::FLOAT:
+            return array.has_float_data();
+        case DataType::DOUBLE:
+            return array.has_double_data();
+        case DataType::VARCHAR:
+            return array.has_string_data();
+        default:
+            return false;
+    }
+}
+
+// NULL uses a typed placeholder only to dispatch to the correct log.
+UpdateValue
+Decode(const FieldMeta& meta, const proto::schema::UpdateLiteral& literal) {
+    bool null = literal.has_set_null();
+    RequireUpdate(!null || (meta.is_nullable() && literal.set_null()),
+                  "illegal NULL assignment");
+    const auto& v = literal.scalar_value();
+    switch (meta.get_data_type()) {
+        case DataType::BOOL:
+            RequireUpdate(null || v.has_bool_data(), "expected BOOL");
+            return v.bool_data();
+        case DataType::INT8:
+            RequireUpdate(
+                null || (v.has_int_data() && Fits<int8_t>(v.int_data())),
+                "expected INT8");
+            return static_cast<int8_t>(v.int_data());
+        case DataType::INT16:
+            RequireUpdate(
+                null || (v.has_int_data() && Fits<int16_t>(v.int_data())),
+                "expected INT16");
+            return static_cast<int16_t>(v.int_data());
+        case DataType::INT32:
+            RequireUpdate(null || v.has_int_data(), "expected INT32");
+            return v.int_data();
+        case DataType::INT64:
+            RequireUpdate(null || v.has_long_data(), "expected INT64");
+            return v.long_data();
+        case DataType::TIMESTAMPTZ:
+            RequireUpdate(null || v.has_timestamptz_data(),
+                          "expected TIMESTAMPTZ");
+            return v.timestamptz_data();
+        case DataType::VARCHAR:
+            RequireUpdate(null || v.has_string_data(), "expected VARCHAR");
+            return null ? UpdateString{}
+                        : std::make_shared<const std::string>(v.string_data());
+        case DataType::ARRAY: {
+            const auto element = meta.get_element_type();
+            RequireUpdate(
+                element == DataType::BOOL || element == DataType::INT8 ||
+                    element == DataType::INT16 || element == DataType::INT32 ||
+                    element == DataType::INT64 || element == DataType::FLOAT ||
+                    element == DataType::DOUBLE || element == DataType::VARCHAR,
+                "unsupported ARRAY element");
+            RequireUpdate(null || (literal.has_array_value() &&
+                                   ValidArray(element, literal.array_value())),
+                          "expected scalar ARRAY");
+            if (!null) {
+                const auto& row = literal.array_value();
+                const auto expected = meta.is_element_nullable()
+                                          ? GetLeafElementCount(row, element)
+                                          : 0;
+                RequireUpdate(
+                    static_cast<size_t>(row.valid_data_size()) == expected,
+                    "invalid ARRAY element validity length");
+            }
+            return null ? UpdateArray{}
+                        : std::make_shared<const proto::schema::ScalarField>(
+                              literal.array_value());
+        }
+        default:
+            ThrowInfo(DataFormatBroken,
+                      "Unsupported update type {}",
+                      meta.get_data_type());
+    }
+}
+
+}  // namespace
+
+struct UpdatesRecord::Impl {
+    Options options;
+    std::shared_mutex mutex;
+    std::atomic<size_t> scanned_entries{0};
+    std::atomic<size_t> history_scans{0}, history_selected{0},
+        overlay_batches{0}, dictionary_probes{0};
+    std::map<int64_t, Log> fields;
+    std::atomic<uint64_t> sorted_candidates{0}, raw_entries{0},
+        corrected_queries{0};
+    size_t row_count = 0;
+    std::optional<Timestamp> collected_through;
+    // A lookup-only workload must also publish completed batches. Never wait
+    // for the worker or upgrade a held shared lock. Re-find after GC/swaps.
+    std::shared_lock<std::shared_mutex>
+    LockForRead(FieldId field) {
+        std::shared_lock lock(mutex);
+        auto it = fields.find(field.get());
+        if (it == fields.end() || !std::visit(
+                                      [](const auto& log) {
+                                          return log.pending.valid() &&
+                                                 log.pending.isReady();
+                                      },
+                                      it->second))
+            return lock;
+        lock.unlock();
+        {
+            std::unique_lock publish(mutex, std::try_to_lock);
+            if (publish.owns_lock()) {
+                auto current = fields.find(field.get());
+                if (current != fields.end())
+                    std::visit([](auto& log) { log.Maintain(); },
+                               current->second);
+            }
+        }
+        lock.lock();
+        return lock;
+    }
+};
+
+UpdatesRecord::UpdatesRecord() : UpdatesRecord(Options{}) {
+}
+UpdatesRecord::UpdatesRecord(Options options)
+    : impl_(std::make_unique<Impl>()) {
+    AssertInfo(options.sorted_batch_size > 0 &&
+                   options.sorted_batch_size <= UINT32_MAX,
+               "invalid sorted update part size");
+    impl_->options = options;
+}
+UpdatesRecord::~UpdatesRecord() = default;
+
+void
+UpdatesRecord::GC(Timestamp safe_ts) {
+    decltype(impl_->fields) replacement;
+    std::unique_lock lock(impl_->mutex);
+    if (impl_->collected_through && safe_ts <= *impl_->collected_through)
+        return;
+    for (const auto& [field, log] : impl_->fields) {
+        replacement.emplace(field,
+                            std::visit(
+                                [&](const auto& typed) -> Log {
+                                    return typed.Compact(safe_ts,
+                                                         impl_->row_count);
+                                },
+                                log));
+    }
+    impl_->fields.swap(replacement);
+    impl_->collected_through = safe_ts;
+    for (auto& [field, log] : impl_->fields)
+        std::visit([](auto& typed) { typed.Maintain(); }, log);
+}
+
+void
+UpdatesRecord::Grow(size_t rows) {
+    std::unique_lock lock(impl_->mutex);
+    impl_->row_count = std::max(impl_->row_count, rows);
+}
+
+void
+UpdatesRecord::Apply(const Schema& schema,
+                     size_t row_count,
+                     const std::vector<int64_t>& offsets,
+                     Timestamp timestamp,
+                     const std::vector<UpdateAssignment>& assignments,
+                     const std::function<void()>& before_publish) {
+    RequireUpdate(!assignments.empty(), "empty assignment list");
+    std::vector<int64_t> rows(offsets);
+    std::sort(rows.begin(), rows.end());
+    rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+    RequireUpdate(
+        rows.empty() || (rows.front() >= 0 &&
+                         static_cast<size_t>(rows.back()) < row_count &&
+                         static_cast<uint64_t>(rows.back()) <=
+                             std::numeric_limits<uint32_t>::max()),
+        "offset outside physical segment");
+    std::set<int64_t> seen;
+    std::map<int64_t, Log> new_fields;
+    std::vector<Commit> commits;
+    std::unique_lock lock(impl_->mutex);
+    const size_t capacity = std::max(impl_->row_count, row_count);
+    try {
+        for (const auto& a : assignments) {
+            RequireUpdate(
+                a.field.get() >= START_USER_FIELDID &&
+                    schema.get_primary_field_id().value_or(FieldId(-1)).get() !=
+                        a.field.get() &&
+                    schema.get_ttl_field_id().value_or(FieldId(-1)).get() !=
+                        a.field.get() &&
+                    schema.has_field(a.field),
+                "unknown or restricted update field");
+            RequireUpdate(seen.insert(a.field.get()).second,
+                          "duplicate field assignment");
+            RequireUpdate(
+                schema[a.field].get_data_type() != DataType::VARCHAR ||
+                    !schema[a.field].enable_match(),
+                "PK-update does not support enable_match VARCHAR fields");
+            auto value = Decode(schema[a.field], a.literal);
+            if (rows.empty())
+                continue;
+            auto it = impl_->fields.find(a.field.get());
+            std::visit(
+                [&](const auto& payload) {
+                    using T = std::decay_t<decltype(payload)>;
+                    if constexpr (!std::is_same_v<T, std::monostate>) {
+                        Log& log =
+                            it == impl_->fields.end()
+                                ? new_fields
+                                      .try_emplace(
+                                          a.field.get(),
+                                          std::in_place_type<TypedLog<T>>)
+                                      .first->second
+                                : it->second;
+                        auto* typed = std::get_if<TypedLog<T>>(&log);
+                        RequireUpdate(typed != nullptr,
+                                      "update field type changed");
+                        if (it == impl_->fields.end()) {
+                            typed->options = impl_->options;
+                            typed->nullable = schema[a.field].is_nullable();
+
+                            typed->sorted_enabled =
+                                schema[a.field].get_data_type() ==
+                                DataType::INT64;
+                        }
+                        RequireUpdate(
+                            typed->nullable == schema[a.field].is_nullable(),
+                            "update field nullability changed");
+                        commits.push_back(
+                            typed->Prepare(rows,
+                                           timestamp,
+                                           payload,
+                                           a.literal.has_set_null(),
+                                           capacity));
+                    }
+                },
+                value);
+        }
+        if (before_publish)
+            before_publish();
+    } catch (...) {
+        for (auto& [id, log] : impl_->fields)
+            std::visit([](auto& typed) { typed.DiscardEmpty(); }, log);
+        throw;
+    }
+    for (auto& commit : commits) commit();
+    impl_->fields.merge(new_fields);
+    impl_->row_count = capacity;
+}
+
+std::optional<UpdateValue>
+UpdatesRecord::Lookup(FieldId field,
+                      int64_t offset,
+                      Timestamp timestamp) const {
+    auto lock = impl_->LockForRead(field);
+    auto it = impl_->fields.find(field.get());
+    if (it == impl_->fields.end())
+        return std::nullopt;
+    return std::visit(
+        [&](const auto& log) { return log.Lookup(offset, timestamp); },
+        it->second);
+}
+
+bool
+UpdatesRecord::TryCorrectInt64Range(FieldId field,
+                                    Timestamp timestamp,
+                                    int64_t lower,
+                                    bool lower_inclusive,
+                                    int64_t upper,
+                                    bool upper_inclusive,
+                                    TargetBitmap& matches,
+                                    TargetBitmap& validity,
+                                    ReadStats* stats) const {
+    auto lock = impl_->LockForRead(field);
+    auto it = impl_->fields.find(field.get());
+    if (it == impl_->fields.end() || matches.size() != validity.size())
+        return false;
+    auto* log = std::get_if<TypedLog<int64_t>>(&it->second);
+    if (!log || !log->sorted_enabled || !log->version_count)
+        return false;
+
+    const update_detail::UpdateRange range{
+        lower, upper, lower_inclusive, upper_inclusive};
+    size_t indexed = 0, scanned = 0;
+    // Only diagnostics request the number of final (non-overwritten) hits.
+    std::optional<TargetBitmap> touched;
+    if (stats)
+        touched.emplace(matches.size(), false);
+    auto apply = [&](const auto& c) {
+        if (c.row >= matches.size())
+            return;
+        matches[c.row] = !c.null && range.Contains(c.value);
+        validity[c.row] = !c.null;
+        if (touched)
+            (*touched)[c.row] = true;
+    };
+    if (!log->ordered) {
+        scanned = log->Visible(timestamp, apply);
+    } else {
+        for (const auto& p : log->parts) {
+            if (timestamp < p->min_ts)
+                break;
+            if (timestamp >= p->max_ts) {
+                indexed += p->Correct(
+                    range, matches, validity, touched ? &*touched : nullptr);
+            } else {
+                // Only one part can straddle the read timestamp in an ordered log.
+                for (size_t i = 0; i < p->count; ++i) {
+                    auto c = p->Read(i);
+                    if (c.ts <= timestamp)
+                        apply(c);
+                }
+                scanned += p->count;
+                break;
+            }
+        }
+        for (const auto& tail : log->tails) {
+            if (tail->min_ts > timestamp)
+                break;
+            for (const auto& c : tail->cells) {
+                if (c.ts > timestamp)
+                    break;
+                apply(c);
+                ++scanned;
+            }
+        }
+    }
+    if (stats) {
+        *touched &= matches;
+        *stats = {indexed + scanned, touched->count(), 0, false};
+    }
+    impl_->sorted_candidates.fetch_add(indexed, std::memory_order_relaxed);
+    impl_->raw_entries.fetch_add(scanned, std::memory_order_relaxed);
+    impl_->corrected_queries.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+UpdatesRecord::SortedStats
+UpdatesRecord::SortedStatistics() const {
+    SortedStats stats;
+    std::unique_lock lock(impl_->mutex);
+    stats.sorted_candidates = impl_->sorted_candidates.load();
+    stats.raw_entries = impl_->raw_entries.load();
+    stats.corrected_queries = impl_->corrected_queries.load();
+    for (auto& [field, log] : impl_->fields) {
+        std::visit(
+            [&](auto& typed) {
+                typed.Maintain(true);
+                if (!typed.sorted_enabled)
+                    return;
+                for (const auto& p : typed.parts) {
+                    ++stats.parts;
+                    stats.prefix_entries += p->count;
+                    stats.index_entries += p->distinct;
+                    stats.owned_bytes += p->offsets_begin - p->index_begin;
+                    stats.mask_bytes += p->coverage.Bytes();
+                    stats.shared_bytes +=
+                        p->bytes - (p->offsets_begin - p->index_begin) +
+                        p->blocks.capacity() *
+                            sizeof(typename std::decay_t<decltype(*p)>::Block);
+                    if (p->mapped)
+                        stats.mapped_bytes += p->bytes;
+                    stats.sort_nanos += p->sort_ns;
+                    stats.build_nanos += p->build_ns;
+                }
+                for (const auto& t : typed.tails)
+                    stats.tail_entries += t->cells.size();
+                stats.pending_builds += typed.pending.valid();
+                stats.build_failures += typed.failures;
+            },
+            log);
+    }
+    stats.builds = stats.parts;
+    return stats;
+}
+
+UpdatesRecord::ReadDiagnostics
+UpdatesRecord::Diagnostics() const {
+    return {impl_->history_scans.load(std::memory_order_relaxed),
+            impl_->scanned_entries.load(std::memory_order_relaxed),
+            impl_->history_selected.load(std::memory_order_relaxed),
+            impl_->overlay_batches.load(std::memory_order_relaxed),
+            impl_->dictionary_probes.load(std::memory_order_relaxed)};
+}
+
+UpdatesRecord::ReadStats
+UpdatesRecord::VisitUpdates(
+    FieldId field,
+    Timestamp timestamp,
+    const std::function<void(int64_t, const UpdateValue&)>& visit) const {
+    ReadStats stats;
+    auto lock = impl_->LockForRead(field);
+    auto it = impl_->fields.find(field.get());
+    if (it == impl_->fields.end())
+        return stats;
+    std::visit(
+        [&](const auto& log) {
+            stats.scanned_entries =
+                log.Visible(timestamp, [&](const auto& cell) {
+                    visit(cell.row, log.AsValue(cell));
+                    ++stats.selected_offsets;
+                });
+        },
+        it->second);
+    impl_->scanned_entries.fetch_add(stats.scanned_entries,
+                                     std::memory_order_relaxed);
+    impl_->history_scans.fetch_add(1, std::memory_order_relaxed);
+    impl_->history_selected.fetch_add(stats.selected_offsets,
+                                      std::memory_order_relaxed);
+    return stats;
+}
+
+std::vector<UpdatesRecord::Patch>
+UpdatesRecord::ReadRangeUpdates(FieldId field,
+                                Timestamp timestamp,
+                                int64_t start,
+                                size_t count,
+                                const int32_t* offsets,
+                                const TargetBitmapView& candidates,
+                                size_t mask_start,
+                                ReadStats* stats) const {
+    return ReadBatch(
+        field, timestamp, start, count, offsets, candidates, mask_start, stats);
+}
+
+std::vector<UpdatesRecord::Patch>
+UpdatesRecord::Gather(FieldId field,
+                      Timestamp timestamp,
+                      const int64_t* offsets,
+                      size_t count) const {
+    return ReadBatch(field, timestamp, 0, count, offsets, {}, 0, nullptr);
+}
+
+template <typename Offset>
+std::vector<UpdatesRecord::Patch>
+UpdatesRecord::ReadBatch(FieldId field,
+                         Timestamp timestamp,
+                         int64_t start,
+                         size_t count,
+                         const Offset* offsets,
+                         const TargetBitmapView& candidates,
+                         size_t mask_start,
+                         ReadStats* stats) const {
+    AssertInfo(candidates.empty() || (mask_start <= candidates.size() &&
+                                      count <= candidates.size() - mask_start),
+               "update candidate mask does not cover batch");
+    AssertInfo(
+        offsets || (start >= 0 &&
+                    count <= static_cast<size_t>(
+                                 std::numeric_limits<int64_t>::max() - start)),
+        "invalid update batch range");
+    std::vector<Patch> patches;
+    ReadStats local;
+    auto lock = impl_->LockForRead(field);
+    auto it = impl_->fields.find(field.get());
+    if (it != impl_->fields.end()) {
+        std::visit(
+            [&](const auto& log) {
+                log.ReadBatch(timestamp,
+                              start,
+                              count,
+                              offsets,
+                              candidates,
+                              mask_start,
+                              local,
+                              patches);
+            },
+            it->second);
+    }
+    local.selected_offsets = patches.size();
+    if (local.dictionary_probes)
+        impl_->dictionary_probes.fetch_add(local.dictionary_probes,
+                                           std::memory_order_relaxed);
+    if (!patches.empty())
+        impl_->overlay_batches.fetch_add(1, std::memory_order_relaxed);
+    if (stats)
+        *stats = local;
+    return patches;
+}
+
+UpdatesRecord::StoreStats
+UpdatesRecord::StoreStatistics() const {
+    StoreStats stats;
+    std::shared_lock lock(impl_->mutex);
+    stats.fields = impl_->fields.size();
+    for (const auto& [id, field] : impl_->fields) {
+        std::visit(
+            [&](const auto& log) {
+                stats.versions += log.version_count;
+                stats.distinct_field_offsets += log.Distinct(impl_->row_count);
+                for (const auto& p : log.parts) {
+                    stats.entry_and_membership_bytes +=
+                        p->bytes - (p->offsets_begin - p->index_begin) +
+                        p->blocks.capacity() * sizeof(p->blocks[0]) +
+                        p->owners.capacity() * sizeof(p->Value(0));
+                    if (!log.sorted_enabled)
+                        stats.entry_and_membership_bytes += p->coverage.Bytes();
+                }
+                for (const auto& tail : log.tails)
+                    stats.entry_and_membership_bytes +=
+                        tail->cells.capacity() * sizeof(tail->cells[0]);
+            },
+            field);
+    }
+    return stats;
+}
+
+bool
+UpdatesRecord::HasUpdates(FieldId field) const {
+    auto lock = impl_->LockForRead(field);
+    auto it = impl_->fields.find(field.get());
+    return it != impl_->fields.end() &&
+           std::visit([](const auto& log) { return log.version_count != 0; },
+                      it->second);
+}
+
+UpdatesRecord::FieldStats
+UpdatesRecord::Stats(FieldId field) const {
+    auto lock = impl_->LockForRead(field);
+    auto it = impl_->fields.find(field.get());
+    if (it == impl_->fields.end())
+        return {};
+    return std::visit(
+        [&](const auto& log) {
+            return FieldStats{log.version_count,
+                              log.Distinct(impl_->row_count),
+                              impl_->row_count};
+        },
+        it->second);
+}
+}  // namespace milvus::segcore

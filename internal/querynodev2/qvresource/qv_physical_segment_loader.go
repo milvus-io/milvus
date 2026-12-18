@@ -12,6 +12,7 @@ import (
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -306,4 +307,12 @@ func (l realQVSegmentLoader) PinInitialReadState(ctx context.Context, segment qv
 		return nil, err
 	}
 	return local.segment.(*segments.LocalSegment).PinInitialReadState(ctx, info, collection)
+}
+
+func (s *qvLocalSegment) ApplyUpdates(ctx context.Context, ts uint64, body *messagespb.UpdateMessageBody) error {
+	return s.segment.(*segments.LocalSegment).ApplyUpdates(ctx, ts, body)
+}
+
+func (s *qvLocalSegment) GCUpdates(ctx context.Context, ts uint64) error {
+	return s.segment.(*segments.LocalSegment).GCUpdates(ctx, ts)
 }
