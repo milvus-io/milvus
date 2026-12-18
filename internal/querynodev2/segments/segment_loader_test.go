@@ -1753,7 +1753,7 @@ func (suite *SegmentLoaderTextIndexEstimateSuite) TestLogicalEstimate_NonMmap_Ev
 		TieredEvictableMemoryCacheRatio: 1.0, // 100% of evictable memory is counted
 		TieredEvictableDiskCacheRatio:   1.0,
 	}
-	usage, err := estimateLogicalResourceUsageOfSegment(suite.schema, loadInfo, factor)
+	usage, err := estimateLogicalResourceUsageOfSegment(context.Background(), suite.schema, loadInfo, factor)
 	suite.NoError(err)
 	expectedMemorySize := uint64(textIndexSize) + expectedTantivyValidityBitmapBytes(loadInfo.GetNumOfRows())
 	suite.EqualValues(expectedMemorySize, usage.MemorySize, "non-mmap text index files and validity bitmap must be in evictable memory")
@@ -1776,7 +1776,7 @@ func (suite *SegmentLoaderTextIndexEstimateSuite) TestLogicalEstimate_Mmap_Evict
 		TieredEvictableMemoryCacheRatio: 1.0,
 		TieredEvictableDiskCacheRatio:   1.0,
 	}
-	usage, err := estimateLogicalResourceUsageOfSegment(suite.schema, loadInfo, factor)
+	usage, err := estimateLogicalResourceUsageOfSegment(context.Background(), suite.schema, loadInfo, factor)
 	suite.NoError(err)
 	suite.EqualValues(expectedTantivyValidityBitmapBytes(loadInfo.GetNumOfRows()), usage.MemorySize, "mmap text index validity bitmap must be in evictable memory")
 	suite.EqualValues(textIndexSize, usage.DiskSize, "mmap text index must be in evictable disk")
@@ -1800,7 +1800,7 @@ func (suite *SegmentLoaderTextIndexEstimateSuite) TestLogicalEstimate_CacheRatio
 		TieredEvictableMemoryCacheRatio: cacheRatio,
 		TieredEvictableDiskCacheRatio:   1.0,
 	}
-	usage, err := estimateLogicalResourceUsageOfSegment(suite.schema, loadInfo, factor)
+	usage, err := estimateLogicalResourceUsageOfSegment(context.Background(), suite.schema, loadInfo, factor)
 	suite.NoError(err)
 	evictableMemorySize := uint64(textIndexSize) + expectedTantivyValidityBitmapBytes(loadInfo.GetNumOfRows())
 	expected := uint64(float64(evictableMemorySize) * cacheRatio)
@@ -1819,7 +1819,7 @@ func (suite *SegmentLoaderTextIndexEstimateSuite) TestLogicalEstimate_EmptyTextS
 		TieredEvictableMemoryCacheRatio: 1.0,
 		TieredEvictableDiskCacheRatio:   1.0,
 	}
-	usage, err := estimateLogicalResourceUsageOfSegment(suite.schema, loadInfo, factor)
+	usage, err := estimateLogicalResourceUsageOfSegment(context.Background(), suite.schema, loadInfo, factor)
 	suite.NoError(err)
 	suite.EqualValues(0, usage.MemorySize)
 	suite.EqualValues(0, usage.DiskSize)
@@ -1844,7 +1844,7 @@ func (suite *SegmentLoaderTextIndexEstimateSuite) TestLogicalEstimate_MultipleTe
 		TieredEvictableMemoryCacheRatio: 1.0,
 		TieredEvictableDiskCacheRatio:   1.0,
 	}
-	usage, err := estimateLogicalResourceUsageOfSegment(suite.schema, loadInfo, factor)
+	usage, err := estimateLogicalResourceUsageOfSegment(context.Background(), suite.schema, loadInfo, factor)
 	suite.NoError(err)
 	validityBitmapBytes := expectedTantivyValidityBitmapBytes(loadInfo.GetNumOfRows())
 	suite.EqualValues(uint64(size1+size2)+2*validityBitmapBytes, usage.MemorySize, "each text field must include its word-aligned validity bitmap in logical estimate")
@@ -1868,7 +1868,7 @@ func (suite *SegmentLoaderTextIndexEstimateSuite) TestLogicalEstimate_DiskCacheR
 		TieredEvictableMemoryCacheRatio: 1.0,
 		TieredEvictableDiskCacheRatio:   diskCacheRatio,
 	}
-	usage, err := estimateLogicalResourceUsageOfSegment(suite.schema, loadInfo, factor)
+	usage, err := estimateLogicalResourceUsageOfSegment(context.Background(), suite.schema, loadInfo, factor)
 	suite.NoError(err)
 	suite.EqualValues(expectedTantivyValidityBitmapBytes(loadInfo.GetNumOfRows()), usage.MemorySize, "mmap text index validity bitmap must remain in memory")
 	expected := uint64(float64(textIndexSize) * diskCacheRatio)
@@ -1892,7 +1892,7 @@ func (suite *SegmentLoaderTextIndexEstimateSuite) TestLogicalEstimate_ExpansionF
 		TieredEvictableMemoryCacheRatio: 1.0,
 		TieredEvictableDiskCacheRatio:   1.0,
 	}
-	usage, err := estimateLogicalResourceUsageOfSegment(suite.schema, loadInfo, factor)
+	usage, err := estimateLogicalResourceUsageOfSegment(context.Background(), suite.schema, loadInfo, factor)
 	suite.NoError(err)
 	expected := uint64(float64(textIndexSize)*expansionFactor) + expectedTantivyValidityBitmapBytes(loadInfo.GetNumOfRows())
 	suite.EqualValues(expected, usage.MemorySize)
@@ -2124,7 +2124,7 @@ func TestEstimateLogicalResourceUsage_DroppedFieldSkipped(t *testing.T) {
 			},
 		}
 		factor := resourceEstimateFactor{}
-		usage, err := estimateLogicalResourceUsageOfSegment(schema, loadInfo, factor)
+		usage, err := estimateLogicalResourceUsageOfSegment(context.Background(), schema, loadInfo, factor)
 		assert.NoError(t, err)
 		assert.NotNil(t, usage)
 	})
@@ -2145,7 +2145,7 @@ func TestEstimateLogicalResourceUsage_DroppedFieldSkipped(t *testing.T) {
 			},
 		}
 		factor := resourceEstimateFactor{}
-		usage, err := estimateLogicalResourceUsageOfSegment(schema, loadInfo, factor)
+		usage, err := estimateLogicalResourceUsageOfSegment(context.Background(), schema, loadInfo, factor)
 		assert.NoError(t, err)
 		assert.NotNil(t, usage)
 	})
@@ -2274,9 +2274,9 @@ func TestResolveSegmentEstimateLogs(t *testing.T) {
 		TieredEvictableDiskCacheRatio:   1,
 	}
 	assert.Equal(t, loadresource.EstimateAncillaryLoadingResource(schema, manual, new(uint64), 2), loadresource.EstimateAncillaryLoadingResource(schema, newLoadInfo(), new(uint64), 2))
-	adaptedUsage, err := estimateLogicalResourceUsageOfSegment(schema, newLoadInfo(), factor)
+	adaptedUsage, err := estimateLogicalResourceUsageOfSegment(context.Background(), schema, newLoadInfo(), factor)
 	assert.NoError(t, err)
-	manualUsage, err := estimateLogicalResourceUsageOfSegment(schema, manual, factor)
+	manualUsage, err := estimateLogicalResourceUsageOfSegment(context.Background(), schema, manual, factor)
 	assert.NoError(t, err)
 	assert.Equal(t, manualUsage, adaptedUsage)
 

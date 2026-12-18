@@ -102,7 +102,7 @@ func (l *queryViewPhysicalSegmentLoader) LoadBase(ctx context.Context, info *que
 			return nil, nil, err
 		}
 	}
-	if err := l.loader.FinalizeLoad(loaded); err != nil {
+	if err := l.loader.FinalizeLoad(ctx, loaded); err != nil {
 		return nil, nil, err
 	}
 	if info.GetLevel() != datapb.SegmentLevel_L0 {
@@ -207,12 +207,14 @@ func (l realQVSegmentLoader) LoadPKCandidate(ctx context.Context, segment qvLoad
 	return nil
 }
 
-func (l realQVSegmentLoader) FinalizeLoad(segment qvLoadedSegment) error {
+func (l realQVSegmentLoader) FinalizeLoad(ctx context.Context, segment qvLoadedSegment) error {
 	local, err := asQVLocalSegment(segment)
 	if err != nil {
 		return err
 	}
-	segments.FinalizeLoad(local.segment)
+	if err := segments.FinalizeLoad(ctx, local.segment); err != nil {
+		return err
+	}
 	if err := local.segment.(*segments.LocalSegment).DetachPreparingCollection(); err != nil {
 		return err
 	}

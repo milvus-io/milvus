@@ -222,20 +222,27 @@ func compactSegmentLoadInfoForRuntime(loadInfo *querypb.SegmentLoadInfo, schema 
 }
 
 // FinalizeLoad caches resource estimates and discards load-only metadata after
-// all data, index, delta and PK metadata consumers have finished.
-func FinalizeLoad(segment Segment) {
+// all data, index, delta and PK metadata consumers have finished. The load's
+// manifest must remain open until this returns. Failure leaves metadata intact
+// for cleanup and must prevent publishing the segment.
+func FinalizeLoad(ctx context.Context, segment Segment) error {
 	if local, ok := segment.(*LocalSegment); ok {
-		local.compactLoadInfoForRuntime()
+		return local.finalizeLoad(ctx)
 	}
+	return nil
 }
 
-func (s *baseSegment) compactLoadInfoForRuntime() {
+func (s *baseSegment) finalizeLoad(ctx context.Context) error {
 	if s.segmentType != SegmentTypeSealed || s.Level() == datapb.SegmentLevel_L0 {
-		return
+		return nil
 	}
 	loadInfo := s.LoadInfo()
+	estimateInfo, err := prepareFinalEstimateInput(ctx, s.collection, loadInfo)
+	if err != nil {
+		return err
+	}
 	schema := s.collection.Schema()
-	usage, err := estimateLogicalResourceUsageOfSegment(schema, loadInfo, resourceEstimateFactor{
+	usage, err := estimateLogicalResourceUsageOfSegment(ctx, schema, estimateInfo, resourceEstimateFactor{
 		deltaDataExpansionFactor:        paramtable.Get().QueryNodeCfg.DeltaDataExpansionRate.GetAsFloat(),
 		jsonKeyStatsExpansionFactor:     paramtable.Get().QueryNodeCfg.JSONKeyStatsExpansionFactor.GetAsFloat(),
 		textIndexExpansionFactor:        paramtable.Get().QueryNodeCfg.TextIndexExpansionFactor.GetAsFloat(),
@@ -244,12 +251,11 @@ func (s *baseSegment) compactLoadInfoForRuntime() {
 		TieredEvictableDiskCacheRatio:   paramtable.Get().QueryNodeCfg.TieredEvictableDiskCacheRatio.GetAsFloat(),
 	})
 	if err != nil {
-		s.resourceUsageCache.Store(nil)
-		mlog.Warn(context.TODO(), "unreachable: failed to get resource usage estimate of segment", mlog.Err(err), mlog.FieldCollectionID(s.Collection()), mlog.FieldSegmentID(s.ID()))
-		return
+		return err
 	}
 	s.resourceUsageCache.Store(usage)
 	s.loadInfo.Store(compactSegmentLoadInfoForRuntime(loadInfo, schema))
+	return nil
 }
 
 func (s *baseSegment) SetPKCandidate(candidate pkoracle.Candidate) {
@@ -326,7 +332,7 @@ func (s *baseSegment) ResourceUsageEstimate() ResourceUsage {
 		return *cache
 	}
 
-	usage, err := estimateLogicalResourceUsageOfSegment(s.collection.Schema(), s.LoadInfo(), resourceEstimateFactor{
+	usage, err := estimateLogicalResourceUsageOfSegment(context.TODO(), s.collection.Schema(), s.LoadInfo(), resourceEstimateFactor{
 		deltaDataExpansionFactor:        paramtable.Get().QueryNodeCfg.DeltaDataExpansionRate.GetAsFloat(),
 		jsonKeyStatsExpansionFactor:     paramtable.Get().QueryNodeCfg.JSONKeyStatsExpansionFactor.GetAsFloat(),
 		textIndexExpansionFactor:        paramtable.Get().QueryNodeCfg.TextIndexExpansionFactor.GetAsFloat(),
