@@ -42,6 +42,11 @@ import (
 
 var _ CompactionTask = (*L0CompactionTask)(nil)
 
+type restoreAwareCompactionMeta interface {
+	IsCollectionRestoring(collectionID int64) bool
+	IsL0CompactionInvalidatedByRestore(collectionID int64, startTimeSec int64) bool
+}
+
 type L0CompactionTask struct {
 	taskProto atomic.Value // *datapb.CompactionTask
 
@@ -68,9 +73,8 @@ func (t *L0CompactionTask) GetTaskState() taskcommon.State {
 
 // GetTaskResource prices an L0 compaction by what the worker holds in memory:
 // the delta logs of every input L0 segment, and the PK stats logs (bloom
-// filters) of every target segment the deletes are applied to. The worker's
-// l0_compactor.go loads these through loadBF in batches; summing all targets
-// is conservative across batches. On a large collection
+// filters) of every target segment the deletes are applied to. The worker holds all target filters
+// while it routes one batch of deletes at a time. On a large collection
 // the targets' stats logs usually outweigh the delta logs. The targets are
 // the segments the plan will select (targetSegments), read at pricing time;
 // a segment that flushes between pricing and dispatch is not counted.
@@ -82,7 +86,7 @@ func (t *L0CompactionTask) GetTaskResource() taskcommon.Resource {
 			if segment == nil {
 				return taskresource.Default(), false
 			}
-			deltaSize += segment.EnsureStats().GetDeltaBinlogSize()
+			deltaSize = meta.SaturatingAdd(deltaSize, segment.EnsureStats().GetDeltaBinlogSize())
 		}
 		targets, err := t.targetSegments()
 		if err != nil {
@@ -94,7 +98,7 @@ func (t *L0CompactionTask) GetTaskResource() taskcommon.Resource {
 		// priced again, on the stats logs its final flush added.
 		exact := true
 		for _, segment := range targets {
-			statsSize += segment.EnsureStats().GetStatsBinlogSize()
+			statsSize = meta.SaturatingAdd(statsSize, segment.EnsureStats().GetStatsBinlogSize())
 			if segment.GetState() == commonpb.SegmentState_Sealed {
 				exact = false
 			}
@@ -206,6 +210,16 @@ func (t *L0CompactionTask) QueryTaskOnWorker(cluster session.Cluster) {
 	}
 	switch result.GetState() {
 	case datapb.CompactionTaskState_completed:
+		taskProto := t.GetTaskProto()
+		if m, ok := t.meta.(restoreAwareCompactionMeta); ok &&
+			m.IsL0CompactionInvalidatedByRestore(taskProto.GetCollectionID(), taskProto.GetStartTime()) {
+			err := merr.WrapErrServiceNotReadyMsg("collection %d restore overlaps L0 compaction plan, aborting", taskProto.GetCollectionID())
+			log.Warn(context.TODO(), "l0CompactionTask aborted due to overlapping snapshot restore", mlog.Err(err))
+			if saveErr := t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_failed), setFailReason(err.Error())); saveErr != nil {
+				log.Warn(context.TODO(), "update l0 compaction task meta failed", mlog.Err(saveErr))
+			}
+			return
+		}
 		err = t.meta.ValidateSegmentStateBeforeCompleteCompactionMutation(t.GetTaskProto())
 		if err != nil {
 			t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_failed), setFailReason(err.Error()))
@@ -400,9 +414,8 @@ func (t *L0CompactionTask) SelectFlushedSegment() ([]*meta.SegmentInfo, []*datap
 
 func (t *L0CompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, error) {
 	taskProto := t.taskProto.Load().(*datapb.CompactionTask)
-	compactionParams, err := compaction.GenerateJSONParams(taskProto.GetSchema())
-	if err != nil {
-		return nil, err
+	if m, ok := t.meta.(restoreAwareCompactionMeta); ok && m.IsCollectionRestoring(taskProto.GetCollectionID()) {
+		return nil, merr.WrapErrServiceNotReadyMsg("collection %d has an active restore job, deferring L0 compaction", taskProto.GetCollectionID())
 	}
 	plan := &datapb.CompactionPlan{
 		PlanID:        taskProto.GetPlanID(),
@@ -413,7 +426,6 @@ func (t *L0CompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, err
 		TotalRows:     taskProto.GetTotalRows(),
 		Schema:        taskProto.GetSchema(),
 		SlotUsage:     t.GetSlotUsage(),
-		JsonParams:    compactionParams,
 	}
 
 	log := mlog.With(mlog.FieldTaskID(taskProto.GetTriggerID()), mlog.Int64("planID", plan.GetPlanID()))
@@ -441,6 +453,19 @@ func (t *L0CompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, err
 	flushedSegments, flushedSegBinlogs, err := t.SelectFlushedSegment()
 	if err != nil {
 		log.Warn(context.TODO(), "invalid L0 compaction plan, unable to select flushed segments", mlog.Err(err))
+		return nil, err
+	}
+	params := compaction.GenParams()
+	var deltaSize, statsSize int64
+	for _, segment := range segments {
+		deltaSize = meta.SaturatingAdd(deltaSize, segment.EnsureStats().GetDeltaBinlogSize())
+	}
+	for _, segment := range flushedSegments {
+		statsSize = meta.SaturatingAdd(statsSize, segment.EnsureStats().GetStatsBinlogSize())
+	}
+	plan.ReadBasisBytes = taskresource.L0Basis(deltaSize, statsSize)
+	plan.JsonParams, err = params.MarshalForSchema(taskProto.GetSchema())
+	if err != nil {
 		return nil, err
 	}
 	if len(flushedSegments) == 0 {

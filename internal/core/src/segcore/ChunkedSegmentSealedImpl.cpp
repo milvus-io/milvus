@@ -1030,11 +1030,17 @@ ChunkedSegmentSealedImpl::CaptureSchemaSnapshot() const {
 void
 ChunkedSegmentSealedImpl::ValidateSchemaCompatibility(
     const SchemaPtr& plan_schema) const {
+    ValidateSchemaCompatibilityFromState(*CapturePublishedState(), plan_schema);
+}
+
+void
+ChunkedSegmentSealedImpl::ValidateSchemaCompatibilityFromState(
+    const PublishedSegmentState& state, const SchemaPtr& plan_schema) const {
     if (plan_schema == nullptr) {
         return;
     }
 
-    auto published_schema = CaptureSchemaSnapshot();
+    const auto& published_schema = state.schema;
     AssertInfo(published_schema != nullptr,
                "published schema is null for segment {}",
                id_);
@@ -1245,7 +1251,7 @@ class ChunkedSegmentSealedImpl::SealedReadSnapshot
 
     int64_t
     get_row_count() const override {
-        return state_->runtime->row_count;
+        return state_->runtime ? state_->runtime->row_count : 0;
     }
 
     std::shared_ptr<ChunkedColumnInterface>
@@ -2104,11 +2110,17 @@ ChunkedSegmentSealedImpl::PublishReopenState(
 
 bool
 ChunkedSegmentSealedImpl::HasFieldInLoadedManifest(FieldId field_id) const {
-    auto snapshot = CapturePublishedState();
-    if (!snapshot->load_info || !snapshot->load_info->HasManifestPath()) {
+    return HasFieldInLoadedManifestFromState(*CapturePublishedState(),
+                                             field_id);
+}
+
+bool
+ChunkedSegmentSealedImpl::HasFieldInLoadedManifestFromState(
+    const PublishedSegmentState& state, FieldId field_id) {
+    if (!state.load_info || !state.load_info->HasManifestPath()) {
         return true;
     }
-    return snapshot->load_info->HasFieldInLoadedManifest(field_id);
+    return state.load_info->HasFieldInLoadedManifest(field_id);
 }
 
 bool
@@ -4210,7 +4222,7 @@ ChunkedSegmentSealedImpl::get_vector_from_state(
 
     if (!get_bit(snapshot.index_ready_bitset, field_id) &&
         !get_bit(snapshot.binlog_index_bitset, field_id)) {
-        return fill_with_empty(field_id, count);
+        return fill_with_empty(field_meta, count);
     }
 
     auto vector_entry = GetVectorIndexing(snapshot.runtime, field_id);
@@ -4289,7 +4301,7 @@ ChunkedSegmentSealedImpl::get_emb_list_from_state(
 
     if (!get_bit(snapshot.index_ready_bitset, field_id) &&
         !get_bit(snapshot.binlog_index_bitset, field_id)) {
-        return fill_with_empty(field_id, count);
+        return fill_with_empty(field_meta, count);
     }
 
     auto vector_entry = GetVectorIndexing(snapshot.runtime, field_id);
@@ -4583,12 +4595,17 @@ ChunkedSegmentSealedImpl::DropIndex(const FieldId field_id,
 
 void
 ChunkedSegmentSealedImpl::check_search(const query::Plan* plan) const {
+    CheckSearchFromState(*CapturePublishedState(), plan);
+}
+
+void
+ChunkedSegmentSealedImpl::CheckSearchFromState(
+    const PublishedSegmentState& state, const query::Plan* plan) const {
     AssertInfo(plan, "Search plan is null");
     AssertInfo(plan->extra_info_opt_.has_value(),
                "Extra info of search plan doesn't have value");
 
-    auto snapshot = CapturePublishedState();
-    if (!snapshot->system_field_ready) {
+    if (!state.system_field_ready) {
         ThrowInfo(FieldNotLoaded,
                   "failed to load row ID or timestamp, potential missing "
                   "bin logs or "
@@ -4597,9 +4614,9 @@ ChunkedSegmentSealedImpl::check_search(const query::Plan* plan) const {
     }
 
     auto& request_fields = plan->extra_info_opt_.value().involved_fields_;
-    auto field_ready_bitset = snapshot->field_data_ready_bitset |
-                              snapshot->index_ready_bitset |
-                              snapshot->binlog_index_bitset;
+    auto field_ready_bitset = state.field_data_ready_bitset |
+                              state.index_ready_bitset |
+                              state.binlog_index_bitset;
 
     // allow absent fields after supporting add fields
     AssertInfo(request_fields.size() >= field_ready_bitset.size(),
@@ -5864,12 +5881,10 @@ ChunkedSegmentSealedImpl::ClearData() {
 }
 
 std::unique_ptr<DataArray>
-ChunkedSegmentSealedImpl::fill_with_empty(FieldId field_id,
+ChunkedSegmentSealedImpl::fill_with_empty(const FieldMeta& field_meta,
                                           int64_t count,
                                           int64_t valid_count,
-                                          const void* valid_data) const {
-    auto schema_snapshot = CaptureSchemaSnapshot();
-    auto& field_meta = schema_snapshot->operator[](field_id);
+                                          const void* valid_data) {
     if (IsVectorDataType(field_meta.get_data_type())) {
         return CreateEmptyVectorDataArray(
             count, valid_count, valid_data, field_meta);
@@ -6493,7 +6508,7 @@ ChunkedSegmentSealedImpl::get_raw_data_from_state(
         valid_data = filter_result.valid_data.get();
         valid_offsets = filter_result.valid_offsets.data();
     }
-    auto ret = fill_with_empty(field_id, count, valid_count, valid_data);
+    auto ret = fill_with_empty(field_meta, count, valid_count, valid_data);
     if (field_meta.is_vector() && valid_count == 0) {
         return ret;
     }
@@ -6821,7 +6836,7 @@ ChunkedSegmentSealedImpl::bulk_subscript_from_state(
     auto& field_meta = snapshot->schema->operator[](field_id);
     // if count == 0, return empty data array
     if (count == 0) {
-        return fill_with_empty(field_id, count);
+        return fill_with_empty(field_meta, count);
     }
 
     // Fast path for int64 PK field: use compressed offset2pk index
@@ -6830,7 +6845,7 @@ ChunkedSegmentSealedImpl::bulk_subscript_from_state(
     if (pk_field_id.has_value() && pk_field_id.value() == field_id &&
         field_meta.get_data_type() == DataType::INT64 &&
         pk_index.get() != nullptr && pk_index.get()->has_int64_pk_index()) {
-        auto ret = fill_with_empty(field_id, count);
+        auto ret = fill_with_empty(field_meta, count);
         auto* output = ret->mutable_scalars()
                            ->mutable_long_data()
                            ->mutable_data()
@@ -6929,15 +6944,16 @@ ChunkedSegmentSealedImpl::bulk_subscript_from_state(
     int64_t count,
     const std::vector<std::string>& dynamic_field_names) const {
     Assert(!dynamic_field_names.empty());
+    const auto& field_meta = (*snapshot->schema)[field_id];
     if (count == 0) {
-        return fill_with_empty(field_id, 0);
+        return CreateEmptyScalarDataArray(0, field_meta);
     }
 
     auto column = get_column(snapshot->runtime, field_id);
     AssertInfo(column != nullptr,
                "json field {} must exist when bulk_subscript",
                field_id.get());
-    auto ret = fill_with_empty(field_id, count);
+    auto ret = CreateEmptyScalarDataArray(count, field_meta);
     if (column->IsNullable()) {
         auto dst = MutableFieldDataRowValidData(ret.get())->mutable_data();
         column->BulkIsValid(
@@ -6958,14 +6974,26 @@ ChunkedSegmentSealedImpl::bulk_subscript_from_state(
 }
 
 bool
+ChunkedSegmentSealedImpl::FieldAccessibleFromState(
+    const PublishedSegmentState& state, FieldId field_id) const {
+    return HasFieldDataFromState(state, field_id) ||
+           HasIndexFromState(state, field_id);
+}
+
+bool
 ChunkedSegmentSealedImpl::HasIndex(FieldId field_id) const {
-    auto snapshot = CapturePublishedState();
+    return HasIndexFromState(*CapturePublishedState(), field_id);
+}
+
+bool
+ChunkedSegmentSealedImpl::HasIndexFromState(const PublishedSegmentState& state,
+                                            FieldId field_id) const {
     if (!SystemProperty::Instance().IsSystem(field_id) &&
-        !field_exists_in_schema(snapshot->schema, field_id)) {
+        !field_exists_in_schema(state.schema, field_id)) {
         return false;
     }
-    return get_bit(snapshot->index_ready_bitset, field_id) ||
-           get_bit(snapshot->binlog_index_bitset, field_id);
+    return get_bit(state.index_ready_bitset, field_id) ||
+           get_bit(state.binlog_index_bitset, field_id);
 }
 
 bool

@@ -39,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datanode/importv3"
 	"github.com/milvus-io/milvus/internal/datanode/index"
 	"github.com/milvus-io/milvus/internal/flushcommon/syncmgr"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/analyzer"
 	"github.com/milvus-io/milvus/internal/util/fileresource"
@@ -228,7 +229,7 @@ func (node *DataNode) Init() error {
 		node.importScheduler = importv2.NewScheduler(node.importTaskMgr)
 		node.importV3Metrics = importv3.NewMetrics(serverID)
 		node.importV3Scheduler = importv3.NewScheduler(node.ctx, nodeTaskCapacity, node.importV3Metrics)
-		importv3.CleanImportV3Prefixes()
+		storage.CleanOutputSpill()
 
 		err := index.InitSegcore(serverID)
 		if err != nil {

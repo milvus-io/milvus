@@ -336,7 +336,7 @@ TEST(ScalarIndexCreatorTest, EmptyNestedIndexBuildSkipsPersistence) {
             auto log_root = fmt::format(
                 "{}/scalar_creator_empty_nested_{}", TestRemotePath, build_id);
             boost::filesystem::remove_all(log_root);
-            auto log_path = fmt::format("{}/insert_log", log_root);
+            auto log_path = fmt::format("{}/1", log_root);
             chunk_manager->Write(
                 log_path, serialized.data(), serialized.size());
 

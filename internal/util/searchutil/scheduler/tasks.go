@@ -131,15 +131,26 @@ func newQueuedTask(task Task, enqueueTime time.Time) *queuedTask {
 	return queued
 }
 
-// maxQueueWait returns how long task may wait in the queue: maxQueueWaitRatio
-// of the time it has left when it is queued, at most maxQueueWait. A task
-// without a deadline gets maxQueueWait. Zero means no limit, which is the case
-// for delete-by-expression and when maxQueueWaitRatio is not positive.
+// maxQueueWait returns how long task may wait in the queue.
+//
+// A task may wait maxQueueWaitRatio of its remaining time, capped by
+// maxQueueWait when multiple replicas are live, or by singleReplicaMaxQueueWait
+// when Proxy marks the task as targeting a single live replica (via
+// contextutil.WithSingleReplica). Without a deadline, the cap itself applies.
+//
+// Zero means no limit, which is the case for tasks labeled DeleteQueryLabel or
+// ReQueryLabel, when maxQueueWaitRatio is not positive, or for a task without a
+// deadline when its cap is not positive.
 func maxQueueWait(task Task, now time.Time) time.Duration {
 	// Delete-by-expression publishes writes while receiving QueryStream results.
 	// Another worker may already have produced deletes before this task is
 	// refused, so preserve its existing queue wait and deadline semantics.
-	if contextutil.GetQueryLabel(task.Context()) == metrics.DeleteQueryLabel {
+	// Stage-2 ReQuery retrieves output fields for searches that already passed
+	// Stage-1 admission and consumed vector search compute; its volume is
+	// bounded by admitted searches, so shedding it wastes completed work.
+	ctx := task.Context()
+	switch contextutil.GetQueryLabel(ctx) {
+	case metrics.DeleteQueryLabel, metrics.ReQueryLabel:
 		return 0
 	}
 	cfg := &paramtable.Get().QueryNodeCfg
@@ -148,13 +159,16 @@ func maxQueueWait(task Task, now time.Time) time.Duration {
 		return 0
 	}
 	limit := cfg.MaxQueueWait.GetAsDurationByParse()
-	if deadline, ok := task.Context().Deadline(); ok {
+	if contextutil.IsSingleReplica(ctx) {
+		limit = cfg.SingleReplicaMaxQueueWait.GetAsDurationByParse()
+	}
+	if deadline, ok := ctx.Deadline(); ok {
 		// A task about to expire still gets a positive limit: zero would mean
 		// no limit. One that has expired is not queued, see
 		// handleAddTaskRequest.
-		byDeadline := max(time.Duration(float64(deadline.Sub(now))*ratio), time.Nanosecond)
-		if limit <= 0 || byDeadline < limit {
-			limit = byDeadline
+		byDeadline := float64(deadline.Sub(now)) * ratio
+		if limit <= 0 || byDeadline < float64(limit) {
+			limit = max(time.Duration(byDeadline), time.Nanosecond)
 		}
 	}
 	return max(limit, 0)
@@ -167,14 +181,12 @@ func maxQueueWait(task Task, now time.Time) time.Duration {
 // leaves the queue, having waited for nothing.
 const queueWaitAdmitShare = 0.5
 
-// mustWaitTooLong reports whether a task queued at now behind head, the task
-// that leaves the queue next, would wait for longer than it may. It is judged
-// by how long head has waited so far: a measured time, where an estimate from
-// the queue length and the pace of the workers would multiply the errors of
-// both.
-func (t *queuedTask) mustWaitTooLong(head *queuedTask, now time.Time) bool {
-	return t.valid() && t.maxWait > 0 && head.valid() &&
-		head.queueDuration(now) > time.Duration(float64(t.maxWait)*queueWaitAdmitShare)
+// mustWaitTooLong reports whether sustainedWait, the minimum queue wait across
+// the trailing observation window (see queueWaitSustainWindow), exceeds the
+// share of t's queue wait limit allowed at admission.
+func (t *queuedTask) mustWaitTooLong(sustainedWait time.Duration) bool {
+	return t.valid() && t.maxWait > 0 &&
+		sustainedWait > time.Duration(float64(t.maxWait)*queueWaitAdmitShare)
 }
 
 // admittedWaitFactor is how many times its queue wait limit an admitted task
@@ -201,10 +213,17 @@ func (t *queuedTask) overloaded(now time.Time) bool {
 }
 
 func (t *queuedTask) queueDuration(now time.Time) time.Duration {
-	if !t.valid() || t.enqueueTime.IsZero() {
+	if !t.valid() {
 		return 0
 	}
-	return now.Sub(t.enqueueTime)
+	return queueDurationSince(t.enqueueTime, now)
+}
+
+func queueDurationSince(enqueueTime, now time.Time) time.Duration {
+	if enqueueTime.IsZero() {
+		return 0
+	}
+	return now.Sub(enqueueTime)
 }
 
 func (t *queuedTask) valid() bool {

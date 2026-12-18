@@ -29,7 +29,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	importv3pb "github.com/milvus-io/milvus/pkg/v3/proto/importv3pb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
-	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 )
 
 // TestImportV3JobTransitToRecordsLeftStageLatency pins the centralized stage
@@ -40,7 +39,6 @@ func TestImportV3JobTransitToRecordsLeftStageLatency(t *testing.T) {
 	newJob := func(state internalpb.ImportJobState) *Job {
 		return &Job{
 			ImportJob: &datapb.ImportJob{JobID: 1, State: state, Version: version},
-			Tr:        timerecord.NewTimeRecorder("job"),
 		}
 	}
 
@@ -70,7 +68,6 @@ func TestPreImportingHandlerFailsJobOnFailedTask(t *testing.T) {
 	checker := &importCheckerV3{ctx: ctx, importMeta: importMeta}
 	job := &Job{
 		ImportJob: &datapb.ImportJob{JobID: 1, CollectionID: 2, State: internalpb.ImportJobState_PreImporting},
-		Tr:        timerecord.NewTimeRecorder("job"),
 	}
 	task := newPreImportTaskV3(&datapb.PreImportTaskV3{
 		JobId: 1, TaskId: 10, CollectionId: 2,
@@ -144,7 +141,7 @@ func TestPlanImportV3EmptyInputShortcut(t *testing.T) {
 		job := &Job{ImportJob: &datapb.ImportJob{
 			JobID: 1, CollectionID: 2, State: internalpb.ImportJobState_Planning, AutoCommit: true,
 			Schema: schema, Vchannels: []string{"v0"}, PartitionIDs: []int64{3},
-		}, Tr: timerecord.NewTimeRecorder("import job")}
+		}}
 		reshard := newReshardTask(&datapb.ReshardTask{JobId: 1, TaskId: 20, CollectionId: 2, RunId: 1, State: datapb.ImportTaskStateV2_Completed}, importMeta, mt, nil)
 		newPlanImportV3ProbeImportMeta(t, importMeta, []ImportTask{reshard})
 		importMeta.EXPECT().UpdateJob(mock.Anything, int64(1), mock.Anything, mock.Anything).
@@ -163,7 +160,7 @@ func TestPlanImportV3EmptyInputShortcut(t *testing.T) {
 		job := &Job{ImportJob: &datapb.ImportJob{
 			JobID: 1, CollectionID: 2, State: internalpb.ImportJobState_Planning,
 			Schema: schema, Vchannels: []string{"v0"}, PartitionIDs: []int64{3},
-		}, Tr: timerecord.NewTimeRecorder("import job")}
+		}}
 		existing := NewImportTaskV3(&datapb.ImportTaskV3{
 			JobId: 1, TaskId: 40, CollectionId: 2, State: datapb.ImportTaskStateV2_Pending,
 			SegmentId: 500, Vchannel: "v0", PartitionId: 3,

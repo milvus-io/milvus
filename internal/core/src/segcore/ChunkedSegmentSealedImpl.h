@@ -588,6 +588,23 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         TargetBitmap& valid_map,
         bool small_int_raw_type) const;
 
+    // All entry checks for a request must use the same published version.
+    void
+    ValidateSchemaCompatibilityFromState(const PublishedSegmentState& state,
+                                         const SchemaPtr& plan_schema) const;
+
+    static bool
+    HasFieldInLoadedManifestFromState(const PublishedSegmentState& state,
+                                      FieldId field_id);
+
+    bool
+    FieldAccessibleFromState(const PublishedSegmentState& state,
+                             FieldId field_id) const;
+
+    void
+    CheckSearchFromState(const PublishedSegmentState& state,
+                         const query::Plan* plan) const;
+
     // Rebind a request-scoped SegmentReadSnapshot to the concrete published
     // state, sharing the snapshot's shared_ptr ownership (one ref-count bump)
     // and avoiding a second reference to the published state. Returns nullptr
@@ -1392,11 +1409,11 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         int64_t count,
         google::protobuf::RepeatedPtrField<std::string>* dst) const;
 
-    std::unique_ptr<DataArray>
-    fill_with_empty(FieldId field_id,
+    static std::unique_ptr<DataArray>
+    fill_with_empty(const FieldMeta& field_meta,
                     int64_t count,
                     int64_t valid_count = 0,
-                    const void* valid_data = nullptr) const;
+                    const void* valid_data = nullptr);
 
     std::unique_ptr<DataArray>
     get_raw_data(milvus::OpContext* op_ctx,
@@ -1931,6 +1948,10 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     // (Phase 4): the per-field fill chain reads one pinned snapshot end to end
     // instead of re-capturing the published state per helper. Public entry
     // points keep their frozen signatures and delegate with a fresh capture.
+    bool
+    HasIndexFromState(const PublishedSegmentState& state,
+                      FieldId field_id) const;
+
     bool
     HasFieldDataFromState(const PublishedSegmentState& state,
                           FieldId field_id) const;

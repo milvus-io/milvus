@@ -152,7 +152,9 @@ func (c *Checker) runStateMachineLoop() {
 			return
 		case <-ticker.C:
 			c.cancelInactiveSnapshotPreparations()
-			jobs := c.importMeta.GetJobBy(c.ctx, WithJobVersions(internalpb.ImportVersion_ImportVersionV2))
+			jobs := c.importMeta.GetJobBy(c.ctx,
+				WithJobVersions(internalpb.ImportVersion_ImportVersionV2),
+				WithoutJobStates(internalpb.ImportJobState_Completed))
 			for _, job := range jobs {
 				if !funcutil.SliceSetEqual[string](job.GetVchannels(), job.GetReadyVchannels()) {
 					// wait for all channels to send signals
@@ -308,7 +310,7 @@ func (c *Checker) CheckPendingJob(job ImportJob) {
 	}
 	fileGroups := groupPreImportFiles(lacks, Params.DataCoordCfg.FilesPerPreImportTask.GetAsInt())
 
-	newTasks, err := NewPreImportTasks(fileGroups, job, c.alloc, c.importMeta)
+	newTasks, err := NewPreImportTasks(fileGroups, job, c.alloc, c.importMeta, GetSegmentMaxSize(job, c.IndexMeta))
 	if err != nil {
 		log.Warn(c.ctx, "new preimport tasks failed", mlog.Err(err))
 		return
@@ -327,7 +329,7 @@ func (c *Checker) CheckPendingJob(job ImportJob) {
 		log.Warn(c.ctx, "failed to update job state to PreImporting", mlog.Err(err))
 		return
 	}
-	pendingDuration := job.GetTR().RecordSpan()
+	pendingDuration := job.StageElapsed()
 	metrics.ImportJobLatency.WithLabelValues(metrics.ImportStagePending, job.GetVersion().String()).Observe(float64(pendingDuration.Milliseconds()))
 	log.Info(c.ctx, "import job start to execute", mlog.Duration("jobTimeCost/pending", pendingDuration))
 }
@@ -355,7 +357,7 @@ func (c *Checker) CheckPreImportingJob(job ImportJob) {
 			log.Warn(c.ctx, "failed to update job state to Importing", mlog.Err(err))
 			return
 		}
-		preImportDuration := job.GetTR().RecordSpan()
+		preImportDuration := job.StageElapsed()
 		metrics.ImportJobLatency.WithLabelValues(metrics.ImportStagePreImport, job.GetVersion().String()).Observe(float64(preImportDuration.Milliseconds()))
 		log.Info(c.ctx, "import job preimport done", mlog.String("state", state.String()), mlog.Duration("jobTimeCost/preimport", preImportDuration))
 	}
@@ -393,7 +395,7 @@ func (c *Checker) CheckAssigningIDRangeJob(job ImportJob) {
 			log.Warn(c.ctx, "failed to update job state to Importing", mlog.Err(err))
 			return
 		}
-		waitDuration := job.GetTR().RecordSpan()
+		waitDuration := job.StageElapsed()
 		log.Info(c.ctx, "import job id range assigned", mlog.String("state", state.String()), mlog.Duration("jobTimeCost/assigningIDRange", waitDuration))
 	}
 	c.createImportTasks(job, preimports, updateJobState)
@@ -476,7 +478,7 @@ func (c *Checker) createImportTasks(job ImportJob, preimports []ImportTask, upda
 		return
 	}
 
-	segmentMaxSize := GetSegmentMaxSize(job, c.IndexMeta)
+	segmentMaxSize := int(GetSegmentMaxSize(job, c.IndexMeta))
 	groups := RegroupImportFiles(job, lacks, segmentMaxSize)
 	newTasks, err := NewImportTasks(groups, job, c.alloc, c.Meta, c.importMeta, segmentMaxSize)
 	if err != nil {
@@ -690,7 +692,7 @@ func (c *Checker) CheckImportingJob(job ImportJob) {
 		log.Warn(c.ctx, "failed to update job state to Stats", mlog.Err(err))
 		return
 	}
-	importDuration := job.GetTR().RecordSpan()
+	importDuration := job.StageElapsed()
 	metrics.ImportJobLatency.WithLabelValues(metrics.ImportStageImport, job.GetVersion().String()).Observe(float64(importDuration.Milliseconds()))
 	log.Info(c.ctx, "import job import done", mlog.Duration("jobTimeCost/import", importDuration))
 }
@@ -703,7 +705,7 @@ func (c *Checker) CheckSortingJob(job ImportJob) {
 			log.Warn(c.ctx, "failed to update job state", mlog.Err(err))
 			return
 		}
-		statsDuration := job.GetTR().RecordSpan()
+		statsDuration := job.StageElapsed()
 		metrics.ImportJobLatency.WithLabelValues(metrics.ImportStageStats, job.GetVersion().String()).Observe(float64(statsDuration.Milliseconds()))
 		log.Info(c.ctx, "import job stats done", mlog.String("state", state.String()), mlog.Duration("jobTimeCost/stats", statsDuration))
 	}
@@ -721,9 +723,10 @@ func (c *Checker) CheckSortingJob(job ImportJob) {
 		doneCnt = 0
 	)
 	tasks := c.importMeta.GetTaskByJob(c.ctx, job.GetJobID(), WithType(ImportTaskType))
-	for _, task := range tasks {
-		originSegmentIDs := task.(*Task).GetSegmentIDs()
-		sortSegmentIDs := task.(*Task).GetSortedSegmentIDs()
+	for _, importTask := range tasks {
+		task := importTask.(*Task)
+		originSegmentIDs := task.GetSegmentIDs()
+		sortSegmentIDs := task.GetSortedSegmentIDs()
 		taskCnt += len(originSegmentIDs)
 		for i, originSegmentID := range originSegmentIDs {
 			logger := mlog.With(WrapTaskLog(task, mlog.Int64("origin", originSegmentID), mlog.Int64("target", sortSegmentIDs[i]))...)
@@ -795,7 +798,7 @@ func (c *Checker) CheckIndexBuildingJob(job ImportJob) {
 		log.Debug(c.ctx, "waiting for import segments building index...", mlog.Int64s("unindexed", unindexed))
 		return
 	}
-	buildIndexDuration := job.GetTR().RecordSpan()
+	buildIndexDuration := job.StageElapsed()
 	metrics.ImportJobLatency.WithLabelValues(metrics.ImportStageBuildIndex, job.GetVersion().String()).Observe(float64(buildIndexDuration.Milliseconds()))
 	log.Info(c.ctx, "import job build index done", mlog.Duration("jobTimeCost/buildIndex", buildIndexDuration))
 
@@ -853,7 +856,7 @@ func (c *Checker) CheckCommittingJob(job ImportJob) {
 		log.Warn(c.ctx, "failed to transition Committing to Completed", mlog.Err(err))
 		return
 	}
-	totalDuration := job.GetTR().ElapseSpan()
+	totalDuration := job.TotalElapsed()
 	metrics.ImportJobLatency.WithLabelValues(metrics.TotalLabel, job.GetVersion().String()).Observe(float64(totalDuration.Milliseconds()))
 	log.Info(c.ctx, "import job Committing done, all vchannels committed",
 		mlog.Duration("jobTimeCost/total", totalDuration))

@@ -145,6 +145,11 @@ class ExecPlanNodeVisitor : public PlanNodeVisitor {
     }
 
     void
+    SetReadSnapshot(segcore::SegmentReadSnapshotPtr snapshot) {
+        read_snapshot_ = std::move(snapshot);
+    }
+
+    void
     SetFilterOnly(bool filter_only) {
         filter_only_ = filter_only;
     }
@@ -179,7 +184,15 @@ class ExecPlanNodeVisitor : public PlanNodeVisitor {
         std::shared_ptr<milvus::exec::QueryContext> query_context);
 
  private:
+    // Direct visitor callers (tests) have no request entry to pin the state.
+    segcore::SegmentReadSnapshotPtr
+    ReadSnapshot(const segcore::SegmentInternalInterface& segment) const {
+        return read_snapshot_ ? *read_snapshot_ : segment.CaptureReadSnapshot();
+    }
+
     const segcore::SegmentInterface& segment_;
+    // A bound nullptr is the growing segment snapshot.
+    std::optional<segcore::SegmentReadSnapshotPtr> read_snapshot_;
     Timestamp timestamp_;
     int64_t entity_ttl_physical_time_us_;
     const PlaceholderGroup* placeholder_group_;

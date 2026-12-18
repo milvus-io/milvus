@@ -586,6 +586,9 @@ type taskScheduler struct {
 	segmentTaskDelta *SegmentTaskDelta
 	channelTaskDelta *ChannelTaskDelta
 
+	segmentTimeouts timeoutLadder
+	channelTimeouts timeoutLadder
+
 	// Collections whose next target must be refreshed because a task failed
 	// on a segment the target no longer has. The refresh RPC runs after the
 	// scheduler locks are released.
@@ -707,6 +710,7 @@ func (scheduler *taskScheduler) Add(task Task) error {
 	}
 
 	task.SetID(scheduler.idAllocator())
+	scheduler.applyRetryTimeout(task)
 	scheduler.tasks.Insert(task.ID(), scheduledTask{task: task, stage: taskWaiting})
 	scheduler.incExecutingTaskDelta(task)
 	switch task := task.(type) {
@@ -1368,7 +1372,7 @@ func (scheduler *taskScheduler) recordSegmentTaskError(task *SegmentTask) {
 		mlog.Int64("replicaID", task.ReplicaID()),
 		mlog.Int64("segmentID", task.SegmentID()),
 		mlog.String("status", task.Status()),
-		mlog.Err(task.err),
+		mlog.Err(task.Err()),
 	)
 	meta.GlobalFailedLoadCache.Put(task.collectionID, task.Err())
 }
@@ -1431,6 +1435,9 @@ func (scheduler *taskScheduler) remove(task Task) {
 	} else {
 		task.Cancel(nil)
 	}
+	// Record the timeout ladder outcome only after Cancel has frozen the task
+	// into a terminal state so status, step, and err are immutable.
+	scheduler.noteTaskDone(task)
 	scheduler.waitQueue.Remove(task)
 	scheduler.processQueue.Remove(task)
 	scheduler.decExecutingTaskDelta(task)

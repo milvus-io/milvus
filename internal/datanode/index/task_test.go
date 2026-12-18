@@ -152,7 +152,15 @@ func (suite *IndexBuildTaskSuite) TestBuildMemoryIndex() {
 	suite.NoError(err)
 	blobs, err := suite.serializeData()
 	suite.NoError(err)
-	err = cm.Write(ctx, suite.dataPath, blobs[0].Value)
+	var vectorBlob *storage.Blob
+	for _, blob := range blobs {
+		if blob.Key == "102" {
+			vectorBlob = blob
+			break
+		}
+	}
+	suite.Require().NotNil(vectorBlob)
+	err = cm.Write(ctx, suite.dataPath, vectorBlob.Value)
 	suite.NoError(err)
 
 	t := NewIndexBuildTask(ctx, cancel, req, cm, NewTaskManager(context.Background()), nil, nil, taskcommon.Resource{})
@@ -165,6 +173,39 @@ func (suite *IndexBuildTaskSuite) TestBuildMemoryIndex() {
 	suite.NoError(err)
 	err = t.PostExecute(context.Background())
 	suite.NoError(err)
+}
+
+func (suite *IndexBuildTaskSuite) TestMissingNullableVectorWorkerThreshold() {
+	ctx, cancel := context.WithCancel(suite.T().Context())
+	suite.T().Cleanup(cancel)
+	req := &workerpb.CreateJobRequest{
+		ClusterID:        "test",
+		BuildID:          1,
+		CollectionID:     suite.collectionID,
+		PartitionID:      suite.partitionID,
+		SegmentID:        suite.segmentID,
+		Field:            &schemapb.FieldSchema{FieldID: 102, DataType: schemapb.DataType_FloatVector, Nullable: true},
+		Dim:              4,
+		NumRows:          8,
+		MinEffectiveRows: 1,
+		IndexParams: []*commonpb.KeyValuePair{
+			{Key: common.IndexTypeKey, Value: "HNSW"},
+			{Key: common.MetricTypeKey, Value: metric.L2},
+		},
+		StorageConfig: &indexpb.StorageConfig{StorageType: "local", RootPath: suite.rootPath},
+	}
+	manager := NewTaskManager(ctx)
+	attempt := &IndexTaskInfo{}
+	manager.LoadOrStoreIndexTask(req.ClusterID, req.BuildID, attempt)
+	task := NewIndexBuildTask(ctx, cancel, req, nil, manager, attempt, nil, taskcommon.Resource{})
+	suite.T().Cleanup(task.Reset)
+	suite.Require().NoError(task.PreExecute(ctx))
+	suite.Require().NoError(task.LoadData(ctx))
+	suite.Require().NoError(task.Execute(ctx))
+	suite.Require().NoError(task.PostExecute(ctx))
+	result := manager.GetIndexTaskInfo(req.ClusterID, req.BuildID)
+	suite.Require().NotNil(result)
+	suite.Empty(result.FileKeys)
 }
 
 func (suite *IndexBuildTaskSuite) TestBuildReturnsNativeErrorAfterCancellation() {
@@ -368,11 +409,53 @@ func (suite *IndexBuildTaskSuite) TestPostExecuteAcceptsEmptyIndexStats() {
 	suite.Equal(currentScalarIndexVersion, info.CurrentScalarIndexVersion)
 }
 
+func (suite *IndexBuildTaskSuite) newIndexBuildParams() *paramtable.ComponentParam {
+	params := &paramtable.ComponentParam{}
+	base := paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files(nil))
+	suite.Require().NoError(base.Save("localStorage.path", suite.T().TempDir()))
+	params.Init(base)
+	return params
+}
+
+func (suite *IndexBuildTaskSuite) TestFieldSizeReachesCreateIndex() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	params := suite.newIndexBuildParams()
+	defer mockey.Mock(paramtable.Get).Return(params).Build().UnPatch()
+	var captured *indexcgopb.BuildIndexInfo
+	patch := mockey.Mock(indexcgowrapper.CreateIndexBuilder).To(
+		func(_ context.Context, info *indexcgopb.BuildIndexInfo) (indexcgowrapper.PreparedIndex, error) {
+			captured = info
+			return &emptyIndex{}, nil
+		}).Build()
+	defer patch.UnPatch()
+
+	for _, size := range []int64{0, 6 << 30} {
+		req := &workerpb.CreateJobRequest{
+			BuildID:        1,
+			NumRows:        int64(suite.numRows),
+			FieldSize:      size,
+			ReadBasisBytes: 1 << 30,
+			Dim:            int64(suite.dim),
+			Field:          &schemapb.FieldSchema{FieldID: 102, Name: "vec", DataType: schemapb.DataType_FloatVector},
+			StorageConfig:  &indexpb.StorageConfig{StorageType: "minio"},
+		}
+		task := NewIndexBuildTask(ctx, cancel, req, nil, NewTaskManager(ctx), nil, nil, taskcommon.Resource{})
+		task.newIndexParams = map[string]string{common.IndexTypeKey: "FLAT"}
+		task.newTypeParams = map[string]string{"dim": "128"}
+		task.tr = timerecord.NewTimeRecorder("test-field-size")
+		suite.Require().NoError(task.createBuilder(ctx))
+		suite.Require().NotNil(captured)
+		suite.Equal(size, captured.GetFieldSize())
+		suite.Equal(req.GetReadBasisBytes()/params.CommonCfg.ReadBatchCount.GetAsInt64(), captured.GetReadBatchBytes())
+		suite.Equal(req.GetNumRows(), captured.GetNumRows())
+	}
+}
+
 func (suite *IndexBuildTaskSuite) TestMaxConnectionsReachesCreateIndex() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	params := &paramtable.ComponentParam{}
-	params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files(nil)))
+	params := suite.newIndexBuildParams()
 	defer mockey.Mock(paramtable.Get).Return(params).Build().UnPatch()
 	suite.Zero(params.CommonCfg.StorageTalonMode.GetAsUint32())
 
@@ -430,6 +513,7 @@ func (suite *IndexBuildTaskSuite) TestMaxConnectionsReachesCreateIndex() {
 				err := task.LoadData(ctx)
 				suite.NoError(err)
 				suite.Require().NotNil(captured)
+				suite.Equal(params.DataCoordCfg.TaskResourceMinTaskMemory.GetAsSize()/params.CommonCfg.ReadBatchCount.GetAsInt64(), captured.GetReadBatchBytes())
 				suite.Equal(uint32(237), captured.GetStorageConfig().GetMaxConnections())
 				suite.Equal(incomingMode, captured.GetStorageConfig().GetTalonMode())
 				suite.Equal(tc.mask, captured.GetStorageConfig().GetTalonEnabledStages())

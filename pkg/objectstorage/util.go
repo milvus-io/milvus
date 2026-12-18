@@ -38,6 +38,7 @@ type MinioBucketCheckOptions struct {
 	CreateBucket  bool
 	UseIAM        bool
 	RetryAttempts uint
+	OnRebuild     func()
 }
 
 const (
@@ -100,11 +101,16 @@ func NewMinioClient(ctx context.Context, c *Config) (*minio.Client, error) {
 		client, _, err := build()
 		return client, err
 	}
+	var onRebuild func()
+	if c.UseIAM && provider == CloudProviderAliyun {
+		onRebuild = aliyun.InvalidateCachedCredentials
+	}
 	return InitMinioClientWithBucketCheck(ctx, MinioBucketCheckOptions{
 		BucketName:    c.BucketName,
 		CreateBucket:  c.CreateBucket,
 		UseIAM:        c.UseIAM,
 		RetryAttempts: CheckBucketRetryAttempts,
+		OnRebuild:     onRebuild,
 	}, build)
 }
 
@@ -151,6 +157,9 @@ func InitMinioClientWithBucketCheck(
 	checkBucketFn := func() error {
 		if client == nil {
 			// Rebuild after retry.Do backoff so IAM propagation can settle before re-fetching credentials.
+			if opts.OnRebuild != nil {
+				opts.OnRebuild()
+			}
 			nextClient, nextTransport, err := build()
 			if err != nil {
 				mlog.Warn(ctx, "failed to rebuild minio client", mlog.String("bucket", opts.BucketName), mlog.Err(err))
