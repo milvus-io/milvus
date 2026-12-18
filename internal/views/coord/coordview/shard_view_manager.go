@@ -286,6 +286,7 @@ func (m *ShardViewManager) statsLocked() *ShardStats {
 			if stats.UpVersion == nil || version.GT(*stats.UpVersion) {
 				stats.UpVersion = &version
 				stats.UpLoadInfoVersion = sm.View().GetMeta().GetLoadInfoVersion()
+				stats.UpSplitPrewarm = qviews.IsStandbySplitViewMeta(sm.View().GetMeta())
 				stats.UpSchemaVersion = sm.View().GetMeta().GetSchemaVersion()
 				stats.UpNodes = viewNodeIDs(sm.View())
 				stats.UpPlacement = viewPlacement(sm)

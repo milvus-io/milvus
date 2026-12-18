@@ -33,6 +33,7 @@ type RecoverySnapshot struct {
 	TxnBuffer       *utility.TxnBuffer // independent startup snapshot; never the live scanner buffer
 	// SummarySnapshots restores the interceptor windows from retained summary
 	// history and startup replay before the WAL accepts writes.
+	SplitSeeds       map[string]*streamingpb.IdempotencySeed
 	SummarySnapshots map[string]*idempotencyview.Snapshot
 	// SummaryRecovery preserves ordered chunk boundaries for the startup fast path.
 	// SummarySnapshots remains the compatibility view of the same Records.

@@ -29,6 +29,9 @@ func (w *walAdaptorImpl) GetCollectionSchema(ctx context.Context, req *streaming
 	// The handler validates the canonical vchannel before entering the WAL.
 	collectionID := funcutil.GetCollectionIDFromVChannel(req.GetVchannel())
 	schema, err := w.getWriteSchema(collectionID, req.GetVchannel())
+	if err != nil && status.AsStreamingError(err).IsShardFenced() {
+		return nil, err
+	}
 	if !req.GetCurrentWrite() && (err != nil || schema.GetVersion() != req.GetSchemaVersion()) {
 		// Write admission can lead the observer. Serve matching versions directly;
 		// only historical versions need the recovery module.

@@ -912,12 +912,14 @@ func (t *compactionTrigger) getCandidates(signal *CompactionSignal) ([]meta.Chan
 		collectionID int64
 		partitionID  int64
 		channelName  string
+		splitTarget  string
 	}
 	groups := lo.GroupBy(segments, func(segment *meta.SegmentInfo) category {
 		return category{
 			collectionID: segment.CollectionID,
 			partitionID:  segment.PartitionID,
 			channelName:  segment.InsertChannel,
+			splitTarget:  segment.GetSplitTargetVchannel(),
 		}
 	})
 

@@ -32,6 +32,7 @@ type AllocNewGrowingSegmentRequest struct {
 	PartitionID          UniqueID
 	SegmentID            UniqueID
 	ChannelName          string
+	SplitTargetVchannel  string
 	StorageVersion       int64
 	IsCreatedByStreaming bool
 	SchemaVersion        int32
@@ -75,6 +76,7 @@ func (s *SegmentManager) AllocNewGrowingSegment(ctx context.Context, req AllocNe
 		CollectionID:         req.CollectionID,
 		PartitionID:          req.PartitionID,
 		InsertChannel:        req.ChannelName,
+		SplitTargetVchannel:  req.SplitTargetVchannel,
 		NumOfRows:            0,
 		State:                commonpb.SegmentState_Growing,
 		Level:                datapb.SegmentLevel_L1,

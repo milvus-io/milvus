@@ -279,6 +279,17 @@ func (c *Client) DescribeCollection(ctx context.Context, in *milvuspb.DescribeCo
 	})
 }
 
+func (c *Client) DescribeCollectionForRouting(ctx context.Context, in *milvuspb.DescribeCollectionRequest, opts ...grpc.CallOption) (*rootcoordpb.DescribeCollectionForRoutingResponse, error) {
+	in = typeutil.Clone(in)
+	commonpbutil.UpdateMsgBase(
+		in.GetBase(),
+		commonpbutil.FillMsgBaseFromClient(paramtable.GetNodeID(), commonpbutil.WithTargetID(c.grpcClient.GetNodeID())),
+	)
+	return wrapGrpcCall(ctx, c, func(client MixCoordClient) (*rootcoordpb.DescribeCollectionForRoutingResponse, error) {
+		return client.DescribeCollectionForRouting(ctx, in)
+	})
+}
+
 // describeCollectionInternal return collection info
 func (c *Client) describeCollectionInternal(ctx context.Context, in *milvuspb.DescribeCollectionRequest, opts ...grpc.CallOption) (*milvuspb.DescribeCollectionResponse, error) {
 	in = typeutil.Clone(in)

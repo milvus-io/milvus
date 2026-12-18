@@ -541,6 +541,14 @@ enum ImportVersion {
   ImportVersionV3 = 3; // count-only preimport + ReshardTask + ImportTaskV3
 }
 
+// The frozen import routing generation. Each slot maps a PK hash residue to a
+// logical output bucket. A preparing target writes segments on its physical source.
+message ImportShardRouting {
+  repeated string logical_vchannels = 1;
+  repeated string physical_vchannels = 2;
+  repeated uint32 residue_to_logical = 3;
+}
+
 message ImportRequestInternal {
   int64 dbID = 1 [deprecated=true];
   int64 collectionID = 2;

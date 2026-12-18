@@ -17,8 +17,8 @@ import (
 )
 
 // asyncAllocSegment allocates a new growing segment asynchronously.
-func (m *partitionManager) asyncAllocSegment() {
-	if m.onAllocating != nil {
+func (m *partitionManager) asyncAllocSegment(req *AssignSegmentRequest) {
+	if m.onAllocating[req.SplitTargetVchannel] != nil {
 		m.Logger().Debug(m.ctx, "segment alloc worker is already on allocating",
 			mlog.FieldVChannel(m.vchannel),
 			mlog.FieldCollectionID(m.collectionID),
@@ -27,12 +27,14 @@ func (m *partitionManager) asyncAllocSegment() {
 		return
 	}
 	// Create a notifier to notify the waiter when the allocation is done.
-	m.onAllocating = make(chan struct{})
+	m.onAllocating[req.SplitTargetVchannel] = make(chan struct{})
 	w := &segmentAllocWorker{
 		ctx:          m.ctx,
 		collectionID: m.collectionID,
 		partitionID:  m.partitionID,
 		vchannel:     m.vchannel,
+		splitTarget:  req.SplitTargetVchannel,
+		splitHeader:  req.SplitTarget,
 		wal:          m.wal.Get(),
 	}
 	w.SetLogger(m.Logger().With(
@@ -51,6 +53,8 @@ type segmentAllocWorker struct {
 	collectionID int64
 	partitionID  int64
 	vchannel     string
+	splitTarget  string
+	splitHeader  *message.SplitTarget
 	wal          wal.WAL
 	// The following fields are preserved across retries to ensure the same segment
 	// configuration is used when rebuilding the message after a failed append.
@@ -104,6 +108,7 @@ func (w *segmentAllocWorker) doOnce() error {
 	// that would cause a panic if reused.
 	msg := message.NewCreateSegmentMessageBuilderV2().
 		WithVChannel(w.vchannel).
+		WithSplitTarget(w.splitHeader).
 		WithHeader(&message.CreateSegmentMessageHeader{
 			CollectionId:   w.collectionID,
 			PartitionId:    w.partitionID,

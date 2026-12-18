@@ -28,6 +28,9 @@ func TestWALSchemaSelectors(t *testing.T) {
 		channel := types.PChannelInfo{AccessMode: types.AccessModeRW}
 		mockey.Mock((*analyzerWALTest).Channel).To(func(*analyzerWALTest) types.PChannelInfo { return channel }).Build()
 		mockey.Mock((*schemaShardManager).GetWriteSchema).To(func(_ *schemaShardManager, collectionID int64, vchannel string) (*schemapb.CollectionSchema, error) {
+			if vchannel == "p_1v9" {
+				return nil, status.NewShardFenced("shard %s is retired", vchannel)
+			}
 			if collectionID == 2 {
 				require.Equal(t, "p_2v0", vchannel)
 				return nil, status.NewUnrecoverableError("collection does not exist")
@@ -81,6 +84,13 @@ func TestWALSchemaSelectors(t *testing.T) {
 			require.Error(t, err, tc.vchannel)
 			require.Equal(t, tc.terminal, status.AsStreamingError(err).IsUnrecoverable(), tc.vchannel)
 		}
+		req.Vchannel = "p_1v9"
+		_, err = w.GetCollectionSchema(context.Background(), req)
+		require.True(t, status.AsStreamingError(err).IsShardFenced())
+		req.Selector = &streamingpb.StreamingNodeGetCollectionSchemaRequest_CurrentWrite{CurrentWrite: true}
+		_, err = w.GetCollectionSchema(context.Background(), req)
+		require.True(t, status.AsStreamingError(err).IsShardFenced())
+		req.Selector = &streamingpb.StreamingNodeGetCollectionSchemaRequest_SchemaVersion{SchemaVersion: 1}
 		req.Vchannel = "p_1v0"
 		w.param.ShardManager = nil
 		resp, err = w.GetCollectionSchema(context.Background(), req)

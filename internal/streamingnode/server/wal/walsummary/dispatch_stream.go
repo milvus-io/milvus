@@ -399,6 +399,9 @@ func (s *dispatchSubscription) catchupPage() (bool, error) {
 			s.live = true
 			s.needsSyncUp = true
 			stream.mu.Unlock()
+			if ensure := stream.manager.cfg.EnsureFutureTransformCursor; ensure != nil {
+				return true, ensure(s.ctx, s.opt.VChannel, s.opt.StartAfterTimeTick)
+			}
 			return true, nil
 		} else {
 			delivery := s.delivery(nil, s.through)

@@ -17,6 +17,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/messageack"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitseed"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/idf"
@@ -33,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
@@ -255,6 +257,7 @@ func newRecoveryStorage(channel types.PChannelInfo, cp *utility.WALCheckpoint, o
 		Notifier:     rs,
 		FlushBarrier: rs.flushBarrier,
 	})
+	rs.broadcastAck.prepareSwitch = rs.prepareSwitchSeed
 	rs.setPersistenceAdmission(rs.persistence)
 	return rs
 }
@@ -267,6 +270,33 @@ func (rs *recoveryStorageImpl) setStaging(staging bool) {
 func (rs *recoveryStorageImpl) setPersistenceAdmission(admission *replica.PersistenceAdmission) {
 	rs.taskScheduler.admission = admission
 	rs.broadcastAck.setAdmission(admission)
+}
+
+// prepareSwitchSeed exports the source shard's IdempotencySeed after Stage 1
+// SwitchShardSplit commits on the source WAL, without blocking on residual tail
+// flush or L0 materialization.
+func (r *recoveryStorageImpl) prepareSwitchSeed(ctx context.Context, msg message.ImmutableMessage) error {
+	h := message.MustAsImmutableSwitchShardSplitMessageV2(msg).Header()
+	meta, err := r.writerCatalog.GetVChannelBase(ctx, r.channel.Name, msg.VChannel())
+	if err != nil {
+		return err
+	}
+	if metautil.IsRetiredSplitSource(meta) || meta.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED || meta.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_DROPPED {
+		return nil
+	}
+	module := r.vchannelManager.Module(msg.VChannel())
+	if module == nil && meta == nil {
+		return nil
+	}
+	split := meta.GetSplit()
+	if split.GetSplitTaskId() != h.SplitTaskId || split.GetSwitchTimeTick() == 0 {
+		r.notifyPersist()
+		return nodescheduler.ErrDelay
+	}
+	if split.SwitchTimeTick < msg.TimeTick() {
+		return nil
+	}
+	return splitseed.Export(ctx, resource.Resource().ChunkManager(), r.summaryManager, h.CollectionId, h.SplitTaskId, msg.VChannel(), split.SwitchTimeTick, idempotencyview.LoadRetentionConfig().TTL, meta.GetIdempotencySeedRef())
 }
 
 // recoveryStorageImpl is a component that manages the recovery info for the streaming service.
@@ -437,8 +467,9 @@ func (r *recoveryStorageImpl) newSummaryManager(runtime moduleapi.Runtime) (*wal
 		return nil, err
 	}
 	return walsummary.NewManager(walsummary.ManagerConfig{
-		PChannel: r.channel.Name,
-		Term:     r.channel.Term,
+		EnsureFutureTransformCursor: r.ensureQuietTargetTransformCursor,
+		PChannel:                    r.channel.Name,
+		Term:                        r.channel.Term,
 		Store: walsummary.NewStore(
 			resource.Resource().ChunkManager(),
 			r.channel.Name,

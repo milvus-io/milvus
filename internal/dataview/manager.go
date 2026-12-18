@@ -106,6 +106,7 @@ func WithRecoveryConcurrency(workers int) Option {
 }
 
 type Manager interface {
+	BeginSplitViewUpdate(collectionID int64) (base, next *viewpb.DataViewOfCollection, commit func() error, abort func(), err error)
 	api.DataViewPublisher
 	OnCreateCollection(ctx context.Context, event CreateCollectionDataViewEvent) (*viewpb.DataVersion, error)
 	OnBootstrapCollection(ctx context.Context, event BootstrapCollectionDataViewEvent) (*viewpb.DataVersion, error)
@@ -170,6 +171,9 @@ type LoadableSegment struct {
 	// Size is the insert_binlog_size statistic in bytes. A nonempty
 	// segment with no positive size uses the row-based estimate instead.
 	Size int64
+	// SplitTargetVchannel names the split child owning this segment while it
+	// was written on a splitting source shard.
+	SplitTargetVchannel string
 }
 
 type CreateCollectionDataViewEvent struct {
@@ -967,6 +971,7 @@ func (m *dataViewManager) collectionDataViewLocked(state *collectionState) *api.
 		nativeShard := &api.ShardDataView{
 			VChannel:                             shard.GetVchannel(),
 			RequiredStreamingVersion:             shard.GetRequiredStreamingVersion(),
+			SplitSource:                          proto.CloneOf(shard.GetSplitSource()),
 			GrowingTransformStartAfterTimetick:   shard.GetGrowingTransformStartAfterTimetick(),
 			CompactedTransformStartAfterTimetick: shard.GetCompactedTransformStartAfterTimetick(),
 			Partitions:                           make([]*api.PartitionDataView, 0, len(shard.GetPartitions())),
@@ -1097,18 +1102,18 @@ func (m *dataViewManager) PrepareFlush(ctx context.Context, event FlushDataViewE
 		noop := func() { once.Do(func() {}) }
 		return nil, noop, noop, nil
 	}
-
 	base := latestView(state)
 	next := canonicalDataViewClone(base)
 	if next == nil {
 		next = &viewpb.DataViewOfCollection{CollectionId: event.CollectionID}
 	}
 	version := nextDataVersion(base, dataViewAdvanceStreaming)
-	if err := addSegments(next, event.Segments, version.StreamingVersion); err != nil {
+	segments, growingStarts := remapDrainingSplitFlush(next, event)
+	if err := addSegments(next, segments, version.StreamingVersion); err != nil {
 		unlock()
 		return nil, nil, nil, err
 	}
-	if err := m.advanceTransformFrontiers(ctx, next, event.GrowingTransformStarts); err != nil {
+	if err := m.advanceTransformFrontiers(ctx, next, growingStarts); err != nil {
 		unlock()
 		return nil, nil, nil, err
 	}
@@ -1380,6 +1385,9 @@ func rebuildSegments(view *viewpb.DataViewOfCollection, segments []LoadableSegme
 	known := make(map[int64]int64)
 	knownStarts := make(map[int64]uint64)
 	for _, shard := range view.GetShards() {
+		if isStandbySplitShard(shard) {
+			continue
+		}
 		for _, partition := range shard.GetPartitions() {
 			for idx, segmentID := range partition.GetSegmentIds() {
 				known[segmentID] = partition.GetSegmentManifestVersions()[idx]
@@ -1388,6 +1396,9 @@ func rebuildSegments(view *viewpb.DataViewOfCollection, segments []LoadableSegme
 		}
 	}
 	for _, shard := range view.GetShards() {
+		if isStandbySplitShard(shard) {
+			continue
+		}
 		shard.Partitions = nil
 	}
 	for i := range segments {
@@ -1470,6 +1481,9 @@ type segmentSlot struct {
 func dataViewSegmentSlots(view *viewpb.DataViewOfCollection) map[int64]segmentSlot {
 	slots := make(map[int64]segmentSlot)
 	for _, shard := range view.GetShards() {
+		if isStandbySplitShard(shard) {
+			continue
+		}
 		for _, partition := range shard.GetPartitions() {
 			for idx, segmentID := range partition.GetSegmentIds() {
 				slots[segmentID] = segmentSlot{
