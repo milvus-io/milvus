@@ -378,11 +378,27 @@ enum AggregateOp {
   // mean, count and m2, m2 being the sum of squared deviations from the mean.
   m2 = 5;
   mean = 6;
+  percentile = 7;
+}
+
+// Value words preserve the ordering of the original integer or floating column.
+message PercentileTarget {
+  bytes group_key = 1;
+  repeated sint64 edges = 2;
+  // Collect original values between edges[i] and edges[i+1].
+  repeated bool collect_after = 3;
+}
+
+message PercentileScan {
+  uint32 buckets = 1;
+  repeated PercentileTarget targets = 2;
 }
 
 message Aggregate {
   AggregateOp op = 1;
   int64 field_id = 2;
+  schema.DataType input_type = 4;
+  PercentileScan percentile = 5;
 }
 
 // OrderByField specifies a single field for ORDER BY sorting
@@ -400,7 +416,23 @@ message QueryPlanNode {
   repeated Aggregate aggregates = 5;
   repeated OrderByField order_by_fields = 6;  // ORDER BY specifications
   optional QueryIteratorCursor query_iterator_cursor = 7;
+  // calc_distance: the whole distance spec in one message so the plan node
+  // does not accumulate one flat field per property. Absent when the
+  // calc_distance query param is not requested.
+  optional CalcDistanceSpec calc_distance = 8;
 };
+
+// CalcDistanceSpec carries the reference vector, metric, target field and
+// output naming for the distance column `query()` returns via the
+// `calc_distance` query param.
+message CalcDistanceSpec {
+  repeated bytes ref_vectors = 1;       // canonical encoding per ref_vector_type; v1: length 1
+  string metric_type = 2;               // distance metric
+  int64 vector_field_id = 3;            // target vector field
+  bool return_distance = 4;             // true when calc_distance is requested
+  string distance_output_name = 5;      // resolved output column name
+  schema.DataType ref_vector_type = 6;  // target field type, fixes ref_vectors encoding
+}
 
 message QueryIteratorCursor {
   optional int64 last_int_pk = 1;

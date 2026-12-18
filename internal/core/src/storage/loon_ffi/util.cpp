@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <atomic>
 #include <mutex>
 #include <regex>
 #include <cctype>
@@ -62,6 +63,7 @@ using json = nlohmann::json;
 namespace {
 std::mutex broker_policy_mutex;
 std::optional<std::unordered_set<std::string>> broker_allowed_endpoints;
+std::atomic<bool> server_identity_allowed{false};
 }  // namespace
 
 std::optional<int64_t>
@@ -459,6 +461,11 @@ CheckCredentialBrokerEndpoint(const std::string& endpoint) {
     return arrow::Status::OK();
 }
 
+void
+SetExternalServerIdentityAllowed(bool allowed) {
+    server_identity_allowed.store(allowed);
+}
+
 bool
 IsCredentialBrokerEndpoint(const std::string& endpoint) {
     auto normalized = NormalizeBrokerEndpoint(endpoint);
@@ -510,7 +517,6 @@ MakeStorageProperties(CStorageConfig config) {
     if (config.max_connections > 0) {
         (*properties)[PROPERTY_FS_MAX_CONNECTIONS] = config.max_connections;
     }
-    (*properties)[PROPERTY_FS_S3_USE_CRT] = false;
     (*properties)[PROPERTY_FS_S3_CRT_QUEUE_SIZES] =
         config.crt_queue_sizes > 0
             ? config.crt_queue_sizes
@@ -542,6 +548,17 @@ MakeStorageProperties(CStorageConfig config) {
     milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
         .ApplyArrowReaderConfig(*properties);
     return properties;
+}
+
+void
+SetReadBatchBytes(milvus_storage::api::Properties& properties, int64_t bytes) {
+    if (bytes > 0) {
+        // The storage property accepts at most 4 GiB.
+        milvus_storage::api::SetValue(
+            properties,
+            PROPERTY_READER_RECORD_BATCH_MAX_SIZE,
+            std::to_string(std::min<int64_t>(bytes, 4LL << 30)).c_str());
+    }
 }
 
 std::shared_ptr<milvus_storage::api::Properties>
@@ -595,12 +612,21 @@ MakeInternalProperties(
             result->erase(key);
         }
     }
-    (*result)[PROPERTY_FS_S3_USE_CRT] = false;
     if (!result->contains(PROPERTY_FS_S3_CRT_QUEUE_SIZES)) {
         (*result)[PROPERTY_FS_S3_CRT_QUEUE_SIZES] =
             milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
                 .GetS3CrtQueueSizes();
     }
+    return result;
+}
+
+std::shared_ptr<milvus_storage::api::Properties>
+MakeScanProperties(
+    const std::shared_ptr<const milvus_storage::api::Properties>& properties) {
+    auto result = MakeInternalProperties(properties);
+    result->try_emplace(PROPERTY_READER_PARQUET_PREBUFFER_LAZY, false);
+    result->try_emplace(PROPERTY_READER_ASYNC_TASK_SPLIT_STRATEGY,
+                        std::string("bytes"));
     return result;
 }
 
@@ -682,16 +708,15 @@ ExternalFsPropertyKey(const std::string& extfs_prefix,
 //
 // milvus-storage builds each external filesystem purely from its own
 // extfs.<name>.* keys (ExtractExternalFsProperties) — there is no fallback to
-// fs.*, and a missing key silently takes the library's built-in default. So
-// anything that is server-side capacity/tuning config rather than part of the
-// external source's identity has to be copied across explicitly, or it is a
-// no-op on every external read.
+// fs.*, and a missing key takes the library's default. Copy server-side
+// settings explicitly so they apply to external reads.
 //
 // These are deliberately NOT in kAllowedExtfsSpecKeys: they come from
 // milvus.yaml, not from a user-supplied external_spec.
 static const std::vector<const char*> kExtfsInheritedFsFields = {
     PROPERTY_FS_MAX_CONNECTIONS,
     PROPERTY_FS_S3_CRT_QUEUE_SIZES,
+    PROPERTY_FS_TLS_MIN_VERSION,
     // A blocked DFS endpoint is a property of the cluster's network, so
     // external Azure sources skip the Hierarchical Namespace check too.
     PROPERTY_FS_AZURE_FORCE_FLAT_NAMESPACE,
@@ -857,9 +882,6 @@ InjectExternalSpecProperties(
     std::string extfs_prefix = std::string(PROPERTY_EXTFS_PREFIX) +
                                std::to_string(collection_id) + ".";
 
-    // External origin filesystems retain the same SDK backend as internal I/O.
-    properties[extfs_prefix + "s3.use_crt"] = std::string("false");
-
     // Only set registered boolean defaults. Storage has no fs.anonymous key.
     for (const auto& [name, is_bool] : kExtfsFields) {
         if (is_bool && name != "anonymous") {
@@ -887,13 +909,12 @@ InjectExternalSpecProperties(
                                   max_rate_key.c_str(),
                                   std::to_string(iops_config.max_rate).c_str());
 
-    // Layer 0b: inherit process-level fs.* tuning. Position relative to the
+    // Layer 0b: inherit process-level fs.* settings. Position relative to the
     // later layers is arbitrary — none of these keys is in
     // kAllowedExtfsSpecKeys nor derived from the URI, so no other layer
     // writes them; it sits next to Layer 0 because both are defaults rather
     // than external-source-derived values.
-    // "0" is treated as unset, like the empty string: for every fs.* tunable
-    // inherited here, 0 means "producer did not set it" (the convention in
+    // For numeric tunables, "0" means "producer did not set it" (the convention in
     // ChunkManager.cpp, MinioChunkManager.cpp and the Go producer). Mirroring
     // it would be worse than not mirroring at all — before this key existed on
     // the extfs side, ExtractExternalFsProperties fell back to the library
@@ -1020,6 +1041,12 @@ InjectExternalSpecProperties(
                         if (val.empty()) {
                             continue;
                         }
+                        // External Tables read object storage only. Layer 1
+                        // already selected it.
+                        if (key == "storage_type" && val != "remote") {
+                            return arrow::Status::Invalid(
+                                "extfs.storage_type must be \"remote\"");
+                        }
                         if (key == "credential_endpoint" ||
                             key == "azure_credential_endpoint") {
                             ARROW_ASSIGN_OR_RAISE(auto endpoint,
@@ -1086,6 +1113,16 @@ InjectExternalSpecProperties(
     const bool use_iam =
         arrow::internal::AsciiEqualsCaseInsensitive(value("use_iam"), "true");
     const bool has_target = !value("gcp_target_service_account").empty();
+    // Without a Broker, use_iam, role_arn and a GCP target all read with this
+    // process's own cloud identity. Keep in sync with Go BrokerPolicy.Validate.
+    if (broker_endpoint.empty() &&
+        (use_iam || has_target || !value("role_arn").empty()) &&
+        !server_identity_allowed.load()) {
+        return arrow::Status::Invalid(
+            "extfs.use_iam=true, extfs.role_arn and "
+            "extfs.gcp_target_service_account require a credential broker "
+            "unless common.security.allowExternalTableServerIdentity is true");
+    }
     const auto validate_token_lifetime = [&](const char* mode) {
         const auto lifetime = value("load_frequency");
         if (lifetime.empty()) {
@@ -1369,7 +1406,6 @@ InjectExternalSpecProperties(
         ARROW_RETURN_NOT_OK(validate_token_lifetime("GCP Bearer credentials"));
     }
 
-    const bool origin_only = value("storage_type") == "local";
     for (const auto* key : {PROPERTY_FS_TALON_MODE,
                             PROPERTY_FS_TALON_OPEN_ONLY,
                             PROPERTY_FS_TALON_SMALL_READ_THRESHOLD,
@@ -1382,9 +1418,7 @@ InjectExternalSpecProperties(
                                      : key;
         const auto value = PropertyValueAsString(properties, source_key);
         const auto extfs_key = ExternalFsPropertyKey(extfs_prefix, key);
-        if (origin_only) {
-            properties.erase(extfs_key);
-        } else if (value.has_value()) {
+        if (value.has_value()) {
             properties[extfs_key] = *value;
         }
     }

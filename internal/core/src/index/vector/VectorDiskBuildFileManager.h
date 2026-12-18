@@ -108,6 +108,7 @@ class VectorDiskBuildFileManager final
 
     std::shared_ptr<storage::LocalDirectory> local_files_;
     mutable std::mutex mutex_;
+    mutable std::mutex loader_mutex_;
     std::vector<std::string> input_files_;
     std::unordered_map<std::string, VectorDiskArtifactFile> files_;
     std::unordered_map<std::string, size_t> open_outputs_;

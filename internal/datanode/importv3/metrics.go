@@ -29,11 +29,9 @@ const (
 
 	reshardBytesLogical = "logical"
 	reshardBytesWritten = "written"
-	reshardBytesSpill   = "spill"
 
 	reshardStageReadWait         = "read_wait"
 	reshardStageRoute            = "route"
-	reshardStageFlushBlock       = "flush_block"
 	reshardStageFlushWall        = "flush_wall"
 	reshardStagePrepareRead      = "prepare_read"
 	reshardStagePrepareNormalize = "prepare_normalize"
@@ -112,12 +110,10 @@ type ReshardRunObservation struct {
 	Rows         int64
 	LogicalBytes int64
 	WrittenBytes int64
-	SpillBytes   int64
 
-	ReadWait   time.Duration
-	RouteCost  time.Duration
-	FlushBlock time.Duration
-	FlushWall  time.Duration
+	ReadWait  time.Duration
+	RouteCost time.Duration
+	FlushWall time.Duration
 
 	PrepareRead      time.Duration
 	PrepareNormalize time.Duration
@@ -134,11 +130,9 @@ func (m *Metrics) ObserveReshardRun(o ReshardRunObservation) {
 	m.reshardRows.WithLabelValues().Add(float64(o.Rows))
 	m.reshardBytes.WithLabelValues(reshardBytesLogical).Add(float64(o.LogicalBytes))
 	m.reshardBytes.WithLabelValues(reshardBytesWritten).Add(float64(o.WrittenBytes))
-	m.reshardBytes.WithLabelValues(reshardBytesSpill).Add(float64(o.SpillBytes))
 
 	m.observeReshardStage(reshardStageReadWait, o.ReadWait)
 	m.observeReshardStage(reshardStageRoute, o.RouteCost)
-	m.observeReshardStage(reshardStageFlushBlock, o.FlushBlock)
 	m.observeReshardStage(reshardStageFlushWall, o.FlushWall)
 	m.observeReshardStage(reshardStagePrepareRead, o.PrepareRead)
 	m.observeReshardStage(reshardStagePrepareNormalize, o.PrepareNormalize)

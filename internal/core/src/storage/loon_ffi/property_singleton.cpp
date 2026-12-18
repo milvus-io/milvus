@@ -215,30 +215,6 @@ LoonFFIPropertiesSingleton::GetExternalIopsConfig() const {
     return external_iops_config_;
 }
 
-void
-LoonFFIPropertiesSingleton::SetIndexBuildReadWindow(int64_t window_bytes) {
-    index_build_read_window_bytes_.store(window_bytes,
-                                         std::memory_order_relaxed);
-}
-
-int64_t
-LoonFFIPropertiesSingleton::GetIndexBuildReadWindow() const {
-    return index_build_read_window_bytes_.load(std::memory_order_relaxed);
-}
-
-void
-LoonFFIPropertiesSingleton::ApplyIndexBuildReadWindow(
-    milvus_storage::api::Properties& properties) const {
-    auto window =
-        index_build_read_window_bytes_.load(std::memory_order_relaxed);
-    if (window <= 0) {
-        return;
-    }
-    milvus_storage::api::SetValue(properties,
-                                  PROPERTY_READER_RECORD_BATCH_MAX_SIZE,
-                                  std::to_string(window).c_str());
-}
-
 ArrowReaderLimits
 LoonFFIPropertiesSingleton::GetArrowReaderLimits() const {
     std::shared_lock cfg_lck(config_mutex_);

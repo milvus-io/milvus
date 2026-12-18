@@ -1286,7 +1286,7 @@ type requeryOperator struct {
 
 // requeryOutputFields is shared by Phase 1 dependency validation and field refill.
 // These internal dependencies do not change the final user output projection.
-func (t *SearchTask) requeryOutputFields() []string {
+func (t *SearchTask) requeryOutputFields() ([]string, error) {
 	outputFieldNames := typeutil.NewSet(t.translatedOutputFields...)
 	if t.GetIsAdvanced() && t.rerankMeta != nil {
 		outputFieldNames.Insert(t.rerankMeta.GetInputFieldNames()...)
@@ -1299,18 +1299,25 @@ func (t *SearchTask) requeryOutputFields() []string {
 	for _, orderByField := range t.orderByFields {
 		outputFieldNames.Insert(orderByField.OutputFieldName)
 	}
-	// Add highlight dynamic fields to requery output
 	if t.highlighter != nil {
-		highlightDynFields := t.highlighter.DynamicFieldNames()
-		if len(highlightDynFields) > 0 {
-			outputFieldNames.Insert(highlightDynFields...)
+		for _, id := range t.highlighter.FieldIDs() {
+			field, err := t.schema.SchemaHelper.GetFieldFromID(id)
+			if err != nil {
+				return nil, merr.WrapErrServiceInternalErr(err, "cannot resolve planned highlight field %d", id)
+			}
+			outputFieldNames.Insert(field.GetName())
 		}
+		outputFieldNames.Insert(t.highlighter.DynamicFieldNames()...)
 	}
-	return outputFieldNames.Collect()
+	return outputFieldNames.Collect(), nil
 }
 
 func newRequeryOperator(t *SearchTask, _ map[string]any) (operator, error) {
 	pkField, err := t.schema.GetPkField()
+	if err != nil {
+		return nil, err
+	}
+	outputFieldNames, err := t.requeryOutputFields()
 	if err != nil {
 		return nil, err
 	}
@@ -1326,7 +1333,7 @@ func newRequeryOperator(t *SearchTask, _ map[string]any) (operator, error) {
 		readSchema:         t.schema,
 		queryViewPlans:     t.queryViewPlans,
 		traceCtx:           t.TraceCtx(),
-		outputFieldNames:   t.requeryOutputFields(),
+		outputFieldNames:   outputFieldNames,
 		timestamp:          t.BeginTs(),
 		dbName:             dbName,
 		collectionName:     collectionName,

@@ -282,7 +282,7 @@ Grep accepts only `arguments`. `QueryScanBuildContext.QueryLimit` supplies the w
 
 Candidate retrieval retains all filter/MVCC candidates subject to its byte budget, without truncating at the Query limit. `function.grep.maxScanRows` is a soft threshold for text rows scanned per segment, checked between matching groups; the last group may exceed it. Matching groups are bounded by the read batch, `function.grep.batchSize`, and the remaining match quota. The threshold can therefore stop matching within an already-read batch. Zero disables the threshold. NGRAM-rejected rows and NULLs do not count; Probe scans count toward the same threshold. The threshold is an internal scan-loop guard; it does not add result metadata or change HasMoreResult. Stopping with unread candidates can produce incomplete results. No extra probe is performed to determine whether unread candidates actually match.
 
-Public computed output uses `QueryResults.fields_data`, identified by field name and aligned with ordinary result rows. Internal retrieve results keep computed columns in `computed_results`. Span endpoints use Int64.
+Public computed output uses `QueryResults.fields_data`, identified by field name and aligned with ordinary result rows. Each returned QueryScan export also appears once in `QueryResults.output_fields`, alongside ordinary output names and any returned PostProcess exports. Internal retrieve results keep computed columns in `computed_results`. Span endpoints use Int64.
 
 ### Six-stage Grep data flow
 

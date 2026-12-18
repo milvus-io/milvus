@@ -218,7 +218,7 @@ build manifest load tasks and projected-column specs
 ```
 
 The outer preparation call still waits for the batch before dispatching its
-translator-construction tasks. `PrepareManifestLoadTasks` is shared by the
+translator-construction tasks. `StageManifestLoadTasks` is shared by the
 regular and external-collection batch paths. It fetches size estimates once per
 column group from a prepared reader, avoiding an additional synchronous reader
 open solely for estimates. The translator retains the mode selected during
@@ -598,7 +598,7 @@ if measurements show that a window-level limit is insufficient.
 Explicitly setting both capacities to `0` removes both admission limits.
 When async loading is enabled, absent admission parameters default to a
 2 GiB transient byte budget
-and `10 * hardware.GetCPUNum()` slots. When async loading is disabled, absent
+and `20 * hardware.GetCPUNum()` slots. When async loading is disabled, absent
 parameters resolve to `0`, preserving the legacy unlimited admission behavior.
 Each explicitly configured value, including `0`, takes precedence independently
 of the switch. Negative values are normalized to the parameter's declared
@@ -772,7 +772,7 @@ remote record batches are not considered consumed until the final
 | `queryNode.segcore.load.fieldData.cellTargetSizeBytes` | `4194304` (4 MiB) | watched dynamically; applies to newly built cells | target average field-data cell size, independent of async reads and cache eviction |
 | `queryNode.segcore.load.fieldData.readWindowSizeBytes` | `16777216` (16 MiB) | watched dynamically; non-positive values fall back to 16 MiB | target loaded bytes per contiguous read window |
 | `queryNode.segcore.load.admission.transientBudgetBytes` | unset: `2 GiB` with async enabled, otherwise `0` | refreshable; explicit values override the switch | QueryNode admitted transient bytes across load paths |
-| `queryNode.segcore.load.admission.slots` | unset: `10 × CPUNUM` with async enabled, otherwise `0` | refreshable; explicit values override the switch | QueryNode admitted, unfinished load windows, batches, index stream slices, and async metadata preparation operations |
+| `queryNode.segcore.load.admission.slots` | unset: `20 × CPUNUM` with async enabled, otherwise `0` | refreshable; explicit values override the switch | QueryNode admitted, unfinished load windows, batches, index stream slices, and async metadata preparation operations |
 | `common.diskWriteNumThreads` | `CPUNUM` when unset | applied through disk-writer configuration | local mmap-finalization executor and write concurrency limit; explicit `0` disables both |
 
 All six `queryNode.segcore.load` parameters and `common.diskWriteNumThreads`
@@ -782,7 +782,7 @@ The previous `queryNode.segcore.storageV2` loading keys and `common` admission
 keys are removed without aliases; existing overrides must use the keys above.
 Async reads are enabled by default for supported loaders. Without explicit
 admission settings, QueryNode applies a 2 GiB transient-byte budget and
-10 × CPUNUM slots. The wider slot limit lets the byte budget govern more payload
+20 × CPUNUM slots. The wider slot limit lets the byte budget govern more payload
 loads while still bounding metadata operations that reserve slots without bytes.
 The executor worker default remains `min(CPUNUM, 16)`.
 
@@ -794,7 +794,7 @@ index loading is covered by the separate index design documents.
 
 Admission limits must be non-negative integers. Malformed strings, values outside
 int64, and negative values fall back to their declared defaults (2 GiB and
-10 × CPUNUM); a valid explicit zero still disables that limit. The async executor
+20 × CPUNUM); a valid explicit zero still disables that limit. The async executor
 size must be a positive int32, and invalid values restore its default.
 
 Disk writer configuration validates the mode and rate-limiter parameters before

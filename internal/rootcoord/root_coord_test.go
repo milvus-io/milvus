@@ -2019,6 +2019,7 @@ func TestRootCoord_ServerExist(t *testing.T) {
 }
 
 func TestRootCoord_AddFileResource(t *testing.T) {
+	const defaultMaxFileSize int64 = 256 * 1024 * 1024
 	oldRoot := Params.CommonCfg.FileResourceAllowedPath.SwapTempValue("/path")
 	t.Cleanup(func() { Params.CommonCfg.FileResourceAllowedPath.SwapTempValue(oldRoot) })
 	t.Run("not healthy", func(t *testing.T) {
@@ -2081,11 +2082,12 @@ func TestRootCoord_AddFileResource(t *testing.T) {
 		assert.NotEqual(t, commonpb.ErrorCode_Success, resp.GetErrorCode())
 	})
 
-	t.Run("zero size limit uses safe default", func(t *testing.T) {
+	t.Run("zero size limit accepts files above the default", func(t *testing.T) {
 		Params.Save(Params.CommonCfg.FileResourceMaxFileSize.Key, "0")
 		defer Params.Reset(Params.CommonCfg.FileResourceMaxFileSize.Key)
 
 		storageMock := mock_storage.NewMockChunkManager(t)
+		storageMock.EXPECT().Size(mock.Anything, "/path/to/file").Return(defaultMaxFileSize+1, nil).Once()
 
 		tsoAllocator := newMockTsoAllocator()
 		tsoAllocator.GenerateTSOF = func(count uint32) (uint64, error) {
@@ -2105,12 +2107,9 @@ func TestRootCoord_AddFileResource(t *testing.T) {
 		assert.Equal(t, commonpb.ErrorCode_Success, resp.GetErrorCode())
 	})
 
-	t.Run("file size at limit", func(t *testing.T) {
-		Params.Save(Params.CommonCfg.FileResourceMaxFileSize.Key, "100")
-		defer Params.Reset(Params.CommonCfg.FileResourceMaxFileSize.Key)
-
+	t.Run("file size at default limit", func(t *testing.T) {
 		storageMock := mock_storage.NewMockChunkManager(t)
-		storageMock.EXPECT().Size(mock.Anything, mock.Anything).Return(int64(100), nil)
+		storageMock.EXPECT().Size(mock.Anything, mock.Anything).Return(defaultMaxFileSize, nil)
 
 		tsoAllocator := newMockTsoAllocator()
 		tsoAllocator.GenerateTSOF = func(count uint32) (uint64, error) {
@@ -2131,12 +2130,9 @@ func TestRootCoord_AddFileResource(t *testing.T) {
 		assert.Equal(t, commonpb.ErrorCode_Success, resp.GetErrorCode())
 	})
 
-	t.Run("file size exceeds limit", func(t *testing.T) {
-		Params.Save(Params.CommonCfg.FileResourceMaxFileSize.Key, "100")
-		defer Params.Reset(Params.CommonCfg.FileResourceMaxFileSize.Key)
-
+	t.Run("file size exceeds default limit", func(t *testing.T) {
 		storageMock := mock_storage.NewMockChunkManager(t)
-		storageMock.EXPECT().Size(mock.Anything, mock.Anything).Return(int64(101), nil)
+		storageMock.EXPECT().Size(mock.Anything, mock.Anything).Return(defaultMaxFileSize+1, nil)
 
 		meta := mockrootcoord.NewIMetaTable(t)
 		meta.EXPECT().FindFileResource(mock.Anything, mock.Anything).Return(nil)
@@ -2225,7 +2221,7 @@ func TestRootCoord_AddFileResource(t *testing.T) {
 	})
 
 	t.Run("negative file size", func(t *testing.T) {
-		Params.Save(Params.CommonCfg.FileResourceMaxFileSize.Key, "100")
+		Params.Save(Params.CommonCfg.FileResourceMaxFileSize.Key, "0")
 		defer Params.Reset(Params.CommonCfg.FileResourceMaxFileSize.Key)
 
 		storageMock := mock_storage.NewMockChunkManager(t)

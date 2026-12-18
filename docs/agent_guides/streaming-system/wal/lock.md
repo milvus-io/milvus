@@ -35,6 +35,14 @@ Guards release in LIFO order (`RowLock` -> `PKIndexGuard` -> WAL locks) after
 the downstream append returns.
 ## Local flush and replication
 
+With partial-update CAS enabled, the lock interceptor also acquires local row
+locks before TimeTick allocation. A standalone CAS Upsert locks the union of
+inserted and explicit delete PKs exclusively. Its proof and write set belong to
+one append attempt. Locks remain held through CAS validation, durable append,
+PK-version publication and TimeTick ACK/MVCC completion; redo releases them and
+repeats admission. Replicated messages bypass this local row-lock hook. See
+[CAS autocommit Upsert](../../../design-docs/design_docs/wal/partial_update_autocommit.md).
+
 Every successfully appended exclusive operation aborts transactions in its lock
 scope, regardless of their local or replicated origin. `DoAppend` explicitly
 cleans up transactions after append succeeds, then its deferred unlock releases

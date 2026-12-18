@@ -8,65 +8,111 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-// submitWork enqueues an already executable batch. The release callback owns
-// the stage inputs through physical completion (including cancellation).
-func submitWork[T any](r *stageRequest, s *SQScheduler, h *SQHandle, continuation, gpu bool, visit func(context.Context, int) error, result func() T, release func()) (*Future[T], error) {
-	r.gpu, r.continuation, r.release = gpu, continuation, release
-	r.visit = visit
-	stages, err := s.submitBatch(h, []*stageRequest{r})
-	if err != nil {
-		if release != nil {
-			release()
-		}
+// The handle owns one current stage per branch. Workers share the stage
+// barrier but each visit owns a separate input and output position.
+type stageRequest struct {
+	queuePosition
+	owner       *SQHandle
+	branch      int
+	ctx         context.Context
+	op          string
+	gpu         bool
+	search      *scheduledSearch
+	entries     []*stageTask
+	active      int
+	visit       func(context.Context, int) error
+	completed   atomic.Int64
+	next        func() (*stageRequest, error)
+	successor   *stageRequest
+	release     func()
+	enqueued    time.Time
+	maxWait     time.Duration
+	observation SQObservation
+}
+
+func submitExecution[T any](h *SQHandle, requests []*stageRequest, result func() T) (*Future[T], error) {
+	if err := h.submit(requests); err != nil {
 		return nil, err
 	}
-	return &Future[T]{stage: stages[0], result: result}, nil
+	return &Future[T]{execution: h.run, result: result}, nil
 }
 
-// finishAfterVisits runs assembly on the last successful worker while it still
-// holds a slot. No worker waits for another segment.
-func finishAfterVisits(count int, visit func(context.Context, int) error, finish func(context.Context) error) func(context.Context, int) error {
-	var remaining atomic.Int64
-	remaining.Store(int64(count))
-	return func(ctx context.Context, index int) error {
-		if err := visit(ctx, index); err != nil {
+// Publish all branches together. Only Poll can install their successors.
+func (h *SQHandle) submit(requests []*stageRequest) error {
+	s := h.scheduler
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := context.Cause(h.ctx); err != nil {
+		return err
+	}
+	if h.run != nil || len(requests) == 0 {
+		return invalidStage()
+	}
+	now := time.Now()
+	if deadline, ok := h.ctx.Deadline(); ok && !now.Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	expires := queueDeadline(h.admissionDeadline, now)
+	// A mixed handle can start on a CPU slot even when the GPU is full.
+	var admission *admissionQueue
+	for _, r := range requests {
+		if len(r.entries) == 0 {
+			continue
+		}
+		if !r.gpu {
+			admission = &s.cpuAdmission
+			break
+		}
+		admission = &s.gpuAdmission
+	}
+	if admission != nil {
+		if err := admission.admit(h, now, expires); err != nil {
 			return err
 		}
-		if remaining.Add(-1) == 0 {
-			return finish(ctx)
+	}
+	s.sequence++
+	h.rank = s.sequence
+	h.run = &handleExecution{done: make(chan struct{}), remaining: len(requests)}
+	h.run.stopCancel = context.AfterFunc(h.ctx, h.notify)
+	h.stages = make([]*stageRequest, len(requests))
+	for i, r := range requests {
+		r.owner, r.branch, r.enqueued = h, i, now
+		if len(r.entries) == 0 {
+			h.retireLocked(r)
+			h.run.remaining--
+			continue
 		}
+		h.stages[i] = r
+		h.initialPending += len(r.entries)
+		s.queue.push(r)
+	}
+	if h.run.remaining == 0 {
+		h.finishLocked()
 		return nil
 	}
+	h.run.waitingSince = now
+	if !expires.IsZero() {
+		h.queueExpires = expires
+		h.queueTimer = time.AfterFunc(time.Until(expires), h.notify)
+	}
+	s.observeDepth()
+	s.changed.Signal()
+	return nil
 }
 
-// Publish the logical result as soon as its owner can proceed. Physical
-// scans terminate independently and keep every member's inputs until then.
-func (r *stageRequest) publish() {
-	out := r.result
-	if out == nil {
-		return
+func (r *stageRequest) then(next func() *stageRequest) {
+	r.next = func() (*stageRequest, error) { return next(), nil }
+}
+
+// The last successful visitor builds successors outside scheduler.mu.
+// Publication waits until all visitors have reported back under the lock.
+func (r *stageRequest) prepareSuccessor() error {
+	if r.next != nil && r.completed.Add(1) == int64(len(r.entries)) {
+		var err error
+		r.successor, err = r.next()
+		return err
 	}
-	r.result = nil
-	if r.err != nil {
-		r.owner.Fail(r.err)
-	}
-	out.err = context.Cause(r.owner.ctx)
-	out.observation = r.observation
-	if r.active > 0 {
-		now := time.Now()
-		for _, e := range r.entries {
-			if e.running != nil && !e.started.IsZero() {
-				out.observation.ExecutionDuration += now.Sub(e.started)
-			}
-		}
-	}
-	close(out.done)
-	if r.owner.stageReady != nil {
-		select {
-		case r.owner.stageReady <- struct{}{}:
-		default:
-		}
-	}
+	return nil
 }
 
 func invalidStage() error { return merr.WrapErrServiceInternalMsg("invalid query stage input") }

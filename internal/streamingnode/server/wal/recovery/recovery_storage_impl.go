@@ -381,12 +381,13 @@ func (r *recoveryStorageImpl) initRecoveryModules(
 	)
 	// The temporary L0 consumer rebuilds retained Delete handles from WAL replay.
 	config := vchannel.PChannelManagerConfig{
-		PChannel:         r.channel.Name,
-		VChannelMetas:    vchannels,
-		Segments:         segments,
-		Runtime:          moduleRuntime,
-		Logger:           r.Logger(),
-		SegmentLifecycle: segment.NewSegmentLifecycleWriter(coord, paramtable.GetNodeID()),
+		InitialObservedTimeTick: r.checkpoint.TimeTick,
+		PChannel:                r.channel.Name,
+		VChannelMetas:           vchannels,
+		Segments:                segments,
+		Runtime:                 moduleRuntime,
+		Logger:                  r.Logger(),
+		SegmentLifecycle:        segment.NewSegmentLifecycleWriter(coord, paramtable.GetNodeID()),
 		SegmentPackWriter: segment.NewBulkPackWriter(
 			resource.Resource().ChunkManager(),
 			idalloc.NewMAllocator(resource.Resource().IDAllocator()),
@@ -750,11 +751,13 @@ func (r *recoveryStorageImpl) observeModulesMessage(
 	// resource events. Keep Tracker/Summary coverage without a shard-wide fanout.
 	msg := retained.Message()
 	if msg.MessageType() == message.MessageTypeTimeTick {
+		r.vchannelManager.ObserveProgress(msg.TimeTick())
 		return nil
 	}
 	// Old WALs may contain empty transactions. They have no resource or query
 	// effects, but their Summary/AckTracker progress must still be consumed.
 	if msg.MessageType() == message.MessageTypeTxn && message.AsImmutableTxnMessage(msg).Size() == 0 {
+		r.vchannelManager.ObserveProgress(msg.TimeTick())
 		return nil
 	}
 	// RecoveryBarrier and persisted MVCCBarrier still retain their complete-prefix

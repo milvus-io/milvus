@@ -18,16 +18,12 @@ package msgstream
 
 import (
 	"fmt"
-	"path/filepath"
-	"strconv"
 
 	"github.com/apache/pulsar-client-go/pulsaradmin/pkg/admin"
 	"github.com/apache/pulsar-client-go/pulsaradmin/pkg/admin/config"
 	"github.com/confluentinc/confluent-kafka-go/kafka"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	pcommon "github.com/milvus-io/milvus/pkg/v3/common"
-	"github.com/milvus-io/milvus/pkg/v3/mq/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -113,20 +109,6 @@ func KafkaHealthCheck(clusterStatus *pcommon.MQClusterStatus) {
 	clusterStatus.Members = healthList
 }
 
-func GetPorperties(msg TsMsg) map[string]string {
-	properties := map[string]string{}
-	properties[common.ChannelTypeKey] = msg.VChannel()
-	properties[common.MsgTypeKey] = msg.Type().String()
-	properties[common.MsgIdTypeKey] = strconv.FormatInt(msg.ID(), 10)
-	properties[common.CollectionIDTypeKey] = strconv.FormatInt(msg.CollID(), 10)
-	msgBase, ok := msg.(interface{ GetBase() *commonpb.MsgBase })
-	if ok {
-		properties[common.TimestampTypeKey] = strconv.FormatUint(msgBase.GetBase().GetTimestamp(), 10)
-	}
-
-	return properties
-}
-
 func kafkaHealthConfig(config *paramtable.KafkaConfig) kafka.ConfigMap {
 	kafkaConfig := kafka.ConfigMap{
 		"bootstrap.servers":        config.Address.GetValue(),
@@ -178,22 +160,4 @@ func newPulsarAdminClient(address, authPlugin, authParams string) (admin.Client,
 	}
 
 	return adminClient, nil
-}
-
-func GetTsMsgFromConsumerMsg(unmarshalDispatcher UnmarshalDispatcher, msg common.Message) (TsMsg, error) {
-	msgType, err := common.GetMsgType(msg)
-	if err != nil {
-		return nil, err
-	}
-	tsMsg, err := unmarshalDispatcher.Unmarshal(msg.Payload(), msgType)
-	if err != nil {
-		return nil, merr.WrapErrDataIntegrity(err, "failed to unmarshal tsMsg")
-	}
-
-	tsMsg.SetPosition(&MsgPosition{
-		ChannelName: filepath.Base(msg.Topic()),
-		MsgID:       msg.ID().Serialize(),
-	})
-
-	return tsMsg, nil
 }

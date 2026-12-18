@@ -29,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/proxy/reqregistry"
+	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -47,7 +48,7 @@ func TestOperatorCancelWhileWaitingForAutoLoad(t *testing.T) {
 	hybrid := mockey.Mock((*Proxy).hybridSearch).Return(
 		&milvuspb.SearchResults{Status: merr.Status(merr.ErrCollectionNotLoaded)}, false, false, nil).Build()
 	query := mockey.Mock((*Proxy).executeQuery).Return(
-		&milvuspb.QueryResults{Status: merr.Status(merr.ErrCollectionNotLoaded)}, int64(0), nil).Build()
+		&milvuspb.QueryResults{Status: merr.Status(merr.ErrCollectionNotLoaded)}, querymeter.ReadBytes{}, nil).Build()
 	t.Cleanup(func() {
 		search.UnPatch()
 		hybrid.UnPatch()
@@ -122,7 +123,7 @@ func TestExecuteDQLChildCompletionKeepsParentCancelable(t *testing.T) {
 	enableAutoLoad(t)
 	oldRateCol := rateCol
 	t.Cleanup(func() { rateCol = oldRateCol })
-	search := mockey.Mock((*Proxy).search).To(func(*Proxy, context.Context, *milvuspb.SearchRequest, bool, bool, bool) (*milvuspb.SearchResults, bool, bool, bool, error) {
+	search := mockey.Mock((*Proxy).search).To(func(*Proxy, context.Context, *milvuspb.SearchRequest, requestUsage, bool, bool, bool) (*milvuspb.SearchResults, bool, bool, bool, error) {
 		return &milvuspb.SearchResults{Status: merr.Status(merr.ErrCollectionNotLoaded)}, false, false, false, nil
 	}).Build()
 	t.Cleanup(func() { search.UnPatch() })

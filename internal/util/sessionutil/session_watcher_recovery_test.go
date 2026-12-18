@@ -61,8 +61,12 @@ func TestSessionWatcher_LeaderChangedRecovery(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	stub := &recoveringSessionEtcd{
-		getErrors: []error{rpctypes.ErrLeaderChanged, status.Error(codes.DeadlineExceeded, "snapshot timed out")},
-		events:    make(chan clientv3.WatchResponse),
+		getErrors: []error{
+			rpctypes.ErrLeaderChanged,
+			status.Error(codes.DeadlineExceeded, "snapshot timed out"),
+			status.Error(codes.Unknown, context.DeadlineExceeded.Error()),
+		},
+		events: make(chan clientv3.WatchResponse),
 	}
 	cli := clientv3.NewCtxClient(ctx)
 	cli.KV, cli.Watcher = stub, stub
@@ -81,7 +85,7 @@ func TestSessionWatcher_LeaderChangedRecovery(t *testing.T) {
 		},
 	}
 	require.NoError(t, w.handleWatchErr(rpctypes.ErrLeaderChanged))
-	require.Equal(t, 3, stub.getCalls)
+	require.Equal(t, 4, stub.getCalls)
 	require.True(t, rewatched)
 	require.EqualValues(t, 20, stub.revision)
 	require.Equal(t, clientv3.WatchChan(stub.events), w.rch)
@@ -92,7 +96,7 @@ func TestSessionWatcher_LeaderChangedRecovery(t *testing.T) {
 	}
 
 	require.ErrorIs(t, w.handleWatchErr(rpctypes.ErrPermissionDenied), rpctypes.ErrPermissionDenied)
-	require.Equal(t, 3, stub.getCalls, "permission denied must not retry")
+	require.Equal(t, 4, stub.getCalls, "permission denied must not retry")
 	_, open := <-w.eventCh
 	require.False(t, open)
 }

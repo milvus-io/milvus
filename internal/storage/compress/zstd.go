@@ -22,6 +22,7 @@ package compress
 import (
 	"io"
 	"sync"
+	"sync/atomic"
 
 	"github.com/apache/arrow/go/v17/parquet/compress"
 	"github.com/klauspost/compress/zstd"
@@ -31,6 +32,20 @@ import (
 )
 
 type zstdCodec struct{}
+
+// Parquet calls EncodeLevel once per page. Concurrent writers borrow
+// separate encoders and reuse their workspaces across pages.
+type pageEncoder struct {
+	*zstd.Encoder
+	level zstd.EncoderLevel
+}
+
+// A writer may resume on a different P after each batch. Keep the last
+// workspace accessible across Ps. Concurrent writers borrow from the pool.
+var (
+	lastPageEncoder atomic.Pointer[pageEncoder]
+	pageEncoders    sync.Pool
+)
 
 type zstdcloser struct {
 	*zstd.Decoder
@@ -94,13 +109,29 @@ func (z zstdCodec) Encode(dst, src []byte) []byte {
 	return getencoder().EncodeAll(src, dst[:0])
 }
 
-func (z zstdCodec) EncodeLevel(dst, src []byte, level int) []byte {
+func (zstdCodec) EncodeLevel(dst, src []byte, level int) []byte {
 	compressLevel := zstd.EncoderLevelFromZstd(level)
 	if level == compress.DefaultCompressionLevel {
 		compressLevel = zstd.SpeedDefault
 	}
-	enc, _ := zstd.NewWriter(nil, zstd.WithZeroFrames(true), zstd.WithEncoderLevel(compressLevel), zstd.WithEncoderConcurrency(z.getConcurrency()))
-	return enc.EncodeAll(src, dst[:0])
+	enc := lastPageEncoder.Swap(nil)
+	if enc == nil {
+		enc, _ = pageEncoders.Get().(*pageEncoder)
+	}
+	if enc == nil || enc.level != compressLevel {
+		// Each borrower calls EncodeAll synchronously, so one workspace is enough.
+		writer, err := zstd.NewWriter(nil, zstd.WithZeroFrames(true), zstd.WithEncoderLevel(compressLevel),
+			zstd.WithEncoderConcurrency(1), zstd.WithLowerEncoderMem(true))
+		if err != nil {
+			panic(err)
+		}
+		enc = &pageEncoder{Encoder: writer, level: compressLevel}
+	}
+	out := enc.EncodeAll(src, dst[:0])
+	if !lastPageEncoder.CompareAndSwap(nil, enc) {
+		pageEncoders.Put(enc)
+	}
+	return out
 }
 
 // from zstd.h, ZSTD_COMPRESSBOUND
@@ -112,7 +143,7 @@ func (zstdCodec) CompressBound(len int64) int64 {
 	return len + (len >> 8) + extra
 }
 
-// getConcurrency returns the concurrency for zstd compression.
+// getConcurrency returns the concurrency for streaming compression.
 func (zstdCodec) getConcurrency() int {
 	// Every concurrent zstd compress thread will use additional memory, for double fast, 8MB is required.
 	// So on a 8-core machine, we will use 64MB memory for zstd compression.

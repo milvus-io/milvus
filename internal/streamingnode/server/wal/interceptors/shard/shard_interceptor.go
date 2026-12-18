@@ -604,6 +604,9 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 	if err != nil {
 		return nil, insertOrUpsertMetadataError(err)
 	}
+	if err := interceptors.ValidatePreShardWrite(ctx, msg); err != nil {
+		return nil, err
+	}
 	schema := impl.shardManager.GetCollectionSchemaSnapshot(collectionID)
 	if schema == nil {
 		return nil, status.NewUnrecoverableError("collection %d schema not found", collectionID)

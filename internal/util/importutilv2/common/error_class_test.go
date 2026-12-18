@@ -34,6 +34,13 @@ import (
 // input data, and retry.Do aborts on InputError -- so the IO code has to survive
 // the wrap, including when the decoder wraps it first.
 func TestWrapDecodeErr(t *testing.T) {
+	t.Run("keeps a canceled range read", func(t *testing.T) {
+		for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
+			err := WrapDecodeErr(errors.Wrap(cause, "parquet: footer"), "read parquet footer failed")
+			require.ErrorIs(t, err, cause)
+		}
+	})
+
 	t.Run("keeps a typed IO cause", func(t *testing.T) {
 		cause := merr.WrapErrIoFailed("a.parquet", errors.New("connection reset"))
 		got := WrapDecodeErr(cause, "read parquet footer failed")
@@ -49,6 +56,16 @@ func TestWrapDecodeErr(t *testing.T) {
 		got := WrapDecodeErr(cause, "read parquet footer failed")
 
 		assert.Equal(t, merr.Code(merr.ErrIoTooManyRequests), merr.Code(got))
+	})
+
+	t.Run("keeps ErrServiceUnavailable for transient 5xx or STS faults", func(t *testing.T) {
+		cause := errors.Wrap(merr.WrapErrServiceUnavailableMsg("aliyun STS network error: timeout"), "parquet: could not read footer")
+		got := WrapDecodeErr(cause, "read parquet footer failed")
+
+		assert.Equal(t, merr.Code(merr.ErrServiceUnavailable), merr.Code(got))
+		assert.NotEqual(t, merr.Code(merr.ErrImportFailed), merr.Code(got))
+		assert.True(t, merr.IsRetryableErr(got))
+		assert.False(t, IsTerminalImportV3Err(got))
 	})
 
 	t.Run("a real decode failure stays input", func(t *testing.T) {

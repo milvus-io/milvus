@@ -26,6 +26,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/exprutil"
+	"github.com/milvus-io/milvus/internal/util/function/chain"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/util/queryutil"
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
@@ -81,6 +82,7 @@ type QueryTask struct {
 	userOutputFields       []string
 	userDynamicFields      []string
 	userAggregates         []agg.AggregateBase
+	postProcessPlan        *chain.QueryPostProcessPlan // Proxy-local; never serialized to QueryNode.
 
 	resultBuf *typeutil.ConcurrentSet[*internalpb.RetrieveResults]
 
@@ -115,7 +117,7 @@ type QueryTask struct {
 	resolvedTimezoneStr  string
 	storageCost          segcore.StorageCost
 	readUsage            *internalpb.QueryReadUsage
-	usageBytes           int64
+	usageBytes           querymeter.ReadBytes
 	aggregationFieldMap  *agg.AggregationFieldMap
 }
 
@@ -192,8 +194,8 @@ func (t *QueryTask) StorageCost() segcore.StorageCost {
 	return t.storageCost
 }
 
-// UsageBytes returns the chargeable bytes for the completed Query.
-func (t *QueryTask) UsageBytes() int64 {
+// UsageBytes returns the queried and returned bytes for the completed Query.
+func (t *QueryTask) UsageBytes() querymeter.ReadBytes {
 	return t.usageBytes
 }
 
@@ -239,6 +241,7 @@ type queryParams struct {
 	orderByFields       []string // NEW: ORDER BY field specifications (e.g., "price:desc")
 	extractTimeFields   []string
 	queryIteratorCursor *planpb.QueryIteratorCursor
+	calcDistance        *calcDistanceSpec
 }
 
 func isSupportedGroupByFieldType(dt schemapb.DataType) bool {
@@ -574,6 +577,11 @@ func parseQueryParams(queryParamsPair []*commonpb.KeyValuePair, largeTopKEnabled
 		return nil, err
 	}
 
+	calcDistance, err := parseCalcDistance(queryParamsPair)
+	if err != nil {
+		return nil, err
+	}
+
 	return &queryParams{
 		limit:               limit,
 		offset:              offset,
@@ -584,6 +592,7 @@ func parseQueryParams(queryParamsPair []*commonpb.KeyValuePair, largeTopKEnabled
 		orderByFields:       orderByFields,
 		queryIteratorCursor: queryIteratorCursor,
 		extractTimeFields:   extractTimeFields,
+		calcDistance:        calcDistance,
 	}, nil
 }
 
@@ -722,6 +731,43 @@ func (t *QueryTask) createPlanArgs(ctx context.Context, visitorArgs *planparserv
 	// Also populate on RetrieveRequest so QN/Delegator can read directly
 	// without re-parsing serialized_expr_plan.
 	t.OrderByFields = orderByFields
+	if agg.HasPercentile(t.Aggregates) {
+		if t.viewQueryClient == nil {
+			return merr.Wrap(merr.ErrServiceUnimplemented, "percentile requires QueryView")
+		}
+		bucketOverrides := make(map[int64]uint32)
+		for _, aggregate := range t.userAggregates {
+			p, ok := aggregate.(*agg.PercentileAggregate)
+			if !ok || p.Buckets == 0 {
+				continue
+			}
+			if previous := bucketOverrides[p.FieldID()]; previous != 0 && previous != p.Buckets {
+				return merr.WrapErrParameterInvalidMsg("percentile expressions on the same field must use the same bucket count (got %d and %d at %s)", previous, p.Buckets, p.OriginalName())
+			}
+			bucketOverrides[p.FieldID()] = p.Buckets
+		}
+		defaultBuckets := paramtable.Get().CommonCfg.PercentileBuckets.GetAsInt()
+		for _, a := range t.Aggregates {
+			if a.Op != planpb.AggregateOp_percentile {
+				continue
+			}
+			buckets := bucketOverrides[a.GetFieldId()]
+			if buckets == 0 {
+				if defaultBuckets < 1 || defaultBuckets > planparserv2.MaxPercentileBuckets {
+					return merr.WrapErrServiceInternalMsg("configured percentile bucket count must be between 1 and %d", planparserv2.MaxPercentileBuckets)
+				}
+				buckets = uint32(defaultBuckets)
+			}
+			a.Percentile = &planpb.PercentileScan{Buckets: buckets}
+		}
+		if t.plan.GetQuery().GetPredicates().GetRandomSampleExpr() != nil && agg.HasExactPercentile(t.userAggregates) {
+			return merr.WrapErrParameterInvalidMsg("random_sample is not supported with exact percentile")
+		}
+
+		if t.queryParams.isIterator {
+			return merr.WrapErrParameterInvalidMsg("percentile is not supported by Query iterator")
+		}
+	}
 
 	hasAgg := len(t.GroupByFieldIds) > 0 || len(t.Aggregates) > 0
 	// parse output field ids
@@ -765,31 +811,28 @@ func (t *QueryTask) hasCountStar() bool {
 }
 
 func (t *QueryTask) CanSkipAllocTimestamp() bool {
-	var consistencyLevel commonpb.ConsistencyLevel
-	useDefaultConsistency := t.request.GetUseDefaultConsistency()
-	if !useDefaultConsistency {
-		// legacy SDK & resultful behavior
-		if t.request.GetConsistencyLevel() == commonpb.ConsistencyLevel_Strong && t.request.GetGuaranteeTimestamp() > 0 {
-			return true
-		}
-		consistencyLevel = t.request.GetConsistencyLevel()
-	} else {
-		collID, err := t.GetMetaCache().GetCollectionID(context.Background(), t.request.GetDbName(), t.request.GetCollectionName())
-		if err != nil { // err is not nil if collection not exists
-			mlog.Warn(t.ctx, "query task get collectionID failed, can't skip alloc timestamp",
-				mlog.String("collectionName", t.request.GetCollectionName()), mlog.Err(err))
-			return false
-		}
-
-		collectionInfo, err2 := t.GetMetaCache().GetCollectionInfo(context.Background(), t.request.GetDbName(), t.request.GetCollectionName(), collID)
-		if err2 != nil {
-			mlog.Warn(t.ctx, "query task get collection info failed, can't skip alloc timestamp",
-				mlog.String("collectionName", t.request.GetCollectionName()), mlog.Err(err))
-			return false
-		}
-		consistencyLevel = collectionInfo.ConsistencyLevel
+	if t.reQuery {
+		return true
 	}
-	return consistencyLevel != commonpb.ConsistencyLevel_Strong
+	guarantee := t.request.GetGuaranteeTimestamp()
+	if isQueryIteratorRequest(t.request) {
+		// Only the first iterator page uses BeginTs as its fixed BarrierMVCC.
+		return guarantee != 0
+	}
+	if guarantee != 0 && !t.request.GetUseDefaultConsistency() {
+		return true
+	}
+	return canSkipTimestampForTTL(t.ctx, t.GetMetaCache(), t.request)
+}
+
+func isQueryIteratorRequest(req *milvuspb.QueryRequest) bool {
+	value, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(IteratorField, req.GetQueryParams())
+	if !ok {
+		return false
+	}
+	// parseQueryParams validates malformed values during PreExecute.
+	iterator, _ := strconv.ParseBool(value)
+	return iterator
 }
 
 // featureSink is where this task's feature hooks mark, or nil when the task
@@ -977,6 +1020,13 @@ func (t *QueryTask) PreExecute(ctx context.Context) error {
 		}
 	}
 
+	// calc_distance: resolve the spec into the plan before the expr plan is
+	// serialized below. Runs after GetPartitionIDs so the internal
+	// reference-vector query reuses t.PartitionIDs.
+	if err := t.prepareCalcDistance(ctx); err != nil {
+		return err
+	}
+
 	// count(*) without GROUP BY is a single-value result, pagination is meaningless.
 	// But count(*) with GROUP BY + limit is valid (limits the number of groups returned).
 	if t.hasCountStar() && t.queryParams.limit != typeutil.Unlimited && len(t.GetGroupByFieldIds()) == 0 {
@@ -1099,7 +1149,9 @@ func (t *QueryTask) Execute(ctx context.Context) error {
 func (t *QueryTask) executeByQueryView(ctx context.Context) error {
 	legacy := t.viewQueryClient.Legacy()
 	// Refresh applies to new requests, not retries. Retained-plan requery stays on Batch.
-	enableReduceStream := !t.GetCollectQueryReadUsage() && t.queryViewPlans == nil && paramtable.Get().ProxyCfg.EnableReduceStream.GetAsBool()
+	// Percentile also needs Batch in the first round to retain its per-shard summaries and plans.
+	enableReduceStream := !t.GetCollectQueryReadUsage() && t.queryViewPlans == nil && !agg.HasPercentile(t.Aggregates) &&
+		paramtable.Get().ProxyCfg.EnableReduceStream.GetAsBool()
 	reduceStreamChunkBytes := paramtable.Get().ProxyCfg.ReduceStreamChunkBytes.GetAsInt()
 	request := &queryclient.LegacyQueryRequest{
 		Req: t.RetrieveRequest, Plans: t.queryViewPlans, Schema: t.schema.CollectionSchema,
@@ -1130,6 +1182,9 @@ func (t *QueryTask) executeByQueryView(ctx context.Context) error {
 			return merr.WrapErrServiceInternalMsg("QueryView Query returned a nil result")
 		}
 		if result.Stream == nil {
+			if agg.HasPercentile(t.Aggregates) {
+				t.queryViewPlans = result.GetPlans()
+			}
 			for _, retrieveResult := range result.Results {
 				t.resultBuf.Insert(retrieveResult)
 			}
@@ -1171,6 +1226,34 @@ func (t *QueryTask) executeByQueryView(ctx context.Context) error {
 		return nil
 	}
 	return QueryViewLoadError(ctx, t.node, t.GetCollectionID(), t.GetPartitionIDs(), lastErr)
+}
+
+func (t *QueryTask) readPercentileCandidates(ctx context.Context, scans []*planpb.Aggregate, readUsage *internalpb.QueryReadUsage) (*agg.FinalAggregationResult, error) {
+	request := &internalpb.RetrieveRequest{
+		GroupByFieldIds:       t.GroupByFieldIds,
+		Aggregates:            scans,
+		CollectQueryReadUsage: readUsage != nil,
+	}
+	output, err := t.viewQueryClient.Legacy().Query(ctx, &queryclient.LegacyQueryRequest{Req: request, Schema: t.schema.CollectionSchema, Plans: t.queryViewPlans, PercentileCandidates: true})
+	if err != nil {
+		return nil, err
+	}
+	for _, res := range output.Results {
+		if readUsage != nil {
+			if err := querymeter.AddReadUsage(readUsage, res.GetCostAggregation().GetQueryReadUsage()); err != nil {
+				return nil, err
+			}
+		}
+		t.storageCost.ScannedRemoteBytes += res.GetScannedRemoteBytes()
+		t.storageCost.ScannedTotalBytes += res.GetScannedTotalBytes()
+		t.totalRelatedDataSize += res.GetCostAggregation().GetTotalRelatedDataSize()
+	}
+	reducer := agg.NewGroupAggReducer(t.GroupByFieldIds, scans, -1, t.schema.CollectionSchema)
+	parts, err := reducer.DecodeInternalResults(output.Results)
+	if err != nil {
+		return nil, err
+	}
+	return reducer.ReduceForFinal(ctx, parts)
 }
 
 func (t *QueryTask) PostExecute(ctx context.Context) error {
@@ -1240,6 +1323,16 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 		return err
 	}
 
+	// calc_distance: keep the synthetic distance column through the ORDER BY
+	// remap. The ORDER BY pipeline rebuilds FieldsData from this id list
+	// (FieldIDRemapOperator) and would otherwise drop the QueryNode's synthetic
+	// distance column (FieldId common.CalcDistanceFieldID) while PostExecute
+	// still advertises its name in output_fields. Appending it last keeps the
+	// column position aligned with the output_fields order.
+	outputFieldIDs := filterSystemFields(t.GetOutputFieldsId())
+	if t.queryParams.calcDistance != nil {
+		outputFieldIDs = append(outputFieldIDs, common.CalcDistanceFieldID)
+	}
 	pipeline, err := NewQueryPipeline(
 		t.schema.CollectionSchema,
 		t.queryParams.limit,
@@ -1249,7 +1342,11 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 		t.GetGroupByFieldIds(),
 		t.GetAggregates(),
 		t.aggregationFieldMap,
-		filterSystemFields(t.GetOutputFieldsId()),
+		outputFieldIDs,
+		func(ctx context.Context, scans []*planpb.Aggregate) (*agg.FinalAggregationResult, error) {
+			return t.readPercentileCandidates(ctx, scans, readUsage)
+		},
+		t.postProcessPlan,
 	)
 	if err != nil {
 		log.Warn(ctx, "fail to create query pipeline", mlog.Err(err))
@@ -1273,6 +1370,21 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 		}
 	}
 	t.result.OutputFields = t.userOutputFields
+	if t.queryParams.calcDistance != nil {
+		// Append the resolved distance column name only when the column actually
+		// survived the reduce. In a mixed-version cluster an old QueryNode drops
+		// the calc_distance plan field and produces no reserved-FieldId column;
+		// advertising the name without data would break SDK reconstruction, so
+		// the clean result is "no distance column" (design doc §Upgrade note).
+		// Zero-row results go through FillRetrieveResultIfEmpty, which classifies
+		// the reserved FieldId (a negative id) as a system field and fabricates a
+		// nameless Int64 column; rewrite it into the Float32 distance column with
+		// the resolved name, idempotently: on non-empty results the QueryNode
+		// already emits exactly this column, so the rewrite is a no-op there.
+		if rewriteCalcDistanceColumn(t.result, t.queryParams.calcDistance.distanceOutputName) {
+			t.result.OutputFields = append(t.result.OutputFields, t.queryParams.calcDistance.distanceOutputName)
+		}
+	}
 	if !t.reQuery {
 		reconstructStructFieldDataForQuery(t.result, t.schema.CollectionSchema)
 	}
@@ -1288,19 +1400,20 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 	if err := t.formatTimeFields(ctx); err != nil {
 		return err
 	}
+	if t.postProcessPlan != nil {
+		maxOutputSize := paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64()
+		if maxOutputSize > 0 && int64(proto.Size(t.result)) > maxOutputSize {
+			return merr.WrapErrParameterInvalidMsg("query results exceed the maxOutputSize Limit %d", maxOutputSize)
+		}
+	}
+
 	t.readUsage = readUsage
 	if readUsage != nil && !t.internalTask {
-		returnedBytes, err := storage.LogicalQueryResultBytes(t.result.GetFieldsData(), t.schema.CollectionSchema)
+		returnedBytes, err := storage.LogicalQueryResultBytes(t.result, t.schema.CollectionSchema)
 		if err != nil {
 			return err
 		}
-		// The element offsets are returned INT64 values alongside the fields.
-		for _, indices := range t.result.GetElementIndices() {
-			if err := querymeter.AddDataBytes(readUsage, 8*uint64(len(indices.GetIndices().GetData()))); err != nil {
-				return err
-			}
-		}
-		t.usageBytes, err = querymeter.BillableBytes(readUsage, returnedBytes)
+		t.usageBytes, err = querymeter.SplitReadBytes(readUsage, returnedBytes)
 		if err != nil {
 			return err
 		}

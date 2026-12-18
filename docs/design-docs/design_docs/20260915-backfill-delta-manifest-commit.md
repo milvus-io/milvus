@@ -381,3 +381,63 @@ which cluster commits first.
    change-group infra into `CommitBackfillResult` once it lands (the change-group
    design §6.6 deliberately keeps backfill out of the group, so this is a
    follow-up on top of it, not part of it) and is out of scope for this PR.
+
+## Reporting statistics for a V3 delta
+
+A writer can set `statsContractVersion` to `1` at the result root together
+with the positive collection `schemaVersion`. Every segment in that result
+must contain `ops`, its full `rowCount`, and a `writeStats` object. For
+example, a writer adding field 105 to a 100,000-row segment read at manifest
+revision 7 would include this object in the segment entry.
+
+```json
+{
+  "writeStats": {
+    "baseVersion": 7,
+    "groups": [{
+      "fieldIds": [105],
+      "format": "parquet",
+      "files": [{
+        "path": "files/insert_log/10/20/30/_data/v.parquet",
+        "startIndex": 0,
+        "endIndex": 100000,
+        "memorySize": 51200000,
+        "fields": {"105": {"nullCount": 0}}
+      }]
+    }]
+  }
+}
+```
+
+Report one single-field group per operation, in operation order. File paths,
+formats and file-local row ranges must match the manifest descriptors.
+`memorySize` counts uncompressed in-memory bytes. Report the absolute null
+count for each output file, including zero. For element-nullable vector
+arrays also report `validElementCount` for each file. Include the rows
+preserved by a replacement in all measurements.
+
+DataCoord verifies the source revision, row coverage and existing group
+statistics before publication. It rejects a replacement that would split an
+existing shared group. A retry after publication must match the files and
+statistics already installed. Unversioned results use the legacy commit
+path. Writers producing V2 or prebuilt V3 results cannot opt into version 1.
+
+For a V3 delta without `writeStats`, DataCoord removes the old null and
+valid-element counts for columns actually replaced when it publishes the new
+manifest. Replayed operations keep their counts. An unknown null count lets
+the index worker check ordinary nullable vectors if the segment is large
+enough. This does not recompute the segment's byte or file totals.
+
+A measured result may rebase after L0 deletes, index publication, or another
+change that leaves its target column groups identical to those in the source
+revision. DataCoord reads both manifests when needed and checks the complete
+target group descriptors. The catalog commit pins the revision it inspected.
+A concurrent change after inspection can be retried with the same result.
+
+If a legacy add left a single-field group out of the stored statistics,
+include a measured `replace` for that field with fresh files in the next
+result. DataCoord can then install the measured group alongside any new
+columns, provided the stored file and byte totals match the other groups.
+An untouched group with missing measurements or inconsistent baseline totals
+requires repair before publishing. A successful single-segment replacement
+also wakes the index inspector to schedule missing builds.

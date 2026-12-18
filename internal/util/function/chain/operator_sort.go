@@ -229,17 +229,16 @@ func (o *SortOp) String() string {
 	return fmt.Sprintf("Sort(%s %s)", o.Column(), order)
 }
 
-// compareArrayValues compares two values in an array.
+// compareArrayValues compares values in ascending order with nulls last.
 func compareArrayValues(arr arrow.Array, i, j int) int {
-	// Handle nulls
 	if arr.IsNull(i) && arr.IsNull(j) {
 		return 0
 	}
 	if arr.IsNull(i) {
-		return -1
+		return 1
 	}
 	if arr.IsNull(j) {
-		return 1
+		return -1
 	}
 
 	switch a := arr.(type) {

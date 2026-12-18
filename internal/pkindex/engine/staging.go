@@ -38,7 +38,7 @@ var stagedTableTargetBytes uint64 = 128 << 20
 
 // stage writes a frozen generation out and stages it as merged tables:
 //
-//	increment-7/                         staged-7/
+//	gen-7/                               staged-7/
 //	  000005.sst  (auto-flushed)  ─┐
 //	  memtable ─flush─▶ 000007.sst ─┼─merge▶ 1001.sst   newest value per key,
 //	                               ─┘                   tombstones kept

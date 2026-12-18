@@ -143,7 +143,14 @@ class TrackingVirtualPKChunkedColumn : public VirtualPKChunkedColumn {
         return VirtualPKChunkedColumn::GetChunk(op_ctx, chunk_id);
     }
 
+    PinWrapper<SpanBase>
+    Span(milvus::OpContext* op_ctx, int64_t chunk_id) const override {
+        ++span_calls;
+        return VirtualPKChunkedColumn::Span(op_ctx, chunk_id);
+    }
+
     mutable int get_chunk_calls{0};
+    mutable int span_calls{0};
 };
 
 TEST_F(VirtualPKChunkedColumnTest, TakeCandidateMaskSkipsUnrequestedOffsets) {
@@ -195,12 +202,24 @@ TEST_F(VirtualPKChunkedColumnTest, GetVirtualPKAt) {
     int64_t segment_id = 100;
     int64_t num_rows = 50;
 
-    VirtualPKChunkedColumn column(segment_id, num_rows);
+    TrackingVirtualPKChunkedColumn column(segment_id, num_rows);
+    using Policy = ColumnInterface::GetterPinPolicy;
+    auto cached = column.OpenGetter<int64_t>(nullptr);
+    auto automatic = column.OpenGetter<int64_t>(nullptr, Policy::Auto);
+    auto transient = column.OpenGetter<int64_t>(nullptr, Policy::Transient);
+    EXPECT_THROW(column.OpenGetter<double>(nullptr), SegcoreError);
+    EXPECT_THROW(transient.Get(0), SegcoreError);
+    EXPECT_THROW(automatic.Get(num_rows), SegcoreError);
 
     for (int64_t i = 0; i < num_rows; i++) {
         int64_t expected = GetVirtualPK(segment_id, i);
         ASSERT_EQ(column.GetVirtualPKAt(i), expected);
+        EXPECT_EQ(cached.Get(i), expected);
+        EXPECT_EQ(automatic.Get(i), expected);
+        EXPECT_EQ(transient.GetOwn(i), expected);
     }
+    EXPECT_EQ(column.get_chunk_calls, 0);
+    EXPECT_EQ(column.span_calls, 0);
 }
 
 TEST_F(VirtualPKChunkedColumnTest, BatchTake) {

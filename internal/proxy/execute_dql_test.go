@@ -877,9 +877,11 @@ func TestExecuteDQLHighlightQueueFullDoesNotMarkAdmission(t *testing.T) {
 	defer mockey.Mock((*dql.HighlightTask).TraceCtx).Return(ctx).Build().UnPatch()
 	// Since #55711, Highlight is a subtask. Fill that lane without starting
 	// dispatchers, while the main admission queue is also full.
-	require.NoError(t, sched.DqQueue.Enqueue(&dql.HighlightTask{
+	first := &dql.HighlightTask{
 		Condition: taskmodel.NewTaskCondition(ctx), GetHighlightRequest: &querypb.GetHighlightRequest{},
-	}))
+	}
+	first.MetaCache = &executeDQLTestCache{}
+	require.NoError(t, sched.DqQueue.Enqueue(first))
 	task := &dql.HighlightTask{GetHighlightRequest: &querypb.GetHighlightRequest{}}
 	require.NoError(t, task.OnEnqueue())
 	require.Equal(t, commonpb.MsgType_Undefined, task.Type())

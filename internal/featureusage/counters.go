@@ -187,6 +187,7 @@ const (
 	FeatureQueryAggMin
 	FeatureQueryAggMax
 	FeatureQueryAggAvg
+	FeatureQueryAggPercentile
 	FeatureQueryOrderBy
 	FeatureSearchOrderBy
 	FeatureSearchAggregation
@@ -278,6 +279,9 @@ const (
 	// search chain it is a scan-stage transform, not a reranker, so it does
 	// not count under reranker=*.
 	FeatureQueryFunctionChains
+	// FeatureCalcDistance: a Query carrying the calc_distance query param,
+	// which adds a per-row distance/similarity output column.
+	FeatureCalcDistance
 	numFeatures // must be last
 )
 
@@ -416,14 +420,15 @@ var featureNames = [numFeatures]string{
 	FeatureHybridSparseFullText:      "hybrid_search=sparse_vector+full_text_search",
 	FeatureHybridDenseSparseFullText: "hybrid_search=dense_vector+sparse_vector+full_text_search",
 
-	FeatureQueryAggCount:     "query_aggregation=count",
-	FeatureQueryAggSum:       "query_aggregation=sum",
-	FeatureQueryAggMin:       "query_aggregation=min",
-	FeatureQueryAggMax:       "query_aggregation=max",
-	FeatureQueryAggAvg:       "query_aggregation=avg",
-	FeatureQueryOrderBy:      "order_by",
-	FeatureSearchOrderBy:     "order_by_fields",
-	FeatureSearchAggregation: "search_aggregation",
+	FeatureQueryAggCount:      "query_aggregation=count",
+	FeatureQueryAggSum:        "query_aggregation=sum",
+	FeatureQueryAggMin:        "query_aggregation=min",
+	FeatureQueryAggMax:        "query_aggregation=max",
+	FeatureQueryAggAvg:        "query_aggregation=avg",
+	FeatureQueryAggPercentile: "query_aggregation=percentile",
+	FeatureQueryOrderBy:       "order_by",
+	FeatureSearchOrderBy:      "order_by_fields",
+	FeatureSearchAggregation:  "search_aggregation",
 
 	FeatureUpsertOverride:     "upsert_mode=override",
 	FeatureUpsertMerge:        "upsert_mode=merge",
@@ -496,6 +501,7 @@ var featureNames = [numFeatures]string{
 	FeatureSchemaChangeAlterFunction: "schema_change=alter_function",
 
 	FeatureQueryFunctionChains: "query_function_chains",
+	FeatureCalcDistance:        "calc_distance",
 }
 
 // Role is the node role that owns a counter. Every role's GetFeatureUsage

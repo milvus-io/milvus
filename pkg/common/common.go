@@ -53,6 +53,13 @@ const (
 	// TimeStampField is the ID of the Timestamp field reserved by the system
 	TimeStampField = 1
 
+	// CalcDistanceFieldID is the reserved FieldId of the synthetic per-row
+	// distance column that query() returns via the calc_distance query param.
+	// It is chosen to never collide with schema field ids (user ids start at
+	// StartOfUserFieldID). Both the proxy (ORDER BY remap target) and the
+	// QueryNode (column producer) reference this single constant.
+	CalcDistanceFieldID = int64(-10000)
+
 	// RowIDFieldName defines the name of the RowID field
 	RowIDFieldName = "RowID"
 
@@ -404,6 +411,14 @@ const (
 	IgnoreGrowing                     = "ignore_growing"
 	ConsistencyLevel                  = "consistency_level"
 	HintsKey                          = "hints"
+
+	// PKIndexTypeKey is a system-reserved index-param key carrying the PK lookup
+	// index type (design 20261119). Only DataCoord-set pk_indexed segments carry
+	// it; user scalar indexes on the PK field never do, so segcore can
+	// distinguish the explicit pk_indexed fact from a user INVERTED/Trie/STL_SORT
+	// index.
+	PKIndexTypeKey     = "pk_index_type"
+	PKIndexTypeSTLSort = "STL_SORT"
 
 	JSONCastTypeKey     = "json_cast_type"
 	JSONPathKey         = "json_path"
