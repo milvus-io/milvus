@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"testing"
 	"time"
 
@@ -1910,6 +1911,12 @@ func TestComponentParam(t *testing.T) {
 		assert.Equal(t, 500*time.Second, Params.TaskCheckInterval.GetAsDuration(time.Second))
 		params.Save("datacoord.statsTaskTriggerCount", "3")
 		assert.Equal(t, 3, Params.SortCompactionTriggerCount.GetAsInt())
+		assert.Equal(t, "dataCoord.indexTaskPendingLimit", Params.IndexTaskPendingLimit.Key)
+		assert.Equal(t, 4096, Params.IndexTaskPendingLimit.GetAsInt())
+		for _, value := range []int{5, 1, 0, -1, 10} {
+			params.Save(Params.IndexTaskPendingLimit.Key, strconv.Itoa(value))
+			assert.Equal(t, value, Params.IndexTaskPendingLimit.GetAsInt())
+		}
 		// The stats admission limit is independent from the sort compaction trigger count.
 		assert.Equal(t, 100, Params.StatsTaskPendingLimit.GetAsInt())
 		params.Save("datacoord.statsTaskPendingLimit", "7")
