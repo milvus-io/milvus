@@ -524,6 +524,17 @@ func (s *Server) startServerLoop() {
 	s.jobScheduler.Start()
 }
 
+const maxSaveCurrentTargetTimeout = 2 * time.Second
+
+// Leave time for the remaining coordinators to stop after this best-effort save.
+func saveCurrentTargetTimeout() time.Duration {
+	stopTimeout := paramtable.Get().RootCoordCfg.GracefulStopTimeout.GetAsDuration(time.Second)
+	if stopTimeout <= 0 {
+		return maxSaveCurrentTargetTimeout
+	}
+	return min(stopTimeout/2, maxSaveCurrentTargetTimeout)
+}
+
 func (s *Server) Stop() error {
 	log := log.Ctx(s.ctx)
 	// FOLLOW the dependence graph:
@@ -558,10 +569,11 @@ func (s *Server) Stop() error {
 		s.targetObserver.Stop()
 	}
 
-	// save target to meta store, after querycoord restart, make it fast to recover current target
-	// should save target after target observer stop, incase of target changed
+	// Stop the target observer before saving the recovery snapshot.
 	if s.targetMgr != nil {
-		s.targetMgr.SaveCurrentTarget(s.ctx, s.store)
+		saveCtx, cancel := context.WithTimeout(s.ctx, saveCurrentTargetTimeout())
+		s.targetMgr.SaveCurrentTarget(saveCtx, s.store)
+		cancel()
 	}
 
 	if s.replicaObserver != nil {
