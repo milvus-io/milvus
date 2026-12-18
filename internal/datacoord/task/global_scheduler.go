@@ -19,6 +19,7 @@ package task
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -52,7 +53,9 @@ type GlobalScheduler interface {
 	// callbacks finish. Cleanup must leave the task terminal before removing its
 	// metadata, so a previously submitted Create callback cannot dispatch it.
 	Finalize(taskID int64, cleanup func())
-	// GetPendingTaskCount returns the number of queued tasks of the given type.
+	// GetPendingTaskCount returns the number of pending tasks of the given type.
+	// Index builds remain pending across Pop, including dispatch and local
+	// completion, until accepted by a worker or removed.
 	// The queue is shared by every task type, so callers that gate admission for
 	// one kind of work must scope the count to that kind, otherwise an unrelated
 	// backlog starves them. Tasks waiting on a retry backoff deadline ARE counted:
@@ -73,6 +76,9 @@ type globalTaskScheduler struct {
 
 	mu           *lock.KeyLock[int64]
 	pendingTasks PriorityQueue
+	// Count registered index builds outside runningTasks. Heap membership is
+	// transient: a scheduling round can pop the entire backoff backlog.
+	pendingIndexes atomic.Int64
 	// Registration outlives Pop, fencing callbacks during the queue-to-pool handoff.
 	tasks        *typeutil.ConcurrentMap[int64, Task]
 	runningTasks *typeutil.ConcurrentMap[int64, Task]
@@ -161,6 +167,7 @@ func (s *globalTaskScheduler) Enqueue(task Task) {
 	switch task.GetTaskState() {
 	case taskcommon.Init:
 		task.SetTaskTime(taskcommon.TimeQueue, time.Now())
+		s.adjustPendingIndexes(task, 1)
 		s.tasks.Insert(task.GetTaskID(), task)
 		s.pendingTasks.Push(task)
 	case taskcommon.InProgress, taskcommon.Retry:
@@ -171,7 +178,16 @@ func (s *globalTaskScheduler) Enqueue(task Task) {
 	mlog.Info(s.ctx, "task enqueued", WrapTaskLog(task)...)
 }
 
+func (s *globalTaskScheduler) adjustPendingIndexes(task Task, delta int64) {
+	if task.GetTaskType() == taskcommon.Index {
+		s.pendingIndexes.Add(delta)
+	}
+}
+
 func (s *globalTaskScheduler) GetPendingTaskCount(taskType taskcommon.Type) int {
+	if taskType == taskcommon.Index {
+		return int(s.pendingIndexes.Load())
+	}
 	return s.pendingTasks.TaskCountBy(func(task Task) bool {
 		return task.GetTaskType() == taskType
 	})
@@ -185,7 +201,9 @@ func (s *globalTaskScheduler) registered(task Task) bool {
 // External removal holds the per-task write lock. Scheduler callbacks may remove
 // their own registration while holding the read lock.
 func (s *globalTaskScheduler) removeTask(taskID int64) {
-	s.tasks.Remove(taskID)
+	if task, ok := s.tasks.GetAndRemove(taskID); ok && !s.runningTasks.Contain(taskID) {
+		s.adjustPendingIndexes(task, -1)
+	}
 	s.localTasks.Remove(taskID)
 	s.pendingTasks.Remove(taskID)
 	s.runningTasks.Remove(taskID)
@@ -436,6 +454,7 @@ func (s *globalTaskScheduler) schedule() {
 					// The entry is cleared only on a terminal state (here and in
 					// check()).
 					task.SetTaskTime(taskcommon.TimeStart, time.Now())
+					s.adjustPendingIndexes(task, -1)
 					s.runningTasks.Insert(task.GetTaskID(), task)
 				case taskcommon.None, taskcommon.Finished, taskcommon.Failed:
 					// CreateTaskOnWorker can drive a task straight to a terminal
@@ -550,6 +569,7 @@ func (s *globalTaskScheduler) check() {
 				s.removeTask(task.GetTaskID())
 			case taskcommon.Init, taskcommon.Retry:
 				s.recordTaskFailure(task)
+				s.adjustPendingIndexes(task, 1)
 				s.runningTasks.Remove(task.GetTaskID())
 				s.nextChecks.Remove(task.GetTaskID())
 				s.pendingTasks.Push(task)
