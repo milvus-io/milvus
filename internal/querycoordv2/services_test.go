@@ -1486,12 +1486,10 @@ func (suite *ServiceSuite) TestHandleNodeUp() {
 	suite.Require().NoError(err)
 	suite.NotContains(nodesBefore, int64(111))
 
-	suite.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
-		NodeID:   111,
-		Address:  "localhost",
-		Hostname: "localhost",
-	}))
-	server.handleNodeUp(111)
+	server.handleSessionEvent(&sessionutil.SessionEvent{
+		EventType: sessionutil.SessionAddEvent,
+		Session:   createTestSession(111, "localhost:21123", false),
+	})
 	suite.Require().EventuallyWithT(func(t *assert.CollectT) {
 		nodes, err := server.meta.GetNodes(ctx, meta.DefaultResourceGroupName)
 		assert.NoError(t, err)

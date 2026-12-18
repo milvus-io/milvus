@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -223,6 +224,26 @@ func (suite *ResourceObserverSuite) TestSchedule() {
 
 func (suite *ResourceObserverSuite) TearDownSuite() {
 	suite.kv.Close()
+}
+
+func TestSingleNotificationTriggersOneReconciliation(t *testing.T) {
+	paramtable.Init()
+	synctest.Test(t, func(t *testing.T) {
+		nodes := session.NewNodeManager()
+		catalog := mocks.NewQueryCoordCatalog(t)
+		manager := meta.NewResourceManager(catalog, nodes)
+		observer := NewResourceObserver(manager)
+		observer.Start()
+		defer observer.Stop()
+		synctest.Wait() // The initial pass has finished and WaitChan is blocked.
+
+		// A failed write makes every extra reconciliation visible at the catalog.
+		catalog.EXPECT().SaveResourceGroup(mock.Anything, mock.Anything).Return(context.DeadlineExceeded)
+		nodes.Add(session.NewNodeInfo(session.ImmutableNodeInfo{NodeID: 10}))
+		manager.NotifyNodeChange()
+		synctest.Wait()
+		catalog.AssertNumberOfCalls(t, "SaveResourceGroup", 1)
+	})
 }
 
 func TestResourceObserver(t *testing.T) {

@@ -403,9 +403,9 @@ func (rm *ResourceManager) CheckIfResourceGroupDropable(ctx context.Context, rgN
 		return false, err
 	}
 
-	// Nodes may be still assign to these group,
-	// recover the resource group from redundant status before remove it.
-	if rm.groups[rgName].NodeNum() > 0 {
+	// Offline members awaiting a catalog retry need no transfer. Drop removes
+	// their persisted membership and index entries once the delete succeeds.
+	if rm.eligibleMembers(rm.groups[rgName], rm.nodeMgr.Get).NodeNum() > 0 {
 		if err := rm.recoverRedundantNodeRG(ctx, rgName); err != nil {
 			mlog.Info(context.TODO(), "failed to recover redundant node resource group before remove it",
 				mlog.String("rgName", rgName),
@@ -629,9 +629,13 @@ func (rm *ResourceManager) SetNodeSuspended(ctx context.Context, node int64, sus
 // changed group once, accounting for earlier placements in this pass. A lost
 // reply reserves a potential join's group until the next acknowledged write.
 func (rm *ResourceManager) reconcileNodes(ctx context.Context, requested *session.NodeInfo) error {
+	// Plan departures and arrivals from the same discovery snapshot. A timer
+	// can start a pass while the watch is replacing sessions.
+	nodes := rm.nodeMgr.Snapshot()
+	lookup := func(id int64) *session.NodeInfo { return nodes[id] }
 	groups := maps.Clone(rm.groups)
 	for name, group := range groups {
-		groups[name] = rm.eligibleMembers(group)
+		groups[name] = rm.eligibleMembers(group, lookup)
 	}
 	possibleOwner := make(map[int64]string)
 	for name, members := range rm.unconfirmed {
@@ -647,7 +651,7 @@ func (rm *ResourceManager) reconcileNodes(ctx context.Context, requested *sessio
 			requestedGroup = possibleOwner[requested.ID()]
 		}
 	}
-	for _, info := range rm.nodeMgr.GetAll() {
+	for _, info := range nodes {
 		id := info.ID()
 		if !rm.eligible(info) || rm.nodeIDMap[id] != "" {
 			continue
@@ -684,7 +688,9 @@ func (rm *ResourceManager) reconcileNodes(ctx context.Context, requested *sessio
 		if err := retry.Do(ctx, func() error {
 			return rm.saveGroups(ctx, group)
 		}, retry.RetryErr(etcd.IsRetriableEtcdErr)); err != nil {
-			rm.unconfirmed[name] = group.nodes
+			// Any earlier attempt may have committed. Reserve every possible
+			// member until an acknowledged write or drop resolves the group.
+			rm.unconfirmed[name] = rm.unconfirmed[name].Union(group.nodes)
 			return err
 		}
 	}
@@ -696,10 +702,10 @@ func (rm *ResourceManager) eligible(info *session.NodeInfo) bool {
 }
 
 // eligibleMembers also checks physical members hidden by RG label filters.
-func (rm *ResourceManager) eligibleMembers(group *ResourceGroup) *ResourceGroup {
+func (rm *ResourceManager) eligibleMembers(group *ResourceGroup, lookup func(int64) *session.NodeInfo) *ResourceGroup {
 	var update *mutableResourceGroup
 	for node := range group.nodes {
-		if !rm.eligible(rm.nodeMgr.Get(node)) {
+		if !rm.eligible(lookup(node)) {
 			if update == nil {
 				update = group.CopyForWrite()
 			}
@@ -719,7 +725,7 @@ func (rm *ResourceManager) saveGroups(ctx context.Context, groups ...*ResourceGr
 	updates := make([]*querypb.ResourceGroup, 0, len(groups))
 	for i, group := range groups {
 		if rm.sessionsReady {
-			group = rm.eligibleMembers(group)
+			group = rm.eligibleMembers(group, rm.nodeMgr.Get)
 		}
 		groups[i] = group
 		updates = append(updates, group.GetMeta())
