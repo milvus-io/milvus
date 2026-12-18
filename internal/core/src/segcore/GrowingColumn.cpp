@@ -663,19 +663,24 @@ GrowingColumn::ReadArrayLengths(OpContext*,
                           : !count || offsets->data),
                "invalid growing ARRAY length input");
     std::array<int64_t, 1024> lengths;
+    std::array<bool, 1024> valid;
+    const auto validity = IsNullable()
+                              ? ValidityView::FromExpanded(valid.data())
+                              : ValidityView{};
     for (int64_t i = 0; i < count;) {
         const auto n = std::min<int64_t>(count - i, lengths.size());
         for (int64_t j = 0; j < n; ++j) {
             const auto row =
                 range ? range->start + i + j : offsets->AtUnchecked(i + j);
             reader.Select(row);
-            const auto* valid = reader.Validity(row);
-            lengths[j] = valid && !*valid ? -1
+            const auto* row_valid = reader.Validity(row);
+            valid[j] = !row_valid || *row_valid;
+            lengths[j] = !valid[j] ? 0
                          : field_.is_native_list_array()
                              ? int64_t(reader.Value<ArrayValueView>(row).size())
                              : reader.Value<ArrayView>(row).length();
         }
-        consume({lengths.data(), static_cast<size_t>(n)});
+        consume({i, n, lengths.data(), validity});
         i += n;
     }
 }

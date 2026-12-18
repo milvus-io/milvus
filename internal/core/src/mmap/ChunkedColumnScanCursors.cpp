@@ -585,6 +585,22 @@ RawColumnBase::PrefetchFrom(OpContext* ctx,
     }
 }
 
+namespace {
+
+// Element counts of rows [start, start + count) from adjacent list offsets.
+void
+CopyColumnarArrayLengths(const ColumnarArrayChunk& chunk,
+                         int64_t start,
+                         int64_t count,
+                         int64_t* __restrict out) {
+    const ArrayOffset* __restrict starts = chunk.offsets().data() + start;
+    for (int64_t i = 0; i < count; ++i) {
+        out[i] = static_cast<int64_t>(starts[i + 1] - starts[i]);
+    }
+}
+
+}  // namespace
+
 void
 RawColumnBase::ReadArrayLengths(OpContext* ctx,
                                 const ArrayLengthRows& rows,
@@ -602,10 +618,21 @@ RawColumnBase::ReadArrayLengths(OpContext* ctx,
                              : count == 0 || offsets->data != nullptr),
         "invalid ARRAY length input");
 
-    // The scratch bounds callback overhead without shortening the source pin:
-    // a sequential scan or consecutive offsets in one Cell still pin only once.
-    std::array<int64_t, 1024> lengths;
-    size_t used = 0;
+    // The scratch bounds a batch, not the source pin: a sequential scan or
+    // consecutive offsets in one Cell still pin it only once.
+    constexpr int64_t kBatch = 1024;
+    std::array<int64_t, kBatch> lengths;
+    std::array<bool, kBatch> valid;
+    const bool nullable = IsNullable();
+    int64_t used = 0;
+    auto flush = [&](int64_t end_pos) {
+        consume({end_pos - used,
+                 used,
+                 lengths.data(),
+                 nullable ? ValidityView::FromExpanded(valid.data())
+                          : ValidityView{}});
+        used = 0;
+    };
     for (int64_t i = 0; i < count;) {
         const int64_t row = range ? range->start + i : offsets->AtUnchecked(i);
         if (row < 0 || row >= total) {
@@ -616,53 +643,54 @@ RawColumnBase::ReadArrayLengths(OpContext* ctx,
         }
         const auto [cell, local] = GetChunkIDByOffset(row);
         auto pin = GetChunk(ctx, cell);
+        const Chunk* chunk = pin.get();
         const auto base = row - static_cast<int64_t>(local);
-        const auto end = base + pin.get()->RowNums();
+        const auto end = base + chunk->RowNums();
         AssertInfo(row < end && end <= total,
                    "invalid Raw ARRAY cell boundary");
-        const auto validity = pin.get()->Validity();
-        auto visit = [&](auto length_at) {
-            if (range) {
-                const auto stop = i + std::min(count - i, end - row);
-                for (int64_t at = local; i < stop;) {
-                    const auto n = std::min<int64_t>(lengths.size(), stop - i);
-                    for (int64_t j = 0; j < n; ++j) {
-                        lengths[j] = !validity || validity[at + j]
-                                         ? int64_t(length_at(at + j))
-                                         : -1;
-                    }
-                    consume({lengths.data(), static_cast<size_t>(n)});
-                    at += n;
-                    i += n;
+        const auto* legacy = dynamic_cast<const ArrayChunk*>(chunk);
+        const auto* native =
+            legacy ? nullptr : dynamic_cast<const ColumnarArrayChunk*>(chunk);
+        AssertInfo(legacy || native, "expected Raw ARRAY representation");
+        if (range) {
+            const auto stop = i + std::min(count - i, end - row);
+            for (int64_t at = local; i < stop;) {
+                // Unless it ends the Cell, a batch ends on a multiple of 64
+                // input rows, so a consumer that writes one bit per row
+                // writes whole words.
+                const auto n = std::min(stop - i, kBatch - (i & 63));
+                if (legacy) {
+                    legacy->CopyLengths(at, n, lengths.data());
+                } else {
+                    CopyColumnarArrayLengths(*native, at, n, lengths.data());
                 }
-                return;
+                consume({i, n, lengths.data(), chunk->Validity(at)});
+                at += n;
+                i += n;
             }
-            int64_t next = row;
-            do {
-                const auto at = next - base;
-                lengths[used++] =
-                    !validity || validity[at] ? int64_t(length_at(at)) : -1;
-                if (used == lengths.size()) {
-                    consume(lengths);
-                    used = 0;
-                }
-                if (++i == count)
-                    break;
-                next = offsets->AtUnchecked(i);
-            } while (next >= base && next < end);
-        };
-        if (const auto* legacy = dynamic_cast<const ArrayChunk*>(pin.get())) {
-            visit([&](int64_t at) { return legacy->LengthAt(at); });
-        } else {
-            const auto* native =
-                dynamic_cast<const ColumnarArrayChunk*>(pin.get());
-            AssertInfo(native, "expected Raw ARRAY representation");
-            const auto& starts = native->offsets();
-            visit([&](int64_t at) { return starts[at + 1] - starts[at]; });
+            continue;
         }
+        const auto validity = chunk->Validity();
+        int64_t next = row;
+        do {
+            const auto at = next - base;
+            lengths[used] = legacy ? int64_t(legacy->LengthAt(at))
+                                   : int64_t(native->offsets()[at + 1] -
+                                             native->offsets()[at]);
+            valid[used] = !validity || validity[at];
+            ++i;
+            if (++used == kBatch) {
+                flush(i);
+            }
+            if (i == count) {
+                break;
+            }
+            next = offsets->AtUnchecked(i);
+        } while (next >= base && next < end);
     }
-    if (used)
-        consume({lengths.data(), used});
+    if (used) {
+        flush(count);
+    }
 }
 
 RawColumnBase::ScanResult

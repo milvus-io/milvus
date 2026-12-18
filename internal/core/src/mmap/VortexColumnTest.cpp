@@ -2760,6 +2760,27 @@ BuildInt64NestedArray(const std::vector<Int64NestedRow>& rows) {
     return array;
 }
 
+// ARRAY lengths in input order; nullopt is a NULL row.
+using ArrayLengths = std::vector<std::optional<int64_t>>;
+
+// Reads lengths and checks that the batches cover the input once, in order.
+ArrayLengths
+CollectArrayLengths(const ColumnInterface& column,
+                    const ColumnInterface::ArrayLengthRows& rows) {
+    ArrayLengths lengths;
+    column.ReadArrayLengths(
+        nullptr, rows, [&](const ColumnInterface::ArrayLengthBatch& batch) {
+            EXPECT_EQ(batch.out_pos, static_cast<int64_t>(lengths.size()));
+            EXPECT_GT(batch.size, 0);
+            for (int64_t i = 0; i < batch.size; ++i) {
+                lengths.push_back(!batch.validity || batch.validity[i]
+                                      ? std::optional<int64_t>(batch.lengths[i])
+                                      : std::nullopt);
+            }
+        });
+    return lengths;
+}
+
 VortexColumn::FileInfo
 WriteSingleColumnVortexFile(const std::filesystem::path& path,
                             int64_t field_id,
@@ -3540,12 +3561,8 @@ TEST(VortexColumnTest, NativeListStructElementOffsets) {
         FieldId(field_id), field_meta, std::to_string(field_id), column_group);
 
     const int32_t selected[]{3, 1, 0, 2, 3};
-    std::vector<int64_t> lengths;
-    column.ReadArrayLengths(
-        nullptr, OffsetView::From(selected, 5), [&](auto batch) {
-            lengths.insert(lengths.end(), batch.begin(), batch.end());
-        });
-    EXPECT_EQ(lengths, (std::vector<int64_t>{3, -1, 2, 0, 3}));
+    EXPECT_EQ(CollectArrayLengths(column, OffsetView::From(selected, 5)),
+              (ArrayLengths{3, std::nullopt, 2, 0, 3}));
 
     auto offsets =
         StructElementOffsetsSealed::BuildFromColumn(column, field_meta, 4);
@@ -3604,6 +3621,80 @@ TEST(VortexColumnTest, ElementNullableStructElementOffsets) {
         EXPECT_EQ(range.first, expected[row].first) << row;
         EXPECT_EQ(range.second, expected[row].second) << row;
     }
+
+    std::filesystem::remove_all(dir);
+}
+
+// Ranges and offsets cross the 8192-row read bound, the 1024-row batch bound
+// and a file bound; validity and positions follow the input rows.
+TEST(VortexColumnTest, ArrayLengthsAcrossReadAndFileBounds) {
+    constexpr int64_t field_id = kNormalizedFieldIdBase + 15;
+    constexpr int64_t first_rows = 8300;
+    constexpr int64_t total = first_rows + 1100;
+    auto properties =
+        std::make_shared<milvus_storage::api::Properties>(MakeProperties());
+    auto dir =
+        MakeVortexTestDir("milvus_vortex_array_lengths_test", properties);
+    ArrayLengths expected(total);
+    std::vector<Int64ListRow> rows(total);
+    for (int64_t row = 0; row < total; ++row) {
+        if (row % 5 == 3) {
+            continue;
+        }
+        expected[row] = row * 7 % 13;
+        rows[row].emplace();
+        for (int64_t k = 0; k < *expected[row]; ++k) {
+            rows[row]->push_back(k % 3 == 1 ? std::nullopt
+                                            : std::optional<int64_t>(k));
+        }
+    }
+    auto first = WriteSingleColumnVortexFile(
+        dir / "first.vx",
+        field_id,
+        BuildInt64ListArray(
+            std::vector<Int64ListRow>(rows.begin(), rows.begin() + first_rows)),
+        *properties);
+    auto second = WriteSingleColumnVortexFile(
+        dir / "second.vx",
+        field_id,
+        BuildInt64ListArray(
+            std::vector<Int64ListRow>(rows.begin() + first_rows, rows.end())),
+        *properties);
+    auto column_group = MakeColumnGroup(
+        {first, second}, properties, {std::to_string(field_id)});
+    FieldMeta field_meta(FieldName("s[values]"),
+                         FieldId(field_id),
+                         DataType::ARRAY,
+                         DataType::INT64,
+                         true,
+                         true,
+                         std::nullopt);
+    VortexColumn column(
+        FieldId(field_id), field_meta, std::to_string(field_id), column_group);
+    ASSERT_EQ(static_cast<int64_t>(column.NumRows()), total);
+
+    for (const auto& [start, count] : std::vector<std::pair<int64_t, int64_t>>{
+             {0, total}, {100, 8200}, {8191, 2}, {8250, 100}, {total, 0}}) {
+        EXPECT_EQ(CollectArrayLengths(column,
+                                      ColumnInterface::RowRange{start, count}),
+                  ArrayLengths(expected.begin() + start,
+                               expected.begin() + start + count))
+            << "range " << start << "+" << count;
+    }
+
+    std::vector<int64_t> offsets{8299, 3, 8300, 0, total - 1, 8299};
+    for (int64_t row = 7000; row < 9000; ++row) {
+        offsets.push_back(row);
+    }
+    ArrayLengths expected_offsets;
+    for (const auto row : offsets) {
+        expected_offsets.push_back(expected[row]);
+    }
+    EXPECT_EQ(CollectArrayLengths(
+                  column,
+                  OffsetView::From(offsets.data(),
+                                   static_cast<int64_t>(offsets.size()))),
+              expected_offsets);
 
     std::filesystem::remove_all(dir);
 }
