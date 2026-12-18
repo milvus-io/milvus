@@ -1606,6 +1606,41 @@ TEST_F(SegmentResourceEstimatorTest,
     }
 }
 
+TEST_F(SegmentResourceEstimatorTest, SerializedGroupKeepsUnhintedFieldBytes) {
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    auto value = schema->AddDebugField("value", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    auto layout = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
+    const CLoadFieldSizeHint hint{pk.get(), 1000};
+    for (int version : {2, 3}) {
+        proto::segcore::SegmentLoadInfo info;
+        info.set_storageversion(version);
+        info.set_num_of_rows(100);
+        auto* group = info.add_estimate_column_groups();
+        group->set_fieldid(0);
+        group->add_child_fields(pk.get());
+        group->add_child_fields(value.get());
+        auto* log = group->add_binlogs();
+        log->set_entries_num(100);
+        log->set_log_size(500);
+        LoadDiff diff;
+        if (version == 2) {
+            diff.binlogs_to_load.emplace_back(std::vector<FieldId>{pk, value},
+                                              *group);
+        } else {
+            diff.column_groups_to_load.push_back({0, {pk, value}});
+        }
+        const auto cost =
+            EstimateLoadDiffResources(SegmentLoadInfo(info, layout),
+                                      diff,
+                                      layout,
+                                      {1, 1, 1, 1, &hint, 1});
+        EXPECT_EQ(cost.profile.added_usage.memory_bytes, 1800);
+    }
+}
+
 TEST_F(SegmentResourceEstimatorTest, MissingFileSizesPreserveKnownBytes) {
     auto schema = std::make_shared<Schema>();
     auto pk = schema->AddDebugField("pk", DataType::INT64);

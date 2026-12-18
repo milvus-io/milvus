@@ -101,7 +101,15 @@ SupplementMissingRows(const Descriptor& group,
                       const PreparedResourcePlan& plan,
                       uint64_t known,
                       uint64_t missing_rows,
+                      const Descriptor* files = nullptr,
                       const FieldSet* selected = nullptr) {
+    uint64_t encoded_rows = 0;
+    for (const auto& log : (files ? *files : group).binlogs()) {
+        if (log.memory_size() <= 0 && log.log_size() > 0) {
+            encoded_rows =
+                SaturatingAdd(encoded_rows, Nonnegative(log.entries_num()));
+        }
+    }
     uint64_t hints = 0;
     const auto width = SumProjection(group, [&](int64_t id) -> uint64_t {
         const FieldId field(id);
@@ -112,7 +120,14 @@ SupplementMissingRows(const Descriptor& group,
             hints = SaturatingAdd(hints, it->second);
             return 0;
         }
-        return FallbackFieldWidth(fields[field]);
+        const auto bytes = FallbackFieldWidth(fields[field]);
+        // Encoded bytes already contribute to known. Only fixed-width
+        // siblings give a decoded lower bound for those rows.
+        if (encoded_rows && IsFixedSizeType(fields[field].get_data_type())) {
+            hints =
+                SaturatingAdd(hints, SaturatingMultiply(encoded_rows, bytes));
+        }
+        return bytes;
     });
     // Measured group bytes can already include the hinted fields.
     return SaturatingAdd(std::max(known, hints),
@@ -452,8 +467,8 @@ LegacyMetadataResolver::ResolveBinlogs() {
             // A hint covers all files. Only the remainder can belong to an
             // unsized file, even when several files have missing metadata.
             const auto rows = AddSizes(input, binlog);
-            const auto total =
-                SupplementMissingRows(group, *fields, plan, input.bytes, rows);
+            const auto total = SupplementMissingRows(
+                group, *fields, plan, input.bytes, rows, &binlog);
             if (total > input.bytes) {
                 uint64_t decoded = 0;
                 for (const auto& log : binlog.binlogs()) {
@@ -928,9 +943,16 @@ LegacyMetadataResolver::ResolveSamples(const LoadExternalManifestOp& external) {
             has_size = true;
             whole_segment |= anonymous;
         }
-        if (!anonymous &&
-            (!sample.bytes || unsized_rows ||
-             (HasSizeHint(source) && MissingDecodedSize(source)))) {
+        if (!anonymous && sample.bytes && HasSizeHint(source) &&
+            MissingDecodedSize(source)) {
+            sample.bytes = SupplementMissingRows(source,
+                                                 *fields,
+                                                 plan,
+                                                 sample.bytes,
+                                                 unsized_rows,
+                                                 nullptr,
+                                                 &selected);
+        } else if (!anonymous && (!sample.bytes || unsized_rows)) {
             missing.emplace_back(&sample,
                                  sample.bytes ? unsized_rows : projection_rows);
         }
@@ -956,8 +978,13 @@ LegacyMetadataResolver::ResolveSamples(const LoadExternalManifestOp& external) {
             if (!sample->rows && !sample->bytes) {
                 sample->rows = projection_rows;
             }
-            sample->bytes = SupplementMissingRows(
-                sample->group, *fields, plan, sample->bytes, rows, &selected);
+            sample->bytes = SupplementMissingRows(sample->group,
+                                                  *fields,
+                                                  plan,
+                                                  sample->bytes,
+                                                  rows,
+                                                  nullptr,
+                                                  &selected);
         }
         return;
     }
