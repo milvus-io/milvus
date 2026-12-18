@@ -105,7 +105,13 @@ SupplementMissingRows(const Descriptor& group,
     // instead of adding a whole-field hint to a partly measured group.
     const auto measured =
         SaturatingAdd(known, SaturatingMultiply(missing_rows, width));
-    if (!hints) {
+    // Encoded bytes alone cannot replace the decoded fixed-width floor.
+    const auto encoded_only = [](const auto& log) {
+        return !log.memory_size() && log.log_size() > 0;
+    };
+    if (!hints &&
+        std::none_of(
+            group.binlogs().begin(), group.binlogs().end(), encoded_only)) {
         return measured;
     }
     const auto rows = std::max(Nonnegative(plan.rows), missing_rows);
