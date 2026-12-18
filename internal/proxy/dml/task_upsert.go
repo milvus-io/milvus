@@ -18,6 +18,7 @@ package dml
 import (
 	"context"
 	"fmt"
+	"github.com/milvus-io/milvus/internal/util/rrcontrol"
 	"strconv"
 
 	"github.com/samber/lo"
@@ -2163,9 +2164,25 @@ func (it *UpsertTask) PreExecute(ctx context.Context) error {
 		}
 	}
 
+	if rrcontrol.Enabled() {
+		fields := make([]string, 0, len(colInfo.Schema.GetFields()))
+		for _, field := range colInfo.Schema.GetFields() {
+			fields = append(fields, field.GetName())
+		}
+		if err := rrcontrol.VectorlessCheckpoint(ctx, collID, 0, "upsert_before_write_schema", map[string]any{"published_fields": fields}); err != nil {
+			return err
+		}
+	}
 	schema, err := colInfo.GetWriteSchema(ctx)
 	if err != nil {
 		return err
+	}
+	if rrcontrol.Enabled() {
+		fields := make([]string, 0, len(schema.GetFields()))
+		for _, field := range schema.GetFields() {
+			fields = append(fields, field.GetName())
+		}
+		rrcontrol.VectorlessObserve(collID, "upsert_write_schema", "upsert_before_write_schema", map[string]any{"write_fields": fields})
 	}
 	it.schema = schema
 	it.schemaVersion = schema.Version

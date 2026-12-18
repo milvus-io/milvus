@@ -120,3 +120,108 @@ func Wait(ctx context.Context, name string) error {
 		}
 	}
 }
+
+// VectorlessLease is a collection-scoped rule used by the diagnostic test runner.
+// Release is signalled by a sibling .release file so subsequent observations
+// can still be correlated with the original fixture.
+type VectorlessLease struct {
+	FixtureID         string  `json:"fixture_id"`
+	CollectionID      int64   `json:"collection_id"`
+	Event             string  `json:"event"`
+	Action            string  `json:"action"`
+	Expires           int64   `json:"expires"`
+	ExcludeSegmentIDs []int64 `json:"exclude_segment_ids"`
+}
+
+func vectorlessRules(collection, segment int64, event string) []VectorlessLease {
+	if !Enabled() {
+		return nil
+	}
+	paths, _ := filepath.Glob(root + "/vectorless-*.json")
+	var rules []VectorlessLease
+	for _, path := range paths {
+		var rule VectorlessLease
+		b, err := os.ReadFile(path)
+		if err != nil || json.Unmarshal(b, &rule) != nil ||
+			rule.CollectionID != collection || rule.Event != event ||
+			rule.Expires <= time.Now().UnixNano() ||
+			path != filepath.Join(root, "vectorless-"+rule.FixtureID+".json") {
+			continue
+		}
+		excluded := false
+		for _, id := range rule.ExcludeSegmentIDs {
+			if id == segment {
+				excluded = true
+				break
+			}
+		}
+		if !excluded {
+			rules = append(rules, rule)
+		}
+	}
+	return rules
+}
+
+// VectorlessCheckpoint holds only matching collection/event leases. Cancellation
+// and lease expiry always unblock the task, even if the test runner disappears.
+func VectorlessCheckpoint(ctx context.Context, collection, segment int64, event string, data map[string]any) error {
+	for _, rule := range vectorlessRules(collection, segment, event) {
+		release := "vectorless-" + rule.FixtureID + ".release"
+		if Exists(release) {
+			continue
+		}
+		sequence := time.Now().UnixNano()
+		emit := func(active bool, reason string) {
+			Event("vectorless", map[string]any{
+				"fixture_id": rule.FixtureID, "collection_id": collection,
+				"segment_id": segment, "event": event, "sequence": sequence,
+				"active": active, "released": reason, "data": data,
+			})
+		}
+		if rule.Action == "timeout" {
+			emit(false, "server_deadline")
+			return context.DeadlineExceeded
+		}
+		if rule.Action != "hold" {
+			continue
+		}
+		emit(true, "")
+		ticker := time.NewTicker(10 * time.Millisecond)
+		timer := time.NewTimer(time.Until(time.Unix(0, rule.Expires)))
+		var err error
+		reason := "released"
+	wait:
+		for {
+			select {
+			case <-ctx.Done():
+				err = ctx.Err()
+				reason = "context_done"
+				break wait
+			case <-timer.C:
+				reason = "lease_expired"
+				break wait
+			case <-ticker.C:
+				if Exists(release) {
+					break wait
+				}
+			}
+		}
+		ticker.Stop()
+		timer.Stop()
+		emit(false, reason)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// VectorlessObserve records the schema selected after a released checkpoint.
+func VectorlessObserve(collection int64, event, ruleEvent string, data map[string]any) {
+	for _, rule := range vectorlessRules(collection, 0, ruleEvent) {
+		Event("vectorless", map[string]any{
+			"fixture_id": rule.FixtureID, "collection_id": collection,
+			"event": event, "sequence": time.Now().UnixNano(), "active": false, "data": data,
+		})
+	}
+}

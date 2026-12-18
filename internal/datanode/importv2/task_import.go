@@ -18,6 +18,7 @@ package importv2
 
 import (
 	"context"
+	"github.com/milvus-io/milvus/internal/util/rrcontrol"
 	"io"
 	"runtime/debug"
 	"time"
@@ -138,7 +139,13 @@ func (t *ImportTask) Cancel() {
 }
 
 func (t *ImportTask) GetSegmentsInfo() []*datapb.ImportSegmentInfo {
-	return lo.Values(t.segmentsInfo)
+	infos := lo.Values(t.segmentsInfo)
+	if rrcontrol.Enabled() && t.GetState() == datapb.ImportTaskStateV2_Completed {
+		for _, info := range infos {
+			mlog.Info(t.ctx, "GUIDE_F10 raw segment", WrapLogFields(t, mlog.FieldSegmentID(info.GetSegmentID()), mlog.Int64("importedRows", info.GetImportedRows()))...)
+		}
+	}
+	return infos
 }
 
 func (t *ImportTask) Clone() Task {
@@ -277,6 +284,9 @@ func (t *ImportTask) importFile(reader importutilv2.Reader, cur *importid.FileID
 			return err
 		}
 		rowNum, _ := GetInsertDataRowCount(data, t.GetSchema())
+		if rrcontrol.Enabled() && rowNum > 0 {
+			mlog.Info(t.ctx, "GUIDE_F10 reader batch", WrapLogFields(t, mlog.Int64("readerRows", int64(rowNum)))...)
+		}
 		if rowNum == 0 {
 			mlog.Info(t.ctx, "0 row was imported, the data may have been deleted", WrapLogFields(t)...)
 			continue

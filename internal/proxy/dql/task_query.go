@@ -3,6 +3,7 @@ package dql
 import (
 	"context"
 	"fmt"
+	"github.com/milvus-io/milvus/internal/util/rrcontrol"
 	"io"
 	"strconv"
 	"strings"
@@ -875,6 +876,11 @@ func (t *QueryTask) PreExecute(ctx context.Context) error {
 		return err
 	}
 	t.CollectionID = collID
+	if rrcontrol.Enabled() {
+		if err := rrcontrol.VectorlessCheckpoint(ctx, collID, 0, "query_registered", map[string]any{"output_fields": t.request.GetOutputFields()}); err != nil {
+			return err
+		}
+	}
 
 	colInfo, err := t.GetMetaCache().GetCollectionInfo(ctx, t.request.GetDbName(), collectionName, t.CollectionID)
 	if err != nil {
@@ -1133,6 +1139,11 @@ func (t *QueryTask) PreExecute(ctx context.Context) error {
 }
 
 func (t *QueryTask) Execute(ctx context.Context) error {
+	if rrcontrol.Enabled() {
+		if err := rrcontrol.VectorlessCheckpoint(ctx, t.CollectionID, 0, "query_running", map[string]any{"expr": t.request.GetExpr()}); err != nil {
+			return err
+		}
+	}
 	if t.viewQueryClient == nil {
 		return merr.WrapErrServiceInternalMsg("view query client is not initialized")
 	}

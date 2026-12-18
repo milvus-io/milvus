@@ -2,6 +2,8 @@ package coordview
 
 import (
 	"context"
+	"github.com/milvus-io/milvus/internal/util/rrcontrol"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"sort"
 	"sync"
 	"time"
@@ -705,6 +707,15 @@ func (m *ShardViewManager) processStateMachine(sm *CoordQueryViewStateMachine) {
 		m.prepareBackoff.onUp(sm.Version())
 		m.downOlderUpView(sm)
 		m.refreshNewestUpLocked()
+		if rrcontrol.Enabled() {
+			for _, node := range sm.View().GetQueryNode() {
+				for _, partition := range node.GetPartitions() {
+					for _, id := range partition.GetSegmentIds() {
+						mlog.Info(m.ctx, "VECTORLESS_F09 segment readable", mlog.FieldSegmentID(id), mlog.Int64("eventUnixNano", time.Now().UnixNano()))
+					}
+				}
+			}
+		}
 		m.advanceUnrecoverableToDropping()
 
 	case qviews.QueryViewStateDown:

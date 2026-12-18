@@ -3,6 +3,7 @@ package compactor
 import (
 	"context"
 	"fmt"
+	"github.com/milvus-io/milvus/internal/util/rrcontrol"
 	"runtime"
 
 	"github.com/apache/arrow/go/v17/arrow/array"
@@ -197,6 +198,9 @@ func (t *mixCompactionTask) mergeSortMultipleSegments(ctx context.Context, index
 	res := writer.GetCompactionSegments()
 	for _, seg := range res {
 		seg.IsSorted = true
+		if rrcontrol.Enabled() {
+			mlog.Info(ctx, "VECTORLESS_F09 sort ready", mlog.FieldSegmentID(seg.GetSegmentID()), mlog.Int64("eventUnixNano", time.Now().UnixNano()))
+		}
 	}
 	lineage.finish(res)
 

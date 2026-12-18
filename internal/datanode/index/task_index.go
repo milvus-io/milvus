@@ -19,6 +19,7 @@ package index
 import (
 	"context"
 	"fmt"
+	"github.com/milvus-io/milvus/internal/util/rrcontrol"
 	"strconv"
 	"strings"
 	"time"
@@ -427,6 +428,11 @@ func (it *indexBuildTask) createBuilder(ctx context.Context) error {
 }
 
 func (it *indexBuildTask) Execute(ctx context.Context) error {
+	if rrcontrol.Enabled() {
+		if err := rrcontrol.VectorlessCheckpoint(ctx, it.req.GetCollectionID(), it.req.GetSegmentID(), "index_execute", map[string]any{"build_id": it.req.GetBuildID()}); err != nil {
+			return err
+		}
+	}
 	if it.index == nil {
 		return merr.WrapErrServiceInternalMsg("index input has not been prepared")
 	}
