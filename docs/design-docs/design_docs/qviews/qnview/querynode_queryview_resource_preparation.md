@@ -258,20 +258,28 @@ Release. Withdrawal and shutdown cancel their own work without reporting a new
 preparation failure for a replacement View.
 
 Segment admission distinguishes outstanding loader reservations from sustained
-capacity rejection. The loader returns the competing memory/disk reservation
-snapshot from the same admission check. Only reservations in the rejected
-resource dimension extend the five-second quiet grace window. Continuous
-capacity rejection is bounded by a thirty-second admission window even with
-competing loads; a rejection observed after either applicable window fails the
-affected View through `OnUnrecoverable`. Successful admission or a different
-admission error resets both windows. This does not classify capacity errors as
-Input errors or impose a timeout on metadata, I/O, or native loading. Fallback
-loader admission retains its existing merr code and carries the specific memory
-or disk reason as an in-process typed error.
+capacity rejection. The loader captures competing memory/disk reservations from
+the same `segmentLoadPacer` admission check on the in-process typed error. Only
+reservations in the rejected resource dimension extend the five-second quiet
+grace window. Continuous capacity rejection is bounded by a thirty-second
+admission window even with competing loads; a rejection observed after either
+applicable window fails the affected View through `OnUnrecoverable`. The window
+observes the complete preparation attempt, including admission inside physical
+loading (`PrepareLoad`/`Admit`/`Execute`) and inner checks such as eager
+Bloom-filter memory reservation. Inner checks that do not expose a
+competing-reservation snapshot use the bounded thirty-second contention window.
+Once admission is reached, successful preparation or an unrelated failure resets
+both windows. This does not classify capacity errors as Input errors or impose
+a timeout on metadata, I/O, or native loading. Fallback loader admission retains
+its existing merr code and carries the specific memory or disk reason as an
+in-process typed error.
 
-The failure callback carries the exact rejected Segment ID and an enum reason.
-The QN includes these facts in `QueryViewOfQueryNode.failed_segments` as
-`SegmentPerparingFailure` entries, alongside the existing Unrecoverable state.
+When sustained capacity rejection fails a View, QN reports every unprepared
+binding in that View with an active capacity rejection, including bindings
+still within their own retry windows. The single `OnUnrecoverable` callback
+carries one `SegmentPerparingFailure` per rejected Segment, ordered by Segment
+ID, with its latest rejection reason. `QueryViewOfQueryNode.failed_segments`
+excludes siblings that are catching up, already Ready, or never rejected.
 Memory, disk and caching-layer reservation rejection have separate reasons.
 Actual segment preparation returning `ErrSegcoreUnsupported` reports
 `UnsupportedCapability` immediately, without the reservation retry window. It

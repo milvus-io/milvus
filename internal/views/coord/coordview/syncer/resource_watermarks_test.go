@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/bytedance/mockey"
+	"github.com/cenkalti/backoff/v4"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -131,5 +132,52 @@ func TestResourceWatermarksQueryNodeDiscovery(t *testing.T) {
 		nodes, err = client.QueryNodes(t.Context())
 		require.ErrorIs(t, err, context.Canceled)
 		require.Nil(t, nodes)
+	})
+}
+
+func TestResourceWatermarksDoNotResetReconnectBackoff(t *testing.T) {
+	mockey.PatchConvey("watermark then Close retains growing backoff and invalidates samples", t, func() {
+		client := newMockViewSyncClient()
+		store := resourcewatermark.New()
+		var received, invalidated atomic.Int32
+		var start func(*resourcewatermark.Store, int64) func(*viewpb.NodeResourceWatermarks)
+		mockey.Mock((*resourcewatermark.Store).Start).Origin(&start).To(func(s *resourcewatermark.Store, id int64) func(*viewpb.NodeResourceWatermarks) {
+			apply := start(s, id)
+			return func(report *viewpb.NodeResourceWatermarks) {
+				apply(report)
+				if report == nil {
+					invalidated.Add(1)
+				} else {
+					received.Add(1)
+				}
+			}
+		}).Build()
+		client.openStreamFn = func(ctx context.Context, _ qviews.WorkNode) (viewpb.ViewSyncService_SyncQueryViewClient, error) {
+			stream := newMockStream(ctx)
+			stream.recvCh <- &viewpb.SyncResponse{Response: &viewpb.SyncResponse_ResourceWatermarks{ResourceWatermarks: &viewpb.NodeResourceWatermarks{Memory: 60}}}
+			stream.recvCh <- &viewpb.SyncResponse{Response: &viewpb.SyncResponse_Close{Close: &viewpb.SyncCloseResponse{}}}
+			return stream, nil
+		}
+		delays := make(chan time.Duration, 4)
+		mockey.Mock(waitReconnectBackoff).To(func(_ context.Context, bo *backoff.ExponentialBackOff) bool {
+			bo.RandomizationFactor = 0
+			delays <- bo.NextBackOff()
+			return received.Load() < 4
+		}).Build()
+		rs := newResumableSyncer(t.Context(), qviews.QueryNode{ID: 1}, client, nil, store)
+		defer rs.Close()
+		for _, expected := range []time.Duration{100 * time.Millisecond, 150 * time.Millisecond, 225 * time.Millisecond, 337500 * time.Microsecond} {
+			select {
+			case got := <-delays:
+				require.Equal(t, expected, got)
+			case <-time.After(time.Second):
+				t.Fatal("missing reconnect")
+			}
+		}
+		rs.Close()
+		require.EqualValues(t, 4, received.Load())
+		require.EqualValues(t, 4, invalidated.Load())
+		_, ok := store.Read(1, time.Now())
+		require.False(t, ok)
 	})
 }

@@ -97,6 +97,7 @@ type segmentBinding struct {
 	retryBackoff          *backoff.ExponentialBackOff
 	capacityRejectedSince time.Time
 	capacityFirstRejected time.Time
+	lastCapacityReason    viewpb.SegmentPerparingFailure_Reason
 }
 
 type preparedSegmentRead struct {

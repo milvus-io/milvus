@@ -316,12 +316,15 @@ func (a *segmentPreparation) completeOnce(err error) {
 			if terminal {
 				continue
 			}
+			// Physical loading performs admission through segmentLoadPacer and may
+			// also perform inner checks without a competing-reservation snapshot
+			// (for example eager Bloom-filter memory). Only a completed attempt
+			// can clear the rejection window; inner checks without a snapshot use
+			// the bounded contention window rather than assuming the node is quiet.
 			if b.reservationNeedsReplanLocked(now, competing, err) && b.view.ctx.Err() == nil && b.view.markFailedLocked() {
 				replans = append(replans, capacityReplan{
-					view: b.view,
-					failures: []*viewpb.SegmentPerparingFailure{{
-						SegmentId: r.id, Reason: reservationFailureReason(err),
-					}},
+					view:     b.view,
+					failures: b.view.capacityFailuresLocked(),
 				})
 				continue
 			}

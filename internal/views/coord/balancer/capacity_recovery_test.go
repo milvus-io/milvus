@@ -1,12 +1,15 @@
 package balancer
 
 import (
+	"context"
 	"testing"
+	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/views/coord/coordview"
+	"github.com/milvus-io/milvus/internal/views/coord/coordview/syncer"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
@@ -65,6 +68,52 @@ func TestCapacityAllocationDoesNotResolveCollectionPerSegment(t *testing.T) {
 
 func TestCapacityFailurePlacement(t *testing.T) {
 	testCapacityFailurePlacement(t, viewpb.SegmentPerparingFailure_ResourceReservationFailed)
+}
+
+func TestCapacityFailuresMoveTogetherAndRetainReadySibling(t *testing.T) {
+	registry := emptyRegistry(t, func(_ context.Context, group syncer.SyncGroup) error {
+		for node, views := range group.ViewsByNode {
+			for _, view := range views {
+				report := view.View.IntoProto()
+				preparing := view.View.State() == qviews.QueryViewStatePreparing
+				if preparing && node == qviews.NewQueryNode(1).Key() && report.Meta.LoadInfoVersion == 2 {
+					report.Meta.State = viewpb.QueryViewState_QueryViewStateUnrecoverable
+					report.QueryNode[0].Partitions[0].ReadySegmentIds = []int64{1001}
+					report.QueryNode[0].FailedSegments = []*viewpb.SegmentPerparingFailure{
+						{SegmentId: 1000, Reason: viewpb.SegmentPerparingFailure_MemoryLimitExceeded},
+						{SegmentId: 1002, Reason: viewpb.SegmentPerparingFailure_DiskLimitExceeded},
+					}
+				} else if preparing {
+					report.Meta.State = viewpb.QueryViewState_QueryViewStateReady
+				}
+				view.OnSyncResponse(qviews.NewQueryViewAtWorkNodeFromProto(report))
+			}
+		}
+		return nil
+	})
+	c := replicaCache(1, 2)
+	id := cacheShard(1, 10)
+	data := cacheData(1, id.VChannel, 100, 100, 100)
+	c.PublishDataView(1, data)
+	t.Cleanup(registry.RegisterPublicationListener(c.PublishShard))
+	mgr := registry.Ensure(id)
+	builder := qviews.NewQueryViewAtCoordBuilderFromMetadata(id, qviews.QueryViewBuilderMetadata{
+		CollectionID: 1, DataVersion: data.DataVersion,
+	}).SetAssignments(map[int64]map[int64][]int64{1: {1: {1000, 1001, 1002}}})
+	require.NoError(t, mgr.AddPreparing(t.Context(), builder.SetLoadInfoVersion(1)))
+	require.Eventually(t, func() bool { return mgr.Stats().UpVersion != nil }, 5*time.Second, time.Millisecond)
+
+	// Only the rejected segments should leave the serving layout on a required reload.
+	c.PublishLoadConfig(1, cfgFor(1, 10, []int64{1}, nil), 2)
+	require.NoError(t, mgr.AddPreparing(t.Context(), builder.SetLoadInfoVersion(2)))
+	require.Eventually(t, func() bool { return mgr.Stats().HasUnrecoverable }, 5*time.Second, time.Millisecond)
+	stats := mgr.Stats()
+	require.Len(t, stats.FailedResources[1], 2)
+	require.Contains(t, stats.Resources[1], coordview.ResourceKey{PartitionID: 1, SegmentID: 1001, DataVersion: data.DataVersion, LoadInfoVersion: 2})
+	plan := NewDefaultBalancePolicy().Plan(c, []qviews.ShardID{id})
+	require.Empty(t, plan.Releases)
+	require.Contains(t, plan.Prepares, id)
+	require.Equal(t, map[int64]int64{1000: 2, 1001: 1, 1002: 2}, assignmentsFromBuilder(plan.Prepares[id]))
 }
 
 func testCapacityFailurePlacement(t *testing.T, reason viewpb.SegmentPerparingFailure_Reason) {

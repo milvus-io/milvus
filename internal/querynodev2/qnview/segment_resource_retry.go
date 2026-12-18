@@ -1,6 +1,8 @@
 package qnview
 
 import (
+	"cmp"
+	"slices"
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
@@ -21,11 +23,13 @@ const (
 )
 
 func (b *segmentBinding) reservationNeedsReplanLocked(now time.Time, competing bool, err error) bool {
-	capacity := reservationFailureReason(err) != viewpb.SegmentPerparingFailure_Unknown
-	if !capacity {
+	reason := reservationFailureReason(err)
+	if reason == viewpb.SegmentPerparingFailure_Unknown {
 		b.capacityRejectedSince, b.capacityFirstRejected = time.Time{}, time.Time{}
+		b.lastCapacityReason = viewpb.SegmentPerparingFailure_Unknown
 		return false
 	}
+	b.lastCapacityReason = reason
 	if b.capacityFirstRejected.IsZero() {
 		b.capacityFirstRejected = now
 	}
@@ -42,6 +46,21 @@ func (b *segmentBinding) reservationNeedsReplanLocked(now time.Time, competing b
 		return false
 	}
 	return now.Sub(b.capacityRejectedSince) >= resourceCapacityRetryWindow
+}
+
+// One binding can exhaust its window while other rejected bindings are still retrying.
+func (v *viewResources) capacityFailuresLocked() []*viewpb.SegmentPerparingFailure {
+	var failures []*viewpb.SegmentPerparingFailure
+	for id, b := range v.bindings {
+		if b.capacityFirstRejected.IsZero() || b.lastCapacityReason == viewpb.SegmentPerparingFailure_Unknown || b.prepared != nil {
+			continue
+		}
+		failures = append(failures, &viewpb.SegmentPerparingFailure{SegmentId: id, Reason: b.lastCapacityReason})
+	}
+	slices.SortFunc(failures, func(a, b *viewpb.SegmentPerparingFailure) int {
+		return cmp.Compare(a.SegmentId, b.SegmentId)
+	})
+	return failures
 }
 
 func reservationFailureReason(err error) viewpb.SegmentPerparingFailure_Reason {
@@ -70,7 +89,10 @@ func reservationHasCompeting(err error) bool {
 	if errors.As(err, &admission) {
 		return admission.CompetingReservation()
 	}
-	return false
+	// Admission checks without a competing-reservation snapshot (for example
+	// eager Bloom-filter memory) use the bounded contention window rather than
+	// assuming the node is quiet.
+	return true
 }
 
 func newResourceRetryBackoff(initial time.Duration) *backoff.ExponentialBackOff {
@@ -121,4 +143,5 @@ func (b *segmentBinding) resetRetryLocked() {
 	b.retryAfter = time.Time{}
 	b.capacityRejectedSince = time.Time{}
 	b.capacityFirstRejected = time.Time{}
+	b.lastCapacityReason = viewpb.SegmentPerparingFailure_Unknown
 }
