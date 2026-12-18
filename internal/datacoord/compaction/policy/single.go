@@ -134,7 +134,7 @@ func (policy *SingleCompactionPolicy) TriggerSegmentSortCompaction(
 		log.Info(ctx, "skip sort compaction for external collection", mlog.FieldCollectionID(collection.ID))
 		return nil
 	}
-	if meta.NewPKLookupPolicy(collection).Builds(segment) {
+	if !meta.NewPKLookupPolicy(collection).AllowsSort(segment, policy.Meta.IndexCatalog) {
 		return nil
 	}
 	if !canTriggerSortCompaction(segment) {
@@ -212,7 +212,7 @@ func (policy *SingleCompactionPolicy) triggerSortCompaction(
 	pk := meta.NewPKLookupPolicy(collection)
 	triggerableSegments := policy.Meta.SelectSegments(ctx, meta.WithCollection(collectionID),
 		meta.SegmentFilterFunc(func(seg *meta.SegmentInfo) bool {
-			return (!excluded.Contain(seg.GetID()) || groupSort[seg.GetID()]) && canTriggerSortCompaction(seg) && !pk.Builds(seg) &&
+			return (!excluded.Contain(seg.GetID()) || groupSort[seg.GetID()]) && canTriggerSortCompaction(seg) && pk.AllowsSort(seg, policy.Meta.IndexCatalog) &&
 				!policy.Meta.IsSegmentCompactionProtected(seg.GetID())
 		}))
 	if len(triggerableSegments) == 0 {

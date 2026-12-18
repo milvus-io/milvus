@@ -35,9 +35,10 @@ compaction. Under these settings `auto` resolves to `either`.
 The sort scheduler also requires `dataCoord.enableCompaction`. Unknown policy
 values fall back to `sorted` when sorting is enabled and to `none` otherwise.
 Use `sorted` with sort compaction enabled for the previous write strategy.
-Strict `pk_indexed` requires a supported primary key. Use `auto` for mixed
-deployments containing namespace collections. External collections bypass the
-PK gate.
+For a schema that cannot use a single-column PK lookup, including a legacy
+namespace collection, both `either` and `pk_indexed` require physical ordering.
+This keeps scheduling and readiness consistent even if the cluster uses strict
+mode. External collections bypass the PK gate.
 
 ### Flush and compaction
 
@@ -51,20 +52,23 @@ PK gate.
    index and stats inspectors directly. The implicit lookup, user indexes
    and text/JSON stats can build on the same unsorted segment. Periodic
    reconciliation also covers collections with no user indexes.
-   Immediate and periodic sort selection skip the segment. Empty segments,
-   L0 deletes, external data, namespace ordering and import or clustering
-   intermediates retain their existing handling.
-3. Mix compaction may consume a visible unsorted segment with a ready lookup.
-   Its output has a new offset space. DataCoord schedules a fresh build for
-   each eligible unsorted L1 output, including invisible staged members.
-   Sorted outputs satisfy `either` directly. The compactor never copies
-   input PK indexes. The reserved `CompactionPlan.build_pk_index` field is
-   unused. No inline builder or result wire field is required.
-4. Ordinary flush publishes data synchronously. A reader of the initial
-   revision can use the existing unsorted fallback. The index commit drives
-   a new DataView for the same segment. Staged compaction output must pass
-   PK, user-index, data, schema and stats readiness before publication.
-   Existing pinned views keep their accepted revision.
+   Both sort triggers skip the segment unless the lookup fails under `either`.
+   Empty segments, L0 deletes, external data, namespace ordering and import
+   or clustering intermediates retain their existing handling.
+3. Under `either` or `pk_indexed`, ordinary mix compaction of an eligible
+   schema uses `mergeSplit` even when every input is sorted. Existing sorted
+   segments transition on their next mix without an upgrade rewrite.
+   DataCoord pins the merge settings per task for resource estimation and
+   dispatch through the existing plan JSON. Input sort flags remain accurate.
+   Other policies and schemas retain their merge settings.
+4. Mix can consume visible unsorted inputs with ready lookups. Output offsets
+   are new, so each eligible unsorted L1 output gets its own build, including
+   staged members. A sorted result from an older plan satisfies `either`
+   directly. Strict mode builds a lookup even then. The compactor never
+   copies input PK indexes. `CompactionPlan.build_pk_index` remains unused.
+5. Ordinary flush publishes data synchronously. Readers can use the unsorted
+   fallback while the lookup builds. Staged compaction output must pass PK,
+   user-index, data, schema and stats readiness before publication.
 
 ### System PK index identity
 
@@ -78,8 +82,26 @@ build ID for each build.
 The inspector checks retained tasks and segment summaries before enqueueing.
 A running or failed task retains its normal lifecycle. Both the coordinator
 fast path and worker threshold checks require a real build even for one row.
-A successful worker response with no files triggers retry and cannot become
-a finished PK lookup.
+A successful worker response with no files cannot satisfy readiness. DataCoord
+redispatches such a result only for dispatch versions 1 through 3. At version
+4 or later it records a terminal failure. The persisted `IndexVersion` survives
+restart and counts all dispatches, including earlier transient retries. A worker
+`Retry` still follows the ordinary retry path. If catalog persistence fails,
+DataCoord polls the same result again.
+
+### Terminal lookup failures
+
+The newest retained failed build suppresses duplicate scheduling. After the
+failure is durable, DataCoord wakes sort selection and staged group inspection.
+
+* With `either` and sorting enabled, physical sort can replace a failed
+  unsorted segment. A staged mix uses the existing group sort protocol and
+  keeps its sources visible until the replacement passes readiness.
+* With `pk_indexed`, or explicit `either` without sorting for an unsorted
+  output, a terminal failure aborts the staged mix and keeps its sources.
+  Import and clustering retain their own publication protocols.
+* An already visible flush stays readable through the existing fallback.
+  Without a usable replacement its PK term remains unsatisfied.
 
 ### Manifest publication and recovery
 
@@ -117,6 +139,14 @@ same response includes its live index ID. This keeps user index selection and
 the physical lookup independent. Both loaders derive `pk_index_type=STL_SORT`
 from the reserved artifact identity at load time. A user-supplied marker is
 ignored. Malformed manifest identities or file paths fail load validation.
+
+When a lookup arrives after the first load, committing the new manifest
+revision advances the DataView for the same segment. A reader pinned to the
+old view keeps its revision. QueryNode can resolve the new index without
+reloading the base data. This does not guarantee immediate eviction of a
+previously built lazy PK map. For catalog-only completion, recomputing an
+unchanged loadable projection may leave the current view intact. Readers
+can continue using the fallback until a subsequent load.
 
 ### segcore query dispatch
 
@@ -208,7 +238,10 @@ Verify point, range, ordered iteration, duplicate keys, deletes and reload.
 For staged mix outputs verify fresh offsets and publication after readiness.
 Inject a catalog failure between artifact creation and commit, then retry
 and verify the old view remains readable. Test disabled manifest writes and
-legacy sorted data under `auto`.
+legacy sorted data under `auto`. Check that all-sorted mix plans and resource
+estimates agree under both write strategies. Deliver empty results across a
+restart and verify the terminal record, sort replacement and strict-mode
+abort. Load a later lookup revision while the earlier view is pinned.
 
 For write amplification compare equal workloads before creating any user
 index. Sum the increments of `milvus_storage_filesystem_write_bytes` with
@@ -282,7 +315,7 @@ to lazy.
 
 - **CPU**: one O(n log n) sort (`seal()` = `std::sort`) + full-column read
   (`PrefetchChunks` all chunks) + offset2pk compression per load. Same order as
-  compaction pre-building, but paid **per replica, per load**; pre-building
+  a persisted lookup build, but paid **per replica, per load**; pre-building
   runs once and is persisted and reused across replicas.
 - **Memory peak**: build-time `all_pks` (extra n×8 B for int64) + the unsealed
   array + pk2offset + offset2pk coexist; peak exceeds steady state.
@@ -315,12 +348,10 @@ function at a different time**. Moving it to load (eager):
 
 ### 3. Data-availability timing
 
-- **Write side (when data is queryable)**: with pre-building, segment
-  publication depends on compaction finishing the index artifact
-  (`PKLookupReady` gate) — the index build sits on the write path and delays
-  data availability. With on-the-fly, compaction runs only `mergeSplit` and
-  builds no index — the same batch of data becomes queryable sooner. This is
-  on-the-fly's largest structural advantage over pre-building.
+- **Write side (when data is queryable)**: an ordinary flush can serve
+  through the lazy fallback while the persisted lookup builds. The
+  `PKLookupReady` gate delays publication of staged mix replacements.
+  Their sources remain visible during the build.
 - **Read side (when a segment can serve)**: eager is ready only after the
   load-time sort (available time = column load + sort); lazy can serve right
   after load and pays the sort on the first query. Eager pushes the

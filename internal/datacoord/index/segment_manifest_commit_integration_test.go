@@ -1078,9 +1078,21 @@ func TestPKLookupManifestPublicationRetry(t *testing.T) {
 	}}})
 	original := packed.MarshalManifestPath("/tmp/milvus/insert_log/1/10/210", 1)
 	require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
-		ID: 210, CollectionID: 1, PartitionID: 10, NumOfRows: 1, State: commonpb.SegmentState_Flushed,
+		ID: 210, CollectionID: 1, PartitionID: 10, InsertChannel: "pk-ch", NumOfRows: 1, State: commonpb.SegmentState_Flushed,
 		Level: datapb.SegmentLevel_L1, StorageVersion: storage.StorageV3, ManifestPath: original,
 	})))
+	// Ordinary flush is already visible before the lookup finishes.
+	manager, err := dataview.RecoverManager(ctx, mt.Catalog, func(context.Context, int64) (bool, error) { return true, nil }, mt.LoadableProjection, nil, nil)
+	require.NoError(t, err)
+	mt.DataViewManager = manager
+	loadable, err := mt.LoadableProjection(ctx, 1, nil)
+	require.NoError(t, err)
+	require.Len(t, loadable, 1)
+	_, err = manager.OnBootstrapCollection(ctx, dataview.BootstrapCollectionDataViewEvent{CollectionID: 1, VChannels: []string{"pk-ch"}, Segments: loadable})
+	require.NoError(t, err)
+	previous, err := manager.Latest(ctx, 1)
+	require.NoError(t, err)
+	defer previous.Deref()
 	row := &model.SegmentIndex{
 		CollectionID: 1, PartitionID: 10, SegmentID: 210, NumRows: 1, IndexID: -100, IndexType: "STL_SORT",
 		BuildID: 102, IndexVersion: 1, IndexState: commonpb.IndexState_InProgress,
@@ -1099,6 +1111,18 @@ func TestPKLookupManifestPublicationRetry(t *testing.T) {
 	require.NoError(t, task.SetJobInfo(result))
 	seg := mt.GetSegment(ctx, 210)
 	require.NotEqual(t, original, seg.GetManifestPath())
+	_, revision, err := packed.UnmarshalManifestPath(seg.GetManifestPath())
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		next, err := manager.Latest(ctx, 1)
+		if err != nil || next == nil {
+			return false
+		}
+		defer next.Deref()
+		return next.Version().GetCompactVersion() == previous.Version().GetCompactVersion()+1 &&
+			next.DataView().GetShards()[0].GetPartitions()[0].GetSegmentManifestVersions()[0] == revision
+	}, 5*time.Second, time.Millisecond)
+	require.EqualValues(t, 1, previous.DataView().GetShards()[0].GetPartitions()[0].GetSegmentManifestVersions()[0])
 	entries := store.Revisions[seg.GetManifestPath()]
 	require.Len(t, entries, 1)
 	require.EqualValues(t, -100, entries[0].IndexID)

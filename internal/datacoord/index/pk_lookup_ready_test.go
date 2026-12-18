@@ -129,6 +129,8 @@ func TestGetPKLookupIndexReadyMergedSource(t *testing.T) {
 		tasks := typeutil.NewConcurrentMap[int64, *model.SegmentIndex]()
 		tasks.Insert(systemPKIndex, taskRow(commonpb.IndexState_Failed, 31, false))
 		im.SegmentIndexes.Insert(segmentID, tasks)
+		_, failed := im.GetPKLookupIndexFailure(collectionID, segmentID, pkFieldID)
+		require.True(t, failed)
 		require.False(t, im.GetPKLookupIndexReady(collectionID, segmentID, pkFieldID))
 	})
 
@@ -142,6 +144,8 @@ func TestGetPKLookupIndexReadyMergedSource(t *testing.T) {
 		tasks := typeutil.NewConcurrentMap[int64, *model.SegmentIndex]()
 		tasks.Insert(systemPKIndex, taskRow(commonpb.IndexState_Failed, 30, false))
 		im.SegmentIndexes.Insert(segmentID, tasks)
+		_, failed := im.GetPKLookupIndexFailure(collectionID, segmentID, pkFieldID)
+		require.False(t, failed)
 		require.True(t, im.GetPKLookupIndexReady(collectionID, segmentID, pkFieldID))
 	})
 

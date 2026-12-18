@@ -563,7 +563,9 @@ func (t *mixCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 		return nil, err
 	}
 
-	// Unsorted outputs are intermediate segments. Their final sort builds the index.
+	// Only sorted outputs get inline text indexes. The stats inspector
+	// handles unsorted PK lookup outputs. Other unsorted outputs get
+	// their indexes during a subsequent sort compaction.
 	textIndexStart := time.Now()
 	for _, segment := range res {
 		if segment.GetNumOfRows() == 0 || !segment.GetIsSorted() {

@@ -17,6 +17,7 @@
 package meta
 
 import (
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 )
@@ -25,18 +26,28 @@ import (
 // legacy sort scheduling, including when collection metadata is unavailable.
 type PKLookupPolicy struct {
 	FieldID int64
-	strict  bool
+	mode    string
 }
 
 func NewPKLookupPolicy(collection *CollectionInfo) PKLookupPolicy {
 	if collection == nil {
 		return PKLookupPolicy{}
 	}
-	policy := resolvePKReadyPolicy()
-	if policy != pkReadyPolicyEither && policy != pkReadyPolicyPkIndexed {
-		return PKLookupPolicy{}
+	return PKLookupPolicyForSchema(collection.Schema)
+}
+
+// PKLookupPolicyForSchema uses the same eligibility for planning, scheduling
+// and publication. In particular a namespace requires physical ordering.
+func PKLookupPolicyForSchema(schema *schemapb.CollectionSchema) PKLookupPolicy {
+	mode := resolvePKReadyPolicy()
+	if mode != pkReadyPolicyEither && mode != pkReadyPolicyPkIndexed {
+		return PKLookupPolicy{mode: mode}
 	}
-	return PKLookupPolicy{FieldID: indexparams.PKLookupFieldID(collection.Schema), strict: policy == pkReadyPolicyPkIndexed}
+	id := indexparams.PKLookupFieldID(schema)
+	if id == 0 {
+		return PKLookupPolicy{mode: pkReadyPolicySorted}
+	}
+	return PKLookupPolicy{FieldID: id, mode: mode}
 }
 
 // Builds includes staged mix outputs. A pre-upgrade invisible flush must finish
@@ -47,10 +58,23 @@ func (p PKLookupPolicy) Builds(segment *SegmentInfo) bool {
 		return false
 	}
 	if segment.GetIsSorted() || segment.GetIsSortedByNamespace() {
-		return p.strict
+		return p.mode == pkReadyPolicyPkIndexed
 	}
 	return segment.GetLevel() == datapb.SegmentLevel_L1 &&
 		(!segment.GetIsInvisible() || (segment.GetCreatedByCompaction() && len(segment.GetCompactionFrom()) > 0))
+}
+
+// AllowsSort leaves eligibility checks to the sort scheduler. Under either,
+// a retained failed lookup allows the scheduler to replace the segment.
+func (p PKLookupPolicy) AllowsSort(segment *SegmentInfo, catalog SegmentIndexCatalog) bool {
+	if !p.Builds(segment) {
+		return true
+	}
+	if p.mode != pkReadyPolicyEither || catalog == nil {
+		return false
+	}
+	_, failed := catalog.GetPKLookupIndexFailure(segment.GetCollectionID(), segment.GetID(), p.FieldID)
+	return failed
 }
 
 // NeedsFlushSort is evaluated before the final row count is installed.

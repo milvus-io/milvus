@@ -108,6 +108,8 @@ type SegmentIndexCatalog interface {
 	// GetPKLookupIndexReady checks the newest system task or published
 	// summary for a finished STL_SORT artifact on the primary field.
 	GetPKLookupIndexReady(collectionID, segmentID, pkFieldID UniqueID) bool
+	// GetPKLookupIndexFailure only reports the newest live system build.
+	GetPKLookupIndexFailure(collectionID, segmentID, pkFieldID UniqueID) (string, bool)
 }
 
 // CompactionProtection answers whether a snapshot pins a segment or a

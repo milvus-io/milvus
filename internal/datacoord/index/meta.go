@@ -1195,6 +1195,23 @@ func (m *IndexMeta) GetIndexedSegments(collectionID int64, segmentIDs, fieldIDs 
 	return ret
 }
 
+// GetPKLookupIndexFailure shares the newest-build rule with readiness. A
+// superseded failed task must never trigger a replacement of a usable segment.
+func (m *IndexMeta) GetPKLookupIndexFailure(collectionID, segmentID, pkFieldID UniqueID) (string, bool) {
+	if pkFieldID <= 0 {
+		return "", false
+	}
+	var reason string
+	var failed bool
+	m.readSegmentIndexRecords(segmentID, func(records segmentIndexRecords) {
+		task, _ := records.lookup(-pkFieldID)
+		if task != nil && task.CollectionID == collectionID && !task.IsDeleted && task.IndexState == commonpb.IndexState_Failed {
+			reason, failed = task.FailReason, true
+		}
+	})
+	return reason, failed
+}
+
 // GetPKLookupIndexReady inspects the newest record without opening a manifest.
 // A successful no-file completion (valid for ordinary small indexes) cannot
 // serve as the access path for an unsorted segment.

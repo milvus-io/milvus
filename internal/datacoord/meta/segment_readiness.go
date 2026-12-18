@@ -67,13 +67,7 @@ type segmentReadiness struct {
 	// RequireSorted is the gate boolean — none removes the gate entirely, every
 	// other policy gates on when the collection is not external.
 	RequireSorted bool
-	pkPolicy      string
-
-	// PK lookup term. pkFieldID is the collection's primary field ID, used to
-	// address the system PK lookup index row (negative IndexID -(pkFieldID)) in
-	// segment index meta (design §System PK index identity). Zero when the
-	// collection has no primary field; the catalog query then never matches.
-	pkFieldID int64
+	pkPolicy      PKLookupPolicy
 
 	// Stats term.
 	RequireTextStats     bool
@@ -98,13 +92,13 @@ func (m *Meta) PrepareReadiness(collection *CollectionInfo) *segmentReadiness {
 	if collection == nil || collection.Schema == nil {
 		return nil
 	}
-	policy := resolvePKReadyPolicy()
+	policy := NewPKLookupPolicy(collection)
 	r := &segmentReadiness{
 		collectionID:         collection.ID,
 		collection:           collection,
 		indexMeta:            m.IndexCatalog,
 		SchemaVersion:        collection.Schema.GetVersion(),
-		RequireSorted:        policy != pkReadyPolicyNone && !collection.IsExternal(),
+		RequireSorted:        policy.mode != pkReadyPolicyNone && !collection.IsExternal(),
 		pkPolicy:             policy,
 		minRowsToEnableIndex: Params.DataCoordCfg.MinSegmentNumRowsToEnableIndex.GetAsInt64(),
 	}
@@ -125,15 +119,6 @@ func (m *Meta) PrepareReadiness(collection *CollectionInfo) *segmentReadiness {
 	}
 	r.RequireTextStats = len(r.textStatsFieldIDs) > 0
 	r.RequireJSONKeyStats = len(r.jsonKeyStatsFieldIDs) > 0
-
-	// PK lookup term: resolve the primary field so the pk_indexed branch can
-	// address the system PK lookup index row in segment index meta (negative
-	// IndexID -(pkFieldID), design §System PK index identity). A collection
-	// without a primary field leaves the ID at its zero value, and the catalog
-	// query never matches a real row.
-	if pkSchema, err := typeutil.GetPrimaryFieldSchema(collection.Schema); err == nil {
-		r.pkFieldID = pkSchema.GetFieldID()
-	}
 
 	// Index term: all vector fields, struct vector sub-fields included, must be
 	// indexed; when DVForceAllIndexReady every scalar-indexed field must be too
@@ -251,19 +236,22 @@ func (r *segmentReadiness) PKLookupReady(segment *SegmentInfo) bool {
 	// index meta (design R1/R2) — the segment index catalog, not a SegmentInfo
 	// mirror, is the authority.
 	dataSorted := segment.GetIsSorted() || segment.GetIsSortedByNamespace()
-	pkIndexed := r.indexMeta != nil &&
-		r.indexMeta.GetPKLookupIndexReady(r.collectionID, segment.GetID(), r.pkFieldID)
-	switch r.pkPolicy {
-	case pkReadyPolicySorted:
+	if r.pkPolicy.FieldID == 0 || (dataSorted && r.pkPolicy.mode == pkReadyPolicyEither) {
 		return dataSorted
-	case pkReadyPolicyPkIndexed:
-		return pkIndexed
-	case pkReadyPolicyEither:
-		return dataSorted || pkIndexed
 	}
-	// resolvePKReadyPolicy never returns none/auto/unknown here (they gate off
-	// or degrade to sorted); keep the strictest fallback as a defense in depth.
-	return dataSorted
+	return r.indexMeta != nil && r.indexMeta.GetPKLookupIndexReady(r.collectionID, segment.GetID(), r.pkPolicy.FieldID)
+}
+
+// PKLookupFailure reports terminal failures that cannot be repaired by
+// replacing a mix output with a sorted segment.
+func (r *segmentReadiness) PKLookupFailure(segment *SegmentInfo) (string, bool) {
+	if !r.RequireSorted || r.pkPolicy.FieldID == 0 || r.indexMeta == nil {
+		return "", false
+	}
+	if r.pkPolicy.mode == pkReadyPolicyEither && (EnableSortCompaction() || segment.GetIsSorted() || segment.GetIsSortedByNamespace()) {
+		return "", false
+	}
+	return r.indexMeta.GetPKLookupIndexFailure(r.collectionID, segment.GetID(), r.pkPolicy.FieldID)
 }
 
 // statsReady checks produced artifacts independently of scheduling eligibility.

@@ -53,4 +53,11 @@ func TestPKLookupWritePolicy(t *testing.T) {
 	require.True(t, NeedsFlushSort(coll, seg.Level))
 	require.False(t, NewPKLookupPolicy(coll).Builds(seg))
 	require.False(t, NeedsFlushSort(coll, datapb.SegmentLevel_L0))
+	require.NoError(t, Params.Save(key.Key, "pk_indexed"))
+	require.True(t, NeedsFlushSort(coll, seg.Level))
+	require.False(t, NewPKLookupPolicy(coll).Builds(seg))
+	readiness := NewEmptyTestMeta().PrepareReadiness(coll)
+	require.False(t, readiness.PKLookupReady(seg))
+	seg.IsSortedByNamespace = true
+	require.True(t, readiness.PKLookupReady(seg))
 }

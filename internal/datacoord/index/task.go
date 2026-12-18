@@ -52,6 +52,10 @@ import (
 
 const enableArraySortIndexKey = "enable_array_sort_index"
 
+// IndexVersion is the durable dispatch number, starting at one. Allow up to
+// three redispatches on an empty success. A worker Retry is never capped.
+const maxPKLookupEmptyResultRetries = 3
+
 type indexBuildTask struct {
 	*model.SegmentIndex
 
@@ -266,6 +270,14 @@ func (it *indexBuildTask) finishUnpublishedTask(ctx context.Context, result *wor
 	}
 	if result.GetState() == commonpb.IndexState_Finished {
 		it.meta.RecomputeDataView(ctx, it.CollectionID)
+	} else if it.IndexID < 0 && result.GetState() == commonpb.IndexState_Failed {
+		// Wake both consumers only after the failure is durable. They
+		// recheck the current policy and build before taking action.
+		it.meta.NotifySegmentChangeGroups(it.CollectionID)
+		select {
+		case meta.GetStatsTaskChSingleton() <- it.SegmentID:
+		default:
+		}
 	}
 	it.SetState(indexpb.JobState(result.GetState()), result.GetFailReason())
 	return nil
@@ -1058,8 +1070,14 @@ func (it *indexBuildTask) QueryTaskOnWorker(cluster session.Cluster) {
 					mlog.Int64("taskID", it.BuildID), mlog.String("result state", info.GetState().String()),
 					mlog.String("failReason", info.GetFailReason()))
 				if it.IndexID < 0 && info.GetState() == commonpb.IndexState_Finished && len(info.GetIndexFileKeys()) == 0 {
-					it.dropAndResetTaskOnWorker(cluster, "PK lookup worker returned no artifact")
-					return
+					const reason = "PK lookup worker returned no artifact"
+					if segIndex.IndexVersion <= maxPKLookupEmptyResultRetries {
+						it.dropAndResetTaskOnWorker(cluster, reason)
+						return
+					}
+					// Use the ordinary terminal result path. If persistence fails,
+					// keep the worker result for the next poll of this attempt.
+					info = &workerpb.IndexTaskInfo{BuildID: it.BuildID, State: commonpb.IndexState_Failed, FailReason: reason}
 				}
 				if err := it.SetJobInfo(info); err != nil {
 					// Leave the task InProgress: the worker keeps the result

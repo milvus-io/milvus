@@ -9460,7 +9460,8 @@ re-ingesting. A job that timed out before applying carries 0 and left the collec
 		Doc: `PK lookup scheduling and readiness for sealed segments.
 auto (default) uses either when sort compaction is enabled and none otherwise.
 either builds STL_SORT for eligible unsorted L1 segments and accepts existing sorted segments.
-pk_indexed requires a persisted lookup even on sorted segments.
+pk_indexed requires a persisted lookup even on eligible sorted segments.
+Both lookup policies use physical ordering for unsupported schemas such as namespace collections.
 sorted requires physical ordering and uses the existing sort scheduler.
 none disables the PK readiness gate and keeps existing sort scheduling.`,
 		DefaultValue: "auto",
