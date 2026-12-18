@@ -22,12 +22,12 @@ import (
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/metastore"
 	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_broadcaster"
@@ -76,8 +76,8 @@ func TestRestoreSnapshotRejectedWithPKIndex(t *testing.T) {
 	})
 
 	t.Run("PRIMARY_KEY index created on restored collection triggers rollback", func(t *testing.T) {
-		catalog := catalogmocks.NewDataCoordCatalog(t)
-		catalog.EXPECT().CreateIndex(mock.Anything, mock.Anything).Return(nil).Maybe()
+		catalog := catalogmocks.NewGenericCatalog(t)
+		catalogmocks.ExpectSaves(catalog, metastore.IndexType, nil)
 		idxMeta := index.NewSegmentIndexMeta(catalog)
 		require.NoError(t, idxMeta.CreateIndex(ctx, &model.Index{
 			CollectionID: 2,

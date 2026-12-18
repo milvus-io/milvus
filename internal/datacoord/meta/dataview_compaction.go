@@ -23,6 +23,8 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -98,6 +100,9 @@ func (m *Meta) LoadableProjection(ctx context.Context, collectionID int64, previ
 			return false
 		}
 		for _, index := range indexes {
+			if !indexparamcheck.IsBuiltPerSegment(common.GetIndexType(index.IndexParams)) {
+				continue
+			}
 			// Check IDs, not just fields: scalar and multiple JSON-path indexes all
 			// participate. Small/no-training builds are Finished by the scheduler.
 			if m.IndexCatalog.GetSegmentIndexState(collectionID, id, index.IndexID).GetState() != commonpb.IndexState_Finished {

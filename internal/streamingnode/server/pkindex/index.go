@@ -78,10 +78,11 @@ type Index struct {
 	// schedule holds the handover driver bookkeeping for this Index.
 	schedule handoverSchedule
 
-	// recovered is the manifest of the vchannel at the open, set by
-	// setCommitted, installed by install, and cleared by Reset. Guarded by
-	// sstStore.mu. Nil when the vchannel had none.
-	recovered *ManifestView
+	// recoveredMu guards recovered, the manifest of the vchannel at the open,
+	// set by setCommitted, installed by install, and cleared by Reset. Nil when
+	// the vchannel had none.
+	recoveredMu sync.Mutex
+	recovered   *ManifestView
 
 	// failWrites, when set, makes every engine write of Apply fail with it.
 	// Only the tests set it.

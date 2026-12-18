@@ -91,6 +91,14 @@ func (a *pkIndexWALAdapter) OnPromote(tt uint64) {
 // Lookup implements interceptors.PKIndexLookup.
 func (a *pkIndexWALAdapter) Lookup(vchannel string) (interceptors.PKIndexTarget, bool, error) {
 	ch := a.rec.Manager()
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	// Hold a.mu across LastObserved/IndexOf and barrier checks so two concurrent
+	// writers cannot interleave: a writer holding a stale nil idx or stale
+	// lastObserved would otherwise see pending/promoteTT/dropped already retired
+	// by another writer and bypass deduplication or use a dropped index.
+	// Lock order is strictly a.mu -> ch.mu (PChannelIndexManager never calls back).
 	// Memory-order invariant: read LastObserved BEFORE IndexOf so an observe
 	// position strictly past T always accompanies every Index opened/detached at <= T.
 	lastObserved := ch.LastObserved()
@@ -99,19 +107,16 @@ func (a *pkIndexWALAdapter) Lookup(vchannel string) (interceptors.PKIndexTarget,
 		return interceptors.PKIndexTarget{}, false, err
 	}
 
-	a.mu.Lock()
 	// 0. Post-SwitchOver promotion barrier: wait until observe has processed
 	//    every replicated message up to promoteTT.
 	if a.promoteTT > 0 {
 		if lastObserved > a.promoteTT {
 			a.promoteTT = 0
 		} else {
-			promoteTT := a.promoteTT
-			a.mu.Unlock()
 			return interceptors.PKIndexTarget{}, false, &pendingEnableWaitError{
 				ch:       ch,
 				vchannel: "",
-				tt:       promoteTT,
+				tt:       a.promoteTT,
 			}
 		}
 	}
@@ -130,18 +135,15 @@ func (a *pkIndexWALAdapter) Lookup(vchannel string) (interceptors.PKIndexTarget,
 	if pending, hasPending := a.pending[vchannel]; hasPending {
 		if idx != nil && (idx.IndexID() == pending.indexID || idx.EnableTimeTick() >= pending.tt) {
 			delete(a.pending, vchannel)
-			a.mu.Unlock()
 			return interceptors.PKIndexTarget{Decider: idx.Decider(), PKDataType: idx.PKDataType()}, true, nil
 		}
 		if lastObserved > pending.tt {
 			delete(a.pending, vchannel)
-			a.mu.Unlock()
 			if idx != nil {
 				return interceptors.PKIndexTarget{Decider: idx.Decider(), PKDataType: idx.PKDataType()}, true, nil
 			}
 			return interceptors.PKIndexTarget{}, false, nil
 		}
-		a.mu.Unlock()
 		return interceptors.PKIndexTarget{}, false, &pendingEnableWaitError{
 			ch:       ch,
 			vchannel: vchannel,
@@ -149,7 +151,6 @@ func (a *pkIndexWALAdapter) Lookup(vchannel string) (interceptors.PKIndexTarget,
 		}
 	}
 
-	a.mu.Unlock()
 	if idx != nil {
 		return interceptors.PKIndexTarget{Decider: idx.Decider(), PKDataType: idx.PKDataType()}, true, nil
 	}
@@ -170,11 +171,11 @@ func (a *pkIndexWALAdapter) OnCreateIndexPending(vchannel string, indexID int64,
 // (drop-all or DropCollection).
 func (a *pkIndexWALAdapter) OnDropIndexAppended(vchannel string, indexIDs []int64, dropTT uint64) {
 	ch := a.rec.Manager()
-	lastObserved := ch.LastObserved()
-	idx, _ := ch.IndexOf(vchannel)
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	lastObserved := ch.LastObserved()
+	idx, _ := ch.IndexOf(vchannel)
 	// Lazily prune expired drop barriers from any vchannel (e.g. previously
 	// dropped collections whose vchannel will never receive another Lookup).
 	for vch, d := range a.dropped {
