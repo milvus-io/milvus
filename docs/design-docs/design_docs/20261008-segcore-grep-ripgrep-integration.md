@@ -1,14 +1,14 @@
 # Grep: QueryScan Execution and ripgrep Integration
 
 - **Created:** 2026-10-08
-- **Updated:** 2026-11-23
+- **Updated:** 2026-12-16
 - **Scope:** Current Grep implementation: matching engine, QueryScan execution,
   in-process Arrow transport and distributed computed results.
 - **Engine dependency:** ripgrep `15.2.0`, commit `e89fff89ac9af12e8d4ce9d5fd07beb408ca730f`
 
 ## Summary
 
-Grep searches independent VarChar/Text field values with a memory-only Rust
+Grep searches independent VarChar/Text values, declared JSON documents, concrete JSON string paths, and explicit `$meta` / `$meta[...]` dynamic inputs with a memory-only Rust
 matcher. QueryScan starts with filter/MVCC candidate offsets, reads and matches
 text in native batches, then reads PK/timestamp only for matching rows. The
 worker merges those rows, retrieves ordinary output fields for winners, and
@@ -21,7 +21,7 @@ and JSON details. The pipeline reads
 identities separately afterward. Each sealed native Grep call acquires its own
 read lease and captures its own snapshot. Candidate, identity and output reads
 do not share a request-owned snapshot object. Sealed segments may use NGRAM candidate bitmaps and bounded probing before
-reading text; see [Grep NGRAM acceleration](20261103-grep-ngram-index.md).
+reading text; see [Grep NGRAM acceleration](20261103-grep-ngram-index.md) and [Grep on JSON](20261216-grep-json.md).
 
 `milvus-grep-core` is a local path dependency of `tantivy-binding`. The final Rust
 artifact remains `libtantivy_binding.a`, linked into `milvus_core`. The C++ Grep
@@ -78,7 +78,7 @@ Tantivy index objects.
 
 ## 2. Goals and Scope
 
-Grep searches each VarChar/Text value as bytes. Details mode validates the
+Grep searches each VarChar/Text value and whole JSON document as stored bytes, and each concrete JSON string path as its decoded UTF-8 string (see [Grep on JSON](20261216-grep-json.md)). Details mode validates the
 complete matching and context lines it retains and returns their original text
 with byte spans. Invalid UTF-8 in a retained line fails the batch with
 `DataFormatBroken`. Count and existence modes do not materialize lines. Each non-NULL value is one
@@ -248,7 +248,7 @@ handles do not enter the distributed Query protocol.
 
 QueryScan runs Grep after filter/MVCC produces candidate offsets. Native code reads matching text in batches; the Go chain handles offsets and matching details. Only matching rows receive PK/timestamp lookup. The worker merges by PK/timestamp, reads ordinary output_fields for winners, then exports one protobuf result. Candidates, identities and details use in-process Arrow; RPC uses protobuf.
 
-Query accepts one QueryScan chain containing exactly one independent Grep operator. It declares one schema VarChar/Text input and one detail output. The text field is a native read dependency; the runtime DataFrame carries `$seg_offset` and, for element-level Query, `$query_element_indices`. Dynamic fields, expression children, multiple Grep operators and subsequent operators are unsupported. Document-level Grep can accompany `element_filter`; matching struct-array element text remains outside this scope. Query `count(*)`, aggregation, GROUP BY, ORDER BY and Query iterator are excluded; Grep `-c` counts lines within each selected text.
+Query accepts one QueryScan chain containing exactly one independent Grep operator. It declares one VarChar/Text/JSON root, concrete JSON string path, or explicit `$meta` / `$meta[...]` input and one detail output. The source field is a native read dependency; the runtime DataFrame carries `$seg_offset` and, for element-level Query, `$query_element_indices`. Implicit dynamic key lookups, JSON-path outputs, expression children, multiple Grep operators and subsequent operators are unsupported. Document-level Grep can accompany `element_filter`; matching struct-array element text remains outside this scope. Query `count(*)`, aggregation, GROUP BY, ORDER BY and Query iterator are excluded; Grep `-c` counts lines within each selected text.
 
 `output_columns` controls detail export; a chain exporting columns must have a name. Computed names cannot collide with collection or system fields. The protobuf stage is `FunctionChainStageQueryScan`, and the Go stage is `query_scan`. Static preparation validates structure, fields and output schema. Each segment creates its own chain/GrepOp, parses arguments and binds the segment. Native code compiles a matcher and creates a session per segment call, reusing them across that call's text batches.
 
@@ -1074,7 +1074,7 @@ Record concrete runs rather than claiming untested combinations or deployments.
 
 The [Go segcore adapter](../../../internal/util/segcore/grep.go) flattens parsed
 patterns into a byte buffer and lengths array, then passes them with scalar
-options in a `CGrepScanRequest` to the synchronous `ScanGrep` call. Go pins the pattern and length backing buffers with `runtime.Pinner` while passing this pointer-containing request. `runtime.KeepAlive` keeps
+options in a `CGrepScanRequest` to the synchronous `ScanGrep` call. Go pins the pattern, length, and optional `json_pointer` backing buffers with `runtime.Pinner` while passing this pointer-containing request. `runtime.KeepAlive` keeps
 the borrowed Go inputs alive through that call. The C++/Rust ABI views are assembled in native memory; Rust does not retain the Go request or its buffers.
 
 The candidate input is an Arrow RecordBatch exported through the C Data
@@ -1415,8 +1415,7 @@ normalization; native matching and Query integration require their own tests.
 
 ### C++ wrapper and FFI fault tests
 
-`GrepTest.cpp`, `GrepFaultTest.cpp` and `SegmentGrepTest.cpp` are collected by
-`all_tests` in the normal `BUILD_UNIT_TEST` build. Existing C++ UT and coverage
+`GrepTest.cpp` and `GrepFaultTest.cpp` are collected by `all_tests`, while `SegmentGrepTest.cpp` (containing `GrepScanTest` and `JsonGrepTest`) is built in `index_tests` in the normal `BUILD_UNIT_TEST` build. Existing C++ UT and coverage
 jobs run them without an additional executable or a standalone CMake project.
 Fault tests compile the unchanged `Grep.cpp` in their own translation unit
 with renamed C++ namespace, opaque handles and C ABI entry points. The test
@@ -1424,7 +1423,8 @@ implementations cannot replace real Rust symbols or affect other test cases.
 Production wrapper code has no test hooks or extra dispatch/lifetime state.
 
 ```sh
-internal/core/output/unittest/all_tests --gtest_filter='Grep.*:GrepFault.*:*GrepScanTest*'
+internal/core/output/unittest/all_tests --gtest_filter='Grep.*:GrepFault.*'
+./cmake_build/unittest/index_tests --gtest_filter='*Grep*'
 ```
 
 ### Acceptance Cases

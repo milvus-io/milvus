@@ -520,3 +520,171 @@ func scanGrepOffsets(ctx context.Context, segment native.Segment, offsets *array
 	defer record.Release()
 	return segment.ScanGrep(ctx, record, req)
 }
+
+func TestGrepSegmentInputContract(t *testing.T) {
+	paramtable.Init()
+	initcore.InitExecExpressionFunctionFactory()
+	initcore.InitLocalChunkManager(filepath.Join(paramtable.Get().LocalStorageCfg.Path.GetValue(), typeutil.QueryNodeRole))
+	require.NoError(t, initcore.InitMmapManager(paramtable.Get(), 1))
+	require.NoError(t, initcore.InitTieredStorage(paramtable.Get()))
+	const (
+		textID    = 101
+		payloadID = 102
+		metaID    = 103
+	)
+	schema := &schemapb.CollectionSchema{Name: "grep_json", EnableDynamicField: true, Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: textID, Name: "text", DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{{Key: "max_length", Value: "65535"}}},
+		{FieldID: payloadID, Name: "payload", DataType: schemapb.DataType_JSON, Nullable: true},
+		{FieldID: metaID, Name: "$meta", DataType: schemapb.DataType_JSON, IsDynamic: true},
+	}}
+	collection, err := segcore.CreateCCollection(&segcore.CreateCCollectionRequest{CollectionID: 101, Schema: schema})
+	require.NoError(t, err)
+	defer collection.Release()
+	segment, err := segcore.CreateCSegment(&segcore.CreateCSegmentRequest{Collection: collection, SegmentID: 101, SegmentType: segcore.SegmentTypeGrowing})
+	require.NoError(t, err)
+	defer segment.Release()
+	adapter := segcore.NewGrepSegment(segment)
+	pool := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer pool.AssertSize(t, 0)
+	builder := array.NewInt64Builder(pool)
+	builder.Append(0)
+	offsets := builder.NewInt64Array()
+	builder.Release()
+	defer offsets.Release()
+	normal, err := grep.Parse("-e timeout", 65536)
+	require.NoError(t, err)
+	zero, err := grep.Parse("-m0 -e timeout", 65536)
+	require.NoError(t, err)
+	base := native.ScanRequest{
+		Limit:           1,
+		CompileLimits:   native.CompileLimits{MaxRegexBytes: 1048576, MaxDFACacheBytes: 1048576},
+		ExecutionLimits: native.ExecutionLimits{BatchSize: 128, MaxResultBytes: 1048576},
+	}
+	for _, tc := range []struct {
+		name    string
+		field   int64
+		pointer string
+	}{
+		{"int64", 100, ""},
+		{"pointer on int64", 100, "/a"},
+		{"path on text", textID, "/message"},
+		{"pointer on text", textID, "/a"},
+		{"missing slash", payloadID, "message"},
+		{"bad escape", payloadID, "/a~2b"},
+		{"trailing tilde", payloadID, "/a~"},
+		{"embedded NUL", payloadID, "/a\x00b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := base
+			req.FieldID, req.JSONPointer = tc.field, tc.pointer
+			for _, spec := range []*grep.Spec{normal, zero} {
+				req.Spec = *spec
+				result, err := scanGrepOffsets(context.Background(), adapter, offsets, req)
+				require.Nil(t, result)
+				require.Equal(t, merr.SystemError, merr.GetErrorType(err))
+				require.Equal(t, int32(merr.CodeUnexpectedError), merr.Code(err), "%v", err)
+			}
+		})
+	}
+	for name, id := range map[string]int64{"payload": payloadID, "$meta": metaID} {
+		for _, pointer := range []string{"", "/message", "/a~1b/~0events/0/msg"} {
+			t.Run(name+pointer, func(t *testing.T) {
+				req := base
+				req.FieldID, req.JSONPointer, req.Spec = id, pointer, *zero
+				result, err := scanGrepOffsets(context.Background(), adapter, offsets, req)
+				require.NoError(t, err)
+				require.Empty(t, result.Positions)
+				require.Zero(t, result.Details.Len())
+				result.Release()
+
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				result, err = scanGrepOffsets(ctx, adapter, offsets, req)
+				require.Nil(t, result)
+				require.ErrorIs(t, err, context.Canceled)
+			})
+		}
+	}
+
+	const reference = `{"error_code":500,"message":"ok\nerror"}`
+	// Preserve the decoded key while avoiding a second raw document match.
+	const other = `{"\u0065rror_code":200,"message":"ok"}`
+	const escaped = `{"a/b":{"~events":[{"msg":"hit"}]}}`
+	jsonField := func(id int64, first, second string) *schemapb.FieldData {
+		rows := [][]byte{
+			[]byte(first), []byte(second), []byte(escaped),
+			[]byte(`{"message":123}`), []byte(`{"message":""}`),
+			[]byte(`{"message":"\uD800"}`), []byte(reference),
+		}
+		scalars := &schemapb.ScalarField{Data: &schemapb.ScalarField_JsonData{JsonData: &schemapb.JSONArray{Data: rows}}}
+		if id == payloadID {
+			scalars.ValidData = []bool{true, true, true, true, true, true, false}
+		}
+		return &schemapb.FieldData{FieldId: id, Type: schemapb.DataType_JSON, Field: &schemapb.FieldData_Scalars{Scalars: scalars}}
+	}
+	ids := []int64{0, 1, 2, 3, 4, 5, 6}
+	_, err = segment.Insert(context.Background(), &segcore.InsertRequest{
+		RowIDs:     ids,
+		Timestamps: []uint64{1, 1, 1, 1, 1, 1, 1},
+		Record: &segcorepb.InsertRecord{
+			NumRows: 7,
+			FieldsData: []*schemapb.FieldData{
+				{FieldId: 100, Type: schemapb.DataType_Int64, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: ids}}}}},
+				{FieldId: textID, Type: schemapb.DataType_VarChar, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{Data: make([]string, len(ids))}}}}},
+				jsonField(payloadID, reference, other),
+				jsonField(metaID, other, reference),
+			},
+		},
+	})
+	require.NoError(t, err)
+	scan := func(ctx context.Context, id int64, rows []int64, pointer, pattern string) (*native.ScanResult, error) {
+		b := array.NewInt64Builder(pool)
+		b.AppendValues(rows, nil)
+		input := b.NewInt64Array()
+		b.Release()
+		defer input.Release()
+		spec, err := grep.Parse(pattern, 65536)
+		require.NoError(t, err)
+		req := base
+		req.FieldID, req.Spec, req.JSONPointer, req.Limit = id, *spec, pointer, 100
+		return scanGrepOffsets(ctx, adapter, input, req)
+	}
+	for pos, id := range []int64{payloadID, metaID} {
+		for _, tc := range []struct {
+			pointer, pattern string
+			position         int
+			details          string
+		}{
+			{"", "-e error", pos, `{"items":[{"type":"match","line_number":1,"absolute_offset":0,"starts":[2,33],"ends":[7,38],"text":"{\"error_code\":500,\"message\":\"ok\\nerror\"}"}]}`},
+			{"/message", "-e error", pos, `{"items":[{"type":"match","line_number":2,"absolute_offset":3,"starts":[0],"ends":[5],"text":"error"}]}`},
+			{"/a~1b/~0events/0/msg", "-e hit", 2, `{"items":[{"type":"match","line_number":1,"absolute_offset":0,"starts":[0],"ends":[3],"text":"hit"}]}`},
+		} {
+			rows := []int64{0, 1, 2, 3, 4}
+			if id == payloadID {
+				rows = append(rows, 6)
+			}
+			result, err := scan(context.Background(), id, rows, tc.pointer, tc.pattern)
+			require.NoError(t, err)
+			defer result.Release()
+			require.Equal(t, []int{tc.position}, result.Positions)
+			require.JSONEq(t, tc.details, string(result.Details.(*array.Binary).Value(0)))
+		}
+		// Empty strings have zero lines. Numbers are never cast to strings.
+		for _, pattern := range []string{"-e ^$", "-e 123", "-e error_code"} {
+			empty, err := scan(context.Background(), id, []int64{0, 1, 3, 4}, "/message", pattern)
+			require.NoError(t, err)
+			require.Empty(t, empty.Positions)
+			empty.Release()
+		}
+		result, err := scan(context.Background(), id, []int64{0, 5}, "/message", "-e error")
+		require.Nil(t, result)
+		require.Equal(t, merr.SystemError, merr.GetErrorType(err))
+		require.Equal(t, int32(merr.CodeDataFormatBroken), merr.Code(err), "%v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result, err := scan(grepCancelOnDoneContext{Context: ctx, cancel: cancel}, payloadID, make([]int64, 1000000), "/absent", "-e hit")
+	require.Nil(t, result)
+	require.ErrorIs(t, err, merr.ErrSegcoreFollyCancel)
+}

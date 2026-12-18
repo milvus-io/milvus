@@ -28,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/queryutil"
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
@@ -101,23 +102,7 @@ func testRealViewQuery(t *testing.T, enableScan bool) {
 		if err != nil {
 			return nil, err
 		}
-		defer q.Release()
-		for i := range selected {
-			if err = q.Scan(ctx, i); err != nil {
-				return nil, err
-			}
-		}
-		if err = q.Reduce(ctx); err != nil {
-			return nil, err
-		}
-		if q.Output != nil && q.Output.Fields != nil {
-			for i := range q.Output.Fields.Count() {
-				if err = q.Output.Fields.Fetch(ctx, i); err != nil {
-					return nil, err
-				}
-			}
-		}
-		return q.Finish(ctx)
+		return executeViewQuery(ctx, q)
 	}
 	assertClientStatus := func(t *testing.T, err error, code int32, fragments ...string) {
 		t.Helper()
@@ -408,4 +393,207 @@ func testRealViewQuery(t *testing.T, enableScan bool) {
 		require.Equal(t, []int64{40}, result.GetIds().GetIntId().GetData())
 		assertText(t, result, "timeout forty")
 	})
+}
+
+func executeViewQuery(ctx context.Context, q *ViewQuery) (*internalpb.RetrieveResults, error) {
+	defer q.Release()
+	for i := range q.selected {
+		if err := q.Scan(ctx, i); err != nil {
+			return nil, err
+		}
+	}
+	if err := q.Reduce(ctx); err != nil {
+		return nil, err
+	}
+	if q.Output != nil && q.Output.Fields != nil {
+		for i := range q.Output.Fields.Count() {
+			if err := q.Output.Fields.Fetch(ctx, i); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return q.Finish(ctx)
+}
+
+func TestViewQueryRealJSONGrep(t *testing.T) {
+	paramtable.Init()
+	initcore.InitExecExpressionFunctionFactory()
+	initcore.InitLocalChunkManager(t.TempDir())
+	require.NoError(t, initcore.InitMmapManager(paramtable.Get(), 1))
+	initcore.InitTieredStorage(paramtable.Get())
+	ctx := context.Background()
+	manager := segments.NewManager()
+	schema := &schemapb.CollectionSchema{Name: "grep_json", EnableDynamicField: true, Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 121, Name: "payload", DataType: schemapb.DataType_JSON, Nullable: true},
+		{FieldID: 122, Name: "$meta", DataType: schemapb.DataType_JSON, IsDynamic: true},
+		{FieldID: 123, Name: "revision", DataType: schemapb.DataType_Int64},
+	}}
+	require.NoError(t, manager.Collection.PutOrRef(100, schema, &segcorepb.CollectionIndexMeta{}, &querypb.LoadMetaInfo{
+		LoadType: querypb.LoadType_LoadCollection, CollectionID: 100, PartitionIDs: []int64{10},
+	}))
+	collection := manager.Collection.Get(100)
+	defer segments.DeleteCollection(collection)
+	const (
+		reference = `{"error_code":500,"message":"ok\nerror"}`
+		other     = `{"\u0065rror_code":200,"message":"ok"}`
+		escaped   = `{"a/b":{"~events":[{"msg":"escaped error"}]}}`
+		nested    = `{"log":{"message":"meta\nerror"},"0":"zero error"}`
+		number    = `{"message":123}`
+	)
+	longField := func(id int64, values []int64) *schemapb.FieldData {
+		scalars := &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: values}}}
+		return &schemapb.FieldData{FieldId: id, Type: schemapb.DataType_Int64, Field: &schemapb.FieldData_Scalars{Scalars: scalars}}
+	}
+	jsonField := func(id int64, values []string, valid []bool) *schemapb.FieldData {
+		data := &schemapb.JSONArray{}
+		for _, value := range values {
+			data.Data = append(data.Data, []byte(value))
+		}
+		scalars := &schemapb.ScalarField{ValidData: valid, Data: &schemapb.ScalarField_JsonData{JsonData: data}}
+		return &schemapb.FieldData{FieldId: id, Type: schemapb.DataType_JSON, Field: &schemapb.FieldData_Scalars{Scalars: scalars}}
+	}
+	segmentIDs := []int64{100, 101}
+	for i, rows := range []struct {
+		pks, revisions []int64
+		payload, meta  []string
+		valid          []bool
+	}{
+		// The NULL slot contains matching bytes to detect a missed validity check.
+		{[]int64{30, 40, 50}, []int64{1, 5, 3}, []string{reference, number, reference}, []string{other, number, nested}, []bool{true, true, false}},
+		{[]int64{10, 20, 60}, []int64{4, 2, 6}, []string{escaped, other, reference}, []string{other, reference, other}, []bool{true, true, true}},
+	} {
+		seg, err := segments.NewSegment(ctx, collection, manager.Segment, segments.SegmentTypeGrowing, 0, &querypb.SegmentLoadInfo{
+			SegmentID: segmentIDs[i], CollectionID: 100, PartitionID: 10, InsertChannel: "by-dev-rootcoord-dml_0_100v0", Level: datapb.SegmentLevel_Legacy,
+		})
+		require.NoError(t, err)
+		defer seg.Release(ctx)
+		require.NoError(t, segments.InsertForTest(ctx, seg, rows.pks, []uint64{1, 1, 1}, &segcorepb.InsertRecord{NumRows: 3, FieldsData: []*schemapb.FieldData{
+			longField(100, rows.pks), jsonField(121, rows.payload, rows.valid), jsonField(122, rows.meta, nil), longField(123, rows.revisions),
+		}}))
+		manager.Segment.Put(ctx, segments.SegmentTypeGrowing, seg)
+	}
+	selected, err := manager.Segment.GetAndPin(segmentIDs, segments.WithType(segments.SegmentTypeGrowing))
+	require.NoError(t, err)
+	defer manager.Segment.Unpin(selected)
+
+	type queryCase struct {
+		input, output, pattern string
+		fields                 []int64
+		predicate              *planpb.Expr
+		limit                  int64
+		hide                   bool
+		ids                    []int64
+		details                []string
+	}
+	prepare := func(t *testing.T, tc queryCase) (*ViewQuery, error) {
+		t.Helper()
+		if tc.limit == 0 {
+			tc.limit = typeutil.Unlimited
+		}
+		if tc.output == "" {
+			tc.output = "matches"
+		}
+		if tc.pattern == "" {
+			tc.pattern = "error"
+		}
+		fields := append([]int64{100, 1}, tc.fields...)
+		chain := &schemapb.FunctionChain{Name: "scan", Stage: schemapb.FunctionChainStage_FunctionChainStageQueryScan, Ops: []*schemapb.FunctionChainOp{{
+			Op: "grep", Inputs: []string{tc.input}, Outputs: []string{tc.output}, Params: map[string]*schemapb.FunctionParamValue{
+				"arguments": {Value: &schemapb.FunctionParamValue_StringValue{StringValue: "-F -e " + tc.pattern}},
+			},
+		}}}
+		if !tc.hide {
+			chain.OutputColumns = []string{tc.output}
+		}
+		data, err := proto.Marshal(&planpb.PlanNode{
+			Node:           &planpb.PlanNode_Query{Query: &planpb.QueryPlanNode{Limit: tc.limit, Predicates: tc.predicate}},
+			OutputFieldIds: fields, QuerynodeFunctionChains: []*schemapb.FunctionChain{chain},
+		})
+		require.NoError(t, err)
+		return PrepareViewQuery(ctx, collection, &querypb.QueryRequest{Req: &internalpb.RetrieveRequest{
+			Base: &commonpb.MsgBase{}, CollectionID: 100, PartitionIDs: []int64{10}, SerializedExprPlan: data,
+			MvccTimestamp: typeutil.MaxTimestamp, Limit: tc.limit, OutputFieldsId: fields,
+		}, SegmentIDs: segmentIDs, Scope: querypb.DataScope_Streaming}, selected)
+	}
+	for _, tc := range []queryCase{{input: "message"}, {input: `(payload["message"])`}, {input: "payload", output: `payload["other"]`}} {
+		q, err := prepare(t, tc)
+		require.Nil(t, q)
+		require.Error(t, err)
+		require.Equal(t, merr.InputError, merr.GetErrorType(err))
+		require.Equal(t, int32(1100), merr.Status(err).GetCode())
+		require.False(t, merr.Status(err).GetRetriable())
+	}
+	const (
+		doc        = `{"items":[{"type":"match","line_number":1,"absolute_offset":0,"starts":[2,33],"ends":[7,38],"text":"{\"error_code\":500,\"message\":\"ok\\nerror\"}"}]}`
+		path       = `{"items":[{"type":"match","line_number":2,"absolute_offset":3,"starts":[0],"ends":[5],"text":"error"}]}`
+		escapedDoc = `{"items":[{"type":"match","line_number":1,"absolute_offset":0,"starts":[35],"ends":[40],"text":"{\"a/b\":{\"~events\":[{\"msg\":\"escaped error\"}]}}"}]}`
+		nestedDoc  = `{"items":[{"type":"match","line_number":1,"absolute_offset":0,"starts":[25,43],"ends":[30,48],"text":"{\"log\":{\"message\":\"meta\\nerror\"},\"0\":\"zero error\"}"}]}`
+	)
+	predicate := &planpb.Expr{Expr: &planpb.Expr_UnaryRangeExpr{UnaryRangeExpr: &planpb.UnaryRangeExpr{
+		ColumnInfo: &planpb.ColumnInfo{FieldId: 123, DataType: schemapb.DataType_Int64}, Op: planpb.OpType_GreaterEqual,
+		Value: &planpb.GenericValue{Val: &planpb.GenericValue_Int64Val{Int64Val: 4}},
+	}}}
+	check := func(t *testing.T, tc queryCase) {
+		t.Helper()
+		q, err := prepare(t, tc)
+		require.NoError(t, err)
+		result, err := executeViewQuery(ctx, q)
+		require.NoError(t, err)
+		require.Equal(t, tc.ids, result.GetIds().GetIntId().GetData(), tc.input)
+		var fields []int64
+		for _, field := range result.FieldsData {
+			fields = append(fields, field.FieldId)
+			switch field.FieldId {
+			case 121:
+				if tc.input == "$meta" {
+					require.Equal(t, []bool{true, false}, field.GetScalars().GetValidData())
+				} else {
+					require.Equal(t, [][]byte{[]byte(reference), []byte(reference)}, field.GetScalars().GetJsonData().GetData())
+				}
+			case 122:
+				require.Equal(t, [][]byte{[]byte(reference), []byte(nested)}, field.GetScalars().GetJsonData().GetData())
+			case 123:
+				require.Equal(t, []int64{2, 3}, field.GetScalars().GetLongData().GetData())
+			}
+		}
+		require.ElementsMatch(t, append([]int64{100, 1}, tc.fields...), fields)
+		if tc.hide {
+			require.Empty(t, result.ComputedResults)
+			return
+		}
+		require.Len(t, result.ComputedResults, 1)
+		details := result.ComputedResults[0].GetScalars().GetJsonData().GetData()
+		require.Len(t, details, len(tc.details))
+		for i, want := range tc.details {
+			require.JSONEq(t, want, string(details[i]), tc.input)
+		}
+	}
+	for _, enabled := range []string{"false", "true"} {
+		t.Run("materialize_arrow="+enabled, func(t *testing.T) {
+			item := &paramtable.Get().CommonCfg.InterfaceZeroCopyEnabled
+			defer paramtable.Get().Save(item.Key, item.GetValue())
+			require.NoError(t, paramtable.Get().Save(item.Key, enabled))
+			for _, tc := range []queryCase{
+				{input: "payload", ids: []int64{10, 30, 60}, details: []string{escapedDoc, doc, doc}},
+				{input: `payload["message"]`, fields: []int64{121}, ids: []int64{30, 60}, details: []string{path, path}},
+				{input: `payload["message"]`, pattern: "error_code", ids: []int64{}},
+				{input: "$meta", ids: []int64{20, 50}, details: []string{doc, nestedDoc}},
+				{input: "$meta", fields: []int64{121, 122}, ids: []int64{20, 50}, details: []string{doc, nestedDoc}},
+				{input: `$meta["log"]["message"]`, ids: []int64{50}, details: []string{`{"items":[{"type":"match","line_number":2,"absolute_offset":5,"starts":[0],"ends":[5],"text":"error"}]}`}},
+				{input: `payload["a/b"]["~events"][0]["msg"]`, ids: []int64{10}, details: []string{`{"items":[{"type":"match","line_number":1,"absolute_offset":0,"starts":[8],"ends":[13],"text":"escaped error"}]}`}},
+				{input: "$meta[0]", ids: []int64{50}, details: []string{`{"items":[{"type":"match","line_number":1,"absolute_offset":0,"starts":[5],"ends":[10],"text":"zero error"}]}`}},
+				{input: "payload", predicate: predicate, ids: []int64{10, 60}, details: []string{escapedDoc, doc}},
+				{input: "payload", limit: 2, ids: []int64{10, 30}, details: []string{escapedDoc, doc}},
+				{input: "$meta", hide: true, fields: []int64{123}, ids: []int64{20, 50}},
+			} {
+				check(t, tc)
+			}
+		})
+	}
+	pks := storage.NewInt64PrimaryKeys(1)
+	pks.AppendRaw(30)
+	seg := manager.Segment.Get(100).(*segments.LocalSegment)
+	require.NoError(t, seg.Delete(ctx, pks, []uint64{2}))
+	check(t, queryCase{input: `payload["message"]`, ids: []int64{60}, details: []string{path}})
 }

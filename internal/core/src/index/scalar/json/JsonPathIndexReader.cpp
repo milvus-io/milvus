@@ -56,35 +56,8 @@ ValidateCastType(JsonCastType cast_type) {
 
 void
 ValidateJsonPointer(const std::string& path) {
-    // The empty pointer names the JSON field itself (the whole document).
-    if (path.empty()) {
-        return;
-    }
-    if (path.find('\0') != std::string::npos) {
-        ThrowInfo(DataTypeInvalid,
-                  "typed JSON projection json_path contains an embedded NUL");
-    }
-    if (path.front() != '/') {
-        ThrowInfo(DataTypeInvalid,
-                  "typed JSON projection json_path must start with '/'");
-    }
-    for (size_t i = 0; i < path.size(); ++i) {
-        if (path[i] != '~') {
-            continue;
-        }
-        if (i + 1 == path.size() ||
-            (path[i + 1] != '0' && path[i + 1] != '1')) {
-            ThrowInfo(DataTypeInvalid,
-                      "typed JSON projection json_path has an invalid escape");
-        }
-        ++i;
-    }
-    try {
-        (void)parse_json_pointer(path);
-    } catch (const std::invalid_argument& error) {
-        ThrowInfo(DataTypeInvalid,
-                  "invalid typed JSON projection json_path: {}",
-                  error.what());
+    if (!IsValidJsonPointer(path)) {
+        ThrowInfo(DataTypeInvalid, "invalid typed JSON projection json_path");
     }
 }
 

@@ -40,6 +40,7 @@ type ExecutionLimits struct {
 // shares an immutable parsed Spec; the operator retains no native handles.
 type ScanRequest struct {
 	FieldID         int64
+	JSONPointer     string // RFC 6901 pointer for JSON paths, empty for text or whole JSON documents.
 	Spec            grep.Spec
 	Limit           int64
 	CompileLimits   CompileLimits
