@@ -157,11 +157,3 @@ var (
 	physicalnewsegmentStage = stage.New("queryNode", "physical_load", "new_segment")
 	physicalpkStage         = stage.New("queryNode", "physical_load", "pk")
 )
-
-func (l realQVSegmentLoader) PinInitialReadState(ctx context.Context, segment qvLoadedSegment, info *querypb.SegmentLoadInfo, collection *segments.Collection) (segments.ReadState, error) {
-	local, err := asQVLocalSegment(segment)
-	if err != nil {
-		return nil, err
-	}
-	return local.segment.(*segments.LocalSegment).PinInitialReadState(ctx, info, collection)
-}

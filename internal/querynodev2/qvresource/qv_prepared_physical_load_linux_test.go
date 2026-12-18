@@ -28,7 +28,7 @@ func TestPreparedQVNativeExecutesOnLoadWorkerThread(t *testing.T) {
 		mockey.Mock(segments.PreparePhysicalLoad).Return(plan, nil).Build()
 		mockey.Mock((*segments.PreparedPhysicalLoad).Close).Return().Build()
 		mockey.Mock(realQVSegmentLoader.LoadPKCandidate).Return(nil).Build()
-		mockey.Mock(realQVSegmentLoader.PinInitialReadState).Return(nil, nil).Build()
+		mockey.Mock((*segments.PreparedPhysicalLoad).TakeReadState).Return(nil, nil).Build()
 		mockey.Mock(realQVSegmentLoader.FinalizeLoad).Return(nil).Build()
 		mockey.Mock((*segments.PreparedPhysicalLoad).Execute).To(func(_ *segments.PreparedPhysicalLoad, _ context.Context) error {
 			nativeThread = unix.Gettid()

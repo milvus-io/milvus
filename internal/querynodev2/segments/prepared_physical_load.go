@@ -40,7 +40,7 @@ type PreparedPhysicalLoad struct {
 	collection *Collection
 }
 
-// PreparedPhysicalRead owns a private successor until Execute transfers the
+// PreparedPhysicalRead owns a private successor until TakeReadState transfers the
 // successful ReadState to its caller. Collection, manifest and reuse references
 // remain owned by the caller through Close. A returned ReadState must also stay
 // alive through Close. Methods are not concurrent-safe.
@@ -52,6 +52,15 @@ type PreparedPhysicalRead struct {
 
 type preparedLoad struct{ *physicalLoadState }
 
+type physicalLoadPhase uint8
+
+const (
+	loadPrepared physicalLoadPhase = iota
+	loadConsumed                   // Execution started. Only a successful load makes a read available.
+	loadReadReady
+	loadClosed
+)
+
 type physicalLoadState struct {
 	guard     state.LoadStateLockGuard
 	read      *sealedReadState
@@ -61,8 +70,7 @@ type physicalLoadState struct {
 	usage     *ResourceUsage
 	pk        pkLoadMode
 	watermark uint64
-	closed    bool
-	consumed  bool
+	phase     physicalLoadPhase
 }
 
 // PreparePhysicalLoad captures the initial plan without reserving resources or
@@ -162,7 +170,7 @@ func (p *preparedLoad) LazyPK() bool { return p.physicalLoadState != nil && p.pk
 // successful handle before retrying admission or after finishing all load work.
 // The bool permits retrying the same plan after a capacity refusal.
 func (p *preparedLoad) Admit(ctx context.Context) (LoadResourceReservation, bool, error) {
-	if p.physicalLoadState == nil || p.closed || p.consumed {
+	if p.physicalLoadState == nil || p.phase != loadPrepared {
 		return nil, false, merr.WrapErrServiceInternalMsg("cannot admit a closed or consumed physical load")
 	}
 	if err := ctx.Err(); err != nil {
@@ -175,10 +183,10 @@ func (p *preparedLoad) Admit(ctx context.Context) (LoadResourceReservation, bool
 }
 
 func (p *preparedLoad) beginExecute(ctx context.Context) error {
-	if p.physicalLoadState == nil || p.closed || p.consumed {
+	if p.physicalLoadState == nil || p.phase != loadPrepared {
 		return merr.WrapErrServiceInternalMsg("physical load has already executed or closed")
 	}
-	p.consumed = true
+	p.phase = loadConsumed
 	return ctx.Err()
 }
 
@@ -216,21 +224,49 @@ func (p *PreparedPhysicalLoad) Execute(ctx context.Context) error {
 	if timing != nil {
 		timing.DeltaLogs = duration
 	}
+	if err == nil {
+		p.phase = loadReadReady
+	}
 	return err
 }
 
-// Execute transfers the ReadState only after native execution and field validation.
-func (p *PreparedPhysicalRead) Execute(ctx context.Context) (ReadState, error) {
+// Execute retains the validated read until the caller finishes finalization.
+func (p *PreparedPhysicalRead) Execute(ctx context.Context) error {
 	if err := p.beginExecute(ctx); err != nil {
-		return nil, err
+		return err
 	}
 	if err := p.loadDeltas(ctx, p.segment); err != nil {
-		return nil, err
+		return err
 	}
 	if err := p.plan.Execute(ctx); err != nil {
-		return nil, err
+		return err
 	}
 	if err := p.read.validateLoad(ctx, p.info, p.collection); err != nil {
+		return err
+	}
+	p.phase = loadReadReady
+	return nil
+}
+
+func (p *preparedLoad) beginTakeRead() error {
+	if p.physicalLoadState == nil || p.phase != loadReadReady {
+		return merr.WrapErrServiceInternalMsg("physical load has no read state available")
+	}
+	p.phase = loadConsumed
+	return nil
+}
+
+// TakeReadState pins the first read after the caller finalizes the new segment.
+func (p *PreparedPhysicalLoad) TakeReadState(ctx context.Context) (ReadState, error) {
+	if err := p.beginTakeRead(); err != nil {
+		return nil, err
+	}
+	return p.segment.PinInitialReadState(ctx, p.info, p.collection)
+}
+
+// TakeReadState transfers the private read once. Close releases untaken reads.
+func (p *PreparedPhysicalRead) TakeReadState(context.Context) (ReadState, error) {
+	if err := p.beginTakeRead(); err != nil {
 		return nil, err
 	}
 	read := p.read
@@ -245,10 +281,10 @@ func (p *preparedLoad) loadDeltas(ctx context.Context, segment *LocalSegment) er
 }
 
 func (p *preparedLoad) close() bool {
-	if p.physicalLoadState == nil || p.closed {
+	if p.physicalLoadState == nil || p.phase == loadClosed {
 		return false
 	}
-	p.closed = true
+	p.phase = loadClosed
 	if p.plan != nil {
 		p.plan.Close()
 	}

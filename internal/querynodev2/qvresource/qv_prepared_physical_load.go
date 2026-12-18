@@ -25,7 +25,6 @@ type physicalLoadPlan struct {
 	loader           realQVSegmentLoader
 	newSegment       qvLoadedSegment
 	info             *querypb.SegmentLoadInfo
-	collection       *segments.Collection
 	plan             *segments.PreparedPhysicalLoad
 	readPlan         *segments.PreparedPhysicalRead
 	manifest         *packed.LoadManifest
@@ -57,11 +56,11 @@ func (l realQVSegmentLoader) PrepareLoad(ctx context.Context, req qnview.LoadReq
 		return nil, err
 	}
 	p := &physicalLoadPlan{
-		loader: l, result: result, info: info, collection: req.Collection.Collection(),
+		loader: l, result: result, info: info,
 		manifest: packed.LoadManifestFromContext(ctx, info.GetManifestPath()),
 	}
 	if existing != nil {
-		p.readPlan, err = segments.PreparePhysicalRead(ctx, l.loader, existing, req.Reuse, info, p.collection, false)
+		p.readPlan, err = segments.PreparePhysicalRead(ctx, l.loader, existing, req.Reuse, info, req.Collection.Collection(), false)
 	} else {
 		err = p.prepareBase(ctx, req.Collection)
 	}
@@ -97,7 +96,7 @@ func (p *physicalLoadPlan) prepareBase(ctx context.Context, collection qnview.Co
 		if !ok {
 			return merr.WrapErrServiceInternalMsg("L0 preparation requires a local segment")
 		}
-		p.readPlan, err = segments.PreparePhysicalRead(ctx, p.loader.loader, seg, nil, p.info, p.collection, true)
+		p.readPlan, err = segments.PreparePhysicalRead(ctx, p.loader.loader, seg, nil, p.info, collection.Collection(), true)
 	} else {
 		p.plan, err = segments.PreparePhysicalLoad(ctx, p.loader.loader, local.segment, p.info)
 	}
@@ -128,17 +127,34 @@ func (p *physicalLoadPlan) Execute(ctx context.Context) error {
 	if p.manifest != nil {
 		ctx = packed.WithLoadManifest(ctx, p.manifest)
 	}
-	if p.newSegment == nil {
-		read, err := p.readPlan.Execute(ctx)
-		if err == nil {
-			*p.result = qnview.LoadResult{Read: read}
-		}
+	if err := p.load(ctx); err != nil {
 		return err
 	}
-	return p.executeBase(ctx)
+	var result qnview.LoadResult
+	if p.newSegment != nil {
+		if err := p.loader.FinalizeLoad(p.newSegment); err != nil {
+			return err
+		}
+		result.Base = newQueryViewTransformSegment(p.newSegment, qvSegmentVChannel(p.info), qvSegmentTransformStartAfter(p.info))
+	}
+	var err error
+	if p.readPlan != nil {
+		result.Read, err = p.readPlan.TakeReadState(ctx)
+	} else {
+		result.Read, err = p.plan.TakeReadState(ctx)
+	}
+	if err != nil {
+		return err
+	}
+	*p.result = result
+	p.newSegment = nil
+	return nil
 }
 
-func (p *physicalLoadPlan) executeBase(ctx context.Context) error {
+func (p *physicalLoadPlan) load(ctx context.Context) error {
+	if p.newSegment == nil {
+		return p.readPlan.Execute(ctx)
+	}
 	loadCtx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	loadPK := func(lazy bool) (err error) {
@@ -152,60 +168,28 @@ func (p *physicalLoadPlan) executeBase(ctx context.Context) error {
 		defer recoverPhysicalCompanion(loadCtx, "PK", &err)
 		return p.loader.LoadPKCandidate(loadCtx, p.newSegment, p.info, lazy)
 	}
-	var read segments.ReadState
-	defer func() {
-		if p.newSegment != nil && read != nil {
-			if p.readPlan != nil {
-				p.readPlan.Close()
-				p.readPlan = nil
-			}
-			read.ReleaseReadState()
-		}
-	}()
 	if p.readPlan != nil {
 		if err := loadPK(p.readPlan.LazyPK()); err != nil {
 			return err
 		}
-		var err error
-		read, err = p.readPlan.Execute(ctx)
-		if err != nil {
-			return err
-		}
-	} else {
-		var group errgroup.Group
-		group.Go(func() error { return loadPK(p.plan.LazyPK()) })
-		// Native execution (including direct delta CGo) stays on the LoadPool's
-		// locked OS thread. Only PK preparation runs in a companion goroutine.
-		nativeErr := func() (err error) {
-			defer recoverPhysicalCompanion(loadCtx, "segment", &err)
-			return p.plan.Execute(loadCtx)
-		}()
-		if nativeErr != nil {
-			cancel(nativeErr)
-		}
-		// Cancellation carries the first failure, rather than whichever sibling
-		// happens to return first after seeing context.Canceled.
-		_ = group.Wait()
-		if err := context.Cause(loadCtx); err != nil {
-			return err
-		}
+		return p.readPlan.Execute(ctx)
 	}
-	if err := p.loader.FinalizeLoad(p.newSegment); err != nil {
-		return err
+
+	var group errgroup.Group
+	group.Go(func() error { return loadPK(p.plan.LazyPK()) })
+	// Native execution (including direct delta CGo) stays on the LoadPool's
+	// locked OS thread. Only PK preparation runs in a companion goroutine.
+	nativeErr := func() (err error) {
+		defer recoverPhysicalCompanion(loadCtx, "segment", &err)
+		return p.plan.Execute(loadCtx)
+	}()
+	if nativeErr != nil {
+		cancel(nativeErr)
 	}
-	if p.readPlan == nil {
-		var err error
-		read, err = p.loader.PinInitialReadState(ctx, p.newSegment, p.info, p.collection)
-		if err != nil {
-			return err
-		}
-	}
-	*p.result = qnview.LoadResult{
-		Base: newQueryViewTransformSegment(p.newSegment, qvSegmentVChannel(p.info), qvSegmentTransformStartAfter(p.info)),
-		Read: read,
-	}
-	p.newSegment = nil
-	return nil
+	// Cancellation carries the first failure, rather than whichever sibling
+	// happens to return first after seeing context.Canceled.
+	_ = group.Wait()
+	return context.Cause(loadCtx)
 }
 
 func (p *physicalLoadPlan) Close() {

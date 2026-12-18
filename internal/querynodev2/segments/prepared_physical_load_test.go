@@ -113,8 +113,9 @@ type preparedReadTestCore struct {
 func (s *preparedReadTestCore) Release() { s.releases++ }
 
 func TestPreparedPhysicalReadTransferAndFailureCleanup(t *testing.T) {
-	for _, fail := range []bool{false, true} {
-		t.Run(map[bool]string{false: "success", true: "execution_failure"}[fail], func(t *testing.T) {
+	for _, scenario := range []string{"success", "execution_failure", "discard_after_load"} {
+		t.Run(scenario, func(t *testing.T) {
+			fail := scenario == "execution_failure"
 			loader := newResourceTestLoader(t, false)
 			info := &querypb.SegmentLoadInfo{CollectionID: 1, SegmentID: 2}
 			segment := newPhysicalTestSegment(&schemapb.CollectionSchema{}, info)
@@ -140,20 +141,31 @@ func TestPreparedPhysicalReadTransferAndFailureCleanup(t *testing.T) {
 			prepared, err := PreparePhysicalRead(context.Background(), loader, segment, nil, info, segment.collection, false)
 			require.NoError(t, err)
 			copied := *prepared
-			read, err := prepared.Execute(context.Background())
+			_, err = prepared.TakeReadState(t.Context())
+			require.Error(t, err)
+			err = prepared.Execute(t.Context())
 			require.Equal(t, []string{"delta", "execute"}, order)
+			var read ReadState
 			if fail {
 				require.ErrorIs(t, err, injected)
-				require.Nil(t, read)
+				_, err = copied.TakeReadState(t.Context())
+				require.Error(t, err)
 			} else {
 				require.NoError(t, err)
-				require.NotNil(t, read)
+				if scenario == "success" {
+					read, err = copied.TakeReadState(t.Context())
+					require.NoError(t, err)
+					require.NotNil(t, read)
+					_, err = prepared.TakeReadState(t.Context())
+					require.Error(t, err)
+				}
 			}
-			_, err = prepared.Execute(context.Background())
-			require.Error(t, err, "native plans must not execute twice, even after failure")
+			require.Error(t, prepared.Execute(t.Context()), "native plans must not execute twice, even after failure")
 			copied.Close()
 			prepared.Close()
-			if fail {
+			_, err = prepared.TakeReadState(t.Context())
+			require.Error(t, err)
+			if scenario != "success" {
 				require.Equal(t, 1, native.releases)
 			} else {
 				require.Zero(t, native.releases, "successful result belongs to caller")
@@ -216,8 +228,7 @@ func TestPreparedPhysicalReadCloseWithoutExecution(t *testing.T) {
 	prepared.Close()
 	prepared.Close()
 	require.Equal(t, 1, native.releases)
-	_, err = prepared.Execute(context.Background())
-	require.Error(t, err)
+	require.Error(t, prepared.Execute(context.Background()))
 	assertPreparedSegmentUnpinned(t, segment)
 }
 
@@ -266,11 +277,26 @@ func TestPreparedPhysicalLoadExecuteOrderAndSingleUse(t *testing.T) {
 	}).Build().UnPatch()
 	prepared, err := PreparePhysicalLoad(context.Background(), loader, segment, info)
 	require.NoError(t, err)
-	require.NoError(t, prepared.Execute(context.Background()))
+	native := &preparedReadTestCore{}
+	defer mockey.Mock(segcore.PinSealedReadState).Return(native, nil).Build().UnPatch()
+	copied := *prepared
+	_, err = copied.TakeReadState(t.Context())
+	require.Error(t, err)
+	require.NoError(t, prepared.Execute(t.Context()))
+	require.Error(t, copied.Execute(t.Context()))
 	require.Equal(t, []string{"load", "validate", "delta"}, order)
-	require.Error(t, prepared.Execute(context.Background()))
-	require.Equal(t, []string{"load", "validate", "delta"}, order)
+	// Finalization detaches the collection before the initial read is pinned.
+	segment.collection = nil
+	read, err := prepared.TakeReadState(t.Context())
+	require.NoError(t, err)
+	require.NotNil(t, read)
+	_, err = copied.TakeReadState(t.Context())
+	require.Error(t, err)
+	copied.Close()
 	prepared.Close()
+	require.Zero(t, native.releases)
+	read.ReleaseReadState()
+	require.Equal(t, 1, native.releases)
 	assertPreparedSegmentUnpinned(t, segment)
 }
 
@@ -305,8 +331,7 @@ func TestPreparedPhysicalAdmissionCapacityRetryPreservesPlan(t *testing.T) {
 		require.Nil(t, admission)
 		require.True(t, retry)
 		require.ErrorIs(t, err, capacityErr)
-		require.False(t, prepared.consumed)
-		require.False(t, prepared.closed)
+		require.Equal(t, loadPrepared, prepared.phase)
 	}
 }
 
