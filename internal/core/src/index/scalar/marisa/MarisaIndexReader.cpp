@@ -224,6 +224,14 @@ MarisaIndex::CancelWarmup() const {
     }
 }
 
+bool
+MarisaIndex::IsCached() const {
+    if (const auto* cached = std::get_if<CachedStorage>(&storage_)) {
+        return cached->slot->IsCached(0);
+    }
+    return true;
+}
+
 IndexMetadata
 MarisaIndex::Metadata() const {
     const auto* resident =

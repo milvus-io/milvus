@@ -58,6 +58,7 @@ struct AsyncLoadPipelineOptions {
     // must satisfy the same lifetime and submission requirements as executor.
     std::function<folly::Executor::KeepAlive<>()>
         finalization_executor_provider{};
+    bool speculative{false};
 };
 
 // Invoked concurrently for independent cells. request_index identifies the
@@ -94,6 +95,7 @@ LoadCellsAsync(const milvus::OpContext* ctx,
                std::vector<CellSpec> cells,
                std::shared_ptr<milvus_storage::api::ChunkReader> chunk_reader,
                CellFinalizeFunc finalize_cell,
-               AsyncLoadPipelineOptions options = {});
+               AsyncLoadPipelineOptions options = {},
+               CellPublishFunc publish = {});
 
 }  // namespace milvus::segcore::storagev2translator

@@ -642,7 +642,11 @@ BuildSearchResultFullBatch(CSearchResult c_search_result,
     if (num_extra_fields > 0 && extra_field_ids != nullptr &&
         search_result->get_total_result_count() > 0) {
         auto size = search_result->seg_offsets_.size();
-        milvus::OpContext op_ctx(cancel_token);
+        milvus::OpContext op_ctx(
+            cancel_token,
+            search_result->op_sequence_id_ != 0
+                ? std::make_optional(search_result->op_sequence_id_)
+                : std::nullopt);
         op_ctx.runtime_load_priority = milvus::kUrgentRuntimeLoadPriority;
         for (int64_t i = 0; i < num_extra_fields; i++) {
             milvus::futures::throwIfCancelled(cancel_token);
@@ -1297,7 +1301,14 @@ FillOutputFieldsOrderedImpl(CSearchResult* search_results,
                 output.distances_.resize(output.seg_offsets_.size());
                 output.read_snapshot_ =
                     materialized.search_result->read_snapshot_;
-                milvus::OpContext op_ctx(cancel_token);
+                output.op_sequence_id_ =
+                    materialized.search_result->op_sequence_id_;
+                milvus::OpContext op_ctx(
+                    cancel_token,
+                    materialized.search_result->op_sequence_id_ != 0
+                        ? std::make_optional(
+                              materialized.search_result->op_sequence_id_)
+                        : std::nullopt);
                 op_ctx.runtime_load_priority =
                     milvus::kUrgentRuntimeLoadPriority;
                 segment->FillTargetEntry(plan, output, &op_ctx);
@@ -1433,7 +1444,12 @@ FillFieldsOrderedAsArrowRecordBatchImpl(
                 if (!snapshot) {
                     snapshot = segment->CaptureReadSnapshot();
                 }
-                milvus::OpContext op_ctx(cancel_token);
+                milvus::OpContext op_ctx(
+                    cancel_token,
+                    materialized.search_result->op_sequence_id_ != 0
+                        ? std::make_optional(
+                              materialized.search_result->op_sequence_id_)
+                        : std::nullopt);
                 op_ctx.runtime_load_priority =
                     milvus::kUrgentRuntimeLoadPriority;
                 auto fetched_fields = milvus::segcore::FetchOutputFields(
@@ -1579,6 +1595,7 @@ SplitSearchResultByNQ(CSearchResult input,
         std::vector<std::unique_ptr<milvus::SearchResult>> parts;
         parts.reserve(count);
         int64_t offset = 0;
+        int64_t pending_misses = 0;
         for (int64_t i = 0; i < count; ++i) {
             AssertInfo(nqs[i] > 0 && nqs[i] <= src.total_nq_ - offset,
                        "invalid NQ slice");
@@ -1590,6 +1607,7 @@ SplitSearchResultByNQ(CSearchResult input,
             part->segment_ = src.segment_;
             part->read_lease_ = src.read_lease_;
             part->read_snapshot_ = src.read_snapshot_;
+            part->op_sequence_id_ = src.op_sequence_id_;
             part->resource_pins_ = src.resource_pins_;
             part->growing_index_pin_ = src.growing_index_pin_;
             part->valid_count_ = src.valid_count_;
@@ -1617,17 +1635,29 @@ SplitSearchResultByNQ(CSearchResult input,
                                       src.seg_offsets_.begin() + end);
             part->distances_.assign(src.distances_.begin() + begin,
                                     src.distances_.begin() + end);
-            // Attribute the physical scan once, conserving bytes across slices.
+            // Keep the original byte allocation for every NQ slice. Independent
+            // prefix rounding can assign a miss to a slice with zero bytes.
             auto share = [&](int64_t bytes) {
                 auto prefix = [&](int64_t nq) -> int64_t {
                     return static_cast<__int128>(bytes) * nq / src.total_nq_;
                 };
                 return prefix(offset) - prefix(offset - nqs[i]);
             };
-            part->search_storage_cost_.scanned_remote_bytes =
-                share(src.search_storage_cost_.scanned_remote_bytes);
-            part->search_storage_cost_.scanned_total_bytes =
-                share(src.search_storage_cost_.scanned_total_bytes);
+            const auto& cost = src.search_storage_cost_;
+            auto& slice = part->search_storage_cost_;
+            slice.scanned_total_bytes = share(cost.scanned_total_bytes);
+            if (cost.scanned_remote_bytes >= 0 &&
+                cost.scanned_remote_bytes <= cost.scanned_total_bytes) {
+                // Carry overflow to the next slice with room. Each suffix
+                // rounds up, so its total can always cover its own misses.
+                pending_misses += share(cost.scanned_remote_bytes);
+                slice.scanned_remote_bytes =
+                    std::min(pending_misses, slice.scanned_total_bytes);
+                pending_misses -= slice.scanned_remote_bytes;
+            } else {
+                // Preserve legacy counters with no matching logical total.
+                slice.scanned_remote_bytes = share(cost.scanned_remote_bytes);
+            }
             parts.push_back(std::move(part));
         }
         AssertInfo(offset == src.total_nq_, "incomplete NQ slices");

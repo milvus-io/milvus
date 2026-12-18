@@ -26,8 +26,10 @@
 #include "storage/ThreadPools.h"
 #include "storage/RemoteChunkManagerSingleton.h"
 #include "storage/Util.h"
+#include "folly/OperationCancelled.h"
 #include "folly/coro/BlockingWait.h"
 #include "folly/coro/WithCancellation.h"
+#include "folly/futures/Future.h"
 #include "mmap/Types.h"
 
 namespace milvus::segcore::storagev1translator {
@@ -81,7 +83,8 @@ ChunkTranslator::ChunkTranslator(
     bool mmap_populate,
     milvus::proto::common::LoadPriority load_priority,
     const std::string& warmup_policy,
-    MmapChunkWritebackMode writeback_mode)
+    MmapChunkWritebackMode writeback_mode,
+    storage::ChunkManagerPtr rcm)
     : segment_id_(segment_id),
       field_id_(field_data_info.field_id),
       field_meta_(field_meta),
@@ -105,7 +108,8 @@ ChunkTranslator::ChunkTranslator(
             /* support_eviction */ true,
             field_data_info.shard),
       writeback_mode_(writeback_mode),
-      load_priority_(load_priority) {
+      load_priority_(load_priority),
+      rcm_(std::move(rcm)) {
     AssertInfo(!SystemProperty::Instance().IsSystem(FieldId(field_id_)),
                "ChunkTranslator not supported for system field");
     meta_.num_rows_until_chunk_.push_back(0);
@@ -172,6 +176,23 @@ folly::coro::Task<std::vector<
 ChunkTranslator::get_cells_async(
     milvus::OpContext* ctx,
     const std::vector<milvus::cachinglayer::cid_t>& cids) {
+    std::vector<std::pair<cachinglayer::cid_t, std::unique_ptr<Chunk>>> cells;
+    cells.reserve(cids.size());
+    co_await load_cells(
+        ctx,
+        cids,
+        [&](auto cid, auto chunk) {
+            cells.emplace_back(cid, std::move(chunk));
+        },
+        false);
+    co_return cells;
+}
+
+folly::coro::Task<void>
+ChunkTranslator::load_cells(OpContext* ctx,
+                            const std::vector<cachinglayer::cid_t>& cids,
+                            Publish publish,
+                            bool) {
     const auto caller_token =
         co_await folly::coro::co_current_cancellation_token;
     milvus::OpContext context(folly::cancellation_token_merge(
@@ -180,27 +201,53 @@ ChunkTranslator::get_cells_async(
     const auto priority = ResolveLoadPriority(ctx, load_priority_);
     CheckCancellation(
         &context, segment_id_, field_id_, "ChunkTranslator::get_cells()");
-    std::vector<
-        std::pair<milvus::cachinglayer::cid_t, std::unique_ptr<milvus::Chunk>>>
-        cells;
-    cells.reserve(cids.size());
     std::vector<std::string> remote_files;
     remote_files.reserve(cids.size());
     for (const auto cid : cids) {
         AssertInfo(cid < file_infos_.size(), "cid out of range");
         remote_files.push_back(file_infos_[cid].file_path);
     }
-    auto rcm = storage::RemoteChunkManagerSingleton::GetInstance()
-                   .GetRemoteChunkManager();
+    auto rcm = rcm_ ? rcm_
+                    : storage::RemoteChunkManagerSingleton::GetInstance()
+                          .GetRemoteChunkManager();
     auto futures = storage::GetObjectData(
         rcm.get(), remote_files, milvus::PriorityForLoad(priority), false);
     std::exception_ptr first_error;
+    std::exception_ptr cancel_error;
+    auto record_error = [&](std::exception_ptr ep) {
+        if (!ep) {
+            return;
+        }
+        try {
+            std::rethrow_exception(ep);
+        } catch (const SegcoreError& e) {
+            if (e.get_error_code() == ErrorCode::FollyCancel) {
+                if (!cancel_error) {
+                    cancel_error = std::move(ep);
+                }
+            } else if (!first_error) {
+                first_error = std::move(ep);
+            }
+        } catch (const folly::OperationCancelled&) {
+            if (!cancel_error) {
+                cancel_error = std::move(ep);
+            }
+        } catch (const folly::FutureCancellation&) {
+            if (!cancel_error) {
+                cancel_error = std::move(ep);
+            }
+        } catch (...) {
+            if (!first_error) {
+                first_error = std::move(ep);
+            }
+        }
+    };
     for (size_t i = 0; i < futures.size(); ++i) {
         try {
             // Cancellation cannot abandon reads borrowing the chunk manager.
             auto codec = co_await folly::coro::co_withCancellation(
                 folly::CancellationToken{}, std::move(futures[i]));
-            if (first_error) {
+            if (first_error || cancel_error) {
                 continue;
             }
             CheckCancellation(&context,
@@ -232,19 +279,26 @@ ChunkTranslator::get_cells_async(
                                      priority,
                                      writeback_mode_);
             }
-            cells.emplace_back(cid, std::move(chunk));
+            publish(cid, std::move(chunk));
         } catch (...) {
-            if (!first_error) {
-                first_error = std::current_exception();
-            }
+            record_error(std::current_exception());
         }
     }
     if (first_error) {
         std::rethrow_exception(first_error);
     }
+    if (cancel_error) {
+        try {
+            std::rethrow_exception(cancel_error);
+        } catch (const folly::OperationCancelled&) {
+            ThrowInfo(ErrorCode::FollyCancel, "ChunkTranslator cancelled");
+        } catch (const folly::FutureCancellation&) {
+            ThrowInfo(ErrorCode::FollyCancel, "ChunkTranslator cancelled");
+        }
+    }
     CheckCancellation(
         &context, segment_id_, field_id_, "ChunkTranslator::get_cells()");
-    co_return cells;
+    co_return;
 }
 
 }  // namespace milvus::segcore::storagev1translator

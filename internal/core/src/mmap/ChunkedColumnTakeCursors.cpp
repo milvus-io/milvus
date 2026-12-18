@@ -28,9 +28,11 @@
 #include <vector>
 
 #include <folly/Portability.h>
+#include <folly/ScopeGuard.h>
 
 #include "flat_hash_map/flat_hash_map.hpp"
 
+#include "mmap/CellPrefetchWindow.h"
 #include "mmap/ChunkedColumnFilter.h"
 #include "mmap/ChunkedColumn.h"
 
@@ -248,9 +250,8 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
                         chunk =
                             batch_->cells[batch_->cell_indices[position]].chunk;
                     } else {
-                        chunk = current_chunk_ != nullptr
-                                    ? current_chunk_
-                                    : LoadCell(location.source_cell_id);
+                        chunk =
+                            BorrowCell(position, location.source_cell_id, stop);
                     }
                     AssertInfo(chunk != nullptr,
                                "take batch source Cell is null");
@@ -479,6 +480,29 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
     }
 
     void
+    EnablePrefetch(const ChunkStorage& column, OpContext* ctx, uint64_t group) {
+        window_ = MakeCellPrefetchWindow(
+            column, ctx, group, Size(), [this](int64_t pos) -> int64_t {
+                if constexpr (HasCandidateMask) {
+                    if (!(*candidate_mask_)[pos])
+                        return -1;
+                }
+                const auto offset = offsets_.AtUnchecked(pos);
+                const auto id =
+                    offset >= cached_cell_start_ && offset < cached_cell_end_
+                        ? cached_location_.source_cell_id
+                        : planner_->Locate(offset).cell_id;
+                if (!checking_validity_ && filter_ &&
+                    filter_->Source() ==
+                        ColumnFilter::MetricsSource::PreloadedStatistics &&
+                    (!nullable_ || !filter_->SkippedValidityRequired()) &&
+                    ShouldSkipFilteredCell(id))
+                    return -1;
+                return id;
+            });
+    }
+
+    void
     SetCellAccess(CellAccess access_cell) {
         access_cell_ = std::move(access_cell);
         if constexpr (PinPolicy == TakePinPolicy::Batch) {
@@ -516,6 +540,10 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
                 ResolveLocation(index);
                 return {true, false};
             }
+            // Planning happens synchronously in ResolveBorrowed. An IsValid
+            // lookup needs the next cell's validity regardless of data skips.
+            checking_validity_ = true;
+            auto reset = folly::makeGuard([&] { checking_validity_ = false; });
             const auto [chunk, cell_offset] = ResolveBorrowed(index);
             return {chunk->isValid(cell_offset), false};
         }
@@ -867,13 +895,25 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
         std::vector<int64_t> positions;
     };
 
+    Chunk*
+    BorrowCell(int64_t position, int64_t cell_id, int64_t end) const {
+        if (current_chunk_ == nullptr || current_cell_id_ != cell_id) {
+            return LoadCell(position, cell_id, end);
+        }
+        if (window_) {
+            window_->AdvanceRun(end);
+        }
+        return current_chunk_;
+    }
+
     // Keep Cell-switch setup off the per-row resolver's stack frame.
     FOLLY_NOINLINE Chunk*
-    LoadCell(int64_t cell_id) const {
+    LoadCell(int64_t position, int64_t cell_id, int64_t end) const {
         Chunk* chunk;
         {
             ResetBorrowedPin();
-            auto next = access_cell_(cell_id);
+            auto next = window_ ? window_->PinRun(position, cell_id, end)
+                                : access_cell_(cell_id);
             chunk = next.get();
             current_pin_.emplace(std::move(next));
         }
@@ -890,12 +930,8 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
                     static_cast<size_t>(batch_->cell_offsets[index])};
         } else {
             const auto& location = ResolveLocation(index);
-            auto* chunk = current_chunk_;
-            if (chunk == nullptr ||
-                current_cell_id_ != location.source_cell_id) {
-                chunk = LoadCell(location.source_cell_id);
-            }
-            return {chunk, location.cell_offset};
+            return {BorrowCell(index, location.source_cell_id, index + 1),
+                    location.cell_offset};
         }
     }
 
@@ -962,9 +998,12 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
             current_filter_skip_.has_value()) {
             return *current_filter_skip_;
         }
-        auto [it, inserted] = filter_skip_by_cell_.try_emplace(cell_id, false);
-        if (inserted) {
-            it->second = filter_->CanSkipPhysicalCell(cell_id);
+        auto it = filter_skip_by_cell_.find(cell_id);
+        if (it == filter_skip_by_cell_.end()) {
+            // Speculative planning can swallow a predicate failure. Publish
+            // only completed decisions so demand can still retry or fail.
+            const bool skip = filter_->CanSkipPhysicalCell(cell_id);
+            it = filter_skip_by_cell_.emplace(cell_id, skip).first;
         }
         current_filter_cell_id_ = cell_id;
         current_filter_skip_ = it->second;
@@ -1021,6 +1060,7 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
         current_data_ = nullptr;
     }
 
+    std::unique_ptr<CellPrefetchWindow> window_;
     CellAccess access_cell_;
     std::shared_ptr<const RawColumnPlanner> planner_;
     DataType data_type_;
@@ -1028,6 +1068,7 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
     bool nullable_;
     OffsetView offsets_;
     ColumnFilterPtr filter_;
+    mutable bool checking_validity_{false};
     mutable std::unordered_map<int64_t, bool> filter_skip_by_cell_;
     mutable int64_t current_filter_cell_id_{-1};
     mutable std::optional<bool> current_filter_skip_;
@@ -1293,6 +1334,11 @@ RawColumnBase::Take(milvus::OpContext* op_ctx, TakeOptions options) const {
             return nullptr;
         }
         result->SetCellAccess(std::move(*access_cell));
+        if constexpr (PinPolicy == TakePinPolicy::CurrentCell) {
+            if (options.prefetch_group && options.offsets.size > 1) {
+                result->EnablePrefetch(*this, op_ctx, *options.prefetch_group);
+            }
+        }
         return result;
     };
     const auto with_policy = [&]<TakePinPolicy PinPolicy>() {

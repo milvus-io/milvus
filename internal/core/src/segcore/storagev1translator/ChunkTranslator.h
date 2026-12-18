@@ -11,10 +11,12 @@
 
 #pragma once
 
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "cachinglayer/StreamingTranslator.h"
 #include "cachinglayer/Translator.h"
 #include "cachinglayer/Utils.h"
 #include "common/Chunk.h"
@@ -22,6 +24,7 @@
 #include "common/type_c.h"
 #include "mmap/Types.h"
 #include "segcore/CacheMetricAttribution.h"
+#include "storage/ChunkManager.h"
 
 namespace milvus::segcore::storagev1translator {
 
@@ -58,7 +61,9 @@ virtual_chunk_config(int64_t total_row_count,
                      std::vector<int64_t>& vcid_to_cid_arr);
 
 // For this translator each Chunk is a CacheCell, cid_t == uid_t.
-class ChunkTranslator : public milvus::cachinglayer::Translator<milvus::Chunk> {
+class ChunkTranslator
+    : public milvus::cachinglayer::Translator<milvus::Chunk>,
+      public milvus::cachinglayer::StreamingTranslator<milvus::Chunk> {
  public:
     struct FileInfo {
         std::string file_path;
@@ -74,7 +79,8 @@ class ChunkTranslator : public milvus::cachinglayer::Translator<milvus::Chunk> {
                     bool mmap_populate,
                     milvus::proto::common::LoadPriority load_priority,
                     const std::string& warmup_policy,
-                    MmapChunkWritebackMode writeback_mode);
+                    MmapChunkWritebackMode writeback_mode,
+                    storage::ChunkManagerPtr rcm = nullptr);
 
     size_t
     num_cells() const override;
@@ -96,6 +102,12 @@ class ChunkTranslator : public milvus::cachinglayer::Translator<milvus::Chunk> {
     get_cells_async(
         milvus::OpContext* ctx,
         const std::vector<milvus::cachinglayer::cid_t>& cids) override;
+
+    folly::coro::Task<void>
+    load_cells(OpContext* ctx,
+               const std::vector<cachinglayer::cid_t>& cids,
+               Publish publish,
+               bool speculative) override;
 
     milvus::cachinglayer::Meta*
     meta() override {
@@ -127,6 +139,7 @@ class ChunkTranslator : public milvus::cachinglayer::Translator<milvus::Chunk> {
     MmapChunkWritebackMode writeback_mode_;
     milvus::proto::common::LoadPriority load_priority_{
         milvus::proto::common::LoadPriority::HIGH};
+    storage::ChunkManagerPtr rcm_;
 };
 
 }  // namespace milvus::segcore::storagev1translator

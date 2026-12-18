@@ -20,6 +20,7 @@
 #include <memory>
 #include <unordered_map>
 
+#include "cachinglayer/StreamingTranslator.h"
 #include "cachinglayer/Translator.h"
 #include "cachinglayer/Utils.h"
 #include "common/ChunkTarget.h"
@@ -34,7 +35,8 @@
 namespace milvus::segcore::storagev2translator {
 
 class GroupChunkTranslator
-    : public milvus::cachinglayer::Translator<milvus::GroupChunk> {
+    : public milvus::cachinglayer::Translator<milvus::GroupChunk>,
+      public milvus::cachinglayer::StreamingTranslator<milvus::GroupChunk> {
  public:
     GroupChunkTranslator(
         int64_t segment_id,
@@ -86,6 +88,12 @@ class GroupChunkTranslator
         milvus::OpContext* ctx,
         const std::vector<milvus::cachinglayer::cid_t>& cids) override;
 
+    folly::coro::Task<void>
+    load_cells(OpContext* ctx,
+               const std::vector<cachinglayer::cid_t>& cids,
+               Publish publish,
+               bool speculative) override;
+
     std::pair<size_t, size_t>
     get_file_and_row_group_offset(size_t global_row_group_idx) const;
 
@@ -110,6 +118,14 @@ class GroupChunkTranslator
     }
 
  private:
+    using CellResults = std::vector<
+        std::pair<cachinglayer::cid_t, std::unique_ptr<GroupChunk>>>;
+    folly::coro::Task<CellResults>
+    load_impl(OpContext* ctx,
+              const std::vector<cachinglayer::cid_t>& cids,
+              Publish publish,
+              bool speculative);
+
     // Load a single cell which may contain multiple row groups
     std::unique_ptr<milvus::GroupChunk>
     load_group_chunk(const std::vector<std::shared_ptr<arrow::Table>>& tables,

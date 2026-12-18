@@ -386,11 +386,11 @@ class PhyBinaryRangeFilterExpr : public SegmentExpr {
     ExecRangeVisitorImplForPk(EvalCtx& context);
 
     void
-    PrefetchRawData() override;
+    PrefetchRawData(OpContext* ctx) override;
 
     template <typename T>
     void
-    PrefetchRawData();
+    PrefetchRawData(OpContext* ctx);
 
  private:
     std::shared_ptr<const milvus::expr::BinaryRangeFilterExpr> expr_;

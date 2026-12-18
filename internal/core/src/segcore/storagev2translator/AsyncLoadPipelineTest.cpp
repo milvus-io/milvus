@@ -15,6 +15,8 @@
 // limitations under the License.
 
 #include "segcore/storagev2translator/AsyncLoadPipeline.h"
+#include "cachinglayer/CacheSlot.h"
+#include "cachinglayer/StreamingTranslator.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1566,6 +1568,66 @@ TEST_F(AsyncLoadPipelineTest, DefaultOptionsUseConfiguredReadWindow) {
     EXPECT_EQ(run(milvus::storage::kDefaultLoadFieldDataReadWindowSizeBytes),
               1);
     EXPECT_EQ(run(1), cells.size());
+}
+
+TEST_F(AsyncLoadPipelineTest, PublishesCellsInStorageCompletionOrder) {
+    auto reader = std::make_shared<DeferredWindowReader>();
+    auto options = Options();
+    options.read_window_bytes = 1;
+    std::vector<CellSpec> cells{{.cid = 0,
+                                 .file_idx = 0,
+                                 .local_rg_offset = 0,
+                                 .rg_count = 1,
+                                 .memory_size = 1},
+                                {.cid = 1,
+                                 .file_idx = 0,
+                                 .local_rg_offset = 1,
+                                 .rg_count = 1,
+                                 .memory_size = 1}};
+    std::vector<int64_t> published;
+    auto future = Start(LoadCellsAsync(nullptr,
+                                       kTestSegmentId,
+                                       cells,
+                                       reader,
+                                       Finalizer(),
+                                       options,
+                                       [&](auto id, auto chunk) {
+                                           EXPECT_NE(chunk, nullptr);
+                                           published.push_back(id);
+                                       }));
+    ASSERT_EQ(reader->requests.size(), 2);
+    reader->Complete(1);
+    executor_.drain();
+    EXPECT_EQ(published, (std::vector<int64_t>{1}));
+    EXPECT_FALSE(future.isReady());
+    reader->Complete(0);
+    EXPECT_TRUE(Get(std::move(future)).empty());
+    EXPECT_EQ(published, (std::vector<int64_t>{1, 0}));
+}
+
+TEST_F(AsyncLoadPipelineTest, SaturatedPrefetchLeavesAdmissionToDemand) {
+    budget_.SetCapacitySlots(1);
+    auto lease = folly::coro::blockingWait(
+        budget_.AcquireAsync({1, 1}, storage::LoadSchedulingPriority::High));
+    auto reader = std::make_shared<FakeChunkReader>(&executor_);
+    auto options = Options();
+    options.speculative = true;
+    std::vector<CellSpec> cells{{.cid = 0,
+                                 .file_idx = 0,
+                                 .local_rg_offset = 0,
+                                 .rg_count = 1,
+                                 .memory_size = 1}};
+    auto hint = Start(LoadCellsAsync(
+        nullptr, kTestSegmentId, cells, reader, Finalizer(), options));
+    auto demand = Start(LoadCellsAsync(
+        nullptr, kTestSegmentId, cells, reader, Finalizer(), Options()));
+    EXPECT_TRUE(hint.isReady());
+    EXPECT_FALSE(demand.isReady());
+    EXPECT_EQ(reader->AsyncCalls(), 0);
+    lease.Release();
+    EXPECT_THROW(Get(std::move(hint)), cachinglayer::PrefetchDeferred);
+    EXPECT_EQ(Get(std::move(demand)).size(), 1);
+    EXPECT_EQ(reader->AsyncCalls(), 1);
 }
 
 TEST_F(AsyncLoadPipelineTest, RestoresRequestedCellOrder) {
@@ -3360,6 +3422,293 @@ TEST_F(AsyncLoadPipelineTest, PreservesTypedStorageErrors) {
             milvus_storage::ExtendStatusCode::StorageTransientThrottling,
             "throttled"),
         ErrorCode::StorageTransientError);
+}
+
+TEST_F(AsyncLoadPipelineTest,
+       PreservesRecordedWindowFailureWhenCancelledWhileDraining) {
+    folly::CancellationSource source;
+    OpContext ctx(source.getToken());
+    auto reader = std::make_shared<DeferredWindowReader>();
+    std::vector<CellSpec> cells{
+        {.cid = 0,
+         .file_idx = 0,
+         .local_rg_offset = 0,
+         .rg_count = 1,
+         .memory_size = 1},
+        {.cid = 1,
+         .file_idx = 0,
+         .local_rg_offset = 1,
+         .rg_count = 1,
+         .memory_size = 1},
+    };
+    auto options = Options();
+    options.read_window_bytes = 1;
+
+    auto future = Start(LoadCellsAsync(&ctx,
+                                       kTestSegmentId,
+                                       std::move(cells),
+                                       reader,
+                                       Finalizer(),
+                                       std::move(options)));
+    ASSERT_EQ(reader->promises.size(), 2);
+    EXPECT_FALSE(future.isReady());
+
+    // Record a real storage error on window 0 while window 1 is still in flight.
+    reader->promises[0].setValue(
+        arrow::Status::IOError("window 0 read failed"));
+    executor_.drain();
+    EXPECT_FALSE(future.isReady());
+
+    // Cancel the owner before window 1 finishes draining; the recorded storage
+    // error must take precedence over cancellation.
+    source.requestCancellation();
+    reader->Complete(1);
+
+    try {
+        Get(std::move(future));
+        FAIL() << "expected recorded storage error";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), ErrorCode::StorageError);
+    }
+}
+
+TEST_F(AsyncLoadPipelineTest,
+       RealStorageErrorWinsOverCancellationAfterReadInEitherOrder) {
+    for (const bool window0_storage_cancel : {false, true}) {
+        SCOPED_TRACE(window0_storage_cancel);
+        folly::CancellationSource source;
+        OpContext ctx(source.getToken());
+        auto reader = std::make_shared<DeferredWindowReader>();
+        std::vector<CellSpec> cells{
+            {.cid = 0,
+             .file_idx = 0,
+             .local_rg_offset = 0,
+             .rg_count = 1,
+             .memory_size = 1},
+            {.cid = 1,
+             .file_idx = 0,
+             .local_rg_offset = 1,
+             .rg_count = 1,
+             .memory_size = 1},
+        };
+        auto options = Options();
+        options.read_window_bytes = 1;
+
+        auto future = Start(LoadCellsAsync(&ctx,
+                                           kTestSegmentId,
+                                           std::move(cells),
+                                           reader,
+                                           Finalizer(),
+                                           std::move(options)));
+        ASSERT_EQ(reader->promises.size(), 2);
+        EXPECT_FALSE(future.isReady());
+
+        // Cancel owner first, then complete window 0 with cancellation so
+        // WindowFailureState records FollyCancel before window 1 returns a real
+        // IOError. The real IOError must win over cancellation.
+        source.requestCancellation();
+        if (window0_storage_cancel) {
+            reader->promises[0].setValue(
+                arrow::Status::Cancelled("storage cancelled window 0"));
+        } else {
+            reader->Complete(0);
+        }
+        executor_.drain();
+        EXPECT_FALSE(future.isReady());
+
+        reader->promises[1].setValue(
+            arrow::Status::IOError("v3-window1-unique-io-failure"));
+        executor_.drain();
+        ASSERT_TRUE(future.isReady());
+
+        try {
+            Get(std::move(future));
+            FAIL() << "expected real storage error over cancellation";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), ErrorCode::StorageError);
+            EXPECT_NE(
+                std::string(error.what()).find("v3-window1-unique-io-failure"),
+                std::string::npos)
+                << error.what();
+        }
+    }
+}
+
+TEST_F(AsyncLoadPipelineTest,
+       CacheSlotForegroundTakeoverPropagatesRealErrorWithoutRetry) {
+    using namespace std::chrono_literals;
+    namespace cache = milvus::cachinglayer;
+
+    class V3DualWindowTranslator final
+        : public cache::Translator<milvus::GroupChunk>,
+          public cache::StreamingTranslator<milvus::GroupChunk> {
+     public:
+        V3DualWindowTranslator(std::shared_ptr<DeferredWindowReader> reader,
+                               RecordingManualExecutor* executor,
+                               folly::Promise<folly::Unit>* hint_gate)
+            : reader_(std::move(reader)),
+              executor_(executor),
+              hint_gate_(hint_gate) {
+        }
+
+        size_t
+        num_cells() const override {
+            return 2;
+        }
+        cache::cid_t
+        cell_id_of(cache::uid_t uid) const override {
+            return uid;
+        }
+        const std::string&
+        key() const override {
+            return key_;
+        }
+        cache::Meta*
+        meta() override {
+            return &meta_;
+        }
+        int64_t
+        cells_storage_bytes(
+            const std::vector<cache::cid_t>& ids) const override {
+            return static_cast<int64_t>(ids.size());
+        }
+        cache::LoadingResourceUsage
+        estimated_loading_usage(
+            const std::vector<cache::cid_t>& ids) const override {
+            const auto bytes = cells_storage_bytes(ids);
+            return {{bytes, 0}, {bytes, 0}, {}};
+        }
+        std::vector<
+            std::pair<cache::cid_t, std::unique_ptr<milvus::GroupChunk>>>
+        get_cells(milvus::OpContext*,
+                  const std::vector<cache::cid_t>&) override {
+            ADD_FAILURE() << "expected streaming load_cells";
+            return {};
+        }
+        folly::coro::Task<void>
+        load_cells(milvus::OpContext* ctx,
+                   const std::vector<cache::cid_t>& ids,
+                   Publish publish,
+                   bool speculative) override {
+            if (speculative) {
+                co_await hint_gate_->getSemiFuture();
+                throw cache::PrefetchDeferred{};
+            }
+            std::vector<CellSpec> cells;
+            cells.reserve(ids.size());
+            for (auto cid : ids) {
+                cells.push_back({.cid = cid,
+                                 .file_idx = 0,
+                                 .local_rg_offset = cid,
+                                 .rg_count = 1,
+                                 .memory_size = 1});
+            }
+            AsyncLoadPipelineOptions options;
+            options.read_window_bytes = 1;
+            options.executor = folly::getKeepAliveToken(executor_);
+            options.speculative = speculative;
+            co_await LoadCellsAsync(
+                ctx,
+                kTestSegmentId,
+                std::move(cells),
+                reader_,
+                [](const std::vector<std::shared_ptr<arrow::Table>>&, int64_t) {
+                    return std::make_unique<milvus::GroupChunk>();
+                },
+                std::move(options),
+                [&](int64_t cid, std::unique_ptr<milvus::GroupChunk> chunk) {
+                    publish(static_cast<cache::cid_t>(cid), std::move(chunk));
+                });
+        }
+
+     private:
+        std::shared_ptr<DeferredWindowReader> reader_;
+        RecordingManualExecutor* executor_;
+        folly::Promise<folly::Unit>* hint_gate_;
+        std::string key_{"v3-takeover-real-error"};
+        cache::Meta meta_{cache::StorageType::MEMORY,
+                          cache::CellIdMappingMode::IDENTICAL,
+                          cache::CellDataType::OTHER,
+                          CacheWarmupPolicy_Disable,
+                          true};
+    };
+
+    const cache::ResourceUsage limit{16, 0};
+    auto dlist = std::make_shared<cache::internal::DList>(
+        true, limit, limit, limit, cache::EvictionConfig{});
+    auto reader = std::make_shared<DeferredWindowReader>();
+    folly::Promise<folly::Unit> hint_gate;
+    auto translator = std::make_unique<V3DualWindowTranslator>(
+        reader, &executor_, &hint_gate);
+    auto slot = std::make_shared<cache::CacheSlot<milvus::GroupChunk>>(
+        std::move(translator), dlist.get(), true, true, true, 3s, 0ms);
+
+    // Exercise the full hint -> PrefetchDeferred -> foreground takeover path.
+    OpContext hint_ctx;
+    auto hint_future =
+        slot->PinCells(&hint_ctx, {0, 1}, nullptr, /*speculative=*/true)
+            .via(&executor_);
+    executor_.drain();
+    EXPECT_FALSE(hint_future.isReady());
+
+    folly::CancellationSource owner_cancel;
+    OpContext owner(owner_cancel.getToken()), peer;
+    auto owner_future = slot->PinCells(&owner, {0, 1}).via(&executor_);
+    executor_.drain();
+    EXPECT_FALSE(owner_future.isReady());
+    EXPECT_TRUE(reader->promises.empty());
+
+    // Defer the speculative hint so owner takes over {0, 1} as foreground demand.
+    hint_gate.setValue(folly::unit);
+    executor_.drain();
+    ASSERT_TRUE(hint_future.isReady());
+    EXPECT_THROW(std::move(hint_future).get(), cache::PrefetchDeferred);
+    ASSERT_EQ(reader->promises.size(), 2);
+    EXPECT_FALSE(owner_future.isReady());
+
+    // Second waiter joins cell 1 (window 1) during foreground takeover.
+    auto peer_future = slot->PinCells(&peer, {1}).via(&executor_);
+    executor_.drain();
+    EXPECT_FALSE(peer_future.isReady());
+
+    // Owner cancels; window 0 returns cancellation FIRST, then window 1 returns
+    // real IOError. Cell 1 must NOT be retried as PrefetchDeferred.
+    const std::string unique_b_error = "v3-cell-b-unique-io-error-56190";
+    owner_cancel.requestCancellation();
+    reader->promises[0].setValue(
+        arrow::Status::Cancelled("storage cancelled window 0"));
+    executor_.drain();
+    EXPECT_FALSE(owner_future.isReady());
+    EXPECT_FALSE(peer_future.isReady());
+
+    reader->promises[1].setValue(arrow::Status::IOError(unique_b_error));
+    executor_.drain();
+    ASSERT_TRUE(owner_future.isReady());
+    ASSERT_TRUE(peer_future.isReady());
+
+    try {
+        std::move(owner_future).get();
+        FAIL() << "expected StorageError for owner";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), ErrorCode::StorageError);
+        EXPECT_NE(std::string(error.what()).find(unique_b_error),
+                  std::string::npos)
+            << error.what();
+    }
+    try {
+        std::move(peer_future).get();
+        FAIL() << "expected StorageError for peer waiter";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), ErrorCode::StorageError);
+        EXPECT_NE(std::string(error.what()).find(unique_b_error),
+                  std::string::npos)
+            << error.what();
+    }
+    EXPECT_EQ(reader->requests.size(), 2);
+    EXPECT_FALSE(slot->IsCached(1));
+    ASSERT_TRUE(cache::SemiInlineGet(
+        dlist->ReserveLoadingResourceWithTimeout(limit, 0ms)));
+    dlist->ReleaseLoadingResource(limit);
 }
 
 }  // namespace

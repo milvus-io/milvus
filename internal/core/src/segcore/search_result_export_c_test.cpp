@@ -243,6 +243,55 @@ TEST(SearchResultExport, SplitRejectsAlreadyReducedOffsets) {
     EXPECT_EQ(GetSearchResultFeatureBits(nullptr), 0);
 }
 
+TEST(SearchResultExport, SplitNQConservesHitsAndMissesPerSlice) {
+    auto check =
+        [](int64_t remote, int64_t total, const std::vector<int64_t>& nqs) {
+            milvus::SearchResult raw;
+            raw.total_nq_ = 5;
+            raw.unity_topK_ = 0;
+            raw.search_storage_cost_.scanned_remote_bytes = remote;
+            raw.search_storage_cost_.scanned_total_bytes = total;
+            std::vector<CSearchResult> outputs(nqs.size());
+            auto status = SplitSearchResultByNQ(
+                &raw, nqs.data(), nqs.size(), outputs.data());
+            ASSERT_EQ(status.error_code, 0) << status.error_msg;
+            int64_t remote_sum = 0;
+            int64_t total_sum = 0;
+            int64_t nq_prefix = 0;
+            for (size_t i = 0; i < outputs.size(); ++i) {
+                const auto output = outputs[i];
+                std::unique_ptr<milvus::SearchResult> part(
+                    static_cast<milvus::SearchResult*>(output));
+                bool grouped;
+                int64_t group_size, part_remote, part_total;
+                GetSearchResultMetadata(
+                    output, &grouped, &group_size, &part_remote, &part_total);
+                EXPECT_GE(part_remote, 0);
+                EXPECT_LE(part_remote, part_total);
+                remote_sum += part_remote;
+                total_sum += part_total;
+                nq_prefix += nqs[i];
+                const auto expected = static_cast<int64_t>(
+                    static_cast<__int128>(total) * nq_prefix / raw.total_nq_);
+                EXPECT_EQ(total_sum, expected) << "NQ prefix " << nq_prefix;
+            }
+            EXPECT_EQ(remote_sum, remote);
+            EXPECT_EQ(total_sum, total);
+        };
+    // Independent remote and total rounding used to give the middle slice 1/0.
+    check(2, 3, {2, 1, 2});
+    // Each query keeps one byte even if hits and misses do not divide evenly.
+    check(2, 5, {1, 1, 1, 1, 1});
+    check(0, 0, {2, 1, 2});
+    check(0, 3, {2, 1, 2});
+    check(3, 3, {2, 1, 2});
+    check(2, 3, {5});
+    check(2, std::numeric_limits<int64_t>::max(), {1, 2, 2});
+    check(std::numeric_limits<int64_t>::max() - 1,
+          std::numeric_limits<int64_t>::max(),
+          {2, 1, 2});
+}
+
 TEST(SearchResultExport, SplitNQPreservesElementRowsAndGroupBoundaries) {
     milvus::SearchResult raw;
     raw.total_nq_ = 3;

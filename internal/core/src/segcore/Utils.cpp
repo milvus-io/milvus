@@ -290,14 +290,20 @@ LookupSegmentPk(const SegmentInternalInterface& segment,
                       segment.get_segment_id(),
                       pk_field_id.get(),
                       "SearchIteratorV2TiePk");
-    milvus::OpContext local_ctx;
-    local_ctx.runtime_load_priority = milvus::proto::common::LoadPriority::HIGH;
-    if (op_context != nullptr) {
-        local_ctx.cancellation_token = op_context->cancellation_token;
-        local_ctx.runtime_load_priority =
-            op_context->runtime_load_priority.value_or(
-                milvus::proto::common::LoadPriority::HIGH);
-    }
+    const auto sequence_id =
+        search_result.op_sequence_id_ != 0
+            ? std::make_optional(search_result.op_sequence_id_)
+            : (op_context != nullptr && op_context->sequence_id != 0
+                   ? std::make_optional(op_context->sequence_id)
+                   : std::nullopt);
+    milvus::OpContext local_ctx(op_context != nullptr
+                                    ? op_context->cancellation_token
+                                    : folly::CancellationToken{},
+                                sequence_id);
+    local_ctx.runtime_load_priority =
+        op_context != nullptr ? op_context->runtime_load_priority.value_or(
+                                    milvus::proto::common::LoadPriority::HIGH)
+                              : milvus::proto::common::LoadPriority::HIGH;
     auto field_data =
         segment.bulk_subscript(&local_ctx, pk_field_id, &offset, 1);
     const auto cold_bytes = local_ctx.storage_usage.scanned_cold_bytes.load();

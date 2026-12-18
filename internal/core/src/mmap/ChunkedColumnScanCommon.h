@@ -504,6 +504,7 @@ struct TakeOptions {
     // Borrow the executor's candidate selection; excluded positions require
     // neither data nor validity. This is independent of the Cell data filter.
     const TargetBitmapView* candidate_mask = nullptr;
+    std::optional<uint64_t> prefetch_group{};
 };
 
 enum class ScanReadMode {
@@ -625,11 +626,9 @@ struct ScanOptions {
     int64_t start_offset = 0;
     TargetType target_type = TargetType::None;
     ScanPinPolicy pin_policy = ScanPinPolicy::ResultOwned;
-    // Batch-warm all remaining Cells at cursor creation without retaining
-    // their pins, matching the legacy multi-chunk inline prefetch. Reads still
-    // pin the current Cell one at a time, but cold loads are submitted
-    // together so tiered-storage I/O stays parallel.
+    // Schedule bounded cache-cell batches as the cursor advances.
     bool prefetch = false;
+    uint64_t prefetch_group = 0;
     detail::ColumnFilterPtr filter;
     proto::plan::OpType op_type = proto::plan::OpType::Invalid;
     proto::plan::GenericValue value;

@@ -678,6 +678,23 @@ ManifestGroupTranslator::get_cells(
 folly::coro::Task<ManifestGroupTranslator::CellResults>
 ManifestGroupTranslator::get_cells_async(
     milvus::OpContext* ctx, const std::vector<cachinglayer::cid_t>& cids) {
+    return load_impl(ctx, cids, {}, false);
+}
+
+folly::coro::Task<void>
+ManifestGroupTranslator::load_cells(
+    OpContext* ctx,
+    const std::vector<cachinglayer::cid_t>& cids,
+    Publish publish,
+    bool speculative) {
+    co_await load_impl(ctx, cids, std::move(publish), speculative);
+}
+
+folly::coro::Task<ManifestGroupTranslator::CellResults>
+ManifestGroupTranslator::load_impl(OpContext* ctx,
+                                   const std::vector<cachinglayer::cid_t>& cids,
+                                   Publish publish,
+                                   bool speculative) {
     milvus::monitor::QueryStageTimer load_timer(
         milvus::monitor::QueryStage::ManifestLoadCells);
     // Check for cancellation before loading group chunks
@@ -712,17 +729,20 @@ ManifestGroupTranslator::get_cells_async(
     }
 
     if (enable_async_load_) {
-        co_return co_await get_cells_via_async_pipeline(ctx,
-                                                        std::move(cell_specs));
+        co_return co_await get_cells_via_async_pipeline(
+            ctx, std::move(cell_specs), std::move(publish), speculative);
     }
-    co_return co_await get_cells_legacy(ctx, cids, std::move(cell_specs));
+    co_return co_await get_cells_legacy(
+        ctx, cids, std::move(cell_specs), publish, speculative);
 }
 
 folly::coro::Task<ManifestGroupTranslator::CellResults>
 ManifestGroupTranslator::get_cells_legacy(
     milvus::OpContext* ctx,
     const std::vector<milvus::cachinglayer::cid_t>& cids,
-    std::vector<milvus::segcore::CellSpec> cell_specs) const {
+    std::vector<milvus::segcore::CellSpec> cell_specs,
+    const Publish& publish,
+    bool speculative) const {
     const auto priority = ResolveLoadPriority(ctx, load_priority_);
     std::vector<CellResult> cells;
     cells.reserve(cids.size());
@@ -744,7 +764,9 @@ ManifestGroupTranslator::get_cells_legacy(
                 tables,
                 static_cast<milvus::cachinglayer::cid_t>(cid),
                 priority);
-        });
+        },
+        publish,
+        speculative);
 
     LOG_DEBUG(
         "[StorageV2] translator {} completed {} batch tasks for manifest "
@@ -752,6 +774,10 @@ ManifestGroupTranslator::get_cells_legacy(
         key_,
         loaded_batches.size(),
         column_group_index_);
+
+    if (publish) {
+        co_return cells;
+    }
 
     std::unordered_map<milvus::cachinglayer::cid_t,
                        std::unique_ptr<milvus::GroupChunk>>
@@ -786,7 +812,9 @@ ManifestGroupTranslator::get_cells_legacy(
 folly::coro::Task<ManifestGroupTranslator::CellResults>
 ManifestGroupTranslator::get_cells_via_async_pipeline(
     milvus::OpContext* ctx,
-    std::vector<milvus::segcore::CellSpec> cell_specs) const {
+    std::vector<milvus::segcore::CellSpec> cell_specs,
+    Publish publish,
+    bool speculative) const {
     const auto priority = ResolveLoadPriority(ctx, load_priority_);
     LOG_INFO(
         "[StorageV3] translator {} uses async load pipeline for {} cells in "
@@ -797,7 +825,8 @@ ManifestGroupTranslator::get_cells_via_async_pipeline(
         segment_id_);
     AsyncLoadPipelineOptions options{
         .read_window_bytes = static_cast<size_t>(async_read_window_bytes_),
-        .load_priority = priority};
+        .load_priority = priority,
+        .speculative = speculative};
     if (use_mmap_) {
         options.finalization_executor_provider = []() {
             return storage::LocalFileIOPool::GetInstance().GetExecutor();
@@ -816,7 +845,8 @@ ManifestGroupTranslator::get_cells_via_async_pipeline(
                 static_cast<milvus::cachinglayer::cid_t>(cid),
                 priority);
         },
-        std::move(options));
+        std::move(options),
+        std::move(publish));
 }
 
 std::unique_ptr<milvus::GroupChunk>

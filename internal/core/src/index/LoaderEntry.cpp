@@ -99,6 +99,7 @@ OpenIndexSource(const IndexLoadRequest& request) {
         milvus::OpContext open_context(
             token,
             parent ? std::make_optional(parent->sequence_id) : std::nullopt);
+        open_context.speculative = parent && parent->speculative;
         open_context.runtime_load_priority =
             priority == proto::common::LoadPriority::HIGH ? 0 : 1;
         auto open_options = request.options;

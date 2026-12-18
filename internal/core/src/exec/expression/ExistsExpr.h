@@ -72,7 +72,8 @@ class PhyExistsFilterExpr : public SegmentExpr {
     Eval(EvalCtx& context, VectorPtr& result) override;
 
     void
-    PrefetchJsonStatsPath(index::JsonKeyStats& stats,
+    PrefetchJsonStatsPath(OpContext* ctx,
+                          index::JsonKeyStats& stats,
                           const std::string& pointer) const override;
 
     bool

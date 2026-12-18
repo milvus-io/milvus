@@ -123,6 +123,9 @@ class JsonPathIndex final : public IIndex,
     void
     CancelWarmup() const override;
 
+    bool
+    IsCached() const override;
+
  private:
     friend class JsonPathIndexReader;
     IndexPtr inner_;
@@ -140,8 +143,8 @@ class JsonPathIndexReader final : public IIndexReaderBase,
     ~JsonPathIndexReader() override;
 
     void
-    Prefetch() const override {
-        inner_->Prefetch();
+    Prefetch(milvus::OpContext* ctx = nullptr) const override {
+        inner_->Prefetch(ctx);
     }
 
     ReaderCaps

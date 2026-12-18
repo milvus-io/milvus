@@ -34,6 +34,7 @@
 #include "index/contracts/query/IVectorReader.h"
 #include "knowhere/comp/index_param.h"
 #include "knowhere/dataset.h"
+#include "mmap/CellPrefetchWindow.h"
 #include "mmap/ChunkStorage.h"
 #include "query/CachedSearchIterator.h"
 #include "query/SearchBruteForce.h"
@@ -308,10 +309,23 @@ SearchOnSealedColumn(const FieldMeta& field,
                              search_info.round_decimal_);
 
     int64_t offset = 0;
-    auto vector_chunks = column->GetAllChunks(op_context);
-    auto num_chunk = column->num_chunks();
+    std::unique_ptr<milvus::detail::CellPrefetchWindow> window;
+    // Iterator kernels can retain raw pointers from several chunks at once.
+    if (!use_vector_iterator && search_info.prefetch_group_) {
+        column->Prepare(op_context);
+        window = milvus::detail::MakeCellPrefetchWindow(
+            *column,
+            op_context,
+            search_info.prefetch_group_,
+            column->num_chunks(),
+            [](int64_t id) { return id; });
+    }
+    auto vector_chunks = window ? std::vector<PinWrapper<Chunk*>>{}
+                                : column->GetAllChunks(op_context);
+    const auto num_chunk = column->num_chunks();
     for (int i = 0; i < num_chunk; ++i) {
-        const auto& pw = vector_chunks[i];
+        auto pin = window ? window->Pin(i, i) : PinWrapper<Chunk*>{};
+        const auto& pw = window ? pin : vector_chunks[i];
         auto vec_data = pw.get()->Data();
         auto chunk_size = column->chunk_row_nums(i);
         if (has_offset_mapping) {

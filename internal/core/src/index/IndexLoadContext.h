@@ -18,11 +18,12 @@
 #include <optional>
 
 #include "common/OpContext.h"
+#include "monitor/QueryMetrics.h"
 
 namespace milvus::index {
 
 // Each load owns its effective priority without mutating a shared caller context.
-// Storage counters are returned even when loading throws.
+// Nested reads made while building a retained pin are physical prefetch I/O.
 class IndexLoadContext {
  public:
     IndexLoadContext(milvus::OpContext* parent, int32_t configured_priority)
@@ -31,6 +32,10 @@ class IndexLoadContext {
           parent_(parent) {
         ctx.runtime_load_priority = configured_priority;
         if (parent_ != nullptr) {
+            // Nested reads are speculative too. Only the outer reader keeps
+            // its pin for evaluation.
+            ctx.speculative = parent_->speculative;
+            ctx.build_id = parent_->build_id;
             ctx.runtime_load_priority =
                 parent_->runtime_load_priority.value_or(configured_priority);
             ctx.coload_fields = parent_->coload_fields;
@@ -42,12 +47,17 @@ class IndexLoadContext {
     }
 
     ~IndexLoadContext() {
-        if (parent_ != nullptr) {
-            parent_->storage_usage.scanned_cold_bytes.fetch_add(
-                ctx.storage_usage.scanned_cold_bytes.load());
-            parent_->storage_usage.scanned_total_bytes.fetch_add(
-                ctx.storage_usage.scanned_total_bytes.load());
+        if (!parent_) {
+            return;
         }
+        const auto cold = ctx.storage_usage.scanned_cold_bytes.load();
+        if (parent_->retain_prefetch_pin) {
+            milvus::monitor::ObservePrefetchColdBytes(cold);
+            return;
+        }
+        parent_->storage_usage.scanned_cold_bytes.fetch_add(cold);
+        parent_->storage_usage.scanned_total_bytes.fetch_add(
+            ctx.storage_usage.scanned_total_bytes.load());
     }
 
     milvus::OpContext ctx;

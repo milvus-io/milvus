@@ -24,6 +24,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 
 #include "folly/CancellationToken.h"
 #include "folly/coro/Promise.h"
@@ -112,6 +113,10 @@ class LoadAdmissionController {
     // avoid blocking while they still own inflight work.
     [[nodiscard]] bool
     TryAcquire(LoadAdmissionRequest request, LoadSchedulingPriority priority);
+
+    [[nodiscard]] std::optional<LoadAdmissionLease>
+    TryAcquireLease(LoadAdmissionRequest request,
+                    LoadSchedulingPriority priority);
 
     // Releases exactly the request associated with a successful blocking or
     // TryAcquire admission. Never release a reservation also owned by a lease.

@@ -11,6 +11,7 @@
 
 #include <gtest/gtest.h>
 
+#include "common/PrefetchContext.h"
 #include "index/IndexLoadContext.h"
 
 namespace milvus::index {
@@ -19,6 +20,7 @@ namespace {
 TEST(IndexLoadContextTest, PriorityOverridePreservesCallerStateAndAccounting) {
     folly::CancellationSource cancel;
     OpContext parent(cancel.getToken());
+    parent.build_id = 42;
     parent.coload_fields = {101, 102};
     parent.pinned_segment_state = std::make_shared<const int>(7);
     parent.pinned_state_owner = &parent;
@@ -28,6 +30,8 @@ TEST(IndexLoadContextTest, PriorityOverridePreservesCallerStateAndAccounting) {
         parent.runtime_load_priority = runtime;
         {
             IndexLoadContext load(&parent, 1);
+            EXPECT_FALSE(load.ctx.speculative);
+            EXPECT_EQ(load.ctx.build_id, parent.build_id);
             EXPECT_EQ(load.ctx.sequence_id, parent.sequence_id);
             EXPECT_EQ(load.ctx.runtime_load_priority, runtime.value_or(1));
             EXPECT_EQ(load.ctx.coload_fields, parent.coload_fields);
@@ -46,6 +50,31 @@ TEST(IndexLoadContextTest, PriorityOverridePreservesCallerStateAndAccounting) {
     IndexLoadContext warmup(nullptr, 1);
     EXPECT_GT(warmup.ctx.sequence_id, parent.sequence_id);
     EXPECT_EQ(warmup.ctx.runtime_load_priority, 1);
+}
+
+TEST(IndexLoadContextTest, RetainedReaderExcludesNestedPrefetchBytes) {
+    OpContext demand;
+    {
+        ScopedPrefetchOpContext prefetch(&demand);
+        auto* reader = prefetch.BeginRetainedPin();
+        {
+            IndexLoadContext load(reader, 1);
+            EXPECT_TRUE(load.ctx.speculative);
+            EXPECT_EQ(load.ctx.sequence_id, demand.sequence_id);
+            EXPECT_FALSE(load.ctx.retain_prefetch_pin);
+            load.ctx.storage_usage.scanned_cold_bytes = 11;
+            load.ctx.storage_usage.scanned_total_bytes = 17;
+        }
+        EXPECT_EQ(reader->storage_usage.scanned_cold_bytes, 0);
+        EXPECT_EQ(reader->storage_usage.scanned_total_bytes, 0);
+        reader->storage_usage.scanned_cold_bytes = 3;
+        reader->retained_cold_bytes = 3;
+        reader->storage_usage.scanned_total_bytes = 3;
+        prefetch.AccountRetainedPin();
+    }
+    EXPECT_FALSE(demand.speculative);
+    EXPECT_EQ(demand.storage_usage.scanned_cold_bytes, 3);
+    EXPECT_EQ(demand.storage_usage.scanned_total_bytes, 3);
 }
 
 }  // namespace

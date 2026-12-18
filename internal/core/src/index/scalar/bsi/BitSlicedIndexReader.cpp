@@ -55,6 +55,11 @@ class CachedBitSlicedIndex final
         slot_->CancelWarmup();
     }
 
+    bool
+    IsCached() const override {
+        return slot_->IsCached(0);
+    }
+
     // The kernel, loaded if the cache does not hold it. The returned pointer
     // keeps it in the cache for as long as it is held.
     std::shared_ptr<const BitSlicedIndex<T>>
@@ -93,8 +98,8 @@ class BitSlicedIndexReader final : public IIndexReaderBase,
 
     // IIndexReaderBase
     void
-    Prefetch() const override {
-        static_cast<void>(Kernel());
+    Prefetch(milvus::OpContext* ctx = nullptr) const override {
+        static_cast<void>(Kernel(ctx));
     }
 
     ReaderCaps
@@ -152,8 +157,10 @@ class BitSlicedIndexReader final : public IIndexReaderBase,
  private:
     // Pinned on first use, at most once, also when queries run concurrently.
     const BitSlicedIndex<T>&
-    Kernel() const {
-        std::call_once(pin_once_, [this] { kernel_ = index_->Pin(op_ctx_); });
+    Kernel(milvus::OpContext* ctx = nullptr) const {
+        std::call_once(pin_once_, [this, ctx] {
+            kernel_ = index_->Pin(ctx ? ctx : op_ctx_);
+        });
         return *kernel_;
     }
 

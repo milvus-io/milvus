@@ -60,6 +60,7 @@
 #include "cachinglayer/CacheSlot.h"
 #include "cachinglayer/Manager.h"
 #include "cachinglayer/Translator.h"
+#include "common/PrefetchContext.h"
 #include "common/Array.h"
 #include "common/StructElementOffsets.h"
 #include "common/StructTextValues.h"
@@ -122,6 +123,7 @@
 #include "milvus-storage/packed/chunk_manager.h"
 #include "milvus-storage/properties.h"
 #include "milvus-storage/reader.h"
+#include "mmap/CellPrefetchWindow.h"
 #include "mmap/ChunkedColumn.h"
 #include "mmap/ChunkedColumnGroup.h"
 #include "mmap/ChunkStorage.h"
@@ -4037,13 +4039,13 @@ ChunkedSegmentSealedImpl::is_mmap_field(FieldId field_id) const {
 }
 
 void
-ChunkedSegmentSealedImpl::prefetch_chunks_locked(milvus::OpContext* op_ctx,
-                                                 FieldId field_id) const {
-    auto snapshot = CapturePublishedState();
-    if (auto column = get_column(snapshot->runtime, field_id)) {
+ChunkedSegmentSealedImpl::PrefetchColumn(
+    milvus::OpContext* op_ctx, const std::shared_ptr<ChunkStorage>& column) {
+    if (column) {
         // num_chunks may synchronously open a cold manifest reader.
         milvus::monitor::QueryStageTimer prepare_timer(
             milvus::monitor::QueryStage::FieldPrefetchPrepare);
+        column->Prepare(op_ctx);
         auto num_chunks = column->num_chunks();
         std::vector<int64_t> ids(num_chunks);
         std::iota(ids.begin(), ids.end(), 0);
@@ -4057,8 +4059,8 @@ ChunkedSegmentSealedImpl::prefetch_chunks_locked(milvus::OpContext* op_ctx,
 
 void
 ChunkedSegmentSealedImpl::PrefetchTimestamps(milvus::OpContext* op_ctx) const {
-    std::shared_lock lck(mutex_);
-    prefetch_chunks_locked(op_ctx, TimestampFieldID);
+    PrefetchColumn(
+        op_ctx, get_column(CapturePublishedState()->runtime, TimestampFieldID));
 }
 
 std::shared_ptr<milvus::exec::SimpleGeometryCache>
@@ -7573,15 +7575,21 @@ ChunkedSegmentSealedImpl::FillPrimaryKeys(const query::Plan* plan,
 
                 segcore::CheckCancellation(
                     op_ctx, get_segment_id(), "FillPrimaryKeys");
-                milvus::OpContext local_ctx;
+                const auto sequence_id =
+                    results.op_sequence_id_ != 0
+                        ? std::make_optional(results.op_sequence_id_)
+                        : (op_ctx != nullptr && op_ctx->sequence_id != 0
+                               ? std::make_optional(op_ctx->sequence_id)
+                               : std::nullopt);
+                milvus::OpContext local_ctx(op_ctx != nullptr
+                                                ? op_ctx->cancellation_token
+                                                : folly::CancellationToken{},
+                                            sequence_id);
                 local_ctx.runtime_load_priority =
-                    milvus::proto::common::LoadPriority::HIGH;
-                if (op_ctx != nullptr) {
-                    local_ctx.cancellation_token = op_ctx->cancellation_token;
-                    local_ctx.runtime_load_priority =
-                        op_ctx->runtime_load_priority.value_or(
-                            milvus::proto::common::LoadPriority::HIGH);
-                }
+                    op_ctx != nullptr
+                        ? op_ctx->runtime_load_priority.value_or(
+                              milvus::proto::common::LoadPriority::HIGH)
+                        : milvus::proto::common::LoadPriority::HIGH;
                 // Intentionally bypass bulk_subscript's scalar-index raw-data
                 // routing here: the sealed VARCHAR PK fast path reads the
                 // loaded column directly to avoid DataArray materialization
@@ -12181,8 +12189,25 @@ ChunkedSegmentSealedImpl::FillTargetEntry(const query::Plan* plan,
         return bulk_subscript_from_state(
             snapshot, field_ctx, field_id, results.seg_offsets_.data(), size);
     };
-    auto fetched_fields =
-        FetchOutputFields(fields_to_fetch, get_segment_id(), op_ctx, fetch_one);
+    std::optional<milvus::OpContext> stage_ctx;
+    auto* effective_ctx = op_ctx;
+    if (results.op_sequence_id_ != 0 &&
+        (op_ctx == nullptr || op_ctx->sequence_id != results.op_sequence_id_)) {
+        stage_ctx.emplace(op_ctx != nullptr ? op_ctx->cancellation_token
+                                            : folly::CancellationToken{},
+                          std::make_optional(results.op_sequence_id_));
+        if (op_ctx != nullptr) {
+            stage_ctx->runtime_load_priority = op_ctx->runtime_load_priority;
+            stage_ctx->coload_fields = op_ctx->coload_fields;
+            stage_ctx->pinned_segment_state = op_ctx->pinned_segment_state;
+            stage_ctx->pinned_state_owner = op_ctx->pinned_state_owner;
+            stage_ctx->trace_context = op_ctx->trace_context;
+            stage_ctx->trace_span = op_ctx->trace_span;
+        }
+        effective_ctx = &*stage_ctx;
+    }
+    auto fetched_fields = FetchOutputFields(
+        fields_to_fetch, get_segment_id(), effective_ctx, fetch_one);
     for (auto& fetched : fetched_fields) {
         results.output_fields_data_[fetched.field_id] =
             std::move(fetched.field_data);
@@ -13340,19 +13365,59 @@ ChunkedSegmentSealedImpl::TryTakeForSearch(
     return true;
 }
 
-void
-ChunkedSegmentSealedImpl::prefetch_vector(milvus::OpContext* op_ctx,
-                                          FieldId field_id) const {
-    std::shared_lock vector_state_lck(mutex_);
-    auto runtime = CaptureRuntimeResourceState();
-    auto index_reader = CreateIndexReader(op_ctx, runtime, field_id);
-    if (index_reader) {
-        const auto* vector =
-            dynamic_cast<const index::IVectorReader*>(index_reader.get());
-        AssertInfo(vector != nullptr, "invalid vector reader");
-        index_reader->Prefetch();
-    } else {
-        this->prefetch_chunks_locked(op_ctx, field_id);
+std::function<void(OpContext*)>
+ChunkedSegmentSealedImpl::MakeVectorPrefetch(
+    FieldId field_id,
+    const std::shared_ptr<const SegmentReadSnapshot>& snapshot) const {
+    auto state =
+        snapshot ? ToPublishedState(snapshot) : CapturePublishedState();
+    auto runtime = state->runtime;
+    if (!runtime) {
+        return {};
     }
+    const auto entries = runtime->indexes.Entries(field_id);
+    const auto vector_index =
+        std::find_if(entries.begin(), entries.end(), is_vector_registration);
+    if (vector_index != entries.end()) {
+        auto index = runtime->indexes.PeekIndex(vector_index->key);
+        if (index && index->IsCached()) {
+            return {};
+        }
+    } else {
+        auto column = BorrowColumn(runtime, field_id);
+        if (!column || column->AllCellsCached()) {
+            return {};
+        }
+    }
+    return [runtime = std::move(runtime), field_id](OpContext* op_ctx) {
+        ScopedPrefetchOpContext prefetch(op_ctx);
+        auto* ctx = prefetch.get();
+        if (ctx->cancellation_token.isCancellationRequested()) {
+            return;
+        }
+        auto index_reader = CreateIndexReader(ctx, runtime, field_id);
+        if (index_reader) {
+            const auto* vector =
+                dynamic_cast<const index::IVectorReader*>(index_reader.get());
+            AssertInfo(vector != nullptr, "invalid vector reader");
+            index_reader->Prefetch(ctx);
+            return;
+        }
+        auto column = get_column(runtime, field_id);
+        if (!column) {
+            return;
+        }
+        column->Prepare(ctx);
+        if (column->num_chunks() > 1) {
+            auto source = column->MakeCellPrefetchSource(ctx);
+            if (source.read) {
+                if (!ctx->cancellation_token.isCancellationRequested()) {
+                    source.read(ctx, {0});
+                }
+                return;
+            }
+        }
+        PrefetchColumn(ctx, column);
+    };
 }
 }  // namespace milvus::segcore
