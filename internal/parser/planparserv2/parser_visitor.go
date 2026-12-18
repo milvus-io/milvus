@@ -31,6 +31,9 @@ type ParserVisitorArgs struct {
 	// "arr == []" becomes array_length), so a feature count taken from the
 	// final plan would describe the rewriter's choices, not the user's.
 	OnParsedExpr func(*planpb.Expr)
+	// DisallowApproximateMembership rejects approximate membership filters
+	// (such as MBF1 bloom blobs) before constant folding can erase them.
+	DisallowApproximateMembership bool
 }
 
 // int64OverflowError is a special error type used to handle the case where
