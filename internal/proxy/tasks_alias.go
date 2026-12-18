@@ -105,11 +105,15 @@ type (
 const (
 	AnnsFieldKey           = dql.AnnsFieldKey
 	AnalyzerKey            = dql.AnalyzerKey
+	ExplainFormatKey       = dql.ExplainFormatKey
+	ExplainKey             = dql.ExplainKey
 	ExprParamsKey          = dql.ExprParamsKey
 	GroupByFieldKey        = dql.GroupByFieldKey
 	GroupByFieldsKey       = dql.GroupByFieldsKey
 	GroupSizeKey           = dql.GroupSizeKey
 	IgnoreGrowingKey       = dql.IgnoreGrowingKey
+	IndexHintsKey          = dql.IndexHintsKey
+	IndexHintStrictKey     = dql.IndexHintStrictKey
 	IteratorField          = dql.IteratorField
 	LimitKey               = dql.LimitKey
 	MetricTypeKey          = dql.MetricTypeKey
@@ -155,6 +159,8 @@ var (
 	MarshalPlanWithMembershipFilterSizeLimit = dql.MarshalPlanWithMembershipFilterSizeLimit
 	NormalizeFP32ToFP16BF16VectorFieldData   = dql.NormalizeFP32ToFP16BF16VectorFieldData
 	FormatTimestamptzFields                  = dql.FormatTimestamptzFields
+	ValidateExplainParams                    = dql.ValidateExplainParams
+	BuildEmptyExplain                        = dql.BuildEmptyExplain
 	NewInsertTask                            = dml.NewInsertTask
 	NewDeleteRunner                          = dml.NewDeleteRunner
 	NewUpsertTask                            = dml.NewUpsertTask

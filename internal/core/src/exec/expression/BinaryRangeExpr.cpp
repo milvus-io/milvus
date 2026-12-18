@@ -52,13 +52,11 @@ namespace exec {
 
 void
 PhyBinaryRangeFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
-    WaitPrefetch();
+    auto* input = context.get_offset_input();
+    auto eval_guard = PrepareLeafEval(context);
     tracer::AutoSpan span(
         "PhyBinaryRangeFilterExpr::Eval", tracer::GetRootSpan(), true);
     span.SetAttribute("data_type", static_cast<int>(expr_->column_.data_type_));
-
-    auto input = context.get_offset_input();
-    SetHasOffsetInput((input != nullptr));
 
     auto data_type = expr_->column_.data_type_;
     if (expr_->column_.element_level_) {
@@ -345,6 +343,11 @@ PhyBinaryRangeFilterExpr::PreCheckOverflow(HighPrecisionType& val1,
     val2 = upper_arg_.GetValue<HighPrecisionType>();
     auto get_next_overflow_batch =
         [this, batch_size](OffsetVector* input) -> ColumnVectorPtr {
+        const bool col_nullable =
+            expr_->column_.element_level_ ? is_element_nullable_ : is_nullable_;
+        if (!col_nullable) {
+            is_constant_folded_ = true;
+        }
         TargetBitmap valid_res;
         if (expr_->column_.element_level_) {
             // A null element stays UNKNOWN. Without input this consumes the
@@ -797,6 +800,8 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForJsonStats(
         TargetBitmapView valid_res_view(*cached_index_chunk_valid_res_);
 
         // process shredding data
+        int64_t shredded_scanned = 0;
+        int64_t shared_scanned = 0;
         const auto& lower_bound = expr_->lower_val_;
         const auto& upper_bound = expr_->upper_val_;
         auto try_execute = [&](milvus::index::JSONType json_type,
@@ -853,12 +858,14 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForJsonStats(
                         }
                     }
                 };
-                index->ExecutorForShreddingData<ColType>(op_ctx_,
-                                                         target_field,
-                                                         shredding_executor,
-                                                         nullptr,
-                                                         target_res_view,
-                                                         target_valid_view);
+                const auto scanned =
+                    index->ExecutorForShreddingData<ColType>(op_ctx_,
+                                                             target_field,
+                                                             shredding_executor,
+                                                             nullptr,
+                                                             target_res_view,
+                                                             target_valid_view);
+                shredded_scanned = std::max(shredded_scanned, scanned);
                 res_view.inplace_or_with_count(target_res_view, active_count_);
                 valid_res_view.inplace_or_with_count(target_valid_view,
                                                      active_count_);
@@ -956,9 +963,11 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForJsonStats(
                 "binary_range_json_stats_shared_data",
                 [this](double us) { json_stats_shared_latency_us_ += us; });
 
-            index->ExecuteForSharedData(
+            shared_scanned = index->ExecuteForSharedData(
                 op_ctx_, bson_index_, pointer, shared_executor);
         }
+        RecordRawScan(std::min<int64_t>(active_count_,
+                                        shredded_scanned + shared_scanned));
         cached_index_chunk_id_ = 0;
         CachePut(CacheElapsedUs(cache_compute_start));
     }
@@ -1127,6 +1136,7 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForArray(EvalCtx& context) {
 template <typename T>
 VectorPtr
 PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForPk(EvalCtx& context) {
+    MarkIndexUsedInEval();
     typedef std::
         conditional_t<std::is_same_v<T, std::string_view>, std::string, T>
             PkInnerType;
@@ -1163,18 +1173,8 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForPk(EvalCtx& context) {
     return res;
 }
 
-void
-PhyBinaryRangeFilterExpr::DetermineExecPath() {
-    // PkIndex (binary range only supports PK on sealed segments)
-    if (is_pk_field_ && segment_->type() == SegmentType::Sealed) {
-        exec_path_ = ExprExecPath::PkIndex;
-        return;
-    }
-
-    // JsonStats is the fallback applied by EnsureExecPathDetermined() when no
-    // index below serves this expression; see SegmentExpr::
-    // FallbackToJsonStatsIfEligible().
-
+IndexRequirementResult
+PhyBinaryRangeFilterExpr::GetIndexRequirement() const {
     auto data_type = expr_->column_.data_type_;
     if (expr_->column_.element_level_) {
         data_type = expr_->column_.element_type_;
@@ -1194,22 +1194,46 @@ PhyBinaryRangeFilterExpr::DetermineExecPath() {
                  expr_->lower_val_) ||
              JsonNumericBoundRequiresPreciseInt64Comparison(expr_->upper_val_));
         if (requires_precise_int64_comparison) {
-            exec_path_ = ExprExecPath::RawData;
-            return;
+            return IndexRequirementResult::Declined(
+                DeclineReason::LiteralNotSupported);
         }
     }
 
     // ARRAY type cannot use scalar index.
     if (data_type == DataType::ARRAY) {
-        exec_path_ = ExprExecPath::RawData;
-        return;
+        return IndexRequirementResult::Declined(
+            DeclineReason::CapabilityMismatch);
     }
 
     auto req = MakeIndexRequirement(RequiredReader::Predicate);
+    req.is_range = true;
     req.value_type = field_type_ == DataType::JSON ? value_type_ : data_type;
-    SelectAndCreateIndexReader(req);
-    if (exec_path_ != ExprExecPath::ScalarIndex) {
+    return req;
+}
+
+void
+PhyBinaryRangeFilterExpr::DetermineExecPath() {
+    // PkIndex (binary range only supports PK on sealed segments)
+    const bool use_pk_fallback =
+        is_pk_field_ && segment_->type() == SegmentType::Sealed;
+    if (use_pk_fallback && !HasHintForField(index_hints_, field_id_)) {
+        exec_path_ = ExprExecPath::PkIndex;
         return;
+    }
+
+    // JsonStats is the fallback applied by EnsureExecPathDetermined() when no
+    // index below serves this expression; see SegmentExpr::
+    // FallbackToJsonStatsIfEligible().
+    auto req = GetIndexRequirement();
+    if (!req.has_value()) {
+        decline_reason_ = req.decline_reason;
+        exec_path_ =
+            use_pk_fallback ? ExprExecPath::PkIndex : ExprExecPath::RawData;
+        return;
+    }
+    if (!SelectAndCreateIndexReader(*req, /*hinted_only=*/use_pk_fallback) &&
+        use_pk_fallback) {
+        exec_path_ = ExprExecPath::PkIndex;
     }
 }
 

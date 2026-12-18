@@ -29,6 +29,7 @@
 #include "common/Utils.h"
 #include "common/Vector.h"
 #include "common/protobuf_utils.h"
+#include "exec/expression/ColumnExpr.h"
 #include "exec/expression/EvalCtx.h"
 #include "exec/expression/Expr.h"
 #include "expr/ITypeExpr.h"
@@ -101,10 +102,22 @@ class PhyCallExpr : public Expr {
     }
 
  private:
+    void
+    RecordExplainDecision();
+
     std::shared_ptr<const milvus::expr::CallExpr> expr_;
 
     int64_t active_count_{0};
+
+    struct OperandExplainGroup {
+        IndexDecision info;
+        std::vector<const PhyColumnExpr*> cols;
+    };
+
+    const segcore::SegmentInternalInterface* segment_;
     int64_t batch_size_;
+    bool explain_recorded_{false};
+    std::vector<OperandExplainGroup> operand_groups_;
 };
 
 }  // namespace exec

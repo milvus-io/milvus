@@ -49,6 +49,7 @@
 #include "plan/PlanNode.h"
 #include "plan/PlanNodeIdGenerator.h"
 #include "prometheus/histogram.h"
+#include "exec/ExplainRecorder.h"
 #include "query/ExecPlanNodeVisitor.h"
 #include "query/PlanImpl.h"
 #include "query/PlanNode.h"
@@ -276,9 +277,24 @@ SegmentInternalInterface::SearchWithSnapshot(
     visitor.SetReadSchema(plan->schema_);
     visitor.SetFilterOnly(filter_only);
     visitor.SetEnableExprCache(enable_expr_cache);
+    // Explain carries the segment row count for the payload's rows_total.
+    // get_active_count only reads the timestamps of this segment; get_real_count
+    // can run a count(*) Retrieve, which would re-enter this function and
+    // recurse on growing segments that have deletes.
+    std::shared_ptr<milvus::exec::ExplainRecorder> explain;
+    if (plan->plan_node_->plan_options_.explain_enabled()) {
+        explain = std::make_shared<milvus::exec::ExplainRecorder>(
+            get_active_count(timestamp), type() == SegmentType::Growing);
+        explain->RegisterHints(*this,
+                               plan->plan_node_->plan_options_.index_hints);
+        visitor.SetExplainRecorder(explain);
+    }
     auto results = std::make_unique<SearchResult>();
     *results = visitor.get_moved_result(*plan->plan_node_);
     results->segment_ = (void*)this;
+    if (explain != nullptr) {
+        results->explain_blob_ = explain->Finish();
+    }
     return results;
 }
 
@@ -383,6 +399,14 @@ SegmentInternalInterface::RetrieveWithSnapshot(
     if (candidates) {
         visitor.SetRetrieveCandidateBudget(limit_size);
     }
+    std::shared_ptr<milvus::exec::ExplainRecorder> explain;
+    if (plan->plan_node_->plan_options_.explain_enabled()) {
+        explain = std::make_shared<milvus::exec::ExplainRecorder>(
+            get_active_count(timestamp), type() == SegmentType::Growing);
+        explain->RegisterHints(*this,
+                               plan->plan_node_->plan_options_.index_hints);
+        visitor.SetExplainRecorder(explain);
+    }
     auto retrieve_results = visitor.get_retrieve_result(*plan->plan_node_);
 
     retrieve_results.segment_ = (void*)this;
@@ -431,12 +455,17 @@ SegmentInternalInterface::RetrieveWithSnapshot(
 
     if (candidates) {
         // Carry offsets and optional element lists; defer all field reads.
+        // Attach explain only after checking the candidate byte budget so
+        // explain metadata does not count against limit_size.
         milvus::futures::throwIfCancelled(cancel_token);
         if (results->ByteSizeLong() > static_cast<uint64_t>(limit_size)) {
             ThrowInfo(InvalidParameter,
                       "grep candidate result exceeds the retrieve byte budget "
                       "(limit={} bytes); add a more selective filter",
                       limit_size);
+        }
+        if (explain != nullptr) {
+            results->set_explain(explain->Finish());
         }
         return results;
     }
@@ -496,6 +525,9 @@ SegmentInternalInterface::RetrieveWithSnapshot(
         ThrowInfo(RetrieveError,
                   "query aggregate results exceed the limit size {}",
                   limit_size);
+    }
+    if (explain != nullptr) {
+        results->set_explain(explain->Finish());
     }
     return results;
 }

@@ -12,6 +12,7 @@
 #include "exec/expression/GISConjunctExpr.h"
 
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <utility>
 #include <vector>
@@ -99,12 +100,6 @@ GISGroupState::~GISGroupState() {
 PhyGISCoarseConjunctExpr::CoarseOutcome
 PhyGISCoarseConjunctExpr::RunRTreeQuery(GISGroupState::Pred& p) {
     if (spatial_reader_ == nullptr) {
-        auto req = MakeIndexRequirement(RequiredReader::Spatial);
-        req.value_type = DataType::GEOMETRY;
-        SelectAndCreateIndexReader(req);
-        exec_path_ = ExprExecPath::RawData;
-    }
-    if (spatial_reader_ == nullptr) {
         // Degrade to an all-set coarse: results stay correct (Refine still
         // evaluates the exact predicate) but this segment loses R-Tree pruning.
         // The caller aggregates this across the group's predicates and warns
@@ -161,22 +156,36 @@ PhyGISCoarseConjunctExpr::RunRTreeQuery(GISGroupState::Pred& p) {
 
 void
 PhyGISCoarseConjunctExpr::Eval(EvalCtx& context, VectorPtr& result) {
-    // Join this leaf's prefetch before RunRTreeQuery selects the spatial entry.
+    // Self-guard like every other SegmentExpr subclass: block until the
+    // prefetch-pool DetermineExecPath() has finished before RunRTreeQuery()
+    // selects and pins the exact spatial entry on the query thread.
     WaitPrefetch();
+    EnsureExecPathDetermined();
     auto real_batch_size = NextBatchSize();
     if (real_batch_size == 0) {
+        EnsureExplainDecisionRecorded();
         result = nullptr;
         return;
     }
 
     // Phase 1: build B_coarse once for the whole segment.
     if (!st_->coarse_done) {
+        const int64_t setup_ns = explain_ != nullptr ? TakeSyncPrepareNs() : 0;
         TargetBitmap cand(active_count_, st_->is_and);  // AND -> 1s / OR -> 0s
         int unusable_index = 0;  // preds whose R-Tree pin came up empty
         int short_index = 0;     // preds whose legacy R-Tree is short
         int no_index = 0;        // preds with no geometry index at all
-        for (auto& p : st_->preds) {
+        std::vector<int64_t> pred_rtree_ns;
+        if (explain_ != nullptr) {
+            pred_rtree_ns.assign(st_->preds.size(), 0);
+        }
+        for (size_t i = 0; i < st_->preds.size(); ++i) {
+            auto& p = st_->preds[i];
             if (p.has_index) {
+                const auto rtree_start =
+                    explain_ != nullptr
+                        ? std::chrono::steady_clock::now()
+                        : std::chrono::steady_clock::time_point{};
                 switch (RunRTreeQuery(p)) {
                     case CoarseOutcome::kIndexUnusable:
                         ++unusable_index;
@@ -186,6 +195,12 @@ PhyGISCoarseConjunctExpr::Eval(EvalCtx& context, VectorPtr& result) {
                         break;
                     case CoarseOutcome::kPruned:
                         break;
+                }
+                if (explain_ != nullptr) {
+                    pred_rtree_ns[i] =
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - rtree_start)
+                            .count();
                 }
             } else {
                 // No R-Tree index: coarse degenerates to the full set; the
@@ -200,11 +215,41 @@ PhyGISCoarseConjunctExpr::Eval(EvalCtx& context, VectorPtr& result) {
             } else {
                 cand |= p.coarse;
             }
-            // p.coarse has been merged into cand and is never read again; the
-            // Refine node consumes the combined coarse_candidates, not the
-            // per-predicate bitmaps. Release it now so we don't hold one extra
-            // active_count_-bit bitmap per predicate for the whole query life.
+            // Release p.coarse immediately so we never hold N segment-wide
+            // bitmaps in memory across the predicate loop or query lifetime.
             p.coarse = TargetBitmap{};
+        }
+        coarse_index_degraded_ = (unusable_index > 0 || short_index > 0);
+        EnsureExplainDecisionRecorded();
+        if (explain_ != nullptr) {
+            if (st_->explain_used_index) {
+                int64_t active = 0;
+                for (const auto& p : st_->preds) {
+                    if (p.expr_id != 0) {
+                        ++active;
+                    }
+                }
+                const int64_t setup_share =
+                    (active > 0 && setup_ns > 0) ? setup_ns / active : 0;
+                for (size_t i = 0; i < st_->preds.size(); ++i) {
+                    auto& p = st_->preds[i];
+                    if (p.expr_id == 0) {
+                        continue;
+                    }
+                    ExplainRecorder::AddSlotPhase1IdxScan(p.explain_slot,
+                                                          active_count_);
+                    ExplainRecorder::AddSlotEvalNs(
+                        p.explain_slot, pred_rtree_ns[i] + setup_share);
+                }
+            } else {
+                int64_t total_coarse_ns = setup_ns;
+                for (int64_t ns : pred_rtree_ns) {
+                    total_coarse_ns += ns;
+                }
+                if (total_coarse_ns > 0) {
+                    st_->pending_degraded_coarse_ns += total_coarse_ns;
+                }
+            }
         }
         // One log per segment per query (this block is guarded by coarse_done),
         // NOT one per predicate. The unusable-index case is unexpected and
@@ -357,7 +402,12 @@ PhyGISRefineConjunctExpr::PrefetchRawData() {
 
 void
 PhyGISRefineConjunctExpr::Eval(EvalCtx& context, VectorPtr& result) {
+    // Self-guard like every other SegmentExpr subclass (see the Coarse node):
+    // drain the prefetch future before reading the raw column so a direct
+    // caller that skipped the operator-level wait still sees a warmed column.
     WaitPrefetch();
+    EnsureExecPathDetermined();
+    EnsureExplainDecisionRecorded();
     auto real_batch_size = NextBatchSize();
     if (real_batch_size == 0) {
         result = nullptr;
@@ -401,6 +451,10 @@ PhyGISRefineConjunctExpr::Eval(EvalCtx& context, VectorPtr& result) {
     }
 
     if (!survivors.none()) {
+        const bool track_explain = explain_ != nullptr;
+        const auto refine_start = track_explain
+                                      ? std::chrono::steady_clock::now()
+                                      : std::chrono::steady_clock::time_point{};
         // Build per-thread query geometries + prepared forms ONCE per batch.
         // qgeoms is reserved so it never reallocates (prepared references it).
         GEOSContextHandle_t qctx = GetThreadLocalGEOSContext();
@@ -413,11 +467,41 @@ PhyGISRefineConjunctExpr::Eval(EvalCtx& context, VectorPtr& result) {
             preps.emplace_back(qctx, qgeoms.back());
         }
 
+        // shared_ptr: an in-flight query keeps the published cache snapshot
+        // alive across a concurrent sealed-segment reopen/drop.
+        auto geometry_cache = segment_->GetGeometryCache(st_->field_id);
+        std::vector<int64_t> in_cnt;
+        std::vector<int64_t> out_cnt;
+        if (track_explain) {
+            const size_t n = st_->preds.size();
+            in_cnt.assign(n, 0);
+            out_cnt.assign(n, 0);
+        }
+
+        auto record_invalid_row = [&]() {
+            if (!track_explain || st_->preds.empty()) {
+                return;
+            }
+            if (st_->is_and) {
+                ++in_cnt[0];
+            } else {
+                for (size_t j = 0; j < st_->preds.size(); ++j) {
+                    ++in_cnt[j];
+                }
+            }
+        };
+
         auto eval_all = [&](const Geometry& left) -> bool {
             bool bit = st_->is_and;
             for (size_t j = 0; j < st_->preds.size(); ++j) {
+                if (track_explain) {
+                    ++in_cnt[j];
+                }
                 bool r = EvalPrepared(
                     st_->preds[j].op, preps[j], qgeoms[j], left, qctx);
+                if (track_explain && r) {
+                    ++out_cnt[j];
+                }
                 bit = st_->is_and ? (bit && r) : (bit || r);
                 if (st_->is_and != bit) {
                     break;  // short-circuit
@@ -442,14 +526,11 @@ PhyGISRefineConjunctExpr::Eval(EvalCtx& context, VectorPtr& result) {
             }
         }
 
-        // shared_ptr: an in-flight query keeps the published cache snapshot
-        // alive across a concurrent sealed-segment reopen/drop.
-        auto geometry_cache = segment_->GetGeometryCache(st_->field_id);
-
         if (geometry_cache) {
             for (size_t k = 0; k < hit_abs.size(); ++k) {
                 auto cached = geometry_cache->GetByOffset(hit_abs[k]);
                 if (cached == nullptr) {
+                    record_invalid_row();
                     continue;  // null/invalid geometry -> false
                 }
                 if (eval_all(*cached)) {
@@ -470,6 +551,7 @@ PhyGISRefineConjunctExpr::Eval(EvalCtx& context, VectorPtr& result) {
             GEOSContextHandle_t local_ctx = GetThreadLocalGEOSContext();
             for (size_t k = 0; k < hit_abs.size(); ++k) {
                 if (!vd.empty() && !vd[k]) {
+                    record_invalid_row();
                     continue;
                 }
                 const auto& wkb = geometry_array->data(k);
@@ -482,10 +564,37 @@ PhyGISRefineConjunctExpr::Eval(EvalCtx& context, VectorPtr& result) {
                 // evaluate it to false instead.
                 Geometry left;
                 if (!left.TryParseFromWkb(local_ctx, wkb.data(), wkb.size())) {
+                    record_invalid_row();
                     continue;
                 }
                 if (eval_all(left)) {
                     res.set(hit_local[k]);
+                }
+            }
+        }
+
+        if (track_explain) {
+            const auto refine_ns =
+                std::exchange(st_->pending_degraded_coarse_ns, 0) +
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - refine_start)
+                    .count();
+            int64_t active_preds = 0;
+            for (size_t j = 0; j < st_->preds.size(); ++j) {
+                if (st_->preds[j].expr_id != 0 && in_cnt[j] > 0) {
+                    ++active_preds;
+                }
+            }
+            const int64_t share_ns =
+                active_preds > 0 ? refine_ns / active_preds : 0;
+            for (size_t j = 0; j < st_->preds.size(); ++j) {
+                auto& p = st_->preds[j];
+                if (p.expr_id != 0 && in_cnt[j] > 0) {
+                    st_->RecordPredDecision(explain_, p);
+                    ExplainRecorder::AddSlotEvalNs(p.explain_slot, share_ns);
+                    ExplainRecorder::AddSlotRawScan(p.explain_slot, in_cnt[j]);
+                    ExplainRecorder::AddSlotRows(
+                        p.explain_slot, in_cnt[j], out_cnt[j]);
                 }
             }
         }
