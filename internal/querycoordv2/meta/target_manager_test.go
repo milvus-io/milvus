@@ -18,9 +18,12 @@ package meta
 
 import (
 	"context"
+	"runtime"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
@@ -648,6 +651,155 @@ func (suite *TargetManagerSuite) TestRecover() {
 	targets, err := suite.catalog.GetCollectionTargets(ctx)
 	suite.NoError(err)
 	suite.Len(targets, 0)
+}
+
+type (
+	fakeSaveTargetCatalog struct{ metastore.QueryCoordCatalog }
+	fakeSaveTargetContext struct{ context.Context }
+)
+
+func newManagerWithCurrentTargets(count int) *TargetManager {
+	mgr := NewTargetManager(nil, nil)
+	for id := int64(1); id <= int64(count); id++ {
+		mgr.current.updateCollectionTarget(id, FromPbCollectionTarget(&querypb.CollectionTarget{
+			CollectionID:   id,
+			ChannelTargets: []*querypb.ChannelTarget{{ChannelName: "channel"}},
+		}))
+	}
+	return mgr
+}
+
+func TestTargetManager_SaveCurrentTarget_PreCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	mgr := newManagerWithCurrentTargets(1)
+	save := mockey.Mock((*fakeSaveTargetCatalog).SaveCollectionTargets).Return(nil).Build()
+	defer save.UnPatch()
+
+	mgr.SaveCurrentTarget(ctx, &fakeSaveTargetCatalog{})
+
+	assert.Zero(t, save.MockTimes())
+}
+
+func TestTargetManager_SaveCurrentTarget_CancelDuringConversion(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	mgr := newManagerWithCurrentTargets(17)
+	convert := mockey.Mock((*CollectionTarget).toPbMsg).To(func(*CollectionTarget) *querypb.CollectionTarget {
+		cancel()
+		return &querypb.CollectionTarget{}
+	}).Build()
+	defer convert.UnPatch()
+	save := mockey.Mock((*fakeSaveTargetCatalog).SaveCollectionTargets).Return(nil).Build()
+	defer save.UnPatch()
+
+	mgr.SaveCurrentTarget(ctx, &fakeSaveTargetCatalog{})
+
+	assert.Equal(t, 1, convert.MockTimes())
+	assert.Zero(t, save.MockTimes())
+}
+
+func TestTargetManager_SaveCurrentTarget_CancelAfterAcquiringSlot(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		cancelAtCheck int
+	}{
+		{"before launching the writer", 1},
+		{"inside the writer", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ctx := &fakeSaveTargetContext{base}
+			// A single partial batch has no further producer work after submission.
+			// Count only checks after the semaphore select reads Done.
+			done := mockey.Mock((*fakeSaveTargetContext).Done).Return(base.Done()).Build()
+			defer done.UnPatch()
+			checks := 0
+			check := mockey.Mock((*fakeSaveTargetContext).Err).To(func(*fakeSaveTargetContext) error {
+				if done.MockTimes() > 0 {
+					checks++
+					if checks == tc.cancelAtCheck {
+						cancel()
+					}
+				}
+				return base.Err()
+			}).Build()
+			defer check.UnPatch()
+			save := mockey.Mock((*fakeSaveTargetCatalog).SaveCollectionTargets).Return(nil).Build()
+			defer save.UnPatch()
+
+			newManagerWithCurrentTargets(1).SaveCurrentTarget(ctx, &fakeSaveTargetCatalog{})
+
+			assert.ErrorIs(t, base.Err(), context.Canceled)
+			assert.Zero(t, save.MockTimes())
+		})
+	}
+}
+
+func TestTargetManager_SaveCurrentTarget_CancelWhileWritersBusy(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		base, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ctx := &fakeSaveTargetContext{base}
+		check := mockey.Mock((*fakeSaveTargetContext).Err).To(func(*fakeSaveTargetContext) error {
+			return base.Err()
+		}).Build()
+		defer check.UnPatch()
+		writers := runtime.GOMAXPROCS(0) * 2
+		mgr := newManagerWithCurrentTargets((writers+2)*16 + 1)
+		release := make(chan struct{})
+		save := mockey.Mock((*fakeSaveTargetCatalog).SaveCollectionTargets).To(
+			func(_ *fakeSaveTargetCatalog, ctx context.Context, _ ...*querypb.CollectionTarget) error {
+				<-release
+				return ctx.Err()
+			}).Build()
+		defer save.UnPatch()
+
+		returned := false
+		go func() {
+			mgr.SaveCurrentTarget(ctx, &fakeSaveTargetCatalog{})
+			returned = true
+		}()
+		// All writer slots are occupied and the next full batch is waiting.
+		synctest.Wait()
+		assert.Equal(t, writers, save.MockTimes())
+		checks := check.MockTimes()
+		cancel()
+		synctest.Wait()
+		assert.Greater(t, check.MockTimes(), checks, "the producer must resume before any writer releases its slot")
+		assert.False(t, returned, "in-flight writes must finish before shutdown")
+
+		close(release)
+		synctest.Wait()
+		assert.True(t, returned)
+		assert.Equal(t, writers, save.MockTimes(), "no pending batches should start after cancellation")
+	})
+}
+
+func TestTargetManager_SaveCurrentTarget_MultipleBatches(t *testing.T) {
+	mgr := newManagerWithCurrentTargets(33)
+	batches := make(chan []*querypb.CollectionTarget, 33)
+	save := mockey.Mock((*fakeSaveTargetCatalog).SaveCollectionTargets).To(
+		func(_ *fakeSaveTargetCatalog, _ context.Context, targets ...*querypb.CollectionTarget) error {
+			batches <- targets
+			return nil
+		}).Build()
+	defer save.UnPatch()
+
+	mgr.SaveCurrentTarget(t.Context(), &fakeSaveTargetCatalog{})
+	close(batches)
+
+	var sizes []int
+	var ids []int64
+	for batch := range batches {
+		sizes = append(sizes, len(batch))
+		for _, target := range batch {
+			ids = append(ids, target.GetCollectionID())
+		}
+	}
+	assert.ElementsMatch(t, []int{16, 16, 1}, sizes)
+	assert.ElementsMatch(t, lo.RangeFrom(int64(1), 33), ids)
 }
 
 func TestRecoverGetTargetsFail(t *testing.T) {
