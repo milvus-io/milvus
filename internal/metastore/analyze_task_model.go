@@ -29,8 +29,7 @@ import (
 // *indexpb.AnalyzeTask at datacoord-meta/analyze-task/{taskID}, unchanged
 // from the typed catalog methods.
 var AnalyzeTaskType = RegisterModelType(ModelType{
-	Root:   "datacoord-meta/analyze-task",
-	Depth:  1,
+	Layout: "datacoord-meta/analyze-task/{}",
 	GoType: reflect.TypeOf((*indexpb.AnalyzeTask)(nil)),
 	Coordinate: func(v any) []string {
 		return []string{strconv.FormatInt(v.(*indexpb.AnalyzeTask).GetTaskID(), 10)}

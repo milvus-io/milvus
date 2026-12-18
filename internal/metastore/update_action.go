@@ -126,7 +126,7 @@ func UnchangedSince(revision Revision) Condition {
 }
 
 // Subtree is the Entry of an ActionDelete that removes every record of Type
-// under Coordinate, a prefix of at least one and fewer than Type.Depth
+// under Coordinate, a prefix of at least one and fewer than Type.Depth()
 // components. It removes every key under the prefix, whatever its value, so
 // a corrupt record does not block the cleanup. It is for cascading cleanup
 // after the parent is dead and takes no Condition: a store keeps no revision

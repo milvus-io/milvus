@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package datacoord
+package generic
 
 import (
 	"context"
@@ -597,7 +597,7 @@ func TestCatalog_GenericReadsFallback(t *testing.T) {
 		require.Error(t, err, "an empty component")
 		_, err = catalog.List(ctx, metastore.SegmentGroupType, []string{"10", "1"}, metastore.ListOptions{})
 		require.Error(t, err, "a record is not a prefix")
-		_, err = catalog.List(ctx, &metastore.ModelType{Root: "unregistered", Depth: 1}, nil, metastore.ListOptions{})
+		_, err = catalog.List(ctx, &metastore.ModelType{Layout: "unregistered/{}"}, nil, metastore.ListOptions{})
 		require.Error(t, err, "an unregistered type")
 		err = catalog.Watch(ctx, metastore.SegmentGroupType, []string{"10", "1"}, metastore.WatchOptions{}, ignoreBatch)
 		require.Error(t, err, "a watch names a prefix, not a record")
@@ -772,7 +772,7 @@ func TestCatalog_ListPages(t *testing.T) {
 	t.Run("misuse", func(t *testing.T) {
 		catalog, _ := newCatalog(t, 0)
 		_, err := catalog.List(ctx, metastore.SegmentGroupType, []string{"10"}, metastore.ListOptions{After: "elsewhere/1"})
-		require.Error(t, err, "a cursor outside the scope")
+		require.Error(t, err, "a cursor outside the list prefix")
 		_, err = list(catalog, metastore.ListOptions{Limit: -1})
 		require.Error(t, err, "a negative limit")
 	})
@@ -925,12 +925,12 @@ func TestDecodeRecord_ChecksCoordinate(t *testing.T) {
 	g := newTestCatalogGroup()
 	value, err := model.MarshalSegmentChangeGroup(g)
 	require.NoError(t, err)
-	_, err = decodeRecord("by-dev/meta", metastore.SegmentGroupType, scgKey("10/1"), value)
+	_, err = decodeRecord("by-dev/meta", metastore.SegmentGroupType, scgKey("10/1"), []string{"10", "1"}, value)
 	require.NoError(t, err)
-	_, err = decodeRecord("by-dev/meta", metastore.SegmentGroupType, scgKey("10/2"), value)
+	_, err = decodeRecord("by-dev/meta", metastore.SegmentGroupType, scgKey("10/2"), []string{"10", "2"}, value)
 	require.ErrorIs(t, err, merr.ErrDataIntegrity, "a group stored under another group's key")
 	require.ErrorContains(t, err, "by-dev/meta/"+scgKey("10/2"))
-	_, err = decodeRecord("by-dev/meta", metastore.SegmentGroupType, scgKey("10/1"), []byte("not a group"))
+	_, err = decodeRecord("by-dev/meta", metastore.SegmentGroupType, scgKey("10/1"), []string{"10", "1"}, []byte("not a group"))
 	require.ErrorContains(t, err, "by-dev/meta/"+scgKey("10/1"))
 }
 
@@ -1009,4 +1009,16 @@ func committedGroup(v any) bool {
 // scgKey is a key below the segment change group root.
 func scgKey(rest string) string {
 	return "datacoord-meta/segment-change-group/" + rest
+}
+
+func newTestCatalogGroup() *model.SegmentChangeGroup {
+	return &model.SegmentChangeGroup{
+		GroupID:              1,
+		Source:               model.SegmentChangeSourceMixCompaction,
+		CollectionID:         10,
+		State:                model.SegmentChangeStateStaged,
+		NewSegmentIDs:        []int64{1001},
+		SupersededSegmentIDs: []int64{2001},
+		CreateTS:             123,
+	}
 }

@@ -19,29 +19,35 @@ package metastore
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
+
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-// ModelType describes one record type of the generic catalog: its name, its
-// place in the key tree, and how a value of it is identified and encoded.
-// Values are the type's existing Go structs (for example
-// *model.SegmentChangeGroup); they carry nothing for the catalog.
+// LayoutComponent is the layout segment that one coordinate component fills.
+const LayoutComponent = "{}"
+
+// ModelType describes one record type of the generic catalog: its place in
+// the key tree, and how a value of it is identified and encoded. Values are
+// the type's existing Go structs (for example *model.SegmentChangeGroup);
+// they carry nothing for the catalog.
 //
-// Records form a tree: a record sits at Root/c1/.../cn, where c1...cn is its
-// coordinate, outermost first, and n is Depth. Every record of a type has
-// exactly Depth components, so the levels above are directories. A prefix is
-// the first k < Depth components; selecting a later component without an
-// earlier one (Root/a/*/c) is not a prefix: list the common prefix and narrow
-// it with ListOptions.Filter.
+// Layout is the "/"-separated path of a record below the catalog namespace.
+// Each segment is a literal or LayoutComponent ("{}"), which one coordinate
+// component fills, outermost first; Depth is the number of components. A
+// layout without components is a singleton. A prefix is the first k < Depth
+// components; selecting a later component without an earlier one is not a
+// prefix: list the common prefix and narrow it with ListOptions.Filter.
 //
 // Each type declares one registered *ModelType (see RegisterModelType) and
 // names itself by it in catalog calls.
 type ModelType struct {
-	// Root is the type's directory below the catalog namespace, "/"-separated
-	// without a leading or trailing "/".
-	Root string
-	// Depth is the number of coordinate components of a record, at least 1.
-	Depth int
+	// Layout is the record's path below the catalog namespace, such as
+	// "datacoord-meta/segment-change-group/{}/{}" or
+	// "streamingnode-meta/wal/{}/consume-checkpoint". It starts with a
+	// literal and has no leading or trailing "/".
+	Layout string
 	// GoType is the Go type of the values, for example
 	// reflect.TypeOf((*model.SegmentChangeGroup)(nil)). The catalog finds the
 	// ModelType of a value written in an UpdateAction by it.
@@ -64,9 +70,29 @@ type ModelType struct {
 	// so records written by older versions still load.
 	CheckCoordinate bool
 	// SkipUndecodable makes List log and skip a record that does not
-	// decode, instead of failing the list, for a type whose loss of one
-	// record must not block startup. Get and Watch still fail on it.
+	// decode, or a malformed key under the type's directory, instead of
+	// failing the list, for a type whose loss of one record must not block
+	// startup. Get and Watch still fail on it.
 	SkipUndecodable bool
+
+	// Set by RegisterModelType.
+	segments []string
+	depth    int
+}
+
+// Depth returns the number of coordinate components of a record.
+func (t *ModelType) Depth() int {
+	return t.depth
+}
+
+// Root returns the literal directory before the first coordinate
+// component, or the whole layout of a singleton.
+func (t *ModelType) Root() string {
+	i := slices.Index(t.segments, LayoutComponent)
+	if i < 0 {
+		return t.Layout
+	}
+	return strings.Join(t.segments[:i], "/")
 }
 
 // The registry is written only by RegisterModelType, from package variable
@@ -75,25 +101,29 @@ var modelTypesByGoType = map[reflect.Type]*ModelType{}
 
 // RegisterModelType adds t to the registry and returns the registered type,
 // the handle catalog calls take. Call it from a package variable
-// initializer. It panics on an incomplete type, a malformed root, a Go type
-// registered twice, or a root that overlaps a registered one.
+// initializer. It panics on an incomplete type, a malformed layout, a Go
+// type registered twice, or a layout that overlaps a registered one.
 func RegisterModelType(t ModelType) *ModelType {
-	switch {
-	case t.GoType == nil || t.Coordinate == nil || t.Marshal == nil || t.Unmarshal == nil:
-		panic(fmt.Sprintf("metastore: model type %q is incomplete", t.Root))
-	case t.Root == "" || strings.HasPrefix(t.Root, "/") || strings.HasSuffix(t.Root, "/") ||
-		strings.Contains(t.Root, "//"):
-		panic(fmt.Sprintf("metastore: model type root %q is malformed", t.Root))
-	case t.Depth < 1:
-		panic(fmt.Sprintf("metastore: model type %q depth %d is below 1", t.Root, t.Depth))
-	case modelTypesByGoType[t.GoType] != nil:
+	if t.GoType == nil || t.Coordinate == nil || t.Marshal == nil || t.Unmarshal == nil {
+		panic(fmt.Sprintf("metastore: model type %q is incomplete", t.Layout))
+	}
+	segments, err := parseLayout(t.Layout)
+	if err != nil {
+		panic(err.Error())
+	}
+	t.segments = segments
+	t.depth = 0
+	for _, s := range segments {
+		if s == LayoutComponent {
+			t.depth++
+		}
+	}
+	if modelTypesByGoType[t.GoType] != nil {
 		panic(fmt.Sprintf("metastore: Go type %v is registered twice", t.GoType))
 	}
-	// Compare directories, so "datacoord-meta/s" does not overlap
-	// "datacoord-meta/stats-task".
 	for _, other := range modelTypesByGoType {
-		if a, b := t.Root+"/", other.Root+"/"; strings.HasPrefix(a, b) || strings.HasPrefix(b, a) {
-			panic(fmt.Sprintf("metastore: model type root %q overlaps root %q", t.Root, other.Root))
+		if layoutsOverlap(segments, other.segments) {
+			panic(fmt.Sprintf("metastore: model type layout %q overlaps layout %q", t.Layout, other.Layout))
 		}
 	}
 	checkModelType(t)
@@ -102,21 +132,49 @@ func RegisterModelType(t ModelType) *ModelType {
 	return registered
 }
 
+// parseLayout splits a layout into its segments.
+func parseLayout(layout string) ([]string, error) {
+	if layout == "" || strings.HasPrefix(layout, "/") || strings.HasSuffix(layout, "/") {
+		return nil, fmt.Errorf("metastore: model type layout %q is malformed", layout)
+	}
+	segments := strings.Split(layout, "/")
+	for i, s := range segments {
+		switch {
+		case s == LayoutComponent && i > 0:
+		case s == "" || s == "." || s == ".." || strings.ContainsAny(s, "{}"):
+			return nil, fmt.Errorf("metastore: model type layout %q has a malformed segment %q", layout, s)
+		}
+	}
+	return segments, nil
+}
+
+// layoutsOverlap reports whether a key of one layout can equal a key of the
+// other, or be a directory of one: no literal of one differs from the
+// other's literal at the same depth.
+func layoutsOverlap(a, b []string) bool {
+	for i := range min(len(a), len(b)) {
+		if a[i] != LayoutComponent && b[i] != LayoutComponent && a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // checkModelType runs t's functions on an empty value of GoType, so a
 // GoType the functions do not assert, or a coordinate of the wrong depth,
 // panics at registration instead of at the first write.
 func checkModelType(t ModelType) {
 	if t.GoType.Kind() != reflect.Pointer {
-		panic(fmt.Sprintf("metastore: model type %q Go type %v is not a pointer", t.Root, t.GoType))
+		panic(fmt.Sprintf("metastore: model type %q Go type %v is not a pointer", t.Layout, t.GoType))
 	}
 	defer func() {
 		if r := recover(); r != nil {
-			panic(fmt.Sprintf("metastore: model type %q does not handle its Go type %v: %v", t.Root, t.GoType, r))
+			panic(fmt.Sprintf("metastore: model type %q does not handle its Go type %v: %v", t.Layout, t.GoType, r))
 		}
 	}()
 	empty := reflect.New(t.GoType.Elem()).Interface()
-	if coord := t.Coordinate(empty); len(coord) != t.Depth {
-		panic(fmt.Sprintf("coordinate %q has %d components, want %d", coord, len(coord), t.Depth))
+	if coord := t.Coordinate(empty); len(coord) != t.depth {
+		panic(fmt.Sprintf("coordinate %q has %d components, want %d", coord, len(coord), t.depth))
 	}
 	_, _ = t.Marshal(empty)
 }
@@ -130,4 +188,106 @@ func (t *ModelType) Registered() bool {
 func ModelTypeOf(v any) (*ModelType, bool) {
 	t, ok := modelTypesByGoType[reflect.TypeOf(v)]
 	return t, ok
+}
+
+// RecordKey returns the key of the record of t at coordinate, which has
+// Depth components, none empty, ".", ".." or containing "/".
+func (t *ModelType) RecordKey(coordinate []string) (string, error) {
+	if len(coordinate) != t.depth {
+		return "", merr.WrapErrServiceInternalMsg("catalog: %s coordinate %q has %d components, want %d",
+			t.Layout, coordinate, len(coordinate), t.depth)
+	}
+	return t.render(coordinate)
+}
+
+// PrefixKey returns the key prefix, ending with "/", of the records of t
+// under prefix, the first len(prefix) < Depth components: the layout up to
+// the next component, with the literals before it.
+func (t *ModelType) PrefixKey(prefix []string) (string, error) {
+	if len(prefix) >= t.depth {
+		return "", merr.WrapErrServiceInternalMsg("catalog: %s prefix %q has %d components, want fewer than %d; use Get for a record",
+			t.Layout, prefix, len(prefix), t.depth)
+	}
+	key, err := t.render(prefix)
+	if err != nil {
+		return "", err
+	}
+	return key + "/", nil
+}
+
+// render fills the components of t's layout with parts, up to the component
+// after the last part, and joins the segments.
+func (t *ModelType) render(parts []string) (string, error) {
+	for _, part := range parts {
+		if part == "" || part == "." || part == ".." || strings.Contains(part, "/") {
+			return "", merr.WrapErrServiceInternalMsg("catalog: %s coordinate %q has a malformed component %q",
+				t.Layout, parts, part)
+		}
+	}
+	out := make([]string, 0, len(t.segments))
+	next := 0
+	for _, s := range t.segments {
+		if s != LayoutComponent {
+			out = append(out, s)
+			continue
+		}
+		if next == len(parts) {
+			break
+		}
+		out = append(out, parts[next])
+		next++
+	}
+	return strings.Join(out, "/"), nil
+}
+
+// KeyMatch classifies a key read under a type's directory.
+type KeyMatch int
+
+const (
+	// KeyRecord is a record of the type.
+	KeyRecord KeyMatch = iota + 1
+	// KeyOther is not a record of the type: a literal of its path differs
+	// from the type's, such as another kind under a shared directory.
+	KeyOther
+	// KeyMalformed has the type's literals but is not a record of it.
+	KeyMalformed
+)
+
+// MatchKey classifies key, relative to the catalog namespace, against t's
+// layout, and returns the coordinate of a record of t. A key whose literals
+// differ from t's is KeyOther whether or not this version registers it, so
+// a newer version can add record kinds next to t's.
+func (t *ModelType) MatchKey(key string) ([]string, KeyMatch) {
+	if coordinate, ok := t.matchRecord(key); ok {
+		return coordinate, KeyRecord
+	}
+	parts := strings.Split(key, "/")
+	for i := range min(len(parts), len(t.segments)) {
+		if s := t.segments[i]; s != LayoutComponent && s != parts[i] {
+			return nil, KeyOther
+		}
+	}
+	return nil, KeyMalformed
+}
+
+// matchRecord returns the coordinate of key if it is a record of t.
+func (t *ModelType) matchRecord(key string) ([]string, bool) {
+	parts := strings.Split(key, "/")
+	if len(parts) != len(t.segments) {
+		return nil, false
+	}
+	coordinate := make([]string, 0, t.depth)
+	for i, s := range t.segments {
+		switch {
+		case s != LayoutComponent:
+			if parts[i] != s {
+				return nil, false
+			}
+		case parts[i] == "":
+			return nil, false
+		default:
+			coordinate = append(coordinate, parts[i])
+		}
+	}
+	return coordinate, true
 }

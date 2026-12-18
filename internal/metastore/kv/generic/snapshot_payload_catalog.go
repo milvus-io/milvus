@@ -14,22 +14,36 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package datacoord
+package generic
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"strings"
 
 	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
+
+// SnapshotPayloadPrefix is the directory of the payloads of small DataCoord
+// snapshots, stored beside their SnapshotType records.
+const SnapshotPayloadPrefix = "datacoord-meta/snapshot-payload"
+
+func buildSnapshotKey(collectionID, snapshotID int64) string {
+	return fmt.Sprintf("%s/%d/%d", metastore.SnapshotType.Root(), collectionID, snapshotID)
+}
+
+func buildSnapshotPayloadKey(collectionID, snapshotID int64) string {
+	return fmt.Sprintf("%s/%d/%d", SnapshotPayloadPrefix, collectionID, snapshotID)
+}
 
 const (
 	snapshotPayloadWalkTargetPageBytes = 4 * 1024 * 1024
