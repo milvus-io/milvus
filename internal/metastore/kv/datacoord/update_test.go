@@ -475,10 +475,3 @@ func TestCatalog_Update_FallbackKeepsCallerOrder(t *testing.T) {
 	assert.Contains(t, chunks[0], recordKeyOf(t, metastore.SegmentGroupType, []string{"10", "5000"}))
 	assert.Equal(t, []string{"coord/dv/10/versions/1/1"}, lo.Keys(chunks[1]))
 }
-
-// recordKeyOf is the key of the record of t at coord.
-func recordKeyOf(t *testing.T, typ *metastore.ModelType, coord []string) string {
-	key, err := recordKey(typ, coord)
-	require.NoError(t, err)
-	return key
-}

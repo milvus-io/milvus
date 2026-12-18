@@ -16,13 +16,12 @@
 
 package datacoord
 
-// The key prefixes that the index metadata mode check and snapshot payload
-// storage read outside the generic catalog.
+// The key prefixes that the index metadata mode check reads outside the
+// generic catalog.
 const (
-	MetaPrefix            = "datacoord-meta"
-	SegmentPrefix         = MetaPrefix + "/s"
-	ImportJobPrefix       = MetaPrefix + "/import-job"
-	CopySegmentJobPrefix  = MetaPrefix + "/copy-segment-job"
-	SnapshotPrefix        = MetaPrefix + "/snapshot"
-	SnapshotPayloadPrefix = MetaPrefix + "/snapshot-payload"
+	MetaPrefix           = "datacoord-meta"
+	SegmentPrefix        = MetaPrefix + "/s"
+	ImportJobPrefix      = MetaPrefix + "/import-job"
+	CopySegmentJobPrefix = MetaPrefix + "/copy-segment-job"
+	SnapshotPrefix       = MetaPrefix + "/snapshot"
 )

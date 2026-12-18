@@ -96,6 +96,6 @@ func TestDataViewSkipsUnmarshalableValues(t *testing.T) {
 	require.True(t, proto.Equal(dataView, views[0]))
 
 	// Only List skips it; a Get of the record still fails.
-	_, _, err = store.Get(ctx, metastore.DataViewType, []string{"999", "versions", "1", "0"})
+	_, _, err = store.Get(ctx, metastore.DataViewType, []string{"999", "1", "0"})
 	require.Error(t, err)
 }

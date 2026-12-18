@@ -29,8 +29,7 @@ import (
 // from the typed catalog methods. List with prefix {collectionID} for one
 // collection's groups.
 var SegmentGroupType = RegisterModelType(ModelType{
-	Root:   "datacoord-meta/segment-change-group",
-	Depth:  2,
+	Layout: "datacoord-meta/segment-change-group/{}/{}",
 	GoType: reflect.TypeOf((*model.SegmentChangeGroup)(nil)),
 	Coordinate: func(v any) []string {
 		g := v.(*model.SegmentChangeGroup)

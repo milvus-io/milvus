@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package datacoord
+package generic
 
 import (
 	"context"
@@ -24,6 +24,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 
+	memkv "github.com/milvus-io/milvus/internal/kv/mem"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -281,7 +282,7 @@ func TestCatalog_ReplaceSnapshotCAS(t *testing.T) {
 		require.Equal(t, 1, calls)
 	}
 
-	backend := newCatalogCompactionTargetMemoryKV()
+	backend := newMemoryMetaKV()
 	catalog := NewCatalog(backend, "")
 	legacy.PinIds = []int64{11, 12}
 	legacy.PinExpireAtMs = map[int64]int64{11: 10, 12: 20}
@@ -305,4 +306,36 @@ func TestCatalog_ReplaceSnapshotCAS(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, v, value)
 	}
+}
+
+// memoryMetaKV is an in-memory MetaKv for catalog tests.
+type memoryMetaKV struct {
+	memkv.MemoryKV
+}
+
+var _ kv.MetaKv = (*memoryMetaKV)(nil)
+
+func newMemoryMetaKV() *memoryMetaKV {
+	return &memoryMetaKV{MemoryKV: *memkv.NewMemoryKV()}
+}
+
+func (m *memoryMetaKV) WalkWithPrefix(ctx context.Context, prefix string, paginationSize int, fn func([]byte, []byte) error) error {
+	keys, values, err := m.LoadWithPrefix(ctx, prefix)
+	if err != nil {
+		return err
+	}
+	for i, key := range keys {
+		if err := fn([]byte(key), []byte(values[i])); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *memoryMetaKV) GetPath(key string) string {
+	return key
+}
+
+func (m *memoryMetaKV) CompareVersionAndSwap(context.Context, string, int64, string) (bool, error) {
+	panic("unexpected CompareVersionAndSwap")
 }
