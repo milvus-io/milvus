@@ -40,7 +40,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
-	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 )
 
 func newV3SegmentWithLogicalSizes(
@@ -271,9 +270,9 @@ func newImportMeteringJob(t *testing.T, version internalpb.ImportVersion, option
 	mt := &meta.Meta{Ctx: ctx, Catalog: catalog, Segments: meta.NewSegmentsInfo(store), MetaStore: store}
 	imports, err := NewImportMeta(ctx, catalog, nil, mt)
 	require.NoError(t, err)
-	job := &Job{ImportJob: &datapb.ImportJob{
+	job := NewJob(&datapb.ImportJob{
 		JobID: 1, CollectionID: 100, Schema: schema, Version: version, State: internalpb.ImportJobState_Importing,
-	}, Tr: timerecord.NewTimeRecorder("metering")}
+	})
 	if option != "" {
 		job.Options = []*commonpb.KeyValuePair{{Key: option, Value: "true"}}
 	}
@@ -469,10 +468,10 @@ func TestLegacyCompletionPreservesLogicalWriteBytes(t *testing.T) {
 			for id, bytes := range []int64{0, 1234} {
 				// Jobs upgraded after Importing lack a snapshot. Completion must
 				// preserve either value without accessing any segment metadata.
-				job := &Job{ImportJob: &datapb.ImportJob{
+				job := NewJob(&datapb.ImportJob{
 					JobID: int64(id + 1), CollectionID: 100, Version: version,
 					State: internalpb.ImportJobState_Committing, LogicalWriteBytes: bytes,
-				}, Tr: timerecord.NewTimeRecorder("legacy commit")}
+				})
 				require.NoError(t, imports.AddJob(ctx, job))
 				if isV3Job(job) {
 					checker := &importCheckerV3{ctx: ctx, importMeta: imports}

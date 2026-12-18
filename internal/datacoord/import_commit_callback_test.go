@@ -45,7 +45,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
-	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 )
 
 func newImportCommitCallbackTest(t *testing.T) (*Server, *datacoordkv.Catalog, message.BroadcastResultCommitImportMessageV2) {
@@ -56,7 +55,6 @@ func newImportCommitCallbackTest(t *testing.T) (*Server, *datacoordkv.Catalog, m
 	require.NoError(t, err)
 	require.NoError(t, imports.AddJob(ctx, &bulkimport.Job{
 		ImportJob: &datapb.ImportJob{JobID: 1, CollectionID: 100, Vchannels: []string{"v1", "v2"}, State: internalpb.ImportJobState_Uncommitted, CommitByCoordinator: true},
-		Tr:        timerecord.NewTimeRecorder("import-commit"),
 	}))
 	task := &bulkimport.Task{}
 	task.Task.Store(&datapb.ImportTaskV2{
@@ -757,7 +755,6 @@ func TestImportCommitCallbackV3JobPublishesVisibility(t *testing.T) {
 			State: internalpb.ImportJobState_Uncommitted, CommitByCoordinator: true,
 			Version: internalpb.ImportVersion_ImportVersionV3,
 		},
-		Tr: timerecord.NewTimeRecorder("import-commit"),
 	}))
 	metaStore := metacache.NewMetaStore(nil)
 	metaStore.PutCollection(&meta.CollectionInfo{ID: 100})
