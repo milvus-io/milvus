@@ -218,10 +218,10 @@ func (s *L0CompactionPolicySuite) TestTriggerViewChange() {
 
 func (s *L0CompactionPolicySuite) TestTriggerSkipExternalCollection() {
 	defer func() {
-		s.collection.Schema = &schemapb.CollectionSchema{}
-		s.collection.CacheSchemaFlags()
+		s.l0Policy.Meta.MetaStore.PutCollection(s.collection)
 	}()
-	s.collection.Schema = &schemapb.CollectionSchema{
+	external := *s.collection
+	external.Schema = &schemapb.CollectionSchema{
 		ExternalSource: "s3://foo",
 		Fields: []*schemapb.FieldSchema{
 			{
@@ -232,7 +232,7 @@ func (s *L0CompactionPolicySuite) TestTriggerSkipExternalCollection() {
 			},
 		},
 	}
-	s.collection.CacheSchemaFlags()
+	s.l0Policy.Meta.MetaStore.PutCollection(&external)
 
 	s.mockAlloc.EXPECT().AllocID(mock.Anything).Return(1, nil).Maybe()
 	events, err := s.l0Policy.Trigger(context.Background())
