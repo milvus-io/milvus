@@ -8,7 +8,6 @@ import "data_coord.proto";
 import "internal.proto";
 import "view.proto";
 import "messages.proto";
-import "etcd_meta.proto";
 import "common.proto";
 import "milvus.proto";
 import "schema.proto";
@@ -880,15 +879,17 @@ message VChannelMeta {
     uint64 split_genesis_time_tick = 11;
 }
 
-// Local WAL recovery state. Preparing targets and fenced/retired sources
-// reject DML. The source continues to serve g0 reads until cutover.
+// Local WAL split metadata paired with VChannelMeta.state.
+// switch_time_tick strictly records the source shard's Stage 1 cutover
+// TimeTick (T_switch), written on the source in Stage 1 and propagated to
+// targets in Stage 2; target activation TimeTick (G_i) lives solely on
+// VChannelMeta.split_genesis_time_tick.
 message VChannelSplitState {
     int64 split_task_id = 1;
-    etcd.ShardState state = 2;
-    string source_vchannel = 3;
-    repeated string target_vchannels = 4; // Local names in ordinal order.
-    uint64 prepare_time_tick = 5;
-    uint64 switch_time_tick = 6; // Source cutover TimeTick (Stage 1) or target switch TimeTick (Stage 2).
+    string source_vchannel = 2;
+    repeated string target_vchannels = 3; // Local names in ordinal order.
+    uint64 prepare_time_tick = 4;
+    uint64 switch_time_tick = 5; // Source cutover TimeTick (T_switch) only.
 }
 
 message IdempotencySeedRef {
@@ -938,7 +939,10 @@ enum VChannelState {
     VCHANNEL_STATE_NORMAL  = 1;  // vchannel is normal.
     VCHANNEL_STATE_DROPPED = 2;  // vchannel is dropped.
     VCHANNEL_STATE_TOMBSTONED = 3; // vchannel data has caught up and this retained meta is a replay filter.
-    // VCHANNEL_STATE_SPLITTED = 4; // TODO: vchannel is splitted to other vchannels, used to support shard-splitting.
+    VCHANNEL_STATE_SPLITTED = 4; // vchannel is a retired split source; retained as a compact replay/admission fence.
+    VCHANNEL_STATE_SPLIT_SOURCE_PREPARING = 5; // split source routing DML to targets via WAL _st header.
+    VCHANNEL_STATE_SPLIT_TARGET_PREPARING = 6; // standby split target created by PrepareShardSplit; rejects direct DML until SwitchShardSplit.
+    VCHANNEL_STATE_SPLIT_FENCED = 7; // split source fenced by Stage 1 SwitchShardSplit; rejects new DML while draining residual tail.
 }
 
 // PartitionState is the state of partition

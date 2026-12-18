@@ -309,6 +309,7 @@ func TestCatalogSaveRecoverySnapshotPreservesSplitGenesisAcrossConsecutiveSplit(
 	kv := mocks.NewMetaKv(t)
 	meta := &streamingpb.VChannelMeta{
 		Vchannel:             "p1_100v2",
+		State:                streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING,
 		SplitGenesisTimeTick: 185,
 		Split: &streamingpb.VChannelSplitState{
 			SplitTaskId:     202,
@@ -336,6 +337,7 @@ func TestCatalogSaveRecoverySnapshotPreservesSplitGenesisAcrossConsecutiveSplit(
 	}))
 	loaded, err := catalog.GetVChannelBase(context.Background(), "p1", meta.GetVchannel())
 	require.NoError(t, err)
+	require.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING, loaded.GetState())
 	require.Equal(t, uint64(185), loaded.GetSplitGenesisTimeTick())
 	require.Zero(t, loaded.GetSplit().GetSwitchTimeTick())
 	require.Equal(t, int64(202), loaded.GetSplit().GetSplitTaskId())
