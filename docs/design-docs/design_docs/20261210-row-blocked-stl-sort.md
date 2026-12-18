@@ -8,7 +8,7 @@
 
 ## Summary
 
-Starting with scalar engine version 6, Milvus writes STL_SORT as a sequence of independently
+Starting with scalar engine version 7, Milvus writes STL_SORT as a sequence of independently
 loadable blocks inside one packed V3 artifact. A reverse lookup can address a
 single block by row offset. An equality or range predicate can skip blocks
 whose key bounds exclude every match.
@@ -32,7 +32,7 @@ demand.
 
 ### Optional index parameters
 
-The v6 STL_SORT writer accepts these build parameters, including when HYBRID
+The v7 STL_SORT writer accepts these build parameters, including when HYBRID
 chooses its sorted child. Existing index definitions use the size policy.
 
 | Parameter | Values | Default |
@@ -55,7 +55,7 @@ select 2 MiB blocks and 32,768-row blocks respectively.
 ```
 
 The parameters travel with the index definition. Each cluster builds its own
-artifacts at the negotiated scalar engine version. Versions through v5 use
+artifacts at the negotiated scalar engine version. Versions through v6 use
 the legacy layout even when the definition includes these parameters.
 Changing the policy for existing artifacts requires rebuilding the index.
 
@@ -70,8 +70,9 @@ postings. The directory, JSON existence sidecar and encryption overhead are
 outside the target. A coordinate that exceeds the target occupies its own
 block. Row mode closes a block at its coordinate limit. Ordinary arrays use
 parent-row coordinates, so all postings for a row belong to the same block.
-Nested arrays use flattened element coordinates. Each block starts numbering
-its local coordinates at zero.
+Nested arrays use flattened element coordinates. A null element keeps its
+coordinate and validity bit but contributes no sorted pair or posting.
+Each block starts numbering its local coordinates at zero.
 
 | Packed entry | Contents |
 | --- | --- |
@@ -143,26 +144,26 @@ bound. DataNode clamps the negotiated version to its own maximum and reports
 the actual build version. On load, QueryNode uses the version persisted for
 the segment index.
 
-QueryNodes advertise Current 5 and Maximum 6. New builds default to v5,
-including the sorted child of HYBRID. To opt in to v6 for new indexes, set
-`dataCoord.targetScalarIndexVersion=6` after all QueryNodes support v6.
+QueryNodes advertise Current 6 and Maximum 7. New builds default to v6,
+including the sorted child of HYBRID. To opt in to v7 for new indexes, set
+`dataCoord.targetScalarIndexVersion=7` after all QueryNodes support v7.
 The target selects the writer. The scalar index warmup policy independently
 selects synchronous loading or loading on demand.
 
-Versions 0–5 retain their existing writers and readers, including historical
+Versions 0–6 retain their existing writers and readers, including historical
 indexes without a reported engine version. The STL_SORT family selects
-the blocked format for engine versions starting at 6. It requires a packed
+the blocked format for engine versions starting at 7. It requires a packed
 V3 source, `sort_block_version=1` and explicit starts. A later global
 engine version can retain this layout. Unknown layouts fail at open.
-This change leaves the cluster's advertised maximum at 6.
-
-Rebuild artifacts made by earlier development revisions of this PR that
-used implicit starts or layout 2. Before downgrading all readers to version
-5 or earlier, rebuild v6 artifacts at a supported engine version.
+Version 6 already supports nullable elements in StructArray scalar fields.
+Its readers expect the existing single-block layout. Rebuild any experimental
+blocked artifacts written under version 6 by earlier revisions of this PR.
+Before downgrading to readers supporting only version 6 or earlier, rebuild
+version 7 artifacts at a supported engine version.
 
 ## Test Plan
 
-- Compare v5 and v6 result bitmaps across overlapping key ranges, duplicate
+- Compare v6 and v7 result bitmaps across overlapping key ranges, duplicate
   values, NULLs and open or closed bounds. Exercise gather order, string
   patterns, ordinary and nested arrays, HYBRID and JSON projection existence.
 - Build from a real binlog, publish the packed artifact, and read it back.
@@ -179,6 +180,10 @@ used implicit starts or layout 2. Before downgrading all readers to version
 - Cluster-level follow-up covers a live rolling upgrade.
 
 ### MinIO measurements
+
+These measurements predate the engine version change. In this section,
+v5 denotes the legacy writer and v6 denotes the experimental blocked writer
+now gated by version 7. The results retain their original version labels.
 
 A native macOS arm64 benchmark wrote one packed artifact per configuration
 through the V3 direct writer to a local Docker MinIO server. It reopened

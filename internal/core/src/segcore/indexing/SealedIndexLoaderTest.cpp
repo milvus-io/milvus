@@ -219,7 +219,7 @@ TEST_P(SealedSortedVersionTest,
 
 INSTANTIATE_TEST_SUITE_P(ScalarEngine,
                          SealedSortedVersionTest,
-                         ::testing::Values(3, 6));
+                         ::testing::Values(3, 6, 7));
 
 // A bit-sliced index has no V1/V2 file: the loader opens it as a packed V3
 // file whatever scalar index engine version the load request carries.

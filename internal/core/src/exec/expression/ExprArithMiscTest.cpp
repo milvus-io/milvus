@@ -928,6 +928,11 @@ TEST(Expr, ArithmeticIndexGatherPreservesOffsetsAndNulls) {
     struct Reader final : milvus::index::IScalarValueReader<int64_t> {
         mutable size_t batches = 0;
 
+        bool
+        HasValueLookup() const override {
+            return true;
+        }
+
         std::optional<int64_t>
         Lookup(int64_t) const override {
             ADD_FAILURE() << "arithmetic scan should gather rows in batches";

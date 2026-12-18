@@ -784,8 +784,7 @@ class BlockedSortedBuilder final
                 }
             };
             for (size_t pos = 0; pos < batch.values.size(); ++pos) {
-                const bool valid =
-                    params_.nested || !batch.validity || batch.validity[pos];
+                const bool valid = !batch.validity || batch.validity[pos];
                 const auto used =
                     policy_.by_rows
                         ? buffered + 1

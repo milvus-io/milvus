@@ -259,7 +259,7 @@ class ScalarBuildSessionTest : public ::testing::Test {
 TEST_F(ScalarBuildSessionTest, SortedWireVersionSelectsPackedLayout) {
     std::vector<int64_t> values(index::sort_format::kRowsPerBlock + 3);
     std::iota(values.begin(), values.end(), int64_t{0});
-    for (int version : {5, 6}) {
+    for (int version : {5, 6, 7}) {
         SCOPED_TRACE(version);
         auto info = Info(DataType::INT64, index::ASCENDING_SORT);
         info.set_current_scalar_index_version(version);
@@ -276,7 +276,7 @@ TEST_F(ScalarBuildSessionTest, SortedWireVersionSelectsPackedLayout) {
         auto reader = BuildAndLoad(
             AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex), &metadata);
         ASSERT_NE(reader, nullptr);
-        if (version == 6) {
+        if (version >= index::sort_format::kMinBlockedEngineVersion) {
             EXPECT_EQ(metadata.at("sort_block_version"), 1);
             EXPECT_EQ(metadata.at("sort_blocks").size(), 5);
         } else {

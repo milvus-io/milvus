@@ -126,9 +126,15 @@ class BlockedSortedReader final
     PatternMatchImpl(std::string_view value, PatternOp op) const {
         return All([&](const auto& r) { return r.PatternMatch(value, op); });
     }
+    bool
+    HasValueLookup() const override {
+        // All blocks use the same parsed coordinate domain. Unlike lazy
+        // fallback indexes, loading a cell cannot change reverse lookup.
+        return metadata_.caps.value_lookup;
+    }
     std::optional<owned_t<T>>
     Lookup(int64_t row) const override {
-        if (!metadata_.caps.value_lookup) {
+        if (!HasValueLookup()) {
             return std::nullopt;
         }
         const auto id = BlockFor(row);
@@ -143,7 +149,7 @@ class BlockedSortedReader final
         const override {
         AssertInfo(count >= 0 && (!count || rows),
                    "sorted Gather needs offsets");
-        if (!metadata_.caps.value_lookup) {
+        if (!HasValueLookup()) {
             for (int64_t i = 0; i < count; ++i) {
                 out(i, nullptr, false);
             }

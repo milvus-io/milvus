@@ -613,7 +613,8 @@ CheckArrayHybridGate(std::string_view type_name, DataType type, T a, T b) {
         }
         for (const int version : {kArrayHybridStlSortMinVersion - 1,
                                   kArrayHybridStlSortMinVersion,
-                                  kArrayHybridStlSortMinVersion + 1}) {
+                                  kArrayHybridStlSortMinVersion + 1,
+                                  7}) {
             for (const int threshold : {2, 3}) {
                 SCOPED_TRACE(name + "/version=" + std::to_string(version) +
                              "/threshold=" + std::to_string(threshold));

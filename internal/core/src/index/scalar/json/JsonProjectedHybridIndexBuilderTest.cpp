@@ -75,7 +75,7 @@ BuildProjectedIndex(const std::vector<std::string>& raw,
         {SCALAR_INDEX_ENGINE_VERSION, engine_version},
         {ENABLE_ARRAY_SORT_INDEX, true},
     };
-    if (engine_version == 6) {
+    if (engine_version >= sort_format::kMinBlockedEngineVersion) {
         params["sort_block_strategy"] = "rows";
     }
     if (index_type == HYBRID_INDEX_TYPE) {
@@ -180,7 +180,7 @@ TEST(JsonProjectedHybridIndexBuilderTest,
     raw[rows - 2] = R"({"n":"invalid"})";
     raw.back() = "{}";
     const auto persisted =
-        BuildProjectedIndex(raw, DataType::DOUBLE, "DOUBLE", "/n", 1, 6);
+        BuildProjectedIndex(raw, DataType::DOUBLE, "DOUBLE", "/n", 1, 7);
     ASSERT_NO_FATAL_FAILURE(
         ExpectSelector(persisted, ScalarIndexType::STLSORT));
     const auto& backend =
@@ -190,7 +190,7 @@ TEST(JsonProjectedHybridIndexBuilderTest,
                          {.row_count = rows, .values = {{JSON_PATH, "/n"}}},
                          true,
                          nullptr,
-                         6);
+                         7);
     ASSERT_NE(reader, nullptr);
     const auto& json = dynamic_cast<const IJsonIndexReader&>(*reader);
     const auto exists = json.Exists("/n");
@@ -259,8 +259,8 @@ CheckProjectedArrayIndexes(std::string_view type_name,
           std::pair{HYBRID_INDEX_TYPE, 16},
           std::pair{ASCENDING_SORT, 1}}) {
         const bool hybrid = std::string_view(index_type) == HYBRID_INDEX_TYPE;
-        for (const int engine_version :
-             hybrid ? std::vector<int>{3, 4, 5, 6} : std::vector<int>{5, 6}) {
+        for (const int engine_version : hybrid ? std::vector<int>{3, 4, 5, 6, 7}
+                                               : std::vector<int>{5, 6, 7}) {
             const auto persisted = BuildProjectedIndex(raw,
                                                        value_type,
                                                        cast,

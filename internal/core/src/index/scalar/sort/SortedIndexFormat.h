@@ -28,8 +28,8 @@
 
 namespace milvus::index::sort_format {
 
-// Engine 6 and later select row-blocked STL_SORT within the existing V3 container.
-inline constexpr int32_t kMinBlockedEngineVersion = 6;
+// Engine 7 and later select row-blocked STL_SORT within the existing V3 container.
+inline constexpr int32_t kMinBlockedEngineVersion = 7;
 inline constexpr uint32_t kBlockedFormatVersion = 1;
 inline constexpr std::string_view kStartRow = "start_row";
 inline constexpr size_t kDefaultBlockBytes = 8ULL << 20;
