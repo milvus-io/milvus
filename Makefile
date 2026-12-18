@@ -669,6 +669,9 @@ install: export MILVUS_AUDIT_AWS_RUNTIME ?= ON
 install: milvus build-pyudf-runtime-wheel
 	@echo "Installing binary to './bin'"
 	@(env GOPATH=$(GOPATH) LIBRARY_PATH=$(LIBRARY_PATH) MILVUS_FIPS_ENABLED="$(MILVUS_FIPS_ENABLED)" bash $(PWD)/scripts/install_milvus.sh)
+ifeq ($(MILVUS_FIPS_ENABLED),ON)
+	@python3 scripts/check_fips_s2n.py "$(LIBRARY_PATH)"
+endif
 	@echo "Installation successful."
 
 clean:

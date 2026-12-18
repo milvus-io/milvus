@@ -65,7 +65,11 @@ fi
 
 plan=$(make -n install MILVUS_FIPS_ENABLED=ON)
 [[ "$plan" == *"/scripts/build_fips_provider.sh"* ]]
+[[ "$plan" == *"scripts/check_fips_s2n.py"* ]]
+plan=$(make -n install OS=Linux WITH_SSL=system MILVUS_FIPS_ENABLED=ON)
+[[ "$plan" == *"scripts/check_fips_s2n.py"* ]]
 plan=$(make -n install)
+[[ "$plan" != *"scripts/check_fips_s2n.py"* ]]
 [[ "$plan" != *"/scripts/build_fips_provider.sh"* ]]
 
 scratch=$(mktemp -d)
