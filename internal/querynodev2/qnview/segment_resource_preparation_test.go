@@ -98,7 +98,7 @@ func setupAsyncResourceTest(t *testing.T, p *asyncResourcePreparer, window int) 
 	pool := conc.NewPool[any](1, conc.WithReservation(true))
 	scheduler := loadscheduler.New(pool, window)
 	old := f.manager
-	f.manager = NewSegmentResourceManager(t.Context(), old.scheduler, old.loader, old.metadata, old.buffer, old.collections, old.openManifest, WithPhysicalLoadScheduler(scheduler, p))
+	f.manager = NewSegmentResourceManager(t.Context(), old.nodeScheduler, old.loader, old.metadata, old.buffer, old.collections, old.openManifest, WithPhysicalLoadScheduler(scheduler, p))
 	t.Cleanup(func() {
 		f.manager.Close()
 		pool.Release()
@@ -161,7 +161,7 @@ func TestAsyncResourceCompatibleBindingSurvivesOriginalRelease(t *testing.T) {
 		awaitAsyncCondition(t, func() bool {
 			return asyncResourceState(f, func(r *segmentResource) bool { attempt = r.preparing; return attempt != nil && attempt.handle != nil })
 		})
-		other, ok := f.manager.physicalScheduler.TryPrepare(context.Background())
+		other, ok := f.manager.physicalLoadScheduler.TryPrepare(context.Background())
 		require.True(t, ok)
 		_, err := other.Submit(10, &asyncPriorityTask{order: order}, nil)
 		require.NoError(t, err)
@@ -237,7 +237,7 @@ func TestAsyncResourceWindowFullBackoffKeepsSnapshot(t *testing.T) {
 	mockey.PatchConvey("bounded preparation refuses without metadata retry storm", t, func() {
 		p := &asyncResourcePreparer{}
 		f, _ := setupAsyncResourceTest(t, p, 1)
-		held, ok := f.manager.physicalScheduler.TryPrepare(context.Background())
+		held, ok := f.manager.physicalLoadScheduler.TryPrepare(context.Background())
 		require.True(t, ok)
 		defer held.Release()
 		req := f.acquire(1, 1, 1)
@@ -503,7 +503,7 @@ func TestAsyncResourceReleaseDuringPlanPreparation(t *testing.T) {
 		f.drop(t, req)
 		require.Zero(t, p.closes.Load())
 		require.Zero(t, p.releases.Load())
-		permit, ok := f.manager.physicalScheduler.TryPrepare(context.Background())
+		permit, ok := f.manager.physicalLoadScheduler.TryPrepare(context.Background())
 		require.True(t, ok)
 		permit.Release()
 	})
@@ -552,7 +552,7 @@ func TestAsyncResourceWindowCoversMetadataAndPlanIO(t *testing.T) {
 		close(finishFetch)
 		<-preparing
 		require.Equal(t, int32(1), gets.Load())
-		denied, ok := f.manager.physicalScheduler.TryPrepare(context.Background())
+		denied, ok := f.manager.physicalLoadScheduler.TryPrepare(context.Background())
 		require.False(t, ok)
 		require.Nil(t, denied)
 		close(finishPrepare)
@@ -573,7 +573,7 @@ func TestAsyncResourceWindowDoesNotBlockReadyPublication(t *testing.T) {
 		var held *loadscheduler.Permit
 		awaitAsyncCondition(t, func() bool {
 			var ok bool
-			held, ok = f.manager.physicalScheduler.TryPrepare(context.Background())
+			held, ok = f.manager.physicalLoadScheduler.TryPrepare(context.Background())
 			return ok
 		})
 		defer held.Release()
@@ -604,7 +604,7 @@ func TestAsyncResourceNodeTaskCancellationBoundary(t *testing.T) {
 					queue <- task
 					return nil
 				}).Build()
-				f.manager.scheduler = &resourceSchedulingTestScheduler{}
+				f.manager.nodeScheduler = &resourceSchedulingTestScheduler{}
 				var slot *conc.PoolSlot[any]
 				if !duringPrepare {
 					var ok bool
@@ -728,7 +728,7 @@ func TestMetadataFailureYieldsPreparationPermit(t *testing.T) {
 		defer pool.Release()
 		scheduler := loadscheduler.New(pool, 1)
 		defer scheduler.Close()
-		f.r.manager.physicalScheduler = scheduler
+		f.r.manager.physicalLoadScheduler = scheduler
 		f.addBinding(2)
 		gets := 0
 		f.getMock.To(func(*resourceTestMetadata, context.Context, int64, int64) (SegmentLoadInfoSnapshot, error) {

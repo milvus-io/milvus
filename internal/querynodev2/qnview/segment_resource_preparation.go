@@ -22,7 +22,7 @@ func WithPhysicalLoadScheduler(scheduler *loadscheduler.Scheduler, preparer Phys
 	if scheduler == nil || preparer == nil {
 		panic(merr.WrapErrServiceInternalMsg("physical scheduling requires a scheduler and preparer"))
 	}
-	return func(m *SegmentResourceManager) { m.physicalScheduler, m.preparer = scheduler, preparer }
+	return func(m *SegmentResourceManager) { m.physicalLoadScheduler, m.preparer = scheduler, preparer }
 }
 
 // physicalPreparation is one resource incarnation's outstanding physical work.

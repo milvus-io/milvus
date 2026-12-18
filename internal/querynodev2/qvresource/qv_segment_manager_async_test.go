@@ -37,7 +37,7 @@ func TestQueryViewManagerFactoryEnablesPhysicalScheduler(t *testing.T) {
 		// Inspect construction without replacing NewSegmentResourceManager or its
 		// option: the factory must install the real scheduler and native preparer.
 		fields := reflect.ValueOf(manager).Elem()
-		scheduler := fields.FieldByName("physicalScheduler")
+		scheduler := fields.FieldByName("physicalLoadScheduler")
 		require.False(t, scheduler.IsNil())
 		require.EqualValues(t, 17, scheduler.Elem().FieldByName("maxPending").Int())
 		require.Equal(t, reflect.TypeOf((*queryViewPhysicalSegmentLoader)(nil)), fields.FieldByName("preparer").Elem().Type())

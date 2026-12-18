@@ -78,7 +78,7 @@ func TestSegmentResourceCatchupPublishesReadyWithFullScheduler(t *testing.T) {
 		mockey.Mock((*fakeTransformLogBuffer).RegisterSegment).Return(instantTransformRegistration{}, nil).Build()
 
 		f.r.manager.mu.Lock()
-		f.r.manager.scheduler = scheduler
+		f.r.manager.nodeScheduler = scheduler
 		f.r.manager.buffer = &fakeTransformLogBuffer{}
 		base := f.r.reads[0].base
 		base.ctx, base.catchupRunning = f.r.ctx, true
@@ -137,7 +137,7 @@ func TestSegmentResourceQueuedPriorityWithdrawal(t *testing.T) {
 			return nil
 		}))
 		<-started
-		f.r.manager.scheduler = scheduler
+		f.r.manager.nodeScheduler = scheduler
 		low := f.r.bindings[0]
 		low.view.req.Meta.Control = &viewpb.QueryViewControl{PreparationPriority: -20}
 		high := f.addBinding(2)

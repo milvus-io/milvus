@@ -34,20 +34,20 @@ type LoadManifestOpener func(context.Context, string, *indexpb.StorageConfig) (*
 // SegmentResourceManager owns view bindings and every physical segment they use.
 // All decisions are serialized by mu; I/O and callbacks never run under it.
 type SegmentResourceManager struct {
-	ctx               context.Context
-	scheduler         nodescheduler.Scheduler
-	loader            PhysicalSegmentLoader
-	physicalScheduler *loadscheduler.Scheduler
-	preparer          PhysicalSegmentPreparer
-	openManifest      LoadManifestOpener
-	metadata          SegmentLoadInfoProvider
-	buffer            TransformLogBuffer
-	collections       QueryViewCollectionRuntimeManager
-	mu                sync.Mutex
-	views             map[qviews.QueryViewKey]*viewResources
-	resources         map[int64]*segmentResource
-	closed            bool
-	closeOnce         sync.Once
+	ctx                   context.Context
+	nodeScheduler         nodescheduler.Scheduler
+	loader                PhysicalSegmentLoader
+	physicalLoadScheduler *loadscheduler.Scheduler
+	preparer              PhysicalSegmentPreparer
+	openManifest          LoadManifestOpener
+	metadata              SegmentLoadInfoProvider
+	buffer                TransformLogBuffer
+	collections           QueryViewCollectionRuntimeManager
+	mu                    sync.Mutex
+	views                 map[qviews.QueryViewKey]*viewResources
+	resources             map[int64]*segmentResource
+	closed                bool
+	closeOnce             sync.Once
 	// Tracks owners through actual cleanup, including views removed from the map.
 	drain sync.WaitGroup
 
@@ -135,7 +135,7 @@ type segmentResource struct {
 }
 
 func NewSegmentResourceManager(ctx context.Context, scheduler nodescheduler.Scheduler, loader PhysicalSegmentLoader, metadata SegmentLoadInfoProvider, buffer TransformLogBuffer, collections QueryViewCollectionRuntimeManager, openManifest LoadManifestOpener, options ...SegmentResourceManagerOption) *SegmentResourceManager {
-	manager := &SegmentResourceManager{ctx: ctx, scheduler: scheduler, loader: loader, openManifest: openManifest, metadata: metadata, buffer: buffer, collections: collections, views: make(map[qviews.QueryViewKey]*viewResources), viewsByCollection: make(map[int64]int), resources: make(map[int64]*segmentResource)}
+	manager := &SegmentResourceManager{ctx: ctx, nodeScheduler: scheduler, loader: loader, openManifest: openManifest, metadata: metadata, buffer: buffer, collections: collections, views: make(map[qviews.QueryViewKey]*viewResources), viewsByCollection: make(map[int64]int), resources: make(map[int64]*segmentResource)}
 	for _, option := range options {
 		option(manager)
 	}
@@ -297,7 +297,7 @@ func (r *segmentResource) wakeLocked() {
 
 func (r *segmentResource) submitLocked() {
 	r.scheduled = true
-	r.taskHandle = r.manager.scheduler.Submit(schedulerTaskFunc(func(ctx context.Context) error { return r.reconcile(ctx) }), nodescheduler.WithPriority(r.pendingPriorityLocked()))
+	r.taskHandle = r.manager.nodeScheduler.Submit(schedulerTaskFunc(func(ctx context.Context) error { return r.reconcile(ctx) }), nodescheduler.WithPriority(r.pendingPriorityLocked()))
 }
 
 func (r *segmentResource) stopRetryLocked() {
@@ -381,9 +381,9 @@ func (r *segmentResource) reconcile(schedulerCtx context.Context) error {
 			r.dirty = true
 			b = nil
 		}
-		if b != nil && m.physicalScheduler != nil && permit == nil {
+		if b != nil && m.physicalLoadScheduler != nil && permit == nil {
 			var ok bool
-			permit, ok = m.physicalScheduler.TryPrepare(r.ctx)
+			permit, ok = m.physicalLoadScheduler.TryPrepare(r.ctx)
 			if !ok {
 				b.backoffLocked()
 				if retryAt.IsZero() || b.retryAfter.Before(retryAt) {
@@ -472,7 +472,7 @@ func (r *segmentResource) reconcile(schedulerCtx context.Context) error {
 			snapshot = *b.snapshot
 		}
 		collection := b.view.collection
-		if m.physicalScheduler != nil {
+		if m.physicalLoadScheduler != nil {
 			attempt := r.beginPhysicalPreparationLocked(b, collection, snapshot, permit)
 			permit = nil
 			m.mu.Unlock()
@@ -964,8 +964,8 @@ func (m *SegmentResourceManager) Close() {
 		for _, key := range keys {
 			m.Release(ReleaseSegments{Key: key})
 		}
-		if m.physicalScheduler != nil {
-			m.physicalScheduler.Close()
+		if m.physicalLoadScheduler != nil {
+			m.physicalLoadScheduler.Close()
 		}
 		m.drain.Wait()
 		m.buffer.Close()
