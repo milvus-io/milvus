@@ -1668,15 +1668,29 @@ TEST(StringIndexSortOver4GiBTest, MmapStringSectionWithWrappedOffsets) {
     EXPECT_EQ(idx_to_offsets, (std::vector<int32_t>{0, 1, 2, 3, 4, 5, -1}));
 
     const std::vector<std::string> in_values{"c", "fg", "zz"};
-    EXPECT_EQ(SetRows(impl.In(in_values.size(), in_values.data(), kRows)),
-              (Rows{2, 5}));
-    EXPECT_EQ(SetRows(impl.NotIn(1, in_values.data(), kRows, valid)),
-              (Rows{0, 1, 3, 4, 5}));
-    EXPECT_EQ(SetRows(impl.Range("c", milvus::OpType::GreaterEqual, kRows)),
-              (Rows{2, 3, 4, 5}));
-    EXPECT_EQ(SetRows(impl.Range("b", milvus::OpType::LessThan, kRows)),
-              (Rows{0}));
-    EXPECT_EQ(SetRows(impl.Range("c", true, "e", false, kRows)), (Rows{2, 3}));
+    // Without the row -> ordinal map rows come from postings; with it, from
+    // a scan of the map.
+    const int32_t* const position_maps[] = {nullptr, idx_to_offsets.data()};
+    for (const int32_t* positions : position_maps) {
+        SCOPED_TRACE(positions == nullptr ? "postings" : "positions");
+        EXPECT_EQ(
+            SetRows(impl.In(
+                in_values.size(), in_values.data(), kRows, valid, positions)),
+            (Rows{2, 5}));
+        EXPECT_EQ(
+            SetRows(impl.NotIn(1, in_values.data(), kRows, valid, positions)),
+            (Rows{0, 1, 3, 4, 5}));
+        EXPECT_EQ(
+            SetRows(impl.Range(
+                "c", milvus::OpType::GreaterEqual, kRows, valid, positions)),
+            (Rows{2, 3, 4, 5}));
+        EXPECT_EQ(SetRows(impl.Range(
+                      "b", milvus::OpType::LessThan, kRows, valid, positions)),
+                  (Rows{0}));
+        EXPECT_EQ(
+            SetRows(impl.Range("c", true, "e", false, kRows, valid, positions)),
+            (Rows{2, 3}));
+    }
     EXPECT_EQ(SetRows(impl.PrefixMatch("f", kRows)), (Rows{5}));
     EXPECT_EQ(SetRows(impl.PatternMatch("c%", PlanOpType::Match, kRows)),
               (Rows{2}));
@@ -1728,9 +1742,11 @@ TEST(StringIndexSortOver4GiBTest, MmapPostingSectionWithWrappedOffsets) {
                       /*skip_idx_to_offsets=*/true);
 
     const std::vector<std::string> in_values{"b", "c"};
-    EXPECT_EQ(SetRows(impl.In(in_values.size(), in_values.data(), kRows)),
+    EXPECT_EQ(SetRows(impl.In(
+                  in_values.size(), in_values.data(), kRows, valid, nullptr)),
               (Rows{1, 2}));
-    EXPECT_EQ(SetRows(impl.Range("a", milvus::OpType::GreaterThan, kRows)),
+    EXPECT_EQ(SetRows(impl.Range(
+                  "a", milvus::OpType::GreaterThan, kRows, valid, nullptr)),
               (Rows{1, 2}));
     EXPECT_EQ(impl.Reverse_Lookup(2, kRows, valid, idx_to_offsets.data(), kRows)
                   .value_or("<null>"),
