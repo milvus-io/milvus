@@ -20,6 +20,7 @@ package packed
 #include "milvus-storage/ffi_c.h"
 #include "milvus-storage/ffi_exttable_c.h"
 #include "milvus-storage/ffi_filesystem_c.h"
+#include "storage/loon_ffi/external_spec_c.h"
 #include "arrow/c/abi.h"
 #include "arrow/c/helpers.h"
 */
@@ -37,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	snapshotio "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
+	"github.com/milvus-io/milvus/pkg/v3/util/externalspec"
 	"github.com/milvus-io/milvus/pkg/v3/util/externalspec/specutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -81,6 +83,30 @@ func NormalizeFileInfos(fileInfos []FileInfo, format string) ([]FileInfo, int) {
 		return fileInfos[i].FilePath < fileInfos[j].FilePath
 	})
 	return filterFileInfosByFormat(fileInfos, format)
+}
+
+func normalizeExploreFileInfos(fileInfos []FileInfo, format string, noRawDataMode bool) ([]FileInfo, int, error) {
+	if noRawDataMode && format == specutil.FormatParquet {
+		filtered, skipped := filterFileInfosByFormat(fileInfos, format)
+		for i := range filtered {
+			// PlainFormat::explore appends the raw listed key to the resolved
+			// authority and bucket. Isolate it before parsing any URI text.
+			scheme, hostPath, _ := strings.Cut(filtered[i].FilePath, "://")
+			authority, rawPath, _ := strings.Cut(hostPath, "/")
+			bucket, key, _ := strings.Cut(rawPath, "/")
+			prefix := scheme + "://" + authority
+			if bucket == "" || key == "" || strings.ContainsAny(authority, "?#") || externalspec.ValidateExternalSource(prefix) != nil {
+				return nil, 0, merr.WrapErrDataIntegrityMsg("invalid physical URI in Parquet explore manifest at file index %d", i)
+			}
+			filtered[i].FilePath = prefix + (&url.URL{Path: "/" + rawPath}).EscapedPath()
+		}
+		sort.Slice(filtered, func(i, j int) bool {
+			return filtered[i].FilePath < filtered[j].FilePath
+		})
+		return filtered, skipped, nil
+	}
+	normalized, skipped := NormalizeFileInfos(fileInfos, format)
+	return normalized, skipped, nil
 }
 
 // FileInfo represents information about an external file.
@@ -526,15 +552,15 @@ func ExploreFilesReturnManifestPath(
 	C.loon_free_cstr(outColumnGroupsPath)
 
 	// Read manifest to get file infos
-	fileInfos, err := ReadFileInfosFromManifestPath(manifestPath, storageConfig)
+	fileInfos, err := ReadFileInfosFromManifestPath(manifestPath, storageConfig, extfs.NoRawDataMode && format == specutil.FormatParquet)
 	if err != nil {
 		return nil, "", err
 	}
 
-	// Sort + format-filter: produces a deterministic indexed view that
-	// DataNode will reproduce against the same manifest. See
-	// NormalizeFileInfos doc for the index-drift bug this prevents.
-	fileInfos, skipped := NormalizeFileInfos(fileInfos, format)
+	fileInfos, skipped, err := normalizeExploreFileInfos(fileInfos, format, extfs.NoRawDataMode)
+	if err != nil {
+		return nil, "", err
+	}
 	if skipped > 0 {
 		mlog.Info(context.TODO(), "Skipped files with non-matching format during explore",
 			mlog.Int("skippedCount", skipped),
@@ -549,7 +575,39 @@ func ExploreFilesReturnManifestPath(
 func ReadFileInfosFromManifestPath(
 	manifestPath string,
 	storageConfig *indexpb.StorageConfig,
+	preservePaths ...bool,
 ) ([]FileInfo, error) {
+	var manifest *C.LoonManifest
+	if len(preservePaths) > 0 && preservePaths[0] {
+		// Loon's generic manifest reader resolves paths before returning them.
+		// Raw explore keys containing spaces or Unicode may fail URI parsing
+		// there and be rewritten as relative paths. Decode without resolution;
+		// normalizeExploreFileInfos validates and escapes them afterward.
+		data, err := ReadFile(storageConfig, manifestPath)
+		if err != nil {
+			return nil, merr.Wrap(err, "read external explore manifest")
+		}
+		if len(data) == 0 {
+			return nil, merr.WrapErrDataIntegrityMsg("empty external explore manifest")
+		}
+		acquireManifestFFI(context.Background())
+		status := C.DeserializeExternalExploreManifest((*C.uint8_t)(unsafe.Pointer(&data[0])), C.uint64_t(len(data)), &manifest)
+		releaseManifestFFI()
+		if err := ConsumeCStatusIntoError(&status); err != nil {
+			return nil, merr.Wrap(err, "decode external explore manifest")
+		}
+	} else {
+		var err error
+		manifest, err = readResolvedExploreManifest(manifestPath, storageConfig)
+		if err != nil {
+			return nil, err
+		}
+	}
+	defer C.loon_manifest_destroy(manifest)
+	return fileInfosFromManifest(manifest)
+}
+
+func readResolvedExploreManifest(manifestPath string, storageConfig *indexpb.StorageConfig) (*C.LoonManifest, error) {
 	cManifestPath := C.CString(manifestPath)
 	defer C.free(unsafe.Pointer(cManifestPath))
 
@@ -566,8 +624,10 @@ func ReadFileInfosFromManifestPath(
 	if err := HandleLoonFFIResult(result); err != nil {
 		return nil, merr.WrapErrStorage(err, "loon_exttable_read_manifest failed")
 	}
-	defer C.loon_manifest_destroy(manifest)
+	return manifest, nil
+}
 
+func fileInfosFromManifest(manifest *C.LoonManifest) ([]FileInfo, error) {
 	var fileInfos []FileInfo
 	cgroups := &manifest.column_groups
 	if cgroups.column_group_array == nil && cgroups.num_of_column_groups > 0 {

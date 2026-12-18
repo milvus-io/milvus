@@ -1,6 +1,8 @@
 package server
 
 import (
+	"context"
+
 	clientv3 "go.etcd.io/etcd/client/v3"
 
 	"github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
@@ -14,10 +16,11 @@ import (
 )
 
 type ServerBuilder struct {
-	etcdClient     *clientv3.Client
-	metaKV         kv.MetaKv
-	session        sessionutil.SessionInterface
-	mixCoordClient *syncutil.Future[types.MixCoordClient]
+	etcdClient              *clientv3.Client
+	metaKV                  kv.MetaKv
+	session                 sessionutil.SessionInterface
+	mixCoordClient          *syncutil.Future[types.MixCoordClient]
+	hasNoRawDataCollections func(context.Context) (bool, error)
 }
 
 func NewServerBuilder() *ServerBuilder {
@@ -44,6 +47,11 @@ func (b *ServerBuilder) WithSession(session sessionutil.SessionInterface) *Serve
 	return b
 }
 
+func (b *ServerBuilder) WithNoRawDataCollectionCheck(check func(context.Context) (bool, error)) *ServerBuilder {
+	b.hasNoRawDataCollections = check
+	return b
+}
+
 func (s *ServerBuilder) Build() *Server {
 	resource.Init(
 		resource.OptETCD(s.etcdClient),
@@ -54,7 +62,7 @@ func (s *ServerBuilder) Build() *Server {
 	return &Server{
 		logger:            resource.Resource().Logger().With(mlog.FieldComponent("server")),
 		session:           s.session,
-		assignmentService: service.NewAssignmentService(),
+		assignmentService: service.NewAssignmentService(s.hasNoRawDataCollections),
 		broadcastService:  service.NewBroadcastService(),
 	}
 }

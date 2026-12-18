@@ -1027,10 +1027,13 @@ func (s *LocalSegment) LoadFieldData(ctx context.Context, fieldID int64, rowCoun
 	log.Info(ctx, "start loading field data for field")
 
 	// TODO retrieve_enable should be considered
-	collection := s.collection
-	fieldSchema, err := getFieldSchema(collection.Schema(), fieldID)
+	schema := s.collection.Schema()
+	fieldSchema, err := getFieldSchema(schema, fieldID)
 	if err != nil {
 		return err
+	}
+	if typeutil.IsExternalCollectionNoRawDataMode(schema) && typeutil.NewStorageColumnResolver(schema).IsSourceDataField(fieldSchema) {
+		return merr.WrapErrOperationNotSupportedMsg("cannot load raw external field %d in no-raw-data segment %d", fieldID, s.ID())
 	}
 	mmapEnabled := isDataMmapEnable(fieldSchema)
 	fieldWarmupPolicy := getFieldWarmupPolicy(fieldSchema)
@@ -1213,7 +1216,6 @@ func (s *LocalSegment) Reopen(ctx context.Context, newLoadInfo *querypb.SegmentL
 // Segcore has already switched views; rows pending deletion can remain visible
 // until a later replay succeeds (permanent source errors require repair).
 func (s *LocalSegment) reopen(ctx context.Context, newLoadInfo *querypb.SegmentLoadInfo, replayDeletes func() error) error {
-	newLoadInfo = withoutJSONFlatIndexes(newLoadInfo, s.collection.Schema())
 	if !s.ptrLock.PinIfNotReleased() {
 		return merr.WrapErrSegmentNotLoaded(s.ID(), "segment released during reopen")
 	}
@@ -1222,12 +1224,16 @@ func (s *LocalSegment) reopen(ctx context.Context, newLoadInfo *querypb.SegmentL
 	// Reopen forwards the SegmentLoadInfo straight to segcore, so it must inject
 	// the QueryNode-local index load params (e.g. DISKANN num_load_thread) that
 	// the full-load path injects; otherwise segcore asserts on load. See #51249.
-	if err := prepareIndexLoadParams(newLoadInfo.GetIndexInfos()); err != nil {
+	schema, schemaVersion := s.collection.SchemaAndSegcoreVersion()
+	if err := s.collection.validateLoadArtifacts(schema, newLoadInfo); err != nil {
+		return err
+	}
+	newLoadInfo, err := prepareSegmentLoadInfo(withoutJSONFlatIndexes(newLoadInfo, schema), schema)
+	if err != nil {
 		return err
 	}
 
-	schema, schemaVersion := s.collection.SchemaAndSegcoreVersion()
-	err := s.csegment.Reopen(ctx, &segcore.ReopenRequest{
+	err = s.csegment.Reopen(ctx, &segcore.ReopenRequest{
 		LoadInfo:      newLoadInfo,
 		Schema:        schema,
 		SchemaVersion: schemaVersion,

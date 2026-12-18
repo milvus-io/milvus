@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -40,10 +41,12 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/requestutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/testutils"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -2111,4 +2114,189 @@ func TestQueryTask_CanSkipAllocTimestamp(t *testing.T) {
 		skip = qt2.CanSkipAllocTimestamp()
 		assert.True(t, skip)
 	})
+}
+
+func noRawDataQueryTestSchema(mode string) *schemaInfo {
+	schema := &schemapb.CollectionSchema{
+		Name: "test_collection",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: common.VirtualPKFieldName, IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
+			{
+				FieldID: 101, Name: "vector", ExternalField: "source_vector", DataType: schemapb.DataType_FloatVector,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "128"}},
+			},
+			{
+				FieldID: 102, Name: "name", ExternalField: "source_name", DataType: schemapb.DataType_VarChar,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "256"}},
+			},
+			{
+				FieldID: 103, Name: common.SourceLocationFieldName, DataType: schemapb.DataType_VarChar,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: strconv.Itoa(common.SourceLocationMaxLength)}},
+			},
+			{FieldID: 104, Name: "metadata", ExternalField: "source_metadata", DataType: schemapb.DataType_JSON},
+		},
+	}
+	if mode != "" {
+		schema.Properties = []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: mode}}
+	}
+	return mustNewSchemaInfo(schema)
+}
+
+func TestNoRawDataQueryProjection(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		mode    string
+		output  []string
+		wantIDs []int64
+	}{
+		{name: "default PK", mode: "true", wantIDs: []int64{100}},
+		{name: "explicit PK", mode: "true", output: []string{common.VirtualPKFieldName}, wantIDs: []int64{100}},
+		{name: "explicit locator", mode: "true", output: []string{common.SourceLocationFieldName}, wantIDs: []int64{100, 103}},
+		{name: "both", mode: "true", output: []string{common.VirtualPKFieldName, common.SourceLocationFieldName}, wantIDs: []int64{100, 103}},
+		{name: "wildcard", mode: "true", output: []string{"*"}},
+		{name: "ordinary scalar", mode: "true", output: []string{"name"}},
+		{name: "ordinary vector", mode: "true", output: []string{"vector"}},
+		{name: "dynamic field", mode: "true", output: []string{common.MetaFieldName}},
+		{name: "JSON path", mode: "true", output: []string{`metadata["nested"]`}},
+		{name: "score", mode: "true", output: []string{"score"}},
+		{name: "count star", mode: "true", output: []string{"count(*)"}},
+		{name: "aggregate on primary key", mode: "true", output: []string{"count(" + common.VirtualPKFieldName + ")"}},
+		{name: "mode absent", output: []string{common.SourceLocationFieldName, "name"}, wantIDs: []int64{100, 102, 103}},
+		{name: "mode false", mode: "false", output: []string{common.SourceLocationFieldName, "name"}, wantIDs: []int64{100, 102, 103}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := &QueryTask{
+				RetrieveRequest: &internalpb.RetrieveRequest{},
+				request:         &milvuspb.QueryRequest{OutputFields: tc.output},
+				schema:          noRawDataQueryTestSchema(tc.mode),
+				queryParams:     &queryParams{},
+			}
+			err := task.createPlan(context.Background())
+			if tc.wantIDs == nil {
+				require.ErrorIs(t, err, merr.ErrParameterInvalid)
+				require.ErrorContains(t, err, "no-raw-data mode")
+				return
+			}
+			require.NoError(t, err)
+			require.ElementsMatch(t, append(tc.wantIDs, common.TimeStampField), task.plan.GetOutputFieldIds())
+		})
+	}
+}
+
+func TestNoRawDataQueryGrouping(t *testing.T) {
+	task := &QueryTask{
+		RetrieveRequest: &internalpb.RetrieveRequest{},
+		request:         &milvuspb.QueryRequest{},
+		schema:          noRawDataQueryTestSchema("true"),
+		queryParams:     &queryParams{groupByFields: []string{"name"}},
+	}
+	err := task.createPlan(context.Background())
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, "group by is not supported in no-raw-data mode")
+}
+
+func TestNoRawDataQueryOrderBy(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode, field string
+		wantID            int64
+	}{
+		{name: "locator", mode: "true", field: common.SourceLocationFieldName},
+		{name: "ordinary dependency", mode: "true", field: "name", wantID: 102},
+		{name: "same name ordinary", mode: "false", field: common.SourceLocationFieldName, wantID: 103},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := &QueryTask{
+				RetrieveRequest: &internalpb.RetrieveRequest{},
+				request:         &milvuspb.QueryRequest{},
+				schema:          noRawDataQueryTestSchema(tc.mode),
+				queryParams:     &queryParams{orderByFields: []string{tc.field + ":desc"}},
+			}
+			err := task.createPlan(context.Background())
+			if tc.wantID == 0 {
+				require.ErrorIs(t, err, merr.ErrParameterInvalid)
+				require.ErrorContains(t, err, "cannot order by")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.wantID, task.plan.GetQuery().GetOrderByFields()[0].GetFieldId())
+			require.ElementsMatch(t, []int64{100, common.TimeStampField}, task.plan.GetOutputFieldIds())
+		})
+	}
+}
+
+func TestNoRawDataQueryPreservesInternalDependencies(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		fields  []string
+		ids     []int64
+		requery bool
+	}{
+		{name: "requery with explicit locator and scalar dependency", fields: []string{common.SourceLocationFieldName, "name"}, ids: []int64{100, 102, 103, common.TimeStampField}, requery: true},
+		{name: "Search-by-PK vector dependency", fields: []string{common.VirtualPKFieldName, "vector"}, ids: []int64{100, 101, common.TimeStampField}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := &QueryTask{
+				RetrieveRequest: &internalpb.RetrieveRequest{},
+				request: &milvuspb.QueryRequest{
+					OutputFields: tc.fields,
+				},
+				schema:      noRawDataQueryTestSchema("true"),
+				queryParams: &queryParams{},
+				plan:        &planpb.PlanNode{Node: &planpb.PlanNode_Query{Query: &planpb.QueryPlanNode{}}},
+				reQuery:     tc.requery,
+			}
+			task.MarkInternal()
+			require.NoError(t, task.createPlan(context.Background()))
+			require.ElementsMatch(t, tc.ids, task.plan.GetOutputFieldIds())
+		})
+	}
+}
+
+func TestNoRawDataQueryRejectsLocatorFilterAsInputError(t *testing.T) {
+	task := &QueryTask{
+		RetrieveRequest: &internalpb.RetrieveRequest{},
+		request:         &milvuspb.QueryRequest{Expr: common.SourceLocationFieldName + ` == "file"`},
+		schema:          noRawDataQueryTestSchema("true"),
+		queryParams:     &queryParams{},
+	}
+	err := task.createPlan(context.Background())
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.Equal(t, merr.InputError, merr.GetErrorType(err))
+	require.Equal(t, merr.Code(merr.ErrParameterInvalid), merr.Code(err))
+	require.ErrorContains(t, err, "output-only")
+}
+
+func TestNoRawDataQueryRESTDefaultProjection(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode, field string
+		restDefault       bool
+		reject            bool
+		wantIDs           []int64
+	}{
+		{name: "REST default", mode: "true", field: "*", restDefault: true, wantIDs: []int64{100}},
+		{name: "explicit wildcard", mode: "true", field: "*", reject: true},
+		{name: "explicit locator", mode: "true", field: common.SourceLocationFieldName, restDefault: true, wantIDs: []int64{100, 103}},
+		{name: "REST default when disabled", mode: "false", field: "*", restDefault: true, wantIDs: []int64{100, 101, 102, 103, 104}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			if tc.restDefault {
+				ctx = requestutil.WithRESTDefaultOutputFields(ctx)
+			}
+			task := &QueryTask{
+				RetrieveRequest: &internalpb.RetrieveRequest{},
+				request:         &milvuspb.QueryRequest{OutputFields: []string{tc.field}},
+				schema:          noRawDataQueryTestSchema(tc.mode),
+				queryParams:     &queryParams{},
+			}
+			err := task.createPlan(ctx)
+			if tc.reject {
+				require.ErrorIs(t, err, merr.ErrParameterInvalid)
+				require.ErrorContains(t, err, "no-raw-data mode")
+				return
+			}
+			require.NoError(t, err)
+			require.ElementsMatch(t, append(tc.wantIDs, common.TimeStampField), task.plan.GetOutputFieldIds())
+		})
+	}
 }

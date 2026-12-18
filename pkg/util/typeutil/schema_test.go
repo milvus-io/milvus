@@ -8025,3 +8025,356 @@ func TestHasVectorField(t *testing.T) {
 		}},
 	}))
 }
+
+func noRawDataSchemaForTest() *schemapb.CollectionSchema {
+	return &schemapb.CollectionSchema{
+		Name: "external_no_raw", ExternalSource: "s3://bucket/data/",
+		ExternalSpec: `{"format":"parquet"}`,
+		Properties:   []*commonpb.KeyValuePair{{Key: "external.no_raw_data_mode", Value: "true"}},
+		Fields: []*schemapb.FieldSchema{
+			{
+				FieldID: 100, Name: "vec", ExternalField: "embedding", DataType: schemapb.DataType_FloatVector,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "16"}},
+			},
+			{
+				FieldID: 101, Name: "__source_location__", DataType: schemapb.DataType_VarChar,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "8192"}},
+			},
+		},
+	}
+}
+
+func TestNoRawDataSchemaPreservesBuiltin(t *testing.T) {
+	schema := noRawDataSchemaForTest()
+	require.NoError(t, NormalizeAndValidateExternalCollectionSchema(schema))
+	require.True(t, schema.Fields[0].GetNullable())
+	require.False(t, schema.Fields[1].GetNullable())
+	require.Empty(t, schema.Fields[1].GetExternalField())
+	require.NoError(t, NormalizeAndValidateExternalCollectionSchema(schema))
+	require.NoError(t, ValidateExternalCollectionResolvedSchema(schema))
+}
+
+func TestNoRawDataSchemaExcludesBuiltinFromManifest(t *testing.T) {
+	schema := noRawDataSchemaForTest()
+	resolver := NewStorageColumnResolver(schema)
+	_, stored := resolver.ManifestStoredColumnName(schema.Fields[1])
+	require.False(t, stored)
+	require.Equal(t, []*schemapb.FieldSchema{schema.Fields[0]}, resolver.ManifestStoredFields())
+	require.Equal(t, []string{"embedding"}, resolver.SourceDataColumnNames())
+	legacyResolver := NewStorageColumnResolver(schema, WithStorageColumnExternalSpec(`{"format":"milvus-table"}`))
+	_, stored = legacyResolver.SourceDataColumnName(schema.Fields[1])
+	require.False(t, stored)
+}
+
+func TestNoRawDataSourceURI(t *testing.T) {
+	const parquet = `{"format":"parquet"}`
+	for _, tc := range []struct {
+		name    string
+		source  string
+		wantErr bool
+	}{
+		{name: "bucket_qualified", source: "s3://bucket/a%23%3F%25"},
+		{name: "endpoint_qualified", source: "minio://endpoint:9000/bucket/a%23%3F%25"},
+		{name: "malformed", source: "s3://bucket/a%", wantErr: true},
+		{name: "virtual_volume", source: "volume://namespace/source", wantErr: true},
+		{name: "opaque", source: "s3:bucket/source", wantErr: true},
+		{name: "userinfo", source: "s3://user:password@bucket/source", wantErr: true},
+		{name: "bare_query", source: "s3://bucket/source?", wantErr: true},
+		{name: "signed_query", source: "s3://bucket/source?signature=example", wantErr: true},
+		{name: "bare_fragment", source: "s3://bucket/source#", wantErr: true},
+		{name: "fragment", source: "s3://bucket/source#row=1", wantErr: true},
+		{name: "unescaped_space", source: "s3://bucket/my folder", wantErr: true},
+		{name: "non_ascii_utf8", source: "s3://bucket/数据", wantErr: true},
+		{name: "unescaped_braces", source: "s3://bucket/{foo}", wantErr: true},
+		{name: "unescaped_path_brackets", source: "s3://bucket/[foo]", wantErr: true},
+		{name: "percent_encoded_valid", source: "s3://bucket/my%20folder/%E6%95%B0%E6%8D%AE", wantErr: false},
+		{name: "port_zero", source: "s3://host:0/bucket/a.parquet", wantErr: true},
+		{name: "port_overflow", source: "s3://host:65536/bucket/a.parquet", wantErr: true},
+		{name: "port_large", source: "s3://host:70000/bucket/a.parquet", wantErr: true},
+		{name: "empty_port_trailing_colon", source: "s3://host:/bucket/a.parquet", wantErr: true},
+		{name: "ipv6_empty_port_trailing_colon", source: "s3://[::1]:/bucket/a.parquet", wantErr: true},
+		{name: "port_max_valid", source: "s3://host:65535/bucket/a.parquet", wantErr: false},
+		{name: "ipv6_port_valid", source: "s3://[::1]:9000/bucket/a.parquet", wantErr: false},
+		{name: "bracketed_hostname", source: "minio://[not-an-ip]:9000/bucket/path", wantErr: true},
+		{name: "bracketed_ipv4", source: "minio://[127.0.0.1]:9000/bucket/path", wantErr: true},
+		{name: "bracketed_ipv6", source: "minio://[::1]:9000/bucket/path"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateNoRawDataExternalSourceAndSpec(tc.source, parquet)
+			if tc.wantErr {
+				require.ErrorIs(t, err, merr.ErrParameterInvalid)
+				require.NotContains(t, err.Error(), tc.source)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestNoRawDataSchemaRejectsInvalidPolicy(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*schemapb.CollectionSchema)
+	}{
+		{"invalid_boolean", func(s *schemapb.CollectionSchema) { s.Properties[0].Value = "enabled" }},
+		{"missing_builtin", func(s *schemapb.CollectionSchema) { s.Fields = s.Fields[:1] }},
+		{"internal_collection", func(s *schemapb.CollectionSchema) {
+			s.ExternalSource, s.ExternalSpec, s.Fields[0].ExternalField = "", "", ""
+		}},
+		{"deferred_source", func(s *schemapb.CollectionSchema) { s.ExternalSource, s.ExternalSpec = "", "" }},
+		{"unsupported_format", func(s *schemapb.CollectionSchema) { s.ExternalSpec = `{"format":"milvus-table"}` }},
+		{"nullable_builtin", func(s *schemapb.CollectionSchema) { s.Fields[1].Nullable = true }},
+		{"mapped_builtin", func(s *schemapb.CollectionSchema) { s.Fields[1].ExternalField = "locator" }},
+		{"wrong_builtin_type", func(s *schemapb.CollectionSchema) { s.Fields[1].DataType = schemapb.DataType_Int64 }},
+		{"wrong_builtin_length", func(s *schemapb.CollectionSchema) { s.Fields[1].TypeParams[0].Value = "128" }},
+		{"sparse_float_vector", func(s *schemapb.CollectionSchema) {
+			s.Fields = append(s.Fields, &schemapb.FieldSchema{
+				Name:          "sparse_vec",
+				DataType:      schemapb.DataType_SparseFloatVector,
+				ExternalField: "sparse_col",
+				Nullable:      true,
+			})
+		}},
+		{"array_of_vector", func(s *schemapb.CollectionSchema) {
+			s.Fields = append(s.Fields, &schemapb.FieldSchema{
+				Name:          "vec_arr",
+				DataType:      schemapb.DataType_ArrayOfVector,
+				ExternalField: "vec_arr_col",
+				Nullable:      true,
+			})
+		}},
+		{"empty_host_port_only_uri", func(s *schemapb.CollectionSchema) {
+			s.ExternalSource = "s3://:9000/bucket/data.parquet"
+		}},
+		{"enable_dynamic_field", func(s *schemapb.CollectionSchema) {
+			s.EnableDynamicField = true
+		}},
+		{"struct_array_fields", func(s *schemapb.CollectionSchema) {
+			s.StructArrayFields = []*schemapb.StructArrayFieldSchema{{Name: "items"}}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			schema := noRawDataSchemaForTest()
+			tc.mutate(schema)
+			before := proto.Clone(schema)
+			require.ErrorIs(t, NormalizeAndValidateExternalCollectionSchema(schema), merr.ErrParameterInvalid)
+			require.True(t, proto.Equal(before, schema))
+		})
+	}
+}
+
+func TestNoRawDataSchemaDisabledNameRemainsPhysical(t *testing.T) {
+	for _, properties := range [][]*commonpb.KeyValuePair{nil, {{Key: "external.no_raw_data_mode", Value: "false"}}} {
+		schema := noRawDataSchemaForTest()
+		schema.Properties = properties
+		schema.Fields[1].ExternalField = "locator"
+		require.NoError(t, NormalizeAndValidateExternalCollectionSchema(schema))
+		require.True(t, schema.Fields[1].GetNullable())
+		name, stored := NewStorageColumnResolver(schema).ManifestStoredColumnName(schema.Fields[1])
+		require.True(t, stored)
+		require.Equal(t, "locator", name)
+	}
+}
+
+func TestNoRawDataSchemaRejectsBuiltinFunctionReferences(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fn   *schemapb.FunctionSchema
+	}{
+		{"input name", &schemapb.FunctionSchema{InputFieldNames: []string{common.SourceLocationFieldName}}},
+		{"input ID", &schemapb.FunctionSchema{InputFieldIds: []int64{101}}},
+		{"output name", &schemapb.FunctionSchema{OutputFieldNames: []string{common.SourceLocationFieldName}}},
+		{"output ID", &schemapb.FunctionSchema{OutputFieldIds: []int64{101}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			schema := noRawDataSchemaForTest()
+			schema.Functions = []*schemapb.FunctionSchema{tc.fn}
+			require.ErrorIs(t, ValidateNoRawDataCollectionSchema(schema), merr.ErrParameterInvalid)
+		})
+	}
+}
+
+func TestNoRawDataSchemaMalformedBuiltinIsNotClassified(t *testing.T) {
+	schema := noRawDataSchemaForTest()
+	builtin := schema.GetFields()[1]
+	builtin.TypeParams[0].Value = "128"
+	require.False(t, IsSourceLocationField(schema, builtin))
+	builtin.TypeParams[0].Value = "8192"
+	schema.Properties = append(schema.Properties, &commonpb.KeyValuePair{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"})
+	require.False(t, IsSourceLocationField(schema, builtin))
+}
+
+func TestNoRawDataSchemaResolvedRequiresAllocatedBuiltinID(t *testing.T) {
+	schema := noRawDataSchemaForTest()
+	schema.Fields[1].FieldID = 0
+	require.NoError(t, NormalizeAndValidateExternalCollectionSchema(schema))
+	err := ValidateExternalCollectionResolvedSchema(schema)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, "allocated field ID")
+}
+
+func TestNoRawDataSchemaResolvedRequiresMappingForNewField(t *testing.T) {
+	schema := noRawDataSchemaForTest()
+	field := &schemapb.FieldSchema{
+		FieldID: 102, Name: "added", DataType: schemapb.DataType_Int64,
+		ExternalField: "new_column", Nullable: true,
+	}
+	schema.Fields = append(schema.Fields, field)
+	require.NoError(t, ValidateExternalCollectionResolvedSchema(schema))
+	field.ExternalField = ""
+	err := ValidateExternalCollectionResolvedSchema(schema)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, "external_field mapping")
+}
+
+func TestNoRawDataSchemaAllowsEnableMatchAndTTLField(t *testing.T) {
+	schema := noRawDataSchemaForTest()
+	schema.Properties = append(schema.Properties, &commonpb.KeyValuePair{Key: common.CollectionTTLFieldKey, Value: "expire_at"})
+	schema.Fields = append(schema.Fields,
+		&schemapb.FieldSchema{
+			FieldID:       102,
+			Name:          "caption",
+			DataType:      schemapb.DataType_VarChar,
+			ExternalField: "caption",
+			TypeParams: []*commonpb.KeyValuePair{
+				{Key: common.MaxLengthKey, Value: "128"},
+				{Key: common.EnableMatchKey, Value: "true"},
+				{Key: common.EnableAnalyzerKey, Value: "true"},
+			},
+		},
+		&schemapb.FieldSchema{
+			FieldID:       103,
+			Name:          "expire_at",
+			DataType:      schemapb.DataType_Timestamptz,
+			ExternalField: "expire_at",
+			Nullable:      true,
+		},
+	)
+	require.NoError(t, ValidateNoRawDataCollectionSchema(schema))
+}
+
+func TestNoRawDataSchemaCanonicalizesCreationProperties(t *testing.T) {
+	mode := &commonpb.KeyValuePair{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"}
+	ttl := &commonpb.KeyValuePair{Key: common.CollectionTTLFieldKey, Value: "event_time"}
+	timezone := &commonpb.KeyValuePair{Key: common.TimezoneKey, Value: "Asia/Shanghai"}
+	requestTZ := &commonpb.KeyValuePair{Key: common.TimezoneKey, Value: "UTC"}
+	schema := &schemapb.CollectionSchema{Properties: []*commonpb.KeyValuePair{timezone, ttl}}
+	canonicalizeNoRawDataCreationProperties(schema, []*commonpb.KeyValuePair{requestTZ, mode})
+	require.Equal(t, []*commonpb.KeyValuePair{timezone, ttl, mode}, schema.GetProperties())
+	canonicalizeNoRawDataCreationProperties(schema, []*commonpb.KeyValuePair{requestTZ, ttl})
+	require.Equal(t, []*commonpb.KeyValuePair{timezone, ttl}, schema.GetProperties())
+	require.NotPanics(t, func() { canonicalizeNoRawDataCreationProperties(nil, []*commonpb.KeyValuePair{mode}) })
+
+	// Authority forms rejected by C++ arrow::util::Uri::Parse must be rejected at Go admission.
+	for _, badSource := range []string{
+		"s3://host1:9000,host2:9001/bucket/data",
+		"s3://bucket]/data",
+		"s3://[fe80::1%25eth0]/bucket/data",
+		"s3://[::1]:9000:1/bucket/data",
+	} {
+		err := ValidateNoRawDataExternalSourceAndSpec(badSource, `{"format":"parquet"}`)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid, badSource)
+	}
+	require.NoError(t, ValidateNoRawDataExternalSourceAndSpec("s3://[::1]:9000/bucket/data", `{"format":"parquet"}`))
+
+	// PrepareNoRawDataCreationProperties combines validation, normalization, and canonicalization.
+	schemaWithMode := &schemapb.CollectionSchema{Properties: []*commonpb.KeyValuePair{timezone}}
+	enabled, err := PrepareNoRawDataCreationProperties(schemaWithMode, []*commonpb.KeyValuePair{requestTZ, mode}, false)
+	require.NoError(t, err)
+	require.True(t, enabled)
+	require.Equal(t, []*commonpb.KeyValuePair{timezone, mode}, schemaWithMode.GetProperties())
+
+	_, err = PrepareNoRawDataCreationProperties(&schemapb.CollectionSchema{}, []*commonpb.KeyValuePair{mode}, true)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+
+	invalidMode := &commonpb.KeyValuePair{Key: common.ExternalCollectionNoRawDataModeKey, Value: "not-a-bool"}
+	_, err = PrepareNoRawDataCreationProperties(&schemapb.CollectionSchema{}, []*commonpb.KeyValuePair{invalidMode}, false)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+
+	frozenProp := &commonpb.KeyValuePair{Key: common.ExternalCollectionNoRawDataFrozenKey, Value: "true"}
+	_, err = PrepareNoRawDataCreationProperties(&schemapb.CollectionSchema{}, []*commonpb.KeyValuePair{mode, frozenProp}, false)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, common.ExternalCollectionNoRawDataFrozenKey)
+}
+
+func TestNoRawDataFreezePropertyAndGuards(t *testing.T) {
+	mode := &commonpb.KeyValuePair{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"}
+	frozen := &commonpb.KeyValuePair{Key: common.ExternalCollectionNoRawDataFrozenKey, Value: "true"}
+	desc := &commonpb.KeyValuePair{Key: common.CollectionDescription, Value: "updated"}
+
+	unfrozenProps := []*commonpb.KeyValuePair{mode}
+	frozenProps := []*commonpb.KeyValuePair{mode, frozen}
+
+	// Freeze transition succeeds only when setting frozen=true alone on an unfrozen no-raw-data collection.
+	isFreeze, isNoOp, err := common.ParseNoRawDataFreezeAlter(unfrozenProps, []*commonpb.KeyValuePair{frozen}, nil)
+	require.NoError(t, err)
+	require.True(t, isFreeze)
+	require.False(t, isNoOp)
+
+	// Re-freezing an already frozen collection alone is an idempotent no-op.
+	isFreeze, isNoOp, err = common.ParseNoRawDataFreezeAlter(frozenProps, []*commonpb.KeyValuePair{frozen}, nil)
+	require.NoError(t, err)
+	require.False(t, isFreeze)
+	require.True(t, isNoOp)
+
+	// Invalid freeze mutations and mutations after freeze are rejected.
+	for _, tc := range []struct {
+		name       string
+		collProps  []*commonpb.KeyValuePair
+		reqProps   []*commonpb.KeyValuePair
+		deleteKeys []string
+	}{
+		{"freeze_non_no_raw_data", nil, []*commonpb.KeyValuePair{frozen}, nil},
+		{"freeze_false", unfrozenProps, []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataFrozenKey, Value: "false"}}, nil},
+		{"freeze_case_typo", unfrozenProps, []*commonpb.KeyValuePair{{Key: "External.No_Raw_Data_Frozen", Value: "true"}}, nil},
+		{"delete_frozen", frozenProps, nil, []string{common.ExternalCollectionNoRawDataFrozenKey}},
+		{"freeze_mixed_with_other_prop", unfrozenProps, []*commonpb.KeyValuePair{frozen, desc}, nil},
+		{"alter_other_prop_when_frozen", frozenProps, []*commonpb.KeyValuePair{desc}, nil},
+		{"delete_other_prop_when_frozen", frozenProps, nil, []string{common.CollectionDescription}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := common.ParseNoRawDataFreezeAlter(tc.collProps, tc.reqProps, tc.deleteKeys)
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		})
+	}
+
+	// Load guard and field mutation guard.
+	unfrozenSchema := &schemapb.CollectionSchema{Properties: unfrozenProps}
+	frozenSchema := &schemapb.CollectionSchema{Properties: frozenProps}
+	require.ErrorIs(t, ValidateNoRawDataFrozenForLoad(unfrozenSchema), merr.ErrParameterInvalid)
+	require.NoError(t, ValidateNoRawDataFrozenForLoad(frozenSchema))
+	require.NoError(t, ValidateNoRawDataNotFrozen(unfrozenSchema, "create index"))
+	require.ErrorIs(t, ValidateNoRawDataNotFrozen(frozenSchema, "create index"), merr.ErrParameterInvalid)
+	require.NoError(t, common.ValidateNoRawDataFieldMutation(unfrozenProps, "caption"))
+	require.ErrorIs(t, common.ValidateNoRawDataFieldMutation(frozenProps, "caption"), merr.ErrParameterInvalid)
+}
+
+func TestFrozenRefreshFallsBackToSchemaAndChecksParquetSpec(t *testing.T) {
+	schema := &schemapb.CollectionSchema{ExternalSource: "s3://old/data", ExternalSpec: `{"format":"parquet"}`, Properties: []*commonpb.KeyValuePair{
+		{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"},
+		{Key: common.ExternalCollectionNoRawDataFrozenKey, Value: "true"},
+	}}
+	for _, tc := range []struct {
+		source, spec string
+		wantErr      bool
+	}{
+		{"", "", false},
+		{schema.ExternalSource, "", false},
+		{"", schema.ExternalSpec, false},
+		{"s3://new/data", `{"format":"milvus-table"}`, true},
+		{"s3://new/data?bad=1", "", true},
+		{"s3://new/data", schema.ExternalSpec, false},
+	} {
+		err := ValidateNoRawDataRefresh(schema, tc.source, tc.spec)
+		if tc.wantErr {
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		} else {
+			require.NoError(t, err)
+		}
+	}
+	emptySchema := &schemapb.CollectionSchema{Properties: schema.Properties}
+	require.ErrorIs(t, ValidateNoRawDataRefresh(emptySchema, "", ""), merr.ErrParameterInvalid)
+	schema.Properties = schema.Properties[:1]
+	require.NoError(t, ValidateNoRawDataRefresh(schema, "", ""))
+}

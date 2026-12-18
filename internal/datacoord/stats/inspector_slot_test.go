@@ -122,7 +122,6 @@ func (s *statsInspectorSuite) TestStatsTaskFieldIDs() {
 func (s *statsInspectorSuite) TestGetCollectionWithoutMeta() {
 	inspector := &Inspector{}
 	s.Nil(inspector.getCollection(1))
-	s.False(inspector.isExternalCollection(1))
 }
 
 const (

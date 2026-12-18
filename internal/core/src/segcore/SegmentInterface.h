@@ -691,6 +691,12 @@ class SegmentInternalInterface : public SegmentInterface {
     int64_t
     get_real_count() const override;
 
+    // Sum field averages under the lock required by growing-segment statistics.
+    int64_t
+    get_fields_avg_size(const std::vector<FieldId>& field_ids,
+                        const std::shared_ptr<const SegmentReadSnapshot>&
+                            snapshot = nullptr) const;
+
     // The caller must hold mutex_ when concurrent updates are possible.
     int64_t
     get_field_avg_size(FieldId field_id) const override;
@@ -897,7 +903,8 @@ class SegmentInternalInterface : public SegmentInterface {
         int64_t size,
         bool ignore_non_pk,
         bool fill_ids,
-        milvus::OpContext* op_ctx = nullptr) const;
+        milvus::OpContext* op_ctx = nullptr,
+        std::shared_ptr<const SegmentReadSnapshot> snapshot = nullptr) const;
 
     // return whether field mmap or not
     virtual bool
@@ -978,7 +985,7 @@ class SegmentInternalInterface : public SegmentInterface {
         const FixedVector<int32_t>& offsets) const = 0;
 
     virtual void
-    check_search(const query::Plan* plan) const = 0;
+    check_search(const query::Plan* plan, bool filter_only = false) const = 0;
 
     virtual const ConcurrentVector<Timestamp>&
     get_timestamps() const = 0;
@@ -1061,6 +1068,15 @@ class SegmentInternalInterface : public SegmentInterface {
     const uint64_t segment_instance_uid_ = NextSegmentInstanceUid();
 };
 
+int64_t
+GetFieldAvgSizeWithSnapshot(
+    const SegmentInternalInterface& segment,
+    const std::shared_ptr<const SegmentReadSnapshot>& snapshot,
+    FieldId field_id);
+
+bool
+TryAddOutputSize(int64_t average_size, int64_t row_count, int64_t& total_size);
+
 // Shared result-fill dispatch: reads one output field through the
 // request-pinned sealed snapshot when the segment is a sealed segment that
 // owns it, otherwise falls back to the per-call segment path (growing /
@@ -1092,6 +1108,36 @@ BulkSubscriptWithSnapshot(
     int64_t count,
     TargetBitmap& valid_view);
 
+// Checks deferred external fields against the sealed schema.
+bool
+IsNoRawDataExternalField(const SegmentInternalInterface& segment,
+                         FieldId field_id);
+
+void
+ThrowIfNoRawDataExternalField(const SegmentInternalInterface& segment,
+                              FieldId field_id);
+
+inline void
+EnsureRequiredDataColumn(const SegmentInternalInterface& segment,
+                         FieldId field_id,
+                         const ChunkedColumnInterface* column,
+                         const char* context) {
+    if (column == nullptr && segment.type() == SegmentType::Sealed) {
+        ThrowIfNoRawDataExternalField(segment, field_id);
+    }
+    AssertInfo(column != nullptr, "field {} {}", field_id.get(), context);
+}
+
+inline std::shared_ptr<ChunkedColumnInterface>
+RequireDataColumn(const SegmentInternalInterface& segment,
+                  const SegmentReadSnapshot* snapshot,
+                  FieldId field_id,
+                  const char* context) {
+    auto column = snapshot ? snapshot->GetDataScanResources(field_id)
+                           : segment.GetChunkedColumn(field_id);
+    EnsureRequiredDataColumn(segment, field_id, column.get(), context);
+    return column;
+}
 }  // namespace milvus::segcore
 
 #endif  // MILVUS_SEGCORE_SEGMENT_INTERFACE_H_

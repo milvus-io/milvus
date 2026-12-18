@@ -3009,6 +3009,7 @@ func (node *Proxy) hybridSearch(ctx context.Context, request *milvuspb.HybridSea
 
 	mlog.Debug(ctx, rpcReceived(method))
 
+	qt.SetHybridRequests(request.GetRequests())
 	if err := node.sched.DqQueue.Enqueue(qt); err != nil {
 		mlog.Warn(ctx,
 			rpcFailedToEnqueue(method),
@@ -3161,6 +3162,9 @@ func (node *Proxy) preflightSearchByPK(ctx context.Context, request *milvuspb.Se
 	collectionInfo, err := node.GetMetaCache().GetCollectionInfo(ctx,
 		request.GetDbName(), request.GetCollectionName(), 0)
 	if err != nil {
+		return nil, err
+	}
+	if err := ValidateNoRawDataSearchPreflight(request, collectionInfo.Schema.CollectionSchema, collectionInfo.Schema.SchemaHelper); err != nil {
 		return nil, err
 	}
 	if requestedCollectionID, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(CollectionID, request.SearchParams); ok {
@@ -6749,13 +6753,16 @@ func (node *Proxy) UpdateReplicateConfiguration(ctx context.Context, req *milvus
 	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
 		return merr.Status(err), nil
 	}
-	mlog.Info(context.TODO(), "UpdateReplicateConfiguration received")
+	mlog.Info(ctx, "UpdateReplicateConfiguration received")
 	err := streaming.WAL().Replicate().UpdateReplicateConfiguration(ctx, req)
 	if err != nil {
-		mlog.Warn(context.TODO(), "UpdateReplicateConfiguration fail", mlog.Err(err))
+		if status.AsStreamingError(err).IsInvalidArgument() {
+			err = merr.WrapErrParameterInvalidErr(err, "update replicate configuration")
+		}
+		mlog.Warn(ctx, "UpdateReplicateConfiguration fail", mlog.Err(err))
 		return merr.Status(err), nil
 	}
-	mlog.Info(context.TODO(), "UpdateReplicateConfiguration success")
+	mlog.Info(ctx, "UpdateReplicateConfiguration success")
 	return merr.Status(nil), nil
 }
 
@@ -7387,6 +7394,11 @@ func (node *Proxy) RefreshExternalCollection(ctx context.Context, req *milvuspb.
 		mlog.Warn(context.TODO(), "collection is not an external collection")
 		return &milvuspb.RefreshExternalCollectionResponse{
 			Status: merr.Status(merr.WrapErrParameterInvalidMsg("collection %s is not an external collection", req.GetCollectionName())),
+		}, nil
+	}
+	if err := typeutil.ValidateNoRawDataRefresh(collectionInfo.Schema.CollectionSchema, req.GetExternalSource(), req.GetExternalSpec()); err != nil {
+		return &milvuspb.RefreshExternalCollectionResponse{
+			Status: merr.Status(err),
 		}, nil
 	}
 

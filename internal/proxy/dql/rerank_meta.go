@@ -6,6 +6,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/chain"
 	"github.com/milvus-io/milvus/internal/util/function/rerank"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // rerankMeta provides access to common rerank metadata.
@@ -93,6 +94,9 @@ func newDataFrameInputPlanFromFieldNames(
 		if field == nil {
 			return nil, merr.WrapErrParameterInvalidMsg(
 				"function score input field %s not found in collection schema", fieldName)
+		}
+		if typeutil.IsSourceLocationField(schema, field) {
+			return nil, merr.WrapErrParameterInvalidMsg("%s is an output-only field", field.GetName())
 		}
 		// FunctionScore names describe whole schema fields, not typed JSON
 		// paths. Reject unsupported request inputs before creating a plan

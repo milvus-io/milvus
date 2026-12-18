@@ -254,6 +254,7 @@ class SealedDataGetter : public DataGetter<OutputType> {
         if (!from_data_) {
             auto index = segment_.PinIndex(op_ctx_, field_id_);
             if (index.empty()) {
+                segcore::ThrowIfNoRawDataExternalField(segment_, field_id_);
                 ThrowInfo(
                     UnexpectedError,
                     "The segment:{} used to init data getter has no effective "
@@ -262,6 +263,14 @@ class SealedDataGetter : public DataGetter<OutputType> {
                     segment_.get_segment_id());
             }
             index_ptr_ = std::move(index[0]);
+            if (segcore::IsNoRawDataExternalField(segment_, field_id_)) {
+                const auto* scalar =
+                    dynamic_cast<const index::ScalarIndex<OutputType>*>(
+                        index_ptr_.get());
+                if (scalar == nullptr || !scalar->HasRawData()) {
+                    segcore::ThrowIfNoRawDataExternalField(segment_, field_id_);
+                }
+            }
         }
         this->json_path_ = json_path;
         this->specific_json_type_ = json_type.has_value();

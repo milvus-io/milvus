@@ -37,7 +37,12 @@
 
 namespace milvus {
 
+namespace query {
+class ExecPlanNodeVisitor;
+}  // namespace query
+
 namespace segcore {
+class SegmentInternalInterface;
 class SegmentReadLease;
 class SegmentReadSnapshot;
 }  // namespace segcore
@@ -423,6 +428,12 @@ struct RetrieveResult {
     //   - element_indices_[i] contains all matching element indices for result_offsets_[i]
     bool element_level_{false};
     std::vector<std::vector<int32_t>> element_indices_;
+
+ private:
+    friend class query::ExecPlanNodeVisitor;
+    friend class segcore::SegmentInternalInterface;
+
+    std::shared_ptr<const segcore::SegmentReadSnapshot> read_snapshot_;
 };
 
 using RetrieveResultPtr = std::shared_ptr<RetrieveResult>;
