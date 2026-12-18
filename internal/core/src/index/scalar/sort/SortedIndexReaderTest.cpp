@@ -367,6 +367,175 @@ TEST(SortedIndexReaderTest, MembershipMatchesScanAfterHeapAndMmapReload) {
         {dictionary[4], dictionary[2], "missing", "", dictionary[2]});
 }
 
+// Range, ==, !=, IN and NOT IN choose between writing matched rows and
+// scanning the row -> position map by how many rows they would write. Cover
+// selectivities on both sides of that choice, with one matched position range
+// and several, with and without nulls, against brute force.
+template <typename T>
+void
+ExpectComparisonsMatchScan(const std::string& name,
+                           const std::vector<ScalarTestValue<T>>& rows,
+                           const std::vector<T>& pivots,
+                           const std::vector<std::vector<T>>& sets) {
+    const auto compare = [](const T& value, const T& pivot, CompareOp op) {
+        switch (op) {
+            case CompareOp::Equal:
+                return value == pivot;
+            case CompareOp::NotEqual:
+                return value != pivot;
+            case CompareOp::LessThan:
+                return value < pivot;
+            case CompareOp::LessEqual:
+                return value <= pivot;
+            case CompareOp::GreaterThan:
+                return value > pivot;
+            case CompareOp::GreaterEqual:
+                return value >= pivot;
+        }
+        return false;
+    };
+    const std::vector<CompareOp> ops{CompareOp::Equal,
+                                     CompareOp::NotEqual,
+                                     CompareOp::LessThan,
+                                     CompareOp::LessEqual,
+                                     CompareOp::GreaterThan,
+                                     CompareOp::GreaterEqual};
+    for (const auto& suffix : {std::string{}, std::string{"Mmap"}}) {
+        const auto& backend = ScalarReaderBackends().Get<T>(name + suffix);
+        for (bool with_nulls : {false, true}) {
+            SCOPED_TRACE(name + suffix + (with_nulls ? ":nulls" : ""));
+            ScalarTestData<T> data(rows);
+            if (with_nulls) {
+                for (size_t row = 0; row < rows.size(); row += 5) {
+                    data.validity.reset(row);
+                }
+            }
+            const ScalarTestInput<T> input(data);
+            auto artifact = backend.Build(input.View());
+            auto reader = OpenV3(
+                backend, SerializeV3(*artifact), {.row_count = rows.size()});
+            ASSERT_NE(reader, nullptr);
+            const auto* predicate =
+                dynamic_cast<const IScalarPredicateReader<T>*>(reader.get());
+            ASSERT_NE(predicate, nullptr);
+            const auto expect = [&](const TargetBitmap& actual, auto hit) {
+                ASSERT_EQ(actual.size(), rows.size());
+                for (size_t row = 0; row < rows.size(); ++row) {
+                    const T value = rows[row];
+                    ASSERT_EQ(actual[row], data.validity[row] && hit(value))
+                        << row;
+                }
+            };
+            const auto expect_membership = [&](const std::vector<T>& set) {
+                const auto hit = [&](const T& value) {
+                    return std::find(set.begin(), set.end(), value) !=
+                           set.end();
+                };
+                expect(predicate->In(set.size(), set.data()), hit);
+                expect(predicate->NotIn(set.size(), set.data()),
+                       [&](const T& value) { return !hit(value); });
+            };
+            for (size_t i = 0; i < pivots.size(); ++i) {
+                SCOPED_TRACE("membership=" + std::to_string(i));
+                // One value, a prefix of the pivots, and every other pivot
+                // from i on: one position range or several, narrow or wide.
+                expect_membership({pivots[i]});
+                expect_membership(
+                    std::vector<T>(pivots.begin(), pivots.begin() + i + 1));
+                std::vector<T> alternate;
+                for (size_t j = i; j < pivots.size(); j += 2) {
+                    alternate.push_back(pivots[j]);
+                }
+                expect_membership(alternate);
+            }
+            for (size_t i = 0; i < sets.size(); ++i) {
+                SCOPED_TRACE("set=" + std::to_string(i));
+                expect_membership(sets[i]);
+            }
+            for (size_t i = 0; i < pivots.size(); ++i) {
+                const auto& pivot = pivots[i];
+                for (auto op : ops) {
+                    SCOPED_TRACE("pivot=" + std::to_string(i) +
+                                 " op=" + std::to_string(static_cast<int>(op)));
+                    expect(predicate->Range(pivot, op), [&](const T& value) {
+                        return compare(value, pivot, op);
+                    });
+                }
+                for (size_t j = i; j < pivots.size(); ++j) {
+                    const auto& hi = pivots[j];
+                    for (bool lo_inc : {false, true}) {
+                        for (bool hi_inc : {false, true}) {
+                            SCOPED_TRACE("range=" + std::to_string(i) + "," +
+                                         std::to_string(j));
+                            expect(
+                                predicate->Range(pivot, lo_inc, hi, hi_inc),
+                                [&](const T& value) {
+                                    return (lo_inc ? pivot <= value
+                                                   : pivot < value) &&
+                                           (hi_inc ? value <= hi : value < hi);
+                                });
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST(SortedIndexReaderTest, ComparisonsMatchScanAtEverySelectivity) {
+    constexpr size_t kRows = 1024;
+    for (size_t distinct : {size_t{4}, size_t{37}, kRows}) {
+        SCOPED_TRACE("distinct=" + std::to_string(distinct));
+        std::vector<int64_t> integers;
+        std::vector<std::string> strings;
+        for (size_t row = 0; row < kRows; ++row) {
+            // Shuffle values across rows so row order differs from value
+            // order.
+            const auto value = (row * 389) % kRows % distinct;
+            integers.push_back(static_cast<int64_t>(value));
+            strings.push_back(fmt::format("v{:05}", value));
+        }
+        std::vector<int64_t> integer_pivots;
+        std::vector<std::string> string_pivots;
+        for (size_t percent : {0, 1, 3, 5, 10, 30, 50, 70, 90, 97, 100}) {
+            const auto value = distinct * percent / 100;
+            integer_pivots.push_back(static_cast<int64_t>(value));
+            string_pivots.push_back(fmt::format("v{:05}", value));
+        }
+        integer_pivots.push_back(-1);
+        string_pivots.push_back("a");
+        string_pivots.push_back("w");
+        // IN sets over the value domain: adjacent values merge into one
+        // position range, values with gaps between them do not. Each takes
+        // the first `percent` of the domain, plus a missing value.
+        std::vector<std::vector<int64_t>> integer_sets;
+        std::vector<std::vector<std::string>> string_sets;
+        for (size_t percent : {1, 10, 30, 50, 90, 100}) {
+            const auto limit = distinct * percent / 100;
+            for (size_t step : {1, 2, 3}) {
+                integer_sets.emplace_back(1, -1);
+                string_sets.emplace_back(1, "a");
+                for (size_t value = 0; value < limit; value += step) {
+                    integer_sets.back().push_back(static_cast<int64_t>(value));
+                    string_sets.back().push_back(fmt::format("v{:05}", value));
+                }
+            }
+        }
+        std::vector<std::vector<std::string_view>> string_set_views;
+        for (const auto& set : string_sets) {
+            string_set_views.emplace_back(set.begin(), set.end());
+        }
+        ExpectComparisonsMatchScan<int64_t>(
+            "SortedInt64", integers, integer_pivots, integer_sets);
+        ExpectComparisonsMatchScan<std::string_view>(
+            "SortedVarchar",
+            strings,
+            std::vector<std::string_view>(string_pivots.begin(),
+                                          string_pivots.end()),
+            string_set_views);
+    }
+}
+
 std::vector<uint8_t>
 OffsetTable(const std::vector<uint32_t>& offsets) {
     std::vector<uint8_t> bytes(offsets.size() * sizeof(uint32_t));
@@ -533,6 +702,16 @@ TEST(SortedIndexReaderTest, PackedStringSectionOver4GiBReadsWrappedOffsets) {
         EXPECT_EQ(layout->Value(4).back(), 'z');
         EXPECT_EQ(layout->Posting(5).size, 1);
         EXPECT_EQ(layout->Posting(5).At(0), 5);
+        for (size_t begin = 0; begin <= values.size(); ++begin) {
+            size_t expected = 0;
+            for (size_t end = begin; end <= values.size(); ++end) {
+                EXPECT_EQ(layout->PostingRows(begin, end), expected)
+                    << "[" << begin << ", " << end << ")";
+                if (end < values.size()) {
+                    expected += layout->Posting(end).size;
+                }
+            }
+        }
 
         auto offsets = std::make_shared<const std::vector<int32_t>>(
             layout->BuildOffsets(kRows));
