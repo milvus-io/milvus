@@ -105,6 +105,7 @@
 #include "segcore/Types.h"
 #include "segcore/Utils.h"
 #include "segcore/default_fs.h"
+#include "segcore/segment_c.h"
 #include "segcore/storagev1translator/ChunkTranslator.h"
 #include "segcore/storagev1translator/DefaultValueChunkTranslator.h"
 #include "segcore/storagev2translator/GroupChunkTranslator.h"
@@ -7633,8 +7634,22 @@ TEST(SealedSegmentReopen, ReplacedBinlogsRetiresAndRebuildsRetainedInterim) {
     }
 }
 
-TEST(SealedSegmentCowState,
-     StagedVectorIndexRetiresPublishedWarmupOnlyAfterPublish) {
+namespace {
+
+auto
+BuildWarmupTestVectorIndex() {
+    const std::array<float, 4> values{};
+    return BuildTestVectorIndex<float>(
+        1,
+        4,
+        values.data(),
+        knowhere::IndexEnum::INDEX_FAISS_IVFFLAT,
+        knowhere::metric::L2,
+        Config{{knowhere::indexparam::NLIST, 1}});
+}
+
+auto
+CreateSealedWithObservedWarmup() {
     auto schema = std::make_shared<Schema>();
     auto pk = schema->AddDebugField("pk", DataType::INT64);
     auto vec = schema->AddDebugField(
@@ -7642,21 +7657,7 @@ TEST(SealedSegmentCowState,
     schema->set_primary_field_id(pk);
 
     auto segment = CreateSealedSegment(schema);
-    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
-    ASSERT_NE(sealed, nullptr);
-
-    auto create_index = [] {
-        const std::array<float, 4> values{0.0F, 0.0F, 0.0F, 0.0F};
-        return BuildTestVectorIndex<float>(
-            1,
-            4,
-            values.data(),
-            knowhere::IndexEnum::INDEX_FAISS_IVFFLAT,
-            knowhere::metric::L2,
-            Config{{knowhere::indexparam::NLIST, 1}});
-    };
-
-    auto published_index_impl = create_index();
+    auto published_index_impl = BuildWarmupTestVectorIndex();
     auto published_index_params = GenIndexParams(published_index_impl.get());
     LoadIndexInfo published_index{};
     SetTestIndexMetadata(
@@ -7664,8 +7665,6 @@ TEST(SealedSegmentCowState,
     published_index.field_type = DataType::VECTOR_FLOAT;
     auto published_cache_index = std::make_shared<CancellationObservingIndex>(
         std::move(published_index_impl.index));
-    auto published_warmup_token = published_cache_index->WarmupToken();
-    ASSERT_FALSE(published_warmup_token.isCancellationRequested());
 
     published_index.field_id = vec.get();
     published_index.index_params = std::move(published_index_params);
@@ -7673,7 +7672,51 @@ TEST(SealedSegmentCowState,
     published_index.index = published_cache_index;
     published_index.load_resource_request =
         LoadResourceRequest{0, 0, 0, 0, true};
-    sealed->LoadIndex(published_index);
+    segment->LoadIndex(published_index);
+    return std::make_tuple(std::move(segment), vec, published_cache_index);
+}
+
+}  // namespace
+
+TEST(SealedSegmentCowState, OnlyOwnerDeletionCancelsIndexWarmup) {
+    auto [segment, vec, index] = CreateSealedWithObservedWarmup();
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    auto token = index->WarmupToken();
+    auto read = sealed->PinReadState();
+    DeleteSegment(read.release());
+    EXPECT_FALSE(token.isCancellationRequested());
+
+    // Keep a second snapshot alive across ReleaseScopeAll.
+    auto retained = sealed->PinReadState();
+    DeleteSegment(segment.release());
+    EXPECT_TRUE(token.isCancellationRequested());
+    auto snapshot = retained->TestGetPublishedStateSnapshot();
+    EXPECT_EQ(TestIndexOwner(
+                  snapshot->runtime->indexes, vec, index::families::kVectorMem),
+              index);
+}
+
+TEST(SealedSegmentCowState, ClearDataCancelsIndexWarmupBeforeDeletion) {
+    auto [segment, vec, index] = CreateSealedWithObservedWarmup();
+    auto token = index->WarmupToken();
+    ASSERT_TRUE(segment->HasIndex(vec));
+    ASSERT_FALSE(token.isCancellationRequested());
+
+    ClearSegmentData(segment.get());
+    EXPECT_TRUE(token.isCancellationRequested());
+    EXPECT_FALSE(segment->HasIndex(vec));
+    DeleteSegment(segment.release());
+}
+
+TEST(SealedSegmentCowState,
+     StagedVectorIndexRetiresPublishedWarmupOnlyAfterPublish) {
+    auto [segment, vec, published_cache_index] =
+        CreateSealedWithObservedWarmup();
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    auto published_warmup_token = published_cache_index->WarmupToken();
+    ASSERT_FALSE(published_warmup_token.isCancellationRequested());
 
     auto stage_replacement = [&](bool fail_before_publish) {
         auto current = sealed->TestGetPublishedStateSnapshot();
@@ -7685,7 +7728,7 @@ TEST(SealedSegmentCowState,
              sealed->TestFreezeRuntimeResourceState(runtime),
              current->commit_ts});
 
-        auto replacement_impl = create_index();
+        auto replacement_impl = BuildWarmupTestVectorIndex();
         LoadIndexInfo replacement{};
         replacement.field_id = vec.get();
         replacement.index_params = GenIndexParams(replacement_impl.get());

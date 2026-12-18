@@ -6200,11 +6200,18 @@ ChunkedSegmentSealedImpl::AdoptReadState(const ChunkedSegmentSealedImpl& read) {
 }
 
 ChunkedSegmentSealedImpl::~ChunkedSegmentSealedImpl() {
+    auto state = CapturePublishedState();
+    // Read-state forks share the owner's indexes. Only releasing the owner
+    // should stop warmup, even if a background task still holds the cache slot.
+    if (!read_state_fork_ && state->runtime) {
+        state->runtime->indexes.CancelWarmup();
+    }
+
     // The token scopes cleanup to this incarnation even if another segment
     // with the same ID has already been loaded in this process.
     exec::RunExprCacheBestEffort([&] {
         auto retired = exec::ExprResCacheManager::Instance().RetireGeneration(
-            id_, CapturePublishedState()->expr_cache_generation);
+            id_, state->expr_cache_generation);
     });
     if (mmap_descriptor_ != nullptr) {
         auto mm = storage::MmapManager::GetInstance().GetMmapChunkManager();
@@ -6785,14 +6792,10 @@ ChunkedSegmentSealedImpl::bulk_subscript_text_views_async_from_state(
 void
 ChunkedSegmentSealedImpl::ClearData() {
     std::lock_guard<std::mutex> reopen_guard(reopen_mutex_);
-    auto runtime_snapshot = CaptureRuntimeResourceState();
-    auto retired_indexings =
-        runtime_snapshot != nullptr
-            ? runtime_snapshot->indexes.SnapshotEntries()
-            : std::vector<std::shared_ptr<IndexInventory::Entry>>{};
+    auto runtime = CapturePublishedState()->runtime;
     ClearPublishedStateLocked();
-    for (const auto& slot : retired_indexings) {
-        cancel_warmup(slot);
+    if (runtime) {
+        runtime->indexes.CancelWarmup();
     }
 }
 

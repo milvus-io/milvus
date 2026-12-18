@@ -200,6 +200,15 @@ IndexInventory::Entries(FieldId field_id) const {
     return registrations;
 }
 
+void
+IndexInventory::CancelWarmup() const {
+    for (const auto& [_, field_entries] : entries_) {
+        for (const auto& [key, entry] : field_entries) {
+            entry->CancelWarmup();
+        }
+    }
+}
+
 std::vector<std::shared_ptr<IndexInventory::Entry>>
 IndexInventory::SnapshotEntries() const {
     std::vector<std::shared_ptr<Entry>> result;

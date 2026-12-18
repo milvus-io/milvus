@@ -215,6 +215,35 @@ TEST(IndexInventoryTest, InterimWarmupOutlivesProjectionDrop) {
 }
 
 TEST(IndexInventoryTest,
+     CancelWarmupRetiresAllEntriesWithoutResolvingLazyOnes) {
+    IndexInventory inventory;
+    auto first = std::make_shared<InventoryTestIndex>();
+    auto second = std::make_shared<InventoryTestIndex>();
+    auto lazy = std::make_shared<InventoryTestIndex>();
+    inventory.Register(std::make_shared<IndexInventory::Entry>(
+        TestEntry(FieldId(10), 1), first));
+    inventory.Register(std::make_shared<IndexInventory::Entry>(
+        TestEntry(FieldId(10), 2), second));
+    const auto meta = TestEntry(FieldId(11));
+    int calls = 0;
+    inventory.Register(LazyEntry(meta, [&](OpContext*) {
+        ++calls;
+        return IndexInventory::ResolvedData{
+            meta.family, meta.value_type, meta.caps, lazy};
+    }));
+
+    auto snapshot = inventory;
+    inventory.CancelWarmup();
+    EXPECT_EQ(first->cancellations, 1);
+    EXPECT_EQ(second->cancellations, 1);
+    EXPECT_EQ(calls, 0);
+
+    EXPECT_TRUE(snapshot.CreateIndexReader(nullptr, meta.key));
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(lazy->cancellations, 1);
+}
+
+TEST(IndexInventoryTest,
      RetiredLazyIndexStillCreatesIndependentRequestReaders) {
     IndexInventory snapshot;
     const auto meta = TestEntry();

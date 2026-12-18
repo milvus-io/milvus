@@ -106,6 +106,10 @@ class IndexInventory {
     std::vector<IndexKey>
     Keys(IndexKind kind) const;
 
+    // Retire all entries without resolving lazy indexes.
+    void
+    CancelWarmup() const;
+
     // Retain all entries without resolving them, for post-publication retirement.
     std::vector<std::shared_ptr<Entry>>
     SnapshotEntries() const;
