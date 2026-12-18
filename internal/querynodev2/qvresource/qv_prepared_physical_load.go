@@ -25,8 +25,7 @@ type physicalLoadPlan struct {
 	loader           realQVSegmentLoader
 	newSegment       qvLoadedSegment
 	info             *querypb.SegmentLoadInfo
-	plan             *segments.PreparedPhysicalLoad
-	readPlan         *segments.PreparedPhysicalRead
+	resources        segments.LoadResources
 	manifest         *packed.LoadManifest
 	result           *qnview.LoadResult
 	cleanupCtx       context.Context
@@ -60,7 +59,7 @@ func (l realQVSegmentLoader) PrepareLoad(ctx context.Context, req qnview.LoadReq
 		manifest: packed.LoadManifestFromContext(ctx, info.GetManifestPath()),
 	}
 	if existing != nil {
-		p.readPlan, err = segments.PreparePhysicalRead(ctx, l.loader, existing, req.Reuse, info, req.Collection.Collection(), false)
+		p.resources, err = segments.PreparePhysicalRead(ctx, l.loader, existing, req.Reuse, info, req.Collection.Collection(), false)
 	} else {
 		err = p.prepareBase(ctx, req.Collection)
 	}
@@ -96,9 +95,9 @@ func (p *physicalLoadPlan) prepareBase(ctx context.Context, collection qnview.Co
 		if !ok {
 			return merr.WrapErrServiceInternalMsg("L0 preparation requires a local segment")
 		}
-		p.readPlan, err = segments.PreparePhysicalRead(ctx, p.loader.loader, seg, nil, p.info, collection.Collection(), true)
+		p.resources, err = segments.PreparePhysicalRead(ctx, p.loader.loader, seg, nil, p.info, collection.Collection(), true)
 	} else {
-		p.plan, err = segments.PreparePhysicalLoad(ctx, p.loader.loader, local.segment, p.info)
+		p.resources, err = segments.PreparePhysicalLoad(ctx, p.loader.loader, local.segment, p.info)
 	}
 	transferred = err == nil
 	return err
@@ -108,10 +107,7 @@ func (p *physicalLoadPlan) Admit(ctx context.Context) (loadscheduler.Admission, 
 	if p.closed || p.consumed {
 		return nil, false, merr.WrapErrServiceInternalMsg("cannot admit a closed or consumed query view load")
 	}
-	if p.readPlan != nil {
-		return p.readPlan.Admit(ctx)
-	}
-	return p.plan.Admit(ctx)
+	return p.resources.TryReserve(ctx)
 }
 
 func (p *physicalLoadPlan) Execute(ctx context.Context) error {
@@ -138,11 +134,7 @@ func (p *physicalLoadPlan) Execute(ctx context.Context) error {
 		result.Base = newQueryViewTransformSegment(p.newSegment, qvSegmentVChannel(p.info), qvSegmentTransformStartAfter(p.info))
 	}
 	var err error
-	if p.readPlan != nil {
-		result.Read, err = p.readPlan.TakeReadState(ctx)
-	} else {
-		result.Read, err = p.plan.TakeReadState(ctx)
-	}
+	result.Read, err = p.resources.TakeReadState(ctx)
 	if err != nil {
 		return err
 	}
@@ -153,11 +145,12 @@ func (p *physicalLoadPlan) Execute(ctx context.Context) error {
 
 func (p *physicalLoadPlan) load(ctx context.Context) error {
 	if p.newSegment == nil {
-		return p.readPlan.Execute(ctx)
+		return p.resources.Load(ctx)
 	}
 	loadCtx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	loadPK := func(lazy bool) (err error) {
+	lazy := p.resources.LazyPK()
+	loadPK := func() (err error) {
 		started := time.Now()
 		defer func() {
 			if err != nil {
@@ -168,20 +161,20 @@ func (p *physicalLoadPlan) load(ctx context.Context) error {
 		defer recoverPhysicalCompanion(loadCtx, "PK", &err)
 		return p.loader.LoadPKCandidate(loadCtx, p.newSegment, p.info, lazy)
 	}
-	if p.readPlan != nil {
-		if err := loadPK(p.readPlan.LazyPK()); err != nil {
+	if p.info.GetLevel() == datapb.SegmentLevel_L0 {
+		if err := loadPK(); err != nil {
 			return err
 		}
-		return p.readPlan.Execute(ctx)
+		return p.resources.Load(ctx)
 	}
 
 	var group errgroup.Group
-	group.Go(func() error { return loadPK(p.plan.LazyPK()) })
+	group.Go(loadPK)
 	// Native execution (including direct delta CGo) stays on the LoadPool's
 	// locked OS thread. Only PK preparation runs in a companion goroutine.
 	nativeErr := func() (err error) {
 		defer recoverPhysicalCompanion(loadCtx, "segment", &err)
-		return p.plan.Execute(loadCtx)
+		return p.resources.Load(loadCtx)
 	}()
 	if nativeErr != nil {
 		cancel(nativeErr)
@@ -197,12 +190,7 @@ func (p *physicalLoadPlan) Close() {
 		return
 	}
 	p.closed = true
-	if p.readPlan != nil {
-		p.readPlan.Close()
-	}
-	if p.plan != nil {
-		p.plan.Close()
-	}
+	p.resources.Close()
 	if p.newSegment != nil {
 		_ = p.newSegment.Release(p.cleanupCtx)
 	}

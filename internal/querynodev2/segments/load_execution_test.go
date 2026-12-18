@@ -90,8 +90,8 @@ func TestSealedLoadExecutionFailureRollsBackState(t *testing.T) {
 	defer mockey.Mock((*segmentLoader).loadSealedSegmentWithExecutor).Return(injected).Build().UnPatch()
 	claim, err := segment.StartLoadData()
 	require.NoError(t, err)
-	p := &PreparedPhysicalLoad{preparedLoad: preparedLoad{&physicalLoadState{guard: claim, loader: &segmentLoader{}, info: info, plan: &segcore.SegmentLoadPlan{}}}, segment: segment}
-	err = p.Execute(context.Background())
+	p := LoadResources{state: &loadState{guard: claim, loader: &segmentLoader{}, info: info, plan: &segcore.SegmentLoadPlan{}, pinned: segment}}
+	err = p.Load(context.Background())
 	require.ErrorIs(t, err, injected)
 	require.True(t, released)
 	guard, err := segment.StartLoadData()

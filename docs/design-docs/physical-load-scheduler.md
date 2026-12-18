@@ -55,6 +55,11 @@ After loading a sealed data segment, the worker finalizes it and pins its
 initial ReadState. L0 skips sealed data loading and uses a private read plan
 that also accounts for PK preparation. For an existing base the worker runs
 only the incremental read plan, without loading PK statistics again.
+Each task holds one `segments.LoadResources` value. Its copies share the same
+native plan and must be used serially. After loading and any required
+finalization, `TakeReadState` pins the first sealed read or transfers the
+validated private read exactly once. If finalization fails, `Close` releases
+the native plan and the untaken read before QV destroys the new segment.
 The manager publishes readiness once the read is available and transform
 catchup has completed.
 

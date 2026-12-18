@@ -22,15 +22,15 @@ func TestPreparedQVNativeExecutesOnLoadWorkerThread(t *testing.T) {
 	mockey.PatchConvey("", t, func() {
 		collection := preparedQVRuntime()
 		local := &qvLocalSegment{segment: &segments.LocalSegment{}, collection: collection.collection}
-		plan := &segments.PreparedPhysicalLoad{}
+		plan := segments.LoadResources{}
 		workerThread, nativeThread := 0, 0
 		mockey.Mock(realQVSegmentLoader.NewSegment).Return(local, nil).Build()
 		mockey.Mock(segments.PreparePhysicalLoad).Return(plan, nil).Build()
-		mockey.Mock((*segments.PreparedPhysicalLoad).Close).Return().Build()
+		mockey.Mock(segments.LoadResources.Close).Return().Build()
 		mockey.Mock(realQVSegmentLoader.LoadPKCandidate).Return(nil).Build()
-		mockey.Mock((*segments.PreparedPhysicalLoad).TakeReadState).Return(nil, nil).Build()
+		mockey.Mock(segments.LoadResources.TakeReadState).Return(nil, nil).Build()
 		mockey.Mock(realQVSegmentLoader.FinalizeLoad).Return(nil).Build()
-		mockey.Mock((*segments.PreparedPhysicalLoad).Execute).To(func(_ *segments.PreparedPhysicalLoad, _ context.Context) error {
+		mockey.Mock(segments.LoadResources.Load).To(func(_ segments.LoadResources, _ context.Context) error {
 			nativeThread = unix.Gettid()
 			return nil
 		}).Build()

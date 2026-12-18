@@ -47,9 +47,9 @@ func TestQueryViewLoadPreparesPrivateInfoBeforeConstruction(t *testing.T) {
 		return &qvLocalSegment{segment: &segments.LocalSegment{}, collection: runtime.collection}, nil
 	}).Build()
 	defer patch.UnPatch()
-	plan := mockey.Mock(segments.PreparePhysicalLoad).To(func(_ context.Context, _ segments.Loader, _ segments.Segment, prepared *querypb.SegmentLoadInfo) (*segments.PreparedPhysicalLoad, error) {
+	plan := mockey.Mock(segments.PreparePhysicalLoad).To(func(_ context.Context, _ segments.Loader, _ segments.Segment, prepared *querypb.SegmentLoadInfo) (segments.LoadResources, error) {
 		require.Same(t, constructed, prepared)
-		return &segments.PreparedPhysicalLoad{}, nil
+		return segments.LoadResources{}, nil
 	}).Build()
 	defer plan.UnPatch()
 	release := mockey.Mock((*qvLocalSegment).Release).Return(nil).Build()
@@ -88,14 +88,14 @@ func TestQueryViewReadPreparationOwnsMetadata(t *testing.T) {
 		base := newQueryViewTransformSegment(&qvLocalSegment{segment: &segments.LocalSegment{}}, "v1", 50)
 		wrapper := &testTransformSegmentWrapper{TransformSegment: base}
 		var calls int
-		mockey.Mock(segments.PreparePhysicalRead).To(func(_ context.Context, _ segments.Loader, _ *segments.LocalSegment, reuse segments.ReadState, prepared *querypb.SegmentLoadInfo, _ *segments.Collection, initialL0 bool) (*segments.PreparedPhysicalRead, error) {
+		mockey.Mock(segments.PreparePhysicalRead).To(func(_ context.Context, _ segments.Loader, _ *segments.LocalSegment, reuse segments.ReadState, prepared *querypb.SegmentLoadInfo, _ *segments.Collection, initialL0 bool) (segments.LoadResources, error) {
 			calls++
 			require.Nil(t, reuse)
 			require.False(t, initialL0)
 			require.NotSame(t, info, prepared)
 			require.NotEmpty(t, funcutil.KeyValuePair2Map(prepared.IndexInfos[0].IndexParams)[indexparams.NumLoadThreadKey])
 			prepared.IndexInfos[0].IndexParams = nil
-			return &segments.PreparedPhysicalRead{}, nil
+			return segments.LoadResources{}, nil
 		}).Build()
 		task, err := physical.PrepareLoad(t.Context(), qnview.LoadRequest{Collection: preparedQVRuntime(), Base: wrapper, LoadInfo: info}, &qnview.LoadResult{})
 		require.NoError(t, err)
