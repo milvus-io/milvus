@@ -44,8 +44,10 @@ const (
 	vch = "p_1v0"
 )
 
-const testRoot = "files"
-const testIndexID int64 = 2
+const (
+	testRoot          = "files"
+	testIndexID int64 = 2
+)
 
 func newTestManager() (*Manager, *FakeMetaStore, *FakeObjectStore) {
 	p, s := NewFakeMetaStore(), NewFakeObjectStore()

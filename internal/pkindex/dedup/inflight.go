@@ -157,7 +157,7 @@ func (s *inflightSet) enqueue(kind WriteKind, pks []PK, partIDs []int64) (*infli
 		if kind == KindPut {
 			if singlePart {
 				partID = partIDs[0]
-			} else {
+			} else if i < len(partIDs) {
 				partID = partIDs[i]
 			}
 		}
