@@ -20,6 +20,7 @@
 #include <exception>
 #include <memory>
 #include <string>
+#include <string_view>
 
 #include "PluginInterface.h"
 #include "common/EasyAssert.h"
@@ -140,6 +141,31 @@ InitMmapManager(CMmapConfig c_mmap_config) {
     CGO_CATCH_AND_RETURN_CSTATUS
 }
 
+static milvus::storage::AsyncFileIO::Backend
+ParseDiskWriteBackend(const char* name) {
+    using Backend = milvus::storage::AsyncFileIO::Backend;
+    const std::string_view backend = name ? name : "pool";
+    if (backend == "pool") {
+        return Backend::Pool;
+    }
+    if (backend == "io_uring") {
+        return Backend::IoUring;
+    }
+    ThrowInfo(milvus::ConfigInvalid,
+              "Invalid disk write backend; expected pool or io_uring");
+}
+
+CStatus
+UpdateAsyncFileIOConfig(const char* backend, bool low_priority_idle) {
+    try {
+        const auto parsed = ParseDiskWriteBackend(backend);
+        milvus::storage::AsyncFileIO::SetLowPriorityIdle(low_priority_idle);
+        milvus::storage::AsyncFileIO::SetBackend(parsed);
+        return milvus::SuccessCStatus();
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
+
 CStatus
 InitDiskFileWriterConfig(CDiskWriteConfig c_disk_write_config) {
     try {
@@ -151,6 +177,7 @@ InitDiskFileWriterConfig(CDiskWriteConfig c_disk_write_config) {
             return milvus::FailureCStatus(milvus::ConfigInvalid,
                                           "Invalid mode");
         }
+        const auto backend = ParseDiskWriteBackend(c_disk_write_config.backend);
         // Reject invalid input before publishing any part of the configuration.
         const auto& rate_config = c_disk_write_config.rate_limiter_config;
         milvus::storage::io::WriteRateLimiter::ValidateConfig(
@@ -173,6 +200,9 @@ InitDiskFileWriterConfig(CDiskWriteConfig c_disk_write_config) {
             c_disk_write_config.rate_limiter_config.high_priority_ratio,
             c_disk_write_config.rate_limiter_config.middle_priority_ratio,
             c_disk_write_config.rate_limiter_config.low_priority_ratio);
+        milvus::storage::AsyncFileIO::SetLowPriorityIdle(
+            !c_disk_write_config.disable_io_uring_low_priority_idle);
+        milvus::storage::AsyncFileIO::SetBackend(backend);
         return milvus::SuccessCStatus();
     }
     CGO_CATCH_AND_RETURN_CSTATUS

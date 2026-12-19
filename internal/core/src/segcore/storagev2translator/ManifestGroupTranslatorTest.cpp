@@ -14,6 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "common/ChunkWritePlan.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -50,6 +51,7 @@
 #include "storage/LoadConfig.h"
 #include "storage/EntryStreamUtils.h"
 #include "storage/LoadOverheadController.h"
+#include "storage/AsyncFileIO.h"
 #include "storage/LocalFileIOPool.h"
 #include "storage/ThreadPools.h"
 #include "test_utils/Constants.h"
@@ -480,9 +482,17 @@ TEST_P(ManifestGroupTranslatorTest, TestScalarColumnGroup) {
         batch.resident,
         (use_mmap ? cachinglayer::ResourceUsage{0, expected_batch_bytes}
                   : cachinglayer::ResourceUsage{expected_batch_bytes, 0}));
-    // The scalar group contains ARRAY fields, whose memory scratch is doubled.
+    // ARRAY doubles the transient bytes. Adjacent cells that fit one
+    // legacy read batch reuse the same pair of staging buffers.
+    const int64_t scratch = use_mmap ? ChunkWritePlan::kMaxBufferBytes : 0;
+    const auto transient = 2 * expected_batch_bytes;
+    const bool separate_batches =
+        estimate_cids.size() > 1 &&
+        (estimate_cids.back() != 1 ||
+         transient + scratch > FieldDataLoadBatchSplitTargetBytes());
     const cachinglayer::ResourceUsage expected_overhead{
-        2 * expected_batch_bytes, use_mmap ? expected_batch_bytes : 0};
+        transient + (separate_batches ? 2 : 1) * scratch,
+        use_mmap ? expected_batch_bytes : 0};
     EXPECT_EQ(batch.private_overhead + batch.shared_overhead,
               expected_overhead);
     EXPECT_EQ(batch.shared_overhead,
@@ -1502,7 +1512,18 @@ TEST_P(ManifestGroupTranslatorTest, AsyncOverheadBoundsWholeWindows) {
             ASSERT_TRUE(meta->loading_overhead_config.has_value());
             const auto& config = *meta->loading_overhead_config;
             ASSERT_TRUE(config.memory.has_value());
-            EXPECT_EQ(config.memory->max_runtime_unit, memory_bound);
+            const int64_t staging =
+                GetParam() ? ChunkWritePlan::kMaxBufferBytes : 0;
+            EXPECT_EQ(config.memory->max_runtime_unit,
+                      std::min(memory_bound,
+                               std::numeric_limits<int64_t>::max() - staging) +
+                          staging);
+            const auto first_two =
+                meta->chunk_memory_size_[0] + meta->chunk_memory_size_[1];
+            const auto usage = translator->estimated_loading_usage({1, 0});
+            EXPECT_EQ(usage.shared_overhead.memory_bytes,
+                      first_two * (group == 0 ? 2 : 1) +
+                          (first_two > window ? 2 : 1) * staging);
             if (GetParam()) {
                 ASSERT_TRUE(config.file.has_value());
                 EXPECT_EQ(config.file->max_runtime_unit, data_bound);
@@ -1557,76 +1578,85 @@ TEST_P(ManifestGroupTranslatorTest, AsyncReadWindowIsCapturedForReloads) {
 }
 
 TEST_P(ManifestGroupTranslatorTest, RoutesAsyncFinalizationByMmapMode) {
-    auto use_mmap = GetParam();
-    auto& pool = storage::LocalFileIOPool::GetInstance();
-    pool.Configure(1);
-    auto io_executor = pool.GetExecutor();
-    ASSERT_TRUE(io_executor);
-    auto* worker_executor =
-        dynamic_cast<folly::CPUThreadPoolExecutor*>(io_executor.get());
-    ASSERT_NE(worker_executor, nullptr);
+    using IO = storage::AsyncFileIO;
+    const auto previous = IO::GetBackend();
+    auto restore_backend = folly::makeGuard([&] { IO::SetBackend(previous); });
+    for (auto backend : {IO::Backend::Pool, IO::Backend::IoUring}) {
+        IO::SetBackend(backend);
+        const bool native = IO::GetInstance(backend).UsingIoUring();
+        SCOPED_TRACE(native);
+        auto use_mmap = GetParam();
+        auto& pool = storage::LocalFileIOPool::GetInstance();
+        pool.Configure(1);
+        auto io_executor = pool.GetExecutor();
+        ASSERT_TRUE(io_executor);
+        auto* worker_executor =
+            dynamic_cast<folly::CPUThreadPoolExecutor*>(io_executor.get());
+        ASSERT_NE(worker_executor, nullptr);
 
-    auto blocker_started_promise = std::make_shared<std::promise<void>>();
-    auto blocker_started = blocker_started_promise->get_future();
-    auto release_blocker_promise = std::make_shared<std::promise<void>>();
-    auto release_blocker = release_blocker_promise->get_future().share();
-    io_executor->add([blocker_started_promise, release_blocker]() {
-        blocker_started_promise->set_value();
-        release_blocker.wait();
-    });
-    if (blocker_started.wait_for(std::chrono::seconds(5)) !=
-        std::future_status::ready) {
-        release_blocker_promise->set_value();
-        FAIL() << "local file I/O blocker did not start";
-    }
-
-    auto translator = MakeTranslator(0, use_mmap, true);
-    std::vector<cachinglayer::cid_t> cids{0};
-    using CellResult =
-        std::pair<cachinglayer::cid_t, std::unique_ptr<GroupChunk>>;
-    folly::CPUThreadPoolExecutor caller(1);
-    std::future<std::vector<CellResult>> load;
-    bool blocker_released = false;
-    auto release_guard = folly::makeGuard([&]() {
-        if (!blocker_released) {
+        auto blocker_started_promise = std::make_shared<std::promise<void>>();
+        auto blocker_started = blocker_started_promise->get_future();
+        auto release_blocker_promise = std::make_shared<std::promise<void>>();
+        auto release_blocker = release_blocker_promise->get_future().share();
+        io_executor->add([blocker_started_promise, release_blocker]() {
+            blocker_started_promise->set_value();
+            release_blocker.wait();
+        });
+        if (blocker_started.wait_for(std::chrono::seconds(5)) !=
+            std::future_status::ready) {
             release_blocker_promise->set_value();
+            FAIL() << "local file I/O blocker did not start";
         }
-    });
-    load = std::async(std::launch::async, [&translator, &cids, &caller]() {
-        return folly::coro::blockingWait(folly::coro::co_withExecutor(
-            &caller, translator->get_cells_async(nullptr, cids)));
-    });
 
-    if (use_mmap) {
-        auto deadline =
-            std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        while (worker_executor->getPendingTaskCount() == 0 &&
-               load.wait_for(std::chrono::milliseconds(0)) !=
-                   std::future_status::ready &&
-               std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        auto translator = MakeTranslator(0, use_mmap, true);
+        std::vector<cachinglayer::cid_t> cids{0};
+        using CellResult =
+            std::pair<cachinglayer::cid_t, std::unique_ptr<GroupChunk>>;
+        folly::CPUThreadPoolExecutor caller(1);
+        std::future<std::vector<CellResult>> load;
+        bool blocker_released = false;
+        auto release_guard = folly::makeGuard([&]() {
+            if (!blocker_released) {
+                release_blocker_promise->set_value();
+            }
+        });
+        load = std::async(std::launch::async, [&translator, &cids, &caller]() {
+            return folly::coro::blockingWait(folly::coro::co_withExecutor(
+                &caller, translator->get_cells_async(nullptr, cids)));
+        });
+
+        if (use_mmap && !native) {
+            auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (worker_executor->getPendingTaskCount() == 0 &&
+                   load.wait_for(std::chrono::milliseconds(0)) !=
+                       std::future_status::ready &&
+                   std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            EXPECT_GT(worker_executor->getPendingTaskCount(), 0);
+            auto progress = std::make_shared<std::promise<void>>();
+            auto progressed = progress->get_future();
+            caller.add([progress] { progress->set_value(); });
+            EXPECT_EQ(progressed.wait_for(std::chrono::seconds(2)),
+                      std::future_status::ready)
+                << "the translator must release its caller while local I/O "
+                   "waits";
+            EXPECT_EQ(load.wait_for(std::chrono::milliseconds(0)),
+                      std::future_status::timeout);
+        } else {
+            EXPECT_EQ(load.wait_for(std::chrono::seconds(5)),
+                      std::future_status::ready);
+            EXPECT_EQ(worker_executor->getPendingTaskCount(), 0);
         }
-        EXPECT_GT(worker_executor->getPendingTaskCount(), 0);
-        auto progress = std::make_shared<std::promise<void>>();
-        auto progressed = progress->get_future();
-        caller.add([progress] { progress->set_value(); });
-        EXPECT_EQ(progressed.wait_for(std::chrono::seconds(2)),
-                  std::future_status::ready)
-            << "the translator must release its caller while local I/O waits";
-        EXPECT_EQ(load.wait_for(std::chrono::milliseconds(0)),
-                  std::future_status::timeout);
-    } else {
-        EXPECT_EQ(load.wait_for(std::chrono::seconds(5)),
-                  std::future_status::ready);
-        EXPECT_EQ(worker_executor->getPendingTaskCount(), 0);
+
+        release_blocker_promise->set_value();
+        blocker_released = true;
+        release_guard.dismiss();
+        auto cells = load.get();
+        ASSERT_EQ(cells.size(), 1);
+        EXPECT_EQ(cells.front().first, cids.front());
     }
-
-    release_blocker_promise->set_value();
-    blocker_released = true;
-    release_guard.dismiss();
-    auto cells = load.get();
-    ASSERT_EQ(cells.size(), 1);
-    EXPECT_EQ(cells.front().first, cids.front());
 }
 
 TEST_P(ManifestGroupTranslatorTest, CapturesAsyncRolloutAtConstruction) {

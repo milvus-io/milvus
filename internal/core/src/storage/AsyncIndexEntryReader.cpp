@@ -410,80 +410,6 @@ FinalizeEntry(EntryState& state) {
     }
 }
 
-folly::coro::Task<void>
-PrepareFileTargetAsync(const FileEntryTarget* target,
-                       proto::common::LoadPriority priority,
-                       folly::CancellationToken cancellation_token) {
-    ThrowIfCancelled(cancellation_token,
-                     "AsyncIndexEntryReader::PrepareTarget");
-    AssertInfo(target != nullptr && target->staging != nullptr,
-               "File Entry staging descriptor is null");
-    auto& staging = *target->staging;
-    AssertInfo(!staging.path.empty(), "File Entry staging path is empty");
-    AssertInfo(target->offset <= staging.file_size &&
-                   target->bytes <= staging.file_size - target->offset,
-               "File Entry target [{}, {}) exceeds staging file '{}' size {}",
-               target->offset,
-               target->offset + target->bytes,
-               staging.path,
-               staging.file_size);
-    if (staging.Prepared()) {
-        co_return;
-    }
-    auto parent = std::filesystem::path(staging.path).parent_path();
-    if (!parent.empty()) {
-        std::error_code error;
-        std::filesystem::create_directories(parent, error);
-        if (error) {
-            ThrowInfo(ErrorCode::FileCreateFailed,
-                      "Failed to create index directory '{}': {}",
-                      parent.string(),
-                      error.message());
-        }
-    }
-    staging.Prepare(io::GetPriorityFromLoadPriority(priority));
-    co_return;
-}
-
-folly::coro::Task<void>
-PrepareTargetsAsync(const std::vector<EntryLoadPlan>& entries,
-                    proto::common::LoadPriority priority,
-                    folly::CancellationToken cancellation_token) {
-    for (auto& entry : entries) {
-        auto* target = std::get_if<FileEntryTarget>(&entry.target);
-        if (target == nullptr ||
-            (target->staging != nullptr && target->staging->Prepared())) {
-            continue;
-        }
-        ThrowIfCancelled(cancellation_token,
-                         "AsyncIndexEntryReader::PrepareTarget");
-        co_await folly::coro::co_withExecutor(
-            ResolveLoadExecutor(
-                LocalFileIOPool::GetInstance().GetExecutor(),
-                ResolveLoadSchedulingPriority(
-                    co_await folly::coro::co_current_executor, priority),
-                GetLoadSequence(co_await folly::coro::co_current_executor)),
-            PrepareFileTargetAsync(target, priority, cancellation_token));
-        ThrowIfCancelled(cancellation_token,
-                         "AsyncIndexEntryReader::PrepareTarget");
-    }
-}
-
-// Runs after all slice writers have joined, on the local-file executor.
-folly::coro::Task<void>
-FinishFileTargetsAsync(
-    const std::vector<std::shared_ptr<IndexFileTarget>>& targets,
-    folly::CancellationToken cancellation_token) {
-    ThrowIfCancelled(cancellation_token,
-                     "AsyncIndexEntryReader::FinishTargets");
-    for (const auto& target : targets) {
-        AssertInfo(target != nullptr && target->Prepared(),
-                   "Materialized file target is not prepared");
-        target->Finish();
-    }
-    co_return;
-}
-
 std::optional<std::pair<size_t, size_t>>
 NextRoundRobinSlice(const std::vector<std::shared_ptr<EntryState>>& states,
                     std::vector<size_t>& next_slices,
@@ -519,15 +445,17 @@ AsyncIndexEntryReader::ReadEntriesAsyncImpl(
     ThrowIfCancelled(operation_cancellation_token,
                      "AsyncIndexEntryReader::PlanValidation");
     ValidatePlan(Directory(), entries);
-    auto work_executor = ResolveLoadExecutor(
-        {},
-        ResolveLoadSchedulingPriority(co_await folly::coro::co_current_executor,
-                                      priority),
-        GetLoadSequence(co_await folly::coro::co_current_executor));
+    const auto order = GetLoadOrder(
+        co_await folly::coro::co_current_executor, nullptr, priority);
+    auto work_executor =
+        ResolveLoadExecutor({}, order.priority, order.sequence);
     AssertInfo(static_cast<bool>(work_executor),
                "Shared LoadExecutor is unavailable");
-    co_await PrepareTargetsAsync(
-        entries, priority, operation_cancellation_token);
+    for (const auto& target : cleanup_targets) {
+        co_await target->PrepareAsync(priority, operation_cancellation_token);
+        ThrowIfCancelled(operation_cancellation_token,
+                         "AsyncIndexEntryReader::PrepareTarget");
+    }
 
     std::vector<std::shared_ptr<EntryState>> states;
     states.reserve(entries.size());
@@ -544,8 +472,6 @@ AsyncIndexEntryReader::ReadEntriesAsyncImpl(
     auto effective_cancellation_token = folly::cancellation_token_merge(
         operation_cancellation_token, failure_state->Token());
     auto& budget = LoadAdmissionController::GetInstance();
-    auto budget_priority =
-        ResolveLoadSchedulingPriority(work_executor.get(), priority);
     // This closure stays alive until every slice has joined below.
     auto read_slice = [this, priority](
                           std::shared_ptr<EntryState> state,
@@ -595,15 +521,11 @@ AsyncIndexEntryReader::ReadEntriesAsyncImpl(
             state->slice_crcs[slice_index] = RangeCrc{
                 Crc32cValue(target.data(), target.size()), target.size()};
             if (file != nullptr) {
-                co_await RunLocalFileIOAsync(
-                    [&] {
-                        ThrowIfCancelled(cancellation_token,
-                                         "AsyncIndexEntryReader::WriteSlice");
-                        file->staging->WriteAt(file->offset + slice.offset,
-                                               buffer.data(),
-                                               buffer.size());
-                    },
-                    priority);
+                co_await file->staging->WriteAtAsync(
+                    file->offset + slice.offset,
+                    buffer.data(),
+                    buffer.size(),
+                    cancellation_token);
             }
 
             auto remaining =
@@ -639,11 +561,11 @@ AsyncIndexEntryReader::ReadEntriesAsyncImpl(
         auto [entry_index, slice_index] = *next;
         const auto& slice = states[entry_index]->slices[slice_index];
         try {
-            auto lease = co_await budget.AcquireAsync(
-                {slice.admission_bytes, 1},
-                budget_priority,
-                effective_cancellation_token,
-                GetLoadSequence(work_executor.get()));
+            auto lease =
+                co_await budget.AcquireAsync({slice.admission_bytes, 1},
+                                             order.priority,
+                                             effective_cancellation_token,
+                                             order.sequence);
             if (failure_state->FirstError() != nullptr) {
                 break;
             }
@@ -684,15 +606,8 @@ AsyncIndexEntryReader::ReadEntriesAsyncImpl(
     if (auto error = failure_state->FirstError()) {
         std::rethrow_exception(error);
     }
-    if (!cleanup_targets.empty()) {
-        co_await folly::coro::co_withExecutor(
-            ResolveLoadExecutor(
-                LocalFileIOPool::GetInstance().GetExecutor(),
-                ResolveLoadSchedulingPriority(
-                    co_await folly::coro::co_current_executor, priority),
-                GetLoadSequence(co_await folly::coro::co_current_executor)),
-            FinishFileTargetsAsync(cleanup_targets,
-                                   operation_cancellation_token));
+    for (const auto& target : cleanup_targets) {
+        co_await target->FinishAsync(priority, operation_cancellation_token);
     }
     co_return;
 }
@@ -712,7 +627,7 @@ AsyncIndexEntryReader::ReadEntriesAsync(
         failure = std::current_exception();
     }
     if (!cleanup_targets.empty()) {
-        co_await RunLocalFileIOAsync(
+        co_await RunLocalFileWriteAsync(
             [&] { CleanupUncommittedFileTargets(cleanup_targets); }, priority);
     }
     std::rethrow_exception(failure);

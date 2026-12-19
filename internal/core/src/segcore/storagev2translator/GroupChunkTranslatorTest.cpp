@@ -14,6 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "common/ChunkWritePlan.h"
 #include <arrow/api.h>
 #include <arrow/record_batch.h>
 #include <parquet/properties.h>
@@ -541,7 +542,12 @@ TEST_P(GroupChunkTranslatorTest, TestWithMmap) {
                   : cachinglayer::ResourceUsage{expected_batch_bytes, 0}));
     // This schema contains ARRAY fields, whose memory scratch is doubled.
     const cachinglayer::ResourceUsage expected_overhead{
-        2 * expected_batch_bytes, use_mmap ? expected_batch_bytes : 0};
+        2 * expected_batch_bytes +
+            (use_mmap
+                 ? static_cast<int64_t>(estimate_cids.size()) *
+                       static_cast<int64_t>(ChunkWritePlan::kMaxBufferBytes)
+                 : 0),
+        use_mmap ? expected_batch_bytes : 0};
     EXPECT_EQ(batch.private_overhead + batch.shared_overhead,
               expected_overhead);
     EXPECT_EQ(batch.shared_overhead,

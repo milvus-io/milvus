@@ -53,6 +53,7 @@
 #include "storage/IndexEntryEncryptedLocalWriter.h"
 #include "storage/IndexEntryReader.h"
 #include "storage/AsyncIndexEntryReader.h"
+#include "storage/AsyncFileIO.h"
 #include "index/IndexLoadPlan.h"
 #include "storage/IndexEntryFormat.h"
 #include "storage/LoadScheduling.h"
@@ -1274,6 +1275,11 @@ TEST_F(AsyncIndexEntryReaderTest, ReadEntriesAcceptsDisjointAndEmptyTargets) {
 
 TEST_F(AsyncIndexEntryReaderTest,
        FileSliceHoldsAdmissionUntilQueuedWriteCompletes) {
+    // This test stalls pwrite by occupying the only local-file worker.
+    const auto old_backend = AsyncFileIO::GetBackend();
+    AsyncFileIO::SetBackend(AsyncFileIO::Backend::Pool);
+    auto restore_backend =
+        folly::makeGuard([&] { AsyncFileIO::SetBackend(old_backend); });
     const auto data = GeneratePattern(kStreamSliceAlignment);
     milvus::test::ScopedLoadTransientBudget budget_guard(
         2 * data.size() + 2 * FileWriter::ALIGNMENT_MASK);
@@ -1465,7 +1471,86 @@ TEST_F(AsyncIndexEntryReaderTest,
     EXPECT_FALSE(std::filesystem::exists(staging_path));
 }
 
+TEST_F(AsyncIndexEntryReaderTest, NativeMmapBypassesBusyLocalFilePool) {
+    const auto backend = AsyncFileIO::Backend::IoUring;
+    if (!AsyncFileIO::GetInstance(backend).UsingIoUring())
+        GTEST_SKIP();
+    milvus::test::ScopedLoadTransientBudget budget(0);
+    auto& pool = LocalFileIOPool::GetInstance();
+    const auto previous = AsyncFileIO::GetBackend();
+    pool.Configure(1);
+    auto restore = folly::makeGuard([&] {
+        AsyncFileIO::SetBackend(previous);
+        pool.Configure(0);
+    });
+    const auto file_path = kV3FilePath + "_native_mmap";
+    const auto path = GetRootPath() + "/native_mmap/payload";
+    const auto data = GeneratePattern(kStreamSliceAlignment);
+    {
+        IndexEntryDirectStreamWriter writer(CreateOutputStream(file_path));
+        writer.WriteEntry("data", data.data(), data.size());
+        writer.Finish();
+    }
+    enum class Outcome { Success, Corrupt, Cancelled };
+    for (auto outcome :
+         {Outcome::Success, Outcome::Corrupt, Outcome::Cancelled}) {
+        SCOPED_TRACE(static_cast<int>(outcome));
+        AsyncFileIO::SetBackend(backend);
+        milvus::test::ControlledDirectReadFile* source = nullptr;
+        auto reader = milvus::test::OpenDirectIndexEntryReader(
+            ReadLocalFileBytes(GetRootPath() + "/" + file_path), &source);
+        if (outcome == Outcome::Corrupt) {
+            source->CorruptRemoteByte(std::get<PlainEntrySource>(
+                                          reader->Directory().At("data").source)
+                                          .remote_offset +
+                                      7);
+        }
+        source->SetAutoComplete(false);
+        auto file = std::make_shared<IndexFileTarget>(path, data.size(), false);
+        std::vector<EntryLoadPlan> entries{
+            {"data", FileEntryTarget{file, 0, data.size()}}};
+        folly::CancellationSource cancellation;
+        LocalFileIOBlocker blocker;
+        auto load = std::async(std::launch::async, [&] {
+            return folly::coro::blockingWait(
+                ReadEntriesForTest(*reader,
+                                   std::move(entries),
+                                   milvus::proto::common::HIGH,
+                                   cancellation.getToken()));
+        });
+        auto drain = folly::makeGuard([&] {
+            blocker.Release();
+            source->SetAutoComplete(true);
+            if (!source->DirectReadCalls().empty())
+                source->Complete(0);
+        });
+        ASSERT_TRUE(source->WaitForCallCount(1));
+        if (outcome == Outcome::Success) {
+            // The open file must keep using the ring after a config switch.
+            AsyncFileIO::SetBackend(AsyncFileIO::Backend::Pool);
+        } else if (outcome == Outcome::Cancelled) {
+            cancellation.requestCancellation();
+        }
+        source->Complete(0);
+        EXPECT_EQ(load.wait_for(std::chrono::seconds(5)),
+                  std::future_status::ready);
+        blocker.Release();
+        drain.dismiss();
+        if (outcome == Outcome::Success) {
+            auto plan = load.get();
+            EXPECT_EQ(ReadLocalFileBytes(path), data);
+        } else {
+            EXPECT_THROW((void)load.get(), milvus::SegcoreError);
+        }
+        EXPECT_FALSE(std::filesystem::exists(path));
+    }
+}
+
 TEST_F(AsyncIndexEntryReaderTest, ReadEntriesCancelsQueuedMmapPreparation) {
+    const auto previous = AsyncFileIO::GetBackend();
+    auto restore_backend =
+        folly::makeGuard([&] { AsyncFileIO::SetBackend(previous); });
+    AsyncFileIO::SetBackend(AsyncFileIO::Backend::Pool);
     milvus::test::ScopedLoadTransientBudget budget(/*capacity_bytes=*/0);
     auto& pool = LocalFileIOPool::GetInstance();
     pool.Configure(1);
@@ -1514,6 +1599,10 @@ TEST_F(AsyncIndexEntryReaderTest, ReadEntriesCancelsQueuedMmapPreparation) {
 
 TEST_F(AsyncIndexEntryReaderTest,
        ReadEntriesFinishesAndCleansMmapOnLocalFileIOPool) {
+    const auto previous = AsyncFileIO::GetBackend();
+    auto restore_backend =
+        folly::makeGuard([&] { AsyncFileIO::SetBackend(previous); });
+    AsyncFileIO::SetBackend(AsyncFileIO::Backend::Pool);
     milvus::test::ScopedLoadTransientBudget budget(/*capacity_bytes=*/0);
     auto& pool = LocalFileIOPool::GetInstance();
     pool.Configure(1);

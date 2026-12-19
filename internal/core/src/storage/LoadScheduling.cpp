@@ -567,6 +567,24 @@ ExecutorPriority(LoadSchedulingPriority priority) noexcept {
 
 }  // namespace
 
+std::array<size_t, 3>
+GetLoadSchedulingWeights() {
+    auto& state = GetSchedulingState();
+    std::lock_guard lock(state.snapshot_mutex);
+    return state.weights;
+}
+
+LoadOrder
+GetLoadOrder(const folly::Executor* executor,
+             const OpContext* ctx,
+             proto::common::LoadPriority priority) noexcept {
+    return {ctx && ctx->runtime_load_priority == kUrgentRuntimeLoadPriority
+                ? LoadSchedulingPriority::Urgent
+                : ResolveLoadSchedulingPriority(executor, priority),
+            ctx && ctx->sequence_id != 0 ? ctx->sequence_id
+                                         : GetLoadSequence(executor)};
+}
+
 void
 SetLoadSequenceQueueEnabled(bool enabled) {
     auto& state = GetSchedulingState();
@@ -669,12 +687,9 @@ folly::Executor::KeepAlive<>
 ResolveLoadExecutor(folly::Executor::KeepAlive<> executor,
                     const OpContext* ctx,
                     milvus::proto::common::LoadPriority load_priority) {
-    const auto priority =
-        ctx && ctx->runtime_load_priority == kUrgentRuntimeLoadPriority
-            ? LoadSchedulingPriority::Urgent
-            : ResolveLoadSchedulingPriority(executor.get(), load_priority);
+    const auto order = GetLoadOrder(executor.get(), ctx, load_priority);
     return ResolveLoadExecutor(
-        std::move(executor), priority, ctx ? ctx->sequence_id : 0);
+        std::move(executor), order.priority, order.sequence);
 }
 
 LoadSchedulingPriority

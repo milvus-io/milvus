@@ -29,6 +29,7 @@
 #include "common/Types.h"
 #include "common/GroupChunk.h"
 #include "segcore/InsertRecord.h"
+#include "segcore/memory_planner.h"
 #include "segcore/storagev2translator/GroupCTMeta.h"
 
 namespace milvus::segcore::storagev2translator {
@@ -114,10 +115,11 @@ class GroupChunkTranslator
     std::unique_ptr<milvus::GroupChunk>
     load_group_chunk(const std::vector<std::shared_ptr<arrow::Table>>& tables,
                      const milvus::cachinglayer::cid_t cid,
-                     milvus::proto::common::LoadPriority priority);
+                     milvus::proto::common::LoadPriority priority,
+                     const ChunkWriteContext& context);
 
-    int64_t
-    loading_overhead_bytes(int64_t cell_size) const;
+    CellSpec
+    cell_spec(int64_t cid) const;
 
     int64_t segment_id_;
     GroupChunkType group_chunk_type_{GroupChunkType::DEFAULT};
@@ -135,6 +137,7 @@ class GroupChunkTranslator
     bool use_mmap_;
     bool mmap_populate_;
     bool has_array_field_{false};
+    MmapWriteScratch write_scratch_;
     MmapChunkWritebackMode writeback_mode_;
     milvus::proto::common::LoadPriority load_priority_{
         milvus::proto::common::LoadPriority::HIGH};

@@ -10,12 +10,16 @@
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
 #include "common/ChunkWriter.h"
+#include "folly/coro/BlockingWait.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
+#include <ranges>
+#include <span>
 #include <string>
-#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -23,6 +27,8 @@
 #include "arrow/array/array_binary.h"
 #include "arrow/array/array_nested.h"
 #include "arrow/record_batch.h"
+#include "arrow/util/bitmap_ops.h"
+#include "arrow/util/bit_util.h"
 #include "arrow/result.h"
 #include "common/Array.h"
 #include "common/ColumnarArrayChunk.h"
@@ -39,6 +45,71 @@
 #include "storage/StatusToErrorCode.h"
 
 namespace milvus {
+
+void
+ChunkBitmap::Append(const arrow::Array& array, size_t start, size_t count) {
+    if (!count)
+        return;
+    const auto* bits = array.null_bitmap_data();
+    start += array.offset();
+    const auto end = (ranges_.empty() ? 0 : ranges_.back().end) + count;
+    if (!ranges_.empty() && ranges_.back().bits == bits &&
+        ranges_.back().source_end == start) {
+        ranges_.back().source_end += count;
+        ranges_.back().end = end;
+    } else {
+        ranges_.push_back({bits, start + count, end});
+    }
+}
+
+void
+ChunkBitmap::Copy(size_t offset, std::span<uint8_t> output) const {
+    std::memset(output.data(), padding_, output.size());
+    const auto begin = offset * 8;
+    const auto end = std::min(begin + output.size() * 8, ranges_.back().end);
+    auto range = std::ranges::upper_bound(ranges_, begin, {}, &Range::end);
+    for (auto pos = begin; pos < end; ++range) {
+        const auto count = std::min(end, range->end) - pos;
+        if (range->bits) {
+            arrow::internal::CopyBitmap(range->bits,
+                                        range->source_end - (range->end - pos),
+                                        count,
+                                        output.data(),
+                                        pos - begin);
+        } else {
+            arrow::bit_util::SetBitsTo(output.data(), pos - begin, count, true);
+        }
+        pos += count;
+    }
+}
+
+void
+ChunkBitmap::Write(ChunkTarget& target, uint8_t padding) {
+    if (ranges_.empty())
+        return;
+    padding_ = padding;
+    const auto bytes = (ranges_.back().end + 7) / 8;
+    if (auto* file = dynamic_cast<MmapChunkTarget*>(&target)) {
+        file->CheckWrite(bytes);
+        file->plan_->AppendBitmap(*this, bytes);
+    } else {
+        std::vector<uint8_t> bitmap(bytes);
+        Copy(0, bitmap);
+        target.write(bitmap.data(), bytes);
+    }
+}
+
+void
+ChunkWriterBase::WriteValidity(const arrow::ArrayVector& arrays,
+                               ChunkTarget& target) {
+    if (!nullable_)
+        return;
+    validity_ = {};
+    for (const auto& array : arrays)
+        validity_.Append(*array, 0, array->length());
+    validity_.Write(target, 0xff);
+}
+
 namespace {
 
 size_t
@@ -113,14 +184,13 @@ WriteBinaryLikePayload(
     const std::vector<std::pair<const uint8_t*, size_t>>& payload_segments,
     const std::shared_ptr<ChunkTarget>& target,
     size_t padding_size) {
-    target->write(offsets.data(), offsets.size() * sizeof(uint32_t));
+    target->write_view(offsets.data(), offsets.size() * sizeof(uint32_t));
 
     for (const auto& segment : payload_segments) {
-        target->write(segment.first, segment.second);
+        target->write_view(segment.first, segment.second);
     }
 
-    char padding[simdjson::SIMDJSON_PADDING] = {};
-    target->write(padding, padding_size);
+    target->write_zeros(padding_size);
 }
 
 }  // namespace
@@ -145,20 +215,10 @@ void
 StringChunkWriter::write_to_target(const arrow::ArrayVector& array_vec,
                                    const std::shared_ptr<ChunkTarget>& target) {
     // chunk layout: null bitmap, offsets[row_nums_+1], str1..strN, padding
-    if (nullable_) {
-        std::vector<std::tuple<const uint8_t*, int64_t, int64_t>> null_bitmaps;
-        null_bitmaps.reserve(array_vec.size());
-        for (const auto& data : array_vec) {
-            null_bitmaps.emplace_back(
-                data->null_bitmap_data(), data->length(), data->offset());
-        }
-        write_null_bit_maps(null_bitmaps, target);
-    }
+    WriteValidity(array_vec, *target);
 
     WriteBinaryLikePayload(
         offsets_, payload_segments_, target, MMAP_STRING_PADDING);
-    offsets_.clear();
-    payload_segments_.clear();
 }
 
 std::pair<size_t, size_t>
@@ -181,20 +241,10 @@ void
 JSONChunkWriter::write_to_target(const arrow::ArrayVector& array_vec,
                                  const std::shared_ptr<ChunkTarget>& target) {
     // chunk layout: null bitmap, offsets[row_nums_+1], json1..jsonN, padding
-    if (nullable_) {
-        std::vector<std::tuple<const uint8_t*, int64_t, int64_t>> null_bitmaps;
-        null_bitmaps.reserve(array_vec.size());
-        for (const auto& data : array_vec) {
-            null_bitmaps.emplace_back(
-                data->null_bitmap_data(), data->length(), data->offset());
-        }
-        write_null_bit_maps(null_bitmaps, target);
-    }
+    WriteValidity(array_vec, *target);
 
     WriteBinaryLikePayload(
         offsets_, payload_segments_, target, simdjson::SIMDJSON_PADDING);
-    offsets_.clear();
-    payload_segments_.clear();
 }
 
 std::pair<size_t, size_t>
@@ -216,20 +266,10 @@ GeometryChunkWriter::write_to_target(
     const arrow::ArrayVector& array_vec,
     const std::shared_ptr<ChunkTarget>& target) {
     // chunk layout: null bitmap, offsets, wkb strings, padding
-    if (nullable_) {
-        std::vector<std::tuple<const uint8_t*, int64_t, int64_t>> null_bitmaps;
-        null_bitmaps.reserve(array_vec.size());
-        for (const auto& data : array_vec) {
-            null_bitmaps.emplace_back(
-                data->null_bitmap_data(), data->length(), data->offset());
-        }
-        write_null_bit_maps(null_bitmaps, target);
-    }
+    WriteValidity(array_vec, *target);
 
     WriteBinaryLikePayload(
         offsets_, payload_segments_, target, MMAP_GEOMETRY_PADDING);
-    offsets_.clear();
-    payload_segments_.clear();
 }
 
 std::pair<size_t, size_t>
@@ -245,12 +285,12 @@ ArrayChunkWriter::calculate_size(const arrow::ArrayVector& array_vec) {
         row_nums_ += data->length();
     }
 
+    const size_t header_entries = row_nums_ * 2 + 1;
     cached_arrays_.clear();
     cached_arrays_.reserve(row_nums_);
     header_.clear();
-    header_.reserve(row_nums_ * 2 + 1);
+    header_.reserve(header_entries);
 
-    const int header_entries = row_nums_ * 2 + 1;
     const size_t null_bitmap_bytes = nullable_ ? (row_nums_ + 7) / 8 : 0;
     size_t cursor = null_bitmap_bytes + sizeof(uint32_t) * header_entries;
 
@@ -274,6 +314,9 @@ ArrayChunkWriter::calculate_size(const arrow::ArrayVector& array_vec) {
             cursor += arr.byte_size();
         }
     }
+    AssertInfo(cursor <= std::numeric_limits<uint32_t>::max(),
+               "Array chunk payload end exceeds 32-bit offsets: {}",
+               cursor);
     header_.push_back(static_cast<uint32_t>(cursor));  // off_N (sentinel)
 
     size_t size = cursor + MMAP_ARRAY_PADDING;
@@ -285,34 +328,60 @@ ArrayChunkWriter::write_to_target(const arrow::ArrayVector& array_vec,
                                   const std::shared_ptr<ChunkTarget>& target) {
     const bool is_string = IsStringDataType(element_type_);
 
-    if (nullable_) {
-        std::vector<std::tuple<const uint8_t*, int64_t, int64_t>> null_bitmaps;
-        null_bitmaps.reserve(array_vec.size());
-        for (const auto& data : array_vec) {
-            null_bitmaps.emplace_back(
-                data->null_bitmap_data(), data->length(), data->offset());
-        }
-        write_null_bit_maps(null_bitmaps, target);
-    }
+    WriteValidity(array_vec, *target);
 
     // Header: interleaved [off0, len0, off1, len1, ..., offN-1, lenN-1, offN]
-    target->write(header_.data(), header_.size() * sizeof(uint32_t));
+    target->write_view(header_.data(), header_.size() * sizeof(uint32_t));
 
-    for (auto& arr : cached_arrays_) {
-        if (is_string) {
-            target->write(arr.get_offsets_data(),
-                          arr.length() * sizeof(uint32_t));
+    if (auto* mmap_target = dynamic_cast<MmapChunkTarget*>(target.get())) {
+        mmap_target->write_array_payload(*this,
+                                         header_.back() - header_.front());
+    } else {
+        for (const auto& arr : cached_arrays_) {
+            if (is_string) {
+                target->write_view(arr.get_offsets_data(),
+                                   arr.length() * sizeof(uint32_t));
+            }
+            target->write_view(arr.data(), arr.byte_size());
         }
-        target->write(arr.data(), arr.byte_size());
     }
 
-    char padding[MMAP_ARRAY_PADDING] = {};
-    target->write(padding, MMAP_ARRAY_PADDING);
+    target->write_zeros(MMAP_ARRAY_PADDING);
+}
 
-    cached_arrays_.clear();
-    cached_arrays_.shrink_to_fit();
-    header_.clear();
-    header_.shrink_to_fit();
+void
+ArrayChunkWriter::CopyPayload(size_t offset, std::span<uint8_t> output) const {
+    const auto position = header_.front() + offset;
+    const auto rows = std::views::iota(size_t{0}, cached_arrays_.size());
+    const auto next_row = std::ranges::upper_bound(
+        rows, position, {}, [this](size_t row) { return header_[2 * row]; });
+    // Several empty rows can share an offset. upper_bound skips all of them.
+    auto row = *(next_row - 1);
+    size_t within = position - header_[2 * row];
+
+    const auto copy_part = [&](const void* data, size_t bytes) {
+        if (within >= bytes) {
+            within -= bytes;
+            return;
+        }
+        const auto count = std::min(bytes - within, output.size());
+        if (count != 0) {
+            std::memcpy(output.data(),
+                        static_cast<const uint8_t*>(data) + within,
+                        count);
+            output = output.subspan(count);
+        }
+        within = 0;
+    };
+    const bool is_string = IsStringDataType(element_type_);
+    for (; !output.empty(); ++row) {
+        const auto& array = cached_arrays_[row];
+        if (is_string) {
+            copy_part(array.get_offsets_data(),
+                      array.length() * sizeof(uint32_t));
+        }
+        copy_part(array.data(), array.byte_size());
+    }
 }
 
 std::pair<size_t, size_t>
@@ -393,27 +462,40 @@ VectorArrayChunkWriter::calculate_size(const arrow::ArrayVector& array_vec) {
     return {total_size, total_rows};
 }
 
+// Only rows from the same Arrow values buffer may form one span.
+static void
+AppendRow(std::vector<std::span<const uint8_t>>& ranges,
+          size_t first,
+          const uint8_t* data,
+          size_t bytes) {
+    if (!bytes)
+        return;
+    if (ranges.size() > first &&
+        ranges.back().data() + ranges.back().size() == data) {
+        ranges.back() = {ranges.back().data(), ranges.back().size() + bytes};
+    } else {
+        ranges.emplace_back(data, bytes);
+    }
+}
+
 void
 VectorArrayChunkWriter::write_to_target(
     const arrow::ArrayVector& array_vec,
     const std::shared_ptr<ChunkTarget>& target) {
-    std::vector<uint32_t> offsets_lens;
+    offsets_lens_.clear();
+    logical_lengths_.clear();
+    element_validity_ = {};
+    auto& offsets_lens = offsets_lens_;
+    auto& logical_lengths = logical_lengths_;
     offsets_lens.reserve(row_nums_ * 2 + 1);
-    std::vector<const uint8_t*> vector_data_ptrs;
-    std::vector<uint32_t> logical_lengths;
-    std::vector<uint8_t> element_validity;
+    std::vector<std::span<const uint8_t>> ranges;
+    ranges.reserve(array_vec.size());
+    if (element_nullable_)
+        logical_lengths.reserve(row_nums_);
     size_t logical_count = 0;
     const auto width = vector_bytes_per_element(element_type_, dim_);
 
-    if (nullable_) {
-        std::vector<std::tuple<const uint8_t*, int64_t, int64_t>> null_bitmaps;
-        null_bitmaps.reserve(array_vec.size());
-        for (const auto& data : array_vec) {
-            null_bitmaps.emplace_back(
-                data->null_bitmap_data(), data->length(), data->offset());
-        }
-        write_null_bit_maps(null_bitmaps, target);
-    }
+    WriteValidity(array_vec, *target);
 
     for (const auto& array_data : array_vec) {
         auto list_array =
@@ -436,6 +518,7 @@ VectorArrayChunkWriter::write_to_target(
                    field_name_,
                    element_nullable_ ? "Binary" : "FixedSizeBinary",
                    array_data->type()->ToString());
+        const auto first = ranges.size();
         for (int64_t i = 0; i < list_array->length(); i++) {
             if (list_array->IsNull(i)) {
                 offsets_lens.push_back(0);
@@ -449,19 +532,20 @@ VectorArrayChunkWriter::write_to_target(
             uint32_t physical_count = 0;
             if (element_nullable_) {
                 logical_lengths.push_back(end_idx - start_idx);
+                element_validity_.Append(
+                    *binary_values, start_idx, end_idx - start_idx);
+                logical_count += end_idx - start_idx;
             }
             for (int32_t j = start_idx; j < end_idx; ++j) {
                 const bool valid = list_array->values()->IsValid(j);
-                if (element_nullable_) {
-                    element_validity.push_back(valid ? 1 : 0);
-                    ++logical_count;
-                }
                 if (valid) {
-                    vector_data_ptrs.push_back(
-                        binary_values != nullptr
-                            ? reinterpret_cast<const uint8_t*>(
-                                  binary_values->GetView(j).data())
-                            : fixed_values->GetValue(j));
+                    AppendRow(ranges,
+                              first,
+                              binary_values != nullptr
+                                  ? reinterpret_cast<const uint8_t*>(
+                                        binary_values->GetView(j).data())
+                                  : fixed_values->GetValue(j),
+                              width);
                     ++physical_count;
                 }
             }
@@ -482,30 +566,20 @@ VectorArrayChunkWriter::write_to_target(
     }
     offsets_lens.push_back(current_offset);
 
-    // Write offset and length arrays
-    for (size_t i = 0; i < offsets_lens.size() - 1; i += 2) {
-        target->write(&offsets_lens[i], sizeof(uint32_t));      // offset
-        target->write(&offsets_lens[i + 1], sizeof(uint32_t));  // length
-    }
-    target->write(&offsets_lens.back(), sizeof(uint32_t));  // final offset
+    target->write_view(offsets_lens.data(),
+                       offsets_lens.size() * sizeof(uint32_t));
 
     if (element_nullable_) {
-        target->write(logical_lengths.data(),
-                      logical_lengths.size() * sizeof(uint32_t));
-        std::vector<uint8_t> bitmap((logical_count + 7) / 8, 0);
-        for (size_t i = 0; i < logical_count; ++i) {
-            if (element_validity[i])
-                bitmap[i >> 3] |= uint8_t{1} << (i & 7);
-        }
-        target->write(bitmap.data(), bitmap.size());
+        target->write_view(logical_lengths.data(),
+                           logical_lengths.size() * sizeof(uint32_t));
+        element_validity_.Write(*target, 0);
     }
 
-    for (const auto* ptr : vector_data_ptrs) {
-        target->write(ptr, width);
+    for (auto range : ranges) {
+        target->write_view(range.data(), range.size());
     }
 
-    char padding[MMAP_ARRAY_PADDING] = {};
-    target->write(padding, MMAP_ARRAY_PADDING);
+    target->write_zeros(MMAP_ARRAY_PADDING);
 }
 
 std::pair<size_t, size_t>
@@ -536,58 +610,33 @@ void
 SparseFloatVectorChunkWriter::write_to_target(
     const arrow::ArrayVector& array_vec,
     const std::shared_ptr<ChunkTarget>& target) {
-    std::vector<std::string_view> strs;
-    strs.reserve(row_nums_);
-    std::vector<std::tuple<const uint8_t*, int64_t, int64_t>> null_bitmaps;
-
+    std::vector<std::span<const uint8_t>> ranges;
+    ranges.reserve(array_vec.size());
+    offsets_.clear();
+    auto& offsets = offsets_;
+    offsets.reserve(row_nums_ + 1);
+    uint64_t offset = (nullable_ ? (row_nums_ + 7) / 8 : 0) +
+                      sizeof(uint64_t) * (row_nums_ + 1);
     for (const auto& data : array_vec) {
+        const auto first = ranges.size();
         auto array = std::dynamic_pointer_cast<arrow::BinaryArray>(data);
         for (int64_t i = 0; i < array->length(); ++i) {
+            offsets.push_back(offset);
             if (!nullable_ || !array->IsNull(i)) {
-                auto str = array->GetView(i);
-                strs.emplace_back(str);
+                const auto row = array->GetView(i);
+                AppendRow(ranges,
+                          first,
+                          reinterpret_cast<const uint8_t*>(row.data()),
+                          row.size());
+                offset += row.size();
             }
         }
-        if (nullable_) {
-            null_bitmaps.emplace_back(
-                data->null_bitmap_data(), data->length(), data->offset());
-        }
     }
-
-    write_null_bit_maps(null_bitmaps, target);
-
-    const int offset_num = row_nums_ + 1;
-    const uint64_t null_bitmap_bytes =
-        nullable_ ? static_cast<uint64_t>((row_nums_ + 7) / 8) : 0;
-    uint64_t offset_start_pos =
-        null_bitmap_bytes + sizeof(uint64_t) * offset_num;
-    std::vector<uint64_t> offsets;
-    offsets.reserve(offset_num);
-
-    if (nullable_) {
-        size_t str_idx = 0;
-        for (const auto& data : array_vec) {
-            auto array = std::dynamic_pointer_cast<arrow::BinaryArray>(data);
-            for (int i = 0; i < array->length(); i++) {
-                offsets.push_back(offset_start_pos);
-                if (!array->IsNull(i)) {
-                    offset_start_pos += strs[str_idx].size();
-                    str_idx++;
-                }
-            }
-        }
-    } else {
-        for (const auto& str : strs) {
-            offsets.push_back(offset_start_pos);
-            offset_start_pos += str.size();
-        }
-    }
-    offsets.push_back(offset_start_pos);
-
-    target->write(offsets.data(), offsets.size() * sizeof(uint64_t));
-
-    for (const auto& str : strs) {
-        target->write(str.data(), str.size());
+    offsets.push_back(offset);
+    WriteValidity(array_vec, *target);
+    target->write_view(offsets.data(), offsets.size() * sizeof(uint64_t));
+    for (auto range : ranges) {
+        target->write_view(range.data(), range.size());
     }
 }
 
@@ -856,49 +905,116 @@ make_chunk(const FieldMeta& field_meta,
     }
 }
 
+namespace {
+// The writer borrows Arrow data until serialization. File targets retain it
+// through completion of the positioned writes.
+struct ChunkColumn {
+    std::shared_ptr<ChunkWriterBase> writer;
+    size_t offset;
+    size_t size;
+};
+
+size_t
+AlignedChunkSize(size_t size) {
+    return (size + ChunkTarget::ALIGNED_SIZE - 1) &
+           ~(ChunkTarget::ALIGNED_SIZE - 1);
+}
+
+// Borrows a single stack column or a group until materialization completes.
+// Each column keeps its raw size while the mapping covers the aligned layout.
+struct ChunkLayout {
+    std::span<ChunkColumn> columns;
+    std::span<const arrow::ArrayVector> arrays;
+    size_t capacity;
+    size_t rows;
+    std::span<const FieldId> field_ids{};
+
+    void
+    Serialize(const std::shared_ptr<ChunkTarget>& target) const {
+        for (size_t i = 0; i < columns.size(); ++i) {
+            auto& [writer, offset, size] = columns[i];
+            writer->write_to_target(arrays[i], target);
+            target->keep_alive(std::move(writer));
+            const auto written = target->tell() - offset;
+            if (field_ids.empty()) {
+                AssertInfo(
+                    written == size,
+                    "Chunk serialized size {} does not match planned size {}",
+                    written,
+                    size);
+            } else if (written != size) {
+                ThrowInfo(DataTypeInvalid,
+                          "The written size {} of field {} does not match the "
+                          "expected size {}",
+                          written,
+                          field_ids[i].get(),
+                          size);
+            }
+            // Consecutive columns start on page boundaries. Standalone
+            // targets already zero the unused tail of the mapping.
+            if (!field_ids.empty()) {
+                target->write_zeros(AlignedChunkSize(size) - size);
+            }
+        }
+    }
+
+    ChunkBuffer
+    InMemory(bool populate) const {
+        auto target = std::make_shared<MemChunkTarget>(capacity, populate);
+        Serialize(target);
+        return TakeBuffer(*target, target->release(), "");
+    }
+
+    folly::coro::Task<ChunkBuffer>
+    InFile(bool populate,
+           const std::string& path,
+           proto::common::LoadPriority priority,
+           MmapChunkWritebackMode writeback,
+           const ChunkWriteContext& context) const {
+        auto target = co_await MmapChunkTarget::CreateAsync(
+            path,
+            populate,
+            capacity,
+            storage::io::GetPriorityFromLoadPriority(priority),
+            writeback,
+            context);
+        Serialize(target);
+        auto* data = co_await target->releaseAsync();
+        co_return TakeBuffer(*target, data, path);
+    }
+
+ private:
+    // Keep fallback cleanup armed if allocating the guard fails.
+    ChunkBuffer
+    TakeBuffer(auto& target, char* data, const std::string& path) const {
+        auto guard = std::make_shared<ChunkMmapGuard>(data, capacity, path);
+        target.TransferOwnership();
+        return {data, capacity, rows, std::move(guard)};
+    }
+};
+}  // namespace
+
 ChunkBuffer
 create_chunk_buffer(const FieldMeta& field_meta,
                     const arrow::ArrayVector& array_vec,
                     bool mmap_populate,
                     const std::string& file_path,
                     proto::common::LoadPriority load_priority,
-                    MmapChunkWritebackMode writeback_mode) {
-    auto cw = create_chunk_writer(field_meta);
-    auto [size, row_nums] = cw->calculate_size(array_vec);
-    size_t aligned_size = (size + ChunkTarget::ALIGNED_SIZE - 1) &
-                          ~(ChunkTarget::ALIGNED_SIZE - 1);
-    std::shared_ptr<ChunkTarget> target;
-    std::shared_ptr<MemChunkTarget> mem_target;
-    std::shared_ptr<MmapChunkTarget> mmap_target;
-    if (file_path.empty()) {
-        mem_target =
-            std::make_shared<MemChunkTarget>(aligned_size, mmap_populate);
-        target = mem_target;
-    } else {
-        auto io_prio = storage::io::GetPriorityFromLoadPriority(load_priority);
-        mmap_target = std::make_shared<MmapChunkTarget>(
-            file_path, mmap_populate, aligned_size, io_prio, writeback_mode);
-        target = mmap_target;
-    }
-    cw->write_to_target(array_vec, target);
-    // The writer is one-shot. Release its scratch buffers before a
-    // file-backed target populates the resulting mmap in release().
-    cw.reset();
-    auto data = target->release();
-    std::shared_ptr<ChunkMmapGuard> chunk_mmap_guard = nullptr;
-    if (!file_path.empty()) {
-        chunk_mmap_guard =
-            std::make_shared<ChunkMmapGuard>(data, size, file_path);
-        mmap_target->TransferOwnership();
-    } else {
-        chunk_mmap_guard = std::make_shared<ChunkMmapGuard>(data, size, "");
-        mem_target->TransferOwnership();
-    }
-    ChunkBuffer buffer;
-    buffer.data = data;
+                    MmapChunkWritebackMode writeback_mode,
+                    const ChunkWriteContext& context) {
+    auto writer = create_chunk_writer(field_meta);
+    const auto [size, rows] = writer->calculate_size(array_vec);
+    ChunkColumn column{std::move(writer), 0, size};
+    const ChunkLayout layout{
+        {&column, 1}, {&array_vec, 1}, AlignedChunkSize(size), rows};
+    auto buffer = file_path.empty()
+                      ? layout.InMemory(mmap_populate)
+                      : folly::coro::blockingWait(layout.InFile(mmap_populate,
+                                                                file_path,
+                                                                load_priority,
+                                                                writeback_mode,
+                                                                context));
     buffer.size = size;
-    buffer.row_nums = row_nums;
-    buffer.guard = std::move(chunk_mmap_guard);
     return buffer;
 }
 
@@ -918,13 +1034,15 @@ create_chunk(const FieldMeta& field_meta,
              bool mmap_populate,
              const std::string& file_path,
              proto::common::LoadPriority load_priority,
-             MmapChunkWritebackMode writeback_mode) {
+             MmapChunkWritebackMode writeback_mode,
+             const ChunkWriteContext& context) {
     auto buffer = create_chunk_buffer(field_meta,
                                       array_vec,
                                       mmap_populate,
                                       file_path,
                                       load_priority,
-                                      writeback_mode);
+                                      writeback_mode,
+                                      context);
     return make_chunk_from_buffer(field_meta, buffer, 0);
 }
 
@@ -935,109 +1053,65 @@ create_group_chunk(const std::vector<FieldId>& field_ids,
                    bool mmap_populate,
                    const std::string& file_path,
                    proto::common::LoadPriority load_priority,
-                   MmapChunkWritebackMode writeback_mode) {
-    std::vector<std::shared_ptr<ChunkWriterBase>> cws;
-    cws.reserve(field_ids.size());
-    size_t total_aligned_size = 0, final_row_nums = 0;
-    for (size_t i = 0; i < field_ids.size(); i++) {
-        const auto& field_meta = field_metas[i];
-        cws.push_back(create_chunk_writer(field_meta));
-    }
-    std::vector<size_t> chunk_sizes;
-    chunk_sizes.reserve(field_ids.size());
-    std::vector<size_t> chunk_offsets;
-    chunk_offsets.reserve(field_ids.size());
-    for (size_t i = 0; i < field_ids.size(); i++) {
-        auto [size, row_nums] = cws[i]->calculate_size(array_vec[i]);
-        // Allocate and place each sub-chunk at an aligned boundary,
-        // but keep the raw (unaligned) size for chunk construction.
-        auto aligned_size = (size + ChunkTarget::ALIGNED_SIZE - 1) &
-                            ~(ChunkTarget::ALIGNED_SIZE - 1);
-        // store raw size for make_chunk()
-        chunk_sizes.push_back(size);
-        chunk_offsets.push_back(total_aligned_size);
-        total_aligned_size += aligned_size;
-        // each column should have the same number of rows
-        if (i == 0) {
-            final_row_nums = row_nums;
-        } else {
-            if (row_nums != final_row_nums) {
-                ThrowInfo(DataTypeInvalid,
-                          "All columns should have the same number of rows");
-            }
-        }
-    }
-    std::shared_ptr<ChunkTarget> target;
-    std::shared_ptr<MemChunkTarget> mem_target;
-    std::shared_ptr<MmapChunkTarget> mmap_target;
-    if (file_path.empty()) {
-        mem_target =
-            std::make_shared<MemChunkTarget>(total_aligned_size, mmap_populate);
-        target = mem_target;
-    } else {
-        mmap_target = std::make_shared<MmapChunkTarget>(
-            file_path,
-            mmap_populate,
-            total_aligned_size,
-            storage::io::GetPriorityFromLoadPriority(load_priority),
-            writeback_mode);
-        target = mmap_target;
-    }
-    for (size_t i = 0; i < field_ids.size(); i++) {
-        auto start_off = target->tell();
-        cws[i]->write_to_target(array_vec[i], target);
-        auto end_off = target->tell();
-        auto written = static_cast<size_t>(end_off - start_off);
-        if (written != chunk_sizes[i]) {
+                   MmapChunkWritebackMode writeback_mode,
+                   const ChunkWriteContext& context) {
+    return folly::coro::blockingWait(create_group_chunk_async(field_ids,
+                                                              field_metas,
+                                                              array_vec,
+                                                              mmap_populate,
+                                                              file_path,
+                                                              load_priority,
+                                                              writeback_mode,
+                                                              context));
+}
+
+folly::coro::Task<std::unordered_map<FieldId, std::shared_ptr<Chunk>>>
+create_group_chunk_async(const std::vector<FieldId>& field_ids,
+                         const std::vector<FieldMeta>& field_metas,
+                         const std::vector<arrow::ArrayVector>& array_vec,
+                         bool mmap_populate,
+                         std::string file_path,
+                         proto::common::LoadPriority load_priority,
+                         MmapChunkWritebackMode writeback_mode,
+                         ChunkWriteContext context) {
+    std::vector<ChunkColumn> columns;
+    columns.reserve(field_ids.size());
+    size_t total_aligned_size = 0;
+    size_t final_row_nums = 0;
+    for (size_t i = 0; i < field_ids.size(); ++i) {
+        auto writer = create_chunk_writer(field_metas[i]);
+        const auto [size, rows] = writer->calculate_size(array_vec[i]);
+        if (i != 0 && rows != final_row_nums) {
             ThrowInfo(DataTypeInvalid,
-                      "The written size {} of field {} does not match the "
-                      "expected size {}",
-                      written,
-                      field_ids[i].get(),
-                      chunk_sizes[i]);
+                      "All columns should have the same number of rows");
         }
-        auto aligned_size = (written + ChunkTarget::ALIGNED_SIZE - 1) &
-                            ~(ChunkTarget::ALIGNED_SIZE - 1);
-        auto padding_size = aligned_size - written;
-        if (padding_size > 0) {
-            // Use a stack buffer to avoid heap allocation for padding zeros.
-            // ChunkTarget::ALIGNED_SIZE is typically small (e.g. 64/512),
-            // so padding_size is always < ALIGNED_SIZE.
-            char padding[ChunkTarget::ALIGNED_SIZE] = {};
-            target->write(padding, padding_size);
-        }
-        // Release each one-shot writer's scratch buffers before the combined
-        // file-backed mapping is populated in target->release().
-        cws[i].reset();
+        final_row_nums = rows;
+        columns.push_back({std::move(writer), total_aligned_size, size});
+        total_aligned_size += AlignedChunkSize(size);
     }
-
-    auto data = target->release();
-
-    // For mmap mode, create a shared mmap region manager
-    std::shared_ptr<ChunkMmapGuard> chunk_mmap_guard = nullptr;
-    if (!file_path.empty()) {
-        chunk_mmap_guard = std::make_shared<ChunkMmapGuard>(
-            data, total_aligned_size, file_path);
-        mmap_target->TransferOwnership();
+    const ChunkLayout layout{
+        columns, array_vec, total_aligned_size, final_row_nums, field_ids};
+    ChunkBuffer buffer;
+    if (file_path.empty()) {
+        buffer = layout.InMemory(mmap_populate);
     } else {
-        chunk_mmap_guard =
-            std::make_shared<ChunkMmapGuard>(data, total_aligned_size, "");
-        mem_target->TransferOwnership();
+        buffer = co_await layout.InFile(
+            mmap_populate, file_path, load_priority, writeback_mode, context);
     }
-
     std::unordered_map<FieldId, std::shared_ptr<Chunk>> chunks;
+    chunks.reserve(columns.size());
     for (size_t i = 0; i < field_ids.size(); i++) {
         chunks[field_ids[i]] = make_chunk(field_metas[i],
                                           final_row_nums,
-                                          data + chunk_offsets[i],
-                                          chunk_sizes[i],
-                                          chunk_mmap_guard);
+                                          buffer.data + columns[i].offset,
+                                          columns[i].size,
+                                          buffer.guard);
         LOG_DEBUG(
             "created chunk for field {} with chunk offset: {}, chunk "
             "size: {}, file path: {}",
             field_ids[i].get(),
-            chunk_offsets[i],
-            chunk_sizes[i],
+            columns[i].offset,
+            columns[i].size,
             file_path);
     }
     LOG_INFO(
@@ -1048,7 +1122,7 @@ create_group_chunk(const std::vector<FieldId>& field_ids,
         total_aligned_size,
         file_path);
 
-    return chunks;
+    co_return chunks;
 }
 
 arrow::ArrayVector

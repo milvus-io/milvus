@@ -38,11 +38,14 @@
 
 #include "arrow/api.h"
 #include "common/EasyAssert.h"
+#include "common/ChunkWritePlan.h"
+#include "storage/LoadScheduling.h"
 #include "folly/CancellationToken.h"
 #include "folly/ExceptionWrapper.h"
 #include "folly/Executor.h"
 #include "folly/OperationCancelled.h"
 #include "folly/ScopeGuard.h"
+#include "folly/coro/Baton.h"
 #include "folly/coro/BlockingWait.h"
 #include "folly/coro/Task.h"
 #include "folly/coro/WithCancellation.h"
@@ -63,6 +66,11 @@
 
 namespace milvus::segcore::storagev2translator {
 namespace {
+
+folly::coro::Task<std::unique_ptr<GroupChunk>>
+EmptyGroupChunk() {
+    co_return std::make_unique<GroupChunk>();
+}
 
 using ChunkReadResult =
     arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>>;
@@ -124,7 +132,7 @@ using LoadCellsAsyncReturn = decltype(LoadCellsAsync(
     std::declval<int64_t>(),
     std::declval<std::vector<CellSpec>>(),
     std::declval<std::shared_ptr<milvus_storage::api::ChunkReader>>(),
-    std::declval<CellFinalizeFunc>(),
+    std::declval<AsyncCellFinalizeFunc>(),
     std::declval<AsyncLoadPipelineOptions>()));
 
 static_assert(std::is_same_v<LoadCellsAsyncReturn,
@@ -753,17 +761,18 @@ class AsyncLoadPipelineTest : public ::testing::Test {
                 .executor = folly::getKeepAliveToken(executor_)};
     }
 
-    CellFinalizeFunc
+    AsyncCellFinalizeFunc
     Finalizer(std::vector<int64_t>* finalized = nullptr) {
         return [this, finalized](
                    const std::vector<std::shared_ptr<arrow::Table>>& tables,
-                   int64_t cid) {
+                   int64_t cid,
+                   const folly::CancellationToken&) {
             EXPECT_TRUE(executor_.IsRunning());
             EXPECT_FALSE(tables.empty());
             if (finalized) {
                 finalized->push_back(cid);
             }
-            return std::make_unique<GroupChunk>();
+            return EmptyGroupChunk();
         };
     }
 
@@ -815,6 +824,76 @@ class AsyncLoadPipelineTest : public ::testing::Test {
         storage::LoadAdmissionController::GetInstance();
     RecordingManualExecutor executor_;
 };
+
+TEST_F(AsyncLoadPipelineTest, ScratchIsChargedOncePerPhysicalReadWindow) {
+    const std::vector<int64_t> sizes{4, 4, 4, 4};
+    auto cell = [&](int64_t id) {
+        return CellSpec{id,
+                        0,
+                        id,
+                        1,
+                        sizes[id],
+                        2 * sizes[id],
+                        static_cast<size_t>(id + 1)};
+    };
+    // Cells 0 and 1 share a window. The gap before cell 3 starts another.
+    const auto [data, overhead] =
+        EstimateCellLoadBytes({3, 1, 0}, sizes, true, true, 12, cell);
+    EXPECT_EQ(data, 12);
+    EXPECT_EQ(overhead, 24 + 2 + 4);
+    const auto memory =
+        EstimateCellLoadBytes({3, 1, 0}, sizes, true, false, 12, cell);
+    EXPECT_EQ(memory.first, data);
+    EXPECT_EQ(memory.second, 24);
+}
+
+TEST_F(AsyncLoadPipelineTest, MmapScratchIncludesAllVectorArrayTables) {
+    std::unordered_map<FieldId, FieldMeta> fields;
+    for (int i = 0; i < 4; ++i) {
+        const FieldId id(1302 + i);
+        fields.emplace(id,
+                       FieldMeta(FieldName("profile[embeddings]"),
+                                 id,
+                                 DataType::VECTOR_ARRAY,
+                                 DataType::VECTOR_FLOAT,
+                                 8,
+                                 std::nullopt,
+                                 true,
+                                 true));
+    }
+    EXPECT_EQ(GetMmapWriteScratch(fields).Bytes(250000),
+              ChunkWritePlan::kMaxBufferBytes +
+                  4 * (3 * 250000 + 1) * sizeof(uint32_t));
+}
+
+TEST_F(AsyncLoadPipelineTest, ContextInheritsBoundSequenceUnlessSpecified) {
+    folly::ManualExecutor worker;
+    auto executor =
+        storage::ResolveLoadExecutor(folly::getKeepAliveToken(&worker),
+                                     storage::LoadSchedulingPriority::Low,
+                                     42);
+    OpContext ctx({}, 0);
+    EXPECT_EQ(storage::GetLoadOrder(executor.get(), &ctx, proto::common::LOW)
+                  .sequence,
+              42);
+    OpContext numbered({}, 17);
+    EXPECT_EQ(
+        storage::GetLoadOrder(executor.get(), &numbered, proto::common::LOW)
+            .sequence,
+        17);
+}
+
+TEST_F(AsyncLoadPipelineTest, SequentialCellBatchChargesScratchOnce) {
+    std::vector<CellSpec> cells;
+    for (int64_t i = 0; i < 15; ++i) {
+        cells.push_back({i, 0, i, 1, 1, 1, i == 13 ? 2u : 1u});
+    }
+    auto batches = PlanCellLoadBatches(std::move(cells), 16);
+    ASSERT_EQ(batches.size(), 2);
+    EXPECT_EQ(batches[0].cells.size(), 14);
+    EXPECT_EQ(batches[0].batch_loading_overhead_bytes, 16);
+    EXPECT_EQ(batches[1].batch_loading_overhead_bytes, 2);
+}
 
 TEST_F(AsyncLoadPipelineTest,
        OpensChunkReadersConcurrentlyAndPreservesRequestOrder) {
@@ -1136,8 +1215,9 @@ TEST_F(AsyncLoadPipelineTest, ClassifiesFinalizerExceptionsAndReleasesBudget) {
                 kTestSegmentId,
                 {{0, 0, 0, 1, 1}, {1, 0, 1, 1, 1}},
                 reader,
-                [&test_case](const auto&,
-                             int64_t) -> std::unique_ptr<GroupChunk> {
+                [&test_case](
+                    const auto&, int64_t, const folly::CancellationToken&)
+                    -> folly::coro::Task<std::unique_ptr<GroupChunk>> {
                     std::rethrow_exception(test_case.exception);
                 },
                 std::move(options)));
@@ -1557,7 +1637,9 @@ TEST_F(AsyncLoadPipelineTest, DefaultOptionsUseConfiguredReadWindow) {
             kTestSegmentId,
             cells,
             reader,
-            [](const auto&, int64_t) { return std::make_unique<GroupChunk>(); },
+            [](const auto&, int64_t, const folly::CancellationToken&) {
+                return EmptyGroupChunk();
+            },
             std::move(options)));
         EXPECT_EQ(results.size(), cells.size());
         return reader->AsyncCalls();
@@ -1623,7 +1705,9 @@ TEST_F(AsyncLoadPipelineTest, DefaultExecutorRunsOffTheCallingThread) {
         kTestSegmentId,
         std::move(cells),
         reader,
-        [](const auto&, int64_t) { return std::make_unique<GroupChunk>(); },
+        [](const auto&, int64_t, const folly::CancellationToken&) {
+            return EmptyGroupChunk();
+        },
         options));
 
     EXPECT_EQ(results.size(), 1);
@@ -1765,17 +1849,19 @@ TEST_F(AsyncLoadPipelineTest, PublishesReadFailureBeforeReleasingWindowBudget) {
     // Force the admitted window to run before Release() returns so the test
     // observes whether cancellation was published before the next admission.
     options.executor = folly::getKeepAliveToken(load_executor);
-    auto load = std::move(LoadCellsAsync(
-                              nullptr,
-                              kTestSegmentId,
-                              std::move(cells),
-                              reader,
-                              [](const auto&, int64_t) {
-                                  return std::make_unique<GroupChunk>();
-                              },
-                              std::move(options)))
-                    .semi()
-                    .via(folly::getKeepAliveToken(&caller_executor));
+    auto load =
+        std::move(
+            LoadCellsAsync(
+                nullptr,
+                kTestSegmentId,
+                std::move(cells),
+                reader,
+                [](const auto&, int64_t, const folly::CancellationToken&) {
+                    return EmptyGroupChunk();
+                },
+                std::move(options)))
+            .semi()
+            .via(folly::getKeepAliveToken(&caller_executor));
 
     ASSERT_FALSE(load.isReady());
     ASSERT_EQ(reader->AsyncCalls(), 1);
@@ -1826,7 +1912,8 @@ TEST_F(AsyncLoadPipelineTest,
                       kTestSegmentId,
                       std::move(cells),
                       reader,
-                      [](const auto&, int64_t) -> std::unique_ptr<GroupChunk> {
+                      [](const auto&, int64_t, const folly::CancellationToken&)
+                          -> folly::coro::Task<std::unique_ptr<GroupChunk>> {
                           throw std::runtime_error("finalization failed");
                       },
                       std::move(options)))
@@ -2058,7 +2145,10 @@ TEST_F(AsyncLoadPipelineTest,
         kTestSegmentId,
         std::move(cells),
         reader,
-        [&results](auto batches, const CellSpec& cell, size_t request_index) {
+        [&results](auto batches,
+                   const CellSpec& cell,
+                   size_t request_index,
+                   const auto&) {
             EXPECT_EQ(batches.size(), 1);
             const auto value = std::static_pointer_cast<arrow::Int64Array>(
                                    batches.front()->column(0))
@@ -2095,6 +2185,34 @@ TEST_F(AsyncLoadPipelineTest,
         budget_.AcquireAsync({2, 2}, storage::LoadSchedulingPriority::High));
 }
 
+TEST_F(AsyncLoadPipelineTest, FinalizerTokenIncludesSiblingFailure) {
+    budget_.SetCapacitySlots(2);
+    auto reader = std::make_shared<DeferredWindowReader>();
+    auto options = Options();
+    options.read_window_bytes = 1;
+    folly::CancellationToken observed;
+    auto future = Start(LoadCellsAsync(
+        nullptr,
+        kTestSegmentId,
+        {{0, 0, 0, 1, 1}, {1, 0, 1, 1, 1}},
+        reader,
+        [&observed](const auto&, int64_t, const auto& token) {
+            observed = token;
+            return EmptyGroupChunk();
+        },
+        std::move(options)));
+    ASSERT_EQ(reader->requests.size(), 2);
+    reader->Complete(0);
+    executor_.drain();
+    EXPECT_FALSE(observed.isCancellationRequested());
+    reader->promises[1].setException(
+        folly::make_exception_wrapper<SegcoreError>(ErrorCode::DataFormatBroken,
+                                                    "sibling failed"));
+    ExpectClassifiedFailure([&] { Get(std::move(future)); },
+                            ErrorCode::DataFormatBroken);
+    EXPECT_TRUE(observed.isCancellationRequested());
+}
+
 TEST_F(AsyncLoadPipelineTest, ReadCellsCancelsRefillAndDrainsPeersOnFailure) {
     budget_.SetCapacityBytes(2);
     budget_.SetCapacitySlots(2);
@@ -2107,7 +2225,9 @@ TEST_F(AsyncLoadPipelineTest, ReadCellsCancelsRefillAndDrainsPeersOnFailure) {
         kTestSegmentId,
         {{0, 0, 0, 1, 1}, {1, 0, 1, 1, 1}, {2, 0, 2, 1, 1}},
         reader,
-        [&finalized](auto, const CellSpec&, size_t) { ++finalized; },
+        [&finalized](auto, const CellSpec&, size_t, const auto&) {
+            ++finalized;
+        },
         std::move(options)));
     EXPECT_EQ(reader->requests.size(), 2);
     reader->promises[0].setException(
@@ -2152,17 +2272,19 @@ TEST_F(AsyncLoadPipelineTest, SubmitsOnlyBudgetAdmittedWindowsToLoadExecutor) {
     auto options = Options();
     options.executor = folly::getKeepAliveToken(work_executor);
     options.read_window_bytes = 1;
-    auto load = std::move(LoadCellsAsync(
-                              nullptr,
-                              kTestSegmentId,
-                              std::move(cells),
-                              reader,
-                              [](const auto&, int64_t) {
-                                  return std::make_unique<GroupChunk>();
-                              },
-                              std::move(options)))
-                    .semi()
-                    .via(folly::getKeepAliveToken(&caller_executor));
+    auto load =
+        std::move(
+            LoadCellsAsync(
+                nullptr,
+                kTestSegmentId,
+                std::move(cells),
+                reader,
+                [](const auto&, int64_t, const folly::CancellationToken&) {
+                    return EmptyGroupChunk();
+                },
+                std::move(options)))
+            .semi()
+            .via(folly::getKeepAliveToken(&caller_executor));
 
     ASSERT_FALSE(load.isReady());
     EXPECT_EQ(work_executor.Priorities().size(), 2);
@@ -2200,17 +2322,19 @@ TEST_F(AsyncLoadPipelineTest, SubmitsOnlySlotAdmittedWindowsToLoadExecutor) {
     auto options = Options();
     options.executor = folly::getKeepAliveToken(work_executor);
     options.read_window_bytes = 1;
-    auto load = std::move(LoadCellsAsync(
-                              nullptr,
-                              kTestSegmentId,
-                              std::move(cells),
-                              reader,
-                              [](const auto&, int64_t) {
-                                  return std::make_unique<GroupChunk>();
-                              },
-                              std::move(options)))
-                    .semi()
-                    .via(folly::getKeepAliveToken(&caller_executor));
+    auto load =
+        std::move(
+            LoadCellsAsync(
+                nullptr,
+                kTestSegmentId,
+                std::move(cells),
+                reader,
+                [](const auto&, int64_t, const folly::CancellationToken&) {
+                    return EmptyGroupChunk();
+                },
+                std::move(options)))
+            .semi()
+            .via(folly::getKeepAliveToken(&caller_executor));
 
     ASSERT_FALSE(load.isReady());
     EXPECT_EQ(work_executor.Priorities().size(), 2);
@@ -2236,17 +2360,19 @@ TEST_F(AsyncLoadPipelineTest, RegistersBudgetAdmissionBeforeWindowWorkStarts) {
                                  .memory_size = 1}};
     auto options = Options();
     options.executor = folly::getKeepAliveToken(work_executor);
-    auto load = std::move(LoadCellsAsync(
-                              nullptr,
-                              kTestSegmentId,
-                              std::move(cells),
-                              reader,
-                              [](const auto&, int64_t) {
-                                  return std::make_unique<GroupChunk>();
-                              },
-                              std::move(options)))
-                    .semi()
-                    .via(folly::getKeepAliveToken(&caller_executor));
+    auto load =
+        std::move(
+            LoadCellsAsync(
+                nullptr,
+                kTestSegmentId,
+                std::move(cells),
+                reader,
+                [](const auto&, int64_t, const folly::CancellationToken&) {
+                    return EmptyGroupChunk();
+                },
+                std::move(options)))
+            .semi()
+            .via(folly::getKeepAliveToken(&caller_executor));
 
     ASSERT_FALSE(load.isReady());
     EXPECT_EQ(reader->AsyncCalls(), 0);
@@ -2287,7 +2413,9 @@ TEST_F(AsyncLoadPipelineTest, ReleasesBudgetWhenWindowTaskConstructionFails) {
         kTestSegmentId,
         std::move(cells),
         reader,
-        [](const auto&, int64_t) { return std::make_unique<GroupChunk>(); },
+        [](const auto&, int64_t, const folly::CancellationToken&) {
+            return EmptyGroupChunk();
+        },
         std::move(options));
     should_throw->store(true);
 
@@ -2342,9 +2470,10 @@ TEST_F(AsyncLoadPipelineTest, WaitsForStorageFutureBeforeFinalizing) {
     size_t finalized = 0;
     auto finalizer = [&finalized](
                          const std::vector<std::shared_ptr<arrow::Table>>&,
-                         int64_t) {
+                         int64_t,
+                         const folly::CancellationToken&) {
         ++finalized;
-        return std::make_unique<GroupChunk>();
+        return EmptyGroupChunk();
     };
 
     auto future = Start(LoadCellsAsync(nullptr,
@@ -2415,7 +2544,9 @@ TEST_F(AsyncLoadPipelineTest, FollyPoolRunsQueuedHighLoadBeforeLowLoad) {
             kTestSegmentId,
             std::move(cells),
             std::move(reader),
-            [](const auto&, int64_t) { return std::make_unique<GroupChunk>(); },
+            [](const auto&, int64_t, const folly::CancellationToken&) {
+                return EmptyGroupChunk();
+            },
             options));
     };
 
@@ -2448,10 +2579,11 @@ TEST_F(AsyncLoadPipelineTest,
         kTestSegmentId,
         std::move(cells),
         reader,
-        [this, &finalized_on_load_executor](const auto& tables, int64_t) {
+        [this, &finalized_on_load_executor](
+            const auto& tables, int64_t, const folly::CancellationToken&) {
             EXPECT_FALSE(tables.empty());
             finalized_on_load_executor = executor_.IsRunning();
-            return std::make_unique<GroupChunk>();
+            return EmptyGroupChunk();
         },
         Options()));
 
@@ -2478,9 +2610,11 @@ TEST_F(AsyncLoadPipelineTest,
                               kTestSegmentId,
                               std::move(cells),
                               reader,
-                              [&finalized](const auto&, int64_t) {
+                              [&finalized](const auto&,
+                                           int64_t,
+                                           const folly::CancellationToken&) {
                                   finalized = true;
-                                  return std::make_unique<GroupChunk>();
+                                  return EmptyGroupChunk();
                               },
                               std::move(options)))
                     .semi()
@@ -2522,9 +2656,10 @@ TEST_F(AsyncLoadPipelineTest,
         kTestSegmentId,
         std::move(cells),
         reader,
-        [this, &finalized_on_load_executor](const auto&, int64_t) {
+        [this, &finalized_on_load_executor](
+            const auto&, int64_t, const folly::CancellationToken&) {
             finalized_on_load_executor = executor_.IsRunning();
-            return std::make_unique<GroupChunk>();
+            return EmptyGroupChunk();
         },
         std::move(options)));
 
@@ -2557,9 +2692,10 @@ TEST_F(AsyncLoadPipelineTest,
         kTestSegmentId,
         std::move(cells),
         reader,
-        [this, &finalized_on_load_executor](const auto&, int64_t) {
+        [this, &finalized_on_load_executor](
+            const auto&, int64_t, const folly::CancellationToken&) {
             finalized_on_load_executor = executor_.IsRunning();
-            return std::make_unique<GroupChunk>();
+            return EmptyGroupChunk();
         },
         std::move(options)));
 
@@ -2636,9 +2772,9 @@ TEST_F(AsyncLoadPipelineTest,
         kTestSegmentId,
         std::move(cells),
         reader,
-        [&finalized](const auto&, int64_t) {
+        [&finalized](const auto&, int64_t, const folly::CancellationToken&) {
             finalized = true;
-            return std::make_unique<GroupChunk>();
+            return EmptyGroupChunk();
         },
         std::move(options)));
 
@@ -2720,9 +2856,10 @@ TEST_F(AsyncLoadPipelineTest,
             kTestSegmentId,
             std::move(cells),
             std::move(reader),
-            [&finalize_order](const auto&, int64_t cid) {
+            [&finalize_order](
+                const auto&, int64_t cid, const folly::CancellationToken&) {
                 finalize_order.push_back(cid);
-                return std::make_unique<GroupChunk>();
+                return EmptyGroupChunk();
             },
             std::move(options)));
     };
@@ -2760,12 +2897,13 @@ TEST_F(AsyncLoadPipelineTest, FinalizesOnLocalFileIOPoolWhenRequested) {
         kTestSegmentId,
         std::move(cells),
         reader,
-        [this, &finalized_on_io_pool](const auto& tables, int64_t) {
+        [this, &finalized_on_io_pool](
+            const auto& tables, int64_t, const folly::CancellationToken&) {
             EXPECT_FALSE(tables.empty());
             auto thread_name = folly::getCurrentThreadName().value_or("");
             finalized_on_io_pool = !executor_.IsRunning() &&
                                    thread_name.rfind("MILVUS_LF_IO_", 0) == 0;
-            return std::make_unique<GroupChunk>();
+            return EmptyGroupChunk();
         },
         std::move(options)));
 
@@ -2795,9 +2933,11 @@ TEST_F(AsyncLoadPipelineTest,
                               kTestSegmentId,
                               std::move(cells),
                               reader,
-                              [&finalized](const auto&, int64_t) {
+                              [&finalized](const auto&,
+                                           int64_t,
+                                           const folly::CancellationToken&) {
                                   finalized = true;
-                                  return std::make_unique<GroupChunk>();
+                                  return EmptyGroupChunk();
                               },
                               std::move(options)))
                     .semi()
@@ -2835,7 +2975,8 @@ TEST_F(AsyncLoadPipelineTest, HoldsSlotThroughIOFinalization) {
     budget_.SetCapacityBytes(0);
     budget_.SetCapacitySlots(1);
     folly::ManualExecutor load_executor;
-    folly::ManualExecutor io_executor;
+    RecordingManualExecutor io_executor;
+    folly::coro::Baton write_done;
     auto reader = std::make_shared<FakeChunkReader>(nullptr);
     std::vector<CellSpec> cells{{.cid = 0,
                                  .file_idx = 0,
@@ -2848,18 +2989,26 @@ TEST_F(AsyncLoadPipelineTest, HoldsSlotThroughIOFinalization) {
     options.finalization_executor_provider = [&io_executor]() {
         return folly::getKeepAliveToken(&io_executor);
     };
-    auto load = std::move(LoadCellsAsync(
-                              nullptr,
-                              kTestSegmentId,
-                              std::move(cells),
-                              reader,
-                              [&finalized](const auto&, int64_t) {
-                                  finalized = true;
-                                  return std::make_unique<GroupChunk>();
-                              },
-                              std::move(options)))
-                    .semi()
-                    .via(folly::getKeepAliveToken(&load_executor));
+    auto load =
+        std::move(LoadCellsAsync(
+                      nullptr,
+                      kTestSegmentId,
+                      std::move(cells),
+                      reader,
+                      [&](const auto& tables,
+                          int64_t,
+                          const folly::CancellationToken&)
+                          -> folly::coro::Task<std::unique_ptr<GroupChunk>> {
+                          EXPECT_TRUE(io_executor.IsRunning());
+                          co_await write_done;
+                          EXPECT_TRUE(io_executor.IsRunning());
+                          EXPECT_FALSE(tables.empty());
+                          finalized = true;
+                          co_return std::make_unique<GroupChunk>();
+                      },
+                      std::move(options)))
+            .semi()
+            .via(folly::getKeepAliveToken(&load_executor));
 
     EXPECT_GT(load_executor.drain(), 0);
     EXPECT_FALSE(finalized);
@@ -2870,6 +3019,12 @@ TEST_F(AsyncLoadPipelineTest, HoldsSlotThroughIOFinalization) {
 
     EXPECT_GT(io_executor.drain(), 0);
 
+    EXPECT_FALSE(finalized);
+    EXPECT_FALSE(next_budget.isReady());
+    EXPECT_FALSE(load.isReady());
+    write_done.post();
+    EXPECT_FALSE(finalized);
+    EXPECT_GT(io_executor.drain(), 0);
     EXPECT_TRUE(finalized);
     EXPECT_FALSE(load.isReady());
     EXPECT_TRUE(next_budget.isReady());
@@ -2937,9 +3092,11 @@ TEST_F(AsyncLoadPipelineTest,
                               kTestSegmentId,
                               std::move(cells),
                               reader,
-                              [finalized](const auto&, int64_t) {
+                              [finalized](const auto&,
+                                          int64_t,
+                                          const folly::CancellationToken&) {
                                   finalized->store(true);
-                                  return std::make_unique<GroupChunk>();
+                                  return EmptyGroupChunk();
                               },
                               options))
                     .semi()
@@ -3018,9 +3175,11 @@ TEST_F(AsyncLoadPipelineTest, SkipsQueuedFinalizationAfterCancellation) {
                               kTestSegmentId,
                               std::move(cells),
                               reader,
-                              [finalized](const auto&, int64_t) {
+                              [finalized](const auto&,
+                                          int64_t,
+                                          const folly::CancellationToken&) {
                                   finalized->store(true);
-                                  return std::make_unique<GroupChunk>();
+                                  return EmptyGroupChunk();
                               },
                               options))
                     .semi()
@@ -3068,7 +3227,8 @@ TEST_F(AsyncLoadPipelineTest, PreservesFinalizerErrorAcrossLocalFileIOPool) {
             kTestSegmentId,
             std::move(cells),
             reader,
-            [](const auto&, int64_t) -> std::unique_ptr<GroupChunk> {
+            [](const auto&, int64_t, const folly::CancellationToken&)
+                -> folly::coro::Task<std::unique_ptr<GroupChunk>> {
                 throw SegcoreError(ErrorCode::StorageError, "finalize failed");
             },
             std::move(options)));
@@ -3110,12 +3270,13 @@ TEST_F(AsyncLoadPipelineTest, PreservesFileWriteErrorAcrossLocalFileIOPool) {
             kTestSegmentId,
             std::move(cells),
             reader,
-            [](const auto&, int64_t) -> std::unique_ptr<GroupChunk> {
+            [](const auto&, int64_t, const folly::CancellationToken&)
+                -> folly::coro::Task<std::unique_ptr<GroupChunk>> {
                 storage::FileWriter writer("/dev/full");
                 const char data = 'x';
                 writer.Write(&data, sizeof(data));
                 writer.Finish();
-                return std::make_unique<GroupChunk>();
+                return EmptyGroupChunk();
             },
             std::move(options)));
         FAIL() << "expected file write failure";
@@ -3144,9 +3305,10 @@ TEST_F(AsyncLoadPipelineTest, SupportsSinglePriorityCustomExecutor) {
                 std::move(cells),
                 reader,
                 [](const std::vector<std::shared_ptr<arrow::Table>>& tables,
-                   int64_t) {
+                   int64_t,
+                   const folly::CancellationToken&) {
                     EXPECT_FALSE(tables.empty());
-                    return std::make_unique<GroupChunk>();
+                    return EmptyGroupChunk();
                 },
                 options))
             .semi()
@@ -3273,9 +3435,10 @@ TEST_F(AsyncLoadPipelineTest, CancelsAfterStorageRead) {
     size_t finalized = 0;
     auto finalizer = [&finalized](
                          const std::vector<std::shared_ptr<arrow::Table>>&,
-                         int64_t) {
+                         int64_t,
+                         const folly::CancellationToken&) {
         ++finalized;
-        return std::make_unique<GroupChunk>();
+        return EmptyGroupChunk();
     };
 
     try {
@@ -3311,12 +3474,13 @@ TEST_F(AsyncLoadPipelineTest, CancelsBetweenCellFinalization) {
     std::vector<int64_t> finalized;
     auto finalizer = [&source, &finalized](
                          const std::vector<std::shared_ptr<arrow::Table>>&,
-                         int64_t cid) {
+                         int64_t cid,
+                         const folly::CancellationToken&) {
         finalized.push_back(cid);
         if (cid == 0) {
             source.requestCancellation();
         }
-        return std::make_unique<GroupChunk>();
+        return EmptyGroupChunk();
     };
 
     try {

@@ -33,8 +33,21 @@ namespace milvus::storage {
 // Acquires an executor only for this phase; callers check cancellation before
 // submitting new work. The disabled pool uses the selected async executor.
 folly::coro::Task<void>
+RunLocalFileIOAsync(folly::coro::Task<void> operation,
+                    proto::common::LoadPriority priority);
+
+folly::coro::Task<void>
 RunLocalFileIOAsync(std::function<void()> operation,
                     proto::common::LoadPriority priority);
+
+// Empty keeps native finalization on the current loading executor.
+[[nodiscard]] folly::Executor::KeepAlive<>
+GetLocalFileWriteExecutor();
+
+// Directory, publication and cleanup work accompanying positioned writes.
+folly::coro::Task<void>
+RunLocalFileWriteAsync(std::function<void()> operation,
+                       proto::common::LoadPriority priority);
 
 // Owns the dedicated executor used for blocking local-file finalization.
 // A CPUThreadPoolExecutor is used intentionally because these tasks perform

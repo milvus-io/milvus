@@ -17,12 +17,19 @@
 
 #include <arrow/record_batch.h>
 #include <arrow/table.h>
+#include <algorithm>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
+
+#include "common/FieldMeta.h"
 
 #include "folly/coro/Task.h"
 #include "common/Channel.h"
@@ -109,6 +116,24 @@ FieldDataLoadBatchSplitTargetBytes();
 int64_t
 FieldDataReadWindowBytes();
 
+// Cells finalize serially within each batch or window.
+struct MmapWriteScratch {
+    size_t fixed = 0;
+    size_t per_row = 0;
+
+    size_t
+    Bytes(size_t rows) const {
+        return fixed + per_row * rows;
+    }
+};
+
+MmapWriteScratch
+GetMmapWriteScratch(const std::unordered_map<FieldId, FieldMeta>& fields);
+
+// Includes ARRAY preparation and optionally the per-batch write buffers.
+int64_t
+CellLoadingOverhead(int64_t bytes, bool has_array, int64_t scratch = 0);
+
 // A cell specification: identifies a cell's location within a specific file.
 struct CellSpec {
     int64_t cid;              // cell id
@@ -118,7 +143,72 @@ struct CellSpec {
     int64_t memory_size = 0;  // estimated final loaded memory in bytes
     int64_t loading_overhead_size =
         0;  // extra transient bytes during loading; 0 = memory_size
+    size_t write_scratch_bytes = 0;  // peak across serial finalizers
 };
+
+// Runtime planning and cache estimates traverse cells in file/row-group order.
+// The first cell always fits, even when it exceeds the target by itself.
+class CellBatchSizer {
+ public:
+    explicit CellBatchSizer(size_t limit, bool async = false)
+        : limit_(limit), async_(async) {
+    }
+
+    struct Charge {
+        bool starts_batch;
+        size_t bytes;
+    };
+
+    Charge
+    Add(const CellSpec& cell);
+
+ private:
+    const size_t limit_;
+    const bool async_;
+    size_t peak_scratch_{0};
+    size_t remaining_{0};
+    size_t file_{0};
+    int64_t end_{-1};
+};
+
+// Return loaded and transient bytes. Each mmap batch owns one scratch area.
+// Only file-backed requests need the physical order and row-group boundaries.
+template <typename GetCell>
+std::pair<int64_t, int64_t>
+EstimateCellLoadBytes(const std::vector<int64_t>& ids,
+                      const std::vector<int64_t>& sizes,
+                      bool has_array,
+                      bool use_mmap,
+                      std::optional<size_t> async_window,
+                      GetCell get_cell) {
+    int64_t data = 0;
+    int64_t overhead = 0;
+    if (!use_mmap || ids.empty()) {
+        for (const auto id : ids) {
+            assert(id >= 0 && static_cast<size_t>(id) < sizes.size());
+            data += sizes[id];
+            overhead += CellLoadingOverhead(sizes[id], has_array);
+        }
+        return {data, overhead};
+    }
+
+    // Both translators assign cell IDs in physical order.
+    std::vector<int64_t> sorted;
+    if (!std::is_sorted(ids.begin(), ids.end())) {
+        sorted = ids;
+        std::sort(sorted.begin(), sorted.end());
+    }
+    auto sizer = async_window
+                     ? CellBatchSizer(*async_window, true)
+                     : CellBatchSizer(FieldDataLoadBatchSplitTargetBytes());
+    for (const auto id : sorted.empty() ? ids : sorted) {
+        assert(id >= 0 && static_cast<size_t>(id) < sizes.size());
+        const auto cell = get_cell(id);
+        data += cell.memory_size;
+        overhead += sizer.Add(cell).bytes;
+    }
+    return {data, overhead};
+}
 
 // One contiguous batch, shared by sealed loading and growing recovery.
 struct CellLoadBatch {

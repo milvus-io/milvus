@@ -538,6 +538,14 @@ func UpdateTieredStorageConfig(params *paramtable.ComponentParam) error {
 	return nil
 }
 
+// UpdateAsyncFileIOConfig keeps the existing worker pool and rate budget intact.
+func UpdateAsyncFileIOConfig(backend string, lowPriorityIdle bool) error {
+	cBackend := C.CString(backend)
+	defer C.free(unsafe.Pointer(cBackend))
+	status := C.UpdateAsyncFileIOConfig(cBackend, C.bool(lowPriorityIdle))
+	return HandleCStatus(&status, "UpdateAsyncFileIOConfig failed")
+}
+
 func InitDiskFileWriterConfig(params *paramtable.ComponentParam) error {
 	mode := params.CommonCfg.DiskWriteMode.GetValue()
 	bufferSize := params.CommonCfg.DiskWriteBufferSizeKb.GetAsUint64()
@@ -549,6 +557,8 @@ func InitDiskFileWriterConfig(params *paramtable.ComponentParam) error {
 	middlePriorityRatio := params.CommonCfg.DiskWriteRateLimiterMiddlePriorityRatio.GetAsInt()
 	lowPriorityRatio := params.CommonCfg.DiskWriteRateLimiterLowPriorityRatio.GetAsInt()
 	cMode := C.CString(mode)
+	cBackend := C.CString(params.CommonCfg.DiskWriteBackend.GetValue())
+	defer C.free(unsafe.Pointer(cBackend))
 	cBufferSize := C.uint64_t(bufferSize)
 	cNumThreads := C.int(numThreads)
 	defer C.free(unsafe.Pointer(cMode))
@@ -561,10 +571,12 @@ func InitDiskFileWriterConfig(params *paramtable.ComponentParam) error {
 		low_priority_ratio:    C.int32_t(lowPriorityRatio),
 	}
 	diskWriteConfig := C.CDiskWriteConfig{
-		mode:                cMode,
-		buffer_size_kb:      cBufferSize,
-		nr_threads:          cNumThreads,
-		rate_limiter_config: diskWriteRateLimiterConfig,
+		mode:                               cMode,
+		buffer_size_kb:                     cBufferSize,
+		nr_threads:                         cNumThreads,
+		rate_limiter_config:                diskWriteRateLimiterConfig,
+		backend:                            cBackend,
+		disable_io_uring_low_priority_idle: C.bool(!params.CommonCfg.DiskWriteLowPriorityIdle.GetAsBool()),
 	}
 	status := C.InitDiskFileWriterConfig(diskWriteConfig)
 	return HandleCStatus(&status, "InitDiskFileWriterConfig failed")

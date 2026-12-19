@@ -9,6 +9,7 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
+#include "storage/LoadScheduling.h"
 #include "segcore/storagev1translator/ChunkTranslator.h"
 
 #include <filesystem>
@@ -19,6 +20,7 @@
 #include "cachinglayer/Utils.h"
 #include "segcore/Utils.h"
 #include "common/ChunkWriter.h"
+#include "common/ChunkWritePlan.h"
 #include "common/EasyAssert.h"
 #include "common/Types.h"
 #include "common/SystemProperty.h"
@@ -149,7 +151,12 @@ ChunkTranslator::estimated_loading_usage(
         memory_size += file_infos_[cid].memory_size;
     }
     if (use_mmap_) {
-        return {{0, memory_size}, {memory_size * 2, memory_size}, {}};
+        // Cells are written sequentially, so one pair of staging blocks suffices.
+        const int64_t write_buffers =
+            cids.empty() ? 0 : ChunkWritePlan::kMaxBufferBytes;
+        return {{0, memory_size},
+                {memory_size * 2 + write_buffers, memory_size},
+                {}};
     }
     return {{memory_size, 0}, {memory_size, 0}, {}};
 }
@@ -178,6 +185,8 @@ ChunkTranslator::get_cells_async(
         ctx ? ctx->cancellation_token : folly::CancellationToken{},
         caller_token));
     const auto priority = ResolveLoadPriority(ctx, load_priority_);
+    const auto order = storage::GetLoadOrder(
+        co_await folly::coro::co_current_executor, ctx, priority);
     CheckCancellation(
         &context, segment_id_, field_id_, "ChunkTranslator::get_cells()");
     std::vector<
@@ -230,7 +239,8 @@ ChunkTranslator::get_cells_async(
                                      mmap_populate_,
                                      filepath.string(),
                                      priority,
-                                     writeback_mode_);
+                                     writeback_mode_,
+                                     {context.cancellation_token, order});
             }
             cells.emplace_back(cid, std::move(chunk));
         } catch (...) {

@@ -1,0 +1,94 @@
+# Asynchronous positioned writes for QueryNode loads
+
+QueryNode loads index slices and materializes file-backed chunks at known
+offsets. A writer can submit independent ranges concurrently while the loader
+retains their source buffers. The two backends share range validation, direct
+I/O alignment, [write rate admission](20261117-async-local-write-admission.md)
+and error handling.
+
+## Configuration
+
+| Setting | Effect |
+| --- | --- |
+| `common.diskWriteBackend` | Defaults to `pool`. Select `io_uring` on Linux to submit open, write and close through liburing. Each writer captures the setting at creation. |
+| `common.diskWriteLowPriorityIdle` | Defaults to true. Only a LOW write with effective LOW scheduling priority sets `IOPRIO_CLASS_IDLE`. All other SQEs keep priority zero. Disabling the option also leaves LOW at zero. Changes apply to the next SQE on open files. |
+| `common.diskWriteMode` | Selects buffered or direct writes. An explicit per-file mode takes precedence. Otherwise HIGH uses buffered I/O. |
+| `common.diskWriteNumThreads` | Sets the dedicated local executor size. Zero selects the shared async executor. The ring has its own request limit. |
+| `queryNode.mmap.writeback` | Requests a final data sync for buffered mmap chunks. LOW temporarily uses thread-local IDLE during sync. The guard never spans a coroutine suspension. |
+
+Changing the backend or LOW hint preserves the worker pool and rate credits.
+An invalid backend leaves both settings unchanged. If a full refresh failed,
+the next update retries it under the same lock. The device scheduler may
+ignore the hint, and buffered writeback may lose the submitting priority.
+
+## File lifecycle
+
+1. Prepare the directory on the selected worker. Open the file through the
+   selected backend. Cancellation before submission leaves an existing file
+   untouched. A successful open transfers cleanup responsibility to the target.
+2. Write disjoint ranges. Each task owns any direct-I/O alignment buffer and
+   borrows its descriptor and input until completion. Individual submissions
+   are capped at 64 MiB. Short writes advance the offset and buffer. EINTR
+   retries the remaining bytes without another rate charge.
+3. Join all started writes. Index files can contain holes, so truncate them
+   to the declared length. A chunk plan writes every byte and needs truncation
+   only if direct I/O padded its tail. Optional data sync runs on the current
+   worker. In native mode its concurrency is independent of the local pool.
+4. Map a chunk through its original descriptor before closing. A failed close
+   unmaps the region. The target retains cleanup responsibility until the
+   chunk guard is installed. Close ignores cancellation. A close completion,
+   including an error, consumes the descriptor. If submission failed before
+   acceptance the destructor still owns the descriptor.
+
+The loaders await file preparation, writes and finish. Native positioned
+writes and mmap chunk finalization bypass the local pool. Directory operations,
+mapping, necessary truncation and optional data sync remain synchronous.
+Other users of the pool include local reads and third-party index operations.
+
+Both index readers keep slice buffers and admission leases alive through
+the write. Pool-backed async index writes schedule `pwrite` on the local
+executor. Pool open, close and chunk writes run inline on their worker so a
+single occupied worker never waits for a task queued behind itself.
+
+## Chunk materialization
+
+Single fields and column groups share the same layout and serializers. Each
+column has its logical length and starts on a 4 KiB boundary. Memory targets
+consume bytes immediately. An mmap target records a `ChunkWritePlan` that
+copies temporary metadata and borrows stable Arrow and prepared writer data.
+Source arrays stay alive through finalization. The plan expands booleans,
+fills zeros and copies legacy ARRAY rows only when assembling a block.
+
+Each io_uring worker claims the next range of up to 1 MiB when its previous
+write completes. Two workers can progress independently. A contiguous block
+can use its source directly if the writer accepts the alignment. Other blocks
+use one reusable, lazily allocated buffer per worker. A failing worker cancels
+its peer and both drain before the plan releases any borrowed data.
+
+Cells in a read window or synchronous batch finalize sequentially. Admission
+therefore charges staging once per window or batch. The estimate reserves
+two blocks even for borrowed data and includes retained vector-array row
+tables and sparse offsets for the largest cell in that batch or window.
+The plan copies row and element validity bits from Arrow as it fills each
+block. Arrow input and range metadata are additional to the staging limit.
+
+## Ring scheduling and failure handling
+
+`IoUringExecutor` owns a 128-entry ring on a Folly EventBase thread. A loop
+callback submits batches with at most 64 requests outstanding. It applies
+the configured URGENT, HIGH and LOW weights, then sequence order within
+each class. Unnumbered loads follow numbered ones. Equal sequences use FIFO.
+An eventfd wakes the completion handler. It consumes completion entries and
+releases slots before resuming callers, even when their executors are busy.
+
+Linux links liburing directly. The executor accepts independent operations
+with one completion per submission and reserves `user_data` for tracking.
+Linked, multishot and completion-suppressed operations are unsupported.
+
+| Condition | Handling |
+| --- | --- |
+| Unsupported platform, missing probe or missing OPENAT, WRITE or CLOSE | Use the pool. Setup, probe or eventfd registration errors ENOSYS, EPERM, EACCES and EOPNOTSUPP also select the pool. Other initialization errors propagate. |
+| Cancellation | Remove pending requests even when the ring is full. Drain submitted I/O before releasing buffers. A real I/O error takes precedence. A backend ECANCELED counts as cancellation only with a cancelled token. |
+| Partial submission | Retry only the unaccepted suffix. Retry EINTR. A terminal submit failure drains accepted requests, tears down the ring and fails pending and future requests until restart. No replay through the pool. |
+| Individual completion failure | Fail that operation and leave the ring available. A zero-byte result for a nonempty write is a write failure. |
+| Shutdown | Callers must drain their tasks first. Destroy the executor outside its event thread. Detach the handler and destroy the ring before stopping the thread. |

@@ -43,9 +43,8 @@ struct MemoryEntryTarget {
 };
 
 // Shared by entries writing different regions of the same local file.
-// Prepare, Finish and Cleanup run on LocalFileIOPool. All writes must drain
-// before Finish, Commit or Cleanup; cleanup precedes releasing directory
-// leases.
+// All writes must drain before Finish, Commit or Cleanup. Cleanup precedes
+// releasing directory leases.
 struct IndexFileTarget {
     const std::string path;
     const size_t file_size;
@@ -68,6 +67,9 @@ struct IndexFileTarget {
     // Opens the writer once; validates the size before touching the file.
     void
     Prepare(io::Priority priority);
+    folly::coro::Task<void>
+    PrepareAsync(proto::common::LoadPriority priority,
+                 folly::CancellationToken token);
     bool
     Prepared() const noexcept {
         return writer_ != nullptr || finished_;
@@ -75,9 +77,18 @@ struct IndexFileTarget {
     // Writes a non-overlapping range using the shared write limiter.
     void
     WriteAt(size_t offset, const void* data, size_t bytes);
+    // Borrows data and the prepared target until submitted writes have drained.
+    folly::coro::Task<void>
+    WriteAtAsync(size_t offset,
+                 const void* data,
+                 size_t bytes,
+                 folly::CancellationToken token = {});
     // Closes the writer, retaining ownership for failure cleanup.
     void
     Finish();
+    folly::coro::Task<void>
+    FinishAsync(proto::common::LoadPriority priority,
+                folly::CancellationToken token);
     // Called after index finalization; preserves only retained targets.
     void
     Commit();

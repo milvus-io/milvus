@@ -98,11 +98,13 @@ type QueryNode struct {
 	stopOnce  sync.Once
 
 	// internal components
-	queryViewSegments   atomic.Pointer[qnview.SegmentResourceManager]
-	queryViewServices   atomic.Pointer[queryViewServices]
-	manager             *segments.Manager
-	collectionMetricsMu sync.Mutex // serializes aggregate-mode entity gauge publications
-	serverID            int64
+	queryViewSegments        atomic.Pointer[qnview.SegmentResourceManager]
+	queryViewServices        atomic.Pointer[queryViewServices]
+	manager                  *segments.Manager
+	diskWriterRefreshPending bool
+	diskWriterMu             sync.Mutex // serialize config reads and publication across both disk handlers
+	collectionMetricsMu      sync.Mutex // serializes aggregate-mode entity gauge publications
+	serverID                 int64
 
 	// segment loader
 	loader segments.Loader
@@ -204,23 +206,57 @@ func ResizeAllPools(evt *config.Event) {
 	}
 }
 
-func (node *QueryNode) ReconfigDiskFileWriterParams(evt *config.Event) {
+func (node *QueryNode) reconfigAsyncFileIO(evt *config.Event) {
 	if evt.HasUpdated {
-		if err := initcore.InitDiskFileWriterConfig(paramtable.Get()); err != nil {
-			mlog.Warn(node.ctx, "QueryNode failed to reconfigure file writer params", mlog.Err(err))
-			return
-		}
-		mlog.Info(node.ctx, "QueryNode reconfig file writer params successfully",
-			mlog.String("mode", paramtable.Get().CommonCfg.DiskWriteMode.GetValue()),
-			mlog.Uint64("bufferSize", paramtable.Get().CommonCfg.DiskWriteBufferSizeKb.GetAsUint64()),
-			mlog.Int("nrThreads", paramtable.Get().CommonCfg.DiskWriteNumThreads.GetAsInt()),
-			mlog.Uint64("refillPeriodUs", paramtable.Get().CommonCfg.DiskWriteRateLimiterRefillPeriodUs.GetAsUint64()),
-			mlog.Uint64("maxBurstKBps", paramtable.Get().CommonCfg.DiskWriteRateLimiterMaxBurstKBps.GetAsUint64()),
-			mlog.Uint64("avgKBps", paramtable.Get().CommonCfg.DiskWriteRateLimiterAvgKBps.GetAsUint64()),
-			mlog.Int("highPriorityRatio", paramtable.Get().CommonCfg.DiskWriteRateLimiterHighPriorityRatio.GetAsInt()),
-			mlog.Int("middlePriorityRatio", paramtable.Get().CommonCfg.DiskWriteRateLimiterMiddlePriorityRatio.GetAsInt()),
-			mlog.Int("lowPriorityRatio", paramtable.Get().CommonCfg.DiskWriteRateLimiterLowPriorityRatio.GetAsInt()))
+		node.refreshAsyncFileIO()
 	}
+}
+
+func (node *QueryNode) refreshAsyncFileIO() {
+	node.diskWriterMu.Lock()
+	defer node.diskWriterMu.Unlock()
+	if node.diskWriterRefreshPending {
+		node.refreshDiskWriterLocked()
+		return
+	}
+	cfg := &paramtable.Get().CommonCfg
+	backend := cfg.DiskWriteBackend.GetValue()
+	idle := cfg.DiskWriteLowPriorityIdle.GetAsBool()
+	if err := initcore.UpdateAsyncFileIOConfig(backend, idle); err != nil {
+		mlog.Warn(node.ctx, "Failed to update async file I/O settings", mlog.Err(err))
+		return
+	}
+	mlog.Info(node.ctx, "Updated async file I/O settings",
+		mlog.String("backend", backend), mlog.Bool("lowPriorityIdle", idle))
+}
+
+func (node *QueryNode) ReconfigDiskFileWriterParams(evt *config.Event) {
+	if !evt.HasUpdated {
+		return
+	}
+	node.diskWriterMu.Lock()
+	defer node.diskWriterMu.Unlock()
+	node.refreshDiskWriterLocked()
+}
+
+func (node *QueryNode) refreshDiskWriterLocked() {
+	err := initcore.InitDiskFileWriterConfig(paramtable.Get())
+	node.diskWriterRefreshPending = err != nil
+	if err != nil {
+		mlog.Warn(node.ctx, "QueryNode failed to reconfigure file writer params", mlog.Err(err))
+		return
+	}
+	mlog.Info(node.ctx, "QueryNode reconfig file writer params successfully",
+		mlog.String("mode", paramtable.Get().CommonCfg.DiskWriteMode.GetValue()),
+		mlog.String("backend", paramtable.Get().CommonCfg.DiskWriteBackend.GetValue()),
+		mlog.Uint64("bufferSize", paramtable.Get().CommonCfg.DiskWriteBufferSizeKb.GetAsUint64()),
+		mlog.Int("nrThreads", paramtable.Get().CommonCfg.DiskWriteNumThreads.GetAsInt()),
+		mlog.Uint64("refillPeriodUs", paramtable.Get().CommonCfg.DiskWriteRateLimiterRefillPeriodUs.GetAsUint64()),
+		mlog.Uint64("maxBurstKBps", paramtable.Get().CommonCfg.DiskWriteRateLimiterMaxBurstKBps.GetAsUint64()),
+		mlog.Uint64("avgKBps", paramtable.Get().CommonCfg.DiskWriteRateLimiterAvgKBps.GetAsUint64()),
+		mlog.Int("highPriorityRatio", paramtable.Get().CommonCfg.DiskWriteRateLimiterHighPriorityRatio.GetAsInt()),
+		mlog.Int("middlePriorityRatio", paramtable.Get().CommonCfg.DiskWriteRateLimiterMiddlePriorityRatio.GetAsInt()),
+		mlog.Int("lowPriorityRatio", paramtable.Get().CommonCfg.DiskWriteRateLimiterLowPriorityRatio.GetAsInt()))
 }
 
 func (node *QueryNode) RegisterSegcoreConfigWatcher() {
@@ -235,6 +271,10 @@ func (node *QueryNode) RegisterSegcoreConfigWatcher() {
 		config.NewHandler("common.threadCoreCoefficient.maxThreadsSize", ResizeAllPools))
 	pt.Watch(pt.CommonCfg.DiskWriteMode.Key,
 		config.NewHandler("common.diskWriteMode", node.ReconfigDiskFileWriterParams))
+	pt.Watch(pt.CommonCfg.DiskWriteBackend.Key,
+		config.NewHandler("common.diskWriteBackend", node.reconfigAsyncFileIO))
+	pt.Watch(pt.CommonCfg.DiskWriteLowPriorityIdle.Key,
+		config.NewHandler("common.diskWriteLowPriorityIdle", node.reconfigAsyncFileIO))
 	pt.Watch(pt.CommonCfg.DiskWriteBufferSizeKb.Key,
 		config.NewHandler("common.diskWriteBufferSizeKb", node.ReconfigDiskFileWriterParams))
 	pt.Watch(pt.CommonCfg.DiskWriteNumThreads.Key,
@@ -251,6 +291,8 @@ func (node *QueryNode) RegisterSegcoreConfigWatcher() {
 		config.NewHandler("common.diskWriteRateLimiter.middlePriorityRatio", node.ReconfigDiskFileWriterParams))
 	pt.Watch(pt.CommonCfg.DiskWriteRateLimiterLowPriorityRatio.Key,
 		config.NewHandler("common.diskWriteRateLimiter.lowPriorityRatio", node.ReconfigDiskFileWriterParams))
+	// Watch does not replay changes made while InitQueryNode was running.
+	node.refreshAsyncFileIO()
 	pt.Watch(pt.QueryNodeCfg.LoadFieldDataCellTargetSizeBytes.Key,
 		config.NewHandler("queryNode.segcore.load.fieldData.cellTargetSizeBytes", func(evt *config.Event) {
 			if !evt.HasUpdated {

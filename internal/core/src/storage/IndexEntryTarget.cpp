@@ -16,8 +16,11 @@
 
 #include "storage/IndexEntryTarget.h"
 
-#include <limits>
+#include <filesystem>
 #include <unistd.h>
+#include "storage/EntryStreamUtils.h"
+#include "storage/LocalFileIOPool.h"
+#include "folly/coro/WithCancellation.h"
 
 namespace milvus::storage {
 
@@ -38,16 +41,47 @@ IndexFileTarget::~IndexFileTarget() {
 
 void
 IndexFileTarget::Prepare(io::Priority priority) {
-    if (Prepared()) {
-        return;
+    if (!Prepared()) {
+        writer_ = std::make_unique<PositionedFileWriter>(
+            path, file_size, priority, write_mode);
     }
-    AssertInfo(
-        file_size <= static_cast<size_t>(std::numeric_limits<off_t>::max()),
-        "Staging file '{}' size {} exceeds off_t range",
-        path,
-        file_size);
-    writer_ = std::make_unique<PositionedFileWriter>(
-        path, file_size, priority, write_mode);
+}
+
+folly::coro::Task<void>
+IndexFileTarget::PrepareAsync(proto::common::LoadPriority priority,
+                              folly::CancellationToken token) {
+    if (Prepared())
+        co_return;
+    const auto backend = AsyncFileIO::GetBackend();
+    auto open = [&]() -> folly::coro::Task<void> {
+        ThrowIfCancelled(token, "IndexFileTarget::Prepare");
+        auto parent = std::filesystem::path(path).parent_path();
+        if (!parent.empty()) {
+            std::error_code error;
+            std::filesystem::create_directories(parent, error);
+            if (error) {
+                ThrowInfo(ErrorCode::FileCreateFailed,
+                          "Failed to create index directory '{}': {}",
+                          parent.string(),
+                          error.message());
+            }
+        }
+
+        writer_ = co_await folly::coro::co_withCancellation(
+            token,
+            PositionedFileWriter::OpenAsync(
+                path,
+                file_size,
+                io::GetPriorityFromLoadPriority(priority),
+                write_mode,
+                std::nullopt,
+                backend));
+    };
+    if (AsyncFileIO::GetInstance(backend).UsingIoUring()) {
+        co_await open();
+    } else {
+        co_await RunLocalFileIOAsync(open(), priority);
+    }
 }
 
 void
@@ -56,13 +90,40 @@ IndexFileTarget::WriteAt(size_t offset, const void* data, size_t bytes) {
     writer_->WriteAt(offset, data, bytes);
 }
 
+folly::coro::Task<void>
+IndexFileTarget::WriteAtAsync(size_t offset,
+                              const void* data,
+                              size_t bytes,
+                              folly::CancellationToken token) {
+    AssertInfo(writer_ != nullptr, "Staging file '{}' is not open", path);
+    return writer_->WriteAtAsync(offset, data, bytes, std::move(token));
+}
+
 void
 IndexFileTarget::Finish() {
-    if (finished_) {
-        return;
+    if (!finished_) {
+        AssertInfo(writer_ != nullptr, "Staging file '{}' is not open", path);
+        writer_->Finish();
+        writer_.reset();
+        finished_ = true;
     }
+}
+
+folly::coro::Task<void>
+IndexFileTarget::FinishAsync(proto::common::LoadPriority priority,
+                             folly::CancellationToken token) {
+    if (finished_)
+        co_return;
     AssertInfo(writer_ != nullptr, "Staging file '{}' is not open", path);
-    writer_->Finish();
+    auto finish = [&]() -> folly::coro::Task<void> {
+        ThrowIfCancelled(token, "IndexFileTarget::Finish");
+        co_await writer_->FinishAsync();
+    };
+    if (writer_->UsingIoUring()) {
+        co_await finish();
+    } else {
+        co_await RunLocalFileIOAsync(finish(), priority);
+    }
     writer_.reset();
     finished_ = true;
 }

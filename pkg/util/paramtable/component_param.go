@@ -401,9 +401,11 @@ type commonConfig struct {
 	ManifestFFIConcurrency              ParamItem `refreshable:"false"`
 	SimdType                            ParamItem `refreshable:"false"`
 
-	DiskWriteMode         ParamItem `refreshable:"true"`
-	DiskWriteBufferSizeKb ParamItem `refreshable:"true"`
-	DiskWriteNumThreads   ParamItem `refreshable:"true"`
+	DiskWriteMode            ParamItem `refreshable:"true"`
+	DiskWriteBackend         ParamItem `refreshable:"true"`
+	DiskWriteLowPriorityIdle ParamItem `refreshable:"true"`
+	DiskWriteBufferSizeKb    ParamItem `refreshable:"true"`
+	DiskWriteNumThreads      ParamItem `refreshable:"true"`
 
 	DiskWriteRateLimiterRefillPeriodUs      ParamItem `refreshable:"true"`
 	DiskWriteRateLimiterAvgKBps             ParamItem `refreshable:"true"`
@@ -1125,11 +1127,33 @@ The options include 'direct' and 'buffered'. The default value is 'buffered'.`,
 	}
 	p.DiskWriteMode.Init(base.mgr)
 
+	p.DiskWriteBackend = ParamItem{
+		Key:          "common.diskWriteBackend",
+		Version:      "2.6.0",
+		DefaultValue: "pool",
+		Doc: `Backend for positioned writes during index loading and file-backed chunk creation: 'pool' or 'io_uring'.
+The default is 'pool'. Changes affect newly opened files. If io_uring initialization is unavailable,
+index writes use the local file I/O pool; chunk writes run synchronously in their current task.
+This is independent of diskWriteMode (buffered/direct).`,
+		Export: true,
+	}
+	p.DiskWriteBackend.Init(base.mgr)
+
+	p.DiskWriteLowPriorityIdle = ParamItem{
+		Key:          "common.diskWriteLowPriorityIdle",
+		Version:      "2.6.0",
+		DefaultValue: "true",
+		Doc:          "Use the IDLE I/O class for LOW io_uring writes. Disable to leave ioprio at zero (thread default). Applies to newly prepared requests.",
+		Export:       true,
+	}
+	p.DiskWriteLowPriorityIdle.Init(base.mgr)
+
 	p.DiskWriteBufferSizeKb = ParamItem{
 		Key:          "common.diskWriteBufferSizeKb",
 		Version:      "2.6.0",
 		DefaultValue: "64",
-		Doc: `Disk write buffer size in KB, used for both 'direct' and 'buffered' modes, default is 64KB.
+		Doc: `Sequential FileWriter buffer size in KB. Applied in direct mode. Buffered mode keeps the last applied size, initially 64 KB.
+File-backed chunk plans use fixed 1 MiB staging blocks instead.
 Current valid range is [4, 65536]. If the value is not aligned to 4KB, it will be rounded up to the nearest multiple of 4KB.`,
 		Export: true,
 	}

@@ -11,6 +11,7 @@
 
 #pragma once
 #include <memory>
+#include <optional>
 #include <sys/mman.h>
 
 #ifndef MAP_POPULATE
@@ -23,6 +24,7 @@
 #include <utility>
 #include "common/EasyAssert.h"
 #include "storage/FileWriter.h"
+#include "common/ChunkWritePlan.h"
 
 namespace milvus {
 class ChunkTarget {
@@ -38,6 +40,23 @@ class ChunkTarget {
      */
     virtual void
     write(const void* data, size_t size) = 0;
+
+    // Stable sources may be borrowed by a planning target. Their owners must
+    // stay alive until release has completed all writes.
+    virtual void
+    write_view(const void* data, size_t size) {
+        write(data, size);
+    }
+
+    virtual void
+    keep_alive(std::shared_ptr<const void>) {
+    }
+
+    virtual void
+    write_zeros(size_t size);
+
+    virtual void
+    write_booleans(const uint8_t* bits, size_t offset, size_t count);
 
     /**
      * @brief finish writing and return the data pointer to the caller
@@ -62,6 +81,11 @@ enum class MmapChunkWritebackMode {
     FdatasyncOnFinish,
 };
 
+struct ChunkWriteContext {
+    folly::CancellationToken token;
+    std::optional<storage::LoadOrder> order;
+};
+
 class MmapChunkTarget : public ChunkTarget {
  public:
     explicit MmapChunkTarget(std::string file_path,
@@ -69,22 +93,43 @@ class MmapChunkTarget : public ChunkTarget {
                              size_t cap,
                              storage::io::Priority io_prio,
                              MmapChunkWritebackMode writeback_mode =
-                                 MmapChunkWritebackMode::Disabled)
-        : file_path_(std::move(file_path)), cap_(cap), populate_(populate) {
-        file_writer_ =
-            std::make_unique<storage::FileWriter>(file_path_, io_prio);
+                                 MmapChunkWritebackMode::Disabled,
+                             const ChunkWriteContext& context = {})
+        : MmapChunkTarget(std::move(file_path), populate, cap, context.token) {
+        file_writer_ = std::make_unique<storage::PositionedFileWriter>(
+            file_path_, cap_, io_prio, std::nullopt, context.order);
         if (writeback_mode == MmapChunkWritebackMode::FdatasyncOnFinish) {
             file_writer_->SetFdatasyncOnFinish();
         }
     }
+
+    static folly::coro::Task<std::shared_ptr<MmapChunkTarget>>
+    CreateAsync(std::string file_path,
+                bool populate,
+                size_t cap,
+                storage::io::Priority io_prio,
+                MmapChunkWritebackMode writeback_mode,
+                ChunkWriteContext context);
 
     ~MmapChunkTarget() override;
 
     void
     write(const void* data, size_t size) override;
 
+    void
+    write_view(const void* data, size_t size) override;
+    void
+    keep_alive(std::shared_ptr<const void> owner) override;
+    void
+    write_zeros(size_t size) override;
+    void
+    write_booleans(const uint8_t* bits, size_t offset, size_t count) override;
+
     char*
     release() override;
+
+    [[nodiscard]] folly::coro::Task<char*>
+    releaseAsync();
 
     // Disarm fallback cleanup after ChunkMmapGuard owns the mapping and path.
     void
@@ -94,16 +139,33 @@ class MmapChunkTarget : public ChunkTarget {
     tell() override;
 
  private:
-    void
-    flush();
+    friend class ArrayChunkWriter;
+    friend class ChunkBitmap;
 
-    std::unique_ptr<storage::FileWriter> file_writer_{nullptr};
+    MmapChunkTarget(std::string file_path,
+                    bool populate,
+                    size_t cap,
+                    folly::CancellationToken token)
+        : token_(std::move(token)),
+          file_path_(std::move(file_path)),
+          cap_(cap),
+          populate_(populate) {
+    }
+
+    // Borrows the prepared ARRAY writer, retained by keep_alive().
+    void
+    write_array_payload(const ArrayChunkWriter& writer, size_t size);
+
+    void
+    CheckWrite(size_t size) const;
+
+    std::unique_ptr<storage::PositionedFileWriter> file_writer_{nullptr};
+    folly::CancellationToken token_;
+    std::optional<ChunkWritePlan> plan_{std::in_place};
     std::string file_path_{};
     size_t cap_{0};
-    size_t size_{0};
     bool populate_{false};
     char* mapped_data_{nullptr};
-    bool owns_file_{true};
 };
 
 class MemChunkTarget : public ChunkTarget {

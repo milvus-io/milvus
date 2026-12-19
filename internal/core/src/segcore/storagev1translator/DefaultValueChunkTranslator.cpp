@@ -9,6 +9,7 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
+#include "storage/LoadScheduling.h"
 #include "segcore/storagev1translator/DefaultValueChunkTranslator.h"
 #include "storage/LocalFileIOPool.h"
 
@@ -24,6 +25,7 @@
 #include "common/Array.h"
 #include "common/Chunk.h"
 #include "common/ChunkWriter.h"
+#include "common/ChunkWritePlan.h"
 #include "common/EasyAssert.h"
 #include "common/Json.h"
 #include "common/Types.h"
@@ -243,9 +245,14 @@ DefaultValueChunkTranslator::estimated_loading_usage(
             cell_bytes += value_size * rows;
         }
     }
+    // Only struct cells serialize during loading; other buffers are pre-built.
+    const int64_t write_buffers =
+        use_mmap_ && !mmap_dir_path_.empty() && struct_offsets_ && !cids.empty()
+            ? ChunkWritePlan::kMaxBufferBytes
+            : 0;
     return {use_mmap_ ? cachinglayer::ResourceUsage{0, cell_bytes}
                       : cachinglayer::ResourceUsage{cell_bytes, 0},
-            {},
+            {write_buffers, 0},
             {}};
 }
 
@@ -270,7 +277,11 @@ DefaultValueChunkTranslator::struct_row_is_valid(int64_t row) const {
 
 milvus::ChunkBuffer
 DefaultValueChunkTranslator::build_buffer_for_rows(
-    int64_t row_begin, int64_t num_rows, const std::string& suffix) const {
+    int64_t row_begin,
+    int64_t num_rows,
+    const std::string& suffix,
+    proto::common::LoadPriority priority,
+    const ChunkWriteContext& context) const {
     auto data_type = field_meta_.get_data_type();
     arrow::ArrayVector array_vec;
     if (struct_offsets_) {
@@ -385,8 +396,9 @@ DefaultValueChunkTranslator::build_buffer_for_rows(
                                            array_vec,
                                            mmap_populate_,
                                            filepath.string(),
-                                           proto::common::LoadPriority::HIGH,
-                                           writeback_mode_);
+                                           priority,
+                                           writeback_mode_,
+                                           context);
     }
 }
 
@@ -401,6 +413,14 @@ DefaultValueChunkTranslator::get_cells(
 folly::coro::Task<DefaultValueChunkTranslator::CellResults>
 DefaultValueChunkTranslator::get_cells_async(
     milvus::OpContext* ctx, const std::vector<cachinglayer::cid_t>& cids) {
+    const auto caller_token =
+        co_await folly::coro::co_current_cancellation_token;
+    const auto token = folly::cancellation_token_merge(
+        ctx ? ctx->cancellation_token : folly::CancellationToken{},
+        caller_token);
+    const auto priority = ResolveLoadPriority(ctx);
+    const auto order = storage::GetLoadOrder(
+        co_await folly::coro::co_current_executor, ctx, priority);
     auto load = [&]() -> CellResults {
         std::vector<std::pair<milvus::cachinglayer::cid_t,
                               std::unique_ptr<milvus::Chunk>>>
@@ -416,8 +436,12 @@ DefaultValueChunkTranslator::get_cells_async(
 
             std::unique_ptr<milvus::Chunk> chunk;
             if (struct_offsets_) {
-                auto buffer = build_buffer_for_rows(
-                    rows_begin, num_rows, fmt::format("_cell_{}", cid));
+                auto buffer =
+                    build_buffer_for_rows(rows_begin,
+                                          num_rows,
+                                          fmt::format("_cell_{}", cid),
+                                          priority,
+                                          {token, order});
                 chunk = milvus::make_chunk_from_buffer(field_meta_, buffer, 0);
             } else if (can_share_buffer_) {
                 // Fixed-width types: share the pre-built buffer, override row count
@@ -446,8 +470,8 @@ DefaultValueChunkTranslator::get_cells_async(
     };
     if (struct_offsets_ && use_mmap_ && !mmap_dir_path_.empty()) {
         CellResults result;
-        co_await storage::RunLocalFileIOAsync(
-            [&] { result = load(); }, proto::common::LoadPriority::HIGH);
+        co_await storage::RunLocalFileWriteAsync([&] { result = load(); },
+                                                 priority);
         co_return result;
     }
     co_return load();
