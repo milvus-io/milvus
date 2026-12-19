@@ -2,12 +2,15 @@ package dql
 
 import (
 	"context"
+	"slices"
+	"time"
 
 	"go.opentelemetry.io/otel"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/reduce"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
@@ -817,10 +820,17 @@ func reduceResults(ctx context.Context, toReduceResults []*internalpb.SearchResu
 
 	log := mlog.With()
 	// Decode all search results
+	start := time.Now()
 	validSearchResults, err := decodeSearchResults(ctx, toReduceResults, nq)
 	if err != nil {
 		log.Warn(ctx, "failed to decode search results", mlog.Err(err))
 		return nil, err
+	}
+	elapsed := time.Since(start)
+	if slices.ContainsFunc(toReduceResults, func(result *internalpb.SearchResults) bool {
+		return result.GetResultData() == nil && result.GetSlicedBlob() != nil
+	}) {
+		metrics.ProxyDecodeResultLatency.WithLabelValues(paramtable.GetStringNodeID(), metrics.SearchLabel).Observe(float64(elapsed) / float64(time.Millisecond))
 	}
 
 	if len(validSearchResults) <= 0 {

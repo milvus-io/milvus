@@ -55,16 +55,14 @@ func TestSplitSearchResultPreservesGroupColumns(t *testing.T) {
 			}
 			values = append(values, typeutil.GetDataIterator(group)(0))
 			buffer := &orderedChildBuffer{}
-			_, err := buffer.accept(chunk, 2, 2)
-			require.NoError(t, err)
+			require.NoError(t, buffer.accept(chunk, chunk.GetResultData()))
 			unit := buffer.front()
 			withGroup, err := buffer.reducibleByteSize(unit)
 			require.NoError(t, err)
 			unit.data.GroupByFieldValue = nil
 			unit.data.GroupByFieldValues = nil
 			buffer = &orderedChildBuffer{}
-			_, err = buffer.accept(chunk, 2, 2)
-			require.NoError(t, err)
+			require.NoError(t, buffer.accept(chunk, chunk.GetResultData()))
 			withoutGroup, err := buffer.reducibleByteSize(unit)
 			require.NoError(t, err)
 			require.Greater(t, withGroup, withoutGroup)

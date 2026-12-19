@@ -475,7 +475,9 @@ func TestQueryTask_all(t *testing.T) {
 			limit:  100,
 			offset: 100,
 		}
+		decodeCount := decodeResultHistogram(t, task.getQueryLabel()).GetSampleCount()
 		assert.NoError(t, task.PostExecute(ctx))
+		assert.Equal(t, decodeCount, decodeResultHistogram(t, task.getQueryLabel()).GetSampleCount())
 		assert.Equal(t, executed+1, executeLatencyCount(t, task.getQueryLabel(), "query"))
 
 		for i := 0; i < len(task.result.FieldsData); i++ {
