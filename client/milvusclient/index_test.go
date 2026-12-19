@@ -181,6 +181,47 @@ func (s *IndexSuite) TestDescribeIndex() {
 		s.ErrorIs(err, merr.ErrIndexNotFound)
 	})
 
+	s.Run("empty_index_name_no_match_returns_error", func() {
+		collectionName := fmt.Sprintf("coll_%s", s.randString(6))
+		indexName := fmt.Sprintf("idx_%s", s.randString(6))
+		s.mock.EXPECT().DescribeIndex(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, dir *milvuspb.DescribeIndexRequest) (*milvuspb.DescribeIndexResponse, error) {
+			s.Equal(collectionName, dir.GetCollectionName())
+			s.Empty(dir.GetIndexName())
+			// empty index name: server returns all indexes
+			return &milvuspb.DescribeIndexResponse{
+				Status: merr.Success(),
+				IndexDescriptions: []*milvuspb.IndexDescription{
+					{IndexName: indexName, Params: []*commonpb.KeyValuePair{
+						{Key: index.IndexTypeKey, Value: string(index.FMINDEX)},
+					}},
+				},
+			}, nil
+		}).Once()
+
+		_, err := s.client.DescribeIndex(ctx, NewDescribeIndexOption(collectionName, ""))
+		s.Error(err)
+		s.ErrorIs(err, merr.ErrIndexNotFound)
+	})
+
+	s.Run("index_name_mismatch_returns_error", func() {
+		collectionName := fmt.Sprintf("coll_%s", s.randString(6))
+		indexName := fmt.Sprintf("idx_%s", s.randString(6))
+		s.mock.EXPECT().DescribeIndex(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, dir *milvuspb.DescribeIndexRequest) (*milvuspb.DescribeIndexResponse, error) {
+			s.Equal(collectionName, dir.GetCollectionName())
+			s.Equal(indexName, dir.GetIndexName())
+			return &milvuspb.DescribeIndexResponse{
+				Status: merr.Success(),
+				IndexDescriptions: []*milvuspb.IndexDescription{
+					{IndexName: fmt.Sprintf("other_%s", s.randString(4))},
+				},
+			}, nil
+		}).Once()
+
+		_, err := s.client.DescribeIndex(ctx, NewDescribeIndexOption(collectionName, indexName))
+		s.Error(err)
+		s.ErrorIs(err, merr.ErrIndexNotFound)
+	})
+
 	s.Run("failure", func() {
 		collectionName := fmt.Sprintf("coll_%s", s.randString(6))
 		indexName := fmt.Sprintf("idx_%s", s.randString(6))
