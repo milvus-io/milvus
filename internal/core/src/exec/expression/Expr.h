@@ -351,7 +351,9 @@ class Expr : public std::enable_shared_from_this<Expr> {
     // whose operands keep that property (AND/OR) override this to accept the
     // mark and propagate it to their inputs; everywhere else (in particular
     // NOT, where FALSE and UNKNOWN produce different results) the default
-    // no-op stops the propagation.
+    // no-op stops the propagation. A marked expression need only preserve
+    // the set of TRUE rows. Its output may encode UNKNOWN as valid FALSE,
+    // so callers must not use validity to distinguish UNKNOWN from FALSE.
     virtual void
     MarkNullRejecting() {
     }
@@ -2730,7 +2732,7 @@ class SegmentExpr : public Expr {
     template <typename T, typename FUNC, typename... ValTypes>
     VectorPtr
     ProcessIndexChunks(FUNC func, const ValTypes&... values) {
-        return ProcessIndexChunksImpl<T>(func, false, values...);
+        return ProcessIndexChunksImpl<T>(func, false, nullptr, values...);
     }
 
     // ProcessIndexChunks with func_returns_row_level flag
@@ -2739,7 +2741,7 @@ class SegmentExpr : public Expr {
     template <typename T, typename FUNC, typename... ValTypes>
     VectorPtr
     ProcessIndexChunksWithRowLevel(FUNC func, const ValTypes&... values) {
-        return ProcessIndexChunksImpl<T>(func, true, values...);
+        return ProcessIndexChunksImpl<T>(func, true, nullptr, values...);
     }
 
     TargetBitmap
@@ -2789,9 +2791,13 @@ class SegmentExpr : public Expr {
 
     template <typename T, typename FUNC, typename... ValTypes>
     VectorPtr
-    ProcessIndexChunksImpl(FUNC func,
-                           bool func_returns_row_level,
-                           const ValTypes&... values) {
+    ProcessIndexChunksImpl(
+        FUNC func,
+        bool func_returns_row_level,
+        const std::conditional_t<std::is_same_v<T, std::string_view>,
+                                 std::string,
+                                 T>* point,
+        const ValTypes&... values) {
         typedef std::
             conditional_t<std::is_same_v<T, std::string_view>, std::string, T>
                 IndexInnerType;
@@ -2822,6 +2828,28 @@ class SegmentExpr : public Expr {
                 [this]() { return CacheSignature(); },
                 active_count_,
                 [&]() -> ExprCacheHelper::ComputeResult {
+                    if (execute_all_at_once_ && !cached_is_nested_index_ &&
+                        index_ptr->Count() == active_count_) {
+                        if (auto validity = index_ptr->SharedValidity()) {
+                            if (point) {
+                                if (auto posting =
+                                        index_ptr->SharedPosting(*point)) {
+                                    AssertInfo(posting->size() == active_count_,
+                                               "unexpected posting size");
+                                    return {TargetBitmap{},
+                                            TargetBitmap{},
+                                            std::move(validity),
+                                            std::move(posting)};
+                                }
+                            }
+                            auto data = func(index_ptr, values...);
+                            AssertInfo(data.size() == active_count_,
+                                       "unexpected index result size");
+                            return {std::move(data),
+                                    TargetBitmap{},
+                                    std::move(validity)};
+                        }
+                    }
                     TargetBitmap res = func(index_ptr, values...);
 
                     TargetBitmap valid_res;
@@ -2834,6 +2862,10 @@ class SegmentExpr : public Expr {
                 },
                 /*enable_cache_write=*/true,
                 flight_eligible ? &flight_options : nullptr);
+            if (cached.column) {
+                current_index_chunk_pos_ += active_count_;
+                return std::move(cached.column);
+            }
             cached_index_chunk_res_ = cached.result;
             cached_index_chunk_valid_res_ = cached.valid;
             cached_index_chunk_id_ = 0;

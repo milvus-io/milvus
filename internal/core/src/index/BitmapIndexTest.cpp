@@ -983,6 +983,7 @@ TEST(BitmapIndexNaNTest, FloatInNotInAndRangeSkipNaN) {
         auto index = std::make_shared<index::BitmapIndex<double>>(ctx);
         index->Build(data.size(), data.data(), valid.get());
 
+        EXPECT_FALSE(index->SharedPosting(nan));
         auto in_mixed = index->In(mixed.size(), mixed.data());
         ASSERT_EQ(in_mixed.size(), n);
         EXPECT_TRUE(in_mixed[0]);
@@ -1028,4 +1029,44 @@ TEST(BitmapIndexNaNTest, FloatInNotInAndRangeSkipNaN) {
     // Exercise both BITSET (< 500 distinct keys) and ROARING (>= 500 keys).
     check_mode(4);
     check_mode(static_cast<size_t>(DEFAULT_BITMAP_INDEX_BUILD_MODE_BOUND + 5));
+}
+
+TEST(BitmapIndexSharingTest, ValiditySurvivesIndexRelease) {
+    const int64_t data[] = {1, 2, 3};
+    const bool valid[] = {true, false, true};
+    auto index = std::make_unique<milvus::index::BitmapIndex<int64_t>>();
+    index->Build(3, data, valid);
+    auto shared = index->SharedValidity();
+    ASSERT_TRUE(shared);
+    EXPECT_EQ(shared->kind, milvus::ValidityKind::Mixed);
+    ASSERT_TRUE(shared->bits);
+    EXPECT_EQ(shared->bits, index->SharedValidity()->bits);
+    index.reset();
+    EXPECT_EQ(shared->bits->count(), 2);
+    EXPECT_FALSE((*shared->bits)[1]);
+}
+
+TEST(BitmapIndexSharingTest, DenseUnionAcrossBlocksAndTail) {
+    std::vector<int64_t> data(1025);
+    for (size_t i = 0; i < data.size(); ++i) data[i] = i % 4;
+    milvus::index::BitmapIndex<int64_t> index;
+    index.Build(data.size(), data.data(), nullptr);
+    const int64_t keys[] = {8, 1, 1, 2, 3};
+    EXPECT_TRUE(index.In(1, keys).none());
+    auto matches = index.In(5, keys);
+    for (size_t i = 0; i < data.size(); ++i) {
+        EXPECT_EQ(bool(matches[i]), i % 4 != 0);
+    }
+}
+
+TEST(BitmapIndexSharingTest, PostingSurvivesIndexRelease) {
+    const int64_t data[] = {1, 2, 1};
+    auto index = std::make_unique<milvus::index::BitmapIndex<int64_t>>();
+    index->Build(3, data, nullptr);
+    EXPECT_FALSE(index->SharedPosting(3));
+    auto posting = index->SharedPosting(1);
+    ASSERT_TRUE(posting);
+    EXPECT_EQ(posting, index->SharedPosting(1));
+    index.reset();
+    EXPECT_EQ(posting->count(), 2);
 }

@@ -19,6 +19,7 @@
 #include <folly/ScopeGuard.h>
 
 #include <algorithm>
+#include <cassert>
 
 #include "LikeConjunctExpr.h"
 #include "UnaryExpr.h"
@@ -63,23 +64,15 @@ PhyConjunctFilterExpr::BuildActiveBitmap(const ColumnVectorPtr& vec) {
     //   can stop. A NULL row can still become TRUE (NULL OR TRUE = TRUE),
     //   so null-rejection does not shrink the active set for OR.
     const size_t size = vec->size();
-    TargetBitmapView data(vec->GetRawData(), size);
-    TargetBitmapView valid(vec->GetValidRawData(), size);
-    if (is_and_) {
-        if (null_rejecting_) {
-            TargetBitmap active_rows(data);
-            active_rows.inplace_and(valid, size);  // data & valid
-            return active_rows;
-        }
-        TargetBitmap active_rows(valid);
-        active_rows.inplace_sub(data, size);  // valid & ~data
-        active_rows.flip();                   // data | ~valid
-        return active_rows;
+    const auto* data = vec->BitmapWords();
+    TargetBitmap active(size);
+    for (size_t i = 0; i < active.size_in_elements(); ++i) {
+        const auto valid = vec->ValidityWord(i);
+        active.data()[i] =
+            is_and_ ? (null_rejecting_ ? data[i] & valid : data[i] | ~valid)
+                    : ~(data[i] & valid);
     }
-    TargetBitmap active_rows(data);
-    active_rows.inplace_and(valid, size);  // data & valid
-    active_rows.flip();                    // ~data | ~valid
-    return active_rows;
+    return active;
 }
 
 void
@@ -96,6 +89,9 @@ PhyConjunctFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
     span.SetAttribute("is_and", is_and_);
 
     EvalCtx::BitmapInput inherited_bitmap;
+#ifndef NDEBUG
+    std::optional<TargetBitmap> borrowed_snapshot;
+#endif
     bool has_result = false;
     auto restore_bitmap =
         folly::makeGuard([&context, &inherited_bitmap, &has_result] {
@@ -176,6 +172,15 @@ PhyConjunctFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
         }
         VectorPtr input_result;
         inputs_[idx]->Eval(context, input_result);
+#ifndef NDEBUG
+        if (borrowed_snapshot) {
+            auto parent = GetColumnVector(result);
+            TargetBitmapView current(parent->GetRawData(), parent->size());
+            assert(*borrowed_snapshot == current &&
+                   "child modified the borrowed AND mask");
+            borrowed_snapshot.reset();
+        }
+#endif
 
         ColumnVectorPtr all_flat_result;
         if (!has_result) {
@@ -189,11 +194,11 @@ PhyConjunctFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
             auto input_flat_result = GetColumnVector(input_result);
             all_flat_result = GetColumnVector(result);
             if (is_and_) {
-                common::ThreeValuedLogicOp::And(all_flat_result,
-                                                input_flat_result);
+                common::ThreeValuedLogicOp::And(
+                    all_flat_result, input_flat_result, null_rejecting_);
             } else {
-                common::ThreeValuedLogicOp::Or(all_flat_result,
-                                               input_flat_result);
+                common::ThreeValuedLogicOp::Or(
+                    all_flat_result, input_flat_result, null_rejecting_);
             }
         }
 
@@ -202,19 +207,33 @@ PhyConjunctFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
             break;
         }
 
-        auto active_rows = BuildActiveBitmap(all_flat_result);
-        // Local results outside the parent's candidates are unspecified and
-        // must neither reactivate rows nor prevent a batch-level early exit.
         const auto inherited_view = inherited_bitmap.view();
+        // Without an inherited mask an all-valid AND accumulator is
+        // already the active set. It outlives the next child's read-only Eval.
+        const bool borrow =
+            is_and_ && inherited_view.empty() &&
+            all_flat_result->GetValidityKind() == ValidityKind::AllValid;
+        auto active_rows =
+            borrow
+                ? EvalCtx::BitmapInput(TargetBitmapView(
+                      all_flat_result->GetRawData(), all_flat_result->size()))
+                : EvalCtx::BitmapInput(BuildActiveBitmap(all_flat_result));
+        auto active_view = active_rows.view();
+        // Never reactivate rows outside the parent's candidates.
         if (!inherited_view.empty()) {
-            active_rows.inplace_and(inherited_view, active_rows.size());
+            active_view.inplace_and(inherited_view, active_view.size());
         }
-        if (active_rows.none()) {
+        if (active_view.none()) {
             if (!has_input_offset) {
                 SkipFollowingExprs(i + 1);
             }
             return;
         }
+#ifndef NDEBUG
+        if (borrow) {
+            borrowed_snapshot.emplace(active_view);
+        }
+#endif
         context.set_bitmap_input(std::move(active_rows));
     }
 }

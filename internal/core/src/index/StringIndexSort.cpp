@@ -388,7 +388,7 @@ StringIndexSort::Build(size_t n,
 
     index_build_begin_ = std::chrono::system_clock::now();
     total_num_rows_ = n;
-    valid_bitset_ = TargetBitmap(total_num_rows_, false);
+    valid_bitset_ = std::make_shared<TargetBitmap>(total_num_rows_, false);
     idx_to_offsets_.clear();
 
     // Create MemoryImpl and delegate building to it
@@ -397,10 +397,11 @@ StringIndexSort::Build(size_t n,
 
     // Let MemoryImpl handle the building process
     memory_impl->BuildFromRawData(
-        n, values, valid_data, valid_bitset_, idx_to_offsets_);
+        n, values, valid_data, *valid_bitset_, idx_to_offsets_);
     idx_to_offsets_ptr_ = idx_to_offsets_.data();
     idx_to_offsets_size_ = idx_to_offsets_.size();
 
+    validity_kind_ = BitmapValidity::Classify(*valid_bitset_);
     is_built_ = true;
     total_size_ = CalculateTotalSize();
     ComputeByteSize();
@@ -443,7 +444,7 @@ StringIndexSort::BuildWithFieldData(
     CheckRowCount(total_num_rows_);
 
     // Initialize structures
-    valid_bitset_ = TargetBitmap(total_num_rows_, false);
+    valid_bitset_ = std::make_shared<TargetBitmap>(total_num_rows_, false);
     idx_to_offsets_.clear();
 
     // Create MemoryImpl and build directly from field data
@@ -451,15 +452,16 @@ StringIndexSort::BuildWithFieldData(
     if (is_nested_index_) {
         static_cast<StringIndexSortMemoryImpl*>(impl_.get())
             ->BuildFromArrayDataNested(
-                field_datas, total_num_rows_, valid_bitset_, idx_to_offsets_);
+                field_datas, total_num_rows_, *valid_bitset_, idx_to_offsets_);
     } else {
         static_cast<StringIndexSortMemoryImpl*>(impl_.get())
             ->BuildFromFieldData(
-                field_datas, total_num_rows_, valid_bitset_, idx_to_offsets_);
+                field_datas, total_num_rows_, *valid_bitset_, idx_to_offsets_);
     }
     idx_to_offsets_ptr_ = idx_to_offsets_.data();
     idx_to_offsets_size_ = idx_to_offsets_.size();
 
+    validity_kind_ = BitmapValidity::Classify(*valid_bitset_);
     is_built_ = true;
     total_size_ = CalculateTotalSize();
     ComputeByteSize();
@@ -501,7 +503,7 @@ StringIndexSort::Serialize(const Config& config) {
         new uint8_t[valid_bitset_size]);
     memset(valid_bitset_data.get(), 0, valid_bitset_size);
     for (size_t i = 0; i < total_num_rows_; ++i) {
-        if (valid_bitset_[i]) {
+        if ((*valid_bitset_)[i]) {
             valid_bitset_data[i / 8] |= (1 << (i % 8));
         }
     }
@@ -583,11 +585,11 @@ StringIndexSort::LoadWithoutAssemble(const BinarySet& binary_set,
     auto valid_bitset_data = binary_set.GetByName("valid_bitset");
     AssertInfo(valid_bitset_data != nullptr,
                "Failed to find 'valid_bitset' in binary_set");
-    valid_bitset_ = TargetBitmap(total_num_rows_, false);
+    valid_bitset_ = std::make_shared<TargetBitmap>(total_num_rows_, false);
     for (size_t i = 0; i < total_num_rows_; ++i) {
         uint8_t byte = valid_bitset_data->data[i / 8];
         if (byte & (1 << (i % 8))) {
-            valid_bitset_.set(i);
+            valid_bitset_->set(i);
         }
     }
 
@@ -620,17 +622,18 @@ StringIndexSort::LoadWithoutAssemble(const BinarySet& binary_set,
             GetValueFromConfig<std::string>(config, MMAP_FILE_PATH).value();
         mmap_impl->SetMmapFilePath(mmap_path);
         mmap_impl->LoadFromBinary(
-            binary_set, total_num_rows_, valid_bitset_, idx_to_offsets_);
+            binary_set, total_num_rows_, *valid_bitset_, idx_to_offsets_);
         impl_ = std::move(mmap_impl);
     } else {
         LOG_INFO("StringIndexSort: loading with memory strategy");
         impl_ = std::make_unique<StringIndexSortMemoryImpl>();
         impl_->LoadFromBinary(
-            binary_set, total_num_rows_, valid_bitset_, idx_to_offsets_);
+            binary_set, total_num_rows_, *valid_bitset_, idx_to_offsets_);
     }
     idx_to_offsets_ptr_ = idx_to_offsets_.data();
     idx_to_offsets_size_ = idx_to_offsets_.size();
 
+    validity_kind_ = BitmapValidity::Classify(*valid_bitset_);
     is_built_ = true;
     total_size_ = CalculateTotalSize();
     ComputeByteSize();
@@ -645,19 +648,19 @@ StringIndexSort::In(size_t n, const std::string* values) {
 const TargetBitmap
 StringIndexSort::NotIn(size_t n, const std::string* values) {
     assert(impl_ != nullptr);
-    return impl_->NotIn(n, values, total_num_rows_, valid_bitset_);
+    return impl_->NotIn(n, values, total_num_rows_, *valid_bitset_);
 }
 
 const TargetBitmap
 StringIndexSort::IsNull() {
     assert(impl_ != nullptr);
-    return impl_->IsNull(total_num_rows_, valid_bitset_);
+    return impl_->IsNull(total_num_rows_, *valid_bitset_);
 }
 
 TargetBitmap
 StringIndexSort::IsNotNull() {
     assert(impl_ != nullptr);
-    return impl_->IsNotNull(valid_bitset_);
+    return impl_->IsNotNull(*valid_bitset_);
 }
 
 const TargetBitmap
@@ -715,7 +718,7 @@ StringIndexSort::Reverse_Lookup(size_t offset) const {
     assert(impl_ != nullptr);
     return impl_->Reverse_Lookup(offset,
                                  total_num_rows_,
-                                 valid_bitset_,
+                                 *valid_bitset_,
                                  idx_to_offsets_ptr_,
                                  idx_to_offsets_size_);
 }
@@ -725,7 +728,7 @@ StringIndexSort::Reverse_Lookup(size_t offset, std::string& output) const {
     assert(impl_ != nullptr);
     return impl_->Reverse_Lookup(offset,
                                  total_num_rows_,
-                                 valid_bitset_,
+                                 *valid_bitset_,
                                  idx_to_offsets_ptr_,
                                  idx_to_offsets_size_,
                                  output);
@@ -743,7 +746,7 @@ StringIndexSort::CalculateTotalSize() const {
     size += impl_->Size();
     // Add common structures (always present)
     size += idx_to_offsets_size_ * sizeof(int32_t);
-    size += valid_bitset_.size() / 8;
+    size += valid_bitset_->size() / 8;
 
     // Add object overhead
     size += sizeof(*this);
@@ -764,7 +767,7 @@ StringIndexSort::ComputeByteSize() {
     }
 
     // valid_bitset_: TargetBitmap
-    total += valid_bitset_.size_in_bytes();
+    total += valid_bitset_->size_in_bytes();
 
     // Add impl-specific memory usage
     if (impl_) {
@@ -792,7 +795,7 @@ StringIndexSort::WriteEntries(storage::IndexEntryWriter* writer) {
     size_t valid_bitset_size = (total_num_rows_ + 7) / 8;
     std::vector<uint8_t> valid_bitset_data(valid_bitset_size, 0);
     for (size_t i = 0; i < total_num_rows_; ++i) {
-        if (valid_bitset_[i]) {
+        if ((*valid_bitset_)[i]) {
             valid_bitset_data[i / 8] |= (1 << (i % 8));
         }
     }
@@ -821,7 +824,7 @@ StringIndexSort::LoadEntries(storage::IndexEntryReader& reader,
     AssertInfo(
         reader.GetEntrySize("valid_bitset") >= expected_valid_bitset_size,
         "invalid valid_bitset size");
-    valid_bitset_ = TargetBitmap(total_num_rows_, false);
+    valid_bitset_ = std::make_shared<TargetBitmap>(total_num_rows_, false);
     reader.ReadEntryStreamAt(
         "valid_bitset", [&](size_t offset, const uint8_t* data, size_t len) {
             // Plain and encrypted stream slices begin on 4 KiB boundaries, so
@@ -834,7 +837,7 @@ StringIndexSort::LoadEntries(storage::IndexEntryReader& reader,
                 for (size_t bit = 0; bit < 8; ++bit) {
                     const auto row = (offset + i) * 8 + bit;
                     if (row < total_num_rows_ && (data[i] & (1u << bit))) {
-                        valid_bitset_.set(row);
+                        valid_bitset_->set(row);
                     }
                 }
             }
@@ -916,14 +919,14 @@ StringIndexSort::LoadEntries(storage::IndexEntryReader& reader,
 
             mmap_impl->LoadFromFile(data_size,
                                     total_num_rows_,
-                                    valid_bitset_,
+                                    *valid_bitset_,
                                     idx_to_offsets_,
                                     /*skip_idx_to_offsets=*/true);
         } else {
             // Backward compat: old V3 file without persisted idx_to_offsets
             idx_to_offsets_.resize(total_num_rows_);
             mmap_impl->LoadFromFile(
-                data_size, total_num_rows_, valid_bitset_, idx_to_offsets_);
+                data_size, total_num_rows_, *valid_bitset_, idx_to_offsets_);
             idx_to_offsets_ptr_ = idx_to_offsets_.data();
             idx_to_offsets_size_ = idx_to_offsets_.size();
         }
@@ -941,12 +944,13 @@ StringIndexSort::LoadEntries(storage::IndexEntryReader& reader,
             });
         auto mmap_impl = std::make_unique<StringIndexSortMmapImpl>();
         mmap_impl->LoadFromBuffer(
-            std::move(buf), total_num_rows_, valid_bitset_, idx_to_offsets_);
+            std::move(buf), total_num_rows_, *valid_bitset_, idx_to_offsets_);
         idx_to_offsets_ptr_ = idx_to_offsets_.data();
         idx_to_offsets_size_ = idx_to_offsets_.size();
         impl_ = std::move(mmap_impl);
     }
 
+    validity_kind_ = BitmapValidity::Classify(*valid_bitset_);
     is_built_ = true;
     total_size_ = CalculateTotalSize();
     ComputeByteSize();
