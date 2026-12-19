@@ -2819,6 +2819,12 @@ type proxyConfig struct {
 	EnableCachedServiceProvider       ParamItem `refreshable:"true"`
 	EnableLocalCollectionVisibility   ParamItem `refreshable:"true"`
 	MetaCacheFillTimeout              ParamItem `refreshable:"true"`
+	MetaCacheEvictionEnabled          ParamItem `refreshable:"true"`
+	MetaCacheShadowMode               ParamItem `refreshable:"true"`
+	MetaCacheMaxMemoryBytes           ParamItem `refreshable:"true"`
+	MetaCacheMaxCollections           ParamItem `refreshable:"true"`
+	MetaCacheIdleTTL                  ParamItem `refreshable:"true"`
+	MetaCacheMaxConcurrentFills       ParamItem `refreshable:"true"`
 	MaxSearchAggregationResultEntries ParamItem `refreshable:"true"`
 	MaterializeEnabled                ParamItem `refreshable:"true"`
 
@@ -2847,6 +2853,16 @@ func positiveProxyLimitFormatter(defaultValue string) func(string) string {
 			return defaultValue
 		}
 		return v
+	}
+}
+
+func nonNegativeProxyLimitFormatter(defaultValue string) func(string) string {
+	return func(v string) string {
+		val, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		if err != nil || val < 0 {
+			return defaultValue
+		}
+		return strconv.FormatInt(val, 10)
 	}
 }
 
@@ -3626,6 +3642,58 @@ Disabled if the value is less or equal to 0.`,
 		Export: false,
 	}
 	p.MetaCacheFillTimeout.Init(base.mgr)
+	p.MetaCacheEvictionEnabled = ParamItem{
+		Key:          "proxy.metaCache.evictionEnabled",
+		Version:      "3.1.0",
+		DefaultValue: "false",
+		Doc:          "Enable bounded eviction (memory budget, entry cap, and idle TTL) for Proxy MetaCache. Set to false to roll back immediately to unbounded caching.",
+		Export:       false,
+	}
+	p.MetaCacheEvictionEnabled.Init(base.mgr)
+	p.MetaCacheShadowMode = ParamItem{
+		Key:          "proxy.metaCache.shadowMode",
+		Version:      "3.1.0",
+		DefaultValue: "false",
+		Doc:          "When evictionEnabled is false, run a lightweight ID-only shadow S3-FIFO simulator to report projected eviction metrics without removing real MetaCache entries.",
+		Export:       false,
+	}
+	p.MetaCacheShadowMode.Init(base.mgr)
+	p.MetaCacheMaxMemoryBytes = ParamItem{
+		Key:          "proxy.metaCache.maxMemoryBytes",
+		Version:      "3.1.0",
+		DefaultValue: "536870912",
+		Doc:          "Maximum estimated memory budget in bytes for Proxy MetaCache (collections and partition caches combined). Set to 0 to disable the byte limit.",
+		Formatter:    nonNegativeProxyLimitFormatter("536870912"),
+		Export:       false,
+	}
+	p.MetaCacheMaxMemoryBytes.Init(base.mgr)
+	p.MetaCacheMaxCollections = ParamItem{
+		Key:          "proxy.metaCache.maxCollections",
+		Version:      "3.1.0",
+		DefaultValue: "100000",
+		Doc:          "Maximum number of collection entries cached in Proxy MetaCache. Set to 0 to disable the collection count limit.",
+		Formatter:    nonNegativeProxyLimitFormatter("100000"),
+		Export:       false,
+	}
+	p.MetaCacheMaxCollections.Init(base.mgr)
+	p.MetaCacheIdleTTL = ParamItem{
+		Key:          "proxy.metaCache.idleTTL",
+		Version:      "3.1.0",
+		DefaultValue: "1800",
+		Doc:          "Idle time-to-live in seconds for Proxy MetaCache entries when evictionEnabled is true. Set to 0 to disable idle TTL eviction.",
+		Formatter:    nonNegativeProxyLimitFormatter("1800"),
+		Export:       false,
+	}
+	p.MetaCacheIdleTTL.Init(base.mgr)
+	p.MetaCacheMaxConcurrentFills = ParamItem{
+		Key:          "proxy.metaCache.maxConcurrentFills",
+		Version:      "3.1.0",
+		DefaultValue: "64",
+		Doc:          "Maximum number of concurrent Proxy MetaCache miss-fill RPCs to MixCoord/StreamingNode.",
+		Formatter:    positiveProxyLimitFormatter("64"),
+		Export:       false,
+	}
+	p.MetaCacheMaxConcurrentFills.Init(base.mgr)
 	p.GracefulStopTimeout = ParamItem{
 		Key:          "proxy.gracefulStopTimeout",
 		Version:      "2.3.7",
