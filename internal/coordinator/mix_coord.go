@@ -480,6 +480,7 @@ func (s *mixCoordImpl) posixCleanupLoop(ctx context.Context) {
 }
 
 func (s *mixCoordImpl) Stop() error {
+	s.UpdateStateCode(commonpb.StateCode_Abnormal)
 	mlog.Info(s.ctx, "graceful stop")
 	// Deferred, not done first: /management/* is how an operator drives a
 	// drain, and unregistering up front would make this coordinator answer 503
@@ -593,6 +594,7 @@ func (s *mixCoordImpl) GetStateCode() commonpb.StateCode {
 }
 
 func (s *mixCoordImpl) GracefulStop() {
+	s.UpdateStateCode(commonpb.StateCode_Abnormal)
 	if s.streamingCoord != nil {
 		s.streamingCoord.Stop()
 		s.streamingCoord = nil
