@@ -1,0 +1,987 @@
+// Copyright 2026 Zilliz
+// SPDX-License-Identifier: Apache-2.0
+
+#include "avocet/build_config.h"
+#include "avocet/inverted/backend.h"
+#include "avocet/inverted_index.h"
+#include "avocet/load_config.h"
+#include "avocet/search_config.h"
+#include "common/EasyAssert.h"
+#include "common/OpContext.h"
+#include "filemanager/impl/MemoryOutputStream.h"
+
+#include <folly/coro/BlockingWait.h>
+#include <gtest/gtest.h>
+#include <array>
+#include <exception>
+#include <arrow/api.h>
+#include <arrow/io/api.h>
+#include <arrow/ipc/api.h>
+#include <stdexcept>
+#include <cstdio>
+#include <cstdlib>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+
+using namespace avocet;
+using namespace avocet::inverted;
+
+static_assert(ScalarKey<int64_t> && ScalarKey<Utf8>);
+static_assert(!ScalarKey<std::vector<int64_t>>);
+static_assert(
+    std::derived_from<InvertedIndex<int64_t>, avocet::Index<int64_t>>);
+static_assert(!std::copy_constructible<Searcher<int64_t>>);
+
+template <class S>
+concept AsyncOnTemporary = requires(S&& s, BitmapCollector out) {
+    std::move(s).SearchAsync(In<int64_t>{}, out);
+};
+static_assert(!AsyncOnTemporary<Searcher<int64_t>>);
+
+static_assert(std::movable<Inspection> && !std::copyable<Inspection>);
+static_assert(
+    !std::constructible_from<Inspection, IndexSource, InvertedIndexInfo>);
+static_assert(
+    std::same_as<decltype(OpenIndex<int64_t>(IndexSource{}, {}, nullptr)),
+                 Result<std::shared_ptr<avocet::Index<int64_t>>>>);
+static_assert(
+    std::same_as<
+        decltype(OpenIndexAsync<int64_t>(
+            std::declval<Inspection>(), {}, nullptr)),
+        folly::coro::Task<Result<std::shared_ptr<avocet::Index<int64_t>>>>>);
+
+struct State {
+    std::vector<std::string> calls;
+    Properties build;
+    SearchConfig search;
+    std::shared_ptr<arrow::ArrayData> last_rows;
+    std::vector<int64_t> keys;
+    uint64_t documents = 0;
+    int indexes = 0;
+    int destroyed_searchers = 0;
+    std::exception_ptr append_failure;
+    bool fail_finish = false;
+    bool null_finish = false;
+    bool fail_into = false;
+    bool null_into = false;
+    bool fail_write = false;
+    bool supports = true;
+};
+
+template <ScalarKey Key>
+class RequestState final : public avocet::SearcherImpl<Key> {
+ public:
+    RequestState(State& state, std::weak_ptr<int> owner_lifetime)
+        : state_(state), owner_lifetime_(std::move(owner_lifetime)) {
+    }
+
+    ~RequestState() override {
+        EXPECT_FALSE(owner_lifetime_.expired());
+        ++state_.destroyed_searchers;
+    }
+
+    void
+    Search(const Query<Key>&, BitmapCollector) override {
+        EXPECT_EQ(state_.indexes, 1);
+        state_.calls.push_back("search");
+    }
+
+ private:
+    State& state_;
+    std::weak_ptr<int> owner_lifetime_;
+};
+
+template <ScalarKey Key>
+class Index final : public inverted::IndexImpl<Key> {
+ public:
+    explicit Index(State& state) : state_(state) {
+        ++state_.indexes;
+    }
+
+    ~Index() override {
+        --state_.indexes;
+    }
+
+    int64_t
+    Count() const noexcept override {
+        return state_.documents;
+    }
+
+    SearchCapabilities
+    Caps() const noexcept override {
+        return {.in = true};
+    }
+    uint64_t
+    TermCount() const noexcept override {
+        return state_.keys.size();
+    }
+
+    std::unique_ptr<avocet::SearcherImpl<Key>>
+    CreateSearcher(milvus::OpContext*,
+                   const SearchConfig& config) const override {
+        state_.search = config;
+        state_.calls.push_back("searcher");
+        return std::make_unique<RequestState<Key>>(state_, lifetime_);
+    }
+
+ private:
+    State& state_;
+    std::shared_ptr<int> lifetime_ = std::make_shared<int>();
+};
+
+template <ScalarKey Key>
+class Built final : public inverted::BuildResultImpl<Key> {
+ public:
+    explicit Built(State& state) : state_(state) {
+    }
+
+    size_t
+    MemoryUsage() const noexcept override {
+        return 123;
+    }
+
+    void
+    WriteComponents(const ComponentWriter&, milvus::OpContext*) const override {
+        state_.calls.push_back("write");
+        if (state_.fail_write)
+            throw milvus::SegcoreError(milvus::FollyCancel,
+                                       "injected write cancellation");
+    }
+
+    std::shared_ptr<inverted::IndexImpl<Key>>
+        IntoIndex(milvus::OpContext*) && override {
+        state_.calls.push_back("index");
+        if (state_.fail_into)
+            throw milvus::SegcoreError(milvus::FollyCancel,
+                                       "injected conversion cancellation");
+        if (state_.null_into)
+            return nullptr;
+        return std::make_shared<Index<Key>>(state_);
+    }
+
+ private:
+    State& state_;
+};
+
+template <ScalarKey Key>
+class Builder final : public inverted::BuilderImpl<Key> {
+ public:
+    explicit Builder(State& state) : state_(state) {
+    }
+
+    void
+    AddRows(const arrow::Array& rows, milvus::OpContext*) override {
+        state_.calls.push_back("add");
+        state_.last_rows = rows.data();
+        if constexpr (std::same_as<Key, int64_t>) {
+            state_.keys.clear();
+            if (rows.type_id() == arrow::Type::INT64) {
+                const auto& numbers =
+                    static_cast<const arrow::Int64Array&>(rows);
+                for (int64_t i = 0; i < rows.length(); ++i)
+                    if (rows.IsValid(i)) {
+                        state_.keys.push_back(numbers.Value(i));
+                        if (state_.append_failure)
+                            std::rethrow_exception(state_.append_failure);
+                    }
+            }
+        }
+    }
+
+    std::unique_ptr<inverted::BuildResultImpl<Key>>
+        Finish(milvus::OpContext*) && override {
+        state_.calls.push_back("finish");
+        if (state_.fail_finish)
+            throw std::runtime_error("injected build failure");
+        if (state_.null_finish)
+            return nullptr;
+        return std::make_unique<Built<Key>>(state_);
+    }
+
+ private:
+    State& state_;
+};
+
+template <ScalarKey Key>
+class Backend final : public inverted::InvertedBackend<Key> {
+ public:
+    explicit Backend(std::shared_ptr<State> state) : state_(std::move(state)) {
+    }
+
+    std::unique_ptr<inverted::BuilderImpl<Key>>
+    CreateBuilder(const BuildConfig& config) const override {
+        state_->calls.push_back("builder");
+        state_->build = config.options;
+        state_->documents = config.row_count;
+        return std::make_unique<Builder<Key>>(*state_);
+    }
+
+    bool
+    Supports(const InvertedIndexInfo&) const noexcept override {
+        return state_->supports;
+    }
+
+    std::shared_ptr<inverted::IndexImpl<Key>>
+    Open(IndexSource, const LoadConfig&, milvus::OpContext*) const override {
+        throw std::logic_error("unexpected Open call");
+    }
+
+    folly::coro::Task<std::shared_ptr<inverted::IndexImpl<Key>>>
+    OpenAsync(IndexSource source,
+              LoadConfig config,
+              milvus::OpContext* context) const override {
+        co_return Open(std::move(source), config, context);
+    }
+
+ private:
+    std::shared_ptr<State> state_;
+};
+
+// Test fixtures fail immediately if Arrow cannot construct the requested data.
+void
+CheckArrow(const arrow::Status& status) {
+    if (!status.ok())
+        throw std::runtime_error(status.ToString());
+}
+
+template <typename T>
+T
+Take(arrow::Result<T> result) {
+    CheckArrow(result.status());
+    return std::move(result).ValueOrDie();
+}
+
+template <typename Builder, typename Value>
+std::shared_ptr<arrow::Array>
+Array(std::initializer_list<Value> values) {
+    Builder builder;
+    for (const auto& value : values) CheckArrow(builder.Append(value));
+    return Take(builder.Finish());
+}
+
+std::shared_ptr<arrow::Array>
+PositionedRows(bool null_position = false, uint32_t last_position = 2) {
+    auto terms = Array<arrow::StringBuilder, std::string>({"red", "fox"});
+    arrow::UInt32Builder positions;
+    CheckArrow(positions.Append(0));
+    if (null_position)
+        CheckArrow(positions.AppendNull());
+    else
+        CheckArrow(positions.Append(last_position));
+    auto tokens = Take(
+        arrow::StructArray::Make({terms, Take(positions.Finish())},
+                                 std::vector<std::string>{"term", "position"}));
+    auto offsets = Array<arrow::Int32Builder, int32_t>({0, 2, 2});
+    return Take(arrow::ListArray::FromArrays(*offsets, *tokens));
+}
+
+// Simulate Arrow memory that cannot be dereferenced on the CPU.
+class DeviceBuffer final : public arrow::Buffer {
+ public:
+    explicit DeviceBuffer(int64_t size) : arrow::Buffer(nullptr, size) {
+        is_cpu_ = false;
+    }
+};
+
+void
+CheckDeviceBuffers(const Properties& options, State& state) {
+    auto builder = InvertedIndexBuilder<Utf8>::Create({.row_count = 2,
+                                                       .with_positions = true,
+                                                       .store_validity = true,
+                                                       .options = options})
+                       .value();
+    const auto before = state.calls;
+    auto reject = [&](std::initializer_list<size_t> path, size_t slot) {
+        auto data = PositionedRows()->data();
+        auto target = data;
+        for (auto child : path) target = target->child_data.at(child);
+        auto& buffer = target->buffers.at(slot);
+        if (slot == 0)
+            target->null_count = 1;
+        buffer = std::make_shared<DeviceBuffer>(buffer ? buffer->size() : 1);
+        auto result = builder.AddRows(*arrow::MakeArray(data), nullptr);
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error().Code(), ErrorCode::InvalidParameter);
+        EXPECT_EQ(result.error().NativeCode(), milvus::InvalidParameter);
+    };
+    reject({}, 0);      // List validity with a known null count.
+    reject({}, 1);      // List offsets.
+    reject({0}, 0);     // Struct validity.
+    reject({0, 0}, 0);  // Term validity.
+    reject({0, 0}, 2);  // Term bytes.
+    reject({0, 1}, 1);  // Position values.
+    EXPECT_EQ(state.calls, before);
+    builder.AddRows(*PositionedRows(), nullptr).value();
+    EXPECT_TRUE(std::move(builder).Finish(nullptr));
+}
+
+void
+CheckAppendFailures(const Properties& options, State& state) {
+    const auto rows = Array<arrow::Int64Builder, int64_t>({7, 9});
+    for (bool validity : {false, true}) {
+        for (bool cancel : {false, true}) {
+            auto builder = InvertedIndexBuilder<int64_t>::Create(
+                               {.row_count = 2,
+                                .store_validity = validity,
+                                .options = options})
+                               .value();
+            state.append_failure =
+                cancel ? std::make_exception_ptr(milvus::SegcoreError(
+                             milvus::FollyCancel, "injected cancellation"))
+                       : std::make_exception_ptr(std::bad_alloc{});
+            auto result = builder.AddRows(*rows, nullptr);
+            state.append_failure = nullptr;
+            ASSERT_FALSE(result);
+            EXPECT_FALSE(builder.IsUsable());
+            EXPECT_EQ(result.error().Code(),
+                      cancel ? ErrorCode::Cancelled : ErrorCode::OutOfMemory);
+            EXPECT_EQ(result.error().NativeCode(),
+                      cancel ? milvus::FollyCancel : milvus::MemAllocateFailed);
+            EXPECT_EQ(state.keys, (std::vector<int64_t>{7}));
+            const auto before = state.calls;
+            EXPECT_FALSE(builder.AddRows(*rows, nullptr));
+            EXPECT_FALSE(std::move(builder).Finish(nullptr));
+            EXPECT_EQ(state.calls, before);
+        }
+    }
+
+    auto builder =
+        InvertedIndexBuilder<int64_t>::Create(
+            {.row_count = 2, .store_validity = true, .options = options})
+            .value();
+    builder.AddRows(*rows->Slice(0, 1), nullptr).value();
+    const auto before = state.calls;
+    auto missing = std::move(builder).Finish(nullptr);
+    ASSERT_FALSE(missing);
+    EXPECT_EQ(missing.error().Code(), ErrorCode::InvalidParameter);
+
+    // Capacity takes precedence over validation of the malformed payload.
+    auto invalid = rows->data()->Copy();
+    invalid->length = 100;
+    auto excess = builder.AddRows(*arrow::MakeArray(invalid), nullptr);
+    ASSERT_FALSE(excess);
+    EXPECT_EQ(excess.error().Code(), ErrorCode::InvalidParameter);
+    EXPECT_NE(excess.error().Message().find("declared document count"),
+              std::string_view::npos);
+    auto negative = rows->Slice(0, 1);
+    negative->data()->length = -1;
+    auto bad_length = builder.AddRows(*negative, nullptr);
+    ASSERT_FALSE(bad_length);
+    EXPECT_EQ(bad_length.error().Code(), ErrorCode::InvalidParameter);
+
+    auto inaccessible = rows->Slice(0, 1)->data();
+    inaccessible->buffers[0] = std::make_shared<DeviceBuffer>(1);
+    inaccessible->null_count = 1;
+    auto rejected = builder.AddRows(*arrow::MakeArray(inaccessible), nullptr);
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error().Code(), ErrorCode::InvalidParameter);
+    EXPECT_EQ(state.calls, before);
+
+    builder.AddRows(*Take(arrow::MakeArrayOfNull(arrow::int64(), 1)), nullptr)
+        .value();
+    auto built = std::move(builder).Finish(nullptr).value();
+    auto index = std::move(built).IntoIndex(nullptr).value();
+    auto validity = index->Validity();
+    ASSERT_TRUE(validity);
+    EXPECT_TRUE(validity->IsValid(0).value());
+    EXPECT_FALSE(validity->IsValid(1).value());
+}
+
+// A single registry lifecycle keeps this test independent of test execution order.
+TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
+    auto state = std::make_shared<State>();
+    auto backend = std::make_shared<Backend<int64_t>>(state);
+    inverted::RegisterInvertedBackend<int64_t>("contract-test", backend)
+        .value();
+    // The last owner of a duplicate can reenter registration on destruction.
+    const std::string long_name(80, 'x');
+    bool reentered = false;
+    auto rejected = std::shared_ptr<Backend<int64_t>>(
+        new Backend<int64_t>(state), [&](Backend<int64_t>* ptr) {
+            delete ptr;
+            reentered =
+                inverted::RegisterInvertedBackend<int64_t>(long_name, backend)
+                    .hasValue();
+        });
+    EXPECT_FALSE(inverted::RegisterInvertedBackend<int64_t>(
+        "contract-test", std::move(rejected)));
+    EXPECT_TRUE(reentered);
+    EXPECT_FALSE(inverted::RegisterInvertedBackend<int64_t>("", backend));
+    EXPECT_FALSE(inverted::RegisterInvertedBackend<int64_t>("null", nullptr));
+
+    const avocet::Properties options{{"index_type", "INVERTED"},
+                                     {"inverted_backend", "contract-test"},
+                                     {"private_key", "value"}};
+    auto builder = InvertedIndexBuilder<int64_t>::Create(
+                       {.row_count = 2, .options = options})
+                       .value();
+    EXPECT_EQ(state->build, options);
+    EXPECT_FALSE((InvertedIndexBuilder<int64_t>::Create({.row_count = 0})));
+    EXPECT_FALSE(inverted::RegisterInvertedBackend<int64_t>("late", backend));
+    EXPECT_FALSE((InvertedIndexBuilder<int64_t>::Create(
+        {.row_count = 0, .options = {{"inverted_backend", "unknown"}}})));
+
+    const std::array<int64_t, 2> keys{7, 9};
+    const auto rows = Array<arrow::Int64Builder, int64_t>({7, 9});
+    builder.AddRows(*rows, nullptr).value();
+    EXPECT_EQ(state->keys, (std::vector<int64_t>{7, 9}));
+    auto result = std::move(builder).Finish(nullptr).value();
+    EXPECT_FALSE(builder.AddRows(*rows, nullptr));
+    EXPECT_FALSE(std::move(builder).Finish(nullptr));
+
+    static_assert(std::same_as<decltype(result), BuildResult<int64_t>>);
+    static_assert(
+        std::same_as<decltype(std::move(result).IntoIndex(nullptr)),
+                     Result<std::shared_ptr<avocet::Index<int64_t>>>>);
+    const BuildResultBase& serializable = result;
+    EXPECT_EQ(serializable.MemoryUsage(), 123);
+    const ComponentWriter writer = [](std::string_view,
+                                      const ComponentProducer&) {};
+    serializable.WriteComponents(writer, nullptr).value();
+    result.WriteComponents(writer, nullptr).value();
+
+    auto index = std::move(result).IntoIndex(nullptr).value();
+    EXPECT_FALSE(result.WriteComponents(writer, nullptr));
+    EXPECT_FALSE(std::move(result).IntoIndex(nullptr));
+    EXPECT_EQ(index->Count(), 2);
+    auto inverted_index =
+        std::dynamic_pointer_cast<InvertedIndex<int64_t>>(index);
+    ASSERT_TRUE(inverted_index);
+    EXPECT_EQ(inverted_index->TermCount(), 2);
+    inverted_index.reset();
+
+    const SearchConfig search{.max_scratch_bytes = 4096,
+                              .options = {{"private_search", "value"}}};
+    std::array<uint64_t, 1> bits{};
+    {
+        const avocet::Index<int64_t>& shared = *index;
+        EXPECT_TRUE(shared.Supports(In<int64_t>{keys}));
+        EXPECT_FALSE(shared.Supports(Range<int64_t>{}));
+        EXPECT_FALSE(shared.Validity());
+        auto searcher = shared.CreateSearcher(nullptr, search).value();
+        static_assert(std::same_as<decltype(searcher), Searcher<int64_t>>);
+        EXPECT_EQ(state->search.options, search.options);
+        EXPECT_EQ(state->search.max_scratch_bytes, search.max_scratch_bytes);
+        index.reset();
+        EXPECT_EQ(state->indexes, 1);
+        searcher.Search(In<int64_t>{keys}, avocet::BitmapCollector{{bits, 2}})
+            .value();
+    }
+    EXPECT_EQ(state->indexes, 0);
+    EXPECT_EQ(state->calls,
+              (std::vector<std::string>{"builder",
+                                        "add",
+                                        "finish",
+                                        "write",
+                                        "write",
+                                        "index",
+                                        "searcher",
+                                        "search"}));
+
+    const auto make_view = [&] {
+        auto next = InvertedIndexBuilder<int64_t>::Create(
+                        {.row_count = 0, .options = options})
+                        .value();
+        auto built = std::move(next).Finish(nullptr).value();
+        auto owner = std::move(built).IntoIndex(nullptr).value();
+        return owner->CreateSearcher(nullptr).value();
+    };
+    const int destroyed = state->destroyed_searchers;
+    {
+        auto source = make_view();
+        auto target = make_view();
+        EXPECT_EQ(state->indexes, 2);
+        Searcher<int64_t> moved(std::move(source));
+        EXPECT_EQ(state->destroyed_searchers, destroyed);
+        target = std::move(moved);
+        EXPECT_EQ(state->destroyed_searchers, destroyed + 1);
+        EXPECT_EQ(state->indexes, 1);
+        target.Search(In<int64_t>{keys}, avocet::BitmapCollector{{bits, 2}})
+            .value();
+        auto& alias = target;
+        target = std::move(alias);
+        EXPECT_EQ(state->destroyed_searchers, destroyed + 1);
+        target.Search(In<int64_t>{keys}, avocet::BitmapCollector{{bits, 2}})
+            .value();
+    }
+    EXPECT_EQ(state->destroyed_searchers, destroyed + 2);
+    EXPECT_EQ(state->indexes, 0);
+
+    auto expect_code = [](const auto& result, milvus::ErrorCode code) {
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error().NativeCode(), code);
+    };
+
+    const Properties empty_selector{{"inverted_backend", ""}};
+    const InvertedIndexInfo info{0, {}, {}, std::nullopt};
+    const auto before_config = state->calls;
+    expect_code(InvertedIndexBuilder<int64_t>::Create(
+                    {.row_count = 0, .options = empty_selector}),
+                milvus::ConfigInvalid);
+    expect_code(ValidateInvertedIndexBackend<int64_t>(info, empty_selector),
+                milvus::ConfigInvalid);
+    LoadConfig load;
+    load.options = empty_selector;
+    expect_code(OpenIndex<int64_t>({}, load, nullptr), milvus::ConfigInvalid);
+    expect_code(
+        folly::coro::blockingWait(OpenIndexAsync<int64_t>({}, load, nullptr)),
+        milvus::ConfigInvalid);
+    expect_code(OpenInvertedIndex<int64_t>({}, load, nullptr),
+                milvus::ConfigInvalid);
+    expect_code(folly::coro::blockingWait(
+                    OpenInvertedIndexAsync<int64_t>({}, load, nullptr)),
+                milvus::ConfigInvalid);
+
+    expect_code(ValidateInvertedIndexBackend<int64_t>(
+                    info, {{"inverted_backend", "missing"}}),
+                milvus::Unsupported);
+    load.options = {{"inverted_backend", "missing"}};
+    expect_code(OpenInvertedIndex<int64_t>({}, load, nullptr),
+                milvus::Unsupported);
+    expect_code(folly::coro::blockingWait(
+                    OpenInvertedIndexAsync<int64_t>({}, load, nullptr)),
+                milvus::Unsupported);
+    EXPECT_EQ(state->calls, before_config);
+
+    // An n-gram caller uses the same inverted-index facade.
+    const Properties selection{{"index_type", "NGRAM"},
+                               {"inverted_backend", "contract-test"},
+                               {"component_option", "opaque"}};
+    const Properties long_id{{"inverted_backend", long_name}};
+    EXPECT_TRUE(ValidateInvertedIndexBackend<int64_t>(info, long_id));
+    CheckAppendFailures(options, *state);
+
+    auto selected = InvertedIndexBuilder<int64_t>::Create(
+                        {.row_count = 0, .options = selection})
+                        .value();
+    EXPECT_EQ(state->build, selection);
+    ValidateInvertedIndexBackend<int64_t>(info, selection).value();
+    state->supports = false;
+    expect_code(ValidateInvertedIndexBackend<int64_t>(info, options),
+                milvus::ConfigInvalid);
+    state->supports = true;
+
+    auto validated = InvertedIndexBuilder<int64_t>::Create(
+                         {.row_count = 7, .options = options})
+                         .value();
+    const auto wrong = Array<arrow::Int32Builder, int32_t>({7, 9});
+    const auto before_validation = state->calls;
+    expect_code(validated.AddRows(*wrong, nullptr), milvus::InvalidParameter);
+    auto malformed = rows->data()->Copy();
+    malformed->length = 3;  // Valid object, insufficient values buffer.
+    expect_code(validated.AddRows(*arrow::MakeArray(malformed), nullptr),
+                milvus::InvalidParameter);
+    EXPECT_EQ(state->calls, before_validation);
+
+    const auto empty_rows = Array<arrow::Int64Builder, int64_t>({});
+    validated.AddRows(*empty_rows, nullptr).value();
+    arrow::Int64Builder nullable;
+    CheckArrow(nullable.Append(99));
+    CheckArrow(nullable.AppendNull());
+    CheckArrow(nullable.Append(7));
+    CheckArrow(nullable.Append(9));
+    auto slice = Take(nullable.Finish())->Slice(1, 2);
+    validated.AddRows(*slice, nullptr).value();
+    EXPECT_EQ(state->last_rows, slice->data());
+    EXPECT_EQ(state->keys, (std::vector<int64_t>{7}));
+    EXPECT_EQ(state->last_rows->offset, 1);
+
+    auto list_offsets = Array<arrow::Int32Builder, int32_t>({0, 0, 2});
+    auto lists = Take(arrow::ListArray::FromArrays(*list_offsets, *rows));
+    validated.AddRows(*lists, nullptr).value();
+    EXPECT_EQ(state->last_rows, lists->data());
+    auto large_offsets = Array<arrow::Int64Builder, int64_t>({0, 2});
+    auto large_lists =
+        Take(arrow::LargeListArray::FromArrays(*large_offsets, *rows));
+    validated.AddRows(*large_lists, nullptr).value();
+    EXPECT_EQ(state->last_rows, large_lists->data());
+
+    auto bad_offsets = Array<arrow::Int32Builder, int32_t>({0, 2, 1, 2});
+    auto bad_list_data =
+        arrow::ArrayData::Make(arrow::list(arrow::int64()),
+                               3,
+                               {nullptr, bad_offsets->data()->buffers[1]},
+                               {rows->data()});
+    expect_code(validated.AddRows(*arrow::MakeArray(bad_list_data), nullptr),
+                milvus::InvalidParameter);
+    validated.AddRows(*rows, nullptr).value();
+
+    // IPC preserves schema, validity and positions, without repacking the input.
+    auto ipc_rows = PositionedRows();
+    auto schema = arrow::schema({arrow::field("rows", ipc_rows->type())});
+    auto path = ::testing::TempDir() + "avocet-ipc-XXXXXX";
+    const int fd = mkstemp(path.data());
+    ASSERT_GE(fd, 0);
+    struct RemoveFile {
+        std::string path;
+        ~RemoveFile() {
+            std::remove(path.c_str());
+        }
+    } cleanup{path};
+
+    auto output_result = arrow::io::FileOutputStream::Open(fd);
+    if (!output_result.ok())
+        close(fd);
+    auto output = Take(std::move(output_result));
+    auto ipc_writer = Take(arrow::ipc::MakeFileWriter(output, schema));
+    CheckArrow(ipc_writer->WriteRecordBatch(
+        *arrow::RecordBatch::Make(schema, 2, {ipc_rows})));
+    CheckArrow(ipc_writer->Close());
+    CheckArrow(output->Close());
+
+    auto input = Take(
+        arrow::io::MemoryMappedFile::Open(path, arrow::io::FileMode::READ));
+    auto ipc_reader = Take(arrow::ipc::RecordBatchFileReader::Open(input));
+    auto restored = Take(ipc_reader->ReadRecordBatch(0))->column(0);
+    ipc_reader.reset();
+    input.reset();  // Array buffers keep the mapping alive.
+    EXPECT_TRUE(restored->Equals(ipc_rows));
+
+    folly::CancellationSource cancellation;
+    milvus::OpContext cancelled;
+    cancelled.cancellation_token = cancellation.getToken();
+    cancellation.requestCancellation();
+    auto before = state->calls;
+    expect_code(validated.AddRows(*rows, &cancelled), milvus::FollyCancel);
+    expect_code(std::move(validated).Finish(&cancelled), milvus::FollyCancel);
+    EXPECT_EQ(state->calls, before);
+
+    auto validated_result = std::move(validated).Finish(nullptr).value();
+    before = state->calls;
+    expect_code(validated_result.WriteComponents(ComponentWriter{}, nullptr),
+                milvus::InvalidParameter);
+    expect_code(validated_result.WriteComponents(writer, &cancelled),
+                milvus::FollyCancel);
+    expect_code(std::move(validated_result).IntoIndex(&cancelled),
+                milvus::FollyCancel);
+    EXPECT_EQ(state->calls, before);
+
+    state->fail_write = true;
+    expect_code(validated_result.WriteComponents(writer, nullptr),
+                milvus::FollyCancel);
+    state->fail_write = false;
+    validated_result.WriteComponents(writer, nullptr).value();
+
+    auto valid_index = std::move(validated_result).IntoIndex(nullptr).value();
+    before = state->calls;
+    expect_code(valid_index->CreateSearcher(&cancelled), milvus::FollyCancel);
+    EXPECT_EQ(state->calls, before);
+
+    {
+        folly::CancellationSource query_cancellation;
+        milvus::OpContext query_context;
+        query_context.cancellation_token = query_cancellation.getToken();
+        auto query_searcher =
+            valid_index->CreateSearcher(&query_context).value();
+        Searcher<int64_t> moved(std::move(query_searcher));
+        auto valid_searcher = valid_index->CreateSearcher(nullptr).value();
+        valid_searcher = std::move(moved);
+        valid_searcher
+            .Search(In<int64_t>{keys}, avocet::BitmapCollector{{bits, 2}})
+            .value();
+        const auto n = state->calls.size();
+        auto pending = valid_searcher.SearchAsync(
+            In<int64_t>{keys}, avocet::BitmapCollector{{bits, 2}});
+        EXPECT_EQ(state->calls.size(), n);
+        folly::coro::blockingWait(std::move(pending)).value();
+        ASSERT_EQ(state->calls.size(), n + 1);
+        EXPECT_EQ(state->calls.back(), "search");
+
+        before = state->calls;
+        query_cancellation.requestCancellation();
+        expect_code(folly::coro::blockingWait(moved.SearchAsync(
+                        In<int64_t>{keys}, avocet::BitmapCollector{{bits, 2}})),
+                    milvus::UnexpectedError);
+        expect_code(folly::coro::blockingWait(valid_searcher.SearchAsync(
+                        In<int64_t>{keys}, avocet::BitmapCollector{{bits, 2}})),
+                    milvus::FollyCancel);
+        expect_code(query_searcher.Search(In<int64_t>{keys},
+                                          avocet::BitmapCollector{{bits, 2}}),
+                    milvus::UnexpectedError);
+        expect_code(
+            moved.Search(In<int64_t>{keys}, avocet::BitmapCollector{{bits, 2}}),
+            milvus::UnexpectedError);
+        expect_code(valid_searcher.Search(In<int64_t>{keys},
+                                          avocet::BitmapCollector{{bits, 2}}),
+                    milvus::FollyCancel);
+        EXPECT_EQ(state->calls, before);
+    }
+    valid_index.reset();
+
+    // A host can build, write and query without naming the index family.
+    for (bool validity : {false, true}) {
+        auto concrete =
+            InvertedIndexBuilder<int64_t>::Create({.row_count = 2,
+                                                   .store_validity = validity,
+                                                   .options = options})
+                .value();
+        IndexBuilder<int64_t>& input = concrete;
+        input.AddRows(*rows->Slice(0, 1), nullptr).value();
+        const auto calls = state->calls;
+        expect_code(input.AddRows(*rows, nullptr), milvus::InvalidParameter);
+        expect_code(std::move(input).Finish(nullptr), milvus::InvalidParameter);
+        EXPECT_EQ(state->calls, calls);
+        ASSERT_TRUE(input.IsUsable());
+        input.AddRows(*rows->Slice(1, 1), nullptr).value();
+        expect_code(std::move(input).Finish(&cancelled), milvus::FollyCancel);
+        ASSERT_TRUE(input.IsUsable());
+        auto built = std::move(input).Finish(nullptr).value();
+        EXPECT_FALSE(input.IsUsable());
+        const BuildResultBase& storage = built;
+        EXPECT_GE(storage.MemoryUsage(), 123);
+        expect_code(storage.WriteComponents({}, nullptr),
+                    milvus::InvalidParameter);
+        if (validity) {
+            auto failed = storage.WriteComponents(
+                [](std::string_view name, const ComponentProducer&) {
+                    EXPECT_EQ(name, "validity");
+                    throw milvus::SegcoreError(milvus::FollyCancel, "write");
+                },
+                nullptr);
+            expect_code(failed, milvus::FollyCancel);
+        }
+        milvus::MemoryOutputStream output;
+        storage
+            .WriteComponents(
+                [&](std::string_view name, const ComponentProducer& produce) {
+                    EXPECT_EQ(name, "validity");
+                    produce(output);
+                },
+                nullptr)
+            .value();
+        EXPECT_EQ(output.Tell(), validity ? 17u : 0u);
+        expect_code(std::move(built).IntoIndex(&cancelled),
+                    milvus::FollyCancel);
+        ASSERT_TRUE(storage.IsUsable());
+        auto opened = std::move(built).IntoIndex(nullptr).value();
+        EXPECT_FALSE(storage.IsUsable());
+        EXPECT_EQ(storage.MemoryUsage(), 0);
+        EXPECT_EQ(opened->Count(), 2);
+        EXPECT_EQ(opened->Validity().has_value(), validity);
+        auto request = opened->CreateSearcher(nullptr).value();
+        request.Search(In<int64_t>{keys}, BitmapCollector{{bits, 2}}).value();
+    }
+
+    // A backend that only consumes keys can still expose row validity.
+    {
+        auto tracking =
+            InvertedIndexBuilder<int64_t>::Create(
+                {.row_count = 4, .store_validity = true, .options = options})
+                .value();
+        tracking.AddRows(*slice, nullptr).value();
+        tracking.AddRows(*rows, nullptr).value();
+        auto built = std::move(tracking).Finish(nullptr).value();
+        EXPECT_GT(built.MemoryUsage(), 123);
+        auto tracked = std::move(built).IntoIndex(nullptr).value();
+        const auto validity = tracked->Validity();
+        ASSERT_TRUE(validity);
+        EXPECT_EQ(validity->RowCount(), 4);
+        EXPECT_FALSE(validity->IsValid(0).value());
+        EXPECT_TRUE(validity->IsValid(1).value());
+        EXPECT_TRUE(validity->IsValid(2).value());
+        EXPECT_TRUE(validity->IsValid(3).value());
+        ASSERT_TRUE(validity->DenseBitmap());
+        EXPECT_EQ(validity->DenseBitmap()->front(), 0x0e);
+    }
+
+    load.options.clear();
+    expect_code(InspectIndex({}, &cancelled), milvus::FollyCancel);
+    expect_code(folly::coro::blockingWait(InspectIndexAsync({}, &cancelled)),
+                milvus::FollyCancel);
+    expect_code(avocet::InspectInvertedIndex({}, &cancelled),
+                milvus::FollyCancel);
+    expect_code(folly::coro::blockingWait(
+                    avocet::InspectInvertedIndexAsync({}, &cancelled)),
+                milvus::FollyCancel);
+    expect_code(OpenInvertedIndex<int64_t>({}, load, &cancelled),
+                milvus::FollyCancel);
+    expect_code(folly::coro::blockingWait(
+                    OpenInvertedIndexAsync<int64_t>({}, load, &cancelled)),
+                milvus::FollyCancel);
+
+    for (bool return_null : {false, true}) {
+        state->fail_finish = !return_null;
+        state->null_finish = return_null;
+        auto failing = InvertedIndexBuilder<int64_t>::Create(
+                           {.row_count = 0, .options = options})
+                           .value();
+        expect_code(std::move(failing).Finish(nullptr),
+                    milvus::UnexpectedError);
+        EXPECT_FALSE(failing.IsUsable());
+        before = state->calls;
+        expect_code(std::move(failing).Finish(nullptr),
+                    milvus::UnexpectedError);
+        expect_code(failing.AddRows(*empty_rows, nullptr),
+                    milvus::UnexpectedError);
+        EXPECT_EQ(state->calls, before);
+    }
+    state->fail_finish = state->null_finish = false;
+
+    for (bool return_null : {false, true}) {
+        auto next = InvertedIndexBuilder<int64_t>::Create(
+                        {.row_count = 0, .options = options})
+                        .value();
+        auto built = std::move(next).Finish(nullptr).value();
+        state->fail_into = !return_null;
+        state->null_into = return_null;
+        expect_code(
+            std::move(built).IntoIndex(nullptr),
+            return_null ? milvus::UnexpectedError : milvus::FollyCancel);
+        before = state->calls;
+        EXPECT_FALSE(built.IsUsable());
+        EXPECT_EQ(built.MemoryUsage(), 0);
+        expect_code(built.WriteComponents(writer, nullptr),
+                    milvus::UnexpectedError);
+        expect_code(std::move(built).IntoIndex(nullptr),
+                    milvus::UnexpectedError);
+        EXPECT_EQ(state->calls, before);
+    }
+    EXPECT_EQ(state->indexes, 0);
+
+    auto text_state = std::make_shared<State>();
+    inverted::RegisterInvertedBackend<Utf8>(
+        "contract-test", std::make_shared<Backend<Utf8>>(text_state))
+        .value();
+    CheckDeviceBuffers(options, *text_state);
+    const auto strings =
+        Array<arrow::StringBuilder, std::string>({"red", "fox"});
+    for (bool positioned : {false, true}) {
+        const uint64_t count = positioned ? 11 : 3;
+        auto source =
+            InvertedIndexBuilder<Utf8>::Create({.row_count = count,
+                                                .with_positions = positioned,
+                                                .options = options})
+                .value();
+        auto text = std::move(source);
+        const auto before_text = text_state->calls;
+        expect_code(source.AddRows(*strings, nullptr), milvus::UnexpectedError);
+        const auto mismatch = positioned ? strings : restored;
+        expect_code(text.AddRows(*mismatch, nullptr), milvus::InvalidParameter);
+        if (positioned) {
+            expect_code(text.AddRows(*PositionedRows(true), nullptr),
+                        milvus::InvalidParameter);
+        }
+        EXPECT_EQ(text_state->calls, before_text);
+
+        const auto accepted = positioned ? restored : strings;
+        text.AddRows(*accepted, nullptr).value();
+        EXPECT_EQ(text_state->last_rows, accepted->data());
+        text.AddRows(*accepted->Slice(1, 1), nullptr).value();
+        if (positioned) {
+            text.AddRows(*PositionedRows(false, UINT32_MAX), nullptr).value();
+            text.AddRows(*PositionedRows(false, 0), nullptr).value();
+
+            // A bad token outside the selected slice does not invalidate this row.
+            EXPECT_NO_THROW(
+                text.AddRows(*PositionedRows(true)->Slice(1, 1), nullptr)
+                    .value());
+            auto null_row = PositionedRows(true)->data()->Copy();
+            null_row->buffers[0] =
+                arrow::Buffer::FromString(std::string(1, char(2)));
+            null_row->null_count = 1;
+            EXPECT_NO_THROW(
+                text.AddRows(*arrow::MakeArray(null_row), nullptr).value());
+
+            const auto& token_array =
+                static_cast<const arrow::ListArray&>(*accepted);
+            auto wrong_fields = Take(arrow::StructArray::Make(
+                {strings, rows}, std::vector<std::string>{"term", "position"}));
+            auto wrong_positions = Take(
+                arrow::ListArray::FromArrays(*list_offsets, *wrong_fields));
+            expect_code(text.AddRows(*wrong_positions, nullptr),
+                        milvus::InvalidParameter);
+            auto large_tokens = Take(arrow::LargeListArray::FromArrays(
+                *large_offsets, *token_array.values()));
+            text.AddRows(*large_tokens, nullptr).value();
+        }
+    }
+
+    auto text =
+        InvertedIndexBuilder<Utf8>::Create({.row_count = 4, .options = options})
+            .value();
+    auto large_strings =
+        Array<arrow::LargeStringBuilder, std::string>({"中文", ""});
+    text.AddRows(*large_strings, nullptr).value();
+    auto invalid_utf8 =
+        Array<arrow::StringBuilder, std::string>({std::string(1, char(0xff))});
+    expect_code(text.AddRows(*invalid_utf8, nullptr), milvus::InvalidParameter);
+    auto token_lists =
+        Take(arrow::ListArray::FromArrays(*list_offsets, *strings));
+    text.AddRows(*token_lists, nullptr).value();
+
+    // Parent slices still share children containing invalid UTF-8.
+    const std::string invalid_byte(1, char(0xff));
+    auto mixed_terms = Array<arrow::StringBuilder, std::string>(
+        {invalid_byte, "fox", invalid_byte});
+    auto single_offsets = Array<arrow::Int32Builder, int32_t>({0, 1, 2, 3});
+    auto mixed_lists =
+        Take(arrow::ListArray::FromArrays(*single_offsets, *mixed_terms));
+    auto mixed_tokens = Take(arrow::StructArray::Make(
+        {mixed_terms, Array<arrow::UInt32Builder, uint32_t>({0, 1, 2})},
+        std::vector<std::string>{"term", "position"}));
+    auto single_large_offsets =
+        Array<arrow::Int64Builder, int64_t>({0, 1, 2, 3});
+    auto mixed_positioned = Take(arrow::LargeListArray::FromArrays(
+        *single_large_offsets, *mixed_tokens));
+
+    const auto check_slice = [&](const arrow::Array& input, bool positioned) {
+        auto sliced =
+            InvertedIndexBuilder<Utf8>::Create({.row_count = 2,
+                                                .with_positions = positioned,
+                                                .options = options})
+                .value();
+        auto valid = input.Slice(1, 1);
+        EXPECT_NO_THROW(sliced.AddRows(*valid, nullptr).value());
+        EXPECT_EQ(text_state->last_rows, valid->data());
+        const auto before = text_state->calls;
+        for (int64_t row : {0, 2}) {
+            expect_code(sliced.AddRows(*input.Slice(row, 1), nullptr),
+                        milvus::InvalidParameter);
+        }
+        EXPECT_EQ(text_state->calls, before);
+    };
+    check_slice(*mixed_lists, false);
+    check_slice(*mixed_positioned, true);
+
+    expect_code(
+        InvertedIndexBuilder<int64_t>::Create(
+            {.row_count = 0, .with_positions = true, .options = options}),
+        milvus::InvalidParameter);
+}
+
+template <ScalarKey Key, typename ArrowBuilder, typename Value>
+void
+CheckScalarInput(Value value) {
+    auto state = std::make_shared<State>();
+    inverted::RegisterInvertedBackend<Key>(
+        "default", std::make_shared<Backend<Key>>(state))
+        .value();
+    auto builder = InvertedIndexBuilder<Key>::Create({.row_count = 1}).value();
+    auto rows = Array<ArrowBuilder, Value>({value});
+    builder.AddRows(*rows, nullptr).value();
+    EXPECT_EQ(state->last_rows, rows->data());
+    ValidateInvertedIndexBackend<Key>({1, {}, {}, std::nullopt}, {}).value();
+    EXPECT_FALSE((InvertedIndexBuilder<Key>::Create(
+        {.row_count = 1, .options = {{"inverted_backend", "missing"}}})));
+}
+
+TEST(AvocetArrowInput, ScalarTypesAndDefaultBackend) {
+    CheckScalarInput<bool, arrow::BooleanBuilder>(true);
+    CheckScalarInput<int8_t, arrow::Int8Builder>(int8_t{1});
+    CheckScalarInput<int16_t, arrow::Int16Builder>(int16_t{2});
+    CheckScalarInput<int32_t, arrow::Int32Builder>(int32_t{3});
+    CheckScalarInput<float, arrow::FloatBuilder>(1.5f);
+    CheckScalarInput<double, arrow::DoubleBuilder>(2.5);
+    CheckScalarInput<Bytes, arrow::BinaryBuilder>(std::string("a\0b", 3));
+
+    auto bytes = InvertedIndexBuilder<Bytes>::Create({.row_count = 2}).value();
+    auto large = Array<arrow::LargeBinaryBuilder, std::string>(
+        {std::string(1, char(0xff))});
+    EXPECT_NO_THROW(bytes.AddRows(*large, nullptr).value());
+    auto utf8 = Array<arrow::StringBuilder, std::string>({"abc"});
+    EXPECT_FALSE(bytes.AddRows(*utf8, nullptr));
+}
+
+}  // namespace
