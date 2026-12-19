@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"unsafe"
 
 	"google.golang.org/protobuf/proto"
@@ -70,6 +71,7 @@ func (req *CreateCSegmentRequest) getCSegmentType() C.SegmentType {
 // CreateCSegment creates a segment from a CreateCSegmentRequest.
 func CreateCSegment(req *CreateCSegmentRequest) (CSegment, error) {
 	var ptr C.CSegmentInterface
+	var sourceBytes uint64
 	var status C.CStatus
 	if req.LoadInfo != nil {
 		segLoadInfo, err := ConvertToSegcoreSegmentLoadInfo(req.LoadInfo)
@@ -81,6 +83,7 @@ func CreateCSegment(req *CreateCSegmentRequest) (CSegment, error) {
 			return nil, err
 		}
 
+		sourceBytes = uint64(len(loadInfoBlob))
 		status = C.NewSegmentWithLoadInfo(req.Collection.rawPointer(), req.getCSegmentType(), C.int64_t(req.SegmentID), &ptr, C.bool(req.IsSorted), (*C.uint8_t)(unsafe.Pointer(&loadInfoBlob[0])), C.int64_t(len(loadInfoBlob)))
 	} else {
 		status = C.NewSegment(req.Collection.rawPointer(), req.getCSegmentType(), C.int64_t(req.SegmentID), &ptr, C.bool(req.IsSorted))
@@ -89,6 +92,7 @@ func CreateCSegment(req *CreateCSegmentRequest) (CSegment, error) {
 		return nil, err
 	}
 	seg := &cSegmentImpl{id: req.SegmentID, ptr: ptr}
+	seg.loadInfoBytes.Store(sourceBytes)
 	if req.LoadInfo != nil {
 		if commitTs := req.LoadInfo.GetCommitTimestamp(); commitTs != 0 {
 			if err := seg.SetCommitTimestamp(commitTs); err != nil {
@@ -102,8 +106,9 @@ func CreateCSegment(req *CreateCSegmentRequest) (CSegment, error) {
 
 // cSegmentImpl is a wrapper for cSegmentImplInterface.
 type cSegmentImpl struct {
-	id  int64
-	ptr C.CSegmentInterface
+	loadInfoBytes atomic.Uint64
+	id            int64
+	ptr           C.CSegmentInterface
 }
 
 // ID returns the ID of the segment.
@@ -360,24 +365,9 @@ func (s *cSegmentImpl) Reopen(ctx context.Context, req *ReopenRequest) error {
 	defer runtime.KeepAlive(traceCtx)
 	defer runtime.KeepAlive(req)
 
-	segLoadInfo, err := ConvertToSegcoreSegmentLoadInfo(req.LoadInfo)
-	if err != nil {
-		return merr.Wrap(err, "failed to convert reopen load info")
-	}
-	loadInfoBlob, err := proto.Marshal(segLoadInfo)
+	loadInfoBlob, schemaBlob, err := marshalReopen(req)
 	if err != nil {
 		return err
-	}
-	if len(loadInfoBlob) == 0 {
-		return merr.WrapErrServiceInternalMsg("reopen load info blob is empty")
-	}
-
-	schemaBlob, err := schemautil.MarshalCollectionSchemaForNative(req.Schema)
-	if err != nil {
-		return err
-	}
-	if len(schemaBlob) == 0 {
-		return merr.WrapErrServiceInternalMsg("reopen schema blob is empty")
 	}
 	defer runtime.KeepAlive(schemaBlob)
 
@@ -397,7 +387,33 @@ func (s *cSegmentImpl) Reopen(ctx context.Context, req *ReopenRequest) error {
 	)
 	defer future.Release()
 	_, err = future.BlockAndLeakyGet()
+	if err == nil {
+		s.loadInfoBytes.Store(uint64(len(loadInfoBlob)))
+	}
 	return err
+}
+
+func marshalReopen(req *ReopenRequest) ([]byte, []byte, error) {
+	segLoadInfo, err := ConvertToSegcoreSegmentLoadInfo(req.LoadInfo)
+	if err != nil {
+		return nil, nil, merr.Wrap(err, "failed to convert reopen load info")
+	}
+	loadInfoBlob, err := proto.Marshal(segLoadInfo)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(loadInfoBlob) == 0 {
+		return nil, nil, merr.WrapErrServiceInternalMsg("reopen load info blob is empty")
+	}
+
+	schemaBlob, err := schemautil.MarshalCollectionSchemaForNative(req.Schema)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(schemaBlob) == 0 {
+		return nil, nil, merr.WrapErrServiceInternalMsg("reopen schema blob is empty")
+	}
+	return loadInfoBlob, schemaBlob, nil
 }
 
 // Release releases the segment.

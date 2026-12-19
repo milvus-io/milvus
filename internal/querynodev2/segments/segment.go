@@ -1240,6 +1240,11 @@ func (s *LocalSegment) reopen(ctx context.Context, newLoadInfo *querypb.SegmentL
 			return merr.Wrap(err, "replay deltalogs after reopen")
 		}
 	}
+	s.publishReopen(ctx, newLoadInfo)
+	return nil
+}
+
+func (s *LocalSegment) publishReopen(ctx context.Context, newLoadInfo *querypb.SegmentLoadInfo) {
 	s.syncFieldIndexes(newLoadInfo.GetIndexInfos())
 	if s.relatedDataSize != nil {
 		s.relatedDataSize.Store(calculateSegmentLogSize(newLoadInfo))
@@ -1247,7 +1252,6 @@ func (s *LocalSegment) reopen(ctx context.Context, newLoadInfo *querypb.SegmentL
 	s.loadInfo.Store(newLoadInfo)
 	s.syncFieldJSONStatsFromLoadInfo(ctx, newLoadInfo)
 	s.compactLoadInfoForRuntime()
-	return nil
 }
 
 type ReleaseScope int

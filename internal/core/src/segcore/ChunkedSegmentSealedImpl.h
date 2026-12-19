@@ -395,6 +395,33 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         std::unordered_map<FieldId, bool> index_has_raw_data;
     };
 
+    // Own every input across admission. A weak baseline cannot extend a
+    // retired generation's lifetime or interfere with reader draining.
+    struct ReopenPlan {
+        const ChunkedSegmentSealedImpl* owner;
+        std::weak_ptr<const PublishedSegmentState> baseline;
+        SegmentLoadInfo target;
+        SchemaPtr schema;
+        LoadDiff diff;
+        bool update_schema;
+
+        std::string
+        Describe(uint64_t initial_schema_version) const;
+
+        bool
+        CanSkipRawField(const PublishedSegmentState& current,
+                        FieldId field) const;
+    };
+
+    ReopenPlan
+    PlanReopen(milvus::OpContext* op_ctx,
+               const milvus::proto::segcore::SegmentLoadInfo& info,
+               SchemaPtr schema);
+
+    // False means stale or already consumed. No load has started in that case.
+    bool
+    ExecuteReopenPlan(milvus::OpContext* op_ctx, ReopenPlan& plan);
+
     struct StateDelta {
         std::optional<SchemaPtr> schema;
         std::optional<std::shared_ptr<const SegmentLoadInfo>> load_info;
@@ -2242,6 +2269,21 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     void
     RecordTextIndexCreated(SegmentLoadInfo& segment_load_info,
                            FieldId field_id);
+
+    template <bool PlanOnly>
+    auto
+    ReopenLocked(milvus::OpContext* op_ctx,
+                 const milvus::proto::segcore::SegmentLoadInfo& info,
+                 SchemaPtr schema);
+
+    void
+    ApplyReopenDiffLocked(
+        milvus::OpContext* op_ctx,
+        const std::shared_ptr<const PublishedSegmentState>& current,
+        SegmentLoadInfo& target,
+        const SchemaPtr& schema,
+        LoadDiff& diff,
+        bool has_schema_update);
 
     void
     PrepareSchemaForReopen(const SchemaPtr& sch);

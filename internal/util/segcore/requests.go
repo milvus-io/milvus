@@ -128,4 +128,6 @@ type ReopenRequest struct {
 	LoadInfo      *querypb.SegmentLoadInfo
 	Schema        *schemapb.CollectionSchema
 	SchemaVersion uint64
+	// Planning only. The first native schema carries revision zero.
+	InitialSchemaVersion uint64
 }
