@@ -157,16 +157,16 @@ func (q *QuotaCenter) updateQuotaDB(db, bytes int64, sign int) {
 	}
 }
 
-func (q *QuotaCenter) collectLocalQuotaData(ctx context.Context, oldNodes typeutil.Set[int64], numEntitiesTotalByDB map[string]int64, aggregate bool) error {
+func (q *QuotaCenter) collectLocalQuotaData(ctx context.Context, oldNodes typeutil.Set[int64]) (bool, error) {
 	source := q.mixCoord.(localQuotaSource)
 	local := q.localQuota
 	snapshot, err := source.ReadQuotaSnapshot(ctx, !local.initialized)
 	if err != nil {
-		return err
+		return false, err
 	}
 	nodes, err := getConnectedDataNodeMetrics(ctx, q.mixCoord)
 	if err != nil {
-		return err
+		return false, err
 	}
 	q.diskMu.Lock()
 	changes := snapshot.Collections
@@ -210,7 +210,11 @@ func (q *QuotaCenter) collectLocalQuotaData(ctx context.Context, oldNodes typeut
 	local.initialized = true
 	q.writableCollections = make(map[int64]map[int64][]int64)
 	ids := make(map[int64]bool)
+	quotaComplete := true
 	for _, node := range nodes {
+		if node.HasError || node.QuotaMetrics == nil {
+			quotaComplete = false
+		}
 		if node.QuotaMetrics != nil {
 			oldNodes.Remove(node.ID)
 			q.dataNodeMetrics[node.ID] = node.QuotaMetrics
@@ -233,15 +237,8 @@ func (q *QuotaCenter) collectLocalQuotaData(ctx context.Context, oldNodes typeut
 			parts = append(parts, p.PartitionID)
 		}
 		q.writableCollections[coll.DBID][id] = parts
-		if rows, ok := local.rows[id]; ok {
-			if aggregate {
-				numEntitiesTotalByDB[coll.DBName] += rows
-			} else {
-				metrics.RootCoordNumEntities.WithLabelValues(coll.DBName, coll.Name, metrics.TotalLabel).Set(float64(rows))
-			}
-		}
 	}
-	return nil
+	return quotaComplete, nil
 }
 
 func (q *QuotaCenter) quotaDatabaseIDs() []int64 {

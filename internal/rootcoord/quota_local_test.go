@@ -122,7 +122,8 @@ func TestQuotaLocalCalculationMatchesReference(t *testing.T) {
 		t.Helper()
 		local.prepareLocalQuota()
 		require.NotNil(t, local.localQuota)
-		require.NoError(t, local.collectLocalQuotaData(context.Background(), typeutil.NewSet[int64](), nil, false))
+		_, collectErr := local.collectLocalQuotaData(context.Background(), typeutil.NewSet[int64]())
+		require.NoError(t, collectErr)
 		reference.clearMetrics()
 		reference.dataCoordMetrics = local.dataCoordMetrics
 		reference.queryNodeMetrics = local.queryNodeMetrics
@@ -267,7 +268,8 @@ func TestQuotaLocalCalculationMatchesReference(t *testing.T) {
 	meta.ddLock.Unlock()
 	source.put(100, 2*1024*1024)
 	local.prepareLocalQuota()
-	require.NoError(t, local.collectLocalQuotaData(context.Background(), typeutil.NewSet[int64](), nil, false))
+	_, collectErr := local.collectLocalQuotaData(context.Background(), typeutil.NewSet[int64]())
+	require.NoError(t, collectErr)
 	allocator.GenerateTSOF = func(uint32) (uint64, error) { return 0, merr.ErrServiceNotReady }
 	lastComplete := sent
 	require.ErrorIs(t, local.calculateRates(), merr.ErrServiceNotReady)
@@ -507,7 +509,8 @@ func TestQuotaLocalVersionedPublication(t *testing.T) {
 	calculate := func() error {
 		t.Helper()
 		q.prepareLocalQuota()
-		require.NoError(t, q.collectLocalQuotaData(context.Background(), typeutil.NewSet[int64](), nil, false))
+		_, collectErr := q.collectLocalQuotaData(context.Background(), typeutil.NewSet[int64]())
+		require.NoError(t, collectErr)
 		return q.calculateRates()
 	}
 	round := func() {

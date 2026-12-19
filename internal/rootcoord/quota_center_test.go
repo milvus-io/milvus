@@ -1300,6 +1300,7 @@ func TestQuotaCenter(t *testing.T) {
 			limiter, ok := quotaCenter.rateLimiter.GetCollectionLimiters(0, 1).GetLimiters().Get(internalpb.RateType_DMLInsert)
 			assert.True(t, ok)
 			assert.InDelta(t, baseline*round.rateRatio, float64(limiter.Limit()), 1, "round %d", i+1)
+			assert.InDelta(t, 1-round.rateRatio, testutil.ToFloat64(metrics.RootCoordRateLimitRatio.WithLabelValues("1")), 0.0001, "round %d", i+1)
 		}
 	})
 }
