@@ -30,8 +30,9 @@ import (
 
 // A goroutine pool
 type Pool[T any] struct {
-	inner *ants.Pool
-	opt   *poolOption
+	inner       *ants.Pool
+	opt         *poolOption
+	reservation *poolReservation
 }
 
 // NewPool returns a goroutine pool.
@@ -43,14 +44,25 @@ func NewPool[T any](cap int, opts ...PoolOption) *Pool[T] {
 		o(opt)
 	}
 
-	pool, err := ants.NewPool(cap, opt.antsOptions()...)
+	innerCap := cap
+	var reservation *poolReservation
+	if opt.reservation {
+		if cap <= 0 || opt.preAlloc {
+			panic(merr.WrapErrServiceInternalMsg("reservation pool requires positive capacity and no preallocation"))
+		}
+		reservation = &poolReservation{capacity: cap, changes: make(chan struct{})}
+		reservation.available = sync.NewCond(&reservation.mu)
+		innerCap = -1
+	}
+	pool, err := ants.NewPool(innerCap, opt.antsOptions()...)
 	if err != nil {
 		panic(err)
 	}
 
 	return &Pool[T]{
-		inner: pool,
-		opt:   opt,
+		inner:       pool,
+		opt:         opt,
+		reservation: reservation,
 	}
 }
 
@@ -65,9 +77,20 @@ func NewDefaultPool[T any]() *Pool[T] {
 // This will block if the pool has finite workers and no idle worker.
 // NOTE: As now golang doesn't support the member method being generic, we use Future[any]
 func (pool *Pool[T]) Submit(method func() (T, error)) *Future[T] {
+	if pool.reservation != nil {
+		return pool.submitReserved(method)
+	}
+	future, _ := pool.submit(method, nil)
+	return future
+}
+
+func (pool *Pool[T]) submit(method func() (T, error), complete func()) (*Future[T], error) {
 	future := newFuture[T]()
 	err := pool.inner.Submit(func() {
 		defer close(future.ch)
+		if complete != nil {
+			defer complete()
+		}
 		defer func() {
 			if x := recover(); x != nil {
 				future.err = merr.WrapErrServiceInternalMsg("panicked with error: %v", x)
@@ -85,42 +108,81 @@ func (pool *Pool[T]) Submit(method func() (T, error)) *Future[T] {
 		future.value = res
 	})
 	if err != nil {
+		if complete != nil {
+			complete()
+		}
 		future.err = err
 		close(future.ch)
 	}
 
-	return future
+	return future, err
 }
 
 // The number of workers
 func (pool *Pool[T]) Cap() int {
+	if r := pool.reservation; r != nil {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return r.capacity
+	}
 	return pool.inner.Cap()
 }
 
-// The number of running workers
+// Running reports live ants workers, or started tasks for reservation pools.
 func (pool *Pool[T]) Running() int {
+	if r := pool.reservation; r != nil {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return r.running
+	}
 	return pool.inner.Running()
 }
 
-// Free returns the number of free workers
+// Free reports unused worker capacity. Reservation pools also exclude unstarted slots.
 func (pool *Pool[T]) Free() int {
+	if r := pool.reservation; r != nil {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.closed {
+			return 0
+		}
+		return max(0, r.capacity-r.running-r.reserved)
+	}
 	return pool.inner.Free()
 }
 
 // Waiting returns the number of tasks waiting to be executed
 func (pool *Pool[T]) Waiting() int {
+	if r := pool.reservation; r != nil {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return r.waiting
+	}
 	return pool.inner.Waiting()
 }
 
 func (pool *Pool[T]) IsClosed() bool {
+	if r := pool.reservation; r != nil {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return r.closed
+	}
 	return pool.inner.IsClosed()
 }
 
 func (pool *Pool[T]) Release() {
+	if r := pool.reservation; r != nil {
+		if !r.close() {
+			return
+		}
+	}
 	pool.inner.Release()
 }
 
 func (pool *Pool[T]) ReleaseTimeout(timeout time.Duration) error {
+	if pool.reservation != nil {
+		return pool.releaseReservedTimeout(timeout)
+	}
 	return pool.inner.ReleaseTimeout(timeout)
 }
 
@@ -130,6 +192,17 @@ func (pool *Pool[T]) Resize(size int) error {
 	}
 	if size <= 0 {
 		return merr.WrapErrParameterInvalid("positive size", strconv.FormatInt(int64(size), 10))
+	}
+	if r := pool.reservation; r != nil {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.closed {
+			return ants.ErrPoolClosed
+		}
+		r.capacity = size
+		r.available.Broadcast()
+		r.notifyLocked()
+		return nil
 	}
 	pool.inner.Tune(size)
 	return nil

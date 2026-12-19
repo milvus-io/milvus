@@ -32,6 +32,7 @@ import (
 )
 
 type SegmentResourceUsage struct {
+	InflightBytes  uint64 // Retained loading weight before tiered filtering.
 	MemoryBytes    uint64
 	DiskBytes      uint64
 	MmapFieldCount int
@@ -177,7 +178,7 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 	estimate := core.GetSegments()[0]
 	inevictable := SegmentResourceUsage{MemoryBytes: estimate.GetTimestampMemoryBytes()}
 	evictable := SegmentResourceUsage{MemoryBytes: estimate.GetFinalMemoryBytes(), DiskBytes: estimate.GetFinalDiskBytes()}
-	inevictable.MemoryBytes = addPreparedLoadBytes(inevictable.MemoryBytes, estimateDeltaBytes(schema, loadInfo, options.DeltaDataExpansionFactor, 1, 0))
+	inevictable.MemoryBytes = addPreparedLoadBytes(inevictable.MemoryBytes, EstimateDeltaResources(schema, loadInfo, options.DeltaDataExpansionFactor, 0).InflightBytes)
 	for _, fieldBinlog := range loadInfo.GetStatslogs() {
 		inevictable.MemoryBytes = addPreparedLoadBytes(inevictable.MemoryBytes, uint64(fieldBinlogMemorySize(fieldBinlog)))
 	}
@@ -239,11 +240,13 @@ func EstimateAncillaryLoadingResource(schema *schemapb.CollectionSchema, loadInf
 	var usage SegmentResourceUsage
 	// The resolver may report the same PK stats as the explicit logs, or
 	// supply their only estimate from the manifest.
-	var pkBytes uint64
+	var pkBytes, retainedPK uint64
 	pk, _ := typeutil.GetPrimaryFieldSchema(schema)
 	for _, fieldBinlog := range loadInfo.GetStatslogs() {
 		if pk == nil || pk.GetFieldID() != fieldBinlog.GetFieldID() {
-			usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, loadingFieldBinlogMemorySize(fieldBinlog))
+			size := loadingFieldBinlogMemorySize(fieldBinlog)
+			usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, size)
+			usage.InflightBytes = addPreparedLoadBytes(usage.InflightBytes, size)
 			continue
 		}
 		if pkPeak == nil {
@@ -259,20 +262,24 @@ func EstimateAncillaryLoadingResource(schema *schemapb.CollectionSchema, loadInf
 			if decoded == 0 {
 				decoded = encoded
 			}
+			retainedPK = addPreparedLoadBytes(retainedPK, decoded)
 			pkBytes = addPreparedLoadBytes(pkBytes, addPreparedLoadBytes(encoded, decoded))
 		}
 	}
 	if pkPeak != nil {
 		usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, max(*pkPeak, pkBytes))
+		usage.InflightBytes = addPreparedLoadBytes(usage.InflightBytes, max(retainedPK, *pkPeak/2))
 	}
-	usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, EstimateDeltaLoadingBytes(schema, loadInfo, deltaFactor))
+	delta := EstimateDeltaResources(schema, loadInfo, deltaFactor, 0)
+	usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, delta.MemoryBytes)
+	usage.InflightBytes = addPreparedLoadBytes(usage.InflightBytes, delta.InflightBytes)
 	return usage
 }
 
 // EstimateDeltaLoadingBytes excludes PK stats already held by a reusable base.
 func EstimateDeltaLoadingBytes(schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, deltaFactor float64) uint64 {
 	// Go and C++ delete buffers coexist only during loading.
-	return EstimateDeltaLoadingBytesSince(schema, loadInfo, deltaFactor, 0)
+	return EstimateDeltaResources(schema, loadInfo, deltaFactor, 0).MemoryBytes
 }
 
 // DeltaLogPending matches the execution rule. Zero means the upper bound is unknown.
@@ -280,56 +287,53 @@ func DeltaLogPending(log *datapb.Binlog, watermark uint64) bool {
 	return log.GetTimestampTo() == 0 || log.GetTimestampTo() >= watermark
 }
 
-// EstimateDeltaLoadingBytesSince filters explicit files only. A manifest
-// aggregate has no per-file timestamps and must still cover the full manifest.
-func EstimateDeltaLoadingBytesSince(schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, deltaFactor float64, watermark uint64) uint64 {
-	return estimateDeltaBytes(schema, loadInfo, deltaFactor, 2, watermark)
-}
-
-func estimateDeltaBytes(schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, deltaFactor, decodedCopies float64, watermark uint64) uint64 {
+// EstimateDeltaResources counts both Go and native copies at peak, but only
+// one decoded copy in flight. Manifest aggregates have no file watermark.
+func EstimateDeltaResources(schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, deltaFactor float64, watermark uint64) SegmentResourceUsage {
 	if deltaFactor <= 0 {
 		deltaFactor = 1
 	}
 	// DeltaData preallocates a timestamp and PK slot per pending entry,
 	// even when the compressed file is smaller. String contents are extra.
+	var usage SegmentResourceUsage
 	var width float64
-	rowFloor := func(rows int64) uint64 {
-		if rows <= 0 {
-			return 0
-		}
-		if width == 0 {
-			width = 16 * decodedCopies
+	estimate := func(rows, size int64, legacy bool) (uint64, uint64) {
+		rows = max(rows, 0)
+		if rows > 0 && width == 0 {
+			width = 16
 			if pk, _ := typeutil.GetPrimaryFieldSchema(schema); pk.GetDataType() == schemapb.DataType_VarChar {
-				width = 24 * decodedCopies
+				width = 24
 			}
 		}
-		return scaleLoadBytes(float64(rows), width)
+		peakFactor, weightFactor := 2.0, 1.0
+		if legacy {
+			peakFactor, weightFactor = deltaFactor, deltaFactor
+		}
+		peak := max(scaleLoadBytes(float64(size), peakFactor), scaleLoadBytes(float64(rows), 2*width))
+		weight := max(scaleLoadBytes(float64(size), weightFactor), scaleLoadBytes(float64(rows), width))
+		return peak, weight
 	}
-	var total uint64
 	for _, group := range loadInfo.GetDeltalogs() {
 		for _, log := range group.GetBinlogs() {
 			if !DeltaLogPending(log, watermark) {
 				continue
 			}
 			size := log.GetMemorySize()
-			factor := decodedCopies
-			// Older files can omit the decoded size, even in a mixed group.
-			if size == 0 || size == log.GetLogSize() {
+			legacy := size == 0 || size == log.GetLogSize()
+			if legacy {
 				size = log.GetLogSize()
-				factor = deltaFactor
 			}
-			total = addPreparedLoadBytes(total, max(scaleLoadBytes(float64(size), factor), rowFloor(log.GetEntriesNum())))
+			peak, weight := estimate(log.GetEntriesNum(), size, legacy)
+			usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, peak)
+			usage.InflightBytes = addPreparedLoadBytes(usage.InflightBytes, weight)
 		}
 	}
+	// Manifest totals include explicit files but can omit legacy sizes.
 	stats := manifestEstimateStats(schema, loadInfo)
-	// The manifest count includes explicit files and has no per-file watermark.
-	total = max(total, rowFloor(stats.GetDeleteNumRows()))
-	// A manifest aggregate sums decoded sizes only. Legacy logs without
-	// MemorySize may be missing from it, so keep the larger estimate.
-	if size := stats.GetDeltaBinlogSize(); size > 0 {
-		total = max(total, scaleLoadBytes(float64(size), decodedCopies))
-	}
-	return total
+	peak, weight := estimate(stats.GetDeleteNumRows(), max(stats.GetDeltaBinlogSize(), 0), false)
+	usage.MemoryBytes = max(usage.MemoryBytes, peak)
+	usage.InflightBytes = max(usage.InflightBytes, weight)
+	return usage
 }
 
 // PreparedNativeLoadingResource always includes timestamps. With tiered
@@ -337,6 +341,8 @@ func estimateDeltaBytes(schema *schemapb.CollectionSchema, loadInfo *querypb.Seg
 // Otherwise added and privateOverhead already include these costs.
 func PreparedNativeLoadingResource(added, privateOverhead LoadResource, timestamp, interim uint64, nonEvictable LoadResource, mmapCount int, options SegmentLoadingEstimateOptions) SegmentResourceUsage {
 	usage := SegmentResourceUsage{MemoryBytes: timestamp, MmapFieldCount: mmapCount}
+	usage.InflightBytes = addPreparedLoadBytes(timestamp, addPreparedLoadBytes(added.MemorySize, added.DiskSize))
+	usage.InflightBytes = addPreparedLoadBytes(usage.InflightBytes, interim)
 	if options.TieredEvictionEnabled {
 		usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, nonEvictable.MemorySize)
 		usage.DiskBytes = nonEvictable.DiskSize
@@ -345,7 +351,8 @@ func PreparedNativeLoadingResource(added, privateOverhead LoadResource, timestam
 	usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, addPreparedLoadBytes(added.MemorySize, privateOverhead.MemorySize))
 	usage.DiskBytes = addPreparedLoadBytes(added.DiskSize, privateOverhead.DiskSize)
 	// The native plan has already selected interim builds using its captured policy.
-	usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, scaleLoadBytes(float64(interim), options.TempSegmentIndexFactor))
+	interimBytes := scaleLoadBytes(float64(interim), options.TempSegmentIndexFactor)
+	usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, interimBytes)
 	return usage
 }
 

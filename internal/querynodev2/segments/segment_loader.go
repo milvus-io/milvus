@@ -16,13 +16,6 @@
 
 package segments
 
-/*
-#cgo pkg-config: milvus_core
-
-#include "segcore/load_index_c.h"
-*/
-import "C"
-
 import (
 	"context"
 	"fmt"
@@ -473,6 +466,10 @@ func separateLoadInfoV2(ctx context.Context, loadInfo *querypb.SegmentLoadInfo, 
 }
 
 func (loader *segmentLoader) loadSealedSegment(ctx context.Context, loadInfo *querypb.SegmentLoadInfo, segment *LocalSegment, plan *segcore.SegmentLoadPlan) (err error) {
+	return loader.loadSealedSegmentWithExecutor(ctx, loadInfo, segment, plan, submitLoadTask)
+}
+
+func (loader *segmentLoader) loadSealedSegmentWithExecutor(ctx context.Context, loadInfo *querypb.SegmentLoadInfo, segment *LocalSegment, plan *segcore.SegmentLoadPlan, execute loadTaskExecutor) (err error) {
 	if plan == nil {
 		return merr.WrapErrServiceInternalMsg("missing load plan for sealed segment %d", segment.ID())
 	}
@@ -504,7 +501,7 @@ func (loader *segmentLoader) loadSealedSegment(ctx context.Context, loadInfo *qu
 	if physicalLoadTiming != nil {
 		physicalLoadTiming.SealedPrepare = loadSubmittedAt.Sub(startedAt)
 	}
-	_, err = GetLoadPool().Submit(func() (any, error) {
+	_, err = execute(func() (any, error) {
 		workerStartedAt := time.Now()
 		if physicalLoadTiming != nil {
 			physicalLoadTiming.SealedLoadPoolWait = workerStartedAt.Sub(loadSubmittedAt)
@@ -518,7 +515,7 @@ func (loader *segmentLoader) loadSealedSegment(ctx context.Context, loadInfo *qu
 			return struct{}{}, merr.Wrap(err, "At Load")
 		}
 		return struct{}{}, nil
-	}).Await()
+	})
 	if err != nil {
 		return err
 	}
@@ -609,13 +606,16 @@ func (loader *segmentLoader) LoadSegment(ctx context.Context,
 		return reservation, err
 	}
 
+	recordLoadedSegmentSize(local)
+	return reservation, nil
+}
+
+func recordLoadedSegmentSize(local *LocalSegment) {
 	relatedDataSize := calculateSegmentLogSize(local.LoadInfo())
 	local.relatedDataSize.Store(relatedDataSize)
 	binlogSize := calculateSegmentMemorySize(local.LoadInfo())
 	local.manager.AddLoadedBinlogSize(binlogSize)
 	local.binlogSize.Store(binlogSize)
-
-	return reservation, nil
 }
 
 func (loader *segmentLoader) newLazyBloomFilterSet(ctx context.Context, info *querypb.SegmentLoadInfo, pkFieldID int64) *pkoracle.BloomFilterSet {
@@ -660,7 +660,7 @@ func (loader *segmentLoader) loadLazyBloomFilterFiles(ctx context.Context, paths
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	release, err := reserveBloomFilterMemory(ctx, memSize, 0)
+	release, err := reserveBloomFilterMemory(ctx, memSize)
 	if err != nil {
 		return err
 	}
@@ -682,20 +682,24 @@ func (loader *segmentLoader) loadLazyBloomFilterFiles(ctx context.Context, paths
 	return nil
 }
 
-func reserveBloomFilterMemory(ctx context.Context, size int64, timeout time.Duration) (func(), error) {
+func reserveBloomFilterMemory(ctx context.Context, size int64) (func(), error) {
 	if !paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.GetAsBool() || size <= 0 {
 		return func() {}, nil
 	}
 	// Reserve double the estimated size for temporary allocations during decoding.
-	resource := C.CResourceUsage{memory_bytes: C.int64_t(size * 2)}
-	if !C.TryReserveLoadingResourceWithTimeout(resource, C.int64_t(timeout.Milliseconds())) {
+	resource := LoadResource{MemorySize: uint64(size) * 2}
+	reserved, err := tryReserveLoadingResource(ctx, resource, 0)
+	if err != nil {
+		return nil, err
+	}
+	if !reserved {
 		return nil, merr.WrapErrSegmentRequestResourceFailed("memory",
 			fmt.Sprintf("failed to reserve loading resource for bloom filters, totalMemorySize = %v MB",
 				logutil.ToMB(float64(size))))
 	}
 	mlog.Debug(ctx, "reserved loading resource for bloom filters", mlog.Float64("totalMemorySizeMB", logutil.ToMB(float64(size))))
 	return func() {
-		C.ReleaseLoadingResource(resource)
+		releaseLoadingResource(resource)
 		mlog.Debug(ctx, "released loading resource for bloom filters", mlog.Float64("totalMemorySizeMB", logutil.ToMB(float64(size))))
 	}, nil
 }
@@ -785,6 +789,10 @@ func deltaWatermark(segment Segment, info *querypb.SegmentLoadInfo) uint64 {
 
 // loadDeltalogs applies historical deletes under the caller’s resource reservation.
 func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment, loadInfo *querypb.SegmentLoadInfo, watermark uint64) error {
+	return loader.loadDeltalogsWithApply(ctx, segment, loadInfo, watermark, segment.LoadDeltaData)
+}
+
+func (loader *segmentLoader) loadDeltalogsWithApply(ctx context.Context, segment Segment, loadInfo *querypb.SegmentLoadInfo, watermark uint64, apply func(context.Context, *storage.DeltaData) error) error {
 	deltaLogs := loadInfo.GetDeltalogs()
 	ctx, sp := otel.Tracer(typeutil.QueryNodeRole).Start(ctx, fmt.Sprintf("LoadDeltalogs-%d", segment.ID()))
 	defer sp.End()
@@ -990,7 +998,7 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 		}
 	}
 
-	err = segment.LoadDeltaData(ctx, deltaData)
+	err = apply(ctx, deltaData)
 	if err != nil {
 		return err
 	}
@@ -1283,25 +1291,42 @@ func gpuIndexRequiresGpu(indexParams []*commonpb.KeyValuePair) bool {
 	return true
 }
 
-func checkSegmentGpuMemSize(fieldGpuMemSizeList []uint64, OverloadedMemoryThresholdPercentage float32) error {
+// checkSegmentGpuMemSize distinguishes capacity refusal from GPU sampling errors.
+func checkSegmentGpuMemSize(fieldGpuMemSizeList []uint64, OverloadedMemoryThresholdPercentage float32) (bool, error) {
 	if len(fieldGpuMemSizeList) == 0 {
-		return nil
+		return false, nil
 	}
 	gpuInfos, err := hardware.GetAllGPUMemoryInfo()
 	if err != nil {
-		return err
+		// CUDA discovery failures are local to the node, even when reported as invalid parameters.
+		return false, merr.WrapErrAsSysError(err)
 	}
-	var usedGpuMem []uint64
-	var maxGpuMemSize []uint64
+	currentGpuMem := make([]uint64, 0, len(gpuInfos))
+	maxGpuMemSize := make([]uint64, 0, len(gpuInfos))
+	var largestLimit, totalCapacity uint64
 	for _, gpuInfo := range gpuInfos {
-		usedGpuMem = append(usedGpuMem, gpuInfo.TotalMemory-gpuInfo.FreeMemory)
-		maxGpuMemSize = append(maxGpuMemSize, uint64(float32(gpuInfo.TotalMemory)*OverloadedMemoryThresholdPercentage))
+		if gpuInfo.TotalMemory == 0 || gpuInfo.FreeMemory > gpuInfo.TotalMemory {
+			continue
+		}
+		currentGpuMem = append(currentGpuMem, gpuInfo.TotalMemory-gpuInfo.FreeMemory)
+		limit := uint64(float32(gpuInfo.TotalMemory) * OverloadedMemoryThresholdPercentage)
+		maxGpuMemSize = append(maxGpuMemSize, limit)
+		largestLimit = max(largestLimit, limit)
+		if limit > 0 {
+			// Placement requires strictly less than the device threshold.
+			totalCapacity = addLoadBytes(totalCapacity, limit-1)
+		}
 	}
-	currentGpuMem := usedGpuMem
+	if len(currentGpuMem) == 0 {
+		return false, merr.WrapErrServiceInternalMsg("GPU memory sampling returned no usable devices")
+	}
 	for _, fieldGpuMem := range fieldGpuMemSizeList {
 		var minId int = -1
 		var minGpuMem uint64 = math.MaxUint64
-		for i := int(0); i < len(gpuInfos); i++ {
+		for i := range currentGpuMem {
+			if fieldGpuMem > math.MaxUint64-currentGpuMem[i] {
+				continue
+			}
 			GpuiMem := currentGpuMem[i] + fieldGpuMem
 			if GpuiMem < maxGpuMemSize[i] && GpuiMem < minGpuMem {
 				minId = i
@@ -1312,14 +1337,23 @@ func checkSegmentGpuMemSize(fieldGpuMemSizeList []uint64, OverloadedMemoryThresh
 			mlog.Warn(context.TODO(), "load segment failed, GPU OOM if loaded",
 				mlog.String("resourceType", "GPU"),
 				mlog.Uint64("gpuMemUsageBytes", fieldGpuMem),
-				mlog.Any("usedGpuMemBytes", usedGpuMem),
+				mlog.Any("usedGpuMemBytes", currentGpuMem),
 				mlog.Any("maxGpuMemBytes", maxGpuMemSize),
 			)
-			return merr.WrapErrSegmentRequestResourceFailed("GPU")
+			err := merr.WrapErrSegmentRequestResourceFailed("GPU")
+			for _, demand := range fieldGpuMemSizeList {
+				if demand >= largestLimit || demand > totalCapacity {
+					return false, err
+				}
+				if totalCapacity != math.MaxUint64 {
+					totalCapacity -= demand
+				}
+			}
+			return true, err
 		}
 		currentGpuMem[minId] = minGpuMem
 	}
-	return nil
+	return false, nil
 }
 
 // TODO: Estimate GPU use from the plan's captured schema and changed indexes;
@@ -1410,6 +1444,15 @@ func eagerBloomPeak(ctx context.Context, info *querypb.SegmentLoadInfo, pkID int
 
 // admitNativePlan admits the native plan and companion work as a single peak.
 func (loader *segmentLoader) admitNativePlan(ctx context.Context, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, plan *segcore.SegmentLoadPlan, pk pkLoadMode, watermark uint64) (LoadResourceReservation, error) {
+	usage, err := estimatePhysicalLoad(ctx, schema, info, plan, pk, watermark)
+	if err != nil || usage == nil {
+		return nil, err
+	}
+	admission, _, err := loader.admitUsage(ctx, info, usage)
+	return admission, err
+}
+
+func estimatePhysicalLoad(ctx context.Context, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, plan *segcore.SegmentLoadPlan, pk pkLoadMode, watermark uint64) (*ResourceUsage, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -1417,9 +1460,9 @@ func (loader *segmentLoader) admitNativePlan(ctx context.Context, schema *schema
 	if err != nil {
 		return nil, err
 	}
-	var extra uint64
+	var ancillary loadresource.SegmentResourceUsage
 	if pk == reusePK {
-		extra = loadresource.EstimateDeltaLoadingBytesSince(schema, info, plan.DeltaDataExpansionFactor, watermark)
+		ancillary = loadresource.EstimateDeltaResources(schema, info, plan.DeltaDataExpansionFactor, watermark)
 	} else {
 		var pkPeak *uint64
 		if pk == eagerPK {
@@ -1429,24 +1472,29 @@ func (loader *segmentLoader) admitNativePlan(ctx context.Context, schema *schema
 			}
 			pkPeak = &peak
 		}
-		extra = loadresource.EstimateAncillaryLoadingResource(schema, info, pkPeak, plan.DeltaDataExpansionFactor).MemoryBytes
+		ancillary = loadresource.EstimateAncillaryLoadingResource(schema, info, pkPeak, plan.DeltaDataExpansionFactor)
 	}
 	fixed := addLoadResources(
 		LoadResource{MemorySize: plan.NativeLoading.MemoryBytes, DiskSize: plan.NativeLoading.DiskBytes},
-		LoadResource{MemorySize: extra},
+		LoadResource{MemorySize: ancillary.MemoryBytes},
 	)
-	if fixed.IsZero() && plan.SharedOverhead.IsZero() && plan.AddedUsage.IsZero() && len(gpu) == 0 {
+	inflight := addLoadBytes(ancillary.InflightBytes, plan.NativeLoading.InflightBytes)
+	if inflight == 0 && fixed.IsZero() && plan.SharedOverhead.IsZero() && plan.AddedUsage.IsZero() && len(gpu) == 0 {
 		return nil, ctx.Err()
 	}
-	usage := &ResourceUsage{
+	return &ResourceUsage{
+		InflightBytes:      inflight,
 		MemorySize:         fixed.MemorySize,
 		DiskSize:           fixed.DiskSize,
 		MmapFieldCount:     plan.NativeLoading.MmapFieldCount,
 		FieldGpuMemorySize: gpu,
 		SharedOverhead:     plan.SharedOverhead,
-	}
+	}, nil
+}
+
+func (loader *segmentLoader) admitUsage(ctx context.Context, info *querypb.SegmentLoadInfo, usage *ResourceUsage) (LoadResourceReservation, bool, error) {
 	start := time.Now()
-	admission, err := loader.pacer.Admit(ctx, loader.duf, info.GetSegmentID(), usage)
+	admission, retry, err := loader.pacer.admit(ctx, loader.duf, info.GetSegmentID(), usage)
 	elapsed := time.Since(start)
 	segmentReserve.Observe(elapsed, stage.Outcome(err))
 	timing := PhysicalLoadTimingFromContext(ctx)
@@ -1454,10 +1502,10 @@ func (loader *segmentLoader) admitNativePlan(ctx context.Context, schema *schema
 		timing.ReserveResource = elapsed
 	}
 	if err != nil {
-		return nil, err
+		return nil, retry, err
 	}
 	admission.timing = timing
-	return admission, nil
+	return admission, false, nil
 }
 
 // PrepareReadState admits historical deletes with the private plan. Only a
@@ -1481,19 +1529,7 @@ func (loader *segmentLoader) PrepareReadState(ctx context.Context, segment *Loca
 		}
 		// Reuse one watermark for admission, allocation and explicit downloads.
 		watermark := deltaWatermark(segment, prepared)
-		// Ordinary manifests read all paths even when explicit stats are present.
-		// Only real-PK Milvus tables prefer explicit files over their manifest.
-		explicitWatermark := watermark
-		if len(prepared.GetChildManifestPaths()) > 0 {
-			// Child manifests carry paths without sizes. Preserve the previous
-			// allowance for mixed overlays until their costs can be separated.
-			explicitWatermark = 0
-		} else if watermark != 0 && prepared.GetManifestPath() != "" {
-			metadata := segment.sealedMetadata
-			if metadata == nil || !metadata.delta.milvusTableRealPK {
-				explicitWatermark = 0
-			}
-		}
+		explicitWatermark := explicitDeltaWatermark(segment, prepared, watermark)
 		reservation, err = loader.admitNativePlan(ctx, collection.Schema(), prepared, plan, pk, explicitWatermark)
 		if err != nil {
 			return err
@@ -1508,4 +1544,21 @@ func (loader *segmentLoader) PrepareReadState(ctx context.Context, segment *Loca
 		}
 		return plan.Execute(ctx)
 	})
+}
+
+func explicitDeltaWatermark(segment *LocalSegment, prepared *querypb.SegmentLoadInfo, watermark uint64) uint64 {
+	// Ordinary manifests read all paths even when explicit stats are present.
+	// Only real-PK Milvus tables prefer explicit files over their manifest.
+	explicitWatermark := watermark
+	if len(prepared.GetChildManifestPaths()) > 0 {
+		// Child manifests carry paths without sizes. Preserve the previous
+		// allowance for mixed overlays until their costs can be separated.
+		explicitWatermark = 0
+	} else if watermark != 0 && prepared.GetManifestPath() != "" {
+		metadata := segment.sealedMetadata
+		if metadata == nil || !metadata.delta.milvusTableRealPK {
+			explicitWatermark = 0
+		}
+	}
+	return explicitWatermark
 }

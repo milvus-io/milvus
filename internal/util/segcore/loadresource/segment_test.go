@@ -367,11 +367,11 @@ func TestEstimateDeltaUnsizedPendingLogs(t *testing.T) {
 		{TimestampTo: 20, LogSize: 10, EntriesNum: 100},
 		pending,
 	}}}}
-	require.EqualValues(t, 320_003_200, EstimateDeltaLoadingBytesSince(schema, info, 3, 20))
+	require.EqualValues(t, 320_003_200, EstimateDeltaResources(schema, info, 3, 20).MemoryBytes)
 	pk.DataType = schemapb.DataType_VarChar
-	require.EqualValues(t, 480_004_800, EstimateDeltaLoadingBytesSince(schema, info, 3, 20))
+	require.EqualValues(t, 480_004_800, EstimateDeltaResources(schema, info, 3, 20).MemoryBytes)
 	pending.EntriesNum = math.MaxInt64
-	require.Equal(t, uint64(math.MaxUint64), EstimateDeltaLoadingBytesSince(schema, info, 3, 20))
+	require.Equal(t, uint64(math.MaxUint64), EstimateDeltaResources(schema, info, 3, 20).MemoryBytes)
 }
 
 func TestEstimateDeltaMixedSizeFloor(t *testing.T) {
@@ -380,7 +380,7 @@ func TestEstimateDeltaMixedSizeFloor(t *testing.T) {
 		{LogSize: 10, MemorySize: 500, EntriesNum: 2},
 	}}}}
 	require.EqualValues(t, 32_001_000, EstimateDeltaLoadingBytes(nil, info, 1))
-	require.EqualValues(t, 16_000_500, estimateDeltaBytes(nil, info, 1, 1, 0))
+	require.EqualValues(t, 16_000_500, EstimateDeltaResources(nil, info, 1, 0).InflightBytes)
 }
 
 func TestEstimateDeltaManifestRowFloor(t *testing.T) {
@@ -390,8 +390,8 @@ func TestEstimateDeltaManifestRowFloor(t *testing.T) {
 		StorageVersion: 3, ManifestPath: "manifest",
 		Stats: &datapb.Statistics{DeleteNumRows: 10_000_000},
 	}
-	require.EqualValues(t, 320_000_000, EstimateDeltaLoadingBytesSince(schema, info, 3, 20))
-	require.EqualValues(t, 160_000_000, estimateDeltaBytes(schema, info, 3, 1, 0))
+	require.EqualValues(t, 320_000_000, EstimateDeltaResources(schema, info, 3, 20).MemoryBytes)
+	require.EqualValues(t, 160_000_000, EstimateDeltaResources(schema, info, 3, 0).InflightBytes)
 	pk.DataType = schemapb.DataType_VarChar
 	info.Deltalogs = []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{EntriesNum: 100}}}}
 	info.Stats.DeltaBinlogSize = 50
@@ -411,11 +411,11 @@ func TestEstimateDeltaWatermark(t *testing.T) {
 		{TimestampTo: 21, LogSize: 5},
 		{MemorySize: 7},
 	}}}}
-	require.EqualValues(t, 49, EstimateDeltaLoadingBytesSince(nil, info, 3, 20))
+	require.EqualValues(t, 49, EstimateDeltaResources(nil, info, 3, 20).MemoryBytes)
 	require.EqualValues(t, 2049, EstimateDeltaLoadingBytes(nil, info, 3))
 	info.StorageVersion, info.ManifestPath = 3, "manifest"
 	info.Stats = &datapb.Statistics{DeltaBinlogSize: 5000}
-	require.EqualValues(t, 10000, EstimateDeltaLoadingBytesSince(nil, info, 3, 20))
+	require.EqualValues(t, 10000, EstimateDeltaResources(nil, info, 3, 20).MemoryBytes)
 }
 
 func TestEstimateFinalMixedManifestDeltas(t *testing.T) {
@@ -792,4 +792,9 @@ func TestAncillaryPKStatsFallback(t *testing.T) {
 	peak = 80
 	require.EqualValues(t, 83, EstimateAncillaryLoadingResource(schema, info, &peak, 2).MemoryBytes)
 	require.EqualValues(t, 3, EstimateAncillaryLoadingResource(schema, info, nil, 2).MemoryBytes)
+	info.Statslogs[0].Binlogs = []*datapb.Binlog{{MemorySize: 64, LogSize: 8}, {LogSize: 16}}
+	peak = 128
+	mixed := EstimateAncillaryLoadingResource(schema, info, &peak, 2)
+	require.EqualValues(t, 131, mixed.MemoryBytes)
+	require.EqualValues(t, 83, mixed.InflightBytes)
 }

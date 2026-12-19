@@ -997,6 +997,10 @@ func (s *LocalSegment) LoadFieldData(ctx context.Context, fieldID int64, rowCoun
 }
 
 func (s *LocalSegment) LoadDeltaData(ctx context.Context, deltaData *storage.DeltaData) error {
+	return s.loadDeltaData(ctx, deltaData, submitLoadTask)
+}
+
+func (s *LocalSegment) loadDeltaData(ctx context.Context, deltaData *storage.DeltaData, execute loadTaskExecutor) error {
 	if deltaData.DeleteRowCount() == 0 {
 		return nil
 	}
@@ -1014,9 +1018,6 @@ func (s *LocalSegment) LoadDeltaData(ctx context.Context, deltaData *storage.Del
 		mlog.FieldPartitionID(s.Partition()),
 		mlog.FieldSegmentID(s.ID()),
 	)
-
-	s.deltaMut.Lock()
-	defer s.deltaMut.Unlock()
 
 	// See comment in Delete(): segcore dedups at (PK, ts) level, and tss is
 	// NOT sorted across L0 segments (BufferForwarder appends in iteration
@@ -1042,32 +1043,34 @@ func (s *LocalSegment) LoadDeltaData(ctx context.Context, deltaData *storage.Del
 		CStatus
 		LoadDeletedRecord(CSegmentInterface c_segment, CLoadDeletedRecordInfo deleted_record_info)
 	*/
-	var status C.CStatus
 	// Delta-log replay during segment load runs on the load pool, not the
 	// online-write mutate pool, so a large post-compaction replay cannot starve
 	// online insert/delete (and thus tSafe advancement).
-	GetLoadPool().Submit(func() (any, error) {
+	_, err = execute(func() (any, error) {
+		// Both direct and legacy callers acquire the pool slot before deltaMut.
+		s.deltaMut.Lock()
+		defer s.deltaMut.Unlock()
 		start := time.Now()
-		defer func() {
-			metrics.QueryNodeCGOCallLatency.WithLabelValues(
-				paramtable.GetStringNodeID(),
-				"LoadDeletedRecord",
-				"Sync",
-			).Observe(float64(time.Since(start).Milliseconds()))
-		}()
-		status = C.LoadDeletedRecord(s.ptr, loadInfo)
+		status := C.LoadDeletedRecord(s.ptr, loadInfo)
+		elapsed := time.Since(start)
+		metrics.QueryNodeCGOCallLatency.WithLabelValues(
+			paramtable.GetStringNodeID(),
+			"LoadDeletedRecord",
+			"Sync",
+		).Observe(float64(elapsed.Milliseconds()))
+		if err := HandleCStatus(ctx, &status, "LoadDeletedRecord failed",
+			mlog.FieldCollectionID(s.Collection()),
+			mlog.FieldPartitionID(s.Partition()),
+			mlog.FieldSegmentID(s.ID())); err != nil {
+			return nil, err
+		}
+		s.rowNum.Store(-1)
+		s.advanceLastDeltaTimestamp(tss)
 		return nil, nil
-	}).Await()
-
-	if err := HandleCStatus(ctx, &status, "LoadDeletedRecord failed",
-		mlog.FieldCollectionID(s.Collection()),
-		mlog.FieldPartitionID(s.Partition()),
-		mlog.FieldSegmentID(s.ID())); err != nil {
+	})
+	if err != nil {
 		return err
 	}
-
-	s.rowNum.Store(-1)
-	s.advanceLastDeltaTimestamp(tss)
 
 	log.Info(ctx, "load deleted record done",
 		mlog.Int64("rowNum", rowNum),

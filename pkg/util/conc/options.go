@@ -27,7 +27,8 @@ import (
 
 type poolOption struct {
 	// pre-allocs workers
-	preAlloc bool
+	preAlloc    bool
+	reservation bool
 	// block or not when pool is full
 	nonBlocking bool
 	// duration to cleanup worker goroutine
@@ -113,4 +114,12 @@ func WithPreHandler(fn func()) PoolOption {
 	return func(opt *poolOption) {
 		opt.preHandler = fn
 	}
+}
+
+// WithReservation enables nonblocking slot acquisition alongside ordinary Submit.
+// It requires positive capacity and cannot be combined with preallocation.
+// Capacity bounds reserved/running tasks, not retained worker goroutines; keep
+// idle-worker purging enabled to reclaim workers created during recycling races.
+func WithReservation(v bool) PoolOption {
+	return func(opt *poolOption) { opt.reservation = v }
 }

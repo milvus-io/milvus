@@ -133,10 +133,3 @@ type SegmentLoadInfoSnapshot struct {
 	// means no index is eligible for local resolution.
 	LiveIndexIDs typeutil.UniqueSet
 }
-
-type PhysicalSegmentLoader interface {
-	// LoadBase returns the physical base and its first private read together.
-	LoadBase(ctx context.Context, info *querypb.SegmentLoadInfo, collection CollectionRuntime) (TransformSegment, segments.ReadState, error)
-	PrepareReadState(context.Context, TransformSegment, segments.ReadState, CollectionRuntime, SegmentLoadInfoSnapshot) (segments.ReadState, error)
-	AdoptReadState(TransformSegment, segments.ReadState) error
-}
