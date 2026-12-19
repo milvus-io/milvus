@@ -375,6 +375,10 @@ func ParseTalonEnabledStages(value string) (uint32, bool) {
 	return mask, true
 }
 
+// PrimaryKeyIndexType is the index type of the primary key index. The index
+// deduplicates writes by primary key. It has no per-segment build.
+const PrimaryKeyIndexType = "PRIMARY_KEY"
+
 // Search, Index parameter keys
 const (
 	TopKKey                             = "topk"

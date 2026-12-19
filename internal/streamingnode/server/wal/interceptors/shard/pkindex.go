@@ -24,22 +24,22 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/pkindex"
 	"github.com/milvus-io/milvus/internal/pkindex/dedup"
 	"github.com/milvus-io/milvus/internal/pkindex/engine"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/redo"
-	"github.com/milvus-io/milvus/internal/util/function"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
-	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
-	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 var _ interceptors.WriteGuard = (*pkIndexAdapter)(nil)
@@ -48,12 +48,20 @@ type pkIndexAttemptKey struct{}
 
 // pkIndexAttempt carries the primary key index decision of one append attempt
 // from the lock interceptor (Acquire) into the shard interceptor
-// (buildUpsertWithCompanionDeletes) and back to the release callback.
+// (buildUpsertWithCompanionDeletes / filterDeleteMessage) and back to the
+// release callback.
 type pkIndexAttempt struct {
-	pkDataType           schemapb.DataType
-	companionDeletePKs   []dedup.PK
-	addedDeleteKeys      int
-	rejectedBeforeAppend bool
+	kind       dedup.WriteKind
+	pkDataType schemapb.DataType
+	// KindPut fields:
+	companionDeletePKs []dedup.PK
+	addedDeleteKeys    int
+	// KindDelete fields:
+	deleteBody          *msgpb.DeleteRequest // reused in shard to avoid double decrypt+unmarshal
+	deleteKeepOffsets   []int                // nil if 0-match OR full-match without intra-batch dups
+	deleteSkip          bool                 // true if 0-match
+	deleteNoOpConfirmed bool                 // set in shard ONLY after CheckIfCollectionExists passes
+	filteredDeleteKeys  int                  // origCount - matchedCount
 }
 
 func getPKIndexAttempt(ctx context.Context) *pkIndexAttempt {
@@ -61,25 +69,7 @@ func getPKIndexAttempt(ctx context.Context) *pkIndexAttempt {
 	return attempt
 }
 
-// markRejectedBeforeAppend records that the shard interceptor rejected this
-// attempt before calling the downstream append, so release can remove the
-// in-flight registration immediately instead of marking it in-doubt.
-func (a *pkIndexAttempt) markRejectedBeforeAppend() {
-	if a != nil {
-		a.rejectedBeforeAppend = true
-	}
-}
-
 func noopPKIndexRelease(error) {}
-
-// messageTimeTickOrZero returns msg.TimeTick() when a timetick has been
-// assigned to msg, or 0 otherwise (calling msg.TimeTick() without _tt panics).
-func messageTimeTickOrZero(msg message.MutableMessage) uint64 {
-	if !msg.Properties().Exist("_tt") {
-		return 0
-	}
-	return msg.TimeTick()
-}
 
 // pkIndexAdapter bridges the WAL lock and shard interceptors with the per-vchannel
 // dedup.Decider resolved via InterceptorBuildParam.PKIndexLookup.
@@ -112,7 +102,7 @@ func (a *pkIndexAdapter) Acquire(ctx context.Context, msg message.MutableMessage
 		return ctx, noopPKIndexRelease, nil
 	}
 	switch msg.MessageType() {
-	case message.MessageTypeInsert, message.MessageTypeUpsert:
+	case message.MessageTypeInsert, message.MessageTypeUpsert, message.MessageTypeDelete:
 	default:
 		return ctx, noopPKIndexRelease, nil
 	}
@@ -126,14 +116,18 @@ func (a *pkIndexAdapter) Acquire(ctx context.Context, msg message.MutableMessage
 	}
 	target, ok, err := a.lookup.Lookup(msg.VChannel())
 	if err != nil {
-		if errors.Is(err, pkindex.ErrUnavailable) {
-			return ctx, nil, status.NewInner("primary key index unavailable on vchannel %s: %v", msg.VChannel(), err)
-		}
-		return ctx, nil, status.NewUnrecoverableError("primary key index lookup failed on vchannel %s: %v", msg.VChannel(), err)
+		return ctx, nil, a.translateLookupError(msg.VChannel(), err)
 	}
 	if !ok || target.Decider == nil {
 		return ctx, noopPKIndexRelease, nil
 	}
+	if msg.MessageType() == message.MessageTypeDelete {
+		return a.acquireDelete(ctx, msg, target)
+	}
+	return a.acquireInsertOrUpsert(ctx, msg, target)
+}
+
+func (a *pkIndexAdapter) acquireInsertOrUpsert(ctx context.Context, msg message.MutableMessage, target interceptors.PKIndexTarget) (context.Context, func(error), error) {
 	if msg.TxnContext() != nil {
 		return ctx, nil, status.NewUnrecoverableError(
 			"transactional %s is not supported when primary key index is enabled on vchannel %s",
@@ -147,59 +141,35 @@ func (a *pkIndexAdapter) Acquire(ctx context.Context, msg message.MutableMessage
 		)
 	}
 
+	header, err := message.ReadInsertOrUpsertHeader(msg)
+	if err != nil {
+		return ctx, nil, status.NewUnrecoverableError("invalid %s header on vchannel %s: %v", msg.MessageType(), msg.VChannel(), err)
+	}
 	projection, err := message.ReadInsertOrUpsertProjection(ctx, msg)
 	if err != nil {
 		return ctx, nil, status.RowWriteDecodeError(ctx, err)
 	}
-	pks, err := extractUniquePKs(projection, target.PKDataType, msg.VChannel())
+	pks, partIDs, err := extractUniquePKsAndPartitions(header, projection, target.PKDataType, msg.VChannel())
 	if err != nil {
 		return ctx, nil, err
 	}
 
 	start := time.Now()
-	intent, err := target.Decider.Decide(ctx, dedup.DecideRequest{PKs: pks})
+	intent, err := target.Decider.Decide(ctx, dedup.DecideRequest{
+		Kind:         dedup.KindPut,
+		PKs:          pks,
+		PartitionIDs: partIDs,
+	})
 	if err != nil {
-		var waitErr *dedup.WaitError
-		if errors.As(err, &waitErr) {
-			return ctx, nil, &redo.WaitRequiredError{
-				Wait: func(wctx context.Context) error {
-					werr := waitErr.Wait(wctx)
-					if errors.Is(werr, engine.ErrClosed) {
-						// A closed decider during Wait reflects a single-vchannel
-						// close (e.g. DropCollection); real WAL shutdown is handled
-						// by redo's gracefulStop. Returning nil lets redo re-enter
-						// waitUntilGrowingSegmentReady and surface a vchannel-scoped
-						// UnrecoverableError instead of fencing the whole PChannel.
-						return nil
-					}
-					return werr
-				},
-			}
-		}
-		if ctx.Err() != nil {
-			return ctx, nil, ctx.Err()
-		}
-		switch {
-		case errors.Is(err, pkindex.ErrUnavailable):
-			return ctx, nil, status.NewInner("primary key index unavailable on vchannel %s: %v", msg.VChannel(), err)
-		case errors.Is(err, pkindex.ErrCorrupted):
-			if reporter, ok := a.lookup.(pkIndexCorruptionReporter); ok {
-				reporter.ReportCorrupted(msg.VChannel(), err)
-			}
-			return ctx, nil, status.NewUnrecoverableError("primary key index corrupted on vchannel %s: %v", msg.VChannel(), err)
-		case errors.Is(err, pkindex.ErrIO):
-			return ctx, nil, status.NewUnrecoverableError("primary key index io failed on vchannel %s: %v", msg.VChannel(), err)
-		default:
-			return ctx, nil, status.NewUnrecoverableError("primary key index decision failed on vchannel %s: %v", msg.VChannel(), err)
-		}
+		return ctx, nil, a.translateDecideError(ctx, msg.VChannel(), err)
 	}
 	a.metrics.observeDecide(time.Since(start), intent.LockWait(), len(pks), len(intent.CompanionDeletePKs()))
 
 	attempt := &pkIndexAttempt{
+		kind:               dedup.KindPut,
 		pkDataType:         target.PKDataType,
 		companionDeletePKs: intent.CompanionDeletePKs(),
 	}
-	beforeTT := messageTimeTickOrZero(msg)
 	release := func(appendErr error) {
 		if appendErr == nil {
 			intent.Appended(msg.TimeTick())
@@ -208,26 +178,166 @@ func (a *pkIndexAdapter) Acquire(ctx context.Context, msg message.MutableMessage
 			}
 			return
 		}
-		newTT := messageTimeTickOrZero(msg)
-		var prepErr *function.PreparationRequiredError
-		if attempt.rejectedBeforeAppend ||
-			newTT == 0 ||
-			newTT == beforeTT ||
-			errors.Is(appendErr, redo.ErrRedo) ||
-			errors.As(appendErr, &prepErr) {
-			intent.NotAppended()
-			return
-		}
-		intent.InDoubt(newTT)
+		intent.NotAppended()
 	}
 	return context.WithValue(ctx, pkIndexAttemptKey{}, attempt), release, nil
 }
 
-// pkIndexCollectionOpener is an optional extension of interceptors.PKIndexLookup
-// implemented by the WAL opener adapter to open a newly created collection's
-// index synchronously while holding the vchannel exclusive lock.
-type pkIndexCollectionOpener interface {
-	OpenCollection(ctx context.Context, vchannel string, collectionID int64, pkDataType schemapb.DataType) error
+func (a *pkIndexAdapter) acquireDelete(ctx context.Context, msg message.MutableMessage, target interceptors.PKIndexTarget) (context.Context, func(error), error) {
+	body, err := utility.DecodeDeleteBody(ctx, msg)
+	if err != nil {
+		return ctx, nil, err
+	}
+	// Reject SerializedExprPlan BEFORE AllPartitionsID bypass: observe panics on
+	// any persisted Delete with SerializedExprPlan regardless of partition scope.
+	if len(body.GetSerializedExprPlan()) > 0 {
+		return ctx, nil, status.NewUnrecoverableError(
+			"delete by serialized expression plan is not supported when primary key index is enabled on vchannel %s",
+			msg.VChannel(),
+		)
+	}
+	// Bypass AllPartitionsID BEFORE TxnContext check so oversized AllPartitions
+	// transactional deletes continue to work unchanged. AllPartitions deletes
+	// do not enter inflightSet.
+	if body.GetPartitionID() == common.AllPartitionsID {
+		return ctx, noopPKIndexRelease, nil
+	}
+	if msg.TxnContext() != nil {
+		return ctx, nil, status.NewUnrecoverableError(
+			"transactional single-partition delete is not supported when primary key index is enabled on vchannel %s",
+			msg.VChannel(),
+		)
+	}
+
+	uniquePKs, origOffsets, origCount, err := extractDedupDeletePKs(body, target.PKDataType, msg.VChannel())
+	if err != nil {
+		return ctx, nil, err
+	}
+	hasIntraBatchDups := len(uniquePKs) < origCount
+
+	start := time.Now()
+	intent, err := target.Decider.Decide(ctx, dedup.DecideRequest{
+		Kind:        dedup.KindDelete,
+		PKs:         uniquePKs,
+		PartitionID: body.GetPartitionID(),
+	})
+	if err != nil {
+		return ctx, nil, a.translateDecideError(ctx, msg.VChannel(), err)
+	}
+	matchedIndices := intent.MatchedIndices()
+	matchedCount := len(matchedIndices)
+	a.metrics.observeDecide(time.Since(start), intent.LockWait(), len(uniquePKs), matchedCount)
+
+	attempt := &pkIndexAttempt{
+		kind:       dedup.KindDelete,
+		pkDataType: target.PKDataType,
+	}
+	switch {
+	case matchedCount == 0:
+		attempt.deleteSkip = true
+		attempt.filteredDeleteKeys = origCount
+	case matchedCount == len(uniquePKs) && !hasIntraBatchDups:
+		// Full match without intra-batch duplicates: zero-copy passthrough.
+	default:
+		keepOffsets := make([]int, matchedCount)
+		for k, idx := range matchedIndices {
+			keepOffsets[k] = origOffsets[idx]
+		}
+		attempt.deleteBody = body
+		attempt.deleteKeepOffsets = keepOffsets
+		attempt.filteredDeleteKeys = origCount - matchedCount
+	}
+
+	release := func(appendErr error) {
+		if appendErr == nil {
+			intent.Appended(msg.TimeTick())
+			if attempt.filteredDeleteKeys > 0 {
+				a.metrics.observeDeleteFiltered(attempt.filteredDeleteKeys)
+			}
+			return
+		}
+		intent.NotAppended()
+		if attempt.deleteNoOpConfirmed && status.AsStreamingError(appendErr).IsIgnoredOperation() && attempt.filteredDeleteKeys > 0 {
+			a.metrics.observeDeleteFiltered(attempt.filteredDeleteKeys)
+		}
+	}
+	return context.WithValue(ctx, pkIndexAttemptKey{}, attempt), release, nil
+}
+
+func (a *pkIndexAdapter) translateLookupError(vchannel string, err error) error {
+	var waitErr pkIndexWaitError
+	if errors.As(err, &waitErr) {
+		return &redo.WaitRequiredError{
+			Wait: func(wctx context.Context) error {
+				werr := waitErr.Wait(wctx)
+				if errors.Is(werr, engine.ErrClosed) {
+					return nil
+				}
+				return werr
+			},
+		}
+	}
+	if errors.Is(err, pkindex.ErrUnavailable) {
+		return status.NewInner("primary key index unavailable on vchannel %s: %v", vchannel, err)
+	}
+	return status.NewUnrecoverableError("primary key index lookup failed on vchannel %s: %v", vchannel, err)
+}
+
+func (a *pkIndexAdapter) translateDecideError(ctx context.Context, vchannel string, err error) error {
+	var waitErr *dedup.WaitError
+	if errors.As(err, &waitErr) {
+		return &redo.WaitRequiredError{
+			Wait: func(wctx context.Context) error {
+				werr := waitErr.Wait(wctx)
+				if errors.Is(werr, engine.ErrClosed) {
+					// A closed decider during Wait reflects a single-vchannel
+					// close (e.g. DropCollection); real WAL shutdown is handled
+					// by redo's gracefulStop. Returning nil lets redo re-enter
+					// waitUntilGrowingSegmentReady and surface a vchannel-scoped
+					// UnrecoverableError instead of fencing the whole PChannel.
+					return nil
+				}
+				return werr
+			},
+		}
+	}
+	// wal_adaptor detaches callerCtx (context.WithoutCancel) and merges only
+	// availableCtx, so ctx.Err() != nil here strictly means WAL shutdown or
+	// markUnavailable. Return OnShutdownError (without wrapping context.Canceled)
+	// so local ResumableProducer resumes transparently on the reopened WAL.
+	if ctx.Err() != nil {
+		return status.NewOnShutdownError("wal is on shutdown while deciding primary key index on vchannel %s", vchannel)
+	}
+	switch {
+	case errors.Is(err, pkindex.ErrUnavailable):
+		return status.NewInner("primary key index unavailable on vchannel %s: %v", vchannel, err)
+	case errors.Is(err, pkindex.ErrCorrupted):
+		if reporter, ok := a.lookup.(pkIndexCorruptionReporter); ok {
+			reporter.ReportCorrupted(vchannel, err)
+		}
+		return status.NewUnrecoverableError("primary key index corrupted on vchannel %s: %v", vchannel, err)
+	case errors.Is(err, pkindex.ErrIO):
+		return status.NewUnrecoverableError("primary key index io failed on vchannel %s: %v", vchannel, err)
+	default:
+		return status.NewUnrecoverableError("primary key index decision failed on vchannel %s: %v", vchannel, err)
+	}
+}
+
+// pkIndexWaitError is an optional error returned by interceptors.PKIndexLookup
+// when a PRIMARY_KEY CreateIndex (or SwitchOver promotion barrier) is awaiting
+// observe. Acquire converts it into *redo.WaitRequiredError so the write waits
+// outside the WAL lock.
+type pkIndexWaitError interface {
+	error
+	Wait(ctx context.Context) error
+}
+
+// pkIndexDDLHandler is an optional extension of interceptors.PKIndexLookup
+// implemented by the WAL opener adapter to handle PRIMARY_KEY index DDL
+// messages under the vchannel exclusive lock.
+type pkIndexDDLHandler interface {
+	OnCreateIndexPending(vchannel string, indexID int64, tt uint64)
+	OnDropIndexAppended(vchannel string, indexIDs []int64, tt uint64)
 }
 
 // pkIndexCorruptionReporter is an optional extension of interceptors.PKIndexLookup
@@ -238,47 +348,57 @@ type pkIndexCorruptionReporter interface {
 	ReportCorrupted(vchannel string, err error)
 }
 
-// onCreateCollection opens the primary key index of a newly created collection
-// after CreateCollection append succeeds (still under the vchannel exclusive
-// lock), so subsequent writes see the index before RecoveryStorage observes the
-// CreateCollection message.
-//
-// TODO: switch enabling from CreateCollection to CreateIndex(PRIMARY_KEY) when
-// M1/M11 lands.
-func (a *pkIndexAdapter) onCreateCollection(ctx context.Context, vchannel string, collectionID int64, schema *schemapb.CollectionSchema) {
-	if a == nil || schema == nil {
+func (a *pkIndexAdapter) onCreateIndexPending(vchannel string, indexID int64, tt uint64) {
+	if a == nil {
 		return
 	}
-	opener, ok := a.lookup.(pkIndexCollectionOpener)
-	if !ok {
+	if h, ok := a.lookup.(pkIndexDDLHandler); ok {
+		h.OnCreateIndexPending(vchannel, indexID, tt)
+	}
+}
+
+func (a *pkIndexAdapter) onDropIndexAppended(vchannel string, indexIDs []int64, tt uint64) {
+	if a == nil {
 		return
 	}
-	pkField, err := typeutil.GetPrimaryFieldSchema(schema)
-	if err != nil || pkField.GetAutoID() {
-		return
+	if h, ok := a.lookup.(pkIndexDDLHandler); ok {
+		h.OnDropIndexAppended(vchannel, indexIDs, tt)
 	}
-	dt := pkField.GetDataType()
-	if dt != schemapb.DataType_Int64 && dt != schemapb.DataType_VarChar {
-		return
+}
+
+// filterDeleteMessage applies the KindDelete decision from Acquire inside
+// shard.handleDeleteMessage (after CheckIfCollectionExists has passed):
+//   - 0-match: marks deleteNoOpConfirmed and returns skip=true (caller returns IgnoreOperation).
+//   - full-match without intra-batch dups: returns (nil, false, nil) for zero-copy passthrough.
+//   - partial-match or deduped: returns an immutable filtered Delete message.
+func (a *pkIndexAdapter) filterDeleteMessage(ctx context.Context, msg message.MutableMessage) (message.MutableMessage, bool, error) {
+	if a == nil {
+		return nil, false, nil
 	}
-	if err := opener.OpenCollection(ctx, vchannel, collectionID, dt); err != nil {
-		mlog.Error(ctx, "failed to open primary key index on CreateCollection",
-			mlog.FieldVChannel(vchannel), mlog.FieldCollectionID(collectionID), mlog.Err(err))
+	attempt := getPKIndexAttempt(ctx)
+	if attempt == nil || attempt.kind != dedup.KindDelete {
+		return nil, false, nil
 	}
+	if ctx.Err() != nil {
+		return nil, false, status.NewOnShutdownError("wal is on shutdown on vchannel %s", msg.VChannel())
+	}
+	if attempt.deleteSkip {
+		attempt.deleteNoOpConfirmed = true
+		return nil, true, nil
+	}
+	if len(attempt.deleteKeepOffsets) == 0 {
+		return nil, false, nil
+	}
+	filtered, err := message.WithFilteredDeleteBody(ctx, msg, attempt.deleteBody, attempt.deleteKeepOffsets)
+	if err != nil {
+		return nil, false, status.RowWriteDecodeError(ctx, err)
+	}
+	return filtered, false, nil
 }
 
 // buildUpsertWithCompanionDeletes returns a new Upsert V2 message with
 // companion all-partitions delete effects when the primary key index decided
 // duplicate keys exist, leaving msg untouched.
-//
-// For Insert V2 with companion delete PKs, it returns a new Upsert V2 with one
-// AllPartitions delete effect. For Upsert V2, it appends only companion delete
-// PKs not already covered by an existing AllPartitions delete effect, keeping
-// partition-scoped delete effects and PartialUpdateCas untouched.
-//
-// When no rewrite is needed, it returns (nil, 0, nil). Otherwise it returns the
-// new Upsert V2 message and its normalized delete-effect byte size so the caller
-// can skip re-reading the derived message's projection.
 func (a *pkIndexAdapter) buildUpsertWithCompanionDeletes(
 	ctx context.Context,
 	msg message.MutableMessage,
@@ -288,7 +408,7 @@ func (a *pkIndexAdapter) buildUpsertWithCompanionDeletes(
 		return nil, 0, nil
 	}
 	attempt := getPKIndexAttempt(ctx)
-	if attempt == nil || len(attempt.companionDeletePKs) == 0 {
+	if attempt == nil || attempt.kind != dedup.KindPut || len(attempt.companionDeletePKs) == 0 {
 		return nil, 0, nil
 	}
 
@@ -330,6 +450,57 @@ func (a *pkIndexAdapter) buildUpsertWithCompanionDeletes(
 	}
 	attempt.addedDeleteKeys = added
 	return upsertedMsg, delBytes, nil
+}
+
+func extractUniquePKsAndPartitions(
+	header *message.InsertOrUpsertHeader,
+	projection *message.InsertOrUpsertProjection,
+	pkDataType schemapb.DataType,
+	vchannel string,
+) ([]dedup.PK, []int64, error) {
+	pks, err := extractUniquePKs(projection, pkDataType, vchannel)
+	if err != nil || len(pks) == 0 {
+		return pks, nil, err
+	}
+
+	partitions := header.GetPartitions()
+	partIdxs := projection.GetRows().GetPartitionIndexes()
+	if len(partitions) == 0 {
+		return nil, nil, status.NewUnrecoverableError("row-write header on vchannel %s has no partitions for %d rows", vchannel, len(pks))
+	}
+	if len(partIdxs) != 0 && len(partIdxs) != len(pks) {
+		return nil, nil, status.NewUnrecoverableError("row-write on vchannel %s has %d partition indexes for %d rows", vchannel, len(partIdxs), len(pks))
+	}
+	if len(partIdxs) == 0 && len(partitions) > 1 {
+		return nil, nil, status.NewUnrecoverableError("multi-partition row-write on vchannel %s is missing partition indexes", vchannel)
+	}
+
+	if len(partitions) == 1 {
+		partID := partitions[0].GetPartitionId()
+		if partID == common.AllPartitionsID {
+			return nil, nil, status.NewUnrecoverableError("row-write on vchannel %s carries invalid AllPartitionsID", vchannel)
+		}
+		for _, pIdx := range partIdxs {
+			if pIdx != 0 {
+				return nil, nil, status.NewUnrecoverableError("row-write on vchannel %s has out-of-range partition index %d for 1 partition", vchannel, pIdx)
+			}
+		}
+		// Broadcast single partition ID without allocating a per-row slice.
+		return pks, []int64{partID}, nil
+	}
+
+	partIDs := make([]int64, len(pks))
+	for i, pIdx := range partIdxs {
+		if int(pIdx) >= len(partitions) {
+			return nil, nil, status.NewUnrecoverableError("row-write on vchannel %s has out-of-range partition index %d for %d partitions", vchannel, pIdx, len(partitions))
+		}
+		partID := partitions[pIdx].GetPartitionId()
+		if partID == common.AllPartitionsID {
+			return nil, nil, status.NewUnrecoverableError("row-write on vchannel %s carries invalid AllPartitionsID", vchannel)
+		}
+		partIDs[i] = partID
+	}
+	return pks, partIDs, nil
 }
 
 func extractUniquePKs(projection *message.InsertOrUpsertProjection, pkDataType schemapb.DataType, vchannel string) ([]dedup.PK, error) {
@@ -376,6 +547,58 @@ func extractUniquePKs(projection *message.InsertOrUpsertProjection, pkDataType s
 
 	default:
 		return nil, status.NewUnrecoverableError("unsupported primary key data type %s on vchannel %s", pkDataType, vchannel)
+	}
+}
+
+func extractDedupDeletePKs(body *msgpb.DeleteRequest, pkDataType schemapb.DataType, vchannel string) (uniquePKs []dedup.PK, origOffsets []int, origCount int, err error) {
+	ids := body.GetPrimaryKeys()
+	switch pkDataType {
+	case schemapb.DataType_Int64:
+		intIDs := ids.GetIntId()
+		if intIDs == nil {
+			return nil, nil, 0, status.NewUnrecoverableError("delete primary key type mismatch on vchannel %s: expected Int64", vchannel)
+		}
+		data := intIDs.GetData()
+		if len(data) == 0 {
+			return nil, nil, 0, status.NewUnrecoverableError("delete message on vchannel %s has no primary keys", vchannel)
+		}
+		seen := make(map[int64]struct{}, len(data))
+		uniquePKs = make([]dedup.PK, 0, len(data))
+		origOffsets = make([]int, 0, len(data))
+		for i, v := range data {
+			if _, dup := seen[v]; dup {
+				continue
+			}
+			seen[v] = struct{}{}
+			uniquePKs = append(uniquePKs, dedup.Int64PK(v))
+			origOffsets = append(origOffsets, i)
+		}
+		return uniquePKs, origOffsets, len(data), nil
+
+	case schemapb.DataType_VarChar:
+		strIDs := ids.GetStrId()
+		if strIDs == nil {
+			return nil, nil, 0, status.NewUnrecoverableError("delete primary key type mismatch on vchannel %s: expected VarChar", vchannel)
+		}
+		data := strIDs.GetData()
+		if len(data) == 0 {
+			return nil, nil, 0, status.NewUnrecoverableError("delete message on vchannel %s has no primary keys", vchannel)
+		}
+		seen := make(map[string]struct{}, len(data))
+		uniquePKs = make([]dedup.PK, 0, len(data))
+		origOffsets = make([]int, 0, len(data))
+		for i, v := range data {
+			if _, dup := seen[v]; dup {
+				continue
+			}
+			seen[v] = struct{}{}
+			uniquePKs = append(uniquePKs, dedup.VarCharPK(v))
+			origOffsets = append(origOffsets, i)
+		}
+		return uniquePKs, origOffsets, len(data), nil
+
+	default:
+		return nil, nil, 0, status.NewUnrecoverableError("unsupported primary key data type %s on vchannel %s", pkDataType, vchannel)
 	}
 }
 
@@ -482,6 +705,7 @@ type pkindexMetrics struct {
 	hits            prometheus.Counter
 	misses          prometheus.Counter
 	companionDelete prometheus.Counter
+	deleteFiltered  prometheus.Counter
 	decideDuration  prometheus.Observer
 	lockWait        prometheus.Observer
 }
@@ -492,6 +716,7 @@ func newPKIndexMetrics() *pkindexMetrics {
 		hits:            metrics.StreamingNodePKIndexProbedKeysTotal.WithLabelValues(nodeID, "hit"),
 		misses:          metrics.StreamingNodePKIndexProbedKeysTotal.WithLabelValues(nodeID, "miss"),
 		companionDelete: metrics.StreamingNodePKIndexCompanionDeleteKeysTotal.WithLabelValues(nodeID),
+		deleteFiltered:  metrics.StreamingNodePKIndexDeleteFilteredKeysTotal.WithLabelValues(nodeID),
 		decideDuration:  metrics.StreamingNodePKIndexDecideDurationSeconds.WithLabelValues(nodeID),
 		lockWait:        metrics.StreamingNodePKIndexLockWaitDurationSeconds.WithLabelValues(nodeID),
 	}
@@ -506,4 +731,8 @@ func (m *pkindexMetrics) observeDecide(total, lockWait time.Duration, probed, hi
 
 func (m *pkindexMetrics) observeCompanionDelete(keys int) {
 	m.companionDelete.Add(float64(keys))
+}
+
+func (m *pkindexMetrics) observeDeleteFiltered(keys int) {
+	m.deleteFiltered.Add(float64(keys))
 }

@@ -19,6 +19,7 @@ package pkindex
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/cockroachdb/errors"
 
@@ -30,9 +31,9 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
-	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -143,66 +144,39 @@ func (r *Recovery) observe(ctx context.Context, msg message.ImmutableMessage) (f
 			r.m.ObserveTimeTick(msg.TimeTick(), r.tail())
 		}
 		return nil, nil
-	case message.MessageTypeCreateCollection:
-		// TODO: the enabling message of the index is a CreateIndex of type
-		// PRIMARY_KEY, not CreateCollection. CreateIndex does not carry the
-		// index type yet and goes to the control channel only, so the index
-		// of a collection is opened at its CreateCollection until M1/M11.
+	case message.MessageTypeCreateIndex:
 		if funcutil.IsControlChannel(msg.VChannel()) {
 			return nil, nil
 		}
-		if _, ok := r.targets[msg.VChannel()]; ok {
-			// Already opened during Recover (or duplicate); get-or-create.
+		header := message.MustAsImmutableCreateIndexMessageV2(msg).Header()
+		if header.GetIndexType() != common.PrimaryKeyIndexType {
 			return nil, nil
 		}
-		create := message.MustAsImmutableCreateCollectionMessageV1(msg)
-		body, err := readBody(ctx, "create collection", create.Body)
-		if err != nil {
-			return nil, errors.Wrap(err, "read the body of the create collection")
+		return r.observeCreateIndex(ctx, msg.VChannel(), header, msg.TimeTick())
+	case message.MessageTypeDropIndex:
+		if funcutil.IsControlChannel(msg.VChannel()) {
+			return nil, nil
 		}
-		schema := messageutil.MustGetSchemaFromCreateCollectionMessageBody(body)
-		if err := r.addCollection(ctx, msg.VChannel(), create.Header().GetCollectionId(), schema); err != nil {
-			return nil, err
+		header := message.MustAsImmutableDropIndexMessageV2(msg).Header()
+		if header.GetIndexType() != common.PrimaryKeyIndexType {
+			return nil, nil
 		}
-		if t, ok := r.targets[msg.VChannel()]; ok {
-			// A collection created after the checkpoint has no manifest, so its
-			// committed set is empty and the Index is ready at once, see
-			// Index.MarkReady.
-			t.idx.MarkReady(ctx)
+		return r.observeDropIndex(msg.VChannel(), header.GetIndexIds(), msg.TimeTick()), nil
+	case message.MessageTypeTruncateCollection:
+		if funcutil.IsControlChannel(msg.VChannel()) {
+			return nil, nil
 		}
-		return nil, nil
+		return nil, r.m.ResetIndex(ctx, msg.VChannel(), msg.TimeTick())
 	case message.MessageTypeDropCollection:
 		if funcutil.IsControlChannel(msg.VChannel()) {
 			return nil, nil
 		}
-		if _, ok := r.targets[msg.VChannel()]; !ok {
-			return nil, nil
-		}
-		delete(r.targets, msg.VChannel())
-		handle := r.handles[msg.VChannel()]
-		delete(r.handles, msg.VChannel())
-		// The drop is in the WAL, so the collection is gone and writes after
-		// it are not indexed either way. The observe closes the index, not the
-		// write path: a write before the drop in WAL order reaches the observe
-		// after the append of the drop returned, and it must still find the
-		// engine open. The close waits for any in-flight install or handover
-		// upload, so it runs after the lock of the recovery storage is released
-		// and before the next message is observed. A failed drop is logged.
-		vchannel := msg.VChannel()
-		return func(ctx context.Context) {
-			if handle != nil {
-				handle.Cancel()
-				_ = handle.Wait(ctx)
-			}
-			if err := r.m.DropCollection(ctx, vchannel); err != nil {
-				r.logger.Warn(ctx, "failed to drop the primary key index of a dropped collection", mlog.FieldVChannel(vchannel), mlog.Err(err))
-			}
-		}, nil
+		return r.dropIndex(msg.VChannel(), 0), nil
 	case message.MessageTypeTxn:
 		return nil, r.observeTxn(ctx, msg.(message.ImmutableTxnMessage))
 	case message.MessageTypeInsert, message.MessageTypeUpsert, message.MessageTypeDelete:
 		t, ok := r.targets[msg.VChannel()]
-		if !ok {
+		if !ok || msg.TimeTick() <= t.idx.LastCommittedTimeTick() || msg.TimeTick() < t.idx.EnableTimeTick() {
 			return nil, nil
 		}
 		w, err := r.writeOf(ctx, t, msg)
@@ -222,11 +196,12 @@ func (r *Recovery) observe(ctx context.Context, msg message.ImmutableMessage) (f
 // form one Write so the index applies them in one batch with deletes first.
 func (r *Recovery) observeTxn(ctx context.Context, txn message.ImmutableTxnMessage) error {
 	t, ok := r.targets[txn.VChannel()]
-	if !ok {
+	commitTT := txn.Commit().TimeTick()
+	if !ok || commitTT <= t.idx.LastCommittedTimeTick() || commitTT < t.idx.EnableTimeTick() {
 		return nil
 	}
 	txnID := int64(txn.TxnContext().TxnID)
-	w := Write{TimeTick: txn.Commit().TimeTick()}
+	w := Write{TimeTick: commitTT}
 	if err := txn.RangeOver(func(body message.ImmutableMessage) error {
 		bw, err := r.writeOf(ctx, t, body)
 		if err != nil {
@@ -241,14 +216,94 @@ func (r *Recovery) observeTxn(ctx context.Context, txn message.ImmutableTxnMessa
 	return r.m.Apply(ctx, txn.VChannel(), w)
 }
 
+// observeCreateIndex enables or does not enable the primary key index of a
+// vchannel at its CreateIndex at tt. The vchannel module of the WAL recovery
+// observed the message before, so the vchannel state holds the decision at tt:
+// the index is enabled when the state names this index at tt.
+//
+// When the index is enabled, observe opens its Index (or keeps the one already
+// opened by Recover from catalog meta). An Index opened here is ready at once:
+// an index enabled after the checkpoint has no manifest. When the index is not
+// enabled, observe opens nothing.
+func (r *Recovery) observeCreateIndex(ctx context.Context, vchannel string, header *message.CreateIndexMessageHeader, tt uint64) (func(context.Context), error) {
+	state, ok := r.m.VChannelState(vchannel)
+	pk := state.PKIndex
+	enabled := ok && pk.GetIndexId() == header.GetIndexId() && pk.GetCheckpointTimeTick() == tt
+	if t, ok := r.targets[vchannel]; ok {
+		if t.idx.IndexID() == header.GetIndexId() || t.idx.EnableTimeTick() > tt {
+			// The index is open already, or a replay reached the CreateIndex
+			// of an index that a later index replaced.
+			return nil, nil
+		}
+	}
+	if !enabled {
+		return nil, nil
+	}
+	var after func(context.Context)
+	if t, ok := r.targets[vchannel]; ok {
+		// The DropIndex of the earlier index is before tt and dropped it, so
+		// this should not happen; drop it anyway so OpenIndex succeeds.
+		after = r.dropIndex(vchannel, t.idx.IndexID())
+	}
+	if err := r.openIndex(ctx, vchannel, header.GetCollectionId(), pk, state.Schema); err != nil {
+		return after, err
+	}
+	r.targets[vchannel].idx.MarkReady(ctx)
+	return after, nil
+}
+
+// observeDropIndex drops the Index of a vchannel when the DropIndex at tt
+// names its index ID, or names no index. A DropIndex at or before the enable
+// time tick of the open Index is the replay of a drop of an earlier index and
+// does nothing.
+func (r *Recovery) observeDropIndex(vchannel string, indexIDs []int64, tt uint64) func(context.Context) {
+	t, ok := r.targets[vchannel]
+	if !ok || t.idx.EnableTimeTick() >= tt {
+		return nil
+	}
+	if len(indexIDs) > 0 && !slices.Contains(indexIDs, t.idx.IndexID()) {
+		return nil
+	}
+	return r.dropIndex(vchannel, t.idx.IndexID())
+}
+
+// dropIndex forgets the target of vchannel and detaches the matching Index at
+// once, so writes after the drop are not applied and a later CreateIndex can
+// open a new Index. indexID 0 matches any Index (collection drop). The
+// returned function cancels any pending install task, closes the Index, and
+// removes its local files outside the recovery storage lock.
+func (r *Recovery) dropIndex(vchannel string, indexID int64) func(context.Context) {
+	var handle nodescheduler.TaskHandle
+	if t, ok := r.targets[vchannel]; ok && (indexID == 0 || t.idx.IndexID() == indexID) {
+		delete(r.targets, vchannel)
+		handle = r.handles[vchannel]
+		delete(r.handles, vchannel)
+	}
+	detached := r.m.DetachIndex(vchannel, indexID)
+	if !detached && handle == nil {
+		return nil
+	}
+	return func(ctx context.Context) {
+		if handle != nil {
+			handle.Cancel()
+			_ = handle.Wait(ctx)
+		}
+		if err := r.m.DropIndex(ctx, vchannel, indexID); err != nil {
+			r.logger.Warn(ctx, "failed to drop the primary key index",
+				mlog.FieldVChannel(vchannel), mlog.FieldIndexID(indexID), mlog.Err(err))
+		}
+	}
+}
+
 // writeOf translates an Insert (V1 or V2), Upsert V2, or Delete into index
 // terms. A message of another type gives an empty write. The caller sets the
 // time tick.
 //
-// Partition-scoped deletes (and partition-scoped Upsert delete effects) are
-// skipped so a delete in one partition never removes a key still alive in
-// another partition, preserving the invariant that the index is a superset of
-// live primary keys.
+// All persisted Deletes at tt >= enableTimeTick (both AllPartitions and
+// single-partition) write tombstones blindly: single-partition Deletes are
+// verified and filtered against PKEntry.PartitionID by the primary's write-path
+// Decider before entering the WAL. Partition-scoped Upsert V2 delete effects
+// remain skipped because they do not go through Decider(KindDelete).
 func (r *Recovery) writeOf(ctx context.Context, t *target, msg message.ImmutableMessage) (Write, error) {
 	if message.IsInsertOrUpsertMessage(msg) {
 		return r.writeOfInsertOrUpsertV2(ctx, t, msg)
@@ -264,13 +319,14 @@ func (r *Recovery) writeOf(ctx context.Context, t *target, msg message.Immutable
 		if err != nil {
 			panic(fmt.Sprintf("the primary keys of a persisted insert of vchannel %s can not be read in the primary key index observe: %v", msg.VChannel(), err))
 		}
-		var segmentID int64
+		var segmentID, partitionID int64
 		if partitions := insert.Header().GetPartitions(); len(partitions) > 0 {
 			segmentID = partitions[0].GetSegmentAssignment().GetSegmentId()
+			partitionID = partitions[0].GetPartitionId()
 		}
 		puts := make([]Put, 0, keys.Len())
 		for _, pk := range pksOf(keys) {
-			puts = append(puts, Put{PK: pk, SegmentID: segmentID})
+			puts = append(puts, Put{PK: pk, SegmentID: segmentID, PartitionID: partitionID})
 		}
 		return Write{Puts: puts}, nil
 	case message.MessageTypeDelete:
@@ -281,12 +337,6 @@ func (r *Recovery) writeOf(ctx context.Context, t *target, msg message.Immutable
 		}
 		if len(body.GetSerializedExprPlan()) > 0 {
 			panic("a delete by expression reached the primary key index observe, the append path does not accept it")
-		}
-		if body.GetPartitionID() != common.AllPartitionsID {
-			// Single-partition delete is blind in the WAL and does not delete
-			// rows with the same PK in other partitions; skip to preserve the
-			// superset invariant.
-			return Write{}, nil
 		}
 		keys, err := primarykey.KeysOfDelete(body)
 		if err != nil {
@@ -327,7 +377,7 @@ func (r *Recovery) writeOfInsertOrUpsertV2(ctx context.Context, t *target, msg m
 	}
 	puts := make([]Put, len(pks))
 	for i, pk := range pks {
-		var segID int64
+		var segID, partID int64
 		if len(partitions) > 0 {
 			partIdx := 0
 			if len(partIdxs) > 0 {
@@ -337,8 +387,9 @@ func (r *Recovery) writeOfInsertOrUpsertV2(ctx context.Context, t *target, msg m
 				panic(fmt.Sprintf("persisted %s of vchannel %s has out-of-range partition index %d for %d partitions", msg.MessageType(), msg.VChannel(), partIdx, len(partitions)))
 			}
 			segID = partitions[partIdx].GetSegmentAssignment().GetSegmentId()
+			partID = partitions[partIdx].GetPartitionId()
 		}
-		puts[i] = Put{PK: pk, SegmentID: segID}
+		puts[i] = Put{PK: pk, SegmentID: segID, PartitionID: partID}
 	}
 
 	var deletes []dedup.PK

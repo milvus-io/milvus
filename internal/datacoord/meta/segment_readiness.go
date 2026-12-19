@@ -17,6 +17,8 @@
 package meta
 
 import (
+	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -133,6 +135,9 @@ func (m *Meta) PrepareReadiness(collection *CollectionInfo) *segmentReadiness {
 			// Keep unresolved definitions in this prepared target set. Their
 			// classification may become physical after the schema cache warms.
 			for _, index := range m.IndexCatalog.GetIndexesForCollection(collection.ID, "") {
+				if !indexparamcheck.IsBuiltPerSegment(common.GetIndexType(index.IndexParams)) {
+					continue
+				}
 				r.TargetFieldIDs = append(r.TargetFieldIDs, index.FieldID)
 			}
 		}

@@ -41,7 +41,7 @@ import (
 
 func fourL0() *pkindexpb.Manifest {
 	return &pkindexpb.Manifest{
-		CollectionId: 1, Vchannel: "v", Version: 4, SstBasePath: "base",
+		CollectionId: 1, IndexId: 2, Vchannel: "v", Version: 4, SstBasePath: "base",
 		Ssts: []*pkindexpb.SSTRef{ref(4, 0, 1), ref(3, 0, 1), ref(2, 0, 1), ref(1, 0, 1)},
 	}
 }
@@ -72,11 +72,11 @@ func TestInspectorPlansOnceAndProtectsOutputs(t *testing.T) {
 	insp.inspect(now.Add(time.Second))
 
 	// the outputs are protected once dispatched
-	ids, err := insp.InFlightOutputs(context.Background(), 1, "v")
+	ids, err := insp.InFlightOutputs(context.Background(), 1, 2, "v")
 	require.NoError(t, err)
 	require.Equal(t, gc.OutputRange{}, ids)
 	enqueued.setOutputRange(500, 502)
-	ids, err = insp.InFlightOutputs(context.Background(), 1, "v")
+	ids, err = insp.InFlightOutputs(context.Background(), 1, 2, "v")
 	require.NoError(t, err)
 	require.Equal(t, gc.OutputRange{Begin: 500, End: 502}, ids)
 
@@ -86,7 +86,7 @@ func TestInspectorPlansOnceAndProtectsOutputs(t *testing.T) {
 	enqueued.mu.Unlock()
 	insp.onTerminal(enqueued)
 	require.Zero(t, insp.table.len())
-	ids, err = insp.InFlightOutputs(context.Background(), 1, "v")
+	ids, err = insp.InFlightOutputs(context.Background(), 1, 2, "v")
 	require.NoError(t, err)
 	require.Equal(t, gc.OutputRange{}, ids)
 	sched.EXPECT().Enqueue(mock.Anything).Once()
@@ -129,8 +129,8 @@ func TestInspectorHonorsMaxConcurrentAndOrdersByScore(t *testing.T) {
 	w.Version = 5
 	committer := &fakeCommitter{}
 	committer.byTarget = map[manifest.Target]*pkindexpb.Manifest{
-		{CollectionID: 1, VChannel: "v"}: fourL0(),
-		{CollectionID: 1, VChannel: "w"}: w,
+		{CollectionID: 1, IndexID: 2, VChannel: "v"}: fourL0(),
+		{CollectionID: 1, IndexID: 2, VChannel: "w"}: w,
 	}
 	sched := task.NewMockGlobalScheduler(t)
 	insp := newTestInspector(t, cfg, committer, sched)
@@ -151,7 +151,7 @@ func TestInspectorHonorsMaxConcurrentAndOrdersByScore(t *testing.T) {
 	merged.Vchannel = "w"
 	merged.Version = 6
 	merged.Ssts = merged.Ssts[:1]
-	committer.byTarget[manifest.Target{CollectionID: 1, VChannel: "w"}] = merged
+	committer.byTarget[manifest.Target{CollectionID: 1, IndexID: 2, VChannel: "w"}] = merged
 	insp.ManifestChanged(context.Background(), merged)
 	sched.EXPECT().Enqueue(mock.Anything).Run(func(x task.Task) { tk = x.(*Task) }).Once()
 	insp.inspect(time.Now())
@@ -162,7 +162,7 @@ func TestInspectorIgnoresStaleAndForgetsGone(t *testing.T) {
 	committer := &fakeCommitter{current: fourL0()}
 	sched := task.NewMockGlobalScheduler(t)
 	insp := newTestInspector(t, testConfig(), committer, sched)
-	target := manifest.Target{CollectionID: 1, VChannel: "v"}
+	target := manifest.Target{CollectionID: 1, IndexID: 2, VChannel: "v"}
 
 	insp.ManifestChanged(context.Background(), fourL0())
 	old := fourL0()
@@ -224,7 +224,7 @@ func TestInspectorKeepsDirtyMarkOfNewerSummary(t *testing.T) {
 	committer := &fakeCommitter{}
 	sched := task.NewMockGlobalScheduler(t)
 	insp := newTestInspector(t, testConfig(), committer, sched)
-	target := manifest.Target{CollectionID: 1, VChannel: "v"}
+	target := manifest.Target{CollectionID: 1, IndexID: 2, VChannel: "v"}
 	newer := fourL0()
 	newer.Version = 5
 	insp.ManifestChanged(context.Background(), newer)
@@ -309,7 +309,7 @@ func TestInspectorContinuesPastStalledManifest(t *testing.T) {
 				for n, channel := range []string{"p_1v0", "p_2v0"} {
 					id := int64(n * 4)
 					m, err := mgr.CommitFlush(ctx, &pkindexpb.CommitFlushRequest{
-						CollectionId: 1, Vchannel: channel, PchannelTerm: 1, CheckpointTimeTick: 1,
+						CollectionId: 1, IndexId: 2, Vchannel: channel, PchannelTerm: 1, CheckpointTimeTick: 1,
 						AddSsts: []*pkindexpb.SSTRef{ref(id+4, 0, 1), ref(id+3, 0, 1), ref(id+2, 0, 1), ref(id+1, 0, 1)},
 					})
 					require.NoError(t, err)
@@ -324,7 +324,7 @@ func TestInspectorContinuesPastStalledManifest(t *testing.T) {
 					go func() {
 						defer close(flushDone)
 						_, _ = mgr.CommitFlush(ctx, &pkindexpb.CommitFlushRequest{
-							CollectionId: 1, Vchannel: "p_1v0", PchannelTerm: 1, CheckpointTimeTick: 2,
+							CollectionId: 1, IndexId: 2, Vchannel: "p_1v0", PchannelTerm: 1, CheckpointTimeTick: 2,
 							AddSsts: []*pkindexpb.SSTRef{ref(9, 0, 1)},
 						})
 					}()
@@ -355,7 +355,7 @@ func TestInspectorContinuesPastStalledManifest(t *testing.T) {
 				}
 				require.NotNil(t, queued)
 				require.Equal(t, "p_2v0", queued.target.VChannel)
-				target := manifest.Target{CollectionID: 1, VChannel: "p_1v0"}
+				target := manifest.Target{CollectionID: 1, IndexID: 2, VChannel: "p_1v0"}
 				require.Contains(t, insp.dirty, target)
 				require.Equal(t, now.Add(failureCooldown), insp.cooldown[target])
 				if mode == "body read" {
@@ -371,7 +371,7 @@ func TestInspectorContinuesPastStalledManifest(t *testing.T) {
 }
 
 func TestInspectorLaunchFailures(t *testing.T) {
-	target := manifest.Target{CollectionID: 1, VChannel: "v"}
+	target := manifest.Target{CollectionID: 1, IndexID: 2, VChannel: "v"}
 	cfg := testConfig()
 
 	t.Run("current fails", func(t *testing.T) {
@@ -413,8 +413,8 @@ func TestInspectorCloseCancelsIDAllocation(t *testing.T) {
 		first, second := fourL0(), fourL0()
 		second.Vchannel = "other"
 		committer := &fakeCommitter{byTarget: map[manifest.Target]*pkindexpb.Manifest{
-			{CollectionID: 1, VChannel: "v"}:     first,
-			{CollectionID: 1, VChannel: "other"}: second,
+			{CollectionID: 1, IndexID: 2, VChannel: "v"}:     first,
+			{CollectionID: 1, IndexID: 2, VChannel: "other"}: second,
 		}}
 		entered := make(chan struct{})
 		calls := 0
@@ -499,8 +499,8 @@ func TestInspectorEvaluatesLockFreeAndPreservesNewerDirty(t *testing.T) {
 
 	// Two non-eligible vchannels: one receives a newer manifest during evaluate,
 	// the other stays at the snapshotted version and should be cleared.
-	mChanged := &pkindexpb.Manifest{CollectionId: 1, Vchannel: "v_changed", Version: 1, SstBasePath: "base", Ssts: []*pkindexpb.SSTRef{ref(1, 0, 1)}}
-	mStable := &pkindexpb.Manifest{CollectionId: 1, Vchannel: "v_stable", Version: 1, SstBasePath: "base", Ssts: []*pkindexpb.SSTRef{ref(2, 0, 1)}}
+	mChanged := &pkindexpb.Manifest{CollectionId: 1, IndexId: 2, Vchannel: "v_changed", Version: 1, SstBasePath: "base", Ssts: []*pkindexpb.SSTRef{ref(1, 0, 1)}}
+	mStable := &pkindexpb.Manifest{CollectionId: 1, IndexId: 2, Vchannel: "v_stable", Version: 1, SstBasePath: "base", Ssts: []*pkindexpb.SSTRef{ref(2, 0, 1)}}
 	insp.ManifestChanged(context.Background(), mChanged)
 	insp.ManifestChanged(context.Background(), mStable)
 
@@ -530,7 +530,7 @@ func TestInspectorEvaluatesLockFreeAndPreservesNewerDirty(t *testing.T) {
 	go func() {
 		defer close(changedDone)
 		insp.ManifestChanged(context.Background(), &pkindexpb.Manifest{
-			CollectionId: 1, Vchannel: "v_changed", Version: 2, SstBasePath: "base",
+			CollectionId: 1, IndexId: 2, Vchannel: "v_changed", Version: 2, SstBasePath: "base",
 			Ssts: []*pkindexpb.SSTRef{ref(3, 0, 1), ref(1, 0, 1)},
 		})
 	}()
@@ -544,8 +544,8 @@ func TestInspectorEvaluatesLockFreeAndPreservesNewerDirty(t *testing.T) {
 	close(releaseEval)
 	<-done
 
-	require.Contains(t, insp.dirty, manifest.Target{CollectionID: 1, VChannel: "v_changed"}, "newer manifest version must stay dirty")
-	require.NotContains(t, insp.dirty, manifest.Target{CollectionID: 1, VChannel: "v_stable"}, "unchanged non-eligible vchannel must be cleared")
+	require.Contains(t, insp.dirty, manifest.Target{CollectionID: 1, IndexID: 2, VChannel: "v_changed"}, "newer manifest version must stay dirty")
+	require.NotContains(t, insp.dirty, manifest.Target{CollectionID: 1, IndexID: 2, VChannel: "v_stable"}, "unchanged non-eligible vchannel must be cleared")
 }
 
 func TestInspectorShortCircuitsWhenAtMaxConcurrent(t *testing.T) {
@@ -557,8 +557,8 @@ func TestInspectorShortCircuitsWhenAtMaxConcurrent(t *testing.T) {
 	m2 := fourL0()
 	m2.Vchannel = "v2"
 	committer := &fakeCommitter{byTarget: map[manifest.Target]*pkindexpb.Manifest{
-		{CollectionID: 1, VChannel: "v1"}: m1,
-		{CollectionID: 1, VChannel: "v2"}: m2,
+		{CollectionID: 1, IndexID: 2, VChannel: "v1"}: m1,
+		{CollectionID: 1, IndexID: 2, VChannel: "v2"}: m2,
 	}}
 	insp := newTestInspector(t, cfg, committer, sched)
 	sched.EXPECT().Enqueue(mock.Anything).Once()
@@ -579,5 +579,23 @@ func TestInspectorShortCircuitsWhenAtMaxConcurrent(t *testing.T) {
 	insp.ManifestChanged(context.Background(), m2)
 	insp.inspect(time.Now())
 	require.Zero(t, evalCalls, "inspect must skip evaluation when free capacity is zero")
-	require.Contains(t, insp.dirty, manifest.Target{CollectionID: 1, VChannel: "v2"})
+	require.Contains(t, insp.dirty, manifest.Target{CollectionID: 1, IndexID: 2, VChannel: "v2"})
+}
+
+func TestInspectorManifestDropped(t *testing.T) {
+	target := manifest.Target{CollectionID: 1, IndexID: 2, VChannel: "v"}
+	cfg := testConfig()
+	committer := &fakeCommitter{currentErr: errors.New("store down")}
+	insp := newTestInspector(t, cfg, committer, task.NewMockGlobalScheduler(t))
+	now := time.Now()
+	insp.ManifestChanged(context.Background(), fourL0())
+	insp.inspect(now)
+	require.Contains(t, insp.summaries, target)
+	require.Contains(t, insp.dirty, target)
+	require.Contains(t, insp.cooldown, target)
+
+	insp.ManifestDropped(context.Background(), target)
+	require.NotContains(t, insp.summaries, target)
+	require.NotContains(t, insp.dirty, target)
+	require.NotContains(t, insp.cooldown, target)
 }

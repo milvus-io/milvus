@@ -171,7 +171,7 @@ func TestBroadcaster(t *testing.T) {
 	assert.NoError(t, err)
 	_, err = broadcastAPI.Broadcast(context.Background(), createNewBroadcastMsg([]string{"v1"}))
 	assert.Error(t, err)
-	err = bc.Ack(context.Background(), mock_message.NewMockImmutableMessage(t))
+	err = bc.Ack(context.Background(), mock_message.NewMockImmutableMessage(t), nil)
 	assert.Error(t, err)
 }
 
@@ -191,7 +191,7 @@ func ack(t *testing.T, broadcaster Broadcaster, broadcastID uint64, vchannel str
 	// Delayed ACKs may reach a broadcaster already closed by this test. Stop
 	// with the test instead of leaving an infinite retry loop in later tests.
 	for ctx.Err() == nil {
-		if err := broadcaster.Ack(ctx, msg); err == nil {
+		if err := broadcaster.Ack(ctx, msg, nil); err == nil {
 			return
 		}
 		select {

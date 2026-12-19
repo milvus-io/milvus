@@ -1,0 +1,258 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package index
+
+import (
+	"context"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/types/known/anypb"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus/internal/metastore"
+	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
+	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/pkindexpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
+)
+
+func newPKIndexModel(collID, fieldID, indexID int64, name string, state commonpb.IndexState, failReason string) *model.Index {
+	return &model.Index{
+		CollectionID: collID,
+		FieldID:      fieldID,
+		IndexID:      indexID,
+		IndexName:    name,
+		IndexParams: []*commonpb.KeyValuePair{
+			{Key: common.IndexTypeKey, Value: common.PrimaryKeyIndexType},
+		},
+		State:      state,
+		FailReason: failReason,
+	}
+}
+
+func newTestPKIndexMeta(t *testing.T, indexes ...*model.Index) *IndexMeta {
+	catalog := catalogmocks.NewGenericCatalog(t)
+	catalogmocks.ExpectSaves(catalog, metastore.IndexType, nil)
+	m := NewSegmentIndexMeta(catalog)
+	for _, idx := range indexes {
+		require.NoError(t, m.CreateIndex(context.Background(), idx))
+	}
+	return m
+}
+
+func TestPKIndexHelpers(t *testing.T) {
+	pkIdx := newPKIndexModel(1, 100, 10, "pk_idx", commonpb.IndexState_Finished, "")
+	vecIdx := &model.Index{
+		CollectionID: 1,
+		FieldID:      101,
+		IndexID:      11,
+		IndexName:    "vec_idx",
+		IndexParams:  []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "HNSW"}},
+	}
+
+	assert.True(t, IsPKIndex(pkIdx))
+	assert.False(t, IsPKIndex(vecIdx))
+	assert.False(t, IsPKIndex(nil))
+
+	assert.False(t, BuiltPerSegment(pkIdx))
+	assert.True(t, BuiltPerSegment(vecIdx))
+	assert.False(t, BuiltPerSegment(nil))
+
+	m := newTestPKIndexMeta(t, pkIdx, vecIdx)
+	assert.True(t, HasLivePKIndex(m, 1))
+	assert.False(t, HasLivePKIndex(m, 2))
+	assert.False(t, HasLivePKIndex(nil, 1))
+
+	// A deleted PRIMARY_KEY index is no longer live.
+	require.NoError(t, m.MarkIndexAsDeleted(context.Background(), 1, []int64{10}))
+	assert.False(t, HasLivePKIndex(m, 1))
+}
+
+func TestPKIndexStateOf(t *testing.T) {
+	ackOf := func(o pkindexpb.CreateIndexAckResult_Outcome) *message.AppendResult {
+		extra, err := anypb.New(&pkindexpb.CreateIndexAckResult{Outcome: o})
+		require.NoError(t, err)
+		return &message.AppendResult{Extra: extra}
+	}
+
+	t.Run("all data vchannels enabled", func(t *testing.T) {
+		state, reason := PKIndexStateOf(map[string]*message.AppendResult{
+			"by-dev-rootcoord-dml_0_1v0":    ackOf(pkindexpb.CreateIndexAckResult_ENABLED),
+			"by-dev-rootcoord-dml_1_1v1":    ackOf(pkindexpb.CreateIndexAckResult_ENABLED),
+			"by-dev-rootcoord-dml_0_vcchan": {},
+		})
+		assert.Equal(t, commonpb.IndexState_Finished, state)
+		assert.Empty(t, reason)
+	})
+
+	t.Run("mixed failures sorted by category", func(t *testing.T) {
+		state, reason := PKIndexStateOf(map[string]*message.AppendResult{
+			"p0_1v0": ackOf(pkindexpb.CreateIndexAckResult_ENABLED),
+			"p1_1v1": ackOf(pkindexpb.CreateIndexAckResult_NOT_EMPTY),
+			"p2_1v2": ackOf(pkindexpb.CreateIndexAckResult_DISABLED),
+			"p3_1v3": {},
+		})
+		assert.Equal(t, commonpb.IndexState_Failed, state)
+		assert.Contains(t, reason, "collection is not empty on vchannels [p1_1v1]")
+		assert.Contains(t, reason, "primary key index is disabled on the streaming node on vchannels [p2_1v2]")
+		assert.Contains(t, reason, "streaming node gave no result on vchannels [p3_1v3]")
+	})
+}
+
+func TestIndexMetaSkipsPKIndexInSegmentBuild(t *testing.T) {
+	pkIdx := newPKIndexModel(1, 100, 10, "pk_idx", commonpb.IndexState_Finished, "")
+	vecIdx := &model.Index{
+		CollectionID: 1,
+		FieldID:      101,
+		IndexID:      11,
+		IndexName:    "vec_idx",
+		IndexParams:  []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "HNSW"}},
+	}
+	m := newTestPKIndexMeta(t, pkIdx, vecIdx)
+
+	// Physical indexes exclude PRIMARY_KEY.
+	phys := m.GetPhysicalIndexesForCollection(1)
+	require.Len(t, phys, 1)
+	assert.Equal(t, int64(11), phys[0].IndexID)
+
+	// Built-per-segment indexes exclude PRIMARY_KEY.
+	built := m.GetBuiltPerSegmentIndexes(1)
+	require.Len(t, built, 1)
+	assert.Equal(t, int64(11), built[0].IndexID)
+
+	// Unindexed segment queries skip PRIMARY_KEY (coll 3 only has PRIMARY_KEY).
+	mOnlyPK := newTestPKIndexMeta(t, newPKIndexModel(3, 100, 30, "pk_only", commonpb.IndexState_Finished, ""))
+	assert.Empty(t, mOnlyPK.GetUnindexedSegments(3, []int64{1000, 1001}))
+	assert.Empty(t, mOnlyPK.GetUnIndexedSegmentIDsForIndexTask(3, []int64{1000, 1001}))
+	assert.False(t, mOnlyPK.HasIndex(3))
+
+	// GetSegmentIndexState reports persisted state for PRIMARY_KEY.
+	st := m.GetSegmentIndexState(1, 1000, 10)
+	assert.Equal(t, commonpb.IndexState_Finished, st.State)
+	assert.Empty(t, st.FailReason)
+
+	// GetIndexedSegments returns all candidate segments for a Finished PRIMARY_KEY index.
+	assert.Equal(t, []int64{1000, 1001}, m.GetIndexedSegments(1, []int64{1000, 1001}, []int64{100}))
+
+	// Failed PRIMARY_KEY index reports Failed state in GetSegmentIndexState.
+	failedIdx := newPKIndexModel(2, 100, 20, "pk_idx", commonpb.IndexState_Failed, "not empty")
+	require.NoError(t, m.CreateIndex(context.Background(), failedIdx))
+	stFailed := m.GetSegmentIndexState(2, 2000, 20)
+	assert.Equal(t, commonpb.IndexState_Failed, stFailed.State)
+	assert.Equal(t, "not empty", stFailed.FailReason)
+	assert.Equal(t, []int64{2000}, m.GetIndexedSegments(2, []int64{2000}, []int64{100}))
+}
+
+func TestPlanCreateIndexPKIndexRules(t *testing.T) {
+	paramtable.Init()
+	ctx := context.Background()
+
+	pkReq := func(name string) *indexpb.CreateIndexRequest {
+		return &indexpb.CreateIndexRequest{
+			CollectionID: 1,
+			FieldID:      100,
+			IndexName:    name,
+			IndexParams:  []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: common.PrimaryKeyIndexType}},
+		}
+	}
+
+	t.Run("failed PK index blocks retry with ServiceNotReady", func(t *testing.T) {
+		failed := newPKIndexModel(1, 100, 10, "pk_idx", commonpb.IndexState_Failed, "not empty")
+		m := newTestPKIndexMeta(t, failed)
+
+		_, _, err := m.PlanCreateIndex(ctx, pkReq("pk_idx"), "pk_idx", false, false)
+		assert.ErrorIs(t, err, merr.ErrServiceNotReady)
+
+		// Even under a different name on the same field.
+		_, _, err = m.PlanCreateIndex(ctx, pkReq("pk_idx_2"), "pk_idx_2", false, false)
+		assert.ErrorIs(t, err, merr.ErrServiceNotReady)
+	})
+
+	t.Run("cannot coexist with scalar index on same PK field", func(t *testing.T) {
+		paramtable.Get().Save(paramtable.Get().DataCoordCfg.MultiScalarIndexMaxNumPerField.Key, "4")
+		defer paramtable.Get().Reset(paramtable.Get().DataCoordCfg.MultiScalarIndexMaxNumPerField.Key)
+
+		scalarIdx := &model.Index{
+			CollectionID: 1,
+			FieldID:      100,
+			IndexID:      10,
+			IndexName:    "stl_idx",
+			IndexParams:  []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "STL_SORT"}},
+		}
+		m := newTestPKIndexMeta(t, scalarIdx)
+		_, _, err := m.PlanCreateIndex(ctx, pkReq("pk_idx"), "pk_idx", false, false)
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+
+		// Reverse order: existing PRIMARY_KEY blocks a new scalar index on the same field.
+		m2 := newTestPKIndexMeta(t, newPKIndexModel(1, 100, 11, "pk_idx", commonpb.IndexState_Finished, ""))
+		_, _, err = m2.PlanCreateIndex(ctx, &indexpb.CreateIndexRequest{
+			CollectionID: 1,
+			FieldID:      100,
+			IndexName:    "stl_idx",
+			IndexParams:  []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "STL_SORT"}},
+		}, "stl_idx", false, false)
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+	})
+
+	t.Run("idempotent duplicate Finished PK index is ignored", func(t *testing.T) {
+		existing := newPKIndexModel(1, 100, 10, "pk_idx", commonpb.IndexState_Finished, "")
+		m := newTestPKIndexMeta(t, existing)
+		_, _, err := m.PlanCreateIndex(ctx, pkReq("pk_idx"), "pk_idx", false, false)
+		assert.ErrorIs(t, err, ErrIndexOperationIgnored)
+	})
+}
+
+func TestInspectorDropFailedPKIndexes(t *testing.T) {
+	finished := newPKIndexModel(1, 100, 10, "pk_ok", commonpb.IndexState_Finished, "")
+	failed := newPKIndexModel(2, 100, 20, "pk_fail", commonpb.IndexState_Failed, "not empty")
+	vecIdx := &model.Index{
+		CollectionID: 3,
+		FieldID:      101,
+		IndexID:      30,
+		IndexName:    "vec",
+		IndexParams:  []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "HNSW"}},
+		State:        commonpb.IndexState_Failed,
+	}
+	m := newTestPKIndexMeta(t, finished, failed, vecIdx)
+
+	var dropped []int64
+	insp := &IndexInspector{
+		indexMeta: m,
+		dropFailedPKIndex: func(_ context.Context, idx *model.Index) error {
+			dropped = append(dropped, idx.IndexID)
+			return nil
+		},
+	}
+	skipped := typeutil.NewUniqueSet()
+	insp.dropFailedPKIndexes(context.Background(), skipped)
+	assert.Equal(t, []int64{20}, dropped)
+	assert.Empty(t, skipped.Collect())
+
+	// Secondary cluster returns ErrNotPrimaryCluster and records skipped index once.
+	insp.dropFailedPKIndex = func(_ context.Context, idx *model.Index) error {
+		return ErrNotPrimaryCluster
+	}
+	insp.dropFailedPKIndexes(context.Background(), skipped)
+	assert.True(t, skipped.Contain(20))
+}
