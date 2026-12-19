@@ -32,6 +32,7 @@
 
 #include "common/FastMem.h"
 #include "folly/ScopeGuard.h"
+#include "folly/coro/BlockingWait.h"
 #include "folly/coro/Error.h"
 #include "folly/coro/Sleep.h"
 #include "folly/coro/WithCancellation.h"
@@ -542,9 +543,11 @@ PositionedFileWriter::PositionedFileWriter(
                            file_size,
                            priority,
                            mode,
-                           order) {
-    const int fd = ::open(filename_.c_str(), OpenFlags(), S_IRUSR | S_IWUSR);
-    SetDescriptor(fd < 0 ? -errno : fd);
+                           order,
+                           AsyncFileIO::GetBackend()) {
+    auto& io = AsyncFileIO::GetInstance(async_backend_);
+    SetDescriptor(folly::coro::blockingWait(
+        io.Open(filename_.c_str(), OpenFlags(), ResolveOrder(nullptr))));
 }
 
 folly::coro::Task<std::unique_ptr<PositionedFileWriter>>
@@ -552,14 +555,16 @@ PositionedFileWriter::OpenAsync(std::string filename,
                                 size_t file_size,
                                 io::Priority priority,
                                 std::optional<FileWriter::WriteMode> mode,
-                                std::optional<LoadOrder> order) {
+                                std::optional<LoadOrder> order,
+                                AsyncFileIO::Backend backend) {
     auto writer = std::unique_ptr<PositionedFileWriter>(
         new PositionedFileWriter(DeferredOpen{},
                                  std::move(filename),
                                  file_size,
                                  priority,
                                  mode,
-                                 order));
+                                 order,
+                                 backend));
     auto& io = AsyncFileIO::GetInstance(writer->async_backend_);
     const auto load_order =
         writer->ResolveOrder(co_await folly::coro::co_current_executor);
@@ -582,14 +587,15 @@ PositionedFileWriter::PositionedFileWriter(
     size_t file_size,
     io::Priority priority,
     std::optional<FileWriter::WriteMode> mode,
-    std::optional<LoadOrder> order)
+    std::optional<LoadOrder> order,
+    AsyncFileIO::Backend backend)
     : filename_(std::move(filename)),
       file_size_(file_size),
       use_direct_io_(mode ? *mode == FileWriter::WriteMode::DIRECT
                           : priority != io::Priority::HIGH &&
                                 FileWriter::GetMode() ==
                                     FileWriter::WriteMode::DIRECT),
-      async_backend_(AsyncFileIO::GetBackend()),
+      async_backend_(backend),
       order_(order),
       priority_(priority),
       rate_limiter_(io::WriteRateLimiter::GetInstance()) {
@@ -724,6 +730,11 @@ PositionedFileWriter::WriteAt(size_t file_offset,
                               const void* data,
                               size_t size,
                               const folly::CancellationToken& token) {
+    // A synchronous pool caller may already own the only local worker.
+    if (UsingIoUring()) {
+        folly::coro::blockingWait(WriteAtAsync(file_offset, data, size, token));
+        return;
+    }
     const auto write = PrepareWrite(file_offset, data, size);
     PositionedWriteWithRateLimit(
         fd_,
@@ -840,7 +851,7 @@ PositionedFileWriter::BeginFinish(bool fully_written) {
                   filename_,
                   strerror(error));
     }
-    // Keep optional writeback on the local worker, including LOW's
+    // Keep optional writeback on the current worker, including LOW's
     // thread-scoped IDLE priority. Never suspend inside the guard.
     if (!fdatasync_on_finish_ || use_direct_io_) {
         return;
@@ -858,13 +869,7 @@ PositionedFileWriter::BeginFinish(bool fully_written) {
 
 size_t
 PositionedFileWriter::Finish() {
-    BeginFinish(false);
-    if (::close(std::exchange(fd_, -1)) != 0) {
-        ThrowInfo(ErrorCode::FileWriteFailed,
-                  "Failed to close file: {}, error: {}",
-                  filename_,
-                  strerror(errno));
-    }
+    folly::coro::blockingWait(FinishAsync());
     return file_size_;
 }
 

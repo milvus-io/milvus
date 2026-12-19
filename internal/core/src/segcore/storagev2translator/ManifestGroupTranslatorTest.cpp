@@ -51,6 +51,7 @@
 #include "storage/LoadConfig.h"
 #include "storage/EntryStreamUtils.h"
 #include "cachinglayer/LoadOverheadController.h"
+#include "storage/AsyncFileIO.h"
 #include "storage/LocalFileIOPool.h"
 #include "storage/ThreadPools.h"
 #include "test_utils/Constants.h"
@@ -1581,76 +1582,85 @@ TEST_P(ManifestGroupTranslatorTest, AsyncReadWindowIsCapturedForReloads) {
 }
 
 TEST_P(ManifestGroupTranslatorTest, RoutesAsyncFinalizationByMmapMode) {
-    auto use_mmap = GetParam();
-    auto& pool = storage::LocalFileIOPool::GetInstance();
-    pool.Configure(1);
-    auto io_executor = pool.GetExecutor();
-    ASSERT_TRUE(io_executor);
-    auto* worker_executor =
-        dynamic_cast<folly::CPUThreadPoolExecutor*>(io_executor.get());
-    ASSERT_NE(worker_executor, nullptr);
+    using IO = storage::AsyncFileIO;
+    const auto previous = IO::GetBackend();
+    auto restore_backend = folly::makeGuard([&] { IO::SetBackend(previous); });
+    for (auto backend : {IO::Backend::Pool, IO::Backend::IoUring}) {
+        IO::SetBackend(backend);
+        const bool native = IO::GetInstance(backend).UsingIoUring();
+        SCOPED_TRACE(native);
+        auto use_mmap = GetParam();
+        auto& pool = storage::LocalFileIOPool::GetInstance();
+        pool.Configure(1);
+        auto io_executor = pool.GetExecutor();
+        ASSERT_TRUE(io_executor);
+        auto* worker_executor =
+            dynamic_cast<folly::CPUThreadPoolExecutor*>(io_executor.get());
+        ASSERT_NE(worker_executor, nullptr);
 
-    auto blocker_started_promise = std::make_shared<std::promise<void>>();
-    auto blocker_started = blocker_started_promise->get_future();
-    auto release_blocker_promise = std::make_shared<std::promise<void>>();
-    auto release_blocker = release_blocker_promise->get_future().share();
-    io_executor->add([blocker_started_promise, release_blocker]() {
-        blocker_started_promise->set_value();
-        release_blocker.wait();
-    });
-    if (blocker_started.wait_for(std::chrono::seconds(5)) !=
-        std::future_status::ready) {
-        release_blocker_promise->set_value();
-        FAIL() << "local file I/O blocker did not start";
-    }
-
-    auto translator = MakeTranslator(0, use_mmap, true);
-    std::vector<cachinglayer::cid_t> cids{0};
-    using CellResult =
-        std::pair<cachinglayer::cid_t, std::unique_ptr<GroupChunk>>;
-    folly::CPUThreadPoolExecutor caller(1);
-    std::future<std::vector<CellResult>> load;
-    bool blocker_released = false;
-    auto release_guard = folly::makeGuard([&]() {
-        if (!blocker_released) {
+        auto blocker_started_promise = std::make_shared<std::promise<void>>();
+        auto blocker_started = blocker_started_promise->get_future();
+        auto release_blocker_promise = std::make_shared<std::promise<void>>();
+        auto release_blocker = release_blocker_promise->get_future().share();
+        io_executor->add([blocker_started_promise, release_blocker]() {
+            blocker_started_promise->set_value();
+            release_blocker.wait();
+        });
+        if (blocker_started.wait_for(std::chrono::seconds(5)) !=
+            std::future_status::ready) {
             release_blocker_promise->set_value();
+            FAIL() << "local file I/O blocker did not start";
         }
-    });
-    load = std::async(std::launch::async, [&translator, &cids, &caller]() {
-        return folly::coro::blockingWait(folly::coro::co_withExecutor(
-            &caller, translator->get_cells_async(nullptr, cids)));
-    });
 
-    if (use_mmap) {
-        auto deadline =
-            std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        while (worker_executor->getPendingTaskCount() == 0 &&
-               load.wait_for(std::chrono::milliseconds(0)) !=
-                   std::future_status::ready &&
-               std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        auto translator = MakeTranslator(0, use_mmap, true);
+        std::vector<cachinglayer::cid_t> cids{0};
+        using CellResult =
+            std::pair<cachinglayer::cid_t, std::unique_ptr<GroupChunk>>;
+        folly::CPUThreadPoolExecutor caller(1);
+        std::future<std::vector<CellResult>> load;
+        bool blocker_released = false;
+        auto release_guard = folly::makeGuard([&]() {
+            if (!blocker_released) {
+                release_blocker_promise->set_value();
+            }
+        });
+        load = std::async(std::launch::async, [&translator, &cids, &caller]() {
+            return folly::coro::blockingWait(folly::coro::co_withExecutor(
+                &caller, translator->get_cells_async(nullptr, cids)));
+        });
+
+        if (use_mmap && !native) {
+            auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (worker_executor->getPendingTaskCount() == 0 &&
+                   load.wait_for(std::chrono::milliseconds(0)) !=
+                       std::future_status::ready &&
+                   std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            EXPECT_GT(worker_executor->getPendingTaskCount(), 0);
+            auto progress = std::make_shared<std::promise<void>>();
+            auto progressed = progress->get_future();
+            caller.add([progress] { progress->set_value(); });
+            EXPECT_EQ(progressed.wait_for(std::chrono::seconds(2)),
+                      std::future_status::ready)
+                << "the translator must release its caller while local I/O "
+                   "waits";
+            EXPECT_EQ(load.wait_for(std::chrono::milliseconds(0)),
+                      std::future_status::timeout);
+        } else {
+            EXPECT_EQ(load.wait_for(std::chrono::seconds(5)),
+                      std::future_status::ready);
+            EXPECT_EQ(worker_executor->getPendingTaskCount(), 0);
         }
-        EXPECT_GT(worker_executor->getPendingTaskCount(), 0);
-        auto progress = std::make_shared<std::promise<void>>();
-        auto progressed = progress->get_future();
-        caller.add([progress] { progress->set_value(); });
-        EXPECT_EQ(progressed.wait_for(std::chrono::seconds(2)),
-                  std::future_status::ready)
-            << "the translator must release its caller while local I/O waits";
-        EXPECT_EQ(load.wait_for(std::chrono::milliseconds(0)),
-                  std::future_status::timeout);
-    } else {
-        EXPECT_EQ(load.wait_for(std::chrono::seconds(5)),
-                  std::future_status::ready);
-        EXPECT_EQ(worker_executor->getPendingTaskCount(), 0);
+
+        release_blocker_promise->set_value();
+        blocker_released = true;
+        release_guard.dismiss();
+        auto cells = load.get();
+        ASSERT_EQ(cells.size(), 1);
+        EXPECT_EQ(cells.front().first, cids.front());
     }
-
-    release_blocker_promise->set_value();
-    blocker_released = true;
-    release_guard.dismiss();
-    auto cells = load.get();
-    ASSERT_EQ(cells.size(), 1);
-    EXPECT_EQ(cells.front().first, cids.front());
 }
 
 TEST_P(ManifestGroupTranslatorTest, CapturesAsyncRolloutAtConstruction) {

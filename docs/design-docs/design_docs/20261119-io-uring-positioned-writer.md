@@ -23,7 +23,7 @@ ignore the hint, and buffered writeback may lose the submitting priority.
 
 ## File lifecycle
 
-1. Prepare the directory on the local executor. Open the file through the
+1. Prepare the directory on the selected worker. Open the file through the
    selected backend. Cancellation before submission leaves an existing file
    untouched. A successful open transfers cleanup responsibility to the target.
 2. Write disjoint ranges. Each task owns any direct-I/O alignment buffer and
@@ -32,13 +32,18 @@ ignore the hint, and buffered writeback may lose the submitting priority.
    retries the remaining bytes without another rate charge.
 3. Join all started writes. Index files can contain holes, so truncate them
    to the declared length. A chunk plan writes every byte and needs truncation
-   only if direct I/O padded its tail. Optional data sync runs on the local
-   worker, which bounds concurrent sync calls by the available worker count.
+   only if direct I/O padded its tail. Optional data sync runs on the current
+   worker. In native mode its concurrency is independent of the local pool.
 4. Map a chunk through its original descriptor before closing. A failed close
    unmaps the region. The target retains cleanup responsibility until the
    chunk guard is installed. Close ignores cancellation. A close completion,
    including an error, consumes the descriptor. If submission failed before
    acceptance the destructor still owns the descriptor.
+
+The loaders await file preparation, writes and finish. Native positioned
+writes and mmap chunk finalization bypass the local pool. Directory operations,
+mapping, necessary truncation and optional data sync remain synchronous.
+Other users of the pool include local reads and third-party index operations.
 
 Both index readers keep slice buffers and admission leases alive through
 the write. Pool-backed async index writes schedule `pwrite` on the local
@@ -63,8 +68,9 @@ its peer and both drain before the plan releases any borrowed data.
 Cells in a read window or synchronous batch finalize sequentially. Admission
 therefore charges staging once per window or batch. The estimate reserves
 two blocks even for borrowed data and includes retained vector-array row
-tables and sparse offsets based on the largest cell. Arrow input, other
-metadata and validity bitmaps can consume additional memory.
+tables and sparse offsets for the largest cell in that batch or window.
+The plan copies row and element validity bits from Arrow as it fills each
+block. Arrow input and range metadata are additional to the staging limit.
 
 ## Ring scheduling and failure handling
 
