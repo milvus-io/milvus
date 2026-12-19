@@ -24,6 +24,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -76,6 +77,7 @@ type Inspector struct {
 	Meta      *meta.Meta           // Segment metadata (for dropping failed target segments)
 	CopyMeta  CopySegmentMeta      // Copy job and task metadata
 	Scheduler task.GlobalScheduler // Task scheduler for dispatching to DataNodes
+	Cluster   session.Cluster      // Optional cluster client for dropping orphaned worker assignments after restart
 
 	closeOnce sync.Once     // Ensures Close is idempotent
 	closeChan chan struct{} // Channel to signal inspector shutdown
@@ -101,12 +103,14 @@ func NewCopySegmentInspector(
 	mt *meta.Meta,
 	copyMeta CopySegmentMeta,
 	scheduler task.GlobalScheduler,
+	cluster session.Cluster,
 ) CopySegmentInspector {
 	return &Inspector{
 		Ctx:       ctx,
 		Meta:      mt,
 		CopyMeta:  copyMeta,
 		Scheduler: scheduler,
+		Cluster:   cluster,
 		closeChan: make(chan struct{}),
 	}
 }
@@ -237,13 +241,14 @@ func (s *Inspector) inspect() {
 	})
 
 	for _, job := range jobs {
+		isLegacy := isLegacyUpgradeCopyJob(job)
 		tasks := s.CopyMeta.GetTasksByJobID(s.Ctx, job.GetJobId())
 		for _, task := range tasks {
 			switch task.GetState() {
 			case datapb.CopySegmentTaskState_CopySegmentTaskPending:
 				s.processPending(task)
 			case datapb.CopySegmentTaskState_CopySegmentTaskFailed:
-				s.ProcessFailed(task)
+				s.processFailed(task, isLegacy)
 			}
 		}
 	}
@@ -272,6 +277,20 @@ func (s *Inspector) processPending(task CopySegmentTask) {
 	s.Scheduler.Enqueue(task)
 }
 
+func (s *Inspector) releaseTerminalWorker(task CopySegmentTask) {
+	if s.Cluster == nil || task.GetNodeId() == meta.NullNodeID {
+		return
+	}
+	state := task.GetTaskState()
+	if state != taskcommon.Failed && state != taskcommon.Finished {
+		return
+	}
+	if s.Scheduler != nil {
+		s.Scheduler.AbortAndRemoveTask(task.GetTaskId())
+	}
+	task.DropTaskOnWorker(s.Cluster)
+}
+
 // processFailed handles cleanup for failed copy segment tasks.
 //
 // Process flow:
@@ -290,6 +309,16 @@ func (s *Inspector) processPending(task CopySegmentTask) {
 // - Logs warnings if drop fails but continues processing other segments
 // - Failed drops will be retried on next inspection cycle
 func (s *Inspector) ProcessFailed(task CopySegmentTask) {
+	isLegacy := s.CopyMeta != nil && isLegacyUpgradeCopyJob(s.CopyMeta.GetJob(s.Ctx, task.GetJobId()))
+	s.processFailed(task, isLegacy)
+}
+
+func (s *Inspector) processFailed(task CopySegmentTask, isLegacy bool) {
+	if isLegacy {
+		// Checker.CheckFailedJob owns two-phase (non-L0 -> L0) segment retirement
+		// for failed legacy jobs; runCleanup releases lingering worker assignments.
+		return
+	}
 	if group := s.Meta.ProducerChangeGroup(model.SegmentChangeSourceCopySegment, task.GetTaskId(), ""); group != nil {
 		if group.State == model.SegmentChangeStateCommitted {
 			return
@@ -327,16 +356,37 @@ func (s *Inspector) runCleanup(ctx context.Context, interval time.Duration) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			for _, copyTask := range s.CopyMeta.GetTaskBy(ctx, func(t CopySegmentTask) bool {
-				return t.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskFailed && t.GetCleanupRequired()
-			}) {
-				if ctx.Err() != nil {
-					return
-				}
-				if err := CleanupRejectedCopy(ctx, copyTask, s.Meta, s.CopyMeta); err != nil {
-					mlog.Warn(ctx, "retry rejected copy cleanup", mlog.FieldTaskID(copyTask.GetTaskId()), mlog.Err(err))
-				}
+			s.runCleanupOnce(ctx)
+		}
+	}
+}
+
+func (s *Inspector) runCleanupOnce(ctx context.Context) {
+	for _, copyTask := range s.CopyMeta.GetTaskBy(ctx, func(t CopySegmentTask) bool {
+		return t.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskFailed && t.GetCleanupRequired()
+	}) {
+		if ctx.Err() != nil {
+			return
+		}
+		if err := CleanupRejectedCopy(ctx, copyTask, s.Meta, s.CopyMeta); err != nil {
+			mlog.Warn(ctx, "retry rejected copy cleanup", mlog.FieldTaskID(copyTask.GetTaskId()), mlog.Err(err))
+		}
+	}
+	if s.Cluster == nil {
+		return
+	}
+	for _, job := range s.CopyMeta.GetJobBy(ctx) {
+		if ctx.Err() != nil {
+			return
+		}
+		if !isLegacyUpgradeCopyJob(job) {
+			continue
+		}
+		for _, copyTask := range s.CopyMeta.GetTasksByJobID(ctx, job.GetJobId()) {
+			if ctx.Err() != nil {
+				return
 			}
+			s.releaseTerminalWorker(copyTask)
 		}
 	}
 }

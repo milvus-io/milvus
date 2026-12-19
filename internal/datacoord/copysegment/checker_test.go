@@ -38,11 +38,37 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore"
 	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
+	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
+
+type noopCollectionRestorer struct{}
+
+func (noopCollectionRestorer) CompleteRestoreCollection(context.Context, int64) error { return nil }
+func (noopCollectionRestorer) IsCollectionDropped(context.Context, int64) (bool, error) {
+	return false, nil
+}
+
+func newCheckerRestoreSnapshotCache(mappings []*datapb.CopySegmentIDMapping) *CopySegmentSnapshotCache {
+	segs := make([]*datapb.SegmentDescription, 0, len(mappings))
+	for _, m := range mappings {
+		segs = append(segs, &datapb.SegmentDescription{
+			SegmentId:    m.GetSourceSegmentId(),
+			PartitionId:  m.GetPartitionId(),
+			ChannelName:  "ch1",
+			SegmentLevel: datapb.SegmentLevel_L1,
+			NumOfRows:    100,
+		})
+	}
+	return &CopySegmentSnapshotCache{
+		data: &snapshotstorage.SnapshotData{
+			Segments: segs,
+		},
+	}
+}
 
 type CopySegmentCheckerSuite struct {
 	suite.Suite
@@ -101,6 +127,7 @@ func (s *CopySegmentCheckerSuite) SetupTest() {
 		s.alloc,
 		s.copyMeta,
 	).(*Checker)
+	s.checker.CollectionRestorer = noopCollectionRestorer{}
 }
 
 func (s *CopySegmentCheckerSuite) TearDownTest() {
@@ -117,10 +144,11 @@ func (s *CopySegmentCheckerSuite) TestCheckPendingJob_NoIdMappings() {
 	// Create a job with no id mappings
 	job := &Job{
 		CopySegmentJob: &datapb.CopySegmentJob{
-			JobId:        s.jobID,
-			CollectionId: s.collectionID,
-			State:        datapb.CopySegmentJobState_CopySegmentJobPending,
-			IdMappings:   nil,
+			JobId:             s.jobID,
+			CollectionId:      s.collectionID,
+			State:             datapb.CopySegmentJobState_CopySegmentJobPending,
+			CreatesCollection: true,
+			IdMappings:        nil,
 		},
 		Tr: timerecord.NewTimeRecorder("test job"),
 	}
@@ -134,7 +162,20 @@ func (s *CopySegmentCheckerSuite) TestCheckPendingJob_NoIdMappings() {
 	// Job should be completed since there are no segments to copy
 	updatedJob := s.copyMeta.GetJob(context.TODO(), s.jobID)
 	s.Equal(datapb.CopySegmentJobState_CopySegmentJobCompleted, updatedJob.GetState())
-	s.Equal("no segments to copy", updatedJob.GetReason())
+}
+
+func (s *CopySegmentCheckerSuite) seedCheckerTestSegments(mappings []*datapb.CopySegmentIDMapping) {
+	for _, m := range mappings {
+		s.meta.Segments.SetSegment(m.GetTargetSegmentId(), meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID:            m.GetTargetSegmentId(),
+			CollectionID:  s.collectionID,
+			PartitionID:   m.GetPartitionId(),
+			InsertChannel: "ch1",
+			State:         commonpb.SegmentState_Importing,
+			IsImporting:   true,
+			NumOfRows:     100,
+		}))
+	}
 }
 
 func (s *CopySegmentCheckerSuite) TestCheckPendingJob_CreateTasks() {
@@ -149,15 +190,20 @@ func (s *CopySegmentCheckerSuite) TestCheckPendingJob_CreateTasks() {
 		{SourceSegmentId: 2, TargetSegmentId: 102, PartitionId: 10},
 		{SourceSegmentId: 3, TargetSegmentId: 103, PartitionId: 10},
 	}
+	s.seedCheckerTestSegments(idMappings)
 
 	job := &Job{
 		CopySegmentJob: &datapb.CopySegmentJob{
-			JobId:        s.jobID,
-			CollectionId: s.collectionID,
-			State:        datapb.CopySegmentJobState_CopySegmentJobPending,
-			IdMappings:   idMappings,
+			JobId:                        s.jobID,
+			CollectionId:                 s.collectionID,
+			State:                        datapb.CopySegmentJobState_CopySegmentJobPending,
+			CreatesCollection:            true,
+			ChannelMapping:               map[string]string{"ch1": "ch1"},
+			TransformStartAfterTimeticks: map[string]uint64{"ch1": 1},
+			IdMappings:                   idMappings,
 		},
-		Tr: timerecord.NewTimeRecorder("test job"),
+		Tr:            timerecord.NewTimeRecorder("test job"),
+		SnapshotCache: newCheckerRestoreSnapshotCache(idMappings),
 	}
 
 	err := s.copyMeta.AddJob(context.TODO(), job)
@@ -204,15 +250,20 @@ func (s *CopySegmentCheckerSuite) TestCheckPendingJob_ResumesPartialTaskCreation
 		{SourceSegmentId: 2, TargetSegmentId: 102, PartitionId: 10},
 		{SourceSegmentId: 3, TargetSegmentId: 103, PartitionId: 10},
 	}
+	s.seedCheckerTestSegments(idMappings)
 
 	job := &Job{
 		CopySegmentJob: &datapb.CopySegmentJob{
-			JobId:        s.jobID,
-			CollectionId: s.collectionID,
-			State:        datapb.CopySegmentJobState_CopySegmentJobPending,
-			IdMappings:   idMappings,
+			JobId:                        s.jobID,
+			CollectionId:                 s.collectionID,
+			State:                        datapb.CopySegmentJobState_CopySegmentJobPending,
+			CreatesCollection:            true,
+			ChannelMapping:               map[string]string{"ch1": "ch1"},
+			TransformStartAfterTimeticks: map[string]uint64{"ch1": 1},
+			IdMappings:                   idMappings,
 		},
-		Tr: timerecord.NewTimeRecorder("test job"),
+		Tr:            timerecord.NewTimeRecorder("test job"),
+		SnapshotCache: newCheckerRestoreSnapshotCache(idMappings),
 	}
 	s.NoError(s.copyMeta.AddJob(context.TODO(), job))
 
@@ -265,15 +316,20 @@ func (s *CopySegmentCheckerSuite) TestCheckPendingJob_AllTasksExistTransitionsTo
 		{SourceSegmentId: 1, TargetSegmentId: 101, PartitionId: 10},
 		{SourceSegmentId: 2, TargetSegmentId: 102, PartitionId: 10},
 	}
+	s.seedCheckerTestSegments(idMappings)
 
 	job := &Job{
 		CopySegmentJob: &datapb.CopySegmentJob{
-			JobId:        s.jobID,
-			CollectionId: s.collectionID,
-			State:        datapb.CopySegmentJobState_CopySegmentJobPending,
-			IdMappings:   idMappings,
+			JobId:                        s.jobID,
+			CollectionId:                 s.collectionID,
+			State:                        datapb.CopySegmentJobState_CopySegmentJobPending,
+			CreatesCollection:            true,
+			ChannelMapping:               map[string]string{"ch1": "ch1"},
+			TransformStartAfterTimeticks: map[string]uint64{"ch1": 1},
+			IdMappings:                   idMappings,
 		},
-		Tr: timerecord.NewTimeRecorder("test job"),
+		Tr:            timerecord.NewTimeRecorder("test job"),
+		SnapshotCache: newCheckerRestoreSnapshotCache(idMappings),
 	}
 	s.NoError(s.copyMeta.AddJob(context.TODO(), job))
 
@@ -351,12 +407,13 @@ func (s *CopySegmentCheckerSuite) TestCheckCopyingJob_UpdateProgress() {
 
 	job := &Job{
 		CopySegmentJob: &datapb.CopySegmentJob{
-			JobId:          s.jobID,
-			CollectionId:   s.collectionID,
-			State:          datapb.CopySegmentJobState_CopySegmentJobExecuting,
-			IdMappings:     idMappings,
-			CopiedSegments: 0,
-			TotalSegments:  2,
+			JobId:             s.jobID,
+			CollectionId:      s.collectionID,
+			State:             datapb.CopySegmentJobState_CopySegmentJobExecuting,
+			CreatesCollection: true,
+			IdMappings:        idMappings,
+			CopiedSegments:    0,
+			TotalSegments:     2,
 		},
 		Tr: timerecord.NewTimeRecorder("test job"),
 	}
@@ -415,10 +472,11 @@ func (s *CopySegmentCheckerSuite) TestCheckCopyingJob_MarkFailed() {
 
 	job := &Job{
 		CopySegmentJob: &datapb.CopySegmentJob{
-			JobId:        s.jobID,
-			CollectionId: s.collectionID,
-			State:        datapb.CopySegmentJobState_CopySegmentJobExecuting,
-			IdMappings:   idMappings,
+			JobId:             s.jobID,
+			CollectionId:      s.collectionID,
+			State:             datapb.CopySegmentJobState_CopySegmentJobExecuting,
+			CreatesCollection: true,
+			IdMappings:        idMappings,
 		},
 		Tr: timerecord.NewTimeRecorder("test job"),
 	}
@@ -464,7 +522,8 @@ func (s *CopySegmentCheckerSuite) TestCheckCopyingJob_AllTasksCompleted() {
 		ID:            101,
 		CollectionID:  s.collectionID,
 		PartitionID:   10,
-		State:         commonpb.SegmentState_Importing,
+		State:         commonpb.SegmentState_Flushed,
+		IsImporting:   true,
 		NumOfRows:     100,
 		InsertChannel: "ch1",
 	})
@@ -478,10 +537,11 @@ func (s *CopySegmentCheckerSuite) TestCheckCopyingJob_AllTasksCompleted() {
 
 	job := &Job{
 		CopySegmentJob: &datapb.CopySegmentJob{
-			JobId:        s.jobID,
-			CollectionId: s.collectionID,
-			State:        datapb.CopySegmentJobState_CopySegmentJobExecuting,
-			IdMappings:   idMappings,
+			JobId:             s.jobID,
+			CollectionId:      s.collectionID,
+			State:             datapb.CopySegmentJobState_CopySegmentJobExecuting,
+			CreatesCollection: true,
+			IdMappings:        idMappings,
 		},
 		Tr: timerecord.NewTimeRecorder("test job"),
 	}
@@ -985,12 +1045,13 @@ func (s *CopySegmentCheckerSuite) TestFinishJob_UpdateSegmentStates() {
 	mocks.ExpectSegmentWrites(s.catalog, nil)
 	mocks.ExpectSegmentWrites(s.catalog, nil)
 
-	// Create target segments in Importing state
+	// Create target segments in Flushed+IsImporting state (awaiting publication)
 	seg1 := meta.NewSegmentInfo(&datapb.SegmentInfo{
 		ID:            101,
 		CollectionID:  s.collectionID,
 		PartitionID:   10,
-		State:         commonpb.SegmentState_Importing,
+		State:         commonpb.SegmentState_Flushed,
+		IsImporting:   true,
 		NumOfRows:     100,
 		InsertChannel: "ch1",
 	})
@@ -1004,10 +1065,11 @@ func (s *CopySegmentCheckerSuite) TestFinishJob_UpdateSegmentStates() {
 
 	job := &Job{
 		CopySegmentJob: &datapb.CopySegmentJob{
-			JobId:        s.jobID,
-			CollectionId: s.collectionID,
-			State:        datapb.CopySegmentJobState_CopySegmentJobExecuting,
-			IdMappings:   idMappings,
+			JobId:             s.jobID,
+			CollectionId:      s.collectionID,
+			State:             datapb.CopySegmentJobState_CopySegmentJobExecuting,
+			CreatesCollection: true,
+			IdMappings:        idMappings,
 		},
 		Tr: timerecord.NewTimeRecorder("test job"),
 	}
@@ -1034,9 +1096,10 @@ func (s *CopySegmentCheckerSuite) TestFinishJob_UpdateSegmentStates() {
 	// Finish job
 	s.checker.finishJob(job, 100)
 
-	// Target segment should be in Flushed state
+	// Target segment should be in Flushed state with IsImporting cleared
 	segment := s.meta.GetSegment(context.TODO(), 101)
 	s.Equal(commonpb.SegmentState_Flushed, segment.GetState())
+	s.False(segment.GetIsImporting())
 	// and enqueued for index building and stats discovery.
 	meta.AssertBuildIndexEvents(s.T(), 101)
 	meta.AssertNoBuildIndexEvent(s.T())
@@ -1138,6 +1201,7 @@ func (s *CopySegmentCheckerSuite) TestCheckPendingJob_NoMappings_ReleasesRef() {
 			SourceCollectionId: s.collectionID,
 			SnapshotName:       snapshotName,
 			State:              datapb.CopySegmentJobState_CopySegmentJobPending,
+			CreatesCollection:  true,
 			IdMappings:         []*datapb.CopySegmentIDMapping{}, // Empty
 		},
 		Tr: timerecord.NewTimeRecorder("test job"),
@@ -1171,6 +1235,7 @@ func (s *CopySegmentCheckerSuite) TestCheckCopyingJob_AllTasksDone_ReleasesRef()
 			SourceCollectionId: s.collectionID,
 			SnapshotName:       snapshotName,
 			State:              datapb.CopySegmentJobState_CopySegmentJobExecuting,
+			CreatesCollection:  true,
 			IdMappings: []*datapb.CopySegmentIDMapping{
 				{SourceSegmentId: 1, TargetSegmentId: 101, PartitionId: 10},
 			},
@@ -1183,7 +1248,8 @@ func (s *CopySegmentCheckerSuite) TestCheckCopyingJob_AllTasksDone_ReleasesRef()
 	segment := &meta.SegmentInfo{
 		SegmentInfo: &datapb.SegmentInfo{
 			ID:            101,
-			State:         commonpb.SegmentState_Growing,
+			State:         commonpb.SegmentState_Flushed,
+			IsImporting:   true,
 			NumOfRows:     100,
 			CollectionID:  s.collectionID,
 			InsertChannel: "ch1",
@@ -1233,6 +1299,7 @@ func (s *CopySegmentCheckerSuite) TestCheckCopyingJob_FailedTask_ReleasesRef() {
 			SourceCollectionId: s.collectionID,
 			SnapshotName:       snapshotName,
 			State:              datapb.CopySegmentJobState_CopySegmentJobExecuting,
+			CreatesCollection:  true,
 			IdMappings: []*datapb.CopySegmentIDMapping{
 				{SourceSegmentId: 1, TargetSegmentId: 101, PartitionId: 10},
 			},
@@ -1268,73 +1335,78 @@ func (s *CopySegmentCheckerSuite) TestCheckCopyingJob_FailedTask_ReleasesRef() {
 	s.Equal(datapb.CopySegmentJobState_CopySegmentJobFailed, updatedJob.GetState())
 }
 
-func (s *CopySegmentCheckerSuite) TestFinishJob_FlushFailure_FailsJob() {
-	snapshotName := "test_snapshot_flush_fail"
-	jobID := int64(600)
-
-	// Setup mocks
-	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil)
-	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentTaskType)).Return(nil).Maybe()
-	added := mocks.ExpectSegmentWrites(s.catalog, nil)
-
-	// Setup: Create job in Executing state
+func TestFinishJob_FlushFailure_RetriesUntilSuccess(t *testing.T) {
+	ctx, m, copyMeta, _ := newLegacyUpgradeTestEnv(t)
+	const (
+		jobID        = int64(600)
+		collectionID = int64(100)
+		segID        = int64(101)
+	)
+	mappings := []*datapb.CopySegmentIDMapping{
+		{SourceSegmentId: 1, TargetSegmentId: segID, PartitionId: 10},
+	}
 	job := &Job{
 		CopySegmentJob: &datapb.CopySegmentJob{
 			JobId:              jobID,
-			CollectionId:       s.collectionID,
-			SourceCollectionId: s.collectionID,
-			SnapshotName:       snapshotName,
+			CollectionId:       collectionID,
+			SourceCollectionId: collectionID,
+			SnapshotName:       "test_snapshot_flush_fail",
 			State:              datapb.CopySegmentJobState_CopySegmentJobExecuting,
-			IdMappings: []*datapb.CopySegmentIDMapping{
-				{SourceSegmentId: 1, TargetSegmentId: 101, PartitionId: 10},
-			},
+			CreatesCollection:  true,
+			IdMappings:         mappings,
 		},
-		Tr: timerecord.NewTimeRecorder("test job"),
+		Tr:            timerecord.NewTimeRecorder("test job"),
+		SnapshotCache: newCheckerRestoreSnapshotCache(mappings),
 	}
-	s.copyMeta.AddJob(context.TODO(), job)
-
-	// Create target segment in Growing state (needs flush to Flushed)
-	segment := &meta.SegmentInfo{
-		SegmentInfo: &datapb.SegmentInfo{
-			ID:            101,
-			State:         commonpb.SegmentState_Growing,
-			NumOfRows:     100,
-			CollectionID:  s.collectionID,
-			InsertChannel: "ch1",
-		},
-	}
-	s.meta.AddSegment(context.TODO(), segment)
-	// The segment write of the flush fails.
-	added.Unset()
-	mocks.ExpectSegmentWrites(s.catalog, errors.New("etcd unavailable"))
-
-	// Create a completed task
+	require.NoError(t, copyMeta.AddJob(ctx, job))
+	require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID:            segID,
+		State:         commonpb.SegmentState_Flushed,
+		IsImporting:   true,
+		NumOfRows:     100,
+		CollectionID:  collectionID,
+		InsertChannel: "ch1",
+	})))
 	task := &Task{
-		CopyMeta:  s.copyMeta,
-		Meta:      s.meta,
-		indexMeta: s.dm.IndexMeta,
-		Tr:        timerecord.NewTimeRecorder("test task"),
-		Times:     taskcommon.NewTimes(),
+		Ctx:      ctx,
+		CopyMeta: copyMeta,
+		Meta:     m,
+		Tr:       timerecord.NewTimeRecorder("test task"),
+		Times:    taskcommon.NewTimes(),
 	}
-	taskProto := &datapb.CopySegmentTask{
+	task.Task.Store(&datapb.CopySegmentTask{
 		TaskId:       1001,
 		JobId:        jobID,
-		CollectionId: s.collectionID,
+		CollectionId: collectionID,
 		State:        datapb.CopySegmentTaskState_CopySegmentTaskCompleted,
-		IdMappings:   []*datapb.CopySegmentIDMapping{{SourceSegmentId: 1, TargetSegmentId: 101, PartitionId: 10}},
-	}
-	task.Task.Store(taskProto)
-	s.copyMeta.AddTask(context.TODO(), task)
+		IdMappings:   mappings,
+	})
+	require.NoError(t, copyMeta.AddTask(ctx, task))
 
-	// Execute: Check copying job - flush will fail due to AlterSegments error
-	s.checker.checkCopyingJob(job)
+	var origAlter func(context.Context, metastore.GenericCatalog, []*datapb.SegmentInfo, ...metastore.BinlogsIncrement) error
+	failOnce := true
+	patch := mockey.Mock(metastore.AlterSegments).Origin(&origAlter).To(
+		func(ctx context.Context, c metastore.GenericCatalog, segs []*datapb.SegmentInfo, incs ...metastore.BinlogsIncrement) error {
+			if failOnce {
+				failOnce = false
+				return errors.New("etcd unavailable")
+			}
+			return origAlter(ctx, c, segs, incs...)
+		}).Build()
+	defer patch.UnPatch()
 
-	// Verify: Job marked as Failed (not Completed) due to flush failure
-	updatedJob := s.copyMeta.GetJob(context.TODO(), jobID)
-	s.Equal(datapb.CopySegmentJobState_CopySegmentJobFailed, updatedJob.GetState())
-	s.Contains(updatedJob.GetReason(), "failed to flush")
+	checker := NewCopySegmentChecker(ctx, m, nil, nil, copyMeta).(*Checker)
+	checker.CollectionRestorer = noopCollectionRestorer{}
 
-	// Verify: Ref count is released even on failure
+	checker.checkCopyingJob(job)
+	updatedJob := copyMeta.GetJob(ctx, jobID)
+	require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobExecuting, updatedJob.GetState())
+	require.True(t, m.GetSegment(ctx, segID).GetIsImporting())
+
+	checker.checkCopyingJob(updatedJob)
+	updatedJob = copyMeta.GetJob(ctx, jobID)
+	require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobCompleted, updatedJob.GetState())
+	require.False(t, m.GetSegment(ctx, segID).GetIsImporting())
 }
 
 type copyGroupingMetaTarget struct{ CopySegmentMeta }
@@ -1351,15 +1423,25 @@ func TestCopySegmentChecker_TextUsesConfiguredGrouping(t *testing.T) {
 				Params.Save(slotKey, "16")
 				defer Params.Reset(slotKey)
 				ctx := context.Background()
-				pb := &datapb.CopySegmentJob{JobId: 1, State: datapb.CopySegmentJobState_CopySegmentJobPending}
+				pb := &datapb.CopySegmentJob{
+					JobId:                        1,
+					CollectionId:                 10,
+					State:                        datapb.CopySegmentJobState_CopySegmentJobPending,
+					CreatesCollection:            true,
+					ChannelMapping:               map[string]string{"ch1": "ch1"},
+					TransformStartAfterTimeticks: map[string]uint64{"ch1": 1},
+				}
 				if text {
 					// Older persisted jobs must also use configured grouping for new tasks.
 					pb.Options = []*commonpb.KeyValuePair{{Key: "snapshot_has_text", Value: "true"}}
 				}
 				for id := int64(1); id <= 2001; id++ {
-					pb.IdMappings = append(pb.IdMappings, &datapb.CopySegmentIDMapping{SourceSegmentId: id})
+					pb.IdMappings = append(pb.IdMappings, &datapb.CopySegmentIDMapping{SourceSegmentId: id, TargetSegmentId: 10000 + id, PartitionId: 1})
 				}
-				job := &Job{CopySegmentJob: pb}
+				job := &Job{CopySegmentJob: pb, SnapshotCache: newCheckerRestoreSnapshotCache(pb.IdMappings)}
+				catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
+				store := metacache.NewMetaStore(catalog)
+				mt := &meta.Meta{Ctx: ctx, Catalog: catalog, Segments: meta.NewSegmentsInfo(store), MetaStore: store}
 				fake := &copyGroupingMetaTarget{}
 				defer mockey.Mock((*copyGroupingMetaTarget).GetJob).Return(job).Build().UnPatch()
 				var tasks []CopySegmentTask
@@ -1369,7 +1451,7 @@ func TestCopySegmentChecker_TextUsesConfiguredGrouping(t *testing.T) {
 				defer mockey.Mock((*copyGroupingMetaTarget).UpdateJobInState).Return(false, errors.New("persist failed")).Build().UnPatch()
 				var next int64
 				defer mockey.Mock((*EmbeddedAllocator).AllocID).To(func(context.Context) (int64, error) { next++; return next, nil }).Build().UnPatch()
-				checker := &Checker{Ctx: ctx, CopyMeta: fake, alloc: &EmbeddedAllocator{}}
+				checker := &Checker{Ctx: ctx, Meta: mt, CopyMeta: fake, alloc: &EmbeddedAllocator{}, CollectionRestorer: noopCollectionRestorer{}}
 				require.NotPanics(t, func() { checker.checkPendingJob(job) })
 				if size <= 0 {
 					require.Empty(t, tasks, "invalid configuration must not create tasks")

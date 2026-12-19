@@ -421,6 +421,10 @@ func (t *Task) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resourc
 	ctx := t.Ctx
 	mlog.Info(ctx, "processing pending copy segment task...", WrapCopySegmentTaskLog(t)...)
 	job := t.CopyMeta.GetJob(ctx, t.GetJobId())
+	if isLegacyUpgradeCopyJob(job) {
+		t.markTaskAndJobFailed(legacyUpgradeCopyJobFailReason)
+		return
+	}
 	if _, ok := t.GetIndexWriteToManifest(); !ok {
 		if err := t.CopyMeta.UpdateTask(ctx, t.GetTaskId(),
 			UpdateCopyTaskIndexWriteToManifest(index.WriteSegmentIndexToManifest())); err != nil {
@@ -573,18 +577,31 @@ func (t *Task) QueryTaskOnWorker(cluster session.Cluster) {
 				WrapCopySegmentTaskLog(t, mlog.FieldNodeID(nodeID), mlog.Err(err))...)
 			return
 		}
-		// An admitted completion may have published some targets before a crash.
-		// Worker loss cannot turn it into a fresh attempt while its old cleanup
-		// intent is armed. Fail it and retain the plan for ordinary GC instead.
-		if t.GetCleanupRequired() || (t.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskFailed && len(t.GetCleanupPrefixes()) > 0) {
+		// An admitted completion may have published some targets before a crash,
+		// and a terminal or legacy upgrade task must never be resurrected back
+		// to Pending on worker loss. Clear NodeID so GC can reclaim it.
+		job := t.CopyMeta.GetJob(t.Ctx, t.GetJobId())
+		legacyJob := isLegacyUpgradeCopyJob(job)
+		if t.GetCleanupRequired() ||
+			t.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskFailed ||
+			legacyJob {
+			needsCleanup := t.GetCleanupRequired() || len(t.GetCleanupPrefixes()) > 0
 			t.cleanupAdmissionPending.Store(true)
 			if t.GetState() != datapb.CopySegmentTaskState_CopySegmentTaskFailed {
-				t.markTaskAndJobFailed("copy worker lost after completed-result installation was admitted")
+				reason := "copy worker lost after completed-result installation was admitted"
+				if legacyJob && !needsCleanup {
+					reason = legacyUpgradeCopyJobFailReason
+				}
+				t.markTaskAndJobFailed(reason)
 				if t.GetState() != datapb.CopySegmentTaskState_CopySegmentTaskFailed {
 					return // The failed-state save must succeed before releasing the worker.
 				}
 			}
-			if err := t.CopyMeta.UpdateTask(t.Ctx, t.GetTaskId(), UpdateCopyTaskCleanup(true), UpdateCopyTaskNodeID(meta.NullNodeID)); err != nil {
+			actions := []UpdateCopySegmentTaskAction{UpdateCopyTaskNodeID(meta.NullNodeID)}
+			if needsCleanup {
+				actions = append(actions, UpdateCopyTaskCleanup(true))
+			}
+			if err := t.CopyMeta.UpdateTask(t.Ctx, t.GetTaskId(), actions...); err != nil {
 				t.cleanupAdmissionPending.Store(true)
 				mlog.Warn(t.Ctx, "retry failed copy cleanup after worker loss", mlog.FieldTaskID(t.GetTaskId()), mlog.Err(err))
 				return
@@ -704,7 +721,7 @@ func (t *Task) DropTaskOnWorker(cluster session.Cluster) {
 		return
 	}
 	err := cluster.DropCopySegment(nodeID, t.GetTaskId())
-	if err != nil {
+	if err != nil && !isCopyTaskLostOnWorker(err) {
 		mlog.Warn(context.TODO(), "failed to drop copy segment task on datanode",
 			WrapCopySegmentTaskLog(t, mlog.FieldNodeID(nodeID), mlog.Err(err))...)
 		return
@@ -1332,6 +1349,9 @@ func SyncCopySegmentTask(ctx context.Context, task CopySegmentTask, resp *datapb
 		// a legacy task whose durable record has no cleanup plan.
 		if task.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskFailed {
 			return merr.WrapErrServiceInternalMsg("cannot publish a failed copy task")
+		}
+		if job := copyMeta.GetJob(ctx, task.GetJobId()); isLegacyUpgradeCopyJob(job) {
+			return failCopySegmentSync(ctx, task, copyMeta, merr.WrapErrServiceUnavailableMsg("%s", legacyUpgradeCopyJobFailReason))
 		}
 		if err := validateV0CopyDestinations(task, resp.GetSegmentResults(), mt); err != nil {
 			return failCopySegmentSync(ctx, task, copyMeta, err)

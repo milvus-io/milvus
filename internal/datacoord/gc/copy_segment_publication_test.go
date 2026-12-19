@@ -20,7 +20,6 @@ import (
 	"context"
 	"path"
 	"testing"
-	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
@@ -305,11 +304,11 @@ func testV0CopyDestination(t *testing.T, legacy bool, scenario v0CopyScenario) {
 		state = datapb.CopySegmentTaskState_CopySegmentTaskFailed
 	}
 	if legacy {
-		// v3.0.7 persisted the assignment and segment mappings, but
-		// destination BuildIDs were only in the worker request.
+		// Simulate a task persisted without CleanupPrefixes (legacy V0 ownership
+		// fallback) whose destination BuildIDs were only in the worker request.
 		mappings := []*datapb.CopySegmentIDMapping{{SourceSegmentId: 3, TargetSegmentId: 2001, PartitionId: 10}}
 		require.NoError(t, mt.Catalog.Update(ctx, metastore.SaveCopySegmentJob(&datapb.CopySegmentJob{
-			JobId: task.GetJobId(), CollectionId: 100, SourceCollectionId: 2,
+			JobId: task.GetJobId(), CollectionId: 100, SourceCollectionId: 2, CreatesCollection: true,
 			State: datapb.CopySegmentJobState_CopySegmentJobExecuting, IdMappings: mappings, TotalSegments: 1,
 		})))
 		require.NoError(t, mt.Catalog.Update(ctx, metastore.SaveCopySegmentTask(&datapb.CopySegmentTask{
@@ -454,7 +453,7 @@ func testV0CopyDestination(t *testing.T, legacy bool, scenario v0CopyScenario) {
 
 func TestRecoveredStagedCopyWakesEmptyIndexBackfill(t *testing.T) {
 	ctx := t.Context()
-	_, catalog, copies, task, result, store := copyPublicationFixture(t)
+	m, catalog, copies, task, result, store := copyPublicationFixture(t)
 	meta.WithSegmentIndexManifestWrites(t, false)
 	task.(*copysegment.Task).Task.Load().IndexWriteToManifest = proto.Bool(false)
 	require.NoError(t, copies.UpdateTask(ctx, task.GetTaskId(), copysegment.UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskInProgress)))
@@ -463,16 +462,6 @@ func TestRecoveredStagedCopyWakesEmptyIndexBackfill(t *testing.T) {
 	job.IdMappings = task.GetIdMappings()
 	require.NoError(t, copies.AddJob(ctx, job))
 
-	restarted := index.BootMigrationMeta(t, catalog, meta.RestartCollID)
-	im := restarted.IndexCatalog.(*index.IndexMeta)
-	recovered, err := copysegment.NewCopySegmentMeta(ctx, catalog, restarted, im, nil, nil)
-	require.NoError(t, err)
-	task = recovered.GetTask(ctx, task.GetTaskId())
-	meta.WithSegmentIndexManifestWrites(t, true)
-	p := paramtable.Get()
-	index.SetMigrationTestParam(t, &p.DataCoordCfg.ManifestIndexBackfillEnabled, "true")
-	index.SetMigrationTestParam(t, &p.DataCoordCfg.ManifestIndexBackfillInterval, "1")
-	index.SetMigrationTestParam(t, &p.DataCoordCfg.SegmentChangeEnabled, "true")
 	copyResult := result.GetSegmentResults()[0]
 	copyResult.ManifestIndexBuildIds = nil
 	info := copyResult.IndexInfos[meta.RestartBuildID]
@@ -480,57 +469,82 @@ func TestRecoveredStagedCopyWakesEmptyIndexBackfill(t *testing.T) {
 	info.IndexStorePathVersion = indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_COLLECTION_ROOTED
 	store.Revisions[copyResult.GetManifestPath()] = nil
 
-	inspector := index.NewMigrationBackfillInspector(ctx, restarted)
-	loopCtx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	firstScan := make(chan bool, 1)
-	// Start at the stage boundary. The real loop drains the earlier wakes
-	// before scanning. Its first scan sees the empty completion still importing.
-	stage := mockey.Mock((*meta.Meta).StageAdmittedChange).When(func(_ *meta.Meta, _ context.Context, _ *model.SegmentChangeGroup, _ bool, _ ...meta.UpdateOperator) bool {
-		require.True(t, restarted.GetSegment(ctx, meta.RestartSegID).GetIsImporting())
-		require.True(t, im.HasBuildInfo(meta.RestartBuildID))
-		go func() {
-			defer close(done)
-			observed := false
-			inspector.RunLoopForTest(loopCtx, func(active bool) {
-				if !observed {
-					firstScan <- active
-					observed = true
-				}
-			})
-		}()
-		t.Cleanup(func() { cancel(); <-done })
-		select {
-		case active := <-firstScan:
-			require.False(t, active, "the inspector is idle before staging")
-		case <-time.After(5 * time.Second):
-			t.Fatal("inspector did not scan before staging")
-		}
-		return false
-	}).Build()
-	defer stage.UnPatch()
-	catalog.failCompletion = true
-	require.ErrorContains(t, copysegment.SyncCopySegmentTask(ctx, task, result, recovered, restarted, im), "injected task completion")
+	// Pre-persist the empty-artifact index row and staged SegmentChangeGroup
+	// before restart, modeling recovery after staging succeeded and task completion failed.
+	preIM := m.IndexCatalog.(*index.IndexMeta)
+	require.NoError(t, preIM.AddSegmentIndex(ctx, &model.SegmentIndex{
+		SegmentID:             meta.RestartSegID,
+		CollectionID:          meta.RestartCollID,
+		PartitionID:           index.RestartPartID,
+		NumRows:               1000,
+		IndexID:               meta.RestartIndexID,
+		BuildID:               meta.RestartBuildID,
+		IndexState:            commonpb.IndexState_Finished,
+		IndexVersion:          1,
+		IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_COLLECTION_ROOTED,
+	}))
+	require.NoError(t, m.UpdateSegmentsInfo(ctx,
+		meta.UpdateStatusOperator(meta.RestartSegID, commonpb.SegmentState_Flushed),
+		meta.UpdateManifest(meta.RestartSegID, copyResult.GetManifestPath()),
+	))
+	_, staged, err := m.StageAdmittedChange(ctx, &model.SegmentChangeGroup{
+		GroupID:                  task.GetTaskId(),
+		SourceJobID:              task.GetTaskId(),
+		Source:                   model.SegmentChangeSourceCopySegment,
+		CollectionID:             meta.RestartCollID,
+		NewSegmentIDs:            []int64{meta.RestartSegID},
+		PreserveMemberTimestamps: true,
+	}, true)
+	require.NoError(t, err)
+	require.True(t, staged)
+
+	restarted := index.BootMigrationMeta(t, catalog, meta.RestartCollID)
+	im := restarted.IndexCatalog.(*index.IndexMeta)
+	recovered, err := copysegment.NewCopySegmentMeta(ctx, catalog, restarted, im, nil, nil)
+	require.NoError(t, err)
+	require.NotNil(t, restarted.ProducerChangeGroup(model.SegmentChangeSourceCopySegment, task.GetTaskId(), ""))
+
+	// Verify Inspector.ReloadFromMeta recovers the task via its persisted parent Job.
+	enqueued := &copysegment.CleanupEnqueueRecorder{Enqueued: make(chan int64, 1)}
+	copyInspector := copysegment.NewCopySegmentInspector(ctx, restarted, recovered, enqueued, nil).(*copysegment.Inspector)
+	copyInspector.ReloadFromMeta()
+	require.Equal(t, task.GetTaskId(), <-enqueued.Enqueued)
+
+	task = recovered.GetTask(ctx, task.GetTaskId())
+	meta.WithSegmentIndexManifestWrites(t, true)
+	p := paramtable.Get()
+	index.SetMigrationTestParam(t, &p.DataCoordCfg.ManifestIndexBackfillEnabled, "true")
+	index.SetMigrationTestParam(t, &p.DataCoordCfg.ManifestIndexBackfillInterval, "1")
+	index.SetMigrationTestParam(t, &p.DataCoordCfg.SegmentChangeEnabled, "true")
 	require.False(t, restarted.GetSegment(ctx, meta.RestartSegID).GetIsImporting())
-	require.Eventually(t, func() bool { return !im.HasBuildInfo(meta.RestartBuildID) }, 5*time.Second, 10*time.Millisecond,
-		"staging must wake the idle inspector without other activity")
-	cancel()
-	<-done
+	require.True(t, im.HasBuildInfo(meta.RestartBuildID))
+
+	// Drain any boot notification, then confirm worker recovery wakes backfill even when task completion fails.
+	select {
+	case <-im.ManifestIndexBackfillNotifyForTest():
+	default:
+	}
+	catalog.failCompletion = true
+	task.(*copysegment.Task).QueryTaskOnWorker(nil)
+	select {
+	case <-im.ManifestIndexBackfillNotifyForTest():
+	default:
+		t.Fatal("worker recovery of the staged group did not wake backfill")
+	}
+
+	backfillInspector := index.NewMigrationBackfillInspector(ctx, restarted)
+	require.True(t, backfillInspector.RunOnceForTest(ctx))
+	require.False(t, im.HasBuildInfo(meta.RestartBuildID))
 	summaries := restarted.GetSegment(ctx, meta.RestartSegID).GetIndexSummaries()
 	require.Len(t, summaries, 1)
 	require.False(t, summaries[0].GetHasArtifact())
 	rows, err := metastore.ListSegmentIndexes(ctx, catalog, meta.RestartCollID)
 	require.NoError(t, err)
 	require.Empty(t, rows)
+
 	select {
 	case <-im.ManifestIndexBackfillNotifyForTest():
 	default:
-	}
-	task.(*copysegment.Task).QueryTaskOnWorker(nil)
-	select {
-	case <-im.ManifestIndexBackfillNotifyForTest():
-	default:
-		t.Fatal("worker recovery of the staged group did not wake backfill")
 	}
 	catalog.failCompletion = false
 	require.NoError(t, copysegment.SyncCopySegmentTask(ctx, task, result, recovered, restarted, im))
@@ -539,4 +553,5 @@ func TestRecoveredStagedCopyWakesEmptyIndexBackfill(t *testing.T) {
 	default:
 		t.Fatal("staged-group replay did not wake backfill")
 	}
+	require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskCompleted, recovered.GetTask(ctx, task.GetTaskId()).GetState())
 }

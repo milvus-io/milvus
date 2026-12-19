@@ -464,6 +464,7 @@ func (s *Server) initDataCoord() (initErr error) {
 		s.meta,
 		s.copySegmentMeta,
 		s.globalScheduler,
+		s.cluster2,
 	)
 
 	s.copySegmentChecker = copysegment.NewCopySegmentChecker(

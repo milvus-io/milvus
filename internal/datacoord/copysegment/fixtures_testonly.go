@@ -69,9 +69,10 @@ func CreateTestCopyTask(collectionID int64, segmentID int64) CopySegmentTask {
 func NewTestCopyJob(jobID int64, state datapb.CopySegmentJobState) CopySegmentJob {
 	return &Job{
 		CopySegmentJob: &datapb.CopySegmentJob{
-			JobId:        jobID,
-			CollectionId: 100,
-			State:        state,
+			JobId:             jobID,
+			CollectionId:      100,
+			State:             state,
+			CreatesCollection: true,
 		},
 		Tr: timerecord.NewTimeRecorder("test job"),
 	}

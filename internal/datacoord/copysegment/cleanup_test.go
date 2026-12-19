@@ -131,7 +131,7 @@ func TestRejectedCopyCleanupDoesNotBlockDispatch(t *testing.T) {
 	require.NoError(t, copies.AddTask(ctx, pending))
 	require.NoError(t, copies.AddJob(ctx, NewTestCopyJob(101, datapb.CopySegmentJobState_CopySegmentJobExecuting)))
 	scheduler := &CleanupEnqueueRecorder{Enqueued: make(chan int64, 1)}
-	inspector := NewCopySegmentInspector(ctx, m, copies, scheduler).(*Inspector)
+	inspector := NewCopySegmentInspector(ctx, m, copies, scheduler, nil).(*Inspector)
 	old := Params.DataCoordCfg.CopySegmentCheckInterval.SwapTempValue("0.01")
 	defer Params.DataCoordCfg.CopySegmentCheckInterval.SwapTempValue(old)
 	entered := make(chan struct{})

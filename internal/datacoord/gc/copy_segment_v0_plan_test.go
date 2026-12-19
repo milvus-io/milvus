@@ -126,6 +126,7 @@ func TestV0CopyRejectsStaleWorkerResultAfterPendingRecovery(t *testing.T) {
 	collector.RecycleUnusedIndexFilesV0(f.ctx)
 	f.assertPublished(fresh, 55, false)
 	checker := copysegment.NewCopySegmentChecker(f.ctx, f.mt, nil, f.alloc, f.copies)
+	checker.(*copysegment.Checker).CollectionRestorer = noopV0CollectionRestorer{}
 	checkerDone := make(chan struct{})
 	go func() {
 		defer close(checkerDone)
@@ -139,6 +140,13 @@ func TestV0CopyRejectsStaleWorkerResultAfterPendingRecovery(t *testing.T) {
 		return f.copies.GetJob(f.ctx, fresh.GetJobId()).GetState() == datapb.CopySegmentJobState_CopySegmentJobCompleted
 	}, 5*time.Second, 10*time.Millisecond)
 	require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobCompleted, f.recover().GetJob(f.ctx, fresh.GetJobId()).GetState())
+}
+
+type noopV0CollectionRestorer struct{}
+
+func (noopV0CollectionRestorer) CompleteRestoreCollection(context.Context, int64) error { return nil }
+func (noopV0CollectionRestorer) IsCollectionDropped(context.Context, int64) (bool, error) {
+	return false, nil
 }
 
 type v0CopyPlanFixture struct {
@@ -228,7 +236,8 @@ func (f *v0CopyPlanFixture) createPending(jobID, taskID, firstSegment int64) *co
 	}
 	require.NoError(f.t, f.mt.Catalog.Update(f.ctx, metastore.SaveCopySegmentJob(&datapb.CopySegmentJob{
 		JobId: jobID, CollectionId: 100, SourceCollectionId: 2, TotalSegments: 2, IdMappings: mappings,
-		State: datapb.CopySegmentJobState_CopySegmentJobExecuting, StartTs: uint64(time.Now().UnixNano()),
+		CreatesCollection: true,
+		State:             datapb.CopySegmentJobState_CopySegmentJobExecuting, StartTs: uint64(time.Now().UnixNano()),
 	})))
 	require.NoError(f.t, f.mt.Catalog.Update(f.ctx, metastore.SaveCopySegmentTask(&datapb.CopySegmentTask{
 		TaskId: taskID, JobId: jobID, CollectionId: 100, NodeId: meta.NullNodeID, IdMappings: mappings,
