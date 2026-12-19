@@ -198,7 +198,7 @@ RunPackedIndexLoad(PackedIndexSource& source,
     try {
         // Planning can create directories. Await the complete local phase even
         // after cancellation so its captured references remain valid.
-        co_await storage::RunLocalFileIOAsync(
+        co_await storage::RunLocalFileWriteAsync(
             [&] {
                 plan.emplace(make_plan(entry_reader.Directory(),
                                        entry_reader.IndexMeta(),
@@ -221,7 +221,7 @@ RunPackedIndexLoad(PackedIndexSource& source,
     }
     // A failed result may own mappings into planned files. Destroy it before
     // removing those files; release the plan's context on the local executor.
-    co_await storage::RunLocalFileIOAsync(
+    co_await storage::RunLocalFileWriteAsync(
         [&] {
             // Cancellation can arrive while this final local task is queued.
             if (!failure) {

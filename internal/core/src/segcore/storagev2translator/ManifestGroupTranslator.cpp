@@ -826,9 +826,8 @@ ManifestGroupTranslator::get_cells_via_async_pipeline(
         .read_window_bytes = static_cast<size_t>(async_read_window_bytes_),
         .load_priority = priority};
     if (use_mmap_) {
-        options.finalization_executor_provider = []() {
-            return storage::LocalFileIOPool::GetInstance().GetExecutor();
-        };
+        options.finalization_executor_provider =
+            storage::GetLocalFileWriteExecutor;
     }
     auto finalize_cell =
         [this, priority, order](

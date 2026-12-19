@@ -372,7 +372,8 @@ class PositionedFileWriter {
               size_t file_size,
               io::Priority priority,
               std::optional<FileWriter::WriteMode> mode = std::nullopt,
-              std::optional<LoadOrder> order = std::nullopt);
+              std::optional<LoadOrder> order = std::nullopt,
+              AsyncFileIO::Backend backend = AsyncFileIO::GetBackend());
 
     ~PositionedFileWriter();
 
@@ -434,7 +435,8 @@ class PositionedFileWriter {
                          size_t file_size,
                          io::Priority priority,
                          std::optional<FileWriter::WriteMode> mode,
-                         std::optional<LoadOrder> order);
+                         std::optional<LoadOrder> order,
+                         AsyncFileIO::Backend backend);
 
     LoadOrder
     ResolveOrder(const folly::Executor* executor) const;

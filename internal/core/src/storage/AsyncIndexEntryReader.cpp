@@ -410,77 +410,6 @@ FinalizeEntry(EntryState& state) {
     }
 }
 
-folly::coro::Task<void>
-PrepareFileTargetAsync(const FileEntryTarget* target,
-                       proto::common::LoadPriority priority,
-                       folly::CancellationToken cancellation_token) {
-    ThrowIfCancelled(cancellation_token,
-                     "AsyncIndexEntryReader::PrepareTarget");
-    AssertInfo(target != nullptr && target->staging != nullptr,
-               "File Entry staging descriptor is null");
-    auto& staging = *target->staging;
-    AssertInfo(!staging.path.empty(), "File Entry staging path is empty");
-    AssertInfo(target->offset <= staging.file_size &&
-                   target->bytes <= staging.file_size - target->offset,
-               "File Entry target [{}, {}) exceeds staging file '{}' size {}",
-               target->offset,
-               target->offset + target->bytes,
-               staging.path,
-               staging.file_size);
-    if (staging.Prepared()) {
-        co_return;
-    }
-    auto parent = std::filesystem::path(staging.path).parent_path();
-    if (!parent.empty()) {
-        std::error_code error;
-        std::filesystem::create_directories(parent, error);
-        if (error) {
-            ThrowInfo(ErrorCode::FileCreateFailed,
-                      "Failed to create index directory '{}': {}",
-                      parent.string(),
-                      error.message());
-        }
-    }
-    co_await folly::coro::co_withCancellation(
-        cancellation_token,
-        staging.PrepareAsync(io::GetPriorityFromLoadPriority(priority)));
-}
-
-folly::coro::Task<void>
-PrepareTargetsAsync(const std::vector<EntryLoadPlan>& entries,
-                    proto::common::LoadPriority priority,
-                    folly::CancellationToken cancellation_token) {
-    for (auto& entry : entries) {
-        auto* target = std::get_if<FileEntryTarget>(&entry.target);
-        if (target == nullptr ||
-            (target->staging != nullptr && target->staging->Prepared())) {
-            continue;
-        }
-        ThrowIfCancelled(cancellation_token,
-                         "AsyncIndexEntryReader::PrepareTarget");
-        co_await RunLocalFileIOAsync(
-            PrepareFileTargetAsync(target, priority, cancellation_token),
-            priority);
-        ThrowIfCancelled(cancellation_token,
-                         "AsyncIndexEntryReader::PrepareTarget");
-    }
-}
-
-// Runs after all slice writers have joined, on the local-file executor.
-folly::coro::Task<void>
-FinishFileTargetsAsync(
-    const std::vector<std::shared_ptr<IndexFileTarget>>& targets,
-    folly::CancellationToken cancellation_token) {
-    ThrowIfCancelled(cancellation_token,
-                     "AsyncIndexEntryReader::FinishTargets");
-    for (const auto& target : targets) {
-        AssertInfo(target != nullptr && target->Prepared(),
-                   "Materialized file target is not prepared");
-        co_await target->FinishAsync();
-    }
-    co_return;
-}
-
 std::optional<std::pair<size_t, size_t>>
 NextRoundRobinSlice(const std::vector<std::shared_ptr<EntryState>>& states,
                     std::vector<size_t>& next_slices,
@@ -522,8 +451,11 @@ AsyncIndexEntryReader::ReadEntriesAsyncImpl(
         ResolveLoadExecutor({}, order.priority, order.sequence);
     AssertInfo(static_cast<bool>(work_executor),
                "Shared LoadExecutor is unavailable");
-    co_await PrepareTargetsAsync(
-        entries, priority, operation_cancellation_token);
+    for (const auto& target : cleanup_targets) {
+        co_await target->PrepareAsync(priority, operation_cancellation_token);
+        ThrowIfCancelled(operation_cancellation_token,
+                         "AsyncIndexEntryReader::PrepareTarget");
+    }
 
     std::vector<std::shared_ptr<EntryState>> states;
     states.reserve(entries.size());
@@ -674,11 +606,8 @@ AsyncIndexEntryReader::ReadEntriesAsyncImpl(
     if (auto error = failure_state->FirstError()) {
         std::rethrow_exception(error);
     }
-    if (!cleanup_targets.empty()) {
-        co_await RunLocalFileIOAsync(
-            FinishFileTargetsAsync(cleanup_targets,
-                                   operation_cancellation_token),
-            priority);
+    for (const auto& target : cleanup_targets) {
+        co_await target->FinishAsync(priority, operation_cancellation_token);
     }
     co_return;
 }
@@ -698,7 +627,7 @@ AsyncIndexEntryReader::ReadEntriesAsync(
         failure = std::current_exception();
     }
     if (!cleanup_targets.empty()) {
-        co_await RunLocalFileIOAsync(
+        co_await RunLocalFileWriteAsync(
             [&] { CleanupUncommittedFileTargets(cleanup_targets); }, priority);
     }
     std::rethrow_exception(failure);

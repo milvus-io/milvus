@@ -280,6 +280,7 @@ DefaultValueChunkTranslator::build_buffer_for_rows(
     int64_t row_begin,
     int64_t num_rows,
     const std::string& suffix,
+    proto::common::LoadPriority priority,
     const ChunkWriteContext& context) const {
     auto data_type = field_meta_.get_data_type();
     arrow::ArrayVector array_vec;
@@ -395,7 +396,7 @@ DefaultValueChunkTranslator::build_buffer_for_rows(
                                            array_vec,
                                            mmap_populate_,
                                            filepath.string(),
-                                           proto::common::LoadPriority::HIGH,
+                                           priority,
                                            writeback_mode_,
                                            context);
     }
@@ -417,8 +418,9 @@ DefaultValueChunkTranslator::get_cells_async(
     const auto token = folly::cancellation_token_merge(
         ctx ? ctx->cancellation_token : folly::CancellationToken{},
         caller_token);
+    const auto priority = ResolveLoadPriority(ctx);
     const auto order = storage::GetLoadOrder(
-        co_await folly::coro::co_current_executor, ctx, proto::common::HIGH);
+        co_await folly::coro::co_current_executor, ctx, priority);
     auto load = [&]() -> CellResults {
         std::vector<std::pair<milvus::cachinglayer::cid_t,
                               std::unique_ptr<milvus::Chunk>>>
@@ -438,6 +440,7 @@ DefaultValueChunkTranslator::get_cells_async(
                     build_buffer_for_rows(rows_begin,
                                           num_rows,
                                           fmt::format("_cell_{}", cid),
+                                          priority,
                                           {token, order});
                 chunk = milvus::make_chunk_from_buffer(field_meta_, buffer, 0);
             } else if (can_share_buffer_) {
@@ -467,8 +470,8 @@ DefaultValueChunkTranslator::get_cells_async(
     };
     if (struct_offsets_ && use_mmap_ && !mmap_dir_path_.empty()) {
         CellResults result;
-        co_await storage::RunLocalFileIOAsync(
-            [&] { result = load(); }, proto::common::LoadPriority::HIGH);
+        co_await storage::RunLocalFileWriteAsync([&] { result = load(); },
+                                                 priority);
         co_return result;
     }
     co_return load();

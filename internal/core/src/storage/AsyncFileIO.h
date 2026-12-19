@@ -59,8 +59,8 @@ class AsyncFileIO {
     bool
     UsingIoUring() const noexcept;
 
-    // Lifecycle calls already run on the local-file executor. The pool
-    // backend executes them inline. Results are syscall values or -errno.
+    // Pool lifecycle calls run inline on the selected worker.
+    // Results are syscall values or -errno.
     folly::coro::Task<int>
     Open(const char* path, int flags, LoadOrder order);
 

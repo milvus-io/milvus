@@ -16,9 +16,11 @@
 
 #include "storage/IndexEntryTarget.h"
 
+#include <filesystem>
 #include <unistd.h>
-
-#include "folly/coro/BlockingWait.h"
+#include "storage/EntryStreamUtils.h"
+#include "storage/LocalFileIOPool.h"
+#include "folly/coro/WithCancellation.h"
 
 namespace milvus::storage {
 
@@ -39,14 +41,46 @@ IndexFileTarget::~IndexFileTarget() {
 
 void
 IndexFileTarget::Prepare(io::Priority priority) {
-    folly::coro::blockingWait(PrepareAsync(priority));
+    if (!Prepared()) {
+        writer_ = std::make_unique<PositionedFileWriter>(
+            path, file_size, priority, write_mode);
+    }
 }
 
 folly::coro::Task<void>
-IndexFileTarget::PrepareAsync(io::Priority priority) {
-    if (!Prepared()) {
-        writer_ = co_await PositionedFileWriter::OpenAsync(
-            path, file_size, priority, write_mode);
+IndexFileTarget::PrepareAsync(proto::common::LoadPriority priority,
+                              folly::CancellationToken token) {
+    if (Prepared())
+        co_return;
+    const auto backend = AsyncFileIO::GetBackend();
+    auto open = [&]() -> folly::coro::Task<void> {
+        ThrowIfCancelled(token, "IndexFileTarget::Prepare");
+        auto parent = std::filesystem::path(path).parent_path();
+        if (!parent.empty()) {
+            std::error_code error;
+            std::filesystem::create_directories(parent, error);
+            if (error) {
+                ThrowInfo(ErrorCode::FileCreateFailed,
+                          "Failed to create index directory '{}': {}",
+                          parent.string(),
+                          error.message());
+            }
+        }
+
+        writer_ = co_await folly::coro::co_withCancellation(
+            token,
+            PositionedFileWriter::OpenAsync(
+                path,
+                file_size,
+                io::GetPriorityFromLoadPriority(priority),
+                write_mode,
+                std::nullopt,
+                backend));
+    };
+    if (AsyncFileIO::GetInstance(backend).UsingIoUring()) {
+        co_await open();
+    } else {
+        co_await RunLocalFileIOAsync(open(), priority);
     }
 }
 
@@ -67,16 +101,29 @@ IndexFileTarget::WriteAtAsync(size_t offset,
 
 void
 IndexFileTarget::Finish() {
-    folly::coro::blockingWait(FinishAsync());
+    if (!finished_) {
+        AssertInfo(writer_ != nullptr, "Staging file '{}' is not open", path);
+        writer_->Finish();
+        writer_.reset();
+        finished_ = true;
+    }
 }
 
 folly::coro::Task<void>
-IndexFileTarget::FinishAsync() {
-    if (finished_) {
+IndexFileTarget::FinishAsync(proto::common::LoadPriority priority,
+                             folly::CancellationToken token) {
+    if (finished_)
         co_return;
-    }
     AssertInfo(writer_ != nullptr, "Staging file '{}' is not open", path);
-    co_await writer_->FinishAsync();
+    auto finish = [&]() -> folly::coro::Task<void> {
+        ThrowIfCancelled(token, "IndexFileTarget::Finish");
+        co_await writer_->FinishAsync();
+    };
+    if (writer_->UsingIoUring()) {
+        co_await finish();
+    } else {
+        co_await RunLocalFileIOAsync(finish(), priority);
+    }
     writer_.reset();
     finished_ = true;
 }

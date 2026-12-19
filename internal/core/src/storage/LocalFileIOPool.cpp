@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include "storage/LocalFileIOPool.h"
+#include "storage/AsyncFileIO.h"
 #include "storage/LoadScheduling.h"
 #include "folly/coro/WithCancellation.h"
 
@@ -51,6 +52,25 @@ RunLocalFileIOAsync(folly::coro::Task<void> operation,
                                 order.sequence),
             std::move(operation)));
 }
+
+folly::Executor::KeepAlive<>
+GetLocalFileWriteExecutor() {
+    if (AsyncFileIO::GetInstance(AsyncFileIO::GetBackend()).UsingIoUring()) {
+        return {};
+    }
+    return LocalFileIOPool::GetInstance().GetExecutor();
+}
+
+folly::coro::Task<void>
+RunLocalFileWriteAsync(std::function<void()> operation,
+                       proto::common::LoadPriority priority) {
+    if (AsyncFileIO::GetInstance(AsyncFileIO::GetBackend()).UsingIoUring()) {
+        operation();
+        co_return;
+    }
+    co_await RunLocalFileIOAsync(std::move(operation), priority);
+}
+
 namespace {
 
 // Clamps configured workers to the executor's supported local range.
