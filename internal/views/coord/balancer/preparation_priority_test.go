@@ -170,8 +170,8 @@ func TestPreparationPriorityUpViewHealthAndAutoLoad(t *testing.T) {
 }
 
 type priorityTestNodeSources struct {
-	onNode  func(int64, *qnmanager.NodeInfo)
-	onGroup func(string, []int64)
+	onNode   func(int64, *qnmanager.NodeInfo)
+	onGroups func(map[string][]int64, map[int64]bool)
 }
 
 func (s *priorityTestNodeSources) RegisterQueryNodeListener(_ context.Context, listener func(int64, *qnmanager.NodeInfo)) (func(), error) {
@@ -179,29 +179,37 @@ func (s *priorityTestNodeSources) RegisterQueryNodeListener(_ context.Context, l
 	return func() {}, nil
 }
 
-func (s *priorityTestNodeSources) RegisterResourceGroupListener(listener func(string, []int64)) func() {
-	s.onGroup = listener
+func (s *priorityTestNodeSources) RegisterResourceGroupListener(listener func(map[string][]int64, map[int64]bool)) func() {
+	s.onGroups = listener
 	return func() {}
 }
 
 func TestPreparationPriorityForWorkerDeparture(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		depart   func(*priorityTestNodeSources, *nodeview.QueryNodePublisher)
-		priority int32
+		name            string
+		depart          func(*priorityTestNodeSources, *nodeview.QueryNodePublisher)
+		priority        int32
+		missingFromList bool
 	}{
+		{
+			name:            "first QC list excludes the resolver's replayed Up worker",
+			missingFromList: true,
+			priority:        20,
+		},
 		{
 			name: "resource group removal with a live session",
 			depart: func(s *priorityTestNodeSources, _ *nodeview.QueryNodePublisher) {
-				s.onGroup("rg1", []int64{2})
+				s.onGroups(map[string][]int64{"rg1": {2}}, nil)
 			},
 			priority: 4,
 		},
 		{
 			name: "graceful shutdown",
-			depart: func(s *priorityTestNodeSources, _ *nodeview.QueryNodePublisher) {
-				s.onNode(1, &qnmanager.NodeInfo{ServerID: 1, Stopping: true})
-				s.onGroup("rg1", []int64{2})
+			depart: func(s *priorityTestNodeSources, p *nodeview.QueryNodePublisher) {
+				p.BeginSessions(2, map[int64]*nodeview.Session{1: {ServerID: 1, Address: "one", Worker: true, Stopping: true}})
+				p.FinishSessions()
+				s.onNode(1, &qnmanager.NodeInfo{ServerID: 1, Address: "one"})
+				s.onGroups(map[string][]int64{"rg1": {2}}, nil)
 			},
 			priority: 4,
 		},
@@ -215,10 +223,11 @@ func TestPreparationPriorityForWorkerDeparture(t *testing.T) {
 		{
 			name: "QueryCoord detects session loss before the resolver",
 			depart: func(s *priorityTestNodeSources, p *nodeview.QueryNodePublisher) {
-				p.PublishNodeDown(1)
-				s.onGroup("rg1", []int64{2})
-				s.onNode(1, &qnmanager.NodeInfo{ServerID: 1, ServerLabels: map[string]string{sessionutil.LabelResourceGroup: "rg1"}})
-				s.onGroup("rg1", []int64{1, 2})
+				p.BeginSessions(2, map[int64]*nodeview.Session{1: nil})
+				p.FinishSessions()
+				s.onGroups(map[string][]int64{"rg1": {2}}, nil)
+				s.onNode(1, &qnmanager.NodeInfo{ServerID: 1, Address: "one", ServerLabels: map[string]string{sessionutil.LabelResourceGroup: "rg1"}})
+				s.onGroups(map[string][]int64{"rg1": {1, 2}}, nil)
 			},
 			priority: 20,
 		},
@@ -234,11 +243,24 @@ func TestPreparationPriorityForWorkerDeparture(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(publisher.Close)
 			t.Cleanup(publisher.RegisterNodeListener(cache.PublishNode))
-			sources.onGroup("rg1", []int64{1, 2})
-			sources.onNode(1, &qnmanager.NodeInfo{ServerID: 1})
-			require.Equal(t, []int64{1}, newPlanningContext(cache).CandidateNodes("rg1"))
-			sources.onNode(2, &qnmanager.NodeInfo{ServerID: 2})
-			tc.depart(sources, publisher)
+			sources.onGroups(map[string][]int64{"rg1": {1, 2}}, nil)
+			sources.onNode(1, &qnmanager.NodeInfo{ServerID: 1, Address: "one", Stopping: tc.missingFromList})
+			sessions := map[int64]*nodeview.Session{2: {ServerID: 2, Address: "two", Worker: true}}
+			if !tc.missingFromList {
+				sessions[1] = &nodeview.Session{ServerID: 1, Address: "one", Worker: true}
+			}
+			publisher.BeginSessions(1, sessions)
+			publisher.FinishSessions()
+			if tc.missingFromList {
+				require.True(t, publisher.Lookup(1).Lost())
+				require.Empty(t, newPlanningContext(cache).CandidateNodes("rg1"))
+			} else {
+				require.Equal(t, []int64{1}, newPlanningContext(cache).CandidateNodes("rg1"))
+			}
+			sources.onNode(2, &qnmanager.NodeInfo{ServerID: 2, Address: "two"})
+			if tc.depart != nil {
+				tc.depart(sources, publisher)
+			}
 			require.Nil(t, cache.GetResourceGroup(""))
 
 			sample := &viewfeedback.Snapshot{LastAccessUnixNanos: time.Now().UnixNano(), RequestRates: viewfeedback.RequestRates{Last6Windows: 100}}

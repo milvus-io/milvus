@@ -11,6 +11,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
 
 // ---------------------------------------------------------------------------
@@ -139,36 +140,33 @@ func (s *mockStream) injectResponse(views ...*viewpb.QueryViewOfShard) {
 // ---------------------------------------------------------------------------
 
 type mockViewSyncClient struct {
-	mu            sync.Mutex
-	notifiers     []func()
-	aliveNodes    map[qviews.WorkNodeKey]bool
-	isNodeAliveFn func(ctx context.Context, node qviews.WorkNode) bool
-	openStreamFn  func(ctx context.Context, node qviews.WorkNode) (viewpb.ViewSyncService_SyncQueryViewClient, error)
-	closed        bool
+	mu           sync.Mutex
+	changes      *syncutil.VersionedNotifier
+	aliveNodes   map[qviews.WorkNodeKey]bool
+	isNodeLostFn func(qviews.WorkNode) bool
+	openStreamFn func(ctx context.Context, node qviews.WorkNode) (viewpb.ViewSyncService_SyncQueryViewClient, error)
+	closed       bool
 }
 
 func newMockViewSyncClient() *mockViewSyncClient {
 	return &mockViewSyncClient{
+		changes:    syncutil.NewVersionedNotifier(),
 		aliveNodes: make(map[qviews.WorkNodeKey]bool),
 	}
 }
 
-func (c *mockViewSyncClient) RegisterNodeChangedNotifier(notifier func()) {
-	if notifier == nil {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.notifiers = append(c.notifiers, notifier)
+func (c *mockViewSyncClient) NodeChanges() *syncutil.VersionedListener {
+	return c.changes.Listen(syncutil.VersionedListenAtLatest)
 }
 
-func (c *mockViewSyncClient) IsNodeAlive(ctx context.Context, node qviews.WorkNode) bool {
-	if c.isNodeAliveFn != nil {
-		return c.isNodeAliveFn(ctx, node)
+func (c *mockViewSyncClient) IsNodeLost(node qviews.WorkNode) bool {
+	if c.isNodeLostFn != nil {
+		return c.isNodeLostFn(node)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.aliveNodes[node.Key()]
+	_, qn := node.(qviews.QueryNode)
+	return qn && !c.aliveNodes[node.Key()]
 }
 
 func (c *mockViewSyncClient) OpenSyncStream(ctx context.Context, node qviews.WorkNode) (viewpb.ViewSyncService_SyncQueryViewClient, error) {
@@ -201,15 +199,8 @@ func (c *mockViewSyncClient) removeNode(node qviews.WorkNode) {
 	delete(c.aliveNodes, node.Key())
 }
 
-// notifyNodeChanged invokes registered node-change notifiers.
 func (c *mockViewSyncClient) notifyNodeChanged() {
-	c.mu.Lock()
-	notifiers := append([]func(){}, c.notifiers...)
-	c.mu.Unlock()
-
-	for _, notifier := range notifiers {
-		notifier()
-	}
+	c.changes.NotifyAll()
 }
 
 // ---------------------------------------------------------------------------

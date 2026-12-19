@@ -2,6 +2,7 @@ package balancer
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -339,15 +340,18 @@ func (b *DefaultBalancer) apply(ctx context.Context, reader *planningContext, pl
 		if builder == nil {
 			continue
 		}
-		collection, version := builder.LoadIdentity()
-		mgr := b.viewRegistry.EnsureIf(shardID, func() bool {
-			current := b.cache.GetCollection(collection)
-			return current != nil && current.LoadConfig() != nil && current.ConfigVersion() == version && findReplica(current.LoadConfig(), shardID.ReplicaID) != nil
-		})
+		reader.bindPlacement(shardID, builder, slices.Collect(maps.Keys(builder.Assignments())))
+		mgr := b.viewRegistry.EnsureIf(shardID, builder.PlacementCurrent)
 		if mgr == nil {
-			continue // The load was withdrawn or replaced after planning.
+			b.submitShards([]qviews.ShardID{shardID})
+			continue
 		}
-		result = errors.CombineErrors(result, mgr.AddPreparing(ctx, builder))
+		if err := mgr.AddPreparing(ctx, builder); err != nil {
+			if !builder.PlacementCurrent() {
+				b.submitShards([]qviews.ShardID{shardID})
+			}
+			result = errors.CombineErrors(result, err)
+		}
 	}
 	if len(plan.RescanCollections) > 0 {
 		b.discovery.layout(plan.RescanCollections, dirty)

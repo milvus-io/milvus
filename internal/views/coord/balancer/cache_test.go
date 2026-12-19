@@ -39,6 +39,32 @@ func cacheStats(segment, node, rows int64, state coordview.SegmentState, known b
 	return stats
 }
 
+func TestPlanningPinsEligibilityAcrossAccountingRefresh(t *testing.T) {
+	c := newTestCache(cfgFor(1, 10, nil, nil))
+	t.Cleanup(c.Close)
+	node := &NodeInfo{NodeID: 2, Alive: true, ResourceGroup: "rg1", Generation: 7}
+	c.PublishNode(2, node)
+	p := newPlanningContext(c)
+	before := p.GetNode(2)
+	c.PublishNode(2, node)
+	publishBackgroundRows(c, map[int64]int64{2: 99})
+	p.refreshTargetInputs()
+	require.NotSame(t, before, p.GetNode(2))
+	require.True(t, before.SameEligibility(p.GetNode(2)))
+	require.EqualValues(t, 99, p.GetNode(2).Info().UpLogicalSize)
+	node.Generation++
+	c.PublishNode(2, node)
+	p.refreshTargetInputs()
+	require.True(t, before.SameEligibility(p.GetNode(2)))
+	require.False(t, before.SameEligibility(c.GetNode(2)))
+	require.True(t, c.GetNode(2).EligibleFor("rg1"))
+	c.PublishNode(2, nil)
+	require.Equal(t, "rg1", c.GetNode(2).Info().ResourceGroup)
+	require.False(t, c.GetNode(2).EligibleFor("rg1"))
+	c.PublishNode(2, node)
+	require.False(t, before.SameEligibility(c.GetNode(2)))
+}
+
 func TestPlanningPinsNodeContributionAlongsideTotal(t *testing.T) {
 	c := balancercache.New(nil)
 	shard := cacheShard(1, 10)

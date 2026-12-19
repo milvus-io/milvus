@@ -151,6 +151,14 @@ func (s *SessionRaw) GetServerID() int64 {
 	return s.ServerID
 }
 
+// GetLeaseID returns the registration identity, or zero for legacy records.
+func (s *SessionRaw) GetLeaseID() int64 {
+	if s.LeaseID == nil {
+		return 0
+	}
+	return int64(*s.LeaseID)
+}
+
 func (s *SessionRaw) GetServerLabel() map[string]string {
 	return s.ServerLabels
 }
@@ -975,12 +983,21 @@ type SessionEvent struct {
 	Session   *Session
 }
 
+// SessionBatch is either a complete list at Revision (non-nil Snapshot,
+// including an empty list) or all changes at one etcd revision.
+type SessionBatch struct {
+	Revision int64
+	Snapshot map[string]*Session
+	Events   []SessionEvent
+}
+
 type sessionWatcher struct {
 	s         *Session
 	ctx       context.Context
 	cancel    context.CancelFunc
 	rch       clientv3.WatchChan
 	eventCh   chan *SessionEvent
+	batches   chan SessionBatch
 	prefix    string
 	rewatch   Rewatch
 	validate  func(*Session) bool
@@ -990,7 +1007,11 @@ type sessionWatcher struct {
 
 func (w *sessionWatcher) closeEventCh() {
 	w.closeOnce.Do(func() {
-		close(w.eventCh)
+		if w.batches != nil {
+			close(w.batches)
+		} else {
+			close(w.eventCh)
+		}
 	})
 }
 
@@ -998,6 +1019,9 @@ func (w *sessionWatcher) start() {
 	w.wg.Add(1)
 	go func() {
 		defer w.wg.Done()
+		if w.batches != nil {
+			defer w.closeEventCh()
+		}
 		for {
 			select {
 			case <-w.ctx.Done():
@@ -1020,6 +1044,37 @@ func (w *sessionWatcher) start() {
 func (w *sessionWatcher) Stop() {
 	w.cancel()
 	w.wg.Wait()
+}
+
+// WatchServiceBatches queues the initial list, relists and changes on one
+// stream. The caller consumes the first list before starting dependent work
+// and must call stop on exit. Cancellation closes the batch stream.
+// No service registration or client is created.
+func WatchServiceBatches(ctx context.Context, client *clientv3.Client, metaRoot, prefix string) (<-chan SessionBatch, func(), error) {
+	ctx, cancel := context.WithCancel(ctx)
+	w := &sessionWatcher{
+		s:        &Session{ctx: ctx, etcdCli: client, metaRoot: metaRoot},
+		ctx:      ctx,
+		cancel:   cancel,
+		prefix:   prefix,
+		batches:  make(chan SessionBatch, 100),
+		validate: func(*Session) bool { return true },
+	}
+	if _, err := w.handleReWatch(); err != nil {
+		cancel()
+		return nil, nil, err
+	}
+	w.start()
+	return w.batches, w.Stop, nil
+}
+
+func (w *sessionWatcher) sendBatch(batch SessionBatch) bool {
+	select {
+	case w.batches <- batch:
+		return true
+	case <-w.ctx.Done():
+		return false
+	}
 }
 
 // EmptySessionWatcher returns a place holder for IndexNodeBinding mode datacoord
@@ -1100,6 +1155,7 @@ func (w *sessionWatcher) handleWatchResponse(wresp clientv3.WatchResponse) {
 		}
 		return
 	}
+	var batch SessionBatch
 	for _, ev := range wresp.Events {
 		session := &Session{}
 		var eventType SessionEventType
@@ -1115,7 +1171,7 @@ func (w *sessionWatcher) handleWatchResponse(wresp clientv3.WatchResponse) {
 			if !w.validate(session) {
 				continue
 			}
-			if session.ServerName == typeutil.StreamingNodeRole && !session.Stopping && ev.IsModify() {
+			if w.batches == nil && session.ServerName == typeutil.StreamingNodeRole && !session.Stopping && ev.IsModify() {
 				// WAL route updates belong to the session resolver. Node membership is unchanged.
 				continue
 			}
@@ -1138,6 +1194,20 @@ func (w *sessionWatcher) handleWatchResponse(wresp clientv3.WatchResponse) {
 			eventType = SessionDelEvent
 		}
 		mlog.Debug(context.TODO(), "WatchService", mlog.Any("event type", eventType))
+		if w.batches != nil {
+			// A watch response can span revisions and its header may be ahead
+			// of the last event. The unfragmented stream delivers a whole
+			// transaction together. DELETE uses Kv's revision, not PrevKv's.
+			if len(batch.Events) != 0 && batch.Revision != ev.Kv.ModRevision {
+				if !w.sendBatch(batch) {
+					return
+				}
+				batch = SessionBatch{}
+			}
+			batch.Revision = ev.Kv.ModRevision
+			batch.Events = append(batch.Events, SessionEvent{EventType: eventType, Session: session})
+			continue
+		}
 		select {
 		case w.eventCh <- &SessionEvent{
 			EventType: eventType,
@@ -1146,6 +1216,9 @@ func (w *sessionWatcher) handleWatchResponse(wresp clientv3.WatchResponse) {
 		case <-w.ctx.Done():
 			return
 		}
+	}
+	if len(batch.Events) != 0 {
+		w.sendBatch(batch)
 	}
 }
 
@@ -1185,14 +1258,20 @@ func (w *sessionWatcher) handleWatchErr(err error) error {
 
 // handleReWatch re-establishes the session watch: it re-reads the current
 // sessions (a unary request that also refreshes the etcd auth token), replays
-// them through the rewatch hook, then opens a fresh watch stream from the new
-// revision.
+// them through the legacy hook or the ordered batch stream, then resumes
+// watching at R or R+1 respectively.
 func (w *sessionWatcher) handleReWatch() (bool, error) {
 	sessions, revision, err := w.s.GetSessions(w.ctx, w.prefix)
 	if err != nil {
 		return etcd.IsRequestTimeout(err) || etcd.IsRetriableWatchErr(err), err
 	}
-	if w.rewatch == nil {
+	if w.batches != nil {
+		if !w.sendBatch(SessionBatch{Revision: revision, Snapshot: sessions}) {
+			return false, w.ctx.Err()
+		}
+		// The ordered consumer already has every change at revision.
+		revision++
+	} else if w.rewatch == nil {
 		mlog.Warn(w.ctx, "re-watch session service but no rewatch logic provided", mlog.String("prefix", w.prefix))
 	} else if err = w.rewatch(sessions); err != nil {
 		return retry.IsRecoverable(err) && etcd.IsRetriableWatchErr(err), err

@@ -84,7 +84,7 @@ func newAllocationContext(p *planningContext, id qviews.ShardID, base map[int64]
 	nodes, _ := p.TargetNodes(id)
 	eligible := make([]int64, 0, len(nodes))
 	for _, node := range nodes {
-		if info := p.nodes[node]; info != nil && info.Alive && !info.Stopping && info.ResourceGroup == replica.ResourceGroup {
+		if p.GetNode(node).EligibleFor(replica.ResourceGroup) {
 			eligible = append(eligible, node)
 		}
 	}

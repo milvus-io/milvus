@@ -103,21 +103,21 @@ func (rg *ResourceGroup) GetAllNodes() []int64 {
 	return rg.nodes.Collect()
 }
 
-// GetNodes return nodes of resource group which match required node labels
+// GetNodes returns effective members, including the default group's fallback.
 func (rg *ResourceGroup) GetNodes() []int64 {
-	requiredNodeLabels := rg.GetConfig().GetNodeFilter().GetNodeLabels()
-	if len(requiredNodeLabels) == 0 {
-		return rg.nodes.Collect()
-	}
-
-	ret := make([]int64, 0)
-	rg.nodes.Range(func(nodeID int64) bool {
-		if rg.AcceptNode(nodeID) {
-			ret = append(ret, nodeID)
+	ret := make([]int64, 0, len(rg.nodes))
+	for nodeID := range rg.nodes {
+		info := rg.nodeMgr.Get(nodeID)
+		if info == nil {
+			// Preserve unfiltered catalog replay before sessions are installed.
+			if len(rg.cfg.GetNodeFilter().GetNodeLabels()) > 0 {
+				continue
+			}
+		} else if !rg.matchesNode(info) {
+			continue
 		}
-		return true
-	})
-
+		ret = append(ret, nodeID)
+	}
 	return ret
 }
 
@@ -200,32 +200,26 @@ func (rg *ResourceGroup) SelectNodeForRG(targetRG *ResourceGroup) int64 {
 	return -1
 }
 
-// return node and priority.
+// AcceptNode checks eligibility for an incoming assignment or transfer.
 func (rg *ResourceGroup) AcceptNode(nodeID int64) bool {
 	nodeInfo := rg.nodeMgr.Get(nodeID)
-	if nodeInfo == nil {
+	return nodeInfo != nil && rg.matchesNode(nodeInfo)
+}
+
+func (rg *ResourceGroup) matchesNode(nodeInfo *session.NodeInfo) bool {
+	if nodeInfo.IsStoppingState() || nodeInfo.IsEmbeddedQueryNodeInStreamingNode() {
 		return false
 	}
-
 	if nodeInfo.ResourceGroupName() != "" && nodeInfo.ResourceGroupName() != rg.GetName() {
 		return false
 	}
-
+	// The default group historically accepts workers regardless of ordinary
+	// node filters, including workers evacuated from a redundant group.
 	if rg.GetName() == DefaultResourceGroupName {
 		return true
 	}
-
-	requiredNodeLabels := rg.GetConfig().GetNodeFilter().GetNodeLabels()
-	if len(requiredNodeLabels) == 0 {
-		return true
-	}
-
 	nodeLabels := nodeInfo.Labels()
-	if len(nodeLabels) == 0 {
-		return false
-	}
-
-	for _, labelPair := range requiredNodeLabels {
+	for _, labelPair := range rg.cfg.GetNodeFilter().GetNodeLabels() {
 		valueInNode, ok := nodeLabels[labelPair.Key]
 		if !ok || valueInNode != labelPair.Value {
 			return false

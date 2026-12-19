@@ -7,6 +7,7 @@ import (
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
+	clientv3 "go.etcd.io/etcd/client/v3"
 
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	streamingresolver "github.com/milvus-io/milvus/internal/util/streamingutil/service/resolver"
@@ -56,11 +57,17 @@ func TestQueryNodePublicationReplayAndUpdates(t *testing.T) {
 	updates <- newQueryNodeVersionedState(2, map[int64]queryNodeSessionInfo{10: {stopping: true}})
 	<-applied
 	require.Empty(t, events, "identical discovery must not republish node facts")
-	updates <- newQueryNodeVersionedState(3, nil)
+	changed := newQueryNodeVersionedState(3, map[int64]queryNodeSessionInfo{10: {stopping: true}})
+	lease := clientv3.LeaseID(55)
+	changed.Sessions()[10].LeaseID = &lease
+	updates <- changed
+	<-applied
+	require.EqualValues(t, 55, (<-events).info.LeaseID, "a new lease requires a new route observation")
+	updates <- newQueryNodeVersionedState(4, nil)
 	<-applied
 	require.Nil(t, (<-events).info)
 	stop()
-	updates <- newQueryNodeVersionedState(4, map[int64]queryNodeSessionInfo{20: {}})
+	updates <- newQueryNodeVersionedState(5, map[int64]queryNodeSessionInfo{20: {}})
 	<-applied
 	require.Empty(t, events)
 }

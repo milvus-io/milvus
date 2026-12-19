@@ -1319,9 +1319,8 @@ func TestResourceManager_CheckNodesInResourceGroup(t *testing.T) {
 	manager.nodeMgr.Remove(1004)
 
 	// Act
-	var offlineNodes []int64
-	manager.CheckNodesInResourceGroup(ctx, func(id int64) { offlineNodes = append(offlineNodes, id) })
-	assert.Equal(t, []int64{1004}, offlineNodes)
+	manager.CheckNodesInResourceGroup(ctx)
+	assert.Empty(t, manager.GetResourceGroupByNodeID(1004))
 
 	// Verify final state: offline node (1004) should be removed
 	finalNodes, err := manager.GetNodes(context.Background(), DefaultResourceGroupName)
@@ -1363,7 +1362,7 @@ func TestResourceManager_CheckNodesInResourceGroup_AllNodesHealthy(t *testing.T)
 	manager.handleNodeUp(ctx, 1002)
 
 	// Act
-	manager.CheckNodesInResourceGroup(ctx, func(id int64) { t.Errorf("unexpected offline node %d", id) })
+	manager.CheckNodesInResourceGroup(ctx)
 
 	// Verify that healthy nodes remain unchanged
 	finalNodes, err := manager.GetNodes(ctx, DefaultResourceGroupName)
@@ -1408,7 +1407,7 @@ func TestResourceManager_CheckNodesInResourceGroup_WithNodeFilter(t *testing.T) 
 		Labels:   map[string]string{"role": "search"},
 	}))
 
-	manager.CheckNodesInResourceGroup(ctx, func(int64) {})
+	manager.CheckNodesInResourceGroup(ctx)
 
 	rg := manager.GetResourceGroup(ctx, "rg_filtered")
 	assert.NotContains(t, rg.GetAllNodes(), int64(1001), "Offline node must be unassigned even when RG uses NodeFilter")

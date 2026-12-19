@@ -5,6 +5,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
 
 // SyncView pairs a query view with its response callback and QueryNode-loss handler.
@@ -29,10 +30,9 @@ type SyncView struct {
 	OnSyncResponse func(resp qviews.QueryViewAtWorkNode) bool
 
 	// OnQueryNodeLost is called when the target QueryNode is declared lost
-	// (detected via service discovery). StreamingNode loss is not a per-view
+	// (confirmed by QueryCoord). StreamingNode loss is not a per-view
 	// event; SN availability is handled by the channel assignment layer.
-	// Pure notification; the ReliableSyncer removes the view from the pending
-	// set after calling this.
+	// The ReliableSyncer detaches pending entries before notifying the caller.
 	OnQueryNodeLost func(qviews.QueryNode)
 }
 
@@ -54,12 +54,12 @@ type SyncGroup struct {
 //	with either:
 //	  (a) The node's real response, OR
 //	  (b) SyncView.OnQueryNodeLost if the target QueryNode is declared lost
-//	      (detected via service discovery).
+//	      (confirmed by QueryCoord).
 //
 // The guarantee is achieved through two mechanisms:
 //  1. Re-push on reconnection: when a stream breaks and is re-established,
 //     all outstanding syncs are re-pushed automatically via ResumableSyncer.
-//  2. QueryNode loss handling: when service discovery reports a QueryNode removal,
+//  2. QueryNode loss handling: when QueryCoord confirms a QueryNode removal,
 //     the node's ResumableSyncer is closed and OnQueryNodeLost() is invoked
 //     for each outstanding entry targeting that QueryNode.
 //
@@ -69,7 +69,7 @@ type SyncGroup struct {
 //   - Delivers views to nodes via per-node ResumableSyncers and routes responses
 //     back via OnSyncResponse callbacks.
 //   - Removes an outstanding entry when OnSyncResponse returns true.
-//   - On QueryNode loss (service discovery), invokes OnQueryNodeLost() for each entry.
+//   - On QueryNode loss (confirmed by QueryCoord), invokes OnQueryNodeLost() for each entry.
 //
 // Thread-safety: All methods are thread-safe.
 type ReliableSyncer interface {
@@ -88,7 +88,7 @@ type ReliableSyncer interface {
 	// Outstanding entry lifecycle:
 	//   - Persists until OnSyncResponse is invoked and returns true.
 	//   - Re-pushed to the node on stream reconnection.
-	//   - On QueryNode loss (service discovery), OnQueryNodeLost() is invoked.
+	//   - On QueryNode loss (confirmed by QueryCoord), OnQueryNodeLost() is invoked.
 	//
 	// Non-blocking: returns after enqueuing. Returns error only if the
 	// ReliableSyncer is closed or ctx is canceled.
@@ -101,18 +101,16 @@ type ReliableSyncer interface {
 	Close() error
 }
 
-// ViewSyncClient provides service discovery and gRPC stream creation for all work node types.
-// Internally routes QueryNodes through the QueryNode manager client and
-// StreamingNodes through the pchannel-level StreamingNode handler client.
+// ViewSyncClient reads the local QC membership and opens gRPC streams.
+// It routes Workers through the QueryNode manager and StreamingNodes through
+// the pchannel-level StreamingNode handler.
 type ViewSyncClient interface {
-	// RegisterNodeChangedNotifier registers a callback that is invoked whenever
-	// node changes may require draining removed QueryNode syncers. The notifier
-	// must be non-blocking.
-	RegisterNodeChangedNotifier(notifier func())
+	// NodeChanges listens to coalesced local membership publications.
+	NodeChanges() *syncutil.VersionedListener
 
-	// IsNodeAlive checks whether the given node is still a valid sync target.
-	// StreamingNode is a pchannel logical target and is always considered alive.
-	IsNodeAlive(ctx context.Context, node qviews.WorkNode) bool
+	// IsNodeLost is a local lookup under the syncer lock. Only a confirmed
+	// QueryNode loss allows draining. Unknown sessions and pchannels return false.
+	IsNodeLost(node qviews.WorkNode) bool
 
 	// OpenSyncStream opens a SyncQueryView bidirectional stream to the given node.
 	OpenSyncStream(ctx context.Context, node qviews.WorkNode) (viewpb.ViewSyncService_SyncQueryViewClient, error)

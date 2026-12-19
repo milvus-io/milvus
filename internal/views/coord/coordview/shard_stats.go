@@ -4,18 +4,19 @@ import (
 	"github.com/milvus-io/milvus/internal/views/qviews"
 )
 
+// SchemaUpView is the newest serving view for one exact read schema.
+type SchemaUpView struct {
+	Version         qviews.QueryViewVersion
+	LoadInfoVersion uint64
+	RequiredNodes   []int64 // Workers with sealed segments in this generation.
+}
+
 // ShardStats is an atomic snapshot of a shard's placement state.
 // Returned by ShardViewManager.Stats for use by Balancer / ShardViewRegistry.
 //
 // The snapshot is taken under the ShardViewManager's mutex, so all fields are
 // consistent with each other: segment placements reflect exactly the views whose
 // state is reported.
-// SchemaUpView is the newest serving view for one exact read schema.
-type SchemaUpView struct {
-	Version         qviews.QueryViewVersion
-	LoadInfoVersion uint64
-}
-
 type ShardStats struct {
 	// MaybeUped records whether this manager has seen or recovered evidence of Up.
 	MaybeUped  bool

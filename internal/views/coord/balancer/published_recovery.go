@@ -2,6 +2,8 @@ package balancer
 
 import (
 	"context"
+	"maps"
+	"slices"
 
 	"github.com/cockroachdb/errors"
 
@@ -88,7 +90,7 @@ func (b *DefaultBalancer) recoverPublishedSchemas(ctx context.Context, p *planni
 			continue
 		}
 		manager := b.viewRegistry.Get(id)
-		if manager == nil || configForShard(b.cache, id) != cfg {
+		if manager == nil {
 			continue
 		}
 		recovery := manager.PublishedRecovery(p.targetSchemaVersion(cfg.CollectionID))
@@ -108,7 +110,16 @@ func (b *DefaultBalancer) recoverPublishedSchemas(ctx context.Context, p *planni
 			err = merr.WrapErrServiceUnavailableMsg("published schema placement for shard %s is not ready", id.String())
 		} else {
 			source := qviews.FromProtoQueryViewVersion(recovery.View.GetMeta().GetVersion())
-			err = manager.AddPublishedRecovery(ctx, allocation.materialize(&retained, id), source)
+			builder := allocation.materialize(&retained, id)
+			retained.bindPlacement(id, builder, slices.Collect(maps.Keys(builder.Assignments())))
+			if !builder.PlacementCurrent() {
+				b.submitShards([]qviews.ShardID{id})
+				continue
+			}
+			err = manager.AddPublishedRecovery(ctx, builder, source)
+			if err != nil && !builder.PlacementCurrent() {
+				b.submitShards([]qviews.ShardID{id})
+			}
 		}
 		if err != nil {
 			result = errors.CombineErrors(result, err)
