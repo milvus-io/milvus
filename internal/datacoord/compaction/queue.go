@@ -102,14 +102,47 @@ type CompactionQueue struct {
 	prioritizer     Prioritizer
 	prioritizerName *string
 	capacity        int
+	itemsByChannel  map[string]map[*Item[ctask.CompactionTask]]struct{}
 }
 
 func NewCompactionQueue(capacity int, prioritizer Prioritizer) *CompactionQueue {
 	return &CompactionQueue{
-		pq:          make(PriorityQueue[ctask.CompactionTask], 0),
-		lock:        lock.RWMutex{},
-		prioritizer: prioritizer,
-		capacity:    capacity,
+		pq:             make(PriorityQueue[ctask.CompactionTask], 0),
+		lock:           lock.RWMutex{},
+		prioritizer:    prioritizer,
+		capacity:       capacity,
+		itemsByChannel: make(map[string]map[*Item[ctask.CompactionTask]]struct{}),
+	}
+}
+
+func (q *CompactionQueue) addToChannelIndexLocked(item *Item[ctask.CompactionTask]) {
+	ch := item.value.GetTaskProto().GetChannel()
+	items, ok := q.itemsByChannel[ch]
+	if !ok {
+		items = make(map[*Item[ctask.CompactionTask]]struct{})
+		q.itemsByChannel[ch] = items
+	}
+	items[item] = struct{}{}
+}
+
+func (q *CompactionQueue) removeFromChannelIndexLocked(item *Item[ctask.CompactionTask]) {
+	if q.itemsByChannel == nil {
+		return
+	}
+	ch := item.value.GetTaskProto().GetChannel()
+	if items, ok := q.itemsByChannel[ch]; ok {
+		delete(items, item)
+		if len(items) == 0 {
+			delete(q.itemsByChannel, ch)
+		}
+	}
+}
+
+func (q *CompactionQueue) rebuildChannelIndexLocked() {
+	q.itemsByChannel = make(map[string]map[*Item[ctask.CompactionTask]]struct{})
+	for i, item := range q.pq {
+		item.index = i
+		q.addToChannelIndexLocked(item)
 	}
 }
 
@@ -119,8 +152,13 @@ func (q *CompactionQueue) Enqueue(t ctask.CompactionTask) error {
 	if q.capacity > 0 && len(q.pq) >= q.capacity {
 		return errFull
 	}
+	if q.itemsByChannel == nil {
+		q.rebuildChannelIndexLocked()
+	}
 
-	heap.Push(&q.pq, &Item[ctask.CompactionTask]{value: t, priority: q.prioritizer(t)})
+	item := &Item[ctask.CompactionTask]{value: t, priority: q.prioritizer(t)}
+	heap.Push(&q.pq, item)
+	q.addToChannelIndexLocked(item)
 	return nil
 }
 
@@ -133,6 +171,7 @@ func (q *CompactionQueue) Dequeue() (ctask.CompactionTask, error) {
 	}
 
 	item := heap.Pop(&q.pq).(*Item[ctask.CompactionTask])
+	q.removeFromChannelIndexLocked(item)
 	return item.value, nil
 }
 
@@ -169,11 +208,85 @@ func (q *CompactionQueue) updatePrioritizerLocked(prioritizer Prioritizer) {
 func (q *CompactionQueue) RemoveAll(predicate func(ctask.CompactionTask) bool) {
 	q.lock.Lock()
 	defer q.lock.Unlock()
-	f := lo.Filter[*Item[ctask.CompactionTask]](q.pq, func(i1 *Item[ctask.CompactionTask], _ int) bool {
-		return !predicate(i1.value)
-	})
-	q.pq = f
+	if len(q.pq) == 0 {
+		return
+	}
+	writeIdx := 0
+	for i, item := range q.pq {
+		if predicate(item.value) {
+			q.removeFromChannelIndexLocked(item)
+			item.index = -1
+			continue
+		}
+		if writeIdx != i {
+			q.pq[writeIdx] = item
+			item.index = writeIdx
+		}
+		writeIdx++
+	}
+	if writeIdx == len(q.pq) {
+		return
+	}
+	for i := writeIdx; i < len(q.pq); i++ {
+		q.pq[i] = nil
+	}
+	q.pq = q.pq[:writeIdx]
 	heap.Init(&q.pq)
+}
+
+func (q *CompactionQueue) removeByChannel(channel string) []ctask.CompactionTask {
+	q.lock.RLock()
+	needWriteLock := (q.itemsByChannel == nil && len(q.pq) > 0) ||
+		len(q.itemsByChannel[channel]) > 0
+	q.lock.RUnlock()
+	if !needWriteLock {
+		return nil
+	}
+
+	q.lock.Lock()
+	defer q.lock.Unlock()
+	if q.itemsByChannel == nil {
+		if len(q.pq) == 0 {
+			return nil
+		}
+		q.rebuildChannelIndexLocked()
+	}
+	items, ok := q.itemsByChannel[channel]
+	if !ok || len(items) == 0 {
+		return nil
+	}
+	delete(q.itemsByChannel, channel)
+
+	removed := make([]ctask.CompactionTask, 0, len(items))
+	if len(items)*4 >= len(q.pq) {
+		// Bulk removal: compact in-place and re-heapify once in O(N).
+		writeIdx := 0
+		for i, item := range q.pq {
+			if _, drop := items[item]; drop {
+				removed = append(removed, item.value)
+				item.index = -1
+				continue
+			}
+			if writeIdx != i {
+				q.pq[writeIdx] = item
+				item.index = writeIdx
+			}
+			writeIdx++
+		}
+		for i := writeIdx; i < len(q.pq); i++ {
+			q.pq[i] = nil
+		}
+		q.pq = q.pq[:writeIdx]
+		heap.Init(&q.pq)
+		return removed
+	}
+
+	// Sparse removal: remove each matched item directly in O(k log N).
+	for item := range items {
+		removed = append(removed, item.value)
+		heap.Remove(&q.pq, item.index)
+	}
+	return removed
 }
 
 // ForEach calls f on each item in the queue.
