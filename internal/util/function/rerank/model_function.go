@@ -40,6 +40,7 @@ const (
 	aliProviderName         string = "ali"
 	zillizProviderName      string = "zilliz"
 	huggingFaceProviderName string = "huggingface"
+	assetFeedProviderName   string = "assetfeed"
 )
 
 func parseMaxBatch(maxBatch string) (int, error) {
@@ -127,6 +128,8 @@ func NewModelProvider(params []*commonpb.KeyValuePair, extraInfo *models.ModelEx
 				return newZillizProvider(params, conf, extraInfo)
 			case huggingFaceProviderName:
 				return newHuggingFaceProvider(params, conf, credentials, extraInfo)
+			case assetFeedProviderName:
+				return newAssetFeedProvider(params, conf, credentials, extraInfo)
 			default:
 				return nil, merr.WrapErrParameterInvalidMsg("unknown rerank model provider:%s", param.Value)
 			}
