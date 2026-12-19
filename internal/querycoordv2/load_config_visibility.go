@@ -22,6 +22,7 @@ import (
 	"github.com/samber/lo"
 
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
+	"github.com/milvus-io/milvus/internal/querycoordv2/utils"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/proxypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -40,9 +41,14 @@ func (s *Server) tryPromoteReadyLoadConfigReplicas(ctx context.Context) {
 	// across all collections are ready.
 	byResourceGroup := lo.GroupBy(replicas, (*meta.Replica).GetResourceGroup)
 	replicaIDs := make([]typeutil.UniqueID, 0, len(replicas))
+	checkers := make(map[int64]*utils.SegmentDataChecker)
 	for _, group := range byResourceGroup {
 		if lo.EveryBy(group, func(replica *meta.Replica) bool {
-			return s.checkReplicaServiceable(ctx, replica) == nil
+			id := replica.GetCollectionID()
+			if checkers[id] == nil {
+				checkers[id] = utils.NewSegmentDataChecker(s.dist)
+			}
+			return s.checkReplicaServiceable(ctx, replica, checkers[id]) == nil
 		}) {
 			for _, replica := range group {
 				replicaIDs = append(replicaIDs, replica.GetID())

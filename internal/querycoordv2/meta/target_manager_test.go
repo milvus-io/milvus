@@ -278,7 +278,18 @@ func (suite *TargetManagerSuite) TestRemovePartitionFromNextTarget() {
 	suite.assertSegments(suite.getAllSegment(collectionID, suite.partitions[collectionID]), suite.mgr.GetSealedSegmentsByCollection(ctx, collectionID, CurrentTarget))
 	suite.assertChannels(suite.channels[collectionID], suite.mgr.GetDmChannelsByCollection(ctx, collectionID, CurrentTarget))
 
+	current := suite.mgr.current.getCollectionTarget(collectionID)
+	before := suite.mgr.next.getCollectionTarget(collectionID)
 	suite.mgr.RemovePartitionFromNextTarget(ctx, collectionID, 100)
+	after := suite.mgr.next.getCollectionTarget(collectionID)
+	for name, channel := range after.dmChannels {
+		suite.NotSame(before.dmChannels[name], channel)
+		suite.Equal(after.version, channel.RequiredTargetVersion)
+		suite.Equal(current.version, before.dmChannels[name].RequiredTargetVersion)
+		suite.Equal(current.version, current.dmChannels[name].RequiredTargetVersion)
+	}
+	suite.True(before.partitions.Contain(100))
+	suite.False(after.partitions.Contain(100))
 	suite.assertSegments([]int64{3, 4}, suite.mgr.GetSealedSegmentsByCollection(ctx, collectionID, NextTarget))
 	suite.assertChannels(suite.channels[collectionID], suite.mgr.GetDmChannelsByCollection(ctx, collectionID, NextTarget))
 	suite.assertSegments(suite.getAllSegment(collectionID, suite.partitions[collectionID]), suite.mgr.GetSealedSegmentsByCollection(ctx, collectionID, CurrentTarget))
@@ -953,4 +964,86 @@ func BenchmarkTargetManager(b *testing.B) {
 
 func TestTargetManager(t *testing.T) {
 	suite.Run(t, new(TargetManagerSuite))
+}
+
+func TestRequiredTargetVersions(t *testing.T) {
+	newTarget := func(version int64, segments ...*datapb.SegmentInfo) *CollectionTarget {
+		target := NewCollectionTarget(lo.KeyBy(segments, (*datapb.SegmentInfo).GetID), map[string]*DmChannel{
+			"a": DmChannelFromVChannel(&datapb.VchannelInfo{ChannelName: "a", CollectionID: 1}),
+			"b": DmChannelFromVChannel(&datapb.VchannelInfo{ChannelName: "b", CollectionID: 1}),
+		}, []int64{1})
+		target.version = version
+		return target
+	}
+	segment := &datapb.SegmentInfo{ID: 1, PartitionID: 1, InsertChannel: "a", NumOfRows: 5, DataVersion: 2}
+	first := newTarget(10, segment)
+	first.setRequiredTargetVersions(nil)
+	same := newTarget(20, segment)
+	same.setRequiredTargetVersions(first)
+	assert.EqualValues(t, 10, same.dmChannels["a"].RequiredTargetVersion)
+	for _, next := range []*CollectionTarget{
+		newTarget(30),
+		newTarget(30, &datapb.SegmentInfo{ID: 1, InsertChannel: "a", NumOfRows: 5, DataVersion: 3}),
+		newTarget(30, &datapb.SegmentInfo{ID: 1, InsertChannel: "a", NumOfRows: 5, DataVersion: 2, ManifestPath: "new"}),
+		newTarget(30, &datapb.SegmentInfo{ID: 2, InsertChannel: "a", NumOfRows: 5, DataVersion: 2}),
+	} {
+		next.setRequiredTargetVersions(same)
+		assert.EqualValues(t, 30, next.dmChannels["a"].RequiredTargetVersion)
+		assert.EqualValues(t, 10, next.dmChannels["b"].RequiredTargetVersion)
+	}
+	recovered := FromPbCollectionTarget(same.toPbMsg())
+	assert.True(t, recovered.dmChannels["a"].LacksSegmentVersions)
+	assert.False(t, recovered.dmChannels["b"].LacksSegmentVersions)
+	assert.EqualValues(t, 20, recovered.dmChannels["b"].RequiredTargetVersion)
+	fresh := newTarget(40, segment)
+	fresh.setRequiredTargetVersions(recovered)
+	assert.False(t, fresh.dmChannels["a"].LacksSegmentVersions)
+	assert.EqualValues(t, 40, fresh.dmChannels["a"].RequiredTargetVersion)
+	assert.EqualValues(t, 20, fresh.dmChannels["b"].RequiredTargetVersion)
+	repeated := newTarget(50, segment)
+	repeated.setRequiredTargetVersions(fresh)
+	assert.EqualValues(t, 20, repeated.dmChannels["b"].RequiredTargetVersion)
+}
+
+func TestRequiredTargetVersionsForPartitionsAndDrops(t *testing.T) {
+	pull := func(current *CollectionTarget, version int64, partitions, dropped []int64) *CollectionTarget {
+		target := NewCollectionTarget(nil, map[string]*DmChannel{
+			"a": DmChannelFromVChannel(&datapb.VchannelInfo{ChannelName: "a", DroppedSegmentIds: dropped}),
+			"b": DmChannelFromVChannel(&datapb.VchannelInfo{ChannelName: "b"}),
+		}, partitions)
+		target.version = version
+		target.setRequiredTargetVersions(current)
+		return target
+	}
+	current := pull(nil, 10, []int64{1, 2}, []int64{3, 4})
+	for _, partitions := range [][]int64{{1}, {1, 2, 3}, {1, 3}} {
+		next := pull(current, 20, partitions, []int64{3, 4})
+		assert.EqualValues(t, 20, next.dmChannels["a"].RequiredTargetVersion)
+		assert.EqualValues(t, 20, next.dmChannels["b"].RequiredTargetVersion)
+	}
+	for _, dropped := range [][]int64{{4, 3}, {3}, nil} {
+		next := pull(current, 20, []int64{2, 1}, dropped)
+		assert.EqualValues(t, 10, next.dmChannels["a"].RequiredTargetVersion)
+	}
+	changed := pull(current, 30, []int64{1, 2}, []int64{3, 4, 5})
+	repeated := pull(changed, 40, []int64{1, 2}, []int64{5, 4, 3})
+	for _, target := range []*CollectionTarget{changed, repeated} {
+		assert.EqualValues(t, 30, target.dmChannels["a"].RequiredTargetVersion)
+		assert.EqualValues(t, 10, target.dmChannels["b"].RequiredTargetVersion)
+	}
+
+	// Releasing a partition only present in NextTarget restores the current scope.
+	mgr := NewTargetManager(nil, nil)
+	mgr.current.updateCollectionTarget(1, current)
+	next := pull(current, 50, []int64{1, 2, 3}, []int64{3, 4})
+	mgr.next.updateCollectionTarget(1, next)
+	mgr.RemovePartitionFromNextTarget(context.Background(), 1, 3)
+	assert.EqualValues(t, 10, mgr.next.getCollectionTarget(1).dmChannels["a"].RequiredTargetVersion)
+	assert.EqualValues(t, 50, next.dmChannels["a"].RequiredTargetVersion)
+
+	mgr.RemovePartition(context.Background(), 1, 2)
+	updated := mgr.current.getCollectionTarget(1)
+	assert.Equal(t, updated.version, updated.dmChannels["a"].RequiredTargetVersion)
+	assert.Equal(t, updated.version, mgr.next.getCollectionTarget(1).dmChannels["a"].RequiredTargetVersion)
+	assert.EqualValues(t, 10, current.dmChannels["a"].RequiredTargetVersion)
 }

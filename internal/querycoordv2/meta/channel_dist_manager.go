@@ -151,6 +151,10 @@ type DmChannel struct {
 	Node    int64
 	Version int64
 	View    *LeaderView
+	// Persisted targets omit manifest paths and data versions.
+	LacksSegmentVersions bool
+	// Version required to acknowledge partitions, dropped segments and sealed data.
+	RequiredTargetVersion int64
 }
 
 func DmChannelFromVChannel(channel *datapb.VchannelInfo) *DmChannel {
@@ -161,9 +165,11 @@ func DmChannelFromVChannel(channel *datapb.VchannelInfo) *DmChannel {
 
 func (channel *DmChannel) Clone() *DmChannel {
 	return &DmChannel{
-		VchannelInfo: proto.Clone(channel.VchannelInfo).(*datapb.VchannelInfo),
-		Node:         channel.Node,
-		Version:      channel.Version,
+		VchannelInfo:          proto.Clone(channel.VchannelInfo).(*datapb.VchannelInfo),
+		LacksSegmentVersions:  channel.LacksSegmentVersions,
+		RequiredTargetVersion: channel.RequiredTargetVersion,
+		Node:                  channel.Node,
+		Version:               channel.Version,
 		View: &LeaderView{
 			ID:           channel.View.ID,
 			CollectionID: channel.View.CollectionID,
