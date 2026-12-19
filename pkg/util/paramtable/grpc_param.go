@@ -741,7 +741,14 @@ type InternalTLSConfig struct {
 	InternalTLSServerKeyPath ParamItem `refreshable:"false"`
 	InternalTLSCaPemPath     ParamItem `refreshable:"false"`
 	InternalTLSSNI           ParamItem `refreshable:"false"`
+	InternalTLSServerMode    ParamItem `refreshable:"false"`
 }
+
+const (
+	InternalTLSServerModeTLS   = "tls"
+	InternalTLSServerModePlain = "plain"
+	InternalTLSServerModeMixed = "mixed"
+)
 
 func (p *InternalTLSConfig) Init(base *BaseTable) {
 	p.InternalTLSEnabled = ParamItem{
@@ -785,6 +792,24 @@ func (p *InternalTLSConfig) Init(base *BaseTable) {
 		Doc:         "The server name indication (SNI) for internal TLS, should be the same as the name provided by the certificates ref: https://en.wikipedia.org/wiki/Server_Name_Indication",
 	}
 	p.InternalTLSSNI.Init(base.mgr)
+
+	p.InternalTLSServerMode = ParamItem{
+		Key:     "internaltls.serverMode",
+		Version: "3.1.0",
+		Export:  true,
+		Doc:     "Protocol accepted by internal grpc servers: tls, plain or mixed. Defaults to tls when common.security.internaltlsEnabled is true, plain otherwise. Use mixed to switch internal TLS on or off with rolling restarts",
+	}
+	p.InternalTLSServerMode.Init(base.mgr)
+}
+
+func (p *InternalTLSConfig) GetServerMode() string {
+	if serverMode := p.InternalTLSServerMode.GetValue(); serverMode != "" {
+		return serverMode
+	}
+	if p.InternalTLSEnabled.GetAsBool() {
+		return InternalTLSServerModeTLS
+	}
+	return InternalTLSServerModePlain
 }
 
 func (p *InternalTLSConfig) GetClientCreds(ctx context.Context) (credentials.TransportCredentials, error) {
