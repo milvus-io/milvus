@@ -1438,3 +1438,15 @@ message PreparingWALHandoffResponse {
 message WALHandoffCatchupResponse {}
 
 message SealWALHandoffResponse {}
+
+// CachedIdempotencyResult is local to a StreamingNode WAL lifetime. Hot windows
+// and Pebble share this representation; WAL and Summary carry the original data.
+message CachedIdempotencyResult {
+    common.MessageID id = 1;
+    common.MessageID last_confirmed_id = 2;
+    reserved 4 to 7; // Previously used for consecutive ranges in the local cache.
+    oneof result {
+        messages.IdempotentInsertResult insert_result = 3;
+        bytes snappy_insert_result = 8; // Snappy block containing the serialized insert_result.
+    }
+}

@@ -445,14 +445,11 @@ Orphan scanning retains its independent periodic schedule and conservative
 global reader/publication checks. There is no startup sweep; repeated owner
 lifetimes shorter than its interval may starve orphan collection by design.
 
-Idempotency protection shares recovery's durable selection: walk newest chunks
-within `streaming.idempotency.ttlPerPChannel`, charging encoded Insert/Idempotency
-sections against `streaming.idempotency.maxSizePerPChannel`, including the whole
-budget-crossing chunk. If TTL-valid history does not fill the budget, protect all
-valid history without padding with expired records. Pending/sealed records cannot
-reduce the durable protection requirement. Default 24h Summary retention already
-covers the default 1h idempotency TTL; independent protection also handles longer
-idempotency TTL settings. Serialized capacity is not live cache memory usage.
+Idempotency protects every durable keyed chunk with an unexpired commit.
+Prefix GC stops at the oldest such chunk. Pending and sealed writes cannot
+replace this durable evidence. The hot-window size only governs placement
+after recovery. A live TTL change applies at the next GC decision.
+
 Transform records required by retained DataViews cannot be discarded to meet a
 budget. The active L0 materializer consumes retained WAL handles, so it does not
 need Summary objects until materialization completes. Its output/metadata and
@@ -587,35 +584,14 @@ unit, not independent dedup entries for its uncommitted bodies.
 
 `ReadIdempotencyEntries` and `ReadIdempotencyEntriesOfVChannels` select entries
 by vchannel and TimeTick across retained chunks and in-memory records. The
-general APIs return the full requested range. Startup uses
-`ReadIdempotencySnapshots`: it captures pending, sealed and durable records at
-one boundary and plans a newest chunk suffix before I/O. Manifest TimeTicks
-apply `streaming.idempotency.ttlPerPChannel`; the sum of Insert and Idempotency
-section lengths charges `maxSizePerPChannel`, including one whole boundary
-chunk. Pending keyed facts consume their encoded bytes; keyless pending facts
-are skipped. Sealed sections consume the equivalent complete section lengths.
-Only wholly keyless sections are skipped: a mixed section charges both keyed
-and keyless insert facts and their aligned annotations, although only keyed
-facts enter the recovered window. This can shorten the recovered keyed history
-relative to the live window or an unsealed tail, even within the TTL; a retry
-outside that suffix may append again. Repeated keys do not reduce planned encoded
-cost, and no `bestEffortMinCountPerVChannel` reservation expands the suffix.
-
-Selected chunks are read oldest first in bounded batches of four through the
-shared cache. Ordered post-load admission promotes newer chunks even when reads
-finish out of order, without downloading their acquired payloads again. Each
-section is decoded once by this reader and each VChannel/key retains its newest
-result. `ReadIdempotencyRecovery` preserves chunk boundaries and per-section
-TimeTick order through the handoff. Replaced key slots are removed rather than
-updated in place, then compacted without sorting. The per-VChannel compatibility
-view shares the same Record/result objects; `ReadIdempotencySnapshots` remains
-its map-based wrapper. Startup consumes the ordered view by a chunk-local merge,
-not by collecting and sorting all records again. The live window still enforces
-its own record-byte budget. WALSummary
-does not persist access refreshes, window membership or a per-key eviction
-cursor. It does keep runtime consumer frontiers where retention safety requires
-them, as for L0Materializer. DDL does not invalidate executed-request history;
-replicated writes do not contribute foreign keys to the local dedup view.
+general APIs return the full requested range. At the recovery barrier,
+`RangeIdempotencyRecovery` captures pending, sealed and durable records at
+one boundary. It selects all indexed sections that can contain an unexpired
+key, reads durable chunks oldest first in batches of up to four and passes
+individual records to the window as sections are decoded. Sealed and pending
+records complete the stream. The newest committed version of a key supplies
+the response. Recovery propagates read, decode and spill errors before opening
+the WAL. DDL preserves this executed-request history.
 
 The observer stages every committed Insert, including keyless and replicated
 writes. A transaction contributes one insert fact at its commit TimeTick when
@@ -627,7 +603,7 @@ mixed keyed/keyless sections retain positional alignment.
 Insert facts contain WAL positions and TimeTicks, plus primary keys and row
 offsets when an existing local header result supplies them. Observation does not
 decode Insert bodies to extract keys or store vector payloads. Replicated writes
-retain local positions with an empty key and no source-cluster result. If a
+retain their local WAL positions and the valid source key and result so a native retry after promotion can receive the first PKs and offsets. If a
 transaction result cannot be reconstructed, keep the insert fact without a dedup
 identity rather than restoring an incomplete duplicate response.
 
@@ -1032,31 +1008,11 @@ protocol remains TODO in §9; local locking is not distributed exclusion.
 RecoveryStorage supplies ordered observation and scheduler lifetime, combines
 AckTracker completion with `LastAcked`, and runs Summary backlog checks
 independently of Tracker stalls and catalog retries.
-At the startup RecoveryBarrier, RecoveryStorage populates
-`RecoverySnapshot.SummarySnapshots` from a manifest-planned newest suffix within
-the PChannel idempotency TTL and encoded-section budget, including one whole
-boundary chunk. Pending, sealed and durable state are captured under the
-manager lock, with a local read pin held through all downloads and decoding.
-Replay-staged facts participate without waiting for uploads. The read is
-independent of the WAL checkpoint and does not enumerate every VChannel.
-
-The chunk list is fixed before object I/O, then read oldest to newest in batches
-of at most four parallel cache reads. Every batch joins before the next begins;
-on failure its remaining readers are cancelled and joined before releasing the
-pin. Ordered cache promotion keeps newer selected chunks resident for subsequent
-TransformLog reads even if old downloads finish last. Sections are decoded
-without building and sorting a full-chunk candidate list. Repeated keys keep
-the newest commit, without extending the selected suffix after deduplication.
-The startup snapshot carries ordered chunk/section groups as well as its
-compatible VChannel map. The interceptor merges only the current chunk's sorted
-sections, using reusable cursors and cached comparison keys, and inserts directly
-into the live window. Snapshot construction and ordered window restoration do
-not perform full-record sorting; the unordered-map fallback remains available
-for other callers. Empty/sparse obsolete sections release their old arrays.
-Original commit age is retained; process-local refreshes and per-VChannel soft
-counts are not recovered. Required read/decode failures fail WAL open instead
-of admitting a partial window. The final live cache applies its record-byte
-budget before writes begin; serialized selection is not a hard transfer/RSS cap.
+At the startup RecoveryBarrier, RecoveryStorage streams all TTL-valid committed
+keys into the WAL's prepared idempotency window, including replay beyond the last
+published chunk. A read pin protects selected objects. Bounded concurrent reads
+and ordered cache promotion are shared with snapshot readers. Recovery finishes
+before the interceptor accepts appends. See [Idempotency](#51-idempotency).
 
 `ReadTransform` captures durable indexes, sealed records, pending records and
 readable coverage under the same lock. It returns caller-owned whole entries,
@@ -1292,7 +1248,7 @@ Key source files, relative to the repository root:
 - `internal/streamingnode/server/wal/walsummary/{manager,async}.go`: observation,
   sealing, scheduling, confirmation and consumer reads.
 - `internal/streamingnode/server/wal/walsummary/idempotency_recovery.go`:
-  PChannel-budgeted startup selection; `idempotency_recovery_test.go` covers the
+  TTL-based startup streaming and bounded snapshot selection; `idempotency_recovery_test.go` covers the
   read boundary and payload fetch behavior.
 - `internal/streamingnode/server/wal/walsummary/{store,recover,gc}.go`: object
   format, manifest discovery, recovery and local garbage collection.

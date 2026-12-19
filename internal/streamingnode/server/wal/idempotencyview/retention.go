@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
 
 // RetentionConfig is shared by startup selection and the live PChannel cache.
@@ -30,15 +31,32 @@ type RetentionConfig struct {
 	MinCount int
 }
 
+// Cutoff returns the last TimeTick whose physical millisecond is expired.
+func Cutoff(now time.Time, ttl time.Duration) uint64 {
+	if ttl > 0 {
+		t := now.Add(-ttl)
+		if t.UnixMilli() >= 0 {
+			return tsoutil.ComposeTSByTime(t.Truncate(time.Millisecond).Add(time.Millisecond)) - 1
+		}
+	}
+	return 0
+}
+
+// CurrentTTL is shared by live lookups, expiry, recovery and Summary GC.
+func CurrentTTL() time.Duration {
+	ttl := paramtable.Get().StreamingCfg.IdempotencyTTLPerPChannel.GetAsDurationByParse()
+	if ttl <= 0 {
+		return time.Minute
+	}
+	return ttl
+}
+
 func LoadRetentionConfig() RetentionConfig {
 	params := &paramtable.Get().StreamingCfg
-	ttl := params.IdempotencyTTLPerPChannel.GetAsDurationByParse()
-	if ttl <= 0 {
-		ttl = time.Hour
-	}
+	ttl := CurrentTTL()
 	maxSize := int(params.IdempotencyMaxSizePerPChannel.GetAsSize())
 	if maxSize <= 0 {
-		maxSize = 256 * 1024 * 1024
+		maxSize = 64 * 1024 * 1024
 	}
 	return RetentionConfig{
 		TTL: ttl, MaxSize: maxSize,

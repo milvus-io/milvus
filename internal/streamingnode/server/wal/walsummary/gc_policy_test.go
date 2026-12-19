@@ -65,7 +65,7 @@ func TestGCPreservesIdempotencyRecovery(t *testing.T) {
 		budget   int
 		retained int
 	}{
-		{"whole budget boundary", 24 * time.Hour, 1, 1},
+		{"unexpired history exceeds the hot budget", 24 * time.Hour, 1, 3},
 		{"all valid when budget is not filled", 24 * time.Hour, 1 << 20, 3},
 		{"expired history does not pad capacity", 4 * time.Hour, 1 << 20, 1},
 		{"TTL boundary excluded", 3 * time.Hour, 1 << 20, 0},
@@ -81,15 +81,23 @@ func TestGCPreservesIdempotencyRecovery(t *testing.T) {
 			require.NoError(t, drainSummary(ctx, m))
 			m.cfg.MaxRetentionBytes = 0
 			m.cfg.MaxRetentionDuration = time.Hour
-			m.cfg.IdempotencyRetention = idempotencyview.RetentionConfig{TTL: tc.ttl, MaxSize: tc.budget}
-			before, err := m.ReadIdempotencyRecovery(ctx, m.cfg.IdempotencyRetention, now)
-			require.NoError(t, err)
+			if tc.budget > 0 {
+				m.cfg.IdempotencyTTL = func() time.Duration { return tc.ttl }
+			}
+			read := func(reader *Manager) []uint64 {
+				var ticks []uint64
+				if tc.budget > 0 {
+					require.NoError(t, reader.RangeIdempotencyRecovery(ctx, now, tc.ttl, func(_ string, r *idempotencyview.Record) error { ticks = append(ticks, r.SourceTimeTick); return nil }))
+				}
+				return ticks
+			}
+			before := read(m)
+
 			require.NoError(t, gcSummary(ctx, m))
 			require.Len(t, m.Manifest().Chunks, tc.retained)
 			successor := newTestManager(t, nextTermStore(store), 0)
 			require.NoError(t, successor.Restore(ctx))
-			after, err := successor.ReadIdempotencyRecovery(ctx, m.cfg.IdempotencyRetention, now)
-			require.NoError(t, err)
+			after := read(successor)
 			require.Equal(t, before, after, "GC must preserve the same durable recovery result across restart")
 		})
 	}
@@ -105,11 +113,11 @@ func TestGCHotRecordsDoNotReleaseDurableRecoveryHistory(t *testing.T) {
 	require.NoError(t, drainSummary(ctx, m))
 	m.cfg.MaxRetentionBytes = 0
 	m.cfg.MaxRetentionDuration = time.Hour
-	m.cfg.IdempotencyRetention = idempotencyview.RetentionConfig{TTL: 24 * time.Hour, MaxSize: 1}
+	m.cfg.IdempotencyTTL = func() time.Duration { return 24 * time.Hour }
 	stageChunk(t, m, tsoutil.ComposeTSByTime(now.Add(-30*time.Minute))) // sealed, not uploaded
 	finalized := false
 	observeKeyedInsert(t, m, "v1", tsoutil.ComposeTSByTime(now), &finalized)
-	require.Len(t, m.computeRetentionLocked(now), 1, "only oldest durable chunk can be retired")
+	require.Empty(t, m.computeRetentionLocked(now), "all unexpired durable keyed chunks remain recoverable")
 }
 
 func TestGCTimersAndCancellation(t *testing.T) {
@@ -218,7 +226,7 @@ func TestOrphanAgeBoundary(t *testing.T) {
 	require.False(t, orphanOldEnough(cutoff, cutoff))
 	require.False(t, orphanOldEnough(cutoff.Add(time.Nanosecond), cutoff))
 	require.True(t, orphanOldEnough(cutoff.Add(-time.Nanosecond), cutoff))
-	require.Zero(t, idempotencyCutoff(time.Unix(0, 0), time.Hour))
+	require.Zero(t, idempotencyview.Cutoff(time.Unix(0, 0), time.Hour))
 }
 
 func TestGCBatchRetriesAndTerminalState(t *testing.T) {
