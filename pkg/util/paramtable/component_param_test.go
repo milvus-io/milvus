@@ -2863,3 +2863,25 @@ func TestLoadSequenceQueueEnabled(t *testing.T) {
 	require.NoError(t, pt.Remove(item.Key))
 	assert.True(t, item.GetAsBool())
 }
+
+func TestWALReplicaReadAheadBuffer(t *testing.T) {
+	base := NewBaseTable(SkipRemote(true))
+	t.Cleanup(base.mgr.Close)
+	params := &ComponentParam{}
+	params.Init(base)
+	cfg := &params.StreamingCfg
+	for _, tc := range []struct {
+		item *ParamItem
+		name string
+		mb   int64
+	}{
+		{&cfg.WALReplicaReadAheadBufferMemoryCapacity, "memoryCapacity", 64},
+		{&cfg.WALReplicaReadAheadBufferDiskCapacity, "diskCapacity", 16 * 1024},
+		{&cfg.WALReplicaReadAheadBufferDiskSegmentSize, "diskSegmentSize", 64},
+	} {
+		require.Equal(t, "streaming.walReplica.readAheadBuffer."+tc.name, tc.item.Key)
+		require.Equal(t, tc.mb<<20, tc.item.GetAsSize())
+		require.NoError(t, params.Save(tc.item.Key, "0"))
+		require.Zero(t, tc.item.GetAsSize())
+	}
+}
