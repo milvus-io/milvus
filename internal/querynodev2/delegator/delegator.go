@@ -89,7 +89,9 @@ type ShardDelegator interface {
 	SyncPartitionStats(ctx context.Context, partVersions map[int64]int64)
 	GetPartitionStatsVersions(ctx context.Context) map[int64]int64
 	Search(ctx context.Context, req *querypb.SearchRequest) ([]*internalpb.SearchResults, error)
+	SearchReduceStream(ctx context.Context, req *querypb.SearchRequest, chunkBytes int32, send func(*internalpb.SearchResults) error) error
 	Query(ctx context.Context, req *querypb.QueryRequest) ([]*internalpb.RetrieveResults, error)
+	QueryReduceStream(ctx context.Context, req *querypb.QueryRequest, chunkBytes int32, send func(*internalpb.RetrieveResults) error) error
 	QueryStream(ctx context.Context, req *querypb.QueryRequest, srv streamrpc.QueryStreamServer) error
 	GetStatistics(ctx context.Context, req *querypb.GetStatisticsRequest) ([]*internalpb.GetStatisticsResponse, error)
 	UpdateSchema(ctx context.Context, sch *schemapb.CollectionSchema, schemaBarrierTs uint64) error
@@ -545,12 +547,18 @@ func (sd *shardDelegator) executeSearchSubTasks(
 	sealed []SnapshotItem,
 	growing []SegmentEntry,
 	sealedRowCount map[int64]int64,
+	chunkBytes int32,
+	send func(*internalpb.SearchResults) error,
 ) ([]*internalpb.SearchResults, error) {
 	log := sd.getLogger(ctx)
 	tasks, err := organizeSubTask(ctx, req, sealed, growing, sd, true, sd.modifySearchRequest)
 	if err != nil {
 		mlog.Warn(ctx, "Search organizeSubTask failed", mlog.Err(err))
 		return nil, err
+	}
+	if chunkBytes > 0 && !req.GetFilterOnly() &&
+		paramtable.Get().QueryNodeCfg.PartialResultRequiredDataRatio.GetAsFloat() >= 1 {
+		return sd.reduceSearchStreams(ctx, req, chunkBytes, tasks, send)
 	}
 
 	// executeSubTasks only evaluates coverage after a task fails. Build the
@@ -585,7 +593,7 @@ func (sd *shardDelegator) executeSearchSubTasks(
 }
 
 // Search preforms search operation on shard.
-func (sd *shardDelegator) search(ctx context.Context, req *querypb.SearchRequest, sealed []SnapshotItem, growing []SegmentEntry, sealedRowCount map[int64]int64) ([]*internalpb.SearchResults, error) {
+func (sd *shardDelegator) search(ctx context.Context, req *querypb.SearchRequest, sealed []SnapshotItem, growing []SegmentEntry, sealedRowCount map[int64]int64, chunkBytes int32, send func(*internalpb.SearchResults) error) ([]*internalpb.SearchResults, error) {
 	log := sd.getLogger(ctx)
 	if req.Req.IgnoreGrowing {
 		growing = []SegmentEntry{}
@@ -637,7 +645,7 @@ func (sd *shardDelegator) search(ctx context.Context, req *querypb.SearchRequest
 	)
 
 	if optimizers.ShouldUseTwoStageSearch(req, effectiveSegmentNum) {
-		results, fallback, err := sd.twoStageSearch(ctx, req, sealed, growing, sealedRowCount)
+		results, fallback, err := sd.twoStageSearch(ctx, req, sealed, growing, sealedRowCount, chunkBytes, send)
 		if err != nil {
 			return nil, err
 		}
@@ -655,7 +663,7 @@ func (sd *shardDelegator) search(ctx context.Context, req *querypb.SearchRequest
 		mlog.Warn(ctx, "failed to optimize search params", mlog.Err(err))
 		return nil, err
 	}
-	return sd.executeSearchSubTasks(ctx, req, sealed, growing, sealedRowCount)
+	return sd.executeSearchSubTasks(ctx, req, sealed, growing, sealedRowCount, chunkBytes, send)
 }
 
 // getVectorFieldDim returns the dimension of the vector field with the given field ID.
@@ -674,6 +682,10 @@ func (sd *shardDelegator) getVectorFieldDim(fieldID int64) int64 {
 
 // Search preforms search operation on shard.
 func (sd *shardDelegator) Search(ctx context.Context, req *querypb.SearchRequest) ([]*internalpb.SearchResults, error) {
+	return sd.searchWithSnapshot(ctx, req, 0, nil)
+}
+
+func (sd *shardDelegator) searchWithSnapshot(ctx context.Context, req *querypb.SearchRequest, chunkBytes int32, send func(*internalpb.SearchResults) error) ([]*internalpb.SearchResults, error) {
 	log := sd.getLogger(ctx)
 	if err := sd.lifetime.Add(sd.IsWorking); err != nil {
 		return nil, err
@@ -696,6 +708,9 @@ func (sd *shardDelegator) Search(ctx context.Context, req *querypb.SearchRequest
 	)
 
 	partialResultRequiredDataRatio := paramtable.Get().QueryNodeCfg.PartialResultRequiredDataRatio.GetAsFloat()
+	if partialResultRequiredDataRatio < 1 {
+		chunkBytes = 0
+	}
 	// wait tsafe
 	waitTr := timerecord.NewTimeRecorder("wait tSafe")
 	var tSafe uint64
@@ -729,7 +744,30 @@ func (sd *shardDelegator) Search(ctx context.Context, req *querypb.SearchRequest
 	defer sd.distribution.Unpin(version)
 
 	if req.GetReq().GetIsAdvanced() {
+		var cancel context.CancelCauseFunc
+		if chunkBytes > 0 {
+			// The vchannel fails as a unit. Join sibling sub-searches before
+			// releasing their shared pinned snapshot.
+			ctx, cancel = context.WithCancelCause(ctx)
+			defer cancel(nil)
+		}
 		futures := make([]*conc.Future[*internalpb.SearchResults], len(req.GetReq().GetSubReqs()))
+		var sendHybrid func(*internalpb.SearchResults) error
+		if send != nil {
+			// Batch Hybrid Search never streams (send == nil); skip allocating the
+			// mutex and wrapper closure when not streaming. On the streaming path,
+			// all sub-searches share this pin and gRPC stream, so serialize only
+			// Send, never worker Recv: a blocked A must not delay a ready B's EOF.
+			var sendMu sync.Mutex
+			sendHybrid = func(chunk *internalpb.SearchResults) error {
+				sendMu.Lock()
+				defer sendMu.Unlock()
+				if err := context.Cause(ctx); err != nil {
+					return err
+				}
+				return send(chunk)
+			}
+		}
 		for index, subReq := range req.GetReq().GetSubReqs() {
 			newRequest := &internalpb.SearchRequest{
 				Base:                    req.GetReq().GetBase(),
@@ -763,7 +801,14 @@ func (sd *shardDelegator) Search(ctx context.Context, req *querypb.SearchRequest
 				PkFilter:                common.PkFilterNoPkFilter, // hybrid search sub-requests rarely have PK predicates, skip unmarshal
 				SearchType:              subReq.GetSearchType(),
 			}
-			future := conc.Go(func() (*internalpb.SearchResults, error) {
+			future := conc.Go(func() (_ *internalpb.SearchResults, err error) {
+				if cancel != nil {
+					defer func() {
+						if err != nil {
+							cancel(err)
+						}
+					}()
+				}
 				searchReq := &querypb.SearchRequest{
 					Req:             newRequest,
 					DmlChannels:     req.GetDmlChannels(),
@@ -776,7 +821,10 @@ func (sd *shardDelegator) Search(ctx context.Context, req *querypb.SearchRequest
 				}
 				searchReq.Req.CollectionTtlTimestamps = req.GetReq().GetCollectionTtlTimestamps()
 				subSealed, subGrowing := filterSegmentsByPartition(sealed, growing, subReq.GetPartitionIDs())
-				results, err := sd.search(ctx, searchReq, subSealed, subGrowing, sealedRowCount)
+				if sendHybrid != nil {
+					return sd.streamHybridSubSearch(ctx, index, searchReq, subSealed, subGrowing, sealedRowCount, chunkBytes, sendHybrid)
+				}
+				results, err := sd.search(ctx, searchReq, subSealed, subGrowing, sealedRowCount, chunkBytes, nil)
 				if err != nil {
 					return nil, err
 				}
@@ -790,8 +838,16 @@ func (sd *shardDelegator) Search(ctx context.Context, req *querypb.SearchRequest
 			futures[index] = future
 		}
 
-		err = conc.AwaitAll(futures...)
+		if cancel != nil {
+			// Wait for canceled workers too, before the deferred Unpin.
+			err = conc.BlockOnAll(futures...)
+		} else {
+			err = conc.AwaitAll(futures...)
+		}
 		if err != nil {
+			if cancel != nil {
+				return nil, context.Cause(ctx)
+			}
 			return nil, err
 		}
 		results := make([]*internalpb.SearchResults, len(futures))
@@ -804,10 +860,21 @@ func (sd *shardDelegator) Search(ctx context.Context, req *querypb.SearchRequest
 			}
 			results[i] = result
 		}
+		if send != nil {
+			// Only metadata remains here. Send it once after every sub-search
+			// finishes; waiting for it before the first Chunk would couple A to B.
+			summary, err := segments.ReduceAdvancedSearchResults(ctx, results)
+			if err != nil {
+				return nil, err
+			}
+			summary.SubResults = nil
+			summary.Status = merr.Success()
+			return nil, send(summary)
+		}
 		return results, nil
 	}
 
-	results, err := sd.search(ctx, req, sealed, growing, sealedRowCount)
+	results, err := sd.search(ctx, req, sealed, growing, sealedRowCount, chunkBytes, send)
 	if err != nil {
 		mlog.Warn(ctx, "delegator common search failed", mlog.Err(err))
 		return nil, err
@@ -902,6 +969,10 @@ func (sd *shardDelegator) QueryStream(ctx context.Context, req *querypb.QueryReq
 
 // Query performs query operation on shard.
 func (sd *shardDelegator) Query(ctx context.Context, req *querypb.QueryRequest) ([]*internalpb.RetrieveResults, error) {
+	return sd.queryWithSnapshot(ctx, req, 0, nil)
+}
+
+func (sd *shardDelegator) queryWithSnapshot(ctx context.Context, req *querypb.QueryRequest, chunkBytes int32, send func(*internalpb.RetrieveResults) error) ([]*internalpb.RetrieveResults, error) {
 	log := sd.getLogger(ctx)
 	if err := sd.lifetime.Add(sd.IsWorking); err != nil {
 		return nil, err
@@ -980,6 +1051,10 @@ func (sd *shardDelegator) Query(ctx context.Context, req *querypb.QueryRequest) 
 	if err != nil {
 		mlog.Warn(ctx, "query organizeSubTask failed", mlog.Err(err))
 		return nil, err
+	}
+
+	if chunkBytes > 0 {
+		return sd.reduceQueryStreams(ctx, req, chunkBytes, tasks, send)
 	}
 
 	results, err := executeSubTasks(ctx, tasks, NewRowCountBasedEvaluator(sealedRowCount), func(ctx context.Context, req *querypb.QueryRequest, worker cluster.Worker) (*internalpb.RetrieveResults, error) {
