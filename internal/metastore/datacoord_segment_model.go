@@ -322,6 +322,49 @@ func DropSegment(ctx context.Context, c GenericCatalog, seg *datapb.SegmentInfo)
 	}))
 }
 
+// DropSegments removes the binlogs and records of segments in two phases:
+// every binlog subtree first, then the exact segment records. A failure in
+// either phase is retryable, including after some bounded batches commit, and
+// exact record deletes never affect sibling IDs that share a prefix.
+func DropSegments(ctx context.Context, c GenericCatalog, segments []*datapb.SegmentInfo) error {
+	if len(segments) == 0 {
+		return nil
+	}
+	subtrees := make([]UpdateAction, 0, len(binlogKinds)*len(segments))
+	drops := make([]UpdateAction, 0, len(segments))
+	seen := make(map[[3]int64]struct{}, len(segments))
+	for _, seg := range segments {
+		if seg == nil {
+			continue
+		}
+		key := [3]int64{seg.GetCollectionID(), seg.GetPartitionID(), seg.GetID()}
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		prefix := segmentPrefix(seg)
+		for _, kind := range binlogKinds {
+			subtrees = append(subtrees, dropSubtree(kind.t, prefix...))
+		}
+		drops = append(drops, drop(&datapb.SegmentInfo{
+			ID: seg.GetID(), CollectionID: seg.GetCollectionID(), PartitionID: seg.GetPartitionID(),
+		}))
+	}
+	if len(drops) == 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := c.Update(ctx, subtrees...); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.Update(ctx, drops...)
+}
+
 // ListSegments returns the segments of collectionID with their binlogs.
 // Text index log paths are rebuilt under rootPath, the chunk manager root.
 func ListSegments(ctx context.Context, c GenericCatalog, collectionID int64, rootPath string) ([]*datapb.SegmentInfo, error) {
