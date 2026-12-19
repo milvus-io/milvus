@@ -5,12 +5,15 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/reduce"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
@@ -445,6 +448,57 @@ func (s *SearchReduceUtilTestSuite) TestReduceMaxSimMetricsComparison() {
 		// Scores are negated back for negatively related metrics
 		s.Equal([]float32{1, 2, 3, 4}, results.Results.GetScores(),
 			"metric %s: Scores should be distances in ascending order", metricType)
+	}
+}
+
+func decodeResultHistogram(t *testing.T, label string) *dto.Histogram {
+	t.Helper()
+	hist := metrics.ProxyDecodeResultLatency.WithLabelValues(paramtable.GetStringNodeID(), label).(prometheus.Metric)
+	var sample dto.Metric
+	require.NoError(t, hist.Write(&sample))
+	return sample.GetHistogram()
+}
+
+func TestSearchDecodeBatchLatency(t *testing.T) {
+	paramtable.Init()
+	data := &schemapb.SearchResultData{
+		NumQueries: 1, TopK: 1, Topks: []int64{1}, Scores: []float32{1},
+		Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{10}}}},
+	}
+	blob, err := proto.Marshal(data)
+	require.NoError(t, err)
+	encoded := &internalpb.SearchResults{SlicedBlob: blob}
+	decoded := &internalpb.SearchResults{ResultData: data, SlicedBlob: blob}
+	mixed := []*internalpb.SearchResults{decoded, encoded, encoded}
+	for _, tc := range []struct {
+		name        string
+		batch       []*internalpb.SearchResults
+		hybrid      bool
+		wantSamples uint64
+		wantErr     bool
+	}{
+		{name: "search", batch: mixed, wantSamples: 1},
+		{name: "hybrid sub-search", batch: mixed, hybrid: true, wantSamples: 1},
+		{name: "already decoded", batch: []*internalpb.SearchResults{decoded, {}}},
+		{name: "empty"},
+		{name: "failed decode", batch: []*internalpb.SearchResults{encoded, {SlicedBlob: []byte{0xff}}}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := decodeResultHistogram(t, metrics.SearchLabel)
+			hybridCount := decodeResultHistogram(t, metrics.HybridSearchLabel).GetSampleCount()
+			_, err := reduceResults(t.Context(), tc.batch, 1, 1, 0, "IP", schemapb.DataType_Int64, nil, tc.hybrid, false, 0, nil, false)
+			if tc.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			after := decodeResultHistogram(t, metrics.SearchLabel)
+			require.Equal(t, before.GetSampleCount()+tc.wantSamples, after.GetSampleCount())
+			if tc.wantSamples > 0 {
+				require.Greater(t, after.GetSampleSum(), before.GetSampleSum())
+			}
+			require.Equal(t, hybridCount, decodeResultHistogram(t, metrics.HybridSearchLabel).GetSampleCount())
+		})
 	}
 }
 
