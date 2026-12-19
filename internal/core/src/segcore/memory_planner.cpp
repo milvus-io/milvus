@@ -66,20 +66,20 @@ PositiveBytes(int64_t bytes, int64_t fallback) {
 
 }  // namespace
 
-size_t
-MmapWriteScratchBytes(const std::unordered_map<FieldId, FieldMeta>& fields,
-                      int64_t max_rows) {
-    // All fields of one cell retain their offset tables until mmap release.
-    size_t bytes = ChunkWritePlan::kMaxBufferBytes;
+MmapWriteScratch
+GetMmapWriteScratch(const std::unordered_map<FieldId, FieldMeta>& fields) {
+    MmapWriteScratch scratch{ChunkWritePlan::kMaxBufferBytes};
     for (const auto& [id, field] : fields) {
         if (field.get_data_type() == DataType::VECTOR_ARRAY) {
             const size_t words = field.is_element_nullable() ? 3 : 2;
-            bytes += (words * max_rows + 1) * sizeof(uint32_t);
+            scratch.fixed += sizeof(uint32_t);
+            scratch.per_row += words * sizeof(uint32_t);
         } else if (field.get_data_type() == DataType::VECTOR_SPARSE_U32_F32) {
-            bytes += (max_rows + 1) * sizeof(uint64_t);
+            scratch.fixed += sizeof(uint64_t);
+            scratch.per_row += sizeof(uint64_t);
         }
     }
-    return bytes;
+    return scratch;
 }
 
 int64_t
@@ -116,21 +116,30 @@ FieldDataReadWindowBytes() {
                          kDefaultFieldDataReadWindowBytes);
 }
 
-namespace {
-
-size_t
-CellLoadingOverheadBytes(const CellSpec& cell) {
-    auto loading_overhead_size = cell.loading_overhead_size > 0
-                                     ? cell.loading_overhead_size
-                                     : cell.memory_size;
-    AssertInfo(loading_overhead_size > 0,
-               "[StorageV2] Cell loading overhead size must be positive, "
-               "cid={}, got {}, memory_size={}",
-               cell.cid,
-               loading_overhead_size,
-               cell.memory_size);
-    return static_cast<size_t>(loading_overhead_size);
+CellBatchSizer::Charge
+CellBatchSizer::Add(const CellSpec& cell) {
+    const size_t overhead = cell.loading_overhead_size > 0
+                                ? cell.loading_overhead_size
+                                : cell.memory_size;
+    const auto peak = std::max(peak_scratch_, cell.write_scratch_bytes);
+    auto charge = SaturatingAdd(overhead, peak - peak_scratch_);
+    // Async windows split on input bytes. Sync batches split on transient bytes.
+    const bool start =
+        cell.file_idx != file_ || cell.local_rg_offset != end_ ||
+        (async_ ? static_cast<size_t>(cell.memory_size) : charge) > remaining_;
+    if (start) {
+        remaining_ = limit_;
+        charge = SaturatingAdd(overhead, cell.write_scratch_bytes);
+    }
+    peak_scratch_ = start ? cell.write_scratch_bytes : peak;
+    remaining_ -= std::min(
+        remaining_, async_ ? static_cast<size_t>(cell.memory_size) : charge);
+    file_ = cell.file_idx;
+    end_ = cell.local_rg_offset + cell.rg_count;
+    return {start, charge};
 }
+
+namespace {
 
 int64_t
 BatchReaderMemoryLimit(int64_t batch_loaded_memory_bytes,
@@ -380,8 +389,7 @@ LoadWithStrategy(const std::vector<std::string>& remote_files,
 
 std::vector<CellLoadBatch>
 PlanCellLoadBatches(std::vector<CellSpec> cell_specs,
-                    const int64_t memory_limit,
-                    size_t finalization_scratch_bytes) {
+                    const int64_t memory_limit) {
     if (cell_specs.empty()) {
         return {};
     }
@@ -408,26 +416,22 @@ PlanCellLoadBatches(std::vector<CellSpec> cell_specs,
         static_cast<size_t>(std::max<int64_t>(memory_limit, 1));
     std::vector<CellLoadBatch> batches;
     CellLoadBatch current{};
-    CellBatchSizer sizer(batch_limit_bytes, finalization_scratch_bytes);
+    CellBatchSizer sizer(batch_limit_bytes);
 
     for (const auto& spec : cell_specs) {
-        const auto cell_loading_overhead_bytes = CellLoadingOverheadBytes(spec);
-        if (sizer.StartsBatch(spec, cell_loading_overhead_bytes) &&
-            !current.cells.empty()) {
+        const auto [start, charge] = sizer.Add(spec);
+        if (start && !current.cells.empty()) {
             batches.push_back(std::move(current));
             current = {};
         }
         if (current.cells.empty()) {
             current.file_idx = spec.file_idx;
             current.rg_offset = spec.local_rg_offset;
-            current.rg_count = 0;
-            current.batch_loaded_memory_bytes = 0;
-            current.batch_loading_overhead_bytes = finalization_scratch_bytes;
         }
         current.rg_count += spec.rg_count;
         current.batch_loaded_memory_bytes += spec.memory_size;
-        current.batch_loading_overhead_bytes = SaturatingAdd(
-            current.batch_loading_overhead_bytes, cell_loading_overhead_bytes);
+        current.batch_loading_overhead_bytes =
+            SaturatingAdd(current.batch_loading_overhead_bytes, charge);
         current.cells.push_back(spec);
     }
     if (!current.cells.empty()) {
@@ -492,11 +496,9 @@ LoadCellBatchesAsync(OpContext* op_ctx,
                      BatchReaderFactory reader_factory,
                      int64_t memory_limit,
                      proto::common::LoadPriority priority,
-                     CellFinalizeFunc finalize_cell,
-                     size_t finalization_scratch_bytes) {
+                     CellFinalizeFunc finalize_cell) {
     const auto cell_count = cell_specs.size();
-    auto batches = PlanCellLoadBatches(
-        std::move(cell_specs), memory_limit, finalization_scratch_bytes);
+    auto batches = PlanCellLoadBatches(std::move(cell_specs), memory_limit);
     if (batches.empty()) {
         co_return std::vector<LoadedCellBatch>{};
     }

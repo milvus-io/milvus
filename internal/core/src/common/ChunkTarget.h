@@ -140,6 +140,7 @@ class MmapChunkTarget : public ChunkTarget {
 
  private:
     friend class ArrayChunkWriter;
+    friend class ChunkBitmap;
 
     MmapChunkTarget(std::string file_path,
                     bool populate,
