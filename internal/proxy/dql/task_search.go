@@ -139,6 +139,7 @@ type SearchTask struct {
 	sched           *scheduler.TaskScheduler
 	viewQueryClient queryclient.Client
 	queryViewPlans  []queryclient.ShardPlan
+	physicalHits    *queryclient.SearchHitMaterialization
 	queryChannelsTs map[string]Timestamp
 	queryInfos      []*planpb.QueryInfo
 	relatedDataSize int64
@@ -977,7 +978,7 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 			plan.OutputFieldIds = allFieldIDs.Collect()
 			plan.DynamicFields = t.userDynamicFields
 		}
-		t.retainRerankDynamicFields(plan)
+		plan.DynamicFields = rerankDynamicFields(plan.DynamicFields, t.rerankMeta)
 		plan.QuerynodeFunctionChains = querynodeFunctionChains
 
 		internalSubReq.SerializedExprPlan, filterPlanSize, err = MarshalPlanWithMembershipFilterSizeLimit(plan, filterPlanSize)
@@ -1337,7 +1338,7 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 			}
 		}
 	}
-	t.retainRerankDynamicFields(plan)
+	plan.DynamicFields = rerankDynamicFields(plan.DynamicFields, t.rerankMeta)
 	plan.QuerynodeFunctionChains = querynodeFunctionChains
 
 	// Propagate agg-path overrides into queryInfo BEFORE plan serialization so
@@ -1450,24 +1451,21 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 	return nil
 }
 
-// retainRerankDynamicFields keeps hidden L2 inputs in the materialized dynamic
+// rerankDynamicFields keeps hidden L2 inputs in the materialized dynamic
 // root for ordinary Search and each Hybrid sub-search. Empty DynamicFields
 // already fetches the whole root; userOutputFields still owns client projection.
-func (t *SearchTask) retainRerankDynamicFields(plan *planpb.PlanNode) {
-	if len(plan.DynamicFields) == 0 || t.rerankMeta == nil {
-		return
+func rerankDynamicFields(dynamic []string, meta rerankMeta) []string {
+	if len(dynamic) == 0 || meta == nil || meta.GetInputPlan() == nil {
+		return dynamic
 	}
-	inputPlan := t.rerankMeta.GetInputPlan()
-	if inputPlan == nil {
-		return
-	}
-	fields := typeutil.NewSet[string](plan.DynamicFields...)
+	inputPlan := meta.GetInputPlan()
+	fields := typeutil.NewSet[string](dynamic...)
 	for _, input := range inputPlan.Inputs {
 		if input.FieldName == common.MetaFieldName && len(input.NestedPath) > 0 {
 			fields.Insert(input.NestedPath[0])
 		}
 	}
-	plan.DynamicFields = fields.Collect()
+	return fields.Collect()
 }
 
 // convertPlaceholderIfNeeded converts fp32 vectors to fp16/bf16 if the target field uses lower precision.
@@ -1655,6 +1653,7 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 			AllowStreaming:         enableReduceStream,
 			ReduceStreamChunkBytes: reduceStreamChunkBytes,
 			RetryErrors:            retryErrors,
+			ReturnHitLocations:     t.needRequery && t.aggCtx == nil,
 		})
 		if err != nil {
 			if enableReduceStream && ctx.Err() != nil {
@@ -1669,6 +1668,7 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 		if result == nil {
 			return merr.WrapErrServiceInternalMsg("QueryView Search returned a nil result")
 		}
+		t.physicalHits = result.Hits
 		if result.Stream == nil && result.SubStreams == nil {
 			for _, searchResult := range result.Results {
 				t.resultBuf.Insert(searchResult)
@@ -1861,7 +1861,7 @@ func appendFinalSearchChunk(
 
 			if fieldIndexComputer != nil {
 				fieldIndexes := fieldIndexComputer.Compute(rowIndex)
-				appendedSize += typeutil.AppendFieldData(output.FieldsData, chunk.GetFieldsData(), rowIndex, fieldIndexes...)
+				appendedSize += queryclient.AppendSearchFields(output.FieldsData, chunk.GetFieldsData(), rowIndex, fieldIndexes...)
 			}
 			if groupIndexComputer != nil {
 				// A Chunk with no nulls may omit validity; keep it aligned across Chunks.
@@ -1936,6 +1936,7 @@ func (t *SearchTask) consumeSearchResultStream(
 		Scores:     make([]float32, 0, request.GetNq()*limit),
 		Topks:      make([]int64, request.GetNq()),
 	}
+	var tags queryclient.HitRowTags
 	seenPerQuery := make([]int64, request.GetNq())
 	var resultSize int64
 	for {
@@ -1954,6 +1955,13 @@ func (t *SearchTask) consumeSearchResultStream(
 		if chunk.GetMetricType() != "" {
 			scoreInfo = newSearchScoreInfo(chunk.GetMetricType(), scoreInfo.Rewritten)
 		}
+		var restore func()
+		if t.physicalHits != nil {
+			restore, recvErr = tags.Attach(chunk.ResultData, chunk.HitLocations)
+			if recvErr != nil {
+				return nil, scoreInfo, recvErr
+			}
+		}
 		appendedSize, appendErr := appendFinalSearchChunk(
 			data,
 			chunk.GetResultData(),
@@ -1963,6 +1971,9 @@ func (t *SearchTask) consumeSearchResultStream(
 			scoreInfo,
 			preserveCandidates,
 		)
+		if restore != nil {
+			restore()
+		}
 		if appendErr != nil {
 			return nil, scoreInfo, appendErr
 		}
@@ -1987,6 +1998,11 @@ func (t *SearchTask) consumeSearchResultStream(
 		var err error
 		data, err = regroupFinalSearchResult(data, groupByFieldIDs)
 		if err != nil {
+			return nil, scoreInfo, err
+		}
+	}
+	if t.physicalHits != nil {
+		if err := t.physicalHits.Capture(data, &tags); err != nil {
 			return nil, scoreInfo, err
 		}
 	}

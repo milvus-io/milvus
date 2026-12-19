@@ -41,6 +41,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/chain/types"
 	"github.com/milvus-io/milvus/internal/util/function/highlight"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -325,17 +326,13 @@ func (s *SearchPipelineSuite) TestSearchReduceOp() {
 	}
 	data := genTestSearchResultData(nq, topk, schemapb.DataType_Int64, "intField", 102, false)
 	op := searchReduceOperator{
-		false,
-		context.Background(),
-		pk,
-		nq,
-		topk,
-		0,
-		1,
-		[]int64{1},
-		[]*planpb.QueryInfo{{}},
-		nil,
-		false,
+		traceCtx:           context.Background(),
+		primaryFieldSchema: pk,
+		nq:                 nq,
+		topK:               topk,
+		collectionID:       1,
+		partitionIDs:       []int64{1},
+		queryInfos:         []*planpb.QueryInfo{{}},
 	}
 	_, err := op.run(context.Background(), s.span, []*internalpb.SearchResults{data})
 	s.NoError(err)
@@ -370,14 +367,12 @@ func (s *SearchPipelineSuite) TestHybridSearchReduceOp() {
 	}
 
 	op := hybridSearchReduceOperator{
-		nil,
-		context.Background(),
-		subReqs,
-		pk,
-		1,
-		[]int64{1},
-		[]*planpb.QueryInfo{{}, {}},
-		nil,
+		traceCtx:           context.Background(),
+		subReqs:            subReqs,
+		primaryFieldSchema: pk,
+		collectionID:       1,
+		partitionIDs:       []int64{1},
+		queryInfos:         []*planpb.QueryInfo{{}, {}},
 	}
 	_, err := op.run(context.Background(), s.span, []*internalpb.SearchResults{data1, data2})
 	s.NoError(err)
@@ -417,17 +412,14 @@ func (s *SearchPipelineSuite) TestRerankOp() {
 	offset := int64(0)
 
 	reduceOp := searchReduceOperator{
-		false,
-		context.Background(),
-		schema.Fields[0],
-		nq,
-		topk,
-		offset,
-		1,
-		[]int64{1},
-		[]*planpb.QueryInfo{{}},
-		nil,
-		false,
+		traceCtx:           context.Background(),
+		primaryFieldSchema: schema.Fields[0],
+		nq:                 nq,
+		topK:               topk,
+		offset:             offset,
+		collectionID:       1,
+		partitionIDs:       []int64{1},
+		queryInfos:         []*planpb.QueryInfo{{}},
 	}
 
 	data := genTestSearchResultData(nq, topk, schemapb.DataType_Int64, "ts", 103, false)
@@ -557,17 +549,13 @@ func (s *SearchPipelineSuite) TestRerankOpWithFunctionChainMeta() {
 	limit := int64(3)
 
 	reduceOp := searchReduceOperator{
-		false,
-		context.Background(),
-		schema.Fields[0],
-		nq,
-		topk,
-		0,
-		1,
-		[]int64{1},
-		[]*planpb.QueryInfo{{}},
-		nil,
-		false,
+		traceCtx:           context.Background(),
+		primaryFieldSchema: schema.Fields[0],
+		nq:                 nq,
+		topK:               topk,
+		collectionID:       1,
+		partitionIDs:       []int64{1},
+		queryInfos:         []*planpb.QueryInfo{{}},
 	}
 
 	data := genTestSearchResultData(nq, topk, schemapb.DataType_Int64, "ts", 101, false)
@@ -8827,4 +8815,146 @@ func TestElementCollapseSumEligibilityUsesOriginalMetric(t *testing.T) {
 			}
 		}
 	}
+}
+
+type offsetTestReader struct {
+	err  error
+	rows *internalpb.SearchHitLocations
+}
+
+func (r *offsetTestReader) Read(_ context.Context, rows *internalpb.SearchHitLocations, fields []int64, _ []string) ([]*schemapb.FieldData, error) {
+	r.rows = rows
+	if r.err != nil {
+		return nil, r.err
+	}
+	values := rows.SegmentOffsets
+	return []*schemapb.FieldData{{
+		FieldId: fields[0], FieldName: "v", Type: schemapb.DataType_Int64,
+		Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+			Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: values}},
+		}},
+	}}, nil
+}
+
+func TestSearchHitPipelineUsesSelectedRows(t *testing.T) {
+	paramtable.Init()
+	reader := &offsetTestReader{}
+	task := &SearchTask{
+		ctx: t.Context(), SearchRequest: &internalpb.SearchRequest{Base: &commonpb.MsgBase{}, Nq: 2, Topk: 2, Offset: 1},
+		request: &milvuspb.SearchRequest{}, schema: mustNewSchemaInfo(&schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: 101, Name: "v", DataType: schemapb.DataType_Int64},
+		}}), queryInfos: []*planpb.QueryInfo{{}}, needRequery: true,
+		translatedOutputFields: []string{"v"}, physicalHits: queryclient.NewSearchHitMaterialization(reader),
+	}
+	pipeline, err := newSearchPipeline(task)
+	require.NoError(t, err)
+	data := &schemapb.SearchResultData{
+		NumQueries: 2, TopK: 2, Topks: []int64{2, 2}, Ids: testSearchResultIDs(8, 7, 9, 7), Scores: []float32{3, 2, 4, 1},
+	}
+	input := &internalpb.SearchResults{MetricType: "IP", ResultData: data, HitLocations: &internalpb.SearchHitLocations{
+		RowProofs: [][]byte{{1}, {2}, {3}, {4}}, SegmentIds: []int64{1, 1, 1, 1}, SegmentOffsets: []int64{0, 17, 20, 37},
+	}}
+	result, _, err := pipeline.Run(t.Context(), trace.SpanFromContext(t.Context()), []*internalpb.SearchResults{input}, segcore.StorageCost{})
+	require.NoError(t, err)
+	require.Equal(t, []int64{7, 7}, result.Results.Ids.GetIntId().Data)
+	require.Len(t, result.Results.FieldsData, 1)
+	require.Equal(t, int64(101), result.Results.FieldsData[0].FieldId)
+	require.Equal(t, []int64{17, 37}, result.Results.FieldsData[0].GetScalars().GetLongData().Data)
+	require.Empty(t, input.ResultData.FieldsData)
+}
+
+func TestSearchHitHybridRequiresCompleteEvidence(t *testing.T) {
+	op := &requeryOperator{hits: queryclient.NewSearchHitMaterialization(&offsetTestReader{})}
+	data := &schemapb.SearchResultData{Ids: testSearchResultIDs(7), Topks: []int64{1}, Scores: []float32{1}}
+	var tags queryclient.HitRowTags
+	_, err := tags.Attach(data, nil)
+	require.NoError(t, err)
+	require.NoError(t, op.hits.Capture(data, &tags))
+	_, err = op.run(t.Context(), trace.SpanFromContext(t.Context()), testSearchResultIDs(7), segcore.StorageCost{})
+	require.Error(t, err)
+	require.ErrorIs(t, err, merr.ErrQueryViewNotReady)
+}
+
+func TestSearchHitCollapseKeepsScoreContributors(t *testing.T) {
+	reader := &offsetTestReader{}
+	m := queryclient.NewSearchHitMaterialization(reader)
+	data := &schemapb.SearchResultData{NumQueries: 1, Topks: []int64{3}, Ids: testSearchResultIDs(7, 7, 7), Scores: []float32{3, 1, 2}, ElementIndices: &schemapb.LongArray{Data: []int64{0, 1, 2}}}
+	loc := &internalpb.SearchHitLocations{RowProofs: [][]byte{{1}, {2}, {3}}, SegmentIds: []int64{1, 2, 1}, SegmentOffsets: []int64{7, 9, 7}}
+	tags := &queryclient.HitRowTags{}
+	_, err := tags.Attach(data, loc)
+	require.NoError(t, err)
+	require.NoError(t, m.Capture(data, tags))
+	op := &elementBestCollapseOperator{hits: m, configs: []elementCollapseConfig{{Strategy: elementCollapseTopKSum, TopK: 2}}}
+	result, err := op.run(t.Context(), trace.SpanFromContext(t.Context()), []*milvuspb.SearchResults{{Results: data}}, []searchScoreInfo{newSearchScoreInfo("IP", false)})
+	require.NoError(t, err)
+	collapsed := result[0].([]*milvuspb.SearchResults)
+	projection := &searchHitProjection{materialization: m, fields: []int64{101}}
+	_, err = projection.read(t.Context(), collapsed)
+	require.NoError(t, err)
+	require.Equal(t, []float32{5, 1}, collapsed[0].Results.Scores)
+	require.Equal(t, []int64{7, 7}, collapsed[0].Results.Ids.GetIntId().Data)
+	require.Equal(t, []int64{7, 9}, reader.rows.SegmentOffsets)
+}
+
+func TestSearchHitHybridFusesPhysicalRows(t *testing.T) {
+	t.Run("duplicate PK", func(t *testing.T) { testSearchHitHybridFusesPhysicalRows(t, false) })
+	t.Run("expired view", func(t *testing.T) { testSearchHitHybridFusesPhysicalRows(t, true) })
+}
+
+func testSearchHitHybridFusesPhysicalRows(t *testing.T, loseView bool) {
+	paramtable.Init()
+	first := &offsetTestReader{}
+	if loseView {
+		first.err = merr.ErrQueryViewNotReady
+	}
+	legacy := &fakeLegacyQueryClient{maxRetries: 2}
+	legacy.search = func(attempt int) (*queryclient.LegacySearchResult, error) {
+		var subs []*internalpb.SubSearchResults
+		for i := 0; i < 3; i++ {
+			offset := int64(44)
+			if i == 2 {
+				offset++
+			}
+			subs = append(subs, &internalpb.SubSearchResults{
+				ReqIndex: int64(i), MetricType: "IP", NumQueries: 1, TopK: 1,
+				ResultData:   &schemapb.SearchResultData{NumQueries: 1, TopK: 1, Topks: []int64{1}, Ids: testSearchResultIDs(5), Scores: []float32{1}},
+				HitLocations: &internalpb.SearchHitLocations{RowProofs: [][]byte{{byte(attempt), byte(i)}}, SegmentIds: []int64{3}, SegmentOffsets: []int64{offset}},
+			})
+		}
+		reader := first
+		return &queryclient.LegacySearchResult{Hits: queryclient.NewSearchHitMaterialization(reader), Results: []*internalpb.SearchResults{{IsAdvanced: true, SubResults: subs}}}, nil
+	}
+	task := newQueryViewSearchTask(t, legacy, 1)
+	task.ctx = t.Context()
+	task.IsAdvanced = true
+	task.needRequery = true
+	task.request.SubReqs = []*milvuspb.SubSearchRequest{{}, {}, {}}
+	task.SubReqs = []*internalpb.SubSearchRequest{{Nq: 1, Topk: 1}, {Nq: 1, Topk: 1}, {Nq: 1, Topk: 1}}
+	task.rankParams = &rankParams{limit: 2, roundDecimal: -1}
+	task.rerankMeta = &legacyRerankMeta{legacyParams: []*commonpb.KeyValuePair{{Key: "strategy", Value: "rrf"}, {Key: "params", Value: "{}"}}}
+	task.schema = mustNewSchemaInfo(&schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "v", DataType: schemapb.DataType_Int64},
+	}})
+	task.queryInfos = []*planpb.QueryInfo{{}, {}, {}}
+	task.translatedOutputFields = []string{"v"}
+	require.NoError(t, task.executeByQueryView(t.Context()))
+	err := task.PostExecute(t.Context())
+	require.Equal(t, 1, legacy.searchCalled)
+	require.Zero(t, legacy.queryCalled)
+	if loseView {
+		require.ErrorIs(t, err, merr.ErrQueryViewNotReady)
+		return
+	}
+	require.NoError(t, err)
+	require.Equal(t, []int64{5, 5}, task.result.Results.Ids.GetIntId().Data)
+	require.InDeltaSlice(t, []float32{2.0 / 61, 1.0 / 61}, task.result.Results.Scores, 1e-6)
+	require.Equal(t, []int64{44, 45}, task.result.Results.FieldsData[0].GetScalars().GetLongData().Data)
+}
+
+func TestSearchHitProjectionRequiresSource(t *testing.T) {
+	op := &organizeOperator{traceCtx: t.Context()}
+	_, err := op.run(t.Context(), trace.SpanFromContext(t.Context()), &searchHitProjection{}, testSearchResultIDs(7))
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
 }

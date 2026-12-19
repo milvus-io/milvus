@@ -399,7 +399,7 @@ func (s *MergeHelperTestSuite) TestSortAndExtractResultsDescending() {
 		{intID: 3}: {inputIdx: 1, rowIdx: 0},
 	}
 
-	scores, locs := sortAndExtractResults(idScores, idLocs, true)
+	scores, locs := sortAndExtractResults(idScores, idLocs, true, nil)
 	s.Equal(3, len(scores))
 	// Descending: 0.9, 0.7, 0.5
 	s.InDelta(0.9, float64(scores[0]), 1e-6)
@@ -418,7 +418,7 @@ func (s *MergeHelperTestSuite) TestSortAndExtractResultsAscending() {
 		{intID: 2}: {inputIdx: 0, rowIdx: 1},
 	}
 
-	scores, locs := sortAndExtractResults(idScores, idLocs, false)
+	scores, locs := sortAndExtractResults(idScores, idLocs, false, nil)
 	s.InDelta(0.5, float64(scores[0]), 1e-6)
 	s.InDelta(0.9, float64(scores[1]), 1e-6)
 	s.Equal([]idLocation{{inputIdx: 0, rowIdx: 0}, {inputIdx: 0, rowIdx: 1}}, locs)
@@ -437,7 +437,7 @@ func (s *MergeHelperTestSuite) TestSortAndExtractResultsTieBreaking() {
 		{intID: 2}: {inputIdx: 0, rowIdx: 1},
 	}
 
-	_, locs := sortAndExtractResults(idScores, idLocs, true)
+	_, locs := sortAndExtractResults(idScores, idLocs, true, nil)
 	s.Equal([]idLocation{{inputIdx: 0, rowIdx: 0}, {inputIdx: 0, rowIdx: 1}, {inputIdx: 0, rowIdx: 2}}, locs)
 }
 
@@ -2893,6 +2893,61 @@ func TestMergeRewrittenNormalizationIgnoresOriginalMetric(t *testing.T) {
 				}
 				require.InDeltaSlice(t, want, result.Scores, 1e-6)
 			}
+		})
+	}
+}
+
+func TestMergePhysicalRowsAcrossQueriesAndElements(t *testing.T) {
+	pool := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer pool.AssertSize(t, 0)
+	frame := func(segments, elements []int64, scores []float32) *DataFrame {
+		data := &schemapb.SearchResultData{
+			NumQueries: 2, Topks: []int64{2, 1}, Scores: scores, ElementIndices: &schemapb.LongArray{Data: elements},
+			Ids: &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: []string{"copy", "copy", "copy"}}}},
+		}
+		df, err := FromSearchResultDataWithRows(data, pool, nil, &PhysicalRows{Segments: segments, Offsets: []int64{7, 7, 7}})
+		require.NoError(t, err)
+		return df
+	}
+	left := frame([]int64{10, 20, 10}, []int64{2, 2, 2}, []float32{3, 2, 10})
+	defer left.Release()
+	right := frame([]int64{10, 10, 10}, []int64{2, 3, 2}, []float32{1, 5, 7})
+	defer right.Release()
+	for _, tc := range []struct {
+		strategy                                 MergeStrategy
+		shared, leftOnly, rightOnly, secondQuery float32
+	}{
+		{MergeStrategyRRF, 2.0 / 61, 1.0 / 62, 1.0 / 62, 2.0 / 61},
+		{MergeStrategyWeighted, 4, 2, 5, 17},
+		{MergeStrategyMax, 3, 2, 5, 10},
+		{MergeStrategySum, 4, 2, 5, 17},
+		{MergeStrategyAvg, 2, 2, 5, 8.5},
+	} {
+		t.Run(string(tc.strategy), func(t *testing.T) {
+			op := NewMergeOp(tc.strategy, WithMetricTypes([]string{"IP", "IP"}), WithNormalize(false))
+			if tc.strategy == MergeStrategyWeighted {
+				op = NewMergeOp(tc.strategy, WithMetricTypes([]string{"IP", "IP"}), WithWeights([]float64{1, 1}), WithNormalize(false))
+			}
+			out, err := op.ExecuteMulti(types.NewFuncContext(pool), []*DataFrame{left, right})
+			require.NoError(t, err)
+			defer out.Release()
+			data, err := ToSearchResultData(out)
+			require.NoError(t, err)
+			require.Equal(t, []int64{3, 1}, data.Topks)
+			require.Equal(t, []string{"copy", "copy", "copy", "copy"}, data.Ids.GetStrId().Data)
+			require.Empty(t, data.FieldsData)
+			rows, err := ExportPhysicalRows(out)
+			require.NoError(t, err)
+			require.Equal(t, []int64{7, 7, 7, 7}, rows.Offsets)
+			want := map[[2]int64]float32{{10, 2}: tc.shared, {20, 2}: tc.leftOnly, {10, 3}: tc.rightOnly}
+			for i := 0; i < 3; i++ {
+				key := [2]int64{rows.Segments[i], data.ElementIndices.Data[i]}
+				score, ok := want[key]
+				require.True(t, ok)
+				require.InDelta(t, score, data.Scores[i], 1e-6)
+				delete(want, key)
+			}
+			require.InDelta(t, tc.secondQuery, data.Scores[3], 1e-6)
 		})
 	}
 }
