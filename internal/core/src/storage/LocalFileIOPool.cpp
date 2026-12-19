@@ -34,6 +34,12 @@ RunLocalFileIOAsync(std::function<void()> operation,
         operation();
         co_return;
     };
+    co_await RunLocalFileIOAsync(run(), priority);
+}
+
+folly::coro::Task<void>
+RunLocalFileIOAsync(folly::coro::Task<void> operation,
+                    proto::common::LoadPriority priority) {
     co_await folly::coro::co_withCancellation(
         folly::CancellationToken{},
         folly::coro::co_withExecutor(
@@ -42,7 +48,7 @@ RunLocalFileIOAsync(std::function<void()> operation,
                 ResolveLoadSchedulingPriority(
                     co_await folly::coro::co_current_executor, priority),
                 GetLoadSequence(co_await folly::coro::co_current_executor)),
-            run()));
+            std::move(operation)));
 }
 
 LocalFileIOPool&

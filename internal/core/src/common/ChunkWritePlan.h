@@ -56,7 +56,7 @@ class ChunkWritePlan {
         return size_;
     }
     // Borrows this plan and writer until completion. At most two 1 MiB buffers
-    // exist; failed batches drain before propagation. Pool writes run inline
+    // exist. Both workers drain before errors propagate. Pool writes run inline
     // so a caller already running on LocalFileIOPool cannot deadlock itself.
     [[nodiscard]] folly::coro::Task<void>
     WriteAsync(storage::PositionedFileWriter& writer) const;

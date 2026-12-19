@@ -10,6 +10,7 @@
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
 #include "common/ChunkWriter.h"
+#include "folly/coro/BlockingWait.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -915,12 +916,13 @@ create_chunk_buffer(const FieldMeta& field_meta,
         target = mem_target;
     } else {
         auto io_prio = storage::io::GetPriorityFromLoadPriority(load_priority);
-        mmap_target = std::make_shared<MmapChunkTarget>(file_path,
-                                                        mmap_populate,
-                                                        aligned_size,
-                                                        io_prio,
-                                                        writeback_mode,
-                                                        context);
+        mmap_target = folly::coro::blockingWait(
+            MmapChunkTarget::CreateAsync(file_path,
+                                         mmap_populate,
+                                         aligned_size,
+                                         io_prio,
+                                         writeback_mode,
+                                         context));
         target = mmap_target;
     }
     target->keep_alive(cw);
@@ -987,6 +989,25 @@ create_group_chunk(const std::vector<FieldId>& field_ids,
                    proto::common::LoadPriority load_priority,
                    MmapChunkWritebackMode writeback_mode,
                    const ChunkWriteContext& context) {
+    return folly::coro::blockingWait(create_group_chunk_async(field_ids,
+                                                              field_metas,
+                                                              array_vec,
+                                                              mmap_populate,
+                                                              file_path,
+                                                              load_priority,
+                                                              writeback_mode,
+                                                              context));
+}
+
+folly::coro::Task<std::unordered_map<FieldId, std::shared_ptr<Chunk>>>
+create_group_chunk_async(const std::vector<FieldId>& field_ids,
+                         const std::vector<FieldMeta>& field_metas,
+                         const std::vector<arrow::ArrayVector>& array_vec,
+                         bool mmap_populate,
+                         std::string file_path,
+                         proto::common::LoadPriority load_priority,
+                         MmapChunkWritebackMode writeback_mode,
+                         ChunkWriteContext context) {
     std::vector<std::shared_ptr<ChunkWriterBase>> cws;
     cws.reserve(field_ids.size());
     size_t total_aligned_size = 0, final_row_nums = 0;
@@ -1026,7 +1047,7 @@ create_group_chunk(const std::vector<FieldId>& field_ids,
             std::make_shared<MemChunkTarget>(total_aligned_size, mmap_populate);
         target = mem_target;
     } else {
-        mmap_target = std::make_shared<MmapChunkTarget>(
+        mmap_target = co_await MmapChunkTarget::CreateAsync(
             file_path,
             mmap_populate,
             total_aligned_size,
@@ -1059,7 +1080,7 @@ create_group_chunk(const std::vector<FieldId>& field_ids,
         cws[i].reset();
     }
 
-    auto data = target->release();
+    auto data = co_await target->releaseAsync();
 
     // For mmap mode, create a shared mmap region manager
     std::shared_ptr<ChunkMmapGuard> chunk_mmap_guard = nullptr;
@@ -1096,7 +1117,7 @@ create_group_chunk(const std::vector<FieldId>& field_ids,
         total_aligned_size,
         file_path);
 
-    return chunks;
+    co_return chunks;
 }
 
 arrow::ArrayVector

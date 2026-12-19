@@ -483,13 +483,16 @@ TEST_P(ManifestGroupTranslatorTest, TestScalarColumnGroup) {
         batch.resident,
         (use_mmap ? cachinglayer::ResourceUsage{0, expected_batch_bytes}
                   : cachinglayer::ResourceUsage{expected_batch_bytes, 0}));
-    // The scalar group contains ARRAY fields, whose memory scratch is doubled.
+    // ARRAY doubles the transient bytes. Adjacent cells that fit one
+    // legacy read batch reuse the same pair of staging buffers.
+    const int64_t scratch = use_mmap ? ChunkWritePlan::kMaxBufferBytes : 0;
+    const auto transient = 2 * expected_batch_bytes;
+    const bool separate_batches =
+        estimate_cids.size() > 1 &&
+        (estimate_cids.back() != 1 ||
+         transient + scratch > FieldDataLoadBatchSplitTargetBytes());
     const cachinglayer::ResourceUsage expected_overhead{
-        2 * expected_batch_bytes +
-            (use_mmap
-                 ? static_cast<int64_t>(estimate_cids.size()) *
-                       static_cast<int64_t>(ChunkWritePlan::kMaxBufferBytes)
-                 : 0),
+        transient + (separate_batches ? 2 : 1) * scratch,
         use_mmap ? expected_batch_bytes : 0};
     EXPECT_EQ(batch.private_overhead + batch.shared_overhead,
               expected_overhead);

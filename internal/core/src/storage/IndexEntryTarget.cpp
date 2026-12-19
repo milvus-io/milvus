@@ -16,8 +16,9 @@
 
 #include "storage/IndexEntryTarget.h"
 
-#include <limits>
 #include <unistd.h>
+
+#include "folly/coro/BlockingWait.h"
 
 namespace milvus::storage {
 
@@ -38,16 +39,15 @@ IndexFileTarget::~IndexFileTarget() {
 
 void
 IndexFileTarget::Prepare(io::Priority priority) {
-    if (Prepared()) {
-        return;
+    folly::coro::blockingWait(PrepareAsync(priority));
+}
+
+folly::coro::Task<void>
+IndexFileTarget::PrepareAsync(io::Priority priority) {
+    if (!Prepared()) {
+        writer_ = co_await PositionedFileWriter::OpenAsync(
+            path, file_size, priority, write_mode);
     }
-    AssertInfo(
-        file_size <= static_cast<size_t>(std::numeric_limits<off_t>::max()),
-        "Staging file '{}' size {} exceeds off_t range",
-        path,
-        file_size);
-    writer_ = std::make_unique<PositionedFileWriter>(
-        path, file_size, priority, write_mode);
 }
 
 void
@@ -67,11 +67,16 @@ IndexFileTarget::WriteAtAsync(size_t offset,
 
 void
 IndexFileTarget::Finish() {
+    folly::coro::blockingWait(FinishAsync());
+}
+
+folly::coro::Task<void>
+IndexFileTarget::FinishAsync() {
     if (finished_) {
-        return;
+        co_return;
     }
     AssertInfo(writer_ != nullptr, "Staging file '{}' is not open", path);
-    writer_->Finish();
+    co_await writer_->FinishAsync();
     writer_.reset();
     finished_ = true;
 }

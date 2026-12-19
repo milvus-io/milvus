@@ -422,6 +422,19 @@ create_group_chunk(
     MmapChunkWritebackMode writeback_mode = MmapChunkWritebackMode::Disabled,
     const ChunkWriteContext& context = {});
 
+// Borrows field metadata and Arrow arrays until completion. Run mmap work
+// on the file executor because Finish and mmap can still block.
+[[nodiscard]] folly::coro::Task<
+    std::unordered_map<FieldId, std::shared_ptr<Chunk>>>
+create_group_chunk_async(const std::vector<FieldId>& field_ids,
+                         const std::vector<FieldMeta>& field_metas,
+                         const std::vector<arrow::ArrayVector>& array_vec,
+                         bool mmap_populate,
+                         std::string file_path,
+                         proto::common::LoadPriority load_priority,
+                         MmapChunkWritebackMode writeback_mode,
+                         ChunkWriteContext context);
+
 arrow::ArrayVector
 read_single_column_batches(std::shared_ptr<arrow::RecordBatchReader> reader);
 

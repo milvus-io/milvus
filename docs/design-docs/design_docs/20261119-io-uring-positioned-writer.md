@@ -24,8 +24,8 @@ Waiting for rate tokens suspends the coroutine.
 
 ## Submission and completion
 
-`AsyncFileIO` performs one write and returns bytes written or negative errno.
-On Linux it prepares write SQEs and delegates them to `IoUringExecutor`, which
+`AsyncFileIO` returns a descriptor, a byte count, zero or negative errno.
+The native backend submits OPENAT, WRITE and CLOSE through `IoUringExecutor`, which
 owns a liburing ring driven by a `ScopedEventBaseThread`. The ring has 128
 entries. Its EventBase admits up to 64 in-flight requests, freeing slots on
 completion even when the caller's worker is blocked. A loop callback batches
@@ -54,7 +54,8 @@ Pool scheduling and final LOW fdatasync priority remain unchanged.
 Linux declares and links liburing 2.15 directly, independently of Folly's
 io_uring build option. Non-Linux builds use pool. ENOSYS, EPERM, EACCES and
 EOPNOTSUPP from ring setup, opcode probing or eventfd registration fall back
-to pool. Kernels without the probe or IORING_OP_WRITE also use pool.
+to pool. Kernels without the probe or any of the three required opcodes also
+use pool.
 Allocation and other resource errors propagate. After initialization, short submissions and EINTR are handled
 without duplicating accepted SQEs. A submission failure stops the backend,
 drains accepted requests, destroys the ring, and fails unaccepted work. Future
@@ -74,7 +75,12 @@ shared with the synchronous implementation. Neither path adds an fsync guarantee
 
 The caller owns the writer and input bytes until the task completes. Concurrent
 non-overlapping ranges are allowed. Finish and destruction must follow all tasks.
-Load cancellation reaches the chunk plan through the synchronous release call.
+Chunk creation and release merge the load token with coroutine cancellation.
+Cancellation before open submission leaves the existing path alone. After successful
+open the target owns cleanup, even if cancellation raced the request.
+Close ignores cancellation. A close CQE consumes the descriptor even on error.
+If submission failed before the kernel accepted close, the writer still owns
+the descriptor and its destructor closes it inline.
 Synchronous writes check it between rate-limit waits. A failed window
 cancels peer finalizers, including writes in progress. The ring thread removes
 cancelled waiters even when all 64 slots are occupied.
@@ -88,10 +94,12 @@ A real write failure takes precedence over cancellation observed at completion.
 Other exceptions propagate. The backend captures errno on the pwrite worker;
 io_uring already returns negative errno. There is no conversion through strings.
 
-Both AsyncIndexEntryReader and LegacyIndexFileIO now await IndexFileTarget's async
-write. Their existing scopes join all issued children before Finish or cleanup.
-Slice buffers, target ownership, and load-admission leases remain alive across
-the write. Preparation, Finish, and cleanup still use the blocking I/O executor.
+AsyncIndexEntryReader and LegacyIndexFileIO await IndexFileTarget preparation,
+writes and finalization. Both join outstanding writes before finishing or
+cleaning up. Slice buffers, target ownership and load-admission leases remain
+alive across the write. Directory creation, truncation and cleanup run on the
+local-file executor. The pool backend also runs open, sync and close inline
+on the calling worker to avoid requeuing to a single occupied worker.
 Legacy disk-duration measurement now includes time waiting for the async backend.
 
 ## Validation and limits
@@ -134,24 +142,35 @@ boolean expansion are deferred until block assembly. Legacy ARRAY payloads use
 one plan entry per field. The plan locates the first row of each block using the
 existing offset table and reads the prepared rows directly into staging buffers.
 
-`release()` is the synchronous wait boundary. The plan processes 1 MiB blocks.
+`releaseAsync()` awaits the plan. Synchronous callers wait in `release()`. The plan processes 1 MiB blocks.
 When a block lies within one contiguous source or owned metadata range, the
 writer can borrow its bytes until completion. Direct I/O additionally requires
 4 KiB alignment of the address, file offset and length. Blocks that cross ranges,
 need conversion or zero filling, or lack alignment use staging buffers allocated
-on demand and reused across batches.
+on demand.
 
-The io_uring backend submits up to two blocks per batch via
-`PositionedFileWriter::WriteAtAsync`, including borrowed blocks.
-Each batch drains all requests before reporting failures or
-reusing its buffers. The pool backend, including unavailable-uring fallback,
+For multi-block io_uring writes, two coroutines each own at most one staging
+buffer. Each claims the next 1 MiB range from a shared atomic offset as soon as
+its previous `PositionedFileWriter::WriteAtAsync` completes. Borrowed blocks
+follow the same limit. If either worker fails, it cancels its peer. The plan
+waits for both workers to drain before returning or propagating errors.
+The pool backend, including unavailable-uring fallback,
 uses synchronous `WriteAt` on the current caller: chunk finalization may already
 occupy the only local I/O worker, so submitting back to that pool and waiting
 would deadlock. No serializer needs an asynchronous counterpart.
 
-`PositionedFileWriter::Finish` preserves optional buffered fdatasync. LOW final
-sync temporarily uses IDLE I/O priority; HIGH/MIDDLE retain the worker priority.
-The plan releases its staging buffers before mmap population. A failed write, sync or mapping leaves the target owning cleanup.
+`PositionedFileWriter::FinishAndMapAsync` maps the original descriptor
+before closing it. The plan fills the entire chunk, including zero padding,
+so only a direct write with an unaligned tail needs ftruncate. Index files
+may contain unwritten regions and still require ftruncate to set their length.
+The plan drops staging buffers before mmap population. If close fails after
+mmap, a scope guard unmaps the region and the target retains path cleanup.
+
+Optional buffered writeback runs fdatasync on the local worker for both
+backends. This keeps writeback concurrency bounded by the available workers.
+LOW temporarily uses thread-local IDLE priority. The priority guard never
+spans a coroutine suspension. Open and close use the same load ordering
+as writes and leave the kernel priority field zero.
 
 The two-block bound covers staging buffers only, not retained Arrow inputs,
 writer preparation state, plan descriptors or copied metadata. Translator
