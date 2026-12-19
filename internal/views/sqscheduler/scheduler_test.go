@@ -18,13 +18,13 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-func temporaryConfig(t *testing.T, item *paramtable.ParamItem, value string) {
+func temporaryConfig(t testing.TB, item *paramtable.ParamItem, value string) {
 	t.Helper()
 	old := item.SwapTempValue(value)
 	t.Cleanup(func() { item.SwapTempValue(old) })
 }
 
-func setExecutionSlots(t *testing.T, slots string) {
+func setExecutionSlots(t testing.TB, slots string) {
 	t.Helper()
 	cfg := &paramtable.Get().QueryNodeCfg
 	temporaryConfig(t, &cfg.CGOPoolSizeRatio, "1")
@@ -37,7 +37,7 @@ func launchRead(s *SQScheduler, r *stageRequest) <-chan error {
 	return result
 }
 
-func receive[T any](t *testing.T, ch <-chan T) T {
+func receive[T any](t testing.TB, ch <-chan T) T {
 	t.Helper()
 	select {
 	case v := <-ch:

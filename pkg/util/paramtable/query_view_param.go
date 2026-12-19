@@ -29,6 +29,8 @@ const (
 
 // queryViewConfig owns QueryView execution and placement configuration.
 type queryViewConfig struct {
+	BackgroundDispatchInterval             ParamItem `refreshable:"true"`
+	BackgroundSearchUsers                  ParamItem `refreshable:"true"`
 	HandoffPolicy                          ParamItem `refreshable:"true"`
 	LinearHandoffDuration                  ParamItem `refreshable:"true"`
 	LinearHandoffInitialRatio              ParamItem `refreshable:"true"`
@@ -61,6 +63,17 @@ type queryViewConfig struct {
 }
 
 func (p *queryViewConfig) init(base *BaseTable) {
+	p.BackgroundSearchUsers = ParamItem{
+		Key: "queryView.scheduler.backgroundSearchUsers", Version: "3.1.0", DefaultValue: "", Export: true,
+		Doc: "Comma-separated usernames whose QueryView searches yield to eligible foreground tasks. Empty disables classification.",
+	}
+	p.BackgroundSearchUsers.Init(base.mgr)
+	p.BackgroundDispatchInterval = ParamItem{
+		Key: "queryView.scheduler.backgroundDispatchInterval", Version: "3.1.0", DefaultValue: "16", Export: true,
+		Doc: "With eligible background work, give it one physical dispatch per N reservations. Values below 2 keep strict foreground priority.",
+	}
+	p.BackgroundDispatchInterval.Init(base.mgr)
+
 	p.HandoffPolicy = ParamItem{
 		Key: "queryView.handoffPolicy.type", Version: "3.1.0", DefaultValue: string(HandoffPolicyLinear), Export: true,
 		Doc: "New query plan handoff policy: linear, mirroringLinear or immediate. Unknown values use immediate. Linear shifts traffic between Up Views with the same schema and greatest LoadInfoVersion when the source DataVersion meets the target's minimum_handoff_data_version. Legacy targets require the same DataVersion.",

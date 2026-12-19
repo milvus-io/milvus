@@ -54,16 +54,20 @@ func (h *SQHandle) submit(requests []*stageRequest) error {
 	}
 	expires := queueDeadline(h.admissionDeadline, now)
 	// A mixed handle can start on a CPU slot even when the GPU is full.
+	queues := &s.foreground
+	if h.background {
+		queues = &s.background
+	}
 	var admission *admissionQueue
 	for _, r := range requests {
 		if len(r.entries) == 0 {
 			continue
 		}
 		if !r.gpu {
-			admission = &s.cpuAdmission
+			admission = &queues.cpu
 			break
 		}
-		admission = &s.gpuAdmission
+		admission = &queues.gpu
 	}
 	if admission != nil {
 		if err := admission.admit(h, now, expires); err != nil {
