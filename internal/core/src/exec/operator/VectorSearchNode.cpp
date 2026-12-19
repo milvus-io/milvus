@@ -15,9 +15,11 @@
 // limitations under the License.
 
 #include "VectorSearchNode.h"
+#include "exec/expression/OffsetPredicate.h"
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <functional>
 #include <ratio>
 #include <utility>
@@ -33,6 +35,8 @@
 #include "exec/QueryContext.h"
 #include "exec/expression/Utils.h"
 #include "exec/operator/Utils.h"
+#include "index/contracts/query/IVectorReader.h"
+#include "knowhere/comp/index_param.h"
 #include "monitor/Monitor.h"
 #include "query/Utils.h"
 #include "opentelemetry/trace/span.h"
@@ -40,6 +44,7 @@
 #include "prometheus/histogram.h"
 #include "query/PlanImpl.h"
 #include "segcore/SegmentInterface.h"
+#include "segcore/Utils.h"
 
 namespace milvus {
 namespace exec {
@@ -195,15 +200,30 @@ PhyVectorSearchNode::GetOutput() {
         !search_view.empty()) {
         search_result.vector_search_filter_owner_ = GetColumnVector(input_);
     }
+    const auto& predicate = query_context_->offset_predicate;
     auto op_context = query_context_->get_op_context();
-    segment_->vector_search(search_info_,
-                            src_data,
-                            src_offsets,
-                            num_queries,
-                            query_timestamp_,
-                            search_view,
-                            op_context,
-                            search_result);
+    if (predicate != nullptr) {
+        search_view.set_candidate_evaluator(&predicate->view(),
+                                            knowhere::FilterStrategy::In);
+    }
+    try {
+        segment_->vector_search(search_info_,
+                                src_data,
+                                src_offsets,
+                                num_queries,
+                                query_timestamp_,
+                                search_view,
+                                op_context,
+                                search_result);
+    } catch (...) {
+        if (predicate != nullptr) {
+            predicate->RethrowIfFailed();
+        }
+        throw;
+    }
+    if (predicate != nullptr) {
+        predicate->RethrowIfFailed();
+    }
     if (search_result.used_interim_index_) {
         MarkFeature(query_context_->get_plan_options().feature_recorder.get(),
                     FeatureBit::InterimIndexSearch);

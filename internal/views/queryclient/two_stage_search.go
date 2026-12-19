@@ -14,6 +14,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 // A new value is constructed for every shard attempt. Only successful ANN
@@ -28,8 +29,32 @@ func (s *shardViewQueryClient) prepareTwoStageSearch(ctx context.Context, respon
 	plan := response.GetPlan()
 	info := response.GetClientOptimizeInfo().GetSearchOptimization()
 	req := plan.GetLegacySearchRequest()
-	if req.GetIsAdvanced() || info.GetSealedSegmentCount() == 0 ||
-		!optimizers.ShouldUseTwoStageSearch(&querypb.SearchRequest{Req: req}, int(info.GetSealedSegmentCount())) {
+	if req == nil {
+		return nil
+	}
+	if req.GetIsAdvanced() || info == nil || info.GetSealedSegmentCount() == 0 {
+		return optimizers.SanitizeSearchRequestInternalParams(req)
+	}
+	skipTwoStage, err := optimizers.ResolveSearchFilterStrategy(
+		ctx,
+		&querypb.SearchRequest{Req: req},
+		s.queryHook,
+		info.GetIndexType(),
+		func(fid int64) []string { return info.GetFieldIndexTypes()[fid].GetIndexTypes() },
+	)
+	if err != nil {
+		return err
+	}
+	if skipTwoStage || !optimizers.ShouldUseTwoStageSearch(&querypb.SearchRequest{Req: req}, int(info.GetSealedSegmentCount())) {
+		if s.queryHook != nil && paramtable.Get().AutoIndexConfig.Enable.GetAsBool() && len(req.GetSerializedExprPlan()) > 0 {
+			optimized, optErr := optimizers.OptimizeSearchParams(ctx, &querypb.SearchRequest{
+				Req: proto.Clone(req).(*internalpb.SearchRequest), TotalChannelNum: max(1, channelNum),
+			}, s.queryHook, int(info.GetSealedSegmentCount()), false, func(int64) int64 { return info.GetVectorDim() }, info.GetIndexType())
+			if optErr != nil {
+				return optErr
+			}
+			plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: optimized.Req}
+		}
 		return nil
 	}
 
@@ -41,7 +66,7 @@ func (s *shardViewQueryClient) prepareTwoStageSearch(ctx context.Context, respon
 	}
 	stage.filters = make(map[int64]*internalpb.SearchResults, len(nodes))
 	var mu sync.Mutex
-	err := s.fanOutToWorkNodes(ctx, nodes, plan, shardID, func(ctx context.Context, node qviews.WorkNode, plan *viewpb.QueryPlan, shardID qviews.ShardID) error {
+	err = s.fanOutToWorkNodes(ctx, nodes, plan, shardID, func(ctx context.Context, node qviews.WorkNode, plan *viewpb.QueryPlan, shardID qviews.ShardID) error {
 		response, err := s.queryServiceClient.SearchOnView(ctx, node, &viewpb.SearchOnViewRequest{
 			LegacyReq: legacySearchRequestForNode(plan, node),
 			ShardId:   shardID.IntoProto(), Version: plan.Version, Mvcc: plan.GetMvcc(),
