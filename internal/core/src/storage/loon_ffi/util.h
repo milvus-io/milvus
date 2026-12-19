@@ -248,6 +248,25 @@ InjectExternalSpecProperties(milvus_storage::api::Properties& properties,
                              const std::string& external_source,
                              const std::string& external_spec);
 
+// The extfs alias under which MirrorInternalFsAsExtfs registers the internal
+// filesystem.
+inline constexpr const char* kInternalFsExtfsAlias = "milvus_internal";
+
+/**
+ * Registers the internal filesystem (fs.*) a second time, as
+ * extfs.milvus_internal.*, with the same values and credentials.
+ *
+ * Some formats record absolute URIs in their file paths: Lance explore stores
+ * scheme://address/bucket/key so that its reader can pick extfs.<alias>.* by
+ * address and bucket, and milvus-storage resolves an absolute URI only through
+ * extfs. A Lance dataset in Milvus's own storage (bulk import) therefore needs
+ * an extfs entry for that storage. The entry matches only URIs with the
+ * internal address and bucket, so it grants no access the internal filesystem
+ * does not already have. Relative paths keep resolving through fs.*.
+ */
+void
+MirrorInternalFsAsExtfs(milvus_storage::api::Properties& properties);
+
 // Server-owned startup policy. An uninitialized or empty policy denies brokers.
 arrow::Result<std::string>
 NormalizeBrokerEndpoint(const std::string& raw);

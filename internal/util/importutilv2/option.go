@@ -30,6 +30,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	storage "github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/importutilv2/lance"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
@@ -47,6 +48,10 @@ const (
 
 	// CSVNullKey specifies the null key used when importing CSV files.
 	CSVNullKey = "nullkey"
+
+	// LanceVersion specifies the fixed Lance dataset version (snapshot) to import.
+	// Lance versions are 1-based; the option is required and has no "latest" default.
+	LanceVersion = "lance_version"
 )
 
 // AutoCommitKey is the option key for enabling/disabling auto-commit of import jobs.
@@ -569,6 +574,48 @@ func GetCSVSep(options Options) (rune, error) {
 		return 0, merr.WrapErrImportFailedMsg("unsupported csv separator: %s", sep)
 	}
 	return []rune(sep)[0], nil
+}
+
+func GetLanceVersion(options Options) (uint64, error) {
+	v, err := funcutil.GetAttrByKeyFromRepeatedKV(LanceVersion, options)
+	if err != nil || len(v) == 0 {
+		return 0, merr.WrapErrImportFailedMsg("lance import requires an explicit dataset version")
+	}
+	ver, err := strconv.ParseUint(v, 10, 64)
+	if err != nil || ver == 0 || ver > math.MaxInt64 {
+		return 0, merr.WrapErrImportFailedMsg("invalid lance version: %s, it must be a positive integer", v)
+	}
+	return ver, nil
+}
+
+// ValidateFileTypeOptions checks the options a file type requires, so Proxy and
+// DataCoord reject a bad request synchronously instead of persisting a job that
+// can only fail on DataNode.
+func ValidateFileTypeOptions(fileType FileType, options Options) error {
+	if fileType == FileTypeLance {
+		_, err := GetLanceVersion(options)
+		return err
+	}
+	return nil
+}
+
+// LanceExternalSource returns the external bucket a Lance dataset is read
+// from, given by the storage.* options, or nil when the dataset is in
+// Milvus's storage.
+func LanceExternalSource(options Options) (*lance.ExternalSource, error) {
+	source, err := GetSourceStorageConfig(options)
+	if err != nil || source == nil {
+		return nil, err
+	}
+	return &lance.ExternalSource{
+		Endpoint:        source.Endpoint,
+		Bucket:          source.Bucket,
+		AccessKeyID:     source.AccessKeyID,
+		SecretAccessKey: source.SecretAccessKey,
+		Region:          source.Region,
+		UseSSL:          source.UseSSL,
+		UseVirtualHost:  source.UseVirtualHost,
+	}, nil
 }
 
 func GetCSVNullKey(options Options) (string, error) {

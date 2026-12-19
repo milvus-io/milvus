@@ -265,8 +265,12 @@ func (it *ImportTask) PreExecute(ctx context.Context) error {
 	if !isBackup && !isL0Import {
 		// check file type
 		for _, file := range req.GetFiles() {
-			_, err = importutilv2.GetFileType(file)
+			var fileType importutilv2.FileType
+			fileType, err = importutilv2.GetFileType(file)
 			if err != nil {
+				return err
+			}
+			if err = importutilv2.ValidateFileTypeOptions(fileType, req.GetOptions()); err != nil {
 				return err
 			}
 		}

@@ -21,6 +21,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/internal/util/importutilv2/binlog"
+	"github.com/milvus-io/milvus/internal/util/importutilv2/lance"
 	"github.com/milvus-io/milvus/internal/util/importutilv2/numpy"
 	"github.com/milvus-io/milvus/internal/util/importutilv2/parquet"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -175,7 +176,7 @@ func (t *preImportTask) countFile(ctx context.Context, sourceCM storage.ChunkMan
 	maxSize := paramtable.Get().DataNodeCfg.MaxImportFileSizeInGB.GetAsFloat() * 1024 * 1024 * 1024
 
 	start := time.Now()
-	if rows, logicalBytes, fileSize, cheap, err := t.simpleRowCount(ctx, sourceCM, file); err != nil {
+	if rows, logicalBytes, fileSize, cheap, err := t.simpleRowCount(ctx, sourceCM, file, bufferSize); err != nil {
 		return nil, err
 	} else if cheap {
 		if fileSize > int64(maxSize) {
@@ -245,10 +246,10 @@ func (t *preImportTask) countFile(ctx context.Context, sourceCM storage.ChunkMan
 
 // simpleRowCount returns the exact row count, packing estimate and physical
 // size of a columnar file from its metadata, without decoding any data: the parquet
-// footer or the npy header. The fourth return value is false for formats (JSON/CSV)
+// footer, the npy header or the Lance manifest. The fourth return value is false for formats (JSON/CSV)
 // whose exact count requires a scan; the caller then reads the file. Callers on the
 // metadata path use the physical size to avoid a second object-store stat.
-func (t *preImportTask) simpleRowCount(ctx context.Context, sourceCM storage.ChunkManager, file *internalpb.ImportFile) (int64, int64, int64, bool, error) {
+func (t *preImportTask) simpleRowCount(ctx context.Context, sourceCM storage.ChunkManager, file *internalpb.ImportFile, bufferSize int) (int64, int64, int64, bool, error) {
 	fileType, err := importutilv2.GetFileType(file)
 	if err != nil {
 		return 0, 0, 0, false, err
@@ -260,6 +261,21 @@ func (t *preImportTask) simpleRowCount(ctx context.Context, sourceCM storage.Chu
 	case importutilv2.FileTypeNumpy:
 		rows, bytes, size, err := numpy.NumRowsAndBytes(ctx, sourceCM, t.req.GetSchema(), file.GetPaths())
 		return rows, bytes, size, true, err
+	case importutilv2.FileTypeLance:
+		// The row count comes from the Lance manifest. A dataset directory has no
+		// physical size of its own version (it holds every version's files), so
+		// the estimated decoded size stands in for both sizes.
+		version, err := importutilv2.GetLanceVersion(t.req.GetOptions())
+		if err != nil {
+			return 0, 0, 0, false, err
+		}
+		external, err := importutilv2.LanceExternalSource(t.req.GetOptions())
+		if err != nil {
+			return 0, 0, 0, false, err
+		}
+		rows, size, err := lance.NumRowsAndBytes(ctx, sourceCM, t.req.GetSchema(), file.GetPaths()[0], version,
+			bufferSize, t.req.GetStorageConfig(), external)
+		return rows, size, size, true, err
 	default:
 		return 0, 0, 0, false, nil
 	}
