@@ -38,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore"
 	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
+	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
@@ -1266,6 +1267,221 @@ func (s *CopySegmentCheckerSuite) TestCheckCopyingJob_FailedTask_ReleasesRef() {
 	// Verify: Job marked as Failed and ref released
 	updatedJob := s.copyMeta.GetJob(context.TODO(), jobID)
 	s.Equal(datapb.CopySegmentJobState_CopySegmentJobFailed, updatedJob.GetState())
+}
+
+// The task index uses a map. Pin the traversal order so L0 is always seen first.
+type orderedLegacyCopyTasks struct {
+	CopySegmentMeta
+	tasks []CopySegmentTask
+}
+
+func (m orderedLegacyCopyTasks) GetTasksByJobID(context.Context, int64) []CopySegmentTask {
+	return m.tasks
+}
+
+type legacyCopyPublicationCatalog struct {
+	metastore.DataCoordCatalog
+	writes []*datapb.SegmentInfo
+	failID int64
+}
+
+func (c *legacyCopyPublicationCatalog) AlterSegments(ctx context.Context, segments []*datapb.SegmentInfo, binlogs ...metastore.BinlogsIncrement) error {
+	c.writes = append(c.writes, segments...)
+	for _, segment := range segments {
+		if segment.GetID() == c.failID {
+			return errors.New("catalog write failed")
+		}
+	}
+	return c.DataCoordCatalog.AlterSegments(ctx, segments, binlogs...)
+}
+
+func TestFinishLegacyCopyJobPublication(t *testing.T) {
+	const (
+		l0        = 201
+		base      = 202
+		mapped    = 203
+		dropped   = 204
+		unhealthy = 205
+		compacted = 206
+		ready     = 207
+		empty     = 208
+		missing   = 209
+	)
+	for _, tc := range []struct {
+		name      string
+		state     commonpb.SegmentState
+		failBase  bool
+		withGroup bool
+	}{
+		{name: "importing", state: commonpb.SegmentState_Importing},
+		{name: "already flushed but importing", state: commonpb.SegmentState_Flushed},
+		{name: "failed base", state: commonpb.SegmentState_Importing, failBase: true},
+		{name: "producer group with mapped L0", state: commonpb.SegmentState_Importing, withGroup: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			m, err := meta.NewMemoryMeta(t)
+			require.NoError(t, err)
+			copies, err := NewCopySegmentMeta(ctx, m.Catalog, m, nil, nil, nil)
+			require.NoError(t, err)
+			job := NewTestCopyJob(100, datapb.CopySegmentJobState_CopySegmentJobExecuting).(*Job)
+			require.NoError(t, copies.AddJob(ctx, job))
+
+			for _, seg := range []*datapb.SegmentInfo{
+				{
+					ID: l0, Level: datapb.SegmentLevel_L0, State: tc.state, IsImporting: true,
+					Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogID: 10, EntriesNum: 1}}}},
+				},
+				{ID: base, Level: datapb.SegmentLevel_L1, NumOfRows: 1, State: tc.state, IsImporting: true},
+				{ID: mapped, Level: datapb.SegmentLevel_L1, NumOfRows: 1, State: tc.state, IsImporting: true},
+				{ID: dropped, Level: datapb.SegmentLevel_L1, NumOfRows: 1, State: commonpb.SegmentState_Dropped, IsImporting: true},
+				{ID: unhealthy, State: commonpb.SegmentState_NotExist, IsImporting: true},
+				{ID: compacted, Level: datapb.SegmentLevel_L1, NumOfRows: 1, State: tc.state, Compacted: true, IsImporting: true},
+				{ID: ready, Level: datapb.SegmentLevel_L1, NumOfRows: 1, State: commonpb.SegmentState_Flushed},
+				{ID: empty, Level: datapb.SegmentLevel_L1, State: commonpb.SegmentState_Flushed, IsImporting: true},
+			} {
+				seg.CollectionID = job.GetCollectionId()
+				seg.PartitionID = 10
+				seg.InsertChannel = "ch1"
+				require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(seg)))
+			}
+
+			first := CreateTestCopyTask(job.GetCollectionId(), l0).(*Task)
+			second := CreateTestCopyTask(job.GetCollectionId(), base).(*Task)
+			second.Task.Load().TaskId++
+			if tc.withGroup {
+				// The group is authoritative for the base; the task mapping
+				// still owns L0 and may name a stale non-L0 target.
+				first.Task.Load().IdMappings = append(first.GetIdMappings(),
+					&datapb.CopySegmentIDMapping{TargetSegmentId: mapped},
+					&datapb.CopySegmentIDMapping{TargetSegmentId: missing})
+				_, staged, err := m.StageAdmittedChange(ctx, &model.SegmentChangeGroup{
+					GroupID: first.GetTaskId(), SourceJobID: first.GetTaskId(),
+					CollectionID: job.GetCollectionId(), Source: model.SegmentChangeSourceCopySegment,
+					NewSegmentIDs: []int64{base},
+				}, true)
+				require.NoError(t, err)
+				require.True(t, staged)
+				second.Task.Load().IdMappings = nil
+			} else {
+				second.Task.Load().IdMappings = append(second.GetIdMappings(), &datapb.CopySegmentIDMapping{TargetSegmentId: l0})
+			}
+			for _, id := range []int64{dropped, unhealthy, compacted, ready, empty, missing} {
+				second.Task.Load().IdMappings = append(second.GetIdMappings(), &datapb.CopySegmentIDMapping{TargetSegmentId: id})
+			}
+			for _, task := range []*Task{first, second} {
+				UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskCompleted)(task)
+				require.NoError(t, copies.AddTask(ctx, task))
+			}
+			catalog := &legacyCopyPublicationCatalog{DataCoordCatalog: m.Catalog}
+			if tc.failBase {
+				catalog.failID = base
+			}
+			m.Catalog = catalog
+			meta.DrainBuildIndexChForTest()
+			meta.DrainStatsBuildChForTest()
+
+			checker := &Checker{
+				Ctx: ctx, Meta: m,
+				CopyMeta: orderedLegacyCopyTasks{CopySegmentMeta: copies, tasks: []CopySegmentTask{first, second}},
+			}
+			checker.finishJob(job, 1)
+			updatedJob := copies.GetJob(ctx, job.GetJobId())
+			if tc.failBase {
+				require.Len(t, catalog.writes, 1)
+				require.EqualValues(t, base, catalog.writes[0].GetID())
+				require.True(t, m.GetSegment(ctx, base).GetIsImporting())
+				require.True(t, m.GetSegment(ctx, l0).GetIsImporting())
+				require.Equal(t, tc.state, m.GetSegment(ctx, l0).GetState())
+				require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobFailed, updatedJob.GetState())
+				require.Contains(t, updatedJob.GetReason(), "failed to flush")
+				require.Empty(t, meta.DrainBuildIndexChForTest())
+				require.Empty(t, meta.DrainStatsBuildChForTest())
+				return
+			}
+
+			require.Len(t, catalog.writes, 2)
+			require.EqualValues(t, base, catalog.writes[0].GetID())
+			require.EqualValues(t, l0, catalog.writes[1].GetID())
+			for _, write := range catalog.writes {
+				require.Equal(t, commonpb.SegmentState_Flushed, write.GetState())
+				require.False(t, write.GetIsImporting())
+				require.False(t, m.GetSegment(ctx, write.GetID()).GetIsImporting())
+			}
+			require.Equal(t, int64(0), m.GetSegment(ctx, l0).GetNumOfRows())
+			require.NotEmpty(t, m.GetSegment(ctx, l0).GetDeltalogs())
+			require.True(t, m.GetSegment(ctx, mapped).GetIsImporting())
+			require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobCompleted, updatedJob.GetState())
+			require.Equal(t, []int64{base, l0}, meta.DrainBuildIndexChForTest())
+			require.Equal(t, []int64{base, l0}, meta.DrainStatsBuildChForTest())
+		})
+	}
+}
+
+type legacyCopyManifestNotifications struct {
+	meta.SegmentIndexCatalog
+	builds []int64
+}
+
+func (m *legacyCopyManifestNotifications) NotifyManifestIndexMigration(record *model.SegmentIndex) {
+	m.builds = append(m.builds, record.BuildID)
+	m.SegmentIndexCatalog.NotifyManifestIndexMigration(record)
+}
+
+func TestFinishLegacyCopyJobWakesManifestBackfill(t *testing.T) {
+	ctx := t.Context()
+	meta.WithSegmentIndexManifestWrites(t, false)
+	meta.NewFakeManifestStore(t)
+	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	m := index.BootMigrationMeta(t, catalog, meta.RestartCollID)
+	im := m.IndexCatalog.(*index.IndexMeta)
+	index.SeedLegacyBackfillRecord(t, m, meta.RestartSegID, meta.RestartBuildID)
+	require.NoError(t, m.UpdateSegmentsInfo(ctx, meta.UpdateIsImporting(meta.RestartSegID, true)))
+	copies, err := NewCopySegmentMeta(ctx, catalog, m, im, nil, nil)
+	require.NoError(t, err)
+	task := CreateTestCopyTask(meta.RestartCollID, meta.RestartSegID).(*Task)
+	UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskCompleted)(task)
+	require.NoError(t, copies.AddTask(ctx, task))
+	job := NewTestCopyJob(task.GetJobId(), datapb.CopySegmentJobState_CopySegmentJobExecuting).(*Job)
+	job.CollectionId = meta.RestartCollID
+	job.IdMappings = task.GetIdMappings()
+	require.NoError(t, copies.AddJob(ctx, job))
+	select {
+	case <-im.ManifestIndexBackfillNotifyForTest():
+	default:
+	}
+	inspector := index.NewMigrationBackfillInspector(ctx, m)
+	work, pending := inspector.ScanForTest(ctx)
+	require.Empty(t, work)
+	require.Zero(t, pending)
+	notifications := &legacyCopyManifestNotifications{SegmentIndexCatalog: im}
+	m.IndexCatalog = notifications
+	meta.DrainBuildIndexChForTest()
+	meta.DrainStatsBuildChForTest()
+	checker := &Checker{Ctx: ctx, CopyMeta: copies, Meta: m}
+	checker.finishJob(job, 1000)
+
+	require.False(t, m.GetSegment(ctx, meta.RestartSegID).GetIsImporting())
+	require.Equal(t, []int64{meta.RestartBuildID}, notifications.builds)
+	select {
+	case <-im.ManifestIndexBackfillNotifyForTest():
+	default:
+		t.Fatal("legacy publication did not wake manifest backfill")
+	}
+	work, pending = inspector.ScanForTest(ctx)
+	require.Len(t, work, 1)
+	require.Equal(t, 1, pending)
+	require.Equal(t, []int64{meta.RestartSegID}, meta.DrainBuildIndexChForTest())
+	require.Equal(t, []int64{meta.RestartSegID}, meta.DrainStatsBuildChForTest())
+
+	// Rechecking an already published segment must not create any more work.
+	total, failures := checker.publishLegacyCopySegments([]int64{meta.RestartSegID})
+	require.Zero(t, total)
+	require.Zero(t, failures)
+	require.Len(t, notifications.builds, 1)
+	require.Empty(t, im.ManifestIndexBackfillNotifyForTest())
+	require.Empty(t, meta.DrainBuildIndexChForTest())
+	require.Empty(t, meta.DrainStatsBuildChForTest())
 }
 
 func (s *CopySegmentCheckerSuite) TestFinishJob_FlushFailure_FailsJob() {
