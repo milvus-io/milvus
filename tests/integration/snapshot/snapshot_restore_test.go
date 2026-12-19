@@ -20,19 +20,23 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path"
 	"strconv"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/suite"
+	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
@@ -41,16 +45,32 @@ import (
 
 type SnapshotRestoreSuite struct {
 	integration.MiniClusterSuite
+	inline bool
+	small  bool
 }
 
 func (s *SnapshotRestoreSuite) SetupSuite() {
 	s.WithMilvusConfig("common.storage.useLoonFFI", "true")
+	if s.inline {
+		s.WithMilvusConfig("dataCoord.index.writeSegmentIndexToManifest", "true")
+		s.WithMilvusConfig("dataCoord.snapshot.inlineV3MetadataEnabled", "true")
+	}
+	if s.small {
+		s.WithMilvusConfig("dataCoord.snapshot.enableSmallSnapshotOptimize", "true")
+		s.WithMilvusConfig("dataCoord.snapshot.materializeOnDescribe", "false")
+	}
 	s.MiniClusterSuite.SetupSuite()
 }
 
 func TestSnapshotRestore(t *testing.T) {
 	t.Run("StorageV3", func(t *testing.T) {
 		suite.Run(t, &SnapshotRestoreSuite{})
+	})
+	t.Run("InlineStorageV3", func(t *testing.T) {
+		suite.Run(t, &SnapshotRestoreSuite{inline: true})
+	})
+	t.Run("MetaKV", func(t *testing.T) {
+		suite.Run(t, &SnapshotRestoreSuite{inline: true, small: true})
 	})
 }
 
@@ -251,6 +271,26 @@ func (s *SnapshotRestoreSuite) TestSnapshotRestoreWithDynamicField() {
 	}
 	s.Require().Positive(flushedSegments)
 
+	if s.inline {
+		// Wait for the sorted segment and its manifest-backed index.
+		s.Require().Eventually(func() bool {
+			segments, err := c.ShowSegments(collectionName)
+			if err != nil {
+				return false
+			}
+			ready := false
+			for _, segment := range segments {
+				if segment.GetState() == commonpb.SegmentState_Flushed && !segment.GetIsInvisible() && segment.GetNumOfRows() > 0 {
+					if !segment.GetIsSorted() || !segment.GetManifestHasIndex() {
+						return false
+					}
+					ready = true
+				}
+			}
+			return ready
+		}, 2*time.Minute, 200*time.Millisecond)
+	}
+
 	// Step 6: Create snapshot
 	snapshotName := fmt.Sprintf("snap_%s", funcutil.GenRandomStr())
 	createSnapResp, err := c.MilvusClient.CreateSnapshot(ctx, &milvuspb.CreateSnapshotRequest{
@@ -261,6 +301,19 @@ func (s *SnapshotRestoreSuite) TestSnapshotRestoreWithDynamicField() {
 	err = merr.CheckRPCCall(createSnapResp, err)
 	s.NoError(err)
 	mlog.Info(context.TODO(), "Created snapshot", mlog.String("name", snapshotName))
+
+	if s.small {
+		info := s.snapshotCatalogInfo(ctx, snapshotName)
+		s.Require().Equal(datapb.SnapshotStorageMode_SnapshotStorageModeMetaKV, info.GetStorageMode())
+		s.Require().Greater(info.GetMetakvPayloadBytes(), int64(0))
+		_, metadataPath := snapshotstorage.GetSnapshotPaths(c.ChunkManager.RootPath(), info.GetCollectionId(), info.GetId())
+		exists, err := c.ChunkManager.Exist(ctx, metadataPath)
+		s.Require().NoError(err)
+		s.Require().False(exists, "inline creation must not publish an object")
+		described, err := c.MilvusClient.DescribeSnapshot(ctx, &milvuspb.DescribeSnapshotRequest{Name: snapshotName, CollectionName: collectionName})
+		s.Require().NoError(merr.CheckRPCCall(described, err))
+		s.Require().Empty(described.GetS3Location())
+	}
 
 	// Step 7: Insert more data after snapshot (to verify point-in-time restore)
 	extraIDs := make([]int64, 1000)
@@ -370,6 +423,30 @@ func (s *SnapshotRestoreSuite) TestSnapshotRestoreWithDynamicField() {
 	s.NotEmpty(searchResult.GetResults().GetIds())
 	mlog.Info(context.TODO(), "Verified search on restored collection")
 
+	if s.inline {
+		s.verifyInlineSnapshot(ctx, collectionName, snapshotName)
+		second := "snap_" + funcutil.GenRandomStr()
+		resp, err := c.MilvusClient.CreateSnapshot(ctx, &milvuspb.CreateSnapshotRequest{Name: second, CollectionName: restoredCollName})
+		s.Require().NoError(merr.CheckRPCCall(resp, err))
+		s.verifyInlineSnapshot(ctx, restoredCollName, second)
+		target := "restored_" + funcutil.GenRandomStr()
+		restore, err := c.MilvusClient.RestoreSnapshot(ctx, &milvuspb.RestoreSnapshotRequest{
+			Name: second, CollectionName: restoredCollName, TargetCollectionName: target,
+		})
+		s.Require().NoError(merr.CheckRPCCall(restore, err))
+		s.waitForRestoreComplete(ctx, restore.GetJobId())
+		loaded, err := c.MilvusClient.LoadCollection(ctx, &milvuspb.LoadCollectionRequest{CollectionName: target})
+		s.Require().NoError(merr.CheckRPCCall(loaded, err))
+		s.WaitForLoad(ctx, target)
+		result, err := c.MilvusClient.Query(ctx, &milvuspb.QueryRequest{
+			CollectionName: target, Expr: `metadata["category"] == "electronics"`, OutputFields: []string{"count(*)"},
+		})
+		s.Require().NoError(merr.CheckRPCCall(result, err))
+		s.Equal(int64(rowNum/5), result.GetFieldsData()[0].GetScalars().GetLongData().GetData()[0])
+		dropped, err := c.MilvusClient.DropSnapshot(ctx, &milvuspb.DropSnapshotRequest{Name: second, CollectionName: restoredCollName})
+		s.Require().NoError(merr.CheckRPCCall(dropped, err))
+	}
+
 	// Cleanup
 	dropSnap, err := c.MilvusClient.DropSnapshot(ctx, &milvuspb.DropSnapshotRequest{
 		Name:           snapshotName,
@@ -378,6 +455,58 @@ func (s *SnapshotRestoreSuite) TestSnapshotRestoreWithDynamicField() {
 	err = merr.CheckRPCCall(dropSnap, err)
 	s.NoError(err)
 	mlog.Info(context.TODO(), "Test completed: snapshot restore with dynamic field and JSON path index verified")
+}
+
+func (s *SnapshotRestoreSuite) verifyInlineSnapshot(ctx context.Context, collection, snapshot string) {
+	described, err := s.Cluster.MilvusClient.DescribeSnapshot(ctx, &milvuspb.DescribeSnapshotRequest{Name: snapshot, CollectionName: collection})
+	s.Require().NoError(merr.CheckRPCCall(described, err))
+	if s.small {
+		s.Require().Empty(described.GetS3Location())
+		info := s.snapshotCatalogInfo(ctx, snapshot)
+		payloadKey := path.Join(s.Cluster.RootPath(), "meta", "datacoord-meta/snapshot-payload", fmt.Sprint(info.GetCollectionId()), fmt.Sprint(info.GetId()))
+		payload, err := s.Cluster.EtcdCli.Get(ctx, payloadKey)
+		s.Require().NoError(err)
+		s.Require().Len(payload.Kvs, 1)
+		restore := s.Cluster.MustModifyMilvusConfig(map[string]string{"dataCoord.snapshot.materializeOnDescribe": "true"})
+		defer restore()
+		described, err = s.Cluster.MilvusClient.DescribeSnapshot(ctx, &milvuspb.DescribeSnapshotRequest{Name: snapshot, CollectionName: collection})
+		s.Require().NoError(merr.CheckRPCCall(described, err))
+		s.Require().NotEmpty(described.GetS3Location())
+		current := s.snapshotCatalogInfo(ctx, snapshot)
+		s.Require().Equal(info.GetId(), current.GetId())
+		s.Require().Equal(datapb.SnapshotStorageMode_SnapshotStorageModeMetaKV, current.GetStorageMode())
+		s.Require().True(current.GetS3Materialized())
+		payload, err = s.Cluster.EtcdCli.Get(ctx, payloadKey)
+		s.Require().NoError(err)
+		s.Require().Len(payload.Kvs, 1)
+	}
+	reader := snapshotstorage.NewSnapshotReader(s.Cluster.ChunkManager)
+	metadata, err := reader.ReadMetadata(ctx, snapshotstorage.NormalizeSnapshotObjectPath(described.GetS3Location()))
+	s.Require().NoError(err)
+	s.Require().Empty(metadata.GetManifestList())
+	s.Require().NotEmpty(metadata.GetStoragev2ManifestList())
+	segments, err := s.Cluster.ShowSegments(collection)
+	s.Require().NoError(err)
+	for _, entry := range metadata.GetStoragev2ManifestList() {
+		inline := entry.GetSegmentMeta()
+		s.Require().NotNil(inline)
+		found := false
+		for _, segment := range segments {
+			if segment.GetID() != entry.GetSegmentId() {
+				continue
+			}
+			found = true
+			s.Require().Len(inline.GetTextIndexBuildIds(), len(segment.GetTextStatsLogs()))
+			for field, stats := range segment.GetTextStatsLogs() {
+				s.Equal(stats.GetBuildID(), inline.GetTextIndexBuildIds()[field])
+			}
+			s.Require().Len(inline.GetJsonKeyIndexBuildIds(), len(segment.GetJsonKeyStats()))
+			for field, stats := range segment.GetJsonKeyStats() {
+				s.Equal(stats.GetBuildID(), inline.GetJsonKeyIndexBuildIds()[field])
+			}
+		}
+		s.Require().True(found, "segment %d absent from catalog", entry.GetSegmentId())
+	}
 }
 
 // waitForRestoreComplete polls GetRestoreSnapshotState until the restore job completes or fails.
@@ -409,4 +538,18 @@ func (s *SnapshotRestoreSuite) waitForRestoreComplete(ctx context.Context, jobID
 			return
 		}
 	}
+}
+
+func (s *SnapshotRestoreSuite) snapshotCatalogInfo(ctx context.Context, name string) *datapb.SnapshotInfo {
+	response, err := s.Cluster.EtcdCli.Get(ctx, path.Join(s.Cluster.RootPath(), "meta", "datacoord-meta/snapshot")+"/", clientv3.WithPrefix())
+	s.Require().NoError(err)
+	for _, value := range response.Kvs {
+		info := &datapb.SnapshotInfo{}
+		s.Require().NoError(proto.Unmarshal(value.Value, info))
+		if info.GetName() == name {
+			return info
+		}
+	}
+	s.T().Fatalf("snapshot %s absent from catalog", name)
+	return nil
 }
