@@ -21,6 +21,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -31,6 +32,7 @@ type describeCollectionTask struct {
 	Req              *milvuspb.DescribeCollectionRequest
 	Rsp              *milvuspb.DescribeCollectionResponse
 	allowUnavailable bool
+	collection       *model.Collection
 }
 
 func (t *describeCollectionTask) Prepare(ctx context.Context) error {
@@ -76,6 +78,7 @@ func (t *describeCollectionTask) Execute(ctx context.Context) (err error) {
 
 	aliases := t.core.meta.ListAliasesByID(ctx, coll.CollectionID)
 	t.Rsp = convertModelToDesc(coll, aliases, db.Name)
+	t.collection = coll
 	t.Rsp.RequestTime = t.ts
 	return nil
 }

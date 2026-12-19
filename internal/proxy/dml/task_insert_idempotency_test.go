@@ -148,8 +148,8 @@ func TestReassignAutoIDByOffsetChannelsUsesAssignChannelsByPK(t *testing.T) {
 		nextID += int64(count)
 		return begin, nextID, nil
 	}
-	require.NoError(t, reassignAutoIDByOffsetChannels(rowIDs1, schemapb.DataType_Int64, channels, 0, alloc))
-	require.NoError(t, reassignAutoIDByOffsetChannels(rowIDs2, schemapb.DataType_Int64, channels, 0, alloc))
+	require.NoError(t, reassignAutoIDByOffsetChannels(rowIDs1, schemapb.DataType_Int64, channels, 0, alloc, nil))
+	require.NoError(t, reassignAutoIDByOffsetChannels(rowIDs2, schemapb.DataType_Int64, channels, 0, alloc, nil))
 
 	actualChannels1 := rowChannelsByPK(&schemapb.IDs{
 		IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: rowIDs1}},

@@ -1221,10 +1221,11 @@ func convertModelToDesc(collInfo *model.Collection, aliases []string, dbName str
 	resp.DbId = collInfo.DBID
 	resp.UpdateTimestamp = collInfo.UpdateTimestamp
 	resp.UpdateTimestampStr = strconv.FormatUint(collInfo.UpdateTimestamp, 10)
+	publicSplitPlacement(collInfo, resp)
 	return resp
 }
 
-func (c *Core) describeCollectionImpl(ctx context.Context, in *milvuspb.DescribeCollectionRequest, allowUnavailable bool) (*milvuspb.DescribeCollectionResponse, error) {
+func (c *Core) describeCollectionImpl(ctx context.Context, in *milvuspb.DescribeCollectionRequest, allowUnavailable bool) (*milvuspb.DescribeCollectionResponse, *model.Collection) {
 	if err := merr.CheckHealthy(c.GetStateCode()); err != nil {
 		return &milvuspb.DescribeCollectionResponse{
 			Status: merr.Status(err),
@@ -1263,12 +1264,22 @@ func (c *Core) describeCollectionImpl(ctx context.Context, in *milvuspb.Describe
 	metrics.RootCoordDDLReqLatency.WithLabelValues("DescribeCollection").Observe(float64(tr.ElapseSpan().Milliseconds()))
 	metrics.RootCoordDDLReqLatencyInQueue.WithLabelValues("DescribeCollection").Observe(float64(t.queueDur.Microseconds()) / 1000.0)
 
-	return t.Rsp, nil
+	return t.Rsp, t.collection
 }
 
 // DescribeCollection return collection info
 func (c *Core) DescribeCollection(ctx context.Context, in *milvuspb.DescribeCollectionRequest) (*milvuspb.DescribeCollectionResponse, error) {
-	return c.describeCollectionImpl(ctx, in, false)
+	resp, _ := c.describeCollectionImpl(ctx, in, false)
+	return resp, nil
+}
+
+func (c *Core) DescribeCollectionForRouting(ctx context.Context, in *milvuspb.DescribeCollectionRequest) (*rootcoordpb.DescribeCollectionForRoutingResponse, error) {
+	resp, coll := c.describeCollectionImpl(ctx, in, false)
+	result := &rootcoordpb.DescribeCollectionForRoutingResponse{Collection: resp}
+	if coll != nil {
+		result.Routing = splitImage(coll)
+	}
+	return result, nil
 }
 
 // DescribeCollectionInternal same to DescribeCollection, but will return unavailable collections and
@@ -1278,7 +1289,8 @@ func (c *Core) DescribeCollection(ctx context.Context, in *milvuspb.DescribeColl
 // to be healthy, querycoord recovers all collections' targets, and then querycoord serves the releasing request sent
 // by rootcoord, eventually, the dropping collections will be released.
 func (c *Core) DescribeCollectionInternal(ctx context.Context, in *milvuspb.DescribeCollectionRequest) (*milvuspb.DescribeCollectionResponse, error) {
-	return c.describeCollectionImpl(ctx, in, true)
+	resp, _ := c.describeCollectionImpl(ctx, in, true)
+	return resp, nil
 }
 
 // ShowCollections list all collection names
