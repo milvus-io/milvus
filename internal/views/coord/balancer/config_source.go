@@ -52,6 +52,11 @@ func readBalanceConfig(params *paramtable.ComponentParam) (*BalanceConfig, bool)
 		}
 		*field.dest = parsed
 	}
+	window, err := time.ParseDuration(p.BalancerSlowStartWindow.GetValue())
+	if err != nil {
+		return nil, false
+	}
+	value.SlowStartWindow = window
 	interval, err := time.ParseDuration(p.BalancerReconcileInterval.GetValue())
 	if err != nil {
 		return nil, false
@@ -80,6 +85,7 @@ func (b *DefaultBalancer) watchBalanceConfig(ctx context.Context, params *paramt
 	p := &params.QueryViewCfg
 	keys := []string{
 		p.BalancerOptimizationEnabled.Key,
+		p.BalancerSlowStartWindow.Key,
 		p.BalancerReconcileInterval.Key,
 		p.BalancerShardBatchSize.Key,
 		p.BalancerResourceGroupWeight.Key,

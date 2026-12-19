@@ -11,6 +11,7 @@ import (
 
 // DefaultBalancePolicy computes placements against the cache and its pinned planning state.
 type DefaultBalancePolicy struct {
+	slow     slowStart
 	feedback ViewFeedbackReader
 	mu       sync.Mutex
 }
@@ -86,7 +87,19 @@ func (p *DefaultBalancePolicy) Plan(reader balancercache.Reader, dirty []qviews.
 	}
 
 	projectedRows := initialProjectedRows(snap.NodesMap())
+	lost := p.slow.observe(snap)
+	// Only the pinned cache baseline may change offsets across calls.
+	// Later candidates can still use a temporary, post-recovery projection.
+	if len(lost) > 0 && len(p.slow.ramps) > 0 {
+		p.slow.project(snap.priorityNow, projectedRows, lost, true)
+	}
+	clear(lost)
+	pending := len(p.slow.ramps) > 0
 	for _, candidate := range candidates {
+		if candidate.optional && pending {
+			snap.virtual = p.slow.project(snap.priorityNow, projectedRows, lost, false)
+			pending = false
+		}
 		oldRows := currentShardRows(snap, candidate.shardID)
 		subtractRows(projectedRows, oldRows)
 		result := allocate(snap, candidate.shardID, projectedRows, candidate.optional)
@@ -102,7 +115,24 @@ func (p *DefaultBalancePolicy) Plan(reader balancercache.Reader, dirty []qviews.
 		snap.acceptRows(candidate.shardID, result.rowsByNode)
 		plan.Prepares[candidate.shardID] = result.materialize(snap, candidate.shardID)
 		addRows(projectedRows, result.rowsByNode)
+		if !candidate.optional && len(p.slow.ramps) > 0 {
+			if group, recovery := p.slow.recoveryGroup(snap, candidate.shardID); recovery {
+				lost[group] = true
+				pending = true
+			}
+		}
 	}
+	if len(lost) > 0 {
+		for id := range p.slow.ramps {
+			if lost[p.slow.members[id]] {
+				if p.slow.beforeRecovery == nil {
+					p.slow.beforeRecovery = make(map[int64]int64)
+				}
+				p.slow.beforeRecovery[id] = snap.nodes[id].TargetLogicalSize
+			}
+		}
+	}
+	snap.virtual = virtualLoads{}
 
 	sort.Slice(plan.Releases, func(i, j int) bool {
 		return shardLess(plan.Releases[i], plan.Releases[j])

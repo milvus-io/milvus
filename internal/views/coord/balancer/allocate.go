@@ -49,6 +49,14 @@ func allocate(p *planningContext, shardID qviews.ShardID, baseRows map[int64]int
 	replica := collection.Planning().Replica(shardID.ReplicaID)
 	previous := replica.Fanout(shardID.VChannel)
 	ctx := newAllocationContext(p, shardID, baseRows, entries, previous)
+	if optional && len(p.virtual.byNode) > 0 {
+		group := findReplica(desired, shardID.ReplicaID).ResourceGroup
+		if extra := p.virtual.byGroup[group]; extra > 0 {
+			ctx.offset = p.virtual.byNode
+			ctx.mean += extra / float64(len(p.CandidateNodes(group)))
+			ctx.tolerance = math.Max(float64(ctx.config.ResourceGroupAbsoluteTolerance), ctx.config.ResourceGroupRelativeTolerance*ctx.mean)
+		}
+	}
 	if ctx.fanout != previous {
 		replica.StoreFanout(shardID.VChannel, ctx.fanout)
 	}

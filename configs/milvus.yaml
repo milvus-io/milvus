@@ -1879,6 +1879,7 @@ queryView:
     bytesPerUnit: 64KB # Bytes per logical unit for the insertBytes source, parsed as a size (for example 64KB or 1MB). Non-positive or invalid values use 64KB. Sampled once when the DataView manager is initialized; requires coordinator restart. Missing segment size estimates one unit per physical row.
     segmentBaseCost: 16 # Non-negative fixed cost in logical units added to physical rows or normalized segment bytes when building each new DataView LogicalSize. Changes apply on the next DataView update, never to existing snapshots. Invalid values retain the last valid sampled cost; zero disables the fixed cost.
   balancer:
+    slowStartWindow: 0s # Duration to gradually admit newly eligible QueryNodes for optional balancing. Zero disables slow start. Mandatory placements bypass the window.
     reconcileInterval: 1m # Positive duration with a unit between periodic reconciles. Decrease for faster convergence and more coordinator work; increase to reduce scan frequency. Events reconcile independently.
     shardBatchSize: 100 # Maximum number of queued shards selected for one serial placement and apply pass.
     optimization:

@@ -43,6 +43,7 @@ type queryViewConfig struct {
 	LogicalSizeSource                      ParamItem `refreshable:"false"`
 	LogicalSizeBytesPerUnit                ParamItem `refreshable:"false"`
 	LogicalSizeSegmentBaseCost             ParamItem `refreshable:"true"`
+	BalancerSlowStartWindow                ParamItem `refreshable:"true"`
 	BalancerReconcileInterval              ParamItem `refreshable:"true"`
 	BalancerShardBatchSize                 ParamItem `refreshable:"true"`
 	BalancerOptimizationEnabled            ParamItem `refreshable:"true"`
@@ -161,6 +162,15 @@ func (p *queryViewConfig) init(base *BaseTable) {
 		Doc:          "Non-negative fixed cost in logical units added to physical rows or normalized segment bytes when building each new DataView LogicalSize. Changes apply on the next DataView update, never to existing snapshots. Invalid values retain the last valid sampled cost; zero disables the fixed cost.",
 	}
 	p.LogicalSizeSegmentBaseCost.Init(base.mgr)
+
+	p.BalancerSlowStartWindow = ParamItem{
+		Key:          "queryView.balancer.slowStartWindow",
+		Version:      "3.0.0",
+		DefaultValue: "0s",
+		Export:       true,
+		Doc:          "Duration to gradually admit newly eligible QueryNodes for optional balancing. Zero disables slow start. Mandatory placements bypass the window.",
+	}
+	p.BalancerSlowStartWindow.Init(base.mgr)
 
 	p.BalancerReconcileInterval = ParamItem{
 		Key:          "queryView.balancer.reconcileInterval",
