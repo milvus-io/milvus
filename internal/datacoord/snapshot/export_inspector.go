@@ -28,10 +28,11 @@ import (
 // snapshotExportInspector is the sole producer of scheduler entries and owns
 // cleanup retries. Persisted assignments recover cleanup after coordinator loss.
 type snapshotExportInspector struct {
-	manager   *SnapshotExportManager
-	startOnce sync.Once
-	wakeCh    chan struct{}
-	cleanups  map[int64]*snapshotExportCopyTask
+	manager       *SnapshotExportManager
+	startOnce     sync.Once
+	wakeCh        chan struct{}
+	cleanupWakeCh chan struct{}
+	cleanups      map[int64]*snapshotExportCopyTask
 	// Terminal jobs whose local callbacks and remote assignments have drained.
 	// Rebuilt after restart; the checker removes entries after metadata GC.
 	drained sync.Map
@@ -48,6 +49,16 @@ func (i *snapshotExportInspector) Start() {
 func (i *snapshotExportInspector) Wake() {
 	select {
 	case i.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (i *snapshotExportInspector) WakeCleanup() {
+	if i == nil || i.cleanupWakeCh == nil {
+		return
+	}
+	select {
+	case i.cleanupWakeCh <- struct{}{}:
 	default:
 	}
 }
@@ -106,6 +117,7 @@ func (i *snapshotExportInspector) runCleanup() {
 		select {
 		case <-i.manager.ctx.Done():
 			return
+		case <-i.cleanupWakeCh:
 		case <-ticker.C:
 		}
 	}
@@ -171,6 +183,8 @@ func (i *snapshotExportInspector) inspectCleanup() {
 				// this confirmation. Do not retain a marker if that GC won the race.
 				if !m.meta.jobs.Contain(job.record.GetJobId()) {
 					i.drained.Delete(job.record.GetJobId())
+				} else {
+					m.wakeChecker()
 				}
 			}
 		}
