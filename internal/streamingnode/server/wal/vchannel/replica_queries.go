@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
@@ -379,6 +380,10 @@ func (q *ReplicaQueries) installReplicaViewLocked(ctx context.Context, meta *vie
 	view.SyncShardAssignments = func(ctx context.Context, required int64, enqueue func(walview.VChannelResourceEvent) bool) error {
 		return q.syncAssignments(ctx, vchannel, &covered, required, enqueue)
 	}
+	// QueryRuntime wraps this enqueue hook with a barrier for both capture paths.
+	view.EnqueueSegmentSeals = func(ctx context.Context, ids []int64, enqueue func(walview.VChannelResourceEvent) bool) error {
+		return q.syncSegmentSeals(ctx, vchannel, ids, enqueue)
+	}
 	view.WithResourceEventLock = func(work func()) { q.events.Lock(); defer q.events.Unlock(); work() }
 	view.CaptureQueryViewWithContext = func(ctx context.Context, m *viewpb.QueryViewMeta, cb func(walview.VChannelWALView)) bool {
 		return q.capture(ctx, m, cb) == nil
@@ -424,12 +429,67 @@ func (q *ReplicaQueries) syncAssignments(ctx context.Context, vc string, covered
 	for _, s := range assignments {
 		version := s.GetSealedAtDataVersion().GetStreamingVersion()
 		if s.Vchannel == vc && version > after && version <= required {
-			if !enqueue(walview.VChannelResourceEvent{SegmentSealed: &walview.SegmentSealedEvent{SegmentID: s.SegmentId, VChannel: s.Vchannel, SealedAtDataVersion: qviews.FromProtoDataVersion(s.SealedAtDataVersion)}}) {
-				return context.Canceled
+			if err := enqueueSegmentSeal(ctx, vc, s.GetSegmentId(), qviews.FromProtoDataVersion(s.GetSealedAtDataVersion()), enqueue); err != nil {
+				return err
 			}
 		}
 	}
 	covered.Store(required)
+	return nil
+}
+
+// syncSegmentSeals fills individual gaps in a retained runtime. A seal may
+// belong to a future view, and says nothing about coverage of other assignments.
+func (q *ReplicaQueries) syncSegmentSeals(ctx context.Context, vc string, ids []int64, enqueue func(walview.VChannelResourceEvent) bool) error {
+	ctx, cancel := contextutil.MergeContext(ctx, q.ctx)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if handled, err := q.trySyncSegmentSealsFromWriter(ctx, vc, ids, enqueue); handled {
+		return err
+	}
+	assignments, err := resource.Resource().StreamingNodeCatalog().ListSegmentAssignment(ctx, q.channel)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		// A failed catalog scan can be retried even while the replica is the writer.
+		if errors.Is(err, merr.ErrIoFailed) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			return errors.Mark(err, nodescheduler.ErrDelay)
+		}
+		return err
+	}
+	wanted := typeutil.NewSet(ids...)
+	q.events.Lock()
+	defer q.events.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for _, s := range assignments {
+		if s.GetVchannel() != vc || s.GetSealedAtDataVersion() == nil || !wanted.Contain(s.GetSegmentId()) {
+			continue
+		}
+		// WAL delivery under events must precede this seal. The caller will
+		// retry if a requested seal is still missing or ahead of the local WAL.
+		if s.GetCheckpointTimeTick() > q.through {
+			continue
+		}
+		if err := enqueueSegmentSeal(ctx, vc, s.GetSegmentId(), qviews.FromProtoDataVersion(s.GetSealedAtDataVersion()), enqueue); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+func enqueueSegmentSeal(ctx context.Context, vc string, id int64, version qviews.DataVersion, enqueue func(walview.VChannelResourceEvent) bool) error {
+	event := &walview.SegmentSealedEvent{SegmentID: id, VChannel: vc, SealedAtDataVersion: version}
+	if !enqueue(walview.VChannelResourceEvent{SegmentSealed: event}) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return context.Canceled
+	}
 	return nil
 }
 

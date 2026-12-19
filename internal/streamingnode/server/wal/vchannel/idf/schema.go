@@ -30,7 +30,9 @@ func (s *schemaRefresh) includes(event walview.VChannelResourceEvent) bool {
 	if event.Message != nil {
 		return event.Message.TimeTick() > s.timeTick
 	}
-	return event.SegmentSealed != nil && event.SegmentSealed.SealedAtDataVersion.GT(s.version)
+	// A snapshot at this version can still lack a durable seal for a segment
+	// it tracked as growing. Applying a seal again is safe for that segment.
+	return event.SegmentSealed != nil
 }
 
 // VChannel is implicit in the owning Runtime. Schema/load versions identify
@@ -114,6 +116,7 @@ func (b *viewBinding) Prepare(ctx context.Context, loadInfo queryresource.LoadIn
 		return merr.WrapErrServiceNotReadyMsg("BM25 schema snapshot version mismatch")
 	}
 	view.ResourceEventBarrier = base.ResourceEventBarrier
+	view.SyncSegmentSeals = base.SyncSegmentSeals
 	view.RuntimeContext = base.RuntimeContext
 	if loadInfo != nil {
 		info, err := loadInfo.QueryViewLoadInfo(ctx, view.CollectionID, b.meta.GetLoadInfoVersion())
@@ -199,7 +202,7 @@ func (b *viewBinding) Prepare(ctx context.Context, loadInfo queryresource.LoadIn
 		if len(batch) == 0 {
 			for field, oracle := range next {
 				field.oracle = oracle
-				field.coverage = schemaRefresh{timeTick: stage.timeTick, version: stage.version}
+				field.coverage = schemaRefresh{timeTick: stage.timeTick}
 			}
 			r.refresh = nil
 			published = true
