@@ -132,39 +132,19 @@ VisitSortedMatches(Iterator first,
                                 upper_bound_match);
         }
     } else {
-        if constexpr (std::is_floating_point_v<Value>) {
-            // NaN is not a strict weak ordering operand. Preserve the original
-            // lower/upper-bound behavior (and validator diagnostics) for these
-            // exceptional queries instead of feeding NaNs into sort/unique.
-            // Stored entries have the existing sorted-index precondition;
-            // inserting NaNs is rejected by scalar input validation.
-            if (std::any_of(values, values + n, [](Value value) {
-                    return std::isnan(value);
-                })) {
-                for (size_t i = 0; i < n; ++i) {
-                    auto lb =
-                        std::lower_bound(first,
-                                         last,
-                                         values[i],
-                                         [](const auto& entry, Value value) {
-                                             return entry.a_ < value;
-                                         });
-                    auto ub =
-                        std::upper_bound(lb,
-                                         last,
-                                         values[i],
-                                         [](Value value, const auto& entry) {
-                                             return value < entry.a_;
-                                         });
-                    for (; lb != ub; ++lb) {
-                        validate(values[i], *lb);
-                        visit(lb->idx_);
-                    }
+        std::vector<Value> queries;
+        queries.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            if constexpr (std::is_floating_point_v<Value>) {
+                if (std::isnan(values[i])) {
+                    continue;
                 }
-                return;
             }
+            queries.push_back(values[i]);
         }
-        std::vector<Value> queries(values, values + n);
+        if (queries.empty()) {
+            return;
+        }
         std::sort(queries.begin(), queries.end());
         queries.erase(std::unique(queries.begin(), queries.end()),
                       queries.end());

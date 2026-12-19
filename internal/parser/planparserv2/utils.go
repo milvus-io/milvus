@@ -2,6 +2,7 @@ package planparserv2
 
 import (
 	"fmt"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -261,7 +262,78 @@ func toColumnInfo(left *ExprWithType) *planpb.ColumnInfo {
 	return left.expr.GetColumnExpr().GetInfo()
 }
 
+func nanInFilterExprError() error {
+	return merr.WrapErrQueryPlanMsg("cannot use NaN in filter expression")
+}
+
+func genericValueHasNaN(val *planpb.GenericValue) bool {
+	if val == nil {
+		return false
+	}
+	switch v := val.GetVal().(type) {
+	case *planpb.GenericValue_FloatVal:
+		return math.IsNaN(v.FloatVal)
+	case *planpb.GenericValue_ArrayVal:
+		for _, elem := range v.ArrayVal.GetArray() {
+			if genericValueHasNaN(elem) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func validateNoNaNInExpr(expr *planpb.Expr) error {
+	hasNaN := walkExpr(expr, func(node *planpb.Expr) bool {
+		switch e := node.GetExpr().(type) {
+		case *planpb.Expr_TermExpr:
+			for _, v := range e.TermExpr.GetValues() {
+				if genericValueHasNaN(v) {
+					return true
+				}
+			}
+		case *planpb.Expr_UnaryRangeExpr:
+			if genericValueHasNaN(e.UnaryRangeExpr.GetValue()) {
+				return true
+			}
+			for _, v := range e.UnaryRangeExpr.GetExtraValues() {
+				if genericValueHasNaN(v) {
+					return true
+				}
+			}
+		case *planpb.Expr_BinaryRangeExpr:
+			return genericValueHasNaN(e.BinaryRangeExpr.GetLowerValue()) ||
+				genericValueHasNaN(e.BinaryRangeExpr.GetUpperValue())
+		case *planpb.Expr_BinaryArithOpEvalRangeExpr:
+			return genericValueHasNaN(e.BinaryArithOpEvalRangeExpr.GetRightOperand()) ||
+				genericValueHasNaN(e.BinaryArithOpEvalRangeExpr.GetValue())
+		case *planpb.Expr_ValueExpr:
+			return genericValueHasNaN(e.ValueExpr.GetValue())
+		case *planpb.Expr_JsonContainsExpr:
+			for _, v := range e.JsonContainsExpr.GetElements() {
+				if genericValueHasNaN(v) {
+					return true
+				}
+			}
+		case *planpb.Expr_RandomSampleExpr:
+			return math.IsNaN(float64(e.RandomSampleExpr.GetSampleFactor()))
+		case *planpb.Expr_GisfunctionFilterExpr:
+			return math.IsNaN(e.GisfunctionFilterExpr.GetDistance())
+		case *planpb.Expr_TimestamptzArithCompareExpr:
+			return genericValueHasNaN(e.TimestamptzArithCompareExpr.GetCompareValue())
+		}
+		return false
+	})
+	if hasNaN {
+		return nanInFilterExprError()
+	}
+	return nil
+}
+
 func castValue(dataType schemapb.DataType, value *planpb.GenericValue) (*planpb.GenericValue, error) {
+	if genericValueHasNaN(value) {
+		return nil, nanInFilterExprError()
+	}
 	// A raw-bytes value has exactly one consumer family — the membership filter
 	// blob argument of membership_match — each
 	// validated and embedded by the unified fill path without passing through

@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include <algorithm>
+#include <cmath>
 #include "common/FastMem.h"
 #include <boost/algorithm/string.hpp>
 #include <folly/ScopeGuard.h>
@@ -724,6 +725,11 @@ BitmapIndex<T>::In(const size_t n, const T* values) {
     if (is_mmap_) {
         for (size_t i = 0; i < n; ++i) {
             const auto& val = values[i];
+            if constexpr (std::is_floating_point_v<T>) {
+                if (std::isnan(val)) {
+                    continue;
+                }
+            }
             auto it = bitmap_info_map_.find(val);
             if (it != bitmap_info_map_.end()) {
                 for (const auto& v : it->second) {
@@ -736,6 +742,11 @@ BitmapIndex<T>::In(const size_t n, const T* values) {
     if (build_mode_ == BitmapIndexBuildMode::ROARING) {
         for (size_t i = 0; i < n; ++i) {
             const auto& val = values[i];
+            if constexpr (std::is_floating_point_v<T>) {
+                if (std::isnan(val)) {
+                    continue;
+                }
+            }
             auto it = data_.find(val);
             if (it != data_.end()) {
                 for (const auto& v : it->second) {
@@ -746,6 +757,11 @@ BitmapIndex<T>::In(const size_t n, const T* values) {
     } else {
         for (size_t i = 0; i < n; ++i) {
             const auto& val = values[i];
+            if constexpr (std::is_floating_point_v<T>) {
+                if (std::isnan(val)) {
+                    continue;
+                }
+            }
             auto it = bitsets_.find(val);
             if (it != bitsets_.end()) {
                 res |= it->second;
@@ -767,6 +783,11 @@ BitmapIndex<T>::NotIn(const size_t n, const T* values) {
     if (is_mmap_) {
         for (int i = 0; i < n; ++i) {
             const auto& val = values[i];
+            if constexpr (std::is_floating_point_v<T>) {
+                if (std::isnan(val)) {
+                    continue;
+                }
+            }
             auto it = bitmap_info_map_.find(val);
             if (it != bitmap_info_map_.end()) {
                 for (const auto& v : it->second) {
@@ -779,6 +800,11 @@ BitmapIndex<T>::NotIn(const size_t n, const T* values) {
     if (build_mode_ == BitmapIndexBuildMode::ROARING) {
         for (int i = 0; i < n; ++i) {
             const auto& val = values[i];
+            if constexpr (std::is_floating_point_v<T>) {
+                if (std::isnan(val)) {
+                    continue;
+                }
+            }
             auto it = data_.find(val);
             if (it != data_.end()) {
                 for (const auto& v : it->second) {
@@ -790,6 +816,11 @@ BitmapIndex<T>::NotIn(const size_t n, const T* values) {
     }
     for (size_t i = 0; i < n; ++i) {
         const auto& val = values[i];
+        if constexpr (std::is_floating_point_v<T>) {
+            if (std::isnan(val)) {
+                continue;
+            }
+        }
         auto it = bitsets_.find(val);
         if (it != bitsets_.end()) {
             res -= it->second;
@@ -883,6 +914,12 @@ BitmapIndex<T>::RangeForBitset(const T& value, const OpType op) {
 template <typename T>
 const TargetBitmap
 BitmapIndex<T>::Range(const T& value, OpType op) {
+    if constexpr (std::is_floating_point_v<T>) {
+        if (std::isnan(value)) {
+            AssertInfo(is_built_, "index has not been built");
+            return TargetBitmap(total_num_rows_, false);
+        }
+    }
     if (is_mmap_) {
         return std::move(RangeForMmap(value, op));
     }
@@ -1085,6 +1122,12 @@ BitmapIndex<T>::Range(const T& lower_value,
                       bool lb_inclusive,
                       const T& upper_value,
                       bool ub_inclusive) {
+    if constexpr (std::is_floating_point_v<T>) {
+        if (std::isnan(lower_value) || std::isnan(upper_value)) {
+            AssertInfo(is_built_, "index has not been built");
+            return TargetBitmap(total_num_rows_, false);
+        }
+    }
     if (is_mmap_) {
         return RangeForMmap(
             lower_value, lb_inclusive, upper_value, ub_inclusive);
